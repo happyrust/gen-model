@@ -37,6 +37,10 @@ pub const DEFAULT_MAX_PER_GROUP: usize = 1;
 pub const MAX_MAX_PER_GROUP: usize = 100;
 /// 响应里 `unit` 的字面值。
 pub const UNIT: &str = "mm";
+/// 本端点所有口径的目标侧都是 AABB，结果只是近似；精确值走 `/surface-clearance` 或 `/pipe-clearance`。
+pub const ACCURACY_APPROXIMATE_AABB: &str = "approximate-aabb";
+/// `geometry_inputs.target_geometry` 的字面值。
+pub const TARGET_GEOMETRY_AABB: &str = "aabb";
 
 /// 预置目标组的 NOUN 白名单（与 legacy 逐字相同）。
 const WALL_NOUNS: [&str; 4] = ["WALL", "PANE", "GWALL", "STWALL"];
@@ -536,12 +540,38 @@ pub struct DebugJson {
     pub truncated_candidates: bool,
 }
 
+/// 源 BRAN 所在库被读到的那一版（`branch_query` 钉的会话），前端拿它当缓存 / 防竞态的版本键。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ModelVersionJson {
+    pub dbnum: u32,
+    pub sesno: u32,
+}
+
+/// 距离是用哪些几何量算出来的：扣了多少半径、目标侧是什么形状。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct GeometryInputsJson {
+    /// 走廊首个给出外径的成员的外径（mm）；取不到为 `null`。
+    pub outside_diameter_mm: Option<f32>,
+    /// 保温厚（mm）。中心线走廊不带保温，恒为 `null`（距离不扣保温），不拿 0 冒充。
+    pub insulation_mm: Option<f32>,
+    /// 实际从距离里扣掉的源侧半径（mm）；没扣为 `null`。
+    pub source_radius_mm: Option<f32>,
+    pub target_geometry: &'static str,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ClearanceResponse {
     /// 恒为 `true`：失败走 HTTP 状态码 + `ApiError`，不在 200 里报错。
     pub success: bool,
     pub source: SourceJson,
     pub distance_method: &'static str,
+    /// 恒为 [`ACCURACY_APPROXIMATE_AABB`]：目标侧只有包围盒。
+    pub accuracy_class: &'static str,
+    /// 源所在库的读取版本；`aabb` 模式不读成员序，为 `null`（warnings 里有 `model_version_unavailable`）。
+    pub model_version: Option<ModelVersionJson>,
+    /// 空间树一次给出的候选超过上限被截断：没进来的候选可能更近。
+    pub truncated_candidates: bool,
+    pub geometry_inputs: GeometryInputsJson,
     pub unit: &'static str,
     pub query_bbox: Option<AabbJson>,
     pub resolved_filters: ResolvedFiltersJson,
@@ -736,7 +766,19 @@ pub fn assemble_clearance(
         .map(|group| group.candidates.len())
         .sum();
 
+    warnings.push(format!(
+        "approximate_aabb: 目标侧按包围盒量距（{}），不是外表面净距；要精确值用 surface-clearance / pipe-clearance",
+        distance_method(params.source_mode, pipe_radius_mm.is_some())
+    ));
+    if debug.truncated_candidates {
+        warnings.push(format!(
+            "truncated_candidates: 半径内候选超过 {} 条被截断，未进来的候选可能更近，请缩小 radius",
+            spatial_query::MAX_PER_PAGE
+        ));
+    }
+
     let centerline = scan.center.centerline.as_ref();
+    let outside_diameter_mm = centerline.and_then(|line| line.outside_diameter_mm);
     let query_bbox = scan.center.target_box.map(|target| {
         AabbJson::from(&Aabb::new(
             target.mins - Vector::repeat(params.radius),
@@ -760,9 +802,18 @@ pub fn assemble_clearance(
                 .and_then(|line| line.bbox())
                 .as_ref()
                 .map(AabbJson::from),
-            outside_diameter_mm: centerline.and_then(|line| line.outside_diameter_mm),
+            outside_diameter_mm,
         },
         distance_method: distance_method(params.source_mode, pipe_radius_mm.is_some()),
+        accuracy_class: ACCURACY_APPROXIMATE_AABB,
+        model_version: None,
+        truncated_candidates: debug.truncated_candidates,
+        geometry_inputs: GeometryInputsJson {
+            outside_diameter_mm,
+            insulation_mm: None,
+            source_radius_mm: pipe_radius_mm,
+            target_geometry: TARGET_GEOMETRY_AABB,
+        },
         unit: UNIT,
         query_bbox,
         resolved_filters: ResolvedFiltersJson {
@@ -852,15 +903,29 @@ fn bucket(
     }
 }
 
-/// `GET /api/v1/spatial/nearest-clearance`。`centerline` 由 handler 在树的读锁之外预取。
+/// 把读取版本挂到响应上；答不出就出声，不拿 0 顶替。
+pub fn attach_model_version(response: &mut ClearanceResponse, version: Option<ModelVersionJson>) {
+    response.model_version = version;
+    if version.is_none() {
+        response.warnings.push(
+            "model_version_unavailable: 本次没有读源 BRAN 的成员序（source_mode=aabb），答不出模型版本"
+                .to_string(),
+        );
+    }
+}
+
+/// `GET /api/v1/spatial/nearest-clearance`。`centerline` 与 `model_version` 由 handler 在树的读锁之外预取。
 pub async fn nearest_clearance(
     params: &ClearanceParams,
     centerline: Option<&BranCenterline>,
+    model_version: Option<ModelVersionJson>,
     attrs: &dyn ElementAttributes,
 ) -> Result<ClearanceResponse, SpatialQueryError> {
     let query = params.to_spatial_query();
     let scan = spatial_query::scan_global_tree(&query, centerline).await?;
-    Ok(assemble_clearance(scan, params, attrs))
+    let mut response = assemble_clearance(scan, params, attrs);
+    attach_model_version(&mut response, model_version);
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -1091,7 +1156,13 @@ mod tests {
                 ("COLU".to_string(), 1),
             ])
         );
-        assert!(response.warnings.is_empty());
+        assert_eq!(
+            response.warnings.len(),
+            1,
+            "只有近似口径那一条: {:?}",
+            response.warnings
+        );
+        assert!(response.warnings[0].starts_with("approximate_aabb: "));
         assert_eq!(
             response.query_bbox.unwrap().min.y,
             -5000.0,
@@ -1250,6 +1321,112 @@ mod tests {
             unknown.warnings
         );
         assert!(unknown.noun_counts.contains_key("WALL"));
+    }
+
+    #[test]
+    fn every_answer_is_labelled_approximate_with_its_geometry_inputs() {
+        let centerline = answer(&[("target_groups", "wall")], &attrs(&[]));
+        assert_eq!(centerline.accuracy_class, ACCURACY_APPROXIMATE_AABB);
+        assert!(!centerline.truncated_candidates);
+        assert_eq!(
+            centerline.geometry_inputs,
+            GeometryInputsJson {
+                outside_diameter_mm: Some(200.0),
+                insulation_mm: None,
+                source_radius_mm: None,
+                target_geometry: TARGET_GEOMETRY_AABB,
+            }
+        );
+        assert_eq!(
+            centerline.model_version, None,
+            "assemble 不读版本，由 handler 挂"
+        );
+
+        let surface = answer(&[("target_groups", "wall"), ("surface", "1")], &attrs(&[]));
+        assert_eq!(
+            surface.accuracy_class, ACCURACY_APPROXIMATE_AABB,
+            "扣了外径目标侧仍是盒"
+        );
+        assert_eq!(surface.geometry_inputs.source_radius_mm, Some(100.0));
+        assert!(
+            surface
+                .warnings
+                .iter()
+                .any(|warning| warning.starts_with("approximate_aabb: ")
+                    && warning.contains("centerline_surface_aabb_clearance_mm")),
+            "{:?}",
+            surface.warnings
+        );
+
+        let boxed = answer(
+            &[("target_groups", "wall"), ("source_mode", "aabb")],
+            &attrs(&[]),
+        );
+        assert_eq!(boxed.geometry_inputs.outside_diameter_mm, None);
+        assert_eq!(boxed.geometry_inputs.source_radius_mm, None);
+    }
+
+    #[test]
+    fn model_version_is_attached_or_its_absence_is_reported() {
+        let mut versioned = answer(&[("target_groups", "wall")], &attrs(&[]));
+        let version = ModelVersionJson {
+            dbnum: 24381,
+            sesno: 77,
+        };
+        attach_model_version(&mut versioned, Some(version));
+        assert_eq!(versioned.model_version, Some(version));
+        assert!(
+            !versioned
+                .warnings
+                .iter()
+                .any(|warning| warning.starts_with("model_version_unavailable"))
+        );
+        let json = serde_json::to_value(&versioned).expect("serialize");
+        assert_eq!(json["model_version"]["sesno"], 77);
+        assert_eq!(json["accuracy_class"], "approximate-aabb");
+        assert_eq!(
+            json["geometry_inputs"]["insulation_mm"],
+            serde_json::Value::Null
+        );
+
+        let mut unversioned = answer(
+            &[("target_groups", "wall"), ("source_mode", "aabb")],
+            &attrs(&[]),
+        );
+        attach_model_version(&mut unversioned, None);
+        assert!(
+            unversioned
+                .warnings
+                .iter()
+                .any(|warning| warning.starts_with("model_version_unavailable: ")),
+            "{:?}",
+            unversioned.warnings
+        );
+    }
+
+    #[test]
+    fn truncated_scans_are_reported_at_the_top_level() {
+        let params = params(&[("target_groups", "wall")]);
+        let line = corridor();
+        let mut scan = spatial_query::scan_tree(
+            &tree(),
+            SpatialTreeState::Ready,
+            &params.to_spatial_query(),
+            Some(&line),
+            &ModelMemoryStore::default(),
+        )
+        .expect("scan");
+        scan.truncated_candidates = true;
+        let response = assemble_clearance(scan, &params, &attrs(&[]));
+        assert!(response.truncated_candidates);
+        assert!(
+            response
+                .warnings
+                .iter()
+                .any(|warning| warning.starts_with("truncated_candidates: ")),
+            "{:?}",
+            response.warnings
+        );
     }
 
     /// 源码钉：走廊与候选都由 `spatial_query` 在它那一把读锁里取，本模块不碰全局树、不取串行锁。

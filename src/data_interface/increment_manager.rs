@@ -778,14 +778,14 @@ mod tests {
             1,
             "换一条新前缀照常报"
         );
-        // 大小写不同是同一个前缀（Windows 口径），不许再报一次。
+        // 大小写不同：Windows 上是同一个前缀，不许再报；Linux 上是另一条路径，要报。
         assert_eq!(
             super::warn_hot_dirs_once(
                 "测试：前缀没命中",
                 &[PathBuf::from("/SHARE/nope")],
                 &prefixes
             ),
-            0
+            if cfg!(windows) { 0 } else { 1 }
         );
     }
 
@@ -4611,18 +4611,24 @@ mod tests {
 
         std::fs::write(watched.join("ams8000_0001"), b"recovered-payload")
             .expect("write after remount");
-        let recv = tokio::time::timeout(Duration::from_secs(5), signal_rx.recv())
-            .await
-            .expect("timed out waiting for event after native remount");
-        assert_eq!(recv, Some(()));
-        let drained = super::drain_watch_signals_and_notes(&mut signal_rx, &notes);
+        // 目录重建自己也会打一条事件（路径是 ams000）。等到库文件那条，不要被前面的事件截走。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_file = false;
+        let mut seen = Vec::new();
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let recv = tokio::time::timeout(remaining, signal_rx.recv()).await;
+            let Ok(Some(())) = recv else { break };
+            let drained = super::drain_watch_signals_and_notes(&mut signal_rx, &notes);
+            seen.extend(drained.paths.iter().cloned());
+            if seen.iter().any(|p| p.file_name() == Some(std::ffi::OsStr::new("ams8000_0001"))) {
+                saw_file = true;
+                break;
+            }
+        }
         assert!(
-            drained
-                .paths
-                .iter()
-                .any(|p| p.file_name() == Some(std::ffi::OsStr::new("ams8000_0001"))),
-            "重挂后的 RecommendedWatcher 应恢复捕获候选库文件: {:?}",
-            drained.paths
+            saw_file,
+            "重挂后的 RecommendedWatcher 应恢复捕获候选库文件: {seen:?}"
         );
     }
 }

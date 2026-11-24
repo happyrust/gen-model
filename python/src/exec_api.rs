@@ -1227,6 +1227,7 @@ async fn execute_group_scope(
     let mut generated_instance_count = 0usize;
     let mut cached_root_count = 0usize;
     let mut generated_root_count = 0usize;
+    let mut generated_root_refnos: Vec<String> = Vec::new();
     let mut succeeded = false;
     let mut first_error = None;
     let mut routes = Vec::with_capacity(routed.len());
@@ -1264,6 +1265,7 @@ async fn execute_group_scope(
                 generated_instance_count += result.generated_instance_count;
                 cached_root_count += result.cached_root_count;
                 generated_root_count += result.generated_root_count;
+                generated_root_refnos.extend(result.generated_root_refnos);
                 failed_roots.extend(result.failed_roots);
             }
             Err(error) => {
@@ -1324,6 +1326,7 @@ async fn execute_group_scope(
         generation_roots: generation_roots.clone(),
         cached_root_count,
         generated_root_count,
+        generated_root_refnos,
         failed_root_count: failed_roots.len(),
         failed_roots,
     };
@@ -2030,9 +2033,13 @@ pub fn node_status(py: Python<'_>, refno: String) -> PyResult<Py<PyAny>> {
                     &refno_enum.to_pdms_str(),
                 )?;
                 let tree = crate::db_api::direct_tree().await?;
-                aios_database::fast_model::node_model_status::node_model_status(tree, node)
-                    .await
-                    .map_err(|error| anyhow::anyhow!("{error}"))
+                let mgr = crate::db_api::manager().await?;
+                let (project, mdb) = crate::db_api::current_identity();
+                aios_database::web_service::node_model_status_for_manager(
+                    mgr, tree, node, &project, &mdb,
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))
             })
         })
         .map_err(anyhow_to_py)?;

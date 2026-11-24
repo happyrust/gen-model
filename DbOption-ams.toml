@@ -143,9 +143,12 @@ debug_root_refnos = ["17496/201375"]
 
 # debug_root_refnos = ["17496_195578"]
 
-# MBD 统一端点判型（plant3d-web#103）：本样例库的 /1PTU-INST23 里是复制进去的反应堆冷却剂工艺管与设备
-# （Copy-of-1RCS…，通径 20–150），只有 /1TTU-INST23 是仪表管。EM9 管道规则（字高比例 3.0 等）为小口径仪表管设计，
-# 所以管道只把 1TTU 站点判成 em9_pipe；其余规则与缺省表（PML getmbdtype）相同。写了 rules 就整表替换缺省表。
+# MBD 统一端点判型（plant3d-web#103 / #151）：
+# 缺省判型表（default_mbd_type_rules）有意比 PML getmbdtype 更宽——未配置 [mbd_type_rules] 时，电气、暖通与
+# 无关键字站点的 BRAN / EQUI 也按 EM4 管道 / EM4 设备出图（2026-11-23 #151 决定保持较宽缺省表，由各项目配置
+# 按需收窄）。本样例库的 /1PTU-INST23 里是复制进去的反应堆冷却剂工艺管与设备（Copy-of-1RCS…，通径 20–150），
+# 只有 /1TTU-INST23 是仪表管。EM9 管道规则（字高比例 3.0 等）为小口径仪表管设计，所以管道只把 1TTU 站点判成
+# em9_pipe；其余规则与缺省表相同。写了 rules 就整表替换缺省表。
 [mbd_type_rules]
 
 [[mbd_type_rules.rules]]

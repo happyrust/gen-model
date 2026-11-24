@@ -98,6 +98,7 @@ $ErrorActionPreference = 'Stop'
 $suiteDir = $PSScriptRoot
 $repo = (Resolve-Path -LiteralPath (Join-Path $suiteDir '..\..\..')).Path
 . (Join-Path $suiteDir '..\LinkageE3dCommon.ps1')
+. (Join-Path $suiteDir 'SuiteProcessTree.ps1')
 
 function Stop-With([int]$code, [string]$message) { Write-Host $message; exit $code }
 function Split-List([string[]]$items) { @($items | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
@@ -444,11 +445,16 @@ try {
         $timedOut = $false
         $out = [IO.FileStream]::new($console, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
         $err = [IO.FileStream]::new("$console.stderr", [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+        $ownedPids = [System.Collections.Generic.HashSet[int]]::new()
         try {
             $proc = [Diagnostics.Process]::Start($psi)
+            [void]$ownedPids.Add([int]$proc.Id)
             $copyOut = $proc.StandardOutput.BaseStream.CopyToAsync($out)
             $copyErr = $proc.StandardError.BaseStream.CopyToAsync($err)
             while (-not $proc.HasExited) {
+                foreach ($descPid in (Get-DescendantProcessIds -SeedPids @($ownedPids) -ProcessTable (Get-LiveProcessTable))) {
+                    [void]$ownedPids.Add($descPid)
+                }
                 Start-Sleep -Milliseconds 1000
                 if (((Get-Date) - $stepStart).TotalSeconds -gt $TimeoutSecs) {
                     $timedOut = $true
@@ -461,23 +467,44 @@ try {
             $rc = $proc.ExitCode
         }
         finally { $out.Dispose(); $err.Dispose() }
-        # 会话收干净了没有：只收这一批开始之后起的进程
-        $left = @()
-        for ($i = 0; $i -lt 30; $i++) { $left = @(Get-E3dProcesses | Where-Object { try { $_.StartTime -ge $t0 } catch { $false } }); if (-not $left.Count) { break }; Start-Sleep -Seconds 2 }
+        $driverLog = Get-ChildItem -LiteralPath $stepDir -Recurse -Filter driver.log -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+        $driverDetachedPids = @()
+        if ($driverLog) {
+            $driverLogText = try { [string](Get-Content -LiteralPath $driverLog.FullName -Raw -Encoding UTF8) } catch { '' }
+            $driverDetachedPids = @(Get-DriverDetachedPids -DriverLogText $driverLogText)
+            foreach ($dp in $driverDetachedPids) { [void]$ownedPids.Add($dp) }
+        }
+        # 会话收干净了没有（GitHub #326）：只收本步驱动器父子进程树与 driver.log 记下的自有 E3D 进程，
+        # 不再凭起始时间认进程；入口之外打开的 E3D 绝不强行结束，只记入告警与结果。
+        $leftOwned = @()
+        $externalE3d = @()
+        for ($i = 0; $i -lt 30; $i++) {
+            $liveE3d = @(Get-E3dProcesses)
+            if (-not $liveE3d.Count) { $leftOwned = @(); $externalE3d = @(); break }
+            $procTable = Get-LiveProcessTable
+            $split = Split-SuiteE3dProcesses -LiveE3d $liveE3d -ProcessTable $procTable -TrackedOwnedPids @($ownedPids) -DetachedPids $driverDetachedPids -StepStart $stepStart
+            $leftOwned = @($split.Owned)
+            $externalE3d = @($split.External)
+            if (-not $leftOwned.Count) { break }
+            Start-Sleep -Seconds 2
+        }
         $killed = 0
-        foreach ($proc2 in $left) { try { Stop-Process -Id $proc2.Id -Force; $killed++ } catch { } }
+        foreach ($proc2 in $leftOwned) { try { Stop-Process -Id $proc2.Id -Force; $killed++ } catch { } }
         $secs = [math]::Round(((Get-Date) - $stepStart).TotalSeconds)
         $sesAfter = Get-AllSesno
 
         $reasons = New-Object System.Collections.Generic.List[string]
         $warnings = New-Object System.Collections.Generic.List[string]
+        $externalE3dLabels = @($externalE3d | ForEach-Object { $_.Name + ':' + $_.Id })
+        if ($externalE3dLabels.Count) {
+            $warnings.Add("检测到入口之外的 E3D 进程（未触碰）：$($externalE3dLabels -join '、')")
+        }
         if ($timedOut) { $reasons.Add("超过 $TimeoutSecs 秒，已收掉") }
         elseif ($rc -ne 0) { $reasons.Add("驱动器退出码 $rc") }
         # 不用「if 当表达式」赋值：日志只剩 BOM 时 Get-Content -Raw 给空串，经 if 表达式会变成 $null（requests\T2-02）
         $logText = ''
         if (Test-Path -LiteralPath $p.log) { $logText = [string](Get-Content -LiteralPath $p.log -Raw -Encoding UTF8) }
         if ($null -eq $logText) { $logText = '' }
-        $driverLog = Get-ChildItem -LiteralPath $stepDir -Recurse -Filter driver.log -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
         $e3dExit = $null
         if ($driverLog) {
             $exitLine = Select-String -LiteralPath $driverLog.FullName -Pattern 'detached pid=\d+ exit=(\d+)' | Select-Object -Last 1
@@ -585,7 +612,7 @@ try {
         $results.Add([pscustomobject][ordered]@{
                 index = $p.index; spec = $p.spec; kind = $p.kind; dbs = $p.dbs; verdict = $verdict; reasons = @($reasons); warnings = @($warnings)
                 seconds = $secs; exit = $rc; e3d_exit = $e3dExit; crash_dumps_removed = $dumpsRemoved; timed_out = $timedOut; done_marker = [bool]$markerSeen; error_lines = $errorLines.Count
-                sesno_before = $sesBefore; sesno_after = $sesAfter; refs = $refs; opened_project = $opened; killed_leftover = $killed
+                sesno_before = $sesBefore; sesno_after = $sesAfter; refs = $refs; opened_project = $opened; killed_leftover = $killed; external_e3d = @($externalE3dLabels)
                 macro = $p.macro; log = $p.log; rvm = $p.rvm; snapshot = $snapshot; element = $p.element; driver = $stepDir
             })
         Add-Content -LiteralPath $journal -Encoding utf8 -Value ("{0}`t{1}`t{2}`t{3}`t{4}`t{5}`t{6}`t{7}s`t{8}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Who, $Label, $p.index, $p.kind, $verdict, $sesNote, $secs, $p.spec)

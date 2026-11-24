@@ -18,7 +18,7 @@ use super::direct_tree::{DirectTreeService, TreeStore};
 use super::group_exec;
 use super::group_write::{GroupWriteOp, Skipped, ValidatedBatch, plan_stages, validate_ops};
 
-/// 一批分组写的结果：已提交的库、建出来的容器、写进去的成员、跳过的条目与错误。
+/// 一批分组写的结果：已提交的库、建出来的容器、写进去的成员、规则回执、跳过的条目与错误。
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct GroupWriteReport {
     /// 已提交的库号，按提交顺序。跨库没有两阶段提交，失败即停，这里就是「真落了」的那几个库。
@@ -27,6 +27,9 @@ pub struct GroupWriteReport {
     pub created: Vec<(usize, String)>,
     /// `(原批次下标, GPITEM 的 refno 的 pdms 串, 是否新建)`；`inserted = false` 表示目标早已在组里。
     pub added: Vec<(usize, String, bool)>,
+    /// `(原批次下标, 写入规则的 GPSET refno 的 pdms 串)`；未执行 `SetRules` 时省略以保持向后兼容。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules_set: Vec<(usize, String)>,
     /// 放行但执行时判定可跳过的条目：`(原批次下标, 原因)`，原因与读侧坏槽同一套口径。
     pub skipped: Vec<(usize, &'static str)>,
     /// `(出错的那条 op，库号，错误文本)`；不属于某一条 op 的失败（打开库 / 提交）下标为 `None`。
@@ -46,18 +49,30 @@ pub async fn run(
     template_dir: &Path,
     ops: Vec<GroupWriteOp>,
 ) -> anyhow::Result<GroupWriteReport> {
+    run_with_progress(tree, template_dir, ops, |_| {}).await
+}
+
+/// 与 [`run`] 相同，并在关键阶段切换时回调 `on_stage`（`"validating"` → `"writing"` → `"done"`）。
+pub async fn run_with_progress(
+    tree: std::sync::Arc<DirectTreeService>,
+    template_dir: &Path,
+    ops: Vec<GroupWriteOp>,
+    on_stage: impl Fn(&str) + Send + 'static,
+) -> anyhow::Result<GroupWriteReport> {
     let template_dir = template_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || run_blocking(&tree, &template_dir, ops))
+    tokio::task::spawn_blocking(move || run_blocking(&tree, &template_dir, ops, &on_stage))
         .await
         .map_err(|error| anyhow::anyhow!("分组写任务异常结束: {error}"))?
 }
 
-/// [`run`] 的同步主体：读库校验、拆阶段、执行，全在阻塞线程里做完。
+/// [`run`] 的同步主体：读库校验、拆阶段、执行、失效读视图缓存，全在阻塞线程里做完。
 fn run_blocking(
     tree: &DirectTreeService,
     template_dir: &Path,
     ops: Vec<GroupWriteOp>,
+    on_stage: &dyn Fn(&str),
 ) -> anyhow::Result<GroupWriteReport> {
+    on_stage("validating");
     // 校验必须读**树服务钉住的那只**视图，不能另取一次 `MdbReadProvider::shared(..).view()`：
     // `view()` 不是纯读——它每次都会对已打开的源比 `is_current()`，文件变了就整只换掉
     // `current`（`mdb_read_store.rs:308-322`）。树服务是在 `open` 时取视图、之后一直钉着
@@ -92,12 +107,24 @@ fn run_blocking(
         .into_iter()
         .map(|(dbnum, file, _sesno)| (dbnum, file))
         .collect();
+    on_stage("writing");
     let report = group_exec::execute(
         template_dir,
         move |dbnum| db_file.get(&dbnum).cloned(),
         &stages,
         &skipped,
     )?;
+    // 写提交成功后立刻失效已提交库在共享读视图里的缓存，消除写后读旧窗口。
+    for &dbnum in &report.committed {
+        if let Err(error) =
+            super::mdb_read_store::invalidate_cached(tree.project(), tree.mdb(), dbnum)
+        {
+            log::warn!(
+                "分组写提交 dbnum={dbnum} 后刷新共享读视图缓存失败（不影响已提交数据）: {error:#}"
+            );
+        }
+    }
+    on_stage("done");
     Ok(GroupWriteReport {
         committed: report.committed,
         created: report
@@ -109,6 +136,11 @@ fn run_blocking(
             .added
             .into_iter()
             .map(|added| (added.index, added.item.to_pdms_str(), added.inserted))
+            .collect(),
+        rules_set: report
+            .rules_set
+            .into_iter()
+            .map(|entry| (entry.index, entry.gpset.to_pdms_str()))
             .collect(),
         skipped: report
             .skipped

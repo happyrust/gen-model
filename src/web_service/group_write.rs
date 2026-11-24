@@ -145,9 +145,6 @@ pub async fn group_write_start(
     if req.ops.is_empty() {
         return Err(ApiError::bad_request("ops 不能为空"));
     }
-    if group_write_busy(state.tasks) {
-        return Err(ApiError::conflict("已有一批分组写在进行"));
-    }
     let op_count = req.ops.len();
     let ops = req
         .ops
@@ -155,11 +152,17 @@ pub async fn group_write_start(
         .map(GroupWriteOpDto::into_op)
         .collect::<Result<Vec<_>, ApiError>>()?;
     let task_id = TaskRegistry::new_task_id("group-write");
-    state.tasks.insert_running_group_write(
-        &task_id,
-        &state.identity.project,
-        json!({ "ops": op_count }),
-    );
+    if state
+        .tasks
+        .try_insert_running_group_write(
+            &task_id,
+            &state.identity.project,
+            json!({ "ops": op_count }),
+        )
+        .is_err()
+    {
+        return Err(ApiError::conflict("已有一批分组写在进行"));
+    }
     let tasks = state.tasks;
     let task = task_id.clone();
     let state = state.clone();
@@ -185,7 +188,7 @@ pub async fn group_write_start(
     Ok((StatusCode::ACCEPTED, Json(json!({ "task_id": task_id }))))
 }
 
-/// 任务体：拿当前冻结会话的树服务与模板目录，交给 [`group_write_task::run`]。
+/// 任务体：拿当前冻结会话的树服务与模板目录，交给 [`group_write_task::run_with_progress`]。
 async fn run_group_write(
     state: &AppState,
     task_id: &str,
@@ -194,7 +197,11 @@ async fn run_group_write(
     state.tasks.set_stage(task_id, "validating");
     let tree = state.direct_tree.get().await?;
     let template_dir = group_write_task::template_dir()?;
-    let report = group_write_task::run(tree, template_dir, ops).await?;
-    state.tasks.set_stage(task_id, "done");
+    let tasks = state.tasks;
+    let task = task_id.to_string();
+    let report = group_write_task::run_with_progress(tree, template_dir, ops, move |stage| {
+        tasks.set_stage(&task, stage);
+    })
+    .await?;
     Ok(report)
 }

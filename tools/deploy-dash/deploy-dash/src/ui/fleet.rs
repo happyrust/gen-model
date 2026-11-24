@@ -43,8 +43,8 @@ pub const DIM_OPACITY: f32 = 0.4;
 pub const BAR_H: f32 = 32.0;
 
 const SHORTCUT_KEYS: [&str; 9] = ["ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7", "ctrl-8", "ctrl-9"];
-const TOKEN_HINT_NEW: &str = "在服务器上运行 deploy-dash --agent show-token 抄下来";
-const TOKEN_HINT_SAVED: &str = "已保存，留空不改，重新输入可替换";
+const PASSWORD_HINT_NEW: &str = "默认 admin（如服务器改过密码请填新密码）";
+const PASSWORD_HINT_SAVED: &str = "已保存，留空不改，重新输入可替换";
 const UPGRADE_KEY_HINT_NEW: &str = "可空：留空 = 免密钥推送（服务器要求密钥时才需要填）";
 const UPGRADE_KEY_HINT_SAVED: &str = "已保存，留空不改，重新输入可替换；清除 = 免密钥推送";
 
@@ -494,7 +494,8 @@ pub struct ServerForm {
     pub name: Entity<InputState>,
     pub address: Entity<InputState>,
     pub port: Entity<InputState>,
-    pub token: Entity<InputState>,
+    pub username: Entity<InputState>,
+    pub password: Entity<InputState>,
     pub upgrade_key: Entity<InputState>,
     pub note: Entity<InputState>,
 }
@@ -509,36 +510,46 @@ impl ServerForm {
             name: input(window, cx, "例如 二楼机房"),
             address: input(window, cx, "主机名或 IP，可以带 :端口"),
             port: input(window, cx, &DEFAULT_PORT.to_string()),
-            token: cx.new(|cx| InputState::new(window, cx).masked(true).placeholder(TOKEN_HINT_NEW)),
+            username: input(window, cx, "默认 admin"),
+            password: cx.new(|cx| InputState::new(window, cx).masked(true).placeholder(PASSWORD_HINT_NEW)),
             upgrade_key: cx.new(|cx| InputState::new(window, cx).masked(true).placeholder(UPGRADE_KEY_HINT_NEW)),
             note: input(window, cx, "可空"),
         }
     }
 
-    /// 读出表单（令牌和升级密钥原样交给 `fleet_state::validate_form`，不进日志）。
+    /// 读出表单（密码和升级密钥原样交给 `fleet_state::validate_form`，不进日志）。
     pub fn read(&self, auto_upgrade: bool, cx: &App) -> FormInput {
         let v = |s: &Entity<InputState>| s.read(cx).value().to_string();
         FormInput {
             name: v(&self.name),
             address: v(&self.address),
             port: v(&self.port),
-            token: v(&self.token),
+            username: v(&self.username),
+            password: v(&self.password),
+            token: String::new(),
             upgrade_key: v(&self.upgrade_key),
             auto_upgrade,
             note: v(&self.note),
         }
     }
 
-    /// 开始添加（`None`）或编辑：填名称、地址、端口、备注；令牌和升级密钥框永远清空，只换提示。
-    pub fn load(&self, entry: Option<(&str, &str, u16, &str, bool, bool)>, window: &mut Window, cx: &mut App) {
-        let (name, address, port, note, has_token, has_upgrade_key) = entry.unwrap_or(("", "", DEFAULT_PORT, "", false, false));
+    /// 开始添加（`None`）或编辑：填名称、地址、端口、账号、备注；密码和升级密钥框永远清空，只换提示。
+    pub fn load(&self, entry: Option<(&str, &str, u16, &str, &str, bool, bool)>, window: &mut Window, cx: &mut App) {
+        let (name, address, port, username, note, has_auth, has_upgrade_key) = entry.unwrap_or(("", "", DEFAULT_PORT, "admin", "", false, false));
         let port = if port == DEFAULT_PORT { String::new() } else { port.to_string() };
-        for (state, value) in [(&self.name, name.to_string()), (&self.address, address.to_string()), (&self.port, port), (&self.note, note.to_string())] {
+        let username = if username.trim().is_empty() { "admin".to_string() } else { username.to_string() };
+        for (state, value) in [
+            (&self.name, name.to_string()),
+            (&self.address, address.to_string()),
+            (&self.port, port),
+            (&self.username, username),
+            (&self.note, note.to_string()),
+        ] {
             state.update(cx, |s, cx| s.set_value(value, window, cx));
         }
-        self.token.update(cx, |s, cx| {
+        self.password.update(cx, |s, cx| {
             s.set_value("", window, cx);
-            s.set_placeholder(if has_token { TOKEN_HINT_SAVED } else { TOKEN_HINT_NEW }, window, cx);
+            s.set_placeholder(if has_auth { PASSWORD_HINT_SAVED } else { PASSWORD_HINT_NEW }, window, cx);
         });
         self.upgrade_key.update(cx, |s, cx| {
             s.set_value("", window, cx);
@@ -546,9 +557,9 @@ impl ServerForm {
         });
     }
 
-    /// 保存或取消之后清掉令牌与升级密钥框：明文不在界面状态里多留。
+    /// 保存或取消之后清掉密码与升级密钥框：明文不在界面状态里多留。
     pub fn clear_token(&self, window: &mut Window, cx: &mut App) {
-        self.token.update(cx, |s, cx| s.set_value("", window, cx));
+        self.password.update(cx, |s, cx| s.set_value("", window, cx));
         self.upgrade_key.update(cx, |s, cx| s.set_value("", window, cx));
     }
 }
@@ -698,12 +709,12 @@ fn form_field(t: &Tokens, view: &DrawerView, which: Field, label: &'static str, 
 }
 
 fn form_block(t: &Tokens, view: &DrawerView, form: &ServerForm, on: &OnFleet) -> AnyElement {
-    let (has_token, has_upgrade_key) = match view.mode {
+    let (has_auth, has_upgrade_key) = match view.mode {
         FormMode::Editing { has_token, has_upgrade_key, .. } => (has_token, has_upgrade_key),
         _ => (false, false),
     };
     let title = if matches!(view.mode, FormMode::Adding) { "添加服务器" } else { "编辑服务器" };
-    let token_hint = if has_token { TOKEN_HINT_SAVED } else { TOKEN_HINT_NEW };
+    let password_hint = if has_auth { PASSWORD_HINT_SAVED } else { PASSWORD_HINT_NEW };
     let key_hint = match (has_upgrade_key, &view.editing_key_id) {
         (true, Some(kid)) => format!("已保存升级密钥（指纹 {kid}）；留空不改，重新输入可替换"),
         (true, None) => UPGRADE_KEY_HINT_SAVED.to_string(),
@@ -741,11 +752,20 @@ fn form_block(t: &Tokens, view: &DrawerView, form: &ServerForm, on: &OnFleet) ->
         .child(form_field(
             t,
             view,
-            Field::Token,
-            "令牌",
-            !has_token,
-            Some(token_hint.into()),
-            Input::new(&form.token).content_type(InputContentType::Password).aria_label("服务器 令牌"),
+            Field::Username,
+            "账号",
+            false,
+            Some("默认 admin".into()),
+            Input::new(&form.username).aria_label("服务器 账号"),
+        ))
+        .child(form_field(
+            t,
+            view,
+            Field::Password,
+            "密码",
+            !has_auth,
+            Some(password_hint.into()),
+            Input::new(&form.password).content_type(InputContentType::Password).aria_label("服务器 密码"),
         ))
         .child(form_field(t, view, Field::UpgradeKey, "升级密钥（可空）", false, Some(key_hint), upgrade_control))
         .child(

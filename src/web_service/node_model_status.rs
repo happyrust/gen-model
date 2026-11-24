@@ -19,6 +19,7 @@ use crate::data_interface::batch_scheduler::NodeOrigin;
 use crate::data_interface::batch_worker::BatchFailurePeek;
 use crate::data_interface::direct_tree::DirectTreeService;
 use crate::data_interface::node_generate_ingest::{GateRefusal, Probes, QueueFact, ScopeFact};
+use crate::data_interface::tidb_manager::AiosDBManager;
 use crate::fast_model::node_model_status::{NodeDataIngest, NodeModelStatus, NodeStatusError};
 use crate::web_service::handlers::{ProjectReq, resolve_identity};
 use crate::web_service::{ApiError, AppState};
@@ -50,7 +51,7 @@ fn invalid_refno(message: impl Into<String>) -> ApiError {
 /// 「数据」一块的生产取法。房间初始化门不放宽（`allow_degraded = false`），执行范围按请求的 MDB 解，
 /// 再过扫描入队用的同一个谓词（监听 / 调试限定、别的项目）：预检说「可以排」的，扫描不会因为范围再把它划掉。
 struct LiveProbes<'a> {
-    state: &'a AppState,
+    mgr: &'a AiosDBManager,
     project: &'a str,
     mdb: &'a str,
 }
@@ -70,8 +71,8 @@ impl Probes for LiveProbes<'_> {
     }
 
     async fn scope(&self, db_type: &str, dbnum: u32) -> ScopeFact {
-        match self.state.mgr.update_scope(Some(self.mdb)).await {
-            Ok(scope) => match self.state.mgr.exclusion(&scope, self.project, db_type, dbnum) {
+        match self.mgr.update_scope(Some(self.mdb)).await {
+            Ok(scope) => match self.mgr.exclusion(&scope, self.project, db_type, dbnum) {
                 None => ScopeFact::Admitted,
                 Some(exclusion) => ScopeFact::OutOfScope(exclusion.detail),
             },
@@ -84,6 +85,18 @@ impl Probes for LiveProbes<'_> {
     }
 }
 
+/// 进程内复用（供 HTTP 与 Python 绑定同源调用）：按给定 `AiosDBManager` 组装生产取法后执行节点模型状态与预检。
+pub async fn node_model_status_for_manager(
+    mgr: &AiosDBManager,
+    tree: Arc<DirectTreeService>,
+    node: RefNo,
+    project: &str,
+    mdb: &str,
+) -> Result<NodeModelStatus, NodeStatusError> {
+    let probes = LiveProbes { mgr, project, mdb };
+    crate::fast_model::node_model_status::node_model_status(tree, node, &probes).await
+}
+
 /// GET /api/v1/node/model-status?refno=a/b
 pub async fn node_model_status(
     State(state): State<AppState>,
@@ -92,12 +105,7 @@ pub async fn node_model_status(
     let identity = resolve_identity(&state, &req.identity)?;
     let node = parse_node(req.refno.as_deref())?;
     let tree = direct_tree(&state).await?;
-    let probes = LiveProbes {
-        state: &state,
-        project: &identity.project,
-        mdb: &identity.mdb,
-    };
-    crate::fast_model::node_model_status::node_model_status(tree, node, &probes)
+    node_model_status_for_manager(&state.mgr, tree, node, &identity.project, &identity.mdb)
         .await
         .map(Json)
         .map_err(status_error)
@@ -118,7 +126,7 @@ pub async fn node_data_ingest(
     };
     let tree = direct_tree(&state).await?;
     let probes = LiveProbes {
-        state: &state,
+        mgr: &state.mgr,
         project: &identity.project,
         mdb: &identity.mdb,
     };

@@ -317,32 +317,6 @@
   - 离线单测：`increment_replay-nondesi.exe --skip replay_cases_land_in_sync_and_match_their_expectations` → **10 passed / 0 failed**（0.01s）；
   - L2 实测（`AIOS_REPLAY_STRICT_KEYS=1` + `shadow-ams-nondesi`）：在主线 `aios-database-e3d89.exe` 上打通 `t5-nondesi-c4-verify`（PASS，111.8s）与 `t5-cata-c1-w2-merged`（PASS，116.6s），并在 `t5-cata-c1-verify` 捕获目录前移后 `GENERATION_INPUT_CACHE` 复用陈旧 `DbSet` 的实质缺陷；配合修复版 `aios-database-catacache.exe` 三链全绿：`t5-cata-c1-verify`（121.8s，三态 E3D 3.1 RVM L4 `p95 ≤ 0.004 mm / Hausdorff ≤ 0.016 mm`）、`t5-nondesi-c4-verify`（120.5s）、`t5-cata-c1-w2-merged`（123.5s）。
 
-### 跨库交接与模型输入缓存：追踪预开对等 live 设计库会话、禁止 `generate_refs` 丢弃现算快照，并在跨库交接前主动逐出缓存与作废旧回执（GitHub #337）
-
-- **为什么**：在 APS 双库同时监听（管道库 `250132` + 支撑库 `250104`）实测跨库 `COMPRE` 交接（`D11-compre-target-deleted`、`C3-compre-hstu-xdb`）时捕获两层叠加静默失效：当 `250132` 前移（如 `41→42` 删除被支撑支管）并交接 `250104@15` 重建 `/PS-01-00194` 时，① `build_set` 通过 `set.add_db` 预开的对等 live `DESI` 库未进 `dependency_sessions`，`GENERATION_INPUT_CACHE` 等三缓存命中时未核对其是否前移（且 `from_frozen_source` 因 `generation_identity.is_some()` 跳过核对），复用仍钉在 `250132@41` 的陈旧 `DbSet`；② 即使 `produce_slices` 现算出新的 `300 mm` 几何并装进 `memory_snapshots`，`persist_memory_batch → generate_refs` 因 `ModelTarget` 不含对等设计库、与 `ModelMemoryStore` 中 `250104@15` 旧回执逐位相等而误入 `cached` 短路，直接丢弃现算快照重盖旧章，导致输出几何差 `0/0/0`、与 E3D 3.1 RVM 偏差 `16.285 mm`（GitHub #337）。
-- **改**：
-  - `src/fast_model/e3d_model_service.rs`：为 `GenerationInput` 与 `CachedWindowInputs` 新增独立 `peer_sessions: Arc<BTreeMap<u32, u32>>`（不污染 `dependency_sessions` 与目录水位语义），`build_set_with_peers` 对每个预开 live 对等库（`pin.dbnum != target_dbnum && pin.sesno.is_none()`）经带 `FileStamp` 缓存的 `latest_source_version_of_file` 定格打开会话并记录；`generation_input` / `historical_input` / `UnitDeltaProducer::open` 命中时统一走 `generation_input_still_current`（仅整套冻结初始化 `!service.frozen_file_digests.is_empty()` 跳过）；新增 `forget_generation_inputs_for_peer_db`；`generate_refs` 仅在 `memory_snapshots.is_none()` 时允许 `cached` 短路；新增 3 项 L0 单测；
-  - `src/data_interface/cross_db_handoff.rs`：`hand_off_one` 入队 `ModelOnly` 前主动调用 `forget_generation_input(dbnum)`、`forget_generation_inputs_for_peer_db(source_dbnum)` 及 `ModelMemoryStore::invalidate_receipt(ProjectionScope::Current, root)`。
-- **验证**：
-  - L0 单测：`e3d_model_service::tests::` **78 passed / 0 failed**（0.07s）、`cross_db_handoff::tests::` **4 passed / 0 failed**（0.00s），合计 **82/82 PASS**；
-  - APS 双库 L2 + E3D 3.1 RVM 表面对拍（真实 E3D 3.1 23+22 步录制归档 + per-SUPPO `exportnp:` RVM 快照，隔离程序 `aios-database-peer332.exe` vs 修前 `aios-database-rollup6.exe`）：
-    - `t5-332-aps-xdb-handoff-verify`（**PASS**，254.64s）：修前在 `D11-compre-target-deleted`（`41→42`）复现红（`0/0/0`、RVM `L3 AABB 16.285 mm`）；修后 `D11-compre-target-deleted`（`moved=1/0/0, max_dz=+16.289 mm`，RVM `AABB max 0.028 mm / p95 0.039 mm`）、`S4-compre-target-recreated`（`250104` 15s 零任务 + RVM PASS）、`teardown`（还原逐行相等 + RVM PASS）及 `C3-compre-hstu-xdb` apply & restore（双根 `max_dz=±34.695 mm`，`/PS-01-00194` & `/PS-01-00195` RVM 全绿 + 还原逐行相等）全部 PASS；
-    - `t5-332-aps-null-verify`（**PASS**，254.60s）：`A2-anci-compre-null`、`A2-anci-compre-null-bore`、`A2-anci-compre-null-dn100` 3 例 + 5 态 E3D 3.1 RVM（`AABB ≤ 0.028 mm / p95 ≤ 0.039 mm`）全部 PASS。
-
-### 模型生成输入缓存：目录库前移后校验并逐出持有旧目录会话的 `DbSet`（消除设计库未变时目录级联复用旧几何的静默缺陷）
-
-- **为什么**：`e3d_model_service::GENERATION_INPUT_CACHE`（以及 `HISTORICAL_INPUT_CACHE`、`WINDOW_PLAN_CACHE`）此前仅以 `(dbnum, source_sesno, design_file_identity)` 为键，缓存命中后不核对 `GenerationInput.dependency_sessions` 里经 `E3dDbResolver` 懒开的 CATA 目录库是否已前移到新会话。当设计库停在同一 `sesno`、而目录库连续两次变化（或设计库经历过任意一次常规增量后再改目录）时，目录级联排出的 `ModelOnly` 任务会命中缓存里仍打开着旧目录会话的 `DbSet`（及其 `element_cache`），静默用旧目录参数重算并把新目录落款盖成「已追平」，导致模型永久停留在旧尺寸。L2 实测 `t5-cata-c1-verify`（Paragon `db5052` `191→192→193`、`db8000` 停在 `1174`）在 `192→193` 还原步复现了该缺陷：`24384/33563` 的 `world_aabb.mins[0]` 仍停在 `192` 的 `9336.26` 而未回到 `1174` 基线的 `9365.31`。
-- **改**：
-  - `src/fast_model/e3d_model_service.rs`：新增 `dependency_sessions_match_current` / `dependency_sessions_still_current` / `dependency_sessions_reference_any`、`DbnumLru::remove_key` / `forget_where`、`WindowPlanCache::remove_key` / `forget_where` 与 `forget_generation_inputs_for_catalogues`；`generation_input`、`historical_input` 与 `UnitDeltaProducer::open` 在活服务（非冻结初始化快照）命中缓存时复用带 `FileStamp` 缓存的 `latest_source_version_of_file` 校验全部已打开依赖库会话，发现任一依赖库前移或不可读即在锁外释放旧 `DbSet` 并重建；新增 2 项单测；
-  - `src/fast_model/historical_input.rs`：新增 `HistoricalInputLru::forget_key` / `forget_where`（锁外 drop `OnceCell`）及 1 项单测；
-  - `src/data_interface/model_coverage.rs`：`reconcile_catalogue_group` 发现 `!stale.is_empty()` 时在目录级联排工前主动调用 `forget_generation_inputs_for_catalogues(&stale)`，与命中时校验构成双层防护。
-- **验证**：
-  - L0 单测：`cargo test --offline --lib -- historical_input::tests:: dependency_sessions_match_current dbnum_lru_remove_key model_coverage::tests::` → **28 passed / 0 failed**（0.37s）；
-  - L2 实测（隔离程序 `aios-database-catacache.exe` + `increment_replay-nondesi.exe` + `shadow-ams-nondesi`，`AIOS_REPLAY_STRICT_KEYS=1`）：
-    - `t5-cata-c1-verify`（`CT-C1` `db5052 191→192→193`、`db8000` 零写入 + `c1-02/04/06` 三态 E3D 3.1 RVM 表面对拍）：由红转绿 **PASS**（121.8s；`192→193` 主动释放 1 份陈旧输入缓存，`24384/33561` 精准 `moved=1/0/0 max 位移 [0.0, 0.0, -50.0]`，9 行与 `1174` 逐行相等，三态 L4 表面误差均 `p95 ≤ 0.004 mm / Hausdorff ≤ 0.016 mm`）；
-    - `t5-nondesi-c4-verify`（`CT-C4` 孤立目录件）：**PASS**（120.5s，零回归）；
-    - `t5-cata-c1-w2-merged`（`CT-W2 + CT-C1` 并窗净抵消 + `c1-06` RVM）：**PASS**（123.5s，零回归）。
-
 ## 未发布（分支 `fix/durable-hydrate-multi-root-epoch`，2026-11-21）
 
 ### 修复同库多根批量回读自抬 `commit_epochs` 导致第 2+ 根必然误回退
@@ -372,7 +346,6 @@
     - `t4-room-rename-xdb-fresh`（PASS，438.3s）：`dbnum=8000` 清扫由 `756 根 / 22,755 ms & 26,736 ms` 降至 `1 根 / 23 ms & 36 ms`（提速 989× / 743×），`@665`（235/235/4578）与 `@667`（236/236/4579）三表与全新初始化逐行相等；
     - `ams8000-equi-room-cross`（PASS，315.3s）：单库跨房位移、953 根整库重建逐边对拍与预算门（ok 3 / warn 1 / fail 0）零回归。
 
-
 ### 增量规划元数据门：接入 `UdaCatalog` 按 `UTYP` 放行非数值型 UDA 归入 `UnreadAttribute`，配合 `e3d-model` 顺序无关快筛清零 UDA 过度重建（GitHub #331）
 
 - **为什么**：Core3D `IDCHNG` 对所有 UDA 一律返回类别 0（不重画），而我方几何生成器里唯一读取 UDA 的通道是目录表达式 `ParamEnv::uda_number`（只对 `REAL`/`INT` 等数值型 UDA 如 `:HXYsize` 返回数，对 `TEXT`/`WORD`/`LOG`/`REF` 恒返 `None`）。此前 `change_metadata_tier` 未接入 UDA 字典，导致仅改非数值型 UDA（`A10-uda-text` `:EQNA`、`A10-uda-unset`、`A10-uda-member` `:MDSComment`、`A10-uda-zone-reset` `:G_ICS`/`:FABTARGET`）过不了元数据门、照旧做祖先闭包种子，触发整根或隐含管白算重建；另同窗清空 UDA 再按原值填回会改变显式流槽位顺序，触发 `e3d-model::element_diff` 误亮 `opaque` 致容器整棵子树保守级联（`W2-uda-all-back`、`W2-uda-zone-reset-merged`，GitHub #331）。
@@ -385,6 +358,32 @@
   - L2 实测（真实 E3D 3.1 12 步 T3 UDA 会话归档 `replay-331/ams8000_0001.t3uda`，`1301→1324`，`increment_replay-rollup6.exe` 对照修前 `aios-database-rollup6.exe` vs 修后 `aios-database-331.exe`）：
     - `t5-331-uda-split-verify`（`A10-uda-text` / `A10-uda-unset` / `A10-uda-member` / `A10-uda-zone-reset`，10 步 `1303→1323`）：修前在 `1303→1305` 复现红（`root_regen=1, unread_attribute=0`，`24384/33674` 误进交付）；修后 10 步全绿 **PASS**（384.78s，全步 `touched=0, regen=0, unread_attribute=1, cascades=0, unit_count=0`）；
     - `t5-331-uda-merged-verify`（`W2-uda-all-back` `1303→1311` + `W2-uda-zone-reset-merged` `1317→1321`）：修前在 `1303→1311` 复现红（`cascades=1, regen=1, root_regen=1, unchanged=0`）；修后 3 窗全绿 **PASS**（174.99s，两端清空再填回并窗均 `unchanged=1, cascades=0, regen=0, root_regen=0, unit_count=0`）。
+
+### 跨库交接与模型输入缓存：追踪预开对等 live 设计库会话、禁止 `generate_refs` 丢弃现算快照，并在跨库交接前主动逐出缓存与作废旧回执（GitHub #337）
+
+- **为什么**：在 APS 双库同时监听（管道库 `250132` + 支撑库 `250104`）实测跨库 `COMPRE` 交接（`D11-compre-target-deleted`、`C3-compre-hstu-xdb`）时捕获两层叠加静默失效：当 `250132` 前移（如 `41→42` 删除被支撑支管）并交接 `250104@15` 重建 `/PS-01-00194` 时，① `build_set` 通过 `set.add_db` 预开的对等 live `DESI` 库未进 `dependency_sessions`，`GENERATION_INPUT_CACHE` 等三缓存命中时未核对其是否前移（且 `from_frozen_source` 因 `generation_identity.is_some()` 跳过核对），复用仍钉在 `250132@41` 的陈旧 `DbSet`；② 即使 `produce_slices` 现算出新的 `300 mm` 几何并装进 `memory_snapshots`，`persist_memory_batch → generate_refs` 因 `ModelTarget` 不含对等设计库、与 `ModelMemoryStore` 中 `250104@15` 旧回执逐位相等而误入 `cached` 短路，直接丢弃现算快照重盖旧章，导致输出几何差 `0/0/0`、与 E3D 3.1 RVM 偏差 `16.285 mm`（GitHub #337）。
+- **改**：
+  - `src/fast_model/e3d_model_service.rs`：为 `GenerationInput` 与 `CachedWindowInputs` 新增独立 `peer_sessions: Arc<BTreeMap<u32, u32>>`（不污染 `dependency_sessions` 与目录水位语义），`build_set_with_peers` 对每个预开 live 对等库（`pin.dbnum != target_dbnum && pin.sesno.is_none()`）经带 `FileStamp` 缓存的 `latest_source_version_of_file` 定格打开会话并记录；`generation_input` / `historical_input` / `UnitDeltaProducer::open` 命中时统一走 `generation_input_still_current`（仅整套冻结初始化 `!service.frozen_file_digests.is_empty()` 跳过）；新增 `forget_generation_inputs_for_peer_db`；`generate_refs` 仅在 `memory_snapshots.is_none()` 时允许 `cached` 短路；新增 3 项 L0 单测；
+  - `src/data_interface/cross_db_handoff.rs`：`hand_off_one` 入队 `ModelOnly` 前主动调用 `forget_generation_input(dbnum)`、`forget_generation_inputs_for_peer_db(source_dbnum)` 及 `ModelMemoryStore::invalidate_receipt(ProjectionScope::Current, root)`。
+- **验证**：
+  - L0 单测：`e3d_model_service::tests::` **78 passed / 0 failed**（0.07s）、`cross_db_handoff::tests::` **4 passed / 0 failed**（0.00s），合计 **82/82 PASS**；
+  - APS 双库 L2 + E3D 3.1 RVM 表面对拍（真实 E3D 3.1 23+22 步录制归档 + per-SUPPO `exportnp:` RVM 快照，隔离程序 `aios-database-peer332.exe` vs 修前 `aios-database-rollup6.exe`）：
+    - `t5-332-aps-xdb-handoff-verify`（**PASS**，254.64s）：修前在 `D11-compre-target-deleted`（`41→42`）复现红（`0/0/0`、RVM `L3 AABB 16.285 mm`）；修后 `D11-compre-target-deleted`（`moved=1/0/0, max_dz=+16.289 mm`，RVM `AABB max 0.028 mm / p95 0.039 mm`）、`S4-compre-target-recreated`（`250104` 15s 零任务 + RVM PASS）、`teardown`（还原逐行相等 + RVM PASS）及 `C3-compre-hstu-xdb` apply & restore（双根 `max_dz=±34.695 mm`，`/PS-01-00194` & `/PS-01-00195` RVM 全绿 + 还原逐行相等）全部 PASS；
+    - `t5-332-aps-null-verify`（**PASS**，254.60s）：`A2-anci-compre-null`、`A2-anci-compre-null-bore`、`A2-anci-compre-null-dn100` 3 例 + 5 态 E3D 3.1 RVM（`AABB ≤ 0.028 mm / p95 ≤ 0.039 mm`）全部 PASS。
+
+### 模型生成输入缓存：目录库前移后校验并逐出持有旧目录会话的 `DbSet`（消除设计库未变时目录级联复用旧几何的静默缺陷）
+
+- **为什么**：`e3d_model_service::GENERATION_INPUT_CACHE`（以及 `HISTORICAL_INPUT_CACHE`、`WINDOW_PLAN_CACHE`）此前仅以 `(dbnum, source_sesno, design_file_identity)` 为键，缓存命中后不核对 `GenerationInput.dependency_sessions` 里经 `E3dDbResolver` 懒开的 CATA 目录库是否已前移到新会话。当设计库停在同一 `sesno`、而目录库连续两次变化（或设计库经历过任意一次常规增量后再改目录）时，目录级联排出的 `ModelOnly` 任务会命中缓存里仍打开着旧目录会话的 `DbSet`（及其 `element_cache`），静默用旧目录参数重算并把新目录落款盖成「已追平」，导致模型永久停留在旧尺寸。L2 实测 `t5-cata-c1-verify`（Paragon `db5052` `191→192→193`、`db8000` 停在 `1174`）在 `192→193` 还原步复现了该缺陷：`24384/33563` 的 `world_aabb.mins[0]` 仍停在 `192` 的 `9336.26` 而未回到 `1174` 基线的 `9365.31`。
+- **改**：
+  - `src/fast_model/e3d_model_service.rs`：新增 `dependency_sessions_match_current` / `dependency_sessions_still_current` / `dependency_sessions_reference_any`、`DbnumLru::remove_key` / `forget_where`、`WindowPlanCache::remove_key` / `forget_where` 与 `forget_generation_inputs_for_catalogues`；`generation_input`、`historical_input` 与 `UnitDeltaProducer::open` 在活服务（非冻结初始化快照）命中缓存时复用带 `FileStamp` 缓存的 `latest_source_version_of_file` 校验全部已打开依赖库会话，发现任一依赖库前移或不可读即在锁外释放旧 `DbSet` 并重建；新增 2 项单测；
+  - `src/fast_model/historical_input.rs`：新增 `HistoricalInputLru::forget_key` / `forget_where`（锁外 drop `OnceCell`）及 1 项单测；
+  - `src/data_interface/model_coverage.rs`：`reconcile_catalogue_group` 发现 `!stale.is_empty()` 时在目录级联排工前主动调用 `forget_generation_inputs_for_catalogues(&stale)`，与命中时校验构成双层防护。
+- **验证**：
+  - L0 单测：`cargo test --offline --lib -- historical_input::tests:: dependency_sessions_match_current dbnum_lru_remove_key model_coverage::tests::` → **28 passed / 0 failed**（0.37s）；
+  - L2 实测（隔离程序 `aios-database-catacache.exe` + `increment_replay-nondesi.exe` + `shadow-ams-nondesi`，`AIOS_REPLAY_STRICT_KEYS=1`）：
+    - `t5-cata-c1-verify`（`CT-C1` `db5052 191→192→193`、`db8000` 零写入 + `c1-02/04/06` 三态 E3D 3.1 RVM 表面对拍）：由红转绿 **PASS**（121.8s；`192→193` 主动释放 1 份陈旧输入缓存，`24384/33561` 精准 `moved=1/0/0 max 位移 [0.0, 0.0, -50.0]`，9 行与 `1174` 逐行相等，三态 L4 表面误差均 `p95 ≤ 0.004 mm / Hausdorff ≤ 0.016 mm`）；
+    - `t5-nondesi-c4-verify`（`CT-C4` 孤立目录件）：**PASS**（120.5s，零回归）；
+    - `t5-cata-c1-w2-merged`（`CT-W2 + CT-C1` 并窗净抵消 + `c1-06` RVM）：**PASS**（123.5s，零回归）。
 
 ### 几何库：写面片前把三角网格整理一遍，贴着的体并干净，夹着角的壁切穿，套管的洞取目录件的洞长；通用图元照剖分的网格写面片，切穿的孔留在板截面里（e3d-model #79、#84、#85、#86、#87）
 

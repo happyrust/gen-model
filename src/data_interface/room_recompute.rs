@@ -1494,6 +1494,7 @@ async fn apply_targeted_room_update_for_dbnum(
                         dbnum,
                         delta,
                         &library_roots,
+                        rooms.room_panels(),
                     )
                     .await
                 {
@@ -2065,8 +2066,15 @@ pub(crate) async fn recompute_targeted_for_library(
     let mut affected = AffectedRoots::default();
     let mut foreign_by_swap = Vec::with_capacity(swaps.len());
     for swap in swaps {
-        let segment = match affected_roots(target.db(), store, dbnum, &swap.panels, &library_roots)
-            .await
+        let segment = match affected_roots(
+            target.db(),
+            store,
+            dbnum,
+            &swap.panels,
+            &library_roots,
+            rooms.room_panels(),
+        )
+        .await
         {
             Ok(ReverseLookup::Resolved(affected)) => affected,
             Ok(ReverseLookup::TreeUnavailable(state)) => {
@@ -5333,8 +5341,19 @@ mod tests {
             .find("window_root_plan::library_target_roots(dbnum, target_sesno)")
             .expect("先枚举 DbSet@T 的根清单（折根的靶子）");
         let lookup = targeted
-            .find("affected_roots(target.db(), store, dbnum, &swap.panels, &library_roots)")
+            .find("affected_roots(")
             .expect("自己那一段：反查命中的根");
+        let lookup_call: String = targeted[lookup..]
+            .split_once(".await")
+            .expect("反查是一句 await")
+            .0
+            .split_whitespace()
+            .collect();
+        assert_eq!(
+            lookup_call,
+            "affected_roots(target.db(),store,dbnum,&swap.panels,&library_roots,rooms.room_panels(),)",
+            "反查拿本段的面板变化、本库的根清单，剔的是这台计算器的房间面板（与重算同口径）: {targeted}"
+        );
         let parked = targeted
             .find("fold_parked(parked, &library_roots)")
             .expect("停放链：折成本库的根（U3 b 档）");

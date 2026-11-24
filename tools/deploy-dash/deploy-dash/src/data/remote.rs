@@ -111,6 +111,9 @@ pub struct AgentClientOptions {
     pub host: String,
     pub port: u16,
     pub token: Token,
+    /// 可选账号密码：有且 token 为空（或遇到 401）时自动调 `POST /v1/auth/login` 换取会话令牌。
+    pub username: Option<String>,
+    pub password: Option<Token>,
     /// 要拉哪些日志来源。缺省四个服务 + `job`（stack 命令的输出和代理里业务流程的说明）；
     /// `stack` 的内容和 `job` 重复，`agent` 是代理自己的日志，都不默认拉。
     pub log_sources: Vec<LogSourceName>,
@@ -124,6 +127,8 @@ impl AgentClientOptions {
             host: host.into(),
             port,
             token,
+            username: None,
+            password: None,
             log_sources: vec![
                 LogSourceName::Database,
                 LogSourceName::Backend,
@@ -138,6 +143,15 @@ impl AgentClientOptions {
     /// 本机模式（R5）：127.0.0.1 上的代理，端口和令牌来自 [`ensure_local_agent`]。
     pub fn local(agent: &LocalAgent) -> Self {
         Self::new("本机", "127.0.0.1", agent.port, agent.token.clone())
+    }
+
+    pub fn with_credentials(mut self, username: impl Into<String>, password: Token) -> Self {
+        let u = username.into().trim().to_string();
+        if !u.is_empty() && !password.0.is_empty() {
+            self.username = Some(u);
+            self.password = Some(password);
+        }
+        self
     }
 }
 
@@ -292,7 +306,15 @@ pub struct AgentClient {
 impl AgentClient {
     pub fn new(opts: AgentClientOptions) -> Self {
         let display_name = opts.name.clone();
-        let link = Link { name: opts.name, host: opts.host, port: opts.port, token: opts.token, client: client_id() };
+        let link = Link {
+            name: opts.name,
+            host: opts.host,
+            port: opts.port,
+            token: Mutex::new(opts.token),
+            username: opts.username,
+            password: opts.password,
+            client: client_id(),
+        };
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let shared = Arc::new(Shared::new(display_name, opts.log_sources));
         Self {
@@ -384,10 +406,54 @@ impl Drop for AgentClient {
     }
 }
 
+/// 使用账号密码登录代理（`POST /v1/auth/login`），返回会话令牌。
+pub fn login(host: &str, port: u16, username: &str, password: &str) -> Result<Token, ConnState> {
+    let link = Link {
+        name: String::new(),
+        host: host.to_string(),
+        port,
+        token: Mutex::new(Token::new("")),
+        username: None,
+        password: None,
+        client: client_id(),
+    };
+    let target = link.target().map_err(|reason| ConnState::Unreachable { reason })?;
+    let body = proto::encode(&proto::LoginRequest { username: username.trim().to_string(), password: password.to_string() });
+    let headers = [(proto::HEADER_CLIENT, link.client.clone())];
+    match http::request_to("POST", target, port, proto::paths::AUTH_LOGIN, Some(&body), &headers, SHORT) {
+        Ok(r) if r.ok() => {
+            let res: proto::LoginResponse = proto::decode(&r.body).map_err(|why| ConnState::Unreachable { reason: why })?;
+            Ok(Token::new(res.token))
+        }
+        Ok(r) if r.status == 401 => Err(ConnState::Unauthorized),
+        Ok(r) => Err(ConnState::Unreachable { reason: format!("/v1/auth/login 回 HTTP {}", r.status) }),
+        Err(e) => Err(ConnState::Unreachable { reason: format!("{e:#}") }),
+    }
+}
+
+/// 先尝试账号密码登录（若给了密码），再探测 `/v1/ping` + `/v1/info`。
+pub fn test_connection_with_login(host: &str, port: u16, username: &str, password: &str, saved_token: &Token) -> Result<(AgentProbe, Option<Token>), ConnState> {
+    if !password.is_empty() {
+        let tok = login(host, port, username, password)?;
+        let probe = test_connection(host, port, &tok)?;
+        return Ok((probe, Some(tok)));
+    }
+    let probe = test_connection(host, port, saved_token)?;
+    Ok((probe, None))
+}
+
 /// 「测试连接」（服务器抽屉）：不建 `AgentClient`，问一次 `/v1/ping` 和 `/v1/info`。
 /// 失败时用 `ConnState` 说清是哪一种：连不上、令牌不对、不是部署代理或版本对不上。
 pub fn test_connection(host: &str, port: u16, token: &Token) -> Result<AgentProbe, ConnState> {
-    let link = Link { name: String::new(), host: host.to_string(), port, token: token.clone(), client: client_id() };
+    let link = Link {
+        name: String::new(),
+        host: host.to_string(),
+        port,
+        token: Mutex::new(token.clone()),
+        username: None,
+        password: None,
+        client: client_id(),
+    };
     greet(&link).map_err(|f| match f {
         Fail::Denied => ConnState::Unauthorized,
         Fail::Mismatch { agent_version, schema } => ConnState::Incompatible { agent_version, schema },
@@ -539,7 +605,9 @@ struct Link {
     name: String,
     host: String,
     port: u16,
-    token: Token,
+    token: Mutex<Token>,
+    username: Option<String>,
+    password: Option<Token>,
     /// `X-Client`：`<计算机名>\<用户名>`，给代理的审计用。
     client: String,
 }
@@ -595,7 +663,8 @@ impl Link {
         };
         let mut headers: Vec<(&str, String)> = vec![(proto::HEADER_CLIENT, self.client.clone())];
         if auth {
-            headers.push(("Authorization", self.token.bearer()));
+            let bearer = lock(&self.token).bearer();
+            headers.push(("Authorization", bearer));
         }
         match http::request_to(method, host, self.port, path, body, &headers, timeout) {
             Ok(r) if r.status == 401 => Reply::Denied,
@@ -630,6 +699,12 @@ enum Fail {
 
 /// 握手：`/v1/ping`（不要令牌）认对方是不是部署代理、协议版本对不对；`/v1/info` 问代理是谁、是不是模拟数据。
 fn greet(link: &Link) -> Result<AgentProbe, Fail> {
+    if lock(&link.token).0.is_empty()
+        && let (Some(u), Some(p)) = (&link.username, &link.password)
+        && let Ok(tok) = login(&link.host, link.port, u, &p.0)
+    {
+        *lock(&link.token) = tok;
+    }
     let port = link.port;
     let t0 = Instant::now();
     let ping = match link.call("GET", proto::paths::PING, None, false, SHORT) {
@@ -644,7 +719,17 @@ fn greet(link: &Link) -> Result<AgentProbe, Fail> {
     }
     match link.fetch::<proto::AgentInfo>(proto::paths::INFO, SHORT) {
         Ok(info) => Ok(AgentProbe { info, rtt_ms }),
-        Err(Reply::Denied) => Err(Fail::Denied),
+        Err(Reply::Denied) => {
+            if let (Some(u), Some(p)) = (&link.username, &link.password)
+                && let Ok(tok) = login(&link.host, link.port, u, &p.0)
+            {
+                *lock(&link.token) = tok;
+                if let Ok(info) = link.fetch::<proto::AgentInfo>(proto::paths::INFO, SHORT) {
+                    return Ok(AgentProbe { info, rtt_ms });
+                }
+            }
+            Err(Fail::Denied)
+        }
         Err(Reply::Refused(r)) => Err(Fail::Down(format!("/v1/info 回 {}", r.text()))),
         Err(Reply::Down(why)) => Err(Fail::Down(why)),
         Err(Reply::Ok(_)) => Err(Fail::Down("/v1/info 的应答认不出来".into())),
@@ -1644,6 +1729,8 @@ fn snapshot_of(s: &proto::StatusSnapshot) -> StackSnapshot {
                 room_noun: r.room_noun.clone(),
                 panel_depth: r.panel_depth,
                 key_words: r.key_words.clone(),
+                extract_rule: r.extract_rule.clone(),
+                name_rule: r.name_rule.clone(),
                 name_rule_text: r.name_rule_text.clone(),
             }),
             room_reinit: b.room_reinit.as_ref().map(|r| crate::model::RoomReinit {
@@ -1784,6 +1871,7 @@ fn row_extra_of(task_id: &str, x: &proto::QueueRowExtra) -> crate::model::QueueR
         model_start_sesno: x.model_start_sesno,
         source: x.source.clone(),
         waiting_on: x.waiting_on.clone(),
+        waiting_on_blocked: x.waiting_on_blocked.clone(),
         origin_refno: x.origin_refno.clone(),
         pause_release: x.pause_release.clone(),
         prerequisites: x
@@ -3002,7 +3090,7 @@ mod tests {
 
         // 任务结果：down 退出码 6 → JobFinished + DownBusy；configure 带 doctor 时一并推 UiEvent::Doctor；preview 带预览；被拒的 stop 不出事件
         let (tx, rx) = async_channel::bounded(100);
-        let link = Link { name: "夹具".into(), host: "127.0.0.1".into(), port: 1, token: Token::new(TEST_TOKEN), client: client_id() };
+        let link = Link { name: "夹具".into(), host: "127.0.0.1".into(), port: 1, token: Mutex::new(Token::new(TEST_TOKEN)), username: None, password: None, client: client_id() };
         let out = Out { ui: tx, link: Arc::new(link), sh: Arc::new(Shared::default()) };
         let job: proto::JobDetail = proto::decode(fx::JOB).unwrap();
         let jobs: proto::JobList = proto::decode(fx::JOBS).unwrap();
@@ -3119,7 +3207,7 @@ mod tests {
 
     #[test]
     fn https_hosts_fail_clearly_and_backoff_follows_the_design() {
-        let link = Link { name: "服务器乙".into(), host: "HTTPS://<服务器地址>".into(), port: 8600, token: Token::new(TEST_TOKEN), client: client_id() };
+        let link = Link { name: "服务器乙".into(), host: "HTTPS://<服务器地址>".into(), port: 8600, token: Mutex::new(Token::new(TEST_TOKEN)), username: None, password: None, client: client_id() };
         let Reply::Down(why) = link.call("GET", proto::paths::PING, None, false, SHORT) else { panic!("https 这一版应当直接失败") };
         assert!(why.contains("https") && why.contains("第二版") && !why.contains(TEST_TOKEN), "{why}");
         let err = test_connection("https://<服务器地址>", 8600, &Token::new(TEST_TOKEN)).unwrap_err();
