@@ -609,3 +609,164 @@ export function jobIdOf(res) {
 }
 
 // </auto-generated>
+
+// ── 改签名的函数（方案 §3.4）：逻辑和旧分片一样，原来读的顶层状态或环境值改成入参。
+// 这一段不参加逐字节比对，由 tests/domain/ 里的 Vitest 用例按旧单测的期望值重测 ──
+import { fmtDur, fmtGb, fmtMem, hostOf } from './core.js';
+
+// 旧分片 c2-status.js 开头的两个常量
+export const STATUS_TIMEOUT = 40000;   // 长轮询最长挂 25 秒，再宽限 15 秒
+export const STALE_MS = 15000;         // 超过 15 秒没收到回应进入「状态过期」态
+
+// 旧签名 connState()，原来读 needsToken、conn 和当前时刻
+export function connState(conn, needsToken, now) {
+  if (needsToken) return 'token';
+  if (!conn.lastOkAt) return (conn.fails >= 2 || now - conn.since > 30000) ? 'error' : 'loading';
+  if (conn.fails >= 2 || (conn.fails >= 1 && now - conn.lastOkAt > 30000)) return 'error';
+  if (now - conn.lastOkAt > STALE_MS) return 'stale';
+  return 'ok';
+}
+
+// 旧签名 connErrText(e, timedOut)，原来读 activeBase、location.host
+export function connErrText(e, timedOut, activeBase, host) {
+  if (timedOut) return `${Math.round(STATUS_TIMEOUT / 1000)} 秒没有回应`;
+  if (e && e.status) return e.message && !/^HTTP \d+$/.test(e.message) ? e.message : `服务器返回 HTTP ${e.status}`;
+  if (e && e.unknownShape) return e.message;
+  return '连不上 ' + (activeBase ? hostOf(activeBase) : host);
+}
+
+// 旧签名 siteGone(e)，原来读 curSite。带着站点去问代理信息或状态，得到的是「没有」：这个站点不在了（site_not_found），
+// 或者这个地址上现在是不认站点的老代理（它不认带站点的路径，回 not_found）。只用在这两个一定存在的端点上，别的端点的 404 另有含义
+export function siteGone(e, curSite) {
+  return !!curSite && !!e && e.status === 404 && (e.code === 'site_not_found' || e.code === 'not_found');
+}
+
+// 旧签名 canStopSingleService()，原来读 agentInfo
+export function canStopSingleService(agentInfo) {
+  if (!agentInfo) return true;
+  if (agentInfo.mock) return true;
+  const caps = Array.isArray(agentInfo.caps) ? agentInfo.caps : [];
+  return caps.includes('service.stop') || caps.includes('single_stop');
+}
+
+// 旧签名 singleStopDisabledTip()，原来读 agentInfo
+export function singleStopDisabledTip(agentInfo) {
+  const name = (agentInfo && agentInfo.backend) ? agentInfo.backend : '真实 stack';
+  return `当前后端（${name}）不支持单独停止或重启运行中的服务，请使用「全部停止…」`;
+}
+
+// 旧签名 deriveProblems(st, trend, live)。原来读 agentInfo（经 canStopSingleService）、stateSince（经 waitingMs）、doctorFinding，
+// 现在由 ctx 给：{ agentInfo, waitingMs(s), doctorFinding }，三样都可以不给。
+// 原来每个问题的 act.run 是一个直接动手的闭包（发请求、改页面）；现在 act 只写「做什么」（kind 加参数），由 statusStore 执行：
+//   restart-service 原 restartSingleService(svc)    focus-log 原 focusLog(svc)    service-config 原 openServiceConfig(svc)
+//   rebuild-rooms 原 confirmRebuildRooms()           view 原 switchView(view)       show-job 原 showJob(job)
+export function deriveProblems(st, trend, live, ctx) {
+  const c = ctx || {};
+  const out = [], g = st.guard || {};
+  const svcTitle = s => s.title || s.name;
+  const job = activeJob(st);
+  for (const s of enabledSvcs(st)) {
+    if (s.state !== 'bad' || svcActing(s, job)) continue;
+    const canFix = !(hasProc(s) && !canStopSingleService(c.agentInfo));
+    out.push({
+      rank: 1, sev: 'bad', key: 'svc:' + s.name, svc: s.name,
+      text: `${svcTitle(s)} 异常 · ${reasonPhrase(s)}`,
+      sub: s.next || s.reason || '',
+      act: canFix
+        ? { label: `重启 ${svcTitle(s)}`, kind: 'restart-service', svc: s.name }
+        : { label: `看 ${svcTitle(s)} 日志`, kind: 'focus-log', svc: s.name }
+    });
+  }
+  const root = rootDisk(st);
+  if (root && typeof root.free_gb === 'number') {
+    const red = g.min_disk_free_gb > 0 ? g.min_disk_free_gb : 2;
+    const eta = trend && trend.rate > 0 ? (root.free_gb - red) / trend.rate : Infinity;
+    const dn = driveLetter(root);
+    if (root.free_gb < red) out.push({ rank: 2, sev: 'bad', key: 'disk', text: `${dn} 盘只剩 ${fmtGb(root.free_gb)} GB`, sub: `低于红线 ${fmtGb(red)} GB` });
+    else if (root.free_gb < 10) out.push({ rank: 2, sev: 'warn', key: 'disk', text: `${dn} 盘只剩 ${fmtGb(root.free_gb)} GB`, sub: `红线 ${fmtGb(red)} GB` });
+    else if (eta <= 60) out.push({ rank: 2, sev: 'warn', key: 'disk', text: `${dn} 盘约 ${Math.round(eta)} 分钟到红线`, sub: `现在 ${fmtGb(root.free_gb)} GB，红线 ${fmtGb(red)} GB` });
+  }
+  const sys = systemDisk(st);
+  if (sys && typeof sys.free_gb === 'number') {
+    if (sys.free_gb < 1.5) out.push({ rank: 2, sev: 'bad', key: 'sysdisk', text: `系统盘 ${driveLetter(sys)} 只剩 ${fmtGb(sys.free_gb)} GB`, sub: '低于红线 1.5 GB' });
+    else if (sys.free_gb < 5) out.push({ rank: 2, sev: 'warn', key: 'sysdisk', text: `系统盘 ${driveLetter(sys)} 只剩 ${fmtGb(sys.free_gb)} GB`, sub: '' });
+  }
+  const cf = st.host && st.host.commit_free_gb;
+  if (typeof cf === 'number') {
+    const abortL = g.abort_commit_free_gb > 0 ? g.abort_commit_free_gb : 0, minL = g.min_commit_free_gb > 0 ? g.min_commit_free_gb : 0;
+    if (abortL && cf < abortL) out.push({ rank: 3, sev: 'bad', key: 'mem', text: `可提交内存只剩 ${fmtGb(cf)} GB`, sub: `低于收摊线 ${fmtGb(abortL)} GB` });
+    else if (minL && cf < minL) out.push({ rank: 3, sev: 'warn', key: 'mem', text: `可提交内存只剩 ${fmtGb(cf)} GB`, sub: `低于开工线 ${fmtGb(minL)} GB` });
+    else if (!abortL && !minL && cf < 4) out.push({ rank: 3, sev: 'warn', key: 'mem', text: `可提交内存只剩 ${fmtGb(cf)} GB`, sub: '低于 4 GB（这台没配内存护栏线，这是面板缺省的提醒线）' });
+  }
+  const be = (st.services || []).find(s => s.name === 'backend');
+  if (be && be.pid > 0 && typeof be.mem_gb === 'number' && g.max_backend_gb > 0 && be.mem_gb > g.max_backend_gb) {
+    out.push({ rank: 3, sev: 'bad', key: 'bemem', svc: 'backend', text: `后端占用 ${fmtMem(be.mem_gb)}`, sub: `超过上限 ${fmtGb(g.max_backend_gb)} GB` });
+  }
+  const bh = st.backend;
+  if (be && be.state === 'ok' && bh) {
+    const secs = bh.degraded_sections || [];
+    if ((bh.status && bh.status !== 'ok') || secs.length) {
+      const closureBad = bh.mdb_closure_status && bh.mdb_closure_status !== 'ok';
+      const why = closureBad ? '找不到工程目录' : (secs[0] || bh.status);
+      out.push({ rank: 5, sev: 'warn', key: 'degraded', svc: 'backend', why, text: `后端降级 · ${why}`, sub: secs.length ? '降级项：' + secs.join('、') : '',
+        act: { label: '看后端设置', kind: 'service-config', svc: 'backend' } });
+    }
+  }
+  if (be && be.state === 'ok' && bh && bh.room_status === 'blocked') {
+    const detail = bh.room_error || (bh.room_problems && bh.room_problems[0]) || '请先重新初始化房间模型';
+    out.push({ rank: 4, sev: 'bad', key: 'room-blocked', svc: 'backend', text: `房间模型未通过 · ${detail}`, sub: '生成模型之前要先重新初始化房间模型', act: { label: '重新初始化房间模型', kind: 'rebuild-rooms' } });
+  } else if (be && be.state === 'ok' && bh && bh.room_status === 'degraded') {
+    const detail = (bh.room_problems && bh.room_problems[0]) || bh.room_error || (bh.room_owed_dbnums ? `还欠 ${bh.room_owed_dbnums} 个库` : '房间数据有缺口');
+    out.push({ rank: 5, sev: 'warn', key: 'room-degraded', svc: 'backend', text: `房间模型有缺口 · ${detail}`, sub: '可以重新初始化，或在生成模型时确认忽略缺口', act: { label: '重新初始化房间模型', kind: 'rebuild-rooms' } });
+  }
+  const fails = recentFails(st.jobs_summary);
+  const dc = st.jobs_summary && st.jobs_summary.done_24h;
+  const failN = Math.max(fails.length, (dc && dc.failed) || 0);
+  if (failN > 0) {
+    out.push({ rank: 6, sev: 'bad', key: 'fails', text: `后端任务近 24 小时失败 ${failN} 次`, sub: (fails[0] && fails[0].message) || '',
+      act: { label: '看增量任务', kind: 'view', view: 'queue' } });
+  }
+  if (live) {
+    for (const s of enabledSvcs(st)) {
+      const ms = s.state === 'waiting' && !svcActing(s, job) && c.waitingMs ? c.waitingMs(s) : 0;
+      if (ms > 180000) out.push({ rank: 7, sev: 'warn', key: 'wait:' + s.name, svc: s.name, text: `${svcTitle(s)} 等了 ${fmtDur(ms)}${reasonPhrase(s) ? ' · ' + reasonPhrase(s) : ''}`, sub: s.next || '' });
+    }
+    if (c.doctorFinding) {
+      const id = c.doctorFinding.jobId;
+      out.push({ rank: 8, sev: 'warn', key: 'doctor', text: `自检有 ${c.doctorFinding.n} 项没过`, sub: '按自检的结论，现在不能启动', act: { label: '看自检结果', kind: 'show-job', job: id } });
+    }
+  }
+  const drift = st.drift || [];
+  if (drift.length) {
+    out.push({ rank: 9, sev: 'warn', key: 'drift', text: `两边配置不一致 ${drift.length} 项`, sub: drift.map(d => d.key).join('、'), act: { label: '看后端设置', kind: 'service-config', svc: 'backend' } });
+  }
+  out.sort((a, b) => (a.sev === b.sev ? a.rank - b.rank : (a.sev === 'bad' ? -1 : 1)));
+  return out;
+}
+
+// 旧的 summarizeSiteHealth(st)（c0-servers.js），原来经 deriveProblems 读 agentInfo。
+// 一台站点好不好：和结论栏用同一个判定函数，侧栏和结论栏不会各说各的
+export function summarizeSiteHealth(st, agentInfo) {
+  return siteInfo(deriveOverall(st, deriveProblems(st, null, false, { agentInfo })), st);
+}
+
+// 旧签名 histKey()，原来读 HIST_KEY_PREFIX、activeBase、curSite。15 分钟历史存在哪个键下：
+// 默认站点的键和以前一样；别的站点各存各的（站点名不分大小写）
+export function histKey(prefix, activeBase, curSite) {
+  return prefix + (activeBase || 'local') + (curSite ? '|' + curSite.toLowerCase() : '');
+}
+
+// 旧签名 svcLabel(svc)（f-svc.js），原来读 lastStatus
+export function svcLabel(svc, lastStatus) {
+  const s = ((lastStatus && lastStatus.services) || []).find(x => x.name === svc);
+  return { s, label: (s && s.title) || svc };
+}
+
+// 旧签名 errWhy(e)（c3-actions.js），原来读 activeBase、location.host
+export function errWhy(e, activeBase, host) {
+  if (e && e.status) return /^HTTP \d+$/.test(e.message) ? '服务器返回 ' + e.message : e.message;
+  return '连不上 ' + (activeBase ? hostOf(activeBase) : host);
+}
+
+// 旧签名 actErrText(what, e)（c3-actions.js）
+export function actErrText(what, e, activeBase, host) { return cjkSpace(`${what}没做成`) + `：${errWhy(e, activeBase, host)}`; }

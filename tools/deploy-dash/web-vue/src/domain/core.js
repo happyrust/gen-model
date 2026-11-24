@@ -115,3 +115,34 @@ export function authFailText(hadToken) {
 }
 
 // </auto-generated>
+
+// ── 改签名的函数（方案 §3.4）：逻辑和旧分片一样，原来读的顶层状态或环境值改成入参。
+// 这一段不参加逐字节比对，由 tests/domain/ 里的 Vitest 用例按旧单测的期望值重测 ──
+
+// 旧签名 safeUrl(raw)，原来读 location.origin
+export function safeUrl(raw, origin) {
+  const s = String(raw == null ? '' : raw).trim();
+  // 反斜杠一律不收：浏览器把 `/\evil.com` 里的 `\` 当 `/`，等于 `//evil.com`，会跳到别的站。
+  if (!s || /[\x00-\x20\x7f\\]/.test(s)) return '';
+  if (/^https?:\/\//i.test(s)) {
+    try {
+      const u = new URL(s);
+      return (u.protocol === 'http:' || u.protocol === 'https:') ? s : '';
+    } catch (_) {
+      return '';
+    }
+  }
+  if (s.startsWith('/') && !s.startsWith('//')) {
+    // 相对路径：照浏览器的规则解析一遍，落点必须还在本页这个源上；用解析后的写法，不用原始字符串。
+    try {
+      const u = new URL(s, origin);
+      return u.origin === origin ? u.pathname + u.search + u.hash : '';
+    } catch (_) {
+      return '';
+    }
+  }
+  return '';
+}
+
+// 旧签名 srvNow()，原来读 clockOffset
+export function srvNow(clockOffset) { return Date.now() - clockOffset; }

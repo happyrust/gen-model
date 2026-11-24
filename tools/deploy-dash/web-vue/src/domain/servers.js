@@ -284,3 +284,168 @@ export function siteTitle(row) {
 }
 
 // </auto-generated>
+
+// ── 改签名的函数（方案 §3.4）：逻辑和旧分片一样，原来读的顶层状态、环境值、浏览器存储改成入参。
+// 这一段不参加逐字节比对，由 tests/domain/ 里的 Vitest 用例按旧单测的期望值重测 ──
+import { hostOf } from './core.js';
+
+// 旧的 consumeUrlHashToken(locObj, histObj, storeObj)：地址栏 #token=… 里的令牌取出来存好，并把它从地址栏擦掉。
+// 原来三个参数缺省时去拿全局的 location、history、localStorage，现在由调用处给；tokenKey 是存令牌的键
+export function takeHashToken(loc, hist, store, tokenKey) {
+  try {
+    const rawHash = String((loc && loc.hash) || '');
+    if (!rawHash || rawHash.length <= 1) return '';
+    const params = new URLSearchParams(rawHash.slice(1));
+    const fromHash = (params.get('token') || '').trim();
+    if (!fromHash) return '';
+    params.delete('token');
+    const rest = params.toString();
+    const clean = String(loc.pathname || '/') + String(loc.search || '') + (rest ? '#' + rest : '');
+    if (hist && typeof hist.replaceState === 'function') {
+      hist.replaceState(null, '', clean);
+    }
+    if (store) store.setItem(tokenKey, fromHash);
+    return fromHash;
+  } catch (_) {
+    return '';
+  }
+}
+
+// 旧的 consumeUrlHashImport(locObj, histObj)：地址栏 #import=… 里的分享内容取出来解析，并把它从地址栏擦掉
+export function takeHashImport(loc, hist) {
+  try {
+    const rawHash = String((loc && loc.hash) || '');
+    if (!rawHash || rawHash.length <= 1) return null;
+    const params = new URLSearchParams(rawHash.slice(1));
+    if (!params.has('import')) return null;
+    const rawImport = (params.get('import') || '').trim();
+    params.delete('import');
+    const rest = params.toString();
+    const clean = String(loc.pathname || '/') + String(loc.search || '') + (rest ? '#' + rest : '');
+    if (hist && typeof hist.replaceState === 'function') {
+      hist.replaceState(null, '', clean);
+    }
+    if (!rawImport) return { ok: false, error: '分享链接中的 #import 参数为空' };
+    return parseSiteShareInput('aios-site://' + rawImport);
+  } catch (e) {
+    return { ok: false, error: '解析地址栏分享参数失败：' + (e && e.message ? e.message : '') };
+  }
+}
+
+// 旧的 loadCurSites()：raw 是浏览器里存着的那段文字
+export function parseCurSites(raw) {
+  try {
+    const o = JSON.parse(raw || '{}');
+    return o && typeof o === 'object' && !Array.isArray(o) ? o : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+// 旧的 rememberedSite(base)：all 是 parseCurSites 读出来的那份记录
+export function rememberedSiteIn(all, base) {
+  const key = base || 'local';
+  const name = Object.prototype.hasOwnProperty.call(all, key) ? all[key] : '';
+  return isSiteName(name) ? name : '';
+}
+
+// 旧的 rememberSite(base, name) 里改记录的那一步，改完由调用处存回去。name 为空（默认站点）就是不记：下次打开看默认站点
+export function withRememberedSite(all, base, name) {
+  const key = base || 'local';
+  if (isSiteName(name)) all[key] = name;
+  else delete all[key];
+  return all;
+}
+
+// 旧的 loadSavedServers()：raw 是浏览器里存着的那段文字，origin 是本页的源（本页自己不算「另一台服务器」）
+export function parseSavedServers(raw, origin) {
+  try {
+    const arr = JSON.parse(raw || '[]');
+    if (!Array.isArray(arr)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of arr) {
+      if (!item || typeof item.base !== 'string') continue;
+      const b = normalizeServerBase(item.base);
+      if (!b || b === origin || seen.has(b)) continue;
+      seen.add(b);
+      out.push({
+        base: b,
+        token: typeof item.token === 'string' ? item.token : '',
+        name: typeof item.name === 'string' ? item.name.trim().slice(0, 64) : '',
+        note: typeof item.note === 'string' ? item.note.trim().slice(0, 120) : ''
+      });
+    }
+    return out;
+  } catch (_) {
+    return [];
+  }
+}
+
+// 旧的 saveServerEntry(base, tok, meta) 里改列表的那一段：list 是 parseSavedServers 读出来的，b 是规范化过、不是本页的地址。
+// 返回改好的新列表，由调用处存回去
+export function upsertServerEntry(list, b, tok, meta) {
+  const next = list.slice();
+  const idx = next.findIndex(x => x.base === b);
+  const prev = idx >= 0 ? next[idx] : { base: b, token: '', username: 'admin', name: '', note: '' };
+  const m = meta || {};
+  const entry = {
+    base: b,
+    token: tok !== undefined ? tok : prev.token,
+    username: m.username !== undefined ? (String(m.username || '').trim() || 'admin') : (prev.username || 'admin'),
+    name: m.name !== undefined ? String(m.name || '').trim().slice(0, 64) : (prev.name || ''),
+    note: m.note !== undefined ? String(m.note || '').trim().slice(0, 120) : (prev.note || '')
+  };
+  if (idx >= 0) next[idx] = entry; else next.push(entry);
+  return next;
+}
+
+// 旧签名 hasSitesCap()，原来读 agentInfo
+export function hasSitesCap(agentInfo) {
+  return !!(agentInfo && Array.isArray(agentInfo.caps) && agentInfo.caps.includes('sites.v1'));
+}
+
+// 旧签名 shownSites()，原来读 siteRows。要显示的站点：代理没有多站点能力（siteRows 是 null）不显示这一层；
+// 只有一条而且还没配置（这台机器上一个站点都还没有）也不显示
+export function shownSites(siteRows) {
+  if (!Array.isArray(siteRows) || !siteRows.length) return [];
+  if (siteRows.length === 1 && siteRows[0].state !== 'configured') return [];
+  return siteRows;
+}
+
+// 旧签名 curSiteName()，原来读 curSite、siteRows。当前站点叫什么（默认站点从清单里取它的工程名）；不知道就是空串
+export function curSiteName(curSite, siteRows) {
+  if (curSite) return curSite;
+  const d = (siteRows || []).find(r => r.is_default);
+  return d ? String(d.name || '') : '';
+}
+
+// 旧签名 siteRowInfo(row)，原来读 curSite、activeSiteInfo、fleetCache、activeBase，现在由 ctx 给。
+// 一个站点好不好。当前站点用眼前这份状态（和结论栏同一个判定）；默认站点用探测到的（和服务器那一行一个口径）；
+// 别的站点只有清单里那两个数：启用了几个服务、几个正常
+export function siteRowInfo(row, ctx) {
+  const key = siteKey(row);
+  if (key === ctx.curSite && ctx.activeSiteInfo) return ctx.activeSiteInfo;
+  if (row.state === 'missing') return { health: 'bad', word: '目录丢失', full: '登记了，但它的文件夹不在了' };
+  if (row.state !== 'configured') return { health: 'idle', word: '未配置', full: '未配置' };
+  const probed = row.is_default ? ctx.fleetCache[ctx.activeBase || ''] : null;
+  if (probed && probed.health) return probed;
+  const c = row.services;
+  if (!c) return { health: 'idle', word: '—', full: '还没采到这个站点的状态' };
+  if (!c.enabled) return { health: 'idle', word: '—', full: '没有启用的服务' };
+  if (c.ok >= c.enabled) return { health: 'ok', word: `${c.ok}/${c.enabled}`, full: `全部正常 ${c.ok}/${c.enabled}` };
+  if (!c.ok) return { health: 'stopped', word: `0/${c.enabled}`, full: `${c.enabled} 个服务都没在正常运行（停着或异常）` };
+  return { health: 'warn', word: `${c.ok}/${c.enabled}`, full: `部分正常 ${c.ok}/${c.enabled}` };
+}
+
+// 旧签名 cfgTargetText()，原来读 activeBase、location.host、siteRows、curSite，现在由 ctx 给（host 就是 location.host）。
+// 设置页「目标」那一行：哪台服务器；这台服务器有两个以上站点时接着写明是哪个站点
+export function cfgTargetText(ctx) {
+  const srv = ctx.activeBase ? hostOf(ctx.activeBase) : '当前面板 (' + ctx.host + ')';
+  return shownSites(ctx.siteRows).length > 1 ? srv + ' · 站点 ' + (curSiteName(ctx.curSite, ctx.siteRows) || '（未配置）') : srv;
+}
+
+// 旧签名 upgradeOffWhy()，原来读 curSite。版本对比和升级这一组只对默认站点开放：看着别的站点时返回一句原因，看着默认站点返回空串
+export function upgradeOffWhy(curSite) {
+  return curSite ? '升级目前只对默认站点开放。这个站点用的是新建时拷过来的那份程序，暂时不能在这里升级。' : '';
+}
