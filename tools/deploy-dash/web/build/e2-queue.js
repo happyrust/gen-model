@@ -215,16 +215,43 @@ function qRunHtml(r, paused, now) {
   const right = pq && pq.total > 0 ? `节点带出：系统库 ${pq.done} / ${pq.total} 已完成${pq.failed > 0 ? `，失败 ${pq.failed}` : ''} → 库 ${r.dbnum} 在跑` : '';
   return html + `<div class="q-run-foot"><span>${esc(left.join(' · '))}</span><span>${esc(right)}</span></div>`;
 }
+// 单次完成耗时：不到 1 分钟按 0.1 s，满 1 分钟走 qClock；没有耗时数字给空串。
+function qTookLabel(ms) {
+  if (!(typeof ms === 'number' && isFinite(ms) && ms >= 0)) return '';
+  return ms < 60000 ? (ms / 1000).toFixed(1) + ' s' : qClock(ms);
+}
+// 最近完成顶部的耗时对比条：有真实耗时才画，汇总平均耗时、最慢批次与按完成顺序排列的迷你柱。
+function qRecentSummaryHtml(list) {
+  if (!list || !list.length) return '';
+  const timed = list.filter(d => typeof d.ms === 'number' && isFinite(d.ms) && d.ms >= 0);
+  if (!timed.length) return '';
+  const maxMs = Math.max(...timed.map(d => d.ms), 1);
+  const avgMs = Math.round(timed.reduce((s, d) => s + d.ms, 0) / timed.length);
+  const slowest = timed.reduce((a, b) => (b.ms > a.ms ? b : a), timed[0]);
+  const stat = `平均 ${qTookLabel(avgMs)}` + (timed.length > 1 ? ` · 最慢 库 ${esc(slowest.dbnum)}（${qTookLabel(slowest.ms)}）` : '');
+  const ticks = list.slice(0, 12).map(d => {
+    const hasMs = typeof d.ms === 'number' && isFinite(d.ms) && d.ms >= 0;
+    const h = hasMs ? Math.max(18, Math.min(100, Math.round(d.ms * 100 / maxMs))) : 25;
+    const range = qRange(d), what = [qIntentWord(d.intent), range === '—' ? '' : range].filter(Boolean).join(' ');
+    const tip = [`库 ${d.dbnum}`, what, d.ok ? (qTookLabel(d.ms) || '完成') : '失败'].filter(Boolean).join(' · ');
+    return `<span class="q-recent-tick ${d.ok ? 'ok' : 'bad'}" style="height:${h}%" tabindex="0" data-tip="${esc(tip)}"></span>`;
+  }).join('');
+  return `<div class="q-recent-summary"><span class="q-recent-stat">${stat}</span><span class="q-recent-bars" aria-label="最近批次耗时对比">${ticks}</span></div>`;
+}
 // 右栏「最近完成」：新的在前。done 为假（代理没报近 24 小时件数）且列表空时，说没读到而不是说没有。
 function qRecentHtml(list, counted) {
   if (!list || !list.length) return `<div class="q-empty">${counted ? '近 24 小时没有做完的任务' : '还没读到后端的任务列表'}</div>`;
-  return list.map(d => {
+  const timed = list.filter(d => typeof d.ms === 'number' && isFinite(d.ms) && d.ms > 0);
+  const maxMs = timed.length ? Math.max(...timed.map(d => d.ms), 1) : 0;
+  return qRecentSummaryHtml(list) + list.map(d => {
     const range = qRange(d), what = [qIntentWord(d.intent), range === '—' ? '' : range].filter(Boolean).join(' ');
-    const took = typeof d.ms === 'number' ? (d.ms < 60000 ? (d.ms / 1000).toFixed(1) + ' s' : qClock(d.ms)) : '';
+    const took = qTookLabel(d.ms);
     const meta = [d.ok ? took : '失败', fmtShortTime(d.at)].filter(Boolean).join('　');
+    const barPct = maxMs > 0 && typeof d.ms === 'number' && d.ms > 0 ? Math.max(4, Math.min(100, Math.round(d.ms * 100 / maxMs))) : 0;
+    const bar = barPct > 0 ? `<span class="q-recent-bar"><span class="q-recent-bar-fill" style="width:${barPct}%"></span></span>` : '';
     return `<div class="q-recent-row ${d.ok ? 'ok' : 'bad'}">${icon(d.ok ? 'check' : 'x', 'sm')}`
       + `<span class="q-recent-main"><b>${esc(d.dbnum)}</b>${what ? '　' + esc(what) : ''}</span><span class="q-recent-meta">${esc(meta)}</span>`
-      + (d.note ? `<span class="q-recent-note">${esc(d.note)}</span>` : '') + '</div>';
+      + (d.note ? `<span class="q-recent-note">${esc(d.note)}</span>` : '') + bar + '</div>';
   }).join('');
 }
 // 概览卡片里的两根小条；在跑的那行没有进度格子时给空串（卡片照旧画近 15 分钟的曲线）。
