@@ -3,7 +3,7 @@
 // 台账见 specs/048-deploy-dash-vue/test-ledger.md。
 import { describe, expect, it } from 'vitest';
 import { safeUrl } from '../../src/domain/core.js';
-import { cfgTargetText, curSiteName, shownSites, siteKey, siteRowInfo } from '../../src/domain/servers.js';
+import { cfgTargetText, curSiteName, encodeSiteSharePayload, shownSites, siteKey, siteRowInfo, takeHashImport } from '../../src/domain/servers.js';
 import { histKey, siteGone } from '../../src/domain/status.js';
 
 const ORIGIN = 'http://10.0.0.5:8600';
@@ -96,5 +96,21 @@ describe('站点这一层（Spec 042）：纯函数', () => {
   });
   it('历史曲线的键 别的站点各存各的，不分大小写', () => {
     expect(histKey(PREFIX, '', 'PLANT-B') + ' ' + histKey(PREFIX, OTHER, 'Plant-B')).toBe('aios_dash_hist:local|plant-b aios_dash_hist:' + OTHER + '|plant-b');
+  });
+});
+
+// 旧单测分段 8 里分享站点那一组的这一条：旧函数叫 consumeUrlHashImport，现在叫 takeHashImport，入参没变
+describe('地址栏里带来的分享内容', () => {
+  it('consumeUrlHashImport 提取分享站点并第一时间擦除地址栏 #import 保留其余参数', () => {
+    const shareEnc = encodeSiteSharePayload([
+      { base: '192.168.1.20', name: '二号车间生产服', note: 'E3D 3.1 主库', token: 'sec+tok/123=abc9876' },
+      { base: 'http://10.0.0.12:8601/', name: '测试预发服', token: 'beta_token_5566' }
+    ], { withToken: true, clientOrigin: 'http://127.0.0.1:8600', active: '192.168.1.20:8600' });
+    let impCleanedUrl = '';
+    const hashImpRes = takeHashImport(
+      { pathname: '/', search: '', hash: '#import=' + shareEnc.b64 + '&view=overview' },
+      { replaceState: (_s: unknown, _t: unknown, u: string) => { impCleanedUrl = u; } }
+    ) as { ok: boolean; sites: unknown[] } | null;
+    expect(!!hashImpRes && hashImpRes.ok && hashImpRes.sites.length === 2 && impCleanedUrl === '/#view=overview').toBe(true);
   });
 });

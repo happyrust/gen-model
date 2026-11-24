@@ -372,6 +372,17 @@ describe('服务器列表、令牌、地址栏参数', () => {
     const { fleet } = open();
     expect([fleet.token, localStorage.getItem('aios_agent_token'), location.search + location.hash, calls.length].join('|')).toBe('abc|abc|?x=1#keep=1|0');
   });
+  // 下面两条移植自旧单测分段 8（旧的 consumeUrlHashToken 直接接地址、history、存储三个参数；这里用真的地址栏），用例名和期望值照旧
+  it('consumeUrlHashToken 解码并保存令牌', () => {
+    history.replaceState(null, '', '/?x=1#token=sec%2B123&view=cfg');
+    const { fleet } = open();
+    expect(fleet.token === 'sec+123' && localStorage.getItem('aios_agent_token') === 'sec+123').toBe(true);
+  });
+  it('consumeUrlHashToken 擦除地址栏 token 并保留其他 hash 参数', () => {
+    history.replaceState(null, '', '/?x=1#token=sec%2B123&view=cfg');
+    open();
+    expect(location.pathname + location.search + location.hash).toBe('/?x=1#view=cfg');
+  });
   it('地址栏带 #import= 打开：分享内容取走等导入弹窗来拿，地址栏擦掉；拿过一次就没有了', () => {
     const b64: string = utf8ToBase64Url(JSON.stringify({ v: 1, sites: [{ base: OTHER, name: '二号机' }] }));
     history.replaceState(null, '', '/#import=' + b64);
