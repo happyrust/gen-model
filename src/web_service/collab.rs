@@ -3712,4 +3712,130 @@ mod tests {
             super::match_increment(1, Some(1), "2026-11-24T00:00:00+00:00", &[], at_one_minute);
         assert_eq!(unknown["state"], "unknown");
     }
+
+    // SC-3 真实 HTTP 多块大文件全量克隆：验证下载期间 activity 百分比单调上升且至少出现 3 个不同值
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn activity_http_large_archive_clone_records_at_least_three_monotonic_percentages() {
+        let _guard = lock_tests();
+        let _activity = crate::relay::activity::test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_in(dir.path());
+        let secret = "0123456789abcdef0123456789abcdef";
+        let (status, saved) = call(
+            app(ctx.clone(), "127.0.0.1:9"),
+            "PUT",
+            "/api/v1/collab/config",
+            &sample_body(secret),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        ctx.paths.ensure_dirs().unwrap();
+
+        // 构造 512 KiB 伪随机数据（约 8 个 CDC 分块）并压缩成真实 .cba 归档
+        let data = {
+            let mut x = 0x047_5c3_u64;
+            let mut out = Vec::with_capacity(512 * 1024);
+            while out.len() < 512 * 1024 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+            out.truncate(512 * 1024);
+            out
+        };
+        let source = dir.path().join("scb6000_0001");
+        std::fs::write(&source, &data).unwrap();
+        let archive_name = "scb6000_0001.s113.cba";
+        let archive_path = ctx.paths.archives.join(archive_name);
+        crate::relay::cba::execute_compress(crate::relay::cba::CompressOptions::new(
+            &source,
+            &archive_path,
+            &ctx.paths.temp,
+        ))
+        .await
+        .unwrap();
+
+        // 在回环空闲端口启动真实 HTTP 归档下载服务
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let served = router(ctx.clone()).into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, served).await;
+        });
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let token = signing::download_token(secret, archive_name, now + 3600);
+        let url = format!(
+            "http://127.0.0.1:{port}/api/v1/collab/archives/{archive_name}?e={}&t={token}",
+            now + 3600
+        );
+
+        let flying = crate::relay::inbox::InboxRow {
+            id: "sc3-large-http".into(),
+            msg_id: "m-sc3".into(),
+            location: "yi-scb".into(),
+            file_name: "scb6000_0001".into(),
+            dbnum: Some(6000),
+            url: url.clone(),
+            declared_hash: None,
+            declared_sesno: Some(113),
+            msg_timestamp: None,
+            target_path: None,
+            state: crate::relay::inbox::InboxState::Running,
+            attempts: 0,
+            next_retry_at: "2026-11-24T00:00:00+00:00".into(),
+            last_error: None,
+            last_status: None,
+            created_at: "2026-11-24T00:00:00+00:00".into(),
+            updated_at: "2026-11-24T00:00:00+00:00".into(),
+        };
+        let guard = crate::relay::activity::begin(&flying);
+        crate::relay::activity::set_stage(&flying.id, crate::relay::activity::Stage::Download);
+
+        let observed_pcts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+        let observed_clone = std::sync::Arc::clone(&observed_pcts);
+        let inbox_id = flying.id.clone();
+        let out_path = dir.path().join("cloned_scb6000_0001");
+        let mut opts = crate::relay::cba::CloneOptions::new_remote(&url, &out_path).unwrap();
+        opts.seed_output = false;
+        opts.seed_files.clear();
+        opts.progress = crate::relay::cba::CloneProgress::with_callback(std::sync::Arc::new(
+            move |done, total| {
+                crate::relay::activity::set_bytes(&inbox_id, done, total);
+                if let Some(cur) = crate::relay::activity::current()
+                    && let Some(tot) = cur.bytes_total
+                    && tot > 0
+                {
+                    let pct = (cur.bytes_done * 100) / tot;
+                    observed_clone.lock().unwrap().push(pct);
+                }
+            },
+        ));
+
+        assert!(
+            crate::relay::cba::execute_clone(opts).await.unwrap(),
+            "512 KiB 真实 HTTP 全量克隆应成功"
+        );
+        assert_eq!(std::fs::read(&out_path).unwrap(), data);
+
+        let pcts = observed_pcts.lock().unwrap().clone();
+        let mut prev_pct = 0u64;
+        let mut distinct = std::collections::BTreeSet::new();
+        for p in &pcts {
+            assert!(*p >= prev_pct, "百分比不能回退: {pcts:?}");
+            assert!(*p <= 100, "百分比不能超过 100: {pcts:?}");
+            prev_pct = *p;
+            distinct.insert(*p);
+        }
+        assert!(
+            distinct.len() >= 3,
+            "SC-3 要求大文件下载期间百分比至少出现 3 个不同值，实际为: {distinct:?} ({pcts:?})"
+        );
+        assert_eq!(*pcts.last().unwrap(), 100);
+        drop(guard);
+    }
 }
