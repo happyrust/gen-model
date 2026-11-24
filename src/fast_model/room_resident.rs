@@ -284,7 +284,14 @@ pub(crate) fn registered_map(
     room_key_words: &[String],
     match_room_fn: impl Fn(&str) -> bool,
 ) -> RoomPanelMap {
-    room_panel_map_from_groups(room_panel_groups(groups, room_key_words), match_room_fn)
+    let extractor = crate::fast_model::room_model::RoomNumExtractor::configured();
+    let (keyword_groups, _) =
+        crate::fast_model::room_topology::room_panel_groups_with_extractor(
+            groups,
+            room_key_words,
+            &extractor,
+        );
+    room_panel_map_from_groups(keyword_groups, match_room_fn)
 }
 
 /// 在册面板（去重、按 refno 排序）——几何要查的就是这一批。
@@ -2159,7 +2166,7 @@ async fn ensure_current_inner(
     mesh_dir: &Path,
 ) -> anyhow::Result<Option<EnsureOutcome>> {
     let form = ResidentForm::for_face(face);
-    let Some(manifest) = probe_manifest(form, hierarchy).await? else {
+    let Some(manifest) = probe_manifest(form, hierarchy.clone()).await? else {
         return Err(ResidentBuildError::new(
             form,
             None,
@@ -2923,7 +2930,7 @@ pub(crate) async fn rebuild_resident_model() -> anyhow::Result<StartupInitOutcom
         crate::options::data_face(),
         inputs.hierarchy,
         &inputs.room_key_words,
-        inputs.match_room_fn,
+        |name| inputs.name_matcher.is_match(name),
         &inputs.mesh_dir,
     )
     .await
@@ -3038,22 +3045,19 @@ pub(crate) async fn record_startup_init(result: Result<&StartupInitOutcome, &any
 pub(crate) struct ResidentInputs {
     pub hierarchy: RoomHierarchy,
     pub room_key_words: Vec<String>,
-    pub match_room_fn: fn(&str) -> bool,
+    pub name_matcher: crate::fast_model::room_model::RoomNameMatcher,
     pub mesh_dir: PathBuf,
 }
 
 impl ResidentInputs {
     pub(crate) fn configured() -> Option<Self> {
         let hierarchy = RoomHierarchy::configured()?;
-        #[cfg(any(feature = "project_hd", feature = "project_hh"))]
-        let match_room_fn = crate::fast_model::room_model::configured_match_room_fn();
-        #[cfg(not(any(feature = "project_hd", feature = "project_hh")))]
-        let match_room_fn: fn(&str) -> bool = |_| false;
+        let name_matcher = crate::fast_model::room_model::RoomNameMatcher::configured();
         let option = aios_core::get_db_option();
         Some(Self {
             hierarchy,
-            room_key_words: option.get_room_key_word(),
-            match_room_fn,
+            room_key_words: crate::options::effective_room_key_words(option),
+            name_matcher,
             mesh_dir: crate::options::meshes_dir_for(option),
         })
     }
@@ -3333,7 +3337,7 @@ pub(crate) async fn refresh_before_task() -> RoomReferenceRefresh {
         ResidentForm::for_face(face),
         inputs.hierarchy,
         &inputs.room_key_words,
-        inputs.match_room_fn,
+        |name| inputs.name_matcher.is_match(name),
         &inputs.mesh_dir,
     )
     .await;
