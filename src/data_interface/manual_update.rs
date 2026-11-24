@@ -5285,6 +5285,19 @@ impl AiosDBManager {
                         // 窗口规划器的产物。legacy「预览自己复刻 PE 分区序列」那条路随 S4 / Q5
                         // 退役（2026-09-08）——数据面只有 e3d-io 一条读路由，没有可选的东西。
                         let base_sesno = pending_range.start().saturating_sub(1) as u32;
+                        // MERGE CHANGES（INC-T04）：左端可能是被并入邻会话、链上不再留存
+                        // 的会话——与 `apply_one` 同判据，滑到不晚于它的最近留存会话，
+                        // 让预览的 S→T 计划与收集侧实际会走的窗口一致。
+                        let base_sesno = crate::data_interface::db_file_header::session_chain(
+                            &cand.path,
+                        )
+                        .ok()
+                        .and_then(|chain| {
+                            crate::data_interface::e3d_collector::retained_sesno_at_or_before(
+                                &chain, base_sesno,
+                            )
+                        })
+                        .unwrap_or(base_sesno);
                         let target_sesno = *pending_range.end() as u32;
                         let model_plan = crate::data_interface::window_root_plan::
                             build_effective_model_update_plan(

@@ -1132,6 +1132,32 @@ impl IncrementPipeline {
         // live e3d-model parity test.  Other modes retain the established
         // CATA temporarily keeps its isolated ref_rev cascade planner.
         let base_sesno = model_plan_base_sesno(*requested_range.start(), model_floor);
+        // MERGE CHANGES（CT-W6 / INC-T04）：水位可能指着被并入邻会话、链上不再留存的
+        // 会话，`DbSet@S` 的 Exact 打开对它硬错、把整窗停跑。按锚解析层同判据把基锚
+        // 滑到不晚于它的最近留存会话，被并区间的变化随 S→T 差分照旧重报；滑不到
+        // （水位比最早留存会话还旧）保持原值，由下游开窗报错走 ModelOnly 整库重排。
+        let base_sesno = match collected.frozen.as_ref() {
+            Some(frozen) => {
+                let chain = frozen.session_chain()?;
+                match crate::data_interface::e3d_collector::retained_sesno_at_or_before(
+                    &chain, base_sesno,
+                ) {
+                    Some(retained) => {
+                        if retained != base_sesno {
+                            let note = format!(
+                                "模型计划基锚 {base_sesno} 已不在链上（MERGE CHANGES），\
+                                 滑到留存会话 {retained}——被并区间的变化随本窗差分重报"
+                            );
+                            println!("  [MERGE] {note}");
+                            warnings.push(note);
+                        }
+                        retained
+                    }
+                    None => base_sesno,
+                }
+            }
+            None => base_sesno,
+        };
         let mut model_plan = StageTimings::measure(
             &mut timings.plan,
             crate::data_interface::window_root_plan::build_effective_model_update_plan(
