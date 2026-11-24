@@ -247,6 +247,8 @@ pub(crate) struct CachedWindowInputs {
     /// `None` 入缓存，由 [`E3dModelService::bind_window_input_dependencies`] 补上；没补上的，执行体只复用
     /// 计划、不复用集合。
     dependency_sessions: Option<(DependencySessions, DependencySessions)>,
+    /// 预开对等库（非 `CATA`、非本库且 `pin.sesno` 为 `None` 的 live 成员库，如对等 `DESI`）在开库那刻的会话快照。
+    peer_sessions: Option<(PeerSessions, PeerSessions)>,
 }
 
 impl CachedWindowInputs {
@@ -262,6 +264,7 @@ impl CachedWindowInputs {
             target_set,
             target_index,
             dependency_sessions: None,
+            peer_sessions: None,
         }
     }
 
@@ -275,21 +278,29 @@ impl CachedWindowInputs {
                 base.dependency_sessions.clone(),
                 target.dependency_sessions.clone(),
             )),
+            peer_sessions: Some((base.peer_sessions.clone(), target.peer_sessions.clone())),
         }
     }
 
     fn generation_inputs(&self) -> Option<(GenerationInput, GenerationInput)> {
         let (base_sessions, target_sessions) = self.dependency_sessions.as_ref()?;
+        let (base_peers, target_peers) = self
+            .peer_sessions
+            .as_ref()
+            .map(|(b, t)| (b.clone(), t.clone()))
+            .unwrap_or_else(|| (empty_peer_sessions(), empty_peer_sessions()));
         Some((
             GenerationInput {
                 set: self.base_set.clone(),
                 index: self.base_index.clone(),
                 dependency_sessions: base_sessions.clone(),
+                peer_sessions: base_peers,
             },
             GenerationInput {
                 set: self.target_set.clone(),
                 index: self.target_index.clone(),
                 dependency_sessions: target_sessions.clone(),
+                peer_sessions: target_peers,
             },
         ))
     }
@@ -451,6 +462,17 @@ impl WindowPlanCache {
         target: &Arc<DbSet>,
         sessions: &DependencySessions,
     ) -> Option<Arc<WindowPlanSets>> {
+        self.bind_dependencies_with_peers(key, base, target, sessions, None)
+    }
+
+    fn bind_dependencies_with_peers(
+        &mut self,
+        key: &WindowPlanKey,
+        base: &Arc<DbSet>,
+        target: &Arc<DbSet>,
+        sessions: &DependencySessions,
+        peer_sessions: Option<PeerSessions>,
+    ) -> Option<Arc<WindowPlanSets>> {
         let cached = self.entries.get_mut(key)?;
         let inputs = cached.sets.inputs.as_ref()?;
         if !Arc::ptr_eq(&inputs.base_set, base) || !Arc::ptr_eq(&inputs.target_set, target) {
@@ -459,8 +481,30 @@ impl WindowPlanCache {
         let mut bound = WindowPlanSets::clone(&cached.sets);
         if let Some(inputs) = bound.inputs.as_mut() {
             inputs.dependency_sessions = Some((sessions.clone(), sessions.clone()));
+            if let Some(peers) = peer_sessions {
+                inputs.peer_sessions = Some((peers.clone(), peers));
+            }
         }
         Some(std::mem::replace(&mut cached.sets, Arc::new(bound)))
+    }
+
+    fn remove_key(&mut self, key: &WindowPlanKey) -> Option<Arc<WindowPlanSets>> {
+        self.entries.remove(key).map(|cached| cached.sets)
+    }
+
+    fn forget_where(
+        &mut self,
+        mut predicate: impl FnMut(&WindowPlanSets) -> bool,
+    ) -> Vec<Arc<WindowPlanSets>> {
+        let matching: Vec<WindowPlanKey> = self
+            .entries
+            .iter()
+            .filter_map(|(key, cached)| predicate(&cached.sets).then(|| key.clone()))
+            .collect();
+        matching
+            .into_iter()
+            .filter_map(|key| self.entries.remove(&key).map(|cached| cached.sets))
+            .collect()
     }
 }
 
@@ -536,10 +580,23 @@ impl E3dModelService {
         target: &Arc<DbSet>,
     ) {
         let key = WindowPlanKey::new(dbnum, file, base_sesno, target_sesno);
+        let peer_snapshot: BTreeMap<u32, u32> = self
+            .peer_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(|(&(target_db, peer_db), &sesno)| (target_db == dbnum).then_some((peer_db, sesno)))
+            .collect();
         let replaced = window_plan_cache()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .bind_dependencies(&key, base, target, &self.dependency_sessions);
+            .bind_dependencies_with_peers(
+                &key,
+                base,
+                target,
+                &self.dependency_sessions,
+                Some(Arc::new(peer_snapshot)),
+            );
         drop(replaced);
     }
 }
@@ -898,22 +955,34 @@ impl<'a> UnitDeltaProducer<'a> {
         // `window_plan_sets` 里同时写入，不会再出现「键是 B、输入是 A」。两端集合只在绑着打开它们的
         // 那张依赖会话表时复用（省掉 `generation_input` 的单库槽位乒乓逐出），否则只复用计划。
         let source_file = service.source_file(dbnum)?.to_path_buf();
-        let cached = cached_window_plan_sets(dbnum, &source_file, base_sesno, target_sesno);
+        let mut cached = cached_window_plan_sets(dbnum, &source_file, base_sesno, target_sesno);
         if let Some(plan) = &cached
             && let Some((base, target)) = plan
                 .inputs
                 .as_ref()
                 .and_then(CachedWindowInputs::generation_inputs)
         {
-            return Ok(Self {
-                service,
-                dbnum,
-                base_sesno,
-                target_sesno,
-                base,
-                target,
-                plan: plan.clone(),
-            });
+            if generation_input_still_current(service, &base)
+                && generation_input_still_current(service, &target)
+            {
+                return Ok(Self {
+                    service,
+                    dbnum,
+                    base_sesno,
+                    target_sesno,
+                    base,
+                    target,
+                    plan: plan.clone(),
+                });
+            }
+            // 所绑目录库等依赖会话已在磁盘前移：丢弃陈旧窗口缓存，重新打开两端 DbSet 并重算计划。
+            let stale_key = WindowPlanKey::new(dbnum, &source_file, base_sesno, target_sesno);
+            let evicted = window_plan_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove_key(&stale_key);
+            drop(evicted);
+            cached = None;
         }
         let base = generation_input(service, dbnum, base_sesno)?;
         let target = generation_input(service, dbnum, target_sesno)?;
@@ -1405,6 +1474,11 @@ struct ProjectDbFile {
 
 type ProjectDbFiles = Arc<HashMap<(String, u32), ProjectDbFile>>;
 type DependencySessions = Arc<std::sync::Mutex<BTreeMap<(u32, u32), u32>>>;
+type PeerSessions = Arc<BTreeMap<u32, u32>>;
+
+fn empty_peer_sessions() -> PeerSessions {
+    Arc::new(BTreeMap::new())
+}
 /// 当前 MDB 的成员库号全集（[`mdb_member_dbnums`]）。`None` = 说不出全集，一律按不知道处理。
 type MdbMemberDbnums = Option<Arc<BTreeSet<u32>>>;
 
@@ -1710,6 +1784,9 @@ struct GenerationInput {
     set: Arc<DbSet>,
     index: Arc<SourceIndex>,
     dependency_sessions: DependencySessions,
+    /// `build_set` 预开的对等 live 库（非 `CATA`、非本库、`pin.sesno = None`，例如跨库 `COMPRE` 指向的对等 `DESI`）
+    /// 在打开那一刻的会话号快照；与 `dependency_sessions`（懒开 `CATA`、进回执目录水位）分开，避免污染回执语义。
+    peer_sessions: PeerSessions,
 }
 
 type GenerationInputKey = (u32, u32, String);
@@ -1798,6 +1875,23 @@ impl<V: Clone> DbnumLru<V> {
             .collect()
     }
 
+    /// 摘掉单条过期缓存（例如它打开的目录依赖库已前移），不计入按上限的逐出数。
+    fn remove_key(&mut self, key: &GenerationInputKey) -> Option<V> {
+        self.entries.remove(key).map(|(value, _)| value)
+    }
+
+    /// 按值条件摘掉所有过期条目（例如目录库前移后逐出所有打开过该目录库的 `GenerationInput`）。
+    fn forget_where(&mut self, mut predicate: impl FnMut(&V) -> bool) -> Vec<V> {
+        let keys: Vec<GenerationInputKey> = self
+            .entries
+            .iter()
+            .filter_map(|(key, (value, _))| predicate(value).then(|| key.clone()))
+            .collect();
+        keys.into_iter()
+            .filter_map(|key| self.entries.remove(&key).map(|(value, _)| value))
+            .collect()
+    }
+
     fn dbnum_count(&self) -> usize {
         self.entries
             .keys()
@@ -1841,11 +1935,12 @@ fn build_generation_input(
 ) -> anyhow::Result<GenerationInput> {
     let pin = service.pin(dbnum)?;
     let index = Arc::new(scan_index(&pin.file, Some(source_sesno))?);
-    let set = service.build_set(dbnum, Some(source_sesno))?;
+    let (set, peer_sessions) = service.build_set_with_peers(dbnum, Some(source_sesno))?;
     Ok(GenerationInput {
         set,
         index,
         dependency_sessions: service.dependency_sessions.clone(),
+        peer_sessions,
     })
 }
 
@@ -1855,6 +1950,109 @@ static HISTORICAL_INPUT_CACHE: OnceLock<HistoricalInputLru<GenerationInput>> = O
 
 fn historical_input_cache() -> &'static HistoricalInputLru<GenerationInput> {
     HISTORICAL_INPUT_CACHE.get_or_init(HistoricalInputLru::with_configured_capacity)
+}
+
+/// 核对一份缓存 `GenerationInput` 通过 `E3dDbResolver` 懒开过的依赖库（CATA 等）
+/// 是否都还停在打开那刻的会话号上。先拷贝小表再放锁，绝不持锁做文件 I/O。
+fn dependency_sessions_match_current<F>(
+    dependency_sessions: &DependencySessions,
+    mut latest_session_of: F,
+) -> bool
+where
+    F: FnMut(u32, u32) -> Option<u32>,
+{
+    let snapshot: Vec<((u32, u32), u32)> = dependency_sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .map(|(&pair, &sesno)| (pair, sesno))
+        .collect();
+    snapshot
+        .into_iter()
+        .all(|((target_dbnum, dep_dbnum), opened_sesno)| {
+            latest_session_of(target_dbnum, dep_dbnum) == Some(opened_sesno)
+        })
+}
+
+/// 活服务（非冻结初始化快照）命中缓存 `GenerationInput` 时核对依赖库是否前移：
+/// `latest_source_version_of_file` 自带 `FileStamp` 缓存，文件未动时零盘读；一旦目录库
+/// 在 Paragon 等外部工具里保存了新会话，立即判过期并重建 `DbSet`，防止设计库会话不变时
+/// 复用旧 `DbSet` 里的陈旧目录句柄与元素缓存静默产出旧几何。
+fn dependency_sessions_still_current(
+    service: &E3dModelService,
+    dependency_sessions: &DependencySessions,
+) -> bool {
+    if !service.frozen_file_digests.is_empty() {
+        return true;
+    }
+    dependency_sessions_match_current(dependency_sessions, |target_dbnum, dep_dbnum| {
+        let selected = service.dependency_file(target_dbnum, dep_dbnum)?;
+        crate::data_interface::model_source::latest_source_version_of_file(
+            dep_dbnum,
+            &selected.db_type,
+            &selected.path,
+        )
+        .ok()
+        .map(|version| version.sesno)
+    })
+}
+
+/// 核对一份缓存 `GenerationInput` 预开过的对等 live 库（对等 `DESI` / `DICT` 等）是否仍停在打开那刻的会话号上。
+fn peer_sessions_match_current<F>(
+    peer_sessions: &BTreeMap<u32, u32>,
+    mut latest_session_of: F,
+) -> bool
+where
+    F: FnMut(u32) -> Option<u32>,
+{
+    peer_sessions
+        .iter()
+        .all(|(&peer_dbnum, &opened_sesno)| latest_session_of(peer_dbnum) == Some(opened_sesno))
+}
+
+/// 活服务（非整套冻结初始化快照）命中缓存 `GenerationInput` 时核对预开对等库（如跨库 `COMPRE` 指向的
+/// 对等管道 `DESI` 库）是否前移：`latest_source_version_of_file` 自带 `FileStamp` 缓存，文件未动时零盘读；
+/// 一旦对等库前移（例如 `250132` 删除/改规格并跨库交接 `250104` 重算），立即判过期并重建 `DbSet`，
+/// 避免本库会话不变时静默复用旧对等库句柄产出陈旧几何。
+fn peer_sessions_still_current(
+    service: &E3dModelService,
+    peer_sessions: &BTreeMap<u32, u32>,
+) -> bool {
+    if !service.frozen_file_digests.is_empty() || peer_sessions.is_empty() {
+        return true;
+    }
+    peer_sessions_match_current(peer_sessions, |peer_dbnum| {
+        let pin = service
+            .pins
+            .iter()
+            .find(|pin| pin.dbnum == peer_dbnum as i32 && pin.sesno.is_none())?;
+        crate::data_interface::model_source::latest_source_version_of_file(
+            peer_dbnum,
+            &pin.db_type,
+            &pin.file,
+        )
+        .ok()
+        .map(|version| version.sesno)
+    })
+}
+
+fn generation_input_still_current(service: &E3dModelService, input: &GenerationInput) -> bool {
+    dependency_sessions_still_current(service, &input.dependency_sessions)
+        && peer_sessions_still_current(service, &input.peer_sessions)
+}
+
+fn dependency_sessions_reference_any(
+    dependency_sessions: &DependencySessions,
+    dbnums: &BTreeSet<u32>,
+) -> bool {
+    if dbnums.is_empty() {
+        return false;
+    }
+    dependency_sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .keys()
+        .any(|(_, dep_dbnum)| dbnums.contains(dep_dbnum))
 }
 
 fn historical_input(
@@ -1868,6 +2066,12 @@ fn historical_input(
         source_sesno,
         generation_input_identity(service, dbnum),
     );
+    let value = historical_input_cache()
+        .get_or_build(key.clone(), || build_generation_input(service, dbnum, source_sesno))?;
+    if generation_input_still_current(service, &value) {
+        return Ok(value);
+    }
+    historical_input_cache().forget_key(&key);
     historical_input_cache()
         .get_or_build(key, || build_generation_input(service, dbnum, source_sesno))
 }
@@ -1894,7 +2098,18 @@ fn generation_input(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get_touch(&key)
     {
-        return Ok(value);
+        if generation_input_still_current(service, &value) {
+            return Ok(value);
+        }
+        let stale = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove_key(&key);
+        drop(stale);
+        drop(value);
+        log::info!(
+            "dbnum={dbnum} sesno={source_sesno} 生成输入缓存的依赖库或对等库会话已前移，丢弃陈旧 DbSet 重建"
+        );
     }
     let input = build_generation_input(service, dbnum, source_sesno)?;
     // 按库数上限（ADR-084，`model_generation_input_max_dbnums`，0 = 不限）：被替 / 被逐的那几份在锁外 drop。
@@ -2024,6 +2239,84 @@ pub(crate) fn forget_generation_input(dbnum: u32) -> usize {
     removed.len()
 }
 
+/// 目录库前移后，主动逐出所有在其 `dependency_sessions` 里打开过这些目录库的
+/// `GENERATION_INPUT_CACHE` / `HISTORICAL_INPUT_CACHE` / `WINDOW_PLAN_CACHE` 条目。
+/// 被逐出的 `DbSet` 一律在缓存锁外 drop，释放旧目录句柄与元素缓存。
+pub(crate) fn forget_generation_inputs_for_catalogues(stale_catalogues: &[u32]) -> usize {
+    if stale_catalogues.is_empty() {
+        return 0;
+    }
+    let stale: BTreeSet<u32> = stale_catalogues.iter().copied().collect();
+    let mut dropped_total = 0usize;
+    if let Some(cache) = GENERATION_INPUT_CACHE.get() {
+        let removed: Vec<GenerationInput> = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forget_where(|input| {
+                dependency_sessions_reference_any(&input.dependency_sessions, &stale)
+            });
+        dropped_total += removed.len();
+        drop(removed);
+    }
+    if let Some(cache) = HISTORICAL_INPUT_CACHE.get() {
+        dropped_total += cache.forget_where(|input| {
+            dependency_sessions_reference_any(&input.dependency_sessions, &stale)
+        });
+    }
+    if let Some(cache) = WINDOW_PLAN_CACHE.get() {
+        let removed: Vec<Arc<WindowPlanSets>> = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forget_where(|sets| {
+                sets.inputs
+                    .as_ref()
+                    .and_then(|inputs| inputs.dependency_sessions.as_ref())
+                    .is_some_and(|(base, target)| {
+                        dependency_sessions_reference_any(base, &stale)
+                            || dependency_sessions_reference_any(target, &stale)
+                    })
+            });
+        dropped_total += removed.len();
+        drop(removed);
+    }
+    dropped_total
+}
+
+/// 对等设计库（例如被支撑的管道库 `250132`）前移并触发跨库交接后，主动逐出所有在其 `peer_sessions` 里
+/// 预开过该库的 `GENERATION_INPUT_CACHE` / `HISTORICAL_INPUT_CACHE` / `WINDOW_PLAN_CACHE` 条目。
+/// 被逐出的 `DbSet` 一律在缓存锁外 drop，释放旧对等库句柄与元素缓存。
+pub(crate) fn forget_generation_inputs_for_peer_db(peer_dbnum: u32) -> usize {
+    let mut dropped_total = 0usize;
+    if let Some(cache) = GENERATION_INPUT_CACHE.get() {
+        let removed: Vec<GenerationInput> = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forget_where(|input| input.peer_sessions.contains_key(&peer_dbnum));
+        dropped_total += removed.len();
+        drop(removed);
+    }
+    if let Some(cache) = HISTORICAL_INPUT_CACHE.get() {
+        dropped_total +=
+            cache.forget_where(|input| input.peer_sessions.contains_key(&peer_dbnum));
+    }
+    if let Some(cache) = WINDOW_PLAN_CACHE.get() {
+        let removed: Vec<Arc<WindowPlanSets>> = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forget_where(|sets| {
+                sets.inputs
+                    .as_ref()
+                    .and_then(|inputs| inputs.peer_sessions.as_ref())
+                    .is_some_and(|(base, target)| {
+                        base.contains_key(&peer_dbnum) || target.contains_key(&peer_dbnum)
+                    })
+            });
+        dropped_total += removed.len();
+        drop(removed);
+    }
+    dropped_total
+}
+
 /// 释放模型生成输入缓存与窗口计划缓存里持有的 `DbSet`（共享盘失联 / 重挂时调用，
 /// 避免 Windows SMB2 客户端把已断开的文件句柄钉在内核缓存里导致重连后读到陈旧会话）。
 pub fn forget_all_cached_db_handles() -> usize {
@@ -2105,6 +2398,7 @@ pub struct E3dModelService {
     /// 拿它当成员清单会把「是成员但没读到」误判成「不在 MDB 里」。
     mdb_dbnums: MdbMemberDbnums,
     dependency_sessions: DependencySessions,
+    peer_sessions: DependencySessions,
     mesh_dir: PathBuf,
     /// Digest of the durable file-generation token for a file update round.
     /// It prevents a replaced file at the same path/dbnum/session from reusing
@@ -2249,6 +2543,7 @@ impl E3dModelService {
             project_files,
             mdb_dbnums,
             dependency_sessions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            peer_sessions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             mesh_dir: crate::options::meshes_dir_for(option),
             generation_identity: None,
             frozen_file_digests: BTreeMap::new(),
@@ -3395,6 +3690,7 @@ impl E3dModelService {
             // 引用到它照旧报错。
             mdb_dbnums: None,
             dependency_sessions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            peer_sessions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             mesh_dir,
             generation_identity: None,
             frozen_file_digests: BTreeMap::new(),
@@ -3507,13 +3803,13 @@ impl E3dModelService {
                     published,
                     projection_complete: false,
                 };
-                publication.projection_complete =
-                    cached_root_target_matches(&publication, source_sesno)
-                        && store.root_projection_complete(
-                            ProjectionScope::Current,
-                            root,
-                            &self.mesh_dir,
-                        );
+                publication.projection_complete = memory_snapshots.is_none()
+                    && cached_root_target_matches(&publication, source_sesno)
+                    && store.root_projection_complete(
+                        ProjectionScope::Current,
+                        root,
+                        &self.mesh_dir,
+                    );
                 publication
             })
             .collect::<Vec<_>>();
@@ -3909,6 +4205,15 @@ impl E3dModelService {
         target_dbnum: u32,
         target_sesno: Option<u32>,
     ) -> anyhow::Result<Arc<DbSet>> {
+        self.build_set_with_peers(target_dbnum, target_sesno)
+            .map(|(set, _)| set)
+    }
+
+    fn build_set_with_peers(
+        &self,
+        target_dbnum: u32,
+        target_sesno: Option<u32>,
+    ) -> anyhow::Result<(Arc<DbSet>, PeerSessions)> {
         // 只拒目标会话。其它 pin 不扫：DICT 哨兵可以合法带会话 0，当前 MDB pin 则是 None。
         anyhow::ensure!(
             target_sesno != Some(0),
@@ -3957,6 +4262,7 @@ impl E3dModelService {
         // CATA identity belongs to the project-aware locator.  Preloading a
         // watermark path here can shadow the resolver with a same-dbnum file
         // from another project (for example APS7600 vs ZDJ7600).
+        let mut opened_peers: BTreeMap<u32, u32> = BTreeMap::new();
         let pins_to_open = self
             .pins
             .iter()
@@ -3964,8 +4270,23 @@ impl E3dModelService {
             .map(|pin| {
                 let sesno = if pin.dbnum == target_dbnum as i32 {
                     target_sesno
-                } else {
+                } else if pin.sesno.is_some() {
                     pin.sesno
+                } else if pin.dbnum > 0 {
+                    let live = crate::data_interface::model_source::latest_source_version_of_file(
+                        pin.dbnum as u32,
+                        &pin.db_type,
+                        &pin.file,
+                    )
+                    .ok()
+                    .map(|version| version.sesno)
+                    .filter(|&s| s > 0);
+                    if let Some(s) = live {
+                        opened_peers.insert(pin.dbnum as u32, s);
+                    }
+                    live
+                } else {
+                    None
                 };
                 anyhow::Ok(DbFilePin {
                     file: pin.file.clone(),
@@ -3985,7 +4306,16 @@ impl E3dModelService {
                 .map(|pin| set.add_db(pin))
                 .collect::<Result<Vec<_>, _>>()
         })?;
-        Ok(set)
+        if !opened_peers.is_empty() {
+            let mut guard = self
+                .peer_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (&peer_dbnum, &sesno) in &opened_peers {
+                guard.insert((target_dbnum, peer_dbnum), sesno);
+            }
+        }
+        Ok((set, Arc::new(opened_peers)))
     }
 
     /// Build one shared `DbSet` containing every pinned DESI database for
@@ -4269,6 +4599,7 @@ impl VerifiedInitializationInventory {
             project_files: Arc::new(HashMap::new()),
             mdb_dbnums: self.mdb_dbnums.clone(),
             dependency_sessions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            peer_sessions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             mesh_dir: self.mesh_dir.clone(),
             generation_identity: None,
             frozen_file_digests: BTreeMap::new(),
@@ -12427,6 +12758,7 @@ mod tests {
             project_files: Arc::new(HashMap::new()),
             mdb_dbnums: None,
             dependency_sessions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            peer_sessions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             mesh_dir: std::env::temp_dir(),
             generation_identity: None,
             frozen_file_digests: BTreeMap::new(),
@@ -12485,6 +12817,122 @@ mod tests {
             planner_dict_v2.target_hash(&desi_source, &desi_token).unwrap(),
             service_hash,
             "DICT identity change must invalidate initialization_target_hash"
+        );
+    }
+
+    #[test]
+    fn dependency_sessions_match_current_detects_moved_or_unreadable_catalogue() {
+        let sessions: DependencySessions = Arc::new(std::sync::Mutex::new(BTreeMap::from([
+            ((8000, 5052), 192),
+            ((8000, 7000), 274),
+        ])));
+        assert!(dependency_sessions_match_current(
+            &sessions,
+            |target, dep| match (target, dep) {
+                (8000, 5052) => Some(192),
+                (8000, 7000) => Some(274),
+                _ => None,
+            }
+        ));
+        assert!(
+            !dependency_sessions_match_current(&sessions, |target, dep| match (target, dep) {
+                (8000, 5052) => Some(193),
+                (8000, 7000) => Some(274),
+                _ => None,
+            }),
+            "CATA 5052 前移 192->193 必须把缓存 DbSet 判过期"
+        );
+        assert!(
+            !dependency_sessions_match_current(&sessions, |target, dep| match (target, dep) {
+                (8000, 5052) => None,
+                (8000, 7000) => Some(274),
+                _ => None,
+            }),
+            "依赖目录库不可读时不能继续复用旧缓存"
+        );
+        let empty: DependencySessions = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        assert!(dependency_sessions_match_current(&empty, |_, _| None));
+    }
+
+    #[test]
+    fn dbnum_lru_remove_key_and_forget_where_evict_stale_catalogue_entries_only() {
+        let mut lru: DbnumLru<DependencySessions> = DbnumLru::new();
+        let deps_8000: DependencySessions =
+            Arc::new(std::sync::Mutex::new(BTreeMap::from([((8000, 5052), 192)])));
+        let deps_7998: DependencySessions =
+            Arc::new(std::sync::Mutex::new(BTreeMap::from([((7998, 7000), 274)])));
+        let key_8000 = (8000, 1174, "ams8000_0001".to_string());
+        let key_7998 = (7998, 661, "ams7998_0001".to_string());
+        lru.insert(key_8000.clone(), deps_8000, 0);
+        lru.insert(key_7998.clone(), deps_7998, 0);
+
+        let stale = BTreeSet::from([5052]);
+        let evicted = lru.forget_where(|deps| dependency_sessions_reference_any(deps, &stale));
+        assert_eq!(evicted.len(), 1);
+        assert!(lru.get_touch(&key_8000).is_none(), "引用 5052 的 8000 缓存应被逐出");
+        assert!(lru.get_touch(&key_7998).is_some(), "未引用 5052 的 7998 缓存应保留");
+
+        assert!(lru.remove_key(&key_7998).is_some());
+        assert!(lru.remove_key(&key_7998).is_none());
+        assert_eq!(lru.dbnum_count(), 0);
+    }
+
+    #[test]
+    fn peer_sessions_match_current_detects_moved_or_unreadable_peer_desi() {
+        let peers = BTreeMap::from([(250132, 41), (250110, 36)]);
+        assert!(peer_sessions_match_current(&peers, |peer| match peer {
+            250132 => Some(41),
+            250110 => Some(36),
+            _ => None,
+        }));
+        assert!(
+            !peer_sessions_match_current(&peers, |peer| match peer {
+                250132 => Some(42),
+                250110 => Some(36),
+                _ => None,
+            }),
+            "对等管道库 250132 前移 41->42 必须把支撑库 250104 缓存 DbSet 判过期"
+        );
+        assert!(
+            !peer_sessions_match_current(&peers, |peer| match peer {
+                250132 => None,
+                250110 => Some(36),
+                _ => None,
+            }),
+            "对等设计库不可读时不能继续复用旧缓存"
+        );
+        assert!(peer_sessions_match_current(&BTreeMap::new(), |_| None));
+    }
+
+    #[test]
+    fn dbnum_lru_forget_where_evicts_entries_referencing_moved_peer_desi() {
+        let mut lru: DbnumLru<PeerSessions> = DbnumLru::new();
+        let peers_250104: PeerSessions = Arc::new(BTreeMap::from([(250132, 41)]));
+        let peers_250102: PeerSessions = Arc::new(BTreeMap::from([(250110, 36)]));
+        let key_250104 = (250104, 15, "aps250104_0001".to_string());
+        let key_250102 = (250102, 16, "aps250102_0001".to_string());
+        lru.insert(key_250104.clone(), peers_250104, 0);
+        lru.insert(key_250102.clone(), peers_250102, 0);
+
+        let evicted = lru.forget_where(|peers| peers.contains_key(&250132));
+        assert_eq!(evicted.len(), 1);
+        assert!(
+            lru.get_touch(&key_250104).is_none(),
+            "预开过 250132 的 250104 缓存应被逐出"
+        );
+        assert!(
+            lru.get_touch(&key_250102).is_some(),
+            "未预开 250132 的 250102 缓存应保留"
+        );
+    }
+
+    #[test]
+    fn generate_refs_never_discards_fresh_memory_snapshots_as_cached() {
+        let source = service_source();
+        let body = generate_refs_body(&source);
+        assert!(
+            body.contains("publication.projection_complete = memory_snapshots.is_none()"),
+            "persist_memory_batch 交付的现算 memory_snapshots 不得因同会话 ModelTarget 相等而被 cached 分支静默丢弃"
         );
     }
 }
