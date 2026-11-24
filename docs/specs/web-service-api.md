@@ -2824,6 +2824,7 @@ plant-ui「房间」页签与「查看所属房间」在服务供数下只问这
   | `to` | RFC3339 \| `YYYY-MM-DD` | 只要 `sesno_time < to` 的行（**不含**），写法同 `from`。`to=2026-09-28` = 到 9/28 北京时间零点为止，即含 9/27 全天 |
   | `limit` | int | 一页几条：缺省（或 `0`）500、上限 5000（超过夹到上限、不报错） |
   | `start` | int | 跳过前几条 |
+  | `superseded` | bool | `true` 只要已被接替的行、`false` 只要没被接替的（见下「已被接替」）；缺省不筛 |
 
 - **按时间范围查**（`from` / `to`，2026-09-24）：半开区间 `[from, to)`，按天 / 按周连着查不重不漏；两个都可只给一个。按真实时刻比、不按文本比，
   存的文本带什么时区都对。带了任一个，`sesno_time` 为 `null` 的行就不出。查询串里时区的 `+` 必须写成 `%2B`（否则被解成空格、回 400），或者直接用 `Z`：
@@ -2861,7 +2862,14 @@ GET /api/v1/datacenter/deletes?dbnum=7997&from=2026-09-22T16:00:00Z
   | `reason` | `deleted` \| `renamed` |
   | `published` | `datacenter_version:{refno}` 有行 = 这个单元提资过。新写事件在写前已过存在性门，正常恒为 `true`；`false` 只用于兼容旧行或异常诊断 |
   | `published_status` | 那行的 `status`（`Insert` / `Modify` / `Delete`）；旧行或异常情况下 `published = false` 时 `null` |
+  | `superseded` / `superseded_by` | 名称口径的「已被接替」与接替它的新单元 `a/b`（没被接替为 `false` / `null`），见下 |
   | `total` / `start` / `limit` / `has_more` | 过滤后总数（不分页）/ 起点 / 实际生效的页大小 / `start + items.len() < total` |
+
+- **已被接替**（名称口径，2026-11-25，gen-model #138）：记录所在的库里，现在（`pe` 里没有软删的行，即应用水位上的状态）有一个叫这个旧位号、
+  类型相同、有真实名字（§4.17 的规则，自动命名的不算）的单元，而且它的参考号与记录上的不同，这条记录就标 `superseded: true`，`superseded_by`
+  给出那个单元；原因是删除还是改名都算；多个候选取参考号最小的。改回原名（还是同一个参考号）不算；别的库里同名不算。读的时候现算，不落库。
+  rs-server 提资时不为已被接替的记录推送删除，plant-ui 的待删除列表与删除确认里缺省不勾它们（#113）。带了 `superseded` 入参时整张表
+  （按其它条件）读出、现算、筛过再分页，`total` 是筛过之后的数；不带时分页语句与原来相同，只多一次 `pe` 点查（按库号、类型走 `pe_dbnum_noun`）。
 
 - **边处理边删的调用方别推进 `start`**：删掉的行会让后面的行整体前移，按「已读条数」翻下一页会整页跳过；这种用法始终 `start=0`
   反复拉，直到 `items` 为空。同一 refno 后续事件由 `INSERT IGNORE` 忽略，已有行不会改字段或挪位。
@@ -2904,6 +2912,7 @@ GET /api/v1/datacenter/deletes?dbnum=7997&from=2026-09-22T16:00:00Z
   | `sites[].site_deleted` / `zones[].zone_deleted` | 那一行在 `pe` 里已软删（墓碑）：名字是删前的，模型树里已经看不到它 |
   | `sites[].count` | 名下 ZONE 计数之和 |
   | `zones[].zone_refno` / `zone_name` / `count` | 记录上的 `zone_refno`（`a/b`，原样拿去调 §4.14）、ZONE 的 `NAME`（`pe` 里没有为 `null`）、这个 ZONE 的行数 |
+  | `superseded` / `unassigned_superseded` / `sites[].superseded_count` / `zones[].superseded_count` | 其中已被接替的行数（§4.14「已被接替」，#138）：全部、「未归属区域」、每个 SITE、每个 ZONE。各级都是 `count` 的一部分，不另算进 `total` |
 
   排序：SITE 与 ZONE 都按名字排（有名字的在前），同名或都没名字按 refno 数值；没有任何行时 `sites` 为空数组（表还不存在的新库同样）。
 - 错误：400 `bad_request`（`reason` 不是两个枚举之一、`dbnum` 非数字）、422 `identity_mismatch`（§3）；库读不到按 §3 统一信封。

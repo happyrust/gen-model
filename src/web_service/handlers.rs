@@ -5703,6 +5703,9 @@ pub struct DatacenterDeletesReq {
     /// 跳过前几条。
     #[serde(default)]
     pub start: Option<usize>,
+    /// `true` 只要已被接替的行、`false` 只要没被接替的（名称口径，#138）；缺省不筛。
+    #[serde(default)]
+    pub superseded: Option<bool>,
 }
 
 /// `from` / `to` 的两种写法：RFC3339 带时区，或纯日期 `YYYY-MM-DD`（按北京时间零点）。
@@ -5794,6 +5797,7 @@ pub(super) fn datacenter_deletes_filter(
         since_sesno: req.since_sesno,
         from,
         to,
+        superseded: req.superseded,
         start: req.start.unwrap_or(0),
         limit: req.limit.unwrap_or(0),
     })
@@ -5811,9 +5815,10 @@ pub async fn datacenter_deletes(
 ) -> Result<Json<crate::data_interface::datacenter_delete_reader::DeleteRecordsPage>, ApiError> {
     resolve_identity(&state, &req.identity)?;
     let filter = datacenter_deletes_filter(&req)?;
-    let page = crate::data_interface::datacenter_delete_reader::list_delete_records(
+    let page = crate::data_interface::datacenter_delete_reader::list_delete_records_with(
         &aios_core::SUL_DB,
         &filter,
+        &crate::fast_model::name_diff_source::configured_name_rules(),
     )
     .await
     .map_err(ApiError::from_domain)?;
@@ -5855,9 +5860,10 @@ pub async fn datacenter_delete_tree(
 ) -> Result<Json<crate::data_interface::datacenter_delete_reader::DeleteRecordTree>, ApiError> {
     resolve_identity(&state, &req.identity)?;
     let filter = datacenter_delete_tree_filter(&req)?;
-    let tree = crate::data_interface::datacenter_delete_reader::delete_record_tree(
+    let tree = crate::data_interface::datacenter_delete_reader::delete_record_tree_with(
         &aios_core::SUL_DB,
         &filter,
+        &crate::fast_model::name_diff_source::configured_name_rules(),
     )
     .await
     .map_err(ApiError::from_domain)?;
@@ -7596,6 +7602,7 @@ mod tests {
                 since_sesno: Some(12),
                 from: None,
                 to: None,
+                superseded: None,
                 start: 40,
                 limit: 20,
             }
@@ -7746,14 +7753,19 @@ mod tests {
 
         // 真的查询串走一遍 axum 提取器：身份三格 flatten 在旁边，布尔 / 整数格照样解得出。
         let Query(page) = Query::<DatacenterDeletesReq>::try_from_uri(
-            &"http://local/api/v1/datacenter/deletes?project=P&unassigned=true&dbnum=7997&limit=200"
+            &"http://local/api/v1/datacenter/deletes?project=P&unassigned=true&dbnum=7997&limit=200&superseded=false"
                 .parse()
                 .expect("uri"),
         )
         .expect("deletes query parses");
         assert_eq!(
-            (page.unassigned, page.dbnum, page.limit),
-            (Some(true), Some(7997), Some(200))
+            (page.unassigned, page.dbnum, page.limit, page.superseded),
+            (Some(true), Some(7997), Some(200), Some(false))
+        );
+        assert_eq!(
+            datacenter_deletes_filter(&page).expect("filter").superseded,
+            Some(false),
+            "superseded 原样进过滤条件（#138）"
         );
         assert_eq!(page.identity.project.as_deref(), Some("P"));
         let Query(tree) = Query::<DatacenterDeleteTreeReq>::try_from_uri(
