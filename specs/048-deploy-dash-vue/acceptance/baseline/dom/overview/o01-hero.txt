@@ -1,0 +1,65 @@
+# .hero-row
+<div class="hero-row">
+  <div class="hero-state">
+    <span aria-hidden="true" class="hero-icon ok" id="hero-icon">
+      <svg aria-hidden="true" class="ico">
+        <use href="#i-check">
+    <h1 class="hero-title">
+      <span id="hero-title">
+        "全部正常"
+      <span class="hero-count" id="hero-count">
+        "#"
+    <span id="hero-problem" class="hero-problem hidden">  （藏着，里面不记）
+    <button id="hero-fix-btn" class="hidden primary">  （藏着，里面不记）
+    <button id="hero-more" class="hidden link-btn">  （藏着，里面不记）
+  <div class="hero-actions">
+    <span class="live-stamp" data-tip="状态有变化会立刻推过来；没变化时每 # 秒核对一次。\n代理这次采集用了 # 毫秒。" id="live-stamp" tabindex="0">
+      <span class="dot ok" id="conn-dot">
+      <span id="conn-text">
+        "更新于 #"
+    <button data-tip="http://#/" id="btn-open-web">
+      "打开网页"
+      <svg aria-hidden="true" class="ico sm">
+        <use href="#i-ext">
+    <button aria-disabled="true" data-tip="都在运行" id="btn-up">
+      <svg aria-hidden="true" class="ico sm">
+        <use href="#i-play">
+      "一键启动"
+    <button id="btn-down">
+      <svg aria-hidden="true" class="ico sm">
+        <use href="#i-square">
+      "全部停止…"
+    <button data-tip="检查配置和运行环境，看现在能不能启动" id="btn-doctor">
+      "自检"
+    <button aria-label="立即刷新" class="icon-btn" data-tip="立即重新检查一遍" id="btn-refresh">
+      <svg aria-hidden="true" class="ico">
+        <use href="#i-restart">
+# #page-alert
+<div id="page-alert" class="hidden page-alert">  （藏着，里面不记）
+# .sub-row
+<div class="sub-row">
+  <div class="sub-left">
+    <button aria-checked="true" class="toggle-wrap" data-tip="开着：队列正常出队。点一下暂停。" id="queue-toggle" role="switch" type="button">
+      <span class="on switch" id="queue-switch">
+      <span>
+        "增量同步"
+      <span class="toggle-desc" id="queue-desc">
+        "开"
+    <button>
+      "生成模型…"
+    <span class="chips" id="hero-chips">
+  <div class="sub-right">
+    <a class="ext-link" data-tip="http://#/" href="http://#/" id="link-web" rel="noopener" target="_blank">
+      "plant#d-web"
+      <svg aria-hidden="true" class="ico sm">
+        <use href="#i-ext">
+    <a class="ext-link" data-tip="http://#/" href="http://#/" id="link-api" rel="noopener" target="_blank">
+      "plant-ui"
+      <svg aria-hidden="true" class="ico sm">
+        <use href="#i-ext">
+    <a class="ext-link" data-tip="http://#/" href="http://#/" id="link-be" rel="noopener" target="_blank">
+      "后端界面"
+      <svg aria-hidden="true" class="ico sm">
+        <use href="#i-ext">
+# #job-banner
+<div id="job-banner" class="banner hidden">  （藏着，里面不记）

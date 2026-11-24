@@ -1,0 +1,92 @@
+# #kpi-grid
+<div class="kpi-grid" id="kpi-grid">
+  <div class="kpi-card" id="kpi-svc">
+    <div class="kpi-top">
+      <span class="kpi-label">
+        "服务"
+      <span class="kpi-hint">
+        "近 # 分钟"
+    <div class="kpi-val-row">
+      <span class="kpi-val" id="kpi-svc-val">
+        "# / #"
+      <span class="kpi-unit" id="kpi-svc-unit">
+        "正常"
+    <div class="kpi-viz">
+      <div class="ticks" data-tip="每格 # 秒，取这一格里最差的状态。\n绿：正常　琥珀：在等　红：异常　灰：停着　蓝：正在起停\n空格：那段时间这个页面没开着，没有数据。" id="kpi-svc-ticks">
+        <i class="tick"> ×30
+    <div class="kpi-foot">
+      <span id="kpi-svc-f1">
+        "全部正常"
+      <span data-tip="整套一起运行了多久：从最晚起来的那个服务算起" id="kpi-svc-f2">
+        "已运行 # 小时 # 分"
+  <div class="kpi-card" id="kpi-job">
+    <div class="kpi-top">
+      <span class="kpi-label">
+        "后端任务"
+      <span class="kpi-top-r">
+        <span class="kpi-hint" id="kpi-job-hint">
+        <button class="link-btn" type="button">
+          "看队列 →"
+    <div class="kpi-val-row">
+      <span class="kpi-val" id="kpi-job-val">
+        "#"
+      <span class="kpi-unit" data-tip="# 批挂起：巡检发现的变更，等对应的库来一次真实变更、或者后端空闲时才跑。" id="kpi-job-unit">
+        "在跑 · # 排队 · # 挂起"
+    <div class="kpi-viz" data-tip="库 # 的解析保存与生成模型进度" id="kpi-job-ticks">
+      <span class="kpi-bars">
+        <span class="kpi-bar">
+          "解析"
+          <span class="q-bar">
+            <span class="q-bar-fill" style="width:#%">
+          <b>
+            "#%"
+        <span class="kpi-bar">
+          "模型"
+          <span class="q-bar">
+            <span class="ok q-bar-fill" style="width:#%">
+          <b>
+            "#%"
+    <div class="kpi-foot">
+      <span id="kpi-job-f1">
+        "库 # · 增量 · 已用 #"
+      <span id="kpi-job-f2">
+  <div class="kpi-card" id="kpi-disk">
+    <div class="kpi-top">
+      <span class="kpi-label" data-tip="运行目录所在的盘\n系统盘 C: 还剩 # GB" id="kpi-disk-label">
+        "磁盘 D:"
+      <span class="kpi-hint" data-tip="这台服务器配的磁盘护栏线：可用空间低于它就是红色" id="kpi-disk-hint">
+        "红线 # GB"
+    <div class="kpi-val-row">
+      <span class="kpi-val" id="kpi-disk-val">
+        "#"
+      <span class="kpi-unit" id="kpi-disk-unit">
+        "GB 可用"
+    <div class="kpi-viz" data-tip="近 # 分钟的可用空间；红色虚线是红线" id="kpi-disk-bar">
+      <svg aria-hidden="true" class="spark" preserveAspectRatio="none" viewBox="0 0 100 24">
+        <path class="bad ref" d="MH">
+        <path class="line" d="ML">
+    <div class="kpi-foot">
+      <span id="kpi-disk-f1">
+      <span id="kpi-disk-f2">
+        "已用 #%"
+  <div class="kpi-card" id="kpi-mem">
+    <div class="kpi-top">
+      <span class="kpi-label">
+        "内存"
+      <span class="kpi-hint" data-tip="开工线 # GB：余量低于它，新任务先不开工。\n收摊线 # GB：余量低于它，在跑的任务会停下来。" id="kpi-mem-hint">
+        "开工线 # GB"
+    <div class="kpi-val-row">
+      <span class="kpi-val" id="kpi-mem-val">
+        "#"
+      <span class="kpi-unit" data-tip="可提交余量：系统还能再答应出去多少内存（物理内存加页面文件，减去已经答应的）。后端按它决定开不开工。" id="kpi-mem-unit">
+        "GB 可提交"
+    <div class="kpi-viz" data-tip="近 # 分钟的可提交余量；琥珀虚线是开工线，红色虚线是收摊线" id="kpi-mem-bar">
+      <svg aria-hidden="true" class="spark" preserveAspectRatio="none" viewBox="0 0 100 24">
+        <path class="ref warn" d="MH">
+        <path class="bad ref" d="MH">
+        <path class="line" d="ML">
+    <div class="kpi-foot">
+      <span id="kpi-mem-f1">
+        "后端 # GB"
+      <span id="kpi-mem-f2">
+        "全机 # GB"
