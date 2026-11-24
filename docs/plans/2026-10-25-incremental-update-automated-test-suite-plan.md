@@ -177,6 +177,7 @@
 | INC-G02 | 房内小位移：`rooms_before == rooms_after`；跨房位移：`rooms_after` 换房、旧房边消失 | L2 + L3 | O3 + O2 | **补**（宏已有：`room_cap_cross_db_*`、`room_cap_out_*`） |
 | INC-G03 | 房间定义元素（PANE / FRMW）变 → 整库房间重算一条 `room_rebuild` 任务，边数与全量相同 | L2 | O2 + O3 | **补**（本周 7997 大窗里见过 3.1 min 那条） |
 | INC-G04 | 快照 / 点查走边目标，不扫表（EXPLAIN 无 `Iterate Table`） | L0 | 执行计划 | 有（#66 钉） |
+| INC-G05 | 回退 / 清库按构件那一侧删房间边：边行没有 `dbnum` 列，按 `in.dbnum`（面板端）删既漏掉「本库构件、别库面板」的跨库成员边，又误删「别库构件、本库面板」的归属 | L0 | O2 + O3：按构件端 Ref0 区间删 `room_relate`，核对同一把尺子 | 有（#361 第六节；release/0.1.53 修复已并入 `refactor`，三条 lib 钉） |
 
 ### H · 失败与自愈（ADR-011 / 001 / 072）
 
