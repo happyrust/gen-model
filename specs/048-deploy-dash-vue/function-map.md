@@ -15,7 +15,7 @@
 | 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
 |---|---:|---:|---|---|---|
 | `normalizeServerBase` | 12 | 19 | 照搬 |  | `domain/servers.js` |
-| `consumeUrlHashToken` | 32 | 22 | 重写 | 读环境值、碰 DOM、存储或网络 |  |
+| `consumeUrlHashToken` | 32 | 22 | 重写 | 读环境值、碰 DOM、存储或网络 | `domain/servers.js` `takeHashToken(loc, hist, store, tokenKey)`，由 `fleetStore` 在创建时调 |
 | `utf8ToBase64Url` | 57 | 14 | 照搬 |  | `domain/servers.js` |
 | `base64UrlToUtf8` | 72 | 17 | 照搬 |  | `domain/servers.js` |
 | `isLoopbackOriginOrHost` | 90 | 11 | 照搬 |  | `domain/servers.js` |
@@ -25,45 +25,45 @@
 | `normalizeParsedShareObject` | 151 | 26 | 照搬 |  | `domain/servers.js` |
 | `parseSiteShareInput` | 178 | 61 | 照搬 |  | `domain/servers.js` |
 | `planSiteShareMerge` | 240 | 54 | 照搬 |  | `domain/servers.js` |
-| `consumeUrlHashImport` | 295 | 21 | 重写 | 读环境值、碰 DOM、存储或网络 |  |
+| `consumeUrlHashImport` | 295 | 21 | 重写 | 读环境值、碰 DOM、存储或网络 | `domain/servers.js` `takeHashImport(loc, hist)`，由 `fleetStore` 在创建时调 |
 | `isSiteName` | 320 | 6 | 照搬 |  | `domain/servers.js` |
-| `loadCurSites` | 326 | 8 | 重写 | 碰 DOM、存储或网络 |  |
-| `rememberedSite` | 334 | 5 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
-| `rememberSite` | 340 | 6 | 重写 | 碰 DOM、存储或网络 |  |
-| `loadSavedServers` | 366 | 23 | 重写 | 碰 DOM、存储或网络、读环境值 |  |
-| `saveServerEntry` | 390 | 24 | 重写 | 读环境值、读写顶层状态、碰 DOM、存储或网络 |  |
-| `getTokenForBase` | 415 | 5 | 重写 | 读环境值、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `getActiveToken` | 421 | 3 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络 |  |
-| `renderServerSelect` | 425 | 27 | 重写 | 拼 HTML、读环境值、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `loadCurSites` | 326 | 8 | 重写 | 碰 DOM、存储或网络 | `domain/servers.js` `parseCurSites(raw)` |
+| `rememberedSite` | 334 | 5 | 重写 | 经由调用：碰 DOM、存储或网络 | `domain/servers.js` `rememberedSiteIn(all, base)`；`fleetStore.rememberedSite` |
+| `rememberSite` | 340 | 6 | 重写 | 碰 DOM、存储或网络 | `domain/servers.js` `withRememberedSite(all, base, name)`；`fleetStore.rememberSite` |
+| `loadSavedServers` | 366 | 23 | 重写 | 碰 DOM、存储或网络、读环境值 | `domain/servers.js` `parseSavedServers(raw, origin)`；`fleetStore.loadSavedServers` |
+| `saveServerEntry` | 390 | 24 | 重写 | 读环境值、读写顶层状态、碰 DOM、存储或网络 | `domain/servers.js` `upsertServerEntry(list, b, tok, meta)`；`fleetStore.saveServerEntry` |
+| `getTokenForBase` | 415 | 5 | 重写 | 读环境值、读写顶层状态；经由调用：碰 DOM、存储或网络 | `fleetStore.getTokenForBase` |
+| `getActiveToken` | 421 | 3 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络 | `fleetStore.getActiveToken` |
+| `renderServerSelect` | 425 | 27 | 重写 | 拼 HTML、读环境值、读写顶层状态；经由调用：碰 DOM、存储或网络 | `TopHeader.vue` 的服务器下拉框（`fleetStore.serverChoices`）；升级弹窗里的那一个在 M4 |
 | `onModalTargetServerChange` | 453 | 27 | 重写 | 读写顶层状态；经由调用：拼 HTML、读环境值、碰 DOM、存储或网络 |  |
-| `applySidebarState` | 481 | 8 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
-| `toggleSidebar` | 490 | 7 | 重写 | 碰 DOM、存储或网络 |  |
-| `summarizeSiteHealth` | 506 | 3 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络、拼 HTML、读环境值 |  |
-| `siteList` | 510 | 10 | 重写 | 读环境值；经由调用：碰 DOM、存储或网络 |  |
-| `renderFleetSidebar` | 521 | 33 | 重写 | 拼 HTML、读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络 |  |
-| `siteMarkHtml` | 555 | 4 | 重写 | 拼 HTML |  |
-| `hasSitesCap` | 563 | 3 | 改签名 | 读写顶层状态 |  |
-| `shownSites` | 567 | 5 | 改签名 | 读写顶层状态 |  |
+| `applySidebarState` | 481 | 8 | 重写 | 经由调用：碰 DOM、存储或网络 | `uiStore.sidebarCollapsed`，`FleetSidebar.vue` |
+| `toggleSidebar` | 490 | 7 | 重写 | 碰 DOM、存储或网络 | `uiStore.toggleSidebar` |
+| `summarizeSiteHealth` | 506 | 3 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络、拼 HTML、读环境值 | `domain/status.js` `summarizeSiteHealth(st, agentInfo)` |
+| `siteList` | 510 | 10 | 重写 | 读环境值；经由调用：碰 DOM、存储或网络 | `fleetStore.serverRows` |
+| `renderFleetSidebar` | 521 | 33 | 重写 | 拼 HTML、读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络 | `FleetSidebar.vue` |
+| `siteMarkHtml` | 555 | 4 | 重写 | 拼 HTML | `FleetSidebar.vue` 里的 `SiteMark` |
+| `hasSitesCap` | 563 | 3 | 改签名 | 读写顶层状态 | `domain/servers.js` `hasSitesCap(agentInfo)` |
+| `shownSites` | 567 | 5 | 改签名 | 读写顶层状态 | `domain/servers.js` `shownSites(siteRows)`；`fleetStore.sites` |
 | `siteKey` | 573 | 3 | 照搬 |  | `domain/servers.js` |
 | `siteTitle` | 576 | 3 | 照搬 |  | `domain/servers.js` |
-| `curSiteName` | 580 | 5 | 改签名 | 读写顶层状态 |  |
-| `siteRowInfo` | 588 | 14 | 改签名 | 读写顶层状态 |  |
-| `siteKidsHtml` | 604 | 27 | 重写 | 拼 HTML、读写顶层状态 |  |
-| `renderSiteSelect` | 633 | 15 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `onSiteSelectChange` | 649 | 3 | 重写 | 经由调用：读写顶层状态、读环境值、碰 DOM、存储或网络、拼 HTML |  |
-| `cfgTargetText` | 654 | 4 | 改签名 | 读写顶层状态、读环境值 |  |
-| `upgradeOffWhy` | 662 | 3 | 改签名 | 读写顶层状态 |  |
+| `curSiteName` | 580 | 5 | 改签名 | 读写顶层状态 | `domain/servers.js` `curSiteName(curSite, siteRows)` |
+| `siteRowInfo` | 588 | 14 | 改签名 | 读写顶层状态 | `domain/servers.js` `siteRowInfo(row, ctx)` |
+| `siteKidsHtml` | 604 | 27 | 重写 | 拼 HTML、读写顶层状态 | `FleetSidebar.vue` |
+| `renderSiteSelect` | 633 | 15 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 | `TopHeader.vue` 的站点下拉框 |
+| `onSiteSelectChange` | 649 | 3 | 重写 | 经由调用：读写顶层状态、读环境值、碰 DOM、存储或网络、拼 HTML | `TopHeader.vue` |
+| `cfgTargetText` | 654 | 4 | 改签名 | 读写顶层状态、读环境值 | `domain/servers.js` `cfgTargetText(ctx)`（设置页在 M3 用上） |
+| `upgradeOffWhy` | 662 | 3 | 改签名 | 读写顶层状态 | `domain/servers.js` `upgradeOffWhy(curSite)`（升级入口在 M2、M4 用上） |
 | `upgradeModalOpen` | 665 | 4 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
 | `renderUpgradeEntries` | 677 | 5 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络 |  |
-| `renderSiteLevel` | 684 | 7 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态、读环境值、拼 HTML |  |
-| `loadSites` | 693 | 18 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
-| `settleCurSite` | 714 | 19 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
-| `leaveLostSite` | 736 | 6 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 |  |
-| `switchSite` | 744 | 5 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
-| `removeSavedServer` | 750 | 24 | 重写 | 碰 DOM、存储或网络、读写顶层状态；经由调用：读环境值、拼 HTML |  |
-| `probeAllSites` | 775 | 36 | 重写 | 读写顶层状态、碰 DOM、存储或网络、读环境值；经由调用：拼 HTML |  |
-| `switchTargetServer` | 816 | 51 | 重写 | 读环境值、读写顶层状态、碰 DOM、存储或网络；经由调用：拼 HTML |  |
-| `onServerSelectChange` | 868 | 13 | 重写 | 经由调用：拼 HTML、读环境值、读写顶层状态、碰 DOM、存储或网络 |  |
+| `renderSiteLevel` | 684 | 7 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态、读环境值、拼 HTML | 删除：站点清单和当前站点是响应式的，用到的地方自己跟着变 |
+| `loadSites` | 693 | 18 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML | `fleetStore.loadSites` |
+| `settleCurSite` | 714 | 19 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML | `fleetStore.settleCurSite` |
+| `leaveLostSite` | 736 | 6 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 | `fleetStore.leaveLostSite` |
+| `switchSite` | 744 | 5 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML | `fleetStore.switchSite` |
+| `removeSavedServer` | 750 | 24 | 重写 | 碰 DOM、存储或网络、读写顶层状态；经由调用：读环境值、拼 HTML | `fleetStore.removeSavedServer`（升级密钥、版本清单、对比服务器的清理在 M4 接上） |
+| `probeAllSites` | 775 | 36 | 重写 | 读写顶层状态、碰 DOM、存储或网络、读环境值；经由调用：拼 HTML | `fleetStore.probeAll`，请求在 `apiClient.probeSummary` |
+| `switchTargetServer` | 816 | 51 | 重写 | 读环境值、读写顶层状态、碰 DOM、存储或网络；经由调用：拼 HTML | `fleetStore.switchTarget`，各 store 的清理和重新取数挂在 `onTargetSwitch` 上（顺序在 `stores/boot.ts`） |
+| `onServerSelectChange` | 868 | 13 | 重写 | 经由调用：拼 HTML、读环境值、读写顶层状态、碰 DOM、存储或网络 | `TopHeader.vue` |
 | `promptAddServer` | 882 | 16 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
 | `promptAddCompareServer` | 899 | 16 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
 | `openEditServerModal` | 916 | 19 | 重写 | 读环境值、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
@@ -93,16 +93,16 @@
 | `openImportSitesModal` | 1497 | 24 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
 | `closeImportSitesModal` | 1522 | 4 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
 | `confirmImportSites` | 1527 | 50 | 重写 | 读写顶层状态、读环境值、碰 DOM、存储或网络；经由调用：拼 HTML |  |
-| `checkPendingHashImport` | 1578 | 7 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `checkPendingHashImport` | 1578 | 7 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML | `stores/boot.ts` 的 `openPendingImport`（导入弹窗在 M4） |
 
 ## c1-core.js（41 个）
 
 | 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
 |---|---:|---:|---|---|---|
-| `byId` | 4 | 1 | 重写 | 碰 DOM、存储或网络 |  |
+| `byId` | 4 | 1 | 重写 | 碰 DOM、存储或网络 | 删除：模板绑定取代按 id 改页面 |
 | `esc` | 5 | 3 | 照搬 |  | `domain/core.js` |
-| `safeUrl` | 8 | 23 | 改签名 | 读环境值 |  |
-| `icon` | 31 | 3 | 重写 | 拼 HTML |  |
+| `safeUrl` | 8 | 23 | 改签名 | 读环境值 | `domain/core.js` `safeUrl(raw, origin)` |
+| `icon` | 31 | 3 | 重写 | 拼 HTML | `components/icons/AppIcon.vue` |
 | `sleep` | 34 | 1 | 照搬 |  | `domain/core.js` |
 | `pad2` | 35 | 1 | 照搬 |  | `domain/core.js` |
 | `fmtClock` | 36 | 1 | 照搬 |  | `domain/core.js` |
@@ -118,40 +118,40 @@
 | `fmtFileSize` | 78 | 6 | 照搬 |  | `domain/core.js` |
 | `hostOf` | 84 | 1 | 照搬 |  | `domain/core.js` |
 | `timeoutSignal` | 85 | 6 | 照搬 |  | `domain/core.js` |
-| `setText` | 93 | 1 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
-| `setHtml` | 94 | 1 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `setText` | 93 | 1 | 重写 | 经由调用：碰 DOM、存储或网络 | 删除：模板绑定取代 |
+| `setHtml` | 94 | 1 | 重写 | 经由调用：碰 DOM、存储或网络 | 删除：模板绑定取代 |
 | `setTip` | 95 | 5 | 照搬 |  | `domain/core.js` |
-| `setHidden` | 100 | 1 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
-| `setOff` | 102 | 7 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
-| `toast` | 257 | 29 | 重写 | 拼 HTML、碰 DOM、存储或网络 |  |
+| `setHidden` | 100 | 1 | 重写 | 经由调用：碰 DOM、存储或网络 | 删除：模板里绑 `.hidden` 类 |
+| `setOff` | 102 | 7 | 重写 | 经由调用：碰 DOM、存储或网络 | 删除：模板里绑 `aria-disabled` 和 `data-tip` |
+| `toast` | 257 | 29 | 重写 | 拼 HTML、碰 DOM、存储或网络 | `uiStore.toast`，`AppToast.vue` |
 | `focusables` | 291 | 4 | 照搬 |  | `domain/core.js` |
-| `showModal` | 295 | 13 | 重写 | 碰 DOM、存储或网络、读写顶层状态 |  |
-| `hideModal` | 308 | 10 | 重写 | 读写顶层状态、碰 DOM、存储或网络 |  |
-| `askConfirm` | 338 | 17 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `settleConfirm` | 355 | 6 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `cancelConfirm` | 361 | 1 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络 |  |
-| `srvNow` | 399 | 1 | 改签名 | 读写顶层状态 |  |
-| `syncThemeButton` | 404 | 6 | 重写 | 碰 DOM、存储或网络 |  |
-| `toggleTheme` | 410 | 5 | 重写 | 碰 DOM、存储或网络 |  |
-| `loginWithPassword` | 419 | 20 | 重写 | 读环境值、碰 DOM、存储或网络 |  |
-| `openTokenModal` | 440 | 13 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值 |  |
-| `closeTokenModal` | 453 | 1 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络 |  |
-| `saveToken` | 454 | 35 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值、拼 HTML |  |
+| `showModal` | 295 | 13 | 重写 | 碰 DOM、存储或网络、读写顶层状态 | `uiStore.showModal`，`ModalFrame.vue` |
+| `hideModal` | 308 | 10 | 重写 | 读写顶层状态、碰 DOM、存储或网络 | `uiStore.hideModal` |
+| `askConfirm` | 338 | 17 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `uiStore.askConfirm`，`ConfirmModal.vue` |
+| `settleConfirm` | 355 | 6 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `uiStore.settleConfirm` |
+| `cancelConfirm` | 361 | 1 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络 | `uiStore.settleConfirm(false)` |
+| `srvNow` | 399 | 1 | 改签名 | 读写顶层状态 | `domain/core.js` `srvNow(clockOffset)` |
+| `syncThemeButton` | 404 | 6 | 重写 | 碰 DOM、存储或网络 | `TopHeader.vue`（跟着 `uiStore.dark`） |
+| `toggleTheme` | 410 | 5 | 重写 | 碰 DOM、存储或网络 | `uiStore.toggleTheme` |
+| `loginWithPassword` | 419 | 20 | 重写 | 读环境值、碰 DOM、存储或网络 | `services/apiClient.ts` `loginWithPassword` |
+| `openTokenModal` | 440 | 13 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值 | `uiStore.openTokenModal`，`TokenLoginModal.vue` |
+| `closeTokenModal` | 453 | 1 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络 | `uiStore.closeTokenModal` |
+| `saveToken` | 454 | 35 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值、拼 HTML | `TokenLoginModal.vue` 的 `submit`，`stores/boot.ts` 的 `signIn` |
 | `sitePath` | 497 | 7 | 照搬 |  | `domain/core.js` |
 | `authFailText` | 509 | 3 | 照搬 |  | `domain/core.js` |
-| `api` | 515 | 35 | 重写 | 读写顶层状态、读环境值、碰 DOM、存储或网络 |  |
+| `api` | 515 | 35 | 重写 | 读写顶层状态、读环境值、碰 DOM、存储或网络 | `services/apiClient.ts` `api(path, opts, target)`：旧的后两个参数合成 `target = { base, token }` |
 
 ## c2-status.js（119 个）
 
 | 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
 |---|---:|---:|---|---|---|
 | `newConn` | 6 | 1 | 照搬 |  | `domain/status.js` |
-| `connState` | 8 | 8 | 改签名 | 读写顶层状态 |  |
-| `connErrText` | 16 | 6 | 改签名 | 读写顶层状态、读环境值 |  |
-| `renderConn` | 22 | 33 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `retryNow` | 55 | 4 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `connState` | 8 | 8 | 改签名 | 读写顶层状态 | `domain/status.js` `connState(conn, needsToken, now)`；`statusStore.connNow` |
+| `connErrText` | 16 | 6 | 改签名 | 读写顶层状态、读环境值 | `domain/status.js` `connErrText(e, timedOut, activeBase, host)` |
+| `renderConn` | 22 | 33 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `statusStore.connView`，画在 `HeroStatusRow.vue` 和 `App.vue` |
+| `retryNow` | 55 | 4 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML | `statusStore.retryNow` |
 | `tickCode` | 68 | 5 | 照搬 |  | `domain/status.js` |
-| `histKey` | 74 | 3 | 改签名 | 读写顶层状态 |  |
+| `histKey` | 74 | 3 | 改签名 | 读写顶层状态 | `domain/status.js` `histKey(prefix, activeBase, curSite)`（历史曲线在 M2 用上） |
 | `histLoad` | 77 | 9 | 重写 | 读写顶层状态、碰 DOM、存储或网络 |  |
 | `histSave` | 86 | 4 | 重写 | 碰 DOM、存储或网络、读写顶层状态 |  |
 | `histNote` | 90 | 7 | 改签名 | 读写顶层状态 |  |
@@ -164,8 +164,8 @@
 | `driveLetter` | 169 | 1 | 照搬 |  | `domain/status.js` |
 | `enabledSvcs` | 170 | 1 | 照搬 |  | `domain/status.js` |
 | `hasProc` | 171 | 1 | 照搬 |  | `domain/status.js` |
-| `canStopSingleService` | 172 | 6 | 改签名 | 读写顶层状态 |  |
-| `singleStopDisabledTip` | 178 | 4 | 改签名 | 读写顶层状态 |  |
+| `canStopSingleService` | 172 | 6 | 改签名 | 读写顶层状态 | `domain/status.js` `canStopSingleService(agentInfo)` |
+| `singleStopDisabledTip` | 178 | 4 | 改签名 | 读写顶层状态 | `domain/status.js` `singleStopDisabledTip(agentInfo)` |
 | `activeJob` | 182 | 4 | 照搬 |  | `domain/status.js` |
 | `svcActing` | 186 | 1 | 照搬 |  | `domain/status.js` |
 | `reasonPhrase` | 187 | 12 | 照搬 |  | `domain/status.js` |
@@ -175,7 +175,7 @@
 | `noteStateSince` | 214 | 13 | 改签名 | 读写顶层状态 |  |
 | `waitingMs` | 227 | 4 | 改签名 | 读写顶层状态 |  |
 | `diskTrend` | 232 | 11 | 改签名 | 读写顶层状态 |  |
-| `deriveProblems` | 245 | 82 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `deriveProblems` | 245 | 82 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 | `domain/status.js` `deriveProblems(st, trend, live, ctx)`：每个问题的 `act` 从闭包改成「做什么」的描述，由 `statusStore` 执行（M2） |
 | `deriveOverall` | 328 | 18 | 照搬 |  | `domain/status.js` |
 | `siteNameOf` | 347 | 3 | 照搬 |  | `domain/status.js` |
 | `siteInfo` | 350 | 7 | 照搬 |  | `domain/status.js` |
@@ -212,7 +212,7 @@
 | `roomView` | 660 | 47 | 照搬 |  | `domain/status.js` |
 | `setRoomLines` | 707 | 4 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
 | `renderRoom` | 711 | 40 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
-| `renderTop` | 751 | 14 | 重写 | 读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络 |  |
+| `renderTop` | 751 | 14 | 重写 | 读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络 | `TopHeader.vue` |
 | `renderHero` | 766 | 43 | 重写 | 经由调用：拼 HTML、碰 DOM、存储或网络、读写顶层状态、读环境值 |  |
 | `renderSubRow` | 810 | 27 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 |  |
 | `openDriftList` | 837 | 5 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
@@ -242,14 +242,14 @@
 | `patchRows` | 1492 | 16 | 重写 | 拼 HTML |  |
 | `renderServices` | 1508 | 13 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 |  |
 | `openSvcMenu` | 1521 | 41 | 重写 | 拼 HTML、读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络 |  |
-| `renderFooter` | 1563 | 9 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `loadAgentInfo` | 1576 | 15 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
-| `siteGone` | 1594 | 3 | 改签名 | 读写顶层状态 |  |
+| `renderFooter` | 1563 | 9 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `FooterBar.vue` |
+| `loadAgentInfo` | 1576 | 15 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML | `fleetStore.loadAgentInfo` |
+| `siteGone` | 1594 | 3 | 改签名 | 读写顶层状态 | `domain/status.js` `siteGone(e, curSite)` |
 | `siteGoneWhy` | 1598 | 3 | 照搬 |  | `domain/status.js` |
 | `fetchNotices` | 1602 | 24 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
-| `restartStatusPoll` | 1631 | 5 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
-| `pollStatus` | 1636 | 52 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值、拼 HTML |  |
-| `ingestStatus` | 1691 | 22 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `restartStatusPoll` | 1631 | 5 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML | `statusStore.restartStatusPoll` |
+| `pollStatus` | 1636 | 52 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值、拼 HTML | `statusStore` 的 `pollStatus` |
+| `ingestStatus` | 1691 | 22 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML | `statusStore` 的 `ingestStatus`（M1 只记快照和时差；历史、通知、任务盯守在 M2） |
 | `seedDoctor` | 1714 | 19 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
 | `handleBusyStopJob` | 1734 | 27 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
 | `onJobFinished` | 1762 | 27 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 |  |
@@ -263,7 +263,7 @@
 | `settlePlantUiOpen` | 1845 | 17 | 改签名 | 读写顶层状态；经由调用：读环境值 |  |
 | `dropPlantUiOpens` | 1863 | 9 | 改签名 | 读写顶层状态 |  |
 | `reportDoctor` | 1872 | 21 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
-| `tick` | 1893 | 5 | 重写 | 碰 DOM、存储或网络；经由调用：读写顶层状态、拼 HTML、读环境值 |  |
+| `tick` | 1893 | 5 | 重写 | 碰 DOM、存储或网络；经由调用：读写顶层状态、拼 HTML、读环境值 | `stores/boot.ts` 里每秒的定时，`uiStore.tick` |
 
 ## c3-actions.js（33 个）
 
@@ -288,20 +288,20 @@
 | `setLogLevel` | 270 | 5 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML |  |
 | `togglePauseLog` | 275 | 7 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
 | `clearLogs` | 282 | 4 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络 |  |
-| `errWhy` | 292 | 4 | 改签名 | 读写顶层状态、读环境值 |  |
-| `actErrText` | 296 | 1 | 改签名 | 经由调用：读写顶层状态、读环境值 |  |
+| `errWhy` | 292 | 4 | 改签名 | 读写顶层状态、读环境值 | `domain/status.js` `errWhy(e, activeBase, host)` |
+| `actErrText` | 296 | 1 | 改签名 | 经由调用：读写顶层状态、读环境值 | `domain/status.js` `actErrText(what, e, activeBase, host)` |
 | `jobIdOf` | 297 | 4 | 照搬 |  | `domain/status.js` |
-| `runJob` | 301 | 25 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `runJob` | 301 | 25 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML | `jobsStore.runJob` |
 | `confirmRebuildRooms` | 326 | 10 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络、读环境值、拼 HTML |  |
 | `confirmDown` | 336 | 14 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
-| `refreshNow` | 350 | 5 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络 |  |
+| `refreshNow` | 350 | 5 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络 | `statusStore.refreshNow` |
 | `toggleQueue` | 355 | 15 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
 | `toggleWatchdog` | 371 | 14 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
 | `resumeWatchdog` | 385 | 13 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
 | `openFrontend` | 398 | 10 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值、拼 HTML |  |
 | `openServiceWeb` | 408 | 20 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：拼 HTML、读环境值 |  |
-| `switchView` | 430 | 16 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：拼 HTML、读环境值 |  |
-| `goDbnums` | 446 | 1 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `switchView` | 430 | 16 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：拼 HTML、读环境值 | `uiStore.switchView`；各页进页时的取数用 `uiStore.onEnterView` 登记 |
+| `goDbnums` | 446 | 1 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络、拼 HTML、读环境值 | `HeroStatusRow.vue` 里直接 `uiStore.switchView('dbnums')` |
 
 ## d-dbnums.js（17 个）
 
@@ -414,7 +414,7 @@
 
 | 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
 |---|---:|---:|---|---|---|
-| `svcLabel` | 2 | 4 | 改签名 | 读写顶层状态 |  |
+| `svcLabel` | 2 | 4 | 改签名 | 读写顶层状态 | `domain/status.js` `svcLabel(svc, lastStatus)` |
 | `upSvcName` | 7 | 4 | 改签名 | 读写顶层状态 |  |
 | `startSingleService` | 12 | 10 | 重写 | 读环境值、读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML |  |
 | `stopSingleService` | 22 | 15 | 重写 | 经由调用：读写顶层状态、拼 HTML、碰 DOM、存储或网络、读环境值 |  |
@@ -847,5 +847,5 @@
 
 | 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
 |---|---:|---:|---|---|---|
-| `startLoops` | 4 | 15 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值、拼 HTML |  |
-| `bindUi` | 21 | 139 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值、拼 HTML |  |
+| `startLoops` | 4 | 15 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值、拼 HTML | `stores/boot.ts` `startLoops` |
+| `bindUi` | 21 | 139 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值、拼 HTML | 删除：各组件在模板里绑自己的事件；整页的监听在 `uiStore.installGlobalListeners` 和 `stores/boot.ts`（M1 已接：侧栏、页面可见性、地址栏变化；其余随各里程碑） |

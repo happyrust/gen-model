@@ -1,11 +1,11 @@
 # AIOS 部署面板（deploy-dash）网页面板 Vue 3 移植方案（Spec 048）
 
-- **版本**：v2.1，2026-11-24。v2 已经批准（plannotator，无批注）；v2.1 是 M0 实施中按实测结果做的更新。v1 原稿存在 `drafts/plan-v1.md`，改动见文末「修订记录」。
+- **版本**：v2.3，2026-11-24。v2 已经批准（plannotator，无批注）；v2.1 到 v2.3 是 M0、M1 实施中按实测结果和你后来的决定做的更新。v1 原稿存在 `drafts/plan-v1.md`，改动见文末「修订记录」。
 - **工作树**：`D:\work\plant-code\old\wt92-dash-vue\gen-model`
 - **分支**：`feat/048-deploy-dash-vue`，基于 `origin/refactor @ dc288f4b9`（2026-11-24 已从 `1970f4906` 变基，T001）。
 - **最终产物**：`tools/deploy-dash/deploy-agent/src/dashboard.html`。单文件，`server.rs` 用 `include_str!` 内嵌，Rust 端不改。
 - **数字出处**：§2 的数字由 `web-vue/scripts/inventory.mjs` 在变基后的工作树上量出，随时可以重跑。
-- **进度**：M0 进行中，见 §5。
+- **进度**：M0、M1 已完成（本地提交，没有推送），见 §5；逐项任务在 `tasks.md`。M1 出口起，执行过程在 Goally 看板上逐条认领、跑检查、带证据收口。
 
 ---
 
@@ -212,6 +212,8 @@ tools/deploy-dash/
     │   ├── inventory.mjs             # 盘点：函数分类、断言分类、契约名单，生成台账骨架
     │   ├── gate.mjs                  # 产物门禁：静态检查，--check，--write
     │   ├── verify-domain-sync.mjs    # domain 函数与旧分片逐字节一致（M6 清理时删除）
+    │   ├── sync-styles.mjs           # 样式和图标从旧分片原样生成并校验（M6 清理时删除）
+    │   ├── mutation-check.mjs  mutations.mjs   # 改坏抽查：故意改坏一处实现，确认对应用例会失败
     │   └── verify-dom-contract.mjs   # 契约里的 id、data-*、类名在模板里都还在
     ├── tests/                        # Vitest
     │   └── domain/   stores/   components/
@@ -223,10 +225,10 @@ tools/deploy-dash/
         ├── domain/                   # 纯 JS 的 ES 模块，见 §3.4
         ├── services/apiClient.ts
         ├── composables/              # usePolling  useLatest  useDocumentVisibility  useChunkedList
-        ├── stores/                   # 11 个，见 §3.5
+        ├── stores/                   # 11 个 store，见 §3.5；另有 boot.ts（启动顺序与全页循环）、guarded.ts、storageKeys.ts
         ├── components/
         │   ├── icons/                # SvgSprite  AppIcon
-        │   ├── common/               # StatusPill  AppTooltip  AppPopover  AppToast  ConfirmModal
+        │   ├── common/               # StatusPill  AppTooltip  AppPopover  AppToast  ConfirmModal  ModalFrame（弹窗的外框）
         │   └── layout/               # TopHeader  FleetSidebar  HeroStatusRow  JobBanner  FooterBar
         ├── views/
         │   ├── overview/             # OverviewView  KpiCardsGrid  ServicesCard  ServiceRowMenu  RoomSummaryCard  LogCard
@@ -337,6 +339,7 @@ tools/deploy-dash/
 - **C7 存储键。** 附录 B 的键名和值的格式不变。
 - **C8 主题。** 主题在 `document.documentElement` 上的表示方式照旧。
 - **C9 无障碍。** 8 个弹窗保留 `role="dialog"`、`aria-modal`、焦点圈定、关闭后焦点归还。禁用的操作用 `aria-disabled` 加 `data-tip` 说明原因。
+- **C10 输入框的值以页面上的为准（M1 新增）。** 场景会直接改输入框的 `value`、不派发 `input` 事件。表单输入框不用 `v-model`，动手那一刻从元素上读值。详见 `dom-contract.md`。
 
 `verify-dom-contract.mjs` 静态检查 C1–C3 的名单在模板里都还在，缺一个就失败。
 
@@ -378,6 +381,7 @@ tools/deploy-dash/
 | （新增）`domain/` 不碰浏览器 | ESLint `no-restricted-globals`，只对 `src/domain/` 生效 |
 | （新增）照搬的函数没被改动 | `verify-domain-sync.mjs` |
 | （新增）不往 `window` 上挂东西 | ESLint 禁止在 `src/compat/` 之外给 `window` 的属性赋值 |
+| （新增）样式和图标没被改动 | `sync-styles.mjs` 核对源样式和旧分片逐字节一致；`gate.mjs` 核对产物里的样式和源样式一致 |
 
 这些检查都作用在源码上。v1 打算在构建产物里查 `title=` 和 `alert(`，但模板编译后属性变成了渲染函数里的对象键，在产物里大多查不到。
 
@@ -392,7 +396,7 @@ tools/deploy-dash/
 
 - **台账 `test-ledger.md`。** 一行一条旧断言：名字、类别、涉及的旧函数、去向、新测试的文件和用例名、状态。骨架由 `inventory.mjs` 生成。M6 的出口要求台账里没有「未处置」的行。
 - **用例名沿用旧断言的名字**，方便在台账里对上。
-- **移植质量抽查。** 每个里程碑抽 5% 的新用例，故意改坏实现，确认它会失败。对应宪法第 VI 条「若回退到旧写法就会红」。
+- **移植质量抽查。** 每个里程碑抽 5% 的新用例，故意改坏实现，确认它会失败。对应宪法第 VI 条「若回退到旧写法就会红」。脚本是 `web-vue/scripts/mutation-check.mjs`，改坏项记在 `scripts/mutations.mjs`。
 - **M6 之前 `web-unit.js` 不动。** 旧页面还在发布，这 1265 条断言仍然护着它。
 
 ### 4.3 走查对拍
@@ -401,7 +405,8 @@ tools/deploy-dash/
 - **先补场景，再写代码。** 每个里程碑开工前，先在旧页面上把本里程碑范围的走查步骤补齐并跑通。缺口见 §2.4，M5 需要新写 `walk-collab.json`。
 - **代理模式（日常用）。** `vite preview` 托管构建产物，把 `/v1` 代理到模拟代理；`web-walk.js` 用 `--var AGENT_URL=…` 指过去。个别依赖页面地址的步骤在这种模式下可能不过，名单在 T007 确认后固定下来。
 - **内嵌模式（里程碑出口用）。** 临时把 Vue 产物写进 `dashboard.html`，经 `with-build-lock.ps1` 编出模拟代理，跑完用 `git checkout` 还原。出口以这种模式的结果为准。
-- `tests/walk-all.ps1` 把准备模拟根目录、起代理、起 Chrome、跑场景、收结果串成一条命令，分三轮跑。守护那一轮用 `deploy-agent-dev --mock`，因为场景要注入的故障只有它认；另外两轮用 `deploy-dash-agent --mock`。
+- `tests/walk-all.ps1` 把准备模拟根目录、起代理、起 Chrome、跑场景、收结果串成一条命令，分轮跑。守护那一轮用 `deploy-agent-dev --mock`，因为场景要注入的故障只有它认；其余的轮用 `deploy-dash-agent --mock`。
+- **出口判定。** `tests/walk-plan.json` 写明每一轮跑哪些场景，以及每个里程碑的出口要过哪些轮、请求比哪些接口、哪些截图差异已经登记了原因。`tests/walk-verdict.js <结果目录> --milestone <M几>` 按它判定一次走查：跑的是当前的构建产物（比 sha256）、断言不比基线差、请求一致、截图超差的都已登记，四项全过退出码才是 0。没登记的截图超差算不过，这样 SC-6 要求的「逐张登记原因」就有了去处。
 
 ### 4.4 请求对拍
 
@@ -410,6 +415,8 @@ tools/deploy-dash/
 - 写请求（GET 以外）：逐条比对，顺序、路径、查询串、请求体都要一致。
 - 读请求：按「方法、路径、查询键的集合」比对，新页面不得出现旧页面没有的组合，也不得缺少。轮询的次数不比。
 - 时间戳、随机数、签名这类每次都变的字段只比有没有，不比值；路径里的任务号不比具体的数。
+- 浏览器替跨源请求发的预检（OPTIONS）不是页面自己发的，先后也没有定数，不参加比对。
+- 里程碑期间用 `--paths <正则>` 只比已经做完的接口（没做到的页面不会发它们的请求）；M6 全量对拍时不加。
 - 旧页面自己跑两遍，四个场景的请求记录按这套规则比都一致，说明规则不会误报。
 
 ### 4.5 截图对拍
@@ -464,6 +471,8 @@ T004 的做法：原来的 `web-vue/node_modules` 是目录联接，用 `cmd /c 
 - **范围。** 样式搬运；图标；`apiClient`（站点路径改写、令牌、401、纪元）；`uiStore`；`fleetStore`（含 10 秒巡检和站点清单）；启动顺序（`#token=` 和 `#import=` 的消费排在第一个请求之前）；通用组件；`TokenLoginModal`；`TopHeader`、`FleetSidebar`、`FooterBar`；7 个视图的空容器；`walkBridge.ts`；主题切换。
 - **单测移植。** 分段 1、14、15、17。
 - **出口。** 令牌登录、切视图、切主题、侧栏站点清单、切换服务器和站点这些走查步骤在新页面上通过。切换后迟到的响应被丢弃的用例通过。
+
+**进度（2026-11-24）**：M1 已完成，出口通过。新补的场景 `walk-shell.json`（38 条断言）在旧页面、新页面代理模式、新页面内嵌模式下都是 38/38；M1 做完的接口上请求和基线一致；14 张截图 11 张在容差内，3 张顶栏整条的差异已登记（缺 M2 的角标和 M5 的页签）。旧单测分段 1、14、15、17 移植了 107 条，1 条推到 M4；Vitest 共 223 条；13 处改坏全部被抓到。详见 `acceptance/m1-2026-11-24.md`。
 
 ### M2 概览与日志、增量任务、任务记录
 
@@ -615,6 +624,25 @@ up-site-note up-svc-tabs view-config view-jobs view-overview view-rooms wd-desc 
 ---
 
 ## 修订记录
+
+**v2.3（2026-11-24，M1 出口）相对 v2.2 的改动**
+
+- 你定了的两件事（「按推荐继续，最后直到验收完毕」）：`walk.json` 里找「创建站点」按钮的选择器在 M4 开工前换成 `button[aria-label='创建站点']`，旧页面不改；旧页面自己的 4 个问题（`legacy-changes.md` 的 L1 到 L4）移植期间不修，新页面保持同样的表现，验收报告里单列。
+- 执行改用 Goally 看板编排（你的要求）。剩下的工作分成 6 条泳道、36 条任务，每条有验收条件和一条能跑的检查命令，收口要带证据。`tasks.md` 和看板上的任务一一对应。
+- 本次做到切换提交、Rust 测试和验收报告为止。清理提交（§5 M6 第 3 步）等观察期以后，不在本次里。
+- 新增 `tests/walk-plan.json` 和 `tests/walk-verdict.js`（§4.3 的「出口判定」）。`walk-all.ps1` 改成从 `walk-plan.json` 读「每一轮跑哪些场景」，不写 `-Rounds` 时跑全部。
+
+**v2.2（2026-11-24，M1 实施中）相对 v2.1 的改动**
+
+- 状态轮询里和连接有关的部分（长轮询、连接状态、最近一份状态、当前站点好不好）从 M2 提前到 M1：登录、切换服务器和站点、右上角的连接状态都离不开它。`jobsStore` 的下任务也提前了，因为分段 15 的 3 条断言测的是它。`StatusPill` 推到 M2，和服务表一起做。
+- 新增契约 C10：输入框的值以页面上的为准，不用 `v-model`。场景有 6 步直接改输入框的 `value` 而不派发事件。
+- 应用直接挂在 `body` 上。旧样式把 `body` 当纵向弹性容器，顶栏、主体、页脚、各弹窗必须是它的直接子元素。
+- 样式和图标由 `sync-styles.mjs` 从旧分片生成并校验，`gate.mjs` 再核对产物里的样式。原来只写了「原样搬」，没有写怎么保证。
+- 请求对拍：浏览器的预检请求不参加比对；增加 `--paths`，里程碑期间只比已经做完的接口。
+- 新增的工具：`tests/walk-shell.json`（M1 的场景，38 条断言）、`walk-all.ps1 -Vue`（代理模式一键跑）、`tests/walk-embedded.ps1`（内嵌模式一键跑，dashboard.html 只在编译那一会儿被改着）、`web-vue/scripts/mutation-check.mjs`（改坏抽查）。
+- 场景对页面的依赖补查出一处 M0 漏掉的：`walk.json` 第 76 步用 `button[onclick='openSiteModal()']` 找按钮，新页面没有内联事件属性。怎么处理等你定，两个办法写在 `dom-contract.md`。
+- 基线里的走查日志改名为 `.txt`。仓库忽略 `*.log`，M0 那次提交因此漏了这几份，M1 补上。
+- 读旧代码时发现 4 个旧页面自己的问题，没有改，记在 `legacy-changes.md`。
 
 **v2.1（2026-11-24，M0 实施中）相对 v2 的改动**
 
