@@ -281,8 +281,9 @@ describe('账号登录框', () => {
     el<HTMLInputElement>('login-password').value = 'pw';
     el('login-password').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     await vi.advanceTimersByTimeAsync(0);
+    // 登录以后从头取数：代理信息、日志（先问一句现在到第几行）、各服务装着的版本、状态、侧栏巡检
     expect([shown('token-modal'), localStorage.getItem('aios_agent_token'), localStorage.getItem('aios_agent_username'), status.needsToken, JSON.stringify(sent[0].body), sent.slice(1).map((s) => s.url).sort().join()].join(' | '))
-      .toBe('false | sess-1 | root | false | {"username":"root","password":"pw"} | /v1/info,/v1/status,/v1/status?summary=1');
+      .toBe('false | sess-1 | root | false | {"username":"root","password":"pw"} | /v1/info,/v1/logs?source=backend&after=0&max=1&wait=0,/v1/services/versions,/v1/status,/v1/status?summary=1');
     status.needsToken = true;
   });
   it('账号框里按回车跳到密码框', async () => {
