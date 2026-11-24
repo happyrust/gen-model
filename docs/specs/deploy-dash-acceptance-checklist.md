@@ -410,6 +410,8 @@ K-12.2 的合格标准：
 
 云端双站证据（2026-11-24）：同一台云端主机上的独立沙盒，双站加双代理，进程只听回环。第一轮 `specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24.md`；修复 HTTP Range 与 `duplicate_location` 粘滞之后的第二轮 `specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24-round2.md`。对应 `specs/046-collab-networking/tasks/todo.md` 的 T321–T325，成功标准编号见该规范第 10 节。跨两台物理机的生产网尚未复核；要做的话按这两份记录的同一步骤看网络层。
 
+真实 E3D TTY（2026-11-24）：`specs/046-collab-networking/acceptance/cloud-tty-sync-2026-11-24.md`（真实 E3D TTY 增改删全链路同步与对端自动增量一致）。
+
 | 任务 | 成功标准 | 云端双站实测 |
 |---|---|---|
 | T321 沙盒搭建 | — | 通过。两套站点加一个 Mosquitto 2.1.2，同工程、不同 location、不同自有库。两份报告都沿用这套沙盒。 |
