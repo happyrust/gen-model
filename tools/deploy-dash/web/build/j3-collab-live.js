@@ -1023,3 +1023,263 @@ function collabLiveBarHtml(live) {
     + '<span class="card-note">近 10 分钟</span><div class="ct-tl">' + dots + '</div>' + pauseBtn
     + '</div></div>' + degBanner + '</div>';
 }
+
+// =========================================================================
+// 异地协同 5 步交互式组网教学向导（纯函数 collabGuideModel + 界面渲染）
+// =========================================================================
+
+let collabGuideOpen = null;
+let collabGuideStep = 0;
+
+// 根据当前已连接服务器与工程列表，生成 5 步教学向导模型与实时环境诊断（纯函数，可单独单测）
+function collabGuideModel(fleet, projects, activeStep) {
+  const servers = Array.isArray(fleet) ? fleet : [];
+  const projs = Array.isArray(projects) ? projects : [];
+  const serverCount = servers.length;
+  let brokerCount = 0;
+  let runningBrokerCount = 0;
+  for (let i = 0; i < servers.length; i++) {
+    const s = servers[i];
+    if (s && Array.isArray(s.caps) && s.caps.indexOf('broker.v1') >= 0 && s.broker && s.broker.installed) {
+      brokerCount += 1;
+      if (s.broker.running) runningBrokerCount += 1;
+    }
+  }
+  let groupCount = 0;
+  let readyProjectCount = 0;
+  let firstReadyKey = '';
+  let firstReadyCode = '';
+  let firstGroupKey = '';
+  let firstGroupId = '';
+  for (let i = 0; i < projs.length; i++) {
+    const p = projs[i];
+    if (!p) continue;
+    if (p.group && Array.isArray(p.group.buckets) && p.group.buckets.length) {
+      groupCount += p.group.buckets.length;
+      if (!firstGroupKey) {
+        firstGroupKey = String(p.key || '');
+        firstGroupId = String((p.group.buckets[0] && p.group.buckets[0].group_id) || p.code || '');
+      }
+    } else {
+      const sites = Array.isArray(p.sites) ? p.sites : [];
+      let avail = 0;
+      for (let j = 0; j < sites.length; j++) {
+        if (sites[j] && sites[j].backend === 'up') avail += 1;
+      }
+      if (avail >= 2) {
+        readyProjectCount += 1;
+        if (!firstReadyKey) {
+          firstReadyKey = String(p.key || '');
+          firstReadyCode = String(p.code || '');
+        }
+      }
+    }
+  }
+
+  const totalSites = projs.reduce((acc, p) => acc + (Array.isArray(p && p.sites) ? p.sites.length : 0), 0);
+  const step1Ok = serverCount >= 2 || totalSites >= 2;
+  const step2Ok = brokerCount >= 1 && (readyProjectCount >= 1 || groupCount >= 1);
+
+  const steps = [
+    {
+      index: 0,
+      shortTitle: '连接异地站点',
+      title: '第 1 步：把异地服务器的站点连接进面板',
+      tone: step1Ok ? 'ok' : 'warn',
+      badge: step1Ok ? ('已连接 ' + serverCount + ' 台服务器 / ' + totalSites + ' 个站点') : '待添加远端服务器',
+      summary: '两台或多台服务器上的站点，只要「工程代号（project_code，如 AMS、SCB）」相同，面板会自动把它们归并到同一个工程行下。',
+      points: [
+        '在左侧边栏底部点「连接 / 导入站点…」，填入远端服务器的面板地址（如 http://10.0.0.19:8600）与访问令牌，或直接粘贴分享链接。',
+        '确保参与组网的各站点「后端（aios-database）」服务处于「在跑」状态。',
+        '同一个工程至少要有 2 个可用站点（可跨多台服务器，也可同机多站点）才能开始组网。'
+      ],
+      exampleTitle: '组网前提检查清单',
+      exampleRows: [
+        ['工程代号一致', '各站点的 project_code 相同（如都填 AMS 或 SCB，忽略大小写）'],
+        ['后端服务在跑', '各站点后端已启动，且支持 collab.v1 异地协同能力'],
+        ['网络可达', '成员之间能访问彼此的后端端口，且能连上 Broker 的 1883 端口']
+      ],
+      act: 'guide-import',
+      actLabel: '打开「连接 / 导入站点…」',
+      targetKey: ''
+    },
+    {
+      index: 1,
+      shortTitle: '选成员与 Broker',
+      title: '第 2 步：勾选入组成员，选定一台 Broker（MQTT 中继）',
+      tone: step2Ok ? 'ok' : 'warn',
+      badge: brokerCount ? ('可用 Broker ' + brokerCount + ' 台（' + runningBrokerCount + ' 台在跑）') : '待准备 Broker 主机',
+      summary: '在「可组网的工程」表点「组网」进入向导第 1 步：勾选要进组的站点（至少 2 个），并选一台装有 Mosquitto 的服务器作为 Broker。',
+      points: [
+        'Broker 只负责轻量级的 MQTT 广播通知和对账清单（不存模型库大文件），一台 Broker 可同时服务多个协同组。',
+        '组标识（group_id）默认取工程代号小写（如 ams、scb），面板会自动在 Broker 上创建账号 collab-<group_id>。',
+        '如果成员和 Broker 不在同一台机器，请复制向导右侧给出的防火墙命令，在 Broker 服务器上放行 1883 入站端口。'
+      ],
+      exampleTitle: '控制面（MQTT）与数据面（HTTP）分工',
+      exampleRows: [
+        ['Broker 控制面', '默认端口 1883，星形拓扑，只发「某库出了新会话」的签名通知'],
+        ['CBA 数据面', '接收方收到通知后，直接通过 HTTP Range 从发布方后端拉取 .cba 增量包'],
+        ['防火墙放行', 'Broker 机器放行 1883；发布方机器放行各自的后端 HTTP 端口']
+      ],
+      act: firstReadyKey ? 'guide-start-wizard' : '',
+      actLabel: firstReadyKey ? ('立即为工程 ' + firstReadyCode + ' 开启组网向导 →') : '',
+      targetKey: firstReadyKey
+    },
+    {
+      index: 2,
+      shortTitle: '划分自有库与地址',
+      title: '第 3 步：按「单写多读、互不重叠」划分各站自有库',
+      tone: 'ok',
+      badge: '核心规则：自有库两两不重叠',
+      summary: '在向导第 2 步为每个成员填写代号（location）、连接地址，并勾选归该站点写入的「自有库（location_dbs）」。',
+      points: [
+        '【自有库（location_dbs）】：只勾选在本站用 E3D 打开修改的设计库！没勾的库会自动作为外库副本从对端同步，并在本站设为只读属性防误改。',
+        '【严禁重叠】：同一个库号只能由一个成员勾选。若两台都勾了同一个库，卡片会立刻标红提示，去掉一边即可。',
+        '【只收不发站】：如果某台站点只用来汇总审阅或出图、不在本地改模型，自有库一个都不勾即可（显示为「只收不发」）。',
+        '【地址填写】：跟 Broker 同机填 127.0.0.1，跨机填 Broker 服务器 IP；对外地址填对端能访问本站的 http://本站IP:后端端口。'
+      ],
+      exampleTitle: '典型三站点分库示例（工程 SCB）',
+      exampleRows: [
+        ['乙机房 · 主设站 (yi-scb)', '勾选自有库 6000、6001（本站可写，自动向全组广播增量）'],
+        ['丁机房 · 分包站 (ding-scb)', '勾选自有库 7000（本站可写 7000，同时自动接收 6000、6001）'],
+        ['丁机房 · 校对站 (ding-check)', '不勾任何自有库（只收不发，自动同步 6000、6001、7000 全套副本）']
+      ],
+      act: firstReadyKey ? 'guide-start-wizard' : '',
+      actLabel: firstReadyKey ? ('去向导体验实时分库校验与拓扑预览 →') : '',
+      targetKey: firstReadyKey
+    },
+    {
+      index: 3,
+      shortTitle: '预检与一键激活',
+      title: '第 4 步：浏览器内存生成密钥，只读预检后一键下发激活',
+      tone: 'ok',
+      badge: '全自动编排 · 密钥不落浏览器存储',
+      summary: '前置校验全绿后点「下一步：预检」，面板自动生成密钥并逐台做只读预检，通过后点「下发并激活」即可一键跑完全流程。',
+      points: [
+        '自动生成两把密钥：64 位共享密钥（用于 .cba 下载链接签名与消息防伪）+ 48 位 Broker 口令，仅保存在当前页面内存中。',
+        '逐台预检：检查 Broker 端口是否就绪，并向每个成员发送 check_only=true 试写配置，确认工程代号与目录无误。',
+        '下发流水线：自动依次完成「写 Broker 账号 → 启动 Broker → 并发写成员配置与组定义 → 探测 Broker → 激活中继 → 等待全组收敛」。',
+        '单台容错重试：若某台成员因防火墙未通在「探测中继」停下，放行端口后直接点该行「重试这一台」，无需重跑其他已激活成员。'
+      ],
+      exampleTitle: '下发四步流水线顺序',
+      exampleRows: [
+        ['① Broker 准备', 'PUT /v1/broker/accounts → POST /v1/broker/start'],
+        ['② 成员四步并发', '下发成员配置 → 写入组定义 → 探测中继 → 激活'],
+        ['③ 自动等待收敛', '每 5 秒检查一次，直至所有成员发布/订阅双连上且对端数齐备']
+      ],
+      act: '',
+      actLabel: '',
+      targetKey: ''
+    },
+    {
+      index: 4,
+      shortTitle: '看拓扑实况与排障',
+      title: '第 5 步：在拓扑视图实时观看同步进度与增量联动',
+      tone: groupCount ? 'ok' : 'info',
+      badge: groupCount ? ('已有 ' + groupCount + ' 个协同组可看实况') : '建组后即可开启每 2 秒实况',
+      summary: '建组完成后点「查看」进入组状态页，切到「拓扑」视图，即可每 2 秒动态观看全网同步实况。',
+      points: [
+        '当工程师在 E3D 中执行 SAVEWORK 保存新会话后，5 秒内即可在拓扑连线上看到：紫色广播飞点 → 蓝色虚线流动与下载百分比 → 绿色已落盘。',
+        '右栏「正在同步」实时展示库号、会话区间（如 193 → 194）、CBA 大小、元素变更数（+新增 / -删除 / ~修改）及五段进度条。',
+        '落盘后自动触发对端后端的 data_batch 增量更新，节点底部活动行直接显示「增量 · 收到 7998 运行中/已完成」并支持一键跳转。',
+        '日常排障：若某条连线因断网变红（死信），直接点击该连线即可在下方详情条点「重试死信」或「让对端推送」。'
+      ],
+      exampleTitle: '拓扑连线颜色与含义速查',
+      exampleRows: [
+        ['紫色实线 + 飞点', '发布方刚提交新会话，正在经 Broker 向各订阅方广播通知'],
+        ['蓝色流动虚线 + %', '接收方正在从发布方直接下载 .cba 归档并按块校验落盘'],
+        ['绿色实线 / 红色虚线', '绿色 = 刚落盘完成（保留 10 秒）；红色虚线 = 死信或失败（点连线可重试）']
+      ],
+      act: firstGroupKey ? 'guide-open-topo' : '',
+      actLabel: firstGroupKey ? ('打开协同组 ' + firstGroupId + ' 的拓扑实况 →') : '',
+      targetKey: firstGroupKey
+    }
+  ];
+
+  let idx = Number(activeStep);
+  if (!Number.isInteger(idx) || idx < 0 || idx >= steps.length) idx = 0;
+
+  return {
+    activeStep: idx,
+    serverCount: serverCount,
+    readyProjectCount: readyProjectCount,
+    groupCount: groupCount,
+    brokerCount: brokerCount,
+    firstReadyKey: firstReadyKey,
+    firstGroupKey: firstGroupKey,
+    steps: steps,
+    current: steps[idx]
+  };
+}
+
+// 渲染入口页可切换的 5 步组网教学向导卡片
+function collabGuideCardHtml(fleet, projects) {
+  const model = collabGuideModel(fleet, projects, collabGuideStep);
+  const autoOpen = model.groupCount === 0;
+  const isOpen = collabGuideOpen == null ? autoOpen : !!collabGuideOpen;
+  if (!isOpen) return '';
+  const cur = model.current;
+  const navTabs = model.steps.map(s => {
+    const isCur = s.index === model.activeStep;
+    const dot = s.tone === 'ok' ? '✓ ' : (s.tone === 'warn' ? '• ' : '');
+    if (isCur) {
+      return '<button type="button" class="ct-guide-tab ct-guide-tab-on" data-collab-act="guide-step" data-step="' + s.index + '">'
+        + '<span class="ct-guide-num">' + (s.index + 1) + '</span>' + esc( dot + s.shortTitle) + '</button>';
+    }
+    return '<button type="button" class="ct-guide-tab" data-collab-act="guide-step" data-step="' + s.index + '">'
+      + '<span class="ct-guide-num">' + (s.index + 1) + '</span>' + esc(dot + s.shortTitle) + '</button>';
+  }).join('');
+  const bulletHtml = cur.points.map(pt => '<li>' + esc(pt) + '</li>').join('');
+  const exRowsHtml = cur.exampleRows.map(r => '<div class="ct-define-row"><span><b>' + esc(r[0]) + '</b></span><span>' + esc(r[1]) + '</span></div>').join('');
+  const prevBtn = model.activeStep > 0
+    ? '<button type="button" class="btn-sm" data-collab-act="guide-prev">← 上一步</button>'
+    : '';
+  const nextBtn = model.activeStep < model.steps.length - 1
+    ? '<button type="button" class="btn-sm" data-collab-act="guide-next">下一步：' + esc(model.steps[model.activeStep + 1].shortTitle) + ' →</button>'
+    : '';
+  const actBtn = cur.act
+    ? '<button type="button" class="primary btn-sm" data-collab-act="' + esc(cur.act) + '" data-collab-project="' + esc(cur.targetKey) + '">' + esc(cur.actLabel) + '</button>'
+    : '';
+  const badgeTone = cur.tone === 'ok' ? 'ok' : (cur.tone === 'warn' ? 'warn' : 'off');
+  return '<section class="ct-card ct-guide-card" data-collab-guide>'
+    + '<div class="ct-card-head"><div class="ct-top-left"><h3 class="ct-card-title">快速组网教学向导（5 步上手异地协同）</h3>'
+    + collabPill(badgeTone, cur.badge) + '</div>'
+    + '<button type="button" class="btn-sm" data-collab-act="toggle-guide">收起教程</button></div>'
+    + '<div class="ct-guide-tabs">' + navTabs + '</div>'
+    + '<div class="ct-guide-body"><div class="ct-guide-left">'
+    + '<div class="ct-guide-title">' + esc(cur.title) + '</div>'
+    + '<p class="card-note">' + esc(cur.summary) + '</p>'
+    + '<ul class="ct-guide-points">' + bulletHtml + '</ul>'
+    + '<div class="ct-guide-foot">' + prevBtn + nextBtn + actBtn + '</div>'
+    + '</div><div class="ct-guide-right"><div class="ct-card-head"><h3 class="ct-card-title">' + esc(cur.exampleTitle) + '</h3></div>'
+    + exRowsHtml + '</div></div></section>';
+}
+
+// 在 4 步组网向导的每一步顶部提供当前步骤的简明实操填写提示
+function collabStepTipHtml(stage) {
+  let title = '';
+  let body = '';
+  let stepIdx = 0;
+  if (stage === 'members' || stage === 'broker') {
+    stepIdx = 1;
+    title = '第 1 步怎么选：';
+    body = '在左表勾选至少 2 个后端「在跑」的同工程站点；在右栏选一台已安装中继程序的服务器作为 Broker（若跨机器通信，请复制右侧防火墙命令在 Broker 服务器上放行端口）。';
+  } else if (stage === 'assign' || stage === 'check') {
+    stepIdx = 2;
+    title = '第 2 步怎么填：';
+    body = '【自有库】只勾选由该站点本地用 E3D 修改保存的设计库（两台站点严禁勾同一个库；只收不发的校对站一个都不勾）。【连接中继的主机】与 Broker 同机填 127.0.0.1，异机填 Broker IP。【对外地址】填其他站点能访问到该站后端的 http://IP:后端端口。';
+  } else if (stage === 'precheck') {
+    stepIdx = 3;
+    title = '第 3 步做什么：';
+    body = '面板已在当前浏览器内存中自动生成共享密钥与 Broker 口令，并向各台发起了只读试写预检。确认「逐台预检」全部通过后，点右上角「下发并激活」。';
+  } else if (stage === 'progress') {
+    stepIdx = 3;
+    title = '第 4 步说明：';
+    body = '正在按顺序自动配置 Broker 并激活各成员中继。若某个成员因网络/防火墙超时失败，排障后直接点该行的「重试这一台」，已成功的成员不会重复执行。';
+  } else {
+    return '';
+  }
+  return '<div class="collab-banner ct-step-tip"><div><b>' + esc(title) + '</b>' + esc(body) + '</div>'
+    + '<button type="button" class="btn-link" data-collab-act="open-guide-step" data-step="' + stepIdx + '">看完整图文教程 →</button></div>';
+}
+
