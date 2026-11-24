@@ -3767,6 +3767,14 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   eq('增量任务 最近完成：用时过一分钟写分秒', qx.qRecentHtml([{ dbnum: 1, ok: true, ms: 287000 }], true).includes('4:47'), true);
   eq('增量任务 最近完成：没读到任务列表不说「没有」', qx.qRecentHtml(undefined, false).includes('还没读到后端的任务列表'), true);
   eq('增量任务 最近完成：读到了但是空的', qx.qRecentHtml([], true).includes('近 24 小时没有做完的任务'), true);
+  const multiRec = qx.qRecentHtml([
+    { dbnum: 7352, ok: true, intent: '增量', start_sesno: 61, end_sesno: 62, ms: 12600, note: '新增 1 · 修改 1' },
+    { dbnum: 1112, ok: true, intent: '初始化', start_sesno: 0, end_sesno: 39, ms: 248300, note: '保存 170,086 个元素' }
+  ], true);
+  eq('增量任务 最近完成：多批耗时对比写平均与最慢库号及相对耗时条',
+    multiRec.includes('q-recent-summary') && multiRec.includes('最慢 库 1112（4:08）') && multiRec.includes('q-recent-bar-fill" style="width:100%"'),
+    true);
+  eq('增量任务 最近完成：没有耗时数字时不画耗时汇总条', qx.qRecentHtml([{ dbnum: 8000, ok: false, intent: '增量', note: '失败' }], true).includes('q-recent-summary'), false);
 
   // failures_24h 新的在前：状态页提示、增量页「库 X 失败」、失败弹窗都把第一条当最近那次
   const fail = (dbnum, at) => ({ dbnum, at, message: '' });
