@@ -12,6 +12,10 @@
 //! - 内容 = 自己的类型与属性（去掉 `NAME`、`OWNER` 与纯元数据）+ 名下没有真实名字的成员按顺序递归
 //!   （不带它们的参考号，自动命名成员的名称不参与）+ 下面的有名成员只占位置（类型 + 名称）；
 //!   没有真实名字的交付单元不占位置。读不出来的一律判修改。
+//! - 引用类属性换成目标的描述再比（D23、P8）：目标有真实名字用名称；没有就用最近的有名祖先的名称加往下
+//!   逐级的「类型[同类序号]」；一直到库顶都没有有名祖先的退回参考号；别的库里的目标两侧都用它现在的名称。
+//!   同库里被引用的对象改了名，引用方随之判修改（引用方经库文件自带的反向引用表找）。
+//! - 单元自己那一行另带从单元往上各级的 `POS`、`ORI`，逐级比、不用容差（D21 前一半）。
 //! - 有名构件挪到了另一个有名祖先或另一个单元下面判修改；上级只是改名不算。
 //!
 //! 结果按需算、不落库（ADR-081 同一条纪律）。
@@ -233,10 +237,28 @@ pub enum AttrValue {
     Refs(Vec<Key>),
 }
 
-/// 按需读内容：成员表（原序）与存着的属性。
+/// 按需读内容：成员表（原序）、存着的属性、同库里谁引用了它。
 pub trait ContentSource {
     fn members(&self, key: Key) -> Result<Vec<Key>, String>;
     fn attributes(&self, key: Key) -> Result<Vec<(String, AttrValue)>, String>;
+    /// 同一个库里经引用类属性指着 `key` 的元素（这一侧的会话上）。
+    fn referrers(&self, _key: Key) -> Result<Vec<Key>, String> {
+        Ok(Vec::new())
+    }
+}
+
+/// 别的库里的引用目标现在叫什么：两侧用同一份，所以目标只是换了参考号、名称没变时两侧相同。
+pub trait ForeignNames {
+    fn current_name(&self, key: Key) -> Option<String>;
+}
+
+/// 不认别的库：外库目标一律退回参考号（偏保守）。
+pub struct NoForeignNames;
+
+impl ForeignNames for NoForeignNames {
+    fn current_name(&self, _key: Key) -> Option<String> {
+        None
+    }
 }
 
 /// 一侧：元素头 + 内容。
@@ -282,6 +304,7 @@ pub struct DiffInput<'a> {
     pub unit_types: &'a [String],
     pub rules: &'a NameRules,
     pub metadata: &'a PureMetadata,
+    pub foreign: &'a dyn ForeignNames,
 }
 
 // ── 输出 ──────────────────────────────────────────────────────────────────
@@ -497,11 +520,43 @@ struct Content {
     members: Vec<Node>,
 }
 
+/// 上级的一级：类型、名称（给人看）、位置与方向原文。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Level {
+    noun: String,
+    label: String,
+    placement: Placement,
+}
+
+/// 决定世界位置的两项（e3d-model `PLACEMENT_ATTRIBUTES`），按属性原文比。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Placement {
+    pos: Option<String>,
+    ori: Option<String>,
+}
+
+fn placement_of(attributes: Vec<(String, AttrValue)>) -> Placement {
+    let mut placement = Placement::default();
+    for (name, value) in attributes {
+        let AttrValue::Text(text) = value else {
+            continue;
+        };
+        match name.trim().to_ascii_uppercase().as_str() {
+            "POS" => placement.pos = Some(text),
+            "ORI" => placement.ori = Some(text),
+            _ => {}
+        }
+    }
+    placement
+}
+
 struct Reader<'a, 'b> {
+    dbnum: u32,
     side: &'a Side<'b>,
     unit_types: &'a [String],
     rules: &'a NameRules,
     metadata: &'a PureMetadata,
+    foreign: &'a dyn ForeignNames,
 }
 
 impl Reader<'_, '_> {
@@ -531,11 +586,69 @@ impl Reader<'_, '_> {
         Ok(out)
     }
 
+    /// 引用目标的描述（D23、P8）。
     fn describe_target(&self, target: Key) -> String {
         if is_null_key(target) {
             return "<空引用>".to_string();
         }
+        if dbno_of(target) != self.dbnum {
+            return match self.foreign.current_name(target) {
+                Some(name) => name,
+                None => format!("外库 {}", key_text(target)),
+            };
+        }
+        let index = self.side.index;
+        if index.header(target).is_none() {
+            return "<目标不存在>".to_string();
+        }
+        let mut steps = Vec::new();
+        for at in index.chain(target) {
+            let header = index.header(at).expect("chain stays inside the index");
+            if let Some(name) = self.rules.real_name(header.name.as_deref()) {
+                steps.reverse();
+                return std::iter::once(name).chain(steps).collect::<Vec<_>>().join("/");
+            }
+            let Some(owner) = header.owner else {
+                break;
+            };
+            let ordinal = self
+                .side
+                .source
+                .members(owner)
+                .ok()
+                .and_then(|members| {
+                    members
+                        .iter()
+                        .filter(|member| {
+                            index
+                                .header(**member)
+                                .is_some_and(|other| other.noun == header.noun)
+                        })
+                        .position(|member| *member == at)
+                })
+                .map(|position| (position + 1).to_string())
+                .unwrap_or_else(|| "?".to_string());
+            steps.push(format!("{}[{ordinal}]", header.noun));
+        }
         key_text(target)
+    }
+
+    /// 从 `key` 的属主往上各级的位置与方向（D21），自下而上。
+    fn placements(&self, key: Key) -> Result<Vec<Level>, String> {
+        let index = self.side.index;
+        let mut out = Vec::new();
+        for at in index.chain(key).into_iter().skip(1) {
+            let header = index.header(at).expect("chain stays inside the index");
+            out.push(Level {
+                noun: header.noun.clone(),
+                label: self
+                    .rules
+                    .real_name(header.name.as_deref())
+                    .unwrap_or_else(|| "无名".to_string()),
+                placement: placement_of(self.side.source.attributes(at)?),
+            });
+        }
+        Ok(out)
     }
 
     fn content(&self, key: Key) -> Result<Content, String> {
@@ -649,6 +762,47 @@ fn diff_attrs(
             to: new.map(|value| value.text.clone()),
             text,
         });
+    }
+}
+
+/// 单元往上各级的位置逐级比（V5：逐级比 `POS`、`ORI`，不折成世界矩阵、不用容差；上级之间互相抵消的移动
+/// 也判修改，偏保守）。
+fn diff_levels(before: &[Level], after: &[Level], log: &mut ChangeLog) {
+    if before.len() != after.len() {
+        log.push(Change {
+            kind: ChangeKind::ParentMoved,
+            attr: None,
+            member_index: None,
+            from: Some(before.len().to_string()),
+            to: Some(after.len().to_string()),
+            text: format!("上级从 {} 级变成 {} 级", before.len(), after.len()),
+        });
+    }
+    for (depth, (old, new)) in before.iter().zip(after).enumerate() {
+        for (attr, from, to) in [
+            ("POS", &old.placement.pos, &new.placement.pos),
+            ("ORI", &old.placement.ori, &new.placement.ori),
+        ] {
+            if from == to {
+                continue;
+            }
+            let shown = |value: &Option<String>| value.clone().unwrap_or_else(|| "（无）".to_string());
+            log.push(Change {
+                kind: ChangeKind::ParentMoved,
+                attr: Some(attr.to_string()),
+                member_index: None,
+                from: from.clone(),
+                to: to.clone(),
+                text: format!(
+                    "上级第 {} 级 {} {} 的 {attr} 从 {} 改成 {}",
+                    depth + 1,
+                    new.noun,
+                    new.label,
+                    shown(from),
+                    shown(to)
+                ),
+            });
+        }
     }
 }
 
@@ -842,6 +996,87 @@ impl SideCtx<'_, '_> {
     }
 }
 
+/// 一次请求最多为多少个元素找引用方。
+const MAX_REFERRER_LOOKUPS: usize = 20_000;
+
+/// 两侧都有的元素，位置或方向变没变；读不出算变了。
+fn placement_changed(a: &SideCtx, b: &SideCtx, key: Key) -> bool {
+    match (a.side.source.attributes(key), b.side.source.attributes(key)) {
+        (Ok(before), Ok(after)) => placement_of(before) != placement_of(after),
+        _ => true,
+    }
+}
+
+/// 引用方的内容里有目标的描述（名称、祖先名称、同类序号），目标那边一变，引用方自己的记录没动也要比。
+/// 描述可能变了的元素：候选自己；候选的成员（成员表变了，同类序号可能变）；改了名或换了属主的候选子树里的元素
+/// （描述里带着祖先的名称）。逐个在两侧的反向引用表里找引用方，上卷到所属的有名构件。
+fn touch_referrers(
+    a: &SideCtx,
+    b: &SideCtx,
+    candidates: &[Key],
+    touched: &mut BTreeSet<String>,
+    warnings: &mut Vec<String>,
+) {
+    let mut keys: BTreeSet<Key> = BTreeSet::new();
+    for candidate in candidates {
+        keys.insert(*candidate);
+        for ctx in [a, b] {
+            if ctx.header(*candidate).is_some()
+                && let Ok(members) = ctx.side.source.members(*candidate)
+            {
+                keys.extend(members);
+            }
+        }
+        if let (Some(old), Some(new)) = (a.header(*candidate), b.header(*candidate))
+            && (old.name != new.name || old.owner != new.owner)
+        {
+            keys.extend(a.side.index.subtree(*candidate));
+            keys.extend(b.side.index.subtree(*candidate));
+        }
+    }
+    if keys.len() > MAX_REFERRER_LOOKUPS {
+        warnings.push(format!(
+            "引用目标可能变了的元素有 {} 个，只找了前 {MAX_REFERRER_LOOKUPS} 个的引用方",
+            keys.len()
+        ));
+    }
+    let mut failures = 0usize;
+    let mut first_failure = None;
+    for key in keys.into_iter().take(MAX_REFERRER_LOOKUPS) {
+        for ctx in [a, b] {
+            match ctx.side.source.referrers(key) {
+                Ok(referrers) => {
+                    for referrer in referrers {
+                        if ctx.header(referrer).is_some() {
+                            touched.extend(ctx.roll_up(referrer));
+                        }
+                    }
+                }
+                Err(reason) => {
+                    failures += 1;
+                    first_failure.get_or_insert(reason);
+                }
+            }
+        }
+    }
+    if let Some(reason) = first_failure {
+        warnings.push(format!(
+            "有 {failures} 次找引用方失败（第一次：{reason}），这些目标的引用方没有逐个比内容"
+        ));
+    }
+}
+
+fn reader<'a, 'b>(input: &'a DiffInput, ctx: &'a SideCtx<'a, 'b>) -> Reader<'a, 'b> {
+    Reader {
+        dbnum: input.dbnum,
+        side: ctx.side,
+        unit_types: input.unit_types,
+        rules: input.rules,
+        metadata: input.metadata,
+        foreign: input.foreign,
+    }
+}
+
 struct PairJudgement {
     category: Category,
     log: ChangeLog,
@@ -880,30 +1115,28 @@ fn judge_pair(
     b_key: Key,
 ) -> PairJudgement {
     let mut log = ChangeLog::new();
-    let read = |ctx: &SideCtx, key: Key| -> Result<Content, String> {
-        Reader {
-            side: ctx.side,
-            unit_types: input.unit_types,
-            rules: input.rules,
-            metadata: input.metadata,
-        }
-        .content(key)
+    let unreadable = |log: &mut ChangeLog, reason: String| {
+        log.push(Change {
+            kind: ChangeKind::Attr,
+            attr: None,
+            member_index: None,
+            from: None,
+            to: None,
+            text: format!("读不出内容（{reason}），按修改处理"),
+        })
     };
-    match (read(a, a_key), read(b, b_key)) {
+    let (read_a, read_b) = (reader(input, a), reader(input, b));
+    match (read_a.content(a_key), read_b.content(b_key)) {
         (Ok(before), Ok(after)) => {
             diff_attrs(&before.attrs, &after.attrs, None, "", &mut log);
             diff_members(&before.members, &after.members, None, "", &mut log);
         }
-        (before, after) => {
-            let reason = before.err().or(after.err()).unwrap_or_default();
-            log.push(Change {
-                kind: ChangeKind::Attr,
-                attr: None,
-                member_index: None,
-                from: None,
-                to: None,
-                text: format!("读不出内容（{reason}），按修改处理"),
-            });
+        (before, after) => unreadable(&mut log, before.err().or(after.err()).unwrap_or_default()),
+    }
+    if a.unit_of(a_key) == Some(a_key) && b.unit_of(b_key) == Some(b_key) {
+        match (read_a.placements(a_key), read_b.placements(b_key)) {
+            (Ok(before), Ok(after)) => diff_levels(&before, &after, &mut log),
+            (before, after) => unreadable(&mut log, before.err().or(after.err()).unwrap_or_default()),
         }
     }
 
@@ -1047,7 +1280,20 @@ pub fn diff_by_name(input: &DiffInput) -> DiffOutcome {
                     touched.extend(b.real_name_of(key));
                 }
             }
+            // 单元之上的元素位置或方向变了：它下面每个有真实名字的单元都要比上级位置（D21）。
+            if old.is_some()
+                && new.is_some()
+                && b.unit_of(*candidate).is_none()
+                && placement_changed(&a, &b, *candidate)
+            {
+                for key in b.side.index.subtree(*candidate) {
+                    if b.is_unit(key) {
+                        touched.extend(b.real_name_of(key));
+                    }
+                }
+            }
         }
+        touch_referrers(&a, &b, candidates, &mut touched, &mut outcome.warnings);
         touched
     });
 

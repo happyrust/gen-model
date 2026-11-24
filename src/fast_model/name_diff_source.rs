@@ -8,12 +8,13 @@
 //!
 //! 只读：不写任何表，结果不落库。
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use e3d_io::db_element::DbSet;
+use e3d_io::db_element::{DbSet, template_file_for};
 use e3d_io::record::descriptor::{AttributeExtractionStatus, DescriptorValue};
 use e3d_io::record::explicit::ExplicitValue;
 use e3d_io::refno::RefNo;
@@ -22,11 +23,16 @@ use serde::Serialize;
 
 use crate::data_interface::db_file_header::session_chain;
 use crate::data_interface::generation_root::configured_delivery_unit_types;
-use crate::fast_model::element_versions::SessionSets;
+use crate::data_interface::reverse_reference::reference_tables_of;
+use crate::fast_model::e3d_model_service::E3dModelService;
+use crate::fast_model::element_versions::{
+    SessionSets, open_pinned_session_with_retry, shared_session_schema,
+};
 use crate::fast_model::historical_model::{source_fingerprint, source_service};
 use crate::fast_model::name_diff::{
-    AttrValue, Category, ContentSource, DiffInput, DiffOutcome, Duplicate, Header, Key, NameRow,
-    NameRules, PureMetadata, Side, SideIndex, Skipped, UnitSummary, diff_by_name, key_text,
+    AttrValue, Category, ContentSource, DiffInput, DiffOutcome, Duplicate, ForeignNames, Header,
+    Key, NameRow, NameRules, PureMetadata, Side, SideIndex, Skipped, UnitSummary, diff_by_name,
+    key_text,
 };
 use crate::fast_model::unit_versions::{COMPUTE_BUDGET, DEFAULT_LIMIT, MAX_LIMIT, UnitVersionsError};
 
@@ -129,14 +135,34 @@ pub fn scan_side(file: &Path, sesno: u32) -> Result<(SideIndex, usize), UnitVers
 
 // ── 内容 ──────────────────────────────────────────────────────────────────
 
-/// 会话钉死的 `DbSet` 上按需读成员表与属性。
+/// 会话钉死的 `DbSet` 上按需读成员表与属性；挂上同一会话的反向引用表之后还能找引用方。
 pub struct SetContent {
     set: Arc<DbSet>,
+    references: Option<RefCell<ReferenceTables>>,
+}
+
+/// 库文件自带的反向引用表（只认引用者全是本库的那些表，判据与 `reverse_reference` 相同），钉在一个会话上点查。
+struct ReferenceTables {
+    engine: ReadOnlyEngine,
+    tables: Vec<(String, u32)>,
 }
 
 impl SetContent {
     pub fn new(set: Arc<DbSet>) -> Self {
-        Self { set }
+        Self {
+            set,
+            references: None,
+        }
+    }
+
+    /// 挂上 `file` 在会话 `sesno` 上的反向引用表（V4：`ReadOnlyEngine::open_at` 钉住的是那个会话的表根，
+    /// 基准会话上同样能点查）。
+    pub fn attach_references(&mut self, file: &Path, sesno: u32) -> Result<(), String> {
+        let mut engine = ReadOnlyEngine::open_at(file, sesno)
+            .map_err(|e| format!("以会话 {sesno} 打开 {} 失败: {e}", file.display()))?;
+        let tables = reference_tables_of(&mut engine);
+        self.references = Some(RefCell::new(ReferenceTables { engine, tables }));
+        Ok(())
     }
 }
 
@@ -202,6 +228,76 @@ impl ContentSource for SetContent {
             }
         }
         Ok(out)
+    }
+
+    fn referrers(&self, key: Key) -> Result<Vec<Key>, String> {
+        let Some(references) = &self.references else {
+            return Ok(Vec::new());
+        };
+        let mut guard = references.borrow_mut();
+        let ReferenceTables { engine, tables } = &mut *guard;
+        let mut out = Vec::new();
+        for (name, hash) in tables.iter() {
+            let found = engine
+                .referrers_of(*hash, refno_of(key))
+                .map_err(|e| format!("反向引用表 {name} 查 {} 失败: {e}", key_text(key)))?;
+            out.extend(found.into_iter().filter(RefNo::is_valid).map(key_of));
+        }
+        out.sort_unstable();
+        out.dedup();
+        Ok(out)
+    }
+}
+
+/// 别的库里引用目标现在的名称：按库号开一个钉在文件最新会话上的 `DbSet`，读存的 `NAME`。打不开的库、
+/// 没有名字的目标回 `None`（核心退回参考号，偏保守）。
+pub struct CurrentNames<'s> {
+    service: &'s E3dModelService,
+    sets: RefCell<HashMap<u32, Option<Arc<DbSet>>>>,
+    names: RefCell<HashMap<Key, Option<String>>>,
+}
+
+impl<'s> CurrentNames<'s> {
+    pub fn new(service: &'s E3dModelService) -> Self {
+        Self {
+            service,
+            sets: RefCell::new(HashMap::new()),
+            names: RefCell::new(HashMap::new()),
+        }
+    }
+}
+
+fn open_latest(service: &E3dModelService, dbnum: u32) -> Result<Arc<DbSet>, String> {
+    let (file, db_type) = service.source_pin(dbnum).map_err(|e| format!("{e:#}"))?;
+    let (template_dir, attlib) = shared_session_schema().map_err(|e| e.message)?;
+    let template = template_file_for(&template_dir, &db_type).map_err(|e| e.to_string())?;
+    let latest = ReadOnlyEngine::open(&file)
+        .map_err(|e| e.to_string())?
+        .session()
+        .sesno;
+    open_pinned_session_with_retry(attlib, &file, &template, &db_type, dbnum, latest)
+        .map(Arc::new)
+        .map_err(|e| e.message)
+}
+
+impl ForeignNames for CurrentNames<'_> {
+    fn current_name(&self, key: Key) -> Option<String> {
+        if let Some(hit) = self.names.borrow().get(&key) {
+            return hit.clone();
+        }
+        let dbnum = refno_of(key).dbno();
+        let set = self
+            .sets
+            .borrow_mut()
+            .entry(dbnum)
+            .or_insert_with(|| open_latest(self.service, dbnum).ok())
+            .clone();
+        let name = set
+            .and_then(|set| set.element(refno_of(key)).stored_name().ok().flatten())
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty());
+        self.names.borrow_mut().insert(key, name.clone());
+        name
     }
 }
 
@@ -410,6 +506,7 @@ pub fn compare_sessions(
     scope: &[Key],
     rules: &NameRules,
     metadata: &PureMetadata,
+    foreign: &dyn ForeignNames,
     stats: &mut NameDiffStats,
     warnings: &mut Vec<String>,
     started: Instant,
@@ -452,8 +549,15 @@ pub fn compare_sessions(
     budget("建名称表")?;
 
     let compare_started = Instant::now();
-    let content_a = SetContent::new(sets.at(a)?);
-    let content_b = SetContent::new(sets.at(b)?);
+    let mut content_a = SetContent::new(sets.at(a)?);
+    let mut content_b = SetContent::new(sets.at(b)?);
+    for (content, sesno) in [(&mut content_a, a), (&mut content_b, b)] {
+        if let Err(reason) = content.attach_references(file, sesno) {
+            warnings.push(format!(
+                "会话 {sesno} 的反向引用表打不开（{reason}）：被引用对象改名时，引用方可能没有逐个比内容"
+            ));
+        }
+    }
     let unit_types = configured_delivery_unit_types();
     let outcome = diff_by_name(&DiffInput {
         dbnum,
@@ -470,6 +574,7 @@ pub fn compare_sessions(
         unit_types: &unit_types,
         rules,
         metadata,
+        foreign,
     });
     stats.compared += outcome.compared;
     stats.compare_ms += compare_started.elapsed().as_millis();
@@ -523,6 +628,7 @@ pub fn name_diff_sessions(
     let rules = configured_name_rules();
     let metadata = PureMetadata::default();
     let mut sets = SessionSets::open(&service, dbnum)?;
+    let foreign = CurrentNames::new(&service);
     let outcome = compare_sessions(
         &file,
         &mut sets,
@@ -532,6 +638,7 @@ pub fn name_diff_sessions(
         &scope,
         &rules,
         &metadata,
+        &foreign,
         &mut stats,
         &mut warnings,
         started,
