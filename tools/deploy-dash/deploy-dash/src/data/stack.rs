@@ -2479,7 +2479,11 @@ fn dbnums_loop(
             .get("dbnums")
             .arr()
             .iter()
-            .filter(|r| r.get("excluded").bool() != Some(true))
+            .filter(|r| {
+                r.get("excluded").bool() != Some(true)
+                    && r.get("not_in_project").bool() != Some(true)
+                    && dbnum_in_project_dir(&r.get("file_path").text(), &req.cfg.project)
+            })
             .map(|r| {
                 let dbnum = r.get("dbnum").u64().unwrap_or(0) as u32;
                 let db_names = names.get(&dbnum).cloned().unwrap_or_default();
@@ -2502,6 +2506,24 @@ fn dbnums_loop(
             let _ = ui.try_send(UiEvent::Dbnums(rows));
         }
     }
+}
+
+/// 库文件是否位于当前项目目录内；MDB 引用的外部项目库（如 AvevaCatalogue / SCB）不在本项目目录下，后端不会为它们排初始化。
+fn dbnum_in_project_dir(file_path: &str, project: &ProjectInfo) -> bool {
+    let file_norm = file_path.trim().replace('/', "\\").to_ascii_lowercase();
+    if file_norm.is_empty() {
+        return true;
+    }
+    let root = project.e3d_root.trim().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+    let folder = if project.dir.trim().is_empty() { project.name.trim() } else { project.dir.trim() }
+        .replace('/', "\\")
+        .trim_matches('\\')
+        .to_ascii_lowercase();
+    if root.is_empty() || folder.is_empty() {
+        return true;
+    }
+    let prefix = format!("{root}\\{folder}\\");
+    file_norm.starts_with(&prefix)
 }
 
 /// 已生成的件数：库里 `inst_relate` 按库号数（只读查询）。
@@ -2592,6 +2614,32 @@ mod tests {
         assert_eq!(probs[0].result, "没有这个目录：D:\\missing");
         assert_eq!(probs[0].next, "核对路径");
         assert_eq!(probs[1].field, "project.name");
+    }
+
+    #[test]
+    fn dbnum_in_project_dir_filters_external_mdb_libraries() {
+        let proj = ProjectInfo {
+            e3d_root: "D:/AVEVA/Projects/E3D3.1".into(),
+            name: "AvevaMarineSample".into(),
+            dir: String::new(),
+            code: "1516".into(),
+            e3d_version: "e3d31".into(),
+            mdb: "ALL".into(),
+        };
+        assert!(dbnum_in_project_dir(
+            r"D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000\ams7997_0001",
+            &proj
+        ));
+        assert!(!dbnum_in_project_dir(
+            r"D:\AVEVA\Projects\E3D3.1\AvevaCatalogue\acp000\acp7009_0001",
+            &proj
+        ));
+        assert!(!dbnum_in_project_dir(
+            r"D:\AVEVA\Projects\E3D3.1\SCB\scb000\scb6003_0001",
+            &proj
+        ));
+        // 缺省无 file_path 时放行，兼容轻量或模拟载荷
+        assert!(dbnum_in_project_dir("", &proj));
     }
 
     #[test]
