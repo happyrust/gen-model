@@ -936,13 +936,19 @@ impl<'a> UnitDeltaProducer<'a> {
                 pin.file.display()
             )
         })?;
+        let uda_catalog = target.set.uda_catalog().map(Arc::as_ref);
         let plan = if crate::options::model_skip_metadata_only_changes() {
             plan_update_with(
                 &base.set,
                 &target.set,
                 &window,
                 PlanLimits::default(),
-                crate::data_interface::window_root_plan::change_metadata_tier,
+                |diff| {
+                    crate::data_interface::window_root_plan::change_metadata_tier_with_uda(
+                        diff,
+                        uda_catalog,
+                    )
+                },
             )
         } else {
             plan_update(&base.set, &target.set, &window)
