@@ -152,7 +152,12 @@ pub fn to_command(cmd: BackendCommand) -> Option<Command> {
         BackendCommand::InjectFault(f) => Command::InjectFault(match f {
             proto::FaultName::RsServerExit => Fault::RsServerExit,
             proto::FaultName::FieldIncident => Fault::FieldIncident,
-            proto::FaultName::Unknown => return None,
+            // 这几个只有代理自带的模拟后端认（服务守护的接口测试用），面板的模拟数据没有
+            proto::FaultName::DatabaseExit
+            | proto::FaultName::BackendExit
+            | proto::FaultName::FrontendExit
+            | proto::FaultName::RsServerStartFail
+            | proto::FaultName::Unknown => return None,
         }),
         BackendCommand::Fixture(f) => Command::Fixture(match f {
             proto::FixtureName::Unconfigured => Fixture::Unconfigured,
@@ -256,7 +261,7 @@ fn stack_state(s: model::StackSnapshot) -> agent::StackState {
             room_progress_done: b.room_progress_done,
             room_progress_total: b.room_progress_total,
             room_funnel: b.room_funnel.map(|f| proto::RoomFunnel { candidates: f.candidates, keyword_hits: f.keyword_hits, compliant: f.compliant }),
-            room_rule: b.room_rule.map(|r| proto::RoomRule { room_noun: r.room_noun, panel_depth: r.panel_depth, key_words: r.key_words, name_rule_text: r.name_rule_text }),
+            room_rule: b.room_rule.map(|r| proto::RoomRule { room_noun: r.room_noun, panel_depth: r.panel_depth, key_words: r.key_words, extract_rule: r.extract_rule, name_rule: r.name_rule, name_rule_text: r.name_rule_text }),
             room_reinit: b.room_reinit.map(|r| proto::RoomReinit {
                 state: r.state,
                 stage: r.stage,
@@ -372,6 +377,7 @@ fn row_extra(x: model::QueueRowExtra) -> proto::QueueRowExtra {
         model_start_sesno: x.model_start_sesno,
         source: x.source,
         waiting_on: x.waiting_on,
+        waiting_on_blocked: x.waiting_on_blocked,
         origin_refno: x.origin_refno,
         pause_release: x.pause_release,
         prerequisites: x.prerequisites.map(|p| proto::PrereqProgress { total: p.total, done: p.done, failed: p.failed, running_dbnum: p.running_dbnum }),
@@ -661,6 +667,7 @@ mod tests {
         assert!(matches!(to_command(BackendCommand::Fixture(proto::FixtureName::RunningHealthy)), Some(Command::Fixture(Fixture::RunningHealthy))));
         assert!(to_command(BackendCommand::StartService(proto::SvcName::Unknown)).is_none());
         assert!(to_command(BackendCommand::InjectFault(proto::FaultName::Unknown)).is_none());
+        assert!(to_command(BackendCommand::InjectFault(proto::FaultName::RsServerStartFail)).is_none(), "面板的模拟数据没有的故障也丢掉");
         assert!(to_command(BackendCommand::Fixture(proto::FixtureName::Unknown)).is_none());
     }
 
@@ -762,6 +769,7 @@ mod tests {
             guard: Default::default(),
             backend_exe_note: String::new(),
             services: Vec::new(),
+            watchdog: None,
         };
         let BackendEvent::Snapshot(st) = to_backend(UiEvent::Snapshot(Box::new(snapshot("g7")))) else { panic!() };
         let b = st.backend.as_ref().unwrap();

@@ -245,7 +245,7 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
   探测端退回只按 `project` 保守判。`sul_db` 其余五键（connected / ping_ms /
   disconnects_total / last_disconnect_at / last_disconnect_error）语义不变。
 - `sul_db.link`（2026-11-20，Spec 043，ADR-104）：后端常驻探活对库连接的判断，写入 lane 与派发门认的也是这一份。
-  `{ state, since, misses, last_ok_at, settled }`。每 5 秒发一次 `RETURN 1;`、2 秒为限，连续 3 次没回判断开，
+  `{ state, since, misses, last_ok_at, settled, probe_ms }`。每 5 秒发一次 `RETURN 1;`、4 秒为限，连续 3 次没回判断开，
   一次回来判恢复。只在进程里，重启从 `unknown` 起。
     - `state`：`unknown`（刚起、还没探到）| `up` | `down`。库在进程里（mem 形态）恒为 `up`。
     - `since`：进入这个状态的时刻。`down` 是这一串没回的第一次，`up` 是第一次探到或恢复的那一次；`unknown` 为 `null`。
@@ -253,10 +253,13 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
     - `last_ok_at`：最近一次探活回来的时刻，从没回来过为 `null`。
     - `settled`：连着、且离最近一次「断开 → 恢复」已过 180 秒；进程起来第一次探到就是 `true`，`down` /
       `unknown` 恒为 `false`。派发门等的就是它：没落定一条不出队。
+    - `probe_ms`（T004 加）：常驻探活自己的耗时，只给人看、不进判定。`{ count, p50, p99, max, last, missed }`：
+      前五样取最近回了的至多 720 次（约一小时），毫秒、一位小数，一次都没回过时 `count` 为 0、其余为 `null`；
+      `missed` 是进程起来以来没回的次数。库在进程里（mem 形态）不探活，`count`、`missed` 恒为 0。
 - 顶层 `status`（2026-11-20，Spec 043 FR-030）：库连接断了一律 `degraded`——这一次现场探活没回
-  （`sul_db.connected=false`），或常驻探活已判断开（`sul_db.link.state=down`，记 `sul_db_link`）。还没探到、
-  恢复后还没落定都不降级。此前现场探活没回时顶层跟着 `core` 走，读面就绪就报 `ok`；改口径时核过，
-  plant3d-web、plant-ui 都不读顶层。
+  （`sul_db.connected=false`；2 秒为限，比常驻探活的短），或常驻探活已判断开（`sul_db.link.state=down`，
+  记 `sul_db_link`）。还没探到、恢复后还没落定都不降级。此前现场探活没回时顶层跟着 `core` 走，读面就绪就报 `ok`；
+  改口径时核过，plant3d-web、plant-ui 都不读顶层。
 
 ### 4.2 `POST /api/v1/update/preview` — 手动更新预览
 - 映射：`AiosDBManager::preview_manual_update(project)`（只读，可能刷新扫描观察字段，故用 POST）。
@@ -582,6 +585,7 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
     对子节点逐个 generate（ADR-0009）。
   - `404 not_found` — 依赖查询成功，并确认库里没有这个 refno；只有该情形允许负缓存。
   - `422 precondition` — 构件在、不是粗层级容器，但子树里与向上都找不到任何合法生成根（`on_demand_model.rs:992-1040`）。
+  - `422 group_scope` — `refno` 是分组（`GPWL` / `GPSET`）且请求了 `force=true`：重新生成要先清理，分组只登记成员、不拥有模型、不做清理；请对成员或它们的主链节点重新生成（`handlers.rs::model_generate`）。
   - `503 ref0_affiliation_unavailable` — refno 合法，但当前缺少 `Ref0 → dbnum` 库归属；客户端不得按 404 负缓存，可稍后重试。
   - `409 ref0_affiliation_conflict` — 同一 Ref0 同时出现在多个 `dbnum`；需先纠正项目文件。
   - `503 model_dependency_unavailable` — SurrealDB 查询、项目文件读取或 locator 暂时失败；
@@ -594,8 +598,8 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
 
 **分组回执（`refno` 是 GPWL / GPSET 时）**
 
-分组（`GPWL` / `GPSET`）不拥有模型，请求它时服务端展开成员、按成员的生成根逐个生成。回执在
-`OnDemandModelResult` 之外多这四格（`handlers::group_generate_receipt`）：
+分组（`GPWL` / `GPSET`）不拥有模型，请求它时服务端展开成员、按成员的生成根逐个生成（`force=true` 直接回 `422 group_scope`）。回执在
+`OnDemandModelResult` 之外多这五格（`handlers::group_generate_receipt`；另带 `dbnum` / `model_source` / `model_source_reason` / `durable` / `publication_status`，跨库时前三格为 `null`、`durable` 仅在非空且全部库均为 `database` 时为 `true`）：
 
 | 格 | 形状 | 说明 |
 |---|---|---|
@@ -603,6 +607,7 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
 | `scope_refnos` | `["24381/100677", …]` | 展开到的设计元素，**斜杠形**，按前序、去重 |
 | `unresolved_count` | 整数 | 展开时坏槽的条数 |
 | `unresolved` | `[{via, target, reason}]` | 坏槽明细；**空表时这一格不出现**（不是 `[]`） |
+| `routes` | `[{dbnum, model_source, model_source_reason, durable, generation_roots}]` | 逐库路由明细（`handlers::group_route_entry`）；每项列出该库的读源（`"database"` \| `"memory"`）、`model_source_reason`、`durable` 与本批涵盖的 `generation_roots`（斜杠形）；空组为 `[]` |
 
 `unresolved[]` 每项的字段与 §4.10 的 `/tree/children?resolved=1` **逐字段同形**，客户端共用一份解析：
 
@@ -631,6 +636,7 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
 
 - 查询参数：`refno=24381%2F100677&confirm=24381%2F100677`；`confirm` 必须与
   `refno` 原文完全一致，否则返回 `400 bad_request`。身份三件套（`project` / `mdb` / `namespace`）同 §4.5。
+- **分组拒绝（`422 group_scope`）**：`refno` 是分组（`GPWL` / `GPSET`）时返回 `422 group_scope`——分组只登记成员、不拥有模型，不做子树清理；清理请对成员或它们的主链节点做（`handlers.rs::model_subtree_clear`）。
 - **与 §4.5 `force=true` 的「先删」是同一份实现**（2026-10-10 定，`AiosDBManager::clear_model_scope`）：
   入口先按 `model_read_route::route_for(dbnum)` 路由，与 `/model/generate` 同一段——
   - `Database`（摄入形态、已追平的库）：库 + 投影 + 账本一起清，过初始化门；
@@ -921,7 +927,7 @@ rebuild、不推进应用/模型水位。
 
 **分组回执（`generation_root` 是 GPWL / GPSET 时）**
 
-分组不拥有模型，记录取它管到的设计元素（服务端展开）。回执在单根形状上多这四格
+分组不拥有模型，记录取它管到的设计元素（服务端展开）。回执在单根形状上多这五格
 （`handlers::group_records_body`），与 §4.5 的分组回执**同源同形**：
 
 | 格 | 形状 | 说明 |
@@ -930,12 +936,13 @@ rebuild、不推进应用/模型水位。
 | `scope_refnos` | `["24381/100677", …]` | 展开到的设计元素，**斜杠形**，按前序、去重 |
 | `unresolved_count` | 整数 | 展开时坏槽的条数 |
 | `unresolved` | `[{via, target, reason}]` | 坏槽明细；**空表时这一格不出现**（不是 `[]`） |
+| `routes` | `[{dbnum, source, model_source, model_source_reason, durable}]` | 逐库取数来源（如 `"model-database"` / `"model-memory"`）与读写路由明细（`handlers::group_records_route`）；空组为 `[]` |
 
 `unresolved[]` 每项的字段、`via`/`target` 的下划线形、`reason` 的 7 个取值域、
 「空表省略该键」与「开关关时逐字不变」的口径，与 §4.5 的分组回执**完全一致**（同一份
 `handlers::unresolved_slots_json`），两个端点对同一分组给出的 `(via, target, reason)`
 三元组集合必须相等（`validation-contract.md` VAL-GEN-005）。分组跨库时顶层 `dbnum` /
-`model_source` / `model_source_reason` 记 `null`，逐库明细在 `routes[]`；空组 `source` 记 `none`。
+`model_source` / `model_source_reason` 记 `null`（各库 `source` 不同时顶层 `source` 记 `"mixed"`，逐库明细看 `routes[]`；`durable` 仅在非空且全部库均为 `database` 时为 `true`）；空组 `source` 记 `"none"`。
 
 **多根批量（已实现，2026-09-09）**
 
@@ -1830,13 +1837,22 @@ plant3d-web 的 `/api/room/*` 与 `/api/room-tree/*` 属于另一套旧后端，
   读透形态（`data_face = read-through`）下 SurrealDB 里根本没有元素行，树只能从文件解。
   四条端点都只读，可选 `?project=&mdb=&namespace=`——给了就必须与本进程身份一致，
   否则 422 `identity_mismatch`（§3）。`?refno=` 收 `a/b` 与 `a_b` 两种写法。
-- `GET /tree/roots` → `{ "source": "direct", "project": "…", "mdb": "/ALL", "nodes": [...] }`：
-  每个 DESI/ISOD 库 WORL 下的 SITE 平铺。**没有单一 WORL 根**——一个 MDB 挂多个库、
-  每库一棵，客户端要单根就自己合成一个虚拟根。
-- `GET /tree/children?refno=a/b` → `{ "source", "parent": "a/b", "nodes": [...] }`：直接成员，
+- `GET /tree/roots[?nouns=SITE,APPLDW,GPWL]` → `{ "source": "direct", "project": "…", "mdb": "/ALL", "nouns": ["SITE", …], "nodes": [...] }`：
+  每个 DESI/ISOD 库 WORL 下的直接成员平铺。可选 `?nouns=`（逗号分隔、大小写不敏感、自动去重），
+  仅接受 `SITE` / `APPLDW`（WORLD 直接成员里的生成根）与 `GPWL`（分组入口，只供树导航、自身不是生成根），
+  缺省 `["SITE"]`，响应通过 `nouns` 原样回显生效列表；传空串或未知 noun 回 `400 bad_request`。
+  **没有单一 WORL 根**——一个 MDB 挂多个库、每库一棵，客户端要单根就自己合成一个虚拟根。
+- `GET /tree/children?refno=a/b` → `{ "source": "direct", "parent": "a/b", "view": "stored", "nodes": [...] }`：直接成员，
+  未传 `resolved=1` / `resolved=true` 时默认返回存储视图（`"view": "stored"`），
   按元素记录里成员表的存储顺序，服务端不截断（要分页的自己截）。
-- `GET /tree/ancestors?refno=a/b` → `{ "source", "refnos": ["a_b", …] }`：自己在前，
+- `GET /tree/ancestors?refno=a/b` → `{ "source": "direct", "refnos": ["a_b", …], "secondary_parents": [...] }`：自己在前，
   沿 OWNER 向上到库顶。
+  - `secondary_parents`（数组）：主链 `refnos` 上每一级被哪些分组经 `GPITEM` 显式收录，每项形状
+    `{ "member": "a_b", "group": "g_b", "group_noun": "GPSET", "group_name": "/..." | null, "via": "i_b" }`
+    （`member` / `group` / `via` 均为 `RefnoEnum` 下划线形，`group_name` 无名时为 `null`；只收有 `via` 的显式 GPITEM 成员，
+    不含无 `via` 的 `SCOSEL` 规则成员；开关 `group_scosel` 开着时嵌套规则组仍会继续向下展开以索引其内显式成员）。
+    反查表（`GroupIndex`）建不出来时**省略整个 `secondary_parents` 键**（不回 `[]`），避免前端把「反查不可用」误判为「不在任何分组里」，
+    且不阻断主链定位。
 - `children` / `ancestors` 的 `refno` 不在本 MDB 时回 **404 `not_found`**：既包括库里索引不到
   这个 refno，也包括其 Ref0 在定位器里反查不到任何 dbnum（`1/1` 这类）——后者是确定性的
   「不在这个 MDB」，与前者同码，客户端可负缓存（2026-09-08 前这一种误回 500 `internal`）。
@@ -1868,6 +1884,53 @@ plant3d-web 的 `/api/room/*` 与 `/api/room-tree/*` 属于另一套旧后端，
   搜「PIPE」在大库上命中几万条，对全集解会把搜索拖成秒级。读不出来给空串而不是
   `null`：plant-ui 那边 `noun: String` 带 `serde(default)`，缺省可以，`null` 会让整页
   反序列化失败。
+
+### 4.10.1 `POST /api/v1/group/write` — 分组写侧异步任务（GPWL / GPSET / GPITEM / SCOSEL）
+
+把一批分组变更（建 `GPWL` / `GPSET`、加显式成员 `GPITEM` 写 `GPREF`、写规则 `SCOSEL`）登记为后台异步任务落盘（`web_service::group_write::group_write_start` → `data_interface::group_write_task::run` → `vendor/e3d-io` `Transaction`）。
+
+- **请求体**（`GroupWriteReq`）：
+  - 可选身份三件套（`project` / `mdb` / `namespace`，平铺在顶层；不一致回 `422 identity_mismatch`）；
+  - `ops`（必填、非空数组；空数组回 `400 bad_request`）：按 `kind`（`snake_case`）区分 4 种操作：
+
+| `kind` | 字段 | 语义 |
+|---|---|---|
+| `create_world` | `world`: refno、`name`: string | 在 `WORL` 下新建 `GPWL` |
+| `create_set` | `gpwl`: container、`name`: string | 在 `GPWL` 下新建 `GPSET`（落在父 `GPWL` 所在库） |
+| `add_member` | `gpset`: container、`target`: refno、`at`?: `MemberPosition` | 新建 `GPITEM` 并写 `GPREF` 隐式槽（`word_offset=11`）指向 `target`（可跨库，`target` 排除 `GPWL`/`GPSET`/`GPITEM`/`WORL`/`MNUM`）；同一 `target` 已在本组时幂等跳过 |
+| `set_rules` | `gpset`: container、`scosel`: `i32[]` | 写入 `SCOSEL`（type-20 二进制 hunk；写前经 `scosel::decode` 校验，空/截断/畸形/未支持 opcode 回 `invalid_scosel`；底层 `e3d-io` `[]` 写 len=0 hunk，不是删除属性） |
+
+  - **refno 语法**：推荐 PDMS 形式 `"a/b"`（如 `"24381/100677"`，也接受 `"a_b"` / `"a:b"`；格式非法回 `400 bad_request`）。
+  - **容器引用语法（`gpwl` / `gpset`）**：
+    - `"existing:<refno>"` — 引用库里已有的 `GPWL` / `GPSET`；
+    - `"in_batch:<N>"` — 引用本批 `ops[N]`（0-based，必须排在当前 op 之前）的 `create_world` / `create_set` 产物。
+  - **成员位置（`at`，缺省 `{ "kind": "last" }`）**：`{ "kind": "last" }` | `{ "kind": "first" }` | `{ "kind": "after", "anchor": "<gpitem_refno>" }` | `{ "kind": "before", "anchor": "<gpitem_refno>" }`。`anchor` 必须是成员表里已有的 `GPITEM` refno（不能是 `target`，也不能是本批新建的 `GPITEM`；存在性由 `e3d-io` 在执行期检查）。
+- **并发与受理**：
+  - 进程级单飞：同一时刻只允许一个 `kind = "group_write"` 任务处于 `running`，并发发起返回 **`409 conflict`**（`"已有一批分组写在进行"`）；
+  - 校验请求体通过并受理后立即返回 **`202 Accepted`**：`{ "task_id": "group-write-..." }`；进度与结果通过 `GET /api/v1/tasks/{task_id}`（§4.4，`kind = "group_write"`，阶段 `"validating"` → `"writing"` → `"done"`）查询。
+- **两阶段校验与任务结果（`GroupWriteReport`）**：
+  - **阶段 0（写前全量只读校验，`validate_ops`）**：基于 `DirectTreeService` 钉住的 `TreeStore` 视图逐条校验容器 noun、target 存在性、target noun（排除 `GPWL`/`GPSET`/`GPITEM`/`WORL`/`MNUM`）、本批重复及 `SetRules` 的 `scosel::decode` 合法性。任一条被拒即整批拒绝、**一条都不写**，任务终态 `state = "failed"`，`result = { "error": "写前校验拒绝整批（N 条不通过，一条都没写）：ops[i]=<reason>, ..." }`。拒绝原因码（`RejectReason::as_str()`）：`target_missing`、`db_not_in_mdb`、`not_a_group`、`duplicate_member`、`not_an_element`、`invalid_scosel`。
+  - **阶段 1/2（按库顺序执行，`plan_stages` → `group_exec::execute`）**：每个库开一个独立 `Transaction` 顺序提交；跨库无两阶段回滚，某个库出错即停在当前库并记入 `errors`。`errors` 为空时任务终态 `state = "succeeded"`，非空时为 `state = "partial"`。任务 `result` 为 `GroupWriteReport`：
+
+```json
+{
+  "committed": [250204],
+  "created": [[0, "2013286748/100"], [1, "2013286748/101"]],
+  "added": [[2, "2013286748/102", true]],
+  "rules_set": [[3, "2013286748/101"]],
+  "skipped": [[4, "already_member"]],
+  "errors": []
+}
+```
+
+| 字段 | 形状 | 说明 |
+|---|---|---|
+| `committed` | `u32[]` | 已成功提交的库号（按提交顺序） |
+| `created` | `[usize, string][]` | `(原批次 ops 下标, 新建容器 refno 的 a/b 串)` |
+| `added` | `[usize, string, bool][]` | `(原批次 ops 下标, GPITEM refno 的 a/b 串, inserted)`；`inserted = false` 表示目标早已在组里 |
+| `rules_set` | `[usize, string][]`（可选） | `(原批次 ops 下标, 写入规则的 GPSET refno 的 a/b 串)`；空时省略（`skip_serializing_if = "Vec::is_empty"`）以保持向后兼容 |
+| `skipped` | `[usize, string][]` | `(原批次 ops 下标, 原因码)`；当前原因码为 `"already_member"` |
+| `errors` | `[usize \| null, u32, string][]` | `(出错 op 下标或 null, 库号, 错误文本)`；开库 / 提交级错误下标为 `null` |
 
 ### 4.11 `GET /api/v1/meshes/{geo_hash}.mesh | {geo_hash}.glb` — 网格的两种线上形态
 - 同一个路由、同一道门、同一次读盘，按后缀选输出形态（`web_service::handlers::mesh_glb`）：

@@ -260,7 +260,7 @@ impl RoomOutcome {
 }
 
 fn mock_room_rule() -> RoomRule {
-    RoomRule { room_noun: "FRMW".into(), panel_depth: 2, key_words: vec!["-RM".into()], name_rule_text: "房间号须为 1 位大写字母加 3 位数字，如 R972".into() }
+    RoomRule { room_noun: "FRMW".into(), panel_depth: 2, key_words: vec!["-RM".into()], extract_rule: None, name_rule: Some(r"^[A-Z]\d{3}$".into()), name_rule_text: "房间号须为 1 位大写字母加 3 位数字，如 R972".into() }
 }
 
 /// 认定的三个数：命中关键字的、房间号合规的，都是在册的那几间。
@@ -538,6 +538,8 @@ impl Sim {
                 self.push_snapshot();
                 self.push_backend_jobs();
             }
+            // 模拟数据没有服务守护：快照里不带，界面上不出开关和恢复
+            Command::SetWatchdog(_) | Command::ResumeWatchdog(_) => {}
             other => {
                 if self.job.is_some() {
                     self.notice(NoticeKind::Warning, "另一个任务在跑", "等它结束再操作。".into());
@@ -1360,6 +1362,7 @@ impl Sim {
             guard: Guard { min_commit_free_gb: 16.0, abort_commit_free_gb: 12.0, max_backend_gb: 3.0, min_disk_free_gb: 2.0 },
             backend_exe_note: "0.1.44（子进程）".into(),
             services,
+            watchdog: None,
         };
         self.send(UiEvent::Snapshot(Box::new(snap)));
     }

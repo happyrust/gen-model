@@ -291,9 +291,10 @@ impl MockAgent {
     fn spawn(job: &winsys::Job, root: PathBuf, port: u16, scenario: Option<&'static str>, ping_schema: Option<u32>) -> anyhow::Result<Self> {
         let gui = root.join("run").join("gui");
         std::fs::create_dir_all(&gui)?;
-        if let Some(s) = ping_schema {
-            std::fs::write(gui.join("agent.toml"), format!("mock_ping_schema = {s}\n"))?;
-        }
+        let mut toml = ping_schema.map(|s| format!("mock_ping_schema = {s}\n")).unwrap_or_default();
+        // 已知答案里注入的故障要一直红着：服务守护开着的话，几秒以后就把 rs-server 起回来了
+        toml.push_str("[watchdog]\nenabled = false\n");
+        std::fs::write(gui.join("agent.toml"), toml)?;
         let child = Self::start(&root, port, scenario)?;
         job.assign(&child).ok();
         Ok(Self { child, root, port, scenario })
@@ -439,10 +440,16 @@ async fn polish_checks(this: &WeakEntity<DashApp>, cx: &mut AsyncWindowContext, 
 }
 
 #[cfg(feature = "remote")]
-fn fill_server(app: &DashApp, name: &str, address: &str, port: u16, token: &str, window: &mut Window, cx: &mut Context<DashApp>) {
+fn fill_server(app: &DashApp, name: &str, address: &str, port: u16, password: &str, window: &mut Window, cx: &mut Context<DashApp>) {
     let f = &app.server_form;
     let port = port.to_string();
-    for (input, value) in [(f.name.clone(), name), (f.address.clone(), address), (f.port.clone(), port.as_str()), (f.token.clone(), token)] {
+    for (input, value) in [
+        (f.name.clone(), name),
+        (f.address.clone(), address),
+        (f.port.clone(), port.as_str()),
+        (f.username.clone(), "admin"),
+        (f.password.clone(), password),
+    ] {
         input.update(cx, |s, cx| s.set_value(value.to_string(), window, cx));
     }
 }

@@ -52,7 +52,7 @@
     <div class="select-wrap site-select-wrap hidden" id="site-select-wrap"><select id="target-site-select" onchange="onSiteSelectChange(this.value)" aria-label="当前管理的站点"></select></div>
     <button onclick="openSiteModal()" aria-label="创建站点" data-tip="创建站点：给还没配置过的服务器做首次配置，或者在已经有站点的服务器上再建一个"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg><span class="top-add-label">创建站点</span></button>
     <button class="icon-btn" id="btn-theme" onclick="toggleTheme()" aria-label="切换深浅色" data-tip="切到深色"><svg class="ico" aria-hidden="true"><use id="theme-ico" href="#i-moon"/></svg></button>
-    <button class="icon-btn" onclick="openTokenModal()" aria-label="访问令牌" data-tip="访问令牌"><svg class="ico" aria-hidden="true"><use href="#i-key"/></svg></button>
+    <button class="icon-btn" onclick="openTokenModal()" aria-label="账号登录" data-tip="账号登录"><svg class="ico" aria-hidden="true"><use href="#i-key"/></svg></button>
   </div>
 </header>
 
@@ -155,6 +155,11 @@
       <div class="card-head">
         <div class="card-head-left">
           <h2 class="card-title">服务</h2>
+          <button type="button" class="toggle-wrap hidden" id="wd-toggle" role="switch" aria-checked="false" aria-disabled="true" onclick="toggleWatchdog()">
+            <span class="switch" id="wd-switch"></span>
+            <span>自动重启</span>
+            <span class="toggle-desc" id="wd-desc">—</span>
+          </button>
           <span id="pkg-cmp-summary" class="card-note"></span>
         </div>
         <div class="card-tools">
@@ -325,6 +330,7 @@
       </div>
       <div class="card-tools">
         <span class="card-note" id="dbnum-sel-count"></span>
+        <button class="btn-sm" id="btn-dbnums-init-all" onclick="triggerInitAllDbnums()" aria-disabled="true" data-tip="无需勾选，将全部未初始化的设计库排入初始化队列">一键初始化全部…</button>
         <button class="primary" id="btn-dbnums-run" onclick="triggerDbnums()" aria-disabled="true" data-tip="先勾选至少一个库">生成所选库的模型…</button>
       </div>
     </div>
@@ -336,9 +342,13 @@
     <p class="card-note" id="dbnum-room-note">生成模型时会自动计算房间关系。</p>
     <div class="table-scroll tall">
       <table class="data-table">
-        <thead><tr>
+        <thead id="dbnums-head"><tr>
           <th class="col-check"><input type="checkbox" id="dbnum-all" aria-label="全选当前列表" onchange="toggleAllDbnums(this.checked)"></th>
-          <th>库号</th><th>类型</th><th>名称</th><th class="num">文件大小</th><th>模型</th>
+          <th aria-sort="ascending"><button type="button" class="th-sort active" data-sort="dbnum" data-dir="asc" onclick="sortDbnums('dbnum')">库号</button></th>
+          <th aria-sort="none"><button type="button" class="th-sort" data-sort="type" onclick="sortDbnums('type')">类型</button></th>
+          <th aria-sort="none"><button type="button" class="th-sort" data-sort="name" onclick="sortDbnums('name')">名称</button></th>
+          <th class="num" aria-sort="none"><button type="button" class="th-sort" data-sort="size" onclick="sortDbnums('size')">文件大小</button></th>
+          <th aria-sort="none"><button type="button" class="th-sort" data-sort="model" onclick="sortDbnums('model')">模型</button></th>
         </tr></thead>
         <tbody id="dbnums-body"><tr><td colspan="6" class="empty-cell">正在读取…</td></tr></tbody>
       </table>
@@ -358,7 +368,47 @@
         <button class="btn-sm" id="rooms-lib-btn" aria-haspopup="menu" aria-expanded="false" aria-disabled="true" onclick="openRoomsLibs(this)"><span id="rooms-lib-label">所在库</span><svg class="ico sm" aria-hidden="true"><use href="#i-down"/></svg></button>
         <label class="check" id="rooms-empty-wrap"><input type="checkbox" id="rooms-only-empty" disabled onchange="setRoomsOnlyEmpty(this.checked)"><span>只看无构件的房间</span></label>
         <span class="card-note" id="rooms-match"></span>
+        <button class="btn-sm" id="rooms-rule-btn" onclick="toggleRoomsRulePanel()">收起规则配置</button>
         <button class="btn-sm ghost icon-only" id="rooms-refresh" onclick="loadRooms(true)" aria-label="重新读取房间清单" data-tip="重新读取"><svg class="ico sm" aria-hidden="true"><use href="#i-restart"/></svg></button>
+      </div>
+    </div>
+    <div id="rooms-rule-panel" class="cfg-section-box" style="margin:0 0 12px 0">
+      <div class="cfg-section-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <span>房间规则配置（无需重新部署，改完可先预览，满意后保存并重新初始化）</span>
+        <label class="check" style="font-weight:400"><input type="checkbox" id="rm-room-enabled" checked onchange="syncRoomsConfig('rm')"><span>启用房间模型</span></label>
+      </div>
+      <div class="preset-row" style="margin-top:8px">
+        <span class="card-note" style="align-self:center">快捷预设：</span>
+        <button type="button" class="btn-sm" id="rm-preset-rm" onclick="applyRoomRulePreset('std_rm', 'rm')">标准 -RM 模式（FRMW · 如 R972）</button>
+        <button type="button" class="btn-sm" id="rm-preset-r-code" onclick="applyRoomRulePreset('dash_r_code', 'rm')">-R- 编码模式（FRMW · 如 UJA10·30001）</button>
+      </div>
+      <div class="form-grid" style="margin-top:8px">
+        <label for="rm-room-keywords">房间名称关键字</label><input type="text" id="rm-room-keywords" placeholder="如 -RM、-R-（多个用逗号隔开）">
+        <label for="rm-room-noun">房间节点类型</label><input type="text" id="rm-room-noun" list="cfg-room-noun-list" placeholder="如 FRMW、SBFR">
+        <label for="rm-room-panel-depth">面板搜索层数</label><input type="number" id="rm-room-panel-depth" min="1" max="8" placeholder="1~8，如 2">
+        <label for="rm-room-extract-rule">房间号提取正则</label><input type="text" id="rm-room-extract-rule" placeholder="留空按 - 分割取最后一段；填正则如 -R-([^-]+) 或 ([A-Z0-9]+·\d+)（有捕获组取第 1 组）">
+        <label for="rm-room-name-rule">房间号命名正则</label><input type="text" id="rm-room-name-rule" placeholder="如 ^[A-Z]\d{3}$ 或 ^[A-Z0-9]+·\d+$；留空表示不校验房间号">
+        <div id="rm-room-note" class="field-msg"></div>
+      </div>
+      <div class="form-actions" style="margin-top:8px">
+        <button type="button" id="rm-btn-room-preview" onclick="previewRoomRules('rm')">预览房间号</button>
+        <button type="button" id="rm-btn-room-save" onclick="saveRoomRulesOnly('rm')">保存房间规则</button>
+        <button type="button" class="primary" id="rm-btn-room-save-reinit" onclick="saveAndReinitRooms('rm')">保存并重新初始化房间模型</button>
+        <button type="button" class="ghost" onclick="loadRooms(true)">刷新房间数据</button>
+        <button type="button" class="ghost" id="rm-btn-open-plantui" onclick="openPlantUiRoom('')">打开 plant-ui 房间树 ↗</button>
+        <span id="rm-room-save-msg" class="form-msg" role="status"></span>
+      </div>
+      <div id="rm-room-preview" class="cfg-section-box hidden" style="margin-top:10px">
+        <div class="cfg-section-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+          <span id="rm-room-preview-summary">房间号提取预览</span>
+          <button type="button" class="btn-sm ghost" onclick="setHidden('rm-room-preview', true)">收起</button>
+        </div>
+        <div class="table-scroll short" style="max-height:260px">
+          <table class="cfg-drift-table">
+            <thead><tr><th>节点名称</th><th>提取的房间号</th><th class="num">面板数</th><th>状态</th></tr></thead>
+            <tbody id="rm-room-preview-body"></tbody>
+          </table>
+        </div>
       </div>
     </div>
     <div class="rooms-notes hidden" id="rooms-notes"></div>
@@ -429,7 +479,7 @@
             <span class="cfg-group-state" id="cfg-state-database"></span>
           </header>
           <div class="form-grid">
-            <label for="cfg-db-host">数据库 IP</label><input type="text" id="cfg-db-host" placeholder="默认本机 127.0.0.1">
+            <label for="cfg-db-host">数据库 IP</label><input type="text" id="cfg-db-host" placeholder="默认本机 IP">
             <label for="cfg-port-db">数据库端口</label><input type="number" id="cfg-port-db" min="1" max="65535" placeholder="如 8009">
             <label for="cfg-db-user">数据库用户名</label><input type="text" id="cfg-db-user" placeholder="如 root">
             <label for="cfg-db-pass">数据库密码</label><input type="password" id="cfg-db-pass" autocomplete="new-password" placeholder="留空不修改（或按模板默认）">
@@ -447,7 +497,7 @@
           </div>
           <div class="cfg-sub-title">工程参数</div>
           <div class="form-grid">
-            <label for="cfg-e3d-root">E3D 根目录</label><input type="text" id="cfg-e3d-root" placeholder="如 D:/AVEVA/Projects/E3D3.1">
+            <label for="cfg-e3d-root">E3D 根目录</label><input type="text" id="cfg-e3d-root" placeholder="如 D:\AVEVA\Projects\E3D3.1 或 \\服务器\共享\E3D">
             <label for="cfg-name">工程名称</label><input type="text" id="cfg-name" placeholder="如 AvevaPlantSample">
             <div id="cfg-name-msg" class="field-msg"></div>
             <label for="cfg-dir">工程子目录（可选）</label><input type="text" id="cfg-dir" placeholder="留空表示直接使用 E3D 根目录">
@@ -461,11 +511,46 @@
           </div>
           <div id="cfg-rooms" class="hidden">
             <div class="cfg-sub-title">房间</div>
+            <div class="preset-row" style="margin:6px 0 8px">
+              <span class="card-note" style="align-self:center">快捷预设：</span>
+              <button type="button" class="btn-sm" id="cfg-preset-rm" onclick="applyRoomRulePreset('std_rm', 'cfg')">标准 -RM 模式（FRMW · 如 R972）</button>
+              <button type="button" class="btn-sm" id="cfg-preset-r-code" onclick="applyRoomRulePreset('dash_r_code', 'cfg')">-R- 编码模式（FRMW · 如 UJA10·30001）</button>
+            </div>
             <div class="form-grid">
               <label for="cfg-room-enabled">房间开关</label>
               <label class="check"><input type="checkbox" id="cfg-room-enabled" checked onchange="syncRoomsConfig()"><span>本站点有房间（没有房间的站点关掉）</span></label>
               <label for="cfg-room-keywords">房间名称关键字</label><input type="text" id="cfg-room-keywords" placeholder="名称里带这些字的节点算房间，多个用逗号隔开，如 -RM">
+              <label for="cfg-room-noun">房间节点类型</label>
+              <input type="text" id="cfg-room-noun" list="cfg-room-noun-list" placeholder="如 FRMW、SBFR（留空按后端默认）">
+              <datalist id="cfg-room-noun-list">
+                <option value="FRMW"></option>
+                <option value="SBFR"></option>
+              </datalist>
+              <label for="cfg-room-panel-depth">面板搜索层数</label>
+              <input type="number" id="cfg-room-panel-depth" min="1" max="8" placeholder="面板在房间节点下最多搜几层，如 2（留空按后端默认）">
+              <label for="cfg-room-extract-rule">房间号提取正则</label>
+              <input type="text" id="cfg-room-extract-rule" placeholder="留空按 - 分割取最后一段；填正则如 -R-([^-]+) 或 ([A-Z0-9]+·\d+)（有捕获组取第 1 组）">
+              <label for="cfg-room-name-rule">房间号命名正则</label>
+              <input type="text" id="cfg-room-name-rule" placeholder="如 ^[A-Z]\d{3}$ 或 ^[A-Z0-9]+·\d+$；留空表示不校验房间号">
               <div id="cfg-room-note" class="field-msg"></div>
+            </div>
+            <div class="form-actions" style="margin-top:8px">
+              <button type="button" id="btn-room-preview" onclick="previewRoomRules()">预览房间号</button>
+              <button type="button" id="btn-room-save" onclick="saveRoomRulesOnly()">保存房间规则</button>
+              <button type="button" class="primary" id="btn-room-save-reinit" onclick="saveAndReinitRooms()">保存并重新初始化房间模型</button>
+              <span id="cfg-room-save-msg" class="form-msg" role="status"></span>
+            </div>
+            <div id="cfg-room-preview" class="cfg-section-box hidden" style="margin-top:10px">
+              <div class="cfg-section-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+                <span id="cfg-room-preview-summary">房间号提取预览</span>
+                <button type="button" class="btn-sm ghost" onclick="setHidden('cfg-room-preview', true)">收起</button>
+              </div>
+              <div class="table-scroll short" style="max-height:260px">
+                <table class="cfg-drift-table">
+                  <thead><tr><th>节点名称</th><th>提取的房间号</th><th class="num">面板数</th><th>状态</th></tr></thead>
+                  <tbody id="cfg-room-preview-body"></tbody>
+                </table>
+              </div>
             </div>
           </div>
           <div id="cfg-drift-box" class="cfg-section-box hidden">
@@ -548,7 +633,7 @@
     <div class="modal-body">
       <p class="modal-desc" id="site-modal-desc">配好并启动一个站点：校验工程目录，写入配置，再把全套服务重新启动。</p>
       <div class="preset-row">
-        <button type="button" class="btn-sm" id="preset-local" onclick="applySitePreset('local')">本地站点 · 127.0.0.1 · 8009 / 8022 / 9098 / 3100</button>
+        <button type="button" class="btn-sm" id="preset-local" onclick="applySitePreset('local')">默认站点 · 本机 IP · 8009 / 8022 / 9098 / 3100</button>
         <button type="button" class="btn-sm" id="preset-net" onclick="applySitePreset('net')">网络站点 · 0.0.0.0 · 允许外部访问</button>
       </div>
       <div class="form-grid">
@@ -561,7 +646,7 @@
         <div id="site-target-msg" class="field-msg" role="status"></div>
         <label for="site-e3d-root">E3D 根目录</label>
         <div class="field-row">
-          <input type="text" id="site-e3d-root" placeholder="如 D:\AVEVA\Projects\E3D3.1" onchange="loadSiteProjects()">
+          <input type="text" id="site-e3d-root" placeholder="如 D:\AVEVA\Projects\E3D3.1 或 \\服务器\共享\E3D" onchange="loadSiteProjects()">
           <button type="button" onclick="probeSitePath()">检测目录</button>
         </div>
         <div id="site-probe-msg" class="field-msg" role="status"></div>
@@ -589,7 +674,7 @@
           <option value="true">只有本机（127.0.0.1）</option>
           <option value="false">全部网卡（0.0.0.0，局域网和公网）</option>
         </select></div>
-        <label for="site-db-host">数据库 IP</label><input type="text" id="site-db-host" placeholder="默认本机 127.0.0.1">
+        <label for="site-db-host">数据库 IP</label><input type="text" id="site-db-host" placeholder="默认本机 IP">
         <label for="site-db-user">数据库用户名</label><input type="text" id="site-db-user" placeholder="如 root">
         <label for="site-db-pass">数据库密码</label><input type="password" id="site-db-pass" autocomplete="new-password" placeholder="留空保留原有或按模板默认">
         <label id="site-ports-label">服务端口</label>
@@ -763,11 +848,12 @@
       <div class="form-grid">
         <label for="server-host">地址</label><input type="text" id="server-host" placeholder="如 192.168.1.20 或 192.168.1.20:8600" onkeydown="if(event.key==='Enter')submitServerModal()">
         <label for="server-name">备注名称（可选）</label><input type="text" id="server-name" placeholder="如 二号车间生产服（留空自动取远端站点名）" maxlength="64" onkeydown="if(event.key==='Enter')submitServerModal()">
-        <label for="server-token">访问令牌</label><input type="password" id="server-token" placeholder="仅查看且对方开了 --no-auth 可留空；写操作仍需令牌且禁用 CORS" autocomplete="off" onkeydown="if(event.key==='Enter')submitServerModal()">
+        <label for="server-username">登录账号</label><input type="text" id="server-username" value="admin" placeholder="默认 admin" autocomplete="username" onkeydown="if(event.key==='Enter')submitServerModal()">
+        <label for="server-password">登录密码</label><input type="password" id="server-password" placeholder="默认 admin（编辑时留空保持原登录状态）" autocomplete="current-password" onkeydown="if(event.key==='Enter')submitServerModal()">
         <div id="server-err" class="field-msg err" role="alert"></div>
         <div id="server-test-msg" class="field-msg" role="status"></div>
       </div>
-      <p class="form-note">只填主机或 IP 且不写端口时默认用 8600（完整 http:// / https:// 或显式 :80/:443 保留原端口）。服务端开启 --no-auth 时仅放行只读 GET，写操作仍需令牌且会禁用跨域 CORS。</p>
+      <p class="form-note">只填主机或 IP 且不写端口时默认用 8600（完整 http:// / https:// 或显式 :80/:443 保留原端口）。默认管理员账号密码为 <code>admin</code> / <code>admin</code>。</p>
     </div>
     <div class="modal-foot">
       <div class="grow">
@@ -853,21 +939,26 @@
   </div>
 </div>
 
-<!-- 访问令牌：服务器返回 401 或点钥匙按钮时出现 -->
+<!-- 账号登录：服务器返回 401 或点钥匙按钮时出现 -->
 <div id="token-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="token-modal-title" data-close="closeTokenModal">
   <div class="modal">
     <div class="modal-head">
-      <h2 id="token-modal-title">访问令牌</h2>
+      <h2 id="token-modal-title">账号登录</h2>
       <button class="icon-btn" onclick="closeTokenModal()" aria-label="关闭"><svg class="ico" aria-hidden="true"><use href="#i-x"/></svg></button>
     </div>
     <div class="modal-body">
-      <p class="modal-desc">这台服务器开了令牌鉴权。在服务器上运行 <code>show-token.cmd</code> 可以看到令牌。</p>
-      <input type="password" id="token-input" placeholder="粘贴访问令牌" aria-label="访问令牌" autocomplete="off" onkeydown="if(event.key==='Enter')saveToken()">
+      <p class="modal-desc">请使用管理员账号密码登录部署代理（默认账号 <code>admin</code>，默认密码 <code>admin</code>）。</p>
+      <div class="form-grid">
+        <label for="login-username">账号</label>
+        <input type="text" id="login-username" value="admin" placeholder="输入账号（默认 admin）" aria-label="账号" autocomplete="username" onkeydown="if(event.key==='Enter')byId('login-password').focus()">
+        <label for="login-password">密码</label>
+        <input type="password" id="login-password" placeholder="输入密码（默认 admin）" aria-label="密码" autocomplete="current-password" onkeydown="if(event.key==='Enter')saveToken()">
+      </div>
       <div id="token-err" class="field-msg err" role="alert"></div>
     </div>
     <div class="modal-foot">
       <button onclick="closeTokenModal()">取消</button>
-      <button class="primary" onclick="saveToken()">连接</button>
+      <button class="primary" onclick="saveToken()">登录</button>
     </div>
   </div>
 </div>

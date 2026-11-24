@@ -247,6 +247,8 @@ impl Watcher {
                 return;
             }
             Command::InjectFault(_) | Command::Fixture(_) => return,
+            // 只看的部署没有服务守护：快照里不带，界面上不出开关和恢复
+            Command::SetWatchdog(_) | Command::ResumeWatchdog(_) => return,
             Command::Up => ("一键启动", Some(JobKind::Up)),
             Command::Down { .. } => ("全部停止", Some(JobKind::Down)),
             Command::StartService(s) => ("启动服务", Some(JobKind::Start(*s))),
@@ -259,7 +261,7 @@ impl Watcher {
             Command::PreviewUpdate(_) | Command::IncrementalUpdate(_) => ("增量更新", None),
             Command::SetIncrements(on) => (if *on { "开增量同步" } else { "关增量同步" }, None),
         };
-        let message = format!("「{what}」不做：「{}」是只看的部署（不是我们发布包装的），代理不起停、不改配置、不开关队列、不生成模型。", self.spec.name);
+        let message = format!("不支持「{what}」：「{}」是只看的部署（不是我们发布包装的），代理不起停、不改配置、不开关队列、不生成模型。", self.spec.name);
         tracing::warn!(target: "app", "拒绝了「{what}」：这套只看");
         self.send(UiEvent::Notice { kind: NoticeKind::Warning, title: "这套只看".into(), message: message.clone() });
         if let Some(kind) = job {
@@ -380,6 +382,7 @@ impl Watcher {
             guard: Guard::default(),
             backend_exe_note: String::new(),
             services,
+            watchdog: None,
         })));
     }
 
@@ -432,13 +435,24 @@ impl Watcher {
             if id.is_empty() {
                 continue;
             }
-            let key = format!("{}|{}", t.get("state").text(), t.get("phase").text());
+            let stage = {
+                let current = t.get("current_stage").text();
+                if current.is_empty() { t.get("phase").text() } else { current }
+            };
+            let key = format!("{}|{}", t.get("state").text(), stage);
             if self.tasks_seen.get(&id) == Some(&key) {
                 continue;
             }
             self.tasks_seen.insert(id.clone(), key);
             let mut text = format!("后端任务 {id}：{} {}", t.get("kind").text(), t.get("state").text());
-            for (label, field) in [("库", "dbnum"), ("阶段", "phase"), ("起于", "started_at"), ("完成于", "finished_at")] {
+            let dbnum = t.get("dbnum").text();
+            if !dbnum.is_empty() {
+                text += &format!("，库 {}", short_time(&dbnum));
+            }
+            if !stage.is_empty() {
+                text += &format!("，阶段 {}", short_time(&stage));
+            }
+            for (label, field) in [("起于", "started_at"), ("完成于", "finished_at")] {
                 let v = t.get(field).text();
                 if !v.is_empty() {
                     text += &format!("，{label} {}", short_time(&v));
@@ -512,7 +526,8 @@ fn backend_health(j: &Json) -> BackendHealth {
     health
 }
 
-/// `/api/v1/queue` 的 rows（或任务列表）→ 后端任务磁贴的行；挂起行留着并计数，其余不是在跑 / 排队的只进 held。
+/// `/api/v1/queue` 的 rows（或任务列表）→ 后端任务磁贴的行。
+/// 只有 `held` 计入挂起；`succeeded` / `failed` / `partial` 等终态既不进列表，也不计入 held。
 /// `active` 是队列快照顶层的 `node_generate_ingest.active[]`（任务列表没有，传空）。
 fn queue_rows(list: &[Json], active: &[Json]) -> (Vec<QueueRow>, u32) {
     let mut held = 0;
@@ -525,10 +540,7 @@ fn queue_rows(list: &[Json], active: &[Json]) -> (Vec<QueueRow>, u32) {
                 held += 1;
                 QueueState::Held
             }
-            _ => {
-                held += 1;
-                continue;
-            }
+            _ => continue,
         };
         rows.push(QueueRow {
             dbnum: r.get("dbnum").u64().unwrap_or(0) as u32,
@@ -574,5 +586,46 @@ fn short_time(v: &str) -> String {
     match v.split_once('T') {
         Some((_, t)) if t.len() >= 8 => t[..8].to_string(),
         _ => v.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WatchSpec, Watcher};
+    use crate::events::UiEvent;
+    use crate::json::Json;
+    use crate::model::QueueState;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    #[test]
+    fn queue_rows_does_not_count_finished_tasks_as_held() {
+        let list = Json::parse(
+            r#"[{"state":"running","dbnum":1,"kind":"ingest"},{"state":"queued","dbnum":2},{"state":"held","dbnum":3},{"state":"succeeded","dbnum":4},{"state":"failed","dbnum":5},{"state":"partial","dbnum":6}]"#,
+        )
+        .unwrap();
+        let (rows, held) = super::queue_rows(list.arr(), &[]);
+        assert_eq!(held, 1, "只有 held 计入挂起，终态不算");
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().any(|r| r.dbnum == 1 && r.state == QueueState::Running));
+        assert!(rows.iter().any(|r| r.dbnum == 2 && r.state == QueueState::Queued));
+        assert!(rows.iter().any(|r| r.dbnum == 3 && r.state == QueueState::Held));
+    }
+
+    #[test]
+    fn task_lines_reads_current_stage_before_phase() {
+        let spec = WatchSpec { name: "t".into(), poll: Duration::from_secs(10), services: [None, None, None, None], root: PathBuf::from(".") };
+        let (tx, rx) = async_channel::bounded(8);
+        let mut w = Watcher::new(spec, tx);
+        let list = Json::parse(
+            r#"[{"task_id":"t-stage","state":"running","kind":"ingest","current_stage":"解析","phase":"旧阶段","dbnum":7},{"task_id":"t-phase","state":"running","kind":"ingest","phase":"回退阶段","dbnum":8}]"#,
+        )
+        .unwrap();
+        w.task_lines(list.arr());
+        let UiEvent::LogLines(lines) = rx.try_recv().expect("应有一行任务日志") else { panic!("应是日志") };
+        let text = lines.iter().map(|l| l.text.to_string()).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("解析"), "优先 current_stage：{text}");
+        assert!(!text.contains("旧阶段"), "有 current_stage 时不回退 phase：{text}");
+        assert!(text.contains("回退阶段"), "current_stage 为空才用 phase：{text}");
     }
 }

@@ -1032,6 +1032,16 @@ async fn reconcile_catalogue_group(
     };
     let (stale, unreadable) =
         stale_catalogue_dbnums(&recorded, |dbnum| latest.get(&dbnum).copied().flatten());
+    if !stale.is_empty() {
+        let evicted =
+            crate::fast_model::e3d_model_service::forget_generation_inputs_for_catalogues(&stale);
+        if evicted > 0 {
+            println!(
+                "目录版本核对：目录库 {:?} 已前移，主动释放 {} 份引用旧目录会话的生成输入缓存",
+                stale, evicted
+            );
+        }
+    }
     let unreadable_dbnums: BTreeSet<u32> = recorded
         .keys()
         .copied()

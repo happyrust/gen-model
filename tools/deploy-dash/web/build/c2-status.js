@@ -201,6 +201,11 @@ function backendNoDb(st) {
   const be = st && (st.services || []).find(s => s.name === 'backend');
   return !!(be && be.reason_code === 'db_disconnected');
 }
+// 后端进程还在、或健康检查明确没通过：别写成「后端没在跑」。连不上数据库另有说法。
+function backendUnresponsive(st) {
+  const be = st && (st.services || []).find(s => s.name === 'backend');
+  return !!(be && !backendNoDb(st) && be.state !== 'ok' && (be.pid > 0 || be.reason_code === 'health_failed'));
+}
 function stateWord(state) {
   return ({ ok: '正常', stopped: '已停止', waiting: '等待', bad: '异常', disabled: '未启用', unknown: '未知' })[state] || state || '—';
 }
@@ -296,9 +301,11 @@ function deriveProblems(st, trend, live) {
     out.push({ rank: 5, sev: 'warn', key: 'room-degraded', svc: 'backend', text: `房间模型有缺口 · ${detail}`, sub: '可以重新初始化，或在生成模型时确认忽略缺口', act: { label: '重新初始化房间模型', run: () => confirmRebuildRooms() } });
   }
   const fails = recentFails(st.jobs_summary);
-  if (fails.length) {
-    out.push({ rank: 6, sev: 'bad', key: 'fails', text: `后端任务近 24 小时失败 ${fails.length} 次`, sub: fails[0].message || '',
-      act: { label: '看任务记录', run: () => switchView('jobs') } });
+  const dc = st.jobs_summary && st.jobs_summary.done_24h;
+  const failN = Math.max(fails.length, (dc && dc.failed) || 0);
+  if (failN > 0) {
+    out.push({ rank: 6, sev: 'bad', key: 'fails', text: `后端任务近 24 小时失败 ${failN} 次`, sub: (fails[0] && fails[0].message) || '',
+      act: { label: '看增量任务', run: () => switchView('queue') } });
   }
   if (live) {
     for (const s of enabledSvcs(st)) {
@@ -336,11 +343,15 @@ function deriveOverall(st, problems) {
   if (en.length && okN === en.length && !degraded && !red) return { key: 'ok', word: '全部正常', icon: 'check', tone: 'ok', count };
   return { key: 'partial', word: '部分异常', icon: red ? 'x' : 'alert', tone: red ? 'bad' : 'warn', count };
 }
+// 站点叫什么：站点名就是工程名（Spec 042，和代理给的站点清单一个口径），还没有工程名时才用 [stack] name
+function siteNameOf(st) {
+  return (st.project && st.project.name) || (st.stack && st.stack.name) || '';
+}
 function siteInfo(o, st) {
   const health = o.key === 'ok' ? 'ok' : o.key === 'partial' ? (o.tone === 'bad' ? 'bad' : 'warn')
     : o.key === 'badconfig' ? 'bad' : o.key === 'stopped' ? 'stopped' : (o.key === 'starting' || o.key === 'stopping') ? 'busy' : 'idle';
   const word = (o.key === 'ok' || o.key === 'partial') ? o.count : o.word;
-  const name = (st.stack && st.stack.name) || (st.project && st.project.name) || '';
+  const name = siteNameOf(st);
   return { health, word, full: o.word + (o.count ? ' ' + o.count : ''), name };
 }
 
@@ -477,7 +488,8 @@ function renderStatus(st) {
   const extLock = !job && st.lock && st.lock.held ? st.lock : null;
   const busyTip = job ? `正在跑：${jobLabel(job)}`
     : extLock ? `另一个 ${extLock.command || '命令'} 在跑（进程号 ${extLock.pid || '—'}${extLock.since ? '，起于 ' + fmtDateTime(extLock.since) : ''}）` : '';
-  const ctx = { cs, down, o, problems, trend, job, extLock, busyTip, busy: !!(job || extLock) };
+  const wd = hasWatchdogCap() && st.watchdog ? st.watchdog : null;
+  const ctx = { cs, down, o, problems, trend, job, extLock, busyTip, busy: !!(job || extLock), wd };
   document.querySelectorAll('#kpi-grid .skel').forEach(e => e.classList.remove('skel'));
   renderTop(st);
   renderHero(st, ctx);
@@ -512,6 +524,7 @@ function renderEmpty(cs) {
   byId('queue-switch').classList.remove('on');
   byId('queue-toggle').setAttribute('aria-checked', 'false');
   setText('queue-desc', '—');
+  renderWatchdogToggle(watchdogToggleView(agentInfo, null, cs, !!getActiveToken()));
   setHtml('hero-chips', '');
   setLink('link-web', '');
   setLink('link-api', '');
@@ -736,7 +749,7 @@ function renderRoom(st) {
   setOff('btn-room-rebuild', !!never || !up || busy || running, never || (!up ? '后端没在跑' : busy ? '有任务在跑' : running ? '重新初始化正在进行，做完才能再点' : ''));
 }
 function renderTop(st) {
-  const name = (st.stack && st.stack.name) || '';
+  const name = curSite || siteNameOf(st);
   const host = byId('top-host');
   setText('top-host', name || (activeBase ? hostOf(activeBase) : location.host));
   setTip(host, `站点 ${name || '—'}\n${activeBase || location.origin}`);
@@ -799,7 +812,7 @@ function renderSubRow(st, ctx) {
   if (!bh || ctx.down) {
     sw.classList.remove('on');
     tog.setAttribute('aria-checked', 'false');
-    setOff('queue-toggle', true, ctx.down ? '现在拿不到状态' : backendNoDb(st) ? '后端连不上数据库，现在改不了' : '后端没在跑，现在改不了');
+    setOff('queue-toggle', true, ctx.down ? '现在拿不到状态' : backendNoDb(st) ? '后端连不上数据库，现在改不了' : backendUnresponsive(st) ? '后端健康检查未响应，现在改不了' : '后端没在跑，现在改不了');
     setText('queue-desc', '—');
   } else {
     const on = !bh.queue_paused;
@@ -911,11 +924,13 @@ function renderKpis(st, ctx) {
     setTip(byId('kpi-job-hint'), '');
     setTip(byId('kpi-job-unit'), '');
     setHtml('kpi-job-ticks', '');
-    setHtml('kpi-job-f1', unconf ? '还没配置' : backendNoDb(st) ? '后端连不上数据库' : '后端没在跑');
+    setHtml('kpi-job-f1', unconf ? '还没配置' : backendNoDb(st) ? '后端连不上数据库' : backendUnresponsive(st) ? '后端健康检查未响应' : '后端没在跑');
     setHtml('kpi-job-f2', '');
     kpiTone('kpi-job', '');
   } else {
-    const fails = js.failures_24h || [];
+    const fails = recentFails(js);
+    const dc = js.done_24h;
+    const failN = Math.max(fails.length, (dc && dc.failed) || 0);
     setText('kpi-job-val', String(js.running || 0));
     setText('kpi-job-unit', `在跑 · ${js.queued || 0} 排队` + (js.held > 0 ? ` · ${js.held} 挂起` : ''));
     setTip(byId('kpi-job-unit'), js.held > 0 ? `${js.held} 批挂起：巡检发现的变更，等对应的库来一次真实变更、或者后端空闲时才跑。` : '');
@@ -929,13 +944,17 @@ function renderKpis(st, ctx) {
     if (js.upgrade && js.upgrade.total > 0) jf1 = `库升级 ${js.upgrade.done}/${js.upgrade.total}`;
     else if (row) {
       const t0 = parseTs((row.progress && row.progress.started_at) || row.since);
-      jf1 = [`库 ${row.dbnum}`, qIntentWord(row.intent), isNaN(t0) ? row.phase : '已用 ' + qClock(srvNow() - t0)].filter(Boolean).join(' · ');
+      const phaseFallback = (row.progress && row.progress.stage ? qStageWord(row.progress.stage) : '') || (!isDataPhase(row.phase) ? row.phase : '');
+      jf1 = [`库 ${row.dbnum}`, qIntentWord(row.intent), isNaN(t0) ? phaseFallback : '已用 ' + qClock(srvNow() - t0)].filter(Boolean).join(' · ');
     }
     else if ((js.queued || 0) > 0) jf1 = js.paused ? '排着队，暂停中' : '排着队';
     setHtml('kpi-job-f1', esc(jf1));
     setHtml('kpi-job-f2', fails.length
-      ? `<button type="button" class="flag bad" data-act="fails" aria-haspopup="true" aria-expanded="false">${icon('x', 'sm')}24 小时失败 ${fails.length}</button>` : '');
-    kpiTone('kpi-job', fails.length ? 'bad' : '');
+      ? `<button type="button" class="flag bad" data-act="fails" aria-haspopup="true" aria-expanded="false">${icon('x', 'sm')}24 小时失败 ${failN}</button>`
+      : failN > 0
+        ? `<button type="button" class="flag bad" onclick="switchView('queue')">${icon('x', 'sm')}24 小时失败 ${failN}</button>`
+        : '');
+    kpiTone('kpi-job', failN ? 'bad' : '');
   }
 
   const root = rootDisk(st), sys = systemDisk(st);
@@ -1026,8 +1045,12 @@ function openFailList(anchor) {
   const st = lastStatus;
   const fails = recentFails(st && st.jobs_summary);
   const rows = fails.map(f => `<div class="pop-row bad">${icon('x', 'sm')}<span class="pop-row-text">${esc(fmtShortTime(f.at))}　库 ${esc(f.dbnum)}<span class="pop-row-sub">${esc(f.message || '')}</span></span></div>`).join('');
+  const ops = st && st.urls && safeUrl(st.urls.ops);
+  const foot = [];
+  if (curView !== 'queue') foot.push(`<button type="button" class="pop-item" onclick="Pop.close();switchView('queue')">${icon('ext')}去增量任务页</button>`);
+  if (ops) foot.push(`<button type="button" class="pop-item" onclick="runAct({ href: ${esc(JSON.stringify(ops))} })">${icon('ext')}打开后端运维面板</button>`);
   Pop.open(anchor, `<div class="pop-title">近 24 小时失败 ${fails.length} 次</div>${rows}`
-    + `<div class="pop-sep"></div><button type="button" class="pop-item" onclick="Pop.close();switchView('jobs')">${icon('ext')}查看任务记录</button>`, { align: 'end' });
+    + (foot.length ? `<div class="pop-sep"></div>${foot.join('')}` : ''), { align: 'end' });
 }
 
 // —— 服务表 ——
@@ -1340,6 +1363,73 @@ function renderServiceVersionCell(s, vEntry, localCmp, pathCmp, ctx, peerCtx) {
   return `<div class="ver"><div class="ver-line"><span class="ver-main"${mainTipAttr}>${esc(vm.main)}</span>${actions}</div>${subHtml}</div>`;
 }
 
+// ── 服务守护（规范 045）：「服务」标题旁的「自动重启」开关、每个服务状态下面的一句、菜单里的「恢复自动重启」──
+// 代理不报 watchdog.v1 就一样都不出：老代理不自动重启，不能让人以为它会
+function hasWatchdogCap() {
+  return !!(agentInfo && Array.isArray(agentInfo.caps) && agentInfo.caps.includes('watchdog.v1'));
+}
+// 开关的样子。cs 是 connState()，hasToken 是手上有没有这台服务器的访问令牌：没有就是只读的，只能看
+function watchdogToggleView(info, st, cs, hasToken) {
+  if (!(info && Array.isArray(info.caps) && info.caps.includes('watchdog.v1'))) return { show: false, on: false, off: true, tip: '', desc: '' };
+  const wd = st && st.watchdog;
+  const on = !!(wd && wd.enabled);
+  const why = cs === 'token' ? '需要访问令牌'
+    : !st ? (cs === 'loading' ? '正在读取状态' : '现在拿不到状态')
+    : cs === 'error' ? '现在拿不到状态'
+    : !wd ? '状态里没有自动重启的信息'
+    : !hasToken ? '没有填访问令牌，现在只能看；要改先填令牌'
+    : '';
+  const tip = why || (on
+    ? '开着：服务被外部关掉（进程没了）时自动起回来，手动停的不起。点一下关掉'
+    : '关着：服务被外部关掉也不自动起。点一下打开，暂停了的服务一并恢复');
+  return { show: true, on, off: !!why, tip, desc: wd ? (on ? '开' : '关') : '—' };
+}
+function renderWatchdogToggle(v) {
+  setHidden('wd-toggle', !v.show);
+  if (!v.show) return;
+  byId('wd-switch').classList.toggle('on', v.on);
+  byId('wd-toggle').setAttribute('aria-checked', v.on ? 'true' : 'false');
+  setOff('wd-toggle', v.off, v.tip);
+  setText('wd-desc', v.desc);
+}
+// 服务状态下面守护的那一句。w 是快照 watchdog.services 里这个服务的一项（没有给 null），enabled 是开关，
+// s 是这个服务的状态（看进程在不在、现在好没好）。text 是空串就不出这一句。
+// 句子要短、长短稳定：状态列是定宽的，放不下就省略；原因、任务号、进程号、结果原话都在提示里
+function watchdogLine(w, enabled, s) {
+  const none = { text: '', tone: '', tip: '' };
+  if (!enabled) {
+    const gone = !!s && s.enabled !== false && s.state === 'bad' && (s.reason_code ? s.reason_code === 'not_running' : !(s.pid > 0));
+    return gone ? { text: '自动重启关着', tone: '', tip: '自动重启关着，进程没了也不会自动起。手动启动它，或者打开「服务」旁边的「自动重启」' } : none;
+  }
+  if (!w) return none;
+  const l = w.last;
+  const word = !l ? '' : l.result === 'running' ? '进行中' : l.result === 'ok' ? '已起好' : l.result === 'failed' ? '没起来' : '结果不明';
+  const full = !l ? '' : l.result_text || (l.result === 'unknown' ? '结果不明（代理中途重启过）' : word);
+  const lastTip = l ? `${fmtDateTime(l.at)} ${l.pid ? `进程 ${l.pid} 不在了，` : ''}自动重启（任务 #${l.job_id}）：${full}` : '';
+  if (w.paused) {
+    return {
+      text: '自动重启已暂停',
+      tone: 'warn',
+      tip: (w.paused_reason || '重启了几次还是不行') + '，不再替它自动重启。在右边的 ⋯ 菜单里点「恢复自动重启」，或者手动把它启动成功，就接着自动重启' + (lastTip ? '。最近一次：' + lastTip : '')
+    };
+  }
+  if (w.state === 'blocked') {
+    const head = (w.reason || '').replace(/不自动重启.+$/, '不自动重启');
+    return { text: head || '依赖停着，不自动重启', tone: 'warn', tip: (w.reason ? w.reason + '。' : '') + '它依赖的服务是手动停的，不替你起；先把那个服务启动起来' };
+  }
+  const doing = { suspect: '确认中', waiting: '等待中', restarting: '正在起' }[w.state];
+  if (doing) return { text: '自动重启：' + doing, tone: '', tip: w.reason || '' };
+  if (!l) return none;
+  // 没起来只在服务还没好时标黄；后来手动起好了，这句就只是历史，绿色状态下面再挂黄字像是还有问题
+  return { text: `${fmtShortTime(l.at)} 自动重启：${word}`.trim(), tone: l.result === 'failed' && !(s && s.state === 'ok') ? 'warn' : '', tip: lastTip };
+}
+function watchdogLineHtml(s, wd) {
+  if (!wd) return '';
+  const v = watchdogLine((wd.services || []).find(x => x.service === s.name) || null, !!wd.enabled, s);
+  if (!v.text) return '';
+  return `<span class="wd-line${v.tone ? ' ' + v.tone : ''}"${v.tip ? ` data-tip="${esc(v.tip)}"` : ''}>${esc(v.text)}</span>`;
+}
+
 function svcRow(s, st, ctx) {
   const n = esc(s.name), title = s.title || s.name;
   const enabled = s.enabled !== false && s.state !== 'disabled';
@@ -1360,7 +1450,7 @@ function svcRow(s, st, ctx) {
     + `<button type="button" class="svc-ttl" ${ttlAttr}>${esc(title)}${rsOpenUrl ? icon('ext', 'sm') : ''}</button>`
     + `<span class="svc-sub"${subTip ? ` data-tip="${subTip}"` : ''}>${subHtml}</span></span></div>`;
 
-  const c1 = svcStateCell(s, ctx, busyWord);
+  const c1 = svcStateCell(s, ctx, busyWord) + watchdogLineHtml(s, ctx.wd);
   const c2 = enabled ? `<div class="ticks mini" data-tip="${esc(TICK_TIP)}">${ticksHtml(tickCells(p => p.s[s.name] || ''))}</div>` : dash;
   const c3 = proc && typeof s.cpu_pct === 'number'
     ? `<span class="metric">${sparkSvg(hist.map(p => ({ t: p.t, v: p.c[s.name] })), { floor: 10 })}<span class="metric-val">${fmtPct(s.cpu_pct)}</span></span>` : dash;
@@ -1416,6 +1506,7 @@ function patchRows(tbody, rows) {
   });
 }
 function renderServices(st, ctx) {
+  renderWatchdogToggle(watchdogToggleView(agentInfo, st, ctx.cs, !!getActiveToken()));
   const idx = s => { const i = SVC_ORDER.indexOf(s.name); return i < 0 ? 99 : i; };
   const svcs = (st.services || []).slice().sort((a, b) => idx(a) - idx(b));
   const tbody = byId('services-tbody');
@@ -1454,6 +1545,12 @@ function openSvcMenu(name, anchor) {
     if (hasProc(s)) items.push(`<button type="button" class="pop-item danger" role="menuitem"${stopOff} data-pop-act="stop" data-svc="${n}">${icon('square')}停止…</button>`);
   }
   const downOff = (cs === 'error' || cs === 'token') ? ` aria-disabled="true" data-tip="${esc(busyTip)}"` : '';
+  // 守护把它暂停了（规范 045）：恢复不是任务，有任务在跑也能点；没有令牌只能看
+  const wdSvc = st.watchdog && st.watchdog.enabled && hasWatchdogCap() ? (st.watchdog.services || []).find(x => x.service === name) : null;
+  if (wdSvc && wdSvc.paused) {
+    const wdOff = downOff || (getActiveToken() ? '' : ` aria-disabled="true" data-tip="${esc('没有填访问令牌，现在只能看；要恢复先填令牌')}"`);
+    items.push(`<button type="button" class="pop-item" role="menuitem"${wdOff} data-pop-act="wd-resume" data-svc="${n}">${icon('play')}恢复自动重启</button>`);
+  }
   // 看着默认站点以外的站点：置灰，提示说明升级只对默认站点
   const upWhy = upgradeOffWhy();
   const upOff = upWhy ? ` aria-disabled="true" data-tip="${esc(upWhy)}"` : downOff;
@@ -1499,7 +1596,7 @@ function siteGone(e) {
 }
 // 为什么打不开。site_not_found 的那句话是代理自己说的（没有这个站点，或者它的文件夹不在了、该怎么办），照用
 function siteGoneWhy(e) {
-  return e.code === 'site_not_found' && e.message ? String(e.message) : '这台服务器上的代理版本较旧，只有默认站点';
+  return e.code === 'site_not_found' && e.message ? String(e.message) : '这台服务器上的面板服务版本较旧，只有默认站点';
 }
 
 async function fetchNotices(base, ep, silentSeed) {

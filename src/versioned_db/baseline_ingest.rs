@@ -407,13 +407,8 @@ pub(crate) async fn stream_frozen_into_on(
                 },
             )
         })
-        .await
     };
-    let stats = match parser {
-        Ok(Ok(stats)) => stats,
-        Ok(Err(error)) => return Err(error.context("基线收集失败")),
-        Err(join_error) => anyhow::bail!("基线收集失败: baseline task panicked: {join_error}"),
-    };
+    let stats = parsed_or_lane_gone(parser, sender).await?;
 
     // 闭包缺失（库不在 MDB / 元素不在）只出声；解析器本身出错按基线失败处理（缺依赖的基线
     // 不算落地，与稳态窗口同纪律）。
@@ -451,6 +446,37 @@ pub(crate) async fn stream_frozen_into_on(
         stats,
         dependency,
     })
+}
+
+/// 解析线程还没收尾时，隔多久看一眼写入 lane 还在不在（[`parsed_or_lane_gone`]）。
+const LANE_GONE_POLL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// 等解析线程收尾、交出它的结果；写入 lane 先没了（写者丢了接收端：库连接断了提前收工，或写者自己没了）
+/// 就不等。解析线程要到下一次 `send` 才知道，之后还要放掉整块解析结果，同机满负载时这一截能拖过整库
+/// 初始化外壳的宽限，外壳只好丢下内层，lane 的账（哪一笔没写完、几笔排着没发）就带不出来（ADR-104）。
+/// 不等它，调用方随即排空、裁决，带着写者的账走不清库的出口。线程留在阻塞池里自己收尾；它不碰库，
+/// 不挡清库。
+async fn parsed_or_lane_gone<T>(
+    mut parser: tokio::task::JoinHandle<anyhow::Result<T>>,
+    sender: &flume::Sender<WriteJob>,
+) -> anyhow::Result<T> {
+    let mut poll = tokio::time::interval(LANE_GONE_POLL);
+    let joined = loop {
+        tokio::select! {
+            biased;
+            joined = &mut parser => break joined,
+            _ = poll.tick() => {
+                if sender.is_disconnected() {
+                    anyhow::bail!("基线收集停下：写入 lane 已停收，没等解析线程收尾");
+                }
+            }
+        }
+    };
+    match joined {
+        Ok(Ok(stats)) => Ok(stats),
+        Ok(Err(error)) => Err(error.context("基线收集失败")),
+        Err(join_error) => anyhow::bail!("基线收集失败: baseline task panicked: {join_error}"),
+    }
 }
 
 /// 一块基线元素 → 若干笔事务 → lane。队列满 / 写者退出以 `Err` 冒出 sink，让 `stream_baseline`
@@ -971,6 +997,50 @@ mod tests {
                 "stream_frozen_into 不许 `{forbidden}`：写者与清库归拥有两条 lane 的编排层"
             );
         }
+    }
+
+    /// ADR-104：写入 lane 没了（写者丢了接收端）就不等解析线程收尾——它要到下一次 `send` 才知道，再放掉
+    /// 整块解析结果，同机满负载时能拖过整库初始化外壳的宽限。lane 还在时照常交出解析的结果与错误。
+    #[tokio::test]
+    async fn the_stream_stops_waiting_for_the_parser_once_the_lane_is_gone() {
+        use std::time::Duration;
+        let (sender, receiver) = flume::bounded::<WriteJob>(1);
+        let (release, parked) = std::sync::mpsc::channel::<()>();
+        let parser = tokio::task::spawn_blocking(move || {
+            let _ = parked.recv();
+            Ok::<_, anyhow::Error>(7_u32)
+        });
+        drop(receiver);
+        let waited = tokio::time::timeout(
+            Duration::from_secs(5),
+            parsed_or_lane_gone(parser, &sender),
+        )
+        .await;
+        let _ = release.send(());
+        let error = waited.expect("lane 没了就不等解析线程").unwrap_err();
+        assert!(format!("{error:#}").contains("写入 lane 已停收"), "{error:#}");
+
+        let (sender, _receiver) = flume::bounded::<WriteJob>(1);
+        let parser = tokio::task::spawn_blocking(|| Ok::<_, anyhow::Error>(7_u32));
+        assert_eq!(parsed_or_lane_gone(parser, &sender).await.unwrap(), 7);
+        let parser =
+            tokio::task::spawn_blocking(|| -> anyhow::Result<u32> { anyhow::bail!("坏块") });
+        assert_eq!(
+            format!("{:#}", parsed_or_lane_gone(parser, &sender).await.unwrap_err()),
+            "基线收集失败: 坏块"
+        );
+
+        let body = include_str!("baseline_ingest.rs")
+            .split_once("pub(crate) async fn stream_frozen_into_on(")
+            .expect("stream_frozen_into_on")
+            .1
+            .split_once("async fn parsed_or_lane_gone<")
+            .expect("the parser wait follows")
+            .0;
+        assert!(
+            body.contains("parsed_or_lane_gone(parser, sender).await?"),
+            "解析线程经 parsed_or_lane_gone 等，不直接 await"
+        );
     }
 
     /// I4（单 lane 版）：清库只发生在写者排空之后，且排在成功回执之前。

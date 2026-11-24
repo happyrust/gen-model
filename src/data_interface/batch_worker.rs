@@ -2920,77 +2920,9 @@ impl RoomRecomputeVerdict {
     }
 }
 
-/// 覆盖面判定的纯函数：`expected` 是 `DbSet@T` 上的全部生成根（`None` = 枚举不出来，按不全处理），
-/// `covered` 是这一轮算过的根（投影里有回执的 + 点名回读库的）。返回没覆盖到的根（按 `expected` 序）；
-/// `None` 表示覆盖面未知。空 `Some` = 整库。
-fn room_recompute_uncovered(
-    expected: Option<&[e3d_io::refno::RefNo]>,
-    covered: &[e3d_io::refno::RefNo],
-) -> Option<Vec<e3d_io::refno::RefNo>> {
-    let covered: std::collections::HashSet<e3d_io::refno::RefNo> =
-        covered.iter().copied().collect();
-    expected.map(|expected| {
-        expected
-            .iter()
-            .copied()
-            .filter(|root| !covered.contains(root))
-            .collect()
-    })
-}
-
-/// 折不出根的元素按「在 `DbSet@T` 上还在不在」分两半（审核 M2，2026-09-19）：`gone` 是 `window_root_plan::missing_at_target`
-/// 答的「已不存在」的那几个。返回 `(stuck, ignored)`——还在 T 上却折不出根的（反查不可信，调用方退整库）、已不存在的
-/// （没有边要维护，忽略）。两半都保持 `candidates` 的顺序、去重。
-fn split_unresolved_by_existence(
-    candidates: &[aios_core::RefnoEnum],
-    gone: &[e3d_io::refno::RefNo],
-) -> (Vec<aios_core::RefnoEnum>, Vec<aios_core::RefnoEnum>) {
-    let gone: std::collections::HashSet<aios_core::RefnoEnum> = gone
-        .iter()
-        .map(|refno| crate::data_interface::generation_root::refno_from_e3d(*refno))
-        .collect();
-    let mut seen = std::collections::HashSet::new();
-    let mut stuck = Vec::new();
-    let mut ignored = Vec::new();
-    for refno in candidates {
-        if !seen.insert(*refno) {
-            continue;
-        }
-        if gone.contains(refno) {
-            ignored.push(*refno);
-        } else {
-            stuck.push(*refno);
-        }
-    }
-    (stuck, ignored)
-}
-
-/// 还在 `DbSet@T` 上却折不出根的元素再分一层（M2-S，2026-09-19）：`ancestors` 是反查 / 停放时随元素带来的祖先链
-/// （自身之外，近 → 远；`room_reverse::AffectedRoots::unresolved_ancestors` / `fold_parked` 的第二个返回值），`gone_ancestors`
-/// 是这些链上已不在 T 上的那几级。链非空且每一级都还在 = 这条链是现行的，它的根本就不在根清单里（`model_type_scope`
-/// 之外 / 历史遗留几何）——整库也不算它，忽略；链空（没取到）/ 有一级已不在 T 上（改过属主，链陈旧）= 说不了它现在归
-/// 哪个根，仍卡住、调用方退整库。两半都保持 `stuck` 的顺序。返回 `(still_stuck, out_of_scope)`。
-fn split_stuck_by_ancestry(
-    stuck: &[aios_core::RefnoEnum],
-    ancestors: &std::collections::BTreeMap<aios_core::RefnoEnum, Vec<aios_core::RefnoEnum>>,
-    gone_ancestors: &[e3d_io::refno::RefNo],
-) -> (Vec<aios_core::RefnoEnum>, Vec<aios_core::RefnoEnum>) {
-    let gone: std::collections::HashSet<aios_core::RefnoEnum> = gone_ancestors
-        .iter()
-        .map(|refno| crate::data_interface::generation_root::refno_from_e3d(*refno))
-        .collect();
-    let mut still_stuck = Vec::new();
-    let mut out_of_scope = Vec::new();
-    for refno in stuck {
-        match ancestors.get(refno) {
-            Some(chain) if !chain.is_empty() && chain.iter().all(|level| !gone.contains(level)) => {
-                out_of_scope.push(*refno)
-            }
-            _ => still_stuck.push(*refno),
-        }
-    }
-    (still_stuck, out_of_scope)
-}
+use crate::data_interface::room_recompute::{
+    room_recompute_uncovered, split_stuck_by_ancestry, split_unresolved_by_existence,
+};
 
 /// 本库全部生成根（e3d-io `RefNo`）：覆盖面自证的对照物，也是回读库上几何的靶子
 /// （不在投影里的根从这里点名）。`window_root_plan::library_target_roots` 的文件侧
@@ -3299,339 +3231,46 @@ async fn run_targeted_room_recompute(
     result: &mut DataBatchTaskResult,
     target_sesno: i32,
 ) -> Option<RoomRecomputeVerdict> {
-    use crate::data_interface::room_reverse::{
-        AffectedRoots, ReverseLookup, affected_roots, fold_parked, park_foreign_hits,
-    };
-    use crate::fast_model::model_db_adapter::{
-        RootScope, align_room_acks_along_chain, recompute_dbnum_room_edges,
-        render_panel_delta_statements, render_recalc_panel_topology_statements,
+    use crate::data_interface::room_recompute::{
+        TargetedRecomputeOutcome, recompute_targeted_for_library,
     };
     let dbnum = job.dbnum;
-    // 一台计算器、一段欠账：准入链的终点必须就是这台的代号。
-    if expected_generation != Some(rooms.resident_generation()) {
-        result.warnings.push(format!(
-            "dbnum={dbnum} 定向房间重算的准入链终点 {} 不是本任务冻的计算器代号 {}（对齐与冻计算器之间常驻又换了代），定不了，退整库",
-            expected_generation
-                .map(|generation| generation.chars().take(12).collect::<String>())
-                .unwrap_or_else(|| "（无）".to_string()),
-            rooms.resident_generation().chars().take(12).collect::<String>()
-        ));
-        return None;
-    }
-    // 折根要靶着本库的根清单；枚举不出来这一路定不了。
-    let library_roots = match library_generation_roots(dbnum, target_sesno).await {
-        Ok(roots) => roots,
-        Err(error) => {
-            result.warnings.push(format!(
-                "dbnum={dbnum} 定向房间重算枚举不出 DbSet@{target_sesno} 的根清单，退整库: {error:#}"
-            ));
-            return None;
-        }
-    };
-    let target = env.persist;
-    let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
-    // 换代段：每一段各反查一次（各自的新盒 + 库上名下的成员），根并起来；别的库的命中按段留着，成功后按段停放。没有换代段
-    // （欠账全在停放链上）就没有这一路。
-    let mut affected = AffectedRoots::default();
-    let mut foreign_by_swap = Vec::with_capacity(swaps.len());
-    for swap in swaps {
-        let segment = match affected_roots(target.db(), store, dbnum, &swap.panels, &library_roots)
-            .await
-        {
-            Ok(ReverseLookup::Resolved(affected)) => affected,
-            Ok(ReverseLookup::TreeUnavailable(state)) => {
-                result.warnings.push(format!(
-                    "dbnum={dbnum} 定向房间重算的反查用不了空间树（{state}），退整库"
-                ));
-                return None;
-            }
-            Err(error) => {
-                result.status = ManualUpdateStatus::Partial;
-                result.warnings.push(format!(
-                        "dbnum={dbnum} 定向房间重算的反查读库失败（触发：{reason}），这一版 model_sesno 不盖: {error:#}"
-                    ));
-                return Some(RoomRecomputeVerdict::Failed);
-            }
-        };
-        affected.roots.extend(segment.roots.iter().copied());
-        affected.tree_hits += segment.tree_hits;
-        affected.tube_hits += segment.tube_hits;
-        affected.member_hits += segment.member_hits;
-        affected.cross_library += segment.cross_library;
-        affected.durable_tube_ms += segment.durable_tube_ms;
-        affected.durable_ancestor_lookups += segment.durable_ancestor_lookups;
-        affected.durable_ancestor_ms += segment.durable_ancestor_ms;
-        affected.durable_member_lookups += segment.durable_member_lookups;
-        affected.durable_member_ms += segment.durable_member_ms;
-        affected
-            .unresolved
-            .extend(segment.unresolved.iter().copied());
-        for (refno, anc) in &segment.unresolved_ancestors {
-            affected
-                .unresolved_ancestors
-                .entry(*refno)
-                .or_insert_with(|| anc.clone());
-        }
-        for (owner, elements) in &segment.foreign {
-            affected.foreign.entry(*owner).or_default().extend(
-                elements
-                    .iter()
-                    .map(|(element, anc)| (*element, anc.clone())),
-            );
-        }
-        foreign_by_swap.push(segment.foreign);
-    }
-    // 停放链（U3 b 档）：别的库停放给本库的元素连同祖先链，与本库此刻的根清单求交。
-    let (parked_roots, parked_unresolved) = fold_parked(parked, &library_roots);
-    // 折不出根的元素（反查命中的 + 停放链上的）分三类（审核 M2 / M2-S，2026-09-19）：在 `DbSet@T` 上已经没了的——本窗删掉的，
-    // 树 / 库上的残留还没刷掉——没有边要维护（对账删除那一半清），忽略；还在 T 上、祖先链每一级也都在却没有一级是根清单里的
-    // ——链是现行的、它的根本就不在生成范围（`model_type_scope` 之外 / 历史遗留几何），整库也不算它，忽略；还在 T 上而链空 /
-    // 链上有一级已不在（改过属主、链陈旧）——说不了它现在归哪个根，反查不可信——退整库。此前任一元素折不出根就整库，
-    // 本窗刚删的根的残留元素、范围之外的历史几何把每一次定向都拉回整库。
-    let unresolved: Vec<aios_core::RefnoEnum> = affected
-        .unresolved
-        .iter()
-        .chain(parked_unresolved.iter().map(|(refno, _)| refno))
-        .copied()
-        .collect();
-    let mut unresolved_ancestors = affected.unresolved_ancestors.clone();
-    for (refno, anc) in &parked_unresolved {
-        unresolved_ancestors
-            .entry(*refno)
-            .or_insert_with(|| anc.clone());
-    }
-    if !unresolved.is_empty() {
-        let gone = match crate::data_interface::window_root_plan::missing_at_target(
-            dbnum,
-            target_sesno.max(0) as u32,
-            unresolved
-                .iter()
-                .map(|refno| crate::data_interface::generation_root::refno_to_e3d(*refno))
-                .collect(),
-        )
-        .await
-        {
-            Ok(gone) => gone,
-            Err(error) => {
-                result.warnings.push(format!(
-                    "dbnum={dbnum} 定向房间重算有 {} 个元素折不出根、又查不出它们在 DbSet@{target_sesno} 上还在不在，退整库: {error:#}",
-                    unresolved.len()
-                ));
-                return None;
-            }
-        };
-        let (stuck, ignored) = split_unresolved_by_existence(&unresolved, &gone);
-        if !ignored.is_empty() {
-            println!(
-                "dbnum={dbnum} 定向房间重算：{} 个命中的元素在 DbSet@{target_sesno} 上已不存在（本窗删掉的，树 / 库上的残留），没有边要维护，忽略；例如 {}",
-                ignored.len(),
-                ignored
-                    .iter()
-                    .take(5)
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("、")
-            );
-        }
-        if !stuck.is_empty() {
-            // M2-S：还在 T 上的再问一层——它祖先链上的每一级还在不在。都在 = 链现行、根本就不在生成范围，忽略；
-            // 链空 / 有一级不在 = 链陈旧，说不了，退整库。
-            let mut seen = std::collections::BTreeSet::new();
-            let ancestor_refnos: Vec<e3d_io::refno::RefNo> = stuck
-                .iter()
-                .flat_map(|refno| unresolved_ancestors.get(refno).into_iter().flatten())
-                .filter(|level| seen.insert(**level))
-                .map(|level| crate::data_interface::generation_root::refno_to_e3d(*level))
-                .collect();
-            let gone_ancestors = match crate::data_interface::window_root_plan::missing_at_target(
-                dbnum,
-                target_sesno.max(0) as u32,
-                ancestor_refnos,
-            )
-            .await
-            {
-                Ok(gone) => gone,
-                Err(error) => {
-                    result.warnings.push(format!(
-                        "dbnum={dbnum} 定向房间重算有 {} 个元素还在 DbSet@{target_sesno} 上却折不出根、又查不出它们的祖先还在不在，退整库: {error:#}",
-                        stuck.len()
-                    ));
-                    return None;
-                }
-            };
-            let (still_stuck, out_of_scope) =
-                split_stuck_by_ancestry(&stuck, &unresolved_ancestors, &gone_ancestors);
-            if !out_of_scope.is_empty() {
-                println!(
-                    "dbnum={dbnum} 定向房间重算：{} 个命中的元素还在 DbSet@{target_sesno} 上、祖先链每一级也都在，却没有一级是本库的生成根（生成范围之外 / 历史遗留几何），整库也不算它，忽略；例如 {}",
-                    out_of_scope.len(),
-                    out_of_scope
-                        .iter()
-                        .take(5)
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join("、")
-                );
-            }
-            if !still_stuck.is_empty() {
-                result.warnings.push(format!(
-                    "dbnum={dbnum} 定向房间重算有 {} 个元素还在 DbSet@{target_sesno} 上却折不出本库的根、祖先链空或有一级已不在 T 上（反查命中 {} 个、停放链 {} 个；例如 {}），反查不完整，退整库",
-                    still_stuck.len(),
-                    affected.unresolved.len(),
-                    parked_unresolved.len(),
-                    still_stuck
-                        .iter()
-                        .take(5)
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join("、")
-                ));
-                return None;
-            }
-        }
-    }
-    let parked_elements: usize = parked.iter().map(|entry| entry.elements.len()).sum();
-    // 停放（U3 b 档）在**反查完成、分类过关**这一刻就做（F1，2026-09-19）——不再等结论定为 `Targeted`：每一段反查里别的库
-    // 的命中连同**那一段**换代（`from → to`）进那个库的槽，由它的下一个任务消费（按段停，那个库从它库上那一代起才接得上）。
-    // 反查本身已经完整，本库下面算没算齐、覆盖面对不对得上、退不退整库都不改变别的库欠什么；而等结论的话 `Failed`
-    // 不停放，B 库下一任务沿账本重走同一段时，不在册面板名下 B 成员的边已被本库那一笔面板级语句删掉——证据没了、
-    // 停放也没做，那些成员该落到别的房间就没人算。同 `from → to` 再停一次是并集（重试幂等）。停放链上的元素都是
-    // 本库的，没有要转停的。
-    for (swap, foreign) in swaps.iter().zip(&foreign_by_swap) {
-        for line in park_foreign_hits(dbnum, &swap.from_generation, &swap.to_generation, foreign) {
-            println!("dbnum={dbnum} 定向房间重算：{line}");
-        }
-    }
-    // 三路的根并起来（去重、按打包 refno 序）：各段反查命中的 + 停放链折出的 + 准入时点名的 ACK 代号不在链上的（F3）。
-    let mut roots: Vec<e3d_io::refno::RefNo> = affected
-        .roots
-        .iter()
-        .chain(parked_roots.iter())
-        .chain(stale_roots.iter())
-        .copied()
-        .collect();
-    roots.sort_by_key(|root| crate::fast_model::model_memory_store::packed_refno(*root));
-    roots.dedup();
-    // 面板级语句按链序拼：改号是逐段接力的（A→B 再 B→C），顺序反了第二句就找不到第一句改出来的号。末尾再补链上
-    // 每一块要反查的面板**自己的** `room_panel_relate`（F2：命中的是成员的根，面板自己的根多半不在集合里；按本任务
-    // 计算器的在册视图渲，多段点到同一块只渲一次）。整串进最后一笔事务（F1）。
-    let mut panel_statements = swaps
-        .iter()
-        .map(|swap| render_panel_delta_statements(&swap.panels))
-        .collect::<String>();
-    panel_statements.push_str(&render_recalc_panel_topology_statements(
-        rooms,
-        swaps
-            .iter()
-            .flat_map(|swap| swap.panels.recalc.iter().map(|entry| entry.panel)),
-    ));
-    match recompute_dbnum_room_edges(
-        target,
-        store,
+    match recompute_targeted_for_library(
+        env.persist,
         dbnum,
+        target_sesno.max(0) as u32,
+        reason,
+        swaps,
+        parked,
+        stale_roots,
+        expected_generation,
         rooms,
-        None,
-        RootScope::Targeted {
-            roots: &roots,
-            panel_statements: &panel_statements,
-        },
     )
     .await
     {
-        Ok(report) => {
-            println!(
-                "dbnum={dbnum} 定向房间重算完成（触发：{reason}；计算器 {}（本任务开工冻的）；换代段 {} 段 {}；反查 {}（{}）；停放链 {} 段 {} 个元素 → {} 根；ACK 代号不在链上点名 {} 根）：根 {}/{} 重算（投影里 {}、回读库 {}：读回几何 {} 条、{}ms）、面板级语句 {}、成员边 {}、事务 {}（最大 {} B）、ACK 对齐 {}、算不出 {}，耗时 {}ms",
-                rooms
-                    .resident_generation()
-                    .chars()
-                    .take(12)
-                    .collect::<String>(),
-                swaps.len(),
-                if !swaps.is_empty() {
-                    swaps
-                        .iter()
-                        .map(|swap| swap.summary())
-                        .collect::<Vec<_>>()
-                        .join("、")
-                } else if parked.is_empty() {
-                    "无（库上已与常驻同代，欠账只有点名的根——空段定向）".to_string()
-                } else {
-                    "无（欠账全在停放链上）".to_string()
-                },
-                affected.summary(),
-                affected.durable_timing(),
-                parked.len(),
-                parked_elements,
-                parked_roots.len(),
-                stale_roots.len(),
-                report.recomputed,
-                report.roots,
-                report.projected_roots,
-                report.durable_roots,
-                report.durable_records,
-                report.durable_read_ms,
-                report.panel_statements,
-                report.room_edges,
-                report.commits,
-                report.max_transaction_bytes,
-                report.acks_refreshed,
-                report.failed.len(),
-                report.elapsed_ms
-            );
-            if !report.failed.is_empty() {
-                return Some(settle_room_recompute_failures(
+        TargetedRecomputeOutcome::Succeeded { generation, .. } => {
+            Some(RoomRecomputeVerdict::Targeted(generation))
+        }
+        TargetedRecomputeOutcome::FallbackToWholeLibrary { warning } => {
+            result.warnings.push(warning);
+            None
+        }
+        TargetedRecomputeOutcome::Failed {
+            warnings,
+            failed_roots,
+        } => {
+            result.warnings.extend(warnings);
+            if !failed_roots.is_empty() {
+                Some(settle_room_recompute_failures(
                     dbnum,
                     "定向",
-                    &report.failed,
+                    &failed_roots,
                     result,
-                ));
+                ))
+            } else {
+                result.status = ManualUpdateStatus::Partial;
+                Some(RoomRecomputeVerdict::Failed)
             }
-            // 命中的每一根都要在回执里（点名的根按清单逐根走，对不上本不该出现）；出现了就不敢盖，退整库补齐。
-            // 盖的是重算那台计算器的代号（审核 P2-3）——就是本任务开工冻的那台、准入链的终点（入口处对过）。
-            // 别的库的命中在反查完成那一刻已经停放过（上面），这里只盖章。
-            let generation = rooms.resident_generation().to_string();
-            match room_recompute_uncovered(Some(&roots), &report.covered_roots) {
-                Some(uncovered) if uncovered.is_empty() => {
-                    // 盖章的那一刻，投影里 ACK 代号在链上任一代、没被命中的根一并对齐到链尾（F3）：它那一代到这一代之间
-                    // 面板动了什么各段都反查过，没命中就是边没变——与库上那一格是同一句话。此后本库「ACK ≠ 库上代号」只剩
-                    // 「盖章之后另一代写的」一种含义，下一个任务凭它点名、读侧凭它一票否决。
-                    let on_chain: std::collections::BTreeSet<String> = swaps
-                        .iter()
-                        .flat_map(|swap| [&swap.from_generation, &swap.to_generation])
-                        .chain(
-                            parked
-                                .iter()
-                                .flat_map(|entry| [&entry.from_generation, &entry.to_generation]),
-                        )
-                        .chain(std::iter::once(&generation))
-                        .cloned()
-                        .collect();
-                    let aligned = align_room_acks_along_chain(store, dbnum, &on_chain, &generation);
-                    if aligned > 0 {
-                        println!(
-                            "dbnum={dbnum} 定向房间重算：链上 {} 代、没命中的 {aligned} 根 ACK 房间代号一并对齐到 {}（边没变，与库上那一格同一句话）",
-                            on_chain.len(),
-                            generation.chars().take(12).collect::<String>()
-                        );
-                    }
-                    Some(RoomRecomputeVerdict::Targeted(generation))
-                }
-                _ => {
-                    result.warnings.push(format!(
-                        "dbnum={dbnum} 定向房间重算覆盖到 {} 根、命中 {} 根对不上，退整库补齐",
-                        report.covered_roots.len(),
-                        roots.len()
-                    ));
-                    None
-                }
-            }
-        }
-        Err(error) => {
-            result.status = ManualUpdateStatus::Partial;
-            result.warnings.push(format!(
-                "dbnum={dbnum} 定向房间重算写库 / 回读库失败（触发：{reason}；已提交的事务照样有效、下一次触发重来），这一版 model_sesno 不盖: {error:#}"
-            ));
-            Some(RoomRecomputeVerdict::Failed)
         }
     }
 }
@@ -7147,13 +6786,20 @@ mod tests {
             (Vec::new(), Vec::new())
         );
 
-        // 源码钉：定向路先问 `missing_at_target` 再判，只有 `stuck` 非空才 `return None` 退整库；问不出来（读文件失败）
+        // 源码钉：定向路先问 `missing_at_target` 再判，只有 `stuck` 非空才退整库；问不出来（读文件失败）
         // 也退整库——不把「不知道」当「不在」。
-        let targeted = include_str!("batch_worker.rs")
-            .split_once("async fn run_targeted_room_recompute(")
-            .expect("定向执行体")
+        let targeted = include_str!("room_recompute.rs")
+            .split_once("pub(crate) async fn recompute_targeted_for_library(")
+            .expect("共享定向执行体")
             .1
-            .split_once("\n}\n")
+            .split_once("\n}\r\n")
+            .or_else(|| {
+                include_str!("room_recompute.rs")
+                    .split_once("pub(crate) async fn recompute_targeted_for_library(")
+                    .expect("共享定向执行体")
+                    .1
+                    .split_once("\n}\n")
+            })
             .expect("end")
             .0;
         let ask = targeted
@@ -7215,11 +6861,18 @@ mod tests {
             (Vec::new(), Vec::new())
         );
 
-        let targeted = include_str!("batch_worker.rs")
-            .split_once("async fn run_targeted_room_recompute(")
-            .expect("定向执行体")
+        let targeted = include_str!("room_recompute.rs")
+            .split_once("pub(crate) async fn recompute_targeted_for_library(")
+            .expect("共享定向执行体")
             .1
-            .split_once("\n}\n")
+            .split_once("\n}\r\n")
+            .or_else(|| {
+                include_str!("room_recompute.rs")
+                    .split_once("pub(crate) async fn recompute_targeted_for_library(")
+                    .expect("共享定向执行体")
+                    .1
+                    .split_once("\n}\n")
+            })
             .expect("end")
             .0;
         let stuck_gate = targeted
@@ -7241,11 +6894,13 @@ mod tests {
             "拦 → 问祖先 → 分 → 只拦说不了的 → 重算，顺序不能乱: {targeted}"
         );
         assert!(
-            targeted[still_gate..recompute].contains("return None;"),
+            targeted[still_gate..recompute]
+                .contains("return TargetedRecomputeOutcome::FallbackToWholeLibrary {"),
             "说不了的才退整库"
         );
         assert!(
-            !targeted[stuck_gate..still_gate].contains("return None;")
+            !targeted[stuck_gate..still_gate]
+                .contains("return TargetedRecomputeOutcome::FallbackToWholeLibrary {")
                 || targeted[stuck_gate..still_gate].contains("又查不出它们的祖先还在不在"),
             "stuck 非空本身不再退整库——只有问不出来（读文件失败）才退: {targeted}"
         );

@@ -107,6 +107,10 @@ pub struct ServerEntry {
     /// 主机名或 IP；以后允许 `https://` 开头（第一版是 http）。
     pub address: String,
     pub port: u16,
+    /// 登录账号（默认 `admin`）。
+    pub username: String,
+    /// 登录密码（按当前用户 DPAPI 加密保存）。
+    pub password: StoredToken,
     pub token: StoredToken,
     pub note: String,
     /// 排序（从 1 起）。读的时候按它排；写的时候按列表顺序重新编号。
@@ -123,6 +127,8 @@ impl Default for ServerEntry {
             name: String::new(),
             address: String::new(),
             port: 0,
+            username: "admin".to_string(),
+            password: StoredToken::None,
             token: StoredToken::None,
             note: String::new(),
             order: 0,
@@ -354,6 +360,14 @@ fn render_servers(list: &ServerList) -> Result<String, String> {
         out += &format!("name = {}\n", quote(&s.name));
         out += &format!("address = {}\n", quote(&s.address));
         out += &format!("port = {}\n", s.port);
+        if !s.username.trim().is_empty() && s.username.trim() != "admin" {
+            out += &format!("username = {}\n", quote(s.username.trim()));
+        }
+        match &s.password {
+            StoredToken::None => {}
+            StoredToken::Present(secret) => out += &format!("password = {}\n", quote(&protect_secret(secret, ENTROPY_PASSWORD)?)),
+            StoredToken::Unreadable(raw) => out += &format!("password = {}\n", quote(raw)),
+        }
         match &s.token {
             StoredToken::None => {}
             StoredToken::Present(secret) => out += &format!("token = {}\n", quote(&protect_token(secret)?)),
@@ -444,6 +458,23 @@ fn server_from(sec: &Section, out: &mut Loaded<ServerList>) -> Option<ServerEntr
         }
         None => port_in_address.unwrap_or(DEFAULT_PORT),
     };
+    let username = text_of("username", out).map(|u| u.trim().to_string()).filter(|u| !u.is_empty()).unwrap_or_else(|| "admin".to_string());
+    let password = match text_of("password", out) {
+        None => StoredToken::None,
+        Some(t) if t.is_empty() => StoredToken::None,
+        Some(t) if t.starts_with(TOKEN_PREFIX) => match unprotect_secret(&t, ENTROPY_PASSWORD) {
+            Ok(secret) => StoredToken::Present(secret),
+            Err(e) => {
+                out.notes.push(format!("「{name}」的密码在这台电脑上解不开（{e}）"));
+                StoredToken::Unreadable(t)
+            }
+        },
+        Some(t) => {
+            out.notes.push(format!("「{name}」的密码是明文写的，下次保存时会加密"));
+            out.rewrite = true;
+            StoredToken::Present(Secret::new(t))
+        }
+    };
     let token = match text_of("token", out) {
         None => StoredToken::None,
         Some(t) if t.is_empty() => StoredToken::None,
@@ -496,7 +527,7 @@ fn server_from(sec: &Section, out: &mut Loaded<ServerList>) -> Option<ServerEntr
         }
         None => u32::MAX,
     };
-    Some(ServerEntry { name, address, port, token, note, order, upgrade_key, auto_upgrade })
+    Some(ServerEntry { name, address, port, username, password, token, note, order, upgrade_key, auto_upgrade })
 }
 
 /// 「主机:端口」拆成主机和端口；IPv6（多个冒号）和带方括号的照规矩来；`http://` 去掉（第一版就是 http）。
@@ -839,6 +870,7 @@ const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
 const ENTROPY: &[u8] = b"AiosDeployDash servers.toml token v1";
 /// 升级密钥单独一份 entropy：和令牌的密文不能互换（设计 7.3）。
 pub const ENTROPY_UPGRADE_KEY: &[u8] = b"AiosDeployDash servers.toml upgrade-key v1";
+pub const ENTROPY_PASSWORD: &[u8] = b"AiosDeployDash servers.toml password v1";
 
 // windows-sys 没开 Win32_Security_Cryptography 特性（开了会让 tokio 等一串基础包连带重编），
 // 照 winsys.rs 处理 DWM 的办法手写这两条。
