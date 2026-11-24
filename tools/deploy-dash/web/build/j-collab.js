@@ -1156,19 +1156,26 @@ function collabBrokerCardHtml() {
   }
   let radios = choices.map(c => {
     const s = c.server;
-    const on = collabDraft && collabDraft.brokerOrigin === s.origin ? ' checked' : '';
-    const label = (s.name || collabHost(s.origin) || '当前面板') + (c.reason ? ' · ' + c.reason : '');
-    return '<label class="check"><input type="radio" name="collab-broker" data-collab-field="broker" value="' + esc(s.origin) + '"' + on + (c.selectable ? '' : ' disabled') + '>' + esc(label) + '</label>';
+    const on = collabDraft && collabDraft.brokerOrigin === s.origin;
+    const name = s.name || collabHost(s.origin) || '当前面板';
+    const b = s.broker || {};
+    const pill = b.running
+      ? collabPill('ok', '在跑 :' + (b.port || 1883))
+      : (c.selectable ? collabPill('off', '已装 · 未启动') : collabPill('dis', c.reason || '不可用'));
+    if (on) {
+      return '<label class="ct-radio-row ct-radio-row-on"><input type="radio" name="collab-broker" data-collab-field="broker" value="' + esc(s.origin) + '" checked' + (c.selectable ? '' : ' disabled') + '><span class="ct-radio-name">' + esc(name) + '</span>' + pill + '</label>';
+    }
+    return '<label class="ct-radio-row"><input type="radio" name="collab-broker" data-collab-field="broker" value="' + esc(s.origin) + '"' + (c.selectable ? '' : ' disabled') + '><span class="ct-radio-name">' + esc(name) + '</span>' + pill + '</label>';
   }).join('');
   if (!radios) radios = '<p class="card-note">没有服务器报 broker.v1。面板服务版本较旧，或还没读到。</p>';
   const port = (collabDraft && collabDraft.brokerPort) || 1883;
   const fw = collabFirewallText();
   const msg = conflict.conflict ? '组标识和工程「' + conflict.project_code + '」的组撞了' : '';
-  return '<div class="collab-stack">' + radios
-    + '<div class="form-grid"><label>组标识<input data-collab-field="group-id" value="' + esc(gid) + '"' + (collabDraft && collabDraft.mode === 'add' ? ' readonly' : '') + '></label>'
-    + '<label>端口<input type="number" min="1" max="65535" data-collab-field="port" value="' + esc(port) + '"></label></div>'
+  return '<div class="collab-stack"><div class="ct-radio-list">' + radios + '</div>'
+    + '<div class="ct-field-grid2"><label class="ct-field"><span>组标识 (group_id)</span><input type="text" data-collab-field="group-id" value="' + esc(gid) + '"' + (collabDraft && collabDraft.mode === 'add' ? ' readonly' : '') + '></label>'
+    + '<label class="ct-field"><span>监听端口</span><input type="number" min="1" max="65535" data-collab-field="port" value="' + esc(port) + '"></label></div>'
     + '<p class="field-msg' + (msg ? ' err' : '') + '" data-collab-broker-msg>' + esc(msg) + '</p>'
-    + (fw ? '<label class="collab-fw">防火墙命令（复制给管理员，面板不代执行）<textarea readonly rows="2">' + esc(fw) + '</textarea></label>' + collabBtn('copy-fw', '复制命令', 'btn-sm', false, '') : '')
+    + (fw ? '<div class="collab-fw"><div class="ct-fw-head"><span>防火墙命令（在 Broker 服务器放行端口）</span>' + collabBtn('copy-fw', '复制命令', 'btn-sm', false, '') + '</div><textarea readonly rows="2">' + esc(fw) + '</textarea></div>' : '')
     + '</div>';
 }
 function collabMembersHtml() {
@@ -1179,19 +1186,33 @@ function collabMembersHtml() {
     const block = m.locked ? '' : collabMemberBlock(m, gid);
     const off = !!block || !!m.locked;
     const why = block || (m.locked ? '已在这组里' : '支持异地协同');
-    return '<tr><td><input type="checkbox" data-collab-field="pick" data-member="' + esc(collabMemberKey(m)) + '"' + (m.picked ? ' checked' : '') + (off ? ' disabled' : '') + ' aria-label="选择 ' + esc(m.site || m.serverName) + '"></td>'
-      + '<td>' + esc(m.serverName) + '</td><td class="cell-mono">' + esc(m.site || '默认站点') + '</td><td>' + collabBackendPill(m.backend) + '</td>'
+    return '<tr><td class="col-check"><input type="checkbox" data-collab-field="pick" data-member="' + esc(collabMemberKey(m)) + '"' + (m.picked ? ' checked' : '') + (off ? ' disabled' : '') + ' aria-label="选择 ' + esc(m.site || m.serverName) + '"></td>'
+      + '<td><b>' + esc(m.serverName) + '</b></td><td class="cell-mono">' + esc(m.site || '默认站点') + '</td><td>' + collabBackendPill(m.backend) + '</td>'
       + '<td>' + (why ? '<span class="card-note">' + esc(why) + '</span>' : '') + '</td></tr>';
   }).join('');
   const bName = collabServerNameOf(collabDraft && collabDraft.brokerOrigin) || '未选';
-  return collabStepsHtml()
-    + '<div class="ct-main"><div class="collab-stack"><section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">选成员</h3><span class="card-note">已勾 ' + pickedCount + ' 个</span></div>'
-    + '<div class="table-scroll"><table class="data-table"><thead><tr><th></th><th>服务器</th><th>站点</th><th>后端</th><th>说明</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
-    + '<p class="card-note ct-foot-note">已勾选成员的后端版本一致 · broker 主机：' + esc(bName) + ' · 下一步分库号与地址</p></section></div>'
-    + '<div class="ct-side"><section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">broker 主机与组标识</h3></div><div class="ct-pad">' + collabBrokerCardHtml() + '</div></section></div></div>';
+  return '<div class="ct-page">' + collabStepsHtml()
+    + '<div class="ct-main"><div class="collab-stack"><section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">选成员</h3><span data-collab-picked-badge>' + collabPill(pickedCount >= 2 ? 'ok' : 'warn', '已勾 ' + pickedCount + ' 个成员') + '</span></div>'
+    + '<div class="table-scroll"><table class="data-table"><thead><tr><th class="col-check"></th><th>服务器</th><th>站点</th><th>后端状态</th><th>协同能力说明</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
+    + '<p class="card-note ct-foot-note" data-collab-picked-foot>✓ 已勾选成员的后端版本一致 · Broker 主机：<b>' + esc(bName) + '</b> · 下一步配置各站分库号与地址</p></section></div>'
+    + '<div class="ct-side"><section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">broker 主机与组标识</h3></div><div class="ct-pad">' + collabBrokerCardHtml() + '</div></section></div></div></div>';
+}
+function collabPatchMembersMeta() {
+  const root = byId('collab-body');
+  if (!root || !collabDraft) return;
+  const pickedCount = (collabDraft.members || []).filter(m => m.picked).length;
+  const badgeEl = root.querySelector('[data-collab-picked-badge]');
+  if (badgeEl) collabSetHtml(badgeEl, collabPill(pickedCount >= 2 ? 'ok' : 'warn', '已勾 ' + pickedCount + ' 个成员'));
+  const bName = collabServerNameOf(collabDraft.brokerOrigin) || '未选';
+  const footEl = root.querySelector('[data-collab-picked-foot]');
+  if (footEl) collabSetHtml(footEl, '✓ 已勾选成员的后端版本一致 · Broker 主机：<b>' + esc(bName) + '</b> · 下一步配置各站分库号与地址');
+  root.querySelectorAll('[data-collab-field="broker"]').forEach(r => {
+    const lbl = r.closest ? r.closest('.ct-radio-row') : null;
+    if (lbl) lbl.classList.toggle('ct-radio-row-on', !!r.checked);
+  });
 }
 function collabBrokerHtml() {
-  return collabStepsHtml() + collabBrokerCardHtml();
+  return '<div class="ct-page">' + collabStepsHtml() + collabBrokerCardHtml() + '</div>';
 }
 function collabFirewallText() {
   const origin = collabDraft && collabDraft.brokerOrigin;
@@ -1206,10 +1227,14 @@ function collabDbsHtml(m) {
   if (m.dbnumsErr) return '<span class="field-msg err">' + esc(m.dbnumsErr) + '</span> ' + collabBtn('reload-dbs', '再读一次', 'btn-sm', false, '');
   if (!m.dbnums.length) return '<span class="card-note">这个站点没有设计库，可以只收不发。</span>';
   const have = new Set(collabDbList(m.location_dbs));
-  return '<div class="collab-dbs">' + m.dbnums.map(d => {
+  return '<div class="ct-dbs-head">自有设计库（只勾选由本站写入的库；不勾表示只接收对端库）：</div><div class="collab-dbs">' + m.dbnums.map(d => {
     const n = Number(d.dbnum);
     const label = String(n) + (d.name ? ' ' + d.name : '');
-    return '<label class="check"><input type="checkbox" data-collab-db="' + esc(n) + '" data-member="' + esc(collabMemberKey(m)) + '" value="' + esc(n) + '"' + (have.has(n) ? ' checked' : '') + '>' + esc(label) + '</label>';
+    const checked = have.has(n);
+    if (checked) {
+      return '<label class="ct-db-pill ct-db-pill-on"><input type="checkbox" data-collab-db="' + esc(n) + '" data-member="' + esc(collabMemberKey(m)) + '" value="' + esc(n) + '" checked><span>' + esc(label) + '</span></label>';
+    }
+    return '<label class="ct-db-pill"><input type="checkbox" data-collab-db="' + esc(n) + '" data-member="' + esc(collabMemberKey(m)) + '" value="' + esc(n) + '"><span>' + esc(label) + '</span></label>';
   }).join('') + '</div>';
 }
 // 按 S17 展示全部 6 类前置校验项，通过标绿、未过标红并写出原因
@@ -1258,24 +1283,25 @@ function collabAssignHtml() {
     const key = collabMemberKey(m);
     const onBroker = bOrigin && collabCodeKey(m.origin) === bOrigin;
     const issue = collabMemberIssueText(idx, check);
-    return '<section class="collab-card"><h3>' + esc(m.serverName) + ' / ' + esc(m.site || '默认站点')
-      + (onBroker ? ' <span class="tag-pill">broker 在这台</span>' : '')
-      + ' <span data-collab-member-badge="' + esc(key) + '">' + (issue ? collabPill('bad', '需修正') : '') + '</span></h3>'
-      + '<div class="form-grid"><label>location<input data-collab-field="location" data-member="' + esc(key) + '" value="' + esc(m.location || '') + '"></label>'
-      + '<label>连接中继的主机<input data-collab-field="broker-host" data-member="' + esc(key) + '" value="' + esc(m.broker_host || '') + '"></label>'
-      + '<label>对外地址<input data-collab-field="advertise" data-member="' + esc(key) + '" value="' + esc(m.advertise_base || '') + '"></label></div>'
+    return '<section class="ct-card"><div class="ct-card-head"><div class="ct-top-left"><h3 class="ct-card-title">' + esc(m.serverName) + ' · ' + esc(m.site || '默认站点') + '</h3>'
+      + (onBroker ? '<span class="tag-pill">broker 在这台</span>' : '')
+      + '</div><span data-collab-member-badge="' + esc(key) + '">' + (issue ? collabPill('bad', '需修正') : collabPill('ok', '配置就绪')) + '</span></div>'
+      + '<div class="ct-pad"><div class="ct-field-grid3">'
+      + '<label class="ct-field"><span>站点标识 (location)</span><input type="text" data-collab-field="location" data-member="' + esc(key) + '" value="' + esc(m.location || '') + '"></label>'
+      + '<label class="ct-field"><span>连接中继的主机</span><input type="text" data-collab-field="broker-host" data-member="' + esc(key) + '" value="' + esc(m.broker_host || '') + '"></label>'
+      + '<label class="ct-field"><span>对外下载地址</span><input type="text" data-collab-field="advertise" data-member="' + esc(key) + '" value="' + esc(m.advertise_base || '') + '"></label></div>'
       + '<div data-collab-dbs="' + esc(key) + '">' + collabDbsHtml(m) + '</div>'
-      + '<p class="field-msg' + (issue ? ' err' : '') + '" data-collab-member-err="' + esc(key) + '">' + esc(issue) + '</p></section>';
+      + '<p class="field-msg' + (issue ? ' err' : '') + '" data-collab-member-err="' + esc(key) + '">' + esc(issue) + '</p></div></section>';
   }).join('');
-  return collabStepsHtml()
+  return '<div class="ct-page">' + collabStepsHtml()
     + '<div class="ct-main"><div class="collab-stack">' + cards + '</div>'
     + '<div class="ct-side"><section class="ct-card" data-collab-assign-check>' + collabAssignCheckBoxHtml() + '</section>'
     + '<section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">将组成的网</h3></div>'
     + '<div class="ct-topo"><div data-collab-assign-topo class="ct-host"></div></div>'
-    + '<p class="card-note ct-foot-note">改库号或地址后实时更新拓扑预览。</p></section></div></div>';
+    + '<p class="card-note ct-foot-note">改库号或地址后实时更新拓扑预览。</p></section></div></div></div>';
 }
 function collabCheckHtml() {
-  return collabStepsHtml() + '<section class="ct-card">' + collabAssignCheckBoxHtml() + '</section>';
+  return '<div class="ct-page">' + collabStepsHtml() + '<section class="ct-card">' + collabAssignCheckBoxHtml() + '</section></div>';
 }
 function collabPrecheckHtml() {
   const rows = (collabPrecheckRows && collabPrecheckRows.rows) || [];
@@ -1286,24 +1312,24 @@ function collabPrecheckHtml() {
     + '<div class="ct-define-row"><span>broker 口令（48 位 · 账号 ' + esc(collabUsername(gid)) + '）</span><span class="cell-mono">••••••••••••</span></div>'
     + '<p class="card-note ct-foot-note">口令和共享密钥经这台面板下发，和访问令牌一样是明文，只留在这次打开的页面里。页面上不显示这两段值。</p></section>';
   if (!rows.length) {
-    return collabStepsHtml() + '<div class="collab-stack">' + keyCard + '<p class="empty-cell">正在预检…</p></div>';
+    return '<div class="ct-page">' + collabStepsHtml() + '<div class="collab-stack">' + keyCard + '<p class="empty-cell">正在预检…</p></div></div>';
   }
   const passCount = rows.filter(r => r.ok).length;
   const body = rows.map(r => {
     const who = r.kind === 'broker' ? '中继' : collabMemberLabel(r.member);
-    return '<tr><td>' + esc(who) + '</td><td>' + collabPill(r.ok ? 'ok' : 'bad', r.ok ? '通过' : '没过') + '</td><td>' + esc(r.message || '') + '</td></tr>';
+    return '<tr><td><b>' + esc(who) + '</b></td><td>' + collabPill(r.ok ? 'ok' : 'bad', r.ok ? '通过' : '没过') + '</td><td>' + esc(r.message || '') + '</td></tr>';
   }).join('');
   const fw = collabFirewallText();
   const sideCard = '<div class="ct-side"><section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">下发步骤</h3></div>'
-    + '<ol class="ct-op-steps"><li>在 broker 创建或更新账号 ' + esc(collabUsername(gid)) + ' 并启动</li>'
+    + '<div class="ct-pad"><ol class="ct-op-steps"><li>在 broker 创建或更新账号 ' + esc(collabUsername(gid)) + ' 并启动</li>'
     + '<li>并发向各成员写配置、写组定义、测 broker、激活</li>'
-    + '<li>轮询等待全组连通与对端收敛（最多 120 秒）</li></ol></section>'
-    + (fw ? '<section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">需放行的端口</h3></div><div class="ct-pad"><label class="collab-fw"><textarea readonly rows="2">' + esc(fw) + '</textarea></label>' + collabBtn('copy-fw', '复制命令', 'btn-sm', false, '') + '</div></section>' : '')
+    + '<li>轮询等待全组连通与对端收敛（最多 120 秒）</li></ol></div></section>'
+    + (fw ? '<section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">需放行的端口</h3>' + collabBtn('copy-fw', '复制命令', 'btn-sm', false, '') + '</div><div class="ct-pad"><div class="collab-fw"><textarea readonly rows="2">' + esc(fw) + '</textarea></div></div></section>' : '')
     + '</div>';
-  return collabStepsHtml() + '<div class="ct-main"><div class="collab-stack">' + keyCard
-    + '<section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">逐台预检</h3><span class="card-note">' + passCount + '/' + rows.length + ' 通过</span></div>'
+  return '<div class="ct-page">' + collabStepsHtml() + '<div class="ct-main"><div class="collab-stack">' + keyCard
+    + '<section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">逐台预检</h3>' + collabPill(passCount === rows.length ? 'ok' : 'bad', passCount + ' / ' + rows.length + ' 通过') + '</div>'
     + '<div class="table-scroll"><table class="data-table"><thead><tr><th>对象</th><th>结果</th><th>说明</th></tr></thead><tbody>' + body + '</tbody></table></div></section></div>'
-    + sideCard + '</div>';
+    + sideCard + '</div></div>';
 }
 function collabMemberLabel(key) {
   const m = (collabDraft && collabDraftMember(key)) || (collabResult && null);
@@ -1359,11 +1385,11 @@ function collabProgressHtml() {
     const peerN = r && r.peers && r.peers.total != null ? r.peers.total : 0;
     return '<div class="ct-define-row"><span>' + esc((r && r.location) || '') + '</span><span>' + (up ? ('已连上 · 对端 ' + peerN) : '未连上') + '</span></div>';
   }).join('') || '<p class="card-note ct-foot-note">正在等待收敛快照…</p>';
-  return stepBar + extra
+  return '<div class="ct-page">' + stepBar + extra
     + '<div class="ct-main"><section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">逐个进度</h3></div>'
     + '<div class="table-scroll"><table class="data-table"><thead><tr><th>成员</th><th>结果</th><th>步骤</th><th>说明</th><th></th></tr></thead><tbody>' + lines.join('') + '</tbody></table></div></section>'
     + '<div class="ct-side"><section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">收敛与证据</h3></div>' + eviRows
-    + '<p class="card-note ct-foot-note">刷新页面会丢失本页内存里的临时密钥，之后重试需走全组轮换。</p></section></div></div>';
+    + '<p class="card-note ct-foot-note">刷新页面会丢失本页内存里的临时密钥，之后重试需走全组轮换。</p></section></div></div></div>';
 }
 function collabSetHtml(el, html) {
   if (!el || el._h === html) return;
@@ -1973,7 +1999,7 @@ function collabPaintAssignPreview() {
       errEl.className = 'field-msg' + (issue ? ' err' : '');
     }
     const badgeEl = root.querySelector('[data-collab-member-badge="' + key + '"]');
-    if (badgeEl) collabSetHtml(badgeEl, issue ? collabPill('bad', '需修正') : '');
+    if (badgeEl) collabSetHtml(badgeEl, issue ? collabPill('bad', '需修正') : collabPill('ok', '配置就绪'));
   });
   const tools = byId('collab-tools');
   const th = collabToolsHtml();
@@ -3077,10 +3103,11 @@ function collabOnField(el) {
   if (field === 'dissolve') { collabOpSync(); return; }
   if (!collabDraft) return;
   if (field === 'group-id' || field === 'port') { collabPatchBrokerMsg(); return; }
-  if (field === 'broker') { collabDraft.brokerOrigin = el.value; return; }
+  if (field === 'broker') { collabDraft.brokerOrigin = el.value; collabPatchMembersMeta(); return; }
   if (field === 'pick') {
     const m = collabDraftMember(el.getAttribute('data-member'));
     if (m && !m.locked) m.picked = !!el.checked;
+    collabPatchMembersMeta();
     return;
   }
   const m = collabDraftMember(el.getAttribute('data-member'));
@@ -3095,7 +3122,11 @@ function collabOnDb(el) {
   const m = box ? collabDraftMember(box.getAttribute('data-collab-dbs')) : null;
   if (!m) return;
   const nums = [];
-  box.querySelectorAll('[data-collab-db]').forEach(boxEl => { if (boxEl.checked) nums.push(Number(boxEl.value)); });
+  box.querySelectorAll('[data-collab-db]').forEach(boxEl => {
+    const pill = boxEl.closest ? boxEl.closest('.ct-db-pill') : null;
+    if (pill) pill.classList.toggle('ct-db-pill-on', !!boxEl.checked);
+    if (boxEl.checked) nums.push(Number(boxEl.value));
+  });
   m.location_dbs = nums;
   if (collabStage === 'assign') collabPaintAssignPreview();
 }
