@@ -2977,10 +2977,14 @@ pub async fn reconcile_startup_window(
                 Err(error) => {
                     // 开窗失败（水位会话不在链上、文件读不了……）不许静默跳过：退到
                     // 「全部根按过期处理」，与比例护栏退化同一个去向（ADR-056 实施约束 5）。
-                    report.degraded = Some(format!(
+                    // 原因必须落 stdout：回放只看运行日志（`startup window {base}`），
+                    // 单放在 report 里会被调用方丢掉（INC-T04 / CT-W6）。
+                    let reason = format!(
                         "startup window {base}→{target_sesno} failed: {error:#}; \
                          全部根按过期重排（DbSet@T 枚举）"
-                    ));
+                    );
+                    println!("{reason}");
+                    report.degraded = Some(reason);
                     None
                 }
             }
@@ -3667,8 +3671,9 @@ mod tests {
             .0;
         assert!(
             body.contains("全部根按过期重排（DbSet@T 枚举）")
-                && body.contains("if never_caught_up || fell_back"),
-            "fallback must regenerate every target root and record the reason: {body}"
+                && body.contains("if never_caught_up || fell_back")
+                && body.contains("println!(\"{reason}\")"),
+            "fallback must regenerate every target root, record the reason, and print it: {body}"
         );
         // 左端只从模型水位取；这条路上不许长回任何一句 `gen_root` 读。
         assert!(

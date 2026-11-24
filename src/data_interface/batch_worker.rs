@@ -3529,6 +3529,15 @@ async fn execute_model_only_body(
             };
         }
     };
+    // 开窗失败的原因已经 println 过；再放进任务回执，收尾的 `[WARN]` 与回放
+    // `warnings` 才看得见（成功路径的比例护栏原因不在这句里，它走计划 warnings）。
+    if let Some(reason) = planned
+        .degraded
+        .as_deref()
+        .filter(|reason| reason.starts_with("startup window"))
+    {
+        warnings.push(reason.to_string());
+    }
 
     // 模型半边开工前把常驻房间模型对齐到此刻的文件版本（ADR-073 D12）——ModelOnly 也是 dbnum 任务的
     // 模型半边：启动追平（`model_sesno → 文件最新`）与 `model/rebuild` 都走这里，停机期间新增 / 搬走的
