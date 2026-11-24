@@ -4300,12 +4300,19 @@ impl E3dModelService {
         // 全局池上的 `into_par_iter` 会与生成、模型面其它 rayon 任务抢线程，一次窗口规划
         // 把 ~28 个远端开库摊在全局池上，等于把整条流水线一起拖住（GitHub #159）。
         use rayon::prelude::*;
-        shadowed_header_pool().install(|| {
+        let pins = pins_to_open.clone();
+        let opened = shadowed_header_pool().install(|| {
             pins_to_open
                 .into_par_iter()
                 .map(|pin| set.add_db(pin))
                 .collect::<Result<Vec<_>, _>>()
         })?;
+        reregister_duplicate_dbnos(
+            &set,
+            &pins,
+            &opened,
+            &format!("build_set（dbnum={target_dbnum}）"),
+        )?;
         if !opened_peers.is_empty() {
             let mut guard = self
                 .peer_sessions
@@ -4354,12 +4361,14 @@ impl E3dModelService {
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         use rayon::prelude::*;
-        shadowed_header_pool().install(|| {
+        let pins = pins_to_open.clone();
+        let opened = shadowed_header_pool().install(|| {
             pins_to_open
                 .into_par_iter()
                 .map(|pin| set.add_db(pin))
                 .collect::<Result<Vec<_>, _>>()
         })?;
+        reregister_duplicate_dbnos(&set, &pins, &opened, "build_topology_set")?;
         Ok(set)
     }
 }
@@ -4689,6 +4698,47 @@ static SHADOWED_HEADER_CACHE: once_cell::sync::Lazy<
         ),
     >,
 > = once_cell::sync::Lazy::new(dashmap::DashMap::new);
+
+/// 每个重复 dbno 最后一次出现的下标（升序）；`opened` 是并发 `add_db` 按 pin 顺序收回的库号。
+fn last_index_of_duplicate_dbnos(opened: &[u32]) -> Vec<usize> {
+    let mut seen: BTreeMap<u32, (usize, usize)> = BTreeMap::new();
+    for (index, &dbno) in opened.iter().enumerate() {
+        let entry = seen.entry(dbno).or_insert((0, index));
+        entry.0 += 1;
+        entry.1 = index;
+    }
+    let mut last: Vec<usize> = seen
+        .into_values()
+        .filter(|&(count, _)| count > 1)
+        .map(|(_, index)| index)
+        .collect();
+    last.sort_unstable();
+    last
+}
+
+/// 并发 `add_db` 下同号库谁赢看调度（GitHub #159）。串行登记是后登记的赢，这里把每个重复号
+/// 的最后一份再串行登记一次，结果就与调度无关；同号本身是配置异常，告警点名。
+fn reregister_duplicate_dbnos(
+    set: &DbSet,
+    pins: &[DbFilePin],
+    opened: &[u32],
+    context: &str,
+) -> anyhow::Result<()> {
+    let last = last_index_of_duplicate_dbnos(opened);
+    if last.is_empty() {
+        return Ok(());
+    }
+    let dbnos: Vec<u32> = last.iter().map(|&index| opened[index]).collect();
+    let message = format!(
+        "{context}：成员里有同号库 {dbnos:?}，并发登记谁赢不确定，按串行口径以最后一份为准重新登记"
+    );
+    log::warn!("{message}");
+    eprintln!("{message}");
+    for index in last {
+        set.add_db(pins[index].clone())?;
+    }
+    Ok(())
+}
 
 fn shadowed_header_pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
@@ -6290,6 +6340,46 @@ mod tests {
             1,
             "一处就够，重复包一层只是多一次上下文切换: {body}"
         );
+    }
+
+    /// GitHub #159 第 2 点：并发 `add_db` 时同号库谁赢看调度。串行版是「后登记的赢」，
+    /// 所以挑出每个重复 dbno 最后一次出现的下标、再串行登记一次，结果就与调度无关。
+    #[test]
+    fn duplicate_dbnos_are_reregistered_from_their_last_pin() {
+        assert!(last_index_of_duplicate_dbnos(&[]).is_empty());
+        assert!(
+            last_index_of_duplicate_dbnos(&[8000, 7999, 1]).is_empty(),
+            "MDB 成员 dbnum 唯一时什么都不补"
+        );
+        assert_eq!(
+            last_index_of_duplicate_dbnos(&[8000, 7600, 7999, 7600, 8000, 7600]),
+            vec![4, 5],
+            "每个重复号只补最后一份，按下标升序"
+        );
+
+        let source = include_str!("e3d_model_service.rs");
+        for (start, end) in [
+            ("pub(crate) fn build_set(", "pub(crate) fn build_topology_set("),
+            (
+                "pub(crate) fn build_topology_set(",
+                "pub(crate) struct InitializationTargetPlanner",
+            ),
+        ] {
+            let body = source
+                .split_once(start)
+                .expect("builder 未找到")
+                .1
+                .split_once(end)
+                .expect("builder 结束标记")
+                .0;
+            let opened = body
+                .find("shadowed_header_pool().install(")
+                .expect("并发开库");
+            let reregistered = body
+                .find("reregister_duplicate_dbnos(")
+                .unwrap_or_else(|| panic!("并发开库之后要核对同号: {body}"));
+            assert!(opened < reregistered, "{body}");
+        }
     }
 
     /// GitHub #159：成员问不出会话时不许只交 `None` 了事——现场看见的「这个库没参与反查」
