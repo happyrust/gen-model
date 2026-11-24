@@ -1661,6 +1661,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// GitHub #162：页面按名字补导成功时，入库运行行的 `e3d_export_by` 是 `name`。
+    #[test]
+    fn a_page_run_records_a_named_export() {
+        let spec = prepare_connection(&input(), false).unwrap();
+        let mut outcome = ExecuteOutcome {
+            report: report::failed_report(
+                "compare",
+                "23727/2",
+                "ok",
+                report::RvmTimingsMs::default(),
+            ),
+            mismatches: Vec::new(),
+            task_dir: PathBuf::from("task"),
+            elements: None,
+            baseline_version: None,
+        };
+        outcome.report.e3d_export_by = Some("name".to_string());
+        let facts = outcome.run_facts("task-1", "AvevaMarineSample", &spec, None);
+        assert_eq!(facts.e3d_export_by.as_deref(), Some("name"));
+        let (row, _) = store::build_rows(&facts);
+        assert_eq!(row.e3d_export_by.as_deref(), Some("name"));
+    }
+
     /// GitHub #158：页面运行行带上构件行已经算出的那份范围；整单元则两格都没有。
     #[test]
     fn a_page_run_carries_the_same_scope_as_its_element_rows() {
@@ -1919,6 +1942,9 @@ mod tests {
         // `aps7343_23727_92.rvm` = `/FT19-HORI`。
         // 对回 aps7324 是 173 对全 exact。留在登记里是为了保住这 173 对现成真值，
         // 不从数组或回归里删掉。
+        // 真正的 aps7343 这四个 ZONE 不再补导：E3D 按 refno 导时自己崩在目录链
+        // （SCTN 的 SPRE 指到目录库 7320 里类型不对的元素），项目里现有的那一版目录库对不上，
+        // 价值不大，不提 E3D 真值请求。
         let known_bad = [
             "aps-sandbox-mounted-20261112/aps7343_23727_2.rvm",
             "aps-sandbox-mounted-20261112/aps7343_23727_21.rvm",
