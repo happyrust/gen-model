@@ -1,0 +1,46 @@
+{
+  "name": "deploy-dash-web-vue",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "description": "AIOS 部署面板内嵌网页（Vue 3 + Pinia + Vite，构建成单个 HTML）。方案见 specs/048-deploy-dash-vue/plan.md",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "lint": "eslint .",
+    "typecheck": "vue-tsc --noEmit",
+    "test": "vitest run",
+    "inventory": "node scripts/inventory.mjs",
+    "domain:sync": "node scripts/verify-domain-sync.mjs --write",
+    "domain:check": "node scripts/verify-domain-sync.mjs",
+    "dom:check": "node scripts/verify-dom-contract.mjs",
+    "gate": "node scripts/gate.mjs",
+    "check": "npm run lint && npm run typecheck && npm run test && npm run domain:check && npm run dom:check && npm run gate"
+  },
+  "dependencies": {
+    "@vue/devtools-api": "8.2.1",
+    "pinia": "4.1.0",
+    "vue": "3.5.46"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.5",
+    "@vitejs/plugin-vue": "6.0.11",
+    "@vue/test-utils": "2.6.0",
+    "acorn": "8.19.0",
+    "eslint": "10.15.0",
+    "eslint-plugin-vue": "10.12.1",
+    "globals": "17.14.0",
+    "happy-dom": "21.0.4",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.74.0",
+    "vite": "8.3.8",
+    "vite-plugin-singlefile": "2.3.4",
+    "vitest": "5.1.1",
+    "vue-eslint-parser": "10.4.2",
+    "vue-tsc": "3.3.14"
+  }
+}

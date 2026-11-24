@@ -1,0 +1,31 @@
+import { defineConfig } from 'vite';
+import vue from '@vitejs/plugin-vue';
+import { viteSingleFile } from 'vite-plugin-singlefile';
+
+// 开发和预览时把 /v1 代理到本机的面板代理；走查脚本缺省连 18691 端口。
+const agentUrl = process.env.AGENT_URL || 'http://127.0.0.1:18691';
+
+export default defineConfig({
+  plugins: [vue(), viteSingleFile({ removeViteModuleLoader: true })],
+  define: {
+    // 只用 <script setup>，不带选项式 API 和线上调试工具
+    __VUE_OPTIONS_API__: false,
+    __VUE_PROD_DEVTOOLS__: false,
+    __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: false
+  },
+  build: {
+    // 产物先落在 dist/，由 scripts/gate.mjs 校验后再拷进 deploy-agent/src/dashboard.html。
+    // 不要把 outDir 指到 deploy-agent/src：那是 Rust 源码目录，带上 emptyOutDir 会被清空。
+    outDir: 'dist',
+    emptyOutDir: true,
+    target: 'es2022',
+    // 不压缩：提交进库的 dashboard.html 要能看 diff、能自动合并（方案 D3）
+    minify: false,
+    cssMinify: false,
+    sourcemap: false,
+    modulePreload: false,
+    reportCompressedSize: false
+  },
+  server: { proxy: { '/v1': agentUrl } },
+  preview: { proxy: { '/v1': agentUrl } }
+});
