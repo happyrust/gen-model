@@ -5864,6 +5864,178 @@ pub async fn datacenter_delete_tree(
     Ok(Json(tree))
 }
 
+/// `GET /api/v1/name-diff` 的查询串（spec §4.17）。范围节点 `refno` 可重复、也可逗号分隔，从原始查询串里收。
+#[derive(Debug, Default, Deserialize)]
+pub struct NameDiffReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    #[serde(default)]
+    pub dbnum: Option<u32>,
+    /// 基准会话号；与 `b` 同给 = 显式两会话入口，同不给 = 缺省入口。
+    #[serde(default)]
+    pub a: Option<u32>,
+    #[serde(default)]
+    pub b: Option<u32>,
+    /// 逗号分隔：`added` / `deleted` / `modified` / `unchanged`。
+    #[serde(default)]
+    pub category: Option<String>,
+    /// `renumbered`（缺省）/ `all` / `none`。
+    #[serde(default)]
+    pub unchanged: Option<String>,
+    /// `1`（缺省）出元素行；`0` 只出单元汇总。
+    #[serde(default)]
+    pub rows: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+/// 校验过的 `name-diff` 请求。
+#[derive(Debug, Clone)]
+pub(super) struct NameDiffRequest {
+    pub dbnum: u32,
+    /// `Some((a, b))` = 显式两会话入口。
+    pub sessions: Option<(u32, u32)>,
+    pub scope: Vec<e3d_io::refno::RefNo>,
+    pub query: crate::fast_model::name_diff_source::NameDiffQuery,
+}
+
+/// 查询串 → 校验过的请求。缺 `dbnum`、`a` / `b` 只给一个、`category` / `unchanged` / `rows` / `cursor` 写错
+/// → 400 `bad_request`；`refno` 解不出 → 400 `INVALID_REFNO`。
+pub(super) fn name_diff_request(
+    req: &NameDiffReq,
+    raw_query: Option<&str>,
+) -> Result<NameDiffRequest, ApiError> {
+    use crate::fast_model::name_diff::Category;
+    use crate::fast_model::name_diff_source::{NameDiffQuery, UnchangedRows};
+    let dbnum = req
+        .dbnum
+        .ok_or_else(|| ApiError::bad_request("缺 dbnum"))?;
+    let sessions = match (req.a, req.b) {
+        (Some(a), Some(b)) => Some((a, b)),
+        (None, None) => None,
+        _ => {
+            return Err(ApiError::bad_request(
+                "a、b 要么都给（显式两会话），要么都不给（以上一次提资为基准）",
+            ));
+        }
+    };
+    let mut scope = Vec::new();
+    for (key, value) in url::form_urlencoded::parse(raw_query.unwrap_or_default().as_bytes()) {
+        if key != "refno" {
+            continue;
+        }
+        for raw in value.split(',').map(str::trim).filter(|raw| !raw.is_empty()) {
+            let refno = crate::fast_model::e3d_model_service::parse_refno(raw).map_err(|error| {
+                ApiError::coded(StatusCode::BAD_REQUEST, "INVALID_REFNO", format!("{error:#}"))
+            })?;
+            scope.push(refno);
+        }
+    }
+    let mut categories = std::collections::BTreeSet::new();
+    for raw in req
+        .category
+        .as_deref()
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+    {
+        categories.insert(Category::parse(raw).ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "category 只认 added / deleted / modified / unchanged，收到 {raw}"
+            ))
+        })?);
+    }
+    let unchanged = match req.unchanged.as_deref().map(str::trim) {
+        None | Some("") => UnchangedRows::default(),
+        Some(raw) => UnchangedRows::parse(raw).ok_or_else(|| {
+            ApiError::bad_request(format!("unchanged 只认 renumbered / all / none，收到 {raw}"))
+        })?,
+    };
+    let rows = match req.rows.as_deref().map(str::trim) {
+        None | Some("") | Some("1") | Some("true") => true,
+        Some("0") | Some("false") => false,
+        Some(raw) => return Err(ApiError::bad_request(format!("rows 只认 1 / 0，收到 {raw}"))),
+    };
+    let cursor = match req.cursor.as_deref().map(str::trim) {
+        None | Some("") => 0,
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| ApiError::bad_request(format!("cursor 不认识：{raw}")))?,
+    };
+    Ok(NameDiffRequest {
+        dbnum,
+        sessions,
+        scope,
+        query: NameDiffQuery {
+            categories,
+            unchanged,
+            rows,
+            limit: req.limit,
+            cursor,
+        },
+    })
+}
+
+/// GET /api/v1/name-diff — 名称口径（ADR-098）：同一个库里按 `NAME` 配对构件、不看参考号，给每个有名构件
+/// 一行（新增 / 删除 / 修改 / 未修改，另标换号）、每个有真实名字的单元一条汇总。
+///
+/// 只读、不落库：两侧各钉一个会话读库文件，名称表进进程内缓存。别的库里的同名元素只提示（读 `pe`），
+/// 查不了记一条告警。重 I/O，放 `spawn_blocking`。
+pub async fn name_diff(
+    State(state): State<AppState>,
+    Query(req): Query<NameDiffReq>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+) -> Result<Json<crate::fast_model::name_diff_source::NameDiffReport>, ApiError> {
+    resolve_identity(&state, &req.identity)?;
+    let request = name_diff_request(&req, raw_query.as_deref())?;
+    let Some((a, b)) = request.sessions else {
+        return Err(ApiError::bad_request(
+            "缺省入口（以上一次提资为基准）尚未提供：请同时给 a、b",
+        ));
+    };
+    let NameDiffRequest {
+        dbnum, scope, query, ..
+    } = request;
+    let mut report = tokio::task::spawn_blocking(move || {
+        crate::fast_model::name_diff_source::name_diff_sessions(dbnum, a, b, &scope, &query)
+    })
+    .await
+    .map_err(|error| {
+        ApiError::coded(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            format!("名称口径计算线程异常退出: {error}"),
+        )
+    })?
+    .map_err(unit_versions_error)?;
+    attach_same_name_elsewhere(&mut report).await;
+    Ok(Json(report))
+}
+
+async fn attach_same_name_elsewhere(report: &mut crate::fast_model::name_diff_source::NameDiffReport) {
+    use crate::data_interface::name_keyed_ledger::{MAX_NAMES_ELSEWHERE, same_name_elsewhere};
+    let mut names = crate::fast_model::name_diff_source::names_to_check_elsewhere(report);
+    if names.is_empty() {
+        return;
+    }
+    if names.len() > MAX_NAMES_ELSEWHERE {
+        report.warnings.push(format!(
+            "新增、删除的名称有 {} 个，只查了前 {MAX_NAMES_ELSEWHERE} 个在别的库里有没有同名",
+            names.len()
+        ));
+        names.truncate(MAX_NAMES_ELSEWHERE);
+    }
+    match same_name_elsewhere(&aios_core::SUL_DB, report.dbnum, &names).await {
+        Ok(found) => report.same_name_elsewhere = found,
+        Err(error) => report
+            .warnings
+            .push(format!("查不了别的库里的同名元素，本次不提示: {error:#}")),
+    }
+}
+
 /// GET /api/v1/dbnums — 映射 `dbnum_statuses`（spec §4.7）。
 ///
 /// 登记表 ∪ 项目扫描，每行带 `anomaly` / `blocked` / `excluded`：阻断与排除的库
@@ -7562,6 +7734,84 @@ mod tests {
             (tree.dbnum, tree.reason.as_deref()),
             (Some(7997), Some("renamed"))
         );
+    }
+
+    /// `GET /api/v1/name-diff` 的查询串（spec §4.17）：`refno` 可重复也可逗号分隔、两种写法都收；`a` / `b`
+    /// 只给一个、类别写错、缺 `dbnum` → 400；`rows=0` 只出单元汇总。
+    #[test]
+    fn name_diff_request_validates_the_query_string() {
+        use crate::fast_model::name_diff::Category;
+        use crate::fast_model::name_diff_source::UnchangedRows;
+
+        let uri = "http://local/api/v1/name-diff?project=P&dbnum=8000&a=787&b=788\
+                   &refno=24384/26600&refno=24384_26601,24384/26602&category=added,Modified\
+                   &unchanged=all&rows=0&limit=20&cursor=40";
+        let Query(req) =
+            Query::<NameDiffReq>::try_from_uri(&uri.parse().expect("uri")).expect("query parses");
+        let raw = uri.split_once('?').map(|(_, query)| query);
+        let request = name_diff_request(&req, raw).expect("valid request");
+        assert_eq!(request.dbnum, 8000);
+        assert_eq!(request.sessions, Some((787, 788)));
+        assert_eq!(
+            request
+                .scope
+                .iter()
+                .map(|refno| (refno.word0, refno.word1))
+                .collect::<Vec<_>>(),
+            vec![(24384, 26600), (24384, 26601), (24384, 26602)]
+        );
+        assert_eq!(
+            request.query.categories.iter().copied().collect::<Vec<_>>(),
+            vec![Category::Added, Category::Modified]
+        );
+        assert_eq!(request.query.unchanged, UnchangedRows::All);
+        assert!(!request.query.rows);
+        assert_eq!((request.query.limit, request.query.cursor), (Some(20), 40));
+
+        let default_entry = name_diff_request(
+            &NameDiffReq {
+                dbnum: Some(8000),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("no sessions = default entry");
+        assert_eq!(default_entry.sessions, None);
+        assert!(default_entry.query.rows);
+        assert_eq!(default_entry.query.unchanged, UnchangedRows::Renumbered);
+
+        let reject = |req: NameDiffReq, raw: Option<&str>| {
+            name_diff_request(&req, raw).expect_err("rejected")
+        };
+        let missing_db = reject(NameDiffReq::default(), None);
+        assert_eq!(missing_db.status, StatusCode::BAD_REQUEST);
+        assert_eq!(missing_db.code, "bad_request");
+        let half_pair = reject(
+            NameDiffReq {
+                dbnum: Some(8000),
+                a: Some(1),
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(half_pair.status, StatusCode::BAD_REQUEST);
+        let bad_category = reject(
+            NameDiffReq {
+                dbnum: Some(8000),
+                category: Some("renamed".into()),
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(bad_category.message.contains("category"), "{}", bad_category.message);
+        let bad_refno = reject(
+            NameDiffReq {
+                dbnum: Some(8000),
+                ..Default::default()
+            },
+            Some("dbnum=8000&refno=nope"),
+        );
+        assert_eq!(bad_refno.code, "INVALID_REFNO");
     }
 
     fn roots(names: &[&str]) -> Vec<String> {

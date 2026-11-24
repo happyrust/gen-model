@@ -3296,6 +3296,88 @@ A 时不存在 → `kind: "created"`；B 时不存在 → `"deleted"`；两头�
 - 与 `historical` 分项**互不影响**：实时路径不碰 `HistoricalModelStore`，`historical.snapshots` 不因它变动。
 - 只报读数，不参与任何 health gate。
 
+### 4.17 `GET /api/v1/name-diff` — 名称口径：同一个库里按名称配对构件（2026-11-25，ADR-098，gen-model #133）
+
+- **名称口径**（CONTEXT 词条）：同一个库里 E3D 存的 `NAME` 原文整串相同（带前导 `/`、只去首尾空白、区分大小写）就认作同一个构件，
+  不看参考号。给每个**有名构件**（有真实名字的元素）一行，类别只有 `added` / `deleted` / `modified` / `unchanged` 四种，另标是否**换号**
+  （同一个名称前后参考号不同）；给每个有真实名字的最小交付单元一条汇总。方案 `docs/plans/2026-11-10-name-keyed-increment-dev-plan.md` §5、§6。
+- **只读、按需算、不落库**（ADR-081 同一条纪律）：两侧各钉一个会话读库文件，名称表（一次 Named 档全库扫描）进进程内缓存，键
+  `(库号, 会话号, 文件指纹)`。现有的增量处理、任务回执、模型落库与 §4.14 两张台账都不动；这条路由不写任何表。鉴权 / 身份同本组其余路由。
+- **没有真实名字的不出行**：没有 `NAME` 的元素、以自动命名前缀开头的元素（配置项 `name_keyed_auto_name_prefixes`，缺省
+  `["/Copy-of-", "/Copy-({n})-of-"]`，`{n}` 匹配一个或多个数字，其余逐字、区分大小写）只计数。它们是所属有名构件的**内容**：
+  增、删、改、换顺序让所属的有名构件判修改；只换参考号不算。没有真实名字的交付单元**整个不在结果里**（没有汇总，它下面没有真实名字的
+  成员怎么变都不影响任何一行，在上级的成员表里也不占位置）；**不在 `units[]` 里的单元 = 名称口径不管，调用方走老路径**。
+- 查询串：
+
+  | 参数 | 必填 | 含义 |
+  |---|---|---|
+  | `dbnum` | 是 | 库号 |
+  | `refno` | 否 | 范围节点 `a/b`（`a_b` 也收），**可重复、也可逗号分隔**。给上级节点，不逐个列单元；一个名称只要有一侧落在某个节点的子树里就算在范围内。缺省整个库 |
+  | `a`、`b` | 否 | 基准会话号、目标会话号。**两个都给 = 显式两会话入口**；只给一个 → 400。两个都不给 = 缺省入口（以上一次提资为基准，见下文 §4.17.1） |
+  | `category` | 否 | 只要某几类，逗号分隔：`added` / `deleted` / `modified` / `unchanged`（大小写不敏感）。筛 `rows[]` 与 `units[]`；`counts` 不受影响 |
+  | `unchanged` | 否 | 未修改的**行**出不出：`renumbered`（缺省，只出换了号的）/ `all` / `none`。不影响 `units[]` |
+  | `rows` | 否 | `1`（缺省）出元素行；`0` 只出单元汇总（rs-server 提资时用），`rows` 为空数组 |
+  | `limit`、`cursor` | 否 | 分页**只切 `rows[]`**：`limit` 缺省 500、上限 5000；`cursor` 是上一页回的 `next_cursor`（不透明串）。`units[]` 总是完整的 |
+
+- 怎么判（方案 §5.1、§5.2）：
+  - 两侧各建「真实名字 → 参考号」表，逐个名称配对。只在一侧有：`added` / `deleted`；两侧都有且类型相同：比内容，相同 `unchanged`、不同
+    `modified`；两侧参考号不同标 `renumbered`。
+  - **改名**（同一个参考号、名称变了，而且旧名称在目标一侧已经没有了）：旧名一行 `deleted` 带 `renamed_to`、新名一行 `added` 带
+    `renamed_from`，两行的参考号相同。旧名称被别的新构件占用时不算改名，旧名称按「两侧都有」比内容。
+  - **重名**（同一侧一个名称对到多个元素）：不配对、不出行，进 `duplicates[]`；它们所在的单元判修改。**同名不同类型**：不配对，旧的
+    `deleted`、新的 `added`，都标 `noun_changed: true`（结果里有两行同名）。
+  - **内容** = 自己的类型与存着的属性（模板默认值、推导值不算；显式流里名字表之外的条目按 `#%08X` 伪名带上；去掉 `NAME`、`OWNER` 和纯元数据，
+    本节只认 `CACHID`、`SPAMAP` 两个戳）+ 名下没有真实名字的成员**按成员顺序**递归（类型与属性，不带它们的参考号，自动命名成员的名称不参与）
+    + 下面的有名成员只占一个位置（类型 + 名称，它的内容在它自己那一行里比）+ 没有真实名字的交付单元不占位置。所以往 ZONE 下新增一台有名设备，
+    ZONE 自己那一行也判 `modified`（成员表里多了一个位置）。**引用类属性本节按参考号比**（偏保守：目标删后同名重建，引用方判修改）。
+    读不出来、判不了的一律判 `modified`。
+  - **挪动**：两侧最近的有名祖先或所属单元不是「同一个」（名称相同，或者就是同一个元素自己改了名，都算同一个），判 `modified`，带
+    `moved_from` 与一条 `kind: "moved"` 的摘要；新旧两个单元都判修改。上级只是改名不算挪动。
+  - **只比动过的**：两侧之间的索引差分候选（`collect_window`）上卷到所属的有名构件（走到所在单元的根为止）才逐个比内容；候选的属主一侧也上卷一次，
+    候选换了属主时它子树里的有名构件也比。其余名称直接记 `unchanged`。构造数据的测试逐条对拍过它与「每个名称都比内容」结论相同。
+- 响应（`NameDiffReport`）：
+
+```json
+{ "dbnum": 8000, "baseline": "sessions", "a": 787, "target_sesno": 788,
+  "rules": { "auto_name_prefixes": ["/Copy-of-", "/Copy-({n})-of-"], "pure_metadata": "stamps_only", "read_manifest": null },
+  "counts": { "added": 0, "deleted": 0, "modified": 0, "unchanged": 14, "renumbered": 13, "never_published": 0 },
+  "units": [
+    { "refno": "24384/26616", "noun": "BRAN", "name": "/AIOS-SUITE-BRAN-S", "category": "unchanged",
+      "old_refno": "24384/26603", "new_refno": "24384/26616", "renumbered": true, "never_published": false,
+      "renamed_from": null, "renamed_to": null, "baseline_sesno": null, "baseline_source": null, "baseline_problem": null,
+      "superseded_refno": null, "changes": [], "row_counts": { "added": 0, "deleted": 0, "modified": 0, "unchanged": 4 } } ],
+  "rows": [
+    { "name": "/AIOS-SUITE-BRAN-S", "noun": "BRAN", "category": "unchanged",
+      "old_refno": "24384/26603", "new_refno": "24384/26616", "renumbered": true, "never_published": false,
+      "unit": { "refno": "24384/26616", "noun": "BRAN", "name": "/AIOS-SUITE-BRAN-S" },
+      "changes": [], "changes_truncated": false, "noun_changed": false } ],
+  "duplicates": [], "same_name_elsewhere": [],
+  "skipped": { "unnamed": 1203, "auto_named": 35, "unnamed_units": 120 },
+  "truncated": false, "next_cursor": null, "elapsed_ms": 812,
+  "stats": { "base_elements": 26601, "target_elements": 26614, "candidates": 26, "compared": 15,
+             "index_diff_ms": 40, "scan_ms": 610, "compare_ms": 150 } }
+```
+
+  | 字段 | 含义 |
+  |---|---|
+  | `baseline` | `sessions`（显式两会话）\| `published`（缺省入口） |
+  | `a` / `target_sesno` | 基准会话号（缺省入口为 `null`）/ 目标会话号 |
+  | `rules` | 本次用的规则：自动命名前缀清单、纯元数据用的是哪一份（`stamps_only` = 只认两个戳；`manifest` = 按提资读取清单三条判定）、清单来源（`{repo, commit, path}` 或 `null`）。两边联调时用来确认是同一份 |
+  | `counts` | 各类**行**数（筛选、分页之前），另有换号行数、从未提资行数 |
+  | `units[]` | 范围内每个有真实名字的单元一条，名称序。`category`：单元自己那一行是 `added` / `deleted` 就取它；否则属于它的行里有一行不是 `unchanged`（或它下面有重名构件、有构件挪进挪出）就是 `modified`。`refno` 取新参考号（删除的取旧的）；`changes` 是单元自己那一行的前 5 条摘要（字符串）；`row_counts` 是属于它的各类行数。`baseline_*`、`superseded_refno` 只在缺省入口有值 |
+  | `rows[]` | 每个有名构件一行，名称序（同名不同类型时删除在前）。`unit` 是所属的最小交付单元（`delete` 行取基准一侧的）；`unit` 为空时 `unit_scope` 说明原因：`no_unit`（不在任何单元里：SITE、ZONE、PIPE 等容器）或 `unit_unnamed`（所在单元没有真实名字）。`renamed_from` / `renamed_to` / `moved_from{owner, unit}` 只在有值时出现 |
+  | `rows[].changes[]` | 变化摘要，最多 20 条，超出 `changes_truncated: true`。元素 `{ kind, attr?, member_index?, from?, to?, text }`：`kind` 是 `attr`（属性）/ `ref`（引用类属性）/ `member`（第几个成员增、删、换了）/ `order`（成员顺序变了）/ `moved`（换了有名祖先或单元）/ `parent_moved`（上级位置变了，§4.17 后续节）；`member_index` 从 0 数；`text` 是给人看的一句中文 |
+  | `duplicates[]` | 重名：`{ name, side: "base" \| "target", refnos }` |
+  | `same_name_elsewhere[]` | 新增、删除两类的名称在**别的库**里现在也有的元素（读 `pe`，没有软删的）：`{ name, dbnum, refno }`。**别的库里同名不等于同一个构件**，只提示、不配对；查不了时为空并记一条 `warnings`。E3D 是否在项目范围内拒绝跨库重名还没在现场验证（#133 V9），在那之前按普通提示看待 |
+  | `skipped` | 范围内、目标一侧：没有名字的元素数、自动命名的元素数、没有真实名字的单元数 |
+  | `truncated` / `next_cursor` | `rows[]` 还有下一页 / 下一页的 `cursor` |
+  | `stats` | 两侧名称表的元素数、索引差分候选数、逐个比过内容的名称数、各段耗时 |
+
+- 错误（与 §4.15 同族）：400 `bad_request`（缺 `dbnum`、`a` / `b` 只给一个、`category` / `unchanged` / `rows` / `cursor` 写错）、
+  400 `INVALID_REFNO`（`refno` 解不出或不属于 `dbnum`）、400 `INVALID_VERSION_PAIR`（`a` 不在 `b` 之前，按链序）、
+  404 `SESSION_NOT_FOUND`（会话不在链上）、404 `REFNO_NOT_FOUND`（范围节点两侧都不存在）、503 `SOURCE_NOT_FOUND` / `SOURCE_CHANGED`、
+  504 `COMPUTATION_TIMEOUT`（超过 300 秒）、422 `identity_mismatch`（§3）。
+
 ## 5. WebSocket 协议（`GET /api/v1/ws`）
 
 ### 5.1 信封
