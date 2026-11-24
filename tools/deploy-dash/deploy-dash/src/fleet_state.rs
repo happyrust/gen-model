@@ -372,7 +372,7 @@ impl Summary {
             min_commit_free_gb: snap.guard.min_commit_free_gb,
             abort_commit_free_gb: snap.guard.abort_commit_free_gb,
             backend_degraded,
-            failures_24h: jobs.filter(|_| backend_up).map(|j| j.failures_24h.len() as u32),
+            failures_24h: jobs.filter(|_| backend_up).map(|j| j.failure_count_24h() as u32),
         }
     }
 }
@@ -759,7 +759,7 @@ pub fn probe_text(p: &Probe, endpoint: &str) -> (bool, String) {
             false,
             format!("连不上 {endpoint}：{}。核对地址和端口，确认服务器上的代理在运行、防火墙放行了这个端口。", reason.trim_end_matches('。')),
         ),
-        Probe::WrongToken => (false, "代理在，但不认这个令牌。在服务器上运行 deploy-dash --agent show-token，把令牌重新抄一遍。".into()),
+        Probe::WrongToken => (false, "代理在，但账号或密码不对（默认 admin / admin）。".into()),
         Probe::OldAgent { agent_version, schema } if *schema > AGENT_SCHEMA => {
             (false, format!("{endpoint} 上的代理比本面板新（{agent_version}，协议 {schema}）：把这台电脑上的面板换成新版。"))
         }
@@ -824,17 +824,21 @@ pub enum Field {
     Name,
     Address,
     Port,
+    Username,
+    Password,
     Token,
     UpgradeKey,
     Note,
 }
 
-/// 表单里填的原样文字。令牌和升级密钥只在这里过一下：`Debug` 不打它们。
+/// 表单里填的原样文字。密码、令牌和升级密钥只在这里过一下：`Debug` 不打它们。
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct FormInput {
     pub name: String,
     pub address: String,
     pub port: String,
+    pub username: String,
+    pub password: String,
     pub token: String,
     pub upgrade_key: String,
     pub auto_upgrade: bool,
@@ -847,6 +851,8 @@ impl fmt::Debug for FormInput {
             .field("name", &self.name)
             .field("address", &self.address)
             .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &if self.password.is_empty() { "" } else { "••••" })
             .field("token", &if self.token.is_empty() { "" } else { "••••" })
             .field("upgrade_key", &if self.upgrade_key.is_empty() { "" } else { "••••" })
             .field("auto_upgrade", &self.auto_upgrade)
@@ -861,6 +867,9 @@ pub struct ValidForm {
     pub name: String,
     pub address: String,
     pub port: u16,
+    pub username: String,
+    /// 新输入的密码；None = 留着已保存的那个。
+    pub password: Option<Secret>,
     /// 新输入的令牌；None = 留着已保存的那个。
     pub token: Option<Secret>,
     /// 新输入的升级密钥（64 位十六进制）；None = 留着已保存的那个。
@@ -965,10 +974,22 @@ pub fn validate_form(input: &FormInput, other_names: &[&str], has_saved_token: b
             (String::new(), DEFAULT_PORT)
         }
     };
+    let username = {
+        let u = input.username.trim();
+        if u.is_empty() { "admin".to_string() } else { u.to_string() }
+    };
+    let password = if input.password.is_empty() {
+        None
+    } else if input.password.len() > 256 {
+        errors.push((Field::Password, "密码太长了（最多 256 个字符）".into()));
+        None
+    } else {
+        Some(Secret::new(input.password.clone()))
+    };
     let typed = input.token.trim();
     let token = if typed.is_empty() {
-        if !has_saved_token {
-            errors.push((Field::Token, "必填：在服务器上运行 deploy-dash --agent show-token 抄下来".into()));
+        if !has_saved_token && password.is_none() {
+            errors.push((Field::Password, "必填：登录密码（默认 admin）".into()));
         }
         None
     } else if typed.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -995,7 +1016,7 @@ pub fn validate_form(input: &FormInput, other_names: &[&str], has_saved_token: b
         errors.push((Field::Note, "备注最多 100 个字".into()));
     }
     if errors.is_empty() {
-        Ok(ValidForm { name, address, port, token, upgrade_key, auto_upgrade: input.auto_upgrade, note })
+        Ok(ValidForm { name, address, port, username, password, token, upgrade_key, auto_upgrade: input.auto_upgrade, note })
     } else {
         Err(errors)
     }
@@ -1876,7 +1897,7 @@ mod tests {
         let addr = probe_text(&Probe::WrongAddress("连接被拒绝。".into()), ep);
         assert!(!addr.0 && addr.1.starts_with("连不上 b.example:8600：连接被拒绝。核对地址和端口"));
         let token = probe_text(&Probe::WrongToken, ep);
-        assert!(!token.0 && token.1.contains("不认这个令牌"));
+        assert!(!token.0 && token.1.contains("账号或密码不对"));
         let old = probe_text(&Probe::OldAgent { agent_version: "0.0.3".into(), schema: 0 }, ep);
         assert!(!old.0 && old.1.contains("整包覆盖"));
         let new = probe_text(&Probe::OldAgent { agent_version: "0.3.0".into(), schema: 2 }, ep);
@@ -1895,7 +1916,7 @@ mod tests {
         assert_eq!((ok.name.as_str(), ok.address.as_str(), ok.port, ok.note.as_str()), ("服务器乙", "b.example", DEFAULT_PORT, "二楼 机房"));
         assert_eq!(ok.token.as_ref().map(|s| s.expose()), Some("fake-token"));
         let fields = |r: Result<ValidForm, Vec<(Field, String)>>| r.unwrap_err().into_iter().map(|(f, _)| f).collect::<Vec<_>>();
-        assert_eq!(fields(validate_form(&input("", "", "", ""), &[], false)), [Field::Name, Field::Address, Field::Token]);
+        assert_eq!(fields(validate_form(&input("", "", "", ""), &[], false)), [Field::Name, Field::Address, Field::Password]);
         assert_eq!(fields(validate_form(&input("服务器丙", "b.example", "", "t"), &["服务器丙"], false)), [Field::Name]);
         assert_eq!(fields(validate_form(&input("server c", "b.example", "", "t"), &["Server C"], false)), [Field::Name]);
         assert_eq!(fields(validate_form(&input(LOCAL_NAME, "b.example", "", "t"), &[], false)), [Field::Name]);

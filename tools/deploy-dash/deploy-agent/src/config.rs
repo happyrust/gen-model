@@ -1,4 +1,4 @@
-//! 代理配置：`<根>\run\gui\agent.toml`（设计第 6 节、R1）。缺省只听 `127.0.0.1:8600`，要远程必须显式改。
+//! 代理配置：`<根>\run\gui\agent.toml`（设计第 6 节、R1）。缺省监听 `0.0.0.0:8600`（允许局域网/外网通过本机 IP 访问）。
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use crate::watchdog::WatchdogConfig;
 pub struct AgentConfig {
     /// 安装根（`stack.ps1`、`stack.toml` 所在的目录）。
     pub root: PathBuf,
-    /// 监听地址；缺省 `127.0.0.1:8600`。
+    /// 监听地址；缺省 `0.0.0.0:8600`。
     pub listen: SocketAddr,
     /// 对外地址（可空）。配了就用它的主机名拼快照里的 `urls`，不看请求的 `Host` 头。
     pub public_url: String,
@@ -62,6 +62,27 @@ pub struct AgentConfig {
     pub cors_origins: Vec<String>,
     /// 服务守护（规范 045）：没点过开关的站点开不开、连续几次才动手、限流和退避。
     pub watchdog: WatchdogConfig,
+    /// 登录账号配置（未配置时默认 admin / admin）。
+    pub auth: AuthConfig,
+}
+
+/// 管理员登录账号配置。
+#[derive(Clone)]
+pub struct AuthConfig {
+    pub username: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthConfig").field("username", &self.username).field("password", &"••••").finish()
+    }
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self { username: proto::DEFAULT_ADMIN_USERNAME.to_string(), password: proto::DEFAULT_ADMIN_PASSWORD.to_string() }
+    }
 }
 
 /// `agent.toml` 的 `[upgrade]` 一节（设计 5.9），都可以不写。
@@ -110,6 +131,15 @@ struct AgentToml {
     cors_origins: Option<Vec<String>>,
     upgrade: UpgradeToml,
     watchdog: WatchdogToml,
+    auth: AuthToml,
+}
+
+/// `[auth]` 一节。
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct AuthToml {
+    username: Option<String>,
+    password: Option<String>,
 }
 
 /// `[upgrade]` 一节。
@@ -167,9 +197,9 @@ fn watchdog_from_toml(w: WatchdogToml) -> WatchdogConfig {
 }
 
 const DEFAULT_TOML: &str = "# 部署面板 stack 代理的配置（第一次起来时自动写的，可以改，改完重启代理）。\r\n\
-# 缺省只听本机：面板装在这台服务器上时够用。要让局域网里别的电脑连，改成 \"0.0.0.0:8600\" 或某块网卡的地址，\r\n\
-# 再用 open-firewall 子命令打出放行这个端口的命令（只放 Domain、Private 和本网段，不放 Public；加 --apply 才真建）。\r\n\
-listen = \"127.0.0.1:8600\"\r\n\
+# 缺省监听所有网卡（0.0.0.0:8600），允许局域网/外网通过本机 IP 访问；如仅限本机访问可改为 \"127.0.0.1:8600\"。\r\n\
+# 如需在防火墙放行端口，可用 open-firewall 子命令打出放行命令（加 --apply 才真建）。\r\n\
+listen = \"0.0.0.0:8600\"\r\n\
 \r\n\
 # 对外地址（可空）。经过端口映射、或者有域名时填，例如 \"http://<服务器地址>\"；\r\n\
 # 配了就用它的主机名拼面板上「打开网页」的地址，不看请求里的 Host。\r\n\
@@ -214,7 +244,7 @@ impl AgentConfig {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
-            listen: SocketAddr::from(([127, 0, 0, 1], proto::DEFAULT_PORT)),
+            listen: SocketAddr::from(([0, 0, 0, 0], proto::DEFAULT_PORT)),
             public_url: String::new(),
             log_ring_lines: proto::LOG_RING_LINES,
             audit_rotate_bytes: 10 * 1024 * 1024,
@@ -236,6 +266,7 @@ impl AgentConfig {
             no_auth: false,
             cors_origins: Vec::new(),
             watchdog: WatchdogConfig::default(),
+            auth: AuthConfig::default(),
         }
     }
 
@@ -277,6 +308,12 @@ impl AgentConfig {
                     cfg.upgrade.require_key = b;
                 }
                 cfg.watchdog = watchdog_from_toml(t.watchdog);
+                if let Some(u) = t.auth.username.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                    cfg.auth.username = u;
+                }
+                if let Some(p) = t.auth.password.filter(|s| !s.is_empty()) {
+                    cfg.auth.password = p;
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if let Some(dir) = path.parent() {
@@ -315,6 +352,10 @@ impl AgentConfig {
 
     pub fn token_path(&self) -> PathBuf {
         self.run_dir().join("agent.token")
+    }
+
+    pub fn auth_path(&self) -> PathBuf {
+        self.run_dir().join("agent.auth.json")
     }
 
     /// 安装根这个站点的任务目录：任务输出 `<编号>.log` 和结果 `<编号>.result.json`。
@@ -413,7 +454,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("deploy-agent-config-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let cfg = AgentConfig::load(&root, None).unwrap();
-        assert_eq!((cfg.listen.to_string().as_str(), cfg.mock_ping_schema), ("127.0.0.1:8600", None));
+        assert_eq!((cfg.listen.to_string().as_str(), cfg.mock_ping_schema), ("0.0.0.0:8600", None));
         let default_text = std::fs::read_to_string(cfg.toml_path()).unwrap();
         assert!(default_text.contains("--apply"), "缺省文件写了说明");
         assert!(!default_text.contains("mock_ping_schema"), "自检用的开关不写进缺省文件");

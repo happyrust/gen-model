@@ -110,20 +110,64 @@ struct AuthBucket {
     recent: VecDeque<Instant>,
 }
 
+const SESSION_TTL_SECS: u64 = 7 * 24 * 3600;
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedAuth {
+    username: String,
+    password: String,
+}
+
 struct AuthState {
     path: std::path::PathBuf,
+    auth_path: std::path::PathBuf,
     hash: Option<TokenHash>,
     mtime: Option<SystemTime>,
+    auth_mtime: Option<SystemTime>,
+    username: String,
+    password: String,
+    revoked_sessions: VecDeque<TokenHash>,
     failures: HashMap<IpAddr, AuthBucket>,
 }
 
 impl AuthState {
-    /// 令牌文件变了（`rotate-token`）就重读。
+    /// 令牌文件或账号文件变了就重读。
     fn refresh(&mut self) {
         let m = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
         if m != self.mtime || self.hash.is_none() {
             self.mtime = m;
             self.hash = token::read(&self.path).ok().map(|t| t.hash());
+        }
+        let am = std::fs::metadata(&self.auth_path).and_then(|m| m.modified()).ok();
+        if am.is_some() && am != self.auth_mtime {
+            self.auth_mtime = am;
+            if let Ok(text) = std::fs::read_to_string(&self.auth_path) {
+                if let Ok(p) = serde_json::from_str::<PersistedAuth>(&text) {
+                    if !p.username.trim().is_empty() && !p.password.is_empty() {
+                        self.username = p.username.trim().to_string();
+                        self.password = p.password;
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_revoked(&self, presented: &str) -> bool {
+        let h = TokenHash::of(presented);
+        self.revoked_sessions.iter().any(|x| x == &h)
+    }
+
+    fn revoke(&mut self, presented: &str) {
+        let h = TokenHash::of(presented);
+        if !self.revoked_sessions.contains(&h) {
+            if self.revoked_sessions.len() >= 1024 {
+                self.revoked_sessions.pop_front();
+            }
+            self.revoked_sessions.push_back(h);
         }
     }
 
@@ -171,6 +215,8 @@ pub(crate) struct Site {
     /// 登记的名字（= 建站点时的工程名），带站点的路径认的就是它。安装根这个站点不登记，是 `None`：它的名字随它自己的工程名。
     name: Option<String>,
     pub(crate) mock: bool,
+    /// 只看驱动：不起停、不改配置、不生成模型、不开关增量同步。
+    pub(crate) read_only: bool,
     can_stop_single: bool,
     label: &'static str,
     backend: Mutex<Box<dyn AgentBackend>>,
@@ -199,6 +245,7 @@ impl Site {
         Site {
             name,
             mock: backend.is_mock(),
+            read_only: backend.is_read_only(),
             can_stop_single: backend.can_stop_single_service(),
             label: backend.label(),
             backend: Mutex::new(backend),
@@ -808,7 +855,17 @@ pub(crate) async fn start_agent_with_guard(
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (listen_ctrl_tx, listen_ctrl_rx) = tokio_mpsc::unbounded_channel();
     let instance = format!("{}-{}", timefmt::stamp(SystemTime::now()), std::process::id());
-    let auth = AuthState { path: config.token_path(), hash: None, mtime: None, failures: HashMap::new() };
+    let auth = AuthState {
+        path: config.token_path(),
+        auth_path: config.auth_path(),
+        hash: None,
+        mtime: None,
+        auth_mtime: None,
+        username: config.auth.username.clone(),
+        password: config.auth.password.clone(),
+        revoked_sessions: VecDeque::new(),
+        failures: HashMap::new(),
+    };
     let startup_exe_path = std::env::current_exe().ok();
     let (startup_exe_sha256, startup_exe_bytes) = startup_exe_path
         .as_ref()
@@ -1387,11 +1444,17 @@ fn is_public_head(req: &Request) -> bool {
     if req.method == "OPTIONS" {
         return true;
     }
-    // 带站点的写法没有不要令牌的：一律先过鉴权，再认站点名字（不然不带令牌就能试出站点叫什么）
-    if req.method != "GET" || req.site.is_some() {
+    if req.site.is_some() {
         return false;
     }
     let clean = req.path.trim_end_matches('/');
+    if req.method == "POST" && clean == proto::paths::AUTH_LOGIN {
+        return true;
+    }
+    // 带站点的写法没有不要令牌的：一律先过鉴权，再认站点名字（不然不带令牌就能试出站点叫什么）
+    if req.method != "GET" {
+        return false;
+    }
     matches!(clean, "" | "/index.html" | "/dashboard" | "/v1/ping")
 }
 
@@ -1485,6 +1548,9 @@ fn allowed(segs: &[&str]) -> Option<&'static str> {
     }
     Some(match segs {
         [] | ["index.html"] | ["dashboard"] => "GET",
+        ["v1", "auth", "login"] | ["v1", "auth", "logout"] => "POST",
+        ["v1", "auth", "me"] => "GET",
+        ["v1", "auth", "password"] => "PUT",
         ["v1", "ping"] | ["v1", "info"] | ["v1", "status"] | ["v1", "logs"] | ["v1", "logs", _] | ["v1", "notices"] | ["v1", "dbnums"] | ["v1", "rooms"] | ["v1", "config"] | ["v1", "fs", "probe"] | ["v1", "e3d", "projects"] | ["v1", "e3d", "mdbs"] | ["v1", "services", "versions"] => "GET",
         ["v1", "jobs"] | ["v1", "sites"] => "GET, POST",
         ["v1", "sites", "new-defaults"] => "GET",
@@ -1500,7 +1566,8 @@ fn allowed(segs: &[&str]) -> Option<&'static str> {
         | ["v1", "debug", "fault"]
         | ["v1", "debug", "fixture"] => "POST",
         ["v1", "services", "upload"] => "PUT",
-        ["v1", "config", "project"] | ["v1", "config", "services"] => "PUT",
+        ["v1", "config", "project"] | ["v1", "config", "services"] | ["v1", "config", "rooms"] => "PUT",
+        ["v1", "config", "rooms", "preview"] => "POST",
         // 服务守护（规范 045）
         ["v1", "watchdog"] => "GET, PUT",
         ["v1", "watchdog", "resume"] => "POST",
@@ -1523,8 +1590,8 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
     // 带站点的写法（`req.path` 已经去掉了站点那一段）：先认出是哪个站点，往下和不带站点走同一张路由表。
     let site = match req.site.as_deref() {
         None => sh.default_site.clone(),
-        // `/v1/ping`、`/v1/sites…` 答的是代理自己，没有带站点的写法
-        Some(_) if matches!(segs.as_slice(), ["v1", "ping"] | ["v1", "sites", ..] | ["v1", "broker", ..]) => return err(404, code::NOT_FOUND, "没有这个端点"),
+        // `/v1/ping`、`/v1/sites…`、`/v1/auth…`、`/v1/broker…` 答的是代理自己，没有带站点的写法
+        Some(_) if matches!(segs.as_slice(), ["v1", "ping"] | ["v1", "sites", ..] | ["v1", "auth", ..] | ["v1", "broker", ..]) => return err(404, code::NOT_FOUND, "没有这个端点"),
         Some(seg) => match site_by_segment(sh, seg).await {
             Ok(site) => site,
             Err(resp) => return resp,
@@ -1552,6 +1619,10 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
     }
     let mock = site.mock;
     match (m, segs.as_slice()) {
+        ("POST", ["v1", "auth", "login"]) => h_auth_login(sh, &req).await,
+        ("POST", ["v1", "auth", "logout"]) => h_auth_logout(sh, &req),
+        ("GET", ["v1", "auth", "me"]) => h_auth_me(sh, &req),
+        ("PUT", ["v1", "auth", "password"]) => h_auth_password(sh, &req).await,
         ("GET", ["v1", "info"]) => h_info(sh, site),
         ("GET", ["v1", "sites"]) => h_sites(sh).await,
         ("POST", ["v1", "sites"]) => h_create_site(sh, &req).await,
@@ -1584,6 +1655,8 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
             Err(r) => r,
         },
         ("PUT", ["v1", "config", "services"]) => h_config_services(sh, site, &req).await,
+        ("PUT", ["v1", "config", "rooms"]) => h_config_rooms(sh, site, &req).await,
+        ("POST", ["v1", "config", "rooms", "preview"]) => h_config_rooms_preview(sh, site, &req).await,
         ("GET", ["v1", "services", "versions"]) => h_services_versions(sh).await,
         ("PUT", ["v1", "services", "upload"]) => h_services_upload(sh, &mut req).await,
         ("POST", ["v1", "services", "compare-path"]) => h_services_compare_path(sh, &req).await,
@@ -2048,6 +2121,10 @@ async fn h_create_site(sh: &Arc<Shared>, req: &Request) -> Response {
         database_password: body.services.database_password.clone(),
         room_enabled: body.services.room_enabled,
         room_key_words: body.services.room_key_words.clone(),
+        room_noun: body.services.room_noun.clone(),
+        room_panel_depth: body.services.room_panel_depth,
+        room_extract_rule: body.services.room_extract_rule.clone(),
+        room_name_rule: body.services.room_name_rule.clone(),
     };
     // 不读盘就能查的：端口不是 0、四个不重复，主机、用户、房间关键字合规矩。
     // 和代理的端口撞不撞留给下面的占用表查（那边报的是「冲突」，和撞了别的站点一个说法）
@@ -2057,8 +2134,10 @@ async fn h_create_site(sh: &Arc<Shared>, req: &Request) -> Response {
     // 所填的 MDB 这个工程里有没有：读得出清单、里面没有才拦。读不出来的（没有这个工程、系统库解不开、60 秒没读完）
     // 和不许探测的目录（`browse_roots`）不在这里拦。放在拿锁之前：头一次解一个大工程的系统库要些时间，
     // 页面的下拉框读过的话，这里用的是留着的那一份
-    if fsx::check_path(&project.e3d_root).is_ok() && browse_allowed(sh, &project.e3d_root) {
-        let (e3d_root, mdb) = (project.e3d_root.clone(), stackcfg::mdb_of(&project).to_string());
+    if let Ok(e3d_root) = fsx::check_and_normalize_path(&project.e3d_root)
+        && browse_allowed(sh, &e3d_root)
+    {
+        let mdb = stackcfg::mdb_of(&project).to_string();
         let folder = if project.dir.is_empty() { project.name.clone() } else { project.dir.clone() };
         let missing = tokio::time::timeout(Duration::from_secs(60), tokio::task::spawn_blocking(move || e3d_list::mdb_missing(Path::new(&e3d_root), &folder, &mdb))).await;
         if let Ok(Ok(Some(msg))) = missing {
@@ -2507,9 +2586,18 @@ async fn authorized_async(sh: &Arc<Shared>, req: &Request) -> bool {
         });
         let mut a = lock(&s.auth);
         a.refresh();
-        match a.hash {
+        let Some(p) = presented.filter(|p| !p.is_empty()) else {
             // 没带也照样算一次哈希、比一次，耗时和带了错的一样
-            Some(h) => h.matches(presented.unwrap_or("")) && presented.is_some_and(|p| !p.is_empty()),
+            if let Some(h) = a.hash {
+                let _ = h.matches("");
+            }
+            return false;
+        };
+        if a.is_revoked(p) {
+            return false;
+        }
+        match a.hash {
+            Some(h) => token::verify_session_token(&h, p, now_unix_secs()).is_some() || h.matches(p),
             None => false,
         }
     })
@@ -2690,6 +2778,12 @@ pub fn detect_local_lan_ipv4s(listen: std::net::SocketAddr) -> Vec<String> {
     out
 }
 
+/// 返回本机首选局域网 IPv4；仅在无可用局域网网卡时回退到 `127.0.0.1`。
+pub fn default_local_ip() -> String {
+    let any = std::net::SocketAddr::from(([0, 0, 0, 0], 0));
+    detect_local_lan_ipv4s(any).into_iter().next().unwrap_or_else(|| "127.0.0.1".into())
+}
+
 /// `GET /v1/info`。带着站点来的：`name`、`root`、`stack_version`、`backend`、`mock` 说的是那个站点，`caps` 是带着这个站点的路径能用的那些
 /// （随后端变的几项看它的后端；升级那一组只对默认站点做，别的站点不报）；其余说的是代理自己，哪个站点都一样。
 fn h_info(sh: &Shared, site: &Site) -> Response {
@@ -2725,6 +2819,7 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         proto::CAP_UPGRADE,
         // 交清单时只要「这次真要换、盘上又没有」的内容（设计 4.4）。面板看到它才敢直接交整份清单。
         proto::CAP_UPGRADE_SKIP_INSTALLED,
+        "auth.v1",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -2764,6 +2859,112 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
             lan_ips,
         },
     )
+}
+
+async fn h_auth_login(sh: &Arc<Shared>, req: &Request) -> Response {
+    let body: proto::LoginRequest = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let username = body.username.trim().to_string();
+    let password = body.password;
+    if username.is_empty() || password.is_empty() {
+        return err(400, code::BAD_REQUEST, "用户名和密码不能为空");
+    }
+    let s = sh.clone();
+    let u = username.clone();
+    let issued = tokio::task::spawn_blocking(move || {
+        let mut a = lock(&s.auth);
+        a.refresh();
+        let ok = token::verify_credentials(&a.username, &a.password, &u, &password);
+        if !ok {
+            return None;
+        }
+        let secret = a.hash?;
+        let tok = token::issue_session_token(&secret, &a.username, now_unix_secs(), SESSION_TTL_SECS);
+        Some((a.username.clone(), tok))
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some((authed_user, tok)) = issued else {
+        let (count, should_delay) = lock(&sh.auth).record_failure(req.peer.ip(), sh.cfg.unauthorized_burst);
+        if count <= sh.cfg.unauthorized_burst as usize || count % 20 == 0 {
+            sh.audit(req, "auth.login_failed", serde_json::json!({ "username": username, "count_1min": count }), None, None, "unauthorized");
+        }
+        if should_delay && !sh.cfg.unauthorized_delay.is_zero() {
+            tokio::time::sleep(sh.cfg.unauthorized_delay.min(Duration::from_millis(300))).await;
+        }
+        return err(401, code::UNAUTHORIZED, "账号或密码不对");
+    };
+    sh.audit(req, "auth.login", serde_json::json!({ "username": authed_user }), None, None, "ok");
+    json(
+        200,
+        &proto::LoginResponse {
+            schema: proto::SCHEMA,
+            agent_version: AGENT_VERSION.into(),
+            username: authed_user,
+            token: tok,
+            expires_in_secs: SESSION_TTL_SECS,
+        },
+    )
+}
+
+fn h_auth_logout(sh: &Arc<Shared>, req: &Request) -> Response {
+    if let Some(presented) = req.header("authorization").and_then(|v| {
+        let (scheme, rest) = v.trim().split_once(' ')?;
+        scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
+    }) {
+        lock(&sh.auth).revoke(presented);
+    }
+    sh.audit(req, "auth.logout", serde_json::json!({}), None, None, "ok");
+    json(200, &OkResponse { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), ok: true })
+}
+
+fn h_auth_me(sh: &Arc<Shared>, req: &Request) -> Response {
+    let presented = req.header("authorization").and_then(|v| {
+        let (scheme, rest) = v.trim().split_once(' ')?;
+        scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
+    });
+    let mut a = lock(&sh.auth);
+    a.refresh();
+    let username = presented
+        .and_then(|p| a.hash.and_then(|h| token::verify_session_token(&h, p, now_unix_secs())))
+        .unwrap_or_else(|| a.username.clone());
+    json(200, &proto::AuthMeResponse { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), username })
+}
+
+async fn h_auth_password(sh: &Arc<Shared>, req: &Request) -> Response {
+    let body: proto::ChangePasswordRequest = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    if body.new_password.is_empty() || body.new_password.len() > 256 {
+        return err(400, code::BAD_REQUEST, "新密码不能为空且不能超过 256 个字符");
+    }
+    let s = sh.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<(), &'static str> {
+        let mut a = lock(&s.auth);
+        a.refresh();
+        if !token::verify_credentials(&a.username, &a.password, &a.username, &body.current_password) {
+            return Err("当前密码不对");
+        }
+        let persisted = PersistedAuth { username: a.username.clone(), password: body.new_password.clone() };
+        let bytes = serde_json::to_vec_pretty(&persisted).map_err(|_| "序列化账号配置失败")?;
+        token::write_protected_bytes(&a.auth_path, &bytes, s.cfg.protect_token_file).map_err(|_| "保存新密码失败")?;
+        a.password = body.new_password;
+        a.auth_mtime = std::fs::metadata(&a.auth_path).and_then(|m| m.modified()).ok();
+        Ok(())
+    })
+    .await;
+    match res {
+        Ok(Ok(())) => {
+            sh.audit(req, "auth.password_change", serde_json::json!({}), None, None, "ok");
+            json(200, &OkResponse { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), ok: true })
+        }
+        Ok(Err(msg)) => err(401, code::UNAUTHORIZED, msg),
+        Err(_) => err(500, code::INTERNAL, "修改密码任务失败"),
+    }
 }
 
 /// `GET /v1/status?since=<seq>&summary=0|1`：`since` 等于当前 `seq` 时挂着，`seq` 一变马上回；25 秒还没变回 304。
@@ -2990,9 +3191,9 @@ fn plan(jr: &JobRequest) -> Result<(String, Vec<BackendCommand>), String> {
         _ => Err("要给 args.service：database、backend、rs_server、frontend 之一".to_string()),
     };
     let dbnums = || match &jr.args.dbnums {
-        Some(d) if !d.is_empty() && d.len() <= 200 && d.iter().all(|x| *x > 0) => Ok(d.clone()),
+        Some(d) if !d.is_empty() && d.len() <= 2000 && d.iter().all(|x| *x > 0) => Ok(d.clone()),
         Some(d) if d.is_empty() => Err("没有勾选库：args.dbnums 是空的".to_string()),
-        Some(_) => Err("args.dbnums 要是 1–200 个正整数".to_string()),
+        Some(_) => Err("args.dbnums 要是 1–2000 个正整数".to_string()),
         None => Err("要给 args.dbnums（库号列表）".to_string()),
     };
     let force = jr.args.force.unwrap_or(false);
@@ -3034,6 +3235,16 @@ async fn submit_job(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request, jr: JobRe
     if jr.kind.is_upgrade() && !site.is_default() {
         sh.audit(req, &action, args, None, Some(jr.confirm), "not_supported");
         return default_site_only(site);
+    }
+    // 只看、以及真实模式下的按库预览/单次增量：在建任务之前拒掉。
+    // 否则会占住唯一的 active 槽位，驱动只回一条不命中拒单关键字的提示，任务干等 120 秒后被标成 lost。
+    if site.read_only {
+        sh.audit(req, &action, args, None, Some(jr.confirm), "not_supported");
+        return err(501, code::NOT_SUPPORTED, "这套是只看的部署：代理不起停、不改配置、不生成模型");
+    }
+    if !site.mock && matches!(jr.kind, JobKindName::PreviewUpdate | JobKindName::IncrementalUpdate) {
+        sh.audit(req, &action, args, None, Some(jr.confirm), "not_supported");
+        return err(501, code::NOT_SUPPORTED, "真实模式下不支持按库预览或单次增量更新任务，请使用「增量同步」开关（/v1/queue/pause|resume）");
     }
     let (label, chain) = match plan(&jr) {
         Ok(p) => p,
@@ -3302,6 +3513,10 @@ fn spawn_upgrade_job(sh: Arc<Shared>, site: Arc<Site>, id: u64, jr: JobRequest) 
 /// `POST /v1/queue/pause|resume`：等后端确认（快照里的 `queue_paused` 变过来）最多 20 秒；仅严重错误/队列拒绝通知才判 `rejected`。
 async fn h_queue(sh: &Arc<Shared>, site: &Site, req: &Request, on: bool) -> Response {
     let action = if on { "queue.resume" } else { "queue.pause" };
+    if site.read_only {
+        sh.audit(req, action, serde_json::json!({}), None, None, "not_supported");
+        return err(501, code::NOT_SUPPORTED, "这套是只看的部署，不支持开关增量同步");
+    }
     let stack = site.stack();
     if !stack.as_ref().is_some_and(|s| s.backend_ok()) {
         sh.audit(req, action, serde_json::json!({}), None, None, "backend_down");
@@ -3332,9 +3547,13 @@ async fn h_queue(sh: &Arc<Shared>, site: &Site, req: &Request, on: bool) -> Resp
             .into_iter()
             .map(|(_, n)| n)
             .find(|n| {
-                n.kind == NoticeKind::Error
-                    || (n.kind == NoticeKind::Warning
-                        && (n.title.contains("增量同步") || n.title.contains("队列") || n.message.contains("拒绝")))
+                let queue_related = n.title.contains("增量同步")
+                    || n.title.contains("队列")
+                    || n.title.contains("只看")
+                    || n.message.contains("拒绝")
+                    || n.message.contains("不开关队列")
+                    || n.message.contains("/api/v1/queue/");
+                matches!(n.kind, NoticeKind::Error | NoticeKind::Warning) && queue_related
             });
         if let Some(n) = refused {
             sh.audit(req, action, serde_json::json!({}), None, None, "rejected");
@@ -3518,6 +3737,227 @@ async fn h_config_services(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) ->
     }
 }
 
+/// `PUT /v1/config/rooms`：单独修改房间开关与认定规则，**不要求停止服务或重新部署**。
+/// 1) 校验输入；2) 若后端正在运行，先热推送到 `PUT /api/v1/rooms/rule`（校验正则并即时更新内存规则）；
+/// 3) 写入 `stack.toml`（`[backend.config_set]`）与 `work/backend/DbOption.toml`；
+/// 4) 刷新状态快照。改完后用户在面板点「重新初始化房间模型」即可按新规则重建。
+async fn h_config_rooms(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Response {
+    let u: stackcfg::RoomsRuleUpdate = match parse_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let checked = match stackcfg::check_rooms_rule_update(&u) {
+        Ok(c) => c,
+        Err(msg) => {
+            sh.audit(req, "config.rooms", serde_json::Value::Null, None, None, "bad_request");
+            return err(400, code::BAD_REQUEST, msg);
+        }
+    };
+    let _g = site.submit.lock().await;
+    if let Some(id) = site.active_job_id() {
+        sh.audit(req, "config.rooms", serde_json::Value::Null, None, None, "busy");
+        return busy(id);
+    }
+
+    let mut applied_live = false;
+    let note: String;
+    let stack = site.stack();
+    let backend_running = stack.as_ref().is_some_and(|s| s.backend_ok());
+    let backend_port = stack
+        .as_ref()
+        .and_then(|s| s.services.iter().find(|svc| svc.svc == SvcName::Backend).map(|svc| svc.port))
+        .filter(|&p| p > 0)
+        .unwrap_or(8022);
+
+    if site.mock {
+        applied_live = backend_running;
+        note = if applied_live {
+            "房间规则已保存并同步到运行中的后端；点击「重新初始化房间模型」使其生效".into()
+        } else {
+            "房间规则已保存；后端启动后生效".into()
+        };
+    } else {
+        if backend_running {
+            let mut payload = serde_json::Map::new();
+            if let Some(on) = checked.enabled {
+                payload.insert("enabled".into(), serde_json::Value::Bool(on));
+            }
+            if let Some(words) = &checked.key_words {
+                payload.insert("key_words".into(), serde_json::json!(words));
+            }
+            if let Some(noun) = &checked.room_noun {
+                payload.insert("room_noun".into(), serde_json::Value::String(noun.clone()));
+            }
+            if let Some(depth) = checked.panel_depth {
+                payload.insert("panel_depth".into(), serde_json::json!(depth));
+            }
+            if let Some(extract) = &checked.extract_rule {
+                payload.insert("extract_rule".into(), serde_json::Value::String(extract.clone()));
+            }
+            if let Some(rule) = &checked.name_rule {
+                payload.insert("name_rule".into(), serde_json::Value::String(rule.clone()));
+            }
+            let body_str = serde_json::Value::Object(payload).to_string();
+            match send_backend_json("PUT", backend_port, "/api/v1/rooms/rule", &body_str, Duration::from_secs(10)).await {
+                Ok((status, _)) if (200..300).contains(&status) => {
+                    applied_live = true;
+                    note = "房间规则已保存并热更新到后端；点击「重新初始化房间模型」按新规则重建".into();
+                }
+                Ok((404, _)) => {
+                    applied_live = false;
+                    note = "房间规则已写入配置；当前后端版本较旧，不支持热更新，需重启后端后生效".into();
+                }
+                Ok((status, body)) => {
+                    let msg = serde_json::from_str::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|v| v.get("message").or_else(|| v.get("error")).and_then(|x| x.as_str()).map(str::to_string))
+                        .unwrap_or_else(|| format!("后端拒绝了房间规则更新（HTTP {status}）"));
+                    sh.audit(req, "config.rooms", serde_json::Value::Null, None, None, "backend_rejected");
+                    let out_status = if status == 400 { 400 } else { 409 };
+                    let c = if status == 400 { code::BAD_REQUEST } else { code::REJECTED };
+                    return err(out_status, c, msg);
+                }
+                Err(e) => {
+                    sh.audit(req, "config.rooms", serde_json::Value::Null, None, None, "backend_error");
+                    return err(502, code::INTERNAL, format!("通知运行中后端更新房间规则失败：{e}"));
+                }
+            }
+        } else {
+            note = "房间规则已保存并同步到后端配置；后端下次启动时生效".into();
+        }
+
+        let toml_path = site_paths::stack_toml(&site.root);
+        let checked_c = checked.clone();
+        match tokio::task::spawn_blocking(move || stackcfg::update_rooms_toml(&toml_path, &checked_c)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => {
+                sh.audit(req, "config.rooms", serde_json::Value::Null, None, None, "bad_request");
+                return err(400, code::BAD_REQUEST, msg);
+            }
+            Err(e) => return err(500, code::INTERNAL, format!("保存房间规则失败：{e}")),
+        }
+    }
+
+    sh.audit(
+        req,
+        "config.rooms",
+        serde_json::json!({
+            "enabled": checked.enabled,
+            "key_words": checked.key_words,
+            "room_noun": checked.room_noun,
+            "panel_depth": checked.panel_depth,
+            "extract_rule": checked.extract_rule,
+            "name_rule": checked.name_rule,
+            "applied_live": applied_live,
+        }),
+        None,
+        None,
+        "ok",
+    );
+    site.backend_send(BackendCommand::RefreshNow);
+    json(
+        200,
+        &serde_json::json!({
+            "schema": proto::SCHEMA,
+            "agent_version": AGENT_VERSION,
+            "ok": true,
+            "applied_live": applied_live,
+            "message": note,
+        }),
+    )
+}
+
+/// `POST /v1/config/rooms/preview`：只读预览当前表单里的房间筛选与房间号提取规则，不写盘、不改现行规则。
+async fn h_config_rooms_preview(_sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Response {
+    let u: stackcfg::RoomsRuleUpdate = match parse_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let checked = match stackcfg::check_rooms_rule_update(&u) {
+        Ok(c) => c,
+        Err(msg) => return err(400, code::BAD_REQUEST, msg),
+    };
+    let stack = site.stack();
+    let backend_running = stack.as_ref().is_some_and(|s| s.backend_ok());
+    let backend_port = stack
+        .as_ref()
+        .and_then(|s| s.services.iter().find(|svc| svc.svc == SvcName::Backend).map(|svc| svc.port))
+        .filter(|&p| p > 0)
+        .unwrap_or(8022);
+
+    if site.mock {
+        let noun = checked.room_noun.unwrap_or_else(|| "FRMW".into());
+        let depth = checked.panel_depth.unwrap_or(2);
+        let kws = checked.key_words.unwrap_or_else(|| vec!["-R-".into()]);
+        let mock_names = [
+            ("24381_5062", "/03UJA12-ARCH-30-R-UJA10·30001", 1usize),
+            ("24381_5080", "/03UJA12-ARCH-30-R-UJA10·30002", 1),
+            ("24381_5088", "/03UJA12-ARCH-30-R-UJA12·30101-1", 1),
+            ("24381_5104", "/03UJA12-ARCH-30-R-UJA12·30101-2", 1),
+            ("24381_1164", "/1RX-RM01-R972", 3),
+        ];
+        let mut samples = Vec::new();
+        for (refno, name, panels) in mock_names {
+            if kws.iter().any(|kw| !kw.is_empty() && name.contains(kw.as_str())) {
+                let room_num = name.rsplit('-').next().unwrap_or_default().to_string();
+                samples.push(serde_json::json!({ "refno": refno, "name": name, "room_num": room_num, "panels": panels }));
+            }
+        }
+        let n = samples.len();
+        return json(
+            200,
+            &serde_json::json!({
+                "schema": proto::SCHEMA,
+                "agent_version": AGENT_VERSION,
+                "rule": { "room_noun": noun, "panel_depth": depth, "key_words": kws, "extract_rule": checked.extract_rule, "name_rule": checked.name_rule },
+                "funnel": { "candidates": mock_names.len(), "keyword_hits": n, "compliant": n },
+                "total_matched": n,
+                "samples": samples,
+                "rejected": [],
+            }),
+        );
+    }
+
+    if !backend_running {
+        return err(409, code::BACKEND_DOWN, "后端未运行，无法扫描模型预览；请先启动后端");
+    }
+
+    let mut payload = serde_json::Map::new();
+    if let Some(words) = &checked.key_words {
+        payload.insert("key_words".into(), serde_json::json!(words));
+    }
+    if let Some(noun) = &checked.room_noun {
+        payload.insert("room_noun".into(), serde_json::Value::String(noun.clone()));
+    }
+    if let Some(depth) = checked.panel_depth {
+        payload.insert("panel_depth".into(), serde_json::json!(depth));
+    }
+    if let Some(extract) = &checked.extract_rule {
+        payload.insert("extract_rule".into(), serde_json::Value::String(extract.clone()));
+    }
+    if let Some(rule) = &checked.name_rule {
+        payload.insert("name_rule".into(), serde_json::Value::String(rule.clone()));
+    }
+    let body_str = serde_json::Value::Object(payload).to_string();
+    match send_backend_json("POST", backend_port, "/api/v1/rooms/rule/preview", &body_str, Duration::from_secs(30)).await {
+        Ok((status, body)) if (200..300).contains(&status) => match serde_json::from_str::<serde_json::Value>(&body) {
+            Ok(v) => json(200, &v),
+            Err(e) => err(502, code::INTERNAL, format!("后端返回的预览结果无法解析：{e}")),
+        },
+        Ok((404, _)) => err(409, code::REJECTED, "当前后端版本较旧，不支持房间号规则预览，请先升级后端"),
+        Ok((status, body)) => {
+            let msg = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v.get("message").or_else(|| v.get("error")).and_then(|x| x.as_str()).map(str::to_string))
+                .unwrap_or_else(|| format!("预览失败（HTTP {status}）"));
+            let out_status = if status == 400 { 400 } else { 409 };
+            let c = if status == 400 { code::BAD_REQUEST } else { code::REJECTED };
+            err(out_status, c, msg)
+        }
+        Err(e) => err(502, code::INTERNAL, format!("请求后端预览房间规则失败：{e}")),
+    }
+}
+
 /// 配了 `browse_roots` 时，`path` 在不在它们（和安装根）之下；没配就哪里都行。
 fn browse_allowed(sh: &Shared, path: &str) -> bool {
     if sh.cfg.browse_roots.is_empty() {
@@ -3525,18 +3965,19 @@ fn browse_allowed(sh: &Shared, path: &str) -> bool {
     }
     let mut allowed: Vec<PathBuf> = sh.cfg.browse_roots.iter().map(|r| r.trim()).filter(|r| !r.is_empty()).map(PathBuf::from).collect();
     allowed.push(sh.cfg.root.clone());
-    let t_norm = path.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+    let t_norm = fsx::normalize_path(path).replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
     allowed.iter().any(|base| {
-        let b_norm = base.display().to_string().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+        let b_norm = fsx::normalize_path(&base.display().to_string()).replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
         !b_norm.is_empty() && (t_norm == b_norm || t_norm.starts_with(&format!("{b_norm}\\")))
     })
 }
 
 async fn h_probe(sh: &Arc<Shared>, req: &Request) -> Response {
-    let path = req.query("path").unwrap_or("").to_string();
-    if let Err(msg) = fsx::check_path(&path) {
-        return err(400, code::BAD_REQUEST, msg);
-    }
+    let raw_path = req.query("path").unwrap_or("").to_string();
+    let path = match fsx::check_and_normalize_path(&raw_path) {
+        Ok(p) => p,
+        Err(msg) => return err(400, code::BAD_REQUEST, msg),
+    };
     if !browse_allowed(sh, &path) {
         return err(403, code::BAD_REQUEST, "该路径不在允许探测的 browse_roots 范围内");
     }
@@ -3551,10 +3992,10 @@ async fn h_probe(sh: &Arc<Shared>, req: &Request) -> Response {
     }
 }
 
-/// `root` 参数：完整路径、不收 UNC，配了 `browse_roots` 时要在里面。
+/// `root` 参数：完整本地路径或网络共享 UNC 路径，不收设备路径；配了 `browse_roots` 时要在里面。
 fn e3d_root_param(sh: &Shared, req: &Request) -> Result<String, Response> {
     let root = req.query("root").unwrap_or("").trim().to_string();
-    fsx::check_path(&root).map_err(|msg| err(400, code::BAD_REQUEST, msg))?;
+    let root = fsx::check_and_normalize_path(&root).map_err(|msg| err(400, code::BAD_REQUEST, msg))?;
     if !browse_allowed(sh, &root) {
         return Err(err(403, code::BAD_REQUEST, "该路径不在允许探测的 browse_roots 范围内"));
     }
@@ -3746,13 +4187,13 @@ async fn h_services_compare_path(sh: &Arc<Shared>, req: &Request) -> Response {
         Ok(b) => b,
         Err(r) => return r,
     };
-    if let Err(msg) = fsx::check_path(&body.path) {
-        return err(400, code::BAD_REQUEST, msg);
-    }
+    let path = match fsx::check_and_normalize_path(&body.path) {
+        Ok(p) => p,
+        Err(msg) => return err(400, code::BAD_REQUEST, msg),
+    };
     let mgr = sh.svc_upgrade.clone();
     let s = sh.clone();
     let svc_opt = body.service.clone();
-    let path = body.path.clone();
     let stage = body.stage;
     let out = tokio::task::spawn_blocking(move || {
         let extra = allowed_compare_roots(&s);

@@ -1,6 +1,6 @@
 [package]
 name = "deploy-agent"
-version = "0.1.5"
+version = "0.1.6"
 edition.workspace = true
 publish.workspace = true
 description = "部署面板的 stack 代理：无界面，对外提供 HTTP + JSON（协议见 deploy-dash-proto），服务端半边。"

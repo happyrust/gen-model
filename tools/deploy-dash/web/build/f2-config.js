@@ -121,6 +121,25 @@ function openServiceConfig(svc) {
   requestAnimationFrame(() => gotoConfigGroup(svc));
 }
 
+// 房间页里的「房间规则设置…」快捷入口：切到设置页并滚到「后端 → 房间」配置栏
+function openRoomsConfig() {
+  if (curView !== 'config') switchView('config');
+  requestAnimationFrame(() => {
+    const go = () => {
+      const el = byId('cfg-rooms');
+      if (el && !el.classList.contains('hidden')) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        const first = byId('cfg-room-keywords');
+        if (first) first.focus({ preventScroll: true });
+      } else {
+        scrollToConfigGroup('backend');
+      }
+    };
+    const pending = cfgLoading;
+    if (pending) pending.then(go); else go();
+  });
+}
+
 function setSelectValueWithFallback(id, val, defVal) {
   const sel = byId(id);
   if (!sel) return;
@@ -192,44 +211,404 @@ function roomKeywordsError(words) {
   }
   return '';
 }
+function roomNounError(raw) {
+  const s = String(raw == null ? '' : raw).trim().toUpperCase();
+  if (!s) return '';
+  if (s.length > 16 || !/^[A-Z0-9_]+$/.test(s)) return '房间节点类型须为 1~16 位字母或数字（如 FRMW、SBFR）';
+  return '';
+}
+function roomPanelDepthError(raw) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (!s) return '';
+  const n = Number(s);
+  if (!Number.isInteger(n) || n < 1 || n > 8) return '面板搜索层数须为 1 到 8 之间的整数';
+  return '';
+}
+function roomNameRuleError(raw, label) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (!s) return '';
+  const name = label || '房间号命名正则';
+  if ([...s].length > 256) return `${name}太长（最多 256 个字符）`;
+  if (/[\x00-\x1f\x7f]/.test(s)) return `${name}不能含控制字符`;
+  try { new RegExp(s); } catch (e) { return `${name}不合法：${e && e.message ? e.message : s}`; }
+  return '';
+}
 // 要并进 PUT /v1/config/services 的房间那几项。开关每次都写：站点的选择记在 stack.toml 里，重建工作目录也不丢。
 // 关键字改了才写，不把模板的缺省值钉进站点配置；空着的时候，房间关着、或本来就不知道关键字，就不写也不算错。
-// loaded 是读到的 { enabled, key_words }。返回 { body, err, changed }：changed 是和读到的比有没有改。
-function roomsUpdate(loaded, on, words) {
+// loaded 是读到的 { enabled, key_words, room_noun?, panel_depth?, extract_rule?, name_rule? }。
+// 返回 { body, apiBody, err, changed }：body 给 PUT /v1/config/services，apiBody 给 PUT /v1/config/rooms。
+function roomsUpdate(loaded, on, words, ruleOpts) {
   const old = Array.isArray(loaded.key_words) ? loaded.key_words : [];
   const skip = !words.length && (!on || !old.length);
-  const err = skip ? '' : roomKeywordsError(words);
-  if (err) return { body: {}, err, changed: false };
+  let err = skip ? '' : roomKeywordsError(words);
+  const hasRuleOpts = !!ruleOpts;
+  const noun = hasRuleOpts ? String(ruleOpts.room_noun == null ? '' : ruleOpts.room_noun).trim().toUpperCase() : '';
+  const depthRaw = hasRuleOpts ? String(ruleOpts.panel_depth == null ? '' : ruleOpts.panel_depth).trim() : '';
+  const extractRule = hasRuleOpts ? String(ruleOpts.extract_rule == null ? '' : ruleOpts.extract_rule).trim() : null;
+  const nameRule = hasRuleOpts ? String(ruleOpts.name_rule == null ? '' : ruleOpts.name_rule).trim() : null;
+  if (!err && hasRuleOpts && on) {
+    err = roomNounError(noun)
+      || roomPanelDepthError(depthRaw)
+      || roomNameRuleError(extractRule, '房间号提取正则')
+      || roomNameRuleError(nameRule, '房间号命名正则');
+  }
+  if (err) return { body: {}, apiBody: {}, err, changed: false };
   const body = { room_enabled: on };
+  const apiBody = { enabled: on };
   if (!skip && words.join('\n') !== old.join('\n')) body.room_key_words = words;
-  return { body, err: '', changed: on !== (loaded.enabled !== false) || !!body.room_key_words };
+  if (!skip) apiBody.key_words = words;
+  let ruleChanged = false;
+  if (hasRuleOpts) {
+    const oldNoun = String(loaded.room_noun || '').trim().toUpperCase();
+    const oldDepth = loaded.panel_depth != null && loaded.panel_depth > 0 ? String(loaded.panel_depth) : '';
+    const oldExtractRule = loaded.extract_rule == null ? null : String(loaded.extract_rule).trim();
+    const oldNameRule = loaded.name_rule == null ? null : String(loaded.name_rule).trim();
+    if (noun) {
+      apiBody.room_noun = noun;
+      if (noun !== oldNoun) { body.room_noun = noun; ruleChanged = true; }
+    }
+    if (depthRaw) {
+      const depthNum = Number(depthRaw);
+      apiBody.panel_depth = depthNum;
+      if (depthRaw !== oldDepth) { body.room_panel_depth = depthNum; ruleChanged = true; }
+    }
+    if (extractRule !== null && (extractRule !== '' || oldExtractRule !== null)) {
+      apiBody.extract_rule = extractRule;
+      if (extractRule !== (oldExtractRule == null ? '' : oldExtractRule)) { body.room_extract_rule = extractRule; ruleChanged = true; }
+    } else if (extractRule === '' && oldExtractRule === null && ruleOpts.explicit_extract_rule) {
+      apiBody.extract_rule = '';
+      body.room_extract_rule = '';
+      ruleChanged = true;
+    }
+    if (nameRule !== null && (nameRule !== '' || oldNameRule !== null)) {
+      apiBody.name_rule = nameRule;
+      if (nameRule !== (oldNameRule == null ? '' : oldNameRule)) { body.room_name_rule = nameRule; ruleChanged = true; }
+    } else if (nameRule === '' && oldNameRule === null && ruleOpts.explicit_name_rule) {
+      apiBody.name_rule = '';
+      body.room_name_rule = '';
+      ruleChanged = true;
+    }
+  }
+  return { body, apiBody, err: '', changed: on !== (loaded.enabled !== false) || !!body.room_key_words || ruleChanged };
 }
-// 房间一块下面那一行：关着时说关了会怎样；开着时列出这里改不了的其余规则。rule 是后端报的现行规则（status.backend.room_rule）。
+// 房间一块下面那一行：关着时说关了会怎样；开着时说明当前后端生效规则以及无需重新部署的生效方式。
 function roomsConfigNote(on, rule) {
-  if (!on) return '关掉后后端不建房间模型、不算房间归属，房间清单为空；后端重启后生效。';
+  if (!on) return '关掉后后端不建房间模型、不算房间归属，房间清单为空；点「保存房间规则」即可生效。';
   const parts = [];
   if (rule && rule.room_noun) parts.push(`节点类型 ${rule.room_noun}`);
   if (rule && rule.name_rule_text) parts.push(rule.name_rule_text);
   if (rule && rule.panel_depth > 0) parts.push(`面板取房间节点下第 ${rule.panel_depth} 层`);
-  const fixed = parts.length ? `其余规则由后端内置、这里不改：${parts.join('；')}。` : '其余规则由后端内置、这里不改（后端运行后显示）。';
-  return `${fixed}改动在后端重启后生效。`;
+  const cur = parts.length ? `后端当前生效：${parts.join('；')}。` : '';
+  return `${cur}修改房间规则无需重新部署，保存后点「保存并重新初始化房间模型」即可按新规则重建。`;
+}
+const ROOM_RULE_PRESETS = {
+  std_rm: {
+    label: '标准 -RM 模式',
+    enabled: true,
+    room_noun: 'FRMW',
+    panel_depth: 2,
+    key_words: ['-RM'],
+    extract_rule: '',
+    name_rule: '^[A-Z]\\d{3}$'
+  },
+  dash_r_code: {
+    label: '-R- 编码模式',
+    enabled: true,
+    room_noun: 'FRMW',
+    panel_depth: 2,
+    key_words: ['-R-'],
+    extract_rule: '-R-([^-]+)',
+    name_rule: '^[A-Z0-9]+[·.]\\d+$'
+  }
+};
+
+function applyRoomRulePreset(key, prefix) {
+  const preset = ROOM_RULE_PRESETS[key];
+  if (!preset) return;
+  const p = prefix === 'rm' ? 'rm' : 'cfg';
+  const enEl = byId(p + '-room-enabled');
+  if (enEl) enEl.checked = preset.enabled !== false;
+  const kwEl = byId(p + '-room-keywords');
+  if (kwEl) kwEl.value = (preset.key_words || []).join(', ');
+  const nounEl = byId(p + '-room-noun');
+  if (nounEl) nounEl.value = preset.room_noun || '';
+  const depthEl = byId(p + '-room-panel-depth');
+  if (depthEl) depthEl.value = preset.panel_depth ? String(preset.panel_depth) : '';
+  const extractEl = byId(p + '-room-extract-rule');
+  if (extractEl) extractEl.value = preset.extract_rule || '';
+  const ruleEl = byId(p + '-room-name-rule');
+  if (ruleEl) ruleEl.value = preset.name_rule || '';
+  syncRoomsConfig(p);
+  const msg = byId(p + '-room-save-msg');
+  if (msg) {
+    msg.className = 'form-msg field-msg';
+    msg.textContent = `已填入「${preset.label}」，可点「预览房间号」查看匹配效果`;
+  }
+}
+
+function toggleRoomsRulePanel() {
+  const panel = byId('rooms-rule-panel');
+  const btn = byId('rooms-rule-btn');
+  if (!panel) return;
+  const hidden = panel.classList.toggle('hidden');
+  if (btn) btn.textContent = hidden ? '展开规则配置' : '收起规则配置';
+}
+
+let roomsRuleConfigLoading = false;
+async function loadRoomsRuleConfig() {
+  if (roomsRuleConfigLoading) return;
+  const base = activeBase, ep = switchEpoch;
+  roomsRuleConfigLoading = true;
+  try {
+    const res = await api('/v1/config', {}, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
+    if (res && res.rooms) renderRoomsConfig(res.rooms);
+  } catch (_) {
+    // 房间清单页已有自己的错误提示，这里静默容错
+  } finally {
+    roomsRuleConfigLoading = false;
+  }
+}
+
+function renderRoomsPanel(prefix, rooms) {
+  const liveRule = (lastStatus && lastStatus.backend && lastStatus.backend.room_rule) || null;
+  const enEl = byId(prefix + '-room-enabled');
+  if (!enEl) return;
+  enEl.checked = rooms.enabled !== false;
+  const kwEl = byId(prefix + '-room-keywords');
+  if (kwEl) kwEl.value = (rooms.key_words || (liveRule && liveRule.key_words) || []).join(', ');
+  const nounEl = byId(prefix + '-room-noun');
+  if (nounEl) nounEl.value = rooms.room_noun || (liveRule && liveRule.room_noun) || '';
+  const depthEl = byId(prefix + '-room-panel-depth');
+  if (depthEl) depthEl.value = (rooms.panel_depth != null && rooms.panel_depth > 0) ? String(rooms.panel_depth) : ((liveRule && liveRule.panel_depth > 0) ? String(liveRule.panel_depth) : '');
+  const extractEl = byId(prefix + '-room-extract-rule');
+  if (extractEl) {
+    if (rooms.extract_rule !== undefined && rooms.extract_rule !== null) extractEl.value = rooms.extract_rule;
+    else extractEl.value = (liveRule && liveRule.extract_rule) || '';
+  }
+  const ruleEl = byId(prefix + '-room-name-rule');
+  if (ruleEl) {
+    if (rooms.name_rule !== undefined && rooms.name_rule !== null) ruleEl.value = rooms.name_rule;
+    else ruleEl.value = (liveRule && liveRule.name_rule) || '';
+  }
+  syncRoomsConfig(prefix);
 }
 function renderRoomsConfig(rooms) {
   lastConfigRooms = rooms || null;
   setHidden('cfg-rooms', !rooms);
   if (!rooms) return;
-  byId('cfg-room-enabled').checked = rooms.enabled !== false;
-  byId('cfg-room-keywords').value = (rooms.key_words || []).join(', ');
-  syncRoomsConfig();
+  renderRoomsPanel('cfg', rooms);
+  renderRoomsPanel('rm', rooms);
 }
-function syncRoomsConfig() {
-  const on = byId('cfg-room-enabled').checked;
-  byId('cfg-room-keywords').disabled = !on;
-  setText('cfg-room-note', roomsConfigNote(on, lastStatus && lastStatus.backend && lastStatus.backend.room_rule));
+function syncRoomsConfig(prefix) {
+  const p = prefix === 'rm' ? 'rm' : 'cfg';
+  const enEl = byId(p + '-room-enabled');
+  if (!enEl) return;
+  const on = enEl.checked;
+  const kwEl = byId(p + '-room-keywords');
+  if (kwEl) kwEl.disabled = !on;
+  const nounEl = byId(p + '-room-noun');
+  if (nounEl) nounEl.disabled = !on;
+  const depthEl = byId(p + '-room-panel-depth');
+  if (depthEl) depthEl.disabled = !on;
+  const extractEl = byId(p + '-room-extract-rule');
+  if (extractEl) extractEl.disabled = !on;
+  const ruleEl = byId(p + '-room-name-rule');
+  if (ruleEl) ruleEl.disabled = !on;
+  const previewBtn = byId(p === 'rm' ? 'rm-btn-room-preview' : 'btn-room-preview');
+  if (previewBtn) previewBtn.disabled = !on;
+  const reinitBtn = byId(p === 'rm' ? 'rm-btn-room-save-reinit' : 'btn-room-save-reinit');
+  if (reinitBtn) reinitBtn.disabled = !on;
+  setText(p + '-room-note', roomsConfigNote(on, lastStatus && lastStatus.backend && lastStatus.backend.room_rule));
 }
-function readRoomsForm() {
-  if (!lastConfigRooms) return { body: {}, err: '', changed: false };
-  return roomsUpdate(lastConfigRooms, byId('cfg-room-enabled').checked, roomKeywordsParse(byId('cfg-room-keywords').value));
+function readRoomsForm(prefix) {
+  const p = prefix === 'rm' ? 'rm' : 'cfg';
+  const loaded = lastConfigRooms || { enabled: true, key_words: [] };
+  if (!lastConfigRooms && p === 'cfg') return { body: {}, apiBody: {}, err: '', changed: false };
+  const liveRule = (lastStatus && lastStatus.backend && lastStatus.backend.room_rule) || null;
+  const enEl = byId(p + '-room-enabled');
+  const kwEl = byId(p + '-room-keywords');
+  const nounEl = byId(p + '-room-noun');
+  const depthEl = byId(p + '-room-panel-depth');
+  const extractEl = byId(p + '-room-extract-rule');
+  const ruleEl = byId(p + '-room-name-rule');
+  const extractVal = extractEl ? extractEl.value.trim() : '';
+  const ruleVal = ruleEl ? ruleEl.value.trim() : '';
+  const hadLiveExtract = !!(liveRule && liveRule.extract_rule);
+  const hadLiveRule = !!(liveRule && liveRule.name_rule);
+  return roomsUpdate(
+    loaded,
+    enEl ? enEl.checked : true,
+    roomKeywordsParse(kwEl ? kwEl.value : ''),
+    {
+      room_noun: nounEl ? nounEl.value : '',
+      panel_depth: depthEl ? depthEl.value : '',
+      extract_rule: extractVal,
+      explicit_extract_rule: extractVal === '' && hadLiveExtract,
+      name_rule: ruleVal,
+      explicit_name_rule: ruleVal === '' && hadLiveRule
+    }
+  );
+}
+
+let roomRulePreviewing = false;
+async function previewRoomRules(prefix) {
+  if (roomRulePreviewing) return;
+  const p = prefix === 'rm' ? 'rm' : 'cfg';
+  const msg = byId(p + '-room-save-msg');
+  const rooms = readRoomsForm(p);
+  if (rooms.err) {
+    msg.className = 'form-msg field-msg err';
+    msg.textContent = rooms.err;
+    return;
+  }
+  const kwEl = byId(p + '-room-keywords');
+  const nounEl = byId(p + '-room-noun');
+  const depthEl = byId(p + '-room-panel-depth');
+  const extractEl = byId(p + '-room-extract-rule');
+  const ruleEl = byId(p + '-room-name-rule');
+  const previewBody = {
+    key_words: roomKeywordsParse(kwEl ? kwEl.value : ''),
+    room_noun: (nounEl && nounEl.value.trim().toUpperCase()) || undefined,
+    panel_depth: (depthEl && depthEl.value.trim()) ? Number(depthEl.value.trim()) : undefined,
+    extract_rule: extractEl ? extractEl.value.trim() : '',
+    name_rule: ruleEl ? ruleEl.value.trim() : ''
+  };
+  roomRulePreviewing = true;
+  const btn = byId(p === 'rm' ? 'rm-btn-room-preview' : 'btn-room-preview');
+  if (btn) btn.disabled = true;
+  msg.className = 'form-msg field-msg';
+  msg.textContent = '正在扫描模型并预览房间号…';
+  try {
+    const res = await api('/v1/config/rooms/preview', { method: 'POST', body: JSON.stringify(previewBody) });
+    renderRoomPreview(res, p);
+    msg.className = 'form-msg field-msg ok';
+    const f = (res && res.funnel) || {};
+    msg.textContent = `预览完成：共命中 ${f.compliant ?? 0} 间房（不改动现行规则）`;
+  } catch (e) {
+    msg.className = 'form-msg field-msg err';
+    msg.textContent = '预览失败: ' + errWhy(e);
+  } finally {
+    roomRulePreviewing = false;
+    syncRoomsConfig(p);
+  }
+}
+
+function plantUiRoomUrl(refno) {
+  const link = typeof plantUiLinks === 'function' ? plantUiLinks(lastStatus) : { plantUi: '', backend: '' };
+  const base = safeUrl(link.plantUi || link.backend || '');
+  if (!base) return '';
+  try {
+    const u = new URL(base);
+    u.searchParams.set('tab', 'room_tree');
+    if (refno) u.searchParams.set('room', String(refno));
+    return u.toString();
+  } catch (_) {
+    return '';
+  }
+}
+
+function openPlantUiRoom(refno) {
+  const url = plantUiRoomUrl(refno);
+  if (!url) {
+    toast('plant-ui 服务未就绪，请先启动 rs-server 或后端', 'bad');
+    return;
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+
+function openPlantUiRoomRow(btn) {
+  const tr = btn && btn.closest ? btn.closest('tr') : null;
+  const cells = tr ? tr.querySelectorAll('td') : null;
+  const refno = cells && cells[2] ? cells[2].textContent.trim() : '';
+  openPlantUiRoom(refno);
+}
+
+function renderRoomPreview(res, prefix) {
+  const p = prefix === 'rm' ? 'rm' : 'cfg';
+  const box = byId(p + '-room-preview');
+  if (!box) return;
+  setHidden(p + '-room-preview', false);
+  const f = (res && res.funnel) || {};
+  const r = (res && res.rule) || {};
+  const kws = Array.isArray(r.key_words) ? r.key_words.join(', ') : '';
+  const total = Number(res && res.total_matched) || 0;
+  const samples = Array.isArray(res && res.samples) ? res.samples : [];
+  const rejected = Array.isArray(res && res.rejected) ? res.rejected : [];
+  const more = total > samples.length ? `（展示前 ${samples.length} 条）` : '';
+  setText(
+    p + '-room-preview-summary',
+    `预览：候选 ${r.room_noun || 'FRMW'} 节点 ${f.candidates ?? 0} 个 → 含关键字（${kws || '无'}）${f.keyword_hits ?? 0} 个 → 提取并合规 ${f.compliant ?? 0} 间房${more}`
+  );
+  const rows = [];
+  for (const s of samples) {
+    const numCell = s.refno
+      ? `<button type="button" class="link-btn cell-mono" onclick="openPlantUiRoom('${esc(s.refno)}')" data-tip="在 plant-ui 房间树中打开"><strong>${esc(s.room_num)}</strong> ↗</button>`
+      : `<strong>${esc(s.room_num)}</strong>`;
+    rows.push(`<tr><td class="cell-mono">${esc(s.name)}</td><td class="cell-mono">${numCell}</td><td class="num">${esc(s.panels)}</td><td><span class="st-pill ok">匹配</span></td></tr>`);
+  }
+  for (const x of rejected) {
+    rows.push(`<tr><td class="cell-mono">${esc(x.name)}</td><td class="cell-mono">${esc(x.room_num || '—')}</td><td class="num">${esc(x.panels)}</td><td><span class="st-pill bad">${esc(x.reason || '未通过')}</span></td></tr>`);
+  }
+  if (!rows.length) {
+    rows.push('<tr><td colspan="4" class="empty-cell">当前规则没有匹配到任何房间节点，请检查节点类型、关键字或正则表达式</td></tr>');
+  }
+  setHtml(p + '-room-preview-body', rows.join(''));
+}
+
+let roomRuleSaving = false;
+async function pushRoomRules(prefix) {
+  const p = prefix === 'rm' ? 'rm' : 'cfg';
+  const msg = byId(p + '-room-save-msg');
+  const rooms = readRoomsForm(p);
+  if (rooms.err) {
+    msg.className = 'form-msg field-msg err';
+    msg.textContent = rooms.err;
+    return null;
+  }
+  roomRuleSaving = true;
+  const saveBtn = byId(p === 'rm' ? 'rm-btn-room-save' : 'btn-room-save');
+  const reinitBtn = byId(p === 'rm' ? 'rm-btn-room-save-reinit' : 'btn-room-save-reinit');
+  if (saveBtn) saveBtn.disabled = true;
+  if (reinitBtn) reinitBtn.disabled = true;
+  msg.className = 'form-msg field-msg';
+  msg.textContent = '正在保存房间规则…';
+  try {
+    const res = await api('/v1/config/rooms', { method: 'PUT', body: JSON.stringify(rooms.apiBody) });
+    msg.className = 'form-msg field-msg ok';
+    msg.textContent = (res && res.message) || '房间规则已保存';
+    await loadRoomsRuleConfig();
+    return res || { ok: true, applied_live: true };
+  } catch (e) {
+    msg.className = 'form-msg field-msg err';
+    msg.textContent = '保存失败: ' + errWhy(e);
+    return null;
+  } finally {
+    roomRuleSaving = false;
+    if (saveBtn) saveBtn.disabled = false;
+    syncRoomsConfig(p);
+  }
+}
+
+async function saveRoomRulesOnly(prefix) {
+  if (roomRuleSaving) return;
+  await pushRoomRules(prefix);
+}
+
+async function saveAndReinitRooms(prefix) {
+  if (roomRuleSaving) return;
+  const p = prefix === 'rm' ? 'rm' : 'cfg';
+  const res = await pushRoomRules(p);
+  if (!res) return;
+  if (res.applied_live === false) return;
+  const be = ((lastStatus && lastStatus.services) || []).find(s => s.name === 'backend');
+  if (!be || be.state !== 'ok') {
+    const msg = byId(p + '-room-save-msg');
+    msg.className = 'form-msg field-msg ok';
+    msg.textContent = '房间规则已保存；后端未运行，启动后端后将按新规则初始化';
+    return;
+  }
+  await confirmRebuildRooms();
 }
 
 // 工程名锁没锁（GET …/config 的 project_name_locked，规范 042）：站点的名字就是工程名，建好以后不能改。
@@ -263,7 +642,7 @@ async function loadConfig(keepMsg) {
     const svcs = {};
     for (const s of (res.services || [])) svcs[s.name] = s.port;
     const db = res.database || {};
-    byId('cfg-db-host').value = db.host || '127.0.0.1';
+    byId('cfg-db-host').value = db.host || (typeof defaultHostIp === 'function' ? defaultHostIp() : '127.0.0.1');
     byId('cfg-db-user').value = db.user || '';
     const passEl = byId('cfg-db-pass');
     passEl.value = '';
@@ -302,7 +681,7 @@ function readConfigForm() {
 }
 
 function readServicesForm() {
-  const dbHost = byId('cfg-db-host').value.trim() || '127.0.0.1';
+  const dbHost = byId('cfg-db-host').value.trim() || (typeof defaultHostIp === 'function' ? defaultHostIp() : '127.0.0.1');
   const dbUser = byId('cfg-db-user').value.trim();
   const dbPass = byId('cfg-db-pass').value;
   const out = {
@@ -359,7 +738,7 @@ function validateProjectAndPorts(proj, svcs, requireProject, guardObj) {
   }
   if (svcs && svcs.database_host != null) {
     const host = String(svcs.database_host).trim();
-    if (!host) return '数据库 IP 不能为空（默认本机 127.0.0.1）';
+    if (!host) return '数据库 IP 不能为空（默认本机 IP）';
     if (host.length > 253) return '数据库 IP 不能超过 253 个字符';
     if (/[\s"\\/\x00-\x1f\x7f]/.test(host)) return '数据库 IP 不能包含空白、引号、斜杠或控制字符';
     if ((host.match(/:/g) || []).length === 1) return '数据库 IP 请只填地址或主机名，端口请在「数据库端口」里填';
