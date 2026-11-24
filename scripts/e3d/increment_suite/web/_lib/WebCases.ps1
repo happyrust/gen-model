@@ -617,10 +617,83 @@ function Get-WebStartTruth {
     return $out
 }
 
+function New-WebCaseStubTree {
+    <#
+        离线假模型树，给 New-WebRunConfig 的自测用。不连后端。
+        名字和库号从这张表引用的套件用例的 setup 宏字面来（和静态核对同一套读法）；循环里拼出来的名字按模式对上表里出现的 /名字。
+        一个名字在两个库里都建得出来时算重复。形状和 Get-WebSuiteNodes 的返回一样（by_name / duplicates）。
+    #>
+    param([Parameter(Mandatory)]$Doc, [Parameter(Mandatory)]$Suite)
+    $macroPath = { param([string]$rel) Join-Path $Suite.dir ((($rel -replace '@[0-9+]+$', '')) -replace '/', '\') }
+    $setups = [Collections.Generic.List[string]]::new()
+    foreach ($case in @(if ($Doc -and (Test-WebCaseKey $Doc 'cases')) { Get-WebCaseList $Doc.cases })) {
+        $sc = if (Test-WebCaseKey $case 'suite_case') { [string]$case.suite_case } else { '' }
+        if (-not $sc -or -not $Suite.cases.ContainsKey($sc)) { continue }
+        foreach ($s in @($Suite.cases[$sc].setup)) {
+            if ($setups -notcontains [string]$s) { $setups.Add([string]$s) }
+        }
+    }
+    $dbsOf = [Collections.Generic.Dictionary[string, Collections.Generic.List[int]]]::new([StringComparer]::Ordinal)
+    $addDb = {
+        param([string]$name, [int]$db)
+        if (-not $dbsOf.ContainsKey($name)) { $dbsOf[$name] = [Collections.Generic.List[int]]::new() }
+        if ($dbsOf[$name] -notcontains $db) { $dbsOf[$name].Add($db) }
+    }
+    $patterns = [Collections.Generic.List[object]]::new()
+    foreach ($macro in $setups) {
+        if ([string]$macro -notmatch '@([0-9]+)') { continue }
+        $db = [int]$Matches[1]
+        $path = & $macroPath $macro
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+        $names = Get-WebMacroNames -Path $path
+        foreach ($literal in $names.literal) { & $addDb ([string]$literal) $db }
+        foreach ($pattern in $names.patterns) { $patterns.Add([pscustomobject]@{ pattern = [string]$pattern; db = $db }) }
+    }
+    $pending = [Collections.Generic.Stack[object]]::new()
+    $pending.Push($Doc)
+    while ($pending.Count) {
+        $value = $pending.Pop()
+        if ($null -eq $value -or $value -is [string] -or $value -is [ValueType]) {
+            if ($value -is [string] -and $value -cmatch $script:WebCaseNameShape -and -not $dbsOf.ContainsKey($value)) {
+                foreach ($pat in $patterns) { if ($value -cmatch $pat.pattern) { & $addDb $value ([int]$pat.db) } }
+            }
+            continue
+        }
+        if ($value -is [pscustomobject]) {
+            foreach ($p in $value.PSObject.Properties) { $pending.Push($p.Value) }
+            continue
+        }
+        if ($value -is [System.Collections.IEnumerable]) {
+            foreach ($item in @($value)) { $pending.Push($item) }
+        }
+    }
+    $byName = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    $duplicates = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $nodes = [Collections.Generic.List[object]]::new()
+    $seq = 0
+    foreach ($name in @($dbsOf.Keys | Sort-Object)) {
+        $dbs = @($dbsOf[$name])
+        $seq++
+        $db = [int]$dbs[0]
+        $ref = "$db/$seq"
+        $entry = [pscustomobject]@{ name = $name; refno = $ref; noun = 'STUB'; dbnum = $db; parent = ''; root = $ref; depth = 0; children = 0 }
+        $nodes.Add($entry)
+        $byName[$name] = $entry
+        if ($dbs.Count -ne 1) { [void]$duplicates.Add($name) }
+    }
+    return [pscustomobject]@{
+        nodes = $nodes.ToArray(); by_name = $byName; duplicates = @($duplicates); roots = @($nodes)
+        requests = 0; seconds = 0
+    }
+}
+
 function New-WebRunConfig {
     <#
         按用例表给页面那一侧的 runner（落地树 e2e/increment-pml/run.mjs）生成运行配置：表里的名字在这里换成参考号，每条腿配上要跑的命令。
         腿命令是 Invoke-WebLeg.ps1（它经套件入口开 E3D）；要拿 E3D 真值的腿，写宏之后同一批里接一步只读导出。
+        写了 zero_signal 的用例原样抄到运行配置的这条用例上（case-runner.mjs 读 zero_signal，也认 zeroSignal）。
+        w5 是 strict 时再写 disallowGaps: ["KG3"]：judge.mjs 在判定 W2/W5 之前按这两项从生效的已知缺口里拿掉 KG3。
+        没写 zero_signal 的用例不带这两项，生成的 JSON 与原来一致。
 
         回 { config； problems； notes }：
           config    可以直接转成 JSON 写成运行配置
@@ -802,15 +875,24 @@ function New-WebRunConfig {
             $legs.Add($leg)
         }
         if ($skipped.Count) { $notes[$id] = $skipped.ToArray() }
-        $casesOut.Add([ordered]@{
-                id            = $id
-                title         = [string]$case.title
-                suiteCase     = [string]$case.suite_case
-                expand        = @(& $refs $expandNames)
-                roots         = $roots
-                baselineTruth = $baseline
-                legs          = $legs.ToArray()
-            })
+        # 页面 case-runner.mjs 从用例对象读这两项，不从腿上读。没写就不放进对象，别的用例的键和原来一样。
+        $caseOut = [ordered]@{
+            id            = $id
+            title         = [string]$case.title
+            suiteCase     = [string]$case.suite_case
+            expand        = @(& $refs $expandNames)
+            roots         = $roots
+            baselineTruth = $baseline
+        }
+        if ((Test-WebCaseKey $case 'zero_signal') -and $case.zero_signal -is [pscustomobject]) {
+            $zeroOut = [ordered]@{}
+            foreach ($p in $case.zero_signal.PSObject.Properties) { $zeroOut[$p.Name] = $p.Value }
+            $caseOut.zero_signal = $zeroOut
+            # 与 judge.mjs 的 === 'strict' 对齐（大小写敏感）。strict 额外拿掉 KG3；这里把同一条禁令写成 disallowGaps。
+            if ([string]$case.zero_signal.w5 -ceq 'strict') { $caseOut.disallowGaps = @('KG3') }
+        }
+        $caseOut.legs = $legs.ToArray()
+        $casesOut.Add($caseOut)
     }
     $startTruthOut = [ordered]@{}
     foreach ($key in $StartTruth.Keys) { $startTruthOut[$key] = [string]$StartTruth[$key].file }
@@ -827,4 +909,78 @@ function New-WebRunConfig {
         cases        = $casesOut.ToArray()
     }
     return [pscustomobject]@{ config = $config; problems = $problems.ToArray(); notes = $notes }
+}
+
+function Test-WebRunZeroSignal {
+    <#
+        编译出的运行配置有没有把同库零信号交给页面 runner。
+        页面 case-runner.mjs 从用例对象读 zero_signal（也认 zeroSignal）和 disallowGaps。
+        judge.mjs 在 zero_signal.w5 === 'strict' 或 disallowGaps 含 KG3 时，判定 W2/W5 之前从生效的已知缺口里拿掉 KG3。
+        表里写了 zero_signal 的用例必须原样出现在运行配置里；w5 是 strict 时还必须有 disallowGaps: ["KG3"]。
+        没写的用例这两项都不得出现。回问题清单 { code； where； text }。空清单 = 过了。
+
+        -Config 是运行配置按 Invoke-SuiteWeb 的写法转成 JSON 再读回来的那份（页面 runner 读的就是这份）；-Doc 是原来的用例表。
+    #>
+    param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)]$Doc)
+    $problems = [Collections.Generic.List[object]]::new()
+    $add = { param([string]$code, [string]$where, [string]$text) $problems.Add([pscustomobject]@{ code = $code; where = $where; text = $text }) }
+    $sourceOf = @{}
+    foreach ($case in @(if (Test-WebCaseKey $Doc 'cases') { Get-WebCaseList $Doc.cases })) {
+        if (Test-WebCaseKey $case 'id') { $sourceOf[[string]$case.id] = $case }
+    }
+    $compiledCases = @(if ($Config -and (Test-WebCaseKey $Config 'cases')) { Get-WebCaseList $Config.cases })
+    $seen = @{}
+    foreach ($compiled in $compiledCases) {
+        $id = if ($compiled -and (Test-WebCaseKey $compiled 'id')) { [string]$compiled.id } else { '' }
+        if (-not $id) { & $add 'run-zero-missing' '运行配置' '有一条用例没写 id'; continue }
+        $seen[$id] = $true
+        $where = "用例 $id"
+        $source = if ($sourceOf.ContainsKey($id)) { $sourceOf[$id] } else { $null }
+        $sourceZero = $null
+        if ($source -and (Test-WebCaseKey $source 'zero_signal') -and $source.zero_signal -is [pscustomobject]) { $sourceZero = $source.zero_signal }
+        $strict = $sourceZero -and (Test-WebCaseKey $sourceZero 'w5') -and [string]$sourceZero.w5 -ceq 'strict'
+        $hasZero = Test-WebCaseKey $compiled 'zero_signal'
+        $hasBan = Test-WebCaseKey $compiled 'disallowGaps'
+        if ($sourceZero) {
+            if (-not $hasZero) {
+                & $add 'run-zero-missing' $where '运行配置没把 zero_signal 抄进去（页面 case-runner.mjs 从用例对象读这项）'
+            }
+            else {
+                $got = $compiled.zero_signal
+                foreach ($p in $sourceZero.PSObject.Properties) {
+                    $have = if ($got -is [pscustomobject] -and (Test-WebCaseKey $got $p.Name)) { [string]$got.($p.Name) } else { '' }
+                    if ($have -cne [string]$p.Value) {
+                        & $add 'run-zero-shape' $where "zero_signal.$($p.Name) 应是 $($p.Value)，编译结果是 $(if ($have) { $have } else { '（没有）' })"
+                    }
+                }
+            }
+        }
+        elseif ($hasZero) {
+            & $add 'run-zero-leak' $where '表里没写 zero_signal，运行配置却带上了'
+        }
+        if ($strict) {
+            # 点号、以及 if 语句的输出，都会把只有一项的数组拆成那一项。直接赋属性原值，才能确认写成的是数组 ["KG3"]。
+            $banProp = $compiled.PSObject.Properties['disallowGaps']
+            $ban = $null
+            if ($null -ne $banProp) { $ban = $banProp.Value }
+            $isList = $null -ne $ban -and ($ban -is [System.Array] -or ($ban -is [System.Collections.IList] -and $ban -isnot [string]))
+            $items = [Collections.Generic.List[object]]::new()
+            if ($isList) { foreach ($item in $ban) { $items.Add($item) } }
+            if (-not $isList -or $items.Count -ne 1 -or [string]$items[0] -cne 'KG3') {
+                $saw = if (-not $hasBan) { '（没有）' } elseif (-not $isList) { [string]$ban } else { ($items -join '、') }
+                & $add 'run-disallow-missing' $where "zero_signal.w5 是 strict，运行配置的 disallowGaps 应是 [KG3]，实际是 $saw"
+            }
+        }
+        elseif ($hasBan) {
+            & $add 'run-zero-leak' $where '这条用例不是 zero_signal.w5 = strict，运行配置不该带 disallowGaps'
+        }
+    }
+    foreach ($id in @($sourceOf.Keys)) {
+        if ($seen.ContainsKey($id)) { continue }
+        $source = $sourceOf[$id]
+        if ((Test-WebCaseKey $source 'zero_signal') -and $source.zero_signal -is [pscustomobject]) {
+            & $add 'run-zero-missing' "用例 $id" '表里写了 zero_signal，运行配置里没有这条用例'
+        }
+    }
+    return $problems.ToArray()
 }

@@ -73,7 +73,7 @@
         "control": "/AIOS-SUITE-EQ-NBX",
         "w5": "strict"
       },
-      "notes": ["同库零信号专例：只改 EQ-A，断言同库已装的 EQ-NBX 没有重载信号。W5 严格门控，不放行 KG3。页面 judge 在配套改造之前仍会把 KG3 记成已知缺口；这张表不把那一格写成可以放过。"]
+      "notes": ["同库零信号专例：只改 EQ-A，断言同库已装的 EQ-NBX 没有重载信号。W5 严格门控，不放行 KG3。运行配置带上 zero_signal，并写 disallowGaps: [KG3]，页面在判定 W2/W5 之前从生效的已知缺口里拿掉 KG3。"]
     },
     {
       "id": "K17",
