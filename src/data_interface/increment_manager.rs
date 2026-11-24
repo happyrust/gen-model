@@ -2219,6 +2219,716 @@ mod tests {
         );
     }
 
+    /// GitHub #167 行为测试 (a)：快道跑完后，别的库既有的阻断（blockers）、遮蔽名单
+    /// （shadowed）以及各阶段总数（phases.total）必须保持不变，同时快道本轮新产生的
+    /// 阻断、遮蔽与入队行并入活动 epoch（含「仅遮蔽、无入队/无阻断」路径）。
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn fast_path_preserves_other_dbs_blockers_shadowed_and_phase_totals() {
+        use crate::data_interface::batch_scheduler::BatchScheduler;
+        use crate::data_interface::dbnum_state::DbnumState;
+        use crate::data_interface::initialization_phase::{
+            DataPhase, InitializationCoordinator, PhaseBlocker,
+        };
+        use crate::data_interface::task_registry::TaskRegistry;
+
+        struct WatchScopeClearGuard;
+        impl Drop for WatchScopeClearGuard {
+            fn drop(&mut self) {
+                watch_scope::clear_for_tests();
+            }
+        }
+
+        let _lease = watch_scope::test_guard();
+        let _clear = WatchScopeClearGuard;
+        watch_scope::set_dbnums_for_tests(vec![7811, 7812, 7813, 7814], watch_scope::Origin::Config);
+
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("increment")
+            .use_db("fast_path_preserves_global_manifest")
+            .await
+            .unwrap();
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ams_dir = tmp.path().join("AvevaMarineSample").join("ams000");
+        std::fs::create_dir_all(&ams_dir).unwrap();
+
+        let desi_ok = write_synthetic_sweep_db(&ams_dir, "ams7811_0001", 7811, "DESI", 2, 256);
+        let desi_err = write_synthetic_sweep_db(&ams_dir, "ams7812_0001", 7812, "DESI", 3, 256);
+        let desi_shadow = write_synthetic_sweep_db(&ams_dir, "ams7813", 7813, "DESI", 1, 256);
+        let desi_shadow_only = write_synthetic_sweep_db(&ams_dir, "ams7814", 7814, "DESI", 1, 256);
+        let ok_size = std::fs::metadata(&desi_ok).unwrap().len();
+        let err_size = std::fs::metadata(&desi_err).unwrap().len();
+        let shadow_size = std::fs::metadata(&desi_shadow).unwrap().len();
+        let shadow_only_size = std::fs::metadata(&desi_shadow_only).unwrap().len();
+
+        db.query(format!(
+            "CREATE dbnum_watermark:7811 SET dbnum = 7811, owner_project = 'AvevaMarineSample', \
+             db_type = 'DESI', file_name = 'ams7811_0001', file_path = '{}', file_size = {ok_size}, \
+             file_latest_sesno = 1, applied_sesno = 1, initialized = true, \
+             confirmed_empty_baseline_sesno = 1, state_revision = 1;",
+            crate::data_interface::dbnum_state::escape_surql_str(&desi_ok.display().to_string()),
+        ))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+
+        crate::data_interface::project_paths::record_watch_dir_owners(
+            &crate::data_interface::project_paths::WatchDirPlan {
+                projects: vec![crate::data_interface::project_paths::ProjectWatchDirs {
+                    project: "AvevaMarineSample".into(),
+                    root: Some(tmp.path().join("AvevaMarineSample")),
+                    db_dirs: vec![ams_dir.clone()],
+                    problem: None,
+                }],
+            },
+        );
+
+        // 先模拟一轮整面重扫装好全局清单：Meta=2、Catalogue=1、Design=4，并带别的库的阻断与遮蔽。
+        let coordinator = InitializationCoordinator::global();
+        let epoch = coordinator.begin_discovery();
+        coordinator.install_manifest(
+            epoch,
+            [DataPhase::Design],
+            false,
+            [PhaseBlocker::new(DataPhase::Design, "dbnum=8000 同号多文件")
+                .with_dbnum(8000)
+                .with_project("AvevaMarineSample")],
+        );
+        coordinator.set_phase_totals(
+            epoch,
+            [
+                DataPhase::Meta,
+                DataPhase::Meta,
+                DataPhase::Catalogue,
+                DataPhase::Design,
+                DataPhase::Design,
+                DataPhase::Design,
+                DataPhase::Design,
+            ],
+        );
+        coordinator.set_shadowed(
+            epoch,
+            vec!["CATA:7001:AvevaCatalogue:C:/x/acp7001_0001".to_string()],
+        );
+
+        let mut mgr = super::offline_manager_for_tests();
+        mgr.db_option.project_name = "AvevaMarineSample".to_string();
+        let scope = UpdateScope::for_tests("/ALL", &[7811, 7812, 7813, 7814]);
+        let mut verdicts = super::CachedExtractVerdicts::default();
+        verdicts.represented.insert(desi_shadow.clone());
+        verdicts.represented.insert(desi_shadow_only.clone());
+
+        let verdict = mgr
+            .sweep_changed_files_on(
+                &db,
+                &scope,
+                &verdicts,
+                "test-167-preserve-globals",
+                3,
+                vec![
+                    super::FetchedChangedFile {
+                        path: desi_ok.clone(),
+                        file_size: ok_size,
+                        modified_ms: None,
+                        info: super::try_parse_db_basic_info(&desi_ok),
+                        sesno: Some(Ok(2)),
+                    },
+                    super::FetchedChangedFile {
+                        path: desi_err.clone(),
+                        file_size: err_size,
+                        modified_ms: None,
+                        info: super::try_parse_db_basic_info(&desi_err),
+                        sesno: Some(Err("simulated smb timeout".to_string())),
+                    },
+                    super::FetchedChangedFile {
+                        path: desi_shadow.clone(),
+                        file_size: shadow_size,
+                        modified_ms: None,
+                        info: super::try_parse_db_basic_info(&desi_shadow),
+                        sesno: Some(Ok(1)),
+                    },
+                ],
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(verdict, super::DirtySweepVerdict::Done));
+
+        let snap = coordinator.snapshot();
+        assert_eq!(snap.epoch_id, epoch, "快道不得开启新 epoch");
+        assert!(
+            snap.blockers
+                .contains(&"design: dbnum=8000 同号多文件".to_string()),
+            "别的库既有的 blocker 必须原样保留: {:?}",
+            snap.blockers
+        );
+        assert!(
+            snap.blockers
+                .iter()
+                .any(|b| b.contains("dbnum=7812 最新会话号读取失败")),
+            "快道本轮新查出的 blocker 必须并入活动 epoch: {:?}",
+            snap.blockers
+        );
+        assert!(
+            snap.shadowed
+                .contains(&"CATA:7001:AvevaCatalogue:C:/x/acp7001_0001".to_string()),
+            "别的库既有的 shadowed 必须原样保留: {:?}",
+            snap.shadowed
+        );
+        let expected_shadow_7813 = format!("DESI:7813:AvevaMarineSample:{}", desi_shadow.display());
+        assert!(
+            snap.shadowed.contains(&expected_shadow_7813),
+            "快道本轮新查出的 shadowed 必须并入活动 epoch: {:?}",
+            snap.shadowed
+        );
+        assert_eq!(
+            snap.phases.get("meta").map(|p| p.total),
+            Some(2),
+            "Meta 阶段总数必须保持不变: {:?}",
+            snap.phases
+        );
+        assert_eq!(
+            snap.phases.get("catalogue").map(|p| p.total),
+            Some(1),
+            "Catalogue 阶段总数必须保持不变: {:?}",
+            snap.phases
+        );
+        assert_eq!(
+            snap.phases.get("design").map(|p| p.total),
+            Some(5),
+            "Design 阶段总数应在既有 4 基础上仅增补新收养的 1 条行（不得被局部清单覆写成 1）: {:?}",
+            snap.phases
+        );
+
+        // 仅观察到 shadowed（无 params、无 blockers）时也应把 shadowed 并入活动 epoch，且不覆写其余全局状态。
+        let verdict_shadow_only = mgr
+            .sweep_changed_files_on(
+                &db,
+                &scope,
+                &verdicts,
+                "test-167-shadowed-only",
+                1,
+                vec![super::FetchedChangedFile {
+                    path: desi_shadow_only.clone(),
+                    file_size: shadow_only_size,
+                    modified_ms: None,
+                    info: super::try_parse_db_basic_info(&desi_shadow_only),
+                    sesno: Some(Ok(1)),
+                }],
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(verdict_shadow_only, super::DirtySweepVerdict::Done));
+        let snap2 = coordinator.snapshot();
+        assert_eq!(snap2.epoch_id, epoch);
+        let expected_shadow_7814 =
+            format!("DESI:7814:AvevaMarineSample:{}", desi_shadow_only.display());
+        assert!(
+            snap2.shadowed.contains(&expected_shadow_7814),
+            "仅遮蔽快道也应把新遮蔽项并入活动 epoch: {:?}",
+            snap2.shadowed
+        );
+        assert_eq!(snap2.phases.get("meta").map(|p| p.total), Some(2));
+        assert_eq!(snap2.phases.get("catalogue").map(|p| p.total), Some(1));
+        assert_eq!(snap2.phases.get("design").map(|p| p.total), Some(5));
+
+        // 清理测试排进全局调度器的 7811 排队行，避免串味其他测试。
+        let scheduler = BatchScheduler::global();
+        if let Some(row) = scheduler.snapshot().into_iter().find(|r| r.dbnum == 7811) {
+            assert_eq!(row.epoch_id, epoch, "快道入队行必须挂在活动 epoch 上");
+            let mut covered = DbnumState::read_on(&db, 7811).await.unwrap().unwrap();
+            covered.applied_sesno = row.end_sesno;
+            covered.initialized = true;
+            let _ = scheduler.retire_covered_window(TaskRegistry::global(), &row.task_id, &covered);
+        }
+    }
+
+    /// GitHub #167 行为测试 (b)：快道处理多份文件时，排在升格文件之前的多个库都不会被提前
+    /// 写入观察水位；升格后的整面重扫经 `scan_and_check_file_on` + `discover_batch_on`
+    /// 产出的待入队批次 `previous_observed_sesno` 精确等于事件前观察值。
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn fast_path_escalation_preserves_pre_event_baseline_for_leading_batches() {
+        use crate::data_interface::dbnum_state::DbnumState;
+        use crate::data_interface::manual_update::sessions_merged_after;
+
+        struct WatchScopeClearGuard;
+        impl Drop for WatchScopeClearGuard {
+            fn drop(&mut self) {
+                watch_scope::clear_for_tests();
+            }
+        }
+
+        let _lease = watch_scope::test_guard();
+        let _clear = WatchScopeClearGuard;
+        watch_scope::set_dbnums_for_tests(vec![7821, 7822, 7823], watch_scope::Origin::Config);
+
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("increment")
+            .use_db("fast_path_escalation_batch_baseline")
+            .await
+            .unwrap();
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ams_dir = tmp.path().join("AvevaMarineSample").join("ams000");
+        std::fs::create_dir_all(&ams_dir).unwrap();
+
+        let desi_a = write_synthetic_sweep_db(&ams_dir, "ams7821_0001", 7821, "DESI", 126, 256);
+        let desi_b = write_synthetic_sweep_db(&ams_dir, "ams7822_0001", 7822, "DESI", 42, 256);
+        // 7823 的登记路径仍留在盘上，新事件路径不同 → 触发登记行身份护栏升格整面重扫。
+        let desi_c_old = write_synthetic_sweep_db(&ams_dir, "ams7823_0001", 7823, "DESI", 10, 256);
+        let desi_c_new = write_synthetic_sweep_db(&ams_dir, "ams7823_0002", 7823, "DESI", 11, 256);
+
+        let size_a = std::fs::metadata(&desi_a).unwrap().len();
+        let size_b = std::fs::metadata(&desi_b).unwrap().len();
+        let size_c_old = std::fs::metadata(&desi_c_old).unwrap().len();
+        let size_c_new = std::fs::metadata(&desi_c_new).unwrap().len();
+
+        db.query(format!(
+            "CREATE dbnum_watermark:7821 SET dbnum = 7821, owner_project = 'AvevaMarineSample', \
+             db_type = 'DESI', file_name = 'ams7821_0001', file_path = '{}', file_size = {size_a}, \
+             file_latest_sesno = 125, applied_sesno = 125, initialized = true, state_revision = 1;\
+             CREATE dbnum_watermark:7822 SET dbnum = 7822, owner_project = 'AvevaMarineSample', \
+             db_type = 'DESI', file_name = 'ams7822_0001', file_path = '{}', file_size = {size_b}, \
+             file_latest_sesno = 40, applied_sesno = 40, initialized = true, state_revision = 1;\
+             CREATE dbnum_watermark:7823 SET dbnum = 7823, owner_project = 'AvevaMarineSample', \
+             db_type = 'DESI', file_name = 'ams7823_0001', file_path = '{}', file_size = {size_c_old}, \
+             file_latest_sesno = 10, applied_sesno = 10, initialized = true, state_revision = 1;",
+            crate::data_interface::dbnum_state::escape_surql_str(&desi_a.display().to_string()),
+            crate::data_interface::dbnum_state::escape_surql_str(&desi_b.display().to_string()),
+            crate::data_interface::dbnum_state::escape_surql_str(&desi_c_old.display().to_string()),
+        ))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+
+        crate::data_interface::project_paths::record_watch_dir_owners(
+            &crate::data_interface::project_paths::WatchDirPlan {
+                projects: vec![crate::data_interface::project_paths::ProjectWatchDirs {
+                    project: "AvevaMarineSample".into(),
+                    root: Some(tmp.path().join("AvevaMarineSample")),
+                    db_dirs: vec![ams_dir.clone()],
+                    problem: None,
+                }],
+            },
+        );
+
+        let mut mgr = super::offline_manager_for_tests();
+        mgr.db_option.project_name = "AvevaMarineSample".to_string();
+        let scope = UpdateScope::for_tests("/ALL", &[7821, 7822, 7823]);
+        let verdicts = super::CachedExtractVerdicts::default();
+
+        let verdict = mgr
+            .sweep_changed_files_on(
+                &db,
+                &scope,
+                &verdicts,
+                "test-167-escalate-baseline",
+                3,
+                vec![
+                    super::FetchedChangedFile {
+                        path: desi_a.clone(),
+                        file_size: size_a,
+                        modified_ms: None,
+                        info: super::try_parse_db_basic_info(&desi_a),
+                        sesno: Some(Ok(126)),
+                    },
+                    super::FetchedChangedFile {
+                        path: desi_b.clone(),
+                        file_size: size_b,
+                        modified_ms: None,
+                        info: super::try_parse_db_basic_info(&desi_b),
+                        sesno: Some(Ok(42)),
+                    },
+                    super::FetchedChangedFile {
+                        path: desi_c_new.clone(),
+                        file_size: size_c_new,
+                        modified_ms: None,
+                        info: super::try_parse_db_basic_info(&desi_c_new),
+                        sesno: Some(Ok(11)),
+                    },
+                ],
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(verdict, super::DirtySweepVerdict::Escalate(_)),
+            "排在后面的 7823 登记旧文件仍在盘上，快道必须升格为整面重扫"
+        );
+
+        // 排在升格文件之前的 7821 / 7822 观察值完全未被快道污染。
+        let state_a = DbnumState::read_on(&db, 7821).await.unwrap().unwrap();
+        let state_b = DbnumState::read_on(&db, 7822).await.unwrap().unwrap();
+        assert_eq!((state_a.file_latest_sesno, state_a.state_revision), (125, 1));
+        assert_eq!((state_b.file_latest_sesno, state_b.state_revision), (40, 1));
+
+        // 升格后的整面重扫：两库的入队批次基线必须精确等于事件前观察值（125 与 40）。
+        let check_a = mgr
+            .scan_and_check_file_on(&db, "AvevaMarineSample", &desi_a, "ams7821_0001", "DESI", 7821, 126)
+            .await;
+        assert_eq!(check_a.gate, super::ScanGate::Proceed);
+        assert_eq!(check_a.previous_observed_sesno, 125);
+        let super::DiscoveryOutcome::Batch(batch_a) = mgr
+            .discover_batch_on(
+                &db,
+                "AvevaMarineSample",
+                &desi_a,
+                "DESI",
+                7821,
+                126,
+                check_a.previous_observed_sesno,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("7821 应产出待入队批次");
+        };
+        assert_eq!(batch_a.previous_observed_sesno, 125);
+        assert_eq!(
+            sessions_merged_after(&[126], batch_a.previous_observed_sesno),
+            vec![126]
+        );
+
+        let check_b = mgr
+            .scan_and_check_file_on(&db, "AvevaMarineSample", &desi_b, "ams7822_0001", "DESI", 7822, 42)
+            .await;
+        assert_eq!(check_b.gate, super::ScanGate::Proceed);
+        assert_eq!(check_b.previous_observed_sesno, 40);
+        let super::DiscoveryOutcome::Batch(batch_b) = mgr
+            .discover_batch_on(
+                &db,
+                "AvevaMarineSample",
+                &desi_b,
+                "DESI",
+                7822,
+                42,
+                check_b.previous_observed_sesno,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("7822 应产出待入队批次");
+        };
+        assert_eq!(batch_b.previous_observed_sesno, 40);
+        assert_eq!(
+            sessions_merged_after(&[41, 42], batch_b.previous_observed_sesno),
+            vec![41, 42]
+        );
+    }
+
+    /// GitHub #167 行为测试 (c)：阻塞线程 panic/异常退出时，`collect_dir_sweep_facts` 与
+    /// `catalogue_manifest_for_dirs` 返回 `Err`（绝不按空继续跑），`sweep_dirs` 不装空清单、
+    /// 不换 epoch、不宣告 `data_ready`，且不刷新 `cache_extract_verdicts` 判决缓存。
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn blocking_thread_panic_returns_error_without_wiping_manifest_or_extract_cache() {
+        use crate::data_interface::extract_family::CollapseResult;
+        use crate::data_interface::initialization_phase::{
+            DataPhase, InitializationCoordinator, PhaseBlocker,
+        };
+
+        struct TestHooksGuard {
+            prev_verdicts: Option<super::CachedExtractVerdicts>,
+        }
+        impl Drop for TestHooksGuard {
+            fn drop(&mut self) {
+                *super::TEST_FORCE_DIR_SWEEP_PANIC_DIR
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                *super::TEST_FORCE_HEADER_READ_PANIC_PATH
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                *super::TEST_OVERRIDE_SWEEP_SCOPE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                *super::LAST_EXTRACT_VERDICTS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = self.prev_verdicts.take();
+                watch_scope::clear_for_tests();
+            }
+        }
+
+        let _lease = watch_scope::test_guard();
+        let _guard = TestHooksGuard {
+            prev_verdicts: super::cached_extract_verdicts(),
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ams_dir = tmp.path().join("AvevaMarineSample").join("ams000");
+        let other_dir = tmp.path().join("AvevaMarineSample").join("ams001");
+        std::fs::create_dir_all(&ams_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let candidate = write_synthetic_sweep_db(&ams_dir, "ams7829_0001", 7829, "DESI", 1, 128);
+
+        let mut mgr = super::offline_manager_for_tests();
+        mgr.db_option.project_name = "AvevaMarineSample".to_string();
+        Arc::make_mut(&mut mgr.watcher).watch_dirs = vec![ams_dir.clone(), other_dir.clone()];
+
+        // 1) 目录枚举阻塞线程 panic → collect_dir_sweep_facts / catalogue_manifest_for_dirs 直接返回 Err。
+        *super::TEST_FORCE_DIR_SWEEP_PANIC_DIR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ams_dir.clone());
+        let walk_err = super::collect_dir_sweep_facts(std::slice::from_ref(&ams_dir), "test-walk-panic")
+            .await
+            .err()
+            .expect("枚举线程 panic 必须返回 Err，不得退化为空 Vec");
+        assert!(
+            walk_err.to_string().contains("目录枚举线程异常退出"),
+            "错误信息应点明枚举线程异常: {walk_err:#}"
+        );
+
+        // 2) 并发读头阻塞线程（try_remote_io）panic → catalogue_manifest_for_dirs 直接返回 Err。
+        *super::TEST_FORCE_HEADER_READ_PANIC_PATH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(candidate.clone());
+        let header_err = mgr
+            .catalogue_manifest_for_dirs(std::slice::from_ref(&ams_dir))
+            .await
+            .err()
+            .expect("读头阻塞线程 panic 必须返回 Err，不得装空清单");
+        assert!(
+            header_err.to_string().contains("目录文件头读取线程异常退出"),
+            "错误信息应点明读头线程异常: {header_err:#}"
+        );
+
+        // 3) 预置活动 epoch 清单与非空抽取家族判决缓存；整面 sweep_dirs 遇枚举线程 panic：
+        //    不得装空清单、不得换 epoch、不得宣告 data_ready、不得覆写判决缓存。
+        let seeded_parent = ams_dir.join("ams7999");
+        let seeded_collapse = CollapseResult {
+            selected: Vec::new(),
+            shadowed_parents: vec![seeded_parent.clone()],
+            shadowed_aliases: Vec::new(),
+            duplicate_keys: [("AvevaMarineSample".to_string(), 7888u32)]
+                .into_iter()
+                .collect(),
+            mismatches: Vec::new(),
+        };
+        super::cache_extract_verdicts(&seeded_collapse);
+
+        let coordinator = InitializationCoordinator::global();
+        let epoch = coordinator.begin_discovery();
+        coordinator.install_manifest(
+            epoch,
+            [DataPhase::Design],
+            false,
+            [PhaseBlocker::new(DataPhase::Design, "dbnum=8000 既有阻断")
+                .with_dbnum(8000)
+                .with_project("AvevaMarineSample")],
+        );
+        coordinator.set_phase_totals(epoch, [DataPhase::Meta, DataPhase::Design, DataPhase::Design]);
+        coordinator.set_shadowed(
+            epoch,
+            vec!["CATA:7001:AvevaCatalogue:C:/x/acp7001_0001".to_string()],
+        );
+
+        *super::TEST_OVERRIDE_SWEEP_SCOPE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(("test-enum-panic".to_string(), UpdateScope::for_tests("/ALL", &[7829])));
+        *super::TEST_FORCE_DIR_SWEEP_PANIC_DIR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ams_dir.clone());
+        mgr.sweep_dirs(
+            "test-enum-panic",
+            false,
+            vec![ams_dir.clone()],
+            super::SweepSurface::Full,
+        )
+        .await
+        .unwrap();
+
+        let snap = coordinator.snapshot();
+        assert_eq!(snap.epoch_id, epoch, "枚举异常不得开新 epoch");
+        assert!(!snap.data_ready, "枚举异常不得装空清单并宣告 data_ready");
+        assert!(
+            snap.blockers.contains(&"design: dbnum=8000 既有阻断".to_string()),
+            "原有阻断必须保留: {:?}",
+            snap.blockers
+        );
+        assert!(
+            snap.blockers
+                .iter()
+                .any(|b| b.contains("监控目录枚举失败，本轮清单未刷新")),
+            "枚举失败必须往活动 epoch 追加 Meta 阻断: {:?}",
+            snap.blockers
+        );
+        assert!(
+            snap.shadowed
+                .contains(&"CATA:7001:AvevaCatalogue:C:/x/acp7001_0001".to_string()),
+            "原有遮蔽名单必须保留: {:?}",
+            snap.shadowed
+        );
+        assert_eq!(snap.phases.get("meta").map(|p| p.total), Some(1));
+        assert_eq!(snap.phases.get("design").map(|p| p.total), Some(2));
+
+        let cached = super::cached_extract_verdicts().expect("判决缓存必须还在");
+        assert!(
+            cached.represented.contains(&seeded_parent)
+                && cached.dupes.contains(&("AvevaMarineSample".to_string(), 7888)),
+            "枚举异常不得清空或覆盖抽取家族判决缓存: {cached:?}"
+        );
+
+        // 4) RemountedSubset 补扫缺失目录（missing_dirs）的第二次阻塞枚举线程 panic：
+        //    不得用局部事实刷新 cache_extract_verdicts，原有非空判决缓存必须原样保留。
+        let empty_remount_dir = tmp.path().join("AvevaMarineSample").join("ams002");
+        std::fs::create_dir_all(&empty_remount_dir).unwrap();
+        Arc::make_mut(&mut mgr.watcher).watch_dirs =
+            vec![empty_remount_dir.clone(), other_dir.clone()];
+        *super::TEST_OVERRIDE_SWEEP_SCOPE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((
+            "test-remount-missing-panic".to_string(),
+            UpdateScope::for_tests("/ALL", &[7829]),
+        ));
+        // 仅在枚举 missing_dirs 里的 other_dir 时注入 panic（empty_remount_dir 正常完成）。
+        *super::TEST_FORCE_DIR_SWEEP_PANIC_DIR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(other_dir.clone());
+        let _ = std::fs::remove_file(&candidate);
+        mgr.sweep_dirs(
+            "test-remount-missing-panic",
+            false,
+            vec![empty_remount_dir],
+            super::SweepSurface::RemountedSubset,
+        )
+        .await
+        .unwrap();
+
+        let cached_after_remount = super::cached_extract_verdicts().expect("补扫异常后判决缓存必须还在");
+        assert!(
+            cached_after_remount.represented.contains(&seeded_parent)
+                && cached_after_remount
+                    .dupes
+                    .contains(&("AvevaMarineSample".to_string(), 7888)),
+            "补扫缺失目录线程异常不得刷新空/局部判决缓存: {cached_after_remount:?}"
+        );
+    }
+
+    /// GitHub #167 行为测试 (d)：确认快道登记行身份护栏的 `stored.is_file()` 不再裸露在
+    /// async 路径中，并且运行时确实经 `remote_io_permits()` 远端 I/O 闸调度执行。
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn fast_path_stored_is_file_runs_through_remote_io_gate() {
+        struct WatchScopeClearGuard;
+        impl Drop for WatchScopeClearGuard {
+            fn drop(&mut self) {
+                watch_scope::clear_for_tests();
+            }
+        }
+
+        // 静态护栏：sweep_changed_files / sweep_changed_files_on 不得裸调 `stored.is_file()`。
+        let src = include_str!("increment_manager.rs");
+        let fast_path = src
+            .split_once(concat!("async fn ", "sweep_changed_files("))
+            .expect("sweep_changed_files 未找到")
+            .1
+            .split_once(concat!("async fn ", "reinit_batch("))
+            .expect("sweep_changed_files_on 之后应当是 reinit_batch")
+            .0;
+        assert!(
+            !fast_path.contains("stored.is_file()"),
+            "快道 async 路径不得直接裸调 stored.is_file(): {fast_path}"
+        );
+        assert!(
+            fast_path.contains("remote_io(move || stored_probe.is_file()).await"),
+            "快道身份护栏必须经 remote_io 远端 I/O 闸探测 stored 文件: {fast_path}"
+        );
+
+        // 行为验证：占满 remote_io_permits 信号量后，快道遇到 stored_differs==true 必须挂在闸前；
+        // 归还许可后才在阻塞池完成探测并返回 Escalate（旧文件仍在盘上）。
+        let _lease = watch_scope::test_guard();
+        let _clear = WatchScopeClearGuard;
+        watch_scope::set_dbnums_for_tests(vec![7831], watch_scope::Origin::Config);
+
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("increment")
+            .use_db("fast_path_remote_io_gate_stored_is_file")
+            .await
+            .unwrap();
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ams_dir = tmp.path().join("AvevaMarineSample").join("ams000");
+        std::fs::create_dir_all(&ams_dir).unwrap();
+        let stored_old = write_synthetic_sweep_db(&ams_dir, "ams7831_0001", 7831, "DESI", 10, 256);
+        let event_new = write_synthetic_sweep_db(&ams_dir, "ams7831_0002", 7831, "DESI", 11, 256);
+        let old_size = std::fs::metadata(&stored_old).unwrap().len();
+        let new_size = std::fs::metadata(&event_new).unwrap().len();
+
+        db.query(format!(
+            "CREATE dbnum_watermark:7831 SET dbnum = 7831, owner_project = 'AvevaMarineSample', \
+             db_type = 'DESI', file_name = 'ams7831_0001', file_path = '{}', file_size = {old_size}, \
+             file_latest_sesno = 10, applied_sesno = 10, initialized = true, state_revision = 1;",
+            crate::data_interface::dbnum_state::escape_surql_str(&stored_old.display().to_string()),
+        ))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+
+        crate::data_interface::project_paths::record_watch_dir_owners(
+            &crate::data_interface::project_paths::WatchDirPlan {
+                projects: vec![crate::data_interface::project_paths::ProjectWatchDirs {
+                    project: "AvevaMarineSample".into(),
+                    root: Some(tmp.path().join("AvevaMarineSample")),
+                    db_dirs: vec![ams_dir.clone()],
+                    problem: None,
+                }],
+            },
+        );
+
+        let mut mgr = super::offline_manager_for_tests();
+        mgr.db_option.project_name = "AvevaMarineSample".to_string();
+        let scope = UpdateScope::for_tests("/ALL", &[7831]);
+        let verdicts = super::CachedExtractVerdicts::default();
+        let fetched = vec![super::FetchedChangedFile {
+            path: event_new.clone(),
+            file_size: new_size,
+            modified_ms: None,
+            info: super::try_parse_db_basic_info(&event_new),
+            sesno: Some(Ok(11)),
+        }];
+
+        let permits = super::remote_io_permits();
+        let capacity = std::env::var("AIOS_REMOTE_IO_PERMITS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(16)
+            .max(1);
+        let held = permits
+            .acquire_many_owned(capacity as u32)
+            .await
+            .expect("acquire all remote_io permits");
+
+        let fut = mgr.sweep_changed_files_on(
+            &db,
+            &scope,
+            &verdicts,
+            "test-167-remote-io-gate",
+            1,
+            fetched,
+            false,
+        );
+        tokio::pin!(fut);
+
+        let blocked = tokio::time::timeout(std::time::Duration::from_millis(40), &mut fut).await;
+        assert!(
+            blocked.is_err(),
+            "占满 remote_io 闸时，stored.is_file() 探测必须等待许可而非在 async 线程直接执行"
+        );
+
+        drop(held);
+        let verdict = fut.await.unwrap();
+        assert!(
+            matches!(verdict, super::DirtySweepVerdict::Escalate(_)),
+            "释放 remote_io 许可后，旧登记文件仍在盘上应升格为整面重扫"
+        );
+    }
+
     #[test]
     fn prefetch_changed_file_reuses_stamp_cached_basic_info_without_reopening_unchanged_files() {
         use std::cell::Cell;
@@ -6125,6 +6835,63 @@ where
     }
 }
 
+/// 与 [`remote_io`] 共用同一把远端 I/O 并发闸，但 blocking 线程异常退出时
+/// 返回 `Err` 而不是在 async 侧 `resume_unwind`——给「枚举/扫盘失败时整轮返回错误、
+/// 不装空清单也不刷新判决缓存」的调用方使用（GitHub #167）。
+async fn try_remote_io<T, F>(work: F) -> anyhow::Result<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let permits = remote_io_permits();
+    let permit = permits.acquire_owned().await.expect("remote io gate closed");
+    let join = tokio::task::spawn_blocking(work);
+    let result = join.await;
+    drop(permit);
+    result.map_err(|error| anyhow::anyhow!("远端 I/O 阻塞线程异常退出: {error}"))
+}
+
+#[cfg(test)]
+static TEST_FORCE_DIR_SWEEP_PANIC_DIR: std::sync::Mutex<Option<PathBuf>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+static TEST_FORCE_HEADER_READ_PANIC_PATH: std::sync::Mutex<Option<PathBuf>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+static TEST_OVERRIDE_SWEEP_SCOPE: std::sync::Mutex<Option<(String, UpdateScope)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn take_test_dir_sweep_panic(dirs: &[PathBuf]) -> bool {
+    let mut slot = TEST_FORCE_DIR_SWEEP_PANIC_DIR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot
+        .as_ref()
+        .is_some_and(|target| dirs.iter().any(|dir| dir == target))
+    {
+        *slot = None;
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+fn take_test_header_read_panic(path: &Path) -> bool {
+    let mut slot = TEST_FORCE_HEADER_READ_PANIC_PATH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot.as_ref().is_some_and(|target| target == path) {
+        *slot = None;
+        true
+    } else {
+        false
+    }
+}
+
 /// 枚举监控目录、收集候选文件并**并发**读基础头与文件大小——整个收集是同步文件 I/O，
 /// 在 blocking 池里做；逐文件读头与一次 `metadata()` 用 join_all 并发（排序在内存中
 /// 按文件大小降序，大文件优先，不在 `WalkDir::sort_by` 期间重复调 `metadata()`）。
@@ -6140,6 +6907,10 @@ async fn collect_dir_sweep_facts(
     let dirs = watch_dirs.to_vec();
     let origin_owned = origin.to_string();
     let mut facts = match tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        if take_test_dir_sweep_panic(&dirs) {
+            panic!("injected blocking dir enumeration panic for test");
+        }
         dirs.into_iter()
             .map(|watch_dir| {
                 let mut candidates = Vec::new();
@@ -6194,13 +6965,17 @@ async fn collect_dir_sweep_facts(
             anyhow::bail!("目录枚举线程异常退出（{origin}）: {error}");
         }
     };
-    // 并发读头 + 单次 metadata：每个文件一个 remote_io future（permit 排队 + blocking 执行），
-    // SMB 并发度由闸封顶。
+    // 并发读头 + 单次 metadata：每个文件一个 try_remote_io future（permit 排队 + blocking 执行），
+    // SMB 并发度由闸封顶；任一阻塞读头线程异常退出时整轮返回错误，不降级成空清单。
     let mut handles = Vec::new();
     for dir in &facts {
         for candidate in &dir.candidates {
             let path = candidate.path.clone();
-            handles.push(remote_io(move || {
+            handles.push(try_remote_io(move || {
+                #[cfg(test)]
+                if take_test_header_read_panic(&path) {
+                    panic!("injected blocking header read panic for test");
+                }
                 // 权威整扫永远真读磁盘 60 字节基础头，不因 SMB 10s 元数据缓存跳过；
                 // 顺便刷新快道缓存，使随后的文件事件快道热启动。
                 let info = try_parse_db_basic_info(&path);
@@ -6225,7 +7000,10 @@ async fn collect_dir_sweep_facts(
     let mut results = futures::future::join_all(handles).await.into_iter();
     for dir in &mut facts {
         for candidate in &mut dir.candidates {
-            if let Some((file_size, modified_ms, info)) = results.next() {
+            if let Some(res) = results.next() {
+                let (file_size, modified_ms, info) = res.map_err(|error| {
+                    anyhow::anyhow!("目录文件头读取线程异常退出（{origin}）: {error:#}")
+                })?;
                 candidate.file_size = file_size;
                 candidate.modified_ms = modified_ms;
                 candidate.info = info;
@@ -7035,37 +7813,55 @@ impl AiosDBManager {
         // 解不出范围就一个库都不入队，与 `enqueue_manual_update` 同一条纪律：宁可这轮
         // 不跑，也不能退回「扫全项目」。全新项目不会撞上这条——库里一条 MDB 都没有时
         // `resolve` 给的是 bootstrap 范围（只放行 SYS meta），不是错误。
-        let scope = match self.update_scope(None).await {
-            Ok(scope) => scope,
-            Err(error) => {
-                let e3d_context = if origin == "init" {
-                    // 版本证据只作诊断，不参与裁决（原因见下面 SYST 那段的注释）。
-                    let e3d_version = configured_e3d_version_label();
-                    match e3d_io::project_version_evidence(&self.db_option.project_path) {
-                        Ok(evidence) => {
-                            let header =
-                                read_header_diagnostics_summary(evidence.database.as_path());
-                            format!(
-                                "；e3d_version={e3d_version}，项目数据库二进制版本证据: \
-                                 database={} {} {header}（仅诊断，不用于选版本）",
-                                evidence.database.display(),
-                                version_evidence_summary(&evidence)
-                            )
-                        }
-                        Err(version_error) => format!(
-                            "；e3d_version={e3d_version}，项目数据库二进制版本证据读取失败: \
-                             {version_error}"
-                        ),
-                    }
+        let scope = {
+            #[cfg(test)]
+            let test_scope = {
+                let mut slot = TEST_OVERRIDE_SWEEP_SCOPE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if slot.as_ref().is_some_and(|(o, _)| o == origin) {
+                    slot.take().map(|(_, s)| s)
                 } else {
-                    String::new()
-                };
-                let msg = format!(
-                    "[{origin}] 无法确定本期执行范围，未入队任何批次: {error:#}{e3d_context}"
-                );
-                log::error!("{msg}");
-                eprintln!("{msg}");
-                return Ok(());
+                    None
+                }
+            };
+            #[cfg(not(test))]
+            let test_scope: Option<UpdateScope> = None;
+            match test_scope {
+                Some(scope) => scope,
+                None => match self.update_scope(None).await {
+                    Ok(scope) => scope,
+                    Err(error) => {
+                        let e3d_context = if origin == "init" {
+                            // 版本证据只作诊断，不参与裁决（原因见下面 SYST 那段的注释）。
+                            let e3d_version = configured_e3d_version_label();
+                            match e3d_io::project_version_evidence(&self.db_option.project_path) {
+                                Ok(evidence) => {
+                                    let header =
+                                        read_header_diagnostics_summary(evidence.database.as_path());
+                                    format!(
+                                        "；e3d_version={e3d_version}，项目数据库二进制版本证据: \
+                                         database={} {} {header}（仅诊断，不用于选版本）",
+                                        evidence.database.display(),
+                                        version_evidence_summary(&evidence)
+                                    )
+                                }
+                                Err(version_error) => format!(
+                                    "；e3d_version={e3d_version}，项目数据库二进制版本证据读取失败: \
+                                     {version_error}"
+                                ),
+                            }
+                        } else {
+                            String::new()
+                        };
+                        let msg = format!(
+                            "[{origin}] 无法确定本期执行范围，未入队任何批次: {error:#}{e3d_context}"
+                        );
+                        log::error!("{msg}");
+                        eprintln!("{msg}");
+                        return Ok(());
+                    }
+                },
             }
         };
         // 从这里到 `sweep_log::finish` 之间，本轮的结论都攒进同一块（中间没有
@@ -8103,22 +8899,32 @@ impl AiosDBManager {
                 }
             }
         }
-        for item in &fetched {
-            if let Some(Ok(sesno)) = item.sesno {
-                update_probe_candidate_sesno(&item.path, sesno);
+        let probe_updates: Vec<(PathBuf, u32)> = fetched
+            .iter()
+            .filter_map(|item| match item.sesno {
+                Some(Ok(sesno)) => Some((item.path.clone(), sesno)),
+                _ => None,
+            })
+            .collect();
+
+        let verdict = self
+            .sweep_changed_files_on(
+                &aios_core::SUL_DB,
+                &scope,
+                &verdicts,
+                origin,
+                changed.len(),
+                fetched,
+                ensure_archives,
+            )
+            .await?;
+        // 升格整面重扫时绝不提前推进探针缓存（避免紧接着的整面重扫若失败，探针误以为新会话已消费）。
+        if matches!(verdict, DirtySweepVerdict::Done) {
+            for (path, sesno) in probe_updates {
+                update_probe_candidate_sesno(&path, sesno);
             }
         }
-
-        self.sweep_changed_files_on(
-            &aios_core::SUL_DB,
-            &scope,
-            &verdicts,
-            origin,
-            changed.len(),
-            fetched,
-            ensure_archives,
-        )
-        .await
+        Ok(verdict)
     }
 
     async fn sweep_changed_files_on(
@@ -8894,6 +9700,19 @@ impl AiosDBManager {
                 // 拿去整份替换会把别的库的账抹掉（GitHub #167），所以并入活动 epoch。
                 true,
             );
+        } else if !shadowed.is_empty() {
+            // 仅观察到被代表/被遮蔽文件时也要把遮蔽记录并入活动 epoch，
+            // 且不动 epoch_id、别的库的 blockers / shadowed / 阶段总数与 CATA 依赖清单。
+            let _activation = crate::data_interface::batch_scheduler::epoch_activation_guard();
+            let coordinator =
+                crate::data_interface::initialization_phase::InitializationCoordinator::global();
+            let active_epoch = coordinator.snapshot().epoch_id;
+            let added_shadowed = coordinator.merge_shadowed(active_epoch, shadowed);
+            if added_shadowed > 0 {
+                sweep_log::note(format!(
+                    "[{origin}] 快道并入活动 epoch={active_epoch}：新增 {added_shadowed} 条遮蔽（别的库的账不动）"
+                ));
+            }
         }
 
         println!(
