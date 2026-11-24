@@ -2558,16 +2558,82 @@ pub fn render_spooled_scope_deletion(
     affected_roots: &[RefNo],
     tube_branches: &[RefNo],
 ) -> String {
+    render_scope_deletion(root, affected_roots, tube_branches, &[])
+}
+
+/// 直接写权威库的范围墓碑（摄入形态删子树、未建立水位的持久库清范围）：删的与
+/// [`render_spooled_scope_deletion`] 同一份，另在同一笔事务里清掉这片范围里有几何的来源元素的
+/// 房间边——清边跟着删几何走（ADR-072 D4），这两路之后没有发布替它补做，不清就留下指向没有
+/// 几何的构件的旧边。来源只能在删行之前从库里读，所以渲染前先读一次库，调用方紧接着执行。
+///
+/// spool 那一份不带清边：镜像那条线不写房间边，墓碑在源纪元渲好、回放时也读不到删前的库。
+pub async fn render_durable_scope_deletion_on(
+    db: &Surreal<Any>,
+    root: RefNo,
+    affected_roots: &[RefNo],
+    tube_branches: &[RefNo],
+) -> anyhow::Result<String> {
+    let sources = scope_sources_on(db, root).await?;
+    Ok(render_scope_deletion(
+        root,
+        affected_roots,
+        tube_branches,
+        &sources,
+    ))
+}
+
+fn render_scope_deletion(
+    root: RefNo,
+    affected_roots: &[RefNo],
+    tube_branches: &[RefNo],
+    room_edge_sources: &[RefnoEnum],
+) -> String {
     let mut statements = render_spooled_scope_cleanup(root);
     statements.push_str(&render_tube_branch_resets(tube_branches));
     // 根没了，它名下的 `pe_ptset` 行也跟着墓碑走。
     statements.push_str(&crate::fast_model::ptset_rows::render_root_clear(root));
+    statements.push_str(&render_room_edge_clear(room_edge_sources));
     // 被波及的根不再有库里的凭证行要删（`gen_root` 退役，ADR-079）：它们在进程内账本上的那一条
     // 由调用方 `model_root_ledger::forget_root` 摘掉。
     let _ = affected_roots;
     statements.push_str(&crate::fast_model::aabb_tree::render_spatial_epoch_bump());
     statements.push('\n');
     publication_transaction(&statements)
+}
+
+/// 范围根自己的几何（`in = 根`，`anc` 可能缺失的历史行）：[`render_spooled_scope_cleanup`] 比
+/// [`render_slice_delete`] 多删的那两路，同形、同走 `idx_inst_relate_in`。
+const SCOPE_OWNER_SOURCE_READS: [&str; 2] = [
+    "SELECT VALUE record::id(in) FROM inst_relate \
+     WHERE in = $mirror_owner AND model_sesno != NONE",
+    "SELECT VALUE record::id(in) FROM inst_relate \
+     WHERE in = $mirror_owner AND model_sesno = NONE AND aabb != NONE AND world_trans != NONE",
+];
+
+/// 一个范围根名下、墓碑要删几何的来源元素（去重、按 refno 排序）：[`slice_sources_on`] 按 `anc` 的
+/// 两路，加上根自己那两路（[`SCOPE_OWNER_SOURCE_READS`]）。
+async fn scope_sources_on(db: &Surreal<Any>, root: RefNo) -> anyhow::Result<Vec<RefnoEnum>> {
+    let mut sources: BTreeSet<RefnoEnum> = slice_sources_on(db, &[packed_refno(root)])
+        .await?
+        .into_iter()
+        .collect();
+    let [owned, owned_legacy] = SCOPE_OWNER_SOURCE_READS;
+    let mut response = db
+        .query(format!(
+            "LET $mirror_owner = type::thing('pe', $owner_key);\n{owned};\n{owned_legacy};"
+        ))
+        .bind(("owner_key", refno_key(root)))
+        .await
+        .context("read model scope owner sources")?
+        .check()?;
+    let mut keys: Vec<String> = response.take(1)?;
+    keys.extend(response.take::<Vec<String>>(2)?);
+    for key in keys {
+        let refno = crate::fast_model::e3d_model_service::parse_refno(&key)
+            .with_context(|| format!("model scope owner source {key}"))?;
+        sources.insert(refno_from_e3d(refno));
+    }
+    Ok(sources.into_iter().collect())
 }
 
 /// 镜像 spool / 墓碑那一路的整片删：一根名下模型面的全部行。
@@ -4379,6 +4445,30 @@ mod tests {
         );
     }
 
+    /// 范围根自己那两路来源读（[`SCOPE_OWNER_SOURCE_READS`]）与墓碑的 `in = $mirror_owner` 同形，
+    /// 同样不许扫表：直接写库的每一笔墓碑之前都要读一次。
+    #[tokio::test]
+    async fn scope_owner_source_reads_are_planned_through_indexes() {
+        let db = surreal_mem().await;
+        db.query(crate::fast_model::pdms_inst::INST_RELATE_INDEX_SQL)
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let block = SCOPE_OWNER_SOURCE_READS
+            .iter()
+            .enumerate()
+            .map(|(i, select)| format!("LET $owned_{i} = {select};\n"))
+            .collect::<String>();
+        let predicated = assert_delete_block_never_iterates_a_table(
+            &db,
+            &block,
+            &[("$mirror_owner", "type::thing('pe','7997_1')")],
+        )
+        .await;
+        assert_eq!(predicated.len(), 2, "{predicated:?}");
+    }
+
     #[tokio::test]
     async fn publication_error_retains_the_cause_after_rollback_errors() {
         let db = surreal_mem().await;
@@ -4752,6 +4842,64 @@ mod tests {
             survivors, expected,
             "墓碑之后只许剩下邻根、属性面独有的行与内容寻址的网格"
         );
+    }
+
+    /// 直接写库的范围墓碑连房间边一起清（ADR-072 D4）：范围里有几何的来源——`anc` 圈到的模型面行与
+    /// 带几何指针的老行、`in = 根` 的根自己——它们的边都没了；只有属性面行的元素、邻根成员的边不动。
+    /// spool 那一份一条房间边都不碰。
+    #[tokio::test]
+    async fn a_durable_scope_tombstone_clears_the_room_edges_of_the_sources_it_deletes() {
+        let db = surreal_mem().await;
+        let root = RefNo::new(7999, 10);
+        let packed = packed_refno(root);
+        let other = packed_refno(RefNo::new(7999, 20));
+        db.query(format!(
+            "INSERT INTO inst_relate [\
+                {{id:inst_relate:m1,in:pe:⟨7999_11⟩,anc:[{packed}],model_sesno:5}},\
+                {{id:inst_relate:m2,in:pe:⟨7999_12⟩,anc:[{packed}],\
+                  aabb:aabb:m2,world_trans:trans:m2}},\
+                {{id:inst_relate:own,in:pe:⟨7999_10⟩,model_sesno:5}},\
+                {{id:inst_relate:attr,in:pe:⟨7999_13⟩,anc:[{packed}],generic:'EQUI'}},\
+                {{id:inst_relate:n1,in:pe:⟨7999_21⟩,anc:[{other}],model_sesno:5}}];\n\
+             INSERT RELATION INTO room_relate [\
+                {{id:room_relate:m1,in:pe:⟨7997_855⟩,out:pe:⟨7999_11⟩,room_num:'R710'}},\
+                {{id:room_relate:m2,in:pe:⟨7997_856⟩,out:pe:⟨7999_12⟩,room_num:'R801'}},\
+                {{id:room_relate:own,in:pe:⟨7997_855⟩,out:pe:⟨7999_10⟩,room_num:'R710'}},\
+                {{id:room_relate:attr,in:pe:⟨7997_855⟩,out:pe:⟨7999_13⟩,room_num:'R710'}},\
+                {{id:room_relate:n1,in:pe:⟨7997_855⟩,out:pe:⟨7999_21⟩,room_num:'R710'}}];"
+        ))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+
+        let spooled = render_spooled_scope_deletion(root, &[root], &[]);
+        assert!(!spooled.contains("room_relate"), "{spooled}");
+
+        let tombstone = render_durable_scope_deletion_on(&db, root, &[root], &[])
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            db.query(&tombstone).await.unwrap().check().unwrap();
+        }
+
+        let edges: Vec<String> = db
+            .query("SELECT VALUE <string>id FROM room_relate;")
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(
+            edges.into_iter().collect::<BTreeSet<_>>(),
+            ["room_relate:attr", "room_relate:n1"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<BTreeSet<_>>(),
+            "被删几何的来源（成员、老行、根自己）的边清掉，属性面行与邻根成员的边留着"
+        );
+        assert_eq!(count(&db, "inst_relate").await, 2);
     }
 
     /// 渲染出来的语句真能在库里跑通，落进的是旧那几张表：烘焙实体只占 `inst_relate`，

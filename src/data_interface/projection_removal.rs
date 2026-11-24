@@ -20,7 +20,8 @@ use crate::fast_model::model_memory_store::{
     ModelMemoryStore, ProjectedGeometry, ProjectionCommit, ProjectionScope, packed_refno,
 };
 
-/// 删掉的投影要不要、往哪里留墓碑。留的都是同一份渲染（`render_spooled_scope_deletion`，每个子树根一笔事务）。
+/// 删掉的投影要不要、往哪里留墓碑。删的都是同一份（`render_spooled_scope_deletion`，每个子树根一笔事务），
+/// 直接写库的那一路另在同一笔事务里清被删来源的房间边（`render_durable_scope_deletion_on`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TombstoneSink {
     /// 进 mirror spool，由 durable 镜像那条线落到库里（读透形态的持久面）。
@@ -232,18 +233,21 @@ fn persist_spooled_tombstone(
     Ok(())
 }
 
-/// 摄入形态的墓碑：与 spool 同一份渲染，逐个子树根直接写进权威库。整个入口只有这里碰权威库。
+/// 摄入形态的墓碑：逐个子树根直接写进权威库，删的与 spool 同一份，另连被删来源的房间边一起清。
+/// 整个入口只有这里碰权威库。
 async fn write_database_tombstone(
     nodes: &[RefNo],
     records: &[ProjectedGeometry],
     affected_roots: &[RefNo],
 ) -> anyhow::Result<()> {
     for node in nodes {
-        let tombstone = crate::fast_model::model_db_adapter::render_spooled_scope_deletion(
+        let tombstone = crate::fast_model::model_db_adapter::render_durable_scope_deletion_on(
+            &aios_core::SUL_DB,
             *node,
             affected_roots,
             &tube_branches(records_under(records, *node)),
-        );
+        )
+        .await?;
         aios_core::SUL_DB.query(tombstone).await?.check()?;
     }
     Ok(())

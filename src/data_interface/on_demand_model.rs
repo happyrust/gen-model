@@ -140,7 +140,7 @@ impl AiosDBManager {
             if unbaselined_durable {
                 // 未建立库级水位的持久库：按需生成结果也会经写后台落进 RocksDB（GitHub #146）。
                 // 重启回读放行后，显式删子树或强制重生成若只清内存投影会把旧库行留下来，
-                // 因此同步清掉这片作用域的持久行并摘掉账本记录。
+                // 因此同步清掉这片作用域的持久行（连同这些行来源的房间边）并摘掉账本记录。
                 let target = crate::data_interface::generation_root::refno_to_e3d(requested_refno);
                 let mut targets = if roots.is_empty() {
                     vec![target]
@@ -154,11 +154,14 @@ impl AiosDBManager {
                 targets.sort_unstable_by_key(|r| (r.word0, r.word1));
                 targets.dedup();
                 for scope_root in &targets {
-                    let tombstone = crate::fast_model::model_db_adapter::render_spooled_scope_deletion(
-                        *scope_root,
-                        &targets,
-                        &[],
-                    );
+                    let tombstone =
+                        crate::fast_model::model_db_adapter::render_durable_scope_deletion_on(
+                            &SUL_DB,
+                            *scope_root,
+                            &targets,
+                            &[],
+                        )
+                        .await?;
                     SUL_DB.query(tombstone).await?.check()?;
                 }
                 for scope_root in &targets {
@@ -1478,6 +1481,14 @@ mod tests {
             database_sink.matches("SUL_DB").count(),
             "投影删法不碰 durable 权威库：删除入口只在摄入形态的写库墓碑里碰它: {removal}"
         );
+        // 直接写库的两处墓碑都走带清边的那一份（ADR-072 D4），退回 spool 那一份就会把房间边留下。
+        for direct in [clear, database_sink] {
+            assert!(
+                direct.contains("render_durable_scope_deletion_on(")
+                    && !direct.contains("render_spooled_scope_deletion("),
+                "{direct}"
+            );
+        }
         let projected = source
             .split_once("async fn clear_projected_scope(")
             .expect("projection clear exists")
