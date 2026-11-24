@@ -196,6 +196,21 @@ fn queue_row_waiting_on_link() {
     assert!(serde_json::to_value(&open).unwrap().get("waiting_on_link").is_none(), "门开着：不发这一格");
 }
 
+/// 前置库已经失败停跑：`waiting_on_blocked` 往返不变，空的不发。
+#[test]
+fn queue_row_waiting_on_blocked_round_trips_and_stays_absent_when_empty() {
+    let wire = serde_json::json!({
+        "dbnum": 8000, "state": "queued", "intent": "增量", "phase": "design", "since": null, "task_id": "",
+        "waiting_on": [1112, 24381], "waiting_on_blocked": [1112]
+    });
+    let row: QueueRow = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(row.extra.waiting_on, vec![1112, 24381]);
+    assert_eq!(row.extra.waiting_on_blocked, vec![1112]);
+    assert_eq!(serde_json::to_value(&row).unwrap(), wire, "往返不变");
+    let clear = QueueRow { extra: QueueRowExtra { waiting_on_blocked: Vec::new(), ..row.extra.clone() }, ..row };
+    assert!(serde_json::to_value(&clear).unwrap().get("waiting_on_blocked").is_none(), "空的不发");
+}
+
 /// Spec 043 加的目录依赖两格：往返不变；没报的时候不发，老样例读出来是空的。
 #[test]
 fn row_progress_dependency_cells() {
@@ -335,7 +350,7 @@ fn config_probe_dbnums_queue_refresh() {
     // 老代理不报 rooms：按有房间、关键字不知道
     legacy.as_object_mut().unwrap().remove("rooms");
     let c_legacy: ConfigSummary = decode(&legacy.to_string()).unwrap();
-    assert_eq!(c_legacy.rooms, RoomsConfig { enabled: true, key_words: Vec::new() });
+    assert_eq!(c_legacy.rooms, RoomsConfig::default());
     // 工程名锁没锁（规范 042）：没锁时不带这一项，老代理不报也按没锁读；锁了才带
     assert!(!c.project_name_locked && !c_legacy.project_name_locked && !encode(&c).contains("project_name_locked"));
     let locked = ConfigSummary { project_name_locked: true, ..c.clone() };
@@ -410,7 +425,7 @@ fn room_reinit_fields_are_additive() {
     backend.room_progress_done = 57;
     backend.room_progress_total = 230;
     backend.room_funnel = Some(RoomFunnel { candidates: 7339, keyword_hits: 215, compliant: 215 });
-    backend.room_rule = Some(RoomRule { room_noun: "FRMW".into(), panel_depth: 2, key_words: vec!["-RM".into()], name_rule_text: "房间号须为 1 位大写字母加 3 位数字，如 R972".into() });
+    backend.room_rule = Some(RoomRule { room_noun: "FRMW".into(), panel_depth: 2, key_words: vec!["-RM".into()], extract_rule: None, name_rule: Some(r"^[A-Z]\d{3}$".into()), name_rule_text: "房间号须为 1 位大写字母加 3 位数字，如 R972".into() });
     backend.room_reinit = Some(RoomReinit {
         state: "running".into(),
         stage: "panel-generate".into(),

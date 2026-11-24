@@ -63,8 +63,8 @@ pub struct ConfigSummary {
     pub project_name_locked: bool,
 }
 
-/// 本站点的房间配置（后端配置的 `room_enabled` / `room_key_word`）：`stack.toml` 的 `[backend.config_set]` 写了就是它，
-/// 没写读生成的后端配置，再没有按出厂模板。下次启动后端才生效。
+/// 本站点的房间配置（后端配置的 `room_enabled` / `room_key_word` / `room_noun` / `room_panel_depth` / `room_name_rule`）：
+/// `stack.toml` 的 `[backend.config_set]` 写了就是它，没写读生成的后端配置，再没有按出厂模板。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomsConfig {
     /// 本站点有没有房间；关了后端不建房间模型、不算房间归属。
@@ -73,11 +73,30 @@ pub struct RoomsConfig {
     /// 房间节点名称里要含的关键字（含任一个即可）；空 = 不知道（没有生成的后端配置也没有模板）。
     #[serde(default)]
     pub key_words: Vec<String>,
+    /// 房间节点类型（如 `FRMW`、`SBFR`）；`None` = 未在配置中显式指定（按后端默认）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_noun: Option<String>,
+    /// 面板取房间节点下第几层（1..=8）；`None` = 未在配置中显式指定（按后端默认）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_depth: Option<u32>,
+    /// 房间号提取正则（留空按 `-` 分割取最后一段）；`None` = 未在配置中显式指定。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extract_rule: Option<String>,
+    /// 房间号命名规则正则（如 `^[A-Z]\d{3}$`；空串 `""` = 显式不校验；`None` = 未在配置中显式指定）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_rule: Option<String>,
 }
 
 impl Default for RoomsConfig {
     fn default() -> Self {
-        Self { enabled: default_rooms_enabled(), key_words: Vec::new() }
+        Self {
+            enabled: default_rooms_enabled(),
+            key_words: Vec::new(),
+            room_noun: None,
+            panel_depth: None,
+            extract_rule: None,
+            name_rule: None,
+        }
     }
 }
 
@@ -387,6 +406,38 @@ pub struct ErrorBody {
     pub message: String,
     /// 409 `busy`：正在跑的那个任务。
     pub busy_job_id: Option<u64>,
+}
+
+/// `POST /v1/auth/login`：使用账号密码登录（不需要先带令牌；默认管理员账号/密码为 `admin` / `admin`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginRequest {
+    pub username: String,
+    pub password: String,
+}
+
+/// `POST /v1/auth/login` 的成功应答：返回短期会话令牌（后续请求放在 `Authorization: Bearer <token>`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginResponse {
+    pub schema: u32,
+    pub agent_version: String,
+    pub username: String,
+    pub token: String,
+    pub expires_in_secs: u64,
+}
+
+/// `GET /v1/auth/me`：当前已登录账号信息。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthMeResponse {
+    pub schema: u32,
+    pub agent_version: String,
+    pub username: String,
+}
+
+/// `PUT /v1/auth/password`：修改当前管理员密码。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangePasswordRequest {
+    pub current_password: String,
+    pub new_password: String,
 }
 
 /// `ErrorBody::error` 的取值。

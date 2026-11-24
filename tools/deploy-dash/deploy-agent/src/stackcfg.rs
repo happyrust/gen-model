@@ -53,12 +53,16 @@ fn resolve_cfg_path(root: &Path, raw: &str) -> std::path::PathBuf {
     if p.is_absolute() { p.to_path_buf() } else { root.join(p) }
 }
 
-/// 后端配置里管房间的两个键：本站点有没有房间、房间名称关键字。
+/// 后端配置里管房间的键：开关、名称关键字、节点类型、面板层数、房间号命名正则。
 const ROOM_ENABLED_KEY: &str = "room_enabled";
 const ROOM_KEY_WORD_KEY: &str = "room_key_word";
+const ROOM_NOUN_KEY: &str = "room_noun";
+const ROOM_PANEL_DEPTH_KEY: &str = "room_panel_depth";
+const ROOM_EXTRACT_RULE_KEY: &str = "room_extract_rule";
+const ROOM_NAME_RULE_KEY: &str = "room_name_rule";
 
-/// 房间那两项此刻算什么：生成的后端配置里写了就是它（后端读的就是这份），没生成或没写看
-/// `[backend.config_set]`（下次生成时带进去），再没有看模板；都没写就是有房间、关键字不知道。
+/// 房间配置此刻算什么：生成的后端配置里写了就是它（后端读的就是这份），没生成或没写看
+/// `[backend.config_set]`（下次生成时带进去），再没有看模板；都没写就是有房间、其余按后端默认。
 fn rooms_from(backend: Option<&toml::Table>, work_dbopt: &Path, root: &Path) -> RoomsConfig {
     let config_set = backend.and_then(|b| b.get("config_set")).and_then(|v| v.as_table()).cloned();
     let template = backend
@@ -72,6 +76,15 @@ fn rooms_from(backend: Option<&toml::Table>, work_dbopt: &Path, root: &Path) -> 
         key_words: first(ROOM_KEY_WORD_KEY)
             .and_then(|v| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()))
             .unwrap_or_default(),
+        room_noun: first(ROOM_NOUN_KEY)
+            .and_then(|v| v.as_str().map(|s| s.trim().to_ascii_uppercase()))
+            .filter(|s| !s.is_empty()),
+        panel_depth: first(ROOM_PANEL_DEPTH_KEY)
+            .and_then(|v| v.as_integer())
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&d| (1..=8).contains(&d)),
+        extract_rule: first(ROOM_EXTRACT_RULE_KEY).and_then(|v| v.as_str().map(|s| s.trim().to_string())),
+        name_rule: first(ROOM_NAME_RULE_KEY).and_then(|v| v.as_str().map(|s| s.trim().to_string())),
     }
 }
 
@@ -106,7 +119,7 @@ fn from_toml(t: &toml::Table, root: &Path) -> ConfigSummary {
         .collect();
     let db_sec = section("database");
     let db_host = db_sec.map(|s| text(s.get("host"))).unwrap_or_default().trim().to_string();
-    let db_host = if db_host.is_empty() { "127.0.0.1".into() } else { db_host };
+    let db_host = if db_host.is_empty() { crate::server::default_local_ip() } else { db_host };
     let mut db_user = db_sec.map(|s| text(s.get("user"))).unwrap_or_default().trim().to_string();
     let mut db_pass_set = db_sec.and_then(|s| s.get("password")).and_then(|v| v.as_str()).is_some_and(|v| !v.is_empty());
     let be_work_dbopt = section("backend")
@@ -234,6 +247,152 @@ pub struct ServicesPortUpdate {
     /// 房间名称关键字（含任一个即可）；不传 = 不改。写法同 `room_enabled`。
     #[serde(default)]
     pub room_key_words: Option<Vec<String>>,
+    /// 房间节点类型（如 `FRMW`、`SBFR`）；不传 = 不改。
+    #[serde(default)]
+    pub room_noun: Option<String>,
+    /// 面板搜索层数（1..=8）；不传 = 不改。
+    #[serde(default)]
+    pub room_panel_depth: Option<u32>,
+    /// 房间号提取正则（空串 `""` = 默认按 `-` 分割取最后一段）；不传 = 不改。
+    #[serde(default)]
+    pub room_extract_rule: Option<String>,
+    /// 房间号命名正则（空串 `""` = 显式不校验）；不传 = 不改。
+    #[serde(default)]
+    pub room_name_rule: Option<String>,
+}
+
+/// 单独修改房间规则（`PUT /v1/config/rooms`，无需停服或重新部署）。
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct RoomsRuleUpdate {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub key_words: Option<Vec<String>>,
+    #[serde(default)]
+    pub room_noun: Option<String>,
+    #[serde(default)]
+    pub panel_depth: Option<u32>,
+    /// 不传 = 不改；空串 `""` = 默认按 `-` 分割取最后一段；非空 = 正则提取房间号。
+    #[serde(default)]
+    pub extract_rule: Option<String>,
+    /// 不传 = 不改；空串 `""` = 不校验房间号；非空 = 校验房间号的正则。
+    #[serde(default)]
+    pub name_rule: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedRoomsRule {
+    pub enabled: Option<bool>,
+    pub key_words: Option<Vec<String>>,
+    pub room_noun: Option<String>,
+    pub panel_depth: Option<u32>,
+    pub extract_rule: Option<String>,
+    pub name_rule: Option<String>,
+}
+
+fn check_room_noun(raw: &str) -> Result<String, String> {
+    let noun = raw.trim().to_ascii_uppercase();
+    if noun.is_empty() || noun.len() > 16 || !noun.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err("房间节点类型须为 1~16 位字母或数字（如 FRMW、SBFR）".into());
+    }
+    Ok(noun)
+}
+
+fn check_room_panel_depth(depth: u32) -> Result<u32, String> {
+    if !(1..=8).contains(&depth) {
+        return Err("面板搜索层数须在 1 到 8 之间".into());
+    }
+    Ok(depth)
+}
+
+fn check_room_name_rule(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() > 256 {
+        return Err("房间号命名正则太长（最多 256 个字符）".into());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("房间号命名正则里不能有控制字符".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn check_rooms_rule_update(u: &RoomsRuleUpdate) -> Result<CheckedRoomsRule, String> {
+    let key_words = match u.key_words.as_deref() {
+        None => None,
+        Some(words) if u.enabled == Some(false) && words.iter().all(|w| w.trim().is_empty()) => None,
+        Some(words) => Some(check_room_key_words(words)?),
+    };
+    let room_noun = u.room_noun.as_deref().map(check_room_noun).transpose()?;
+    let panel_depth = u.panel_depth.map(check_room_panel_depth).transpose()?;
+    let extract_rule = u.extract_rule.as_deref().map(check_room_name_rule).transpose()?;
+    let name_rule = u.name_rule.as_deref().map(check_room_name_rule).transpose()?;
+    Ok(CheckedRoomsRule { enabled: u.enabled, key_words, room_noun, panel_depth, extract_rule, name_rule })
+}
+
+/// 仅写入房间配置到 `stack.toml` 的 `[backend.config_set]`，并同步到已生成的 `work/backend/DbOption.toml`。
+/// 不碰端口、不要求服务停止，供 `PUT /v1/config/rooms` 热更新使用。
+pub fn update_rooms_toml(stack_toml: &Path, u: &CheckedRoomsRule) -> Result<(), String> {
+    let def_path = stack_toml.with_file_name("stack.default.toml");
+    let src = if stack_toml.is_file() {
+        std::fs::read_to_string(stack_toml).map_err(|e| format!("读取 stack.toml 失败: {e}"))?
+    } else if def_path.is_file() {
+        std::fs::read_to_string(&def_path).map_err(|e| format!("读取 stack.default.toml 失败: {e}"))?
+    } else {
+        return Err("找不到 stack.toml 或 stack.default.toml".into());
+    };
+    let mut next = src.trim_start_matches('\u{feff}').to_string();
+    if let Some(on) = u.enabled {
+        next = set_toml_section_kv(&next, "backend.config_set", ROOM_ENABLED_KEY, if on { "true" } else { "false" });
+    }
+    if let Some(words) = u.key_words.as_deref() {
+        next = set_toml_section_kv(&next, "backend.config_set", ROOM_KEY_WORD_KEY, &toml_str_array(words));
+    }
+    if let Some(noun) = u.room_noun.as_deref() {
+        next = set_toml_section_kv(&next, "backend.config_set", ROOM_NOUN_KEY, &toml_quote_str(noun));
+    }
+    if let Some(depth) = u.panel_depth {
+        next = set_toml_section_kv(&next, "backend.config_set", ROOM_PANEL_DEPTH_KEY, &depth.to_string());
+    }
+    if let Some(extract) = u.extract_rule.as_deref() {
+        next = set_toml_section_kv(&next, "backend.config_set", ROOM_EXTRACT_RULE_KEY, &toml_quote_str(extract));
+    }
+    if let Some(rule) = u.name_rule.as_deref() {
+        next = set_toml_section_kv(&next, "backend.config_set", ROOM_NAME_RULE_KEY, &toml_quote_str(rule));
+    }
+    let parsed: toml::Table = next.parse().map_err(|e| format!("加上房间规则后 stack.toml 读不回来（{e}），没有写入"))?;
+    std::fs::write(stack_toml, next.as_bytes()).map_err(|e| format!("写入 stack.toml 失败: {e}"))?;
+    if let Some(root) = stack_toml.parent() {
+        let be_path = parsed
+            .get("backend")
+            .and_then(|v| v.as_table())
+            .map(|b| text(b.get("work_dir")))
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| resolve_cfg_path(root, s.trim()).join("DbOption.toml"))
+            .unwrap_or_else(|| root.join("work/backend/DbOption.toml"));
+        if be_path.is_file() {
+            let mut s = std::fs::read_to_string(&be_path).map_err(|e| format!("读取 backend DbOption.toml 失败: {e}"))?;
+            if let Some(on) = u.enabled {
+                s = set_toml_top_level_kv(&s, ROOM_ENABLED_KEY, if on { "true" } else { "false" });
+            }
+            if let Some(words) = u.key_words.as_deref() {
+                s = set_toml_top_level_kv(&s, ROOM_KEY_WORD_KEY, &toml_str_array(words));
+            }
+            if let Some(noun) = u.room_noun.as_deref() {
+                s = set_toml_top_level_kv(&s, ROOM_NOUN_KEY, &toml_quote_str(noun));
+            }
+            if let Some(depth) = u.panel_depth {
+                s = set_toml_top_level_kv(&s, ROOM_PANEL_DEPTH_KEY, &depth.to_string());
+            }
+            if let Some(extract) = u.extract_rule.as_deref() {
+                s = set_toml_top_level_kv(&s, ROOM_EXTRACT_RULE_KEY, &toml_quote_str(extract));
+            }
+            if let Some(rule) = u.name_rule.as_deref() {
+                s = set_toml_top_level_kv(&s, ROOM_NAME_RULE_KEY, &toml_quote_str(rule));
+            }
+            std::fs::write(&be_path, s.as_bytes()).map_err(|e| format!("写入 backend DbOption.toml 失败: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// 房间名称关键字：去掉两头空白、丢掉空的、去重。至少留一个，最多 16 个，每个最多 32 个字符；
@@ -489,6 +648,10 @@ struct CheckedServices {
     db_user: Option<String>,
     db_pass: Option<String>,
     room_words: Option<Vec<String>>,
+    room_noun: Option<String>,
+    room_panel_depth: Option<u32>,
+    room_extract_rule: Option<String>,
+    room_name_rule: Option<String>,
     stack_name: Option<String>,
 }
 
@@ -512,7 +675,7 @@ fn checked_services(u: &ServicesPortUpdate, agent_port: Option<u16>) -> Result<C
         }
     }
     let db_host = match u.database_host.as_deref().map(str::trim) {
-        Some("") => Some("127.0.0.1".to_string()),
+        Some("") => Some(crate::server::default_local_ip()),
         Some(h) => {
             check_toml_host("database.host", h)?;
             Some(h.to_string())
@@ -535,6 +698,10 @@ fn checked_services(u: &ServicesPortUpdate, agent_port: Option<u16>) -> Result<C
         }
     };
     let room_words = u.room_key_words.as_deref().map(check_room_key_words).transpose()?;
+    let room_noun = u.room_noun.as_deref().map(check_room_noun).transpose()?;
+    let room_panel_depth = u.room_panel_depth.map(check_room_panel_depth).transpose()?;
+    let room_extract_rule = u.room_extract_rule.as_deref().map(check_room_name_rule).transpose()?;
+    let room_name_rule = u.room_name_rule.as_deref().map(check_room_name_rule).transpose()?;
     let stack_name = match u.stack_name.as_deref().map(str::trim) {
         Some(name) if !name.is_empty() => {
             check_toml_safe_str("stack_name", name)?;
@@ -542,7 +709,7 @@ fn checked_services(u: &ServicesPortUpdate, agent_port: Option<u16>) -> Result<C
         }
         _ => None,
     };
-    Ok(CheckedServices { db_host, db_user, db_pass, room_words, stack_name })
+    Ok(CheckedServices { db_host, db_user, db_pass, room_words, room_noun, room_panel_depth, room_extract_rule, room_name_rule, stack_name })
 }
 
 /// 只查不写：[`update_services_toml_with_agent_port`] 会做的、不用读文件的那些检查。
@@ -552,7 +719,7 @@ pub fn check_services_update(u: &ServicesPortUpdate, agent_port: Option<u16>) ->
 }
 
 pub fn update_services_toml_with_agent_port(stack_toml: &Path, u: &ServicesPortUpdate, agent_port: Option<u16>) -> Result<(), String> {
-    let CheckedServices { db_host, db_user, db_pass, room_words, stack_name } = checked_services(u, agent_port)?;
+    let CheckedServices { db_host, db_user, db_pass, room_words, room_noun, room_panel_depth, room_extract_rule, room_name_rule, stack_name } = checked_services(u, agent_port)?;
     let ports = [("database", u.database), ("backend", u.backend), ("rs_server", u.rs_server), ("frontend", u.frontend)];
     let def_path = stack_toml.with_file_name("stack.default.toml");
     let src = if stack_toml.is_file() {
@@ -606,7 +773,19 @@ pub fn update_services_toml_with_agent_port(stack_toml: &Path, u: &ServicesPortU
     if let Some(words) = room_words.as_deref() {
         next = set_toml_section_kv(&next, "backend.config_set", ROOM_KEY_WORD_KEY, &toml_str_array(words));
     }
-    if u.room_enabled.is_some() || room_words.is_some() {
+    if let Some(noun) = room_noun.as_deref() {
+        next = set_toml_section_kv(&next, "backend.config_set", ROOM_NOUN_KEY, &toml_quote_str(noun));
+    }
+    if let Some(depth) = room_panel_depth {
+        next = set_toml_section_kv(&next, "backend.config_set", ROOM_PANEL_DEPTH_KEY, &depth.to_string());
+    }
+    if let Some(extract) = room_extract_rule.as_deref() {
+        next = set_toml_section_kv(&next, "backend.config_set", ROOM_EXTRACT_RULE_KEY, &toml_quote_str(extract));
+    }
+    if let Some(rule) = room_name_rule.as_deref() {
+        next = set_toml_section_kv(&next, "backend.config_set", ROOM_NAME_RULE_KEY, &toml_quote_str(rule));
+    }
+    if u.room_enabled.is_some() || room_words.is_some() || room_noun.is_some() || room_panel_depth.is_some() || room_extract_rule.is_some() || room_name_rule.is_some() {
         next.parse::<toml::Table>().map_err(|e| format!("加上房间设置后 stack.toml 读不回来（{e}），没有写入"))?;
     }
     std::fs::write(stack_toml, next.as_bytes()).map_err(|e| format!("写入 stack.toml 失败: {e}"))?;
@@ -749,7 +928,7 @@ pub fn write_project(stack_toml: &Path, p: &ProjectForm) -> Result<(), String> {
     let code: i64 = p.code.trim().parse().map_err(|_| "工程代号（code）太大".to_string())?;
     let src = std::fs::read_to_string(stack_toml).map_err(|e| format!("读取 stack.toml 失败: {e}"))?;
     let mdb = mdb_of(p);
-    let e3d_root = p.e3d_root.trim().replace('\\', "/");
+    let e3d_root = crate::fsx::normalize_path(&p.e3d_root).replace('\\', "/");
     let mut next = src.trim_start_matches('\u{feff}').to_string();
     next = set_toml_section_value(&next, "project", "e3d_root", &toml_quote_str(&e3d_root));
     next = set_toml_section_value(&next, "project", "name", &toml_quote_str(p.name.trim()));
@@ -852,7 +1031,7 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
 
     let db_sec = sec("database");
     let db_host = db_sec.map(|d| text(d.get("host"))).unwrap_or_default().trim().to_string();
-    let db_host = if db_host.is_empty() { "127.0.0.1".into() } else { db_host };
+    let db_host = if db_host.is_empty() { crate::server::default_local_ip() } else { db_host };
     check_toml_host("database.host", &db_host)?;
     let db_user = db_sec.map(|d| text(d.get("user"))).unwrap_or_default().trim().to_string();
     if !db_user.is_empty() {
@@ -879,8 +1058,28 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
         }
     };
 
+    let room_noun = match config_set.and_then(|s| s.get(ROOM_NOUN_KEY)) {
+        None => None,
+        Some(v) => Some(check_room_noun(v.as_str().ok_or("[backend.config_set] 的 room_noun 要写成字符串，如 \"FRMW\"")?)?),
+    };
+    let room_panel_depth = match config_set.and_then(|s| s.get(ROOM_PANEL_DEPTH_KEY)) {
+        None => None,
+        Some(v) => {
+            let n = v.as_integer().and_then(|i| u32::try_from(i).ok()).ok_or("[backend.config_set] 的 room_panel_depth 要写成 1~8 的整数")?;
+            Some(check_room_panel_depth(n)?)
+        }
+    };
+    let room_extract_rule = match config_set.and_then(|s| s.get(ROOM_EXTRACT_RULE_KEY)) {
+        None => None,
+        Some(v) => Some(check_room_name_rule(v.as_str().ok_or("[backend.config_set] 的 room_extract_rule 要写成字符串")?)?),
+    };
+    let room_name_rule = match config_set.and_then(|s| s.get(ROOM_NAME_RULE_KEY)) {
+        None => None,
+        Some(v) => Some(check_room_name_rule(v.as_str().ok_or("[backend.config_set] 的 room_name_rule 要写成字符串")?)?),
+    };
+
     let proj = sec("project");
-    let e3d_root = proj.map(|p| text(p.get("e3d_root")).replace('\\', "/")).unwrap_or_default();
+    let e3d_root = proj.map(|p| crate::fsx::normalize_path(&text(p.get("e3d_root"))).replace('\\', "/")).unwrap_or_default();
     let proj_name = proj.map(|p| text(p.get("name"))).unwrap_or_default();
     let proj_dir = proj.map(|p| text(p.get("dir"))).unwrap_or_default();
     let proj_folder = if !proj_dir.trim().is_empty() { proj_dir.trim().to_string() } else { proj_name.clone() };
@@ -933,6 +1132,10 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
         s = set_toml_top_level_kv(&s, "server_release_ip", &format!("\"{bind_host}:{be_port}\""));
         if let Some(on) = room_enabled { s = set_toml_top_level_kv(&s, ROOM_ENABLED_KEY, if on { "true" } else { "false" }); }
         if let Some(words) = room_words.as_deref() { s = set_toml_top_level_kv(&s, ROOM_KEY_WORD_KEY, &toml_str_array(words)); }
+        if let Some(noun) = room_noun.as_deref() { s = set_toml_top_level_kv(&s, ROOM_NOUN_KEY, &toml_quote_str(noun)); }
+        if let Some(depth) = room_panel_depth { s = set_toml_top_level_kv(&s, ROOM_PANEL_DEPTH_KEY, &depth.to_string()); }
+        if let Some(extract) = room_extract_rule.as_deref() { s = set_toml_top_level_kv(&s, ROOM_EXTRACT_RULE_KEY, &toml_quote_str(extract)); }
+        if let Some(rule) = room_name_rule.as_deref() { s = set_toml_top_level_kv(&s, ROOM_NAME_RULE_KEY, &toml_quote_str(rule)); }
         std::fs::write(&be_path, s.as_bytes()).map_err(|e| format!("写入 backend DbOption.toml 失败: {e}"))?;
     }
 
@@ -1026,6 +1229,10 @@ mod tests {
             database_password: Some("supersecret99".into()),
             room_enabled: None,
             room_key_words: None,
+            room_noun: None,
+            room_panel_depth: None,
+            room_extract_rule: None,
+            room_name_rule: None,
         };
         // stack_name 含反斜杠或引号：不能静默跳过，直接回 Err
         let inj = ServicesPortUpdate { stack_name: Some("bad\\".into()), ..base.clone() };
@@ -1299,6 +1506,35 @@ mod tests {
         assert_eq!(packaged_defaults(&dir), bare);
         std::fs::remove_file(dir.join("stack.default.toml")).unwrap();
         assert_eq!(packaged_defaults(&dir), bare);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_project_normalizes_unc_and_double_escaped_unc_paths() {
+        let dir = std::env::temp_dir().join(format!("deploy-agent-stackcfg-unc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let toml_p = dir.join("stack.toml");
+        std::fs::write(&toml_p, PACKAGED).unwrap();
+
+        for raw in [
+            "\\\\10.30.230.8\\projects$\\E3D2.1",
+            "//10.30.230.8/projects$/E3D2.1",
+            "\\\\\\\\10.30.230.8\\\\projects$\\\\E3D2.1",
+        ] {
+            let form = ProjectForm {
+                e3d_root: raw.into(),
+                name: "AMS".into(),
+                dir: String::new(),
+                code: "1516".into(),
+                mdb: "ALL".into(),
+                e3d_version: "2.1".into(),
+            };
+            write_project(&toml_p, &form).unwrap();
+            let t: toml::Table = std::fs::read_to_string(&toml_p).unwrap().parse().unwrap();
+            assert_eq!(t["project"]["e3d_root"].as_str(), Some("//10.30.230.8/projects$/E3D2.1"), "raw={raw}");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
