@@ -1,4 +1,4 @@
-﻿# 部署面板全功能验收总控（gen-model #173，规格 specs/049-deploy-dash-acceptance/spec.md）：
+# 部署面板全功能验收总控（gen-model #173，规格 specs/049-deploy-dash-acceptance/spec.md）：
 # 按 acceptance-matrix.json 排好的子套件，在沙箱目录和 18600..18699 的高位端口上一个个跑完，
 # 写 acceptance-summary.json / acceptance-summary.md，用一个退出码说成败。
 #
@@ -157,8 +157,8 @@ function Wait-Ping([int]$Port, [int]$Secs = 30) {
     $false
 }
 
-function Start-MockAgent([string]$Exe, [string]$Root, [int]$Port, [string]$Log) {
-    $p = Start-Mine (Join-Path $ExeDir $Exe) @('--root', $Root, '--listen', "127.0.0.1:$Port", '--mock') $Log
+function Start-MockAgent([string]$Exe, [string]$Root, [int]$Port, [string]$Log, [string[]]$Extra = @()) {
+    $p = Start-Mine (Join-Path $ExeDir $Exe) (@('--root', $Root, '--listen', "127.0.0.1:$Port", '--mock') + $Extra) $Log
     if (-not (Wait-Ping $Port)) { Stop-Mine $p; throw "mock 代理没起来（$Exe，端口 $Port），看 $Log" }
     $p
 }
@@ -240,7 +240,8 @@ $bodies = [ordered]@{
     'cargo-test' = { param($log) Invoke-Cargo 'cargo-test' @('test', '--workspace', '--no-fail-fast') }
     'cargo-build' = {
         param($log)
-        Invoke-Cargo 'cargo-build-dash' @('build', '-p', 'deploy-dash', '--bin', 'deploy-dash')
+        # 桌面界面在 gui 特性后面（缺省不编）；不带它的 deploy-dash.exe 跑 --selftest 只会说「未启用桌面 GUI 特性」
+        Invoke-Cargo 'cargo-build-dash' @('build', '-p', 'deploy-dash', '--bin', 'deploy-dash', '--features', 'gui')
         Invoke-Cargo 'cargo-build-headless' @('build', '-p', 'deploy-dash', '--bin', 'deploy-dash-agent', '--features', 'headless-agent')
         Invoke-Cargo 'cargo-build-dev' @('build', '-p', 'deploy-agent', '--bin', 'deploy-agent-dev')
     }
@@ -274,18 +275,21 @@ $bodies = [ordered]@{
         try {
             $deadline = (Get-Date).AddSeconds(30)
             while (-not (Test-NetConnectionQuiet $ports.cdp) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 300 }
-            # 走查各用一个刚备好的 mock 根和一台新起的代理；walk-watchdog 要注入「起不来」，只有 deploy-agent-dev 认
-            foreach ($w in @(
-                    @{ file = 'walk.json'; exe = 'deploy-dash-agent.exe' },
-                    @{ file = 'walk2.json'; exe = 'deploy-dash-agent.exe' },
-                    @{ file = 'walk-plantui.json'; exe = 'deploy-dash-agent.exe' },
-                    @{ file = 'walk-watchdog.json'; exe = 'deploy-agent-dev.exe' })) {
-                $name = [IO.Path]::GetFileNameWithoutExtension($w.file)
+            # 每一组用一个刚备好的 mock 根和一台新起的代理；walk2 接着 walk 的页面往下走（不重新打开），两份放同一组。
+            # walk-watchdog 要注入「起不来」，只有 deploy-agent-dev 认
+            foreach ($g in @(
+                    @{ files = @('walk.json', 'walk2.json'); exe = 'deploy-agent-dev.exe'; extra = @('--fixture', 'running_healthy') },
+                    @{ files = @('walk-plantui.json'); exe = 'deploy-agent-dev.exe'; extra = @('--fixture', 'running_healthy') },
+                    @{ files = @('walk-watchdog.json'); exe = 'deploy-agent-dev.exe'; extra = @() })) {
+                $group = [IO.Path]::GetFileNameWithoutExtension($g.files[0])
                 $root = Join-Path $run 'mock'
-                Invoke-Pwsh (Join-Path $tests 'mock-root.ps1') @('-Root', $root, '-ExeDir', $ExeDir, '-Reset', '-UpgradeKey') "$log.$name.mock-root"
-                $a = Start-MockAgent $w.exe $root $ports.agent "$log.$name.agent"
+                Invoke-Pwsh (Join-Path $tests 'mock-root.ps1') @('-Root', $root, '-ExeDir', $ExeDir, '-Reset', '-UpgradeKey') "$log.$group.mock-root"
+                $a = Start-MockAgent $g.exe $root $ports.agent "$log.$group.agent" $g.extra
                 try {
-                    Invoke-Mine 'node' @((Join-Path $tests 'web-walk.js'), "$($ports.cdp)", (Join-Path $tests $w.file), '--run', $run, '--shots', (Join-Path $shots $name), '--agent-port', "$($ports.agent)", '--mock-root', $root) "$log.$name"
+                    foreach ($f in $g.files) {
+                        $name = [IO.Path]::GetFileNameWithoutExtension($f)
+                        Invoke-Mine 'node' @((Join-Path $tests 'web-walk.js'), "$($ports.cdp)", (Join-Path $tests $f), '--run', $run, '--shots', (Join-Path $shots $name), '--agent-port', "$($ports.agent)", '--mock-root', $root) "$log.$name"
+                    }
                 } finally { Stop-Mine $a }
             }
         } finally { Stop-Mine $b }

@@ -1,7 +1,7 @@
 [
   { "op": "size", "w": 1440, "h": 900 },
   { "op": "clearlogs" },
-  { "op": "expect", "label": "接着上一段的页面（令牌还在）", "js": "(() => ({ ok: document.getElementById('token-modal').classList.contains('hidden') && document.querySelectorAll('#services-tbody tr').length >= 4, detail: location.href }))()" },
+  { "op": "expect", "label": "接着上一段的页面（还登录着）", "js": "(() => ({ ok: document.getElementById('token-modal').classList.contains('hidden') && document.querySelectorAll('#services-tbody tr').length >= 4, detail: location.href }))()" },
   { "op": "click", "sel": "button[data-act=menu][data-svc=rs_server]", "settle": 700 },
   { "op": "clicktext", "sel": ".pop-item", "text": "版本与升级", "settle": 3000 },
   { "op": "expect", "label": "这台服务器现在有两个站点：升级弹窗里写明换的是默认站点的程序", "js": "(() => { const n = document.getElementById('up-site-note'); const rows = siteRows || []; const d = rows.find(r => r.is_default) || {}; const want = '升级换的是默认站点「' + d.name + '」的程序。这台服务器上别的站点各有一份自己的程序，不跟着变。'; return { ok: rows.length === 2 && curSite === '' && n.getClientRects().length > 0 && n.textContent === want, detail: { sites: rows.map(r => r.name), note: n.textContent } }; })()" },
