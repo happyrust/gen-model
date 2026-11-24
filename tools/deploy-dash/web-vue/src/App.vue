@@ -1,7 +1,55 @@
 <script setup lang="ts">
-// M0 的空壳：只用来打通「构建成单个 HTML」的流水线。界面从 M1 开始写。
+// 整页的骨架，和旧页面 b-body.html 的顺序一致：图标、顶栏、侧栏加主体、页脚、各弹窗、三个单例浮层。
+// 弹窗的先后就是层叠的上下：确认框排在最后，盖在别的弹窗上面。
+import { onMounted } from 'vue';
+import AppPopover from './components/common/AppPopover.vue';
+import AppToast from './components/common/AppToast.vue';
+import AppTooltip from './components/common/AppTooltip.vue';
+import ConfirmModal from './components/common/ConfirmModal.vue';
+import SvgSprite from './components/icons/SvgSprite.vue';
+import FleetSidebar from './components/layout/FleetSidebar.vue';
+import FooterBar from './components/layout/FooterBar.vue';
+import HeroStatusRow from './components/layout/HeroStatusRow.vue';
+import JobBanner from './components/layout/JobBanner.vue';
+import TopHeader from './components/layout/TopHeader.vue';
+import TokenLoginModal from './modals/TokenLoginModal.vue';
+import { bootApp } from './stores/boot';
+import { useStatusStore } from './stores/statusStore';
+import CollabView from './views/collab/CollabView.vue';
+import ConfigView from './views/config/ConfigView.vue';
+import DbnumsView from './views/dbnums/DbnumsView.vue';
+import JobsView from './views/jobs/JobsView.vue';
+import OverviewView from './views/overview/OverviewView.vue';
+import QueueView from './views/queue/QueueView.vue';
+import RoomsView from './views/rooms/RoomsView.vue';
+
+const status = useStatusStore();
+onMounted(bootApp);
 </script>
 
 <template>
-  <main id="app-shell">AIOS 部署面板（Vue 版，界面尚未实现）</main>
+  <SvgSprite />
+  <TopHeader />
+  <div class="app-shell">
+    <FleetSidebar />
+    <main id="main-col" class="main-col">
+      <div id="wrap" class="wrap" :class="{ 'is-stale': status.connView.wrapStale, 'is-error': status.connView.wrapError }">
+        <HeroStatusRow />
+        <JobBanner />
+        <OverviewView />
+        <QueueView />
+        <DbnumsView />
+        <RoomsView />
+        <CollabView />
+        <ConfigView />
+        <JobsView />
+      </div>
+    </main>
+  </div>
+  <FooterBar />
+  <TokenLoginModal />
+  <ConfirmModal />
+  <AppTooltip />
+  <AppPopover />
+  <AppToast />
 </template>

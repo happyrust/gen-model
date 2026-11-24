@@ -17,9 +17,12 @@
     "inventory": "node scripts/inventory.mjs",
     "domain:sync": "node scripts/verify-domain-sync.mjs --write",
     "domain:check": "node scripts/verify-domain-sync.mjs",
+    "styles:sync": "node scripts/sync-styles.mjs --write",
+    "styles:check": "node scripts/sync-styles.mjs",
     "dom:check": "node scripts/verify-dom-contract.mjs",
     "gate": "node scripts/gate.mjs",
-    "check": "npm run lint && npm run typecheck && npm run test && npm run domain:check && npm run dom:check && npm run gate"
+    "mutation": "node scripts/mutation-check.mjs",
+    "check": "npm run lint && npm run typecheck && npm run test && npm run domain:check && npm run styles:check && npm run dom:check && npm run gate"
   },
   "dependencies": {
     "@vue/devtools-api": "8.2.1",

@@ -1,5 +1,15 @@
 import { createApp } from 'vue';
 import { createPinia } from 'pinia';
 import App from './App.vue';
+import { installWalkBridge } from './compat/walkBridge';
+// 旧页面的样式原样搬过来，三份按这个顺序接起来就是旧页面 <style> 里的全部内容（scripts/sync-styles.mjs）
+import './styles/tokens.css';
+import './styles/base.css';
+import './styles/collab.css';
 
-createApp(App).use(createPinia()).mount('#app');
+const app = createApp(App);
+app.use(createPinia());
+// fleetStore 在这一步创建：地址栏里的 #token= 和 #import= 在第一个请求发出之前取走并擦掉
+installWalkBridge();
+// 直接挂在 body 上：旧样式把 body 当成纵向的弹性容器，顶栏、主体、页脚、各弹窗都是它的直接子元素，中间不能多一层
+app.mount(document.body);

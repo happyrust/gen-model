@@ -99,6 +99,7 @@ function generate(manifest) {
     const items = [];
     const seen = new Set();
     const imports = new Map();
+    const tailNames = tailImports(file);
     for (const name of spec.names) {
       const d = decls.get(name);
       if (!d) { problems.push(`${file}：旧分片里已经没有 ${name}`); continue; }
@@ -110,6 +111,7 @@ function generate(manifest) {
           const w = where.get(v);
           if (!w) problems.push(`${file}：${name} 引用了不在清单里的 ${v}`);
           else if (w !== file) {
+            if (tailNames.has(v)) continue;
             if (!imports.has(w)) imports.set(w, new Set());
             imports.get(w).add(v);
             if (!isCallable(d) && !isFnValue(d)) notes.push(`${file}：常量 ${name} 在模块加载时就要用 ${w} 里的 ${v}，注意模块之间不要循环引用`);
@@ -136,6 +138,19 @@ function generate(manifest) {
     out.set(file, body.join('\n') + '\n');
   }
   return { out, problems, notes, fnCount, constCount };
+}
+
+// 手写段自己写的 import（改签名的函数要用别的 domain 文件里的名字时）。
+// 同一个名字在一个模块里不能引两次，所以手写段引了的，自动生成段就不再引
+function tailImports(file) {
+  const names = new Set();
+  for (const m of splitDisk(file).tail.matchAll(/^import \{([^}]*)\} from '\.\/[^']+';$/gm)) {
+    for (const part of m[1].split(',')) {
+      const name = part.trim().split(/\s+as\s+/).pop();
+      if (name) names.add(name);
+    }
+  }
+  return names;
 }
 
 // 磁盘上的文件拆成：自动生成段、段后面的手写部分
