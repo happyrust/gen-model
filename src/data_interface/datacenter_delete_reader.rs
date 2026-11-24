@@ -14,6 +14,9 @@
 //! 模型中心「待删除节点」页签（gen-model #94）另有一条按 SITE → ZONE 计数的聚合
 //! [`delete_record_tree`]（`GET /api/v1/datacenter/deletes/tree`，spec §4.14.1）：单元一级仍走
 //! [`list_delete_records`]（按 ZONE 或「未归属区域」筛、分页），不另开接口。
+//!
+//! 每行另带名称口径（ADR-098，#138）的「已被接替」：记录所在的库里，现在（`pe`，没有软删的行）有一个叫这个旧位号、
+//! 类型相同、有真实名字的单元，而且它的参考号与记录上的不同。删除、改名两种原因都算；读的时候现算，不落库。
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -26,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use surrealdb::{Surreal, engine::any::Any};
 
 use crate::data_interface::increment_pipeline::DATACENTER_DELETE;
+use crate::fast_model::name_diff::NameRules;
 
 /// `limit` 缺省。
 pub const DEFAULT_LIMIT: usize = 500;
@@ -36,6 +40,8 @@ const PUBLISHED_LOOKUP_CHUNK: usize = 200;
 const DATACENTER_VERSION: &str = "datacenter_version";
 /// 聚合时一次点查几个 ZONE 的 `pe` 行。
 const ZONE_LOOKUP_CHUNK: usize = 200;
+/// 判接替时一次问几个旧位号。
+const NAME_LOOKUP_CHUNK: usize = 200;
 
 /// 记录首次发生的事件：交付单元自身被删 / 自身改了位号。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -81,6 +87,8 @@ pub struct DeleteRecordFilter {
     pub from: Option<DateTime<Utc>>,
     /// 只要 `sesno_time < to` 的行（不含）：与 `from` 组成半开区间，按天 / 按周连着查不重不漏。
     pub to: Option<DateTime<Utc>>,
+    /// 只要已被接替（`true`）/ 没被接替（`false`）的行；`None` 不筛。现算的标记进不了 WHERE，给了它就整表读出再筛、再分页。
+    pub superseded: Option<bool>,
     /// 跳过前几条（`START`）。
     pub start: usize,
     /// 一页几条；`0` 按 [`DEFAULT_LIMIT`]，超过 [`MAX_LIMIT`] 夹到上限。
@@ -155,6 +163,15 @@ impl DeleteRecordFilter {
         )
     }
 
+    /// 过滤后的全部行（不分页），序同 [`Self::page_sql`]。
+    pub(crate) fn all_sql(&self) -> String {
+        format!(
+            "SELECT id, refno, name, type, zone_refno, dbnum, sesno, sesno_time, reason \
+             FROM {DATACENTER_DELETE}{} ORDER BY dbnum, sesno, name, id;",
+            self.where_clause(),
+        )
+    }
+
     /// 过滤后的总数（不分页）。
     pub(crate) fn count_sql(&self) -> String {
         format!(
@@ -199,6 +216,10 @@ pub struct DeleteRecordRow {
     pub published: bool,
     /// 那行的 `status`；旧数据或异常情况下 `published = false` 时为 `null`。
     pub published_status: Option<String>,
+    /// 名称口径的「已被接替」：同库里现在有一个叫这个旧位号、类型相同、有真实名字、参考号不同的单元。
+    pub superseded: bool,
+    /// 接替它的新单元 `a/b`；没被接替为 `null`。
+    pub superseded_by: Option<String>,
 }
 
 /// `GET /api/v1/datacenter/deletes` 的响应。
@@ -233,6 +254,100 @@ struct RawRow {
     reason: Option<String>,
 }
 
+impl RawRow {
+    fn identity(&self) -> RecordIdentity {
+        RecordIdentity {
+            refno: self.refno.refno(),
+            name: self.name.clone().unwrap_or_default(),
+            noun: self.noun.clone().unwrap_or_default(),
+            dbnum: self.dbnum.unwrap_or_default(),
+        }
+    }
+}
+
+/// 判接替要的四样：记录上的参考号、旧位号、类型、库号。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordIdentity {
+    pub refno: RefU64,
+    pub name: String,
+    pub noun: String,
+    pub dbnum: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct PeIdRow {
+    id: RefnoEnum,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// 记录 → 接替它的新单元（名称口径，#138）：同库、`pe` 里没有软删、名称就是记录上的旧位号、类型相同、参考号不同。
+/// 旧位号不是真实名字（空、自动命名）的记录不会被接替。按（库号, 类型）分组点查 `pe`（走 `pe_dbnum_noun`），
+/// 名称用绑定参数。同一个旧位号对到多个候选时取参考号最小的那个。
+pub async fn superseded_by_of(
+    db: &Surreal<Any>,
+    records: impl Iterator<Item = RecordIdentity>,
+    rules: &NameRules,
+) -> anyhow::Result<HashMap<RefU64, RefU64>> {
+    let mut groups: std::collections::BTreeMap<(u32, String), Vec<RecordIdentity>> =
+        std::collections::BTreeMap::new();
+    for record in records {
+        if record.noun.is_empty()
+            || rules.real_name(Some(&record.name)).as_deref() != Some(record.name.as_str())
+        {
+            continue;
+        }
+        groups
+            .entry((record.dbnum, record.noun.clone()))
+            .or_default()
+            .push(record);
+    }
+    let mut out = HashMap::new();
+    for ((dbnum, noun), records) in groups {
+        let names: Vec<String> = records
+            .iter()
+            .map(|record| record.name.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut by_name: HashMap<String, Vec<RefU64>> = HashMap::new();
+        for chunk in names.chunks(NAME_LOOKUP_CHUNK) {
+            let rows: Vec<PeIdRow> = db
+                .query(
+                    "SELECT id, name FROM pe WHERE dbnum = $dbnum AND noun = $noun \
+                     AND name IN $names AND deleted != true;",
+                )
+                .bind(("dbnum", i64::from(dbnum)))
+                .bind(("noun", noun.clone()))
+                .bind(("names", chunk.to_vec()))
+                .await
+                .context("查接替的新单元传输失败")?
+                .check()
+                .context("查接替的新单元语句失败")?
+                .take(0)
+                .context("解接替的新单元")?;
+            for row in rows {
+                if let Some(name) = row.name {
+                    by_name.entry(name).or_default().push(row.id.refno());
+                }
+            }
+        }
+        for record in records {
+            let successor = by_name.get(&record.name).and_then(|candidates| {
+                candidates
+                    .iter()
+                    .filter(|candidate| **candidate != record.refno)
+                    .min_by_key(|candidate| candidate.0)
+                    .copied()
+            });
+            if let Some(successor) = successor {
+                out.insert(record.refno, successor);
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Deserialize)]
 struct CountRow {
     n: usize,
@@ -245,29 +360,64 @@ struct PublishedRow {
     status: Option<String>,
 }
 
-/// 读一页交付删除记录。只读：三条 `SELECT`（页、总数、`published` 联查），不写不删。
+/// 读一页交付删除记录，「已被接替」按缺省命名规则判（[`list_delete_records_with`]）。
 pub async fn list_delete_records(
     db: &Surreal<Any>,
     filter: &DeleteRecordFilter,
 ) -> anyhow::Result<DeleteRecordsPage> {
+    list_delete_records_with(db, filter, &NameRules::default()).await
+}
+
+/// 读一页交付删除记录。只读：页、总数、`published` 联查、`pe` 上的接替点查，不写不删。
+/// 带了 [`DeleteRecordFilter::superseded`] 时整表（按 WHERE）读出、现算标记、筛过再分页，`total` 是筛过之后的数。
+pub async fn list_delete_records_with(
+    db: &Surreal<Any>,
+    filter: &DeleteRecordFilter,
+    rules: &NameRules,
+) -> anyhow::Result<DeleteRecordsPage> {
     let limit = filter.effective_limit();
-    let mut response = db
-        .query(filter.page_sql())
-        .query(filter.count_sql())
-        .await
-        .context("读 datacenter_delete 传输失败")?
-        .check()
-        .context("读 datacenter_delete 语句失败")?;
-    let rows: Vec<RawRow> = response.take(0).context("解 datacenter_delete 行")?;
-    let counts: Vec<CountRow> = response.take(1).context("解 datacenter_delete 总数")?;
-    let total = counts.first().map(|row| row.n).unwrap_or(0);
+    let (rows, mut total) = if filter.superseded.is_some() {
+        let rows: Vec<RawRow> = db
+            .query(filter.all_sql())
+            .await
+            .context("读 datacenter_delete 传输失败")?
+            .check()
+            .context("读 datacenter_delete 语句失败")?
+            .take(0)
+            .context("解 datacenter_delete 行")?;
+        let total = rows.len();
+        (rows, total)
+    } else {
+        let mut response = db
+            .query(filter.page_sql())
+            .query(filter.count_sql())
+            .await
+            .context("读 datacenter_delete 传输失败")?
+            .check()
+            .context("读 datacenter_delete 语句失败")?;
+        let rows: Vec<RawRow> = response.take(0).context("解 datacenter_delete 行")?;
+        let counts: Vec<CountRow> = response.take(1).context("解 datacenter_delete 总数")?;
+        (rows, counts.first().map(|row| row.n).unwrap_or(0))
+    };
 
-    let published = published_status_of(db, rows.iter().map(|row| row.refno.refno())).await?;
-
-    let items = rows
+    let successors = superseded_by_of(db, rows.iter().map(RawRow::identity), rules).await?;
+    let mut rows: Vec<(RefU64, RawRow, Option<RefU64>)> = rows
         .into_iter()
         .map(|row| {
             let refno = row.refno.refno();
+            (refno, row, successors.get(&refno).copied())
+        })
+        .collect();
+    if let Some(want) = filter.superseded {
+        rows.retain(|(_, _, successor)| successor.is_some() == want);
+        total = rows.len();
+        rows = rows.into_iter().skip(filter.start).take(limit).collect();
+    }
+
+    let published = published_status_of(db, rows.iter().map(|(refno, _, _)| *refno)).await?;
+    let items = rows
+        .into_iter()
+        .map(|(refno, row, successor)| {
             let status = published.get(&refno).cloned();
             DeleteRecordRow {
                 refno: refno.to_pdms_str(),
@@ -280,6 +430,8 @@ pub async fn list_delete_records(
                 reason: row.reason.unwrap_or_default(),
                 published: status.is_some(),
                 published_status: status.flatten(),
+                superseded: successor.is_some(),
+                superseded_by: successor.map(|refno| refno.to_pdms_str()),
             }
         })
         .collect::<Vec<_>>();
@@ -335,6 +487,10 @@ pub struct DeleteRecordTree {
     pub total: usize,
     /// `zone_refno` 为空（owner 链上找不到 ZONE）的行数：「未归属区域」。
     pub unassigned: usize,
+    /// 其中已被接替的行数（名称口径，#138）。
+    pub superseded: usize,
+    /// 「未归属区域」里已被接替的行数。
+    pub unassigned_superseded: usize,
     /// 按 `site_name` 排、没名字的在后、同名按 refno；认不出 SITE 的那一组（`site_refno = null`）垫底。
     pub sites: Vec<DeleteTreeSite>,
 }
@@ -350,6 +506,8 @@ pub struct DeleteTreeSite {
     pub site_deleted: bool,
     /// 名下 ZONE 计数之和。
     pub count: usize,
+    /// 名下已被接替的行数之和。
+    pub superseded_count: usize,
     /// 排序同 SITE。
     pub zones: Vec<DeleteTreeZone>,
 }
@@ -363,6 +521,8 @@ pub struct DeleteTreeZone {
     /// ZONE 在 `pe` 里已软删：整块删掉的 ZONE 墓碑行仍留着删前的 `NAME` 与 owner。
     pub zone_deleted: bool,
     pub count: usize,
+    /// 其中已被接替的行数。
+    pub superseded_count: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -390,13 +550,22 @@ struct ZoneRow {
     owner_deleted: Option<bool>,
 }
 
-/// 按 SITE → ZONE 聚合的待删计数。只读：一条 `GROUP BY zone_refno` 计数，再分块点查这些 ZONE 的
-/// `pe` 行带出名字与 owner（SITE）。ZONE / SITE 名字只能从 `pe` 读：整块删掉的 ZONE 在当前文件里
-/// 已经没有了，`pe` 的墓碑行还留着删前的 `NAME` 与 owner。只用 `filter` 的 WHERE 部分，`start` /
-/// `limit` 不参与（聚合不分页）。
+/// 按 SITE → ZONE 聚合的待删计数，「已被接替」按缺省命名规则判（[`delete_record_tree_with`]）。
 pub async fn delete_record_tree(
     db: &Surreal<Any>,
     filter: &DeleteRecordFilter,
+) -> anyhow::Result<DeleteRecordTree> {
+    delete_record_tree_with(db, filter, &NameRules::default()).await
+}
+
+/// 按 SITE → ZONE 聚合的待删计数。只读：一条 `GROUP BY zone_refno` 计数，再分块点查这些 ZONE 的
+/// `pe` 行带出名字与 owner（SITE）。ZONE / SITE 名字只能从 `pe` 读：整块删掉的 ZONE 在当前文件里
+/// 已经没有了，`pe` 的墓碑行还留着删前的 `NAME` 与 owner。只用 `filter` 的 WHERE 部分，`start` /
+/// `limit` / `superseded` 不参与（聚合不分页）；各级另数已被接替的行（整表按 WHERE 读出、现算）。
+pub async fn delete_record_tree_with(
+    db: &Surreal<Any>,
+    filter: &DeleteRecordFilter,
+    rules: &NameRules,
 ) -> anyhow::Result<DeleteRecordTree> {
     let counts: Vec<ZoneCountRow> = db
         .query(filter.zone_count_sql())
@@ -415,7 +584,24 @@ pub async fn delete_record_tree(
         }
     }
     let zones = zone_rows_of(db, zone_counts.iter().map(|(zone, _)| *zone)).await?;
-    Ok(assemble_tree(zone_counts, unassigned, &zones))
+    let rows: Vec<RawRow> = db
+        .query(filter.all_sql())
+        .await
+        .context("读 datacenter_delete 传输失败")?
+        .check()
+        .context("读 datacenter_delete 语句失败")?
+        .take(0)
+        .context("解 datacenter_delete 行")?;
+    let successors = superseded_by_of(db, rows.iter().map(RawRow::identity), rules).await?;
+    let mut superseded: HashMap<Option<RefU64>, usize> = HashMap::new();
+    for row in &rows {
+        if successors.contains_key(&row.refno.refno()) {
+            *superseded
+                .entry(row.zone_refno.as_ref().map(RefnoEnum::refno))
+                .or_default() += 1;
+        }
+    }
+    Ok(assemble_tree(zone_counts, unassigned, &zones, &superseded))
 }
 
 /// ZONE 的 `pe` 行（显式 record id 点查，软删行照样在场）；`pe` 里没有的 ZONE 不在结果里。
@@ -458,11 +644,13 @@ fn assemble_tree(
     zone_counts: Vec<(RefU64, usize)>,
     unassigned: usize,
     zone_rows: &HashMap<RefU64, ZoneRow>,
+    superseded: &HashMap<Option<RefU64>, usize>,
 ) -> DeleteRecordTree {
     struct SiteAcc {
         name: Option<String>,
         deleted: bool,
         count: usize,
+        superseded_count: usize,
         zones: Vec<(RefU64, DeleteTreeZone)>,
     }
     let non_empty = |name: &Option<String>| name.clone().filter(|name| !name.is_empty());
@@ -470,6 +658,7 @@ fn assemble_tree(
     let mut sites: HashMap<Option<RefU64>, SiteAcc> = HashMap::new();
     for (zone, count) in zone_counts {
         total += count;
+        let superseded_count = superseded.get(&Some(zone)).copied().unwrap_or(0);
         let row = zone_rows.get(&zone);
         let site = row
             .filter(|row| row.owner_noun.as_deref() == Some("SITE"))
@@ -478,9 +667,11 @@ fn assemble_tree(
             name: site.and(row).and_then(|row| non_empty(&row.owner_name)),
             deleted: site.and(row).and_then(|row| row.owner_deleted) == Some(true),
             count: 0,
+            superseded_count: 0,
             zones: Vec::new(),
         });
         acc.count += count;
+        acc.superseded_count += superseded_count;
         acc.zones.push((
             zone,
             DeleteTreeZone {
@@ -488,6 +679,7 @@ fn assemble_tree(
                 zone_name: row.and_then(|row| non_empty(&row.name)),
                 zone_deleted: row.and_then(|row| row.deleted) == Some(true),
                 count,
+                superseded_count,
             },
         ));
     }
@@ -509,6 +701,7 @@ fn assemble_tree(
                 site_name: acc.name,
                 site_deleted: acc.deleted,
                 count: acc.count,
+                superseded_count: acc.superseded_count,
                 zones: acc.zones.into_iter().map(|(_, zone)| zone).collect(),
             }
         })
@@ -516,6 +709,8 @@ fn assemble_tree(
     DeleteRecordTree {
         total,
         unassigned,
+        superseded: superseded.values().sum(),
+        unassigned_superseded: superseded.get(&None).copied().unwrap_or(0),
         sites,
     }
 }
@@ -981,16 +1176,18 @@ mod tests {
             serde_json::json!({
                 "total": 9,
                 "unassigned": 2,
+                "superseded": 0,
+                "unassigned_superseded": 0,
                 "sites": [
-                    { "site_refno": "7997/10", "site_name": "/0AUX", "site_deleted": true, "count": 1,
-                      "zones": [{ "zone_refno": "7997/11", "zone_name": "/0AUX-Z1", "zone_deleted": true, "count": 1 }] },
-                    { "site_refno": "7997/2", "site_name": "/1PTU-PIPE", "site_deleted": false, "count": 5,
+                    { "site_refno": "7997/10", "site_name": "/0AUX", "site_deleted": true, "count": 1, "superseded_count": 0,
+                      "zones": [{ "zone_refno": "7997/11", "zone_name": "/0AUX-Z1", "zone_deleted": true, "count": 1, "superseded_count": 0 }] },
+                    { "site_refno": "7997/2", "site_name": "/1PTU-PIPE", "site_deleted": false, "count": 5, "superseded_count": 0,
                       "zones": [
-                        { "zone_refno": "7997/5", "zone_name": "/1PTU-PIPE-Z1", "zone_deleted": false, "count": 3 },
-                        { "zone_refno": "7997/6", "zone_name": "/1PTU-PIPE-Z2", "zone_deleted": true, "count": 2 }
+                        { "zone_refno": "7997/5", "zone_name": "/1PTU-PIPE-Z1", "zone_deleted": false, "count": 3, "superseded_count": 0 },
+                        { "zone_refno": "7997/6", "zone_name": "/1PTU-PIPE-Z2", "zone_deleted": true, "count": 2, "superseded_count": 0 }
                       ] },
-                    { "site_refno": null, "site_name": null, "site_deleted": false, "count": 1,
-                      "zones": [{ "zone_refno": "7997/99", "zone_name": null, "zone_deleted": false, "count": 1 }] }
+                    { "site_refno": null, "site_name": null, "site_deleted": false, "count": 1, "superseded_count": 0,
+                      "zones": [{ "zone_refno": "7997/99", "zone_name": null, "zone_deleted": false, "count": 1, "superseded_count": 0 }] }
                 ]
             }),
             "按名字排、认不出 SITE 的垫底；墓碑 ZONE / SITE 带删前的名字"
@@ -1086,9 +1283,139 @@ mod tests {
             DeleteRecordTree {
                 total: 0,
                 unassigned: 0,
+                superseded: 0,
+                unassigned_superseded: 0,
                 sites: Vec::new(),
             },
             "表还不存在的新库稳定回空树"
         );
+    }
+
+    /// 名称口径的「已被接替」（#138）：删后同名重建、先改名再由新单元用了旧名，两种都标接替并给出新参考号；
+    /// 改回原名（同一个参考号）、同名不同类型、自动命名、别的库、软删的同名行都不算。按标记筛选时 `total`
+    /// 是筛过之后的数；树的各级数出已被接替的行。全程不写 `datacenter_delete`。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn superseded_records_are_flagged_filtered_and_counted() {
+        let db = connect("mem://").await.expect("mem boots");
+        db.use_ns("dc_delete")
+            .use_db("superseded")
+            .await
+            .expect("use db");
+        db.query(crate::fast_model::pdms_inst::INST_RELATE_INDEX_SQL)
+            .await
+            .expect("schema transport")
+            .check()
+            .expect("schema");
+        let pe = "CREATE pe:7997_5 SET noun = 'ZONE', name = '/Z', dbnum = 7997;\n\
+                  CREATE pe:7997_30 SET noun = 'BRAN', name = '/A-1', dbnum = 7997, owner = pe:7997_5;\n\
+                  CREATE pe:7997_4 SET noun = 'BRAN', name = '/B-1-OLD', dbnum = 7997;\n\
+                  CREATE pe:7997_40 SET noun = 'BRAN', name = '/B-1', dbnum = 7997;\n\
+                  CREATE pe:7997_6 SET noun = 'EQUI', name = '/C-1', dbnum = 7997;\n\
+                  CREATE pe:7997_60 SET noun = 'BRAN', name = '/D-1', dbnum = 7997;\n\
+                  CREATE pe:7997_70 SET noun = 'BRAN', name = '/Copy-of-E', dbnum = 7997;\n\
+                  CREATE pe:7998_80 SET noun = 'BRAN', name = '/F-1', dbnum = 7998;\n\
+                  CREATE pe:7997_90 SET noun = 'BRAN', name = '/G-1', dbnum = 7997, deleted = true;";
+        db.query(pe)
+            .await
+            .expect("pe transport")
+            .check()
+            .expect("pe");
+        let rows = [
+            (3u64, "/A-1", "BRAN", Some(5u64), "deleted"),
+            (4, "/B-1", "BRAN", Some(5), "renamed"),
+            (6, "/C-1", "EQUI", None, "renamed"),
+            (7, "/D-1", "EQUI", None, "deleted"),
+            (8, "/Copy-of-E", "BRAN", None, "deleted"),
+            (9, "/F-1", "BRAN", None, "deleted"),
+            (10, "/G-1", "BRAN", None, "deleted"),
+        ];
+        for (n, name, noun, zone, reason) in rows {
+            db.query(render_datacenter_delete_insert_ignore(
+                &DatacenterDeleteRecord {
+                    refno: refu(n),
+                    name,
+                    noun,
+                    zone: zone.map(refu),
+                    dbnum: 7997,
+                    sesno: n as u32,
+                    sesno_time: None,
+                    reason,
+                },
+            ))
+            .await
+            .expect("insert ignore transport")
+            .check()
+            .expect("insert ignore");
+        }
+
+        let all = list_delete_records(&db, &DeleteRecordFilter::default())
+            .await
+            .expect("list all");
+        assert_eq!(
+            all.items
+                .iter()
+                .map(|row| (row.name.as_str(), row.superseded, row.superseded_by.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("/A-1", true, Some("7997/30")),
+                ("/B-1", true, Some("7997/40")),
+                ("/C-1", false, None),
+                ("/D-1", false, None),
+                ("/Copy-of-E", false, None),
+                ("/F-1", false, None),
+                ("/G-1", false, None),
+            ],
+            "删后重建 / 改名让出名称算接替；改回原名、类型不同、自动命名、别的库、软删不算"
+        );
+        assert_eq!(all.total, 7);
+
+        let only = list_delete_records(
+            &db,
+            &DeleteRecordFilter {
+                superseded: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("superseded only");
+        assert_eq!(
+            only.items.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+            vec!["/A-1", "/B-1"]
+        );
+        assert_eq!((only.total, only.has_more), (2, false));
+        let rest = list_delete_records(
+            &db,
+            &DeleteRecordFilter {
+                superseded: Some(false),
+                start: 1,
+                limit: 2,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("not superseded, paged");
+        assert_eq!(
+            rest.items.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+            vec!["/D-1", "/Copy-of-E"]
+        );
+        assert_eq!((rest.total, rest.has_more), (5, true));
+
+        let tree = delete_record_tree(&db, &DeleteRecordFilter::default())
+            .await
+            .expect("tree");
+        assert_eq!((tree.total, tree.superseded, tree.unassigned_superseded), (7, 2, 0));
+        assert_eq!(tree.sites.len(), 1);
+        assert_eq!(tree.sites[0].superseded_count, 2);
+        assert_eq!(tree.sites[0].zones[0].superseded_count, 2);
+
+        let still: Vec<CountRow> = db
+            .query("SELECT count() AS n FROM datacenter_delete GROUP ALL;")
+            .await
+            .expect("count transport")
+            .check()
+            .expect("count")
+            .take(0)
+            .expect("count rows");
+        assert_eq!(still[0].n, 7, "标记不落库");
     }
 }
