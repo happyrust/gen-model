@@ -35,19 +35,35 @@ use crate::data_interface::generation_root::{
 };
 use crate::fast_model::room_model::{RoomPanelMap, room_panel_map_from_groups};
 
-/// 房间层级口径按项目在编译期选定（与 `room_model::configured_match_room_fn` 同一对开关）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// 房间层级口径：默认按项目在编译期选定，也可通过 `DbOption.toml` 或运行期 `PUT /api/v1/rooms/rule` 覆盖。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum RoomHierarchy {
     /// `FRMW` → 子 + 孙 `PANE`。
     Hd,
     /// `SBFR` → 直接子 `PANE`。
     Hh,
+    /// 自定义房间节点类型与面板搜索层数。
+    Custom {
+        room_noun: String,
+        panel_depth: usize,
+    },
 }
 
 impl RoomHierarchy {
-    /// 当前构建的层级口径；两个 project 特性都没开就是 `None`——房间子系统的入口本来就
-    /// 响亮拒绝，这里不替它兜。
-    pub(crate) fn configured() -> Option<Self> {
+    pub(crate) fn from_rule(room_noun: &str, panel_depth: usize) -> Self {
+        let noun = room_noun.trim().to_ascii_uppercase();
+        let depth = panel_depth.clamp(1, 8);
+        match (noun.as_str(), depth) {
+            ("FRMW", 2) => Self::Hd,
+            ("SBFR", 1) => Self::Hh,
+            _ => Self::Custom {
+                room_noun: noun,
+                panel_depth: depth,
+            },
+        }
+    }
+
+    pub(crate) fn compile_default() -> Option<Self> {
         #[cfg(feature = "project_hd")]
         return Some(Self::Hd);
         #[cfg(all(feature = "project_hh", not(feature = "project_hd")))]
@@ -56,18 +72,30 @@ impl RoomHierarchy {
         None
     }
 
-    fn room_noun(self) -> &'static str {
+    /// 当前生效的层级口径；两个 project 特性都没开就是 `None`。
+    pub(crate) fn configured() -> Option<Self> {
+        let default = Self::compile_default()?;
+        let (noun, depth) = crate::options::effective_room_hierarchy(
+            default.room_noun(),
+            default.panel_depth(),
+        );
+        Some(Self::from_rule(&noun, depth))
+    }
+
+    pub(crate) fn room_noun(&self) -> &str {
         match self {
             Self::Hd => "FRMW",
             Self::Hh => "SBFR",
+            Self::Custom { room_noun, .. } => room_noun.as_str(),
         }
     }
 
     /// 面板离房间节点最多几层。
-    fn panel_depth(self) -> usize {
+    pub(crate) fn panel_depth(&self) -> usize {
         match self {
             Self::Hd => 2,
             Self::Hh => 1,
+            Self::Custom { panel_depth, .. } => *panel_depth,
         }
     }
 }
@@ -148,29 +176,41 @@ pub(crate) fn collect_room_groups(
     Ok(groups)
 }
 
+/// 关键字过滤 + 按提取器提取房间号：空关键字不匹配任何房间；提取器未匹配到的节点不进入结果。
+pub(crate) fn room_panel_groups_with_extractor(
+    groups: &[RoomGroup],
+    room_key_words: &[String],
+    extractor: &crate::fast_model::room_model::RoomNumExtractor,
+) -> (Vec<(RefnoEnum, String, Vec<RefnoEnum>)>, usize) {
+    let mut keyword_hits = 0usize;
+    let mut out = Vec::new();
+    for group in groups {
+        if !room_key_words
+            .iter()
+            .any(|keyword| !keyword.is_empty() && group.name.contains(keyword.as_str()))
+        {
+            continue;
+        }
+        keyword_hits += 1;
+        if let Some(room_num) = extractor.extract(&group.name) {
+            out.push((group.room, room_num, group.panels.clone()));
+        }
+    }
+    (out, keyword_hits)
+}
+
 /// 关键字过滤 + 房间号：与 SQL 侧 `'{kw}' in NAME` 与 `array::last(string::split(NAME, '-'))`
 /// 同义，输出正好是 [`room_panel_map_from_groups`] 吃的三元组。空关键字不匹配任何房间。
 pub(crate) fn room_panel_groups(
     groups: &[RoomGroup],
     room_key_words: &[String],
 ) -> Vec<(RefnoEnum, String, Vec<RefnoEnum>)> {
-    groups
-        .iter()
-        .filter(|group| {
-            room_key_words
-                .iter()
-                .any(|keyword| !keyword.is_empty() && group.name.contains(keyword.as_str()))
-        })
-        .map(|group| {
-            let room_num = group
-                .name
-                .rsplit('-')
-                .next()
-                .unwrap_or_default()
-                .to_string();
-            (group.room, room_num, group.panels.clone())
-        })
-        .collect()
+    room_panel_groups_with_extractor(
+        groups,
+        room_key_words,
+        &crate::fast_model::room_model::RoomNumExtractor::default(),
+    )
+    .0
 }
 
 /// e3d-io 适配：在 `set` 钉住的会话上，从若干顶层元素（通常是 `scan_index(...).roots`）
@@ -257,7 +297,7 @@ fn cached_groups_in(
     ),
 ) -> Option<Arc<Vec<RoomGroup>>> {
     let (dbnum, sesno, composite, hierarchy) = key;
-    let ident = (composite, hierarchy);
+    let ident = (composite, hierarchy.clone());
     if let Some(generation) = cache.iter().find(|generation| generation.ident == ident) {
         if let Some(entry) = generation.files.get(&(dbnum, sesno)) {
             if entry.token == token {
@@ -481,7 +521,7 @@ where
         let dbnum = source.dbnum() as u32;
         let sesno = source.target_sesno();
         let file_token = source.commit_token_json()?;
-        let key = (dbnum, sesno, composite.to_string(), hierarchy);
+        let key = (dbnum, sesno, composite.to_string(), hierarchy.clone());
         let artifact_key = format!("room-groups-v2:{dbnum}:{sesno}:{file_token}:{hierarchy:?}");
         let hit = {
             let mut guard = cache
@@ -591,13 +631,16 @@ pub(crate) async fn load_room_groups_from_files(
         missing_design,
     } = frozen;
     let cache_dir = crate::options::meshes_dir().join("room-input-cache");
+    let hierarchy_for_misses = hierarchy.clone();
     let by_file = load_topology_groups_with_cache(
         &sources,
         &composite,
         hierarchy,
         &cache_dir,
         group_cache(),
-        |misses| async move {
+        |misses| {
+            let hierarchy = hierarchy_for_misses.clone();
+            async move {
             let missed_sources: Vec<_> = misses.iter().map(|m| m.source.clone()).collect();
             let service =
                 crate::fast_model::e3d_model_service::E3dModelService::from_frozen_sources(
@@ -610,6 +653,7 @@ pub(crate) async fn load_room_groups_from_files(
                 .map_err(|error| anyhow::anyhow!("room topology build_topology_set failed: {error}"))??;
             let tasks = misses.into_iter().map(|miss| {
                 let set = Arc::clone(&set);
+                let hierarchy = hierarchy.clone();
                 crate::data_interface::increment_manager::remote_io(move || {
                     let started = std::time::Instant::now();
                     let file = miss.source.path().to_path_buf();
@@ -620,7 +664,7 @@ pub(crate) async fn load_room_groups_from_files(
                             .with_context(|| {
                                 format!("scan index of {} at {sesno}", file.display())
                             })?;
-                    let fresh = room_groups_from_set(&set, &index.roots, hierarchy).with_context(
+                    let fresh = room_groups_from_set(&set, &index.roots, hierarchy.clone()).with_context(
                         || format!("collect room groups of {} at {sesno}", file.display()),
                     )?;
                     miss.source.reopen_verified()?;
@@ -637,6 +681,7 @@ pub(crate) async fn load_room_groups_from_files(
                 })
             });
             futures::future::try_join_all(tasks).await
+            }
         },
     )
     .await?;

@@ -702,6 +702,16 @@ async fn serve_with_ready(
         // 「重新生成房间」（全库）：清掉两张房间边表 + 换代常驻参照模型 + 逐库整库重算。
         // 202 立即返回，进度看 /health.room_build.resident.progress。
         .route("/api/v1/rooms/rebuild", post(handlers::rooms_rebuild))
+        // 运行期读取 / 热更新房间认定规则（不重启进程；改完后点「重新初始化房间模型」生效）。
+        .route(
+            "/api/v1/rooms/rule",
+            get(handlers::rooms_rule_get).put(handlers::rooms_rule_put),
+        )
+        // 只读预览：按传入的房间筛选与提取规则试跑，返回候选/命中统计与房间号样本，不改动数据库与现行规则。
+        .route(
+            "/api/v1/rooms/rule/preview",
+            post(handlers::rooms_rule_preview),
+        )
         .route(
             "/api/v1/dbnums/{dbnum}/model/ensure",
             post(handlers::dbnum_model_ensure),

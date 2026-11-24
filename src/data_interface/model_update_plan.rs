@@ -1084,8 +1084,10 @@ pub(crate) async fn build_model_update_plan(
     // 重算；PANE 搬迁 → 自身入队（新旧属主对应的房间都经它的整间分支收敛）。
     // 面板枚举失败降级为告警，并在尾事务持久标记全量重建要求。不能只打一行 warning：
     // 水位推进后必须留下与它共命运的恢复信号（ADR-040）。
-    let room_triggers =
-        collect_room_structural_triggers(range_eles, &db_option.get_room_key_word());
+    let room_triggers = collect_room_structural_triggers(
+        range_eles,
+        &crate::options::effective_room_key_words(db_option),
+    );
     let mut room_rebuild_reasons = Vec::new();
     if !room_triggers.is_empty() {
         let mut panel_targets: std::collections::BTreeSet<String> = room_triggers

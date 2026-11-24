@@ -1,3 +1,25 @@
+## 0.1.54 — 2026-11-24
+
+### 部署面板房间规则热配置、正则提取与实时预览、plant-ui 房间树深链接跳转与增量监控定稿
+
+- **为什么**：现场项目的房间节点命名规范各不相同（如标准 `-RM` 模式 `R972` 与 `-R-` 编码模式 `UJA10·30001` / `UJA12.30101-1`），此前规则固定在编译期与 `DbOption.toml` 中，每次调整都需要改配置并重启/重新部署后端，且无法在重建前预览提取结果。本版将房间规则的配置、实时预览、热更新、一键重新初始化与跳转 `plant-ui` 房间树收口到部署面板，并同步收齐增量监控面板与队列保活的近期修正。
+- **改**：
+  - **后端运行期房间规则与预览接口（`gen-model`）**：
+    - `src/options.rs`：新增 `room_noun`、`room_panel_depth`、`room_name_rule`、`room_extract_rule` 配置字段及运行期热覆盖（`set_runtime_room_rule`、`effective_room_key_words`、`effective_room_hierarchy`、`effective_room_name_rule`、`effective_room_extract_rule`）。
+    - `src/fast_model/`（`room_model.rs`、`room_topology.rs`、`room_resident.rs`、`room_anchor_sync.rs`、`lib.rs`、`data_interface/model_update_plan.rs`）：支持运行期 `RoomHierarchy::Custom` 自定义房间节点类型与面板搜索层数、`RoomNumExtractor` 正则提取房间号（留空默认按 `-` 分割取最后一段；填写正则有第 1 捕获组取第 1 组，否则取整段匹配）及 `RoomNameMatcher` 运行期正则校验。
+    - `src/web_service/`（`mod.rs`、`handlers.rs`）：新增 `GET / PUT /api/v1/rooms/rule`（无需重启进程热更新房间开关与规则）和只读预览接口 `POST /api/v1/rooms/rule/preview`（返回漏斗统计、节点 `refno`、节点名称、提取房间号、面板数与未通过原因）。
+  - **部署监控面板与代理（`tools/deploy-dash` 0.1.6，已合入并完善）**：
+    - 在「房间」Tab 页顶部与「设置 → 后端 → 房间」配置栏新增房间规则热配置面板，支持开关、关键字、节点类型、面板层数、房间号提取正则与命名正则，无需停服或重新部署即可保存并触发重新初始化。
+    - 内置 **标准 `-RM` 模式**（`FRMW` · `-RM` · 提取留空 · `^[A-Z]\d{3}$`）与 **`-R-` 编码模式**（`FRMW` · `-R-` · `-R-([^-]+)` · `^[A-Z0-9]+[·.]\d+$`）一键快捷预设，并提供 **预览房间号** 实时试跑表。
+    - 房间清单与预览表支持一键跳转 `plant-ui` 房间树（`?tab=room_tree&room=<refno>`）；配套 `plant-ui`（`crates/plant-ui-app/src/main.rs`）支持 URL 参数自动切换「房间树」并定位展开对应房间节点。
+  - **版本与基准同步**：基于最新 `origin/refactor`（含 PR #321、#323、#325、#326、#331、#337、#338、#339、#340–#345 及增量监控收口）发布 `0.1.54`，同步升级 `Cargo.toml`、`Cargo.lock` 与 `python/aios_client.py` 的 `EXPECTED_SERVER_VERSION`。
+- **验证**：
+  - `cargo check --lib`（`release/0.1.54` 工作树）编译通过。
+  - `node tools/deploy-dash/web/build/build.js` 与 `node tools/deploy-dash/tests/web-unit.js` 全部通过。
+  - `cargo test --manifest-path tools/deploy-dash/Cargo.toml --workspace` 全部通过。
+  - 本机 AMS（`AvevaMarineSample`）实机验收：E3D TTY 改名 `7997` 房间节点为 `-R-` 格式后，在部署面板完成实时预览、预设切换、免重新部署热保存、重新初始化（`4` 间房全部精准提取 `UJA10.30001` / `UJA10.30002` / `UJA12.30101`）、跳转 `plant-ui` 自动展开房间树，以及增量同步暂停/恢复队列与 7 步阶段进度条验收。
+- **发布方式**：本次仅以源码 Tag `v0.1.54` 在 GitHub 发布版本说明，不附带 `.exe` 二进制下载。
+
 ## 0.1.53 — 2026-11-22
 
 ### 两条线合成一版出整包：几何库逐顶点对 E3D 的一批修正（e3d-model #89、#90），加上房间线的 0.1.51、0.1.52

@@ -490,21 +490,18 @@ async fn initialize_resident_rooms_at_startup(db_option: &DbOption) {
         println!("[房间初始化] 房间子系统需要 project_hd 或 project_hh 特性：跳过");
         return;
     };
-    #[cfg(any(feature = "project_hd", feature = "project_hh"))]
-    let match_room_fn = crate::fast_model::room_model::configured_match_room_fn();
-    #[cfg(not(any(feature = "project_hd", feature = "project_hh")))]
-    let match_room_fn = |_: &str| false;
+    let name_matcher = crate::fast_model::room_model::RoomNameMatcher::configured();
     println!(
         "正在初始化房间（常驻房间模型 · {}）：MDB 全部设计库...",
         crate::options::data_face().as_str(),
     );
-    let room_key_words = db_option.get_room_key_word();
+    let room_key_words = crate::options::effective_room_key_words(db_option);
     let mesh_dir = crate::options::meshes_dir_for(db_option);
     let result = room_resident::initialize_at_startup(
         crate::options::data_face(),
         hierarchy,
         &room_key_words,
-        match_room_fn,
+        |name| name_matcher.is_match(name),
         &mesh_dir,
     )
     .await;
