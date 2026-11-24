@@ -16,10 +16,13 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, head, post, put};
 use axum::{Json, Router};
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OpenFlags, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
+use crate::data_interface::task_registry::{TaskEntry, TaskState};
 use crate::relay::clock::now_rfc3339;
 use crate::relay::config::{self, FieldError, RelayConfig};
 use crate::relay::paths::{self, RelayPaths};
@@ -66,7 +69,9 @@ impl CollabCtx {
     /// 正常启动时用。工程根在每次激活 / 预检时现算。
     pub fn from_process() -> Self {
         let option = aios_core::get_db_option();
-        let paths = RelayPaths::under(paths::relay_dir_beside(&crate::options::active_config_path()));
+        let paths = RelayPaths::under(paths::relay_dir_beside(
+            &crate::options::active_config_path(),
+        ));
         Self {
             paths,
             backend_project_code: option.project_code.clone(),
@@ -100,6 +105,7 @@ pub fn router(ctx: CollabCtx) -> Router {
         .route("/api/v1/collab/doctor", get(doctor))
         .route("/api/v1/collab/test-broker", post(test_broker))
         .route("/api/v1/collab/inbox", get(inbox_list))
+        .route("/api/v1/collab/activity", get(activity))
         .route("/api/v1/collab/inbox/{id}/retry", post(inbox_retry))
         .route("/api/v1/collab/push", post(push))
         .route("/api/v1/collab/pull", post(pull))
@@ -159,8 +165,12 @@ fn invalid_config(error: &FieldError) -> ApiError {
 
 fn invalid_body(message: impl Into<String>) -> ApiError {
     let message = message.into();
-    ApiError::coded(StatusCode::BAD_REQUEST, "collab.invalid_config", message.clone())
-        .with_detail(json!({ "field": "body", "reason": message }))
+    ApiError::coded(
+        StatusCode::BAD_REQUEST,
+        "collab.invalid_config",
+        message.clone(),
+    )
+    .with_detail(json!({ "field": "body", "reason": message }))
 }
 
 fn secret_required() -> ApiError {
@@ -197,7 +207,11 @@ fn not_active() -> ApiError {
 }
 
 fn start_failed(message: impl Into<String>) -> ApiError {
-    ApiError::coded(StatusCode::UNPROCESSABLE_ENTITY, "collab.start_failed", message)
+    ApiError::coded(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "collab.start_failed",
+        message,
+    )
 }
 
 enum Loaded {
@@ -329,8 +343,14 @@ async fn put_config(
         Loaded::Ready(config) => Some(config),
         Loaded::Missing | Loaded::Invalid(_) => None,
     };
-    let password = take_secret(input.broker.password, previous.as_ref().map(|c| c.broker_password.as_str()))?;
-    let shared_secret = take_secret(input.shared_secret, previous.as_ref().map(|c| c.shared_secret.as_str()))?;
+    let password = take_secret(
+        input.broker.password,
+        previous.as_ref().map(|c| c.broker_password.as_str()),
+    )?;
+    let shared_secret = take_secret(
+        input.shared_secret,
+        previous.as_ref().map(|c| c.shared_secret.as_str()),
+    )?;
     let mut candidate = RelayConfig {
         schema: 1,
         group_id: input.group_id,
@@ -349,7 +369,9 @@ async fn put_config(
         readonly_copies: input.readonly_copies.unwrap_or(true),
         backup_keep: input.backup_keep.unwrap_or(2) as usize,
         inbox_max_attempts: input.inbox_max_attempts.unwrap_or(12),
-        updated_at: previous.as_ref().and_then(|config| config.updated_at.clone()),
+        updated_at: previous
+            .as_ref()
+            .and_then(|config| config.updated_at.clone()),
     };
     if let Some(error) = config::validate(&candidate).into_iter().next() {
         return Err(invalid_config(&error));
@@ -374,7 +396,10 @@ async fn put_config(
         previous.as_ref().unwrap_or(&candidate)
     };
     let pending = if active && (saved || previous.is_some()) {
-        match relay::runtime_view(&crate::relay::clock::SystemClock).await.config {
+        match relay::runtime_view(&crate::relay::clock::SystemClock)
+            .await
+            .config
+        {
             Some(running) => !same_except_stamp(&running, compared),
             None => false,
         }
@@ -428,20 +453,38 @@ fn write_relay_toml(paths: &RelayPaths, config: &RelayConfig) -> Result<(), ApiE
         ("group_id", toml_edit::value(&config.group_id)),
         ("project_code", toml_edit::value(&config.project_code)),
         ("location", toml_edit::value(&config.location)),
-        ("location_dbs", toml_edit::Item::Value(toml_edit::Value::Array(dbs))),
+        (
+            "location_dbs",
+            toml_edit::Item::Value(toml_edit::Value::Array(dbs)),
+        ),
         ("broker_host", toml_edit::value(&config.broker_host)),
         ("broker_port", toml_edit::value(config.broker_port as i64)),
         ("broker_username", toml_edit::value(&config.broker_username)),
         ("broker_password", toml_edit::value(&config.broker_password)),
         ("shared_secret", toml_edit::value(&config.shared_secret)),
         ("advertise_base", toml_edit::value(&config.advertise_base)),
-        ("manifest_interval_secs", toml_edit::value(config.manifest_interval_secs as i64)),
-        ("detect_interval_secs", toml_edit::value(config.detect_interval_secs as i64)),
-        ("require_signature", toml_edit::value(config.require_signature)),
+        (
+            "manifest_interval_secs",
+            toml_edit::value(config.manifest_interval_secs as i64),
+        ),
+        (
+            "detect_interval_secs",
+            toml_edit::value(config.detect_interval_secs as i64),
+        ),
+        (
+            "require_signature",
+            toml_edit::value(config.require_signature),
+        ),
         ("readonly_copies", toml_edit::value(config.readonly_copies)),
         ("backup_keep", toml_edit::value(config.backup_keep as i64)),
-        ("inbox_max_attempts", toml_edit::value(config.inbox_max_attempts as i64)),
-        ("updated_at", toml_edit::value(config.updated_at.as_deref().unwrap_or(""))),
+        (
+            "inbox_max_attempts",
+            toml_edit::value(config.inbox_max_attempts as i64),
+        ),
+        (
+            "updated_at",
+            toml_edit::value(config.updated_at.as_deref().unwrap_or("")),
+        ),
     ] {
         document[key] = item;
     }
@@ -677,8 +720,18 @@ async fn run_doctor(ctx: &CollabCtx) -> Vec<Value> {
     };
     let mut checks = Vec::with_capacity(DOCTOR_IDS.len());
     checks.push(match &loaded {
-        Loaded::Missing => check("config.file", "fail", "relay.toml 不在", Some("先在组网向导里下发成员配置")),
-        Loaded::Invalid(error) => check("config.file", "fail", format!("relay.toml 解析失败：{error}"), None),
+        Loaded::Missing => check(
+            "config.file",
+            "fail",
+            "relay.toml 不在",
+            Some("先在组网向导里下发成员配置"),
+        ),
+        Loaded::Invalid(error) => check(
+            "config.file",
+            "fail",
+            format!("relay.toml 解析失败：{error}"),
+            None,
+        ),
         Loaded::Ready(_) => check("config.file", "ok", "relay.toml 可读", None),
     });
     checks.push(match ready {
@@ -695,21 +748,36 @@ async fn run_doctor(ctx: &CollabCtx) -> Vec<Value> {
     });
     checks.push(match ready {
         None => check("config.location", "skip", "没有可用配置", None),
-        Some(config) if config::is_ident(&config.location) => check("config.location", "ok", "标识格式合法", None),
+        Some(config) if config::is_ident(&config.location) => {
+            check("config.location", "ok", "标识格式合法", None)
+        }
         Some(_) => check("config.location", "fail", "不合标识格式", None),
     });
     checks.push(match ready {
         None => check("config.location_dbs", "skip", "没有可用配置", None),
-        Some(config) if config.location_dbs.is_empty() => {
-            check("config.location_dbs", "warn", "自有库为空，本站只收不发", None)
-        }
+        Some(config) if config.location_dbs.is_empty() => check(
+            "config.location_dbs",
+            "warn",
+            "自有库为空，本站只收不发",
+            None,
+        ),
         Some(_) => check("config.location_dbs", "ok", "已分配自有库", None),
     });
     let roots = (ctx.project_roots)();
     checks.push(if roots.is_empty() {
-        check("project.roots", "fail", "工程根不可用", Some("确认本后端已经能定位工程目录"))
+        check(
+            "project.roots",
+            "fail",
+            "工程根不可用",
+            Some("确认本后端已经能定位工程目录"),
+        )
     } else {
-        check("project.roots", "ok", format!("{} 个工程根", roots.len()), None)
+        check(
+            "project.roots",
+            "ok",
+            format!("{} 个工程根", roots.len()),
+            None,
+        )
     });
     checks.push(index_check(ctx, ready));
     checks.push(writable_check(ctx, ready));
@@ -728,8 +796,15 @@ async fn run_doctor(ctx: &CollabCtx) -> Vec<Value> {
     };
     checks.push(match &probe {
         None => check("broker.connect", "skip", "没有可用配置", None),
-        Some(probe) if probe.reachable => check("broker.connect", "ok", probe.message.clone(), None),
-        Some(probe) => check("broker.connect", "fail", probe.message.clone(), Some("核对 broker 地址、端口和口令")),
+        Some(probe) if probe.reachable => {
+            check("broker.connect", "ok", probe.message.clone(), None)
+        }
+        Some(probe) => check(
+            "broker.connect",
+            "fail",
+            probe.message.clone(),
+            Some("核对 broker 地址、端口和口令"),
+        ),
     });
     checks.push(match &probe {
         None => check("broker.acl", "skip", "没有可用配置", None),
@@ -754,13 +829,21 @@ async fn run_doctor(ctx: &CollabCtx) -> Vec<Value> {
             "advertise_base 是回环地址，只适合本机多站点",
             None,
         ),
-        Some(_) => check("advertise.loopback", "ok", "advertise_base 不是回环地址", None),
+        Some(_) => check(
+            "advertise.loopback",
+            "ok",
+            "advertise_base 不是回环地址",
+            None,
+        ),
     });
     checks.push(match ready {
         None => check("security.signature", "skip", "没有可用配置", None),
-        Some(config) if !config.require_signature => {
-            check("security.signature", "warn", "require_signature = false，无签名消息也会收", None)
-        }
+        Some(config) if !config.require_signature => check(
+            "security.signature",
+            "warn",
+            "require_signature = false，无签名消息也会收",
+            None,
+        ),
         Some(_) => check("security.signature", "ok", "无签名消息会拒收", None),
     });
     let active = relay::is_active().await;
@@ -785,20 +868,43 @@ async fn run_doctor(ctx: &CollabCtx) -> Vec<Value> {
         ),
     });
     let view = relay::runtime_view(&crate::relay::clock::SystemClock).await;
-    checks.push(mqtt_check("mqtt.publisher", view.active, view.publisher.as_ref()));
-    checks.push(mqtt_check("mqtt.subscriber", view.active, view.subscriber.as_ref()));
+    checks.push(mqtt_check(
+        "mqtt.publisher",
+        view.active,
+        view.publisher.as_ref(),
+    ));
+    checks.push(mqtt_check(
+        "mqtt.subscriber",
+        view.active,
+        view.subscriber.as_ref(),
+    ));
     let counts = inbox::counts().await;
     checks.push(if counts.dead > 0 {
-        check("inbox.dead", "warn", format!("{} 条死信", counts.dead), Some("在收件箱里重试或核对对端下载地址"))
+        check(
+            "inbox.dead",
+            "warn",
+            format!("{} 条死信", counts.dead),
+            Some("在收件箱里重试或核对对端下载地址"),
+        )
     } else {
         check("inbox.dead", "ok", "没有死信", None)
     });
     let peer_view = match ready {
-        Some(config) => manifest::peers_view(&config.group_id, &config.location, &config.location_dbs).await,
+        Some(config) => {
+            manifest::peers_view(&config.group_id, &config.location, &config.location_dbs).await
+        }
         None => json!({ "items": [], "warnings": [] }),
     };
-    let warnings = peer_view.get("warnings").and_then(Value::as_array).cloned().unwrap_or_default();
-    let items = peer_view.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+    let warnings = peer_view
+        .get("warnings")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let items = peer_view
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     let conflict_kinds = ["duplicate_location", "dbnums_overlap", "mqtt_flapping"];
     let hard: Vec<_> = warnings
         .iter()
@@ -811,14 +917,28 @@ async fn run_doctor(ctx: &CollabCtx) -> Vec<Value> {
     checks.push(if items.is_empty() && hard.is_empty() {
         check("peers.conflicts", "skip", "还没收到任何对端清单", None)
     } else if hard.is_empty() {
-        check("peers.conflicts", "ok", "没有库号重叠、location 重名或连接互踢", None)
+        check(
+            "peers.conflicts",
+            "ok",
+            "没有库号重叠、location 重名或连接互踢",
+            None,
+        )
     } else {
-        check("peers.conflicts", "fail", format!("{} 条冲突", hard.len()), Some("调整成员的 location 和自有库号"))
+        check(
+            "peers.conflicts",
+            "fail",
+            format!("{} 条冲突", hard.len()),
+            Some("调整成员的 location 和自有库号"),
+        )
     });
     let rejected: Vec<String> = items
         .iter()
         .filter(|item| item.get("outcome").and_then(Value::as_str) == Some("rejected"))
-        .filter_map(|item| item.get("location").and_then(Value::as_str).map(str::to_string))
+        .filter_map(|item| {
+            item.get("location")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
         .collect();
     checks.push(if rejected.is_empty() {
         check("peers.signature", "ok", "没有被拒的对端清单", None)
@@ -830,7 +950,9 @@ async fn run_doctor(ctx: &CollabCtx) -> Vec<Value> {
             Some("多半是共享密钥不一致，轮换全组密钥"),
         )
     });
-    let interval = ready.map(|config| config.manifest_interval_secs).unwrap_or(300);
+    let interval = ready
+        .map(|config| config.manifest_interval_secs)
+        .unwrap_or(300);
     let stale: Vec<String> = items
         .iter()
         .filter(|item| {
@@ -838,12 +960,21 @@ async fn run_doctor(ctx: &CollabCtx) -> Vec<Value> {
                 .and_then(Value::as_i64)
                 .is_some_and(|age| age > (interval as i64).saturating_mul(3))
         })
-        .filter_map(|item| item.get("location").and_then(Value::as_str).map(str::to_string))
+        .filter_map(|item| {
+            item.get("location")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
         .collect();
     checks.push(if stale.is_empty() {
         check("peers.stale", "ok", "没有过期的对端清单", None)
     } else {
-        check("peers.stale", "warn", format!("清单过期：{}", stale.join(", ")), None)
+        check(
+            "peers.stale",
+            "warn",
+            format!("清单过期：{}", stale.join(", ")),
+            None,
+        )
     });
     debug_assert_eq!(checks.len(), DOCTOR_IDS.len());
     checks
@@ -919,7 +1050,11 @@ fn writable_check(ctx: &CollabCtx, ready: Option<&RelayConfig>) -> Value {
     }
 }
 
-fn mqtt_check(id: &str, active: bool, snapshot: Option<&crate::relay::health::ConnSnapshot>) -> Value {
+fn mqtt_check(
+    id: &str,
+    active: bool,
+    snapshot: Option<&crate::relay::health::ConnSnapshot>,
+) -> Value {
     if !active {
         return check(id, "skip", "中继没在跑", None);
     }
@@ -930,7 +1065,10 @@ fn mqtt_check(id: &str, active: bool, snapshot: Option<&crate::relay::health::Co
         Some(snapshot) => check(
             id,
             "fail",
-            format!("没连上（{}）", serde_json::to_value(snapshot.state).unwrap_or(json!("unknown"))),
+            format!(
+                "没连上（{}）",
+                serde_json::to_value(snapshot.state).unwrap_or(json!("unknown"))
+            ),
             None,
         ),
         None => check(id, "skip", "中继没在跑", None),
@@ -942,12 +1080,27 @@ async fn advertise_self(ready: Option<&RelayConfig>) -> Value {
         return check("advertise.self", "skip", "没有可用配置", None);
     };
     let url = format!("{}/", config.archives_url());
-    let client = match reqwest::Client::builder().timeout(Duration::from_secs(5)).build() {
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+    {
         Ok(client) => client,
-        Err(error) => return check("advertise.self", "fail", format!("探测器初始化失败：{error}"), None),
+        Err(error) => {
+            return check(
+                "advertise.self",
+                "fail",
+                format!("探测器初始化失败：{error}"),
+                None,
+            );
+        }
     };
     match client.get(&url).send().await {
-        Ok(response) if response.status().is_success() => check("advertise.self", "ok", format!("GET {url} 返回 {}", response.status()), None),
+        Ok(response) if response.status().is_success() => check(
+            "advertise.self",
+            "ok",
+            format!("GET {url} 返回 {}", response.status()),
+            None,
+        ),
         Ok(response) => check(
             "advertise.self",
             "fail",
@@ -969,7 +1122,9 @@ fn advertise_is_loopback(base: &str) -> bool {
     };
     match url.host_str().unwrap_or("") {
         "localhost" | "127.0.0.1" | "::1" | "[::1]" => true,
-        host => host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback()),
+        host => host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback()),
     }
 }
 
@@ -1002,7 +1157,10 @@ async fn test_broker(
         .host
         .or_else(|| file.as_ref().map(|config| config.broker_host.clone()))
         .unwrap_or_default();
-    let port = input.port.or_else(|| file.as_ref().map(|config| config.broker_port)).unwrap_or(1883);
+    let port = input
+        .port
+        .or_else(|| file.as_ref().map(|config| config.broker_port))
+        .unwrap_or(1883);
     let username = input
         .username
         .or_else(|| file.as_ref().map(|config| config.broker_username.clone()))
@@ -1011,7 +1169,9 @@ async fn test_broker(
         .password
         .or_else(|| file.as_ref().map(|config| config.broker_password.clone()))
         .unwrap_or_default();
-    let group_id = input.group_id.or_else(|| file.as_ref().map(|config| config.group_id.clone()));
+    let group_id = input
+        .group_id
+        .or_else(|| file.as_ref().map(|config| config.group_id.clone()));
     if host.is_empty()
         || host.contains("://")
         || host.contains('/')
@@ -1078,7 +1238,11 @@ async fn probe_broker(
 ) -> Probe {
     use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS};
     let started = Instant::now();
-    let auth = if username.is_empty() { "anonymous" } else { "password" };
+    let auth = if username.is_empty() {
+        "anonymous"
+    } else {
+        "password"
+    };
     let client_id = probe_client_id();
     let mut options = MqttOptions::new(client_id, host, port);
     options.set_keep_alive(Duration::from_secs(30));
@@ -1180,9 +1344,10 @@ async fn probe_broker(
         loop {
             match event_loop.poll().await {
                 Ok(Event::Incoming(Packet::SubAck(ack))) => {
-                    let ok = ack.return_codes.iter().all(|code| {
-                        matches!(code, rumqttc::SubscribeReasonCode::Success(_))
-                    });
+                    let ok = ack
+                        .return_codes
+                        .iter()
+                        .all(|code| matches!(code, rumqttc::SubscribeReasonCode::Success(_)));
                     return Ok(ok);
                 }
                 Ok(_) => continue,
@@ -1238,15 +1403,24 @@ async fn inbox_list(
         Some("done") => Some(inbox::InboxState::Done),
         Some("dead") => Some(inbox::InboxState::Dead),
         Some("superseded") => Some(inbox::InboxState::Superseded),
-        Some(_) => return Err(invalid_param("state", "state 只能是 pending、running、done、dead、superseded")),
+        Some(_) => {
+            return Err(invalid_param(
+                "state",
+                "state 只能是 pending、running、done、dead、superseded",
+            ));
+        }
     };
     let limit = query.limit.unwrap_or(100);
     if !(1..=500).contains(&limit) {
         return Err(invalid_param("limit", "limit 必须在 1–500"));
     }
-    let items = inbox::list(state, limit as usize)
-        .await
-        .map_err(|error| ApiError::coded(StatusCode::INTERNAL_SERVER_ERROR, "internal", error.to_string()))?;
+    let items = inbox::list(state, limit as usize).await.map_err(|error| {
+        ApiError::coded(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            error.to_string(),
+        )
+    })?;
     let counts = inbox::counts().await;
     let items: Vec<Value> = items
         .into_iter()
@@ -1283,11 +1457,18 @@ fn strip_query(url: &str) -> String {
     crate::relay::text::strip_url_query(url)
 }
 
-async fn inbox_retry(State(ctx): State<CollabCtx>, AxumPath(id): AxumPath<String>) -> Result<Json<Value>, ApiError> {
+async fn inbox_retry(
+    State(ctx): State<CollabCtx>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
     use_paths(&ctx);
-    let ok = inbox::retry(id.clone())
-        .await
-        .map_err(|error| ApiError::coded(StatusCode::INTERNAL_SERVER_ERROR, "internal", error.to_string()))?;
+    let ok = inbox::retry(id.clone()).await.map_err(|error| {
+        ApiError::coded(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            error.to_string(),
+        )
+    })?;
     if !ok {
         return Err(ApiError::coded(
             StatusCode::NOT_FOUND,
@@ -1296,6 +1477,412 @@ async fn inbox_retry(State(ctx): State<CollabCtx>, AxumPath(id): AxumPath<String
         ));
     }
     Ok(Json(json!({ "id": id, "state": "pending" })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ActivityQuery {
+    recent: Option<u32>,
+}
+
+struct ActivityRead {
+    queued: u64,
+    published: Vec<Value>,
+    landed: Vec<LandedItem>,
+}
+
+struct LandedItem {
+    inbox_id: String,
+    from: String,
+    file_name: String,
+    dbnum: Option<u32>,
+    sesno: Option<u32>,
+    received_at: String,
+    finished_at: String,
+    outcome: &'static str,
+    error: Option<String>,
+    next_retry_at: Option<String>,
+}
+
+impl ActivityRead {
+    fn empty() -> Self {
+        Self {
+            queued: 0,
+            published: Vec::new(),
+            landed: Vec::new(),
+        }
+    }
+}
+
+/// `GET /api/v1/collab/activity`：发布记录、落盘记录，以及正在处理的那一行。库不在时列表为空。
+async fn activity(
+    State(ctx): State<CollabCtx>,
+    Query(query): Query<ActivityQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let recent = query.recent.unwrap_or(20);
+    if !(1..=50).contains(&recent) {
+        return Err(invalid_param("recent", "recent 必须在 1–50"));
+    }
+    let location = match load_config(&ctx.paths) {
+        Loaded::Ready(config) => Some(config.location),
+        Loaded::Missing | Loaded::Invalid(_) => None,
+    };
+    let sqlite = ctx.paths.sqlite.clone();
+    let archives = ctx.paths.archives.clone();
+    let read =
+        tokio::task::spawn_blocking(move || read_activity_tables(&sqlite, &archives, recent))
+            .await
+            .unwrap_or_else(|error| {
+                log::warn!("collab activity 查询任务异常，按空结果返回: {error}");
+                ActivityRead::empty()
+            });
+    Ok(Json(json!({
+        "generated_at": now_rfc3339(),
+        "location": location,
+        "queued": read.queued,
+        "in_flight": relay::activity::current(),
+        "published": read.published,
+        "landed": landed_values(read.landed),
+    })))
+}
+
+fn read_activity_tables(sqlite: &Path, archives: &Path, recent: u32) -> ActivityRead {
+    let Some(conn) = open_activity_db(sqlite) else {
+        return ActivityRead::empty();
+    };
+    let published = match query_published(&conn, archives, recent) {
+        Ok(rows) => rows,
+        Err(error) => {
+            log::warn!("collab activity 读取 published 失败，按空列表返回: {error}");
+            Vec::new()
+        }
+    };
+    let landed = match query_landed(&conn, recent) {
+        Ok(rows) => rows,
+        Err(error) => {
+            log::warn!("collab activity 读取 landed 失败，按空列表返回: {error}");
+            Vec::new()
+        }
+    };
+    let queued = match query_queued(&conn) {
+        Ok(count) => count,
+        Err(error) => {
+            log::warn!("collab activity 读取 queued 失败，按 0 返回: {error}");
+            0
+        }
+    };
+    ActivityRead {
+        queued,
+        published,
+        landed,
+    }
+}
+
+fn open_activity_db(path: &Path) -> Option<Connection> {
+    if !path.is_file() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    conn.busy_timeout(Duration::from_millis(200)).ok()?;
+    Some(conn)
+}
+
+fn query_published(
+    conn: &Connection,
+    archives: &Path,
+    recent: u32,
+) -> rusqlite::Result<Vec<Value>> {
+    let mut stmt = conn.prepare(
+        "SELECT file_name, sesno_from, sesno_to, diff_inserted, diff_deleted, diff_modified, \
+         verify_status, created_at \
+         FROM e3d_sync_ledger WHERE direction = 'outbound' \
+         ORDER BY created_at DESC LIMIT ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![i64::from(recent)], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(file_name, sesno_from, sesno_to, inserted, deleted, modified, status, at)| {
+                let sesno_to = opt_u32(sesno_to);
+                json!({
+                    "at": at,
+                    "file_name": file_name,
+                    "dbnum": dbnum_from_file_name(&file_name),
+                    "sesno_from": opt_u32(sesno_from),
+                    "sesno_to": sesno_to,
+                    "cba_bytes": cba_len(archives, &file_name, sesno_to),
+                    "diff": diff_value(inserted, deleted, modified),
+                    "status": status,
+                })
+            },
+        )
+        .collect())
+}
+
+fn query_landed(conn: &Connection, recent: u32) -> rusqlite::Result<Vec<LandedItem>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, location, file_name, dbnum, declared_sesno, created_at, updated_at, \
+         state, attempts, last_error, last_status, next_retry_at \
+         FROM relay_inbox \
+         WHERE state IN ('done', 'dead') OR (state = 'pending' AND attempts > 0) \
+         ORDER BY updated_at DESC LIMIT ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![i64::from(recent)], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, String>(11)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut items = Vec::new();
+    for (
+        id,
+        from,
+        file_name,
+        dbnum,
+        sesno,
+        received_at,
+        finished_at,
+        state,
+        attempts,
+        last_error,
+        last_status,
+        next_retry_at,
+    ) in rows
+    {
+        let Some(outcome) = landing_outcome(&state, attempts, last_status.as_deref()) else {
+            continue;
+        };
+        items.push(LandedItem {
+            dbnum: opt_u32(dbnum).or_else(|| dbnum_from_file_name(&file_name)),
+            sesno: opt_u32(sesno),
+            error: last_error
+                .as_deref()
+                .map(crate::relay::text::redact_url_queries),
+            next_retry_at: (outcome == "retrying").then_some(next_retry_at),
+            inbox_id: id,
+            from,
+            file_name,
+            received_at,
+            finished_at,
+            outcome,
+        });
+    }
+    Ok(items)
+}
+
+fn query_queued(conn: &Connection) -> rusqlite::Result<u64> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM relay_inbox WHERE state = 'pending'",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(count.max(0) as u64)
+}
+
+fn landing_outcome(state: &str, attempts: i64, last_status: Option<&str>) -> Option<&'static str> {
+    match state {
+        "done" if last_status == Some("skipped") => Some("skipped"),
+        "done" => Some("landed"),
+        "dead" => Some("dead"),
+        "pending" if attempts > 0 => Some("retrying"),
+        _ => None,
+    }
+}
+
+fn dbnum_from_file_name(file_name: &str) -> Option<u32> {
+    let mut digits = String::new();
+    for ch in file_name.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+            continue;
+        }
+        if !digits.is_empty() {
+            break;
+        }
+    }
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+fn opt_u32(value: Option<i64>) -> Option<u32> {
+    value.and_then(|value| u32::try_from(value).ok())
+}
+
+fn cba_len(archives: &Path, file_name: &str, sesno_to: Option<u32>) -> Option<u64> {
+    let name = file_sync::cba_file_name(file_name, sesno_to);
+    std::fs::metadata(archives.join(name))
+        .ok()
+        .map(|meta| meta.len())
+}
+
+fn diff_value(inserted: Option<i64>, deleted: Option<i64>, modified: Option<i64>) -> Value {
+    if inserted.is_none() && deleted.is_none() && modified.is_none() {
+        return Value::Null;
+    }
+    json!({
+        "inserted": inserted.unwrap_or(0).max(0),
+        "deleted": deleted.unwrap_or(0).max(0),
+        "modified": modified.unwrap_or(0).max(0),
+    })
+}
+
+fn landed_values(items: Vec<LandedItem>) -> Vec<Value> {
+    let tasks = crate::data_interface::task_registry::TaskRegistry::global().list(
+        None,
+        Some("data_batch"),
+        160,
+    );
+    let now = Utc::now();
+    items
+        .into_iter()
+        .map(|item| {
+            let increment = if item.outcome == "landed" {
+                match item.dbnum {
+                    Some(dbnum) => {
+                        match_increment(dbnum, item.sesno, &item.finished_at, &tasks, now)
+                    }
+                    None => Value::Null,
+                }
+            } else {
+                Value::Null
+            };
+            json!({
+                "inbox_id": item.inbox_id,
+                "from": item.from,
+                "file_name": item.file_name,
+                "dbnum": item.dbnum,
+                "sesno": item.sesno,
+                "received_at": item.received_at,
+                "finished_at": item.finished_at,
+                "outcome": item.outcome,
+                "error": item.error,
+                "next_retry_at": item.next_retry_at,
+                "increment": increment,
+            })
+        })
+        .collect()
+}
+
+fn match_increment(
+    dbnum: u32,
+    sesno: Option<u32>,
+    finished_at: &str,
+    tasks: &[TaskEntry],
+    now: DateTime<Utc>,
+) -> Value {
+    let same: Vec<&TaskEntry> = tasks
+        .iter()
+        .filter(|task| task.dbnum == Some(dbnum))
+        .collect();
+    if let Some(sesno) = sesno {
+        let ranged: Vec<&TaskEntry> = same
+            .iter()
+            .copied()
+            .filter(|task| covers(task, sesno))
+            .collect();
+        if let Some(task) = most_recent(&ranged) {
+            return increment_found(task);
+        }
+    }
+    if let Some(finished) = parse_ts(finished_at) {
+        let later: Vec<&TaskEntry> = same
+            .iter()
+            .copied()
+            .filter(|task| parse_ts(&task.created_at).is_some_and(|created| created >= finished))
+            .collect();
+        if let Some(task) = earliest(&later) {
+            return increment_found(task);
+        }
+        let age = now.signed_duration_since(finished).num_seconds();
+        if (0..60).contains(&age) {
+            return json!({ "state": "waiting", "task_id": Value::Null });
+        }
+    }
+    json!({ "state": "unknown", "task_id": Value::Null })
+}
+
+fn covers(task: &TaskEntry, sesno: u32) -> bool {
+    let (Some(start), Some(end)) = (task.start_sesno, task.end_sesno) else {
+        return false;
+    };
+    let sesno = i64::from(sesno);
+    sesno >= i64::from(start) && sesno <= i64::from(end)
+}
+
+fn most_recent<'a>(tasks: &[&'a TaskEntry]) -> Option<&'a TaskEntry> {
+    tasks
+        .iter()
+        .copied()
+        .max_by(|left, right| cmp_ts(&left.created_at, &right.created_at))
+}
+
+fn earliest<'a>(tasks: &[&'a TaskEntry]) -> Option<&'a TaskEntry> {
+    tasks
+        .iter()
+        .copied()
+        .min_by(|left, right| cmp_ts(&left.created_at, &right.created_at))
+}
+
+fn cmp_ts(left: &str, right: &str) -> std::cmp::Ordering {
+    match (parse_ts(left), parse_ts(right)) {
+        (Some(left), Some(right)) => left.cmp(&right),
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (None, None) => left.cmp(right),
+    }
+}
+
+fn parse_ts(text: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|stamp| stamp.with_timezone(&Utc))
+}
+
+fn increment_found(task: &TaskEntry) -> Value {
+    json!({
+        "state": increment_label(task.state),
+        "task_id": task.task_id,
+    })
+}
+
+fn increment_label(state: TaskState) -> &'static str {
+    match state {
+        TaskState::Queued | TaskState::Yielded => "queued",
+        TaskState::Running => "running",
+        TaskState::Succeeded => "done",
+        TaskState::Failed | TaskState::Partial => "failed",
+    }
 }
 
 async fn push(State(ctx): State<CollabCtx>) -> Result<Json<Value>, ApiError> {
@@ -1333,7 +1920,10 @@ fn archive_name_ok(name: &str) -> bool {
 enum ByteRange {
     Entire,
     /// 闭区间，且已经落在 `0..total` 内。
-    Partial { start: u64, end_inclusive: u64 },
+    Partial {
+        start: u64,
+        end_inclusive: u64,
+    },
     Unsatisfiable,
 }
 
@@ -1379,7 +1969,10 @@ fn byte_range(header: Option<&str>, total: u64) -> ByteRange {
         }
         end.min(total - 1)
     };
-    ByteRange::Partial { start, end_inclusive }
+    ByteRange::Partial {
+        start,
+        end_inclusive,
+    }
 }
 
 fn suffix_range(suffix: &str, total: u64) -> ByteRange {
@@ -1462,7 +2055,11 @@ async fn archive_bytes(
             )
         })?;
     }
-    let body = if head { Body::empty() } else { file_body(file, len) };
+    let body = if head {
+        Body::empty()
+    } else {
+        file_body(file, len)
+    };
     let mut response = Response::new(body);
     *response.status_mut() = status;
     apply_archive_headers(&mut response, content_length, content_range.as_deref());
@@ -1490,7 +2087,10 @@ async fn archives_file(
     let Some(secret) = secret.filter(|value| !value.is_empty()) else {
         return Err(not_configured());
     };
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     if !signing::verify_download(&name, uri.query(), Some(&secret), now) {
         return Err(ApiError::coded(
             StatusCode::FORBIDDEN,
@@ -1509,18 +2109,27 @@ async fn archives_file(
             ));
         }
     };
-    let total = file.metadata().await.map(|meta| meta.len()).map_err(|error| {
-        ApiError::coded(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            format!("读取 CBA 失败：{error}"),
-        )
-    })?;
+    let total = file
+        .metadata()
+        .await
+        .map(|meta| meta.len())
+        .map_err(|error| {
+            ApiError::coded(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                format!("读取 CBA 失败：{error}"),
+            )
+        })?;
     let head = method == Method::HEAD;
-    let requested = headers.get(header::RANGE).and_then(|value| value.to_str().ok());
+    let requested = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok());
     match byte_range(requested, total) {
         ByteRange::Entire => archive_bytes(StatusCode::OK, total, None, head, file, 0, total).await,
-        ByteRange::Partial { start, end_inclusive } => {
+        ByteRange::Partial {
+            start,
+            end_inclusive,
+        } => {
             let len = end_inclusive - start + 1;
             let content_range = format!("bytes {start}-{end_inclusive}/{total}");
             archive_bytes(
@@ -1582,7 +2191,8 @@ mod tests {
         let value = if bytes.is_empty() {
             Value::Null
         } else {
-            serde_json::from_slice(&bytes).unwrap_or(Value::String(String::from_utf8_lossy(&bytes).into()))
+            serde_json::from_slice(&bytes)
+                .unwrap_or(Value::String(String::from_utf8_lossy(&bytes).into()))
         };
         (status, value)
     }
@@ -1643,13 +2253,15 @@ mod tests {
             ("GET", "/api/v1/collab/doctor"),
             ("POST", "/api/v1/collab/test-broker"),
             ("GET", "/api/v1/collab/inbox"),
+            ("GET", "/api/v1/collab/activity"),
             ("POST", "/api/v1/collab/inbox/nope/retry"),
             ("POST", "/api/v1/collab/push"),
             ("POST", "/api/v1/collab/pull"),
         ];
-        assert_eq!(routes.len(), 13);
+        assert_eq!(routes.len(), 14);
         for (method, uri) in routes {
-            let (status, body) = call(app(ctx_in(dir.path()), "10.30.230.42:9"), method, uri, "{}").await;
+            let (status, body) =
+                call(app(ctx_in(dir.path()), "10.30.230.42:9"), method, uri, "{}").await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri} -> {body}");
             assert_eq!(body["code"], "collab.loopback_only");
         }
@@ -1675,7 +2287,13 @@ mod tests {
         let text = std::fs::read_to_string(&ctx.paths.config).unwrap();
         assert!(text.contains("keep-me"), "{text}");
         assert!(ctx.paths.config.with_extension("toml.bak").is_file());
-        let (status, got) = call(app(ctx.clone(), "[::1]:9"), "GET", "/api/v1/collab/config", "").await;
+        let (status, got) = call(
+            app(ctx.clone(), "[::1]:9"),
+            "GET",
+            "/api/v1/collab/config",
+            "",
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{got}");
         let rendered = got.to_string();
         assert!(!rendered.contains(secret), "{rendered}");
@@ -1768,18 +2386,36 @@ mod tests {
         let _guard = lock_tests();
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx_in(dir.path());
-        let (status, body) = call(app(ctx.clone(), "127.0.0.1:9"), "POST", "/api/v1/collab/activate", "{}").await;
+        let (status, body) = call(
+            app(ctx.clone(), "127.0.0.1:9"),
+            "POST",
+            "/api/v1/collab/activate",
+            "{}",
+        )
+        .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         assert_eq!(body["code"], "collab.not_configured");
 
         let secret = "0123456789abcdef0123456789abcdef";
-        let (status, _) = call(app(ctx.clone(), "127.0.0.1:9"), "PUT", "/api/v1/collab/config", &sample_body(secret)).await;
+        let (status, _) = call(
+            app(ctx.clone(), "127.0.0.1:9"),
+            "PUT",
+            "/api/v1/collab/config",
+            &sample_body(secret),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         let empty = CollabCtx {
             project_roots: Arc::new(|| Vec::new()),
             ..ctx.clone()
         };
-        let (status, body) = call(app(empty, "127.0.0.1:9"), "POST", "/api/v1/collab/activate", "{}").await;
+        let (status, body) = call(
+            app(empty, "127.0.0.1:9"),
+            "POST",
+            "/api/v1/collab/activate",
+            "{}",
+        )
+        .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(body["code"], "collab.start_failed");
         assert!(!ctx.paths.state.exists(), "失败不能改 state.json");
@@ -1792,22 +2428,53 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx_in(dir.path());
         let secret = "0123456789abcdef0123456789abcdef";
-        let (status, _) = call(app(ctx.clone(), "127.0.0.1:9"), "PUT", "/api/v1/collab/config", &sample_body(secret)).await;
+        let (status, _) = call(
+            app(ctx.clone(), "127.0.0.1:9"),
+            "PUT",
+            "/api/v1/collab/config",
+            &sample_body(secret),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
-        let (status, body) = call(app(ctx.clone(), "127.0.0.1:9"), "POST", "/api/v1/collab/activate", "{}").await;
+        let (status, body) = call(
+            app(ctx.clone(), "127.0.0.1:9"),
+            "POST",
+            "/api/v1/collab/activate",
+            "{}",
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["active"], true);
         assert_eq!(body["status"]["active"], true);
         assert!(ctx.paths.state.is_file());
-        let (status, stopped) = call(app(ctx.clone(), "127.0.0.1:9"), "POST", "/api/v1/collab/stop", "{}").await;
+        let (status, stopped) = call(
+            app(ctx.clone(), "127.0.0.1:9"),
+            "POST",
+            "/api/v1/collab/stop",
+            "{}",
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{stopped}");
         assert_eq!(stopped["active"], false);
-        let (status, again) = call(app(ctx.clone(), "127.0.0.1:9"), "POST", "/api/v1/collab/stop", "{}").await;
+        let (status, again) = call(
+            app(ctx.clone(), "127.0.0.1:9"),
+            "POST",
+            "/api/v1/collab/stop",
+            "{}",
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{again}");
-        let (status, pushed) = call(app(ctx.clone(), "127.0.0.1:9"), "POST", "/api/v1/collab/push", "{}").await;
+        let (status, pushed) = call(
+            app(ctx.clone(), "127.0.0.1:9"),
+            "POST",
+            "/api/v1/collab/push",
+            "{}",
+        )
+        .await;
         assert_eq!(status, StatusCode::CONFLICT, "{pushed}");
         assert_eq!(pushed["code"], "collab.not_active");
-        let (status, pulled) = call(app(ctx, "127.0.0.1:9"), "POST", "/api/v1/collab/pull", "{}").await;
+        let (status, pulled) =
+            call(app(ctx, "127.0.0.1:9"), "POST", "/api/v1/collab/pull", "{}").await;
         assert_eq!(pulled["code"], "collab.not_active");
         assert_eq!(status, StatusCode::CONFLICT);
     }
@@ -1818,7 +2485,13 @@ mod tests {
         relay::stop().await;
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx_in(dir.path());
-        let (status, missing) = call(app(ctx.clone(), "127.0.0.1:9"), "GET", "/api/v1/collab/status", "").await;
+        let (status, missing) = call(
+            app(ctx.clone(), "127.0.0.1:9"),
+            "GET",
+            "/api/v1/collab/status",
+            "",
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{missing}");
         assert_eq!(missing["configured"], false);
         assert_eq!(missing["active"], false);
@@ -1827,15 +2500,39 @@ mod tests {
         assert_eq!(missing["inbox"]["dead"], 0);
 
         let secret = "0123456789abcdef0123456789abcdef";
-        call(app(ctx.clone(), "127.0.0.1:9"), "PUT", "/api/v1/collab/config", &sample_body(secret)).await;
-        let (_, configured) = call(app(ctx.clone(), "127.0.0.1:9"), "GET", "/api/v1/collab/status", "").await;
+        call(
+            app(ctx.clone(), "127.0.0.1:9"),
+            "PUT",
+            "/api/v1/collab/config",
+            &sample_body(secret),
+        )
+        .await;
+        let (_, configured) = call(
+            app(ctx.clone(), "127.0.0.1:9"),
+            "GET",
+            "/api/v1/collab/status",
+            "",
+        )
+        .await;
         assert_eq!(configured["configured"], true);
         assert_eq!(configured["active"], false);
         assert_eq!(configured["group_id"], "scb-main");
         assert!(configured["publisher"].is_null());
 
-        call(app(ctx.clone(), "127.0.0.1:9"), "POST", "/api/v1/collab/activate", "{}").await;
-        let (_, running) = call(app(ctx.clone(), "127.0.0.1:9"), "GET", "/api/v1/collab/status", "").await;
+        call(
+            app(ctx.clone(), "127.0.0.1:9"),
+            "POST",
+            "/api/v1/collab/activate",
+            "{}",
+        )
+        .await;
+        let (_, running) = call(
+            app(ctx.clone(), "127.0.0.1:9"),
+            "GET",
+            "/api/v1/collab/status",
+            "",
+        )
+        .await;
         assert_eq!(running["active"], true);
         assert_eq!(running["intent"], "active");
         assert!(running["publisher"].is_object());
@@ -1847,7 +2544,13 @@ mod tests {
         let _guard = lock_tests();
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx_in(dir.path());
-        let (status, body) = call(app(ctx.clone(), "127.0.0.1:9"), "GET", "/api/v1/collab/inbox?state=nope", "").await;
+        let (status, body) = call(
+            app(ctx.clone(), "127.0.0.1:9"),
+            "GET",
+            "/api/v1/collab/inbox?state=nope",
+            "",
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(body["code"], "collab.invalid_param");
         let (status, missing) = call(
@@ -1860,28 +2563,53 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{missing}");
         assert_eq!(missing["ok"], true);
 
-        let (status, gone) = call(app(ctx.clone(), "10.1.2.3:9"), "GET", "/api/v1/collab/archives/a.cba", "").await;
+        let (status, gone) = call(
+            app(ctx.clone(), "10.1.2.3:9"),
+            "GET",
+            "/api/v1/collab/archives/a.cba",
+            "",
+        )
+        .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{gone}");
         assert_eq!(gone["code"], "collab.not_configured");
 
         let secret = "0123456789abcdef0123456789abcdef";
-        call(app(ctx.clone(), "127.0.0.1:9"), "PUT", "/api/v1/collab/config", &sample_body(secret)).await;
+        call(
+            app(ctx.clone(), "127.0.0.1:9"),
+            "PUT",
+            "/api/v1/collab/config",
+            &sample_body(secret),
+        )
+        .await;
         ctx.paths.ensure_dirs().unwrap();
         std::fs::write(ctx.paths.archives.join("lib.cba"), b"cba-bytes").unwrap();
-        let (status, denied) = call(app(ctx.clone(), "10.9.9.9:9"), "GET", "/api/v1/collab/archives/lib.cba", "").await;
+        let (status, denied) = call(
+            app(ctx.clone(), "10.9.9.9:9"),
+            "GET",
+            "/api/v1/collab/archives/lib.cba",
+            "",
+        )
+        .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
         assert_eq!(denied["code"], "collab.token_invalid");
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         let expired = signing::download_token(secret, "lib.cba", now.saturating_sub(5));
         let (status, old) = call(
             app(ctx.clone(), "10.9.9.9:9"),
             "GET",
-            &format!("/api/v1/collab/archives/lib.cba?e={}&t={expired}", now.saturating_sub(5)),
+            &format!(
+                "/api/v1/collab/archives/lib.cba?e={}&t={expired}",
+                now.saturating_sub(5)
+            ),
             "",
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{old}");
-        let other = signing::download_token("0123456789abcdef0123456789abcdefXXXX", "lib.cba", now + 100);
+        let other =
+            signing::download_token("0123456789abcdef0123456789abcdefXXXX", "lib.cba", now + 100);
         let (status, _) = call(
             app(ctx.clone(), "10.9.9.9:9"),
             "GET",
@@ -1894,19 +2622,31 @@ mod tests {
         let (status, _) = call(
             app(ctx.clone(), "10.9.9.9:9"),
             "GET",
-            &format!("/api/v1/collab/archives/lib.cba?e={}&t={swapped}", now + 100),
+            &format!(
+                "/api/v1/collab/archives/lib.cba?e={}&t={swapped}",
+                now + 100
+            ),
             "",
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        let (status, dot) = call(app(ctx.clone(), "10.9.9.9:9"), "GET", "/api/v1/collab/archives/..cba", "").await;
+        let (status, dot) = call(
+            app(ctx.clone(), "10.9.9.9:9"),
+            "GET",
+            "/api/v1/collab/archives/..cba",
+            "",
+        )
+        .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{dot}");
         assert_eq!(dot["code"], "collab.archive_not_found");
         let token = signing::download_token(secret, "lib.cba", now + 100);
         let response = app(ctx, "10.9.9.9:9")
             .oneshot(
                 Request::builder()
-                    .uri(format!("/api/v1/collab/archives/lib.cba?e={}&t={token}", now + 100))
+                    .uri(format!(
+                        "/api/v1/collab/archives/lib.cba?e={}&t={token}",
+                        now + 100
+                    ))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1914,7 +2654,10 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
-            response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
             Some("application/octet-stream")
         );
         let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
@@ -1927,13 +2670,31 @@ mod tests {
         relay::stop().await;
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx_in(dir.path());
-        let (status, missing) = call(app(ctx.clone(), "127.0.0.1:9"), "DELETE", "/api/v1/collab/config", "").await;
+        let (status, missing) = call(
+            app(ctx.clone(), "127.0.0.1:9"),
+            "DELETE",
+            "/api/v1/collab/config",
+            "",
+        )
+        .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
         let secret = "0123456789abcdef0123456789abcdef";
-        call(app(ctx.clone(), "127.0.0.1:9"), "PUT", "/api/v1/collab/config", &sample_body(secret)).await;
+        call(
+            app(ctx.clone(), "127.0.0.1:9"),
+            "PUT",
+            "/api/v1/collab/config",
+            &sample_body(secret),
+        )
+        .await;
         state::store(&ctx.paths.state, Intent::Stopped).unwrap();
         std::fs::write(ctx.paths.sqlite.as_path(), b"keep").unwrap();
-        let (status, body) = call(app(ctx.clone(), "127.0.0.1:9"), "DELETE", "/api/v1/collab/config", "").await;
+        let (status, body) = call(
+            app(ctx.clone(), "127.0.0.1:9"),
+            "DELETE",
+            "/api/v1/collab/config",
+            "",
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["removed"], true);
         assert!(!ctx.paths.config.exists());
@@ -1946,19 +2707,37 @@ mod tests {
         let _guard = lock_tests();
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx_in(dir.path());
-        let (_, bare) = call(app(ctx.clone(), "127.0.0.1:9"), "GET", "/api/v1/collab/doctor", "").await;
-        let ids: Vec<&str> = bare["checks"].as_array().unwrap().iter().filter_map(|c| c["id"].as_str()).collect();
+        let (_, bare) = call(
+            app(ctx.clone(), "127.0.0.1:9"),
+            "GET",
+            "/api/v1/collab/doctor",
+            "",
+        )
+        .await;
+        let ids: Vec<&str> = bare["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["id"].as_str())
+            .collect();
         assert_eq!(ids, DOCTOR_IDS);
         assert_eq!(bare["checks"][0]["status"], "fail");
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
-            let Ok((mut socket, _)) = listener.accept().await else { return };
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
             let _ = read_mqtt_packet(&mut socket).await;
-            let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, &[0x20, 0x02, 0x00, 0x00]).await;
+            let _ =
+                tokio::io::AsyncWriteExt::write_all(&mut socket, &[0x20, 0x02, 0x00, 0x00]).await;
             let subscribe = read_mqtt_packet(&mut socket).await.unwrap_or_default();
-            let pkid = if subscribe.len() >= 2 { [subscribe[0], subscribe[1]] } else { [0, 1] };
+            let pkid = if subscribe.len() >= 2 {
+                [subscribe[0], subscribe[1]]
+            } else {
+                [0, 1]
+            };
             let mut suback = vec![0x90, 0x03, pkid[0], pkid[1], 0x01];
             let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, &mut suback).await;
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1973,7 +2752,13 @@ mod tests {
             "advertise_base": "http://127.0.0.1:9",
         })
         .to_string();
-        call(app(ctx.clone(), "127.0.0.1:9"), "PUT", "/api/v1/collab/config", &body).await;
+        call(
+            app(ctx.clone(), "127.0.0.1:9"),
+            "PUT",
+            "/api/v1/collab/config",
+            &body,
+        )
+        .await;
         let (status, probed) = call(
             app(ctx.clone(), "127.0.0.1:9"),
             "POST",
@@ -1989,9 +2774,12 @@ mod tests {
         let bad = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bad_port = bad.local_addr().unwrap().port();
         tokio::spawn(async move {
-            let Ok((mut socket, _)) = bad.accept().await else { return };
+            let Ok((mut socket, _)) = bad.accept().await else {
+                return;
+            };
             let _ = read_mqtt_packet(&mut socket).await;
-            let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, &[0x20, 0x02, 0x00, 0x04]).await;
+            let _ =
+                tokio::io::AsyncWriteExt::write_all(&mut socket, &[0x20, 0x02, 0x00, 0x04]).await;
         });
         let (status, refused) = call(
             app(ctx, "127.0.0.1:9"),
@@ -2172,7 +2960,13 @@ mod tests {
         assert_no_token("verify_detail", &detail);
         drop(conn);
 
-        let (status, body) = call(app(ctx.clone(), "127.0.0.1:9"), "GET", "/api/v1/collab/inbox", "").await;
+        let (status, body) = call(
+            app(ctx.clone(), "127.0.0.1:9"),
+            "GET",
+            "/api/v1/collab/inbox",
+            "",
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_no_token("inbox 应答", &body.to_string());
 
@@ -2186,7 +2980,8 @@ mod tests {
         )
         .unwrap();
         drop(conn);
-        let (status, poisoned) = call(app(ctx, "127.0.0.1:9"), "GET", "/api/v1/collab/inbox", "").await;
+        let (status, poisoned) =
+            call(app(ctx, "127.0.0.1:9"), "GET", "/api/v1/collab/inbox", "").await;
         assert_eq!(status, StatusCode::OK, "{poisoned}");
         assert_no_token("历史 last_error", &poisoned.to_string());
     }
@@ -2200,12 +2995,19 @@ mod tests {
             .to_string()
     }
 
-    async fn archive_request(app: Router, method: &str, uri: &str, range: Option<&str>) -> Response {
+    async fn archive_request(
+        app: Router,
+        method: &str,
+        uri: &str,
+        range: Option<&str>,
+    ) -> Response {
         let mut builder = Request::builder().method(method).uri(uri);
         if let Some(range) = range {
             builder = builder.header(header::RANGE, range);
         }
-        app.oneshot(builder.body(Body::empty()).unwrap()).await.unwrap()
+        app.oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -2214,56 +3016,130 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx_in(dir.path());
         let secret = "0123456789abcdef0123456789abcdef";
-        let (status, saved) = call(app(ctx.clone(), "127.0.0.1:9"), "PUT", "/api/v1/collab/config", &sample_body(secret)).await;
+        let (status, saved) = call(
+            app(ctx.clone(), "127.0.0.1:9"),
+            "PUT",
+            "/api/v1/collab/config",
+            &sample_body(secret),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{saved}");
         ctx.paths.ensure_dirs().unwrap();
         let data: Vec<u8> = (0u8..100).collect();
         std::fs::write(ctx.paths.archives.join("lib.cba"), &data).unwrap();
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         let token = signing::download_token(secret, "lib.cba", now + 100);
         let uri = format!("/api/v1/collab/archives/lib.cba?e={}&t={token}", now + 100);
 
         let head = archive_request(app(ctx.clone(), "10.1.2.3:9"), "HEAD", &uri, None).await;
         assert_eq!(head.status(), StatusCode::OK);
         assert_eq!(header_text(&head, &header::ACCEPT_RANGES), "bytes");
-        assert_eq!(header_text(&head, &header::CONTENT_TYPE), "application/octet-stream");
+        assert_eq!(
+            header_text(&head, &header::CONTENT_TYPE),
+            "application/octet-stream"
+        );
         assert_eq!(header_text(&head, &header::CONTENT_LENGTH), "100");
         assert!(to_bytes(head.into_body(), 1024).await.unwrap().is_empty());
 
-        let partial = archive_request(app(ctx.clone(), "10.1.2.3:9"), "GET", &uri, Some("bytes=14-40")).await;
+        let partial = archive_request(
+            app(ctx.clone(), "10.1.2.3:9"),
+            "GET",
+            &uri,
+            Some("bytes=14-40"),
+        )
+        .await;
         assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(header_text(&partial, &header::ACCEPT_RANGES), "bytes");
-        assert_eq!(header_text(&partial, &header::CONTENT_TYPE), "application/octet-stream");
-        assert_eq!(header_text(&partial, &header::CONTENT_RANGE), "bytes 14-40/100");
+        assert_eq!(
+            header_text(&partial, &header::CONTENT_TYPE),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            header_text(&partial, &header::CONTENT_RANGE),
+            "bytes 14-40/100"
+        );
         assert_eq!(header_text(&partial, &header::CONTENT_LENGTH), "27");
         let slice = to_bytes(partial.into_body(), 1024).await.unwrap();
         assert_eq!(slice.as_ref(), &data[14..=40]);
         assert_eq!(slice[0], 14, "偏移 14 不能被文件头的字节冒充");
 
-        let tail = archive_request(app(ctx.clone(), "10.1.2.3:9"), "GET", &uri, Some("bytes=10-")).await;
+        let tail = archive_request(
+            app(ctx.clone(), "10.1.2.3:9"),
+            "GET",
+            &uri,
+            Some("bytes=10-"),
+        )
+        .await;
         assert_eq!(tail.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(header_text(&tail, &header::CONTENT_RANGE), "bytes 10-99/100");
+        assert_eq!(
+            header_text(&tail, &header::CONTENT_RANGE),
+            "bytes 10-99/100"
+        );
         assert_eq!(header_text(&tail, &header::CONTENT_LENGTH), "90");
-        assert_eq!(to_bytes(tail.into_body(), 1024).await.unwrap().as_ref(), &data[10..]);
+        assert_eq!(
+            to_bytes(tail.into_body(), 1024).await.unwrap().as_ref(),
+            &data[10..]
+        );
 
-        let suffix = archive_request(app(ctx.clone(), "10.1.2.3:9"), "GET", &uri, Some("bytes=-8")).await;
+        let suffix = archive_request(
+            app(ctx.clone(), "10.1.2.3:9"),
+            "GET",
+            &uri,
+            Some("bytes=-8"),
+        )
+        .await;
         assert_eq!(suffix.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(header_text(&suffix, &header::CONTENT_RANGE), "bytes 92-99/100");
+        assert_eq!(
+            header_text(&suffix, &header::CONTENT_RANGE),
+            "bytes 92-99/100"
+        );
         assert_eq!(header_text(&suffix, &header::CONTENT_LENGTH), "8");
-        assert_eq!(to_bytes(suffix.into_body(), 1024).await.unwrap().as_ref(), &data[92..]);
+        assert_eq!(
+            to_bytes(suffix.into_body(), 1024).await.unwrap().as_ref(),
+            &data[92..]
+        );
 
-        let head_range = archive_request(app(ctx.clone(), "10.1.2.3:9"), "HEAD", &uri, Some("bytes=14-40")).await;
+        let head_range = archive_request(
+            app(ctx.clone(), "10.1.2.3:9"),
+            "HEAD",
+            &uri,
+            Some("bytes=14-40"),
+        )
+        .await;
         assert_eq!(head_range.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(header_text(&head_range, &header::CONTENT_RANGE), "bytes 14-40/100");
+        assert_eq!(
+            header_text(&head_range, &header::CONTENT_RANGE),
+            "bytes 14-40/100"
+        );
         assert_eq!(header_text(&head_range, &header::CONTENT_LENGTH), "27");
         assert_eq!(header_text(&head_range, &header::ACCEPT_RANGES), "bytes");
-        assert!(to_bytes(head_range.into_body(), 1024).await.unwrap().is_empty());
+        assert!(
+            to_bytes(head_range.into_body(), 1024)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
-        let missing = archive_request(app(ctx.clone(), "10.1.2.3:9"), "GET", &uri, Some("bytes=1000-1001")).await;
+        let missing = archive_request(
+            app(ctx.clone(), "10.1.2.3:9"),
+            "GET",
+            &uri,
+            Some("bytes=1000-1001"),
+        )
+        .await;
         assert_eq!(missing.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(header_text(&missing, &header::CONTENT_RANGE), "bytes */100");
 
-        let denied = archive_request(app(ctx, "10.1.2.3:9"), "HEAD", "/api/v1/collab/archives/lib.cba", None).await;
+        let denied = archive_request(
+            app(ctx, "10.1.2.3:9"),
+            "HEAD",
+            "/api/v1/collab/archives/lib.cba",
+            None,
+        )
+        .await;
         assert_eq!(denied.status(), StatusCode::FORBIDDEN);
     }
 
@@ -2273,7 +3149,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx_in(dir.path());
         let secret = "0123456789abcdef0123456789abcdef";
-        let (status, saved) = call(app(ctx.clone(), "127.0.0.1:9"), "PUT", "/api/v1/collab/config", &sample_body(secret)).await;
+        let (status, saved) = call(
+            app(ctx.clone(), "127.0.0.1:9"),
+            "PUT",
+            "/api/v1/collab/config",
+            &sample_body(secret),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{saved}");
         ctx.paths.ensure_dirs().unwrap();
 
@@ -2312,11 +3194,21 @@ mod tests {
         tokio::spawn(async move {
             let _ = axum::serve(listener, served).await;
         });
-        let probe = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().unwrap();
+        let probe = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
         let root = format!("http://127.0.0.1:{port}/api/v1/collab/archives/");
         let mut up = false;
         for _ in 0..50 {
-            if probe.get(&root).send().await.ok().is_some_and(|response| response.status().is_success()) {
+            if probe
+                .get(&root)
+                .send()
+                .await
+                .ok()
+                .is_some_and(|response| response.status().is_success())
+            {
                 up = true;
                 break;
             }
@@ -2324,9 +3216,15 @@ mod tests {
         }
         assert!(up, "archives 端口没有起来");
 
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         let token = signing::download_token(secret, archive_name, now + 3600);
-        let url = format!("http://127.0.0.1:{port}/api/v1/collab/archives/{archive_name}?e={}&t={token}", now + 3600);
+        let url = format!(
+            "http://127.0.0.1:{port}/api/v1/collab/archives/{archive_name}?e={}&t={token}",
+            now + 3600
+        );
 
         let plain = dir.path().join("plain");
         let mut bare = crate::relay::cba::CloneOptions::new_remote(&url, &plain).unwrap();
@@ -2336,8 +3234,15 @@ mod tests {
             input.retries = 1;
             input.retry_delay = Duration::from_millis(50);
         }
-        assert!(crate::relay::cba::execute_clone(bare).await.unwrap(), "空种子 HTTP 克隆失败");
-        assert_eq!(std::fs::read(&plain).unwrap(), current, "空种子还原与原文件不一致");
+        assert!(
+            crate::relay::cba::execute_clone(bare).await.unwrap(),
+            "空种子 HTTP 克隆失败"
+        );
+        assert_eq!(
+            std::fs::read(&plain).unwrap(),
+            current,
+            "空种子还原与原文件不一致"
+        );
 
         let seeded_path = dir.path().join("seeded");
         let mut seeded = crate::relay::cba::CloneOptions::new_remote(&url, &seeded_path).unwrap();
@@ -2347,7 +3252,464 @@ mod tests {
             input.retries = 1;
             input.retry_delay = Duration::from_millis(50);
         }
-        assert!(crate::relay::cba::execute_clone(seeded).await.unwrap(), "旧版本种子 HTTP 克隆失败");
-        assert_eq!(std::fs::read(&seeded_path).unwrap(), current, "旧版本种子还原与原文件不一致");
+        assert!(
+            crate::relay::cba::execute_clone(seeded).await.unwrap(),
+            "旧版本种子 HTTP 克隆失败"
+        );
+        assert_eq!(
+            std::fs::read(&seeded_path).unwrap(),
+            current,
+            "旧版本种子还原与原文件不一致"
+        );
+    }
+
+    #[tokio::test]
+    async fn activity_rejects_non_loopback() {
+        let _guard = lock_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let (status, body) = call(
+            app(ctx_in(dir.path()), "10.30.230.42:9"),
+            "GET",
+            "/api/v1/collab/activity",
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], "collab.loopback_only");
+    }
+
+    #[tokio::test]
+    async fn activity_rejects_recent_outside_1_to_50() {
+        let _guard = lock_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_in(dir.path());
+        for recent in [0, 51] {
+            let (status, body) = call(
+                app(ctx.clone(), "127.0.0.1:9"),
+                "GET",
+                &format!("/api/v1/collab/activity?recent={recent}"),
+                "",
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{recent} -> {body}");
+            assert_eq!(body["code"], "collab.invalid_param");
+            assert_eq!(body["detail"]["param"], "recent");
+        }
+    }
+
+    #[tokio::test]
+    async fn activity_without_sqlite_is_empty() {
+        let _guard = lock_tests();
+        let _activity = crate::relay::activity::test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_in(dir.path());
+        assert!(!ctx.paths.sqlite.exists());
+        for uri in [
+            "/api/v1/collab/activity",
+            "/api/v1/collab/activity?recent=1",
+            "/api/v1/collab/activity?recent=50",
+        ] {
+            let (status, body) = call(app(ctx.clone(), "127.0.0.1:9"), "GET", uri, "").await;
+            assert_eq!(status, StatusCode::OK, "{uri} -> {body}");
+            assert!(body["location"].is_null(), "{body}");
+            assert_eq!(body["queued"], 0);
+            assert!(body["in_flight"].is_null(), "{body}");
+            assert_eq!(body["published"].as_array().unwrap().len(), 0);
+            assert_eq!(body["landed"].as_array().unwrap().len(), 0);
+            chrono::DateTime::parse_from_rfc3339(body["generated_at"].as_str().unwrap()).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn activity_reports_inflight_published_and_landed() {
+        let _guard = lock_tests();
+        let _activity = crate::relay::activity::test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_in(dir.path());
+        ctx.paths.ensure_dirs().unwrap();
+        let secret = "SENTINEL_TOKEN_0123456789abcdefEXTRA";
+        let (status, saved) = call(
+            app(ctx.clone(), "127.0.0.1:9"),
+            "PUT",
+            "/api/v1/collab/config",
+            &json!({
+                "group_id": "scb-main",
+                "project_code": "SCB",
+                "location": "ding-scb",
+                "location_dbs": [6047047],
+                "broker": {
+                    "host": "127.0.0.1",
+                    "port": 1,
+                    "username": "collab-scb-main",
+                    "password": "SENTINEL_TOKEN"
+                },
+                "shared_secret": secret,
+                "advertise_base": "http://127.0.0.1:9"
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+
+        let now = chrono::Utc::now();
+        let stamp = |mins: i64| (now - chrono::Duration::minutes(mins)).to_rfc3339();
+        let token_url = "http://10.1.2.3/scb.cba?e=9999999999&t=SENTINEL_TOKEN";
+        {
+            let conn = rusqlite::Connection::open(&ctx.paths.sqlite).unwrap();
+            conn.execute_batch(crate::relay::ledger::SCHEMA_SQL)
+                .unwrap();
+            let insert_inbox = |id: &str,
+                                file_name: &str,
+                                dbnum: Option<i64>,
+                                sesno: Option<i64>,
+                                state: &str,
+                                attempts: i64,
+                                last_error: Option<&str>,
+                                last_status: Option<&str>,
+                                created_at: &str,
+                                updated_at: &str| {
+                conn.execute(
+                "INSERT INTO relay_inbox (
+                    id, msg_id, location, file_name, dbnum, url, declared_hash, declared_sesno,
+                    msg_timestamp, target_path, state, attempts, next_retry_at, last_error,
+                    last_status, created_at, updated_at
+                ) VALUES (?1, 'm', 'yi-scb', ?2, ?3, ?4, NULL, ?5, NULL, NULL, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                rusqlite::params![
+                    id,
+                    file_name,
+                    dbnum,
+                    token_url,
+                    sesno,
+                    state,
+                    attempts,
+                    "2026-11-24T09:05:00+00:00",
+                    last_error,
+                    last_status,
+                    created_at,
+                    updated_at,
+                ],
+            )
+            .unwrap();
+            };
+            insert_inbox(
+                "in-range",
+                "scb6047047_0001",
+                Some(6_047_047),
+                Some(113),
+                "done",
+                1,
+                None,
+                Some("ok"),
+                &stamp(30),
+                &stamp(20),
+            );
+            insert_inbox(
+                "in-retry",
+                "scb6047048_0001",
+                Some(6_047_048),
+                Some(4),
+                "pending",
+                2,
+                Some("clone_failed: http://10.1.2.3/scb.cba?e=9999999999&t=SENTINEL_TOKEN"),
+                Some("clone_failed"),
+                &stamp(40),
+                &stamp(15),
+            );
+            insert_inbox(
+                "in-skip",
+                "scb6047049_0001",
+                Some(6_047_049),
+                Some(8),
+                "done",
+                1,
+                None,
+                Some("skipped"),
+                &stamp(50),
+                &stamp(14),
+            );
+            insert_inbox(
+                "in-dead",
+                "scb6047050_0001",
+                Some(6_047_050),
+                Some(9),
+                "dead",
+                12,
+                Some("disk full"),
+                Some("clone_failed"),
+                &stamp(60),
+                &stamp(13),
+            );
+            insert_inbox(
+                "in-wait",
+                "ams7998047_0001",
+                None,
+                Some(3),
+                "done",
+                1,
+                None,
+                Some("ok"),
+                &stamp(5),
+                &now.to_rfc3339(),
+            );
+            insert_inbox(
+                "in-unknown",
+                "zdj1111047_0001",
+                None,
+                Some(2),
+                "done",
+                1,
+                None,
+                Some("ok"),
+                "2020-01-01T00:00:00+00:00",
+                "2020-01-01T00:00:01+00:00",
+            );
+            insert_inbox(
+                "in-fresh",
+                "scb6047051_0001",
+                Some(6_047_051),
+                Some(1),
+                "pending",
+                0,
+                None,
+                None,
+                &stamp(3),
+                &stamp(3),
+            );
+            insert_inbox(
+                "in-running",
+                "scb6047052_0001",
+                Some(6_047_052),
+                Some(1),
+                "running",
+                1,
+                None,
+                None,
+                &stamp(2),
+                &stamp(1),
+            );
+            conn.execute(
+                "INSERT INTO e3d_sync_ledger (
+                id, msg_id, direction, location, file_name, file_hash,
+                sesno_from, sesno_to, sesno_seen,
+                diff_inserted, diff_deleted, diff_modified, diff_status,
+                verify_status, verify_detail, msg_timestamp, created_at
+            ) VALUES ('pub-new', 'm', 'outbound', 'ding-scb', 'scb6047047_0001', NULL,
+                112, 113, 113, 3, 0, 12, 'ok', 'ok', NULL, NULL, ?1)",
+                rusqlite::params![stamp(10)],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO e3d_sync_ledger (
+                id, msg_id, direction, location, file_name, verify_status, created_at
+            ) VALUES ('pub-old', 'm', 'outbound', 'ding-scb', 'ams7998047_0001', 'ok', ?1)",
+                rusqlite::params![stamp(80)],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO e3d_sync_ledger (
+                id, msg_id, direction, location, file_name, verify_status, created_at
+            ) VALUES ('pub-in', 'm', 'inbound', 'yi-scb', 'inbound_only_9999', 'ok', ?1)",
+                rusqlite::params![now.to_rfc3339()],
+            )
+            .unwrap();
+        }
+        let cba_name = crate::relay::file_sync::cba_file_name("scb6047047_0001", Some(113));
+        std::fs::write(ctx.paths.archives.join(&cba_name), vec![7u8; 42]).unwrap();
+
+        crate::data_interface::task_registry::TaskRegistry::global().insert_queued_batch(
+            "t-activity-6047047",
+            "SCB",
+            6_047_047,
+            "DESI",
+            100,
+            None,
+            120,
+            None,
+        );
+        let flying = crate::relay::inbox::InboxRow {
+            id: "inflight-1".into(),
+            msg_id: "m".into(),
+            location: "yi-scb".into(),
+            file_name: "scb6047047_0001".into(),
+            dbnum: Some(6_047_047),
+            url: token_url.into(),
+            declared_hash: None,
+            declared_sesno: Some(113),
+            msg_timestamp: None,
+            target_path: None,
+            state: crate::relay::inbox::InboxState::Running,
+            attempts: 2,
+            next_retry_at: stamp(1),
+            last_error: None,
+            last_status: None,
+            created_at: stamp(1),
+            updated_at: stamp(1),
+        };
+        let guard = crate::relay::activity::begin(&flying);
+        crate::relay::activity::set_stage(&flying.id, crate::relay::activity::Stage::Download);
+        crate::relay::activity::set_bytes(&flying.id, 100, Some(400));
+        crate::relay::activity::set_bytes(&flying.id, 40, None);
+        crate::relay::activity::set_bytes(&flying.id, 260, None);
+
+        let (status, body) = call(
+            app(ctx.clone(), "[::1]:9"),
+            "GET",
+            "/api/v1/collab/activity",
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let rendered = body.to_string();
+        assert!(!rendered.contains("SENTINEL_TOKEN"), "{rendered}");
+        assert!(!rendered.contains("t="), "{rendered}");
+        assert!(!rendered.contains("inbound_only_9999"), "{rendered}");
+        assert!(!rendered.contains("in-fresh"), "{rendered}");
+        assert!(!rendered.contains("in-running"), "{rendered}");
+        assert_eq!(body["location"], "ding-scb");
+        assert_eq!(body["queued"], 2);
+        chrono::DateTime::parse_from_rfc3339(body["generated_at"].as_str().unwrap()).unwrap();
+
+        let flight = &body["in_flight"];
+        assert_eq!(flight["inbox_id"], "inflight-1");
+        assert_eq!(flight["from"], "yi-scb");
+        assert_eq!(flight["file_name"], "scb6047047_0001");
+        assert_eq!(flight["dbnum"], 6_047_047);
+        assert_eq!(flight["sesno"], 113);
+        assert_eq!(flight["stage"], "download");
+        assert_eq!(flight["attempt"], 3);
+        assert_eq!(flight["bytes_done"], 260);
+        assert_eq!(flight["bytes_total"], 400);
+        chrono::DateTime::parse_from_rfc3339(flight["started_at"].as_str().unwrap()).unwrap();
+
+        let published = body["published"].as_array().unwrap();
+        assert_eq!(published.len(), 2, "{body}");
+        assert_eq!(published[0]["file_name"], "scb6047047_0001");
+        assert_eq!(published[0]["dbnum"], 6_047_047);
+        assert_eq!(published[0]["sesno_from"], 112);
+        assert_eq!(published[0]["sesno_to"], 113);
+        assert_eq!(published[0]["cba_bytes"], 42);
+        assert_eq!(published[0]["status"], "ok");
+        assert_eq!(published[0]["diff"]["inserted"], 3);
+        assert_eq!(published[0]["diff"]["deleted"], 0);
+        assert_eq!(published[0]["diff"]["modified"], 12);
+        assert_eq!(published[1]["file_name"], "ams7998047_0001");
+        assert_eq!(published[1]["dbnum"], 7_998_047);
+        assert!(published[1]["cba_bytes"].is_null(), "{body}");
+        assert!(published[1]["diff"].is_null(), "{body}");
+
+        assert_eq!(body["landed"].as_array().unwrap().len(), 6, "{body}");
+        let landed = |id: &str| {
+            body["landed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["inbox_id"] == id)
+                .unwrap_or_else(|| panic!("缺少 {id}: {body}"))
+        };
+        let ranged = landed("in-range");
+        assert_eq!(ranged["from"], "yi-scb");
+        assert_eq!(ranged["outcome"], "landed");
+        assert_eq!(ranged["dbnum"], 6_047_047);
+        assert_eq!(ranged["sesno"], 113);
+        assert!(ranged["error"].is_null());
+        assert!(ranged["next_retry_at"].is_null(), "{ranged}");
+        assert_eq!(ranged["increment"]["state"], "queued");
+        assert_eq!(ranged["increment"]["task_id"], "t-activity-6047047");
+
+        let retrying = landed("in-retry");
+        assert_eq!(retrying["outcome"], "retrying");
+        assert_eq!(retrying["next_retry_at"], "2026-11-24T09:05:00+00:00");
+        assert_eq!(retrying["error"], "clone_failed: http://10.1.2.3/scb.cba");
+        assert!(retrying["increment"].is_null(), "{retrying}");
+
+        let skipped = landed("in-skip");
+        assert_eq!(skipped["outcome"], "skipped");
+        assert!(skipped["next_retry_at"].is_null());
+        assert!(skipped["increment"].is_null(), "{skipped}");
+
+        let dead = landed("in-dead");
+        assert_eq!(dead["outcome"], "dead");
+        assert_eq!(dead["error"], "disk full");
+        assert!(dead["increment"].is_null());
+
+        let waiting = landed("in-wait");
+        assert_eq!(waiting["outcome"], "landed");
+        assert_eq!(waiting["dbnum"], 7_998_047);
+        assert_eq!(waiting["increment"]["state"], "waiting");
+        assert!(waiting["increment"]["task_id"].is_null());
+
+        let unknown = landed("in-unknown");
+        assert_eq!(unknown["outcome"], "landed");
+        assert_eq!(unknown["dbnum"], 1_111_047);
+        assert_eq!(unknown["increment"]["state"], "unknown");
+
+        let (status, one) = call(
+            app(ctx, "127.0.0.1:9"),
+            "GET",
+            "/api/v1/collab/activity?recent=1",
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{one}");
+        assert_eq!(one["published"].as_array().unwrap().len(), 1);
+        assert_eq!(one["published"][0]["file_name"], "scb6047047_0001");
+        assert_eq!(one["landed"].as_array().unwrap().len(), 1);
+        assert_eq!(one["landed"][0]["inbox_id"], "in-wait");
+        drop(guard);
+    }
+
+    #[test]
+    fn dbnum_reads_the_first_number_and_increment_matching_follows_the_spec() {
+        use crate::data_interface::task_registry::{TaskEntry, TaskState};
+
+        assert_eq!(super::dbnum_from_file_name("scb6000_0001"), Some(6000));
+        assert_eq!(super::dbnum_from_file_name("ams7998_0001"), Some(7998));
+        assert_eq!(super::dbnum_from_file_name("plain"), None);
+        assert_eq!(super::increment_label(TaskState::Queued), "queued");
+        assert_eq!(super::increment_label(TaskState::Yielded), "queued");
+        assert_eq!(super::increment_label(TaskState::Running), "running");
+        assert_eq!(super::increment_label(TaskState::Succeeded), "done");
+        assert_eq!(super::increment_label(TaskState::Failed), "failed");
+        assert_eq!(super::increment_label(TaskState::Partial), "failed");
+
+        let mut early = TaskEntry::blank("t-early", "data_batch", "P");
+        early.state = TaskState::Failed;
+        early.dbnum = Some(6000);
+        early.start_sesno = Some(1);
+        early.end_sesno = Some(2);
+        early.created_at = "2026-11-24T00:00:00+00:00".into();
+        let mut late = TaskEntry::blank("t-late", "data_batch", "P");
+        late.state = TaskState::Succeeded;
+        late.dbnum = Some(6000);
+        late.start_sesno = Some(100);
+        late.end_sesno = Some(120);
+        late.created_at = "2026-11-24T00:05:00+00:00".into();
+        let tasks = vec![late, early];
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-24T01:00:00+00:00")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        let ranged =
+            super::match_increment(6000, Some(113), "2026-11-24T00:00:00+00:00", &tasks, now);
+        assert_eq!(ranged["state"], "done");
+        assert_eq!(ranged["task_id"], "t-late");
+        let fallback =
+            super::match_increment(6000, Some(50), "2026-11-23T00:00:00+00:00", &tasks, now);
+        assert_eq!(fallback["state"], "failed");
+        assert_eq!(fallback["task_id"], "t-early");
+        let only_late =
+            super::match_increment(6000, Some(50), "2026-11-24T00:04:00+00:00", &tasks, now);
+        assert_eq!(only_late["task_id"], "t-late");
+
+        let at_one_minute = chrono::DateTime::parse_from_rfc3339("2026-11-24T00:01:00+00:00")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let waiting =
+            super::match_increment(1, Some(1), "2026-11-24T00:00:01+00:00", &[], at_one_minute);
+        assert_eq!(waiting["state"], "waiting");
+        assert!(waiting["task_id"].is_null());
+        let unknown =
+            super::match_increment(1, Some(1), "2026-11-24T00:00:00+00:00", &[], at_one_minute);
+        assert_eq!(unknown["state"], "unknown");
     }
 }

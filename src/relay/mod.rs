@@ -3,6 +3,7 @@
 //! 配置在 `relay.toml`，台账在同一目录的 `relay.sqlite`。不读后端配置里的 mqtt / location 键，
 //! 路径全部由调用方传入。
 
+pub mod activity;
 pub mod cba;
 pub mod clock;
 pub mod config;
@@ -182,35 +183,36 @@ pub async fn start(request: StartRequest) -> anyhow::Result<StartOutcome> {
 
     let mut guard = RUNTIME.lock().await;
     let previous = guard.take();
-    let (shared, subscribe_handle, subscriber_health, sub_health, reused_subscriber) = match previous
-    {
-        Some(previous) => {
-            previous.watch_handle.abort();
-            previous.inbox_handle.abort();
-            let alive = !previous.subscribe_handle.is_finished();
-            if alive && previous.identity == identity {
-                previous.shared.replace(Arc::clone(&context));
-                log::info!("relay: 重新激活，连接参数未变（{identity}），沿用订阅");
-                (
-                    previous.shared,
-                    previous.subscribe_handle,
-                    previous.subscriber_health,
-                    previous.sub_health,
-                    true,
-                )
-            } else {
-                previous.subscribe_handle.abort();
-                log::info!("relay: 重新激活，重建订阅（{identity}）");
-                let (shared, handle, health, sub) = spawn_subscriber(Arc::clone(&context), activated_at, Arc::clone(&clock));
+    let (shared, subscribe_handle, subscriber_health, sub_health, reused_subscriber) =
+        match previous {
+            Some(previous) => {
+                previous.watch_handle.abort();
+                previous.inbox_handle.abort();
+                let alive = !previous.subscribe_handle.is_finished();
+                if alive && previous.identity == identity {
+                    previous.shared.replace(Arc::clone(&context));
+                    log::info!("relay: 重新激活，连接参数未变（{identity}），沿用订阅");
+                    (
+                        previous.shared,
+                        previous.subscribe_handle,
+                        previous.subscriber_health,
+                        previous.sub_health,
+                        true,
+                    )
+                } else {
+                    previous.subscribe_handle.abort();
+                    log::info!("relay: 重新激活，重建订阅（{identity}）");
+                    let (shared, handle, health, sub) =
+                        spawn_subscriber(Arc::clone(&context), activated_at, Arc::clone(&clock));
+                    (shared, handle, health, sub, false)
+                }
+            }
+            None => {
+                let (shared, handle, health, sub) =
+                    spawn_subscriber(Arc::clone(&context), activated_at, Arc::clone(&clock));
                 (shared, handle, health, sub, false)
             }
-        }
-        None => {
-            let (shared, handle, health, sub) =
-                spawn_subscriber(Arc::clone(&context), activated_at, Arc::clone(&clock));
-            (shared, handle, health, sub, false)
-        }
-    };
+        };
 
     // 重新激活先清空。订阅端若再收到仍冲突的清单会重新登记；不再冲突的旧记录不会粘住。
     conflicts::clear();
@@ -282,13 +284,15 @@ fn spawn_subscriber(
     let sub_health = SubHandle::new();
     let sub_reporter = sub_health.reporter(clock);
     let shared = SharedContext::new(context);
-    let handle = tokio::spawn(file_sync::poll_sync_e3d_mqtt_events_with_backoff_and_reporters(
-        shared.clone(),
-        1_000,
-        30_000,
-        Some(conn_reporter),
-        Some(sub_reporter),
-    ));
+    let handle = tokio::spawn(
+        file_sync::poll_sync_e3d_mqtt_events_with_backoff_and_reporters(
+            shared.clone(),
+            1_000,
+            30_000,
+            Some(conn_reporter),
+            Some(sub_reporter),
+        ),
+    );
     (shared, handle, subscriber_health, sub_health)
 }
 

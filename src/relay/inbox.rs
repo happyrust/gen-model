@@ -143,7 +143,11 @@ pub fn backoff_secs(attempts: u32) -> u64 {
 // 同步版本（`_in` 接连接，便于单测用内存库）
 // ---------------------------------------------------------------------------
 
-pub fn enqueue_in(conn: &Connection, item: &InboxItem, now: DateTime<Utc>) -> rusqlite::Result<EnqueueOutcome> {
+pub fn enqueue_in(
+    conn: &Connection,
+    item: &InboxItem,
+    now: DateTime<Utc>,
+) -> rusqlite::Result<EnqueueOutcome> {
     // 同一条消息的同一个文件只收一次（retained 消息重连再收一遍、manifest 重复到达）。
     if let Some(id) = conn
         .query_row(
@@ -245,7 +249,9 @@ fn row_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<InboxRow> {
         msg_id: row.get("msg_id")?,
         location: row.get("location")?,
         file_name: row.get("file_name")?,
-        dbnum: row.get::<_, Option<i64>>("dbnum")?.and_then(|v| u32::try_from(v).ok()),
+        dbnum: row
+            .get::<_, Option<i64>>("dbnum")?
+            .and_then(|v| u32::try_from(v).ok()),
         url: row.get("url")?,
         declared_hash: row.get("declared_hash")?,
         declared_sesno: row
@@ -297,7 +303,12 @@ pub fn claim_next_in(conn: &Connection, now: DateTime<Utc>) -> rusqlite::Result<
 }
 
 /// 处理完成：`done` + 最终 verify_status。
-pub fn complete_in(conn: &Connection, id: &str, status: &str, now: DateTime<Utc>) -> rusqlite::Result<()> {
+pub fn complete_in(
+    conn: &Connection,
+    id: &str,
+    status: &str,
+    now: DateTime<Utc>,
+) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE relay_inbox SET state = 'done', last_status = ?2, last_error = NULL, updated_at = ?3 WHERE id = ?1",
         params![id, status, fmt_ts(now)],
@@ -381,7 +392,11 @@ pub fn counts_in(conn: &Connection) -> rusqlite::Result<InboxCounts> {
     Ok(counts)
 }
 
-pub fn list_in(conn: &Connection, state: Option<InboxState>, limit: usize) -> rusqlite::Result<Vec<InboxRow>> {
+pub fn list_in(
+    conn: &Connection,
+    state: Option<InboxState>,
+    limit: usize,
+) -> rusqlite::Result<Vec<InboxRow>> {
     let limit = limit.clamp(1, 500) as i64;
     let mut out = Vec::new();
     match state {
@@ -469,7 +484,11 @@ pub async fn list(state: Option<InboxState>, limit: usize) -> rusqlite::Result<V
         list_in(&conn, state, limit)
     })
     .await
-    .unwrap_or_else(|error| Err(rusqlite::Error::InvalidParameterName(format!("inbox list task panicked: {error}"))))
+    .unwrap_or_else(|error| {
+        Err(rusqlite::Error::InvalidParameterName(format!(
+            "inbox list task panicked: {error}"
+        )))
+    })
 }
 
 pub async fn retry(id: String) -> rusqlite::Result<bool> {
@@ -478,7 +497,11 @@ pub async fn retry(id: String) -> rusqlite::Result<bool> {
         retry_in(&conn, &id, Utc::now())
     })
     .await
-    .unwrap_or_else(|error| Err(rusqlite::Error::InvalidParameterName(format!("inbox retry task panicked: {error}"))))
+    .unwrap_or_else(|error| {
+        Err(rusqlite::Error::InvalidParameterName(format!(
+            "inbox retry task panicked: {error}"
+        )))
+    })
 }
 
 /// 清掉 7 天前的 done / superseded 行，启动时顺手跑一次。
@@ -505,7 +528,9 @@ pub async fn housekeeping() {
 /// 收件箱 worker：常驻，直到被 `relay::stop` abort。`max_attempts` 取配置的 `inbox_max_attempts`。
 pub async fn run_worker(shared: SharedContext, max_attempts: u32, backup_keep: usize) {
     let max_attempts = max_attempts.max(1);
-    log::info!("[relay-inbox] worker 启动：轮询 {POLL_INTERVAL:?}，最多重试 {max_attempts} 次，保留 {backup_keep} 个备份");
+    log::info!(
+        "[relay-inbox] worker 启动：轮询 {POLL_INTERVAL:?}，最多重试 {max_attempts} 次，保留 {backup_keep} 个备份"
+    );
     // 落盘过东西之后、队列空下来时重发一次本站清单（`held` 水位变了）——源站据此立刻看到对端滞后归零，
     // 相当于回执；按「队列空」而不是「每个文件」触发，一批文件只发一次。
     let mut landed_since_idle = false;
@@ -537,6 +562,7 @@ pub async fn run_worker(shared: SharedContext, max_attempts: u32, backup_keep: u
             }
         };
         let context = shared.current();
+        let _guard = super::activity::begin(&row);
         let outcome = super::file_sync::land_inbox_item(&context, &row, backup_keep).await;
         if matches!(outcome, super::file_sync::LandOutcome::Landed { .. }) {
             landed_since_idle = true;
@@ -546,7 +572,11 @@ pub async fn run_worker(shared: SharedContext, max_attempts: u32, backup_keep: u
 }
 
 /// 把一次落盘结果写回收件箱 + 台账。
-pub(crate) async fn settle(row: InboxRow, outcome: super::file_sync::LandOutcome, max_attempts: u32) {
+pub(crate) async fn settle(
+    row: InboxRow,
+    outcome: super::file_sync::LandOutcome,
+    max_attempts: u32,
+) {
     use super::file_sync::LandOutcome;
     use super::ledger::{Direction, LedgerRow, VerifyStatus};
 
@@ -568,7 +598,11 @@ pub(crate) async fn settle(row: InboxRow, outcome: super::file_sync::LandOutcome
     };
 
     match outcome {
-        LandOutcome::Landed { status, detail, sesno_seen } => {
+        LandOutcome::Landed {
+            status,
+            detail,
+            sesno_seen,
+        } => {
             log::info!(
                 "[relay-inbox] {} 落盘完成 ({}) sesno={:?} 第 {} 次尝试",
                 row.file_name,
@@ -577,7 +611,10 @@ pub(crate) async fn settle(row: InboxRow, outcome: super::file_sync::LandOutcome
                 row.attempts + 1
             );
             ledger::record(vec![make_row(status, detail, sesno_seen)]).await;
-            mark(row.id.clone(), move |conn, id| complete_in(conn, id, status.as_str(), now)).await;
+            mark(row.id.clone(), move |conn, id| {
+                complete_in(conn, id, status.as_str(), now)
+            })
+            .await;
         }
         LandOutcome::Skipped { reason } => {
             log::info!("[relay-inbox] {} 跳过: {reason}", row.file_name);
@@ -587,7 +624,11 @@ pub(crate) async fn settle(row: InboxRow, outcome: super::file_sync::LandOutcome
             })
             .await;
         }
-        LandOutcome::Retry { status, error, sesno_seen } => {
+        LandOutcome::Retry {
+            status,
+            error,
+            sesno_seen,
+        } => {
             let error = super::text::redact_url_queries(&error);
             let attempts = row.attempts + 1;
             let dead = attempts >= max_attempts;
@@ -685,7 +726,11 @@ mod tests {
         let conn = mem();
         let now = ts(0);
         let first = enqueue_in(&conn, &item("m1", "scb6000_0001", Some(33)), now).unwrap();
-        let EnqueueOutcome::Queued { id: first_id, superseded } = first else {
+        let EnqueueOutcome::Queued {
+            id: first_id,
+            superseded,
+        } = first
+        else {
             panic!("{first:?}")
         };
         assert_eq!(superseded, 0);
@@ -693,14 +738,18 @@ mod tests {
         // 同一条消息再来一遍（retained 重放）→ 去重
         assert_eq!(
             enqueue_in(&conn, &item("m1", "scb6000_0001", Some(33)), now).unwrap(),
-            EnqueueOutcome::Duplicate { id: first_id.clone() }
+            EnqueueOutcome::Duplicate {
+                id: first_id.clone()
+            }
         );
         // 另一条消息、同文件同 sesno（源站换地址重发 / manifest 补发）→ 刷新 pending 行的地址，不新建
         let mut moved = item("m2", "scb6000_0001", Some(33));
         moved.url = "http://b/assets/archives/scb6000_0001.s33.cba".into();
         assert_eq!(
             enqueue_in(&conn, &moved, now).unwrap(),
-            EnqueueOutcome::Refreshed { id: first_id.clone() }
+            EnqueueOutcome::Refreshed {
+                id: first_id.clone()
+            }
         );
         let refreshed = list_in(&conn, Some(InboxState::Pending), 10).unwrap();
         assert_eq!(refreshed.len(), 1);
@@ -710,21 +759,31 @@ mod tests {
         claim_next_in(&conn, now).unwrap().unwrap();
         assert_eq!(
             enqueue_in(&conn, &item("m2b", "scb6000_0001", Some(33)), now).unwrap(),
-            EnqueueOutcome::Duplicate { id: first_id.clone() }
+            EnqueueOutcome::Duplicate {
+                id: first_id.clone()
+            }
         );
         fail_in(&conn, &first_id, 1, now, "clone_failed", "x", false, now).unwrap();
         // 更新的 sesno → 新行，旧 pending 标 superseded
         let newer = enqueue_in(&conn, &item("m3", "scb6000_0001", Some(34)), ts(1)).unwrap();
-        let EnqueueOutcome::Queued { superseded, .. } = newer else { panic!("{newer:?}") };
+        let EnqueueOutcome::Queued { superseded, .. } = newer else {
+            panic!("{newer:?}")
+        };
         assert_eq!(superseded, 1);
         let counts = counts_in(&conn).unwrap();
         assert_eq!(counts.pending, 1);
         assert_eq!(counts.retrying, 0, "新行 attempts=0");
-        let states: Vec<_> = list_in(&conn, None, 10).unwrap().into_iter().map(|r| (r.declared_sesno, r.state)).collect();
+        let states: Vec<_> = list_in(&conn, None, 10)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.declared_sesno, r.state))
+            .collect();
         assert!(states.contains(&(Some(33), InboxState::Superseded)));
         assert!(states.contains(&(Some(34), InboxState::Pending)));
         // 不同文件互不影响；未声明 sesno 的消息不去重也不 supersede
-        let EnqueueOutcome::Queued { superseded, .. } = enqueue_in(&conn, &item("m4", "scb6001_0001", None), now).unwrap() else {
+        let EnqueueOutcome::Queued { superseded, .. } =
+            enqueue_in(&conn, &item("m4", "scb6001_0001", None), now).unwrap()
+        else {
             panic!()
         };
         assert_eq!(superseded, 0);
@@ -736,45 +795,104 @@ mod tests {
     fn manifest_item_does_not_hijack_pending_broadcast_row() {
         let conn = mem();
         let now = ts(0);
-        let EnqueueOutcome::Queued { id, .. } = enqueue_in(&conn, &item("ef3620aef6e4170a89b09f9d9b492037", "scb6003_0001", Some(5)), now).unwrap() else {
+        let EnqueueOutcome::Queued { id, .. } = enqueue_in(
+            &conn,
+            &item("ef3620aef6e4170a89b09f9d9b492037", "scb6003_0001", Some(5)),
+            now,
+        )
+        .unwrap() else {
             panic!()
         };
-        let mut manifest = item("manifest:sim-a:2026-11-06T19:05:30Z", "scb6003_0001", Some(5));
+        let mut manifest = item(
+            "manifest:sim-a:2026-11-06T19:05:30Z",
+            "scb6003_0001",
+            Some(5),
+        );
         manifest.url = "http://a/assets/archives/scb6003_0001.s5.cba?e=1&t=2".into();
-        assert_eq!(enqueue_in(&conn, &manifest, now).unwrap(), EnqueueOutcome::Duplicate { id: id.clone() });
+        assert_eq!(
+            enqueue_in(&conn, &manifest, now).unwrap(),
+            EnqueueOutcome::Duplicate { id: id.clone() }
+        );
         let row = &list_in(&conn, Some(InboxState::Pending), 10).unwrap()[0];
         assert_eq!(row.msg_id, "ef3620aef6e4170a89b09f9d9b492037");
-        assert!(row.url.ends_with("scb6003_0001.cba"), "地址也不动：{}", row.url);
+        assert!(
+            row.url.ends_with("scb6003_0001.cba"),
+            "地址也不动：{}",
+            row.url
+        );
 
         // 清单里的 hash 不同（源站同 sesno 改写了文件）→ 刷新，按清单的来
         let mut changed = manifest.clone();
         changed.declared_hash = Some("def".into());
-        assert_eq!(enqueue_in(&conn, &changed, now).unwrap(), EnqueueOutcome::Refreshed { id: id.clone() });
-        assert_eq!(list_in(&conn, Some(InboxState::Pending), 10).unwrap()[0].declared_hash.as_deref(), Some("def"));
+        assert_eq!(
+            enqueue_in(&conn, &changed, now).unwrap(),
+            EnqueueOutcome::Refreshed { id: id.clone() }
+        );
+        assert_eq!(
+            list_in(&conn, Some(InboxState::Pending), 10).unwrap()[0]
+                .declared_hash
+                .as_deref(),
+            Some("def")
+        );
 
         // 清单行在排队、广播后到 → 广播接管身份
         let conn = mem();
-        let EnqueueOutcome::Queued { id, .. } = enqueue_in(&conn, &item("manifest:sim-a:2026-11-06T19:05:00Z", "scb6003_0001", Some(5)), now).unwrap() else {
+        let EnqueueOutcome::Queued { id, .. } = enqueue_in(
+            &conn,
+            &item(
+                "manifest:sim-a:2026-11-06T19:05:00Z",
+                "scb6003_0001",
+                Some(5),
+            ),
+            now,
+        )
+        .unwrap() else {
             panic!()
         };
         assert_eq!(
-            enqueue_in(&conn, &item("ef3620aef6e4170a89b09f9d9b492037", "scb6003_0001", Some(5)), now).unwrap(),
+            enqueue_in(
+                &conn,
+                &item("ef3620aef6e4170a89b09f9d9b492037", "scb6003_0001", Some(5)),
+                now
+            )
+            .unwrap(),
             EnqueueOutcome::Refreshed { id }
         );
-        assert_eq!(list_in(&conn, Some(InboxState::Pending), 10).unwrap()[0].msg_id, "ef3620aef6e4170a89b09f9d9b492037");
+        assert_eq!(
+            list_in(&conn, Some(InboxState::Pending), 10).unwrap()[0].msg_id,
+            "ef3620aef6e4170a89b09f9d9b492037"
+        );
         // 清单对清单：新清单刷新（令牌 / 地址更新）
-        let newer_manifest = item("manifest:sim-a:2026-11-06T19:06:00Z", "scb6003_0001", Some(5));
+        let newer_manifest = item(
+            "manifest:sim-a:2026-11-06T19:06:00Z",
+            "scb6003_0001",
+            Some(5),
+        );
         let conn = mem();
-        let EnqueueOutcome::Queued { id, .. } = enqueue_in(&conn, &item("manifest:sim-a:2026-11-06T19:05:00Z", "scb6003_0001", Some(5)), now).unwrap() else {
+        let EnqueueOutcome::Queued { id, .. } = enqueue_in(
+            &conn,
+            &item(
+                "manifest:sim-a:2026-11-06T19:05:00Z",
+                "scb6003_0001",
+                Some(5),
+            ),
+            now,
+        )
+        .unwrap() else {
             panic!()
         };
-        assert_eq!(enqueue_in(&conn, &newer_manifest, now).unwrap(), EnqueueOutcome::Refreshed { id });
+        assert_eq!(
+            enqueue_in(&conn, &newer_manifest, now).unwrap(),
+            EnqueueOutcome::Refreshed { id }
+        );
     }
 
     #[test]
     fn claim_fail_retry_dead_lifecycle() {
         let conn = mem();
-        let EnqueueOutcome::Queued { id, .. } = enqueue_in(&conn, &item("m1", "f", Some(1)), ts(0)).unwrap() else {
+        let EnqueueOutcome::Queued { id, .. } =
+            enqueue_in(&conn, &item("m1", "f", Some(1)), ts(0)).unwrap()
+        else {
             panic!()
         };
         // 未到点取不到
@@ -782,19 +900,35 @@ mod tests {
         let claimed = claim_next_in(&conn, ts(0)).unwrap().expect("到点可取");
         assert_eq!(claimed.id, id);
         assert_eq!(claimed.state, InboxState::Running);
-        assert!(claim_next_in(&conn, ts(0)).unwrap().is_none(), "running 的不会被再取");
+        assert!(
+            claim_next_in(&conn, ts(0)).unwrap().is_none(),
+            "running 的不会被再取"
+        );
 
         // 失败一次 → pending，等退避
         fail_in(&conn, &id, 1, ts(4), "clone_failed", "boom", false, ts(0)).unwrap();
         let counts = counts_in(&conn).unwrap();
         assert_eq!((counts.pending, counts.retrying, counts.dead), (1, 1, 0));
-        assert!(claim_next_in(&conn, ts(3)).unwrap().is_none(), "退避期内不取");
+        assert!(
+            claim_next_in(&conn, ts(3)).unwrap().is_none(),
+            "退避期内不取"
+        );
         let again = claim_next_in(&conn, ts(4)).unwrap().expect("退避到点");
         assert_eq!(again.attempts, 1);
         assert_eq!(again.last_error.as_deref(), Some("boom"));
 
         // 达上限 → dead
-        fail_in(&conn, &id, 12, ts(10), "hash_mismatch", "still bad", true, ts(5)).unwrap();
+        fail_in(
+            &conn,
+            &id,
+            12,
+            ts(10),
+            "hash_mismatch",
+            "still bad",
+            true,
+            ts(5),
+        )
+        .unwrap();
         let counts = counts_in(&conn).unwrap();
         assert_eq!((counts.pending, counts.dead), (0, 1));
         assert!(claim_next_in(&conn, ts(100)).unwrap().is_none());
@@ -813,12 +947,17 @@ mod tests {
     #[test]
     fn recover_running_and_prune() {
         let conn = mem();
-        let EnqueueOutcome::Queued { id, .. } = enqueue_in(&conn, &item("m1", "f", Some(1)), ts(0)).unwrap() else {
+        let EnqueueOutcome::Queued { id, .. } =
+            enqueue_in(&conn, &item("m1", "f", Some(1)), ts(0)).unwrap()
+        else {
             panic!()
         };
         claim_next_in(&conn, ts(0)).unwrap().unwrap();
         assert_eq!(recover_running_in(&conn, ts(1)).unwrap(), 1);
-        assert_eq!(claim_next_in(&conn, ts(1)).unwrap().map(|r| r.id), Some(id.clone()));
+        assert_eq!(
+            claim_next_in(&conn, ts(1)).unwrap().map(|r| r.id),
+            Some(id.clone())
+        );
         complete_in(&conn, &id, "ok", ts(2)).unwrap();
         // 7 天内不清
         assert_eq!(prune_in(&conn, 7, ts(3)).unwrap(), 0);
@@ -830,7 +969,8 @@ mod tests {
     fn enqueue_keeps_the_download_query() {
         let conn = mem();
         let mut queued = item("m-token", "scb6000_0001", Some(9));
-        queued.url = "http://a/api/v1/collab/archives/scb6000_0001.s9.cba?e=1&t=secret-token".into();
+        queued.url =
+            "http://a/api/v1/collab/archives/scb6000_0001.s9.cba?e=1&t=secret-token".into();
         let EnqueueOutcome::Queued { id, .. } = enqueue_in(&conn, &queued, ts(0)).unwrap() else {
             panic!()
         };
