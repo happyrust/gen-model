@@ -11,6 +11,8 @@
 // typefile / typefileif 读到的文件内容只送进页面，不打印。
 // --reqlog <文件>：把页面发往 /v1/ 的请求逐条记下来（方法、路径、排序后的查询串、请求体），给 reqlog-diff.js 对拍两个页面用（规范 048）。
 // 请求体里名字像口令、令牌、密钥的字段只记摘要，不记原值；请求头只记带没带令牌和自定义头的名字。不加这个参数时什么都不记。
+// dom 操作（{ op: 'dom', path, sels }）：把这几个元素的结构规整后写成文本，存到 --dom <目录>（缺省 <沙盒目录>/dom），给 dom-diff.js 对拍两个页面的结构用。
+// 规整的办法见下面 DOM_DUMP 前的说明。
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -47,6 +49,83 @@ const upgradeKeyFile = path.resolve(opt('--upgrade-key-file') || path.join(mockR
 const pick1 = path.resolve(opt('--pick1') || path.join(runDir, 'web', 'pick', 'rs-server.exe'));
 const pick2 = path.resolve(opt('--pick2') || path.join(runDir, 'web', 'pick2', 'rs-server.exe'));
 const reqLogFile = opt('--reqlog') ? path.resolve(opt('--reqlog')) : '';
+const domDir = path.resolve(opt('--dom') || path.join(runDir, 'dom'));
+
+// 在页面里执行：把几个元素的结构写成一行一个节点的文本。两个页面画出来一样、只是写法不同的地方要规整掉，不然全是噪声：
+//   属性按名字排序，类名按字母排序；内联事件属性（on*）和注释节点不记；空的 class、style 不记；
+//   相邻的文本节点合成一段，空白压成一个空格（父元素是 white-space: pre 一类的除外）；
+//   只有空白的文本：两边都是行内元素、父元素又不是弹性、网格、表格布局时才会画出一个空格，记成 ␣，其余不记；空的文本节点不记；
+//   藏着的元素（display: none）只记它在、是藏着的（标签、id、class），里面的内容和别的属性不记：看不见的内容两个页面可以不一样
+//   （旧页面藏起一个按钮时不清它上一次的字）；
+//   文字和属性里的数（时刻、用时、百分比、进程号）每次运行都不一样，换成 #；id、class、data-act 这类定位用的属性不换；
+//   近 15 分钟的曲线和状态格子随采样点数变：曲线的路径（d）只记形状（ML、MH），一排状态格子（.ticks 里的 i.tick）只记个数；
+//   输入框另记当时的值（.value）和勾没勾上（.checked）。
+const DOM_DUMP = `(sels => {
+  const BOX = /^(flex|inline-flex|grid|inline-grid|table|inline-table|table-row|table-row-group|table-header-group|table-footer-group)$/;
+  const KEEP = /^(id|class|for|name|type|role|rel|target|colspan|rowspan|tabindex|viewBox|preserveAspectRatio|data-(act|svc|view|pop-act|pop-close|src|lv|chip|site|base|log|open-svc|up|share|edit|del|cfg-goto|close|upgrade-key)|aria-(hidden|haspopup|expanded|pressed|checked|disabled|current|modal|live|labelledby|describedby))$/;
+  const mask = s => String(s).replace(/\\d+(?:[.,:\\/]\\d+)*/g, '#');
+  const inl = e => /^inline/.test(getComputedStyle(e).display);
+  const lines = [];
+  const walk = (n, depth) => {
+    const pad = '  '.repeat(depth);
+    const tag = n.localName;
+    const cs = getComputedStyle(n);
+    if (cs.display === 'none') {
+      const cls = [...n.classList].sort().join(' ');
+      lines.push(pad + '<' + tag + (n.id ? ' id=' + JSON.stringify(n.id) : '') + (cls ? ' class=' + JSON.stringify(cls) : '') + '>  （藏着，里面不记）');
+      return;
+    }
+    const attrs = [];
+    for (const a of [...n.attributes].sort((x, y) => (x.name < y.name ? -1 : x.name > y.name ? 1 : 0))) {
+      if (/^on/.test(a.name)) continue;
+      let v = a.value;
+      if (a.name === 'class') v = v.split(/\\s+/).filter(Boolean).sort().join(' ');
+      else if (a.name === 'style') v = mask(v.replace(/\\s+/g, '').replace(/;$/, ''));
+      else if (a.name === 'href' && v.startsWith('#')) v = a.value;
+      else if (a.name === 'd') v = v.replace(/[^A-Za-z]+/g, '').replace(/L+/g, 'L');
+      else if (!KEEP.test(a.name)) v = mask(v);
+      if ((a.name === 'class' || a.name === 'style') && !v) continue;
+      attrs.push(a.name + '=' + JSON.stringify(v));
+    }
+    if (tag === 'input' || tag === 'select' || tag === 'textarea') {
+      attrs.push('.value=' + JSON.stringify(mask(n.value)));
+      if (n.type === 'checkbox' || n.type === 'radio') attrs.push('.checked=' + n.checked);
+      if (n.disabled) attrs.push('.disabled');
+    }
+    lines.push(pad + '<' + tag + (attrs.length ? ' ' + attrs.join(' ') : '') + '>');
+    const box = BOX.test(cs.display);
+    const pre = /^(pre|pre-wrap|pre-line|break-spaces)$/.test(cs.whiteSpace);
+    // 相邻的文本节点合成一段（中间隔着注释也算相邻）
+    const kids = [];
+    for (const c of n.childNodes) {
+      if (c.nodeType === 1) kids.push(c);
+      else if (c.nodeType === 3 && c.data) {
+        const last = kids[kids.length - 1];
+        if (typeof last === 'string') kids[kids.length - 1] = last + c.data; else kids.push(c.data);
+      }
+    }
+    if (n.classList.contains('ticks') && kids.length && kids.every(c => typeof c !== 'string' && c.localName === 'i' && c.classList.contains('tick'))) {
+      lines.push(pad + '  <i class="tick"> ×' + kids.length);
+      return;
+    }
+    kids.forEach((c, i) => {
+      if (typeof c !== 'string') { walk(c, depth + 1); return; }
+      if (pre) { if (c) lines.push(pad + '  ' + JSON.stringify(mask(c))); return; }
+      const before = i > 0, after = i < kids.length - 1;
+      let t = c.replace(/\\s+/g, ' ');
+      if (!t.trim()) { if (before && after && !box && inl(kids[i - 1]) && inl(kids[i + 1])) lines.push(pad + '  \u2423'); return; }
+      if (box || !before) t = t.replace(/^ /, '');
+      if (box || !after) t = t.replace(/ $/, '');
+      lines.push(pad + '  ' + JSON.stringify(mask(t)));
+    });
+  };
+  for (const sel of sels) {
+    const e = document.querySelector(sel);
+    lines.push('# ' + sel + (e ? '' : '  （页面上没有）'));
+    if (e) walk(e, 0);
+  }
+  return lines.join('\\n') + '\\n';
+})`;
 
 // 请求体里像秘密的字段只留摘要：对拍要比的是「是不是同一个值」，用不着原值
 function redactBody(text) {
@@ -332,6 +411,14 @@ async function main() {
           fs.mkdirSync(path.dirname(out), { recursive: true });
           fs.writeFileSync(out, Buffer.from(r.data, 'base64'));
           console.log('shot> ' + s.path);
+          break;
+        }
+        case 'dom': {
+          const text = await evalJs(DOM_DUMP + '(' + JSON.stringify(s.sels || [s.sel]) + ')');
+          const out = path.join(domDir, s.path);
+          fs.mkdirSync(path.dirname(out), { recursive: true });
+          fs.writeFileSync(out, text);
+          console.log('dom> ' + s.path);
           break;
         }
         case 'logs':

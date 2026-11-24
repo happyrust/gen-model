@@ -22,7 +22,8 @@
   pwsh tests\walk-all.ps1 -PageUrl http://127.0.0.1:4173    页面从别处打开（自己起的预览服务）
   pwsh tests\walk-all.ps1 -Rounds main,plantui -Out <目录>         只跑其中几轮（逗号分开）
 
-结果在 -Out：每个场景一份 <场景>.log（走查输出）和 <场景>.reqlog.jsonl（请求记录），shots\<轮>\ 里是截图，另有 summary.txt。
+结果在 -Out：每个场景一份 <场景>.log（走查输出）和 <场景>.reqlog.jsonl（请求记录），shots\<轮>\ 里是截图，
+dom\<轮>\ 里是场景让存的页面结构（文本），另有 summary.txt。
 全部通过退出码 0，有不符的退出码 1，环境没备好退出码 2。
 
 只动自己起的进程：模拟代理按「程序就是 -ExeDir 里那个、命令行带这个 -Root」来认，浏览器按「命令行带本次的资料夹」来认。
@@ -194,6 +195,7 @@ try {
                     (Join-Path $PSScriptRoot 'web-walk.js'), "$CdpPort", (Join-Path $PSScriptRoot $scenario),
                     '--run', $runBase, '--mock-root', $Root, '--agent-port', "$Port",
                     '--shots', (Join-Path $Out "shots\$round"),
+                    '--dom', (Join-Path $Out "dom\$round"),
                     '--reqlog', (Join-Path $Out "$name.reqlog.jsonl"))
                 if ($PageUrl -ne $agentUrl) { $walkArgs += @('--var', "AGENT_URL=$PageUrl") }
                 $output = & node @walkArgs 2>&1 | ForEach-Object { "$_" }
