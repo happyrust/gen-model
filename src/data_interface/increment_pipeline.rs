@@ -3327,6 +3327,71 @@ mod fold_tests {
         assert!(plan.units[1].will_generate);
     }
 
+    /// C2-5 / 核对表 R28：排了 `RegenRoot(X)`，同一窗口里 X 消失 → 执行阶段跳过。
+    ///
+    /// 存活复核要同时管住三处：`units`（已由
+    /// [`crash_replay_disables_phantom_generation_units`] 钉住）、`work_items`
+    /// （`RegenRoot` / `Transform` 条目丢掉）、`design_refnos`（生成前的文件
+    /// 补参同样不许再碰它）。`DeleteCleanup` 不受复核——对已经消失的根再跑
+    /// 一遍幂等清理是安全空转，不是错误。
+    #[test]
+    fn regen_root_is_dropped_when_the_target_disappears() {
+        use crate::data_interface::model_update_plan::{ModelWorkAction, ModelWorkItem};
+
+        let dead = refno(1);
+        let alive = refno(2);
+        let removed = refno(3);
+        let item = |action: ModelWorkAction, target: RefU64| ModelWorkItem {
+            dbnum: 7997,
+            db_type: "DESI".into(),
+            source_end_sesno: 42,
+            action,
+            target_refno: RefnoEnum::from(target).to_pdms_str(),
+            noun: String::new(),
+        };
+        let mut plan = crate::data_interface::model_update_plan::ModelUpdatePlan {
+            work_items: vec![
+                item(ModelWorkAction::RegenRoot, dead),
+                item(ModelWorkAction::Transform, alive),
+                item(ModelWorkAction::DeleteCleanup, removed),
+            ],
+            design_refnos: vec![
+                RefnoEnum::from(dead).to_pdms_str(),
+                RefnoEnum::from(alive).to_pdms_str(),
+            ],
+            ..Default::default()
+        };
+        let live = std::collections::HashSet::from([alive]);
+
+        let dropped = reconcile_plan_with_live_set(&mut plan, &live);
+
+        assert_eq!(dropped, 2, "design_refnos 与 RegenRoot 各去一条");
+        let targets: Vec<(ModelWorkAction, String)> = plan
+            .work_items
+            .iter()
+            .map(|item| (item.action, item.target_refno.clone()))
+            .collect();
+        assert_eq!(
+            targets,
+            vec![
+                (
+                    ModelWorkAction::Transform,
+                    RefnoEnum::from(alive).to_pdms_str()
+                ),
+                (
+                    ModelWorkAction::DeleteCleanup,
+                    RefnoEnum::from(removed).to_pdms_str()
+                ),
+            ],
+            "消失目标的 RegenRoot 要被丢掉；DeleteCleanup 是幂等清理，不受存活复核: {targets:?}"
+        );
+        assert_eq!(
+            plan.design_refnos,
+            vec![RefnoEnum::from(alive).to_pdms_str()],
+            "design_refnos 同样只留存活元素"
+        );
+    }
+
     #[test]
     fn unrelated_refnos_keep_their_relative_order() {
         let w = window(vec![

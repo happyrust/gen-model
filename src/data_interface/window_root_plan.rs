@@ -12187,4 +12187,22 @@ mod tests {
             );
         }
     }
+
+    /// CT-C4：`GETWORK` 只听 DESI(1)/ISOD(6)，非 DESI 库在窗口规划入口直接拿回空计划——
+    /// 早退在 `E3dModelService::from_current` 与任何文件 I/O 之前，乱填的 dbnum/会话号
+    /// 也必须 `Ok` 回来。空计划 ⇒ 账本为空 ⇒ `task_change_list` 无清单可寄存。
+    #[tokio::test]
+    async fn non_desi_windows_return_an_empty_plan() {
+        for db_type in ["CATA", "PADD", "SYST", "cata"] {
+            let plan = build_model_update_plan_from_window(9999, db_type, 1, 2)
+                .await
+                .unwrap_or_else(|e| panic!("{db_type}: {e}"));
+            assert!(plan.work_items.is_empty(), "{db_type}");
+            assert!(plan.units.is_empty(), "{db_type}");
+            assert!(plan.design_refnos.is_empty(), "{db_type}");
+            assert!(plan.warnings.is_empty(), "{db_type}");
+            assert!(plan.lazy_roots.is_none(), "{db_type}");
+            assert!(plan.base_roots.is_none(), "{db_type}");
+        }
+    }
 }
