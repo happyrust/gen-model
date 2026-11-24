@@ -612,7 +612,7 @@ export function jobIdOf(res) {
 
 // ── 改签名的函数（方案 §3.4）：逻辑和旧分片一样，原来读的顶层状态或环境值改成入参。
 // 这一段不参加逐字节比对，由 tests/domain/ 里的 Vitest 用例按旧单测的期望值重测 ──
-import { fmtDur, fmtGb, fmtMem, hostOf } from './core.js';
+import { fmtDur, fmtGb, fmtMem, hostOf, safeUrl } from './core.js';
 
 // 旧分片 c2-status.js 开头的两个常量
 export const STATUS_TIMEOUT = 40000;   // 长轮询最长挂 25 秒，再宽限 15 秒
@@ -770,3 +770,231 @@ export function errWhy(e, activeBase, host) {
 
 // 旧签名 actErrText(what, e)（c3-actions.js）
 export function actErrText(what, e, activeBase, host) { return cjkSpace(`${what}没做成`) + `：${errWhy(e, activeBase, host)}`; }
+
+// ── M2：近 15 分钟的历史（旧分片 c2-status.js）──
+export const HIST_WIN = 15 * 60 * 1000;
+export const HIST_STEP = 5000;
+export const TICKS = 30;
+export const TICK_MS = 30000;
+export const SEV = { ok: 1, off: 2, busy: 3, warn: 4, bad: 5 };
+export const TICK_TIP = '每格 30 秒，取这一格里最差的状态。\n绿：正常　琥珀：在等　红：异常　灰：停着　蓝：正在起停\n空格：那段时间这个页面没开着，没有数据。';
+export const SVC_ORDER = ['database', 'backend', 'rs_server', 'frontend'];
+
+// 旧签名 histNote(st)，原来读写 histWorst。两次采样之间每个服务出现过的最差状态记在 worst 里（就地改）
+export function histNote(st, worst) {
+  const job = activeJob(st);
+  for (const s of st.services || []) {
+    const c = tickCode(s, job);
+    if (c && (!worst[s.name] || SEV[c] > SEV[worst[s.name]])) worst[s.name] = c;
+  }
+}
+
+// 旧的 histLoad() 里挑采样点的那一段：存着的里面只留还在 15 分钟窗口里、格式对的。raw 是 sessionStorage 里存的那一串
+export function histParse(raw, now) {
+  try {
+    const o = JSON.parse(raw || 'null');
+    if (o && Array.isArray(o.samples)) return o.samples.filter(p => p && typeof p.t === 'number' && p.t >= now - HIST_WIN && p.t <= now + 1000 && p.s && p.c && p.m);
+  } catch (_) {
+    return [];
+  }
+  return [];
+}
+
+// 旧的 histSample() 里算一个采样点的那一段（原来读 lastStatus、histWorst 和当前时刻）：
+// s 各服务这一段里最差的状态，c 各服务的 CPU，m 各服务的内存，d 运行目录所在盘的可用空间，cf 可提交内存余量，q 在跑加排队的任务数
+export function histPoint(st, worst, now) {
+  const p = { t: now, s: {}, c: {}, m: {} };
+  const job = activeJob(st);
+  for (const s of st.services || []) {
+    const cur = tickCode(s, job), w = worst[s.name];
+    const c = w && (!cur || SEV[w] > SEV[cur]) ? w : cur;
+    if (c) p.s[s.name] = c;
+    if (s.pid > 0 && typeof s.cpu_pct === 'number') p.c[s.name] = Math.round(s.cpu_pct * 10) / 10;
+    if (s.pid > 0 && typeof s.mem_gb === 'number') p.m[s.name] = Math.round(s.mem_gb * 1000) / 1000;
+  }
+  const root = rootDisk(st);
+  if (root && typeof root.free_gb === 'number') p.d = root.free_gb;
+  if (st.host && typeof st.host.commit_free_gb === 'number') p.cf = Math.round(st.host.commit_free_gb * 100) / 100;
+  if (st.jobs_summary) p.q = (st.jobs_summary.running || 0) + (st.jobs_summary.queued || 0);
+  return p;
+}
+
+// 旧签名 tickCells(pick)，原来读 hist 和当前时刻。30 格，每格 30 秒，取这一格里最差的状态；没有数据的格是空串
+export function tickCells(hist, pick, now) {
+  const cells = new Array(TICKS).fill('');
+  for (const p of hist) {
+    const i = TICKS - 1 - Math.floor(Math.max(0, now - p.t) / TICK_MS);
+    if (i < 0 || i >= TICKS) continue;
+    const c = pick(p);
+    if (c && (!cells[i] || SEV[c] > SEV[cells[i]])) cells[i] = c;
+  }
+  return cells;
+}
+
+// 旧的 sparkSvg(points, opts) 里算曲线和参考线的那一段（原来读当前时刻、直接拼 SVG 字符串）。画由 SparkLine.vue 做：
+// refs 是几条参考线（cls 颜色类，d 路径），line 是曲线的路径，不足两个点时是空串
+export function sparkGeom(points, opts, now) {
+  opts = opts || {};
+  const W = 100, H = 24;
+  const end = Math.floor(now / HIST_STEP) * HIST_STEP + HIST_STEP, start = end - HIST_WIN;
+  const pts = points.filter(p => typeof p.v === 'number' && p.t >= start);
+  const refs = (opts.refs || []).filter(r => typeof r.v === 'number' && r.v > 0);
+  let max = Math.max(opts.floor || 0, ...pts.map(p => p.v), ...refs.map(r => r.v));
+  if (!(max > 0)) max = 1;
+  max *= 1.12;
+  const x = t => ((t - start) / HIST_WIN) * W;
+  const y = v => H - 1 - (Math.max(0, v) / max) * (H - 2);
+  let d = '', prevT = 0;
+  for (const p of pts) {
+    const gap = prevT && p.t - prevT > HIST_STEP * 3.5;
+    d += (d && !gap ? 'L' : 'M') + x(p.t).toFixed(1) + ' ' + y(p.v).toFixed(1);
+    prevT = p.t;
+  }
+  return { w: W, h: H, refs: refs.map(r => ({ cls: r.cls, d: `M0 ${y(r.v).toFixed(1)}H${W}` })), line: pts.length >= 2 ? d : '' };
+}
+
+// 旧签名 noteStateSince(st)，原来读写 stateSince，读 clockOffset 和当前时刻。每个服务从什么时候起是现在这个状态，记在 since 里（就地改）
+export function noteStateSince(since, st, now, clockOffset) {
+  for (const s of st.services || []) {
+    const prev = since[s.name];
+    if (prev && prev.state === s.state) continue;
+    let at = now;
+    if (!prev && s.state === 'waiting') {
+      const t = parseTs(s.started_at) + clockOffset;
+      if (!isNaN(t) && t <= now) at = t;
+    }
+    since[s.name] = { state: s.state, at };
+  }
+}
+
+// 旧签名 waitingMs(s)，原来读 stateSince 和当前时刻
+export function waitingMs(since, s, now) {
+  const x = since[s.name];
+  return x && x.state === 'waiting' ? now - x.at : 0;
+}
+
+// 旧签名 diskTrend()，原来读 hist
+export function diskTrend(hist) {
+  const pts = hist.filter(p => typeof p.d === 'number');
+  if (pts.length < 2) return null;
+  const a = pts[0], b = pts[pts.length - 1];
+  const spanMin = (b.t - a.t) / 60000;
+  if (spanMin < 1) return null;
+  let mono = true;
+  for (let i = 1; i < pts.length; i++) if (pts[i].d > pts[i - 1].d + 0.005) { mono = false; break; }
+  const delta = b.d - a.d;
+  return { spanMin, delta, rate: mono && delta < -1 ? -delta / spanMin : 0 };
+}
+
+// ── M2：外链与服务守护（旧分片 c2-status.js）──
+
+// 旧签名 hostPortUrl(port)，原来读 activeBase、location。当前服务器上某个端口的地址
+export function hostPortUrl(port, activeBase, origin) {
+  try {
+    const u = new URL(activeBase || origin);
+    return safeUrl(`${u.protocol}//${u.hostname}:${port}/`, origin);
+  } catch (_) {
+    return '';
+  }
+}
+
+// 旧签名 serviceWebUrl(s, st)，原来经 safeUrl、hostPortUrl 读 activeBase、location
+export function serviceWebUrl(s, st, activeBase, origin) {
+  if (!s) return '';
+  const urls = (st && st.urls) || {};
+  if (s.name === 'rs_server') return safeUrl(urls.rs_server, origin) || (s.port ? hostPortUrl(s.port, activeBase, origin) : '');
+  if (s.name === 'frontend') return safeUrl(urls.frontend, origin) || hostPortUrl(s.port || 3100, activeBase, origin);
+  if (s.name === 'backend') return safeUrl(urls.backend, origin) || (s.port ? hostPortUrl(s.port, activeBase, origin) : '');
+  return '';
+}
+
+// 旧签名 plantUiLinks(st)，原来经 safeUrl 读 location.origin。
+// plant-ui 网页版：启用了 rs-server 的站点用它根路径上那份（和它的接口同源，提资能用），它没起好时置灰并说原因；
+// 这时后端根路径另列为「后端界面」（后端自带的 plant-ui 和配置向导）。没启用 rs-server 的站点还是后端自带的那份。
+export function plantUiLinks(st, origin) {
+  const urls = (st && st.urls) || {};
+  const rs = ((st && st.services) || []).find(s => s.name === 'rs_server');
+  if (!rs || rs.enabled === false || rs.state === 'disabled' || !safeUrl(urls.rs_server, origin)) return { plantUi: urls.backend || '', why: '', backend: '' };
+  const backend = urls.backend || '';
+  if (rs.state === 'ok') return { plantUi: urls.rs_server, why: '', backend };
+  return { plantUi: '', why: `${rsServerDownReason(rs)}，起好后才能打开 plant-ui 网页版。后端自带的 plant-ui 在「后端界面」里。`, backend };
+}
+
+// 旧签名 hasWatchdogCap()，原来读 agentInfo。代理不报 watchdog.v1 就一样都不出：老代理不自动重启，不能让人以为它会
+export function hasWatchdogCap(agentInfo) {
+  return !!(agentInfo && Array.isArray(agentInfo.caps) && agentInfo.caps.includes('watchdog.v1'));
+}
+
+// ── M2：单击「启动 rs-server」以后替人打开 plant-ui（旧分片 c2-status.js）──
+
+// 旧签名 plantUiAfterStart(j, st)，原来经 safeUrl 读 location.origin。
+// 启动任务结束时等待页该去哪：做成了导到 rs-server 根路径（plant-ui），没做成写一句为什么
+export function plantUiAfterStart(j, st, origin) {
+  if (j.state !== 'done' || j.exit_code) {
+    const what = j.state === 'cancelled' ? '启动已取消' : j.state === 'rejected' ? '启动没执行' : 'rs-server 没起好';
+    return { href: '', why: `${what}，plant-ui 没有打开。回面板看提示和任务输出。` };
+  }
+  const href = safeUrl(st && st.urls && st.urls.rs_server, origin);
+  return href ? { href, why: '' } : { href: '', why: '面板没拿到 rs-server 的地址，plant-ui 没有打开。' };
+}
+
+// 旧签名 settlePlantUiOpen(j)，原来读写 plantUiPending、读 lastStatus。pending 是「启动任务 id → { tab: 点击时开好的等待页, blocker: 不自动开的原因 }」。
+// 启动任务结束：等待页导过去，或者写上为什么没开。没开等待页的（不在这台机器上）返回一句给提示用的说明
+export function settlePlantUiOpen(pending, j, lastStatus, origin) {
+  const p = pending.get(String(j.id));
+  if (!p) return '';
+  pending.delete(String(j.id));
+  const next = plantUiAfterStart(j, lastStatus, origin);
+  if (!p.tab) return next.href && p.blocker ? `没有自动打开 plant-ui：${p.blocker}，它的地址和库账号只对服务那台机器有效。` : '';
+  if (p.tab.closed) return '';
+  try {
+    if (next.href) {
+      p.tab.opener = null;
+      p.tab.location.replace(next.href);
+    } else {
+      p.tab.document.body.textContent = next.why;
+    }
+  } catch (_) {
+    return '';
+  }
+  return '';
+}
+
+// 旧签名 dropPlantUiOpens()，原来读写 plantUiPending。换服务器之后原来那台的任务结果不会再送到这里：等待页写上原因，不再等
+export function dropPlantUiOpens(pending) {
+  for (const p of pending.values()) {
+    if (!p.tab || p.tab.closed) continue;
+    try {
+      p.tab.document.body.textContent = '面板换到了别的服务器，这页不再等 rs-server 了。';
+    } catch (_) {
+      continue;
+    }
+  }
+  pending.clear();
+}
+
+// ── M2：日志（旧分片 c3-actions.js）──
+export const LOG_KEEP = 800;
+export const LOG_TAIL = 300;
+export const LOG_ALL_SOURCES = ['database', 'backend', 'rs_server', 'frontend', 'job', 'stack', 'agent'];
+export const LOG_SRC_NAME = { all: '全部', database: '数据库', backend: '后端', rs_server: 'rs-server', frontend: '前端', job: '任务', stack: 'stack', agent: '面板' };
+export const LOG_LV_WORD = { err: 'ERROR', warn: 'WARN', info: 'INFO' };
+
+// 旧的 hlText(text, q)：原来直接拼带 <mark> 的 HTML，现在只把文字按「命中搜索词 / 没命中」切成几段，画由 LogCard.vue 做。q 要先转成小写
+export function hlParts(text, q) {
+  text = String(text == null ? '' : text);
+  if (!q) return [{ t: text, hit: false }];
+  const low = text.toLowerCase();
+  if (low.length !== text.length) return [{ t: text, hit: false }];
+  const out = [];
+  let i = 0;
+  for (;;) {
+    const k = low.indexOf(q, i);
+    if (k < 0) break;
+    if (k > i) out.push({ t: text.slice(i, k), hit: false });
+    out.push({ t: text.slice(k, k + q.length), hit: true });
+    i = k + q.length;
+  }
+  if (i < text.length || !out.length) out.push({ t: text.slice(i), hit: false });
+  return out;
+}

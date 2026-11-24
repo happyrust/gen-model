@@ -60,6 +60,16 @@ export const useUiStore = defineStore('ui', () => {
     const enter = viewEnter.get(next);
     if (enter) enter();
   }
+  // 服务菜单里的「设置…」和问题清单里的「看后端设置」：切到设置页，下一帧定位到这个服务的那一组。
+  // 怎么定位由设置页登记（M3 接上）；还没登记时只切页
+  let gotoCfgGroup: ((svc: string) => void) | null = null;
+  function onGotoConfigGroup(fn: (svc: string) => void): void {
+    gotoCfgGroup = fn;
+  }
+  function openServiceConfig(svc: string): void {
+    if (curView.value !== 'config') switchView('config');
+    requestAnimationFrame(() => { if (gotoCfgGroup) gotoCfgGroup(svc); });
+  }
 
   // =========================================================================
   // 深浅色（缺省浅色，选过的记在浏览器里）。html 上的 dark 类由 index.html 头部那段脚本在首次绘制前加好（契约 C8）
@@ -439,7 +449,7 @@ export const useUiStore = defineStore('ui', () => {
   }
 
   return {
-    curView, switchView, onEnterView,
+    curView, switchView, onEnterView, openServiceConfig, onGotoConfigGroup,
     dark, toggleTheme,
     sidebarCollapsed, toggleSidebar,
     now, tick,
