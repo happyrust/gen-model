@@ -107,6 +107,30 @@ impl ContentSource for World {
             .cloned()
             .ok_or_else(|| format!("{} 读不出", key_text(key)))
     }
+
+    fn referrers(&self, key: Key) -> Result<Vec<Key>, String> {
+        let mut out: Vec<Key> = self
+            .attrs
+            .iter()
+            .filter(|(_, attrs)| {
+                attrs
+                    .iter()
+                    .any(|(_, value)| matches!(value, AttrValue::Refs(targets) if targets.contains(&key)))
+            })
+            .map(|(referrer, _)| *referrer)
+            .collect();
+        out.sort_unstable();
+        Ok(out)
+    }
+}
+
+/// 别的库现在的名称表。
+struct Foreign(BTreeMap<Key, String>);
+
+impl ForeignNames for Foreign {
+    fn current_name(&self, key: Key) -> Option<String> {
+        self.0.get(&key).cloned()
+    }
 }
 
 fn unit_types() -> Vec<String> {
@@ -131,6 +155,16 @@ fn suite() -> World {
 }
 
 fn run_with(a: &World, b: &World, candidates: Option<&[Key]>, scope: &[Key]) -> DiffOutcome {
+    run_full(a, b, candidates, scope, &NoForeignNames)
+}
+
+fn run_full(
+    a: &World,
+    b: &World,
+    candidates: Option<&[Key]>,
+    scope: &[Key],
+    foreign: &dyn ForeignNames,
+) -> DiffOutcome {
     let (ia, ib) = (a.index(100), b.index(101));
     let types = unit_types();
     let rules = NameRules::default();
@@ -144,6 +178,7 @@ fn run_with(a: &World, b: &World, candidates: Option<&[Key]>, scope: &[Key]) -> 
         unit_types: &types,
         rules: &rules,
         metadata: &metadata,
+        foreign,
     })
 }
 
@@ -543,9 +578,9 @@ fn whole_unit_recreated_identically_is_unchanged_and_renumbered() {
     assert_modes_agree(&a, &b);
 }
 
-/// 引用本片按参考号比：目标删后同名重建，引用方判修改（偏保守）。
+/// #134：被引用的对象删后同名重建（参考号变、名称不变），引用方未修改。
 #[test]
-fn references_compare_by_refno_in_this_slice() {
+fn reference_to_a_recreated_same_name_target_is_unchanged() {
     let mut a = suite();
     a.set_ref(33, "CREF", 11);
     let mut b = a.clone();
@@ -553,10 +588,148 @@ fn references_compare_by_refno_in_this_slice() {
         .add(12, "BOX", Some(10), Some("/AIOS-SUITE-BOX-A1"), &[("XLEN", "100"), ("YLEN", "200")])
         .set_ref(33, "CREF", 12);
     let outcome = run(&a, &b);
+    assert!(changed(&outcome).is_empty(), "{:#?}", changed(&outcome));
+    assert!(row(&outcome, "/AIOS-SUITE-BOX-A1").renumbered);
+    assert_modes_agree(&a, &b);
+}
+
+/// #134：引用换到另一个名称的对象——引用方修改，摘要给出属性名和新旧目标的名称。
+#[test]
+fn reference_switched_to_another_name_is_modified_with_both_names() {
+    let mut a = suite();
+    a.set_ref(33, "CREF", 11);
+    let mut b = a.clone();
+    b.set_ref(33, "CREF", 20);
+    let outcome = run(&a, &b);
     let valve = row(&outcome, "/AIOS-SUITE-V1");
     assert_eq!(valve.category, Category::Modified);
-    assert_eq!(valve.changes[0].kind, ChangeKind::Ref);
+    let change = &valve.changes[0];
+    assert_eq!(change.kind, ChangeKind::Ref);
+    assert_eq!(change.attr.as_deref(), Some("CREF"));
+    assert_eq!(change.from.as_deref(), Some("/AIOS-SUITE-BOX-A1"));
+    assert_eq!(change.to.as_deref(), Some("/AIOS-SUITE-EQ-B"));
+    assert_eq!(change.text, "CREF 的引用从 /AIOS-SUITE-BOX-A1 换成 /AIOS-SUITE-EQ-B");
     assert_modes_agree(&a, &b);
+}
+
+/// #134：目标没有真实名字、随所在单元一起重建而且位置没变——引用方未修改。描述是「最近的有名祖先 + 逐级类型[同类序号]」。
+#[test]
+fn reference_to_an_unnamed_member_rebuilt_with_its_unit_is_unchanged() {
+    let mut a = suite();
+    a.set_ref(10, "LINK", 34);
+    let mut b = a.clone();
+    b.remove(31)
+        .add(81, "BRAN", Some(30), Some("/AIOS-SUITE-BRAN-S"), &[("HBOR", "100")])
+        .add(82, "ELBO", Some(81), None, &[("ANGL", "90")])
+        .add(83, "VALV", Some(81), Some("/AIOS-SUITE-V1"), &[("SPRE", "/YBS2")])
+        .add(84, "TEE", Some(81), None, &[("ANGL", "0")])
+        .set_ref(10, "LINK", 84);
+    let outcome = run(&a, &b);
+    assert!(changed(&outcome).is_empty(), "{:#?}", changed(&outcome));
+    assert_modes_agree(&a, &b);
+
+    let mut moved = a.clone();
+    moved.reorder(31, &[34, 32, 33]).add(35, "TEE", Some(31), None, &[("ANGL", "0")]);
+    moved.reorder(31, &[35, 32, 33, 34]);
+    let outcome = run(&a, &moved);
+    let equi = row(&outcome, "/AIOS-SUITE-EQ-A");
+    assert_eq!(equi.category, Category::Modified, "同类序号变了：TEE[1] → TEE[2]");
+    assert_eq!(equi.changes[0].from.as_deref(), Some("/AIOS-SUITE-BRAN-S/TEE[1]"));
+    assert_eq!(equi.changes[0].to.as_deref(), Some("/AIOS-SUITE-BRAN-S/TEE[2]"));
+    assert_modes_agree(&a, &moved);
+}
+
+/// #134：同一个库里被引用的对象改名（参考号没变）——引用方修改；引用方自己的记录没动，靠反向引用找到它。
+#[test]
+fn renaming_a_referenced_element_in_the_same_db_modifies_the_referrer() {
+    let mut a = suite();
+    a.set_ref(33, "CREF", 11);
+    let mut b = a.clone();
+    b.rename(11, Some("/AIOS-SUITE-BOX-A1-NEW"));
+    let candidates = naive_candidates(&a, &b);
+    assert_eq!(candidates, vec![k(11)], "引用方的记录没动");
+    let outcome = run_with(&a, &b, Some(&candidates), &[]);
+    let valve = row(&outcome, "/AIOS-SUITE-V1");
+    assert_eq!(valve.category, Category::Modified);
+    assert_eq!(valve.changes[0].to.as_deref(), Some("/AIOS-SUITE-BOX-A1-NEW"));
+    assert_modes_agree(&a, &b);
+}
+
+/// #134：上级 ZONE 移动——它下面有真实名字的单元都判修改，摘要指出是哪一级上级动了；单元里其它有名构件不因此变成修改。
+#[test]
+fn moving_the_zone_modifies_every_named_unit_below_it() {
+    let a = suite();
+    let mut b = suite();
+    b.set(2, "POS", "0 0 3000");
+    let outcome = run(&a, &b);
+    let mut names: Vec<String> = changed(&outcome).into_iter().map(|(name, _)| name).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["/AIOS-SUITE-BRAN-S", "/AIOS-SUITE-EQ-A", "/AIOS-SUITE-EQ-B", "/AIOS-SUITE-ZONE"]
+    );
+    let equi = row(&outcome, "/AIOS-SUITE-EQ-A");
+    assert_eq!(equi.changes.len(), 1);
+    assert_eq!(equi.changes[0].kind, ChangeKind::ParentMoved);
+    assert_eq!(equi.changes[0].text, "上级第 1 级 ZONE /AIOS-SUITE-ZONE 的 POS 从 0 0 0 改成 0 0 3000");
+    let bran = row(&outcome, "/AIOS-SUITE-BRAN-S");
+    assert_eq!(bran.changes[0].text, "上级第 2 级 ZONE /AIOS-SUITE-ZONE 的 POS 从 0 0 0 改成 0 0 3000");
+    assert_eq!(row(&outcome, "/AIOS-SUITE-BOX-A1").category, Category::Unchanged);
+    assert_eq!(row(&outcome, "/AIOS-SUITE-V1").category, Category::Unchanged);
+    assert_eq!(row(&outcome, "/AIOS-SUITE-PIPE").category, Category::Unchanged);
+    assert!(outcome.units.iter().all(|unit| unit.category == Category::Modified));
+    assert_modes_agree(&a, &b);
+}
+
+/// #134：别的库里的目标两侧都用它现在的名称；空引用、目标不存在各用固定记号；一直到库顶都没有有名祖先的退回参考号（P8）。
+#[test]
+fn foreign_null_missing_and_orphan_targets() {
+    let foreign = Foreign(BTreeMap::from([
+        ((7351, 5), "/YBS2-SPCO".to_string()),
+        ((7351, 9), "/YBS2-SPCO".to_string()),
+        ((7351, 7), "/YBS3-SPCO".to_string()),
+    ]));
+    let mut a = suite();
+    a.attrs.get_mut(&k(33)).unwrap().push(("SPRE".into(), AttrValue::Refs(vec![(7351, 5)])));
+    let mut rebuilt = a.clone();
+    rebuilt.attrs.get_mut(&k(33)).unwrap().retain(|(name, _)| name != "SPRE");
+    rebuilt.attrs.get_mut(&k(33)).unwrap().push(("SPRE".into(), AttrValue::Refs(vec![(7351, 9)])));
+    let outcome = run_full(&a, &rebuilt, None, &[], &foreign);
+    assert!(changed(&outcome).is_empty(), "外库目标换了参考号、名称没变：两侧相同");
+    let unknown = run_full(&a, &rebuilt, None, &[], &NoForeignNames);
+    assert_eq!(row(&unknown, "/AIOS-SUITE-V1").category, Category::Modified, "查不到外库名称时退回参考号，偏保守");
+
+    let mut switched = a.clone();
+    switched.attrs.get_mut(&k(33)).unwrap().retain(|(name, _)| name != "SPRE");
+    switched.attrs.get_mut(&k(33)).unwrap().push(("SPRE".into(), AttrValue::Refs(vec![(7351, 7)])));
+    let outcome = run_full(&a, &switched, None, &[], &foreign);
+    let valve = row(&outcome, "/AIOS-SUITE-V1");
+    assert_eq!(valve.changes[0].text, "SPRE 的引用从 /YBS2-SPCO 换成 /YBS3-SPCO", "规格换了名称：实质变化");
+
+    let mut nulled = a.clone();
+    nulled.set_ref(33, "CREF", 0);
+    nulled.attrs.get_mut(&k(33)).unwrap().retain(|(name, _)| name != "CREF");
+    nulled.attrs.get_mut(&k(33)).unwrap().push(("CREF".into(), AttrValue::Refs(vec![(0, 0)])));
+    let mut dangling = a.clone();
+    dangling.set_ref(33, "CREF", 999);
+    let outcome = run(&nulled, &dangling);
+    let change = &row(&outcome, "/AIOS-SUITE-V1").changes[0];
+    assert_eq!(
+        (change.from.as_deref(), change.to.as_deref()),
+        (Some("<空引用>"), Some("<目标不存在>"))
+    );
+
+    let mut orphan_a = suite();
+    orphan_a.add(90, "STRU", None, None, &[]).add(91, "FRMW", Some(90), None, &[]).set_ref(10, "LINK", 91);
+    let mut orphan_b = orphan_a.clone();
+    orphan_b.add(92, "FRMW", Some(90), None, &[]).set_ref(10, "LINK", 92);
+    let outcome = run(&orphan_a, &orphan_b);
+    let change = &row(&outcome, "/AIOS-SUITE-EQ-A").changes[0];
+    assert_eq!(
+        (change.from.as_deref(), change.to.as_deref()),
+        (Some("8000/91"), Some("8000/92")),
+        "没有有名祖先：退回参考号"
+    );
 }
 
 /// 读不出来的一律判修改。

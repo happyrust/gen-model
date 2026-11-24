@@ -235,7 +235,7 @@ pub fn slice_table(
 
 /// 进程内复用的 `(template_dir, Arc<AttlibData>)`：避免每次 `node_versions` / `element_versions`
 /// 请求在 `SessionSets::open` 里重复 `DirectSchema::open_from_env()` + 重新解析 `attlib.dat`（#325）。
-fn shared_session_schema() -> Result<(PathBuf, Arc<e3d_attlib::AttlibData>), UnitVersionsError> {
+pub(crate) fn shared_session_schema() -> Result<(PathBuf, Arc<e3d_attlib::AttlibData>), UnitVersionsError> {
     static SHARED: OnceLock<Result<(PathBuf, Arc<e3d_attlib::AttlibData>), String>> =
         OnceLock::new();
     match SHARED.get_or_init(|| {

@@ -490,7 +490,7 @@ impl OpenDb {
 const REFERENCE_TABLE_SAMPLE: usize = 8;
 
 /// 一个库通过判据的反向表 `(名, hash)`，升序。
-fn reference_tables_of(engine: &mut ReadOnlyEngine) -> Vec<(String, u32)> {
+pub(crate) fn reference_tables_of(engine: &mut ReadOnlyEngine) -> Vec<(String, u32)> {
     let own_dbno = engine.descriptor().db_mark;
     let roots: Vec<_> = engine.tables().to_vec();
     let mut out = Vec::new();
