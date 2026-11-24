@@ -5982,6 +5982,8 @@ pub(super) fn name_diff_request(
 /// GET /api/v1/name-diff — 名称口径（ADR-098）：同一个库里按 `NAME` 配对构件、不看参考号，给每个有名构件
 /// 一行（新增 / 删除 / 修改 / 未修改，另标换号）、每个有真实名字的单元一条汇总。
 ///
+/// 给了 `a`、`b` 是显式两会话入口；都不给是缺省入口（#137）：目标取这个库的应用水位（还没入库回 409
+/// `DB_NOT_INGESTED`），基准逐个单元读提资版本记录与交付删除记录。
 /// 只读、不落库：两侧各钉一个会话读库文件，名称表进进程内缓存。别的库里的同名元素只提示（读 `pe`），
 /// 查不了记一条告警。重 I/O，放 `spawn_blocking`。
 pub async fn name_diff(
@@ -5990,17 +5992,47 @@ pub async fn name_diff(
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
 ) -> Result<Json<crate::fast_model::name_diff_source::NameDiffReport>, ApiError> {
     resolve_identity(&state, &req.identity)?;
-    let request = name_diff_request(&req, raw_query.as_deref())?;
-    let Some((a, b)) = request.sessions else {
-        return Err(ApiError::bad_request(
-            "缺省入口（以上一次提资为基准）尚未提供：请同时给 a、b",
-        ));
-    };
     let NameDiffRequest {
-        dbnum, scope, query, ..
-    } = request;
-    let mut report = tokio::task::spawn_blocking(move || {
-        crate::fast_model::name_diff_source::name_diff_sessions(dbnum, a, b, &scope, &query)
+        dbnum,
+        sessions,
+        scope,
+        query,
+    } = name_diff_request(&req, raw_query.as_deref())?;
+    let published = match sessions {
+        Some(_) => None,
+        None => {
+            let applied = crate::data_interface::dbnum_state::DbnumState::applied_sesno_on(
+                &aios_core::SUL_DB,
+                dbnum,
+            )
+            .await
+            .map_err(ApiError::from_domain)?;
+            let target = u32::try_from(applied).ok().filter(|sesno| *sesno > 0).ok_or_else(|| {
+                ApiError::coded(
+                    StatusCode::CONFLICT,
+                    "DB_NOT_INGESTED",
+                    format!("dbnum {dbnum} 还没有入库（应用水位为 0）：缺省入口没有目标会话"),
+                )
+            })?;
+            let ledger = crate::data_interface::name_keyed_ledger::read_published_ledger(
+                &aios_core::SUL_DB,
+                dbnum,
+            )
+            .await
+            .map_err(ApiError::from_domain)?;
+            Some((target, ledger))
+        }
+    };
+    let mut report = tokio::task::spawn_blocking(move || match (sessions, published) {
+        (Some((a, b)), _) => {
+            crate::fast_model::name_diff_source::name_diff_sessions(dbnum, a, b, &scope, &query)
+        }
+        (None, Some((target, ledger))) => {
+            crate::fast_model::name_diff_published::name_diff_published(
+                dbnum, target, &scope, &query, &ledger,
+            )
+        }
+        (None, None) => unreachable!("缺省入口一定先读了应用水位与台账"),
     })
     .await
     .map_err(|error| {

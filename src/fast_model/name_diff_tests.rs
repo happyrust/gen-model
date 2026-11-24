@@ -3,20 +3,20 @@ use std::collections::HashMap;
 
 const DB: u32 = 8000;
 
-fn k(n: u32) -> Key {
+pub(crate) fn k(n: u32) -> Key {
     (DB, n)
 }
 
 /// 构造的一侧：元素头、成员表（原序）、属性。
 #[derive(Debug, Clone, Default)]
-struct World {
-    headers: BTreeMap<Key, Header>,
-    members: HashMap<Key, Vec<Key>>,
-    attrs: HashMap<Key, Vec<(String, AttrValue)>>,
+pub(crate) struct World {
+    pub(crate) headers: BTreeMap<Key, Header>,
+    pub(crate) members: HashMap<Key, Vec<Key>>,
+    pub(crate) attrs: HashMap<Key, Vec<(String, AttrValue)>>,
 }
 
 impl World {
-    fn add(&mut self, n: u32, noun: &str, owner: Option<u32>, name: Option<&str>, attrs: &[(&str, &str)]) -> &mut Self {
+    pub(crate) fn add(&mut self, n: u32, noun: &str, owner: Option<u32>, name: Option<&str>, attrs: &[(&str, &str)]) -> &mut Self {
         self.headers.insert(
             k(n),
             Header {
@@ -38,26 +38,26 @@ impl World {
         self
     }
 
-    fn set(&mut self, n: u32, attr: &str, value: &str) -> &mut Self {
+    pub(crate) fn set(&mut self, n: u32, attr: &str, value: &str) -> &mut Self {
         let list = self.attrs.entry(k(n)).or_default();
         list.retain(|(name, _)| name != attr);
         list.push((attr.to_string(), AttrValue::Text(value.to_string())));
         self
     }
 
-    fn set_ref(&mut self, n: u32, attr: &str, target: u32) -> &mut Self {
+    pub(crate) fn set_ref(&mut self, n: u32, attr: &str, target: u32) -> &mut Self {
         let list = self.attrs.entry(k(n)).or_default();
         list.retain(|(name, _)| name != attr);
         list.push((attr.to_string(), AttrValue::Refs(vec![k(target)])));
         self
     }
 
-    fn rename(&mut self, n: u32, name: Option<&str>) -> &mut Self {
+    pub(crate) fn rename(&mut self, n: u32, name: Option<&str>) -> &mut Self {
         self.headers.get_mut(&k(n)).expect("element").name = name.map(str::to_string);
         self
     }
 
-    fn remove(&mut self, n: u32) -> &mut Self {
+    pub(crate) fn remove(&mut self, n: u32) -> &mut Self {
         let doomed: Vec<Key> = {
             let mut stack = vec![k(n)];
             let mut out = Vec::new();
@@ -78,7 +78,7 @@ impl World {
         self
     }
 
-    fn move_to(&mut self, n: u32, owner: u32) -> &mut Self {
+    pub(crate) fn move_to(&mut self, n: u32, owner: u32) -> &mut Self {
         let old = self.headers[&k(n)].owner.expect("owner");
         self.members.get_mut(&old).expect("old owner").retain(|key| *key != k(n));
         self.members.entry(k(owner)).or_default().push(k(n));
@@ -86,12 +86,12 @@ impl World {
         self
     }
 
-    fn reorder(&mut self, owner: u32, order: &[u32]) -> &mut Self {
+    pub(crate) fn reorder(&mut self, owner: u32, order: &[u32]) -> &mut Self {
         self.members.insert(k(owner), order.iter().map(|n| k(*n)).collect());
         self
     }
 
-    fn index(&self, sesno: u32) -> SideIndex {
+    pub(crate) fn index(&self, sesno: u32) -> SideIndex {
         SideIndex::new(sesno, self.headers.iter().map(|(key, header)| (*key, header.clone())))
     }
 }
@@ -133,12 +133,12 @@ impl ForeignNames for Foreign {
     }
 }
 
-fn unit_types() -> Vec<String> {
+pub(crate) fn unit_types() -> Vec<String> {
     ["BRAN", "HANG", "SUPPO", "EQUI"].iter().map(|s| s.to_string()).collect()
 }
 
 /// 套件 8000 库的缩影：SITE / ZONE 下两台设备、一条管线。
-fn suite() -> World {
+pub(crate) fn suite() -> World {
     let mut w = World::default();
     w.add(1, "SITE", None, Some("/AIOS-SUITE-SITE"), &[])
         .add(2, "ZONE", Some(1), Some("/AIOS-SUITE-ZONE"), &[("POS", "0 0 0")])

@@ -1,14 +1,19 @@
 //! 名称口径（ADR-098）在数据库一侧要读的东西，全部只读：
 //!
-//! - 别的库里的同名元素（`pe` 表）：名称口径只在同一个库里配对，别的库里同名只提示。
+//! - 别的库里的同名元素（`pe` 表）：名称口径只在同一个库里配对，别的库里同名只提示；
+//! - 缺省入口（#137）的两张台账：提资版本记录（`datacenter_version`，rs-server 写）与交付删除记录（`datacenter_delete`）。
 //!
-//! 名称一律用绑定参数传，不拼进语句。
+//! 名称、库号一律用绑定参数传，不拼进语句。
+
+use std::collections::HashMap;
 
 use aios_core::pdms_types::RefnoEnum;
 use anyhow::Context;
 use serde::Deserialize;
 use surrealdb::{Surreal, engine::any::Any};
 
+use crate::fast_model::name_diff::Key;
+use crate::fast_model::name_diff_published::{DeleteRef, PublishedLedger, VersionRecord};
 use crate::fast_model::name_diff_source::SameNameElsewhere;
 
 /// 一次问几个名称。
@@ -61,6 +66,96 @@ pub async fn same_name_elsewhere(
         (x.name.as_str(), x.dbnum, x.refno.as_str()).cmp(&(y.name.as_str(), y.dbnum, y.refno.as_str()))
     });
     Ok(out)
+}
+
+#[derive(Debug, Deserialize)]
+struct VersionRow {
+    id: RefnoEnum,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    published_sesno: Option<serde_json::Value>,
+    #[serde(default)]
+    published_fingerprint: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteRow {
+    refno: RefnoEnum,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default, rename = "type")]
+    noun: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// 会话号的几种存法：整数、整数值的浮点（`math::max` 回的）、数字串。别的都当没有。
+fn sesno_of(value: &serde_json::Value) -> Option<u32> {
+    match value {
+        serde_json::Value::Number(number) => number
+            .as_u64()
+            .or_else(|| number.as_f64().filter(|f| f.fract() == 0.0 && *f >= 0.0).map(|f| f as u64))
+            .and_then(|sesno| u32::try_from(sesno).ok()),
+        serde_json::Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn key_of(refno: aios_core::pdms_types::RefU64) -> Key {
+    ((refno.0 >> 32) as u32, refno.0 as u32)
+}
+
+fn dbno_of(key: Key) -> u32 {
+    e3d_io::refno::RefNo::new(key.0, key.1).dbno()
+}
+
+/// 缺省入口的两张台账：这个库的版本记录（按参考号）与交付删除记录。版本记录表没有库号一列，整表读出后按参考号算出的库号筛。
+/// 表还不存在（从没提资过的新库）时两样都是空的。
+pub async fn read_published_ledger(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<PublishedLedger> {
+    let mut response = db
+        .query("SELECT id, status, published_sesno, published_fingerprint FROM datacenter_version;")
+        .query("SELECT refno, name, type, reason FROM datacenter_delete WHERE dbnum = $dbnum;")
+        .bind(("dbnum", i64::from(dbnum)))
+        .await
+        .context("读提资版本记录与交付删除记录传输失败")?
+        .check()
+        .context("读提资版本记录与交付删除记录语句失败")?;
+    let versions: Vec<VersionRow> = response.take(0).context("解 datacenter_version 行")?;
+    let deletes: Vec<DeleteRow> = response.take(1).context("解 datacenter_delete 行")?;
+    let mut ledger = PublishedLedger {
+        versions: HashMap::new(),
+        deletes: Vec::new(),
+    };
+    for row in versions {
+        let refno = key_of(row.id.refno());
+        if dbno_of(refno) != dbnum {
+            continue;
+        }
+        ledger.versions.insert(
+            refno,
+            VersionRecord {
+                refno,
+                status: row.status,
+                published_sesno: row.published_sesno.as_ref().and_then(sesno_of),
+                fingerprint_sesno: row
+                    .published_fingerprint
+                    .as_ref()
+                    .and_then(|fingerprint| fingerprint.get("max_sesno"))
+                    .and_then(sesno_of),
+            },
+        );
+    }
+    for row in deletes {
+        ledger.deletes.push(DeleteRef {
+            refno: key_of(row.refno.refno()),
+            name: row.name.unwrap_or_default(),
+            noun: row.noun.unwrap_or_default(),
+            reason: row.reason.unwrap_or_default(),
+        });
+    }
+    ledger.deletes.sort_by_key(|record| record.refno);
+    Ok(ledger)
 }
 
 #[cfg(test)]
@@ -117,5 +212,62 @@ mod tests {
             same_name_elsewhere(&db, 8000, &[]).await.expect("empty").is_empty(),
             "空名单不发查询"
         );
+    }
+
+    /// 缺省入口的台账（#137）：只取这个库的版本记录；「提资时的会话号」与指纹里的会话号各自解出；
+    /// 交付删除记录按库筛。表不存在时为空；读完两张表的行数不变（只读）。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn published_ledger_reads_this_db_only_and_never_writes() {
+        let db = mem("ledger").await;
+        let empty = read_published_ledger(&db, 8000).await.expect("fresh db");
+        assert!(empty.versions.is_empty() && empty.deletes.is_empty());
+
+        db.query(
+            "UPSERT datacenter_version:24384_1 CONTENT { status: 'Insert', published_sesno: 120, \
+               published_fingerprint: { max_sesno: 100, live_count: 3 } };\n\
+             UPSERT datacenter_version:24384_2 CONTENT { status: 'Modify', \
+               published_fingerprint: { max_sesno: 101.0, live_count: 1 } };\n\
+             UPSERT datacenter_version:24384_3 CONTENT { status: 'Insert' };\n\
+             UPSERT datacenter_version:24382_9 CONTENT { status: 'Insert', published_sesno: 5 };\n\
+             CREATE datacenter_delete:24384_7 CONTENT { refno: pe:24384_7, name: '/OLD', type: 'BRAN', \
+               dbnum: 8000, sesno: 99, reason: 'deleted' };\n\
+             CREATE datacenter_delete:24382_8 CONTENT { refno: pe:24382_8, name: '/ELSEWHERE', type: 'BRAN', \
+               dbnum: 7998, sesno: 3, reason: 'renamed' };",
+        )
+        .await
+        .expect("seed transport")
+        .check()
+        .expect("seed");
+        let ledger = read_published_ledger(&db, 8000).await.expect("ledger");
+        let mut versions: Vec<_> = ledger.versions.values().cloned().collect();
+        versions.sort_by_key(|record| record.refno);
+        assert_eq!(
+            versions
+                .iter()
+                .map(|record| (record.refno, record.published_sesno, record.fingerprint_sesno))
+                .collect::<Vec<_>>(),
+            vec![
+                ((24384, 1), Some(120), Some(100)),
+                ((24384, 2), None, Some(101)),
+                ((24384, 3), None, None),
+            ],
+            "24382_9 属于 7998 库，不要"
+        );
+        assert_eq!(
+            ledger.deletes,
+            vec![DeleteRef {
+                refno: (24384, 7),
+                name: "/OLD".to_string(),
+                noun: "BRAN".to_string(),
+                reason: "deleted".to_string(),
+            }]
+        );
+        let counts: Vec<serde_json::Value> = db
+            .query("SELECT count() AS n FROM datacenter_version GROUP ALL; SELECT count() AS n FROM datacenter_delete GROUP ALL;")
+            .await
+            .expect("count transport")
+            .take(0)
+            .expect("count");
+        assert_eq!(counts[0]["n"], 4, "只读");
     }
 }
