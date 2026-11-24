@@ -49,6 +49,8 @@ pub enum VersionVerdict {
     },
     /// 基准没有版本标记（旧基准）：照跑，但无法校验。
     Unmarked,
+    /// 基准有标记，但项目数据的版本未知（配置读不出、或写了认不出的值）：不比，既不说一致也不说不一致。
+    ProjectUnknown,
 }
 
 /// 一次版本校验的全部事实：基准侧读到了什么、项目侧是什么版本、找过哪些位置。
@@ -57,10 +59,17 @@ pub struct BaselineVersionCheck {
     /// 基准侧的版本标记；读不到就是 `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline: Option<BaselineProvenance>,
-    /// 当前项目数据用的 E3D 版本（`DbOption.e3d_version`，没配就是默认的 `e3d210`）。
-    pub project_version: String,
+    /// 当前项目数据用的 E3D 版本（`DbOption.e3d_version`，没配就是默认的 `e3d210`）；未知时为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_version: Option<String>,
+    /// 项目侧版本未知的原因。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_unknown: Option<String>,
     /// 找过的位置（给人看的那句话里点名）。
     pub looked_for: Vec<String>,
+    /// 标记文件在、但读不成的那几句（JSON 解析失败、版本认不出）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marker_problems: Vec<String>,
 }
 
 /// 版本不一致那一笔：进 `run.json`、`summary.json` 与库里的运行行（`RunRow::baseline_version`），
@@ -105,14 +114,42 @@ impl BaselineVersionMismatch {
 
 impl BaselineVersionCheck {
     pub fn verdict(&self) -> VersionVerdict {
-        match &self.baseline {
-            Some(provenance) if provenance.e3d_version == self.project_version => VersionVerdict::Match,
-            Some(provenance) => VersionVerdict::Mismatch {
+        match (&self.baseline, &self.project_version) {
+            (None, _) => VersionVerdict::Unmarked,
+            (Some(_), None) => VersionVerdict::ProjectUnknown,
+            (Some(provenance), Some(project)) if provenance.e3d_version == *project => {
+                VersionVerdict::Match
+            }
+            (Some(provenance), Some(project)) => VersionVerdict::Mismatch {
                 baseline: provenance.e3d_version.clone(),
-                project: self.project_version.clone(),
+                project: project.clone(),
             },
-            None => VersionVerdict::Unmarked,
         }
+    }
+
+    /// 这次校验要对人说的话，整批说一次：标记读不成的、版本不一致的警告、没有标记或项目版本未知的提示。
+    /// 一致且标记完好时为空。
+    pub fn notes(&self) -> Vec<String> {
+        let mut notes = self.marker_problems.clone();
+        if let Some(mismatch) = self.mismatch() {
+            notes.push(mismatch.warning());
+        }
+        notes.extend(self.unmarked_note());
+        notes.extend(self.project_unknown_note());
+        notes
+    }
+
+    /// 基准有标记、项目侧版本未知那一句。
+    pub fn project_unknown_note(&self) -> Option<String> {
+        (self.verdict() == VersionVerdict::ProjectUnknown).then(|| {
+            format!(
+                "提示：项目数据的 E3D 版本未知（{}），基准是 {} 的导出，这次核对无法校验两边是否一致。",
+                self.project_unknown.as_deref().unwrap_or("原因不明"),
+                self.baseline
+                    .as_ref()
+                    .map_or("", |provenance| provenance.e3d_version.as_str()),
+            )
+        })
     }
 
     /// 版本不一致时的那一笔；一致或没有标记时为 `None`（一致时运行记录与改动前逐字段相同）。
@@ -140,17 +177,17 @@ impl BaselineVersionCheck {
     /// 没有版本标记的旧基准那一句：照跑，但这一批的结论没有版本校验。
     pub fn unmarked_note(&self) -> Option<String> {
         (self.verdict() == VersionVerdict::Unmarked).then(|| {
+            let project = self.project_version.as_deref().unwrap_or("未知");
             format!(
                 "提示：基准没有 E3D 版本标记（找过：{}），这次核对无法校验基准与项目数据的版本是否一致。\
-                 项目数据是 {}；基准若是另一个版本的导出，差异里会混进版本错配的假差异。\
+                 项目数据是 {project}；基准若是另一个版本的导出，差异里会混进版本错配的假差异。\
                  在基准目录写一份 {MARKER_FILE}（{{\"e3d_version\": \"{}\"}}）即可开始校验。",
                 if self.looked_for.is_empty() {
                     "（未给基准目录）".to_string()
                 } else {
                     self.looked_for.join("、")
                 },
-                self.project_version,
-                self.project_version
+                self.project_version.as_deref().unwrap_or("<基准的版本>"),
             )
         })
     }
@@ -191,42 +228,24 @@ pub fn normalize_e3d_version(raw: &str) -> Option<String> {
     }
 }
 
-/// 当前项目数据用的 E3D 版本（归一后）。配置了 `e3d_version` 就用它，否则与 schema 加载的默认同一口径。
+/// 当前项目数据用的 E3D 版本（归一后）。配置了 `e3d_version` 就用它，没配就是 schema 加载的默认那一版。
 ///
-/// GitHub #169：配置读失败**不再**静默退回默认版本。`DbOption.toml` 读不出来时，
-/// 「项目数据是 3.1」这句话只是猜的——而这条猜出来的版本会拿去和基准比，猜错就
-/// 会把一份本来同版本的基准判成版本错配。读失败时退回默认，但把失败原因说清楚
-/// （走 `log::warn!` + `eprintln!` 双打，与文件里其它「退化要说出来」的地方同口径）。
-pub fn project_e3d_version() -> String {
-    let fallback = || {
-        normalize_e3d_version(crate::data_interface::direct_store::DEFAULT_E3D_VERSION)
-            .unwrap_or_else(|| "e3d210".to_string())
-    };
-    match crate::options::configured_e3d_version() {
-        Ok(Some(raw)) => match normalize_e3d_version(&raw) {
-            Some(version) => version,
-            None => {
-                let msg = format!(
-                    "警告：DbOption 里的 e3d_version = {raw:?} 认不出来，基准版本校验按默认 {} 比对——\
-                     这一次的版本结论可能不准（写 e3d210 / e3d31 之一）",
-                    fallback()
-                );
-                log::warn!("{msg}");
-                eprintln!("{msg}");
-                fallback()
-            }
-        },
-        Ok(None) => fallback(),
-        Err(error) => {
-            let msg = format!(
-                "警告：读 DbOption 的 e3d_version 失败（{error}），基准版本校验按默认 {} 比对——\
-                 这一次的版本结论可能不准",
-                fallback()
-            );
-            log::warn!("{msg}");
-            eprintln!("{msg}");
-            fallback()
-        }
+/// 配置读不出来、或写了认不出的值时给 `Err`（原因），**不**退回默认：那时「项目数据是 2.1」只是猜的，
+/// 猜错就会把一份同版本的基准判成版本错配，或反过来。调用方把它当「未知」，不拿去比（GitHub #169）。
+pub fn project_e3d_version() -> Result<String, String> {
+    project_version_from(crate::options::configured_e3d_version())
+}
+
+fn project_version_from(configured: Result<Option<String>, String>) -> Result<String, String> {
+    match configured {
+        Ok(Some(raw)) => normalize_e3d_version(&raw).ok_or_else(|| {
+            format!("DbOption 里的 e3d_version = {raw:?} 认不出来（写 e3d210 / e3d31 之一）")
+        }),
+        Ok(None) => Ok(
+            normalize_e3d_version(crate::data_interface::direct_store::DEFAULT_E3D_VERSION)
+                .unwrap_or_else(|| "e3d210".to_string()),
+        ),
+        Err(error) => Err(format!("读 DbOption 的 e3d_version 失败：{error}")),
     }
 }
 
@@ -252,22 +271,48 @@ fn version_from_provenance_text(text: &str) -> Option<String> {
 }
 
 /// 在 `dir` 里找版本标记：先看本模块写的 JSON，再看人写的 `PROVENANCE.txt`。
-///
-/// GitHub #169：JSON 在、但里面的版本写法认不出来时**继续看 `PROVENANCE.txt`**，不再
-/// 直接返回 `None`。以前 `?` 在那一句上，一份手写坏的 `baseline-provenance.json`
-/// （比如 `"e3d_version": "2"`）会把同目录里明明写对了的 `PROVENANCE.txt` 一起挡掉，
-/// 结论于是从「版本不一致」退化成「没有标记、无法校验」——两种都不是事实。
 pub fn read_marker(dir: &Path) -> Option<BaselineProvenance> {
+    read_marker_noting(dir).0
+}
+
+/// [`read_marker`]，外加标记文件在、但读不成的那几句话。
+///
+/// JSON 解析失败或版本认不出来时继续看 `PROVENANCE.txt`（一份手写坏的 JSON 不许把写对了的
+/// `PROVENANCE.txt` 一起挡掉），但要说出来：静默跳过的话，人只看到「读的是 PROVENANCE.txt」，
+/// 不知道 JSON 坏了（GitHub #169）。
+fn read_marker_noting(dir: &Path) -> (Option<BaselineProvenance>, Vec<String>) {
+    let mut problems = Vec::new();
     let json = dir.join(MARKER_FILE);
-    if let Ok(bytes) = std::fs::read(&json)
-        && let Ok(mut provenance) = serde_json::from_slice::<BaselineProvenance>(&bytes)
-        && let Some(version) = normalize_e3d_version(&provenance.e3d_version)
-    {
-        provenance.e3d_version = version;
-        return Some(provenance);
+    match std::fs::read(&json) {
+        Ok(bytes) => match serde_json::from_slice::<BaselineProvenance>(&bytes) {
+            Ok(mut provenance) => match normalize_e3d_version(&provenance.e3d_version) {
+                Some(version) => {
+                    provenance.e3d_version = version;
+                    return (Some(provenance), problems);
+                }
+                None => problems.push(format!(
+                    "提示：{} 里的 e3d_version = {:?} 认不出来，改看 {PROVENANCE_TXT}",
+                    json.display(),
+                    provenance.e3d_version
+                )),
+            },
+            Err(error) => problems.push(format!(
+                "提示：{} 解析失败（{error}），改看 {PROVENANCE_TXT}",
+                json.display()
+            )),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => problems.push(format!(
+            "提示：{} 读不出来（{error}），改看 {PROVENANCE_TXT}",
+            json.display()
+        )),
     }
-    let text = std::fs::read_to_string(dir.join(PROVENANCE_TXT)).ok()?;
-    let version = version_from_provenance_text(&text)?;
+    let Ok(text) = std::fs::read_to_string(dir.join(PROVENANCE_TXT)) else {
+        return (None, problems);
+    };
+    let Some(version) = version_from_provenance_text(&text) else {
+        return (None, problems);
+    };
     let line_with = |needle: &str| {
         text.lines()
             .map(str::trim)
@@ -280,14 +325,17 @@ pub fn read_marker(dir: &Path) -> Option<BaselineProvenance> {
             })
             .filter(|value| !value.is_empty())
     };
-    Some(BaselineProvenance {
-        e3d_version: version,
-        project: line_with("项目数据"),
-        mdb: None,
-        exported_at: line_with("生成时间"),
-        batch: line_with("导出批次"),
-        read_from: Some(PROVENANCE_TXT.to_string()),
-    })
+    (
+        Some(BaselineProvenance {
+            e3d_version: version,
+            project: line_with("项目数据"),
+            mdb: None,
+            exported_at: line_with("生成时间"),
+            batch: line_with("导出批次"),
+            read_from: Some(PROVENANCE_TXT.to_string()),
+        }),
+        problems,
+    )
 }
 
 /// 写版本标记（导出基准之后调；同一个目录重写覆盖）。返回写到的路径。
@@ -300,29 +348,23 @@ pub fn write_marker(dir: &Path, provenance: &BaselineProvenance) -> std::io::Res
 }
 
 /// 校验基准版本：`baseline_dir` 给了就看它，否则看产物目录根（`--stage compare` 复用旧产物时，
-/// 上一轮导出留下的标记就在那里）。
+/// 上一轮导出留下的标记就在那里）。`project_version` 是 [`project_e3d_version`] 的结果，`Err` 即「未知」。
 pub fn check(
     out_root: &Path,
     baseline_dir: Option<&Path>,
-    project_version: &str,
+    project_version: &Result<String, String>,
 ) -> BaselineVersionCheck {
-    let dirs: Vec<PathBuf> = match baseline_dir {
-        Some(dir) => vec![dir.to_path_buf()],
-        None => vec![out_root.to_path_buf()],
-    };
-    let mut looked_for = Vec::new();
-    let mut baseline = None;
-    for dir in &dirs {
-        looked_for.push(dir.join(MARKER_FILE).display().to_string());
-        looked_for.push(dir.join(PROVENANCE_TXT).display().to_string());
-        if baseline.is_none() {
-            baseline = read_marker(dir);
-        }
-    }
+    let dir = baseline_dir.unwrap_or(out_root);
+    let (baseline, marker_problems) = read_marker_noting(dir);
     BaselineVersionCheck {
         baseline,
-        project_version: project_version.to_string(),
-        looked_for,
+        project_version: project_version.as_ref().ok().cloned(),
+        project_unknown: project_version.as_ref().err().cloned(),
+        looked_for: vec![
+            dir.join(MARKER_FILE).display().to_string(),
+            dir.join(PROVENANCE_TXT).display().to_string(),
+        ],
+        marker_problems,
     }
 }
 
@@ -371,7 +413,7 @@ mod tests {
         assert!(read.project.unwrap().starts_with("AMS 项目 E3D 2.1 数据"));
 
         // 3.1 的项目数据配 2.1 的基准：结论是不一致，那一笔带两边的版本与标记来源。
-        let mismatched = check(&dir, Some(&dir), "e3d31");
+        let mismatched = check(&dir, Some(&dir), &Ok("e3d31".to_string()));
         assert_eq!(
             mismatched.verdict(),
             VersionVerdict::Mismatch {
@@ -395,14 +437,14 @@ mod tests {
         assert_eq!(mismatched.unmarked_note(), None);
 
         // 同一个版本：没有那一笔，也没有「无法校验」的提示。
-        let matched = check(&dir, Some(&dir), "e3d210");
+        let matched = check(&dir, Some(&dir), &Ok("e3d210".to_string()));
         assert_eq!(matched.verdict(), VersionVerdict::Match);
         assert_eq!(matched.mismatch(), None);
         assert_eq!(matched.unmarked_note(), None);
 
         // 没有标记的旧基准：照跑，提示无法校验（点名找过的位置）。
         let empty = temp_dir("unmarked");
-        let unmarked = check(&empty, Some(&empty), "e3d210");
+        let unmarked = check(&empty, Some(&empty), &Ok("e3d210".to_string()));
         assert_eq!(unmarked.verdict(), VersionVerdict::Unmarked);
         assert_eq!(unmarked.mismatch(), None);
         let note = unmarked.unmarked_note().expect("没有标记要提示");
@@ -424,7 +466,7 @@ mod tests {
         let back = read_marker(&dir).expect("JSON 标记");
         assert_eq!(back.e3d_version, "e3d31");
         assert_eq!(back.read_from, None);
-        let now = check(&dir, Some(&dir), "e3d210");
+        let now = check(&dir, Some(&dir), &Ok("e3d210".to_string()));
         assert_eq!(now.mismatch().expect("反过来也不一致").marker, MARKER_FILE);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -484,7 +526,7 @@ mod tests {
         );
 
         // 结论是「不一致」，不是「没有标记」——这两句话对使用者的含义完全不同。
-        let verdict = check(&dir, Some(&dir), "e3d31");
+        let verdict = check(&dir, Some(&dir), &Ok("e3d31".to_string()));
         assert_eq!(
             verdict.verdict(),
             VersionVerdict::Mismatch {
@@ -498,43 +540,85 @@ mod tests {
         std::fs::write(dir.join(PROVENANCE_TXT), "E3D 版本: 2\n").unwrap();
         assert_eq!(read_marker(&dir), None);
         assert_eq!(
-            check(&dir, Some(&dir), "e3d31").verdict(),
+            check(&dir, Some(&dir), &Ok("e3d31".to_string())).verdict(),
             VersionVerdict::Unmarked
         );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// GitHub #169：`project_e3d_version` 读的是配置。配置项写了个认不出的值时不许
-    /// 静默退回默认（那会让一份本来同版本的基准被判成版本错配），要说出来。
-    /// 这条钉源码——真正触发要改 `DB_OPTION_FILE` 指向的配置，那是进程级副作用。
+    /// GitHub #169：配置读不出、或写了认不出的值时，项目侧版本是「未知」，不退回默认版本——
+    /// 退回默认等于猜，猜错就把一份同版本的基准判成版本错配（或反过来）。没配才用默认：
+    /// schema 加载走的也是那一版，那是事实不是猜。
     #[test]
-    fn an_unrecognized_configured_version_is_announced_not_silently_defaulted() {
-        let source = include_str!("baseline.rs");
-        let body = source
-            .split_once("pub fn project_e3d_version() -> String {")
-            .expect("project_e3d_version 未找到")
-            .1
-            .split_once("\n}\n")
-            .expect("函数以 } 收口")
-            .0;
-        assert!(
-            !body.contains(".ok()\n        .flatten()"),
-            "配置读取错误不许被 .ok().flatten() 吞掉: {body}"
-        );
-        assert!(
-            body.contains("Err(error) =>"),
-            "读失败要有单独的分支说出来: {body}"
-        );
+    fn an_unreadable_project_version_is_unknown_not_the_default() {
         assert_eq!(
-            body.matches("log::warn!").count(),
-            2,
-            "认不出的值、读失败各要说一次: {body}"
+            project_version_from(Ok(Some("E3D 3.1".to_string()))),
+            Ok("e3d31".to_string())
         );
-        assert_eq!(
-            body.matches("eprintln!").count(),
-            2,
-            "只有 log 的话现场控制台看不见（与 warn_unattributed_once 同一条纪律）: {body}"
+        assert_eq!(project_version_from(Ok(None)), Ok("e3d210".to_string()));
+        let unrecognized = project_version_from(Ok(Some("2".to_string()))).unwrap_err();
+        assert!(unrecognized.contains("\"2\""), "{unrecognized}");
+        let unreadable = project_version_from(Err("DbOption.toml 打不开".to_string())).unwrap_err();
+        assert!(unreadable.contains("DbOption.toml 打不开"), "{unreadable}");
+
+        // 基准有标记、项目侧未知：结论是「未知」，既不是一致也不是不一致，不留错配那一笔。
+        let dir = temp_dir("project-unknown");
+        std::fs::write(dir.join(PROVENANCE_TXT), "E3D 版本: e3d210\n").unwrap();
+        let unknown = check(&dir, Some(&dir), &Err("读 DbOption 失败".to_string()));
+        assert_eq!(unknown.verdict(), VersionVerdict::ProjectUnknown);
+        assert_eq!(unknown.mismatch(), None);
+        let notes = unknown.notes();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("未知") && notes[0].contains("读 DbOption 失败") && !notes[0].contains("不一致"),
+            "{notes:?}"
         );
+
+        // 基准也没有标记：仍是「没有标记」那一句，项目侧写「未知」而不是默认版本。
+        let empty = temp_dir("project-unknown-unmarked");
+        let unmarked = check(&empty, None, &Err("读 DbOption 失败".to_string()));
+        assert_eq!(unmarked.verdict(), VersionVerdict::Unmarked);
+        let note = unmarked.unmarked_note().expect("没有标记要提示");
+        assert!(note.contains("未知") && !note.contains("e3d210"), "{note}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    /// GitHub #169：`baseline-provenance.json` 解析失败、或版本认不出来时，改看 `PROVENANCE.txt`
+    /// 的同时要把这件事说出来——静默跳过的话，人只看到「读的是 PROVENANCE.txt」，不知道 JSON 坏了。
+    #[test]
+    fn a_broken_json_marker_is_reported_not_skipped_silently() {
+        let dir = temp_dir("broken-json");
+        std::fs::write(dir.join(MARKER_FILE), "{ 不是 JSON").unwrap();
+        std::fs::write(dir.join(PROVENANCE_TXT), "E3D 版本: e3d210\n").unwrap();
+        let seen = check(&dir, None, &Ok("e3d210".to_string()));
+        assert_eq!(seen.verdict(), VersionVerdict::Match);
+        assert_eq!(seen.marker_problems.len(), 1, "{:?}", seen.marker_problems);
+        assert!(
+            seen.marker_problems[0].contains(MARKER_FILE)
+                && seen.marker_problems[0].contains("解析失败")
+                && seen.marker_problems[0].contains(PROVENANCE_TXT),
+            "{:?}",
+            seen.marker_problems
+        );
+        assert_eq!(seen.notes(), seen.marker_problems, "一致时只剩标记的问题要说");
+
+        std::fs::write(dir.join(MARKER_FILE), "{\"e3d_version\": \"2\"}").unwrap();
+        let seen = check(&dir, None, &Ok("e3d210".to_string()));
+        assert!(
+            seen.marker_problems.len() == 1
+                && seen.marker_problems[0].contains("\"2\"")
+                && seen.marker_problems[0].contains("认不出"),
+            "{:?}",
+            seen.marker_problems
+        );
+
+        // 没有 JSON 不是问题：旧基准本来就只有 PROVENANCE.txt（或什么都没有）。
+        std::fs::remove_file(dir.join(MARKER_FILE)).unwrap();
+        assert!(check(&dir, None, &Ok("e3d210".to_string())).marker_problems.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
