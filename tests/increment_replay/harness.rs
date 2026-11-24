@@ -292,6 +292,46 @@ pub fn run_fixture_tool(exe: &Path, args: &[String]) -> Value {
     serde_json::from_str(line).unwrap_or_else(|e| panic!("回执不是 JSON：{line} ({e})"))
 }
 
+/// 步时刻落盘（INC-I04 落盘→检测段）：`replay-step` 子进程一退出（文件写完+回读校验过），
+/// 就把这一刻记进 `run_dir/steps.jsonl`。`increment_budget.py` 拿它与 task-history 的
+/// `created_at` 相减，得监听器「文件落盘 → 任务入队」检测耗时 `listener_ms`。
+/// 锚点比真实写盘晚一个子进程收尾（~10–30 ms），对秒级的监听器量程可忽略。
+pub fn record_step_applied(
+    run_dir: &Path,
+    seq: u64,
+    dbnum: u32,
+    applied_sesno: u32,
+    half: Option<&str>,
+    rollback: bool,
+) {
+    let line = serde_json::json!({
+        "seq": seq,
+        "dbnum": dbnum,
+        "applied_sesno": applied_sesno,
+        "half": half,
+        "rollback": rollback,
+        "applied_at": chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, false),
+    });
+    let path = run_dir.join("steps.jsonl");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .unwrap_or_else(|e| panic!("打开 {} 失败：{e}", path.display()));
+    use std::io::Write as _;
+    writeln!(file, "{line}").expect("steps.jsonl 落盘");
+}
+
+/// 房间表的一行，拆成「要一字不差的」和「按容差比的」两半（见 [`Service::room_tables`]）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoomRow {
+    pub identity: String,
+    pub numbers: Vec<Option<f64>>,
+}
+
+/// 三张房间表的一份快照：表名 → 排好序的行。
+pub type RoomTables = BTreeMap<&'static str, Vec<RoomRow>>;
+
 pub struct Service {
     pub child: Child,
     surreal: Child,
@@ -769,7 +809,8 @@ impl Service {
                         .filter(|line| line.contains("失败原因") && line.contains(&tag))
                         .collect();
                     let task = all.last().and_then(|line| {
-                        line.split_whitespace().find(|word| word.starts_with("task="))
+                        line.split_whitespace()
+                            .find(|word| word.starts_with("task="))
                     });
                     let mut mine: Vec<&str> = all
                         .iter()
@@ -1255,6 +1296,155 @@ impl Service {
             }
         }
         rows
+    }
+
+    /// 等房间这一面收敛，三张房间表才读得：整库房间对齐没有欠账（`/health.room_build.alignment_debt.owed_dbnums`
+    /// 是空数组）、欠账清扫器这一拍不在跑、任务表里没有没做完的任务，并且这样持续了一小会儿。
+    ///
+    /// 改了房间定义之后，别的库上的成员归属是任务收尾时叫醒清扫器补的（`trigger_immediate_debt_sweep`），
+    /// 比三水位到位晚一拍：刚到位就读表，读到的是补之前的那一份。「持续一小会儿」躲的是任务刚落终态、
+    /// 清扫器还没被叫醒的那一下。`alignment_debt` 是 `null`（房间这一面不作数）时等不到，超时把最后看到的样子报出来。
+    pub fn wait_rooms_settled(&mut self, timeout: Duration, what: &str) {
+        const STABLE_FOR: Duration = Duration::from_secs(3);
+        let started = Instant::now();
+        let mut settled_since: Option<Instant> = None;
+        loop {
+            self.assert_alive(what);
+            let health = self.get("health").unwrap_or(Value::Null);
+            let owed = health
+                .pointer("/room_build/alignment_debt/owed_dbnums")
+                .and_then(Value::as_array)
+                .map(Vec::len);
+            let sweeping = health
+                .pointer("/room_build/debt_sweep/in_flight")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let unfinished = self.unfinished_tasks();
+            if owed == Some(0) && !sweeping && unfinished == Some(0) {
+                let since = *settled_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= STABLE_FOR {
+                    eprintln!(
+                        "  [{what}] 房间已收敛（{:.1}s）",
+                        started.elapsed().as_secs_f64()
+                    );
+                    return;
+                }
+            } else {
+                settled_since = None;
+            }
+            assert!(
+                started.elapsed() < timeout,
+                "[{what}] {timeout:?} 内房间这一面没有收敛：欠整库房间对齐的库 {}、清扫器在跑={sweeping}、没做完的任务 {}；日志 {}",
+                owed.map_or_else(
+                    || "（/health 里没有这一格）".to_string(),
+                    |count| format!("{count} 个")
+                ),
+                unfinished.map_or_else(
+                    || "（任务表取不到）".to_string(),
+                    |count| format!("{count} 条")
+                ),
+                self.stdout_path.display()
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    /// 任务表最近 160 条里还没落终态的有几条（哪个库、哪一类都算，房间重建也算）；任务表取不到回 `None`。
+    /// 终态的认法同 [`Self::has_unfinished_task`]。
+    fn unfinished_tasks(&self) -> Option<usize> {
+        let list = self.get("tasks?limit=160")?;
+        let tasks = list.get("tasks")?.as_array()?;
+        Some(
+            tasks
+                .iter()
+                .filter(|task| {
+                    !matches!(
+                        task.get("state").and_then(Value::as_str),
+                        Some("succeeded" | "partial" | "yielded" | "failed")
+                    )
+                })
+                .count(),
+        )
+    }
+
+    /// 三张房间表读成一份快照，给 `rooms_equal_fresh_init` 对拍用（`assertions::room_tables_differ`）。
+    ///
+    /// 每行拆成两半（[`RoomRow`]）：`identity` 是谁挂在哪间房上——面板、成员、房间号、房间名这些要一字不差的格；
+    /// `numbers` 是算出来的数（成员到面板中心的距离、面板的高度范围），对拍时按容差比：两台服务各算各的，
+    /// 一台是增量前移出来的、一台是从文件整个算的，末位可以差一点。行按 identity 排好，同一 identity 的再按数排。
+    pub fn room_tables(&self) -> RoomTables {
+        let plain = |row: &Value, key: &str| match row.get(key) {
+            None | Some(Value::Null) => "null".to_string(),
+            Some(Value::String(text)) => text.clone(),
+            Some(other) => other.to_string(),
+        };
+        let number = |row: &Value, key: &str| row.get(key).and_then(Value::as_f64);
+        let mut tables = RoomTables::new();
+        let mut put = |table: &'static str, mut rows: Vec<RoomRow>| {
+            rows.sort_by(|a, b| {
+                a.identity.cmp(&b.identity).then_with(|| {
+                    a.numbers
+                        .partial_cmp(&b.numbers)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+            });
+            tables.insert(table, rows);
+        };
+        put(
+            "room_relate",
+            self.store_rows(
+                "SELECT <string>in AS panel, <string>out AS member, room_num, inside_count, center_dist FROM room_relate;",
+            )
+            .iter()
+            .map(|row| RoomRow {
+                identity: format!(
+                    "面板 {} → 成员 {} 房间号 {} inside_count {}",
+                    plain(row, "panel"),
+                    plain(row, "member"),
+                    plain(row, "room_num"),
+                    plain(row, "inside_count")
+                ),
+                numbers: vec![number(row, "center_dist")],
+            })
+            .collect(),
+        );
+        put(
+            "room_panel_relate",
+            self.store_rows(
+                "SELECT <string>in AS room, <string>out AS panel, room_num FROM room_panel_relate;",
+            )
+            .iter()
+            .map(|row| RoomRow {
+                identity: format!(
+                    "房间 {} → 面板 {} 房间号 {}",
+                    plain(row, "room"),
+                    plain(row, "panel"),
+                    plain(row, "room_num")
+                ),
+                numbers: Vec::new(),
+            })
+            .collect(),
+        );
+        put(
+            "room_panel_anchor",
+            self.store_rows(
+                "SELECT panel_refno, room_refno, room_name, room_num, room_code, min_z, max_z FROM room_panel_anchor;",
+            )
+            .iter()
+            .map(|row| RoomRow {
+                identity: format!(
+                    "面板 {} 房间 {} 房间名 {} 房间号 {} 房间码 {}",
+                    plain(row, "panel_refno"),
+                    plain(row, "room_refno"),
+                    plain(row, "room_name"),
+                    plain(row, "room_num"),
+                    plain(row, "room_code")
+                ),
+                numbers: vec![number(row, "min_z"), number(row, "max_z")],
+            })
+            .collect(),
+        );
+        tables
     }
 
     /// 一个根（按**整棵子树**）在库里挂到的房间号集合。根自己那条边不存在、边写在子件上，所以从

@@ -231,7 +231,12 @@ try {
 
     # ── 跑 ──
     $psi = [Diagnostics.ProcessStartInfo]::new($testExe)
-    foreach ($a in @('--test-threads=1', '--nocapture', '--exact', 'replay_cases_land_in_sync_and_match_their_expectations')) { $psi.ArgumentList.Add($a) }
+    $testArgs = @('--test-threads=1', '--nocapture', '--include-ignored')
+    if ($Case -and $CasesDir -ieq (Resolve-Path -LiteralPath $defaultCases).Path) {
+        $testName = 'replay_' + (($Case -replace '\.json$', '') -replace '[^A-Za-z0-9_]', '_')
+        $testArgs += @('--exact', $testName)
+    }
+    foreach ($a in $testArgs) { $psi.ArgumentList.Add($a) }
     $psi.WorkingDirectory = $repo
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
@@ -267,15 +272,37 @@ finally {
 
 # ── 结果 ──
 $lines = @(Get-Content -LiteralPath $log -Encoding UTF8)
-# 第一条用例的抬头跟在 `test … ... ` 后面，不在行首
-$started = @($lines | ForEach-Object { if ($_ -match '== 用例 (\S+?)（') { $Matches[1] } })
-$skipped = @($lines | ForEach-Object { if ($_ -match '== 跳过用例 (\S+?)：') { $Matches[1] } })
-$panicAt = -1
-for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match 'panicked at') { $panicAt = $i; break } }
-$failedCase = if ($panicAt -ge 0 -and $started.Count) { $started[-1] } else { '' }
+# 每条回放用例已是独立 #[test]（单线程串行跑完，前一条失败后其余用例仍继续跑）：
+# 按日志出现顺序跟踪当前用例，逐条标记 pass / fail / skipped，避免把失败全归到最后一条。
 $results = [ordered]@{}
-foreach ($name in $started) { $results[$name] = if ($name -eq $failedCase) { 'fail' } else { 'pass' } }
-foreach ($name in $skipped) { $results[$name] = 'skipped' }
+$failedPanics = [ordered]@{}
+$currentCase = ''
+$firstUnmatchedPanic = -1
+for ($i = 0; $i -lt $lines.Count; $i++) {
+    $line = $lines[$i]
+    if ($line -match '== 用例 (\S+?)（') {
+        $currentCase = $Matches[1]
+        if (-not $results.Contains($currentCase)) { $results[$currentCase] = 'pass' }
+    }
+    if ($line -match '== 跳过用例 (\S+?)：') {
+        $skipName = $Matches[1] -replace '\.json$', ''
+        if (-not $results.Contains($skipName)) { $results[$skipName] = 'skipped' }
+    }
+    if ($line -match 'panicked at') {
+        $failedName = ''
+        if ($line -match "thread 'replay_([A-Za-z0-9_]+)'") {
+            $failedName = $Matches[1] -replace '_', '-'
+        } elseif ($currentCase) {
+            $failedName = $currentCase
+        }
+        if ($failedName) {
+            $results[$failedName] = 'fail'
+            if (-not $failedPanics.Contains($failedName)) { $failedPanics[$failedName] = $i }
+        } elseif ($firstUnmatchedPanic -lt 0) {
+            $firstUnmatchedPanic = $i
+        }
+    }
+}
 $expected = if ($Case) { @($Case) } else { @($caseFiles | ForEach-Object BaseName) }
 foreach ($name in $expected) { if (-not $results.Contains($name)) { $results[$name] = 'not_run' } }
 $runDirs = @($lines | ForEach-Object { if ($_ -match '运行目录 (.+)$') { $Matches[1].Trim() } })
@@ -294,9 +321,14 @@ $summary = [ordered]@{
 foreach ($name in $results.Keys) { Write-Host ('  {0,-8} {1}' -f $results[$name], $name) }
 # 用例里回放程序不认识的键：那些格没有判，过了也不算判过
 foreach ($line in @($lines | Where-Object { $_ -match '== 用例 \S+ 里有回放程序不认识的键' })) { $text = $line.Substring($line.IndexOf('== 用例')); Write-Host ('  注意 ' + $(if ($text.Length -gt 400) { $text.Substring(0, 400) + '…' } else { $text })) }
-if ($panicAt -ge 0) {
-    Write-Host "不过的断言（$failedCase）："
-    $lines[$panicAt..([math]::Min($panicAt + 14, $lines.Count - 1))] | ForEach-Object { Write-Host ('    ' + $(if ($_.Length -gt 300) { $_.Substring(0, 300) + '…' } else { $_ })) }
+foreach ($fc in $failedPanics.Keys) {
+    $at = $failedPanics[$fc]
+    Write-Host "不过的断言（$fc）："
+    $lines[$at..([math]::Min($at + 14, $lines.Count - 1))] | ForEach-Object { Write-Host ('    ' + $(if ($_.Length -gt 300) { $_.Substring(0, 300) + '…' } else { $_ })) }
+}
+if (-not $failedPanics.Count -and $firstUnmatchedPanic -ge 0) {
+    Write-Host '不过的断言：'
+    $lines[$firstUnmatchedPanic..([math]::Min($firstUnmatchedPanic + 14, $lines.Count - 1))] | ForEach-Object { Write-Host ('    ' + $(if ($_.Length -gt 300) { $_.Substring(0, 300) + '…' } else { $_ })) }
 }
 Write-Host ("{0}：{1} 秒；日志 {2}" -f $summary.verdict, $summary.seconds, $log)
 exit $(if ($rc -eq 0) { 0 } else { 1 })

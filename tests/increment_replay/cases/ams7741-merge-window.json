@@ -1,0 +1,51 @@
+{
+  "name": "ams7741-merge-window",
+  "registry": [
+    "INC-T04"
+  ],
+  "_doc": "INC-T04（CT-W6，MERGE CHANGES 并掉窗口后 S 端拿对锚点）：真 E3D 并过会话的文件 ams7741_0001，链 {1,2,76..91}——3..75 被并进 76（会话 91 注释带真 suite 活动）。init@2 后步 1 seed 把三水位写成 75（=下游记住了被并前的保存点）推文件到 77：数据窗收集基锚滑到 2 重报被并区间（added=18 modified=2），模型半边 floor=75 也不在链上——apply_one 同样滑锚（修复前此处 Exact(75) 硬错停跑），且折叠重报触发 30% 比例护栏 degraded。步 2 停机前 seed model_sesno=75 再推 91：启动对账的模型恢复开窗 Exact(75) 失败 → fell_back → degraded 记录 + 全根重排（20 记录小库）。",
+  "dbnum": 7741,
+  "db_file": "AvevaMarineSample/ams000/ams7741_0001",
+  "fixture_dir": "tests/fixtures/sessions/ams7741-merge-chain",
+  "start": 2,
+  "init": {
+    "to": 2
+  },
+  "steps": [
+    {
+      "to": 77,
+      "seed": [
+        "UPSERT dbnum_watermark:7741 SET applied_sesno = 75, model_sesno = 75, file_latest_sesno = 75;"
+      ],
+      "log_must_contain": [
+        "新增=18 修改=2 删除=0",
+        "模型计划基锚 75 已不在链上"
+      ],
+      "warnings_contain": [
+        "基会话=2",
+        "滑到留存会话 2",
+        "credential_advance_degraded"
+      ],
+      "plan_totals": {
+        "candidates": 20,
+        "added": 18,
+        "modified": 2,
+        "deleted": 0
+      },
+      "task_state": "succeeded",
+      "timeout_secs": 300
+    },
+    {
+      "to": 91,
+      "seed": [
+        "UPDATE dbnum_watermark:7741 SET model_sesno = 75;"
+      ],
+      "push_while_down": true,
+      "log_must_contain": [
+        "startup window 75"
+      ],
+      "task_state": "succeeded",
+      "timeout_secs": 300
+    }
+  ]
+}

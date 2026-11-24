@@ -87,9 +87,22 @@ $ShadowRoot = Resolve-FullPath $ShadowRoot
 if ($Case -and -not $PSBoundParameters.ContainsKey('MinWallClockSec')) {
     $MinWallClockSec = 0
 }
+$caseStem = if ($Case) { $Case -replace '\.json$', '' } else { '' }
+if ($caseStem) {
+    $caseFile = Join-Path $repo "tests\increment_replay\cases\$caseStem.json"
+    if (-not (Test-Path -LiteralPath $caseFile -PathType Leaf)) {
+        Write-Host "拒绝：-Case '$Case' 在 tests\increment_replay\cases\ 下没有对应文件（$caseFile）。" -ForegroundColor Red
+        exit 3
+    }
+}
 $targetFull = Resolve-FullPath $TargetDir
-$cargoArgs = @('test', '--locked', '--test', 'increment_replay', '--features', $Features, '--', '--test-threads=1', '--nocapture')
-$caseText = if ($Case) { $Case } else { '<全档>' }
+$cargoArgs = if ($caseStem) {
+    $testName = 'replay_' + ($caseStem -replace '[^A-Za-z0-9_]', '_')
+    @('test', '--locked', '--test', 'increment_replay', '--features', $Features, $testName, '--', '--exact', '--include-ignored', '--test-threads=1', '--nocapture')
+} else {
+    @('test', '--locked', '--test', 'increment_replay', '--features', $Features, '--', '--include-ignored', '--test-threads=1', '--nocapture')
+}
+$caseText = if ($caseStem) { $caseStem } else { '<全档>' }
 $knownRedText = if ($IncludeKnownRed) { '1' } else { '<未设>' }
 
 Write-Host '===== L2 replay =====' -ForegroundColor Cyan
@@ -189,7 +202,7 @@ try {
     [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
     $env:CARGO_TARGET_DIR = $targetFull
     $env:AIOS_REPLAY_PROJECT_ROOT = $ShadowRoot
-    if ($Case) { $env:AIOS_REPLAY_CASE = $Case } else { Remove-Item Env:\AIOS_REPLAY_CASE -ErrorAction SilentlyContinue }
+    if ($caseStem) { $env:AIOS_REPLAY_CASE = $caseStem } else { Remove-Item Env:\AIOS_REPLAY_CASE -ErrorAction SilentlyContinue }
     if ($IncludeKnownRed) { $env:AIOS_REPLAY_INCLUDE_KNOWN_RED = '1' } else { Remove-Item Env:\AIOS_REPLAY_INCLUDE_KNOWN_RED -ErrorAction SilentlyContinue }
 
     & cargo @cargoArgs 2>&1 | ForEach-Object {
@@ -224,6 +237,8 @@ function Select-LogLines([string]$Needle, [int]$Max = 3) {
 $osError5 = $logText -match 'os error 5'
 $instanceLock = $logText -match 'stage=instance-lock'
 $skipLines = @(Select-LogLines 'skip increment_replay:')
+$zeroPassed = $cargoExit -eq 0 -and ($logText -match 'test result: ok\.\s+0 passed;')
+$hasIgnored = $cargoExit -eq 0 -and ($logText -match 'test result: ok\..*;\s*[1-9]\d*\s+ignored;')
 
 $findings = [System.Collections.Generic.List[string]]::new()
 $verdict = ''
@@ -245,6 +260,18 @@ if ($osError5) {
         $verdict = 'fake-green-skip'
         $scriptExit = 2
     }
+    if ($zeroPassed) {
+        $findings.Add('【假绿】日志出现 "test result: ok. 0 passed;"：没有任何回放用例实际执行（检查用例名过滤参数）。')
+        foreach ($l in (Select-LogLines 'test result: ok.')) { $findings.Add("    $l") }
+        if (-not $verdict) { $verdict = 'fake-green-zero-passed' }
+        $scriptExit = 2
+    }
+    if ($hasIgnored) {
+        $findings.Add('【假绿】日志存在被 ignored 的用例（缺少 --include-ignored），回放未真跑。')
+        foreach ($l in (Select-LogLines 'test result: ok.')) { $findings.Add("    $l") }
+        if (-not $verdict) { $verdict = 'fake-green-ignored' }
+        $scriptExit = 2
+    }
     if ($cargoExit -eq 0 -and $MinWallClockSec -gt 0 -and $wall -lt $MinWallClockSec) {
         $findings.Add("【假绿】整档墙钟 $wall s 低于下限 $MinWallClockSec s（整档实测 1476 s），没真跑。")
         if (-not $verdict) { $verdict = 'fake-green-wallclock' }
@@ -253,7 +280,7 @@ if ($osError5) {
     if (-not $verdict) {
         if ($cargoExit -eq 0) {
             $verdict = 'green'
-            $findings.Add("【真绿】退出码 0，墙钟 $wall s（下限 $MinWallClockSec s），日志无 skip increment_replay:。")
+            $findings.Add("【真绿】退出码 0，墙钟 $wall s（下限 $MinWallClockSec s），日志无 skip increment_replay: 且无 ignored / 0 passed。")
         } else {
             $verdict = 'l2-red'
             $findings.Add("【L2 红】cargo 退出码 $cargoExit（不是 os error 5、不是 instance-lock），看日志里的 panic / 断言：$logPath")
@@ -272,7 +299,7 @@ Write-Host "  汇总：$summaryPath"
 $summary = @(
     "stamp=$stamp",
     "owner=$ownerSafe",
-    "case=$(if ($Case) { $Case } else { '<all>' })",
+    "case=$(if ($caseStem) { $caseStem } else { '<all>' })",
     "include_known_red=$(if ($IncludeKnownRed) { 1 } else { 0 })",
     "target_dir=$targetFull",
     "shadow_root=$ShadowRoot",
