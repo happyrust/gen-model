@@ -1,0 +1,208 @@
+#requires -Version 7
+<#
+一条命令跑完网页走查（规范 048 的 T007）：备模拟环境、起模拟代理、起无头浏览器、跑场景、收结果。
+
+为什么要它：跑法以前只写在提交说明里（先停模拟代理、重置根目录、切到 running_healthy、浏览器用新的资料夹），
+少一步就会有几条断言不过。规范 048 要拿同一组场景对拍新旧两个页面，跑法得固定下来。
+
+分三轮，每一轮都用刚备好的模拟环境和新的浏览器资料夹：
+  main      walk.json，接着 walk2.json（同一个浏览器页面）
+  plantui   walk-plantui.json
+  watchdog  walk-watchdog.json（这一轮用 deploy-agent-dev.exe：场景要注入「rs-server 退出」的故障，deploy-dash-agent 的模拟数据不认）
+
+要用到的程序都在 -ExeDir：deploy-dash-agent.exe（cargo build -p deploy-dash）和 deploy-agent-dev.exe
+（cargo build -p deploy-agent --bin deploy-agent-dev），都经 output\ops\with-build-lock.ps1 编。
+
+用法：
+  pwsh tests\walk-all.ps1                                   对着模拟代理自带的页面（内嵌的 dashboard.html）跑
+  pwsh tests\walk-all.ps1 -PageUrl http://127.0.0.1:4173    页面从别处打开（比如 web-vue 的 vite preview，它把 /v1 代理到模拟代理）
+  pwsh tests\walk-all.ps1 -Rounds main,plantui -Out <目录>         只跑其中几轮（逗号分开）
+
+结果在 -Out：每个场景一份 <场景>.log（走查输出）和 <场景>.reqlog.jsonl（请求记录），shots\<轮>\ 里是截图，另有 summary.txt。
+全部通过退出码 0，有不符的退出码 1，环境没备好退出码 2。
+
+只动自己起的进程：模拟代理按「程序就是 -ExeDir 里那个、命令行带这个 -Root」来认，浏览器按「命令行带本次的资料夹」来认。
+同一台机器上别的代理和浏览器不碰。
+#>
+param(
+    [int]$Port = 18691,
+    [int]$CdpPort = 19333,
+    [string]$Root = (Join-Path $PSScriptRoot '..\target\test-run\mock'),
+    [string]$ExeDir = (Join-Path $PSScriptRoot '..\target\debug'),
+    [string]$Out = (Join-Path $PSScriptRoot '..\target\test-run\walk-out'),
+    # 页面从哪里打开。缺省是模拟代理自己
+    [string]$PageUrl = '',
+    # 跑哪几轮：main、plantui、watchdog，逗号分开
+    [string[]]$Rounds = @('main', 'plantui', 'watchdog'),
+    # 浏览器程序。缺省找 Chrome，没有就找 Edge
+    [string]$Browser = ''
+)
+$ErrorActionPreference = 'Stop'
+$oldEncoding = [Console]::OutputEncoding
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+
+$Root = [IO.Path]::GetFullPath($Root)
+$ExeDir = [IO.Path]::GetFullPath($ExeDir)
+$Out = [IO.Path]::GetFullPath($Out)
+$runBase = Split-Path -Parent $Root
+$agentExe = Join-Path $ExeDir 'deploy-dash-agent.exe'
+$devExe = Join-Path $ExeDir 'deploy-agent-dev.exe'
+$agentUrl = "http://127.0.0.1:$Port"
+if (-not $PageUrl) { $PageUrl = $agentUrl }
+$PageUrl = $PageUrl.TrimEnd('/')
+$scenarios = @{ main = @('walk.json', 'walk2.json'); plantui = @('walk-plantui.json'); watchdog = @('walk-watchdog.json') }
+# 用 pwsh -File 调用时数组参数会变成一个带逗号的字符串，这里拆开
+$Rounds = @($Rounds | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$unknown = @($Rounds | Where-Object { -not $scenarios.ContainsKey($_) })
+if ($unknown.Count -gt 0) {
+    Write-Output "不认识的轮：$($unknown -join '、')。可以写 main、plantui、watchdog"
+    [Console]::OutputEncoding = $oldEncoding
+    exit 2
+}
+
+# 跑到一半发现环境不对：抛出去，由最外层接住、停掉自己起的进程后以退出码 2 结束
+$envError = ''
+function Fail-Env([string]$msg) { throw "ENV:$msg" }
+function Exit-Early([string]$msg) { Write-Output "环境没备好：$msg"; [Console]::OutputEncoding = $oldEncoding; exit 2 }
+
+if (-not (Test-Path -LiteralPath $agentExe)) {
+    Exit-Early "缺代理程序 $agentExe。先经 output\ops\with-build-lock.ps1 编 deploy-dash（编法见 tools\deploy-dash\Cargo.toml 开头的说明）"
+}
+if (-not $Browser) {
+    $Browser = @(
+        "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
+        "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
+        "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe",
+        "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
+        "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe"
+    ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+}
+if (-not $Browser) { Exit-Early '没找到 Chrome 或 Edge，用 -Browser 指定浏览器程序' }
+
+function Get-OurAgents {
+    @(Get-CimInstance Win32_Process -Filter "Name='deploy-dash-agent.exe' OR Name='deploy-agent-dev.exe'" | Where-Object {
+        $_.ExecutablePath -and (@($agentExe, $devExe) -icontains [IO.Path]::GetFullPath($_.ExecutablePath)) -and
+        ([string]$_.CommandLine).IndexOf($Root, [StringComparison]::OrdinalIgnoreCase) -ge 0
+    })
+}
+function Stop-OurAgents {
+    $procs = Get-OurAgents
+    foreach ($p in $procs) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+    if ($procs.Count -gt 0) { Start-Sleep -Milliseconds 800 }
+}
+function Stop-OurBrowser([string]$profileDir) {
+    $name = [IO.Path]::GetFileName($Browser)
+    Get-CimInstance Win32_Process -Filter "Name='$name'" |
+        Where-Object { ([string]$_.CommandLine).IndexOf($profileDir, [StringComparison]::OrdinalIgnoreCase) -ge 0 } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+}
+function Test-Listening([int]$p) {
+    [bool](Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue)
+}
+function Wait-Http([string]$url, [int]$secs) {
+    $deadline = (Get-Date).AddSeconds($secs)
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $r = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 2 -SkipHttpErrorCheck
+            if ([int]$r.StatusCode -eq 200) { return $true }
+        } catch { }
+        Start-Sleep -Milliseconds 400
+    }
+    return $false
+}
+
+New-Item -ItemType Directory -Force -Path $Out | Out-Null
+$summary = [System.Collections.Generic.List[string]]::new()
+$anyFail = $false
+$pageSha = ''
+
+try {
+    foreach ($round in $Rounds) {
+        Write-Output "===== 第 $round 轮 ====="
+        # 1. 备模拟环境：先停我们自己的模拟代理，再重置根目录（开升级）
+        Stop-OurAgents
+        if (Test-Listening $Port) { Fail-Env "端口 $Port 被别的程序占着，用 -Port 换一个" }
+        if (Test-Listening $CdpPort) { Fail-Env "调试端口 $CdpPort 被别的程序占着，用 -CdpPort 换一个" }
+        & (Join-Path $PSScriptRoot 'mock-root.ps1') -Root $Root -ExeDir $ExeDir -UpgradeKey -Reset | ForEach-Object { Write-Output "  mock-root> $_" }
+
+        # 2. 起模拟代理，切到「服务都在跑」
+        $agentLog = Join-Path $Out "agent-$round.log"
+        $exe = $agentExe
+        if ($round -eq 'watchdog') {
+            if (-not (Test-Path -LiteralPath $devExe)) { Fail-Env "缺 $devExe（守护场景要用它注入故障）。先编：cargo build -p deploy-agent --bin deploy-agent-dev" }
+            $exe = $devExe
+        }
+        $null = Start-Process -FilePath $exe -ArgumentList @('--root', "`"$Root`"", '--listen', "127.0.0.1:$Port", '--mock') `
+            -WindowStyle Hidden -PassThru -RedirectStandardOutput $agentLog -RedirectStandardError "$agentLog.stderr"
+        if (-not (Wait-Http "$agentUrl/v1/ping" 30)) { Fail-Env "模拟代理 30 秒内没有应答，看 $agentLog" }
+        $tokFile = Join-Path $Root 'run\gui\agent.token'
+        if (-not (Test-Path -LiteralPath $tokFile)) { Fail-Env "模拟代理起来了，但没有令牌文件 $tokFile" }
+        $tok = (Get-Content -Raw -LiteralPath $tokFile).Trim()
+        $fx = Invoke-WebRequest -Method POST -Uri "$agentUrl/v1/debug/fixture" -Headers @{ Authorization = "Bearer $tok" } `
+            -Body '{"fixture":"running_healthy"}' -ContentType 'application/json' -UseBasicParsing -SkipHttpErrorCheck -TimeoutSec 15
+        if ([int]$fx.StatusCode -ne 200) { Fail-Env "切到 running_healthy 没成（HTTP $([int]$fx.StatusCode)）" }
+        if (-not (Wait-Http "$PageUrl/" 15)) { Fail-Env "页面 $PageUrl/ 打不开" }
+        if (-not $pageSha) {
+            $page = Invoke-WebRequest -Uri "$PageUrl/" -UseBasicParsing -TimeoutSec 15
+            $bytes = [Text.Encoding]::UTF8.GetBytes([string]$page.Content)
+            $pageSha = [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData($bytes)).Replace('-', '').ToLowerInvariant().Substring(0, 16)
+        }
+
+        # 3. 起无头浏览器，用新的资料夹（第一步要看到令牌框）
+        $profileDir = Join-Path $Out "profile-$round"
+        if (Test-Path -LiteralPath $profileDir) { Remove-Item -LiteralPath $profileDir -Recurse -Force }
+        $null = Start-Process -FilePath $Browser -PassThru -ArgumentList @(
+            '--headless=new', "--remote-debugging-port=$CdpPort", "--user-data-dir=`"$profileDir`"",
+            '--no-first-run', '--no-default-browser-check', '--disable-gpu', '--window-size=1440,900', 'about:blank')
+        if (-not (Wait-Http "http://127.0.0.1:$CdpPort/json/version" 30)) { Fail-Env "浏览器的调试端口 $CdpPort 30 秒内没有应答" }
+
+        # 4. 跑这一轮的场景
+        try {
+            foreach ($scenario in $scenarios[$round]) {
+                $name = [IO.Path]::GetFileNameWithoutExtension($scenario)
+                $walkArgs = @(
+                    (Join-Path $PSScriptRoot 'web-walk.js'), "$CdpPort", (Join-Path $PSScriptRoot $scenario),
+                    '--run', $runBase, '--mock-root', $Root, '--agent-port', "$Port",
+                    '--shots', (Join-Path $Out "shots\$round"),
+                    '--reqlog', (Join-Path $Out "$name.reqlog.jsonl"))
+                if ($PageUrl -ne $agentUrl) { $walkArgs += @('--var', "AGENT_URL=$PageUrl") }
+                $output = & node @walkArgs 2>&1 | ForEach-Object { "$_" }
+                $code = $LASTEXITCODE
+                $output | Set-Content -LiteralPath (Join-Path $Out "$name.log") -Encoding utf8
+                $last = [string]($output | Where-Object { $_ -match '^== ' } | Select-Object -Last 1)
+                $bad = @($output | Where-Object { $_ -match '^(FAIL |STEP-FAIL )' })
+                if (-not $last) { $last = '没有跑到结尾' }
+                $line = '{0,-22} {1}  (退出码 {2})' -f $scenario, $last, $code
+                Write-Output "  $line"
+                foreach ($b in $bad) { Write-Output ("    " + $b.Substring(0, [Math]::Min(300, $b.Length))) }
+                $summary.Add($line)
+                foreach ($b in $bad) { $summary.Add('    ' + $b.Substring(0, [Math]::Min(300, $b.Length))) }
+                if ($code -ne 0) { $anyFail = $true }
+            }
+        } finally {
+            Stop-OurBrowser $profileDir
+        }
+    }
+} catch {
+    $m = [string]$_.Exception.Message
+    if (-not $m.StartsWith('ENV:')) { throw }
+    $envError = $m.Substring(4)
+    Write-Output "环境没备好：$envError"
+    $summary.Add("环境没备好，中途停下：$envError")
+} finally {
+    Stop-OurAgents
+    Get-ChildItem -LiteralPath $Out -Directory -Filter 'profile-*' -ErrorAction SilentlyContinue | ForEach-Object { Stop-OurBrowser $_.FullName }
+    $head = @(
+        "走查结果（$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')）",
+        "页面：$PageUrl/（sha256 开头 $pageSha）；模拟代理：$agentUrl",
+        "轮：$($Rounds -join '、')",
+        ''
+    )
+    ($head + $summary) | Set-Content -LiteralPath (Join-Path $Out 'summary.txt') -Encoding utf8
+    [Console]::OutputEncoding = $oldEncoding
+}
+
+Write-Output "结果在 $Out\summary.txt"
+if ($envError) { exit 2 }
+if ($anyFail) { exit 1 }
+exit 0
