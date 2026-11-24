@@ -1,6 +1,10 @@
 # 构建产物（根 .gitignore 的 /target 只管仓库根目录那一个）
 /target/
 
+# web-vue（Spec 048）的依赖和构建产物：产物由 scripts/gate.mjs 校验后才写进 dashboard.html
+/web-vue/node_modules/
+/web-vue/dist/
+
 # 机密与运行时状态：任何位置都不进库
 **/agent.token
 **/servers.toml

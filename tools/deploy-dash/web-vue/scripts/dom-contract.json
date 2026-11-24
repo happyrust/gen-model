@@ -1,0 +1,631 @@
+{
+  "note": "走查场景依赖的页面契约（plan.md §3.6）。done 由 verify-dom-contract.mjs --write 在里程碑出口标记；标记过的条目以后不允许再从源码里消失。",
+  "ids": [
+    {
+      "id": "btn-create-site",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "btn-open-upgrade",
+      "milestone": "M2",
+      "done": false
+    },
+    {
+      "id": "btn-pkg-compare",
+      "milestone": "M2",
+      "done": false
+    },
+    {
+      "id": "btn-refresh-versions",
+      "milestone": "M2",
+      "done": false
+    },
+    {
+      "id": "btn-site-done",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "btn-theme",
+      "milestone": "M1",
+      "done": false
+    },
+    {
+      "id": "btn-up-apply",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "btn-up-rollback",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "btn-up-stage-only",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "cfg-code",
+      "milestone": "M3",
+      "done": false
+    },
+    {
+      "id": "cfg-name",
+      "milestone": "M3",
+      "done": false
+    },
+    {
+      "id": "cfg-name-msg",
+      "milestone": "M3",
+      "done": false
+    },
+    {
+      "id": "cfg-port-be",
+      "milestone": "M3",
+      "done": false
+    },
+    {
+      "id": "cfg-port-db",
+      "milestone": "M3",
+      "done": false
+    },
+    {
+      "id": "cfg-port-fe",
+      "milestone": "M3",
+      "done": false
+    },
+    {
+      "id": "cfg-port-rs",
+      "milestone": "M3",
+      "done": false
+    },
+    {
+      "id": "cfg-target-label",
+      "milestone": "M3",
+      "done": false
+    },
+    {
+      "id": "cmp-server-select",
+      "milestone": "M2",
+      "done": false
+    },
+    {
+      "id": "confirm-body",
+      "milestone": "M1",
+      "done": false
+    },
+    {
+      "id": "confirm-modal",
+      "milestone": "M1",
+      "done": false
+    },
+    {
+      "id": "confirm-ok",
+      "milestone": "M1",
+      "done": false
+    },
+    {
+      "id": "confirm-title",
+      "milestone": "M1",
+      "done": false
+    },
+    {
+      "id": "conn-text",
+      "milestone": "M1",
+      "done": false
+    },
+    {
+      "id": "fleet-rows",
+      "milestone": "M1",
+      "done": false
+    },
+    {
+      "id": "hero-count",
+      "milestone": "M2",
+      "done": false
+    },
+    {
+      "id": "hero-fix-btn",
+      "milestone": "M2",
+      "done": false
+    },
+    {
+      "id": "hero-title",
+      "milestone": "M2",
+      "done": false
+    },
+    {
+      "id": "link-api",
+      "milestone": "M2",
+      "done": false
+    },
+    {
+      "id": "link-be",
+      "milestone": "M2",
+      "done": false
+    },
+    {
+      "id": "login-password",
+      "milestone": "M1",
+      "done": false
+    },
+    {
+      "id": "pop",
+      "milestone": "M1",
+      "done": false
+    },
+    {
+      "id": "preset-local",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "rooms-body",
+      "milestone": "M3",
+      "done": false
+    },
+    {
+      "id": "rooms-notes",
+      "milestone": "M3",
+      "done": false
+    },
+    {
+      "id": "rooms-summary",
+      "milestone": "M3",
+      "done": false
+    },
+    {
+      "id": "services-card",
+      "milestone": "M2",
+      "done": false
+    },
+    {
+      "id": "services-tbody",
+      "milestone": "M2",
+      "done": false
+    },
+    {
+      "id": "site-code",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "site-dir",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "site-done",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "site-done-cmd",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "site-done-ports",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "site-done-title",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "site-e3d-root",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "site-gate",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "site-gate-config",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "site-gate-text",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "site-gate-title",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "site-loopback",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "site-mdb",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "site-mdb-msg",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "site-modal",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "site-modal-title",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "site-msg",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "site-name",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "site-name-msg",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "site-port-be",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "site-port-db",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "site-port-fe",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "site-port-rs",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "site-select-wrap",
+      "milestone": "M1",
+      "done": false
+    },
+    {
+      "id": "site-target-host",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "svc-upgrade-modal",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "target-site-select",
+      "milestone": "M1",
+      "done": false
+    },
+    {
+      "id": "tip",
+      "milestone": "M1",
+      "done": false
+    },
+    {
+      "id": "toasts",
+      "milestone": "M1",
+      "done": false
+    },
+    {
+      "id": "token-err",
+      "milestone": "M1",
+      "done": false
+    },
+    {
+      "id": "token-modal",
+      "milestone": "M1",
+      "done": false
+    },
+    {
+      "id": "token-modal-title",
+      "milestone": "M1",
+      "done": false
+    },
+    {
+      "id": "up-cur-bytes",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "up-cur-path",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "up-cur-sha",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "up-cur-time",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "up-cur-ver",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "up-diff-banner",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "up-file-single",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "up-key-input",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "up-logs",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "up-modal-title",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "up-new-bytes",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "up-new-path",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "up-progress-pct",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "up-progress-text",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "up-site-note",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "up-svc-tabs",
+      "milestone": "M4",
+      "done": false
+    },
+    {
+      "id": "view-config",
+      "milestone": "M1",
+      "done": false
+    },
+    {
+      "id": "view-jobs",
+      "milestone": "M1",
+      "done": false
+    },
+    {
+      "id": "view-overview",
+      "milestone": "M1",
+      "done": false
+    },
+    {
+      "id": "view-rooms",
+      "milestone": "M1",
+      "done": false
+    },
+    {
+      "id": "wd-desc",
+      "milestone": "M2",
+      "done": false
+    },
+    {
+      "id": "wd-switch",
+      "milestone": "M2",
+      "done": false
+    },
+    {
+      "id": "wd-toggle",
+      "milestone": "M2",
+      "done": false
+    }
+  ],
+  "dataAttrs": [
+    {
+      "name": "data-act",
+      "done": false
+    },
+    {
+      "name": "data-pop-act",
+      "done": false
+    },
+    {
+      "name": "data-site",
+      "done": false
+    },
+    {
+      "name": "data-svc",
+      "done": false
+    },
+    {
+      "name": "data-upgrade-key",
+      "done": false
+    },
+    {
+      "name": "data-view",
+      "done": false
+    }
+  ],
+  "classes": [
+    {
+      "name": "active",
+      "done": false
+    },
+    {
+      "name": "bad",
+      "done": false
+    },
+    {
+      "name": "err",
+      "done": false
+    },
+    {
+      "name": "hidden",
+      "done": false
+    },
+    {
+      "name": "off",
+      "done": false
+    },
+    {
+      "name": "on",
+      "done": false
+    },
+    {
+      "name": "pop-item",
+      "done": false
+    },
+    {
+      "name": "seg-btn",
+      "done": false
+    },
+    {
+      "name": "site-kid",
+      "done": false
+    },
+    {
+      "name": "site-kid-name",
+      "done": false
+    },
+    {
+      "name": "site-kid-tag",
+      "done": false
+    },
+    {
+      "name": "st-pill",
+      "done": false
+    },
+    {
+      "name": "toast",
+      "done": false
+    },
+    {
+      "name": "warn",
+      "done": false
+    },
+    {
+      "name": "wd-line",
+      "done": false
+    },
+    {
+      "name": "why",
+      "done": false
+    }
+  ],
+  "globals": [
+    {
+      "name": "getActiveToken",
+      "kind": "function",
+      "uses": 29,
+      "done": false
+    },
+    {
+      "name": "curSite",
+      "kind": "let",
+      "uses": 8,
+      "done": false
+    },
+    {
+      "name": "api",
+      "kind": "function",
+      "uses": 4,
+      "done": false
+    },
+    {
+      "name": "Tip",
+      "kind": "const",
+      "uses": 3,
+      "done": false
+    },
+    {
+      "name": "siteRows",
+      "kind": "let",
+      "uses": 3,
+      "done": false
+    },
+    {
+      "name": "loadAgentInfo",
+      "kind": "function",
+      "uses": 2,
+      "done": false
+    },
+    {
+      "name": "agentInfo",
+      "kind": "let",
+      "uses": 2,
+      "done": false
+    },
+    {
+      "name": "siteMode",
+      "kind": "let",
+      "uses": 2,
+      "done": false
+    },
+    {
+      "name": "switchView",
+      "kind": "function",
+      "uses": 2,
+      "done": false
+    },
+    {
+      "name": "curView",
+      "kind": "let",
+      "uses": 2,
+      "done": false
+    },
+    {
+      "name": "isLocalServiceRunning",
+      "kind": "function",
+      "uses": 1,
+      "done": false
+    },
+    {
+      "name": "createAndStartSite",
+      "kind": "function",
+      "uses": 1,
+      "done": false
+    }
+  ]
+}
