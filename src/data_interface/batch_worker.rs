@@ -4325,15 +4325,6 @@ async fn execute_frozen_batch_body(
     }
     side_effect_failed |= settlement_failed;
 
-    // 异地同步发布（与旧自动路径对齐：数据批次成功才发布该文件）。
-    #[cfg(feature = "mqtt")]
-    if applied {
-        // 报真正应用到的会话号，与紧邻的 SYST 派生入账同口径；`job.end_sesno`
-        // 是入队时的预期上界，冻结重扫之后可能已经不是它了。
-        let end_sesno = batch.as_ref().map_or(job.end_sesno, |b| b.end_sesno);
-        publish_sync(mgr, job, end_sesno).await;
-    }
-
     // 整库房间重算的接力（`RoomOnly`，d-819 / ADR-073 D13）：规划器排了 `RoomOnly` 工作项（本窗碰了
     // 房间定义族），或开工前对齐换了房间代号。真跑在执行体收尾段——本批根刷盘之后（那时本库没有
     // 第二个写者），这里只把「要不要、为什么」交出去。模型半边没跑 / 本批没收口就不跑。
@@ -6037,26 +6028,6 @@ fn assert_refresh_candidate_snapshot_contract() {
         .unwrap_or(source);
     assert!(body.contains("FrozenSource::capture(&job.path)"));
     assert!(body.contains("frozen: Some(frozen)"));
-}
-
-/// 数据批次成功后的异地同步发布（与旧 `execute_incr_update` 成功路径对齐）。
-#[cfg(feature = "mqtt")]
-async fn publish_sync(mgr: &Arc<AiosDBManager>, job: &FrozenBatch, _end_sesno: i32) {
-    use crate::data_interface::sync_publisher::SyncPublisher;
-
-    let publisher = SyncPublisher::new(mgr.mqtt_client.clone());
-    let outcome = publisher.publish_file(&job.path, job.dbnum).await;
-    for error in &outcome.errors {
-        println!("SyncPublisher 错误: {error}");
-    }
-    if !outcome.published.is_empty() || !outcome.skipped.is_empty() {
-        println!(
-            "SyncPublisher(batch dbnum={}): published={}, skipped={}",
-            job.dbnum,
-            outcome.published.len(),
-            outcome.skipped.len()
-        );
-    }
 }
 
 #[cfg(test)]

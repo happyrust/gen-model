@@ -234,6 +234,8 @@ pub(crate) struct Site {
     watchdog: Mutex<Watchdog>,
     /// 存 `watchdog.json` 一次一个：执行任务和开关、恢复的接口都会存，后存的那份不能被先存的盖掉。
     watchdog_save: tokio::sync::Mutex<()>,
+    /// 模拟站点的协同状态（规范 046）。真站点的协同走后端，不用这份。
+    pub(crate) collab_mock: Mutex<crate::collab::MockState>,
 }
 
 impl Site {
@@ -258,6 +260,7 @@ impl Site {
             stack_tail: Mutex::new(FileTail::new(site_paths::stack_log_dir(&root))),
             watchdog: Mutex::new(watchdog),
             watchdog_save: tokio::sync::Mutex::new(()),
+            collab_mock: Mutex::new(crate::collab::MockState::default()),
             root,
         }
     }
@@ -265,6 +268,10 @@ impl Site {
     /// 是不是安装根那个站点（默认站点）。
     pub(crate) fn is_default(&self) -> bool {
         self.name.is_none()
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
     }
 
     /// 代理自己的日志里提到这个站点的事（任务开始、结束之类）时放在最前面的一段：任务号各站点各编各的，不写明分不清。
@@ -477,7 +484,7 @@ impl Shared {
         lock(&site.logs).push(src, t, level, text)
     }
 
-    fn audit(&self, req: &Request, action: &str, args: serde_json::Value, job_id: Option<u64>, confirm: Option<bool>, result: &str) {
+    pub(crate) fn audit(&self, req: &Request, action: &str, args: serde_json::Value, job_id: Option<u64>, confirm: Option<bool>, result: &str) {
         let entry = AuditEntry {
             t: timefmt::now_iso(),
             from_ip: req.peer.ip().to_string(),
@@ -994,8 +1001,42 @@ pub(crate) async fn start_agent_with_guard(
         shared.agent_log(LogLevel::Error, format!("照登记表建站点时出了异常（{e}）：没建起来的站点这次用不了，登记表没有动"));
     }
 
+    let boot = shared.clone();
+    match tokio::task::spawn_blocking(move || crate::broker::ensure_desired(&boot.cfg.root)).await {
+        Ok(Some(e)) => shared.agent_log(LogLevel::Warn, format!("协同 broker 没有起来：{e}（每 60 秒再试一次）")),
+        Ok(None) => {}
+        Err(e) => shared.agent_log(LogLevel::Error, format!("协同 broker 恢复任务异常：{e}")),
+    }
+    let broker_task = tokio::spawn(broker_retry_loop(shared.clone(), shutdown_rx.clone()));
     let accept = tokio::spawn(accept_loop(shared.clone(), listener, listen_ctrl_rx, shutdown_rx));
-    Ok(AgentHandle { addr, shared, shutdown_tx, tasks: vec![pump, accept] })
+    Ok(AgentHandle { addr, shared, shutdown_tx, tasks: vec![pump, accept, broker_task] })
+}
+
+/// `desired = running` 但进程不在时，每 60 秒再拉一次。同一种失败只记一次日志，免得刷屏。
+async fn broker_retry_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
+    let mut logged = String::new();
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+        }
+        if *shutdown.borrow() {
+            return;
+        }
+        let root = sh.cfg.root.clone();
+        match tokio::task::spawn_blocking(move || crate::broker::ensure_desired(&root)).await {
+            Ok(Some(e)) if e != logged => {
+                sh.agent_log(LogLevel::Warn, format!("协同 broker 没有起来：{e}"));
+                logged = e;
+            }
+            Ok(None) if !logged.is_empty() => {
+                sh.agent_log(LogLevel::Info, "协同 broker 起来了");
+                logged.clear();
+            }
+            Err(e) => sh.agent_log(LogLevel::Error, format!("协同 broker 恢复任务异常：{e}")),
+            _ => {}
+        }
+    }
 }
 
 /// 照登记表把安装根以外的站点建起来。起代理时没给后端工厂的不建：那样的代理只有安装根这一个站点。
@@ -1499,6 +1540,12 @@ fn parse_body<T: serde::de::DeserializeOwned>(req: &Request) -> Result<T, Respon
 
 /// 每个路径允许的方法（给 405 用）。
 fn allowed(segs: &[&str]) -> Option<&'static str> {
+    if let Some(allow) = crate::collab::method_allow(segs) {
+        return Some(allow);
+    }
+    if let Some(allow) = crate::broker::method_allow(segs) {
+        return Some(allow);
+    }
     Some(match segs {
         [] | ["index.html"] | ["dashboard"] => "GET",
         ["v1", "auth", "login"] | ["v1", "auth", "logout"] => "POST",
@@ -1543,8 +1590,8 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
     // 带站点的写法（`req.path` 已经去掉了站点那一段）：先认出是哪个站点，往下和不带站点走同一张路由表。
     let site = match req.site.as_deref() {
         None => sh.default_site.clone(),
-        // `/v1/ping`、`/v1/sites…`、`/v1/auth…` 答的是代理自己，没有带站点的写法
-        Some(_) if matches!(segs.as_slice(), ["v1", "ping"] | ["v1", "sites", ..] | ["v1", "auth", ..]) => return err(404, code::NOT_FOUND, "没有这个端点"),
+        // `/v1/ping`、`/v1/sites…`、`/v1/auth…`、`/v1/broker…` 答的是代理自己，没有带站点的写法
+        Some(_) if matches!(segs.as_slice(), ["v1", "ping"] | ["v1", "sites", ..] | ["v1", "auth", ..] | ["v1", "broker", ..]) => return err(404, code::NOT_FOUND, "没有这个端点"),
         Some(seg) => match site_by_segment(sh, seg).await {
             Ok(site) => site,
             Err(resp) => return resp,
@@ -1634,6 +1681,11 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
             Err(r) => r,
         },
         (_, ["v1", "debug", ..]) if !mock => err(404, code::NOT_FOUND, "没有这个端点"),
+        (_, ["v1", "collab", ..]) => {
+            let label = if let Some(n) = &site.name { n.clone() } else { site_name(site).await };
+            crate::collab::handle(sh, site, &req, &label).await
+        }
+        (_, ["v1", "broker", ..]) => crate::broker::handle(sh, &req).await,
         // 自动升级（设计第 4 节）：现状、随机数、会话与清单、传内容、历史
         (_, ["v1", "upgrade", ..]) => {
             let route_res = upgrade::parse_route(m, &segs, |k| req.query(k).map(|s| s.to_string()));
@@ -1692,6 +1744,8 @@ async fn site_by_segment(sh: &Arc<Shared>, seg: &str) -> Result<Arc<Site>, Respo
 struct SiteSeen {
     /// 站点名字（= 工程名）：状态说还没配置是空串；状态里没带工程名是 `None`。
     name: Option<String>,
+    /// 工程代号。`Some` 是快照已经能确定的（没配置时是空串）；`None` 表示快照没带工程，改读配置文件。
+    code: Option<String>,
     /// 四个服务的端口，顺序同 `SvcName::ALL`；状态里没有的是 0。
     ports: [u16; 4],
     services: proto::SiteServiceCount,
@@ -1701,10 +1755,18 @@ struct SiteSeen {
 fn site_seen(site: &Site) -> Option<SiteSeen> {
     let snap = read(&site.snap);
     let st = snap.stack.as_ref()?;
-    let name = if st.first_run { Some(String::new()) } else { st.project.as_ref().map(|p| p.name.trim().to_string()).filter(|n| !n.is_empty()) };
+    let (name, code) = if st.first_run {
+        (Some(String::new()), Some(String::new()))
+    } else if let Some(p) = st.project.as_ref() {
+        let trimmed = p.name.trim();
+        let name = if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
+        (name, Some(p.code.trim().to_string()))
+    } else {
+        (None, None)
+    };
     let ports = SvcName::ALL.map(|svc| st.service(svc).map_or(0, |s| s.port));
     let count = |ok_only: bool| st.services.iter().filter(|s| s.enabled && (!ok_only || s.state == proto::SvcState::Ok)).count() as u32;
-    Some(SiteSeen { name, ports, services: proto::SiteServiceCount { enabled: count(false), ok: count(true) } })
+    Some(SiteSeen { name, code, ports, services: proto::SiteServiceCount { enabled: count(false), ok: count(true) } })
 }
 
 /// 一个站点现在的名字（= 它的工程名）；还没配置是空串。
@@ -1726,9 +1788,10 @@ fn site_summary(site: &Site, dir: &str) -> proto::SiteSummary {
     let is_default = site.is_default();
     let seen = site_seen(site);
     let mut name = seen.as_ref().and_then(|s| s.name.clone());
+    let mut code = seen.as_ref().and_then(|s| s.code.clone());
     let mut ports = seen.as_ref().map_or([0; 4], |s| s.ports);
-    if name.is_none() || ports.contains(&0) {
-        // 状态里没有的（还没采到；没带工程名；哪个服务没带端口）读它自己的配置
+    if name.is_none() || code.is_none() || ports.contains(&0) {
+        // 状态里没有的（还没采到；没带工程名或工程代号；哪个服务没带端口）读它自己的配置
         let claim = sites::read_claim(&site.root, is_default);
         for (port, from_config) in ports.iter_mut().zip(claim.ports) {
             if *port == 0 {
@@ -1737,6 +1800,9 @@ fn site_summary(site: &Site, dir: &str) -> proto::SiteSummary {
         }
         if name.is_none() {
             name = Some(claim.name);
+        }
+        if code.is_none() {
+            code = Some(claim.code);
         }
     }
     let project = name.unwrap_or_default();
@@ -1748,6 +1814,7 @@ fn site_summary(site: &Site, dir: &str) -> proto::SiteSummary {
         ports: Some(proto::SitePorts { database: ports[0], backend: ports[1], rs_server: ports[2], frontend: ports[3] }),
         version: sites::installed_version(&site.root),
         services: seen.map(|s| s.services),
+        code: code.unwrap_or_default(),
     }
 }
 
@@ -1761,7 +1828,7 @@ async fn h_sites(sh: &Arc<Shared>) -> Response {
         for (name, dir, site) in others {
             list.push(match site {
                 Some(site) => site_summary(&site, &dir),
-                None => proto::SiteSummary { name, is_default: false, state: proto::SiteState::Missing, dir, ports: None, version: String::new(), services: None },
+                None => proto::SiteSummary { name, is_default: false, state: proto::SiteState::Missing, dir, ports: None, version: String::new(), services: None, code: String::new() },
             });
         }
         list
@@ -2744,6 +2811,12 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         "refresh",
         // 服务守护（规范 045）：快照里有 `watchdog` 一节，有开关和恢复的接口。守护每个站点各有一份，哪个站点都报。
         proto::CAP_WATCHDOG,
+        // 异地协同（规范 046）：每个站点都能转发 `/v1/collab/*`。后端支不支持看那个接口的结果，不看这项。
+        proto::CAP_COLLAB,
+        // 协同实况（规范 047）：`GET /v1/collab/activity`。每个站点都报，不进下面的 `default_only`。
+        proto::CAP_COLLAB_ACTIVITY,
+        // 机器级 broker。只对默认站点报，带着别的站点来问时下面会拿掉。
+        proto::CAP_BROKER,
         // 自动升级（设计 4.1）：有这一项 = 代理有 /v1/upgrade/* 的端点；开没开看 inventory 的 enabled。
         proto::CAP_UPGRADE,
         // 交清单时只要「这次真要换、盘上又没有」的内容（设计 4.4）。面板看到它才敢直接交整份清单。
@@ -2765,7 +2838,7 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
     }
     if !site.is_default() {
         // 这几项带着别的站点来一律被拒绝（[`default_site_only`]），就不报
-        let default_only = ["services.versions", "services.push", proto::CAP_UPGRADE, proto::CAP_UPGRADE_SKIP_INSTALLED];
+        let default_only = ["services.versions", "services.push", proto::CAP_UPGRADE, proto::CAP_UPGRADE_SKIP_INSTALLED, proto::CAP_BROKER];
         caps.retain(|c| !default_only.contains(&c.as_str()));
     }
     let listen_addr = sh.listen_addr();
@@ -3664,38 +3737,6 @@ async fn h_config_services(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) ->
         }
         Err(e) => err(500, code::INTERNAL, format!("保存端口配置失败：{e}")),
     }
-}
-
-/// 向本机后端发一个短 HTTP/1.1 请求（JSON 请求体），返回 `(HTTP 状态码, 响应正文)`。
-async fn send_backend_json(method: &str, port: u16, path: &str, body: &str, read_timeout: Duration) -> Result<(u16, String), String> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let addr = format!("127.0.0.1:{port}");
-    let mut stream = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(&addr))
-        .await
-        .map_err(|_| format!("连接后端 {addr} 超时"))?
-        .map_err(|e| format!("连接后端 {addr} 失败：{e}"))?;
-    let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    tokio::time::timeout(Duration::from_secs(5), stream.write_all(req.as_bytes()))
-        .await
-        .map_err(|_| "向后端发送请求超时".to_string())?
-        .map_err(|e| format!("向后端发送请求失败：{e}"))?;
-    let mut buf = Vec::with_capacity(4096);
-    tokio::time::timeout(read_timeout, stream.read_to_end(&mut buf))
-        .await
-        .map_err(|_| "等待后端响应超时".to_string())?
-        .map_err(|e| format!("读取后端响应失败：{e}"))?;
-    let mut headers = [httparse::EMPTY_HEADER; 32];
-    let mut resp = httparse::Response::new(&mut headers);
-    let body_start = match resp.parse(&buf) {
-        Ok(httparse::Status::Complete(n)) => n,
-        _ => return Err("后端返回了无法解析的 HTTP 响应".to_string()),
-    };
-    let status = resp.code.unwrap_or(500);
-    let text = String::from_utf8_lossy(&buf[body_start..]).to_string();
-    Ok((status, text))
 }
 
 /// `PUT /v1/config/rooms`：单独修改房间开关与认定规则，**不要求停止服务或重新部署**。
@@ -4779,4 +4820,37 @@ mod create_site_tests {
         assert!(!ok);
         assert_eq!(text.chars().count(), 200, "太长的截掉");
     }
+}
+
+/// 向本机后端发一个短 HTTP/1.1 请求（JSON 请求体），返回 `(HTTP 状态码, 响应正文)`。
+/// `path` 可以带查询串。只连 `127.0.0.1`。
+pub(crate) async fn send_backend_json(method: &str, port: u16, path: &str, body: &str, read_timeout: Duration) -> Result<(u16, String), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let addr = format!("127.0.0.1:{port}");
+    let mut stream = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(&addr))
+        .await
+        .map_err(|_| format!("连接后端 {addr} 超时"))?
+        .map_err(|e| format!("连接后端 {addr} 失败：{e}"))?;
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    tokio::time::timeout(Duration::from_secs(5), stream.write_all(req.as_bytes()))
+        .await
+        .map_err(|_| "向后端发送请求超时".to_string())?
+        .map_err(|e| format!("向后端发送请求失败：{e}"))?;
+    let mut buf = Vec::with_capacity(4096);
+    tokio::time::timeout(read_timeout, stream.read_to_end(&mut buf))
+        .await
+        .map_err(|_| "等待后端响应超时".to_string())?
+        .map_err(|e| format!("读取后端响应失败：{e}"))?;
+    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut resp = httparse::Response::new(&mut headers);
+    let body_start = match resp.parse(&buf) {
+        Ok(httparse::Status::Complete(n)) => n,
+        _ => return Err("后端返回了无法解析的 HTTP 响应".to_string()),
+    };
+    let status = resp.code.unwrap_or(500);
+    let text = String::from_utf8_lossy(&buf[body_start..]).to_string();
+    Ok((status, text))
 }

@@ -26,7 +26,7 @@ use axum::Router;
 use axum::extract::{ConnectInfo, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -1066,6 +1066,34 @@ async fn setup_mode_health(State(reason): State<&'static str>) -> Json<serde_jso
     }))
 }
 
+/// 设置模式没有协同运行时。部署代理若把 fallback 的 200 健康 JSON 当成协同正常应答，
+/// 会误判站点已就绪。所有方法都回 503 和标准错误体。
+async fn setup_mode_collab_unavailable() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "code": "collab.setup_mode",
+            "message": "后端处于设置模式，协同服务未就绪",
+            "detail": "请先完成工程配置并正常启动后端",
+        })),
+    )
+        .into_response()
+}
+
+fn setup_mode_shell(reason: &'static str) -> Router {
+    Router::new()
+        .route("/api/v1/health", get(setup_mode_health))
+        .route("/", get(setup_mode_health))
+        .route("/api/v1/collab", any(setup_mode_collab_unavailable))
+        .route("/api/v1/collab/{*rest}", any(setup_mode_collab_unavailable))
+        .fallback(get(setup_mode_health))
+        .with_state(reason)
+}
+
+fn setup_mode_app(ctx: SetupCtx, reason: &'static str) -> Router {
+    router(ctx).merge(setup_mode_shell(reason))
+}
+
 /// 设置模式：不连库、不扫描、不起 watcher/队列，只绑 HTTP 供向导。配置修好、
 /// restart 口交接之后，新进程走正常启动，这里就再也进不来了。
 pub async fn run_setup_mode(reason: String) -> anyhow::Result<()> {
@@ -1084,14 +1112,7 @@ pub async fn run_setup_mode(reason: String) -> anyhow::Result<()> {
     let ctx = SetupCtx::new("setup", ui_root, bound_port);
     let reason_static: &'static str = Box::leak(reason.into_boxed_str());
 
-    let app = router(ctx)
-        .merge(
-            Router::new()
-                .route("/api/v1/health", get(setup_mode_health))
-                .route("/", get(setup_mode_health))
-                .fallback(get(setup_mode_health))
-                .with_state(reason_static),
-        );
+    let app = setup_mode_app(ctx, reason_static);
 
     println!("*** 设置模式：{reason_static} ***");
     println!(
@@ -1764,5 +1785,58 @@ room_key_word = ["-RM"]
         assert_eq!(state_ready["room_gate"]["passed"], json!(true));
         assert!(setup_complete(ConnectInfo(peer), State(ctx), None).await.is_ok());
         assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn setup_mode_collab_routes_are_unavailable() {
+        use axum::body::to_bytes;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = SetupCtx {
+            mode: "setup",
+            config_path: dir.path().join("DbOption.toml"),
+            ui_root: dir.path().join("web"),
+            bound_port: Some(1),
+        };
+        let app = setup_mode_app(ctx, "project_path missing");
+        for (method, uri) in [
+            ("GET", "/api/v1/collab/status"),
+            ("PUT", "/api/v1/collab/config"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{method} {uri}"
+            );
+            let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["code"], "collab.setup_mode", "{body}");
+            assert_eq!(body["message"], "后端处于设置模式，协同服务未就绪");
+            assert_eq!(body["detail"], "请先完成工程配置并正常启动后端");
+        }
+
+        let health = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/health")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
     }
 }

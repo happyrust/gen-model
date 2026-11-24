@@ -722,9 +722,9 @@ async fn registered_sites_run_side_by_side() {
     assert_eq!(list.len(), 4, "{list:?}");
     assert_eq!((list[0].name.as_str(), list[0].is_default, list[0].state, list[0].dir.as_str(), list[0].services), (MOCK_SITE, true, SiteState::Configured, "", count(4)));
     // 端口、版本读的是各站点自己的文件；这两个站点的后端起来时服务都停着。这几个名字推出来的文件夹名就是名字本身
-    let a = proto::SiteSummary { name: site_a.into(), is_default: false, state: SiteState::Configured, dir: site_a.into(), ports: Some(a_ports), version: "0.1.50".into(), services: count(0) };
-    let gone = proto::SiteSummary { name: site_gone.into(), is_default: false, state: SiteState::Missing, dir: site_gone.into(), ports: None, version: String::new(), services: None };
-    let b = proto::SiteSummary { name: site_b.into(), is_default: false, state: SiteState::Configured, dir: site_b.into(), ports: Some(b_ports), version: String::new(), services: count(0) };
+    let a = proto::SiteSummary { name: site_a.into(), is_default: false, state: SiteState::Configured, dir: site_a.into(), ports: Some(a_ports), version: "0.1.50".into(), services: count(0), code: "1516".into() };
+    let gone = proto::SiteSummary { name: site_gone.into(), is_default: false, state: SiteState::Missing, dir: site_gone.into(), ports: None, version: String::new(), services: None, code: String::new() };
+    let b = proto::SiteSummary { name: site_b.into(), is_default: false, state: SiteState::Configured, dir: site_b.into(), ports: Some(b_ports), version: String::new(), services: count(0), code: "1516".into() };
     assert_eq!(list[1..].to_vec(), vec![a, gone, b]);
 
     // 状态：各站点答各自的工程名、端口和服务；名字不分大小写，默认站点照旧能用它的工程名找到
@@ -836,7 +836,7 @@ async fn registered_sites_run_side_by_side() {
     let plain: proto::AgentInfo = get(addr, "/v1/info").await.json();
     let at_a: proto::AgentInfo = get(addr, &format!("{pa}/info")).await.json();
     assert_eq!((&at_a.instance, at_a.mock, at_a.root.as_str()), (&plain.instance, true, a_root.display().to_string().as_str()));
-    let default_only = ["services.versions", "services.push", proto::CAP_UPGRADE, proto::CAP_UPGRADE_SKIP_INSTALLED];
+    let default_only = ["services.versions", "services.push", proto::CAP_UPGRADE, proto::CAP_UPGRADE_SKIP_INSTALLED, proto::CAP_BROKER];
     assert!(default_only.iter().all(|cap| plain.caps.iter().any(|c| c.as_str() == *cap)), "{:?}", plain.caps);
     let kept: Vec<String> = plain.caps.iter().filter(|c| !default_only.contains(&c.as_str())).cloned().collect();
     assert_eq!(at_a.caps, kept, "别的能力和默认站点一样（都是模拟后端）");

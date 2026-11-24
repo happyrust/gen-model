@@ -515,7 +515,7 @@ async fn a_second_site_is_created_and_runs_on_its_own() {
     let count = |ok: u32| Some(proto::SiteServiceCount { enabled: 4, ok });
     assert_eq!(list.len(), 2, "{list:?}");
     assert_eq!((list[0].name.as_str(), list[0].is_default, list[0].services), (MOCK_SITE, true, count(4)));
-    let listed = proto::SiteSummary { name: site.into(), is_default: false, state: SiteState::Configured, dir: site.into(), ports: Some(site_ports(ports)), version: VERSION.into(), services: count(4) };
+    let listed = proto::SiteSummary { name: site.into(), is_default: false, state: SiteState::Configured, dir: site.into(), ports: Some(site_ports(ports)), version: VERSION.into(), services: count(4), code: "1516".into() };
     assert_eq!(list[1], listed);
 
     // 停新站点：只停它自己的

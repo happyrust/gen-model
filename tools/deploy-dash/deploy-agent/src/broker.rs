@@ -1,0 +1,1249 @@
+//! 机器级 mosquitto（规范 046 第 8.3.4 节）。
+//!
+//! 程序在 `<安装根>\bin\mosquitto\`，配置、口令文件、ACL、持久化在 `<安装根>\run\broker\`（升级不覆盖），
+//! 日志在 `<安装根>\logs\broker.log`。口令只在调用 `mosquitto_passwd` 时出现在它的参数里，不进 `broker.json`、
+//! 不进日志、不进审计。进程跟代理不是一路：代理退出不带它走；`desired = running` 时代理起来会再拉起。
+
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+use serde::Serialize;
+
+use crate::http::{Request, Response};
+use crate::server::Shared;
+use crate::timefmt;
+use crate::{AGENT_VERSION, proto};
+
+const SCHEMA: u32 = 1;
+const DEFAULT_PORT: u16 = 1883;
+const DEFAULT_BIND: &str = "0.0.0.0";
+
+fn gate() -> &'static Mutex<()> {
+    static G: OnceLock<Mutex<()>> = OnceLock::new();
+    G.get_or_init(|| Mutex::new(()))
+}
+
+fn lock() -> std::sync::MutexGuard<'static, ()> {
+    gate().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn mosquitto_dir(root: &Path) -> PathBuf {
+    root.join("bin").join("mosquitto")
+}
+
+pub fn mosquitto_exe(root: &Path) -> PathBuf {
+    mosquitto_dir(root).join("mosquitto.exe")
+}
+
+fn passwd_exe(root: &Path) -> PathBuf {
+    mosquitto_dir(root).join("mosquitto_passwd.exe")
+}
+
+fn broker_dir(root: &Path) -> PathBuf {
+    root.join("run").join("broker")
+}
+
+fn conf_path(root: &Path) -> PathBuf {
+    broker_dir(root).join("mosquitto.conf")
+}
+
+fn passwd_path(root: &Path) -> PathBuf {
+    broker_dir(root).join("passwd")
+}
+
+fn acl_path(root: &Path) -> PathBuf {
+    broker_dir(root).join("acl")
+}
+
+fn data_dir(root: &Path) -> PathBuf {
+    broker_dir(root).join("data")
+}
+
+fn state_path(root: &Path) -> PathBuf {
+    broker_dir(root).join("broker.json")
+}
+
+fn log_path(root: &Path) -> PathBuf {
+    root.join("logs").join("broker.log")
+}
+
+fn err_path(root: &Path) -> PathBuf {
+    root.join("logs").join("broker.err")
+}
+
+/// 账号名：`collab-<group_id>`，`group_id` 原样，不改大小写。
+pub fn username_for(group_id: &str) -> String {
+    format!("collab-{group_id}")
+}
+
+/// ACL：每个账号一行 `user` 加两行 `topic`，此外什么都没有（规范 8.2）。
+pub fn render_acl(accounts: &[proto::BrokerAccount]) -> String {
+    let mut out = String::new();
+    for a in accounts {
+        out.push_str("user ");
+        out.push_str(&a.username);
+        out.push('\n');
+        out.push_str("topic readwrite Sync/E3d/");
+        out.push_str(&a.group_id);
+        out.push('\n');
+        out.push_str("topic readwrite Sync/E3d/");
+        out.push_str(&a.group_id);
+        out.push_str("/#\n");
+    }
+    out
+}
+
+/// mosquitto 2.1 把配置值里的引号当成路径的一部分，所以这里只把反斜杠换成正斜杠，不加引号。
+fn slash_path(path: &Path) -> String {
+    path.display().to_string().replace('\\', "/")
+}
+
+fn slash_dir(path: &Path) -> String {
+    let mut s = slash_path(path);
+    if !s.ends_with('/') {
+        s.push('/');
+    }
+    s
+}
+
+/// mosquitto.conf。路径用正斜杠。2.1 不剥配置值上的引号，加了引号反而打不开文件。
+pub fn render_conf(bind: &str, port: u16, passwd: &Path, acl: &Path, data: &Path, log: &Path) -> String {
+    format!(
+        "listener {port} {bind}\nallow_anonymous false\npassword_file {pw}\nacl_file {acl}\npersistence true\npersistence_location {data}\nlog_dest file {log}\n",
+        pw = slash_path(passwd),
+        acl = slash_path(acl),
+        data = slash_dir(data),
+        log = slash_path(log),
+    )
+}
+
+pub fn firewall_for(port: u16) -> proto::BrokerFirewall {
+    let rule_name = format!("AiosCollabBroker-{port}");
+    let command = format!("netsh advfirewall firewall add rule name=\"{rule_name}\" dir=in action=allow protocol=TCP localport={port}");
+    proto::BrokerFirewall { rule_name, command }
+}
+
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+struct FileState {
+    schema: u32,
+    desired: String,
+    bind: String,
+    port: u16,
+    accounts: Vec<proto::BrokerAccount>,
+    #[serde(default)]
+    pid: Option<u32>,
+    #[serde(default)]
+    started_at: Option<String>,
+    /// 进程创建时间（Windows FILETIME）。和 pid 一起核对是不是还是当初拉起的那一个。
+    #[serde(default)]
+    started_ticks: u64,
+    #[serde(default)]
+    last_error: Option<String>,
+}
+
+impl Default for FileState {
+    fn default() -> Self {
+        Self {
+            schema: SCHEMA,
+            desired: "stopped".into(),
+            bind: DEFAULT_BIND.into(),
+            port: DEFAULT_PORT,
+            accounts: Vec::new(),
+            pid: None,
+            started_at: None,
+            started_ticks: 0,
+            last_error: None,
+        }
+    }
+}
+
+impl FileState {
+    fn normalize(mut self) -> Self {
+        if self.schema == 0 {
+            self.schema = SCHEMA;
+        }
+        if self.desired != "running" {
+            self.desired = "stopped".into();
+        }
+        if self.bind.trim().is_empty() {
+            self.bind = DEFAULT_BIND.into();
+        }
+        if self.port == 0 {
+            self.port = DEFAULT_PORT;
+        }
+        self
+    }
+}
+
+fn load(root: &Path) -> FileState {
+    let path = state_path(root);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FileState::default(),
+        Err(e) => {
+            let mut s = FileState::default();
+            s.last_error = Some(format!("读不了 broker.json：{e}"));
+            return s;
+        }
+    };
+    match serde_json::from_str::<FileState>(text.trim_start_matches('\u{feff}')) {
+        Ok(s) if s.schema > SCHEMA => {
+            let mut bad = FileState::default();
+            bad.last_error = Some(format!("broker.json 的格式版本是 {}，本代理只认 {SCHEMA}", s.schema));
+            bad
+        }
+        Ok(s) => s.normalize(),
+        Err(e) => {
+            let mut bad = FileState::default();
+            bad.last_error = Some(format!("broker.json 读不懂：{e}"));
+            bad
+        }
+    }
+}
+
+fn save(root: &Path, state: &FileState) -> Result<(), String> {
+    let path = state_path(root);
+    let text = serde_json::to_string_pretty(state).map_err(|e| format!("生成不了 broker.json：{e}"))?;
+    atomic_write(&path, text.as_bytes())
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("建不了目录 {}：{e}", dir.display()))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let write = || -> std::io::Result<()> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    };
+    write().map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("写不进 {}：{e}", path.display())
+    })
+}
+
+struct Fail {
+    status: u16,
+    code: &'static str,
+    message: String,
+}
+
+impl Fail {
+    fn new(status: u16, code: &'static str, message: impl Into<String>) -> Self {
+        Self { status, code, message: message.into() }
+    }
+}
+
+fn installed(root: &Path) -> bool {
+    mosquitto_exe(root).is_file()
+}
+
+fn require_installed(root: &Path) -> Result<(), Fail> {
+    if installed(root) && passwd_exe(root).is_file() {
+        Ok(())
+    } else if installed(root) {
+        Err(Fail::new(409, proto::error_code::BROKER_NOT_INSTALLED, "包里有 mosquitto.exe，但没有 mosquitto_passwd.exe，建不了账号"))
+    } else {
+        Err(Fail::new(409, proto::error_code::BROKER_NOT_INSTALLED, "发布包里没有 bin\\mosquitto\\mosquitto.exe"))
+    }
+}
+
+fn require_broker_exe(root: &Path) -> Result<(), Fail> {
+    if installed(root) {
+        Ok(())
+    } else {
+        Err(Fail::new(409, proto::error_code::BROKER_NOT_INSTALLED, "发布包里没有 bin\\mosquitto\\mosquitto.exe"))
+    }
+}
+
+fn check_bind(bind: &str) -> Result<(), Fail> {
+    if bind.is_empty() || bind.len() > 255 || bind.chars().any(|c| c.is_whitespace() || c == '/' || c == '\\' || c == '"') || bind.contains("://") {
+        return Err(Fail::new(400, proto::error_code::BAD_REQUEST, "bind 只能是主机名或 IP，不能带空格、斜杠"));
+    }
+    Ok(())
+}
+
+fn check_port(port: u16) -> Result<(), Fail> {
+    if port == 0 {
+        Err(Fail::new(400, proto::error_code::BAD_REQUEST, "端口要在 1–65535"))
+    } else {
+        Ok(())
+    }
+}
+
+/// `GET /v1/broker/status?port=`。空着、非数字、0 都拒绝；不传这个参数时状态接口保持原样。
+fn parse_probe_port(raw: &str) -> Result<u16, Fail> {
+    match raw.parse::<u16>() {
+        Ok(port) if port > 0 => Ok(port),
+        _ => Err(Fail::new(400, "invalid_input", "查询参数 port 要是 1–65535 的整数")),
+    }
+}
+
+fn check_group_id(group_id: &str) -> Result<(), Fail> {
+    if proto::is_ident(group_id) {
+        Ok(())
+    } else {
+        Err(Fail::new(400, proto::error_code::BAD_REQUEST, "group_id 只能是字母或数字开头，后面可加字母、数字、_、-，最长 32 个字符"))
+    }
+}
+
+fn scrub(text: String, secret: &str) -> String {
+    if secret.is_empty() { text } else { text.replace(secret, "••••") }
+}
+
+fn run_passwd(root: &Path, args: &[&str], secret: &str) -> Result<(), String> {
+    let exe = passwd_exe(root);
+    let mut cmd = Command::new(&exe);
+    cmd.args(args).current_dir(exe.parent().unwrap_or(Path::new("."))).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().map_err(|e| scrub(format!("起不了 mosquitto_passwd：{e}"), secret))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    let out_s = String::from_utf8_lossy(&out.stdout);
+    let code = out.status.code().unwrap_or(1);
+    Err(scrub(format!("mosquitto_passwd 退出码 {code}：{}{}", err.trim(), out_s.trim()), secret))
+}
+
+fn write_passwd(root: &Path, username: &str, password: &str) -> Result<(), String> {
+    std::fs::create_dir_all(broker_dir(root)).map_err(|e| format!("建不了 broker 目录：{e}"))?;
+    let file = passwd_path(root);
+    let file_s = file.display().to_string();
+    let create = !file.is_file() || std::fs::metadata(&file).map(|m| m.len() == 0).unwrap_or(true);
+    if create {
+        run_passwd(root, &["-b", "-c", &file_s, username, password], password)
+    } else {
+        run_passwd(root, &["-b", &file_s, username, password], password)
+    }
+}
+
+fn delete_passwd_user(root: &Path, username: &str) -> Result<(), String> {
+    let file = passwd_path(root);
+    if !file.is_file() {
+        return Ok(());
+    }
+    let file_s = file.display().to_string();
+    // 用户不在文件里时 mosquitto_passwd -D 会失败：账号账本已经删了，口令文件里没有也不算失败。
+    match run_passwd(root, &["-D", &file_s, username], "") {
+        Ok(()) => Ok(()),
+        Err(e) if e.contains("not found") || e.contains("找不到") => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn status_of(root: &Path, state: &FileState, probe: Option<u16>) -> proto::BrokerStatus {
+    let exe = mosquitto_exe(root);
+    let running = process_is_ours(state);
+    // 不带 ?port= 时仍看已保存端口，自己的进程占着不算占用。
+    // 带了别的端口就探测那个端口；问的正是自己正在听的端口则 port_owner 留空。
+    let target = probe.unwrap_or(state.port);
+    let port_owner = if probe.is_some() && running && target == state.port {
+        None
+    } else {
+        win::listener_on(target).filter(|o| !running || state.pid != Some(o.pid))
+    };
+    proto::BrokerStatus {
+        schema: SCHEMA,
+        agent_version: AGENT_VERSION.into(),
+        installed: exe.is_file(),
+        version: if exe.is_file() { version_of(&exe) } else { String::new() },
+        running,
+        pid: running.then_some(state.pid).flatten(),
+        started_at: running.then(|| state.started_at.clone()).flatten(),
+        desired: state.desired.clone(),
+        bind: state.bind.clone(),
+        port: state.port,
+        port_owner,
+        accounts: state.accounts.clone(),
+        last_error: state.last_error.clone(),
+        firewall: firewall_for(state.port),
+    }
+}
+
+fn process_is_ours(state: &FileState) -> bool {
+    let Some(pid) = state.pid else { return false };
+    if state.started_ticks == 0 {
+        return false;
+    }
+    match win::query(pid) {
+        Some(info) => info.ticks == state.started_ticks && is_mosquitto_name(&info.name),
+        None => false,
+    }
+}
+
+fn is_mosquitto_name(name: &str) -> bool {
+    let name = name.rsplit(['\\', '/']).next().unwrap_or(name);
+    name.eq_ignore_ascii_case("mosquitto.exe") || name.eq_ignore_ascii_case("mosquitto")
+}
+
+fn stop_process(state: &mut FileState) -> bool {
+    let Some(pid) = state.pid else { return false };
+    if !process_is_ours(state) {
+        state.pid = None;
+        state.started_at = None;
+        state.started_ticks = 0;
+        return false;
+    }
+    let ok = win::kill(pid);
+    state.pid = None;
+    state.started_at = None;
+    state.started_ticks = 0;
+    ok
+}
+
+fn wait_until_free(port: u16, dying: Option<u32>) {
+    for _ in 0..20 {
+        match win::listener_on(port) {
+            None => return,
+            Some(o) if Some(o.pid) == dying => std::thread::sleep(Duration::from_millis(100)),
+            Some(_) => return,
+        }
+    }
+}
+
+fn port_taken(port: u16) -> Option<proto::PortOwner> {
+    win::listener_on(port)
+}
+
+fn start_process(root: &Path, state: &mut FileState) -> Result<(), String> {
+    require_broker_exe(root).map_err(|e| e.message)?;
+    if state.accounts.is_empty() {
+        return Err("先建账号".into());
+    }
+    if !passwd_path(root).is_file() {
+        return Err("口令文件不在，请重新保存账号".into());
+    }
+    if let Some(owner) = port_taken(state.port) {
+        let name = if owner.name.is_empty() { "程序名未知".into() } else { owner.name };
+        return Err(format!("端口 {} 被别的进程占着（pid {}，{name}）", state.port, owner.pid));
+    }
+    std::fs::create_dir_all(data_dir(root)).map_err(|e| format!("建不了 broker 数据目录：{e}"))?;
+    if let Some(dir) = log_path(root).parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("建不了日志目录：{e}"))?;
+    }
+    write_text(&acl_path(root), &render_acl(&state.accounts))?;
+    let conf = render_conf(&state.bind, state.port, &passwd_path(root), &acl_path(root), &data_dir(root), &log_path(root));
+    write_text(&conf_path(root), &conf)?;
+    let err_file = open_trunc(&err_path(root))?;
+    let exe = mosquitto_exe(root);
+    let pid = spawn_mosquitto(&exe, &conf_path(root), err_file)?;
+    std::thread::sleep(Duration::from_millis(400));
+    if !win::alive(pid) {
+        let why = std::fs::read_to_string(err_path(root)).unwrap_or_default();
+        let why = why.trim();
+        return Err(if why.is_empty() { format!("mosquitto 刚启动就退出了（pid {pid}）") } else { format!("mosquitto 刚启动就退出了：{}", clip(why, 400)) });
+    }
+    let ticks = win::query(pid).map(|i| i.ticks).unwrap_or(0);
+    if ticks == 0 || !win::query(pid).is_some_and(|i| is_mosquitto_name(&i.name)) {
+        let _ = win::kill(pid);
+        return Err("拉起了进程，但核对不上 mosquitto 的进程号和启动时间".into());
+    }
+    state.pid = Some(pid);
+    state.started_ticks = ticks;
+    state.started_at = Some(timefmt::now_iso());
+    state.last_error = None;
+    Ok(())
+}
+
+fn write_text(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("建不了目录 {}：{e}", dir.display()))?;
+    }
+    let mut f = File::create(path).map_err(|e| format!("写不了 {}：{e}", path.display()))?;
+    f.write_all(text.as_bytes()).map_err(|e| format!("写不了 {}：{e}", path.display()))?;
+    f.sync_all().map_err(|e| format!("写不了 {}：{e}", path.display()))
+}
+
+fn open_trunc(path: &Path) -> Result<File, String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("建不了目录 {}：{e}", dir.display()))?;
+    }
+    File::create(path).map_err(|e| format!("写不了 {}：{e}", path.display()))
+}
+
+fn clip(s: &str, n: usize) -> String {
+    let count = s.chars().count();
+    if count <= n { s.to_string() } else { s.chars().skip(count - n).collect() }
+}
+
+fn spawn_mosquitto(exe: &Path, conf: &Path, err_file: File) -> Result<u32, String> {
+    let run = |flags: u32| {
+        let mut cmd = Command::new(exe);
+        cmd.arg("-c").arg(conf).current_dir(exe.parent().unwrap_or(Path::new("."))).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::from(err_file.try_clone().map_err(|e| e.to_string())?));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(flags);
+        }
+        #[cfg(not(windows))]
+        let _ = flags;
+        cmd.spawn().map_err(|e| format!("起不了 mosquitto：{e}"))
+    };
+    #[cfg(windows)]
+    let flags = 0x0800_0000 | 0x0000_0008 | 0x0000_0200;
+    #[cfg(windows)]
+    let child = run(flags | 0x0100_0000).or_else(|_| run(flags))?;
+    #[cfg(not(windows))]
+    let child = run(0)?;
+    let pid = child.id();
+    drop(child);
+    Ok(pid)
+}
+
+fn version_of(exe: &Path) -> String {
+    if let Some(v) = version_cache(exe) {
+        return v;
+    }
+    let v = probe_version(exe);
+    if !v.is_empty() {
+        remember_version(exe, &v);
+    }
+    v
+}
+
+fn version_cache(exe: &Path) -> Option<String> {
+    let g = VERSIONS.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap_or_else(|e| e.into_inner());
+    g.iter().find(|(p, _)| p == exe).map(|(_, v)| v.clone())
+}
+
+fn remember_version(exe: &Path, v: &str) {
+    let mut g = VERSIONS.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = g.iter_mut().find(|(p, _)| p == exe) {
+        slot.1 = v.to_string();
+    } else {
+        g.push((exe.to_path_buf(), v.to_string()));
+    }
+}
+
+static VERSIONS: OnceLock<Mutex<Vec<(PathBuf, String)>>> = OnceLock::new();
+
+fn probe_version(exe: &Path) -> String {
+    let mut cmd = Command::new(exe);
+    cmd.arg("-h").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let Ok(mut child) = cmd.spawn() else { return String::new() };
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if started.elapsed() > Duration::from_secs(3) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(30)),
+            Err(_) => break,
+        }
+    }
+    let Ok(out) = child.wait_with_output() else { return String::new() };
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    parse_version(&text).unwrap_or_default()
+}
+
+fn parse_version(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let at = lower.find("version ")?;
+    let rest = text[at + "version ".len()..].trim();
+    let token: String = rest.split_whitespace().next()?.chars().take(32).collect();
+    if token.is_empty() { None } else { Some(token) }
+}
+
+/// 代理启动、以及每 60 秒：`desired = running` 且记的进程不在了就拉起。失败写 `last_error`，返回那句原因。
+pub fn ensure_desired(root: &Path) -> Option<String> {
+    let _g = lock();
+    let mut state = load(root);
+    if state.desired != "running" {
+        return None;
+    }
+    if process_is_ours(&state) {
+        if state.last_error.is_some() {
+            state.last_error = None;
+            let _ = save(root, &state);
+        }
+        return None;
+    }
+    if state.accounts.is_empty() {
+        let msg = "先建账号".to_string();
+        if state.last_error.as_deref() != Some(msg.as_str()) {
+            state.last_error = Some(msg.clone());
+            state.pid = None;
+            state.started_at = None;
+            state.started_ticks = 0;
+            let _ = save(root, &state);
+        }
+        return Some(msg);
+    }
+    match start_process(root, &mut state) {
+        Ok(()) => {
+            state.desired = "running".into();
+            state.last_error = None;
+            let _ = save(root, &state);
+            None
+        }
+        Err(e) => {
+            state.pid = None;
+            state.started_at = None;
+            state.started_ticks = 0;
+            state.last_error = Some(e.clone());
+            let _ = save(root, &state);
+            Some(e)
+        }
+    }
+}
+
+/// 换文件前停进程，不改 `desired`。真停了一个进程才回 `true`。
+pub fn quiesce(root: &Path) -> bool {
+    let _g = lock();
+    let mut state = load(root);
+    let stopped = stop_process(&mut state);
+    let _ = save(root, &state);
+    stopped
+}
+
+/// 换完文件：`desired = running` 就再拉起。没这个打算回 `Ok(false)`。
+pub fn resume(root: &Path) -> Result<bool, String> {
+    let _g = lock();
+    let mut state = load(root);
+    if state.desired != "running" {
+        return Ok(false);
+    }
+    if process_is_ours(&state) {
+        return Ok(false);
+    }
+    match start_process(root, &mut state) {
+        Ok(()) => {
+            state.last_error = None;
+            save(root, &state)?;
+            Ok(true)
+        }
+        Err(e) => {
+            state.last_error = Some(e.clone());
+            let _ = save(root, &state);
+            Err(e)
+        }
+    }
+}
+
+fn reload(root: &Path, state: &mut FileState) -> Result<bool, String> {
+    if !process_is_ours(state) {
+        return Ok(false);
+    }
+    let dying = state.pid;
+    let port = state.port;
+    stop_process(state);
+    wait_until_free(port, dying);
+    start_process(root, state)?;
+    Ok(true)
+}
+
+fn same_group(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+/// `GET/POST/PUT/DELETE /v1/broker/*`。调用方已经挡掉了带站点的路径。
+pub(crate) async fn handle(sh: &std::sync::Arc<Shared>, req: &Request) -> Response {
+    let segs: Vec<&str> = req.path.trim_end_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    let method = req.method.as_str();
+    let root = sh.cfg.root.clone();
+    let outcome = match (method, segs.as_slice()) {
+        ("GET", ["v1", "broker", "status"]) => status_resp(&root, req).await,
+        ("POST", ["v1", "broker", "start"]) => start_resp(sh, req, &root).await,
+        ("POST", ["v1", "broker", "stop"]) => stop_resp(sh, req, &root).await,
+        ("GET", ["v1", "broker", "accounts"]) => accounts_resp(&root).await,
+        ("PUT", ["v1", "broker", "accounts"]) => put_resp(sh, req, &root).await,
+        ("DELETE", ["v1", "broker", "accounts"]) => delete_resp(sh, req, &root).await,
+        _ => match method_allow(&segs) {
+            Some(allow) => err(405, proto::error_code::METHOD_NOT_ALLOWED, format!("这个端点只认 {allow}")).with_header("Allow", allow),
+            None => err(404, proto::error_code::NOT_FOUND, "没有这个端点"),
+        },
+    };
+    outcome
+}
+
+pub fn method_allow(segs: &[&str]) -> Option<&'static str> {
+    Some(match segs {
+        ["v1", "broker", "status"] => "GET",
+        ["v1", "broker", "start"] | ["v1", "broker", "stop"] => "POST",
+        ["v1", "broker", "accounts"] => "GET, PUT, DELETE",
+        _ => return None,
+    })
+}
+
+async fn status_resp(root: &PathBuf, req: &Request) -> Response {
+    let probe = match req.query("port") {
+        None => None,
+        Some(raw) => match parse_probe_port(raw) {
+            Ok(port) => Some(port),
+            Err(f) => return err(f.status, f.code, f.message),
+        },
+    };
+    let root = root.clone();
+    let st = tokio::task::spawn_blocking(move || {
+        let _g = lock();
+        let state = load(&root);
+        status_of(&root, &state, probe)
+    })
+    .await;
+    match st {
+        Ok(st) => json_ok(&st),
+        Err(e) => err(500, proto::error_code::INTERNAL, format!("读 broker 状态异常：{e}")),
+    }
+}
+
+async fn accounts_resp(root: &PathBuf) -> Response {
+    let root = root.clone();
+    let rows = tokio::task::spawn_blocking(move || {
+        let _g = lock();
+        load(&root).accounts
+    })
+    .await;
+    match rows {
+        Ok(accounts) => json_ok(&serde_json::json!({ "schema": SCHEMA, "agent_version": AGENT_VERSION, "accounts": accounts })),
+        Err(e) => err(500, proto::error_code::INTERNAL, format!("读 broker 账号异常：{e}")),
+    }
+}
+
+async fn start_resp(sh: &std::sync::Arc<Shared>, req: &Request, root: &Path) -> Response {
+    let body = if req.body.is_empty() {
+        proto::BrokerStartRequest::default()
+    } else {
+        match serde_json::from_slice::<proto::BrokerStartRequest>(&req.body) {
+            Ok(b) => b,
+            Err(e) => {
+                sh.audit(req, "broker.start", serde_json::json!({}), None, None, "bad_request");
+                return err(400, proto::error_code::BAD_REQUEST, format!("请求体认不出来：{e}"));
+            }
+        }
+    };
+    let root = root.to_path_buf();
+    let started = tokio::task::spawn_blocking(move || do_start(&root, body.port, body.bind)).await;
+    match started {
+        Ok(Ok(st)) => {
+            sh.audit(req, "broker.start", serde_json::json!({ "port": st.port, "bind": st.bind }), None, None, "ok");
+            json_ok(&st)
+        }
+        Ok(Err(f)) => {
+            sh.audit(req, "broker.start", serde_json::json!({}), None, None, f.code);
+            err(f.status, f.code, f.message)
+        }
+        Err(e) => err(500, proto::error_code::INTERNAL, format!("启动 broker 异常：{e}")),
+    }
+}
+
+fn do_start(root: &Path, port: Option<u16>, bind: Option<String>) -> Result<proto::BrokerStatus, Fail> {
+    let _g = lock();
+    require_broker_exe(root)?;
+    let mut state = load(root);
+    let port = port.unwrap_or(state.port);
+    let bind = bind.filter(|s| !s.is_empty()).unwrap_or_else(|| state.bind.clone());
+    check_port(port)?;
+    check_bind(&bind)?;
+    if state.accounts.is_empty() {
+        return Err(Fail::new(409, proto::error_code::REJECTED, "先建账号"));
+    }
+    if process_is_ours(&state) && state.port == port && state.bind == bind {
+        state.desired = "running".into();
+        state.last_error = None;
+        save(root, &state).map_err(|e| Fail::new(500, proto::error_code::INTERNAL, e))?;
+        return Ok(status_of(root, &state, None));
+    }
+    if process_is_ours(&state) {
+        let dying = state.pid;
+        let old_port = state.port;
+        stop_process(&mut state);
+        wait_until_free(old_port, dying);
+    }
+    if let Some(owner) = port_taken(port) {
+        let name = if owner.name.is_empty() { "程序名未知".to_string() } else { owner.name.clone() };
+        return Err(Fail::new(409, proto::error_code::BROKER_PORT_TAKEN, format!("端口 {port} 被别的进程占着（pid {}，{name}）", owner.pid)));
+    }
+    state.port = port;
+    state.bind = bind;
+    state.desired = "running".into();
+    match start_process(root, &mut state) {
+        Ok(()) => {
+            state.last_error = None;
+            save(root, &state).map_err(|e| Fail::new(500, proto::error_code::INTERNAL, e))?;
+            Ok(status_of(root, &state, None))
+        }
+        Err(e) => {
+            state.desired = "running".into();
+            state.last_error = Some(e.clone());
+            let _ = save(root, &state);
+            if e.contains("被别的进程占着") {
+                Err(Fail::new(409, proto::error_code::BROKER_PORT_TAKEN, e))
+            } else if e.contains("没有") && e.contains("mosquitto") {
+                Err(Fail::new(409, proto::error_code::BROKER_NOT_INSTALLED, e))
+            } else if e.contains("先建账号") {
+                Err(Fail::new(409, proto::error_code::REJECTED, e))
+            } else {
+                Err(Fail::new(500, proto::error_code::INTERNAL, e))
+            }
+        }
+    }
+}
+
+async fn stop_resp(sh: &std::sync::Arc<Shared>, req: &Request, root: &Path) -> Response {
+    let root = root.to_path_buf();
+    let stopped = tokio::task::spawn_blocking(move || do_stop(&root)).await;
+    match stopped {
+        Ok(Ok(st)) => {
+            sh.audit(req, "broker.stop", serde_json::json!({}), None, None, "ok");
+            json_ok(&st)
+        }
+        Ok(Err(f)) => {
+            sh.audit(req, "broker.stop", serde_json::json!({}), None, None, f.code);
+            err(f.status, f.code, f.message)
+        }
+        Err(e) => err(500, proto::error_code::INTERNAL, format!("停止 broker 异常：{e}")),
+    }
+}
+
+/// 把 broker 停掉并记成不再拉起。测试收尾用：就算接口没调成，也不留进程。
+pub fn force_stop(root: &Path) {
+    let _ = do_stop(root);
+}
+
+fn do_stop(root: &Path) -> Result<proto::BrokerStatus, Fail> {
+    let _g = lock();
+    let mut state = load(root);
+    stop_process(&mut state);
+    state.desired = "stopped".into();
+    state.last_error = None;
+    save(root, &state).map_err(|e| Fail::new(500, proto::error_code::INTERNAL, e))?;
+    Ok(status_of(root, &state, None))
+}
+
+async fn put_resp(sh: &std::sync::Arc<Shared>, req: &Request, root: &Path) -> Response {
+    let body: proto::PutBrokerAccountRequest = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(_) => {
+            sh.audit(req, "broker.account", serde_json::json!({ "group_id": serde_json::Value::Null, "created": false }), None, None, "bad_request");
+            return err(400, proto::error_code::BAD_REQUEST, "请求体认不出来");
+        }
+    };
+    let group_id = body.group_id;
+    let password = body.password;
+    if let Err(f) = check_group_id(&group_id) {
+        sh.audit(req, "broker.account", serde_json::json!({ "group_id": group_id, "created": false }), None, None, f.code);
+        return err(f.status, f.code, f.message);
+    }
+    if password.chars().count() < 16 {
+        sh.audit(req, "broker.account", serde_json::json!({ "group_id": group_id, "created": false }), None, None, "bad_request");
+        return err(400, proto::error_code::BAD_REQUEST, "口令至少 16 个字符");
+    }
+    if password.chars().any(|c| c.is_control()) {
+        sh.audit(req, "broker.account", serde_json::json!({ "group_id": group_id, "created": false }), None, None, "bad_request");
+        return err(400, proto::error_code::BAD_REQUEST, "口令不能含控制字符");
+    }
+    let root = root.to_path_buf();
+    let gid = group_id.clone();
+    let pw = password;
+    let done = tokio::task::spawn_blocking(move || do_put(&root, &gid, &pw)).await;
+    match done {
+        Ok(Ok(out)) => {
+            sh.audit(req, "broker.account", serde_json::json!({ "group_id": group_id, "created": out.created }), None, None, "ok");
+            json_ok(&serde_json::json!({
+                "schema": SCHEMA,
+                "agent_version": AGENT_VERSION,
+                "username": out.username,
+                "created": out.created,
+                "reloaded": out.reloaded,
+            }))
+        }
+        Ok(Err(f)) => {
+            sh.audit(req, "broker.account", serde_json::json!({ "group_id": group_id, "created": false }), None, None, f.code);
+            err(f.status, f.code, f.message)
+        }
+        Err(e) => err(500, proto::error_code::INTERNAL, format!("保存 broker 账号异常：{e}")),
+    }
+}
+
+#[derive(Debug)]
+struct PutOut {
+    username: String,
+    created: bool,
+    reloaded: bool,
+}
+
+fn do_put(root: &Path, group_id: &str, password: &str) -> Result<PutOut, Fail> {
+    let _g = lock();
+    require_installed(root)?;
+    let mut state = load(root);
+    let username = username_for(group_id);
+    let existing = state.accounts.iter().position(|a| same_group(&a.group_id, group_id));
+    let created = existing.is_none();
+    let old_username = existing.map(|i| state.accounts[i].username.clone());
+    write_passwd(root, &username, password).map_err(|e| Fail::new(500, proto::error_code::INTERNAL, scrub(e, password)))?;
+    if let Some(old) = old_username.as_deref()
+        && old != username
+    {
+        let _ = delete_passwd_user(root, old);
+    }
+    let now = timefmt::now_iso();
+    match existing {
+        Some(i) => {
+            let created_at = state.accounts[i].created_at.clone();
+            state.accounts[i] = proto::BrokerAccount { username: username.clone(), group_id: group_id.to_string(), created_at };
+        }
+        None => state.accounts.push(proto::BrokerAccount { username: username.clone(), group_id: group_id.to_string(), created_at: now }),
+    }
+    let acl = render_acl(&state.accounts);
+    write_text(&acl_path(root), &acl).map_err(|e| Fail::new(500, proto::error_code::INTERNAL, e))?;
+    let reloaded = match reload(root, &mut state) {
+        Ok(v) => v,
+        Err(e) => {
+            state.last_error = Some(scrub(e.clone(), password));
+            let _ = save(root, &state);
+            return Err(Fail::new(500, proto::error_code::INTERNAL, format!("账号已写入，但 broker 重启失败：{}", scrub(e, password))));
+        }
+    };
+    save(root, &state).map_err(|e| Fail::new(500, proto::error_code::INTERNAL, e))?;
+    Ok(PutOut { username, created, reloaded })
+}
+
+async fn delete_resp(sh: &std::sync::Arc<Shared>, req: &Request, root: &Path) -> Response {
+    let body: proto::DeleteBrokerAccountRequest = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(e) => {
+            sh.audit(req, "broker.account_delete", serde_json::json!({}), None, None, "bad_request");
+            return err(400, proto::error_code::BAD_REQUEST, format!("请求体认不出来：{e}"));
+        }
+    };
+    if let Err(f) = check_group_id(&body.group_id) {
+        sh.audit(req, "broker.account_delete", serde_json::json!({ "group_id": body.group_id }), None, None, f.code);
+        return err(f.status, f.code, f.message);
+    }
+    let root = root.to_path_buf();
+    let gid = body.group_id.clone();
+    let done = tokio::task::spawn_blocking(move || do_delete(&root, &gid)).await;
+    match done {
+        Ok(Ok(out)) => {
+            sh.audit(req, "broker.account_delete", serde_json::json!({ "group_id": body.group_id, "removed": out.removed }), None, None, "ok");
+            json_ok(&serde_json::json!({ "removed": out.removed, "reloaded": out.reloaded }))
+        }
+        Ok(Err(f)) => {
+            sh.audit(req, "broker.account_delete", serde_json::json!({ "group_id": body.group_id }), None, None, f.code);
+            err(f.status, f.code, f.message)
+        }
+        Err(e) => err(500, proto::error_code::INTERNAL, format!("删除 broker 账号异常：{e}")),
+    }
+}
+
+struct DelOut {
+    removed: bool,
+    reloaded: bool,
+}
+
+fn do_delete(root: &Path, group_id: &str) -> Result<DelOut, Fail> {
+    let _g = lock();
+    let mut state = load(root);
+    let Some(i) = state.accounts.iter().position(|a| same_group(&a.group_id, group_id)) else {
+        return Ok(DelOut { removed: false, reloaded: false });
+    };
+    let username = state.accounts[i].username.clone();
+    state.accounts.remove(i);
+    if passwd_exe(root).is_file() {
+        delete_passwd_user(root, &username).map_err(|e| Fail::new(500, proto::error_code::INTERNAL, e))?;
+    }
+    write_text(&acl_path(root), &render_acl(&state.accounts)).map_err(|e| Fail::new(500, proto::error_code::INTERNAL, e))?;
+    let reloaded = if state.accounts.is_empty() {
+        let stopped = process_is_ours(&state);
+        if stopped {
+            stop_process(&mut state);
+            state.last_error = Some("没有账号，broker 已停".into());
+        }
+        stopped
+    } else {
+        match reload(root, &mut state) {
+            Ok(v) => v,
+            Err(e) => {
+                state.last_error = Some(e.clone());
+                let _ = save(root, &state);
+                return Err(Fail::new(500, proto::error_code::INTERNAL, format!("账号已删除，但 broker 重启失败：{e}")));
+            }
+        }
+    };
+    save(root, &state).map_err(|e| Fail::new(500, proto::error_code::INTERNAL, e))?;
+    Ok(DelOut { removed: true, reloaded })
+}
+
+fn err(status: u16, code: &str, message: impl Into<String>) -> Response {
+    json_ok_status(status, &proto::ErrorBody { schema: SCHEMA, agent_version: AGENT_VERSION.into(), error: code.into(), message: message.into(), busy_job_id: None })
+}
+
+fn json_ok<T: Serialize>(v: &T) -> Response {
+    json_ok_status(200, v)
+}
+
+fn json_ok_status<T: Serialize>(status: u16, v: &T) -> Response {
+    Response::json(status, proto::encode(v))
+}
+
+// ───────────────────────── 进程与端口（Windows） ─────────────────────────
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+
+    use super::proto;
+
+    #[repr(C)]
+    struct FileTime {
+        lo: u32,
+        hi: u32,
+    }
+
+    #[repr(C)]
+    struct Row {
+        _state: u32,
+        _addr: u32,
+        local_port: u32,
+        _remote_addr: u32,
+        _remote_port: u32,
+        pid: u32,
+    }
+
+    pub struct ProcInfo {
+        pub ticks: u64,
+        pub name: String,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn QueryFullProcessImageNameW(handle: *mut c_void, flags: u32, buf: *mut u16, size: *mut u32) -> i32;
+        fn GetProcessTimes(handle: *mut c_void, create: *mut FileTime, exit: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+        fn TerminateProcess(handle: *mut c_void, code: u32) -> i32;
+        fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
+    }
+
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn GetExtendedTcpTable(table: *mut u8, size: *mut u32, order: i32, af: u32, class: i32, reserved: u32) -> u32;
+    }
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+
+    pub fn query(pid: u32) -> Option<ProcInfo> {
+        if pid == 0 {
+            return None;
+        }
+        // SAFETY：句柄在这个函数里关掉；缓冲区长度和传进去的字数一致。
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let mut create = FileTime { lo: 0, hi: 0 };
+            let mut exit_t = FileTime { lo: 0, hi: 0 };
+            let mut kernel_t = FileTime { lo: 0, hi: 0 };
+            let mut user_t = FileTime { lo: 0, hi: 0 };
+            let times_ok = GetProcessTimes(handle, &mut create, &mut exit_t, &mut kernel_t, &mut user_t) != 0;
+            let mut buf = [0u16; 1024];
+            let mut n = buf.len() as u32;
+            let name_ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut n) != 0;
+            CloseHandle(handle);
+            if !times_ok {
+                return None;
+            }
+            let ticks = ((create.hi as u64) << 32) | create.lo as u64;
+            let name = if name_ok { String::from_utf16_lossy(&buf[..n as usize]) } else { String::new() };
+            Some(ProcInfo { ticks, name })
+        }
+    }
+
+    pub fn alive(pid: u32) -> bool {
+        query(pid).is_some()
+    }
+
+    pub fn kill(pid: u32) -> bool {
+        let Some(info) = query(pid) else { return false };
+        let name = info.name.rsplit(['\\', '/']).next().unwrap_or(info.name.as_str());
+        if !name.eq_ignore_ascii_case("mosquitto.exe") {
+            return false;
+        }
+        // SAFETY：只结束名字是 mosquitto.exe 的那个 pid；句柄在这里关掉。
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let ok = TerminateProcess(handle, 1) != 0;
+            if ok {
+                WaitForSingleObject(handle, 3000);
+            }
+            CloseHandle(handle);
+            ok
+        }
+    }
+
+    pub fn listener_on(port: u16) -> Option<proto::PortOwner> {
+        if port == 0 {
+            return None;
+        }
+        // SAFETY：先问需要多大，再按返回的字节数分配；只读我们分配的那一段。
+        unsafe {
+            let mut size = 0u32;
+            let _ = GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, 2, 3, 0);
+            if size < 4 {
+                return None;
+            }
+            let mut buf = vec![0u8; size as usize + 64];
+            let mut got = buf.len() as u32;
+            if GetExtendedTcpTable(buf.as_mut_ptr(), &mut got, 0, 2, 3, 0) != 0 {
+                return None;
+            }
+            let n = *(buf.as_ptr() as *const u32) as usize;
+            let row_size = std::mem::size_of::<Row>();
+            if buf.len() < 4 + n.saturating_mul(row_size) {
+                return None;
+            }
+            let base = buf.as_ptr().add(4) as *const Row;
+            for i in 0..n {
+                let row = &*base.add(i);
+                let row_port = u16::from_be(row.local_port as u16);
+                if row_port == port && row.pid != 0 {
+                    let name = query(row.pid).map(|p| file_name(&p.name)).unwrap_or_default();
+                    return Some(proto::PortOwner { pid: row.pid, name });
+                }
+            }
+            None
+        }
+    }
+
+    fn file_name(path: &str) -> String {
+        path.rsplit(['\\', '/']).next().unwrap_or(path).to_string()
+    }
+}
+
+#[cfg(not(windows))]
+mod win {
+    pub struct ProcInfo {
+        pub ticks: u64,
+        pub name: String,
+    }
+
+    pub fn query(_pid: u32) -> Option<ProcInfo> {
+        None
+    }
+    pub fn alive(_pid: u32) -> bool {
+        false
+    }
+    pub fn kill(_pid: u32) -> bool {
+        false
+    }
+    pub fn listener_on(_port: u16) -> Option<crate::proto::PortOwner> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acl_is_two_topic_lines_per_account_and_nothing_else() {
+        let accounts = [
+            proto::BrokerAccount { username: "collab-scb-main".into(), group_id: "scb-main".into(), created_at: String::new() },
+            proto::BrokerAccount { username: "collab-other".into(), group_id: "other".into(), created_at: String::new() },
+        ];
+        assert_eq!(
+            render_acl(&accounts),
+            "user collab-scb-main\ntopic readwrite Sync/E3d/scb-main\ntopic readwrite Sync/E3d/scb-main/#\nuser collab-other\ntopic readwrite Sync/E3d/other\ntopic readwrite Sync/E3d/other/#\n"
+        );
+        assert_eq!(render_acl(&[]), "");
+    }
+
+    #[test]
+    fn conf_turns_anonymous_off_and_points_at_the_runtime_files() {
+        let text = render_conf(
+            "0.0.0.0",
+            1883,
+            Path::new("C:/pack/run/broker/passwd"),
+            Path::new("C:/pack/run/broker/acl"),
+            Path::new("C:/pack/run/broker/data"),
+            Path::new("C:/pack/logs/broker.log"),
+        );
+        assert!(text.starts_with("listener 1883 0.0.0.0\nallow_anonymous false\n"), "{text}");
+        assert!(text.contains("password_file C:/pack/run/broker/passwd\n"), "{text}");
+        assert!(text.contains("acl_file C:/pack/run/broker/acl\n"), "{text}");
+        assert!(text.contains("persistence true\n"), "{text}");
+        assert!(text.contains("persistence_location C:/pack/run/broker/data/\n"), "{text}");
+        assert!(text.contains("log_dest file C:/pack/logs/broker.log\n"), "{text}");
+        assert!(!text.contains("allow_anonymous true"), "{text}");
+    }
+
+    #[test]
+    fn firewall_command_names_the_port_and_is_not_run_here() {
+        let fw = firewall_for(1883);
+        assert_eq!(fw.rule_name, "AiosCollabBroker-1883");
+        assert_eq!(fw.command, "netsh advfirewall firewall add rule name=\"AiosCollabBroker-1883\" dir=in action=allow protocol=TCP localport=1883");
+    }
+
+    #[test]
+    fn version_line_parses_the_token_after_version() {
+        assert_eq!(parse_version("mosquitto version 2.1.2\n").as_deref(), Some("2.1.2"));
+        assert_eq!(parse_version("nope").as_deref(), None);
+    }
+
+    #[test]
+    fn saving_an_account_without_mosquitto_does_not_write_the_password() {
+        let root = std::env::temp_dir().join(format!("broker-no-mosq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let secret = "SENTINEL-broker-password";
+        let err = do_put(&root, "scb-main", secret).unwrap_err();
+        assert_eq!(err.code, proto::error_code::BROKER_NOT_INSTALLED);
+        assert!(!err.message.contains(secret), "{}", err.message);
+        for entry in walk(&root) {
+            let text = std::fs::read_to_string(&entry).unwrap_or_default();
+            assert!(!text.contains(secret), "{} 里出现了口令", entry.display());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn walk(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let Ok(rd) = std::fs::read_dir(dir) else { return out };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(walk(&p));
+            } else {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn listener_table_sees_a_socket_this_process_holds() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let owner = win::listener_on(port).unwrap_or_else(|| panic!("端口 {port} 上找不到监听者"));
+        assert_eq!(owner.pid, std::process::id(), "{owner:?}");
+        assert!(!owner.name.is_empty(), "{owner:?}");
+        drop(listener);
+    }
+}

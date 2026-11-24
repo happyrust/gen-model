@@ -110,7 +110,7 @@ function New-WebStackPlan {
         v_port                     = "$($s.db_port)"
         v_user                     = "`"$script:WebStackDbUser`""
         v_password                 = "`"$secretText`""
-        # 下面几项这版后端的服务路径用不到，但仓根配置里它们指着局域网里的机器、或本机上真有人在听的端口：一律改到没人听的 9 号口，账号口令改成占位值。
+        # 旧 mqtt 客户端已退役。仓根配置里这些键仍可能指着局域网机器或本机上真有人在听的端口，改写留着，避免残留配置连上去。账号口令改成占位值。
         mqtt_host                  = '"127.0.0.1"'
         mqtt_port                  = '9'
         port                       = '"9"'

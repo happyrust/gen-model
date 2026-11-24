@@ -16,17 +16,21 @@ use std::sync::Arc;
 
 use aios_database::fast_model::e3d_model_service::parse_refno;
 use aios_database::web_service::ApiError;
-use aios_database::web_service::mbd::{respond, respond_object};
+use aios_database::web_service::mbd::{
+    MbdBatchObjectsRequest, respond, respond_object, respond_objects,
+};
+use axum::Json;
 use axum::Router;
 use axum::extract::Path as AxumPath;
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::routing::{get, post};
 use e3d_io::db_element::DbSet;
 use serde_json::Value;
 
 /// 与生产路由同一条主体，只换开库那一步。
 async fn serve(set: Arc<DbSet>) -> String {
     let pipe_set = set.clone();
+    let batch_set = set.clone();
     let app = Router::new()
         .route(
             "/api/mbd/v2/object/{refno}",
@@ -41,6 +45,13 @@ async fn serve(set: Arc<DbSet>) -> String {
                         }
                     }
                 }
+            }),
+        )
+        .route(
+            "/api/mbd/v2/objects",
+            post(move |Json(req): Json<MbdBatchObjectsRequest>| {
+                let set = batch_set.clone();
+                async move { respond_objects(set, req.refnos).await.into_response() }
             }),
         )
         .route(
@@ -269,4 +280,36 @@ async fn object_endpoint_classifies_and_maps_errors() {
         get_json(&client, format!("{base}/api/mbd/v2/object/24383_999999999")).await;
     assert_eq!(status, 404, "{missing}");
     assert_eq!(missing["code"], "not_found");
+
+    // POST /api/mbd/v2/objects：批量保序返回成功数据包与逐项错误信封。
+    let batch_resp = client
+        .post(format!("{base}/api/mbd/v2/objects"))
+        .json(&serde_json::json!({
+            "refnos": ["24383_76416", "24383_99742", "not-a-refno", "24383_999999999"]
+        }))
+        .send()
+        .await
+        .expect("POST /api/mbd/v2/objects");
+    assert_eq!(batch_resp.status().as_u16(), 200);
+    let batch_body: Value = batch_resp.json().await.expect("batch json");
+    let items = batch_body["items"].as_array().expect("items array");
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0]["ok"], true);
+    assert_object_envelope(
+        &items[0]["data"],
+        "24383_76416",
+        "em4_equi",
+        "24383_76416",
+        "EQUI",
+        7999,
+    );
+    assert_eq!(items[1]["ok"], false);
+    assert_eq!(items[1]["status"], 422);
+    assert_eq!(items[1]["code"], "not_annotatable");
+    assert_eq!(items[2]["ok"], false);
+    assert_eq!(items[2]["status"], 400);
+    assert_eq!(items[2]["code"], "bad_request");
+    assert_eq!(items[3]["ok"], false);
+    assert_eq!(items[3]["status"], 404);
+    assert_eq!(items[3]["code"], "not_found");
 }

@@ -1,3 +1,17 @@
+## 2026-11-23 / 2026-11-24
+
+### 异地协同组网进部署面板；旧 mqtt 特性退役
+
+- **为什么**：多台服务器上工程代号相同的站点要经一台 mosquitto 互传库文件。仓库里原有的 `mqtt` 特性（`sync_publisher`、`mqtt_service`）线格式不同，已确认删掉，不再推荐打开。
+- **改**：
+  - 后端默认带 `collab_relay`：中继收发库文件，控制面是 `/api/v1/collab/*`（只收回环）。
+  - 部署代理转发这组接口、在站点上存组定义、在安装根托管 mosquitto。网页增加「异地协同」页（有 `collab.v1` 才出现入口）。
+  - 删掉 `mqtt` 特性、`src/mqtt_service/`、`src/data_interface/sync_publisher.rs`、只给旧路径用的 `src/data_interface/file_sync/`，以及 `AiosDBManager.mqtt_client`。`rumqttc` 仍给中继用，依赖保留。`aios_core` 上的 `mqtt_host` / `mqtt_port` 是外部仓库的字段，配置里还留着，本仓不再拿它们组网。
+  - 归档 `GET` / `HEAD /api/v1/collab/archives/{name}` 支持 HTTP `Range`（`Accept-Ranges: bytes`；命中回 `206 Partial Content`，范围不合法回 `416`）。`duplicate_location` 在 location 改回去之后消退，不再粘住。
+  - `scripts/stack/New-StackRelease.ps1` 去掉文件头重复的 UTF-8 BOM，收 mosquitto 时排除 `Uninstall.exe`。
+  - 异地协同拓扑与同步实况（Spec 047）：后端新增进程内在途进度登记 `src/relay/activity.rs`、CBA 克隆按块字节进度回调与回环只读接口 `GET /api/v1/collab/activity`（含发布台账、落盘记录与 `data_batch` 增量任务关联）；部署代理新增 `GET /v1/collab/activity` 转发、模拟数据与能力名 `collab.activity.v1`；网页新增 `j2-collab-topo.js` 与 `j3-collab-live.js`，完成组状态列表/拓扑切换、实时连线动效、五段进度、近 10 分钟时间轴及 4 步组网向导（含实时前置校验与拓扑预览）。
+- **实测**：已在云端独立双站沙盒完成 SC-1 至 SC-10 实测，待按需在跨主机生产网复核。记录：`specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24.md`、`specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24-round2.md`。第二轮 SC-1 正向 10/10（落盘 2.0–4.1 秒、入队 12.8–28.3 秒）、反向 1/1（落盘 1.6 秒、入队 28.5 秒），SC-6 为 200/200（485.5 秒，读错 0，`.incoming` / `.bak` 入队 0），SC-8 双站向导 8 秒收敛，SC-10 端口冲突回 409 `broker_port_taken`、代理重启 0.6 秒拉起 broker。沙盒在同一台云端主机上，双站加双代理，进程只听回环。SC-7、SC-9 以及 SC-10 的整包升级停起没有放进这轮步骤。
+
 ## 0.1.53 — 2026-11-22
 
 ### 两条线合成一版出整包：几何库逐顶点对 E3D 的一批修正（e3d-model #89、#90），加上房间线的 0.1.51、0.1.52
