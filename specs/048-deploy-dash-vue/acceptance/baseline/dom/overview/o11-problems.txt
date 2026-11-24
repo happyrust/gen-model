@@ -1,0 +1,93 @@
+# .hero-row
+<div class="hero-row">
+  <div class="hero-state">
+    <span aria-hidden="true" class="bad hero-icon" id="hero-icon">
+      <svg aria-hidden="true" class="ico">
+        <use href="#i-x">
+    <h1 class="hero-title">
+      <span id="hero-title">
+        "部分异常"
+      <span class="hero-count" id="hero-count">
+        "#"
+    <span class="bad hero-problem" data-tip="运行 stack up：它会把这一个重新起起来，别的服务不动" id="hero-problem">
+      "rs-server 异常 · 进程不在"
+    <button class="primary" id="hero-fix-btn">
+      "重启 rs-server"
+    <button aria-expanded="true" aria-haspopup="true" class="link-btn" id="hero-more">
+      "另 # 项"
+  <div class="hero-actions">
+    <span class="live-stamp" data-tip="状态有变化会立刻推过来；没变化时每 # 秒核对一次。\n代理这次采集用了 # 毫秒。" id="live-stamp" tabindex="0">
+      <span class="dot ok" id="conn-dot">
+      <span id="conn-text">
+        "更新于 #"
+    <button data-tip="http://#/" id="btn-open-web">
+      "打开网页"
+      <svg aria-hidden="true" class="ico sm">
+        <use href="#i-ext">
+    <button id="btn-up">
+      <svg aria-hidden="true" class="ico sm">
+        <use href="#i-play">
+      "一键启动"
+    <button id="btn-down">
+      <svg aria-hidden="true" class="ico sm">
+        <use href="#i-square">
+      "全部停止…"
+    <button data-tip="检查配置和运行环境，看现在能不能启动" id="btn-doctor">
+      "自检"
+    <button aria-label="立即刷新" class="icon-btn" data-tip="立即重新检查一遍" id="btn-refresh">
+      <svg aria-hidden="true" class="ico">
+        <use href="#i-restart">
+# .sub-row
+<div class="sub-row">
+  <div class="sub-left">
+    <button aria-checked="true" class="toggle-wrap" data-tip="开着：队列正常出队。点一下暂停。" id="queue-toggle" role="switch" type="button">
+      <span class="on switch" id="queue-switch">
+      <span>
+        "增量同步"
+      <span class="toggle-desc" id="queue-desc">
+        "开"
+    <button>
+      "生成模型…"
+    <span class="chips" id="hero-chips">
+  <div class="sub-right">
+    <a class="ext-link" data-tip="http://#/" href="http://#/" id="link-web" rel="noopener" target="_blank">
+      "plant#d-web"
+      <svg aria-hidden="true" class="ico sm">
+        <use href="#i-ext">
+    <a aria-disabled="true" class="ext-link off why" data-tip="rs-server 异常（进程不在），起好后才能打开 plant-ui 网页版。后端自带的 plant-ui 在「后端界面」里。" href="#" id="link-api" rel="noopener" target="_blank">
+      "plant-ui"
+      <svg aria-hidden="true" class="ico sm">
+        <use href="#i-ext">
+    <a class="ext-link" data-tip="http://#/" href="http://#/" id="link-be" rel="noopener" target="_blank">
+      "后端界面"
+      <svg aria-hidden="true" class="ico sm">
+        <use href="#i-ext">
+# #pop
+<div class="pop" id="pop" style="left:#px;top:#px">
+  <div class="pop-title">
+    "现在有 # 个问题"
+  <div class="bad pop-row">
+    <svg aria-hidden="true" class="ico sm">
+      <use href="#i-x">
+    <span class="pop-row-text">
+      "rs-server 异常 · 进程不在"
+      <span class="pop-row-sub">
+        "运行 stack up：它会把这一个重新起起来，别的服务不动"
+    <button class="btn-sm" data-idx="#" data-pop-act="problem" data-pop-close="" type="button">
+      "重启 rs-server"
+  <div class="bad pop-row">
+    <svg aria-hidden="true" class="ico sm">
+      <use href="#i-x">
+    <span class="pop-row-text">
+      "后端任务近 # 小时失败 # 次"
+      <span class="pop-row-sub">
+        "模型生成失败：根 # 网格为空"
+    <button class="btn-sm" data-idx="#" data-pop-act="problem" data-pop-close="" type="button">
+      "看增量任务"
+  <div class="pop-row warn">
+    <svg aria-hidden="true" class="ico sm">
+      <use href="#i-alert">
+    <span class="pop-row-text">
+      "D 盘约 # 分钟到红线"
+      <span class="pop-row-sub">
+        "现在 # GB，红线 # GB"

@@ -1,0 +1,12 @@
+# #log-view
+<div aria-label="日志内容" class="log-scroll" id="log-view" role="log" tabindex="0">
+  <div class="log-empty">
+    "没有符合条件的行（这里一共 # 行）"
+# #log-levels
+<div aria-label="日志级别" class="pill-group" id="log-levels" role="group">
+  <button aria-pressed="false" class="pill-btn" data-lv="all">
+    "全部"
+  <button aria-pressed="false" class="pill-btn" data-lv="warn">
+    "警告以上"
+  <button aria-pressed="true" class="active pill-btn" data-lv="err">
+    "错误"

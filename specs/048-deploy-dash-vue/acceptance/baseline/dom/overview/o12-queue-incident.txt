@@ -1,0 +1,368 @@
+# #view-queue
+<div id="view-queue">
+  <div class="q-head">
+    <h2 class="q-title">
+      "增量任务"
+    <span class="q-note">
+      "文件变了先解析保存，再生成模型"
+  <div id="q-paused" class="hidden q-paused">  （藏着，里面不记）
+  <div class="kpi-grid">
+    <div class="kpi-card" id="q-k-run">
+      <div class="kpi-top">
+        <span class="kpi-label">
+          <span class="accent q-dot">
+          "在跑"
+        <span class="kpi-hint">
+          "一次一个库"
+      <div class="kpi-val-row">
+        <span class="kpi-val" id="q-k-run-val">
+          "#"
+        <span class="kpi-unit">
+          "个库"
+      <div class="kpi-foot">
+        <span id="q-k-run-f1">
+          "库 # · 增量 · 文件变更"
+        <span id="q-k-run-f2">
+          "已用 #"
+    <div class="kpi-card" id="q-k-wait">
+      <div class="kpi-top">
+        <span class="kpi-label">
+          "排队"
+        <span class="kpi-hint" id="q-k-wait-hint">
+          "按出队顺序"
+      <div class="kpi-val-row">
+        <span class="kpi-val" id="q-k-wait-val">
+          "#"
+        <span class="kpi-unit">
+          "批"
+      <div class="kpi-foot">
+        <span id="q-k-wait-f1">
+          "最早一批已等 #"
+    <div class="kpi-card" data-tip="挂起：巡检发现的变更，这个库来一次真实变更、或者后端空闲时才跑" id="q-k-held" tabindex="0">
+      <div class="kpi-top">
+        <span class="kpi-label">
+          <span class="q-dot warn">
+          "挂起"
+        <span class="kpi-hint">
+          "等真实变更"
+      <div class="kpi-val-row">
+        <span class="kpi-val" id="q-k-held-val">
+          "#"
+        <span class="kpi-unit">
+          "批"
+      <div class="kpi-foot">
+        <span id="q-k-held-f1">
+          "# 等这个库来一次真实变更"
+    <div class="bad kpi-card" id="q-k-day">
+      <div class="kpi-top">
+        <span class="kpi-label">
+          "近 # 小时"
+        <span class="kpi-hint">
+          "完成 / 失败"
+      <div class="kpi-val-row">
+        <span class="kpi-val" id="q-k-day-val">
+          "#"
+        <span class="kpi-unit" id="q-k-day-unit">
+          "完成 · # 失败"
+      <div class="kpi-foot">
+        <span id="q-k-day-f1">
+          <span class="bad flag">
+            <svg aria-hidden="true" class="ico sm">
+              <use href="#i-x">
+            "库 # 失败 · #"
+        <button aria-expanded="false" aria-haspopup="true" class="link-btn" id="q-k-day-go" type="button">
+          "看失败"
+  <div class="q-cols">
+    <div class="q-main">
+      <section aria-label="正在跑" class="on panel-card q-run" id="q-run">
+        <div class="q-run-head">
+          <span class="accent q-dot">
+          <span class="q-run-title">
+            "正在跑 库 #"
+          <span class="chip">
+            "DESI 设计库"
+          <span class="accent chip">
+            "增量"
+          <span class="q-run-id">
+            "db-mock-#"
+        <div class="q-bar-row">
+          <span class="q-bar-label">
+            "解析保存"
+          <span class="q-bar">
+            <span class="q-bar-fill" style="width:#%">
+          <span class="q-bar-text">
+            "# / # 元素"
+          <span class="q-bar-pct">
+            "#%"
+        <div class="q-bar-row">
+          <span class="q-bar-label">
+            "生成模型"
+          <span class="q-bar">
+            <span class="ok q-bar-fill" style="width:#%">
+          <span class="q-bar-text">
+            "# / # 根"
+          <span class="q-bar-pct">
+            "#%"
+        <div class="q-steps">
+          <span class="done q-step">
+            <span class="q-step-dot">
+            "复核"
+          <span class="now q-step">
+            <span class="q-step-dot">
+            "解析保存"
+          <span class="now q-step">
+            <span class="q-step-dot">
+            "生成模型"
+          <span class="q-step todo">
+            <span class="q-step-dot">
+            "目录依赖"
+          <span class="q-step todo">
+            <span class="q-step-dot">
+            "等待写入完成"
+          <span class="q-step todo">
+            <span class="q-step-dot">
+            "核对"
+          <span class="q-step todo">
+            <span class="q-step-dot">
+            "收尾提交"
+        <div class="q-run-foot">
+          <span>
+            "步骤：解析保存与模型生成 · 开始 # · 已用 #"
+          <span>
+      <section aria-label="队列" class="panel-card">
+        <div class="card-head">
+          <div class="card-head-left">
+            <h3 class="card-title">
+              "队列"
+            <span class="chips" id="q-chips">
+              <span class="chip">
+                "排队 #"
+              <span class="chip warn">
+                "挂起 #"
+          <span class="q-note" id="q-rule">
+            "同一个库只有一行，新的变更会并进去；系统库先于设计库"
+        <div class="table-scroll">
+          <table class="data-table q-table">
+            <thead>
+              <tr>
+                <th>
+                  "位次"
+                <th>
+                  "库"
+                <th>
+                  "类型"
+                <th>
+                  "要做的"
+                <th>
+                  "会话区间"
+                <th>
+                  "来源"
+                <th>
+                  "状态"
+                <th class="num">
+                  "已等"
+            <tbody id="q-body">
+              <tr>
+                <td class="num">
+                  "#"
+                <td class="num">
+                  <b>
+                    "#"
+                <td>
+                  "DESI 设计库"
+                <td>
+                  <span class="accent chip">
+                    "首次导入"
+                <td class="num">
+                  "—"
+                <td>
+                  "人工"
+                <td>
+                  <span class="chip">
+                    "排队"
+                <td class="num">
+                  "#"
+              <tr>
+                <td class="num">
+                  "#"
+                <td class="num">
+                  <b>
+                    "#"
+                <td>
+                  "DESI 设计库"
+                <td>
+                  <span class="accent chip">
+                    "增量"
+                <td class="num">
+                  "—"
+                <td>
+                  "巡检"
+                <td>
+                  <span class="chip">
+                    "排队"
+                <td class="num">
+                  "#"
+              <tr class="held">
+                <td class="num">
+                  "—"
+                <td class="num">
+                  <b>
+                    "#"
+                <td>
+                  "DESI 设计库"
+                <td>
+                  <span class="accent chip">
+                    "增量"
+                <td class="num">
+                  "—"
+                <td>
+                  "巡检"
+                <td>
+                  <span class="chip warn" data-tip="巡检发现的变更：这个库来一次真实变更、或者后端空闲时才跑" tabindex="0">
+                    "挂起"
+                <td class="num">
+                  "#"
+              <tr class="held">
+                <td class="num">
+                  "—"
+                <td class="num">
+                  <b>
+                    "#"
+                <td>
+                  "DESI 设计库"
+                <td>
+                  <span class="accent chip">
+                    "增量"
+                <td class="num">
+                  "—"
+                <td>
+                  "巡检"
+                <td>
+                  <span class="chip warn" data-tip="巡检发现的变更：这个库来一次真实变更、或者后端空闲时才跑" tabindex="0">
+                    "挂起"
+                <td class="num">
+                  "#"
+              <tr class="held">
+                <td class="num">
+                  "—"
+                <td class="num">
+                  <b>
+                    "#"
+                <td>
+                  "DESI 设计库"
+                <td>
+                  <span class="accent chip">
+                    "增量"
+                <td class="num">
+                  "—"
+                <td>
+                  "巡检"
+                <td>
+                  <span class="chip warn" data-tip="巡检发现的变更：这个库来一次真实变更、或者后端空闲时才跑" tabindex="0">
+                    "挂起"
+                <td class="num">
+                  "#"
+        <div class="q-foot">
+          <span id="q-foot-l">
+            "排到的库会跳到「正在跑」；挂起的等这个库来一次真实变更、或者后端空闲时再跑"
+          <span id="q-foot-r">
+            "每库一行 · 共 # 行"
+    <div class="q-side">
+      <section aria-label="最近完成" class="panel-card">
+        <div class="card-head">
+          <h3 class="card-title">
+            "最近完成"
+          <span class="q-note" id="q-recent-n">
+            "近 # 小时 # / #"
+        <div class="q-recent" id="q-recent">
+          <div class="q-recent-summary">
+            <span class="q-recent-stat">
+              "平均 # · 最慢 库 #（#）"
+            <span aria-label="最近批次耗时对比" class="q-recent-bars">
+              <span class="ok q-recent-tick" data-tip="库 # · 增量 # → # · # s" style="height:#%" tabindex="0">
+              <span class="bad q-recent-tick" data-tip="库 # · 增量 · 失败" style="height:#%" tabindex="0">
+              <span class="bad q-recent-tick" data-tip="库 # · 增量 · 失败" style="height:#%" tabindex="0">
+              <span class="ok q-recent-tick" data-tip="库 # · 首次导入 # → # · #" style="height:#%" tabindex="0">
+          <div class="ok q-recent-row">
+            <svg aria-hidden="true" class="ico sm">
+              <use href="#i-check">
+            <span class="q-recent-main">
+              <b>
+                "#"
+              " 增量 # → #"
+            <span class="q-recent-meta">
+              "# s #"
+            <span class="q-recent-note">
+              "新增 # · 修改 # · 模型 # 根"
+            <span class="q-recent-bar">
+              <span class="q-recent-bar-fill" style="width:#%">
+          <div class="bad q-recent-row">
+            <svg aria-hidden="true" class="ico sm">
+              <use href="#i-x">
+            <span class="q-recent-main">
+              <b>
+                "#"
+              " 增量"
+            <span class="q-recent-meta">
+              "失败 #"
+            <span class="q-recent-note">
+              "模型生成失败：根 # 网格为空"
+          <div class="bad q-recent-row">
+            <svg aria-hidden="true" class="ico sm">
+              <use href="#i-x">
+            <span class="q-recent-main">
+              <b>
+                "#"
+              " 增量"
+            <span class="q-recent-meta">
+              "失败 #"
+            <span class="q-recent-note">
+              "解析失败：元件 # 的属性表读不到"
+          <div class="ok q-recent-row">
+            <svg aria-hidden="true" class="ico sm">
+              <use href="#i-check">
+            <span class="q-recent-main">
+              <b>
+                "#"
+              " 首次导入 # → #"
+            <span class="q-recent-meta">
+              "# #-# #"
+            <span class="q-recent-note">
+              "保存 # 个元素 · 模型 # 根"
+            <span class="q-recent-bar">
+              <span class="q-recent-bar-fill" style="width:#%">
+      <section aria-label="怎么读" class="panel-card">
+        <div class="card-head">
+          <h3 class="card-title">
+            "怎么读"
+        <dl class="q-dl">
+          <dt>
+            "增量"
+          <dd>
+            "只解析新保存的会话，再重算变了的模型"
+          <dt>
+            "首次导入"
+          <dd>
+            "库里还没有数据，从头解析整个库"
+          <dt>
+            "整库重建"
+          <dd>
+            "清掉这个库重来；上次写库中途断了时会自动排"
+          <dt>
+            "只生成模型"
+          <dd>
+            "数据不动，只把模型重新生成一遍"
+          <dt>
+            "节点带出"
+          <dd>
+            "有人在模型里点了缺数据的节点；增量同步暂停时只有它照样跑"
+          <dt>
+            "挂起"
+          <dd>
+            "巡检发现的变更，等这个库来一次真实变更、或者后端空闲时再跑"
+          <dt>
+            "等系统库"
+          <dd>
+            "设计库用到的系统库还在队里，等它跑完自动放行"
+# #pop
+<div id="pop" class="hidden pop">  （藏着，里面不记）
