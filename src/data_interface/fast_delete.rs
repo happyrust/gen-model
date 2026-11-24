@@ -16,6 +16,8 @@ const RANGE_TABLES: &[&str] = &[
     "pe",
     "inst_relate",
     "tubi_relate",
+    // `room_relate` 的 id 是 `{面板}_{构件}`，这份清单的 Ref0 区间圈到的是**面板**在本库的边。整库清库照这个区间删
+    // （连 `pe` 一起清）；整库模型清理不照它删、按构件端删（[`room_member_scope_of`] 说为什么）。
     "room_relate",
     // `room_panel_relate` 是 `room_relate` 的同源姐妹边：两者由同一面板重算入口
     // 先清后写维护（room_model 里从无全表清空，只按 in={room}/out={panel} 逐实体
@@ -650,17 +652,46 @@ fn is_model_face_range_table(table: &str) -> bool {
     table != "pe" && table != "ref_rev"
 }
 
+/// 房间归属边的表。模型面的表里只有它在整库模型清理里不按 id 的 Ref0 区间圈（[`room_member_scope_of`]）。
+const ROOM_MEMBER_EDGE_TABLE: &str = "room_relate";
+
+/// 本 Ref0 下全部构件名下的房间归属边：`room_relate` 里构件端（`out`）落在本 Ref0 区间里的那些。与 [`range_of`]
+/// 同一种用法——接在 `DELETE` / `SELECT count() … FROM` 后面，区间两端也是同一对。
+///
+/// **为什么不按 id 区间**：`room_relate` 的 id 是 `{面板}_{构件}`、`in` 是面板、`out` 是构件
+/// （`room_model::render_room_edge_row`），id 的 Ref0 区间与 `in.dbnum` 圈到的都是**面板**在本库的边。而边归构件
+/// 所在的库管：逐根生成按构件先删后写（ADR-073 D1，`room_model::render_root_room_edges`），清完之后重新生成的
+/// 只有本库的构件。按面板端删，**别的库的构件**算在本库面板名下的边就删掉了、没有人再写回来；本库构件算在
+/// **别的库的面板**名下的边又一条没清到。2026-11-22 实测：7330、1112 初始化完有 7,365 条边（面板都在 7997），
+/// 在 7997 上按需生成过一个节点、再初始化 7997，初始化入口清残留把这 7,365 条全删了，总数 59,314（应为 66,679），
+/// 要手工「重新初始化房间模型」才回来。
+///
+/// 代价：`out` 够不着 `unique_room_relate (in, out)` 的前缀，这一句是整表扫（`unit_room_snapshot` 记的量：15.7 万条
+/// 边上约 0.7 秒一句），每个 Ref0 一句。整库模型清理是低频的人工 / 初始化入口操作，付得起；它不读 `pe`（本库 `pe`
+/// 一行都没有的残留档照样圈得住），也不靠边是不是登记成了图边。
+fn room_member_scope_of(ref0: &str) -> String {
+    format!("{ROOM_MEMBER_EDGE_TABLE} WHERE out >= pe:{ref0}_0 AND out <= pe:{ref0}_{RANGE_END}")
+}
+
+/// 整库模型清理里按 id 的 Ref0 区间删 / 数的表：模型面的表去掉 `room_relate`。
+fn is_ranged_model_face_table(table: &str) -> bool {
+    is_model_face_range_table(table) && table != ROOM_MEMBER_EDGE_TABLE
+}
+
 /// 整库模型面要删 / 要改的语句。区间删的表清单就是 `RANGE_TABLES` 去掉 `pe` / `ref_rev`
-/// （不另抄一份）；房间两边再按 `in.dbnum` 删一次——边上没有 `dbnum` 列，Ref0 区间
-/// 够不着「id 前缀不在本库 Ref0 集合里」的边。元数据是 spatial epoch 与模型水位半边，
-/// 并让 `state_revision` 前进一步。
+/// （不另抄一份），其中 `room_relate` 不按 id 区间删、按构件端删（[`room_member_scope_of`]）；
+/// `room_panel_relate` 再按 `in.dbnum` 删一次——边上没有 `dbnum` 列，Ref0 区间够不着「id 前缀不在
+/// 本库 Ref0 集合里」的边。元数据是 spatial epoch 与模型水位半边，并让 `state_revision` 前进一步。
 pub(crate) struct ModelFaceRender {
     /// 复合键的两张边表（GitHub #147）：管身边连同它们指着的盒与变换（[`render_tube_wipe`]）、几何边
     /// （[`geo_edge_range_of`]）。**排在 `range_deletes` 之前执行**：管身的盒与变换只有顺着还在的管身行才找得到。
     /// 整库清库的三段语句（[`render_delete_phases`]）不取这一栏；它的执行入口（[`wipe_dbnum_rows_on`]）在删任何
     /// 东西之前单独发这一栏——那条路还要赶在 `pe` 顶点被删之前。
     pub composite_deletes: Vec<String>,
+    /// 模型面的表按 id 的 Ref0 区间删的那些——`room_relate` 不在里面（[`is_ranged_model_face_table`]）。
     pub range_deletes: Vec<String>,
+    /// 房间两张边表按谓词删的那几句：`room_relate` 每个 Ref0 一句、按构件端（[`room_member_scope_of`]）；
+    /// `room_panel_relate` 一句、按 `in.dbnum`（房间与它的面板同库，id 区间之外再兜一次）。
     pub room_predicates: Vec<String>,
     pub metadata: Vec<String>,
 }
@@ -677,15 +708,18 @@ pub(crate) fn render_model_face_wipe(dbnum: u32, ref0s: &[String]) -> ModelFaceR
         for table in RANGE_TABLES
             .iter()
             .copied()
-            .filter(|table| is_model_face_range_table(table))
+            .filter(|table| is_ranged_model_face_table(table))
         {
             range_deletes.push(format!("DELETE {};", range_of(table, ref0)));
         }
     }
-    let room_predicates = vec![
-        format!("DELETE room_relate WHERE in.dbnum = {dbnum};"),
-        format!("DELETE room_panel_relate WHERE in.dbnum = {dbnum};"),
-    ];
+    let mut room_predicates: Vec<String> = ref0s
+        .iter()
+        .map(|ref0| format!("DELETE {};", room_member_scope_of(ref0)))
+        .collect();
+    room_predicates.push(format!(
+        "DELETE room_panel_relate WHERE in.dbnum = {dbnum};"
+    ));
     let metadata = vec![
         crate::fast_model::aabb_tree::render_spatial_epoch_bump(),
         format!(
@@ -711,6 +745,12 @@ pub(crate) fn render_model_face_wipe(dbnum: u32, ref0s: &[String]) -> ModelFaceR
 /// 模型面的区间删与 spatial epoch 来自 [`render_model_face_wipe`]，和整库模型清理
 /// 是同一份渲染。`ref_rev` / noun / `pe` 仍是数据面，按原顺序插回去，整段语句与
 /// 抽出之前逐字相同。
+///
+/// `room_relate` 例外（2026-11-22）：整库模型清理改按构件端删它，那一句不在 `range_deletes` 里；这里照旧自己渲
+/// id 区间那一句，三种处置的语句与此前逐字相同（`the_whole_library_wipe_still_deletes_room_relate_by_its_id_range`）。
+/// 整库清库连 `pe` 一起删，登记成图边的 `room_relate` 只要有一端是本库的 `pe` 就跟着顶点一起没了——别的库的
+/// 构件算在本库面板名下的边也在其中，而随后的重新初始化只重算本库的构件。那是这条路此前就有的行为，
+/// 按构件端圈也改不了它（删的是顶点），这次没有动。
 fn render_delete_phases(
     dbnum: u32,
     ref0s: &[String],
@@ -724,13 +764,16 @@ fn render_delete_phases(
     for ref0 in ref0s {
         relations.push(format!("DELETE {};", owner_range_of(ref0)));
         for table in RANGE_TABLES.iter().copied().filter(|table| *table != "pe") {
+            // `render_model_face_wipe` 渲好的区间删只有这些表的；`room_relate` 不在其中（那条路按构件端删），
+            // 与数据面的 `ref_rev` 一样在这里自己按 id 区间渲。
+            let from_model_face = is_ranged_model_face_table(table);
             if watermark == WatermarkDisposal::RestartInitializationData && table != "ref_rev" {
-                if is_model_face_range_table(table) {
+                if from_model_face {
                     let _ = model_deletes.next();
                 }
                 continue;
             }
-            if is_model_face_range_table(table) {
+            if from_model_face {
                 ranges.push(
                     model_deletes
                         .next()
@@ -1264,7 +1307,8 @@ fn holds_unbaselined_model_rows(
             )
 }
 
-/// 只清一个库的模型面：模型表区间、房间两边、模型水位归零。不碰 `pe` / noun / 数据水位 /
+/// 只清一个库的模型面：模型表区间、房间两边（本库构件的房间归属、本库的房间 → 面板；别的库的构件算在本库面板
+/// 名下的归属不动，[`room_member_scope_of`]）、模型水位归零。不碰 `pe` / noun / 数据水位 /
 /// 目录 memo。库上动不动看路由（[`ModelFaceDatabase`]）：`Database` 路由清库上的模型面；基线还没落的库
 /// 读路由是内存，但库里可能有按需生成落下的行，连 `pe` 圈不到的一并清（2026-11-11，GitHub #146；此前这一档
 /// 回成功、库上一行没删）；其余只作废进程内投影，读透另把每个根渲成 spool 墓碑。
@@ -1393,7 +1437,7 @@ pub(crate) async fn wipe_model_face_residue_on(
 
 /// 两个入口共用的那一半：按给定 Ref0 渲染、删、复位模型水位、核对。
 ///
-/// 删的先后：复合键的两张边表在前（管身的盒与变换要顺着还在的管身行找），字符串区间与房间两句在后。
+/// 删的先后：复合键的两张边表在前（管身的盒与变换要顺着还在的管身行找），字符串区间与房间那几句在后。
 async fn wipe_model_face_ranges_on(
     db: &Surreal<Any>,
     dbnum: u32,
@@ -1459,7 +1503,9 @@ pub(crate) async fn verify_model_face_gone_on(
 }
 
 /// 核对要数的地方，每一项是一句 `SELECT count() … FROM <这一项>` 的 `FROM` 后半句（也是报错时点的名）：
-/// 每张模型面表在每个 Ref0 上的字符串区间；复合键的两张边表在每个 Ref0 上的区间；管身行按 `dbnum` 列；房间两边。
+/// 每张模型面表在每个 Ref0 上的字符串区间——`room_relate` 例外，与删的那一句同一把尺子、按构件端数
+/// （[`room_member_scope_of`]：别的库的构件算在本库面板名下的边不是本库的残留）；复合键的两张边表在每个 Ref0 上的
+/// 区间；管身行按 `dbnum` 列；`room_panel_relate` 按 `in.dbnum`。
 ///
 /// 管身的盒与变换数不了：它们按身份哈希做键，行一删就没有东西指得到它们——删的那一步顺着指针删，这里不重复。
 fn render_model_face_verify(dbnum: u32, ref0s: &[String]) -> Vec<String> {
@@ -1470,7 +1516,11 @@ fn render_model_face_verify(dbnum: u32, ref0s: &[String]) -> Vec<String> {
         .filter(|table| is_model_face_range_table(table))
     {
         for ref0 in ref0s {
-            checks.push(range_of(table, ref0));
+            checks.push(if is_ranged_model_face_table(table) {
+                range_of(table, ref0)
+            } else {
+                room_member_scope_of(ref0)
+            });
         }
     }
     for ref0 in ref0s {
@@ -1478,7 +1528,6 @@ fn render_model_face_verify(dbnum: u32, ref0s: &[String]) -> Vec<String> {
         checks.push(geo_edge_range_of(ref0));
     }
     checks.push(format!("tubi_relate WHERE dbnum = {dbnum}"));
-    checks.push(format!("room_relate WHERE in.dbnum = {dbnum}"));
     checks.push(format!("room_panel_relate WHERE in.dbnum = {dbnum}"));
     checks
 }
@@ -2461,6 +2510,9 @@ mod tests {
 
     /// 模型面的表清单从 `RANGE_TABLES` 滤出来，不另抄一份。整库清库把 `ref_rev` 插回原位，
     /// 所以抽完之后三种处置的语句与抽出前逐字相同——这条钉住「清库语句里没有房间谓词删」。
+    ///
+    /// `room_relate` 是模型面的表，但整库模型清理不按 id 区间删它、按构件端删（2026-11-22，房间归属丢失：
+    /// `the_entry_clear_keeps_other_libraries_members_under_this_librarys_panels`）。
     #[test]
     fn model_face_tables_are_range_tables_without_pe_and_ref_rev() {
         let filtered = RANGE_TABLES
@@ -2484,12 +2536,14 @@ mod tests {
         );
         let rendered = render_model_face_wipe(7997, &["24381".into()]);
         for table in &filtered {
-            assert!(
-                rendered
-                    .range_deletes
-                    .iter()
-                    .any(|sql| sql.starts_with(&format!("DELETE {table}:"))),
-                "{table} 必须在模型面区间删里: {:?}",
+            let ranged = rendered
+                .range_deletes
+                .iter()
+                .any(|sql| sql.starts_with(&format!("DELETE {table}:")));
+            assert_eq!(
+                ranged,
+                *table != "room_relate",
+                "模型面的表按 id 区间删，只有 room_relate 例外（按构件端删）: {table} {:?}",
                 rendered.range_deletes
             );
         }
@@ -2502,9 +2556,22 @@ mod tests {
         assert_eq!(
             rendered.room_predicates,
             vec![
-                "DELETE room_relate WHERE in.dbnum = 7997;".to_string(),
+                "DELETE room_relate WHERE out >= pe:24381_0 AND out <= pe:24381_9999999999;"
+                    .to_string(),
                 "DELETE room_panel_relate WHERE in.dbnum = 7997;".to_string(),
             ]
+        );
+        let two = render_model_face_wipe(7997, &["24381".into(), "16189".into()]);
+        assert_eq!(
+            two.room_predicates,
+            vec![
+                "DELETE room_relate WHERE out >= pe:24381_0 AND out <= pe:24381_9999999999;"
+                    .to_string(),
+                "DELETE room_relate WHERE out >= pe:16189_0 AND out <= pe:16189_9999999999;"
+                    .to_string(),
+                "DELETE room_panel_relate WHERE in.dbnum = 7997;".to_string(),
+            ],
+            "每个 Ref0 一句按构件端删，房间 → 面板仍是一句"
         );
         for disposal in [
             WatermarkDisposal::DropRow,
@@ -2515,11 +2582,52 @@ mod tests {
                 render_delete_phases(7997, &["24381".into()], &["BRAN".into()], disposal);
             for statement in relations.iter().chain(&ranges).chain(&metadata) {
                 assert!(
-                    !statement.contains("WHERE in.dbnum"),
+                    !statement.contains("WHERE in.dbnum") && !statement.contains("WHERE out"),
                     "整库清库仍走 Ref0 区间，不改用房间谓词: {statement}"
                 );
             }
         }
+    }
+
+    /// 整库清库的区间删一句没变（2026-11-22 整库模型清理把 `room_relate` 改成按构件端删之后）：`room_relate` 照旧按 id
+    /// 的 Ref0 区间删、排在原来的位置；`RestartInitializationData` 照旧不碰模型面。这条在改动之前的代码上先跑过一遍。
+    #[test]
+    fn the_whole_library_wipe_still_deletes_room_relate_by_its_id_range() {
+        let range = |table: &str| format!("DELETE {table}:24381_0..24381_9999999999;");
+        for disposal in [
+            WatermarkDisposal::DropRow,
+            WatermarkDisposal::ResetForReinit,
+        ] {
+            let (_, ranges, _) =
+                render_delete_phases(7997, &["24381".into()], &["BRAN".into()], disposal);
+            assert_eq!(
+                ranges,
+                [
+                    "inst_relate",
+                    "tubi_relate",
+                    "room_relate",
+                    "room_panel_relate",
+                    "ref_rev",
+                    "geo_relate",
+                    "inst_info",
+                    "aabb",
+                    "trans",
+                    "pe_ptset",
+                    "BRAN",
+                    "ATT_UDA",
+                    "pe",
+                ]
+                .map(range),
+                "{disposal:?}"
+            );
+        }
+        let (_, ranges, _) = render_delete_phases(
+            7997,
+            &["24381".into()],
+            &["BRAN".into()],
+            WatermarkDisposal::RestartInitializationData,
+        );
+        assert_eq!(ranges, ["ref_rev", "BRAN", "ATT_UDA", "pe"].map(range));
     }
 
     /// 模型水位半边与 `ResetForReinit` 逐字相同；整库模型清理不碰 pe、noun、交付台账、数据水位行。
@@ -3121,17 +3229,24 @@ mod tests {
             geo_range("24381"),
             geo_range("16189"),
             "tubi_relate WHERE dbnum = 7997".to_string(),
-            "room_relate WHERE in.dbnum = 7997".to_string(),
+            "room_relate WHERE out >= pe:24381_0 AND out <= pe:24381_9999999999".to_string(),
+            "room_relate WHERE out >= pe:16189_0 AND out <= pe:16189_9999999999".to_string(),
             "room_panel_relate WHERE in.dbnum = 7997".to_string(),
+            "room_panel_relate:24381_0..24381_9999999999".to_string(),
             "tubi_relate:24381_0..24381_9999999999".to_string(),
             "pe_ptset:16189_0..16189_9999999999".to_string(),
         ] {
             assert!(checks.contains(&scope), "核对要数 {scope}: {checks:?}");
         }
+        assert!(
+            !checks.iter().any(|scope| scope.starts_with("room_relate:")
+                || scope.contains("room_relate WHERE in.dbnum")),
+            "room_relate 只按构件端数：面板在本库、构件在别的库的边不是本库的残留: {checks:?}"
+        );
         assert_eq!(
             checks.len(),
-            9 * 2 + 2 * 2 + 3,
-            "九张模型面表 × 两个 Ref0、两张复合键边表 × 两个 Ref0、管身按列、房间两句"
+            9 * 2 + 2 * 2 + 2,
+            "九张模型面表 × 两个 Ref0（room_relate 那一张按构件端）、两张复合键边表 × 两个 Ref0、管身按列、房间 → 面板一句"
         );
 
         for disposal in [
@@ -3734,5 +3849,186 @@ mod tests {
                     "另一个库一行不动"
                 );
             });
+    }
+
+    /// 跨库的房间边，**生产的写法**（`room_model::render_room_edge_row` / `render_room_panel_relate_write`：
+    /// `INSERT RELATION`；`room_relate` 的 id 是 `{面板}_{构件}`、`in` 是面板、`out` 是构件，`room_panel_relate` 的 id 是
+    /// `{房间}_{面板}`、`in` 是房间）。房间面板在 7997（Ref0 24381），8000（Ref0 24384）也有一块：
+    /// - 8000 的两个构件算在 7997 的面板名下；
+    /// - 7997 自己的一个构件，一条算在本库面板名下、一条算在 8000 的面板名下；
+    /// - 面板与构件都在 8000 的一条；
+    /// - `room_panel_relate`：7997 的房间 → 7997 的面板，8000 的房间 → 8000 的面板。
+    async fn seed_cross_library_room_edges(db: &Surreal<Any>) {
+        db.query(
+            "INSERT RELATION INTO room_relate [\
+                {id: room_relate:24381_10_24384_500, in: pe:⟨24381_10⟩, out: pe:⟨24384_500⟩, \
+                 room_num: 'R101', inside_count: 8, center_dist: 1.5},\
+                {id: room_relate:24381_11_24384_501, in: pe:⟨24381_11⟩, out: pe:⟨24384_501⟩, \
+                 room_num: 'R102', inside_count: 8, center_dist: 2.5},\
+                {id: room_relate:24381_10_24381_100, in: pe:⟨24381_10⟩, out: pe:⟨24381_100⟩, \
+                 room_num: 'R101', inside_count: 8, center_dist: 3.5},\
+                {id: room_relate:24384_7_24381_100, in: pe:⟨24384_7⟩, out: pe:⟨24381_100⟩, \
+                 room_num: 'R201', inside_count: 2, center_dist: 4.5},\
+                {id: room_relate:24384_7_24384_502, in: pe:⟨24384_7⟩, out: pe:⟨24384_502⟩, \
+                 room_num: 'R201', inside_count: 8, center_dist: 5.5}];\
+             INSERT RELATION INTO room_panel_relate [\
+                {id: room_panel_relate:24381_1_24381_10, in: pe:⟨24381_1⟩, out: pe:⟨24381_10⟩, room_num: 'R101'},\
+                {id: room_panel_relate:24384_1_24384_7, in: pe:⟨24384_1⟩, out: pe:⟨24384_7⟩, room_num: 'R201'}];",
+        )
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    }
+
+    /// 带着 [`seed_cross_library_room_edges`] 那几条边的一只 `mem://` 库：8000 已初始化（`pe` 都在）。`initialized`
+    /// 时 7997 也已初始化——有 `pe`、有水位、有一行构件行；否则 7997 的 `pe` 一行都没有，只有按需生成落下的那一行
+    /// 构件行（2026-11-22 实测丢房间归属时 7997 就是这个样子）。
+    async fn cross_library_rooms(name: &str, initialized: bool) -> Surreal<Any> {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("cross_library_rooms").use_db(name).await.unwrap();
+        let mut seed = String::from(
+            "CREATE pe:24384_1 SET dbnum = 8000, noun = 'FRMW';\
+             CREATE pe:24384_7 SET dbnum = 8000, noun = 'PANE';\
+             CREATE pe:24384_500 SET dbnum = 8000, noun = 'EQUI';\
+             CREATE pe:24384_501 SET dbnum = 8000, noun = 'EQUI';\
+             CREATE pe:24384_502 SET dbnum = 8000, noun = 'EQUI';\
+             INSERT INTO inst_relate [{id: inst_relate:⟨24381_100⟩, in: pe:⟨24381_100⟩, dbnum: 7997}];",
+        );
+        if initialized {
+            seed.push_str(
+                "CREATE pe:24381_1 SET dbnum = 7997, noun = 'FRMW';\
+                 CREATE pe:24381_10 SET dbnum = 7997, noun = 'PANE';\
+                 CREATE pe:24381_11 SET dbnum = 7997, noun = 'PANE';\
+                 CREATE pe:24381_100 SET dbnum = 7997, noun = 'EQUI';\
+                 CREATE dbnum_watermark:7997 SET applied_sesno = 4, sesno = 4, model_sesno = 4, \
+                     state_revision = 2;",
+            );
+        }
+        db.query(seed).await.unwrap().check().unwrap();
+        seed_cross_library_room_edges(&db).await;
+        db
+    }
+
+    /// 一张房间边表里还在的行的 id（不带表名），排好序。
+    async fn room_edge_ids(db: &Surreal<Any>, table: &str) -> Vec<String> {
+        let mut ids = db
+            .query(format!("SELECT VALUE <string>record::id(id) FROM {table};"))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take::<Vec<String>>(0)
+            .unwrap();
+        ids.sort();
+        ids
+    }
+
+    /// 清完 7997 的模型面之后该剩下的 `room_relate`：8000 的构件的三条，其中两条算在 7997 的面板名下。
+    const MEMBERS_OF_OTHER_LIBRARIES: [&str; 3] = [
+        "24381_10_24384_500",
+        "24381_11_24384_501",
+        "24384_7_24384_502",
+    ];
+
+    /// 2026-11-22 实测的房间归属丢失：7330、1112 初始化完有 7,365 条房间归属边（它们的构件算在 7997 的面板名下），
+    /// 在 7997 的一个节点上按需生成过、再初始化 7997，总数是 59,314 条——全是 7997 自己的构件的，那 7,365 条一条
+    /// 不剩（完整的是 66,679 条）。当时初始化入口清按需生成的残留，`room_relate` 按 id 的 Ref0 区间与 `in.dbnum` 删，
+    /// 两句圈到的都是**面板**在本库的边；而随后的初始化只重算本库自己的构件（ADR-073 D1：边由构件所在的库逐根按
+    /// 构件先删后写），别的库的构件的边删了没人补。
+    ///
+    /// 改成按构件端清之后：别的库的构件算在本库面板名下的边一条不动；本库构件的边不管面板在哪个库都清掉（此前
+    /// 面板在别的库的那一条反而清不到）。`room_panel_relate` 的房间与面板同库，照旧清本库的。
+    #[tokio::test]
+    async fn the_entry_clear_keeps_other_libraries_members_under_this_librarys_panels() {
+        let db = cross_library_rooms("entry_clear", false).await;
+
+        let cleared =
+            crate::data_interface::dbnum_initialize::clear_model_face_before_initial_on(&db, 7997)
+                .await
+                .unwrap();
+
+        assert_eq!(cleared, 1, "按需生成落下的那一行构件行");
+        assert_eq!(
+            room_edge_ids(&db, "room_relate").await,
+            MEMBERS_OF_OTHER_LIBRARIES,
+            "8000 的构件的房间归属一条不少；7997 自己那个构件的两条清掉"
+        );
+        assert_eq!(
+            room_edge_ids(&db, "room_panel_relate").await,
+            ["24384_1_24384_7"],
+            "7997 的房间 → 面板清掉，8000 的不动"
+        );
+    }
+
+    /// 同一件事在「清理模型（整库）」上：库已初始化、`pe` 都在（此前 `in.dbnum` 那一句因此也点得到面板）。清完 `pe`
+    /// 不动，别的库的构件的房间归属不动。
+    #[tokio::test]
+    async fn the_model_face_wipe_keeps_other_libraries_members_under_this_librarys_panels() {
+        let db = cross_library_rooms("model_wipe", true).await;
+
+        let result = wipe_dbnum_model_face_on(&db, 7997).await.unwrap();
+
+        assert_eq!(result.ref0s, vec!["24381".to_string()]);
+        assert_eq!(
+            room_edge_ids(&db, "room_relate").await,
+            MEMBERS_OF_OTHER_LIBRARIES
+        );
+        assert_eq!(
+            room_edge_ids(&db, "room_panel_relate").await,
+            ["24384_1_24384_7"]
+        );
+        assert_eq!(
+            count_of(
+                &db,
+                "SELECT count() AS count FROM pe WHERE dbnum = 7997 GROUP ALL;"
+            )
+            .await,
+            4,
+            "整库模型清理不碰 pe"
+        );
+        assert_eq!(model_face_residue_rows_on(&db, 7997).await.unwrap(), 0);
+    }
+
+    /// 清完的核对与删的那一句同一把尺子：别的库的构件算在本库面板名下的边不算本库的残留；本库构件的边留下
+    /// 一条就点名，面板在别的库的也算。Ref0 按整段比——`2438`、`243810` 不是 `24381`。
+    #[tokio::test]
+    async fn the_verify_step_counts_room_edges_by_their_member_end() {
+        let db = cross_library_rooms("verify_rooms", true).await;
+        let ref0s = vec!["24381".to_string()];
+        db.query(
+            "DELETE inst_relate:⟨24381_100⟩;\
+             DELETE room_panel_relate:24381_1_24381_10;\
+             INSERT RELATION INTO room_relate [\
+                {id: room_relate:24384_7_2438_9, in: pe:⟨24384_7⟩, out: pe:⟨2438_9⟩, room_num: 'R201'},\
+                {id: room_relate:24384_7_243810_9, in: pe:⟨24384_7⟩, out: pe:⟨243810_9⟩, room_num: 'R201'}];",
+        )
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+
+        let complaint = format!(
+            "{:#}",
+            verify_model_face_gone_on(&db, 7997, &ref0s)
+                .await
+                .expect_err("7997 自己的构件还有两条房间归属")
+        );
+        assert!(
+            complaint.contains(
+                "`room_relate WHERE out >= pe:24381_0 AND out <= pe:24381_9999999999` still has 2 rows"
+            ),
+            "{complaint}"
+        );
+
+        db.query("DELETE room_relate:24381_10_24381_100; DELETE room_relate:24384_7_24381_100;")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        verify_model_face_gone_on(&db, 7997, &ref0s)
+            .await
+            .expect("剩下的都是别的库的构件的边，其中两条算在 7997 的面板名下：不算 7997 的残留");
+        assert_eq!(room_edge_ids(&db, "room_relate").await.len(), 5);
     }
 }
