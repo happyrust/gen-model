@@ -130,16 +130,23 @@ impl MdbReadStore {
             .parsed()
             .map_err(|error| domain_error(element.db_no(), error))?;
         let hash = e3d_attlib::db1_hash(attr);
-        Ok(parsed
+        parsed
             .explicit_attributes
             .iter()
             .find(|attribute| attribute.hash == hash)
             .map(|attribute| match &attribute.value {
-                ExplicitValue::IntArray(words) => words.clone(),
-                ExplicitValue::RawWords(words) => words.iter().map(|word| *word as i32).collect(),
-                // 不是数组：交空数组让 `scosel::decode` 报 malformed，不假装属性不存在。
-                _ => Vec::new(),
-            }))
+                ExplicitValue::IntArray(words) => Ok(words.clone()),
+                ExplicitValue::RawWords(words) => {
+                    Ok(words.iter().map(|word| *word as i32).collect())
+                }
+                // 属性存在但不是数组：显式报错让上层记 `ScoselEvalFailed`，不交空数组以免被
+                // `words.is_empty()` 当成「空规则组」吞掉。
+                other => Err(DirectStoreError::Extract {
+                    refno: refno.to_string(),
+                    detail: format!("属性 {attr} 存在但不是整数数组（实际为 {other:?}）"),
+                }),
+            })
+            .transpose()
     }
 
     pub fn members(&self, refno: RefU64) -> Result<Vec<RefU64>, DirectStoreError> {

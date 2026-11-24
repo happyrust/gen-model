@@ -237,6 +237,12 @@ pub struct RoomRule {
     pub panel_depth: u32,
     /// 名称里要含的关键字（含任一个即可）。
     pub key_words: Vec<String>,
+    /// 房间号提取正则；`None` = 默认按 `-` 分割取最后一段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extract_rule: Option<String>,
+    /// 房间号命名规则的正则原文；`None` = 不校验房间号（老后端也不报）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_rule: Option<String>,
     /// 房间号规则的中文说明。
     pub name_rule_text: String,
 }
@@ -385,6 +391,9 @@ pub struct QueueRowExtra {
     /// 挡着它的更早阶段的库号。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting_on: Vec<u32>,
+    /// `waiting_on` 里已经失败或停跑（出现在队列顶层 `blockers` 里）的库号。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_on_blocked: Vec<u32>,
     /// 节点带出时点的节点号（`24381/535`）。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub origin_refno: String,

@@ -145,8 +145,9 @@ function fillSiteFormFromConfig(cfg) {
   byId('site-mdb').value = p.mdb || 'ALL';
   byId('site-loopback').value = String(!!(cfg && cfg.listen && cfg.listen.loopback_only));
   const db = (cfg && cfg.database) || {};
-  byId('site-db-host').value = db.host || '127.0.0.1';
-  byId('site-db-host').placeholder = '默认本机 127.0.0.1';
+  const defIp = typeof defaultHostIp === 'function' ? defaultHostIp(typeof getSiteTarget === 'function' ? getSiteTarget().base : '') : '127.0.0.1';
+  byId('site-db-host').value = db.host || defIp;
+  byId('site-db-host').placeholder = `默认本机 IP（如 ${defIp}）`;
   byId('site-db-user').value = db.user || '';
   byId('site-db-user').placeholder = '如 root';
   const passEl = byId('site-db-pass');
@@ -167,8 +168,10 @@ function fillSiteFormFromDefaults(d) {
   for (const id of ['site-e3d-root', 'site-name', 'site-dir', 'site-code', 'site-db-host', 'site-db-user']) byId(id).value = '';
   setSelectValueWithFallback('site-version', d.e3d_version, 'e3d31');
   byId('site-mdb').value = d.mdb || 'ALL';
-  byId('site-loopback').value = String(d.loopback_only !== false);
-  byId('site-db-host').placeholder = '留空用发布包里的默认';
+  byId('site-loopback').value = String(!!d.loopback_only);
+  const defIp = typeof defaultHostIp === 'function' ? defaultHostIp(typeof getSiteTarget === 'function' ? getSiteTarget().base : '') : '127.0.0.1';
+  byId('site-db-host').value = defIp !== '127.0.0.1' ? defIp : '';
+  byId('site-db-host').placeholder = `留空默认本机 IP（如 ${defIp}）`;
   byId('site-db-user').placeholder = '留空用发布包里的默认';
   const passEl = byId('site-db-pass');
   passEl.value = '';
@@ -320,15 +323,17 @@ function closeSiteModal() {
 }
 
 function applySitePreset(mode) {
+  const defIp = typeof defaultHostIp === 'function' ? defaultHostIp(typeof getSiteTarget === 'function' ? getSiteTarget().base : '') : '127.0.0.1';
   if (mode === 'local') {
-    byId('site-loopback').value = 'true';
-    byId('site-db-host').value = '127.0.0.1';
+    byId('site-loopback').value = 'false';
+    byId('site-db-host').value = defIp;
     byId('site-port-db').value = 8009;
     byId('site-port-be').value = 8022;
     byId('site-port-rs').value = 9098;
     byId('site-port-fe').value = 3100;
   } else {
     byId('site-loopback').value = 'false';
+    if (!byId('site-db-host').value.trim()) byId('site-db-host').value = defIp;
   }
 }
 
@@ -545,7 +550,7 @@ function readSiteServices(fresh, name) {
     if (dbHost) svcs.database_host = dbHost;
     if (dbUser) svcs.database_user = dbUser;
   } else {
-    svcs.database_host = dbHost || '127.0.0.1';
+    svcs.database_host = dbHost || (typeof defaultHostIp === 'function' ? defaultHostIp(typeof getSiteTarget === 'function' ? getSiteTarget().base : '') : '127.0.0.1');
     svcs.database_user = dbUser;
     svcs.stack_name = name || null;
   }

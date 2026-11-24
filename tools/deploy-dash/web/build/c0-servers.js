@@ -398,11 +398,12 @@ function saveServerEntry(base, tok, meta) {
   }
   const list = loadSavedServers();
   const idx = list.findIndex(x => x.base === b);
-  const prev = idx >= 0 ? list[idx] : { base: b, token: '', name: '', note: '' };
+  const prev = idx >= 0 ? list[idx] : { base: b, token: '', username: 'admin', name: '', note: '' };
   const m = meta || {};
   const entry = {
     base: b,
     token: tok !== undefined ? tok : prev.token,
+    username: m.username !== undefined ? (String(m.username || '').trim() || 'admin') : (prev.username || 'admin'),
     name: m.name !== undefined ? String(m.name || '').trim().slice(0, 64) : (prev.name || ''),
     note: m.note !== undefined ? String(m.note || '').trim().slice(0, 120) : (prev.note || '')
   };
@@ -886,7 +887,8 @@ function promptAddServer() {
   setHidden('btn-server-to-import', false);
   byId('server-host').value = activeBase ? hostOf(activeBase) : '';
   byId('server-name').value = '';
-  byId('server-token').value = '';
+  byId('server-username').value = 'admin';
+  byId('server-password').value = '';
   byId('server-err').textContent = '';
   const tm = byId('server-test-msg');
   tm.textContent = '';
@@ -902,7 +904,8 @@ function promptAddCompareServer() {
   setHidden('btn-server-to-import', false);
   byId('server-host').value = '';
   byId('server-name').value = '';
-  byId('server-token').value = '';
+  byId('server-username').value = 'admin';
+  byId('server-password').value = '';
   byId('server-err').textContent = '';
   const tm = byId('server-test-msg');
   tm.textContent = '保存后留在当前页面，直接拉取该服务器四个服务的版本号做实时对比。';
@@ -921,10 +924,11 @@ function openEditServerModal(base) {
   setHidden('btn-server-to-import', true);
   byId('server-host').value = hostOf(b);
   byId('server-name').value = (saved && saved.name) || '';
-  byId('server-token').value = '';
+  byId('server-username').value = (saved && saved.username) || 'admin';
+  byId('server-password').value = '';
   byId('server-err').textContent = '';
   const tm = byId('server-test-msg');
-  tm.textContent = '令牌已隐藏保存；留空表示保持原令牌不变。';
+  tm.textContent = '留空密码表示保持当前登录状态不变；填写新密码会重新登录。';
   tm.className = 'field-msg';
   showModal('server-modal', '#server-host');
 }
@@ -953,11 +957,12 @@ async function testServerModalConnection() {
     return;
   }
   const targetBase = b === location.origin ? '' : b;
-  const tokInput = byId('server-token').value.trim();
-  const tok = tokInput || getTokenForBase(targetBase || editingServerBase);
+  const username = byId('server-username').value.trim() || 'admin';
+  const password = byId('server-password').value;
+  let tok = getTokenForBase(targetBase || editingServerBase);
   btn.disabled = true;
   msgEl.className = 'field-msg';
-  msgEl.textContent = '正在测试连接（/v1/ping + /v1/info）…';
+  msgEl.textContent = password ? '正在登录并测试连接（/v1/auth/login + /v1/info）…' : '正在测试连接（/v1/ping + /v1/info）…';
   try {
     const t0 = performance.now();
     const pr = await fetch((targetBase || '') + '/v1/ping', {
@@ -974,11 +979,15 @@ async function testServerModalConnection() {
         ? `代理协议过旧（schema ${ping.schema}，需要 1），请整包更新服务器代理`
         : `代理协议过新（schema ${ping.schema}，面板仅支持 1），请更新面板`);
     }
+    if (password) {
+      const loginRes = await loginWithPassword(targetBase, username, password);
+      tok = loginRes.token;
+    }
     const headers = { 'X-Client': 'web-dashboard' };
     if (tok) headers['Authorization'] = 'Bearer ' + tok;
     const ir = await fetch((targetBase || '') + '/v1/info', { headers, signal: timeoutSignal(4000) });
     if (ir.status === 401) {
-      throw new Error(`代理在线（v${ping.agent_version || '—'}），但访问令牌无效或未填写 (401)`);
+      throw new Error(`代理在线（v${ping.agent_version || '—'}），但未登录或凭据已失效 (401)`);
     }
     if (!ir.ok) throw new Error('/v1/info 返回 HTTP ' + ir.status);
     const info = await ir.json();
@@ -993,9 +1002,9 @@ async function testServerModalConnection() {
       });
       if (wr.status === 401) {
         if (tok) {
-          throw new Error(`代理在线（v${ping.agent_version || '—'}），但所填访问令牌无效 (401)`);
+          throw new Error(`代理在线（v${ping.agent_version || '—'}），但登录凭据无效 (401)`);
         }
-        writeModeNote = ' · 免令牌只读（执行操作需填令牌）';
+        writeModeNote = ' · 免登录只读（执行操作需先登录）';
       }
     } catch (we) {
       if (we && /401/.test(we.message)) throw we;
@@ -1011,7 +1020,7 @@ async function testServerModalConnection() {
   }
 }
 
-function submitServerModal() {
+async function submitServerModal() {
   const errEl = byId('server-err');
   errEl.textContent = '';
   const raw = byId('server-host').value.trim();
@@ -1026,10 +1035,27 @@ function submitServerModal() {
     byId('server-host').focus();
     return;
   }
-  const tok = byId('server-token').value.trim();
+  const username = byId('server-username').value.trim() || 'admin';
+  const password = byId('server-password').value;
   const alias = byId('server-name').value.trim().slice(0, 64);
   const prevEdit = editingServerBase;
   const wasCompare = addingForCompare;
+  const targetBase = (!b || b === location.origin) ? '' : b;
+
+  let tok = '';
+  if (password) {
+    const btn = byId('btn-server-submit');
+    if (btn) btn.disabled = true;
+    try {
+      const loginRes = await loginWithPassword(targetBase, username, password);
+      tok = loginRes.token;
+    } catch (e) {
+      errEl.textContent = e && e.message ? e.message : '登录失败';
+      return;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
   closeServerModal();
 
   if (!b || b === location.origin) {
@@ -1039,13 +1065,15 @@ function submitServerModal() {
       delete fleetCache[prevEdit];
     }
     if (b === location.origin) toast('输入的是当前面板地址，已切换回当前面板', 'info');
-    if (tok) switchTargetServer('', tok);
-    else switchTargetServer('');
+    if (tok) {
+      localStorage.setItem('aios_agent_username', username);
+      switchTargetServer('', tok);
+    } else switchTargetServer('');
     return;
   }
 
   if (wasCompare && !prevEdit) {
-    saveServerEntry(b, tok || undefined, { name: alias });
+    saveServerEntry(b, tok || undefined, { name: alias, username });
     cmpServerPref = b;
     localStorage.setItem(CMP_SERVER_KEY, b);
     renderServerSelect();
@@ -1064,7 +1092,7 @@ function submitServerModal() {
       if (upgradeKeys[prevEdit] && !upgradeKeys[b]) upgradeKeys[b] = upgradeKeys[prevEdit];
       delete upgradeKeys[prevEdit];
     }
-    saveServerEntry(b, finalTok, { name: alias });
+    saveServerEntry(b, finalTok, { name: alias, username });
     if (activeBase === prevEdit || activeBase === b) {
       switchTargetServer(b, finalTok);
     } else {
@@ -1075,7 +1103,7 @@ function submitServerModal() {
   }
 
   const known = loadSavedServers().find(x => x.base === b);
-  saveServerEntry(b, tok || (known ? undefined : ''), { name: alias || (known ? known.name : '') });
+  saveServerEntry(b, tok || (known ? undefined : ''), { name: alias || (known ? known.name : ''), username });
   switchTargetServer(b);
 }
 
@@ -1137,6 +1165,22 @@ function collectShareSiteCandidates() {
 function getLocalAgentLanIps() {
   if (agentInfo && !activeBase && Array.isArray(agentInfo.lan_ips)) return agentInfo.lan_ips;
   return [];
+}
+
+function defaultHostIp(targetBase) {
+  const b = (targetBase !== undefined ? targetBase : activeBase) || '';
+  if (b) {
+    try {
+      const h = new URL(b).hostname;
+      if (h && !isLoopbackOriginOrHost(h)) return h;
+    } catch (_) {}
+  }
+  const ips = (agentInfo && Array.isArray(agentInfo.lan_ips)) ? agentInfo.lan_ips : [];
+  if (ips.length) return ips[0];
+  if (typeof location !== 'undefined' && location.hostname && !isLoopbackOriginOrHost(location.hostname)) {
+    return location.hostname;
+  }
+  return '127.0.0.1';
 }
 
 async function ensureLocalAgentLanIps() {

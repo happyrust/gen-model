@@ -165,16 +165,18 @@ impl DashApp {
     }
 
     fn tile_jobs(&self, t: &Tokens, now: Instant, wide: bool, cx: &mut Context<Self>) -> AnyElement {
-        let up = self.st.backend_up();
-        let jobs = self.st.backend_jobs.as_ref().filter(|_| up);
+        let jobs = self.st.backend_jobs.as_ref().filter(|_| self.st.backend_jobs_visible());
         let series = self.st.queue.buckets(now, 90);
         let (value, suffix, foot_left, foot_right) = match jobs {
             Some(j) => {
                 let running = j.running();
                 let queued = j.queued();
                 let top = j.rows.iter().find(|r| r.state == QueueState::Running);
+                let link_wait = j.rows.iter().find_map(|r| r.extra.waiting_on_link.as_ref());
                 let left = if j.paused {
                     muted(t, "已暂停出队")
+                } else if let Some(w) = link_wait.filter(|_| top.is_none()) {
+                    flag(t, Sev::Amber, w.text())
                 } else if wide {
                     muted(t, format!("积压 {}", j.held))
                 } else {
@@ -183,7 +185,8 @@ impl DashApp {
                         None => muted(t, "空闲"),
                     }
                 };
-                let right = if j.failures_24h.is_empty() {
+                let failed = j.failure_count_24h();
+                let right = if failed == 0 {
                     muted(t, "无失败")
                 } else {
                     div()
@@ -192,13 +195,18 @@ impl DashApp {
                         .rounded(t.radius)
                         .px_1()
                         .when(self.hover_ui(), |this| this.hover(|s| s.bg(t.soft)))
-                        .child(flag(t, Sev::Red, format!("失败 {} · 看失败", j.failures_24h.len())))
+                        .child(flag(t, Sev::Red, format!("失败 {failed} · 看失败")))
                         .on_click(cx.listener(|this, _, window, cx| this.open_jobs_sheet(window, cx)))
                         .into_any_element()
                 };
                 (running.to_string(), format!("在跑 · {queued} 排队"), left, right)
             }
-            None => (format::NONE.to_string(), "后端没在跑".to_string(), muted(t, ""), muted(t, "")),
+            None => (
+                format::NONE.to_string(),
+                if self.st.backend_up() { "空闲".to_string() } else { self.st.backend_down_label().to_string() },
+                muted(t, ""),
+                muted(t, ""),
+            ),
         };
         tile(
             t,
@@ -328,8 +336,7 @@ impl DashApp {
 
     /// 宽屏（≥1680）右侧的后端任务栏：在跑、排队、最近的失败，最多 5 行。
     pub(crate) fn render_jobs_panel(&self, t: &Tokens, _now: Instant, cx: &mut Context<Self>) -> AnyElement {
-        let up = self.st.backend_up();
-        let jobs = self.st.backend_jobs.as_ref().filter(|_| up);
+        let jobs = self.st.backend_jobs.as_ref().filter(|_| self.st.backend_jobs_visible());
         let now_server = self.st.server_now();
         let mut rows: Vec<AnyElement> = Vec::new();
         if let Some(j) = jobs {
@@ -390,7 +397,13 @@ impl DashApp {
                     .child(Button::new("jobs-all").ghost().xsmall().label("全部…").on_click(cx.listener(|this, _, window, cx| this.open_jobs_sheet(window, cx)))),
             )
             .children(rows)
-            .when(empty, |this| this.child(div().flex_1().flex().items_center().justify_center().text_sm().text_color(t.muted).child(if up { "空闲" } else { "后端没在跑" })))
+            .when(empty, |this| {
+                this.child(div().flex_1().flex().items_center().justify_center().text_sm().text_color(t.muted).child(if self.st.backend_up() {
+                    "空闲"
+                } else {
+                    self.st.backend_down_label()
+                }))
+            })
             .into_any_element()
     }
 }

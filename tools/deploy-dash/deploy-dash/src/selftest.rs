@@ -440,10 +440,16 @@ async fn polish_checks(this: &WeakEntity<DashApp>, cx: &mut AsyncWindowContext, 
 }
 
 #[cfg(feature = "remote")]
-fn fill_server(app: &DashApp, name: &str, address: &str, port: u16, token: &str, window: &mut Window, cx: &mut Context<DashApp>) {
+fn fill_server(app: &DashApp, name: &str, address: &str, port: u16, password: &str, window: &mut Window, cx: &mut Context<DashApp>) {
     let f = &app.server_form;
     let port = port.to_string();
-    for (input, value) in [(f.name.clone(), name), (f.address.clone(), address), (f.port.clone(), port.as_str()), (f.token.clone(), token)] {
+    for (input, value) in [
+        (f.name.clone(), name),
+        (f.address.clone(), address),
+        (f.port.clone(), port.as_str()),
+        (f.username.clone(), "admin"),
+        (f.password.clone(), password),
+    ] {
         input.update(cx, |s, cx| s.set_value(value.to_string(), window, cx));
     }
 }

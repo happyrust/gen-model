@@ -125,6 +125,12 @@ pub mod spatial_clearance;
 
 pub mod surface_clearance;
 
+/// 两条 BRAN 直管身之间的解析外表面净距（plant3d-web #61）。
+pub mod pipe_clearance;
+
+/// 三维模型规则校验引擎骨架与原语（GitHub #175/#176/#177）：表驱动规则 + BRAN 拓扑链 + 房间语义。
+pub mod rule_check;
+
 pub mod coverage_audit;
 
 use aios_core::RefU64;

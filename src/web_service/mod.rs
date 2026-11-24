@@ -13,6 +13,7 @@ mod rvm_check;
 pub(crate) mod mesh_batch;
 /// 节点模型状态与生成预检（`GET /api/v1/node/model-status`，spec §4.5.3，ADR-099）：只读、不落库。
 pub(crate) mod node_model_status;
+pub use node_model_status::node_model_status_for_manager;
 /// 显示用粗网格回填（ADR-096）：`/api/v1/mesh-lod1/backfill`。
 mod mesh_lod1;
 /// 分组写侧（GPWL / GPSET / GPITEM）：`/api/v1/group/write`。
@@ -382,10 +383,11 @@ fn dependency_unavailable(
 
 /// 这几个 503 是「等一等再来」，值得给客户端一个退避时长；别的 503 是「现在不行」，
 /// 不承诺什么时候行，给了反而像承诺。
-const RETRY_AFTER_CODES: [&str; 3] = [
+const RETRY_AFTER_CODES: [&str; 4] = [
     "overlay_rejected",
     "dependency_db_initializing",
     "dependency_db_unreadable",
+    "SOURCE_CHANGED",
 ];
 
 /// 浏览器端要读的响应头（实时历史几何 + 忙拒绝）。
@@ -751,6 +753,49 @@ async fn serve_with_ready(
         .route(
             "/api/v1/spatial/surface-clearance",
             get(handlers::spatial_surface_clearance),
+        )
+        .route(
+            "/api/v1/spatial/point-to-surface",
+            get(handlers::spatial_point_to_surface),
+        )
+        .route(
+            "/api/v1/spatial/pipe-clearance",
+            get(handlers::spatial_pipe_clearance),
+        )
+        // 规则校验（GitHub #175）：表驱动规则的批量净距评测；`rules` 只出目录，`run` 跑评测。
+        .route("/api/v1/rule-check/rules", get(handlers::rule_check_rules))
+        .route("/api/v1/rule-check/run", get(handlers::rule_check_run))
+        // BRAN 拓扑链自检视图（GitHub #176）与 BRAN 规则评测（GitHub #320 / #314）。
+        .route(
+            "/api/v1/rule-check/bran/chain",
+            get(handlers::rule_check_bran_chain),
+        )
+        .route(
+            "/api/v1/rule-check/bran/rules",
+            get(handlers::rule_check_bran_rules),
+        )
+        .route(
+            "/api/v1/rule-check/bran/run",
+            get(handlers::rule_check_bran_run),
+        )
+        // 房间语义自检（GitHub #177）与房间语义规则评测（GitHub #250–#273）。
+        .route("/api/v1/rule-check/rooms", get(handlers::rule_check_rooms))
+        .route(
+            "/api/v1/rule-check/rooms/rules",
+            get(handlers::rule_check_room_rules),
+        )
+        .route(
+            "/api/v1/rule-check/rooms/run",
+            get(handlers::rule_check_room_run),
+        )
+        // 属性/命名/通道/桥架序列/火灾分区规则评测（GitHub #191–#284）。
+        .route(
+            "/api/v1/rule-check/attrs/rules",
+            get(handlers::rule_check_attr_rules),
+        )
+        .route(
+            "/api/v1/rule-check/attrs/run",
+            get(handlers::rule_check_attr_run),
         )
         // 单位网格的 GLB 形态。与下面 `/assets` 的 ServeDir 是同一份 `.mesh` 的两种口径：
         // 那条给 plant-ui（原生读 rkyv），这条给浏览器（只认 glTF）。
@@ -1252,6 +1297,8 @@ mod tests {
             "\"/api/v1/spatial/nearest-clearance\",\n            get(handlers::spatial_nearest_clearance)",
             "\"/api/v1/spatial/centerline\",\n            get(handlers::spatial_centerline)",
             "\"/api/v1/spatial/surface-clearance\",\n            get(handlers::spatial_surface_clearance)",
+            "\"/api/v1/spatial/point-to-surface\",\n            get(handlers::spatial_point_to_surface)",
+            "\"/api/v1/spatial/pipe-clearance\",\n            get(handlers::spatial_pipe_clearance)",
             ".route(\"/api/v1/spatial/rooms\", get(handlers::spatial_rooms))",
             "\"/api/v1/spatial/rooms/{refno}/tree\",\n            get(handlers::spatial_room_tree)",
         ] {
@@ -1759,6 +1806,42 @@ mod tests {
         assert_eq!(
             response.headers().get(axum::http::header::RETRY_AFTER),
             Some(&HeaderValue::from_static("2"))
+        );
+    }
+
+    /// #321：版本表打开冻结会话时遇 E3D 正在写文件，必须回 503 `SOURCE_CHANGED` + `Retry-After`，
+    /// 不得误报 404 `SESSION_NOT_FOUND`；真缺会话照旧 404 且不给 `Retry-After`。
+    #[test]
+    fn version_table_source_changed_maps_to_retryable_503_while_missing_session_stays_404() {
+        let changing = handlers::unit_versions_error(
+            crate::fast_model::unit_versions::UnitVersionsError::new(
+                "SOURCE_CHANGED",
+                "打开 dbnum 8000 会话 1200 时库文件正在写入，请稍后重试",
+            ),
+        );
+        assert_eq!(changing.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(changing.code, "SOURCE_CHANGED");
+        let changing_resp = changing.into_response();
+        assert_eq!(changing_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            changing_resp.headers().get(axum::http::header::RETRY_AFTER),
+            Some(&HeaderValue::from_static("2"))
+        );
+
+        let missing = handlers::unit_versions_error(
+            crate::fast_model::unit_versions::UnitVersionsError::new(
+                "SESSION_NOT_FOUND",
+                "以会话 9999 打开 dbnum 8000 失败: session 9999 not found",
+            ),
+        );
+        assert_eq!(missing.status, StatusCode::NOT_FOUND);
+        let missing_resp = missing.into_response();
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+        assert!(
+            missing_resp
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .is_none()
         );
     }
 

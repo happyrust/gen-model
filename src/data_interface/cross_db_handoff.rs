@@ -136,10 +136,7 @@ pub(crate) fn model_only_batch(
         epoch_id: 0,
         intent: crate::data_interface::batch_queue::BatchIntent::ModelOnly,
         model_start_sesno: Some(latest),
-        file_name: version
-            .file
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
+        file_name: crate::data_interface::project_paths::logical_file_name(&version.file)
             .unwrap_or_default(),
         path: version.file.clone(),
         applied_sesno: latest,

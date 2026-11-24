@@ -31,7 +31,7 @@
 | 没有的值 | `null` 或空串，**不用 0 冒充**（进程不在时 `cpu_pct` 是 `null`、`pid` 是 0） |
 | 未知字段 | 客户端一律忽略（serde 缺省就是） |
 | 未知取值 | proto 的每个枚举都有 `Unknown` 兜底（`#[serde(other)]`），新代理多出来的取值不会让老面板整份解析失败 |
-| 鉴权 | 除 `GET /v1/ping`、`OPTIONS` 与内嵌面板静态页外都要 `Authorization: Bearer <令牌>`。不带、带错一律 401，不区分（`no_auth = true` 时仅只读 `GET` 放行，写接口仍须令牌）。涉及升级与程序推送的接口，服务器上有升级密钥（`upgrade.key`）时还须校验 HMAC-SHA256 签名头；没有密钥时看 `agent.toml` 的 `[upgrade] require_key`：缺省 `false` 只凭令牌，`true` 一律拒绝（见第 6.8 节） |
+| 鉴权 | 除 `GET /v1/ping`、`POST /v1/auth/login`、`OPTIONS` 与内嵌面板静态页外都要 `Authorization: Bearer <会话令牌>`（通过 `POST /v1/auth/login` 传 `{ "username", "password" }` 获取，默认管理员账号密码为 `admin` / `admin`，可在 `agent.toml` `[auth]` 配置或 `PUT /v1/auth/password` 修改；另支持 `POST /v1/auth/logout` 退出注销与 `GET /v1/auth/me` 查询当前账号）。不带、带错一律 401，不区分（`no_auth = true` 时仅只读 `GET` 放行，写接口仍须登录）。涉及升级与程序推送的接口，服务器上有升级密钥（`upgrade.key`）时还须校验 HMAC-SHA256 签名头；没有密钥时看 `agent.toml` 的 `[upgrade] require_key`：缺省 `false` 只凭登录会话，`true` 一律拒绝（见第 6.8 节） |
 | 客户端标识 | `X-Client: <计算机名>\<用户名>`：只进审计和任务的 `by`，不参与鉴权；代理去掉控制字符、截到 128 个字 |
 | `Host` | 代理按它拼快照里的网页地址（第 3.3 节）；没有就用连接的本地地址 |
 | 请求体 | 缺省上限 1 MiB；`PUT /v1/upgrade/sessions/<id>/blobs/<sha256>` 上限 **8 MiB**；`PUT /v1/services/upload` 上限 **4 MiB**。必须带唯一 `Content-Length`（重复 `Content-Length` → 400）；**不收分块**（`Transfer-Encoding` → 411）。请求头最大 16 KB（→ 431） |
@@ -240,7 +240,7 @@
 | `start` | `{ "service": "rs_server" }` | `StartService` | 否 |
 | `stop` | `{ "service": …, "force": false }` | `StopService` | **是** |
 | `restart` | `{ "service": … }` | `RestartService` | 服务在跑时**是** |
-| `init` | `{ "dbnums": [u32…] }`（1–200 个正整数） | `Init` | **是** |
+| `init` | `{ "dbnums": [u32…] }`（1–2000 个正整数） | `Init` | **是** |
 | `doctor` | `{}` | `Doctor` | 否 |
 | `configure` | `{ "project": { … } }` | `Configure`，成功后接着 `Doctor` | **是** |
 | `preview_update` | `{ "dbnums": […] }` | `PreviewUpdate`〔新增〕 | 否 |
