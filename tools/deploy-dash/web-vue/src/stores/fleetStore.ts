@@ -68,6 +68,14 @@ export interface TargetHooks {
   afterSwitch?: () => void;
 }
 
+/** 从列表里移除了一台服务器时，别的 store 要做的事 */
+export interface ServerRemovedHooks {
+  /** 这台已经从列表里删掉：清掉为它记着的东西 */
+  forget?: (base: string) => void;
+  /** 删的不是当前服务器，列表已经更新。删的是当前服务器时不调：那边走切换目标的路 */
+  afterListChange?: () => void;
+}
+
 export interface ServerMeta {
   username?: string;
   name?: string;
@@ -309,8 +317,17 @@ export const useFleetStore = defineStore('fleet', () => {
     delete cache[base];
     fleetCache.value = cache;
     rememberSite(base, '');
+    for (const h of removedHooks) if (h.forget) h.forget(base);
     if (activeBase.value === base) switchTarget('');
-    else refreshSaved();
+    else {
+      refreshSaved();
+      for (const h of removedHooks) if (h.afterListChange) h.afterListChange();
+    }
+  }
+  const removedHooks: ServerRemovedHooks[] = [];
+  /** 登记「从列表里移除了一台服务器」时要做的事 */
+  function onServerRemoved(hooks: ServerRemovedHooks): void {
+    removedHooks.push(hooks);
   }
 
   // =========================================================================
@@ -399,6 +416,6 @@ export const useFleetStore = defineStore('fleet', () => {
     loadSavedServers, refreshSaved, rememberedSite, rememberSite,
     getTokenForBase, getActiveToken, saveServerEntry, loginNameHint, signIn, takeTokenFromHash, takePendingImport,
     loadSites, settleCurSite, leaveLostSite, switchSite, loadAgentInfo,
-    onTargetSwitch, switchTarget, removeSavedServer, probeAll, onAuthRequired
+    onTargetSwitch, switchTarget, removeSavedServer, onServerRemoved, probeAll, onAuthRequired
   };
 });

@@ -2,6 +2,7 @@
 // 顶栏：站点名和工程、七个页签、服务器下拉框、站点下拉框、创建站点、深浅色、账号登录。
 // 接替旧的 renderTop、renderServerSelect（顶栏那一个下拉框）、renderSiteSelect、syncThemeButton 和页签的切换。
 import { computed } from 'vue';
+import { vSelectValue } from '../common/selectValue';
 import { hostOf } from '../../domain/core.js';
 import { curSiteName, siteKey, siteTitle } from '../../domain/servers.js';
 import { siteNameOf } from '../../domain/status.js';
@@ -28,6 +29,13 @@ const projectTip = computed(() => {
   const p = project.value;
   if (!p) return undefined;
   return [`工程 ${p.name}`, p.code ? `代号 ${p.code}` : '', p.mdb ? `MDB ${p.mdb}` : '', p.e3d_version ? `E3D ${p.e3d_version}` : '', p.e3d_root || ''].filter(Boolean).join('\n');
+});
+
+// ── 「增量任务」页签上的角标：排队加挂起的批数，没有就不出 ──
+const qBadge = computed<number>(() => {
+  const c = status.ctx;
+  const js = c && !c.down && status.lastStatus ? status.lastStatus.jobs_summary : null;
+  return js ? (js.queued || 0) + (js.held || 0) : 0;
 });
 
 // ── 服务器下拉框 ──
@@ -68,7 +76,7 @@ function onSiteChange(e: Event): void {
     </div>
     <nav id="view-tabs" class="seg-tabs" aria-label="页面">
       <button class="seg-btn" :class="{ active: ui.curView === 'overview' }" data-view="overview" :aria-current="ui.curView === 'overview' ? 'page' : undefined" @click="ui.switchView('overview')">概览与日志</button>
-      <button class="seg-btn" :class="{ active: ui.curView === 'queue' }" data-view="queue" :aria-current="ui.curView === 'queue' ? 'page' : undefined" @click="ui.switchView('queue')">增量任务<span id="q-tab-badge" class="tab-badge hidden"></span></button>
+      <button class="seg-btn" :class="{ active: ui.curView === 'queue' }" data-view="queue" :aria-current="ui.curView === 'queue' ? 'page' : undefined" @click="ui.switchView('queue')">增量任务<span id="q-tab-badge" class="tab-badge" :class="{ hidden: !qBadge }">{{ qBadge ? String(qBadge) : '' }}</span></button>
       <button class="seg-btn" :class="{ active: ui.curView === 'dbnums' }" data-view="dbnums" :aria-current="ui.curView === 'dbnums' ? 'page' : undefined" @click="ui.switchView('dbnums')">设计库</button>
       <button class="seg-btn" :class="{ active: ui.curView === 'rooms' }" data-view="rooms" :aria-current="ui.curView === 'rooms' ? 'page' : undefined" @click="ui.switchView('rooms')">房间</button>
       <button id="tab-collab" class="seg-btn hidden" :class="{ active: ui.curView === 'collab' }" data-view="collab" :aria-current="ui.curView === 'collab' ? 'page' : undefined" @click="ui.switchView('collab')">异地协同</button>
@@ -77,7 +85,7 @@ function onSiteChange(e: Event): void {
     </nav>
     <div class="top-right">
       <div class="select-wrap" :data-tip="serverTip">
-        <select id="target-server-select" aria-label="当前管理的服务器" :value="fleet.activeBase" @change="onServerChange">
+        <select id="target-server-select" v-select-value="fleet.activeBase" aria-label="当前管理的服务器" @change="onServerChange">
           <option value="">当前面板 ({{ fleet.pageHost }})</option>
           <option v-for="s in fleet.serverChoices" :key="s.base" :value="s.base">{{ s.label }}</option>
           <option value="__add__">+ 指定服务器 IP…</option>
@@ -85,7 +93,7 @@ function onSiteChange(e: Event): void {
         </select>
       </div>
       <div id="site-select-wrap" class="select-wrap site-select-wrap" :class="{ hidden: !siteSelectOn }" :data-tip="siteTip">
-        <select id="target-site-select" aria-label="当前管理的站点" :value="fleet.curSite" @change="onSiteChange">
+        <select id="target-site-select" v-select-value="fleet.curSite" aria-label="当前管理的站点" @change="onSiteChange">
           <option v-for="o in siteOptions" :key="o.value" :value="o.value" :disabled="o.gone">{{ o.label }}</option>
         </select>
       </div>

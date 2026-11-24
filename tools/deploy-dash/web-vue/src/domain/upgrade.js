@@ -66,3 +66,35 @@ export function localKeyIdSafe(id) {
 }
 
 // </auto-generated>
+
+// ── 改签名的函数（方案 §3.4）：逻辑和旧分片一样，原来读的顶层状态或环境值改成入参。
+// 这一段不参加逐字节比对，由 tests/domain/ 里的 Vitest 用例按旧单测的期望值重测 ──
+import { hostOf } from './core.js';
+
+// 旧签名 resolveEffectivePeerServer(activeBaseVal, prefVal, savedList, locOrigin)（g2-upgrade-cmp.js），原来 locOrigin 没给时读 location.origin。
+// 版本对比现在和谁比。返回 null 是不对比；role：看着本页这台、拿另一台来比是 target（待升级的那台）；
+// 看着另一台、拿本页这台来比是 ref（参考）；看着另一台、拿第三台来比是 peer。
+export function resolveEffectivePeerServer(activeBaseVal, prefVal, savedList, origin) {
+  const act = activeBaseVal || '';
+  const pref = prefVal || '';
+  const saved = Array.isArray(savedList)
+    ? savedList.map(x => (typeof x === 'string' ? x : (x && x.base) || '')).filter(b => b && b !== origin)
+    : [];
+  if (pref === '__none__') return null;
+  if (act) {
+    if (!pref || pref === '__local__' || pref === origin) {
+      return { base: '', selectVal: '__local__', role: 'ref', host: hostOf(origin) };
+    }
+    if (pref !== act && saved.includes(pref)) {
+      return { base: pref, selectVal: pref, role: 'peer', host: hostOf(pref) };
+    }
+    return { base: '', selectVal: '__local__', role: 'ref', host: hostOf(origin) };
+  }
+  if (pref && pref !== '__local__' && saved.includes(pref)) {
+    return { base: pref, selectVal: pref, role: 'target', host: hostOf(pref) };
+  }
+  if (!pref && saved.length === 1) {
+    return { base: saved[0], selectVal: saved[0], role: 'target', host: hostOf(saved[0]) };
+  }
+  return null;
+}

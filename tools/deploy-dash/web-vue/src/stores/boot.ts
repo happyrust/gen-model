@@ -2,29 +2,32 @@
 // 地址栏里的 #token= 和 #import= 不在这里取：fleetStore 一创建就取走了，排在第一个请求之前。
 import { useFleetStore } from './fleetStore';
 import { useJobsStore } from './jobsStore';
+import { useLogStore } from './logStore';
 import { useStatusStore } from './statusStore';
 import { useUiStore } from './uiStore';
+import { useUpgradeStore } from './upgradeStore';
 
 let booted = false;
 let loopsStarted = false;
 let probeTicks = 0;
 
 /**
- * 起（或重起）取数：状态轮询重起，代理信息重读。每秒的时刻和 10 秒一次的巡检只起一次。
+ * 起（或重起）取数：状态轮询重起，代理信息和版本重读。日志轮询、每秒的时刻和 10 秒一次的巡检只起一次。
  * 启动时调一次，登录成功以后再调一次。
  */
 export function startLoops(): void {
   const ui = useUiStore();
   const fleet = useFleetStore();
   const status = useStatusStore();
+  const upgrade = useUpgradeStore();
   status.restartStatusPoll();
   if (!loopsStarted) {
     loopsStarted = true;
+    useLogStore().startPolling();
     // 标签页在后台时不跳，切回来那一刻补一次（见 bootApp 里的 visibilitychange）
     setInterval(() => {
       if (document.hidden) return;
-      ui.tick();
-      fleet.refreshSaved();
+      everySecond();
     }, 1000);
     // 标签页在后台时巡检放慢到每分钟一次
     setInterval(() => {
@@ -33,6 +36,15 @@ export function startLoops(): void {
     }, 10000);
   }
   void fleet.loadAgentInfo();
+  void upgrade.loadServiceVersions(true);
+  void upgrade.loadPeerServerVersions(true);
+}
+
+/** 旧的 tick()：采一个历史点（满 5 秒才真采），再让跟时间走的文字（「几秒前」「已用」「等了多久」）重算 */
+function everySecond(): void {
+  useStatusStore().tick();
+  useUiStore().tick();
+  useFleetStore().refreshSaved();
 }
 
 /** 页面挂载完成后调一次 */
@@ -42,18 +54,32 @@ export function bootApp(): void {
   const ui = useUiStore();
   const fleet = useFleetStore();
   const status = useStatusStore();
+  const jobs = useJobsStore();
+  const log = useLogStore();
+  const upgrade = useUpgradeStore();
 
   // 切换目标时各 store 要做的事，顺序照旧实现的 switchTargetServer()：
-  // 先清状态和「自己下的任务」并重起轮询、让代理马上检查一遍，再读代理信息。后面的里程碑在这几条后面接着登记（设置、版本、各页的数据）
+  // 先存好旧目标的历史；清状态、日志、版本、「自己下的任务」和任务盯守；然后重起状态轮询、让代理马上检查一遍，
+  // 读代理信息，读版本并重新对比，正看着任务记录页就重读列表。后面的里程碐在这几条中间接着登记（设置、设计库、房间）
   fleet.onTargetSwitch(status.targetHooks);
-  fleet.onTargetSwitch({ resetForTarget: useJobsStore().resetForTarget });
+  fleet.onTargetSwitch({ resetForTarget: log.resetForTarget });
+  fleet.onTargetSwitch({ resetForTarget: upgrade.resetForTarget });
+  fleet.onTargetSwitch({ resetForTarget: jobs.resetForTarget });
   fleet.onTargetSwitch({ afterSwitch: () => { void fleet.loadAgentInfo(); } });
+  fleet.onTargetSwitch({ afterSwitch: upgrade.afterSwitch });
+  fleet.onTargetSwitch({ afterSwitch: jobs.afterSwitch });
+  // 从列表里移除一台服务器：版本对比选的正是它就清掉，再重新对比
+  fleet.onServerRemoved({ forget: upgrade.forgetServer, afterListChange: () => { void upgrade.loadPeerServerVersions(true); } });
+
+  // 进页时取数
+  ui.onEnterView('jobs', () => { void jobs.loadJobs(); });
+  ui.onEnterView('overview', log.onEnterOverview);
 
   ui.installGlobalListeners();
 
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) return;
-    ui.tick();
+    everySecond();
     void fleet.probeAll();
     if (!status.needsToken) void status.refreshNow();
   });
@@ -65,7 +91,10 @@ export function bootApp(): void {
     }
     openPendingImport();
   });
+  // 离开页面（刷新、关标签）时把近 15 分钟的历史存一次，刷新以后曲线接得上
+  window.addEventListener('pagehide', status.histSave);
 
+  status.histLoad();
   void fleet.probeAll();
   startLoops();
   openPendingImport();
@@ -86,6 +115,8 @@ export async function signIn(username: string, password: string): Promise<void> 
   await fleet.signIn(username, password);
   ui.closeTokenModal();
   status.resetAfterLogin();
+  // 日志从头取；页面上原来的那句（比如「读不到日志」）留到新的一批回来再换掉，和旧实现一样
+  useLogStore().resetLogs();
   void fleet.probeAll();
   startLoops();
 }
