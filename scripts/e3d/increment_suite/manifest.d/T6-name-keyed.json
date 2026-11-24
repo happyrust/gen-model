@@ -1,0 +1,211 @@
+{
+  "version": 1,
+  "owner": "T6",
+  "topic": "name-keyed",
+  "copy": "ams",
+  "sites": [
+    "/AIOS-SUITE-8000"
+  ],
+  "setup": "common/setup_8000.mac",
+  "teardown": "common/teardown_8000.mac",
+  "description": "名称口径（ADR-098）的八条验收用例（方案 docs/plans/2026-11-10-name-keyed-increment-dev-plan.md §9.1，gen-model #139）里要新写宏的 4–8，在公共基线 /AIOS-SUITE-8000 上。用例 1–3 用主清单现成的：1 = A07-rename（attr/rename_apply.mac），2 = connect/bran_del_member_apply.mac 之后跑 connect/bran_del_member_restore.mac（取最初与最后两个会话），3 = A01-recreate-same（delete/recreate_same_name_apply.mac）；它们在名称口径下的期望写在本片段的 baseline_cases 里。T3 在自己的语料上有同形的用例（T3-ident / T3-unnamed / T3-meta，见各用例的 t3_counterpart），期望可以对照。expect.name_keyed 是按名称口径（GET /api/v1/name-diff）的期望：explicit 键是「显式两会话入口取哪两个会话」，published 是缺省入口（预置一条旧参考号的版本记录）。真机证据还没有：status 都是 draft，宏没在 E3D 上跑过。",
+  "baseline_cases": [
+    {
+      "plan_case": 1,
+      "suite_case": "A07-rename",
+      "expect": {
+        "name_keyed": {
+          "explicit": "apply 前 → apply 后",
+          "rows": [
+            { "name": "/AIOS-SUITE-EQ-B", "category": "deleted", "renamed_to": "/AIOS-SUITE-EQ-B-RENAMED" },
+            { "name": "/AIOS-SUITE-EQ-B-RENAMED", "category": "added", "renamed_from": "/AIOS-SUITE-EQ-B", "same_refno_as": "/AIOS-SUITE-EQ-B" }
+          ],
+          "delivery": "rename：旧位号删除、新位号新增（#97）"
+        }
+      }
+    },
+    {
+      "plan_case": 2,
+      "suite_case": "connect/bran_del_member_apply.mac + connect/bran_del_member_restore.mac",
+      "expect": {
+        "name_keyed": {
+          "explicit": "apply 前 → restore 后",
+          "rows": [
+            { "name": "/AIOS-SUITE-BRAN-S", "category": "unchanged", "renumbered": true },
+            { "name": "/AIOS-SUITE-BRAN-S-M<n>", "category": "unchanged", "renumbered": true }
+          ],
+          "delivery": "skip：不推删除；版本记录转到新参考号；旧参考号的交付删除记录 superseded=true（#138）",
+          "verify_on_first_run": "重建出来的内容是否逐项相同（属性、RVM 真值）；单元内部引用指向新成员还是原件（V3）"
+        }
+      }
+    },
+    {
+      "plan_case": 3,
+      "suite_case": "A01-recreate-same",
+      "expect": {
+        "name_keyed": {
+          "explicit": "apply 前 → apply 后",
+          "rows": [
+            { "name": "/AIOS-SUITE-BOX-A1", "category": "unchanged", "renumbered": true },
+            { "name": "/AIOS-SUITE-EQ-A", "category": "unchanged", "renumbered": false }
+          ],
+          "units": [ { "name": "/AIOS-SUITE-EQ-A", "category": "unchanged" } ],
+          "delivery": "skip"
+        }
+      }
+    }
+  ],
+  "cases": [
+    {
+      "id": "S4-nk-box-recreate-resized",
+      "situation": "方案用例 4：同用例 3，删掉 EQ-A 下的 BOX-A1 同名重建，但重建时把 XLEN 从 2000 改成 2500。",
+      "change_types": [ "CT-S4" ],
+      "apply": "name_keyed/box_recreate_resized_apply.mac",
+      "restore": "name_keyed/box_recreate_resized_restore.mac",
+      "db": 8000,
+      "expected_net": "modified",
+      "t3_counterpart": "T3-ident.json 的 S4-member-recreate-changed",
+      "expect": {
+        "rebuild": [ "/AIOS-SUITE-EQ-A" ],
+        "why": "按 refno：旧 BOX 删除、新 BOX 新建，EQ-A 重建一次",
+        "name_keyed": {
+          "explicit": "apply 前 → apply 后",
+          "rows": [
+            { "name": "/AIOS-SUITE-BOX-A1", "category": "modified", "renumbered": true, "changes": [ "XLEN 从 2000 改成 2500" ] },
+            { "name": "/AIOS-SUITE-EQ-A", "category": "unchanged", "renumbered": false }
+          ],
+          "units": [ { "name": "/AIOS-SUITE-EQ-A", "category": "modified" } ],
+          "restore_window": "apply 前 → restore 后：/AIOS-SUITE-BOX-A1 unchanged、renumbered（同用例 3）",
+          "delivery": "resend"
+        }
+      },
+      "status": "draft",
+      "evidence": null
+    },
+    {
+      "id": "S3-nk-eqb-recreate-renamed",
+      "situation": "方案用例 5：删掉空设备 EQ-B，在原位新建一台内容相同、名叫 EQ-B2 的设备。",
+      "change_types": [ "CT-S3", "CT-S1" ],
+      "apply": "name_keyed/eqb_recreate_renamed_apply.mac",
+      "restore": "name_keyed/eqb_recreate_renamed_restore.mac",
+      "db": 8000,
+      "expected_net": "modified",
+      "t3_counterpart": "T3-ident.json 的 S4-recreate-renamed",
+      "expect": {
+        "rebuild": [ "/AIOS-SUITE-EQ-B2" ],
+        "remove": [ "/AIOS-SUITE-EQ-B" ],
+        "why": "按 refno：旧根删除、新根新建",
+        "name_keyed": {
+          "explicit": "apply 前 → apply 后",
+          "rows": [
+            { "name": "/AIOS-SUITE-EQ-B", "category": "deleted", "renamed_to": null },
+            { "name": "/AIOS-SUITE-EQ-B2", "category": "added", "renamed_from": null }
+          ],
+          "published": "EQ-B 预置版本记录：EQ-B deleted；EQ-B2 added、never_published=true",
+          "delivery": "旧位号删除、新位号首次提资"
+        }
+      },
+      "status": "draft",
+      "evidence": null
+    },
+    {
+      "id": "A1-nk-eqa-func",
+      "situation": "方案用例 6：只改 EQ-A 的 FUNC。",
+      "change_types": [ "CT-A1" ],
+      "apply": "name_keyed/eqa_func_apply.mac",
+      "restore": "name_keyed/eqa_func_restore.mac",
+      "db": 8000,
+      "expected_net": "modified",
+      "t3_counterpart": "T3-meta.json 的 A1-func-purp",
+      "expect": {
+        "untouched": [ "/AIOS-SUITE-EQ-A" ],
+        "why": "按 refno：元数据门 metadata_only，零重建",
+        "name_keyed": {
+          "explicit": "apply 前 → apply 后",
+          "before_read_manifest": "rules.pure_metadata=stamps_only：/AIOS-SUITE-EQ-A modified（FUNC）",
+          "after_read_manifest": "rules.pure_metadata=manifest 且清单里提资不读 FUNC：没有任何行变成 modified；读的话 EQ-A modified",
+          "control": "attr/desc_apply.mac（DESC）任何时候都 modified",
+          "delivery": "清单到位且提资不读 FUNC 时 skip"
+        }
+      },
+      "status": "draft",
+      "evidence": null,
+      "unverified_syntax": "restore 的 `FUNC UNSET`（V7）"
+    },
+    {
+      "id": "A4-nk-eqcopy-unnamed-edit",
+      "situation": "方案用例 7a：复制一台设备（复制出来的成员没有名字），再改其中一个无名 BOX 的 XLEN，最后删掉整台复制件。",
+      "change_types": [ "CT-S1", "CT-A4" ],
+      "chain": [ "create/equi_copy_apply.mac", "name_keyed/eqcopy_unnamed_edit_apply.mac", "create/equi_copy_restore.mac" ],
+      "db": 8000,
+      "expected_net": "cancelled",
+      "t3_counterpart": "T3-unnamed.json 的 A4-unnamed-attr、S6-unnamed-add",
+      "expect": {
+        "why": "按 refno：第 1 腿新增 EQ-COPY 整台；第 2 腿 EQ-COPY 重建一次；第 3 腿删掉",
+        "name_keyed": {
+          "explicit_leg1": "create/equi_copy_apply.mac 前 → 后：只有 /AIOS-SUITE-EQ-COPY 一行 added（ZONE /AIOS-SUITE-8000-Z 那一行 modified：多了一个有名成员），成员不出行、计入 skipped.unnamed",
+          "explicit_leg2": "本腿前 → 后：只有 /AIOS-SUITE-EQ-COPY 一行 modified，摘要指到第几个成员的 XLEN",
+          "verify_on_first_run": "第 1 腿日志的 Q MEMB：复制出来的成员确实没有名字"
+        }
+      },
+      "status": "draft",
+      "evidence": null
+    },
+    {
+      "id": "S1-nk-equi-unnamed-new",
+      "situation": "方案用例 7b：新建一台不起名的设备（带一个 BOX），再删掉。",
+      "change_types": [ "CT-S1" ],
+      "apply": "name_keyed/equi_unnamed_new_apply.mac",
+      "restore": "name_keyed/equi_unnamed_new_restore.mac",
+      "db": 8000,
+      "expected_net": "cancelled",
+      "t3_counterpart": "T3-unnamed.json 的 A4-unnamed-unit",
+      "expect": {
+        "why": "按 refno：新根新建一次，restore 删掉",
+        "name_keyed": {
+          "explicit": "apply 前 → apply 后：结果里没有这台设备（没有行、没有 units[]），skipped.unnamed_units +1",
+          "delivery": "legacy：rs-server 对它的做法与改动前相同"
+        }
+      },
+      "status": "draft",
+      "evidence": null
+    },
+    {
+      "id": "S1-nk-copyof-box",
+      "situation": "方案用例 8a：在 EQ-A 下新建名叫 /Copy-of-AIOS-SUITE-BOX-A1 的 BOX，再改它的尺寸，最后删掉。",
+      "change_types": [ "CT-S1", "CT-A4" ],
+      "chain": [ "name_keyed/copyof_box_1_apply.mac", "name_keyed/copyof_box_2_apply.mac", "name_keyed/copyof_box_restore.mac" ],
+      "db": 8000,
+      "expected_net": "cancelled",
+      "t3_counterpart": "T3-ident.json 的 S1-copyof-member",
+      "expect": {
+        "why": "按 refno：EQ-A 每腿重建一次；名字是不是 Copy-of 开头对它没有区别",
+        "name_keyed": {
+          "explicit_leg1": "前 → 后：这个 BOX 不出行（skipped.auto_named +1）；/AIOS-SUITE-EQ-A modified（多了一个成员）",
+          "explicit_leg2": "前 → 后：这个 BOX 不出行；/AIOS-SUITE-EQ-A modified（第 2 个成员的 XLEN）"
+        }
+      },
+      "status": "draft",
+      "evidence": null
+    },
+    {
+      "id": "S1-nk-copyof-equi",
+      "situation": "方案用例 8b：新建一台名叫 /Copy-of-AIOS-SUITE-EQ-B 的设备，再删掉。",
+      "change_types": [ "CT-S1" ],
+      "apply": "name_keyed/copyof_equi_apply.mac",
+      "restore": "name_keyed/copyof_equi_restore.mac",
+      "db": 8000,
+      "expected_net": "cancelled",
+      "t3_counterpart": "T3-unnamed.json 的 S1-copyof-unit",
+      "expect": {
+        "why": "按 refno：新根新建一次，restore 删掉",
+        "name_keyed": {
+          "explicit": "apply 前 → apply 后：结果里没有这台设备（没有行、没有 units[]），skipped.auto_named +1、skipped.unnamed_units +1",
+          "delivery": "legacy：rs-server 对它的做法与改动前相同（设备名字含 Copy-of，不发）"
+        }
+      },
+      "status": "draft",
+      "evidence": null
+    }
+  ]
+}
