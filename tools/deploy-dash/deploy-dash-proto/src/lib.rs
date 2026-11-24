@@ -123,6 +123,8 @@ pub mod paths {
     pub const COLLAB_PULL: &str = "/v1/collab/pull";
     /// 组定义，落在站点的 `run/gui/collab.json`，不转给后端。
     pub const COLLAB_GROUP: &str = "/v1/collab/group";
+    /// 协同实况（规范 047）。查询参数 `recent` 原样转发。与 [`crate::COLLAB_ACTIVITY`] 同一份。
+    pub const COLLAB_ACTIVITY: &str = crate::COLLAB_ACTIVITY;
     /// 机器级 mosquitto。只认不带站点的路径。
     pub const BROKER_STATUS: &str = "/v1/broker/status";
     pub const BROKER_START: &str = "/v1/broker/start";
@@ -195,6 +197,8 @@ pub mod fixtures {
     // 异地协同（规范 046）。口令那一项是占位符，不是哪台机器上的口令。
     /// `GET /v1/collab/status` 成功时的信封；`data` 是后端正文原样。
     pub const COLLAB_FORWARD: &str = include_str!("../tests/fixtures/collab-forward.json");
+    /// `GET /v1/collab/activity` 成功时的信封；`data` 同规范 047 第 4.1 节。
+    pub const COLLAB_ACTIVITY: &str = include_str!("../tests/fixtures/collab-activity.json");
     /// 一份组定义（`run/gui/collab.json` 的内容）。
     pub const COLLAB_GROUP: &str = include_str!("../tests/fixtures/collab-group.json");
     /// `PUT /v1/collab/group` 的请求体。

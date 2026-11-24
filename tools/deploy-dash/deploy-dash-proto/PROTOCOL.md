@@ -17,6 +17,7 @@
 - 2026-11-22 只加（`schema` 仍是 1，Spec 045）：服务守护——快照多一节可缺省的 `watchdog`（3.3）；新端点 `GET` / `PUT /v1/watchdog`、`POST /v1/watchdog/resume`（6.13）；能力名 `watchdog.v1`（3.2）；审计动作 `watchdog.set`、`watchdog.resume`、`watchdog.restart`、`watchdog.pause`（第 7 节）；模拟故障多 `database_exit`、`backend_exit`、`frontend_exit`、`rs_server_start_fail`（6.6）；夹具多一份 `watchdog.json`。这一组名字照规范附录 A，动手前列给用户看过、照现在的写，规范 045 验收以后定稿。
 - 2026-11-22 定稿（Spec 045，检查点 G）：服务守护这一组名字在规范里原来标的是「提议」（附录 A）——6.13 的路径、类型名、字段和取值，能力名 `watchdog.v1`，审计动作 `watchdog.*`，模拟故障名，夹具 `watchdog.json`。成功标准逐条对过（`specs\045-deploy-dash-service-watchdog\acceptance\success-criteria.md`；守护在本机的沙盒安装上验过，见同目录的 `watchdog-report.md`），用户确认照现在的名字定稿，一个没改；6.13 和上面那条修改记录反引号里的名字，一共 100 个，逐个到 proto、代理、面板和网页的源码里找过，都找得到。从此和别的部分一样守上面那条规矩，只加不改。开机自启要重启机器的那部分验收还没做，它不碰协议。同一天第 7 节的安装类子命令补上 `install-boot-start`（和另外三个一样缺省只打印、加 `--apply` 才执行），接口没动。
 - 2026-11-23 定稿（Spec 046）：异地协同——`SiteSummary` 多可缺省的 `code`（6.12）；能力名 `collab.v1`、`broker.v1`（3.2）；`/v1/collab/*` 转发、`/v1/collab/group`、`/v1/broker/*`（6.14）；错误码 `collab_unsupported`、`broker_not_installed`、`broker_port_taken`；夹具 `collab-forward.json`、`collab-group.json`、`collab-group-put.json`、`broker-status.json`、`broker-start.json`、`broker-account-put.json`、`broker-account-delete.json`。名字以规范 046 第 8.3 节为准。
+- 2026-11-24 只加（`schema` 仍是 1，Spec 047）：能力名 `collab.activity.v1`（3.2，每个站点都报）；`GET /v1/collab/activity`（6.14，查询参数 `recent`，超时 10 秒，不记审计，应答 `data` 同规范 047 第 4.1 节）；夹具 `collab-activity.json`。
 - 文中主机一律写 `<服务器地址>`，没有真实地址、口令、令牌。
 
 ---
@@ -135,6 +136,7 @@
 | `POST /v1/debug/fault` | 注入故障（**只 mock**） | `DebugResponse` | `debug-fault.json`（请求）、`debug-response.json` |
 | `POST /v1/debug/fixture` | 切固定场景（**只 mock**）〔新增〕 | `DebugResponse` | `debug-fixture.json`（请求） |
 | `GET /v1/collab/status` 等 | 异地协同：转给本机后端（6.14）〔新增〕 | `CollabForward` | `collab-forward.json` |
+| `GET /v1/collab/activity?recent=` | 异地协同实况：转给本机后端（6.14）〔新增〕 | `CollabForward` | `collab-activity.json` |
 | `GET` / `PUT` / `DELETE /v1/collab/group` | 协同组定义，落在站点上（6.14）〔新增〕 | JSON（`group` 是 `CollabGroup`） | `collab-group.json`、`collab-group-put.json`（请求） |
 | `GET /v1/broker/status` | 这台机器上的 mosquitto（6.14）〔新增〕 | `BrokerStatus` | `broker-status.json` |
 | `POST /v1/broker/start`、`POST /v1/broker/stop` | 拉起 / 停下 broker（6.14）〔新增〕 | `BrokerStatus` | `broker-start.json`（start 的请求） |
@@ -162,7 +164,7 @@
 
 `AgentInfo`：`agent`、`instance`（这次运行的标识，`<启动时刻>-<进程号>`；变了 = 代理重启过）、`name`、`root`、`stack_version`、`agent_started_at`、`listen`（实际在听的地址）、`caps`、`backend`（「真实服务（stack）」/「模拟数据」，同 `StackDriver::source_label`）、`mock`。
 
-`caps` 现有：`status.long_poll`、`status.summary`、`logs`、`logs.wait`、`notices`、`jobs`、`jobs.output`、`jobs.cancel`、`queue`、`dbnums`、`rooms`（有 `GET /v1/rooms`；给不给得出清单看那个端点答复里的 `state`，见 6.11）、`config`、`config.project`、`config.services`、`services.versions`、`services.push`、`fs.probe`、`refresh`、`upgrade.v1`、`upgrade.skip_installed`（收升级清单时只要这次要换、盘上又没有的内容，现状里多给 `installed_sha256`、`release_json_sha256`，见 `docs/UPGRADE-DESIGN.md` 4.1、4.4）；当后端支持单服务停起时含 `jobs.stop_single`；mock 身份另有 `debug.fault`、`debug.fixture`；管得了多个站点的代理另有 `sites.v1`（6.12）；有服务守护的代理另有 `watchdog.v1`（6.13，每个站点都报）；有异地协同转发的代理另有 `collab.v1`（6.14，每个站点都报）；托管 mosquitto 的代理另有 `broker.v1`（6.14，只在默认站点的 `/v1/info` 报，带着别的站点来问时拿掉）。老面板据此知道新代理多了什么。
+`caps` 现有：`status.long_poll`、`status.summary`、`logs`、`logs.wait`、`notices`、`jobs`、`jobs.output`、`jobs.cancel`、`queue`、`dbnums`、`rooms`（有 `GET /v1/rooms`；给不给得出清单看那个端点答复里的 `state`，见 6.11）、`config`、`config.project`、`config.services`、`services.versions`、`services.push`、`fs.probe`、`refresh`、`upgrade.v1`、`upgrade.skip_installed`（收升级清单时只要这次要换、盘上又没有的内容，现状里多给 `installed_sha256`、`release_json_sha256`，见 `docs/UPGRADE-DESIGN.md` 4.1、4.4）；当后端支持单服务停起时含 `jobs.stop_single`；mock 身份另有 `debug.fault`、`debug.fixture`；管得了多个站点的代理另有 `sites.v1`（6.12）；有服务守护的代理另有 `watchdog.v1`（6.13，每个站点都报）；有异地协同转发的代理另有 `collab.v1`（6.14，每个站点都报）；有协同实况转发的代理另有 `collab.activity.v1`（6.14，每个站点都报，不进只对默认站点开放的那一组）；托管 mosquitto 的代理另有 `broker.v1`（6.14，只在默认站点的 `/v1/info` 报，带着别的站点来问时拿掉）。老面板据此知道新代理多了什么。
 
 ### 3.3 `GET /v1/status?since=<seq>&summary=0|1`
 
@@ -656,14 +658,15 @@ Spec 045。stack 管的服务被外部关掉（记录还在、进程没了：`st
 
 ### 6.14 异地协同：`/v1/collab/*`、`/v1/collab/group`、`/v1/broker/*`〔新增，2026-11-23 定稿〕
 
-规范 046 第 8.3 节。两样能力：
+规范 046 第 8.3 节，实况见规范 047 第 4 节。三样能力：
 
 - `collab.v1`（`CAP_COLLAB`）：代理有 `/v1/collab/*`（含组定义）。带站点、不带站点的 `/v1/info` 都报。有它只说明代理会转发，后端编没编协同看 `/v1/collab/status` 的结果。
+- `collab.activity.v1`（`CAP_COLLAB_ACTIVITY`）：代理有 `GET /v1/collab/activity`（路径常量 `COLLAB_ACTIVITY`）。带站点、不带站点的 `/v1/info` 都报，不进只对默认站点开放的那一组。有它只说明代理会转发，后端有没有这个路由看调用结果（没有则 501 `collab_unsupported`，面板改走降级）。
 - `broker.v1`（`CAP_BROKER`）：代理有 `/v1/broker/*`。机器级，只在默认站点的 `/v1/info` 报（和升级那一组一样，带着别的站点来问时从 `caps` 里拿掉）。装没装 mosquitto 看 `GET /v1/broker/status` 的 `installed`，不看这项。
 
 路径照 6.12：不带站点是默认站点，带站点是 `/v1/sites/<名字>/collab/…`。都要令牌。`/v1/broker/*` **只认不带站点的路径**；`/v1/sites/<名字>/broker/…` 回 404 `not_found`，不管那个站点在不在。CBA 下载不经代理。
 
-**转发**（`CollabForward`：`{ schema, agent_version, site, data }`，`data` 是后端正文原样；`site` 是站点名，默认站点还没配置时是空串）。代理把请求转到 `127.0.0.1:<该站点后端端口>` 的同名路径，查询串只在收件箱列表上原样带上。
+**转发**（`CollabForward`：`{ schema, agent_version, site, data }`，`data` 是后端正文原样；`site` 是站点名，默认站点还没配置时是空串）。代理把请求转到 `127.0.0.1:<该站点后端端口>` 的同名路径，查询串在收件箱列表和实况上原样带上。
 
 | 代理 | 后端 | 超时 | 审计 |
 |---|---|---|---|
@@ -677,9 +680,12 @@ Spec 045。stack 管的服务被外部关掉（记录还在、进程没了：`st
 | `GET /v1/collab/doctor` | `GET /api/v1/collab/doctor` | 30 秒 | — |
 | `POST /v1/collab/test-broker` | `POST /api/v1/collab/test-broker` | 15 秒 | — |
 | `GET /v1/collab/inbox` | `GET /api/v1/collab/inbox`（查询串原样） | 10 秒 | — |
+| `GET /v1/collab/activity` | `GET /api/v1/collab/activity`（查询串原样，`recent` 缺省由后端取 20，合法 1–50） | 10 秒 | — |
 | `POST /v1/collab/inbox/<id>/retry` | `POST /api/v1/collab/inbox/<id>/retry` | 10 秒 | `collab.inbox_retry` |
 | `POST /v1/collab/push` | `POST /api/v1/collab/push` | 10 秒 | `collab.push` |
 | `POST /v1/collab/pull` | `POST /api/v1/collab/pull` | 30 秒 | `collab.pull` |
+
+`GET /v1/collab/activity` 的 `data` 同规范 047 第 4.1 节：`generated_at`、`location`、`queued`、`in_flight`（没有正在处理的行时是 `null`；`stage` 是 `judge` / `download` / `verify` / `swap`；`bytes_total` 未知时是 `null`）、`published`（每条可带 `diff`：`{ inserted, deleted, modified }`，没有 diff 时是 `null`）、`landed`（`outcome` 是 `landed` / `skipped` / `dead` / `retrying`；可带 `increment`：`{ state, task_id }`，`state` 是 `queued` / `running` / `done`；`error` 已脱敏）。不记审计，有任务在跑也不回 `busy`。带站点的写法是 `/v1/sites/<名字>/collab/activity`。模拟站点按当前时间 12 秒一圈推进：`in_flight` 每 2 秒一拍，依次是 `judge`、`download`（约 25%、62%、95%）、`verify`、`swap`；上一笔 `landed` 的 `increment.state` 在同一圈里走 `queued`（0–4 秒）、`running`（4–8 秒）、`done`（8–12 秒）。应答里固定带 2 条含 `diff` 的 `published`，以及若干 `landed`。
 
 成功是上面的信封。失败是 `ErrorBody`：快照里后端没在跑 → 409 `backend_down`（「后端未运行」）；后端对协同接口回 404 且 `code` 不是 `collab.` 开头（没编特性或版本太旧）→ 501 `collab_unsupported`（「后端版本不支持异地协同」）；后端处于设置模式时拒绝：后端回 503 `collab.setup_mode`（「后端处于设置模式，协同服务未就绪」）；老版本设置模式把未挂上的路径回成 200（正文 `mode` 为 `setup`）时，代理兜底拦截为非 200 错误，不再包成成功；后端 4xx → 原状态码、原 `code`、原 `message`，`detail` 接在 `message` 末尾（`（字段 broker.port：…）`，只有 `param` 时是 `（参数 …）`）；后端 5xx、连不上、超时 → 502 `internal`。`PUT` / `DELETE /v1/collab/config`、`POST /v1/collab/activate`、`POST /v1/collab/stop` 在有任务跑着时回 409 `busy`（带 `busy_job_id`）。请求体上限 64 KiB。
 
@@ -704,7 +710,7 @@ Spec 045。stack 管的服务被外部关掉（记录还在、进程没了：`st
 
 代理启动时：`desired = running` 且记的进程不在（pid 加上启动时间对不上，或程序名不是 `mosquitto.exe`）就拉起。失败写 `last_error`，之后每 60 秒再试一次，同一种失败不反复记日志。整包升级换文件前停掉这个进程（不改 `desired`），换完或换回之后按 `desired` 拉起。broker 进程和代理不是父子关系，代理退出不影响它。
 
-老代理没有这些路径（404 `not_found`），`caps` 里也没有 `collab.v1` / `broker.v1`。
+老代理没有这些路径（404 `not_found`），`caps` 里也没有 `collab.v1` / `collab.activity.v1` / `broker.v1`。
 
 **和规范 046 对过、有意留下的差别**（以本段和代码为准，不另改规范）：
 
