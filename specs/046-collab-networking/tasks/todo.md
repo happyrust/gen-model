@@ -108,6 +108,7 @@
 - [x] **T322 — 同步与增量（SC-1）**
   - **Acceptance**: A 的自有库提交新会话 10 次，每次 B 60 秒内落盘、落盘后 30 秒内增量队列出现该库；记录每次时延。
   - **实测**（2026-11-24，同上沙盒）：第一轮归档未处理 HTTP Range，A→B **0/10** 落盘。修复后第二轮 A→B **10/10**，落盘 2.0–4.1 秒、入队 12.8–28.3 秒；B→A **1/1**，落盘 1.6 秒、入队 28.5 秒。见 `specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24.md`、`specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24-round2.md`。
+  - **实测**（2026-11-24，真实 E3D 3.1 TTY）：CREATE / MODIFY / DELETE 三轮 `SAVEWORK`，A→B 2.9–4.6 秒落盘、11.1–28.2 秒自动增量，A/B 构件与坐标删改完全一致。见 `specs/046-collab-networking/acceptance/cloud-tty-sync-2026-11-24.md`。
 
 - [x] **T323 — 四种配错（SC-2）**
   - **Acceptance**: 库号重叠、location 重名、口令错、密钥不一致逐种构造，doctor 对应项 `fail`，记出现时间。
@@ -208,6 +209,7 @@
   - **Acceptance**: 两台真服务器走一遍向导，SC-8 真机那半；规范 SC-1 到 SC-12 逐条有结论，写进验收记录。
   - **实测**（2026-11-24）：在云端主机独立沙盒完成双站 + 双代理，不是跨两台物理机。向导按 8.4 下发，首次收敛 **8 秒**（SC-8；双站，`peers.total=1`）。SC-1 至 SC-6、SC-8、SC-10 的结论见两份报告：第一轮 SC-1 / SC-6 未过，SC-10 只确认 broker 在跑；第二轮 SC-1 双向通过，SC-6 为 200/200，端口冲突回 409 `broker_port_taken`，代理重启 **0.6 秒**拉起 broker。SC-3 与 SC-5（第一轮 77 个文件 0 命中；第二轮日志、审计、收件箱的 `?t=` / `&t=` 亦为 0）通过。SC-7、SC-9、SC-11、SC-12 记为本次未测。日后跨两台物理机联调，按同一套步骤复核网络层即可。
   - **实测**（2026-11-24，本机 worktree）：SC-10 整包升级停起见 `specs/046-collab-networking/acceptance/sc10-upgrade-broker-2026-11-24.md`。`desired=running` 时先停再换 `bin\mosquitto\mosquitto.exe`，约 0.4 秒拉起新进程（46908 → 44000）；`desired=stopped` 时换完保持停止。没有文件锁错误，没有改代码。
+  - **实测**（2026-11-24，真实 E3D 3.1 TTY）：CREATE / MODIFY / DELETE 三轮 `SAVEWORK`，A→B 2.9–4.6 秒落盘、11.1–28.2 秒自动增量，A/B 构件与坐标删改完全一致。见 `specs/046-collab-networking/acceptance/cloud-tty-sync-2026-11-24.md`。
   - 报告：`specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24.md`、`specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24-round2.md`。
 
 ---
