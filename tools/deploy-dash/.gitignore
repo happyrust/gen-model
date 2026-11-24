@@ -13,3 +13,5 @@
 **/.env
 **/.env.*
 *.dmp
+# web-vue/scripts/mutation-check.mjs 跑到一半被打断时留下的备份
+/web-vue/**/*.before-mutation
