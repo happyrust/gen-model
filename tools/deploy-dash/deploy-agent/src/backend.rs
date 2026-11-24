@@ -38,6 +38,10 @@ pub trait AgentBackend: Send + 'static {
     fn is_mock(&self) -> bool {
         false
     }
+    /// 只看、不改（`--watch`）。为真时代理直接拒起停、改配置、生成模型和开关增量同步，不建任务、也不干等。
+    fn is_read_only(&self) -> bool {
+        false
+    }
     /// 能不能单独停一个服务（`stop`、运行中的 `restart`）。
     /// 模拟后端与受控 `dependents` 检查下的真实驱动适配器都可返回 true；返回 false 时代理对单服务停/重启回 501。
     fn can_stop_single_service(&self) -> bool {

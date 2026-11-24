@@ -45,6 +45,7 @@ pub struct StackCliDriver {
     poll_wake: Arc<Mutex<Option<Sender<()>>>>,
     db_wake: Arc<Mutex<Option<Sender<DbnumsReq>>>>,
     rooms_wake: Arc<Mutex<Option<Sender<room_list::FetchReq>>>>,
+    jobs_wake: Arc<Mutex<Option<Sender<JobsReq>>>>,
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -57,6 +58,7 @@ impl StackCliDriver {
             poll_wake: Arc::new(Mutex::new(None)),
             db_wake: Arc::new(Mutex::new(None)),
             rooms_wake: Arc::new(Mutex::new(None)),
+            jobs_wake: Arc::new(Mutex::new(None)),
             threads: Vec::new(),
         }
     }
@@ -69,12 +71,14 @@ impl StackDriver for StackCliDriver {
         let (poll_wake_tx, poll_wake_rx) = mpsc::channel();
         let (db_tx, db_rx) = mpsc::channel();
         let (rooms_tx, rooms_rx) = mpsc::channel();
+        let (jobs_tx, jobs_rx) = mpsc::channel();
         self.tx = Some(tx.clone());
         *self.poll_wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(poll_wake_tx.clone());
         *self.db_wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(db_tx.clone());
         *self.rooms_wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(rooms_tx.clone());
+        *self.jobs_wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(jobs_tx.clone());
 
-        let shared = Arc::new(SharedPollState::new(opts.root.clone(), self.stop.clone(), poll_wake_tx, db_tx, rooms_tx));
+        let shared = Arc::new(SharedPollState::new(opts.root.clone(), self.stop.clone(), poll_wake_tx, db_tx, rooms_tx, jobs_tx));
         let stop_db = self.stop.clone();
         let ui_db = events.clone();
         let shared_db = shared.clone();
@@ -91,6 +95,16 @@ impl StackDriver for StackCliDriver {
         if let Ok(t) = std::thread::Builder::new()
             .name("stack-rooms".into())
             .spawn(move || rooms_loop(shared_rooms, ui_rooms, rooms_rx, stop_rooms))
+        {
+            self.threads.push(t);
+        }
+
+        let stop_jobs = self.stop.clone();
+        let ui_jobs = events.clone();
+        let shared_jobs = shared.clone();
+        if let Ok(t) = std::thread::Builder::new()
+            .name("stack-backend-jobs".into())
+            .spawn(move || backend_jobs_loop(shared_jobs, ui_jobs, jobs_rx, stop_jobs))
         {
             self.threads.push(t);
         }
@@ -161,6 +175,9 @@ impl StackDriver for StackCliDriver {
         }
         if let Some(r) = self.rooms_wake.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = r.send(room_list::FetchReq { port: 0 });
+        }
+        if let Some(j) = self.jobs_wake.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = j.send(JobsReq { port: 0 });
         }
         let until = Instant::now() + Duration::from_millis(400);
         for t in self.threads.drain(..) {
@@ -400,8 +417,23 @@ fn parse_stack_toml(path: &Path) -> StackToml {
 fn write_project(path: &Path, form: &ProjectForm) -> anyhow::Result<()> {
     let text = std::fs::read_to_string(path)?;
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let norm_e3d_root = {
+        let s = form.e3d_root.trim();
+        let is_sep = |c: char| c == '\\' || c == '/';
+        let mut chars = s.chars();
+        if matches!((chars.next(), chars.next()), (Some(a), Some(b)) if is_sep(a) && is_sep(b)) {
+            let parts: Vec<&str> = s.trim_start_matches(is_sep).split(is_sep).filter(|seg| !seg.is_empty()).collect();
+            if parts.len() >= 2 && !matches!(parts.first().copied(), Some("?" | ".")) {
+                format!("//{}", parts.join("/"))
+            } else {
+                s.replace('\\', "/")
+            }
+        } else {
+            s.replace('\\', "/")
+        }
+    };
     let mut wanted: Vec<(&str, String)> = vec![
-        ("e3d_root", toml_quote(&form.e3d_root.replace('\\', "/"))),
+        ("e3d_root", toml_quote(&norm_e3d_root)),
         ("name", toml_quote(&form.name)),
         ("code", form.code.trim().to_string()),
         ("e3d_version", toml_quote(&form.e3d_version)),
@@ -684,6 +716,10 @@ struct DbnumsReq {
     cfg: StackToml,
 }
 
+struct JobsReq {
+    port: u16,
+}
+
 struct SharedPollState {
     root: PathBuf,
     cfg_path: PathBuf,
@@ -695,6 +731,9 @@ struct SharedPollState {
     rooms_tx: Sender<room_list::FetchReq>,
     /// 读房间清单的线程正读着：再来的请求并到这一次，不另排。
     rooms_busy: AtomicBool,
+    jobs_tx: Sender<JobsReq>,
+    /// 后端任务线程正拉着队列和任务历史：上一次还在跑就不重复排队。
+    jobs_busy: AtomicBool,
     /// 轮询探完过一轮。在这之前 `backend_ok` 只是初值，不能当「后端没在跑」用。
     polled: AtomicBool,
     inner: Mutex<PollSync>,
@@ -714,7 +753,7 @@ struct PollSync {
 }
 
 impl SharedPollState {
-    fn new(root: PathBuf, stop: Arc<AtomicBool>, poll_wake: Sender<()>, db_tx: Sender<DbnumsReq>, rooms_tx: Sender<room_list::FetchReq>) -> Self {
+    fn new(root: PathBuf, stop: Arc<AtomicBool>, poll_wake: Sender<()>, db_tx: Sender<DbnumsReq>, rooms_tx: Sender<room_list::FetchReq>, jobs_tx: Sender<JobsReq>) -> Self {
         let cfg_path = root.join("stack.toml");
         let cfg = parse_stack_toml(&cfg_path);
         let stack_version = std::fs::read_to_string(root.join("stack.ps1"))
@@ -732,6 +771,8 @@ impl SharedPollState {
             db_busy: AtomicBool::new(false),
             rooms_tx,
             rooms_busy: AtomicBool::new(false),
+            jobs_tx,
+            jobs_busy: AtomicBool::new(false),
             polled: AtomicBool::new(false),
             inner: Mutex::new(PollSync {
                 cfg,
@@ -771,6 +812,20 @@ impl SharedPollState {
             return true;
         }
         self.rooms_busy.store(false, Ordering::Release);
+        false
+    }
+
+    /// 让后端任务线程拉一次队列和任务历史。它正拉着就不再排，免得慢接口在通道里叠成一串。
+    ///
+    /// 返回假 = 没交出去（正忙，或那个线程不在了）。
+    fn trigger_backend_jobs(&self, port: u16) -> bool {
+        if self.stop.load(Ordering::Relaxed) || self.jobs_busy.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        if self.jobs_tx.send(JobsReq { port }).is_ok() {
+            return true;
+        }
+        self.jobs_busy.store(false, Ordering::Release);
         false
     }
 
@@ -1659,19 +1714,35 @@ fn parse_backend_time(obj: &Json, keys: &[&str]) -> Option<SystemTime> {
     None
 }
 
+/// 查询参数值的百分号编码：保留 `A-Za-z0-9-_.~`，其余字节写成 `%XX`。
+fn encode_query_val(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 /// 近 24 小时的数据任务（「最近完成」用）：一页 160 条、按入队时刻新的在前；后面还有、本页最老一条又还在
-/// 24 小时内就往前翻，至多 4 页，再早的不算（很忙的现场件数会偏少）。第一页读不到是 None。
-fn recent_task_pages(port: u16) -> Option<Vec<Json>> {
+/// 24 小时内就往前翻，至多 4 页，再早的不算（很忙的现场件数会偏少）。
+/// 任何一页超时、非 200，或轮询已经停了，都回 None：调用方留着上一轮完整列表，不用半截替换。
+fn recent_task_pages(port: u16, stop: &AtomicBool) -> Option<Vec<Json>> {
     let day_ago = SystemTime::now() - Duration::from_secs(24 * 3600);
     let mut list = Vec::new();
     let mut before = String::new();
-    for page in 0..4 {
+    for _page in 0..4 {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
         let mut path = "/api/v1/tasks?kind=data_batch&limit=160".to_string();
         if !before.is_empty() {
-            path += &format!("&before={}", before.replace('+', "%2B"));
+            path += &format!("&before={}", encode_query_val(&before));
         }
-        let Some(j) = http::get(port, &path, Duration::from_secs(4)).ok().and_then(|r| r.json()) else {
-            return (page > 0).then_some(list);
+        let Some(j) = http::get(port, &path, Duration::from_secs(4)).ok().filter(|r| r.ok()).and_then(|r| r.json()) else {
+            return None;
         };
         let tasks = if j.arr().is_empty() { j.get("tasks").arr() } else { j.arr() };
         let oldest = tasks.last().map(|t| t.get("created_at").text()).unwrap_or_default();
@@ -1684,6 +1755,16 @@ fn recent_task_pages(port: u16) -> Option<Vec<Json>> {
     Some(list)
 }
 
+/// 失败账。先读合并了 `queue_stall` 的 `/api/v1/error-log`（上限 200）；老后端没有这条（非 200，常见 404）
+/// 再退回 `/api/v1/batch-failures?limit=200`。超时或连不上回 None，调用方留着上一轮。
+fn fetch_failure_log(port: u16) -> Option<Json> {
+    match http::get(port, "/api/v1/error-log?limit=200", Duration::from_secs(4)) {
+        Ok(r) if r.ok() => r.json(),
+        Ok(_) => http::get(port, "/api/v1/batch-failures?limit=200", Duration::from_secs(4)).ok().filter(|r| r.ok()).and_then(|r| r.json()),
+        Err(_) => None,
+    }
+}
+
 /// 队列里正在跑的任务号（没有任务号的行不算）。
 fn running_task_ids(rows: &[Json]) -> Vec<String> {
     rows.iter()
@@ -1693,20 +1774,36 @@ fn running_task_ids(rows: &[Json]) -> Vec<String> {
         .collect()
 }
 
-/// `/api/v1/batch-failures` 里近 24 小时的失败。接口连 `batch_park` 一起给：那条跟在某次失败后面，不另算一次；
-/// 库停没停自动重跑看那次失败自己的 `park_cause`，停了的在原因前标出来。没有 `event` 的老记录照算。
+/// 近 24 小时的失败。`error-log` 连 `batch_park` 和 `queue_stall` 一起给：`batch_park` 跟在某次失败后面，不另算一次；
+/// `queue_stall` 算一次，原因前标「队列停滞」。库停没停自动重跑看那次失败自己的 `park_cause`。没有 `event` 的老记录照算。
 fn failure_rows(records: &[Json], now: SystemTime) -> Vec<FailureRow> {
     let day = Duration::from_secs(24 * 3600);
     records
         .iter()
-        .filter(|r| matches!(r.get("event").str(), None | Some("" | "batch_failure")))
+        .filter(|r| matches!(r.get("event").str(), None | Some("" | "batch_failure" | "queue_stall")))
         .map(|r| {
-            let reason = [r.get("message"), r.get("error"), r.get("reason")].iter().map(|v| v.text()).find(|s| !s.is_empty()).unwrap_or_else(|| "后端没有给出原因".into());
-            let parked = r.get("park_cause").str().is_some_and(|c| !c.is_empty());
+            let stall = r.get("event").str() == Some("queue_stall");
+            let reason = if stall {
+                [r.get("message"), r.get("reason"), r.get("detail"), r.get("summary")]
+                    .iter()
+                    .map(|v| v.text())
+                    .find(|s| !s.is_empty())
+                    .unwrap_or_else(|| "队列停滞".into())
+            } else {
+                [r.get("message"), r.get("error"), r.get("reason")].iter().map(|v| v.text()).find(|s| !s.is_empty()).unwrap_or_else(|| "后端没有给出原因".into())
+            };
+            let parked = !stall && r.get("park_cause").str().is_some_and(|c| !c.is_empty());
+            let message = if stall {
+                if reason.contains("队列停滞") { reason } else { format!("队列停滞：{reason}") }
+            } else if parked {
+                format!("已停自动重跑：{reason}")
+            } else {
+                reason
+            };
             FailureRow {
                 at: parse_backend_time(r, &["at", "timestamp", "time"]).unwrap_or(now),
                 dbnum: r.get("dbnum").u64().unwrap_or(0) as u32,
-                message: if parked { format!("已停自动重跑：{reason}") } else { reason },
+                message,
             }
         })
         .filter(|r| now.duration_since(r.at).unwrap_or_default() < day)
@@ -1820,13 +1917,6 @@ struct Poller {
     cmd_tx: Sender<Msg>,
     cpu_prev: HashMap<u32, (Instant, u64)>,
     last_jobs: Instant,
-    last_failures: Instant,
-    failures: Vec<FailureRow>,
-    /// 最近完成与 24 小时件数（Spec 041）：读任务列表比队列重，隔一会儿读一次；上一轮在跑的任务不在了就马上读。
-    last_recent: Instant,
-    recent: (Vec<DoneRow>, Option<(u32, u32)>),
-    running: Vec<String>,
-    queue_since: HashMap<(u32, String), SystemTime>,
     last_dbnums: Instant,
     backend_ok: bool,
     caught_up: bool,
@@ -1841,12 +1931,6 @@ impl Poller {
             cmd_tx,
             cpu_prev: HashMap::new(),
             last_jobs: past,
-            last_failures: past,
-            failures: Vec::new(),
-            last_recent: past,
-            recent: (Vec::new(), None),
-            running: Vec::new(),
-            queue_since: HashMap::new(),
             last_dbnums: past,
             backend_ok: false,
             caught_up: false,
@@ -2105,8 +2189,11 @@ impl Poller {
         })));
 
         if backend_answering && (jobs_stale || self.last_jobs.elapsed() >= Duration::from_secs(2)) {
-            self.shared.inner.lock().unwrap_or_else(|e| e.into_inner()).jobs_stale = false;
-            self.push_backend_jobs(&cfg);
+            let port = cfg.ports[Svc::Backend.index()];
+            if self.shared.trigger_backend_jobs(port) {
+                self.shared.inner.lock().unwrap_or_else(|e| e.into_inner()).jobs_stale = false;
+                self.last_jobs = Instant::now();
+            }
         }
         if backend_up && Instant::now() < dbnums_until && self.last_dbnums.elapsed() >= Duration::from_secs(5) {
             self.last_dbnums = Instant::now();
@@ -2114,31 +2201,68 @@ impl Poller {
         }
     }
 
-    fn push_backend_jobs(&mut self, cfg: &StackToml) {
-        self.last_jobs = Instant::now();
-        let port = cfg.ports[Svc::Backend.index()];
-        let Some(q) = http::get(port, "/api/v1/queue", Duration::from_secs(4)).ok().and_then(|r| r.json()) else { return };
-        if self.last_failures.elapsed() >= Duration::from_secs(10) {
-            self.last_failures = Instant::now();
-            if let Some(f) = http::get(port, "/api/v1/batch-failures?limit=50", Duration::from_secs(4)).ok().and_then(|r| r.json()) {
-                self.failures = failure_rows(f.get("records").arr(), SystemTime::now());
-            }
+}
+
+/// 队列、失败账、任务历史。放在自己的线程上：四页任务列表最慢十来秒，不能堵 2 秒一次的主快照。
+struct BackendJobsPoller {
+    last_failures: Instant,
+    failures: Vec<FailureRow>,
+    /// 最近完成与 24 小时件数：读任务列表比队列重，隔一会儿读一次；上一轮在跑的任务不在了就马上读。
+    last_recent: Instant,
+    recent: (Vec<DoneRow>, Option<(u32, u32)>),
+    running: Vec<String>,
+    queue_since: HashMap<(u32, String), SystemTime>,
+}
+
+impl BackendJobsPoller {
+    fn new() -> Self {
+        let past = Instant::now() - Duration::from_secs(60);
+        Self {
+            last_failures: past,
+            failures: Vec::new(),
+            last_recent: past,
+            recent: (Vec::new(), None),
+            running: Vec::new(),
+            queue_since: HashMap::new(),
+        }
+    }
+
+    fn poll(&mut self, port: u16, ui: &async_channel::Sender<UiEvent>, stop: &AtomicBool) {
+        if stop.load(Ordering::Relaxed) || ui.is_closed() {
+            return;
+        }
+        // 超时或非 200：留着界面上的上一轮，不把偶发超时当成「队列空了」。
+        let Some(q) = http::get(port, "/api/v1/queue", Duration::from_secs(4)).ok().filter(|r| r.ok()).and_then(|r| r.json()) else { return };
+        if stop.load(Ordering::Relaxed) {
+            return;
         }
         let q_rows = q.get("rows").arr();
         let running = running_task_ids(q_rows);
         let ended = self.running.iter().any(|id| !running.contains(id));
+        if ended || self.last_failures.elapsed() >= Duration::from_secs(10) {
+            self.last_failures = Instant::now();
+            if let Some(f) = fetch_failure_log(port) {
+                self.failures = failure_rows(f.get("records").arr(), SystemTime::now());
+            }
+        }
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         let mut read = false;
         if ended || self.last_recent.elapsed() >= Duration::from_secs(30) {
             self.last_recent = Instant::now();
-            if let Some(list) = recent_task_pages(port) {
+            if let Some(list) = recent_task_pages(port, stop) {
                 let (rows, counts) = crate::json::recent_tasks(&list, SystemTime::now());
                 self.recent = (rows, Some(counts));
                 read = true;
             }
         }
-        // 结束了却没读到任务列表：留着旧名单，下一轮再读。
+        // 结束了却没读到任务列表（含中途超时）：留着旧名单，下一轮再读。
         if read || !ended {
             self.running = running;
+        }
+        if stop.load(Ordering::Relaxed) {
+            return;
         }
         let need_tasks = q_rows.iter().any(|r| {
             matches!(r.get("state").str(), Some("running"))
@@ -2148,6 +2272,7 @@ impl Poller {
         let task_starts: HashMap<String, SystemTime> = if need_tasks {
             http::get(port, "/api/v1/tasks?state=running&limit=50", Duration::from_secs(3))
                 .ok()
+                .filter(|r| r.ok())
                 .and_then(|r| r.json())
                 .map(|j| {
                     let list = if j.arr().is_empty() { j.get("tasks").arr() } else { j.arr() };
@@ -2168,6 +2293,7 @@ impl Poller {
         let mut seen_keys: Vec<(u32, String)> = Vec::with_capacity(q_rows.len());
         let mut held = 0;
         let active = q.at(&["node_generate_ingest", "active"]).arr();
+        let blockers = q.get("blockers").arr();
         let rows = q_rows
             .iter()
             .filter_map(|r| {
@@ -2196,12 +2322,15 @@ impl Poller {
                     intent: crate::json::intent_label(r.get("intent").str().unwrap_or("")),
                     phase: r.get("phase").text(),
                     since,
-                    extra: crate::json::queue_row_extra(r, active),
+                    extra: crate::json::queue_row_extra_with_blockers(r, active, blockers),
                 })
             })
             .collect();
         self.queue_since.retain(|k, _| seen_keys.contains(k));
-        self.send(UiEvent::BackendJobs(Box::new(BackendJobs {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let _ = ui.try_send(UiEvent::BackendJobs(Box::new(BackendJobs {
             at: Instant::now(),
             paused: q.get("paused").bool().unwrap_or(false),
             rows,
@@ -2212,7 +2341,20 @@ impl Poller {
             done_24h: self.recent.1,
         })));
     }
+}
 
+fn backend_jobs_loop(shared: Arc<SharedPollState>, ui: async_channel::Sender<UiEvent>, rx: std::sync::mpsc::Receiver<JobsReq>, stop: Arc<AtomicBool>) {
+    let mut poller = BackendJobsPoller::new();
+    while let Ok(mut req) = rx.recv() {
+        while let Ok(more) = rx.try_recv() {
+            req = more;
+        }
+        let _clear = BusyClear(&shared.jobs_busy);
+        if stop.load(Ordering::Relaxed) || ui.is_closed() {
+            return;
+        }
+        poller.poll(req.port, &ui, &stop);
+    }
 }
 
 fn poll_loop(
@@ -2476,6 +2618,34 @@ mod tests {
         assert_eq!(rows.iter().map(|r| r.message.as_str()).collect::<Vec<_>>(), vec!["已停自动重跑：库连接断了", "根 23736/1 网格为空", "老记录没有 event"]);
     }
 
+    #[test]
+    fn queue_stall_counts_as_a_failure_and_park_does_not() {
+        let j = Json::parse(
+            r#"{"records":[
+                {"event":"queue_stall","at":"2026-11-20T16:30:00+08:00","dbnum":30999,"message":"worker 卡住"},
+                {"event":"queue_stall","at":"2026-11-20T16:25:00+08:00","dbnum":8191,"reason":"队列停滞超过 10 分钟"},
+                {"event":"queue_stall","at":"2026-11-20T16:20:00+08:00","dbnum":1112,"detail":"看门狗"},
+                {"event":"batch_park","at":"2026-11-20T16:19:00+08:00","dbnum":7997,"reason":"不算"},
+                {"event":"batch_failure","at":"2026-11-20T16:10:00+08:00","dbnum":8000,"reason":"根失败"}
+            ]}"#,
+        )
+        .unwrap();
+        let now = parse_backend_time(&Json::parse(r#"{"at":"2026-11-20T17:00:00+08:00"}"#).unwrap(), &["at"]).unwrap();
+        let rows = failure_rows(j.get("records").arr(), now);
+        assert_eq!(rows.iter().map(|r| r.dbnum).collect::<Vec<_>>(), vec![30999, 8191, 1112, 8000]);
+        assert_eq!(
+            rows.iter().map(|r| r.message.as_str()).collect::<Vec<_>>(),
+            vec!["队列停滞：worker 卡住", "队列停滞超过 10 分钟", "队列停滞：看门狗", "根失败"]
+        );
+    }
+
+    #[test]
+    fn query_values_are_percent_encoded() {
+        assert_eq!(encode_query_val("2026-11-19T15:31:00+08:00"), "2026-11-19T15%3A31%3A00%2B08%3A00");
+        assert_eq!(encode_query_val("AZaz09-_.~"), "AZaz09-_.~");
+        assert_eq!(encode_query_val("a b"), "a%20b");
+    }
+
     /// Spec 043：后端回了健康检查、只是库没连上，和「没有应答」分开：前一种队列照常取。
     #[test]
     fn a_backend_answering_without_its_database_is_told_apart() {
@@ -2537,7 +2707,8 @@ mod tests {
         let (pw, _) = mpsc::channel();
         let (dt, _) = mpsc::channel();
         let (rt, _) = mpsc::channel();
-        let shared = Arc::new(SharedPollState::new(root.to_path_buf(), Arc::new(AtomicBool::new(false)), pw, dt, rt));
+        let (jt, _) = mpsc::channel();
+        let shared = Arc::new(SharedPollState::new(root.to_path_buf(), Arc::new(AtomicBool::new(false)), pw, dt, rt, jt));
         Worker::new(StackOptions { root: root.to_path_buf(), jobs_dir: root.join("jobs") }, ui, me, shared)
     }
 
@@ -2548,7 +2719,8 @@ mod tests {
         let (pw, _) = mpsc::channel();
         let (dt, _) = mpsc::channel();
         let (rt, rooms_rx) = mpsc::channel();
-        let shared = Arc::new(SharedPollState::new(root.to_path_buf(), Arc::new(AtomicBool::new(false)), pw, dt, rt));
+        let (jt, _) = mpsc::channel();
+        let shared = Arc::new(SharedPollState::new(root.to_path_buf(), Arc::new(AtomicBool::new(false)), pw, dt, rt, jt));
         (Worker::new(StackOptions { root: root.to_path_buf(), jobs_dir: root.join("jobs") }, ui, me, shared), ui_rx, rooms_rx)
     }
 

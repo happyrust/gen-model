@@ -23,6 +23,12 @@ $env:L3_E3D_INSTALL_DIR = "E:\reverse\e3d\shadow_e3d31_gen_model_test"
     --project-dir "D:\AVEVA\Projects\E3D3.1\AvevaPlantSample" `
     --e3d-project APS --e3d-mdb /ALL `
     --output "D:/work/plant-code/old/gen-model/output/live-rule-groups/run2"
+
+# 3) 精简结构探针（WORLD /* 挂接、4 GPWL / 28 GPSET / 0 GPITEM、/AREA01_PIPE & /AREA02_PIPE、/ACCEPT-GROUP 空组对照）
+.\target\debug\l3_suite.exe --check-driver "D:/work/plant-code/old/gen-model/scripts/e3d/g3-rule-groups/aps_group_audit.mac" `
+    --project-dir "D:\AVEVA\Projects\E3D3.1\AvevaPlantSample" `
+    --e3d-project APS --e3d-mdb /ALL `
+    --output "D:/work/plant-code/old/gen-model/output/live-rule-groups/run-audit"
 ```
 
 四个必知细节（`library/e3d-reference.md` §2，漏一条就跑不起来）：
@@ -48,7 +54,7 @@ cd D:\work\plant-code\old\gen-model
 cargo test --lib live_rule_groups -- --ignored --nocapture --test-threads=1
 ```
 
-`--test-threads=1` 是必须的：开关用进程级静态量，与要求「29 个 GPSET 全部 resolved=0」的
+`--test-threads=1` 是必须的：开关用进程级静态量，与要求「28 个 GPSET 全部 resolved=0」的
 既有真库测试并发会互相干扰。
 
 ## 只读约束

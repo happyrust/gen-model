@@ -121,6 +121,41 @@ impl<V: Clone> HistoricalInputLru<V> {
         count
     }
 
+    /// 摘掉单条过期缓存（例如所依赖的目录库已前移）；在锁外 drop `OnceCell`。
+    pub fn forget_key(&self, key: &HistoricalInputKey) -> usize {
+        let mut recency = self.lock_recency();
+        recency.entries.remove(key);
+        let removed = self.cells.remove(key).map(|(_, cell)| cell);
+        drop(recency);
+        let count = usize::from(removed.is_some());
+        drop(removed);
+        count
+    }
+
+    /// 按值条件摘掉所有命中的已建好条目（例如依赖会话表含已前移目录库的 `DbSet`）；在锁外 drop。
+    pub fn forget_where(&self, mut predicate: impl FnMut(&V) -> bool) -> usize {
+        let mut recency = self.lock_recency();
+        let matching: Vec<HistoricalInputKey> = self
+            .cells
+            .iter()
+            .filter_map(|entry| {
+                let value = entry.value().get()?;
+                predicate(value).then(|| entry.key().clone())
+            })
+            .collect();
+        let mut removed = Vec::with_capacity(matching.len());
+        for key in matching {
+            recency.entries.remove(&key);
+            if let Some((_, cell)) = self.cells.remove(&key) {
+                removed.push(cell);
+            }
+        }
+        drop(recency);
+        let count = removed.len();
+        drop(removed);
+        count
+    }
+
     fn lock_recency(&self) -> std::sync::MutexGuard<'_, Recency> {
         self.recency.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -293,5 +328,25 @@ mod tests {
             assert_eq!(lru.stats().entries, (sesno as usize).min(3));
         }
         assert_eq!(lru.capacity(), 3);
+    }
+
+    #[test]
+    fn forget_key_and_forget_where_evict_matching_entries_only() {
+        let lru = HistoricalInputLru::new(4);
+        assert_eq!(fetch(&lru, key(8000, 10)), ("8000/10".to_string(), true));
+        assert_eq!(fetch(&lru, key(8000, 11)), ("8000/11".to_string(), true));
+        assert_eq!(fetch(&lru, key(7998, 20)), ("7998/20".to_string(), true));
+
+        assert_eq!(lru.forget_key(&key(8000, 10)), 1);
+        assert_eq!(lru.forget_key(&key(8000, 10)), 0);
+        assert_eq!(lru.stats().entries, 2);
+        // 8000/10 已被忘掉，再次获取需重建；8000/11 仍在缓存里。
+        assert_eq!(fetch(&lru, key(8000, 10)), ("8000/10".to_string(), true));
+        assert_eq!(fetch(&lru, key(8000, 11)), ("8000/11".to_string(), false));
+
+        assert_eq!(lru.forget_where(|v| v.starts_with("8000/")), 2);
+        assert_eq!(lru.stats().entries, 1);
+        assert_eq!(fetch(&lru, key(7998, 20)), ("7998/20".to_string(), false));
+        assert_eq!(fetch(&lru, key(8000, 11)), ("8000/11".to_string(), true));
     }
 }

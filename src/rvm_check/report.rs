@@ -239,6 +239,18 @@ struct JudgeFacts {
     baseline_members_zero: bool,
     /// 只收有问题的件：`off`、种类不一致、或容器组内逐根账里有 off / only_*。
     problem_pairs: Vec<PairFacts>,
+    /// 命名根对不上时 vendor 写的那一句。空白不算。不参与三色。
+    root_name_mismatch: Option<String>,
+}
+
+/// 去掉空白后还有字才算「有这一句」。空串和纯空白与缺这一格相同，不误报。
+fn root_name_mismatch_text(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
 }
 
 struct PairFacts {
@@ -403,6 +415,10 @@ impl JudgeFacts {
             centreline: string_list(value, "centreline_only_baseline"),
             baseline_members_zero: value.get("baseline_members").and_then(Value::as_u64) == Some(0),
             problem_pairs,
+            root_name_mismatch: value
+                .get("root_name_mismatch")
+                .and_then(Value::as_str)
+                .and_then(root_name_mismatch_text),
         }
     }
 
@@ -438,6 +454,10 @@ impl JudgeFacts {
             centreline: report.centreline_only_baseline.clone(),
             baseline_members_zero: report.baseline_members == Some(0),
             problem_pairs,
+            root_name_mismatch: report
+                .root_name_mismatch
+                .as_deref()
+                .and_then(root_name_mismatch_text),
         }
     }
 }
@@ -450,6 +470,10 @@ pub struct Judgement {
     pub counts: RvmCounts,
     pub mismatches: Vec<RvmMismatch>,
     pub centreline_only_baseline: Vec<String>,
+    /// 命名根对不上（e3d-model#54）时 vendor 的那一句。缺省不进 `judgement.json`。
+    /// 三色仍只看几何账：没有这一格时判定与加字段之前相同。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_name_mismatch: Option<String>,
 }
 
 impl Judgement {
@@ -513,6 +537,7 @@ fn judge(facts: JudgeFacts) -> Judgement {
         centreline,
         baseline_members_zero,
         problem_pairs,
+        root_name_mismatch,
     } = facts;
     counts.only_baseline = counts.only_baseline.max(only_baseline.len() as u64);
     counts.only_generated = counts.only_generated.max(only_generated.len() as u64);
@@ -571,6 +596,7 @@ fn judge(facts: JudgeFacts) -> Judgement {
         counts,
         mismatches,
         centreline_only_baseline: centreline,
+        root_name_mismatch,
     }
 }
 
@@ -883,6 +909,20 @@ pub fn verdict_message(verdict: RvmVerdict, counts: &RvmCounts) -> String {
             counts.only_generated + counts.container_only_generated,
             counts.kind_differ
         ),
+    }
+}
+
+/// 判色说明。`root_name_mismatch` 有字时接在后面，页面和批量记录看得到
+/// 「不是同一个单元」；没有这一格时与 [`verdict_message`] 逐字相同，三色不变。
+pub fn verdict_message_with_root(
+    verdict: RvmVerdict,
+    counts: &RvmCounts,
+    root_name_mismatch: Option<&str>,
+) -> String {
+    let message = verdict_message(verdict, counts);
+    match root_name_mismatch.and_then(root_name_mismatch_text) {
+        Some(mismatch) => format!("{message} {mismatch}"),
+        None => message,
     }
 }
 
@@ -1358,5 +1398,193 @@ mod tests {
         assert_eq!(verdict, RvmVerdict::Pass, "{counts:?}");
         assert!(counts.both > 0, "{counts:?}");
         assert!(mismatches.is_empty(), "{}", mismatches.len());
+    }
+
+    /// e3d-model#54：命名根对不上的那一句要从 `compare.json` 和进程内报告透传到判定，
+    /// 空白不算有这一格。三色、账和差异行与没有这一格时相同。
+    #[test]
+    fn root_name_mismatch_is_carried_without_changing_the_colour() {
+        let text = "基准的根是 `/MDS/TEMPLATES`，生成的根是 `/MDS/TEMPLATES-OGL`，不是同一个单元";
+        let passing = serde_json::json!({
+            "baseline_members": 2,
+            "by_noun": { "BOX": tally(2, 0, 0, 0, 0) },
+            "pairs": [],
+            "only_baseline": [],
+            "only_generated": []
+        });
+        let quiet = judge_compare_full(&passing);
+        assert_eq!(quiet.verdict, RvmVerdict::Pass);
+        assert!(quiet.root_name_mismatch.is_none());
+        assert_eq!(
+            verdict_message_with_root(
+                quiet.verdict,
+                &quiet.counts,
+                quiet.root_name_mismatch.as_deref()
+            ),
+            verdict_message(quiet.verdict, &quiet.counts),
+            "没有这一格时说明与原来逐字相同"
+        );
+
+        let mut mismatched = passing.clone();
+        mismatched["root_name_mismatch"] = serde_json::json!(text);
+        let flagged = judge_compare_full(&mismatched);
+        assert_eq!(flagged.verdict, quiet.verdict, "命名根那一句不改三色");
+        assert_eq!(flagged.counts, quiet.counts);
+        assert_eq!(flagged.mismatches, quiet.mismatches);
+        assert_eq!(flagged.root_name_mismatch.as_deref(), Some(text));
+        let shown = verdict_message_with_root(
+            flagged.verdict,
+            &flagged.counts,
+            flagged.root_name_mismatch.as_deref(),
+        );
+        assert!(shown.starts_with(&verdict_message(flagged.verdict, &flagged.counts)));
+        assert!(shown.contains(text), "{shown}");
+        assert!(shown.contains("通过"), "{shown}");
+
+        let mut blank = passing.clone();
+        blank["root_name_mismatch"] = serde_json::json!("  ");
+        let blank_judgement = judge_compare_full(&blank);
+        assert!(
+            blank_judgement.root_name_mismatch.is_none(),
+            "空白不能误报成命名根对不上"
+        );
+        assert_eq!(blank_judgement.verdict, RvmVerdict::Pass);
+        assert_eq!(
+            verdict_message_with_root(
+                blank_judgement.verdict,
+                &blank_judgement.counts,
+                Some("   ")
+            ),
+            verdict_message(blank_judgement.verdict, &blank_judgement.counts)
+        );
+
+        let mut carried = CompareReport {
+            baseline_members: Some(2),
+            root_name_mismatch: Some(format!("  {text}  ")),
+            ..CompareReport::default()
+        };
+        carried.by_noun.insert(
+            "BOX".to_string(),
+            e3d_model::rvm_compare::NounTally {
+                both: 2,
+                exact: 2,
+                ..Default::default()
+            },
+        );
+        let from_struct = judge_report_full(&carried);
+        assert_eq!(from_struct.verdict, RvmVerdict::Pass);
+        assert_eq!(from_struct.root_name_mismatch.as_deref(), Some(text));
+        let value = serde_json::to_value(&carried).unwrap();
+        assert!(value.get("root_name_mismatch").is_some());
+        assert_eq!(
+            judge_compare_full(&value).root_name_mismatch.as_deref(),
+            from_struct.root_name_mismatch.as_deref(),
+            "落盘 JSON 与进程内报告走同一句"
+        );
+
+        let mut same_unit = carried;
+        same_unit.root_name_mismatch = None;
+        let quiet_struct = judge_report_full(&same_unit);
+        assert_eq!(quiet_struct.verdict, from_struct.verdict);
+        assert_eq!(quiet_struct.mismatches, from_struct.mismatches);
+        assert!(quiet_struct.root_name_mismatch.is_none());
+        assert!(
+            !serde_json::to_string(&same_unit)
+                .unwrap()
+                .contains("root_name_mismatch"),
+            "同一个单元不该在 compare.json 里多一格"
+        );
+    }
+
+    /// 路径段前缀是同一个单元，字符串前缀不是。无名 `SITE n of WORLD` 不比。
+    /// 判定只透传 vendor 写好的那一句，自己不另造。
+    #[test]
+    fn root_name_mismatch_follows_the_vendor_and_a_path_prefix_does_not_alarm() {
+        let dir = std::env::temp_dir().join(format!(
+            "rvm-check-54-root-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, root: &str| {
+            let path = dir.join(name);
+            e3d_model::rvm_read::RvmFile {
+                header: e3d_model::rvm_write::generated_header("root guard", "APS", "/ALL"),
+                members: vec![e3d_model::rvm_write::container_member(root, root, None)],
+            }
+            .write(&path)
+            .unwrap();
+            path
+        };
+        let baseline = write("baseline.rvm", "/MDS/TEMPLATES");
+        let wrong = write("wrong.rvm", "/MDS/TEMPLATES-OGL");
+        let same = write("same.rvm", "/MDS/TEMPLATES");
+        let longer = write("longer.rvm", "/MDS/TEMPLATES/MDS/FRAMES/FT04-HORI");
+        let unnamed_base = write("unnamed-base.rvm", "SITE 1 of WORLD");
+        let unnamed_gen = write("unnamed-gen.rvm", "SITE 3 of WORLD");
+        let quiet_pairs = [
+            (baseline.as_path(), same.as_path()),
+            (baseline.as_path(), longer.as_path()),
+            (unnamed_base.as_path(), unnamed_gen.as_path()),
+        ];
+
+        let colour_ignores_the_sentence = |report: &CompareReport| {
+            let with_field = judge_report_full(report);
+            let mut value = serde_json::to_value(report).unwrap();
+            value.as_object_mut().unwrap().remove("root_name_mismatch");
+            let without = judge_compare_full(&value);
+            assert_eq!(with_field.verdict, without.verdict);
+            assert_eq!(with_field.counts, without.counts);
+            assert_eq!(with_field.mismatches, without.mismatches);
+            with_field
+        };
+
+        let mismatched = e3d_model::rvm_compare::compare_rvm_files(&baseline, &wrong).unwrap();
+        let message = mismatched
+            .root_name_mismatch
+            .as_deref()
+            .expect("命名根不同必须写进报告");
+        assert!(
+            message.contains("`/MDS/TEMPLATES`") && message.contains("`/MDS/TEMPLATES-OGL`"),
+            "{message}"
+        );
+        assert!(message.contains("不是同一个单元"), "{message}");
+        let flagged = colour_ignores_the_sentence(&mismatched);
+        assert_eq!(flagged.root_name_mismatch.as_deref(), Some(message));
+        let shown = verdict_message_with_root(
+            flagged.verdict,
+            &flagged.counts,
+            flagged.root_name_mismatch.as_deref(),
+        );
+        assert!(shown.contains(message), "{shown}");
+
+        for (baseline_path, generated) in quiet_pairs {
+            let report =
+                e3d_model::rvm_compare::compare_rvm_files(baseline_path, generated).unwrap();
+            assert!(
+                report.root_name_mismatch.is_none(),
+                "{} 不该告警: {:?}",
+                generated.display(),
+                report.root_name_mismatch
+            );
+            assert!(
+                !serde_json::to_string(&report)
+                    .unwrap()
+                    .contains("root_name_mismatch"),
+                "{} 的 compare.json 不该多一格",
+                generated.display()
+            );
+            let judgement = colour_ignores_the_sentence(&report);
+            assert!(judgement.root_name_mismatch.is_none());
+            assert_eq!(
+                verdict_message_with_root(
+                    judgement.verdict,
+                    &judgement.counts,
+                    judgement.root_name_mismatch.as_deref()
+                ),
+                verdict_message(judgement.verdict, &judgement.counts)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

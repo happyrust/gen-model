@@ -261,7 +261,7 @@ fn stack_state(s: model::StackSnapshot) -> agent::StackState {
             room_progress_done: b.room_progress_done,
             room_progress_total: b.room_progress_total,
             room_funnel: b.room_funnel.map(|f| proto::RoomFunnel { candidates: f.candidates, keyword_hits: f.keyword_hits, compliant: f.compliant }),
-            room_rule: b.room_rule.map(|r| proto::RoomRule { room_noun: r.room_noun, panel_depth: r.panel_depth, key_words: r.key_words, name_rule_text: r.name_rule_text }),
+            room_rule: b.room_rule.map(|r| proto::RoomRule { room_noun: r.room_noun, panel_depth: r.panel_depth, key_words: r.key_words, extract_rule: r.extract_rule, name_rule: r.name_rule, name_rule_text: r.name_rule_text }),
             room_reinit: b.room_reinit.map(|r| proto::RoomReinit {
                 state: r.state,
                 stage: r.stage,
@@ -377,6 +377,7 @@ fn row_extra(x: model::QueueRowExtra) -> proto::QueueRowExtra {
         model_start_sesno: x.model_start_sesno,
         source: x.source,
         waiting_on: x.waiting_on,
+        waiting_on_blocked: x.waiting_on_blocked,
         origin_refno: x.origin_refno,
         pause_release: x.pause_release,
         prerequisites: x.prerequisites.map(|p| proto::PrereqProgress { total: p.total, done: p.done, failed: p.failed, running_dbnum: p.running_dbnum }),
