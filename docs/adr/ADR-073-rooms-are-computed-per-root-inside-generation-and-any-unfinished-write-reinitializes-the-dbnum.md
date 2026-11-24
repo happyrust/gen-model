@@ -176,7 +176,9 @@ D2 的论证原文是「不整枚扣住 `model_sesno`：一次持久的房间失
   `GLOBAL_AABB_TREE::locate_intersecting_bounds`（真实元素、全库；消费者门 `ensure_spatial_ready`，不就绪退整库）、投影里本库的隐式
   管身记录按盒扫、库上 `tubi_relate` 的 `aabb.d` 范围过滤（**管身不进树**——`projected_tree_entry` 对 `tube.is_some()` 回 `None`，
   只查树会漏直管穿房的 BRAN，这是拆单时多出来的 Q6，按默认「库上范围查询」办；慢了再给 `tubi_relate` 补 `aabb_d` 平副本）；
-  `noun == PANE` 剔掉；元素 → 根 = `anc` ∪ 自身 ∩ 本库 `DbSet@T` 根清单（嵌套根两根都算，多算一根是幂等重写）；折不出根的元素
+  房间面板剔掉（这次重算那台计算器的 `RoomPanelMap::all_panels`，与 `edges_for_record` 同口径；不属于任何房间的 `PANE`
+  是结构板，照样是候选。2026-11-22 更正：此前按 `noun == PANE` 一律剔，新建 / 挪动的房间会漏掉本库进来的结构板，
+  直到整库重算才补上）；元素 → 根 = `anc` ∪ 自身 ∩ 本库 `DbSet@T` 根清单（嵌套根两根都算，多算一根是幂等重写）；折不出根的元素
   如实进 `unresolved` → 反查不完整 → 退整库；跨库命中只数不算（U3 a 档，b 档「给别的库排根级工作项」等数据再定）。
   ④ **处置**：`removed` 清它全部出边（`{panel}->room_relate`）与 `room_panel_relate` 入边、`renumbered` 改列
   （`render_renumber_statements`）——不查空间、不算几何，渲成面板级语句随逐根块同一串事务（起初作 prelude 进第一笔；2026-09-19 F1 起
@@ -544,9 +546,9 @@ D2 的论证原文是「不整枚扣住 `model_sesno`：一次持久的房间失
     - 准入：`scope_for_task` 四条同时成立才 `Targeted`（钉 `a_task_goes_targeted_only_when_this_swap_is_the_librarys_whole_debt` 八种
       整库局面的真值表；三条触发同时点亮仍定向）。
     - 反查：`room_reverse::affected_roots` 先 `ensure_spatial_ready()`（不过 → `TreeUnavailable`），树读锁只罩取候选；
-      `tree_element_hits` 剔 `PANE`、跨盒去重；`resolve` 合三路命中、按 `RefNo::dbno()` 分库只数、`durable_ancestors` 按记录 id 批量取
+      `tree_element_hits` 只剔房间面板集（`packed_panels`）、跨盒去重；`resolve` 合三路命中、按 `RefNo::dbno()` 分库只数、`durable_ancestors` 按记录 id 批量取
       `anc`、`fold_to_roots` 交根清单（钉 `hits_fold_to_every_library_root_on_their_ancestor_chain`、
-      `tree_candidates_exclude_panels_and_deduplicate_across_boxes`、`mem://`
+      `tree_candidates_exclude_only_room_panels_and_deduplicate_across_boxes`、`mem://`
       `resolve_joins_tree_projection_and_durable_tubes_into_library_roots`——投影管身 + 库上管身 + 树上不在投影里的元素回库取 `anc`
       折成四根，别的库按 dbnum 在库里就筛掉，折不出根的进 `unresolved`；`the_box_predicate_is_a_closed_interval_test_per_axis`）。
       本模块不写树（写点白名单钉照旧只认三处）。
