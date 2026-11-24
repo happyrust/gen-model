@@ -1,42 +1,23 @@
 {
   "name": "ams8000-db-link-loss-recover",
   "registry": ["INC-H06"],
-  "_doc": "specs/043 T609：把停库那一轮收成可复跑的回放。夹具与 ams8000-equi-fail-inject 同一条安全链（ams8000-equi-move-chain，725 起步）。726 先正常走过（只记账）。727 用 AIOS_TEST_DELAY_BEFORE_FROZEN_VERIFY=727:1500 把「[测试钩] 窗口右端 727」打出来并睡 1.5 秒；harness 看到这句后只停本次启动的 surreal（保存的 child PID，不按进程名杀），隔 20 秒再用同一数据目录和端口拉起。这 20 秒盖过延时钩剩下的睡眠，管道接下来的读写撞上断着的库。判三件：任务在 timeout 内落成 failed；pe 与 dbnum_watermark 还有行，applied/file_latest/model 三条水位都不低于 725（没被抹空）；起库后 POST /api/v1/update/execute 只勾选 8000，三水位追平 727。",
+  "_doc": "specs/043 T609 / ADR-104。停库必须打在整库初始化（initialize_dbnum_baseline_in → bounded_by_link）上。增量窗口的 stage_apply 不与探活竞速（计划写明不包 execute_frozen_batch）；常驻探活每 5 秒一次、每次 4 秒为限、连续 3 次没回才判断开，T004 实测停库后约 20–24 秒任务才 failed。旧钩子「[测试钩] 窗口右端 727」在冻结源复核之前，只停 20 秒，同一条 stage_apply 干等重连后成功。现在：文件先放到 725，服务做首次初始化；日志出现「dbnum=8000 初始化模型生成开始」（写入标记已经落成 writing，属性 lane 已在并行写）时只停本次 surreal，隔 60 秒（盖过判断开和 5 秒宽限，任务先 failed 再起库）用同一数据目录和端口拉起。判：任务 failed 且回执含「库连接已断」；没走清库出口；pe 还有行；dbnum_write_state 仍是 writing；POST /api/v1/update/execute 只勾选 8000，等落定后三水位追平 725。",
   "dbnum": 8000,
   "db_file": "AvevaMarineSample/ams000/ams8000_0001",
   "fixture_dir": "tests/fixtures/sessions/ams8000-equi-move-chain",
   "start": 725,
-  "service_env": {
-    "AIOS_WATCH_RECONCILE_SECS": "2",
-    "AIOS_WATCH_MIN_SWEEP_GAP_SECS": "1",
-    "AIOS_WATCH_POLL_SECS": "1",
-    "AIOS_TEST_DELAY_BEFORE_FROZEN_VERIFY": "727:1500"
-  },
   "init": {
     "to": 725,
-    "records_present": ["24384/24776", "24384/23257"],
-    "generate_prime": ["24384/24776", "24384/23257"]
-  },
-  "steps": [
-    {
-      "to": 726,
-      "task_state": "succeeded",
-      "unit_count": 0,
-      "generate_already_available": ["24384/24776", "24384/23257"]
+    "stop_surreal_on_log": "dbnum=8000 初始化模型生成开始",
+    "restart_surreal_after_ms": 60000,
+    "task_state": "failed",
+    "timeout_secs": 600,
+    "db_not_wiped": {
+      "tables": ["pe"],
+      "min_rows": 1,
+      "expect_writing": true
     },
-    {
-      "to": 727,
-      "stop_surreal_on_log": "[测试钩] 窗口右端 727",
-      "restart_surreal_after_ms": 20000,
-      "task_state": "failed",
-      "timeout_secs": 600,
-      "db_not_wiped": {
-        "tables": ["pe", "dbnum_watermark"],
-        "min_rows": 1,
-        "watermarks": ["applied_sesno", "file_latest_sesno", "model_sesno"],
-        "watermark_floor": 725
-      },
-      "execute_then_in_sync": true
-    }
-  ]
+    "execute_then_in_sync": true
+  },
+  "steps": []
 }

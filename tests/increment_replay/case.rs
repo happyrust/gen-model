@@ -352,6 +352,7 @@ pub struct Step {
     #[serde(default)]
     pub restart_surreal_after_ms: Option<u64>,
     /// 库重新起来之后，这些表还得有行、这些水位不得被抹空。
+    /// 整库初始化中途停库时水位还没盖上，改看 [`DbNotWiped::expect_writing`]。
     #[serde(default)]
     pub db_not_wiped: Option<DbNotWiped>,
     /// 起库之后打一枪 `POST /api/v1/update/execute`（只勾选本库），再等三水位追平到这一步的 `to`。
@@ -399,9 +400,15 @@ pub struct DbNotWiped {
     #[serde(default)]
     pub min_rows: Option<u64>,
     /// `dbnum_watermark:{本库}` 上这些键必须是 ≥ `watermark_floor`（缺省 1）的数。
+    /// 初始化中途失败时收尾还没写水位，可以留空，但那时必须开 [`Self::expect_writing`]。
+    #[serde(default)]
     pub watermarks: Vec<String>,
     #[serde(default)]
     pub watermark_floor: Option<i64>,
+    /// 写入标记 `dbnum_write_state:{本库}.status` 必须仍是 `writing`：初始化被断库打断时
+    /// 收尾那一笔不发，清库也不会把这一行删掉。
+    #[serde(default)]
+    pub expect_writing: bool,
 }
 
 /// `/health` 里一格的期望。`path` 是 JSON 指针（如 `/model_root_backoff/backing_off`）。四种判法写一种：
@@ -641,88 +648,100 @@ fn sql_ident(name: &str) -> bool {
     }
 }
 
-/// 断库开关不合法时的原因。合法的一步要么完全不写这组字段，要么成对写上，并且带上
-/// 「任务 failed、没清库、起库后人工执行追平」这三句断言。
+/// 断库开关不合法时的原因。`init` 或某一步可以挂，不能两处都挂。
+/// 挂上的那一处要成对写停、起，并带上「任务 failed、没清库、起库后人工执行追平」。
+///
+/// 停在整库初始化上（`init`）才打得到 ADR-104 包住的那条路。增量窗口在飞时不与探活竞速。
 pub fn db_link_fault_error(case: &Case) -> Result<(), String> {
-    if let Some(init) = &case.init
-        && (init.stop_surreal_on_log.is_some()
-            || init.restart_surreal_after_ms.is_some()
-            || init.db_not_wiped.is_some()
-            || init.execute_then_in_sync)
-    {
-        return Err("init 不能停库".into());
+    let init_stops = case
+        .init
+        .as_ref()
+        .is_some_and(|step| step.stop_surreal_on_log.is_some());
+    if let Some(init) = &case.init {
+        check_fault_site("init", init)?;
     }
+    let mut step_stops = false;
     for step in &case.steps {
-        match (&step.stop_surreal_on_log, step.restart_surreal_after_ms) {
-            (None, None) => {
-                if step.execute_then_in_sync {
-                    return Err(format!(
-                        "步 {} 开了 execute_then_in_sync，但没有 stop_surreal_on_log",
-                        step.to
-                    ));
-                }
-                if step.db_not_wiped.is_some() {
-                    return Err(format!(
-                        "步 {} 写了 db_not_wiped，但没有 stop_surreal_on_log",
-                        step.to
-                    ));
-                }
-            }
-            (Some(needle), Some(ms)) => {
-                if needle.trim().is_empty() {
-                    return Err(format!("步 {} 的 stop_surreal_on_log 是空的", step.to));
-                }
-                if !(1..=180_000).contains(&ms) {
-                    return Err(format!(
-                        "步 {} 的 restart_surreal_after_ms 必须在 1..=180000，现在是 {ms}",
-                        step.to
-                    ));
-                }
-                if step.kill_on_log.is_some() {
-                    return Err(format!(
-                        "步 {} 不能同时 kill_on_log（杀服务）和 stop_surreal_on_log（停库）",
-                        step.to
-                    ));
-                }
-                if step.push_while_down || step.hold_primary {
-                    return Err(format!(
-                        "步 {} 的停库要发生在主库文件已经推进、服务还活着的时候",
-                        step.to
-                    ));
-                }
-                if step.task_state.as_deref() != Some("failed") {
-                    return Err(format!("步 {} 断库后的 task_state 必须是 failed", step.to));
-                }
-                if !step.execute_then_in_sync {
-                    return Err(format!(
-                        "步 {} 断库链要在起库后人工执行追平（execute_then_in_sync）",
-                        step.to
-                    ));
-                }
-                let Some(guard) = &step.db_not_wiped else {
-                    return Err(format!("步 {} 断库链要声明 db_not_wiped", step.to));
-                };
-                if guard.tables.is_empty() || guard.watermarks.is_empty() {
-                    return Err(format!("步 {} 的 db_not_wiped 要同时有表和水位", step.to));
-                }
-                for name in guard.tables.iter().chain(guard.watermarks.iter()) {
-                    if !sql_ident(name) {
-                        return Err(format!(
-                            "步 {} 的 db_not_wiped 名字 {name:?} 不是 SurrealQL 标识符",
-                            step.to
-                        ));
-                    }
-                }
-            }
-            _ => {
-                return Err(format!(
-                    "步 {} 的 stop_surreal_on_log 与 restart_surreal_after_ms 必须成对出现",
-                    step.to
-                ));
-            }
+        if step.stop_surreal_on_log.is_some() {
+            step_stops = true;
         }
+        check_fault_site(&format!("步 {}", step.to), step)?;
+    }
+    if init_stops && step_stops {
+        return Err("断库只能挂在 init 或某一步，不能两处都挂".into());
+    }
+    if init_stops && !case.companions.is_empty() {
+        return Err("init 停库的用例不能带伙伴库".into());
     }
     Ok(())
+}
+
+fn check_fault_site(label: &str, step: &Step) -> Result<(), String> {
+    match (&step.stop_surreal_on_log, step.restart_surreal_after_ms) {
+        (None, None) => {
+            if step.execute_then_in_sync {
+                return Err(format!(
+                    "{label} 开了 execute_then_in_sync，但没有 stop_surreal_on_log"
+                ));
+            }
+            if step.db_not_wiped.is_some() {
+                return Err(format!(
+                    "{label} 写了 db_not_wiped，但没有 stop_surreal_on_log"
+                ));
+            }
+            Ok(())
+        }
+        (Some(needle), Some(ms)) => {
+            if needle.trim().is_empty() {
+                return Err(format!("{label} 的 stop_surreal_on_log 是空的"));
+            }
+            if !(1..=180_000).contains(&ms) {
+                return Err(format!(
+                    "{label} 的 restart_surreal_after_ms 必须在 1..=180000，现在是 {ms}"
+                ));
+            }
+            if step.kill_on_log.is_some() {
+                return Err(format!(
+                    "{label} 不能同时 kill_on_log（杀服务）和 stop_surreal_on_log（停库）"
+                ));
+            }
+            if step.push_while_down || step.hold_primary {
+                return Err(format!(
+                    "{label} 的停库要发生在服务还活着、文件已经就位的时候"
+                ));
+            }
+            if step.task_state.as_deref() != Some("failed") {
+                return Err(format!("{label} 断库后的 task_state 必须是 failed"));
+            }
+            if !step.execute_then_in_sync {
+                return Err(format!(
+                    "{label} 断库链要在起库后人工执行追平（execute_then_in_sync）"
+                ));
+            }
+            let Some(guard) = &step.db_not_wiped else {
+                return Err(format!("{label} 断库链要声明 db_not_wiped"));
+            };
+            if guard.tables.is_empty() {
+                return Err(format!("{label} 的 db_not_wiped 至少要有一张表"));
+            }
+            if guard.watermarks.is_empty() && !guard.expect_writing {
+                return Err(format!(
+                    "{label} 的 db_not_wiped 要有水位，或声明 expect_writing（初始化失败时水位还没盖上）"
+                ));
+            }
+            for name in guard.tables.iter().chain(guard.watermarks.iter()) {
+                if !sql_ident(name) {
+                    return Err(format!(
+                        "{label} 的 db_not_wiped 名字 {name:?} 不是 SurrealQL 标识符"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        _ => Err(format!(
+            "{label} 的 stop_surreal_on_log 与 restart_surreal_after_ms 必须成对出现"
+        )),
+    }
 }
 
 pub fn check_db_link_fault(case: &Case) {

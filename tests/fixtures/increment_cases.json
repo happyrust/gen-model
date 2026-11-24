@@ -1099,7 +1099,7 @@
         "O3",
         "O2"
       ],
-      "status": "partial",
+      "status": "has",
       "stage": "P3",
       "tests": [
         "replay:ams8000-db-link-loss-recover"

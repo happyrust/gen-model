@@ -1966,7 +1966,10 @@ fn count_value(row: Option<&Value>) -> u64 {
 }
 
 /// 断库链的后半：库已经按本次 child PID 停过并重新拉起。任务要在时限内落成 `failed`，
-/// 声明的表和水位还在，然后人工 `POST /update/execute` 把本库追平到这一步的 `to`。
+/// 回执写明库连接已断，声明的表还在（初始化中途还要写入标记仍是 `writing`），
+/// 然后人工 `POST /update/execute` 把本库追平到这一步的 `to`。
+///
+/// 「清库后重来」只许出现在人工执行之后的整库重来里，所以这句在打 execute 之前查。
 pub fn assert_db_link_recovered(service: &mut Service, case: &Case, step: &Step, what: &str) {
     let timeout = Duration::from_secs(step.timeout_secs.unwrap_or(180));
     let deadline = Instant::now() + timeout;
@@ -1994,6 +1997,11 @@ pub fn assert_db_link_recovered(service: &mut Service, case: &Case, step: &Step,
         "  [{what}] 任务 {} 落成 {state}",
         task.get("task_id").and_then(Value::as_str).unwrap_or("")
     );
+    let task_text = serde_json::to_string(&task).unwrap_or_default();
+    assert!(
+        task_text.contains("库连接已断"),
+        "[{what}] 失败任务没写明库连接已断：{task}"
+    );
 
     if let Some(guard) = &step.db_not_wiped {
         let min_rows = guard.min_rows.unwrap_or(1);
@@ -2006,26 +2014,60 @@ pub fn assert_db_link_recovered(service: &mut Service, case: &Case, step: &Step,
             );
             eprintln!("  [{what}] 表 {table} 还有 {n} 行");
         }
-        let floor = guard.watermark_floor.unwrap_or(1);
-        let rows = service.store_rows(&format!(
-            "SELECT {} FROM dbnum_watermark:{};",
-            guard.watermarks.join(", "),
-            case.dbnum
-        ));
-        let row = rows.first().unwrap_or_else(|| {
-            panic!(
-                "[{what}] dbnum_watermark:{} 没有行，水位被抹掉了",
+        if !guard.watermarks.is_empty() {
+            let floor = guard.watermark_floor.unwrap_or(1);
+            let rows = service.store_rows(&format!(
+                "SELECT {} FROM dbnum_watermark:{};",
+                guard.watermarks.join(", "),
                 case.dbnum
-            )
-        });
-        for key in &guard.watermarks {
-            let value = row.get(key).and_then(Value::as_i64);
-            assert!(
-                value.is_some_and(|value| value >= floor),
-                "[{what}] 水位 {key}={value:?}，低于 {floor}，疑似被抹空；行 {row}"
-            );
+            ));
+            let row = rows.first().unwrap_or_else(|| {
+                panic!(
+                    "[{what}] dbnum_watermark:{} 没有行，水位被抹掉了",
+                    case.dbnum
+                )
+            });
+            for key in &guard.watermarks {
+                let value = row.get(key).and_then(Value::as_i64);
+                assert!(
+                    value.is_some_and(|value| value >= floor),
+                    "[{what}] 水位 {key}={value:?}，低于 {floor}，疑似被抹空；行 {row}"
+                );
+            }
+            eprintln!("  [{what}] 水位还在：{row}");
         }
-        eprintln!("  [{what}] 水位还在：{row}");
+        if guard.expect_writing {
+            let rows = service.store_rows(&format!(
+                "SELECT status FROM dbnum_write_state:{};",
+                case.dbnum
+            ));
+            let status = match rows.first() {
+                Some(Value::String(text)) => Some(text.as_str()),
+                Some(row) => row.get("status").and_then(Value::as_str),
+                None => None,
+            };
+            assert_eq!(
+                status,
+                Some("writing"),
+                "[{what}] 写入标记应仍是 writing，实际 {rows:?}"
+            );
+            eprintln!("  [{what}] 写入标记仍是 writing");
+        }
+    }
+
+    let log = read_service_logs(&service.stdout_path);
+    let kept = log.contains("没清库")
+        || task_text.contains("没清库")
+        || task_text.contains("写入标记仍是 writing");
+    assert!(
+        kept,
+        "[{what}] 断库回执里看不见「没清库」或「写入标记仍是 writing」"
+    );
+    for banned in ["清库后重来", "基线失败清库完成"] {
+        assert!(
+            !log.contains(banned),
+            "[{what}] 人工执行之前不该出现「{banned}」（那是清库出口）"
+        );
     }
 
     if step.execute_then_in_sync {

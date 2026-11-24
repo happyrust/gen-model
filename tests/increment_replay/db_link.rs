@@ -8,7 +8,7 @@ use std::fmt;
 
 use serde_json::Value;
 
-use crate::case::{Case, db_link_fault_error, unknown_keys};
+use crate::case::{Case, Step, db_link_fault_error, unknown_keys};
 use crate::harness::repo;
 
 /// 本次回放拥有的那一台 surreal。
@@ -266,20 +266,63 @@ fn the_registered_db_link_case_is_a_complete_chain() {
     let mut unknown = Vec::new();
     unknown_keys(&original, &known, "", &mut unknown);
     assert!(unknown.is_empty(), "用例里有回放程序不认识的键：{unknown:?}");
-    let step = case
-        .steps
-        .iter()
-        .find(|step| step.stop_surreal_on_log.is_some())
-        .expect("断库步");
+    let step = case.init.as_ref().expect("断库挂在首次初始化上");
+    assert!(
+        case.steps.iter().all(|step| step.stop_surreal_on_log.is_none()),
+        "增量步不再停库"
+    );
     assert_eq!(
         step.stop_surreal_on_log.as_deref(),
-        Some("[测试钩] 窗口右端 727")
+        Some("dbnum=8000 初始化模型生成开始")
     );
-    assert_eq!(step.restart_surreal_after_ms, Some(20_000));
+    assert_eq!(step.restart_surreal_after_ms, Some(60_000));
     assert_eq!(step.task_state.as_deref(), Some("failed"));
     assert!(step.execute_then_in_sync);
     let guard = step.db_not_wiped.as_ref().expect("没清库断言");
     assert!(guard.tables.iter().any(|table| table == "pe"));
-    assert!(guard.tables.iter().any(|table| table == "dbnum_watermark"));
-    assert!(guard.watermark_floor.is_some_and(|floor| floor >= 725));
+    assert!(guard.expect_writing, "初始化中途水位还没盖上，要看写入标记");
+    assert!(guard.watermarks.is_empty());
+}
+
+#[test]
+fn an_init_outage_may_watch_the_writing_marker_but_not_share_the_switch() {
+    let case = probe_case_with_init(serde_json::json!({
+        "to": 725,
+        "stop_surreal_on_log": "dbnum=8000 初始化模型生成开始",
+        "restart_surreal_after_ms": 60000,
+        "task_state": "failed",
+        "execute_then_in_sync": true,
+        "db_not_wiped": { "tables": ["pe"], "expect_writing": true }
+    }));
+    assert_eq!(db_link_fault_error(&case), Ok(()));
+
+    let mut bare = probe_case_with_init(serde_json::json!({
+        "to": 725,
+        "stop_surreal_on_log": "dbnum=8000 初始化模型生成开始",
+        "restart_surreal_after_ms": 60000,
+        "task_state": "failed",
+        "execute_then_in_sync": true,
+        "db_not_wiped": { "tables": ["pe"] }
+    }));
+    let error = db_link_fault_error(&bare).unwrap_err();
+    assert!(error.contains("expect_writing"), "{error}");
+
+    bare.init.as_mut().unwrap().db_not_wiped.as_mut().unwrap().expect_writing = true;
+    bare.steps.push(
+        serde_json::from_value(fault_step()).expect("断库步"),
+    );
+    let error = db_link_fault_error(&bare).unwrap_err();
+    assert!(error.contains("不能两处都挂"), "{error}");
+}
+
+fn probe_case_with_init(init: Value) -> Case {
+    serde_json::from_value(serde_json::json!({
+        "name": "probe",
+        "dbnum": 8000,
+        "db_file": "AvevaMarineSample/ams000/ams8000_0001",
+        "start": 725,
+        "init": init,
+        "steps": []
+    }))
+    .expect("探针用例解得开")
 }

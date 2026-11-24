@@ -157,28 +157,6 @@ fn run_case(env: &Env, case: &Case) {
         );
         std::thread::sleep(Duration::from_millis(1000));
     }
-    service.wait_in_sync(case.dbnum, case.start, Duration::from_secs(600), "init");
-    for companion in &case.companions {
-        if companion.non_desi {
-            eprintln!(
-                "  [init] 非 DESI 伙伴库 {} 已就位在会话 {}（跳过 DESI 三水位等待）",
-                companion.dbnum, companion.start
-            );
-            continue;
-        }
-        service.wait_in_sync(
-            companion.dbnum,
-            companion.start,
-            Duration::from_secs(600),
-            &format!("init 伙伴库 {}", companion.dbnum),
-        );
-    }
-    // 前置状态（`seed`）：只在这里造得了的东西——库级目录落款只有真跑过整库生成才会写，
-    // 而「落后」要一个钉在旧会话上的落款。写在 init 断言之前，断言块就在同一拍里等对账。
-    for sql in &case.seed {
-        let rows = service.store_rows(sql);
-        eprintln!("  [seed] {sql} → {} 行", rows.len());
-    }
     let mut stash: BTreeMap<(u32, String), Vec<Value>> = BTreeMap::new();
     let stash_after = |service: &Service,
                        stash: &mut BTreeMap<(u32, String), Vec<Value>>,
@@ -196,10 +174,55 @@ fn run_case(env: &Env, case: &Case) {
             stash.insert((at, root.clone()), items);
         }
     };
-    if let Some(init_checks) = &case.init {
-        assert_step(&mut service, case, init_checks, "init");
-        // `init` 里的 `stash_records` 按起点会话存：给后面「改了又改回去」的对拍当基线。
-        stash_after(&service, &mut stash, case.start, init_checks, "init");
+    // 整库初始化中途停库（ADR-104 包住的那条路）。增量窗口在飞时不与探活竞速，
+    // 停在冻结复核前只会干等到库回来再成功。整份 stdout 都扫：这一句可能早于 /health。
+    let init_outage = case
+        .init
+        .as_ref()
+        .is_some_and(|step| step.stop_surreal_on_log.is_some());
+    if init_outage {
+        let step = case.init.as_ref().expect("init 断库");
+        let needle = step
+            .stop_surreal_on_log
+            .as_deref()
+            .expect("断库开关成对，load_cases 已查过");
+        let wait_ms = step
+            .restart_surreal_after_ms
+            .expect("断库开关成对，load_cases 已查过");
+        let line = service.wait_for_log_line(needle, Duration::from_secs(600), "init 停库");
+        eprintln!("  [stop_surreal_on_log] {line}");
+        service.stop_owned_surreal("断库");
+        std::thread::sleep(Duration::from_millis(wait_ms));
+        service.restart_owned_surreal("起库");
+        assert_db_link_recovered(&mut service, case, step, "init");
+    } else {
+        service.wait_in_sync(case.dbnum, case.start, Duration::from_secs(600), "init");
+        for companion in &case.companions {
+            if companion.non_desi {
+                eprintln!(
+                    "  [init] 非 DESI 伙伴库 {} 已就位在会话 {}（跳过 DESI 三水位等待）",
+                    companion.dbnum, companion.start
+                );
+                continue;
+            }
+            service.wait_in_sync(
+                companion.dbnum,
+                companion.start,
+                Duration::from_secs(600),
+                &format!("init 伙伴库 {}", companion.dbnum),
+            );
+        }
+        // 前置状态（`seed`）：只在这里造得了的东西——库级目录落款只有真跑过整库生成才会写，
+        // 而「落后」要一个钉在旧会话上的落款。写在 init 断言之前，断言块就在同一拍里等对账。
+        for sql in &case.seed {
+            let rows = service.store_rows(sql);
+            eprintln!("  [seed] {sql} → {} 行", rows.len());
+        }
+        if let Some(init_checks) = &case.init {
+            assert_step(&mut service, case, init_checks, "init");
+            // `init` 里的 `stash_records` 按起点会话存：给后面「改了又改回去」的对拍当基线。
+            stash_after(&service, &mut stash, case.start, init_checks, "init");
+        }
     }
 
     // 3. 逐步回放。
