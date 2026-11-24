@@ -31,6 +31,7 @@ pub mod review;
 /// 构件 → 房间归属（`GET /api/v1/element/rooms`）：把归属口径收到服务端一处，
 /// 客户端不再自己拼 `room_relate` 图查询。
 pub(crate) mod room_membership_api;
+pub use room_membership_api::{DurableRoomEdgeHit, lookup_durable_room_edges};
 /// 配置向导接口（`/api/v1/setup/*`）与「设置模式」最小启动臂。
 pub mod setup;
 /// 异地协同控制面（`/api/v1/collab/*`，Spec 046）。没有 `collab_relay` 时这些路径整组不存在。

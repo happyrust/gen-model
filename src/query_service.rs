@@ -46,22 +46,33 @@ struct RoomMembershipEdge {
     center_dist: f32,
 }
 
+/// `e3d.room.lookup` 索引命中读口的一条边。字段与库上 `room_relate` 的投影一致。
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct IndexedRoomMembership {
+    pub panel: String,
+    pub room_num: String,
+    pub inside_count: u8,
+    pub center_dist: f32,
+}
+
 /// 一个构件挂在哪些面板上：直接读 `room_relate` 边（ADR-073 D1 / D4）。
 ///
-/// 房间归属由生成路径逐根写成 `panel -> room_relate -> element` 边、与该根的模型行同事务落库，
-/// 库上没有别的房间结果形态——结果目录 / 分片工件与旧结果表随房间流程退役，结果版本那一格
-/// 随第三枚水位退（D2）。排序与 `fn::room_relate_of` 同一口径（`inside_count` 降序 →
-/// `center_dist` 升序 → `room_num` 升序，ADR-010 §5），多归属时首条即材料表取到的那条。
+/// 这是 `e3d.room.lookup` 的索引命中读口，HTTP `POST /api/v1/query` 与进程内查询走同一条。
+/// 排序与 `fn::room_relate_of` 同一口径（`inside_count` 降序 → `center_dist` 升序 → `room_num` 升序，
+/// ADR-010 §5），多归属时首条即材料表取到的那条。
 ///
 /// 边按**边目标**读（`$pe<-room_relate`，计划 `Iterate Edges`；与 `fn::room_relate_of` 同一写法，GitHub #66）：
 /// 此前按 `out = $pe` 过滤 `room_relate` 表，`out` 够不着 `unique_room_relate (in, out)` 的前缀，整表扫，夹具 15.7 万条边上
 /// 点查一个构件 694 ms，边目标 0.4 ms。边目标不依赖 `pe` 属性行（图键挂在顶点 id 下，`RELATE` / `INSERT RELATION` 写边时就有），
 /// 读透形态没有 `pe` 行也读得到；它依赖边是按关系写的——本仓两条写路（`room_model` 整间 / 逐根）都是 `INSERT RELATION`，
 /// 夹具抽 30 个构件扫表与走边计数逐一相等。
-async fn read_room_memberships(
+///
+/// 成功时打一行 `[e3d.room.lookup] … elapsed_ms=`，给 `scripts/increment_budget.py` 的 `room_lookup_ms` 采样。
+pub async fn lookup_indexed_room_memberships(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     member: &str,
-) -> anyhow::Result<Vec<RoomMembershipEdge>> {
+) -> anyhow::Result<Vec<IndexedRoomMembership>> {
+    let started = std::time::Instant::now();
     let mut response = db
         .query(
             "LET $pe = type::thing('pe', $member);
@@ -72,7 +83,29 @@ async fn read_room_memberships(
         .bind(("member", member.to_owned()))
         .await?
         .check()?;
-    Ok(response.take(1)?)
+    let edges: Vec<IndexedRoomMembership> = response.take(1)?;
+    println!(
+        "[e3d.room.lookup] refno={member} memberships={} elapsed_ms={}",
+        edges.len(),
+        started.elapsed().as_millis()
+    );
+    Ok(edges)
+}
+
+async fn read_room_memberships(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    member: &str,
+) -> anyhow::Result<Vec<RoomMembershipEdge>> {
+    let edges = lookup_indexed_room_memberships(db, member).await?;
+    Ok(edges
+        .into_iter()
+        .map(|edge| RoomMembershipEdge {
+            panel: edge.panel,
+            room_num: edge.room_num,
+            inside_count: edge.inside_count,
+            center_dist: edge.center_dist,
+        })
+        .collect())
 }
 
 /// `e3d.room.lookup` 的 `calculation_status`：空 `memberships` 到底是「算过、不属于任何房间」

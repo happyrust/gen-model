@@ -106,6 +106,25 @@ class CollectTests(unittest.TestCase):
         # 中间开了 [准备模型数据源] 的是真要算；进程被杀时还没结束的那次不计。
         self.assertEqual(values(budget, "generate_rebuild_ms"), [483])
         self.assertEqual(values(budget, "generate_cached_ms"), [41, 42])
+        self.assertEqual(values(budget, "room_lookup_ms"), [])
+
+    def test_room_lookup_lines_keep_refno_and_membership_count(self):
+        with tempfile.TemporaryDirectory() as td:
+            run = Path(td)
+            (run / "stdout.log").write_text(
+                "\n".join([
+                    "[e3d.room.lookup] refno=24383_10021 memberships=2 elapsed_ms=4",
+                    "[e3d.room.lookup] refno=24383/50000 memberships=360 elapsed_ms=18",
+                    "noise elapsed_ms=999 generated refno=24383_1",
+                ]),
+                encoding="utf-8",
+            )
+            budget = MODULE.collect(run, "room-lookup", None)
+        hits = [sample for sample in budget["samples"] if sample["metric"] == "room_lookup_ms"]
+        self.assertEqual(
+            [(sample["refno"], sample["memberships"], sample["value_ms"]) for sample in hits],
+            [("24383_10021", 2, 4), ("24383/50000", 360, 18)],
+        )
 
     def test_window_samples_carry_their_size(self):
         windows = {
@@ -213,6 +232,28 @@ class CheckTests(unittest.TestCase):
         self.assertIn("预算门：ok 2 / warn 0 / fail 0 / 只记 0", out.getvalue())
         self.assertIn("FAIL [t] plan_ms: 没有样本", out.getvalue())
 
+    def test_room_lookup_budget_is_100ms_and_optional_when_absent(self):
+        baseline = json.loads(BASELINE_FILE.read_text(encoding="utf-8"))
+        self.assertEqual(baseline["metrics"]["room_lookup_ms"]["limit_ms"], 100)
+        self.assertFalse(baseline["metrics"]["room_lookup_ms"]["required"])
+        present = [
+            sample("plan_ms", 760, elements=1),
+            sample("window_batch_ms", 2700, elements=1),
+            sample("room_snapshot_ms_per_root", 30),
+            sample("room_lookup_ms", 18, refno="24383_10021", memberships=2),
+            sample("room_lookup_ms", 40, refno="24383_10400", memberships=2),
+        ]
+        fails, warns, oks, _notes = MODULE.check([budget_of(*present)], baseline)
+        self.assertEqual((fails, warns), ([], []))
+        self.assertTrue(any("room_lookup_ms" in line and "中位数 29.0 ms" in line for line in oks))
+        slow = present[:-2] + [sample("room_lookup_ms", 120, refno="24383_10021", memberships=2)]
+        fails, _warns, _oks, _notes = MODULE.check([budget_of(*slow)], baseline)
+        self.assertTrue(any("room_lookup_ms" in line and "绝对上限 100" in line for line in fails))
+        absent = [item for item in present if item["metric"] != "room_lookup_ms"]
+        fails, warns, oks, _notes = MODULE.check([budget_of(*absent)], baseline)
+        self.assertEqual((fails, warns), ([], []))
+        self.assertFalse(any("room_lookup_ms" in line for line in oks))
+
 
 class ServiceLogShapeTests(unittest.TestCase):
     """预算脚本的正则吃的是服务自己打的这几行；源码里的格式串一改，这里先红，提醒同时改 scripts/increment_budget.py。"""
@@ -243,6 +284,10 @@ class ServiceLogShapeTests(unittest.TestCase):
             'Operation::begin("http.model.generate"',
             '"refno={} force={}"',
             '"generated refno={} available={}"',
+        ],
+        "src/query_service.rs": [
+            '"[e3d.room.lookup] refno={member} memberships={} elapsed_ms={}"',
+            "FROM $pe<-room_relate",
         ],
     }
 
