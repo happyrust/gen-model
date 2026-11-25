@@ -421,21 +421,21 @@
 | 318 | renderRoom 健康接口没报房间模型 | 改写 | `renderRoom` `setRoomLines` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
 | 319 | renderRoom 健康接口没报房间模型：上一次的回执和提示收起来 | 改写* | `renderRoom` `setRoomLines` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
 | 320 | renderRoom 还没有状态 | 改写 | `renderRoom` `setRoomLines` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
-| 321 | roomGateText 回执进行中、状态写着 ready：挡 | 改写 | `roomGateText` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
-| 322 | roomGateText 重启后补齐中盖过有缺口 | 改写 | `roomGateText` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
-| 323 | roomGateText 回执进行中盖过未通过 | 改写 | `roomGateText` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
-| 324 | roomGateText 有缺口没勾确认 | 改写 | `roomGateText` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
-| 325 | roomGateText 有缺口勾了确认 | 改写 | `roomGateText` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
-| 326 | roomGateText 就绪、回执做成：放行 | 改写 | `roomGateText` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
-| 327 | roomGateText 老后端没报房间状态：放行 | 改写 | `roomGateText` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
-| 328 | roomGateText 还没有状态：放行 | 改写 | `roomGateText` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
-| 329 | syncRoomGate 回执进行中：门禁露出、不标红、没有忽略缺口的勾、两个按钮都收住 | 改写 | `syncRoomGate` `syncDbnumSel` `roomGateText` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
-| 330 | syncRoomGate 做完了：门禁自己收起、生成按钮恢复 | 改写 | `syncRoomGate` `syncDbnumSel` `roomGateText` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
-| 331 | syncRoomGate 房间这几样没变：不动页面 | 改写 | `syncRoomGate` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
-| 332 | syncRoomGate 变成未通过：标红 | 改写 | `syncRoomGate` `syncDbnumSel` `roomGateText` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
-| 333 | syncRoomGate 变成有缺口：给出忽略缺口的勾 | 改写 | `syncRoomGate` `syncDbnumSel` `roomGateText` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
-| 334 | syncRoomGate 站点关了房间：不挡生成、说明改成不算房间 | 改写 | `syncRoomGate` `syncDbnumSel` `roomGateText` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
-| 335 | syncRoomGate 没有状态了：门禁收起 | 改写 | `syncRoomGate` `syncDbnumSel` `roomGateText` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
+| 321 | roomGateText 回执进行中、状态写着 ready：挡 | 改写 | `roomGateText` | `web-vue/tests/stores/dbnumsStore.test.ts`（同名用例，测 `domain/dbnums.js` 的 `roomGateText(b, allow)`） | 已移植 |
+| 322 | roomGateText 重启后补齐中盖过有缺口 | 改写 | `roomGateText` | `web-vue/tests/stores/dbnumsStore.test.ts`（同名用例，测 `domain/dbnums.js` 的 `roomGateText(b, allow)`） | 已移植 |
+| 323 | roomGateText 回执进行中盖过未通过 | 改写 | `roomGateText` | `web-vue/tests/stores/dbnumsStore.test.ts`（同名用例，测 `domain/dbnums.js` 的 `roomGateText(b, allow)`） | 已移植 |
+| 324 | roomGateText 有缺口没勾确认 | 改写 | `roomGateText` | `web-vue/tests/stores/dbnumsStore.test.ts`（同名用例，测 `domain/dbnums.js` 的 `roomGateText(b, allow)`） | 已移植 |
+| 325 | roomGateText 有缺口勾了确认 | 改写 | `roomGateText` | `web-vue/tests/stores/dbnumsStore.test.ts`（同名用例，测 `domain/dbnums.js` 的 `roomGateText(b, allow)`） | 已移植 |
+| 326 | roomGateText 就绪、回执做成：放行 | 改写 | `roomGateText` | `web-vue/tests/stores/dbnumsStore.test.ts`（同名用例，测 `domain/dbnums.js` 的 `roomGateText(b, allow)`） | 已移植 |
+| 327 | roomGateText 老后端没报房间状态：放行 | 改写 | `roomGateText` | `web-vue/tests/stores/dbnumsStore.test.ts`（同名用例，测 `domain/dbnums.js` 的 `roomGateText(b, allow)`） | 已移植 |
+| 328 | roomGateText 还没有状态：放行 | 改写 | `roomGateText` | `web-vue/tests/stores/dbnumsStore.test.ts`（同名用例，测 `domain/dbnums.js` 的 `roomGateText(b, allow)`） | 已移植 |
+| 329 | syncRoomGate 回执进行中：门禁露出、不标红、没有忽略缺口的勾、两个按钮都收住 | 改写 | `syncRoomGate` `syncDbnumSel` `roomGateText` | `web-vue/tests/components/dbnums.test.ts`（同名用例） | 已移植 |
+| 330 | syncRoomGate 做完了：门禁自己收起、生成按钮恢复 | 改写 | `syncRoomGate` `syncDbnumSel` `roomGateText` | `web-vue/tests/components/dbnums.test.ts`（同名用例） | 已移植 |
+| 331 | syncRoomGate 房间这几样没变：不动页面 | 改写 | `syncRoomGate` | `web-vue/tests/components/dbnums.test.ts`（同名用例） | 已移植 |
+| 332 | syncRoomGate 变成未通过：标红 | 改写 | `syncRoomGate` `syncDbnumSel` `roomGateText` | `web-vue/tests/components/dbnums.test.ts`（同名用例） | 已移植 |
+| 333 | syncRoomGate 变成有缺口：给出忽略缺口的勾 | 改写 | `syncRoomGate` `syncDbnumSel` `roomGateText` | `web-vue/tests/components/dbnums.test.ts`（同名用例） | 已移植 |
+| 334 | syncRoomGate 站点关了房间：不挡生成、说明改成不算房间 | 改写 | `syncRoomGate` `syncDbnumSel` `roomGateText` | `web-vue/tests/components/dbnums.test.ts`（同名用例） | 已移植 |
+| 335 | syncRoomGate 没有状态了：门禁收起 | 改写 | `syncRoomGate` `syncDbnumSel` `roomGateText` | `web-vue/tests/components/dbnums.test.ts`（同名用例） | 已移植 |
 | 336 | jobFailText 重新初始化失败：直接用结果句 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 337 | jobFailText 重新初始化被中断：直接用结果句 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 338 | jobFailText 重新初始化没做全：直接用结果句 | 照搬 |  | 留在 `web-unit.js` | 不动 |
@@ -1466,15 +1466,15 @@
 | 1251 | 设计库排序 按名称升序/降序 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 1252 | 设计库排序 按文件大小升序/降序（缺大小排最前/最后） | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 1253 | 设计库排序 按模型（未生成 < 已生成件数）升序/降序 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 1254 | 设计库一键初始化 筛选全部未初始化库并升序排列 | 改签名 | `uninitializedDbnums` |  | 未处置 |
+| 1254 | 设计库一键初始化 筛选全部未初始化库并升序排列 | 改签名 | `uninitializedDbnums` | `web-vue/tests/stores/dbnumsStore.test.ts`（同名用例） | 已移植 |
 | 1255 | isDesignDb 只认空类型、DESI、ISOD | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 1256 | 设计库一键初始化 丢掉元件库、系统库和字典库 | 改签名 | `uninitializedDbnums` |  | 未处置 |
-| 1257 | 设计库表不展示元件库和系统库 | 改写 | `renderDbnums` `syncDbnumsSortHead` `syncDbnumSel` |  | 未处置 |
-| 1258 | 设计库表只有元件库时写没有设计库 | 改写 | `renderDbnums` `syncDbnumsSortHead` `syncDbnumSel` |  | 未处置 |
-| 1259 | 一键初始化全部不计元件库和系统库 | 改写 | `syncDbnumSel` |  | 未处置 |
-| 1260 | 一键初始化全部 没有设计库时置灰 | 改写 | `syncDbnumSel` |  | 未处置 |
-| 1261 | 一键初始化全部 2000 个设计库仍可提交 | 改写 | `syncDbnumSel` |  | 未处置 |
-| 1262 | 一键初始化全部 超过 2000 个设计库置灰 | 改写 | `syncDbnumSel` |  | 未处置 |
-| 1263 | 一键初始化全部 元件库和系统库不占 2000 名额 | 改写 | `syncDbnumSel` |  | 未处置 |
-| 1264 | 协议 init 库号上限写成 2000 | 文本 |  |  | 未处置 |
-| 1265 | 验收 AC-06.2 与用户故事把设计库上限写成 2000 | 文本 |  |  | 未处置 |
+| 1256 | 设计库一键初始化 丢掉元件库、系统库和字典库 | 改签名 | `uninitializedDbnums` | `web-vue/tests/stores/dbnumsStore.test.ts`（同名用例） | 已移植 |
+| 1257 | 设计库表不展示元件库和系统库 | 改写 | `renderDbnums` `syncDbnumsSortHead` `syncDbnumSel` | `web-vue/tests/components/dbnums.test.ts`（同名用例） | 已移植 |
+| 1258 | 设计库表只有元件库时写没有设计库 | 改写 | `renderDbnums` `syncDbnumsSortHead` `syncDbnumSel` | `web-vue/tests/components/dbnums.test.ts`（同名用例） | 已移植 |
+| 1259 | 一键初始化全部不计元件库和系统库 | 改写 | `syncDbnumSel` | `web-vue/tests/stores/dbnumsStore.test.ts`（同名用例） | 已移植 |
+| 1260 | 一键初始化全部 没有设计库时置灰 | 改写 | `syncDbnumSel` | `web-vue/tests/stores/dbnumsStore.test.ts`（同名用例） | 已移植 |
+| 1261 | 一键初始化全部 2000 个设计库仍可提交 | 改写 | `syncDbnumSel` | `web-vue/tests/stores/dbnumsStore.test.ts`（同名用例） | 已移植 |
+| 1262 | 一键初始化全部 超过 2000 个设计库置灰 | 改写 | `syncDbnumSel` | `web-vue/tests/stores/dbnumsStore.test.ts`（同名用例） | 已移植 |
+| 1263 | 一键初始化全部 元件库和系统库不占 2000 名额 | 改写 | `syncDbnumSel` | `web-vue/tests/stores/dbnumsStore.test.ts`（同名用例） | 已移植 |
+| 1264 | 协议 init 库号上限写成 2000 | 文本 |  | 留在 `web-unit.js`：查的是协议和验收文档里写的上限，和页面代码无关 | 不动 |
+| 1265 | 验收 AC-06.2 与用户故事把设计库上限写成 2000 | 文本 |  | 留在 `web-unit.js`：查的是协议和验收文档里写的上限，和页面代码无关 | 不动 |
