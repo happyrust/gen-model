@@ -310,5 +310,196 @@ export default [
     replace: '  if (b.units && b.units.pct === null) left.push(',
     tests: ['tests/components/queue.test.ts'],
     expect: '增量任务 没有总数：卡片底下说不估剩余'
+  },
+
+  // ── M3 设计库、房间、设置 ──
+  {
+    id: 'm3-01',
+    what: '房间模型有缺口、勾了「已知悉」，生成模型的请求里不带 allow_degraded_rooms',
+    file: 'src/stores/dbnumsStore.ts',
+    find: "if (b && b.room_status === 'degraded' && allowDegraded.value) args.allow_degraded_rooms = true;",
+    replace: 'if (false) args.allow_degraded_rooms = true;',
+    tests: ['tests/stores/dbnumsStore.test.ts'],
+    expect: '有缺口、勾了「已知悉」：请求里带上 allow_degraded_rooms'
+  },
+  {
+    id: 'm3-02',
+    what: '重读设计库列表以后，已经不在列表里的库号还算勾选',
+    file: 'src/stores/dbnumsStore.ts',
+    find: 'for (const n of [...selected.value]) if (!have.has(n)) selected.value.delete(n);',
+    replace: 'void have;',
+    tests: ['tests/stores/dbnumsStore.test.ts'],
+    expect: 'GET /v1/dbnums，读到就换上；列表里已经没有的库不再算勾选'
+  },
+  {
+    id: 'm3-03',
+    what: '状态里和房间页有关的几样没变，房间页也重画',
+    file: 'src/stores/roomsStore.ts',
+    find: 'if (syncKey === key) return;',
+    replace: 'if (syncKey === key && false) return;',
+    tests: ['tests/components/rooms.test.ts'],
+    expect: 'syncRoomsView 和这一页有关的几样没变：不读、不动页面'
+  },
+  {
+    id: 'm3-04',
+    what: '连着读两次房间清单，先发的晚到会盖掉后发的',
+    file: 'src/stores/roomsStore.ts',
+    find: 'if (mine !== st.reads) return;',
+    replace: 'if (mine !== st.reads && false) return;',
+    tests: ['tests/components/rooms.test.ts'],
+    expect: 'loadRooms 连着发两次：只认后发的那次，先发的晚到也不盖'
+  },
+  {
+    id: 'm3-05',
+    what: '面板服务的能力表里没有 rooms 也去读房间清单',
+    file: 'src/stores/roomsStore.ts',
+    find: "if (info && Array.isArray(info.caps) && !info.caps.includes('rooms')) {",
+    replace: 'if (false) {',
+    tests: ['tests/components/rooms.test.ts'],
+    expect: 'loadRooms 能力表里没有 rooms：不发请求，直接写那句话'
+  },
+  {
+    id: 'm3-06',
+    what: '切换服务器时房间页「欠过」的记号不清',
+    file: 'src/stores/roomsStore.ts',
+    find: '    st.wasOwed = false;\n    syncKey = undefined;',
+    replace: '    syncKey = undefined;',
+    tests: ['tests/components/rooms.test.ts'],
+    expect: '欠账清了 切换服务器：「欠过」的记号清掉'
+  },
+  {
+    id: 'm3-07',
+    what: '房间规则没热更新到后端，「保存并重新初始化」也往下做',
+    file: 'src/stores/roomsStore.ts',
+    find: 'if (res.applied_live === false) return;',
+    replace: 'if (res.applied_live === "never") return;',
+    tests: ['tests/stores/roomsStore.test.ts'],
+    expect: '保存并重新初始化：规则没热更新到后端就到此为止'
+  },
+  {
+    id: 'm3-08',
+    what: '老代理（没读到房间配置）时，设置页那一套房间规则也并进保存的请求体',
+    file: 'src/stores/roomsStore.ts',
+    find: "if (!configRooms.value && prefix === 'cfg') return { body: {}, apiBody: {}, err: '', changed: false };",
+    replace: '',
+    tests: ['tests/stores/roomsStore.test.ts'],
+    expect: '设置页那一套在没读到房间配置时不算（老代理）'
+  },
+  {
+    id: 'm3-09',
+    what: '分批画：补到一半又画了别的，旧的那一轮还往表里补',
+    file: 'src/composables/useChunkedList.ts',
+    find: 'if (mine !== seq) return;',
+    replace: 'if (mine !== seq && false) return;',
+    tests: ['tests/components/rooms.test.ts'],
+    expect: '分批画 旧的那一轮轮到了：不再往表里补'
+  },
+  {
+    id: 'm3-10',
+    what: '分批画：条件没变、清单读了新的，头一批只写 300 行，滚到深处的人被顶走',
+    file: 'src/composables/useChunkedList.ts',
+    find: 'if (same) first = Math.max(first, opts.inView ? opts.inView() : 0);',
+    replace: 'if (same) first = Math.max(first, 0);',
+    tests: ['tests/components/rooms.test.ts'],
+    expect: '分批画 条件没变、清单读了新的：滚动位置不动，头一批写到眼下看着的那一行'
+  },
+  {
+    id: 'm3-11',
+    what: '分批画：换了筛选或排序，表不滚回顶上',
+    file: 'src/composables/useChunkedList.ts',
+    find: 'else if (opts.onCondChange) opts.onCondChange();',
+    replace: '',
+    tests: ['tests/components/rooms.test.ts'],
+    expect: '分批画 换了条件（清掉搜索词）：表滚回顶上，头一批还是 300 行'
+  },
+  {
+    id: 'm3-12',
+    what: '房间表的行缓存不跟着重画失效（表身换掉以后还拿旧行来用）',
+    file: 'src/views/rooms/RoomsView.vue',
+    find: 'v-memo="[r, v.counts, repaint]"',
+    replace: 'v-memo="[r, v.counts]"',
+    tests: ['tests/components/rooms.test.ts'],
+    expect: '分批画 切换服务器：表清空'
+  },
+  {
+    id: 'm3-13',
+    what: '房间页的房间模型开关关掉以后，「预览房间号」还能点',
+    file: 'src/views/rooms/RoomRulePanel.vue',
+    find: 'id="rm-btn-room-preview" type="button" :disabled="off || p.previewing"',
+    replace: 'id="rm-btn-room-preview" type="button" :disabled="p.previewing"',
+    tests: ['tests/components/rooms.test.ts'],
+    expect: '关掉开关：五栏和预览、重新初始化置灰'
+  },
+  {
+    id: 'm3-14',
+    what: '只有一个站点时保存前也去读站点清单',
+    file: 'src/stores/configStore.ts',
+    find: "if (!hasSitesCap(fleet.agentInfo) || !Array.isArray(rows) || rows.length < 2) return '';",
+    replace: "if (!hasSitesCap(fleet.agentInfo) || !Array.isArray(rows) || rows.length < 1) return '';",
+    tests: ['tests/stores/configStore.test.ts'],
+    expect: '保存前对照 没有清单、或者只有一个站点：什么都不发'
+  },
+  {
+    id: 'm3-15',
+    what: '保存并重新部署被挡住时，不说服务已经被这次操作停了',
+    file: 'src/stores/configStore.ts',
+    find: 'saveClashNote(e, portsSaved, stopped)',
+    replace: 'saveClashNote(e, portsSaved, false)',
+    tests: ['tests/stores/configStore.test.ts'],
+    expect: '保存并重新部署 停了服务以后写端口被拒绝'
+  },
+  {
+    id: 'm3-16',
+    what: '跳到设置页的某一组时等设置读完等太久',
+    file: 'src/stores/configStore.ts',
+    find: 'if (!done) setTimeout(go, 1500);',
+    replace: 'if (!done) setTimeout(go, 15000);',
+    tests: ['tests/stores/configStore.test.ts'],
+    expect: 'gotoConfigGroup 等读取最多等 1.5 秒'
+  },
+  {
+    id: 'm3-17',
+    what: '前一次读设置读完就清掉「正在读」，不管后一次还在读',
+    file: 'src/stores/configStore.ts',
+    find: 'if (loading === mine) loading = null;',
+    replace: 'loading = null;',
+    tests: ['tests/stores/configStore.test.ts'],
+    expect: 'loadConfig 前一次读完、后一次还在读：记着的是后一次，跳转接着等'
+  },
+  {
+    id: 'm3-18',
+    what: '只保存成功后紧接着的那次重新读取把「已保存」的提示清掉',
+    file: 'src/stores/configStore.ts',
+    find: "if (keepMsg !== true) msgText.value = '';",
+    replace: "msgText.value = '';",
+    tests: ['tests/stores/configStore.test.ts'],
+    expect: '只保存成功、重新读取完以后，「已保存」的提示还在'
+  },
+  {
+    id: 'm3-19',
+    what: '工程名锁把不是 true 的值也当成锁着',
+    file: 'src/stores/configStore.ts',
+    find: 'nameLocked.value = res.project_name_locked === true;',
+    replace: 'nameLocked.value = !!res.project_name_locked;',
+    tests: ['tests/components/config.test.ts'],
+    expect: '工程名锁 不是 true 的值不当锁'
+  },
+  {
+    id: 'm3-20',
+    what: '滚动时判断亮哪组的线不再比按钮条下沿低 12px',
+    file: 'src/views/config/ConfigView.vue',
+    find: 'const line = bar.getBoundingClientRect().bottom + 12;',
+    replace: 'const line = bar.getBoundingClientRect().bottom;',
+    tests: ['tests/components/config.test.ts'],
+    expect: 'spyConfigGroups 刚跳到数据库（落点在线内）亮数据库'
+  },
+  {
+    id: 'm3-21',
+    what: '切到设置页那一下就量各组的位置（这一页还藏着）',
+    file: 'src/views/config/ConfigView.vue',
+    find: "if (view && view.classList.contains('hidden') && ui.curView === 'config') void nextTick(fn);",
+    replace: 'if (false) void nextTick(fn);',
+    tests: ['tests/components/config.test.ts'],
+    expect: '切过来那一下这一页还藏着'
   }
 ];
