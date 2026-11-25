@@ -2,8 +2,11 @@
 // 进页和定时器。查的是发出去的请求和旧页面一样（每台服务器各自的先后，下发时各成员是并发的）、阶段和提示对，
 // 以及共享密钥和 Broker 口令只在内存里。假的是两台服务器（fetch）、确认框和「等一会儿」。
 // 本页这台（甲）上是默认站点 PLANT-A，装了中继；存着的另一台（二号机）上是非默认站点 PLANT-B，报了 collab.activity.v1。
+import fs from 'node:fs';
+import path from 'node:path';
 import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { liveEvents } from '../../src/domain/collabLive.js';
 import { collabMemberKey } from '../../src/domain/collabPlan.js';
 import { useCollabStore, type CollabDom, type CollabOpForm } from '../../src/stores/collabStore';
 import { COLLAB_VIEW_KEY } from '../../src/stores/storageKeys';
@@ -598,6 +601,27 @@ describe('进页、定时器、视图记忆', () => {
       delete (document as unknown as Record<string, unknown>).hidden;
     }
   });
+  it('在看组状态但页面藏起来了：六次巡检才重读一次组状态', async () => {
+    grouped = true;
+    const { c, ui } = setup();
+    ui.curView = 'collab';
+    await c.refreshFleet();
+    await c.onAct('open-status', { project: 'scb' });
+    await flush();
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    try {
+      c.s.tickN = 0;
+      seen = [];
+      for (let i = 0; i < 5; i++) c.tick();
+      await flush();
+      expect(seen.length).toBe(0);
+      c.tick();
+      await flush();
+      expect(readsOf(OTHER)).toContain('/v1/sites/PLANT-B/collab/status');
+    } finally {
+      delete (document as unknown as Record<string, unknown>).hidden;
+    }
+  });
   it('在看组状态：每次巡检都重读组状态', async () => {
     grouped = true;
     const { c, ui } = setup();
@@ -610,5 +634,77 @@ describe('进页、定时器、视图记忆', () => {
     await flush();
     expect(readsOf(OTHER)).toContain('/v1/sites/PLANT-B/collab/status');
     expect(readsOf('本机')).toContain('/v1/broker/status?port=1883');
+  });
+});
+
+// =====================================================================================================================
+// 下面是旧单测 tests/web-unit.js 分段 22、24 里的几条，用例名沿用旧断言的名字。
+// 旧断言查的是 j-collab.js 的源码，这里查新页面协同部分的源码：store、views/collab/ 下的组件和操作弹窗。
+function collabSources(): string {
+  const src = path.join(__dirname, '..', '..', 'src');
+  const files = [path.join(src, 'stores', 'collabStore.ts'), path.join(src, 'modals', 'CollabOpModal.vue')];
+  for (const name of fs.readdirSync(path.join(src, 'views', 'collab'))) files.push(path.join(src, 'views', 'collab', name));
+  return files.map((f) => fs.readFileSync(f, 'utf8')).join('\n');
+}
+describe('协同页的源码', () => {
+  it('协同页源码不打日志', () => {
+    expect(/console\./.test(collabSources())).toBe(false);
+  });
+  it('协同页只把视图选择写进浏览器', () => {
+    // 新代码的键名登记在 storageKeys.ts，这里查源码里只用到这一个键（读一次、写一次），且键名和旧页面一样
+    const stores = [...collabSources().matchAll(/(?:localStorage|sessionStorage)\.(?:getItem|setItem|removeItem)\(\s*([A-Z_]+|'[^']+')/g)].map((m) => m[1]);
+    expect(stores.join(',') + '|' + COLLAB_VIEW_KEY).toBe('COLLAB_VIEW_KEY,COLLAB_VIEW_KEY|aios_collab_status_view');
+  });
+});
+
+// 小文件四步合成重放（旧单测的样例：丁机房没抓到在途、下一拍直接出现在 landed）。定时器换成记下来、由用例一帧一帧触发
+describe('小文件四步合成重放', () => {
+  // 组内的收尾先于外层：先把定时器换回真的，外层收尾里的 flush 要用
+  afterEach(() => { vi.restoreAllMocks(); });
+  const nowMs = Date.parse('2026-11-24T07:52:08Z');
+  const group = {
+    group_id: 'scb-main',
+    project_code: 'SCB',
+    members: [
+      { location: 'yi-scb', site: 'SCB', server: 'http://10.0.0.12:8600', location_dbs: [6000] },
+      { location: 'ding-scb', site: 'SCB', server: 'http://10.0.0.19:8600', location_dbs: [7000] },
+      { location: 'ding-scb-check', site: 'SCB-校对', server: 'http://10.0.0.19:8600', location_dbs: [] }
+    ]
+  };
+  const fastPrev = [{ location: 'ding-scb', activity: { in_flight: null, landed: [] } }];
+  const fastNext = [{
+    location: 'ding-scb',
+    activity: {
+      in_flight: null,
+      landed: [{ inbox_id: 'fast-1', from: 'yi-scb', dbnum: 6001, sesno: 9, outcome: 'landed', finished_at: '2026-11-24T07:52:10Z' }]
+    }
+  }];
+  function replay() {
+    const { c } = setup();
+    const scheduled: { fn: () => void; ms: number }[] = [];
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms: number) => { scheduled.push({ fn, ms }); return scheduled.length; }) as unknown as typeof setTimeout);
+    vi.spyOn(globalThis, 'clearTimeout').mockImplementation((() => undefined) as typeof clearTimeout);
+    c.s.stage = 'status';
+    c.s.liveState = { nodeLive: {}, edgeLive: {} };
+    const paint0 = c.paint;
+    const evs = liveEvents(fastPrev, fastNext, nowMs + 2000);
+    c.probe.scheduleSyntheticReplay(evs, group, fastNext, nowMs + 2000);
+    const paintCount = c.paint - paint0;
+    return { c, scheduled, paintCount };
+  }
+  it('四步合成重放 0ms 立即触发 publish 帧且排队 400/800/1400ms 三帧', () => {
+    const { c, scheduled, paintCount } = replay();
+    expect(paintCount === 1 && c.s.liveState.nodeLive['yi-scb'].state === 'publish' && scheduled.map((x) => x.ms).join(',') === '400,800,1400').toBe(true);
+  });
+  it('四步合成重放 400ms 触发订阅端 MQTT 投递飞点', () => {
+    const { c, scheduled } = replay();
+    scheduled[0].fn();
+    expect(c.s.liveState.edgeLive['mqtt:ding-scb'].liveState === 'broadcast' && c.s.liveState.edgeLive['mqtt:ding-scb'].flying === true).toBe(true);
+  });
+  it('四步合成重放 800ms 触发 CBA 下载虚线流动', () => {
+    const { c, scheduled } = replay();
+    scheduled[0].fn();
+    scheduled[1].fn();
+    expect(c.s.liveState.edgeLive['dl:yi-scb->ding-scb'].liveState === 'downloading' && c.s.liveState.edgeLive['dl:yi-scb->ding-scb'].flowing === true).toBe(true);
   });
 });

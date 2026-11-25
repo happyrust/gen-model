@@ -665,5 +665,150 @@ export default [
     replace: 'else if (false) msg =',
     tests: ['tests/stores/logStore.test.ts'],
     expect: '日志 别的站点上选「面板」：说明这份日志记在默认站点上'
+  },
+  // ── M5 异地协同 ──
+  {
+    id: 'm5-01',
+    what: '列表探测时不再读报了 broker.v1 的服务器的中继状态',
+    file: 'src/stores/collabStore.ts',
+    find: "if (caps.indexOf('broker.v1') >= 0) {",
+    replace: 'if (false) {',
+    tests: ['tests/stores/collabStore.test.ts'],
+    expect: '先读能力，有 broker.v1 的读中继状态'
+  },
+  {
+    id: 'm5-02',
+    what: '重画时不再记下那一刻的忙标记，「刷新」刷完马上恢复可点（和旧页面不一样，L11）',
+    file: 'src/stores/collabStore.ts',
+    find: 'painted.fleetBusy = s.fleetBusy;',
+    replace: 'painted.fleetBusy = false;',
+    tests: ['tests/stores/collabStore.test.ts'],
+    expect: '刷新做完以后「刷新」按钮照旧灰到下一次重画'
+  },
+  {
+    id: 'm5-03',
+    what: '生成的共享密钥和 Broker 口令顺手存进 sessionStorage',
+    file: 'src/stores/collabStore.ts',
+    find: 'if (!secrets) secrets = collabGenerateSecrets();',
+    replace: "if (!secrets) { secrets = collabGenerateSecrets(); sessionStorage.setItem('aios_collab_tmp', JSON.stringify(secrets)); }",
+    tests: ['tests/stores/collabStore.test.ts'],
+    expect: '共享密钥和 Broker 口令只在本页内存'
+  },
+  {
+    id: 'm5-04',
+    what: '拓扑的 2 秒实况刷新不再给在途的全量刷新让路',
+    file: 'src/stores/collabStore.ts',
+    find: "if (!open || s.busy || s.statusInFlight || s.stage !== 'status') return;",
+    replace: "if (!open || s.busy || s.stage !== 'status') return;",
+    tests: ['tests/stores/collabStore.test.ts'],
+    expect: '拓扑视图下每 2 秒只读实况'
+  },
+  {
+    id: 'm5-05',
+    what: '解散弹窗不用输对组标识就能点「解散组」',
+    file: 'src/stores/collabStore.ts',
+    find: 'on = !!(open && collabDissolveMatch(dom.opForm().dissolve, open.bucket.group_id));',
+    replace: 'on = !!open;',
+    tests: ['tests/stores/collabStore.test.ts'],
+    expect: '解散：弹窗要输对组标识才能点'
+  },
+  {
+    id: 'm5-06',
+    what: '移出弹窗里「移出后轮换全组密钥」默认不勾',
+    file: 'src/stores/collabStore.ts',
+    find: 'dom.setOpForm({ removeRotate: true });',
+    replace: 'dom.setOpForm({ removeRotate: false });',
+    tests: ['tests/stores/collabStore.test.ts'],
+    expect: '移出成员：默认勾着「移出后轮换」'
+  },
+  {
+    id: 'm5-07',
+    what: '「停止全组」不先确认就发',
+    file: 'src/stores/collabStore.ts',
+    find: "if (act === 'stop') {\n      const ok = await ui.askConfirm(",
+    replace: "if (false) {\n      const ok = await ui.askConfirm(",
+    tests: ['tests/stores/collabStore.test.ts'],
+    expect: '停止全组要先确认'
+  },
+  {
+    id: 'm5-08',
+    what: '标签页在后台时 10 秒巡检不再放慢',
+    file: 'src/stores/collabStore.ts',
+    find: 'if (!collabPollDue(hidden, s.tickN)) return;',
+    replace: '',
+    tests: ['tests/stores/collabStore.test.ts'],
+    expect: '在看组状态但页面藏起来了：六次巡检才重读一次组状态'
+  },
+  {
+    id: 'm5-09',
+    what: '组状态看列表还是拓扑不再记进浏览器',
+    file: 'src/stores/collabStore.ts',
+    find: 'try { localStorage.setItem(COLLAB_VIEW_KEY, s.viewMode); }',
+    replace: 'try { void COLLAB_VIEW_KEY; }',
+    tests: ['tests/stores/collabStore.test.ts'],
+    expect: '组状态上次看的是拓扑：再打开面板还是拓扑'
+  },
+  {
+    id: 'm5-10',
+    what: '组标识输入框改用 :value 绑定，重画会把人打的字改回草稿里的值（契约 C10）',
+    file: 'src/views/collab/CollabBrokerCard.vue',
+    find: '<input v-value-attr="gid" type="text" data-collab-field="group-id" :readonly="readonly">',
+    replace: '<input :value="s.draft.group_id" type="text" data-collab-field="group-id" :readonly="readonly">',
+    tests: ['tests/components/collabWizard.test.ts'],
+    expect: '组标识改了只修补「撞了」的提示'
+  },
+  {
+    id: 'm5-11',
+    what: '选成员页脚一开始就写自动选上的中继（旧页面在第一次修补前写「未选」）',
+    file: 'src/views/collab/CollabMembers.vue',
+    find: 'return s.membersMetaSeq !== seq0 ? meta() : meta0;',
+    replace: 'return meta();',
+    tests: ['tests/components/collabWizard.test.ts'],
+    expect: '新建第 1 步：成员表、自动选上的中继'
+  },
+  {
+    id: 'm5-12',
+    what: '顶栏「异地协同」页签不管各台有没有 collab.v1 都显示',
+    file: 'src/components/layout/TopHeader.vue',
+    find: ":class=\"{ hidden: !collab.tabVisible, active: ui.curView === 'collab' }\"",
+    replace: ":class=\"{ active: ui.curView === 'collab' }\"",
+    tests: ['tests/components/collabWizard.test.ts'],
+    expect: '有一台报 collab.v1 就显示，一台都没有就藏着'
+  },
+  {
+    id: 'm5-13',
+    what: '协同页的点击委托不再拦带 aria-disabled 的按钮',
+    file: 'src/views/collab/CollabView.vue',
+    find: "if (!btn || btn.getAttribute('aria-disabled') === 'true') return;",
+    replace: 'if (!btn) return;',
+    tests: ['tests/components/collabWizard.test.ts'],
+    expect: '刷新做完以后点灰着的「刷新」不起作用'
+  },
+  {
+    id: 'm5-14',
+    what: '自有库勾选框外面的高亮不再跟着勾选变',
+    file: 'src/views/collab/CollabDbs.vue',
+    find: ":class=\"{ 'ct-db-pill-on': have.has(p.n) }\"",
+    replace: ":class=\"{ 'ct-db-pill-on': p.checked0 }\"",
+    tests: ['tests/components/collabWizard.test.ts'],
+    expect: '第 2 步：卡片里的输入框带着草稿里的值'
+  },
+  {
+    id: 'm5-15',
+    what: '拓扑每次重画都重建成员卡片（不再就地更新）',
+    file: 'src/views/collab/topoMount.ts',
+    find: 'if (el) return el;',
+    replace: 'if (el) el.remove();',
+    tests: ['tests/components/collabStatus.test.ts'],
+    expect: '每 2 秒的实况刷新以后，卡片和连线还是原来那几个元素'
+  },
+  {
+    id: 'm5-16',
+    what: '拓扑不管系统要不要求减少动态效果，照样流动、显示飞点',
+    file: 'src/views/collab/CollabStatus.vue',
+    find: 'reducedMotion: collab.reducedMotion() || hidden',
+    replace: 'reducedMotion: hidden',
+    tests: ['tests/components/collabStatus.test.ts'],
+    expect: '系统要求减少动态效果时'
   }
 ];

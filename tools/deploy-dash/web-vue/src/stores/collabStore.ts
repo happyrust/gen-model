@@ -1339,6 +1339,8 @@ export const useCollabStore = defineStore('collab', () => {
     boot, enter, tick, liveTick, refreshEntry, refreshFleet, refreshStatus, refreshLiveOnly,
     goWizard, goStatus, next, startPrecheck, confirmDeploy, startDeploy, retryFrom, setView, toggleDoctor,
     rotate, broadcast, remove, dissolve, retryInbox, retryMemberDead, retrySelected, pushLocations, cover, copyFw,
-    opOpenDissolve, opOpenRemove, opOpenRotate, opSync, opCancel, opOk, onAct, onField, onDb
+    opOpenDissolve, opOpenRemove, opOpenRotate, opSync, opCancel, opOk, onAct, onField, onDb,
+    // 只给用例用：小文件四步合成重放平时由刷新组状态时顺手调，旧单测是直接调它的
+    probe: { scheduleSyntheticReplay }
   };
 });

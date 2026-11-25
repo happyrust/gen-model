@@ -147,7 +147,10 @@
       2026-11-25（看板 CT-27）：组状态的顶栏、指标、成员列表和展开、最近同步 / 正在同步、组定义、拓扑和详情条、实况条写完；
       拓扑的布局和连线随重画算并记进 `s.topoCache`，`CollabTopoCanvas.vue` 在重画后用 `topoMount.ts` 就地更新（轮询时元素不重建），
       减少动态效果时不流动、不显示飞点。`tests/components/collabStatus.test.ts` 9 条，其中 3 条按旧断言原名
-- [ ] T504 单测移植：旧单测分段 22、24
+- [x] T504 单测移植：旧单测分段 22、24
+      2026-11-25（看板 CT-28）：分段 22 已移植 8 行、不动 105 行，分段 24 已移植 6 行、不动 23 行，没有未处置（`ledger-check.mjs --milestone M5`）。
+      查照搬函数 `collabRunDeploy`、`collabPrecheck` 请求的 5 条文本断言留在 `web-unit.js`（理由写在台账）；四步合成重放经
+      `collabStore.probe` 按旧样例移植。`mutations.mjs` 加 m5-01 到 m5-16，全部被对应用例抓到（抓漏的两项先补严了用例）
 - [ ] T505 出口：`walk-collab.json` 通过；拓扑实况轮询时节点和连线原地更新、动画不重启；开启减少动态效果时没有动画
 
 ## M6 切换与清理（看板 CT-30 到 CT-35；T604 对应的 CT-36 标为不在本次范围）

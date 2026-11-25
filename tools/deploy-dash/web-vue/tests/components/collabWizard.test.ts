@@ -191,6 +191,18 @@ describe('工程列表和组网教学向导', () => {
     const tools = w.findAll('#collab-tools button');
     expect(tools.map((b) => b.text() + ':' + (b.attributes('aria-disabled') || ''))).toEqual(['收起组网教程:', '刷新:true']);
   });
+  it('刷新做完以后点灰着的「刷新」不起作用（带 aria-disabled 的按钮由委托拦掉，和旧页面一样，legacy-changes L11）', async () => {
+    const { w, c, ui } = show(CollabView);
+    ui.curView = 'collab';
+    await c.refreshFleet();
+    await nextTick();
+    const refresh = btn(w, '刷新')!;
+    expect(refresh.attributes('aria-disabled')).toBe('true');
+    seen = [];
+    await refresh.trigger('click');
+    await flush();
+    expect(seen.length).toBe(0);
+  });
   it('教程：点「下一步」切到第 2 步，它给出一键开启向导；点「收起教程」就藏起来，工具栏改成「组网教程…」', async () => {
     const { w, c, ui } = show(CollabView);
     ui.curView = 'collab';
@@ -226,6 +238,10 @@ describe('组网向导', () => {
     expect(w.find('[data-collab-picked-badge]').text() + '|' + w.find('[data-collab-picked-foot] b').text()).toBe('已勾 0 个成员|未选');
     expect(w.find('[data-collab-field="group-id"]').attributes('value') + '|' + w.find('[data-collab-field="port"]').attributes('value')).toBe('scb|1883');
     expect(w.find('.collab-fw textarea').element.textContent).toBe(FW);
+    // 改组标识也会重画，但只修补「撞了」的提示，页脚还是画出来时的「未选」
+    await w.find('[data-collab-field="group-id"]').trigger('input');
+    await nextTick();
+    expect(w.find('[data-collab-picked-foot] b').text()).toBe('未选');
     await check(w, '[data-collab-field="pick"][data-member="' + KEY_A + '"]');
     expect(w.find('[data-collab-picked-badge] .st-pill').classes().join(' ') + '|' + w.find('[data-collab-picked-badge]').text() + '|' + w.find('[data-collab-picked-foot] b').text()).toBe('st-pill warn|已勾 1 个成员|甲');
     await check(w, '[data-collab-field="pick"][data-member="' + KEY_B + '"]');
