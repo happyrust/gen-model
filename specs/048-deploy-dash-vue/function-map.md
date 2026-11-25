@@ -309,21 +309,21 @@
 |---|---:|---:|---|---|---|
 | `dbnumModelRank` | 3 | 3 | 照搬 |  | `domain/dbnums.js` |
 | `compareDbnums` | 6 | 18 | 照搬 |  | `domain/dbnums.js` |
-| `sortDbnums` | 24 | 9 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络 |  |
-| `syncDbnumsSortHead` | 33 | 11 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `loadDbnums` | 44 | 17 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 |  |
+| `sortDbnums` | 24 | 9 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络 | `dbnumsStore.sortBy` |
+| `syncDbnumsSortHead` | 33 | 11 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `DbnumsView.vue` 的表头（`aria-sort`、`data-dir` 跟着 `dbnumsStore.sort` 画） |
+| `loadDbnums` | 44 | 17 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 | `dbnumsStore.loadDbnums` |
 | `isDesignDb` | 61 | 4 | 照搬 |  | `domain/dbnums.js` |
-| `renderDbnums` | 65 | 24 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `dbnumRows` | 89 | 1 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `renderDbnums` | 65 | 24 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 | `DbnumsView.vue`（行是 `dbnumsStore.rows`） |
+| `dbnumRows` | 89 | 1 | 重写 | 经由调用：碰 DOM、存储或网络 | 删除：这一屏的行就是 `dbnumsStore.rows` |
 | `markDbRow` | 90 | 5 | 照搬 |  | `domain/dbnums.js` |
-| `toggleDb` | 95 | 9 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `toggleAllDbnums` | 104 | 9 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `roomGateText` | 113 | 9 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `syncDbnumSel` | 122 | 46 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `syncRoomGate` | 170 | 7 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `uninitializedDbnums` | 177 | 3 | 改签名 | 读写顶层状态 |  |
-| `triggerInitAllDbnums` | 180 | 33 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 |  |
-| `triggerDbnums` | 213 | 27 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 |  |
+| `toggleDb` | 95 | 9 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `dbnumsStore.toggle` |
+| `toggleAllDbnums` | 104 | 9 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `dbnumsStore.toggleAll` |
+| `roomGateText` | 113 | 9 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `domain/dbnums.js` 的 `roomGateText(b, allow)`（状态里的 backend 和那个勾改成入参） |
+| `syncDbnumSel` | 122 | 46 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `dbnumsStore` 算出来的 `gate`、`selText`、`runBtn`、`initAllBtn`、`allBox` |
+| `syncRoomGate` | 170 | 7 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | 删除：门禁跟着状态算（`dbnumsStore.gate`），房间几样没变时页面不动 |
+| `uninitializedDbnums` | 177 | 3 | 改签名 | 读写顶层状态 | `domain/dbnums.js` 的 `uninitializedDbnums(list)` |
+| `triggerInitAllDbnums` | 180 | 33 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 | `dbnumsStore.triggerInitAll` |
+| `triggerDbnums` | 213 | 27 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 | `dbnumsStore.triggerGenerate` |
 
 ## d2-rooms.js（41 个）
 
