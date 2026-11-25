@@ -1,11 +1,11 @@
 # AIOS 部署面板（deploy-dash）网页面板 Vue 3 移植方案（Spec 048）
 
-- **版本**：v2.4，2026-11-25。v2 已经批准（plannotator，无批注）；v2.1 到 v2.4 是 M0、M1、M2 实施中按实测结果和你后来的决定做的更新。v1 原稿存在 `drafts/plan-v1.md`，改动见文末「修订记录」。
+- **版本**：v2.6，2026-11-25。v2 已经批准（plannotator，无批注）；v2.1 到 v2.6 是 M0 到 M3 实施中按实测结果和你后来的决定做的更新。v1 原稿存在 `drafts/plan-v1.md`，改动见文末「修订记录」。
 - **工作树**：`D:\work\plant-code\old\wt92-dash-vue\gen-model`
 - **分支**：`feat/048-deploy-dash-vue`，基于 `origin/refactor @ dc288f4b9`（2026-11-24 已从 `1970f4906` 变基，T001）。
 - **最终产物**：`tools/deploy-dash/deploy-agent/src/dashboard.html`。单文件，`server.rs` 用 `include_str!` 内嵌，Rust 端不改。
 - **数字出处**：§2 的数字由 `web-vue/scripts/inventory.mjs` 在变基后的工作树上量出，随时可以重跑。
-- **进度**：M0、M1 已完成（本地提交，没有推送），见 §5；逐项任务在 `tasks.md`。M1 出口起，执行过程在 Goally 看板上逐条认领、跑检查、带证据收口。
+- **进度**：M0 到 M3 已完成（本地提交，没有推送），见 §5；逐项任务在 `tasks.md`。M1 出口起，执行过程在 Goally 看板上逐条认领、跑检查、带证据收口。
 
 ---
 
@@ -492,6 +492,11 @@ T004 的做法：原来的 `web-vue/node_modules` 是目录联接，用 `cmd /c 
 - **单测移植。** 分段 10、18、25，以及分段 8 里设置分组的部分。
 - **出口。** `walk.json` 里房间和设置相关的步骤通过；5000 间房达到 SC-7。
 
+**进度（2026-11-25）**：M3 已完成，出口通过（内嵌模式）。新补的 `walk-settings.json` 43/43，`walk.json` 里 M3 要的 14 条全过，
+之前的四份场景没有退步；请求一致；settings 5 份、overview 19 份结构记录和基线相同；超容差的截图都登记了原因。
+5000 间房时新页面（嵌在代理里）的首屏和输入筛选是旧页面的 0.96 倍和 1.02 倍。旧单测分段 10、18、25 和分段 8 的设置部分移植完；
+ Vitest 共 817 条；21 处改坏全部被抓到。房间表为了达到 SC-7 加了行缓存、重画时整体换表身。详见 `acceptance/m3-2026-11-25.md`。
+
 ### M4 站点与升级弹窗
 
 - **范围。** `ServerConnectModal`、`ShareSitesModal`、`ImportSitesModal`；`siteStore` 和 `CreateSiteModal`；`upgradeStore` 和 `UpgradeModal`（本地包解析、对比、签名上传、升级、回滚）。
@@ -630,6 +635,14 @@ up-site-note up-svc-tabs view-config view-jobs view-overview view-rooms wd-desc 
 ---
 
 ## 修订记录
+
+**v2.6（2026-11-25，M3 出口）相对 v2.5 的改动**
+
+- 房间表的分批画（§3.5「大列表」）多了两条做法：行带 `v-memo`，补一批时已经画上的行不重画；`useChunkedList` 每重画一次给出一个新的号，
+  表身用它做 key，重画时整个换掉。单元格「有就写字、没有就写灰色的 —」在 `<td>` 这一层分支。原因：第一版输入筛选是旧页面的 1.25 到 1.4 倍，达不到 SC-7。
+- 新增 `tests/rooms-perf.ps1`、`tests/rooms-perf.js`：5000 间房的首屏和输入筛选，新旧页面轮流量。SC-7 的房间页部分以它在嵌入产物上的结果为准。
+- 等任务做完的 `waitJobDone` 放进 `jobsStore`（M4 的向导和升级也要用），不在 `configStore`。
+- `walk-plan.json` 加 M3：多了 settings 一轮，请求对拍多了设计库、房间、设置的接口，`walk.json` 要过的断言多了房间页那一条。
 
 **v2.5（2026-11-25，M2 出口）相对 v2.4 的改动**
 
