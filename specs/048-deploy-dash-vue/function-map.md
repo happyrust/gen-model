@@ -475,51 +475,51 @@
 
 | 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
 |---|---:|---:|---|---|---|
-| `getSiteTarget` | 4 | 8 | 重写 | 读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络 |  |
+| `getSiteTarget` | 4 | 8 | 重写 | 读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络 | `siteStore.getSiteTarget`（目标服务器和令牌从向导的输入框读，经 `bindSiteForm` 登记的读函数） |
 | `siteCreateGate` | 18 | 8 | 照搬 |  | `domain/siteGate.js` |
-| `siteGateNow` | 39 | 6 | 改签名 | 读写顶层状态 |  |
-| `readSiteGate` | 50 | 13 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络 |  |
-| `renderSiteGate` | 67 | 37 | 重写 | 读环境值、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `renderSiteStage` | 107 | 11 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
-| `siteGateGoConfig` | 119 | 4 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络、拼 HTML、读环境值 |  |
-| `siteGateGoImport` | 124 | 4 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络、拼 HTML、读环境值 |  |
-| `setSiteRooms` | 130 | 4 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
-| `fillSiteFormFromConfig` | 136 | 26 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态、读环境值 |  |
-| `fillSiteFormFromDefaults` | 166 | 20 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态、读环境值 |  |
-| `renderSiteDefaults` | 191 | 22 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
-| `readSiteDefaults` | 215 | 7 | 重写 | 经由调用：读写顶层状态、读环境值、碰 DOM、存储或网络 |  |
-| `connectSiteTarget` | 223 | 51 | 重写 | 读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络、拼 HTML |  |
-| `openSiteModal` | 275 | 43 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
-| `closeSiteModal` | 320 | 4 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `applySitePreset` | 325 | 14 | 重写 | 经由调用：读写顶层状态、读环境值、碰 DOM、存储或网络 |  |
-| `probeSitePath` | 340 | 35 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 |  |
-| `setSiteFieldMsg` | 380 | 5 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
-| `fillSitePick` | 386 | 12 | 重写 | 碰 DOM、存储或网络 |  |
-| `siteProjectFolder` | 399 | 3 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
-| `clearSiteMdbs` | 403 | 6 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `resetSitePicks` | 410 | 6 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `loadSiteProjects` | 417 | 33 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 |  |
-| `syncSiteProjectPick` | 451 | 4 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `onSiteProjectEdited` | 456 | 4 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络、读环境值 |  |
-| `pickSiteProject` | 461 | 6 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态、读环境值 |  |
-| `loadSiteMdbs` | 468 | 26 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 |  |
-| `syncSiteMdbPick` | 500 | 20 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `pickSiteMdb` | 521 | 5 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态 |  |
-| `siteMdbProblem` | 529 | 6 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `readSiteServices` | 538 | 23 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态、读环境值 |  |
-| `createAndStartSite` | 562 | 128 | 重写 | 读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络、拼 HTML |  |
+| `siteGateNow` | 39 | 6 | 改签名 | 读写顶层状态 | `siteStore.siteGateNow` |
+| `readSiteGate` | 50 | 13 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络 | `siteStore` 模块私有 |
+| `renderSiteGate` | 67 | 37 | 重写 | 读环境值、读写顶层状态；经由调用：碰 DOM、存储或网络 | `siteStore.renderSiteGate`（写 `view` 里闸门和主按钮那几栏，`CreateSiteModal.vue` 照着画） |
+| `renderSiteStage` | 107 | 11 | 重写 | 经由调用：碰 DOM、存储或网络 | `siteStore` 模块私有（写 `view` 里哪一块收着） |
+| `siteGateGoConfig` | 119 | 4 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络、拼 HTML、读环境值 | `siteStore.siteGateGoConfig` |
+| `siteGateGoImport` | 124 | 4 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络、拼 HTML、读环境值 | `siteStore.siteGateGoImport`（调 `fleetStore.openImportSitesModal`） |
+| `setSiteRooms` | 130 | 4 | 重写 | 经由调用：碰 DOM、存储或网络 | `siteStore` 模块私有 |
+| `fillSiteFormFromConfig` | 136 | 26 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态、读环境值 | `siteStore` 模块私有（经 `bindSiteForm` 登记的写函数填输入框） |
+| `fillSiteFormFromDefaults` | 166 | 20 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态、读环境值 | `siteStore` 模块私有（同上） |
+| `renderSiteDefaults` | 191 | 22 | 重写 | 经由调用：碰 DOM、存储或网络 | `siteStore` 模块私有 |
+| `readSiteDefaults` | 215 | 7 | 重写 | 经由调用：读写顶层状态、读环境值、碰 DOM、存储或网络 | `siteStore` 模块私有 |
+| `connectSiteTarget` | 223 | 51 | 重写 | 读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络、拼 HTML | `siteStore.connectSiteTarget` |
+| `openSiteModal` | 275 | 43 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML | `siteStore.openSiteModal`（顶栏「创建站点」和概览「开始配置…」调） |
+| `closeSiteModal` | 320 | 4 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `siteStore.closeSiteModal` |
+| `applySitePreset` | 325 | 14 | 重写 | 经由调用：读写顶层状态、读环境值、碰 DOM、存储或网络 | `siteStore.applySitePreset` |
+| `probeSitePath` | 340 | 35 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 | `siteStore.probeSitePath` |
+| `setSiteFieldMsg` | 380 | 5 | 重写 | 经由调用：碰 DOM、存储或网络 | `siteStore` 模块私有的 `setFieldMsg`（写 `view` 里那一栏的提示） |
+| `fillSitePick` | 386 | 12 | 重写 | 碰 DOM、存储或网络 | `siteStore` 模块私有（写 `view.namePick` / `view.mdbPick`，下拉框由 `CreateSiteModal.vue` 画） |
+| `siteProjectFolder` | 399 | 3 | 重写 | 经由调用：碰 DOM、存储或网络 | `siteStore` 模块私有 |
+| `clearSiteMdbs` | 403 | 6 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `siteStore` 模块私有 |
+| `resetSitePicks` | 410 | 6 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `siteStore.resetSitePicks` |
+| `loadSiteProjects` | 417 | 33 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 | `siteStore.loadSiteProjects` |
+| `syncSiteProjectPick` | 451 | 4 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `siteStore` 模块私有 |
+| `onSiteProjectEdited` | 456 | 4 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络、读环境值 | `siteStore.onSiteProjectEdited` |
+| `pickSiteProject` | 461 | 6 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态、读环境值 | `siteStore.pickSiteProject` |
+| `loadSiteMdbs` | 468 | 26 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 | `siteStore.loadSiteMdbs` |
+| `syncSiteMdbPick` | 500 | 20 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `siteStore.syncSiteMdbPick` |
+| `pickSiteMdb` | 521 | 5 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态 | `siteStore.pickSiteMdb` |
+| `siteMdbProblem` | 529 | 6 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `siteStore.siteMdbProblem` |
+| `readSiteServices` | 538 | 23 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态、读环境值 | `siteStore.readSiteServices` |
+| `createAndStartSite` | 562 | 128 | 重写 | 读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络、拼 HTML | `siteStore.createAndStartSite`（`compat/walkBridge.ts` 挂到 `window` 上给走查场景用） |
 | `siteCreateSummary` | 695 | 12 | 照搬 |  | `domain/siteGate.js` |
-| `createNewSite` | 710 | 42 | 重写 | 读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络、拼 HTML |  |
+| `createNewSite` | 710 | 42 | 重写 | 读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络、拼 HTML | `siteStore` 模块私有 |
 | `siteJobActive` | 759 | 3 | 照搬 |  | `domain/siteGate.js` |
-| `renderSiteJob` | 765 | 10 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
-| `followSiteJob` | 778 | 39 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
-| `resumeSiteJob` | 820 | 7 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
-| `cancelSiteCreate` | 829 | 16 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 |  |
-| `finishSiteJob` | 848 | 34 | 重写 | 读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络、拼 HTML |  |
+| `renderSiteJob` | 765 | 10 | 重写 | 经由调用：碰 DOM、存储或网络 | `siteStore` 模块私有（写 `view` 里进度那几栏） |
+| `followSiteJob` | 778 | 39 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML | `siteStore` 模块私有（等任务走 `jobsStore.waitJobDone`） |
+| `resumeSiteJob` | 820 | 7 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML | `siteStore` 模块私有 |
+| `cancelSiteCreate` | 829 | 16 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 | `siteStore.cancelSiteCreate` |
+| `finishSiteJob` | 848 | 34 | 重写 | 读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络、拼 HTML | `siteStore` 模块私有 |
 | `siteFwRuleName` | 884 | 4 | 照搬 |  | `domain/siteGate.js` |
 | `siteFwCommand` | 890 | 4 | 照搬 |  | `domain/siteGate.js` |
-| `renderSiteDone` | 897 | 10 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
-| `copySiteFwCommand` | 908 | 10 | 重写 | 经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `renderSiteDone` | 897 | 10 | 重写 | 经由调用：碰 DOM、存储或网络 | `siteStore` 模块私有（写 `view.doneTitle` / `view.donePorts`；焦点和选中由 `CreateSiteModal.vue` 照序号做） |
+| `copySiteFwCommand` | 908 | 10 | 重写 | 经由调用：碰 DOM、存储或网络、读环境值、拼 HTML | `siteStore.copySiteFwCommand`（经 `services/clipboard.ts` 的 `copyText`） |
 
 ## g1-sha256.js（16 个）
 

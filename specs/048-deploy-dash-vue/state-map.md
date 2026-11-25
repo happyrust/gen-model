@@ -145,14 +145,14 @@
 
 | 名字 | 行 | 声明 | 初值 | 引用 | 去向 | 说明 |
 |---|---:|---|---|---:|---|---|
-| `siteGateSeq` | 28 | let | `0` | 3 | | |
-| `sitePassedBase` | 33 | let | `null` | 4 | | |
-| `siteMode` | 37 | let | `''` | 2 | | |
-| `siteProjSeq` | 378 | let | `0` | 2 | | |
-| `siteMdbSeq` | 378 | let | `0` | 2 | | |
-| `siteProjects` | 378 | let | `[]` | 3 | | |
-| `siteMdbs` | 378 | let | `[]` | 4 | | |
-| `siteRun` | 755 | let | `null` | 5 | | |
+| `siteGateSeq` | 28 | let | `0` | 3 | 模块私有的序号（`siteStore`） | 见下面的「纪元与序号计数器」 |
+| `sitePassedBase` | 33 | let | `null` | 4 | 模块私有（`siteStore`） | 闸门放行时记下是哪台服务器；提交时对不上就重新判一次 |
+| `siteMode` | 37 | let | `''` | 2 | `siteStore.siteMode`（ref） | 走查场景要读，`compat/walkBridge.ts` 以 `window.siteMode` 只读暴露 |
+| `siteProjSeq` | 378 | let | `0` | 2 | 模块私有的序号（`siteStore`） | 见下面的「纪元与序号计数器」 |
+| `siteMdbSeq` | 378 | let | `0` | 2 | 模块私有的序号（`siteStore`） | 见下面的「纪元与序号计数器」 |
+| `siteProjects` | 378 | let | `[]` | 3 | 模块私有（`siteStore`） | 下拉框画的是 `view.namePick` |
+| `siteMdbs` | 378 | let | `[]` | 4 | 模块私有（`siteStore`） | 下拉框画的是 `view.mdbPick`；旧用例直接给这个变量赋值，新用例经 `probe.setMdbs` |
+| `siteRun` | 755 | let | `null` | 5 | 模块私有（`siteStore`） | 正在跟的那次新建；用例经 `probe.running` 看有没有 |
 
 ## g-upgrade-open.js（1 个）
 
@@ -225,9 +225,9 @@
 | `statusEpoch` | c2-status.js | 2 | 模块私有的纪元（`statusStore`）：重起状态轮询时加一，旧的那一轮循环自己退出；换目标后迟到的答复另由 `fleetStore.epoch` 挡 |
 | `logEpoch` | c3-actions.js | 4 | 模块私有的纪元（`logStore`）：换来源、换目标、代理重启时加一，路上的答复作废 |
 | `roomsPaintSeq` | d2-rooms.js | 1 | 模块私有的序号（`useChunkedList`）：补画的那一轮看到序号变了自己停下；房间清单的读取另有 `st.reads` 只认最后发的一次，换目标后迟到的答复由 `fleetStore.epoch` 挡 |
-| `siteGateSeq` | f3-site.js | 3 | |
-| `siteProjSeq` | f3-site.js | 2 | |
-| `siteMdbSeq` | f3-site.js | 2 | |
+| `siteGateSeq` | f3-site.js | 3 | 模块私有的序号（`siteStore`）：打开向导、连目标服务器、提交时加一，读闸门的答复只认最后一次。这些请求指定了服务器，换目标后迟到的答复由代码自己比对 `fleetStore.epoch` 丢弃（和旧代码比对 `switchEpoch` 一样） |
+| `siteProjSeq` | f3-site.js | 2 | 模块私有的序号（`siteStore`）：读工程下拉只认最后发的一次，清下拉时加一；另自己比对 `fleetStore.epoch` |
+| `siteMdbSeq` | f3-site.js | 2 | 模块私有的序号（`siteStore`）：MDB 下拉只认清空以后发的那一次；另自己比对 `fleetStore.epoch` |
 | `collabEpoch` | j-collab.js | 17 | |
 | `collabEntryEpoch` | j-collab.js | 1 | |
 | `collabRefreshSeq` | j-collab.js | 2 | |

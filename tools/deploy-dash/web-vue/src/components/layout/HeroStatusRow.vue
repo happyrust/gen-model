@@ -7,6 +7,7 @@ import { safeUrl } from '../../domain/core.js';
 import { backendNoDb, backendUnresponsive, enabledSvcs, hasProc, plantUiLinks } from '../../domain/status.js';
 import { useFleetStore } from '../../stores/fleetStore';
 import { useJobsStore } from '../../stores/jobsStore';
+import { useSiteStore } from '../../stores/siteStore';
 import { useStatusStore, type ProblemAct } from '../../stores/statusStore';
 import { useUiStore } from '../../stores/uiStore';
 import AppIcon from '../icons/AppIcon.vue';
@@ -66,8 +67,7 @@ const fix = computed(() => {
 function runFix(): void {
   const f = fix.value;
   if (!f) return;
-  // 创建站点的向导在 M4 做
-  if (f.setup) ui.notYet('M4', '开始配置');
+  if (f.setup) void useSiteStore().openSiteModal();
   else status.runAct(f.act);
 }
 

@@ -7,12 +7,14 @@ import { hostOf } from '../../domain/core.js';
 import { curSiteName, siteKey, siteTitle } from '../../domain/servers.js';
 import { siteNameOf } from '../../domain/status.js';
 import { useFleetStore } from '../../stores/fleetStore';
+import { useSiteStore } from '../../stores/siteStore';
 import { useStatusStore } from '../../stores/statusStore';
 import { useUiStore } from '../../stores/uiStore';
 
 const ui = useUiStore();
 const fleet = useFleetStore();
 const status = useStatusStore();
+const site = useSiteStore();
 
 // ── 站点名和工程 ──
 const siteName = computed<string>(() => {
@@ -98,7 +100,7 @@ function onSiteChange(e: Event): void {
           <option v-for="o in siteOptions" :key="o.value" :value="o.value" :disabled="o.gone">{{ o.label }}</option>
         </select>
       </div>
-      <button aria-label="创建站点" data-tip="创建站点：给还没配置过的服务器做首次配置，或者在已经有站点的服务器上再建一个" @click="ui.notYet('M4', '创建站点')"><svg class="ico" aria-hidden="true"><use href="#i-plus" /></svg><span class="top-add-label">创建站点</span></button>
+      <button aria-label="创建站点" data-tip="创建站点：给还没配置过的服务器做首次配置，或者在已经有站点的服务器上再建一个" @click="site.openSiteModal()"><svg class="ico" aria-hidden="true"><use href="#i-plus" /></svg><span class="top-add-label">创建站点</span></button>
       <button id="btn-theme" class="icon-btn" aria-label="切换深浅色" :data-tip="ui.dark ? '切到浅色' : '切到深色'" @click="ui.toggleTheme()"><svg class="ico" aria-hidden="true"><use id="theme-ico" :href="ui.dark ? '#i-sun' : '#i-moon'" /></svg></button>
       <button class="icon-btn" aria-label="账号登录" data-tip="账号登录" @click="ui.openTokenModal()"><svg class="ico" aria-hidden="true"><use href="#i-key" /></svg></button>
     </div>
