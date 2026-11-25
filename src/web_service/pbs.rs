@@ -32,7 +32,8 @@ const ROOT_ID: &str = "0";
 
 const ANCESTOR_DEPTH_LIMIT: usize = 64;
 
-/// 服务端算好的节点类别（前端不猜）：FRMW 且有 refno = 房间；有 refno = 构件；其余是骨架与专业节点。
+/// 服务端算好的节点类别（前端不猜）：房间 = 房间段建的节点（FRMW、有 refno、id 是房间码的哈希）；
+/// 构件节点的 id 就是 refno，支吊架下的框架 FRMW 也是构件；没有 refno 的是骨架与专业节点。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum PbsNodeKind {
@@ -74,7 +75,7 @@ impl NodeRow {
     fn into_node(self) -> PbsNode {
         let refno = self.refno.as_deref().and_then(normalize_refno);
         let kind = match (&refno, self.noun.as_deref()) {
-            (Some(_), Some("FRMW")) => PbsNodeKind::Room,
+            (Some(refno), Some("FRMW")) if *refno != self.id => PbsNodeKind::Room,
             (Some(_), _) => PbsNodeKind::Element,
             (None, _) => PbsNodeKind::Fixed,
         };
@@ -321,21 +322,25 @@ mod tests {
     }
 
     /// 按 vendor 的写法种一棵小树：字符串 id、`pbs_owner:[父, 序号]` 的边、落库的 children_cnt 不可信。
-    /// 虚根 0 → 一号机组(10) → { 厂房(12, 序号 1), 房间 R710(24381_7, 序号 0) → 构件 24383_68481 }；
-    /// 另有一个孤儿构件 24383_99（节点在，父边没写进去）。
+    /// 虚根 0 → 一号机组(10) → { 厂房(12, 序号 1), 房间 R710(9001，id 是房间码的哈希、refno 24381_7, 序号 0)
+    /// → { 构件 24383_68481, 支吊架 24383_300 → 框架 FRMW 24383_301 } }；另有一个孤儿构件 24383_99（节点在，父边没写进去）。
     async fn seeded(name: &str) -> Surreal<Any> {
         let db = mem_db(name).await;
         db.query(
             "CREATE pbs:⟨0⟩ SET name = '/*', children_cnt = 1; \
              CREATE pbs:⟨10⟩ SET name = '一号机组', children_cnt = 0; \
              CREATE pbs:⟨12⟩ SET name = '厂房', children_cnt = 0; \
-             CREATE pbs:⟨24381_7⟩ SET name = 'R710', noun = 'FRMW', refno = '24381_7', children_cnt = 0; \
+             CREATE pbs:⟨9001⟩ SET name = 'R710', noun = 'FRMW', refno = '24381_7', children_cnt = 0; \
              CREATE pbs:⟨24383_68481⟩ SET name = '/1RX-PIPE-001', noun = 'BRAN', refno = '24383_68481', children_cnt = 0; \
+             CREATE pbs:⟨24383_300⟩ SET name = '/1RB04-MSUP-E0026', noun = 'STRU', refno = '24383_300'; \
+             CREATE pbs:⟨24383_301⟩ SET name = '/1RB04-MSUP-E0026-FRMW1', noun = 'FRMW', refno = '24383_301'; \
              CREATE pbs:⟨24383_99⟩ SET name = '孤儿', noun = 'EQUI', refno = '24383_99'; \
              RELATE pbs:⟨10⟩->pbs_owner:[pbs:⟨0⟩, 0]->pbs:⟨0⟩; \
              RELATE pbs:⟨12⟩->pbs_owner:[pbs:⟨10⟩, 1]->pbs:⟨10⟩; \
-             RELATE pbs:⟨24381_7⟩->pbs_owner:[pbs:⟨10⟩, 0]->pbs:⟨10⟩; \
-             RELATE pbs:⟨24383_68481⟩->pbs_owner:[pbs:⟨24381_7⟩, 0]->pbs:⟨24381_7⟩;",
+             RELATE pbs:⟨9001⟩->pbs_owner:[pbs:⟨10⟩, 0]->pbs:⟨10⟩; \
+             RELATE pbs:⟨24383_68481⟩->pbs_owner:[pbs:⟨9001⟩, 0]->pbs:⟨9001⟩; \
+             RELATE pbs:⟨24383_300⟩->pbs_owner:[pbs:⟨9001⟩, 1]->pbs:⟨9001⟩; \
+             RELATE pbs:⟨24383_301⟩->pbs_owner:[pbs:⟨24383_300⟩, 0]->pbs:⟨24383_300⟩;",
         )
         .await
         .unwrap()
@@ -355,16 +360,22 @@ mod tests {
 
         let level = children_on(&db, "10").await.unwrap();
         let ids: Vec<&str> = level.iter().map(|node| node.id.as_str()).collect();
-        assert_eq!(ids, ["pbs:24381_7", "pbs:12"], "按边 id 里的序号排");
+        assert_eq!(ids, ["pbs:9001", "pbs:12"], "按边 id 里的序号排");
         assert_eq!(level[0].kind, PbsNodeKind::Room);
         assert_eq!(level[0].refno.as_deref(), Some("24381_7"));
-        assert_eq!(level[0].children_cnt, 1);
+        assert_eq!(level[0].children_cnt, 2);
         assert_eq!(level[1].kind, PbsNodeKind::Fixed);
 
-        let leaves = children_on(&db, "24381_7").await.unwrap();
-        assert_eq!(leaves.len(), 1);
-        assert_eq!(leaves[0].kind, PbsNodeKind::Element);
-        assert_eq!(leaves[0].noun.as_deref(), Some("BRAN"));
+        let in_room = children_on(&db, "9001").await.unwrap();
+        let kinds: Vec<(Option<&str>, PbsNodeKind)> =
+            in_room.iter().map(|node| (node.noun.as_deref(), node.kind)).collect();
+        assert_eq!(kinds, [(Some("BRAN"), PbsNodeKind::Element), (Some("STRU"), PbsNodeKind::Element)]);
+        let frame = children_on(&db, "24383_300").await.unwrap();
+        assert_eq!(
+            (frame[0].noun.as_deref(), frame[0].kind),
+            (Some("FRMW"), PbsNodeKind::Element),
+            "支吊架下的框架是构件：id 就是 refno，不是房间段建的房间节点"
+        );
         assert_eq!(children_on(&db, "24383_68481").await.unwrap(), Vec::new());
         assert_eq!(children_on(&db, "没有这个").await.unwrap(), Vec::new());
     }
@@ -374,7 +385,7 @@ mod tests {
         let db = seeded("ancestors").await;
         let found = ancestors_on(&db, "24383_68481").await.unwrap().expect("在树里");
         let ids: Vec<&str> = found.path.iter().map(|node| node.id.as_str()).collect();
-        assert_eq!(ids, ["pbs:10", "pbs:24381_7", "pbs:24383_68481"], "根在前，虚根不在里面");
+        assert_eq!(ids, ["pbs:10", "pbs:9001", "pbs:24383_68481"], "根在前，虚根不在里面");
         assert!(found.complete);
 
         assert_eq!(ancestors_on(&db, "1_1").await.unwrap(), None, "不在树里");
