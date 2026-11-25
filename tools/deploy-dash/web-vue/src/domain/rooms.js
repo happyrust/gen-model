@@ -356,3 +356,20 @@ export function roomsAutoDue(s, live) {
 }
 
 // </auto-generated>
+
+// ── 改签名的函数（方案 §3.4）：逻辑和旧分片一样，原来读写的顶层状态改成入参。
+// 这一段不参加逐字节比对，由 Vitest 用例按旧单测的期望值重测 ──
+
+// 旧签名 roomsTake(last, list)，原来改顶层的 roomsSt。记下一次读取的结果：读成了就换成新清单
+// （按库筛选中的项只留新清单里还有的）；没读成时旧清单留不留看 roomsKeepOld。s 是这一页的状态，字段和旧的 roomsSt 一样
+export function roomsTake(s, last, list) {
+  s.last = last;
+  if (list) {
+    s.list = list;
+    const have = new Set(roomsLibOptions(list.rows).map(o => o.key));
+    for (const k of [...s.libs]) if (!have.has(k)) s.libs.delete(k);
+  } else if (!roomsKeepOld(last.state)) {
+    s.list = null;
+    s.libs.clear();
+  }
+}

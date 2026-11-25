@@ -352,24 +352,24 @@
 | `roomsListNotes` | 197 | 14 | 照搬 |  | `domain/rooms.js` |
 | `roomsEmptyWhy` | 212 | 7 | 照搬 |  | `domain/rooms.js` |
 | `roomsView` | 221 | 47 | 照搬 |  | `domain/rooms.js` |
-| `roomsTake` | 288 | 11 | 改签名 | 读写顶层状态 |  |
+| `roomsTake` | 288 | 11 | 改签名 | 读写顶层状态 | `domain/rooms.js` 的 `roomsTake(s, last, list)`（这一页的状态改成入参） |
 | `roomsAutoDue` | 310 | 42 | 照搬 |  | `domain/rooms.js` |
-| `roomsAutoRead` | 353 | 9 | 重写 | 读写顶层状态；经由调用：拼 HTML、读环境值、碰 DOM、存储或网络 |  |
-| `loadRooms` | 364 | 41 | 重写 | 读写顶层状态；经由调用：拼 HTML、读环境值、碰 DOM、存储或网络 |  |
-| `enterRooms` | 406 | 3 | 重写 | 读写顶层状态；经由调用：拼 HTML、读环境值、碰 DOM、存储或网络 |  |
-| `resetRooms` | 411 | 15 | 重写 | 读写顶层状态；经由调用：拼 HTML、读环境值、碰 DOM、存储或网络 |  |
-| `syncRoomsView` | 427 | 14 | 重写 | 读写顶层状态；经由调用：拼 HTML、读环境值、碰 DOM、存储或网络 |  |
-| `roomsRowHtml` | 443 | 12 | 重写 | 拼 HTML |  |
-| `roomsNoteHtml` | 455 | 5 | 重写 | 拼 HTML |  |
-| `roomsAfterPaint` | 472 | 3 | 重写 | 碰 DOM、存储或网络 |  |
-| `roomsRowsInView` | 476 | 5 | 重写 | 碰 DOM、存储或网络 |  |
-| `roomsPaintBody` | 481 | 21 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `renderRooms` | 502 | 30 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `sortRooms` | 533 | 9 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络 |  |
-| `setRoomsOnlyEmpty` | 542 | 4 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络 |  |
-| `openRoomsLibs` | 547 | 8 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `toggleRoomsLib` | 555 | 7 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络 |  |
-| `clearRoomsLibs` | 562 | 4 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络 |  |
+| `roomsAutoRead` | 353 | 9 | 重写 | 读写顶层状态；经由调用：拼 HTML、读环境值、碰 DOM、存储或网络 | `roomsStore` 模块私有的 `autoRead` |
+| `loadRooms` | 364 | 41 | 重写 | 读写顶层状态；经由调用：拼 HTML、读环境值、碰 DOM、存储或网络 | `roomsStore.loadRooms` |
+| `enterRooms` | 406 | 3 | 重写 | 读写顶层状态；经由调用：拼 HTML、读环境值、碰 DOM、存储或网络 | `roomsStore.enterRooms`（`boot.ts` 里进房间页时调） |
+| `resetRooms` | 411 | 15 | 重写 | 读写顶层状态；经由调用：拼 HTML、读环境值、碰 DOM、存储或网络 | `roomsStore.resetForTarget`（切换目标的钩子） |
+| `syncRoomsView` | 427 | 14 | 重写 | 读写顶层状态；经由调用：拼 HTML、读环境值、碰 DOM、存储或网络 | `roomsStore.syncRoomsView`（`statusStore` 每次拿到状态时调） |
+| `roomsRowHtml` | 443 | 12 | 重写 | 拼 HTML | `RoomsView.vue` 的表身 |
+| `roomsNoteHtml` | 455 | 5 | 重写 | 拼 HTML | `RoomsView.vue` 的说明区（「重试」点了调 `roomsStore.loadRooms(true)`） |
+| `roomsAfterPaint` | 472 | 3 | 重写 | 碰 DOM、存储或网络 | `composables/useChunkedList.ts` 的 `afterPaint`（同样是 requestAnimationFrame 里再 setTimeout 0） |
+| `roomsRowsInView` | 476 | 5 | 重写 | 碰 DOM、存储或网络 | `RoomsView.vue` 交给 `useChunkedList` 的 `inView` |
+| `roomsPaintBody` | 481 | 21 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `composables/useChunkedList.ts`（头一批 300 行、每批 400 行，行和画着的一样就不动） |
+| `renderRooms` | 502 | 30 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 | `roomsStore` 的 `touch()` 和 `view`（`roomsView` 的结果），由 `RoomsView.vue` 画 |
+| `sortRooms` | 533 | 9 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络 | `roomsStore.sortBy` |
+| `setRoomsOnlyEmpty` | 542 | 4 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络 | `roomsStore.setOnlyEmpty` |
+| `openRoomsLibs` | 547 | 8 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 | `components/pops/RoomsLibsPop.vue`（`RoomsView.vue` 的「所在库」按钮打开） |
+| `toggleRoomsLib` | 555 | 7 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络 | `roomsStore.toggleLib` |
+| `clearRoomsLibs` | 562 | 4 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络 | `roomsStore.clearLibs` |
 
 ## e-jobs.js（6 个）
 
@@ -443,21 +443,21 @@
 | `roomNameRuleError` | 227 | 9 | 照搬 |  | `domain/config.js` |
 | `roomsUpdate` | 240 | 54 | 照搬 |  | `domain/config.js` |
 | `roomsConfigNote` | 295 | 9 | 照搬 |  | `domain/config.js` |
-| `applyRoomRulePreset` | 325 | 23 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态 |  |
-| `toggleRoomsRulePanel` | 349 | 7 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
-| `loadRoomsRuleConfig` | 358 | 14 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络 |  |
-| `renderRoomsPanel` | 373 | 23 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `renderRoomsConfig` | 396 | 7 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `syncRoomsConfig` | 403 | 21 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `readRoomsForm` | 424 | 29 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `previewRoomRules` | 455 | 41 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
-| `plantUiRoomUrl` | 497 | 13 | 改签名 | 读写顶层状态；经由调用：读环境值 |  |
-| `openPlantUiRoom` | 511 | 8 | 重写 | 碰 DOM、存储或网络；经由调用：读写顶层状态、读环境值、拼 HTML |  |
-| `openPlantUiRoomRow` | 520 | 6 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态、读环境值、拼 HTML |  |
-| `renderRoomPreview` | 527 | 31 | 重写 | 拼 HTML；经由调用：碰 DOM、存储或网络 |  |
-| `pushRoomRules` | 560 | 32 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 |  |
-| `saveRoomRulesOnly` | 593 | 4 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 |  |
-| `saveAndReinitRooms` | 598 | 15 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `applyRoomRulePreset` | 325 | 23 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态 | `roomsStore.applyPreset` |
+| `toggleRoomsRulePanel` | 349 | 7 | 重写 | 经由调用：碰 DOM、存储或网络 | `roomsStore.toggleRulePanel` |
+| `loadRoomsRuleConfig` | 358 | 14 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络 | `roomsStore.loadRuleConfig` |
+| `renderRoomsPanel` | 373 | 23 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `views/rooms/RoomRulePanel.vue`（看到 `roomsStore.panels[prefix].fill` 换了就把值写进输入框） |
+| `renderRoomsConfig` | 396 | 7 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `roomsStore.takeConfigRooms` |
+| `syncRoomsConfig` | 403 | 21 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `roomsStore.setOn`（下面那句在同步时算，置灰由面板按开关算） |
+| `readRoomsForm` | 424 | 29 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `roomsStore.readRoomsForm`（五栏和开关从面板登记的读表单里取，契约 C10） |
+| `previewRoomRules` | 455 | 41 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML | `roomsStore.previewRules` |
+| `plantUiRoomUrl` | 497 | 13 | 改签名 | 读写顶层状态；经由调用：读环境值 | `domain/config.js` 的 `plantUiRoomUrl(refno, st, origin)` |
+| `openPlantUiRoom` | 511 | 8 | 重写 | 碰 DOM、存储或网络；经由调用：读写顶层状态、读环境值、拼 HTML | `roomsStore.openPlantUiRoom` |
+| `openPlantUiRoomRow` | 520 | 6 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态、读环境值、拼 HTML | 删除：行里的房间号按钮直接带着这一行的编号调 `roomsStore.openPlantUiRoom` |
+| `renderRoomPreview` | 527 | 31 | 重写 | 拼 HTML；经由调用：碰 DOM、存储或网络 | `roomsStore` 模块私有的 `showPreview`，由 `RoomRulePanel.vue` 画 |
+| `pushRoomRules` | 560 | 32 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 | `roomsStore` 模块私有的 `pushRules` |
+| `saveRoomRulesOnly` | 593 | 4 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 | `roomsStore.saveRulesOnly` |
+| `saveAndReinitRooms` | 598 | 15 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML | `roomsStore.saveAndReinit` |
 | `renderConfigNameLock` | 616 | 4 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
 | `loadConfig` | 622 | 49 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
 | `readConfigForm` | 672 | 10 | 重写 | 经由调用：碰 DOM、存储或网络 |  |

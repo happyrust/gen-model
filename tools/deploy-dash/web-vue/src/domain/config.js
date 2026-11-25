@@ -232,3 +232,23 @@ export function saveClashNote(e, portsSaved, stopped) {
 }
 
 // </auto-generated>
+
+// ── 改签名的函数（方案 §3.4）：逻辑和旧分片一样，原来读的顶层状态或环境值改成入参。
+// 这一段不参加逐字节比对，由 Vitest 用例按旧单测的期望值重测 ──
+import { safeUrl } from './core.js';
+import { plantUiLinks } from './status.js';
+
+// 旧签名 plantUiRoomUrl(refno)，原来读 lastStatus 和本页所在的源。plant-ui 房间树的地址，带上房间的编号；plant-ui 不可用时是空串
+export function plantUiRoomUrl(refno, st, origin) {
+  const link = plantUiLinks(st, origin);
+  const base = safeUrl(link.plantUi || link.backend || '', origin);
+  if (!base) return '';
+  try {
+    const u = new URL(base);
+    u.searchParams.set('tab', 'room_tree');
+    if (refno) u.searchParams.set('room', String(refno));
+    return u.toString();
+  } catch (_) {
+    return '';
+  }
+}

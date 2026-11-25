@@ -77,7 +77,9 @@
       2026-11-25：另加了房间页的筛选和规则预览、设置页的分组导航和跨站点端口冲突，43 条断言；旧页面两遍都是 43/43，
       基线说明在 `acceptance/baseline-2026-11-24.md` 的追加一节
 - [x] T302 [P] `src/stores/dbnumsStore.ts`、`src/views/dbnums/DbnumsView.vue`
-- [ ] T303 [P] `src/stores/roomsStore.ts`、`src/composables/useChunkedList.ts`、`src/views/rooms/{RoomsView,RoomRulePanel}.vue`（`RoomRulePanel` 用 `idPrefix` 保留 `rm-*` 和 `cfg-*` 两套 id）
+- [x] T303 [P] `src/stores/roomsStore.ts`、`src/composables/useChunkedList.ts`、`src/views/rooms/{RoomsView,RoomRulePanel}.vue`（`RoomRulePanel` 用 `idPrefix` 保留 `rm-*` 和 `cfg-*` 两套 id）
+      2026-11-25：属性叫 `prefix`；「所在库」弹层是 `components/pops/RoomsLibsPop.vue`。房间页这一半的 SC-7 已经量过（首屏 0.72 倍、输入筛选 0.87 倍），
+      记录和为达标做的三处改动见 `acceptance/sc7-rooms-2026-11-25.md`，量法是 `tests/rooms-perf.ps1`
 - [ ] T304 `src/stores/configStore.ts`、`src/views/config/ConfigView.vue`：5 个分组的导航、两边配置差异表、只保存、保存并重新部署、跨站点端口冲突
 - [ ] T305 单测移植：旧单测分段 10、18、25，分段 8 里设置分组的部分
 - [ ] T306 出口：`walk.json` 里房间和设置相关的步骤通过；5000 间房达到 SC-7（首屏和输入筛选不超过旧页面的 1.2 倍）
