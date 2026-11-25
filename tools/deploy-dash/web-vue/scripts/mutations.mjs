@@ -810,5 +810,33 @@ export default [
     replace: 'reducedMotion: hidden',
     tests: ['tests/components/collabStatus.test.ts'],
     expect: '系统要求减少动态效果时'
+  },
+  // M6 收口（T602）：8 个弹窗逐个查焦点和 Esc、源码里不再调 notYet
+  {
+    id: 'm6-01',
+    what: '分享框按 Esc 不再收起',
+    file: 'src/stores/fleetStore.ts',
+    find: "ui.hideModal('site-share-modal');",
+    replace: 'void 0;',
+    tests: ['tests/components/modalFocus.test.ts'],
+    expect: 'site-share-modal（分享站点）'
+  },
+  {
+    id: 'm6-02',
+    what: '弹窗里第一个元素上按 Shift+Tab 不再绕到最后一个',
+    file: 'src/stores/uiStore.ts',
+    find: 'else if (e.shiftKey && a === first) { e.preventDefault(); last.focus(); }',
+    replace: 'else if (e.shiftKey && a === first) { void 0; }',
+    tests: ['tests/components/modalFocus.test.ts'],
+    expect: 'collab-op-modal（协同组操作）'
+  },
+  {
+    id: 'm6-03',
+    what: '源码里又有入口接到 notYet',
+    file: 'src/stores/fleetStore.ts',
+    find: "ui.hideModal('site-share-modal');",
+    replace: "ui.hideModal('site-share-modal'); if (shareSelected.size < 0) ui.notYet('M6', '分享');",
+    tests: ['tests/components/overlays.test.ts'],
+    expect: '切换以前占位入口都接上了'
   }
 ];

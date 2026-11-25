@@ -1,5 +1,7 @@
 // 消息条、确认框、弹窗的焦点与按键、登录框、提示框、弹出层。旧单测没有覆盖这一块（它们直接操作页面），这一组是新加的，
 // 对应验收标准 SC-9（弹窗的焦点圈定、焦点归还、Esc 关闭有组件测试）和契约 C4、C9、C10。
+import fs from 'node:fs';
+import path from 'node:path';
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { defineComponent, h, nextTick } from 'vue';
@@ -417,5 +419,18 @@ describe('整页的按键和切页', () => {
     const { ui } = open();
     ui.notYet('M4', '创建站点');
     expect(ui.toasts.map((t) => t.kind + '|' + t.text).join()).toBe('info|「创建站点」在新页面里还没做（M4）');
+  });
+  it('切换以前占位入口都接上了：src/ 里除了定义，没有地方再调 notYet', () => {
+    // M1 时通向弹窗的入口先接到 notYet，M4 起都接上了真的弹窗（tasks.md T405）；M6 收口时查一遍（T602）
+    const src = path.join(__dirname, '..', '..', 'src');
+    const files = (dir: string): string[] => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? files(path.join(dir, e.name)) : [path.join(dir, e.name)]));
+    const all = files(src).filter((f) => /\.(ts|vue|js)$/.test(f));
+    const calls: string[] = [];
+    for (const f of all) {
+      fs.readFileSync(f, 'utf8').split('\n').forEach((line, i) => {
+        if (/\bnotYet\s*\(/.test(line) && !/function notYet\(/.test(line)) calls.push(path.basename(f) + ':' + (i + 1));
+      });
+    }
+    expect(all.length > 10 ? calls.join(' ') : '源码没读全').toBe('');
   });
 });

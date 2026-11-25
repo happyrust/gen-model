@@ -105,12 +105,16 @@
 
 | id | 结论 |
 |---|---|
-| `up-upgrade-key` | |
-| `upgrade-key-input` | |
+| `up-upgrade-key` | 只是备选选择器。旧页面的分片和 `dashboard.html` 里都没有（M6 收口时查过）。`walk.json`、`walk2.json` 填升级密钥那一步的选择器是一串备选，两个页面都靠 `#up-key-input`（它的 placeholder 也带「升级密钥」）命中。新页面不加 |
+| `upgrade-key-input` | 同 `up-upgrade-key` |
 
 ## data-* 属性（6 个）
 
 `data-act`、`data-pop-act`、`data-site`、`data-svc`、`data-upgrade-key`、`data-view`
+
+`data-upgrade-key` 和上面两个 id 是一回事：只出现在填升级密钥那一步的备选选择器（`input[data-upgrade-key]`）里，旧页面没有这个属性，新页面也不加。
+`inventory.mjs` 盘点 id 时把旧标记里没有的单独列在上面这张表里，盘点 data-* 时没分，所以它进了机器名单。
+名单里给这一条写了 `absentInLegacy`（原因同上），`verify-dom-contract.mjs --final` 不算它。
 
 ## 类名（16 个）
 
