@@ -838,5 +838,24 @@ export default [
     replace: "ui.hideModal('site-share-modal'); if (shareSelected.size < 0) ui.notYet('M6', '分享');",
     tests: ['tests/components/overlays.test.ts'],
     expect: '切换以前占位入口都接上了'
+  },
+  // SC-7：日志追加和拓扑轮询期间输入框不丢焦点
+  {
+    id: 'm6-04',
+    what: '日志搜索框随行数变化重建（来新行就丢焦点、丢字）',
+    file: 'src/views/overview/LogCard.vue',
+    find: '<input id="log-search" ref="searchEl"',
+    replace: '<input id="log-search" :key="log.countText" ref="searchEl"',
+    tests: ['tests/components/logCard.test.ts'],
+    expect: '日志接连追加时输入框不丢焦点'
+  },
+  {
+    id: 'm6-05',
+    what: '拓扑每 2 秒的实况刷新顺手把焦点弄丢',
+    file: 'src/stores/collabStore.ts',
+    find: 'if (ms === 2000 && !s.busy) refreshLiveOnly();',
+    replace: 'if (ms === 2000 && !s.busy) { refreshLiveOnly(); (document.activeElement as HTMLElement | null)?.blur(); }',
+    tests: ['tests/components/collabStatus.test.ts'],
+    expect: '拓扑实况轮询期间输入框不丢焦点'
   }
 ];

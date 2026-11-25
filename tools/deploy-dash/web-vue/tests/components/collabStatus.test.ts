@@ -5,9 +5,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
-import { nextTick, type Component } from 'vue';
+import { defineComponent, h, nextTick, type Component } from 'vue';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { collabMemberKey } from '../../src/domain/collabPlan.js';
+import CollabOpModal from '../../src/modals/CollabOpModal.vue';
 import { useCollabStore } from '../../src/stores/collabStore';
 import { useUiStore } from '../../src/stores/uiStore';
 import CollabDoctor from '../../src/views/collab/CollabDoctor.vue';
@@ -92,9 +93,9 @@ function show(comp: Component) {
   mounted.push(w);
   return { w, c, ui };
 }
-// 打开组状态：先读列表，再点「查看」
-async function toStatus() {
-  const ctx = show(CollabView);
+// 打开组状态：先读列表，再点「查看」。withOpModal 时把操作弹窗一起挂上（和 App.vue 一样是协同页的兄弟）
+async function toStatus(withOpModal = false) {
+  const ctx = show(withOpModal ? defineComponent({ setup: () => () => [h(CollabView), h(CollabOpModal)] }) : CollabView);
   ctx.ui.curView = 'collab';
   await ctx.c.refreshFleet();
   await nextTick();
@@ -206,6 +207,25 @@ describe('组状态的拓扑实况', () => {
     await flush();
     expect(seen.some((x) => x.path.includes('/collab/'))).toBe(true);
     expect(host.querySelector('[data-node-key="site-a"]') === node && host.querySelector('g[data-edge-key="mqtt:site-a"]') === edge).toBe(true);
+  });
+  it('拓扑实况轮询期间输入框不丢焦点：开着「解散组…」在框里打字，接连几次 2 秒的实况刷新以后，焦点和框里的字都还在（SC-7）', async () => {
+    const { w, c, ui } = await toStatus(true);
+    await btn(w, '拓扑')!.trigger('click');
+    await flush();
+    await w.find('[data-collab-act="dissolve"]').trigger('click');
+    await flush();
+    const input = document.getElementById('collab-dissolve-input') as HTMLInputElement;
+    input.focus();
+    input.value = 'sc';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await nextTick();
+    seen = [];
+    for (let i = 0; i < 3; i++) {
+      c.liveTick();
+      await flush();
+    }
+    expect([seen.some((x) => x.path.includes('/collab/')), document.activeElement === input, input.value, c.s.opKind, ui.isModalOpen('collab-op-modal')].join(' | '))
+      .toBe('true | true | sc | dissolve | true');
   });
   it('系统要求减少动态效果时，正在下载的连线不流动、飞点不显示；不要求时照常动', async () => {
     let reduce = true;
