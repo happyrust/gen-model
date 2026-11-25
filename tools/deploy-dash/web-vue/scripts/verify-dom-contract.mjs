@@ -5,6 +5,8 @@
 //   node scripts/verify-dom-contract.mjs --write   把源码里已经有的条目标记为 done（里程碑出口时跑一次）
 //   node scripts/verify-dom-contract.mjs --final   所有条目都必须在（M6 出口）
 //
+// 条目带 absentInLegacy（写明原因）的，是旧页面本来就没有、只在场景的备选选择器里出现的名字：新页面不用实现，--final 不算它。
+//
 // 另外顺带检查模板里的静态 id 有没有重复，接替旧 build.js 的「标记里 id 重复」。
 import fs from 'node:fs';
 import path from 'node:path';
@@ -41,14 +43,16 @@ const progress = [];
 let changed = false;
 for (const g of GROUPS) {
   let n = 0;
+  const legacyAbsent = [];
   for (const e of contract[g.key]) {
     const here = g.present(e);
     if (here) n++;
+    else if (e.absentInLegacy) legacyAbsent.push(g.name(e));
     if (e.done && !here) fail.push(`${g.label} ${g.name(e)} 已经标记为实现，现在在源码里找不到了`);
-    if (args.has('--final') && !here) fail.push(`${g.label} ${g.name(e)} 还没有实现`);
+    if (args.has('--final') && !here && !e.absentInLegacy) fail.push(`${g.label} ${g.name(e)} 还没有实现`);
     if (args.has('--write') && here && !e.done) { e.done = true; changed = true; }
   }
-  progress.push(`${g.label} ${n}/${contract[g.key].length}`);
+  progress.push(`${g.label} ${n}/${contract[g.key].length}` + (legacyAbsent.length ? `（${legacyAbsent.join('、')} 旧页面也没有，不用实现）` : ''));
 }
 
 // 模板里的静态 id 不能重复

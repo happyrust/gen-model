@@ -4,17 +4,17 @@
     {
       "id": "btn-copy-share-code",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "btn-copy-share-link",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "btn-create-site",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "btn-dbnums-init-all",
@@ -39,7 +39,7 @@
     {
       "id": "btn-import-reprobe",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "btn-log-pause",
@@ -79,17 +79,17 @@
     {
       "id": "btn-server-submit",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "btn-server-test",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "btn-server-to-import",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "btn-sidebar-share",
@@ -104,12 +104,12 @@
     {
       "id": "btn-site-done",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "btn-site-import-confirm",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "btn-theme",
@@ -124,17 +124,17 @@
     {
       "id": "btn-up-apply",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "btn-up-rollback",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "btn-up-stage-only",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "cfg-code",
@@ -294,77 +294,77 @@
     {
       "id": "collab-body",
       "milestone": "M5",
-      "done": false
+      "done": true
     },
     {
       "id": "collab-dissolve-input",
       "milestone": "M5",
-      "done": false
+      "done": true
     },
     {
       "id": "collab-dissolve-steps",
       "milestone": "M5",
-      "done": false
+      "done": true
     },
     {
       "id": "collab-op-cancel",
       "milestone": "M5",
-      "done": false
+      "done": true
     },
     {
       "id": "collab-op-dissolve",
       "milestone": "M5",
-      "done": false
+      "done": true
     },
     {
       "id": "collab-op-modal",
       "milestone": "M5",
-      "done": false
+      "done": true
     },
     {
       "id": "collab-op-ok",
       "milestone": "M5",
-      "done": false
+      "done": true
     },
     {
       "id": "collab-op-remove",
       "milestone": "M5",
-      "done": false
+      "done": true
     },
     {
       "id": "collab-op-rotate",
       "milestone": "M5",
-      "done": false
+      "done": true
     },
     {
       "id": "collab-op-title",
       "milestone": "M5",
-      "done": false
+      "done": true
     },
     {
       "id": "collab-remove-rotate",
       "milestone": "M5",
-      "done": false
+      "done": true
     },
     {
       "id": "collab-remove-steps",
       "milestone": "M5",
-      "done": false
+      "done": true
     },
     {
       "id": "collab-rotate-steps",
       "milestone": "M5",
-      "done": false
+      "done": true
     },
     {
       "id": "collab-summary",
       "milestone": "M5",
-      "done": false
+      "done": true
     },
     {
       "id": "collab-tools",
       "milestone": "M5",
-      "done": false
+      "done": true
     },
     {
       "id": "confirm-body",
@@ -749,7 +749,7 @@
     {
       "id": "preset-local",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "q-body",
@@ -1059,42 +1059,42 @@
     {
       "id": "server-err",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "server-host",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "server-modal",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "server-modal-title",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "server-name",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "server-password",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "server-test-msg",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "server-username",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "services-card",
@@ -1109,192 +1109,192 @@
     {
       "id": "share-client-origin",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "share-lan-chips",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "share-link-out",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "share-listen-warn",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "share-loopback-box",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "share-msg",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "share-sec-note",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "share-self-host",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "share-site-list",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "share-with-token",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-code",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-dir",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-done",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-done-cmd",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-done-ports",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-done-title",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-e3d-root",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-gate",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-gate-config",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-gate-text",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-gate-title",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-import-input",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-import-modal",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-import-msg",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-import-preview",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-import-switch",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-loopback",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-mdb",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-mdb-msg",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-modal",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-modal-title",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-msg",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-name",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-name-msg",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-port-be",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-port-db",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-port-fe",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-port-rs",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-select-wrap",
@@ -1304,22 +1304,22 @@
     {
       "id": "site-share-modal",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-target-host",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "svc-upgrade-modal",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "tab-collab",
       "milestone": "M5",
-      "done": false
+      "done": true
     },
     {
       "id": "target-server-select",
@@ -1369,87 +1369,87 @@
     {
       "id": "up-cur-bytes",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "up-cur-path",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "up-cur-sha",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "up-cur-time",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "up-cur-ver",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "up-diff-banner",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "up-file-single",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "up-key-input",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "up-logs",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "up-modal-title",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "up-new-bytes",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "up-new-path",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "up-progress-pct",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "up-progress-text",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "up-site-note",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "up-svc-tabs",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "view-collab",
       "milestone": "M1",
-      "done": false
+      "done": true
     },
     {
       "id": "view-config",
@@ -1517,55 +1517,55 @@
     },
     {
       "name": "data-collab-act",
-      "done": false
+      "done": true
     },
     {
       "name": "data-collab-assign-check",
-      "done": false
+      "done": true
     },
     {
       "name": "data-collab-db",
-      "done": false
+      "done": true
     },
     {
       "name": "data-collab-define",
-      "done": false
+      "done": true
     },
     {
       "name": "data-collab-field",
-      "done": false
+      "done": true
     },
     {
       "name": "data-collab-list",
-      "done": false
+      "done": true
     },
     {
       "name": "data-collab-member-head",
-      "done": false
+      "done": true
     },
     {
       "name": "data-collab-project",
-      "done": false
+      "done": true
     },
     {
       "name": "data-collab-slot",
-      "done": false
+      "done": true
     },
     {
       "name": "data-collab-status-kpis",
-      "done": false
+      "done": true
     },
     {
       "name": "data-collab-status-top",
-      "done": false
+      "done": true
     },
     {
       "name": "data-collab-topo-detail",
-      "done": false
+      "done": true
     },
     {
       "name": "data-collab-topo-host",
-      "done": false
+      "done": true
     },
     {
       "name": "data-db",
@@ -1577,7 +1577,7 @@
     },
     {
       "name": "data-edge-key",
-      "done": false
+      "done": true
     },
     {
       "name": "data-edit",
@@ -1589,7 +1589,7 @@
     },
     {
       "name": "data-lan-host",
-      "done": false
+      "done": true
     },
     {
       "name": "data-lib",
@@ -1601,11 +1601,11 @@
     },
     {
       "name": "data-member",
-      "done": false
+      "done": true
     },
     {
       "name": "data-node-key",
-      "done": false
+      "done": true
     },
     {
       "name": "data-pop-act",
@@ -1613,7 +1613,7 @@
     },
     {
       "name": "data-share-key",
-      "done": false
+      "done": true
     },
     {
       "name": "data-site",
@@ -1629,7 +1629,7 @@
     },
     {
       "name": "data-step",
-      "done": false
+      "done": true
     },
     {
       "name": "data-svc",
@@ -1637,7 +1637,8 @@
     },
     {
       "name": "data-upgrade-key",
-      "done": false
+      "done": false,
+      "absentInLegacy": "旧页面的标记和脚本里都没有（web/build 的分片和 dashboard.html 都查过），只出现在 walk.json、walk2.json 填升级密钥那一步（typefileif）的备选选择器里；两个页面都靠 #up-key-input 命中"
     },
     {
       "name": "data-view",
@@ -1707,23 +1708,23 @@
     },
     {
       "name": "ct-guide-tab-on",
-      "done": false
+      "done": true
     },
     {
       "name": "ct-kpi",
-      "done": false
+      "done": true
     },
     {
       "name": "ct-kpi-label",
-      "done": false
+      "done": true
     },
     {
       "name": "ct-kpi-val",
-      "done": false
+      "done": true
     },
     {
       "name": "ct-members",
-      "done": false
+      "done": true
     },
     {
       "name": "danger",
@@ -1843,7 +1844,7 @@
     },
     {
       "name": "modal-head-tools",
-      "done": false
+      "done": true
     },
     {
       "name": "off",
@@ -1963,27 +1964,27 @@
     },
     {
       "name": "share-probe",
-      "done": false
+      "done": true
     },
     {
       "name": "share-row",
-      "done": false
+      "done": true
     },
     {
       "name": "share-row-sub",
-      "done": false
+      "done": true
     },
     {
       "name": "share-row-title",
-      "done": false
+      "done": true
     },
     {
       "name": "share-sel-bar",
-      "done": false
+      "done": true
     },
     {
       "name": "share-tok-tag",
-      "done": false
+      "done": true
     },
     {
       "name": "site-del",
@@ -2161,7 +2162,7 @@
       "name": "siteMode",
       "kind": "let",
       "uses": 2,
-      "done": false
+      "done": true
     },
     {
       "name": "switchView",
@@ -2185,7 +2186,7 @@
       "name": "createAndStartSite",
       "kind": "function",
       "uses": 1,
-      "done": false
+      "done": true
     }
   ]
 }
