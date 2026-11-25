@@ -94,9 +94,13 @@
       新页面没有内联事件属性：场景里这一步的选择器换成 `button[aria-label='创建站点']`（旧页面的按钮本来就带这个属性，旧页面不改），在旧页面上重跑确认结果不变。2026-11-24 已定按这个办法做
       2026-11-25：`walk-servers.json` 41 条断言，旧页面两遍 41/41、请求和结构一致，录进基线（servers 一轮）；换选择器后 main 一轮 32/33 + 8/8、请求和原基线一致。
       写场景时发现旧页面一处问题，记为 `legacy-changes.md` 的 L8
-- [ ] T402 [P] `src/modals/{ServerConnectModal,ShareSitesModal,ImportSitesModal}.vue`；`fleetStore` 补上分享、导入、编辑服务器；`stores/boot.ts` 的 `openPendingImport` 接到导入弹窗
+- [x] T402 [P] `src/modals/{ServerConnectModal,ShareSitesModal,ImportSitesModal}.vue`；`fleetStore` 补上分享、导入、编辑服务器；`stores/boot.ts` 的 `openPendingImport` 接到导入弹窗
+      2026-11-25：侧栏、顶栏下拉框、设置页「换一台服务器…」、对比下拉框的「添加…」都接到真的弹窗；用例 `tests/stores/fleetShare.test.ts`（51 条）、
+      `tests/components/serverModals.test.ts`（16 条）。新页面（代理模式）跑 `walk-servers.json` 41/41，请求和 6 份结构与基线一致。
+      写用例时发现旧页面一处问题，记为 `legacy-changes.md` 的 L9
 - [ ] T403 `src/stores/siteStore.ts`、`src/modals/CreateSiteModal.vue`；`walkBridge.ts` 补上 `siteMode`、`createAndStartSite`
-- [ ] T404 `src/stores/upgradeStore.ts`、`src/modals/UpgradeModal.vue`：本地包解析、对比、签名上传、升级、回滚；移除服务器时清掉它的升级密钥和版本清单
+- [ ] T404 `src/stores/upgradeStore.ts`、`src/modals/UpgradeModal.vue`：本地包解析、对比、签名上传、升级、回滚；移除服务器时清掉它的升级密钥和版本清单；
+      编辑服务器改了地址时升级密钥跟着挪到新地址（`fleetStore.onServerEdit` 的 `moved` 钩子，在 `boot.ts` 登记）
 - [ ] T405 把 M1 接到 `uiStore.notYet()` 的入口全部接到真的弹窗
 - [ ] T406 单测移植：旧单测分段 11、13、19，分段 8 里升级弹窗的部分，分段 17 留下的第 822 条
 - [ ] T407 出口：`walk.json` 的创建站点全流程通过，`walk2.json` 全部通过，新补的场景通过

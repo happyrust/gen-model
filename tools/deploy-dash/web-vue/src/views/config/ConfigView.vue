@@ -6,12 +6,14 @@ import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import AppIcon from '../../components/icons/AppIcon.vue';
 import SvcIcon from '../../components/icons/SvcIcon.vue';
 import { CFG_GROUPS, useConfigStore, type ConfigForm } from '../../stores/configStore';
+import { useFleetStore } from '../../stores/fleetStore';
 import { useRoomsStore } from '../../stores/roomsStore';
 import { useUiStore } from '../../stores/uiStore';
 import RoomRulePanel from '../rooms/RoomRulePanel.vue';
 
 const ui = useUiStore();
 const cfg = useConfigStore();
+const fleet = useFleetStore();
 const rooms = useRoomsStore();
 
 const NAV: [string, string][] = [['general', '通用'], ['database', '数据库'], ['backend', '后端'], ['rs_server', 'rs-server'], ['frontend', '前端']];
@@ -142,7 +144,7 @@ onBeforeUnmount(() => {
         <span id="cfg-target-banner" class="card-note">目标服务器 <b id="cfg-target-label">{{ cfg.targetText }}</b></span>
       </div>
       <div class="card-tools">
-        <button type="button" class="btn-sm ghost" @click="ui.notYet('M4', '连到另一台服务器')">换一台服务器…</button>
+        <button type="button" class="btn-sm ghost" @click="fleet.promptAddServer()">换一台服务器…</button>
       </div>
     </div>
     <div class="box-pad">

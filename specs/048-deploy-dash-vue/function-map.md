@@ -64,36 +64,36 @@
 | `probeAllSites` | 775 | 36 | 重写 | 读写顶层状态、碰 DOM、存储或网络、读环境值；经由调用：拼 HTML | `fleetStore.probeAll`，请求在 `apiClient.probeSummary` |
 | `switchTargetServer` | 816 | 51 | 重写 | 读环境值、读写顶层状态、碰 DOM、存储或网络；经由调用：拼 HTML | `fleetStore.switchTarget`，各 store 的清理和重新取数挂在 `onTargetSwitch` 上（顺序在 `stores/boot.ts`） |
 | `onServerSelectChange` | 868 | 13 | 重写 | 经由调用：拼 HTML、读环境值、读写顶层状态、碰 DOM、存储或网络 | `TopHeader.vue` |
-| `promptAddServer` | 882 | 16 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `promptAddCompareServer` | 899 | 16 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `openEditServerModal` | 916 | 19 | 重写 | 读环境值、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `closeServerModal` | 936 | 5 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `testServerModalConnection` | 942 | 80 | 重写 | 读环境值、读写顶层状态、碰 DOM、存储或网络 |  |
-| `submitServerModal` | 1023 | 86 | 重写 | 读写顶层状态、读环境值、碰 DOM、存储或网络；经由调用：拼 HTML |  |
-| `copyTextWithFallback` | 1113 | 25 | 重写 | 读环境值、碰 DOM、存储或网络 |  |
-| `collectShareSiteCandidates` | 1139 | 25 | 重写 | 读写顶层状态、碰 DOM、存储或网络、读环境值 |  |
-| `getLocalAgentLanIps` | 1165 | 4 | 改签名 | 读写顶层状态 |  |
+| `promptAddServer` | 882 | 16 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `fleetStore.promptAddServer` |
+| `promptAddCompareServer` | 899 | 16 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `fleetStore.promptAddCompareServer`（对比下拉框里的「添加…」由 `upgradeStore.onCompareServerChange` 调） |
+| `openEditServerModal` | 916 | 19 | 重写 | 读环境值、读写顶层状态；经由调用：碰 DOM、存储或网络 | `fleetStore.openEditServerModal` |
+| `closeServerModal` | 936 | 5 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `fleetStore.closeServerModal` |
+| `testServerModalConnection` | 942 | 80 | 重写 | 读环境值、读写顶层状态、碰 DOM、存储或网络 | `fleetStore.testServerForm`（输入框的值由 `ServerConnectModal.vue` 读了传进来；不经 api() 的请求走 `apiClient.rawRequest`） |
+| `submitServerModal` | 1023 | 86 | 重写 | 读写顶层状态、读环境值、碰 DOM、存储或网络；经由调用：拼 HTML | `fleetStore.submitServerForm`；对比服务器改选、升级密钥挪地址这两步经 `onServerEdit` 的钩子（`boot.ts` 登记） |
+| `copyTextWithFallback` | 1113 | 25 | 重写 | 读环境值、碰 DOM、存储或网络 | `services/clipboard.ts` 的 `copyText` |
+| `collectShareSiteCandidates` | 1139 | 25 | 重写 | 读写顶层状态、碰 DOM、存储或网络、读环境值 | `fleetStore` 模块私有（当前站点好不好由 `statusStore` 经 `bindActiveSiteInfo` 给） |
+| `getLocalAgentLanIps` | 1165 | 4 | 改签名 | 读写顶层状态 | 删除：旧代码里没有调用处 |
 | `defaultHostIp` | 1170 | 15 | 改签名 | 读写顶层状态、读环境值 | `domain/servers.js` 的 `defaultHostIp(base, agentInfo, pageHostname)` |
-| `ensureLocalAgentLanIps` | 1186 | 13 | 重写 | 碰 DOM、存储或网络、读写顶层状态 |  |
-| `renderShareLoopbackHelper` | 1200 | 30 | 重写 | 拼 HTML、读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络 |  |
-| `renderShareSiteChecklist` | 1231 | 15 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 |  |
-| `refreshShareOutput` | 1247 | 62 | 重写 | 拼 HTML、读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络 |  |
-| `openShareSitesModal` | 1310 | 21 | 重写 | 读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络、拼 HTML |  |
-| `closeShareSitesModal` | 1332 | 3 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络 |  |
-| `toggleAllShareSites` | 1336 | 6 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
-| `onShareSelfHostInput` | 1343 | 3 | 重写 | 经由调用：拼 HTML、读写顶层状态、读环境值、碰 DOM、存储或网络 |  |
-| `copyShareOutput` | 1347 | 15 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
-| `switchManualToImportModal` | 1363 | 4 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络、拼 HTML、读环境值 |  |
-| `switchImportToManualAdd` | 1368 | 4 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络 |  |
-| `syncImportConfirmButton` | 1373 | 6 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `renderImportPreviewList` | 1380 | 27 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `probeImportCandidates` | 1408 | 48 | 重写 | 读写顶层状态、读环境值、碰 DOM、存储或网络 |  |
-| `applyParsedImportResult` | 1457 | 25 | 重写 | 读写顶层状态、碰 DOM、存储或网络、读环境值；经由调用：拼 HTML |  |
-| `onImportInputChanged` | 1483 | 13 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
-| `openImportSitesModal` | 1497 | 24 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
-| `closeImportSitesModal` | 1522 | 4 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `confirmImportSites` | 1527 | 50 | 重写 | 读写顶层状态、读环境值、碰 DOM、存储或网络；经由调用：拼 HTML |  |
-| `checkPendingHashImport` | 1578 | 7 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML | `stores/boot.ts` 的 `openPendingImport`（导入弹窗在 M4） |
+| `ensureLocalAgentLanIps` | 1186 | 13 | 重写 | 碰 DOM、存储或网络、读写顶层状态 | `fleetStore` 模块私有 |
+| `renderShareLoopbackHelper` | 1200 | 30 | 重写 | 拼 HTML、读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络 | `fleetStore` 模块私有（算 `shareForm` 的 loopShown、chips、listenWarn）；`ShareSitesModal.vue` 画 |
+| `renderShareSiteChecklist` | 1231 | 15 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 | `fleetStore` 模块私有（出 `shareForm.rows`）；`ShareSitesModal.vue` 画 |
+| `refreshShareOutput` | 1247 | 62 | 重写 | 拼 HTML、读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络 | `fleetStore.refreshShareOutput`（三个输入由 `ShareSitesModal.vue` 登记的 reader 现读） |
+| `openShareSitesModal` | 1310 | 21 | 重写 | 读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络、拼 HTML | `fleetStore.openShareSitesModal` |
+| `closeShareSitesModal` | 1332 | 3 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络 | `fleetStore.closeShareSitesModal` |
+| `toggleAllShareSites` | 1336 | 6 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML | `fleetStore.toggleAllShareSites` |
+| `onShareSelfHostInput` | 1343 | 3 | 重写 | 经由调用：拼 HTML、读写顶层状态、读环境值、碰 DOM、存储或网络 | `ShareSitesModal.vue`：地址框的 input 事件直接调 `fleetStore.refreshShareOutput` |
+| `copyShareOutput` | 1347 | 15 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML | `fleetStore.copyShareOutput` |
+| `switchManualToImportModal` | 1363 | 4 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络、拼 HTML、读环境值 | `fleetStore.switchManualToImport` |
+| `switchImportToManualAdd` | 1368 | 4 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络 | `fleetStore.switchImportToManual` |
+| `syncImportConfirmButton` | 1373 | 6 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `ImportSitesModal.vue`：按钮的字和灰不灰由 `fleetStore.importPicked` 的个数算出 |
+| `renderImportPreviewList` | 1380 | 27 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 | `ImportSitesModal.vue`（`fleetStore.importForm.items`） |
+| `probeImportCandidates` | 1408 | 48 | 重写 | 读写顶层状态、读环境值、碰 DOM、存储或网络 | `fleetStore.probeImportCandidates` |
+| `applyParsedImportResult` | 1457 | 25 | 重写 | 读写顶层状态、碰 DOM、存储或网络、读环境值；经由调用：拼 HTML | `fleetStore` 模块私有 |
+| `onImportInputChanged` | 1483 | 13 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 | `fleetStore.onImportInput` |
+| `openImportSitesModal` | 1497 | 24 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 | `fleetStore.openImportSitesModal` |
+| `closeImportSitesModal` | 1522 | 4 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `fleetStore.closeImportSitesModal` |
+| `confirmImportSites` | 1527 | 50 | 重写 | 读写顶层状态、读环境值、碰 DOM、存储或网络；经由调用：拼 HTML | `fleetStore.confirmImportSites`；对比服务器重读、本页令牌换了以后的重新取数经 `onServerEdit` 的钩子 |
+| `checkPendingHashImport` | 1578 | 7 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML | `stores/boot.ts` 的 `openPendingImport` → `fleetStore.openImportSitesModal` |
 
 ## c1-core.js（41 个）
 

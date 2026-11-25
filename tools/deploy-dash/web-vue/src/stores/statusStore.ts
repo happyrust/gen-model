@@ -246,6 +246,8 @@ export const useStatusStore = defineStore('status', () => {
     const c = ctx.value, st = lastStatus.value;
     return c && st && !c.down ? siteInfo(c.o, st) : null;
   });
+  // 分享框里本页这台（和正看着的那台）叫什么，和侧栏一个口径
+  fleet.bindActiveSiteInfo(() => activeSiteInfo.value);
 
   // =========================================================================
   // 通知（GET /v1/notices）：代理那头发生的事（自动重启、拒单……），新来的用消息条说一声，最近的留着给「通知」标签看

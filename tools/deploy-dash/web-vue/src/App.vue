@@ -12,6 +12,9 @@ import FooterBar from './components/layout/FooterBar.vue';
 import HeroStatusRow from './components/layout/HeroStatusRow.vue';
 import JobBanner from './components/layout/JobBanner.vue';
 import TopHeader from './components/layout/TopHeader.vue';
+import ImportSitesModal from './modals/ImportSitesModal.vue';
+import ServerConnectModal from './modals/ServerConnectModal.vue';
+import ShareSitesModal from './modals/ShareSitesModal.vue';
 import TokenLoginModal from './modals/TokenLoginModal.vue';
 import { bootApp } from './stores/boot';
 import { useStatusStore } from './stores/statusStore';
@@ -47,6 +50,9 @@ onMounted(bootApp);
     </main>
   </div>
   <FooterBar />
+  <ServerConnectModal />
+  <ShareSitesModal />
+  <ImportSitesModal />
   <TokenLoginModal />
   <ConfirmModal />
   <AppTooltip />

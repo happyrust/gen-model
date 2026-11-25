@@ -158,3 +158,26 @@ export function probeSummary(base: string, token: string): Promise<Response> {
   if (token) headers['Authorization'] = 'Bearer ' + token;
   return window.fetch((base || '') + '/v1/status?summary=1', { headers, signal: timeoutSignal(4000) });
 }
+
+export interface RawRequest {
+  /** 不写就是 GET */
+  method?: string;
+  /** 给了就带 Authorization */
+  token?: string;
+  /** 请求体（JSON 文字）；给了就带 Content-Type: application/json */
+  json?: string;
+  timeoutMs: number;
+}
+
+/**
+ * 不经 api() 的一次请求：连接服务器框的「测试连接」、导入前的探测、分享框重读本机局域网地址。请求头照旧实现：
+ * X-Client，给了令牌才带令牌，带请求体时加 Content-Type。不改写站点、不绑定纪元、401 不弹登录框，答复原样交回
+ */
+export function rawRequest(url: string, o: RawRequest): Promise<Response> {
+  const headers: Record<string, string> = o.json !== undefined ? { 'Content-Type': 'application/json', 'X-Client': 'web-dashboard' } : { 'X-Client': 'web-dashboard' };
+  if (o.token) headers['Authorization'] = 'Bearer ' + o.token;
+  const init: RequestInit = { headers, signal: timeoutSignal(o.timeoutMs) };
+  if (o.method) init.method = o.method;
+  if (o.json !== undefined) init.body = o.json;
+  return window.fetch(url, init);
+}

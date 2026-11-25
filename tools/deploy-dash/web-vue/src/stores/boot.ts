@@ -2,7 +2,7 @@
 // 地址栏里的 #token= 和 #import= 不在这里取：fleetStore 一创建就取走了，排在第一个请求之前。
 import { useConfigStore } from './configStore';
 import { useDbnumsStore } from './dbnumsStore';
-import { useFleetStore } from './fleetStore';
+import { useFleetStore, type ParsedShare } from './fleetStore';
 import { useJobsStore } from './jobsStore';
 import { useLogStore } from './logStore';
 import { useRoomsStore } from './roomsStore';
@@ -81,6 +81,19 @@ export function bootApp(): void {
   fleet.onTargetSwitch({ afterSwitch: jobs.afterSwitch });
   // 从列表里移除一台服务器：版本对比选的正是它就清掉，再重新对比
   fleet.onServerRemoved({ forget: upgrade.forgetServer, afterListChange: () => { void upgrade.loadPeerServerVersions(true); } });
+  // 连接、导入服务器以后：对比服务器存好了就改选它；导入了就重新对比（读不到要说）；
+  // 导入时换了本页所在那台的令牌、又正看着它，就像刚登录一样重新取数
+  fleet.onServerEdit({
+    compareAdded: upgrade.pickCompareServer,
+    imported: () => { void upgrade.loadPeerServerVersions(false); },
+    selfTokenChanged: () => {
+      status.needsToken = false;
+      void status.refreshNow();
+      void fleet.loadAgentInfo();
+      void config.loadConfig();
+      void upgrade.loadServiceVersions(true);
+    }
+  });
 
   // 进页时取数
   ui.onEnterView('jobs', () => { void jobs.loadJobs(); });
@@ -115,11 +128,12 @@ export function bootApp(): void {
   openPendingImport();
 }
 
-// 地址栏带着 #import= 打开：分享内容已经取走并从地址栏擦掉，这里打开导入弹窗让人核对。导入弹窗在 M4 做
+// 地址栏带着 #import= 打开：分享内容已经取走并从地址栏擦掉，这里打开导入弹窗让人核对
 function openPendingImport(): void {
   const fleet = useFleetStore();
-  if (!fleet.takePendingImport()) return;
-  useUiStore().notYet('M4', '导入分享的站点');
+  const res = fleet.takePendingImport() as ParsedShare | null;
+  if (!res) return;
+  fleet.openImportSitesModal('', res);
 }
 
 /** 账号登录框点「登录」：登录当前服务器，成功后关框并从头同步。登录不了时抛出错误，由登录框显示 */
