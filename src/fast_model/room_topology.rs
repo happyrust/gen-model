@@ -1373,7 +1373,7 @@ mod tests {
                             let mut guard = shared.lock().unwrap();
                             insert_groups(
                                 &mut guard,
-                                (key.2.clone(), key.3),
+                                (key.2.clone(), key.3.clone()),
                                 (key.0, key.1),
                                 token.clone(),
                                 groups.clone(),
