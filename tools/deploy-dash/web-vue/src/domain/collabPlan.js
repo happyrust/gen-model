@@ -1329,3 +1329,22 @@ export function collabStatusPlan({ collabProjects, collabGroupKey, collabFleet, 
     updated_at: new Date().toISOString()
   };
 }
+
+// 旧的 collabFirewallText()：原来读顶层的 collabDraft、collabFleet
+export function collabFirewallText(collabDraft, collabFleet) {
+  const origin = collabDraft && collabDraft.brokerOrigin;
+  const fleet = collabFleet || [];
+  for (let i = 0; i < fleet.length; i++) {
+    if (fleet[i] && (!origin || fleet[i].origin === origin) && fleet[i].broker && fleet[i].broker.firewall) return String(fleet[i].broker.firewall.command || '');
+  }
+  return '';
+}
+
+// 旧的 collabSelectedEdge()：原来读顶层的 collabTopoSel、collabTopoCache
+export function collabSelectedEdge({ collabTopoSel, collabTopoCache }) {
+  if (!collabTopoSel || collabTopoSel.indexOf('edge:') !== 0) return null;
+  const key = collabTopoSel.slice(5);
+  const edges = (collabTopoCache && collabTopoCache.edges) || [];
+  for (let i = 0; i < edges.length; i++) if (edges[i].key === key) return edges[i];
+  return null;
+}
