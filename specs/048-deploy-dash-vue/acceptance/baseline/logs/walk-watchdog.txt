@@ -2,27 +2,27 @@ OK   登录通过，服务表出来了
 eval> 准备：切到「都在跑」，自动重启关一下再打开（清掉上次留下的暂停）: [200,200,200]
 OK   「服务」旁边有「自动重启」开关：开着、能点、写「开」  ({"cls":"toggle-wrap","checked":"true","off":null,"desc":"开","tip":"开着：服务被外部关掉（进程没了）时自动起回来，手动停的不起。点一下关掉"})
 shot> wd1-switch-on.png
-eval> 注入：rs-server 进程退出: {"status":200,"prevJob":8}
-OK   守护交了启动任务把 rs-server 起回来（45 秒内）：任务是「守护」交的、写了原因，卡片回到正常  ({"secs":6,"rs":"ok","wd":{"state":"idle","reason":"","last":{"at":"2026-11-24T20:31:42+08:00","service":"rs_server","pid":13552,"job_id":15,"result":"ok","result_text":"已起好"}},"job":{"id":15,"kind":"start","args":{"service":"rs_server"},"by":"守护","from":"local","note":"进程 13552 不在了","state":"done"}})
-OK   通知里有「自动重启rs-server」，写了任务号  ([{"n":1,"at":"2026-11-24T20:31:42+08:00","kind":"info","title":"自动重启rs-server","message":"rs-server的进程 13552 不在了，守护交了任务 #15（启动rs-server）"}])
-OK   rs-server 那一行：状态正常，下面写「HH:MM 自动重启：已起好」，任务号在提示里；这一句不撑宽状态列  ({"text":"20:31 自动重启：已起好","cls":"wd-line","tip":"2026-11-24 20:31:42 进程 13552 不在了，自动重启（任务 #15）：已起好","colWithLine":148,"colWithout":148})
+eval> 注入：rs-server 进程退出: {"status":200,"prevJob":0}
+OK   守护交了启动任务把 rs-server 起回来（45 秒内）：任务是「守护」交的、写了原因，卡片回到正常  ({"secs":6,"rs":"ok","wd":{"state":"idle","reason":"","last":{"at":"2026-11-25T14:19:12+08:00","service":"rs_server","pid":13120,"job_id":1,"result":"ok","result_text":"已起好"}},"job":{"id":1,"kind":"start","args":{"service":"rs_server"},"by":"守护","from":"local","note":"进程 13120 不在了","state":"done"}})
+OK   通知里有「自动重启rs-server」，写了任务号  ([{"n":1,"at":"2026-11-25T14:19:12+08:00","kind":"info","title":"自动重启rs-server","message":"rs-server的进程 13120 不在了，守护交了任务 #1（启动rs-server）"}])
+OK   rs-server 那一行：状态正常，下面写「HH:MM 自动重启：已起好」，任务号在提示里；这一句不撑宽状态列  ({"text":"14:19 自动重启：已起好","cls":"wd-line","tip":"2026-11-25 14:19:12 进程 13120 不在了，自动重启（任务 #1）：已起好","colWithLine":148,"colWithout":148})
 shot> wd2-restarted.png
 OK   点开关：关掉了（代理那头也是关），写「关」  ({"enabled":false,"checked":"false","desc":"关","tip":"关着：服务被外部关掉也不自动起。点一下打开，暂停了的服务一并恢复"})
 eval> 注入：rs-server 进程退出（开关关着）: 200
-OK   开关关着：15 秒后 rs-server 还是红的、没有新的自动重启，那一行写「自动重启关着」  ({"rs":["bad","not_running"],"wd":{"enabled":false,"state":"idle","lastJob":15},"line":"自动重启关着","tip":"自动重启关着，进程没了也不会自动起。手动启动它，或者打开「服务」旁边的「自动重启」"})
+OK   开关关着：15 秒后 rs-server 还是红的、没有新的自动重启，那一行写「自动重启关着」  ({"rs":["bad","not_running"],"wd":{"enabled":false,"state":"idle","lastJob":1},"line":"自动重启关着","tip":"自动重启关着，进程没了也不会自动起。手动启动它，或者打开「服务」旁边的「自动重启」"})
 eval> 收起悬停提示：鼠标还停在刚点的开关上，提示会盖在截图上: ok
 shot> wd3-off-stays-red.png
-OK   再点开关打开：守护接着管，把停着的 rs-server 起回来（45 秒内）  ({"secs":6,"enabled":true,"checked":"true","rs":"ok","last":{"at":"2026-11-24T20:32:07+08:00","service":"rs_server","pid":13768,"job_id":16,"result":"ok","result_text":"已起好"}})
+OK   再点开关打开：守护接着管，把停着的 rs-server 起回来（45 秒内）  ({"secs":6,"enabled":true,"checked":"true","rs":"ok","last":{"at":"2026-11-25T14:19:37+08:00","service":"rs_server","pid":13316,"job_id":2,"result":"ok","result_text":"已起好"}})
 OK   注入：rs-server 退出、之后起它一直失败。先等它有进程号再注入，注入后要看到它真停了（代理要用 deploy-agent-dev --mock 起：deploy-dash-agent 的模拟数据不认这个故障，注入了没反应）  ({"code":200,"state":"bad","reason":"not_running","pid":0})
-OK   重启几次都没起来：暂停自动重启，发了「rs-server暂停自动重启」（缺省退避要等两三分钟，最多等 5 分钟）  ({"secs":158,"state":"paused","reason":"10 分钟里自动重启了 3 次还是不行","inWindow":3,"last":{"at":"2026-11-24T20:34:42+08:00","service":"rs_server","pid":13456,"job_id":18,"result":"failed","result_text":"退出码 1：rs-server 没起来：进程起来以后马上又退出了（模拟）"},"notice":[{"n":5,"at":"2026-11-24T20:34:46+08:00","kind":"warning","title":"rs-server暂停自动重启","message":"10 分钟里自动重启了 3 次还是不行。查明原因后手动启动它，起来以后守护接着管"}]})
-OK   rs-server 那一行写「自动重启已暂停」、标黄，提示里写原因、说怎么恢复；这一句不撑宽状态列  ({"text":"自动重启已暂停","tip":"10 分钟里自动重启了 3 次还是不行，不再替它自动重启。在右边的 ⋯ 菜单里点「恢复自动重启」，或者手动把它启动成功，就接着自动重启。最近一次：2026-11-24 20:34:42 进程 13456 不在了，自动重启（任务 #18）：退出码 1：rs-server 没起来：进程起来以后马上又退出了（模拟）","colWithLine":148,"colWithout":148})
+OK   重启几次都没起来：暂停自动重启，发了「rs-server暂停自动重启」（缺省退避要等两三分钟，最多等 5 分钟）  ({"secs":158,"state":"paused","reason":"10 分钟里自动重启了 3 次还是不行","inWindow":3,"last":{"at":"2026-11-25T14:22:12+08:00","service":"rs_server","pid":14572,"job_id":4,"result":"failed","result_text":"退出码 1：rs-server 没起来：进程起来以后马上又退出了（模拟）"},"notice":[{"n":5,"at":"2026-11-25T14:22:16+08:00","kind":"warning","title":"rs-server暂停自动重启","message":"10 分钟里自动重启了 3 次还是不行。查明原因后手动启动它，起来以后守护接着管"}]})
+OK   rs-server 那一行写「自动重启已暂停」、标黄，提示里写原因、说怎么恢复；这一句不撑宽状态列  ({"text":"自动重启已暂停","tip":"10 分钟里自动重启了 3 次还是不行，不再替它自动重启。在右边的 ⋯ 菜单里点「恢复自动重启」，或者手动把它启动成功，就接着自动重启。最近一次：2026-11-25 14:22:12 进程 14572 不在了，自动重启（任务 #4）：退出码 1：rs-server 没起来：进程起来以后马上又退出了（模拟）","colWithLine":148,"colWithout":148})
 eval> 收起悬停提示（同上）: ok
 shot> wd4-paused.png
 OK   rs-server 的菜单里有「恢复自动重启」，能点  ({"text":"恢复自动重启","off":null,"tip":null})
 eval> 收起悬停提示：鼠标停在 ⋯ 上，只收提示、不关菜单: ok
 shot> wd5-resume-menu.png
 OK   点「恢复自动重启」：代理那头不再暂停，页面说了一声  ({"state":"suspect","paused":false,"reason":"进程不在（连续第 1 次）","toasts":["启动 rs-server 没做成：rs-server 没起来：进程起来以后马上又退出了（模拟）看输出","rs-server暂停自动重启：10 分钟里自动重启了 3 次还是不行。查明原因后手动启动它，起来以后守护接着管","rs-server 恢复自动重启了：进程不在时接着替它起"]})
-OK   收尾：切回「都在跑」，rs-server 正常、不在暂停，开关开着  ({"rs":"ok","wd":{"state":"suspect","paused":false,"last":{"at":"2026-11-24T20:34:42+08:00","service":"rs_server","pid":13456,"job_id":18,"result":"failed","result_text":"退出码 1：rs-server 没起来：进程起来以后马上又退出了（模拟）"}}})
+OK   收尾：切回「都在跑」，rs-server 正常、不在暂停，开关开着  ({"rs":"ok","wd":{"state":"suspect","paused":false,"last":{"at":"2026-11-25T14:22:12+08:00","service":"rs_server","pid":14572,"job_id":4,"result":"failed","result_text":"退出码 1：rs-server 没起来：进程起来以后马上又退出了（模拟）"}}})
 OK   这一段没有未捕获的脚本异常  (0 个未捕获异常)
 [log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
 [log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
@@ -31,11 +31,10 @@ OK   这一段没有未捕获的脚本异常  (0 个未捕获异常)
 [log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
 [log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
 [log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/info
-[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/logs?source=backend&after=0&max=1&wait=0
 [log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/status
 [log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/services/versions
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/logs?source=backend&after=0&max=1&wait=0
 [log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/status?summary=1
 [log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/info
-[log.error] Failed to load resource: net::ERR_NO_BUFFER_SPACE http://127.0.0.1:18691/v1/status
-reqlog> 995 个请求记在 D:\work\plant-code\old\wt92-dash-vue\gen-model\tools\deploy-dash\target\test-run\walk-baseline\walk-watchdog.reqlog.jsonl
+reqlog> 956 个请求记在 D:\work\plant-code\old\wt92-dash-vue\gen-model\tools\deploy-dash\target\test-run\walk-baseline-v4a\walk-watchdog.reqlog.jsonl
 == 15/15 通过

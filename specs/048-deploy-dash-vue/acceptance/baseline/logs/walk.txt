@@ -3,30 +3,30 @@ shot> w01-token-modal.png
 OK   错密码：不放行并提示  (账号或密码不对)
 shot> w02-wrong-token.png
 eval> 清空输入框: ok
-OK   登录成功：连上并列出四个服务  ({"rows":4,"conn":"更新于 20:28:21","hero":"全部正常 4/4"})
+OK   登录成功：连上并列出四个服务  ({"rows":4,"conn":"更新于 14:22:37","hero":"全部正常 4/4"})
 shot> w03-overview.png
 eval> 服务状态（API）: database=ok backend=ok rs_server=ok frontend=ok
 skip> button[data-act=start][data-svc=rs_server] 不在
-eval> 最近的任务（API）: 200 {"schema":1,"agent_version":"0.1.6","jobs":[{"id":9,"kind":"restart","args":{"service":"rs_server"},"state":"done","label":"重启rs-server","exit_code":0,"message":"重启rs-server完成，用时 2.6 秒","busy_reasons":[],"queued_at":"2026-11-24T20:28:22+08:00","started_at":"2026-11-24T20:28:22+08:00","finished_at":"2026-11-24T20:28:24+08:00","by":"web-dashboard","from":"127.0.0.1","confirm":true,"note":"web-dashboard","output_lines":6,"output_file":"D:\\work\\plant-code\\old\\wt92-dash-vue\\gen-model\\tools\\deploy-dash\\target\\test-run\\mock\\run\\gui\\jobs\\9.log","progress":null,"result":{"exit_code":0,"message":"重启rs-server完成，用时 2.6 秒","doctor":null,"preview":null}},{"id":8,"kind":"start","args":{"servi
+eval> 最近的任务（API）: 200 {"schema":1,"agent_version":"0.1.6","jobs":[{"id":1,"kind":"restart","args":{"service":"rs_server"},"state":"done","label":"重启rs-server","exit_code":0,"message":"重启rs-server完成，用时 2.6 秒","busy_reasons":[],"queued_at":"2026-11-25T14:22:40+08:00","started_at":"2026-11-25T14:22:40+08:00","finished_at":"2026-11-25T14:22:42+08:00","by":"web-dashboard","from":"127.0.0.1","confirm":true,"note":"web-dashboard","output_lines":6,"output_file":"D:\\work\\plant-code\\old\\wt92-dash-vue\\gen-model\\tools\\deploy-dash\\target\\test-run\\mock\\run\\gui\\jobs\\1.log","progress":null,"result":{"exit_code":0,"message":"重启rs-server完成，用时 2.6 秒","doctor":null,"preview":null}}]}
 shot> w04-after-restart.png
 shot> w04b-row-menu.png
-OK   版本与升级：弹窗打开、停在 rs-server、读出当前版本  ({"title":"版本对比与推送升级","tab":"rs_server","cur":["bin/rs-server.exe","0.3.2（rs-server 0.3.2）","332 B","2026-11-24 20:28:06"],"sha":"60e3bced9b4d9953"})
+OK   版本与升级：弹窗打开、停在 rs-server、读出当前版本  ({"title":"版本对比与推送升级","tab":"rs_server","cur":["bin/rs-server.exe","0.3.2（rs-server 0.3.2）","332 B","2026-11-25 14:22:24"],"sha":"60e3bced9b4d9953"})
 shot> w05-upgrade-modal.png
 eval> 选了本地程序之后: {"newPath":"rs-server.exe","newBytes":"332 B（大小一致）","banner":"本地包：0.3.2 → bb00022-dirty — 构建标识不同（当前 rs-server aa00011-dirty → 候选 rs-server bb00022-dirty）","stageDisabled":false,"applyDisabled":false}
 shot> w06-picked.png
 OK   仅推送暂存：分块传完，服务器上看得到暂存  ({"progress":"正在推送 rs-server.exe (332 B / 332 B)","pct":"100%"})
 shot> w07-staged.png
 shot> w07b-confirm-upgrade.png
-OK   推送并升级：服务器上换成第一版，出现「回滚上一版」  ({"sha":"1b0b8a9d5155c4ba","want":"1b0b8a9d","rollbackVisible":true,"progress":"rs-server 升级完成","logs":" D:\\work\\plant-code\\old\\wt92-dash-vue\\gen-model\\tools\\deploy-dash\\target\\test-run\\mock\\bin/rs-server.exe...\n[20:28:42] [升级 rs-server] 4/4 启动 rs-server 并等待健康检查...\n[20:28:42] [fake-stack] start rs_server\n[20:28:42] [fake-stack] ready rs_server\n[20:28:42] [升级 rs-server] ✓ 升级完成\n[20:28:42] 升级完成：rs-server"})
+OK   推送并升级：服务器上换成第一版，出现「回滚上一版」  ({"sha":"1b0b8a9d5155c4ba","want":"1b0b8a9d","rollbackVisible":true,"progress":"rs-server 升级完成","logs":" D:\\work\\plant-code\\old\\wt92-dash-vue\\gen-model\\tools\\deploy-dash\\target\\test-run\\mock\\bin/rs-server.exe...\n[14:23:00] [升级 rs-server] 4/4 启动 rs-server 并等待健康检查...\n[14:23:00] [fake-stack] start rs_server\n[14:23:00] [fake-stack] ready rs_server\n[14:23:00] [升级 rs-server] ✓ 升级完成\n[14:23:00] 升级完成：rs-server"})
 shot> w08-upgraded.png
-OK   回滚之后：恢复到升级前版本  ({"sha":"60e3bced9b4d9953","before":"60e3bced9b4d9953","progress":"rs-server 回滚完成","logs":":55] [回滚 rs-server] 2/3 从备份还原文件到 D:\\work\\plant-code\\old\\wt92-dash-vue\\gen-model\\tools\\deploy-dash\\target\\test-run\\mock\\bin/rs-server.exe...\n[20:28:55] [回滚 rs-server] 3/3 重新启动 rs-server...\n[20:28:55] [fake-stack] start rs_server\n[20:28:55] [fake-stack] ready rs_server\n[20:28:55] [回滚 rs-server] ✓ 回滚完成"})
+OK   回滚之后：恢复到升级前版本  ({"sha":"60e3bced9b4d9953","before":"60e3bced9b4d9953","progress":"rs-server 回滚完成","logs":":13] [回滚 rs-server] 2/3 从备份还原文件到 D:\\work\\plant-code\\old\\wt92-dash-vue\\gen-model\\tools\\deploy-dash\\target\\test-run\\mock\\bin/rs-server.exe...\n[14:23:13] [回滚 rs-server] 3/3 重新启动 rs-server...\n[14:23:13] [fake-stack] start rs_server\n[14:23:13] [fake-stack] ready rs_server\n[14:23:13] [回滚 rs-server] ✓ 回滚完成"})
 shot> w09-rolled-back.png
 skip> #confirm-ok 不在
-eval> 任务页: 任务记录 编号 任务 状态 开始 用时 结果 11 单服务回滚 rs-server 完成 20:28 0 秒 rs-server 回滚完成 10 单服务升级 rs-server 完成 20:28 0 秒 rs-server 升级完成 9 重启 rs-server 完成 20:28 2 秒 重启 rs-server 完成，用时 2.6 秒 8 启动 rs-server 完成 20:21 3 秒 启动 rs-server 完成，用时 2.2 秒 7 启动 rs-server 完成 20:20 3 秒 启动 rs-server 完成，用时 2.1 秒 6 单服务回滚 rs-server 完成 20:19 1 秒 rs-server 回滚完成 5 单服务升级 rs-server 完成 20:19 1 秒 rs-server 升级完成 4 新建站点「走查二号」 完成 20:18 0 秒 站点「走查二号」建好了（文件夹 sites\走查二号），启动任务已经提交给它 3 单服务回滚 rs-server 完成 20:18 0 秒 rs-server 回滚完成 2 单服务升级 rs-server 完成 
+eval> 任务页: 任务记录 编号 任务 状态 开始 用时 结果 3 单服务回滚 rs-server 完成 14:23 0 秒 rs-server 回滚完成 2 单服务升级 rs-server 完成 14:23 0 秒 rs-server 升级完成 1 重启 rs-server 完成 14:22 2 秒 重启 rs-server 完成，用时 2.6 秒 输出 点一条任务，在这里看它的输出
 shot> w10-jobs.png
 shot> w11-config.png
 shot> w12-dbnums.png
-OK   房间页：进页才读清单，读到就有摘要，读不到就写明原因  ({"summary":"共 12 间 · 有构件 9 间 · 无构件 2 间 · 构件数未知 1 间 · 读取于 20:29:11","notes":"","rows":12})
+OK   房间页：进页才读清单，读到就有摘要，读不到就写明原因  ({"summary":"共 12 间 · 有构件 9 间 · 无构件 2 间 · 构件数未知 1 间 · 读取于 14:23:29","notes":"","rows":12})
 shot> w12b-rooms.png
 OK   只有一个站点：侧栏在这台服务器下面只多出一条站点清单（一条，用工程名显示），顶栏没有站点下拉框，升级入口照常可用  ({"sites":["AvevaMarineSample/configured"],"kids":["AvevaMarineSample4/4"],"select":false,"off":[]})
 eval> 扮一台不会管多个站点的旧代理：把它答的能力表里的 sites.v1 去掉，再读一次代理信息: 能力表里没有 sites.v1 了
@@ -61,8 +61,8 @@ OK   MDB 名称带斜杠：填完当场报错，不显示 ✓（以前要到提�
 shot> w16b-site-mdb-slash.png
 OK   MDB 名称改回去：那句报错收走  (mdb=ALL | field-msg | )
 eval> 新建站点的表单：填 E3D 根目录、工程名、工程代号，端口用那台服务器给的那一组，访问范围选全部网卡: 8109,8122,9198,3200
-OK   那台服务器核对过了：弹确认，写着站点名、文件夹、四个端口和访问范围；这时还什么都没建  ({"t":"在 127.0.0.1:18691 上新建站点「走查二号」？","b":"文件夹：sites\\走查二号\n程序从现有安装里拷一份，连余量要空出 256.0 MB，磁盘还剩 39.9 GB\n端口：数据库 8109 · 后端 8122 · rs-server 9198 · 前端 3200\n访问范围：全部网卡（别的机器要访问，还得在防火墙里放行端口，建好后会列出来）\n建好后启动它的全套服务。已有的站点不受影响。","ok":"新建并启动","sites":1})
-OK   确认框里磁盘那一行：说的是新建前连余量要空出多少，不把它叫成程序的大小  (程序从现有安装里拷一份，连余量要空出 256.0 MB，磁盘还剩 39.9 GB)
+OK   那台服务器核对过了：弹确认，写着站点名、文件夹、四个端口和访问范围；这时还什么都没建  ({"t":"在 127.0.0.1:18691 上新建站点「走查二号」？","b":"文件夹：sites\\走查二号\n程序从现有安装里拷一份，连余量要空出 256.0 MB，磁盘还剩 55.7 GB\n端口：数据库 8109 · 后端 8122 · rs-server 9198 · 前端 3200\n访问范围：全部网卡（别的机器要访问，还得在防火墙里放行端口，建好后会列出来）\n建好后启动它的全套服务。已有的站点不受影响。","ok":"新建并启动","sites":1})
+OK   确认框里磁盘那一行：说的是新建前连余量要空出多少，不把它叫成程序的大小  (程序从现有安装里拷一份，连余量要空出 256.0 MB，磁盘还剩 55.7 GB)
 shot> w17-site-confirm.png
 OK   建好了：页面已经切到新站点；向导留着，列出别的机器访问要放行的三个端口和一条现成的命令；这一路的写请求只有两次 POST /v1/sites（先核对、再新建），没有一个写到已有的站点上  ({"title":"站点「走查二号」建好了（文件夹 sites\\走查二号），启动任务已经提交给它","ports":"后端 8122 · rs-server 9198 · 前端 3200","cmd":"netsh advfirewall firewall add rule name=\"AIOS 站点 走查二号\" dir=in action=allow protocol=TCP localport=8122,9198,3200","curSite":"走查二号","writes":["POST /v1/sites","POST /v1/sites","POST /v1/sites/%E8%B5%B0%E6%9F%A5%E4%BA%8C%E5%8F%B7/refresh"]})
 shot> w18-site-done.png
@@ -90,9 +90,9 @@ OK   整段走查没有未捕获的脚本异常  (0 个未捕获异常)
 [log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/info
 [log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/status
 [log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/services/versions
-[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/status?summary=1
 [log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/logs?source=backend&after=0&max=1&wait=0
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/status?summary=1
 [log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/info
 [log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/auth/login
-reqlog> 464 个请求记在 D:\work\plant-code\old\wt92-dash-vue\gen-model\tools\deploy-dash\target\test-run\walk-baseline\walk.reqlog.jsonl
+reqlog> 476 个请求记在 D:\work\plant-code\old\wt92-dash-vue\gen-model\tools\deploy-dash\target\test-run\walk-baseline-v4a\walk.reqlog.jsonl
 == 32/33 通过，1 项不符

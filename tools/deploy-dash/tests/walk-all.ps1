@@ -5,7 +5,7 @@
 为什么要它：跑法以前只写在提交说明里（先停模拟代理、重置根目录、切到 running_healthy、浏览器用新的资料夹），
 少一步就会有几条断言不过。规范 048 要拿同一组场景对拍新旧两个页面，跑法得固定下来。
 
-分几轮跑，每一轮都用刚备好的模拟环境和新的浏览器资料夹。每一轮跑哪些场景写在 walk-plan.json 的 rounds 里（walk-verdict.js 也读它）：
+分几轮跑，每一轮都用刚备好的模拟环境（任务记录和守护的记录清空）和新的浏览器资料夹。每一轮跑哪些场景写在 walk-plan.json 的 rounds 里（walk-verdict.js 也读它）：
   main      walk.json，接着 walk2.json（同一个浏览器页面）
   plantui   walk-plantui.json
   watchdog  walk-watchdog.json（这一轮用 deploy-agent-dev.exe：场景要注入「rs-server 退出」的故障，deploy-dash-agent 的模拟数据不认）
@@ -150,11 +150,19 @@ $pageSha = ''
 try {
     foreach ($round in $Rounds) {
         Write-Output "===== 第 $round 轮 ====="
-        # 1. 备模拟环境：先停我们自己的模拟代理，再重置根目录（开升级）
+        # 1. 备模拟环境：先停我们自己的模拟代理，再重置根目录（开升级），清空任务记录和守护的记录
         Stop-OurAgents
         if (Test-Listening $Port) { Fail-Env "端口 $Port 被别的程序占着，用 -Port 换一个" }
         if (Test-Listening $CdpPort) { Fail-Env "调试端口 $CdpPort 被别的程序占着，用 -CdpPort 换一个" }
         & (Join-Path $PSScriptRoot 'mock-root.ps1') -Root $Root -ExeDir $ExeDir -UpgradeKey -Reset | ForEach-Object { Write-Output "  mock-root> $_" }
+        # 代理起来时读回根目录里留下的任务：任务记录页的整张列表（表格的列宽跟着最宽的那一格走）、「任务」日志里放回的输出、
+        # 面板日志里「读回几个任务」那一句，都随前面跑过什么而变，同一个页面跑两遍也对不上。所以每一轮都从没有任务记录开始。
+        # watchdog.json 里守护最近几次重启记的是任务号，任务清了它也得清（场景拿「上一次重启的任务号」和新任务比大小）；
+        # 文件不在时代理照 agent.toml 的缺省起来：开着、没有暂停、没有记录
+        foreach ($rel in 'run\gui\jobs', 'run\gui\watchdog.json') {
+            $p = Join-Path $Root $rel
+            if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force }
+        }
 
         # 2. 起模拟代理，切到「服务都在跑」
         $agentLog = Join-Path $Out "agent-$round.log"

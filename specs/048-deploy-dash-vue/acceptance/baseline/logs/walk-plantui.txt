@@ -18,10 +18,10 @@ OK   这一段没有未捕获的脚本异常  (0 个未捕获异常)
 [log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
 [log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
 [log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/info
-[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/services/versions
-[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/status
 [log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/status?summary=1
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/status
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/services/versions
 [log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/logs?source=backend&after=0&max=1&wait=0
 [log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/info
-reqlog> 70 个请求记在 D:\work\plant-code\old\wt92-dash-vue\gen-model\tools\deploy-dash\target\test-run\walk-baseline\walk-plantui.reqlog.jsonl
+reqlog> 70 个请求记在 D:\work\plant-code\old\wt92-dash-vue\gen-model\tools\deploy-dash\target\test-run\walk-baseline-v4a\walk-plantui.reqlog.jsonl
 == 6/6 通过

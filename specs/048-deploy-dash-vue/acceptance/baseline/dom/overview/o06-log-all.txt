@@ -21,8 +21,8 @@
   <span class="t">
     "# "
   <span class="src">
-    "任务"
+    "面板"
   <span class="lv">
     "INFO "
   <span class="x">
-    "up：起 数据库（端口 #）…"
+    "代理启动（不带界面库的 exe）：PID #，根 D:\\work\\plant-code\\old\\wt#-dash-vue\\gen-model\\tools\\deploy-dash\\target\\test-run\\mock，听 #，模拟数据"
