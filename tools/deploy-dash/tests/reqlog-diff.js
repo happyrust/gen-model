@@ -5,6 +5,7 @@
 //   写请求（GET 以外）：逐条比，顺序、目标、路径、查询串、请求体、带没带令牌、自定义头的名字都要一致。
 //   读请求（GET）：按「目标、路径、查询键的集合」比有没有，不比次数——轮询发几次和时机有关。
 //   路径里纯数字的一段（任务号这类，模拟代理每次运行接着往下编）不比具体的数，只比位置：/v1/jobs/12 和 /v1/jobs/20 算同一种。
+//   发往别的服务器的请求，目标只比协议和主机名，不比端口：模拟代理起在哪个端口是环境的事（缺省的被占着就得换一个）。
 //   浏览器替跨源请求发的预检（OPTIONS）不是页面自己发的，先后也没有定数，不参加比对。
 //   --ignore-query / --ignore-body：每次都变的查询参数或请求体字段（时间戳、随机数），只比有没有这个键，不比值。
 //   --paths <正则>：只比路径符合这个正则的请求。新页面分里程碑做，还没做到的页面不会发它们的请求，
@@ -36,8 +37,9 @@ const norm = x => {
 };
 const pathOf = r => String(r.path).replace(/\/\d+(?=\/|$)/g, '/:n');
 const queryOf = r => (r.query || []).map(q => (ignoreQuery.has(q.split('=')[0]) ? q.split('=')[0] + '=(不比)' : q));
-const writeKey = r => JSON.stringify([r.method, r.origin || '', pathOf(r), queryOf(r), !!r.auth, r.xHeaders || [], norm(r.body)]);
-const readKey = r => JSON.stringify([r.origin || '', pathOf(r), [...new Set((r.query || []).map(q => q.split('=')[0]))].sort()]);
+const originOf = r => String(r.origin || '').replace(/:\d+$/, ':(端口)');
+const writeKey = r => JSON.stringify([r.method, originOf(r), pathOf(r), queryOf(r), !!r.auth, r.xHeaders || [], norm(r.body)]);
+const readKey = r => JSON.stringify([originOf(r), pathOf(r), [...new Set((r.query || []).map(q => q.split('=')[0]))].sort()]);
 const show = r => `${r.method} ${r.origin || ''}${r.path}${(r.query || []).length ? '?' + r.query.join('&') : ''}${r.body ? ' ' + JSON.stringify(r.body).slice(0, 200) : ''}  （第 ${r.step} 步 ${r.op}${r.label ? '：' + String(r.label).slice(0, 40) : ''}）`;
 
 const a = load(fileA);
