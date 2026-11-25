@@ -7,7 +7,10 @@
     "milestones.<名字>.shots：超出容差的截图逐张登记原因（SC-6）。键是「轮/文件名」，整轮都还没做到时可以写「轮/*」。没登记的超差算不过。",
     "milestones.<名字>.dom：和基线不一样的页面结构（场景里 dom 操作存下的）逐份登记原因，键的写法和 shots 一样。没登记的不一样算不过。基线里没有结构记录的轮不比。",
     "reqlog.<场景>：这份场景请求对拍的额外规则。ignoreBody 列出请求体里每次都变的字段（时间戳一类），只比有没有这个键、不比值（reqlog-diff.js 的 --ignore-body）；writesByOrigin 为 true 时写请求按发往哪台分串比先后（--writes-by-origin，页面同时给几台发请求时用）。walk-baseline.ps1 核对两遍、walk-verdict.js 对拍新页面都照它。",
-    "reqlog 里 walk.json 的 database_host：创建站点向导里「数据库 IP」的缺省值，取这台机器当时的网卡地址（domain/servers.js 的 defaultHostIp，照搬），跟着运行环境变。录基线和 M4 出口时是 172.18.0.1；M5 出口时那块虚拟网卡没起来，用旧页面重跑 main 一轮发出的也变成了 192.168.150.15（acceptance/m5-2026-11-25.md），所以只比键、不比值"
+    "reqlog 里 walk.json 的 database_host：创建站点向导里「数据库 IP」的缺省值，取这台机器当时的网卡地址（domain/servers.js 的 defaultHostIp，照搬），跟着运行环境变。录基线和 M4 出口时是 172.18.0.1；M5 出口时那块虚拟网卡没起来，用旧页面重跑 main 一轮发出的也变成了 192.168.150.15（acceptance/m5-2026-11-25.md），所以只比键、不比值",
+    "milestones.<名字>.net：为 true 时查 SC-1：走查期间页面只请求了它自己和 /v1/*（web-walk.js --netlog 记的全部请求）。发往别的服务器的 /v1/*（连接服务器、异地协同）是页面本来的功能，请求对拍里已经和旧页面比过，只列出来。",
+    "milestones.<名字>.storage：为 true 时查 SC-8：走完以后浏览器存储里的键不超出下面的 storage，三种密钥（升级密钥、协同共享密钥、Broker 口令）哪个存储里都没有（web-walk.js --storage 记的）。",
+    "storage：方案附录 B 列的浏览器存储的键，照抄。local 是 localStorage 的键，sessionPrefixes 是 sessionStorage 键的开头。"
   ],
   "rounds": {
     "main": ["walk.json", "walk2.json"],
@@ -22,6 +25,10 @@
   "reqlog": {
     "walk.json": { "ignoreBody": ["database_host"] },
     "walk-collab.json": { "ignoreBody": ["updated_at", "joined_at"], "writesByOrigin": true }
+  },
+  "storage": {
+    "local": ["aios_agent_token", "aios_agent_username", "aios_dash_servers", "aios_dash_active_server", "aios_dash_cur_sites", "aios_dash_cmp_server", "aios_dash_theme", "aios_dash_sidebar_collapsed", "aios_collab_status_view"],
+    "sessionPrefixes": ["aios_dash_hist:"]
   },
   "baseline": "../../../specs/048-deploy-dash-vue/acceptance/baseline",
   "milestones": {
@@ -117,6 +124,11 @@
         "main/w03-overview.png": "日志区那几行是模拟代理按运行时刻编出来的，新旧页面从登录到截图的快慢不一样，截到的就不是同几行（两边都是后端来源、格式一样）。基线两遍是同一个页面、同样的快慢，这张图自身的波动只有 0.174%，所以日志一变就超。M4 登记过同一个原因；M5 顶栏页签已经齐了，这次 0.684%（允许 0.674%）只差在日志区",
         "main/w19c-back-default.png": "旧页面这张上多一个侧栏第一个站点的悬停提示：旧页面点站点以后整段重画侧栏，鼠标底下换成了新元素，浏览器补发 mouseover，提示 350 毫秒后出来；新页面侧栏按站点复用按钮，不补发，提示要等鼠标再动一下才出（M4 出口时实测，见 acceptance/m4-2026-11-25.md）。M5 顶栏页签已经齐了，这次 2.51% 只差在这个提示（M4 时加上缺页签是 3.50%）"
       }
+    },
+    "M6": {
+      "rounds": ["shell", "overview", "plantui", "watchdog", "main", "settings", "servers", "collab"],
+      "net": true,
+      "storage": true
     }
   }
 }

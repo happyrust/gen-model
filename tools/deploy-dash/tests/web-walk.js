@@ -11,6 +11,12 @@
 // typefile / typefileif 读到的文件内容只送进页面，不打印。
 // --reqlog <文件>：把页面发往 /v1/ 的请求逐条记下来（方法、路径、排序后的查询串、请求体），给 reqlog-diff.js 对拍两个页面用（规范 048）。
 // 请求体里名字像口令、令牌、密钥的字段只记摘要，不记原值；请求头只记带没带令牌和自定义头的名字。不加这个参数时什么都不记。
+// --netlog <文件>：页面发出的每个请求都记一行（不只 /v1/）：方法、类别（Document、Fetch、Image……）、协议、源（和页面同源的记空）、路径，
+//   查询串和请求体不记。给 walk-verdict.js 核对规范 048 的 SC-1（走查期间页面只请求它自己和 /v1/*）。
+// --storage <文件>：走完以后记下浏览器存储里有哪些键（localStorage、sessionStorage 的键，有没有 cookie，IndexedDB 和 Cache Storage 的名字），
+//   再查三种密钥（升级密钥、协同共享密钥、Broker 口令）在哪个键里出现过，只记位置不记原值。给 walk-verdict.js 核对 SC-8。
+//   升级密钥取 --upgrade-key-file 的内容；后两种取页面发出的 /v1/collab/config（shared_secret、broker.password）
+//   和 /v1/collab/test-broker（password）请求体里的值，原值只放在内存里。
 // dom 操作（{ op: 'dom', path, sels }）：把这几个元素的结构规整后写成文本，存到 --dom <目录>（缺省 <沙盒目录>/dom），给 dom-diff.js 对拍两个页面的结构用。
 // 规整的办法见下面 DOM_DUMP 前的说明。
 const fs = require('fs');
@@ -49,6 +55,8 @@ const upgradeKeyFile = path.resolve(opt('--upgrade-key-file') || path.join(mockR
 const pick1 = path.resolve(opt('--pick1') || path.join(runDir, 'web', 'pick', 'rs-server.exe'));
 const pick2 = path.resolve(opt('--pick2') || path.join(runDir, 'web', 'pick2', 'rs-server.exe'));
 const reqLogFile = opt('--reqlog') ? path.resolve(opt('--reqlog')) : '';
+const netLogFile = opt('--netlog') ? path.resolve(opt('--netlog')) : '';
+const storageFile = opt('--storage') ? path.resolve(opt('--storage')) : '';
 const domDir = path.resolve(opt('--dom') || path.join(runDir, 'dom'));
 
 // 在页面里执行：把几个元素的结构写成一行一个节点的文本。两个页面画出来一样、只是写法不同的地方要规整掉，不然全是噪声：
@@ -143,6 +151,21 @@ function redactBody(text) {
   return walk(v, '');
 }
 
+// 在页面里执行：浏览器存储里有哪些键，传进来的密钥原值在哪个键（键名或值）里出现过。只回键名和命中的位置，不回值
+const STORAGE_SCAN = `(async list => {
+  const rows = st => { const o = []; for (let i = 0; i < st.length; i++) { const k = st.key(i); o.push([k, String(st.getItem(k) || '')]); } return o; };
+  const out = { local: [], session: [], cookie: !!document.cookie, idb: [], caches: [], hits: [] };
+  for (const [where, st, to] of [['localStorage', localStorage, 'local'], ['sessionStorage', sessionStorage, 'session']]) {
+    const rs = rows(st);
+    out[to] = rs.map(r => r[0]).sort();
+    for (const [k, v] of rs) list.forEach((s, i) => { if (k.includes(s) || v.includes(s)) out.hits.push({ where, key: k, secret: i }); });
+  }
+  list.forEach((s, i) => { if (document.cookie.includes(s)) out.hits.push({ where: 'cookie', key: '', secret: i }); });
+  try { out.idb = ((await indexedDB.databases()) || []).map(d => d.name); } catch (_) { out.idb = ['（读不到）']; }
+  try { out.caches = typeof caches === 'undefined' ? [] : await caches.keys(); } catch (_) { out.caches = ['（读不到）']; }
+  return out;
+})`;
+
 function sha256File(filePath) {
   try {
     if (!fs.existsSync(filePath)) return '';
@@ -169,6 +192,8 @@ const vars = Object.assign({
   PICK2_SHA: pick2Sha,
   PICK2_SHA8: pick2Sha.slice(0, 8)
 }, varsArg());
+// --netlog 里「同源」按场景打开的页面地址算，不按请求自己的文档地址：顶层导航到别处时文档地址就是那个别处
+const walkPageOrigin = (() => { try { return new URL(vars.AGENT_URL).origin; } catch (_) { return ''; } })();
 
 function substituteVars(rawText) {
   let out = rawText;
@@ -194,7 +219,27 @@ async function main() {
   const pending = new Map();
   const logs = [];
   const reqs = [];
+  const nets = [];
+  // 协同共享密钥和 Broker 口令的原值只放在内存里，走完拿去查浏览器存储（--storage）
+  const secrets = { shared: new Set(), broker: new Set() };
   let stepNo = 0, stepOp = '', stepLabel = '';
+  // --netlog 的一行：类别、协议、源（和页面同源的记空）、路径；data:、blob: 这类不走网络的只记协议
+  const netEntry = (url, method, type) => {
+    let u = null;
+    try { u = new URL(url); } catch (_) { /* 解析不了的只记协议 */ }
+    const scheme = u ? u.protocol.replace(/:$/, '') : String(url).split(':')[0];
+    const net = !!u && /^(https?|wss?)$/.test(scheme);
+    return { step: stepNo, op: stepOp, method, type: type || '', scheme, origin: net && u.origin !== walkPageOrigin ? u.origin : '', path: net ? u.pathname : '' };
+  };
+  const noteSecrets = r => {
+    if (typeof r.postData !== 'string') return;
+    let u, b;
+    try { u = new URL(r.url); b = JSON.parse(r.postData); } catch (_) { return; }
+    if (!b || typeof b !== 'object') return;
+    const add = (set, v) => { if (typeof v === 'string' && v) set.add(v); };
+    if (u.pathname === '/v1/collab/config') { add(secrets.shared, b.shared_secret); add(secrets.broker, b.broker && b.broker.password); }
+    else if (u.pathname === '/v1/collab/test-broker') add(secrets.broker, b.password);
+  };
   let loadFired = null;
   const send = (method, params = {}) => new Promise((res, rej) => {
     const i = ++id;
@@ -222,7 +267,12 @@ async function main() {
     } else if (m.method === 'Page.javascriptDialogOpening') {
       logs.push('[dialog.' + m.params.type + '] ' + m.params.message);
       send('Page.handleJavaScriptDialog', { accept: true }).catch(() => {});
-    } else if (m.method === 'Network.requestWillBeSent' && reqLogFile) {
+    } else if (m.method === 'Network.webSocketCreated' && netLogFile) {
+      nets.push(netEntry(m.params.url, 'GET', 'WebSocket'));
+    } else if (m.method === 'Network.requestWillBeSent') {
+      if (netLogFile) nets.push(netEntry(m.params.request.url, m.params.request.method, m.params.type));
+      if (storageFile) noteSecrets(m.params.request);
+      if (!reqLogFile) return;
       const r = m.params.request;
       let u, pageOrigin = '';
       try { u = new URL(r.url); } catch (_) { return; }
@@ -246,7 +296,7 @@ async function main() {
   await send('Runtime.enable');
   await send('Log.enable');
   await send('DOM.enable');
-  if (reqLogFile) await send('Network.enable');
+  if (reqLogFile || netLogFile || storageFile) await send('Network.enable');
   const evalJs = async (js) => {
     const r = await send('Runtime.evaluate', { expression: js, awaitPromise: true, returnByValue: true });
     if (r.exceptionDetails) throw new Error('eval: ' + ((r.exceptionDetails.exception && r.exceptionDetails.exception.description) || r.exceptionDetails.text));
@@ -444,10 +494,35 @@ async function main() {
       console.log('STEP-FAIL ' + s.op + ' ' + what + ': ' + e.message);
     }
   }
+  if (storageFile) {
+    // 升级密钥取 --upgrade-key-file（场景里 typefileif 送进页面的就是它，同样去掉首尾空白）
+    let upgradeKey = '';
+    try { if (fs.existsSync(upgradeKeyFile)) upgradeKey = fs.readFileSync(upgradeKeyFile, 'utf8').trim(); } catch (_) { /* 读不到就不查这一种 */ }
+    const list = [], kinds = [];
+    if (upgradeKey) { list.push(upgradeKey); kinds.push('升级密钥'); }
+    for (const v of secrets.shared) { list.push(v); kinds.push('协同共享密钥'); }
+    for (const v of secrets.broker) { list.push(v); kinds.push('Broker 口令'); }
+    let st;
+    try {
+      st = await evalJs(STORAGE_SCAN + '(' + JSON.stringify(list) + ')');
+      st.hits = st.hits.map(h => ({ where: h.where, key: h.key, secret: kinds[h.secret] }));
+    } catch (e) {
+      st = { error: e.message };
+    }
+    st.checked = { '升级密钥': upgradeKey ? 1 : 0, '协同共享密钥': secrets.shared.size, 'Broker 口令': secrets.broker.size };
+    fs.mkdirSync(path.dirname(storageFile), { recursive: true });
+    fs.writeFileSync(storageFile, JSON.stringify(st, null, 2) + '\n');
+    console.log('storage> ' + (st.error ? '读不到：' + st.error : `localStorage ${st.local.length} 个键、sessionStorage ${st.session.length} 个键，密钥命中 ${st.hits.length} 处`) + '，记在 ' + storageFile);
+  }
   if (reqLogFile) {
     fs.mkdirSync(path.dirname(reqLogFile), { recursive: true });
     fs.writeFileSync(reqLogFile, reqs.map(r => JSON.stringify(r)).join('\n') + (reqs.length ? '\n' : ''));
     console.log('reqlog> ' + reqs.length + ' 个请求记在 ' + reqLogFile);
+  }
+  if (netLogFile) {
+    fs.mkdirSync(path.dirname(netLogFile), { recursive: true });
+    fs.writeFileSync(netLogFile, nets.map(r => JSON.stringify(r)).join('\n') + (nets.length ? '\n' : ''));
+    console.log('netlog> ' + nets.length + ' 个请求记在 ' + netLogFile);
   }
   const failed = results.filter(r => !r.ok).length;
   console.log(`== ${results.length - failed}/${results.length} 通过` + (failed ? `，${failed} 项不符` : ''));

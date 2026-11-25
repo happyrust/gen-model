@@ -2,7 +2,7 @@
 //   node walk-verdict.js <走查结果目录> --milestone M1 [--mode embedded|proxy] [--dist <web-vue/dist/index.html>] [--plan <walk-plan.json>]
 //
 // <走查结果目录> 是 walk-all.ps1 / walk-embedded.ps1 的 -Out。要过什么写在 walk-plan.json 的 milestones 里。
-// 依次查五件事，全过退出码 0，有一件不过退出码 1，用法或环境不对退出码 2：
+// 依次查下面几件事，全过退出码 0，有一件不过退出码 1，用法或环境不对退出码 2：
 //   1. 跑的是当前的构建产物：summary.txt 里页面的 sha256 开头和 dist/index.html 的一样；该跑的轮都跑了。
 //      内嵌模式（缺省，里程碑出口用）下页面地址就是模拟代理的地址；代理模式（日常用）下不是。
 //   2. 断言不比旧页面的基线差：基线里通过的断言这次都通过，基线里没有的步骤失败（STEP-FAIL）这次也不能有。
@@ -11,6 +11,10 @@
 //   4. 截图和基线一致：shot-diff.js，超出容差的每一张都要在 plan 的 shots 里登记了原因。
 //   5. 页面结构和基线一致：dom-diff.js 比场景里 dom 操作存下的结构（元素、类名、属性、文字），不一样的每一份都要在 plan 的 dom 里登记了原因。
 //      基线里没有结构记录的轮（早先录的那几轮）不比。
+//   6. （里程碑写了 net: true 才查）SC-1：走查期间页面只请求了它自己和 /v1/*（web-walk.js --netlog 记的全部请求）。
+//      发往别的服务器的 /v1/*（连接服务器、异地协同）是页面本来的功能，第 3 件已经和旧页面比过，这里列出来不算不过。
+//   7. （里程碑写了 storage: true 才查）SC-8：走完以后浏览器存储里的键不超出 plan 的 storage（抄自方案附录 B），
+//      三种密钥哪个存储里都没有（web-walk.js --storage 记的）。
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -228,6 +232,65 @@ for (const r of rounds) {
   }
   note(`${r}：${okCount} 份和基线一致` + (explained.length ? `，${explained.length} 份不一样但已登记原因` : ''));
   for (const e of explained) console.log('      ' + e);
+}
+
+// ── 6. SC-1：走查期间页面只请求它自己和 /v1/* ──
+if (ms.net) {
+  console.log('── 6. SC-1：走查期间页面请求了什么（只许页面本身和 /v1/*）');
+  for (const { scenario } of scenarios) {
+    if (scenarioRule(scenario).skip) continue;
+    const f = path.join(runDir, nameOf(scenario) + '.netlog.jsonl');
+    if (!fs.existsSync(f)) { fail(`${scenario}：这次没有全部请求的记录（web-walk.js 没带 --netlog？）`); continue; }
+    const rows = fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l));
+    const c = { page: 0, api: 0, peer: 0, local: 0 };
+    const peers = new Set();
+    const bad = new Map();
+    for (const r of rows) {
+      const net = /^(https?|wss?)$/.test(r.scheme);
+      if (!net && /^(data|blob|about)$/.test(r.scheme)) c.local++;
+      else if (net && r.path.startsWith('/v1/')) { if (r.origin) { c.peer++; peers.add(r.origin); } else c.api++; }
+      else if (net && !r.origin && r.type === 'Document' && r.path === '/') c.page++;
+      else { const k = `${r.type || '?'} ${r.method} ${r.origin || '同源'}${r.path || r.scheme + ':'}`; bad.set(k, (bad.get(k) || 0) + 1); }
+    }
+    if (bad.size) {
+      fail(`${scenario}：页面请求了它自己和 /v1/* 以外的东西`);
+      for (const [k, n] of bad) console.log(`      ${k}  ×${n}`);
+    } else {
+      note(`${scenario}：${rows.length} 个请求，页面本身 ${c.page} 次、同源 /v1/* ${c.api} 个` +
+        (c.peer ? `、发往别的服务器的 /v1/* ${c.peer} 个（${[...peers].join('、')}；第 3 项和旧页面比过）` : '') +
+        (c.local ? `、不走网络的 ${c.local} 个（data: 一类）` : '') + '，没有别的');
+    }
+  }
+}
+
+// ── 7. SC-8：走完以后存储里的键不超出附录 B，三种密钥哪里都没有 ──
+if (ms.storage) {
+  const allow = plan.storage || {};
+  const localOk = new Set(allow.local || []);
+  const prefixes = allow.sessionPrefixes || [];
+  if (!localOk.size) bail('walk-plan.json 里没有 storage.local（方案附录 B 的键）');
+  console.log('── 7. SC-8：走完以后浏览器存储里的键（只许方案附录 B 里的）和三种密钥');
+  for (const { scenario } of scenarios) {
+    if (scenarioRule(scenario).skip) continue;
+    const f = path.join(runDir, nameOf(scenario) + '.storage.json');
+    if (!fs.existsSync(f)) { fail(`${scenario}：这次没有存储记录（web-walk.js 没带 --storage？）`); continue; }
+    const s = JSON.parse(fs.readFileSync(f, 'utf8'));
+    if (s.error) { fail(`${scenario}：走完以后读不到浏览器存储：${s.error}`); continue; }
+    const extra = [
+      ...s.local.filter(k => !localOk.has(k)).map(k => 'localStorage ' + k),
+      ...s.session.filter(k => !prefixes.some(p => k.startsWith(p))).map(k => 'sessionStorage ' + k),
+      ...(s.cookie ? ['cookie'] : []),
+      ...s.idb.map(n => 'IndexedDB ' + n),
+      ...s.caches.map(n => 'Cache Storage ' + n)
+    ];
+    if (extra.length) fail(`${scenario}：存储里有附录 B 以外的东西：${extra.join('、')}`);
+    if (s.hits.length) fail(`${scenario}：密钥落进了存储：${s.hits.map(h => `${h.secret}在 ${h.where} ${h.key}`).join('、')}`);
+    if (!extra.length && !s.hits.length) {
+      const checked = Object.entries(s.checked || {}).filter(([, n]) => n > 0).map(([k, n]) => `${k} ${n} 个`).join('、');
+      note(`${scenario}：localStorage ${s.local.length} 个键、sessionStorage ${s.session.length} 个键，都在附录 B 里；` +
+        (checked ? `查了${checked}，存储里都没有` : '这份场景没碰到密钥'));
+    }
+  }
 }
 
 console.log('');
