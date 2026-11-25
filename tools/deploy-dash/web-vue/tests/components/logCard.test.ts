@@ -145,6 +145,24 @@ describe('日志卡片', () => {
     expect([followed, up, grown, view.scrollTop, jump.classes().includes('hidden'), document.activeElement === view, log.logFollow].join(' | ')).toBe('900 | false:回到最新:#i-down | 0:回到最新 · 新 3 行:5 | 900 | true | true | true');
   });
 
+  it('日志接连追加时输入框不丢焦点：光标在搜索框里，接连来两批新行、跟着滚到底，焦点和框里的字都还在（SC-7）', async () => {
+    const { w, log, view } = open();
+    const second = held(), third = held();
+    firstBatch([L('行 a'), L('行 b')], { more: true });
+    script.push(second.wait, third.wait);
+    log.startPolling();
+    await settle();
+    // 打到一半，还没派发 input。重画时用的是框里此刻的字（契约 C10，和旧页面一样），所以打的字要能命中新来的行
+    const input = w.find('#log-search').element as HTMLInputElement;
+    input.focus();
+    input.value = '行';
+    second.answer({ lines: [L('行 c'), L('行 d'), L('行 e')], next: 705, newest: 1003, more: true });
+    await settle();
+    third.answer({ lines: [L('行 f')], next: 706, newest: 1004 });
+    await settle();
+    expect([document.activeElement === input, input.value, w.findAll('#log-view .log-line').length, view.scrollTop].join(' | ')).toBe('true | 行 | 6 | 900');
+  });
+
   it('日志区高度是 0（正看着别的页）时的滚动事件不算数；切回概览页时还在跟随就滚到底', async () => {
     const { w, log, view } = open();
     firstBatch([L('a')]);
