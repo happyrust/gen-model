@@ -1,4 +1,4 @@
-走查基线（walk-baseline.ps1 写于 2026-11-25 23:18:11）
+走查基线（walk-baseline.ps1 写于 2026-11-26 01:44:48）
 页面：旧页面（这次写入的几轮 sha256 开头 d6c931c878b70a08）；每轮的跑法见 walk-all.ps1
 
 main       walk.json              == 32/33 通过，1 项不符
@@ -11,3 +11,5 @@ overview   walk-overview.json     == 47/47 通过
 settings   walk-settings.json     == 43/43 通过
 servers    walk-servers.json      == 41/41 通过
 collab     walk-collab.json       == 56/56 通过
+storage    walk-compat-old.json   == 7/7 通过
+storage    walk-compat-new.json   == 10/10 通过

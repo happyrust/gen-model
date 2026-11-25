@@ -14,6 +14,7 @@
   collab    walk-collab.json（规范 048 M5 补的异地协同）。这一轮另起两个模拟代理当另外两台服务器（-Port2、-Root2，-Port3、-Root3）：
             协同组的成员要在不同的站点上（同一个站点换个地址连两次，两个「成员」写的是同一份组定义，改组时版本号对不上），
             加成员又要一个同工程、还没进组的站点，而同一个代理上工程代号不能重复
+  storage   walk-compat-old.json、walk-compat-new.json（规范 048 M6 补的存储兼容）：两份之间要换代理，由 storage-compat.ps1 跑，这里不跑
 
 要用到的程序都在 -ExeDir：deploy-dash-agent.exe（cargo build -p deploy-dash）和 deploy-agent-dev.exe
 （cargo build -p deploy-agent --bin deploy-agent-dev），都经 output\ops\with-build-lock.ps1 编。
@@ -82,7 +83,13 @@ $vueProc = $null
 if ($Vue) { $PageUrl = "http://127.0.0.1:$VuePort" }
 # 用 pwsh -File 调用时数组参数会变成一个带逗号的字符串，这里拆开
 $Rounds = @($Rounds | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-if ($Rounds.Count -eq 0) { $Rounds = @($scenarios.Keys) }
+# storage 一轮要在两份场景之间换代理，由 storage-compat.ps1 跑，这里不跑
+if ($Rounds.Count -eq 0) { $Rounds = @($scenarios.Keys | Where-Object { $_ -ne 'storage' }) }
+if ($Rounds -contains 'storage') {
+    Write-Output 'storage 一轮要在两份场景之间换代理，用 tests\storage-compat.ps1 跑'
+    [Console]::OutputEncoding = $oldEncoding
+    exit 2
+}
 $unknown = @($Rounds | Where-Object { -not $scenarios.ContainsKey($_) })
 if ($unknown.Count -gt 0) {
     Write-Output "不认识的轮：$($unknown -join '、')。可以写 $(@($scenarios.Keys) -join '、')"

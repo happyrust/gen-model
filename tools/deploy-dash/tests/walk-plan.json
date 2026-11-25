@@ -10,7 +10,8 @@
     "reqlog 里 walk.json 的 database_host：创建站点向导里「数据库 IP」的缺省值，取这台机器当时的网卡地址（domain/servers.js 的 defaultHostIp，照搬），跟着运行环境变。录基线和 M4 出口时是 172.18.0.1；M5 出口时那块虚拟网卡没起来，用旧页面重跑 main 一轮发出的也变成了 192.168.150.15（acceptance/m5-2026-11-25.md），所以只比键、不比值",
     "milestones.<名字>.net：为 true 时查 SC-1：走查期间页面只请求了它自己和 /v1/*（web-walk.js --netlog 记的全部请求）。发往别的服务器的 /v1/*（连接服务器、异地协同）是页面本来的功能，请求对拍里已经和旧页面比过，只列出来。",
     "milestones.<名字>.storage：为 true 时查 SC-8：走完以后浏览器存储里的键不超出下面的 storage，三种密钥（升级密钥、协同共享密钥、Broker 口令）哪个存储里都没有（web-walk.js --storage 记的）。",
-    "storage：方案附录 B 列的浏览器存储的键，照抄。local 是 localStorage 的键，sessionPrefixes 是 sessionStorage 键的开头。"
+    "storage：方案附录 B 列的浏览器存储的键，照抄。local 是 localStorage 的键，sessionPrefixes 是 sessionStorage 键的开头。",
+    "rounds.storage（存储兼容，SC-5）：两份场景之间要换代理（旧页面存好数据，再换成嵌新页面的代理打开），由 storage-compat.ps1 跑，walk-all.ps1 不跑。基线是旧页面换旧页面的对照跑两遍录的"
   ],
   "rounds": {
     "main": ["walk.json", "walk2.json"],
@@ -20,7 +21,8 @@
     "overview": ["walk-overview.json"],
     "settings": ["walk-settings.json"],
     "servers": ["walk-servers.json"],
-    "collab": ["walk-collab.json"]
+    "collab": ["walk-collab.json"],
+    "storage": ["walk-compat-old.json", "walk-compat-new.json"]
   },
   "reqlog": {
     "walk.json": { "ignoreBody": ["database_host"] },
@@ -134,6 +136,11 @@
         "main/w19-two-sites.png": "拍的是刚建好的站点「走查二号」，它的启动任务截图时做完没有，看这台机器当时的快慢：做完了侧栏写「4/4」、任务横幅收起，没做完写「启动中」，整页布局跟着变（第 113 步的断言两种都放行）。录基线时两遍旧页面、M5 时新页面都拍到「启动中」；M6 时新页面拍到「4/4」（21.970%），接着用旧页面重跑 main 一轮也拍到「4/4」（21.965%），旧页面重跑和新页面这张只差 310 个像素",
         "main/w19c-back-default.png": "旧页面这张上多一个侧栏第一个站点的悬停提示：旧页面点站点以后整段重画侧栏，鼠标底下换成了新元素，浏览器补发 mouseover，提示 350 毫秒后出来；新页面侧栏按站点复用按钮，不补发，提示要等鼠标再动一下才出（M4 出口时实测，见 acceptance/m4-2026-11-25.md；M5 登记过）。这次 2.506%（允许 0.510%），只差在这个提示"
       }
+    },
+    "M6-storage": {
+      "rounds": ["storage"],
+      "net": true,
+      "storage": true
     }
   }
 }
