@@ -344,7 +344,8 @@ data-*：`data-base`、`data-cfg-goto`、`data-db`、`data-del`、`data-edit`、
 
 ## C10 输入框的值以页面上的为准（M1 新增）
 
-场景有 6 步直接给输入框的 `value` 赋值、不派发 `input` 事件（`walk.json` 第 11、67、79、92、103 步，改的是登录框和创建站点向导），
+场景有 6 步直接给输入框的 `value` 赋值、不派发 `input` 事件（`walk.json` 第 11、67、79、92、104 步，改的是登录框和创建站点向导；
+第 104 步在 T403 拆开第 102 步以前是第 103 步），
 靠的是旧代码「动手那一刻才从页面上读值」。所以新页面的表单也这样做：
 
 - 输入框不用 `v-model`。绑了状态的话，状态里还是旧值，组件下一次重画会把输入框改回去。
@@ -364,6 +365,7 @@ M0 盘点的是 id、`data-*`、类名和全局名。把 4 份场景的选择器
 | `aria-label`：`#site-modal button[aria-label='关闭']`，升级密钥输入框的备选选择器 `input[aria-label*='升级密钥']`、`input[placeholder*='升级密钥']` | `walk.json`、`walk2.json` | `aria-label`、`placeholder` 照抄旧标记 |
 | 标签结构：`#services-tbody tr`、`tr[data-svc=…]`、`#rooms-body tr`、`#view-jobs tbody tr`、`#up-svc-tabs .seg-btn.active` | 四份都有 | 表格还是表格，行还是 `tr` |
 | **内联事件属性**：`button[onclick='openSiteModal()']` | `walk.json` 第 76 步 | **新页面保持不了**，见下 |
+| **派发事件以后在同一步里马上读页面**：MDB 名称改回去、派发 `change`，接着读 `#site-mdb-msg` | `walk.json` 原第 102 步（M4 开工后发现） | **新页面保持不了**：状态改了以后下一拍才重画。场景拆成两步（改值派发事件一步、读提示一步），旧页面上重跑结果和请求与基线相同（T403） |
 
 **`button[onclick='openSiteModal()']` 这一处（2026-11-24 已定按办法 1 做）。** 新页面不写内联事件属性（ESLint 报错级，方案 §4.1），也没有 `openSiteModal` 这个全局名。当时列的两个办法：
 
