@@ -82,7 +82,9 @@
       记录和为达标做的三处改动见 `acceptance/sc7-rooms-2026-11-25.md`，量法是 `tests/rooms-perf.ps1`
 - [x] T304 `src/stores/configStore.ts`、`src/views/config/ConfigView.vue`：5 个分组的导航、两边配置差异表、只保存、保存并重新部署、跨站点端口冲突
       2026-11-25：等任务做完的 `waitJobDone` 放进了 `jobsStore`（M4 的向导和升级也要用）；数据库 IP 的缺省值 `defaultHostIp` 按新签名写进 `domain/servers.js`
-- [ ] T305 单测移植：旧单测分段 10、18、25，分段 8 里设置分组的部分
+- [x] T305 单测移植：旧单测分段 10、18、25，分段 8 里设置分组的部分
+      2026-11-25：分段 10 移植 109 条、18 移植 27 条、25 移植 9 条，分段 8 里设置的 76 条（分段 8 只剩 M4 的 5 条）；
+      `ledger-check.mjs --milestone M3` 通过，`mutations.mjs` 加了 m3-01 到 m3-21，`mutation-check.mjs --only m3` 21 处都被抓到
 - [ ] T306 出口：`walk.json` 里房间和设置相关的步骤通过；5000 间房达到 SC-7（首屏和输入筛选不超过旧页面的 1.2 倍）
 
 ## M4 站点与升级弹窗（看板 CT-18 到 CT-23）
