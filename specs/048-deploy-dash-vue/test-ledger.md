@@ -552,117 +552,117 @@
 | 442 | 还没读过：什么都不写 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 443 | SC-005 后端停止 / 初始化中 / 未通过 / 0 间房：四句各是各的 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 444 | SC-005 四句都不空、两两不同，四种情形都不画空表 | 照搬* |  | 留在 `web-unit.js` | 不动 |
-| 445 | 房间行 名称为空、库号读不出写「—」 | 改写 | `roomsRowHtml` |  | 未处置 |
-| 446 | 房间行 构件数读不出写「未知」、是 0 就写 0 | 改写 | `roomsRowHtml` |  | 未处置 |
-| 447 | 房间行 文字要转义 | 改写 | `roomsRowHtml` |  | 未处置 |
-| 448 | 说明区的一条 色调、转义、「重试」、另起一行的话 | 改写 | `roomsNoteHtml` |  | 未处置 |
-| 449 | 房间页 构件数的口径写在页面上（列头的注） | 文本 |  |  | 未处置 |
-| 450 | 房间页 页签排在「设计库」后面 | 文本 |  |  | 未处置 |
-| 451 | 房间卡片 房间数那一段是按钮，点了到「房间」页 | 文本 |  |  | 未处置 |
+| 445 | 房间行 名称为空、库号读不出写「—」 | 改写 | `roomsRowHtml` | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的页面看画出来的标记） | 已移植 |
+| 446 | 房间行 构件数读不出写「未知」、是 0 就写 0 | 改写 | `roomsRowHtml` | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的页面看画出来的标记） | 已移植 |
+| 447 | 房间行 文字要转义 | 改写 | `roomsRowHtml` | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的页面看画出来的标记） | 已移植 |
+| 448 | 说明区的一条 色调、转义、「重试」、另起一行的话 | 改写 | `roomsNoteHtml` | `web-vue/tests/components/rooms.test.ts`（同名用例；旧页面内联的 onclick 换成点一下「重试」看发出的请求） | 已移植 |
+| 449 | 房间页 构件数的口径写在页面上（列头的注） | 文本 |  | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的页面看画出来的标记） | 已移植 |
+| 450 | 房间页 页签排在「设计库」后面 | 文本 |  | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的页面看画出来的标记） | 已移植 |
+| 451 | 房间卡片 房间数那一段是按钮，点了到「房间」页 | 文本 |  | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的页面看画出来的标记） | 已移植 |
 | 452 | 5000 行 筛选加排序（整页算一遍）最慢的一次不超过 200 毫秒 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 453 | 5000 行 收到清单时规整并排名次不超过 1000 毫秒 | 照搬* |  | 留在 `web-unit.js` | 不动 |
-| 454 | loadRooms 进页：发一次请求、不带 fresh，页面先写「正在读取…」 | 改写 | `enterRooms` `loadRooms` `renderRooms` 等 5 个 |  | 未处置 |
-| 455 | loadRooms 读成：5 行、摘要、欠账提示，表露出来 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 7 个 |  | 未处置 |
-| 456 | loadRooms 读成：表上方写着构件数的口径 | 改写* | `roomsTake` `roomsAutoRead` `renderRooms` 等 7 个 |  | 未处置 |
-| 457 | 搜索后没有行：表里写「没有符合的房间」，旁边写「匹配 0 / 5 间」 | 改写 | `renderRooms` `roomsNoteHtml` `roomsPaintBody` |  | 未处置 |
-| 458 | loadRooms 刷新：带 fresh=1；读的时候旧清单还在，摘要后面写「正在读取…」 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 5 个 |  | 未处置 |
-| 459 | loadRooms 读取出错：写原因、给「重试」，旧清单留着并写明读取时间 | 改写 | `errWhy` `roomsTake` `renderRooms` 等 6 个 |  | 未处置 |
-| 460 | loadRooms 连不上面板服务：照实写，旧清单还在 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 7 个 |  | 未处置 |
-| 461 | 后端不给构件数：列头旁的说明露出，两项功能停用，行照常、按房间号排，构件数一列全是「—」 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 8 个 |  | 未处置 |
-| 462 | 后端不给构件数：表上方不写构件数的口径（没有数可说） | 改写* | `loadRooms` `renderRooms` `roomsNoteHtml` 等 8 个 |  | 未处置 |
-| 463 | loadRooms 未通过：只写原因，旧清单不留、表收起来、表里没有行 | 改写 | `loadRooms` `renderRooms` `roomsRowHtml` 等 7 个 |  | 未处置 |
-| 464 | loadRooms 后端没有房间清单接口 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 5 个 |  | 未处置 |
-| 465 | loadRooms 老的面板服务没有这个端点（404） | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 5 个 |  | 未处置 |
-| 466 | loadRooms 能力表里没有 rooms：不发请求，直接写那句话 | 改写 | `resetRooms` `renderRooms` `roomsPaintBody` 等 6 个 |  | 未处置 |
-| 467 | loadRooms 401：这一页不改口（令牌的事由现有逻辑管） | 改写 | `resetRooms` `renderRooms` `roomsPaintBody` 等 5 个 |  | 未处置 |
-| 468 | loadRooms 连着发两次：只认后发的那次，先发的晚到也不盖 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 8 个 |  | 未处置 |
-| 469 | loadRooms 不认识的结果：读不到房间清单 + 原因 + 重试，旧清单留着 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 6 个 |  | 未处置 |
-| 470 | loadRooms 答复读不懂：照实写，不卡在「正在读取」 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 6 个 |  | 未处置 |
-| 471 | resetRooms 清单、按库筛选、只看无构件清掉，页面上没有上一台的行，排序留着 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 6 个 |  | 未处置 |
-| 472 | 切换服务器 上一台的答复晚到：丢掉，页面上没有它的行，这一台的读取还在等 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 4 个 |  | 未处置 |
-| 473 | 切换服务器 这一台的答复：照常显示，请求发给的是这一台 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 6 个 |  | 未处置 |
-| 474 | syncRoomsView 还没读过这一页：状态来了不读、也不记标记 | 改写 | `resetRooms` `renderRooms` `roomsPaintBody` 等 6 个 |  | 未处置 |
-| 475 | syncRoomsView 进页读到的代号和状态一致：就读这一次（不带 fresh），不标过期 | 改写 | `enterRooms` `loadRooms` `renderRooms` 等 9 个 |  | 未处置 |
-| 476 | syncRoomsView 和这一页有关的几样没变：不读、不动页面 | 改写 | `syncRoomsView` |  | 未处置 |
-| 477 | syncRoomsView 一趟重新初始化在跑：不读，写「完成后自动更新」，旧清单留着并标「已过期」 | 改写 | `syncRoomsView` `roomsAutoRead` `renderRooms` 等 6 个 |  | 未处置 |
-| 478 | syncRoomsView 在忙期间代号变了也不读 | 改写 | `syncRoomsView` `roomsAutoRead` `renderRooms` 等 6 个 |  | 未处置 |
-| 479 | syncRoomsView 忙转闲：读一次，要新的（fresh=1） | 改写 | `syncRoomsView` `roomsAutoRead` `loadRooms` 等 7 个 |  | 未处置 |
-| 480 | syncRoomsView 读回来代号对上了：不再读，过期标记收起，行换成新的 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 7 个 |  | 未处置 |
-| 481 | syncRoomsView 换代了（没看到忙的那一段）：标「已过期」并读一次 | 改写 | `syncRoomsView` `roomsAutoRead` `loadRooms` 等 7 个 |  | 未处置 |
-| 482 | syncRoomsView 读回来代号还不等：不再自动读（不打转），过期标记留着 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 7 个 |  | 未处置 |
-| 483 | syncRoomsView 同一个代号只自动读一次：状态再变也不读 | 改写 | `syncRoomsView` `roomsAutoRead` `renderRooms` 等 6 个 |  | 未处置 |
-| 484 | syncRoomsView 代号又变了：再读一次 | 改写 | `syncRoomsView` `roomsAutoRead` `loadRooms` 等 7 个 |  | 未处置 |
-| 485 | syncRoomsView 不在这一页：不读，只记「该重读」 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 7 个 |  | 未处置 |
-| 486 | syncRoomsView 进页：读一份新的（fresh=1），标记放下 | 改写 | `enterRooms` `loadRooms` `renderRooms` 等 6 个 |  | 未处置 |
-| 487 | syncRoomsView 后端停了：不读，写「后端没有运行」，旧清单留着、不标过期 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 7 个 |  | 未处置 |
-| 488 | syncRoomsView 后端起来了、房间模型在装载：不读，写「房间模型正在初始化」 | 改写 | `syncRoomsView` `roomsAutoRead` `renderRooms` 等 6 个 |  | 未处置 |
-| 489 | syncRoomsView 装载完（代号没变）：也读一次 | 改写 | `syncRoomsView` `roomsAutoRead` `loadRooms` 等 7 个 |  | 未处置 |
-| 490 | syncRoomsView 状态没了：不读，照上次读到的显示 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 7 个 |  | 未处置 |
-| 491 | 读到「后端没有运行」：旧清单留着 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 6 个 |  | 未处置 |
-| 492 | syncRoomsView 上次读到「后端没有运行」，状态说它起来了：读一次 | 改写 | `syncRoomsView` `roomsAutoRead` `loadRooms` 等 7 个 |  | 未处置 |
-| 493 | syncRoomsView 读取出错之后状态没变：不自动重试，等手动「重试」 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 9 个 |  | 未处置 |
-| 494 | 切换服务器 自动重读的答复晚到：丢掉 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 10 个 |  | 未处置 |
-| 495 | 切换服务器 新服务器的状态来了、进页那次还在读：不另发 | 改写 | `syncRoomsView` `roomsAutoRead` `renderRooms` 等 5 个 |  | 未处置 |
-| 496 | 切换服务器 新服务器的清单：一行，不标过期，没有多读 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 7 个 |  | 未处置 |
-| 497 | syncRoomsView 进页那次停在 401：状态通了补读一次（不带 fresh） | 改写 | `resetRooms` `renderRooms` `roomsPaintBody` 等 7 个 |  | 未处置 |
-| 498 | syncRoomsView 补读回来：照常显示 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 7 个 |  | 未处置 |
-| 499 | 分批画 几行的清单一次写完，不排后面的活 | 改写* | `roomsTake` `roomsAutoRead` `renderRooms` 等 7 个 |  | 未处置 |
-| 500 | 分批画 1000 行：先写进去 300 行，排了一次补画；摘要按整份清单算 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 9 个 |  | 未处置 |
-| 501 | 分批画 补一批：700 行，接着排下一批 | 改写 | `roomsAfterPaint` |  | 未处置 |
-| 502 | 分批画 补到一半、内容没变又画一次：不动，不重新排 | 改写 | `renderRooms` `roomsNoteHtml` `roomsRowHtml` 等 4 个 |  | 未处置 |
-| 503 | 分批画 补完：1000 行，不再排 | 改写* | `renderRooms` `roomsNoteHtml` `roomsRowHtml` 等 4 个 |  | 未处置 |
-| 504 | 分批画 换了排序：又从头一批 300 行起，排在最前的是 R1000 | 改写 | `renderRooms` `roomsNoteHtml` `roomsRowHtml` 等 5 个 |  | 未处置 |
-| 505 | 分批画 补到一半换了搜索词：表里只有新的 12 行，不另排 | 改写 | `renderRooms` `roomsNoteHtml` `roomsRowHtml` 等 4 个 |  | 未处置 |
-| 506 | 分批画 旧的那一轮轮到了：不再往表里补 | 改写* | `renderRooms` `roomsNoteHtml` `roomsRowHtml` 等 4 个 |  | 未处置 |
-| 507 | 分批画 内容和条件都没变又画一次：滚动位置不动 | 改写 | `renderRooms` `roomsNoteHtml` `roomsRowHtml` 等 4 个 |  | 未处置 |
-| 508 | 分批画 换了条件（清掉搜索词）：表滚回顶上，头一批还是 300 行 | 改写 | `renderRooms` `roomsNoteHtml` `roomsRowHtml` 等 5 个 |  | 未处置 |
-| 509 | 分批画 补完 1000 行 | 改写 | `roomsAfterPaint` |  | 未处置 |
-| 510 | 分批画 条件没变、清单读了新的：滚动位置不动，头一批写到眼下看着的那一行 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 9 个 |  | 未处置 |
-| 511 | 分批画 接着补一批：999 行，还排着一批 | 改写 | `roomsAfterPaint` |  | 未处置 |
-| 512 | 分批画 切换服务器：表清空 | 改写 | `resetRooms` `renderRooms` `roomsPaintBody` |  | 未处置 |
-| 513 | 分批画 切换服务器：排着的那一批轮到了也不往表里写 | 改写* | `resetRooms` `renderRooms` `roomsPaintBody` |  | 未处置 |
-| 514 | 停过又起来 铺垫：进页读一次、忙转闲自动读一次，这个代号记成自动读过 | 改写 | `resetRooms` `renderRooms` `roomsPaintBody` 等 11 个 |  | 未处置 |
-| 515 | 停过又起来 停着的时候点刷新：写「后端没有运行」，旧清单留着 | 改写 | `syncRoomsView` `roomsAutoRead` `renderRooms` 等 8 个 |  | 未处置 |
-| 516 | 停过又起来 进程起来了、还没报房间状态：先不读（读了也是「没有运行」） | 改写 | `syncRoomsView` `roomsAutoRead` `renderRooms` 等 6 个 |  | 未处置 |
-| 517 | 停过又起来 报出房间状态（没看到忙的那一段、代号没变、这个代号自动读过）：读一次，要新的 | 改写 | `syncRoomsView` `roomsAutoRead` `loadRooms` 等 7 个 |  | 未处置 |
-| 518 | 停过又起来 读回来：「后端没有运行」那句话没有了，清单照常，不标过期 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 6 个 |  | 未处置 |
-| 519 | 停过又起来 之后状态不变：不再读 | 改写 | `syncRoomsView` `roomsAutoRead` `renderRooms` 等 6 个 |  | 未处置 |
-| 520 | 停过又起来 起来以后在装载：不读，写「房间模型正在初始化」 | 改写 | `syncRoomsView` `roomsAutoRead` `renderRooms` 等 6 个 |  | 未处置 |
-| 521 | 停过又起来 中间看到了在忙：闲下来时一共只读一次（两个记号一起放下） | 改写 | `syncRoomsView` `roomsAutoRead` `loadRooms` 等 7 个 |  | 未处置 |
-| 522 | 停过又起来 停着的时候没读过、代号没变：后端重启过，也读一份新的 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 8 个 |  | 未处置 |
-| 523 | 停过又起来 不在这一页：不读，只记「该重读」 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 7 个 |  | 未处置 |
-| 524 | 停过又起来 进页：读一份新的（fresh=1） | 改写 | `enterRooms` `loadRooms` `renderRooms` 等 6 个 |  | 未处置 |
-| 525 | 停过又起来 起来以后房间是「已关闭」（报不出代号）：也读一次 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 8 个 |  | 未处置 |
-| 526 | 停过又起来 读回来写的是房间没有启用，不是「后端没有运行」 | 改写 | `roomsTake` `renderRooms` `roomsNoteHtml` 等 5 个 |  | 未处置 |
-| 527 | 停过又起来 状态不变：不再读 | 改写 | `syncRoomsView` `roomsAutoRead` `renderRooms` 等 5 个 |  | 未处置 |
-| 528 | 停过又起来 切换服务器：「停过」的记号清掉 | 改写 | `resetRooms` `renderRooms` `roomsPaintBody` |  | 未处置 |
-| 529 | 欠账清了 读到的清单带着欠账提示，只读了进页那一次 | 改写 | `resetRooms` `renderRooms` `roomsPaintBody` 等 11 个 |  | 未处置 |
-| 530 | 欠账清了 欠着的库少了一个、还没清完：不读 | 改写 | `syncRoomsView` |  | 未处置 |
-| 531 | 欠账清了 清完了（代号没变、没看到在忙）：读一次，要新的 | 改写 | `syncRoomsView` `roomsAutoRead` `loadRooms` 等 7 个 |  | 未处置 |
-| 532 | 欠账清了 读回来：那句提示没有了，记号放下 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 5 个 |  | 未处置 |
-| 533 | 欠账清了 之后状态不变：不再读 | 改写 | `syncRoomsView` |  | 未处置 |
-| 534 | 欠账清了 清单读完以后才欠上（比如有库重新生成了模型）：不读 | 改写 | `syncRoomsView` `roomsAutoRead` `renderRooms` 等 5 个 |  | 未处置 |
-| 535 | 欠账清了 这批欠账也清完：读一次（构件数可能变了） | 改写 | `syncRoomsView` `roomsAutoRead` `loadRooms` 等 6 个 |  | 未处置 |
-| 536 | 欠账清了 欠着的时候房间忙过一段、闲下来时也清完了：一共只读一次 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 8 个 |  | 未处置 |
-| 537 | 欠账清了 欠着的时候后端停了、起来以后不欠了：一共只读一次 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 8 个 |  | 未处置 |
-| 538 | 欠账清了 状态里暂时没有后端的健康信息（欠账数读成 0）：不当成清完了，不读 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 6 个 |  | 未处置 |
-| 539 | 欠账清了 健康信息回来、还欠着：不读 | 改写 | `syncRoomsView` `roomsAutoRead` `renderRooms` 等 5 个 |  | 未处置 |
-| 540 | 欠账清了 这才清完：读一次 | 改写 | `syncRoomsView` `roomsAutoRead` `loadRooms` 等 6 个 |  | 未处置 |
-| 541 | 欠账清了 不在这一页：不读，只记「该重读」 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 6 个 |  | 未处置 |
-| 542 | 欠账清了 进页：读一份新的 | 改写 | `enterRooms` `loadRooms` `renderRooms` 等 5 个 |  | 未处置 |
-| 543 | 欠账清了 切换服务器：「欠过」的记号清掉 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 8 个 |  | 未处置 |
-| 544 | 被状态推翻 读的那一下正赶上初始化（状态里没看到忙）：写「正在初始化」，不马上再读 | 改写 | `resetRooms` `renderRooms` `roomsPaintBody` 等 7 个 |  | 未处置 |
-| 545 | 被状态推翻 下一次状态说后端在跑、房间不在忙：那句话过时了，读一次，要新的 | 改写 | `syncRoomsView` `roomsAutoRead` `loadRooms` 等 6 个 |  | 未处置 |
-| 546 | 被状态推翻 读回来还是「初始化中」、状态也没变：不再读（同一份状态只读一次） | 改写 | `roomsTake` `renderRooms` `roomsNoteHtml` 等 5 个 |  | 未处置 |
-| 547 | 被状态推翻 状态变了一下（房间状态不同了）：再读一次 | 改写 | `syncRoomsView` `roomsAutoRead` `loadRooms` 等 6 个 |  | 未处置 |
-| 548 | 被状态推翻 读成了：清单出来，那句话没有了，记号放下 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 7 个 |  | 未处置 |
-| 549 | 被状态推翻 刷新时面板服务答「后端没有运行」（状态里没看到它停）：照写，旧清单留着 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 6 个 |  | 未处置 |
-| 550 | 被状态推翻 下一次状态说后端在跑、房间不在忙：读一次 | 改写 | `syncRoomsView` `roomsAutoRead` `loadRooms` 等 7 个 |  | 未处置 |
-| 551 | 被状态推翻 两边一直对不上：状态每变一次最多读一次，不来回读 | 改写 | `roomsTake` `renderRooms` `roomsNoteHtml` 等 8 个 |  | 未处置 |
-| 552 | 被状态推翻 状态不再变：停下 | 改写 | `roomsTake` `renderRooms` `roomsNoteHtml` 等 6 个 |  | 未处置 |
-| 553 | 被状态推翻 别的答复（未通过）不算被推翻：不读，记号放下 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 9 个 |  | 未处置 |
-| 554 | 被状态推翻 不在这一页：不读，只记「该重读」 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 7 个 |  | 未处置 |
-| 555 | 被状态推翻 切换服务器：记号清掉 | 改写 | `resetRooms` `renderRooms` `roomsPaintBody` |  | 未处置 |
+| 454 | loadRooms 进页：发一次请求、不带 fresh，页面先写「正在读取…」 | 改写 | `enterRooms` `loadRooms` `renderRooms` 等 5 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 455 | loadRooms 读成：5 行、摘要、欠账提示，表露出来 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 7 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 456 | loadRooms 读成：表上方写着构件数的口径 | 改写* | `roomsTake` `roomsAutoRead` `renderRooms` 等 7 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 457 | 搜索后没有行：表里写「没有符合的房间」，旁边写「匹配 0 / 5 间」 | 改写 | `renderRooms` `roomsNoteHtml` `roomsPaintBody` | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 458 | loadRooms 刷新：带 fresh=1；读的时候旧清单还在，摘要后面写「正在读取…」 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 5 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 459 | loadRooms 读取出错：写原因、给「重试」，旧清单留着并写明读取时间 | 改写 | `errWhy` `roomsTake` `renderRooms` 等 6 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 460 | loadRooms 连不上面板服务：照实写，旧清单还在 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 7 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 461 | 后端不给构件数：列头旁的说明露出，两项功能停用，行照常、按房间号排，构件数一列全是「—」 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 8 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 462 | 后端不给构件数：表上方不写构件数的口径（没有数可说） | 改写* | `loadRooms` `renderRooms` `roomsNoteHtml` 等 8 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 463 | loadRooms 未通过：只写原因，旧清单不留、表收起来、表里没有行 | 改写 | `loadRooms` `renderRooms` `roomsRowHtml` 等 7 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 464 | loadRooms 后端没有房间清单接口 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 5 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 465 | loadRooms 老的面板服务没有这个端点（404） | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 5 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 466 | loadRooms 能力表里没有 rooms：不发请求，直接写那句话 | 改写 | `resetRooms` `renderRooms` `roomsPaintBody` 等 6 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 467 | loadRooms 401：这一页不改口（令牌的事由现有逻辑管） | 改写 | `resetRooms` `renderRooms` `roomsPaintBody` 等 5 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 468 | loadRooms 连着发两次：只认后发的那次，先发的晚到也不盖 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 8 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 469 | loadRooms 不认识的结果：读不到房间清单 + 原因 + 重试，旧清单留着 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 6 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 470 | loadRooms 答复读不懂：照实写，不卡在「正在读取」 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 6 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 471 | resetRooms 清单、按库筛选、只看无构件清掉，页面上没有上一台的行，排序留着 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 6 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 472 | 切换服务器 上一台的答复晚到：丢掉，页面上没有它的行，这一台的读取还在等 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 4 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 473 | 切换服务器 这一台的答复：照常显示，请求发给的是这一台 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 6 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 474 | syncRoomsView 还没读过这一页：状态来了不读、也不记标记 | 改写 | `resetRooms` `renderRooms` `roomsPaintBody` 等 6 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 475 | syncRoomsView 进页读到的代号和状态一致：就读这一次（不带 fresh），不标过期 | 改写 | `enterRooms` `loadRooms` `renderRooms` 等 9 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 476 | syncRoomsView 和这一页有关的几样没变：不读、不动页面 | 改写 | `syncRoomsView` | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 477 | syncRoomsView 一趟重新初始化在跑：不读，写「完成后自动更新」，旧清单留着并标「已过期」 | 改写 | `syncRoomsView` `roomsAutoRead` `renderRooms` 等 6 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 478 | syncRoomsView 在忙期间代号变了也不读 | 改写 | `syncRoomsView` `roomsAutoRead` `renderRooms` 等 6 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 479 | syncRoomsView 忙转闲：读一次，要新的（fresh=1） | 改写 | `syncRoomsView` `roomsAutoRead` `loadRooms` 等 7 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 480 | syncRoomsView 读回来代号对上了：不再读，过期标记收起，行换成新的 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 7 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 481 | syncRoomsView 换代了（没看到忙的那一段）：标「已过期」并读一次 | 改写 | `syncRoomsView` `roomsAutoRead` `loadRooms` 等 7 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 482 | syncRoomsView 读回来代号还不等：不再自动读（不打转），过期标记留着 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 7 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 483 | syncRoomsView 同一个代号只自动读一次：状态再变也不读 | 改写 | `syncRoomsView` `roomsAutoRead` `renderRooms` 等 6 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 484 | syncRoomsView 代号又变了：再读一次 | 改写 | `syncRoomsView` `roomsAutoRead` `loadRooms` 等 7 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 485 | syncRoomsView 不在这一页：不读，只记「该重读」 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 7 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 486 | syncRoomsView 进页：读一份新的（fresh=1），标记放下 | 改写 | `enterRooms` `loadRooms` `renderRooms` 等 6 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 487 | syncRoomsView 后端停了：不读，写「后端没有运行」，旧清单留着、不标过期 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 7 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 488 | syncRoomsView 后端起来了、房间模型在装载：不读，写「房间模型正在初始化」 | 改写 | `syncRoomsView` `roomsAutoRead` `renderRooms` 等 6 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 489 | syncRoomsView 装载完（代号没变）：也读一次 | 改写 | `syncRoomsView` `roomsAutoRead` `loadRooms` 等 7 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 490 | syncRoomsView 状态没了：不读，照上次读到的显示 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 7 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 491 | 读到「后端没有运行」：旧清单留着 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 6 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 492 | syncRoomsView 上次读到「后端没有运行」，状态说它起来了：读一次 | 改写 | `syncRoomsView` `roomsAutoRead` `loadRooms` 等 7 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 493 | syncRoomsView 读取出错之后状态没变：不自动重试，等手动「重试」 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 9 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 494 | 切换服务器 自动重读的答复晚到：丢掉 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 10 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 495 | 切换服务器 新服务器的状态来了、进页那次还在读：不另发 | 改写 | `syncRoomsView` `roomsAutoRead` `renderRooms` 等 5 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 496 | 切换服务器 新服务器的清单：一行，不标过期，没有多读 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 7 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 497 | syncRoomsView 进页那次停在 401：状态通了补读一次（不带 fresh） | 改写 | `resetRooms` `renderRooms` `roomsPaintBody` 等 7 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 498 | syncRoomsView 补读回来：照常显示 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 7 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 499 | 分批画 几行的清单一次写完，不排后面的活 | 改写* | `roomsTake` `roomsAutoRead` `renderRooms` 等 7 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 500 | 分批画 1000 行：先写进去 300 行，排了一次补画；摘要按整份清单算 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 9 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 501 | 分批画 补一批：700 行，接着排下一批 | 改写 | `roomsAfterPaint` | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 502 | 分批画 补到一半、内容没变又画一次：不动，不重新排 | 改写 | `renderRooms` `roomsNoteHtml` `roomsRowHtml` 等 4 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 503 | 分批画 补完：1000 行，不再排 | 改写* | `renderRooms` `roomsNoteHtml` `roomsRowHtml` 等 4 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 504 | 分批画 换了排序：又从头一批 300 行起，排在最前的是 R1000 | 改写 | `renderRooms` `roomsNoteHtml` `roomsRowHtml` 等 5 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 505 | 分批画 补到一半换了搜索词：表里只有新的 12 行，不另排 | 改写 | `renderRooms` `roomsNoteHtml` `roomsRowHtml` 等 4 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 506 | 分批画 旧的那一轮轮到了：不再往表里补 | 改写* | `renderRooms` `roomsNoteHtml` `roomsRowHtml` 等 4 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 507 | 分批画 内容和条件都没变又画一次：滚动位置不动 | 改写 | `renderRooms` `roomsNoteHtml` `roomsRowHtml` 等 4 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 508 | 分批画 换了条件（清掉搜索词）：表滚回顶上，头一批还是 300 行 | 改写 | `renderRooms` `roomsNoteHtml` `roomsRowHtml` 等 5 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 509 | 分批画 补完 1000 行 | 改写 | `roomsAfterPaint` | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 510 | 分批画 条件没变、清单读了新的：滚动位置不动，头一批写到眼下看着的那一行 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 9 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 511 | 分批画 接着补一批：999 行，还排着一批 | 改写 | `roomsAfterPaint` | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 512 | 分批画 切换服务器：表清空 | 改写 | `resetRooms` `renderRooms` `roomsPaintBody` | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 513 | 分批画 切换服务器：排着的那一批轮到了也不往表里写 | 改写* | `resetRooms` `renderRooms` `roomsPaintBody` | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 514 | 停过又起来 铺垫：进页读一次、忙转闲自动读一次，这个代号记成自动读过 | 改写 | `resetRooms` `renderRooms` `roomsPaintBody` 等 11 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 515 | 停过又起来 停着的时候点刷新：写「后端没有运行」，旧清单留着 | 改写 | `syncRoomsView` `roomsAutoRead` `renderRooms` 等 8 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 516 | 停过又起来 进程起来了、还没报房间状态：先不读（读了也是「没有运行」） | 改写 | `syncRoomsView` `roomsAutoRead` `renderRooms` 等 6 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 517 | 停过又起来 报出房间状态（没看到忙的那一段、代号没变、这个代号自动读过）：读一次，要新的 | 改写 | `syncRoomsView` `roomsAutoRead` `loadRooms` 等 7 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 518 | 停过又起来 读回来：「后端没有运行」那句话没有了，清单照常，不标过期 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 6 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 519 | 停过又起来 之后状态不变：不再读 | 改写 | `syncRoomsView` `roomsAutoRead` `renderRooms` 等 6 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 520 | 停过又起来 起来以后在装载：不读，写「房间模型正在初始化」 | 改写 | `syncRoomsView` `roomsAutoRead` `renderRooms` 等 6 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 521 | 停过又起来 中间看到了在忙：闲下来时一共只读一次（两个记号一起放下） | 改写 | `syncRoomsView` `roomsAutoRead` `loadRooms` 等 7 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 522 | 停过又起来 停着的时候没读过、代号没变：后端重启过，也读一份新的 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 8 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 523 | 停过又起来 不在这一页：不读，只记「该重读」 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 7 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 524 | 停过又起来 进页：读一份新的（fresh=1） | 改写 | `enterRooms` `loadRooms` `renderRooms` 等 6 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 525 | 停过又起来 起来以后房间是「已关闭」（报不出代号）：也读一次 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 8 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 526 | 停过又起来 读回来写的是房间没有启用，不是「后端没有运行」 | 改写 | `roomsTake` `renderRooms` `roomsNoteHtml` 等 5 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 527 | 停过又起来 状态不变：不再读 | 改写 | `syncRoomsView` `roomsAutoRead` `renderRooms` 等 5 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 528 | 停过又起来 切换服务器：「停过」的记号清掉 | 改写 | `resetRooms` `renderRooms` `roomsPaintBody` | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 529 | 欠账清了 读到的清单带着欠账提示，只读了进页那一次 | 改写 | `resetRooms` `renderRooms` `roomsPaintBody` 等 11 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 530 | 欠账清了 欠着的库少了一个、还没清完：不读 | 改写 | `syncRoomsView` | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 531 | 欠账清了 清完了（代号没变、没看到在忙）：读一次，要新的 | 改写 | `syncRoomsView` `roomsAutoRead` `loadRooms` 等 7 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 532 | 欠账清了 读回来：那句提示没有了，记号放下 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 5 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 533 | 欠账清了 之后状态不变：不再读 | 改写 | `syncRoomsView` | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 534 | 欠账清了 清单读完以后才欠上（比如有库重新生成了模型）：不读 | 改写 | `syncRoomsView` `roomsAutoRead` `renderRooms` 等 5 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 535 | 欠账清了 这批欠账也清完：读一次（构件数可能变了） | 改写 | `syncRoomsView` `roomsAutoRead` `loadRooms` 等 6 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 536 | 欠账清了 欠着的时候房间忙过一段、闲下来时也清完了：一共只读一次 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 8 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 537 | 欠账清了 欠着的时候后端停了、起来以后不欠了：一共只读一次 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 8 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 538 | 欠账清了 状态里暂时没有后端的健康信息（欠账数读成 0）：不当成清完了，不读 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 6 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 539 | 欠账清了 健康信息回来、还欠着：不读 | 改写 | `syncRoomsView` `roomsAutoRead` `renderRooms` 等 5 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 540 | 欠账清了 这才清完：读一次 | 改写 | `syncRoomsView` `roomsAutoRead` `loadRooms` 等 6 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 541 | 欠账清了 不在这一页：不读，只记「该重读」 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 6 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 542 | 欠账清了 进页：读一份新的 | 改写 | `enterRooms` `loadRooms` `renderRooms` 等 5 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 543 | 欠账清了 切换服务器：「欠过」的记号清掉 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 8 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 544 | 被状态推翻 读的那一下正赶上初始化（状态里没看到忙）：写「正在初始化」，不马上再读 | 改写 | `resetRooms` `renderRooms` `roomsPaintBody` 等 7 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 545 | 被状态推翻 下一次状态说后端在跑、房间不在忙：那句话过时了，读一次，要新的 | 改写 | `syncRoomsView` `roomsAutoRead` `loadRooms` 等 6 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 546 | 被状态推翻 读回来还是「初始化中」、状态也没变：不再读（同一份状态只读一次） | 改写 | `roomsTake` `renderRooms` `roomsNoteHtml` 等 5 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 547 | 被状态推翻 状态变了一下（房间状态不同了）：再读一次 | 改写 | `syncRoomsView` `roomsAutoRead` `loadRooms` 等 6 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 548 | 被状态推翻 读成了：清单出来，那句话没有了，记号放下 | 改写 | `roomsTake` `roomsAutoRead` `renderRooms` 等 7 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 549 | 被状态推翻 刷新时面板服务答「后端没有运行」（状态里没看到它停）：照写，旧清单留着 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 6 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 550 | 被状态推翻 下一次状态说后端在跑、房间不在忙：读一次 | 改写 | `syncRoomsView` `roomsAutoRead` `loadRooms` 等 7 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 551 | 被状态推翻 两边一直对不上：状态每变一次最多读一次，不来回读 | 改写 | `roomsTake` `renderRooms` `roomsNoteHtml` 等 8 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 552 | 被状态推翻 状态不再变：停下 | 改写 | `roomsTake` `renderRooms` `roomsNoteHtml` 等 6 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 553 | 被状态推翻 别的答复（未通过）不算被推翻：不读，记号放下 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 9 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 554 | 被状态推翻 不在这一页：不读，只记「该重读」 | 改写 | `loadRooms` `renderRooms` `roomsNoteHtml` 等 7 个 | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
+| 555 | 被状态推翻 切换服务器：记号清掉 | 改写 | `resetRooms` `renderRooms` `roomsPaintBody` | `web-vue/tests/components/rooms.test.ts`（同名用例，挂真的 `RoomsView` 和 `roomsStore`，请求和分批画由用例放行） | 已移植 |
 
 ## 段 11（M4）创建站点：「工程名称」「MDB 名称」右边的下拉框（GET /v1/e3d/projects、/v1/e3d/mdbs）
 
