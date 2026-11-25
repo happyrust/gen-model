@@ -49,42 +49,42 @@
     {
       "id": "cfg-code",
       "milestone": "M3",
-      "done": false
+      "done": true
     },
     {
       "id": "cfg-name",
       "milestone": "M3",
-      "done": false
+      "done": true
     },
     {
       "id": "cfg-name-msg",
       "milestone": "M3",
-      "done": false
+      "done": true
     },
     {
       "id": "cfg-port-be",
       "milestone": "M3",
-      "done": false
+      "done": true
     },
     {
       "id": "cfg-port-db",
       "milestone": "M3",
-      "done": false
+      "done": true
     },
     {
       "id": "cfg-port-fe",
       "milestone": "M3",
-      "done": false
+      "done": true
     },
     {
       "id": "cfg-port-rs",
       "milestone": "M3",
-      "done": false
+      "done": true
     },
     {
       "id": "cfg-target-label",
       "milestone": "M3",
-      "done": false
+      "done": true
     },
     {
       "id": "cmp-server-select",
@@ -164,17 +164,17 @@
     {
       "id": "rooms-body",
       "milestone": "M3",
-      "done": false
+      "done": true
     },
     {
       "id": "rooms-notes",
       "milestone": "M3",
-      "done": false
+      "done": true
     },
     {
       "id": "rooms-summary",
       "milestone": "M3",
-      "done": false
+      "done": true
     },
     {
       "id": "services-card",

@@ -55,6 +55,38 @@
         "shell/s11-topbar-two-sites.png": "同 s02-topbar（两个站点时）",
         "main/*": "这一轮在 M2 只看 walk.json 里登录、概览、站点这一层的 13 条断言；其余步骤要用升级弹窗、房间页、设置页、创建站点向导（M3、M4），那些步骤做不下去以后页面停在别的样子上，整轮的截图到这份场景整份跑通（M4）再比"
       }
+    },
+    "M3": {
+      "rounds": ["shell", "overview", "plantui", "watchdog", "main", "settings"],
+      "paths": "^/v1/(sites/[^/]+/)?(status|info|refresh|logs|jobs(/\\d+(/output)?)?|notices|services/versions|queue/(pause|resume)|watchdog(/resume)?|debug/(fault|fixture)|dbnums|rooms|config(/(services|project|rooms(/preview)?))?)$|^/v1/sites$|^/v1/auth/login$",
+      "scenarios": {
+        "walk.json": {
+          "required": [
+            "打开网页：先要登录（弹登录框）",
+            "错密码：不放行并提示",
+            "登录成功：连上并列出四个服务",
+            "房间页：进页才读清单，读到就有摘要，读不到就写明原因",
+            "只有一个站点：侧栏在这台服务器下面只多出一条站点清单（一条，用工程名显示），顶栏没有站点下拉框，升级入口照常可用",
+            "旧代理：不显示站点这一层（侧栏没有站点行，顶栏没有站点下拉框），和以前一样",
+            "模拟代理切到「还没配置过」",
+            "向导还开着，模拟代理切到「已有站点、服务都停着」",
+            "模拟代理切回原来的状态",
+            "能管多个站点的代理：那一条站点清单又回来了",
+            "模拟代理再切到「还没配置过」",
+            "向导还开着，模拟代理切回「已有站点」",
+            "回到第一个站点的总览：四个服务照常，升级入口可用",
+            "整段走查没有未捕获的脚本异常"
+          ]
+        },
+        "walk2.json": { "skip": "整份都在测升级弹窗和多站点下的升级入口，M4 做" }
+      },
+      "shots": {
+        "shell/s02-topbar.png": "顶栏页签还缺一样：「异地协同」页签（M5 做），它后面的页签位置错开了。品牌区和右侧按钮区单独截的 s02a、s02b 在容差内",
+        "shell/s05-topbar-dark.png": "同 s02-topbar（深色主题）",
+        "shell/s11-topbar-two-sites.png": "同 s02-topbar（两个站点时）",
+        "overview/o05-log-search.png": "搜到的那一行日志带着模拟代理的进程号，这次是 4 位、基线那两遍都是 5 位，行尾断行的位置跟着挤了一个字；页面本身一样（overview 一轮 19 份页面结构和基线一致，M2 出口时这张在容差内）",
+        "main/*": "这一轮在 M3 看 walk.json 里登录、概览、房间页、站点这一层的 14 条断言；其余步骤要用升级弹窗和创建站点向导（M4），那些步骤做不下去以后页面停在别的样子上，整轮的截图到这份场景整份跑通（M4）再比"
+      }
     }
   }
 }
