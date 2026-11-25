@@ -1,11 +1,11 @@
 # AIOS 部署面板（deploy-dash）网页面板 Vue 3 移植方案（Spec 048）
 
-- **版本**：v2.6，2026-11-25。v2 已经批准（plannotator，无批注）；v2.1 到 v2.6 是 M0 到 M3 实施中按实测结果和你后来的决定做的更新。v1 原稿存在 `drafts/plan-v1.md`，改动见文末「修订记录」。
+- **版本**：v2.7，2026-11-25。v2 已经批准（plannotator，无批注）；v2.1 到 v2.7 是 M0 到 M4 实施中按实测结果和你后来的决定做的更新。v1 原稿存在 `drafts/plan-v1.md`，改动见文末「修订记录」。
 - **工作树**：`D:\work\plant-code\old\wt92-dash-vue\gen-model`
 - **分支**：`feat/048-deploy-dash-vue`，基于 `origin/refactor @ dc288f4b9`（2026-11-24 已从 `1970f4906` 变基，T001）。
 - **最终产物**：`tools/deploy-dash/deploy-agent/src/dashboard.html`。单文件，`server.rs` 用 `include_str!` 内嵌，Rust 端不改。
 - **数字出处**：§2 的数字由 `web-vue/scripts/inventory.mjs` 在变基后的工作树上量出，随时可以重跑。
-- **进度**：M0 到 M3 已完成（本地提交，没有推送），见 §5；逐项任务在 `tasks.md`。M1 出口起，执行过程在 Goally 看板上逐条认领、跑检查、带证据收口。
+- **进度**：M0 到 M4 已完成（本地提交，没有推送），见 §5；逐项任务在 `tasks.md`。M1 出口起，执行过程在 Goally 看板上逐条认领、跑检查、带证据收口。
 
 ---
 
@@ -503,6 +503,11 @@ T004 的做法：原来的 `web-vue/node_modules` 是目录联接，用 `cmd /c 
 - **单测移植。** 分段 11、13、19，以及分段 8 里升级弹窗的部分。
 - **出口。** `walk.json` 的创建站点全流程通过；`walk2.json` 全部通过；新补的分享和导入场景通过。
 
+**进度（2026-11-25）**：M4 已完成，出口通过（内嵌模式）。`walk.json` 整份 33/33（创建站点全流程在内）、`walk2.json` 8/8、新补的 `walk-servers.json` 41/41，
+之前的五份场景没有退步；除了异地协同以外的接口请求一致；overview 19 份、settings 5 份、servers 6 份结构记录和基线相同；超容差的截图都登记了原因
+（顶栏还缺「异地协同」页签；旧页面整段重画侧栏带出来的一个悬停提示；模拟日志随时刻变）。旧单测分段 11、13、19 和分段 8 的升级部分移植完；
+Vitest 共 1083 条；18 处改坏全部被抓到。查截图时定位了旧页面的 L1：撑宽页面的是顶栏页签行。详见 `acceptance/m4-2026-11-25.md`。
+
 ### M5 异地协同
 
 - **范围。** `collabStore`；`CollabOverview`（含 5 步教学向导）；`CollabWizard`（4 步，支持新建、加成员、改分库地址三种模式）；`CollabStatus`；`CollabTopoCanvas`；`CollabOpModal`；实况引擎。
@@ -635,6 +640,16 @@ up-site-note up-svc-tabs view-config view-jobs view-overview view-rooms wd-desc 
 ---
 
 ## 修订记录
+
+**v2.7（2026-11-25，M4 出口）相对 v2.6 的改动**
+
+- `walk-plan.json` 加 M4：多了 servers 一轮；请求对拍扩到除了 `/v1/collab` 以外的全部接口；`walk.json` 整份比，`walk2.json` 也比。
+- 录基线以后场景又改了两处，都在旧页面上重跑过，断言结果和请求与基线相同（SC-3 记的「场景文件相对基线没有改动」在这两处上要对照看）：
+  `walk.json` 找「创建站点」按钮改用 `button[aria-label='创建站点']`（v2.3 你定的）；第 102 步改了值就在同一步里读提示，新页面要下一拍才画出来，
+  拆成改值和读提示两步（T403）。
+- `legacy-changes.md` 的 L1 定位了：撑宽页面的是顶栏页签行，样式照搬，M5 做完「异地协同」页签以后新页面和旧页面一样溢出。
+- 截图对拍里有一处没有跟旧页面的差别：旧页面点侧栏站点以后整段重画侧栏，浏览器补发 `mouseover`，悬停提示自己冒出来；
+  新页面复用按钮，要等鼠标动一下才出。按 SC-6 登记了，要不要跟由你定。
 
 **v2.6（2026-11-25，M3 出口）相对 v2.5 的改动**
 
