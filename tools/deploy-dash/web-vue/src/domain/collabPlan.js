@@ -1088,3 +1088,244 @@ export function collabRecentItems(entries) {
 }
 
 // </auto-generated>
+
+// ── 改签名的函数（方案 §3.4）：逻辑和旧分片 j-collab.js 一样，原来读的顶层状态和环境值改成入参，由 stores/collabStore.ts 传进来。
+// 入参用旧的顶层变量名（collabProjects、collabDraft、collabFleet…），函数体照旧；只有调用别的改签名函数的地方补上入参。
+// 这一段不参加逐字节比对 ──
+
+// 旧的 collabProjectByKey(key)：原来读顶层的 collabProjects
+export function collabProjectByKey(collabProjects, key) {
+  for (let i = 0; i < collabProjects.length; i++) if (collabProjects[i].key === key) return collabProjects[i];
+  return null;
+}
+
+// 旧的 collabDraftMember(key)：原来读顶层的 collabDraft
+export function collabDraftMember(collabDraft, key) {
+  const list = (collabDraft && collabDraft.members) || [];
+  for (let i = 0; i < list.length; i++) if (collabMemberKey(list[i]) === key) return list[i];
+  return null;
+}
+
+// 旧的 collabOpenBucket()：原来读顶层的 collabProjects、collabGroupKey
+export function collabOpenBucket(collabProjects, collabGroupKey) {
+  const project = collabProjectByKey(collabProjects, collabGroupKey);
+  if (!project || !project.group || !project.group.buckets.length) return null;
+  return { project: project, bucket: project.group.buckets[0] };
+}
+
+// 旧的 collabAllGroups()：原来读顶层的 collabProjects
+export function collabAllGroups(collabProjects) {
+  const out = [];
+  for (let i = 0; i < collabProjects.length; i++) {
+    const sites = collabProjects[i].sites || [];
+    for (let j = 0; j < sites.length; j++) if (sites[j].group && sites[j].group.group_id) out.push(sites[j].group);
+  }
+  return out;
+}
+
+// 旧的 collabDraftBroker()：原来读顶层的 collabDraft、collabFleet
+export function collabDraftBroker(collabDraft, collabFleet) {
+  const origin = (collabDraft && collabDraft.brokerOrigin) || '';
+  let found = null;
+  const fleet = collabFleet || [];
+  for (let i = 0; i < fleet.length; i++) if (fleet[i] && fleet[i].origin === origin) found = fleet[i];
+  return {
+    origin: origin,
+    base: found ? found.base : '',
+    host: collabHost(origin),
+    port: Number((collabDraft && collabDraft.brokerPort) || 1883),
+    name: found ? (found.name || '') : ''
+  };
+}
+
+// 旧的 collabIntendGroupId()：原来读顶层的 collabDraft
+export function collabIntendGroupId(collabDraft) {
+  if (!collabDraft) return '';
+  if (collabDraft.group_id) return String(collabDraft.group_id).trim();
+  return collabDefaultGroupId(collabDraft.project_code);
+}
+
+// 旧的 collabShellKey()：原来读顶层的 collabStage、collabDraft、collabGroupKey
+export function collabShellKey({ collabStage, collabDraft, collabGroupKey }) {
+  const d = collabDraft;
+  return [collabStage, d && d.project_code || '', d && d.mode || '', collabGroupKey].join('|');
+}
+
+// 旧的 collabSummaryText()：原来读顶层的 collabStage、collabSecrets、collabBusy、collabLive、collabResult、collabFleet。
+// collabSecrets 只看有没有
+export function collabSummaryText({ collabStage, collabSecrets, collabBusy, collabLive, collabResult, collabFleet }) {
+  if (collabStage === 'members' || collabStage === 'broker') return '勾选要进组的站点（至少两个），并选一台装了中继程序的服务器作为 broker。';
+  if (collabStage === 'assign' || collabStage === 'check') return '给每个成员定 location 并勾自有库，右栏实时做前置校验与组网拓扑预览。';
+  if (collabStage === 'precheck') return collabSecrets ? '密钥已在本页生成，只留在内存里，这里不显示。刷新或关掉页面后要轮换。' : '还没有生成本次下发的密钥。';
+  if (collabStage === 'progress') return collabBusy ? (collabLive || '正在下发…') : (collabResult && collabResult.ok ? '下发做完了' : '下发停在失败的那一步');
+  if (collabStage === 'status') return '';
+  if (collabFleet == null) return '正在读取各台服务器上的同工程站点…';
+  return '按工程把各台服务器上的同工程站点编成一组，经一台中继互相收发模型库。';
+}
+
+// 旧的 collabServerNameOf(origin)：原来读顶层的 collabFleet
+export function collabServerNameOf(collabFleet, origin) {
+  const fleet = collabFleet || [];
+  const key = collabCodeKey(origin);
+  for (let i = 0; i < fleet.length; i++) {
+    if (fleet[i] && key && collabCodeKey(fleet[i].origin) === key) return fleet[i].name || collabHost(origin);
+  }
+  return collabHost(origin);
+}
+
+// 旧的 collabStatusEntries(open)：原来读顶层的 collabSnap
+export function collabStatusEntries(collabSnap, open) {
+  if (!open) return [];
+  const latest = open.bucket.latest || {};
+  const sites = (open.project && open.project.sites) || [];
+  const rows = (collabSnap && collabSnap.rows) || [];
+  return (latest.members || []).map(member => {
+    const site = sites.find(s => collabSameMember(s, member));
+    const key = site ? collabMemberKey(site) : collabMemberKey({ origin: member.server, site: member.site });
+    let snap = null;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].key === key || rows[i].location === member.location) { snap = rows[i]; break; }
+    }
+    return { member: member, site: site || null, key: key, snap: snap || {} };
+  });
+}
+
+// 旧的 collabPlanFromDraft()：原来读顶层的 collabDraft、collabSecrets，经 collabDraftBroker() 读 collabFleet
+export function collabPlanFromDraft({ collabDraft, collabFleet, collabSecrets }) {
+  const draft = collabDraft || {};
+  const now = new Date().toISOString();
+  const broker = collabDraftBroker(collabDraft, collabFleet);
+  const members = (draft.members || []).filter(m => m.picked).map(m => ({
+    origin: m.origin,
+    base: m.base,
+    serverName: m.serverName,
+    site: m.site,
+    siteKey: m.siteKey,
+    isDefault: m.isDefault,
+    code: m.code,
+    location: String(m.location || '').trim(),
+    location_dbs: collabDbList(m.location_dbs),
+    broker_host: String(m.broker_host || '').trim(),
+    advertise_base: String(m.advertise_base || '').trim(),
+    groupRev: m.groupRev,
+    existing: !!m.locked,
+    joined_at: m.joined_at || now,
+    backendPort: m.backendPort,
+    agent_url: m.origin || ''
+  }));
+  return {
+    mode: draft.mode || 'create',
+    group_id: String(draft.group_id || '').trim(),
+    project_code: draft.project_code,
+    broker: broker,
+    members: members,
+    plannedRev: draft.plannedRev != null ? draft.plannedRev : collabPlanRev(members),
+    updated_at: now,
+    secrets: collabSecrets,
+    forceRotate: !!draft.forceRotate,
+    revSame: !!draft.revSame,
+    failure: draft.failure || null,
+    activated_at: draft.activated_at || {},
+    continueMembers: draft.continueMembers !== false
+  };
+}
+
+// 旧的 collabFillHosts()：原来读顶层的 collabDraft，经 collabDraftBroker() 读 collabFleet。和以前一样就地改草稿里的成员
+export function collabFillHosts(collabDraft, collabFleet) {
+  const broker = collabDraftBroker(collabDraft, collabFleet);
+  (collabDraft.members || []).forEach(m => {
+    if (!m.picked) return;
+    if (!m.broker_host_edited) m.broker_host = brokerHostFor(m, broker);
+    if (!m.advertise_edited) m.advertise_base = collabAdvertiseFor(m) || m.advertise_base;
+  });
+}
+
+// 旧的 collabMakeDraft(project, mode)：原来读顶层的 collabSecrets，并直接写 collabDraft、collabSecrets、collabPrecheckRows、
+// collabResult、collabConverge。现在返回新的草稿和要留的密钥，由 store 写回去并清掉另外三个
+export function collabMakeDraft(project, mode, collabSecrets) {
+  const bucket = project.group && project.group.buckets[0];
+  const keepExisting = (mode === 'add' || mode === 'edit') && !!bucket;
+  const gid = keepExisting ? bucket.group_id : collabDefaultGroupId(project.code);
+  const members = project.sites.map(s => {
+    const prev = bucket && (bucket.latest.members || []).find(m => collabSameMember(s, m));
+    const inGroup = !!(prev || (bucket && collabCodeKey(s.configGroupId) === collabCodeKey(gid)));
+    const block = collabMemberBlock(s, gid);
+    return {
+      origin: s.origin, base: s.base, serverName: s.serverName, site: s.site, siteKey: s.siteKey, isDefault: s.isDefault,
+      code: s.code, backend: s.backend, backendPort: s.backendPort, configGroupId: s.configGroupId,
+      groupRev: s.groupRev,
+      location: (prev && prev.location) || defaultLocation({ name: s.serverName, origin: s.origin }, s.site || 'site'),
+      location_dbs: prev && prev.location_dbs ? prev.location_dbs.slice() : [],
+      broker_host: (prev && prev.broker_host) || '',
+      broker_host_edited: !!(prev && prev.broker_host),
+      advertise_base: (prev && prev.advertise_base) || collabAdvertiseFor(s),
+      advertise_edited: !!(prev && prev.advertise_base),
+      picked: keepExisting && inGroup && !block, locked: keepExisting && inGroup && !block,
+      dbnums: null, dbnumsErr: '', joined_at: (prev && prev.joined_at) || ''
+    };
+  });
+  const keepSecrets = keepExisting ? collabSecrets : null;
+  const draft = {
+    mode: mode, project_code: project.code, projectKey: project.key, group_id: gid,
+    brokerOrigin: (keepExisting && bucket.latest.broker && bucket.latest.broker.server) || '',
+    brokerPort: (keepExisting && bucket.latest.broker && bucket.latest.broker.port) || 1883,
+    members: members, plannedRev: null, forceRotate: false
+  };
+  return { draft: draft, secrets: keepSecrets };
+}
+
+// 旧的 collabServerCapsOf(member)：原来读顶层的 collabFleet 和面板的 agentInfo
+export function collabServerCapsOf({ collabFleet, agentInfo }, member) {
+  const origin = collabCodeKey(collabServerId(member));
+  const fleet = collabFleet || [];
+  for (let i = 0; i < fleet.length; i++) {
+    if (fleet[i] && origin && collabCodeKey(fleet[i].origin) === origin && Array.isArray(fleet[i].caps)) {
+      return fleet[i].caps;
+    }
+  }
+  if (!origin && typeof agentInfo !== 'undefined' && agentInfo && Array.isArray(agentInfo.caps)) return agentInfo.caps;
+  return null;
+}
+
+// 旧的 collabBrokerBase(group)：原来读顶层的 collabFleet 和全局的 location
+export function collabBrokerBase({ collabFleet, location }, group) {
+  const origin = group && group.broker && group.broker.server;
+  const fleet = collabFleet || [];
+  for (let i = 0; i < fleet.length; i++) if (fleet[i] && fleet[i].origin === origin) return fleet[i].base;
+  if (origin && typeof location !== 'undefined' && origin === location.origin) return '';
+  return origin || '';
+}
+
+// 旧的 collabStatusPlan()：原来经 collabOpenBucket() 读 collabProjects、collabGroupKey，读 collabSecrets，
+// 经 collabBrokerBase() 读 collabFleet 和 location
+export function collabStatusPlan({ collabProjects, collabGroupKey, collabFleet, collabSecrets, location }) {
+  const open = collabOpenBucket(collabProjects, collabGroupKey);
+  if (!open) return null;
+  const latest = open.bucket.latest;
+  const members = (latest.members || []).map(member => {
+    const site = (open.project.sites || []).find(s => collabSameMember(s, member));
+    return {
+      origin: (site && site.origin) || member.server,
+      base: site ? site.base : '',
+      site: member.site,
+      siteKey: site ? site.siteKey : '',
+      location: member.location,
+      location_dbs: member.location_dbs || [],
+      broker_host: member.broker_host,
+      advertise_base: member.advertise_base,
+      code: latest.project_code,
+      groupRev: site && site.groupRev != null ? site.groupRev : latest.rev,
+      serverName: site ? site.serverName : collabHost(member.server)
+    };
+  });
+  return {
+    mode: 'create',
+    group_id: latest.group_id,
+    project_code: latest.project_code,
+    broker: { origin: (latest.broker && latest.broker.server) || '', base: collabBrokerBase({ collabFleet, location }, latest), host: latest.broker && latest.broker.host, port: latest.broker && latest.broker.port },
+    members: members,
+    plannedRev: latest.rev,
+    secrets: collabSecrets,
+    updated_at: new Date().toISOString()
+  };
+}
