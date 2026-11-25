@@ -1060,6 +1060,10 @@ export const useFleetStore = defineStore('fleet', () => {
   function onAuthRequired(fn: (message: string) => void): void {
     authRequired = fn;
   }
+  /** 不经过 api() 的请求（升级包的分块上传）被当前服务器用 401 拒绝：和 api() 一样处理 */
+  function requireAuth(message: string): void {
+    authRequired(message);
+  }
 
   return {
     origin, pageHost,
@@ -1068,7 +1072,7 @@ export const useFleetStore = defineStore('fleet', () => {
     loadSavedServers, refreshSaved, rememberedSite, rememberSite,
     getTokenForBase, getActiveToken, saveServerEntry, loginNameHint, signIn, takeTokenFromHash, takePendingImport,
     loadSites, settleCurSite, leaveLostSite, switchSite, loadAgentInfo,
-    onTargetSwitch, switchTarget, removeSavedServer, onServerRemoved, probeAll, onAuthRequired,
+    onTargetSwitch, switchTarget, removeSavedServer, onServerRemoved, probeAll, onAuthRequired, requireAuth,
     onServerEdit, bindActiveSiteInfo,
     serverForm, promptAddServer, promptAddCompareServer, openEditServerModal, closeServerModal, testServerForm, submitServerForm,
     switchManualToImport, switchImportToManual,

@@ -269,15 +269,15 @@ describe('版本格：常态、对比新版本、版本一致、较旧候选包�
     expect([b.attributes('data-up'), b.attributes('aria-disabled'), b.attributes('data-tip')].join(' | ')).toBe('backend | true | 需要访问令牌');
   });
   // 旧单测「i-init.js 对 aria-disabled="true" 的 [data-up] 点击做拦截」查的是源码里有没有那一行，这里查点了以后的行为
-  it('置灰的版本标签（aria-disabled）点了不动；没置灰的点了有交代（弹窗在 M4 做）', async () => {
+  it('置灰的版本标签（aria-disabled）点了不动；没置灰的点了打开「版本与升级」弹窗，停在这个服务', async () => {
     const s = { name: 'backend', title: '后端', pid: 0, state: 'stopped', version: '' };
     const v = { installed: { exists: false, version: '' }, backup: { exists: false } };
     const off = show(ServiceVersionCell, (st) => { seed(st.status, { services: [s] }); st.status.needsToken = true; st.upgrade.svcVersions = { backend: v }; }, { s });
     await off.w.find('[data-up]').trigger('click');
     const on = show(ServiceVersionCell, (st) => { seed(st.status, { services: [s] }); st.upgrade.svcVersions = { backend: v }; }, { s });
     await on.w.find('[data-up]').trigger('click');
-    expect([off.w.find('[data-up]').attributes('aria-disabled'), off.ui.toasts.length, on.w.find('[data-up]').attributes('aria-disabled') || '没置灰', on.ui.toasts.map((t) => t.text).join()].join(' | '))
-      .toBe('true | 0 | 没置灰 | 「版本与升级」在新页面里还没做（M4）');
+    expect([off.w.find('[data-up]').attributes('aria-disabled'), off.ui.isModalOpen('svc-upgrade-modal'), on.w.find('[data-up]').attributes('aria-disabled') || '没置灰', on.ui.isModalOpen('svc-upgrade-modal'), on.upgrade.upgradeModalSvc].join(' | '))
+      .toBe('true | false | 没置灰 | true | backend');
   });
   it('不给版本信息和对比（看着别的站点）：只写运行版本，没有升级、回滚、对比的标签', () => {
     const w = cell({ name: 'backend', title: '后端', pid: 70336, state: 'ok', version: '0.1.46' }, { site: 'PLANT-B' });
@@ -392,16 +392,16 @@ describe('服务菜单', () => {
     expect([item(busy, 'restart').attributes('data-tip'), item(busy, 'stop').attributes('aria-disabled'), item(busy, 'log').attributes('aria-disabled'), item(busy, 'upgrade').attributes('aria-disabled'),
       item(real, 'restart').attributes('aria-disabled'), /不支持单独停止或重启/.test(item(real, 'stop').attributes('data-tip') || '')].join(' | ')).toBe('有任务正在运行 | true |  |  | true | true');
   });
-  it('点菜单项：看日志换日志来源，启动下任务，设置切到设置页，版本与升级有交代（M4 做）', async () => {
-    const { w, log, ui } = show(ServiceRowMenu, (s) => seed(s.status, { urls, services: [backend] }), { name: 'backend' });
+  it('点菜单项：看日志换日志来源，启动下任务，设置切到设置页，版本与升级打开弹窗、停在这个服务', async () => {
+    const { w, log, ui, upgrade } = show(ServiceRowMenu, (s) => seed(s.status, { urls, services: [backend] }), { name: 'backend' });
     log.setLogSource('database');
     await item(w, 'log').trigger('click');
     await item(w, 'start').trigger('click');
     await item(w, 'config').trigger('click');
     const view = ui.curView;
     await item(w, 'upgrade').trigger('click');
-    expect([log.logSource, sent.filter((x) => x.startsWith('POST /v1/jobs')).join(), view, ui.toasts.length].join(' | '))
-      .toBe('backend | POST /v1/jobs {"kind":"start","args":{"service":"backend"},"confirm":false,"note":"web-dashboard"} | config | 1');
+    expect([log.logSource, sent.filter((x) => x.startsWith('POST /v1/jobs')).join(), view, ui.isModalOpen('svc-upgrade-modal'), upgrade.upgradeModalSvc].join(' | '))
+      .toBe('backend | POST /v1/jobs {"kind":"start","args":{"service":"backend"},"confirm":false,"note":"web-dashboard"} | config | true | backend');
   });
 
   // ── 服务守护（规范 045）：菜单里的「恢复自动重启」 ──

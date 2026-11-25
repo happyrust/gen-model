@@ -8,12 +8,12 @@ import {
 import { useFleetStore } from '../../stores/fleetStore';
 import { useLogStore } from '../../stores/logStore';
 import { useStatusStore } from '../../stores/statusStore';
-import { useUiStore } from '../../stores/uiStore';
+import { useUpgradeStore } from '../../stores/upgradeStore';
 import AppIcon from '../icons/AppIcon.vue';
 
 const props = defineProps<{ name: string }>();
 
-const ui = useUiStore();
+const upgrade = useUpgradeStore();
 const fleet = useFleetStore();
 const status = useStatusStore();
 const log = useLogStore();
@@ -67,6 +67,6 @@ const tip = (o: Off) => (o.off ? o.tip : undefined);
     <button v-if="showWdResume" type="button" class="pop-item" role="menuitem" :aria-disabled="dis(wdOff)" :data-tip="tip(wdOff)" data-pop-act="wd-resume" :data-svc="name" @click="status.resumeWatchdog(name)"><AppIcon name="play" />恢复自动重启</button>
     <div class="pop-sep"></div>
     <button type="button" class="pop-item" role="menuitem" data-pop-act="config" :data-svc="name" @click="status.openServiceConfig(name)"><AppIcon name="gear" />设置…</button>
-    <button type="button" class="pop-item" role="menuitem" :aria-disabled="dis(upOff)" :data-tip="tip(upOff)" data-pop-act="upgrade" :data-svc="name" @click="ui.notYet('M4', '版本与升级')"><AppIcon name="upgrade" />版本与升级…</button>
+    <button type="button" class="pop-item" role="menuitem" :aria-disabled="dis(upOff)" :data-tip="tip(upOff)" data-pop-act="upgrade" :data-svc="name" @click="upgrade.openUpgradeModal(name)"><AppIcon name="upgrade" />版本与升级…</button>
   </template>
 </template>

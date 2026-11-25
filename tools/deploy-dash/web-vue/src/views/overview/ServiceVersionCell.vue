@@ -1,14 +1,13 @@
 <script setup lang="ts">
 // 服务表的「版本」一格（旧的 renderServiceVersionCell）：在跑的版本、磁盘上装着的版本，和一个候选版本的对比结论。
 // 候选按这个次序取第一个有的：对比本地包的结果、按路径对比的结果、已经暂存待推的包、另一台服务器上装着的版本。
-// 格子里的标签都是「版本与升级」弹窗的入口（弹窗在 M4 做）。看着默认站点以外的站点时只写状态里报的运行版本，不画标签。
+// 格子里的标签都是「版本与升级」弹窗的入口。看着默认站点以外的站点时只写状态里报的运行版本，不画标签。
 import { computed } from 'vue';
 import { upgradeOffWhy } from '../../domain/servers.js';
 import { describeCandidateComparison, normalizeServiceVersionCell } from '../../domain/status.js';
 import AppIcon from '../../components/icons/AppIcon.vue';
 import { useFleetStore } from '../../stores/fleetStore';
 import { useStatusStore } from '../../stores/statusStore';
-import { useUiStore } from '../../stores/uiStore';
 import { useUpgradeStore } from '../../stores/upgradeStore';
 
 // 代理答复里的一项：字段按接口约定取，这一层不逐个定类型
@@ -16,7 +15,6 @@ type Data = any;
 
 const props = defineProps<{ s: Data }>();
 
-const ui = useUiStore();
 const fleet = useFleetStore();
 const status = useStatusStore();
 const upgrade = useUpgradeStore();
@@ -86,10 +84,10 @@ const v = computed(() => {
   return { name, main: vm.main as string, fullTip, acts, sub, upOff };
 });
 
-// 点标签：打开「版本与升级」弹窗（M4）。置灰的（拿不到状态时）点了不动
+// 点标签：打开「版本与升级」弹窗，停在这个服务。置灰的（拿不到状态时）点了不动
 function openUpgrade(): void {
   if (v.value.upOff) return;
-  ui.notYet('M4', '版本与升级');
+  upgrade.openUpgradeModal(v.value.name);
 }
 </script>
 
