@@ -6,6 +6,7 @@
 //! 回执两处：进程内一份给 `/api/v1/health → pbs`；库里一份在 `pbs_build:main.receipt`，存整段 JSON 文本
 //! （与 `room_build:main.reinit_receipt` 同一种存法），重启后读回。「没数」与「0」分开：数不出来的那一格是 `null`。
 
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,10 +15,12 @@ use std::time::Instant;
 
 use aios_core::aios_db_mgr::aios_mgr::AiosDBMgr;
 use aios_core::options::DbOption;
+use aios_core::room::algorithm::{RoomInfo, query_all_room_name_on, room_code_of};
 use aios_core::ssc_setting::{
-    set_pbs_fixed_node, set_pbs_node, set_pbs_room_major_node, set_pbs_room_node,
+    set_pbs_fixed_node, set_pbs_node, set_pbs_room_major_node, set_pbs_room_node_from,
     set_pdms_major_code,
 };
+use aios_core::{RefU64, RefnoEnum};
 use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use surrealdb::Surreal;
@@ -477,7 +480,8 @@ pub(crate) async fn clear_pbs_tables_on(
 // 六段编排
 // ---------------------------------------------------------------------------
 
-/// 重建的后台本体：清理 → 专业码 → 固定骨架 → 房间 → 房间专业 → 构件，每段直接调 vendor 现成的函数。
+/// 重建的后台本体：清理 → 专业码 → 固定骨架 → 房间 → 房间专业 → 构件，每段直接调 vendor 现成的函数；
+/// 房间段的房间清单由这里给（在册房间，[`room_list_on`]）。
 ///
 /// - 清理没提交：三张表原样，回执点名，结束。
 /// - 清理提交之后整轮不回滚（与房间重建同构）：哪一段没成，库里就停在那一段的样子，回执点名，修好原因再触发。
@@ -527,7 +531,15 @@ async fn run_stages(db: &Surreal<Any>, run: &mut PbsRun<'_>, db_option: DbOption
     let mut handles = Vec::new();
     run_stage(db, run, PbsStage::MajorCode, set_pdms_major_code(&aios_mgr)).await?;
     run_stage(db, run, PbsStage::FixedNode, set_pbs_fixed_node(&mut handles)).await?;
-    let rooms = run_stage(db, run, PbsStage::RoomNode, set_pbs_room_node(&mut handles)).await?;
+    let (rooms, room_notes) = run_stage(db, run, PbsStage::RoomNode, async {
+        let list = room_list_on(db).await?;
+        let built = set_pbs_room_node_from(list.rooms, &mut handles).await?;
+        Ok((built, list.notes))
+    })
+    .await?;
+    for note in room_notes {
+        run.note_warning(note);
+    }
     run_stage(
         db,
         run,
@@ -633,6 +645,107 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
         .map(|text| (*text).to_owned())
         .or_else(|| panic.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "（不是文本的 panic）".to_owned())
+}
+
+// ---------------------------------------------------------------------------
+// 房间清单
+// ---------------------------------------------------------------------------
+
+/// 房间段的输入：「厂房 → 房间」，连同要进回执的说明（清单从哪来、少了哪些）。
+struct RoomList {
+    rooms: HashMap<String, BTreeSet<RoomInfo>>,
+    notes: Vec<String>,
+}
+
+/// 房间清单取常驻房间模型里的在册房间——与房间页签（`/api/v1/spatial/rooms`）同一份。vendor 自己的口径
+/// （ARCH 站点下第三层、带名字的 FRMW）漏掉不在那一层的房间，那些房间里的构件就挂在不存在的父节点下。
+/// 模型不可用（房间体制没启用、还在初始化、失败）时退回 vendor 口径，回执写明原因。
+async fn room_list_on(db: &Surreal<Any>) -> anyhow::Result<RoomList> {
+    let availability = crate::fast_model::spatial_rooms::rooms_availability();
+    let Some(model) = availability.model else {
+        let reason = availability.reason.map(|reason| format!("：{reason}")).unwrap_or_default();
+        return Ok(RoomList {
+            rooms: query_all_room_name_on(db).await?,
+            notes: vec![format!(
+                "在册房间不可用（{}{reason}），房间清单退回 vendor 口径（ARCH 站点下第三层的 FRMW）",
+                availability.status
+            )],
+        });
+    };
+    let registered: Vec<(RefnoEnum, String)> = model
+        .map
+        .rooms
+        .iter()
+        .map(|room| (room.room, room.room_num.clone()))
+        .collect();
+    registered_room_list_on(db, &registered).await
+}
+
+#[derive(Debug, Deserialize)]
+struct RoomFrmwRow {
+    id: RefnoEnum,
+    name: Option<String>,
+    #[serde(default)]
+    uda: Option<serde_json::Value>,
+}
+
+/// 在册房间（房间 FRMW + 房号）→「厂房 → 房间」。FRMW 的名字与 `/BPENCODEID` 从库里读，房间码用 vendor 的
+/// `room_code_of`——构件段按 `fn::room_code` 找父节点，两边必须是同一个码；厂房是名字去掉首字符后按 `-` 切的首段。
+/// 库里读不到名字的房间不进清单（库里也不会有构件的房间码指向它），回执点名。
+async fn registered_room_list_on(
+    db: &Surreal<Any>,
+    registered: &[(RefnoEnum, String)],
+) -> anyhow::Result<RoomList> {
+    let mut rooms: HashMap<String, BTreeSet<RoomInfo>> = HashMap::new();
+    if registered.is_empty() {
+        return Ok(RoomList {
+            rooms,
+            notes: Vec::new(),
+        });
+    }
+    let keys = registered
+        .iter()
+        .map(|(refno, _)| refno.to_pe_key())
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut response = db
+        .query(format!(
+            "SELECT id, name, fn::get_uda_value(id, '/BPENCODEID') AS uda FROM [{keys}];"
+        ))
+        .await?
+        .check()?;
+    let rows: Vec<RoomFrmwRow> = response.take(0)?;
+    let frmws: HashMap<RefU64, RoomFrmwRow> = rows.into_iter().map(|row| (row.id.refno(), row)).collect();
+    let mut unnamed = Vec::new();
+    for (refno, room_num) in registered {
+        let frmw = frmws.get(&refno.refno());
+        let factory = frmw
+            .and_then(|row| row.name.as_deref())
+            .and_then(|name| name.split('-').next())
+            .and_then(|first| first.get(1..))
+            .filter(|factory| !factory.is_empty());
+        let (Some(frmw), Some(factory)) = (frmw, factory) else {
+            unnamed.push(refno.to_string());
+            continue;
+        };
+        let uda = frmw.uda.as_ref().and_then(|value| value.as_str());
+        rooms.entry(factory.to_owned()).or_default().insert(RoomInfo {
+            name: room_num.clone(),
+            refno: *refno,
+            code: room_code_of(factory, room_num, uda),
+        });
+    }
+    let notes = if unnamed.is_empty() {
+        Vec::new()
+    } else {
+        vec![format!(
+            "在册房间 {} 间在库里读不到 FRMW 名字，没进房间清单：{}{}",
+            unnamed.len(),
+            unnamed.iter().take(5).cloned().collect::<Vec<_>>().join("、"),
+            if unnamed.len() > 5 { " 等" } else { "" }
+        )]
+    };
+    Ok(RoomList { rooms, notes })
 }
 
 #[cfg(test)]
@@ -965,6 +1078,64 @@ mod tests {
             found,
             vec![("1RX".to_owned(), "R512".to_owned(), "1RX-R512".to_owned())],
             "没名字的 FRMW 不算房间；房间码是「厂房-房间号」"
+        );
+    }
+
+    /// 房间段的清单取在册房间，不看 ARCH 站点那一层：名字取库里 FRMW 的 `name`，`/BPENCODEID` 有值（不是 `unset`）
+    /// 就是房间码，否则「厂房-房号」；库里没有的在册房间不进清单、回执点名。
+    #[tokio::test]
+    async fn the_room_list_is_the_registered_rooms_coded_like_single_room_code() {
+        let db = mem_db("registered_room_list").await;
+        db.query(
+            r#"
+            DEFINE FUNCTION fn::get_uda_value($pe: record, $name: string) {
+                RETURN IF $name == '/BPENCODEID' THEN $pe.bpencodeid ELSE NONE END;
+            };
+            CREATE pe:⟨24381_1001⟩ SET noun = 'FRMW', name = '/1RX-RM16-R162';
+            CREATE pe:⟨24381_5112⟩ SET noun = 'FRMW', name = '/1LR-RM05-L509', bpencodeid = '1LR-L509A';
+            CREATE pe:⟨24381_5113⟩ SET noun = 'FRMW', name = '/1LR-RM05-L510', bpencodeid = 'unset';
+            "#,
+        )
+        .await
+        .expect("seed")
+        .check()
+        .expect("seed statements");
+        let registered = [
+            (RefnoEnum::from("24381_1001"), "R162".to_owned()),
+            (RefnoEnum::from("24381_5112"), "L509".to_owned()),
+            (RefnoEnum::from("24381_5113"), "L510".to_owned()),
+            (RefnoEnum::from("24384_26248"), "R972".to_owned()),
+        ];
+        let list = registered_room_list_on(&db, &registered)
+            .await
+            .expect("room list");
+        let mut found = list
+            .rooms
+            .iter()
+            .flat_map(|(factory, set)| {
+                set.iter().map(move |room| {
+                    (factory.clone(), room.name.clone(), room.refno.to_string(), room.code.clone())
+                })
+            })
+            .collect::<Vec<_>>();
+        found.sort();
+        let row = |factory: &str, room: &str, refno: &str, code: &str| {
+            (factory.to_owned(), room.to_owned(), refno.to_owned(), code.to_owned())
+        };
+        assert_eq!(
+            found,
+            vec![
+                row("1LR", "L509", "24381_5112", "1LR-L509A"),
+                row("1LR", "L510", "24381_5113", "1LR-L510"),
+                row("1RX", "R162", "24381_1001", "1RX-R162"),
+            ],
+            "在册房间都进清单（不在 ARCH 站点下也进）；UDA 有值用 UDA，unset 与没有都按「厂房-房号」"
+        );
+        assert_eq!(list.notes.len(), 1, "{:?}", list.notes);
+        assert!(
+            list.notes[0].contains("24384_26248"),
+            "库里没有的在册房间点名：{:?}",
+            list.notes
         );
     }
 }
