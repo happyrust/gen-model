@@ -923,4 +923,44 @@ mod tests {
         assert!(lib.contains("pbs_rebuild::install_db_option("), "接口触发用启动那份配置");
         assert!(lib.contains("pbs_rebuild::restore_at_startup()"), "重启后读回上一次回执");
     }
+
+    /// 房间段的输入（vendor `query_all_room_name`）：在 SurrealDB 2.x 上要查得到 ARCH 站点下的房间，房间码要与
+    /// 构件段找父节点用的 `fn::room_code` 同形。任一条不成立，房间段就一行不写、构件全挂在不存在的父节点下。
+    #[tokio::test]
+    async fn the_room_stage_input_finds_arch_rooms_with_room_code_shaped_codes() {
+        let db = mem_db("room_stage_input").await;
+        db.query(
+            r#"
+            DEFINE FUNCTION fn::get_uda_value($pe: record, $name: string) { RETURN NONE; };
+            CREATE pe:⟨24381_1000⟩ SET noun = 'SITE', name = '/1RX-ARCHHB';
+            CREATE pe:⟨24381_1001⟩ SET noun = 'ZONE', name = '/1RX-RM';
+            CREATE pe:⟨24381_1002⟩ SET noun = 'STRU', name = '/1RX-RM05';
+            CREATE pe:⟨24381_2001⟩ SET noun = 'FRMW', refno = FRMW:⟨24381_2001⟩;
+            CREATE pe:⟨24381_2002⟩ SET noun = 'FRMW', refno = FRMW:⟨24381_2002⟩;
+            CREATE FRMW:⟨24381_2001⟩ SET NAME = '/1RX-RM05-R512';
+            CREATE FRMW:⟨24381_2002⟩ SET NAME = NONE;
+            CREATE SITE:⟨24381_1000⟩ SET REFNO = pe:⟨24381_1000⟩, NAME = '/1RX-ARCHHB';
+            RELATE pe:⟨24381_1001⟩->pe_owner->pe:⟨24381_1000⟩;
+            RELATE pe:⟨24381_1002⟩->pe_owner->pe:⟨24381_1001⟩;
+            RELATE pe:⟨24381_2001⟩->pe_owner->pe:⟨24381_1002⟩;
+            RELATE pe:⟨24381_2002⟩->pe_owner->pe:⟨24381_1002⟩;
+            "#,
+        )
+        .await
+        .expect("seed")
+        .check()
+        .expect("seed statements");
+        let rooms = aios_core::room::algorithm::query_all_room_name_on(&db)
+            .await
+            .expect("room query");
+        let found = rooms
+            .iter()
+            .flat_map(|(factory, set)| set.iter().map(move |room| (factory.clone(), room.name.clone(), room.code.clone())))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            found,
+            vec![("1RX".to_owned(), "R512".to_owned(), "1RX-R512".to_owned())],
+            "没名字的 FRMW 不算房间；房间码是「厂房-房间号」"
+        );
+    }
 }
