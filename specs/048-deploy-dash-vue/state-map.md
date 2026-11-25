@@ -49,8 +49,8 @@
 | `logAfter` | 376 | let | `-1` | 2 | 模块私有（`logStore`） | 读日志的游标 |
 | `logLines` | 377 | let | `[]` | 6 | 模块私有（`logStore`） | 缓冲里的行；要显示的那些算出来放在 `logStore.rows` |
 | `logPaused` | 378 | let | `false` | 3 | `logStore.logPaused` |  |
-| `dbnumsList` | 379 | let | `[]` | 8 | | |
-| `selectedDbnums` | 380 | let | `new Set()` | 7 | | |
+| `dbnumsList` | 379 | let | `[]` | 8 | `dbnumsStore.list` | 整体替换（shallowRef），切换目标时清空 |
+| `selectedDbnums` | 380 | let | `new Set()` | 7 | `dbnumsStore.selected` | 次序是勾的先后，生成时请求里的库号照这个次序；切换目标时清空 |
 | `svcVersions` | 381 | let | `{}` | 16 | `upgradeStore.svcVersions` | M2 只有读（`loadServiceVersions`）；升级弹窗里的写入在 M4 |
 | `svcCompareMap` | 382 | let | `{}` | 12 | `upgradeStore.svcCompareMap` | 按路径对比的结果；M2 只有版本格读它，写入在 M4 |
 | `localComparisons` | 383 | let | `{}` | 14 | `upgradeStore.localComparisons` | 对比本地包的结果；M2 只有版本格读它，写入在 M4 |
@@ -110,8 +110,8 @@
 
 | 名字 | 行 | 声明 | 初值 | 引用 | 去向 | 说明 |
 |---|---:|---|---|---:|---|---|
-| `dbnumsErr` | 1 | let | `''` | 2 | | |
-| `dbnumsSort` | 2 | const | `{ key: 'dbnum', desc: false }` | 3 | | |
+| `dbnumsErr` | 1 | let | `''` | 2 | `dbnumsStore.err` | 和旧实现一样切换目标时不清 |
+| `dbnumsSort` | 2 | const | `{ key: 'dbnum', desc: false }` | 3 | `dbnumsStore.sort` |  |
 
 ## d2-rooms.js（3 个）
 

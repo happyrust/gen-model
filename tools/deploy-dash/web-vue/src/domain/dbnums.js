@@ -39,3 +39,22 @@ export function markDbRow(tr, on) {
 }
 
 // </auto-generated>
+
+// ── 改签名的函数（方案 §3.4）：逻辑和旧分片一样，原来读的顶层状态或页面上的值改成入参。
+// 这一段不参加逐字节比对，由 Vitest 用例按旧单测的期望值重测 ──
+import { roomBusy } from './status.js';
+
+// 旧签名 uninitializedDbnums()，原来读顶层的 dbnumsList。全部还没初始化的设计库，库号升序
+export function uninitializedDbnums(list) {
+  return list.filter(d => isDesignDb(d) && !d.initialized).map(d => d.dbnum).sort((a, b) => a - b);
+}
+
+// 旧签名 roomGateText()，原来读 lastStatus 和「已知悉房间模型缺口」那个勾。生成模型前的房间门禁：挡的话返回原因，放行是空串。
+// b 是状态里的 backend（没有状态时是 null），allow 是那个勾有没有勾上
+export function roomGateText(b, allow) {
+  const status = (b && b.room_status) || '';
+  if (roomBusy(b)) return '房间参照模型正在初始化中，请等待完成后再生成模型';
+  if (status === 'blocked') return '房间参照模型初始化未通过，请先执行「重新初始化房间模型」';
+  if (status === 'degraded' && !allow) return '房间参照模型存在缺口，请先重新初始化房间模型或勾选确认忽略缺口继续';
+  return '';
+}
