@@ -73,7 +73,9 @@
 
 ## M3 设计库、房间、设置（看板 CT-12 到 CT-17）
 
-- [ ] T301 在旧页面上补走查：设计库的勾选、排序、生成；设置的保存和保存并重新部署（`tests/walk-settings.json`），更新基线
+- [x] T301 在旧页面上补走查：设计库的勾选、排序、生成；设置的保存和保存并重新部署（`tests/walk-settings.json`），更新基线。
+      2026-11-25：另加了房间页的筛选和规则预览、设置页的分组导航和跨站点端口冲突，43 条断言；旧页面两遍都是 43/43，
+      基线说明在 `acceptance/baseline-2026-11-24.md` 的追加一节
 - [ ] T302 [P] `src/stores/dbnumsStore.ts`、`src/views/dbnums/DbnumsView.vue`
 - [ ] T303 [P] `src/stores/roomsStore.ts`、`src/composables/useChunkedList.ts`、`src/views/rooms/{RoomsView,RoomRulePanel}.vue`（`RoomRulePanel` 用 `idPrefix` 保留 `rm-*` 和 `cfg-*` 两套 id）
 - [ ] T304 `src/stores/configStore.ts`、`src/views/config/ConfigView.vue`：5 个分组的导航、两边配置差异表、只保存、保存并重新部署、跨站点端口冲突
