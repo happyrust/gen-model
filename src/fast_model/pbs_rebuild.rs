@@ -596,7 +596,7 @@ enum Verdict {
 
 /// 段后判零写入：vendor 的生成函数写库出错只打印、照样返回 `Ok`，「这一段成了」只能看行数。
 /// 骨架段节点或边一行没写判失败（整棵树挂在骨架上）；其余段一行没写只记 warning——个别项目里房间、
-/// 构件真可能没有。数不出来的不判。
+/// 构件真可能没有，vendor 的输入查询也可能与现库对不上、查空不报错。数不出来的不判。
 fn verdict_of(stage: PbsStage, added: TableCounts) -> Verdict {
     let watched: Vec<(&str, Option<u64>)> = match stage {
         PbsStage::Clear | PbsStage::Done => Vec::new(),
@@ -612,7 +612,7 @@ fn verdict_of(stage: PbsStage, added: TableCounts) -> Verdict {
         return Verdict::Wrote;
     }
     let said = format!(
-        "{} 段 {} 一行没写：要么项目里没有这一段的输入，要么写库出错被吞（vendor 只打印、不返回错误），看后端日志",
+        "{} 段 {} 一行没写：要么这一段的输入查空（项目里没有，或 vendor 的查询与现库对不上），要么写库出错被吞（vendor 只打印、不返回错误），看后端日志",
         stage.as_str(),
         empty.join(" / ")
     );
@@ -837,7 +837,7 @@ mod tests {
         assert!(matches!(verdict_of(PbsStage::ElementNode, zero), Verdict::Warn(_)));
         assert!(matches!(verdict_of(PbsStage::MajorCode, zero), Verdict::Warn(_)));
         assert_eq!(verdict_of(PbsStage::MajorCode, some), Verdict::Warn(
-            "major-code 段 pdms_major 一行没写：要么项目里没有这一段的输入，要么写库出错被吞（vendor 只打印、不返回错误），看后端日志".to_owned()
+            "major-code 段 pdms_major 一行没写：要么这一段的输入查空（项目里没有，或 vendor 的查询与现库对不上），要么写库出错被吞（vendor 只打印、不返回错误），看后端日志".to_owned()
         ));
         assert_eq!(
             verdict_of(PbsStage::FixedNode, TableCounts::default()),
