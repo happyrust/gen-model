@@ -13,7 +13,8 @@
     "watchdog": ["walk-watchdog.json"],
     "shell": ["walk-shell.json"],
     "overview": ["walk-overview.json"],
-    "settings": ["walk-settings.json"]
+    "settings": ["walk-settings.json"],
+    "servers": ["walk-servers.json"]
   },
   "baseline": "../../../specs/048-deploy-dash-vue/acceptance/baseline",
   "milestones": {
