@@ -88,6 +88,8 @@ pub(crate) mod room_resident;
 
 pub(crate) mod room_anchor_sync;
 
+pub(crate) mod pbs_rebuild;
+
 pub mod cal_model;
 
 pub mod pdms_inst;
