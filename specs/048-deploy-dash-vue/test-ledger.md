@@ -1352,8 +1352,8 @@
 | 1158 | 协同 预检有失败项时仍只列失败 | 改写 | `collabDoctorHtml` `collabPill` |  | 未处置 |
 | 1159 | 协同页源码不打日志 | 文本 |  |  | 未处置 |
 | 1160 | 协同页只把视图选择写进浏览器 | 文本 |  |  | 未处置 |
-| 1161 | 异地协同 页签排在「房间」后面 | 文本 |  |  | 未处置 |
-| 1162 | 异地协同 切页认得这一页 | 文本 |  |  | 未处置 |
+| 1161 | 异地协同 页签排在「房间」后面 | 文本 |  | `web-vue/tests/components/collabWizard.test.ts`（同名用例） | 已移植 |
+| 1162 | 异地协同 切页认得这一页 | 文本 |  | `web-vue/tests/components/collabWizard.test.ts`（同名用例） | 已移植 |
 | 1163 | 协同 下发：一个成员激活失败，其余照常，中继只做一遍 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 1164 | 协同 下发：失败成员停在激活 | 照搬* |  | 留在 `web-unit.js` | 不动 |
 | 1165 | 协同 下发：成功成员记下激活时刻 | 照搬* |  | 留在 `web-unit.js` | 不动 |
@@ -1373,8 +1373,8 @@
 | 1179 | 协同 预检请求是 check_only | 文本 |  |  | 未处置 |
 | 1180 | 协同 重试写组定义前先读，旧 rev 对不上就用读到的 expect_rev，rev 不加号 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 1181 | 协同 重试成功后先前激活的成员步骤还在 | 照搬* |  | 留在 `web-unit.js` | 不动 |
-| 1182 | 协同 重试后先前成员仍显示完成 | 改写 | `collabProgressHtml` `collabPill` |  | 未处置 |
-| 1183 | 协同 只有激活时刻、本轮没有步骤时显示已激活 | 改写 | `collabProgressHtml` `collabPill` |  | 未处置 |
+| 1182 | 协同 重试后先前成员仍显示完成 | 改写 | `collabProgressHtml` `collabPill` | `web-vue/tests/components/collabWizard.test.ts`（同名用例） | 已移植 |
+| 1183 | 协同 只有激活时刻、本轮没有步骤时显示已激活 | 改写 | `collabProgressHtml` `collabPill` | `web-vue/tests/components/collabWizard.test.ts`（同名用例） | 已移植 |
 | 1184 | 协同 轮换时中继已停会再发 broker.start | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 1185 | 协同 轮换补启动用的是向导端口 | 照搬* |  | 留在 `web-unit.js` | 不动 |
 | 1186 | 协同 轮换时中继已重载就不再启动 | 照搬 |  | 留在 `web-unit.js` | 不动 |
@@ -1444,10 +1444,10 @@
 | 1236 | 实况事件 小文件未抓到在途时补齐四步重放 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 1237 | 实况事件 补齐的四步时间偏移单调递增 | 照搬* |  | 留在 `web-unit.js` | 不动 |
 | 1238 | 减少动态效果 CSS 禁用流动与闪烁动画 | 文本 |  |  | 未处置 |
-| 1239 | 4步向导 步骤条合并为 4 步 | 改写 | `collabStepsHtml` |  | 未处置 |
+| 1239 | 4步向导 步骤条合并为 4 步 | 改写 | `collabStepsHtml` | `web-vue/tests/components/collabWizard.test.ts`（同名用例） | 已移植 |
 | 1240 | 组网教学向导 固定 5 步且缺服务器时第 1 步提示待添加 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 1241 | 组网教学向导 有可组网工程时第 2 步提供一键开启向导动作 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 1242 | 组网教学向导 向导内嵌填写提示覆盖第 1 至第 4 步 | 改写 | `collabStepTipHtml` |  | 未处置 |
+| 1242 | 组网教学向导 向导内嵌填写提示覆盖第 1 至第 4 步 | 改写 | `collabStepTipHtml` | `web-vue/tests/components/collabWizard.test.ts`（同名用例） | 已移植 |
 | 1243 | 改分库模式 有密钥时不重写 broker 账号，全员重写 config+group+activate | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 1244 | 改分库模式 无内存密钥时先更新 broker.account 再全员重写 config+group+activate | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 1245 | 四步合成重放 0ms 立即触发 publish 帧且排队 400/800/1400ms 三帧 | 改写 | `collabScheduleSyntheticReplay` `collabClearReplayTimers` `collabReducedMotion` |  | 未处置 |

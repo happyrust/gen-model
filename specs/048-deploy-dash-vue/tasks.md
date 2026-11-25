@@ -140,6 +140,10 @@
       （`bindCollabDom`），操作弹窗开关复用 `uiStore.showModal` / `hideModal`。`tests/stores/collabStore.test.ts` 28 条。写用例时发现旧页面的 L10、确认 L11，
       新页面保持同样的表现（见 `legacy-changes.md`）
 - [ ] T503 [P] `src/views/collab/{CollabView,CollabOverview,CollabWizard,CollabStatus,CollabTopoCanvas}.vue`；`src/modals/CollabOpModal.vue`；顶栏「异地协同」页签的显隐
+      2026-11-25（看板 CT-26）：总览和 5 步教学向导、四步向导、操作弹窗、页签显隐和 `collabStore.boot()` 已接上；外壳按旧的外壳键重建，
+      旧实现只在外壳画出来时拼一次的部分在组件 setup 里取快照，输入框的 value 属性用 `v-value-attr` 只在挂上时写一次；
+      拓扑挂载移植到 `views/collab/topoMount.ts`（分库预览已用）。`tests/components/collabWizard.test.ts` 17 条，其中 6 条按旧断言原名。
+      组状态（`CollabStatus`、拓扑实况）在 CT-27
 - [ ] T504 单测移植：旧单测分段 22、24
 - [ ] T505 出口：`walk-collab.json` 通过；拓扑实况轮询时节点和连线原地更新、动画不重启；开启减少动态效果时没有动画
 

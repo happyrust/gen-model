@@ -6,12 +6,14 @@ import { vSelectValue } from '../common/selectValue';
 import { hostOf } from '../../domain/core.js';
 import { curSiteName, siteKey, siteTitle } from '../../domain/servers.js';
 import { siteNameOf } from '../../domain/status.js';
+import { useCollabStore } from '../../stores/collabStore';
 import { useFleetStore } from '../../stores/fleetStore';
 import { useSiteStore } from '../../stores/siteStore';
 import { useStatusStore } from '../../stores/statusStore';
 import { useUiStore } from '../../stores/uiStore';
 
 const ui = useUiStore();
+const collab = useCollabStore();
 const fleet = useFleetStore();
 const status = useStatusStore();
 const site = useSiteStore();
@@ -82,7 +84,7 @@ function onSiteChange(e: Event): void {
       <button class="seg-btn" :class="{ active: ui.curView === 'queue' }" data-view="queue" :aria-current="ui.curView === 'queue' ? 'page' : undefined" @click="ui.switchView('queue')">增量任务<span id="q-tab-badge" class="tab-badge" :class="{ hidden: !qBadge }">{{ qBadge ? String(qBadge) : '' }}</span></button>
       <button class="seg-btn" :class="{ active: ui.curView === 'dbnums' }" data-view="dbnums" :aria-current="ui.curView === 'dbnums' ? 'page' : undefined" @click="ui.switchView('dbnums')">设计库</button>
       <button class="seg-btn" :class="{ active: ui.curView === 'rooms' }" data-view="rooms" :aria-current="ui.curView === 'rooms' ? 'page' : undefined" @click="ui.switchView('rooms')">房间</button>
-      <button id="tab-collab" class="seg-btn hidden" :class="{ active: ui.curView === 'collab' }" data-view="collab" :aria-current="ui.curView === 'collab' ? 'page' : undefined" @click="ui.switchView('collab')">异地协同</button>
+      <button id="tab-collab" class="seg-btn" :class="{ hidden: !collab.tabVisible, active: ui.curView === 'collab' }" data-view="collab" :aria-current="ui.curView === 'collab' ? 'page' : undefined" @click="ui.switchView('collab')">异地协同</button>
       <button class="seg-btn" :class="{ active: ui.curView === 'config' }" data-view="config" :aria-current="ui.curView === 'config' ? 'page' : undefined" @click="ui.switchView('config')">设置</button>
       <button class="seg-btn" :class="{ active: ui.curView === 'jobs' }" data-view="jobs" :aria-current="ui.curView === 'jobs' ? 'page' : undefined" @click="ui.switchView('jobs')">任务记录</button>
     </nav>

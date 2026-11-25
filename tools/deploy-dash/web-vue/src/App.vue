@@ -12,6 +12,7 @@ import FooterBar from './components/layout/FooterBar.vue';
 import HeroStatusRow from './components/layout/HeroStatusRow.vue';
 import JobBanner from './components/layout/JobBanner.vue';
 import TopHeader from './components/layout/TopHeader.vue';
+import CollabOpModal from './modals/CollabOpModal.vue';
 import CreateSiteModal from './modals/CreateSiteModal.vue';
 import ImportSitesModal from './modals/ImportSitesModal.vue';
 import ServerConnectModal from './modals/ServerConnectModal.vue';
@@ -58,6 +59,7 @@ onMounted(bootApp);
   <ShareSitesModal />
   <ImportSitesModal />
   <TokenLoginModal />
+  <CollabOpModal />
   <ConfirmModal />
   <AppTooltip />
   <AppPopover />

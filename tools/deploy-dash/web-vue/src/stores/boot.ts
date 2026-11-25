@@ -1,5 +1,6 @@
 // 启动顺序与全页循环，接替旧分片 i-init.js 的 startLoops() 和文件末尾那几行启动语句，以及 c1-core.js saveToken() 里登录成功以后的那一段。
 // 地址栏里的 #token= 和 #import= 不在这里取：fleetStore 一创建就取走了，排在第一个请求之前。
+import { useCollabStore } from './collabStore';
 import { useConfigStore } from './configStore';
 import { useDbnumsStore } from './dbnumsStore';
 import { useFleetStore, type ParsedShare } from './fleetStore';
@@ -122,6 +123,10 @@ export function bootApp(): void {
   });
   // 离开页面（刷新、关标签）时把近 15 分钟的历史存一次，刷新以后曲线接得上
   window.addEventListener('pagehide', status.histSave);
+
+  // 异地协同：登记进页取数，先问一遍各台能力决定页签显不显示，起 10 秒和 2 秒两个定时器。
+  // 旧页面的 collabBoot() 在 j-collab.js 载入时就跑，比 i-init.js 末尾那几句启动语句早
+  useCollabStore().boot();
 
   status.histLoad();
   void fleet.probeAll();
