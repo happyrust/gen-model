@@ -177,8 +177,6 @@
             <span class="st" data-tip="查的是：GET /api/metadata/meta 要有应答，并且它连的是本套的数据库" tabindex="0">
               <span class="dot ok">
               "正常"
-            <span class="wd-line" data-tip="#-#-# # 进程 # 不在了，自动重启（任务 ##）：退出码 #：rs-server 没起来：进程起来以后马上又退出了（模拟）">
-              "# 自动重启：没起来"
           <td class="col-hist">
             <div class="mini ticks" data-tip="每格 # 秒，取这一格里最差的状态。\n绿：正常　琥珀：在等　红：异常　灰：停着　蓝：正在起停\n空格：那段时间这个页面没开着，没有数据。">
               <i class="tick"> ×30

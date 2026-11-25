@@ -24,9 +24,9 @@
 {"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=17","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
 {"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=18","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
 {"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=19","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=20","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/status","query":["since=6"],"auth":true,"xHeaders":["x-client"],"body":null}
 {"step":8,"op":"expect","label":"rs-server 正常：plant-ui 指 rs-server、可点；后端界面在且可点","method":"GET","origin":"","path":"/v1/status","query":[],"auth":true,"xHeaders":[],"body":null}
-{"step":9,"op":"shot","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=20","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
-{"step":10,"op":"eval","label":"关掉自动重启：这一段要看 rs-server 停着的样子，开着的话守护几秒内就把它起回来了","method":"GET","origin":"","path":"/v1/status","query":["since=6"],"auth":true,"xHeaders":["x-client"],"body":null}
 {"step":10,"op":"eval","label":"关掉自动重启：这一段要看 rs-server 停着的样子，开着的话守护几秒内就把它起回来了","method":"PUT","origin":"","path":"/v1/watchdog","query":[],"auth":true,"xHeaders":[],"body":{"enabled":false}}
 {"step":11,"op":"eval","label":"注入：rs-server 进程退出","method":"POST","origin":"","path":"/v1/debug/fault","query":[],"auth":true,"xHeaders":[],"body":{"fault":"rs_server_exit"}}
 {"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=21","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
@@ -44,8 +44,8 @@
 {"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=27","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
 {"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=28","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
 {"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=29","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
-{"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=30","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
 {"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/status","query":["since=11"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=30","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
 {"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=31","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
 {"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/status","query":["since=12"],"auth":true,"xHeaders":["x-client"],"body":null}
 {"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=32","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
