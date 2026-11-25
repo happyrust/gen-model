@@ -23,12 +23,12 @@
 | `sitesSeq` | 356 | let | `0` | 1 | 模块私有（`fleetStore`） |  |
 | `switchEpoch` | 357 | let | `0` | 54 | `fleetStore.epoch` | 只由 `switchTarget()` 加一（S1）；旧代码到处比它，现在由 `apiClient` 统一判断（S2） |
 | `probingSites` | 358 | let | `false` | 1 | 模块私有（`fleetStore`） |  |
-| `editingServerBase` | 359 | let | `''` | 6 | | |
-| `shareModalSelected` | 360 | let | `new Set()` | 6 | | |
-| `shareLastEncoded` | 361 | let | `null` | 2 | | |
-| `importPlannedItems` | 362 | let | `[]` | 6 | | |
-| `importSelectedIdx` | 363 | let | `new Set()` | 7 | | |
-| `importProbeSeq` | 364 | let | `0` | 3 | | |
+| `editingServerBase` | 359 | let | `''` | 6 | 模块私有（`fleetStore`） | 连接框打开时记下「在编辑哪一台」，关框时清掉 |
+| `shareModalSelected` | 360 | let | `new Set()` | 6 | 模块私有（`fleetStore` 的 `shareSelected`） | 清单画出来那一刻的勾选另记在 `shareForm.rows` 的 checked0 里 |
+| `shareLastEncoded` | 361 | let | `null` | 2 | 模块私有（`fleetStore` 的 `shareLast`） |  |
+| `importPlannedItems` | 362 | let | `[]` | 6 | `fleetStore.importForm.items` | 旧实现挂在数组上的 activeHint 改成模块私有的 `importActiveHint` |
+| `importSelectedIdx` | 363 | let | `new Set()` | 7 | `fleetStore.importPicked` |  |
+| `importProbeSeq` | 364 | let | `0` | 3 | 模块私有（`fleetStore`） | 见「纪元与序号计数器」 |
 
 ## c1-core.js（34 个）
 
@@ -56,7 +56,7 @@
 | `localComparisons` | 383 | let | `{}` | 14 | `upgradeStore.localComparisons` | 对比本地包的结果；M2 只有版本格读它，写入在 M4 |
 | `pkgCmpArts` | 384 | let | `null` | 4 | `upgradeStore.pkgCmpArts` | 写入在 M4 |
 | `cmpServerPref` | 386 | let | `localStorage.getItem(CMP_SERVER_KEY) \|\| ''` | 6 | `upgradeStore.cmpServerPref` |  |
-| `addingForCompare` | 387 | let | `false` | 5 | | |
+| `addingForCompare` | 387 | let | `false` | 5 | 模块私有（`fleetStore` 的 `serverForCompare`） | 连接框是不是「添加待升级/对比服务器」打开的 |
 | `peerCompare` | 388 | let | `{ base: null, host: '', role: '', loading: f…` | 6 | `upgradeStore.peerCompare` | 整体替换 |
 | `upgradeInventory` | 389 | let | `{}` | 6 | | |
 | `upgradeHistory` | 390 | let | `{}` | 3 | | |
@@ -219,7 +219,7 @@
 |---|---|---:|---|
 | `sitesSeq` | c0-servers.js | 1 | 模块私有的序号（`fleetStore`）：读站点清单只认最后发的那一次 |
 | `switchEpoch` | c0-servers.js | 54 | `fleetStore.epoch`：只由 `switchTarget()` 加一（S1），迟到的答复由 `apiClient` 统一丢弃（S2） |
-| `importProbeSeq` | c0-servers.js | 3 | |
+| `importProbeSeq` | c0-servers.js | 3 | 模块私有的序号（`fleetStore`）：导入预览的探测只采纳最后一次，重新解析或关框时加一。这些请求指定了服务器，不绑定 `fleetStore.epoch` |
 | `lastSeq` | c1-core.js | 3 | 是游标不是守卫：状态的序号，下一轮带着去问（`statusStore` 模块私有） |
 | `lastNoticeSeq` | c1-core.js | 6 | 是游标不是守卫：已经看过的通知序号（`statusStore` 模块私有） |
 | `statusEpoch` | c2-status.js | 2 | 模块私有的纪元（`statusStore`）：重起状态轮询时加一，旧的那一轮循环自己退出；换目标后迟到的答复另由 `fleetStore.epoch` 挡 |

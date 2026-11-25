@@ -44,9 +44,10 @@ function onServerChange(e: Event): void {
   const sel = e.target as HTMLSelectElement;
   const val = sel.value;
   if (val === '__add__' || val === '__import__') {
-    // 这两项是入口不是服务器：下拉框回到当前服务器，再打开对应的弹窗（弹窗在 M4 做）
+    // 这两项是入口不是服务器：下拉框回到当前服务器，再打开对应的弹窗
     sel.value = fleet.activeBase;
-    ui.notYet('M4', val === '__add__' ? '连到另一台服务器' : '粘贴分享链接导入');
+    if (val === '__add__') fleet.promptAddServer();
+    else fleet.openImportSitesModal();
     return;
   }
   fleet.switchTarget(val);

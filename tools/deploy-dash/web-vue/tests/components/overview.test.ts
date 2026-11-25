@@ -567,18 +567,18 @@ describe('服务卡片', () => {
     expect([opts(alone), sel(alone).value, sel(alone).hasAttribute('value'), opts(one), sel(one).value, one.find('.cmp-srv-wrap').attributes('data-tip'), sel(other).disabled, other.find('.cmp-srv-wrap').attributes('data-tip') === upgradeOffWhy('PLANT-B')].join(' | '))
       .toBe('__none__=对比服务器：未选;__add__=+ 添加待升级服务器… | __none__ | false | __none__=不对比其他服务器;http://10.0.0.12:8600=对比待升级服 10.0.0.12:8600;__add__=+ 添加待升级服务器… | http://10.0.0.12:8600 | 正在对比待升级服务器 10.0.0.12:8600 的四个服务版本 | true | true');
   });
-  it('换了对比对象：记进浏览器并去读对方的版本（不带站点）；选「添加…」不算换，下拉框回到原来那一项；点刷新两边都重读', async () => {
+  it('换了对比对象：记进浏览器并去读对方的版本（不带站点）；选「添加…」不算换，下拉框回到原来那一项、打开添加对比服务器的框；点刷新两边都重读', async () => {
     localStorage.setItem('aios_dash_servers', JSON.stringify([{ base: 'http://10.0.0.12:8600', token: '', name: '', note: '' }, { base: 'http://10.0.0.13:8600', token: '', name: '', note: '' }]));
-    const { w, ui } = show(ServicesCard);
+    const { w, ui, fleet } = show(ServicesCard);
     const sel = w.find('#cmp-server-select');
     await sel.setValue('http://10.0.0.13:8600');
     const picked = [localStorage.getItem('aios_dash_cmp_server'), sent.join(), w.find('#pkg-cmp-summary').text()].join(' # ');
     sent.length = 0;
     await sel.setValue('__add__');
-    const added = [(sel.element as HTMLSelectElement).value, ui.toasts.length, localStorage.getItem('aios_dash_cmp_server'), sent.length].join(':');
+    const added = [(sel.element as HTMLSelectElement).value, ui.isModalOpen('server-modal') && fleet.serverForm.heading, localStorage.getItem('aios_dash_cmp_server'), sent.length].join(':');
     await w.find('#btn-refresh-versions').trigger('click');
     expect([picked, added, sent.join()].join(' | '))
-      .toBe('http://10.0.0.13:8600 # GET http://10.0.0.13:8600/v1/services/versions,GET http://10.0.0.13:8600/v1/status?summary=1 # 正在读取对比服务器 10.0.0.13:8600 的版本号… | http://10.0.0.13:8600:1:http://10.0.0.13:8600:0 | GET /v1/services/versions,GET http://10.0.0.13:8600/v1/services/versions,GET http://10.0.0.13:8600/v1/status?summary=1');
+      .toBe('http://10.0.0.13:8600 # GET http://10.0.0.13:8600/v1/services/versions,GET http://10.0.0.13:8600/v1/status?summary=1 # 正在读取对比服务器 10.0.0.13:8600 的版本号… | http://10.0.0.13:8600:添加待升级/对比服务器:http://10.0.0.13:8600:0 | GET /v1/services/versions,GET http://10.0.0.13:8600/v1/services/versions,GET http://10.0.0.13:8600/v1/status?summary=1');
   });
 });
 

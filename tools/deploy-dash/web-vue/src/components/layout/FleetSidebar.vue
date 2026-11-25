@@ -72,7 +72,7 @@ function pickServer(base: string): void {
     <div class="sidebar-head">
       <span class="sidebar-title">站点</span>
       <div class="sidebar-head-acts">
-        <button id="btn-sidebar-share" class="icon-btn sm" aria-label="分享站点配置" data-tip="生成站点分享链接" @click="ui.notYet('M4', '分享站点配置')"><svg class="ico" aria-hidden="true"><use href="#i-share" /></svg></button>
+        <button id="btn-sidebar-share" class="icon-btn sm" aria-label="分享站点配置" data-tip="生成站点分享链接" @click="fleet.openShareSitesModal()"><svg class="ico" aria-hidden="true"><use href="#i-share" /></svg></button>
         <button id="btn-sidebar-toggle" class="icon-btn sm" aria-label="收起或展开站点列表" :aria-expanded="ui.sidebarCollapsed ? 'false' : 'true'" :data-tip="(ui.sidebarCollapsed ? '展开站点列表' : '收起站点列表') + '（Ctrl+B）'" @click="ui.toggleSidebar()"><svg class="ico" aria-hidden="true"><use href="#i-sidebar" /></svg></button>
       </div>
     </div>
@@ -83,10 +83,10 @@ function pickServer(base: string): void {
             <span class="site-mark" :class="item.tone"><SiteMark :health="item.health" /></span>
             <span class="site-text"><span class="site-line"><span class="site-name">{{ item.title }}</span><span class="site-word" :class="item.wordCls">{{ item.word }}</span></span><span class="site-sub">{{ item.addr }}</span></span>
           </button>
-          <button v-if="item.isCurrent" type="button" class="site-share only" data-share="" aria-label="分享当前站点" data-tip="分享此站点链接" @click="ui.notYet('M4', '分享站点配置')"><AppIcon name="share" cls="sm" /></button>
+          <button v-if="item.isCurrent" type="button" class="site-share only" data-share="" aria-label="分享当前站点" data-tip="分享此站点链接" @click="fleet.openShareSitesModal('')"><AppIcon name="share" cls="sm" /></button>
           <template v-else>
-            <button type="button" class="site-share" :data-share="item.base" :aria-label="'分享 ' + item.addr" data-tip="分享此站点链接" @click="ui.notYet('M4', '分享站点配置')"><AppIcon name="share" cls="sm" /></button>
-            <button type="button" class="site-edit" :data-edit="item.base" :aria-label="'编辑 ' + item.addr" data-tip="编辑服务器" @click="ui.notYet('M4', '编辑服务器')"><AppIcon name="edit" cls="sm" /></button>
+            <button type="button" class="site-share" :data-share="item.base" :aria-label="'分享 ' + item.addr" data-tip="分享此站点链接" @click="fleet.openShareSitesModal(item.base)"><AppIcon name="share" cls="sm" /></button>
+            <button type="button" class="site-edit" :data-edit="item.base" :aria-label="'编辑 ' + item.addr" data-tip="编辑服务器" @click="fleet.openEditServerModal(item.base)"><AppIcon name="edit" cls="sm" /></button>
             <button type="button" class="site-del" :data-del="item.base" :aria-label="'从列表移除 ' + item.addr" data-tip="从列表移除" @click="fleet.removeSavedServer(item.base)"><AppIcon name="x" cls="sm" /></button>
           </template>
         </div>
@@ -101,7 +101,7 @@ function pickServer(base: string): void {
       </template>
     </div>
     <div class="sidebar-foot">
-      <button class="sidebar-add-btn" aria-label="连接或导入站点" data-tip="粘贴分享链接快速导入站点，或手动填 IP 连接" @click="ui.notYet('M4', '连接或导入站点')"><svg class="ico" aria-hidden="true"><use href="#i-link" /></svg><span class="lbl">连接 / 导入站点…</span></button>
+      <button class="sidebar-add-btn" aria-label="连接或导入站点" data-tip="粘贴分享链接快速导入站点，或手动填 IP 连接" @click="fleet.openImportSitesModal()"><svg class="ico" aria-hidden="true"><use href="#i-link" /></svg><span class="lbl">连接 / 导入站点…</span></button>
     </div>
   </aside>
 </template>

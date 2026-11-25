@@ -186,8 +186,7 @@ export const useUpgradeStore = defineStore('upgrade', () => {
   /** 对比下拉框换了一项。返回 false：选的是「添加…」，不算换了对比对象，下拉框要回到原来那一项 */
   function onCompareServerChange(val: string): boolean {
     if (val === '__add__') {
-      // 添加待升级/对比服务器的弹窗在 M4 做
-      ui.notYet('M4', '添加待升级/对比服务器');
+      fleet.promptAddCompareServer();
       return false;
     }
     cmpServerPref.value = val || '__none__';
@@ -199,6 +198,13 @@ export const useUpgradeStore = defineStore('upgrade', () => {
   /** 「服务」卡片上的刷新按钮：两边的版本都重读，读不到要说 */
   function refreshVersionsAndPeer(): void {
     void loadServiceVersions(false);
+    void loadPeerServerVersions(false);
+  }
+
+  /** 「添加待升级/对比服务器」存好了一台：对比就选它，马上读它的版本（读不到要说） */
+  function pickCompareServer(base: string): void {
+    cmpServerPref.value = base;
+    localStorage.setItem(CMP_SERVER_KEY, base);
     void loadPeerServerVersions(false);
   }
 
@@ -225,6 +231,6 @@ export const useUpgradeStore = defineStore('upgrade', () => {
   return {
     svcVersions, svcCompareMap, localComparisons, pkgCmpArts, cmpServerPref, peerCompare, cmpSummary, cmpSelect,
     loadServiceVersions, loadPeerServerVersions, onCompareServerChange, refreshVersionsAndPeer, updatePeerCompareSummary,
-    forgetServer, resetForTarget, afterSwitch
+    pickCompareServer, forgetServer, resetForTarget, afterSwitch
   };
 });
