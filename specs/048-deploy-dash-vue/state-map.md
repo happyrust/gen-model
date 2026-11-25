@@ -51,19 +51,19 @@
 | `logPaused` | 378 | let | `false` | 3 | `logStore.logPaused` |  |
 | `dbnumsList` | 379 | let | `[]` | 8 | `dbnumsStore.list` | 整体替换（shallowRef），切换目标时清空 |
 | `selectedDbnums` | 380 | let | `new Set()` | 7 | `dbnumsStore.selected` | 次序是勾的先后，生成时请求里的库号照这个次序；切换目标时清空 |
-| `svcVersions` | 381 | let | `{}` | 16 | `upgradeStore.svcVersions` | M2 只有读（`loadServiceVersions`）；升级弹窗里的写入在 M4 |
-| `svcCompareMap` | 382 | let | `{}` | 12 | `upgradeStore.svcCompareMap` | 按路径对比的结果；M2 只有版本格读它，写入在 M4 |
-| `localComparisons` | 383 | let | `{}` | 14 | `upgradeStore.localComparisons` | 对比本地包的结果；M2 只有版本格读它，写入在 M4 |
-| `pkgCmpArts` | 384 | let | `null` | 4 | `upgradeStore.pkgCmpArts` | 写入在 M4 |
+| `svcVersions` | 381 | let | `{}` | 16 | `upgradeStore.svcVersions` | 整体替换；弹窗里的写入（上传、升级、回滚、从路径暂存返回的 entry）也是换一份新对象 |
+| `svcCompareMap` | 382 | let | `{}` | 12 | `upgradeStore.svcCompareMap` | 按路径对比的结果；整体替换 |
+| `localComparisons` | 383 | let | `{}` | 14 | `upgradeStore.localComparisons` | 对比本地包、选本地文件的结果；整体替换 |
+| `pkgCmpArts` | 384 | let | `null` | 4 | `upgradeStore.pkgCmpArts` | 「对比本地包」认出的候选 |
 | `cmpServerPref` | 386 | let | `localStorage.getItem(CMP_SERVER_KEY) \|\| ''` | 6 | `upgradeStore.cmpServerPref` |  |
 | `addingForCompare` | 387 | let | `false` | 5 | 模块私有（`fleetStore` 的 `serverForCompare`） | 连接框是不是「添加待升级/对比服务器」打开的 |
 | `peerCompare` | 388 | let | `{ base: null, host: '', role: '', loading: f…` | 6 | `upgradeStore.peerCompare` | 整体替换 |
-| `upgradeInventory` | 389 | let | `{}` | 6 | | |
-| `upgradeHistory` | 390 | let | `{}` | 3 | | |
-| `releaseSelection` | 391 | let | `null` | 4 | | |
-| `upgradeKeys` | 392 | let | `{}` | 7 | | |
-| `upgradeModalSvc` | 393 | let | `'backend'` | 16 | | |
-| `upgradeBusy` | 394 | let | `false` | 11 | | |
+| `upgradeInventory` | 389 | let | `{}` | 6 | 模块私有（`upgradeStore`） | 按服务器记；移除服务器时丢掉；用例经 `probe` 看 |
+| `upgradeHistory` | 390 | let | `{}` | 3 | 模块私有（`upgradeStore`） | 按服务器记；移除服务器时丢掉 |
+| `releaseSelection` | 391 | let | `null` | 4 | 模块私有（`upgradeStore`） | 切换服务器时丢掉（`resetForTarget`） |
+| `upgradeKeys` | 392 | let | `{}` | 7 | 模块私有（`upgradeStore`） | 只在内存里，不进 store 的状态、不写浏览器存储；移除服务器时丢掉，编辑时改了地址跟着挪（`fleetStore.onServerEdit` 的 `moved`）；用例经 `probe.hasKey` 只看有没有 |
+| `upgradeModalSvc` | 393 | let | `'backend'` | 16 | `upgradeStore.upgradeModalSvc` |  |
+| `upgradeBusy` | 394 | let | `false` | 11 | `upgradeStore.upgradeBusy` |  |
 | `fleetCache` | 395 | let | `{}` | 6 | `fleetStore.fleetCache` |  |
 | `curView` | 396 | let | `'overview'` | 16 | `uiStore.curView` |  |
 | `needsToken` | 397 | let | `false` | 10 | `statusStore.needsToken` |  |
@@ -158,7 +158,7 @@
 
 | 名字 | 行 | 声明 | 初值 | 引用 | 去向 | 说明 |
 |---|---:|---|---|---:|---|---|
-| `upgradeRunSig` | 39 | let | `''` | 2 | | |
+| `upgradeRunSig` | 39 | let | `''` | 2 | 模块私有（`upgradeStore`） | 上次画弹窗时这个服务的运行状态，`syncUpgradeModalRunState` 拿它比 |
 
 ## j-collab.js（28 个）
 

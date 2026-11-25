@@ -250,8 +250,8 @@
 | 154 | isLocalServiceRunning 本机后端 state=ok 算运行 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 155 | consumeUrlHashToken 解码并保存令牌 | 改写 | `consumeUrlHashToken` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
 | 156 | consumeUrlHashToken 擦除地址栏 token 并保留其他 hash 参数 | 改写* | `consumeUrlHashToken` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
-| 157 | buildSvcPushHeaders 无 release.json 且免密钥时直接放行不索要密钥 | 改写 | `buildSvcPushHeaders` `buildUpgradeUseHeaders` | M4：版本推送的请求头，随升级弹窗一起处置 | 未处置 |
-| 158 | buildSvcPushHeaders managed=true 且缺 upgrade.key 时明确提示原因 | 改写 | `buildSvcPushHeaders` `buildUpgradeUseHeaders` | M4：版本推送的请求头，随升级弹窗一起处置 | 未处置 |
+| 157 | buildSvcPushHeaders 无 release.json 且免密钥时直接放行不索要密钥 | 改写 | `buildSvcPushHeaders` `buildUpgradeUseHeaders` | `web-vue/tests/stores/upgradeStore.test.ts`（同名用例；升级状态由用例直接给，重画次数从 upgradeStore 的 probe 读） | 已移植 |
+| 158 | buildSvcPushHeaders managed=true 且缺 upgrade.key 时明确提示原因 | 改写 | `buildSvcPushHeaders` `buildUpgradeUseHeaders` | `web-vue/tests/stores/upgradeStore.test.ts`（同名用例；升级状态由用例直接给，重画次数从 upgradeStore 的 probe 读） | 已移植 |
 | 159 | validateProjectAndPorts 允许含反斜杠与双引号的数据库口令 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 160 | validateProjectAndPorts 拒绝含控制字符的数据库口令 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 161 | validateProjectAndPorts 端口不在 1 到 65535：rs-server 后面空一格 | 照搬 |  | 留在 `web-unit.js` | 不动 |
@@ -279,7 +279,7 @@
 | 183 | roomsConfigNote 关着 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 184 | roomsConfigNote 开着、后端报了现行规则 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 185 | roomsConfigNote 开着、后端没报 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 186 | renderReleaseHistoryHtml 展示版本变迁与结果 | 改写 | `renderReleaseHistoryHtml` | M4：版本变迁记录在升级弹窗里，随升级弹窗一起处置 | 未处置 |
+| 186 | renderReleaseHistoryHtml 展示版本变迁与结果 | 改写 | `renderReleaseHistoryHtml` | `web-vue/tests/stores/upgradeStore.test.ts`（同名用例；升级状态由用例直接给，重画次数从 upgradeStore 的 probe 读） | 已移植 |
 | 187 | b-body.html 提供 #i-upgrade 升级图标符号 | 文本 |  | 留在 `web-unit.js`：查的是旧 b-body.html 里有没有这个图标符号；新页面的样式和图标由 sync-styles.mjs 保证和旧文件逐字节相同（npm run styles:check），不另写用例 | 不动 |
 | 188 | a-head.html 定义 .ver-up-btn 与单行省略 .ver-sub | 文本 |  | 留在 `web-unit.js`：查的是旧 a-head.html 里的样式文本；新页面的样式和图标由 sync-styles.mjs 保证和旧文件逐字节相同（npm run styles:check），不另写用例 | 不动 |
 | 189 | database 版本提纯：主版本 2.1.4 + 构建号归副行 | 照搬 |  | 留在 `web-unit.js` | 不动 |
@@ -298,7 +298,7 @@
 | 202 | compactServiceBuildTag 旧发版脚本的 +release. 也收成提交号，+patch. 没有提交号照原样 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 203 | artifactBuildText 构建号优先，没有给提交号，都没有给 -- | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 204 | artifactTimeText 编译时间优先，都过 fmtDateTime | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 205 | syncUpgradeModalRunState 服务起来了重画一次；状态没变、弹窗关着、整包页签都不重画 | 改写 | `renderUpgradeModal` `syncUpgradeModalRunState` | M4：升级弹窗的运行状态同步，随升级弹窗一起处置 | 未处置 |
+| 205 | syncUpgradeModalRunState 服务起来了重画一次；状态没变、弹窗关着、整包页签都不重画 | 改写 | `renderUpgradeModal` `syncUpgradeModalRunState` | `web-vue/tests/stores/upgradeStore.test.ts`（同名用例；升级状态由用例直接给，重画次数从 upgradeStore 的 probe 读） | 已移植 |
 | 206 | frontend 版本提纯：剥离中文/英文括号（nginx）且不重复 0.2.11 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 207 | 常态（已安装且无差异）不展示升级图标，保持干净版本号 | 改写 | `renderServiceVersionCell` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
 | 208 | 可升级差异态渲染带升级图标的胶囊且不重复并排两个升级按钮 | 改写 | `renderServiceVersionCell` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
@@ -309,7 +309,7 @@
 | 213 | 远程数据库 pid=0 时不误报本机「待重启」 | 改写 | `renderServiceVersionCell` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
 | 214 | 未安装需要首次部署时显示 —、未安装及带 #i-upgrade 的首次部署按钮 | 改写 | `renderServiceVersionCell` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
 | 215 | 缺令牌/离线态时未安装行的升级图标置 aria-disabled 且提示需要访问令牌 | 改写 | `renderServiceVersionCell` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
-| 216 | i-init.js 对 aria-disabled="true" 的 [data-up] 点击做拦截 | 文本 |  | `web-vue/tests/components/overview.test.ts`（用例「置灰的版本标签（aria-disabled）点了不动；没置灰的点了有交代（弹窗在 M4 做）」。旧断言查 i-init.js 源码里有没有拦截那一行，这里查点了以后的行为） | 已移植 |
+| 216 | i-init.js 对 aria-disabled="true" 的 [data-up] 点击做拦截 | 文本 |  | `web-vue/tests/components/overview.test.ts`（用例「置灰的版本标签（aria-disabled）点了不动；没置灰的点了打开「版本与升级」弹窗，停在这个服务」。旧断言查 i-init.js 源码里有没有拦截那一行，这里查点了以后的行为） | 已移植 |
 | 217 | 不给版本信息和对比（看着别的站点）：只写运行版本，没有升级、回滚、对比的标签 | 改写 | `renderServiceVersionCell` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
 | 218 | c2-status.js 的服务行在别的站点上这样画版本格 | 文本 |  | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
 | 219 | 本机视角仅有 1 台远端服务器时自动配对为待升级服 | 改签名 | `resolveEffectivePeerServer` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
@@ -321,7 +321,7 @@
 | 225 | 远端服对比本机：第二行内嵌本机版本号与构建摘要 | 改写* | `renderServiceVersionCell` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
 | 226 | 同版本号不同哈希时胶囊显式列出目标服短哈希 | 改写 | `renderServiceVersionCell` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
 | 227 | 服务端暂存包无 label 时胶囊显示「待推 → 0.2.12」且单行合并详情 | 改写 | `renderServiceVersionCell` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
-| 228 | 升级弹窗顶部包含目标服务器与对比参考对称确认栏 | 文本 |  | M4：升级弹窗顶部的确认栏，随升级弹窗一起处置 | 未处置 |
+| 228 | 升级弹窗顶部包含目标服务器与对比参考对称确认栏 | 文本 |  | `web-vue/tests/components/upgrade.test.ts`（同名用例；旧断言查页面骨架的源码，这里挂真的 `UpgradeModal` 查画出来的标记） | 已移植 |
 | 229 | fmtBytesWithDelta 显式标注正负体积差值 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 230 | encodeSiteSharePayload 生成客户机 #import= 链接与 aios-site:// 口令 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 231 | parseSiteShareInput 往返无损还原多站点中文名称、备注与特殊字符令牌 | 照搬 |  | 留在 `web-unit.js` | 不动 |
@@ -978,7 +978,7 @@
 | 819 | 读站点清单 这个地址上换成了老代理：清单收掉，站点这一层不再显示 | 改写 | `loadSites` `hasSitesCap` `renderSiteLevel` 等 6 个 | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
 | 820 | 读站点清单 有 sites.v1：问 /v1/sites，不弹令牌框 | 改写 | `loadSites` `hasSitesCap` `settleCurSite` 等 8 个 | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
 | 821 | 读站点清单 读到了：记下来并重画 | 改写* | `loadSites` `hasSitesCap` `settleCurSite` 等 8 个 | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
-| 822 | 读站点清单 读到了：版本、升级那几个入口也跟着重画 | 改写* | `loadSites` `hasSitesCap` `settleCurSite` 等 8 个 | M4：版本、升级入口的置灰由升级那一组组件负责，届时写组件测试 | 未处置 |
+| 822 | 读站点清单 读到了：版本、升级那几个入口也跟着重画 | 改写* | `loadSites` `hasSitesCap` `settleCurSite` 等 8 个 | `web-vue/tests/components/upgrade.test.ts`（同名用例；旧断言数重画次数，这里查读到清单以后入口和弹窗里那行说明跟着变） | 已移植 |
 | 823 | 读站点清单 等的时候换了服务器或站点：这份答复不要 | 改写 | `loadSites` `hasSitesCap` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
 | 824 | 读站点清单 先发的后到：以后发的那次为准 | 改写 | `loadSites` `hasSitesCap` `settleCurSite` 等 8 个 | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
 | 825 | 读站点清单 答复不认识或者没读到：清单保持原样 | 改写 | `loadSites` `hasSitesCap` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
@@ -1041,35 +1041,35 @@
 
 | # | 断言 | 类别 | 涉及的非照搬函数 | 去向 | 状态 |
 |---:|---|---|---|---|---|
-| 871 | 过期判断 比服务器的地方都同时比切换序号（换站点也要作废） | 文本 |  |  | 未处置 |
-| 872 | 升级这一组 写着路径的请求一共 7 处，都指明默认站点 | 文本 |  |  | 未处置 |
-| 873 | 升级这一组 提交和跟踪升级任务的请求一共 6 处，都指明默认站点 | 文本 |  |  | 未处置 |
-| 874 | 升级这一组 带签名的请求（postSvcSigned）指明默认站点 | 文本 |  |  | 未处置 |
-| 875 | 升级这一组 不经过 api() 的两个上传函数不改写路径 | 文本 |  |  | 未处置 |
-| 876 | 升级只对默认站点 看着默认站点（只有一个站点、老代理也是）：没有原因，什么都不拦 | 改签名 | `upgradeOffWhy` |  | 未处置 |
-| 877 | 升级只对默认站点 看着别的站点：给一句原因 | 改签名 | `upgradeOffWhy` |  | 未处置 |
-| 878 | 升级入口 看着别的站点：三个按钮都置灰，提示换成原因 | 改写 | `renderUpgradeEntries` `upgradeOffWhy` `setOff` 等 8 个 |  | 未处置 |
-| 879 | 升级入口 回到默认站点：都能点，提示换回原来的（「版本推送」本来就没有提示） | 改写 | `renderUpgradeEntries` `upgradeOffWhy` `setOff` 等 8 个 |  | 未处置 |
-| 880 | 升级入口 换回去的提示和页面骨架里写的是同一句 | 改写* | `renderUpgradeEntries` `upgradeOffWhy` `setOff` 等 8 个 |  | 未处置 |
-| 881 | 对比服务器下拉框 看着别的站点：卡片上那个停用并说明原因，弹窗里那个不动 | 改写 | `renderCompareServerSelects` `resolveEffectivePeerServer` `upgradeOffWhy` |  | 未处置 |
-| 882 | 对比服务器下拉框 回到默认站点：能选，提示换回来 | 改写 | `renderCompareServerSelects` `resolveEffectivePeerServer` `upgradeOffWhy` |  | 未处置 |
-| 883 | 对比服务器下拉框 停用时鼠标停在外面那层上能看到原因 | 文本 |  |  | 未处置 |
-| 884 | 升级弹窗的说明 没有站点清单（老代理）、只有一个站点：不写，不占位置 | 改写 | `renderUpgradeSiteNote` `upgradeSiteNoteText` `shownSites` 等 5 个 |  | 未处置 |
-| 885 | 升级弹窗的说明 两个以上站点：写明换的是默认站点的程序，别的站点不跟着变 | 改写 | `renderUpgradeSiteNote` `upgradeSiteNoteText` `shownSites` 等 5 个 |  | 未处置 |
-| 886 | 升级弹窗的说明 默认站点还没配置（没有名字）：不写名字 | 改写 | `renderUpgradeSiteNote` `upgradeSiteNoteText` `shownSites` 等 5 个 |  | 未处置 |
-| 887 | 升级弹窗的说明 又只剩一个站点：收掉 | 改写 | `renderUpgradeSiteNote` `upgradeSiteNoteText` `shownSites` 等 5 个 |  | 未处置 |
-| 888 | 升级弹窗的说明 画弹窗时重写这一行 | 文本 |  |  | 未处置 |
-| 889 | 升级弹窗的说明 页面骨架里有这一行：在目标服务器那一栏后面、对比结论前面，起初不显示 | 文本 |  |  | 未处置 |
+| 871 | 过期判断 比服务器的地方都同时比切换序号（换站点也要作废） | 文本 |  | `web-vue/tests/stores/upgradeStore.test.ts`（同名用例；查的是新页面 `src/` 下的源码，升级这一组都在 `stores/upgradeStore.ts`） | 已移植 |
+| 872 | 升级这一组 写着路径的请求一共 7 处，都指明默认站点 | 文本 |  | `web-vue/tests/stores/upgradeStore.test.ts`（同名用例；查的是新页面 `src/` 下的源码，升级这一组都在 `stores/upgradeStore.ts`） | 已移植 |
+| 873 | 升级这一组 提交和跟踪升级任务的请求一共 6 处，都指明默认站点 | 文本 |  | `web-vue/tests/stores/upgradeStore.test.ts`（同名用例；查的是新页面 `src/` 下的源码，升级这一组都在 `stores/upgradeStore.ts`） | 已移植 |
+| 874 | 升级这一组 带签名的请求（postSvcSigned）指明默认站点 | 文本 |  | `web-vue/tests/stores/upgradeStore.test.ts`（同名用例；查的是新页面 `src/` 下的源码，升级这一组都在 `stores/upgradeStore.ts`） | 已移植 |
+| 875 | 升级这一组 不经过 api() 的两个上传函数不改写路径 | 文本 |  | `web-vue/tests/stores/upgradeStore.test.ts`（同名用例；查的是新页面 `src/` 下的源码，升级这一组都在 `stores/upgradeStore.ts`） | 已移植 |
+| 876 | 升级只对默认站点 看着默认站点（只有一个站点、老代理也是）：没有原因，什么都不拦 | 改签名 | `upgradeOffWhy` | `web-vue/tests/stores/upgradeStore.test.ts`（同名用例，假的是 fetch；升级状态和历史不再是桩，打开弹窗那条数到 5 个请求） | 已移植 |
+| 877 | 升级只对默认站点 看着别的站点：给一句原因 | 改签名 | `upgradeOffWhy` | `web-vue/tests/stores/upgradeStore.test.ts`（同名用例，假的是 fetch；升级状态和历史不再是桩，打开弹窗那条数到 5 个请求） | 已移植 |
+| 878 | 升级入口 看着别的站点：三个按钮都置灰，提示换成原因 | 改写 | `renderUpgradeEntries` `upgradeOffWhy` `setOff` 等 8 个 | `web-vue/tests/components/upgrade.test.ts`（同名用例，挂真的 `ServicesCard` 和 `UpgradeModal` 查画出来的标记；样式那条查 `src/styles/base.css`） | 已移植 |
+| 879 | 升级入口 回到默认站点：都能点，提示换回原来的（「版本推送」本来就没有提示） | 改写 | `renderUpgradeEntries` `upgradeOffWhy` `setOff` 等 8 个 | `web-vue/tests/components/upgrade.test.ts`（同名用例，挂真的 `ServicesCard` 和 `UpgradeModal` 查画出来的标记；样式那条查 `src/styles/base.css`） | 已移植 |
+| 880 | 升级入口 换回去的提示和页面骨架里写的是同一句 | 改写* | `renderUpgradeEntries` `upgradeOffWhy` `setOff` 等 8 个 | `web-vue/tests/components/upgrade.test.ts`（同名用例，挂真的 `ServicesCard` 和 `UpgradeModal` 查画出来的标记；样式那条查 `src/styles/base.css`） | 已移植 |
+| 881 | 对比服务器下拉框 看着别的站点：卡片上那个停用并说明原因，弹窗里那个不动 | 改写 | `renderCompareServerSelects` `resolveEffectivePeerServer` `upgradeOffWhy` | `web-vue/tests/components/upgrade.test.ts`（同名用例，挂真的 `ServicesCard` 和 `UpgradeModal` 查画出来的标记；样式那条查 `src/styles/base.css`） | 已移植 |
+| 882 | 对比服务器下拉框 回到默认站点：能选，提示换回来 | 改写 | `renderCompareServerSelects` `resolveEffectivePeerServer` `upgradeOffWhy` | `web-vue/tests/components/upgrade.test.ts`（同名用例，挂真的 `ServicesCard` 和 `UpgradeModal` 查画出来的标记；样式那条查 `src/styles/base.css`） | 已移植 |
+| 883 | 对比服务器下拉框 停用时鼠标停在外面那层上能看到原因 | 文本 |  | `web-vue/tests/components/upgrade.test.ts`（同名用例，挂真的 `ServicesCard` 和 `UpgradeModal` 查画出来的标记；样式那条查 `src/styles/base.css`） | 已移植 |
+| 884 | 升级弹窗的说明 没有站点清单（老代理）、只有一个站点：不写，不占位置 | 改写 | `renderUpgradeSiteNote` `upgradeSiteNoteText` `shownSites` 等 5 个 | `web-vue/tests/stores/upgradeStore.test.ts`（同名用例，假的是 fetch；升级状态和历史不再是桩，打开弹窗那条数到 5 个请求） | 已移植 |
+| 885 | 升级弹窗的说明 两个以上站点：写明换的是默认站点的程序，别的站点不跟着变 | 改写 | `renderUpgradeSiteNote` `upgradeSiteNoteText` `shownSites` 等 5 个 | `web-vue/tests/stores/upgradeStore.test.ts`（同名用例，假的是 fetch；升级状态和历史不再是桩，打开弹窗那条数到 5 个请求） | 已移植 |
+| 886 | 升级弹窗的说明 默认站点还没配置（没有名字）：不写名字 | 改写 | `renderUpgradeSiteNote` `upgradeSiteNoteText` `shownSites` 等 5 个 | `web-vue/tests/stores/upgradeStore.test.ts`（同名用例，假的是 fetch；升级状态和历史不再是桩，打开弹窗那条数到 5 个请求） | 已移植 |
+| 887 | 升级弹窗的说明 又只剩一个站点：收掉 | 改写 | `renderUpgradeSiteNote` `upgradeSiteNoteText` `shownSites` 等 5 个 | `web-vue/tests/stores/upgradeStore.test.ts`（同名用例，假的是 fetch；升级状态和历史不再是桩，打开弹窗那条数到 5 个请求） | 已移植 |
+| 888 | 升级弹窗的说明 画弹窗时重写这一行 | 文本 |  | `web-vue/tests/components/upgrade.test.ts`（同名用例，挂真的 `ServicesCard` 和 `UpgradeModal` 查画出来的标记；样式那条查 `src/styles/base.css`） | 已移植 |
+| 889 | 升级弹窗的说明 页面骨架里有这一行：在目标服务器那一栏后面、对比结论前面，起初不显示 | 文本 |  | `web-vue/tests/components/upgrade.test.ts`（同名用例，挂真的 `ServicesCard` 和 `UpgradeModal` 查画出来的标记；样式那条查 `src/styles/base.css`） | 已移植 |
 | 890 | 日志 别的站点上选「面板」：说明这份日志记在默认站点上 | 改写 | `renderLogs` |  | 未处置 |
 | 891 | 日志 别的站点上选「面板」刚清空过：还是这句（不会有新日志接着出现） | 改写 | `renderLogs` |  | 未处置 |
 | 892 | 日志 默认站点上选「面板」、别的站点上选别的来源：和以前一样 | 改写 | `renderLogs` |  | 未处置 |
 | 893 | 日志 别的站点上选「面板」还在读、读不到：照实说 | 改写 | `renderLogs` |  | 未处置 |
-| 894 | 读版本信息 看着别的站点：不发请求，也不报错 | 改写 | `loadServiceVersions` `upgradeOffWhy` |  | 未处置 |
-| 895 | 读版本信息 看着默认站点：照常读，请求指明默认站点 | 改写 | `loadServiceVersions` `upgradeOffWhy` |  | 未处置 |
-| 896 | 读对比服务器的版本 看着别的站点：不发请求，原来的对比结果收掉 | 改写 | `loadPeerServerVersions` `renderCompareServerSelects` `resolveEffectivePeerServer` 等 4 个 |  | 未处置 |
-| 897 | 读对比服务器的版本 看着默认站点：问的是对方的默认站点 | 改写 | `loadPeerServerVersions` `renderCompareServerSelects` `resolveEffectivePeerServer` 等 4 个 |  | 未处置 |
-| 898 | 打开升级弹窗 看着别的站点：只说原因，不开窗，什么都不读 | 改写 | `openUpgradeModal` `upgradeOffWhy` `upgradeModalOpen` |  | 未处置 |
-| 899 | 打开升级弹窗 看着默认站点：照常打开，读的都是默认站点 | 改写 | `openUpgradeModal` `upgradeOffWhy` `renderCompareServerSelects` 等 7 个 |  | 未处置 |
+| 894 | 读版本信息 看着别的站点：不发请求，也不报错 | 改写 | `loadServiceVersions` `upgradeOffWhy` | `web-vue/tests/stores/upgradeStore.test.ts`（同名用例，假的是 fetch；升级状态和历史不再是桩，打开弹窗那条数到 5 个请求） | 已移植 |
+| 895 | 读版本信息 看着默认站点：照常读，请求指明默认站点 | 改写 | `loadServiceVersions` `upgradeOffWhy` | `web-vue/tests/stores/upgradeStore.test.ts`（同名用例，假的是 fetch；升级状态和历史不再是桩，打开弹窗那条数到 5 个请求） | 已移植 |
+| 896 | 读对比服务器的版本 看着别的站点：不发请求，原来的对比结果收掉 | 改写 | `loadPeerServerVersions` `renderCompareServerSelects` `resolveEffectivePeerServer` 等 4 个 | `web-vue/tests/stores/upgradeStore.test.ts`（同名用例，假的是 fetch；升级状态和历史不再是桩，打开弹窗那条数到 5 个请求） | 已移植 |
+| 897 | 读对比服务器的版本 看着默认站点：问的是对方的默认站点 | 改写 | `loadPeerServerVersions` `renderCompareServerSelects` `resolveEffectivePeerServer` 等 4 个 | `web-vue/tests/stores/upgradeStore.test.ts`（同名用例，假的是 fetch；升级状态和历史不再是桩，打开弹窗那条数到 5 个请求） | 已移植 |
+| 898 | 打开升级弹窗 看着别的站点：只说原因，不开窗，什么都不读 | 改写 | `openUpgradeModal` `upgradeOffWhy` `upgradeModalOpen` | `web-vue/tests/stores/upgradeStore.test.ts`（同名用例，假的是 fetch；升级状态和历史不再是桩，打开弹窗那条数到 5 个请求） | 已移植 |
+| 899 | 打开升级弹窗 看着默认站点：照常打开，读的都是默认站点 | 改写 | `openUpgradeModal` `upgradeOffWhy` `renderCompareServerSelects` 等 7 个 | `web-vue/tests/stores/upgradeStore.test.ts`（同名用例，假的是 fetch；升级状态和历史不再是桩，打开弹窗那条数到 5 个请求） | 已移植 |
 
 ## 段 20（M2）增量任务页（Spec 041）：样例就是 deploy-dash-proto 的 jobs-summary-progress.json，代理发什么网页就读什么
 

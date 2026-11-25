@@ -1,8 +1,8 @@
 <script setup lang="ts">
 // 「服务」卡片：标题旁的「自动重启」开关（服务守护，规范 045）和版本对比的摘要，右边的对比下拉框和几个版本按钮，下面是服务表。
 // 接替旧的 renderServices、renderWatchdogToggle，以及 renderEmpty 里服务表的那一段。
-// 「对比本地包」「版本推送」和添加对比服务器在 M4 做。
-import { computed } from 'vue';
+// 和版本、升级有关的几个按钮看着默认站点以外的站点时置灰（旧的 renderUpgradeEntries），点了只亮出原因。
+import { computed, ref } from 'vue';
 import { SVC_ORDER, watchdogToggleView } from '../../domain/status.js';
 import { vSelectValue } from '../../components/common/selectValue';
 import AppIcon from '../../components/icons/AppIcon.vue';
@@ -28,6 +28,16 @@ const wd = computed(() => {
 });
 
 const cmp = computed(() => upgrade.cmpSelect);
+const entry = computed(() => upgrade.entries);
+const pkgDirEl = ref<HTMLInputElement | null>(null);
+async function onPkgDir(e: Event): Promise<void> {
+  const inp = e.target as HTMLInputElement;
+  try {
+    await upgrade.handleComparePackageDir(inp.files);
+  } finally {
+    inp.value = '';
+  }
+}
 function onCmpChange(e: Event): void {
   const sel = e.target as HTMLSelectElement;
   // 选的是「添加…」：不算换了对比对象，下拉框回到原来那一项
@@ -57,10 +67,10 @@ const rows = computed<Data[]>(() => {
       </div>
       <div class="card-tools">
         <div class="select-wrap cmp-srv-wrap" :data-tip="cmp.tip"><select id="cmp-server-select" v-select-value="cmp.value" aria-label="对比其他服务器版本" :disabled="cmp.off" @change="onCmpChange"><option v-for="o in cmp.options" :key="o.value" :value="o.value">{{ o.label }}</option></select></div>
-        <input id="pkg-compare-dir" type="file" class="hidden" webkitdirectory multiple>
-        <button id="btn-pkg-compare" class="btn-sm ghost" data-tip="选一个本地发布包目录，和服务器上装的版本逐个对比" @click="ui.notYet('M4', '对比本地包')"><AppIcon name="folder" cls="sm" />对比本地包…</button>
-        <button id="btn-open-upgrade" class="btn-sm ghost" @click="ui.notYet('M4', '版本推送')"><AppIcon name="upload" cls="sm" />版本推送…</button>
-        <button id="btn-refresh-versions" class="btn-sm ghost icon-only" aria-label="刷新版本信息" data-tip="刷新当前与对比服务器的版本信息" @click="upgrade.refreshVersionsAndPeer()"><AppIcon name="restart" cls="sm" /></button>
+        <input id="pkg-compare-dir" ref="pkgDirEl" type="file" class="hidden" webkitdirectory multiple @change="onPkgDir">
+        <button id="btn-pkg-compare" class="btn-sm ghost" :aria-disabled="entry['btn-pkg-compare'].off ? 'true' : undefined" :data-tip="entry['btn-pkg-compare'].tip" @click="pkgDirEl && pkgDirEl.click()"><AppIcon name="folder" cls="sm" />对比本地包…</button>
+        <button id="btn-open-upgrade" class="btn-sm ghost" :aria-disabled="entry['btn-open-upgrade'].off ? 'true' : undefined" :data-tip="entry['btn-open-upgrade'].tip || undefined" @click="upgrade.openUpgradeModal('backend')"><AppIcon name="upload" cls="sm" />版本推送…</button>
+        <button id="btn-refresh-versions" class="btn-sm ghost icon-only" aria-label="刷新版本信息" :aria-disabled="entry['btn-refresh-versions'].off ? 'true' : undefined" :data-tip="entry['btn-refresh-versions'].tip" @click="upgrade.refreshVersionsAndPeer()"><AppIcon name="restart" cls="sm" /></button>
       </div>
     </div>
     <div class="table-scroll">

@@ -34,8 +34,8 @@
 | `saveServerEntry` | 390 | 24 | 重写 | 读环境值、读写顶层状态、碰 DOM、存储或网络 | `domain/servers.js` `upsertServerEntry(list, b, tok, meta)`；`fleetStore.saveServerEntry` |
 | `getTokenForBase` | 415 | 5 | 重写 | 读环境值、读写顶层状态；经由调用：碰 DOM、存储或网络 | `fleetStore.getTokenForBase` |
 | `getActiveToken` | 421 | 3 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络 | `fleetStore.getActiveToken` |
-| `renderServerSelect` | 425 | 27 | 重写 | 拼 HTML、读环境值、读写顶层状态；经由调用：碰 DOM、存储或网络 | `TopHeader.vue` 的服务器下拉框（`fleetStore.serverChoices`）；升级弹窗里的那一个在 M4 |
-| `onModalTargetServerChange` | 453 | 27 | 重写 | 读写顶层状态；经由调用：拼 HTML、读环境值、碰 DOM、存储或网络 |  |
+| `renderServerSelect` | 425 | 27 | 重写 | 拼 HTML、读环境值、读写顶层状态；经由调用：碰 DOM、存储或网络 | `TopHeader.vue` 和 `UpgradeModal.vue` 的服务器下拉框（`fleetStore.serverChoices`） |
+| `onModalTargetServerChange` | 453 | 27 | 重写 | 读写顶层状态；经由调用：拼 HTML、读环境值、碰 DOM、存储或网络 | `upgradeStore.onModalTargetServerChange(val)`（返回 false 时 `UpgradeModal.vue` 把下拉框放回当前服务器） |
 | `applySidebarState` | 481 | 8 | 重写 | 经由调用：碰 DOM、存储或网络 | `uiStore.sidebarCollapsed`，`FleetSidebar.vue` |
 | `toggleSidebar` | 490 | 7 | 重写 | 碰 DOM、存储或网络 | `uiStore.toggleSidebar` |
 | `summarizeSiteHealth` | 506 | 3 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络、拼 HTML、读环境值 | `domain/status.js` `summarizeSiteHealth(st, agentInfo)` |
@@ -52,9 +52,9 @@
 | `renderSiteSelect` | 633 | 15 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 | `TopHeader.vue` 的站点下拉框 |
 | `onSiteSelectChange` | 649 | 3 | 重写 | 经由调用：读写顶层状态、读环境值、碰 DOM、存储或网络、拼 HTML | `TopHeader.vue` |
 | `cfgTargetText` | 654 | 4 | 改签名 | 读写顶层状态、读环境值 | `domain/servers.js` `cfgTargetText(ctx)`（设置页在 M3 用上） |
-| `upgradeOffWhy` | 662 | 3 | 改签名 | 读写顶层状态 | `domain/servers.js` `upgradeOffWhy(curSite)`（升级入口在 M2、M4 用上） |
-| `upgradeModalOpen` | 665 | 4 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
-| `renderUpgradeEntries` | 677 | 5 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络 |  |
+| `upgradeOffWhy` | 662 | 3 | 改签名 | 读写顶层状态 | `domain/servers.js` `upgradeOffWhy(curSite)`（服务行的版本格、行菜单、`upgradeStore.entries` / `cmpSelect` 用） |
+| `upgradeModalOpen` | 665 | 4 | 重写 | 经由调用：碰 DOM、存储或网络 | `uiStore.isModalOpen('svc-upgrade-modal')` |
+| `renderUpgradeEntries` | 677 | 5 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络 | `upgradeStore.entries`（computed），按钮由 `views/overview/ServicesCard.vue` 画；弹窗里那行说明是 `upgradeStore.siteNote` |
 | `renderSiteLevel` | 684 | 7 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态、读环境值、拼 HTML | 删除：站点清单和当前站点是响应式的，用到的地方自己跟着变 |
 | `loadSites` | 693 | 18 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML | `fleetStore.loadSites` |
 | `settleCurSite` | 714 | 19 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML | `fleetStore.settleCurSite` |
@@ -415,7 +415,7 @@
 | 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
 |---|---:|---:|---|---|---|
 | `svcLabel` | 2 | 4 | 改签名 | 读写顶层状态 | `domain/status.js` `svcLabel(svc, lastStatus)` |
-| `upSvcName` | 7 | 4 | 改签名 | 读写顶层状态 |  |
+| `upSvcName` | 7 | 4 | 改签名 | 读写顶层状态 | `upgradeStore` 模块私有的 `upSvcName` |
 | `startSingleService` | 12 | 10 | 重写 | 读环境值、读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML | `statusStore.startSingleService(svc)` |
 | `stopSingleService` | 22 | 15 | 重写 | 经由调用：读写顶层状态、拼 HTML、碰 DOM、存储或网络、读环境值 | `statusStore.stopSingleService(svc)` |
 | `restartSingleService` | 38 | 15 | 重写 | 经由调用：读写顶层状态、拼 HTML、碰 DOM、存储或网络、读环境值 | `statusStore.restartSingleService(svc)` |
@@ -546,74 +546,74 @@
 
 | 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
 |---|---:|---:|---|---|---|
-| `hasSvcUpgradeDiff` | 9 | 12 | 改签名 | 读写顶层状态 |  |
-| `setCmpFieldTone` | 22 | 5 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `hasSvcUpgradeDiff` | 9 | 12 | 改签名 | 读写顶层状态 | `upgradeStore` 模块私有（读它自己的版本、对比和本地候选） |
+| `setCmpFieldTone` | 22 | 5 | 重写 | 经由调用：碰 DOM、存储或网络 | `upgradeStore` 的 `view.newVer` 等几格的 `tone`，类名由 `UpgradeModal.vue` 拼 |
 | `artifactBuildText` | 28 | 3 | 照搬 |  | `domain/upgrade.js` |
 | `artifactTimeText` | 32 | 4 | 照搬 |  | `domain/upgrade.js` |
 | `runStateSig` | 40 | 3 | 照搬 |  | `domain/upgrade.js` |
-| `syncUpgradeModalRunState` | 43 | 5 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `syncUpgradeModalRunState` | 43 | 5 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 | `upgradeStore.syncUpgradeModalRunState`（`statusStore` 每收到一份状态调一次） |
 | `fmtBytesWithDelta` | 49 | 10 | 照搬 |  | `domain/upgrade.js` |
-| `syncUpgradeTabs` | 60 | 17 | 重写 | 拼 HTML、碰 DOM、存储或网络、读写顶层状态 |  |
-| `upgradeSiteNoteText` | 79 | 6 | 改签名 | 读写顶层状态 |  |
-| `renderUpgradeSiteNote` | 85 | 5 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络 |  |
-| `openUpgradeModal` | 91 | 16 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 |  |
-| `closeUpgradeModal` | 108 | 12 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `switchUpgradeSvc` | 121 | 12 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 |  |
-| `renderReleaseHistoryHtml` | 134 | 9 | 重写 | 拼 HTML |  |
-| `renderUpgradeModal` | 144 | 222 | 重写 | 拼 HTML、读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络 |  |
+| `syncUpgradeTabs` | 60 | 17 | 重写 | 拼 HTML、碰 DOM、存储或网络、读写顶层状态 | `upgradeStore.syncUpgradeTabs`（写 `view.tabs`） |
+| `upgradeSiteNoteText` | 79 | 6 | 改签名 | 读写顶层状态 | `upgradeStore.siteNote`（computed，跟着站点清单变） |
+| `renderUpgradeSiteNote` | 85 | 5 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络 | `UpgradeModal.vue` 直接画 `upgradeStore.siteNote` |
+| `openUpgradeModal` | 91 | 16 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 | `upgradeStore.openUpgradeModal`（服务行的版本标签、行菜单、「服务」卡片的「版本推送…」调） |
+| `closeUpgradeModal` | 108 | 12 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `upgradeStore.closeUpgradeModal` |
+| `switchUpgradeSvc` | 121 | 12 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 | `upgradeStore.switchUpgradeSvc` |
+| `renderReleaseHistoryHtml` | 134 | 9 | 重写 | 拼 HTML | `upgradeStore` 导出的 `releaseHistoryView(items)`（返回行，`UpgradeModal.vue` 用模板画，不拼 HTML） |
+| `renderUpgradeModal` | 144 | 222 | 重写 | 拼 HTML、读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络 | `upgradeStore.renderUpgradeModal`（写 `view`，`UpgradeModal.vue` 照着画；什么时候重画和旧实现一样） |
 
 ## g2-upgrade-cmp.js（19 个）
 
 | 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
 |---|---:|---:|---|---|---|
-| `onUpgradeKeyInput` | 14 | 5 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `renderUpgradeKeyStatus` | 20 | 50 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `loadUpgradeInventory` | 71 | 16 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
-| `loadUpgradeHistory` | 88 | 15 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
-| `onPickReleaseDir` | 104 | 91 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `onUpgradeKeyInput` | 14 | 5 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `upgradeStore.onUpgradeKeyInput`（密钥框的值由 `UpgradeModal.vue` 登记的读函数现读） |
+| `renderUpgradeKeyStatus` | 20 | 50 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `upgradeStore` 模块私有（写 `view.keyCls` / `view.keyText`） |
+| `loadUpgradeInventory` | 71 | 16 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML | `upgradeStore.loadUpgradeInventory` |
+| `loadUpgradeHistory` | 88 | 15 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML | `upgradeStore.loadUpgradeHistory` |
+| `onPickReleaseDir` | 104 | 91 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 | `upgradeStore.onPickReleaseDir(files)` |
 | `resolveEffectivePeerServer` | 196 | 25 | 改签名 | 读环境值 | `domain/upgrade.js` `resolveEffectivePeerServer(activeBaseVal, prefVal, savedList, origin)` |
-| `renderCompareServerSelects` | 222 | 34 | 重写 | 拼 HTML、读环境值、读写顶层状态；经由调用：碰 DOM、存储或网络 | `upgradeStore.cmpSelect`（选项、选中项、停用和原因），下拉框由 `views/overview/ServicesCard.vue` 画；升级弹窗里的那一个在 M4 |
+| `renderCompareServerSelects` | 222 | 34 | 重写 | 拼 HTML、读环境值、读写顶层状态；经由调用：碰 DOM、存储或网络 | `upgradeStore.cmpSelect`（选项、选中项、停用和原因；弹窗里那个不停用，提示用 `peerTip`），下拉框由 `views/overview/ServicesCard.vue` 和 `UpgradeModal.vue` 画 |
 | `onCompareServerChange` | 257 | 11 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：拼 HTML、读环境值 | `upgradeStore.onCompareServerChange(val)` |
-| `updatePkgCompareSummary` | 271 | 13 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `updatePkgCompareSummary` | 271 | 13 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `upgradeStore.updatePkgCompareSummary` |
 | `updatePeerCompareSummary` | 285 | 35 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `upgradeStore.updatePeerCompareSummary()` |
-| `loadPeerServerVersions` | 321 | 46 | 重写 | 读写顶层状态、读环境值；经由调用：拼 HTML、碰 DOM、存储或网络 | `upgradeStore.loadPeerServerVersions(silent)` |
+| `loadPeerServerVersions` | 321 | 46 | 重写 | 读写顶层状态、读环境值；经由调用：拼 HTML、碰 DOM、存储或网络 | `upgradeStore.loadPeerServerVersions(silent)`（弹窗开着时读完重画弹窗） |
 | `refreshVersionsAndPeer` | 368 | 4 | 重写 | 经由调用：读写顶层状态、读环境值、拼 HTML、碰 DOM、存储或网络 | `upgradeStore.refreshVersionsAndPeer()` |
-| `switchToPeerServerUpgrade` | 373 | 12 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值、拼 HTML |  |
-| `loadServiceVersions` | 386 | 24 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML | `upgradeStore.loadServiceVersions(silent)` |
-| `onPickSingleUpgradeFile` | 411 | 21 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
-| `onPickFrontendDir` | 433 | 25 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 |  |
-| `handleComparePackageDir` | 459 | 64 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
-| `compareServerPath` | 524 | 48 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
-| `clearServiceStage` | 573 | 17 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `switchToPeerServerUpgrade` | 373 | 12 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值、拼 HTML | `upgradeStore.switchToPeerServerUpgrade`（横幅上的「切到 … 执行升级 →」） |
+| `loadServiceVersions` | 386 | 24 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML | `upgradeStore.loadServiceVersions(silent)`（弹窗开着时读完重画弹窗） |
+| `onPickSingleUpgradeFile` | 411 | 21 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 | `upgradeStore.onPickSingleUpgradeFile(files)`（清掉文件框的选择由 `UpgradeModal.vue` 做） |
+| `onPickFrontendDir` | 433 | 25 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 | `upgradeStore.onPickFrontendDir(files)` |
+| `handleComparePackageDir` | 459 | 64 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 | `upgradeStore.handleComparePackageDir(files)`（「服务」卡片上的「对比本地包…」） |
+| `compareServerPath` | 524 | 48 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 | `upgradeStore.compareServerPath(stageAlso)` |
+| `clearServiceStage` | 573 | 17 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML | `upgradeStore.clearServiceStage` |
 
 ## h-upgrade-progress.js（4 个）
 
 | 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
 |---|---:|---:|---|---|---|
-| `appendUpLog` | 2 | 7 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
-| `noteUpStep` | 11 | 4 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
-| `setUpgradeBusy` | 16 | 8 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
-| `setUploadProgress` | 25 | 6 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `appendUpLog` | 2 | 7 | 重写 | 经由调用：碰 DOM、存储或网络 | `upgradeStore` 模块私有（写 `view.logs`，滚到底由 `UpgradeModal.vue` 照 `view.logSeq` 做） |
+| `noteUpStep` | 11 | 4 | 重写 | 经由调用：碰 DOM、存储或网络 | `upgradeStore` 模块私有 |
+| `setUpgradeBusy` | 16 | 8 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 | `upgradeStore` 模块私有（忙闲是 `upgradeStore.upgradeBusy`） |
+| `setUploadProgress` | 25 | 6 | 重写 | 经由调用：碰 DOM、存储或网络 | `upgradeStore` 模块私有（写 `view.progress*`） |
 
 ## g3-upgrade-exec.js（15 个）
 
 | 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
 |---|---:|---:|---|---|---|
 | `svcPushUse` | 8 | 20 | 照搬 |  | `domain/upgrade.js` |
-| `buildUpgradeUseHeaders` | 29 | 63 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
-| `buildSvcPushHeaders` | 93 | 3 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `buildUpgradeUseHeaders` | 29 | 63 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML | `upgradeStore` 模块私有（用例经 `probe.signHeaders` 调） |
+| `buildSvcPushHeaders` | 93 | 3 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络、读环境值、拼 HTML | `upgradeStore` 模块私有 |
 | `localKeyIdSafe` | 97 | 3 | 照搬 |  | `domain/upgrade.js` |
-| `postSvcSigned` | 101 | 6 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络、读环境值、拼 HTML |  |
-| `postSvcFollowingJob` | 111 | 45 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
-| `uploadChunkRaw` | 158 | 37 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值、拼 HTML |  |
-| `uploadLocalSelectionToStage` | 196 | 62 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
-| `pushSelectedToStage` | 259 | 19 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
-| `waitUpgradeJobResilient` | 279 | 24 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络 |  |
-| `uploadReleaseBlob` | 305 | 28 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值 |  |
-| `executeReleaseUpgrade` | 334 | 107 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 |  |
-| `executeReleaseRollback` | 442 | 37 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
-| `pushAndUpgradeSelected` | 480 | 52 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 |  |
-| `rollbackServiceVersion` | 533 | 40 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `postSvcSigned` | 101 | 6 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络、读环境值、拼 HTML | `upgradeStore` 模块私有 |
+| `postSvcFollowingJob` | 111 | 45 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML | `upgradeStore` 模块私有 |
+| `uploadChunkRaw` | 158 | 37 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值、拼 HTML | `upgradeStore` 模块私有（发请求用 `apiClient.rawUpload`，401 经 `fleetStore.requireAuth` 和 api() 一样处理） |
+| `uploadLocalSelectionToStage` | 196 | 62 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML | `upgradeStore` 模块私有 |
+| `pushSelectedToStage` | 259 | 19 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 | `upgradeStore.pushSelectedToStage` |
+| `waitUpgradeJobResilient` | 279 | 24 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络 | `upgradeStore` 模块私有 |
+| `uploadReleaseBlob` | 305 | 28 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值 | `upgradeStore` 模块私有（发请求用 `apiClient.rawUpload`） |
+| `executeReleaseUpgrade` | 334 | 107 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 | `upgradeStore` 模块私有（整包页签上的 `pushAndUpgradeSelected` 调） |
+| `executeReleaseRollback` | 442 | 37 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 | `upgradeStore` 模块私有（整包页签上的 `rollbackServiceVersion` 调） |
+| `pushAndUpgradeSelected` | 480 | 52 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 | `upgradeStore.pushAndUpgradeSelected` |
+| `rollbackServiceVersion` | 533 | 40 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 | `upgradeStore.rollbackServiceVersion` |
 
 ## j-collab.js（188 个）
 

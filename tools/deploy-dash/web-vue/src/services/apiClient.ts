@@ -181,3 +181,13 @@ export function rawRequest(url: string, o: RawRequest): Promise<Response> {
   if (o.json !== undefined) init.body = o.json;
   return window.fetch(url, init);
 }
+
+/**
+ * 升级包的一块内容（PUT，二进制）。不经 api()：路径原样发出去，不带站点，落在默认站点（签名签的就是这条路径）。
+ * 请求头照旧实现：Content-Type、X-Client、调用处给的签名头，给了令牌才带令牌。答复原样交回，401 和报错由调用处处理
+ */
+export function rawUpload(url: string, body: Uint8Array, o: { token?: string; headers?: Record<string, string> } = {}): Promise<Response> {
+  const headers: Record<string, string> = Object.assign({ 'Content-Type': 'application/octet-stream', 'X-Client': 'web-dashboard' }, o.headers || {});
+  if (o.token) headers['Authorization'] = 'Bearer ' + o.token;
+  return window.fetch(url, { method: 'PUT', headers, body: body as BodyInit });
+}

@@ -3,7 +3,7 @@
 // c3-actions.js 的 refreshNow、toggleQueue、toggleWatchdog、resumeWatchdog、confirmDown、confirmRebuildRooms、openFrontend、openServiceWeb，
 // f-svc.js 的单个服务启停。任务做完以后的事（提示、自检结论）在 jobsStore，日志在 logStore，版本在 upgradeStore。
 //
-// jobsStore 创建时要用到这个 store，所以这里只在动作和计算里现取 jobsStore、logStore，不在创建时取。
+// jobsStore、upgradeStore 创建时要用到这个 store，所以这里只在动作和计算里现取它们（还有 logStore），不在创建时取。
 import { defineStore } from 'pinia';
 import { computed, ref, shallowRef } from 'vue';
 import { fmtAgo, fmtClock, fmtDateTime, parseTs, safeUrl, sleep } from '../domain/core.js';
@@ -20,6 +20,7 @@ import { useLogStore } from './logStore';
 import { useRoomsStore } from './roomsStore';
 import { HIST_KEY_PREFIX } from './storageKeys';
 import { useUiStore } from './uiStore';
+import { useUpgradeStore } from './upgradeStore';
 
 export interface Conn {
   /** 从什么时候开始连的 */
@@ -306,6 +307,8 @@ export const useStatusStore = defineStore('status', () => {
     useJobsStore().noteLastJob(st.last_job);
     // 房间页：和它有关的几样变了才动（该自动重读就读）
     useRoomsStore().syncRoomsView();
+    // 升级弹窗开着：这个服务的运行状态变了就重画（回滚刚做完那一拍服务可能还没起来）
+    useUpgradeStore().syncUpgradeModalRunState();
   }
 
   // =========================================================================

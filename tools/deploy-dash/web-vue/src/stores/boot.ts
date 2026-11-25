@@ -79,12 +79,13 @@ export function bootApp(): void {
   fleet.onTargetSwitch({ afterSwitch: dbnums.afterSwitch });
   fleet.onTargetSwitch({ afterSwitch: rooms.afterSwitch });
   fleet.onTargetSwitch({ afterSwitch: jobs.afterSwitch });
-  // 从列表里移除一台服务器：版本对比选的正是它就清掉，再重新对比
+  // 从列表里移除一台服务器：它的升级密钥、升级状态和历史丢掉，版本对比选的正是它就清掉，再重新对比
   fleet.onServerRemoved({ forget: upgrade.forgetServer, afterListChange: () => { void upgrade.loadPeerServerVersions(true); } });
-  // 连接、导入服务器以后：对比服务器存好了就改选它；导入了就重新对比（读不到要说）；
+  // 连接、导入服务器以后：对比服务器存好了就改选它；编辑时改了地址，升级密钥跟着挪过去；导入了就重新对比（读不到要说）；
   // 导入时换了本页所在那台的令牌、又正看着它，就像刚登录一样重新取数
   fleet.onServerEdit({
     compareAdded: upgrade.pickCompareServer,
+    moved: upgrade.moveUpgradeKey,
     imported: () => { void upgrade.loadPeerServerVersions(false); },
     selfTokenChanged: () => {
       status.needsToken = false;
