@@ -164,45 +164,45 @@
 
 | 名字 | 行 | 声明 | 初值 | 引用 | 去向 | 说明 |
 |---|---:|---|---|---:|---|---|
-| `collabStage` | 917 | let | `'list'` | 25 | | |
-| `collabFleet` | 918 | let | `null` | 9 | | |
-| `collabProjects` | 919 | let | `[]` | 6 | | |
-| `collabDraft` | 920 | let | `null` | 29 | | |
-| `collabSecrets` | 921 | let | `null` | 15 | | |
-| `collabBusy` | 922 | let | `false` | 14 | | |
-| `collabEpoch` | 923 | let | `0` | 17 | | |
-| `collabEntryEpoch` | 924 | let | `0` | 1 | | |
-| `collabFleetBusy` | 925 | let | `false` | 2 | | |
-| `collabTickN` | 926 | let | `0` | 1 | | |
-| `collabPrecheckRows` | 927 | let | `null` | 5 | | |
-| `collabResult` | 928 | let | `null` | 6 | | |
-| `collabLive` | 929 | let | `''` | 4 | | |
-| `collabGroupKey` | 930 | let | `''` | 5 | | |
-| `collabSnap` | 931 | let | `null` | 10 | | |
-| `collabDoctor` | 932 | let | `null` | 5 | | |
-| `collabViewMode` | 933 | let | `collabStoredView()` | 4 | | |
-| `collabMemberOpen` | 934 | let | `''` | 5 | | |
-| `collabTopoSel` | 935 | let | `''` | 6 | | |
-| `collabTopoCache` | 936 | let | `null` | 4 | | |
-| `collabOpKind` | 937 | let | `''` | 6 | | |
-| `collabOpMember` | 938 | let | `''` | 4 | | |
-| `collabOpened` | 939 | let | `false` | 1 | | |
-| `collabConverge` | 940 | let | `null` | 4 | | |
-| `collabBooted` | 941 | let | `false` | 1 | | |
-| `collabStatusInFlight` | 942 | let | `false` | 2 | | |
-| `collabRefreshSeq` | 943 | let | `0` | 2 | | |
-| `collabReplayTimers` | 944 | let | `[]` | 2 | | |
+| `collabStage` | 917 | let | `'list'` | 25 | `collabStore.s.stage` | 协同的页面状态是一份不做深层响应的普通对象 `s`（名字去掉 `collab` 前缀），改完调 `render()`（旧的 `renderCollab()`）让视图重画，重画时机和旧实现一样 |
+| `collabFleet` | 918 | let | `null` | 9 | `collabStore.s.fleet` | |
+| `collabProjects` | 919 | let | `[]` | 6 | `collabStore.s.projects` | |
+| `collabDraft` | 920 | let | `null` | 29 | `collabStore.s.draft` | 草稿上挂着下发计划 `_plan`，计划里带着密钥（和旧实现一样只在内存） |
+| `collabSecrets` | 921 | let | `null` | 15 | 模块私有（`collabStore` 的 `secrets`，不进 `s`） | 不进任何存储；视图只经 `hasSecrets()` 看有没有，用例查下发后两份浏览器存储里没有密钥 |
+| `collabBusy` | 922 | let | `false` | 14 | `collabStore.s.busy` | |
+| `collabEpoch` | 923 | let | `0` | 17 | `collabStore.s.epoch` | 见下面的「纪元与序号计数器」 |
+| `collabEntryEpoch` | 924 | let | `0` | 1 | `collabStore.s.entryEpoch` | 见下面的「纪元与序号计数器」 |
+| `collabFleetBusy` | 925 | let | `false` | 2 | `collabStore.s.fleetBusy` | 「刷新」按钮按 `collabStore.painted.fleetBusy`（重画那一刻的值）画，和旧页面一样灰到下一次重画，见 legacy-changes L11 |
+| `collabTickN` | 926 | let | `0` | 1 | `collabStore.s.tickN` | |
+| `collabPrecheckRows` | 927 | let | `null` | 5 | `collabStore.s.precheckRows` | |
+| `collabResult` | 928 | let | `null` | 6 | `collabStore.s.result` | |
+| `collabLive` | 929 | let | `''` | 4 | `collabStore.s.live` | |
+| `collabGroupKey` | 930 | let | `''` | 5 | `collabStore.s.groupKey` | |
+| `collabSnap` | 931 | let | `null` | 10 | `collabStore.s.snap` | |
+| `collabDoctor` | 932 | let | `null` | 5 | `collabStore.s.doctor` | |
+| `collabViewMode` | 933 | let | `collabStoredView()` | 4 | `collabStore.s.viewMode` | 初值读 `aios_collab_status_view`（`storedView()`） |
+| `collabMemberOpen` | 934 | let | `''` | 5 | `collabStore.s.memberOpen` | |
+| `collabTopoSel` | 935 | let | `''` | 6 | `collabStore.s.topoSel` | |
+| `collabTopoCache` | 936 | let | `null` | 4 | `collabStore.s.topoCache` | 拓扑视图画图时写 |
+| `collabOpKind` | 937 | let | `''` | 6 | `collabStore.s.opKind` | 操作弹窗里哪一块显示看它；弹窗的标题、步骤、确定按钮在 `s.op`，开关走 `uiStore.showModal` / `hideModal` |
+| `collabOpMember` | 938 | let | `''` | 4 | `collabStore.s.opMember` | |
+| `collabOpened` | 939 | let | `false` | 1 | `collabStore.s.opened` | |
+| `collabConverge` | 940 | let | `null` | 4 | `collabStore.s.converge` | |
+| `collabBooted` | 941 | let | `false` | 1 | `collabStore.s.booted` | |
+| `collabStatusInFlight` | 942 | let | `false` | 2 | `collabStore.s.statusInFlight` | |
+| `collabRefreshSeq` | 943 | let | `0` | 2 | `collabStore.s.refreshSeq` | 见下面的「纪元与序号计数器」 |
+| `collabReplayTimers` | 944 | let | `[]` | 2 | 模块私有（`collabStore` 的 `replayTimers`） | |
 
 ## j3-collab-live.js（6 个）
 
 | 名字 | 行 | 声明 | 初值 | 引用 | 去向 | 说明 |
 |---|---:|---|---|---:|---|---|
-| `collabLivePaused` | 909 | let | `false` | 3 | | |
-| `collabLiveOnlyActive` | 910 | let | `false` | 2 | | |
-| `collabLiveState` | 911 | let | `null` | 7 | | |
-| `collabLiveEvents` | 912 | let | `[]` | 2 | | |
-| `collabGuideOpen` | 1092 | let | `null` | 3 | | |
-| `collabGuideStep` | 1093 | let | `0` | 2 | | |
+| `collabLivePaused` | 909 | let | `false` | 3 | `collabStore.s.livePaused` | |
+| `collabLiveOnlyActive` | 910 | let | `false` | 2 | `collabStore.s.liveOnlyActive` | |
+| `collabLiveState` | 911 | let | `null` | 7 | `collabStore.s.liveState` | 合成回放就地改它再 `render()` |
+| `collabLiveEvents` | 912 | let | `[]` | 2 | `collabStore.s.liveEvents` | |
+| `collabGuideOpen` | 1092 | let | `null` | 3 | `collabStore.s.guideOpen` | |
+| `collabGuideStep` | 1093 | let | `0` | 2 | `collabStore.s.guideStep` | |
 
 ## i-init.js（2 个）
 
@@ -228,9 +228,9 @@
 | `siteGateSeq` | f3-site.js | 3 | 模块私有的序号（`siteStore`）：打开向导、连目标服务器、提交时加一，读闸门的答复只认最后一次。这些请求指定了服务器，换目标后迟到的答复由代码自己比对 `fleetStore.epoch` 丢弃（和旧代码比对 `switchEpoch` 一样） |
 | `siteProjSeq` | f3-site.js | 2 | 模块私有的序号（`siteStore`）：读工程下拉只认最后发的一次，清下拉时加一；另自己比对 `fleetStore.epoch` |
 | `siteMdbSeq` | f3-site.js | 2 | 模块私有的序号（`siteStore`）：MDB 下拉只认清空以后发的那一次；另自己比对 `fleetStore.epoch` |
-| `collabEpoch` | j-collab.js | 17 | |
-| `collabEntryEpoch` | j-collab.js | 1 | |
-| `collabRefreshSeq` | j-collab.js | 2 | |
+| `collabEpoch` | j-collab.js | 17 | `collabStore.s.epoch`，和旧实现一样自己核对：预检、下发、组上的操作、打开组状态、回列表时加一，路上的答复和下发引擎（`io.alive()`）看到变了就作废。协同的请求都指定了服务器，不绑定 `fleetStore.epoch` |
+| `collabEntryEpoch` | j-collab.js | 1 | `collabStore.s.entryEpoch`：只读各台能力决定页签显隐的那一轮，只认最后发的一次 |
+| `collabRefreshSeq` | j-collab.js | 2 | `collabStore.s.refreshSeq`：组状态的全量刷新和拓扑的实况刷新共用，只认最后发的一次；全量在途时实况让路（`s.statusInFlight`） |
 
 ## 定时器调用点
 
@@ -249,11 +249,11 @@
 | d2-rooms.js:473 | `roomsAfterPaint` | setTimeout | `setTimeout(fn, 0)` | 房间表每补一批（400 行）前等浏览器画完上一批：requestAnimationFrame 里再 setTimeout 0；要画别的时旧的那一轮自己停 | `composables/useChunkedList.ts` 的 `afterPaint`（同样的 requestAnimationFrame + setTimeout 0） |
 | f2-config.js:98 | `gotoConfigGroup` | setTimeout | `setTimeout(go, 1500)` | 跳到某一组时设置还在读：最多等 1.5 秒就照样滚，已经滚过的不再滚 | `configStore.gotoConfigGroup` 里同样的 1.5 秒 |
 | f2-config.js:113 | `scrollToConfigGroup` | setTimeout | `setTimeout(() => el.classList.remove('flash'), 1600)` | 刚跳到的那一组闪 1.6 秒；再跳一次重新计时 | `ConfigView.vue` 的 `scrollTo`（同样的 1.6 秒） |
-| j-collab.js:2842 | `collabOnAct` | setTimeout | `setTimeout(() => { const runBox = byId('q-run'); const rec` | | |
-| j-collab.js:2849 | `collabOnAct` | setTimeout | `setTimeout(() => target.classList.remove('ct-flash-highlight'), 1800)` | | |
-| j-collab.js:3231 | `collabBoot` | setInterval | `setInterval(collabTick, 10000)` | | |
-| j-collab.js:3232 | `collabBoot` | setInterval | `setInterval(collabLiveTick, 2000)` | | |
-| j3-collab-live.js:978 | `collabScheduleSyntheticReplay` | setTimeout | `setTimeout(applyFrame, offsetMs)` | | |
+| j-collab.js:2842 | `collabOnAct` | setTimeout | `setTimeout(() => { const runBox = byId('q-run'); const rec` | 点实况里的增量任务切到任务页以后等 60 毫秒，滚到正在跑的那一栏（或最近的记录）并让它闪一下 | `collabStore.onAct('go-task')` 里同样的 60 毫秒 |
+| j-collab.js:2849 | `collabOnAct` | setTimeout | `setTimeout(() => target.classList.remove('ct-flash-highlight'), 1800)` | 闪 1.8 秒后去掉闪烁 | `collabStore.onAct('go-task')` 里同样的 1.8 秒 |
+| j-collab.js:3231 | `collabBoot` | setInterval | `setInterval(collabTick, 10000)` | 每 10 秒一次：标签页在后台时 6 次才做一次；在看组状态（不忙）就重读组状态，否则每 6 次（一分钟）在看列表时重读列表、不在协同页时只读各台能力决定页签显隐 | `collabStore.boot()` 里同样的 10 秒定时：`collabStore.tick()` |
+| j-collab.js:3232 | `collabBoot` | setInterval | `setInterval(collabLiveTick, 2000)` | 每 2 秒一次：在协同页、组状态的拓扑视图、实况没暂停、标签页在前台、不忙时只读各成员的实况；全量刷新在途时让路 | `collabStore.boot()` 里同样的 2 秒定时：`collabStore.liveTick()` |
+| j3-collab-live.js:978 | `collabScheduleSyntheticReplay` | setTimeout | `setTimeout(applyFrame, offsetMs)` | 小文件在两次轮询之间落盘时，按 0 / 400 / 800 / 1400 毫秒分四帧回放到拓扑上；系统要求减少动态效果时不回放；下一次刷新先清掉没放完的 | `collabStore` 的 `scheduleSyntheticReplay()`（同样的四个时刻） |
 | i-init.js:9 | `startLoops` | setInterval | `setInterval(tick, 1000)` | 每秒一次；标签页在后台时不做 | `stores/boot.ts` `startLoops()` 里每秒的定时：`statusStore.tick()`、`uiStore.tick()`、`fleetStore.refreshSaved()` |
 | i-init.js:10 | `startLoops` | setInterval | `setInterval(() => { if (document.hidden && (++probeTickCounter %` | 每 10 秒探测一遍各台服务器；标签页在后台时每 6 次才做一次（每分钟） | `stores/boot.ts` `startLoops()` 里 10 秒的定时：`fleetStore.probeAll()` |
 
@@ -265,7 +265,7 @@
 |---|---|---|---|---|---|
 | localStorage | `aios_agent_token` | getItem、setItem | c0-servers.js:347 c0-servers.js:395 c0-servers.js:781 c0-servers.js:1142 等 8 处 | 令牌原文（本页所在那台服务器的） | `fleetStore` |
 | localStorage | `aios_agent_username` | setItem、getItem | c0-servers.js:1069 c1-core.js:449 c1-core.js:472 | 上次登录用的账号名 | `fleetStore` |
-| localStorage | `aios_collab_status_view` | getItem、setItem | j-collab.js:1000 j-collab.js:1413 | | |
+| localStorage | `aios_collab_status_view` | getItem、setItem | j-collab.js:1000 j-collab.js:1413 | `topo` 或 `list`：组状态上次看的是拓扑还是列表；读到别的值按列表 | `collabStore` |
 | localStorage | `aios_dash_active_server` | getItem、setItem | c0-servers.js:349 c0-servers.js:825 | 正看着的服务器地址（规范化后的 `http://主机:端口`）；本页所在的那台存空串 | `fleetStore` |
 | localStorage | `aios_dash_cmp_server` | removeItem、setItem、getItem | c0-servers.js:766 c0-servers.js:1078 c1-core.js:386 g2-upgrade-cmp.js:264 等 5 处 | `__none__`（不对比）、`__local__`（比本页所在的那台）或一台服务器的地址；没选过就没有这个键 | `upgradeStore`（从列表移除那台服务器时，`fleetStore` 通知它清掉） |
 | localStorage | `aios_dash_cur_sites` | getItem、setItem | c0-servers.js:328 c0-servers.js:344 | JSON 对象：键是服务器地址（本页所在的那台是 `local`），值是上次看的站点名；看默认站点就不记 | `fleetStore` |

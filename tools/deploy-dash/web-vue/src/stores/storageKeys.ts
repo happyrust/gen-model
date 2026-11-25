@@ -19,3 +19,5 @@ export const HIST_KEY_PREFIX = 'aios_dash_hist:';
 export const CUR_SITES_KEY = 'aios_dash_cur_sites';
 /** 版本对比选的另一台服务器 */
 export const CMP_SERVER_KEY = 'aios_dash_cmp_server';
+/** 异地协同组状态上次看的是列表还是拓扑：list 或 topo */
+export const COLLAB_VIEW_KEY = 'aios_collab_status_view';

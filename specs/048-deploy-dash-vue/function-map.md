@@ -684,16 +684,16 @@
 | `collabRunSteps` | 805 | 68 | 照搬 |  | `domain/collabPlan.js` |
 | `collabRunDeploy` | 873 | 14 | 照搬 |  | `domain/collabPlan.js` |
 | `collabPrecheck` | 887 | 26 | 照搬 |  | `domain/collabPlan.js` |
-| `collabServerList` | 946 | 12 | 重写 | 读环境值、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `collabProjectByKey` | 958 | 4 | 改签名 | 读写顶层状态 |  |
-| `collabDraftMember` | 962 | 5 | 改签名 | 读写顶层状态 |  |
-| `collabOpenBucket` | 967 | 5 | 改签名 | 读写顶层状态 |  |
-| `collabAllGroups` | 972 | 8 | 改签名 | 读写顶层状态 |  |
-| `collabDraftBroker` | 980 | 13 | 改签名 | 读写顶层状态 |  |
-| `collabIntendGroupId` | 993 | 5 | 改签名 | 读写顶层状态 |  |
-| `collabStoredView` | 998 | 7 | 重写 | 碰 DOM、存储或网络 |  |
-| `collabShellKey` | 1005 | 4 | 改签名 | 读写顶层状态 |  |
-| `collabSummaryText` | 1009 | 9 | 改签名 | 读写顶层状态 |  |
+| `collabServerList` | 946 | 12 | 重写 | 读环境值、读写顶层状态；经由调用：碰 DOM、存储或网络 | `collabStore` 模块私有（`serverList()`） |
+| `collabProjectByKey` | 958 | 4 | 改签名 | 读写顶层状态 | `domain/collabPlan.js`（手写段，参数改为 `(collabProjects, key)`） |
+| `collabDraftMember` | 962 | 5 | 改签名 | 读写顶层状态 | `domain/collabPlan.js`（手写段，参数改为 `(collabDraft, key)`） |
+| `collabOpenBucket` | 967 | 5 | 改签名 | 读写顶层状态 | `domain/collabPlan.js`（手写段，参数改为 `(collabProjects, collabGroupKey)`）；`collabStore.openBucket()` 现取状态调它 |
+| `collabAllGroups` | 972 | 8 | 改签名 | 读写顶层状态 | `domain/collabPlan.js`（手写段，参数改为 `(collabProjects)`） |
+| `collabDraftBroker` | 980 | 13 | 改签名 | 读写顶层状态 | `domain/collabPlan.js`（手写段，参数改为 `(collabDraft, collabFleet)`） |
+| `collabIntendGroupId` | 993 | 5 | 改签名 | 读写顶层状态 | `domain/collabPlan.js`（手写段，参数改为 `(collabDraft)`） |
+| `collabStoredView` | 998 | 7 | 重写 | 碰 DOM、存储或网络 | `collabStore` 模块私有（`storedView()`，键名登记在 `storageKeys.ts` 的 `COLLAB_VIEW_KEY`） |
+| `collabShellKey` | 1005 | 4 | 改签名 | 读写顶层状态 | `domain/collabPlan.js`（手写段，参数改为 `({ collabStage, collabDraft, collabGroupKey })`） |
+| `collabSummaryText` | 1009 | 9 | 改签名 | 读写顶层状态 | `domain/collabPlan.js`（手写段，参数改为 `({ collabStage, collabSecrets, collabBusy, collabLive, collabResult, collabFleet })`）；`collabStore.summaryText()` 现取状态调它，密钥只看有没有 |
 | `collabBtn` | 1018 | 5 | 重写 | 拼 HTML |  |
 | `collabToolsHtml` | 1023 | 21 | 重写 | 读写顶层状态；经由调用：拼 HTML |  |
 | `collabStepsHtml` | 1044 | 19 | 重写 | 拼 HTML、读写顶层状态 |  |
@@ -704,7 +704,7 @@
 | `collabMembersHtml` | 1193 | 19 | 重写 | 拼 HTML、读写顶层状态 |  |
 | `collabPatchMembersMeta` | 1212 | 14 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
 | `collabBrokerHtml` | 1226 | 3 | 重写 | 拼 HTML；经由调用：读写顶层状态 |  |
-| `collabFirewallText` | 1229 | 8 | 改签名 | 读写顶层状态 |  |
+| `collabFirewallText` | 1229 | 8 | 改签名 | 读写顶层状态 | `domain/collabPlan.js`（手写段，参数改为 `(collabDraft, collabFleet)`）；`collabStore.firewallText()` |
 | `collabDbsHtml` | 1237 | 15 | 重写 | 拼 HTML |  |
 | `collabAssignCheckBoxHtml` | 1253 | 26 | 重写 | 拼 HTML；经由调用：读写顶层状态 |  |
 | `collabMemberIssueText` | 1280 | 9 | 照搬 |  | `domain/collabPlan.js` |
@@ -714,9 +714,9 @@
 | `collabMemberLabel` | 1346 | 7 | 改签名 | 读写顶层状态 |  |
 | `collabProgressHtml` | 1353 | 53 | 重写 | 拼 HTML、读写顶层状态 |  |
 | `collabSetHtml` | 1406 | 5 | 照搬 |  | `domain/collabPlan.js` |
-| `collabSetView` | 1411 | 5 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：拼 HTML、读环境值 |  |
-| `collabServerNameOf` | 1416 | 8 | 改签名 | 读写顶层状态 |  |
-| `collabStatusEntries` | 1424 | 15 | 改签名 | 读写顶层状态 |  |
+| `collabSetView` | 1411 | 5 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：拼 HTML、读环境值 | `collabStore.setView` |
+| `collabServerNameOf` | 1416 | 8 | 改签名 | 读写顶层状态 | `domain/collabPlan.js`（手写段，参数改为 `(collabFleet, origin)`） |
+| `collabStatusEntries` | 1424 | 15 | 改签名 | 读写顶层状态 | `domain/collabPlan.js`（手写段，参数改为 `(collabSnap, open)`）；`collabStore.statusEntries(open)` |
 | `collabLinkUp` | 1439 | 5 | 照搬 |  | `domain/collabPlan.js` |
 | `collabAllQuiet` | 1444 | 10 | 照搬 |  | `domain/collabPlan.js` |
 | `collabDeadItems` | 1454 | 7 | 照搬 |  | `domain/collabPlan.js` |
@@ -750,63 +750,63 @@
 | `renderCollab` | 1973 | 25 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
 | `collabPaintAssignPreview` | 1998 | 61 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
 | `collabFillDbs` | 2059 | 12 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML |  |
-| `collabPlanFromDraft` | 2071 | 38 | 改签名 | 读写顶层状态 |  |
-| `collabReadBrokerDom` | 2109 | 8 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `collabReadAssignDom` | 2117 | 20 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `collabPatchBrokerMsg` | 2137 | 11 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `collabPlanFromDraft` | 2071 | 38 | 改签名 | 读写顶层状态 | `domain/collabPlan.js`（手写段，参数改为 `({ collabDraft, collabFleet, collabSecrets })`）；`collabStore.planFromDraft()` |
+| `collabReadBrokerDom` | 2109 | 8 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `collabStore` 模块私有（`readBrokerDom()`）：组标识和端口经 `bindCollabDom` 登记的读法现读（契约 C10） |
+| `collabReadAssignDom` | 2117 | 20 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `collabStore` 模块私有（`readAssignDom()`）：地址输入框和库勾选框经 `bindCollabDom` 登记的读法现读（契约 C10） |
+| `collabPatchBrokerMsg` | 2137 | 11 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `collabStore` 模块私有（`patchBrokerMsg()`）：算出提示写进 `s.brokerMsg`，由向导画 |
 | `collabFillSteps` | 2148 | 8 | 重写 | 拼 HTML；经由调用：碰 DOM、存储或网络 |  |
 | `collabOpShow` | 2156 | 7 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
-| `collabOpSync` | 2163 | 13 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `collabOpCancel` | 2176 | 4 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `collabOpOpenDissolve` | 2180 | 25 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML |  |
-| `collabOpOpenRemove` | 2205 | 21 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
-| `collabOpOpenRotate` | 2226 | 19 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
-| `collabOpOk` | 2245 | 11 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
-| `collabFillHosts` | 2256 | 8 | 改签名 | 读写顶层状态 |  |
-| `collabMakeDraft` | 2264 | 34 | 改签名 | 读写顶层状态 |  |
-| `collabLoadDbnums` | 2298 | 18 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
-| `collabEnsureDbnums` | 2316 | 8 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
-| `collabProbeSite` | 2324 | 53 | 重写 | 经由调用：读环境值、读写顶层状态、碰 DOM、存储或网络 |  |
-| `collabProbeServer` | 2377 | 37 | 重写 | 经由调用：读环境值、读写顶层状态、碰 DOM、存储或网络 |  |
-| `collabRefreshEntry` | 2414 | 14 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
-| `collabRefreshFleet` | 2428 | 18 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
-| `collabSend` | 2446 | 7 | 重写 | 经由调用：读写顶层状态、读环境值、碰 DOM、存储或网络 |  |
-| `collabIo` | 2453 | 14 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
-| `collabStartPrecheck` | 2467 | 21 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
-| `collabStartDeploy` | 2488 | 22 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
-| `collabServerCapsOf` | 2510 | 11 | 改签名 | 读写顶层状态 |  |
-| `collabReadSnap` | 2521 | 32 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络 |  |
-| `collabWaitConverge` | 2553 | 31 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
-| `collabReadBroker` | 2584 | 10 | 重写 | 经由调用：读写顶层状态、读环境值、碰 DOM、存储或网络 |  |
-| `collabRefreshStatus` | 2594 | 24 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
-| `collabRefreshLiveOnly` | 2619 | 56 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
-| `collabStatusPlan` | 2675 | 31 | 改签名 | 读写顶层状态；经由调用：读环境值 |  |
-| `collabBrokerBase` | 2706 | 7 | 改签名 | 读写顶层状态、读环境值 |  |
-| `collabRunOpList` | 2713 | 9 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
-| `collabGoWizard` | 2722 | 14 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
-| `collabGoStatus` | 2736 | 11 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
-| `collabOnAct` | 2747 | 154 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
-| `collabNext` | 2901 | 42 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
-| `collabConfirmDeploy` | 2943 | 12 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
-| `collabRetryFrom` | 2955 | 8 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 |  |
-| `collabRotate` | 2963 | 9 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
-| `collabBroadcast` | 2972 | 13 | 重写 | 经由调用：读写顶层状态、读环境值、碰 DOM、存储或网络、拼 HTML |  |
-| `collabRemove` | 2985 | 15 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
-| `collabDissolve` | 3000 | 19 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
-| `collabRetryInbox` | 3019 | 26 | 重写 | 经由调用：读写顶层状态、读环境值、拼 HTML、碰 DOM、存储或网络 |  |
-| `collabRetryMemberDead` | 3045 | 10 | 重写 | 经由调用：读写顶层状态、读环境值、拼 HTML、碰 DOM、存储或网络 |  |
-| `collabSelectedEdge` | 3055 | 7 | 改签名 | 读写顶层状态 |  |
-| `collabRetrySelected` | 3062 | 12 | 重写 | 经由调用：读写顶层状态、读环境值、拼 HTML、碰 DOM、存储或网络 |  |
-| `collabPushLocations` | 3074 | 16 | 重写 | 经由调用：读写顶层状态、读环境值、拼 HTML、碰 DOM、存储或网络 |  |
-| `collabCover` | 3090 | 23 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 |  |
-| `collabToggleDoctor` | 3113 | 19 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
-| `collabCopyFw` | 3132 | 12 | 重写 | 读环境值；经由调用：读写顶层状态、拼 HTML、碰 DOM、存储或网络 |  |
-| `collabOnField` | 3144 | 20 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML |  |
-| `collabOnDb` | 3164 | 13 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络 |  |
-| `enterCollab` | 3177 | 9 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
-| `collabLiveTick` | 3186 | 6 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值、拼 HTML |  |
-| `collabTick` | 3192 | 11 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值、拼 HTML |  |
-| `collabBoot` | 3203 | 31 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `collabOpSync` | 2163 | 13 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `collabStore.opOkOn()`（确定按钮能不能点，解散时现读页面上的输入框）和 `collabStore.opSync()`（重画） |
+| `collabOpCancel` | 2176 | 4 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `collabStore.opCancel`（收起弹窗走 `uiStore.hideModal`） |
+| `collabOpOpenDissolve` | 2180 | 25 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML | `collabStore.opOpenDissolve`（标题、步骤、确定按钮写进 `s.op`，打开走 `uiStore.showModal`） |
+| `collabOpOpenRemove` | 2205 | 21 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 | `collabStore.opOpenRemove`（同上） |
+| `collabOpOpenRotate` | 2226 | 19 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 | `collabStore.opOpenRotate`（同上） |
+| `collabOpOk` | 2245 | 11 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML | `collabStore.opOk` |
+| `collabFillHosts` | 2256 | 8 | 改签名 | 读写顶层状态 | `domain/collabPlan.js`（手写段，参数改为 `(collabDraft, collabFleet)`） |
+| `collabMakeDraft` | 2264 | 34 | 改签名 | 读写顶层状态 | `domain/collabPlan.js`（手写段，参数改为 `(project, mode, collabSecrets)`），返回新草稿和要留的密钥；`collabStore` 模块私有的 `makeDraft()` 写回状态并清掉预检、下发、收敛的结果 |
+| `collabLoadDbnums` | 2298 | 18 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML | `collabStore` 模块私有（`loadDbnums()`，读完 `render()`） |
+| `collabEnsureDbnums` | 2316 | 8 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML | `collabStore` 模块私有（`ensureDbnums()`） |
+| `collabProbeSite` | 2324 | 53 | 重写 | 经由调用：读环境值、读写顶层状态、碰 DOM、存储或网络 | `collabStore` 模块私有（`probeSite()`） |
+| `collabProbeServer` | 2377 | 37 | 重写 | 经由调用：读环境值、读写顶层状态、碰 DOM、存储或网络 | `collabStore` 模块私有（`probeServer()`） |
+| `collabRefreshEntry` | 2414 | 14 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML | `collabStore.refreshEntry`（页签显隐写进 `collabStore.tabVisible`） |
+| `collabRefreshFleet` | 2428 | 18 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML | `collabStore.refreshFleet` |
+| `collabSend` | 2446 | 7 | 重写 | 经由调用：读写顶层状态、读环境值、碰 DOM、存储或网络 | `collabStore` 模块私有（`send()`） |
+| `collabIo` | 2453 | 14 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 | `collabStore` 模块私有（`io()`） |
+| `collabStartPrecheck` | 2467 | 21 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 | `collabStore.startPrecheck` |
+| `collabStartDeploy` | 2488 | 22 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 | `collabStore.startDeploy` |
+| `collabServerCapsOf` | 2510 | 11 | 改签名 | 读写顶层状态 | `domain/collabPlan.js`（手写段，参数改为 `({ collabFleet, agentInfo }, member)`） |
+| `collabReadSnap` | 2521 | 32 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络 | `collabStore` 模块私有（`readSnap()`） |
+| `collabWaitConverge` | 2553 | 31 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML | `collabStore` 模块私有（`waitConverge()`） |
+| `collabReadBroker` | 2584 | 10 | 重写 | 经由调用：读写顶层状态、读环境值、碰 DOM、存储或网络 | `collabStore` 模块私有（`readBroker()`） |
+| `collabRefreshStatus` | 2594 | 24 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML | `collabStore.refreshStatus` |
+| `collabRefreshLiveOnly` | 2619 | 56 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML | `collabStore.refreshLiveOnly`（保持 legacy-changes L10 的表现） |
+| `collabStatusPlan` | 2675 | 31 | 改签名 | 读写顶层状态；经由调用：读环境值 | `domain/collabPlan.js`（手写段，参数改为 `({ collabProjects, collabGroupKey, collabFleet, collabSecrets, location })`）；`collabStore.statusPlan()` |
+| `collabBrokerBase` | 2706 | 7 | 改签名 | 读写顶层状态、读环境值 | `domain/collabPlan.js`（手写段，参数改为 `({ collabFleet, location }, group)`） |
+| `collabRunOpList` | 2713 | 9 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 | `collabStore` 模块私有（`runOpList()`） |
+| `collabGoWizard` | 2722 | 14 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 | `collabStore.goWizard` |
+| `collabGoStatus` | 2736 | 11 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 | `collabStore.goStatus` |
+| `collabOnAct` | 2747 | 154 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML | `collabStore.onAct(act, ctx)`：按钮和它外层的 data-* 由视图取好传进来，带 aria-disabled 的按钮由视图先拦掉（和旧的委托一样） |
+| `collabNext` | 2901 | 42 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 | `collabStore.next` |
+| `collabConfirmDeploy` | 2943 | 12 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 | `collabStore.confirmDeploy` |
+| `collabRetryFrom` | 2955 | 8 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 | `collabStore.retryFrom` |
+| `collabRotate` | 2963 | 9 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML | `collabStore.rotate` |
+| `collabBroadcast` | 2972 | 13 | 重写 | 经由调用：读写顶层状态、读环境值、碰 DOM、存储或网络、拼 HTML | `collabStore.broadcast` |
+| `collabRemove` | 2985 | 15 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML | `collabStore.remove` |
+| `collabDissolve` | 3000 | 19 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML | `collabStore.dissolve` |
+| `collabRetryInbox` | 3019 | 26 | 重写 | 经由调用：读写顶层状态、读环境值、拼 HTML、碰 DOM、存储或网络 | `collabStore.retryInbox` |
+| `collabRetryMemberDead` | 3045 | 10 | 重写 | 经由调用：读写顶层状态、读环境值、拼 HTML、碰 DOM、存储或网络 | `collabStore.retryMemberDead` |
+| `collabSelectedEdge` | 3055 | 7 | 改签名 | 读写顶层状态 | `domain/collabPlan.js`（手写段，参数改为 `({ collabTopoSel, collabTopoCache })`） |
+| `collabRetrySelected` | 3062 | 12 | 重写 | 经由调用：读写顶层状态、读环境值、拼 HTML、碰 DOM、存储或网络 | `collabStore.retrySelected` |
+| `collabPushLocations` | 3074 | 16 | 重写 | 经由调用：读写顶层状态、读环境值、拼 HTML、碰 DOM、存储或网络 | `collabStore.pushLocations` |
+| `collabCover` | 3090 | 23 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 | `collabStore.cover` |
+| `collabToggleDoctor` | 3113 | 19 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML | `collabStore.toggleDoctor` |
+| `collabCopyFw` | 3132 | 12 | 重写 | 读环境值；经由调用：读写顶层状态、拼 HTML、碰 DOM、存储或网络 | `collabStore.copyFw`（和旧实现一样只用 `navigator.clipboard`，写不进去让人自己复制） |
+| `collabOnField` | 3144 | 20 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML | `collabStore.onField` |
+| `collabOnDb` | 3164 | 13 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络 | `collabStore.onDb`（勾选框外层的高亮由视图跟着勾选框画） |
+| `enterCollab` | 3177 | 9 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 | `collabStore.enter`（`boot()` 里登记给 `uiStore.onEnterView('collab', …)`） |
+| `collabLiveTick` | 3186 | 6 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值、拼 HTML | `collabStore.liveTick` |
+| `collabTick` | 3192 | 11 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值、拼 HTML | `collabStore.tick` |
+| `collabBoot` | 3203 | 31 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML | `collabStore.boot`（点击、输入的委托在视图里） |
 
 ## j2-collab-topo.js（12 个）
 
@@ -833,9 +833,9 @@
 | `liveFallback` | 29 | 88 | 照搬 |  | `domain/collabLive.js` |
 | `liveMerge` | 119 | 609 | 照搬 |  | `domain/collabLive.js` |
 | `liveEvents` | 730 | 175 | 照搬 |  | `domain/collabLive.js` |
-| `collabReducedMotion` | 914 | 7 | 改签名 | 读环境值 |  |
-| `collabClearReplayTimers` | 923 | 6 | 改签名 | 读写顶层状态 |  |
-| `collabScheduleSyntheticReplay` | 931 | 51 | 重写 | 读写顶层状态；经由调用：读环境值、拼 HTML、碰 DOM、存储或网络 |  |
+| `collabReducedMotion` | 914 | 7 | 改签名 | 读环境值 | `collabStore` 模块私有（`reducedMotion()`） |
+| `collabClearReplayTimers` | 923 | 6 | 改签名 | 读写顶层状态 | `collabStore` 模块私有（`clearReplayTimers()`） |
+| `collabScheduleSyntheticReplay` | 931 | 51 | 重写 | 读写顶层状态；经由调用：读环境值、拼 HTML、碰 DOM、存储或网络 | `collabStore` 模块私有（`scheduleSyntheticReplay()`，每帧 `render()`） |
 | `collabFmtBytes` | 983 | 7 | 照搬 |  | `domain/collabLive.js` |
 | `collabLiveSideHtml` | 992 | 69 | 重写 | 拼 HTML、读写顶层状态 |  |
 | `collabLiveBarHtml` | 1063 | 24 | 重写 | 拼 HTML、读写顶层状态 |  |
