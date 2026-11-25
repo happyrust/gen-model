@@ -27,6 +27,8 @@
 
 结果在 -Out：每个场景一份 <场景>.log（走查输出）和 <场景>.reqlog.jsonl（请求记录），shots\<轮>\ 里是截图，
 dom\<轮>\ 里是场景让存的页面结构（文本），另有 summary.txt。
+每个场景还有 <场景>.netlog.jsonl（页面发出的全部请求，核对 SC-1）和 <场景>.storage.json（走完时浏览器存储里的键、密钥有没有落进去，
+核对 SC-8），都是 web-walk.js 记的，不含查询串、请求体和存储里的值。
 全部通过退出码 0，有不符的退出码 1，环境没备好退出码 2。
 
 只动自己起的进程：模拟代理按「程序就是 -ExeDir 里那个、命令行带这个 -Root（或 -Root2、-Root3）」来认，浏览器按「命令行带本次的资料夹」来认。
@@ -261,7 +263,9 @@ try {
                     '--run', $runBase, '--mock-root', $Root, '--agent-port', "$Port",
                     '--shots', (Join-Path $Out "shots\$round"),
                     '--dom', (Join-Path $Out "dom\$round"),
-                    '--reqlog', (Join-Path $Out "$name.reqlog.jsonl"))
+                    '--reqlog', (Join-Path $Out "$name.reqlog.jsonl"),
+                    '--netlog', (Join-Path $Out "$name.netlog.jsonl"),
+                    '--storage', (Join-Path $Out "$name.storage.json"))
                 if ($PageUrl -ne $agentUrl) { $walkArgs += @('--var', "AGENT_URL=$PageUrl") }
                 # 场景里用 ${AGENT2_PORT}、${AGENT3_PORT} 连另外两台
                 if ($round -eq 'collab') { $walkArgs += @('--var', "AGENT2_PORT=$Port2", '--var', "AGENT3_PORT=$Port3") }
