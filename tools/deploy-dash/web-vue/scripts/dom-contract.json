@@ -9,17 +9,17 @@
     {
       "id": "btn-open-upgrade",
       "milestone": "M2",
-      "done": false
+      "done": true
     },
     {
       "id": "btn-pkg-compare",
       "milestone": "M2",
-      "done": false
+      "done": true
     },
     {
       "id": "btn-refresh-versions",
       "milestone": "M2",
-      "done": false
+      "done": true
     },
     {
       "id": "btn-site-done",
@@ -89,7 +89,7 @@
     {
       "id": "cmp-server-select",
       "milestone": "M2",
-      "done": false
+      "done": true
     },
     {
       "id": "confirm-body",
@@ -179,12 +179,12 @@
     {
       "id": "services-card",
       "milestone": "M2",
-      "done": false
+      "done": true
     },
     {
       "id": "services-tbody",
       "milestone": "M2",
-      "done": false
+      "done": true
     },
     {
       "id": "site-code",
@@ -449,27 +449,27 @@
     {
       "id": "wd-desc",
       "milestone": "M2",
-      "done": false
+      "done": true
     },
     {
       "id": "wd-switch",
       "milestone": "M2",
-      "done": false
+      "done": true
     },
     {
       "id": "wd-toggle",
       "milestone": "M2",
-      "done": false
+      "done": true
     }
   ],
   "dataAttrs": [
     {
       "name": "data-act",
-      "done": false
+      "done": true
     },
     {
       "name": "data-pop-act",
-      "done": false
+      "done": true
     },
     {
       "name": "data-site",
@@ -477,7 +477,7 @@
     },
     {
       "name": "data-svc",
-      "done": false
+      "done": true
     },
     {
       "name": "data-upgrade-key",
@@ -535,7 +535,7 @@
     },
     {
       "name": "st-pill",
-      "done": false
+      "done": true
     },
     {
       "name": "toast",
@@ -547,7 +547,7 @@
     },
     {
       "name": "wd-line",
-      "done": false
+      "done": true
     },
     {
       "name": "why",
