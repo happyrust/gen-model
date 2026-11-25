@@ -1,0 +1,654 @@
+//! PBS 树全量重建（计划 `.planning/2026-11-25-pbs-tree`）：一道门、一份回执、清理那一笔事务。
+//!
+//! 重建是「先清后建」：一笔事务清掉 `pbs` / `pbs_owner` / `pdms_major`，再逐段调 vendor 现成的生成函数从头建。
+//! 接口触发（`POST /api/v1/pbs/rebuild`）与启动开关（`rebuild_ssc_tree`）走同一道门、同一份回执。
+//!
+//! 回执两处：进程内一份给 `/api/v1/health → pbs`；库里一份在 `pbs_build:main.receipt`，存整段 JSON 文本
+//! （与 `room_build:main.reinit_receipt` 同一种存法），重启后读回。「没数」与「0」分开：数不出来的那一格是 `null`。
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{OnceLock, PoisonError, RwLock};
+
+use aios_core::options::DbOption;
+use serde::{Deserialize, Serialize};
+use surrealdb::Surreal;
+use surrealdb::engine::any::Any;
+
+/// 接口触发（`POST /api/v1/pbs/rebuild`）。
+pub(crate) const TRIGGER_API: &str = "api";
+/// 启动开关 `rebuild_ssc_tree` 触发。
+pub(crate) const TRIGGER_STARTUP: &str = "startup";
+
+const INTERRUPTED_AT_READ_BACK: &str = "进程在这一次做完之前没了（重启后从库里读回）";
+const DROPPED_UNSETTLED: &str = "没走到收尾就中断了";
+
+// ---------------------------------------------------------------------------
+// 门
+// ---------------------------------------------------------------------------
+
+static REBUILDING: AtomicBool = AtomicBool::new(false);
+
+/// 占到门的凭据。拿着它的那一趟走完（`Drop`）门才重开；panic 展开走同一条路。
+pub(crate) struct PbsTicket {
+    gate: &'static AtomicBool,
+}
+
+impl Drop for PbsTicket {
+    fn drop(&mut self) {
+        self.gate.store(false, Ordering::Release);
+    }
+}
+
+/// 占门。`None` = 已经有一趟在做：接口回 409 `updating`，启动那一趟跳过。
+pub(crate) fn try_begin() -> Option<PbsTicket> {
+    try_begin_in(&REBUILDING)
+}
+
+fn try_begin_in(gate: &'static AtomicBool) -> Option<PbsTicket> {
+    gate.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok()
+        .map(|_| PbsTicket { gate })
+}
+
+/// 此刻有没有一趟在做。读接口据此回「重建中」的空树，免得读到半棵。
+pub(crate) fn is_running() -> bool {
+    REBUILDING.load(Ordering::Acquire)
+}
+
+// ---------------------------------------------------------------------------
+// 配置
+// ---------------------------------------------------------------------------
+
+static DB_OPTION: OnceLock<DbOption> = OnceLock::new();
+
+/// 启动时存下 `run_app` 实际用的那份配置（套过资产根、含环境变量覆盖）。接口触发一律用它：
+/// `aios_core::get_db_option()` 只读配置文件，和这份可能不一致。
+pub(crate) fn install_db_option(option: &DbOption) {
+    let _ = DB_OPTION.set(option.clone());
+}
+
+/// 没存过（进程不是经 `run_app` 起来的）是 `None`，接口回 503 `not_ready`。
+pub(crate) fn installed_db_option() -> Option<&'static DbOption> {
+    DB_OPTION.get()
+}
+
+// ---------------------------------------------------------------------------
+// 回执
+// ---------------------------------------------------------------------------
+
+/// 做到哪一段；失败时停在失败的那一段。写出来的名字就是 `/health.pbs.reinit.stage` 的值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum PbsStage {
+    Clear,
+    MajorCode,
+    FixedNode,
+    RoomNode,
+    RoomMajorNode,
+    ElementNode,
+    Done,
+}
+
+impl PbsStage {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Clear => "clear",
+            Self::MajorCode => "major-code",
+            Self::FixedNode => "fixed-node",
+            Self::RoomNode => "room-node",
+            Self::RoomMajorNode => "room-major-node",
+            Self::ElementNode => "element-node",
+            Self::Done => "done",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PbsStatus {
+    Running,
+    Done,
+    Failed,
+}
+
+/// 三张表的行数。`None` = 没数到，不是 0。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TableCounts {
+    pub pbs: Option<u64>,
+    pub edges: Option<u64>,
+    pub major: Option<u64>,
+}
+
+impl TableCounts {
+    const ZERO: Self = Self {
+        pbs: Some(0),
+        edges: Some(0),
+        major: Some(0),
+    };
+
+    /// `after` 比 `self` 多出来的行数；两边有一边没数到，那一格就是没数到。
+    fn added_by(self, after: Self) -> Self {
+        let diff = |before: Option<u64>, after: Option<u64>| {
+            before.zip(after).map(|(before, after)| after.saturating_sub(before))
+        };
+        Self {
+            pbs: diff(self.pbs, after.pbs),
+            edges: diff(self.edges, after.edges),
+            major: diff(self.major, after.major),
+        }
+    }
+}
+
+/// 一段做完记一笔：这一段让三张表各多了多少行、用了多久。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StageCount {
+    pub stage: PbsStage,
+    pub added: TableCounts,
+    pub duration_ms: u64,
+}
+
+/// 回执本体：`/health` 给的、库里存的都是这一份。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PbsReceipt {
+    pub status: PbsStatus,
+    pub trigger: String,
+    pub stage: PbsStage,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    /// 清理那一笔删掉的行数（清理之前各有多少）。清理没提交是 `None`。
+    pub cleared: Option<TableCounts>,
+    /// 最近一次数到的行数：清理提交后归零，之后每段数一次。
+    pub counts: Option<TableCounts>,
+    #[serde(default)]
+    pub stage_counts: Vec<StageCount>,
+    /// 不判失败但要让人看见的事，比如某段一行没写（生成函数写库出错只打印、不返回错误）。
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    pub failed_stage: Option<PbsStage>,
+    pub error: Option<String>,
+}
+
+fn now() -> String {
+    chrono::Local::now().to_rfc3339()
+}
+
+fn receipt_slot() -> &'static RwLock<Option<PbsReceipt>> {
+    static RECEIPT: OnceLock<RwLock<Option<PbsReceipt>>> = OnceLock::new();
+    RECEIPT.get_or_init(|| RwLock::new(None))
+}
+
+/// 最近一次回执（进程内那份）。
+pub(crate) fn latest() -> Option<PbsReceipt> {
+    receipt_slot()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+/// `/api/v1/health → pbs`。只读进程内那份，不查库：`/health` 有时间预算。
+pub(crate) fn health() -> serde_json::Value {
+    health_of(latest().as_ref(), is_running())
+}
+
+fn health_of(receipt: Option<&PbsReceipt>, running: bool) -> serde_json::Value {
+    let status = match receipt.map(|receipt| receipt.status) {
+        _ if running => "running",
+        None => "idle",
+        Some(PbsStatus::Running) => "running",
+        Some(PbsStatus::Done) => "done",
+        Some(PbsStatus::Failed) => "failed",
+    };
+    let reinit = receipt.map_or(serde_json::Value::Null, |receipt| {
+        serde_json::to_value(receipt).unwrap_or_else(
+            |error| serde_json::json!({ "status": "failed", "error": format!("回执渲染失败: {error}") }),
+        )
+    });
+    serde_json::json!({ "status": status, "reinit": reinit })
+}
+
+/// 正在做的这一趟。每记一笔，进程内那份就跟着换，`/health` 随时看得到做到哪了；
+/// [`PbsRun::finish_on`] 定结局并落库。
+pub(crate) struct PbsRun<'a> {
+    slot: &'a RwLock<Option<PbsReceipt>>,
+    receipt: PbsReceipt,
+    settled: bool,
+}
+
+/// 没走到收尾就被放下（panic 展开、后台任务被取消）：进程内那份不许永远停在「进行中」。
+/// 这里落不了库；库里留的是最近一次进段时写下的那份，重启读回时改记失败。
+impl Drop for PbsRun<'_> {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        self.receipt.status = PbsStatus::Failed;
+        self.receipt.failed_stage.get_or_insert(self.receipt.stage);
+        self.receipt.error = Some(match self.receipt.error.take() {
+            Some(error) => format!("{error}；{DROPPED_UNSETTLED}"),
+            None => DROPPED_UNSETTLED.to_owned(),
+        });
+        self.receipt.finished_at = Some(now());
+        self.publish();
+    }
+}
+
+impl PbsRun<'static> {
+    /// 开张：状态「进行中」、停在 `clear`，进程内那份立刻换成这一份。
+    pub(crate) fn open(trigger: &str) -> Self {
+        Self::open_in(receipt_slot(), trigger)
+    }
+}
+
+impl<'a> PbsRun<'a> {
+    fn open_in(slot: &'a RwLock<Option<PbsReceipt>>, trigger: &str) -> Self {
+        let run = Self {
+            slot,
+            receipt: PbsReceipt {
+                status: PbsStatus::Running,
+                trigger: trigger.to_owned(),
+                stage: PbsStage::Clear,
+                started_at: now(),
+                finished_at: None,
+                cleared: None,
+                counts: None,
+                stage_counts: Vec::new(),
+                warnings: Vec::new(),
+                failed_stage: None,
+                error: None,
+            },
+            settled: false,
+        };
+        run.publish();
+        run
+    }
+
+    pub(crate) fn receipt(&self) -> &PbsReceipt {
+        &self.receipt
+    }
+
+    pub(crate) fn enter(&mut self, stage: PbsStage) {
+        self.receipt.stage = stage;
+        self.publish();
+    }
+
+    /// 清理提交了：记下删掉多少，当前行数归零。
+    pub(crate) fn note_cleared(&mut self, cleared: TableCounts) {
+        self.receipt.cleared = Some(cleared);
+        self.receipt.counts = Some(TableCounts::ZERO);
+        self.publish();
+    }
+
+    /// 一段做完：按段后数到的行数记这一段新增多少，并把它作为当前行数。返回这一段的新增。
+    pub(crate) fn note_stage(
+        &mut self,
+        stage: PbsStage,
+        after: TableCounts,
+        duration_ms: u64,
+    ) -> TableCounts {
+        let added = self.receipt.counts.unwrap_or_default().added_by(after);
+        self.receipt.stage_counts.push(StageCount {
+            stage,
+            added,
+            duration_ms,
+        });
+        self.receipt.counts = Some(after);
+        self.publish();
+        added
+    }
+
+    pub(crate) fn note_warning(&mut self, warning: impl Into<String>) {
+        self.receipt.warnings.push(warning.into());
+        self.publish();
+    }
+
+    /// 记一处失败。第一处失败的段就是 `failed_stage`；之后不再往下做，由调用方直接收尾。
+    pub(crate) fn note_failed(&mut self, stage: PbsStage, error: impl Into<String>) {
+        self.receipt.failed_stage.get_or_insert(stage);
+        self.receipt.error = Some(error.into());
+        self.publish();
+    }
+
+    /// 把此刻这份写进库里（进段时调），进程中途没了，重启读回的也说得出停在哪一段。写不进去只打声。
+    pub(crate) async fn checkpoint_on(&self, db: &Surreal<Any>) {
+        if let Err(error) = write_receipt_on(db, &self.receipt).await {
+            eprintln!(
+                "[PBS 重建] 回执写不进库（{} 段；/health 照给）: {error:#}",
+                self.receipt.stage.as_str()
+            );
+        }
+    }
+
+    /// 收尾：有失败就是 `failed`（停在失败的那一段），否则 `done`；落库、换进程内那份。
+    pub(crate) async fn finish_on(mut self, db: &Surreal<Any>) -> PbsReceipt {
+        if self.receipt.failed_stage.is_some() {
+            self.receipt.status = PbsStatus::Failed;
+        } else {
+            self.receipt.status = PbsStatus::Done;
+            self.receipt.stage = PbsStage::Done;
+        }
+        self.receipt.finished_at = Some(now());
+        self.settled = true;
+        self.checkpoint_on(db).await;
+        self.publish();
+        self.receipt.clone()
+    }
+
+    fn publish(&self) {
+        *self.slot.write().unwrap_or_else(PoisonError::into_inner) = Some(self.receipt.clone());
+    }
+}
+
+pub(crate) async fn write_receipt_on(db: &Surreal<Any>, receipt: &PbsReceipt) -> anyhow::Result<()> {
+    let text = serde_json::to_string(receipt)?;
+    db.query("UPSERT pbs_build:main SET receipt = $receipt;")
+        .bind(("receipt", text))
+        .await?
+        .check()?;
+    Ok(())
+}
+
+/// 读回库里那份回执。没有那一行、那一格不是文本、解析不了，都按「没有」算；只有库读失败才是 `Err`。
+pub(crate) async fn read_receipt_on(db: &Surreal<Any>) -> anyhow::Result<Option<PbsReceipt>> {
+    let mut response = db
+        .query(
+            "SELECT VALUE (IF type::is::string(receipt) THEN receipt ELSE NONE END) FROM pbs_build:main;",
+        )
+        .await?
+        .check()?;
+    let rows: Vec<Option<String>> = response.take(0)?;
+    let Some(text) = rows.into_iter().flatten().next() else {
+        return Ok(None);
+    };
+    match serde_json::from_str(&text) {
+        Ok(receipt) => Ok(Some(receipt)),
+        Err(error) => {
+            eprintln!("[PBS 重建] 库里的回执解析不了，按没有算: {error}");
+            Ok(None)
+        }
+    }
+}
+
+/// 启动时把库里最近一次的回执读回进程，让 `/health.pbs.reinit` 在重启后仍查得到。只读回；
+/// 进程内已有一份（本进程跑过）就不覆盖。
+pub(crate) async fn restore_at_startup() {
+    match read_receipt_on(&aios_core::SUL_DB).await {
+        Ok(Some(receipt)) => {
+            let receipt = as_read_back(receipt);
+            println!(
+                "[PBS 重建] 读回上一次的回执：{} 开始，结局 {:?}",
+                receipt.started_at, receipt.status
+            );
+            receipt_slot()
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_or_insert(receipt);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("[PBS 重建] 读不出上一次的回执（/health 的 pbs.reinit 暂为空）: {error:#}")
+        }
+    }
+}
+
+/// 库里写着「进行中」的那一次，做它的进程已经不在了：改记失败，停在哪一段照留。别的结局原样。
+/// 这样 `/health` 给出的 `running` 只可能来自本进程里活着的那一趟。
+fn as_read_back(mut receipt: PbsReceipt) -> PbsReceipt {
+    if receipt.status == PbsStatus::Running {
+        receipt.status = PbsStatus::Failed;
+        receipt.failed_stage.get_or_insert(receipt.stage);
+        let said = format!("{}（停在 {} 段）", INTERRUPTED_AT_READ_BACK, receipt.stage.as_str());
+        receipt.error = Some(match receipt.error.take() {
+            Some(error) => format!("{error}；{said}"),
+            None => said,
+        });
+    }
+    receipt
+}
+
+// ---------------------------------------------------------------------------
+// 库
+// ---------------------------------------------------------------------------
+
+/// 三张表此刻各有多少行。表还没建算 0。
+pub(crate) async fn count_tables_on(db: &Surreal<Any>) -> anyhow::Result<TableCounts> {
+    let mut response = db
+        .query(
+            "RETURN { \
+               pbs: (SELECT count() FROM pbs GROUP ALL)[0].count ?? 0, \
+               edges: (SELECT count() FROM pbs_owner GROUP ALL)[0].count ?? 0, \
+               major: (SELECT count() FROM pdms_major GROUP ALL)[0].count ?? 0 \
+             };",
+        )
+        .await?
+        .check()?;
+    let counts: Option<TableCounts> = response.take(0)?;
+    Ok(counts.unwrap_or_default())
+}
+
+/// 清理：一笔事务里先数后删三张表，同一笔把这一趟的回执写进 `pbs_build:main`。
+///
+/// 回执与清理同进退：提交了，进程此后没了，重启读回的回执也说得出「清过、没建完」；回滚了，三张表和
+/// 库里的旧回执都原样。事务已提交但计数取不出来不算清理失败：那几格如实留空。
+/// 显式 `db` 参数供隔离测试；生产传 `SUL_DB`。
+pub(crate) async fn clear_pbs_tables_on(
+    db: &Surreal<Any>,
+    running_receipt: &PbsReceipt,
+) -> Result<TableCounts, surrealdb::Error> {
+    let text = serde_json::to_string(running_receipt).expect("pbs receipt serializes");
+    let mut response = db
+        .query(
+            "BEGIN TRANSACTION; \
+             LET $pbs = (SELECT count() FROM pbs GROUP ALL)[0].count ?? 0; \
+             LET $edges = (SELECT count() FROM pbs_owner GROUP ALL)[0].count ?? 0; \
+             LET $major = (SELECT count() FROM pdms_major GROUP ALL)[0].count ?? 0; \
+             DELETE pbs; DELETE pbs_owner; DELETE pdms_major; \
+             UPSERT pbs_build:main SET receipt = $receipt; \
+             RETURN { pbs: $pbs, edges: $edges, major: $major }; \
+             COMMIT TRANSACTION;",
+        )
+        .bind(("receipt", text))
+        .await
+        .and_then(|response| response.check())?;
+    let counted = response.num_statements().saturating_sub(1);
+    let counts = response
+        .take::<Option<TableCounts>>(counted)
+        .unwrap_or_else(|error| {
+            eprintln!("[PBS 重建] 清理已提交，但清理前的行数取不出来（回执里这几格留空）: {error}");
+            None
+        })
+        .unwrap_or_default();
+    Ok(counts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn leaked_gate() -> &'static AtomicBool {
+        Box::leak(Box::new(AtomicBool::new(false)))
+    }
+
+    async fn mem_db(name: &str) -> Surreal<Any> {
+        let db = surrealdb::engine::any::connect("mem://")
+            .await
+            .expect("new isolated memory database");
+        db.use_ns("pbs_rebuild").use_db(name).await.expect("fixture namespace and database");
+        db
+    }
+
+    fn running_receipt() -> PbsReceipt {
+        let slot = RwLock::new(None);
+        let run = PbsRun::open_in(&slot, TRIGGER_API);
+        let receipt = run.receipt().clone();
+        std::mem::forget(run);
+        receipt
+    }
+
+    #[test]
+    fn the_gate_admits_one_run_at_a_time_and_reopens_when_the_ticket_drops() {
+        let gate = leaked_gate();
+        let ticket = try_begin_in(gate).expect("门空着，占得到");
+        assert!(try_begin_in(gate).is_none(), "第一趟还在，第二趟占不到");
+        drop(ticket);
+        assert!(try_begin_in(gate).is_some(), "票据放下后门重开");
+    }
+
+    #[test]
+    fn the_gate_reopens_when_the_run_panics() {
+        let gate = leaked_gate();
+        let unwound = std::panic::catch_unwind(|| {
+            let _ticket = try_begin_in(gate).expect("门空着");
+            panic!("生成函数里的 unwrap");
+        });
+        assert!(unwound.is_err());
+        assert!(try_begin_in(gate).is_some(), "panic 展开也放门");
+    }
+
+    #[test]
+    fn health_says_idle_running_done_or_failed() {
+        let idle = health_of(None, false);
+        assert_eq!(idle["status"], "idle");
+        assert!(idle["reinit"].is_null(), "从没跑过是 null");
+
+        let mut receipt = running_receipt();
+        assert_eq!(health_of(Some(&receipt), true)["status"], "running");
+        assert_eq!(health_of(None, true)["status"], "running", "门在跑就是 running");
+
+        receipt.status = PbsStatus::Done;
+        receipt.stage = PbsStage::Done;
+        let done = health_of(Some(&receipt), false);
+        assert_eq!(done["status"], "done");
+        assert_eq!(done["reinit"]["trigger"], "api");
+        assert_eq!(done["reinit"]["stage"], "done");
+
+        receipt.status = PbsStatus::Failed;
+        receipt.stage = PbsStage::RoomMajorNode;
+        receipt.failed_stage = Some(PbsStage::RoomMajorNode);
+        let failed = health_of(Some(&receipt), false);
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["reinit"]["failed_stage"], "room-major-node");
+    }
+
+    #[test]
+    fn a_stage_records_what_it_added_and_unknown_counts_stay_unknown() {
+        let slot = RwLock::new(None);
+        let mut run = PbsRun::open_in(&slot, TRIGGER_API);
+        run.note_cleared(TableCounts { pbs: Some(9), edges: Some(8), major: Some(7) });
+        let after = TableCounts { pbs: Some(14), edges: Some(13), major: Some(0) };
+        let added = run.note_stage(PbsStage::FixedNode, after, 5);
+        assert_eq!(added, after, "清理后从零起算");
+        let partial = TableCounts { pbs: Some(20), edges: None, major: Some(0) };
+        let added = run.note_stage(PbsStage::RoomNode, partial, 5);
+        assert_eq!(added, TableCounts { pbs: Some(6), edges: None, major: Some(0) });
+        let shown = slot.read().unwrap().clone().expect("进程内那份跟着换");
+        assert_eq!(shown.stage_counts.len(), 2);
+        assert_eq!(shown.cleared, Some(TableCounts { pbs: Some(9), edges: Some(8), major: Some(7) }));
+        run.settled = true;
+    }
+
+    #[test]
+    fn a_run_dropped_before_finishing_reads_failed_not_running() {
+        let slot = RwLock::new(None);
+        {
+            let mut run = PbsRun::open_in(&slot, TRIGGER_STARTUP);
+            run.enter(PbsStage::ElementNode);
+        }
+        let shown = slot.read().unwrap().clone().expect("还在");
+        assert_eq!(shown.status, PbsStatus::Failed);
+        assert_eq!(shown.failed_stage, Some(PbsStage::ElementNode));
+        assert!(shown.error.as_deref().is_some_and(|error| error.contains(DROPPED_UNSETTLED)));
+        assert!(shown.finished_at.is_some());
+    }
+
+    #[test]
+    fn a_running_receipt_read_back_after_restart_is_failed_at_its_stage() {
+        let mut receipt = running_receipt();
+        receipt.stage = PbsStage::RoomNode;
+        let read_back = as_read_back(receipt);
+        assert_eq!(read_back.status, PbsStatus::Failed);
+        assert_eq!(read_back.failed_stage, Some(PbsStage::RoomNode));
+        let error = read_back.error.expect("点名原因");
+        assert!(error.contains(INTERRUPTED_AT_READ_BACK) && error.contains("room-node"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_receipt_round_trips_through_the_database_as_text() {
+        let db = mem_db("round_trip").await;
+        assert_eq!(read_receipt_on(&db).await.unwrap(), None, "没有那一行就是没有");
+        let mut receipt = running_receipt();
+        receipt.error = Some("路径 D:\\x\\专业分类.xlsx 里的 'quote' \"dq\"".to_owned());
+        receipt.warnings.push("room-node 一行没写".to_owned());
+        write_receipt_on(&db, &receipt).await.unwrap();
+        assert_eq!(read_receipt_on(&db).await.unwrap(), Some(receipt));
+    }
+
+    #[tokio::test]
+    async fn finishing_a_run_persists_the_settled_receipt() {
+        let db = mem_db("finish").await;
+        let slot = RwLock::new(None);
+        let mut run = PbsRun::open_in(&slot, TRIGGER_API);
+        run.note_failed(PbsStage::MajorCode, "缺 resource/专业分类.xlsx");
+        let settled = run.finish_on(&db).await;
+        assert_eq!(settled.status, PbsStatus::Failed);
+        assert_eq!(settled.failed_stage, Some(PbsStage::MajorCode));
+        assert_eq!(read_receipt_on(&db).await.unwrap(), Some(settled.clone()));
+        assert_eq!(slot.read().unwrap().clone(), Some(settled));
+    }
+
+    #[tokio::test]
+    async fn clearing_counts_then_deletes_all_three_tables_and_writes_the_receipt_in_one_go() {
+        let db = mem_db("clear").await;
+        db.query(
+            "CREATE pbs:0 SET name = '/*'; CREATE pbs:1 SET name = '一号机组'; \
+             RELATE pbs:1->pbs_owner:[pbs:0, 0]->pbs:0; \
+             CREATE pdms_major:1 SET noun = 'SITE'; CREATE pdms_major:2 SET noun = 'ZONE';",
+        )
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+        assert_eq!(
+            count_tables_on(&db).await.unwrap(),
+            TableCounts { pbs: Some(2), edges: Some(1), major: Some(2) }
+        );
+        let receipt = running_receipt();
+        let cleared = clear_pbs_tables_on(&db, &receipt).await.unwrap();
+        assert_eq!(cleared, TableCounts { pbs: Some(2), edges: Some(1), major: Some(2) });
+        assert_eq!(count_tables_on(&db).await.unwrap(), TableCounts::ZERO);
+        assert_eq!(read_receipt_on(&db).await.unwrap(), Some(receipt));
+    }
+
+    #[tokio::test]
+    async fn clearing_empty_or_missing_tables_counts_zero() {
+        let db = mem_db("clear_empty").await;
+        let cleared = clear_pbs_tables_on(&db, &running_receipt()).await.unwrap();
+        assert_eq!(cleared, TableCounts::ZERO);
+    }
+
+    #[tokio::test]
+    async fn a_clear_that_cannot_commit_leaves_the_tables_and_the_old_receipt() {
+        let db = mem_db("clear_rollback").await;
+        let old = running_receipt();
+        write_receipt_on(&db, &old).await.unwrap();
+        db.query(
+            "CREATE pbs:0 SET name = '/*'; CREATE pdms_major:1 SET noun = 'SITE'; \
+             DEFINE FIELD receipt ON pbs_build ASSERT $value = NONE OR $value CONTAINS 'old';",
+        )
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+        let mut fresh = running_receipt();
+        fresh.trigger = "fresh".to_owned();
+        assert!(
+            clear_pbs_tables_on(&db, &fresh).await.is_err(),
+            "回执写不进去，整笔不提交"
+        );
+        assert_eq!(
+            count_tables_on(&db).await.unwrap(),
+            TableCounts { pbs: Some(1), edges: Some(0), major: Some(1) },
+            "没提交就什么都没删"
+        );
+        assert_eq!(read_receipt_on(&db).await.unwrap(), Some(old));
+    }
+}
