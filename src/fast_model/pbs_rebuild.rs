@@ -612,7 +612,7 @@ fn verdict_of(stage: PbsStage, added: TableCounts) -> Verdict {
         return Verdict::Wrote;
     }
     let said = format!(
-        "{} 段 {} 一行没写进去（生成函数写库出错只打印、不返回错误，看后端日志）",
+        "{} 段 {} 一行没写：要么项目里没有这一段的输入，要么写库出错被吞（vendor 只打印、不返回错误），看后端日志",
         stage.as_str(),
         empty.join(" / ")
     );
@@ -837,7 +837,7 @@ mod tests {
         assert!(matches!(verdict_of(PbsStage::ElementNode, zero), Verdict::Warn(_)));
         assert!(matches!(verdict_of(PbsStage::MajorCode, zero), Verdict::Warn(_)));
         assert_eq!(verdict_of(PbsStage::MajorCode, some), Verdict::Warn(
-            "major-code 段 pdms_major 一行没写进去（生成函数写库出错只打印、不返回错误，看后端日志）".to_owned()
+            "major-code 段 pdms_major 一行没写：要么项目里没有这一段的输入，要么写库出错被吞（vendor 只打印、不返回错误），看后端日志".to_owned()
         ));
         assert_eq!(
             verdict_of(PbsStage::FixedNode, TableCounts::default()),
