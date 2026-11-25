@@ -6,7 +6,8 @@
     "milestones.<名字>.scenarios.<场景>：这份场景在这个里程碑只做了一部分时写。required 列出现在就必须通过的断言；skip 写原因，整份先不看。不写就是整份都不能比基线差。",
     "milestones.<名字>.shots：超出容差的截图逐张登记原因（SC-6）。键是「轮/文件名」，整轮都还没做到时可以写「轮/*」。没登记的超差算不过。",
     "milestones.<名字>.dom：和基线不一样的页面结构（场景里 dom 操作存下的）逐份登记原因，键的写法和 shots 一样。没登记的不一样算不过。基线里没有结构记录的轮不比。",
-    "reqlog.<场景>：这份场景请求对拍的额外规则。ignoreBody 列出请求体里每次都变的字段（时间戳一类），只比有没有这个键、不比值（reqlog-diff.js 的 --ignore-body）；writesByOrigin 为 true 时写请求按发往哪台分串比先后（--writes-by-origin，页面同时给几台发请求时用）。walk-baseline.ps1 核对两遍、walk-verdict.js 对拍新页面都照它。"
+    "reqlog.<场景>：这份场景请求对拍的额外规则。ignoreBody 列出请求体里每次都变的字段（时间戳一类），只比有没有这个键、不比值（reqlog-diff.js 的 --ignore-body）；writesByOrigin 为 true 时写请求按发往哪台分串比先后（--writes-by-origin，页面同时给几台发请求时用）。walk-baseline.ps1 核对两遍、walk-verdict.js 对拍新页面都照它。",
+    "reqlog 里 walk.json 的 database_host：创建站点向导里「数据库 IP」的缺省值，取这台机器当时的网卡地址（domain/servers.js 的 defaultHostIp，照搬），跟着运行环境变。录基线和 M4 出口时是 172.18.0.1；M5 出口时那块虚拟网卡没起来，用旧页面重跑 main 一轮发出的也变成了 192.168.150.15（acceptance/m5-2026-11-25.md），所以只比键、不比值"
   ],
   "rounds": {
     "main": ["walk.json", "walk2.json"],
@@ -19,6 +20,7 @@
     "collab": ["walk-collab.json"]
   },
   "reqlog": {
+    "walk.json": { "ignoreBody": ["database_host"] },
     "walk-collab.json": { "ignoreBody": ["updated_at", "joined_at"], "writesByOrigin": true }
   },
   "baseline": "../../../specs/048-deploy-dash-vue/acceptance/baseline",
@@ -106,6 +108,14 @@
         "main/w15-phone.png": "手机宽度（390）下顶栏只有 6 个页签，放得下，页签被拉宽；旧页面 7 个页签把页面撑到 400（legacy-changes.md 的 L1），整页的排布跟着不同。M4 出口时实测：新页面临时插上「异地协同」页签同样是 400 / 390，M5 做完这个页签以后和旧页面一样",
         "main/w19c-back-default.png": "顶栏页签还缺「异地协同」（M5 做）。另外旧页面这张上多一个侧栏第一个站点的悬停提示：旧页面点站点以后整段重画侧栏，鼠标底下换成了新元素，浏览器补发 mouseover，提示 350 毫秒后出来；新页面侧栏按站点复用按钮，鼠标底下还是原来那个，不补发，提示要等鼠标再动一下才出。M4 出口时实测：截图前旧页面那个按钮已经换了、提示亮着；新页面还是原来那个、提示没亮，补发一次 mouseover 提示就出来，写的和旧页面一样",
         "main/w24-jobs-after.png": "顶栏页签还缺「异地协同」（M5 做），后面的页签和右侧的下拉框、按钮错开；任务记录里的开始时刻、用时每次不同"
+      }
+    },
+    "M5": {
+      "rounds": ["shell", "overview", "plantui", "watchdog", "main", "settings", "servers", "collab"],
+      "paths": "^/v1/",
+      "shots": {
+        "main/w03-overview.png": "日志区那几行是模拟代理按运行时刻编出来的，新旧页面从登录到截图的快慢不一样，截到的就不是同几行（两边都是后端来源、格式一样）。基线两遍是同一个页面、同样的快慢，这张图自身的波动只有 0.174%，所以日志一变就超。M4 登记过同一个原因；M5 顶栏页签已经齐了，这次 0.684%（允许 0.674%）只差在日志区",
+        "main/w19c-back-default.png": "旧页面这张上多一个侧栏第一个站点的悬停提示：旧页面点站点以后整段重画侧栏，鼠标底下换成了新元素，浏览器补发 mouseover，提示 350 毫秒后出来；新页面侧栏按站点复用按钮，不补发，提示要等鼠标再动一下才出（M4 出口时实测，见 acceptance/m4-2026-11-25.md）。M5 顶栏页签已经齐了，这次 2.51% 只差在这个提示（M4 时加上缺页签是 3.50%）"
       }
     }
   }
