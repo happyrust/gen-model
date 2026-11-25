@@ -167,84 +167,84 @@
 
 | # | 断言 | 类别 | 涉及的非照搬函数 | 去向 | 状态 |
 |---:|---|---|---|---|---|
-| 74 | CFG_GROUPS 定义存在 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
-| 75 | 设置页有 database 的分组 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
-| 76 | 设置页有 backend 的分组 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
-| 77 | 设置页有 rs_server 的分组 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
-| 78 | 设置页有 frontend 的分组 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
-| 79 | 分组导航能跳到 general | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
-| 80 | 分组导航能跳到 database | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
-| 81 | 分组导航能跳到 backend | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
-| 82 | 分组导航能跳到 rs_server | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
-| 83 | 分组导航能跳到 frontend | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
-| 84 | 设置项 cfg-e3d-root 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
-| 85 | 设置项 cfg-name 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
-| 86 | 设置项 cfg-dir 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
-| 87 | 设置项 cfg-code 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
-| 88 | 设置项 cfg-version 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
-| 89 | 设置项 cfg-mdb 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
-| 90 | 设置项 cfg-db-host 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
-| 91 | 设置项 cfg-port-db 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
-| 92 | 设置项 cfg-db-user 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
-| 93 | 设置项 cfg-db-pass 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
-| 94 | 设置项 cfg-port-be 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
-| 95 | 设置项 cfg-port-rs 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
-| 96 | 设置项 cfg-port-fe 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
-| 97 | 设置项 cfg-loopback 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
-| 98 | 设置项 cfg-guard-box 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
-| 99 | 设置项 cfg-drift-box 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
+| 74 | CFG_GROUPS 定义存在 | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 75 | 设置页有 database 的分组 | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 76 | 设置页有 backend 的分组 | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 77 | 设置页有 rs_server 的分组 | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 78 | 设置页有 frontend 的分组 | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 79 | 分组导航能跳到 general | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 80 | 分组导航能跳到 database | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 81 | 分组导航能跳到 backend | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 82 | 分组导航能跳到 rs_server | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 83 | 分组导航能跳到 frontend | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 84 | 设置项 cfg-e3d-root 只出现一次 | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 85 | 设置项 cfg-name 只出现一次 | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 86 | 设置项 cfg-dir 只出现一次 | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 87 | 设置项 cfg-code 只出现一次 | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 88 | 设置项 cfg-version 只出现一次 | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 89 | 设置项 cfg-mdb 只出现一次 | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 90 | 设置项 cfg-db-host 只出现一次 | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 91 | 设置项 cfg-port-db 只出现一次 | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 92 | 设置项 cfg-db-user 只出现一次 | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 93 | 设置项 cfg-db-pass 只出现一次 | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 94 | 设置项 cfg-port-be 只出现一次 | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 95 | 设置项 cfg-port-rs 只出现一次 | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 96 | 设置项 cfg-port-fe 只出现一次 | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 97 | 设置项 cfg-loopback 只出现一次 | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 98 | 设置项 cfg-guard-box 只出现一次 | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 99 | 设置项 cfg-drift-box 只出现一次 | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
 | 100 | openSvcMenu 有「设置…」并指向本服务 | 改写 | `openSvcMenu` `serviceWebUrl` `safeUrl` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
 | 101 | openSvcMenu「设置…」在「版本与升级…」前面 | 改写* | `openSvcMenu` `serviceWebUrl` `safeUrl` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
 | 102 | openSvcMenu 看着默认站点：「版本与升级…」能点 | 改写* | `openSvcMenu` `serviceWebUrl` `safeUrl` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
 | 103 | openSvcMenu 看着别的站点：「版本与升级…」置灰并说明原因，「设置…」照常 | 改写 | `openSvcMenu` `serviceWebUrl` `safeUrl` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
-| 104 | openServiceConfig 切到设置页 | 改写 | `openServiceConfig` `gotoConfigGroup` `scrollToConfigGroup` 等 4 个 | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
-| 105 | openServiceConfig 滚到 rs-server 分组 | 改写* | `openServiceConfig` `gotoConfigGroup` `scrollToConfigGroup` 等 4 个 | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
-| 106 | openServiceConfig 高亮 rs-server 分组 | 改写* | `openServiceConfig` `gotoConfigGroup` `scrollToConfigGroup` 等 4 个 | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
-| 107 | openServiceConfig 聚焦组里第一个输入框且不再滚动 | 改写* | `openServiceConfig` `gotoConfigGroup` `scrollToConfigGroup` 等 4 个 | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
-| 108 | openServiceConfig 导航亮在 rs-server | 改写* | `openServiceConfig` `gotoConfigGroup` `scrollToConfigGroup` 等 4 个 | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
-| 109 | 已在设置页时不再切页 | 改写 | `openServiceConfig` `gotoConfigGroup` `scrollToConfigGroup` 等 4 个 | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
-| 110 | 已在设置页时直接跳到后端分组 | 改写* | `openServiceConfig` `gotoConfigGroup` `scrollToConfigGroup` 等 4 个 | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
-| 111 | 不认识的分组落到通用 | 改写 | `gotoConfigGroup` `scrollToConfigGroup` `setCfgNavActive` | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
-| 112 | gotoConfigGroup 设置还在读时先不滚 | 改写 | `gotoConfigGroup` | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
-| 113 | gotoConfigGroup 等读取最多等 1.5 秒 | 改写* | `gotoConfigGroup` | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
-| 114 | gotoConfigGroup 读完时又有一次读取在进行，接着等 | 改写* | `gotoConfigGroup` | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
-| 115 | gotoConfigGroup 读完以后才滚 | 改写 | `scrollToConfigGroup` `setCfgNavActive` | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
-| 116 | gotoConfigGroup 已经滚过，1.5 秒到时不再滚一次 | 改写* | `scrollToConfigGroup` `setCfgNavActive` | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
-| 117 | gotoConfigGroup 等过 1.5 秒还没读完也照样滚 | 改写 | `gotoConfigGroup` `scrollToConfigGroup` `setCfgNavActive` | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
-| 118 | gotoConfigGroup 超时滚过以后，读完不再滚一次 | 改写* | `gotoConfigGroup` `scrollToConfigGroup` `setCfgNavActive` | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
-| 119 | 分组按钮包在按钮条里 | 文本 |  | M3：设置页的布局和样式，随设置页一起处置 | 未处置 |
-| 120 | 按钮条吸顶、带底色、让开 --cfg-top | 文本 |  | M3：设置页的布局和样式，随设置页一起处置 | 未处置 |
-| 121 | 跳转落点让开 --cfg-top 和按钮条 | 文本 |  | M3：设置页的布局和样式，随设置页一起处置 | 未处置 |
-| 122 | 设置页底下垫了空白（宽屏、窄屏各一条） | 文本 |  | M3：设置页的布局和样式，随设置页一起处置 | 未处置 |
-| 123 | 进设置页时先量偏移、再按当前位置亮按钮 | 文本 |  | M3：设置页的布局和样式，随设置页一起处置 | 未处置 |
-| 124 | syncCfgOffsets 顶栏不吸顶（宽屏）--cfg-top 写 0 | 改写 | `syncCfgOffsets` | M3：设置页的吸顶偏移和滚动时亮哪个分组，随设置页一起处置 | 未处置 |
-| 125 | syncCfgOffsets 设置页没显示、量不到按钮条时不写 --cfg-bar | 改写* | `syncCfgOffsets` | M3：设置页的吸顶偏移和滚动时亮哪个分组，随设置页一起处置 | 未处置 |
-| 126 | syncCfgOffsets 顶栏吸顶（窄屏）--cfg-top 写它的高度 | 改写 | `syncCfgOffsets` | M3：设置页的吸顶偏移和滚动时亮哪个分组，随设置页一起处置 | 未处置 |
-| 127 | syncCfgOffsets 按钮折成两行时 --cfg-bar 写按钮条的实际高度 | 改写* | `syncCfgOffsets` | M3：设置页的吸顶偏移和滚动时亮哪个分组，随设置页一起处置 | 未处置 |
-| 128 | spyConfigGroups 刚跳到数据库（落点在线内）亮数据库 | 改写 | `spyConfigGroups` `setCfgNavActive` | M3：设置页的吸顶偏移和滚动时亮哪个分组，随设置页一起处置 | 未处置 |
-| 129 | spyConfigGroups 数据库还差 1px 没到线，亮通用 | 改写 | `spyConfigGroups` `setCfgNavActive` | M3：设置页的吸顶偏移和滚动时亮哪个分组，随设置页一起处置 | 未处置 |
-| 130 | spyConfigGroups 谁都没到线时亮第一组 | 改写 | `spyConfigGroups` `setCfgNavActive` | M3：设置页的吸顶偏移和滚动时亮哪个分组，随设置页一起处置 | 未处置 |
-| 131 | spyConfigGroups 后端还占着按钮条下面时亮后端 | 改写 | `spyConfigGroups` `setCfgNavActive` | M3：设置页的吸顶偏移和滚动时亮哪个分组，随设置页一起处置 | 未处置 |
-| 132 | spyConfigGroups 滚到底亮最后一组 | 改写 | `spyConfigGroups` `setCfgNavActive` | M3：设置页的吸顶偏移和滚动时亮哪个分组，随设置页一起处置 | 未处置 |
-| 133 | spyConfigGroups 跳转刚发生的那一会儿不改按钮 | 改写 | `spyConfigGroups` | M3：设置页的吸顶偏移和滚动时亮哪个分组，随设置页一起处置 | 未处置 |
-| 134 | spyConfigGroups 不在设置页时不动 | 改写 | `spyConfigGroups` | M3：设置页的吸顶偏移和滚动时亮哪个分组，随设置页一起处置 | 未处置 |
-| 135 | loadConfig 一开始就记下「正在读」 | 改写 | `loadConfig` `syncCfgOffsets` `spyConfigGroups` | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
-| 136 | loadConfig 没读回来时跳转等着 | 改写 | `gotoConfigGroup` | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
-| 137 | loadConfig 读回来以后先摆提示框、再滚 | 改写 | `renderConfigNameLock` `scrollToConfigGroup` `setCfgNavActive` | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
-| 138 | loadConfig 读完清掉「正在读」 | 改写* | `renderConfigNameLock` `scrollToConfigGroup` `setCfgNavActive` | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
-| 139 | loadConfig 读取失败也放行等着的跳转 | 改写 | `loadConfig` `syncCfgOffsets` `spyConfigGroups` 等 6 个 | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
-| 140 | loadConfig 读取失败也清掉「正在读」 | 改写* | `loadConfig` `syncCfgOffsets` `spyConfigGroups` 等 6 个 | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
-| 141 | loadConfig 读取失败照旧报错 | 改写* | `loadConfig` `syncCfgOffsets` `spyConfigGroups` 等 6 个 | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
-| 142 | loadConfig 前一次读完、后一次还在读：记着的是后一次，跳转接着等 | 改写 | `loadConfig` `syncCfgOffsets` `spyConfigGroups` 等 5 个 | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
-| 143 | loadConfig 最后一次读完才滚 | 改写 | `renderConfigNameLock` `scrollToConfigGroup` `setCfgNavActive` | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
-| 144 | loadConfig 都读完以后「正在读」清掉 | 改写* | `renderConfigNameLock` `scrollToConfigGroup` `setCfgNavActive` | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
-| 145 | saveConfigOnly 先写端口与库配置再写工程参数并跑自检 | 改写 | `saveConfigOnly` `sitePortsClashNow` `loadConfig` 等 6 个 | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
-| 146 | 只保存成功、重新读取完以后，「已保存」的提示还在 | 改写* | `saveConfigOnly` `sitePortsClashNow` `loadConfig` 等 6 个 | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
-| 147 | 只保存后的那次重新读取读完了（「正在读」已清掉） | 改写* | `saveConfigOnly` `sitePortsClashNow` `loadConfig` 等 6 个 | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
-| 148 | saveConfigOnly 房间开关并进 services 请求体 | 改写 | `saveConfigOnly` `sitePortsClashNow` `loadConfig` 等 6 个 | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
-| 149 | saveConfigOnly 改了房间设置：说清什么时候生效 | 文本 |  | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
-| 150 | saveConfigOnly 房间填错：报错、不写 | 改写 | `saveConfigOnly` | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
-| 151 | 平时读取成功照旧清掉提示 | 改写 | `loadConfig` `syncCfgOffsets` `spyConfigGroups` 等 4 个 | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
+| 104 | openServiceConfig 切到设置页 | 改写 | `openServiceConfig` `gotoConfigGroup` `scrollToConfigGroup` 等 4 个 | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 105 | openServiceConfig 滚到 rs-server 分组 | 改写* | `openServiceConfig` `gotoConfigGroup` `scrollToConfigGroup` 等 4 个 | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 106 | openServiceConfig 高亮 rs-server 分组 | 改写* | `openServiceConfig` `gotoConfigGroup` `scrollToConfigGroup` 等 4 个 | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 107 | openServiceConfig 聚焦组里第一个输入框且不再滚动 | 改写* | `openServiceConfig` `gotoConfigGroup` `scrollToConfigGroup` 等 4 个 | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 108 | openServiceConfig 导航亮在 rs-server | 改写* | `openServiceConfig` `gotoConfigGroup` `scrollToConfigGroup` 等 4 个 | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 109 | 已在设置页时不再切页 | 改写 | `openServiceConfig` `gotoConfigGroup` `scrollToConfigGroup` 等 4 个 | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 110 | 已在设置页时直接跳到后端分组 | 改写* | `openServiceConfig` `gotoConfigGroup` `scrollToConfigGroup` 等 4 个 | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 111 | 不认识的分组落到通用 | 改写 | `gotoConfigGroup` `scrollToConfigGroup` `setCfgNavActive` | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 112 | gotoConfigGroup 设置还在读时先不滚 | 改写 | `gotoConfigGroup` | `web-vue/tests/stores/configStore.test.ts`（同名用例，滚到哪一组由用例登记的假 layout 记下） | 已移植 |
+| 113 | gotoConfigGroup 等读取最多等 1.5 秒 | 改写* | `gotoConfigGroup` | `web-vue/tests/stores/configStore.test.ts`（同名用例，滚到哪一组由用例登记的假 layout 记下） | 已移植 |
+| 114 | gotoConfigGroup 读完时又有一次读取在进行，接着等 | 改写* | `gotoConfigGroup` | `web-vue/tests/stores/configStore.test.ts`（同名用例，滚到哪一组由用例登记的假 layout 记下） | 已移植 |
+| 115 | gotoConfigGroup 读完以后才滚 | 改写 | `scrollToConfigGroup` `setCfgNavActive` | `web-vue/tests/stores/configStore.test.ts`（同名用例，滚到哪一组由用例登记的假 layout 记下） | 已移植 |
+| 116 | gotoConfigGroup 已经滚过，1.5 秒到时不再滚一次 | 改写* | `scrollToConfigGroup` `setCfgNavActive` | `web-vue/tests/stores/configStore.test.ts`（同名用例，滚到哪一组由用例登记的假 layout 记下） | 已移植 |
+| 117 | gotoConfigGroup 等过 1.5 秒还没读完也照样滚 | 改写 | `gotoConfigGroup` `scrollToConfigGroup` `setCfgNavActive` | `web-vue/tests/stores/configStore.test.ts`（同名用例，滚到哪一组由用例登记的假 layout 记下） | 已移植 |
+| 118 | gotoConfigGroup 超时滚过以后，读完不再滚一次 | 改写* | `gotoConfigGroup` `scrollToConfigGroup` `setCfgNavActive` | `web-vue/tests/stores/configStore.test.ts`（同名用例，滚到哪一组由用例登记的假 layout 记下） | 已移植 |
+| 119 | 分组按钮包在按钮条里 | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 120 | 按钮条吸顶、带底色、让开 --cfg-top | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 121 | 跳转落点让开 --cfg-top 和按钮条 | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 122 | 设置页底下垫了空白（宽屏、窄屏各一条） | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 123 | 进设置页时先量偏移、再按当前位置亮按钮 | 文本 |  | `web-vue/tests/stores/configStore.test.ts`（同名用例，滚到哪一组由用例登记的假 layout 记下） | 已移植 |
+| 124 | syncCfgOffsets 顶栏不吸顶（宽屏）--cfg-top 写 0 | 改写 | `syncCfgOffsets` | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 125 | syncCfgOffsets 设置页没显示、量不到按钮条时不写 --cfg-bar | 改写* | `syncCfgOffsets` | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 126 | syncCfgOffsets 顶栏吸顶（窄屏）--cfg-top 写它的高度 | 改写 | `syncCfgOffsets` | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 127 | syncCfgOffsets 按钮折成两行时 --cfg-bar 写按钮条的实际高度 | 改写* | `syncCfgOffsets` | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 128 | spyConfigGroups 刚跳到数据库（落点在线内）亮数据库 | 改写 | `spyConfigGroups` `setCfgNavActive` | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 129 | spyConfigGroups 数据库还差 1px 没到线，亮通用 | 改写 | `spyConfigGroups` `setCfgNavActive` | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 130 | spyConfigGroups 谁都没到线时亮第一组 | 改写 | `spyConfigGroups` `setCfgNavActive` | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 131 | spyConfigGroups 后端还占着按钮条下面时亮后端 | 改写 | `spyConfigGroups` `setCfgNavActive` | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 132 | spyConfigGroups 滚到底亮最后一组 | 改写 | `spyConfigGroups` `setCfgNavActive` | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 133 | spyConfigGroups 跳转刚发生的那一会儿不改按钮 | 改写 | `spyConfigGroups` | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 134 | spyConfigGroups 不在设置页时不动 | 改写 | `spyConfigGroups` | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
+| 135 | loadConfig 一开始就记下「正在读」 | 改写 | `loadConfig` `syncCfgOffsets` `spyConfigGroups` | `web-vue/tests/stores/configStore.test.ts`（同名用例，滚到哪一组由用例登记的假 layout 记下） | 已移植 |
+| 136 | loadConfig 没读回来时跳转等着 | 改写 | `gotoConfigGroup` | `web-vue/tests/stores/configStore.test.ts`（同名用例，滚到哪一组由用例登记的假 layout 记下） | 已移植 |
+| 137 | loadConfig 读回来以后先摆提示框、再滚 | 改写 | `renderConfigNameLock` `scrollToConfigGroup` `setCfgNavActive` | `web-vue/tests/stores/configStore.test.ts`（同名用例，滚到哪一组由用例登记的假 layout 记下） | 已移植 |
+| 138 | loadConfig 读完清掉「正在读」 | 改写* | `renderConfigNameLock` `scrollToConfigGroup` `setCfgNavActive` | `web-vue/tests/stores/configStore.test.ts`（同名用例，滚到哪一组由用例登记的假 layout 记下） | 已移植 |
+| 139 | loadConfig 读取失败也放行等着的跳转 | 改写 | `loadConfig` `syncCfgOffsets` `spyConfigGroups` 等 6 个 | `web-vue/tests/stores/configStore.test.ts`（同名用例，滚到哪一组由用例登记的假 layout 记下） | 已移植 |
+| 140 | loadConfig 读取失败也清掉「正在读」 | 改写* | `loadConfig` `syncCfgOffsets` `spyConfigGroups` 等 6 个 | `web-vue/tests/stores/configStore.test.ts`（同名用例，滚到哪一组由用例登记的假 layout 记下） | 已移植 |
+| 141 | loadConfig 读取失败照旧报错 | 改写* | `loadConfig` `syncCfgOffsets` `spyConfigGroups` 等 6 个 | `web-vue/tests/stores/configStore.test.ts`（同名用例，滚到哪一组由用例登记的假 layout 记下） | 已移植 |
+| 142 | loadConfig 前一次读完、后一次还在读：记着的是后一次，跳转接着等 | 改写 | `loadConfig` `syncCfgOffsets` `spyConfigGroups` 等 5 个 | `web-vue/tests/stores/configStore.test.ts`（同名用例，滚到哪一组由用例登记的假 layout 记下） | 已移植 |
+| 143 | loadConfig 最后一次读完才滚 | 改写 | `renderConfigNameLock` `scrollToConfigGroup` `setCfgNavActive` | `web-vue/tests/stores/configStore.test.ts`（同名用例，滚到哪一组由用例登记的假 layout 记下） | 已移植 |
+| 144 | loadConfig 都读完以后「正在读」清掉 | 改写* | `renderConfigNameLock` `scrollToConfigGroup` `setCfgNavActive` | `web-vue/tests/stores/configStore.test.ts`（同名用例，滚到哪一组由用例登记的假 layout 记下） | 已移植 |
+| 145 | saveConfigOnly 先写端口与库配置再写工程参数并跑自检 | 改写 | `saveConfigOnly` `sitePortsClashNow` `loadConfig` 等 6 个 | `web-vue/tests/stores/configStore.test.ts`（同名用例，滚到哪一组由用例登记的假 layout 记下） | 已移植 |
+| 146 | 只保存成功、重新读取完以后，「已保存」的提示还在 | 改写* | `saveConfigOnly` `sitePortsClashNow` `loadConfig` 等 6 个 | `web-vue/tests/stores/configStore.test.ts`（同名用例，滚到哪一组由用例登记的假 layout 记下） | 已移植 |
+| 147 | 只保存后的那次重新读取读完了（「正在读」已清掉） | 改写* | `saveConfigOnly` `sitePortsClashNow` `loadConfig` 等 6 个 | `web-vue/tests/stores/configStore.test.ts`（同名用例，滚到哪一组由用例登记的假 layout 记下） | 已移植 |
+| 148 | saveConfigOnly 房间开关并进 services 请求体 | 改写 | `saveConfigOnly` `sitePortsClashNow` `loadConfig` 等 6 个 | `web-vue/tests/stores/configStore.test.ts`（同名用例，滚到哪一组由用例登记的假 layout 记下） | 已移植 |
+| 149 | saveConfigOnly 改了房间设置：说清什么时候生效 | 文本 |  | `web-vue/tests/stores/configStore.test.ts`（同名用例，滚到哪一组由用例登记的假 layout 记下） | 已移植 |
+| 150 | saveConfigOnly 房间填错：报错、不写 | 改写 | `saveConfigOnly` | `web-vue/tests/stores/configStore.test.ts`（同名用例，滚到哪一组由用例登记的假 layout 记下） | 已移植 |
+| 151 | 平时读取成功照旧清掉提示 | 改写 | `loadConfig` `syncCfgOffsets` `spyConfigGroups` 等 4 个 | `web-vue/tests/stores/configStore.test.ts`（同名用例，滚到哪一组由用例登记的假 layout 记下） | 已移植 |
 | 152 | isLocalServiceRunning 远程数据库 pid=0 不算本机运行 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 153 | isLocalServiceRunning 本机数据库 pid>0 算运行 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 154 | isLocalServiceRunning 本机后端 state=ok 算运行 | 照搬 |  | 留在 `web-unit.js` | 不动 |
@@ -274,8 +274,8 @@
 | 178 | roomsUpdate 关着清空关键字：关键字不写、不算错 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 179 | roomsUpdate 本来就不知道关键字、也没填：不算错 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 180 | roomsUpdate 携带自定义房间规则与提取正则 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 181 | roomsUpdate 携带自定义房间规则 changed=true | 文本 |  | M3：房间规则和预设模式按钮，随房间页、设置页一起处置 | 未处置 |
-| 182 | b-body.html 房间页与设置页均提供两种预设模式按钮 | 文本 |  | M3：房间规则和预设模式按钮，随房间页、设置页一起处置 | 未处置 |
+| 181 | roomsUpdate 携带自定义房间规则 changed=true | 文本 |  | `web-vue/tests/stores/configStore.test.ts`（同名用例，滚到哪一组由用例登记的假 layout 记下） | 已移植 |
+| 182 | b-body.html 房间页与设置页均提供两种预设模式按钮 | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例，挂真的 `ConfigView`，量不到的尺寸由用例给） | 已移植 |
 | 183 | roomsConfigNote 关着 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 184 | roomsConfigNote 开着、后端报了现行规则 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 185 | roomsConfigNote 开着、后端没报 | 照搬 |  | 留在 `web-unit.js` | 不动 |
@@ -993,8 +993,8 @@
 
 | # | 断言 | 类别 | 涉及的非照搬函数 | 去向 | 状态 |
 |---:|---|---|---|---|---|
-| 830 | 设置页 工程名称的说明紧跟在输入框后面，没有字的时候不占位置 | 文本 |  |  | 未处置 |
-| 831 | 设置页 只读的工程名称有自己的样子 | 文本 |  |  | 未处置 |
+| 830 | 设置页 工程名称的说明紧跟在输入框后面，没有字的时候不占位置 | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例） | 已移植 |
+| 831 | 设置页 只读的工程名称有自己的样子 | 文本 |  | `web-vue/tests/components/config.test.ts`（同名用例） | 已移植 |
 | 832 | 对照别的站点 自己现在的端口不算冲突 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 833 | 对照别的站点 撞了别的站点的同一个服务 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 834 | 对照别的站点 撞了别的站点的另一个服务也算 | 照搬 |  | 留在 `web-unit.js` | 不动 |
@@ -1009,31 +1009,31 @@
 | 843 | 被别的站点挡住 服务已经被这次操作停了：说怎么起回来 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 844 | 被别的站点挡住 四个错误码都认 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 845 | 被别的站点挡住 别的失败不接话（和以前一样） | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 846 | 工程名锁 锁着：输入框只读，下面说明原因；名字照样填在里面 | 改写 | `loadConfig` `renderConfigNameLock` |  | 未处置 |
-| 847 | 工程名锁 没锁：能改，没有说明 | 改写 | `loadConfig` `renderConfigNameLock` |  | 未处置 |
-| 848 | 工程名锁 老版本的面板服务不报这一项：按没锁（从锁着的站点换过来也解开） | 改写 | `loadConfig` `renderConfigNameLock` |  | 未处置 |
-| 849 | 工程名锁 不是 true 的值不当锁 | 改写 | `loadConfig` `renderConfigNameLock` |  | 未处置 |
-| 850 | 工程名锁 锁着的名字保存时原样带回去 | 改写 | `loadConfig` `renderConfigNameLock` `readConfigForm` |  | 未处置 |
-| 851 | 保存前对照 面板服务不认多站点：什么都不发 | 改写 | `sitePortsClashNow` `hasSitesCap` |  | 未处置 |
-| 852 | 保存前对照 没有清单、或者只有一个站点：什么都不发 | 改写 | `sitePortsClashNow` `hasSitesCap` |  | 未处置 |
-| 853 | 保存前对照 不止一个站点：现读一次清单，撞了就说 | 改写 | `sitePortsClashNow` `hasSitesCap` |  | 未处置 |
-| 854 | 保存前对照 手头那份说撞、现读的说不撞（那个站点刚换了端口）：不拦 | 改写 | `sitePortsClashNow` `hasSitesCap` |  | 未处置 |
-| 855 | 保存前对照 手头那份说不撞、现读的说撞（刚多了一个站点）：拦 | 改写 | `sitePortsClashNow` `hasSitesCap` |  | 未处置 |
-| 856 | 保存前对照 清单没读到、答复不认识：不拦，留给面板服务在写入时对照 | 改写 | `sitePortsClashNow` `hasSitesCap` |  | 未处置 |
-| 857 | 只保存 只有一个站点：不读站点清单，请求和以前一样 | 改写 | `saveConfigOnly` `readConfigForm` `readServicesForm` 等 5 个 |  | 未处置 |
-| 858 | 只保存 不止一个站点、没撞：先读清单再照常保存 | 改写 | `saveConfigOnly` `readConfigForm` `readServicesForm` 等 5 个 |  | 未处置 |
-| 859 | 只保存 新端口撞了别的站点：说出来，什么都不写 | 改写 | `saveConfigOnly` `readConfigForm` `readServicesForm` 等 5 个 |  | 未处置 |
-| 860 | 只保存 页面没查出来、面板服务在写端口时拒绝：原话后面说设置没有改动 | 改写 | `saveConfigOnly` `readConfigForm` `readServicesForm` 等 5 个 |  | 未处置 |
-| 861 | 只保存 工程代号和别的站点重了：原话后面说清端口那一步已经存了 | 改写 | `saveConfigOnly` `readConfigForm` `readServicesForm` 等 5 个 |  | 未处置 |
-| 862 | 只保存 别的失败（服务还在运行）：话和以前一样 | 改写 | `saveConfigOnly` `readConfigForm` `readServicesForm` 等 5 个 |  | 未处置 |
-| 863 | 保存并重新部署 只有一个站点：不读站点清单，步骤和以前一样 | 改写 | `saveAndRedeploy` `readConfigForm` `readServicesForm` 等 5 个 |  | 未处置 |
-| 864 | 保存并重新部署 不止一个站点、没撞：先读清单再照常做 | 改写 | `saveAndRedeploy` `readConfigForm` `readServicesForm` 等 5 个 |  | 未处置 |
-| 865 | 保存并重新部署 新端口撞了别的站点：说出来，服务不停、什么都不写 | 改写 | `saveAndRedeploy` `readConfigForm` `readServicesForm` 等 5 个 |  | 未处置 |
-| 866 | 保存并重新部署 停了服务以后写端口被拒绝：说设置没有改动、服务已经停了、怎么起回来 | 改写 | `saveAndRedeploy` `readConfigForm` `readServicesForm` 等 5 个 |  | 未处置 |
-| 867 | 保存并重新部署 服务本来就停着：不说「这次已经先停了」 | 改写 | `saveAndRedeploy` `readConfigForm` `readServicesForm` 等 5 个 |  | 未处置 |
-| 868 | 保存并重新部署 工程代号重了：说清端口那一步已经存了、服务已经停了 | 改写 | `saveAndRedeploy` `readConfigForm` `readServicesForm` 等 5 个 |  | 未处置 |
-| 869 | 保存并重新部署 别的失败：话和以前一样 | 改写 | `saveAndRedeploy` `readConfigForm` `readServicesForm` 等 5 个 |  | 未处置 |
-| 870 | 保存并重新部署 核对的时候换了站点：不往下做，也不写提示 | 改写 | `saveAndRedeploy` `readConfigForm` `readServicesForm` 等 5 个 |  | 未处置 |
+| 846 | 工程名锁 锁着：输入框只读，下面说明原因；名字照样填在里面 | 改写 | `loadConfig` `renderConfigNameLock` | `web-vue/tests/components/config.test.ts`（同名用例） | 已移植 |
+| 847 | 工程名锁 没锁：能改，没有说明 | 改写 | `loadConfig` `renderConfigNameLock` | `web-vue/tests/components/config.test.ts`（同名用例） | 已移植 |
+| 848 | 工程名锁 老版本的面板服务不报这一项：按没锁（从锁着的站点换过来也解开） | 改写 | `loadConfig` `renderConfigNameLock` | `web-vue/tests/components/config.test.ts`（同名用例） | 已移植 |
+| 849 | 工程名锁 不是 true 的值不当锁 | 改写 | `loadConfig` `renderConfigNameLock` | `web-vue/tests/components/config.test.ts`（同名用例） | 已移植 |
+| 850 | 工程名锁 锁着的名字保存时原样带回去 | 改写 | `loadConfig` `renderConfigNameLock` `readConfigForm` | `web-vue/tests/components/config.test.ts`（同名用例） | 已移植 |
+| 851 | 保存前对照 面板服务不认多站点：什么都不发 | 改写 | `sitePortsClashNow` `hasSitesCap` | `web-vue/tests/stores/configStore.test.ts`（同名用例，假的是 fetch，请求按旧用例的写法记） | 已移植 |
+| 852 | 保存前对照 没有清单、或者只有一个站点：什么都不发 | 改写 | `sitePortsClashNow` `hasSitesCap` | `web-vue/tests/stores/configStore.test.ts`（同名用例，假的是 fetch，请求按旧用例的写法记） | 已移植 |
+| 853 | 保存前对照 不止一个站点：现读一次清单，撞了就说 | 改写 | `sitePortsClashNow` `hasSitesCap` | `web-vue/tests/stores/configStore.test.ts`（同名用例，假的是 fetch，请求按旧用例的写法记） | 已移植 |
+| 854 | 保存前对照 手头那份说撞、现读的说不撞（那个站点刚换了端口）：不拦 | 改写 | `sitePortsClashNow` `hasSitesCap` | `web-vue/tests/stores/configStore.test.ts`（同名用例，假的是 fetch，请求按旧用例的写法记） | 已移植 |
+| 855 | 保存前对照 手头那份说不撞、现读的说撞（刚多了一个站点）：拦 | 改写 | `sitePortsClashNow` `hasSitesCap` | `web-vue/tests/stores/configStore.test.ts`（同名用例，假的是 fetch，请求按旧用例的写法记） | 已移植 |
+| 856 | 保存前对照 清单没读到、答复不认识：不拦，留给面板服务在写入时对照 | 改写 | `sitePortsClashNow` `hasSitesCap` | `web-vue/tests/stores/configStore.test.ts`（同名用例，假的是 fetch，请求按旧用例的写法记） | 已移植 |
+| 857 | 只保存 只有一个站点：不读站点清单，请求和以前一样 | 改写 | `saveConfigOnly` `readConfigForm` `readServicesForm` 等 5 个 | `web-vue/tests/stores/configStore.test.ts`（同名用例，假的是 fetch，请求按旧用例的写法记） | 已移植 |
+| 858 | 只保存 不止一个站点、没撞：先读清单再照常保存 | 改写 | `saveConfigOnly` `readConfigForm` `readServicesForm` 等 5 个 | `web-vue/tests/stores/configStore.test.ts`（同名用例，假的是 fetch，请求按旧用例的写法记） | 已移植 |
+| 859 | 只保存 新端口撞了别的站点：说出来，什么都不写 | 改写 | `saveConfigOnly` `readConfigForm` `readServicesForm` 等 5 个 | `web-vue/tests/stores/configStore.test.ts`（同名用例，假的是 fetch，请求按旧用例的写法记） | 已移植 |
+| 860 | 只保存 页面没查出来、面板服务在写端口时拒绝：原话后面说设置没有改动 | 改写 | `saveConfigOnly` `readConfigForm` `readServicesForm` 等 5 个 | `web-vue/tests/stores/configStore.test.ts`（同名用例，假的是 fetch，请求按旧用例的写法记） | 已移植 |
+| 861 | 只保存 工程代号和别的站点重了：原话后面说清端口那一步已经存了 | 改写 | `saveConfigOnly` `readConfigForm` `readServicesForm` 等 5 个 | `web-vue/tests/stores/configStore.test.ts`（同名用例，假的是 fetch，请求按旧用例的写法记） | 已移植 |
+| 862 | 只保存 别的失败（服务还在运行）：话和以前一样 | 改写 | `saveConfigOnly` `readConfigForm` `readServicesForm` 等 5 个 | `web-vue/tests/stores/configStore.test.ts`（同名用例，假的是 fetch，请求按旧用例的写法记） | 已移植 |
+| 863 | 保存并重新部署 只有一个站点：不读站点清单，步骤和以前一样 | 改写 | `saveAndRedeploy` `readConfigForm` `readServicesForm` 等 5 个 | `web-vue/tests/stores/configStore.test.ts`（同名用例，假的是 fetch，请求按旧用例的写法记） | 已移植 |
+| 864 | 保存并重新部署 不止一个站点、没撞：先读清单再照常做 | 改写 | `saveAndRedeploy` `readConfigForm` `readServicesForm` 等 5 个 | `web-vue/tests/stores/configStore.test.ts`（同名用例，假的是 fetch，请求按旧用例的写法记） | 已移植 |
+| 865 | 保存并重新部署 新端口撞了别的站点：说出来，服务不停、什么都不写 | 改写 | `saveAndRedeploy` `readConfigForm` `readServicesForm` 等 5 个 | `web-vue/tests/stores/configStore.test.ts`（同名用例，假的是 fetch，请求按旧用例的写法记） | 已移植 |
+| 866 | 保存并重新部署 停了服务以后写端口被拒绝：说设置没有改动、服务已经停了、怎么起回来 | 改写 | `saveAndRedeploy` `readConfigForm` `readServicesForm` 等 5 个 | `web-vue/tests/stores/configStore.test.ts`（同名用例，假的是 fetch，请求按旧用例的写法记） | 已移植 |
+| 867 | 保存并重新部署 服务本来就停着：不说「这次已经先停了」 | 改写 | `saveAndRedeploy` `readConfigForm` `readServicesForm` 等 5 个 | `web-vue/tests/stores/configStore.test.ts`（同名用例，假的是 fetch，请求按旧用例的写法记） | 已移植 |
+| 868 | 保存并重新部署 工程代号重了：说清端口那一步已经存了、服务已经停了 | 改写 | `saveAndRedeploy` `readConfigForm` `readServicesForm` 等 5 个 | `web-vue/tests/stores/configStore.test.ts`（同名用例，假的是 fetch，请求按旧用例的写法记） | 已移植 |
+| 869 | 保存并重新部署 别的失败：话和以前一样 | 改写 | `saveAndRedeploy` `readConfigForm` `readServicesForm` 等 5 个 | `web-vue/tests/stores/configStore.test.ts`（同名用例，假的是 fetch，请求按旧用例的写法记） | 已移植 |
+| 870 | 保存并重新部署 核对的时候换了站点：不往下做，也不写提示 | 改写 | `saveAndRedeploy` `readConfigForm` `readServicesForm` 等 5 个 | `web-vue/tests/stores/configStore.test.ts`（同名用例，假的是 fetch，请求按旧用例的写法记） | 已移植 |
 
 ## 段 19（M4）升级只对默认站点（Spec 042）：版本对比和升级的请求不带站点；看着别的站点时入口置灰、不去读读不到的版本；弹窗里写明换的是谁的程序
 
