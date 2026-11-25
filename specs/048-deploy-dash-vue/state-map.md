@@ -131,12 +131,12 @@
 
 | 名字 | 行 | 声明 | 初值 | 引用 | 去向 | 说明 |
 |---|---:|---|---|---:|---|---|
-| `lastConfigGuard` | 4 | let | `null` | 4 | | |
+| `lastConfigGuard` | 4 | let | `null` | 4 | `configStore.guardCfg` | 读到设置时换；保存前校验端口是否在保护名单里 |
 | `lastConfigRooms` | 6 | let | `null` | 2 | `roomsStore.configRooms`（shallowRef） | 两套规则面板共用；设置页那一块跟着它显隐 |
-| `cfgFlashTimer` | 10 | let | `0` | 1 | | |
-| `cfgSpyLockUntil` | 11 | let | `0` | 2 | | |
-| `cfgLoading` | 13 | let | `null` | 3 | | |
-| `cfgSaving` | 14 | let | `false` | 2 | | |
+| `cfgFlashTimer` | 10 | let | `0` | 1 | `ConfigView.vue` 私有的 `flashTimer` |  |
+| `cfgSpyLockUntil` | 11 | let | `0` | 2 | `ConfigView.vue` 私有的 `spyLockUntil` | 跳到某一组以后 900 毫秒内滚动不改亮的按钮 |
+| `cfgLoading` | 13 | let | `null` | 3 | `configStore` 模块私有的 `loading`（`isLoading()` 只读看） | 跳到某一组要等它读完；只认最后一次读取 |
+| `cfgSaving` | 14 | let | `false` | 2 | `configStore.saving` | 两个保存按钮共用；「保存并重新部署」跟着置灰 |
 | `roomsRuleConfigLoading` | 357 | let | `false` | 1 | 模块私有（`roomsStore`） |  |
 | `roomRulePreviewing` | 454 | let | `false` | 1 | 模块私有的 `previewingAny`（`roomsStore`） | 两套面板共用；按钮置灰看每套面板自己的 `previewing` |
 | `roomRuleSaving` | 559 | let | `false` | 3 | 模块私有的 `savingAny`（`roomsStore`） | 两套面板共用；按钮置灰看每套面板自己的 `saving` |
@@ -247,8 +247,8 @@
 | c3-actions.js:55 | `onLogSearchInput` | setTimeout | `setTimeout(() => renderLogs(), 180)` | 输入停 180 毫秒再筛；清空搜索词不等 | 组件内的延时：`LogCard.vue` `onSearchInput()` |
 | c3-actions.js:184 | `pollLogs` | setTimeout | `setTimeout(() => ctl.abort(), 15000)` | 一次日志请求最多等 15 秒 | `logStore` 的日志轮询（同样的超时） |
 | d2-rooms.js:473 | `roomsAfterPaint` | setTimeout | `setTimeout(fn, 0)` | 房间表每补一批（400 行）前等浏览器画完上一批：requestAnimationFrame 里再 setTimeout 0；要画别的时旧的那一轮自己停 | `composables/useChunkedList.ts` 的 `afterPaint`（同样的 requestAnimationFrame + setTimeout 0） |
-| f2-config.js:98 | `gotoConfigGroup` | setTimeout | `setTimeout(go, 1500)` | | |
-| f2-config.js:113 | `scrollToConfigGroup` | setTimeout | `setTimeout(() => el.classList.remove('flash'), 1600)` | | |
+| f2-config.js:98 | `gotoConfigGroup` | setTimeout | `setTimeout(go, 1500)` | 跳到某一组时设置还在读：最多等 1.5 秒就照样滚，已经滚过的不再滚 | `configStore.gotoConfigGroup` 里同样的 1.5 秒 |
+| f2-config.js:113 | `scrollToConfigGroup` | setTimeout | `setTimeout(() => el.classList.remove('flash'), 1600)` | 刚跳到的那一组闪 1.6 秒；再跳一次重新计时 | `ConfigView.vue` 的 `scrollTo`（同样的 1.6 秒） |
 | j-collab.js:2842 | `collabOnAct` | setTimeout | `setTimeout(() => { const runBox = byId('q-run'); const rec` | | |
 | j-collab.js:2849 | `collabOnAct` | setTimeout | `setTimeout(() => target.classList.remove('ct-flash-highlight'), 1800)` | | |
 | j-collab.js:3231 | `collabBoot` | setInterval | `setInterval(collabTick, 10000)` | | |

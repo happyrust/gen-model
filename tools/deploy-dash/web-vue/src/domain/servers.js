@@ -449,3 +449,19 @@ export function cfgTargetText(ctx) {
 export function upgradeOffWhy(curSite) {
   return curSite ? '升级目前只对默认站点开放。这个站点用的是新建时拷过来的那份程序，暂时不能在这里升级。' : '';
 }
+
+// 旧签名 defaultHostIp(targetBase)，原来读 activeBase、agentInfo 和 location.hostname，现在都由入参给。
+// 数据库 IP 的缺省值：那台服务器的地址（不是本机回环）→ 代理报的第一个局域网地址 → 本页的主机名（不是回环）→ 127.0.0.1
+export function defaultHostIp(base, agentInfo, pageHostname) {
+  const b = base || '';
+  if (b) {
+    try {
+      const h = new URL(b).hostname;
+      if (h && !isLoopbackOriginOrHost(h)) return h;
+    } catch (_) {}
+  }
+  const ips = (agentInfo && Array.isArray(agentInfo.lan_ips)) ? agentInfo.lan_ips : [];
+  if (ips.length) return ips[0];
+  if (pageHostname && !isLoopbackOriginOrHost(pageHostname)) return pageHostname;
+  return '127.0.0.1';
+}
