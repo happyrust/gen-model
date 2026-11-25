@@ -74,7 +74,7 @@
   { "op": "key", "key": "Escape", "settle": 800 },
   { "op": "eval", "label": "Esc 后站点弹窗", "js": "document.getElementById('site-modal').classList.contains('hidden') ? '已关' : '还开着'" },
   { "op": "clickif", "sel": "#site-modal button[aria-label='关闭']", "settle": 600 },
-  { "op": "click", "sel": "button[onclick='openSiteModal()']", "settle": 1500 },
+  { "op": "click", "sel": "button[aria-label='创建站点']", "settle": 1500 },
   { "op": "expect", "label": "已有站点的服务器点顶栏「创建站点」：一打开就是说明，看不到可提交的表单", "js": "(() => { const vis = i => { const e = document.getElementById(i); return !!e && e.getClientRects().length > 0; }; const title = document.getElementById('site-gate-title').textContent; const shown = ['site-name', 'site-dir', 'site-code', 'site-mdb', 'site-e3d-root', 'site-port-be', 'preset-local'].filter(vis); const b = document.getElementById('btn-create-site'); const off = b.getAttribute('aria-disabled') === 'true'; return { ok: vis('site-modal') && vis('site-gate') && title === '这台服务器已经有站点了' && shown.length === 0 && vis('site-target-host') && vis('site-gate-config') && off, detail: { title, shown, off, tip: b.dataset.tip || '' } }; })()" },
   { "op": "click", "sel": "#btn-create-site", "settle": 800 },
   { "op": "eval", "label": "绕过界面：把表单填好直接调提交", "js": "(async () => { const v = { 'site-e3d-root': 'D:/walk-e3d', 'site-name': 'WalkProject', 'site-code': '7001', 'site-port-db': '41001', 'site-port-be': '41002', 'site-port-rs': '41003', 'site-port-fe': '41004' }; for (const i in v) document.getElementById(i).value = v[i]; const done = await Promise.race([createAndStartSite().then(() => true), new Promise(r => setTimeout(r, 8000, false))]); return done ? (document.getElementById('site-msg').textContent || '没有报错文字') : '8 秒了提交还没返回（多半停在确认框上）'; })()" },
