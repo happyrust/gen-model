@@ -2,6 +2,9 @@
 //
 //   node scripts/inventory.mjs            打印 §2 用的汇总数字
 //   node scripts/inventory.mjs --write    另外生成台账骨架；已有的台账不覆盖，加 --force 才覆盖
+//   node scripts/inventory.mjs --merge-contract
+//                                         场景里用到、dom-contract.json 里还没有的条目追加进去（新补一份场景以后跑），
+//                                         已有的条目连同 done 不动；追加了哪些打印出来，手工补进 dom-contract.md
 //
 // 台账写在 specs/048-deploy-dash-vue/：function-map.md、test-ledger.md、state-map.md、dom-contract.md，
 // 以及给 verify-dom-contract.mjs 用的 scripts/dom-contract.json。
@@ -60,6 +63,38 @@ p(`== 定时器调用点 ${timers.length} 处（其中 setInterval ${timers.filt
 p('纪元与序号计数器：' + counters.join(' '));
 console.log(out.join('\n'));
 
+if (args.has('--merge-contract')) {
+  const jf = path.join(WEB_VUE, 'scripts', 'dom-contract.json');
+  const cur = JSON.parse(fs.readFileSync(jf, 'utf8'));
+  const byName = (k) => (a, b) => (a[k] < b[k] ? -1 : a[k] > b[k] ? 1 : 0);
+  const added = [];
+  const addAll = (key, kind, names, make) => {
+    const have = new Set(cur[key].map((e) => e.id || e.name));
+    for (const n of names) {
+      if (have.has(n)) continue;
+      const e = make(n);
+      cur[key].push(e);
+      added.push({ key, name: n, milestone: e.milestone || '', files: [...(contract.where.get(kind + ' ' + n) || [])].join('、') });
+    }
+  };
+  addAll('ids', 'id', [...contract.ids].sort(), (id) => {
+    const m = contract.idMilestone(id);
+    return { id, milestone: m !== 'M?' ? m : contract.firstMilestone('id', id), done: false };
+  });
+  addAll('dataAttrs', 'data', [...contract.dataAttrs].sort(), (name) => ({ name, done: false }));
+  addAll('classes', 'class', [...contract.classes].sort(), (name) => ({ name, done: false }));
+  addAll('globals', 'global', [...contract.globals].sort((a, b) => b[1] - a[1]).map(([n]) => n), (name) => ({
+    name, kind: isCallable(decls.get(name)) ? 'function' : decls.get(name).kind, uses: contract.globals.get(name), done: false
+  }));
+  cur.ids.sort(byName('id'));
+  cur.dataAttrs.sort(byName('name'));
+  cur.classes.sort(byName('name'));
+  fs.writeFileSync(jf, JSON.stringify(cur, null, 2) + '\n');
+  console.log('');
+  console.log(`== dom-contract.json 追加 ${added.length} 条 ==`);
+  for (const a of added) console.log([a.key, a.name, a.milestone, a.files].filter(Boolean).join('  '));
+  process.exit(0);
+}
 if (!args.has('--write')) process.exit(0);
 
 // ── 生成台账骨架 ──
