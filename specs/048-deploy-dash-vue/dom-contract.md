@@ -135,6 +135,213 @@
 | `isLocalServiceRunning` | 函数（f2-config.js） | 1 | `domain/config.js` 里照搬的同名函数 |
 | `createAndStartSite` | 函数（f3-site.js） | 1 | M4 |
 
+## 追加：M1 以后补的四份场景（2026-11-25）
+
+名单原来只量了 M0 时的四份场景（`walk.json`、`walk2.json`、`walk-plantui.json`、`walk-watchdog.json`）。M1 到 M4 补的
+`walk-shell.json`、`walk-overview.json`、`walk-settings.json`、`walk-servers.json` 用到的条目，用 `inventory.mjs --merge-contract`
+追加进 `dom-contract.json`：id 191 个、data-* 12 个、类名 96 个，全局名没有新的。里程碑先按 `survey.mjs` 的 id 前缀表，
+对不上的按最先用到它的场景。追加以后跑了 `verify-dom-contract.mjs --write`：M1 到 M3 的条目新页面都已经有，标记为实现；
+没实现的全是 M4 的：id 78 个（下表里写着「M4 写」的，加上前面原有的 `site-*`、`up-*` 等）、data-* 3 个、类名 7 个、全局名 2 个。
+追加以后的进度：id 205/283，data-* 15/18，类名 105/112，全局名 10/12。以后补场景（M5 的 `walk-collab.json`）也这样追加。
+
+| id | 里程碑 | 所在组件 |
+|---|---|---|
+| `btn-copy-share-code` | M4 | `ShareSitesModal.vue`（M4 写） |
+| `btn-copy-share-link` | M4 | `ShareSitesModal.vue`（M4 写） |
+| `btn-dbnums-init-all` | M3 | `DbnumsView.vue` |
+| `btn-dbnums-run` | M3 | `DbnumsView.vue` |
+| `btn-doctor` | M2 | `HeroStatusRow.vue` |
+| `btn-down` | M2 | `HeroStatusRow.vue` |
+| `btn-import-reprobe` | M4 | `ImportSitesModal.vue`（M4 写） |
+| `btn-log-pause` | M2 | `LogCard.vue` |
+| `btn-open-web` | M2 | `HeroStatusRow.vue` |
+| `btn-room-rebuild` | M2 | `RoomSummaryCard.vue` |
+| `btn-save-redeploy` | M3 | `ConfigView.vue` |
+| `btn-server-submit` | M4 | `ServerConnectModal.vue`（M4 写） |
+| `btn-server-test` | M4 | `ServerConnectModal.vue`（M4 写） |
+| `btn-server-to-import` | M4 | `ServerConnectModal.vue`（M4 写） |
+| `btn-sidebar-share` | M4 | `FleetSidebar.vue` |
+| `btn-sidebar-toggle` | M1 | `FleetSidebar.vue` |
+| `btn-site-import-confirm` | M4 | `ImportSitesModal.vue`（M4 写） |
+| `btn-up` | M2 | `HeroStatusRow.vue` |
+| `cfg-db-host` | M3 | `ConfigView.vue` |
+| `cfg-db-pass` | M3 | `ConfigView.vue` |
+| `cfg-db-user` | M3 | `ConfigView.vue` |
+| `cfg-dir` | M3 | `ConfigView.vue` |
+| `cfg-drift-box` | M3 | `ConfigView.vue` |
+| `cfg-e3d-root` | M3 | `ConfigView.vue` |
+| `cfg-grp-backend` | M3 | `ConfigView.vue` |
+| `cfg-grp-database` | M3 | `ConfigView.vue` |
+| `cfg-grp-frontend` | M3 | `ConfigView.vue` |
+| `cfg-grp-general` | M3 | `ConfigView.vue` |
+| `cfg-grp-rs_server` | M3 | `ConfigView.vue` |
+| `cfg-guard-box` | M3 | `ConfigView.vue` |
+| `cfg-guard-grid` | M3 | `ConfigView.vue` |
+| `cfg-lock-banner` | M3 | `ConfigView.vue` |
+| `cfg-lock-text` | M3 | `ConfigView.vue` |
+| `cfg-loopback` | M3 | `ConfigView.vue` |
+| `cfg-mdb` | M3 | `ConfigView.vue` |
+| `cfg-msg` | M3 | `ConfigView.vue` |
+| `cfg-nav` | M3 | `ConfigView.vue` |
+| `cfg-nav-bar` | M3 | `ConfigView.vue` |
+| `cfg-rooms` | M3 | `ConfigView.vue` |
+| `cfg-version` | M3 | `ConfigView.vue` |
+| `confirm-cancel` | M1 | `ConfirmModal.vue` |
+| `dbnum-all` | M3 | `DbnumsView.vue` |
+| `dbnum-filter` | M3 | `DbnumsView.vue` |
+| `dbnum-room-gate` | M3 | `DbnumsView.vue` |
+| `dbnum-room-note` | M3 | `DbnumsView.vue` |
+| `dbnum-sel-count` | M3 | `DbnumsView.vue` |
+| `dbnums-body` | M3 | `DbnumsView.vue` |
+| `dbnums-head` | M3 | `DbnumsView.vue` |
+| `fleet-sidebar` | M1 | `FleetSidebar.vue` |
+| `foot-left` | M1 | `FooterBar.vue` |
+| `foot-right` | M1 | `FooterBar.vue` |
+| `hero-chips` | M2 | `HeroStatusRow.vue` |
+| `hero-icon` | M2 | `HeroStatusRow.vue` |
+| `hero-more` | M2 | `HeroStatusRow.vue` |
+| `hero-problem` | M2 | `HeroStatusRow.vue` |
+| `i-moon` | M1 | `SvgSprite.vue` |
+| `i-sun` | M1 | `SvgSprite.vue` |
+| `job-banner` | M2 | `JobBanner.vue` |
+| `job-bar` | M2 | `JobBanner.vue` |
+| `job-detail` | M2 | `JobBanner.vue` |
+| `job-elapsed` | M2 | `JobBanner.vue` |
+| `job-out-title` | M2 | `JobsView.vue` |
+| `job-out-view` | M2 | `JobsView.vue` |
+| `job-title` | M2 | `JobBanner.vue` |
+| `jobs-body` | M2 | `JobsView.vue` |
+| `kpi-disk` | M2 | `KpiCardsGrid.vue` |
+| `kpi-disk-bar` | M2 | `KpiCardsGrid.vue` |
+| `kpi-disk-hint` | M2 | `KpiCardsGrid.vue` |
+| `kpi-disk-label` | M2 | `KpiCardsGrid.vue` |
+| `kpi-disk-unit` | M2 | `KpiCardsGrid.vue` |
+| `kpi-disk-val` | M2 | `KpiCardsGrid.vue` |
+| `kpi-grid` | M2 | `KpiCardsGrid.vue` |
+| `kpi-job` | M2 | `KpiCardsGrid.vue` |
+| `kpi-job-f1` | M2 | `KpiCardsGrid.vue` |
+| `kpi-job-f2` | M2 | `KpiCardsGrid.vue` |
+| `kpi-job-hint` | M2 | `KpiCardsGrid.vue` |
+| `kpi-job-ticks` | M2 | `KpiCardsGrid.vue` |
+| `kpi-job-unit` | M2 | `KpiCardsGrid.vue` |
+| `kpi-job-val` | M2 | `KpiCardsGrid.vue` |
+| `kpi-mem` | M2 | `KpiCardsGrid.vue` |
+| `kpi-mem-f1` | M2 | `KpiCardsGrid.vue` |
+| `kpi-mem-f2` | M2 | `KpiCardsGrid.vue` |
+| `kpi-mem-hint` | M2 | `KpiCardsGrid.vue` |
+| `kpi-mem-unit` | M2 | `KpiCardsGrid.vue` |
+| `kpi-mem-val` | M2 | `KpiCardsGrid.vue` |
+| `kpi-svc` | M2 | `KpiCardsGrid.vue` |
+| `kpi-svc-f1` | M2 | `KpiCardsGrid.vue` |
+| `kpi-svc-f2` | M2 | `KpiCardsGrid.vue` |
+| `kpi-svc-ticks` | M2 | `KpiCardsGrid.vue` |
+| `kpi-svc-unit` | M2 | `KpiCardsGrid.vue` |
+| `kpi-svc-val` | M2 | `KpiCardsGrid.vue` |
+| `link-web` | M2 | `HeroStatusRow.vue` |
+| `log-card` | M2 | `LogCard.vue` |
+| `log-count` | M2 | `LogCard.vue` |
+| `log-jump` | M2 | `LogCard.vue` |
+| `log-levels` | M2 | `LogCard.vue` |
+| `log-search` | M2 | `LogCard.vue` |
+| `log-sources` | M2 | `LogCard.vue` |
+| `log-view` | M2 | `LogCard.vue` |
+| `login-username` | M1 | `TokenLoginModal.vue` |
+| `page-alert` | M1 | `HeroStatusRow.vue` |
+| `page-alert-btn` | M1 | `HeroStatusRow.vue` |
+| `page-alert-text` | M1 | `HeroStatusRow.vue` |
+| `q-body` | M2 | `QueueView.vue` |
+| `q-chips` | M2 | `QueueView.vue` |
+| `q-foot-l` | M2 | `QueueView.vue` |
+| `q-foot-r` | M2 | `QueueView.vue` |
+| `q-k-day` | M2 | `QueueView.vue` |
+| `q-k-day-f1` | M2 | `QueueView.vue` |
+| `q-k-day-go` | M2 | `QueueView.vue` |
+| `q-k-day-unit` | M2 | `QueueView.vue` |
+| `q-k-day-val` | M2 | `QueueView.vue` |
+| `q-k-held-f1` | M2 | `QueueView.vue` |
+| `q-k-held-val` | M2 | `QueueView.vue` |
+| `q-k-run-f1` | M2 | `QueueView.vue` |
+| `q-k-run-f2` | M2 | `QueueView.vue` |
+| `q-k-run-val` | M2 | `QueueView.vue` |
+| `q-k-wait` | M2 | `QueueView.vue` |
+| `q-k-wait-f1` | M2 | `QueueView.vue` |
+| `q-k-wait-hint` | M2 | `QueueView.vue` |
+| `q-k-wait-val` | M2 | `QueueView.vue` |
+| `q-paused` | M2 | `QueueView.vue` |
+| `q-recent` | M2 | `QueueView.vue` |
+| `q-recent-n` | M2 | `QueueView.vue` |
+| `q-resume` | M2 | `QueueView.vue` |
+| `q-rule` | M2 | `QueueView.vue` |
+| `q-run` | M2 | `QueueView.vue` |
+| `q-tab-badge` | M2 | `TopHeader.vue` |
+| `queue-desc` | M2 | `HeroStatusRow.vue` |
+| `queue-switch` | M2 | `HeroStatusRow.vue` |
+| `queue-toggle` | M2 | `HeroStatusRow.vue` |
+| `rm-btn-room-preview` | M3 | `RoomRulePanel.vue` |
+| `rm-btn-room-save` | M3 | `RoomRulePanel.vue` |
+| `rm-preset-rm` | M3 | `RoomRulePanel.vue` |
+| `rm-room-enabled` | M3 | `RoomRulePanel.vue` |
+| `rm-room-extract-rule` | M3 | `RoomRulePanel.vue` |
+| `rm-room-keywords` | M3 | `RoomRulePanel.vue` |
+| `rm-room-name-rule` | M3 | `RoomRulePanel.vue` |
+| `rm-room-noun` | M3 | `RoomRulePanel.vue` |
+| `rm-room-panel-depth` | M3 | `RoomRulePanel.vue` |
+| `rm-room-preview` | M3 | `RoomRulePanel.vue` |
+| `rm-room-preview-body` | M3 | `RoomRulePanel.vue` |
+| `rm-room-preview-summary` | M3 | `RoomRulePanel.vue` |
+| `rm-room-save-msg` | M3 | `RoomRulePanel.vue` |
+| `room-badge` | M2 | `RoomSummaryCard.vue` |
+| `room-card` | M2 | `RoomSummaryCard.vue` |
+| `room-counts` | M2 | `RoomSummaryCard.vue` |
+| `room-empty` | M2 | `RoomSummaryCard.vue` |
+| `room-hint` | M2 | `RoomSummaryCard.vue` |
+| `room-line` | M2 | `RoomSummaryCard.vue` |
+| `room-receipt` | M2 | `RoomSummaryCard.vue` |
+| `rooms-filter` | M3 | `RoomsView.vue` |
+| `rooms-head` | M3 | `RoomsView.vue` |
+| `rooms-lib-btn` | M3 | `RoomsView.vue` |
+| `rooms-lib-label` | M3 | `RoomsView.vue` |
+| `rooms-match` | M3 | `RoomsView.vue` |
+| `rooms-only-empty` | M3 | `RoomsView.vue` |
+| `rooms-rule-btn` | M3 | `RoomsView.vue` |
+| `rooms-rule-panel` | M3 | `RoomRulePanel.vue` |
+| `rooms-sort-members` | M3 | `RoomsView.vue` |
+| `rooms-table` | M3 | `RoomsView.vue` |
+| `server-err` | M4 | `ServerConnectModal.vue`（M4 写） |
+| `server-host` | M4 | `ServerConnectModal.vue`（M4 写） |
+| `server-modal` | M4 | `ServerConnectModal.vue`（M4 写） |
+| `server-modal-title` | M4 | `ServerConnectModal.vue`（M4 写） |
+| `server-name` | M4 | `ServerConnectModal.vue`（M4 写） |
+| `server-password` | M4 | `ServerConnectModal.vue`（M4 写） |
+| `server-test-msg` | M4 | `ServerConnectModal.vue`（M4 写） |
+| `server-username` | M4 | `ServerConnectModal.vue`（M4 写） |
+| `share-client-origin` | M4 | `ShareSitesModal.vue`（M4 写） |
+| `share-lan-chips` | M4 | `ShareSitesModal.vue`（M4 写） |
+| `share-link-out` | M4 | `ShareSitesModal.vue`（M4 写） |
+| `share-listen-warn` | M4 | `ShareSitesModal.vue`（M4 写） |
+| `share-loopback-box` | M4 | `ShareSitesModal.vue`（M4 写） |
+| `share-msg` | M4 | `ShareSitesModal.vue`（M4 写） |
+| `share-sec-note` | M4 | `ShareSitesModal.vue`（M4 写） |
+| `share-self-host` | M4 | `ShareSitesModal.vue`（M4 写） |
+| `share-site-list` | M4 | `ShareSitesModal.vue`（M4 写） |
+| `share-with-token` | M4 | `ShareSitesModal.vue`（M4 写） |
+| `site-import-input` | M4 | `ImportSitesModal.vue`（M4 写） |
+| `site-import-modal` | M4 | `ImportSitesModal.vue`（M4 写） |
+| `site-import-msg` | M4 | `ImportSitesModal.vue`（M4 写） |
+| `site-import-preview` | M4 | `ImportSitesModal.vue`（M4 写） |
+| `site-import-switch` | M4 | `ImportSitesModal.vue`（M4 写） |
+| `site-share-modal` | M4 | `ShareSitesModal.vue`（M4 写） |
+| `target-server-select` | M1 | `TopHeader.vue` |
+| `theme-ico` | M1 | `TopHeader.vue` |
+| `top-host` | M1 | `TopHeader.vue` |
+| `view-dbnums` | M1 | `DbnumsView.vue` |
+| `view-queue` | M1 | `QueueView.vue` |
+| `view-tabs` | M1 | `TopHeader.vue` |
+
+data-*：`data-base`、`data-cfg-goto`、`data-db`、`data-del`、`data-edit`、`data-idx`、`data-lan-host`（M4）、`data-lib`、`data-lv`、`data-share-key`（M4）、`data-sort`、`data-src`
+
+类名：`brand`、`btn-sm`、`card-head`、`cfg-group`、`cfg-guard-item`、`chip`、`col-cpu`、`col-hist`、`col-mem`、`col-state`、`col-up`、`col-ver`、`collapsed`、`danger`、`dark`、`doc-head`、`doc-notes`、`dot`、`empty-cell`、`flag`、`flash`、`footer-bar`、`form-actions`、`ghost`、`held`、`hero-row`、`job-none`、`job-out`、`job-sum`、`k`、`kpi-bar`、`line`、`link-btn`、`log-empty`、`log-line`、`log-right`、`metric-val`、`modal`、`modal-body`、`modal-foot`、`modal-head-tools`（M4）、`ok`、`pick`、`pop-row`、`pop-row-text`、`pop-sep`、`pop-title`、`primary`、`q-bar-label`、`q-bar-pct`、`q-bar-row`、`q-note`、`q-recent-row`、`q-recent-stat`、`q-recent-summary`、`q-recent-tick`、`q-run-foot`、`q-run-head`、`q-run-id`、`q-run-title`、`q-step`、`rooms-lib-n`、`rooms-lib-name`、`rooms-lib-opt`、`row-acts`、`selected`、`share-probe`（M4）、`share-row`（M4）、`share-row-sub`（M4）、`share-row-title`（M4）、`share-sel-bar`（M4）、`share-tok-tag`（M4）、`site-del`、`site-edit`、`site-main`、`site-name`、`site-row`、`site-sub`、`site-word`、`skel`、`spark`、`spin`、`src`、`st`、`st-why`、`sub-row`、`svc-row`、`svc-sub`、`svc-ttl`、`tick`、`toast-text`、`top-right`、`topbar`、`v`、`ver-main`、`x`
+
 ## C10 输入框的值以页面上的为准（M1 新增）
 
 场景有 6 步直接给输入框的 `value` 赋值、不派发 `input` 事件（`walk.json` 第 11、67、79、92、103 步，改的是登录框和创建站点向导），

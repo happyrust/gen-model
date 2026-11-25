@@ -27,6 +27,14 @@ const ID_MILESTONE = [
   [/^(cfg-|rooms-)/, 'M3'],
   [/^(site-|up-|btn-up-|svc-upgrade-modal$|btn-create-site$|btn-site-done$|preset-local$)/, 'M4']
 ];
+// M0 以后补的场景各自属于哪个里程碑。契约名单后来补上的 id，上面的表对不上的按最先用到它的场景定里程碑
+const SCENARIO_MILESTONE = [
+  [/^walk-shell\.json$/, 'M1'],
+  [/^walk-overview\.json$/, 'M2'],
+  [/^walk-settings\.json$/, 'M3'],
+  [/^walk-servers\.json$/, 'M4'],
+  [/^walk-collab\.json$/, 'M5']
+];
 const pick = (table, text, fallback) => (table.find(([re]) => re.test(text)) || [null, fallback])[1];
 
 export function survey() {
@@ -126,16 +134,26 @@ export function survey() {
   };
 
   // ── 4. 走查场景依赖的页面契约 ──
-  const walkFiles = fs.readdirSync(TESTS_DIR).filter((f) => /^walk.*\.json$/.test(f)).sort();
-  const contract = { files: walkFiles, steps: {}, totalSteps: 0, jsSteps: 0, globals: new Map(), ids: new Set(), runtimeIds: new Set(), dataAttrs: new Set(), classes: new Set() };
+  // 场景是一串步骤（数组）；walk-plan.json 这类对象不是场景
+  const walkFiles = fs.readdirSync(TESTS_DIR).filter((f) => /^walk.*\.json$/.test(f)).sort()
+    .filter((f) => Array.isArray(JSON.parse(readText(path.join(TESTS_DIR, f)))));
+  // where：「种类 名字」→ 用到它的场景文件
+  const contract = { files: walkFiles, steps: {}, totalSteps: 0, jsSteps: 0, globals: new Map(), ids: new Set(), runtimeIds: new Set(), dataAttrs: new Set(), classes: new Set(), where: new Map() };
+  let curFile = '';
+  const seen = (kind, name) => {
+    const k = kind + ' ' + name;
+    if (!contract.where.has(k)) contract.where.set(k, new Set());
+    contract.where.get(k).add(curFile);
+  };
   const scanSel = (q, isSel) => {
-    for (const m of String(q).matchAll(/#([A-Za-z][\w-]*)/g)) { if (ids.has(m[1])) contract.ids.add(m[1]); else if (isSel) contract.runtimeIds.add(m[1]); }
-    for (const m of String(q).matchAll(/\[(data-[\w-]+)/g)) contract.dataAttrs.add(m[1]);
-    if (isSel) for (const m of String(q).matchAll(/\.([A-Za-z][\w-]*)/g)) contract.classes.add(m[1]);
+    for (const m of String(q).matchAll(/#([A-Za-z][\w-]*)/g)) { if (ids.has(m[1])) { contract.ids.add(m[1]); seen('id', m[1]); } else if (isSel) contract.runtimeIds.add(m[1]); }
+    for (const m of String(q).matchAll(/\[(data-[\w-]+)/g)) { contract.dataAttrs.add(m[1]); seen('data', m[1]); }
+    if (isSel) for (const m of String(q).matchAll(/\.([A-Za-z][\w-]*)/g)) { contract.classes.add(m[1]); seen('class', m[1]); }
   };
   const SEL_FNS = new Set(['querySelector', 'querySelectorAll', 'closest', 'matches']);
   const CLASS_FNS = new Set(['contains', 'add', 'remove', 'toggle']);
   for (const f of walkFiles) {
+    curFile = f;
     const steps = JSON.parse(readText(path.join(TESTS_DIR, f)));
     contract.steps[f] = steps.length;
     contract.totalSteps += steps.length;
@@ -145,20 +163,23 @@ export function survey() {
       contract.jsSteps++;
       let ast;
       try { ast = acorn.parse('(' + s.js + ')', { ecmaVersion: 'latest', sourceType: 'script' }); } catch (_) { continue; }
-      for (const n of freeVars(ast)) if (decls.has(n)) contract.globals.set(n, (contract.globals.get(n) || 0) + 1);
+      for (const n of freeVars(ast)) if (decls.has(n)) { contract.globals.set(n, (contract.globals.get(n) || 0) + 1); seen('global', n); }
       walkAll(ast, (n) => {
-        if (n.type === 'Literal' && typeof n.value === 'string') { if (ids.has(n.value)) contract.ids.add(n.value); scanSel(n.value, false); }
+        if (n.type === 'Literal' && typeof n.value === 'string') { if (ids.has(n.value)) { contract.ids.add(n.value); seen('id', n.value); } scanSel(n.value, false); }
         if (n.type !== 'CallExpression' || n.callee.type !== 'MemberExpression' || n.callee.computed) return;
         const pn = n.callee.property.name;
         const a = n.arguments[0];
         if (SEL_FNS.has(pn) && a && a.type === 'Literal' && typeof a.value === 'string') scanSel(a.value, true);
         if (SEL_FNS.has(pn) && a && a.type === 'TemplateLiteral') for (const q of a.quasis) scanSel(q.value.cooked, true);
         const obj = n.callee.object;
-        if (CLASS_FNS.has(pn) && obj.type === 'MemberExpression' && obj.property && obj.property.name === 'classList' && a && a.type === 'Literal') contract.classes.add(String(a.value));
+        if (CLASS_FNS.has(pn) && obj.type === 'MemberExpression' && obj.property && obj.property.name === 'classList' && a && a.type === 'Literal') { contract.classes.add(String(a.value)); seen('class', String(a.value)); }
       });
     }
   }
   contract.idMilestone = (id) => pick(ID_MILESTONE, id, 'M?');
+  /** 用到这个名字的场景里最早的里程碑（kind：id / data / class / global） */
+  contract.firstMilestone = (kind, name) =>
+    [...(contract.where.get(kind + ' ' + name) || [])].map((f) => pick(SCENARIO_MILESTONE, f, 'M?')).filter((m) => m !== 'M?').sort()[0] || 'M?';
 
   // ── 5. 浏览器存储、定时器、计数器 ──
   const literalOf = (name) => { const d = decls.get(name); return d && d.kind === 'const' && d.node && d.node.type === 'Literal' ? String(d.node.value) : null; };
