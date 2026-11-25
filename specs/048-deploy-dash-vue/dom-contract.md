@@ -342,6 +342,44 @@ data-*：`data-base`、`data-cfg-goto`、`data-db`、`data-del`、`data-edit`、
 
 类名：`brand`、`btn-sm`、`card-head`、`cfg-group`、`cfg-guard-item`、`chip`、`col-cpu`、`col-hist`、`col-mem`、`col-state`、`col-up`、`col-ver`、`collapsed`、`danger`、`dark`、`doc-head`、`doc-notes`、`dot`、`empty-cell`、`flag`、`flash`、`footer-bar`、`form-actions`、`ghost`、`held`、`hero-row`、`job-none`、`job-out`、`job-sum`、`k`、`kpi-bar`、`line`、`link-btn`、`log-empty`、`log-line`、`log-right`、`metric-val`、`modal`、`modal-body`、`modal-foot`、`modal-head-tools`（M4）、`ok`、`pick`、`pop-row`、`pop-row-text`、`pop-sep`、`pop-title`、`primary`、`q-bar-label`、`q-bar-pct`、`q-bar-row`、`q-note`、`q-recent-row`、`q-recent-stat`、`q-recent-summary`、`q-recent-tick`、`q-run-foot`、`q-run-head`、`q-run-id`、`q-run-title`、`q-step`、`rooms-lib-n`、`rooms-lib-name`、`rooms-lib-opt`、`row-acts`、`selected`、`share-probe`（M4）、`share-row`（M4）、`share-row-sub`（M4）、`share-row-title`（M4）、`share-sel-bar`（M4）、`share-tok-tag`（M4）、`site-del`、`site-edit`、`site-main`、`site-name`、`site-row`、`site-sub`、`site-word`、`skel`、`spark`、`spin`、`src`、`st`、`st-why`、`sub-row`、`svc-row`、`svc-sub`、`svc-ttl`、`tick`、`toast-text`、`top-right`、`topbar`、`v`、`ver-main`、`x`
 
+## 追加：M5 补的场景 `walk-collab.json`（2026-11-25）
+
+`walk-collab.json` 用到的条目照样用 `inventory.mjs --merge-contract` 追加进 `dom-contract.json`：id 17 个、data-* 17 个、类名 5 个，全局名没有新的
+（场景只看页面上看得见的标题、按钮、输入框，不读旧页面的全局变量）。`view-collab`、`tab-collab` 新页面已经有（空容器、一直藏着的页签），其余是 M5 要写的。
+
+| id | 里程碑 | 所在组件 |
+|---|---|---|
+| `view-collab` | M1 | `CollabView.vue` |
+| `tab-collab` | M5 | `TopHeader.vue`（页签已在，显隐 M5 写） |
+| `collab-body` | M5 | `CollabView.vue`（M5 写） |
+| `collab-summary` | M5 | `CollabView.vue`（M5 写） |
+| `collab-tools` | M5 | `CollabView.vue`（M5 写） |
+| `collab-op-modal` | M5 | `CollabOpModal.vue`（M5 写） |
+| `collab-op-title` | M5 | `CollabOpModal.vue`（M5 写） |
+| `collab-op-ok` | M5 | `CollabOpModal.vue`（M5 写） |
+| `collab-op-cancel` | M5 | `CollabOpModal.vue`（M5 写） |
+| `collab-op-dissolve` | M5 | `CollabOpModal.vue`（M5 写） |
+| `collab-op-remove` | M5 | `CollabOpModal.vue`（M5 写） |
+| `collab-op-rotate` | M5 | `CollabOpModal.vue`（M5 写） |
+| `collab-dissolve-input` | M5 | `CollabOpModal.vue`（M5 写） |
+| `collab-dissolve-steps` | M5 | `CollabOpModal.vue`（M5 写） |
+| `collab-remove-rotate` | M5 | `CollabOpModal.vue`（M5 写） |
+| `collab-remove-steps` | M5 | `CollabOpModal.vue`（M5 写） |
+| `collab-rotate-steps` | M5 | `CollabOpModal.vue`（M5 写） |
+
+data-*（M5）：`data-collab-act`、`data-collab-assign-check`、`data-collab-db`、`data-collab-define`、`data-collab-field`、`data-collab-list`、`data-collab-member-head`、
+`data-collab-project`、`data-collab-slot`、`data-collab-status-kpis`、`data-collab-status-top`、`data-collab-topo-detail`、`data-collab-topo-host`、`data-edge-key`、
+`data-member`、`data-node-key`、`data-step`
+
+类名（M5）：`ct-guide-tab-on`、`ct-kpi`、`ct-kpi-label`、`ct-kpi-val`、`ct-members`
+
+场景对页面另有几处依赖，新页面一并保持：
+
+- 发请求每次现取 `window.fetch`：场景在点「异地协同」页签之前替换它，中继的三个接口在场景里作答（见 `acceptance/baseline-2026-11-24.md` 的 M5 一节）。
+- 共享密钥和 broker 口令每次现取 `crypto.getRandomValues` 生成：场景换成固定种子，新旧页面生成的密钥要一样，请求对拍连密钥摘要一起比。
+- 按钮「灰着」认 `disabled` 或 `aria-disabled="true"`（旧页面协同页的按钮用后一种）。
+- 「下一步」「上一步」「下发并激活」「返回」这些按钮不在 `#collab-body` 里，场景在整个 `#view-collab` 里找第一个看得见的。
+
 ## C10 输入框的值以页面上的为准（M1 新增）
 
 场景有 6 步直接给输入框的 `value` 赋值、不派发 `input` 事件（`walk.json` 第 11、67、79、92、104 步，改的是登录框和创建站点向导；

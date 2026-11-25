@@ -1,5 +1,5 @@
 // 对拍两份请求记录（web-walk.js --reqlog 写的），规范 048 的 SC-2：新页面发给面板服务的请求要和旧页面一致。
-//   node reqlog-diff.js <旧页面.jsonl> <新页面.jsonl> [--ignore-query k1,k2] [--ignore-body k1,k2] [--paths <正则>]
+//   node reqlog-diff.js <旧页面.jsonl> <新页面.jsonl> [--ignore-query k1,k2] [--ignore-body k1,k2] [--paths <正则>] [--writes-by-origin]
 //
 // 规则：
 //   写请求（GET 以外）：逐条比，顺序、目标、路径、查询串、请求体、带没带令牌、自定义头的名字都要一致。
@@ -10,6 +10,9 @@
 //   --ignore-query / --ignore-body：每次都变的查询参数或请求体字段（时间戳、随机数），只比有没有这个键，不比值。
 //   --paths <正则>：只比路径符合这个正则的请求。新页面分里程碑做，还没做到的页面不会发它们的请求，
 //                  每个里程碑用它只比已经做完的那些接口；M6 全量对拍时不加这个参数。
+//   --writes-by-origin：写请求按发往哪台分成几串，每串各比各的先后，串和串之间谁先谁后不比。页面同时给几台发请求时用
+//                       （异地协同的下发：各成员一串、彼此并发，台与台之间的先后看各台应答的快慢，每次不同）。
+//                       哪台是哪台按它在记录里第一次出现（读写都算）的先后认，端口照旧不比。
 // 全部一致退出码 0，有差异退出码 1，用法不对退出码 2。
 'use strict';
 const fs = require('fs');
@@ -24,6 +27,7 @@ const ignoreQuery = list('--ignore-query');
 const ignoreBody = list('--ignore-body');
 const pathsArg = rest.indexOf('--paths') >= 0 ? String(rest[rest.indexOf('--paths') + 1] || '') : '';
 const onlyPaths = pathsArg ? new RegExp(pathsArg) : null;
+const byOrigin = rest.includes('--writes-by-origin');
 const load = f => fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l))
   .filter(r => r.method !== 'OPTIONS' && (!onlyPaths || onlyPaths.test(String(r.path))));
 
@@ -49,10 +53,35 @@ const wa = a.filter(isWrite);
 const wb = b.filter(isWrite);
 const problems = [];
 
-for (let i = 0; i < Math.max(wa.length, wb.length); i++) {
-  if (!wa[i]) problems.push(`写请求 #${i + 1}：新页面多发了一条\n    新：${show(wb[i])}`);
-  else if (!wb[i]) problems.push(`写请求 #${i + 1}：新页面少发了一条\n    旧：${show(wa[i])}`);
-  else if (writeKey(wa[i]) !== writeKey(wb[i])) problems.push(`写请求 #${i + 1} 不一致\n    旧：${show(wa[i])}\n    新：${show(wb[i])}`);
+// 写请求排成几串比：缺省整份记录一串；--writes-by-origin 时按发往哪台分串。
+// 规整掉端口以后一样的几台（本机上起的几个模拟代理），按它们第一次出现的先后叫第 1 台、第 2 台
+const writeRuns = list => {
+  if (!byOrigin) return new Map([['', list.filter(isWrite)]]);
+  const seen = new Map();
+  const runs = new Map();
+  for (const r of list) {
+    const norm = originOf(r);
+    if (!seen.has(norm)) seen.set(norm, []);
+    const hosts = seen.get(norm);
+    if (!hosts.includes(r.origin || '')) hosts.push(r.origin || '');
+    if (!isWrite(r)) continue;
+    const key = (norm || '本页') + ' 第 ' + (hosts.indexOf(r.origin || '') + 1) + ' 台';
+    if (!runs.has(key)) runs.set(key, []);
+    runs.get(key).push(r);
+  }
+  return runs;
+};
+const runsA = writeRuns(a);
+const runsB = writeRuns(b);
+for (const key of new Set([...runsA.keys(), ...runsB.keys()])) {
+  const xa = runsA.get(key) || [];
+  const xb = runsB.get(key) || [];
+  const tag = key ? `（发往${key}）` : '';
+  for (let i = 0; i < Math.max(xa.length, xb.length) && problems.length < 20; i++) {
+    if (!xa[i]) problems.push(`写请求${tag} #${i + 1}：新页面多发了一条\n    新：${show(xb[i])}`);
+    else if (!xb[i]) problems.push(`写请求${tag} #${i + 1}：新页面少发了一条\n    旧：${show(xa[i])}`);
+    else if (writeKey(xa[i]) !== writeKey(xb[i])) problems.push(`写请求${tag} #${i + 1} 不一致\n    旧：${show(xa[i])}\n    新：${show(xb[i])}`);
+  }
   if (problems.length >= 20) { problems.push('（写请求的差异太多，后面的不列了）'); break; }
 }
 

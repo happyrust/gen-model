@@ -150,6 +150,10 @@ for (const { scenario } of scenarios) {
   const args = [tool('reqlog-diff.js'), a, b];
   const paths = rule.paths || ms.paths;
   if (paths) args.push('--paths', paths);
+  // 这份场景请求对拍的额外规则（只比键的字段、写请求按目标分串），登记在 walk-plan.json 的 reqlog 里
+  const reqRule = (plan.reqlog || {})[scenario] || {};
+  if (reqRule.ignoreBody && reqRule.ignoreBody.length) args.push('--ignore-body', reqRule.ignoreBody.join(','));
+  if (reqRule.writesByOrigin) args.push('--writes-by-origin');
   const r = spawnSync(process.execPath, args, { encoding: 'utf8' });
   const out = String(r.stdout || '').trim().split('\n');
   if (r.status === 0) note(`${scenario}：${out.filter(l => /^(旧页面|新页面)：/.test(l)).join('；')}；一致`);

@@ -1,0 +1,231 @@
+# #collab-body
+<div data-key="assign|#|create|" id="collab-body">
+  <div class="ct-page">
+    <ol class="collab-steps">
+      <li class="collab-step collab-step-done">
+        <span>
+          "#"
+        "成员与 broker"
+      <li class="collab-step collab-step-on">
+        <span>
+          "#"
+        "分库与地址"
+      <li class="collab-step">
+        <span>
+          "#"
+        "预检"
+      <li class="collab-step">
+        <span>
+          "#"
+        "下发并激活"
+    <div class="collab-banner ct-step-tip">
+      <div>
+        <b>
+          "第 # 步怎么填："
+        "【自有库】只勾选由该站点本地用 E#D 修改保存的设计库（两台站点严禁勾同一个库；只收不发的校对站一个都不勾）。【连接中继的主机】与 Broker 同机填 #，异机填 Broker IP。【对外地址】填其他站点能访问到该站后端的 http://IP:后端端口。"
+      <button class="btn-link" data-collab-act="open-guide-step" data-step="#" type="button">
+        "看完整图文教程 →"
+    <div class="ct-main">
+      <div class="collab-stack">
+        <section class="ct-card">
+          <div class="ct-card-head">
+            <div class="ct-top-left">
+              <h3 class="ct-card-title">
+                "plant-stack · AvevaMarineSample"
+              <span class="tag-pill">
+                "broker 在这台"
+            <span data-collab-member-badge="http://#|avevamarinesample">
+              <span class="ok st-pill">
+                "配置就绪"
+          <div class="ct-pad">
+            <div class="ct-field-grid3">
+              <label class="ct-field">
+                <span>
+                  "站点标识 (location)"
+                <input data-collab-field="location" data-member="http://#|avevamarinesample" type="text" value="plant-stack-AvevaMarineSample" .value="plant-stack-AvevaMarineSample">
+              <label class="ct-field">
+                <span>
+                  "连接中继的主机"
+                <input data-collab-field="broker-host" data-member="http://#|avevamarinesample" type="text" value="#" .value="#">
+              <label class="ct-field">
+                <span>
+                  "对外下载地址"
+                <input data-collab-field="advertise" data-member="http://#|avevamarinesample" type="text" value="http://#" .value="http://#">
+            <div data-collab-dbs="http://#|avevamarinesample" data-stamp="#|">
+              <div class="ct-dbs-head">
+                "自有设计库（只勾选由本站写入的库；不勾表示只接收对端库）："
+              <div class="collab-dbs">
+                <label class="ct-db-pill ct-db-pill-on">
+                  <input data-collab-db="#" data-member="http://#|avevamarinesample" type="checkbox" value="#" .value="#" .checked=true>
+                  <span>
+                    "# /MDS/TEMPLATES/ORI"
+                <label class="ct-db-pill ct-db-pill-on">
+                  <input data-collab-db="#" data-member="http://#|avevamarinesample" type="checkbox" value="#" .value="#" .checked=true>
+                  <span>
+                    "# /#RX-ARCHHB"
+                <label class="ct-db-pill">
+                  <input data-collab-db="#" data-member="http://#|avevamarinesample" type="checkbox" value="#" .value="#" .checked=false>
+                  <span>
+                    "# /#WCC-PIPEBJ"
+                <label class="ct-db-pill">
+                  <input data-collab-db="#" data-member="http://#|avevamarinesample" type="checkbox" value="#" .value="#" .checked=false>
+                  <span>
+                    "# /SITE-CABLE"
+                <label class="ct-db-pill">
+                  <input data-collab-db="#" data-member="http://#|avevamarinesample" type="checkbox" value="#" .value="#" .checked=false>
+                  <span>
+                    "# /SITE-STRUCTURE"
+            <p class="field-msg">  （藏着，里面不记）
+        <section class="ct-card">
+          <div class="ct-card-head">
+            <div class="ct-top-left">
+              <h3 class="ct-card-title">
+                "协同二号机 · AvevaMarineSample"
+            <span data-collab-member-badge="http://#|avevamarinesample">
+              <span class="ok st-pill">
+                "配置就绪"
+          <div class="ct-pad">
+            <div class="ct-field-grid3">
+              <label class="ct-field">
+                <span>
+                  "站点标识 (location)"
+                <input data-collab-field="location" data-member="http://#|avevamarinesample" type="text" value="AvevaMarineSample" .value="AvevaMarineSample">
+              <label class="ct-field">
+                <span>
+                  "连接中继的主机"
+                <input data-collab-field="broker-host" data-member="http://#|avevamarinesample" type="text" value="#" .value="#">
+              <label class="ct-field">
+                <span>
+                  "对外下载地址"
+                <input data-collab-field="advertise" data-member="http://#|avevamarinesample" type="text" value="http://#" .value="http://#">
+            <div data-collab-dbs="http://#|avevamarinesample" data-stamp="#|">
+              <div class="ct-dbs-head">
+                "自有设计库（只勾选由本站写入的库；不勾表示只接收对端库）："
+              <div class="collab-dbs">
+                <label class="ct-db-pill">
+                  <input data-collab-db="#" data-member="http://#|avevamarinesample" type="checkbox" value="#" .value="#" .checked=false>
+                  <span>
+                    "# /MDS/TEMPLATES/ORI"
+                <label class="ct-db-pill">
+                  <input data-collab-db="#" data-member="http://#|avevamarinesample" type="checkbox" value="#" .value="#" .checked=false>
+                  <span>
+                    "# /#RX-ARCHHB"
+                <label class="ct-db-pill ct-db-pill-on">
+                  <input data-collab-db="#" data-member="http://#|avevamarinesample" type="checkbox" value="#" .value="#" .checked=true>
+                  <span>
+                    "# /#WCC-PIPEBJ"
+                <label class="ct-db-pill ct-db-pill-on">
+                  <input data-collab-db="#" data-member="http://#|avevamarinesample" type="checkbox" value="#" .value="#" .checked=true>
+                  <span>
+                    "# /SITE-CABLE"
+                <label class="ct-db-pill">
+                  <input data-collab-db="#" data-member="http://#|avevamarinesample" type="checkbox" value="#" .value="#" .checked=false>
+                  <span>
+                    "# /SITE-STRUCTURE"
+            <p class="field-msg">  （藏着，里面不记）
+      <div class="ct-side">
+        <section class="ct-card" data-collab-assign-check="">
+          <div class="ct-card-head">
+            <h3 class="ct-card-title">
+              "前置校验"
+            <span class="ok st-pill">
+              "全部通过"
+          <ul class="collab-check">
+            <li>
+              <span class="ok st-pill">
+                "通过"
+              "组标识与成员人数"
+            <li>
+              <span class="ok st-pill">
+                "通过"
+              "成员 location 唯一且合法"
+            <li>
+              <span class="ok st-pill">
+                "通过"
+              "自有库两两不重叠"
+            <li>
+              <span class="ok st-pill">
+                "通过"
+              "至少一个成员有自有库"
+            <li>
+              <span class="ok st-pill">
+                "通过"
+              "成员工程代号一致"
+            <li>
+              <span class="ok st-pill">
+                "通过"
+              "中继与对外下载地址合法"
+        <section class="ct-card">
+          <div class="ct-card-head">
+            <h3 class="ct-card-title">
+              "将组成的网"
+          <div class="ct-topo">
+            <div class="ct-host ct-reduced-motion" data-collab-assign-topo="" data-mode="canvas" style="height:#px">
+              <div class="ct-layer" data-collab-topo-machines="">
+                <div class="ct-machine" data-node-key="http://#" style="left:#px;top:#px;width:#px;height:#px">
+                  <div class="ct-machine-name" data-slot="name">
+                    "#"
+                <div class="ct-machine" data-node-key="http://#" style="left:#px;top:#px;width:#px;height:#px">
+                  <div class="ct-machine-name" data-slot="name">
+                    "#"
+              <svg class="ct-svg" data-collab-topo-svg="" height="#" viewBox="0 0 355 276" width="#">
+                <g class="ct-edge ct-edge-idle ct-edge-mqtt" data-collab-act="topo-edge" data-edge-key="mqtt:plant-stack-AvevaMarineSample">
+                  <path class="ct-hit" d="ML">
+                  <path class="ct-line" d="ML">
+                  <polygon class="ct-arrow" points="# # #">
+                  <circle class="ct-fly-dot hidden">  （藏着，里面不记）
+                  <text class="ct-elabel" text-anchor="middle" x="#" y="#">
+                    "#"
+                <g class="ct-edge ct-edge-idle ct-edge-mqtt" data-collab-act="topo-edge" data-edge-key="mqtt:AvevaMarineSample">
+                  <path class="ct-hit" d="ML">
+                  <path class="ct-line" d="ML">
+                  <polygon class="ct-arrow" points="# # #">
+                  <circle class="ct-fly-dot hidden">  （藏着，里面不记）
+                  <text class="ct-elabel" text-anchor="middle" x="#" y="#">
+                    "#"
+                <g class="ct-edge ct-edge-download ct-edge-idle" data-collab-act="topo-edge" data-edge-key="dl:plant-stack-AvevaMarineSample->AvevaMarineSample">
+                  <path class="ct-hit" d="ML">
+                  <path class="ct-line" d="ML">
+                  <polygon class="ct-arrow" points="# # #">
+                  <circle class="ct-fly-dot hidden">  （藏着，里面不记）
+                  <text class="ct-elabel" text-anchor="middle" x="#" y="#">
+                    "# #"
+                <g class="ct-edge ct-edge-download ct-edge-idle" data-collab-act="topo-edge" data-edge-key="dl:AvevaMarineSample->plant-stack-AvevaMarineSample">
+                  <path class="ct-hit" d="ML">
+                  <path class="ct-line" d="ML">
+                  <polygon class="ct-arrow" points="# # #">
+                  <circle class="ct-fly-dot hidden">  （藏着，里面不记）
+                  <text class="ct-elabel" text-anchor="middle" x="#" y="#">
+                    "# #"
+              <div class="ct-cards ct-layer" data-collab-topo-nodes="">
+                <div class="ct-broker" data-collab-act="topo-node" data-node-key="broker" data-state="ok" style="left:#px;top:#px;width:#px;height:#px">
+                  <div class="ct-k">
+                    "broker"
+                  <div class="ct-sub" data-slot="a">
+                    "#"
+                  <div class="ct-sub" data-slot="b">
+                    "collab-#"
+                <div class="ct-node" data-collab-act="topo-node" data-node-key="plant-stack-AvevaMarineSample" data-state="ok" style="left:#px;top:#px;width:#px;height:#px">
+                  <div class="ct-k" data-slot="name">
+                    "AvevaMarineSample"
+                  <div class="ct-loc" data-slot="loc">
+                    "plant-stack-AvevaMarineSample"
+                  <div class="ct-dbs" data-slot="dbs">
+                    "# #"
+                  <div class="ct-meta" data-slot="meta">
+                    "http://#"
+                  <div class="ct-live-line" data-live-state="idle" data-slot="live">
+                  <div class="ct-node-prog hidden">  （藏着，里面不记）
+                <div class="ct-node" data-collab-act="topo-node" data-node-key="AvevaMarineSample" data-state="ok" style="left:#px;top:#px;width:#px;height:#px">
+                  <div class="ct-k" data-slot="name">
+                    "AvevaMarineSample"
+                  <div class="ct-loc" data-slot="loc">
+                    "AvevaMarineSample"
+                  <div class="ct-dbs" data-slot="dbs">
+                    "# #"
+                  <div class="ct-meta" data-slot="meta">
+                    "http://#"
+                  <div class="ct-live-line" data-live-state="idle" data-slot="live">
+                  <div class="ct-node-prog hidden">  （藏着，里面不记）
+          <p class="card-note ct-foot-note">
+            "改库号或地址后实时更新拓扑预览。"

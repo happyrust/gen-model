@@ -1,0 +1,26 @@
+# #collab-op-modal .modal
+<div class="ct-modal modal">
+  <div class="modal-head">
+    <h2 id="collab-op-title">
+      "移出成员 plant-stack-AvevaMarineSample？"
+  <div class="modal-body" id="collab-op-body">
+    <div id="collab-op-dissolve" class="hidden">  （藏着，里面不记）
+    <div id="collab-op-remove">
+      <ul class="ct-op-steps" id="collab-remove-steps">
+        <li>
+          "先停止它的中继"
+        <li>
+          "删除它的协同配置和组定义"
+        <li>
+          "其余 # 个成员改写组定义，不再包含它"
+      <label class="check" for="collab-remove-rotate">
+        <input id="collab-remove-rotate" type="checkbox" .value="on" .checked=true>
+        "移出后轮换全组密钥"
+      <p class="card-note">
+        "建议勾上：它还知道旧密钥。"
+    <div id="collab-op-rotate" class="hidden">  （藏着，里面不记）
+  <div class="modal-foot">
+    <button id="collab-op-cancel" type="button">
+      "取消"
+    <button class="danger-solid" id="collab-op-ok" type="button">
+      "移出"
