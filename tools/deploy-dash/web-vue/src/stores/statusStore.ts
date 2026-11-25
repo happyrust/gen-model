@@ -17,6 +17,7 @@ import { useFleetStore, type SiteHealth, type TargetHooks } from './fleetStore';
 import { guarded, keepAsIs } from './guarded';
 import { useJobsStore } from './jobsStore';
 import { useLogStore } from './logStore';
+import { useRoomsStore } from './roomsStore';
 import { HIST_KEY_PREFIX } from './storageKeys';
 import { useUiStore } from './uiStore';
 
@@ -301,6 +302,8 @@ export const useStatusStore = defineStore('status', () => {
 
     // 任务盯守：最近做完的任务换了一个，就是有任务刚做完
     useJobsStore().noteLastJob(st.last_job);
+    // 房间页：和它有关的几样变了才动（该自动重读就读）
+    useRoomsStore().syncRoomsView();
   }
 
   // =========================================================================

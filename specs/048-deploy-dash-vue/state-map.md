@@ -117,9 +117,9 @@
 
 | 名字 | 行 | 声明 | 初值 | 引用 | 去向 | 说明 |
 |---|---:|---|---|---:|---|---|
-| `roomsSt` | 271 | const | `{ list: null, // 手里的清单：最近一次读成（state = ok）的那份…` | 12 | | |
-| `roomsPaintSeq` | 470 | let | `0` | 1 | | |
-| `roomsPaintCond` | 471 | let | `''` | 1 | | |
+| `roomsSt` | 271 | const | `{ list: null, // 手里的清单：最近一次读成（state = ok）的那份…` | 12 | `roomsStore` 模块私有的 `st`（`peek()` 只读看） | 不做响应式（清单上千行，S6）：旧代码调 `renderRooms()` 的地方调 `touch()`，页面按 `roomsView` 重算；切换目标时清掉，搜索词和排序留着 |
+| `roomsPaintSeq` | 470 | let | `0` | 1 | `useChunkedList` 私有的 `seq` | 补到一半又要画别的，旧的那一轮看到序号变了自己停下 |
+| `roomsPaintCond` | 471 | let | `''` | 1 | `useChunkedList` 私有的 `lastCond` | 条件变了表滚回顶上；条件没变时头一批写到眼下看着的那一行 |
 
 ## e-jobs.js（1 个）
 
@@ -132,14 +132,14 @@
 | 名字 | 行 | 声明 | 初值 | 引用 | 去向 | 说明 |
 |---|---:|---|---|---:|---|---|
 | `lastConfigGuard` | 4 | let | `null` | 4 | | |
-| `lastConfigRooms` | 6 | let | `null` | 2 | | |
+| `lastConfigRooms` | 6 | let | `null` | 2 | `roomsStore.configRooms`（shallowRef） | 两套规则面板共用；设置页那一块跟着它显隐 |
 | `cfgFlashTimer` | 10 | let | `0` | 1 | | |
 | `cfgSpyLockUntil` | 11 | let | `0` | 2 | | |
 | `cfgLoading` | 13 | let | `null` | 3 | | |
 | `cfgSaving` | 14 | let | `false` | 2 | | |
-| `roomsRuleConfigLoading` | 357 | let | `false` | 1 | | |
-| `roomRulePreviewing` | 454 | let | `false` | 1 | | |
-| `roomRuleSaving` | 559 | let | `false` | 3 | | |
+| `roomsRuleConfigLoading` | 357 | let | `false` | 1 | 模块私有（`roomsStore`） |  |
+| `roomRulePreviewing` | 454 | let | `false` | 1 | 模块私有的 `previewingAny`（`roomsStore`） | 两套面板共用；按钮置灰看每套面板自己的 `previewing` |
+| `roomRuleSaving` | 559 | let | `false` | 3 | 模块私有的 `savingAny`（`roomsStore`） | 两套面板共用；按钮置灰看每套面板自己的 `saving` |
 
 ## f3-site.js（8 个）
 
@@ -224,7 +224,7 @@
 | `lastNoticeSeq` | c1-core.js | 6 | 是游标不是守卫：已经看过的通知序号（`statusStore` 模块私有） |
 | `statusEpoch` | c2-status.js | 2 | 模块私有的纪元（`statusStore`）：重起状态轮询时加一，旧的那一轮循环自己退出；换目标后迟到的答复另由 `fleetStore.epoch` 挡 |
 | `logEpoch` | c3-actions.js | 4 | 模块私有的纪元（`logStore`）：换来源、换目标、代理重启时加一，路上的答复作废 |
-| `roomsPaintSeq` | d2-rooms.js | 1 | |
+| `roomsPaintSeq` | d2-rooms.js | 1 | 模块私有的序号（`useChunkedList`）：补画的那一轮看到序号变了自己停下；房间清单的读取另有 `st.reads` 只认最后发的一次，换目标后迟到的答复由 `fleetStore.epoch` 挡 |
 | `siteGateSeq` | f3-site.js | 3 | |
 | `siteProjSeq` | f3-site.js | 2 | |
 | `siteMdbSeq` | f3-site.js | 2 | |
@@ -246,7 +246,7 @@
 | c2-status.js:1770 | `onJobFinished` | setTimeout | `setTimeout(() => loadServiceVersions(true), 1500)` | 启停类任务做完 1.5 秒后重读一次服务版本 | `jobsStore` 的 `onJobFinished`（同样的延时） |
 | c3-actions.js:55 | `onLogSearchInput` | setTimeout | `setTimeout(() => renderLogs(), 180)` | 输入停 180 毫秒再筛；清空搜索词不等 | 组件内的延时：`LogCard.vue` `onSearchInput()` |
 | c3-actions.js:184 | `pollLogs` | setTimeout | `setTimeout(() => ctl.abort(), 15000)` | 一次日志请求最多等 15 秒 | `logStore` 的日志轮询（同样的超时） |
-| d2-rooms.js:473 | `roomsAfterPaint` | setTimeout | `setTimeout(fn, 0)` | | |
+| d2-rooms.js:473 | `roomsAfterPaint` | setTimeout | `setTimeout(fn, 0)` | 房间表每补一批（400 行）前等浏览器画完上一批：requestAnimationFrame 里再 setTimeout 0；要画别的时旧的那一轮自己停 | `composables/useChunkedList.ts` 的 `afterPaint`（同样的 requestAnimationFrame + setTimeout 0） |
 | f2-config.js:98 | `gotoConfigGroup` | setTimeout | `setTimeout(go, 1500)` | | |
 | f2-config.js:113 | `scrollToConfigGroup` | setTimeout | `setTimeout(() => el.classList.remove('flash'), 1600)` | | |
 | j-collab.js:2842 | `collabOnAct` | setTimeout | `setTimeout(() => { const runBox = byId('q-run'); const rec` | | |
