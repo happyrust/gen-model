@@ -98,11 +98,16 @@
       2026-11-25：侧栏、顶栏下拉框、设置页「换一台服务器…」、对比下拉框的「添加…」都接到真的弹窗；用例 `tests/stores/fleetShare.test.ts`（51 条）、
       `tests/components/serverModals.test.ts`（16 条）。新页面（代理模式）跑 `walk-servers.json` 41/41，请求和 6 份结构与基线一致。
       写用例时发现旧页面一处问题，记为 `legacy-changes.md` 的 L9
-- [ ] T403 `src/stores/siteStore.ts`、`src/modals/CreateSiteModal.vue`；`walkBridge.ts` 补上 `siteMode`、`createAndStartSite`
+- [x] T403 `src/stores/siteStore.ts`、`src/modals/CreateSiteModal.vue`；`walkBridge.ts` 补上 `siteMode`、`createAndStartSite`
+      2026-11-25：`f3-site.js` 逐个函数对照写进 `siteStore`（闸门、工程和 MDB 下拉、端口预设、首次配置和新建站点两条路、进度和完成页），弹窗只画和读写输入框（契约 C10）；
+      顶栏「创建站点」和概览「开始配置…」接到向导。用例 `tests/stores/siteStore.test.ts`（分段 11 的 35 条、分段 13 的 98 条，同名）、
+      `tests/components/createSite.test.ts`（8 条）。`walk.json` 第 102 步改了值就在同一步里读提示，新页面要下一拍才画出来：
+      拆成改值和读提示两步，旧页面上重跑 main 一轮，结果和请求与基线相同
 - [ ] T404 `src/stores/upgradeStore.ts`、`src/modals/UpgradeModal.vue`：本地包解析、对比、签名上传、升级、回滚；移除服务器时清掉它的升级密钥和版本清单；
       编辑服务器改了地址时升级密钥跟着挪到新地址（`fleetStore.onServerEdit` 的 `moved` 钩子，在 `boot.ts` 登记）
 - [ ] T405 把 M1 接到 `uiStore.notYet()` 的入口全部接到真的弹窗
 - [ ] T406 单测移植：旧单测分段 11、13、19，分段 8 里升级弹窗的部分，分段 17 留下的第 822 条
+      2026-11-25：分段 11、13 已随 T403 移植（133 条）
 - [ ] T407 出口：`walk.json` 的创建站点全流程通过，`walk2.json` 全部通过，新补的场景通过
 
 ## M5 异地协同（看板 CT-24 到 CT-29）

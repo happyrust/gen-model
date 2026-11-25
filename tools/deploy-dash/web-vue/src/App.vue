@@ -12,6 +12,7 @@ import FooterBar from './components/layout/FooterBar.vue';
 import HeroStatusRow from './components/layout/HeroStatusRow.vue';
 import JobBanner from './components/layout/JobBanner.vue';
 import TopHeader from './components/layout/TopHeader.vue';
+import CreateSiteModal from './modals/CreateSiteModal.vue';
 import ImportSitesModal from './modals/ImportSitesModal.vue';
 import ServerConnectModal from './modals/ServerConnectModal.vue';
 import ShareSitesModal from './modals/ShareSitesModal.vue';
@@ -50,6 +51,7 @@ onMounted(bootApp);
     </main>
   </div>
   <FooterBar />
+  <CreateSiteModal />
   <ServerConnectModal />
   <ShareSitesModal />
   <ImportSitesModal />

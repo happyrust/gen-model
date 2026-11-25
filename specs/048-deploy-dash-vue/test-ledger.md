@@ -670,41 +670,41 @@
 
 | # | 断言 | 类别 | 涉及的非照搬函数 | 去向 | 状态 |
 |---:|---|---|---|---|---|
-| 556 | e3d 下拉 一开始不出 | 改写 | `resetSitePicks` `fillSitePick` `clearSiteMdbs` 等 4 个 |  | 未处置 |
-| 557 | e3d 下拉 先列工程、再按工程子目录列 MDB | 改写 | `loadSiteProjects` `fillSitePick` `syncSiteProjectPick` 等 8 个 |  | 未处置 |
-| 558 | e3d 下拉 工程选项带代码，子目录那个选中 | 改写* | `loadSiteProjects` `fillSitePick` `syncSiteProjectPick` 等 8 个 |  | 未处置 |
-| 559 | e3d 下拉 根目录那行报找到几个 | 改写* | `loadSiteProjects` `fillSitePick` `syncSiteProjectPick` 等 8 个 |  | 未处置 |
-| 560 | e3d 下拉 MDB 不分大小写对上 all | 改写* | `loadSiteProjects` `fillSitePick` `syncSiteProjectPick` 等 8 个 |  | 未处置 |
-| 561 | e3d 下拉 选工程：填工程名称、清掉子目录、重列 MDB | 改写 | `pickSiteProject` `loadSiteMdbs` `clearSiteMdbs` 等 7 个 |  | 未处置 |
-| 562 | e3d 下拉 手填的 MDB 这个工程里没有：提示 | 改写* | `pickSiteProject` `loadSiteMdbs` `clearSiteMdbs` 等 7 个 |  | 未处置 |
-| 563 | e3d 下拉 清单里没有所填的 MDB：提交时算问题，说的是同一句；空着按 ALL 算 | 改写 | `siteMdbProblem` `siteProjectFolder` |  | 未处置 |
-| 564 | e3d 下拉 选 MDB：填进输入框、提示变好 | 改写 | `pickSiteMdb` `syncSiteMdbPick` `siteProjectFolder` 等 4 个 |  | 未处置 |
-| 565 | e3d 下拉 清单里有（不分大小写；到清单里对的时候不计前导斜杠）：不算问题 | 改写 | `siteMdbProblem` |  | 未处置 |
-| 566 | e3d 下拉 MDB 多写了前导斜杠、去掉以后清单里有：当场报错、说出该写成什么；下拉框不跟着选中，留着给人点 | 改写 | `syncSiteMdbPick` `setSiteFieldMsg` |  | 未处置 |
-| 567 | e3d 下拉 MDB 带斜杠时从下拉里点名字：填进输入框、提示变好 | 改写 | `pickSiteMdb` `syncSiteMdbPick` `siteProjectFolder` 等 4 个 |  | 未处置 |
-| 568 | e3d 下拉 MDB 带斜杠、去掉以后清单里也没有：当场报错，请从下拉选 | 改写 | `syncSiteMdbPick` `setSiteFieldMsg` |  | 未处置 |
-| 569 | e3d 下拉 MDB 中间带反斜杠：一样报错 | 改写 | `syncSiteMdbPick` `setSiteFieldMsg` |  | 未处置 |
-| 570 | e3d 下拉 MDB 把斜杠去掉：提示变好 | 改写 | `syncSiteMdbPick` `siteProjectFolder` `setSiteFieldMsg` |  | 未处置 |
-| 571 | e3d 下拉 改了子目录：工程下拉跟着选中 | 改写 | `onSiteProjectEdited` `syncSiteProjectPick` `siteProjectFolder` 等 7 个 |  | 未处置 |
-| 572 | e3d 下拉 晚到的旧答复不覆盖新的 | 改写 | `onSiteProjectEdited` `syncSiteProjectPick` `siteProjectFolder` 等 8 个 |  | 未处置 |
-| 573 | e3d 下拉 老代理（404）：下拉框不出、不报错 | 改写 | `loadSiteProjects` `fillSitePick` `clearSiteMdbs` 等 5 个 |  | 未处置 |
-| 574 | e3d 下拉 老代理（404）：没有清单，核对不了，提交时不算问题 | 改写 | `siteMdbProblem` |  | 未处置 |
-| 575 | e3d 下拉 没有清单 MDB 多写了前导斜杠：当场报错、说出该写成什么 | 改写 | `syncSiteMdbPick` `setSiteFieldMsg` |  | 未处置 |
-| 576 | e3d 下拉 没有清单 MDB 中间带斜杠：只说不能带 | 改写 | `syncSiteMdbPick` `setSiteFieldMsg` |  | 未处置 |
-| 577 | e3d 下拉 没有清单 改了工程、还是读不到清单（404）：斜杠那句话还在 | 改写 | `onSiteProjectEdited` `syncSiteProjectPick` `siteProjectFolder` 等 8 个 |  | 未处置 |
-| 578 | e3d 下拉 没有清单 把斜杠去掉：那句话收走 | 改写 | `syncSiteMdbPick` `setSiteFieldMsg` |  | 未处置 |
-| 579 | e3d 下拉 根目录下没工程：提示填上一级 | 改写 | `loadSiteProjects` `fillSitePick` `syncSiteProjectPick` 等 7 个 |  | 未处置 |
-| 580 | e3d 下拉 根目录下没工程：不再读 MDB、MDB 那行不重复报错 | 改写* | `loadSiteProjects` `fillSitePick` `syncSiteProjectPick` 等 7 个 |  | 未处置 |
-| 581 | e3d 下拉 根目录下没工程、MDB 带斜杠：MDB 那行只说斜杠 | 改写 | `loadSiteProjects` `fillSitePick` `syncSiteProjectPick` 等 7 个 |  | 未处置 |
-| 582 | e3d 下拉 读 MDB 出错：照实报 | 改写 | `onSiteProjectEdited` `syncSiteProjectPick` `siteProjectFolder` 等 7 个 |  | 未处置 |
-| 583 | e3d 下拉 读 MDB 出错：核对不了，提交时不算问题 | 改写 | `siteMdbProblem` |  | 未处置 |
-| 584 | e3d 下拉 读 MDB 出错后改了 MDB（不带斜杠）：报错那句话不动 | 改写 | `syncSiteMdbPick` |  | 未处置 |
-| 585 | e3d 下拉 根目录不对（4xx）：根目录那行报错、不再读 MDB | 改写 | `loadSiteProjects` `fillSitePick` `setSiteFieldMsg` 等 5 个 |  | 未处置 |
-| 586 | e3d 下拉 列工程超时：照样读所填工程的 MDB | 改写 | `loadSiteProjects` `fillSitePick` `setSiteFieldMsg` 等 7 个 |  | 未处置 |
-| 587 | e3d 下拉 根目录空着：不问、不出 | 改写 | `loadSiteProjects` `fillSitePick` `loadSiteMdbs` 等 7 个 |  | 未处置 |
-| 588 | e3d 下拉 根目录空着、MDB 带斜杠：不问，MDB 那行说斜杠 | 改写 | `loadSiteProjects` `fillSitePick` `loadSiteMdbs` 等 7 个 |  | 未处置 |
-| 589 | e3d 下拉 目标服务器地址不对：不问 | 改写 | `loadSiteProjects` `fillSitePick` `loadSiteMdbs` 等 7 个 |  | 未处置 |
-| 590 | e3d 下拉 每个请求都指明默认站点（面板看着别的站点时也不改道） | 改写* | `loadSiteProjects` `fillSitePick` `loadSiteMdbs` 等 7 个 |  | 未处置 |
+| 556 | e3d 下拉 一开始不出 | 改写 | `resetSitePicks` `fillSitePick` `clearSiteMdbs` 等 4 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 557 | e3d 下拉 先列工程、再按工程子目录列 MDB | 改写 | `loadSiteProjects` `fillSitePick` `syncSiteProjectPick` 等 8 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 558 | e3d 下拉 工程选项带代码，子目录那个选中 | 改写* | `loadSiteProjects` `fillSitePick` `syncSiteProjectPick` 等 8 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 559 | e3d 下拉 根目录那行报找到几个 | 改写* | `loadSiteProjects` `fillSitePick` `syncSiteProjectPick` 等 8 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 560 | e3d 下拉 MDB 不分大小写对上 all | 改写* | `loadSiteProjects` `fillSitePick` `syncSiteProjectPick` 等 8 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 561 | e3d 下拉 选工程：填工程名称、清掉子目录、重列 MDB | 改写 | `pickSiteProject` `loadSiteMdbs` `clearSiteMdbs` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 562 | e3d 下拉 手填的 MDB 这个工程里没有：提示 | 改写* | `pickSiteProject` `loadSiteMdbs` `clearSiteMdbs` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 563 | e3d 下拉 清单里没有所填的 MDB：提交时算问题，说的是同一句；空着按 ALL 算 | 改写 | `siteMdbProblem` `siteProjectFolder` | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 564 | e3d 下拉 选 MDB：填进输入框、提示变好 | 改写 | `pickSiteMdb` `syncSiteMdbPick` `siteProjectFolder` 等 4 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 565 | e3d 下拉 清单里有（不分大小写；到清单里对的时候不计前导斜杠）：不算问题 | 改写 | `siteMdbProblem` | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 566 | e3d 下拉 MDB 多写了前导斜杠、去掉以后清单里有：当场报错、说出该写成什么；下拉框不跟着选中，留着给人点 | 改写 | `syncSiteMdbPick` `setSiteFieldMsg` | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 567 | e3d 下拉 MDB 带斜杠时从下拉里点名字：填进输入框、提示变好 | 改写 | `pickSiteMdb` `syncSiteMdbPick` `siteProjectFolder` 等 4 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 568 | e3d 下拉 MDB 带斜杠、去掉以后清单里也没有：当场报错，请从下拉选 | 改写 | `syncSiteMdbPick` `setSiteFieldMsg` | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 569 | e3d 下拉 MDB 中间带反斜杠：一样报错 | 改写 | `syncSiteMdbPick` `setSiteFieldMsg` | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 570 | e3d 下拉 MDB 把斜杠去掉：提示变好 | 改写 | `syncSiteMdbPick` `siteProjectFolder` `setSiteFieldMsg` | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 571 | e3d 下拉 改了子目录：工程下拉跟着选中 | 改写 | `onSiteProjectEdited` `syncSiteProjectPick` `siteProjectFolder` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 572 | e3d 下拉 晚到的旧答复不覆盖新的 | 改写 | `onSiteProjectEdited` `syncSiteProjectPick` `siteProjectFolder` 等 8 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 573 | e3d 下拉 老代理（404）：下拉框不出、不报错 | 改写 | `loadSiteProjects` `fillSitePick` `clearSiteMdbs` 等 5 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 574 | e3d 下拉 老代理（404）：没有清单，核对不了，提交时不算问题 | 改写 | `siteMdbProblem` | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 575 | e3d 下拉 没有清单 MDB 多写了前导斜杠：当场报错、说出该写成什么 | 改写 | `syncSiteMdbPick` `setSiteFieldMsg` | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 576 | e3d 下拉 没有清单 MDB 中间带斜杠：只说不能带 | 改写 | `syncSiteMdbPick` `setSiteFieldMsg` | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 577 | e3d 下拉 没有清单 改了工程、还是读不到清单（404）：斜杠那句话还在 | 改写 | `onSiteProjectEdited` `syncSiteProjectPick` `siteProjectFolder` 等 8 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 578 | e3d 下拉 没有清单 把斜杠去掉：那句话收走 | 改写 | `syncSiteMdbPick` `setSiteFieldMsg` | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 579 | e3d 下拉 根目录下没工程：提示填上一级 | 改写 | `loadSiteProjects` `fillSitePick` `syncSiteProjectPick` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 580 | e3d 下拉 根目录下没工程：不再读 MDB、MDB 那行不重复报错 | 改写* | `loadSiteProjects` `fillSitePick` `syncSiteProjectPick` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 581 | e3d 下拉 根目录下没工程、MDB 带斜杠：MDB 那行只说斜杠 | 改写 | `loadSiteProjects` `fillSitePick` `syncSiteProjectPick` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 582 | e3d 下拉 读 MDB 出错：照实报 | 改写 | `onSiteProjectEdited` `syncSiteProjectPick` `siteProjectFolder` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 583 | e3d 下拉 读 MDB 出错：核对不了，提交时不算问题 | 改写 | `siteMdbProblem` | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 584 | e3d 下拉 读 MDB 出错后改了 MDB（不带斜杠）：报错那句话不动 | 改写 | `syncSiteMdbPick` | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 585 | e3d 下拉 根目录不对（4xx）：根目录那行报错、不再读 MDB | 改写 | `loadSiteProjects` `fillSitePick` `setSiteFieldMsg` 等 5 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 586 | e3d 下拉 列工程超时：照样读所填工程的 MDB | 改写 | `loadSiteProjects` `fillSitePick` `setSiteFieldMsg` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 587 | e3d 下拉 根目录空着：不问、不出 | 改写 | `loadSiteProjects` `fillSitePick` `loadSiteMdbs` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 588 | e3d 下拉 根目录空着、MDB 带斜杠：不问，MDB 那行说斜杠 | 改写 | `loadSiteProjects` `fillSitePick` `loadSiteMdbs` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 589 | e3d 下拉 目标服务器地址不对：不问 | 改写 | `loadSiteProjects` `fillSitePick` `loadSiteMdbs` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
+| 590 | e3d 下拉 每个请求都指明默认站点（面板看着别的站点时也不改道） | 改写* | `loadSiteProjects` `fillSitePick` `loadSiteMdbs` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，发出去的请求按旧用例的写法记） | 已移植 |
 
 ## 段 12（M4）创建站点向导的闸门：还没配置过 → 首次配置；已有站点、那台的代理会管多个站点 → 新建站点；其余一律拦下
 
@@ -740,104 +740,104 @@
 | 609 | 防火墙规则名 站点名里有命令行会另作解释的字符：不带站点名，改写后端端口 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 610 | 防火墙命令 放行后端、rs-server、前端三个端口，数据库端口不在里面 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 611 | 新建前的那段话 那台服务器没答文件夹和磁盘：只写端口、访问范围和结尾那句 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 612 | 表单里的服务设置 首次配置：数据库地址补成本机，站点名用工程名 | 改写 | `readSiteServices` |  | 未处置 |
-| 613 | 表单里的服务设置 新建站点：没填的数据库三项不带，站点名不带 | 改写 | `readSiteServices` |  | 未处置 |
-| 614 | 站点向导 网页片段里不再有 reset_work 和那个勾选框 | 改写* | `readSiteServices` |  | 未处置 |
-| 615 | 站点向导 网页片段里不再有「站点名称」那一栏 | 改写* | `readSiteServices` |  | 未处置 |
-| 616 | 站点向导 已有站点 打开：只读状态和能力表，不读它的配置 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 6 个 |  | 未处置 |
-| 617 | 站点向导 已有站点 打开：出说明，表单不显示，不能提交 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 6 个 |  | 未处置 |
-| 618 | 站点向导 已有站点 打开：说明写明哪台服务器、现有站点叫什么 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 6 个 |  | 未处置 |
-| 619 | 站点向导 已有站点 打开：说的是那台的代理版本旧、升级后能再建，不说只能有一个 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 6 个 |  | 未处置 |
-| 620 | 站点向导 已有站点 打开：标题和按钮还是原来的字 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 6 个 |  | 未处置 |
-| 621 | 站点向导 已有站点 打开：是当前服务器，给「去设置」 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 6 个 |  | 未处置 |
-| 622 | 站点向导 已有站点 打开：现有站点的值不进表单 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 6 个 |  | 未处置 |
-| 623 | 站点向导 已有站点 硬提交：只读一次状态和能力表，写请求 0 次 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 |  | 未处置 |
-| 624 | 站点向导 已有站点 硬提交：还是说明 | 改写* | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 |  | 未处置 |
-| 625 | 站点向导 说明里的两个去处：设置页、连接或导入 | 改写 | `siteGateGoConfig` `closeSiteModal` `siteGateGoImport` |  | 未处置 |
-| 626 | 站点向导 还没配置过 打开：读状态、读配置 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 7 个 |  | 未处置 |
-| 627 | 站点向导 还没配置过 打开：数据库地址的占位提示是本机 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 7 个 |  | 未处置 |
-| 628 | 站点向导 还没配置过 打开：表单照常、能提交，按配置填好 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 7 个 |  | 未处置 |
-| 629 | 站点向导 换了目标直接提交：按那一台刚取到的状态判，写请求 0 次 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 |  | 未处置 |
-| 630 | 站点向导 换了目标直接提交：说明写的是那一台，不给「去设置」 | 改写* | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 |  | 未处置 |
-| 631 | 站点向导 连接已有站点的服务器：读到状态为止，不读配置 | 改写 | `connectSiteTarget` `getSiteTarget` `siteGateNow` 等 5 个 |  | 未处置 |
-| 632 | 站点向导 连接已有站点的服务器：表单不回填、不能提交 | 改写* | `connectSiteTarget` `getSiteTarget` `siteGateNow` 等 5 个 |  | 未处置 |
-| 633 | 站点向导 连接已有站点的服务器：那一行写明没有读取配置 | 改写* | `connectSiteTarget` `getSiteTarget` `siteGateNow` 等 5 个 |  | 未处置 |
-| 634 | 站点向导 连接还没配置过的服务器：读配置、填表单、能提交 | 改写 | `connectSiteTarget` `getSiteTarget` `siteGateNow` 等 7 个 |  | 未处置 |
-| 635 | 站点向导 连接还没配置过的服务器：那一行照旧 | 改写* | `connectSiteTarget` `getSiteTarget` `siteGateNow` 等 7 个 |  | 未处置 |
-| 636 | 站点向导 状态取不到 提交：写请求 0 次，说明带原因 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 |  | 未处置 |
-| 637 | 站点向导 状态里没有 stack 提交：写请求 0 次 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 |  | 未处置 |
-| 638 | 站点向导 MDB 不在清单里 提交：一个请求都不发，那一栏和表单底下都报错 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 6 个 |  | 未处置 |
-| 639 | 站点向导 MDB 空着按 ALL 算：一样不发请求 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 6 个 |  | 未处置 |
-| 640 | 站点向导 MDB 在清单里（不分大小写）：照常往下走 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 |  | 未处置 |
-| 641 | 站点向导 MDB 清单没读到：核对不了，照常往下走 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 |  | 未处置 |
-| 642 | 站点向导 连接失败：不能提交，那一行照旧报连接失败 | 改写 | `connectSiteTarget` `getSiteTarget` `renderSiteGate` |  | 未处置 |
-| 643 | 站点向导 面板手上还没有状态时打开：先不让提交 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 5 个 |  | 未处置 |
-| 644 | 站点向导 晚到的打开结果不盖掉后来的判定 | 改写 | `connectSiteTarget` `getSiteTarget` `siteGateNow` 等 5 个 |  | 未处置 |
-| 645 | 站点向导 首次配置：写请求的顺序和原来一样 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 12 个 |  | 未处置 |
-| 646 | 站点向导 首次配置：写服务端口的请求不带 reset_work，房间开关照带，站点名用工程名 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 12 个 |  | 未处置 |
-| 647 | 站点向导 首次配置：写工程参数的请求里工程名就是这个名字 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 12 个 |  | 未处置 |
-| 648 | 站点向导 首次配置：没有服务在跑就不弹确认 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 12 个 |  | 未处置 |
-| 649 | 站点向导 首次配置：最后是启动任务 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 12 个 |  | 未处置 |
-| 650 | 站点向导 首次配置：做完切到这台服务器、关向导、回总览 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 12 个 |  | 未处置 |
-| 651 | 站点向导 首次配置 有服务在跑：先问，不同意就不写 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 11 个 |  | 未处置 |
-| 652 | 站点向导 首次配置 有服务在跑：同意后先停再写 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 |  | 未处置 |
-| 653 | 站点向导 写到一半失败：报错留在向导里，表单还在 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 11 个 |  | 未处置 |
-| 654 | 站点向导 写到一半失败：这台服务器这时已经算配置过了 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 11 个 |  | 未处置 |
-| 655 | 站点向导 写到一半失败 同一次打开里再提交：不拦，接着写完 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 |  | 未处置 |
-| 656 | 站点向导 放行过一台：别的已有站点的服务器照样拦 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 |  | 未处置 |
-| 657 | 站点向导 放行过的那台再点连接：照常读配置，表单能用 | 改写 | `connectSiteTarget` `getSiteTarget` `siteGateNow` 等 7 个 |  | 未处置 |
-| 658 | 站点向导 关掉再打开：按已有站点处理 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 6 个 |  | 未处置 |
-| 659 | 站点向导 关掉再打开 硬提交：写请求 0 次 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 |  | 未处置 |
-| 660 | 站点向导 表单没摆出来就提交：不写，重新读一遍让人核对 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 11 个 |  | 未处置 |
-| 661 | 新建站点 打开：读状态、能力表、新站点的缺省值，不读现有站点的配置 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 10 个 |  | 未处置 |
-| 662 | 新建站点 打开：表单照常、能提交，标题和按钮换成新建 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 10 个 |  | 未处置 |
-| 663 | 新建站点 打开：端口用那台服务器给的一组，别的取发布包的缺省 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 10 个 |  | 未处置 |
-| 664 | 新建站点 打开：工程那几项和数据库登录信息留空 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 10 个 |  | 未处置 |
-| 665 | 新建站点 打开：写明站点名就是工程名、在哪台服务器上建 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 10 个 |  | 未处置 |
-| 666 | 新建站点 打开：说一句新建前要空出多少磁盘（含余量，不叫「程序约占」） | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 10 个 |  | 未处置 |
-| 667 | 新建站点 打开：数据库三项的占位提示写明留空用发布包里的默认 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 10 个 |  | 未处置 |
-| 668 | 新建站点 核对不过：只发了一次只核对的请求 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 |  | 未处置 |
-| 669 | 新建站点 核对不过：那台服务器的话摆在表单下面，没有问确认，表单还在 | 改写* | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 |  | 未处置 |
-| 670 | 新建站点 MDB 不在清单里：一个请求都不发，那一栏和表单下面都报错，表单还在 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 6 个 |  | 未处置 |
-| 671 | 新建站点 核对过了先问一次，不同意就不提交 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 |  | 未处置 |
-| 672 | 新建站点 确认框：写着哪台服务器、站点名、文件夹、磁盘、端口和访问范围 | 文本 |  |  | 未处置 |
-| 673 | 新建站点 提交：先核对、再真提交、然后跟任务 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 12 个 |  | 未处置 |
-| 674 | 新建站点 提交的内容：工程参数、四个端口、访问范围、房间开关；没填的数据库三项不带，也不带站点名 | 改写* | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 12 个 |  | 未处置 |
-| 675 | 新建站点 只核对的那一次和真提交的只差 check_only | 改写* | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 12 个 |  | 未处置 |
-| 676 | 新建站点 进度：拷到第几个、正在做哪一步；程序拷完以后不能取消 | 改写* | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 12 个 |  | 未处置 |
-| 677 | 新建站点 只让本机访问：建好后切到新站点、回总览、收起向导，提示用那台服务器的话 | 改写* | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 12 个 |  | 未处置 |
-| 678 | 新建站点 做完：不再跟任务，主按钮恢复 | 改写* | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 12 个 |  | 未处置 |
-| 679 | 新建站点 填了的数据库地址、用户名、密码照带 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 19 个 |  | 未处置 |
-| 680 | 新建站点 确认框：全部网卡的说明要放行防火墙 | 文本 |  |  | 未处置 |
-| 681 | 新建站点 全部网卡：建好后切到新站点、回总览，向导不收起 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 19 个 |  | 未处置 |
-| 682 | 新建站点 全部网卡：列出要放行的三个端口和命令（数据库端口不在里面） | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 19 个 |  | 未处置 |
-| 683 | 新建站点 建好了的那一页：只留「完成」，顶上「再建一个站点」的说明收起 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 19 个 |  | 未处置 |
-| 684 | 新建站点 复制命令：复制成了说一声，浏览器不让复制就全选让人自己按 | 改写 | `copySiteFwCommand` |  | 未处置 |
-| 685 | 新建站点 建好以后再打开：回到表单，顶上的说明又出来 | 改写 | `closeSiteModal` `openSiteModal` `setSiteRooms` 等 11 个 |  | 未处置 |
-| 686 | 新建站点 没建成：回到表单，摆出那台服务器的话，填的值还在，没有切站点 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 11 个 |  | 未处置 |
-| 687 | 新建站点 任务在跑：向导摆进度，表单收起，左边的按钮改叫「关闭」 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 10 个 |  | 未处置 |
-| 688 | 新建站点 取消：发的是不带站点的取消请求，按钮置灰，说明改成在等它停下 | 改写 | `cancelSiteCreate` |  | 未处置 |
-| 689 | 新建站点 取消：再点不会重复发 | 改写 | `cancelSiteCreate` |  | 未处置 |
-| 690 | 新建站点 取消：任务结束后回到表单，摆出那台服务器的话（不算出错），没有切站点 | 改写 | `renderSiteJob` `finishSiteJob` `renderSiteStage` |  | 未处置 |
-| 691 | 新建站点 这一步不能取消：说明原因，按钮恢复，还在跟进度 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 11 个 |  | 未处置 |
-| 692 | 新建站点 这一步不能取消：任务照样跑完、切到新站点 | 改写 | `renderSiteJob` `finishSiteJob` `closeSiteModal` |  | 未处置 |
-| 693 | 新建站点 任务在跑时关掉向导：不再问进度、不取消、不切站点 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 18 个 |  | 未处置 |
-| 694 | 新建站点 再打开时任务还在跑：接着跟它，建好后读新站点自己的配置 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 14 个 |  | 未处置 |
-| 695 | 新建站点 再打开时任务还在跑：一打开就是进度 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 14 个 |  | 未处置 |
-| 696 | 新建站点 再打开时任务还在跑：跟进度时表单下面那句「要空出多少磁盘」不留着 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 14 个 |  | 未处置 |
-| 697 | 新建站点 接着跟的任务建好了：切到新站点，端口用新站点配置里的 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 14 个 |  | 未处置 |
-| 698 | 新建站点 连着五次问不到进度：不跟了，回到表单，说明任务不受影响 | 改写 | `closeSiteModal` `openSiteModal` `setSiteRooms` 等 18 个 |  | 未处置 |
-| 699 | 新建站点 那台服务器现在不能新建：摆出它的话，不能提交 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 10 个 |  | 未处置 |
-| 700 | 新建站点 不能新建、它的话没带「不能新建站点」：补上这半句 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 10 个 |  | 未处置 |
-| 701 | 新建站点 不能新建、它没说原因：只说不能 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 10 个 |  | 未处置 |
-| 702 | 新建站点 没找到空闲端口：端口留空，说一声，还能提交 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 10 个 |  | 未处置 |
-| 703 | 新建站点 缺省值没读到：说明原因，表单是空的，还能提交 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 10 个 |  | 未处置 |
-| 704 | 新建站点 表单和目标对不上（这边是新建，那台要首次配置）：写请求 0 次，按那一台重新读 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 16 个 |  | 未处置 |
-| 705 | 新建站点 表单和目标对不上：说明已经重新读过 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 16 个 |  | 未处置 |
-| 706 | 新建站点 连接另一台会管多个站点的服务器：读新站点的缺省值，不读它现有站点的配置 | 改写 | `connectSiteTarget` `getSiteTarget` `siteGateNow` 等 10 个 |  | 未处置 |
-| 707 | 新建站点 连接另一台：那一行写明读的是新站点的默认值，标题换成新建，表单清空 | 改写* | `connectSiteTarget` `getSiteTarget` `siteGateNow` 等 10 个 |  | 未处置 |
-| 708 | 新建站点 建在另一台服务器上：确认框写的是那一台，建好后记下它、切到它上面的新站点 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 12 个 |  | 未处置 |
-| 709 | 站点向导 发出去的每个请求都指明了站点：读新站点配置的那一次指新站点，其余都指默认站点 | 改写* | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 12 个 |  | 未处置 |
+| 612 | 表单里的服务设置 首次配置：数据库地址补成本机，站点名用工程名 | 改写 | `readSiteServices` | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 613 | 表单里的服务设置 新建站点：没填的数据库三项不带，站点名不带 | 改写 | `readSiteServices` | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 614 | 站点向导 网页片段里不再有 reset_work 和那个勾选框 | 改写* | `readSiteServices` | `web-vue/tests/stores/siteStore.test.ts`（同名用例；旧用例查旧网页片段，这里查新页面 `src/` 下的源码） | 已移植 |
+| 615 | 站点向导 网页片段里不再有「站点名称」那一栏 | 改写* | `readSiteServices` | `web-vue/tests/stores/siteStore.test.ts`（同名用例；旧用例查旧网页片段，这里查新页面 `src/` 下的源码） | 已移植 |
+| 616 | 站点向导 已有站点 打开：只读状态和能力表，不读它的配置 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 6 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 617 | 站点向导 已有站点 打开：出说明，表单不显示，不能提交 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 6 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 618 | 站点向导 已有站点 打开：说明写明哪台服务器、现有站点叫什么 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 6 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 619 | 站点向导 已有站点 打开：说的是那台的代理版本旧、升级后能再建，不说只能有一个 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 6 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 620 | 站点向导 已有站点 打开：标题和按钮还是原来的字 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 6 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 621 | 站点向导 已有站点 打开：是当前服务器，给「去设置」 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 6 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 622 | 站点向导 已有站点 打开：现有站点的值不进表单 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 6 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 623 | 站点向导 已有站点 硬提交：只读一次状态和能力表，写请求 0 次 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 624 | 站点向导 已有站点 硬提交：还是说明 | 改写* | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 625 | 站点向导 说明里的两个去处：设置页、连接或导入 | 改写 | `siteGateGoConfig` `closeSiteModal` `siteGateGoImport` | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 626 | 站点向导 还没配置过 打开：读状态、读配置 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 627 | 站点向导 还没配置过 打开：数据库地址的占位提示是本机 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 628 | 站点向导 还没配置过 打开：表单照常、能提交，按配置填好 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 629 | 站点向导 换了目标直接提交：按那一台刚取到的状态判，写请求 0 次 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 630 | 站点向导 换了目标直接提交：说明写的是那一台，不给「去设置」 | 改写* | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 631 | 站点向导 连接已有站点的服务器：读到状态为止，不读配置 | 改写 | `connectSiteTarget` `getSiteTarget` `siteGateNow` 等 5 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 632 | 站点向导 连接已有站点的服务器：表单不回填、不能提交 | 改写* | `connectSiteTarget` `getSiteTarget` `siteGateNow` 等 5 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 633 | 站点向导 连接已有站点的服务器：那一行写明没有读取配置 | 改写* | `connectSiteTarget` `getSiteTarget` `siteGateNow` 等 5 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 634 | 站点向导 连接还没配置过的服务器：读配置、填表单、能提交 | 改写 | `connectSiteTarget` `getSiteTarget` `siteGateNow` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 635 | 站点向导 连接还没配置过的服务器：那一行照旧 | 改写* | `connectSiteTarget` `getSiteTarget` `siteGateNow` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 636 | 站点向导 状态取不到 提交：写请求 0 次，说明带原因 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 637 | 站点向导 状态里没有 stack 提交：写请求 0 次 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 638 | 站点向导 MDB 不在清单里 提交：一个请求都不发，那一栏和表单底下都报错 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 6 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 639 | 站点向导 MDB 空着按 ALL 算：一样不发请求 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 6 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 640 | 站点向导 MDB 在清单里（不分大小写）：照常往下走 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 641 | 站点向导 MDB 清单没读到：核对不了，照常往下走 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 642 | 站点向导 连接失败：不能提交，那一行照旧报连接失败 | 改写 | `connectSiteTarget` `getSiteTarget` `renderSiteGate` | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 643 | 站点向导 面板手上还没有状态时打开：先不让提交 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 5 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 644 | 站点向导 晚到的打开结果不盖掉后来的判定 | 改写 | `connectSiteTarget` `getSiteTarget` `siteGateNow` 等 5 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 645 | 站点向导 首次配置：写请求的顺序和原来一样 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 12 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 646 | 站点向导 首次配置：写服务端口的请求不带 reset_work，房间开关照带，站点名用工程名 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 12 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 647 | 站点向导 首次配置：写工程参数的请求里工程名就是这个名字 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 12 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 648 | 站点向导 首次配置：没有服务在跑就不弹确认 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 12 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 649 | 站点向导 首次配置：最后是启动任务 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 12 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 650 | 站点向导 首次配置：做完切到这台服务器、关向导、回总览 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 12 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 651 | 站点向导 首次配置 有服务在跑：先问，不同意就不写 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 11 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 652 | 站点向导 首次配置 有服务在跑：同意后先停再写 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 653 | 站点向导 写到一半失败：报错留在向导里，表单还在 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 11 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 654 | 站点向导 写到一半失败：这台服务器这时已经算配置过了 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 11 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 655 | 站点向导 写到一半失败 同一次打开里再提交：不拦，接着写完 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 656 | 站点向导 放行过一台：别的已有站点的服务器照样拦 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 657 | 站点向导 放行过的那台再点连接：照常读配置，表单能用 | 改写 | `connectSiteTarget` `getSiteTarget` `siteGateNow` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 658 | 站点向导 关掉再打开：按已有站点处理 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 6 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 659 | 站点向导 关掉再打开 硬提交：写请求 0 次 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 660 | 站点向导 表单没摆出来就提交：不写，重新读一遍让人核对 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 11 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 661 | 新建站点 打开：读状态、能力表、新站点的缺省值，不读现有站点的配置 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 10 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 662 | 新建站点 打开：表单照常、能提交，标题和按钮换成新建 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 10 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 663 | 新建站点 打开：端口用那台服务器给的一组，别的取发布包的缺省 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 10 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 664 | 新建站点 打开：工程那几项和数据库登录信息留空 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 10 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 665 | 新建站点 打开：写明站点名就是工程名、在哪台服务器上建 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 10 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 666 | 新建站点 打开：说一句新建前要空出多少磁盘（含余量，不叫「程序约占」） | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 10 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 667 | 新建站点 打开：数据库三项的占位提示写明留空用发布包里的默认 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 10 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 668 | 新建站点 核对不过：只发了一次只核对的请求 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 669 | 新建站点 核对不过：那台服务器的话摆在表单下面，没有问确认，表单还在 | 改写* | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 670 | 新建站点 MDB 不在清单里：一个请求都不发，那一栏和表单下面都报错，表单还在 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 6 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 671 | 新建站点 核对过了先问一次，不同意就不提交 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 7 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 672 | 新建站点 确认框：写着哪台服务器、站点名、文件夹、磁盘、端口和访问范围 | 文本 |  | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 673 | 新建站点 提交：先核对、再真提交、然后跟任务 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 12 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 674 | 新建站点 提交的内容：工程参数、四个端口、访问范围、房间开关；没填的数据库三项不带，也不带站点名 | 改写* | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 12 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 675 | 新建站点 只核对的那一次和真提交的只差 check_only | 改写* | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 12 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 676 | 新建站点 进度：拷到第几个、正在做哪一步；程序拷完以后不能取消 | 改写* | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 12 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 677 | 新建站点 只让本机访问：建好后切到新站点、回总览、收起向导，提示用那台服务器的话 | 改写* | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 12 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 678 | 新建站点 做完：不再跟任务，主按钮恢复 | 改写* | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 12 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 679 | 新建站点 填了的数据库地址、用户名、密码照带 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 19 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 680 | 新建站点 确认框：全部网卡的说明要放行防火墙 | 文本 |  | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 681 | 新建站点 全部网卡：建好后切到新站点、回总览，向导不收起 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 19 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 682 | 新建站点 全部网卡：列出要放行的三个端口和命令（数据库端口不在里面） | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 19 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 683 | 新建站点 建好了的那一页：只留「完成」，顶上「再建一个站点」的说明收起 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 19 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 684 | 新建站点 复制命令：复制成了说一声，浏览器不让复制就全选让人自己按 | 改写 | `copySiteFwCommand` | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 685 | 新建站点 建好以后再打开：回到表单，顶上的说明又出来 | 改写 | `closeSiteModal` `openSiteModal` `setSiteRooms` 等 11 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 686 | 新建站点 没建成：回到表单，摆出那台服务器的话，填的值还在，没有切站点 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 11 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 687 | 新建站点 任务在跑：向导摆进度，表单收起，左边的按钮改叫「关闭」 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 10 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 688 | 新建站点 取消：发的是不带站点的取消请求，按钮置灰，说明改成在等它停下 | 改写 | `cancelSiteCreate` | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 689 | 新建站点 取消：再点不会重复发 | 改写 | `cancelSiteCreate` | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 690 | 新建站点 取消：任务结束后回到表单，摆出那台服务器的话（不算出错），没有切站点 | 改写 | `renderSiteJob` `finishSiteJob` `renderSiteStage` | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 691 | 新建站点 这一步不能取消：说明原因，按钮恢复，还在跟进度 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 11 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 692 | 新建站点 这一步不能取消：任务照样跑完、切到新站点 | 改写 | `renderSiteJob` `finishSiteJob` `closeSiteModal` | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 693 | 新建站点 任务在跑时关掉向导：不再问进度、不取消、不切站点 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 18 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 694 | 新建站点 再打开时任务还在跑：接着跟它，建好后读新站点自己的配置 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 14 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 695 | 新建站点 再打开时任务还在跑：一打开就是进度 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 14 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 696 | 新建站点 再打开时任务还在跑：跟进度时表单下面那句「要空出多少磁盘」不留着 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 14 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 697 | 新建站点 接着跟的任务建好了：切到新站点，端口用新站点配置里的 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 14 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 698 | 新建站点 连着五次问不到进度：不跟了，回到表单，说明任务不受影响 | 改写 | `closeSiteModal` `openSiteModal` `setSiteRooms` 等 18 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 699 | 新建站点 那台服务器现在不能新建：摆出它的话，不能提交 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 10 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 700 | 新建站点 不能新建、它的话没带「不能新建站点」：补上这半句 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 10 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 701 | 新建站点 不能新建、它没说原因：只说不能 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 10 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 702 | 新建站点 没找到空闲端口：端口留空，说一声，还能提交 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 10 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 703 | 新建站点 缺省值没读到：说明原因，表单是空的，还能提交 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 10 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 704 | 新建站点 表单和目标对不上（这边是新建，那台要首次配置）：写请求 0 次，按那一台重新读 | 改写 | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 16 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 705 | 新建站点 表单和目标对不上：说明已经重新读过 | 改写* | `openSiteModal` `setSiteRooms` `renderSiteStage` 等 16 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 706 | 新建站点 连接另一台会管多个站点的服务器：读新站点的缺省值，不读它现有站点的配置 | 改写 | `connectSiteTarget` `getSiteTarget` `siteGateNow` 等 10 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 707 | 新建站点 连接另一台：那一行写明读的是新站点的默认值，标题换成新建，表单清空 | 改写* | `connectSiteTarget` `getSiteTarget` `siteGateNow` 等 10 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 708 | 新建站点 建在另一台服务器上：确认框写的是那一台，建好后记下它、切到它上面的新站点 | 改写 | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 12 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
+| 709 | 站点向导 发出去的每个请求都指明了站点：读新站点配置的那一次指新站点，其余都指默认站点 | 改写* | `createAndStartSite` `getSiteTarget` `readSiteServices` 等 12 个 | `web-vue/tests/stores/siteStore.test.ts`（同名用例，假的是 fetch，按服务器分别答，请求连同是哪台、哪个站点一起记） | 已移植 |
 
 ## 段 14（M1）站点维度（Spec 042）：sitePath 怎么改写路径，api() 什么时候改写（fetch 是假的，发出去的地址都记下来）
 

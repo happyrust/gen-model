@@ -1,14 +1,16 @@
 // 走查场景用到的页面全局名（契约 C5）。旧页面的脚本是一整段，顶层函数和变量天然是全局的，场景直接拿来用；
 // 新页面是 ES 模块，要专门转出去。这是唯一允许往 window 上挂东西的文件，只做转出，不写逻辑。
-// 这里列的是已经有实现的；创建站点向导的那两个名字在 M4 接上。场景以后改成不依赖全局名，这个文件就可以删掉。
+// 场景以后改成不依赖全局名，这个文件就可以删掉。
 import { isLocalServiceRunning } from '../domain/config.js';
 import { api, type ApiOptions } from '../services/apiClient';
 import { useFleetStore } from '../stores/fleetStore';
+import { useSiteStore } from '../stores/siteStore';
 import { useUiStore } from '../stores/uiStore';
 
 export function installWalkBridge(): void {
   const ui = useUiStore();
   const fleet = useFleetStore();
+  const site = useSiteStore();
   const w = window as unknown as Record<string, unknown>;
 
   // 函数
@@ -19,6 +21,7 @@ export function installWalkBridge(): void {
   w.loadAgentInfo = () => fleet.loadAgentInfo();
   w.switchView = (name: string) => ui.switchView(name);
   w.isLocalServiceRunning = isLocalServiceRunning;
+  w.createAndStartSite = () => site.createAndStartSite();
 
   // 对象
   w.Tip = { hide: () => ui.tipHide(), now: (t: Element | null) => ui.tipNow(t), sync: () => ui.tipSync() };
@@ -29,4 +32,5 @@ export function installWalkBridge(): void {
   live('siteRows', () => fleet.siteRows);
   live('agentInfo', () => fleet.agentInfo);
   live('curView', () => ui.curView);
+  live('siteMode', () => site.siteMode);
 }

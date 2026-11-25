@@ -798,13 +798,13 @@ describe('结论栏', () => {
     expect([w.find('#hero-title').text(), w.find('#hero-icon .spin').exists(), cls(w, '#hero-icon'), off(w, 'btn-up'), off(w, 'btn-down'), off(w, 'btn-doctor')].join(' | '))
       .toBe('启动中 | true | hero-icon busy | 关：正在跑：一键启动 | 关：启动任务不能中途取消 | 关：正在跑：一键启动');
   });
-  it('还没配置：给「开始配置…」（向导在 M4 做，点了有交代），启停灰着说先完成配置；配置不合法：给「改配置…」，点了去设置页', async () => {
+  it('还没配置：给「开始配置…」，点了打开创建站点向导，启停灰着说先完成配置；配置不合法：给「改配置…」，点了去设置页', async () => {
     const fresh = hero({ services: [], stack: { first_run: true } });
     await fresh.w.find('#hero-fix-btn').trigger('click');
     const bad = hero({ services: four(['stopped', 'stopped', 'stopped', 'stopped']), stack: { config_valid: false } });
     await bad.w.find('#hero-fix-btn').trigger('click');
-    expect([fresh.w.find('#hero-title').text(), fresh.w.find('#hero-fix-btn').text(), off(fresh.w, 'btn-up'), fresh.ui.toasts.length, bad.w.find('#hero-title').text(), bad.w.find('#hero-fix-btn').text(), off(bad.w, 'btn-up'), bad.ui.curView].join(' | '))
-      .toBe('未配置 | 开始配置… | 关：先完成配置 | 1 | 配置不合法 | 改配置… | 关：配置不合法，先改配置 | config');
+    expect([fresh.w.find('#hero-title').text(), fresh.w.find('#hero-fix-btn').text(), off(fresh.w, 'btn-up'), fresh.ui.isModalOpen('site-modal'), bad.w.find('#hero-title').text(), bad.w.find('#hero-fix-btn').text(), off(bad.w, 'btn-up'), bad.ui.curView].join(' | '))
+      .toBe('未配置 | 开始配置… | 关：先完成配置 | true | 配置不合法 | 改配置… | 关：配置不合法，先改配置 | config');
   });
   it('几枚标签：配置不一致、自检没过、通知、别处占着启停的锁；点「自检 N 项」去看那次自检的结果', async () => {
     const { w, ui, jobs } = hero({ services: four(['ok', 'ok', 'ok', 'ok']), drift: [{ key: 'a.b', want: 1, have: 2 }, { key: 'c', want: 1, have: 2 }], lock: { held: true, command: 'stack up', pid: 4242 } }, (s) => {
