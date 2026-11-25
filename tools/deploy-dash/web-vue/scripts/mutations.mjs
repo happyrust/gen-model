@@ -501,5 +501,169 @@ export default [
     replace: 'if (false) void nextTick(fn);',
     tests: ['tests/components/config.test.ts'],
     expect: '切过来那一下这一页还藏着'
+  },
+
+  // ── M4 弹窗：版本与升级、创建站点、连接 / 分享 / 导入 ──
+  {
+    id: 'm4-01',
+    what: '读本机装着的版本不再写明默认站点（看着别的站点时会去读那个站点读不到的版本）',
+    file: 'src/stores/upgradeStore.ts',
+    find: "const res = await api('/v1/services/versions', { site: '' });",
+    replace: "const res = await api('/v1/services/versions', {});",
+    tests: ['tests/stores/upgradeStore.test.ts'],
+    expect: '读版本信息 看着默认站点：照常读，请求指明默认站点'
+  },
+  {
+    id: 'm4-02',
+    what: '推包签名只签路径不签查询参数（service、rel_path、offset 可以被换掉）',
+    file: 'src/stores/upgradeStore.ts',
+    find: 'return await buildUpgradeUseHeaders(bodyBytes, base, ep, svcPushUse(method, urlPath));',
+    replace: "return await buildUpgradeUseHeaders(bodyBytes, base, ep, svcPushUse(method, urlPath.split('?')[0]));",
+    tests: ['tests/stores/upgradeStore.test.ts'],
+    expect: '仅推送暂存：先领 nonce，再把文件 PUT 上去'
+  },
+  {
+    id: 'm4-03',
+    what: '服务端没设密钥时也索要升级密钥',
+    file: 'src/stores/upgradeStore.ts',
+    find: 'if (!rawKey && invKnown && !srvId && !keyDisabledByPolicy) return {};',
+    replace: 'if (false) return {};',
+    tests: ['tests/stores/upgradeStore.test.ts'],
+    expect: 'buildSvcPushHeaders 无 release.json 且免密钥时直接放行不索要密钥'
+  },
+  {
+    id: 'm4-04',
+    what: '升级密钥写进了浏览器存储',
+    file: 'src/stores/upgradeStore.ts',
+    find: "upgradeKeys[fleet.activeBase || ''] = (form.read().key || '').trim();",
+    replace: "upgradeKeys[fleet.activeBase || ''] = (form.read().key || '').trim(); sessionStorage.setItem('aios_upgrade_key', upgradeKeys[fleet.activeBase || '']);",
+    tests: ['tests/stores/upgradeStore.test.ts'],
+    expect: '升级密钥只在内存里'
+  },
+  {
+    id: 'm4-05',
+    what: '移除服务器时不丢掉它的升级密钥',
+    file: 'src/stores/upgradeStore.ts',
+    find: 'delete upgradeKeys[base];',
+    replace: 'void 0;',
+    tests: ['tests/stores/upgradeStore.test.ts'],
+    expect: '移除服务器：它的升级密钥、升级状态和历史一起丢掉'
+  },
+  {
+    id: 'm4-06',
+    what: '状态轮询每来一份就重画升级弹窗，不看运行状态变没变',
+    file: 'src/stores/upgradeStore.ts',
+    find: 'if (runStateSig(runSvcOf(upgradeModalSvc.value)) !== upgradeRunSig) renderUpgradeModal();',
+    replace: 'renderUpgradeModal();',
+    tests: ['tests/stores/upgradeStore.test.ts'],
+    expect: 'syncUpgradeModalRunState 服务起来了重画一次'
+  },
+  {
+    id: 'm4-07',
+    what: '看着别的站点也能打开升级弹窗（只提示不拦）',
+    file: 'src/stores/upgradeStore.ts',
+    find: "      ui.toast(why, 'info');\n      return;\n    }\n    upgradeModalSvc.value = svc || 'backend';",
+    replace: "      ui.toast(why, 'info');\n    }\n    upgradeModalSvc.value = svc || 'backend';",
+    tests: ['tests/stores/upgradeStore.test.ts'],
+    expect: '打开升级弹窗 看着别的站点：只说原因，不开窗，什么都不读'
+  },
+  {
+    id: 'm4-08',
+    what: '升级请求的请求体字段顺序和旧页面不一样（基线里的请求体逐字比）',
+    file: 'src/stores/upgradeStore.ts',
+    find: "postSvcFollowingJob('/v1/services/upgrade', { service: svc, force, auto_start: autoStart }, 'svc_upgrade', base, ep)",
+    replace: "postSvcFollowingJob('/v1/services/upgrade', { service: svc, auto_start: autoStart, force }, 'svc_upgrade', base, ep)",
+    tests: ['tests/stores/upgradeStore.test.ts'],
+    expect: '推送并升级（已经暂存）'
+  },
+  {
+    id: 'm4-09',
+    what: '创建站点提交时不再按那一刻取到的状态拦（已有站点的服务器也会发写请求）',
+    file: 'src/stores/siteStore.ts',
+    find: '      if (!g.ok) {\n        siteGateSeq++;',
+    replace: '      if (false) {\n        siteGateSeq++;',
+    tests: ['tests/stores/siteStore.test.ts'],
+    expect: '站点向导 已有站点 硬提交：只读一次状态和能力表，写请求 0 次'
+  },
+  {
+    id: 'm4-10',
+    what: '表单是按另一种情况摆的也照写（新建站点的表单写到要首次配置的服务器上）',
+    file: 'src/stores/siteStore.ts',
+    find: '      if (g.mode !== siteMode.value) {',
+    replace: '      if (false) {',
+    tests: ['tests/stores/siteStore.test.ts'],
+    expect: '新建站点 表单和目标对不上（这边是新建，那台要首次配置）：写请求 0 次，按那一台重新读'
+  },
+  {
+    id: 'm4-11',
+    what: '新站点建好以后读它的配置，读成了默认站点的（完成页上的端口和防火墙命令就是错的）',
+    file: 'src/stores/siteStore.ts',
+    find: "const cfg = await call('/v1/config', { silentAuth: true, site: run.site }, run.base, run.tok);",
+    replace: "const cfg = await call('/v1/config', { silentAuth: true, site: '' }, run.base, run.tok);",
+    tests: ['tests/stores/siteStore.test.ts'],
+    expect: '站点向导 发出去的每个请求都指明了站点'
+  },
+  {
+    id: 'm4-12',
+    what: '编辑服务器改了地址，不再通知各处把为旧地址记着的东西（升级密钥）挪过去',
+    file: 'src/stores/fleetStore.ts',
+    find: 'for (const h of editHooks) if (h.moved) h.moved(prevEdit, b);',
+    replace: 'void 0;',
+    tests: ['tests/stores/fleetShare.test.ts'],
+    expect: '编辑时改了地址：旧的那条换成新的（令牌带过去），为旧地址记着的东西挪到新地址'
+  },
+  {
+    id: 'm4-13',
+    what: '取消「包含访问令牌」以后分享链接里还带着令牌',
+    file: 'src/stores/fleetStore.ts',
+    find: 'const enc = encodeSiteSharePayload(chosen, { withToken, clientOrigin',
+    replace: 'const enc = encodeSiteSharePayload(chosen, { withToken: true, clientOrigin',
+    tests: ['tests/stores/fleetShare.test.ts'],
+    expect: '不带令牌：提醒换成一行普通说明，链接里没有令牌'
+  },
+  {
+    id: 'm4-14',
+    what: '关掉导入框以后，路上的探测结果还写进预览',
+    file: 'src/stores/fleetStore.ts',
+    find: '  function closeImportSitesModal(): void {\n    importProbeSeq++;',
+    replace: '  function closeImportSitesModal(): void {',
+    tests: ['tests/stores/fleetShare.test.ts'],
+    expect: '重新解析或关掉导入框：之前在路上的探测结果不再采纳'
+  },
+  {
+    id: 'm4-15',
+    what: '「本站点有房间」的勾选框标记里不再带 checked',
+    file: 'src/modals/CreateSiteModal.vue',
+    find: 'v-checked-attr="true"',
+    replace: '',
+    tests: ['tests/components/createSite.test.ts'],
+    expect: '「本站点有房间」的勾选框标记里带 checked'
+  },
+  {
+    id: 'm4-16',
+    what: '看着别的站点时「版本推送…」不再置灰',
+    file: 'src/views/overview/ServicesCard.vue',
+    find: ":aria-disabled=\"entry['btn-open-upgrade'].off ? 'true' : undefined\"",
+    replace: '',
+    tests: ['tests/components/upgrade.test.ts'],
+    expect: '在别的站点上点灰着的「版本推送…」：弹窗不打开，只给出原因'
+  },
+  {
+    id: 'm4-17',
+    what: '密钥框输入以后不再现读核对（密钥只在推送时才读到）',
+    file: 'src/modals/UpgradeModal.vue',
+    find: '@input="up.onUpgradeKeyInput()"',
+    replace: '',
+    tests: ['tests/components/upgrade.test.ts'],
+    expect: '密钥框：输入以后马上核对'
+  },
+  {
+    id: 'm4-18',
+    what: '别的站点上选「面板」日志只写「还没有日志」，不说记在默认站点上',
+    file: 'src/stores/logStore.ts',
+    find: "else if (logSource.value === 'agent' && fleet.curSite) msg =",
+    replace: 'else if (false) msg =',
+    tests: ['tests/stores/logStore.test.ts'],
+    expect: '日志 别的站点上选「面板」：说明这份日志记在默认站点上'
   }
 ];

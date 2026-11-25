@@ -353,3 +353,48 @@ describe('看「全部」：七个来源合在一起', () => {
     expect(texts() + ' | ' + log.countText).toBe('agent:代理启动 | 1 / 2 行');
   });
 });
+
+// 代理自己的日志（页面上叫「面板」）只有一份，记在默认站点上；别的站点这个来源是空的（旧单测分段 19，用例名和期望值沿用旧断言）。
+// 旧断言直接改「读没读到、有没有错、刚清空过」这几个变量，这里用假的答复把页面带到同样的地步。
+describe('面板日志记在默认站点上', () => {
+  /** 换到一个来源，答它「一行都没有」，返回页面上那句话 */
+  const emptyOf = async (log: ReturnType<typeof useLogStore>, site: string, src: string) => {
+    useFleetStore().curSite = site;
+    script.push(() => json({ newest: 0 }));
+    script.push(() => json({ lines: [], next: 0, newest: 0 }));
+    log.setLogSource(src);
+    await vi.advanceTimersByTimeAsync(300);
+    return log.empty && log.empty.msg;
+  };
+  it('日志 别的站点上选「面板」：说明这份日志记在默认站点上', async () => {
+    const { log } = open();
+    log.startPolling();
+    expect(await emptyOf(log, 'PLANT-B', 'agent')).toBe('面板日志只有一份，记在默认站点上。切到默认站点看。');
+  });
+  it('日志 别的站点上选「面板」刚清空过：还是这句（不会有新日志接着出现）', async () => {
+    const { log } = open();
+    log.startPolling();
+    await emptyOf(log, 'PLANT-B', 'agent');
+    log.clearLogs();
+    expect(log.empty && log.empty.msg).toBe('面板日志只有一份，记在默认站点上。切到默认站点看。');
+  });
+  it('日志 默认站点上选「面板」、别的站点上选别的来源：和以前一样', async () => {
+    const { log } = open();
+    log.startPolling();
+    const said = [await emptyOf(log, '', 'agent'), await emptyOf(log, 'PLANT-B', 'backend'), await emptyOf(log, 'PLANT-B', 'job')];
+    expect(said.join(' / ')).toBe('面板还没有日志。 / 后端还没有日志。 / 还没有任务输出。');
+  });
+  it('日志 别的站点上选「面板」还在读、读不到：照实说', async () => {
+    const { log } = open();
+    useFleetStore().curSite = 'PLANT-B';
+    log.setLogSource('agent');
+    log.startPolling();
+    await settle();
+    const reading = log.empty && log.empty.msg;
+    log.stopPolling();
+    script.push(() => Promise.reject(new TypeError('Failed to fetch')));
+    log.startPolling();
+    await settle();
+    expect([reading, log.empty && log.empty.msg].join(' / ')).toBe('正在读取面板日志… / 读不到面板日志：连不上');
+  });
+});
