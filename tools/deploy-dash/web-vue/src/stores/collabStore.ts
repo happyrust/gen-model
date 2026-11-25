@@ -27,8 +27,9 @@ import { useFleetStore } from './fleetStore';
 import { COLLAB_VIEW_KEY } from './storageKeys';
 import { useUiStore } from './uiStore';
 
-/** 协同接口的答复和旧实现里的对象（站点、草稿、计划…）都按旧实现的字段用，这一层不逐个定类型 */
-type Loose = ApiData;
+/** 协同接口的答复和旧实现里的对象（站点、草稿、计划…）都按旧实现的字段用，这一层不逐个定类型；协同页的组件也用它 */
+export type CollabData = ApiData;
+type Loose = CollabData;
 
 /** 操作弹窗（旧的 #collab-op-modal 是静态标记，打开时改标题、步骤、确定按钮）。哪一块显示看 s.opKind */
 export interface CollabOp {
@@ -88,6 +89,8 @@ export interface CollabState {
   guideStep: number;
   /** 中继那一块「组标识撞了」的提示（旧的 collabPatchBrokerMsg 直接改元素） */
   brokerMsg: string;
+  /** 「选成员」那一栏被修补过几次（旧的 collabPatchMembersMeta）：视图拿它和外壳画出来时的值比，决定页脚还是不是画那一刻的样子 */
+  membersMetaSeq: number;
   op: CollabOp;
 }
 
@@ -121,8 +124,9 @@ export interface CollabActCtx {
   nodeKey?: string;
 }
 
+// 没打开过时和旧页面的静态标记一样：标题「请确认」、确定按钮 danger-solid
 const emptyOp = (): CollabOp => ({
-  heading: '', dissolveLabel: '', dissolveSteps: [], removeSteps: [], rotateSteps: [], okLabel: '确定', okClass: 'primary'
+  heading: '', dissolveLabel: '', dissolveSteps: [], removeSteps: [], rotateSteps: [], okLabel: '确定', okClass: 'danger-solid'
 });
 
 export const useCollabStore = defineStore('collab', () => {
@@ -145,7 +149,7 @@ export const useCollabStore = defineStore('collab', () => {
     precheckRows: null, result: null, live: '', groupKey: '', snap: null, doctor: null, viewMode: storedView(), memberOpen: '',
     topoSel: '', topoCache: null, opKind: '', opMember: '', opened: false, converge: null, booted: false, statusInFlight: false,
     refreshSeq: 0, livePaused: false, liveOnlyActive: false, liveState: null, liveEvents: [], guideOpen: null, guideStep: 0,
-    brokerMsg: '', op: emptyOp()
+    brokerMsg: '', membersMetaSeq: 0, op: emptyOp()
   });
   let secrets: Loose = null;
   let replayTimers: ReturnType<typeof setTimeout>[] = [];
@@ -245,6 +249,11 @@ export const useCollabStore = defineStore('collab', () => {
       if (!m) return;
       m.location_dbs = box.nums;
     });
+  }
+  // 旧的 collabPatchMembersMeta()：只修补「选成员」那一栏的已勾徽标、页脚里的 Broker 主机和中继单选的高亮，外壳其余部分不动
+  function patchMembersMeta(): void {
+    s.membersMetaSeq += 1;
+    render();
   }
   // 旧的 collabPatchBrokerMsg()：组标识或端口改了，重算「组标识撞了」的提示
   function patchBrokerMsg(): void {
@@ -1257,12 +1266,11 @@ export const useCollabStore = defineStore('collab', () => {
     if (field === 'dissolve') { opSync(); return; }
     if (!s.draft) return;
     if (field === 'group-id' || field === 'port') { patchBrokerMsg(); return; }
-    // 旧实现这两处调 collabPatchMembersMeta() 重画成员那一栏
-    if (field === 'broker') { s.draft.brokerOrigin = el.value; render(); return; }
+    if (field === 'broker') { s.draft.brokerOrigin = el.value; patchMembersMeta(); return; }
     if (field === 'pick') {
       const m = collabDraftMember(s.draft, el.member || '');
       if (m && !m.locked) m.picked = !!el.checked;
-      render();
+      patchMembersMeta();
       return;
     }
     const m = collabDraftMember(s.draft, el.member || '');

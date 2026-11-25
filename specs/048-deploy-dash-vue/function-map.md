@@ -694,25 +694,25 @@
 | `collabStoredView` | 998 | 7 | 重写 | 碰 DOM、存储或网络 | `collabStore` 模块私有（`storedView()`，键名登记在 `storageKeys.ts` 的 `COLLAB_VIEW_KEY`） |
 | `collabShellKey` | 1005 | 4 | 改签名 | 读写顶层状态 | `domain/collabPlan.js`（手写段，参数改为 `({ collabStage, collabDraft, collabGroupKey })`） |
 | `collabSummaryText` | 1009 | 9 | 改签名 | 读写顶层状态 | `domain/collabPlan.js`（手写段，参数改为 `({ collabStage, collabSecrets, collabBusy, collabLive, collabResult, collabFleet })`）；`collabStore.summaryText()` 现取状态调它，密钥只看有没有 |
-| `collabBtn` | 1018 | 5 | 重写 | 拼 HTML |  |
-| `collabToolsHtml` | 1023 | 21 | 重写 | 读写顶层状态；经由调用：拼 HTML |  |
-| `collabStepsHtml` | 1044 | 19 | 重写 | 拼 HTML、读写顶层状态 |  |
-| `collabPill` | 1063 | 3 | 重写 | 拼 HTML |  |
-| `collabBackendPill` | 1066 | 6 | 重写 | 经由调用：拼 HTML |  |
-| `collabListHtml` | 1072 | 89 | 重写 | 拼 HTML、读写顶层状态 |  |
-| `collabBrokerCardHtml` | 1161 | 32 | 重写 | 拼 HTML、读写顶层状态 |  |
-| `collabMembersHtml` | 1193 | 19 | 重写 | 拼 HTML、读写顶层状态 |  |
-| `collabPatchMembersMeta` | 1212 | 14 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `collabBrokerHtml` | 1226 | 3 | 重写 | 拼 HTML；经由调用：读写顶层状态 |  |
+| `collabBtn` | 1018 | 5 | 重写 | 拼 HTML | `views/collab/CollabBtn.vue` |
+| `collabToolsHtml` | 1023 | 21 | 重写 | 读写顶层状态；经由调用：拼 HTML | `views/collab/CollabTools.vue`（「刷新」按 `collabStore.painted.fleetBusy` 画，legacy-changes L11） |
+| `collabStepsHtml` | 1044 | 19 | 重写 | 拼 HTML、读写顶层状态 | `views/collab/CollabSteps.vue` |
+| `collabPill` | 1063 | 3 | 重写 | 拼 HTML | `views/collab/CollabPill.vue` |
+| `collabBackendPill` | 1066 | 6 | 重写 | 经由调用：拼 HTML | `views/collab/CollabMembers.vue` 里的 `backendPill()` |
+| `collabListHtml` | 1072 | 89 | 重写 | 拼 HTML、读写顶层状态 | `views/collab/CollabOverview.vue` |
+| `collabBrokerCardHtml` | 1161 | 32 | 重写 | 拼 HTML、读写顶层状态 | `views/collab/CollabBrokerCard.vue`（画出来时取快照；还没选中继时顺手选上第一台能选的，和旧实现一样） |
+| `collabMembersHtml` | 1193 | 19 | 重写 | 拼 HTML、读写顶层状态 | `views/collab/CollabMembers.vue`（画出来时取快照） |
+| `collabPatchMembersMeta` | 1212 | 14 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 | `collabStore` 模块私有的 `patchMembersMeta()`（修补次数记在 `s.membersMetaSeq`），`views/collab/CollabMembers.vue`、`views/collab/CollabBrokerCard.vue` 按它重画徽标、页脚和单选高亮 |
+| `collabBrokerHtml` | 1226 | 3 | 重写 | 拼 HTML；经由调用：读写顶层状态 | `views/collab/CollabWizard.vue` 里 broker 阶段那一支 |
 | `collabFirewallText` | 1229 | 8 | 改签名 | 读写顶层状态 | `domain/collabPlan.js`（手写段，参数改为 `(collabDraft, collabFleet)`）；`collabStore.firewallText()` |
-| `collabDbsHtml` | 1237 | 15 | 重写 | 拼 HTML |  |
-| `collabAssignCheckBoxHtml` | 1253 | 26 | 重写 | 拼 HTML；经由调用：读写顶层状态 |  |
+| `collabDbsHtml` | 1237 | 15 | 重写 | 拼 HTML | `views/collab/CollabDbs.vue`（按重画记号换 key） |
+| `collabAssignCheckBoxHtml` | 1253 | 26 | 重写 | 拼 HTML；经由调用：读写顶层状态 | `views/collab/CollabCheckBox.vue` |
 | `collabMemberIssueText` | 1280 | 9 | 照搬 |  | `domain/collabPlan.js` |
-| `collabAssignHtml` | 1289 | 26 | 重写 | 拼 HTML、读写顶层状态 |  |
-| `collabCheckHtml` | 1315 | 3 | 重写 | 拼 HTML；经由调用：读写顶层状态 |  |
-| `collabPrecheckHtml` | 1318 | 28 | 重写 | 拼 HTML、读写顶层状态 |  |
-| `collabMemberLabel` | 1346 | 7 | 改签名 | 读写顶层状态 |  |
-| `collabProgressHtml` | 1353 | 53 | 重写 | 拼 HTML、读写顶层状态 |  |
+| `collabAssignHtml` | 1289 | 26 | 重写 | 拼 HTML、读写顶层状态 | `views/collab/CollabAssign.vue`（卡片标题和输入框画出来时取快照） |
+| `collabCheckHtml` | 1315 | 3 | 重写 | 拼 HTML；经由调用：读写顶层状态 | `views/collab/CollabWizard.vue` 里 check 阶段那一支（`views/collab/CollabCheckBox.vue` 加 frozen） |
+| `collabPrecheckHtml` | 1318 | 28 | 重写 | 拼 HTML、读写顶层状态 | `views/collab/CollabPrecheck.vue` |
+| `collabMemberLabel` | 1346 | 7 | 改签名 | 读写顶层状态 | `views/collab/CollabPrecheck.vue` 里的 `memberLabel()` |
+| `collabProgressHtml` | 1353 | 53 | 重写 | 拼 HTML、读写顶层状态 | `views/collab/CollabProgress.vue` |
 | `collabSetHtml` | 1406 | 5 | 照搬 |  | `domain/collabPlan.js` |
 | `collabSetView` | 1411 | 5 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：拼 HTML、读环境值 | `collabStore.setView` |
 | `collabServerNameOf` | 1416 | 8 | 改签名 | 读写顶层状态 | `domain/collabPlan.js`（手写段，参数改为 `(collabFleet, origin)`） |
@@ -725,7 +725,7 @@
 | `collabLagTotals` | 1479 | 14 | 照搬 |  | `domain/collabPlan.js` |
 | `collabClock` | 1493 | 5 | 照搬 |  | `domain/collabPlan.js` |
 | `collabInboxWord` | 1498 | 10 | 照搬 |  | `domain/collabPlan.js` |
-| `collabKpi` | 1508 | 8 | 重写 | 拼 HTML |  |
+| `collabKpi` | 1508 | 8 | 重写 | 拼 HTML | `views/collab/CollabKpi.vue` |
 | `collabStatusTopHtml` | 1516 | 32 | 重写 | 拼 HTML、读写顶层状态 |  |
 | `collabKpisHtml` | 1548 | 25 | 重写 | 拼 HTML、读写顶层状态 |  |
 | `collabMemberHeadHtml` | 1573 | 10 | 重写 | 拼 HTML、读写顶层状态 |  |
@@ -745,17 +745,17 @@
 | `collabStatusShellHtml` | 1899 | 8 | 重写 | 拼 HTML |  |
 | `collabPaintStatus` | 1907 | 36 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 |  |
 | `collabDoctorHtml` | 1943 | 14 | 重写 | 拼 HTML、读写顶层状态 |  |
-| `collabShellHtml` | 1957 | 10 | 重写 | 拼 HTML、读写顶层状态 |  |
-| `collabSlotHtml` | 1967 | 6 | 重写 | 读写顶层状态；经由调用：拼 HTML |  |
-| `renderCollab` | 1973 | 25 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
-| `collabPaintAssignPreview` | 1998 | 61 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `collabFillDbs` | 2059 | 12 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML |  |
+| `collabShellHtml` | 1957 | 10 | 重写 | 拼 HTML、读写顶层状态 | `views/collab/CollabView.vue`（按外壳键换 key）和 `views/collab/CollabWizard.vue` |
+| `collabSlotHtml` | 1967 | 6 | 重写 | 读写顶层状态；经由调用：拼 HTML | `views/collab/CollabView.vue`、`views/collab/CollabWizard.vue` 里的 `[data-collab-slot]` |
+| `renderCollab` | 1973 | 25 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 | `collabStore.render()`（重画计数 `paint` 加一）加 `views/collab/CollabView.vue`（摘要、工具栏、按外壳键换内容） |
+| `collabPaintAssignPreview` | 1998 | 61 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 | `views/collab/CollabAssign.vue`（校验、徽标、错误跟着重画算；拓扑预览在 `paintPreview()`） |
+| `collabFillDbs` | 2059 | 12 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML | `views/collab/CollabAssign.vue`（重画记号 `data-stamp` 变了才重建 `views/collab/CollabDbs.vue`） |
 | `collabPlanFromDraft` | 2071 | 38 | 改签名 | 读写顶层状态 | `domain/collabPlan.js`（手写段，参数改为 `({ collabDraft, collabFleet, collabSecrets })`）；`collabStore.planFromDraft()` |
 | `collabReadBrokerDom` | 2109 | 8 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `collabStore` 模块私有（`readBrokerDom()`）：组标识和端口经 `bindCollabDom` 登记的读法现读（契约 C10） |
 | `collabReadAssignDom` | 2117 | 20 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `collabStore` 模块私有（`readAssignDom()`）：地址输入框和库勾选框经 `bindCollabDom` 登记的读法现读（契约 C10） |
 | `collabPatchBrokerMsg` | 2137 | 11 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `collabStore` 模块私有（`patchBrokerMsg()`）：算出提示写进 `s.brokerMsg`，由向导画 |
-| `collabFillSteps` | 2148 | 8 | 重写 | 拼 HTML；经由调用：碰 DOM、存储或网络 |  |
-| `collabOpShow` | 2156 | 7 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `collabFillSteps` | 2148 | 8 | 重写 | 拼 HTML；经由调用：碰 DOM、存储或网络 | `modals/CollabOpModal.vue`（步骤在 `collabStore.s.op`） |
+| `collabOpShow` | 2156 | 7 | 重写 | 经由调用：碰 DOM、存储或网络 | `modals/CollabOpModal.vue`（哪一块显示看 `collabStore.s.opKind`） |
 | `collabOpSync` | 2163 | 13 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `collabStore.opOkOn()`（确定按钮能不能点，解散时现读页面上的输入框）和 `collabStore.opSync()`（重画） |
 | `collabOpCancel` | 2176 | 4 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `collabStore.opCancel`（收起弹窗走 `uiStore.hideModal`） |
 | `collabOpOpenDissolve` | 2180 | 25 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML | `collabStore.opOpenDissolve`（标题、步骤、确定按钮写进 `s.op`，打开走 `uiStore.showModal`） |
@@ -821,9 +821,9 @@
 | `topoSlot` | 416 | 5 | 照搬 |  | `domain/collabTopo.js` |
 | `topoPathD` | 422 | 6 | 照搬 |  | `domain/collabTopo.js` |
 | `topoArrowPoints` | 429 | 15 | 照搬 |  | `domain/collabTopo.js` |
-| `topoEnsureCard` | 445 | 20 | 重写 | 拼 HTML、碰 DOM、存储或网络 |  |
-| `topoEnsureEdge` | 466 | 27 | 重写 | 碰 DOM、存储或网络 |  |
-| `topoMount` | 494 | 160 | 重写 | 拼 HTML、碰 DOM、存储或网络 |  |
+| `topoEnsureCard` | 445 | 20 | 重写 | 拼 HTML、碰 DOM、存储或网络 | `views/collab/topoMount.ts`（固定结构改用 DOM 接口拼） |
+| `topoEnsureEdge` | 466 | 27 | 重写 | 碰 DOM、存储或网络 | `views/collab/topoMount.ts` |
+| `topoMount` | 494 | 160 | 重写 | 拼 HTML、碰 DOM、存储或网络 | `views/collab/topoMount.ts`（「查看 →」按钮改用 DOM 接口拼） |
 
 ## j3-collab-live.js（13 个）
 
@@ -840,8 +840,8 @@
 | `collabLiveSideHtml` | 992 | 69 | 重写 | 拼 HTML、读写顶层状态 |  |
 | `collabLiveBarHtml` | 1063 | 24 | 重写 | 拼 HTML、读写顶层状态 |  |
 | `collabGuideModel` | 1096 | 179 | 照搬 |  | `domain/collabLive.js` |
-| `collabGuideCardHtml` | 1277 | 41 | 重写 | 拼 HTML、读写顶层状态 |  |
-| `collabStepTipHtml` | 1320 | 26 | 重写 | 拼 HTML |  |
+| `collabGuideCardHtml` | 1277 | 41 | 重写 | 拼 HTML、读写顶层状态 | `views/collab/CollabGuideCard.vue` |
+| `collabStepTipHtml` | 1320 | 26 | 重写 | 拼 HTML | `views/collab/CollabSteps.vue` |
 
 ## i-init.js（2 个）
 
