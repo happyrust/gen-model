@@ -2,12 +2,12 @@
 // 接替旧分片 c3-actions.js 的 runJob，c2-status.js 的 seedDoctor / handleBusyStopJob / onJobFinished / startedPlantUiAct / reportDoctor，和 e-jobs.js。
 import { defineStore } from 'pinia';
 import { ref, shallowRef } from 'vue';
-import { fmtDateTime, fmtSpan, parseTs, safeUrl, srvNow } from '../domain/core.js';
+import { fmtDateTime, fmtSpan, parseTs, safeUrl, sleep, srvNow } from '../domain/core.js';
 import {
   JOB_NAME, actErrText, cjkSpace, dropPlantUiOpens, errWhy, fmtShortTime, jobFailText, jobIdOf, jobLabel, jobWho, settlePlantUiOpen, svcLabel,
   withPlantUiNote
 } from '../domain/status.js';
-import { api, isStale, type ApiData, type ApiError } from '../services/apiClient';
+import { api, isStale, type ApiData, type ApiError, type ApiOptions, type ApiTarget } from '../services/apiClient';
 import { useFleetStore } from './fleetStore';
 import { guarded, keepAsIs } from './guarded';
 import { useStatusStore } from './statusStore';
@@ -64,6 +64,48 @@ export const useJobsStore = defineStore('jobs', () => {
 
   /** 这个页面自己下的任务的编号：任务结束时只给自己下的任务弹结果 */
   const myJobs = new Set<string>();
+
+  /**
+   * 旧的 waitJobDone（f2-config.js）：等一个任务做完，每秒问一次。做成了返回任务；没做成抛出一句话（带上忙的原因、自检没过的项或输出的最后几行），
+   * err.job 是那个任务；到时没做完抛「等待后台任务超时」。site：任务记在哪个站点的任务表里（'' 是默认站点），不给就按当前站点。
+   * 等的时候换了服务器或站点：绑定在旧纪元上的请求抛 StaleResponse（旧实现抛「已切换服务器，等待任务已中止」，调用处也是不声不响地停）
+   */
+  async function waitJobDone(jobId: unknown, timeoutMs = 120000, site: string | null = null, target: ApiTarget = {}): Promise<ApiData> {
+    if (!jobId) throw new Error('服务器未返回任务编号');
+    const end = Date.now() + timeoutMs;
+    const opts: ApiOptions = target.token != null ? { silentAuth: true } : {};
+    if (site !== null) opts.site = site;
+    const id = encodeURIComponent(String(jobId));
+    while (Date.now() < end) {
+      const res = await api('/v1/jobs/' + id, opts, target);
+      const j = res.job || res;
+      if (j && j.state && j.state !== 'running' && j.state !== 'queued') {
+        if (j.state !== 'done') throw new Error(j.message || `任务 #${jobId} 状态异常: ${j.state}`);
+        if (j.exit_code !== 0) {
+          let extra = '';
+          if (Array.isArray(j.busy_reasons) && j.busy_reasons.length) {
+            extra = '：' + j.busy_reasons.join('；');
+          } else if (j.result && j.result.doctor && Array.isArray(j.result.doctor.problems) && j.result.doctor.problems.length) {
+            extra = '：' + j.result.doctor.problems.map((p: ApiData) => p.what + (p.result ? `(${p.result})` : '')).join('；');
+          } else {
+            try {
+              const out = await api(`/v1/jobs/${id}/output?after=0&max=20`, opts, target);
+              const tail = (out.lines || []).slice(-3).map((x: ApiData) => (typeof x === 'string' ? x : (x && x.text) || '')).filter(Boolean);
+              if (tail.length) extra = '：' + tail.join(' | ');
+            } catch (e) {
+              if (isStale(e)) throw e;
+            }
+          }
+          const err = new Error((j.message || `任务 #${jobId} 失败（退出码 ${j.exit_code}）`) + extra) as Error & { job?: ApiData };
+          err.job = j;
+          throw err;
+        }
+        return j;
+      }
+      await sleep(1000);
+    }
+    throw new Error('等待后台任务超时');
+  }
 
   /**
    * 下一个任务（POST /v1/jobs）。成功返回代理的答复；没做成返回 null，原因用消息条说明。
@@ -338,7 +380,7 @@ export const useJobsStore = defineStore('jobs', () => {
   }
 
   return {
-    myJobs, runJob,
+    myJobs, runJob, waitJobDone,
     doctorFinding, plantUiPending, noteLastJob, startedPlantUiAct,
     jobs, jobsErr, selectedJobId, jobOut, loadJobs, viewJobOut, showJob,
     resetForTarget, afterSwitch

@@ -73,7 +73,7 @@
 | `copyTextWithFallback` | 1113 | 25 | 重写 | 读环境值、碰 DOM、存储或网络 |  |
 | `collectShareSiteCandidates` | 1139 | 25 | 重写 | 读写顶层状态、碰 DOM、存储或网络、读环境值 |  |
 | `getLocalAgentLanIps` | 1165 | 4 | 改签名 | 读写顶层状态 |  |
-| `defaultHostIp` | 1170 | 15 | 改签名 | 读写顶层状态、读环境值 |  |
+| `defaultHostIp` | 1170 | 15 | 改签名 | 读写顶层状态、读环境值 | `domain/servers.js` 的 `defaultHostIp(base, agentInfo, pageHostname)` |
 | `ensureLocalAgentLanIps` | 1186 | 13 | 重写 | 碰 DOM、存储或网络、读写顶层状态 |  |
 | `renderShareLoopbackHelper` | 1200 | 30 | 重写 | 拼 HTML、读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络 |  |
 | `renderShareSiteChecklist` | 1231 | 15 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 |  |
@@ -425,17 +425,17 @@
 | 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
 |---|---:|---:|---|---|---|
 | `isLocalServiceRunning` | 16 | 3 | 照搬 |  | `domain/config.js` |
-| `setCfgNavActive` | 20 | 7 | 重写 | 碰 DOM、存储或网络 |  |
-| `syncCfgOffsets` | 31 | 8 | 重写 | 碰 DOM、存储或网络 |  |
-| `spyConfigGroups` | 41 | 12 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `initConfigGroups` | 54 | 14 | 重写 | 碰 DOM、存储或网络、读写顶层状态；经由调用：拼 HTML |  |
-| `renderConfigGroupStates` | 69 | 18 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `gotoConfigGroup` | 90 | 10 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
-| `scrollToConfigGroup` | 102 | 15 | 重写 | 读写顶层状态、碰 DOM、存储或网络 |  |
-| `openServiceConfig` | 119 | 4 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：拼 HTML、读环境值 |  |
-| `openRoomsConfig` | 125 | 17 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：拼 HTML、读环境值 |  |
-| `setSelectValueWithFallback` | 143 | 12 | 重写 | 碰 DOM、存储或网络 |  |
-| `renderConfigExtras` | 156 | 39 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `setCfgNavActive` | 20 | 7 | 重写 | 碰 DOM、存储或网络 | `ConfigView.vue` 的分组按钮（`active` 亮在哪一组，`class`、`aria-pressed` 跟着画） |
+| `syncCfgOffsets` | 31 | 8 | 重写 | 碰 DOM、存储或网络 | `ConfigView.vue` 的 `syncOffsets`（登记给 `configStore`，进设置页、窗口改大小时调） |
+| `spyConfigGroups` | 41 | 12 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `ConfigView.vue` 的 `spy`（主栏和整页滚动时每帧最多一次） |
+| `initConfigGroups` | 54 | 14 | 重写 | 碰 DOM、存储或网络、读写顶层状态；经由调用：拼 HTML | `ConfigView.vue` 的 `onMounted`（各组的服务图标是模板里的 `SvcIcon`） |
+| `renderConfigGroupStates` | 69 | 18 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 | `configStore` 模块私有的 `takeGroupStates`（读到设置时摆一次），由 `ConfigView.vue` 画 |
+| `gotoConfigGroup` | 90 | 10 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 | `configStore.gotoConfigGroup`（`boot.ts` 登记给 `uiStore.onGotoConfigGroup`） |
+| `scrollToConfigGroup` | 102 | 15 | 重写 | 读写顶层状态、碰 DOM、存储或网络 | `ConfigView.vue` 的 `scrollTo`（登记给 `configStore`） |
+| `openServiceConfig` | 119 | 4 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：拼 HTML、读环境值 | `uiStore.openServiceConfig`（M2），定位到哪一组由 `configStore.gotoConfigGroup` 接上 |
+| `openRoomsConfig` | 125 | 17 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：拼 HTML、读环境值 | 删除：旧代码里没有地方调用 |
+| `setSelectValueWithFallback` | 143 | 12 | 重写 | 碰 DOM、存储或网络 | `configStore.versions`（设置里写的版本不在下拉框里就补一项）+ `ConfigView.vue` 写值 |
+| `renderConfigExtras` | 156 | 39 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 | `configStore` 模块私有的 `takeExtras`（`lockBanner`、`drift`、`guardItems`），由 `ConfigView.vue` 画 |
 | `roomKeywordsParse` | 197 | 7 | 照搬 |  | `domain/config.js` |
 | `roomKeywordsError` | 205 | 9 | 照搬 |  | `domain/config.js` |
 | `roomNounError` | 214 | 6 | 照搬 |  | `domain/config.js` |
@@ -458,18 +458,18 @@
 | `pushRoomRules` | 560 | 32 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 | `roomsStore` 模块私有的 `pushRules` |
 | `saveRoomRulesOnly` | 593 | 4 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 | `roomsStore.saveRulesOnly` |
 | `saveAndReinitRooms` | 598 | 15 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML | `roomsStore.saveAndReinit` |
-| `renderConfigNameLock` | 616 | 4 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
-| `loadConfig` | 622 | 49 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
-| `readConfigForm` | 672 | 10 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
-| `readServicesForm` | 683 | 16 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态、读环境值 |  |
+| `renderConfigNameLock` | 616 | 4 | 重写 | 经由调用：碰 DOM、存储或网络 | `configStore.nameLocked` 和 `nameNote`（`ConfigView.vue` 的 `readonly` 和说明） |
+| `loadConfig` | 622 | 49 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML | `configStore.loadConfig` |
+| `readConfigForm` | 672 | 10 | 重写 | 经由调用：碰 DOM、存储或网络 | `configStore.readConfigForm`（从 `ConfigView.vue` 登记的读表单里取，契约 C10） |
+| `readServicesForm` | 683 | 16 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态、读环境值 | `configStore.readServicesForm` |
 | `svcWord` | 703 | 4 | 照搬 |  | `domain/config.js` |
 | `validateProjectAndPorts` | 708 | 66 | 照搬 |  | `domain/config.js` |
-| `waitJobDone` | 776 | 38 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络 |  |
+| `waitJobDone` | 776 | 38 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络 | `jobsStore.waitJobDone`（换了目标时绑定在旧纪元上的请求抛 StaleResponse） |
 | `portsClashWithSites` | 818 | 17 | 照搬 |  | `domain/config.js` |
-| `sitePortsClashNow` | 840 | 11 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络 |  |
+| `sitePortsClashNow` | 840 | 11 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络 | `configStore.sitePortsClashNow` |
 | `saveClashNote` | 854 | 7 | 照搬 |  | `domain/config.js` |
-| `saveConfigOnly` | 862 | 65 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
-| `saveAndRedeploy` | 928 | 87 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `saveConfigOnly` | 862 | 65 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML | `configStore.saveConfigOnly` |
+| `saveAndRedeploy` | 928 | 87 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML | `configStore.saveAndRedeploy` |
 
 ## f3-site.js（45 个）
 
