@@ -439,6 +439,10 @@ pub(crate) async fn count_tables_on(db: &Surreal<Any>) -> anyhow::Result<TableCo
 /// 回执与清理同进退：提交了，进程此后没了，重启读回的回执也说得出「清过、没建完」；回滚了，三张表和
 /// 库里的旧回执都原样。事务已提交但计数取不出来不算清理失败：那几格如实留空。
 /// 显式 `db` 参数供隔离测试；生产传 `SUL_DB`。
+///
+/// `pbs` / `pbs_owner` 整表 `REMOVE`，不用 `DELETE`：这个 SurrealDB 分支上 RELATE 撞了已有的边 id 不覆盖那条边，
+/// 却照样给自己写出边指针；`DELETE` 删不掉这条指针，节点重建后又挂回来，看着像同一个父节点下挂了两次。
+/// 两张表都没有表定义，下一次写入自动建回。`pdms_major` 还有别的写者，照旧 `DELETE`。
 pub(crate) async fn clear_pbs_tables_on(
     db: &Surreal<Any>,
     running_receipt: &PbsReceipt,
@@ -450,7 +454,7 @@ pub(crate) async fn clear_pbs_tables_on(
              LET $pbs = (SELECT count() FROM pbs GROUP ALL)[0].count ?? 0; \
              LET $edges = (SELECT count() FROM pbs_owner GROUP ALL)[0].count ?? 0; \
              LET $major = (SELECT count() FROM pdms_major GROUP ALL)[0].count ?? 0; \
-             DELETE pbs; DELETE pbs_owner; DELETE pdms_major; \
+             REMOVE TABLE IF EXISTS pbs; REMOVE TABLE IF EXISTS pbs_owner; DELETE pdms_major; \
              UPSERT pbs_build:main SET receipt = $receipt; \
              RETURN { pbs: $pbs, edges: $edges, major: $major }; \
              COMMIT TRANSACTION;",
