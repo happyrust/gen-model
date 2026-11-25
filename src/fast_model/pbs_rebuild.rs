@@ -1,4 +1,4 @@
-//! PBS 树全量重建（计划 `.planning/2026-11-25-pbs-tree`）：一道门、一份回执、清理那一笔事务。
+//! PBS 树全量重建（计划 `.planning/2026-11-25-pbs-tree`）：一道门、一份回执、清理那一笔事务，以及六段编排。
 //!
 //! 重建是「先清后建」：一笔事务清掉 `pbs` / `pbs_owner` / `pdms_major`，再逐段调 vendor 现成的生成函数从头建。
 //! 接口触发（`POST /api/v1/pbs/rebuild`）与启动开关（`rebuild_ssc_tree`）走同一道门、同一份回执。
@@ -6,10 +6,19 @@
 //! 回执两处：进程内一份给 `/api/v1/health → pbs`；库里一份在 `pbs_build:main.receipt`，存整段 JSON 文本
 //! （与 `room_build:main.reinit_receipt` 同一种存法），重启后读回。「没数」与「0」分开：数不出来的那一格是 `null`。
 
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, PoisonError, RwLock};
+use std::time::Instant;
 
+use aios_core::aios_db_mgr::aios_mgr::AiosDBMgr;
 use aios_core::options::DbOption;
+use aios_core::ssc_setting::{
+    set_pbs_fixed_node, set_pbs_node, set_pbs_room_major_node, set_pbs_room_node,
+    set_pdms_major_code,
+};
+use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
@@ -460,6 +469,168 @@ pub(crate) async fn clear_pbs_tables_on(
     Ok(counts)
 }
 
+// ---------------------------------------------------------------------------
+// 六段编排
+// ---------------------------------------------------------------------------
+
+/// 重建的后台本体：清理 → 专业码 → 固定骨架 → 房间 → 房间专业 → 构件，每段直接调 vendor 现成的函数。
+///
+/// - 清理没提交：三张表原样，回执点名，结束。
+/// - 清理提交之后整轮不回滚（与房间重建同构）：哪一段没成，库里就停在那一段的样子，回执点名，修好原因再触发。
+/// - 票据最后放：回执落定之后下一次触发才过得了闸。
+///
+/// `db_option` 用启动存下的那份（[`install_db_option`]）；`AiosDBMgr` 只是选项壳，就地造，不重新连库。
+pub(crate) async fn run(ticket: PbsTicket, mut run: PbsRun<'static>, db_option: DbOption) -> PbsReceipt {
+    let db: &Surreal<Any> = &aios_core::SUL_DB;
+    let _stopped = run_stages(db, &mut run, db_option).await;
+    let receipt = run.finish_on(db).await;
+    drop(ticket);
+    receipt
+}
+
+/// 启动开关 `rebuild_ssc_tree` 那一趟：与接口同一道门、同一份回执，同步走完。没成只记回执、打一行声，
+/// 不让启动失败：PBS 只影响 PBS 树，不影响模型生成。
+pub(crate) async fn run_at_startup(db_option: &DbOption) {
+    let Some(ticket) = try_begin() else {
+        eprintln!("[PBS 重建] 已有一趟在做，启动这一趟跳过");
+        return;
+    };
+    let receipt = run(ticket, PbsRun::open(TRIGGER_STARTUP), db_option.clone()).await;
+    match receipt.status {
+        PbsStatus::Done => println!(
+            "[PBS 重建] 启动重建完成：{:?}；warning {} 条",
+            receipt.counts,
+            receipt.warnings.len()
+        ),
+        _ => eprintln!(
+            "[PBS 重建] 启动重建没成（停在 {} 段，启动继续）: {}",
+            receipt.failed_stage.map_or("?", PbsStage::as_str),
+            receipt.error.as_deref().unwrap_or("")
+        ),
+    }
+}
+
+/// `Err(())` = 停在某一段，原因已经记进回执。
+async fn run_stages(db: &Surreal<Any>, run: &mut PbsRun<'_>, db_option: DbOption) -> Result<(), ()> {
+    match clear_pbs_tables_on(db, run.receipt()).await {
+        Ok(cleared) => run.note_cleared(cleared),
+        Err(error) => {
+            run.note_failed(PbsStage::Clear, format!("清理事务没提交，三张表原样: {error}"));
+            return Err(());
+        }
+    }
+    let aios_mgr = AiosDBMgr { db_option };
+    let mut handles = Vec::new();
+    run_stage(db, run, PbsStage::MajorCode, set_pdms_major_code(&aios_mgr)).await?;
+    run_stage(db, run, PbsStage::FixedNode, set_pbs_fixed_node(&mut handles)).await?;
+    let rooms = run_stage(db, run, PbsStage::RoomNode, set_pbs_room_node(&mut handles)).await?;
+    run_stage(
+        db,
+        run,
+        PbsStage::RoomMajorNode,
+        set_pbs_room_major_node(&rooms, &mut handles),
+    )
+    .await?;
+    run_stage(db, run, PbsStage::ElementNode, async {
+        let built = set_pbs_node(&mut handles).await;
+        futures::future::join_all(handles.drain(..)).await;
+        built
+    })
+    .await?;
+    Ok(())
+}
+
+/// 一段：进段（回执落库一次）→ 调用 → 数三张表、记这一段新增 → 判。
+///
+/// vendor 里有 `unwrap`：调用包一层 `catch_unwind`，panic 记成这一段失败，回执不会停在「进行中」。
+/// 失败了也数一次：停在半路的库里有多少，回执如实说。
+async fn run_stage<T>(
+    db: &Surreal<Any>,
+    run: &mut PbsRun<'_>,
+    stage: PbsStage,
+    work: impl Future<Output = anyhow::Result<T>>,
+) -> Result<T, ()> {
+    run.enter(stage);
+    run.checkpoint_on(db).await;
+    let started = Instant::now();
+    let outcome = AssertUnwindSafe(work).catch_unwind().await;
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let after = match count_tables_on(db).await {
+        Ok(counts) => counts,
+        Err(error) => {
+            run.note_warning(format!("{} 段之后数不出行数: {error:#}", stage.as_str()));
+            TableCounts::default()
+        }
+    };
+    let added = run.note_stage(stage, after, duration_ms);
+    let value = match outcome {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => {
+            run.note_failed(stage, format!("{error:#}"));
+            return Err(());
+        }
+        Err(panic) => {
+            run.note_failed(stage, format!("panic: {}", panic_text(panic.as_ref())));
+            return Err(());
+        }
+    };
+    match verdict_of(stage, added) {
+        Verdict::Wrote => Ok(value),
+        Verdict::Warn(warning) => {
+            run.note_warning(warning);
+            Ok(value)
+        }
+        Verdict::Fail(error) => {
+            run.note_failed(stage, error);
+            Err(())
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Wrote,
+    Warn(String),
+    Fail(String),
+}
+
+/// 段后判零写入：vendor 的生成函数写库出错只打印、照样返回 `Ok`，「这一段成了」只能看行数。
+/// 骨架段节点或边一行没写判失败（整棵树挂在骨架上）；其余段一行没写只记 warning——个别项目里房间、
+/// 构件真可能没有。数不出来的不判。
+fn verdict_of(stage: PbsStage, added: TableCounts) -> Verdict {
+    let watched: Vec<(&str, Option<u64>)> = match stage {
+        PbsStage::Clear | PbsStage::Done => Vec::new(),
+        PbsStage::MajorCode => vec![("pdms_major", added.major)],
+        _ => vec![("pbs", added.pbs), ("pbs_owner", added.edges)],
+    };
+    let empty: Vec<&str> = watched
+        .iter()
+        .filter(|(_, rows)| *rows == Some(0))
+        .map(|(table, _)| *table)
+        .collect();
+    if empty.is_empty() {
+        return Verdict::Wrote;
+    }
+    let said = format!(
+        "{} 段 {} 一行没写进去（生成函数写库出错只打印、不返回错误，看后端日志）",
+        stage.as_str(),
+        empty.join(" / ")
+    );
+    if stage == PbsStage::FixedNode {
+        Verdict::Fail(said)
+    } else {
+        Verdict::Warn(said)
+    }
+}
+
+fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_owned())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "（不是文本的 panic）".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,5 +821,106 @@ mod tests {
             "没提交就什么都没删"
         );
         assert_eq!(read_receipt_on(&db).await.unwrap(), Some(old));
+    }
+
+    #[test]
+    fn only_an_empty_skeleton_fails_other_empty_stages_warn() {
+        let zero = TableCounts::ZERO;
+        let some = TableCounts { pbs: Some(13), edges: Some(13), major: Some(0) };
+        assert!(matches!(verdict_of(PbsStage::FixedNode, zero), Verdict::Fail(_)));
+        assert!(
+            matches!(verdict_of(PbsStage::FixedNode, TableCounts { edges: Some(0), ..some }), Verdict::Fail(_)),
+            "骨架只有节点没有边也是坏的"
+        );
+        assert_eq!(verdict_of(PbsStage::FixedNode, some), Verdict::Wrote);
+        assert!(matches!(verdict_of(PbsStage::RoomNode, zero), Verdict::Warn(_)));
+        assert!(matches!(verdict_of(PbsStage::ElementNode, zero), Verdict::Warn(_)));
+        assert!(matches!(verdict_of(PbsStage::MajorCode, zero), Verdict::Warn(_)));
+        assert_eq!(verdict_of(PbsStage::MajorCode, some), Verdict::Warn(
+            "major-code 段 pdms_major 一行没写进去（生成函数写库出错只打印、不返回错误，看后端日志）".to_owned()
+        ));
+        assert_eq!(
+            verdict_of(PbsStage::FixedNode, TableCounts::default()),
+            Verdict::Wrote,
+            "数不出来的不判"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stage_that_writes_rows_is_recorded_with_what_it_added() {
+        let db = mem_db("stage_wrote").await;
+        let slot = RwLock::new(None);
+        let mut run = PbsRun::open_in(&slot, TRIGGER_API);
+        run.note_cleared(TableCounts::ZERO);
+        let work = async {
+            db.query("CREATE pbs:0; CREATE pbs:1; RELATE pbs:1->pbs_owner:[pbs:0, 0]->pbs:0;")
+                .await?
+                .check()?;
+            anyhow::Ok(7)
+        };
+        let value = run_stage(&db, &mut run, PbsStage::FixedNode, work).await;
+        assert_eq!(value, Ok(7));
+        let receipt = run.receipt().clone();
+        assert_eq!(receipt.stage, PbsStage::FixedNode);
+        assert_eq!(receipt.failed_stage, None);
+        assert_eq!(receipt.stage_counts.len(), 1);
+        assert_eq!(
+            receipt.stage_counts[0].added,
+            TableCounts { pbs: Some(2), edges: Some(1), major: Some(0) }
+        );
+        assert_eq!(read_receipt_on(&db).await.unwrap().map(|r| r.stage), Some(PbsStage::FixedNode), "进段时落库");
+        run.settled = true;
+    }
+
+    #[tokio::test]
+    async fn an_empty_skeleton_stops_the_run_and_an_empty_room_stage_only_warns() {
+        let db = mem_db("stage_empty").await;
+        let slot = RwLock::new(None);
+        let mut run = PbsRun::open_in(&slot, TRIGGER_API);
+        run.note_cleared(TableCounts::ZERO);
+        assert_eq!(run_stage(&db, &mut run, PbsStage::RoomNode, async { anyhow::Ok(()) }).await, Ok(()));
+        assert_eq!(run.receipt().warnings.len(), 1);
+        assert_eq!(run_stage(&db, &mut run, PbsStage::FixedNode, async { anyhow::Ok(()) }).await, Err(()));
+        assert_eq!(run.receipt().failed_stage, Some(PbsStage::FixedNode));
+        run.settled = true;
+    }
+
+    #[tokio::test]
+    async fn a_stage_that_errors_or_panics_is_failed_at_that_stage() {
+        let db = mem_db("stage_failed").await;
+        let slot = RwLock::new(None);
+        let mut run = PbsRun::open_in(&slot, TRIGGER_API);
+        run.note_cleared(TableCounts::ZERO);
+        let missing = async { Err::<(), _>(anyhow::anyhow!("缺 resource/ssc_level.xlsx")) };
+        assert_eq!(run_stage(&db, &mut run, PbsStage::MajorCode, missing).await, Err(()));
+        assert_eq!(run.receipt().failed_stage, Some(PbsStage::MajorCode));
+        assert_eq!(run.receipt().error.as_deref(), Some("缺 resource/ssc_level.xlsx"));
+
+        let slot = RwLock::new(None);
+        let mut run = PbsRun::open_in(&slot, TRIGGER_API);
+        let panics = async {
+            if true {
+                panic!("called `Option::unwrap()` on a `None` value");
+            }
+            anyhow::Ok(())
+        };
+        assert_eq!(run_stage(&db, &mut run, PbsStage::ElementNode, panics).await, Err(()));
+        let receipt = run.receipt().clone();
+        assert_eq!(receipt.failed_stage, Some(PbsStage::ElementNode));
+        assert!(receipt.error.as_deref().is_some_and(|error| error.starts_with("panic: called")));
+        run.settled = true;
+    }
+
+    #[test]
+    fn startup_goes_through_this_module_not_the_generators() {
+        let lib = include_str!("../lib.rs");
+        assert!(!lib.contains("set_pbs_"), "lib.rs 不再直接调 PBS 生成函数，只经 pbs_rebuild");
+        assert!(!lib.contains("set_pdms_major_code"), "专业码那一段也归 pbs_rebuild");
+        assert!(
+            lib.contains("pbs_rebuild::run_at_startup("),
+            "启动开关那段走 pbs_rebuild 的同一道门、同一份回执"
+        );
+        assert!(lib.contains("pbs_rebuild::install_db_option("), "接口触发用启动那份配置");
+        assert!(lib.contains("pbs_rebuild::restore_at_startup()"), "重启后读回上一次回执");
     }
 }

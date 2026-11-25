@@ -28,10 +28,6 @@ use aios_core::pdms_data::AttInfoMap;
 use aios_core::pdms_types::*;
 use aios_core::room::room::GLOBAL_AABB_TREE;
 use aios_core::shape::pdms_shape::PlantMesh;
-use aios_core::ssc_setting::{
-    set_pbs_fixed_node, set_pbs_node, set_pbs_room_major_node, set_pbs_room_node,
-    set_pdms_major_code,
-};
 use aios_core::tool::db_tool::{db1_dehash, db1_hash};
 use aios_core::{SUL_DB, build_cate_relate, pdms_types::*};
 use aios_core::{get_db_option, init_demo_test_surreal, init_surreal};
@@ -1279,6 +1275,11 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
         crate::fast_model::room_resident::mark_loading("startup-pending");
     }
 
+    // PBS 重建：接口触发用启动这一份配置（`aios_core::get_db_option()` 不含环境变量覆盖与资产根）；
+    // 上一次的回执在 Web 服务起来之前读回，`/health.pbs` 一开始就说得出上一次的结局。
+    crate::fast_model::pbs_rebuild::install_db_option(&db_option);
+    crate::fast_model::pbs_rebuild::restore_at_startup().await;
+
     // 先把健康接口起起来，再做 watcher 的首次全目录扫描。扫描慢或阻断时，外部仍能
     // 从 /health 看到初始化快照，而不是只能等到扫描结束才连得上服务。
     #[cfg(feature = "http_api")]
@@ -1670,15 +1671,9 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     // Surreal，给它自己的写入路径，别再把这条 MySQL 镜像接回来。
 
     if db_option.rebuild_ssc_tree {
-        let stage = startup_step_begin("ssc-tree", "生成 PBS 节点树");
-        println!("生成PBS节点...");
-        set_pdms_major_code(&aios_mgr).await?;
-        let mut handles = vec![];
-        set_pbs_fixed_node(&mut handles).await?;
-        let rooms = set_pbs_room_node(&mut handles).await?;
-        set_pbs_room_major_node(&rooms, &mut handles).await?;
-        set_pbs_node(&mut handles).await?;
-        futures::future::join_all(handles).await;
+        // 与 `POST /api/v1/pbs/rebuild` 同一道门、同一份回执；没成只记回执，启动继续（PBS 不影响模型生成）。
+        let stage = startup_step_begin("ssc-tree", "生成 PBS 节点树（全量先清后建）");
+        crate::fast_model::pbs_rebuild::run_at_startup(&aios_mgr.db_option).await;
         startup_step_done("ssc-tree", stage, "");
     }
 
