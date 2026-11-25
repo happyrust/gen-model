@@ -21,6 +21,8 @@ mod group_write;
 /// MBD 管道尺寸标注端点（`/api/mbd/v2/pipe/{refno}`，前端契约路径，不在 `/api/v1` 下）。
 pub mod mbd;
 pub mod mesh_glb;
+/// PBS 树（`/api/v1/pbs/*`）：全量重建与逐层读取（计划 `.planning/2026-11-25-pbs-tree`）。
+pub(crate) mod pbs;
 /// 型材 PLINE 线端点（`POST /api/v1/element/plines`），plant3d-web 测量拾取层 Pline 过滤器的来源。
 pub mod plines;
 /// 构件目录 P 点集端点（`POST /api/v1/element/ptset`），plant3d-web 测量捕捉的 P-Point 来源。
@@ -702,6 +704,11 @@ async fn serve_with_ready(
         // 「重新生成房间」（全库）：清掉两张房间边表 + 换代常驻参照模型 + 逐库整库重算。
         // 202 立即返回，进度看 /health.room_build.resident.progress。
         .route("/api/v1/rooms/rebuild", post(handlers::rooms_rebuild))
+        // PBS 树：全量重建（202，进度看 /health.pbs）+ 逐层读取。重建进行中读接口回空并带 rebuilding。
+        .route("/api/v1/pbs/rebuild", post(pbs::pbs_rebuild))
+        .route("/api/v1/pbs/roots", get(pbs::pbs_roots))
+        .route("/api/v1/pbs/children", get(pbs::pbs_children))
+        .route("/api/v1/pbs/ancestors", get(pbs::pbs_ancestors))
         // 运行期读取 / 热更新房间认定规则（不重启进程；改完后点「重新初始化房间模型」生效）。
         .route(
             "/api/v1/rooms/rule",

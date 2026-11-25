@@ -1735,6 +1735,8 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
             "geometry_concurrency": crate::fast_model::concurrency::snapshot(),
             "runtime_lag": crate::runtime_lag::snapshot(),
             "spatial_serial": crate::fast_model::spatial_state::spatial_serial_snapshot(),
+            // PBS 树重建的状态与最近一次回执：只读进程内那份，不读库，连不上库时一样给。
+            "pbs": crate::fast_model::pbs_rebuild::health(),
             "sul_db": sul_db,
             "static_assets": state.static_assets,
             "debug_dbnums": debug_dbnums,
@@ -1900,6 +1902,8 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         // 客户端知道「模型一致」是否包含房间归属。
         "room_membership": crate::options::room_membership(),
         "storage_version": storage_version_health(),
+        // PBS 树重建（`fast_model::pbs_rebuild`）：部署面板的 PBS 卡片按 `/health.pbs` 读状态与阶段；只读进程内回执，不读库。
+        "pbs": crate::fast_model::pbs_rebuild::health(),
         "model_cache": model_cache_health(true),
         // 本项目此刻生效的最小交付单元名词表。客户端要按元素归并生成根时只能靠它
         // ——`delivery_unit_types` 能整体替换默认值、`append_delivery_unit_types`
