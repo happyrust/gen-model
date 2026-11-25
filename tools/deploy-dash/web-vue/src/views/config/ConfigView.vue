@@ -2,7 +2,7 @@
 // 「设置」页（旧页面的 #view-config）：按服务分组（通用、数据库、后端、rs-server、前端），顶上一条吸顶的分组按钮。
 // 读、存、对照别的站点在 configStore；这里管要量页面的几样（旧的 syncCfgOffsets、spyConfigGroups、scrollToConfigGroup），
 // 登记给 configStore 用。表单的值不进状态（契约 C10）：读到设置时写进输入框，保存时从输入框读。
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import AppIcon from '../../components/icons/AppIcon.vue';
 import SvcIcon from '../../components/icons/SvcIcon.vue';
 import { CFG_GROUPS, useConfigStore, type ConfigForm } from '../../stores/configStore';
@@ -15,6 +15,9 @@ const cfg = useConfigStore();
 const rooms = useRoomsStore();
 
 const NAV: [string, string][] = [['general', '通用'], ['database', '数据库'], ['backend', '后端'], ['rs_server', 'rs-server'], ['frontend', '前端']];
+// 旧页面两个下拉框里各项之间的换行和缩进是文本节点，走查录的页面结构里原样记着；模板会把它们压掉，这里照写
+const WS_OPT = '\n              ';
+const WS_END = '\n            ';
 const viewEl = ref<HTMLElement | null>(null);
 const navBar = ref<HTMLElement | null>(null);
 /** 分组按钮亮在哪一组 */
@@ -91,6 +94,13 @@ function scrollTo(grp: string): void {
   if (first) first.focus({ preventScroll: true });
 }
 
+// 切到设置页时 configStore.loadConfig 立刻要量，这时页面还没把这一页显示出来（各组量出来都是 0）：等画完这一轮再量
+function whenShown(fn: () => void): void {
+  const view = viewEl.value;
+  if (view && view.classList.contains('hidden') && ui.curView === 'config') void nextTick(fn);
+  else fn();
+}
+
 let queued = false;
 function onScroll(): void {
   if (queued || ui.curView !== 'config') return;
@@ -105,7 +115,7 @@ function onResize(): void {
 watch(() => cfg.fill.seq, apply, { flush: 'post' });
 onMounted(() => {
   cfg.registerForm(read);
-  cfg.registerLayout({ syncOffsets, spy, scrollTo });
+  cfg.registerLayout({ syncOffsets: () => whenShown(syncOffsets), spy: () => whenShown(spy), scrollTo });
   apply();
   syncOffsets();
   // 宽屏时滚的是主栏，窄屏时滚的是整页
@@ -153,10 +163,7 @@ onBeforeUnmount(() => {
           </header>
           <div class="form-grid">
             <label for="cfg-loopback">访问范围</label>
-            <div class="select-wrap"><select id="cfg-loopback">
-              <option value="false">局域网和公网都能访问</option>
-              <option value="true">只有本机（127.0.0.1）</option>
-            </select></div>
+            <div class="select-wrap"><select id="cfg-loopback">{{ WS_OPT }}<option value="false">局域网和公网都能访问</option>{{ WS_OPT }}<option value="true">只有本机（127.0.0.1）</option>{{ WS_END }}</select></div>
           </div>
           <div id="cfg-guard-box" class="cfg-section-box" :class="{ hidden: !cfg.guardItems }">
             <div class="cfg-section-title">护栏线与端口保护（guard）</div>
@@ -197,9 +204,7 @@ onBeforeUnmount(() => {
             <label for="cfg-dir">工程子目录（可选）</label><input id="cfg-dir" type="text" placeholder="留空表示直接使用 E3D 根目录">
             <label for="cfg-code">工程代号</label><input id="cfg-code" type="text" placeholder="如 9002">
             <label for="cfg-version">E3D 版本</label>
-            <div class="select-wrap"><select id="cfg-version">
-              <option v-for="v in cfg.versions" :key="v" :value="v">{{ v }}</option>
-            </select></div>
+            <div class="select-wrap"><select id="cfg-version">{{ WS_OPT }}<option value="e3d31">e3d31</option>{{ WS_OPT }}<option value="e3d210">e3d210</option>{{ WS_END }}<option v-for="v in cfg.versions.slice(2)" :key="v" :value="v">{{ v }}</option></select></div>
             <label for="cfg-mdb">MDB 名称</label><input id="cfg-mdb" type="text" placeholder="如 ALL">
           </div>
           <div id="cfg-rooms" :class="{ hidden: !rooms.configRooms }">
