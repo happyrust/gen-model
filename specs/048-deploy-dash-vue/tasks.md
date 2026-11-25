@@ -151,7 +151,9 @@
       2026-11-25（看板 CT-28）：分段 22 已移植 8 行、不动 105 行，分段 24 已移植 6 行、不动 23 行，没有未处置（`ledger-check.mjs --milestone M5`）。
       查照搬函数 `collabRunDeploy`、`collabPrecheck` 请求的 5 条文本断言留在 `web-unit.js`（理由写在台账）；四步合成重放经
       `collabStore.probe` 按旧样例移植。`mutations.mjs` 加 m5-01 到 m5-16，全部被对应用例抓到（抓漏的两项先补严了用例）
-- [ ] T505 出口：`walk-collab.json` 通过；拓扑实况轮询时节点和连线原地更新、动画不重启；开启减少动态效果时没有动画
+- [x] T505 出口：`walk-collab.json` 通过；拓扑实况轮询时节点和连线原地更新、动画不重启；开启减少动态效果时没有动画
+      2026-11-25：内嵌模式出口判定通过（`walk-verdict.js … walk-m5-embedded --milestone M5`）：`walk-collab.json` 56/56，之前的 8 份场景没有退步，
+      请求连 `/v1/collab` 一起比都一致，结构逐行相同；原地更新和减少动态效果由 `collabStatus.test.ts` 看着。记录见 `acceptance/m5-2026-11-25.md`
 
 ## M6 切换与清理（看板 CT-30 到 CT-35；T604 对应的 CT-36 标为不在本次范围）
 
