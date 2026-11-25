@@ -166,7 +166,9 @@
       2026-11-26：`ledger-check.mjs --final && verify-dom-contract.mjs --final && npm.cmd run check` 全绿。「不再调 notYet」由 `overlays.test.ts` 扫源码看着；
       新加 `modalFocus.test.ts`：8 个弹窗逐个查焦点圈定、焦点归还、Esc 关闭（SC-9）；`data-upgrade-key` 是旧页面也没有的备选选择器，结论写进 `dom-contract.md`，
       名单里标 `absentInLegacy`；改坏抽查加 m6-01 到 m6-03。记录见 `acceptance/m6-2026-11-26.md`
-- [ ] T603 切换提交：`gate.mjs --write` 把产物写进 `deploy-agent/src/dashboard.html`；CI 的一致性检查换成 `gate.mjs --check`
+- [x] T603 切换提交：`gate.mjs --write` 把产物写进 `deploy-agent/src/dashboard.html`；CI 的一致性检查换成 `gate.mjs --check`
+      2026-11-26：切换提交 `30a1c0dda` 只动 `dashboard.html`（现在是 `f3d4fd05d4c1ab60`）和 `windows-tests.yml`，回滚就是回退它；`gate.mjs --check` 通过。
+      正常编出的代理跑全部场景和全量对拍一样（`walk-m6-switched`），偶发截到的一个悬停提示登记在 `walk-plan.json`。记录见 `acceptance/m6-2026-11-26.md`
 - [ ] T604 （不在本次执行范围，等观察期以后由你安排）清理提交：删 `web/build/`、`verify-domain-sync.mjs`、`sync-styles.mjs`；`tests/web-unit.js` 按台账删掉已移植的断言，取函数的来源改指 `web-vue/src/domain/`；
       更新 `DASHBOARD-DESIGN.md` 和 `changelog.md`
 - [ ] T605 Rust 全量测试，经 `output\ops\with-build-lock.ps1`
