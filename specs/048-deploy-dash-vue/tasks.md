@@ -157,10 +157,11 @@
 
 ## M6 切换与清理（看板 CT-30 到 CT-35；T604 对应的 CT-36 标为不在本次范围）
 
-- [ ] T601 全量对拍：内嵌模式下跑全部场景、请求对拍（不加 `--paths`）、截图对拍；用旧页面建好的浏览器资料夹直接打开新页面，验证存储兼容
+- [x] T601 全量对拍：内嵌模式下跑全部场景、请求对拍（不加 `--paths`）、截图对拍；用旧页面建好的浏览器资料夹直接打开新页面，验证存储兼容
       2026-11-26 全量对拍通过（`walk-verdict.js … walk-m6-embedded --milestone M6`）：九份场景不比基线差，请求不限接口全部一致，结构一致，
       截图超容差的 3 张登记了原因；走查工具补了 SC-1、SC-8 的走查部分（`web-walk.js --netlog`、`--storage`，判定第 6、7 项）。
-      存储兼容还没做（看板 CT-31）。记录见 `acceptance/m6-2026-11-26.md`
+      存储兼容通过（`walk-verdict.js … walk-m6-storage --milestone M6-storage`）：新加 `storage-compat.ps1` 和 storage 一轮（`walk-compat-old.json`、
+      `walk-compat-new.json`），基线是旧页面换旧页面的对照跑两遍录的；关掉浏览器重开和同一个标签页刷新两种都跑了。记录见 `acceptance/m6-2026-11-26.md`
 - [ ] T602 源码里不再有 `notYet(` 的调用；`verify-dom-contract.mjs --final` 通过；`test-ledger.md` 没有「未处置」
 - [ ] T603 切换提交：`gate.mjs --write` 把产物写进 `deploy-agent/src/dashboard.html`；CI 的一致性检查换成 `gate.mjs --check`
 - [ ] T604 （不在本次执行范围，等观察期以后由你安排）清理提交：删 `web/build/`、`verify-domain-sync.mjs`、`sync-styles.mjs`；`tests/web-unit.js` 按台账删掉已移植的断言，取函数的来源改指 `web-vue/src/domain/`；
