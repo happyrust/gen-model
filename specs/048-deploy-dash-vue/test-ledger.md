@@ -1060,10 +1060,10 @@
 | 887 | 升级弹窗的说明 又只剩一个站点：收掉 | 改写 | `renderUpgradeSiteNote` `upgradeSiteNoteText` `shownSites` 等 5 个 | `web-vue/tests/stores/upgradeStore.test.ts`（同名用例，假的是 fetch；升级状态和历史不再是桩，打开弹窗那条数到 5 个请求） | 已移植 |
 | 888 | 升级弹窗的说明 画弹窗时重写这一行 | 文本 |  | `web-vue/tests/components/upgrade.test.ts`（同名用例，挂真的 `ServicesCard` 和 `UpgradeModal` 查画出来的标记；样式那条查 `src/styles/base.css`） | 已移植 |
 | 889 | 升级弹窗的说明 页面骨架里有这一行：在目标服务器那一栏后面、对比结论前面，起初不显示 | 文本 |  | `web-vue/tests/components/upgrade.test.ts`（同名用例，挂真的 `ServicesCard` 和 `UpgradeModal` 查画出来的标记；样式那条查 `src/styles/base.css`） | 已移植 |
-| 890 | 日志 别的站点上选「面板」：说明这份日志记在默认站点上 | 改写 | `renderLogs` |  | 未处置 |
-| 891 | 日志 别的站点上选「面板」刚清空过：还是这句（不会有新日志接着出现） | 改写 | `renderLogs` |  | 未处置 |
-| 892 | 日志 默认站点上选「面板」、别的站点上选别的来源：和以前一样 | 改写 | `renderLogs` |  | 未处置 |
-| 893 | 日志 别的站点上选「面板」还在读、读不到：照实说 | 改写 | `renderLogs` |  | 未处置 |
+| 890 | 日志 别的站点上选「面板」：说明这份日志记在默认站点上 | 改写 | `renderLogs` | `web-vue/tests/stores/logStore.test.ts`（同名用例；旧断言直接改「读没读到、有没有错、刚清空过」这几个变量，这里用假的日志答复把页面带到同样的地步） | 已移植 |
+| 891 | 日志 别的站点上选「面板」刚清空过：还是这句（不会有新日志接着出现） | 改写 | `renderLogs` | `web-vue/tests/stores/logStore.test.ts`（同名用例；旧断言直接改「读没读到、有没有错、刚清空过」这几个变量，这里用假的日志答复把页面带到同样的地步） | 已移植 |
+| 892 | 日志 默认站点上选「面板」、别的站点上选别的来源：和以前一样 | 改写 | `renderLogs` | `web-vue/tests/stores/logStore.test.ts`（同名用例；旧断言直接改「读没读到、有没有错、刚清空过」这几个变量，这里用假的日志答复把页面带到同样的地步） | 已移植 |
+| 893 | 日志 别的站点上选「面板」还在读、读不到：照实说 | 改写 | `renderLogs` | `web-vue/tests/stores/logStore.test.ts`（同名用例；旧断言直接改「读没读到、有没有错、刚清空过」这几个变量，这里用假的日志答复把页面带到同样的地步） | 已移植 |
 | 894 | 读版本信息 看着别的站点：不发请求，也不报错 | 改写 | `loadServiceVersions` `upgradeOffWhy` | `web-vue/tests/stores/upgradeStore.test.ts`（同名用例，假的是 fetch；升级状态和历史不再是桩，打开弹窗那条数到 5 个请求） | 已移植 |
 | 895 | 读版本信息 看着默认站点：照常读，请求指明默认站点 | 改写 | `loadServiceVersions` `upgradeOffWhy` | `web-vue/tests/stores/upgradeStore.test.ts`（同名用例，假的是 fetch；升级状态和历史不再是桩，打开弹窗那条数到 5 个请求） | 已移植 |
 | 896 | 读对比服务器的版本 看着别的站点：不发请求，原来的对比结果收掉 | 改写 | `loadPeerServerVersions` `renderCompareServerSelects` `resolveEffectivePeerServer` 等 4 个 | `web-vue/tests/stores/upgradeStore.test.ts`（同名用例，假的是 fetch；升级状态和历史不再是桩，打开弹窗那条数到 5 个请求） | 已移植 |
