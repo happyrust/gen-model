@@ -1348,8 +1348,8 @@
 | 1154 | 协同 非有限滞后不参与最大滞后 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 1155 | 协同 没有滞后条目时最大滞后仍是 0 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 1156 | 协同 轮换账号没重载时需要补启动 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 1157 | 协同 预检全部通过时展开行有绿色摘要 | 改写 | `collabDoctorHtml` `collabPill` |  | 未处置 |
-| 1158 | 协同 预检有失败项时仍只列失败 | 改写 | `collabDoctorHtml` `collabPill` |  | 未处置 |
+| 1157 | 协同 预检全部通过时展开行有绿色摘要 | 改写 | `collabDoctorHtml` `collabPill` | `web-vue/tests/components/collabStatus.test.ts`（同名用例） | 已移植 |
+| 1158 | 协同 预检有失败项时仍只列失败 | 改写 | `collabDoctorHtml` `collabPill` | `web-vue/tests/components/collabStatus.test.ts`（同名用例） | 已移植 |
 | 1159 | 协同页源码不打日志 | 文本 |  |  | 未处置 |
 | 1160 | 协同页只把视图选择写进浏览器 | 文本 |  |  | 未处置 |
 | 1161 | 异地协同 页签排在「房间」后面 | 文本 |  | `web-vue/tests/components/collabWizard.test.ts`（同名用例） | 已移植 |
@@ -1443,7 +1443,7 @@
 | 1235 | 实况合并 阶段与百分比单调不回退 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 1236 | 实况事件 小文件未抓到在途时补齐四步重放 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 1237 | 实况事件 补齐的四步时间偏移单调递增 | 照搬* |  | 留在 `web-unit.js` | 不动 |
-| 1238 | 减少动态效果 CSS 禁用流动与闪烁动画 | 文本 |  |  | 未处置 |
+| 1238 | 减少动态效果 CSS 禁用流动与闪烁动画 | 文本 |  | `web-vue/tests/components/collabStatus.test.ts`（同名用例） | 已移植 |
 | 1239 | 4步向导 步骤条合并为 4 步 | 改写 | `collabStepsHtml` | `web-vue/tests/components/collabWizard.test.ts`（同名用例） | 已移植 |
 | 1240 | 组网教学向导 固定 5 步且缺服务器时第 1 步提示待添加 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 1241 | 组网教学向导 有可组网工程时第 2 步提供一键开启向导动作 | 照搬 |  | 留在 `web-unit.js` | 不动 |

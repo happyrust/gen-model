@@ -1335,7 +1335,7 @@ export const useCollabStore = defineStore('collab', () => {
 
   return {
     s, paint, painted, tabVisible, render, bindCollabDom,
-    hasSecrets, openBucket, planFromDraft, statusPlan, summaryText, statusEntries, firewallText, opOkOn,
+    hasSecrets, openBucket, planFromDraft, statusPlan, summaryText, statusEntries, firewallText, opOkOn, reducedMotion,
     boot, enter, tick, liveTick, refreshEntry, refreshFleet, refreshStatus, refreshLiveOnly,
     goWizard, goStatus, next, startPrecheck, confirmDeploy, startDeploy, retryFrom, setView, toggleDoctor,
     rotate, broadcast, remove, dissolve, retryInbox, retryMemberDead, retrySelected, pushLocations, cover, copyFw,

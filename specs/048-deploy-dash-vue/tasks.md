@@ -139,11 +139,14 @@
       状态是一份不做深层响应的普通对象，改完 `render()`，重画时机和旧实现一样；密钥只在模块私有的 `secrets` 里。页面输入框按契约 C10 由协同页登记读写
       （`bindCollabDom`），操作弹窗开关复用 `uiStore.showModal` / `hideModal`。`tests/stores/collabStore.test.ts` 28 条。写用例时发现旧页面的 L10、确认 L11，
       新页面保持同样的表现（见 `legacy-changes.md`）
-- [ ] T503 [P] `src/views/collab/{CollabView,CollabOverview,CollabWizard,CollabStatus,CollabTopoCanvas}.vue`；`src/modals/CollabOpModal.vue`；顶栏「异地协同」页签的显隐
+- [x] T503 [P] `src/views/collab/{CollabView,CollabOverview,CollabWizard,CollabStatus,CollabTopoCanvas}.vue`；`src/modals/CollabOpModal.vue`；顶栏「异地协同」页签的显隐
       2026-11-25（看板 CT-26）：总览和 5 步教学向导、四步向导、操作弹窗、页签显隐和 `collabStore.boot()` 已接上；外壳按旧的外壳键重建，
       旧实现只在外壳画出来时拼一次的部分在组件 setup 里取快照，输入框的 value 属性用 `v-value-attr` 只在挂上时写一次；
       拓扑挂载移植到 `views/collab/topoMount.ts`（分库预览已用）。`tests/components/collabWizard.test.ts` 17 条，其中 6 条按旧断言原名。
       组状态（`CollabStatus`、拓扑实况）在 CT-27
+      2026-11-25（看板 CT-27）：组状态的顶栏、指标、成员列表和展开、最近同步 / 正在同步、组定义、拓扑和详情条、实况条写完；
+      拓扑的布局和连线随重画算并记进 `s.topoCache`，`CollabTopoCanvas.vue` 在重画后用 `topoMount.ts` 就地更新（轮询时元素不重建），
+      减少动态效果时不流动、不显示飞点。`tests/components/collabStatus.test.ts` 9 条，其中 3 条按旧断言原名
 - [ ] T504 单测移植：旧单测分段 22、24
 - [ ] T505 出口：`walk-collab.json` 通过；拓扑实况轮询时节点和连线原地更新、动画不重启；开启减少动态效果时没有动画
 

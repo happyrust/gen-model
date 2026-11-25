@@ -726,25 +726,25 @@
 | `collabClock` | 1493 | 5 | 照搬 |  | `domain/collabPlan.js` |
 | `collabInboxWord` | 1498 | 10 | 照搬 |  | `domain/collabPlan.js` |
 | `collabKpi` | 1508 | 8 | 重写 | 拼 HTML | `views/collab/CollabKpi.vue` |
-| `collabStatusTopHtml` | 1516 | 32 | 重写 | 拼 HTML、读写顶层状态 |  |
-| `collabKpisHtml` | 1548 | 25 | 重写 | 拼 HTML、读写顶层状态 |  |
-| `collabMemberHeadHtml` | 1573 | 10 | 重写 | 拼 HTML、读写顶层状态 |  |
-| `collabPreviewWord` | 1583 | 18 | 改签名 | 读写顶层状态 |  |
-| `collabExpandHtml` | 1601 | 31 | 重写 | 拼 HTML、读写顶层状态 |  |
-| `collabStatusListHtml` | 1632 | 28 | 重写 | 拼 HTML、读写顶层状态 |  |
+| `collabStatusTopHtml` | 1516 | 32 | 重写 | 拼 HTML、读写顶层状态 | `views/collab/CollabStatus.vue` 里的顶栏 |
+| `collabKpisHtml` | 1548 | 25 | 重写 | 拼 HTML、读写顶层状态 | `views/collab/CollabStatus.vue` 里的四张指标卡（`views/collab/CollabKpi.vue`） |
+| `collabMemberHeadHtml` | 1573 | 10 | 重写 | 拼 HTML、读写顶层状态 | `views/collab/CollabStatus.vue` 里的成员卡片头（列表 / 拓扑切换） |
+| `collabPreviewWord` | 1583 | 18 | 改签名 | 读写顶层状态 | `views/collab/statusModel.ts`（参数改为 `(collabDoctor, entry)`） |
+| `collabExpandHtml` | 1601 | 31 | 重写 | 拼 HTML、读写顶层状态 | `views/collab/CollabExpand.vue` |
+| `collabStatusListHtml` | 1632 | 28 | 重写 | 拼 HTML、读写顶层状态 | `views/collab/CollabStatusList.vue` |
 | `collabRecentItems` | 1660 | 15 | 照搬 |  | `domain/collabPlan.js` |
-| `collabRecentRow` | 1675 | 16 | 重写 | 拼 HTML |  |
-| `collabRecentHtml` | 1691 | 17 | 重写 | 拼 HTML、读写顶层状态 |  |
-| `collabDefineHtml` | 1708 | 17 | 重写 | 拼 HTML、读写顶层状态 |  |
-| `collabBrokerFace` | 1725 | 24 | 改签名 | 读写顶层状态 |  |
-| `collabTopoFaces` | 1749 | 30 | 改签名 | 读写顶层状态 |  |
-| `collabEdgeDetailHtml` | 1779 | 41 | 重写 | 拼 HTML、读写顶层状态 |  |
-| `collabNodeDetailHtml` | 1820 | 15 | 重写 | 拼 HTML |  |
-| `collabTopoDetailHtml` | 1835 | 24 | 重写 | 拼 HTML、读写顶层状态 |  |
-| `collabPaintTopo` | 1859 | 40 | 重写 | 拼 HTML、读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值 |  |
-| `collabStatusShellHtml` | 1899 | 8 | 重写 | 拼 HTML |  |
-| `collabPaintStatus` | 1907 | 36 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 |  |
-| `collabDoctorHtml` | 1943 | 14 | 重写 | 拼 HTML、读写顶层状态 |  |
+| `collabRecentRow` | 1675 | 16 | 重写 | 拼 HTML | `views/collab/CollabRecent.vue` 里的每一行 |
+| `collabRecentHtml` | 1691 | 17 | 重写 | 拼 HTML、读写顶层状态 | `views/collab/CollabRecent.vue` |
+| `collabDefineHtml` | 1708 | 17 | 重写 | 拼 HTML、读写顶层状态 | `views/collab/CollabDefine.vue` |
+| `collabBrokerFace` | 1725 | 24 | 改签名 | 读写顶层状态 | `views/collab/statusModel.ts`（参数改为 `({ collabSnap, collabFleet }, open, entries)`） |
+| `collabTopoFaces` | 1749 | 30 | 改签名 | 读写顶层状态 | `views/collab/statusModel.ts`（参数改为 `({ collabLiveState, collabFleet }, entries)`） |
+| `collabEdgeDetailHtml` | 1779 | 41 | 重写 | 拼 HTML、读写顶层状态 | `views/collab/CollabTopoDetail.vue` 里的 `edgeDetail()` |
+| `collabNodeDetailHtml` | 1820 | 15 | 重写 | 拼 HTML | `views/collab/CollabTopoDetail.vue` 里的 `nodeDetail()` |
+| `collabTopoDetailHtml` | 1835 | 24 | 重写 | 拼 HTML、读写顶层状态 | `views/collab/CollabTopoDetail.vue` |
+| `collabPaintTopo` | 1859 | 40 | 重写 | 拼 HTML、读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值 | `views/collab/CollabStatus.vue`（布局和连线随重画算、记进 `s.topoCache`）加 `views/collab/CollabTopoCanvas.vue`（重画后用 topoMount 就地更新） |
+| `collabStatusShellHtml` | 1899 | 8 | 重写 | 拼 HTML | `views/collab/CollabStatus.vue` |
+| `collabPaintStatus` | 1907 | 36 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 | `views/collab/CollabStatus.vue`（各块跟着 paint 重画；列表视图不动拓扑，拓扑视图不动列表） |
+| `collabDoctorHtml` | 1943 | 14 | 重写 | 拼 HTML、读写顶层状态 | `views/collab/CollabDoctor.vue` |
 | `collabShellHtml` | 1957 | 10 | 重写 | 拼 HTML、读写顶层状态 | `views/collab/CollabView.vue`（按外壳键换 key）和 `views/collab/CollabWizard.vue` |
 | `collabSlotHtml` | 1967 | 6 | 重写 | 读写顶层状态；经由调用：拼 HTML | `views/collab/CollabView.vue`、`views/collab/CollabWizard.vue` 里的 `[data-collab-slot]` |
 | `renderCollab` | 1973 | 25 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 | `collabStore.render()`（重画计数 `paint` 加一）加 `views/collab/CollabView.vue`（摘要、工具栏、按外壳键换内容） |
@@ -837,8 +837,8 @@
 | `collabClearReplayTimers` | 923 | 6 | 改签名 | 读写顶层状态 | `collabStore` 模块私有（`clearReplayTimers()`） |
 | `collabScheduleSyntheticReplay` | 931 | 51 | 重写 | 读写顶层状态；经由调用：读环境值、拼 HTML、碰 DOM、存储或网络 | `collabStore` 模块私有（`scheduleSyntheticReplay()`，每帧 `render()`） |
 | `collabFmtBytes` | 983 | 7 | 照搬 |  | `domain/collabLive.js` |
-| `collabLiveSideHtml` | 992 | 69 | 重写 | 拼 HTML、读写顶层状态 |  |
-| `collabLiveBarHtml` | 1063 | 24 | 重写 | 拼 HTML、读写顶层状态 |  |
+| `collabLiveSideHtml` | 992 | 69 | 重写 | 拼 HTML、读写顶层状态 | `views/collab/CollabLiveSide.vue` |
+| `collabLiveBarHtml` | 1063 | 24 | 重写 | 拼 HTML、读写顶层状态 | `views/collab/CollabLiveBar.vue` |
 | `collabGuideModel` | 1096 | 179 | 照搬 |  | `domain/collabLive.js` |
 | `collabGuideCardHtml` | 1277 | 41 | 重写 | 拼 HTML、读写顶层状态 | `views/collab/CollabGuideCard.vue` |
 | `collabStepTipHtml` | 1320 | 26 | 重写 | 拼 HTML | `views/collab/CollabSteps.vue` |
