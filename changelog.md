@@ -1,3 +1,18 @@
+## 0.1.55 — 2026-11-25
+
+### 房间树空房展示优化与空房过滤、离线部署整包更新
+
+- **为什么**：在现场项目（如 AMS）房间树中，部分拥有边界面板但内部实际没有任何归属构件的房间在展开前仍显示 `>` 展开箭头，点击展开后才发现为 `0 个构件`；同时在房间数量较多时，用户需要一键隐藏空房间以聚焦有效房间。
+- **改**：
+  - **前端房间树（`plant-ui`）**：
+    - `crates/plant-ui-app/src/spatial_api.rs`：房间列表请求 `GET /api/v1/spatial/rooms` 固定携带 `member_counts=1`，直接获取每间房的归属构件数（`member_count`）。
+    - `crates/plant-ui/src/room_tree.rs`：`RoomListItem` 新增 `member_count: Option<u64>`；当 `panel_count == 0` 或 `member_count == Some(0)` 时直接作为叶子节点展示（隐藏 `>` 展开图标，不再发树请求，并在悬停提示面板数与 `0 个构件`）。
+    - `crates/plant-ui/src/workbench/room_tree.rs`、`crates/plant-ui/src/vm.rs`、`crates/plant-ui-app/src/main.rs`：在房间树顶部状态栏新增「过滤空房间」开关（`RoomTreeAction::SetHideEmpty`），一键隐藏无边界面板或 0 构件的空房间。
+  - **版本与整包同步**：`gen-model` 升级至 `0.1.55`（同步 `Cargo.toml`、`Cargo.lock` 与 `python/aios_client.py` 的 `EXPECTED_SERVER_VERSION`），并重新打包发布离线部署包。
+- **验证**：
+  - `plant-ui`：`cargo test -p plant-ui room_tree` 15 项测试全部通过（含新增 `zero_member_room_has_no_expand_arrow_and_hide_empty_filters_both`）；`cargo test -p rs-plant spatial_api` 2 项测试全部通过；WASM 发行包构建通过。
+- **发布方式**：GitHub 仅以源码 Tag `v0.1.55` 发布版本说明（不附带 `.exe` 二进制下载），离线部署整包于本地 `releases/` 目录生成。
+
 ## 0.1.54 — 2026-11-24
 
 ### 部署面板房间规则热配置、正则提取与实时预览、plant-ui 房间树深链接跳转与增量监控定稿
