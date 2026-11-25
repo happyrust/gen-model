@@ -1350,18 +1350,18 @@
 | 1156 | 协同 轮换账号没重载时需要补启动 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 1157 | 协同 预检全部通过时展开行有绿色摘要 | 改写 | `collabDoctorHtml` `collabPill` | `web-vue/tests/components/collabStatus.test.ts`（同名用例） | 已移植 |
 | 1158 | 协同 预检有失败项时仍只列失败 | 改写 | `collabDoctorHtml` `collabPill` | `web-vue/tests/components/collabStatus.test.ts`（同名用例） | 已移植 |
-| 1159 | 协同页源码不打日志 | 文本 |  |  | 未处置 |
-| 1160 | 协同页只把视图选择写进浏览器 | 文本 |  |  | 未处置 |
+| 1159 | 协同页源码不打日志 | 文本 |  | `web-vue/tests/stores/collabStore.test.ts`（同名用例） | 已移植 |
+| 1160 | 协同页只把视图选择写进浏览器 | 文本 |  | `web-vue/tests/stores/collabStore.test.ts`（同名用例） | 已移植 |
 | 1161 | 异地协同 页签排在「房间」后面 | 文本 |  | `web-vue/tests/components/collabWizard.test.ts`（同名用例） | 已移植 |
 | 1162 | 异地协同 切页认得这一页 | 文本 |  | `web-vue/tests/components/collabWizard.test.ts`（同名用例） | 已移植 |
 | 1163 | 协同 下发：一个成员激活失败，其余照常，中继只做一遍 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 1164 | 协同 下发：失败成员停在激活 | 照搬* |  | 留在 `web-unit.js` | 不动 |
 | 1165 | 协同 下发：成功成员记下激活时刻 | 照搬* |  | 留在 `web-unit.js` | 不动 |
 | 1166 | 协同 下发：失败成员没有激活时刻 | 照搬* |  | 留在 `web-unit.js` | 不动 |
-| 1167 | 协同 下发：失败成员没能走到激活之后 | 文本 |  |  | 未处置 |
-| 1168 | 协同 下发：另一个成员四步都做了 | 文本 |  |  | 未处置 |
-| 1169 | 协同 下发：组定义请求里没有哨兵秘密 | 文本 |  |  | 未处置 |
-| 1170 | 协同 下发：成员配置请求里有哨兵秘密（要交给代理） | 文本 |  |  | 未处置 |
+| 1167 | 协同 下发：失败成员没能走到激活之后 | 文本 |  | 留在 `web-unit.js`：查的是照搬函数 `collabRunDeploy`、`collabPrecheck` 发出去的请求，和前后几条照搬断言是同一组；这两个函数在 `domain/collabPlan.js` 里和旧分片逐字节相同（npm run domain:check），新页面经 collabStore 下发和预检时的请求另有 `web-vue/tests/stores/collabStore.test.ts`（「预检通过后确认下发…」「共享密钥和 Broker 口令只在本页内存…」）看着 | 不动 |
+| 1168 | 协同 下发：另一个成员四步都做了 | 文本 |  | 留在 `web-unit.js`：查的是照搬函数 `collabRunDeploy`、`collabPrecheck` 发出去的请求，和前后几条照搬断言是同一组；这两个函数在 `domain/collabPlan.js` 里和旧分片逐字节相同（npm run domain:check），新页面经 collabStore 下发和预检时的请求另有 `web-vue/tests/stores/collabStore.test.ts`（「预检通过后确认下发…」「共享密钥和 Broker 口令只在本页内存…」）看着 | 不动 |
+| 1169 | 协同 下发：组定义请求里没有哨兵秘密 | 文本 |  | 留在 `web-unit.js`：查的是照搬函数 `collabRunDeploy`、`collabPrecheck` 发出去的请求，和前后几条照搬断言是同一组；这两个函数在 `domain/collabPlan.js` 里和旧分片逐字节相同（npm run domain:check），新页面经 collabStore 下发和预检时的请求另有 `web-vue/tests/stores/collabStore.test.ts`（「预检通过后确认下发…」「共享密钥和 Broker 口令只在本页内存…」）看着 | 不动 |
+| 1170 | 协同 下发：成员配置请求里有哨兵秘密（要交给代理） | 文本 |  | 留在 `web-unit.js`：查的是照搬函数 `collabRunDeploy`、`collabPrecheck` 发出去的请求，和前后几条照搬断言是同一组；这两个函数在 `domain/collabPlan.js` 里和旧分片逐字节相同（npm run domain:check），新页面经 collabStore 下发和预检时的请求另有 `web-vue/tests/stores/collabStore.test.ts`（「预检通过后确认下发…」「共享密钥和 Broker 口令只在本页内存…」）看着 | 不动 |
 | 1171 | 协同 重试只打到失败的那一台 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 1172 | 协同 重试从激活开始，组定义已经是这一轮的 rev 就不再写 | 照搬* |  | 留在 `web-unit.js` | 不动 |
 | 1173 | 协同 重试后其他成员的激活时刻不变 | 照搬* |  | 留在 `web-unit.js` | 不动 |
@@ -1370,7 +1370,7 @@
 | 1176 | 协同 中继失败的重试计划从失败步骤继续并带着成员 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 1177 | 协同 激活返回 502 后改看 status，连上了就算成功 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 1178 | 协同 预检：中继端口被占、成员校验失败都不能下发 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 1179 | 协同 预检请求是 check_only | 文本 |  |  | 未处置 |
+| 1179 | 协同 预检请求是 check_only | 文本 |  | 留在 `web-unit.js`：查的是照搬函数 `collabRunDeploy`、`collabPrecheck` 发出去的请求，和前后几条照搬断言是同一组；这两个函数在 `domain/collabPlan.js` 里和旧分片逐字节相同（npm run domain:check），新页面经 collabStore 下发和预检时的请求另有 `web-vue/tests/stores/collabStore.test.ts`（「预检通过后确认下发…」「共享密钥和 Broker 口令只在本页内存…」）看着 | 不动 |
 | 1180 | 协同 重试写组定义前先读，旧 rev 对不上就用读到的 expect_rev，rev 不加号 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 1181 | 协同 重试成功后先前激活的成员步骤还在 | 照搬* |  | 留在 `web-unit.js` | 不动 |
 | 1182 | 协同 重试后先前成员仍显示完成 | 改写 | `collabProgressHtml` `collabPill` | `web-vue/tests/components/collabWizard.test.ts`（同名用例） | 已移植 |
@@ -1450,9 +1450,9 @@
 | 1242 | 组网教学向导 向导内嵌填写提示覆盖第 1 至第 4 步 | 改写 | `collabStepTipHtml` | `web-vue/tests/components/collabWizard.test.ts`（同名用例） | 已移植 |
 | 1243 | 改分库模式 有密钥时不重写 broker 账号，全员重写 config+group+activate | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 1244 | 改分库模式 无内存密钥时先更新 broker.account 再全员重写 config+group+activate | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 1245 | 四步合成重放 0ms 立即触发 publish 帧且排队 400/800/1400ms 三帧 | 改写 | `collabScheduleSyntheticReplay` `collabClearReplayTimers` `collabReducedMotion` |  | 未处置 |
-| 1246 | 四步合成重放 400ms 触发订阅端 MQTT 投递飞点 | 改写* | `collabScheduleSyntheticReplay` `collabClearReplayTimers` `collabReducedMotion` |  | 未处置 |
-| 1247 | 四步合成重放 800ms 触发 CBA 下载虚线流动 | 改写* | `collabScheduleSyntheticReplay` `collabClearReplayTimers` `collabReducedMotion` |  | 未处置 |
+| 1245 | 四步合成重放 0ms 立即触发 publish 帧且排队 400/800/1400ms 三帧 | 改写 | `collabScheduleSyntheticReplay` `collabClearReplayTimers` `collabReducedMotion` | `web-vue/tests/stores/collabStore.test.ts`（同名用例） | 已移植 |
+| 1246 | 四步合成重放 400ms 触发订阅端 MQTT 投递飞点 | 改写* | `collabScheduleSyntheticReplay` `collabClearReplayTimers` `collabReducedMotion` | `web-vue/tests/stores/collabStore.test.ts`（同名用例） | 已移植 |
+| 1247 | 四步合成重放 800ms 触发 CBA 下载虚线流动 | 改写* | `collabScheduleSyntheticReplay` `collabClearReplayTimers` `collabReducedMotion` | `web-vue/tests/stores/collabStore.test.ts`（同名用例） | 已移植 |
 | 1248 | 四步合成重放 1400ms 收敛到已落盘终态 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 
 ## 段 25（M3）设计库表头排序：按库号、类型、名称、文件大小、模型升/降序排，相同值按库号升序稳定兜底
