@@ -1,0 +1,224 @@
+# #view-rooms .card-head
+<div class="card-head">
+  <div class="card-head-left">
+    <h2 class="card-title">
+      "房间"
+    <span class="card-note" id="rooms-summary">
+      "共 # 间 · 有构件 # 间 · 无构件 # 间 · 构件数未知 # 间 · 读取于 #"
+    <span id="rooms-stale" class="hidden rooms-stale tag-pill">  （藏着，里面不记）
+  <div class="card-tools">
+    <div class="search-wrap">
+      <svg aria-hidden="true" class="ico">
+        <use href="#i-search">
+      <input aria-label="搜索房间号、名称、编号或库号" id="rooms-filter" placeholder="搜索房间号、名称、编号或库号" type="search" .value="">
+    <button aria-expanded="false" aria-haspopup="menu" class="btn-sm" id="rooms-lib-btn">
+      <span id="rooms-lib-label">
+        "所在库"
+      <svg aria-hidden="true" class="ico sm">
+        <use href="#i-down">
+    <label class="check" id="rooms-empty-wrap">
+      <input id="rooms-only-empty" type="checkbox" .value="on" .checked=false>
+      <span>
+        "只看无构件的房间"
+    <span class="card-note" id="rooms-match">
+    <button class="btn-sm" id="rooms-rule-btn">
+      "收起规则配置"
+    <button aria-label="重新读取房间清单" class="btn-sm ghost icon-only" data-tip="重新读取" id="rooms-refresh">
+      <svg aria-hidden="true" class="ico sm">
+        <use href="#i-restart">
+# #rooms-notes
+<div id="rooms-notes" class="hidden rooms-notes">  （藏着，里面不记）
+# #rooms-head
+<tr id="rooms-head">
+  <th aria-sort="ascending">
+    <button class="active th-sort" data-dir="asc" data-sort="num" type="button">
+      "房间号"
+  <th>
+    "名称"
+  <th>
+    "编号"
+  <th aria-sort="none">
+    <button class="th-sort" data-sort="lib" type="button">
+      "所在库"
+  <th aria-sort="none" class="num">
+    <button class="th-sort" data-sort="panels" type="button">
+      "面板数"
+  <th aria-sort="none" class="num">
+    <button class="th-sort" data-sort="members" id="rooms-sort-members" type="button">
+      "构件数"
+    <span aria-label="构件数怎么数的" class="th-info" data-tip="按库里的归属关系去重后数，不含管道分支本身和直管段，与前端房间树上的数同一口径" role="note" tabindex="0">
+      <svg aria-hidden="true" class="ico sm">
+        <use href="#i-info">
+    <span id="rooms-counts-off" class="hidden rooms-th-note">  （藏着，里面不记）
+# #rooms-body
+<tbody id="rooms-body">
+  <tr>
+    <td class="cell-mono">
+      <button class="cell-mono link-btn" data-tip="在 plant-ui 房间树中打开" type="button">
+        "A# ↗"
+    <td>
+      "/#RX-RM-A#"
+    <td class="cell-mono cell-muted">
+      "#_#"
+    <td class="cell-mono">
+      "#"
+    <td class="num">
+      "#"
+    <td class="num">
+      "#"
+  <tr>
+    <td class="cell-mono">
+      <button class="cell-mono link-btn" data-tip="在 plant-ui 房间树中打开" type="button">
+        "A# ↗"
+    <td>
+      "/#RX-RM-A#"
+    <td class="cell-mono cell-muted">
+      "#_#"
+    <td class="cell-mono">
+      "#"
+    <td class="num">
+      "#"
+    <td class="num">
+      "#"
+  <tr>
+    <td class="cell-mono">
+      <button class="cell-mono link-btn" data-tip="在 plant-ui 房间树中打开" type="button">
+        "A# ↗"
+    <td>
+      <span class="cell-muted">
+        "—"
+    <td class="cell-mono cell-muted">
+      "#_#"
+    <td class="cell-mono">
+      "#"
+    <td class="num">
+      "#"
+    <td class="num">
+      "#"
+  <tr>
+    <td class="cell-mono">
+      <button class="cell-mono link-btn" data-tip="在 plant-ui 房间树中打开" type="button">
+        "B# ↗"
+    <td>
+      "/#WCC-RM-B#"
+    <td class="cell-mono cell-muted">
+      "#_#"
+    <td class="cell-mono">
+      "#"
+    <td class="num">
+      "#"
+    <td class="num">
+      "#"
+  <tr>
+    <td class="cell-mono">
+      <button class="cell-mono link-btn" data-tip="在 plant-ui 房间树中打开" type="button">
+        "B# ↗"
+    <td>
+      "/SITE-RM-B#"
+    <td class="cell-mono cell-muted">
+      "#_#"
+    <td class="cell-mono">
+      "#"
+    <td class="num">
+      "#"
+    <td class="num">
+      "#"
+  <tr>
+    <td class="cell-mono">
+      <button class="cell-mono link-btn" data-tip="在 plant-ui 房间树中打开" type="button">
+        "B# ↗"
+    <td>
+      "/#WCC-RM-B#"
+    <td class="cell-mono cell-muted">
+      "#_#"
+    <td class="cell-mono">
+      "#"
+    <td class="num">
+      "#"
+    <td class="num">
+      "#"
+  <tr>
+    <td class="cell-mono">
+      <button class="cell-mono link-btn" data-tip="在 plant-ui 房间树中打开" type="button">
+        "C# ↗"
+    <td>
+      "/SITE-RM-C#"
+    <td class="cell-mono cell-muted">
+      "#_#"
+    <td class="cell-mono">
+      "#"
+    <td class="num">
+      "#"
+    <td class="num">
+      "#"
+  <tr>
+    <td class="cell-mono">
+      <button class="cell-mono link-btn" data-tip="在 plant-ui 房间树中打开" type="button">
+        "C# ↗"
+    <td>
+      "/CAB-RM-C#"
+    <td class="cell-mono cell-muted">
+      "#_#"
+    <td class="cell-mono">
+      "#"
+    <td class="num">
+      "#"
+    <td class="cell-muted num">
+      "未知"
+  <tr>
+    <td class="cell-mono">
+      <button class="cell-mono link-btn" data-tip="在 plant-ui 房间树中打开" type="button">
+        "R# ↗"
+    <td>
+      "/#WCC-RM-R#"
+    <td class="cell-mono cell-muted">
+      "#_#"
+    <td class="cell-mono">
+      "#"
+    <td class="num">
+      "#"
+    <td class="num">
+      "#"
+  <tr>
+    <td class="cell-mono">
+      <button class="cell-mono link-btn" data-tip="在 plant-ui 房间树中打开" type="button">
+        "R# ↗"
+    <td>
+      "/#RX-RM-R#"
+    <td class="cell-mono cell-muted">
+      "#_#"
+    <td class="cell-mono">
+      "#"
+    <td class="num">
+      "#"
+    <td class="num">
+      "#"
+  <tr>
+    <td class="cell-mono">
+      <button class="cell-mono link-btn" data-tip="在 plant-ui 房间树中打开" type="button">
+        "S# ↗"
+    <td>
+      "/TMP-RM-S#"
+    <td class="cell-mono cell-muted">
+      "#_#"
+    <td class="cell-mono">
+      <span class="cell-muted">
+        "—"
+    <td class="num">
+      "#"
+    <td class="num">
+      "#"
+  <tr>
+    <td class="cell-mono">
+      <button class="cell-mono link-btn" data-tip="在 plant-ui 房间树中打开" type="button">
+        "T# ↗"
+    <td>
+      "/CAB-RM-T#"
+    <td class="cell-mono cell-muted">
+      "#_#"
+    <td class="cell-mono">
+      "#"
+    <td class="num">
+      "#"
+    <td class="num">
+      "#"

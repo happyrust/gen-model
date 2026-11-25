@@ -1,0 +1,109 @@
+# #view-dbnums .card-head
+<div class="card-head">
+  <div class="card-head-left">
+    <h2 class="card-title">
+      "设计库"
+    <div class="search-wrap">
+      <svg aria-hidden="true" class="ico">
+        <use href="#i-search">
+      <input aria-label="搜索库号或名称" id="dbnum-filter" placeholder="搜索库号或名称" type="search" .value="">
+    <button aria-label="刷新列表" class="btn-sm ghost icon-only" data-tip="刷新列表">
+      <svg aria-hidden="true" class="ico sm">
+        <use href="#i-restart">
+  <div class="card-tools">
+    <span class="card-note" id="dbnum-sel-count">
+    <button class="btn-sm" data-tip="无需勾选，将全部未初始化的设计库排入初始化队列" id="btn-dbnums-init-all">
+      "一键初始化全部 (#)…"
+    <button aria-disabled="true" class="primary" data-tip="先勾选至少一个库" id="btn-dbnums-run">
+      "生成所选库的模型…"
+# #dbnum-room-gate
+<div id="dbnum-room-gate" class="hidden room-gate">  （藏着，里面不记）
+# #dbnums-head
+<thead id="dbnums-head">
+  <tr>
+    <th class="col-check">
+      <input aria-label="全选当前列表" id="dbnum-all" type="checkbox" .value="on" .checked=false>
+    <th aria-sort="ascending">
+      <button class="active th-sort" data-dir="asc" data-sort="dbnum" type="button">
+        "库号"
+    <th aria-sort="none">
+      <button class="th-sort" data-sort="type" type="button">
+        "类型"
+    <th aria-sort="none">
+      <button class="th-sort" data-sort="name" type="button">
+        "名称"
+    <th aria-sort="none" class="num">
+      <button class="th-sort" data-sort="size" type="button">
+        "文件大小"
+    <th aria-sort="none">
+      <button class="th-sort" data-sort="model" type="button">
+        "模型"
+# #dbnums-body
+<tbody id="dbnums-body">
+  <tr class="pick" data-db="#">
+    <td class="col-check">
+      <input aria-label="选中库 #" type="checkbox" .value="on" .checked=false>
+    <td class="cell-mono">
+      "#"
+    <td>
+      "DESI"
+    <td>
+      "/SITE-STRUCTURE"
+    <td class="num">
+      "# MB"
+    <td>
+      "已生成 · # 构件"
+  <tr class="pick" data-db="#">
+    <td class="col-check">
+      <input aria-label="选中库 #" type="checkbox" .value="on" .checked=false>
+    <td class="cell-mono">
+      "#"
+    <td>
+      "DESI"
+    <td>
+      "/MDS/TEMPLATES/ORI"
+    <td class="num">
+      "# KB"
+    <td>
+      "已生成 · # 构件"
+  <tr class="pick" data-db="#">
+    <td class="col-check">
+      <input aria-label="选中库 #" type="checkbox" .value="on" .checked=false>
+    <td class="cell-mono">
+      "#"
+    <td>
+      "DESI"
+    <td>
+      "/#RX-ARCHHB"
+    <td class="num">
+      "# MB"
+    <td>
+      "已生成 · # 构件"
+  <tr class="pick" data-db="#">
+    <td class="col-check">
+      <input aria-label="选中库 #" type="checkbox" .value="on" .checked=false>
+    <td class="cell-mono">
+      "#"
+    <td>
+      "DESI"
+    <td>
+      "/#WCC-PIPEBJ"
+    <td class="num">
+      "# MB"
+    <td>
+      <span class="cell-muted">
+        "未生成"
+  <tr class="pick" data-db="#">
+    <td class="col-check">
+      <input aria-label="选中库 #" type="checkbox" .value="on" .checked=false>
+    <td class="cell-mono">
+      "#"
+    <td>
+      "DESI"
+    <td>
+      "/SITE-CABLE"
+    <td class="num">
+      "# MB"
+    <td>
+      <span class="cell-muted">
+        "未生成"
