@@ -223,6 +223,26 @@ describe('分组按钮条的偏移和滚动时亮哪组', () => {
   });
 });
 
+describe('从别的页切到设置页', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it('切过来那一下这一页还藏着（量出来都是 0）：等显示出来再按当前位置亮按钮，亮的是通用', async () => {
+    answer = () => json({});
+    const { w, ui, cfg } = show();
+    ui.curView = 'overview';
+    ui.onEnterView('config', () => { void cfg.loadConfig(); });
+    await nextTick();
+    const view = el(w, '#view-config');
+    const tops = [255, 463, 714, 1310, 1435];
+    el(w, '#cfg-nav-bar').getBoundingClientRect = () => ({ height: 52, bottom: 92 }) as DOMRect;
+    CFG_GROUPS.forEach((g, i) => { el(w, '#cfg-grp-' + g).getBoundingClientRect = () => ({ top: view.classList.contains('hidden') ? 0 : tops[i] }) as DOMRect; });
+    ui.switchView('config');
+    await nextTick();
+    await nextTick();
+    expect(w.findAll('#cfg-nav .pill-btn.active').map((b) => b.attributes('data-cfg-goto')).join(',')).toBe('general');
+    w.unmount();
+  });
+});
+
 // =====================================================================================================================
 // 房间规则的两个预设按钮：房间页和设置页都有
 // =====================================================================================================================
