@@ -130,7 +130,10 @@
 
 ## M5 异地协同（看板 CT-24 到 CT-29）
 
-- [ ] T501 在旧页面上写 `tests/walk-collab.json`（总览、向导四步、组状态的列表和拓扑、实况），录基线
+- [x] T501 在旧页面上写 `tests/walk-collab.json`（总览、向导四步、组状态的列表和拓扑、实况），录基线
+      2026-11-25：56 条断言（总览和 5 步教学向导、新建、组状态和三个操作弹窗、拓扑实况、改分库 / 地址、加成员），旧页面两遍 56/56、请求和 7 份结构一致。
+      用三台独立的模拟代理（`walk-all.ps1` 在 collab 一轮另起两个）；中继的三个接口和密钥用的随机数在场景里处理；`reqlog-diff.js` 加 `--writes-by-origin`
+      （下发时各成员并发），和组定义里两个时刻只比键一起登记在 `walk-plan.json` 的 `reqlog`。见 `acceptance/baseline-2026-11-24.md` 的 M5 一节
 - [ ] T502 `src/stores/collabStore.ts`：总览、向导草稿、组状态、实况引擎；共享密钥和 Broker 口令只在内存
 - [ ] T503 [P] `src/views/collab/{CollabView,CollabOverview,CollabWizard,CollabStatus,CollabTopoCanvas}.vue`；`src/modals/CollabOpModal.vue`；顶栏「异地协同」页签的显隐
 - [ ] T504 单测移植：旧单测分段 22、24

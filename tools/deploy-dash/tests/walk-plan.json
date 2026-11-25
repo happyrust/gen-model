@@ -5,7 +5,8 @@
     "milestones.<名字>.paths：请求对拍只比路径符合这个正则的接口（还没做到的页面不会发它们的请求）。M6 不写，全量比。",
     "milestones.<名字>.scenarios.<场景>：这份场景在这个里程碑只做了一部分时写。required 列出现在就必须通过的断言；skip 写原因，整份先不看。不写就是整份都不能比基线差。",
     "milestones.<名字>.shots：超出容差的截图逐张登记原因（SC-6）。键是「轮/文件名」，整轮都还没做到时可以写「轮/*」。没登记的超差算不过。",
-    "milestones.<名字>.dom：和基线不一样的页面结构（场景里 dom 操作存下的）逐份登记原因，键的写法和 shots 一样。没登记的不一样算不过。基线里没有结构记录的轮不比。"
+    "milestones.<名字>.dom：和基线不一样的页面结构（场景里 dom 操作存下的）逐份登记原因，键的写法和 shots 一样。没登记的不一样算不过。基线里没有结构记录的轮不比。",
+    "reqlog.<场景>：这份场景请求对拍的额外规则。ignoreBody 列出请求体里每次都变的字段（时间戳一类），只比有没有这个键、不比值（reqlog-diff.js 的 --ignore-body）；writesByOrigin 为 true 时写请求按发往哪台分串比先后（--writes-by-origin，页面同时给几台发请求时用）。walk-baseline.ps1 核对两遍、walk-verdict.js 对拍新页面都照它。"
   ],
   "rounds": {
     "main": ["walk.json", "walk2.json"],
@@ -14,7 +15,11 @@
     "shell": ["walk-shell.json"],
     "overview": ["walk-overview.json"],
     "settings": ["walk-settings.json"],
-    "servers": ["walk-servers.json"]
+    "servers": ["walk-servers.json"],
+    "collab": ["walk-collab.json"]
+  },
+  "reqlog": {
+    "walk-collab.json": { "ignoreBody": ["updated_at", "joined_at"], "writesByOrigin": true }
   },
   "baseline": "../../../specs/048-deploy-dash-vue/acceptance/baseline",
   "milestones": {

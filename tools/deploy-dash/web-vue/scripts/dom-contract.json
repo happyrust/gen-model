@@ -292,6 +292,81 @@
       "done": true
     },
     {
+      "id": "collab-body",
+      "milestone": "M5",
+      "done": false
+    },
+    {
+      "id": "collab-dissolve-input",
+      "milestone": "M5",
+      "done": false
+    },
+    {
+      "id": "collab-dissolve-steps",
+      "milestone": "M5",
+      "done": false
+    },
+    {
+      "id": "collab-op-cancel",
+      "milestone": "M5",
+      "done": false
+    },
+    {
+      "id": "collab-op-dissolve",
+      "milestone": "M5",
+      "done": false
+    },
+    {
+      "id": "collab-op-modal",
+      "milestone": "M5",
+      "done": false
+    },
+    {
+      "id": "collab-op-ok",
+      "milestone": "M5",
+      "done": false
+    },
+    {
+      "id": "collab-op-remove",
+      "milestone": "M5",
+      "done": false
+    },
+    {
+      "id": "collab-op-rotate",
+      "milestone": "M5",
+      "done": false
+    },
+    {
+      "id": "collab-op-title",
+      "milestone": "M5",
+      "done": false
+    },
+    {
+      "id": "collab-remove-rotate",
+      "milestone": "M5",
+      "done": false
+    },
+    {
+      "id": "collab-remove-steps",
+      "milestone": "M5",
+      "done": false
+    },
+    {
+      "id": "collab-rotate-steps",
+      "milestone": "M5",
+      "done": false
+    },
+    {
+      "id": "collab-summary",
+      "milestone": "M5",
+      "done": false
+    },
+    {
+      "id": "collab-tools",
+      "milestone": "M5",
+      "done": false
+    },
+    {
       "id": "confirm-body",
       "milestone": "M1",
       "done": true
@@ -1242,6 +1317,11 @@
       "done": false
     },
     {
+      "id": "tab-collab",
+      "milestone": "M5",
+      "done": false
+    },
+    {
       "id": "target-server-select",
       "milestone": "M1",
       "done": true
@@ -1367,6 +1447,11 @@
       "done": false
     },
     {
+      "id": "view-collab",
+      "milestone": "M1",
+      "done": false
+    },
+    {
       "id": "view-config",
       "milestone": "M1",
       "done": true
@@ -1431,12 +1516,68 @@
       "done": true
     },
     {
+      "name": "data-collab-act",
+      "done": false
+    },
+    {
+      "name": "data-collab-assign-check",
+      "done": false
+    },
+    {
+      "name": "data-collab-db",
+      "done": false
+    },
+    {
+      "name": "data-collab-define",
+      "done": false
+    },
+    {
+      "name": "data-collab-field",
+      "done": false
+    },
+    {
+      "name": "data-collab-list",
+      "done": false
+    },
+    {
+      "name": "data-collab-member-head",
+      "done": false
+    },
+    {
+      "name": "data-collab-project",
+      "done": false
+    },
+    {
+      "name": "data-collab-slot",
+      "done": false
+    },
+    {
+      "name": "data-collab-status-kpis",
+      "done": false
+    },
+    {
+      "name": "data-collab-status-top",
+      "done": false
+    },
+    {
+      "name": "data-collab-topo-detail",
+      "done": false
+    },
+    {
+      "name": "data-collab-topo-host",
+      "done": false
+    },
+    {
       "name": "data-db",
       "done": true
     },
     {
       "name": "data-del",
       "done": true
+    },
+    {
+      "name": "data-edge-key",
+      "done": false
     },
     {
       "name": "data-edit",
@@ -1459,6 +1600,14 @@
       "done": true
     },
     {
+      "name": "data-member",
+      "done": false
+    },
+    {
+      "name": "data-node-key",
+      "done": false
+    },
+    {
       "name": "data-pop-act",
       "done": true
     },
@@ -1477,6 +1626,10 @@
     {
       "name": "data-src",
       "done": true
+    },
+    {
+      "name": "data-step",
+      "done": false
     },
     {
       "name": "data-svc",
@@ -1551,6 +1704,26 @@
     {
       "name": "collapsed",
       "done": true
+    },
+    {
+      "name": "ct-guide-tab-on",
+      "done": false
+    },
+    {
+      "name": "ct-kpi",
+      "done": false
+    },
+    {
+      "name": "ct-kpi-label",
+      "done": false
+    },
+    {
+      "name": "ct-kpi-val",
+      "done": false
+    },
+    {
+      "name": "ct-members",
+      "done": false
     },
     {
       "name": "danger",

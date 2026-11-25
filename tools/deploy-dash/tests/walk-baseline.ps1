@@ -99,7 +99,12 @@ foreach ($round in $Rounds) {
         } else {
             Write-Output "  $scenario：两遍的断言相同（$($total -replace '^== ', '')）"
         }
-        $req = & $node (& $tool 'reqlog-diff.js') (Join-Path $A "$name.reqlog.jsonl") (Join-Path $B "$name.reqlog.jsonl") 2>&1 | ForEach-Object { "$_" }
+        $reqArgs = @((& $tool 'reqlog-diff.js'), (Join-Path $A "$name.reqlog.jsonl"), (Join-Path $B "$name.reqlog.jsonl"))
+        # 这份场景请求对拍的额外规则（只比键的字段、写请求按目标分串），登记在 walk-plan.json 的 reqlog 里
+        $reqRule = if ($plan.ContainsKey('reqlog')) { $plan.reqlog[$scenario] } else { $null }
+        if ($reqRule -and $reqRule.ignoreBody) { $reqArgs += @('--ignore-body', (@($reqRule.ignoreBody) -join ',')) }
+        if ($reqRule -and $reqRule.writesByOrigin) { $reqArgs += '--writes-by-origin' }
+        $req = & $node @reqArgs 2>&1 | ForEach-Object { "$_" }
         if ($LASTEXITCODE -ne 0) {
             $bad++
             Write-Output "  $scenario：两遍的请求记录不一致"

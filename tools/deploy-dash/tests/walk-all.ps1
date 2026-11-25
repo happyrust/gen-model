@@ -11,6 +11,9 @@
   watchdog  walk-watchdog.json（这一轮用 deploy-agent-dev.exe：场景要注入「rs-server 退出」的故障，deploy-dash-agent 的模拟数据不认）
   shell     walk-shell.json（规范 048 M1 补的：登录、切页、深浅色、侧栏、切换服务器和站点）
   规范 048 后面的里程碑补的轮也在 walk-plan.json 里
+  collab    walk-collab.json（规范 048 M5 补的异地协同）。这一轮另起两个模拟代理当另外两台服务器（-Port2、-Root2，-Port3、-Root3）：
+            协同组的成员要在不同的站点上（同一个站点换个地址连两次，两个「成员」写的是同一份组定义，改组时版本号对不上），
+            加成员又要一个同工程、还没进组的站点，而同一个代理上工程代号不能重复
 
 要用到的程序都在 -ExeDir：deploy-dash-agent.exe（cargo build -p deploy-dash）和 deploy-agent-dev.exe
 （cargo build -p deploy-agent --bin deploy-agent-dev），都经 output\ops\with-build-lock.ps1 编。
@@ -26,13 +29,19 @@
 dom\<轮>\ 里是场景让存的页面结构（文本），另有 summary.txt。
 全部通过退出码 0，有不符的退出码 1，环境没备好退出码 2。
 
-只动自己起的进程：模拟代理按「程序就是 -ExeDir 里那个、命令行带这个 -Root」来认，浏览器按「命令行带本次的资料夹」来认。
+只动自己起的进程：模拟代理按「程序就是 -ExeDir 里那个、命令行带这个 -Root（或 -Root2、-Root3）」来认，浏览器按「命令行带本次的资料夹」来认。
 同一台机器上别的代理和浏览器不碰。
 #>
 param(
     [int]$Port = 18691,
     [int]$CdpPort = 19333,
     [string]$Root = (Join-Path $PSScriptRoot '..\target\test-run\mock'),
+    # collab 一轮另起的两个模拟代理（另外两台服务器）的端口和根目录。几个根目录的路径不能一个包着另一个：
+    # 认自己起的代理、mock-root.ps1 判断根目录有没有代理开着，都是看命令行里有没有这段路径
+    [int]$Port2 = 18692,
+    [string]$Root2 = (Join-Path $PSScriptRoot '..\target\test-run\collab-b'),
+    [int]$Port3 = 18693,
+    [string]$Root3 = (Join-Path $PSScriptRoot '..\target\test-run\collab-c'),
     [string]$ExeDir = (Join-Path $PSScriptRoot '..\target\debug'),
     [string]$Out = (Join-Path $PSScriptRoot '..\target\test-run\walk-out'),
     # 页面从哪里打开。缺省是模拟代理自己
@@ -50,12 +59,19 @@ $oldEncoding = [Console]::OutputEncoding
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 
 $Root = [IO.Path]::GetFullPath($Root)
+$Root2 = [IO.Path]::GetFullPath($Root2)
+$Root3 = [IO.Path]::GetFullPath($Root3)
 $ExeDir = [IO.Path]::GetFullPath($ExeDir)
 $Out = [IO.Path]::GetFullPath($Out)
 $runBase = Split-Path -Parent $Root
 $agentExe = Join-Path $ExeDir 'deploy-dash-agent.exe'
 $devExe = Join-Path $ExeDir 'deploy-agent-dev.exe'
 $agentUrl = "http://127.0.0.1:$Port"
+# collab 一轮另起的两台，Tag 只用在输出和日志文件名里
+$peers = @(
+    @{ Tag = 'B'; Port = $Port2; Root = $Root2 },
+    @{ Tag = 'C'; Port = $Port3; Root = $Root3 }
+)
 if (-not $PageUrl) { $PageUrl = $agentUrl }
 $PageUrl = $PageUrl.TrimEnd('/')
 $scenarios = (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'walk-plan.json') -Encoding utf8 | ConvertFrom-Json -AsHashtable).rounds
@@ -77,6 +93,14 @@ $envError = ''
 function Fail-Env([string]$msg) { throw "ENV:$msg" }
 function Exit-Early([string]$msg) { Write-Output "环境没备好：$msg"; [Console]::OutputEncoding = $oldEncoding; exit 2 }
 
+$allRoots = @($Root, $Root2, $Root3)
+for ($i = 0; $i -lt $allRoots.Count; $i++) {
+    for ($j = 0; $j -lt $allRoots.Count; $j++) {
+        if ($i -ne $j -and $allRoots[$i].IndexOf($allRoots[$j], [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            Exit-Early "-Root、-Root2、-Root3 的路径不能一个包着另一个（$($allRoots[$i]) 带着 $($allRoots[$j])）"
+        }
+    }
+}
 if (-not (Test-Path -LiteralPath $agentExe)) {
     Exit-Early "缺代理程序 $agentExe。先经 output\ops\with-build-lock.ps1 编 deploy-dash（编法见 tools\deploy-dash\Cargo.toml 开头的说明）"
 }
@@ -95,10 +119,15 @@ if (-not $Browser) {
 }
 if (-not $Browser) { Exit-Early '没找到 Chrome 或 Edge，用 -Browser 指定浏览器程序' }
 
+# 命令行里带不带这次用的某个根目录
+function Test-OurRoot([string]$cmd) {
+    foreach ($r in $allRoots) { if ($cmd.IndexOf($r, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true } }
+    return $false
+}
 function Get-OurAgents {
     @(Get-CimInstance Win32_Process -Filter "Name='deploy-dash-agent.exe' OR Name='deploy-agent-dev.exe'" | Where-Object {
         $_.ExecutablePath -and (@($agentExe, $devExe) -icontains [IO.Path]::GetFullPath($_.ExecutablePath)) -and
-        ([string]$_.CommandLine).IndexOf($Root, [StringComparison]::OrdinalIgnoreCase) -ge 0
+        (Test-OurRoot ([string]$_.CommandLine))
     })
 }
 function Stop-OurAgents {
@@ -155,13 +184,25 @@ try {
         if (Test-Listening $Port) { Fail-Env "端口 $Port 被别的程序占着，用 -Port 换一个" }
         if (Test-Listening $CdpPort) { Fail-Env "调试端口 $CdpPort 被别的程序占着，用 -CdpPort 换一个" }
         & (Join-Path $PSScriptRoot 'mock-root.ps1') -Root $Root -ExeDir $ExeDir -UpgradeKey -Reset | ForEach-Object { Write-Output "  mock-root> $_" }
+        $roots = @($Root)
+        if ($round -eq 'collab') {
+            # 另外两台的根目录也照样备一遍
+            foreach ($peer in $peers) {
+                if (Test-Listening $peer.Port) { Fail-Env "端口 $($peer.Port) 被别的程序占着，用 -Port2、-Port3 换" }
+                & (Join-Path $PSScriptRoot 'mock-root.ps1') -Root $peer.Root -ExeDir $ExeDir -UpgradeKey -Reset | ForEach-Object { Write-Output "  mock-root-$($peer.Tag)> $_" }
+                $roots += $peer.Root
+            }
+        }
         # 代理起来时读回根目录里留下的任务：任务记录页的整张列表（表格的列宽跟着最宽的那一格走）、「任务」日志里放回的输出、
         # 面板日志里「读回几个任务」那一句，都随前面跑过什么而变，同一个页面跑两遍也对不上。所以每一轮都从没有任务记录开始。
         # watchdog.json 里守护最近几次重启记的是任务号，任务清了它也得清（场景拿「上一次重启的任务号」和新任务比大小）；
-        # 文件不在时代理照 agent.toml 的缺省起来：开着、没有暂停、没有记录
-        foreach ($rel in 'run\gui\jobs', 'run\gui\watchdog.json') {
-            $p = Join-Path $Root $rel
-            if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force }
+        # 文件不在时代理照 agent.toml 的缺省起来：开着、没有暂停、没有记录。
+        # collab.json 是这个站点的协同组定义（walk-collab.json 下发时写），留着的话下一轮一进协同页就是「已建组」，也得清
+        foreach ($r in $roots) {
+            foreach ($rel in 'run\gui\jobs', 'run\gui\watchdog.json', 'run\gui\collab.json') {
+                $p = Join-Path $r $rel
+                if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force }
+            }
         }
 
         # 2. 起模拟代理，切到「服务都在跑」
@@ -180,6 +221,22 @@ try {
         $fx = Invoke-WebRequest -Method POST -Uri "$agentUrl/v1/debug/fixture" -Headers @{ Authorization = "Bearer $tok" } `
             -Body '{"fixture":"running_healthy"}' -ContentType 'application/json' -UseBasicParsing -SkipHttpErrorCheck -TimeoutSec 15
         if ([int]$fx.StatusCode -ne 200) { Fail-Env "切到 running_healthy 没成（HTTP $([int]$fx.StatusCode)）" }
+        if ($round -eq 'collab') {
+            # 另外两台：同一个程序，各用自己的根目录和端口，同样切到「服务都在跑」
+            foreach ($peer in $peers) {
+                $peerUrl = "http://127.0.0.1:$($peer.Port)"
+                $peerLog = Join-Path $Out "agent-$round-$($peer.Tag).log"
+                $null = Start-Process -FilePath $agentExe -ArgumentList @('--root', "`"$($peer.Root)`"", '--listen', "127.0.0.1:$($peer.Port)", '--mock') `
+                    -WindowStyle Hidden -PassThru -RedirectStandardOutput $peerLog -RedirectStandardError "$peerLog.stderr"
+                if (-not (Wait-Http "$peerUrl/v1/ping" 30)) { Fail-Env "$($peer.Tag) 台的模拟代理 30 秒内没有应答，看 $peerLog" }
+                $peerTokFile = Join-Path $peer.Root 'run\gui\agent.token'
+                if (-not (Test-Path -LiteralPath $peerTokFile)) { Fail-Env "$($peer.Tag) 台的模拟代理起来了，但没有令牌文件 $peerTokFile" }
+                $peerTok = (Get-Content -Raw -LiteralPath $peerTokFile).Trim()
+                $peerFx = Invoke-WebRequest -Method POST -Uri "$peerUrl/v1/debug/fixture" -Headers @{ Authorization = "Bearer $peerTok" } `
+                    -Body '{"fixture":"running_healthy"}' -ContentType 'application/json' -UseBasicParsing -SkipHttpErrorCheck -TimeoutSec 15
+                if ([int]$peerFx.StatusCode -ne 200) { Fail-Env "$($peer.Tag) 台切到 running_healthy 没成（HTTP $([int]$peerFx.StatusCode)）" }
+            }
+        }
         if (-not (Wait-Http "$PageUrl/" 15)) { Fail-Env "页面 $PageUrl/ 打不开" }
         if (-not $pageSha) {
             $page = Invoke-WebRequest -Uri "$PageUrl/" -UseBasicParsing -TimeoutSec 15
@@ -206,6 +263,8 @@ try {
                     '--dom', (Join-Path $Out "dom\$round"),
                     '--reqlog', (Join-Path $Out "$name.reqlog.jsonl"))
                 if ($PageUrl -ne $agentUrl) { $walkArgs += @('--var', "AGENT_URL=$PageUrl") }
+                # 场景里用 ${AGENT2_PORT}、${AGENT3_PORT} 连另外两台
+                if ($round -eq 'collab') { $walkArgs += @('--var', "AGENT2_PORT=$Port2", '--var', "AGENT3_PORT=$Port3") }
                 $output = & node @walkArgs 2>&1 | ForEach-Object { "$_" }
                 $code = $LASTEXITCODE
                 $output | Set-Content -LiteralPath (Join-Path $Out "$name.log") -Encoding utf8
