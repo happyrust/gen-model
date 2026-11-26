@@ -342,7 +342,7 @@ async fn attribute_chunk_on(db: &Surreal<Any>, refnos: &[&str]) -> anyhow::Resul
         .collect())
 }
 
-/// 一个库在库里的元素一页：名称升序；`noun` 精确、`q` 是名称子串（不分大小写，调用方先转小写）。
+/// 一个库在库里的元素一页：名称升序、同名按记录号；`noun` 精确、`q` 是名称子串（不分大小写，调用方先转小写）。
 pub(crate) async fn elements_on(
     db: &Surreal<Any>,
     dbnum: u32,
@@ -358,8 +358,10 @@ pub(crate) async fn elements_on(
     if q.is_some() {
         filter.push_str(" AND string::contains(string::lowercase(name ?? ''), $q)");
     }
-    // 总数对子查询计数：SurrealDB 2.1.4 的 `count() … GROUP ALL` 命中 `pe_dbnum_noun` 时只算索引键上的条件，
-    // 「未删除」和名称两个条件会被丢掉（见 `common.surql` 里那句索引的注释）。
+    // 这一页先在子查询里过滤、外层按「名称、id」排序截取，再只为这一页的元素取字段：SurrealDB 2.1.4 在
+    // `pe_dbnum_noun` 上做 `ORDER BY … LIMIT … START` 会先按索引顺序截再排序，没有名字的元素并列时要靠 id 定先后。
+    // 总数对子查询计数：同一版本的 `count() … GROUP ALL` 命中这个索引时只算索引键上的条件，
+    // 「未删除」和名称两个条件会被丢掉。两个坑都记在 `common.surql` 里那句索引的注释里。
     let sql = format!(
         "SELECT \
            <string> record::id(id) AS refno, \
@@ -367,7 +369,7 @@ pub(crate) async fn elements_on(
            noun, \
            sesno, \
            (IF array::len(->pe_owner) > 0 THEN <string> record::id((->pe_owner.out)[0]) ELSE NONE END) AS owner \
-         FROM pe WHERE {filter} ORDER BY name ASC LIMIT {limit} START {start}; \
+         FROM (SELECT id, name FROM (SELECT id, name FROM pe WHERE {filter}) ORDER BY name ASC, id ASC LIMIT {limit} START {start}).id; \
          SELECT count() AS total FROM (SELECT id FROM pe WHERE {filter}) GROUP ALL;"
     );
     let mut query = db.query(sql);
@@ -949,6 +951,50 @@ mod tests {
                 NounCount { noun: "WORL".into(), rows: 1 },
             ]
         );
+    }
+
+    /// 一页一页往后翻：每个元素正好出现一次，顺序和一次取全一样。2.1.4 在 `pe_dbnum_noun` 上做
+    /// `ORDER BY … LIMIT … START` 先按索引顺序截再排序，第一页就不对；没有名字的元素并列，先后也不固定
+    /// （真机 SYST 每页 50 翻完 1207 个重了 195 个）。
+    #[tokio::test]
+    async fn paging_walks_every_element_once_in_name_order_on_a_db_with_the_production_index() {
+        let db = mem_db_with_pe_index().await;
+        let mut sql = String::new();
+        // 名称的先后和记录号反着排：按索引顺序截前几行就会拿错
+        for i in 1..=24 {
+            sql.push_str(&format!(
+                "CREATE pe:⟨8191_{i}⟩ CONTENT {{ name: '/U{:02}', noun: 'USER', dbnum: 8191, sesno: 1, deleted: false }};",
+                25 - i
+            ));
+        }
+        for i in 25..=32 {
+            sql.push_str(&format!(
+                "CREATE pe:⟨8191_{i}⟩ CONTENT {{ noun: 'USER', dbnum: 8191, sesno: 1, deleted: false }};"
+            ));
+        }
+        db.query(sql).await.unwrap().check().unwrap();
+        for noun in [Some("USER"), None] {
+            let whole = elements_on(&db, 8191, noun, None, 0, 100).await.unwrap();
+            let expected: Vec<String> = whole.items.iter().map(|item| item.refno.clone()).collect();
+            assert_eq!(expected.len(), 32);
+            let named: Vec<&str> = whole
+                .items
+                .iter()
+                .map(|item| item.name.as_str())
+                .filter(|name| !name.is_empty())
+                .collect();
+            assert!(named.windows(2).all(|pair| pair[0] <= pair[1]), "一次取全也按名称有序：{named:?}");
+            for size in [5, 7] {
+                let mut walked = Vec::new();
+                let mut start = 0;
+                while start < expected.len() {
+                    let page = elements_on(&db, 8191, noun, None, start, size).await.unwrap();
+                    walked.extend(page.items.into_iter().map(|item| item.refno));
+                    start += size;
+                }
+                assert_eq!(walked, expected, "noun={noun:?}，每页 {size} 个");
+            }
+        }
     }
 
     #[tokio::test]
