@@ -1,5 +1,17 @@
 ## 2026-11-26
 
+### 部署面板网页合入主线：默认用 Vue 版，旧网页标为弃用（#389，Spec 048）
+
+- **为什么**：Spec 048 把面板服务自带的网页改成 Vue 组件构建的单个内嵌 HTML（ADR-106），M6 已切换（`30a1c0dda`）。
+  feat/048 连同「数据管理」页（ADR-109）和「项目管理」页的 Vue 版（ADR-108）一起合入主线；合入后默认用 Vue 版，
+  旧网页作为弃用（deprecated）。
+- **改**：代理内嵌的 `deploy-agent/src/dashboard.html` 只由 `web-vue/scripts/gate.mjs --write` 生成，CI 用 `gate.mjs --check`
+  核对。旧的 `web/build/build.js` 遇到 `--write` / `--check` 拒绝执行（退出码 2）并提示改用 `gate.mjs`，免得用旧页面
+  盖掉 Vue 版。旧分片暂不删：观察期内只留作 domain / 样式逐字节同步的来源和 `tests/web-unit.js` 的断言对象，
+  不再加功能，删除见 Spec 048 T604。ADR-106、`DASHBOARD-DESIGN.md`、Spec 048 的计划和任务记了这一笔。
+- **实测**：`build.js --write` / `--check` 退出码 2，`dashboard.html` 哈希不变；不带参数照常组装到 `target/`
+  并通过静态检查；`web-unit.js`、`npm.cmd run check`、`gate.mjs --check` 通过。
+
 ### 审计「走索引的条件 + ORDER BY + LIMIT」与带条件的计数：中台删除记录的总数修正（#400）
 
 - **为什么**：#398 / #399 的坑可能还藏在别的子系统里。逐条对照 `DEFINE INDEX` 审计后用内存库实测：排序分页的坑只在

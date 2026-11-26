@@ -1,6 +1,6 @@
 # ADR-106：部署面板的网页改由 Vue 组件构建成单个内嵌 HTML；纯逻辑从旧分片逐字节照搬，切换前新旧两份由脚本强制一致
 
-- 状态：**已接受**（2026-11-24，Spec 048。实施方案 v2 的 9 项决策用户都选了默认选项，经 plannotator 批准）。实施中，见文末「实施记录」。
+- 状态：**已接受**（2026-11-24，Spec 048。实施方案 v2 的 9 项决策用户都选了默认选项，经 plannotator 批准）。2026-11-26 切换并合入主线，网页默认是 Vue 版，旧分片标为弃用；清理提交等观察期以后，见文末「实施记录」。
 - 日期：2026-11-24
 - 沿用：没有直接的前身。这张网页此前的结构没有写过 ADR，现状记在 `tools/deploy-dash/docs/DASHBOARD-DESIGN.md`。
 - 规格与计划：`specs/048-deploy-dash-vue/`（`spec.md`、`plan.md`）。
@@ -43,3 +43,4 @@
 
 - 2026-11-24：M0 进行中。分支变基到 `origin/refactor @ dc288f4b9`。`web-vue/` 重建：依赖写死并生成锁文件（Vue 3.5.46、Pinia 4.1.0、Vite 8.3.8、TypeScript 6.0.3），空壳应用构建成单个 HTML（140 KB），连续两次构建逐字节相同。260 个纯函数和 9 条常量声明生成到 13 个 domain 文件，同步检查通过。lint、类型检查、Vitest、页面契约检查、产物门禁在本机通过。旧页面没有改动，`build.js --check` 和 `web-unit.js` 照旧通过。
 - 2026-11-24：录了旧页面的走查基线（61/62）。录之前发现三份场景从 `a33eb9254` 把令牌框改成账号登录起就登不进旧页面，只修了登录那几步。跑法固定成 `tests/walk-all.ps1`；请求对拍和截图对拍的工具（`reqlog-diff.js`、`shot-diff.js`）先拿旧页面的两遍运行验过：请求一致；截图因为页面上有时刻和任务号，两遍之间最多差 2.5%，所以截图的允许范围定为「0.5% 加这张图自己的波动」。记录在 `specs/048-deploy-dash-vue/acceptance/baseline-2026-11-24.md`。
+- 2026-11-26：M6 切换（`30a1c0dda`）后随 feat/048 合入主线。用户定：合入后默认用 Vue 版，旧网页作为弃用（deprecated）。旧 `web/build/build.js` 的 `--write` / `--check` 改为拒绝执行并提示改用 `web-vue/scripts/gate.mjs`，免得有人用旧页面盖掉 Vue 版；旧分片观察期内只留作 domain / 样式逐字节同步的来源和 `tests/web-unit.js` 的断言对象，删除按 Spec 048 T604。
