@@ -268,6 +268,7 @@ if (ms.storage) {
   const allow = plan.storage || {};
   const localOk = new Set(allow.local || []);
   const prefixes = allow.sessionPrefixes || [];
+  const localPrefixes = allow.localPrefixes || [];
   if (!localOk.size) bail('walk-plan.json 里没有 storage.local（方案附录 B 的键）');
   console.log('── 7. SC-8：走完以后浏览器存储里的键（只许方案附录 B 里的）和三种密钥');
   for (const { scenario } of scenarios) {
@@ -277,7 +278,7 @@ if (ms.storage) {
     const s = JSON.parse(fs.readFileSync(f, 'utf8'));
     if (s.error) { fail(`${scenario}：走完以后读不到浏览器存储：${s.error}`); continue; }
     const extra = [
-      ...s.local.filter(k => !localOk.has(k)).map(k => 'localStorage ' + k),
+      ...s.local.filter(k => !localOk.has(k) && !localPrefixes.some(p => k.startsWith(p))).map(k => 'localStorage ' + k),
       ...s.session.filter(k => !prefixes.some(p => k.startsWith(p))).map(k => 'sessionStorage ' + k),
       ...(s.cookie ? ['cookie'] : []),
       ...s.idb.map(n => 'IndexedDB ' + n),

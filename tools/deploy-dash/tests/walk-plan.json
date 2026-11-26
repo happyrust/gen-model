@@ -10,7 +10,7 @@
     "reqlog 里 walk.json 的 database_host：创建站点向导里「数据库 IP」的缺省值，取这台机器当时的网卡地址（domain/servers.js 的 defaultHostIp，照搬），跟着运行环境变。录基线和 M4 出口时是 172.18.0.1；M5 出口时那块虚拟网卡没起来，用旧页面重跑 main 一轮发出的也变成了 192.168.150.15（acceptance/m5-2026-11-25.md），所以只比键、不比值",
     "milestones.<名字>.net：为 true 时查 SC-1：走查期间页面只请求了它自己和 /v1/*（web-walk.js --netlog 记的全部请求）。发往别的服务器的 /v1/*（连接服务器、异地协同）是页面本来的功能，请求对拍里已经和旧页面比过，只列出来。",
     "milestones.<名字>.storage：为 true 时查 SC-8：走完以后浏览器存储里的键不超出下面的 storage，三种密钥（升级密钥、协同共享密钥、Broker 口令）哪个存储里都没有（web-walk.js --storage 记的）。",
-    "storage：方案附录 B 列的浏览器存储的键，照抄。local 是 localStorage 的键，sessionPrefixes 是 sessionStorage 键的开头。",
+    "storage：方案附录 B 列的浏览器存储的键，照抄。local 是 localStorage 的键，localPrefixes 是 localStorage 键的开头（数据管理页，方案 v2.9），sessionPrefixes 是 sessionStorage 键的开头。",
     "rounds.storage（存储兼容，SC-5）：两份场景之间要换代理（旧页面存好数据，再换成嵌新页面的代理打开），由 storage-compat.ps1 跑，walk-all.ps1 不跑。基线是旧页面换旧页面的对照跑两遍录的"
   ],
   "rounds": {
@@ -30,6 +30,7 @@
   },
   "storage": {
     "local": ["aios_agent_token", "aios_agent_username", "aios_dash_servers", "aios_dash_active_server", "aios_dash_cur_sites", "aios_dash_cmp_server", "aios_dash_theme", "aios_dash_sidebar_collapsed", "aios_collab_status_view"],
+    "localPrefixes": ["aios_dash_data:"],
     "sessionPrefixes": ["aios_dash_hist:"]
   },
   "baseline": "../../../specs/048-deploy-dash-vue/acceptance/baseline",
@@ -142,6 +143,38 @@
       "rounds": ["storage"],
       "net": true,
       "storage": true
+    },
+    "M6-data": {
+      "rounds": ["shell", "overview", "plantui", "watchdog", "main", "settings", "servers", "collab"],
+      "net": true,
+      "storage": true,
+      "shots": {
+        "shell/s05-topbar-dark.png": "同 M6 的登记：偶发截到深浅色按钮悬停提示框的顶边",
+        "main/w03-overview.png": "同 M6 的登记：日志区那几行是模拟代理按运行时刻编出来的",
+        "main/w19-two-sites.png": "同 M6 的登记：刚建好的站点启动任务截图时做没做完，整页布局跟着变",
+        "main/w19c-back-default.png": "同 M6 的登记：旧页面这张上多一个侧栏站点的悬停提示",
+        "shell/s02-topbar.png": "顶栏多了「数据管理」页签（ADR-109），它后面的「设置」「任务记录」右移一格，左边第一个站点标签被挤出省略号；不同的 9036 个像素全在顶栏那一行（y 8–39）",
+        "shell/s02a-brand.png": "顶栏多了一个页签，1448 宽时左边的服务器 / 站点标签那一块被挤窄 4 像素（378 → 374），第一个站点名出了省略号",
+        "shell/s02b-top-right.png": "顶栏多了一个页签，1448 宽时右边那一组被挤窄 4 像素（390 → 386）",
+        "shell/s11-topbar-two-sites.png": "顶栏多了「数据管理」页签；不同的 11455 个像素全在顶栏那一行（y 8–39）",
+        "plantui/pu2-rs-down.png": "顶栏多了「数据管理」页签：顶栏一行不同 9036 个像素；往下不同的 8594 个（0.663%）是时刻、用时一类每次都变的内容，在这张图允许的 1.177% 以内",
+        "plantui/pu3-rs-back.png": "顶栏多了「数据管理」页签：顶栏一行不同 9036 个像素；往下不同的 12170 个（0.939%）是时刻、用时一类每次都变的内容，在这张图允许的 1.355% 以内",
+        "main/w04-after-restart.png": "顶栏多了「数据管理」页签：顶栏一行不同 9036 个像素；往下不同的 13069 个（1.008%）是时刻、用时一类每次都变的内容，在这张图允许的 1.410% 以内",
+        "main/w04b-row-menu.png": "顶栏多了「数据管理」页签：顶栏一行不同 9036 个像素；往下不同的 13028 个（1.005%）是时刻、用时一类每次都变的内容，在这张图允许的 1.455% 以内",
+        "main/w10-jobs.png": "顶栏多了「数据管理」页签：顶栏一行不同 8995 个像素；往下不同的 602 个（0.046%）是「更新于」时刻和任务的开始时刻、用时",
+        "main/w11-config.png": "顶栏多了「数据管理」页签：顶栏一行不同 11207 个像素；往下不同的 230 个是「更新于」的时刻",
+        "main/w12-dbnums.png": "顶栏多了「数据管理」页签：顶栏一行不同 9159 个像素；往下不同的 223 个是「更新于」的时刻",
+        "main/w12b-rooms.png": "顶栏多了「数据管理」页签：顶栏一行不同 9158 个像素；往下不同的 464 个（0.036%）是时刻一类每次都变的内容",
+        "main/w14-dark.png": "顶栏多了「数据管理」页签：顶栏一行不同 12406 个像素；往下不同的 10920 个（0.843%）是时刻、日志一类每次都变的内容，在这张图允许的 1.124% 以内",
+        "main/w15-phone.png": "手机宽度（390）下顶栏多一个页签，页面横向撑到 458（基线 400，旧问题 L1，那条断言本来就不过），整页排布跟着变（29.789%）",
+        "main/w18-site-done.png": "顶栏多了「数据管理」页签：顶栏一行不同 6815 个像素；往下不同的 1790 个（0.138%）是时刻一类每次都变的内容",
+        "main/w19b-site2-config.png": "顶栏多了「数据管理」页签：顶栏一行不同 12899 个像素；往下不同的 245 个是「更新于」的时刻",
+        "main/w24-jobs-after.png": "顶栏多了「数据管理」页签：顶栏一行不同 11186 个像素；往下不同的 1091 个（0.084%）是任务的时刻、用时",
+        "main/w25-site2-upgrade-off.png": "顶栏多了「数据管理」页签：顶栏一行不同 10888 个像素；往下不同的 12149 个（0.937%）是时刻、用时一类每次都变的内容，在这张图允许的 1.319% 以内",
+        "collab/c03-list-two.png": "顶栏多了「数据管理」页签；不同的 7401 个像素全在截图顶上那一行页签里（y 0–20）",
+        "collab/c05-assign.png": "顶栏多了「数据管理」页签：不同的 9169 个像素里 9159 个在顶上那一行页签里，另外 10 个在一个箭头尖上，放大看也看不出差别",
+        "collab/c16-add-assign.png": "顶栏多了「数据管理」页签；不同的 9159 个像素全在顶上那一行页签里（y 8–39）"
+      }
     }
   }
 }
