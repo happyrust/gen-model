@@ -1201,7 +1201,14 @@ async fn run_batch_worker(mgr: Arc<AiosDBManager>) {
         // 上弦门（`startup_autorun=false` 且本进程还没见过真实增量）挡的是同一
         // 侧：本进程积压不按 dbnum 分，没法像队列行那样逐条挂起，只能整体等信号。
         let parked = idle_panic_ledger().parked();
-        if !scheduler.is_paused() && scheduler.is_auto_work_armed() && !parked {
+        let idle_round_open = !scheduler.is_paused() && scheduler.is_auto_work_armed() && !parked;
+        let lap = lap_after_drain(
+            idle_round_open,
+            scheduler.node_rows_wait_under_pause(),
+            crate::data_interface::initialization_phase::InitializationCoordinator::global()
+                .rescan_requested(),
+        );
+        if lap == LapAfterDrain::IdleRound {
             // 空闲轮同样要隔离：房间收敛与范围刷新重扫都跑在这里，它们 panic
             // 一样会把唯一的消费者带走。
             if let Err(reason) = isolate_panic(idle_round(&mgr, registry)).await {
@@ -1220,26 +1227,51 @@ async fn run_batch_worker(mgr: Arc<AiosDBManager>) {
                 log::error!("{msg}");
                 eprintln!("{msg}");
             }
-        } else if scheduler.node_rows_wait_under_pause() {
-            // 暂停中只放节点带出的行（Spec 041）：换阶段要靠这一轮重扫，空闲轮其余的活照旧不做。
+        } else if lap == LapAfterDrain::PhaseRescan {
+            // 空闲轮这一圈不跑（暂停着、没上弦、或连撞 panic 停跑），换阶段的那一轮重扫照做：重扫只发现、入队，
+            // 出不出队仍听各自的闸；空闲轮其余的活（消化积压、收房间轮）照旧不做。不做的话放行的行跑完以后
+            // 初始化停在「等重扫」，启动卡在「等 Meta → Design 数据清单」。什么时候要做见 [`lap_after_drain`]。
             if let Err(reason) = isolate_panic(rescan_for_phase_or_scope(&mgr)).await {
-                let msg = format!("暂停中为节点带出的行做阶段重扫时 panic，已隔离，worker 继续: {reason}");
-                log::error!("{msg}");
-                eprintln!("{msg}");
-            }
-        } else if scheduler.is_paused()
-            && crate::data_interface::initialization_phase::InitializationCoordinator::global()
-                .rescan_requested()
-        {
-            // 暂停中放行的 Meta 首载（ADR-107）跑完，初始化停在「等重扫」：换阶段这一轮照做（重扫只入队，
-            // 暂停照旧只挡出队），不然启动卡在「等 Meta → Design 数据清单」；空闲轮其余的活照旧不做。
-            if let Err(reason) = isolate_panic(rescan_for_phase_or_scope(&mgr)).await {
-                let msg = format!("暂停中为换阶段做重扫时 panic，已隔离，worker 继续: {reason}");
+                let msg = format!("空闲轮不跑时为换阶段做重扫 panic，已隔离，worker 继续: {reason}");
                 log::error!("{msg}");
                 eprintln!("{msg}");
             }
         }
         scheduler.wait_for_work(IDLE_WAKE).await;
+    }
+}
+
+/// 队列排空之后，worker 这一圈做什么（[`lap_after_drain`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LapAfterDrain {
+    /// 空闲轮：换阶段 / 范围刷新的重扫是它的第一步，然后消化积压、收房间轮。
+    IdleRound,
+    /// 只做换阶段的那一轮重扫（只发现、入队）。
+    PhaseRescan,
+    /// 什么都不做，等下一次唤醒。
+    Rest,
+}
+
+/// 队列排空之后这一圈做什么。
+///
+/// `idle_round_open` = 三道门都开着：队列没暂停、进程已上弦、空闲轮没有因连撞 panic 停跑。开着就跑空闲轮——换阶段的
+/// 重扫是它的第一步，不另做一遍。
+///
+/// 关着的时候，换阶段的重扫不能跟着一起停。两种情形要做，并成这一个条件：
+///
+/// * `node_rows_wait`：暂停中有节点带出的行在等（Spec 041），它的前置库跑完要换阶段；
+/// * `rescan_requested`：协调器要重扫——放行的 Meta 行跑完了，初始化停在「等重扫」。放行的来路有三条：暂停中的首载
+///   （ADR-107）、人工重新初始化（ADR-108）、启动必做（ADR-110）。最后一条在 `startup_autorun = false`、进程没上弦的
+///   站点上也会出现，所以这一条不再只认「暂停」。
+///
+/// 重扫只发现、入队；出不出队仍听各自的闸（暂停、挂起）。
+fn lap_after_drain(idle_round_open: bool, node_rows_wait: bool, rescan_requested: bool) -> LapAfterDrain {
+    if idle_round_open {
+        LapAfterDrain::IdleRound
+    } else if node_rows_wait || rescan_requested {
+        LapAfterDrain::PhaseRescan
+    } else {
+        LapAfterDrain::Rest
     }
 }
 
@@ -9428,27 +9460,68 @@ mod tests {
         );
     }
 
-    /// ADR-107：暂停中放行的 Meta 首载跑完，初始化停在「等重扫」；主循环在「暂停且协调器要重扫」时做这一轮，
-    /// 否则启动卡在「等 Meta → Design 数据清单」。只看不取：取走留给重扫本身。
+    /// 放行的 Meta 行跑完（暂停中的首载 ADR-107、人工重新初始化 ADR-108、启动必做 ADR-110），初始化停在「等重扫」。
+    /// 空闲轮这一圈不跑时——队列暂停着、进程没上弦（`startup_autorun = false`）、空闲轮连撞 panic 停跑，三种都算
+    /// ——换阶段的那一轮重扫照做，否则启动卡在「等 Meta → Design 数据清单」；空闲轮在跑时不另做一遍（重扫是
+    /// 它自己的第一步）；没人要重扫就歇着。
     #[test]
-    fn a_requested_phase_rescan_runs_under_pause() {
+    fn the_phase_rescan_still_runs_when_the_idle_round_does_not() {
+        use LapAfterDrain::{IdleRound, PhaseRescan, Rest};
+        // 空闲轮在跑：另外两个条件是什么都不另做重扫。
+        for node_rows_wait in [false, true] {
+            for rescan_requested in [false, true] {
+                assert_eq!(
+                    lap_after_drain(true, node_rows_wait, rescan_requested),
+                    IdleRound,
+                    "空闲轮在跑时不重复做重扫（{node_rows_wait} / {rescan_requested}）"
+                );
+            }
+        }
+        // 空闲轮不跑：协调器要重扫就做，不问是因为暂停、没上弦还是停跑。
+        assert_eq!(lap_after_drain(false, false, true), PhaseRescan);
+        // 暂停中有节点带出的行在等（Spec 041）：同一个条件。
+        assert_eq!(lap_after_drain(false, true, false), PhaseRescan);
+        assert_eq!(lap_after_drain(false, true, true), PhaseRescan);
+        // 没人要重扫：歇着，等下一次唤醒。
+        assert_eq!(lap_after_drain(false, false, false), Rest);
+
+        // 接线：主循环把三道门、节点行、协调器的重扫请求交给这个判定；重扫请求只看不取（取走留给重扫本身），
+        // 而且不再挂在「暂停」上——没上弦的站点启动时也要换阶段。
         let source = include_str!("batch_worker.rs");
         let main_loop = source
             .split_once("async fn run_batch_worker(")
             .expect("run_batch_worker 必须存在")
             .1
-            .split_once("/// 跑一个可能 panic 的阶段")
-            .expect("worker 主循环之后是 isolate_panic")
+            .split_once("/// 队列排空之后，worker 这一圈做什么")
+            .expect("worker 主循环之后是 LapAfterDrain")
             .0;
-        let branch = main_loop
-            .split_once("} else if scheduler.is_paused()")
-            .expect("暂停且要重扫的分支")
-            .1;
+        let call = main_loop
+            .split_once("lap_after_drain(")
+            .expect("主循环用这个判定")
+            .1
+            .split_once(");")
+            .expect("调用收口")
+            .0;
         assert!(
-            branch.contains(".rescan_requested()")
-                && !branch.contains("take_rescan_requested")
-                && branch.contains("isolate_panic(rescan_for_phase_or_scope(&mgr))"),
-            "暂停且协调器要换阶段重扫时也要做这一轮（只看不取）: {branch}"
+            call.contains("idle_round_open")
+                && call.contains("scheduler.node_rows_wait_under_pause()")
+                && call.contains(".rescan_requested()"),
+            "三个条件都要交进去: {call}"
+        );
+        assert!(
+            !main_loop.contains("take_rescan_requested"),
+            "主循环只看不取: {main_loop}"
+        );
+        assert!(
+            !main_loop.contains("scheduler.is_paused()\n            &&"),
+            "换阶段重扫不再只认暂停: {main_loop}"
+        );
+        assert_eq!(
+            main_loop
+                .matches("isolate_panic(rescan_for_phase_or_scope(&mgr))")
+                .count(),
+            1,
+            "空闲轮之外的换阶段重扫只写一处"
         );
     }
 
@@ -9465,9 +9538,14 @@ mod tests {
             .expect("worker 主循环之后是 isolate_panic")
             .0;
         assert!(
-            main_loop.contains("} else if scheduler.node_rows_wait_under_pause() {")
+            main_loop.contains("scheduler.node_rows_wait_under_pause()")
                 && main_loop.contains("isolate_panic(rescan_for_phase_or_scope(&mgr))"),
             "暂停且有带标记的行在等时也要做阶段重扫: {main_loop}"
+        );
+        assert_eq!(
+            lap_after_drain(false, true, false),
+            LapAfterDrain::PhaseRescan,
+            "暂停且有带标记的行在等：做换阶段重扫"
         );
 
         let idle = source

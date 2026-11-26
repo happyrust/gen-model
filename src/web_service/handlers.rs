@@ -6297,14 +6297,6 @@ fn annotate_skeleton_status(
     }
 }
 
-/// 给引导形状的每一行写 `excluded` / `excluded_reason` / `excluded_detail`（2026-11-11，spec §4.7）。
-///
-/// 此前引导形状不带 `excluded`、客户端按 `false` 读，而带身份的形态对同一个库报 `excluded: true`
-/// ——模型树与「模型生成」面板对监听名单之外的库说了两种话。现在两种形态同一个谓词、同一套原因代号
-/// （`AiosDBManager::exclusion`）：没被排除也照写 `false` 与两个 `null`，「没被排除」与「这次没答」分得开。
-///
-/// 判定走闭包（库类型、库号 → 原因），让整形逻辑不依赖一份真的范围与监听名单也能测
-/// （与 `annotate_model_source` 同一纪律）。
 /// `/dbnums` 逐行的「等待手动初始化」：与自动发现同一道准入门（Meta 库从不等，ADR-107）；
 /// 被排除的、项目目录里没有文件的库不算等。
 fn awaiting_manual_initialization_of(
@@ -6320,6 +6312,14 @@ fn awaiting_manual_initialization_of(
         && row.get("not_in_project").and_then(Value::as_bool) != Some(true)
 }
 
+/// 给引导形状的每一行写 `excluded` / `excluded_reason` / `excluded_detail`（2026-11-11，spec §4.7）。
+///
+/// 此前引导形状不带 `excluded`、客户端按 `false` 读，而带身份的形态对同一个库报 `excluded: true`
+/// ——模型树与「模型生成」面板对监听名单之外的库说了两种话。现在两种形态同一个谓词、同一套原因代号
+/// （`AiosDBManager::exclusion`）：没被排除也照写 `false` 与两个 `null`，「没被排除」与「这次没答」分得开。
+///
+/// 判定走闭包（库类型、库号 → 原因），让整形逻辑不依赖一份真的范围与监听名单也能测
+/// （与 `annotate_model_source` 同一纪律）。
 fn annotate_exclusion(
     rows: &mut [Value],
     exclusion_of: impl Fn(&str, u32) -> Option<crate::data_interface::manual_update::Exclusion>,

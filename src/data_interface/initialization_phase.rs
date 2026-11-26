@@ -1455,6 +1455,53 @@ mod tests {
         assert_eq!(mixed.snapshot().status, "running");
     }
 
+    /// ADR-110：`startup_autorun = false` 的站点启动时，清单整份挂着装进来；里面有带「启动必做」标记的 Meta 行时，
+    /// 重扫把清单拨到运行（`arm`），Meta 相过得了阶段闸、设计库照旧过不了。Meta 跑完要一轮换阶段重扫；那一轮
+    /// 只剩挂起的设计库行、没有标记行，清单按 `hold` 装，回到「等触发」——和这一轮之前一样。
+    #[test]
+    fn a_held_manifest_armed_for_startup_musts_runs_meta_then_awaits_trigger_again() {
+        let coordinator = coordinator();
+        let epoch = coordinator.begin_discovery();
+        coordinator.install_manifest(
+            epoch,
+            [DataPhase::Meta, DataPhase::Meta, DataPhase::Design],
+            true,
+            [],
+        );
+        assert_eq!(coordinator.snapshot().status, "awaiting_trigger");
+        assert!(
+            !coordinator.allows_dbnum(DataPhase::Meta, epoch, Some(8191)),
+            "整份挂着的清单谁都不放"
+        );
+
+        coordinator.arm();
+        assert_eq!(coordinator.snapshot().status, "running");
+        assert!(coordinator.allows_dbnum(DataPhase::Meta, epoch, Some(8191)));
+        assert!(
+            !coordinator.allows_dbnum(DataPhase::Design, epoch, Some(8000)),
+            "阶段闸照旧：Meta 没跑完，设计库不放"
+        );
+
+        // Meta 两行都跑完，队里只剩那条挂起的设计库行：换阶段，要一轮重扫，重扫之前谁都不放。
+        coordinator.reconcile_pending(epoch, [(DataPhase::Design, false)]);
+        assert!(coordinator.rescan_requested(), "换阶段要一轮重扫");
+        assert_eq!(coordinator.snapshot().status, "discovering");
+        assert!(!coordinator.allows_dbnum(DataPhase::Design, epoch, Some(8000)));
+
+        // 换阶段重扫：Meta 都是最新，没有标记行；设计库那一行还挂着，清单按 hold 装。
+        let next = coordinator.begin_discovery();
+        coordinator.install_manifest(next, [DataPhase::Design], true, []);
+        let after = coordinator.snapshot();
+        assert_eq!(after.status, "awaiting_trigger");
+        assert_eq!(after.current_phase, Some("design"));
+        assert!(!after.data_ready, "设计库没入，数据清单不算就绪");
+        assert!(
+            !coordinator.allows_dbnum(DataPhase::Design, next, Some(8000)),
+            "设计库的行照旧等触发"
+        );
+        assert!(!coordinator.rescan_requested(), "装完清单不再要重扫");
+    }
+
     /// 清单期（epoch 对不上）与 epoch 0 都不收：收进去的行会被下一次 `install_manifest`
     /// 清零，计数只会错。被阻断的相收养后仍是 blocked——收养不是放行。
     #[test]

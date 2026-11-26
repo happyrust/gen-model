@@ -542,6 +542,13 @@ pub(crate) fn startup_pending() -> bool {
     book().pending()
 }
 
+/// 重扫排出来的这一行算不算「启动必做」：启动那一步还没出结论（`pending` = [`startup_pending`]），而且是 Meta 相的行。
+/// 出了结论以后新排的 Meta 行不算，照原来的规矩（首载放行、人工重新初始化放行、增量窗口听开关）；设计库、目录库
+/// 的行什么时候都不算。不走启动主线的进程 `pending` 恒为假。
+pub(crate) fn is_startup_must(pending: bool, phase: DataPhase) -> bool {
+    pending && phase == DataPhase::Meta
+}
+
 /// 一轮重扫看到的 Meta 文件。`full` = 整面重扫（子集补扫只更新它看到的那几个库）。
 /// `unidentified` = 头读不出、认不出库号的主项目 SYS 文件。
 pub(crate) fn record_sweep(full: bool, observations: Vec<Observation>, unidentified: Vec<String>) {
@@ -1049,6 +1056,21 @@ mod tests {
         assert!(loading["settled_at"].is_null());
         assert!(!blocks_health(&loading), "还在入库不算降级");
         assert!(!blocks_health(&serde_json::json!({"verdict": "off"})));
+    }
+
+    #[test]
+    fn only_meta_rows_swept_before_the_verdict_are_startup_musts() {
+        for phase in [DataPhase::Meta, DataPhase::Catalogue, DataPhase::Design] {
+            assert_eq!(
+                is_startup_must(true, phase),
+                phase == DataPhase::Meta,
+                "启动那一步还没出结论：只认 Meta（{phase:?}）"
+            );
+            assert!(
+                !is_startup_must(false, phase),
+                "出了结论、或不走启动主线：都不算（{phase:?}）"
+            );
+        }
     }
 
     #[test]
