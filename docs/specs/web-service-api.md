@@ -1619,15 +1619,18 @@ SYST / COMM / MISC / GLB / GLOB / DICT），名单取登记表里 Meta 类型的
 - 只收 Meta 库：登记表里没有这个库 404，不是 Meta 库 400，读透形态 409。
 - 从 `pe` 取一页：`dbnum = {dbnum} AND deleted != true`，`noun` 精确（大写），`q` 是名称子串（不分大小写），名称升序；
   `limit` 缺省 50、上限 500（超过夹到上限），`start` 缺省 0。父元素取 `->pe_owner.out`。
-- 属性取 `pe.refno` 链着的 noun 属性行（`refno.*`），经 `NamedAttrMap` 按属性元数据解码；引用一律写成 `a_b` 形的 refno。
-  **属性键名含 `PASSW` / `PSWD` / `PWD` / `SECRET` / `TOKEN`（不分大小写）的一律不出**，被隐去的键名列在 `redacted`。
+- 属性取 `pe.refno` 链着的 noun 属性行（`refno.*`，每 25 个元素一条语句——COMM 的元素一个就带几十 KB 的 `UCURD`，
+  几百个放进一条语句会把连接上的单条消息撑断），经 `NamedAttrMap` 按属性元数据解码；引用一律写成 `a_b` 形的 refno。
+  **属性键名含 `PASS` / `PASEXT` / `PSW` / `PWD` / `SECRET` / `TOKEN`（不分大小写）的一律不出**（样例工程里是
+  USER 的 `PASS`、`PASEXT` 与 USWL 的 `LCKPSW`），被隐去的键名列在 `redacted`；值太长的（数组超过 64 项、字符串超过 2000 字）
+  只给开头，键名列在 `truncated`。
 - 响应 200：
 
 ```json
 { "dbnum": 8191, "db_type": "SYST", "noun": "USER", "q": null, "start": 0, "limit": 50, "total": 12,
   "items": [{ "refno": "8191_12", "name": "/ALICE", "noun": "USER", "sesno": 1500, "owner": "8191_1",
               "attributes": { "NAME": "/ALICE", "TYPE": "USER", "DESC": "…" } }],
-  "redacted": ["PASSWORD"] }
+  "redacted": ["PASEXT", "PASS"], "truncated": [] }
 ```
 
 #### `POST /api/v1/project/meta/reinitialize`

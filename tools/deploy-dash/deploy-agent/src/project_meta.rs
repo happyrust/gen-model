@@ -138,7 +138,7 @@ fn mock_rows(dbnum: u32) -> Vec<MetaElementRow> {
     }
 }
 
-/// 模拟站点的元素一页：只有 SYST（8191）有样例行；`USER` 行照真后端的口径带一个被隐去的 `PASSWORD`。
+/// 模拟站点的元素一页：只有 SYST（8191）有样例行；`USER` 行照真后端的口径带被隐去的 `PASEXT`、`PASS`。
 pub fn mock_elements(dbnum: u32, noun: Option<&str>, q: Option<&str>, start: u64, limit: u64) -> MetaElementPage {
     let meta = mock_meta();
     let base = MetaElementPage {
@@ -162,7 +162,7 @@ pub fn mock_elements(dbnum: u32, noun: Option<&str>, q: Option<&str>, start: u64
         .collect();
     let total = matched.len() as u64;
     let items: Vec<MetaElementRow> = matched.into_iter().skip(start as usize).take(limit as usize).collect();
-    let redacted = if items.iter().any(|r| r.noun == "USER") { vec!["PASSWORD".to_string()] } else { Vec::new() };
+    let redacted = if items.iter().any(|r| r.noun == "USER") { vec!["PASEXT".to_string(), "PASS".to_string()] } else { Vec::new() };
     MetaElementPage { state: project_state::OK.into(), db_type: library.db_type.clone(), total, items, redacted, ..base }
 }
 
@@ -199,8 +199,8 @@ mod tests {
         let users = mock_elements(8191, Some("user"), None, 0, 2);
         assert_eq!((users.total, users.items.len()), (4, 2));
         assert_eq!(users.noun.as_deref(), Some("USER"));
-        assert_eq!(users.redacted, ["PASSWORD"]);
-        assert!(users.items.iter().all(|r| !r.attributes.contains_key("PASSWORD")));
+        assert_eq!(users.redacted, ["PASEXT", "PASS"]);
+        assert!(users.items.iter().all(|r| !r.attributes.contains_key("PASS")));
 
         let searched = mock_elements(8191, None, Some("ALI"), 0, 50);
         assert_eq!(searched.items.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["/ALICE"]);

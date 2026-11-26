@@ -30,8 +30,10 @@
      文件最新会话只读这十几个库自己的文件头；不走 `dbnum_statuses` 全量（那要扫整个工程，系统库又只在全量形态里出现）。
      元素数逐库一句 `GROUP BY noun`，走 `pe_dbnum_noun` 索引。
    - `GET /api/v1/project/meta/{dbnum}/elements?noun=&q=&limit=&start=`：只收 Meta 库；从 `pe` 取一页（名称升序，`limit` 缺省 50、
-     上限 500），属性取 `pe.refno` 链着的 noun 属性行（`refno.*`），经 `NamedAttrMap` 按属性元数据解码。
-     **属性键名含 PASSW / PSWD / PWD / SECRET / TOKEN（不分大小写）的一律不出**，回执 `redacted` 列出被隐去的键名。
+     上限 500），属性取 `pe.refno` 链着的 noun 属性行（`refno.*`，每 25 个元素一条语句），经 `NamedAttrMap` 按属性元数据解码。
+     **属性键名含 PASS / PASEXT / PSW / PWD / SECRET / TOKEN（不分大小写）的一律不出**（样例工程里是 USER 的 `PASS`、
+     `PASEXT` 与 USWL 的 `LCKPSW`），回执 `redacted` 列出被隐去的键名；值太长的（数组超过 64 项、字符串超过 2000 字，
+     如 COMM 的 `UCURD`）只给开头，键名列在 `truncated`。
 3. **批量重新初始化** `POST /api/v1/project/meta/reinitialize { dbnums? }`：缺省＝本项目全部没被排除的 Meta 库；名单里有别的库
    一个都不排、400 说清；一次扫描、一次入队，回执与 `/update/execute` 同形。单库接口保留，两条入口的范围门都改用
    `watch_scope_admits(db_type, dbnum)`（库类型取登记行，取不到只按库号判）。
