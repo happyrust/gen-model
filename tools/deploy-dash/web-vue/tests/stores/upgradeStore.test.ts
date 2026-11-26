@@ -549,4 +549,157 @@ describe('版本与升级：发出去的请求和旧页面一样', () => {
         + `POST /v1/upgrade/sessions {…} ; POST /v1/upgrade/nonce {…} ; PUT /v1/upgrade/sessions/S1/manifest {…} ; PUT /v1/upgrade/sessions/S1/blobs/${FILE_SHA}?offset=0 <8 字节> ; `
         + `PUT /v1/upgrade/sessions/S1/blobs/${rjSha}?offset=0 <${bytesOf(rj).length} 字节> ; POST /v1/upgrade/nonce {…} ; POST /v1/jobs {…} ; POST /v1/refresh {…} | true | true | true | S1 | 整包升级完成 | `);
   });
+
+  // 下面几条走的路，旧单测和走查都没有走到过：整包回滚、整包的失败分支、前端目录的多文件分块推送
+  const rbInv = { managed: true, enabled: true, key_id: KEY_ID, release: { version: '0.5.0', name: 'plant-stack' }, agent_exe: { kind: 'headless', version: '1.0.0' }, can_rollback: true };
+  const relDir = () => {
+    const rj = JSON.stringify({ name: 'plant-stack', version: '0.6.0', channel: 'stable', created_at: '2026-11-26', files: [{ path: 'bin/rs-server.exe', sha256: FILE_SHA, bytes: FILE_BYTES.length }], components: [] });
+    const inRel = (bytes: Uint8Array | string, rel: string) => {
+      const f = new File([bytes as BlobPart], rel.split('/').pop()!);
+      Object.defineProperty(f, 'webkitRelativePath', { value: rel });
+      return f;
+    };
+    return { rjSha: sha256Hex(bytesOf(rj)), rjBytes: bytesOf(rj).length, files: [inRel(rj, 'rel-0.6.0/release.json'), inRel(FILE_BYTES, 'rel-0.6.0/bin/rs-server.exe')] };
+  };
+  const toastsOf = (ui: ReturnType<typeof useUiStore>) => ui.toasts.map((t) => t.kind + ':' + t.text).join(',');
+
+  it('整包回滚：确认以后领 nonce、提交带签名的回滚任务，等任务做完，再让代理刷新、重读升级状态和版本', async () => {
+    const { up, form, asked, ui } = opened(rbInv);
+    await tick();
+    form.key = KEY;
+    up.onUpgradeKeyInput();
+    up.switchUpgradeSvc('release');
+    let polls = 0;
+    route = (m, p, body) => {
+      if (p === '/v1/jobs' && m === 'POST') return { job_id: 88 };
+      if (p === '/v1/jobs/88') return ++polls < 3 ? { job: { id: 88, state: 'running' } } : { job: { id: 88, state: 'done', exit_code: 0, message: '整包回滚完成：0.5.0 → 0.4.0' } };
+      return server(m, p, body);
+    };
+    seen = [];
+    await up.rollbackServiceVersion();
+    const job = seen.find((x) => x.path === '/v1/jobs' && x.method === 'POST')!;
+    const reread = seen.slice(seen.indexOf(job) + 1).filter((x) => x.method === 'GET' && !x.path.startsWith('/v1/jobs/')).map((x) => x.path);
+    expect([asked.pop(), writes().join(' ; '), sigOk(job, 'job', bytesOf(String(job.body))), polls, reread.join(','), up.view.progressText,
+      /✓ 整包回滚完成：0\.5\.0 → 0\.4\.0/.test(up.view.logs), toastsOf(ui), up.upgradeBusy].join(' | '))
+      .toBe('回滚最近一次整包升级？ | POST /v1/upgrade/nonce {} ; POST /v1/jobs {"kind":"rollback","args":{"upgrade":{}},"confirm":true,"note":"web-release-rollback"} ; POST /v1/refresh {} | '
+        + 'true | 3 | /v1/upgrade/inventory?files=0,/v1/upgrade/history?limit=10,/v1/services/versions | 整包回滚完成 | true | ok:整包回滚完成 | false');
+  });
+
+  it('整包任务没做成（退出码非 0）：现在不报任务自己的原因，要问到 10 分钟期满才报「等待整包升级任务超时」（旧页面一样，legacy-changes.md L13）', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const { up, form, ui } = opened(rbInv);
+      await tick();
+      form.key = KEY;
+      up.onUpgradeKeyInput();
+      up.switchUpgradeSvc('release');
+      let polls = 0;
+      route = (m, p, body) => {
+        if (p === '/v1/jobs' && m === 'POST') return { job_id: 88 };
+        if (p === '/v1/jobs/88') {
+          polls++;
+          // 每问一次，钟走一分零一秒
+          vi.setSystemTime(Date.now() + 61000);
+          return { job: { id: 88, state: 'done', exit_code: 1, message: '回滚没做成：找不到上一次整包升级的日志' } };
+        }
+        return server(m, p, body);
+      };
+      await up.rollbackServiceVersion();
+      expect([polls, toastsOf(ui), /找不到上一次整包升级的日志/.test(up.view.logs), up.view.progressText, up.upgradeBusy].join(' | '))
+        .toBe('10 | bad:整包回滚失败: 等待整包升级任务超时 | false | 整包回滚失败，详见下方日志 | false');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('整包升级：传分片时服务器报错就停在这一步：不再传后面的、不提交升级任务，日志和提示写出原因，按钮放开', async () => {
+    const rel = relDir();
+    const { up, form, ui } = opened(rbInv);
+    await tick();
+    form.key = KEY;
+    up.onUpgradeKeyInput();
+    up.switchUpgradeSvc('release');
+    await up.onPickReleaseDir(rel.files);
+    route = (m, p, body) => {
+      if (p === '/v1/upgrade/sessions') return { session: 'S2' };
+      if (p === '/v1/upgrade/sessions/S2/manifest') return { missing: [{ sha256: FILE_SHA, bytes: FILE_BYTES.length }, { sha256: rel.rjSha, bytes: rel.rjBytes }], missing_bytes: FILE_BYTES.length + rel.rjBytes };
+      if (p.startsWith('/v1/upgrade/sessions/S2/blobs/')) return json({ message: '磁盘空间不足' }, 507);
+      return server(m, p, body);
+    };
+    seen = [];
+    await up.pushAndUpgradeSelected();
+    expect([writes().map((w) => w.replace(/ \{.*$/, ' {…}')).join(' ; '), /\[整包升级失败\] 磁盘空间不足/.test(up.view.logs), up.view.progressText, toastsOf(ui), up.upgradeBusy].join(' | '))
+      .toBe(`POST /v1/upgrade/sessions {…} ; POST /v1/upgrade/nonce {…} ; PUT /v1/upgrade/sessions/S2/manifest {…} ; PUT /v1/upgrade/sessions/S2/blobs/${FILE_SHA}?offset=0 <8 字节> | `
+        + 'true | 整包升级失败，详见下方日志 | bad:整包升级失败: 磁盘空间不足 | false');
+  });
+
+  it('整包升级：传分片的中途换了服务器，后面的分片不再传、不提交任务，也不报错', async () => {
+    const rel = relDir();
+    const { up, form, ui, fleet } = opened(rbInv);
+    await tick();
+    form.key = KEY;
+    up.onUpgradeKeyInput();
+    up.switchUpgradeSvc('release');
+    await up.onPickReleaseDir(rel.files);
+    route = (m, p, body) => {
+      if (p === '/v1/upgrade/sessions') return { session: 'S3' };
+      if (p === '/v1/upgrade/sessions/S3/manifest') return { missing: [{ sha256: FILE_SHA, bytes: FILE_BYTES.length }, { sha256: rel.rjSha, bytes: rel.rjBytes }], missing_bytes: FILE_BYTES.length + rel.rjBytes };
+      if (p.startsWith('/v1/upgrade/sessions/S3/blobs/')) {
+        fleet.switchTarget(OTHER);
+        return {};
+      }
+      return server(m, p, body);
+    };
+    seen = [];
+    await up.pushAndUpgradeSelected();
+    expect([writes().map((w) => w.replace(/ \{.*$/, ' {…}')).join(' ; '), toastsOf(ui), /失败/.test(up.view.logs), up.upgradeBusy].join(' | '))
+      .toBe(`POST /v1/upgrade/sessions {…} ; POST /v1/upgrade/nonce {…} ; PUT /v1/upgrade/sessions/S3/manifest {…} ; PUT /v1/upgrade/sessions/S3/blobs/${FILE_SHA}?offset=0 <8 字节> |  | false | false`);
+  });
+
+  it('前端目录：跳过点开头和 .bak 的文件；逐个文件分块推到暂存区，只有第一块带 reset=1、只有最后一块带 finalize=1，每一块各领 nonce、各自签名', async () => {
+    const big = new Uint8Array(2 * 1024 * 1024 + 3).fill(65);
+    const ver = JSON.stringify({ version: '0.3.0', commit: '0123456789abcdef', buildDate: '2026-11-25' });
+    const inDir = (bytes: Uint8Array | string, rel: string) => {
+      const f = new File([bytes as BlobPart], rel.split('/').pop()!);
+      Object.defineProperty(f, 'webkitRelativePath', { value: rel });
+      return f;
+    };
+    const { up, form } = opened(keyed);
+    await tick();
+    form.key = KEY;
+    up.onUpgradeKeyInput();
+    await up.onPickFrontendDir([
+      inDir('<!doctype html>', 'dist/www/index.html'),
+      inDir(big, 'dist/www/assets/app.js'),
+      inDir('x', 'dist/www/.DS_Store'),
+      inDir('old', 'dist/www/index.html.bak'),
+      inDir(ver, 'dist/www/version.json'),
+      inDir('', 'dist/www/empty.txt')
+    ]);
+    const picked = [up.upgradeModalSvc, up.view.newVer.text, up.view.newPath].join(' / ');
+    // 最后一块（finalize=1）到了，服务器上才有这份暂存
+    let staged = false;
+    const fe = () => ({ service: 'frontend', title: '前端', installed: inst(SHA0), backup: { exists: false }, staged: staged ? { exists: true, version: '0.3.0' } : null });
+    route = (m, p, body) => {
+      if (p.startsWith('/v1/services/upload?')) {
+        if (p.includes('&finalize=1')) staged = true;
+        return { entry: fe() };
+      }
+      if (p === '/v1/services/versions') return { services: [entry({}), fe()] };
+      return server(m, p, body);
+    };
+    seen = [];
+    await up.pushSelectedToStage();
+    const puts = seen.filter((x) => x.method === 'PUT');
+    const q = (rel: string, off: number, total: number, rst: number, fin: number) =>
+      `POST /v1/upgrade/nonce {} ; PUT /v1/services/upload?service=frontend&rel_path=${encodeURIComponent(rel)}&offset=${off}&total=${total}&reset=${rst}&finalize=${fin}`;
+    expect([picked, writes().join(' ; '), puts.every((x) => sigOk(x, svcPushUse('PUT', x.path), x.body as Uint8Array)), up.svcVersions.frontend.staged.version, !!up.localComparisons.frontend].join(' | '))
+      .toBe(['frontend / 0.3.0 / www/ (4 files)', [
+        q('index.html', 0, 15, 1, 0) + ' <15 字节>',
+        q('assets/app.js', 0, big.length, 0, 0) + ' <2097152 字节>',
+        q('assets/app.js', 2097152, big.length, 0, 0) + ' <3 字节>',
+        q('version.json', 0, bytesOf(ver).length, 0, 0) + ` <${bytesOf(ver).length} 字节>`,
+        q('empty.txt', 0, 0, 0, 1) + ' <0 字节>'
+      ].join(' ; '), 'true', '0.3.0', 'false'].join(' | '));
+  });
 });
