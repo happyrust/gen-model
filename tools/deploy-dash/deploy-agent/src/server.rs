@@ -2862,7 +2862,12 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         caps.retain(|c| !default_only.contains(&c.as_str()));
     }
     let listen_addr = sh.listen_addr();
-    let lan_ips = detect_local_lan_ipv4s(listen_addr);
+    // 模拟代理在 `/v1/info` 报固定的文档专用地址（RFC 5737 TEST-NET-1），避免走查基线录进运行机器的真实网卡地址（#404）。
+    let lan_ips = if site.mock {
+        vec!["192.0.2.10".into()]
+    } else {
+        detect_local_lan_ipv4s(listen_addr)
+    };
     json(
         200,
         &AgentInfo {
