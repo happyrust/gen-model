@@ -1,5 +1,19 @@
 ## 2026-11-26
 
+### 项目管理页与数据管理页：带库号排序翻页时有重复、有行永远翻不到（#398、#399）
+
+- **为什么**：SurrealDB 2.1.4 在 `pe_dbnum_noun` 上做 `ORDER BY … LIMIT … START`（执行计划 Iterate Index → MemoryOrderedLimit）
+  会先按索引顺序截下 START+LIMIT 行再排序，第一页就不是排序后的前几行；排序列并列（大量没有名字的元素）时先后也
+  不固定。AMS 测试站点上：项目管理页 SYST 每页 50 翻完 1207 个重复 195 个；数据管理页 `pe` 过滤
+  `dbnum = 8191 AND noun = 'USER'`、按 name 排、每页 25 行，第一页缺 CHULL、CHULLFWD、CHULLMID，WELDP 翻不到。
+- **改**：先在子查询里按条件过滤，外层按「排序列、id」排序截取，再只为这一页取字段 / 整条记录。项目管理页在 ADR-108
+  那条线修（`371e53bdf` / `3dc354682`）、摘到 feat/048（`89c963f4e`）；数据管理页在代理里修（`c7da4de37`），不带条件的
+  排序只补 id 第二排序键，不排序的不变。`common.surql` 里那句索引的注释记下这条规矩。项目管理页顺带变快：SYST
+  最慢一页 373 ms → 87 ms（owner 只算这一页）。
+- **实测**：内存库用例先红后绿（`project_meta` 10 过）；`tools/deploy-dash` 整个 workspace 911 过；测试站点换上
+  feat/048 的 release 后端与代理后，两个页面 8 组翻页逐页走完都不重不漏、有序（换前 5 组错）。其余子系统里同类语句的
+  审计另开 #400。
+
 ### 数据管理页：按条件过滤时「共 N 条」不对，条件里带库号就只按索引那部分计数（#394）
 
 - **为什么**：表计数用 `SELECT count() … WHERE … GROUP ALL`，SurrealDB 2.1.4 命中 `pe_dbnum_noun` 时只算索引键上的条件
