@@ -1582,6 +1582,70 @@ plant3d-web 的 `/api/room/*` 与 `/api/room-tree/*` 属于另一套旧后端，
 { "status": "accepted", "phase": "source-snapshot", "progress_in": "/api/v1/health -> room_build.resident" }
 ```
 
+### 4.7.4 `/api/v1/project/meta*` — 必备数据库（Meta 库）的状态、元素与批量重新解析（ADR-108，2026-11-26）
+
+部署面板「项目管理」页的后端（`src/web_service/project_meta.rs`）。范围是 Meta 阶段整组（`DataPhase::of_db_type(..) == Meta`：
+SYST / COMM / MISC / GLB / GLOB / DICT），名单取登记表里 Meta 类型的行（后端启动重扫做完之前可能是空的）。身份三件套
+（`project` / `mdb` / `namespace`）可省；给了就必须与本进程一致，否则 422 `identity_mismatch`（§3）。
+
+#### `GET /api/v1/project/meta`
+
+- 不走 `dbnum_statuses` 全量（§4.7 全量形态要扫整个工程）：文件最新会话只读这些库自己的文件头
+  （`model_source::latest_source_version_of_file`，与 §4.7 全量形态同一个函数；读不到退回登记表里上次扫描的观察值并在 `warnings` 说明），
+  水位读登记表，写状态读 `dbnum_write_state`，队列取快照；元素数逐库一句
+  `SELECT noun, count() FROM pe WHERE dbnum = … AND deleted != true GROUP BY noun`（`pe_dbnum_noun` 索引）。读库分项各有 15 秒上限。
+- 响应 200：
+
+```json
+{ "project": "AvevaMarineSample", "mdb": "/ALL", "namespace": "1516", "data_face": "ingest", "queue_paused": true,
+  "libraries": [{ "dbnum": 8191, "db_type": "SYST", "project": "AvevaMarineSample", "file_name": "amssys", "file_path": "…",
+    "file_latest_sesno": 1512, "applied_sesno": 1512, "applied_sesno_time": "2026-11-26T11:31:02+08:00", "initialized": true,
+    "write_state": { "status": "finished", "intent": "initialize", "start_sesno": 0, "end_sesno": 1512,
+                     "started_at": "…", "finished_at": "…" },
+    "queue": [{ "task_id": "db-…", "state": "queued", "intent": "reinitialize", "reinit_trigger": "manual",
+                "start_sesno": 1, "end_sesno": 1512 }],
+    "excluded": false, "excluded_reason": null, "excluded_detail": null,
+    "elements": 1207, "nouns": [{ "noun": "DB", "rows": 640 }, { "noun": "USER", "rows": 12 }] }],
+  "warnings": [] }
+```
+
+- 次序：SYST、COMM、MISC、GLB、GLOB、DICT，同类按库号。`project` 是库文件所属的项目（DICT 可以来自 MDB 引用的别的项目）。
+  `elements` 数不出来（读库失败、超时）是 `null`，不是 0；`nouns` 多的在前。`write_state` 同 §4.7；`queue` 是队列里这个库的行
+  （排队的、在跑的各至多一行）；`excluded*` 同 §4.7（`AiosDBManager::exclusion`，按库所属的项目判）。
+- 读透形态：`data_face = "read-through"`、`libraries = []`、`warnings` 说明不摄入数据。
+
+#### `GET /api/v1/project/meta/{dbnum}/elements?noun=&q=&limit=&start=`
+
+- 只收 Meta 库：登记表里没有这个库 404，不是 Meta 库 400，读透形态 409。
+- 从 `pe` 取一页：`dbnum = {dbnum} AND deleted != true`，`noun` 精确（大写），`q` 是名称子串（不分大小写），名称升序；
+  `limit` 缺省 50、上限 500（超过夹到上限），`start` 缺省 0。父元素取 `->pe_owner.out`。
+- 属性取 `pe.refno` 链着的 noun 属性行（`refno.*`），经 `NamedAttrMap` 按属性元数据解码；引用一律写成 `a_b` 形的 refno。
+  **属性键名含 `PASSW` / `PSWD` / `PWD` / `SECRET` / `TOKEN`（不分大小写）的一律不出**，被隐去的键名列在 `redacted`。
+- 响应 200：
+
+```json
+{ "dbnum": 8191, "db_type": "SYST", "noun": "USER", "q": null, "start": 0, "limit": 50, "total": 12,
+  "items": [{ "refno": "8191_12", "name": "/ALICE", "noun": "USER", "sesno": 1500, "owner": "8191_1",
+              "attributes": { "NAME": "/ALICE", "TYPE": "USER", "DESC": "…" } }],
+  "redacted": ["PASSWORD"] }
+```
+
+#### `POST /api/v1/project/meta/reinitialize`
+
+- 请求：`{ "dbnums": [8191, 8001] }`，可带身份三件套；`dbnums` 缺省＝本项目全部没被排除的 Meta 库。名单里有别的库（设计库、
+  被排除的库、不认识的库号）→ 400，一个都不排；登记表里还没有 Meta 库 → 400；读透形态 → 409。
+- 走 `/dbnums/{dbnum}/data/reinitialize` 同一条路（`enqueue_manual_update_with(selected, reinitialize = true)`），一次扫描、一次入队：
+  点名的库按首次导入形状入队（`intent = reinitialize`、`reinit_requested`），清库仍只在 worker 冻结点做；其余 Meta 库照「随批」
+  规则只追新会话，设计库不动。响应 202，回执与 §4.3 `/update/execute` 同形。
+- 队列暂停时照样出队（`batch_queue::is_manual_meta_reinit`），队列行注记 `pause_release = "manual_reinit"`（§4.8）；回退检测排出来的
+  Meta 重建、设计库的人工重新解析与 Meta 增量窗口仍听暂停。
+
+#### 单库人工重新解析 `POST /api/v1/dbnums/{dbnum}/data/reinitialize` 的范围门（2026-11-26 起）
+
+- 契约见 §4.9 末尾与 handler 注释：排一条整库重建批次，清库在 worker 冻结点做，不要求先暂停；读透形态 409；身份歧义进回执 `blocked`。
+- 范围门改成与发现、调试限定同口径（`increment_manager::watch_scope_admits(db_type, dbnum)`）：**SYS meta 不受监听限定**；
+  库类型取登记行，登记表里没有这个库时只能按库号判（配了监听名单、名单外的库 400，原因原文不变）。没配监听名单时与此前逐位相同。
+
 ### 4.8 `GET /api/v1/queue`、`POST /api/v1/queue/pause`、`POST /api/v1/queue/resume`（ADR-011 §9）
 - `GET /queue` → `{ "paused": false, "epoch_id": 7, "blocked_by_phase": "catalogue",
   "blockers": [], "shadowed": [], "rows": [{ "task_id": "db-…", "dbnum": 7997,
@@ -1609,6 +1673,8 @@ plant3d-web 的 `/api/room/*` 与 `/api/room-tree/*` 属于另一套旧后端，
   照旧不出队，持久化的暂停标志不改，做完仍是暂停。标记只在内存里，重启后不再放行。被放行的排队行带 `pause_release`（见下）。
 - 暂停的另一个例外（2026-11-26，ADR-107）：Meta 库（SYST / DICT / COMM / MISC / GLB / GLOB）从没应用过的首载窗口
   暂停时照样出队，`pause_release` 写 `essential`。初始化过的库的增量窗口与回退重建仍听暂停，暂停标志不改。
+- 暂停的第三个例外（2026-11-26，ADR-108）：人工点名的 Meta 库重新解析（部署面板「项目管理」页，§4.7.4）暂停时照样
+  出队，`pause_release` 写 `manual_reinit`。回退检测排出来的 Meta 重建、设计库的人工重新解析仍听暂停，暂停标志不改。
 - 派发门（2026-11-20，Spec 043 FR-020 – FR-022，ADR-104）：库连接不是「连着并已落定」（§4.1 `sul_db.link` 的
   `state = up` 且 `settled = true`）时一条也不出队。排着的行留在队里、不进失败账，行上写 `waiting_on_link`（见下）；
   落定后照常出队。暂停先于派发门：暂停挡着的行只算暂停，不写 `waiting_on_link`；暂停时照样出队的那几行（上一条）
@@ -1657,7 +1723,7 @@ plant3d-web 的 `/api/room/*` 与 `/api/room-tree/*` 属于另一套旧后端，
 | `data_progress` / `units_done` / `total_units` / `units_failed` | 任务行的入库进度（§4.4「入库进度」）；排着的行没有 |
 | `source` | 这一行是怎么来的：`node_generate`（节点带出，优先；带到整库重建行上也写它）/ `manual` / `rollback`（整库重建行是谁排的，同 `reinit_trigger`）/ `rescan`（重扫发现、还没有真实触发并进来，面板写「巡检」）/ `trigger`（真实触发：保存事件、人工执行、余量续跑） |
 | `origin` / `origin_refno` | 行上有节点来源时：`origin = "node_generate"`，`origin_refno` 是带出它的节点（`a/b`） |
-| `pause_release` | 队列暂停时这一排队行照样出队的缘由：`node_generate`（自己带着节点来源）/ `essential`（Meta 库的首载，ADR-107）/ `prerequisite`（阶段早于某条带标记的行）。没暂停、在跑的行都没有 |
+| `pause_release` | 队列暂停时这一排队行照样出队的缘由：`node_generate`（自己带着节点来源）/ `essential`（Meta 库的首载，ADR-107）/ `manual_reinit`（人工点名的 Meta 库重新解析，ADR-108）/ `prerequisite`（阶段早于某条带标记的行）。没暂停、在跑的行都没有 |
 | `waiting_on` | 被阶段闸挡着时在等的库号：队里阶段比它早、还排着或在跑的库（挂起的不算，它们不会自己往前走），加上协调器记着的、挡在它之前的库（失败 / 停放）；没被挡时不写 |
 | `dependency_write_progress` | 任务行的目录依赖写入进度（2026-11-20，Spec 043，§4.4「入库进度」）；排着的行没有 |
 | `waiting_on_link` | 派发门因库连接关着时这一排队行在等什么（2026-11-20，Spec 043 FR-021）：`{reason, since, until}`。`reason` = `unknown`（进程刚起、探活还没回过）/ `down`（断着，`since` 是判断开那一串里第一次没回的时刻）/ `settling`（恢复了、还没落定，`since` 是恢复的时刻，`until` 是落定放行的时刻）；没有时刻的那一格不写。在跑的、挂起的、暂停挡着的行都没有 |

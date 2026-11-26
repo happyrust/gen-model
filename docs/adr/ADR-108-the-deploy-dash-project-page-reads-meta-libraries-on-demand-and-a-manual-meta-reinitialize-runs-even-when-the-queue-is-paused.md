@@ -1,0 +1,63 @@
+# ADR-108：部署面板「项目管理」页——必备数据库进页才读、元素明细要登录，人工重新初始化走现成的重新解析，队列暂停时照样执行
+
+- 状态：**已接受**（2026-11-26）。计划 `docs/plans/2026-11-26-project-management-page-plan.md` 经用户在 Plannotator 里审过、无批注批准，
+  两道待定题按推荐值定。
+- 日期：2026-11-26
+- 修订：
+  - ADR-107 决策 3（暂停只放行 Meta 首载）——再加一个例外：人工点名的 Meta 库重新解析。
+  - 人工「重新解析」（`POST /api/v1/dbnums/{dbnum}/data/reinitialize`，2026-09-10 重新计算契约 C3）的范围门：改成与发现、
+    调试限定同口径，SYS meta 不受监听限定。
+- 沿用：ADR-102（房间清单进页才读、不进状态轮询）、ADR-103（暂停时放行人确认过的那一库）、ADR-107（Meta 阶段整组）、
+  ADR-011 / ADR-056（数据批次一律独占）。
+- 编号：动笔前复查过各分支，105（协同中继）、106（部署面板 Vue 版）、107（Meta 库启动入库）已被占用。
+
+## 背景
+
+- ADR-107 之后，站点每次启动都会把从没入过库的 SYST 等必备数据放进库里，但面板上看不到：「设计库」页只列 DESI / ISOD，
+  面板协议的库行只有 6 格，没有水位、文件会话和写状态；`/api/v1/query` 的 `e3d.element.*` 与 `/tree/*` 读的是文件，看不到
+  「库里到底有没有」。
+- 用户 2026-11-26 要求：在部署监控面板里加一个「项目管理」页，类似房间标签页，能查看 SYST 等数据，并能手动重新初始化。
+- 后端已经有人工重新解析：`enqueue_manual_update_with(selected, reinitialize = true)` 只把点名的库改成整库重建（清库在 worker
+  冻结点），其余 Meta 库照「随批」规则只追新会话，设计库不动。缺的是：① 它的范围门用 `watch_scope::admits(dbnum)`，
+  配了监听名单时 SYST 直接 400；② 一次一个库、每次扫一遍工程；③ 它不是首载，增量同步暂停时一直排着；④ 面板没有入口。
+
+## 决策
+
+1. **范围同 ADR-107 决策 1**：Meta 阶段整组（SYST / COMM / MISC / GLB / GLOB / DICT），页面默认选中 SYST。用户 2026-11-26 选定。
+2. **两条只读接口**（`src/web_service/project_meta.rs`）：
+   - `GET /api/v1/project/meta`：项目身份、数据面形态、队列是否暂停，以及 Meta 库逐行（文件、文件头上此刻的最新会话、
+     应用水位、`initialized`、`write_state`、队列行、排除原因、未删除元素数、按 noun 计数）。名单取登记表里 Meta 类型的行，
+     文件最新会话只读这十几个库自己的文件头；不走 `dbnum_statuses` 全量（那要扫整个工程，系统库又只在全量形态里出现）。
+     元素数逐库一句 `GROUP BY noun`，走 `pe_dbnum_noun` 索引。
+   - `GET /api/v1/project/meta/{dbnum}/elements?noun=&q=&limit=&start=`：只收 Meta 库；从 `pe` 取一页（名称升序，`limit` 缺省 50、
+     上限 500），属性取 `pe.refno` 链着的 noun 属性行（`refno.*`），经 `NamedAttrMap` 按属性元数据解码。
+     **属性键名含 PASSW / PSWD / PWD / SECRET / TOKEN（不分大小写）的一律不出**，回执 `redacted` 列出被隐去的键名。
+3. **批量重新初始化** `POST /api/v1/project/meta/reinitialize { dbnums? }`：缺省＝本项目全部没被排除的 Meta 库；名单里有别的库
+   一个都不排、400 说清；一次扫描、一次入队，回执与 `/update/execute` 同形。单库接口保留，两条入口的范围门都改用
+   `watch_scope_admits(db_type, dbnum)`（库类型取登记行，取不到只按库号判）。
+4. **暂停时照做**（用户 2026-11-26 选定）：`batch_queue::is_manual_meta_reinit`＝Meta ∧ `Reinitialize` ∧ `reinit_requested`，
+   `PauseExemptions` 放行它，队列行注记 `pause_release = manual_reinit`。回退检测排出来的 Meta 重建、设计库的人工重新解析、
+   Meta 增量窗口仍听暂停；暂停标志不动。重新解析做完的换阶段由 ADR-107 决策 5 接住。理由：「项目管理」页上的重新初始化
+   和房间页的重新初始化一样是人的显式动作，现场站点又多半暂停着，不放行就是「点了没反应」。
+5. **面板**：代理直连后端读（`GET /v1/project`、`GET /v1/project/elements`，不缓存、不进状态轮询，读不到时 HTTP 200 + `state`），
+   重新初始化走任务 `reinit_meta`（危险操作要 `confirm`，后端没在跑时拒绝，进审计与任务记录）。能力表多一项 `project`。
+   **元素明细要登录**（用户 2026-11-26 选定）：免令牌模式只放行只读 GET，`/v1/project/elements` 例外照样要令牌，
+   状态表照常能看。网页新页签「项目管理」排在「房间」后面（Spec 038 钉了「房间紧跟设计库」）。
+
+## 没做的
+
+- 设计库的重新初始化入口、CATA 的查看与整库入库、编辑 SYST 数据。
+- 「和文件对一遍」（按 noun 比文件里与库里的元素数）：水位等于文件最新会话已经说明库里是文件最新一版。用户 2026-11-26 选定这次不加。
+- 桌面版界面（deploy-dash 原生 UI）与 Vue 版面板（Spec 048）：Vue 版落地时照 ADR-106 把 `d3-project.js` 的纯函数原样搬。
+- 读透形态（`store_mode = mem`）：不摄入数据，状态接口回 `data_face = read-through` 与空表，元素与重新初始化回 409。
+
+## 后果
+
+- 重新初始化一个 Meta 库期间（清库到重载完）库里没有它的行；数据批次一律独占，期间没有别的数据批次并发，设计库任务排在
+  它前后。SYST 在样例工程上不到 1 秒；DICT 视大小。
+- 关着增量同步也会写库（人工点名的那几个库）；确认框与队列表的提示都写明。
+- 面板读 SYST 元素会看到 USER 一类账户名与描述；口令类属性不出服务器，元素明细要登录。
+
+## 实施记录
+
+（实施完成后补。）
