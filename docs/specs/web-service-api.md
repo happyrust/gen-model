@@ -1480,7 +1480,9 @@ plant-ui 的单根调用零影响。
 - `dependency_rows` / `dependency_sesno`（2026-09-06，plan §3 D6/D7）：**目录库才有**——按 DESI 依赖入库的
   CATA 行数与它们按哪一版目录文件渲染（`cata_dependency_state:{dbnum}`，不是水位、不进 `applied_sesno`）。
   `dependency_rows` 是**累计送入**的依赖行数（`Fresh` 命中已有行也计，版本前移的 `Replace` 重渲不计），是量级
-  不是精确行数；要精确数就 `SELECT count() FROM pe WHERE dbnum = … AND dependency = true GROUP ALL`。
+  不是精确行数；要精确数就对子查询计数：`SELECT count() FROM (SELECT id FROM pe WHERE dbnum = … AND dependency = true) GROUP ALL`。
+  不能直接对 `pe` 写 `count() … WHERE dbnum = … AND dependency = true GROUP ALL`：SurrealDB 2.1.4 命中 `pe_dbnum_noun`
+  时只算索引键上的条件，`dependency = true` 被丢掉，得到的是整个库的行数（见 `common.surql` 里那句索引的注释）。
   没有依赖行的库**整格不写**——写 0 读起来像「一个依赖都没有」，那是另一句话。
 - 旧字段是新形状的子集，既有消费者不受影响。
 
