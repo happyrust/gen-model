@@ -105,6 +105,8 @@ export interface StatusCtx {
   busy: boolean;
   /** 服务守护的状态；代理不会守护时是 null */
   wd: ApiData | null;
+  /** 后端健康快照（st.backend）；老快照或测试不给时按 lastStatus.backend 兜底 */
+  bh?: ApiData | null;
 }
 
 export const useStatusStore = defineStore('status', () => {
@@ -239,7 +241,7 @@ export const useStatusStore = defineStore('status', () => {
     const busyTip = job ? `正在跑：${jobLabel(job)}`
       : extLock ? `另一个 ${extLock.command || '命令'} 在跑（进程号 ${extLock.pid || '—'}${extLock.since ? '，起于 ' + fmtDateTime(extLock.since) : ''}）` : '';
     const wd = hasWatchdogCap(fleet.agentInfo) && st.watchdog ? st.watchdog : null;
-    return { cs, down, o, problems, trend, job, extLock, busyTip, busy: !!(job || extLock), wd };
+    return { cs, down, o, problems, trend, job, extLock, busyTip, busy: !!(job || extLock), wd, bh: st.backend || null };
   });
 
   /** 当前站点好不好（和结论栏同一个判定）。拿不到状态、或还没读到时是 null，侧栏改用巡检探测到的 */

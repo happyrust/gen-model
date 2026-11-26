@@ -5,7 +5,7 @@
 import { computed } from 'vue';
 import { fmtDateTime, fmtDur, fmtGb, fmtMem, fmtPct, fmtSpan, parseTs, srvNow } from '../../domain/core.js';
 import {
-  TICK_TIP, canStopSingleService, hasProc, reasonPhrase, rsServerDownReason, serviceWebUrl, singleStopDisabledTip, stateWord, svcBusyWord,
+  TICK_TIP, canStopSingleService, essentialLine, hasProc, reasonPhrase, rsServerDownReason, serviceWebUrl, singleStopDisabledTip, stateWord, svcBusyWord,
   watchdogLine
 } from '../../domain/status.js';
 import SparkLine from '../../components/common/SparkLine.vue';
@@ -51,15 +51,29 @@ const r = computed(() => {
   if (s.reason) tipParts.push('结果：' + s.reason);
   if (s.next) tipParts.push('下一步：' + s.next);
   const degr = name === 'backend' ? c.problems.find((p) => p.key === 'degraded') : null;
+  const essBad = name === 'backend' ? c.problems.find((p) => p.key === 'essential') : null;
+  const bh = c.bh !== undefined ? c.bh : ((st && st.backend) || null);
+  const ess = name === 'backend' ? essentialLine(bh) : null;
   let kind: string, why = '', dur = '';
   if (busyWord === '排队') kind = 'queued';
   else if (busyWord) kind = 'busy';
   else if (!enabled) kind = 'disabled';
+  else if (s.state === 'ok' && essBad) {
+    // 没全部入库：标红，原因写在旁边（太长只留开头，全文在悬停提示里）。
+    const rawWhy = String(essBad.why || '');
+    kind = 'essbad';
+    why = rawWhy.length > 36 ? rawWhy.slice(0, 36) + '…' : rawWhy;
+    tipParts.push(essBad.text);
+    if (essBad.sub) tipParts.push(essBad.sub);
+  }
   else if (s.state === 'ok' && degr) {
     kind = 'degraded';
     why = degr.why || '';
     if (degr.sub) tipParts.push(degr.sub);
+    if (ess) tipParts.push(ess.text);
   }
+  else if (s.state === 'ok' && ess && ess.tone === 'busy') { kind = 'essbusy'; why = ess.text; }
+  else if (s.state === 'ok' && ess) { kind = 'ok'; why = ess.text; }
   else if (s.state === 'ok') kind = 'ok';
   else if (s.state === 'bad') { kind = 'bad'; why = reasonPhrase(s); }
   else if (s.state === 'waiting') {
@@ -128,7 +142,7 @@ function openMenu(e: MouseEvent): void {
 <template>
   <tr class="svc-row" :class="r.cls" :data-svc="r.name" @click="onRow">
     <td class="col-svc"><div class="svc-name"><span class="svc-ico"><SvcIcon :name="r.name" /></span><span class="svc-text"><button type="button" class="svc-ttl" :data-open-svc="r.name === 'rs_server' ? r.name : undefined" :data-log="r.name === 'rs_server' ? undefined : r.name" :data-tip="r.ttlTip" @click="onTitle">{{ r.title }}<AppIcon v-if="r.rsOpenUrl" name="ext" cls="sm" /></button><span class="svc-sub" :data-tip="r.subTip || undefined"><template v-if="r.subDash">—</template><template v-else>{{ r.port }}<span v-if="r.pid" class="svc-pid">{{ r.pidSep }}{{ r.pid }}</span></template></span></span></div></td>
-    <td class="col-state"><span class="st" :tabindex="r.tip ? '0' : undefined" :data-tip="r.tip || undefined"><span v-if="r.kind === 'queued'" class="st-why">排队</span><template v-else-if="r.kind === 'busy'"><span class="spin"></span>{{ r.busyWord }}</template><span v-else-if="r.kind === 'disabled'" class="st-pill dis">未启用</span><template v-else-if="r.kind === 'degraded'"><span class="st-pill warn"><AppIcon name="alert" />降级</span><span class="st-why">{{ r.why }}</span></template><template v-else-if="r.kind === 'ok'"><span class="dot ok"></span>正常</template><template v-else-if="r.kind === 'bad'"><span class="st-pill bad"><AppIcon name="x" />异常</span><span class="st-why">{{ r.why }}</span></template><template v-else-if="r.kind === 'waitlong'"><span class="st-pill warn"><AppIcon name="alert" />等待</span><span class="st-why">{{ r.why }}</span></template><template v-else-if="r.kind === 'waiting'"><AppIcon name="clock" />等待<span class="st-dur">{{ r.dur }}</span></template><span v-else-if="r.kind === 'stopped'" class="st-pill off"><AppIcon name="square" />已停止</span><template v-else><span class="st-pill off">{{ r.stateWord }}</span><span class="st-why">{{ r.why }}</span></template></span><span v-if="r.wdLine" class="wd-line" :class="r.wdLine.tone" :data-tip="r.wdLine.tip || undefined">{{ r.wdLine.text }}</span></td>
+    <td class="col-state"><span class="st" :tabindex="r.tip ? '0' : undefined" :data-tip="r.tip || undefined"><span v-if="r.kind === 'queued'" class="st-why">排队</span><template v-else-if="r.kind === 'busy'"><span class="spin"></span>{{ r.busyWord }}</template><span v-else-if="r.kind === 'disabled'" class="st-pill dis">未启用</span><template v-else-if="r.kind === 'essbad'"><span class="st-pill bad"><AppIcon name="x" />必备数据没入库</span><span class="st-why">{{ r.why }}</span></template><template v-else-if="r.kind === 'degraded'"><span class="st-pill warn"><AppIcon name="alert" />降级</span><span class="st-why">{{ r.why }}</span></template><template v-else-if="r.kind === 'essbusy'"><span class="spin"></span>{{ r.why }}</template><template v-else-if="r.kind === 'ok'"><span class="dot ok"></span>正常<span v-if="r.why" class="st-why">{{ r.why }}</span></template><template v-else-if="r.kind === 'bad'"><span class="st-pill bad"><AppIcon name="x" />异常</span><span class="st-why">{{ r.why }}</span></template><template v-else-if="r.kind === 'waitlong'"><span class="st-pill warn"><AppIcon name="alert" />等待</span><span class="st-why">{{ r.why }}</span></template><template v-else-if="r.kind === 'waiting'"><AppIcon name="clock" />等待<span class="st-dur">{{ r.dur }}</span></template><span v-else-if="r.kind === 'stopped'" class="st-pill off"><AppIcon name="square" />已停止</span><template v-else><span class="st-pill off">{{ r.stateWord }}</span><span class="st-why">{{ r.why }}</span></template></span><span v-if="r.wdLine" class="wd-line" :class="r.wdLine.tone" :data-tip="r.wdLine.tip || undefined">{{ r.wdLine.text }}</span></td>
     <td class="col-hist"><div v-if="r.enabled" class="ticks mini" :data-tip="TICK_TIP"><TickCells :pick="pickState" /></div><span v-else class="dash">—</span></td>
     <td class="col-cpu num"><span v-if="r.cpu" class="metric"><SparkLine :points="cpuPoints" :floor="10" /><span class="metric-val">{{ r.cpu }}</span></span><span v-else class="dash">—</span></td>
     <td class="col-mem num"><span v-if="r.mem" class="metric" :data-tip="r.overTip || undefined"><SparkLine :points="memPoints" :floor="0.1" /><span class="metric-val" :class="{ bad: r.over }">{{ r.mem }}</span></span><span v-else class="dash">—</span></td>

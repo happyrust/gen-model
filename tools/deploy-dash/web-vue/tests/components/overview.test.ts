@@ -833,4 +833,54 @@ describe('结论栏', () => {
       queued.find('#job-title').text(), queued.find('#job-detail').text(), hidden(queued, '#job-bar'), queued.find('#job-elapsed').text(), queued.find('#job-banner').attributes('data-tip')].join(' | '))
       .toBe('true | false | 一键启动 | 1/4 · 后端 | false | 25% | 用时 1 分 5 秒 | 发起：web-dashboard | 重启 rs-server | 排队中 | true |  | ');
   });
+
+  it('必备数据（ADR-110）：服务表后端行在已入库、入库中、没入库、缺省时的显示与悬停提示，以及问题条跳转「项目管理」', async () => {
+    const svcs = () => four(['ok', 'ok', 'ok', 'ok']);
+    const stateOf = (bh: Data) => {
+      const w = show(ServicesCard, (s) => seed(s.status, { services: svcs(), backend: bh })).w;
+      const cell = w.find('tr[data-svc="backend"] td.col-state .st');
+      return {
+        html: cell.html(),
+        text: cell.text(),
+        tip: cell.attributes('data-tip') || '',
+        dbText: w.find('tr[data-svc="database"] td.col-state .st').text()
+      };
+    };
+
+    const ready = stateOf({ status: 'ok', essential_verdict: 'ready', essential_counts: { total: 17, reached: 17 } });
+    expect([ready.html.includes('dot ok'), ready.text, ready.dbText].join(' | ')).toBe('true | 正常必备数据已入库（17 个库） | 正常');
+
+    const loading = stateOf({ status: 'ok', essential_verdict: 'loading', essential_counts: { total: 17, reached: 3 } });
+    expect([loading.html.includes('class="spin"'), loading.text, loading.text.includes('正常')].join(' | ')).toBe('true | 必备数据入库中 3/17 | false');
+
+    const longWhy = 'DICT 5100：连着 3 次读不出：文件头读不出（文件被占用、截断或损坏）；另有 16 个库排着入不了库';
+    const failed = stateOf({ status: 'degraded', essential_verdict: 'failed', essential_reason: longWhy, essential_counts: { total: 17, reached: 0, failed: 1, behind: 0 } });
+    expect([
+      failed.html.includes('st-pill bad'),
+      failed.text.includes('必备数据没入库'),
+      failed.text.includes(longWhy.slice(0, 36) + '…'),
+      failed.tip.includes(longWhy) && failed.tip.includes('重新初始化'),
+      failed.text.includes('正常'),
+      failed.dbText
+    ].join(' | ')).toBe('true | true | true | true | false | 正常');
+
+    const legacy = stateOf({ status: 'ok' });
+    const offMode = stateOf({ status: 'ok', essential_verdict: 'off' });
+    expect([legacy.text, offMode.text].join(' | ')).toBe('正常 | 正常');
+
+    const { w, ui } = hero({
+      services: svcs(),
+      backend: {
+        status: 'degraded',
+        degraded_sections: [],
+        mdb_closure_status: 'ok',
+        essential_verdict: 'failed',
+        essential_reason: 'DICT 5100：文件被占用',
+        essential_counts: { total: 17, reached: 16, failed: 1, behind: 0 }
+      }
+    });
+    const banner = [w.find('#hero-title').text(), cls(w, '#hero-problem'), w.find('#hero-problem').text(), w.find('#hero-fix-btn').text(), hidden(w, '#hero-more')].join(' | ');
+    await w.find('#hero-fix-btn').trigger('click');
+    expect(banner + ' # ' + ui.curView).toBe('部分异常 | hero-problem bad | 必备数据没有全部入库 · DICT 5100：文件被占用 | 去项目管理 | true # project');
+  });
 });
