@@ -747,6 +747,7 @@ async fn serve_with_ready(
         .route("/api/v1/pbs/roots", get(pbs::pbs_roots))
         .route("/api/v1/pbs/children", get(pbs::pbs_children))
         .route("/api/v1/pbs/ancestors", get(pbs::pbs_ancestors))
+        .route("/api/v1/pbs/refnos", get(pbs::pbs_refnos))
         // 运行期读取 / 热更新房间认定规则（不重启进程；改完后点「重新初始化房间模型」生效）。
         .route(
             "/api/v1/rooms/rule",
