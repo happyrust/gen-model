@@ -15,6 +15,7 @@ pub use serde_json;
 
 mod collab;
 mod common;
+mod db;
 mod jobs;
 mod level;
 mod logs;
@@ -27,6 +28,7 @@ mod watchdog;
 
 pub use collab::*;
 pub use common::*;
+pub use db::*;
 pub use jobs::*;
 pub use logs::*;
 pub use misc::*;
@@ -130,6 +132,21 @@ pub mod paths {
     pub const BROKER_START: &str = "/v1/broker/start";
     pub const BROKER_STOP: &str = "/v1/broker/stop";
     pub const BROKER_ACCOUNTS: &str = "/v1/broker/accounts";
+    /// 数据管理（ADR-109）。带站点的写法 `/v1/sites/<名字>/db/…`；免令牌模式下也要令牌。
+    pub const DB_INFO: &str = "/v1/db/info";
+    pub const DB_TABLES: &str = "/v1/db/tables";
+    /// `?name=<表>`
+    pub const DB_TABLE: &str = "/v1/db/table";
+    /// `?table=<表>&start=<n>&limit=<n>&order=<列>&dir=asc|desc&filter=<WHERE 子句>`
+    pub const DB_RECORDS: &str = "/v1/db/records";
+    /// `?table=<表>&filter=<WHERE 子句>`
+    pub const DB_COUNT: &str = "/v1/db/count";
+    /// `?id=<记录 ID 的 SurrealQL 写法>`
+    pub const DB_RECORD: &str = "/v1/db/record";
+    /// `POST`：只读账号执行。
+    pub const DB_QUERY: &str = "/v1/db/query";
+    /// `POST`：root 执行，要 `confirm: true`。
+    pub const DB_WRITE: &str = "/v1/db/write";
 }
 
 /// 每个端点的样例 JSON（`tests\fixtures\*.json` 的原文）。两端的单测引用这些常量，不写相对路径。
@@ -211,6 +228,21 @@ pub mod fixtures {
     pub const BROKER_ACCOUNT_PUT: &str = include_str!("../tests/fixtures/broker-account-put.json");
     /// `DELETE /v1/broker/accounts` 的请求体。
     pub const BROKER_ACCOUNT_DELETE: &str = include_str!("../tests/fixtures/broker-account-delete.json");
+    // 数据管理（ADR-109）
+    pub const DB_INFO: &str = include_str!("../tests/fixtures/db-info.json");
+    /// 普通表、关系表、视图各一张。
+    pub const DB_TABLES: &str = include_str!("../tests/fixtures/db-tables.json");
+    pub const DB_TABLE: &str = include_str!("../tests/fixtures/db-table.json");
+    /// 一页记录，带各种类型标记的值。
+    pub const DB_RECORDS: &str = include_str!("../tests/fixtures/db-records.json");
+    pub const DB_COUNT: &str = include_str!("../tests/fixtures/db-count.json");
+    pub const DB_RECORD: &str = include_str!("../tests/fixtures/db-record.json");
+    pub const DB_QUERY_REQUEST: &str = include_str!("../tests/fixtures/db-query-request.json");
+    /// 三条语句：一条被截断的结果、一条报错、一条只读下没生效的 `DELETE`。
+    pub const DB_QUERY: &str = include_str!("../tests/fixtures/db-query.json");
+    /// 语法错误：一条都没执行，带出错位置。
+    pub const DB_QUERY_PARSE_ERROR: &str = include_str!("../tests/fixtures/db-query-parse-error.json");
+    pub const DB_WRITE_REQUEST: &str = include_str!("../tests/fixtures/db-write-request.json");
 }
 
 /// 把应答体解析成某个类型（客户端用；失败时的文字可以直接显示）。

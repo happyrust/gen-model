@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "agent_version": "0.1.0",
+  "state": "parse_error",
+  "reason": "There was a problem with the database: Parse error: Unexpected token `an identifier`, expected Eof\n --> [1:7]\n  |\n1 | SELEC nope;\n  |       ^^^^ \n",
+  "mode": "read",
+  "statements": [],
+  "truncated": false,
+  "error_line": 1,
+  "error_column": 7,
+  "elapsed_ms": 3
+}

@@ -21,7 +21,7 @@ fn round_trip<T: DeserializeOwned + Serialize>(name: &str) -> T {
 }
 
 /// 端点 → 夹具。新增端点时在这里加一行，`every_fixture_is_covered` 会盯着。
-const COVERED: [&str; 51] = [
+const COVERED: [&str; 61] = [
     "ping.json",
     "info.json",
     "status.json",
@@ -77,6 +77,17 @@ const COVERED: [&str; 51] = [
     "broker-start.json",
     "broker-account-put.json",
     "broker-account-delete.json",
+    // 数据管理（ADR-109）
+    "db-info.json",
+    "db-tables.json",
+    "db-table.json",
+    "db-records.json",
+    "db-count.json",
+    "db-record.json",
+    "db-query-request.json",
+    "db-query.json",
+    "db-query-parse-error.json",
+    "db-write-request.json",
 ];
 
 #[test]
@@ -134,6 +145,16 @@ fn fixture_constants_match_the_files() {
         ("broker-start.json", f::BROKER_START),
         ("broker-account-put.json", f::BROKER_ACCOUNT_PUT),
         ("broker-account-delete.json", f::BROKER_ACCOUNT_DELETE),
+        ("db-info.json", f::DB_INFO),
+        ("db-tables.json", f::DB_TABLES),
+        ("db-table.json", f::DB_TABLE),
+        ("db-records.json", f::DB_RECORDS),
+        ("db-count.json", f::DB_COUNT),
+        ("db-record.json", f::DB_RECORD),
+        ("db-query-request.json", f::DB_QUERY_REQUEST),
+        ("db-query.json", f::DB_QUERY),
+        ("db-query-parse-error.json", f::DB_QUERY_PARSE_ERROR),
+        ("db-write-request.json", f::DB_WRITE_REQUEST),
     ];
     assert_eq!(pairs.len(), COVERED.len());
     for (name, text) in pairs {
@@ -150,6 +171,47 @@ fn every_fixture_is_covered() {
     let mut covered: Vec<String> = COVERED.iter().map(|s| s.to_string()).collect();
     covered.sort();
     assert_eq!(on_disk, covered);
+}
+
+#[test]
+fn db_management() {
+    let info: DbInfo = round_trip("db-info.json");
+    assert_eq!((info.state.as_str(), info.ns.as_str(), info.db.as_str(), info.viewer_ready, info.write_allowed), (db_state::OK, "1516", "AvevaMarineSample", true, true));
+
+    let tables: DbTables = round_trip("db-tables.json");
+    let kinds: Vec<&str> = tables.tables.iter().map(|t| t.kind.as_str()).collect();
+    assert_eq!(kinds, [db_table_kind::NORMAL, db_table_kind::NORMAL, db_table_kind::RELATION, db_table_kind::VIEW]);
+    let table: DbTableInfo = round_trip("db-table.json");
+    assert_eq!((table.fields.len(), table.indexes.len()), (2, 1));
+
+    let page: DbRecordsPage = round_trip("db-records.json");
+    assert!(page.has_more && page.sorted);
+    let id = &page.rows[0]["id"];
+    assert_eq!((id[DB_TYPED_MARK].as_str(), id["q"].as_str()), (Some(db_value_kind::RECORD), Some("pe:13292_0")));
+    assert_eq!(page.rows[0]["scale"]["q"], "1f", "值是整数的浮点带着写法，到了网页也分得清");
+    assert!(page.rows[1]["odd"].get("q").is_none(), "认不得的值没有写法");
+    assert_eq!(page.rows[1]["meta"][DB_TYPED_MARK], db_value_kind::OBJECT);
+
+    let count: DbCount = round_trip("db-count.json");
+    assert_eq!(count.count, Some(23780));
+    let record: DbRecord = round_trip("db-record.json");
+    assert!(record.record.as_ref().is_some_and(|r| r.get("PASS").is_some()), "数据管理页不隐去口令类属性");
+
+    let q: DbQueryRequest = round_trip("db-query-request.json");
+    assert_eq!(q.sql.lines().count(), 3);
+    let r: DbQueryResult = round_trip("db-query.json");
+    assert_eq!((r.mode.as_str(), r.statements.len(), r.truncated), (db_mode::READ, 3, true));
+    assert_eq!((r.statements[0].rows, r.statements[0].truncated), (Some(23780), true));
+    assert_eq!((r.statements[1].status.as_str(), r.statements[1].rows), ("ERR", None));
+    let bad: DbQueryResult = round_trip("db-query-parse-error.json");
+    assert_eq!((bad.state.as_str(), bad.error_line, bad.error_column, bad.statements.len()), (db_state::PARSE_ERROR, Some(1), Some(7), 0));
+
+    let w: DbWriteRequest = round_trip("db-write-request.json");
+    assert!(w.confirm);
+    let no_confirm: DbWriteRequest = decode(r#"{"sql":"DELETE pe:1;"}"#).unwrap();
+    assert!(!no_confirm.confirm, "没写 confirm 就是没确认");
+    let old: DbInfo = decode(r#"{"schema":1,"agent_version":"0.1.0","state":"ok","something_new":1}"#).unwrap();
+    assert_eq!((old.tables, old.write_allowed), (0, false), "少写的字段取缺省值，多出来的忽略");
 }
 
 #[test]

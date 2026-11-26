@@ -478,4 +478,6 @@ pub mod error_code {
     pub const BROKER_NOT_INSTALLED: &str = "broker_not_installed";
     /// 409：broker 要听的端口被别的进程占着。
     pub const BROKER_PORT_TAKEN: &str = "broker_port_taken";
+    /// 403：这台代理关掉了数据管理的写模式（`agent.toml` 的 `db_write = false`）。
+    pub const DB_WRITE_DISABLED: &str = "db_write_disabled";
 }
