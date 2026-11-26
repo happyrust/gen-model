@@ -50,6 +50,15 @@ describe('下任务收到 401：带了令牌是令牌不对，没带是没填令
   });
 });
 
+describe('任务名（domain/status.js 的 JOB_NAME）', () => {
+  it('重新初始化必备数据（reinit_meta，ADR-108）：没做成的消息条写任务名，不写代号', async () => {
+    answer = () => json({ error: 'busy', message: '另一个任务正在跑' }, 409);
+    const { jobs, last } = open();
+    await jobs.runJob('reinit_meta', { dbnums: [8191] }, true);
+    expect(last()).toBe('bad|重新初始化必备数据没做成：另一个任务正在跑');
+  });
+});
+
 describe('下任务', () => {
   it('成功：发 POST /v1/jobs，带任务种类、参数、是否已确认；记下这是自己下的任务', async () => {
     const { jobs, ui } = open();

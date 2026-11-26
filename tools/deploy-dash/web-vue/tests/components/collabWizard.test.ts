@@ -118,11 +118,13 @@ async function check(w: VueWrapper, sel: string, on = true) {
 // =====================================================================================================================
 describe('旧单测分段 22、24 里的页签和向导', () => {
   it('异地协同 页签排在「房间」后面', () => {
+    // 「房间」和它之间是「项目管理」（ADR-108：项目管理紧跟房间）
     const { w } = show(TopHeader);
     const tabs = w.findAll('#view-tabs .seg-btn');
     const at = tabs.findIndex((t) => t.attributes('data-view') === 'rooms');
-    const tab = tabs[at + 1];
-    expect([tab.attributes('id'), tab.attributes('data-view'), tab.element.firstChild!.textContent, tab.classes().includes('hidden')].join()).toBe('tab-collab,collab,异地协同,true');
+    const tab = tabs[at + 2];
+    expect([tabs[at + 1].attributes('data-view'), tab.attributes('id'), tab.attributes('data-view'), tab.element.firstChild!.textContent, tab.classes().includes('hidden')].join())
+      .toBe('project,tab-collab,collab,异地协同,true');
   });
   it('异地协同 切页认得这一页', async () => {
     const { w, ui } = show(TopHeader);

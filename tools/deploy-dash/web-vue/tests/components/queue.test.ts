@@ -130,6 +130,21 @@ describe('增量任务页', () => {
   it('增量任务 放行的行高亮、挂起的行标黄', () => {
     expect(page(withNode).w.findAll('#q-body tr').map((r) => r.classes().join(' ')).join(',')).toBe('release,,,held');
   });
+  // 暂停中照样出队的另外两种：Meta 库从没入过库的首载（ADR-107）、「项目管理」里人工点的重新初始化（ADR-108）
+  const released = (extra: Data) => {
+    const r = Object.assign({ state: 'queued', since: '2026-11-19T15:49:18+08:00', start_sesno: 1 }, extra);
+    const row = page(Object.assign({}, fx, { rows: [run, fx.rows[1], r] })).w.findAll('#q-body tr')[0];
+    const cells = row.findAll('td');
+    return [cells[0].text(), cells[1].text(), cells[6].find('.chip').text(), row.classes().join(' '), cells[6].find('.chip').attributes('data-tip')].join(' | ');
+  };
+  it('增量任务 暂停时系统库首载也放行，提示说的是系统库', () => {
+    expect(released({ dbnum: 8191, intent: '初始化', db_type: 'SYST', end_sesno: 1512, source: 'rescan', pause_release: 'essential' }))
+      .toBe('1 | 8191 | 放行 | release | 系统库、字典库还没入过库：增量同步暂停时也先把它们放进库里');
+  });
+  it('项目管理 队列页认得人工重新初始化的放行', () => {
+    expect(released({ dbnum: 8190, intent: '重新初始化', db_type: 'COMM', end_sesno: 31, source: 'manual', pause_release: 'manual_reinit' }))
+      .toBe('1 | 8190 | 放行 | release | 在「项目管理」里点的重新初始化必备数据：增量同步暂停时照样执行');
+  });
   it('增量任务 节点带出的行写系统库走到哪', () => {
     const cells = page(withNode).w.findAll('#q-body tr')[0].findAll('td');
     expect([cells[5].element.firstChild!.textContent, cells[5].find('.q-sub-text').text(), cells[0].text(), cells[1].find('b').text(), cells[6].find('.chip').text()].join(' | ')).toBe('节点带出 | 系统库 1 / 3 | 1 | 8001 | 放行');

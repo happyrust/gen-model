@@ -28,6 +28,7 @@ import DataView from './views/data/DataView.vue';
 import DbnumsView from './views/dbnums/DbnumsView.vue';
 import JobsView from './views/jobs/JobsView.vue';
 import OverviewView from './views/overview/OverviewView.vue';
+import ProjectView from './views/project/ProjectView.vue';
 import QueueView from './views/queue/QueueView.vue';
 import RoomsView from './views/rooms/RoomsView.vue';
 
@@ -48,6 +49,7 @@ onMounted(bootApp);
         <QueueView />
         <DbnumsView />
         <RoomsView />
+        <ProjectView />
         <CollabView />
         <DataView />
         <ConfigView />
