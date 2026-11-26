@@ -1,6 +1,6 @@
 # AIOS 部署面板（deploy-dash）网页面板 Vue 3 移植方案（Spec 048）
 
-- **版本**：v2.9，2026-11-26。v2 已经批准（plannotator，无批注）；v2.1 到 v2.8 是 M0 到 M6 实施中按实测结果和你后来的决定做的更新；v2.9 是切换以后为「数据管理」页（ADR-109）放开的依赖规矩和体积预算。v1 原稿存在 `drafts/plan-v1.md`，改动见文末「修订记录」。
+- **版本**：v2.10，2026-11-26。v2 已经批准（plannotator，无批注）；v2.1 到 v2.8 是 M0 到 M6 实施中按实测结果和你后来的决定做的更新；v2.9 是切换以后为「数据管理」页（ADR-109）放开的依赖规矩和体积预算；v2.10 是加「项目管理」页（ADR-108）带来的页签、样式和走查出口。v1 原稿存在 `drafts/plan-v1.md`，改动见文末「修订记录」。
 - **工作树**：`D:\work\plant-code\old\wt92-dash-vue\gen-model`
 - **分支**：`feat/048-deploy-dash-vue`，基于 `origin/refactor @ dc288f4b9`（2026-11-24 已从 `1970f4906` 变基，T001）。
 - **最终产物**：`tools/deploy-dash/deploy-agent/src/dashboard.html`。单文件，`server.rs` 用 `include_str!` 内嵌，Rust 端不改。
@@ -362,7 +362,7 @@ v2.9 起另有一条：`@codemirror/*`、`@lezer/*`、`@surrealdb/*` 只许 `vie
 - `vite.config.ts` 要点：`outDir` 是 `web-vue/dist`；`minify: false`、`cssMinify: false`；不拆分代码块，不生成 sourcemap；`target` 取 `es2022`。
 - 不把 `outDir` 指到 `deploy-agent/src`。那是 Rust 源码目录，一旦带上 `emptyOutDir` 会被清空。
 - `gate.mjs` 负责产物这一层：`dist/` 里只有一个 HTML；没有外部的 `<script src>`、`<link href>`、`@import`、`url()`；只有 LF，没有 BOM；体积不超预算；连续构建两次逐字节相同。`--check` 比对 `dist/index.html` 和 `dashboard.html`；`--write` 把前者拷成后者。
-- 体积预算在 M0 量出空壳的底数后写进 `gate.mjs`，目标是不超过现在的 1.5 倍（约 1.3 MB）。v2.9 起放到 2.4 MB：「数据管理」页加了 CodeMirror（不压缩约 0.94 MB），仍不压缩，`dashboard.html` 照旧能看 diff、能自动合并（ADR-109，你 2026-11-26 选的）；加完是 2,254,742 字节。产物里的样式和源样式逐字比对那一项，源样式加上手写的 `styles/data.css`（第四份，旧页面没有它）。
+- 体积预算在 M0 量出空壳的底数后写进 `gate.mjs`，目标是不超过现在的 1.5 倍（约 1.3 MB）。v2.9 起放到 2.4 MB：「数据管理」页加了 CodeMirror（不压缩约 0.94 MB），仍不压缩，`dashboard.html` 照旧能看 diff、能自动合并（ADR-109，你 2026-11-26 选的）；加完是 2,254,742 字节。产物里的样式和源样式逐字比对那一项，源样式加上手写的 `styles/data.css`（第四份，旧页面没有它）和 `styles/project.css`（第五份，v2.10）；加完「项目管理」页是 2,290,688 字节。
 - M6 之前，`dashboard.html` 仍由旧 `build.js` 生成，Vue 产物只在 `web-vue/dist/`，不进库。`tools/deploy-dash/.gitignore` 加上 `web-vue/node_modules/` 和 `web-vue/dist/`。
 - 开发联调：`tests/mock-root.ps1` 准备模拟根目录，起模拟代理（走查脚本缺省连 18691 端口），`npm.cmd run dev` 把 `/v1` 代理过去。
 
@@ -660,6 +660,18 @@ up-site-note up-svc-tabs view-config view-jobs view-overview view-rooms wd-desc 
 ---
 
 ## 修订记录
+
+**v2.10（2026-11-26，切换以后）相对 v2.9 的改动**
+
+- 加「项目管理」页（ADR-108）。它不在 Spec 048 的移植范围里，有单独的计划（`docs/plans/2026-11-26-deploy-dash-vue-project-page-plan.md`）：
+  后端与代理是从项目管理那条线摘过来的提交，网页按本方案的分层用 Vue 重写，旧页面那一页的纯函数原样搬到
+  `stores/projectModel.ts`（同数据管理页放在 stores 下：`projectStore` 要用）。
+- 新页签排在「房间」后、「异地协同」前（顶栏九个页签），`tests/components/shell.test.ts` 的页签顺序跟着改；台账里移植过来的
+  「异地协同 页签排在「房间」后面」名字不变，断言改成房间、项目管理、异地协同依次排。新元素的 id 沿用旧页面那一页的
+  （`view-project`、`project-…`），不在附录 A 的名单里，名单不受影响。
+- §3.8：源样式多一份手写的 `styles/project.css`，`gate.mjs` 的样式比对改成五份；产物 2,290,688 字节，仍在 2.4 MB 预算内。
+- 走查多一个出口 `M6-project`（`walk-plan.json`），登记多一个页签带来的截图差异；`M6`、`M6-data` 的登记不动。
+- 这一页不往浏览器里存东西，附录 B 不变。
 
 **v2.9（2026-11-26，切换以后）相对 v2.8 的改动**
 

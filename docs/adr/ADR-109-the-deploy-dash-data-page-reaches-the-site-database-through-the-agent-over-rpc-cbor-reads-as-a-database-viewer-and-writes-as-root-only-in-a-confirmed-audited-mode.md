@@ -4,7 +4,8 @@
   产物全部不压缩、预算放到 2.4 MB）。实施中，见文末「实施记录」。
 - 日期：2026-11-26
 - 沿用：ADR-106（网页面板由 Vue 组件构建成单个内嵌 HTML、运行时依赖只有 `vue` 与 `pinia`、产物不压缩）。本篇在它的依赖边界上开一个口子
-  （决策 6）。项目管理页的 ADR-108（另一条线）在后端隐去 `USER` 的口令属性，本页不隐去（决策 5），两边各管各的。
+  （决策 6）。项目管理页的 ADR-108 在后端隐去 `USER` 的口令属性，本页不隐去（决策 5），两边各管各的（两页现在都在
+  `feat/048-deploy-dash-vue` 上，见 ADR-108 文末「Vue 版落地」）。
 - 计划：`docs/plans/2026-11-26-deploy-dash-data-management-plan.md`。协议：`tools/deploy-dash/deploy-dash-proto/PROTOCOL.md` 6.15。
 
 ## 背景

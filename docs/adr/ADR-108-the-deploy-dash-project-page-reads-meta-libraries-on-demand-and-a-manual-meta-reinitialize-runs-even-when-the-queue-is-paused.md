@@ -50,7 +50,8 @@
 
 - 设计库的重新初始化入口、CATA 的查看与整库入库、编辑 SYST 数据。
 - 「和文件对一遍」（按 noun 比文件里与库里的元素数）：水位等于文件最新会话已经说明库里是文件最新一版。用户 2026-11-26 选定这次不加。
-- 桌面版界面（deploy-dash 原生 UI）与 Vue 版面板（Spec 048）：Vue 版落地时照 ADR-106 把 `d3-project.js` 的纯函数原样搬。
+- 桌面版界面（deploy-dash 原生 UI）。Vue 版面板（Spec 048）当时没做，后来在 `feat/048-deploy-dash-vue` 落地，照 ADR-106 把
+  `d3-project.js` 的纯函数原样搬（见文末「Vue 版落地」）。
 - 读透形态（`store_mode = mem`）：不摄入数据，状态接口回 `data_face = read-through` 与空表，元素与重新初始化回 409。
 
 ## 后果
@@ -58,7 +59,8 @@
 - 重新初始化一个 Meta 库期间（清库到重载完）库里没有它的行；数据批次一律独占，期间没有别的数据批次并发，设计库任务排在
   它前后。SYST 在样例工程上不到 1 秒；DICT 视大小。
 - 关着增量同步也会写库（人工点名的那几个库）；确认框与队列表的提示都写明。
-- 面板读 SYST 元素会看到 USER 一类账户名与描述；口令类属性不出服务器，元素明细要登录。
+- 面板读 SYST 元素会看到 USER 一类账户名与描述；口令类属性不出服务器，元素明细要登录。同一张表在「数据管理」页
+  （ADR-109）里口令一类属性原样显示——那是要令牌的管理员工具，看库里的原样；两页各按自己的 ADR，这一页的说明条照旧写「已隐去 …」。
 
 ## 实施记录（2026-11-26）
 
@@ -75,3 +77,15 @@
 - 暂停中重新初始化 SYST 约 1.3 秒（水位 1512 → 0 → 1512，行数不变），全部 17 个库约 29 秒，队列行注记 `manual_reinit`；
   监听名单只含 7997 时 SYST 的重新解析 202、名单外的设计库 400。
 - 验证见 `docs/evidence/2026-11-26-project-management-page.md`（本地）与计划 §7。
+
+### Vue 版落地（feat/048，2026-11-26）
+
+- 计划 `docs/plans/2026-11-26-deploy-dash-vue-project-page-plan.md`。上面这些提交（ADR-107 四个、本篇的计划与六个，取 refactor 线那一份）
+  按原顺序 `cherry-pick -x` 到 `feat/048-deploy-dash-vue`，没合并 refactor、不带 PBS；解过冲突的提交说明末尾写了怎么解的：
+  `dashboard.html` 取 Vue 产物；旧网页只留 `qStatus` 与 `JOB_NAME` 两处纯逻辑（`d3-project.js` 等不带，feat/048 上旧网页已退场）；
+  代理的「免令牌模式也要令牌」并进 `token_even_when_open`（和 `/v1/fs`、`/v1/e3d`、`/v1/db` 一组）；PROTOCOL 里这一节改叫 6.16，
+  DASHBOARD-DESIGN 里放第 23 节。
+- 网页：`web-vue/src/stores/projectModel.ts`（8 个纯函数原样搬，只加类型标注）、`stores/projectStore.ts`、`views/project/`、
+  `styles/project.css`；页签排在「房间」后。和旧网页不同的两处：切换服务器以后正看着这一页就重读；能力表里没有 `project`
+  时也作废在飞的读取。队列页的「放行」提示与任务名经 `domain/` 同步。
+- 验证见 Vue 版计划 §7。
