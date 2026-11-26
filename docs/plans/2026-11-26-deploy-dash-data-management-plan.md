@@ -1,6 +1,6 @@
 # 实施计划：部署面板「数据管理」页——照 Surrealist 浏览、查询、修改站点数据库（Vue 版）
 
-- 状态：已批准（2026-11-26，第二稿）。第一轮四问你选了加写模式、用 CodeMirror、口令原样显示、直接提交到
+- 状态：已批准（2026-11-26，第二稿），已实施（§7）。第一轮四问你选了加写模式、用 CodeMirror、口令原样显示、直接提交到
   `feat/048-deploy-dash-vue`，为此补测了 §1.2 末尾几条；第二轮体积预算选了「全部不压缩，预算放到 2.4 MB」。
 - 日期：2026-11-26
 - 来由：用户 2026-11-26「参考 `D:\work\plant-code\surrealist` 的数据库查看表和查询功能的实现，在部署监控面板里加上数据管理功能，
@@ -322,4 +322,33 @@ Spec 048 `plan.md` 改依赖规矩；`gate.mjs` 改体积预算、样式比对�
 
 ## 7. 实施记录
 
-（实施时填写。）
+证据的细节在 `docs/evidence/2026-11-26-deploy-dash-data-page.md`（仓库忽略）。
+
+- **阶段 1（T1–T3，`4615a2300`）**：`surreal_cbor.rs`、`db_access.rs`、`db_admin.rs`、`db_mock.rs`，协议类型与 10 份夹具。
+  检查点 1：`tools/deploy-dash` 整个 workspace 的 `cargo test` 全过（代理库 348 条另 1 条忽略、`http_api` 40 条，协议 18 + 28 条，
+  桌面面板 208 + 185 条，其余各组全过）。
+- **阶段 2（T4–T8，`ce1392361`）**：`npm run check` 全过（Vitest 34 个文件 1198 条），产物 2,254,742 字节。
+- **检查点 2**：模拟代理上 ego lite 走查五轮通过。Spec 048 的 9 份场景全跑（`walk-all.ps1`）286/287，和基线一样只差 L1；
+  `walk-verdict.js --milestone M6` 断言、请求、页面结构、SC-1、SC-8 都过，只有 21 张截图超差。逐张定位：顶栏多了一个页签、时刻和用时、
+  手机宽度重排。登记成 `walk-plan.json` 的新出口 `M6-data`（M6 的登记不动），判定通过。`walk-verdict.js` 的存储检查认
+  `storage.localPrefixes`，附录 B 多的 `aios_dash_data:` 前缀照抄进去。
+- **T9**：ADR-109；`PROTOCOL.md` 6.15（另改了开头的修改记录和第 1、1.1、1.2、2、3.2、6.10、7、9 节）；Spec 048 `plan.md` v2.9；
+  `DASHBOARD-DESIGN.md` 第 22 节；`changelog.md`。
+- **T10（真机）**：本分支的 release 代理换到 AMS 测试站点（原程序备份在 `_scratch\data-page\backup\`）。接口、只读浏览与查询、
+  写模式（只在 `dash_write_check` 上：新建 → 只读 DELETE 不生效 → 抽屉里改 → 删除 → 删表）全部通过；root 用 `type::is::*` 复查类型都在；
+  审计里每次查询和写都有；结束时表数、`USER`、`pe` 的条数和开始前一样。库里留下库级只读用户 `deploy_dash_viewer`。
+  计划里待实测的三样也在真库上试过：`ORDER BY ⟨a-b⟩` 成立；`LIMIT $lim START $start` 作变量翻页对；
+  `SELECT * FROM ONLY <record> $id` 取不存在的记录回空、夹带语句只得到「不能转成记录」。
+- **和计划的出入**：
+  - 纯函数在 `stores/dataModel.ts`，不是 `views/data/model.ts`：ESLint 分层不许 stores 引 views，而 store 要用它们。
+  - 写确认框是 `modals/DbWriteModal.vue`（和别的弹窗放在一起），不是 `views/data/DbWriteConfirm.vue`。
+  - root 账号只取后端 `DbOption.toml`（D1 写的是先看 `stack.toml` 的 `[database] user / password`）：`stack.ps1` 起库、探库都只用
+    DbOption 的账号，照它取才是同一个库。
+  - 列名用 SurrealDB 自己的 `⟨…⟩` 转义（D4 写的是反引号），和带类型标记的 `q` 一致。
+  - 代理关掉写模式时「写模式」按钮置灰、说明原因（D3 写的是不显示）。
+  - 许可证清单 15 个包（多了 `@codemirror/language` 带进来的 `@codemirror/streamparser`，现在打包时被摇掉了，照样列上），
+    注释约 19 KB（D9 估 13 KB）。
+  - 提示文字里不说「生产库」，说「站点在用的库」：测试站点上也说得通。
+- **留下的**：
+  - 顶栏多一个页签以后，手机宽度的横向溢出（L1）从 400 变成 458；1440 宽时左边第一个站点标签出了省略号。L1 修不修仍由你定。
+  - 库级只读用户 `deploy_dash_viewer` 留在测试站点的库里。
