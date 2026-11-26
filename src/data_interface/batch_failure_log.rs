@@ -266,6 +266,20 @@ fn to_dead_letter_record(dead: &SideEffectDeadLetter<'_>, now: DateTime<Local>) 
     })
 }
 
+/// 这条失败记录的停跑上限：与 `batch_worker::note_batch_failure` 记账时用的是同一条规矩——数据批次失败按相取
+/// （`batch_worker::data_batch_park_after`），模型侧的两种原因是 1。`phase` 是记录里的那个词（`meta` / `catalogue` /
+/// `design`），`park_cause` 是 `ParkCause::as_str()` 的词或没有。
+fn park_after_of(phase: &str, park_cause: Option<&str>) -> u32 {
+    use crate::data_interface::batch_worker::{DATA_BATCH_PARK_AFTER, ParkCause, data_batch_park_after};
+    use crate::data_interface::initialization_phase::DataPhase;
+    let data_batch = park_cause.is_none_or(|cause| cause == ParkCause::DataBatch.as_str());
+    if data_batch && phase == DataPhase::Meta.as_str() {
+        data_batch_park_after(DataPhase::Meta)
+    } else {
+        DATA_BATCH_PARK_AFTER
+    }
+}
+
 /// 落一条失败记录，并在控制台指出它落在哪儿。
 ///
 /// 写失败只报警不上抛：这条记录是排查用的旁路，不能因为磁盘满就把批次终态
@@ -287,8 +301,9 @@ pub fn record(failure: &BatchFailure<'_>) {
 }
 
 fn to_record(failure: &BatchFailure<'_>, now: DateTime<Local>) -> Value {
-    // 数据批次不自动重试。翻文件的人要一眼看出「这一次已经停了」还是「没有连败账」。
-    let max_attempts = crate::data_interface::batch_worker::DATA_BATCH_PARK_AFTER;
+    // 翻文件的人要一眼看出「这一次已经停了」「还会自动重试几次」还是「没有连败账」。设计库的数据批次不自动重试
+    // （上限 1）；必备数据库（Meta 相）的数据批次上限 3（ADR-110）。模型侧停下来的两种原因记到这里时就是停。
+    let max_attempts = park_after_of(failure.phase, failure.park_cause);
     let parked = failure.streak.is_some_and(|streak| streak >= max_attempts);
     json!({
         "event": "batch_failure",
@@ -559,17 +574,38 @@ mod tests {
         assert_eq!(record["save_time"], "2026-08-25T04:08:03+00:00");
     }
 
-    /// 数据批次不自动重试：有连败次数就是已停；没有账（模型侧失败）才谈不上 park。
+    /// 设计库的数据批次不自动重试：有连败次数就是已停。必备数据库（Meta 相，ADR-110）前两次失败还会自动重试，
+    /// 记录里说得出还剩几次，第 3 次才是停。没有账（模型侧失败）谈不上 park。
     #[test]
     fn a_record_says_whether_the_engine_will_still_retry_on_its_own() {
         let cap = crate::data_interface::batch_worker::DATA_BATCH_PARK_AFTER;
 
-        let mut once = failure("t", 8191, "boom");
+        let mut once = failure("t", 7997, "boom");
+        once.db_type = "DESI";
+        once.phase = "design";
         once.streak = Some(cap);
         let record = to_record(&once, Local::now());
-        assert_eq!(record["parked"], true, "第一次失败就要自己说停了");
+        assert_eq!(record["parked"], true, "设计库第一次失败就要自己说停了");
         assert_eq!(record["max_attempts"], cap);
         assert_eq!(record["auto_retry_left"], 0);
+
+        // 必备数据库（样例是 SYST，phase = meta）：上限 3，前两次说还剩几次。
+        let mut meta = failure("t", 8191, "boom");
+        meta.streak = Some(1);
+        let record = to_record(&meta, Local::now());
+        assert_eq!(record["parked"], false, "第 1 次失败：还会自动重试");
+        assert_eq!(record["max_attempts"], 3);
+        assert_eq!(record["auto_retry_left"], 2);
+        meta.streak = Some(3);
+        let record = to_record(&meta, Local::now());
+        assert_eq!(record["parked"], true, "第 3 次失败：停");
+        assert_eq!(record["auto_retry_left"], 0);
+        // 模型侧停下来的原因不按相取上限：记到这里就是停。
+        meta.streak = Some(1);
+        meta.park_cause = Some(crate::data_interface::batch_worker::ParkCause::ModelOnly.as_str());
+        let record = to_record(&meta, Local::now());
+        assert_eq!(record["parked"], true);
+        assert_eq!(record["max_attempts"], cap);
 
         let mut model_side = failure("t", 8191, "boom");
         model_side.streak = None;

@@ -1114,6 +1114,18 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     crate::data_interface::dbnum_state::DbnumState::enable_watermark_mirror();
     let hydrated_states =
         crate::data_interface::dbnum_state::DbnumState::hydrate_watermark_mirror().await?;
+    // 上一次运行登记过的必备数据库告诉「必备数据」那本账（ADR-110）：重扫遇到连文件头都读不出的文件时按路径认它们——
+    // 读不出头就不知道库号和类型，不认的话这个库会被当成无关文件跳过，启动照样报必备数据已入库。
+    crate::data_interface::essential_data::seed_known(hydrated_states.iter().map(|state| {
+        (
+            state.file_path.clone(),
+            crate::data_interface::essential_data::KnownLibrary {
+                dbnum: state.dbnum,
+                db_type: state.db_type.clone(),
+                file: state.file_name.clone(),
+            },
+        )
+    }));
     startup_step_done(
         "watermark-mirror",
         stage,

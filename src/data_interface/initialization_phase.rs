@@ -768,6 +768,30 @@ impl InitializationCoordinator {
         adopted
     }
 
+    /// 一个库的行重新排上了（必备数据库失败之后的自动重试，ADR-110）：摘掉当前清单里**只挡它自己**的那些阻断——
+    /// 那是它上一次失败留下的，行既然又排上了就该让它出队；再失败会再挂一条。挡整相的阻断不动。返回摘掉几条；
+    /// 清单期（`epoch_id` 对不上）与 epoch 0 什么都不动。
+    ///
+    /// 整面重扫装新清单时阻断是整份替换的，用不着这个。它给「有行在跑、不换清单」那条并入路用：不摘的话重试的那一行
+    /// 并入活动清单以后被自己上一次失败的阻断挡着（[`Self::allows_dbnum`]），要等到下一次整份装清单（周期对账，最长 300 秒）
+    /// 才出得了队。调用方要先把这一行记进清单（[`Self::adopt_rows`]）再调：屏障由这一行自己接着撑，不会因为阻断摘了
+    /// 就让后面的相抢先。`failed` / `blocked` 计数是这份清单的流水，不回退。
+    pub fn lift_scoped_blockers(&self, epoch_id: u64, dbnum: u32) -> usize {
+        let mut state = self.state();
+        if epoch_id == 0 || epoch_id != state.epoch_id {
+            return 0;
+        }
+        let before = state.blockers.len();
+        state
+            .blockers
+            .retain(|blocker| !(blocker.dbnum_scoped && blocker.dbnum == Some(dbnum)));
+        let lifted = before - state.blockers.len();
+        if lifted > 0 {
+            Self::recompute_barrier(&mut state);
+        }
+        lifted
+    }
+
     pub fn data_ready(&self) -> bool {
         self.state().data_ready
     }
@@ -1500,6 +1524,63 @@ mod tests {
             "设计库的行照旧等触发"
         );
         assert!(!coordinator.rescan_requested(), "装完清单不再要重扫");
+    }
+
+    /// ADR-110：必备数据库失败之后自动重试，重试的那一行并入活动清单（有别的行在跑、不换清单）时，要摘掉它上一次
+    /// 失败留下的、只挡它自己的阻断，不然它被自己的旧阻断挡着出不了队。只摘这一个库的：别的库的、挡整相的都不动；
+    /// 屏障由并进来的那一行接着撑，后面的相不会抢先。
+    #[test]
+    fn a_retried_library_sheds_only_its_own_scoped_blockers() {
+        let coordinator = coordinator();
+        let epoch = coordinator.begin_discovery();
+        coordinator.install_manifest(
+            epoch,
+            [DataPhase::Meta, DataPhase::Meta, DataPhase::Design],
+            false,
+            [],
+        );
+        // 5100 失败了：只挡它自己；另一个库 6002 也失败了。
+        coordinator.mark_failed(epoch, PhaseBlocker::new(DataPhase::Meta, "文件被占用").scoped_to(5100));
+        coordinator.mark_failed(epoch, PhaseBlocker::new(DataPhase::Meta, "解析失败").scoped_to(6002));
+        coordinator.reconcile_pending(epoch, [(DataPhase::Design, false)]);
+        assert!(!coordinator.allows_dbnum(DataPhase::Meta, epoch, Some(5100)));
+        assert!(
+            !coordinator.allows_dbnum(DataPhase::Design, epoch, Some(8000)),
+            "Meta 还有库没入，设计库不放"
+        );
+
+        assert_eq!(coordinator.lift_scoped_blockers(0, 5100), 0, "epoch 0 不动");
+        assert_eq!(coordinator.lift_scoped_blockers(epoch + 1, 5100), 0, "对不上号不动");
+        assert!(!coordinator.allows_dbnum(DataPhase::Meta, epoch, Some(5100)));
+
+        // 重试的那一行先记进清单，再摘它的旧阻断。
+        assert_eq!(coordinator.adopt_rows(epoch, [(DataPhase::Meta, false)]), 1);
+        assert_eq!(coordinator.lift_scoped_blockers(epoch, 5100), 1);
+        assert!(
+            coordinator.allows_dbnum(DataPhase::Meta, epoch, Some(5100)),
+            "旧阻断摘了，重试的行出得了队"
+        );
+        assert!(
+            !coordinator.allows_dbnum(DataPhase::Meta, epoch, Some(6002)),
+            "别的库的阻断不动"
+        );
+        assert!(
+            !coordinator.allows_dbnum(DataPhase::Design, epoch, Some(8000)),
+            "屏障还在 Meta：设计库不会抢先"
+        );
+        assert_eq!(coordinator.lift_scoped_blockers(epoch, 5100), 0, "摘过了，再摘没有");
+
+        // 挡整相的阻断（扫描期认不准是谁的错）不归这里管，带着库号也不摘。
+        let whole = self::coordinator();
+        let epoch = whole.begin_discovery();
+        whole.install_manifest(
+            epoch,
+            [DataPhase::Meta],
+            false,
+            [PhaseBlocker::new(DataPhase::Meta, "同号多文件").with_dbnum(5100)],
+        );
+        assert_eq!(whole.lift_scoped_blockers(epoch, 5100), 0);
+        assert_eq!(whole.snapshot().status, "blocked");
     }
 
     /// 清单期（epoch 对不上）与 epoch 0 都不收：收进去的行会被下一次 `install_manifest`
