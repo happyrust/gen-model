@@ -15,6 +15,9 @@
 -- 所以排序分页先在子查询里过滤、外层排序截取：
 -- `SELECT … FROM (SELECT id, name FROM (SELECT id, name FROM pe WHERE …) ORDER BY name, id LIMIT n START s).id`；
 -- 排序列有并列（大量没有名字的元素）时带 id 作第二排序键，翻页才不重不漏。
+-- 其他表的索引（#400 内存库实测）：排序分页这个坑只在本复合索引上测到，rvm_check 各表、datacenter_delete 的
+-- 单字段索引上是对的；计数那个坑在单字段索引上一样有（datacenter_delete 按 `zone_refno IN […]` 再加 reason
+-- 计数，别的 reason 也数进来了），带索引字段又带别的条件就对子查询计数。
 DEFINE INDEX IF NOT EXISTS pe_dbnum_noun ON pe FIELDS dbnum, noun;
 
 REMOVE FUNCTION fn::ancestor;
