@@ -472,6 +472,59 @@ fn unknown_fields_and_values_are_tolerated() {
     assert_eq!(encode(&JobArgs { force: Some(true), ..Default::default() }), r#"{"force":true}"#, "没用到的参数不写");
 }
 
+/// 状态的 `backend` 后加的三格必备数据（ADR-110：结论、原因、计数）：老快照里没有，读成空的，往返之后也不多出来；
+/// 带了就原样往返，空的格子不写出；只带结论、计数少几格、多出不认识的格子都读得出来。「还在入库」「没入库」两个判据只认
+/// 后端报了的，老后端不报（空串）两样都不算。
+#[test]
+fn essential_data_fields_are_additive() {
+    // 老快照：读成缺省值，写回去不出现
+    let old: StatusSnapshot = decode(fixtures::STATUS).unwrap();
+    let b = old.backend.clone().unwrap();
+    assert_eq!((b.essential_verdict.as_str(), b.essential_reason.as_str(), b.essential_counts), ("", "", None));
+    assert!(!b.essential_loading() && !b.essential_failed(), "老后端不报这一格：两样都不算");
+    let again: serde_json::Value = serde_json::from_str(&encode(&old)).unwrap();
+    for key in ["essential_verdict", "essential_reason", "essential_counts"] {
+        assert!(again["backend"].get(key).is_none(), "老快照往返之后多出了 {key}");
+    }
+
+    // 新快照：没有全部入库
+    let mut s = old.clone();
+    let backend = s.backend.as_mut().unwrap();
+    backend.essential_verdict = "failed".into();
+    backend.essential_reason = "DICT 5100：入库失败 3 次，已停止自动重试：文件被占用".into();
+    backend.essential_counts = Some(EssentialCounts { total: 17, reached: 16, failed: 1, behind: 0 });
+    let text = encode(&s);
+    let back: StatusSnapshot = decode(&text).unwrap();
+    assert_eq!(back, s);
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json["backend"]["essential_verdict"], "failed");
+    assert_eq!(json["backend"]["essential_counts"], serde_json::json!({ "total": 17, "reached": 16, "failed": 1, "behind": 0 }));
+    let b = back.backend.as_ref().unwrap();
+    assert!(b.essential_failed() && !b.essential_loading());
+
+    // 全部入库：没有原因，那一格不写出
+    let backend = s.backend.as_mut().unwrap();
+    backend.essential_verdict = "ready".into();
+    backend.essential_reason = String::new();
+    backend.essential_counts = Some(EssentialCounts { total: 17, reached: 17, failed: 0, behind: 0 });
+    let json: serde_json::Value = serde_json::from_str(&encode(&s)).unwrap();
+    assert!(json["backend"].get("essential_reason").is_none(), "空的原因不该写出");
+    assert_eq!(json["backend"]["essential_verdict"], "ready");
+
+    // 只带了结论、计数少几格、多出不认识的格子：照样读得出来
+    let partial: BackendHealth = decode(
+        r#"{"status":"ok","degraded_sections":[],"mdb_closure_status":"ok","worker_alive":true,"worker_idle_secs":1,"requests_total":null,"queue_paused":false,"storage_caught_up":true,"essential_verdict":"loading","essential_counts":{"total":17,"reached":3,"later":9},"essential_later":true}"#,
+    )
+    .unwrap();
+    assert!(partial.essential_loading() && !partial.essential_failed());
+    assert_eq!(partial.essential_reason, "");
+    assert_eq!(partial.essential_counts, Some(EssentialCounts { total: 17, reached: 3, failed: 0, behind: 0 }));
+    // 读透形态（不入库）：结论是 off，没有计数，两个判据都不算
+    let off = BackendHealth { essential_verdict: "off".into(), ..Default::default() };
+    assert!(!off.essential_loading() && !off.essential_failed());
+    assert!(serde_json::from_str::<serde_json::Value>(&encode(&off)).unwrap().get("essential_counts").is_none());
+}
+
 /// 房间那一节后加的字段（阶段进度、认定的三个数、现行规则、重新初始化的回执）：老快照里没有，往返之后也不多出来；
 /// 新字段写出去再读回来一样、空的格子不写出；回执还没收尾时算在忙，生成模型要挡住。
 #[test]

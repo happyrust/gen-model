@@ -2163,6 +2163,8 @@ impl Poller {
                 ..Default::default()
             };
             room.apply(&mut health);
+            // 必备数据（SYST 等）启动入库的结论：老后端没有这一格，三样都是空的。
+            crate::json::EssentialSnap::from_health(j).apply(&mut health);
             health
         });
         self.backend_ok = backend_up;

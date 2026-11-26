@@ -284,14 +284,25 @@ function deriveProblems(st, trend, live) {
     out.push({ rank: 3, sev: 'bad', key: 'bemem', svc: 'backend', text: `后端占用 ${fmtMem(be.mem_gb)}`, sub: `超过上限 ${fmtGb(g.max_backend_gb)} GB` });
   }
   const bh = st.backend;
+  // 必备数据（SYST 等）启动入库的结论（ADR-110）：没全部入库，站点不算起好。老后端、老代理不报这一格（空串）：当不知道，不显示也不报红。
+  const essFailed = !!(be && be.state === 'ok' && bh && bh.essential_verdict === 'failed');
   if (be && be.state === 'ok' && bh) {
     const secs = bh.degraded_sections || [];
-    if ((bh.status && bh.status !== 'ok') || secs.length) {
-      const closureBad = bh.mdb_closure_status && bh.mdb_closure_status !== 'ok';
+    const closureBad = bh.mdb_closure_status && bh.mdb_closure_status !== 'ok';
+    // 降级只是因为必备数据没入库时，不另列一条说不出缘由的「后端降级」：下面那条红的已经说清了。
+    const onlyEssential = essFailed && !closureBad && !secs.length;
+    if (((bh.status && bh.status !== 'ok') || secs.length) && !onlyEssential) {
       const why = closureBad ? '找不到工程目录' : (secs[0] || bh.status);
       out.push({ rank: 5, sev: 'warn', key: 'degraded', svc: 'backend', why, text: `后端降级 · ${why}`, sub: secs.length ? '降级项：' + secs.join('、') : '',
         act: { label: '看后端设置', run: () => openServiceConfig('backend') } });
     }
+  }
+  if (essFailed) {
+    const c = bh.essential_counts;
+    out.push({ rank: 4, sev: 'bad', key: 'essential', svc: 'backend', why: bh.essential_reason || '后端没有给出原因',
+      text: `必备数据没有全部入库 · ${bh.essential_reason || '后端没有给出原因'}`,
+      sub: (c && c.total > 0 ? `${c.total} 个库里到了 ${c.reached} 个。` : '') + '修好原因后到「项目管理」页点重新初始化，或重启后端',
+      act: { label: '去项目管理', run: () => switchView('project') } });
   }
   if (be && be.state === 'ok' && bh && bh.room_status === 'blocked') {
     const detail = bh.room_error || (bh.room_problems && bh.room_problems[0]) || '请先重新初始化房间模型';
@@ -489,7 +500,7 @@ function renderStatus(st) {
   const busyTip = job ? `正在跑：${jobLabel(job)}`
     : extLock ? `另一个 ${extLock.command || '命令'} 在跑（进程号 ${extLock.pid || '—'}${extLock.since ? '，起于 ' + fmtDateTime(extLock.since) : ''}）` : '';
   const wd = hasWatchdogCap() && st.watchdog ? st.watchdog : null;
-  const ctx = { cs, down, o, problems, trend, job, extLock, busyTip, busy: !!(job || extLock), wd };
+  const ctx = { cs, down, o, problems, trend, job, extLock, busyTip, busy: !!(job || extLock), wd, bh: st.backend || null };
   document.querySelectorAll('#kpi-grid .skel').forEach(e => e.classList.remove('skel'));
   renderTop(st);
   renderHero(st, ctx);
@@ -1072,6 +1083,17 @@ function svcBusyWord(s, job) {
   if (job.kind === 'down') return s.state === 'stopped' ? '' : '停止中';
   return '';
 }
+// 后端那一格里必备数据（SYST 等）的一行：已入库 / 入库中 / 没入库（ADR-110）。后端没报这一格（老后端、老代理，空串）
+// 或这种形态不入库（off）时不写这一行，返回 null。
+function essentialLine(bh) {
+  const v = bh && bh.essential_verdict;
+  if (!v) return null;
+  const c = bh.essential_counts, n = !!(c && c.total > 0);
+  if (v === 'ready') return { tone: 'ok', text: n ? `必备数据已入库（${c.total} 个库）` : '必备数据已入库' };
+  if (v === 'loading') return { tone: 'busy', text: n ? `必备数据入库中 ${c.reached}/${c.total}` : '必备数据入库中' };
+  if (v === 'failed') return { tone: 'bad', text: n ? `必备数据没入库（${c.total} 个库里到了 ${c.reached} 个）` : '必备数据没入库' };
+  return null;
+}
 function svcStateCell(s, ctx, busyWord) {
   const tipParts = [];
   if (s.checked) tipParts.push('查的是：' + s.checked);
@@ -1079,13 +1101,25 @@ function svcStateCell(s, ctx, busyWord) {
   if (s.next) tipParts.push('下一步：' + s.next);
   let inner;
   const degr = s.name === 'backend' ? ctx.problems.find(p => p.key === 'degraded') : null;
+  const essBad = s.name === 'backend' ? ctx.problems.find(p => p.key === 'essential') : null;
+  const ess = s.name === 'backend' ? essentialLine(ctx.bh) : null;
   if (busyWord === '排队') inner = '<span class="st-why">排队</span>';
   else if (busyWord) inner = `<span class="spin"></span>${busyWord}`;
   else if (s.enabled === false || s.state === 'disabled') inner = '<span class="st-pill dis">未启用</span>';
+  else if (s.state === 'ok' && essBad) {
+    // 没全部入库：标红，原因写在旁边（太长只留开头，全文在悬停提示里）。
+    const why = String(essBad.why || '');
+    inner = `<span class="st-pill bad">${icon('x')}必备数据没入库</span><span class="st-why">${esc(why.length > 36 ? why.slice(0, 36) + '…' : why)}</span>`;
+    tipParts.push(essBad.text);
+    if (essBad.sub) tipParts.push(essBad.sub);
+  }
   else if (s.state === 'ok' && degr) {
     inner = `<span class="st-pill warn">${icon('alert')}降级</span><span class="st-why">${esc(degr.why || '')}</span>`;
     if (degr.sub) tipParts.push(degr.sub);
+    if (ess) tipParts.push(ess.text);
   }
+  else if (s.state === 'ok' && ess && ess.tone === 'busy') inner = `<span class="spin"></span>${esc(ess.text)}`;
+  else if (s.state === 'ok' && ess) inner = `<span class="dot ok"></span>正常<span class="st-why">${esc(ess.text)}</span>`;
   else if (s.state === 'ok') inner = '<span class="dot ok"></span>正常';
   else if (s.state === 'bad') inner = `<span class="st-pill bad">${icon('x')}异常</span><span class="st-why">${esc(reasonPhrase(s))}</span>`;
   else if (s.state === 'waiting') {
