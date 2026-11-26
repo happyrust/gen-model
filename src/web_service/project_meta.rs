@@ -935,6 +935,22 @@ mod tests {
         }
     }
 
+    /// 类型计数在有 `pe_dbnum_noun` 的库上也不算墓碑。
+    #[tokio::test]
+    async fn noun_counts_skip_tombstones_on_a_db_with_the_production_index() {
+        let db = mem_db_with_pe_index().await;
+        seed(&db).await;
+        let counts = noun_counts_on(&db, &[8191]).await.unwrap();
+        assert_eq!(
+            counts[&8191],
+            [
+                NounCount { noun: "USER".into(), rows: 2 },
+                NounCount { noun: "TEAM".into(), rows: 1 },
+                NounCount { noun: "WORL".into(), rows: 1 },
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn a_page_longer_than_one_attribute_chunk_keeps_every_element_with_its_own_attributes() {
         let db = mem_db().await;
