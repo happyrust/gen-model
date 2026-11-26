@@ -5587,15 +5587,15 @@ pub async fn storage_version_upgrade(
 /// `wipe_dbnum_for_reinit` 整库清空 → 首次导入 → 整库模型 → 房间（回退重建同一条路，
 /// ADR-021 §3）。**不要求调用方暂停队列**——清库在 worker 里做，本来就受暂停 /
 /// `startup_autorun` 约束；不受 `auto_initialize_new_dbnums` 门控（手动路径，d-103）。
-/// `watch_scope` 外 400；身份歧义进回执 `blocked` 桶带原因原文（HTTP 仍 202——批量客户端
-/// 要的是逐库回执）；读透形态下没有数据面可清，409。
+/// 监听限定外 400（SYS meta 不受监听限定，与发现同口径，ADR-108）；身份歧义进回执 `blocked` 桶带原因
+/// 原文（HTTP 仍 202——批量客户端要的是逐库回执）；读透形态下没有数据面可清，409。
 pub async fn dbnum_data_reinitialize(
     State(state): State<AppState>,
     Path(dbnum): Path<u32>,
     Json(identity): Json<ProjectReq>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let identity = resolve_identity(&state, &identity)?;
-    if !crate::data_interface::watch_scope::admits(dbnum) {
+    if !reinitialize_admits(registered_db_type(dbnum).await.as_deref(), dbnum) {
         return Err(ApiError::bad_request(
             crate::data_interface::watch_scope::excluded_reason(dbnum),
         ));
@@ -5622,6 +5622,31 @@ pub async fn dbnum_data_reinitialize(
     serde_json::to_value(&receipt)
         .map(|value| (StatusCode::ACCEPTED, Json(value)))
         .map_err(|e| ApiError::from_domain(e.into()))
+}
+
+/// 人工重新解析的范围门（ADR-108）：与发现、调试限定同口径，SYS meta 不受监听限定。
+/// 登记表里没有这个库（`db_type` 为 `None`）时只能按库号判。
+pub(crate) fn reinitialize_admits(db_type: Option<&str>, dbnum: u32) -> bool {
+    match db_type {
+        Some(db_type) => crate::data_interface::increment_manager::watch_scope_admits(
+            &db_type.trim().to_ascii_uppercase(),
+            dbnum,
+        ),
+        None => crate::data_interface::watch_scope::admits(dbnum),
+    }
+}
+
+/// 登记表里这个库的类型。没配监听名单时范围门不看类型，不读库。
+pub(crate) async fn registered_db_type(dbnum: u32) -> Option<String> {
+    if !crate::data_interface::watch_scope::active() {
+        return None;
+    }
+    crate::data_interface::dbnum_state::DbnumState::read(dbnum)
+        .await
+        .ok()
+        .flatten()
+        .map(|state| state.db_type)
+        .filter(|db_type| !db_type.trim().is_empty())
 }
 
 /// 在 `anyhow` 链上找某个领域错误：先看顶层（`Error::new(E)` 与 `.context(..)` 包着的
@@ -10117,6 +10142,22 @@ mod tests {
         let mut missing = row("DESI", false);
         missing.insert("not_in_project".into(), json!(true));
         assert!(!awaiting_manual_initialization_of(&missing, false));
+    }
+
+    /// ADR-108：人工重新解析的范围门与发现同口径——监听名单不挡 SYS meta，名单外的设计库照旧挡；
+    /// 登记表里没有类型时只能按库号判。
+    #[test]
+    fn reinitialize_scope_never_gates_sys_meta() {
+        use crate::data_interface::watch_scope;
+        let _lease = watch_scope::test_guard();
+        watch_scope::set_dbnums_for_tests(vec![7998], watch_scope::Origin::Config);
+        for db_type in ["SYST", "DICT", "COMM", "MISC", "GLB", "GLOB", "syst"] {
+            assert!(reinitialize_admits(Some(db_type), 8191), "{db_type}");
+        }
+        assert!(reinitialize_admits(Some("DESI"), 7998));
+        assert!(!reinitialize_admits(Some("DESI"), 7997));
+        assert!(!reinitialize_admits(None, 8191), "没有登记类型就只看库号");
+        watch_scope::clear_for_tests();
     }
 
     #[test]
