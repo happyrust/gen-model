@@ -1,5 +1,15 @@
 ## 2026-11-26
 
+### 项目管理页：按名称搜索时元素总数不对、库里有墓碑时偏大（#391、#392）
+
+- **为什么**：元素页的总数用 `SELECT count() … WHERE … GROUP ALL`，SurrealDB 2.1.4 命中 `pe_dbnum_noun` 时只算索引键上的条件，
+  「未删除」和名称两个条件被丢掉（`common.surql` 早有记载）。真机 USER 里搜 ACCO 是「第 1–1 条，共 38 条」，「下一页」还能点。
+- **改**：计数改成对子查询计数 `SELECT count() FROM (SELECT id FROM pe WHERE …) GROUP ALL`。先在 ADR-108 那条线修
+  （`feat/project-management-page` `5703df928`、`feat/project-management-page-refactor` `d76283717`），再 `cherry-pick -x` 摘到 feat/048（`486f7fba8`）。
+- **实测**：新用例在内存库上建 `common.surql` 那句索引，六种筛选逐一断言总数与这一页一致，旧写法下就挂（5 ≠ 4）；
+  `project_meta` 8 个用例在两条线上都过。AMS 测试站点换上 feat/048 的 release 后端：USER 里搜 ACCO「第 1–1 条，共 1 条」、
+  翻页按钮不可点；不分类型 6 条；搜不到显示「没有符合的元素」；其余接口核对与之前一致。
+
 ### 部署面板 Vue 版加「项目管理」页；ADR-107 / ADR-108 摘进 feat/048
 
 - **为什么**：项目管理页（ADR-108）原来只在旧网页上（项目管理那条线），Vue 面板没有。用户 2026-11-26 选定把它并进 Vue 面板：
