@@ -601,7 +601,7 @@ export function logText(ln, lv) {
 // 操作
 // =========================================================================
 export const JOB_NAME = { up: '一键启动', down: '全部停止', start: '启动', stop: '停止', restart: '重启', init: '生成模型', doctor: '自检',
-  configure: '保存配置', preview_update: '更新预览', incremental_update: '增量更新', upgrade: '升级', rollback: '回到上一版', upgrade_agent: '升级代理', rebuild_rooms: '重新初始化房间模型' };
+  configure: '保存配置', preview_update: '更新预览', incremental_update: '增量更新', upgrade: '升级', rollback: '回到上一版', upgrade_agent: '升级代理', rebuild_rooms: '重新初始化房间模型', reinit_meta: '重新初始化必备数据' };
 
 export function jobIdOf(res) {
   if (!res) return null;
