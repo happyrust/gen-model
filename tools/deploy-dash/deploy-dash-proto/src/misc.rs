@@ -470,6 +470,8 @@ pub struct MetaElementPage {
     pub items: Vec<MetaElementRow>,
     /// 这一页里被隐去的属性键名。
     pub redacted: Vec<String>,
+    /// 这一页里值太长、只给了开头的属性键名（数组前 64 项、字符串前 2000 字）。
+    pub truncated: Vec<String>,
 }
 
 /// `POST /v1/queue/pause|resume` 的应答。`paused` 是后端确认后的状态；

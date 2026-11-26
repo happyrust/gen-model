@@ -33,8 +33,14 @@ use crate::data_interface::write_state::{self, WriteState};
 const READ_BUDGET: Duration = Duration::from_secs(15);
 const DEFAULT_PAGE: usize = 50;
 const MAX_PAGE: usize = 500;
-/// 属性键名含这些片段（不分大小写）的一律不出：SYST 的 USER 一类元素带账户信息。
-const REDACTED_KEY_PARTS: [&str; 5] = ["PASSW", "PSWD", "PWD", "SECRET", "TOKEN"];
+/// 属性键名含这些片段（不分大小写）的一律不出：样例工程 SYST / COMM 的 USER 口令在 `PASS`、`PASEXT`，USWL 有 `LCKPSW`。
+const REDACTED_KEY_PARTS: [&str; 6] = ["PASS", "PASEXT", "PSW", "PWD", "SECRET", "TOKEN"];
+/// 一次从库里取多少个元素的属性行：COMM 的元素一个就带几十 KB（`UCURD` 是几千项的引用数组），
+/// 几百个放进一条语句，回来的那一条消息会把连接撑断。
+const ATTRIBUTE_CHUNK: usize = 25;
+/// 一个属性值最多给多少项（数组）/ 多少字（字符串）：再长的只给开头，键名进 `truncated`。
+const MAX_VALUE_ITEMS: usize = 64;
+const MAX_VALUE_CHARS: usize = 2000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct NounCount {
@@ -117,6 +123,8 @@ pub(crate) struct MetaElementPage {
     pub items: Vec<MetaElement>,
     /// 这一页里被隐去的属性键名（去重、升序）。
     pub redacted: Vec<String>,
+    /// 这一页里值太长、只给了开头的属性键名（去重、升序）。
+    pub truncated: Vec<String>,
 }
 
 pub(crate) fn is_meta_type(db_type: &str) -> bool {
@@ -254,30 +262,55 @@ fn display_value(value: NamedAttrValue) -> Value {
     }
 }
 
+/// 太长的值只留开头：数组留前 `MAX_VALUE_ITEMS` 项，字符串留前 `MAX_VALUE_CHARS` 个字；第二个值是「截过」。
+fn bounded(value: Value) -> (Value, bool) {
+    match value {
+        Value::Array(mut items) if items.len() > MAX_VALUE_ITEMS => {
+            items.truncate(MAX_VALUE_ITEMS);
+            (Value::Array(items), true)
+        }
+        Value::String(text) if text.chars().count() > MAX_VALUE_CHARS => {
+            (Value::String(text.chars().take(MAX_VALUE_CHARS).collect()), true)
+        }
+        other => (other, false),
+    }
+}
+
 fn render_attributes(
     attributes: NamedAttrMap,
     redacted: &mut BTreeSet<String>,
+    truncated: &mut BTreeSet<String>,
 ) -> BTreeMap<String, Value> {
     let mut rendered = BTreeMap::new();
     for (key, value) in attributes.map {
         if is_redacted_key(&key) {
             redacted.insert(key);
-        } else {
-            rendered.insert(key, display_value(value));
+            continue;
         }
+        let (value, cut) = bounded(display_value(value));
+        if cut {
+            truncated.insert(key.clone());
+        }
+        rendered.insert(key, value);
     }
     rendered
 }
 
-/// 这些 `pe` 行链着的属性行（`refno.*`），与 `refnos` 一一对应；元素没有属性行时那一格是空表。
-/// 回来的行数与元素数对不上时按属性里的 REFNO 归位，归不上的也是空表。
+/// 这些 `pe` 行链着的属性行（`refno.*`），与 `refnos` 一一对应；每 `ATTRIBUTE_CHUNK` 个一条语句。
 async fn attributes_on(db: &Surreal<Any>, refnos: &[&str]) -> anyhow::Result<Vec<NamedAttrMap>> {
-    if refnos.is_empty() {
-        return Ok(Vec::new());
-    }
     if let Some(bad) = refnos.iter().find(|refno| !is_refno_key(refno)) {
         anyhow::bail!("不是 a_b 形状的 refno: {bad}");
     }
+    let mut attributes = Vec::with_capacity(refnos.len());
+    for chunk in refnos.chunks(ATTRIBUTE_CHUNK) {
+        attributes.extend(attribute_chunk_on(db, chunk).await?);
+    }
+    Ok(attributes)
+}
+
+/// 一批元素的属性行：元素没有属性行时那一格是空表；回来的行数与元素数对不上时按属性里的 REFNO 归位，
+/// 归不上的也是空表。
+async fn attribute_chunk_on(db: &Surreal<Any>, refnos: &[&str]) -> anyhow::Result<Vec<NamedAttrMap>> {
     let ids = refnos
         .iter()
         .map(|refno| format!("pe:⟨{refno}⟩"))
@@ -349,6 +382,7 @@ pub(crate) async fn elements_on(
     let refnos: Vec<&str> = rows.iter().map(|row| row.refno.as_str()).collect();
     let attributes = attributes_on(db, &refnos).await?;
     let mut redacted = BTreeSet::new();
+    let mut truncated = BTreeSet::new();
     let items = rows
         .into_iter()
         .zip(attributes)
@@ -358,13 +392,14 @@ pub(crate) async fn elements_on(
             noun: row.noun.unwrap_or_default(),
             sesno: row.sesno,
             owner: row.owner,
-            attributes: render_attributes(attributes, &mut redacted),
+            attributes: render_attributes(attributes, &mut redacted, &mut truncated),
         })
         .collect();
     Ok(MetaElementPage {
         total,
         items,
         redacted: redacted.into_iter().collect(),
+        truncated: truncated.into_iter().collect(),
     })
 }
 
@@ -605,6 +640,7 @@ pub async fn project_meta_elements(
         "total": page.total,
         "items": page.items,
         "redacted": page.redacted,
+        "truncated": page.truncated,
     })))
 }
 
@@ -751,33 +787,56 @@ mod tests {
 
     #[test]
     fn password_like_attributes_never_leave_the_server() {
-        for key in ["PASSWORD", "passw", "USRPWD", "PSWD", "SECRET", "Token"] {
+        // 样例工程里真实的键名：USER 的 PASS、PASEXT，USWL 的 LCKPSW
+        for key in ["PASS", "PASEXT", "LCKPSW", "PASSWORD", "passw", "USRPWD", "PSWD", "SECRET", "Token"] {
             assert!(is_redacted_key(key), "{key}");
         }
-        for key in ["NAME", "DESC", "TYPE", "OWNER", "TEAM"] {
+        for key in ["NAME", "DESC", "TYPE", "OWNER", "TEAM", "SECU", "LSWKEY", "PRJLCK", "LAUTHU", "UCURD"] {
             assert!(!is_redacted_key(key), "{key}");
         }
         let attributes = NamedAttrMap {
             map: BTreeMap::from([
-                ("NAME".to_owned(), NamedAttrValue::StringType("/ALICE".into())),
-                ("PASSWORD".to_owned(), NamedAttrValue::StringType("s3cret".into())),
-                ("SESNO".to_owned(), NamedAttrValue::IntegerType(12)),
+                ("NAME".to_owned(), NamedAttrValue::StringType("ACCOM".into())),
+                ("PASS".to_owned(), NamedAttrValue::StringType(",C".into())),
+                ("PASEXT".to_owned(), NamedAttrValue::StringType(String::new())),
+                ("SECU".to_owned(), NamedAttrValue::IntegerType(1)),
             ]),
         };
-        let mut redacted = BTreeSet::new();
-        let rendered = render_attributes(attributes, &mut redacted);
-        assert_eq!(rendered.get("NAME"), Some(&json!("/ALICE")));
-        assert_eq!(rendered.get("SESNO"), Some(&json!(12)));
-        assert!(!rendered.contains_key("PASSWORD"));
-        assert_eq!(redacted.into_iter().collect::<Vec<_>>(), ["PASSWORD"]);
+        let (mut redacted, mut truncated) = (BTreeSet::new(), BTreeSet::new());
+        let rendered = render_attributes(attributes, &mut redacted, &mut truncated);
+        assert_eq!(rendered.get("NAME"), Some(&json!("ACCOM")));
+        assert_eq!(rendered.get("SECU"), Some(&json!(1)));
+        assert!(!rendered.contains_key("PASS") && !rendered.contains_key("PASEXT"));
+        assert_eq!(redacted.into_iter().collect::<Vec<_>>(), ["PASEXT", "PASS"]);
+        assert!(truncated.is_empty());
+    }
+
+    #[test]
+    fn long_values_keep_only_their_head_and_are_named() {
+        let attributes = NamedAttrMap {
+            map: BTreeMap::from([
+                ("UCURD".to_owned(), NamedAttrValue::IntArrayType(vec![0; MAX_VALUE_ITEMS + 1])),
+                ("DESC".to_owned(), NamedAttrValue::StringType("管".repeat(MAX_VALUE_CHARS + 1))),
+                ("TMLI".to_owned(), NamedAttrValue::IntArrayType(vec![7; MAX_VALUE_ITEMS])),
+                ("NAME".to_owned(), NamedAttrValue::StringType("管".repeat(MAX_VALUE_CHARS))),
+            ]),
+        };
+        let (mut redacted, mut truncated) = (BTreeSet::new(), BTreeSet::new());
+        let rendered = render_attributes(attributes, &mut redacted, &mut truncated);
+        assert_eq!(rendered["UCURD"].as_array().map(Vec::len), Some(MAX_VALUE_ITEMS));
+        assert_eq!(rendered["DESC"].as_str().map(|text| text.chars().count()), Some(MAX_VALUE_CHARS));
+        assert_eq!(rendered["TMLI"].as_array().map(Vec::len), Some(MAX_VALUE_ITEMS), "刚好到上限的不算截过");
+        assert_eq!(rendered["NAME"].as_str().map(|text| text.chars().count()), Some(MAX_VALUE_CHARS));
+        assert_eq!(truncated.into_iter().collect::<Vec<_>>(), ["DESC", "UCURD"]);
+        assert!(redacted.is_empty());
     }
 
     async fn seed(db: &Surreal<Any>) {
         db.query(
             "CREATE pe:⟨8191_1⟩ CONTENT { name: '/*', noun: 'WORL', dbnum: 8191, sesno: 1, deleted: false }; \
-             CREATE type::thing('USER', '8191_2') CONTENT { TYPE: 'USER', NAME: '/BOB', PASSWORD: 'x' }; \
+             CREATE type::thing('USER', '8191_2') CONTENT { TYPE: 'USER', NAME: '/BOB', PASS: 'x' }; \
              CREATE pe:⟨8191_2⟩ CONTENT { name: '/BOB', noun: 'USER', dbnum: 8191, sesno: 5, deleted: false, refno: type::thing('USER', '8191_2') }; \
-             CREATE type::thing('USER', '8191_3') CONTENT { TYPE: 'USER', NAME: '/ALICE', PASSWORD: 'y' }; \
+             CREATE type::thing('USER', '8191_3') CONTENT { TYPE: 'USER', NAME: '/ALICE', PASS: 'y' }; \
              CREATE pe:⟨8191_3⟩ CONTENT { name: '/ALICE', noun: 'USER', dbnum: 8191, sesno: 6, deleted: false, refno: type::thing('USER', '8191_3') }; \
              CREATE pe:⟨8191_4⟩ CONTENT { name: '/GONE', noun: 'USER', dbnum: 8191, sesno: 7, deleted: true }; \
              CREATE pe:⟨8191_5⟩ CONTENT { name: '/ADMIN', noun: 'TEAM', dbnum: 8191, sesno: 8, deleted: false }; \
@@ -819,9 +878,11 @@ mod tests {
         assert_eq!(page.items[0].refno, "8191_3");
         assert_eq!(page.items[0].owner.as_deref(), Some("8191_1"));
         assert_eq!(page.items[0].sesno, Some(6));
+        assert_eq!(page.items[0].attributes.get("NAME"), Some(&json!("/ALICE")));
         for item in &page.items {
-            assert!(!item.attributes.contains_key("PASSWORD"), "{item:?}");
+            assert!(!item.attributes.contains_key("PASS"), "{item:?}");
         }
+        assert_eq!(page.redacted, ["PASS"], "USER 元数据里有 PASS，解得开、然后被隐去");
 
         let second = elements_on(&db, 8191, Some("USER"), None, 1, 1).await.unwrap();
         assert_eq!(second.total, 2);
@@ -839,5 +900,27 @@ mod tests {
         let none = elements_on(&db, 8191, Some("NOPE"), None, 0, 50).await.unwrap();
         assert_eq!(none.total, 0);
         assert!(none.items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_page_longer_than_one_attribute_chunk_keeps_every_element_with_its_own_attributes() {
+        let db = mem_db().await;
+        let count = ATTRIBUTE_CHUNK * 2 + 3;
+        let mut sql = String::new();
+        for i in 1..=count {
+            sql.push_str(&format!(
+                "CREATE type::thing('USER', '8191_{i}') CONTENT {{ TYPE: 'USER', NAME: 'U{i:03}', PASS: 'x' }}; \
+                 CREATE pe:⟨8191_{i}⟩ CONTENT {{ name: 'U{i:03}', noun: 'USER', dbnum: 8191, sesno: 1, deleted: false, refno: type::thing('USER', '8191_{i}') }};"
+            ));
+        }
+        db.query(sql).await.unwrap().check().unwrap();
+        let page = elements_on(&db, 8191, None, None, 0, count).await.unwrap();
+        assert_eq!((page.total, page.items.len()), (count as u64, count));
+        for (index, item) in page.items.iter().enumerate() {
+            let name = format!("U{:03}", index + 1);
+            assert_eq!(item.name, name);
+            assert_eq!(item.attributes.get("NAME"), Some(&json!(name)), "属性归到自己的元素上");
+        }
+        assert_eq!(page.redacted, ["PASS"]);
     }
 }

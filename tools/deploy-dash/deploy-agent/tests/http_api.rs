@@ -1316,7 +1316,7 @@ async fn reinit_meta_is_a_confirmed_job_and_project_elements_need_a_token() {
     assert_eq!(call(addr, "GET", "/v1/project/elements?dbnum=8191&noun=USER", None, None, None).await.status, 401, "元素明细免令牌也要令牌");
     let page: proto::MetaElementPage = get(addr, "/v1/project/elements?dbnum=8191&noun=USER&limit=2").await.json();
     assert_eq!((page.state.as_str(), page.total, page.items.len()), ("ok", 4, 2));
-    assert_eq!(page.redacted, ["PASSWORD"]);
+    assert_eq!(page.redacted, ["PASEXT", "PASS"]);
     assert_eq!(get(addr, "/v1/project/elements").await.status, 400, "要给 dbnum");
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);

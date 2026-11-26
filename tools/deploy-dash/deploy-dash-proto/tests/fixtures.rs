@@ -649,8 +649,15 @@ fn project_meta_and_elements() {
     let p: MetaElementPage = round_trip("project-elements.json");
     assert_eq!((p.dbnum, p.db_type.as_str(), p.noun.as_deref(), p.q.as_deref()), (8191, "SYST", Some("USER"), None));
     assert_eq!((p.start, p.limit, p.total, p.items.len()), (0, 2, 4, 2));
-    assert_eq!(p.redacted, ["PASSWORD"]);
-    assert!(p.items.iter().all(|r| !r.attributes.contains_key("PASSWORD")));
+    assert_eq!(p.redacted, ["PASEXT", "PASS"]);
+    assert!(p.items.iter().all(|r| !r.attributes.contains_key("PASS") && !r.attributes.contains_key("PASEXT")));
+    assert!(p.truncated.is_empty());
+    // 值太长只给了开头的键名；老后端不带这一项也能读
+    let cut: MetaElementPage = decode(r#"{"dbnum":8190,"truncated":["UCURD"]}"#).unwrap();
+    assert_eq!(cut.dbnum, 8190);
+    assert_eq!(cut.truncated, ["UCURD"]);
+    let old: MetaElementPage = decode(r#"{"dbnum":8191,"redacted":["PASS"]}"#).unwrap();
+    assert!(old.truncated.is_empty());
     assert_eq!((p.items[0].sesno, p.items[1].sesno), (Some(1500), None));
     assert_eq!(p.items[0].attributes["TEAM"], serde_json::json!(["8191_3"]));
     // 库顶的元素没有父

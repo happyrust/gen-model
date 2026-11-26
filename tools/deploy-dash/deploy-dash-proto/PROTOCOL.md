@@ -810,8 +810,9 @@ ADR-109。网页的「数据管理」页照 Surrealist 浏览站点库里的表�
   `libraries[]` 是 `MetaLibRow { dbnum, db_type, project, file_name, file_path, file_latest_sesno, applied_sesno, applied_sesno_time, initialized,
   write_state, queue[], excluded, excluded_reason, excluded_detail, elements, nouns[] }`，字段含义同后端接口文档 §4.7.4。
 - `GET /v1/project/elements?dbnum=<库号>&noun=&q=&start=&limit=` → `MetaElementPage { schema, agent_version, state, reason, dbnum, db_type, noun, q,
-  start, limit, total, items[], redacted[] }`；`items[]` 是 `MetaElementRow { refno, name, noun, sesno, owner, attributes }`。`limit` 缺省 50、上限 500；
-  口令一类的属性后端不出，键名列在 `redacted`。没给 `dbnum` 或不是正整数回 400。
+  start, limit, total, items[], redacted[], truncated[] }`；`items[]` 是 `MetaElementRow { refno, name, noun, sesno, owner, attributes }`。`limit` 缺省 50、上限 500；
+  口令一类的属性后端不出（样例工程里是 USER 的 `PASS`、`PASEXT` 与 USWL 的 `LCKPSW`），键名列在 `redacted`；值太长的（数组超过 64 项、
+  字符串超过 2000 字，如 COMM 的 `UCURD`）只给开头，键名列在 `truncated`（老后端没有这一项，读成空表）。没给 `dbnum` 或不是正整数回 400。
 - **状态码**：读得出读不出都是 200，看 `state`（取值见 `project_state`：`ok`、`backend_down`、`backend_too_old`、`not_provided`、`error`）与 `reason`。
   后端对不认识的路由回空体 404 → `backend_too_old`；后端带着话的 404（登记表里没有这个库）→ `error`，那句话放在 `reason`。
 - **鉴权**：`/v1/project` 与其余只读接口一样；`/v1/project/elements` 在免令牌模式（6.10）下也要令牌（SYST 里有 USER 一类账户信息），
