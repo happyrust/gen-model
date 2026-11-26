@@ -36,10 +36,14 @@ const noNativeUi = {
   ]
 };
 
-// 分层：某个目录下的文件不得引用的模块（方案 §3.3）
-const layer = (files, banned, why) => ({
+// 编辑器的包是运行时依赖里唯一的例外（ADR-109），只许在这一个文件里引
+const EDITOR_FILE = 'src/views/data/sqlEditor.ts';
+const EDITOR_ONLY = { group: ['@codemirror/*', '@lezer/*', '@surrealdb/*'], message: '编辑器的包只许在 ' + EDITOR_FILE + ' 里引（ADR-109）' };
+
+// 分层：某个目录下的文件不得引用的模块（方案 §3.3）。同一个文件只有最后匹配的那条规则生效，所以编辑器那条每层都带上
+const layer = (files, banned, why, extra = [EDITOR_ONLY]) => ({
   files,
-  rules: { 'no-restricted-imports': ['error', { patterns: [{ group: banned, message: why }] }] }
+  rules: { 'no-restricted-imports': ['error', { patterns: [{ group: banned, message: why }, ...extra] }] }
 });
 
 // domain/ 里允许用的全局名：和分类用的是同一份名单（scripts/lib/legacy.mjs），只有浏览器和 Node 都有的运行时全局和定时器。
@@ -132,6 +136,10 @@ export default [
     ['**/services/**', '**/compat/**'],
     '组件层通过 store 访问接口，不直接引 services'
   ),
+  // 入口、App.vue、compat/ 也不许引编辑器的包
+  { files: ['src/*.ts', 'src/*.vue', 'src/compat/**'], rules: { 'no-restricted-imports': ['error', { patterns: [EDITOR_ONLY] }] } },
+  // 编辑器的包只在这一个文件里引；组件层的其它规矩照旧
+  layer([EDITOR_FILE], ['**/services/**', '**/compat/**'], '组件层通过 store 访问接口，不直接引 services', []),
 
   // 构建脚本和配置文件：Node 环境
   {

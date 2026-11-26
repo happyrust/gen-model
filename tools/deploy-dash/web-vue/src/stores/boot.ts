@@ -2,6 +2,7 @@
 // 地址栏里的 #token= 和 #import= 不在这里取：fleetStore 一创建就取走了，排在第一个请求之前。
 import { useCollabStore } from './collabStore';
 import { useConfigStore } from './configStore';
+import { useDataStore } from './dataStore';
 import { useDbnumsStore } from './dbnumsStore';
 import { useFleetStore, type ParsedShare } from './fleetStore';
 import { useJobsStore } from './jobsStore';
@@ -64,6 +65,7 @@ export function bootApp(): void {
   const dbnums = useDbnumsStore();
   const rooms = useRoomsStore();
   const config = useConfigStore();
+  const data = useDataStore();
 
   // 切换目标时各 store 要做的事，顺序照旧实现的 switchTargetServer()：
   // 先存好旧目标的历史；清状态、日志、版本、「自己下的任务」和任务盯守；然后重起状态轮询、让代理马上检查一遍，
@@ -74,12 +76,14 @@ export function bootApp(): void {
   fleet.onTargetSwitch({ resetForTarget: jobs.resetForTarget });
   fleet.onTargetSwitch({ resetForTarget: dbnums.resetForTarget });
   fleet.onTargetSwitch({ resetForTarget: rooms.resetForTarget });
+  fleet.onTargetSwitch({ resetForTarget: data.resetForTarget });
   fleet.onTargetSwitch({ afterSwitch: () => { void fleet.loadAgentInfo(); } });
   fleet.onTargetSwitch({ afterSwitch: config.afterSwitch });
   fleet.onTargetSwitch({ afterSwitch: upgrade.afterSwitch });
   fleet.onTargetSwitch({ afterSwitch: dbnums.afterSwitch });
   fleet.onTargetSwitch({ afterSwitch: rooms.afterSwitch });
   fleet.onTargetSwitch({ afterSwitch: jobs.afterSwitch });
+  fleet.onTargetSwitch({ afterSwitch: data.afterSwitch });
   // 从列表里移除一台服务器：它的升级密钥、升级状态和历史丢掉，版本对比选的正是它就清掉，再重新对比
   fleet.onServerRemoved({ forget: upgrade.forgetServer, afterListChange: () => { void upgrade.loadPeerServerVersions(true); } });
   // 连接、导入服务器以后：对比服务器存好了就改选它；编辑时改了地址，升级密钥跟着挪过去；导入了就重新对比（读不到要说）；
@@ -102,6 +106,7 @@ export function bootApp(): void {
   ui.onEnterView('dbnums', () => { void dbnums.loadDbnums(); });
   ui.onEnterView('rooms', rooms.enterRooms);
   ui.onEnterView('config', () => { void config.loadConfig(); });
+  ui.onEnterView('data', data.enter);
   ui.onGotoConfigGroup(config.gotoConfigGroup);
   ui.onEnterView('overview', log.onEnterOverview);
 

@@ -26,6 +26,14 @@
     "check": "npm run lint && npm run typecheck && npm run test && npm run domain:check && npm run styles:check && npm run dom:check && npm run ledger:check && npm run gate"
   },
   "dependencies": {
+    "@codemirror/autocomplete": "6.20.4",
+    "@codemirror/commands": "6.11.2",
+    "@codemirror/language": "6.13.1",
+    "@codemirror/search": "6.7.3",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.44.0",
+    "@lezer/highlight": "1.2.5",
+    "@surrealdb/lezer": "1.1.0",
     "@vue/devtools-api": "8.2.1",
     "pinia": "4.1.0",
     "vue": "3.5.46"

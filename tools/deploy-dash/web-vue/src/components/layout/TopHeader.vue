@@ -1,5 +1,5 @@
 <script setup lang="ts">
-// 顶栏：站点名和工程、七个页签、服务器下拉框、站点下拉框、创建站点、深浅色、账号登录。
+// 顶栏：站点名和工程、八个页签、服务器下拉框、站点下拉框、创建站点、深浅色、账号登录。
 // 接替旧的 renderTop、renderServerSelect（顶栏那一个下拉框）、renderSiteSelect、syncThemeButton 和页签的切换。
 import { computed } from 'vue';
 import { vSelectValue } from '../common/selectValue';
@@ -85,6 +85,7 @@ function onSiteChange(e: Event): void {
       <button class="seg-btn" :class="{ active: ui.curView === 'dbnums' }" data-view="dbnums" :aria-current="ui.curView === 'dbnums' ? 'page' : undefined" @click="ui.switchView('dbnums')">设计库</button>
       <button class="seg-btn" :class="{ active: ui.curView === 'rooms' }" data-view="rooms" :aria-current="ui.curView === 'rooms' ? 'page' : undefined" @click="ui.switchView('rooms')">房间</button>
       <button id="tab-collab" class="seg-btn" :class="{ hidden: !collab.tabVisible, active: ui.curView === 'collab' }" data-view="collab" :aria-current="ui.curView === 'collab' ? 'page' : undefined" @click="ui.switchView('collab')">异地协同</button>
+      <button id="tab-data" class="seg-btn" :class="{ active: ui.curView === 'data' }" data-view="data" :aria-current="ui.curView === 'data' ? 'page' : undefined" @click="ui.switchView('data')">数据管理</button>
       <button class="seg-btn" :class="{ active: ui.curView === 'config' }" data-view="config" :aria-current="ui.curView === 'config' ? 'page' : undefined" @click="ui.switchView('config')">设置</button>
       <button class="seg-btn" :class="{ active: ui.curView === 'jobs' }" data-view="jobs" :aria-current="ui.curView === 'jobs' ? 'page' : undefined" @click="ui.switchView('jobs')">任务记录</button>
     </nav>
