@@ -91,6 +91,8 @@ pub enum Command {
     Init { dbnums: Vec<u32>, allow_degraded_rooms: bool },
     /// 重新初始化房间参照模型（`POST /api/v1/rooms/rebuild`）。
     RebuildRooms,
+    /// 重新初始化必备数据（Meta 库，`POST /api/v1/project/meta/reinitialize`，ADR-108）：`None` = 全部。
+    ReinitMeta { dbnums: Option<Vec<u32>> },
     Doctor,
     Configure(ProjectForm),
     ListDbnums,

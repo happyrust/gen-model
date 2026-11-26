@@ -176,11 +176,14 @@ fn batch_detail(
 }
 
 /// 队列暂停时可以出队的行（Spec 041）：带节点来源标记的排队行，以及阶段早于某条带标记排队行的行
-/// （它的前置库要先跑完，设计库行才过得了阶段闸）。
+/// （它的前置库要先跑完，设计库行才过得了阶段闸）；另有 Meta 库的首载（ADR-107，
+/// [`batch_queue::is_essential_first_load`]）与人工点名的 Meta 重新解析（ADR-108，
+/// [`batch_queue::is_manual_meta_reinit`]），暂停与否都照跑。
 #[derive(Debug, Default)]
 struct PauseExemptions {
     tagged: BTreeSet<u32>,
     latest_tagged_phase: Option<DataPhase>,
+    meta_released: bool,
 }
 
 impl PauseExemptions {
@@ -197,17 +200,30 @@ impl PauseExemptions {
             .filter(|b| b.state == BatchState::Queued && tagged.contains(&b.dbnum))
             .map(|b| b.phase)
             .max();
+        let meta_released = state.queue.iter().any(|b| {
+            b.state == BatchState::Queued
+                && !b.held
+                && (batch_queue::is_essential_first_load(b) || batch_queue::is_manual_meta_reinit(b))
+        });
         Self {
             tagged,
             latest_tagged_phase,
+            meta_released,
         }
     }
 
     fn admits(&self, batch: &DataBatch) -> bool {
         self.tagged.contains(&batch.dbnum)
+            || batch_queue::is_essential_first_load(batch)
+            || batch_queue::is_manual_meta_reinit(batch)
             || self
                 .latest_tagged_phase
                 .is_some_and(|phase| batch.phase < phase)
+    }
+
+    /// 暂停中有没有排队行照样放行：派发门据此决定要不要往下看。
+    fn releases_any(&self) -> bool {
+        !self.tagged.is_empty() || self.meta_released
     }
 }
 
@@ -877,7 +893,7 @@ impl BatchScheduler {
             PauseExemptions::default()
         };
         // 门关着时行留在队里、不进失败账；worker 在 `wait_for_work` 里等库连接落定。
-        match dispatch_gate(paused, !exemptions.tagged.is_empty(), self.link.wait_reason()) {
+        match dispatch_gate(paused, exemptions.releases_any(), self.link.wait_reason()) {
             DispatchGate::Link(wait) => {
                 self.note_link_gate(Some(wait), &state.queue);
                 return DispatchOutcome::Idle;
@@ -1440,6 +1456,10 @@ impl BatchScheduler {
                 .map(|exemptions| {
                     if exemptions.tagged.contains(&b.dbnum) {
                         "node_generate"
+                    } else if batch_queue::is_essential_first_load(b) {
+                        "essential"
+                    } else if batch_queue::is_manual_meta_reinit(b) {
+                        "manual_reinit"
                     } else {
                         "prerequisite"
                     }
@@ -1474,8 +1494,9 @@ struct RowNotes {
     source: &'static str,
     /// 带出这一库的节点（行上有 [`NodeOrigin`] 时）。
     origin_refno: Option<String>,
-    /// 队列暂停时这一排队行照样出队的缘由：`node_generate`（自己带着节点来源）/ `prerequisite`（阶段早于某条
-    /// 带标记的行）。没暂停、在跑的行都没有。
+    /// 队列暂停时这一排队行照样出队的缘由：`node_generate`（自己带着节点来源）/ `essential`（Meta 库首载，
+    /// ADR-107）/ `manual_reinit`（人工点名的 Meta 重新解析，ADR-108）/ `prerequisite`（阶段早于某条带标记的行）。
+    /// 没暂停、在跑的行都没有。
     pause_release: Option<&'static str>,
     /// 被阶段闸挡着时在等的库号（[`waiting_on`]）；没被挡是空。
     waiting_on: Vec<u32>,
@@ -2620,6 +2641,77 @@ mod tests {
         assert_eq!(panel_row_of(&rows, 1112)["pause_release"], "prerequisite");
         assert_eq!(panel_row_of(&rows, 7997)["pause_release"], "node_generate");
         assert!(panel_row_of(&rows, 8000).get("pause_release").is_none());
+    }
+
+    /// ADR-107：暂停中 Meta 库的首载照样出队并写明 `essential`；同为 Meta 的增量窗口与设计库行照旧听暂停，
+    /// 暂停标志不动。
+    #[test]
+    fn under_pause_meta_first_loads_still_go() {
+        let (scheduler, registry) = fresh();
+        let meta = |dbnum: u32, db_type: &str, applied: i32, latest: i32| DiscoveredBatch {
+            db_type: db_type.into(),
+            phase: DataPhase::Meta,
+            ..found(dbnum, applied, latest)
+        };
+        scheduler.enqueue_live(&registry, &found(8000, 0, 40));
+        scheduler.enqueue_live(&registry, &meta(8190, "COMM", 30, 31));
+        scheduler.enqueue_live(&registry, &meta(8191, "SYST", 0, 1512));
+        scheduler.pause();
+
+        let rows = scheduler.panel_rows(&registry);
+        assert_eq!(panel_row_of(&rows, 8191)["pause_release"], "essential");
+        assert!(panel_row_of(&rows, 8190).get("pause_release").is_none());
+        assert!(panel_row_of(&rows, 8000).get("pause_release").is_none());
+
+        let job = scheduler
+            .freeze_next(&registry)
+            .expect("暂停中 Meta 首载照样出队");
+        assert_eq!(job.dbnum, 8191);
+        assert!(
+            scheduler.freeze_next(&registry).is_none(),
+            "Meta 的增量窗口与设计库行照旧听暂停"
+        );
+        assert!(scheduler.is_paused(), "暂停标志不动");
+    }
+
+    /// ADR-108：暂停中人工点名的 Meta 重新解析照样出队并写明 `manual_reinit`；回退检测排出来的 Meta 重建、
+    /// 设计库的人工重新解析与 Meta 增量窗口照旧听暂停，暂停标志不动。
+    #[test]
+    fn under_pause_a_manual_meta_reinitialize_still_goes() {
+        let (scheduler, registry) = fresh();
+        let meta = |db_type: &str, batch: DiscoveredBatch| DiscoveredBatch {
+            db_type: db_type.into(),
+            phase: DataPhase::Meta,
+            ..batch
+        };
+        let manual = |batch: DiscoveredBatch| DiscoveredBatch {
+            reinit_requested: true,
+            ..batch
+        };
+        scheduler.enqueue_live(&registry, &manual(reinit_found(7997, 0, 50)));
+        scheduler.enqueue_live(&registry, &meta("COMM", found(8190, 30, 31)));
+        scheduler.enqueue_live(&registry, &meta("DICT", reinit_found(8001, 0, 30)));
+        scheduler.enqueue_live(&registry, &meta("SYST", manual(reinit_found(8191, 0, 1512))));
+        scheduler.pause();
+
+        let rows = scheduler.panel_rows(&registry);
+        assert_eq!(panel_row_of(&rows, 8191)["pause_release"], "manual_reinit");
+        for dbnum in [7997, 8190, 8001] {
+            assert!(
+                panel_row_of(&rows, dbnum).get("pause_release").is_none(),
+                "{dbnum}"
+            );
+        }
+
+        let job = scheduler
+            .freeze_next(&registry)
+            .expect("暂停中人工 Meta 重新解析照样出队");
+        assert_eq!(job.dbnum, 8191);
+        assert!(
+            scheduler.freeze_next(&registry).is_none(),
+            "设计库人工重新解析、Meta 回退重建与增量窗口照旧听暂停"
+        );
+        assert!(scheduler.is_paused(), "暂停标志不动");
     }
 
     /// Spec 041 §6：被阶段闸挡着的行在等谁——队里阶段更早、会自己往前走的行，加上协调器记着的更早阶段的

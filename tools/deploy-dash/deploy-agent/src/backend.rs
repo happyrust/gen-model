@@ -141,6 +141,8 @@ pub enum BackendCommand {
     Init { dbnums: Vec<u32>, allow_degraded_rooms: bool },
     /// 重新初始化房间参照模型（`POST /api/v1/rooms/rebuild`）。
     RebuildRooms,
+    /// 重新初始化必备数据（Meta 库，`POST /api/v1/project/meta/reinitialize`）：`None` = 全部。
+    ReinitMeta { dbnums: Option<Vec<u32>> },
     Doctor,
     Configure(ProjectForm),
     ListDbnums,
@@ -175,6 +177,8 @@ pub enum JobKind {
     UpgradeAgent,
     /// 重新初始化房间参照模型。
     RebuildRooms,
+    /// 重新初始化必备数据（Meta 库）。
+    ReinitMeta,
 }
 
 impl JobKind {
@@ -194,6 +198,7 @@ impl JobKind {
             JobKind::Rollback => "回到上一版".into(),
             JobKind::UpgradeAgent => "升级代理".into(),
             JobKind::RebuildRooms => "重新初始化房间模型".into(),
+            JobKind::ReinitMeta => "重新初始化必备数据".into(),
         }
     }
 
@@ -226,6 +231,7 @@ impl JobKind {
             JobKind::Rollback => proto::JobKindName::Rollback,
             JobKind::UpgradeAgent => proto::JobKindName::UpgradeAgent,
             JobKind::RebuildRooms => proto::JobKindName::RebuildRooms,
+            JobKind::ReinitMeta => proto::JobKindName::ReinitMeta,
         }
     }
 

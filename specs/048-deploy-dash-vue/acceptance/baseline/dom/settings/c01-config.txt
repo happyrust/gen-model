@@ -1,0 +1,250 @@
+# #cfg-lock-banner
+<div class="cfg-alert" id="cfg-lock-banner" role="status">
+  <svg aria-hidden="true" class="ico sm">
+    <use href="#i-alert">
+  <span id="cfg-lock-text">
+    "后端配置（DbOption.toml）已生成：保存设置时会同步更新端口、工程参数与数据库连接项；若需使运行中服务生效，请点「保存并重新部署」。 当前有本机服务在运行：「只保存」会被代理拒绝，请先「全部停止」或直接使用「保存并重新部署」。"
+# #cfg-nav
+<nav aria-label="设置分组" class="cfg-nav pill-group" id="cfg-nav">
+  <button aria-pressed="true" class="active pill-btn" data-cfg-goto="general" type="button">
+    "通用"
+  <button aria-pressed="false" class="pill-btn" data-cfg-goto="database" type="button">
+    "数据库"
+  <button aria-pressed="false" class="pill-btn" data-cfg-goto="backend" type="button">
+    "后端"
+  <button aria-pressed="false" class="pill-btn" data-cfg-goto="rs_server" type="button">
+    "rs-server"
+  <button aria-pressed="false" class="pill-btn" data-cfg-goto="frontend" type="button">
+    "前端"
+# #cfg-grp-general
+<section aria-labelledby="cfg-grp-general-t" class="cfg-group" data-cfg-grp="general" id="cfg-grp-general">
+  <header class="cfg-group-head">
+    <span aria-hidden="true" class="svc-ico">
+      <svg class="ico">
+        <use href="#i-gear">
+    <div class="cfg-group-ttl">
+      <h3 id="cfg-grp-general-t">
+        "通用"
+      <span class="cfg-group-sub">
+        "对整套服务都生效的网络与资源护栏"
+  <div class="form-grid">
+    <label for="cfg-loopback">
+      "访问范围"
+    <div class="select-wrap">
+      <select id="cfg-loopback" .value="false">
+        "\n              "
+        <option value="false">
+          "局域网和公网都能访问"
+        "\n              "
+        <option value="true">
+          "只有本机（#）"
+        "\n            "
+  <div class="cfg-section-box" id="cfg-guard-box">
+    <div class="cfg-section-title">
+      "护栏线与端口保护（guard）"
+    <div class="cfg-guard-grid" id="cfg-guard-grid">
+      <div class="cfg-guard-item">
+        <span class="k">
+          "开工内存线"
+        <span class="v">
+          "# GB"
+      <div class="cfg-guard-item">
+        <span class="k">
+          "收摊内存线"
+        <span class="v">
+          "# GB"
+      <div class="cfg-guard-item">
+        <span class="k">
+          "后端上限"
+        <span class="v">
+          "# GB"
+      <div class="cfg-guard-item">
+        <span class="k">
+          "磁盘红线"
+        <span class="v">
+          "# GB"
+      <div class="cfg-guard-item">
+        <span class="k">
+          "保护端口"
+        <span class="v">
+          "无"
+# #cfg-grp-database
+<section aria-labelledby="cfg-grp-database-t" class="cfg-group" data-cfg-grp="database" id="cfg-grp-database">
+  <header class="cfg-group-head">
+    <span aria-hidden="true" class="svc-ico" data-cfg-ico="database">
+      <svg aria-hidden="true" class="ico" viewBox="0 0 24 24">
+        <ellipse cx="#" cy="#" rx="#" ry="#">
+        <path d="MvcsVMcs">
+    <div class="cfg-group-ttl">
+      <h3 id="cfg-grp-database-t">
+        "数据库"
+      <span class="cfg-group-sub">
+        "SurrealDB 的地址、端口与登录账号；后端和 rs-server 都连它"
+    <span class="cfg-group-state" id="cfg-state-database">
+      <span class="ok st-pill">
+        <svg aria-hidden="true" class="ico">
+          <use href="#i-check">
+        "运行中"
+  <div class="form-grid">
+    <label for="cfg-db-host">
+      "数据库 IP"
+    <input id="cfg-db-host" placeholder="默认本机 IP" type="text" .value="#">
+    <label for="cfg-port-db">
+      "数据库端口"
+    <input id="cfg-port-db" max="#" min="#" placeholder="如 #" type="number" .value="#">
+    <label for="cfg-db-user">
+      "数据库用户名"
+    <input id="cfg-db-user" placeholder="如 root" type="text" .value="">
+    <label for="cfg-db-pass">
+      "数据库密码"
+    <input autocomplete="new-password" id="cfg-db-pass" placeholder="输入数据库密码（如 root）" type="password" .value="">
+# #cfg-grp-backend
+<section aria-labelledby="cfg-grp-backend-t" class="cfg-group" data-cfg-grp="backend" id="cfg-grp-backend">
+  <header class="cfg-group-head">
+    <span aria-hidden="true" class="svc-ico" data-cfg-ico="backend">
+      <svg aria-hidden="true" class="ico" viewBox="0 0 24 24">
+        <rect height="#" rx="#" width="#" x="#" y="#">
+        <rect height="#" rx="#" width="#" x="#" y="#">
+        <path d="MhMh">
+    <div class="cfg-group-ttl">
+      <h3 id="cfg-grp-backend-t">
+        "后端"
+      <span class="cfg-group-sub">
+        "gen-model 的端口与工程参数，会写进 work/backend/DbOption.toml"
+    <span class="cfg-group-state" id="cfg-state-backend">
+      <span class="ok st-pill">
+        <svg aria-hidden="true" class="ico">
+          <use href="#i-check">
+        "运行中"
+  <div class="form-grid">
+    <label for="cfg-port-be">
+      "后端端口"
+    <input id="cfg-port-be" max="#" min="#" placeholder="如 #" type="number" .value="#">
+  <div class="cfg-sub-title">
+    "工程参数"
+  <div class="form-grid">
+    <label for="cfg-e3d-root">
+      "E#D 根目录"
+    <input id="cfg-e3d-root" placeholder="如 D:\\AVEVA\\Projects\\E#D# 或 \\\\服务器\\共享\\E#D" type="text" .value="D:\\AVEVA\\Projects\\E#D#">
+    <label for="cfg-name">
+      "工程名称"
+    <input id="cfg-name" placeholder="如 AvevaPlantSample" type="text" .value="AvevaMarineSample">
+    <div id="cfg-name-msg" class="field-msg">  （藏着，里面不记）
+    <label for="cfg-dir">
+      "工程子目录（可选）"
+    <input id="cfg-dir" placeholder="留空表示直接使用 E#D 根目录" type="text" .value="">
+    <label for="cfg-code">
+      "工程代号"
+    <input id="cfg-code" placeholder="如 #" type="text" .value="#">
+    <label for="cfg-version">
+      "E#D 版本"
+    <div class="select-wrap">
+      <select id="cfg-version" .value="e#d#">
+        "\n              "
+        <option value="e#d#">
+          "e#d#"
+        "\n              "
+        <option value="e#d#">
+          "e#d#"
+        "\n            "
+    <label for="cfg-mdb">
+      "MDB 名称"
+    <input id="cfg-mdb" placeholder="如 ALL" type="text" .value="ALL">
+  <div id="cfg-rooms">
+    <div class="cfg-sub-title">
+      "房间"
+    <div class="preset-row" style="margin:#px#px">
+      <span class="card-note" style="align-self:center">
+        "快捷预设："
+      <button class="btn-sm" id="cfg-preset-rm" type="button">
+        "标准 -RM 模式（FRMW · 如 R#）"
+      <button class="btn-sm" id="cfg-preset-r-code" type="button">
+        "-R- 编码模式（FRMW · 如 UJA#·#）"
+    <div class="form-grid">
+      <label for="cfg-room-enabled">
+        "房间开关"
+      <label class="check">
+        <input checked="" id="cfg-room-enabled" type="checkbox" .value="on" .checked=true>
+        <span>
+          "本站点有房间（没有房间的站点关掉）"
+      <label for="cfg-room-keywords">
+        "房间名称关键字"
+      <input id="cfg-room-keywords" placeholder="名称里带这些字的节点算房间，多个用逗号隔开，如 -RM" type="text" .value="">
+      <label for="cfg-room-noun">
+        "房间节点类型"
+      <input id="cfg-room-noun" list="cfg-room-noun-list" placeholder="如 FRMW、SBFR（留空按后端默认）" type="text" .value="FRMW">
+      <datalist id="cfg-room-noun-list">  （藏着，里面不记）
+      <label for="cfg-room-panel-depth">
+        "面板搜索层数"
+      <input id="cfg-room-panel-depth" max="#" min="#" placeholder="面板在房间节点下最多搜几层，如 #（留空按后端默认）" type="number" .value="#">
+      <label for="cfg-room-extract-rule">
+        "房间号提取正则"
+      <input id="cfg-room-extract-rule" placeholder="留空按 - 分割取最后一段；填正则如 -R-([^-]+) 或 ([A-Z#-#]+·\\d+)（有捕获组取第 # 组）" type="text" .value="">
+      <label for="cfg-room-name-rule">
+        "房间号命名正则"
+      <input id="cfg-room-name-rule" placeholder="如 ^[A-Z]\\d{#}$ 或 ^[A-Z#-#]+·\\d+$；留空表示不校验房间号" type="text" .value="^[A-Z]\\d{#}$">
+      <div class="field-msg" id="cfg-room-note">
+        "后端当前生效：节点类型 FRMW；房间号须为 # 位大写字母加 # 位数字，如 R#；面板取房间节点下第 # 层。修改房间规则无需重新部署，保存后点「保存并重新初始化房间模型」即可按新规则重建。"
+    <div class="form-actions" style="margin-top:#px">
+      <button id="btn-room-preview" type="button">
+        "预览房间号"
+      <button id="btn-room-save" type="button">
+        "保存房间规则"
+      <button class="primary" id="btn-room-save-reinit" type="button">
+        "保存并重新初始化房间模型"
+      <span class="form-msg" id="cfg-room-save-msg" role="status">
+    <div id="cfg-room-preview" class="cfg-section-box hidden">  （藏着，里面不记）
+  <div id="cfg-drift-box" class="cfg-section-box hidden">  （藏着，里面不记）
+# #cfg-grp-rs_server
+<section aria-labelledby="cfg-grp-rs_server-t" class="cfg-group" data-cfg-grp="rs_server" id="cfg-grp-rs_server">
+  <header class="cfg-group-head">
+    <span aria-hidden="true" class="svc-ico" data-cfg-ico="rs_server">
+      <svg aria-hidden="true" class="ico" viewBox="0 0 24 24">
+        <rect height="#" rx="#" width="#" x="#" y="#">
+        <rect height="#" rx="#" width="#" x="#" y="#">
+        <rect height="#" rx="#" width="#" x="#" y="#">
+        <path d="MvahavMV">
+    <div class="cfg-group-ttl">
+      <h3 id="cfg-grp-rs_server-t">
+        "rs-server"
+      <span class="cfg-group-sub">
+        "rs-plant 服务（含 plant-ui 网页）的监听端口"
+    <span class="cfg-group-state" id="cfg-state-rs_server">
+      <span class="ok st-pill">
+        <svg aria-hidden="true" class="ico">
+          <use href="#i-check">
+        "运行中"
+  <div class="form-grid">
+    <label for="cfg-port-rs">
+      "rs-server 端口"
+    <input id="cfg-port-rs" max="#" min="#" placeholder="如 #" type="number" .value="#">
+# #cfg-grp-frontend
+<section aria-labelledby="cfg-grp-frontend-t" class="cfg-group" data-cfg-grp="frontend" id="cfg-grp-frontend">
+  <header class="cfg-group-head">
+    <span aria-hidden="true" class="svc-ico" data-cfg-ico="frontend">
+      <svg aria-hidden="true" class="ico" viewBox="0 0 24 24">
+        <rect height="#" rx="#" width="#" x="#" y="#">
+        <path d="MhMv">
+    <div class="cfg-group-ttl">
+      <h3 id="cfg-grp-frontend-t">
+        "前端"
+      <span class="cfg-group-sub">
+        "plant#d-web 网页的监听端口"
+    <span class="cfg-group-state" id="cfg-state-frontend">
+      <span class="ok st-pill">
+        <svg aria-hidden="true" class="ico">
+          <use href="#i-check">
+        "运行中"
+  <div class="form-grid">
+    <label for="cfg-port-fe">
+      "前端端口"
+    <input id="cfg-port-fe" max="#" min="#" placeholder="如 #" type="number" .value="#">
+# #view-config .form-actions
+<div class="form-actions" style="margin-top:#px">
+  <button id="btn-room-preview" type="button">
+    "预览房间号"
+  <button id="btn-room-save" type="button">
+    "保存房间规则"
+  <button class="primary" id="btn-room-save-reinit" type="button">
+    "保存并重新初始化房间模型"
+  <span class="form-msg" id="cfg-room-save-msg" role="status">

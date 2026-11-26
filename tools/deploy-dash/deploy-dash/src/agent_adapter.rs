@@ -134,6 +134,7 @@ pub fn to_command(cmd: BackendCommand) -> Option<Command> {
         BackendCommand::RestartService(s) => Command::RestartService(svc_of(s)?),
         BackendCommand::Init { dbnums, allow_degraded_rooms } => Command::Init { dbnums, allow_degraded_rooms },
         BackendCommand::RebuildRooms => Command::RebuildRooms,
+        BackendCommand::ReinitMeta { dbnums } => Command::ReinitMeta { dbnums },
         BackendCommand::Doctor => Command::Doctor,
         BackendCommand::Configure(p) => Command::Configure(model::ProjectForm {
             e3d_root: p.e3d_root,
@@ -224,6 +225,7 @@ fn job_kind(k: model::JobKind) -> agent::JobKind {
         model::JobKind::Rollback => agent::JobKind::Rollback,
         model::JobKind::UpgradeAgent => agent::JobKind::UpgradeAgent,
         model::JobKind::RebuildRooms => agent::JobKind::RebuildRooms,
+        model::JobKind::ReinitMeta => agent::JobKind::ReinitMeta,
     }
 }
 
