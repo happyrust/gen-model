@@ -21,7 +21,7 @@ fn round_trip<T: DeserializeOwned + Serialize>(name: &str) -> T {
 }
 
 /// 端点 → 夹具。新增端点时在这里加一行，`every_fixture_is_covered` 会盯着。
-const COVERED: [&str; 61] = [
+const COVERED: [&str; 63] = [
     "ping.json",
     "info.json",
     "status.json",
@@ -88,6 +88,9 @@ const COVERED: [&str; 61] = [
     "db-query.json",
     "db-query-parse-error.json",
     "db-write-request.json",
+    // 项目管理（ADR-108）
+    "project-meta.json",
+    "project-elements.json",
 ];
 
 #[test]
@@ -155,6 +158,8 @@ fn fixture_constants_match_the_files() {
         ("db-query.json", f::DB_QUERY),
         ("db-query-parse-error.json", f::DB_QUERY_PARSE_ERROR),
         ("db-write-request.json", f::DB_WRITE_REQUEST),
+        ("project-meta.json", f::PROJECT_META),
+        ("project-elements.json", f::PROJECT_ELEMENTS),
     ];
     assert_eq!(pairs.len(), COVERED.len());
     for (name, text) in pairs {
@@ -599,6 +604,58 @@ fn rooms_list_and_room_generation() {
     assert_eq!(json["backend"]["room_generation"], serde_json::json!(r.read.generation));
     let back: StatusSnapshot = decode(&text).unwrap();
     assert_eq!(back, s);
+}
+
+/// 项目管理（`GET /v1/project`、`GET /v1/project/elements`，ADR-108）：样例往返；元素数「数不出来」写出去是 `null`，
+/// 和 0 行分得开；字段少了、多了照样能读；读不到的回答只有 `state` 与 `reason` 有话。
+#[test]
+fn project_meta_and_elements() {
+    let m: ProjectMeta = round_trip("project-meta.json");
+    assert_eq!((m.state.as_str(), m.data_face.as_str(), m.queue_paused), (project_state::OK, "ingest", true));
+    let libs: Vec<(u32, &str)> = m.libraries.iter().map(|l| (l.dbnum, l.db_type.as_str())).collect();
+    assert_eq!(libs, [(8191, "SYST"), (8190, "COMM"), (8002, "DICT")]);
+    let (syst, comm, dict) = (&m.libraries[0], &m.libraries[1], &m.libraries[2]);
+    assert_eq!((syst.file_latest_sesno, syst.applied_sesno, syst.initialized, syst.elements), (1512, 1512, true, Some(47)));
+    assert_eq!(syst.nouns.iter().map(|n| n.rows).sum::<u64>(), 47);
+    assert_eq!(syst.write_state.as_ref().map(|w| w.status.as_str()), Some("finished"));
+    // 暂停中排着的人工重新初始化
+    assert_eq!(comm.queue.len(), 1);
+    assert_eq!((comm.queue[0].intent.as_str(), comm.queue[0].reinit_trigger.as_deref()), ("reinitialize", Some("manual")));
+    // 元素数数不出来和 0 行是两回事，写出去也分得开
+    assert_eq!((comm.elements, dict.elements), (None, Some(0)));
+    assert!(encode(comm).contains(r#""elements":null"#));
+    assert!(encode(dict).contains(r#""elements":0"#));
+    // 从没被任务写过：写状态是 null；首载在跑
+    assert_eq!((dict.initialized, dict.write_state.is_none(), dict.queue[0].state.as_str()), (false, true, "running"));
+
+    // 字段少了照样能读：全是缺省值；新代理多出来的取值原样留成字符串，字段忽略
+    let bare: ProjectMeta = decode("{}").unwrap();
+    assert_eq!(bare, ProjectMeta::default());
+    let odd: ProjectMeta = decode(r#"{"state":"hibernating","brand_new_field":1,"libraries":[{"dbnum":8191,"brand_new_field":2}]}"#).unwrap();
+    assert_eq!((odd.state.as_str(), odd.libraries.len(), odd.libraries[0].elements), ("hibernating", 1, None));
+
+    // 读不到的回答：没有行，往返不变
+    let down = ProjectMeta {
+        schema: SCHEMA,
+        agent_version: "0.1.6".into(),
+        state: project_state::BACKEND_DOWN.into(),
+        reason: "后端没在跑：先一键启动".into(),
+        ..ProjectMeta::default()
+    };
+    let back: ProjectMeta = decode(&encode(&down)).unwrap();
+    assert_eq!(back, down);
+    assert!(back.libraries.is_empty());
+
+    let p: MetaElementPage = round_trip("project-elements.json");
+    assert_eq!((p.dbnum, p.db_type.as_str(), p.noun.as_deref(), p.q.as_deref()), (8191, "SYST", Some("USER"), None));
+    assert_eq!((p.start, p.limit, p.total, p.items.len()), (0, 2, 4, 2));
+    assert_eq!(p.redacted, ["PASSWORD"]);
+    assert!(p.items.iter().all(|r| !r.attributes.contains_key("PASSWORD")));
+    assert_eq!((p.items[0].sesno, p.items[1].sesno), (Some(1500), None));
+    assert_eq!(p.items[0].attributes["TEAM"], serde_json::json!(["8191_3"]));
+    // 库顶的元素没有父
+    let top: MetaElementRow = decode(r#"{"refno":"8191_1","name":"/*","noun":"WORL"}"#).unwrap();
+    assert_eq!((top.owner, top.attributes.len()), (None, 0));
 }
 
 /// 站点清单：默认站点排第一条；读不到的（端口、服务数）写出去是 `null`，和 0 分得开。
