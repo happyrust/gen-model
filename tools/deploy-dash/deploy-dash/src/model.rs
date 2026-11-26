@@ -1082,6 +1082,8 @@ pub enum JobKind {
     UpgradeAgent,
     /// 重新初始化房间参照模型。
     RebuildRooms,
+    /// 重新初始化必备数据（Meta 库，ADR-108）。
+    ReinitMeta,
 }
 
 impl JobKind {
@@ -1100,6 +1102,7 @@ impl JobKind {
             JobKind::Rollback => "回到上一版".into(),
             JobKind::UpgradeAgent => "升级代理".into(),
             JobKind::RebuildRooms => "重新初始化房间模型".into(),
+            JobKind::ReinitMeta => "重新初始化必备数据".into(),
         }
     }
 

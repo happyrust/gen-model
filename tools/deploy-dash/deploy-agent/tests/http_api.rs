@@ -1275,6 +1275,53 @@ async fn mock_rebuild_rooms_reports_stages_and_ready_counts() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// ADR-108：`reinit_meta` 要确认、`dbnums` 可不给；`GET /v1/project` 与元素页在模拟站点上走得通；
+/// 免令牌模式下状态表能看、元素明细要令牌。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reinit_meta_is_a_confirmed_job_and_project_elements_need_a_token() {
+    let root = temp_root("project-meta");
+    let (h, script) = start_scripted(&root).await;
+    let addr = h.local_addr();
+
+    let r = post(addr, "/v1/jobs", r#"{"kind":"reinit_meta"}"#).await;
+    assert_eq!((r.status, r.error()), (409, "confirm_required".to_string()));
+    assert!(script.sent().is_empty(), "没确认就不交给后端");
+    let r = post(addr, "/v1/jobs", r#"{"kind":"reinit_meta","args":{"dbnums":[]},"confirm":true}"#).await;
+    assert_eq!((r.status, r.error()), (400, "bad_request".to_string()), "{}", r.body);
+
+    let r = post(addr, "/v1/jobs", r#"{"kind":"reinit_meta","confirm":true}"#).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let id = r.json::<proto::JobAccepted>().job_id;
+    assert_eq!(script.sent(), vec![BackendCommand::ReinitMeta { dbnums: None }], "不给 dbnums = 全部");
+    finish_script(&script, deploy_agent::JobKind::ReinitMeta);
+    assert_eq!(wait_job(addr, id, 5).await.job.exit_code, Some(0));
+
+    let r = post(addr, "/v1/jobs", r#"{"kind":"reinit_meta","args":{"dbnums":[8191]},"confirm":true}"#).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let id = r.json::<proto::JobAccepted>().job_id;
+    assert_eq!(script.sent().last().cloned(), Some(BackendCommand::ReinitMeta { dbnums: Some(vec![8191]) }));
+    finish_script(&script, deploy_agent::JobKind::ReinitMeta);
+    assert_eq!(wait_job(addr, id, 5).await.job.exit_code, Some(0));
+    h.shutdown().await;
+
+    let mut cfg = test_config(&root);
+    cfg.no_auth = true;
+    let h = start_mock_with(cfg, FixtureName::RunningHealthy).await;
+    let addr = h.local_addr();
+    let meta = call(addr, "GET", "/v1/project", None, None, None).await;
+    assert_eq!(meta.status, 200, "免令牌模式下状态表能看：{}", meta.body);
+    let meta: proto::ProjectMeta = meta.json();
+    assert_eq!(meta.state, proto::project_state::OK);
+    assert!(meta.libraries.iter().any(|l| l.db_type == "SYST"));
+    assert_eq!(call(addr, "GET", "/v1/project/elements?dbnum=8191&noun=USER", None, None, None).await.status, 401, "元素明细免令牌也要令牌");
+    let page: proto::MetaElementPage = get(addr, "/v1/project/elements?dbnum=8191&noun=USER&limit=2").await.json();
+    assert_eq!((page.state.as_str(), page.total, page.items.len()), ("ok", 4, 2));
+    assert_eq!(page.redacted, ["PASSWORD"]);
+    assert_eq!(get(addr, "/v1/project/elements").await.status, 400, "要给 dbnum");
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// 1. 未授权的大请求体在读完请求头后立刻回 401（不等对方发完 8 MiB 体）；
 /// 2. 免令牌模式下 `/v1/fs/probe` 仍要求令牌，且配置了 `browse_roots` 时越界路径回 403；
 /// 3. 单服务热升级/回滚纳入全局 `JobTable` 互斥，另一个任务在跑时回 409 `busy`。
