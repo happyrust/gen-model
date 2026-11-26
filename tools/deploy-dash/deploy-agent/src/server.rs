@@ -15,8 +15,8 @@ use deploy_dash_proto as proto;
 use proto::error_code as code;
 use proto::{
     AgentInfo, ConfigureRequest, DbnumList, DebugFault, DebugFixture, DebugResponse, E3dMdbList, E3dProjectList, ErrorBody, FaultName,
-    FixtureName, FsProbe, JobAccepted, JobArgs, JobDetail, JobKindName, JobList, JobOutput, JobRequest, LogLevel, LogLine, LogSourceName, LogsResponse, Notice, NoticeKind,
-    NoticesResponse, OkResponse, Ping, QueueSwitch, SvcName,
+    FixtureName, FsProbe, JobAccepted, JobArgs, JobDetail, JobKindName, JobList, JobOutput, JobRequest, LogLevel, LogLine, LogSourceName, LogsResponse, MetaElementPage, Notice,
+    NoticeKind, NoticesResponse, OkResponse, Ping, ProjectMeta, QueueSwitch, SvcName, project_state,
 };
 use serde::Serialize;
 use tokio::net::{TcpListener, TcpStream};
@@ -36,7 +36,7 @@ use crate::upgrade_http::{self as upgrade, UpgradeHub, UpgradeRoute};
 use crate::upgrade_key::{self, SignHeaders};
 use crate::upgrade_store as store;
 use crate::watchdog::{self, Watchdog};
-use crate::{AGENT_VERSION, e3d_list, fsx, room_list, sites, stackcfg, svc_upgrade, sys, timefmt};
+use crate::{AGENT_VERSION, e3d_list, fsx, project_meta, room_list, sites, stackcfg, svc_upgrade, sys, timefmt};
 
 const MAX_CONNECTIONS: usize = 128;
 const NOTICE_RING: usize = 200;
@@ -1557,7 +1557,7 @@ fn allowed(segs: &[&str]) -> Option<&'static str> {
         ["v1", "auth", "login"] | ["v1", "auth", "logout"] => "POST",
         ["v1", "auth", "me"] => "GET",
         ["v1", "auth", "password"] => "PUT",
-        ["v1", "ping"] | ["v1", "info"] | ["v1", "status"] | ["v1", "logs"] | ["v1", "logs", _] | ["v1", "notices"] | ["v1", "dbnums"] | ["v1", "rooms"] | ["v1", "config"] | ["v1", "fs", "probe"] | ["v1", "e3d", "projects"] | ["v1", "e3d", "mdbs"] | ["v1", "services", "versions"] => "GET",
+        ["v1", "ping"] | ["v1", "info"] | ["v1", "status"] | ["v1", "logs"] | ["v1", "logs", _] | ["v1", "notices"] | ["v1", "dbnums"] | ["v1", "rooms"] | ["v1", "project"] | ["v1", "project", "elements"] | ["v1", "config"] | ["v1", "fs", "probe"] | ["v1", "e3d", "projects"] | ["v1", "e3d", "mdbs"] | ["v1", "services", "versions"] => "GET",
         ["v1", "jobs"] | ["v1", "sites"] => "GET, POST",
         ["v1", "sites", "new-defaults"] => "GET",
         ["v1", "jobs", _] | ["v1", "jobs", _, "output"] => "GET",
@@ -1652,6 +1652,8 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         ("POST", ["v1", "watchdog", "resume"]) => h_watchdog_resume(sh, site, &req).await,
         ("GET", ["v1", "dbnums"]) => h_dbnums(site).await,
         ("GET", ["v1", "rooms"]) => h_rooms(sh, site, &req).await,
+        ("GET", ["v1", "project"]) => h_project(site).await,
+        ("GET", ["v1", "project", "elements"]) => h_project_elements(site, &req).await,
         ("GET", ["v1", "config"]) => h_config(sh, site).await,
         ("PUT", ["v1", "config", "project"]) => match parse_body::<ConfigureRequest>(&req) {
             Ok(c) => {
@@ -2571,17 +2573,19 @@ async fn handle_upgrade(sh: &Arc<Shared>, req: &mut Request, r: OwnedUpgradeRout
     .unwrap_or_else(|e| err(500, code::INTERNAL, format!("升级处理异常：{e}")))
 }
 
-/// 免令牌模式下照旧要令牌的只读接口：读服务器磁盘的（`/v1/fs/…`、`/v1/e3d/…`）和读站点数据库的（`/v1/db/…`，ADR-109）。
+/// 免令牌模式下照旧要令牌的只读接口：读服务器磁盘的（`/v1/fs/…`、`/v1/e3d/…`）、读站点数据库的（`/v1/db/…`，ADR-109）
+/// 和必备数据库的元素明细（`/v1/project/elements`，SYST 里有 USER 一类账户信息，ADR-108）。
 ///
 /// 按路由的切法分段判断（空段不算），不拿整串去比：不然 `//v1/fs/probe` 这种多写斜杠的写法路由认、这里不认，
-/// 免令牌模式下不带令牌就能读到。
+/// 免令牌模式下不带令牌就能读到。查询串不算在段里；元素明细带站点的写法（`/v1/sites/{站点}/project/elements`）也认。
 fn token_even_when_open(path: &str) -> bool {
-    let mut segs = path.split('/').filter(|s| !s.is_empty());
-    matches!((segs.next(), segs.next()), (Some("v1"), Some("fs" | "e3d" | "db")))
+    let segs: Vec<&str> = path.split('?').next().unwrap_or_default().split('/').filter(|s| !s.is_empty()).collect();
+    matches!(segs.as_slice(), ["v1", "fs" | "e3d" | "db", ..] | ["v1", "project", "elements"] | ["v1", "sites", _, "project", "elements"])
 }
 
 async fn authorized_async(sh: &Arc<Shared>, req: &Request) -> bool {
-    // 免令牌模式只放行状态/日志等只读查看接口；磁盘探测（/v1/fs/probe、/v1/e3d/*）与写接口照旧要令牌。
+    // 免令牌模式只放行状态/日志等只读查看接口；磁盘探测（/v1/fs/probe、/v1/e3d/*）、站点数据库（/v1/db/*）、
+    // 必备数据库的元素明细（/v1/project/elements）与写接口照旧要令牌。
     if sh.cfg.no_auth && req.method == "GET" && !token_even_when_open(&req.path) {
         return true;
     }
@@ -2810,6 +2814,9 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         "dbnums",
         // 有这一项 = 代理有 `GET /v1/rooms`；给不给得出清单看那个端点答复里的 `state`。
         "rooms",
+        // 有这一项 = 代理有 `GET /v1/project`、`GET /v1/project/elements` 与 `reinit_meta` 任务（ADR-108）；
+        // 后端给不给得出看答复里的 `state`。
+        "project",
         "config",
         "config.project",
         "config.services",
@@ -3188,7 +3195,7 @@ fn h_job_cancel(sh: &Shared, site: &Site, req: &Request, id: &str) -> Response {
 /// 哪些任务算危险操作（设计第 10 节第 9 条）：`down`（含 `-Force`）、`stop`、运行中的 `restart`、`init`、`configure`。
 fn needs_confirm(jr: &JobRequest, stack: Option<&crate::backend::StackState>) -> bool {
     match jr.kind {
-        JobKindName::Down | JobKindName::Stop | JobKindName::Init | JobKindName::RebuildRooms | JobKindName::Configure => true,
+        JobKindName::Down | JobKindName::Stop | JobKindName::Init | JobKindName::RebuildRooms | JobKindName::ReinitMeta | JobKindName::Configure => true,
         // 升级类都算危险操作（设计 4.6）。
         JobKindName::Upgrade | JobKindName::Rollback | JobKindName::UpgradeAgent => true,
         JobKindName::Restart => match (stack, jr.args.service) {
@@ -3224,6 +3231,14 @@ fn plan(jr: &JobRequest) -> Result<(String, Vec<BackendCommand>), String> {
             vec![BackendCommand::Init { dbnums: dbnums()?, allow_degraded_rooms: allow }]
         }
         JobKindName::RebuildRooms => vec![BackendCommand::RebuildRooms],
+        // 不给 dbnums = 本项目全部必备数据库；给了就照 init 的规矩校验，是不是 Meta 库由后端判。
+        JobKindName::ReinitMeta => {
+            let dbnums = match jr.args.dbnums {
+                None => None,
+                Some(_) => Some(dbnums()?),
+            };
+            vec![BackendCommand::ReinitMeta { dbnums }]
+        }
         JobKindName::Doctor => vec![BackendCommand::Doctor],
         JobKindName::Configure => {
             let p = jr.args.project.clone().ok_or("要给 args.project（[project] 那几项）")?;
@@ -3236,7 +3251,7 @@ fn plan(jr: &JobRequest) -> Result<(String, Vec<BackendCommand>), String> {
         JobKindName::Upgrade | JobKindName::Rollback | JobKindName::UpgradeAgent => Vec::new(),
         // 新建站点要的不只是任务参数（还有四个端口等服务设置），有它自己的入口，不从这里收
         JobKindName::CreateSite => return Err("新建站点要走 POST /v1/sites，不经 /v1/jobs".into()),
-        JobKindName::Unknown => return Err("不认识这个 kind；可选 up、down、start、stop、restart、init、rebuild_rooms、doctor、configure、preview_update、incremental_update、upgrade、rollback、upgrade_agent".into()),
+        JobKindName::Unknown => return Err("不认识这个 kind；可选 up、down、start、stop、restart、init、rebuild_rooms、reinit_meta、doctor、configure、preview_update、incremental_update、upgrade、rollback、upgrade_agent".into()),
     };
     Ok((label, chain))
 }
@@ -3311,9 +3326,13 @@ async fn submit_job(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request, jr: JobRe
             );
         }
     }
-    if matches!(jr.kind, JobKindName::Init | JobKindName::RebuildRooms) && !site.mock && !stack.as_ref().is_some_and(|s| s.backend_ok()) {
+    if matches!(jr.kind, JobKindName::Init | JobKindName::RebuildRooms | JobKindName::ReinitMeta) && !site.mock && !stack.as_ref().is_some_and(|s| s.backend_ok()) {
         sh.audit(req, &action, args, None, Some(jr.confirm), "backend_down");
-        let message = if jr.kind == JobKindName::RebuildRooms { "后端没在跑：先一键启动，再重新初始化房间模型" } else { "后端没在跑：先一键启动，再生成模型" };
+        let message = match jr.kind {
+            JobKindName::RebuildRooms => "后端没在跑：先一键启动，再重新初始化房间模型",
+            JobKindName::ReinitMeta => "后端没在跑：先一键启动，再重新初始化必备数据",
+            _ => "后端没在跑：先一键启动，再生成模型",
+        };
         return err(409, code::BACKEND_DOWN, message);
     }
     if jr.kind == JobKindName::Init {
@@ -3655,6 +3674,109 @@ async fn h_rooms(sh: &Arc<Shared>, site: &Site, req: &Request) -> Response {
     match stored {
         Some(r) => json(200, &room_list::answer(&r, at, seq)),
         None => json(200, &room_list::timed_out(sh.cfg.rooms_wait_max, seq)),
+    }
+}
+
+/// 后端的端口：快照里后端那一行的端口，没有就按缺省 8022。
+fn backend_port_of(stack: Option<&crate::backend::StackState>) -> u16 {
+    stack
+        .and_then(|s| s.services.iter().find(|svc| svc.svc == SvcName::Backend).map(|svc| svc.port))
+        .filter(|&p| p > 0)
+        .unwrap_or(8022)
+}
+
+/// `GET /v1/project`：必备数据库（Meta 库）的状态表（ADR-108）。进页才读：代理直接问后端
+/// `GET /api/v1/project/meta`，不缓存、不进状态轮询；HTTP 一律 200，读不到时看 `state` 与 `reason`。
+async fn h_project(site: &Site) -> Response {
+    if site.mock {
+        return json(200, &project_meta::mock_meta());
+    }
+    let unavailable = |state: &str, reason: String| ProjectMeta {
+        schema: proto::SCHEMA,
+        agent_version: AGENT_VERSION.into(),
+        state: state.into(),
+        reason,
+        ..ProjectMeta::default()
+    };
+    if site.read_only {
+        return json(200, &unavailable(project_state::NOT_PROVIDED, "这套是只看的部署，不提供项目管理".into()));
+    }
+    let stack = site.stack();
+    if !stack.as_ref().is_some_and(|s| s.backend_ok()) {
+        return json(200, &unavailable(project_state::BACKEND_DOWN, "后端没在跑：先一键启动".into()));
+    }
+    match send_backend_json("GET", backend_port_of(stack.as_ref()), "/api/v1/project/meta", "", Duration::from_secs(30)).await {
+        Ok((status, body)) if (200..300).contains(&status) => match serde_json::from_str::<ProjectMeta>(&body) {
+            Ok(meta) => json(
+                200,
+                &ProjectMeta { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), state: project_state::OK.into(), reason: String::new(), ..meta },
+            ),
+            Err(e) => json(200, &unavailable(project_state::ERROR, format!("后端回的必备数据状态解不开：{e}"))),
+        },
+        Ok((404, body)) if project_meta::backend_message(&body).is_none() => {
+            json(200, &unavailable(project_state::BACKEND_TOO_OLD, "这个版本的后端没有项目管理接口（/api/v1/project/meta），先升级后端".into()))
+        }
+        Ok((status, body)) => json(
+            200,
+            &unavailable(project_state::ERROR, project_meta::backend_message(&body).unwrap_or_else(|| format!("后端回了 HTTP {status}"))),
+        ),
+        Err(e) => json(200, &unavailable(project_state::ERROR, format!("问后端失败：{e}"))),
+    }
+}
+
+/// `GET /v1/project/elements?dbnum=&noun=&q=&start=&limit=`：一个必备数据库在库里的元素一页（ADR-108）。
+/// 免令牌模式也要令牌（[`token_even_when_open`]）。HTTP 一律 200，读不到时看 `state` 与 `reason`。
+async fn h_project_elements(site: &Site, req: &Request) -> Response {
+    let dbnum = match req.query("dbnum").map(str::trim).filter(|v| !v.is_empty()).map(str::parse::<u32>) {
+        Some(Ok(dbnum)) if dbnum > 0 => dbnum,
+        _ => return err(400, code::BAD_REQUEST, "要给 dbnum（正整数）"),
+    };
+    let start = match parse_u64(req, "start") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let limit = match parse_u64(req, "limit") {
+        Ok(v) => v.map(|l| l.clamp(1, project_meta::MAX_PAGE)),
+        Err(r) => return r,
+    };
+    let text = |key: &str| req.query(key).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+    let (noun, q) = (text("noun"), text("q"));
+    if site.mock {
+        let page = project_meta::mock_elements(dbnum, noun.as_deref(), q.as_deref(), start.unwrap_or(0), limit.unwrap_or(project_meta::DEFAULT_PAGE));
+        return json(200, &page);
+    }
+    let unavailable = |state: &str, reason: String| MetaElementPage {
+        schema: proto::SCHEMA,
+        agent_version: AGENT_VERSION.into(),
+        state: state.into(),
+        reason,
+        dbnum,
+        ..MetaElementPage::default()
+    };
+    if site.read_only {
+        return json(200, &unavailable(project_state::NOT_PROVIDED, "这套是只看的部署，不提供项目管理".into()));
+    }
+    let stack = site.stack();
+    if !stack.as_ref().is_some_and(|s| s.backend_ok()) {
+        return json(200, &unavailable(project_state::BACKEND_DOWN, "后端没在跑：先一键启动".into()));
+    }
+    let path = project_meta::elements_path(dbnum, noun.as_deref(), q.as_deref(), start, limit);
+    match send_backend_json("GET", backend_port_of(stack.as_ref()), &path, "", Duration::from_secs(30)).await {
+        Ok((status, body)) if (200..300).contains(&status) => match serde_json::from_str::<MetaElementPage>(&body) {
+            Ok(page) => json(
+                200,
+                &MetaElementPage { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), state: project_state::OK.into(), reason: String::new(), ..page },
+            ),
+            Err(e) => json(200, &unavailable(project_state::ERROR, format!("后端回的元素页解不开：{e}"))),
+        },
+        Ok((404, body)) if project_meta::backend_message(&body).is_none() => {
+            json(200, &unavailable(project_state::BACKEND_TOO_OLD, "这个版本的后端没有项目管理接口（/api/v1/project/meta），先升级后端".into()))
+        }
+        Ok((status, body)) => json(
+            200,
+            &unavailable(project_state::ERROR, project_meta::backend_message(&body).unwrap_or_else(|| format!("后端回了 HTTP {status}"))),
+        ),
+        Err(e) => json(200, &unavailable(project_state::ERROR, format!("问后端失败：{e}"))),
     }
 }
 
@@ -4461,6 +4583,16 @@ mod auth_path_tests {
         }
         for p in ["", "/", "/v1", "/v1/status", "/v1/info", "/v1/logs/fs", "/v1/config", "/fs/probe", "/v2/fs/probe", "/v1/e3dx/projects", "/v1/dbnums"] {
             assert!(!token_even_when_open(p), "{p} 免令牌模式下不要令牌");
+        }
+    }
+
+    #[test]
+    fn project_elements_need_a_token_even_when_reads_are_open() {
+        for p in ["/v1/project/elements", "/v1/project/elements/", "//v1//project/elements", "/v1/sites/b/project/elements", "/v1/project/elements?dbnum=8191"] {
+            assert!(token_even_when_open(p), "{p} 要令牌");
+        }
+        for p in ["/v1/project", "/v1/status", "/v1/rooms", "/v1/sites/b/project", "/v1/project/elementsx"] {
+            assert!(!token_even_when_open(p), "{p} 不算账户明细");
         }
     }
 }

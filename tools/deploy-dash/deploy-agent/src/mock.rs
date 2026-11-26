@@ -651,6 +651,17 @@ impl Sim {
                 self.room_begin();
                 (JobKind::RebuildRooms, Vec::new(), Payload::Rebuild(0))
             }
+            BackendCommand::ReinitMeta { dbnums } => {
+                let what = match &dbnums {
+                    Some(d) => format!("库 {}", d.iter().map(u32::to_string).collect::<Vec<_>>().join("、")),
+                    None => "全部必备数据库".to_string(),
+                };
+                let message = format!("已排进数据队列：{what}按整库重建重新解析（模拟）");
+                self.send(BackendEvent::JobStarted { id, kind: JobKind::ReinitMeta });
+                self.log(LogSourceName::Job, message.clone());
+                self.send(BackendEvent::JobFinished { id, kind: JobKind::ReinitMeta, exit_code: 0, message });
+                return;
+            }
             BackendCommand::PreviewUpdate(dbs) => (JobKind::Update, Vec::new(), Payload::Preview(dbs)),
             BackendCommand::IncrementalUpdate(dbs) => (JobKind::Update, Vec::new(), Payload::Update(dbs)),
             _ => return,

@@ -228,6 +228,8 @@ pub enum JobKindName {
     UpgradeAgent,
     /// 重新初始化房间参照模型（`POST /api/v1/rooms/rebuild`）。
     RebuildRooms,
+    /// 重新初始化必备数据（Meta 库，`POST /api/v1/project/meta/reinitialize`，ADR-108）。
+    ReinitMeta,
     /// 新建站点（规范 042）。不经 `POST /v1/jobs` 提交：由 `POST /v1/sites` 建出来，记在默认站点的任务表里。
     CreateSite,
     #[serde(other)]
@@ -251,6 +253,7 @@ impl JobKindName {
             JobKindName::Rollback => "rollback",
             JobKindName::UpgradeAgent => "upgrade_agent",
             JobKindName::RebuildRooms => "rebuild_rooms",
+            JobKindName::ReinitMeta => "reinit_meta",
             JobKindName::CreateSite => "create_site",
             JobKindName::Unknown => "unknown",
         }

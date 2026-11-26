@@ -13,7 +13,7 @@ pub struct JobRequest {
     pub kind: JobKindName,
     #[serde(default)]
     pub args: JobArgs,
-    /// 危险操作（`down`、`stop`、运行中的 `restart`、`init`、`rebuild_rooms`、`configure`）要 `true`，否则 409 `confirm_required`。
+    /// 危险操作（`down`、`stop`、运行中的 `restart`、`init`、`rebuild_rooms`、`reinit_meta`、`configure`）要 `true`，否则 409 `confirm_required`。
     #[serde(default)]
     pub confirm: bool,
     /// 发起人的备注，原样进审计。
@@ -25,7 +25,8 @@ pub struct JobRequest {
 /// `up`：`no_init`（缺省 true，代理只会跑 `up -NoInit`）；`down`：`force`；
 /// `start` / `stop` / `restart`：`service`（`stop` 还可 `force`）；`init`、`preview_update`、`incremental_update`：`dbnums`；
 /// `init` 还可 `allow_degraded_rooms`（房间模型有缺口时确认继续，代理会给 `stack init` 加上 `-AllowDegradedRooms`）；
-/// `configure`：`project`；`upgrade` / `rollback` / `upgrade_agent`：`upgrade`；`rebuild_rooms` 没有参数。
+/// `configure`：`project`；`upgrade` / `rollback` / `upgrade_agent`：`upgrade`；`rebuild_rooms` 没有参数；
+/// `reinit_meta`：`dbnums` 可不给（= 本项目全部必备数据库），给了只能是 SYST / COMM / MISC / GLB / GLOB / DICT。
 /// `create_site`（不经这个接口提交，是 `POST /v1/sites` 建出来的任务）：`project` 是新站点的工程参数。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobArgs {

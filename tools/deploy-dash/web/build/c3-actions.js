@@ -288,7 +288,7 @@ function clearLogs() {
 // 操作
 // =========================================================================
 const JOB_NAME = { up: '一键启动', down: '全部停止', start: '启动', stop: '停止', restart: '重启', init: '生成模型', doctor: '自检',
-  configure: '保存配置', preview_update: '更新预览', incremental_update: '增量更新', upgrade: '升级', rollback: '回到上一版', upgrade_agent: '升级代理', rebuild_rooms: '重新初始化房间模型' };
+  configure: '保存配置', preview_update: '更新预览', incremental_update: '增量更新', upgrade: '升级', rollback: '回到上一版', upgrade_agent: '升级代理', rebuild_rooms: '重新初始化房间模型', reinit_meta: '重新初始化必备数据' };
 function errWhy(e) {
   if (e && e.status) return /^HTTP \d+$/.test(e.message) ? '服务器返回 ' + e.message : e.message;
   return '连不上 ' + (activeBase ? hostOf(activeBase) : location.host);

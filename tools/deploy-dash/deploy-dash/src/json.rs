@@ -1756,3 +1756,53 @@ mod tests {
         }
     }
 }
+
+/// 「重新初始化必备数据」的回执（`POST /api/v1/project/meta/reinitialize`，与 `/update/execute` 同形）说成一句：
+/// 排上了哪几个库、被阻断的库与原因。排上的行在「增量任务」页看进度。
+pub fn reinit_meta_message(body: &str) -> String {
+    let Ok(j) = Json::parse(body) else {
+        return "已交给后端重新初始化必备数据".to_string();
+    };
+    let mut queued: Vec<u64> = ["enqueued", "merged", "already_covered"]
+        .iter()
+        .flat_map(|key| j.get(key).arr().iter().filter_map(|row| row.get("dbnum").u64()))
+        .collect();
+    queued.sort_unstable();
+    queued.dedup();
+    let blocked: Vec<String> = j
+        .get("blocked")
+        .arr()
+        .iter()
+        .map(|row| {
+            let dbnum = row.get("dbnum").u64().map_or_else(|| "?".to_string(), |d| d.to_string());
+            format!("库 {dbnum}：{}", row.get("reason").text())
+        })
+        .collect();
+    let mut parts = Vec::new();
+    if queued.is_empty() {
+        parts.push("没有排上任何库".to_string());
+    } else {
+        let list = queued.iter().map(u64::to_string).collect::<Vec<_>>().join("、");
+        parts.push(format!("已排进数据队列：库 {list}，进度看「增量任务」"));
+    }
+    if !blocked.is_empty() {
+        parts.push(format!("被阻断：{}", blocked.join("；")));
+    }
+    parts.join("；")
+}
+
+#[cfg(test)]
+mod reinit_meta_tests {
+    use super::reinit_meta_message;
+
+    #[test]
+    fn a_reinit_meta_receipt_reads_as_one_sentence() {
+        let body = r#"{"enqueued":[{"dbnum":8191},{"dbnum":8190}],"merged":[{"dbnum":8001}],"already_covered":[],"blocked":[{"dbnum":8002,"reason":"库类型变更"}],"warnings":[]}"#;
+        assert_eq!(
+            reinit_meta_message(body),
+            "已排进数据队列：库 8001、8190、8191，进度看「增量任务」；被阻断：库 8002：库类型变更"
+        );
+        assert_eq!(reinit_meta_message(r#"{"enqueued":[]}"#), "没有排上任何库");
+        assert_eq!(reinit_meta_message("not json"), "已交给后端重新初始化必备数据");
+    }
+}

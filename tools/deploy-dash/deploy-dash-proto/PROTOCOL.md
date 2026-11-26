@@ -19,6 +19,7 @@
 - 2026-11-23 定稿（Spec 046）：异地协同——`SiteSummary` 多可缺省的 `code`（6.12）；能力名 `collab.v1`、`broker.v1`（3.2）；`/v1/collab/*` 转发、`/v1/collab/group`、`/v1/broker/*`（6.14）；错误码 `collab_unsupported`、`broker_not_installed`、`broker_port_taken`；夹具 `collab-forward.json`、`collab-group.json`、`collab-group-put.json`、`broker-status.json`、`broker-start.json`、`broker-account-put.json`、`broker-account-delete.json`。名字以规范 046 第 8.3 节为准。
 - 2026-11-24 只加（`schema` 仍是 1，Spec 047）：能力名 `collab.activity.v1`（3.2，每个站点都报）；`GET /v1/collab/activity`（6.14，查询参数 `recent`，超时 10 秒，不记审计，应答 `data` 同规范 047 第 4.1 节）；夹具 `collab-activity.json`。
 - 2026-11-26 只加（`schema` 仍是 1，ADR-109）：数据管理——新端点 `/v1/db/*`（6.15）；能力名 `db.v1`、`db.write.v1`（3.2）；错误码 `db_write_disabled`（403）；审计动作 `db.query`、`db.write`（第 7 节）；`agent.toml` 多 `db_write`（缺省 `true`）；夹具 `db-info.json`、`db-tables.json`、`db-table.json`、`db-records.json`、`db-count.json`、`db-record.json`、`db-query-request.json`、`db-query.json`、`db-query-parse-error.json`、`db-write-request.json`。
+- 2026-11-26 只加（`schema` 仍是 1，ADR-108）：新端点 `GET /v1/project`、`GET /v1/project/elements`（6.16）；任务种类 `reinit_meta`（5.1）；`caps` 多 `project`（3.2）；队列行的 `pause_release` 多一个取值 `manual_reinit`（人工点名的必备数据重新初始化，增量同步暂停时照样执行）。
 - 文中主机一律写 `<服务器地址>`，没有真实地址、口令、令牌。
 
 ---
@@ -111,6 +112,8 @@
 | `POST /v1/queue/pause`、`/v1/queue/resume` | 增量同步关 / 开 | `QueueSwitch` | `queue-switch.json` |
 | `GET /v1/dbnums` | 库列表 | `DbnumList` | `dbnums.json` |
 | `GET /v1/rooms?fresh=` | 房间清单（按需读，不进状态轮询）〔新增〕 | `RoomList` | `rooms.json` |
+| `GET /v1/project` | 必备数据库的状态表（按需读，不进状态轮询）〔新增〕 | `ProjectMeta` | — |
+| `GET /v1/project/elements?dbnum=&noun=&q=&start=&limit=` | 必备数据库在库里的元素一页（免令牌模式也要令牌）〔新增〕 | `MetaElementPage` | — |
 | `GET /v1/config` | 配置摘要（白名单字段） | `ConfigSummary` | `config.json` |
 | `PUT /v1/config/project` | 改 `[project]`，然后自动 `doctor` | 202 `JobAccepted` | `configure-request.json`（请求） |
 | `PUT /v1/config/services` | 改服务端口与 `loopback_only` / `stack.name` / 房间开关与关键字，同步 `work\*\DbOption.toml` | 200 `OkResponse` | — |
@@ -173,7 +176,7 @@
 
 `AgentInfo`：`agent`、`instance`（这次运行的标识，`<启动时刻>-<进程号>`；变了 = 代理重启过）、`name`、`root`、`stack_version`、`agent_started_at`、`listen`（实际在听的地址）、`caps`、`backend`（「真实服务（stack）」/「模拟数据」，同 `StackDriver::source_label`）、`mock`。
 
-`caps` 现有：`status.long_poll`、`status.summary`、`logs`、`logs.wait`、`notices`、`jobs`、`jobs.output`、`jobs.cancel`、`queue`、`dbnums`、`rooms`（有 `GET /v1/rooms`；给不给得出清单看那个端点答复里的 `state`，见 6.11）、`config`、`config.project`、`config.services`、`services.versions`、`services.push`、`fs.probe`、`refresh`、`upgrade.v1`、`upgrade.skip_installed`（收升级清单时只要这次要换、盘上又没有的内容，现状里多给 `installed_sha256`、`release_json_sha256`，见 `docs/UPGRADE-DESIGN.md` 4.1、4.4）；当后端支持单服务停起时含 `jobs.stop_single`；mock 身份另有 `debug.fault`、`debug.fixture`；管得了多个站点的代理另有 `sites.v1`（6.12）；有服务守护的代理另有 `watchdog.v1`（6.13，每个站点都报）；有异地协同转发的代理另有 `collab.v1`（6.14，每个站点都报）；有协同实况转发的代理另有 `collab.activity.v1`（6.14，每个站点都报，不进只对默认站点开放的那一组）；托管 mosquitto 的代理另有 `broker.v1`（6.14，只在默认站点的 `/v1/info` 报，带着别的站点来问时拿掉）；有数据管理的代理另有 `db.v1`（6.15，每个站点都报），开着写模式的另有 `db.write.v1`（6.15，`agent.toml` 的 `db_write = false` 时不报）。老面板据此知道新代理多了什么。
+`caps` 现有：`status.long_poll`、`status.summary`、`logs`、`logs.wait`、`notices`、`jobs`、`jobs.output`、`jobs.cancel`、`queue`、`dbnums`、`rooms`（有 `GET /v1/rooms`；给不给得出清单看那个端点答复里的 `state`，见 6.11）、`project`（有 `GET /v1/project`、`GET /v1/project/elements` 与任务 `reinit_meta`；后端给不给得出看答复里的 `state`，见 6.16）、`config`、`config.project`、`config.services`、`services.versions`、`services.push`、`fs.probe`、`refresh`、`upgrade.v1`、`upgrade.skip_installed`（收升级清单时只要这次要换、盘上又没有的内容，现状里多给 `installed_sha256`、`release_json_sha256`，见 `docs/UPGRADE-DESIGN.md` 4.1、4.4）；当后端支持单服务停起时含 `jobs.stop_single`；mock 身份另有 `debug.fault`、`debug.fixture`；管得了多个站点的代理另有 `sites.v1`（6.12）；有服务守护的代理另有 `watchdog.v1`（6.13，每个站点都报）；有异地协同转发的代理另有 `collab.v1`（6.14，每个站点都报）；有协同实况转发的代理另有 `collab.activity.v1`（6.14，每个站点都报，不进只对默认站点开放的那一组）；托管 mosquitto 的代理另有 `broker.v1`（6.14，只在默认站点的 `/v1/info` 报，带着别的站点来问时拿掉）；有数据管理的代理另有 `db.v1`（6.15，每个站点都报），开着写模式的另有 `db.write.v1`（6.15，`agent.toml` 的 `db_write = false` 时不报）。老面板据此知道新代理多了什么。
 
 ### 3.3 `GET /v1/status?since=<seq>&summary=0|1`
 
@@ -258,6 +261,7 @@
 | `stop` | `{ "service": …, "force": false }` | `StopService` | **是** |
 | `restart` | `{ "service": … }` | `RestartService` | 服务在跑时**是** |
 | `init` | `{ "dbnums": [u32…] }`（1–2000 个正整数） | `Init` | **是** |
+| `reinit_meta` | `{ "dbnums": [u32…] }`（可省 = 本项目全部必备数据库；给了是 1–2000 个正整数，是不是必备数据库由后端判） | `ReinitMeta { dbnums }`〔新增〕 | **是** |
 | `doctor` | `{}` | `Doctor` | 否 |
 | `configure` | `{ "project": { … } }` | `Configure`，成功后接着 `Doctor` | **是** |
 | `preview_update` | `{ "dbnums": […] }` | `PreviewUpdate`〔新增〕 | 否 |
@@ -270,7 +274,7 @@
 
 任务种类还有一种 `create_site`（新建站点），不从这里收：它要的不只是任务参数（还有四个端口等服务设置），入口是 `POST /v1/sites`（6.12.1）。`POST /v1/jobs` 带 `kind = create_site` 回 400 `bad_request`。
 
-危险操作名单按设计第 10 节第 9 条：`down`、`down -Force`、`stop`、运行中的 `restart`、`init`、`configure`、`upgrade`、`rollback`、`upgrade_agent`；`up`、`start`、`doctor`、队列开关只记审计。**没带 `confirm: true` 回 409 `confirm_required`**〔出入：设计 4.4 写的是 400，按派工改成 409〕，也进审计（`result = confirm_required`）。
+危险操作名单按设计第 10 节第 9 条：`down`、`down -Force`、`stop`、运行中的 `restart`、`init`、`reinit_meta`、`configure`、`upgrade`、`rollback`、`upgrade_agent`；`up`、`start`、`doctor`、队列开关只记审计。**没带 `confirm: true` 回 409 `confirm_required`**〔出入：设计 4.4 写的是 400，按派工改成 409〕，也进审计（`result = confirm_required`）。
 
 代理先在自己这里判断，判过了才交给后端（`BackendCommand`），顺序：
 
@@ -278,7 +282,7 @@
 2. 危险操作没带 `confirm` → 409 `confirm_required`。
 3. `configure` 时尚未采到首份快照或有服务在跑（任一 `pid` 不是 0）→ 409 `services_running`。
 4. `stop`、运行中的 `restart`：后端声明不支持单服务停止（`AgentBackend::can_stop_single_service()` 为 false）→ 501 `not_supported`；真实模式下若后端支持单服务停止但依赖该服务的上游服务（`dependents(svc)`）仍在运行且未传 `force: true` → 409 `services_running`。
-5. 真实后端、`init` 时后端没在跑 → 409 `backend_down`。
+5. 真实后端、`init` / `reinit_meta` 时后端没在跑 → 409 `backend_down`。
 6. 升级类任务（`upgrade`、`rollback`、`upgrade_agent`）：先过签名这一关（有升级密钥时校验 `X-Upgrade-*` HMAC 签名；没有密钥时看 `require_key`，见 6.8；不过回 `403`），再检查参数 / 会话就绪（`400`）或回滚备份是否存在（`409 nothing_to_rollback`）。
 7. 同一时刻只跑一个任务：已有 `queued` / `running` 的 → 409 `busy`，带 `busy_job_id`。
 8. 收下：代理编号（重启后接着编）、写结果文件、交给后端（或起后台线程执行升级）、记审计 → **202 `JobAccepted`** `{ job_id, job }`。
@@ -663,8 +667,6 @@ Spec 045。stack 管的服务被外部关掉（记录还在、进程没了：`st
 
 老代理没有这一节：不报 `watchdog.v1`，快照里没有 `watchdog`，这三个端点回 404。
 
----
-
 ### 6.14 异地协同：`/v1/collab/*`、`/v1/collab/group`、`/v1/broker/*`〔新增，2026-11-23 定稿〕
 
 规范 046 第 8.3 节，实况见规范 047 第 4 节。三样能力：
@@ -799,6 +801,27 @@ ADR-109。网页的「数据管理」页照 Surrealist 浏览站点库里的表�
 
 ---
 
+### 6.16 项目管理：`GET /v1/project`、`GET /v1/project/elements`〔新增〕
+
+网页「项目管理」页用（ADR-108）。必备数据库就是 Meta 阶段的库：SYST / COMM / MISC / GLB / GLOB / DICT。两条都是**进页才读**：代理直接问自己的后端
+（`GET /api/v1/project/meta`、`GET /api/v1/project/meta/{dbnum}/elements`），不缓存、不进状态轮询，状态的 `seq` 不变。模拟站点给一份内置样例。
+
+- `GET /v1/project` → `ProjectMeta { schema, agent_version, state, reason, project, mdb, namespace, data_face, queue_paused, libraries[], warnings[] }`；
+  `libraries[]` 是 `MetaLibRow { dbnum, db_type, project, file_name, file_path, file_latest_sesno, applied_sesno, applied_sesno_time, initialized,
+  write_state, queue[], excluded, excluded_reason, excluded_detail, elements, nouns[] }`，字段含义同后端接口文档 §4.7.4。
+- `GET /v1/project/elements?dbnum=<库号>&noun=&q=&start=&limit=` → `MetaElementPage { schema, agent_version, state, reason, dbnum, db_type, noun, q,
+  start, limit, total, items[], redacted[] }`；`items[]` 是 `MetaElementRow { refno, name, noun, sesno, owner, attributes }`。`limit` 缺省 50、上限 500；
+  口令一类的属性后端不出，键名列在 `redacted`。没给 `dbnum` 或不是正整数回 400。
+- **状态码**：读得出读不出都是 200，看 `state`（取值见 `project_state`：`ok`、`backend_down`、`backend_too_old`、`not_provided`、`error`）与 `reason`。
+  后端对不认识的路由回空体 404 → `backend_too_old`；后端带着话的 404（登记表里没有这个库）→ `error`，那句话放在 `reason`。
+- **鉴权**：`/v1/project` 与其余只读接口一样；`/v1/project/elements` 在免令牌模式（6.10）下也要令牌（SYST 里有 USER 一类账户信息），
+  带站点的写法同样。只认 `GET`，其余方法 405 并带 `Allow: GET`。
+- **重新初始化**走任务 `reinit_meta`（5.1）：代理交给后端 `POST /api/v1/project/meta/reinitialize`，排进数据队列就算这个任务做完，
+  结果句说排上了哪几个库、哪些被阻断；每个库的进度在状态的 `jobs_summary.rows[]` 里看（行上 `pause_release = manual_reinit` 表示增量同步暂停中照样执行）。
+- **新旧混用**：老代理没有这两个端点（404），`caps` 里也没有 `project`，客户端据此写「面板服务版本较旧」；老代理收到 `reinit_meta` 回 400（`kind` 不认识）。
+
+---
+
 ## 7. 安全（服务端）
 
 - **监听**：`<根>\run\gui\agent.toml` 的 `listen`，**缺省 `127.0.0.1:8600`**；远程要显式改成 `0.0.0.0:8600` 或某块网卡的地址（命令行 `--listen` 优先）。端口不许在保护名单里（本机已知别人的端口 + stack.toml `[guard] protect_ports`）。按安装根取名的单实例互斥量，一次拿两个：`Global\AiosDeployDashAgent-<根路径 SHA-256 前 16 位>`（整台机器一个，开机时起在会话 0 的代理和登录后起的互相看得见）和同一哈希的 `Local\…`（老代理只认它，升级交接时新老互相认得）；拿不全就都放，打开时被拒绝访问也算已占。第二个实例退出码 2。
@@ -816,6 +839,9 @@ ADR-109。网页的「数据管理」页照 Surrealist 浏览站点库里的表�
 `deploy_agent::AgentBackend` 和面板的 `StackDriver` 一一对应：`start(sink: EventSink)` ↔ `start(events)`，`send(BackendCommand)` ↔ `send(Command)`，`shutdown()` ↔ `shutdown(keep_services)`（服务一律留着），`label()` ↔ `source_label()`，`is_mock()` ↔ `!is_real()`；另有带缺省实现的 `can_stop_single_service()`（缺省 true；真实驱动适配器在受控 `dependents` 检查下同样可放开）。`BackendEvent` 与 `UiEvent` 同名同序，`BackendCommand` 与 `Command` 同名同序，`deploy_agent::JobKind` 对 `model::JobKind`。入口：`run_agent(AgentConfig, Box<dyn AgentBackend>)`（阻塞，已有实例时返回 `AlreadyRunning`），`start_agent(…)`（异步，返回 `AgentHandle`，单测和嵌入用）。
 
 `BackendCommand::ListRooms` ↔ `BackendEvent::Rooms(RoomsRead)`〔新增〕：每个命令必有一个事件，读不到也要回（带 `state` 和原因）；给不出清单的数据来源回 `state = not_provided`。这个事件不进状态快照，只给 `GET /v1/rooms`（6.11）；代理只在收到那个请求时发这条命令。
+
+`BackendCommand::ReinitMeta { dbnums }` ↔ `Command::ReinitMeta { dbnums }`〔新增〕：`dbnums` 为 `None` 是全部必备数据库；完事以一对
+`JobStarted` / `JobFinished { kind: ReinitMeta }` 回来。两条只读接口不走命令：代理直接问后端（6.16）。
 
 ---
 
