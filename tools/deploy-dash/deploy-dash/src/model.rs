@@ -172,6 +172,22 @@ pub struct BackendHealth {
     pub room_rule: Option<RoomRule>,
     /// 最近一次「重新初始化房间模型」的回执摘要；没做过、或老后端不报。
     pub room_reinit: Option<RoomReinit>,
+    /// 必备数据（SYST 等）启动入库的结论（健康接口 `essential_data.verdict`）：`ready` / `loading` / `failed` / `off`；
+    /// 空串 = 老后端没有这一格。取值同代理协议的 `essential_verdict`。
+    pub essential_verdict: String,
+    /// 后端给的那句原因（最多 600 字）。
+    pub essential_reason: String,
+    /// 逐库的计数；后端没报是 `None`。
+    pub essential_counts: Option<EssentialCounts>,
+}
+
+/// 必备数据逐库的计数（健康接口 `essential_data` 的 `total` / `reached` / `failed` / `behind`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EssentialCounts {
+    pub total: u32,
+    pub reached: u32,
+    pub failed: u32,
+    pub behind: u32,
 }
 
 impl BackendHealth {

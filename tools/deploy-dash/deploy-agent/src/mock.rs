@@ -1412,6 +1412,9 @@ impl Sim {
                 requests_total: Some(self.requests),
                 queue_paused: self.paused,
                 storage_caught_up: !mock_storage_fail,
+                // 必备数据（SYST 等）：模拟的站点起来就是入好了的。
+                essential_verdict: "ready".into(),
+                essential_counts: Some(proto::EssentialCounts { total: 9, reached: 9, failed: 0, behind: 0 }),
                 ..Default::default()
             };
             self.apply_room(&mut health);

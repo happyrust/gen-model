@@ -145,6 +145,7 @@ function qStatus(r, paused, next) {
     const tip = r.pause_release === 'prerequisite' ? '节点带出的库要用到它：增量同步暂停时照样出队'
       : r.pause_release === 'essential' ? '系统库、字典库还没入过库：增量同步暂停时也先把它们放进库里'
       : r.pause_release === 'manual_reinit' ? '在「项目管理」里点的重新初始化必备数据：增量同步暂停时照样执行'
+      : r.pause_release === 'startup' ? '启动时把必备数据库追到文件的最新会话：增量同步暂停时也照做'
       : '有人在模型里点了缺数据的节点：增量同步暂停时照样出队';
     return { word: '放行', tone: 'accent', sub: sub || (next ? '下一个跑' : ''), tip };
   }

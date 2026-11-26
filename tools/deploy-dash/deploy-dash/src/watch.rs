@@ -524,6 +524,7 @@ fn backend_health(j: &Json) -> BackendHealth {
         ..Default::default()
     };
     crate::json::RoomSnap::from_health(j).apply(&mut health);
+    crate::json::EssentialSnap::from_health(j).apply(&mut health);
     health
 }
 
