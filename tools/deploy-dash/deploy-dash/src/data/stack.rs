@@ -1003,6 +1003,7 @@ impl Worker {
             Command::Doctor => self.run_job(JobKind::Doctor, vec!["doctor".into()], false, false, Vec::new()),
             Command::Init { dbnums, allow_degraded_rooms } => self.begin_init(dbnums, allow_degraded_rooms),
             Command::RebuildRooms => self.begin_rebuild_rooms(),
+            Command::ReinitMeta { dbnums } => self.begin_reinit_meta(dbnums),
             Command::Configure(form) => self.configure(form),
             Command::ListDbnums => {
                 {
@@ -1323,6 +1324,43 @@ try {{
                 self.send(UiEvent::JobFinished { id, kind: JobKind::RebuildRooms, exit_code: 1, message });
             }
         }
+    }
+
+    /// 「重新初始化必备数据」（ADR-108）：交给后端 `POST /api/v1/project/meta/reinitialize`，排进数据队列就算这一趟做完；
+    /// 每个库的进度在「增量任务」页（数据队列）看，不在这里盯。
+    fn begin_reinit_meta(&mut self, dbnums: Option<Vec<u32>>) {
+        if !self.backend_ok {
+            self.fail_job(JobKind::ReinitMeta, "后端没在跑，先一键启动。");
+            return;
+        }
+        if self.job.is_some() {
+            self.notice(NoticeKind::Warning, "另一个任务在跑", "等它结束再重新初始化必备数据。");
+            return;
+        }
+        if let Err(e) = ours_on_port(&self.root, &self.cfg, Svc::Backend) {
+            self.fail_job(JobKind::ReinitMeta, &format!("{e:#}"));
+            return;
+        }
+        let port = self.port(Svc::Backend);
+        let id = self.next_job;
+        self.next_job += 1;
+        self.send(UiEvent::JobStarted { id, kind: JobKind::ReinitMeta });
+        let body = match &dbnums {
+            Some(d) => format!("{{\"dbnums\":[{}]}}", d.iter().map(u32::to_string).collect::<Vec<_>>().join(",")),
+            None => "{}".to_string(),
+        };
+        // 后端入队前要扫一遍工程目录（同人工执行），大工程要十几秒
+        let (exit_code, message) = match http::post(port, "/api/v1/project/meta/reinitialize", &body, Duration::from_secs(60)) {
+            Ok(r) if r.ok() => (0, crate::json::reinit_meta_message(&r.body)),
+            Ok(r) if r.status == 404 && r.body.trim().is_empty() => {
+                (1, "这个版本的后端没有项目管理接口（/api/v1/project/meta/reinitialize），先升级后端".to_string())
+            }
+            Ok(r) => (1, crate::json::conflict_message(&r.body)),
+            Err(e) => (1, format!("POST /api/v1/project/meta/reinitialize 失败：{e:#}")),
+        };
+        self.job_line(message.clone());
+        self.send(UiEvent::JobFinished { id, kind: JobKind::ReinitMeta, exit_code, message });
+        self.wake_poll();
     }
 
     /// 每 1.5 秒看一次健康接口，把阶段写进任务日志，直到这一趟有了结论：成败看这一趟的回执，读不到回执（老后端）

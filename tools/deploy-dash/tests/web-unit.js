@@ -3739,6 +3739,11 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     '1 8001 放行 下一个跑 节点带出 | — 7333 暂停中 巡检 | — 8000 暂停中 人工 | — 7998 挂起 等系统库 7333 巡检');
   eq('增量任务 放行的行高亮、挂起的行标黄', rows.map(r => r.tone).join(','), 'release,,,held');
   eq('增量任务 节点带出的行写系统库走到哪', rows[0].prereq, '系统库 1 / 3');
+  const essential = { dbnum: 8191, state: 'queued', intent: '初始化', since: '2026-11-19T15:49:18+08:00', db_type: 'SYST', start_sesno: 1, end_sesno: 1512,
+    source: 'rescan', pause_release: 'essential' };
+  rows = qx.qTableRows(Object.assign({}, fx, { rows: [run, fx.rows[1], essential] }), now);
+  eq('增量任务 暂停时系统库首载也放行，提示说的是系统库', [line(rows[0]), rows[0].tone, rows[0].status.tip].join(' | '),
+    '1 8191 放行 下一个跑 | release | 系统库、字典库还没入过库：增量同步暂停时也先把它们放进库里');
   const open = Object.assign({}, fx, { paused: false, rows: [run, fx.rows[1], Object.assign({}, fx.rows[2], { waiting_on: [7333, 7334] }), node, fx.rows[3]] });
   rows = qx.qTableRows(open, now);
   eq('增量任务 没暂停：按原顺序编位次，节点带出也只是排队', rows.map(line).join(' | '),

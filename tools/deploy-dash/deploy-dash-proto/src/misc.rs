@@ -337,6 +337,143 @@ impl RoomsRead {
     }
 }
 
+/// 一个必备数据库按 noun 的行数。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MetaNounCount {
+    pub noun: String,
+    pub rows: u64,
+}
+
+/// 必备数据库在数据队列里的一行（排队的、在跑的各至多一行）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MetaQueueRow {
+    pub task_id: String,
+    /// `queued` / `running` / `held`。
+    pub state: String,
+    /// `apply_window` / `reinitialize` …
+    pub intent: String,
+    /// `reinitialize` 行才有：`manual` / `rollback`。
+    pub reinit_trigger: Option<String>,
+    pub start_sesno: i64,
+    pub end_sesno: i64,
+}
+
+/// 这个库最近一次写库任务的标记（后端 `dbnum_write_state`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MetaWriteState {
+    /// `writing`（正在写，或上一次死在写库中途）/ `finished`。
+    pub status: String,
+    pub intent: String,
+    pub start_sesno: i64,
+    pub end_sesno: i64,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+}
+
+/// 一个必备数据库（`GET /v1/project` 的一行）。字段同后端 `GET /api/v1/project/meta`。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MetaLibRow {
+    pub dbnum: u32,
+    /// SYST / COMM / MISC / GLB / GLOB / DICT。
+    pub db_type: String,
+    /// 库文件所属的项目；DICT 可以来自 MDB 引用的别的项目。
+    pub project: String,
+    pub file_name: String,
+    pub file_path: String,
+    /// 文件头上此刻的最新会话（读不到时是登记表里上次扫描的观察值，`warnings` 里有一句）。
+    pub file_latest_sesno: i64,
+    /// 库里的应用水位；0 = 没入过库。
+    pub applied_sesno: i64,
+    pub applied_sesno_time: Option<String>,
+    pub initialized: bool,
+    /// 从没被任务写过是 `null`。
+    pub write_state: Option<MetaWriteState>,
+    pub queue: Vec<MetaQueueRow>,
+    pub excluded: bool,
+    pub excluded_reason: Option<String>,
+    pub excluded_detail: Option<String>,
+    /// 库里未删除的元素行数；数不出来是 `null`，不是 0。
+    pub elements: Option<u64>,
+    /// 按 noun 的行数，多的在前。
+    pub nouns: Vec<MetaNounCount>,
+}
+
+/// [`ProjectMeta::state`] 与 [`MetaElementPage::state`] 的取值。
+///
+/// 是字符串不是枚举：将来加新值不用升版本，客户端对不认识的值按「读不到：原因」处理。
+pub mod project_state {
+    /// 读到了（可能是 0 行）。
+    pub const OK: &str = "ok";
+    /// 后端没有运行。
+    pub const BACKEND_DOWN: &str = "backend_down";
+    /// 这个版本的后端没有项目管理接口。
+    pub const BACKEND_TOO_OLD: &str = "backend_too_old";
+    /// 这套部署不提供（只看的部署等）。
+    pub const NOT_PROVIDED: &str = "not_provided";
+    /// 读取出错，原因在 `reason`。
+    pub const ERROR: &str = "error";
+}
+
+/// `GET /v1/project`：必备数据库（SYST / COMM / MISC / GLB / GLOB / DICT）的状态表（ADR-108）。
+/// 代理进页才问后端，不缓存、不进状态轮询；HTTP 状态一律 200，读不到时看 `state` 与 `reason`。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectMeta {
+    pub schema: u32,
+    pub agent_version: String,
+    pub state: String,
+    pub reason: String,
+    pub project: String,
+    pub mdb: String,
+    pub namespace: String,
+    /// `ingest` / `read-through`（读透形态不摄入数据，`libraries` 是空的）。
+    pub data_face: String,
+    pub queue_paused: bool,
+    pub libraries: Vec<MetaLibRow>,
+    pub warnings: Vec<String>,
+}
+
+/// 一个元素（`GET /v1/project/elements` 的一行）。口令一类的属性后端已经隐去。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MetaElementRow {
+    /// `a_b`。
+    pub refno: String,
+    pub name: String,
+    pub noun: String,
+    pub sesno: Option<i64>,
+    /// 父元素的 refno；库顶的元素没有。
+    pub owner: Option<String>,
+    pub attributes: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `GET /v1/project/elements?dbnum=&noun=&q=&start=&limit=`：一个必备数据库在库里的元素一页。
+/// 要登录（免令牌模式也要）：SYST 里有 USER 一类账户信息。HTTP 状态一律 200，读不到时看 `state` 与 `reason`。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MetaElementPage {
+    pub schema: u32,
+    pub agent_version: String,
+    pub state: String,
+    pub reason: String,
+    pub dbnum: u32,
+    pub db_type: String,
+    pub noun: Option<String>,
+    pub q: Option<String>,
+    pub start: u64,
+    pub limit: u64,
+    pub total: u64,
+    pub items: Vec<MetaElementRow>,
+    /// 这一页里被隐去的属性键名。
+    pub redacted: Vec<String>,
+    /// 这一页里值太长、只给了开头的属性键名（数组前 64 项、字符串前 2000 字）。
+    pub truncated: Vec<String>,
+}
+
 /// `POST /v1/queue/pause|resume` 的应答。`paused` 是后端确认后的状态；
 /// 代理 20 秒内没等到确认时 `pending: true`、`paused: null`，结果看之后的快照。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -478,4 +615,6 @@ pub mod error_code {
     pub const BROKER_NOT_INSTALLED: &str = "broker_not_installed";
     /// 409：broker 要听的端口被别的进程占着。
     pub const BROKER_PORT_TAKEN: &str = "broker_port_taken";
+    /// 403：这台代理关掉了数据管理的写模式（`agent.toml` 的 `db_write = false`）。
+    pub const DB_WRITE_DISABLED: &str = "db_write_disabled";
 }

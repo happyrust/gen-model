@@ -1,0 +1,13 @@
+# #log-view .log-line
+<div class="log-line" data-i="#">
+  <span class="t">
+    "# "
+  <span class="lv">
+    "INFO "
+  <span class="x">
+    <mark>
+      "代理启动"
+    "（不带界面库的 exe）：PID #，根 D:\\work\\plant-code\\old\\wt#-dash-vue\\gen-model\\tools\\deploy-dash\\target\\test-run\\mock，听 #，模拟数据"
+# #log-count
+<span class="log-count" data-tip="页面里只留最近 # 行。" id="log-count">
+  "# / # 行"

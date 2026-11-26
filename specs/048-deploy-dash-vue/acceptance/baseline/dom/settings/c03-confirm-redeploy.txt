@@ -1,0 +1,13 @@
+# #confirm-modal .modal
+<div class="modal">
+  <div class="modal-head">
+    <h2 id="confirm-title">
+      "保存并重新部署？"
+  <div class="modal-body">
+    <p class="modal-desc pre" id="confirm-body">
+      "会先停止所有在运行的本机服务，写入端口和工程配置并自检，然后重新启动全套服务。"
+  <div class="modal-foot">
+    <button id="confirm-cancel">
+      "取消"
+    <button class="danger-solid" id="confirm-ok">
+      "保存并重新部署"

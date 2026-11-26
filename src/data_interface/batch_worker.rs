@@ -1227,6 +1227,17 @@ async fn run_batch_worker(mgr: Arc<AiosDBManager>) {
                 log::error!("{msg}");
                 eprintln!("{msg}");
             }
+        } else if scheduler.is_paused()
+            && crate::data_interface::initialization_phase::InitializationCoordinator::global()
+                .rescan_requested()
+        {
+            // 暂停中放行的 Meta 首载（ADR-107）跑完，初始化停在「等重扫」：换阶段这一轮照做（重扫只入队，
+            // 暂停照旧只挡出队），不然启动卡在「等 Meta → Design 数据清单」；空闲轮其余的活照旧不做。
+            if let Err(reason) = isolate_panic(rescan_for_phase_or_scope(&mgr)).await {
+                let msg = format!("暂停中为换阶段做重扫时 panic，已隔离，worker 继续: {reason}");
+                log::error!("{msg}");
+                eprintln!("{msg}");
+            }
         }
         scheduler.wait_for_work(IDLE_WAKE).await;
     }
@@ -9412,6 +9423,30 @@ mod tests {
         assert!(
             body.contains("idle_panic_ledger().clear_streak()"),
             "停跑必须带复活路径，否则一次确定性 panic 就是永久停摆: {body}"
+        );
+    }
+
+    /// ADR-107：暂停中放行的 Meta 首载跑完，初始化停在「等重扫」；主循环在「暂停且协调器要重扫」时做这一轮，
+    /// 否则启动卡在「等 Meta → Design 数据清单」。只看不取：取走留给重扫本身。
+    #[test]
+    fn a_requested_phase_rescan_runs_under_pause() {
+        let source = include_str!("batch_worker.rs");
+        let main_loop = source
+            .split_once("async fn run_batch_worker(")
+            .expect("run_batch_worker 必须存在")
+            .1
+            .split_once("/// 跑一个可能 panic 的阶段")
+            .expect("worker 主循环之后是 isolate_panic")
+            .0;
+        let branch = main_loop
+            .split_once("} else if scheduler.is_paused()")
+            .expect("暂停且要重扫的分支")
+            .1;
+        assert!(
+            branch.contains(".rescan_requested()")
+                && !branch.contains("take_rescan_requested")
+                && branch.contains("isolate_panic(rescan_for_phase_or_scope(&mgr))"),
+            "暂停且协调器要换阶段重扫时也要做这一轮（只看不取）: {branch}"
         );
     }
 
