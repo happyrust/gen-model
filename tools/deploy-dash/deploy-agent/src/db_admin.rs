@@ -321,6 +321,15 @@ pub(crate) fn records_sql(q: &RecordsQuery, sorted: bool) -> String {
     sql
 }
 
+/// 表计数的语句。带过滤条件时对子查询计数：SurrealDB 2.1.4 的 `count() … WHERE … GROUP ALL` 命中索引时只算索引键上的条件，
+/// `pe` 上带了 `dbnum` 就只按库号和类型去数（见 `common.surql` 里 `pe_dbnum_noun` 的注释）。
+pub(crate) fn count_sql(filter: Option<&str>) -> String {
+    match filter {
+        Some(f) => format!("SELECT count() AS count FROM (SELECT id FROM type::table($tb) WHERE ({f})) GROUP ALL;"),
+        None => String::from("SELECT count() AS count FROM type::table($tb) GROUP ALL;"),
+    }
+}
+
 async fn records(site: &Site, q: &RecordsQuery) -> DbRecordsPage {
     let base = DbRecordsPage { table: q.table.clone(), start: q.start, limit: q.limit, ..DbRecordsPage::fresh() };
     if site.mock {
@@ -373,11 +382,7 @@ async fn count(site: &Site, table: &str, filter: Option<&str>) -> DbCount {
         Ok(t) => t,
         Err(e) => return base.mark(e.state(), e.reason()),
     };
-    let mut sql = String::from("SELECT count() AS count FROM type::table($tb)");
-    if let Some(f) = filter {
-        sql.push_str(&format!(" WHERE ({f})"));
-    }
-    sql.push_str(" GROUP ALL;");
+    let sql = count_sql(filter);
     let vars = vec![("tb".to_string(), Cbor::Text(table.to_string()))];
     match db_access::read_rpc(site.root(), &t, &sql, vars, Duration::from_secs(db_limits::COUNT_TIMEOUT_SECS)).await.map(single) {
         Ok(Ok((Cbor::Array(rows), _))) => {
@@ -584,6 +589,16 @@ mod tests {
         q.filter = None;
         q.desc = false;
         assert_eq!(records_sql(&q, true), "SELECT * FROM type::table($tb) ORDER BY name ASC LIMIT $lim START $start;");
+    }
+
+    #[test]
+    fn a_filtered_count_counts_a_subquery_and_a_whole_table_count_stays_plain() {
+        assert_eq!(count_sql(None), "SELECT count() AS count FROM type::table($tb) GROUP ALL;");
+        assert_eq!(
+            count_sql(Some("dbnum = 8191 AND noun = 'USER' AND name = 'NOBODY'")),
+            "SELECT count() AS count FROM (SELECT id FROM type::table($tb) WHERE (dbnum = 8191 AND noun = 'USER' AND name = 'NOBODY')) GROUP ALL;",
+            "直接对表 count() 时，真库上这句得 38（只算了库号和类型），实际 0 行"
+        );
     }
 
     #[test]
