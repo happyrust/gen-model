@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "agent_version": "0.1.0",
+  "state": "ok",
+  "reason": "",
+  "id": "USER:24575_314",
+  "record": {
+    "id": { "$surreal": "record", "q": "USER:24575_314", "v": "USER:24575_314" },
+    "NAME": "SYSTEM",
+    "PASS": "<口令串>",
+    "PASEXT": "<口令扩展>",
+    "TEAM": { "$surreal": "record", "q": "TEAM:24575_2", "v": "TEAM:24575_2" }
+  }
+}

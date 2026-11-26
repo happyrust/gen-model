@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "agent_version": "0.1.0",
+  "state": "ok",
+  "reason": "",
+  "tables": [
+    { "name": "USER", "kind": "normal", "define": "DEFINE TABLE USER TYPE ANY SCHEMALESS PERMISSIONS NONE" },
+    { "name": "pe", "kind": "normal", "define": "DEFINE TABLE pe TYPE ANY SCHEMALESS PERMISSIONS NONE" },
+    { "name": "pe_owner", "kind": "relation", "define": "DEFINE TABLE pe_owner TYPE RELATION IN pe OUT pe SCHEMALESS PERMISSIONS NONE" },
+    { "name": "pe_stats", "kind": "view", "define": "DEFINE TABLE pe_stats TYPE ANY SCHEMALESS AS SELECT count() AS n, noun FROM pe GROUP BY noun PERMISSIONS NONE" }
+  ]
+}

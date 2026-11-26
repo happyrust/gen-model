@@ -236,6 +236,8 @@ pub(crate) struct Site {
     watchdog_save: tokio::sync::Mutex<()>,
     /// 模拟站点的协同状态（规范 046）。真站点的协同走后端，不用这份。
     pub(crate) collab_mock: Mutex<crate::collab::MockState>,
+    /// 模拟站点的样例库（数据管理页，ADR-109），第一次用到时建。真站点连自己的库，不用这份。
+    pub(crate) db_mock: Mutex<Option<crate::db_mock::MockDb>>,
 }
 
 impl Site {
@@ -261,6 +263,7 @@ impl Site {
             watchdog: Mutex::new(watchdog),
             watchdog_save: tokio::sync::Mutex::new(()),
             collab_mock: Mutex::new(crate::collab::MockState::default()),
+            db_mock: Mutex::new(None),
             root,
         }
     }
@@ -276,7 +279,7 @@ impl Site {
 
     /// 代理自己的日志里提到这个站点的事（任务开始、结束之类）时放在最前面的一段：任务号各站点各编各的，不写明分不清。
     /// 安装根这个站点是空的，写出来和只有一个站点时一个样。
-    fn tag(&self) -> String {
+    pub(crate) fn tag(&self) -> String {
         self.name.as_ref().map(|n| format!("站点「{n}」：")).unwrap_or_default()
     }
 
@@ -1546,6 +1549,9 @@ fn allowed(segs: &[&str]) -> Option<&'static str> {
     if let Some(allow) = crate::broker::method_allow(segs) {
         return Some(allow);
     }
+    if let Some(allow) = crate::db_admin::method_allow(segs) {
+        return Some(allow);
+    }
     Some(match segs {
         [] | ["index.html"] | ["dashboard"] => "GET",
         ["v1", "auth", "login"] | ["v1", "auth", "logout"] => "POST",
@@ -1686,6 +1692,8 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
             crate::collab::handle(sh, site, &req, &label).await
         }
         (_, ["v1", "broker", ..]) => crate::broker::handle(sh, &req).await,
+        // 数据管理（ADR-109）：每个站点连自己的库
+        (_, ["v1", "db", ..]) => crate::db_admin::handle(sh, site, &req).await,
         // 自动升级（设计第 4 节）：现状、随机数、会话与清单、传内容、历史
         (_, ["v1", "upgrade", ..]) => {
             let route_res = upgrade::parse_route(m, &segs, |k| req.query(k).map(|s| s.to_string()));
@@ -2563,18 +2571,18 @@ async fn handle_upgrade(sh: &Arc<Shared>, req: &mut Request, r: OwnedUpgradeRout
     .unwrap_or_else(|e| err(500, code::INTERNAL, format!("升级处理异常：{e}")))
 }
 
-/// 会去读服务器磁盘的只读接口（`/v1/fs/…`、`/v1/e3d/…`）：免令牌模式下它们照旧要令牌。
+/// 免令牌模式下照旧要令牌的只读接口：读服务器磁盘的（`/v1/fs/…`、`/v1/e3d/…`）和读站点数据库的（`/v1/db/…`，ADR-109）。
 ///
 /// 按路由的切法分段判断（空段不算），不拿整串去比：不然 `//v1/fs/probe` 这种多写斜杠的写法路由认、这里不认，
 /// 免令牌模式下不带令牌就能读到。
-fn reads_disk(path: &str) -> bool {
+fn token_even_when_open(path: &str) -> bool {
     let mut segs = path.split('/').filter(|s| !s.is_empty());
-    matches!((segs.next(), segs.next()), (Some("v1"), Some("fs" | "e3d")))
+    matches!((segs.next(), segs.next()), (Some("v1"), Some("fs" | "e3d" | "db")))
 }
 
 async fn authorized_async(sh: &Arc<Shared>, req: &Request) -> bool {
     // 免令牌模式只放行状态/日志等只读查看接口；磁盘探测（/v1/fs/probe、/v1/e3d/*）与写接口照旧要令牌。
-    if sh.cfg.no_auth && req.method == "GET" && !reads_disk(&req.path) {
+    if sh.cfg.no_auth && req.method == "GET" && !token_even_when_open(&req.path) {
         return true;
     }
     let auth_hdr = req.header("authorization").map(str::to_string);
@@ -2822,12 +2830,17 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         // 交清单时只要「这次真要换、盘上又没有」的内容（设计 4.4）。面板看到它才敢直接交整份清单。
         proto::CAP_UPGRADE_SKIP_INSTALLED,
         "auth.v1",
+        // 数据管理（ADR-109）：每个站点都报；库连不连得上看 `/v1/db/info` 的 `state`。
+        proto::CAP_DB,
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
     if site.can_stop_single {
         caps.push("jobs.stop_single".to_string());
+    }
+    if sh.cfg.db_write {
+        caps.push(proto::CAP_DB_WRITE.to_string());
     }
     if site.mock {
         caps.extend(["debug.fault".to_string(), "debug.fixture".to_string()]);
@@ -4424,16 +4437,30 @@ mod lan_ip_tests {
 
 #[cfg(test)]
 mod auth_path_tests {
-    use super::reads_disk;
+    use super::token_even_when_open;
 
-    /// 免令牌模式下「读盘的接口照旧要令牌」：路径按路由的切法认，多写斜杠的写法路由认，这里也得认。
+    /// 免令牌模式下「读盘、读库的接口照旧要令牌」：路径按路由的切法认，多写斜杠的写法路由认，这里也得认。
     #[test]
-    fn reads_disk_splits_the_path_the_way_the_router_does() {
-        for p in ["/v1/fs/probe", "/v1/fs/probe/", "//v1/fs/probe", "/v1//fs/probe", "/v1/fs//probe", "/v1/e3d/projects", "/v1/e3d/mdbs", "//v1//e3d//projects/", "/v1/e3d", "/v1/fs"] {
-            assert!(reads_disk(p), "{p} 要令牌");
+    fn the_token_check_splits_the_path_the_way_the_router_does() {
+        for p in [
+            "/v1/fs/probe",
+            "/v1/fs/probe/",
+            "//v1/fs/probe",
+            "/v1//fs/probe",
+            "/v1/fs//probe",
+            "/v1/e3d/projects",
+            "/v1/e3d/mdbs",
+            "//v1//e3d//projects/",
+            "/v1/e3d",
+            "/v1/fs",
+            "/v1/db/tables",
+            "//v1//db//records",
+            "/v1/db",
+        ] {
+            assert!(token_even_when_open(p), "{p} 要令牌");
         }
-        for p in ["", "/", "/v1", "/v1/status", "/v1/info", "/v1/logs/fs", "/v1/config", "/fs/probe", "/v2/fs/probe", "/v1/e3dx/projects"] {
-            assert!(!reads_disk(p), "{p} 不算读盘");
+        for p in ["", "/", "/v1", "/v1/status", "/v1/info", "/v1/logs/fs", "/v1/config", "/fs/probe", "/v2/fs/probe", "/v1/e3dx/projects", "/v1/dbnums"] {
+            assert!(!token_even_when_open(p), "{p} 免令牌模式下不要令牌");
         }
     }
 }
