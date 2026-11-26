@@ -1607,6 +1607,8 @@ plant3d-web 的 `/api/room/*` 与 `/api/room-tree/*` 属于另一套旧后端，
 - 暂停的一个例外（2026-11-19，Spec 041，ADR-011 文末修订、ADR-103 决策 3）：人在节点上确认「先解析保存」（§4.5.4）排进来
   的库，它的排队行带着节点来源标记，暂停时照样出队；阶段早于某条带标记排队行的行（随它带出的系统库）也放行。别的行
   照旧不出队，持久化的暂停标志不改，做完仍是暂停。标记只在内存里，重启后不再放行。被放行的排队行带 `pause_release`（见下）。
+- 暂停的另一个例外（2026-11-26，ADR-107）：Meta 库（SYST / DICT / COMM / MISC / GLB / GLOB）从没应用过的首载窗口
+  暂停时照样出队，`pause_release` 写 `essential`。初始化过的库的增量窗口与回退重建仍听暂停，暂停标志不改。
 - 派发门（2026-11-20，Spec 043 FR-020 – FR-022，ADR-104）：库连接不是「连着并已落定」（§4.1 `sul_db.link` 的
   `state = up` 且 `settled = true`）时一条也不出队。排着的行留在队里、不进失败账，行上写 `waiting_on_link`（见下）；
   落定后照常出队。暂停先于派发门：暂停挡着的行只算暂停，不写 `waiting_on_link`；暂停时照样出队的那几行（上一条）
@@ -1655,7 +1657,7 @@ plant3d-web 的 `/api/room/*` 与 `/api/room-tree/*` 属于另一套旧后端，
 | `data_progress` / `units_done` / `total_units` / `units_failed` | 任务行的入库进度（§4.4「入库进度」）；排着的行没有 |
 | `source` | 这一行是怎么来的：`node_generate`（节点带出，优先；带到整库重建行上也写它）/ `manual` / `rollback`（整库重建行是谁排的，同 `reinit_trigger`）/ `rescan`（重扫发现、还没有真实触发并进来，面板写「巡检」）/ `trigger`（真实触发：保存事件、人工执行、余量续跑） |
 | `origin` / `origin_refno` | 行上有节点来源时：`origin = "node_generate"`，`origin_refno` 是带出它的节点（`a/b`） |
-| `pause_release` | 队列暂停时这一排队行照样出队的缘由：`node_generate`（自己带着节点来源）/ `prerequisite`（阶段早于某条带标记的行）。没暂停、在跑的行都没有 |
+| `pause_release` | 队列暂停时这一排队行照样出队的缘由：`node_generate`（自己带着节点来源）/ `essential`（Meta 库的首载，ADR-107）/ `prerequisite`（阶段早于某条带标记的行）。没暂停、在跑的行都没有 |
 | `waiting_on` | 被阶段闸挡着时在等的库号：队里阶段比它早、还排着或在跑的库（挂起的不算，它们不会自己往前走），加上协调器记着的、挡在它之前的库（失败 / 停放）；没被挡时不写 |
 | `dependency_write_progress` | 任务行的目录依赖写入进度（2026-11-20，Spec 043，§4.4「入库进度」）；排着的行没有 |
 | `waiting_on_link` | 派发门因库连接关着时这一排队行在等什么（2026-11-20，Spec 043 FR-021）：`{reason, since, until}`。`reason` = `unknown`（进程刚起、探活还没回过）/ `down`（断着，`since` 是判断开那一串里第一次没回的时刻）/ `settling`（恢复了、还没落定，`since` 是恢复的时刻，`until` 是落定放行的时刻）；没有时刻的那一格不写。在跑的、挂起的、暂停挡着的行都没有 |

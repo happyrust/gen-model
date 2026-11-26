@@ -800,7 +800,7 @@ pub struct QueueRowExtra {
     /// `waiting_on` 里已经失败或停跑（出现在队列顶层 `blockers` 里）的库号。
     pub waiting_on_blocked: Vec<u32>,
     pub origin_refno: String,
-    /// `node_generate` / `prerequisite`：队列暂停时照样出队。
+    /// `node_generate` / `essential`（Meta 库首载）/ `prerequisite`：队列暂停时照样出队。
     pub pause_release: String,
     pub prerequisites: Option<PrereqProgress>,
     pub progress: Option<RowProgress>,

@@ -5990,15 +5990,11 @@ pub async fn dbnums(
             let (epoch, count) = cache_meta.get(&dbnum).copied().unwrap_or_default();
             object.insert("cache_epoch".into(), json!(epoch));
             object.insert("cached_pe_rows".into(), json!(count));
-            object.insert(
-                "awaiting_manual_initialization".into(),
-                json!(
-                    !crate::options::auto_initialize_new_dbnums()
-                        && object.get("initialized").and_then(Value::as_bool) == Some(false)
-                        && object.get("excluded").and_then(Value::as_bool) != Some(true)
-                        && object.get("not_in_project").and_then(Value::as_bool) != Some(true)
-                ),
+            let awaiting = awaiting_manual_initialization_of(
+                object,
+                crate::options::auto_initialize_new_dbnums(),
             );
+            object.insert("awaiting_manual_initialization".into(), json!(awaiting));
             // 目录库才有这两格；没有依赖行的库整格不写（写 0 读起来像「一个依赖都没有」，那是另一句话）。
             if let Some((sesno, dependency_rows)) = dependency_meta.get(&dbnum).copied() {
                 object.insert("dependency_rows".into(), json!(dependency_rows));
@@ -6276,6 +6272,21 @@ fn annotate_skeleton_status(
 ///
 /// 判定走闭包（库类型、库号 → 原因），让整形逻辑不依赖一份真的范围与监听名单也能测
 /// （与 `annotate_model_source` 同一纪律）。
+/// `/dbnums` 逐行的「等待手动初始化」：与自动发现同一道准入门（Meta 库从不等，ADR-107）；
+/// 被排除的、项目目录里没有文件的库不算等。
+fn awaiting_manual_initialization_of(
+    row: &serde_json::Map<String, Value>,
+    auto_initialize_new_dbnums: bool,
+) -> bool {
+    !crate::data_interface::increment_manager::automatic_discovery_admits(
+        row.get("db_type").and_then(Value::as_str).unwrap_or_default(),
+        row.get("initialized").and_then(Value::as_bool) != Some(false),
+        auto_initialize_new_dbnums,
+        false,
+    ) && row.get("excluded").and_then(Value::as_bool) != Some(true)
+        && row.get("not_in_project").and_then(Value::as_bool) != Some(true)
+}
+
 fn annotate_exclusion(
     rows: &mut [Value],
     exclusion_of: impl Fn(&str, u32) -> Option<crate::data_interface::manual_update::Exclusion>,
@@ -10073,6 +10084,39 @@ mod tests {
             2,
             "两个分支都必须走同一个重扫快照"
         );
+    }
+
+    /// ADR-107：`/dbnums` 的「等待手动初始化」与准入门同口径——从没初始化过的 DICT、SYST 不等，
+    /// DESI 照旧等；开关开着、被排除、目录里没有文件的都不算等。
+    #[test]
+    fn dbnums_never_list_meta_libraries_as_awaiting_manual_initialization() {
+        let row = |db_type: &str, initialized: bool| {
+            json!({
+                "dbnum": 1,
+                "db_type": db_type,
+                "initialized": initialized,
+                "excluded": false,
+                "not_in_project": false,
+            })
+            .as_object()
+            .cloned()
+            .expect("row object")
+        };
+        assert!(awaiting_manual_initialization_of(&row("DESI", false), false));
+        assert!(!awaiting_manual_initialization_of(&row("DESI", true), false));
+        assert!(!awaiting_manual_initialization_of(&row("DESI", false), true));
+        for db_type in ["DICT", "SYST", "COMM"] {
+            assert!(
+                !awaiting_manual_initialization_of(&row(db_type, false), false),
+                "{db_type}"
+            );
+        }
+        let mut excluded = row("DESI", false);
+        excluded.insert("excluded".into(), json!(true));
+        assert!(!awaiting_manual_initialization_of(&excluded, false));
+        let mut missing = row("DESI", false);
+        missing.insert("not_in_project".into(), json!(true));
+        assert!(!awaiting_manual_initialization_of(&missing, false));
     }
 
     #[test]
