@@ -309,16 +309,32 @@ async fn table(site: &Site, name: &str) -> DbTableInfo {
 }
 
 /// 一页记录的语句：表名作变量，列名按标识符写法转义，过滤条件原样括起来拼进去（只读账号兜底）。
+/// 排序时补 `id` 作第二排序键，并列的行翻页才稳。带过滤条件又要排序时先在子查询里过滤、外层排序分页、
+/// 再取这一页的整条记录：SurrealDB 2.1.4 在条件命中的索引上做 `ORDER BY … LIMIT … START` 会先按索引顺序截再排序。
 pub(crate) fn records_sql(q: &RecordsQuery, sorted: bool) -> String {
-    let mut sql = String::from("SELECT * FROM type::table($tb)");
-    if let Some(f) = &q.filter {
-        sql.push_str(&format!(" WHERE ({f})"));
+    let order = q.order.as_ref().filter(|_| sorted).map(|col| {
+        let col = surreal_cbor::table_ident(col);
+        let dir = if q.desc { "DESC" } else { "ASC" };
+        let by = if col == "id" { format!("id {dir}") } else { format!("{col} {dir}, id ASC") };
+        (col, by)
+    });
+    match (&q.filter, order) {
+        (Some(f), Some((col, by))) => {
+            let keys = if col == "id" { col } else { format!("id, {col}") };
+            format!("SELECT * FROM (SELECT {keys} FROM (SELECT {keys} FROM type::table($tb) WHERE ({f})) ORDER BY {by} LIMIT $lim START $start).id;")
+        }
+        (filter, order) => {
+            let mut sql = String::from("SELECT * FROM type::table($tb)");
+            if let Some(f) = filter {
+                sql.push_str(&format!(" WHERE ({f})"));
+            }
+            if let Some((_, by)) = order {
+                sql.push_str(&format!(" ORDER BY {by}"));
+            }
+            sql.push_str(" LIMIT $lim START $start;");
+            sql
+        }
     }
-    if sorted && let Some(col) = &q.order {
-        sql.push_str(&format!(" ORDER BY {} {}", surreal_cbor::table_ident(col), if q.desc { "DESC" } else { "ASC" }));
-    }
-    sql.push_str(" LIMIT $lim START $start;");
-    sql
 }
 
 /// 表计数的语句。带过滤条件时对子查询计数：SurrealDB 2.1.4 的 `count() … WHERE … GROUP ALL` 命中索引时只算索引键上的条件，
@@ -583,12 +599,41 @@ mod tests {
     #[test]
     fn the_records_statement_escapes_names_and_keeps_the_filter_in_parentheses() {
         let mut q = RecordsQuery { table: "pe".into(), start: 50, limit: 50, order: Some("a b".into()), desc: true, filter: Some("noun = 'SITE'".into()) };
-        assert_eq!(records_sql(&q, true), "SELECT * FROM type::table($tb) WHERE (noun = 'SITE') ORDER BY ⟨a b⟩ DESC LIMIT $lim START $start;");
+        assert_eq!(
+            records_sql(&q, true),
+            "SELECT * FROM (SELECT id, ⟨a b⟩ FROM (SELECT id, ⟨a b⟩ FROM type::table($tb) WHERE (noun = 'SITE')) ORDER BY ⟨a b⟩ DESC, id ASC LIMIT $lim START $start).id;"
+        );
         assert_eq!(records_sql(&q, false), "SELECT * FROM type::table($tb) WHERE (noun = 'SITE') LIMIT $lim START $start;");
         q.order = Some("name".into());
         q.filter = None;
         q.desc = false;
-        assert_eq!(records_sql(&q, true), "SELECT * FROM type::table($tb) ORDER BY name ASC LIMIT $lim START $start;");
+        assert_eq!(records_sql(&q, true), "SELECT * FROM type::table($tb) ORDER BY name ASC, id ASC LIMIT $lim START $start;");
+    }
+
+    #[test]
+    fn a_filtered_sort_pages_over_a_subquery_and_sorting_by_id_needs_no_second_key() {
+        let mut q = RecordsQuery {
+            table: "pe".into(),
+            start: 0,
+            limit: 7,
+            order: Some("name".into()),
+            desc: false,
+            filter: Some("dbnum = 8191 AND noun = 'USER'".into()),
+        };
+        assert_eq!(
+            records_sql(&q, true),
+            "SELECT * FROM (SELECT id, name FROM (SELECT id, name FROM type::table($tb) WHERE (dbnum = 8191 AND noun = 'USER')) ORDER BY name ASC, id ASC LIMIT $lim START $start).id;",
+            "直接对表排序分页时，真库上这一页是 DRAFTADMIN…（按索引顺序截的），应为 ACCOM…"
+        );
+        q.order = Some("id".into());
+        q.desc = true;
+        assert_eq!(
+            records_sql(&q, true),
+            "SELECT * FROM (SELECT id FROM (SELECT id FROM type::table($tb) WHERE (dbnum = 8191 AND noun = 'USER')) ORDER BY id DESC LIMIT $lim START $start).id;"
+        );
+        q.filter = None;
+        assert_eq!(records_sql(&q, true), "SELECT * FROM type::table($tb) ORDER BY id DESC LIMIT $lim START $start;");
+        assert_eq!(records_sql(&q, false), "SELECT * FROM type::table($tb) LIMIT $lim START $start;");
     }
 
     #[test]
