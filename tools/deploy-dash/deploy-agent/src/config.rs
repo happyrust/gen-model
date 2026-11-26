@@ -110,9 +110,22 @@ impl Default for UpgradeConfig {
     }
 }
 
-/// 缺省要隐去的字样：口令、令牌一类。
-pub const DEFAULT_REDACT_KEYWORDS: [&str; 10] =
-    ["password", "passwd", "pwd=", "secret", "token", "authorization", "bearer ", "v_password", "口令", "密码"];
+/// 缺省要隐去的字样：口令、令牌与 E3D 用户表口令属性（`PASS` / `PASEXT` / `LCKPSW`，#403）。
+pub const DEFAULT_REDACT_KEYWORDS: [&str; 13] = [
+    "password",
+    "passwd",
+    "pwd=",
+    "pass",
+    "pasext",
+    "psw",
+    "secret",
+    "token",
+    "authorization",
+    "bearer ",
+    "v_password",
+    "口令",
+    "密码",
+];
 
 /// 本机已知别人在用的端口（设计第 6 节、派工单）：代理不许听在这些端口上。
 pub const RESERVED_PORTS: [u16; 20] =
