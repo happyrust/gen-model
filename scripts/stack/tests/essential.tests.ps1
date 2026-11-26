@@ -154,7 +154,7 @@ Test '说法：没有全部入库点名是哪个库、为什么、下一步；�
     $text = Show-Ed $script:EdFailed 52
     Assert-Match $text '✗ 必备数据（SYST 等）没有全部入库' '打叉并说清是什么没过'
     Assert-Match $text 'http://127\.0\.0\.1:51022/api/v1/health 的 essential_data' '说了查的是什么'
-    Assert-Match $text 'SYST 8191（amssys）：入库失败，库里到会话 1456，要到 1512，失败过 3 次' '点名是哪个库、卡在哪'
+    Assert-Match $text 'SYST 8191（amssys）：入库失败，库里到会话 1456，要到 1512，试过 3 次' '点名是哪个库、卡在哪'
     Assert-Match $text '文件被占用' '原样带出后端给的原因'
     Assert-Match $text '下一步' '有下一步'
     Assert-Match $text '「项目管理」页' '下一步：面板里在哪一页'
@@ -170,6 +170,14 @@ Test '说法：没有全部入库点名是哪个库、为什么、下一步；�
     Assert-Match $text '没有被打断' '说了入库没有停'
     Assert-Match $text 'essential_sec = 900' '说了怎么让入口多等'
     Assert-NotMatch $text '重新初始化' '还在入库的时候不让人去点重新初始化'
+
+    # 文件一次都没读出来过的库（启动时被别的程序占着）在等自动重试：后端报的目标会话是 0，不说「要到 0」；
+    # 后端多给的那一格 unreadable_files（认不出库号的系统库文件）不认识也不碍事。
+    $unread = New-EdHealth ('{"verdict":"loading","reason":"还在入库：DICT 5100（retrying）、系统库文件 amscom 读不出头","settled_at":null,"waited_ms":null,"total":2,"reached":1,"failed":0,"behind":0,"libraries":[' + $script:EdLibComm + ',{"dbnum":5100,"db_type":"DICT","project":"AvevaMarineSample","file":"ams5100_0001","target_sesno":0,"file_sesno":0,"applied_sesno":0,"state":"retrying","attempts":2,"reason":"第 2 次读不出，等自动重试：文件头读不出"}],"unreadable_files":[{"file":"amscom","attempts":2}]}')
+    $text = Show-Ed $unread 300
+    Assert-Match $text 'DICT 5100（ams5100_0001）：没入成（入库失败或文件读不出），等自动重试，库里到会话 0，要到哪个会话还不知道（文件没读出来），试过 2 次' '没读出来过的库：不说要到 0'
+    Assert-Match $text '第 2 次读不出' '带出后端给的原因'
+    Assert-Match $text '系统库文件 amscom 读不出头' '认不出库号的系统库文件：后端的原因里点了名，原样带出'
 
     $text = Show-Ed ''
     Assert-Match $text '问不到' '后端没应答：说问不到'
