@@ -93,6 +93,7 @@
         "jobWho",
         "recentFails",
         "svcBusyWord",
+        "essentialLine",
         "splitCleanServiceVersion",
         "compactServiceBuildTag",
         "sameServiceVersion",

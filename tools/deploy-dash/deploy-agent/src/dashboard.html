@@ -7362,6 +7362,24 @@ function svcBusyWord(s, job) {
 	if (job.kind === "down") return s.state === "stopped" ? "" : "停止中";
 	return "";
 }
+function essentialLine(bh) {
+	const v = bh && bh.essential_verdict;
+	if (!v) return null;
+	const c = bh.essential_counts, n = !!(c && c.total > 0);
+	if (v === "ready") return {
+		tone: "ok",
+		text: n ? `必备数据已入库（${c.total} 个库）` : "必备数据已入库"
+	};
+	if (v === "loading") return {
+		tone: "busy",
+		text: n ? `必备数据入库中 ${c.reached}/${c.total}` : "必备数据入库中"
+	};
+	if (v === "failed") return {
+		tone: "bad",
+		text: n ? `必备数据没入库（${c.total} 个库里到了 ${c.reached} 个）` : "必备数据没入库"
+	};
+	return null;
+}
 function splitCleanServiceVersion(raw) {
 	let s = String(raw || "").trim();
 	if (!s || s === "—" || s === "--") return {
@@ -7788,10 +7806,13 @@ function deriveProblems(st, trend, live, ctx) {
 		sub: `超过上限 ${fmtGb(g.max_backend_gb)} GB`
 	});
 	const bh = st.backend;
+	const essFailed = !!(be && be.state === "ok" && bh && bh.essential_verdict === "failed");
 	if (be && be.state === "ok" && bh) {
 		const secs = bh.degraded_sections || [];
-		if (bh.status && bh.status !== "ok" || secs.length) {
-			const why = bh.mdb_closure_status && bh.mdb_closure_status !== "ok" ? "找不到工程目录" : secs[0] || bh.status;
+		const closureBad = bh.mdb_closure_status && bh.mdb_closure_status !== "ok";
+		const onlyEssential = essFailed && !closureBad && !secs.length;
+		if ((bh.status && bh.status !== "ok" || secs.length) && !onlyEssential) {
+			const why = closureBad ? "找不到工程目录" : secs[0] || bh.status;
 			out.push({
 				rank: 5,
 				sev: "warn",
@@ -7807,6 +7828,23 @@ function deriveProblems(st, trend, live, ctx) {
 				}
 			});
 		}
+	}
+	if (essFailed) {
+		const cnt = bh.essential_counts;
+		out.push({
+			rank: 4,
+			sev: "bad",
+			key: "essential",
+			svc: "backend",
+			why: bh.essential_reason || "后端没有给出原因",
+			text: `必备数据没有全部入库 · ${bh.essential_reason || "后端没有给出原因"}`,
+			sub: (cnt && cnt.total > 0 ? `${cnt.total} 个库里到了 ${cnt.reached} 个。` : "") + "修好原因后到「项目管理」页点重新初始化，或重启后端",
+			act: {
+				label: "去项目管理",
+				kind: "view",
+				view: "project"
+			}
+		});
 	}
 	if (be && be.state === "ok" && bh && bh.room_status === "blocked") {
 		const detail = bh.room_error || bh.room_problems && bh.room_problems[0] || "请先重新初始化房间模型";
@@ -13164,7 +13202,8 @@ var useStatusStore = defineStore("status", () => {
 			extLock,
 			busyTip,
 			busy: !!(job || extLock),
-			wd
+			wd,
+			bh: st.backend || null
 		};
 	});
 	/** 当前站点好不好（和结论栏同一个判定）。拿不到状态、或还没读到时是 null，侧栏改用巡检探测到的 */
@@ -23696,9 +23735,9 @@ var _hoisted_42$3 = {
 	id: "up-history-box",
 	class: "field-msg"
 };
-var _hoisted_43$2 = { class: "cell-mono" };
-var _hoisted_44$2 = { class: "up-progress-head" };
-var _hoisted_45$2 = { id: "up-progress-text" };
+var _hoisted_43$3 = { class: "cell-mono" };
+var _hoisted_44$3 = { class: "up-progress-head" };
+var _hoisted_45$3 = { id: "up-progress-text" };
 var _hoisted_46$2 = {
 	id: "up-progress-pct",
 	class: "num"
@@ -24020,7 +24059,7 @@ var UpgradeModal_default = /* @__PURE__ */ defineComponent({
 							]),
 							createBaseVNode("div", _hoisted_42$3, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(v).historyRows, (r, i) => {
 								return openBlock(), createElementBlock("div", { key: i }, [
-									createBaseVNode("span", _hoisted_43$2, toDisplayString(r.when), 1),
+									createBaseVNode("span", _hoisted_43$3, toDisplayString(r.when), 1),
 									_cache[39] || (_cache[39] = createTextVNode(" · ", -1)),
 									createBaseVNode("strong", null, toDisplayString(r.outcome), 1),
 									createTextVNode(" · " + toDisplayString(r.ver) + " · " + toDisplayString(r.message), 1)
@@ -24030,7 +24069,7 @@ var UpgradeModal_default = /* @__PURE__ */ defineComponent({
 						createBaseVNode("div", {
 							id: "up-progress-wrap",
 							class: normalizeClass({ hidden: unref(v).progressHidden })
-						}, [createBaseVNode("div", _hoisted_44$2, [createBaseVNode("span", _hoisted_45$2, toDisplayString(unref(v).progressText), 1), createBaseVNode("span", _hoisted_46$2, toDisplayString(unref(v).progressPct), 1)]), createBaseVNode("div", _hoisted_47$2, [createBaseVNode("div", {
+						}, [createBaseVNode("div", _hoisted_44$3, [createBaseVNode("span", _hoisted_45$3, toDisplayString(unref(v).progressText), 1), createBaseVNode("span", _hoisted_46$2, toDisplayString(unref(v).progressPct), 1)]), createBaseVNode("div", _hoisted_47$2, [createBaseVNode("div", {
 							id: "up-progress-fill",
 							class: "up-progress-fill",
 							style: normalizeStyle(unref(v).progressWidth ? { width: unref(v).progressWidth } : void 0)
@@ -27955,9 +27994,9 @@ var _hoisted_41$2 = {
 	"^style": "max-height:260px"
 };
 var _hoisted_42$2 = { class: "cfg-drift-table" };
-var _hoisted_43$1 = { id: "cfg-room-preview-body" };
-var _hoisted_44$1 = { class: "cell-mono" };
-var _hoisted_45$1 = { class: "cell-mono" };
+var _hoisted_43$2 = { id: "cfg-room-preview-body" };
+var _hoisted_44$2 = { class: "cell-mono" };
+var _hoisted_45$2 = { class: "cell-mono" };
 var _hoisted_46$1 = ["onClick"];
 var _hoisted_47$1 = { key: 2 };
 var _hoisted_48$1 = { class: "num" };
@@ -28276,10 +28315,10 @@ var RoomRulePanel_default = /* @__PURE__ */ defineComponent({
 					createBaseVNode("th", null, "提取的房间号"),
 					createBaseVNode("th", { class: "num" }, "面板数"),
 					createBaseVNode("th", null, "状态")
-				])], -1)), createBaseVNode("tbody", _hoisted_43$1, [p.value.preview.rows ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [(openBlock(true), createElementBlock(Fragment, null, renderList(p.value.preview.rows, (r, i) => {
+				])], -1)), createBaseVNode("tbody", _hoisted_43$2, [p.value.preview.rows ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [(openBlock(true), createElementBlock(Fragment, null, renderList(p.value.preview.rows, (r, i) => {
 					return openBlock(), createElementBlock("tr", { key: i }, [
-						createBaseVNode("td", _hoisted_44$1, toDisplayString(r.name), 1),
-						createBaseVNode("td", _hoisted_45$1, [!r.ok ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createTextVNode(toDisplayString(r.num), 1)], 64)) : r.refno ? (openBlock(), createElementBlock("button", {
+						createBaseVNode("td", _hoisted_44$2, toDisplayString(r.name), 1),
+						createBaseVNode("td", _hoisted_45$2, [!r.ok ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createTextVNode(toDisplayString(r.num), 1)], 64)) : r.refno ? (openBlock(), createElementBlock("button", {
 							key: 1,
 							type: "button",
 							class: "link-btn cell-mono",
@@ -54307,7 +54346,7 @@ function qStatus(r, paused, next) {
 		tip: "后端连不上数据库时不开新批次：排着的行留在队里、不记失败，连上并稳定后按原顺序出队"
 	};
 	if (paused && r.pause_release) {
-		const tip = r.pause_release === "prerequisite" ? "节点带出的库要用到它：增量同步暂停时照样出队" : r.pause_release === "essential" ? "系统库、字典库还没入过库：增量同步暂停时也先把它们放进库里" : r.pause_release === "manual_reinit" ? "在「项目管理」里点的重新初始化必备数据：增量同步暂停时照样执行" : "有人在模型里点了缺数据的节点：增量同步暂停时照样出队";
+		const tip = r.pause_release === "prerequisite" ? "节点带出的库要用到它：增量同步暂停时照样出队" : r.pause_release === "essential" ? "系统库、字典库还没入过库：增量同步暂停时也先把它们放进库里" : r.pause_release === "manual_reinit" ? "在「项目管理」里点的重新初始化必备数据：增量同步暂停时照样执行" : r.pause_release === "startup" ? "启动时把必备数据库追到文件的最新会话：增量同步暂停时也照做" : "有人在模型里点了缺数据的节点：增量同步暂停时照样出队";
 		return {
 			word: "放行",
 			tone: "accent",
@@ -55654,62 +55693,68 @@ var _hoisted_12$5 = {
 	key: 2,
 	class: "st-pill dis"
 };
-var _hoisted_13$5 = { class: "st-pill warn" };
+var _hoisted_13$5 = { class: "st-pill bad" };
 var _hoisted_14$5 = { class: "st-why" };
-var _hoisted_15$5 = { class: "st-pill bad" };
+var _hoisted_15$5 = { class: "st-pill warn" };
 var _hoisted_16$5 = { class: "st-why" };
-var _hoisted_17$5 = { class: "st-pill warn" };
-var _hoisted_18$5 = { class: "st-why" };
-var _hoisted_19$4 = { class: "st-dur" };
-var _hoisted_20$4 = {
-	key: 8,
+var _hoisted_17$5 = {
+	key: 0,
+	class: "st-why"
+};
+var _hoisted_18$5 = { class: "st-pill bad" };
+var _hoisted_19$4 = { class: "st-why" };
+var _hoisted_20$4 = { class: "st-pill warn" };
+var _hoisted_21$4 = { class: "st-why" };
+var _hoisted_22$3 = { class: "st-dur" };
+var _hoisted_23$3 = {
+	key: 10,
 	class: "st-pill off"
 };
-var _hoisted_21$4 = { class: "st-pill off" };
-var _hoisted_22$3 = { class: "st-why" };
-var _hoisted_23$3 = ["data-tip"];
-var _hoisted_24$3 = { class: "col-hist" };
-var _hoisted_25$3 = ["data-tip"];
-var _hoisted_26$3 = {
+var _hoisted_24$3 = { class: "st-pill off" };
+var _hoisted_25$3 = { class: "st-why" };
+var _hoisted_26$3 = ["data-tip"];
+var _hoisted_27$3 = { class: "col-hist" };
+var _hoisted_28$3 = ["data-tip"];
+var _hoisted_29$3 = {
 	key: 1,
 	class: "dash"
 };
-var _hoisted_27$3 = { class: "col-cpu num" };
-var _hoisted_28$3 = {
+var _hoisted_30$3 = { class: "col-cpu num" };
+var _hoisted_31$3 = {
 	key: 0,
 	class: "metric"
 };
-var _hoisted_29$3 = { class: "metric-val" };
-var _hoisted_30$3 = {
-	key: 1,
-	class: "dash"
-};
-var _hoisted_31$3 = { class: "col-mem num" };
-var _hoisted_32$2 = ["data-tip"];
+var _hoisted_32$2 = { class: "metric-val" };
 var _hoisted_33$2 = {
 	key: 1,
 	class: "dash"
 };
-var _hoisted_34$1 = { class: "col-up" };
+var _hoisted_34$1 = { class: "col-mem num" };
 var _hoisted_35$1 = ["data-tip"];
 var _hoisted_36$1 = {
 	key: 1,
 	class: "dash"
 };
-var _hoisted_37$1 = { class: "col-ver" };
-var _hoisted_38$1 = { class: "col-act" };
-var _hoisted_39$1 = ["data-log"];
-var _hoisted_40$1 = [
+var _hoisted_37$1 = { class: "col-up" };
+var _hoisted_38$1 = ["data-tip"];
+var _hoisted_39$1 = {
+	key: 1,
+	class: "dash"
+};
+var _hoisted_40$1 = { class: "col-ver" };
+var _hoisted_41$1 = { class: "col-act" };
+var _hoisted_42$1 = ["data-log"];
+var _hoisted_43$1 = [
 	"data-svc",
 	"aria-disabled",
 	"data-tip"
 ];
-var _hoisted_41$1 = [
+var _hoisted_44$1 = [
 	"data-svc",
 	"aria-disabled",
 	"data-tip"
 ];
-var _hoisted_42$1 = ["data-svc", "aria-label"];
+var _hoisted_45$1 = ["data-svc", "aria-label"];
 // src/views/overview/ServiceRow.vue
 var ServiceRow_default = /* @__PURE__ */ defineComponent({
 	__name: "ServiceRow",
@@ -55739,14 +55784,30 @@ var ServiceRow_default = /* @__PURE__ */ defineComponent({
 			if (s.reason) tipParts.push("结果：" + s.reason);
 			if (s.next) tipParts.push("下一步：" + s.next);
 			const degr = name === "backend" ? c.problems.find((p) => p.key === "degraded") : null;
+			const essBad = name === "backend" ? c.problems.find((p) => p.key === "essential") : null;
+			const bh = c.bh !== void 0 ? c.bh : st && st.backend || null;
+			const ess = name === "backend" ? essentialLine(bh) : null;
 			let kind, why = "", dur = "";
 			if (busyWord === "排队") kind = "queued";
 			else if (busyWord) kind = "busy";
 			else if (!enabled) kind = "disabled";
-			else if (s.state === "ok" && degr) {
+			else if (s.state === "ok" && essBad) {
+				const rawWhy = String(essBad.why || "");
+				kind = "essbad";
+				why = rawWhy.length > 36 ? rawWhy.slice(0, 36) + "…" : rawWhy;
+				tipParts.push(essBad.text);
+				if (essBad.sub) tipParts.push(essBad.sub);
+			} else if (s.state === "ok" && degr) {
 				kind = "degraded";
 				why = degr.why || "";
 				if (degr.sub) tipParts.push(degr.sub);
+				if (ess) tipParts.push(ess.text);
+			} else if (s.state === "ok" && ess && ess.tone === "busy") {
+				kind = "essbusy";
+				why = ess.text;
+			} else if (s.state === "ok" && ess) {
+				kind = "ok";
+				why = ess.text;
 			} else if (s.state === "ok") kind = "ok";
 			else if (s.state === "bad") {
 				kind = "bad";
@@ -55873,38 +55934,42 @@ var ServiceRow_default = /* @__PURE__ */ defineComponent({
 					class: "st",
 					tabindex: r.value.tip ? "0" : void 0,
 					"data-tip": r.value.tip || void 0
-				}, [r.value.kind === "queued" ? (openBlock(), createElementBlock("span", _hoisted_11$6, "排队")) : r.value.kind === "busy" ? (openBlock(), createElementBlock(Fragment, { key: 1 }, [_cache[3] || (_cache[3] = createBaseVNode("span", { class: "spin" }, null, -1)), createTextVNode(toDisplayString(r.value.busyWord), 1)], 64)) : r.value.kind === "disabled" ? (openBlock(), createElementBlock("span", _hoisted_12$5, "未启用")) : r.value.kind === "degraded" ? (openBlock(), createElementBlock(Fragment, { key: 3 }, [createBaseVNode("span", _hoisted_13$5, [createVNode(AppIcon_default, { name: "alert" }), _cache[4] || (_cache[4] = createTextVNode("降级", -1))]), createBaseVNode("span", _hoisted_14$5, toDisplayString(r.value.why), 1)], 64)) : r.value.kind === "ok" ? (openBlock(), createElementBlock(Fragment, { key: 4 }, [_cache[5] || (_cache[5] = createBaseVNode("span", { class: "dot ok" }, null, -1)), _cache[6] || (_cache[6] = createTextVNode("正常", -1))], 64)) : r.value.kind === "bad" ? (openBlock(), createElementBlock(Fragment, { key: 5 }, [createBaseVNode("span", _hoisted_15$5, [createVNode(AppIcon_default, { name: "x" }), _cache[7] || (_cache[7] = createTextVNode("异常", -1))]), createBaseVNode("span", _hoisted_16$5, toDisplayString(r.value.why), 1)], 64)) : r.value.kind === "waitlong" ? (openBlock(), createElementBlock(Fragment, { key: 6 }, [createBaseVNode("span", _hoisted_17$5, [createVNode(AppIcon_default, { name: "alert" }), _cache[8] || (_cache[8] = createTextVNode("等待", -1))]), createBaseVNode("span", _hoisted_18$5, toDisplayString(r.value.why), 1)], 64)) : r.value.kind === "waiting" ? (openBlock(), createElementBlock(Fragment, { key: 7 }, [
+				}, [r.value.kind === "queued" ? (openBlock(), createElementBlock("span", _hoisted_11$6, "排队")) : r.value.kind === "busy" ? (openBlock(), createElementBlock(Fragment, { key: 1 }, [_cache[3] || (_cache[3] = createBaseVNode("span", { class: "spin" }, null, -1)), createTextVNode(toDisplayString(r.value.busyWord), 1)], 64)) : r.value.kind === "disabled" ? (openBlock(), createElementBlock("span", _hoisted_12$5, "未启用")) : r.value.kind === "essbad" ? (openBlock(), createElementBlock(Fragment, { key: 3 }, [createBaseVNode("span", _hoisted_13$5, [createVNode(AppIcon_default, { name: "x" }), _cache[4] || (_cache[4] = createTextVNode("必备数据没入库", -1))]), createBaseVNode("span", _hoisted_14$5, toDisplayString(r.value.why), 1)], 64)) : r.value.kind === "degraded" ? (openBlock(), createElementBlock(Fragment, { key: 4 }, [createBaseVNode("span", _hoisted_15$5, [createVNode(AppIcon_default, { name: "alert" }), _cache[5] || (_cache[5] = createTextVNode("降级", -1))]), createBaseVNode("span", _hoisted_16$5, toDisplayString(r.value.why), 1)], 64)) : r.value.kind === "essbusy" ? (openBlock(), createElementBlock(Fragment, { key: 5 }, [_cache[6] || (_cache[6] = createBaseVNode("span", { class: "spin" }, null, -1)), createTextVNode(toDisplayString(r.value.why), 1)], 64)) : r.value.kind === "ok" ? (openBlock(), createElementBlock(Fragment, { key: 6 }, [
+					_cache[7] || (_cache[7] = createBaseVNode("span", { class: "dot ok" }, null, -1)),
+					_cache[8] || (_cache[8] = createTextVNode("正常", -1)),
+					r.value.why ? (openBlock(), createElementBlock("span", _hoisted_17$5, toDisplayString(r.value.why), 1)) : createCommentVNode("", true)
+				], 64)) : r.value.kind === "bad" ? (openBlock(), createElementBlock(Fragment, { key: 7 }, [createBaseVNode("span", _hoisted_18$5, [createVNode(AppIcon_default, { name: "x" }), _cache[9] || (_cache[9] = createTextVNode("异常", -1))]), createBaseVNode("span", _hoisted_19$4, toDisplayString(r.value.why), 1)], 64)) : r.value.kind === "waitlong" ? (openBlock(), createElementBlock(Fragment, { key: 8 }, [createBaseVNode("span", _hoisted_20$4, [createVNode(AppIcon_default, { name: "alert" }), _cache[10] || (_cache[10] = createTextVNode("等待", -1))]), createBaseVNode("span", _hoisted_21$4, toDisplayString(r.value.why), 1)], 64)) : r.value.kind === "waiting" ? (openBlock(), createElementBlock(Fragment, { key: 9 }, [
 					createVNode(AppIcon_default, { name: "clock" }),
-					_cache[9] || (_cache[9] = createTextVNode("等待", -1)),
-					createBaseVNode("span", _hoisted_19$4, toDisplayString(r.value.dur), 1)
-				], 64)) : r.value.kind === "stopped" ? (openBlock(), createElementBlock("span", _hoisted_20$4, [createVNode(AppIcon_default, { name: "square" }), _cache[10] || (_cache[10] = createTextVNode("已停止", -1))])) : (openBlock(), createElementBlock(Fragment, { key: 9 }, [createBaseVNode("span", _hoisted_21$4, toDisplayString(r.value.stateWord), 1), createBaseVNode("span", _hoisted_22$3, toDisplayString(r.value.why), 1)], 64))], 8, _hoisted_10$6), r.value.wdLine ? (openBlock(), createElementBlock("span", {
+					_cache[11] || (_cache[11] = createTextVNode("等待", -1)),
+					createBaseVNode("span", _hoisted_22$3, toDisplayString(r.value.dur), 1)
+				], 64)) : r.value.kind === "stopped" ? (openBlock(), createElementBlock("span", _hoisted_23$3, [createVNode(AppIcon_default, { name: "square" }), _cache[12] || (_cache[12] = createTextVNode("已停止", -1))])) : (openBlock(), createElementBlock(Fragment, { key: 11 }, [createBaseVNode("span", _hoisted_24$3, toDisplayString(r.value.stateWord), 1), createBaseVNode("span", _hoisted_25$3, toDisplayString(r.value.why), 1)], 64))], 8, _hoisted_10$6), r.value.wdLine ? (openBlock(), createElementBlock("span", {
 					key: 0,
 					class: normalizeClass(["wd-line", r.value.wdLine.tone]),
 					"data-tip": r.value.wdLine.tip || void 0
-				}, toDisplayString(r.value.wdLine.text), 11, _hoisted_23$3)) : createCommentVNode("", true)]),
-				createBaseVNode("td", _hoisted_24$3, [r.value.enabled ? (openBlock(), createElementBlock("div", {
+				}, toDisplayString(r.value.wdLine.text), 11, _hoisted_26$3)) : createCommentVNode("", true)]),
+				createBaseVNode("td", _hoisted_27$3, [r.value.enabled ? (openBlock(), createElementBlock("div", {
 					key: 0,
 					class: "ticks mini",
 					"data-tip": unref(TICK_TIP)
-				}, [createVNode(TickCells_default, { pick: pickState })], 8, _hoisted_25$3)) : (openBlock(), createElementBlock("span", _hoisted_26$3, "—"))]),
-				createBaseVNode("td", _hoisted_27$3, [r.value.cpu ? (openBlock(), createElementBlock("span", _hoisted_28$3, [createVNode(SparkLine_default, {
+				}, [createVNode(TickCells_default, { pick: pickState })], 8, _hoisted_28$3)) : (openBlock(), createElementBlock("span", _hoisted_29$3, "—"))]),
+				createBaseVNode("td", _hoisted_30$3, [r.value.cpu ? (openBlock(), createElementBlock("span", _hoisted_31$3, [createVNode(SparkLine_default, {
 					points: cpuPoints.value,
 					floor: 10
-				}, null, 8, ["points"]), createBaseVNode("span", _hoisted_29$3, toDisplayString(r.value.cpu), 1)])) : (openBlock(), createElementBlock("span", _hoisted_30$3, "—"))]),
-				createBaseVNode("td", _hoisted_31$3, [r.value.mem ? (openBlock(), createElementBlock("span", {
+				}, null, 8, ["points"]), createBaseVNode("span", _hoisted_32$2, toDisplayString(r.value.cpu), 1)])) : (openBlock(), createElementBlock("span", _hoisted_33$2, "—"))]),
+				createBaseVNode("td", _hoisted_34$1, [r.value.mem ? (openBlock(), createElementBlock("span", {
 					key: 0,
 					class: "metric",
 					"data-tip": r.value.overTip || void 0
 				}, [createVNode(SparkLine_default, {
 					points: memPoints.value,
 					floor: .1
-				}, null, 8, ["points"]), createBaseVNode("span", { class: normalizeClass(["metric-val", { bad: r.value.over }]) }, toDisplayString(r.value.mem), 3)], 8, _hoisted_32$2)) : (openBlock(), createElementBlock("span", _hoisted_33$2, "—"))]),
-				createBaseVNode("td", _hoisted_34$1, [r.value.up ? (openBlock(), createElementBlock("span", {
+				}, null, 8, ["points"]), createBaseVNode("span", { class: normalizeClass(["metric-val", { bad: r.value.over }]) }, toDisplayString(r.value.mem), 3)], 8, _hoisted_35$1)) : (openBlock(), createElementBlock("span", _hoisted_36$1, "—"))]),
+				createBaseVNode("td", _hoisted_37$1, [r.value.up ? (openBlock(), createElementBlock("span", {
 					key: 0,
 					"data-tip": r.value.upTip
-				}, toDisplayString(r.value.up), 9, _hoisted_35$1)) : (openBlock(), createElementBlock("span", _hoisted_36$1, "—"))]),
-				createBaseVNode("td", _hoisted_37$1, [createVNode(ServiceVersionCell_default, { s: __props.s }, null, 8, ["s"])]),
-				createBaseVNode("td", _hoisted_38$1, [(openBlock(), createElementBlock("div", {
+				}, toDisplayString(r.value.up), 9, _hoisted_38$1)) : (openBlock(), createElementBlock("span", _hoisted_39$1, "—"))]),
+				createBaseVNode("td", _hoisted_40$1, [createVNode(ServiceVersionCell_default, { s: __props.s }, null, 8, ["s"])]),
+				createBaseVNode("td", _hoisted_41$1, [(openBlock(), createElementBlock("div", {
 					key: r.value.actsSig,
 					class: "row-acts"
 				}, [
@@ -55914,7 +55979,7 @@ var ServiceRow_default = /* @__PURE__ */ defineComponent({
 						class: "btn-sm ghost",
 						"data-log": r.value.name,
 						onClick: _cache[0] || (_cache[0] = ($event) => unref(log).focusLog(r.value.name))
-					}, "日志", 8, _hoisted_39$1)) : createCommentVNode("", true),
+					}, "日志", 8, _hoisted_42$1)) : createCommentVNode("", true),
 					r.value.enabled ? (openBlock(), createElementBlock(Fragment, { key: 1 }, [r.value.stopped ? (openBlock(), createElementBlock("button", {
 						key: 0,
 						type: "button",
@@ -55927,7 +55992,7 @@ var ServiceRow_default = /* @__PURE__ */ defineComponent({
 					}, [createVNode(AppIcon_default, {
 						name: "play",
 						cls: "sm"
-					}), _cache[11] || (_cache[11] = createTextVNode("启动", -1))], 8, _hoisted_40$1)) : (openBlock(), createElementBlock("button", {
+					}), _cache[13] || (_cache[13] = createTextVNode("启动", -1))], 8, _hoisted_43$1)) : (openBlock(), createElementBlock("button", {
 						key: 1,
 						type: "button",
 						class: "btn-sm",
@@ -55939,7 +56004,7 @@ var ServiceRow_default = /* @__PURE__ */ defineComponent({
 					}, [createVNode(AppIcon_default, {
 						name: "restart",
 						cls: "sm"
-					}), _cache[12] || (_cache[12] = createTextVNode("重启", -1))], 8, _hoisted_41$1))], 64)) : createCommentVNode("", true),
+					}), _cache[14] || (_cache[14] = createTextVNode("重启", -1))], 8, _hoisted_44$1))], 64)) : createCommentVNode("", true),
 					createBaseVNode("button", {
 						type: "button",
 						class: "btn-sm ghost icon-only",
@@ -55949,7 +56014,7 @@ var ServiceRow_default = /* @__PURE__ */ defineComponent({
 						"aria-expanded": "false",
 						"aria-label": `${r.value.title} 的更多操作`,
 						onClick: openMenu
-					}, [createVNode(AppIcon_default, { name: "more" })], 8, _hoisted_42$1)
+					}, [createVNode(AppIcon_default, { name: "more" })], 8, _hoisted_45$1)
 				]))])
 			], 10, _hoisted_1$9);
 		};

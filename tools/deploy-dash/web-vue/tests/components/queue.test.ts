@@ -145,6 +145,10 @@ describe('增量任务页', () => {
     expect(released({ dbnum: 8190, intent: '重新初始化', db_type: 'COMM', end_sesno: 31, source: 'manual', pause_release: 'manual_reinit' }))
       .toBe('1 | 8190 | 放行 | release | 在「项目管理」里点的重新初始化必备数据：增量同步暂停时照样执行');
   });
+  it('增量任务 暂停时启动那一轮的必备数据库也放行，提示说的是启动时追到最新会话', () => {
+    expect(released({ dbnum: 8191, intent: '增量', db_type: 'SYST', start_sesno: 1457, end_sesno: 1512, source: 'rescan', pause_release: 'startup' }))
+      .toBe('1 | 8191 | 放行 | release | 启动时把必备数据库追到文件的最新会话：增量同步暂停时也照做');
+  });
   it('增量任务 节点带出的行写系统库走到哪', () => {
     const cells = page(withNode).w.findAll('#q-body tr')[0].findAll('td');
     expect([cells[5].element.firstChild!.textContent, cells[5].find('.q-sub-text').text(), cells[0].text(), cells[1].find('b').text(), cells[6].find('.chip').text()].join(' | ')).toBe('节点带出 | 系统库 1 / 3 | 1 | 8001 | 放行');

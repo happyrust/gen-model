@@ -4,7 +4,7 @@
 // 台账见 specs/048-deploy-dash-vue/test-ledger.md。
 import { describe, expect, it } from 'vitest';
 import {
-  HIST_WIN, deriveProblems, diskTrend, dropPlantUiOpens, hasWatchdogCap, histNote, histParse, histPoint, hlParts, hostPortUrl, noteStateSince,
+  HIST_WIN, deriveProblems, diskTrend, dropPlantUiOpens, essentialLine, hasWatchdogCap, histNote, histParse, histPoint, hlParts, hostPortUrl, noteStateSince,
   plantUiAfterStart, plantUiLinks, serviceWebUrl, settlePlantUiOpen, sparkGeom, tickCells, waitingMs
 } from '../../src/domain/status.js';
 import { resolveEffectivePeerServer } from '../../src/domain/upgrade.js';
@@ -265,5 +265,62 @@ describe('日志：按搜索词把一行切成「命中 / 没命中」几段', (
 describe('服务守护（规范 045）：代理会不会守护', () => {
   it('代理报了 watchdog.v1 才算会；没读到代理信息、没有能力清单都算不会', () => {
     expect([hasWatchdogCap({ caps: ['jobs.v1', 'watchdog.v1'] }), hasWatchdogCap({ caps: ['jobs.v1'] }), hasWatchdogCap({}), hasWatchdogCap(null)].join()).toBe('true,false,false,false');
+  });
+});
+
+describe('必备数据（ADR-110）：纯函数判定与问题条口径', () => {
+  const essSt = (bh?: Record<string, unknown>) => ({
+    services: [{ name: 'backend', state: 'ok', pid: 4 }],
+    guard: {},
+    host: {},
+    drift: [],
+    backend: Object.assign({ status: 'ok', degraded_sections: [], mdb_closure_status: 'ok' }, bh || {})
+  });
+  const essProblems = (bh?: Record<string, unknown>) => deriveProblems(essSt(bh), null, false);
+  const essLine = (bh: Record<string, unknown> | null) => {
+    const l = essentialLine(bh);
+    return l ? `${l.tone}:${l.text}` : 'null';
+  };
+
+  it('问题条 必备数据没全部入库：只列一条红的，说原因和几个库，不另列说不出缘由的「后端降级」', () => {
+    const ep = essProblems({
+      status: 'degraded',
+      essential_verdict: 'failed',
+      essential_reason: 'DICT 5100：入库失败 3 次，已停止自动重试：文件被占用',
+      essential_counts: { total: 17, reached: 16, failed: 1, behind: 0 }
+    });
+    expect(ep.map((p) =>
+      [p.key, p.sev, p.text, p.sub, p.act?.label || '', p.act?.kind || '', p.act?.view || ''].join('|')).join(' ## '))
+      .toBe('essential|bad|必备数据没有全部入库 · DICT 5100：入库失败 3 次，已停止自动重试：文件被占用|17 个库里到了 16 个。修好原因后到「项目管理」页点重新初始化，或重启后端|去项目管理|view|project');
+  });
+
+  it('问题条 必备数据没入库又另有降级项：两条都列，红的在前；后端没给原因就照实说', () => {
+    const ep = essProblems({ status: 'degraded', degraded_sections: ['dbnum_consistency'], essential_verdict: 'failed', essential_reason: '' });
+    expect(ep.map((p) => `${p.key}:${p.text}:${p.sub}`).join(' ## '))
+      .toBe('essential:必备数据没有全部入库 · 后端没有给出原因:修好原因后到「项目管理」页点重新初始化，或重启后端 ## degraded:后端降级 · dbnum_consistency:降级项：dbnum_consistency');
+  });
+
+  it('问题条 必备数据还在入库、已入库、老后端不报、不入库的形态：都不列', () => {
+    expect(['loading', 'ready', '', 'off'].map((v) => essProblems({ essential_verdict: v }).length).join()).toBe('0,0,0,0');
+  });
+
+  it('问题条 后端没在正常状态时不据此报红（这时另有「后端异常」那一条）', () => {
+    const st = Object.assign(essSt({ essential_verdict: 'failed' }), { services: [{ name: 'backend', state: 'bad', pid: 4 }] });
+    expect(deriveProblems(st, null, false).some((p) => p.key === 'essential')).toBe(false);
+  });
+
+  it('后端那一格 必备数据的一行：已入库 / 入库中 / 没入库，带几个库或无计数或老后端缺省', () => {
+    expect([
+      essLine({ essential_verdict: 'ready', essential_counts: { total: 17, reached: 17 } }),
+      essLine({ essential_verdict: 'loading', essential_counts: { total: 17, reached: 3 } }),
+      essLine({ essential_verdict: 'failed', essential_counts: { total: 17, reached: 16 } }),
+      essLine({ essential_verdict: 'ready' }),
+      essLine({ essential_verdict: 'loading', essential_counts: { total: 0, reached: 0 } }),
+      essLine({ essential_verdict: 'failed' }),
+      essLine({}),
+      essLine({ essential_verdict: '' }),
+      essLine({ essential_verdict: 'off' }),
+      essLine(null)
+    ].join(' | ')).toBe('ok:必备数据已入库（17 个库） | busy:必备数据入库中 3/17 | bad:必备数据没入库（17 个库里到了 16 个） | ok:必备数据已入库 | busy:必备数据入库中 | bad:必备数据没入库 | null | null | null | null');
   });
 });
