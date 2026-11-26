@@ -12,10 +12,14 @@
   - Vue 面板新页签「项目管理」（排在「房间」后）：必备数据库状态表、库里的元素（按类型筛、搜索、翻页、展开属性）、
     手动重新初始化；纯函数从旧网页原样搬到 `web-vue/src/stores/projectModel.ts`；队列页「放行」提示认 `essential` 与
     `manual_reinit`，任务名加「重新初始化必备数据」。产物 2,290,688 字节（预算 2.4 MB），手写样式多一份 `styles/project.css`。
+  - 走查：`walk-plan.json` 新出口 `M6-project`，登记顶栏多两个页签带来的截图差异；走查没能用录基线时的端口时在出口里写 `ports`，
+    `reqlog-diff.js --ports` 把新记录里写到的端口换回基线的再比（只换登记了的，换回来对不上照样不一致；不带时行为不变）。
 - **注意**：项目管理页由后端隐去口令一类属性（ADR-108），数据管理页原样显示（ADR-109）。
-- **实测**：后端 ADR-107 六个模块 380 过、lib 全量 3774 过（读集对照那一条因共用 `vendor/e3d-model` 的读集已变而失败，
-  和这次的提交无关）；网页 `npm run check` 全过（Vitest 1243 条）。其余（`tools/deploy-dash` 的 `cargo test`、Spec 048 走查、真机）
-  见计划 §7。
+- **实测**：后端 ADR-107 六个模块 380 过；lib 全量 3774 过、0 失败、166 忽略（跳过读集对照那一条：feat/048 的读集和共用
+  `vendor/e3d-model` 的漂开了，和这次的提交无关）；`tools/deploy-dash` 整个 workspace 909 过；网页 `npm run check` 全过（Vitest 1243 条）；
+  Spec 048 走查 286/287（只差 L1），`M6-project` 判定通过；模拟代理与 AMS 测试站点上 ego lite 走查通过，站点后端换成 feat/048 编的
+  release 以后再走一遍也通过（#390）。真机发现按名称搜索时
+  元素总数不对（后端计数语句，SurrealDB 2.1.4 的 `count() … GROUP ALL` 只算有索引的条件），交给 ADR-108 那条线修（#391、#392）。细节见计划 §7。
 
 ### 部署面板加「数据管理」页：照 Surrealist 浏览站点库的表、执行 SurrealQL（ADR-109）
 
