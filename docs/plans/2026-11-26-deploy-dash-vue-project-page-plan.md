@@ -1,10 +1,10 @@
 # 实施计划：把「项目管理」页并进 Vue 面板（feat/048）——后端与代理照搬 ADR-107 / ADR-108，网页用 Vue 重写
 
-- 状态：已定，实施中。§6 三问 2026-11-26 按推荐：独立页签排在「房间」后、直接本地提交到 `feat/048-deploy-dash-vue`、真机用 feat/048 编的 release
+- 状态：已交付（本地提交，未推送）。§6 三问 2026-11-26 按推荐：独立页签排在「房间」后、直接本地提交到 `feat/048-deploy-dash-vue`、真机用 feat/048 编的 release
   后端——你那时不在，客户端自动回复「按推荐继续」；要改哪一条说一声。
 - 日期：2026-11-26
 - 来由：你 2026-11-26 选定「把项目管理页并进 Vue 面板这条线（wt92 的 feat/048）：后端和代理的提交照搬，网页那一页用 Vue 重写」。
-- 追踪：GitHub issue #389（Vue 面板功能盘点、这份计划的任务与进度）。
+- 追踪：GitHub issue #389（Vue 面板功能盘点、这份计划的任务与进度）；剩下的活与发现的问题拆成子 issue #390–#393。
 - 这一稿之前只读过仓库：试摘用 `git merge-tree` 做，没有改任何分支和工作树。
 
 ## 1. 现状
@@ -110,15 +110,15 @@ cargo 一律经构建锁、`--offline --locked`，不用 `cargo clean`。只提�
 
 **验收**：
 
-- [ ] 后端 `aios-database` 编得过；ADR-107 / ADR-108 自己的用例和库内回归用例全过（项目管理那条线上跑过的那一组）。
-- [ ] `tools/deploy-dash` 整个 workspace 的 `cargo test` 全过（新加的 `/v1/project*` 用例、样例往返、桌面版）。
-- [ ] 编不过时只补最小的一点（不带 PBS），记进 §7；补不了就停下来问你。
+- [x] 后端 `aios-database` 编得过；ADR-107 / ADR-108 自己的用例和库内回归用例全过（项目管理那条线上跑过的那一组）。
+- [x] `tools/deploy-dash` 整个 workspace 的 `cargo test` 全过（新加的 `/v1/project*` 用例、样例往返、桌面版）。
+- [x] 编不过时只补最小的一点（不带 PBS），记进 §7；补不了就停下来问你。（代码没补，只补了两个目录联接，见 §7。）
 
 **规模**：M–L（后端编译较重）。
 
 #### 检查点 1
 
-- [ ] 后端与面板的 Rust 用例全过，摘过来的提交都带原提交号。
+- [x] 后端与面板的 Rust 用例全过，摘过来的提交都带原提交号。
 
 ### 阶段 2：Vue 页面
 
@@ -143,15 +143,15 @@ cargo 一律经构建锁、`--offline --locked`，不用 `cargo clean`。只提�
 
 **验收**：
 
-- [ ] `npm run check` 全过；`gate.mjs --write` 更新 `dashboard.html`，在 2.4 MB 预算内。
-- [ ] Spec 048 走查全跑，断言和请求不比基线差；顶栏变化带来的截图差异逐张定位、登记到新出口 `M6-project`（`M6-data` 不动），判定通过。
-- [ ] 模拟代理上 ego lite 走一遍：状态表 → 选 SYST → noun → 搜索 → 翻页 → 展开属性 → 重新初始化确认 → 跳队列；存截图。
+- [x] `npm run check` 全过；`gate.mjs --write` 更新 `dashboard.html`，在 2.4 MB 预算内。
+- [x] Spec 048 走查全跑，断言和请求不比基线差；顶栏变化带来的截图差异逐张定位、登记到新出口 `M6-project`（`M6-data` 不动），判定通过。
+- [x] 模拟代理上 ego lite 走一遍：状态表 → 选 SYST → noun → 搜索 → 翻页 → 展开属性 → 重新初始化确认 → 跳队列；存截图。
 
 **规模**：M。
 
 #### 检查点 2
 
-- [ ] 网页门禁与走查全过。
+- [x] 网页门禁与走查全过。
 
 ### 阶段 3：文档与真机
 
@@ -165,16 +165,16 @@ cargo 一律经构建锁、`--offline --locked`，不用 `cargo clean`。只提�
 
 **验收**：
 
-- [ ] 状态表和后端 `/api/v1/project/meta` 一致；SYST 默认选中；USER 的 `PASS`、`PASEXT` 被隐去并有说明；COMM 大属性只给开头。
-- [ ] 增量同步暂停时重新初始化 SYST：队列页写「放行」和新提示、任务记录写「重新初始化必备数据」；水位回到文件最新会话、元素数不变。
-- [ ] 数据管理页照常（抽查浏览与查询）。
-- [ ] 现有站点全程不碰；证据写进 `docs/evidence/`。
+- [x] 状态表和后端 `/api/v1/project/meta` 一致；SYST 默认选中；USER 的 `PASS`、`PASEXT` 被隐去并有说明；COMM 大属性只给开头。
+- [x] 增量同步暂停时重新初始化 SYST：队列页写「放行」和新提示、任务记录写「重新初始化必备数据」；水位回到文件最新会话、元素数不变。
+- [x] 数据管理页照常（抽查浏览与查询）。
+- [x] 现有站点全程不碰；证据写进 `docs/evidence/`。
 
 **规模**：M。
 
 #### 检查点 3：交付
 
-- [ ] 全部用例与门禁过；本地提交到 feat/048（只含自己的文件），不推送。
+- [x] 全部用例与门禁过；本地提交到 feat/048（只含自己的文件），不推送。
 
 ## 5. 风险
 
@@ -225,4 +225,62 @@ Recommended: 编 feat/048 的 release 后端，换到测试站点上（原程序
 
 ## 7. 实施记录
 
-（实施时填写。）
+证据的细节在 `docs/evidence/2026-11-26-deploy-dash-vue-project-page.md`（仓库忽略）；脚本、日志、截图在 `D:\work\plant-code\old\_scratch\project-vue\`。
+进度同步在 GitHub issue #389。
+
+- **T1 摘提交**（11 个，都带 `-x`；有冲突的在提交说明末尾写了怎么解的）：
+  - ADR-107：`6b5852571`（`dashboard.html` 用 feat/048 的）、`f8a98d14f`、`117cb6c1e`、`9445383dc`（changelog 按日期）。
+  - 计划与 ADR-108：`d324c26e2`、`7835770c2`（`mod.rs` 两边都留，只加 `project_meta`）、`06c6ad1f9`、`07fbc897c`（changelog 按日期）、
+    `13e210738`（协议样例两边都留，`COVERED` 61 → 63）、`05bb3f1af`、`30c8aa94b`。`06c6ad1f9` 的解法：`server.rs` 合路由、方法表与能力表，
+    元素明细进「免令牌也要令牌」那一组（`reads_accounts` 并进 `token_even_when_open`）；PROTOCOL 项目管理那节改叫 6.16；
+    DASHBOARD-DESIGN 那节放成第 23 节；旧网页只留 `e2-queue.js` 的放行提示和 `c3-actions.js` 的任务名。
+  - `git range-diff` 对原提交：只差 `-x` 那行、解法说明和上面按 P1 的解法。
+- **检查点 1**：
+  - 后端：ADR-107 / ADR-108 那一组定向用例（`batch_queue`、`batch_scheduler`、`batch_worker`、`increment_manager`、`initialization_phase`、
+    `web_service::handlers`）380 过、12 忽略；全量 lib 3774 过、0 失败、166 忽略（跳过读集对照那一条，见下），
+    `project_meta` 7 条在内。构建锁按红线停过三次，第四次编过（余量最低 13.1 GB）。
+  - 面板：`tools/deploy-dash` 整个 workspace 16 个测试程序 909 过、3 忽略（代理库 352、`http_api` 41、桌面版 209 / 186、协议 18 + 29）。
+- **T2–T5（`3f33024d6`）**：`stores/projectModel.ts`（旧页面 8 个纯函数与 2 个常量，去掉类型后和 `d3-project.js` 逐个对过）、
+  `stores/projectStore.ts`、`views/project/ProjectView.vue` 与 `ProjectBrowse.vue`、`styles/project.css`（旧页面这一页的 8 条样式原样搬，
+  另加一个类替代行内样式）；页签排在「房间」后，`boot.ts` 登记进页、切换时清空与切换后重读；`domain/queue.js`、`status.js` 用
+  `npm run domain:sync` 同步。用例：纯函数 17（和旧 `web-unit.js` 一一对应）、store 16、组件 9，队列与任务名各补一条。
+- **T6 / 检查点 2**：`npm run check` 全过（Vitest 37 个文件 1243 条），`gate.mjs --check` 一致，产物 2,290,688 字节；
+  Spec 048 台账 `--final` 1265 行、页面契约 `--final` 全部实现，旧 `web-unit.js` 1266 条全过。Spec 048 的 9 份走查场景 286/287，
+  和基线一样只差 L1（手机宽度横向溢出 516 / 390；基线 400，M6-data 时 458）；31 张超差的截图逐张定位后登记成新出口
+  `M6-project`（`df8479cca`），判定通过。模拟代理上 ego lite 走完状态表 → 选库 → 类型 → 搜索 → 展开属性 → 重新初始化确认 → 跳队列
+  → 任务记录（11 张截图；模拟数据只有 10 行，翻页在真机上走）。
+- **T7（`008d32812`）**：DASHBOARD-DESIGN 第 23 节、ADR-108 的 Vue 版落地记录与 ADR-109 互指、Spec 048 `plan.md` v2.10、changelog。
+- **T8 真机**（AMS 测试站点 `_scratch\ams-syst-check`，别的站点没碰）：
+  - 代理换成本分支的 release（构建锁，78 秒），原程序备份在 `_scratch\project-vue\backup\`；只按 PID 停了代理，用原参数起回。
+  - `/v1/project` 的 17 个库和后端 `/api/v1/project/meta` 逐行一致；SYST 默认选中；USER 38 行隐去 `PASS`、`PASEXT` 并有说明；
+    COMM 的 `UCURD` 只给开头；翻页 51–100 / 1207。
+  - 增量同步暂停中（接手时就是，没动）重新初始化 SYST（1.4 秒）和全部 17 个（22 秒）：确认框带暂停说明，队列页「放行 12」、
+    每行「人工 放行」与新提示，任务记录「重新初始化必备数据」；17 个库水位都回到文件最新会话，元素数与各类行数不变。
+  - 数据管理页抽查（118 张表、`pe` 23780 条、查询）照常。
+  - 后端换成本分支的 release（#390；构建锁 `-Jobs 1`，23 分 58 秒）：原程序备份在 `_scratch\project-vue\backup\`。代理的停止任务在
+    rs-server 和前端还连着时不肯停（`services_running`），改成带 `force: true` 只停后端（4 秒）、换程序、经代理的启动任务起回（8 秒），
+    库、rs-server、前端没停。新后端报 0.1.53（feat/048 的版本号；原来那份是 0.1.55）。
+  - 换后端以后再走一遍，结果和换之前一样：`/v1/project` 17 个库与后端逐行一致；USER 隐去 `PASS`、`PASEXT`；COMM 的 `UCURD` 只给开头；
+    翻页 51–100 / 1207；暂停中重新初始化 SYST（1.2 秒）和全部 17 个（18 秒，队列「放行 12」与新提示），水位都回到文件最新会话、
+    元素数与各类行数逐库不变，任务记录「重新初始化必备数据」；数据管理页抽查照常。名称搜索的总数问题照旧（#391）。
+- **检查点 3**：交付前重跑 `tools/deploy-dash` 整个 workspace 的 `cargo test`（909 过、3 忽略）、网页 `npm run check`（Vitest 1243 条）
+  与 `gate.mjs --check`（`dashboard.html` 与构建产物逐字节一致）；后端代码自检查点 1 以后没再动。只提交到本地，不推送。
+- **和计划不同的地方**：
+  - wt92 缺后端 `include_bytes!` / `include_str!` 要用的两个目录：照 wt91 的布局补了目录联接 `wt92-dash-vue\plant-ui` 与
+    `gen-model\vendor\shared`（`/vendor/` 在 `.gitignore` 里），代码没动。
+  - 编后端测试时构建锁几次按内存红线停掉；加 `CARGO_PROFILE_TEST_DEBUG=0`、`CARGO_INCREMENTAL=0`、`-Jobs 1` 后编过，红线没动。
+  - 全量 lib 里 `model_impact::the_generation_read_set_mirrors_e3d_model_and_the_model_side_modules` 失败：feat/048 的
+    `generation_read_set.json`（11-24 同步）和共用 `vendor/e3d-model` 的 `attribute-read-set.json`（11-26 改过）漂开了，摘的提交没碰它们；
+    验收只跳过这一条，重新同步读集（`output/gen_read_set.py`）不在本计划里。
+  - 共用 vendor 一度因另一个任务没提交的改动编不过，后端全量 lib 与真机换后端等它提交干净以后才跑。
+  - `ca56c4af7` 计划里写的是干净摘，实际旧网页那几处有冲突（那些文件已经不要了），按同样的规矩解。
+  - 换服务器或站点时人还在这一页：立刻重读（旧页面要再点一次页签）；能力表里没有 `project` 时也作废在途的读。
+  - DASHBOARD-DESIGN 第 23 节改写成 Vue 版放在文档提交里做；T2（队列与任务名）和页面合在同一个提交。
+  - 走查缺省端口被数据管理页那次留下的模拟代理占着，按操作者的选择换端口跑；`walk-plan.json` 加 `ports` 登记，
+    `reqlog-diff.js --ports` 把新记录里的端口换回基线的再比（不带这个参数时行为不变）。
+- **发现、没在这次改的**：
+  - 按名称搜索时元素页的 `total` 不算搜索条件（后端 `project_meta::elements_on`，旧网页同样有）：SurrealDB 2.1.4 的
+    `count() … GROUP ALL` 只算有索引的条件，对子查询计数才对。操作者定了交给 ADR-108 那条线修，feat/048 之后再摘（#391、#392）。
+  - 九个页签时 1440 左右宽的顶栏偏挤（服务器名出省略号、站点标签被截掉一截、「当前面板」看不到端口），Q1 的代价（#393）。
+  - 数据管理页里 `GROUP BY` 加 `ORDER BY n DESC` 不起作用（SurrealDB 2.1.4），结果按分组键排；页面原样透传语句，没改。
+- **测试环境**：AMS 测试站点（代理与后端都是本分支的 release）、本次的模拟代理（`_scratch\project-vue\mock-root`）都留着；增量同步仍是接手时的暂停。
