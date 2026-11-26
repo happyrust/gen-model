@@ -4192,6 +4192,61 @@ mod tests {
         );
     }
 
+    /// ADR-110：启动的「必备数据」那一步出结论之前，重扫排出来的 Meta 行要标成「启动必做」。两条入队路（有行在跑时
+    /// 并入活动 epoch、正常装清单）都在入队之后紧跟着标；入队本身仍按 `hold` 走，不借「真实触发」那条路——那会给
+    /// 整个进程上弦，把 `startup_autorun = false` 要挡住的设计库积压一起放开。记账时带标记的行不算挂起；有行标上
+    /// 了就把清单拨到运行（整份挂起的清单过不了阶段闸）。行为那一半钉在 `batch_queue` / `batch_scheduler` /
+    /// `initialization_phase` 的用例里，这里钉接线。
+    #[test]
+    fn meta_rows_swept_before_the_startup_verdict_are_marked_startup_essential() {
+        let source = include_str!("increment_manager.rs");
+        let body = source
+            .split_once(concat!("fn ", "enqueue_discovered("))
+            .expect("enqueue_discovered 未找到")
+            .1
+            .split_once(concat!("fn ", "sweep_holds_rows("))
+            .expect("enqueue_discovered 之后应当是 sweep_holds_rows")
+            .0;
+        assert!(
+            body.contains("essential_data::startup_pending()"),
+            "只在启动那一步出结论之前标: {body}"
+        );
+        assert!(
+            body.contains("essential_data::is_startup_must(startup_pending, found.phase)"),
+            "只认 Meta 相的行: {body}"
+        );
+        let enqueue = "scheduler.enqueue(registry, &found, hold)";
+        let mark = "scheduler.mark_startup_essential(found.dbnum)";
+        assert_eq!(body.matches(enqueue).count(), 2, "两条入队路");
+        assert_eq!(body.matches(mark).count(), 2, "两条入队路各标一次");
+        let mut rest = body;
+        for _ in 0..2 {
+            let after = &rest[rest.find(enqueue).expect("入队")..];
+            let marked = after.find(mark).expect("入队之后要标");
+            assert!(
+                !after[..marked].contains("let verb"),
+                "标记紧跟在入队之后，中间不隔别的事: {}",
+                &after[..marked]
+            );
+            rest = &after[enqueue.len()..];
+        }
+        assert!(
+            !body.contains("scheduler.enqueue(registry, &found, false)"),
+            "不借真实触发那条路入队：那会给整个进程上弦: {body}"
+        );
+        assert_eq!(
+            body.matches("adopted.push((found.phase, hold && !must));").count(),
+            2,
+            "记账时带标记的行不算挂起"
+        );
+        assert_eq!(
+            body.matches("if startup_marked {").count(),
+            2,
+            "两条路都在有行标上时把清单拨到运行"
+        );
+        assert_eq!(body.matches("coordinator.arm();").count(), 2);
+    }
+
     /// 2026-10-28 park 双入队：扫描循环里的 park 判定与 `enqueue_discovered` 的真正入队之间有一段窗口，另一条
     /// 发现路排的同右端批次在这段窗口里失败、账本刚写 `streak=1`，本轮算好的 `params` 若照常入队就是同右端
     /// 第二次尝试（两次失败相隔 545 ms，`DATA_BATCH_PARK_AFTER = 1` 失守）。所以仍持活动闸、running 闸之前
@@ -9389,6 +9444,14 @@ impl AiosDBManager {
         let coordinator =
             crate::data_interface::initialization_phase::InitializationCoordinator::global();
         let active_rows = scheduler.snapshot();
+        // 启动必做（ADR-110）：启动的「必备数据」那一步出结论之前，重扫排出来的 Meta 行不挂起、队列暂停时照样出队——
+        // 不看增量同步开关，也不看 startup_autorun。入队仍按 `hold` 走（不借「真实触发」那条路，那会给整个进程
+        // 上弦、连设计库的积压一起放开），入队之后紧跟着标一下；设计库、目录库的行照旧听 `hold`。出了结论以后、
+        // 以及不走启动主线的进程，这一位恒为假，下面一行都不会标。
+        let startup_pending = crate::data_interface::essential_data::startup_pending();
+        let startup_must = |found: &crate::data_interface::batch_scheduler::DiscoveredBatch| {
+            crate::data_interface::essential_data::is_startup_must(startup_pending, found.phase)
+        };
         // park 复判（2026-10-28，见 [`park_blocker_before_enqueue`]）：扫描循环判过一次，但从那一判到这里，
         // 另一条发现路排的同右端批次可能刚失败、账本刚写——此刻再排就是同右端第二次。放在 running 闸之前、
         // 仍持活动闸时只判这一处：本函数是唯一的入队入口，两条 drain（running 分支与正常路）都在闸后，闸前
@@ -9421,9 +9484,12 @@ impl AiosDBManager {
                 params.len()
             );
             let mut adopted = Vec::new();
+            let mut startup_marked = false;
             for (_path, mut found) in params.drain(..) {
                 found.epoch_id = active_epoch;
                 let outcome = scheduler.enqueue(registry, &found, hold);
+                let must = startup_must(&found) && scheduler.mark_startup_essential(found.dbnum);
+                startup_marked |= must;
                 let verb = match outcome.outcome {
                     Enqueued::New => "新排",
                     Enqueued::Merged => "并入会话",
@@ -9432,9 +9498,15 @@ impl AiosDBManager {
                 };
                 // 只有真的多出一行（New / BehindRunning）才记账；Merged / AlreadyCovered 的行早已在账上。
                 if matches!(outcome.outcome, Enqueued::New | Enqueued::BehindRunning) {
-                    adopted.push((found.phase, hold));
+                    adopted.push((found.phase, hold && !must));
                 }
-                let posture = if hold { "，挂起待增量触发" } else { "" };
+                let posture = if must {
+                    "，启动必做"
+                } else if hold {
+                    "，挂起待增量触发"
+                } else {
+                    ""
+                };
                 println!(
                     "[{origin}] dbnum={} {verb}（并入活动 epoch={active_epoch}）：sesno {}..={}（task {}，排在第 {} 位{posture}）",
                     found.dbnum,
@@ -9450,6 +9522,10 @@ impl AiosDBManager {
                     "[{origin}] 活动 epoch={active_epoch} 新记账 {counted} 条本轮发现的行（运行中 task {} 不受影响）",
                     running.task_id
                 ));
+            }
+            // 有行标成了「启动必做」：清单要是整份挂着（startup_autorun = false），拨到运行，Meta 相才过得了阶段闸。
+            if startup_marked {
+                coordinator.arm();
             }
             return;
         }
@@ -9501,9 +9577,12 @@ impl AiosDBManager {
         // 并入路的阶段计数只能由 `adopt_rows` 记：`install_manifest` 那一套是整份替换，
         // 在这里用它会把别的库的 total/pending 一起抹平。
         let mut adopted = Vec::new();
+        let mut startup_marked = false;
         for (_path, mut found) in params.drain(..) {
             found.epoch_id = epoch_id;
             let outcome = scheduler.enqueue(registry, &found, hold);
+            let must = startup_must(&found) && scheduler.mark_startup_essential(found.dbnum);
+            startup_marked |= must;
             let verb = match outcome.outcome {
                 Enqueued::New => "新排",
                 Enqueued::Merged => "并入会话",
@@ -9514,9 +9593,15 @@ impl AiosDBManager {
             if merge_into_active
                 && matches!(outcome.outcome, Enqueued::New | Enqueued::BehindRunning)
             {
-                adopted.push((found.phase, hold));
+                adopted.push((found.phase, hold && !must));
             }
-            let posture = if hold { "，挂起待增量触发" } else { "" };
+            let posture = if must {
+                "，启动必做"
+            } else if hold {
+                "，挂起待增量触发"
+            } else {
+                ""
+            };
             println!(
                 "[{origin}] dbnum={} {verb}：sesno {}..={}（task {}，排在第 {} 位{posture}）",
                 found.dbnum,
@@ -9533,6 +9618,11 @@ impl AiosDBManager {
                     "[{origin}] 快道并入活动 epoch={epoch_id} 新记账 {counted} 条本轮发现的行"
                 ));
             }
+        }
+        // 有行标成了「启动必做」：清单要是整份挂着（startup_autorun = false），拨到运行，Meta 相才过得了阶段闸。
+        // 行各自的挂起不动——设计库的行照旧等触发；Meta 相跑完换阶段重扫，那一轮没有标记行，清单回到「等触发」。
+        if startup_marked {
+            coordinator.arm();
         }
         // 本轮没再扫到、却还排在队里的行（别的发现轮排的，典型是 `/update/execute` 排的
         // 从未初始化库，而本轮 auto_initialize_new_dbnums 关着不入队）：盖成本轮 epoch，
