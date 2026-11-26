@@ -2658,7 +2658,7 @@ function Get-EssentialStateText([string]$State) {
     if ($State -eq 'current') { return '已是最新' }
     if ($State -eq 'queued') { return '在排队' }
     if ($State -eq 'running') { return '正在入库' }
-    if ($State -eq 'retrying') { return '失败过，等自动重试' }
+    if ($State -eq 'retrying') { return '没入成（入库失败或文件读不出），等自动重试' }
     if ($State -eq 'failed') { return '入库失败' }
     if ($State -eq 'unreadable') { return '文件读不出' }
     if ($State -eq 'behind') { return '启动之后文件又有新会话，还没跟上' }
@@ -2669,8 +2669,10 @@ function Get-EssentialStateText([string]$State) {
 function Format-EssentialLibrary($Lib) {
     $text = "$($Lib.DbType) $($Lib.Dbnum)"
     if ($Lib.File) { $text += "（$($Lib.File)）" }
-    $text += "：$(Get-EssentialStateText $Lib.State)，库里到会话 $($Lib.Applied)，要到 $($Lib.Target)"
-    if ($Lib.Attempts -gt 0) { $text += "，失败过 $($Lib.Attempts) 次" }
+    $text += "：$(Get-EssentialStateText $Lib.State)，库里到会话 $($Lib.Applied)"
+    # 文件一次都没读出来过的库不知道该入到哪个会话（后端报 0）。
+    if ($Lib.Target -gt 0) { $text += "，要到 $($Lib.Target)" } else { $text += '，要到哪个会话还不知道（文件没读出来）' }
+    if ($Lib.Attempts -gt 0) { $text += "，试过 $($Lib.Attempts) 次" }
     if ($Lib.Reason) { $text += "；$(Limit-Text $Lib.Reason 200)" }
     return $text
 }
