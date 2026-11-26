@@ -358,6 +358,8 @@ pub(crate) async fn elements_on(
     if q.is_some() {
         filter.push_str(" AND string::contains(string::lowercase(name ?? ''), $q)");
     }
+    // 总数对子查询计数：SurrealDB 2.1.4 的 `count() … GROUP ALL` 命中 `pe_dbnum_noun` 时只算索引键上的条件，
+    // 「未删除」和名称两个条件会被丢掉（见 `common.surql` 里那句索引的注释）。
     let sql = format!(
         "SELECT \
            <string> record::id(id) AS refno, \
@@ -366,7 +368,7 @@ pub(crate) async fn elements_on(
            sesno, \
            (IF array::len(->pe_owner) > 0 THEN <string> record::id((->pe_owner.out)[0]) ELSE NONE END) AS owner \
          FROM pe WHERE {filter} ORDER BY name ASC LIMIT {limit} START {start}; \
-         SELECT count() AS total FROM pe WHERE {filter} GROUP ALL;"
+         SELECT count() AS total FROM (SELECT id FROM pe WHERE {filter}) GROUP ALL;"
     );
     let mut query = db.query(sql);
     if let Some(noun) = noun {
@@ -900,6 +902,37 @@ mod tests {
         let none = elements_on(&db, 8191, Some("NOPE"), None, 0, 50).await.unwrap();
         assert_eq!(none.total, 0);
         assert!(none.items.is_empty());
+    }
+
+    /// 内存库上建生产那句 `pe_dbnum_noun`（从 `common.surql` 里抠出来，索引跟着脚本变）。
+    async fn mem_db_with_pe_index() -> Surreal<Any> {
+        let db = mem_db().await;
+        let index = include_str!("../../resource/surreal/common.surql")
+            .lines()
+            .find(|line| line.starts_with("DEFINE INDEX") && line.contains("pe_dbnum_noun"))
+            .expect("common.surql 里定义了 pe_dbnum_noun");
+        db.query(index).await.unwrap().check().unwrap();
+        db
+    }
+
+    /// 总数和这一页用同一组条件：库上有 `pe_dbnum_noun` 时，墓碑和名称搜索也得算进去（真机 USER 里搜 ACCO
+    /// 曾是「第 1–1 条，共 38 条」）。
+    #[tokio::test]
+    async fn totals_follow_every_filter_on_a_db_with_the_production_index() {
+        let db = mem_db_with_pe_index().await;
+        seed(&db).await;
+        for (noun, q, expected, why) in [
+            (None, None, 4, "全库，墓碑不算"),
+            (Some("USER"), None, 2, "按类型，墓碑不算"),
+            (None, Some("ali"), 1, "只按名称"),
+            (Some("USER"), Some("ali"), 1, "类型加名称"),
+            (Some("USER"), Some("gone"), 0, "名称只中了墓碑"),
+            (Some("USER"), Some("nobody"), 0, "搜不到"),
+        ] {
+            let page = elements_on(&db, 8191, noun, q, 0, 50).await.unwrap();
+            assert_eq!(page.items.len(), expected, "{why}: 这一页");
+            assert_eq!(page.total, expected as u64, "{why}: 总数要和这一页的条件一致");
+        }
     }
 
     #[tokio::test]
