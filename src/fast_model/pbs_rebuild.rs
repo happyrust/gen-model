@@ -26,6 +26,8 @@ use serde::{Deserialize, Serialize};
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
+use crate::data_interface::embedded_surql::replay_hd_room_code_on;
+
 /// 接口触发（`POST /api/v1/pbs/rebuild`）。
 pub(crate) const TRIGGER_API: &str = "api";
 /// 启动开关 `rebuild_ssc_tree` 触发。
@@ -548,6 +550,9 @@ async fn run_stages(db: &Surreal<Any>, run: &mut PbsRun<'_>, db_option: DbOption
     )
     .await?;
     run_stage(db, run, PbsStage::ElementNode, async {
+        // 构件段按 `fn::room_code(构件)[0]` 拼「房间码 + 专业」找父节点，得和房间段同一口径（hd 版）；
+        // 后起的 rs-server 会按目录序重灌磁盘脚本、把它换成 hh 版，开跑前用后端内置的再盖回来。
+        replay_hd_room_code_on(db).await?;
         let built = set_pbs_node(&mut handles).await;
         futures::future::join_all(handles.drain(..)).await;
         built
