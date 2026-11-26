@@ -2,9 +2,9 @@
 //
 //   node scripts/gate.mjs           构建两次，做静态检查，确认两次产物逐字节相同
 //   node scripts/gate.mjs --check   另外比对产物和 deploy-agent/src/dashboard.html（M6 切换以后 CI 用）
-//   node scripts/gate.mjs --write   检查通过后把产物写进 deploy-agent/src/dashboard.html（M6 切换时用）
+//   node scripts/gate.mjs --write   检查通过后把产物写进 deploy-agent/src/dashboard.html（M6 切换起，改了网页就用它重新生成）
 //
-// M6 之前 dashboard.html 仍由 web/build/build.js 生成，不要用 --write。
+// M6 切换（2026-11-26）起 dashboard.html 只由这里的 --write 生成；旧的 web/build/build.js 已弃用，它的 --write / --check 会拒绝执行。
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';

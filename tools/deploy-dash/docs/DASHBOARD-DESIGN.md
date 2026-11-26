@@ -10,6 +10,9 @@
 - 2026-11-19 加第 19 节：网页面板（内置 Web 控制台）的「房间」页（Spec 038）。桌面窗口没有这一页。
 - 2026-11-22 规范 045（服务守护、代理开机自启）：6.1 加两行、加 6.4，加 10.3，第 17 节记一句。
 - 2026-11-24 规范 047（异地协同拓扑与同步实况）：加第 21 节，记录组状态列表/拓扑切换、同步实况与 4 步向导。
+- 2026-11-26 规范 048 合入主线：网页面板（内置 Web 控制台）默认是 Vue 版（`tools/deploy-dash/web-vue/`，ADR-106），`deploy-agent/src/dashboard.html`
+  由 `web-vue/scripts/gate.mjs --write` 生成。旧的 `web/build/` 分片标为弃用（deprecated）：不再加功能，`build.js` 的 `--write` / `--check`
+  拒绝执行；观察期内只留作逐字节同步的来源和 `tests/web-unit.js` 的断言对象，之后按 Spec 048 T604 删除，第 19、20 节写的旧分片路径届时改指 Vue 版。
 
 ---
 
@@ -827,7 +830,8 @@ events.rs ui_layer.rs winsys.rs child.rs backend.rs   从 deploy-ui 抄来（和
 
 ## 19. 网页面板的「房间」页（Spec 038，2026-11-19）
 
-这一节说的是面板服务自带的那张网页（`web/build/` 下的分片拼成 `deploy-agent/src/dashboard.html`），不是前面各节的桌面窗口。
+这一节说的是面板服务自带的那张网页（写这一节时由 `web/build/` 下的分片拼成 `deploy-agent/src/dashboard.html`；2026-11-26 起网页是 Vue 版，
+这一页在 `web-vue/src/views/rooms/`，旧分片已弃用），不是前面各节的桌面窗口。
 **桌面窗口里没有这一页**：本期只做网页版，要在窗口版里也加，先问用户（`specs/038-deploy-dash-room-list/spec.md` 的「Ask first」）。
 
 规格、取舍和验收在 `specs/038-deploy-dash-room-list/`（`spec.md`，`plan.md` 的设计 §6）；接口在 `deploy-dash-proto/PROTOCOL.md` 6.11；
@@ -985,7 +989,8 @@ events.rs ui_layer.rs winsys.rs child.rs backend.rs   从 deploy-ui 抄来（和
 
 ## 20. 网页面板的「异地协同」页（Spec 046，2026-11-23）
 
-这一节说的是面板服务自带的那张网页（`web/build/j-collab.js` 拼进 `deploy-agent/src/dashboard.html`）。桌面窗口里没有这一页。
+这一节说的是面板服务自带的那张网页（写这一节时由 `web/build/j-collab.js` 拼进 `deploy-agent/src/dashboard.html`；2026-11-26 起网页是
+Vue 版，这一页在 `web-vue/src/views/collab/`，旧分片已弃用）。桌面窗口里没有这一页。
 规格在 `specs/046-collab-networking/`；代理接口在 `deploy-dash-proto/PROTOCOL.md` 6.14。下面以 `j-collab.js` 的实际行为为准。
 
 ### 20.1 入口

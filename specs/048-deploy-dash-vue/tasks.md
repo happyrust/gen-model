@@ -171,6 +171,8 @@
       正常编出的代理跑全部场景和全量对拍一样（`walk-m6-switched`），偶发截到的一个悬停提示登记在 `walk-plan.json`。记录见 `acceptance/m6-2026-11-26.md`
 - [ ] T604 （不在本次执行范围，等观察期以后由你安排）清理提交：删 `web/build/`、`verify-domain-sync.mjs`、`sync-styles.mjs`；`tests/web-unit.js` 按台账删掉已移植的断言，取函数的来源改指 `web-vue/src/domain/`；
       更新 `DASHBOARD-DESIGN.md` 和 `changelog.md`
+      2026-11-26 合入主线时先做了弃用标记（你定了：合入后默认用 Vue 版，旧的作为 deprecated）：旧 `build.js` 的 `--write` / `--check` 拒绝执行，
+      `DASHBOARD-DESIGN.md`、ADR-106、`changelog.md` 记了一笔。删除仍等观察期
 - [x] T605 Rust 全量测试，经 `output\ops\with-build-lock.ps1`
       2026-11-26：切换以后 `cargo test --offline --locked --workspace`（tools/deploy-dash）经构建锁跑完，16 段 869 条通过、0 失败、
       3 条本来就标了 `#[ignore]` 的要真实环境。输出存在 `acceptance/rust-test-2026-11-26.txt`
