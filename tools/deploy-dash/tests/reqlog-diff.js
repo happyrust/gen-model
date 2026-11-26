@@ -1,5 +1,6 @@
 // 对拍两份请求记录（web-walk.js --reqlog 写的），规范 048 的 SC-2：新页面发给面板服务的请求要和旧页面一致。
 //   node reqlog-diff.js <旧页面.jsonl> <新页面.jsonl> [--ignore-query k1,k2] [--ignore-body k1,k2] [--paths <正则>] [--writes-by-origin]
+//                       [--ports 新=旧,新=旧]
 //
 // 规则：
 //   写请求（GET 以外）：逐条比，顺序、目标、路径、查询串、请求体、带没带令牌、自定义头的名字都要一致。
@@ -13,6 +14,8 @@
 //   --writes-by-origin：写请求按发往哪台分成几串，每串各比各的先后，串和串之间谁先谁后不比。页面同时给几台发请求时用
 //                       （异地协同的下发：各成员一串、彼此并发，台与台之间的先后看各台应答的快慢，每次不同）。
 //                       哪台是哪台按它在记录里第一次出现（读写都算）的先后认，端口照旧不比。
+//   --ports 新=旧,…：这次的模拟代理没起在录基线时的端口（缺省的被占着）。新页面请求体和查询串里写到的「主机:端口」，
+//                    端口在表里的先换回基线时的再比；只换表里列的，换回来还对不上的照样算不一致。
 // 全部一致退出码 0，有差异退出码 1，用法不对退出码 2。
 'use strict';
 const fs = require('fs');
@@ -28,6 +31,13 @@ const ignoreBody = list('--ignore-body');
 const pathsArg = rest.indexOf('--paths') >= 0 ? String(rest[rest.indexOf('--paths') + 1] || '') : '';
 const onlyPaths = pathsArg ? new RegExp(pathsArg) : null;
 const byOrigin = rest.includes('--writes-by-origin');
+const portMap = new Map([...list('--ports')].map(p => p.split('=')).filter(([n, o]) => /^\d+$/.test(n) && /^\d+$/.test(o)));
+const mapPorts = x => {
+  if (typeof x === 'string') return x.replace(/\b(localhost|\d{1,3}(?:\.\d{1,3}){3}):(\d+)\b/g, (m, host, port) => (portMap.has(port) ? `${host}:${portMap.get(port)}` : m));
+  if (Array.isArray(x)) return x.map(mapPorts);
+  if (x && typeof x === 'object') return Object.fromEntries(Object.entries(x).map(([k, v]) => [k, mapPorts(v)]));
+  return x;
+};
 const load = f => fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l))
   .filter(r => r.method !== 'OPTIONS' && (!onlyPaths || onlyPaths.test(String(r.path))));
 
@@ -47,7 +57,7 @@ const readKey = r => JSON.stringify([originOf(r), pathOf(r), [...new Set((r.quer
 const show = r => `${r.method} ${r.origin || ''}${r.path}${(r.query || []).length ? '?' + r.query.join('&') : ''}${r.body ? ' ' + JSON.stringify(r.body).slice(0, 200) : ''}  （第 ${r.step} 步 ${r.op}${r.label ? '：' + String(r.label).slice(0, 40) : ''}）`;
 
 const a = load(fileA);
-const b = load(fileB);
+const b = load(fileB).map(r => (portMap.size ? { ...r, query: mapPorts(r.query), body: mapPorts(r.body) } : r));
 const isWrite = r => r.method !== 'GET';
 const wa = a.filter(isWrite);
 const wb = b.filter(isWrite);
@@ -91,6 +101,7 @@ for (const [k, r] of ra) if (!rb.has(k)) problems.push(`读请求：新页面没
 for (const [k, r] of rb) if (!ra.has(k)) problems.push(`读请求：旧页面没有发过\n    新：${show(r)}`);
 
 if (onlyPaths) console.log(`只比路径符合 ${onlyPaths} 的请求`);
+if (portMap.size) console.log(`新页面请求体与查询串里的端口先换回基线时的再比：${[...portMap].map(([n, o]) => `${n} → ${o}`).join('、')}`);
 console.log(`旧页面：写请求 ${wa.length} 条，读请求 ${ra.size} 种（共 ${a.length - wa.length} 条）`);
 console.log(`新页面：写请求 ${wb.length} 条，读请求 ${rb.size} 种（共 ${b.length - wb.length} 条）`);
 if (problems.length) {
