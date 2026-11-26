@@ -233,7 +233,7 @@
 - `max` 缺省 800、上限 5000；`wait` 见 1.4。每个来源的环 5,000 行。
 - 应答 `LogsResponse`：`source`、`from`（这次第一行的行号，没有行是 0）、`next`、`reset`、`dropped`、`more`、`oldest`、`newest`、`file`（正在读的文件；`job` / `agent` 是空串）、`lines[]`、`instance`。
 - 一行 `LogLine`：`{ n, t, level, text }`。`level`（`info` / `warn` / `error`）是代理按关键字猜的（同面板 `events::guess_level`），提示里照旧写明是猜的。
-- **隐去在代理端做**：一行里含 `password`、`passwd`、`pwd=`、`secret`、`token`、`authorization`、`bearer `、`v_password`、`口令`、`密码`（不分大小写；`agent.toml` 的 `redact_keywords` 可改）就整行换成「（这一行可能含账号信息，已隐去）」再进环。〔出入〕设计说照 `stack.ps1` 的 `log_redact_pattern`（正则）；这一版用关键字表，没接那条正则。任务输出文件里也是隐去后的。
+- **隐去在代理端做**：一行里含 `password`、`passwd`、`pwd=`、`pass`、`pasext`、`psw`、`secret`、`token`、`authorization`、`bearer `、`v_password`、`口令`、`密码`（不分大小写；`agent.toml` 的 `redact_keywords` 可改）就整行换成「（这一行可能含账号信息，已隐去）」再进环。〔出入〕设计说照 `stack.ps1` 的 `log_redact_pattern`（正则）；这一版用关键字表，没接那条正则。任务输出文件里也是隐去后的。
 
 ### 4.2 `GET /v1/notices?after=<n>&max=<n>`〔新增〕
 
