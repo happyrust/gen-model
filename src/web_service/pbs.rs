@@ -5,6 +5,7 @@
 //!   带 `rebuilding: true`，免得读到半棵。
 //! - 读出来的每个节点带 `element_cnt`：子树里的构件节点数（口径同回执的「构件」），整棵树一次算好、按最近一次
 //!   重建回执缓存。
+//! - `GET /refnos?node=pbs:<id>`：节点子树里全部构件的 refno（含它自己），前端显隐 / 隔离 / 加载整枝用；走同一份缓存。
 //!
 //! vendor 生成的节点 id 都是字符串：根是 `pbs:⟨0⟩`（不是数字 `pbs:0`），构件是 `pbs:⟨a_b⟩`，骨架是名字的哈希串；
 //! 查询一律 `type::thing('pbs', $id)` 配字符串。父子边的 id 是 `pbs_owner:[父, 序号]`，边上没有 `order_num` 字段，
@@ -211,9 +212,18 @@ pub(crate) async fn ancestors_on(db: &Surreal<Any>, refno: &str) -> anyhow::Resu
 /// 读接口只在重建之外回数据，树只在重建时变：按最近一次回执的起止时间缓存，回执变了才重算。
 type TreeVersion = Option<(String, Option<String>)>;
 
-static ELEMENT_COUNTS: LazyLock<
-    tokio::sync::Mutex<Option<(TreeVersion, Arc<HashMap<String, u64>>)>>,
-> = LazyLock::new(|| tokio::sync::Mutex::new(None));
+static TREE_INDEX: LazyLock<tokio::sync::Mutex<Option<(TreeVersion, Arc<PbsTreeIndex>)>>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(None));
+
+/// 整棵树的读侧索引，键都是裸 id。
+#[derive(Debug, Default)]
+pub(crate) struct PbsTreeIndex {
+    /// 全部节点；构件节点带它的 refno（`a_b`），其余为 `None`
+    refnos: HashMap<String, Option<String>>,
+    children: HashMap<String, Vec<String>>,
+    /// 子树里的构件节点数
+    counts: HashMap<String, u64>,
+}
 
 #[derive(Debug, Deserialize)]
 struct CountRow {
@@ -228,8 +238,8 @@ struct EdgeRow {
     parent: String,
 }
 
-/// 整棵树每个节点子树里的构件节点数，键是裸 id。构件与 [`NodeRow::into_node`] 同一口径判。
-pub(crate) async fn element_counts_on(db: &Surreal<Any>) -> anyhow::Result<HashMap<String, u64>> {
+/// 整棵树一次读出来建索引。构件与 [`NodeRow::into_node`] 同一口径判。
+pub(crate) async fn tree_index_on(db: &Surreal<Any>) -> anyhow::Result<PbsTreeIndex> {
     let mut response = db
         .query(
             "SELECT \
@@ -243,7 +253,7 @@ pub(crate) async fn element_counts_on(db: &Surreal<Any>) -> anyhow::Result<HashM
         .check()?;
     let rows: Vec<CountRow> = response.take(0)?;
     let edges: Vec<EdgeRow> = response.take(1)?;
-    let is_element: HashMap<String, bool> = rows
+    let refnos: HashMap<String, Option<String>> = rows
         .into_iter()
         .map(|row| {
             let id = row.id.clone();
@@ -255,14 +265,21 @@ pub(crate) async fn element_counts_on(db: &Surreal<Any>) -> anyhow::Result<HashM
                 children_cnt: None,
             }
             .into_node();
-            (id, node.kind == PbsNodeKind::Element)
+            (id, node.refno.filter(|_| node.kind == PbsNodeKind::Element))
         })
         .collect();
     let mut children: HashMap<String, Vec<String>> = HashMap::new();
     for edge in edges {
         children.entry(edge.parent).or_default().push(edge.child);
     }
-    Ok(subtree_element_counts(&is_element, &children))
+    let is_element: HashMap<String, bool> =
+        refnos.iter().map(|(id, refno)| (id.clone(), refno.is_some())).collect();
+    let counts = subtree_element_counts(&is_element, &children);
+    Ok(PbsTreeIndex {
+        refnos,
+        children,
+        counts,
+    })
 }
 
 /// 自底向上累加。成环的几个节点互相不计（祖先接口会单独报成环），不死循环。
@@ -297,18 +314,39 @@ fn subtree_element_counts(
     counts
 }
 
-async fn element_counts_cached(db: &Surreal<Any>) -> anyhow::Result<Arc<HashMap<String, u64>>> {
+/// 节点子树里全部构件的 refno，含它自己，按 refno 排。成环的节点只走一次。
+fn subtree_element_refnos(index: &PbsTreeIndex, id: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut stack = vec![id];
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        if let Some(Some(refno)) = index.refnos.get(cur) {
+            out.push(refno.clone());
+        }
+        if let Some(kids) = index.children.get(cur) {
+            stack.extend(kids.iter().map(String::as_str));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+async fn tree_index_cached(db: &Surreal<Any>) -> anyhow::Result<Arc<PbsTreeIndex>> {
     let version: TreeVersion =
         pbs_rebuild::latest().map(|receipt| (receipt.started_at, receipt.finished_at));
-    let mut cached = ELEMENT_COUNTS.lock().await;
-    if let Some((cached_version, counts)) = cached.as_ref()
+    let mut cached = TREE_INDEX.lock().await;
+    if let Some((cached_version, index)) = cached.as_ref()
         && *cached_version == version
     {
-        return Ok(Arc::clone(counts));
+        return Ok(Arc::clone(index));
     }
-    let counts = Arc::new(element_counts_on(db).await?);
-    *cached = Some((version, Arc::clone(&counts)));
-    Ok(counts)
+    let index = Arc::new(tree_index_on(db).await?);
+    *cached = Some((version, Arc::clone(&index)));
+    Ok(index)
 }
 
 fn with_element_counts(mut nodes: Vec<PbsNode>, counts: &HashMap<String, u64>) -> Vec<PbsNode> {
@@ -382,8 +420,8 @@ pub async fn pbs_roots() -> Result<Json<Value>, ApiError> {
     }
     let db: &Surreal<Any> = &aios_core::SUL_DB;
     let nodes = children_on(db, ROOT_ID).await.map_err(read_failed)?;
-    let counts = element_counts_cached(db).await.map_err(read_failed)?;
-    Ok(Json(json!({ "nodes": with_element_counts(nodes, &counts), "rebuilding": false })))
+    let index = tree_index_cached(db).await.map_err(read_failed)?;
+    Ok(Json(json!({ "nodes": with_element_counts(nodes, &index.counts), "rebuilding": false })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -400,8 +438,8 @@ pub async fn pbs_children(Query(query): Query<PbsChildrenQuery>) -> Result<Json<
     }
     let db: &Surreal<Any> = &aios_core::SUL_DB;
     let nodes = children_on(db, &parent).await.map_err(read_failed)?;
-    let counts = element_counts_cached(db).await.map_err(read_failed)?;
-    Ok(Json(json!({ "nodes": with_element_counts(nodes, &counts), "rebuilding": false })))
+    let index = tree_index_cached(db).await.map_err(read_failed)?;
+    Ok(Json(json!({ "nodes": with_element_counts(nodes, &index.counts), "rebuilding": false })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -419,9 +457,9 @@ pub async fn pbs_ancestors(Query(query): Query<PbsAncestorsQuery>) -> Result<Jso
     let db: &Surreal<Any> = &aios_core::SUL_DB;
     match ancestors_on(db, &refno).await {
         Ok(Some(found)) => {
-            let counts = element_counts_cached(db).await.map_err(read_failed)?;
+            let index = tree_index_cached(db).await.map_err(read_failed)?;
             Ok(Json(json!({
-                "path": with_element_counts(found.path, &counts),
+                "path": with_element_counts(found.path, &index.counts),
                 "complete": found.complete,
                 "rebuilding": false,
             })))
@@ -429,6 +467,32 @@ pub async fn pbs_ancestors(Query(query): Query<PbsAncestorsQuery>) -> Result<Jso
         Ok(None) => Err(ApiError::not_found(format!("构件 {refno} 不在 PBS 树里"))),
         Err(error) => Err(read_failed(error)),
     }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PbsRefnosQuery {
+    node: String,
+}
+
+/// GET /api/v1/pbs/refnos?node=pbs:<id> — 节点子树里全部构件的 refno（含它自己）。不在 PBS 树里回 404。
+pub async fn pbs_refnos(Query(query): Query<PbsRefnosQuery>) -> Result<Json<Value>, ApiError> {
+    let node = parse_pbs_id(&query.node)
+        .ok_or_else(|| ApiError::bad_request(format!("node 要写成 pbs:<id>，收到 {}", query.node)))?;
+    if pbs_rebuild::is_running() {
+        return Ok(Json(json!({ "node": format!("pbs:{node}"), "refnos": [], "rebuilding": true })));
+    }
+    let db: &Surreal<Any> = &aios_core::SUL_DB;
+    let index = tree_index_cached(db).await.map_err(read_failed)?;
+    if !index.refnos.contains_key(&node) {
+        return Err(ApiError::not_found(format!("节点 pbs:{node} 不在 PBS 树里")));
+    }
+    let refnos = subtree_element_refnos(&index, &node);
+    Ok(Json(json!({
+        "node": format!("pbs:{node}"),
+        "count": refnos.len(),
+        "refnos": refnos,
+        "rebuilding": false,
+    })))
 }
 
 #[cfg(test)]
@@ -531,7 +595,8 @@ mod tests {
     #[tokio::test]
     async fn element_counts_cover_each_subtree_without_counting_rooms_or_skeleton() {
         let db = seeded("element_counts").await;
-        let counts = element_counts_on(&db).await.unwrap();
+        let index = tree_index_on(&db).await.unwrap();
+        let counts = &index.counts;
         let of = |id: &str| counts.get(id).copied();
         assert_eq!(of("24383_300"), Some(1), "支吊架下挂一个框架构件");
         assert_eq!(of("9001"), Some(3), "房间本身不算，下面的构件与子构件都算");
@@ -540,7 +605,7 @@ mod tests {
         assert_eq!(of(ROOT_ID), Some(3), "虚根下是整棵树的构件数，父边没写进去的孤儿不在里面");
         assert_eq!(of("24383_68481"), Some(0));
 
-        let level = with_element_counts(children_on(&db, "10").await.unwrap(), &counts);
+        let level = with_element_counts(children_on(&db, "10").await.unwrap(), counts);
         let shown: Vec<(&str, u64)> = level
             .iter()
             .map(|node| (node.id.as_str(), node.element_cnt))
@@ -556,6 +621,46 @@ mod tests {
             ("b".to_owned(), vec!["a".to_owned()]),
         ]);
         assert_eq!(subtree_element_counts(&is_element, &children).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn subtree_refnos_list_every_element_under_a_node_including_itself() {
+        let db = seeded("subtree_refnos").await;
+        let index = tree_index_on(&db).await.unwrap();
+        assert_eq!(
+            subtree_element_refnos(&index, "9001"),
+            ["24383_300", "24383_301", "24383_68481"],
+            "房间下的构件与子构件，房间自己不算，按 refno 排"
+        );
+        assert_eq!(
+            subtree_element_refnos(&index, "24383_300"),
+            ["24383_300", "24383_301"],
+            "构件自己也在里面"
+        );
+        assert_eq!(subtree_element_refnos(&index, "12"), Vec::<String>::new());
+        assert_eq!(
+            subtree_element_refnos(&index, ROOT_ID).len(),
+            3,
+            "父边没写进去的孤儿不在虚根下"
+        );
+        assert!(index.refnos.contains_key("24383_99"));
+        assert!(!index.refnos.contains_key("没有这个"));
+    }
+
+    #[test]
+    fn a_cycle_in_the_owner_edges_does_not_hang_the_refno_walk() {
+        let index = PbsTreeIndex {
+            refnos: HashMap::from([
+                ("a".to_owned(), Some("1_1".to_owned())),
+                ("b".to_owned(), Some("1_2".to_owned())),
+            ]),
+            children: HashMap::from([
+                ("a".to_owned(), vec!["b".to_owned()]),
+                ("b".to_owned(), vec!["a".to_owned()]),
+            ]),
+            counts: HashMap::new(),
+        };
+        assert_eq!(subtree_element_refnos(&index, "a"), ["1_1", "1_2"]);
     }
 
     #[test]
@@ -597,13 +702,14 @@ mod tests {
     }
 
     #[test]
-    fn the_four_routes_are_mounted() {
+    fn the_pbs_routes_are_mounted() {
         let router = include_str!("mod.rs");
         for route in [
             ".route(\"/api/v1/pbs/rebuild\", post(pbs::pbs_rebuild))",
             ".route(\"/api/v1/pbs/roots\", get(pbs::pbs_roots))",
             ".route(\"/api/v1/pbs/children\", get(pbs::pbs_children))",
             ".route(\"/api/v1/pbs/ancestors\", get(pbs::pbs_ancestors))",
+            ".route(\"/api/v1/pbs/refnos\", get(pbs::pbs_refnos))",
         ] {
             assert!(router.contains(route), "没挂：{route}");
         }
