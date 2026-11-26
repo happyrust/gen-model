@@ -1,5 +1,22 @@
 ## 2026-11-26
 
+### 部署面板 Vue 版加「项目管理」页；ADR-107 / ADR-108 摘进 feat/048
+
+- **为什么**：项目管理页（ADR-108）原来只在旧网页上（项目管理那条线），Vue 面板没有。用户 2026-11-26 选定把它并进 Vue 面板：
+  后端和代理的提交照搬，网页那一页用 Vue 重写（计划 `docs/plans/2026-11-26-deploy-dash-vue-project-page-plan.md`，追踪 issue #389）。
+- **改**（分支 `feat/048-deploy-dash-vue`，本地提交，未推送）：
+  - ADR-107 四个、项目管理页计划与 ADR-108 六个提交按原顺序 `cherry-pick -x` 摘过来（不合并 refactor、不带 PBS），冲突解法写在
+    各提交说明末尾：代理的「免令牌模式也要令牌」并进 `token_even_when_open`（和 `/v1/fs`、`/v1/e3d`、`/v1/db` 一组）；
+    `PROTOCOL.md` 里项目管理一节改叫 6.16，`DASHBOARD-DESIGN.md` 里放第 23 节；旧网页只留队列 `qStatus` 与任务名 `JOB_NAME`
+    两处纯逻辑。
+  - Vue 面板新页签「项目管理」（排在「房间」后）：必备数据库状态表、库里的元素（按类型筛、搜索、翻页、展开属性）、
+    手动重新初始化；纯函数从旧网页原样搬到 `web-vue/src/stores/projectModel.ts`；队列页「放行」提示认 `essential` 与
+    `manual_reinit`，任务名加「重新初始化必备数据」。产物 2,290,688 字节（预算 2.4 MB），手写样式多一份 `styles/project.css`。
+- **注意**：项目管理页由后端隐去口令一类属性（ADR-108），数据管理页原样显示（ADR-109）。
+- **实测**：后端 ADR-107 六个模块 380 过、lib 全量 3774 过（读集对照那一条因共用 `vendor/e3d-model` 的读集已变而失败，
+  和这次的提交无关）；网页 `npm run check` 全过（Vitest 1243 条）。其余（`tools/deploy-dash` 的 `cargo test`、Spec 048 走查、真机）
+  见计划 §7。
+
 ### 部署面板加「数据管理」页：照 Surrealist 浏览站点库的表、执行 SurrealQL（ADR-109）
 
 - **为什么**：要在部署面板里直接看站点 SurrealDB 里的表和记录、查数据，必要时改个别记录，不用另开 Surrealist、不用把库账号交给人。
