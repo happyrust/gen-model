@@ -119,6 +119,27 @@ Test '后端配置：只改入口管的键，账号口令两行和别的行一�
     Assert-True (Test-Path -LiteralPath (Join-Path $cfg.Backend.WorkDir 'resource\surreal\common.surql')) '函数脚本拷进了后端的工作目录'
 }
 
+Test '后端的工作目录：resource 根下的配置表（PBS 重建要的 ssc_level.xlsx、专业分类.xlsx）跟函数脚本一起拷过去；表换了再起会重拷' {
+    $script:GenSaid.Clear()
+    $env0 = New-GenRoot
+    Write-TestFile (Join-Path $env0.Root 'resource\ssc_level.xlsx') 'fake ssc_level table'
+    Write-TestFile (Join-Path $env0.Root 'resource\专业分类.xlsx') 'fake major table'
+    Write-TestFile (Join-Path $env0.Root 'resource\notes.txt') 'not a table'
+    $cfg = Get-StackConfig $env0.Config
+    Initialize-BackendFiles $cfg
+    $tables = Join-Path $cfg.Backend.WorkDir 'resource'
+    foreach ($name in 'ssc_level.xlsx', '专业分类.xlsx') {
+        $copied = Join-Path $tables $name
+        Assert-True (Test-Path -LiteralPath $copied -PathType Leaf) "$name 拷进了后端的工作目录"
+        Assert-Equal ([System.IO.File]::ReadAllText((Join-Path $env0.Root "resource\$name"))) ([System.IO.File]::ReadAllText($copied)) "$name 和包里的一样"
+    }
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $tables 'notes.txt'))) '不是表格的不拷'
+
+    Write-TestFile (Join-Path $env0.Root 'resource\ssc_level.xlsx') 'fake ssc_level table, newer release'
+    Initialize-BackendFiles $cfg
+    Assert-Equal 'fake ssc_level table, newer release' ([System.IO.File]::ReadAllText((Join-Path $tables 'ssc_level.xlsx'))) '包里的表换了：再起一次就是新的'
+}
+
 Test '后端配置：[init] on_node_generate 写成 node_generate_data_ingest；早先生成、没有这个键的配置只在要开时提醒' {
     # 安装包的写法：写开
     $script:GenSaid.Clear()

@@ -1452,6 +1452,21 @@ function Initialize-BackendFiles($Cfg) {
             if (-not $same) { Copy-Item -LiteralPath $file.FullName -Destination $dest -Force }
         }
     }
+    # 配置表：后端也按「当前目录\resource」读，PBS 重建要的 ssc_level.xlsx、专业分类.xlsx 缺一张就拒绝重建。
+    # 包里放在 resource\ 根下，和函数脚本一样拷过去（只拷有变化的）。
+    $tables = Join-Path $work 'resource'
+    if ($Cfg.Backend.ResourceDir -ine $tables) {
+        New-Dir $tables
+        foreach ($file in @(Get-ChildItem -LiteralPath $Cfg.Backend.ResourceDir -Filter '*.xlsx' -File -ErrorAction SilentlyContinue)) {
+            $dest = Join-Path $tables $file.Name
+            $same = $false
+            if (Test-Path -LiteralPath $dest) {
+                $existing = Get-Item -LiteralPath $dest
+                $same = ($existing.Length -eq $file.Length -and $existing.LastWriteTimeUtc -eq $file.LastWriteTimeUtc)
+            }
+            if (-not $same) { Copy-Item -LiteralPath $file.FullName -Destination $dest -Force }
+        }
+    }
 
     $configFile = $Cfg.Backend.ConfigFile
     if (-not (Test-Path -LiteralPath $configFile)) {
