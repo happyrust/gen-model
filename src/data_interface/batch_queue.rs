@@ -282,6 +282,15 @@ fn reinitialize_start(file_latest_sesno: i32) -> i32 {
     if file_latest_sesno == 0 { 0 } else { 1 }
 }
 
+/// Meta 库（SYST / DICT / COMM / MISC / GLB / GLOB）从没应用过的首载窗口（ADR-107）：队列暂停时照样出队。
+/// 普通窗口的左端恒为入队时的水位 + 1，左端为 1 就是水位 0；初始化过的库的增量窗口与回退重建
+/// （`Reinitialize`）都不算，仍听暂停。
+pub fn is_essential_first_load(batch: &DataBatch) -> bool {
+    batch.phase == crate::data_interface::initialization_phase::DataPhase::Meta
+        && batch.intent == BatchIntent::ApplyWindow
+        && batch.start_sesno == 1
+}
+
 /// FIFO 出队并冻结：取最早入队的那条排队项，转 `Running`，返回它的下标。
 ///
 /// 冻结点与现状严丝合缝——`merged_sesnos` 兑现的正是「执行真正开始之前」的那次重扫，
@@ -1127,6 +1136,27 @@ mod tests {
             NextDispatch::Idle,
             "挂起行有例外也不出队：放行挂起行是入队那一侧的事"
         );
+    }
+
+    /// ADR-107：只有 Meta 库从没应用过的首载窗口算「必备首载」；Meta 的增量窗口、回退重建与设计库首载都不算。
+    #[test]
+    fn only_never_applied_meta_windows_are_essential_first_loads() {
+        use crate::data_interface::initialization_phase::DataPhase;
+        let meta = |start: i32, end: i32| DataBatch {
+            phase: DataPhase::Meta,
+            db_type: "SYST".into(),
+            ..queued(8191, start, end)
+        };
+        assert!(is_essential_first_load(&meta(1, 1512)));
+        assert!(!is_essential_first_load(&meta(1457, 1512)), "初始化过的库的增量窗口");
+        assert!(
+            !is_essential_first_load(&DataBatch {
+                intent: BatchIntent::Reinitialize,
+                ..meta(1, 1512)
+            }),
+            "回退重建"
+        );
+        assert!(!is_essential_first_load(&queued(8000, 1, 40)), "设计库首载");
     }
 
     /// 前置阶段的行跟着带例外的设计库行出队，同阶段没有例外的不出队；阶段闸（`is_eligible`）照旧说了算。

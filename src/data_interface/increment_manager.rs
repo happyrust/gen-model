@@ -48,13 +48,22 @@ use tracing_subscriber::fmt::format;
 
 use crate::consts::PDMS_ELEMENTS_TABLE;
 
-fn automatic_discovery_admits(
+/// 初始化准入门：自动发现收不收这个库。`/dbnums` 逐行的 `awaiting_manual_initialization`
+/// 用的也是它，两处一个口径。
+pub(crate) fn automatic_discovery_admits(
+    db_type: &str,
     initialized: bool,
     auto_initialize_new_dbnums: bool,
     already_queued: bool,
 ) -> bool {
     // An accepted manual initialization must survive Meta -> Design manifest refreshes.
-    initialized || auto_initialize_new_dbnums || already_queued
+    // Meta 库承载 MDB 声明与 UDA 字典，是设计库初始化的前置：站点一启动就要在库里，
+    // 不等手动初始化（ADR-107）。
+    initialized
+        || auto_initialize_new_dbnums
+        || already_queued
+        || crate::data_interface::initialization_phase::DataPhase::of_db_type(db_type)
+            == crate::data_interface::initialization_phase::DataPhase::Meta
 }
 
 /// [`AiosDBManager::discover_batch`] 的三种结局。「拦下等手动初始化」此前与「水位已
@@ -68,6 +77,7 @@ enum DiscoveryOutcome {
     /// 水位已覆盖（或合法空库凭据在案），本轮没活。
     UpToDate,
     /// 从未应用过且 `auto_initialize_new_dbnums = false`：不入队，等 plant-ui 手动初始化。
+    /// Meta 库不会落到这里（ADR-107）。
     AwaitingManualInitialization,
 }
 
@@ -173,11 +183,28 @@ pub(crate) fn offline_manager_for_tests() -> AiosDBManager {
 mod tests {
     #[test]
     fn automatic_discovery_keeps_existing_databases_and_cold_databases_are_opt_in() {
-        assert!(!super::automatic_discovery_admits(false, false, false));
-        assert!(super::automatic_discovery_admits(true, false, false));
-        assert!(super::automatic_discovery_admits(false, true, false));
-        assert!(super::automatic_discovery_admits(true, true, false));
-        assert!(super::automatic_discovery_admits(false, false, true));
+        assert!(!super::automatic_discovery_admits("DESI", false, false, false));
+        assert!(super::automatic_discovery_admits("DESI", true, false, false));
+        assert!(super::automatic_discovery_admits("DESI", false, true, false));
+        assert!(super::automatic_discovery_admits("DESI", true, true, false));
+        assert!(super::automatic_discovery_admits("DESI", false, false, true));
+    }
+
+    /// ADR-107：Meta 库从没初始化过、开关关着也照样准入；设计库与目录库照旧要开关。
+    #[test]
+    fn the_admission_gate_never_holds_meta_libraries() {
+        for db_type in ["SYST", "DICT", "COMM", "MISC", "GLB", "GLOB", "syst"] {
+            assert!(
+                super::automatic_discovery_admits(db_type, false, false, false),
+                "{db_type}"
+            );
+        }
+        for db_type in ["DESI", "ISOD", "CATA", "PADD", ""] {
+            assert!(
+                !super::automatic_discovery_admits(db_type, false, false, false),
+                "{db_type}"
+            );
+        }
     }
 
     /// 快照是「最近一轮重扫」语义：整面覆写（**含空轮清空**——手动初始化完成后
@@ -1521,6 +1548,52 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(&path, bytes).expect("write synthetic sweep db");
         path
+    }
+
+    /// ADR-107：开关关着、库里从没有水位时，Meta 库（这里是主项目的 SYST 与一个 DICT）照样发现成
+    /// 首载批次，设计库仍进「等待手动初始化」——新站点的启动重扫就把必备数据排进去。
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn discovery_admits_never_initialized_meta_libraries_while_the_gate_is_closed() {
+        use crate::data_interface::initialization_phase::DataPhase;
+
+        let _gate_closed = crate::options::AutoInitializeNewDbnumsOverride::set(false);
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("increment")
+            .use_db("meta_admission_test")
+            .await
+            .unwrap();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ams_dir = tmp.path().join("AvevaMarineSample").join("ams000");
+        std::fs::create_dir_all(&ams_dir).unwrap();
+        let mgr = super::offline_manager_for_tests();
+
+        for (name, dbnum, db_type, meta) in [
+            ("amssys", 996611, "SYST", true),
+            ("ams996612_0001", 996612, "DICT", true),
+            ("ams996613_0001", 996613, "DESI", false),
+        ] {
+            let path = write_synthetic_sweep_db(&ams_dir, name, dbnum, db_type, 10, 0);
+            let outcome = mgr
+                .discover_batch_on(&db, "AvevaMarineSample", &path, db_type, dbnum, 10, 0)
+                .await
+                .unwrap_or_else(|error| panic!("{db_type} dbnum={dbnum}: {error:#}"));
+            match (outcome, meta) {
+                (super::DiscoveryOutcome::Batch(found), true) => {
+                    assert_eq!(found.phase, DataPhase::Meta, "{db_type}");
+                    assert_eq!(found.applied_sesno, 0, "{db_type} 按首载入队");
+                    assert_eq!(found.file_latest_sesno, 10, "{db_type}");
+                }
+                (super::DiscoveryOutcome::AwaitingManualInitialization, false) => {}
+                (super::DiscoveryOutcome::Batch(_), false) => {
+                    panic!("{db_type} 从没初始化过、开关关着：设计库要等手动初始化")
+                }
+                (_, true) => panic!("{db_type} 是 Meta 库：开关关着也必须入队"),
+                (super::DiscoveryOutcome::UpToDate, false) => {
+                    panic!("{db_type} 文件有会话、库里没有水位，不是「已是最新」")
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -8987,7 +9060,7 @@ impl AiosDBManager {
     ///
     /// 基线（水位 0、文件有会话）与增量窗口在这里不分家——都只是「有活要干」
     /// （[`DiscoveryOutcome::Batch`]），具体怎么干由 worker 冻结点重扫时的
-    /// `execute_one_dbnum` 决定。`UpToDate` 表示水位已覆盖；从未应用过的库在
+    /// `execute_one_dbnum` 决定。`UpToDate` 表示水位已覆盖；从未应用过的非 Meta 库在
     /// `auto_initialize_new_dbnums = false` 时给 `AwaitingManualInitialization`
     /// ——不入队，由调用方进桶汇总。水位/数据支撑读取失败必须上浮给 manifest
     /// 记录为阶段 blocker，不能把未知状态伪装成 up-to-date。
@@ -9014,6 +9087,7 @@ impl AiosDBManager {
             .await
             .with_context(|| format!("dbnum={db_num} 读取应用水位失败"))?;
         if !automatic_discovery_admits(
+            db_type,
             state.as_ref().is_some_and(|state| state.initialized),
             crate::options::auto_initialize_new_dbnums(),
             crate::data_interface::batch_scheduler::BatchScheduler::global()
@@ -9358,6 +9432,7 @@ impl AiosDBManager {
             .await
             .with_context(|| format!("dbnum={db_num} 读取应用水位失败"))?;
         if !automatic_discovery_admits(
+            db_type,
             state.as_ref().is_some_and(|state| state.initialized),
             crate::options::auto_initialize_new_dbnums(),
             crate::data_interface::batch_scheduler::BatchScheduler::global()

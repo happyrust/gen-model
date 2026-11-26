@@ -142,7 +142,9 @@ function qStatus(r, paused, next) {
     return { word: '等库连接', tone: 'warn', sub: qLinkWait(r.waiting_on_link), tip: '后端连不上数据库时不开新批次：排着的行留在队里、不记失败，连上并稳定后按原顺序出队' };
   }
   if (paused && r.pause_release) {
-    const tip = r.pause_release === 'prerequisite' ? '节点带出的库要用到它：增量同步暂停时照样出队' : '有人在模型里点了缺数据的节点：增量同步暂停时照样出队';
+    const tip = r.pause_release === 'prerequisite' ? '节点带出的库要用到它：增量同步暂停时照样出队'
+      : r.pause_release === 'essential' ? '系统库、字典库还没入过库：增量同步暂停时也先把它们放进库里'
+      : '有人在模型里点了缺数据的节点：增量同步暂停时照样出队';
     return { word: '放行', tone: 'accent', sub: sub || (next ? '下一个跑' : ''), tip };
   }
   if (paused) return { word: '暂停中', tone: '', sub, tip: '增量同步暂停中，恢复后按原顺序出队' };
