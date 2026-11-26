@@ -37,6 +37,11 @@
    增量窗口、回退重建（`Reinitialize`）与设计库行仍听暂停；暂停标志本身不动。
 4. **首载走现成的路**：入队后由 worker 冻结点的 `needs_initial_load` → `initialize_dbnum_baseline` 接管，与手动执行
    同一个基线，不新开 SYS 引导（`sys_metadata_has_no_bootstrap_of_its_own` 钉着）。
+5. **暂停中照做换阶段重扫**：Meta 首载跑完，协调器转入 `discovering` 并要求重扫；这一轮重扫本在空闲轮里，暂停时
+   空闲轮不跑。worker 主循环在「队列暂停且协调器要重扫」（`InitializationCoordinator::rescan_requested`，只看不取）时
+   照做 `rescan_for_phase_or_scope`：重扫只发现、入队，暂停照旧只挡出队；空闲轮其余的活照旧不做。不这样做，暂停
+   着的新站点启动会卡在「等 Meta → Design 数据清单」（没有阻断，180 秒降级也不触发）——真机对照里发现、
+   当场修掉。
 
 ## 没做的
 
@@ -48,7 +53,8 @@
 
 ## 后果
 
-- 新站点首启多跑 Meta 首载：样例工程 17 个库，ADR-103 的 P0 实测是「17 个系统库 19 秒」。
+- 新站点首启多跑 Meta 首载：样例工程 17 个库，2026-11-26 真机对照合计约 11 秒（SYST 8191 本身 0.3 秒）；ADR-103 的 P0
+  实测是「17 个系统库 19 秒」。重启时已是最新，不重做。
 - 某个 Meta 库读不动（DICT 文件坏、被 E3D 占着）时 Meta 阶段 blocked，之后手动初始化的设计库也过不了阶段闸——
   与此前手动执行「永远随批」时一样；启动等待「受阻且无批次在跑 180 秒降级」照旧。
 - 队列暂停时也会有批次在跑（Meta 首载）。部署面板队列表写「放行」，提示「系统库、字典库还没入过库：
@@ -57,5 +63,8 @@
 ## 实施记录（2026-11-26）
 
 - 代码：`increment_manager.rs`（准入门）、`batch_queue.rs`（`is_essential_first_load`）、`batch_scheduler.rs`（`PauseExemptions`、派发门、
-  行注记）、`web_service/handlers.rs`（`/dbnums` 名单）；部署面板 `web/build/e2-queue.js` 与重新拼装的 `dashboard.html`。
+  行注记）、`web_service/handlers.rs`（`/dbnums` 名单）、`initialization_phase.rs`（`rescan_requested`）、`batch_worker.rs`
+  （暂停中的换阶段重扫）；部署面板 `web/build/e2-queue.js` 与重新拼装的 `dashboard.html`。
+- 提交（`fix/meta-data-at-startup-0.1.55`，起点 `pbs/acceptance-0.1.55` 的 `a33e41ac1`）：`4686233d0` 准入门与暂停放行，
+  `2a3a6a7cb` 文档，`082592f51` 暂停中的换阶段重扫；同样的提交摘到了本地 `refactor` 上的 `fix/meta-data-at-startup`。
 - 验证见 `docs/evidence/2026-11-26-meta-data-at-startup.md`。

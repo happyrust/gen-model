@@ -23,6 +23,25 @@
   118 张表、`pe` 23780 条）上走了只读浏览与查询，写模式只在一张专用表上新建、改、删、删表，root 复查类型都在、只读下的 DELETE
   没有生效、审计齐全。
 
+### 站点启动即把 SYST 等系统库、字典库放进库里（ADR-107）
+
+- **为什么**：用户要求每次部署面板的站点启动后就把 SYST 等必备数据放进数据库。查下来代码本意就是「首轮重扫把 SYS
+  元数据当普通库首载」，但初始化准入门（`auto_initialize_new_dbnums`，部署包 `[init] auto_new = false`）不看库类型，
+  新站点的 SYST 和设计库一起被挡成「等待手动初始化」；初始化过的站点则被「增量同步」暂停挡住（面板默认站点 8482：
+  SYST 1457..1512 从 11-22 排到 11-26）。
+- **改**：
+  - 准入门豁免 Meta 库（SYST / DICT / COMM / MISC / GLB / GLOB）；`/dbnums` 的 `awaiting_manual_initialization` 同口径。
+    设计库照旧等手动初始化。
+  - 队列暂停时放行 Meta 库从没应用过的首载（行注记 `pause_release = essential`）；Meta 的增量、回退重建与设计库
+    仍听暂停；暂停中照做换阶段重扫，启动不卡在「等 Meta → Design 数据清单」。
+  - 部署面板队列表认 `essential` 的提示；CONTEXT.md「初始化准入门」词条、ADR-107、部署包说明同步。
+  - `startup_autorun = false` 不放行（见 ADR-107「没做的」）。
+- **验证**（cargo 一律经构建锁、`--offline --locked`；明细在 `docs/evidence/2026-11-26-meta-data-at-startup.md`）：相关六个模块
+  单测 379 过；release 构建过；隔离空库真机对照：改前 0.1.55 一个 Meta 库都不入队、`pe` 0 行；改后在预设暂停的
+  空库上 17 个 Meta 库约 11 秒全部入库（SYST 1512/1512），设计库不动，重启不重做。
+- **分支**：`fix/meta-data-at-startup-0.1.55`（基于 `pbs/acceptance-0.1.55`，已验证）与 `fix/meta-data-at-startup`（基于本地
+  `refactor`，同样的提交）；本地提交，未推送。
+
 ## 2026-11-23 / 2026-11-24
 
 ### 异地协同组网进部署面板；旧 mqtt 特性退役
