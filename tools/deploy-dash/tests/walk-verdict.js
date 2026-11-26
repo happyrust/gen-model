@@ -8,6 +8,7 @@
 //   2. 断言不比旧页面的基线差：基线里通过的断言这次都通过，基线里没有的步骤失败（STEP-FAIL）这次也不能有。
 //      只做了一部分的场景（plan 里写了 required）只看列出的那些断言。
 //   3. 请求和基线一致：reqlog-diff.js，里程碑期间只比 plan 里 paths 圈定的接口。
+//      出口登记了 ports（走查换了端口）时，新页面请求里写到的这些端口先换回基线的再比（reqlog-diff.js --ports）。
 //   4. 截图和基线一致：shot-diff.js，超出容差的每一张都要在 plan 的 shots 里登记了原因。
 //   5. 页面结构和基线一致：dom-diff.js 比场景里 dom 操作存下的结构（元素、类名、属性、文字），不一样的每一份都要在 plan 的 dom 里登记了原因。
 //      基线里没有结构记录的轮（早先录的那几轮）不比。
@@ -143,6 +144,11 @@ for (const { scenario } of scenarios) {
 // ── 3. 请求和基线一致 ──
 console.log('── 3. 请求和基线比' + (ms.paths ? `（只比路径符合 ${ms.paths} 的接口）` : '（不限接口）'));
 const tool = name => path.join(__dirname, name);
+const portMap = Object.entries((ms.ports || {}).map || {});
+if (portMap.length) {
+  if (!ms.ports.why) fail('这个出口登记了换端口（ports），可没写原因（why）');
+  else note(`这个出口登记了换端口（${portMap.map(([n, o]) => `${n} → ${o}`).join('、')}）：新页面请求里写到的这些端口先换回基线的再比`);
+}
 for (const { scenario } of scenarios) {
   const rule = scenarioRule(scenario);
   if (rule.skip) continue;
@@ -158,6 +164,7 @@ for (const { scenario } of scenarios) {
   const reqRule = (plan.reqlog || {})[scenario] || {};
   if (reqRule.ignoreBody && reqRule.ignoreBody.length) args.push('--ignore-body', reqRule.ignoreBody.join(','));
   if (reqRule.writesByOrigin) args.push('--writes-by-origin');
+  if (portMap.length) args.push('--ports', portMap.map(([n, o]) => `${n}=${o}`).join(','));
   const r = spawnSync(process.execPath, args, { encoding: 'utf8' });
   const out = String(r.stdout || '').trim().split('\n');
   if (r.status === 0) note(`${scenario}：${out.filter(l => /^(旧页面|新页面)：/.test(l)).join('；')}；一致`);
