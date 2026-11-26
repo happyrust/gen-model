@@ -207,6 +207,34 @@ Test 'rs-server 的配置：库地址、账号照后端那份；MySQL 和平台�
     Assert-Equal 'http://127.0.0.1:51022' $spec.Env['AIOS_DATABASE_URL'] '后端地址经环境变量给它'
 }
 
+Test 'rs-server 的房间码脚本：后端是 project_hd 构建时生成尾随 zz_room_code_active.surql 保持 hd 口径，换成 hh 后端时自动清掉' {
+    $script:GenSaid.Clear()
+    $env0 = New-GenRoot
+    $hdText = 'DEFINE FUNCTION fn::room_code($pe:record) { RETURN fn::single_room_code($pe); };'
+    $hhText = 'REMOVE FUNCTION fn::room_code; DEFINE FUNCTION fn::room_code($pe:record) { let $uda_room = []; RETURN $uda_room; };'
+    foreach ($dir in 'resource\surreal', 'rs-server\resource\surreal') {
+        Write-TestFile (Join-Path $env0.Root "$dir\fn_query_room_code.surql") $hdText
+        Write-TestFile (Join-Path $env0.Root "$dir\fn_query_room_code_hh.surql") $hhText
+    }
+    Write-TestFile (Join-Path $env0.Root 'bin\aios-database.exe') 'binary-header 重放内置 hd 版 fn::room_code失败 binary-footer'
+
+    $cfg = Get-StackConfig $env0.Config
+    Initialize-BackendFiles $cfg
+    Initialize-RsServerFiles $cfg
+
+    $rsSurql = Join-Path $cfg.RsServer.WorkDir 'resource\surreal'
+    $active = Join-Path $rsSurql 'zz_room_code_active.surql'
+    Assert-True (Test-Path -LiteralPath $active -PathType Leaf) 'project_hd 后端下补上了尾随脚本'
+    Assert-Equal $hdText ([System.IO.File]::ReadAllText($active, [System.Text.Encoding]::UTF8).Trim()) '尾随脚本内容等于 hd 版'
+    $ordered = @(Get-ChildItem -LiteralPath $rsSurql -Filter '*.surql' -File | Sort-Object Name | ForEach-Object { $_.Name })
+    Assert-Equal 'zz_room_code_active.surql' $ordered[$ordered.Count - 1] '按文件名升序排在 fn_query_room_code_hh.surql 之后'
+
+    # 换成不带 hd 标记的后端再初始化：尾随脚本被清理，恢复 hh 最后生效
+    Write-TestFile (Join-Path $env0.Root 'bin\aios-database.exe') 'binary-header project_hh build binary-footer'
+    Initialize-RsServerFiles $cfg
+    Assert-True (-not (Test-Path -LiteralPath $active)) 'project_hh 后端下移除了尾随脚本'
+}
+
 Test '数据库配置写入：stack.toml 的 host / user / password 会写进后端和 rs-server DbOption.toml 且不打印密码' {
     $script:GenSaid.Clear()
     $env0 = New-GenRoot ''
