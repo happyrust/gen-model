@@ -14,6 +14,7 @@ import JobBanner from './components/layout/JobBanner.vue';
 import TopHeader from './components/layout/TopHeader.vue';
 import CollabOpModal from './modals/CollabOpModal.vue';
 import CreateSiteModal from './modals/CreateSiteModal.vue';
+import DbWriteModal from './modals/DbWriteModal.vue';
 import ImportSitesModal from './modals/ImportSitesModal.vue';
 import ServerConnectModal from './modals/ServerConnectModal.vue';
 import ShareSitesModal from './modals/ShareSitesModal.vue';
@@ -23,6 +24,7 @@ import { bootApp } from './stores/boot';
 import { useStatusStore } from './stores/statusStore';
 import CollabView from './views/collab/CollabView.vue';
 import ConfigView from './views/config/ConfigView.vue';
+import DataView from './views/data/DataView.vue';
 import DbnumsView from './views/dbnums/DbnumsView.vue';
 import JobsView from './views/jobs/JobsView.vue';
 import OverviewView from './views/overview/OverviewView.vue';
@@ -47,6 +49,7 @@ onMounted(bootApp);
         <DbnumsView />
         <RoomsView />
         <CollabView />
+        <DataView />
         <ConfigView />
         <JobsView />
       </div>
@@ -60,6 +63,7 @@ onMounted(bootApp);
   <ImportSitesModal />
   <TokenLoginModal />
   <CollabOpModal />
+  <DbWriteModal />
   <ConfirmModal />
   <AppTooltip />
   <AppPopover />

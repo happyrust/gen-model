@@ -21,3 +21,8 @@ export const CUR_SITES_KEY = 'aios_dash_cur_sites';
 export const CMP_SERVER_KEY = 'aios_dash_cmp_server';
 /** 异地协同组状态上次看的是列表还是拓扑：list 或 topo */
 export const COLLAB_VIEW_KEY = 'aios_collab_status_view';
+/**
+ * 数据管理页（ADR-109）的键前缀，后面接「服务器|站点」（本页所在的那台记在 local 下）。值是 JSON：
+ * { tabs, activeTab, history, favorites, pinned, limit }。新页面才有，旧页面不读。
+ */
+export const DATA_PAGE_KEY_PREFIX = 'aios_dash_data:';
