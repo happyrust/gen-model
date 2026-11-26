@@ -60,6 +60,18 @@
 - 关着增量同步也会写库（人工点名的那几个库）；确认框与队列表的提示都写明。
 - 面板读 SYST 元素会看到 USER 一类账户名与描述；口令类属性不出服务器，元素明细要登录。
 
-## 实施记录
+## 实施记录（2026-11-26）
 
-（实施完成后补。）
+- 代码：后端 `web_service/project_meta.rs`（三条接口）、`web_service/handlers.rs`（单库重新解析的范围门）、
+  `batch_queue.rs` / `batch_scheduler.rs`（`is_manual_meta_reinit`、`PauseExemptions`、`manual_reinit`）；面板 `deploy-dash-proto`
+  （`ProjectMeta`、`MetaElementPage` 等与两份样例）、`deploy-agent`（`/v1/project*`、任务 `reinit_meta`）、引擎 `Command::ReinitMeta`、
+  网页 `d3-project.js`。
+- 提交（`feat/project-management-page`，起点 ADR-107 那条线的 `2b3d781f4`）：`99f6da285` 计划、`a88793789` 后端、
+  `b6859f1f1` 面板、`3f686b5e8` 文档、`5f617c012` 「异常」与协议样例、`e1c0cf5fe` 真机修复；同样的提交摘到了 refactor 线的
+  `feat/project-management-page-refactor`（起点 `fix/meta-data-at-startup`）。
+- 真机（样例工程 AMS，用最新包的面板新建站点）上发现并修了三处：USER 的口令键 `PASS` / `PASEXT` 与 USWL 的
+  `LCKPSW` 原规则漏隐去；COMM 的 `UCURD`（几千项的引用数组）让大页把数据库连接撑断；「最后写入」显示 UTC。
+  决策 2 按修复后的口径写。
+- 暂停中重新初始化 SYST 约 1.3 秒（水位 1512 → 0 → 1512，行数不变），全部 17 个库约 29 秒，队列行注记 `manual_reinit`；
+  监听名单只含 7997 时 SYST 的重新解析 202、名单外的设计库 400。
+- 验证见 `docs/evidence/2026-11-26-project-management-page.md`（本地）与计划 §7。

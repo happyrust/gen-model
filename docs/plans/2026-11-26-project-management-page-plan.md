@@ -288,4 +288,44 @@ Recommended: 这次不加
 
 ## 7. 实施记录
 
-（实施时填写。）
+- 分支 `feat/project-management-page`（工作树 `D:\work\plant-code\old\_meta-build\gen-model`，从 ADR-107 那条线拉出，含 pbs-r3 的后端提交），
+  本地提交、未推送：`99f6da285` 计划；`a88793789` 后端 T1–T5；`b6859f1f1` 面板 T6–T10；`3f686b5e8` 文档 T11；
+  `5f617c012` 补「异常」状态与协议样例；`e1c0cf5fe` 真机发现的三处修复。同样的提交摘到 refactor 线的
+  `feat/project-management-page-refactor`（工作树 `D:\work\plant-code\old\gen-model-project-page`，起点 `fix/meta-data-at-startup`），
+  无冲突；那条线的后端自己编不过（同 ADR-107），只验了面板侧的 `build.js --check` 与 `web-unit.js`。
+- 验证：
+  - 后端：`project_meta`、`batch_queue`、`batch_scheduler`、`handlers` 相关 77 条定向用例过；`--lib` 回归 823 条过。
+    编测试时构建锁三次按内存红线停掉（可提交余量约 20 GB 起编、跌破 12 GB），改 `CARGO_PROFILE_TEST_DEBUG=0`、`-Jobs 1`
+    后过，最低余量 13 GB。
+  - 面板：`tools/deploy-dash` 整个 workspace 的用例全过（代理 312、HTTP 38、引擎 208 / 185、协议样例 27 等）；
+    `node web/build/build.js --check` 逐字节一致；`web-unit.js` 项目管理 18 条全过，原有 AC-06.2 那条失败照旧。
+  - 检查点 2、3（模拟代理 `deploy-agent-dev --mock`）：`caps` 有 `project`，`/v1/project` 回 5 个库（SYST 8191 1512/1512、47 行），
+    `/v1/project/elements` 不带令牌 401、带令牌 USER 4 行且 `redacted = [PASSWORD]`；浏览器走查（状态表 → USER → 属性 →
+    「重新初始化…」确认框 → 跳到「增量任务」→ 任务记录一行）截图在 `_scratch\project-page\shots\mock-0*.png`。
+  - T12 真机：没有照计划在 `_scratch\project-page-e2e` 手工拼后端，而是用最新包（`20261126-pbs-r3`）的副本
+    `_scratch\ams-syst-check` 换上本分支的后端与代理，在面板里「创建站点」建 AMS（只听本机，8509 / 8522 / 9598 / 3600）——
+    这样代理走的是真实的 stack 驱动，也顺带完成了「部署新 AMS 站点、检查 USER 表」。页面操作用 ego lite（后台任务空间）。
+    验收逐条：启动后 17 个 Meta 库全是「已入库」，SYST 1512 / 1512，USER 38、TEAM 67、MDB 50、DB 72；暂停中重新初始化 SYST
+    水位 1512 → 0 → 1512、行数与之前一致、设计库没有批次；全部 17 个库约 29 秒跑完；监听名单只含 7997 时 SYST 的重新初始化
+    202、名单外的 DESI 8000 400；现有站点没碰。记录在 `docs/evidence/2026-11-26-project-management-page.md`（本地）。
+  - 真机发现并修了三处（`e1c0cf5fe`）：D3 的隐去规则漏了 E3D 真实的口令键 `PASS`、`PASEXT`、`LCKPSW`（规则改成
+    PASS / PASEXT / PSW / PWD / SECRET / TOKEN）；COMM 的 `UCURD` 让 `limit` 大的页把数据库连接撑断（属性每 25 个元素一条语句、
+    超长值只给开头并列入 `truncated`）；「最后写入」显示 UTC（改本机时间）。原单测没抓到第一处，是因为种子里的 `PASSWORD`
+    不在 USER 元数据里、解码时就被丢了。
+- 与计划不同的地方：
+  - D9 页签位置：排在「房间」后面，不是「设计库」与「房间」之间——Spec 038 的网页单测钉了「房间紧跟设计库」。
+  - D7 引擎只加 `Command::ReinitMeta`：两条读接口由代理直接问后端（同房间清单），网页走代理的 HTTP；桌面版不做这一页，
+    引擎里的读命令没有使用方，就不加。
+  - D8 `GET /v1/project` 不做短缓存、没有 `?fresh=1`：后端这条接口是逐库一句 `GROUP BY` 加读十几个文件头，每次进页现读。
+  - D2 / D9 的「异常」：后端不带 `anomaly`（七类文件身份异常要拿登记身份对现场文件，那是 `dbnum_statuses` 全量那条路）；
+    页面只认「库里水位比文件最新会话还大」（文件回退）一种。
+  - T3 读透形态：实现成 `libraries = []` 加一句 warning，不是「照列但不查库」——读透形态不摄入，没有可看、可重新初始化的。
+  - T2「Meta 重解析排着或在跑时设计库行不出队」没有另钉用例：数据批次一律独占（ADR-011 / ADR-056），
+    `batch_worker::every_data_batch_takes_the_exclusive_lane` 与 `batch_queue::an_exclusive_head_waits_for_the_pool_and_is_never_overtaken`
+    已经钉着。
+  - T6「`tests/fixtures.rs` 加样例」第一次提交漏了，`5f617c012` 补上。
+  - D3 的元素页多了 `truncated`（见上）；模拟数据与样例里的口令键名换成真实的 `PASEXT`、`PASS`。
+  - 检查点 1 的 release 构建：可提交内存余量空闲时只有 18～21 GB，`-Jobs 2` 编后端会跌破 12 GB 红线被停掉；用 `-Jobs 1`、
+    起编门槛 19.5 GB 编过（约 15 分钟）。红线没动。
+  - 测试环境没有按 T12 「用完按 PID 停掉」：AMS 测试站点、它的面板代理（8600）与模拟代理（8661）留着给你看，要停的话在面板里
+    「全部停止」。
