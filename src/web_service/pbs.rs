@@ -335,6 +335,42 @@ fn subtree_element_refnos(index: &PbsTreeIndex, id: &str) -> Vec<String> {
     out
 }
 
+/// 节点子树里顶层构件根的 refno（供前端按祖先查模型范围，避免父容器与子构件重复查范围）：
+/// 遇到构件节点（含起点自己）就收进清单并不再向它的子构件下潜；骨架与房间节点继续往下找。
+fn subtree_root_element_refnos(index: &PbsTreeIndex, id: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut stack = vec![id];
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        if let Some(Some(refno)) = index.refnos.get(cur) {
+            out.push(refno.clone());
+            continue;
+        }
+        if let Some(kids) = index.children.get(cur) {
+            stack.extend(kids.iter().map(String::as_str));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// 带节点存在性校验的一层子节点查询：虚根之外的父节点不在 `index` 里回 `Ok(None)`（HTTP 404）。
+async fn checked_children_on(
+    db: &Surreal<Any>,
+    index: &PbsTreeIndex,
+    parent_id: &str,
+) -> anyhow::Result<Option<Vec<PbsNode>>> {
+    if parent_id != ROOT_ID && !index.refnos.contains_key(parent_id) {
+        return Ok(None);
+    }
+    let nodes = children_on(db, parent_id).await?;
+    Ok(Some(with_element_counts(nodes, &index.counts)))
+}
+
 async fn tree_index_cached(db: &Surreal<Any>) -> anyhow::Result<Arc<PbsTreeIndex>> {
     let version: TreeVersion =
         pbs_rebuild::latest().map(|receipt| (receipt.started_at, receipt.finished_at));
@@ -429,7 +465,7 @@ pub struct PbsChildrenQuery {
     parent: String,
 }
 
-/// GET /api/v1/pbs/children?parent=pbs:<id> — 一层子节点。
+/// GET /api/v1/pbs/children?parent=pbs:<id> — 一层子节点；父节点不在 PBS 树里回 404。
 pub async fn pbs_children(Query(query): Query<PbsChildrenQuery>) -> Result<Json<Value>, ApiError> {
     let parent = parse_pbs_id(&query.parent)
         .ok_or_else(|| ApiError::bad_request(format!("parent 要写成 pbs:<id>，收到 {}", query.parent)))?;
@@ -437,9 +473,11 @@ pub async fn pbs_children(Query(query): Query<PbsChildrenQuery>) -> Result<Json<
         return Ok(Json(json!({ "nodes": [], "rebuilding": true })));
     }
     let db: &Surreal<Any> = &aios_core::SUL_DB;
-    let nodes = children_on(db, &parent).await.map_err(read_failed)?;
     let index = tree_index_cached(db).await.map_err(read_failed)?;
-    Ok(Json(json!({ "nodes": with_element_counts(nodes, &index.counts), "rebuilding": false })))
+    match checked_children_on(db, &index, &parent).await.map_err(read_failed)? {
+        Some(nodes) => Ok(Json(json!({ "nodes": nodes, "rebuilding": false }))),
+        None => Err(ApiError::not_found(format!("节点 pbs:{parent} 不在 PBS 树里"))),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -474,12 +512,12 @@ pub struct PbsRefnosQuery {
     node: String,
 }
 
-/// GET /api/v1/pbs/refnos?node=pbs:<id> — 节点子树里全部构件的 refno（含它自己）。不在 PBS 树里回 404。
+/// GET /api/v1/pbs/refnos?node=pbs:<id> — 节点子树里全部构件的 refno（含它自己）及顶层构件根 `root_refnos`。不在 PBS 树里回 404。
 pub async fn pbs_refnos(Query(query): Query<PbsRefnosQuery>) -> Result<Json<Value>, ApiError> {
     let node = parse_pbs_id(&query.node)
         .ok_or_else(|| ApiError::bad_request(format!("node 要写成 pbs:<id>，收到 {}", query.node)))?;
     if pbs_rebuild::is_running() {
-        return Ok(Json(json!({ "node": format!("pbs:{node}"), "refnos": [], "rebuilding": true })));
+        return Ok(Json(json!({ "node": format!("pbs:{node}"), "refnos": [], "root_refnos": [], "rebuilding": true })));
     }
     let db: &Surreal<Any> = &aios_core::SUL_DB;
     let index = tree_index_cached(db).await.map_err(read_failed)?;
@@ -487,10 +525,12 @@ pub async fn pbs_refnos(Query(query): Query<PbsRefnosQuery>) -> Result<Json<Valu
         return Err(ApiError::not_found(format!("节点 pbs:{node} 不在 PBS 树里")));
     }
     let refnos = subtree_element_refnos(&index, &node);
+    let root_refnos = subtree_root_element_refnos(&index, &node);
     Ok(Json(json!({
         "node": format!("pbs:{node}"),
         "count": refnos.len(),
         "refnos": refnos,
+        "root_refnos": root_refnos,
         "rebuilding": false,
     })))
 }
@@ -645,6 +685,27 @@ mod tests {
         );
         assert!(index.refnos.contains_key("24383_99"));
         assert!(!index.refnos.contains_key("没有这个"));
+
+        assert_eq!(
+            subtree_root_element_refnos(&index, "9001"),
+            ["24383_300", "24383_68481"],
+            "顶层构件根只收 BRAN 与 STRU，不再重复收 STRU 下面的框架子构件"
+        );
+        assert_eq!(
+            subtree_root_element_refnos(&index, "24383_300"),
+            ["24383_300"],
+            "点构件自己时顶层根就是它本身"
+        );
+        assert_eq!(
+            subtree_root_element_refnos(&index, "24383_301"),
+            ["24383_301"]
+        );
+        assert_eq!(
+            checked_children_on(&db, &index, "没有这个").await.unwrap(),
+            None,
+            "不存在的父节点回 None（接口转 404），不回空数组"
+        );
+        assert!(checked_children_on(&db, &index, "12").await.unwrap().unwrap().is_empty());
     }
 
     #[test]
