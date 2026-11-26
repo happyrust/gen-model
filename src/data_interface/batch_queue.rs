@@ -291,6 +291,14 @@ pub fn is_essential_first_load(batch: &DataBatch) -> bool {
         && batch.start_sesno == 1
 }
 
+/// 人工点名的 Meta 库重新解析（ADR-108，部署面板「项目管理」页）：队列暂停时照样出队。
+/// 回退检测排出来的 `Reinitialize`（`reinit_requested = false`）与设计库的人工重新解析都不算，仍听暂停。
+pub fn is_manual_meta_reinit(batch: &DataBatch) -> bool {
+    batch.phase == crate::data_interface::initialization_phase::DataPhase::Meta
+        && batch.intent == BatchIntent::Reinitialize
+        && batch.reinit_requested
+}
+
 /// FIFO 出队并冻结：取最早入队的那条排队项，转 `Running`，返回它的下标。
 ///
 /// 冻结点与现状严丝合缝——`merged_sesnos` 兑现的正是「执行真正开始之前」的那次重扫，
@@ -1157,6 +1165,38 @@ mod tests {
             "回退重建"
         );
         assert!(!is_essential_first_load(&queued(8000, 1, 40)), "设计库首载");
+    }
+
+    /// ADR-108：只有人工点名的 Meta 重新解析算；回退检测排出来的 Meta 重建、设计库的人工重新解析与
+    /// Meta 首载都不算。
+    #[test]
+    fn only_manual_meta_reinitializations_count_as_manual_meta_reinit() {
+        use crate::data_interface::initialization_phase::DataPhase;
+        let meta_reinit = |requested: bool| DataBatch {
+            phase: DataPhase::Meta,
+            db_type: "SYST".into(),
+            intent: BatchIntent::Reinitialize,
+            reinit_requested: requested,
+            ..queued(8191, 1, 1512)
+        };
+        assert!(is_manual_meta_reinit(&meta_reinit(true)));
+        assert!(!is_manual_meta_reinit(&meta_reinit(false)), "回退检测排出来的重建");
+        assert!(
+            !is_manual_meta_reinit(&DataBatch {
+                intent: BatchIntent::Reinitialize,
+                reinit_requested: true,
+                ..queued(7997, 1, 40)
+            }),
+            "设计库的人工重新解析"
+        );
+        assert!(
+            !is_manual_meta_reinit(&DataBatch {
+                phase: DataPhase::Meta,
+                db_type: "SYST".into(),
+                ..queued(8191, 1, 1512)
+            }),
+            "Meta 首载归 is_essential_first_load"
+        );
     }
 
     /// 前置阶段的行跟着带例外的设计库行出队，同阶段没有例外的不出队；阶段闸（`is_eligible`）照旧说了算。
