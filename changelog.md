@@ -1,3 +1,28 @@
+## 2026-11-26
+
+### 部署面板加「数据管理」页：照 Surrealist 浏览站点库的表、执行 SurrealQL（ADR-109）
+
+- **为什么**：要在部署面板里直接看站点 SurrealDB 里的表和记录、查数据，必要时改个别记录，不用另开 Surrealist、不用把库账号交给人。
+  站点的库只听本机，面板又常常是远程看别的服务器，所以经面板代理去连。
+- **改**（Vue 面板，分支 `feat/048-deploy-dash-vue`，还没并入 refactor）：
+  - 代理新增 `/v1/db/*`（`deploy-dash-proto/PROTOCOL.md` 6.15）：直连本站点 SurrealDB 的 `POST /rpc`（CBOR），记录 ID、时间、小数、
+    时长、UUID、NONE 都保住类型，以带类型标记的 JSON 给网页（`/sql` 会把它们都变成字符串）。读和查询用代理在库里建的库级
+    只读用户 `deploy_dash_viewer`（口令随机，存站点的 `run/gui/db_viewer.json`）；写模式用 root，接口要 `confirm`，每次进审计
+    （`db.write`）。`agent.toml` 写 `db_write = false` 可以整台关掉写模式。这组接口在免令牌模式下也要令牌。
+  - 网页新增「数据管理」页签：表浏览（分组、搜索、置顶、分页、排序、WHERE 过滤、总数、记录抽屉）、查询（CodeMirror 编辑器、
+    多标签页、历史、收藏、按语句的结果卡、CSV、语法错误标位置）、写模式（进入确认、红色横幅、每次执行确认、闲置 15 分钟退出；
+    抽屉里改和删、新建、勾选多条删除）。
+  - 网页的运行时依赖多了 CodeMirror 6 与 `@surrealdb/lezer`（版本写死，只在一个文件里引）；产物仍不压缩，从约 1.2 MB 到
+    2.25 MB，预算放到 2.4 MB。许可证全文随产物走，另见 `tools/deploy-dash/web-vue/THIRD-PARTY-NOTICES.md`。
+- **注意**：
+  - 库里会多一个库级用户 `deploy_dash_viewer`（只读角色）。要删用 root 执行 `REMOVE USER deploy_dash_viewer ON DATABASE`，代理下次用时会再建。
+  - 口令一类属性（如 `USER` 表的 `PASS`）在这一页原样显示。
+  - 写模式改的是站点在用的库，后端可能同时在写；编辑没有锁，后写的覆盖先写的。
+- **实测**：`tools/deploy-dash` 的 `cargo test` 全过；网页 `npm run check` 全过（Vitest 1198 条）；模拟站点上浏览器走查
+  （浏览、查询、语法错误、写模式改和删）通过；Spec 048 的走查场景 286/287，和旧页面基线一样。真机在 AMS 测试站点（样例工程，
+  118 张表、`pe` 23780 条）上走了只读浏览与查询，写模式只在一张专用表上新建、改、删、删表，root 复查类型都在、只读下的 DELETE
+  没有生效、审计齐全。
+
 ## 2026-11-23 / 2026-11-24
 
 ### 异地协同组网进部署面板；旧 mqtt 特性退役

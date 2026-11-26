@@ -1,6 +1,6 @@
 # AIOS 部署面板（deploy-dash）网页面板 Vue 3 移植方案（Spec 048）
 
-- **版本**：v2.8，2026-11-26。v2 已经批准（plannotator，无批注）；v2.1 到 v2.8 是 M0 到 M6 实施中按实测结果和你后来的决定做的更新。v1 原稿存在 `drafts/plan-v1.md`，改动见文末「修订记录」。
+- **版本**：v2.9，2026-11-26。v2 已经批准（plannotator，无批注）；v2.1 到 v2.8 是 M0 到 M6 实施中按实测结果和你后来的决定做的更新；v2.9 是切换以后为「数据管理」页（ADR-109）放开的依赖规矩和体积预算。v1 原稿存在 `drafts/plan-v1.md`，改动见文末「修订记录」。
 - **工作树**：`D:\work\plant-code\old\wt92-dash-vue\gen-model`
 - **分支**：`feat/048-deploy-dash-vue`，基于 `origin/refactor @ dc288f4b9`（2026-11-24 已从 `1970f4906` 变基，T001）。
 - **最终产物**：`tools/deploy-dash/deploy-agent/src/dashboard.html`。单文件，`server.rs` 用 `include_str!` 内嵌，Rust 端不改。
@@ -49,7 +49,7 @@
 - 不改 Rust 端：路由、接口、协议都不动。
 - 不做新旧页面并存或灰度开关（那需要改 Rust 路由）。
 - 不改视觉设计，不改文案，不加新功能。
-- 不引入 UI 组件库、路由库、请求库、工具库。运行时依赖只有 `vue` 和 `pinia`。
+- 不引入 UI 组件库、路由库、请求库、工具库。运行时依赖只有 `vue` 和 `pinia`。v2.9 起有一个例外：「数据管理」页的 SurrealQL 编辑器用 CodeMirror 6（§3.1、ADR-109）。
 - 不把 `web-unit.js` 整体改写成 Vitest。保留下来的部分继续用原来的写法。
 
 ### 1.4 约束
@@ -188,8 +188,12 @@
 | `vitest` / `@vue/test-utils` / `happy-dom` | 5.1.1 / 2.6.0 / 21.0.4 | store 和组件测试 |
 | `eslint` / `eslint-plugin-vue` / `typescript-eslint` | 10.15.0 / 10.12.1 / 8.74.0 | 源码层门禁 |
 | `acorn` / `globals` | 8.19.0 / 17.14.0 | 盘点和同步脚本解析旧分片；ESLint 的全局名表 |
+| `@codemirror/state` / `view` / `commands` / `language` / `autocomplete` / `search` | 6.7.6 / 6.44.0 / 6.11.2 / 6.13.1 / 6.20.4 / 6.7.3 | 运行时：「数据管理」页的 SurrealQL 编辑器（v2.9，ADR-109） |
+| `@lezer/highlight` / `@surrealdb/lezer` | 1.2.5 / 1.1.0 | 运行时：编辑器的高亮标记、SurrealQL 语法 |
 
 这组版本已在 M0 装好并跑通全部门禁，锁在 `package-lock.json` 里。`@vue/devtools-api` 8.2.1 是 `pinia` 4 的必需对等依赖，一并写死。
+
+编辑器那两行是 v2.9 加的：只能在 `src/views/data/sqlEditor.ts` 里引（§3.3）；连带装进来的 `@lezer/common`、`@lezer/lr`、`@codemirror/streamparser`、`style-mod`、`w3c-keyname`、`crelt`、`@marijn/find-cluster-break` 不直接引。15 个运行时包的许可证全文放在 `index.html` 开头的注释里随产物走，仓库里另有 `web-vue/THIRD-PARTY-NOTICES.md`；升级这些包要把两处一起重新生成。
 
 - `package.json` 里版本写死，不带 `^`。`package-lock.json` 进库。安装只用 `npm.cmd ci`。
 - Node：CI 用 22（`eslint` 10 要求不低于 22.13）。本机现在是 26.1。
@@ -256,6 +260,8 @@ tools/deploy-dash/
 | `compat/` | `stores/`、`services/`、`domain/`，只做转出 |
 
 由 ESLint 的 `no-restricted-imports` 按目录配置来把关。
+
+v2.9 起另有一条：`@codemirror/*`、`@lezer/*`、`@surrealdb/*` 只许 `views/data/sqlEditor.ts` 引，组件单测里把它换成假的。「数据管理」页的纯函数放在 `stores/dataModel.ts`，不放视图目录：`dataStore` 要用它们，而 `stores/` 不许引 `views/`。
 
 ### 3.4 domain 层：照搬，加同步检查
 
@@ -356,7 +362,7 @@ tools/deploy-dash/
 - `vite.config.ts` 要点：`outDir` 是 `web-vue/dist`；`minify: false`、`cssMinify: false`；不拆分代码块，不生成 sourcemap；`target` 取 `es2022`。
 - 不把 `outDir` 指到 `deploy-agent/src`。那是 Rust 源码目录，一旦带上 `emptyOutDir` 会被清空。
 - `gate.mjs` 负责产物这一层：`dist/` 里只有一个 HTML；没有外部的 `<script src>`、`<link href>`、`@import`、`url()`；只有 LF，没有 BOM；体积不超预算；连续构建两次逐字节相同。`--check` 比对 `dist/index.html` 和 `dashboard.html`；`--write` 把前者拷成后者。
-- 体积预算在 M0 量出空壳的底数后写进 `gate.mjs`，目标是不超过现在的 1.5 倍（约 1.3 MB）。
+- 体积预算在 M0 量出空壳的底数后写进 `gate.mjs`，目标是不超过现在的 1.5 倍（约 1.3 MB）。v2.9 起放到 2.4 MB：「数据管理」页加了 CodeMirror（不压缩约 0.94 MB），仍不压缩，`dashboard.html` 照旧能看 diff、能自动合并（ADR-109，你 2026-11-26 选的）；加完是 2,254,742 字节。产物里的样式和源样式逐字比对那一项，源样式加上手写的 `styles/data.css`（第四份，旧页面没有它）。
 - M6 之前，`dashboard.html` 仍由旧 `build.js` 生成，Vue 产物只在 `web-vue/dist/`，不进库。`tools/deploy-dash/.gitignore` 加上 `web-vue/node_modules/` 和 `web-vue/dist/`。
 - 开发联调：`tests/mock-root.ps1` 准备模拟根目录，起模拟代理（走查脚本缺省连 18691 端口），`npm.cmd run dev` 把 `/v1` 代理过去。
 
@@ -646,6 +652,7 @@ up-site-note up-svc-tabs view-config view-jobs view-overview view-rooms wd-desc 
 | localStorage | `aios_dash_theme` | 主题 |
 | localStorage | `aios_dash_sidebar_collapsed` | 侧栏是否折叠 |
 | localStorage | `aios_collab_status_view` | 协同组状态页的列表或拓扑视图 |
+| localStorage | `aios_dash_data:` 开头的键 | 「数据管理」页（v2.9，ADR-109）：查询标签页、历史、收藏、置顶的表、每页条数；键后面接服务器和站点。新页面才有，旧页面不读 |
 | sessionStorage | `aios_dash_hist:` 开头的键 | 15 分钟状态历史 |
 
 每个键的值的格式在 T003 从旧代码里抄出，记进 `state-map.md`。
@@ -653,6 +660,17 @@ up-site-note up-svc-tabs view-config view-jobs view-overview view-rooms wd-desc 
 ---
 
 ## 修订记录
+
+**v2.9（2026-11-26，切换以后）相对 v2.8 的改动**
+
+- 加「数据管理」页。它不在 Spec 048 的移植范围里，有单独的计划（`docs/plans/2026-11-26-deploy-dash-data-management-plan.md`）和 ADR-109；
+  为它改了本方案的几处规矩：
+  - §1.3、§3.1、§3.3：运行时依赖另允许 CodeMirror 6 的六个包、`@lezer/highlight`、`@surrealdb/lezer`，版本写死，只能在
+    `views/data/sqlEditor.ts` 里引。
+  - §3.8：体积预算从 1.3 MB 放到 2.4 MB，仍不压缩（你 2026-11-26 选的；另一个选项是编辑器单独预压缩、预算 2.0 MB）。
+  - 附录 B：多一种 localStorage 键，`aios_dash_data:` 开头。
+- 新页签排在「异地协同」后、「设置」前，`tests/components/shell.test.ts` 的页签顺序跟着改；新元素的 id 除了
+  页签 `tab-data` 和视图 `view-data` 都以 `db-` 开头，都不在附录 A 的名单里，名单不受影响。
 
 **v2.8（2026-11-26，M5、M6 出口）相对 v2.7 的改动**
 
