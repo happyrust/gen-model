@@ -525,10 +525,18 @@ pub(crate) mod tests {
     /// 连不上、不作答、答半截、404：对着真的套接字跑一遍，盯住 `http.rs` 的报错在这里归对了类。
     #[test]
     fn fetch_names_each_way_of_not_getting_an_answer() {
-        // 没有人听：先占一个空闲端口再放掉
-        let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
-        let result = http::get(port, BACKEND_PATH, Duration::from_secs(3));
-        assert_eq!(classify(&result), Fetched::NoConnection, "{result:?}");
+        // 没有人听：先占一个空闲端口再放掉。放掉以后，同一进程里并行的用例（进程内代理听 127.0.0.1:0）可能正好起在
+        // 这个端口上，那就换一个再试；最多 20 次，归类坏了照样失败
+        let mut taken = Vec::new();
+        let (port, result) = loop {
+            let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+            let result = http::get(port, BACKEND_PATH, Duration::from_secs(3));
+            if classify(&result) == Fetched::NoConnection || taken.len() == 19 {
+                break (port, result);
+            }
+            taken.push(format!("{port}: {result:?}"));
+        };
+        assert_eq!(classify(&result), Fetched::NoConnection, "{result:?}；换掉的端口：{taken:?}");
         let read = read_from(classify(&result), Duration::from_secs(3));
         assert_eq!((read.state.as_str(), read.reason.as_str()), ("error", "连不上后端"));
         assert!(!read.reason.contains("127.0.0.1") && !read.reason.contains(&port.to_string()), "原因里不带地址和端口");
