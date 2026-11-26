@@ -190,4 +190,9 @@ Recommended: Meta 整组
   夹具靠 `startup_autorun = false` 保证启动不跑任何批次。部署包一律 `startup_autorun = true`，站点不受影响。
 - **面板**：部署面板旧页面对 `pause_release` 只认 `prerequisite`，其余都说成「节点带出」；`essential` 加了自己的提示
   （改 `web/build/e2-queue.js`，`build.js --write` 重拼 `dashboard.html`，`--check` 逐字节一致）。
+- **暂停中的换阶段重扫（计划外补的一项）**：真机对照里，暂停着的新站点做完 Meta 首载后启动卡在「等 Meta → Design
+  数据清单」：换阶段重扫只在空闲轮里，暂停时空闲轮不跑。worker 主循环改为「暂停且协调器要重扫」时照做这一轮
+  （`082592f51`，ADR-107 决策 5）。
+- **完成情况**：T1–T6 与两个检查点都已完成。相关模块单测 379 过 0 失败；release 构建过；空库真机对照：改前一个 Meta 库
+  都不入队，改后在预设暂停的空库上 17 个 Meta 库约 11 秒全部入库（SYST 1512/1512），设计库不动，重启不重做。
 - 验证结果见 `docs/evidence/2026-11-26-meta-data-at-startup.md`。
