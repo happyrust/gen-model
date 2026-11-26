@@ -1,3 +1,19 @@
+## 0.1.56 — 2026-11-26
+
+### PBS 树后端重建与逐层读取接口、顶层构件根收敛及双前端（`plant3d-web` / `plant-ui` v0.1.16）整包更新
+
+- **为什么**：现场项目需要按工程分解结构（PBS：项目 → 厂房 → 机组 → 厂房号 → 层位 → 层 → 房间 → 专业 → 构件）逐层懒加载浏览三维模型，并与房间树、模型树保持统一的显隐、定位、聚焦与隔离交互。
+- **改**：
+  - **后端 PBS 树重建与查询接口（`gen-model`）**：
+    - 新增 `POST /api/v1/pbs/rebuild`（六段编排，构件段开跑前自动重放 hd 版 `fn::room_code`）与 `/api/v1/health` `pbs` 段。
+    - 新增 `GET /api/v1/pbs/roots`、`GET /api/v1/pbs/children?parent=pbs:<n>`（缺父节点回 `404`）、`GET /api/v1/pbs/ancestors?refno=a_b` 与 `GET /api/v1/pbs/refnos?node=pbs:<n>`（返回全量构件 `refnos` 与顶层构件根 `root_refnos`，大幅收敛整间房模型记录查询次数）。
+    - 一键部署入口 `stack.ps1` 与离线包带齐 `resource/ssc_level.xlsx`、`resource/专业分类.xlsx`。
+  - **双前端同步与整包升级**：
+    - `plant-ui` 升至 `v0.1.16`：合入「PBS 树」dock 页签（ADR-0037：逐层懒加载、实际可见性四态眼睛与只读查询、跨页签选中联动、高分屏窄面板横向滚动、`过滤空节点`、多选批量右键菜单、整树核对告警）与「三维数据提资」（ADR-0036）及帮助/关于版本展示。
+    - `plant3d-web` 同步 `0.2.12-pbs`（PBS 页签与部署状态 PBS 卡片），部署面板升级至 `0.1.7`。
+  - **版本同步**：`gen-model` 升至 `0.1.56`（同步 `Cargo.toml`、`Cargo.lock` 与 `python/aios_client.py` 的 `EXPECTED_SERVER_VERSION`）。
+- **验证**：`gen-model` `web_service::pbs` 11 项单测全绿；`plant-ui` 全量单测与 Clippy 通过；经 AIOS 部署监控面板 + `ego-lite` 真机全链路验收通过。
+
 ## 0.1.55 — 2026-11-25
 
 ### 房间树空房展示优化与空房过滤、离线部署整包更新
