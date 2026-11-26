@@ -9,6 +9,12 @@
 -- 会把索引键之外的 AND 谓词整个丢掉（实测 `dbnum = 7354 AND noun = 'BRAN'` 在只有 dbnum 索引时
 -- 回 3862 = 该库全部行数）。所以：对 pe 的 count()+GROUP ALL 只许用 dbnum / dbnum+noun 这两种
 -- 恰好被本索引整键覆盖的谓词组合；再多一个谓词就别用 count()，改取行再数。
+-- **第二个坑**（2026-11-26 AMS 测试站点实测）：WHERE 命中本索引时做 `ORDER BY … LIMIT … START`，走
+-- "Iterate Index" → "MemoryOrderedLimit"，库会先按索引顺序截下 START+LIMIT 行再排序：
+-- `dbnum = 8191 AND noun = 'USER' ORDER BY name LIMIT 7` 第一页就不是名称最前的 7 个，加第二排序键也没用。
+-- 所以排序分页先在子查询里过滤、外层排序截取：
+-- `SELECT … FROM (SELECT id, name FROM (SELECT id, name FROM pe WHERE …) ORDER BY name, id LIMIT n START s).id`；
+-- 排序列有并列（大量没有名字的元素）时带 id 作第二排序键，翻页才不重不漏。
 DEFINE INDEX IF NOT EXISTS pe_dbnum_noun ON pe FIELDS dbnum, noun;
 
 REMOVE FUNCTION fn::ancestor;
