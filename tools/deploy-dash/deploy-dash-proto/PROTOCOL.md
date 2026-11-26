@@ -19,7 +19,7 @@
 - 2026-11-23 定稿（Spec 046）：异地协同——`SiteSummary` 多可缺省的 `code`（6.12）；能力名 `collab.v1`、`broker.v1`（3.2）；`/v1/collab/*` 转发、`/v1/collab/group`、`/v1/broker/*`（6.14）；错误码 `collab_unsupported`、`broker_not_installed`、`broker_port_taken`；夹具 `collab-forward.json`、`collab-group.json`、`collab-group-put.json`、`broker-status.json`、`broker-start.json`、`broker-account-put.json`、`broker-account-delete.json`。名字以规范 046 第 8.3 节为准。
 - 2026-11-24 只加（`schema` 仍是 1，Spec 047）：能力名 `collab.activity.v1`（3.2，每个站点都报）；`GET /v1/collab/activity`（6.14，查询参数 `recent`，超时 10 秒，不记审计，应答 `data` 同规范 047 第 4.1 节）；夹具 `collab-activity.json`。
 - 2026-11-26 只加（`schema` 仍是 1，ADR-109）：数据管理——新端点 `/v1/db/*`（6.15）；能力名 `db.v1`、`db.write.v1`（3.2）；错误码 `db_write_disabled`（403）；审计动作 `db.query`、`db.write`（第 7 节）；`agent.toml` 多 `db_write`（缺省 `true`）；夹具 `db-info.json`、`db-tables.json`、`db-table.json`、`db-records.json`、`db-count.json`、`db-record.json`、`db-query-request.json`、`db-query.json`、`db-query-parse-error.json`、`db-write-request.json`。
-- 2026-11-26 只加（`schema` 仍是 1，ADR-108）：新端点 `GET /v1/project`、`GET /v1/project/elements`（6.16）；任务种类 `reinit_meta`（5.1）；`caps` 多 `project`（3.2）；队列行的 `pause_release` 多一个取值 `manual_reinit`（人工点名的必备数据重新初始化，增量同步暂停时照样执行）。
+- 2026-11-26 只加（`schema` 仍是 1，ADR-108）：新端点 `GET /v1/project`、`GET /v1/project/elements`（6.16）；任务种类 `reinit_meta`（5.1）；`caps` 多 `project`（3.2）；队列行的 `pause_release` 多一个取值 `manual_reinit`（人工点名的必备数据重新初始化，增量同步暂停时照样执行）；夹具多两份 `project-meta.json`、`project-elements.json`。
 - 文中主机一律写 `<服务器地址>`，没有真实地址、口令、令牌。
 
 ---
@@ -112,8 +112,8 @@
 | `POST /v1/queue/pause`、`/v1/queue/resume` | 增量同步关 / 开 | `QueueSwitch` | `queue-switch.json` |
 | `GET /v1/dbnums` | 库列表 | `DbnumList` | `dbnums.json` |
 | `GET /v1/rooms?fresh=` | 房间清单（按需读，不进状态轮询）〔新增〕 | `RoomList` | `rooms.json` |
-| `GET /v1/project` | 必备数据库的状态表（按需读，不进状态轮询）〔新增〕 | `ProjectMeta` | — |
-| `GET /v1/project/elements?dbnum=&noun=&q=&start=&limit=` | 必备数据库在库里的元素一页（免令牌模式也要令牌）〔新增〕 | `MetaElementPage` | — |
+| `GET /v1/project` | 必备数据库的状态表（按需读，不进状态轮询）〔新增〕 | `ProjectMeta` | `project-meta.json` |
+| `GET /v1/project/elements?dbnum=&noun=&q=&start=&limit=` | 必备数据库在库里的元素一页（免令牌模式也要令牌）〔新增〕 | `MetaElementPage` | `project-elements.json` |
 | `GET /v1/config` | 配置摘要（白名单字段） | `ConfigSummary` | `config.json` |
 | `PUT /v1/config/project` | 改 `[project]`，然后自动 `doctor` | 202 `JobAccepted` | `configure-request.json`（请求） |
 | `PUT /v1/config/services` | 改服务端口与 `loopback_only` / `stack.name` / 房间开关与关键字，同步 `work\*\DbOption.toml` | 200 `OkResponse` | — |

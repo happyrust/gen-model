@@ -79,6 +79,10 @@ pub mod paths {
     pub const DBNUMS: &str = "/v1/dbnums";
     /// `?fresh=1`：不用代理留着的那一份，重新读。
     pub const ROOMS: &str = "/v1/rooms";
+    /// 必备数据库的状态表（ADR-108）：进页才读，代理不缓存。
+    pub const PROJECT: &str = "/v1/project";
+    /// `?dbnum=<库号>&noun=&q=&start=&limit=`；免令牌模式也要令牌。
+    pub const PROJECT_ELEMENTS: &str = "/v1/project/elements";
     pub const CONFIG: &str = "/v1/config";
     pub const CONFIG_PROJECT: &str = "/v1/config/project";
     /// `?path=<路径>`
@@ -243,6 +247,11 @@ pub mod fixtures {
     /// 语法错误：一条都没执行，带出错位置。
     pub const DB_QUERY_PARSE_ERROR: &str = include_str!("../tests/fixtures/db-query-parse-error.json");
     pub const DB_WRITE_REQUEST: &str = include_str!("../tests/fixtures/db-write-request.json");
+    // 项目管理（ADR-108）
+    /// 暂停中：SYST 已入库；COMM 排着人工重新初始化、元素数没数出来（`null`）；DICT 首载在跑、0 行。
+    pub const PROJECT_META: &str = include_str!("../tests/fixtures/project-meta.json");
+    /// SYST 的 USER 一页（两行，共 4 行），口令已隐去。
+    pub const PROJECT_ELEMENTS: &str = include_str!("../tests/fixtures/project-elements.json");
 }
 
 /// 把应答体解析成某个类型（客户端用；失败时的文字可以直接显示）。
