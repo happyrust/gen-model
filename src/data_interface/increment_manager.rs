@@ -145,7 +145,7 @@ fn park_blocker_before_enqueue(
                 project: &found.project,
                 phase: found.phase.as_str(),
                 streak: parked.streak,
-                max_attempts: crate::data_interface::batch_worker::DATA_BATCH_PARK_AFTER,
+                max_attempts: parked.park_after,
                 cause: parked.cause,
                 end_sesno: parked.end_sesno,
                 file_path: found.path.to_str(),
@@ -163,6 +163,37 @@ fn park_blocker_before_enqueue(
         ),
     )
     .with_dbnum(found.dbnum)
+    .with_project(found.project.clone())
+}
+
+/// 入队前的退避复判（ADR-110）：必备数据库的数据批次失败之后、退避到期之前，哪一轮发现都不重排它。
+///
+/// 失败之后紧跟着的重扫很多——SYST 入库后的范围刷新、换阶段重扫、周期对账——不拦的话两次自动重试几百毫秒就用完了，
+/// 「过 10 秒、30 秒再试」成了空话：文件被占用、共享盘抖一下这类失败要的正是过一会儿。到期的那一轮整面重扫由 worker
+/// 主循环按时补（`essential_data::take_due_retry`），那时这里放行。
+///
+/// 命中的行不入队，记一条只挡本库的阻断：Meta 相的屏障留在原地（设计库不会抢在它前面入库），同相的兄弟库照常出队。
+/// 阻断的话里不带「还有几秒」：快道把阻断并入活动 epoch 时按原话去重（`merge_blockers`），带秒数就每轮多一条。
+fn backoff_blocker_before_enqueue(
+    origin: &str,
+    found: &crate::data_interface::batch_scheduler::DiscoveredBatch,
+    backoff: &crate::data_interface::batch_worker::BackoffVerdict,
+) -> crate::data_interface::initialization_phase::PhaseBlocker {
+    println!(
+        "[{origin}] dbnum={} 上一次入库失败（同右端第 {} 次，上限 {}），约 {} 秒后自动重试，本轮不排",
+        found.dbnum,
+        backoff.streak,
+        backoff.park_after,
+        backoff.left.as_secs().max(1)
+    );
+    crate::data_interface::initialization_phase::PhaseBlocker::new(
+        found.phase,
+        format!(
+            "dbnum={} 上一次入库失败（同右端第 {} 次），等自动重试：{}",
+            found.dbnum, backoff.streak, backoff.last_reason
+        ),
+    )
+    .scoped_to(found.dbnum)
     .with_project(found.project.clone())
 }
 
@@ -4333,6 +4364,75 @@ mod tests {
         );
     }
 
+    /// ADR-110：必备数据库的数据批次失败之后、退避到期之前，哪一轮发现都不重排它。判的位置与 park 复判相同（活动闸内、
+    /// running 闸之前，唯一的入队入口），命中的行剔出 `params`、记一条只挡本库的阻断——阻断的话里不带「还有几秒」：
+    /// 快道把阻断并入活动 epoch 时按原话去重，带秒数就每轮多一条。
+    #[test]
+    fn a_meta_batch_in_backoff_is_not_enqueued_until_its_retry_is_due() {
+        let source = include_str!("increment_manager.rs");
+        let body = source
+            .split_once(concat!("fn ", "enqueue_discovered("))
+            .expect("enqueue_discovered 未找到")
+            .1
+            .split_once(concat!("fn ", "sweep_holds_rows("))
+            .expect("enqueue_discovered 之后应当是 sweep_holds_rows")
+            .0;
+        let query = concat!("batch_failure_", "backoff(");
+        let park = body.find("batch_failure_parked(").expect("park 复判");
+        let backoff = body.find(query).expect("入队前要复判退避");
+        let gate = body
+            .find("running_queue_row(&active_rows)")
+            .expect("running 闸还在");
+        assert!(
+            park < backoff && backoff < gate,
+            "退避复判排在 park 复判之后、running 闸之前: {body}"
+        );
+        assert_eq!(body.matches(query).count(), 1, "只判闸前这一处");
+        assert!(
+            body[backoff..gate].contains("backoff_blocker_before_enqueue("),
+            "命中的行要记阻断: {}",
+            &body[backoff..gate]
+        );
+
+        let helper = source
+            .split_once(concat!("fn ", "backoff_blocker_before_enqueue("))
+            .expect("退避复判 helper 在")
+            .1
+            .split_once("\n}\n")
+            .expect("helper 以 } 收口")
+            .0;
+        assert!(
+            helper.contains(".scoped_to(found.dbnum)"),
+            "只挡本库，同相的兄弟库照常出队: {helper}"
+        );
+        let blocker = helper
+            .split_once("PhaseBlocker::new(")
+            .expect("阻断")
+            .1;
+        assert!(
+            !blocker.contains("left"),
+            "阻断的话里不带还有几秒（按原话去重）: {blocker}"
+        );
+
+        // 退避到期以后重试的那一行：整面重扫装新清单时旧阻断整份替换；有行在跑、不换清单的那条并入路上，要在记账
+        // 之后摘掉它上一次失败留下的、只挡它自己的阻断（只管 Meta 相的行）。
+        let running_arm = body[gate..]
+            .split_once("return;")
+            .expect("running 分支以 return 收口")
+            .0;
+        let adopt = running_arm
+            .find("coordinator.adopt_rows(active_epoch, adopted);")
+            .expect("并入路记账");
+        let lift = running_arm
+            .find("coordinator.lift_scoped_blockers(active_epoch, dbnum);")
+            .expect("重新排上的必备数据库要摘掉自己的旧阻断");
+        assert!(adopt < lift, "先记账、后摘阻断：屏障由这一行接着撑: {running_arm}");
+        assert!(
+            running_arm.contains("if found.phase == crate::data_interface::initialization_phase::DataPhase::Meta {"),
+            "只管必备数据库的行: {running_arm}"
+        );
+    }
+
     #[test]
     fn native_events_env_flag_defaults_off_unless_explicitly_enabled() {
         assert!(!super::parse_native_events_flag(None));
@@ -7482,8 +7582,25 @@ impl AiosDBManager {
                 }) = cand.info.clone()
                 else {
                     let project = self.owning_project(path);
-                    if sys_filename && project.eq_ignore_ascii_case(&self.db_option.project_name) {
-                        // 主项目的系统库文件连头都读不出：认不出库号，按文件名报给必备数据的账。
+                    // 文件头读不出就不知道库号和类型。必备数据的账靠两条路认它，不让它被当成无关文件跳过（ADR-110）：
+                    // 上一次运行登记过的库按路径认，记成读不出；主项目的系统库文件（sys / com / mis 结尾）认不出库号，
+                    // 按文件名报。全新的库上字典库（DICT）的文件头读不出仍然认不出——它的文件名和设计库一个样子。
+                    if let Some(known) = crate::data_interface::essential_data::known_at(path) {
+                        crate::data_interface::essential_data::sighted(
+                            &mut essential_seen,
+                            &known.db_type,
+                            known.dbnum,
+                            &project,
+                            file_name,
+                            None,
+                            None,
+                            crate::data_interface::essential_data::Sighting::Unreadable(
+                                "文件头读不出（文件被占用、截断或损坏）".to_string(),
+                            ),
+                        );
+                    } else if project.eq_ignore_ascii_case(&self.db_option.project_name)
+                        && crate::data_interface::essential_data::is_system_file_name(file_name)
+                    {
                         essential_unidentified.push(file_name.to_string());
                     }
                     if origin == "init"
@@ -7898,8 +8015,7 @@ impl AiosDBManager {
                                     )
                                     .as_str(),
                                 streak: parked.streak,
-                                max_attempts:
-                                    crate::data_interface::batch_worker::DATA_BATCH_PARK_AFTER,
+                                max_attempts: parked.park_after,
                                 cause: parked.cause,
                                 end_sesno: parked.end_sesno,
                                 file_path: path.to_str(),
@@ -8208,10 +8324,21 @@ impl AiosDBManager {
         )
         .await;
         // 入队之前报账：启动那一步轮询时看到的是「已发现、等入队」，不会在行还没排上的空档里误判成没活了。
+        // 这一轮挡着 Meta 相的整相阻断（有候选文件连头都读不出、目录清单读不出、同号多文件……）一并报：挡着的时候
+        // 这一相的行一条都出不了队，那本账据此约重试，ADR-110）。
+        let essential_blocked = phase_blockers
+            .iter()
+            .filter(|blocker| {
+                blocker.phase == crate::data_interface::initialization_phase::DataPhase::Meta
+                    && blocker.blocks_whole_phase()
+            })
+            .map(|blocker| blocker.message.clone())
+            .collect::<Vec<_>>();
         crate::data_interface::essential_data::record_sweep(
             surface == SweepSurface::Full,
             essential_seen,
             essential_unidentified,
+            essential_blocked,
         );
         self.enqueue_discovered(
             origin,
@@ -8953,7 +9080,7 @@ impl AiosDBManager {
                             project: &project,
                             phase: DataPhase::of_db_type(&db_type).as_str(),
                             streak: parked.streak,
-                            max_attempts: crate::data_interface::batch_worker::DATA_BATCH_PARK_AFTER,
+                            max_attempts: parked.park_after,
                             cause: parked.cause,
                             end_sesno: parked.end_sesno,
                             file_path: path.to_str(),
@@ -9470,6 +9597,20 @@ impl AiosDBManager {
                 None => true,
             },
         );
+        // 退避复判（ADR-110，见 [`backoff_blocker_before_enqueue`]）：必备数据库刚失败过、还会自动重试、退避没到期的，这一轮
+        // 不排。与上面的 park 复判同一个位置、同一个理由：本函数是唯一的入队入口，闸前剔一次就盖住所有发现路。
+        params.retain(
+            |_path, found| match crate::data_interface::batch_worker::batch_failure_backoff(
+                found.dbnum,
+                found.file_latest_sesno,
+            ) {
+                Some(backoff) => {
+                    phase_blockers.push(backoff_blocker_before_enqueue(origin, found, &backoff));
+                    false
+                }
+                None => true,
+            },
+        );
         if let Some(running) = running_queue_row(&active_rows) {
             // T-O-2（2026-10-27）：有行在跑时不换 epoch、不换 CATA 依赖清单——换 epoch 会让运行中任务的
             // `job.epoch_id` 与当前 epoch 不等，它的 `mark_failed` 从此被静默忽略；换清单会改变它读到的闭包。
@@ -9484,6 +9625,7 @@ impl AiosDBManager {
                 params.len()
             );
             let mut adopted = Vec::new();
+            let mut retried = Vec::new();
             let mut startup_marked = false;
             for (_path, mut found) in params.drain(..) {
                 found.epoch_id = active_epoch;
@@ -9499,6 +9641,9 @@ impl AiosDBManager {
                 // 只有真的多出一行（New / BehindRunning）才记账；Merged / AlreadyCovered 的行早已在账上。
                 if matches!(outcome.outcome, Enqueued::New | Enqueued::BehindRunning) {
                     adopted.push((found.phase, hold && !must));
+                    if found.phase == crate::data_interface::initialization_phase::DataPhase::Meta {
+                        retried.push(found.dbnum);
+                    }
                 }
                 let posture = if must {
                     "，启动必做"
@@ -9522,6 +9667,17 @@ impl AiosDBManager {
                     "[{origin}] 活动 epoch={active_epoch} 新记账 {counted} 条本轮发现的行（运行中 task {} 不受影响）",
                     running.task_id
                 ));
+            }
+            // 必备数据库的行重新排上了（失败之后的自动重试，ADR-110）：这条路不换清单，它上一次失败挂在活动清单里、
+            // 只挡它自己的阻断还在——不摘的话这一行被自己的旧阻断挡着，要等下一次整份装清单才出得了队。记账在前、摘在后：
+            // 屏障由这一行自己接着撑。没失败过的库没有这样的阻断，这一句对它们是空操作。
+            for dbnum in retried {
+                let lifted = coordinator.lift_scoped_blockers(active_epoch, dbnum);
+                if lifted > 0 {
+                    sweep_log::note(format!(
+                        "[{origin}] dbnum={dbnum} 重新排上了，摘掉它上一次失败留在活动 epoch={active_epoch} 里的 {lifted} 条阻断"
+                    ));
+                }
             }
             // 有行标成了「启动必做」：清单要是整份挂着（startup_autorun = false），拨到运行，Meta 相才过得了阶段闸。
             if startup_marked {
