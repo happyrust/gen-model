@@ -35,6 +35,8 @@
     （`pause_release = manual_reinit`）。
   - 面板代理新增 `GET /v1/project`、`GET /v1/project/elements`（免令牌模式也要登录）与任务 `reinit_meta`；网页新页签「项目管理」
     （排在「房间」后面）：必备数据库状态表、按类型看库里的元素与属性、单库 / 全部重新初始化。
+  - 真机（样例工程 AMS 新站点）补了三处：USER 的口令键 `PASS` / `PASEXT` 与 USWL 的 `LCKPSW` 一并隐去；属性按每 25 个元素分批取、
+    超长值（如 COMM 的 `UCURD`）只给开头并列入 `truncated`；「最后写入」显示本机时间。
 - **验证**与**分支**：见 ADR-108 的实施记录与 `docs/plans/2026-11-26-project-management-page-plan.md`；本地提交，未推送。
 
 ### 站点启动即把 SYST 等系统库、字典库放进库里（ADR-107）
