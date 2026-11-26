@@ -1247,8 +1247,15 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
         "启动模型策略：gen_model={} gen_mesh={} 仅控制增量模型阶段；按文件会话号与 applied_sesno 比对结果执行，不启动整库全量生成",
         db_option.gen_model, db_option.gen_mesh
     );
+    // 必备数据入库是启动的必做一步（ADR-110）。账开在 Web 服务应答之前：/health 从第一次应答起说的就是
+    // loading（读透形态是 off），入口与面板不会先读到一段「不适用」、过一会儿又看它变成「还在入库」。
     if crate::options::data_face().is_read_through() {
         initialization.mark_data_ready_without_manifest();
+        crate::data_interface::essential_data::mark_not_applicable(
+            "读透形态不入库，必备数据直接读库文件",
+        );
+    } else {
+        crate::data_interface::essential_data::begin_startup();
     }
     let stage = startup_step_begin(
         "pause-restore",
@@ -1440,6 +1447,21 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     );
     crate::data_interface::startup_reconcile::reconcile_model_coverage_at_startup().await;
     startup_step_done("model-coverage", stage, "");
+    // 必备数据（Meta 库：SYST / DICT / COMM / MISC / GLB / GLOB）入库是站点启动的必做一步（ADR-110）：每个库
+    // 入到首轮重扫那一刻文件的最新会话，这一步才有结论。它不看增量同步开关、不看 startup_autorun；出了结论
+    // （ready 或 failed）主线都往下走——没入库由 /health 的 blocking_conditions 与入口去报，启动不在这里
+    // 无声地停住。等待的上限从走到这一步算起（账早在 Web 服务应答之前就开了）。读透形态不入库，开账那里
+    // 已记成不适用。
+    let stage = startup_step_begin(
+        "essential-data",
+        "等必备数据库（SYST 等）入到文件的最新会话（不看增量同步开关与 startup_autorun；到上限按没入库出结论）",
+    );
+    let essential_outcome = wait_for_essential_data().await;
+    startup_step_done(
+        "essential-data",
+        stage,
+        &format!("outcome={essential_outcome}"),
+    );
     // 数据等待的退出口（09-04 审核 #10）：判据是「受阻」不是「久」——Design 基线在大项目上
     // 合法地跑几小时，按时长降级会误伤；只有 `blockers` 非空**且**队列里没有任何批次在
     // `queued/running`、连续 [`STARTUP_DATA_STALL_DEGRADE_SECS`] 之后，才放弃等待降级进入监听。
@@ -1694,6 +1716,56 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 启动主线等必备数据入库的结论（ADR-110）。返回写进打点的那个词：`ready` / `failed` / `off`。
+///
+/// 判据都在 `essential_data`：没有库还在排、在跑、在等重试，或首轮重扫明确没扫成，或到了上限，就出结论。
+/// 这里只轮询、播报：第一拍马上说在等谁，之后每 60 秒说一次。
+async fn wait_for_essential_data() -> &'static str {
+    use crate::data_interface::essential_data::{self, StartupPoll, Verdict};
+    let cap = essential_data::startup_wait_cap();
+    let mut last_said: Option<std::time::Instant> = None;
+    loop {
+        match essential_data::poll_startup(cap) {
+            StartupPoll::NotApplicable => {
+                println!("必备数据库：本形态不入库，这一步不适用");
+                return Verdict::Off.as_str();
+            }
+            StartupPoll::Settled {
+                verdict,
+                reason,
+                waited,
+                libraries,
+            } => {
+                if verdict == Verdict::Ready {
+                    println!(
+                        "必备数据库已全部入库：{libraries} 个库，用时 {} 秒",
+                        waited.as_secs()
+                    );
+                } else {
+                    let msg = format!(
+                        "必备数据库没有全部入库（等了 {} 秒）：{reason}。启动继续；/health 的 blocking_conditions 记 \
+                         essential_data、status 为 degraded。修好原因后在部署面板「项目管理」页点重新初始化，或重启后端",
+                        waited.as_secs()
+                    );
+                    log::error!("{msg}");
+                    eprintln!("{msg}");
+                }
+                return verdict.as_str();
+            }
+            StartupPoll::Waiting(what) => {
+                if last_said.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(60)) {
+                    println!(
+                        "必备数据库还在入库（上限 {} 秒）：{what}",
+                        cap.as_secs()
+                    );
+                    last_said = Some(std::time::Instant::now());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        }
+    }
+}
+
 /// 启动主线等数据清单时，「受阻且无批次在跑」连续多久才放弃等待降级进入监听
 /// （09-04 审核 #10）。三个 60 s 的观察拍：一拍可能只是 worker 刚收口、下一批还没入队。
 const STARTUP_DATA_STALL_DEGRADE_SECS: u64 = 180;
@@ -1836,6 +1908,7 @@ mod startup_data_wait_tests {
             "spatial-room",
             "batch-worker",
             "model-coverage",
+            "essential-data",
         ] {
             let begin = body
                 .find(&format!("startup_step_begin(\"{stage}\""))
@@ -1845,6 +1918,67 @@ mod startup_data_wait_tests {
                 .unwrap_or_else(|| panic!("{stage} 缺 done 打点"));
             assert!(begin < done, "{stage} must bracket its operation");
         }
+        // 必备数据那一步（ADR-110）：账开在 Web 服务应答之前（/health 不会先报一段「不适用」），自然也在首轮重扫
+        // 之前；这一步在批次 worker 起来之后、等数据清单之前；它不挂在上弦（startup_autorun）那个条件里；
+        // 读透形态另记不适用——run_cli 里的读透分支与读透那条启动臂都记。
+        // 取样范围一直到完成横幅，把本用例自己的源码也包了进去：要数次数的字样用 `concat!` 拼，不让字面量数到自己。
+        let open_call = concat!("essential_data::", "begin_startup();");
+        let open_book = body
+            .find(open_call)
+            .expect("Web 服务应答之前要开账");
+        let web = body.find("startup_step_begin(\"http\"").expect("起 Web 服务");
+        let first_sweep = body.find("mgr.init_watcher().await?;").expect("首轮重扫");
+        let worker = body
+            .find("startup_step_begin(\"batch-worker\"")
+            .expect("起 worker");
+        let essential = body
+            .find("startup_step_begin(\"essential-data\"")
+            .expect("必备数据那一步");
+        let data_wait_gate = body.find("ifstartup_data_ready{").expect("等数据清单的条件");
+        assert!(open_book < web, "账要开在 Web 服务应答之前");
+        assert!(web < first_sweep, "Web 服务先起，首轮重扫在后");
+        assert_eq!(body.matches(open_call).count(), 1, "账只开一次");
+        assert!(worker < essential, "要等 worker 起来，排上的行才有人消费");
+        assert!(
+            essential < data_wait_gate,
+            "必备数据那一步在等数据清单之前，也不在它的条件里"
+        );
+        let not_applicable = body
+            .find("essential_data::mark_not_applicable(")
+            .expect("读透形态要记成不适用");
+        assert!(not_applicable < web, "不适用也要在 Web 服务应答之前记下");
+        let read_through_arm = compact(
+            source
+                .rsplit_once("async fn run_read_through_core(")
+                .expect("读透那条启动臂")
+                .1
+                .split_once("pub async fn run_app(")
+                .expect("读透臂之后是 run_app")
+                .0,
+        );
+        let arm_not_applicable = read_through_arm
+            .find("essential_data::mark_not_applicable(")
+            .expect("读透那条启动臂也要记成不适用");
+        assert!(
+            arm_not_applicable
+                < read_through_arm
+                    .find("startup_step_begin(\"http\"")
+                    .expect("读透臂起 Web 服务"),
+            "读透臂同样在 Web 服务应答之前记"
+        );
+        // 出了结论就往下走：等待函数对 ready、failed、不适用都返回，只有「还要等」继续轮询。
+        let waiter = compact(
+            source
+                .split_once("async fn wait_for_essential_data()")
+                .expect("等待函数")
+                .1
+                .split_once("\n/// 启动主线等数据清单时")
+                .expect("等待函数之后是数据清单的降级常量")
+                .0,
+        );
+        assert!(waiter.contains("StartupPoll::NotApplicable=>") && waiter.contains("returnVerdict::Off.as_str();"));
+        assert!(waiter.contains("StartupPoll::Settled{") && waiter.contains("returnverdict.as_str();"));
+        assert_eq!(waiter.matches("return").count(), 2, "只有两个出口：不适用、出结论");
         // 等待阶段必有出路说明：跑（done）、受阻降级（done outcome=degraded）或跳过（skip）。
         assert!(body.contains("startup_step_skip(\"data-wait\""));
         assert!(body.contains("startup_step_skip(\"model-converge\""));
@@ -2520,6 +2654,10 @@ async fn run_read_through_core(db_option: DbOption) -> anyhow::Result<()> {
     // explicit model/rebuild operation, never implied by enabling room queries.
     initialization.configure_model_bootstrap(false);
     initialization.mark_data_ready_without_manifest();
+    // 读透形态不入库：必备数据那一步（ADR-110）不适用，/health 照实说为什么。
+    crate::data_interface::essential_data::mark_not_applicable(
+        "读透形态不入库，必备数据直接读库文件",
+    );
     if rooms_required {
         initialization.begin_startup_rooms();
         crate::fast_model::room_resident::mark_loading("startup-pending");
