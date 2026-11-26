@@ -283,7 +283,9 @@ _Avoid_: 监听白名单、dbnum 过滤、增量范围（指 MDB 声明范围时
 （SYST / DICT / COMM / MISC / GLB / GLOB，2026-11-26 起，ADR-107；此前不豁免，全新部署要靠一次手动全范围执行把它们
 随批带进来）：它们承载 MDB 声明与 UDA 字典，是设计库初始化的前置，站点每次启动重扫都把从没初始化过的那几个
 按首载排进去；队列暂停时这类首载照样出队（行注记 `pause_release = essential`），初始化过的 Meta 库的增量窗口
-仍听暂停；`startup_autorun = false` 的挂起照旧。
+仍听暂停；`startup_autorun = false` 的挂起照旧。人在部署面板「项目管理」页点名的 Meta 库重新解析（`Reinitialize` ∧
+`reinit_requested`，2026-11-26 起，ADR-108）队列暂停时也照样出队（行注记 `pause_release = manual_reinit`）；这不归本门管——
+那些库早就初始化过，放行的是人的显式动作。
 _Avoid_: 新库自动初始化开关（当指这道门时，词条以此为准）、初始化白名单、冷启动开关、把 `startup_autorun` 当它用、把它当范围定义
 
 **模型增量类型限定 (Model Incremental Type Scope)**：
