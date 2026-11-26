@@ -1,5 +1,17 @@
 ## 2026-11-26
 
+### 审计「走索引的条件 + ORDER BY + LIMIT」与带条件的计数：中台删除记录的总数修正（#400）
+
+- **为什么**：#398 / #399 的坑可能还藏在别的子系统里。逐条对照 `DEFINE INDEX` 审计后用内存库实测：排序分页的坑只在
+  `pe_dbnum_noun` 这个复合索引上出现，`rvm_check` 与 `datacenter_delete` 的单字段索引上是对的；计数的坑在单字段索引上
+  一样有。中台删除记录（`/api/v1/datacenter/deletes`）按 ZONE 再加 reason / 库号 / sesno / 时间界过滤时，`total` 把 ZONE
+  下所有行都数了。
+- **改**：删除记录的总数有过滤条件时对子查询计数（`335b57b19`）。`rvm_check` 的最近运行、差异行分页、批量汇总实测
+  不受影响，补了回归用例、语句不改（`1833ce749`）；`common.surql` 记下两个坑的实测范围。模型读取、持久根恢复、
+  `update_scope` 对数组或子查询排序，评审各表没有索引，都不受影响。审计结论见 #400。
+- **实测**：新用例（ZONE 下 12 行 deleted 加 1 行 renamed，按 deleted 筛）修前总数 13、修后 12；`rvm_check::store`
+  与 `datacenter_delete_reader` 26 条全过。
+
 ### 项目管理页与数据管理页：带库号排序翻页时有重复、有行永远翻不到（#398、#399）
 
 - **为什么**：SurrealDB 2.1.4 在 `pe_dbnum_noun` 上做 `ORDER BY … LIMIT … START`（执行计划 Iterate Index → MemoryOrderedLimit）
