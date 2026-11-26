@@ -1910,6 +1910,7 @@ async fn db_endpoints_browse_query_and_write_on_a_mock_site() {
     let addr = h.local_addr();
 
     let info: proto::AgentInfo = get(addr, "/v1/info").await.json();
+    assert_eq!(info.lan_ips, ["192.0.2.10"], "模拟站点 /v1/info 报固定文档地址 (#404)");
     assert!(info.caps.iter().any(|c| c == proto::CAP_DB) && info.caps.iter().any(|c| c == proto::CAP_DB_WRITE), "{:?}", info.caps);
     let db: proto::DbInfo = get(addr, "/v1/db/info").await.json();
     assert_eq!((db.state.as_str(), db.tables, db.viewer_ready, db.write_allowed), (proto::db_state::OK, 5, true, true));
@@ -1956,6 +1957,30 @@ async fn db_endpoints_browse_query_and_write_on_a_mock_site() {
     assert_eq!(actions, [("db.query", "parse_error"), ("db.query", "ok"), ("db.write", "confirm_required"), ("db.write", "ok")]);
     let last = rows.iter().rev().find(|r| r["action"] == "db.write").unwrap();
     assert_eq!((last["args"]["sql"].as_str(), last["confirm"].as_bool()), (Some("DELETE pe:13292_0;"), Some(true)));
+
+    // E3D 口令属性（PASS / PASEXT / LCKPSW）写模式审计必须整行隐去（#403）
+    for sql in [
+        "UPDATE USER:1 SET PASS = 'raw-pass-secret-1';",
+        "UPDATE USER:1 SET PASEXT = 'raw-pasext-secret-2';",
+        "UPDATE USWL:1 SET LCKPSW = 'raw-lckpsw-secret-3';",
+    ] {
+        let _ = post(addr, "/v1/db/write", &serde_json::json!({ "sql": sql, "confirm": true }).to_string()).await;
+    }
+    let audit_after = std::fs::read_to_string(root.join("logs").join("gui").join("agent-audit.jsonl")).unwrap();
+    for secret in ["raw-pass-secret-1", "raw-pasext-secret-2", "raw-lckpsw-secret-3"] {
+        assert!(!audit_after.contains(secret), "审计不应泄露口令原文 {secret}：{audit_after}");
+    }
+    let rows_after: Vec<serde_json::Value> = audit_after.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let tail_writes: Vec<&str> = rows_after
+        .iter()
+        .rev()
+        .filter(|r| r["action"] == "db.write")
+        .take(3)
+        .filter_map(|r| r["args"]["sql"].as_str())
+        .collect();
+    assert_eq!(tail_writes.len(), 3);
+    assert!(tail_writes.iter().all(|s| *s == "（这一行可能含账号信息，已隐去）"), "{tail_writes:?}");
+
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
