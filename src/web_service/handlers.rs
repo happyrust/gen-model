@@ -1425,7 +1425,13 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         within_health_budget(sampled_health_census()).await,
         &mut degraded,
     );
-    let blocking_conditions: Vec<&'static str> = Vec::new();
+    // 必备数据（Meta 库）启动入库的结论（ADR-110）：只读进程内的账，不读文件、不查库，所以不套预算。
+    // 没全部入库是「持久状态本身仍阻断」，记进 blocking_conditions；还在入库（loading）不算。
+    let essential_data = crate::data_interface::essential_data::health();
+    let mut blocking_conditions: Vec<&'static str> = Vec::new();
+    if crate::data_interface::essential_data::blocks_health(&essential_data) {
+        blocking_conditions.push("essential_data");
+    }
     let parse_errors = or_degraded(
         "parse_errors",
         within_health_budget(crate::data_interface::parse_error::snapshot()).await,
@@ -1520,6 +1526,8 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         // 非空表示查询虽然答上来了，但持久状态本身仍阻断收敛。它与
         // degraded_sections（查询失败/超时）严格分开，避免把真死信误报成读库故障。
         "blocking_conditions": blocking_conditions,
+        // 必备数据库有没有入到启动时文件的最新会话：结论（off / loading / ready / failed）、原因与逐库状态。
+        "essential_data": essential_data,
         "project": state.identity.project,
         "mdb": state.identity.mdb,
         "namespace": state.identity.namespace,

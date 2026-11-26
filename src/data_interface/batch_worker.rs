@@ -1842,6 +1842,8 @@ async fn run_one_batch(
             // 数据窗口收口了（Applied / UpToDate / 模型侧才有失败的 Partial）：
             // 连败账清零。模型失败另有进程内的生成根账本：按根退避重试、同错连败判死（ADR-090 D1 / ISSUE-029）。
             batch_failure_ledger().clear(job.dbnum);
+            // 必备数据的账（ADR-110）：这个库应用到了哪个会话。不在账上的库（设计库）是空操作。
+            crate::data_interface::essential_data::note_applied(job.dbnum, observed_end_sesno);
         }
     }
     let result_json = serde_json::to_value(&result).unwrap_or_default();
