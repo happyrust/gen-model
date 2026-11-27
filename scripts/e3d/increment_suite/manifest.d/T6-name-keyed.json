@@ -28,7 +28,8 @@
     "v3": "整条 BRAN 删后同名重建：这条样本支管存着的引用全部指向元件库（HSTU、PSPE、LSTU、SPRE），重建前后逐项相同；没有存着的单元内引用，「指向新成员还是原件」这次没有样本",
     "v7": "`FUNC UNSET` 在 TTY 上接受；清掉以后与从没设过逐项相同",
     "v9": "同一个 MDB 里 E3D 拒绝跨库重名：在 db7998 里新建 /AIOS-SUITE-EQ-A（db8000 已有）报 `(41,12) Name /AIOS-SUITE-EQ-A already used.`，新设备没有名字（name_keyed/v9_cross_db_same_name_probe.mac，只试跑；runs/NAMEKEYED/20261127-170035-v9-cross-db-name）",
-    "found": "库自带的元数据元素 /*METABLOB HASH（类型 DBMETA）多数存盘都会变，原先会多出一行 modified；ba0a5da44 起不出行"
+    "found": "库自带的元数据元素 /*METABLOB HASH（类型 DBMETA）多数存盘都会变，原先会多出一行 modified；ba0a5da44 起不出行",
+    "rs_server_e2e": "同一天第二轮（起点 8000=1171 → 1183）：rs-server 分支 feat/sdr-rs 编出来的程序（开关开）对 /AIOS-SUITE-8000-Z 提资，内容推给只听本机的假中台，再确认回执（gen-model #99、#113）。首次提资照发 31 个单元；不改再提跳过 31；用例 2 跑完（BRAN-S 换号、内容没变）跳过 31、不推删除、版本记录转到新参考号；用例 4 的 apply、restore 各只重发 EQ-A；S3-nk-eqb-recreate-moved 的 apply、restore 各按原位号重发 EQ-B、不推删除、确认后版本记录落在新参考号上。运行记录 runs/NAMEKEYED/20261127-210752-s3-bran-recreated、-210903-s4-box-resized、-210941-s5-box-restored、-213102-s6-eqb-moved、-213235-s7-eqb-restored"
   },
   "baseline_cases": [
     {
@@ -227,6 +228,27 @@
       },
       "status": "verified",
       "evidence": "runs/NAMEKEYED/20261127-165653-c8b-copyof-equi-apply、20261127-165720-c8b-copyof-equi-restore"
+    },
+    {
+      "id": "S3-nk-eqb-recreate-moved",
+      "situation": "方案八条之外补的一条（#113 的「整个单元换号且修改」）：删掉空设备 EQ-B，同名重建在抬高 500 的位置上；restore 再按基线位置同名重建一次。",
+      "change_types": [ "CT-S3", "CT-S1" ],
+      "tickets": [ "gen-model#113" ],
+      "apply": "name_keyed/eqb_recreate_moved_apply.mac",
+      "restore": "name_keyed/eqb_recreate_moved_restore.mac",
+      "db": 8000,
+      "expected_net": "modified",
+      "expect": {
+        "rebuild": [ "/AIOS-SUITE-EQ-B" ],
+        "why": "按 refno：旧根清掉、新根新建一次；EQ-B 已提资时旧 refno 记一条交付删除记录（reason=deleted）",
+        "name_keyed": {
+          "published": "EQ-B 已提资（apply 前提资过）：缺省入口 /AIOS-SUITE-EQ-B modified、renumbered，基准来源 superseded_record，接替旧参考号，摘要 POS 从 43000 5000 0 改成 43000 5000 500；restore 之后（中间又提资过）同样 modified、renumbered，POS 改回",
+          "restore_window": "apply 前 → restore 后：/AIOS-SUITE-EQ-B unchanged、renumbered（显式两会话入口这一条没有单独调）",
+          "delivery": "resend：按原位号重发，版本号接着旧记录的；不推旧参考号的删除；确认后版本记录落在新参考号上，旧参考号的版本记录和交付删除记录清掉（#113）"
+        }
+      },
+      "status": "verified",
+      "evidence": "先经入口 -DryRun 试跑（runs/NAMEKEYED/20261127-212300-dryrun-eqb-moved）；实跑 runs/NAMEKEYED/20261127-213102-s6-eqb-moved（8000 会话 1179 → 1181，EQ-B 24384/26724 → 24384/33568）、20261127-213235-s7-eqb-restored（1181 → 1183，→ 24384/33569），每条腿之后调缺省入口并经 rs-server 提资、确认"
     }
   ]
 }
