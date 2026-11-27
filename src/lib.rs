@@ -1301,6 +1301,9 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     if rooms_required {
         initialization.begin_startup_rooms();
         crate::fast_model::room_resident::mark_loading("startup-pending");
+        if !crate::options::data_face().is_read_through() {
+            initialization.begin_room_resident_gate();
+        }
     }
 
     // 先把健康接口起起来，再做 watcher 的首次全目录扫描。扫描慢或阻断时，外部仍能
@@ -1325,64 +1328,8 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
         })
     };
 
-    // 空间树装载（启动分层判据，docs/2026-08-11_spatial-tree-startup-init-plan.md）：
-    // 指纹（epoch 值 + 库侧时间戳）一致 → 直接复用；失配但有待重放空间意图 →
-    // 复用文件交给重放自愈；失配且无意图 / 文件缺失损坏 → 只读指针重建。
-    // 空间树是可重建的派生数据，加载失败不该顶掉整个启动：空树有下游防线
-    // （全量重建拒跑、整间分支拒算），worker 启动收敛还会重放未完成的空间意图。
-    // 降级复检后台任务（一致性闭环方案 §6）：DegradedReuse/DegradedBlocked 两态由它
-    // 退避重试收敛，恢复 Ready 后唤醒调度器；健康状态下它只是每 30s 一次的状态读取。
-    //
-    // 排在 watcher / worker **之前**（2026-09-07，常驻房间模型第 5 轮 Q17 (a)）：它只读指针与
-    // 快照文件，不依赖数据清单——`run_app` 那条正门本来就在进 `run_cli` 之前装过一次，这里
-    // 多半是同进程短路复用；直接调 `run_cli` 的那几条路（python `full_init`、l3 夹具）从此
-    // 与正门同序。此前它压在等数据清单之后，房间初始化要「树在位」就得跟着排到最后。
-    let stage = startup_step_begin(
-        "spatial-room",
-        "装载空间树并预建常驻房间参照模型（正门多半是同进程复用，近零耗时）",
-    );
-    let _room_bootstrap_ready =
-        prepare_and_settle_startup_rooms(&db_option, initialization, rooms_required).await;
-    startup_step_done("spatial-room", stage, "");
-
-    // 设备派生量（`cal_equi` 的 world transform + `nearest_relate` 最近楼板）。
-    //
-    // 2026-11-01 修复：这段调用在 `a8c0f9cb7`（删房间独立流程）里被连带删掉了，
-    // 只留下 `use` 和一句指向不存在的「lib.rs 启动段告警继续」的注释，于是
-    // `update_cal_equip_wtrans` / `cal_equip_nearest_floor` 全仓零调用点，
-    // `cal_equi` 一直是空表、`nearest_relate` 一直 0 行。
-    //
-    // 位置：必须排在 `prepare_room_resident_at_startup` **之后**——这两个函数都靠
-    // `GLOBAL_AABB_TREE` 做射线查询，树没装时 `query_neareast_by_pos_dir` 一律返回
-    // None，`nearest_relate` 会一条都写不出（实测覆盖率 0%）。
-    //
-    // 姿态与原设计一致：派生量是可事后重建的缓存，失败只告警，不阻断启动。
-    // `run_app` 走 2650 行的 `run_cli(db_option).await` 也会经过这里，不必重复挂。
-    //
-    // 开关 `AIOS_STARTUP_CAL_EQUIP`（缺省开）：全量一轮实测 56 秒，纯派生量不该
-    // 无条件挡启动。关掉后可用 `update_cal_equip` 手动回补。
-    if !crate::options::startup_cal_equip_enabled() {
-        startup_step_skip(
-            "cal-equip",
-            "AIOS_STARTUP_CAL_EQUIP 关闭：跳过设备派生量重算（可用 update_cal_equip 手动回补）",
-        );
-    } else {
-        let stage = startup_step_begin(
-            "cal-equip",
-            "重算设备派生量（cal_equi world transform / nearest_relate 最近楼板）",
-        );
-        if let Err(error) = update_cal_equip().await {
-            eprintln!("设备派生量计算未完全成功（可由下次启动或手动重算回补）: {error:#}");
-        }
-        // 支管部件派生量（阀门 → 最近楼板，同样写 `nearest_relate`）。这一段在
-        // `a8c0f9cb7` 里跟房间流程一起被删，原注释写的是「全量跑了才顺带算，
-        // 失败只告警」——姿态照旧。
-        if let Err(error) = update_cal_bran_component().await {
-            eprintln!("支管部件派生量计算未完全成功（可由下次启动或手动重算回补）: {error:#}");
-        }
-        startup_step_done("cal-equip", stage, "");
-    }
-
+    // 先做首轮重扫、起批次 worker 并等待 SYST 等必备数据（Meta 相）完成入库，
+    // 随后再按是否配置房间执行常驻房间初始化与含房设计库落库。
     if crate::options::data_face().is_read_through() {
         startup_step_skip(
             "watcher-init",
@@ -1397,16 +1344,6 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
         startup_step_done("watcher-init", stage, "");
     }
 
-    // Worker is started as soon as the immutable manifest is installed.  The
-    // model gate opens with that manifest (ADR-058 D7: file identity resolved,
-    // not data settled), so the data chain and the model chain run side by
-    // side from here on.  The worker is still a single consumer: the idle-round
-    // model drain only runs while no data batch is queued (`DataQueued` yield),
-    // and the convergence banner (`mark_model_ready`) still waits for `data_ready`.
-    //
-    // direct 形态也起（2026-09-02，plant-ui 计划 D1）：worker 是队列的唯一消费者，与读取
-    // 底座无关；数据面走直写路径（ADR-056 P1），模型面走 `generate_roots`（e3d-io 读文件）。
-    // 人工执行（`POST /update/execute`）与文件事件排进同一个队列。
     let startup_data_ready =
         crate::options::data_face().is_read_through() || scheduler.is_auto_work_armed();
     let stage = startup_step_begin("batch-worker", "起批次 worker（队列唯一消费者）");
@@ -1429,10 +1366,7 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
         });
     }
 
-    // Watcher events are dirtiness signals only; `async_watch` debounces them
-    // into the same full manifest scan used by startup and reconciliation.
-    // 无条件起（ADR-058 D8）：看门狗是这个进程对「文件变了」的唯一耳朵，没有哪份配置
-    // 真的想把它关掉；监听范围由 `watch_dbnums` 说了算（共识 d-207）。
+    // 无条件起看门狗（ADR-058 D8）。
     let watch_task = {
         let mgr = mgr.clone();
         tokio::spawn(async move {
@@ -1443,30 +1377,10 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
         })
     };
 
-    // 把模型水位与数据水位对齐——run_app 里 ADR-050 那次无条件清空的补偿路径
-    // （ADR-058 D4 / ADR-079）：一级读全部库的两枚水位，只有落后的库才排一条 ModelOnly，选根整条来自
-    // 稳态那条路。它读的是文件与水位行，不需要任何数据摄入，所以排在数据等待**之前**
-    // （ADR-058 D7：模型面不等 data_ready）——此前它压在 Meta → Catalogue → Design 摄完之后，
-    // Design 基线跑多久模型面就干等多久。direct 也跑，而且 direct 才是它的主场；此前那道
-    // `!direct_read_mode` 让生产形态启动时一根都不核，ADR-050 承诺的「重启靠凭证 vs 文件
-    // 最新重新发现」于是没有实现者（审核 A1 / A2）。仅看 model_update_pending=0 会把
-    // “从未生成过的根”误判成完成；这里只补缺失工作，并为已有属性与模型投影但缺少
-    // 水位追踪的历史库统一初始化两枚水位；不删旧模型，也不越过 watch_dbnums。
-    // 任何一库失败都告警后继续，不把一个库的配置错变成整个服务的崩溃循环。
-    let stage = startup_step_begin(
-        "model-coverage",
-        "模型凭证复核：水位 vs 文件最新会话号，只补缺失工作",
-    );
-    crate::data_interface::startup_reconcile::reconcile_model_coverage_at_startup().await;
-    startup_step_done("model-coverage", stage, "");
-    // 必备数据（Meta 库：SYST / DICT / COMM / MISC / GLB / GLOB）入库是站点启动的必做一步（ADR-110）：每个库
-    // 入到首轮重扫那一刻文件的最新会话，这一步才有结论。它不看增量同步开关、不看 startup_autorun；出了结论
-    // （ready 或 failed）主线都往下走——没入库由 /health 的 blocking_conditions 与入口去报，启动不在这里
-    // 无声地停住。等待的上限从走到这一步算起（账早在 Web 服务应答之前就开了）。读透形态不入库，开账那里
-    // 已记成不适用。
+    // 第一阶段：必备数据（Meta 库：SYST / DICT / COMM / MISC / GLB / GLOB）必须先于房间与设计库入库完成（ADR-110）。
     let stage = startup_step_begin(
         "essential-data",
-        "等必备数据库（SYST 等）入到文件的最新会话（不看增量同步开关与 startup_autorun；到上限按没入库出结论）",
+        "等必备数据库（SYST 等）入到文件的最新会话（先于房间初始化执行；不看增量同步开关与 startup_autorun）",
     );
     let essential_outcome = wait_for_essential_data().await;
     startup_step_done(
@@ -1474,6 +1388,67 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
         stage,
         &format!("outcome={essential_outcome}"),
     );
+
+    // 第二阶段：按是否配置启用房间，装载空间树并构建常驻房间参照模型；完成后打开非 Meta 相出队门。
+    let stage = startup_step_begin(
+        "spatial-room",
+        "按房间配置装载空间树并预建常驻房间参照模型",
+    );
+    let _room_bootstrap_ready =
+        prepare_and_settle_startup_rooms(&db_option, initialization, rooms_required).await;
+    initialization.release_room_resident_gate();
+    scheduler.notify_worker();
+    startup_step_done("spatial-room", stage, "");
+
+    // 第三阶段：若启用了房间且为持久落库模式，则将含房设计库（pe、全量属性与三维模型）完整保存到数据库。
+    if !rooms_required {
+        startup_step_skip(
+            "room-dbnums",
+            "本站点未配置启用房间：跳过含房设计库（pe/属性/模型）落库",
+        );
+    } else if crate::options::data_face().is_read_through()
+        || !crate::options::store_mode().is_durable()
+    {
+        startup_step_skip(
+            "room-dbnums",
+            "非持久落库形态：跳过含房设计库（pe/属性/模型）落库",
+        );
+    } else {
+        let stage = startup_step_begin(
+            "room-dbnums",
+            "初始化含房设计库数据（将对应 dbnum 的模型、属性及 pe 数据完整保存到数据库）",
+        );
+        let summary = initialize_startup_room_dbnums(&mgr).await;
+        startup_step_done("room-dbnums", stage, &summary);
+    }
+
+    // 设备派生量（`cal_equi` / `nearest_relate`）依赖 `GLOBAL_AABB_TREE`（已在 spatial-room 装载完成）。
+    if !crate::options::startup_cal_equip_enabled() {
+        startup_step_skip(
+            "cal-equip",
+            "AIOS_STARTUP_CAL_EQUIP 关闭：跳过设备派生量重算（可用 update_cal_equip 手动回补）",
+        );
+    } else {
+        let stage = startup_step_begin(
+            "cal-equip",
+            "重算设备派生量（cal_equi world transform / nearest_relate 最近楼板）",
+        );
+        if let Err(error) = update_cal_equip().await {
+            eprintln!("设备派生量计算未完全成功（可由下次启动或手动重算回补）: {error:#}");
+        }
+        if let Err(error) = update_cal_bran_component().await {
+            eprintln!("支管部件派生量计算未完全成功（可由下次启动或手动重算回补）: {error:#}");
+        }
+        startup_step_done("cal-equip", stage, "");
+    }
+
+    // 把模型水位与数据水位对齐（ADR-058 D4 / ADR-079）。
+    let stage = startup_step_begin(
+        "model-coverage",
+        "模型凭证复核：水位 vs 文件最新会话号，只补缺失工作",
+    );
+    crate::data_interface::startup_reconcile::reconcile_model_coverage_at_startup().await;
+    startup_step_done("model-coverage", stage, "");
     // 数据等待的退出口（09-04 审核 #10）：判据是「受阻」不是「久」——Design 基线在大项目上
     // 合法地跑几小时，按时长降级会误伤；只有 `blockers` 非空**且**队列里没有任何批次在
     // `queued/running`、连续 [`STARTUP_DATA_STALL_DEGRADE_SECS`] 之后，才放弃等待降级进入监听。
@@ -1793,6 +1768,135 @@ fn startup_data_wait_is_stalled(
     blocked && !batch_in_flight
 }
 
+async fn wait_for_room_dbnums_settled(
+    targets: &[(u32, i32)],
+    started: std::time::Instant,
+    cap: std::time::Duration,
+) -> bool {
+    use std::collections::BTreeSet;
+    if targets.is_empty() {
+        return true;
+    }
+    let scheduler = crate::data_interface::batch_scheduler::BatchScheduler::global();
+    let target_set: BTreeSet<u32> = targets.iter().map(|(dbnum, _)| *dbnum).collect();
+    let mut last_said: Option<std::time::Instant> = None;
+    loop {
+        let pending: Vec<u32> = scheduler
+            .snapshot()
+            .into_iter()
+            .filter(|row| target_set.contains(&row.dbnum) && row.state != "held")
+            .map(|row| row.dbnum)
+            .collect();
+        if pending.is_empty() {
+            return true;
+        }
+        if started.elapsed() >= cap {
+            let msg = format!(
+                "[room-dbnums] 等待含房设计库落库超过上限 {} 秒，以下库仍在执行/排队: {:?}",
+                cap.as_secs(),
+                pending
+            );
+            log::warn!("{msg}");
+            eprintln!("{msg}");
+            return false;
+        }
+        if last_said.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(60)) {
+            println!(
+                "[room-dbnums] 正在等待含房设计库落库（pe/属性/模型），剩余 {:?}...",
+                pending
+            );
+            last_said = Some(std::time::Instant::now());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+/// 启动房间库数据与模型持久化（`room-dbnums`）：在 SYST 等必备数据入库与常驻房间模型就绪之后，
+/// 把含房设计库（`model.room_dbnums()`）的 `pe`、属性及三维模型全部写入数据库并对齐水位与房间更新记录。
+async fn initialize_startup_room_dbnums(mgr: &Arc<AiosDBManager>) -> String {
+    let model = match crate::fast_model::room_resident::current_for_calculation() {
+        Ok(model) => model,
+        Err(error) => {
+            let msg = format!("[room-dbnums] 常驻房间参照模型不可用，跳过含房设计库落库: {error:#}");
+            log::warn!("{msg}");
+            eprintln!("{msg}");
+            return "outcome=skipped(no_resident_model)".to_string();
+        }
+    };
+    let room_dbnums = model.room_dbnums();
+    if room_dbnums.is_empty() {
+        return "room_dbnums=0 outcome=up_to_date".to_string();
+    }
+
+    let cap_secs: u64 = std::env::var("AIOS_STARTUP_ROOM_DBNUMS_WAIT_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(900);
+    let cap = std::time::Duration::from_secs(cap_secs);
+    let started = std::time::Instant::now();
+
+    let pass1 = match mgr.enqueue_startup_room_dbnums(&model).await {
+        Ok(targets) => targets,
+        Err(error) => {
+            let msg = format!("[room-dbnums] 含房设计库扫描入队失败: {error:#}");
+            log::error!("{msg}");
+            eprintln!("{msg}");
+            return "outcome=enqueue_failed".to_string();
+        }
+    };
+    let mut settled = wait_for_room_dbnums_settled(&pass1, started, cap).await;
+
+    // 若增量应用后模型水位仍落后于数据/文件水位，补一轮 ModelOnly 把模型补齐。
+    if settled {
+        if let Ok(pass2) = mgr.enqueue_startup_room_dbnums(&model).await {
+            if !pass2.is_empty() {
+                settled = wait_for_room_dbnums_settled(&pass2, started, cap).await;
+            }
+        }
+    }
+
+    crate::fast_model::room_anchor_sync::sync_room_anchors_best_effort(&model).await;
+    let empty_unchecked = std::collections::BTreeSet::new();
+    let _ = crate::data_interface::room_recompute::refresh_room_update_record_with_model(
+        &model,
+        &empty_unchecked,
+        None,
+    )
+    .await;
+
+    let mut ok_count = 0usize;
+    let mut lag_list = Vec::new();
+    for dbnum in &room_dbnums {
+        match crate::data_interface::dbnum_state::DbnumState::read(*dbnum).await {
+            Ok(Some(state))
+                if state.initialized
+                    && (state.file_latest_sesno <= 0
+                        || (state.applied_sesno >= state.file_latest_sesno
+                            && state.model_sesno >= state.file_latest_sesno)) =>
+            {
+                ok_count += 1;
+            }
+            Ok(Some(state)) => {
+                lag_list.push(format!(
+                    "{dbnum}(applied={}/model={}/file={})",
+                    state.applied_sesno, state.model_sesno, state.file_latest_sesno
+                ));
+            }
+            Ok(None) => lag_list.push(format!("{dbnum}(uninitialized)")),
+            Err(error) => lag_list.push(format!("{dbnum}(err={error:#})")),
+        }
+    }
+    let summary = format!(
+        "total={} settled={} ok={} lag={:?}",
+        room_dbnums.len(),
+        settled,
+        ok_count,
+        lag_list
+    );
+    println!("[room-dbnums] 含房设计库落库收口：{summary}");
+    summary
+}
+
 #[cfg(test)]
 mod startup_data_wait_tests {
     /// 过期的介质来源要在**每一条**启动臂上都被点名（ADR-083 D2）。`run_app` 有三条出口：
@@ -1917,10 +2021,11 @@ mod startup_data_wait_tests {
             "route-directory",
             "pause-restore",
             "http",
-            "spatial-room",
             "batch-worker",
-            "model-coverage",
             "essential-data",
+            "spatial-room",
+            "room-dbnums",
+            "model-coverage",
         ] {
             let begin = body
                 .find(&format!("startup_step_begin(\"{stage}\""))
@@ -1930,10 +2035,11 @@ mod startup_data_wait_tests {
                 .unwrap_or_else(|| panic!("{stage} 缺 done 打点"));
             assert!(begin < done, "{stage} must bracket its operation");
         }
-        // 必备数据那一步（ADR-110）：账开在 Web 服务应答之前（/health 不会先报一段「不适用」），自然也在首轮重扫
-        // 之前；这一步在批次 worker 起来之后、等数据清单之前；它不挂在上弦（startup_autorun）那个条件里；
-        // 读透形态另记不适用——run_cli 里的读透分支与读透那条启动臂都记。
-        // 取样范围一直到完成横幅，把本用例自己的源码也包了进去：要数次数的字样用 `concat!` 拼，不让字面量数到自己。
+        // 启动顺序契约（ADR-110 + 房间库落库）：
+        // 1. 必备数据（SYST/DICT 等 Meta）在 Web 应答前开账、worker 起来后等待落库；
+        // 2. 先完成 essential-data（SYST 等 Meta），再跑 spatial-room（按房间配置预建参照模型）；
+        // 3. 紧接 room-dbnums 把含房设计库的 pe、属性和三维模型完整保存到数据库；
+        // 4. 然后才是 cal-equip、model-coverage 与 data-wait。
         let open_call = concat!("essential_data::", "begin_startup();");
         let open_book = body
             .find(open_call)
@@ -1946,19 +2052,44 @@ mod startup_data_wait_tests {
         let essential = body
             .find("startup_step_begin(\"essential-data\"")
             .expect("必备数据那一步");
+        let spatial_room = body
+            .find("startup_step_begin(\"spatial-room\"")
+            .expect("房间初始化那一步");
+        let room_dbnums = body
+            .find("startup_step_begin(\"room-dbnums\"")
+            .expect("含房设计库落库那一步");
+        let cal_equip = body
+            .find("startup_step_begin(\"cal-equip\"")
+            .expect("设备派生量那一步");
+        let model_coverage = body
+            .find("startup_step_begin(\"model-coverage\"")
+            .expect("模型凭证复核那一步");
         let data_wait_gate = body.find("ifstartup_data_ready{").expect("等数据清单的条件");
         assert!(open_book < web, "账要开在 Web 服务应答之前");
         assert!(web < first_sweep, "Web 服务先起，首轮重扫在后");
         assert_eq!(body.matches(open_call).count(), 1, "账只开一次");
         assert!(worker < essential, "要等 worker 起来，排上的行才有人消费");
         assert!(
-            essential < data_wait_gate,
-            "必备数据那一步在等数据清单之前，也不在它的条件里"
+            essential < spatial_room,
+            "必须先初始化 SYST 等必备数据，再初始化房间"
+        );
+        assert!(
+            spatial_room < room_dbnums,
+            "必须先装载常驻房间并识别含房设计库，再落库含房设计库"
+        );
+        assert!(
+            room_dbnums < cal_equip && room_dbnums < model_coverage,
+            "含房设计库落库排在 cal-equip 和 model-coverage 之前"
+        );
+        assert!(
+            model_coverage < data_wait_gate,
+            "model-coverage 与 room-dbnums 在等其余数据清单之前"
         );
         let not_applicable = body
             .find("essential_data::mark_not_applicable(")
             .expect("读透形态要记成不适用");
         assert!(not_applicable < web, "不适用也要在 Web 服务应答之前记下");
+        assert!(body.contains("startup_step_skip(\"room-dbnums\""));
         let read_through_arm = compact(
             source
                 .rsplit_once("async fn run_read_through_core(")

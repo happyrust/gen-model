@@ -205,6 +205,7 @@ impl PauseExemptions {
             b.state == BatchState::Queued
                 && !b.held
                 && (b.startup_essential
+                    || batch_queue::is_startup_room(b)
                     || batch_queue::is_essential_first_load(b)
                     || batch_queue::is_manual_meta_reinit(b))
         });
@@ -218,6 +219,7 @@ impl PauseExemptions {
     fn admits(&self, batch: &DataBatch) -> bool {
         self.tagged.contains(&batch.dbnum)
             || batch.startup_essential
+            || batch_queue::is_startup_room(batch)
             || batch_queue::is_essential_first_load(batch)
             || batch_queue::is_manual_meta_reinit(batch)
             || self
@@ -634,6 +636,7 @@ impl BatchScheduler {
                     held: hold,
                     reinit_requested: false,
                     startup_essential: false,
+                    startup_room: false,
                 });
                 outcome = Enqueued::New;
             }
@@ -880,6 +883,34 @@ impl BatchScheduler {
             self.notify.notify_one();
         }
         marked
+    }
+
+    /// 把这个库排队中的那一行标成「启动房间落库」：放行挂起，队列暂停时照样出队（只认 `Design` 相排队行）。
+    pub(crate) fn mark_startup_room(&self, dbnum: u32) -> bool {
+        let marked = batch_queue::mark_startup_room(&mut self.queue().queue, dbnum);
+        if marked {
+            self.notify.notify_one();
+        }
+        marked
+    }
+
+    pub(crate) fn has_queued_startup_room(&self) -> bool {
+        self.queue()
+            .queue
+            .iter()
+            .any(|b| b.state == BatchState::Queued && batch_queue::is_startup_room(b))
+    }
+
+    pub(crate) fn is_queued_startup_room(&self, dbnum: u32) -> bool {
+        self.queue()
+            .queue
+            .iter()
+            .any(|b| b.dbnum == dbnum && b.state == BatchState::Queued && batch_queue::is_startup_room(b))
+    }
+
+    /// 唤醒等待队列调度的 worker（如常驻房间门释放后重新评估当前排队行）。
+    pub(crate) fn notify_worker(&self) {
+        self.notify.notify_one();
     }
 
     /// FIFO 出队并冻结（暂停时恒 None）。注册表行随之转 running。
@@ -1478,6 +1509,8 @@ impl BatchScheduler {
                         // 启动那一轮排出来的 Meta 行一律写「启动必做」，首载也不例外：它们出队靠的是同一条规矩。
                         // 没带标记的（启动那一步出了结论以后才排的）照原来的说法。
                         "startup"
+                    } else if batch_queue::is_startup_room(b) {
+                        "startup_room"
                     } else if batch_queue::is_essential_first_load(b) {
                         "essential"
                     } else if batch_queue::is_manual_meta_reinit(b) {
@@ -1500,6 +1533,7 @@ impl BatchScheduler {
                     source: row_source(meta, b),
                     origin_refno: meta.node_origin.as_ref().map(|origin| origin.refno.clone()),
                     startup_essential: b.startup_essential,
+                    startup_room: b.startup_room,
                     pause_release,
                     waiting_on,
                     waiting_on_link,
@@ -1520,6 +1554,8 @@ struct RowNotes {
     /// 这一行带着「启动必做」标记（ADR-110）。没暂停时也写：`startup_autorun = false` 的站点上，它解释了
     /// 为什么这一行没有像别的重扫行那样挂起。
     startup_essential: bool,
+    /// 这一行带着「启动房间落库」标记：配置了房间时把含房设计库（`pe`/属性/模型）落库。
+    startup_room: bool,
     /// 队列暂停时这一排队行照样出队的缘由：`node_generate`（自己带着节点来源）/ `essential`（Meta 库首载，
     /// ADR-107）/ `manual_reinit`（人工点名的 Meta 重新解析，ADR-108）/ `startup`（带「启动必做」标记的 Meta 行，
     /// 首载、增量窗口、回退重建都算，ADR-110）/ `prerequisite`（阶段早于某条带标记的行）。没暂停、在跑的行都没有。
@@ -1601,6 +1637,9 @@ fn panel_row(
         }
         if notes.startup_essential {
             value["startup_essential"] = serde_json::json!(true);
+        }
+        if notes.startup_room {
+            value["startup_room"] = serde_json::json!(true);
         }
         if let Some(release) = notes.pause_release {
             value["pause_release"] = serde_json::json!(release);
@@ -2838,6 +2877,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn startup_room_bypasses_pause_and_hold_for_design_only() {
+        let (scheduler, registry) = fresh();
+        scheduler.auto_work_armed.store(false, Ordering::SeqCst);
+        scheduler.enqueue(&registry, &found(7997, 0, 50), true);
+        scheduler.enqueue(&registry, &found(8000, 0, 40), true);
+        assert!(scheduler.freeze_next(&registry).is_none());
+
+        assert!(scheduler.mark_startup_room(7997));
+        assert!(scheduler.has_queued_startup_room());
+        assert!(scheduler.is_queued_startup_room(7997));
+        assert!(!scheduler.is_queued_startup_room(8000));
+        assert!(!scheduler.is_auto_work_armed());
+
+        scheduler.pause();
+        let rows = scheduler.panel_rows(&registry);
+        assert_eq!(panel_row_of(&rows, 7997)["startup_room"], true);
+        assert_eq!(panel_row_of(&rows, 7997)["pause_release"], "startup_room");
+        assert!(panel_row_of(&rows, 8000).get("startup_room").is_none());
+
+        let first = scheduler
+            .freeze_next(&registry)
+            .expect("暂停与 hold 下标记为 startup_room 的含房设计库照常出队");
+        assert_eq!(first.dbnum, 7997);
+        scheduler.finish(7997);
+        assert!(!scheduler.has_queued_startup_room());
+        assert!(scheduler.freeze_next(&registry).is_none(), "非含房设计库 8000 仍挂着");
+    }
+
     /// Spec 041 §6：被阶段闸挡着的行在等谁——队里阶段更早、会自己往前走的行，加上协调器记着的更早阶段的
     /// 失败库；同阶段的、挂起的、没有库号的扫描期阻断都不算。
     #[test]
@@ -2857,6 +2925,7 @@ mod tests {
             held,
             reinit_requested: false,
             startup_essential: false,
+            startup_room: false,
         };
         let queue = vec![
             batch(8191, DataPhase::Meta, false),
@@ -2926,6 +2995,7 @@ mod tests {
             "units_failed",
             "origin",
             "startup_essential",
+            "startup_room",
             "pause_release",
             "waiting_on",
             "waiting_on_link",
