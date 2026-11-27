@@ -177,8 +177,12 @@ increment_suite/
   room/      8 个           房间：成员移入 / PANE 移动 / PAVE 顶点 / FRMW 改名
   compound/  4 个           复合动作：改名+移动+增子件 / 两棵树同窗改
   h03/       5 个           H03 双库：7998 探针 / 基线 / 前进腿
-  name_keyed/ 14 个         名称口径（ADR-098，#139）验收用例 4–8：重建改尺寸 / 重建换名 / 只改 FUNC / 改复制件的无名成员 /
-                            无名设备 / Copy-of 成员与设备。登记在片段 manifest.d/T6-name-keyed.json（status 都是 draft，还没在 E3D 上跑过）
+  name_keyed/ 15 个         名称口径（ADR-098，#139）验收用例 4–8：重建改尺寸 / 重建换名 / 只改 FUNC / 改复制件的无名成员 /
+                            无名设备 / Copy-of 成员与设备。登记在片段 manifest.d/T6-name-keyed.json（2026-11-27 已在 E3D TTY 真机跑通，status 都是 verified；
+                            会话链、结论和 V3 / V7 / V9 记在片段的 verified_run 里）。另有一份只试跑的探测宏
+                            v9_cross_db_same_name_probe.mac（跨库重名 E3D 接不接受；不存盘，入口带 -AllowErrorLines）和两个只读的核对脚本：
+                            Test-NameKeyedCases.ps1（按会话链记录逐条核对显式入口的结果）、Test-NameKeyedGeometry.ps1
+                            （同名单元两个会话下的几何去掉参考号后逐行比），都只调后端的读接口
   rvm-truth.json           RVM 验证模型：每条写腿应有的几何变化（见下「RVM 真值」节）
   Export-SuiteRvmTruth.ps1 每腿之后只读导出 RVM → rvm-truth/<sesno>.json，并对拍
   Compare-SuiteRvmTruth.ps1 两份快照按名对拍 + 按模型判定
