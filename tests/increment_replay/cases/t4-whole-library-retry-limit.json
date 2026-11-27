@@ -39,6 +39,7 @@
     {
       "to": 726,
       "clear_fail_injection": true,
+      "push_while_down": true,
       "timeout_secs": 420,
       "expect_model_sesno_stay": 0,
       "task_state": "partial",

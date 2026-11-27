@@ -240,10 +240,21 @@ fn run_case(env: &Env, case: &Case) {
             break;
         }
         // 失败注入要发生在「文件前移」之前，服务才是在这一窗的生成里失败（INC-F05 / H05，计划 §6 D6）。
+        // 同时设了 `push_while_down` 时，环境变量留到下面「停 → 推文件 → 拉起」那一次重启里一起生效，
+        // 避免在旧文件上多拉起一次服务与启动期恢复竞态。
+        let defer_restart_to_push = step.push_while_down && !step.hold_primary;
         if !step.fail_roots.is_empty() {
-            service.restart_with_fail_roots(Some(step.fail_roots.join(",")), "失败注入");
+            if defer_restart_to_push {
+                service.set_fail_roots(Some(step.fail_roots.join(",")));
+            } else {
+                service.restart_with_fail_roots(Some(step.fail_roots.join(",")), "失败注入");
+            }
         } else if step.clear_fail_injection {
-            service.restart_with_fail_roots(None, "清钩子");
+            if defer_restart_to_push {
+                service.set_fail_roots(None);
+            } else {
+                service.restart_with_fail_roots(None, "清钩子");
+            }
         }
         // 步一级的前置状态：要在这一窗的文件前移之前写进库。
         for sql in &step.seed {
