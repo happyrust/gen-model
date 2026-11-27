@@ -29,7 +29,7 @@
     "v7": "`FUNC UNSET` 在 TTY 上接受；清掉以后与从没设过逐项相同",
     "v9": "同一个 MDB 里 E3D 拒绝跨库重名：在 db7998 里新建 /AIOS-SUITE-EQ-A（db8000 已有）报 `(41,12) Name /AIOS-SUITE-EQ-A already used.`，新设备没有名字（name_keyed/v9_cross_db_same_name_probe.mac，只试跑；runs/NAMEKEYED/20261127-170035-v9-cross-db-name）",
     "found": "库自带的元数据元素 /*METABLOB HASH（类型 DBMETA）多数存盘都会变，原先会多出一行 modified；ba0a5da44 起不出行",
-    "rs_server_e2e": "同一天第二轮（起点 8000=1171 → 1183）：rs-server 分支 feat/sdr-rs 编出来的程序（开关开）对 /AIOS-SUITE-8000-Z 提资，内容推给只听本机的假中台，再确认回执（gen-model #99、#113）。首次提资照发 31 个单元；不改再提跳过 31；用例 2 跑完（BRAN-S 换号、内容没变）跳过 31、不推删除、版本记录转到新参考号；用例 4 的 apply、restore 各只重发 EQ-A；S3-nk-eqb-recreate-moved 的 apply、restore 各按原位号重发 EQ-B、不推删除、确认后版本记录落在新参考号上。运行记录 runs/NAMEKEYED/20261127-210752-s3-bran-recreated、-210903-s4-box-resized、-210941-s5-box-restored、-213102-s6-eqb-moved、-213235-s7-eqb-restored"
+    "rs_server_e2e": "同一天第二轮（起点 8000=1171 → 1190，跑完已还原）：rs-server 分支 feat/sdr-rs 编出来的程序（开关开）对 /AIOS-SUITE-8000-Z 提资，内容推给只听本机的假中台，再确认回执（gen-model #99、#113）。首次提资照发 31 个单元；不改再提跳过 31；用例 2 跑完（BRAN-S 换号、内容没变）跳过 31、不推删除、版本记录转到新参考号；用例 4 的 apply、restore 各只重发 EQ-A；S3-nk-eqb-recreate-moved 的 apply、restore 各按原位号重发 EQ-B、不推删除、确认后版本记录落在新参考号上。运行记录 runs/NAMEKEYED/20261127-210752-s3-bran-recreated、-210903-s4-box-resized、-210941-s5-box-restored、-213102-s6-eqb-moved、-213235-s7-eqb-restored。之后把测试库的版本记录补成正式库的样子（版本号、对象编码、校审状态），再跑 S3-nk-eqb-recreate-moved 一对和用例 2，并与改动之前的 rs-server 对照：台账上挂着同名的过时旧记录时，开关关着推出这个位号的 remove-apply，开关开着不推并把旧记录清掉；设备再重建一次，开关开着版本号接着旧记录的；整条 BRAN 重建，开关开着跳过、开关关着重发 3 个实例。运行记录 runs/NAMEKEYED/20261127-221937-ab3-eqb-moved、-225513-t4-eqb-restored-prodlike、-225741-t6-bran-recreated-prodlike"
   },
   "baseline_cases": [
     {
