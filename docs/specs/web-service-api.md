@@ -3467,7 +3467,7 @@ A 时不存在 → `kind: "created"`；B 时不存在 → `"deleted"`；两头�
   | `rows[]` | 每个有名构件一行，名称序（同名不同类型时删除在前）。`unit` 是所属的最小交付单元（`delete` 行取基准一侧的）；`unit` 为空时 `unit_scope` 说明原因：`no_unit`（不在任何单元里：SITE、ZONE、PIPE 等容器）或 `unit_unnamed`（所在单元没有真实名字）。`renamed_from` / `renamed_to` / `moved_from{owner, unit}` 只在有值时出现 |
   | `rows[].changes[]` | 变化摘要，最多 20 条，超出 `changes_truncated: true`。元素 `{ kind, attr?, member_index?, from?, to?, text }`：`kind` 是 `attr`（属性）/ `ref`（引用类属性）/ `member`（第几个成员增、删、换了）/ `order`（成员顺序变了）/ `moved`（换了有名祖先或单元）/ `parent_moved`（上级位置变了，§4.17 后续节）；`member_index` 从 0 数；`text` 是给人看的一句中文。属性值超过 160 个字符时 `from` / `to` / `text` 里都截断并注明总长（如 `…89-OLD（共 1004 个字符）`）；新旧两个长值开头相同的，从第一处不同之前 24 个字符起截（2026-11-27；实测一个 `DBMVAL` 近两万个字符） |
   | `duplicates[]` | 重名：`{ name, side: "base" \| "target", refnos }` |
-  | `same_name_elsewhere[]` | 新增、删除两类的名称在**别的库**里现在也有的元素（读 `pe`，没有软删的）：`{ name, dbnum, refno }`。**别的库里同名不等于同一个构件**，只提示、不配对；查不了时为空并记一条 `warnings`。E3D 是否在项目范围内拒绝跨库重名还没在现场验证（#133 V9），在那之前按普通提示看待 |
+  | `same_name_elsewhere[]` | 新增、删除两类的名称在**别的库**里现在也有的元素（读 `pe`，没有软删的）：`{ name, dbnum, refno }`。**别的库里同名不等于同一个构件**，只提示、不配对；查不了时为空并记一条 `warnings`。2026-11-27 实测（#133 V9，增量套件私有副本，命令行 E3D）：同一个 MDB 里 E3D 拒绝跨库重名（在另一个库里起已有的名字报 `(41,12) Name … already used.`），所以这一栏只会出在不同 MDB 的库之间，按普通提示看待 |
   | `skipped` | 范围内、目标一侧：没有名字的元素数、自动命名的元素数、没有真实名字的单元数 |
   | `truncated` / `next_cursor` | `rows[]` 还有下一页 / 下一页的 `cursor` |
   | `stats` | 两侧名称表的元素数、索引差分候选数、逐个比过内容的名称数、各段耗时 |
