@@ -2203,6 +2203,10 @@ pub struct ViolationJson {
     /// 精确外表面距（mm，未扣隔热层），只在 `precise=1` 且两侧都有网格时给出。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exact_surface_mm: Option<f32>,
+    /// 源或目标（或其所在 BRAN / PIPE）叫 E3D 复制名 `Copy-of-…` / `Copy-(n)-of-…`：多半是复制后
+    /// 没挪开、与原件重叠的副本。只做标记，不影响判定。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub copy_named: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -4046,6 +4050,7 @@ fn finalize(raw: RawRuleResult, exact: Option<&precise::ExactMap>) -> RuleResult
             ],
             accuracy: verdict.accuracy,
             exact_surface_mm: verdict.exact_surface_mm,
+            copy_named: false,
         });
     }
     violations.sort_by(|a, b| {
@@ -4132,6 +4137,42 @@ fn refine_finding<'a>(
     best
 }
 
+/// E3D 复制元素时给的缺省名：`Copy-of-…` 或 `Copy-(n)-of-…`（名前可带 `/`）。
+fn is_copy_name(name: &str) -> bool {
+    let Some(rest) = name.trim_start_matches('/').strip_prefix("Copy-") else {
+        return false;
+    };
+    if rest.starts_with("of-") {
+        return true;
+    }
+    rest.strip_prefix('(')
+        .and_then(|r| r.split_once(")-of-"))
+        .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// 元素自身、所在 BRAN 或所在 PIPE 的名字是复制名的那些 refno。
+fn copy_named_refnos(refnos: &[RefU64], attrs: &dyn ElementAttributes) -> HashSet<RefU64> {
+    refnos
+        .iter()
+        .copied()
+        .filter(|&refno| {
+            attrs.name_of(refno).is_some_and(|name| is_copy_name(&name))
+                || ["BRAN", "PIPE"].iter().any(|noun| {
+                    attrs
+                        .ancestor_of_noun(refno, noun)
+                        .is_some_and(|(_, name)| is_copy_name(&name))
+                })
+        })
+        .collect()
+}
+
+fn tag_copy_named(results: &mut [RuleResultJson], copies: &HashSet<RefU64>) {
+    for violation in results.iter_mut().flat_map(|r| r.violations.iter_mut()) {
+        violation.copy_named =
+            copies.contains(&violation.source.refno) || copies.contains(&violation.target.refno);
+    }
+}
+
 /// `run` 的可选项。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RunOptions {
@@ -4200,6 +4241,7 @@ pub async fn run_with(
     };
 
     // 评测里 same-BRAN 排除会走 attrs 同步读库，挪到阻塞线程，不占 worker。
+    let tag_attrs = Arc::clone(&attrs);
     let precise_mode = options.precise;
     let raws: Vec<RawRuleResult> = tokio::task::spawn_blocking(move || {
         let equipment = if rules.iter().any(|rule| rule_needs_equipment(rule)) {
@@ -4225,10 +4267,26 @@ pub async fn run_with(
     } else {
         None
     };
-    let results: Vec<RuleResultJson> = raws
+    let mut results: Vec<RuleResultJson> = raws
         .into_iter()
         .map(|raw| finalize(raw, exact.as_ref()))
         .collect();
+
+    let reported: Vec<RefU64> = results
+        .iter()
+        .flat_map(|r| r.violations.iter())
+        .flat_map(|v| [v.source.refno, v.target.refno])
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    if !reported.is_empty() {
+        match tokio::task::spawn_blocking(move || copy_named_refnos(&reported, tag_attrs.as_ref()))
+            .await
+        {
+            Ok(copies) => tag_copy_named(&mut results, &copies),
+            Err(join) => warnings.push(format!("复制名标记任务异常结束: {join}")),
+        }
+    }
 
     RuleCheckResponse {
         tree_state,
@@ -6363,5 +6421,52 @@ mod tests {
             .insert((RefU64(9001), "ZONE"), (RefU64(82), "/1RCP-PIPE".to_string()));
         assert!(is_instrument_tubing_bran(RefU64(9000), &stub));
         assert!(!is_instrument_tubing_bran(RefU64(9001), &stub));
+    }
+
+    #[test]
+    fn copy_names_follow_the_e3d_copy_prefix() {
+        assert!(is_copy_name("/Copy-of-1RCS384MP-YK/308VP"));
+        assert!(is_copy_name("Copy-(2)-of-1RCV0111"));
+        assert!(!is_copy_name("/1RCV0111A-60.3-TMC-R58-R230/B1"));
+        assert!(!is_copy_name("/Copy-(x)-of-A"));
+        assert!(!is_copy_name("/Copy-()-of-A"));
+        assert!(!is_copy_name("/Copyright-of-A"));
+    }
+
+    #[test]
+    fn violations_touching_a_copy_are_tagged_without_changing_the_verdict() {
+        let mut stub = attrs();
+        stub.ancestors.insert(
+            (RefU64(1), "BRAN"),
+            (RefU64(10), "/Copy-(2)-of-1RCV0111A/B1".to_string()),
+        );
+        stub.ancestors
+            .insert((RefU64(2), "BRAN"), (RefU64(20), "/1RCV0111A/B1".to_string()));
+        stub.ancestors
+            .insert((RefU64(5), "PIPE"), (RefU64(50), "/Copy-of-1RCS0064".to_string()));
+        stub.names.insert(RefU64(3), "/Copy-of-VALVE-7".to_string());
+        let copies = copy_named_refnos(
+            &[RefU64(1), RefU64(2), RefU64(3), RefU64(4), RefU64(5)],
+            &stub,
+        );
+        assert_eq!(copies, HashSet::from([RefU64(1), RefU64(3), RefU64(5)]));
+
+        let rules = select_rules(Some(&["layout-001".to_string()])).0;
+        let entries = entries_of(&[
+            bbox(1, "TUBE", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+            bbox(2, "WALL", [90.0, 0.0, 0.0], [100.0, 10.0, 10.0]),
+        ]);
+        let mut results = vec![evaluate(rules[0], &entries, &HashMap::new(), &stub)];
+        assert!(!results[0].violations[0].copy_named);
+        assert!(serde_json::to_value(&results[0].violations[0]).unwrap()["copy_named"].is_null());
+
+        tag_copy_named(&mut results, &copies);
+        assert_eq!(results[0].violation_total, 1);
+        assert!((results[0].violations[0].measured_mm - 80.0).abs() < 1e-3);
+        assert!(results[0].violations[0].copy_named);
+        assert_eq!(
+            serde_json::to_value(&results[0].violations[0]).unwrap()["copy_named"],
+            serde_json::Value::Bool(true)
+        );
     }
 }
