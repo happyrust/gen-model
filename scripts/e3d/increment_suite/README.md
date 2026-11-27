@@ -177,9 +177,10 @@ increment_suite/
   room/      8 个           房间：成员移入 / PANE 移动 / PAVE 顶点 / FRMW 改名
   compound/  4 个           复合动作：改名+移动+增子件 / 两棵树同窗改
   h03/       5 个           H03 双库：7998 探针 / 基线 / 前进腿
-  name_keyed/ 15 个         名称口径（ADR-098，#139）验收用例 4–8：重建改尺寸 / 重建换名 / 只改 FUNC / 改复制件的无名成员 /
-                            无名设备 / Copy-of 成员与设备。登记在片段 manifest.d/T6-name-keyed.json（2026-11-27 已在 E3D TTY 真机跑通，status 都是 verified；
-                            会话链、结论和 V3 / V7 / V9 记在片段的 verified_run 里）。另有一份只试跑的探测宏
+  name_keyed/ 17 个         名称口径（ADR-098，#139）验收用例 4–8：重建改尺寸 / 重建换名 / 只改 FUNC / 改复制件的无名成员 /
+                            无名设备 / Copy-of 成员与设备；另加一对整台设备同名重建换位置（eqb_recreate_moved_*，#113 的「整个单元换号且修改」）。
+                            登记在片段 manifest.d/T6-name-keyed.json（2026-11-27 已在 E3D TTY 真机跑通，status 都是 verified；
+                            会话链、结论和 V3 / V7 / V9、rs-server 端到端的运行记录记在片段的 verified_run 里）。另有一份只试跑的探测宏
                             v9_cross_db_same_name_probe.mac（跨库重名 E3D 接不接受；不存盘，入口带 -AllowErrorLines）和两个只读的核对脚本：
                             Test-NameKeyedCases.ps1（按会话链记录逐条核对显式入口的结果）、Test-NameKeyedGeometry.ps1
                             （同名单元两个会话下的几何去掉参考号后逐行比），都只调后端的读接口
@@ -190,7 +191,8 @@ increment_suite/
 
 共 **75 个 `.mac`**，全部通过 `Record-Db8000SessionChain.ps1:70-94` 的录制纪律检查。`name_keyed/` 的 14 个是之后加的，
 2026-11-25 按同一套规则（恰好一个 `SAVEWORK`、不带 `QUIT` / `FINISH` / `MERGE` / `PURGE` / `COMPACT`、`ALPHA LOG` 成对、有 `Q REF` 与 `Q NAME`）
-静态检查过；其中 `name_keyed/eqa_func_restore.mac` 的 `FUNC UNSET` 没在 TTY 上试过，首跑先经入口 `-DryRun`。
+静态检查过；其中 `name_keyed/eqa_func_restore.mac` 的 `FUNC UNSET` 2026-11-27 在 TTY 上试过，接受。同一天加的
+`name_keyed/eqb_recreate_moved_apply.mac` / `_restore.mac` 符合同一套规则，先经入口 `-DryRun` 试跑再实跑。
 
 名称口径的方案用例 1–3 用的是已有的宏（`attr/rename_apply.mac`、`connect/bran_del_member_apply.mac` + `connect/bran_del_member_restore.mac`、
 `delete/recreate_same_name_apply.mac`），它们在名称口径下的期望写在主清单对应用例的 `name_keyed` 键与片段的 `baseline_cases` 里。
