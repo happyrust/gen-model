@@ -1,0 +1,32 @@
+# PML 增量更新测试案例的独立契约校验模块。
+#
+# 设计约束（为什么单独一个 crate）：
+# - 根 crate `aios-database` 要编 manifold / OCC / axum / SurrealDB，4 核 8G 的服务器上
+#   单次 `cargo test` 是几十分钟量级，且需要 MSVC / C++ 工具链；
+# - PML 宏的真机执行需要 E3D 本体，服务器上没有；
+# - 但「案例在哪一层、认哪条裁判、由哪些测试承载、宏文件在不在、变更类型合不合法」
+#   这一整层是**纯文件契约**，不依赖任何库、任何进程、任何 E3D。
+#
+# 所以本 crate 只依赖 serde_json，直接读仓库里的四份事实源：
+#   tests/fixtures/increment_cases.json                     案例登记表
+#   scripts/e3d/increment_suite/suite-manifest.json          套件主清单
+#   scripts/e3d/increment_suite/manifest.d/*.json            清单片段
+#   scripts/e3d/increment_suite/**/*.mac                     348 个 PML 宏
+#   docs/specs/incr-gen-audit-aux/increment-change-types.md  变更类型总表
+#
+# 跑法：`cargo test`（在仓库根用 `PML_REPO_ROOT` 指向仓库，或放在仓库根下一层直接跑）。
+
+[package]
+name = "pml-increment-contract"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Contract checks for the PML incremental-update test corpus (no E3D, no DB)"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# 独立于根 workspace：本 crate 只读仓库里的测试资产，不参与 `aios-database` 的
+# 依赖图与 feature 矩阵。空表就是「我是自己的 workspace」，不动根 Cargo.toml。
+[workspace]

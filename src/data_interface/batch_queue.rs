@@ -741,6 +741,27 @@ mod tests {
         assert_eq!(behind[1].intent, BatchIntent::Reinitialize);
     }
 
+    /// C2-4 / 核对表 R6（新架构口径）：全量重建只吞**本 dbnum** 的待办，
+    /// 别的 dbnum 排着的活儿一行不动。
+    ///
+    /// 矩阵旧落点钉的是队列表按 dbnum 删五行；表退役后等价语义是入队侧的
+    /// intent 吞并——`enqueue` 的合并查找本来就被 `b.dbnum == dbnum` 限定，
+    /// 这条把「限定」本身钉成断言。
+    #[test]
+    fn reinitialize_only_absorbs_its_own_dbnums_queued_work() {
+        let mut queue = Vec::new();
+        live_trigger(&mut queue, 7997, "DESI", 8, 12);
+        live_trigger(&mut queue, 8000, "DESI", 20, 30);
+
+        assert_eq!(reinitialize(&mut queue, 7997, 10, 14), Enqueued::Merged);
+        assert_eq!(queue[0].intent, BatchIntent::Reinitialize);
+        assert_eq!(
+            queue[1],
+            queued(8000, 21, 30),
+            "别的 dbnum 的排队项必须原样留下"
+        );
+    }
+
     #[test]
     fn a_new_dbnum_starts_one_row_from_the_watermark() {
         let mut queue = Vec::new();

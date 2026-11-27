@@ -140,7 +140,8 @@ class CheckTests(unittest.TestCase):
         fails, warns, oks, notes = MODULE.check([budget_of(sample("room_snapshot_ms_per_root", 30))], BASELINE)
         self.assertEqual(len(fails), 1)
         self.assertIn("plan_ms: 没有样本", fails[0])
-        self.assertEqual((len(warns), len(oks), len(notes)), (0, 1, 0))
+        # generate_cached_ms 无样本（required=false 如实露面）也是一条只记。
+        self.assertEqual((len(warns), len(oks), len(notes)), (0, 1, 1))
 
     def test_windows_wider_than_the_baseline_are_left_out(self):
         fails, warns, oks, notes = MODULE.check([budget_of(
@@ -170,9 +171,10 @@ class CheckTests(unittest.TestCase):
             sample("generate_rebuild_ms", 1269),
         )], BASELINE)
         self.assertEqual((fails, warns), ([], []))
-        self.assertEqual(len(notes), 1)
-        self.assertIn("generate_rebuild_ms", notes[0])
-        self.assertIn("只记不判", notes[0])
+        # 两条只记：generate_cached_ms 无样本（required=false 也如实露面，不再静默）+ generate_rebuild_ms 只记不判。
+        self.assertEqual(len(notes), 2)
+        self.assertTrue(any("generate_cached_ms" in line and "无样本" in line for line in notes))
+        self.assertTrue(any("generate_rebuild_ms" in line and "只记不判" in line for line in notes))
 
     def test_median_limit_and_idle_rules(self):
         fails, warns, oks, notes = MODULE.check([budget_of(
@@ -194,8 +196,10 @@ class CheckTests(unittest.TestCase):
         fails, warns, oks, notes = MODULE.check([collect_fixture()], baseline)
         self.assertEqual((fails, warns), ([], []))
         self.assertEqual(len(oks), 4)
-        self.assertEqual(len(notes), 1)
-        self.assertIn("generate_rebuild_ms", notes[0])
+        # generate_rebuild_ms 只记不判 + sys_batch_ms 无样本（required=false 如实露面）。
+        self.assertEqual(len(notes), 2)
+        self.assertTrue(any("generate_rebuild_ms" in line for line in notes))
+        self.assertTrue(any("sys_batch_ms" in line and "无样本" in line for line in notes))
 
     def test_check_command_exit_code(self):
         with tempfile.TemporaryDirectory() as td:
@@ -210,7 +214,7 @@ class CheckTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(MODULE.main(["check", str(good), "--baseline", str(baseline)]), 0)
                 self.assertEqual(MODULE.main(["check", str(bad), "--baseline", str(baseline)]), 1)
-        self.assertIn("预算门：ok 2 / warn 0 / fail 0 / 只记 0", out.getvalue())
+        self.assertIn("预算门：ok 2 / warn 0 / fail 0 / 只记 1", out.getvalue())
         self.assertIn("FAIL [t] plan_ms: 没有样本", out.getvalue())
 
 

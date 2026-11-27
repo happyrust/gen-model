@@ -1,82 +1,1838 @@
 {
   "format": "increment-cases-v1",
   "plan": "docs/plans/2026-10-25-incremental-update-automated-test-suite-plan.md",
-  "_doc": "增量更新自动化测试案例登记表（计划 §5.1）。replay: 前缀的承载在 tests/increment_replay/cases/，由 `cargo test --test increment_replay -- --test-threads=1` 跑（要 AIOS_REPLAY_PROJECT_ROOT 影子工程根，本机 nightly）。单一事实：案例在哪一层、认哪条裁判、由哪些测试承载。tests[] 的前缀：lib:<单测函数名>（src/**）、test:<tests/<name>.rs>、l3:<l3_suite 场景 id>、vendor:<vendor/shared 下相对路径>::<fn>、script:<仓内路径>、fixture:<仓内路径>、replay:<tests/increment_replay/cases/<name>.json>。status：has = 已有承载；partial = 已有一部分、stage 里的那段补其余层；todo = 待写；corpus = 要先录语料或新能力。登记了的测试被删 / 改名，tests/increment_cases_registry.rs 先红。change_types[]：这条案例（连同它挂的资产）覆盖的变更类型，编号 CT-<族><n>（族 S / A / C / D / W），定义与逐类覆盖见 docs/specs/incr-gen-audit-aux/increment-change-types.md；缺省表示不按变更类型划分（流程、服务面、性能类）。assets[]：挂在案例下真正去 E3D 跑的执行资产：suite:<套件用例 id>（scripts/e3d/increment_suite/suite-manifest.json；登记表钉核对它存在、只挂一处、且与清单的 registration 一致）、inplace:<原地宏对 id>（P79–P85，清单未入库，只查形状）。U 组 = 原地宏对 P79–P85。",
+  "_doc": "增量更新自动化测试案例登记表（计划 §5.1）。replay: 前缀的承载在 tests/increment_replay/cases/，由 `cargo test --test increment_replay -- --include-ignored --test-threads=1` 跑（要 AIOS_REPLAY_PROJECT_ROOT 影子工程根，本机 nightly；默认不带 `--include-ignored` 仅跑 15 条自测、14 条回放用例显式 ignored）。单一事实：案例在哪一层、认哪条裁判、由哪些测试承载。tests[] 的前缀：lib:<单测函数名>（src/**）、matrix:<单测函数名>（src/**，core3d 一致性矩阵 `docs/specs/core3d-partial-update-test-cases.md` 声明的落点，解析与 lib 相同、单列前缀标记矩阵出处）、test:<tests/<name>.rs>、l3:<l3_suite 场景 id>、vendor:<vendor/shared 下相对路径>::<fn>、script:<仓内路径>、fixture:<仓内路径>、replay:<tests/increment_replay/cases/<name>.json>。status：has = 已有承载；partial = 已有一部分、stage 里的那段补其余层；todo = 待写；corpus = 要先录语料或新能力。wontfix = 撤回关单（语义被其他案例/ADR 取代），只留证据不要求落地段与承载测试。登记了的测试被删 / 改名，tests/increment_cases_registry.rs 先红。change_types[]：这条案例（连同它挂的资产）覆盖的变更类型，编号 CT-<族><n>（族 S / A / C / D / W），定义与逐类覆盖见 docs/specs/incr-gen-audit-aux/increment-change-types.md；缺省表示不按变更类型划分（流程、服务面、性能类）。assets[]：挂在案例下真正去 E3D 跑的执行资产：suite:<套件用例 id>（scripts/e3d/increment_suite/suite-manifest.json；登记表钉核对它存在、只挂一处、且与清单的 registration 一致）、inplace:<原地宏对 id>（P79–P85，清单未入库，只查形状）。U 组 = 原地宏对 P79–P85。M 组 = core3d 一致性矩阵的 lib 落点（C0–C4，层恒 L0，R 规则见 docs/specs/core3d-partial-update-conformance.md；2026-11-16 登记）。T 组 = CT 变更类型分桶的 lib 落点（编号对应 increment-change-types.md 的 CT 类；原登记为 INC-M27–M30，2026-11-17 评审指出稀释 M 组矩阵语义后改 T）。",
   "cases": [
-    { "id": "INC-A01", "group": "A", "layer": "L1", "title": "管道：FTUB 位移 / 增减成员 / 删 BRAN / 删 PIPE → 根与去向", "oracle": ["O3"], "status": "has", "tests": ["test:pipe26229_increment"], "change_types": ["CT-S2", "CT-S3", "CT-S5", "CT-S6", "CT-A3", "CT-A5", "CT-A6", "CT-C2", "CT-D1"], "assets": ["suite:A01-bran-copy", "suite:A01-bran-add-member", "suite:A01-bran-del-member", "suite:A01-bran-reparent", "suite:A01-bran-hpos", "suite:E04-spre-swap"] },
-    { "id": "INC-A02", "group": "A", "layer": "L1", "title": "设备：子件增删改尺寸位移、整台复制 / 删除、子件跨设备改挂", "oracle": ["O3"], "status": "has", "tests": ["test:equi_increment"], "change_types": ["CT-S1", "CT-S2", "CT-S3", "CT-S4", "CT-S5", "CT-A3", "CT-A4", "CT-D3", "CT-W9"], "assets": ["suite:A02-box-add", "suite:A02-subtree-add", "suite:A02-equi-copy", "suite:F03-cross-db-copy", "suite:A01-delete-box", "suite:A01-delete-keep", "suite:A01-recreate-same", "suite:A07-owner", "suite:B01-resize", "suite:B01-cyli-size", "suite:B02-nbox-resize", "suite:B02-nbox-add", "suite:B02-nbox-move", "suite:A02-box-pos", "suite:A02-pose-reparent"] },
-    { "id": "INC-A03", "group": "A", "layer": "L1", "title": "HVAC：风管件增删改移，容器不进根集", "oracle": ["O3"], "status": "has", "tests": ["test:hvac_bran_increment"], "change_types": ["CT-S1", "CT-S3", "CT-A3", "CT-A4", "CT-D1"] },
-    { "id": "INC-A04", "group": "A", "layer": "L1", "title": "桥架：CWBRAN / CTRAY 初始导入窗口与阈值回退", "oracle": ["O3"], "status": "has", "tests": ["test:ctray_increment"], "change_types": ["CT-D9", "CT-W10"] },
-    { "id": "INC-A05", "group": "A", "layer": "L0", "title": "模型影响三态：属性字典 totality、未知属性保守 regen", "oracle": ["O3"], "status": "has", "tests": ["test:model_impact", "lib:metadata_only_changes_are_known_neutral"], "change_types": ["CT-A1", "CT-A2", "CT-A10"] },
-    { "id": "INC-A06", "group": "A", "layer": "L0", "title": "只记账的会话（DBMDAT / DBMETA / CACHID / SPAMAP）→ no_model，零单元（回放：登录 / QUIT 尾窗 `unit_count == 0`）", "oracle": ["O3"], "status": "has", "tests": ["lib:stamp_only_takes_the_stamp_alone_and_nothing_else", "lib:the_candidate_ratio_guard_nets_out_stamp_only_candidates", "replay:ams8000-equi-move-chain"], "issues": ["#65"], "change_types": ["CT-A10", "CT-W3"] },
-    { "id": "INC-A07", "group": "A", "layer": "L0", "title": "元数据门：NAME / DESC / PURP 改动不重算；unread_attribute 档", "oracle": ["O3"], "status": "has", "tests": ["lib:the_metadata_only_gate_is_on_by_default_and_can_be_shut", "lib:metadata_only_changes_are_known_neutral", "lib:the_impact_preview_skips_exactly_what_the_metadata_gate_admits"], "change_types": ["CT-A1"], "assets": ["suite:A07-rename", "suite:A07-desc"] },
-    { "id": "INC-A08", "group": "A", "layer": "L1'", "title": "钉死真窗口分桶与 advance 数守恒（含 2026-10-25 跨库一存的 8000 712→713 / 7997 363→365）", "oracle": ["O3"], "status": "has", "tests": ["lib:live_ams8000_pinned_windows_land_in_the_expected_buckets", "script:scripts/increment_matrix/run_window.py", "fixture:tests/fixtures/increment_matrix/windows.json"], "change_types": ["CT-S1", "CT-A1", "CT-A3", "CT-W1", "CT-W9"], "assets": ["suite:A01-compound-rename", "suite:A01-two-roots"] },
-    { "id": "INC-A09", "group": "A", "layer": "L3", "title": "同值写回再 SAVEWORK：空设备 POS、有几何的 BOX XLEN、非空 DESC、BEND 的 SPRE、以及 EQ-PA 的 ORI，都按原值再写一遍。预期 0 重建。2026-11-04 隔离副本实测 RVM 不变（sesno 1530、1536、1634、1640、2088）", "oracle": ["O3"], "status": "todo", "stage": "P3", "tests": [], "change_types": ["CT-A11"], "assets": ["suite:A09-pos-same", "suite:A09-xlen-same", "suite:A09-desc-same", "suite:A09-spre-same", "suite:A09-ori-same"] },
-
-    { "id": "INC-B01", "group": "B", "layer": "L1", "title": "跨会话父子删除（issue-019）：净窗口 = 终态", "oracle": ["O3"], "status": "has", "tests": ["test:db8000_two_delete_fixture", "replay:db8000-two-delete"], "issues": ["#19"], "change_types": ["CT-S3", "CT-W2"], "assets": ["suite:A01-child-parent"] },
-    { "id": "INC-B02", "group": "B", "layer": "L1", "title": "历史可从终稿现切（SHA 相等）；会话对七类性质", "oracle": ["O3"], "status": "has", "tests": ["test:db_session_fixture_selfcheck", "test:db8000_session_pairs"] },
-    { "id": "INC-B03", "group": "B", "layer": "L1", "title": "基线流无幽灵无遗漏、分块不吞不重、真会话号", "oracle": ["O1"], "status": "has", "tests": ["test:baseline_stream_8000"] },
-    { "id": "INC-B04", "group": "B", "layer": "L1", "title": "读透 / 写透行级同源（含 pe.sesno）", "oracle": ["O2"], "status": "has", "tests": ["test:read_through_rows_parity"] },
-    { "id": "INC-B05", "group": "B", "layer": "L1'", "title": "增量 = 两端全量（8 个钉死窗口：插入 / 修改 / 删除 / 级联 / 改挂 / 桥架 / 管路分支 / 删管路分支）", "oracle": ["O1"], "status": "has", "tests": ["vendor:e3d-model/tests/increment_real.rs::an_increment_says_what_two_full_generations_say"], "change_types": ["CT-S1", "CT-S3", "CT-S5", "CT-A4", "CT-D1", "CT-D9"] },
-    { "id": "INC-B06", "group": "B", "layer": "L0", "title": "会话回退 → 判回退、reinitialize 整库重建入队、不推水位（L2 半边：回放 731 → 728 后整库清空重建，行与第一次到 728 时相等）", "oracle": ["O3", "O2"], "status": "has", "tests": ["lib:only_a_rollback_requires_reinit", "lib:file_rollback_is_rejected", "lib:an_older_session_is_a_rollback", "lib:reinitialize_dominates_model_only_and_resets_the_model_floor", "replay:ams8000-equi-move-chain"], "adrs": ["ADR-021"], "change_types": ["CT-W5"] },
-    { "id": "INC-B07", "group": "B", "layer": "L2", "title": "同路径换文件（dbnum / 会话号相同）必须被 identity_check 看见，不得静默复用旧计划。2026-10-27 撤回：库的身份是 dbnum + 约定文件名，同路径同名即同一个库；按 {长度}:{修改时刻} 判换文件会把 E3D 每次会话改写文件头误判成换文件并清库（与 ADR-089 D2 冲突），那一版产品侧与回放用例 ams8000-file-replaced 已撤。同 dbnum 换了文件名改由 name_changed 跳过（dbnum_state::check_file_against_state）。本条是改口还是删除待定", "oracle": ["O3"], "status": "todo", "stage": "P2", "tests": [], "issues": ["#61"], "adrs": ["ADR-089"], "change_types": ["CT-W5"] },
-
-    { "id": "INC-C01", "group": "C", "layer": "L0", "title": "republish_gate：receipt == T 跳过、receipt <= S 放行、更新回退", "oracle": ["O3"], "status": "has", "tests": ["lib:the_republish_gate_proceeds_from_or_before_the_planned_baseline"], "adrs": ["ADR-089"] },
-    { "id": "INC-C02", "group": "C", "layer": "L0", "title": "model_target 核对不被 Windows 长路径前缀绊倒；回退理由逐格点名", "oracle": ["O3"], "status": "has", "tests": ["lib:the_windows_verbatim_prefix_is_not_a_target_difference", "lib:plain_file_path_strips_only_the_verbatim_prefix"], "issues": ["#64"] },
-    { "id": "INC-C03", "group": "C", "layer": "L3", "title": "regen → 整根位移 → kind=transform（根已在投影）；库上 trans / aabb 平移、记录数不变", "oracle": ["O3", "O2"], "status": "has", "tests": ["l3:m2", "replay:ams8000-equi-move-chain"], "adrs": ["ADR-066"], "change_types": ["CT-A3"], "assets": ["suite:C01-move"] },
-    { "id": "INC-C04", "group": "C", "layer": "L2", "title": "regen → 登录一次 → 位移 → 仍 transform（D7：回执 < 基线）；位移后再隔两个 DBMDAT-only 会话再位移仍 transform", "oracle": ["O3"], "status": "has", "tests": ["replay:ams8000-equi-move-chain"], "issues": ["#65"], "adrs": ["ADR-089"], "change_types": ["CT-A3", "CT-W3"] },
-    { "id": "INC-C05", "group": "C", "layer": "L3", "title": "整条 PIPE 位移 → 刚体路按设计拒（HPOS / TPOS 变）→ regen，几何仍正确", "oracle": ["O3", "O1"], "status": "todo", "stage": "P3", "tests": [], "change_types": ["CT-A3", "CT-A5"], "assets": ["suite:C05-pipe-whole"] },
-    { "id": "INC-C06", "group": "C", "layer": "L3", "title": "带 NOZZ 的 EQUI 位移走 transform；字典项（会话 0）按最新锚比", "oracle": ["O3"], "status": "todo", "stage": "P3", "tests": [], "adrs": ["ADR-089"], "change_types": ["CT-A3"], "assets": ["suite:C06-noz-move", "suite:C06-nozz-move"] },
-    { "id": "INC-C07", "group": "C", "layer": "L4", "title": "读目录 ∧ 刚体路的根：目录项摘要跨登录不漂", "oracle": ["O3"], "status": "corpus", "stage": "P5", "tests": [], "adrs": ["ADR-089"], "change_types": ["CT-A3"] },
-    { "id": "INC-C08", "group": "C", "layer": "L2", "title": "整根只动方位（EQUI 绕自身原点转 90°、POS 不变）→ kind=transform；转后与同数据整库重建逐条相等（/model/records，四元数不分符号）、房间边逐边相等。夹具与用例 2026-10-27 已录好、尚未跑，所以仍是部分", "oracle": ["O3", "O2"], "status": "partial", "stage": "P2", "tests": ["replay:ams8000-equi-rotate-chain"], "adrs": ["ADR-066"], "change_types": ["CT-A3", "CT-W1"], "assets": ["suite:C01-rot-u", "suite:C01-rot-e", "suite:C01-rot-n", "suite:C01-compound"] },
-
-    { "id": "INC-D01", "group": "D", "layer": "L2", "title": "只登录不改 → 未触根 /model/generate 仍 AlreadyAvailable（回放预算 250 ms，debug 实测 50–80 ms），整链无 [模型目标核对]", "oracle": ["O3"], "status": "has", "tests": ["replay:ams8000-equi-move-chain"], "issues": ["#65"], "adrs": ["ADR-089"], "change_types": ["CT-W3"] },
-    { "id": "INC-D02", "group": "D", "layer": "L0", "title": "文件身份锚：追加 + mtime 改写身份不变；原子替换身份变；超过最新会话报错（真文件，ignored）", "oracle": ["O3"], "status": "has", "tests": ["lib:model_file_identity_survives_header_rewrites_and_appends_but_not_replacement"], "adrs": ["ADR-089"], "change_types": ["CT-W5"] },
-    { "id": "INC-D03", "group": "D", "layer": "L0", "title": "回执落后于文件但库级承诺在 → 不过期；承诺不在 → 退回等值；字典项只比身份；身份不含 mtime", "oracle": ["O3"], "status": "has", "tests": ["lib:a_receipt_behind_the_file_is_stale_only_without_a_library_promise", "lib:dictionary_targets_are_judged_by_identity_alone", "lib:library_file_identity_is_the_frozen_anchor_not_mtime"], "adrs": ["ADR-089"] },
-    { "id": "INC-D04", "group": "D", "layer": "L2", "title": "编辑窗口里未触根跨多窗保持 AlreadyAvailable（回执不动；BRAN 24384/23257 跨 6 窗）", "oracle": ["O3"], "status": "has", "tests": ["replay:ams8000-equi-move-chain"], "adrs": ["ADR-079", "ADR-089"] },
-    { "id": "INC-D05", "group": "D", "layer": "L0", "title": "房间点查对回滚会话判过期、对前移不判；任一房间输入变了即拒", "oracle": ["O3"], "status": "has", "tests": ["lib:changes_to_any_room_input_reject_the_result", "lib:a_receipt_behind_the_file_is_stale_only_without_a_library_promise"], "adrs": ["ADR-073", "ADR-089"], "change_types": ["CT-D8", "CT-W5"] },
-    { "id": "INC-D06", "group": "D", "layer": "L3", "title": "移动或旋转 run-owned ZONE（下挂两台 EQUI）：预期整棵子树重建。2026-11-04 隔离副本实测平移时两件 BOX 世界坐标各 +500 E（sesno 1515）；旋转成 Y is W 后两件 BOX 的世界包围盒落到实测值（sesno 1647）", "oracle": ["O3", "O2"], "status": "todo", "stage": "P3", "tests": [], "change_types": ["CT-D10", "CT-A3"], "assets": ["suite:D06-zone-move", "suite:D06-zone-ori"] },
-
-    { "id": "INC-E01", "group": "E", "layer": "L0", "title": "目录落款按 watch_dbnums 分域；域外只点名；排工第 3 步不静默；周期拍安静", "oracle": ["O3"], "status": "has", "tests": ["lib:catalogue_stamps_split_by_watch_scope_and_only_behind_outsiders_are_named", "lib:the_catalogue_reconcile_scopes_stamps_before_grouping_and_never_skips_silently", "lib:the_runtime_catalogue_reconcile_speaks_only_when_it_has_something_to_say"], "issues": ["#67"], "change_types": ["CT-C1"] },
-    { "id": "INC-E02", "group": "E", "layer": "L2", "title": "三条入口（启动 / 周期 / update/execute）对落款落后且无引用者的库排 stamp_only 空任务并盖落款，下一拍安静。L2 已绿 2026-10-27（`ams8000-catalogue-stamp-only`，131 s）：把 8000 的库级落款用 `seed` 钉到 7000:273（文件最新 274），下一拍对账 stale=[7000]、窗口 273→274 只 1 件 DBMDAT、反查 design_referrers=0 → `catalogue_cascade.stamp_only=[8000]`，空任务跑完把落款盖到 274，再下一拍 stale 与 stamp_only 都空。端到端只走了周期入口；启动 / `update/execute` 两条与周期共用 `reconcile_catalogue_versions` 那条串行闸，由 E01 的 lib 用例钉着；前置状态只能靠 `seed` 造——库级落款是真跑过整库生成才有的东西", "oracle": ["O3"], "status": "has", "stage": "P2", "tests": ["replay:ams8000-catalogue-stamp-only"], "issues": ["#61", "#67"], "adrs": ["ADR-079"], "change_types": ["CT-C1", "CT-W3"] },
-    { "id": "INC-E03", "group": "E", "layer": "L2", "title": "域外落后库：周期拍不出声，/health.catalogue_reconcile.behind_out_of_scope_libraries 点名。L2 已绿 2026-10-27（`ams8000-catalogue-out-of-scope`，139 s）：把 7998（不在本进程 watch_dbnums=[8000] 里）的落款钉到 7000:273，周期拍 `behind_out_of_scope_libraries=[7998]`，同时 stale_catalogue_dbnums 空、catalogue_cascade 没排任何根、日志里没有那句「但在监听限定（…）域外」——域外只点名、不收窗、不反查、不排工。那条横幅的文案与「只在非周期或本就有 stale 时附一句」由 E01 的 lib 用例钉着", "oracle": ["O3"], "status": "has", "stage": "P2", "tests": ["replay:ams8000-catalogue-out-of-scope"], "issues": ["#67"], "change_types": ["CT-C1"] },
-    { "id": "INC-E04", "group": "E", "layer": "L4", "title": "目录件真改（Paragon）→ 反查命中设计引用者 → 只排引用根 → 重算后几何变", "oracle": ["O1", "O3"], "status": "corpus", "stage": "P5", "tests": ["lib:live_ams7000_catalogue_window_regenerates_referrers_and_fails_stale_stamps"], "adrs": ["ADR-058"], "change_types": ["CT-C1"] },
-    { "id": "INC-E05", "group": "E", "layer": "L0", "title": "目录文件按设计库真读的那份分组（ACP 读 acp7000、AMS 读 ams7355）", "oracle": ["O3"], "status": "has", "tests": ["lib:libraries_group_by_the_catalogue_files_their_generation_reads"], "issues": ["#47"], "change_types": ["CT-C1"] },
-
-    { "id": "INC-F01", "group": "F", "layer": "L0", "title": "整片删把同根老生成链行一并换掉；没有几何指针的属性面行不碰", "oracle": ["O2"], "status": "has", "tests": ["lib:slice_delete_removes_every_representation_of_the_slice_and_nothing_else", "lib:slice_sources_include_legacy_geometry_rows_under_the_root"], "adrs": ["ADR-088"] },
-    { "id": "INC-F02", "group": "F", "layer": "L2", "title": "冷重启后 /model/records == 重启前投影（同一根、同一窗口之后；水位不动、库上行逐字段相等、补常驻重算后仍在 0.5 mm 内）", "oracle": ["O2"], "status": "has", "tests": ["replay:ams8000-equi-move-chain"], "adrs": ["ADR-088", "ADR-082"] },
-    { "id": "INC-F03", "group": "F", "layer": "L2", "title": "/tasks 历史跨重启、?before= 翻页、/tasks/{id}/changes 每条有 op/refno 且至少一条折进位移根（L2 已在 2026-10-26 与 2026-10-27 两次回放跑绿：730 冷重启后任务仍在、?before= 翻出 160 条更早的、变化清单 1 条含根 24384/24776）。与宏逐元素对拍仍未做，所以仍是部分", "oracle": ["O3"], "status": "partial", "stage": "P2", "tests": ["lib:finished_tasks_survive_a_reopen_newest_first", "lib:list_before_pages_by_created_at_exclusive", "lib:a_recorded_change_list_is_found_again_by_task_and_day", "lib:a_window_ledger_folds_into_one_change_per_element_with_its_root", "replay:ams8000-equi-move-chain"] },
-    { "id": "INC-F04", "group": "F", "layer": "L2", "title": "单元回执 rooms_before/after、geometry_before/after/diff 与真实位移一致（moved=1，并集包围盒正好 ±500 mm，行数不变）", "oracle": ["O3"], "status": "has", "tests": ["replay:ams8000-equi-move-chain"], "change_types": ["CT-A3", "CT-D8"] },
-    { "id": "INC-F05", "group": "F", "layer": "L0", "title": "水位尾事务：生成失败不推 model_sesno（L2：727 注入必败 → 任务 partial、model_sesno 仍 726、728 清钩子后补上，2026-10-26 回放全绿）。数据硬失败不推 applied 归 INC-H02", "oracle": ["O3"], "status": "has", "tests": ["lib:a_failed_model_leaves_the_model_watermark_alone_but_still_records_the_roots", "lib:the_tail_is_one_transaction_and_stamps_the_model_watermark_under_the_data_gate", "lib:an_abandoned_root_leaves_the_task_partial_the_watermark_unstamped_and_the_marker_finished", "replay:ams8000-equi-fail-inject"], "adrs": ["ADR-001", "ADR-056"], "change_types": ["CT-W10"] },
-
-    { "id": "INC-G01", "group": "G", "layer": "L3", "title": "增量边集合 == 同数据全量重建边集合（RI-12）。L2 已绿 2026-10-27：room-cross 链尾 POST /dbnums/8000/model/rebuild（953 根整库重排）落 succeeded 后逐边相等（根 24384/24776 两侧各 1 条），整档 320 s；L3 半边仍只看 Run-LiveBatch", "oracle": ["O2"], "status": "has", "stage": "P2", "tests": ["script:scripts/Run-LiveBatch.ps1", "replay:ams8000-equi-room-cross"], "adrs": ["ADR-010"], "change_types": ["CT-D8"], "assets": ["suite:G05-sibling-sube-delete", "suite:G06-sibling-frmw-delete"] },
-    { "id": "INC-G02", "group": "G", "layer": "L2", "title": "房内小位移 rooms 不变（已有）；跨房位移：732 回执房间号 R224 → R124/R144/R413、库上边读 {R124,R144,R413}（R224 已消失），734 两半都换回 R224（2026-10-27 回放全绿）。库上的边在根的子树构件上（根自己无 room_relate 边），harness 逐层下探后按边目标读", "oracle": ["O3", "O2"], "status": "has", "stage": "P2", "tests": ["replay:ams8000-equi-move-chain", "replay:ams8000-equi-room-cross"], "issues": ["#71"], "change_types": ["CT-A3", "CT-D8"], "assets": ["suite:G01-room-member"] },
-    { "id": "INC-G03", "group": "G", "layer": "L2", "title": "房间定义元素（PANE / FRMW）变 → 一条 room_rebuild 任务，边数与全量相同", "oracle": ["O2", "O3"], "status": "todo", "stage": "P2", "tests": [], "adrs": ["ADR-073"], "change_types": ["CT-A1", "CT-A3", "CT-D4", "CT-D8"], "assets": ["suite:G02-pane-move", "suite:G03-pave-move", "suite:G04-frmw-rename"] },
-    { "id": "INC-G04", "group": "G", "layer": "L0", "title": "快照 / 点查走边目标不扫表（EXPLAIN 无 Iterate Table）；边不依赖 pe 行", "oracle": ["O3"], "status": "has", "tests": ["lib:a_root_snapshot_counts_members_per_room_and_panel", "lib:room_membership_edges_are_readable_without_pe_attribute_rows"], "issues": ["#66"] },
-
-    { "id": "INC-H01", "group": "H", "layer": "L2", "title": "保存中途被看见：第一窗 failed（anchor 已改变、水位不动）→ 后继 supersedes 它并成功（回放：字节忠实的 727 → 测试钩拉开冻结与复核 → 728 先页后头）", "oracle": ["O3"], "status": "has", "tests": ["lib:a_follow_up_window_links_the_refused_batch_it_covers", "lib:applied_or_uncovered_batches_are_not_superseded", "replay:ams8000-equi-move-chain"], "change_types": ["CT-W4"] },
-    { "id": "INC-H02", "group": "H", "layer": "L2", "title": "数据批次失败一次即记失败日志并停止自动重跑；新会话清零（L2：8000:726 注入数据失败 → parked、重扫跳过、applied 不推 → 727 清账并追平，2026-10-26 回放全绿）。人工执行清零由账本单测覆盖", "oracle": ["O3"], "status": "has", "tests": ["lib:the_batch_failure_ledger_parks_at_the_cap_and_revives_on_new_sessions", "replay:ams8000-equi-data-fail-park"], "change_types": ["CT-W10"] },
-    { "id": "INC-H03", "group": "H", "layer": "L2", "title": "一个 dbnum 失败不阻断另一个（IU-INV-04）", "oracle": ["O3"], "status": "todo", "stage": "P2", "tests": [], "adrs": ["ADR-011"], "change_types": ["CT-A3", "CT-W9", "CT-W10"], "assets": ["suite:H03-companion-move"] },
-    { "id": "INC-H04", "group": "H", "layer": "L2", "title": "回退 → reinitialize 整库重建（intent=reinitialize / reinit_trigger=rollback，三水位回到回退点），重建后的窗口在新世代上继续（729–731 再走一遍，730 仍 transform）", "oracle": ["O3", "O2"], "status": "has", "tests": ["replay:ams8000-equi-move-chain"], "adrs": ["ADR-021"], "change_types": ["CT-W5"] },
-    { "id": "INC-H05", "group": "H", "layer": "L2", "title": "生成失败保留待重试、水位不动；库健康后下一任务再试（L2：727 注入必败 → 任务 partial、模型水位不推 → 728 清钩子后模型侧重跑补上，2026-10-26 回放全绿）", "oracle": ["O3"], "status": "has", "tests": ["lib:an_abandoned_root_leaves_the_task_partial_the_watermark_unstamped_and_the_marker_finished", "replay:ams8000-equi-fail-inject"], "change_types": ["CT-W10"] },
-
-    { "id": "INC-I01", "group": "I", "layer": "L2", "title": "开工前 / 收尾后房间快照 ≤ 200 ms / 根（回放基线 30 ms / 根，最大 38；预算门 room_snapshot_ms_per_root）。回放门已挂在 move-chain / room-cross / two-delete（断言过后 collect --check，尚未重跑）", "oracle": ["O5"], "status": "partial", "stage": "P3", "tests": ["script:scripts/increment_budget.py", "fixture:tests/fixtures/increment_budget_baseline.json", "replay:ams8000-equi-move-chain", "replay:ams8000-equi-room-cross", "replay:db8000-two-delete"], "issues": ["#66"] },
-    { "id": "INC-I02", "group": "I", "layer": "L2", "title": "规划器 plan：1 元素窗 ≤ 1 s（回放基线 8000 760 ms，最大 917；7997 13.8 s 待录链；预算门 plan_ms）。回放门已挂在 move-chain / room-cross / two-delete（断言过后 collect --check，尚未重跑）", "oracle": ["O5"], "status": "partial", "stage": "P3", "tests": ["script:scripts/increment_budget.py", "fixture:tests/fixtures/increment_budget_baseline.json", "replay:ams8000-equi-move-chain", "replay:ams8000-equi-room-cross", "replay:db8000-two-delete"], "issues": ["#68"] },
-    { "id": "INC-I03", "group": "I", "layer": "L3", "title": "SYS 批次（只多一个 DBMDAT 会话）≤ 2 s（现值 ~11 s）", "oracle": ["O5"], "status": "todo", "stage": "P3", "tests": [], "issues": ["#69"] },
-    { "id": "INC-I04", "group": "I", "layer": "L2", "title": "SAVEWORK → 单库 in_sync ≤ 5 s（不含排队；回放批次基线 2.7 s，最大 3.4 s；预算门 window_batch_ms 只量批次半边，监听器轮询那半还没量）。回放门已挂在 move-chain / room-cross / two-delete（断言过后 collect --check，尚未重跑）", "oracle": ["O5"], "status": "partial", "stage": "P3", "tests": ["script:scripts/increment_budget.py", "fixture:tests/fixtures/increment_budget_baseline.json", "replay:ams8000-equi-move-chain", "replay:ams8000-equi-room-cross", "replay:db8000-two-delete"] },
-    { "id": "INC-I05", "group": "I", "layer": "L2", "title": "/model/generate 未触根 ≤ 100 ms（回放 debug 基线 50 ms，最大 97；预算门 generate_cached_ms，debug 上限 250）。回放门已挂在 move-chain / room-cross / two-delete（断言过后 collect --check，尚未重跑；two-delete 没有 generate 样本，该指标 required=false 不挡）", "oracle": ["O5"], "status": "partial", "stage": "P3", "tests": ["script:scripts/increment_budget.py", "fixture:tests/fixtures/increment_budget_baseline.json", "replay:ams8000-equi-move-chain", "replay:ams8000-equi-room-cross", "replay:db8000-two-delete"], "issues": ["#65"] },
-    { "id": "INC-I06", "group": "I", "layer": "L2", "title": "e3d.room.lookup 点查 ≤ 100 ms（现值 16–48 ms）", "oracle": ["O5"], "status": "todo", "stage": "P3", "tests": [], "issues": ["#66"] },
-
-    { "id": "INC-J01", "group": "J", "layer": "L2", "title": "/update/execute 202 回执形状、unselected、warnings 含目录核对句。L2 已绿 2026-10-27：db8000-two-delete 链尾只勾选 8000，warnings 含目录核对句与监听限定，unselected 不含 8000（本工程只有 8000 一个 DESI，非 DESI 不受勾选约束，unselected 合法为空；`expect_unselected_non_empty` 留到 INC-H03 两库夹具）。不在失败 park 的链上打，人工执行会清账", "oracle": ["O3"], "status": "has", "stage": "P2", "tests": ["lib:explicit_execute_reconciles_catalogue_versions_and_health_exposes_it", "lib:explicit_execute_arms_backlog_even_when_scan_is_up_to_date", "replay:db8000-two-delete"] },
-    { "id": "INC-J02", "group": "J", "layer": "L2", "title": "/health 新格：catalogue_reconcile.behind_out_of_scope_libraries、startup.reconcile.catalogue_behind_out_of_scope、watch_dbnums(_origin)。L2 已绿 2026-10-27：watch_dbnums=[8000]、origin=DbOption.toml 的 watch_dbnums、启动复核的域外落后目录是数组、catalogue_reconcile 这一格在（值 null，不等异步核对落定）", "oracle": ["O3"], "status": "has", "stage": "P2", "tests": ["lib:the_runtime_catalogue_reconcile_speaks_only_when_it_has_something_to_say", "lib:health_exposes_all_increment_stage_controls", "replay:db8000-two-delete"], "issues": ["#67"] },
-    { "id": "INC-J03", "group": "J", "layer": "L1", "title": "/dbnums 三水位相等即 in_sync；/tasks 字段集不缩（响应契约）", "oracle": ["O3"], "status": "has", "tests": ["test:refno_native_api_contract"] },
-
-    { "id": "INC-U01", "group": "U", "layer": "L3", "title": "P79：created 祖先去重（同窗新建祖先与其子件，子件被祖先抢占）", "oracle": ["O1"], "status": "todo", "stage": "P3", "change_types": ["CT-S1", "CT-W1"], "assets": ["inplace:P79-created-ancestor-dedupe"] },
-    { "id": "INC-U02", "group": "U", "layer": "L3", "title": "P80：created 祖先下删除（同窗建了又删的子件不出现，只剩祖先新建）", "oracle": ["O1"], "status": "todo", "stage": "P3", "change_types": ["CT-S1", "CT-S3", "CT-W1"], "assets": ["inplace:P80-created-ancestor-delete"] },
-    { "id": "INC-U03", "group": "U", "layer": "L3", "title": "P81：created 祖先下改属性（净窗口里仍只是一组新建）", "oracle": ["O1"], "status": "todo", "stage": "P3", "change_types": ["CT-S1", "CT-A1", "CT-W1"], "assets": ["inplace:P81-created-ancestor-attribute"] },
-    { "id": "INC-U04", "group": "U", "layer": "L3", "title": "P82：主列表加一个成员（属主成员变化，不升级为重排）", "oracle": ["O1"], "status": "todo", "stage": "P3", "change_types": ["CT-S1", "CT-S6"], "assets": ["inplace:P82-primary-list-add-member"] },
-    { "id": "INC-U05", "group": "U", "layer": "L3", "title": "P83：主列表删一个成员（属主成员变化，不升级为重排）", "oracle": ["O1"], "status": "todo", "stage": "P3", "change_types": ["CT-S3", "CT-S6"], "assets": ["inplace:P83-primary-list-remove-member"] },
-    { "id": "INC-U06", "group": "U", "layer": "L3", "title": "P84：限定词清空", "oracle": ["O1"], "status": "todo", "stage": "P3", "change_types": ["CT-A6", "CT-A8", "CT-W1"], "assets": ["inplace:P84-qualifier-cleared"] },
-    { "id": "INC-U07", "group": "U", "layer": "L3", "title": "P85：同窗两次写同一限定词（合并后只剩净值）", "oracle": ["O1"], "status": "todo", "stage": "P3", "change_types": ["CT-A6", "CT-A8", "CT-W1"], "assets": ["inplace:P85-combine-qualifier-merge"] }
+    {
+      "id": "INC-A01",
+      "group": "A",
+      "layer": "L1",
+      "title": "管道：FTUB 位移 / 增减成员 / 删 BRAN / 删 PIPE → 根与去向",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "test:pipe26229_increment",
+        "test:increment_edge_cases"
+      ],
+      "change_types": [
+        "CT-S2",
+        "CT-S3",
+        "CT-S5",
+        "CT-S6",
+        "CT-A3",
+        "CT-A5",
+        "CT-A6",
+        "CT-C2",
+        "CT-D1"
+      ],
+      "assets": [
+        "suite:A01-bran-copy",
+        "suite:A01-bran-add-member",
+        "suite:A01-bran-del-member",
+        "suite:A01-bran-reparent",
+        "suite:A01-bran-hpos",
+        "suite:E04-spre-swap"
+      ]
+    },
+    {
+      "id": "INC-A02",
+      "group": "A",
+      "layer": "L1",
+      "title": "设备：子件增删改尺寸位移、整台复制 / 删除、子件跨设备改挂",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "test:equi_increment",
+        "test:increment_edge_cases"
+      ],
+      "change_types": [
+        "CT-S1",
+        "CT-S2",
+        "CT-S3",
+        "CT-S4",
+        "CT-S5",
+        "CT-A3",
+        "CT-A4",
+        "CT-D3",
+        "CT-W9"
+      ],
+      "assets": [
+        "suite:A02-box-add",
+        "suite:A02-subtree-add",
+        "suite:A02-equi-copy",
+        "suite:F03-cross-db-copy",
+        "suite:A01-delete-box",
+        "suite:A01-delete-keep",
+        "suite:A01-recreate-same",
+        "suite:A07-owner",
+        "suite:B01-resize",
+        "suite:B01-cyli-size",
+        "suite:B02-nbox-resize",
+        "suite:B02-nbox-add",
+        "suite:B02-nbox-move",
+        "suite:A02-box-pos",
+        "suite:A02-pose-reparent"
+      ]
+    },
+    {
+      "id": "INC-A03",
+      "group": "A",
+      "layer": "L1",
+      "title": "HVAC：风管件增删改移，容器不进根集",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "test:hvac_bran_increment"
+      ],
+      "change_types": [
+        "CT-S1",
+        "CT-S3",
+        "CT-A3",
+        "CT-A4",
+        "CT-D1"
+      ]
+    },
+    {
+      "id": "INC-A04",
+      "group": "A",
+      "layer": "L1",
+      "title": "桥架：CWBRAN / CTRAY 初始导入窗口与阈值回退",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "test:ctray_increment"
+      ],
+      "change_types": [
+        "CT-D9",
+        "CT-W10"
+      ]
+    },
+    {
+      "id": "INC-A05",
+      "group": "A",
+      "layer": "L0",
+      "title": "模型影响三态：属性字典 totality、未知属性保守 regen",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "test:model_impact",
+        "test:increment_edge_cases",
+        "lib:metadata_only_changes_are_known_neutral"
+      ],
+      "change_types": [
+        "CT-A1",
+        "CT-A2",
+        "CT-A10"
+      ]
+    },
+    {
+      "id": "INC-A06",
+      "group": "A",
+      "layer": "L0",
+      "title": "只记账的会话（DBMDAT / DBMETA / CACHID / SPAMAP）→ no_model，零单元（回放：登录 / QUIT 尾窗 `unit_count == 0`）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:stamp_only_takes_the_stamp_alone_and_nothing_else",
+        "lib:the_candidate_ratio_guard_nets_out_stamp_only_candidates",
+        "test:increment_edge_cases",
+        "replay:ams8000-equi-move-chain",
+        "replay:ams8000-equi-rotate-chain"
+      ],
+      "issues": [
+        "#65"
+      ],
+      "change_types": [
+        "CT-A10",
+        "CT-W3"
+      ]
+    },
+    {
+      "id": "INC-A07",
+      "group": "A",
+      "layer": "L0",
+      "title": "元数据门：NAME / DESC / PURP 改动不重算；unread_attribute 档",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:the_metadata_only_gate_is_on_by_default_and_can_be_shut",
+        "lib:metadata_only_changes_are_known_neutral",
+        "lib:the_impact_preview_skips_exactly_what_the_metadata_gate_admits",
+        "test:increment_edge_cases"
+      ],
+      "change_types": [
+        "CT-A1"
+      ],
+      "assets": [
+        "suite:A07-rename",
+        "suite:A07-desc"
+      ]
+    },
+    {
+      "id": "INC-A08",
+      "group": "A",
+      "layer": "L1'",
+      "title": "钉死真窗口分桶与 advance 数守恒（含 2026-10-25 跨库一存的 8000 712→713 / 7997 363→365）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:live_ams8000_pinned_windows_land_in_the_expected_buckets",
+        "script:scripts/increment_matrix/run_window.py",
+        "fixture:tests/fixtures/increment_matrix/windows.json"
+      ],
+      "change_types": [
+        "CT-S1",
+        "CT-A1",
+        "CT-A3",
+        "CT-W1",
+        "CT-W9"
+      ],
+      "assets": [
+        "suite:A01-compound-rename",
+        "suite:A01-two-roots"
+      ]
+    },
+    {
+      "id": "INC-A09",
+      "group": "A",
+      "layer": "L3",
+      "title": "同值写回再 SAVEWORK：空设备 POS、有几何的 BOX XLEN、非空 DESC、BEND 的 SPRE、以及 EQ-PA 的 ORI，都按原值再写一遍。预期 0 重建。lib 钉 identical→无 delta、unchanged manifest 只提交回执、no-op 组不计变更单元；2026-11-04 隔离副本实测 RVM 不变（sesno 1530、1536、1634、1640、2088），suite 五用例全过",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:identical_versions_have_no_delta",
+        "lib:an_unchanged_manifest_commits_only_the_receipt",
+        "lib:noop_only_groups_do_not_count_as_changed_units"
+      ],
+      "change_types": [
+        "CT-A11"
+      ],
+      "assets": [
+        "suite:A09-pos-same",
+        "suite:A09-xlen-same",
+        "suite:A09-desc-same",
+        "suite:A09-spre-same",
+        "suite:A09-ori-same"
+      ]
+    },
+    {
+      "id": "INC-B01",
+      "group": "B",
+      "layer": "L1",
+      "title": "跨会话父子删除（issue-019）：净窗口 = 终态",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "test:db8000_two_delete_fixture",
+        "test:increment_edge_cases",
+        "replay:db8000-two-delete"
+      ],
+      "issues": [
+        "#19"
+      ],
+      "change_types": [
+        "CT-S3",
+        "CT-W2"
+      ],
+      "assets": [
+        "suite:A01-child-parent"
+      ]
+    },
+    {
+      "id": "INC-B02",
+      "group": "B",
+      "layer": "L1",
+      "title": "历史可从终稿现切（SHA 相等）；会话对七类性质",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "test:db_session_fixture_selfcheck",
+        "test:db8000_session_pairs"
+      ]
+    },
+    {
+      "id": "INC-B03",
+      "group": "B",
+      "layer": "L1",
+      "title": "基线流无幽灵无遗漏、分块不吞不重、真会话号",
+      "oracle": [
+        "O1"
+      ],
+      "status": "has",
+      "tests": [
+        "test:baseline_stream_8000"
+      ]
+    },
+    {
+      "id": "INC-B04",
+      "group": "B",
+      "layer": "L1",
+      "title": "读透 / 写透行级同源（含 pe.sesno）",
+      "oracle": [
+        "O2"
+      ],
+      "status": "has",
+      "tests": [
+        "test:read_through_rows_parity"
+      ]
+    },
+    {
+      "id": "INC-B05",
+      "group": "B",
+      "layer": "L1'",
+      "title": "增量 = 两端全量（8 个钉死窗口：插入 / 修改 / 删除 / 级联 / 改挂 / 桥架 / 管路分支 / 删管路分支）",
+      "oracle": [
+        "O1"
+      ],
+      "status": "has",
+      "tests": [
+        "vendor:e3d-model/tests/increment_real.rs::an_increment_says_what_two_full_generations_say"
+      ],
+      "change_types": [
+        "CT-S1",
+        "CT-S3",
+        "CT-S5",
+        "CT-A4",
+        "CT-D1",
+        "CT-D9"
+      ]
+    },
+    {
+      "id": "INC-B06",
+      "group": "B",
+      "layer": "L0",
+      "title": "会话回退 → 判回退、reinitialize 整库重建入队、不推水位（L2 半边：回放 731 → 728 后整库清空重建，行与第一次到 728 时相等）",
+      "oracle": [
+        "O3",
+        "O2"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:only_a_rollback_requires_reinit",
+        "lib:file_rollback_is_rejected",
+        "lib:an_older_session_is_a_rollback",
+        "lib:reinitialize_dominates_model_only_and_resets_the_model_floor",
+        "replay:ams8000-equi-move-chain"
+      ],
+      "adrs": [
+        "ADR-021"
+      ],
+      "change_types": [
+        "CT-W5"
+      ]
+    },
+    {
+      "id": "INC-B07",
+      "group": "B",
+      "layer": "L2",
+      "title": "同路径换文件（dbnum / 会话号相同）必须被 identity_check 看见，不得静默复用旧计划。2026-10-27 撤回：库的身份是 dbnum + 约定文件名，同路径同名即同一个库；按 {长度}:{修改时刻} 判换文件会把 E3D 每次会话改写文件头误判成换文件并清库（与 ADR-089 D2 冲突），那一版产品侧与回放用例 ams8000-file-replaced 已撤。同 dbnum 换了文件名改由 name_changed 跳过（dbnum_state::check_file_against_state）。本条是改口还是删除待定 2026-11-16 关单：同路径换文件已并入 ADR-089 NameChanged 语义（name_changed 跳过），本案例以 wontfix 留存证据，不再排期。",
+      "oracle": [
+        "O3"
+      ],
+      "status": "wontfix",
+      "stage": "P2",
+      "tests": [],
+      "issues": [
+        "#61"
+      ],
+      "adrs": [
+        "ADR-089"
+      ],
+      "change_types": [
+        "CT-W5"
+      ]
+    },
+    {
+      "id": "INC-C01",
+      "group": "C",
+      "layer": "L0",
+      "title": "republish_gate：receipt == T 跳过、receipt <= S 放行、更新回退",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:the_republish_gate_proceeds_from_or_before_the_planned_baseline",
+        "test:increment_edge_cases"
+      ],
+      "adrs": [
+        "ADR-089"
+      ]
+    },
+    {
+      "id": "INC-C02",
+      "group": "C",
+      "layer": "L0",
+      "title": "model_target 核对不被 Windows 长路径前缀绊倒；回退理由逐格点名",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:the_windows_verbatim_prefix_is_not_a_target_difference",
+        "lib:plain_file_path_strips_only_the_verbatim_prefix"
+      ],
+      "issues": [
+        "#64"
+      ]
+    },
+    {
+      "id": "INC-C03",
+      "group": "C",
+      "layer": "L3",
+      "title": "regen → 整根位移 → kind=transform（根已在投影）；库上 trans / aabb 平移、记录数不变",
+      "oracle": [
+        "O3",
+        "O2"
+      ],
+      "status": "has",
+      "tests": [
+        "test:increment_edge_cases",
+        "l3:m2",
+        "replay:ams8000-equi-move-chain"
+      ],
+      "adrs": [
+        "ADR-066"
+      ],
+      "change_types": [
+        "CT-A3"
+      ],
+      "assets": [
+        "suite:C01-move"
+      ]
+    },
+    {
+      "id": "INC-C04",
+      "group": "C",
+      "layer": "L2",
+      "title": "regen → 登录一次 → 位移 → 仍 transform（D7：回执 < 基线）；位移后再隔两个 DBMDAT-only 会话再位移仍 transform",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "test:increment_edge_cases",
+        "replay:ams8000-equi-move-chain"
+      ],
+      "issues": [
+        "#65"
+      ],
+      "adrs": [
+        "ADR-089"
+      ],
+      "change_types": [
+        "CT-A3",
+        "CT-W3"
+      ]
+    },
+    {
+      "id": "INC-C05",
+      "group": "C",
+      "layer": "L3",
+      "title": "整条 PIPE 位移 → 刚体路按设计拒（HPOS / TPOS 变）→ regen，几何仍正确。lib 钉真 7997 上 BRAN HPOS 动→派生容器 regen、placement 派生锚永不入刚体、被消费锚回主根重算；2026-11-04 suite whole_move 对拍过",
+      "oracle": [
+        "O3",
+        "O1"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:live_ams7997_385_to_387_a_bran_hpos_only_change_plans_one_derived_container",
+        "lib:a_consumed_member_anchor_regenerates_its_owner_unit",
+        "lib:a_placement_derived_anchor_never_qualifies_for_rigid_motion",
+        "test:increment_edge_cases"
+      ],
+      "change_types": [
+        "CT-A3",
+        "CT-A5"
+      ],
+      "assets": [
+        "suite:C05-pipe-whole"
+      ]
+    },
+    {
+      "id": "INC-C06",
+      "group": "C",
+      "layer": "L3",
+      "title": "带 NOZZ 的 EQUI 位移走 transform；字典项（会话 0）按最新锚比。lib 钉刚体提示落任务表、transform⊆regen 携锚与基线 sesno、NOZZ 级联再生邻接分支；2026-11-04 suite noz_move/nozz_move 对拍过",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:collect_unit_tasks_carries_the_rigid_motion_hint",
+        "lib:transform_units_are_a_regen_subset_carrying_their_anchors",
+        "lib:reverse_cascade_nozzle_move_regenerates_connected_branch"
+      ],
+      "adrs": [
+        "ADR-089"
+      ],
+      "change_types": [
+        "CT-A3"
+      ],
+      "assets": [
+        "suite:C06-noz-move",
+        "suite:C06-nozz-move"
+      ]
+    },
+    {
+      "id": "INC-C07",
+      "group": "C",
+      "layer": "L4",
+      "title": "读目录 ∧ 刚体路的根：目录项摘要跨登录不漂",
+      "oracle": [
+        "O3"
+      ],
+      "status": "corpus",
+      "stage": "P5",
+      "tests": [],
+      "adrs": [
+        "ADR-089"
+      ],
+      "change_types": [
+        "CT-A3"
+      ]
+    },
+    {
+      "id": "INC-C08",
+      "group": "C",
+      "layer": "L2",
+      "title": "整根只动方位（EQUI 绕自身原点转 90°、POS 不变）→ kind=transform；转后与同数据整库重建逐条相等（/model/records，四元数不分符号）、房间边逐边相等。夹具 2026-10-27 录好；2026-11-16 影子根回放全绿（断言与整库重建对拍全过）",
+      "oracle": [
+        "O3",
+        "O2"
+      ],
+      "status": "has",
+      "stage": "P2",
+      "tests": [
+        "replay:ams8000-equi-rotate-chain"
+      ],
+      "adrs": [
+        "ADR-066"
+      ],
+      "change_types": [
+        "CT-A3",
+        "CT-W1"
+      ],
+      "assets": [
+        "suite:C01-rot-u",
+        "suite:C01-rot-e",
+        "suite:C01-rot-n",
+        "suite:C01-compound"
+      ]
+    },
+    {
+      "id": "INC-D01",
+      "group": "D",
+      "layer": "L2",
+      "title": "只登录不改 → 未触根 /model/generate 仍 AlreadyAvailable（回放预算 250 ms，debug 实测 50–80 ms），整链无 [模型目标核对]",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "replay:ams8000-equi-move-chain",
+        "replay:ams8000-equi-rotate-chain"
+      ],
+      "issues": [
+        "#65"
+      ],
+      "adrs": [
+        "ADR-089"
+      ],
+      "change_types": [
+        "CT-W3"
+      ]
+    },
+    {
+      "id": "INC-D02",
+      "group": "D",
+      "layer": "L0",
+      "title": "文件身份锚：追加 + mtime 改写身份不变；原子替换身份变；超过最新会话报错（真文件，ignored）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:model_file_identity_survives_header_rewrites_and_appends_but_not_replacement"
+      ],
+      "adrs": [
+        "ADR-089"
+      ],
+      "change_types": [
+        "CT-W5"
+      ]
+    },
+    {
+      "id": "INC-D03",
+      "group": "D",
+      "layer": "L0",
+      "title": "回执落后于文件但库级承诺在 → 不过期；承诺不在 → 退回等值；字典项只比身份；身份不含 mtime",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:a_receipt_behind_the_file_is_stale_only_without_a_library_promise",
+        "lib:dictionary_targets_are_judged_by_identity_alone",
+        "lib:library_file_identity_is_the_frozen_anchor_not_mtime"
+      ],
+      "adrs": [
+        "ADR-089"
+      ]
+    },
+    {
+      "id": "INC-D04",
+      "group": "D",
+      "layer": "L2",
+      "title": "编辑窗口里未触根跨多窗保持 AlreadyAvailable（回执不动；BRAN 24384/23257 跨 6 窗）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "replay:ams8000-equi-move-chain"
+      ],
+      "adrs": [
+        "ADR-079",
+        "ADR-089"
+      ]
+    },
+    {
+      "id": "INC-D05",
+      "group": "D",
+      "layer": "L0",
+      "title": "房间点查对回滚会话判过期、对前移不判；任一房间输入变了即拒",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:changes_to_any_room_input_reject_the_result",
+        "lib:a_receipt_behind_the_file_is_stale_only_without_a_library_promise"
+      ],
+      "adrs": [
+        "ADR-073",
+        "ADR-089"
+      ],
+      "change_types": [
+        "CT-D8",
+        "CT-W5"
+      ]
+    },
+    {
+      "id": "INC-D06",
+      "group": "D",
+      "layer": "L3",
+      "title": "移动或旋转 run-owned ZONE（下挂两台 EQUI）：预期整棵子树重建。lib 钉 xgeometry 门爬整链、派生锚拒走 regen、子件变化保守重算、跨 ZONE rollup 双侧报；2026-11-04 隔离副本实测平移时两件 BOX 世界坐标各 +500 E（sesno 1515）、旋转成 Y is W 后两件 BOX 的世界包围盒落到实测值（sesno 1647），suite zone_move/zone_ori 对拍过",
+      "oracle": [
+        "O3",
+        "O2"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:the_xgeometry_gate_climbs_the_whole_owner_chain",
+        "lib:a_placement_derived_anchor_never_qualifies_for_rigid_motion",
+        "lib:children_and_uda_changes_conservatively_regenerate",
+        "lib:zone_rollup_reports_both_sides_of_a_cross_zone_move"
+      ],
+      "change_types": [
+        "CT-D10",
+        "CT-A3"
+      ],
+      "assets": [
+        "suite:D06-zone-move",
+        "suite:D06-zone-ori"
+      ]
+    },
+    {
+      "id": "INC-E01",
+      "group": "E",
+      "layer": "L0",
+      "title": "目录落款按 watch_dbnums 分域；域外只点名；排工第 3 步不静默；周期拍安静",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:catalogue_stamps_split_by_watch_scope_and_only_behind_outsiders_are_named",
+        "lib:the_catalogue_reconcile_scopes_stamps_before_grouping_and_never_skips_silently",
+        "lib:the_runtime_catalogue_reconcile_speaks_only_when_it_has_something_to_say"
+      ],
+      "issues": [
+        "#67"
+      ],
+      "change_types": [
+        "CT-C1"
+      ]
+    },
+    {
+      "id": "INC-E02",
+      "group": "E",
+      "layer": "L2",
+      "title": "三条入口（启动 / 周期 / update/execute）对落款落后且无引用者的库排 stamp_only 空任务并盖落款，下一拍安静。L2 已绿 2026-10-27（`ams8000-catalogue-stamp-only`，131 s）：把 8000 的库级落款用 `seed` 钉到 7000:273（文件最新 274），下一拍对账 stale=[7000]、窗口 273→274 只 1 件 DBMDAT、反查 design_referrers=0 → `catalogue_cascade.stamp_only=[8000]`，空任务跑完把落款盖到 274，再下一拍 stale 与 stamp_only 都空。端到端只走了周期入口；启动 / `update/execute` 两条与周期共用 `reconcile_catalogue_versions` 那条串行闸，由 E01 的 lib 用例钉着；前置状态只能靠 `seed` 造——库级落款是真跑过整库生成才有的东西",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "stage": "P2",
+      "tests": [
+        "replay:ams8000-catalogue-stamp-only"
+      ],
+      "issues": [
+        "#61",
+        "#67"
+      ],
+      "adrs": [
+        "ADR-079"
+      ],
+      "change_types": [
+        "CT-C1",
+        "CT-W3"
+      ]
+    },
+    {
+      "id": "INC-E03",
+      "group": "E",
+      "layer": "L2",
+      "title": "域外落后库：周期拍不出声，/health.catalogue_reconcile.behind_out_of_scope_libraries 点名。L2 已绿 2026-10-27（`ams8000-catalogue-out-of-scope`，139 s）：把 7998（不在本进程 watch_dbnums=[8000] 里）的落款钉到 7000:273，周期拍 `behind_out_of_scope_libraries=[7998]`，同时 stale_catalogue_dbnums 空、catalogue_cascade 没排任何根、日志里没有那句「但在监听限定（…）域外」——域外只点名、不收窗、不反查、不排工。那条横幅的文案与「只在非周期或本就有 stale 时附一句」由 E01 的 lib 用例钉着",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "stage": "P2",
+      "tests": [
+        "replay:ams8000-catalogue-out-of-scope"
+      ],
+      "issues": [
+        "#67"
+      ],
+      "change_types": [
+        "CT-C1"
+      ]
+    },
+    {
+      "id": "INC-E04",
+      "group": "E",
+      "layer": "L4",
+      "title": "目录件真改（Paragon）→ 反查命中设计引用者 → 只排引用根 → 重算后几何变",
+      "oracle": [
+        "O1",
+        "O3"
+      ],
+      "status": "corpus",
+      "stage": "P5",
+      "tests": [
+        "lib:live_ams7000_catalogue_window_regenerates_referrers_and_fails_stale_stamps"
+      ],
+      "adrs": [
+        "ADR-058"
+      ],
+      "change_types": [
+        "CT-C1"
+      ]
+    },
+    {
+      "id": "INC-E05",
+      "group": "E",
+      "layer": "L0",
+      "title": "目录文件按设计库真读的那份分组（ACP 读 acp7000、AMS 读 ams7355）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:libraries_group_by_the_catalogue_files_their_generation_reads"
+      ],
+      "issues": [
+        "#47"
+      ],
+      "change_types": [
+        "CT-C1"
+      ]
+    },
+    {
+      "id": "INC-F01",
+      "group": "F",
+      "layer": "L0",
+      "title": "整片删把同根老生成链行一并换掉；没有几何指针的属性面行不碰",
+      "oracle": [
+        "O2"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:slice_delete_removes_every_representation_of_the_slice_and_nothing_else",
+        "lib:slice_sources_include_legacy_geometry_rows_under_the_root",
+        "test:increment_c3_and_room_e2e"
+      ],
+      "adrs": [
+        "ADR-088"
+      ]
+    },
+    {
+      "id": "INC-F02",
+      "group": "F",
+      "layer": "L2",
+      "title": "冷重启后 /model/records == 重启前投影（同一根、同一窗口之后；水位不动、库上行逐字段相等、补常驻重算后仍在 0.5 mm 内）",
+      "oracle": [
+        "O2"
+      ],
+      "status": "has",
+      "tests": [
+        "replay:ams8000-equi-move-chain"
+      ],
+      "adrs": [
+        "ADR-088",
+        "ADR-082"
+      ]
+    },
+    {
+      "id": "INC-F03",
+      "group": "F",
+      "layer": "L2",
+      "title": "/tasks 历史跨重启、?before= 翻页、/tasks/{id}/changes 每条有 op/refno 且折进位移根（L2 回放 2026-10-26/27 + 2026-11-16 三次跑绿；宏逐元素对拍已由 scripts/check_task_changes_parity.py 补位：2026-11-16 run dir 上 8 任务行/5 窗口模型项集合与 fixtures/task_changes_expectations 全等）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "stage": "P2",
+      "tests": [
+        "lib:finished_tasks_survive_a_reopen_newest_first",
+        "lib:list_before_pages_by_created_at_exclusive",
+        "lib:a_recorded_change_list_is_found_again_by_task_and_day",
+        "lib:a_window_ledger_folds_into_one_change_per_element_with_its_root",
+        "replay:ams8000-equi-move-chain",
+        "script:scripts/check_task_changes_parity.py"
+      ]
+    },
+    {
+      "id": "INC-F04",
+      "group": "F",
+      "layer": "L2",
+      "title": "单元回执 rooms_before/after、geometry_before/after/diff 与真实位移一致（moved=1，并集包围盒正好 ±500 mm，行数不变）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "replay:ams8000-equi-move-chain"
+      ],
+      "change_types": [
+        "CT-A3",
+        "CT-D8"
+      ]
+    },
+    {
+      "id": "INC-F05",
+      "group": "F",
+      "layer": "L0",
+      "title": "水位尾事务：生成失败不推 model_sesno（L2：727 注入必败 → 任务 partial、model_sesno 仍 726、728 清钩子后补上，2026-10-26 回放全绿）。数据硬失败不推 applied 归 INC-H02",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:a_failed_model_leaves_the_model_watermark_alone_but_still_records_the_roots",
+        "lib:the_tail_is_one_transaction_and_stamps_the_model_watermark_under_the_data_gate",
+        "lib:an_abandoned_root_leaves_the_task_partial_the_watermark_unstamped_and_the_marker_finished",
+        "replay:ams8000-equi-fail-inject"
+      ],
+      "adrs": [
+        "ADR-001",
+        "ADR-056"
+      ],
+      "change_types": [
+        "CT-W10"
+      ]
+    },
+    {
+      "id": "INC-G01",
+      "group": "G",
+      "layer": "L3",
+      "title": "增量边集合 == 同数据全量重建边集合（RI-12）。L2 已绿 2026-10-27：room-cross 链尾 POST /dbnums/8000/model/rebuild（953 根整库重排）落 succeeded 后逐边相等（根 24384/24776 两侧各 1 条），整档 320 s；L3 半边仍只看 Run-LiveBatch",
+      "oracle": [
+        "O2"
+      ],
+      "status": "has",
+      "stage": "P2",
+      "tests": [
+        "script:scripts/Run-LiveBatch.ps1",
+        "replay:ams8000-equi-room-cross",
+        "replay:ams8000-equi-rotate-chain",
+        "test:increment_c3_and_room_e2e"
+      ],
+      "adrs": [
+        "ADR-010"
+      ],
+      "change_types": [
+        "CT-D8"
+      ],
+      "assets": [
+        "suite:G05-sibling-sube-delete",
+        "suite:G06-sibling-frmw-delete"
+      ]
+    },
+    {
+      "id": "INC-G02",
+      "group": "G",
+      "layer": "L2",
+      "title": "房内小位移 rooms 不变（已有）；跨房位移：732 回执房间号 R224 → R124/R144/R413、库上边读 {R124,R144,R413}（R224 已消失），734 两半都换回 R224（2026-10-27 回放全绿）。库上的边在根的子树构件上（根自己无 room_relate 边），harness 逐层下探后按边目标读",
+      "oracle": [
+        "O3",
+        "O2"
+      ],
+      "status": "has",
+      "stage": "P2",
+      "tests": [
+        "replay:ams8000-equi-move-chain",
+        "replay:ams8000-equi-room-cross",
+        "test:increment_c3_and_room_e2e"
+      ],
+      "issues": [
+        "#71"
+      ],
+      "change_types": [
+        "CT-A3",
+        "CT-D8"
+      ],
+      "assets": [
+        "suite:G01-room-member"
+      ]
+    },
+    {
+      "id": "INC-G03",
+      "group": "G",
+      "layer": "L2",
+      "title": "房定义元素变 → 房表与全量相等。L2 已绿 2026-11-17（ams8000-room-structure-chain，650s，源 2026-11-04 隔离副本 suite 会话链）：1925 PANE R201-P1 BY D 200 → 两单元（103786 transform/103787 regen，AABB -200 U）；1933 PAVE V2/V3 局部 W 各外扩 200 → 两单元 regen；1941 FRMW 改名 /AIOS-SUITE-NOT-A-ROOM → metadata_only=1、零模型单元，房表经房间管线收敛 R201 消失（锚/面板 234→232、room_relate 4567→4566）。三步 apply 的 room_panel_anchor/room_panel_relate/room_relate 三张表均与另起空库全新初始化逐行相等（ADR-073 D1：边随生成根在批次内算完写完，无独立 room_rebuild 行；库上整库重建那一种任务见 W6 / G01）",
+      "oracle": [
+        "O2",
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:room_renames_and_panel_moves_trigger_panel_recalc",
+        "replay:ams8000-room-structure-chain",
+        "test:increment_c3_and_room_e2e"
+      ],
+      "adrs": [
+        "ADR-073"
+      ],
+      "change_types": [
+        "CT-A1",
+        "CT-A3",
+        "CT-D4",
+        "CT-D8"
+      ],
+      "assets": [
+        "suite:G02-pane-move",
+        "suite:G03-pave-move",
+        "suite:G04-frmw-rename"
+      ]
+    },
+    {
+      "id": "INC-G04",
+      "group": "G",
+      "layer": "L0",
+      "title": "快照 / 点查走边目标不扫表（EXPLAIN 无 Iterate Table）；边不依赖 pe 行",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:a_root_snapshot_counts_members_per_room_and_panel",
+        "lib:room_membership_edges_are_readable_without_pe_attribute_rows",
+        "test:increment_c3_and_room_e2e"
+      ],
+      "issues": [
+        "#66"
+      ]
+    },
+    {
+      "id": "INC-G05",
+      "group": "G",
+      "layer": "L0",
+      "title": "回退 / 清库按构件那一侧删房间边：边行没有 dbnum 列，按 `in.dbnum`（面板端）删既漏掉「本库构件、别库面板」的跨库成员边（清完留下指向已删 pe 行的悬空边，#361 第六节），又误删「别库构件、本库面板」的归属（别的库不会替它重算）。按构件端 Ref0 区间删 `room_relate`，别库构件算在本库面板名下的边一条不动；核对与删用同一把尺子",
+      "oracle": [
+        "O2",
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:the_model_face_wipe_keeps_other_libraries_members_under_this_librarys_panels",
+        "lib:the_entry_clear_keeps_other_libraries_members_under_this_librarys_panels",
+        "lib:the_verify_step_counts_room_edges_by_their_member_end",
+        "lib:the_rollback_covers_every_face_and_ends_at_the_marker",
+        "lib:a_model_only_or_room_only_rollback_leaves_the_data_face_alone",
+        "lib:the_wipe_deletes_room_panel_relate_alongside_room_relate"
+      ],
+      "issues": [
+        "#361"
+      ],
+      "change_types": [
+        "CT-D8"
+      ]
+    },
+    {
+      "id": "INC-H01",
+      "group": "H",
+      "layer": "L2",
+      "title": "保存中途被看见：第一窗 failed（anchor 已改变、水位不动）→ 后继 supersedes 它并成功（回放：字节忠实的 727 → 测试钩拉开冻结与复核 → 728 先页后头）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:a_follow_up_window_links_the_refused_batch_it_covers",
+        "lib:applied_or_uncovered_batches_are_not_superseded",
+        "replay:ams8000-equi-move-chain"
+      ],
+      "change_types": [
+        "CT-W4"
+      ]
+    },
+    {
+      "id": "INC-H02",
+      "group": "H",
+      "layer": "L2",
+      "title": "数据批次失败一次即记失败日志并停止自动重跑；新会话清零（L2：8000:726 注入数据失败 → parked、重扫跳过、applied 不推 → 727 清账并追平，2026-10-26 回放全绿）。人工执行清零由账本单测覆盖",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:the_batch_failure_ledger_parks_at_the_cap_and_revives_on_new_sessions",
+        "replay:ams8000-equi-data-fail-park"
+      ],
+      "change_types": [
+        "CT-W10"
+      ]
+    },
+    {
+      "id": "INC-H03",
+      "group": "H",
+      "layer": "L2",
+      "title": "一个 dbnum 失败不阻断另一个（IU-INV-04）。2026-11-17 用例 ams8000-two-db-park-isolation 两跑全绿：主库 8000 注 AIOS_TEST_FAIL_DATA_ENDS=8000:726 park 在 726（streak=1、applied 停 725、重扫「本轮不自动重跑」），伙伴库 7997（ams7997-plan-chain 夹具）443→444 三水位 8-10s 追平而主库账不动、streak 不涨——失败不连坐、前进不清账；727 清账 succeeded。链尾 probe_execute：watch_dbnums=[8000,7997]，execute 勾 [8000] 时 unselected=[7997]（两库夹具落地后 expect_unselected_non_empty 首次打开）。harness 侧 companions/companion_to/expect_in_sync/hold_primary 机制为既有实现，本用例是首条实跑。",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "stage": "P2",
+      "tests": [
+        "replay:ams8000-two-db-park-isolation"
+      ],
+      "adrs": [
+        "ADR-011"
+      ],
+      "change_types": [
+        "CT-A3",
+        "CT-W9",
+        "CT-W10"
+      ],
+      "assets": [
+        "suite:H03-companion-move"
+      ]
+    },
+    {
+      "id": "INC-H04",
+      "group": "H",
+      "layer": "L2",
+      "title": "回退 → reinitialize 整库重建（intent=reinitialize / reinit_trigger=rollback，三水位回到回退点），重建后的窗口在新世代上继续（729–731 再走一遍，730 仍 transform）",
+      "oracle": [
+        "O3",
+        "O2"
+      ],
+      "status": "has",
+      "tests": [
+        "replay:ams8000-equi-move-chain"
+      ],
+      "adrs": [
+        "ADR-021"
+      ],
+      "change_types": [
+        "CT-W5"
+      ]
+    },
+    {
+      "id": "INC-H05",
+      "group": "H",
+      "layer": "L2",
+      "title": "生成失败保留待重试、水位不动；库健康后下一任务再试（L2：727 注入必败 → 任务 partial、模型水位不推 → 728 清钩子后模型侧重跑补上，2026-10-26 回放全绿）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:an_abandoned_root_leaves_the_task_partial_the_watermark_unstamped_and_the_marker_finished",
+        "replay:ams8000-equi-fail-inject"
+      ],
+      "change_types": [
+        "CT-W10"
+      ]
+    },
+    {
+      "id": "INC-I01",
+      "group": "I",
+      "layer": "L2",
+      "title": "开工前 / 收尾后房间快照 ≤ 200 ms / 根（回放基线 30 ms / 根，最大 38；预算门 room_snapshot_ms_per_root）。回放门挂在 move-chain / room-cross / two-delete；2026-11-16 重跑：三链样本全出，room_snapshot 中位 29 ms、最大 33 ms，门 0 fail",
+      "oracle": [
+        "O5"
+      ],
+      "status": "has",
+      "stage": "P3",
+      "tests": [
+        "script:scripts/increment_budget.py",
+        "fixture:tests/fixtures/increment_budget_baseline.json",
+        "replay:ams8000-equi-move-chain",
+        "replay:ams8000-equi-room-cross",
+        "replay:db8000-two-delete"
+      ],
+      "issues": [
+        "#66"
+      ]
+    },
+    {
+      "id": "INC-I02",
+      "group": "I",
+      "layer": "L2",
+      "title": "规划器 plan：1 元素窗 ≤ 1 s（回放基线 8000 760 ms，最大 917；预算门 plan_ms）。8000 侧门已挂 move-chain / room-cross / two-delete 全绿；7997 链 2026-11-17 已录并收绿（ams7997-plan-chain，443→447 四窗全过，**预算门全绿、known_red 已摘**：plan_ms 中位 1107/max 1121 ≤1500；window_batch_ms 中位 2928/max 3085 ≤5000）。产品侧修复九连并复测：schema 单例 + 房间收组并行化 + plan 四刀（双扫 join、nested par_iter、根枚举并行、init 暖缓存+键 canonicalize）+ 面板工件内容签名 panelsig-v1（preload 2.5s→~0）+ 换代装配三连（capture_cached、工件查找/自愈写 par_iter、签名 children HashMap 化）+ **有界收组**（noun_hash 挑候选+owner 链可达+成员图 ≤panel_depth BFS 并行读行，读集 17 万→候选锥，topology 3107→437ms，AIOS_ROOM_COLLECT_PARITY 对拍兜底）+ **scan_index_cached**（文件戳+sesno 进程内复用，同窗三处扫描付一次）。room_snapshot 经 case_overrides 声明不适用。live ~13.8s 是全枚举时代旧数）",
+      "oracle": [
+        "O5"
+      ],
+      "status": "has",
+      "stage": "P3",
+      "tests": [
+        "script:scripts/increment_budget.py",
+        "fixture:tests/fixtures/increment_budget_baseline.json",
+        "replay:ams8000-equi-move-chain",
+        "replay:ams8000-equi-room-cross",
+        "replay:db8000-two-delete",
+        "replay:ams7997-plan-chain"
+      ],
+      "issues": [
+        "#68"
+      ]
+    },
+    {
+      "id": "INC-I03",
+      "group": "I",
+      "layer": "L2",
+      "title": "SYS 批次（只多一个 DBMDAT 会话）≤ 2 s（预算门 sys_batch_ms）。amssys-sys-batch 2026-11-17 实测 620ms ≤2000：真 SYST 库 amssys（live 文件）1455→1456 一窗一改，分解 stage_apply=259 / collect_window=165 / mdb_reload=82 / room_*=0。旧 ~11s 记录是 #69 修复前值——room_half_applies 已让 meta 批次跳过常驻房间重建（~10.4s 大头）。顺带修两个真缺陷：watch 收窄到 meta 库时模型覆盖门每轮报『没有 dbnum N 的库文件』永不就绪（model_coverage_current 对 DataPhase::Meta 早退）+ harness wait_in_sync 对 /dbnums 缺席的 meta 库直查水位表兜底。",
+      "oracle": [
+        "O5"
+      ],
+      "status": "has",
+      "stage": "P3",
+      "tests": [
+        "script:scripts/increment_budget.py",
+        "fixture:tests/fixtures/increment_budget_baseline.json",
+        "replay:amssys-sys-batch"
+      ],
+      "issues": [
+        "#69"
+      ]
+    },
+    {
+      "id": "INC-I04",
+      "group": "I",
+      "layer": "L2",
+      "title": "SAVEWORK → 单库 in_sync ≤ 5 s（不含排队）。段分解 2026-11-17 全量测通：排队段 ~0ms（创建即执行）、批次段 ≤3.4s 已挂门（window_batch_ms）、落盘→检测段 listener_ms 由 steps.jsonl（harness 步时刻）+ task.created_at 补齐——db8000-two-delete 实测 6.6/26.5s：任务 created_at 落 30s 轮询边界（同毫秒尾），即 increment_manager.rs `DEFAULT_WATCH_POLL_SECS=30`（真实周期=rescan耗时+间隔，AIOS_WATCH_POLL_SECS 可调但注释明列代价）。≤5s 目标被轮询周期支配，listener_ms gate=false 只记不判攒样本；要达标须动监听器策略，属产品决定。",
+      "oracle": [
+        "O5"
+      ],
+      "status": "has",
+      "tests": [
+        "script:scripts/increment_budget.py",
+        "fixture:tests/fixtures/increment_budget_baseline.json",
+        "replay:ams8000-equi-move-chain",
+        "replay:ams8000-equi-room-cross",
+        "replay:db8000-two-delete"
+      ]
+    },
+    {
+      "id": "INC-I05",
+      "group": "I",
+      "layer": "L2",
+      "title": "/model/generate 未触根 ≤ 100 ms（回放 debug 基线 50 ms，最大 97；预算门 generate_cached_ms，debug 上限 250）。回放门挂在 move-chain / room-cross / two-delete；2026-11-16 重跑：generate_cached 中位 21 ms（n=28）、最大 45 ms，门 0 fail（two-delete 无样本，required=false 不挡；WARN 为低于基线一半的提示非失败）",
+      "oracle": [
+        "O5"
+      ],
+      "status": "has",
+      "stage": "P3",
+      "tests": [
+        "script:scripts/increment_budget.py",
+        "fixture:tests/fixtures/increment_budget_baseline.json",
+        "replay:ams8000-equi-move-chain",
+        "replay:ams8000-equi-room-cross",
+        "replay:db8000-two-delete"
+      ],
+      "issues": [
+        "#65"
+      ]
+    },
+    {
+      "id": "INC-I06",
+      "group": "I",
+      "layer": "L2",
+      "title": "e3d.room.lookup 点查 ≤ 100 ms（现值 16–48 ms）。边目标读法已源码钉（FROM $pe<-room_relate、禁 out= 全表扫）；可复跑的计时承载仍欠 2026-11-17 实测钉住：populated 回放 store（ams8000-room-structure-chain 尾部，4567 条 room_relate 边）上对生产同句 `pe:xxx<-room_relate` 边目标查询 60 次采样 min 15.4 / p50 29.1 / p95 41.3 / max 53.6 ms（surreal /sql HTTP 往返含开销，进程内更便宜）——≤100ms 达标；lib 测试钉住边目标索引写法",
+      "oracle": [
+        "O5"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:room_lookup_marks_membership_disabled_instead_of_reusing_the_model_watermark"
+      ],
+      "issues": [
+        "#66"
+      ]
+    },
+    {
+      "id": "INC-J01",
+      "group": "J",
+      "layer": "L2",
+      "title": "/update/execute 202 回执形状、unselected、warnings 含目录核对句。L2 已绿 2026-10-27：db8000-two-delete 链尾只勾选 8000，warnings 含目录核对句与监听限定，unselected 不含 8000（本工程只有 8000 一个 DESI，非 DESI 不受勾选约束，unselected 合法为空；`expect_unselected_non_empty` 留到 INC-H03 两库夹具）。不在失败 park 的链上打，人工执行会清账",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "stage": "P2",
+      "tests": [
+        "lib:explicit_execute_reconciles_catalogue_versions_and_health_exposes_it",
+        "lib:explicit_execute_arms_backlog_even_when_scan_is_up_to_date",
+        "replay:db8000-two-delete"
+      ]
+    },
+    {
+      "id": "INC-J02",
+      "group": "J",
+      "layer": "L2",
+      "title": "/health 新格：catalogue_reconcile.behind_out_of_scope_libraries、startup.reconcile.catalogue_behind_out_of_scope、watch_dbnums(_origin)。L2 已绿 2026-10-27：watch_dbnums=[8000]、origin=DbOption.toml 的 watch_dbnums、启动复核的域外落后目录是数组、catalogue_reconcile 这一格在（值 null，不等异步核对落定）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "stage": "P2",
+      "tests": [
+        "lib:the_runtime_catalogue_reconcile_speaks_only_when_it_has_something_to_say",
+        "lib:health_exposes_all_increment_stage_controls",
+        "replay:db8000-two-delete"
+      ],
+      "issues": [
+        "#67"
+      ]
+    },
+    {
+      "id": "INC-J03",
+      "group": "J",
+      "layer": "L1",
+      "title": "/dbnums 三水位相等即 in_sync；/tasks 字段集不缩（响应契约）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "test:refno_native_api_contract"
+      ]
+    },
+    {
+      "id": "INC-U01",
+      "group": "U",
+      "layer": "L3",
+      "title": "P79：created 祖先去重（同窗新建祖先与其子件，子件被祖先抢占）。lib 钉 overlay 解析新建件属主 + 祖先吸纳收敛单根；2026-10-29 实跑 passed，净窗/对拍回执 output/dc-events/P79-netwindow-740-743.json、P79-parity-740-743.json",
+      "oracle": [
+        "O1"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:ancestor_regen_absorbs_descendant_work_items",
+        "lib:added_element_resolves_through_the_overlay"
+      ],
+      "change_types": [
+        "CT-S1",
+        "CT-W1"
+      ],
+      "assets": [
+        "inplace:P79-created-ancestor-dedupe"
+      ]
+    },
+    {
+      "id": "INC-U02",
+      "group": "U",
+      "layer": "L3",
+      "title": "P80：created 祖先下删除（同窗建了又删的子件不出现，只剩祖先新建）。lib 钉 (Add,Delete)→Cancelled、删除下传子件、Cancelled 不进 rollup；2026-10-29 实跑 passed，回执 output/dc-events/P80-netwindow-751-754.json",
+      "oracle": [
+        "O1"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:add_then_delete_cancels_out",
+        "lib:add_modify_delete_cancels_out",
+        "lib:a_child_added_inside_the_window_is_cancelled_with_its_owner",
+        "lib:cancelled_changes_never_reach_the_rollup",
+        "test:increment_edge_cases"
+      ],
+      "change_types": [
+        "CT-S1",
+        "CT-S3",
+        "CT-W1"
+      ],
+      "assets": [
+        "inplace:P80-created-ancestor-delete"
+      ]
+    },
+    {
+      "id": "INC-U03",
+      "group": "U",
+      "layer": "L3",
+      "title": "P81：created 祖先下改属性（净窗口里仍只是一组新建）。lib 钉 add→modify 仍是单 Add、created 元素记 owner 成员变化；2026-10-29 实跑 passed，回执 output/dc-events/P81-netwindow-767-770.json",
+      "oracle": [
+        "O1"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:add_then_modify_is_a_single_add",
+        "lib:b_evt_02_created_element_records_owner_membership"
+      ],
+      "change_types": [
+        "CT-S1",
+        "CT-A1",
+        "CT-W1"
+      ],
+      "assets": [
+        "inplace:P81-created-ancestor-attribute"
+      ]
+    },
+    {
+      "id": "INC-U04",
+      "group": "U",
+      "layer": "L3",
+      "title": "P82：主列表加一个成员（属主成员变化，不升级为重排）。lib 钉成员集差分=MemberChanged 非 Reordered、成员差分只在 primaryList 类型上跑、Reordered 桶无生产方；2026-10-29 实跑 passed，回执 output/dc-events/P82-netwindow-812-815.json",
+      "oracle": [
+        "O1"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:child_list_change_distinguishes_reorder_from_membership",
+        "lib:b_evt_03_member_diff_only_runs_for_primary_list_types",
+        "lib:the_reordered_bucket_has_no_producer_and_no_consumer",
+        "test:increment_edge_cases"
+      ],
+      "change_types": [
+        "CT-S1",
+        "CT-S6"
+      ],
+      "assets": [
+        "inplace:P82-primary-list-add-member"
+      ]
+    },
+    {
+      "id": "INC-U05",
+      "group": "U",
+      "layer": "L3",
+      "title": "P83：主列表删一个成员（属主成员变化，不升级为重排）。lib 钉同上；2026-10-29 实跑 passed，回执 output/dc-events/P83-netwindow-823-826.json",
+      "oracle": [
+        "O1"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:child_list_change_distinguishes_reorder_from_membership",
+        "lib:b_evt_03_member_diff_only_runs_for_primary_list_types",
+        "lib:the_reordered_bucket_has_no_producer_and_no_consumer",
+        "test:increment_edge_cases"
+      ],
+      "change_types": [
+        "CT-S3",
+        "CT-S6"
+      ],
+      "assets": [
+        "inplace:P83-primary-list-remove-member"
+      ]
+    },
+    {
+      "id": "INC-U06",
+      "group": "U",
+      "layer": "L3",
+      "title": "P84：限定词清空。lib 钉数组属性保留变化限定词（1 基编号）；2026-10-29 实跑 passed，回执 output/dc-events/P84-netwindow-834-837.json",
+      "oracle": [
+        "O1"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:array_attribute_effect_retains_changed_qualifier",
+        "lib:array_changes_retain_one_based_qualifiers"
+      ],
+      "change_types": [
+        "CT-A6",
+        "CT-A8",
+        "CT-W1"
+      ],
+      "assets": [
+        "inplace:P84-qualifier-cleared"
+      ]
+    },
+    {
+      "id": "INC-U07",
+      "group": "U",
+      "layer": "L3",
+      "title": "P85：同窗两次写同一限定词（合并后只剩净值）。lib 钉限定词保留 + 多次写合并成单 Modify；2026-10-29 实跑 passed，回执 output/dc-events/P85-netwindow-845-848.json",
+      "oracle": [
+        "O1"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:array_attribute_effect_retains_changed_qualifier",
+        "lib:multiple_modify_is_a_single_modify"
+      ],
+      "change_types": [
+        "CT-A6",
+        "CT-A8",
+        "CT-W1"
+      ],
+      "assets": [
+        "inplace:P85-combine-qualifier-merge"
+      ]
+    },
+    {
+      "id": "INC-M01",
+      "group": "M",
+      "layer": "L0",
+      "title": "core3d C0-1：粒度快照完整自洽（R0-1）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "matrix:core_noun_granularity_snapshot_is_complete_and_self_consistent"
+      ]
+    },
+    {
+      "id": "INC-M02",
+      "group": "M",
+      "layer": "L0",
+      "title": "core3d C0-2：core 位可查、未知 noun 保守（R0-1）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "matrix:core_bits_are_queryable_and_unknown_nouns_stay_conservative"
+      ]
+    },
+    {
+      "id": "INC-M03",
+      "group": "M",
+      "layer": "L0",
+      "title": "core3d C0-3：primitive 两位不合成（R0-2）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "matrix:core_noun_granularity_snapshot_is_complete_and_self_consistent",
+        "matrix:is_primitive_ors_both_bits_and_keeps_them_separate"
+      ]
+    },
+    {
+      "id": "INC-M04",
+      "group": "M",
+      "layer": "L0",
+      "title": "core3d C1-1：significant 位解到自身/最近显著祖先、含自身无深度限（R9/R12/R14）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "matrix:significant_bit_resolves_to_itself_and_to_nearest_significant_owner"
+      ]
+    },
+    {
+      "id": "INC-M05",
+      "group": "M",
+      "layer": "L0",
+      "title": "core3d C1-2：交付单元压过 significant 位（R9）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "matrix:delivery_unit_outranks_the_significant_bit"
+      ]
+    },
+    {
+      "id": "INC-M06",
+      "group": "M",
+      "layer": "L0",
+      "title": "core3d C1-3：未知 noun 回退手写名单（R9）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "matrix:unknown_noun_falls_back_to_the_hand_written_list"
+      ]
+    },
+    {
+      "id": "INC-M07",
+      "group": "M",
+      "layer": "L0",
+      "title": "core3d C1-3b：significant-over-point 开关只动 AIDTEX、非显著点容器不当根（R9）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "matrix:the_significant_over_point_override_only_moves_aidtex",
+        "matrix:every_non_significant_point_container_is_skipped_as_a_generation_root",
+        "matrix:direct_enumeration_already_lists_aidtex_under_zone_as_exactly_one_root"
+      ]
+    },
+    {
+      "id": "INC-M08",
+      "group": "M",
+      "layer": "L0",
+      "title": "core3d C1-4：significant 成员遍历在非显著节点停（R11）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "matrix:c1_4_significant_member_walk_stops_at_non_significant_nodes"
+      ]
+    },
+    {
+      "id": "INC-M09",
+      "group": "M",
+      "layer": "L0",
+      "title": "core3d C1-5：primitive 成员遍历覆盖整棵子树（R11）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "matrix:c1_5_primitive_member_walk_covers_the_whole_subtree"
+      ]
+    },
+    {
+      "id": "INC-M10",
+      "group": "M",
+      "layer": "L0",
+      "title": "core3d C1-6：既非显著亦非图元的元素被丢弃（R13）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "matrix:c1_6_core_discards_elements_that_are_neither_significant_nor_primitive",
+        "matrix:no_geometry_entry_gate_only_removes_model_work",
+        "test:increment_edge_cases"
+      ]
+    },
+    {
+      "id": "INC-M11",
+      "group": "M",
+      "layer": "L0",
+      "title": "core3d C1-7：祖先删除标记打满至顶层（R21）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "matrix:c1_7_ancestor_delete_marks_every_qualifying_ancestor_to_the_top"
+      ]
+    },
+    {
+      "id": "INC-M12",
+      "group": "M",
+      "layer": "L0",
+      "title": "core3d C1-8：已标记祖先跳过而非终止（R21/R24）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "matrix:c1_8_already_marked_ancestor_is_skipped_not_terminating"
+      ]
+    },
+    {
+      "id": "INC-M13",
+      "group": "M",
+      "layer": "L0",
+      "title": "core3d C1-9：IsPending 三种状态各用一条规则（R17/R18/R19）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "matrix:c1_9_is_pending_uses_a_different_rule_per_state"
+      ]
+    },
+    {
+      "id": "INC-M14",
+      "group": "M",
+      "layer": "L0",
+      "title": "core3d C1-10：去重键把非图元归并到显著属主（R20）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "matrix:c1_10_dedup_key_normalises_non_primitives_to_their_significant_owner"
+      ]
+    },
+    {
+      "id": "INC-M15",
+      "group": "M",
+      "layer": "L0",
+      "title": "core3d C2-1：XGEOMETRY 子树变更不产生工作项（R2，门开/关两侧 + 门外对照组）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "matrix:xgeometry_subtree_changes_produce_no_work_items",
+        "test:increment_edge_cases"
+      ]
+    },
+    {
+      "id": "INC-M16",
+      "group": "M",
+      "layer": "L0",
+      "title": "core3d C2-2：祖先抢占去重 N→1（R17–R20，1×EQUI+1000×NOZZ→1×RegenRoot）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "matrix:ancestor_regen_absorbs_descendant_work_items",
+        "test:increment_edge_cases"
+      ]
+    },
+    {
+      "id": "INC-M17",
+      "group": "M",
+      "layer": "L0",
+      "title": "core3d C2-3：删除路径不做祖先吸收；双库终态行集合等价（R15/R19/R24）",
+      "oracle": [
+        "O2"
+      ],
+      "status": "has",
+      "tests": [
+        "matrix:delete_cleanup_rows_are_equivalent_with_or_without_the_descendant_item"
+      ]
+    },
+    {
+      "id": "INC-M18",
+      "group": "M",
+      "layer": "L0",
+      "title": "core3d C2-4：全量重建清待办（R6/R29，新架构语义：intent 吞并按 dbnum 限定；旧九行表粒度随 ADR-071/072 退役）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "matrix:reinitialize_dominates_model_only_and_resets_the_model_floor",
+        "matrix:reinitialize_reaches_zero_promotes_queued_and_survives_running_coverage",
+        "matrix:reinitialize_only_absorbs_its_own_dbnums_queued_work",
+        "test:increment_edge_cases"
+      ]
+    },
+    {
+      "id": "INC-M19",
+      "group": "M",
+      "layer": "L0",
+      "title": "core3d C2-5：窗口内目标消失不跑空生成（R28，units/work_items/design_refnos 三处全管）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "matrix:regen_root_is_dropped_when_the_target_disappears"
+      ]
+    },
+    {
+      "id": "INC-M20",
+      "group": "M",
+      "layer": "L0",
+      "title": "core3d C3-1：缺失图元回收（R22，lib 层已落；生成器→落库 e2e 仍欠）",
+      "oracle": [
+        "O2"
+      ],
+      "status": "has",
+      "tests": [
+        "matrix:absent_primitives_are_reclaimed_before_redraw",
+        "matrix:an_unreceipted_partial_projection_does_not_delete_nested_root_rows",
+        "test:increment_c3_and_room_e2e"
+      ]
+    },
+    {
+      "id": "INC-M21",
+      "group": "M",
+      "layer": "L0",
+      "title": "core3d C3-2：块内成员清理恰留一行（R10，lib 层已落）",
+      "oracle": [
+        "O2"
+      ],
+      "status": "has",
+      "tests": [
+        "matrix:member_of_changed_significant_leaves_exactly_one_row",
+        "test:increment_c3_and_room_e2e"
+      ]
+    },
+    {
+      "id": "INC-M22",
+      "group": "M",
+      "layer": "L0",
+      "title": "core3d C3-3：块行与图元行两条路径独立擦除（R25，记录级擦除不动 inst_geo/tubi_relate）",
+      "oracle": [
+        "O2"
+      ],
+      "status": "has",
+      "tests": [
+        "matrix:block_rows_and_primitive_rows_are_erased_independently",
+        "test:increment_c3_and_room_e2e"
+      ]
+    },
+    {
+      "id": "INC-M23",
+      "group": "M",
+      "layer": "L0",
+      "title": "core3d C3-4：idlist.active 取证（R23，静态判死：+0x18=基类 isValid，构造写死；移植纪律=前置条件失败）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "matrix:c3_4_inactive_id_list_marks_every_primitive_absent",
+        "fixture:verification/2026-11-16-c3-4-idlist-active-static-verdict.md"
+      ]
+    },
+    {
+      "id": "INC-M24",
+      "group": "M",
+      "layer": "L0",
+      "title": "core3d C3-5：DCHC 码不参与重生成范围（R5，HPOS/TPOS/BORE 三档码范围逐位相同）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "matrix:dchc_code_does_not_scope_the_regeneration",
+        "test:increment_c3_and_room_e2e"
+      ]
+    },
+    {
+      "id": "INC-M25",
+      "group": "M",
+      "layer": "L0",
+      "title": "core3d C4-1：significant 三向对账报告（R9，#[ignore] 报告；首跑少算仅 AIDTEX=有意豁免）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "matrix:report_noun_significance_reconciliation"
+      ]
+    },
+    {
+      "id": "INC-M26",
+      "group": "M",
+      "layer": "L0",
+      "title": "core3d C4-2：primitive 三向对账报告（R9，#[ignore] 报告；27 条少算全为 primitive_b 口径差、生产 a∨b 已盖）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "matrix:report_noun_primitive_reconciliation"
+      ]
+    },
+    {
+      "id": "INC-T01",
+      "group": "T",
+      "layer": "L0",
+      "title": "CT-A7：ref-list 引用属性按普通三票分类——簿记档门放行 Skip，DCHC=4 走 A2 级联 Regen",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:ref_list_attributes_take_the_ordinary_classification_path"
+      ],
+      "change_types": [
+        "CT-A7"
+      ]
+    },
+    {
+      "id": "INC-T02",
+      "group": "T",
+      "layer": "L0",
+      "title": "CT-A9：VDESPT/MLSADD 回写属性落盘后按普通属性分类——PRTREF/DESP/SPRE Regen、DKEY 门放行",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:rule_written_attributes_are_ordinary_attribute_changes"
+      ],
+      "change_types": [
+        "CT-A9"
+      ]
+    },
+    {
+      "id": "INC-T03",
+      "group": "T",
+      "layer": "L0",
+      "title": "CT-C4：非 DESI 库在窗口规划入口直接返回空计划（早退先于服务构造，无变化清单）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:non_desi_windows_return_an_empty_plan",
+        "test:increment_edge_cases"
+      ],
+      "change_types": [
+        "CT-C4"
+      ]
+    },
+    {
+      "id": "INC-T04",
+      "group": "T",
+      "layer": "L0",
+      "title": "CT-W6 MERGE CHANGES 并掉窗口后 S 端仍能拿对锚点：真并过会话的 ams7741_0001（链 {1,2,76..91}）+ seed 水位 75 回放钉住两层——数据/模型窗基锚滑到留存 2 重报被并区间（折叠 +18~2），启动 ModelOnly Exact(75) 失败 fell_back→degraded 记录+全根重排",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "stage": "P2",
+      "tests": [
+        "lib:a_merged_base_session_slides_the_window_open",
+        "lib:a_merged_model_floor_slides_to_the_retained_anchor",
+        "replay:ams7741-merge-window"
+      ],
+      "change_types": [
+        "CT-W6"
+      ]
+    }
   ]
 }

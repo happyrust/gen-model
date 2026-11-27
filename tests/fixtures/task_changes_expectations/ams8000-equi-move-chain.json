@@ -1,0 +1,11 @@
+{
+  "case": "ams8000-equi-move-chain",
+  "comment": "宏真值：apply 链 EQUI 24384/24776 BY 位移（POS），housekeeping 会话只写 DBMDAT（disposition=no_model 不算模型项）。窗口键 = start_sesno-end_sesno，重启重放的同窗行共用同一期望。",
+  "windows": {
+    "726-726": { "model_items": [] },
+    "727-728": { "model_items": [ { "refno": "24384/24776", "op": "modified" } ] },
+    "729-729": { "model_items": [] },
+    "730-730": { "model_items": [ { "refno": "24384/24776", "op": "modified" } ] },
+    "731-731": { "model_items": [] }
+  }
+}

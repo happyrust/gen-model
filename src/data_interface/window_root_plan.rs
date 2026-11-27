@@ -2977,10 +2977,14 @@ pub async fn reconcile_startup_window(
                 Err(error) => {
                     // 开窗失败（水位会话不在链上、文件读不了……）不许静默跳过：退到
                     // 「全部根按过期处理」，与比例护栏退化同一个去向（ADR-056 实施约束 5）。
-                    report.degraded = Some(format!(
+                    // 原因必须落 stdout：回放只看运行日志（`startup window {base}`），
+                    // 单放在 report 里会被调用方丢掉（INC-T04 / CT-W6）。
+                    let reason = format!(
                         "startup window {base}→{target_sesno} failed: {error:#}; \
                          全部根按过期重排（DbSet@T 枚举）"
-                    ));
+                    );
+                    println!("{reason}");
+                    report.degraded = Some(reason);
                     None
                 }
             }
@@ -3667,8 +3671,9 @@ mod tests {
             .0;
         assert!(
             body.contains("全部根按过期重排（DbSet@T 枚举）")
-                && body.contains("if never_caught_up || fell_back"),
-            "fallback must regenerate every target root and record the reason: {body}"
+                && body.contains("if never_caught_up || fell_back")
+                && body.contains("println!(\"{reason}\")"),
+            "fallback must regenerate every target root, record the reason, and print it: {body}"
         );
         // 左端只从模型水位取；这条路上不许长回任何一句 `gen_root` 读。
         assert!(
@@ -12185,6 +12190,24 @@ mod tests {
                 "AIOS_Q6_PROBE_STRICT=1：{} 个多算根两端不全等",
                 red.len()
             );
+        }
+    }
+
+    /// CT-C4：`GETWORK` 只听 DESI(1)/ISOD(6)，非 DESI 库在窗口规划入口直接拿回空计划——
+    /// 早退在 `E3dModelService::from_current` 与任何文件 I/O 之前，乱填的 dbnum/会话号
+    /// 也必须 `Ok` 回来。空计划 ⇒ 账本为空 ⇒ `task_change_list` 无清单可寄存。
+    #[tokio::test]
+    async fn non_desi_windows_return_an_empty_plan() {
+        for db_type in ["CATA", "PADD", "SYST", "cata"] {
+            let plan = build_model_update_plan_from_window(9999, db_type, 1, 2)
+                .await
+                .unwrap_or_else(|e| panic!("{db_type}: {e}"));
+            assert!(plan.work_items.is_empty(), "{db_type}");
+            assert!(plan.units.is_empty(), "{db_type}");
+            assert!(plan.design_refnos.is_empty(), "{db_type}");
+            assert!(plan.warnings.is_empty(), "{db_type}");
+            assert!(plan.lazy_roots.is_none(), "{db_type}");
+            assert!(plan.base_roots.is_none(), "{db_type}");
         }
     }
 }
