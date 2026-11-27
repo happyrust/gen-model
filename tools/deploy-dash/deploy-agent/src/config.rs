@@ -60,6 +60,9 @@ pub struct AgentConfig {
     pub no_auth: bool,
     /// 跨源（CORS）放行的来源，只在令牌模式下给；空 = 任何来源（请求照样要带令牌）。
     pub cors_origins: Vec<String>,
+    /// 数据管理页（ADR-109）的写模式：`POST /v1/db/write` 用站点库的 root 账号执行。缺省开；
+    /// 关了不报 `db.write.v1`，写接口回 403，只读的浏览和查询照旧。
+    pub db_write: bool,
     /// 服务守护（规范 045）：没点过开关的站点开不开、连续几次才动手、限流和退避。
     pub watchdog: WatchdogConfig,
     /// 登录账号配置（未配置时默认 admin / admin）。
@@ -107,9 +110,22 @@ impl Default for UpgradeConfig {
     }
 }
 
-/// 缺省要隐去的字样：口令、令牌一类。
-pub const DEFAULT_REDACT_KEYWORDS: [&str; 10] =
-    ["password", "passwd", "pwd=", "secret", "token", "authorization", "bearer ", "v_password", "口令", "密码"];
+/// 缺省要隐去的字样：口令、令牌与 E3D 用户表口令属性（`PASS` / `PASEXT` / `LCKPSW`，#403）。
+pub const DEFAULT_REDACT_KEYWORDS: [&str; 13] = [
+    "password",
+    "passwd",
+    "pwd=",
+    "pass",
+    "pasext",
+    "psw",
+    "secret",
+    "token",
+    "authorization",
+    "bearer ",
+    "v_password",
+    "口令",
+    "密码",
+];
 
 /// 本机已知别人在用的端口（设计第 6 节、派工单）：代理不许听在这些端口上。
 pub const RESERVED_PORTS: [u16; 20] =
@@ -129,6 +145,7 @@ struct AgentToml {
     mock_upgrade_busy_secs: Option<u32>,
     no_auth: Option<bool>,
     cors_origins: Option<Vec<String>>,
+    db_write: Option<bool>,
     upgrade: UpgradeToml,
     watchdog: WatchdogToml,
     auth: AuthToml,
@@ -212,6 +229,10 @@ browse_roots = []\r\n\
 # 空 = 任何来源；要收紧就写全来源，例如 [\"http://<面板所在机器>:8600\"]。\r\n\
 cors_origins = []\r\n\
 \r\n\
+# 数据管理页的写模式：在面板里用站点数据库的 root 账号改数据（每次都要确认、进审计）。\r\n\
+# 不想让这台服务器上的库被面板改动就写 false；只读的浏览和查询不受影响。\r\n\
+db_write = true\r\n\
+\r\n\
 # 自动升级（设计 5.9）。缺省不要求升级密钥：有令牌、来源包比装的新的就能推。\r\n\
 # 要恢复「必须签名」（正式服务器建议）：把下面 require_key 改成 true，再在服务器上跑 upgrade-key 生成密钥。\r\n\
 [upgrade]\r\n\
@@ -265,6 +286,7 @@ impl AgentConfig {
             headless: false,
             no_auth: false,
             cors_origins: Vec::new(),
+            db_write: true,
             watchdog: WatchdogConfig::default(),
             auth: AuthConfig::default(),
         }
@@ -291,6 +313,7 @@ impl AgentConfig {
                 cfg.mock_ping_schema = t.mock_ping_schema;
                 cfg.no_auth = t.no_auth.unwrap_or(false);
                 cfg.cors_origins = t.cors_origins.unwrap_or_default().into_iter().map(|o| o.trim().trim_end_matches('/').to_string()).filter(|o| !o.is_empty()).collect();
+                cfg.db_write = t.db_write.unwrap_or(true);
                 let u = t.upgrade;
                 if let Some(ch) = u.accept_channels {
                     cfg.upgrade.accept_channels = ch.into_iter().map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect();
@@ -419,6 +442,11 @@ pub mod site_paths {
     pub fn collab_json(root: &Path) -> PathBuf {
         root.join("run").join("gui").join("collab.json")
     }
+
+    /// `<站点根>\run\gui\db_viewer.json`：数据管理页在这个站点的库里建的只读账号和口令（ADR-109）。口令不出代理。
+    pub fn db_viewer_json(root: &Path) -> PathBuf {
+        root.join("run").join("gui").join("db_viewer.json")
+    }
 }
 
 /// 从 `agent.toml` 现读模拟升级测试开关（只在 mock 下有效，运行中改了下一个任务就生效）。
@@ -480,6 +508,20 @@ mod tests {
         let cfg = AgentConfig::load(&root, None).unwrap();
         assert!(cfg.no_auth);
         assert_eq!(cfg.cors_origins, vec!["http://panel.example:8600".to_string(), "https://ops.example".to_string()], "去掉空白、末尾斜杠和空项");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_data_page_write_mode_is_on_unless_the_file_turns_it_off() {
+        let root = std::env::temp_dir().join(format!("deploy-agent-config-dbwrite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cfg = AgentConfig::load(&root, None).unwrap();
+        assert!(cfg.db_write, "缺省开");
+        assert!(std::fs::read_to_string(cfg.toml_path()).unwrap().contains("db_write = true"), "缺省文件写了开关和说明");
+        std::fs::write(cfg.toml_path(), "db_write = false\n").unwrap();
+        assert!(!AgentConfig::load(&root, None).unwrap().db_write);
+        std::fs::write(cfg.toml_path(), "listen = \"0.0.0.0:8600\"\n").unwrap();
+        assert!(AgentConfig::load(&root, None).unwrap().db_write, "老文件没写这一项：开");
         let _ = std::fs::remove_dir_all(&root);
     }
 

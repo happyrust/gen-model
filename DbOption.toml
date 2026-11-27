@@ -180,6 +180,7 @@ startup_autorun = true
 # 默认继续维护旧库；新 dbnum 由 plant-ui 手动初始化。
 # 开启自动初始化：设为 true，或 serve --auto-initialize-new-dbnums。
 # 环境变量 AIOS_AUTO_INITIALIZE_NEW_DBNUMS 可覆盖此项。
+# 系统库与字典库（SYST/DICT/COMM/MISC/GLB/GLOB）不受此项影响：每次启动都把还没入过库的那几个放进库里（ADR-107）。
 auto_initialize_new_dbnums = false
 
 # 文件名/文件头库号不一致、同项目同 dbnum 多文件：默认只记录并跳过冲突库，

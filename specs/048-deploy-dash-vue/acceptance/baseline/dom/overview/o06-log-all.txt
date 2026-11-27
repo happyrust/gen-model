@@ -1,0 +1,28 @@
+# #log-sources
+<div aria-label="日志来源" class="pill-group" id="log-sources" role="group">
+  <button aria-pressed="true" class="active pill-btn" data-src="all">
+    "全部"
+  <button aria-pressed="false" class="pill-btn" data-src="database">
+    "数据库"
+  <button aria-pressed="false" class="pill-btn" data-src="backend">
+    "后端"
+  <button aria-pressed="false" class="pill-btn" data-src="rs_server">
+    "rs-server"
+  <button aria-pressed="false" class="pill-btn" data-src="frontend">
+    "前端"
+  <button aria-pressed="false" class="pill-btn" data-src="job">
+    "任务"
+  <button aria-pressed="false" class="pill-btn" data-src="stack">
+    "stack"
+  <button aria-pressed="false" class="pill-btn" data-src="agent">
+    "面板"
+# #log-view .log-line
+<div class="log-line" data-i="#">
+  <span class="t">
+    "# "
+  <span class="src">
+    "面板"
+  <span class="lv">
+    "INFO "
+  <span class="x">
+    "代理启动（不带界面库的 exe）：PID #，根 D:\\work\\plant-code\\old\\wt#-dash-vue\\gen-model\\tools\\deploy-dash\\target\\test-run\\mock，听 #，模拟数据"

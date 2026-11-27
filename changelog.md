@@ -1,3 +1,166 @@
+## 2026-11-27
+
+### 部署面板升至 0.1.8：合入 ADR-110 与 #403/#404 并完成 Vue 版主线全量验收
+
+- **内容**：在 `#389`（Spec 048 Vue 部署面板，含项目管理页 ADR-108 与数据管理页 ADR-109）合入 `refactor` 的基础上，并入 `wt92-dash-vue` 的收口提交（#403 口令隐去关键词、#404 走查基线脱敏、#406 ADR-110 必备数据入库结论与启动放行提示），并将 `deploy-dash` / `deploy-agent` / `deploy-dash-proto` 版本号升至 `0.1.8`。
+- **实测**：独立干净 worktree 全量验证通过——`web-unit.js`、`web-vue`（ESLint / `vue-tsc` / Vitest 1250 条 / `gate.mjs --check`）、`deploy-dash` Rust 工作区单测（915 过 0 失败 3 忽略）、`Run-StackTests.ps1`（pwsh 7 与 PowerShell 5.1 各 114 过）、`webcheck.ps1`、`walk-all.ps1` 全轮走查（除已知 L1 手机宽度与 ADR-110 必备数据状态行外功能/请求/SC-1/SC-8 全过）、`storage-compat.ps1`（`reopen` 与 `reload`）及真实浏览器 9 个页签交互验证（0 控制台错误）。
+
+### 数据管理写模式审计补齐 E3D 口令属性隐去，走查基线脱敏内网地址（#403、#404）
+
+- **为什么**：（1）数据管理写模式（ADR-109）的 `audit_sql` 复用 `DEFAULT_REDACT_KEYWORDS`，此前未覆盖 E3D 用户表的 `PASS`、`PASEXT`（USER）与 `LCKPSW`（USWL）口令属性；（2）Spec 048 录走查基线与验收记录时将运行机器的两枚内网网卡地址写进了请求记录、文档与三张新建站点向导截图。
+- **改**：（1）`DEFAULT_REDACT_KEYWORDS` 新增 `pass`、`pasext`、`psw`（注意：`agent.toml` 里已自行配置 `redact_keywords` 的服务器不会自动带上新词，需按需手工补入），并补写模式审计集成测试；（2）模拟代理 `/v1/info` 固定返回文档专用地址 `192.0.2.10`，走查基线请求记录与说明文档中的真实内网地址统一替换为 `192.0.2.10` / `192.0.2.11`，三张新建站点向导基线截图中的「数据库 IP」输入框打码并在 `walk-plan.json` 登记。
+
+### 远程安装说明补上数据管理写模式的开关（ADR-109）
+
+- **为什么**：合入主线后的审核发现，`agent.toml` 的 `db_write` 缺省开，配置里没写这一项的老代理升级上来也会开。
+  网页「数据管理」页因此可以用站点库的 root 改数据（每次确认、进审计）。这是 ADR-109 定的，但装机和运维看的
+  `tools/deploy-dash/docs/INSTALL-remote.zh.md` 没提。
+- **改**：第 1.2 节（安全边界）、第 2.2 节（配置 `agent.toml`）和第 5 节的文件表写明 `db_write` 的意思、缺省值、
+  老配置怎么处理，以及正式服务器建议写 `db_write = false`。只动文档。
+
+## 2026-11-26
+
+### 部署面板网页合入主线：默认用 Vue 版，旧网页标为弃用（#389，Spec 048）
+
+- **为什么**：Spec 048 把面板服务自带的网页改成 Vue 组件构建的单个内嵌 HTML（ADR-106），M6 已切换（`30a1c0dda`）。
+  feat/048 连同「数据管理」页（ADR-109）和「项目管理」页的 Vue 版（ADR-108）一起合入主线；合入后默认用 Vue 版，
+  旧网页作为弃用（deprecated）。
+- **改**：代理内嵌的 `deploy-agent/src/dashboard.html` 只由 `web-vue/scripts/gate.mjs --write` 生成，CI 用 `gate.mjs --check`
+  核对。旧的 `web/build/build.js` 遇到 `--write` / `--check` 拒绝执行（退出码 2）并提示改用 `gate.mjs`，免得用旧页面
+  盖掉 Vue 版。旧分片暂不删：观察期内只留作 domain / 样式逐字节同步的来源和 `tests/web-unit.js` 的断言对象，
+  不再加功能，删除见 Spec 048 T604。ADR-106、`DASHBOARD-DESIGN.md`、Spec 048 的计划和任务记了这一笔。
+- **实测**：`build.js --write` / `--check` 退出码 2，`dashboard.html` 哈希不变；不带参数照常组装到 `target/`
+  并通过静态检查；`web-unit.js`、`npm.cmd run check`、`gate.mjs --check` 通过。
+
+### 审计「走索引的条件 + ORDER BY + LIMIT」与带条件的计数：中台删除记录的总数修正（#400）
+
+- **为什么**：#398 / #399 的坑可能还藏在别的子系统里。逐条对照 `DEFINE INDEX` 审计后用内存库实测：排序分页的坑只在
+  `pe_dbnum_noun` 这个复合索引上出现，`rvm_check` 与 `datacenter_delete` 的单字段索引上是对的；计数的坑在单字段索引上
+  一样有。中台删除记录（`/api/v1/datacenter/deletes`）按 ZONE 再加 reason / 库号 / sesno / 时间界过滤时，`total` 把 ZONE
+  下所有行都数了。
+- **改**：删除记录的总数有过滤条件时对子查询计数（`335b57b19`）。`rvm_check` 的最近运行、差异行分页、批量汇总实测
+  不受影响，补了回归用例、语句不改（`1833ce749`）；`common.surql` 记下两个坑的实测范围。模型读取、持久根恢复、
+  `update_scope` 对数组或子查询排序，评审各表没有索引，都不受影响。审计结论见 #400。
+- **实测**：新用例（ZONE 下 12 行 deleted 加 1 行 renamed，按 deleted 筛）修前总数 13、修后 12；`rvm_check::store`
+  与 `datacenter_delete_reader` 26 条全过。
+
+### 项目管理页与数据管理页：带库号排序翻页时有重复、有行永远翻不到（#398、#399）
+
+- **为什么**：SurrealDB 2.1.4 在 `pe_dbnum_noun` 上做 `ORDER BY … LIMIT … START`（执行计划 Iterate Index → MemoryOrderedLimit）
+  会先按索引顺序截下 START+LIMIT 行再排序，第一页就不是排序后的前几行；排序列并列（大量没有名字的元素）时先后也
+  不固定。AMS 测试站点上：项目管理页 SYST 每页 50 翻完 1207 个重复 195 个；数据管理页 `pe` 过滤
+  `dbnum = 8191 AND noun = 'USER'`、按 name 排、每页 25 行，第一页缺 CHULL、CHULLFWD、CHULLMID，WELDP 翻不到。
+- **改**：先在子查询里按条件过滤，外层按「排序列、id」排序截取，再只为这一页取字段 / 整条记录。项目管理页在 ADR-108
+  那条线修（`371e53bdf` / `3dc354682`）、摘到 feat/048（`89c963f4e`）；数据管理页在代理里修（`c7da4de37`），不带条件的
+  排序只补 id 第二排序键，不排序的不变。`common.surql` 里那句索引的注释记下这条规矩。项目管理页顺带变快：SYST
+  最慢一页 373 ms → 87 ms（owner 只算这一页）。
+- **实测**：内存库用例先红后绿（`project_meta` 10 过）；`tools/deploy-dash` 整个 workspace 911 过；测试站点换上
+  feat/048 的 release 后端与代理后，两个页面 8 组翻页逐页走完都不重不漏、有序（换前 5 组错）。其余子系统里同类语句的
+  审计另开 #400。
+
+### 数据管理页：按条件过滤时「共 N 条」不对，条件里带库号就只按索引那部分计数（#394）
+
+- **为什么**：表计数用 `SELECT count() … WHERE … GROUP ALL`，SurrealDB 2.1.4 命中 `pe_dbnum_noun` 时只算索引键上的条件
+  （和项目管理页 #391 同一个坑）。AMS 测试站点上 `pe` 过滤 `dbnum = 8191 AND noun = 'USER'` 再加名称含 acco，表里 1 行、
+  写「共 38 条」；`dbnum = 8191 AND sesno > 1000` 写 1207、实际 1 行。翻页不受影响。
+- **改**：代理带过滤条件时对子查询计数 `SELECT count() AS count FROM (SELECT id FROM type::table($tb) WHERE (…)) GROUP ALL;`，
+  不带条件的整表计数不变（`d52099c65`）。接口规格里 `dependency_rows`「要精确数」给的语句是同一个坑，
+  改成子查询写法（#395，`99d9947e4`；真库上旧写法 1207、子查询 0）。
+- **实测**：`tools/deploy-dash` 整个 workspace 910 过；AMS 测试站点换上这次的 release 代理后，5 组条件的总数和行数
+  逐条一致，整表计数与换前同值，页面上同一条件写「共 1 条」。
+- **顺带**：项目管理页的类型计数用 `GROUP BY noun`，在挂了生产索引、有墓碑行的库上数得对，补了回归用例
+  （ADR-108 两条线与 feat/048 各一提交）；桌面版房间名单用例「没有人听」那段偶发失败（放掉的端口被并行用例起的
+  代理占上），改成换一个端口再试（#396，`3f4e56ce8`）。
+
+### 项目管理页：按名称搜索时元素总数不对、库里有墓碑时偏大（#391、#392）
+
+- **为什么**：元素页的总数用 `SELECT count() … WHERE … GROUP ALL`，SurrealDB 2.1.4 命中 `pe_dbnum_noun` 时只算索引键上的条件，
+  「未删除」和名称两个条件被丢掉（`common.surql` 早有记载）。真机 USER 里搜 ACCO 是「第 1–1 条，共 38 条」，「下一页」还能点。
+- **改**：计数改成对子查询计数 `SELECT count() FROM (SELECT id FROM pe WHERE …) GROUP ALL`。先在 ADR-108 那条线修
+  （`feat/project-management-page` `5703df928`、`feat/project-management-page-refactor` `d76283717`），再 `cherry-pick -x` 摘到 feat/048（`486f7fba8`）。
+- **实测**：新用例在内存库上建 `common.surql` 那句索引，六种筛选逐一断言总数与这一页一致，旧写法下就挂（5 ≠ 4）；
+  `project_meta` 8 个用例在两条线上都过。AMS 测试站点换上 feat/048 的 release 后端：USER 里搜 ACCO「第 1–1 条，共 1 条」、
+  翻页按钮不可点；不分类型 6 条；搜不到显示「没有符合的元素」；其余接口核对与之前一致。
+
+### 部署面板 Vue 版加「项目管理」页；ADR-107 / ADR-108 摘进 feat/048
+
+- **为什么**：项目管理页（ADR-108）原来只在旧网页上（项目管理那条线），Vue 面板没有。用户 2026-11-26 选定把它并进 Vue 面板：
+  后端和代理的提交照搬，网页那一页用 Vue 重写（计划 `docs/plans/2026-11-26-deploy-dash-vue-project-page-plan.md`，追踪 issue #389）。
+- **改**（分支 `feat/048-deploy-dash-vue`，本地提交，未推送）：
+  - ADR-107 四个、项目管理页计划与 ADR-108 六个提交按原顺序 `cherry-pick -x` 摘过来（不合并 refactor、不带 PBS），冲突解法写在
+    各提交说明末尾：代理的「免令牌模式也要令牌」并进 `token_even_when_open`（和 `/v1/fs`、`/v1/e3d`、`/v1/db` 一组）；
+    `PROTOCOL.md` 里项目管理一节改叫 6.16，`DASHBOARD-DESIGN.md` 里放第 23 节；旧网页只留队列 `qStatus` 与任务名 `JOB_NAME`
+    两处纯逻辑。
+  - Vue 面板新页签「项目管理」（排在「房间」后）：必备数据库状态表、库里的元素（按类型筛、搜索、翻页、展开属性）、
+    手动重新初始化；纯函数从旧网页原样搬到 `web-vue/src/stores/projectModel.ts`；队列页「放行」提示认 `essential` 与
+    `manual_reinit`，任务名加「重新初始化必备数据」。产物 2,290,688 字节（预算 2.4 MB），手写样式多一份 `styles/project.css`。
+  - 走查：`walk-plan.json` 新出口 `M6-project`，登记顶栏多两个页签带来的截图差异；走查没能用录基线时的端口时在出口里写 `ports`，
+    `reqlog-diff.js --ports` 把新记录里写到的端口换回基线的再比（只换登记了的，换回来对不上照样不一致；不带时行为不变）。
+- **注意**：项目管理页由后端隐去口令一类属性（ADR-108），数据管理页原样显示（ADR-109）。
+- **实测**：后端 ADR-107 六个模块 380 过；lib 全量 3774 过、0 失败、166 忽略（跳过读集对照那一条：feat/048 的读集和共用
+  `vendor/e3d-model` 的漂开了，和这次的提交无关）；`tools/deploy-dash` 整个 workspace 909 过；网页 `npm run check` 全过（Vitest 1243 条）；
+  Spec 048 走查 286/287（只差 L1），`M6-project` 判定通过；模拟代理与 AMS 测试站点上 ego lite 走查通过，站点后端换成 feat/048 编的
+  release 以后再走一遍也通过（#390）。真机发现按名称搜索时
+  元素总数不对（后端计数语句，SurrealDB 2.1.4 的 `count() … GROUP ALL` 只算有索引的条件），交给 ADR-108 那条线修（#391、#392）。细节见计划 §7。
+
+### 部署面板加「数据管理」页：照 Surrealist 浏览站点库的表、执行 SurrealQL（ADR-109）
+
+- **为什么**：要在部署面板里直接看站点 SurrealDB 里的表和记录、查数据，必要时改个别记录，不用另开 Surrealist、不用把库账号交给人。
+  站点的库只听本机，面板又常常是远程看别的服务器，所以经面板代理去连。
+- **改**（Vue 面板，分支 `feat/048-deploy-dash-vue`，还没并入 refactor）：
+  - 代理新增 `/v1/db/*`（`deploy-dash-proto/PROTOCOL.md` 6.15）：直连本站点 SurrealDB 的 `POST /rpc`（CBOR），记录 ID、时间、小数、
+    时长、UUID、NONE 都保住类型，以带类型标记的 JSON 给网页（`/sql` 会把它们都变成字符串）。读和查询用代理在库里建的库级
+    只读用户 `deploy_dash_viewer`（口令随机，存站点的 `run/gui/db_viewer.json`）；写模式用 root，接口要 `confirm`，每次进审计
+    （`db.write`）。`agent.toml` 写 `db_write = false` 可以整台关掉写模式。这组接口在免令牌模式下也要令牌。
+  - 网页新增「数据管理」页签：表浏览（分组、搜索、置顶、分页、排序、WHERE 过滤、总数、记录抽屉）、查询（CodeMirror 编辑器、
+    多标签页、历史、收藏、按语句的结果卡、CSV、语法错误标位置）、写模式（进入确认、红色横幅、每次执行确认、闲置 15 分钟退出；
+    抽屉里改和删、新建、勾选多条删除）。
+  - 网页的运行时依赖多了 CodeMirror 6 与 `@surrealdb/lezer`（版本写死，只在一个文件里引）；产物仍不压缩，从约 1.2 MB 到
+    2.25 MB，预算放到 2.4 MB。许可证全文随产物走，另见 `tools/deploy-dash/web-vue/THIRD-PARTY-NOTICES.md`。
+- **注意**：
+  - 库里会多一个库级用户 `deploy_dash_viewer`（只读角色）。要删用 root 执行 `REMOVE USER deploy_dash_viewer ON DATABASE`，代理下次用时会再建。
+  - 口令一类属性（如 `USER` 表的 `PASS`）在这一页原样显示。
+  - 写模式改的是站点在用的库，后端可能同时在写；编辑没有锁，后写的覆盖先写的。
+- **实测**：`tools/deploy-dash` 的 `cargo test` 全过；网页 `npm run check` 全过（Vitest 1198 条）；模拟站点上浏览器走查
+  （浏览、查询、语法错误、写模式改和删）通过；Spec 048 的走查场景 286/287，和旧页面基线一样。真机在 AMS 测试站点（样例工程，
+  118 张表、`pe` 23780 条）上走了只读浏览与查询，写模式只在一张专用表上新建、改、删、删表，root 复查类型都在、只读下的 DELETE
+  没有生效、审计齐全。
+
+### 部署面板「项目管理」页：看 SYST 等必备数据在库里的状态与内容，手动重新初始化（ADR-108）
+
+- **为什么**：用户要在部署监控面板里类似房间页的地方看 SYST 等数据、能手动重新初始化。此前面板「设计库」页只列 DESI / ISOD，
+  库行只有 6 格；查询接口读的是文件，看不到「库里到底有没有」。
+- **改**：
+  - 后端新增 `GET /api/v1/project/meta`（Meta 库的文件、水位、写状态、队列行、按 noun 计数）、
+    `GET /api/v1/project/meta/{dbnum}/elements`（库里的元素与属性，口令类属性不出服务器）、
+    `POST /api/v1/project/meta/reinitialize`（批量人工重新解析，缺省全部 Meta 库）。
+  - 人工重新解析的范围门与发现同口径，SYST 等不再被监听名单挡；人工点名的 Meta 重新解析在增量同步暂停时照样执行
+    （`pause_release = manual_reinit`）。
+  - 面板代理新增 `GET /v1/project`、`GET /v1/project/elements`（免令牌模式也要登录）与任务 `reinit_meta`；网页新页签「项目管理」
+    （排在「房间」后面）：必备数据库状态表、按类型看库里的元素与属性、单库 / 全部重新初始化。
+  - 真机（样例工程 AMS 新站点）补了三处：USER 的口令键 `PASS` / `PASEXT` 与 USWL 的 `LCKPSW` 一并隐去；属性按每 25 个元素分批取、
+    超长值（如 COMM 的 `UCURD`）只给开头并列入 `truncated`；「最后写入」显示本机时间。
+- **验证**与**分支**：见 ADR-108 的实施记录与 `docs/plans/2026-11-26-project-management-page-plan.md`；本地提交，未推送。
+
+### 站点启动即把 SYST 等系统库、字典库放进库里（ADR-107）
+
+- **为什么**：用户要求每次部署面板的站点启动后就把 SYST 等必备数据放进数据库。查下来代码本意就是「首轮重扫把 SYS
+  元数据当普通库首载」，但初始化准入门（`auto_initialize_new_dbnums`，部署包 `[init] auto_new = false`）不看库类型，
+  新站点的 SYST 和设计库一起被挡成「等待手动初始化」；初始化过的站点则被「增量同步」暂停挡住（面板默认站点 8482：
+  SYST 1457..1512 从 11-22 排到 11-26）。
+- **改**：
+  - 准入门豁免 Meta 库（SYST / DICT / COMM / MISC / GLB / GLOB）；`/dbnums` 的 `awaiting_manual_initialization` 同口径。
+    设计库照旧等手动初始化。
+  - 队列暂停时放行 Meta 库从没应用过的首载（行注记 `pause_release = essential`）；Meta 的增量、回退重建与设计库
+    仍听暂停；暂停中照做换阶段重扫，启动不卡在「等 Meta → Design 数据清单」。
+  - 部署面板队列表认 `essential` 的提示；CONTEXT.md「初始化准入门」词条、ADR-107、部署包说明同步。
+  - `startup_autorun = false` 不放行（见 ADR-107「没做的」）。
+- **验证**（cargo 一律经构建锁、`--offline --locked`；明细在 `docs/evidence/2026-11-26-meta-data-at-startup.md`）：相关六个模块
+  单测 379 过；release 构建过；隔离空库真机对照：改前 0.1.55 一个 Meta 库都不入队、`pe` 0 行；改后在预设暂停的
+  空库上 17 个 Meta 库约 11 秒全部入库（SYST 1512/1512），设计库不动，重启不重做。
+- **分支**：`fix/meta-data-at-startup-0.1.55`（基于 `pbs/acceptance-0.1.55`，已验证）与 `fix/meta-data-at-startup`（基于本地
+  `refactor`，同样的提交）；本地提交，未推送。
+
 ## 2026-11-23 / 2026-11-24
 
 ### 异地协同组网进部署面板；旧 mqtt 特性退役

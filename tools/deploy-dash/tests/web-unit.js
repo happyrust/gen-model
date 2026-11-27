@@ -3739,6 +3739,17 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     '1 8001 放行 下一个跑 节点带出 | — 7333 暂停中 巡检 | — 8000 暂停中 人工 | — 7998 挂起 等系统库 7333 巡检');
   eq('增量任务 放行的行高亮、挂起的行标黄', rows.map(r => r.tone).join(','), 'release,,,held');
   eq('增量任务 节点带出的行写系统库走到哪', rows[0].prereq, '系统库 1 / 3');
+  const essential = { dbnum: 8191, state: 'queued', intent: '初始化', since: '2026-11-19T15:49:18+08:00', db_type: 'SYST', start_sesno: 1, end_sesno: 1512,
+    source: 'rescan', pause_release: 'essential' };
+  rows = qx.qTableRows(Object.assign({}, fx, { rows: [run, fx.rows[1], essential] }), now);
+  eq('增量任务 暂停时系统库首载也放行，提示说的是系统库', [line(rows[0]), rows[0].tone, rows[0].status.tip].join(' | '),
+    '1 8191 放行 下一个跑 | release | 系统库、字典库还没入过库：增量同步暂停时也先把它们放进库里');
+  // ADR-110：后端启动那一轮要把必备数据库追到文件的最新会话，增量同步暂停着也照做——队列行的 pause_release 是 startup
+  const startupRow = { dbnum: 8191, state: 'queued', intent: '增量', since: '2026-11-19T15:49:18+08:00', db_type: 'SYST', start_sesno: 1457, end_sesno: 1512,
+    source: 'rescan', pause_release: 'startup' };
+  rows = qx.qTableRows(Object.assign({}, fx, { rows: [run, fx.rows[1], startupRow] }), now);
+  eq('增量任务 暂停时启动那一轮的必备数据库也放行，提示说的是启动时追到最新会话', [line(rows[0]), rows[0].tone, rows[0].status.tip].join(' | '),
+    '1 8191 放行 下一个跑 | release | 启动时把必备数据库追到文件的最新会话：增量同步暂停时也照做');
   const open = Object.assign({}, fx, { paused: false, rows: [run, fx.rows[1], Object.assign({}, fx.rows[2], { waiting_on: [7333, 7334] }), node, fx.rows[3]] });
   rows = qx.qTableRows(open, now);
   eq('增量任务 没暂停：按原顺序编位次，节点带出也只是排队', rows.map(line).join(' | '),
@@ -3897,6 +3908,54 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   const onlyDc = problemOf({ failures_24h: [], done_24h: { failed: 2, ok: 1 } });
   eq('问题条 只有 done_24h 失败也列出来', onlyDc.text + '|' + onlyDc.sub, '后端任务近 24 小时失败 2 次|');
   eq('问题条 没有失败不列', !!problemOf({ failures_24h: [], done_24h: { failed: 0, ok: 1 } }), false);
+
+  // ADR-110 必备数据（SYST 等）：后端每次启动都要把它们入库，没全部入库站点不算起好。状态里 backend 多三格：
+  // essential_verdict（ready / loading / failed / off，老后端老代理不报）、essential_reason、essential_counts。
+  const essSt = bh => ({ services: [{ name: 'backend', state: 'ok', pid: 4 }], guard: {}, host: {}, drift: [],
+    backend: Object.assign({ status: 'ok', degraded_sections: [], mdb_closure_status: 'ok' }, bh) });
+  const essProblems = bh => qx.deriveProblems(essSt(bh), null, false);
+  let ep = essProblems({ status: 'degraded', essential_verdict: 'failed', essential_reason: 'DICT 5100：入库失败 3 次，已停止自动重试：文件被占用',
+    essential_counts: { total: 17, reached: 16, failed: 1, behind: 0 } });
+  eq('问题条 必备数据没全部入库：只列一条红的，说原因和几个库，不另列说不出缘由的「后端降级」', ep.map(p => [p.key, p.sev, p.text, p.sub, p.act.label].join('|')).join(' ## '),
+    'essential|bad|必备数据没有全部入库 · DICT 5100：入库失败 3 次，已停止自动重试：文件被占用|17 个库里到了 16 个。修好原因后到「项目管理」页点重新初始化，或重启后端|去项目管理');
+  jumped.length = 0;
+  ep[0].act.run();
+  eq('问题条 必备数据：主按钮切到项目管理', jumped.join(), 'project');
+  ep = essProblems({ status: 'degraded', degraded_sections: ['dbnum_consistency'], essential_verdict: 'failed', essential_reason: '' });
+  eq('问题条 必备数据没入库又另有降级项：两条都列，红的在前；后端没给原因就照实说', ep.map(p => p.key + ':' + p.text + ':' + p.sub).join(' ## '),
+    'essential:必备数据没有全部入库 · 后端没有给出原因:修好原因后到「项目管理」页点重新初始化，或重启后端 ## degraded:后端降级 · dbnum_consistency:降级项：dbnum_consistency');
+  eq('问题条 必备数据还在入库、已入库、老后端不报、不入库的形态：都不列', ['loading', 'ready', '', 'off'].map(v => essProblems({ essential_verdict: v }).length).join(), '0,0,0,0');
+  eq('问题条 后端没在正常状态时不据此报红（这时另有「后端异常」那一条）',
+    qx.deriveProblems(Object.assign(essSt({ essential_verdict: 'failed' }), { services: [{ name: 'backend', state: 'bad', pid: 4 }] }), null, false).some(p => p.key === 'essential'), false);
+
+  vm.runInContext(grab(c2src, 'essentialLine'), qx);
+  const essLine = bh => { const l = qx.essentialLine(bh); return l ? l.tone + ':' + l.text : 'null'; };
+  eq('后端那一格 必备数据的一行：已入库 / 入库中 / 没入库，带几个库',
+    [essLine({ essential_verdict: 'ready', essential_counts: { total: 17, reached: 17 } }), essLine({ essential_verdict: 'loading', essential_counts: { total: 17, reached: 3 } }),
+      essLine({ essential_verdict: 'failed', essential_counts: { total: 17, reached: 16 } })].join(' | '),
+    'ok:必备数据已入库（17 个库） | busy:必备数据入库中 3/17 | bad:必备数据没入库（17 个库里到了 16 个）');
+  eq('后端那一格 没有计数时只说结论', [essLine({ essential_verdict: 'ready' }), essLine({ essential_verdict: 'loading', essential_counts: { total: 0, reached: 0 } }), essLine({ essential_verdict: 'failed' })].join(' | '),
+    'ok:必备数据已入库 | busy:必备数据入库中 | bad:必备数据没入库');
+  eq('后端那一格 老后端不报、不入库的形态、没有后端健康：不写这一行', [essLine({}), essLine({ essential_verdict: '' }), essLine({ essential_verdict: 'off' }), essLine(null)].join(), 'null,null,null,null');
+  // 后端那一格整格：没入库标红并写原因（太长只留开头），入库中转圈，已入库在「正常」旁边写一行；别的服务、老后端照旧只写「正常」
+  for (const name of ['reasonPhrase', 'waitingMs', 'fmtDur', 'fmtSpan', 'stateWord']) if (typeof qx[name] !== 'function') qx[name] = () => '';
+  if (typeof qx.icon !== 'function') qx.icon = () => '';
+  vm.runInContext(grab(c2src, 'svcStateCell'), qx);
+  const beSvc = { name: 'backend', state: 'ok', enabled: true };
+  const cell = bh => { const st = essSt(bh); return qx.svcStateCell(beSvc, { problems: qx.deriveProblems(st, null, false), bh: st.backend }, ''); };
+  const longWhy = 'DICT 5100：连着 3 次读不出：文件头读不出（文件被占用、截断或损坏）；另有 16 个库排着入不了库';
+  const failedCell = cell({ status: 'degraded', essential_verdict: 'failed', essential_reason: longWhy, essential_counts: { total: 17, reached: 0, failed: 1, behind: 0 } });
+  eq('后端那一格 没入库：红标签、原因只留开头、全文在悬停提示里', [/st-pill bad/.test(failedCell), failedCell.includes('必备数据没入库'), failedCell.includes(longWhy.slice(0, 36) + '…</span>'),
+    /data-tip="[^"]*必备数据没有全部入库[^"]*重新初始化/.test(failedCell), /正常/.test(failedCell)].join(), 'true,true,true,true,false');
+  const loadingCell = cell({ essential_verdict: 'loading', essential_counts: { total: 17, reached: 3 } });
+  eq('后端那一格 入库中：转圈并写进度，不写「正常」', [/class="spin"/.test(loadingCell), loadingCell.includes('必备数据入库中 3/17'), /正常/.test(loadingCell)].join(), 'true,true,false');
+  const readyCell = cell({ essential_verdict: 'ready', essential_counts: { total: 17, reached: 17 } });
+  eq('后端那一格 已入库：「正常」旁边写一行', [/dot ok/.test(readyCell), readyCell.includes('正常<span class="st-why">必备数据已入库（17 个库）</span>')].join(), 'true,true');
+  const oldCell = cell({});
+  eq('后端那一格 老后端不报：照旧只写「正常」', [/dot ok/.test(oldCell), /必备数据/.test(oldCell)].join(), 'true,false');
+  const dbCell = qx.svcStateCell({ name: 'database', state: 'ok', enabled: true }, { problems: [], bh: { essential_verdict: 'failed', essential_reason: 'x' } }, '');
+  eq('后端那一格 别的服务不带这一行', /必备数据/.test(dbCell), false);
+  eq('队列页与状态页 源码里认得 startup 的放行、状态页把后端健康交给那一格', [/pause_release === 'startup'/.test(read('e2-queue.js')), /bh: st\.backend \|\| null/.test(c2src)].join(), 'true,true');
 
   qx.curView = 'overview';
   qx.lastStatus = { jobs_summary: { failures_24h: [{ dbnum: 9, message: '写库失败', at: '2026-11-20T16:00:00+08:00' }] }, urls: { ops: 'http://10.0.0.5:8022/ops' } };

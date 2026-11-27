@@ -1390,6 +1390,7 @@ impl Commander {
                 self.job(JobKind::Init, JobKindName::Init, proto::JobArgs { dbnums: Some(dbnums), allow_degraded_rooms: allow, ..args() }, true)
             }
             Command::RebuildRooms => self.job(JobKind::RebuildRooms, JobKindName::RebuildRooms, args(), true),
+            Command::ReinitMeta { dbnums } => self.job(JobKind::ReinitMeta, JobKindName::ReinitMeta, proto::JobArgs { dbnums, ..args() }, true),
             Command::Doctor => self.job(JobKind::Doctor, JobKindName::Doctor, args(), false),
             Command::Configure(form) => {
                 let req = proto::ConfigureRequest { project: wire_project(&form), confirm: true, note: String::new() };
@@ -1679,6 +1680,7 @@ fn job_kind_of(kind: JobKindName, svc: Option<proto::SvcName>) -> Option<JobKind
         JobKindName::Rollback => JobKind::Rollback,
         JobKindName::UpgradeAgent => JobKind::UpgradeAgent,
         JobKindName::RebuildRooms => JobKind::RebuildRooms,
+        JobKindName::ReinitMeta => JobKind::ReinitMeta,
         // 新建站点（规范 042）：桌面端这一版还不管多站点，和不认识的任务一样对待
         JobKindName::CreateSite | JobKindName::Unknown => return None,
     })
@@ -1752,6 +1754,9 @@ fn snapshot_of(s: &proto::StatusSnapshot) -> StackSnapshot {
                 startup_duration_ms: r.startup_duration_ms,
                 startup_error: r.startup_error.clone(),
             }),
+            essential_verdict: b.essential_verdict.clone(),
+            essential_reason: b.essential_reason.clone(),
+            essential_counts: b.essential_counts.map(|c| crate::model::EssentialCounts { total: c.total, reached: c.reached, failed: c.failed, behind: c.behind }),
         }),
         backend_config_generated: s.backend_config_generated,
         drift: s.drift.iter().map(|d| DriftItem { key: d.key.clone(), want: d.want.clone(), have: d.have.clone() }).collect(),

@@ -1,0 +1,42 @@
+# #queue-toggle
+<button aria-checked="false" class="toggle-wrap" data-tip="已暂停：排队的任务先不跑。点一下恢复。" id="queue-toggle" role="switch" type="button">
+  <span class="switch" id="queue-switch">
+  <span>
+    "增量同步"
+  <span class="toggle-desc" id="queue-desc">
+    "已暂停"
+# #q-paused
+<div class="q-paused" id="q-paused" role="status">
+  <svg aria-hidden="true" class="ico">
+    <use href="#i-clock">
+  <strong>
+    "增量同步已暂停"
+  <span class="q-paused-text">
+    "巡检和人工排的批次停在队里不出队；有人在模型里点了缺数据的节点，那个库照样跑"
+  <button class="primary" data-tip="后端没在跑，现在改不了" id="q-resume" type="button">
+    <svg aria-hidden="true" class="ico sm">
+      <use href="#i-play">
+    "恢复增量同步"
+# #q-chips
+<span class="chips" id="q-chips">
+  <span class="accent chip">
+    "放行 #"
+  <span class="chip">
+    "暂停中 #"
+  <span class="chip warn">
+    "挂起 #"
+# #q-k-wait
+<div class="kpi-card" id="q-k-wait">
+  <div class="kpi-top">
+    <span class="kpi-label">
+      "排队"
+    <span class="kpi-hint" id="q-k-wait-hint">
+      "放行 # · 暂停中 #"
+  <div class="kpi-val-row">
+    <span class="kpi-val" id="q-k-wait-val">
+      "#"
+    <span class="kpi-unit">
+      "批"
+  <div class="kpi-foot">
+    <span id="q-k-wait-f1">
+      "没有排队的"

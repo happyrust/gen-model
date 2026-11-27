@@ -1,0 +1,11 @@
+/* 项目管理页（ADR-108）：手写，不从旧分片生成。前八条是旧页面 a2-extra.css 里这一页的样式，原样搬来 */
+#view-project .proj-browse{margin-top:16px;padding-top:12px;border-top:1px solid var(--line)}
+#view-project .proj-nouns{display:flex;flex-wrap:wrap;gap:6px;margin:4px 0 10px}
+#view-project .proj-pager{display:flex;gap:8px;align-items:center;justify-content:flex-end;margin-top:8px}
+#view-project tr.pick{cursor:pointer}
+#view-project tr.pick.selected td{background:var(--accent-bg)}
+#view-project .col-act{text-align:right;white-space:nowrap}
+#view-project .proj-attrs td:first-child{width:1%;white-space:nowrap;color:var(--muted)}
+.chip.ok{background:var(--ok-bg);color:var(--ok-ink)}
+/* 属性展开那一块的标题行（旧页面写在元素的 style 属性里） */
+#view-project .proj-detail-head{display:flex;justify-content:space-between;align-items:center;gap:8px}

@@ -3784,6 +3784,43 @@ fn read_candidate_sesno_cached(
     Ok((sesno, false))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartupRoomDbnumAction {
+    SkipUpToDate,
+    ApplyWindow { applied_sesno: i32 },
+    ModelOnly { model_start_sesno: i32 },
+}
+
+pub(crate) fn startup_room_dbnum_action(
+    initialized: bool,
+    applied_sesno: i32,
+    model_sesno: i32,
+    file_latest_sesno: i32,
+    has_any_pe_row: bool,
+    confirmed_empty_baseline_sesno: Option<i32>,
+) -> StartupRoomDbnumAction {
+    if file_latest_sesno <= 0 {
+        return StartupRoomDbnumAction::SkipUpToDate;
+    }
+    if !initialized || applied_sesno < file_latest_sesno {
+        return StartupRoomDbnumAction::ApplyWindow {
+            applied_sesno: if initialized { applied_sesno.max(0) } else { 0 },
+        };
+    }
+    if applied_sesno > 0
+        && !has_any_pe_row
+        && confirmed_empty_baseline_sesno != Some(applied_sesno)
+    {
+        return StartupRoomDbnumAction::ApplyWindow { applied_sesno: 0 };
+    }
+    if model_sesno < file_latest_sesno {
+        return StartupRoomDbnumAction::ModelOnly {
+            model_start_sesno: model_sesno.max(0),
+        };
+    }
+    StartupRoomDbnumAction::SkipUpToDate
+}
+
 impl AiosDBManager {
     /// Idempotently establish the current-file baseline for one project dbnum.
     ///
@@ -5931,6 +5968,211 @@ impl AiosDBManager {
         }
         scheduler.wake();
         receipt
+    }
+
+    /// 配置了房间时，将当前常驻房间模型识别出的含房设计库（`room_dbnums`）纳入启动必做队列，
+    /// 使其 `pe`、全量属性及三维模型（`inst_relate`/`inst_info`/`inst_geo`）完整落库，即使关闭
+    /// `auto_initialize_new_dbnums` / `startup_autorun` 或队列处于暂停状态也照样执行。
+    pub(crate) async fn enqueue_startup_room_dbnums(
+        &self,
+        model: &crate::fast_model::room_resident::ResidentRoomModel,
+    ) -> anyhow::Result<Vec<(u32, i32)>> {
+        use anyhow::Context as _;
+        use crate::data_interface::batch_queue::{BatchIntent, Enqueued};
+        use crate::data_interface::batch_scheduler::{BatchScheduler, DiscoveredBatch};
+        use crate::data_interface::dbnum_state::DbnumState;
+        use crate::data_interface::frozen_source::FrozenSource;
+        use crate::data_interface::initialization_phase::{DataPhase, InitializationCoordinator};
+        use crate::data_interface::task_registry::TaskRegistry;
+
+        let room_dbnums = model.room_dbnums();
+        if room_dbnums.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut sources_by_dbnum: HashMap<u32, FrozenSource> = HashMap::new();
+        for token in &model.source_tokens {
+            if let Ok(source) = FrozenSource::from_commit_token_json(token) {
+                sources_by_dbnum.insert(source.dbnum() as u32, source);
+            }
+        }
+
+        let mut targets: Vec<(u32, i32)> = Vec::new();
+        let mut to_enqueue: Vec<DiscoveredBatch> = Vec::new();
+
+        for dbnum in room_dbnums {
+            let Some(source) = sources_by_dbnum.get(&dbnum) else {
+                log::warn!(
+                    "[房间库初始化] dbnum={dbnum} 定义了房间但常驻模型来源令牌缺席，跳过自动入库"
+                );
+                continue;
+            };
+            let path = source.path().to_path_buf();
+            let file_latest_sesno = source.target_sesno() as i32;
+            let file_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let project = self.owning_project(&path);
+            let db_type = if source.db_type().is_empty() {
+                "DESI".to_owned()
+            } else {
+                source.db_type().to_owned()
+            };
+
+            let state = DbnumState::read(dbnum)
+                .await
+                .with_context(|| format!("dbnum={dbnum} 读取应用水位失败"))?;
+            let initialized = state.as_ref().is_some_and(|s| s.initialized);
+            let applied = state.as_ref().map(|s| s.applied_sesno).unwrap_or(0);
+            let model_sesno = state.as_ref().map(|s| s.model_sesno).unwrap_or(0);
+            let confirmed_empty = state
+                .as_ref()
+                .and_then(|s| s.confirmed_empty_baseline_sesno);
+            let previous_observed_sesno = state
+                .as_ref()
+                .map(|s| s.file_latest_sesno)
+                .unwrap_or(0);
+
+            let has_any_pe_row =
+                if initialized && applied >= file_latest_sesno && applied > 0 {
+                    dbnum_has_any_pe_row(dbnum)
+                        .await
+                        .with_context(|| format!("dbnum={dbnum} 读取数据支撑失败"))?
+                } else {
+                    true
+                };
+
+            let action = startup_room_dbnum_action(
+                initialized,
+                applied,
+                model_sesno,
+                file_latest_sesno,
+                has_any_pe_row,
+                confirmed_empty,
+            );
+
+            match action {
+                StartupRoomDbnumAction::SkipUpToDate => continue,
+                StartupRoomDbnumAction::ApplyWindow { applied_sesno } => {
+                    targets.push((dbnum, file_latest_sesno));
+                    let (first_pending_sesno_time, file_latest_sesno_time) =
+                        window_times_rfc3339(
+                            &project,
+                            &path,
+                            applied_sesno + 1,
+                            file_latest_sesno,
+                        );
+                    to_enqueue.push(DiscoveredBatch {
+                        project,
+                        dbnum,
+                        db_type,
+                        phase: DataPhase::Design,
+                        epoch_id: 0,
+                        intent: BatchIntent::ApplyWindow,
+                        model_start_sesno: None,
+                        path,
+                        file_name,
+                        applied_sesno,
+                        file_latest_sesno,
+                        previous_observed_sesno,
+                        first_pending_sesno_time,
+                        file_latest_sesno_time,
+                        reinit_requested: false,
+                        regen_roots: Vec::new(),
+                        catalogue_stamps: BTreeMap::new(),
+                    });
+                }
+                StartupRoomDbnumAction::ModelOnly { model_start_sesno } => {
+                    targets.push((dbnum, file_latest_sesno));
+                    let (first_pending_sesno_time, file_latest_sesno_time) =
+                        window_times_rfc3339(
+                            &project,
+                            &path,
+                            model_start_sesno + 1,
+                            file_latest_sesno,
+                        );
+                    to_enqueue.push(DiscoveredBatch {
+                        project,
+                        dbnum,
+                        db_type,
+                        phase: DataPhase::Design,
+                        epoch_id: 0,
+                        intent: BatchIntent::ModelOnly,
+                        model_start_sesno: Some(model_start_sesno),
+                        path,
+                        file_name,
+                        applied_sesno: applied,
+                        file_latest_sesno,
+                        previous_observed_sesno,
+                        first_pending_sesno_time,
+                        file_latest_sesno_time,
+                        reinit_requested: false,
+                        regen_roots: Vec::new(),
+                        catalogue_stamps: BTreeMap::new(),
+                    });
+                }
+            }
+        }
+
+        if to_enqueue.is_empty() {
+            return Ok(targets);
+        }
+
+        let scheduler = BatchScheduler::global();
+        let registry = TaskRegistry::global();
+        let coordinator = InitializationCoordinator::global();
+        {
+            let _activation = crate::data_interface::batch_scheduler::epoch_activation_guard();
+            let active_rows = scheduler.snapshot();
+            let has_running = active_rows.iter().any(|row| row.state == "running");
+            if has_running {
+                let active_epoch = coordinator.snapshot().epoch_id;
+                let mut adopted = Vec::new();
+                for mut found in to_enqueue {
+                    found.epoch_id = active_epoch;
+                    let outcome = scheduler.enqueue(registry, &found, false);
+                    let _ = scheduler.mark_startup_room(found.dbnum);
+                    if matches!(outcome.outcome, Enqueued::New | Enqueued::BehindRunning) {
+                        adopted.push((found.phase, false));
+                    }
+                    println!(
+                        "[startup-room] 含房设计库 dbnum={} 入队（并入活动 epoch={active_epoch}）：sesno {}..={}（task {}）",
+                        found.dbnum,
+                        outcome.info.start_sesno,
+                        outcome.info.end_sesno,
+                        outcome.info.task_id
+                    );
+                }
+                let _ = coordinator.adopt_rows(active_epoch, adopted);
+                coordinator.arm();
+            } else {
+                let epoch_id = coordinator.begin_discovery();
+                let manifest_phases: Vec<DataPhase> =
+                    to_enqueue.iter().map(|found| found.phase).collect();
+                coordinator.install_manifest(epoch_id, manifest_phases, false, Vec::new());
+                for mut found in to_enqueue {
+                    found.epoch_id = epoch_id;
+                    let outcome = scheduler.enqueue(registry, &found, false);
+                    let _ = scheduler.mark_startup_room(found.dbnum);
+                    println!(
+                        "[startup-room] 含房设计库 dbnum={} 入队（epoch={epoch_id}）：sesno {}..={}（task {}）",
+                        found.dbnum,
+                        outcome.info.start_sesno,
+                        outcome.info.end_sesno,
+                        outcome.info.task_id
+                    );
+                }
+                crate::data_interface::batch_scheduler::adopt_stale_rows_into(
+                    "startup-room",
+                    epoch_id,
+                );
+                coordinator.arm();
+            }
+        }
+        scheduler.wake();
+        Ok(targets)
     }
 
     /// Execute the data batch of ONE `dbnum` and derive its delivery units.
@@ -11957,6 +12199,40 @@ mod live_tests {
                         == crate::data_interface::generation_root::GenerationRootKind::DeliveryUnit
             }),
             "shared SPCO must regenerate BRAN delivery units only"
+        );
+    }
+
+    #[test]
+    fn startup_room_dbnum_action_covers_fresh_ghost_behind_model_only_and_uptodate() {
+        assert_eq!(
+            super::startup_room_dbnum_action(false, 0, 0, 50, false, None),
+            super::StartupRoomDbnumAction::ApplyWindow { applied_sesno: 0 }
+        );
+        assert_eq!(
+            super::startup_room_dbnum_action(true, 30, 30, 50, true, None),
+            super::StartupRoomDbnumAction::ApplyWindow { applied_sesno: 30 }
+        );
+        assert_eq!(
+            super::startup_room_dbnum_action(true, 50, 50, 50, false, None),
+            super::StartupRoomDbnumAction::ApplyWindow { applied_sesno: 0 }
+        );
+        assert_eq!(
+            super::startup_room_dbnum_action(true, 50, 30, 50, true, None),
+            super::StartupRoomDbnumAction::ModelOnly {
+                model_start_sesno: 30
+            }
+        );
+        assert_eq!(
+            super::startup_room_dbnum_action(true, 50, 50, 50, true, None),
+            super::StartupRoomDbnumAction::SkipUpToDate
+        );
+        assert_eq!(
+            super::startup_room_dbnum_action(true, 50, 50, 50, false, Some(50)),
+            super::StartupRoomDbnumAction::SkipUpToDate
+        );
+        assert_eq!(
+            super::startup_room_dbnum_action(false, 0, 0, 0, false, None),
+            super::StartupRoomDbnumAction::SkipUpToDate
         );
     }
 }

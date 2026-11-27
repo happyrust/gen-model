@@ -1425,7 +1425,13 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         within_health_budget(sampled_health_census()).await,
         &mut degraded,
     );
-    let blocking_conditions: Vec<&'static str> = Vec::new();
+    // 必备数据（Meta 库）启动入库的结论（ADR-110）：只读进程内的账，不读文件、不查库，所以不套预算。
+    // 没全部入库是「持久状态本身仍阻断」，记进 blocking_conditions；还在入库（loading）不算。
+    let essential_data = crate::data_interface::essential_data::health();
+    let mut blocking_conditions: Vec<&'static str> = Vec::new();
+    if crate::data_interface::essential_data::blocks_health(&essential_data) {
+        blocking_conditions.push("essential_data");
+    }
     let parse_errors = or_degraded(
         "parse_errors",
         within_health_budget(crate::data_interface::parse_error::snapshot()).await,
@@ -1520,6 +1526,8 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         // 非空表示查询虽然答上来了，但持久状态本身仍阻断收敛。它与
         // degraded_sections（查询失败/超时）严格分开，避免把真死信误报成读库故障。
         "blocking_conditions": blocking_conditions,
+        // 必备数据库有没有入到启动时文件的最新会话：结论（off / loading / ready / failed）、原因与逐库状态。
+        "essential_data": essential_data,
         "project": state.identity.project,
         "mdb": state.identity.mdb,
         "namespace": state.identity.namespace,
@@ -5587,15 +5595,15 @@ pub async fn storage_version_upgrade(
 /// `wipe_dbnum_for_reinit` 整库清空 → 首次导入 → 整库模型 → 房间（回退重建同一条路，
 /// ADR-021 §3）。**不要求调用方暂停队列**——清库在 worker 里做，本来就受暂停 /
 /// `startup_autorun` 约束；不受 `auto_initialize_new_dbnums` 门控（手动路径，d-103）。
-/// `watch_scope` 外 400；身份歧义进回执 `blocked` 桶带原因原文（HTTP 仍 202——批量客户端
-/// 要的是逐库回执）；读透形态下没有数据面可清，409。
+/// 监听限定外 400（SYS meta 不受监听限定，与发现同口径，ADR-108）；身份歧义进回执 `blocked` 桶带原因
+/// 原文（HTTP 仍 202——批量客户端要的是逐库回执）；读透形态下没有数据面可清，409。
 pub async fn dbnum_data_reinitialize(
     State(state): State<AppState>,
     Path(dbnum): Path<u32>,
     Json(identity): Json<ProjectReq>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let identity = resolve_identity(&state, &identity)?;
-    if !crate::data_interface::watch_scope::admits(dbnum) {
+    if !reinitialize_admits(registered_db_type(dbnum).await.as_deref(), dbnum) {
         return Err(ApiError::bad_request(
             crate::data_interface::watch_scope::excluded_reason(dbnum),
         ));
@@ -5622,6 +5630,31 @@ pub async fn dbnum_data_reinitialize(
     serde_json::to_value(&receipt)
         .map(|value| (StatusCode::ACCEPTED, Json(value)))
         .map_err(|e| ApiError::from_domain(e.into()))
+}
+
+/// 人工重新解析的范围门（ADR-108）：与发现、调试限定同口径，SYS meta 不受监听限定。
+/// 登记表里没有这个库（`db_type` 为 `None`）时只能按库号判。
+pub(crate) fn reinitialize_admits(db_type: Option<&str>, dbnum: u32) -> bool {
+    match db_type {
+        Some(db_type) => crate::data_interface::increment_manager::watch_scope_admits(
+            &db_type.trim().to_ascii_uppercase(),
+            dbnum,
+        ),
+        None => crate::data_interface::watch_scope::admits(dbnum),
+    }
+}
+
+/// 登记表里这个库的类型。没配监听名单时范围门不看类型，不读库。
+pub(crate) async fn registered_db_type(dbnum: u32) -> Option<String> {
+    if !crate::data_interface::watch_scope::active() {
+        return None;
+    }
+    crate::data_interface::dbnum_state::DbnumState::read(dbnum)
+        .await
+        .ok()
+        .flatten()
+        .map(|state| state.db_type)
+        .filter(|db_type| !db_type.trim().is_empty())
 }
 
 /// 在 `anyhow` 链上找某个领域错误：先看顶层（`Error::new(E)` 与 `.context(..)` 包着的
@@ -5990,15 +6023,11 @@ pub async fn dbnums(
             let (epoch, count) = cache_meta.get(&dbnum).copied().unwrap_or_default();
             object.insert("cache_epoch".into(), json!(epoch));
             object.insert("cached_pe_rows".into(), json!(count));
-            object.insert(
-                "awaiting_manual_initialization".into(),
-                json!(
-                    !crate::options::auto_initialize_new_dbnums()
-                        && object.get("initialized").and_then(Value::as_bool) == Some(false)
-                        && object.get("excluded").and_then(Value::as_bool) != Some(true)
-                        && object.get("not_in_project").and_then(Value::as_bool) != Some(true)
-                ),
+            let awaiting = awaiting_manual_initialization_of(
+                object,
+                crate::options::auto_initialize_new_dbnums(),
             );
+            object.insert("awaiting_manual_initialization".into(), json!(awaiting));
             // 目录库才有这两格；没有依赖行的库整格不写（写 0 读起来像「一个依赖都没有」，那是另一句话）。
             if let Some((sesno, dependency_rows)) = dependency_meta.get(&dbnum).copied() {
                 object.insert("dependency_rows".into(), json!(dependency_rows));
@@ -6266,6 +6295,21 @@ fn annotate_skeleton_status(
         object.insert("model_dead_roots".into(), json!(model.model_dead_roots));
         object.insert("model_lazy_roots".into(), json!(model.model_lazy_roots));
     }
+}
+
+/// `/dbnums` 逐行的「等待手动初始化」：与自动发现同一道准入门（Meta 库从不等，ADR-107）；
+/// 被排除的、项目目录里没有文件的库不算等。
+fn awaiting_manual_initialization_of(
+    row: &serde_json::Map<String, Value>,
+    auto_initialize_new_dbnums: bool,
+) -> bool {
+    !crate::data_interface::increment_manager::automatic_discovery_admits(
+        row.get("db_type").and_then(Value::as_str).unwrap_or_default(),
+        row.get("initialized").and_then(Value::as_bool) != Some(false),
+        auto_initialize_new_dbnums,
+        false,
+    ) && row.get("excluded").and_then(Value::as_bool) != Some(true)
+        && row.get("not_in_project").and_then(Value::as_bool) != Some(true)
 }
 
 /// 给引导形状的每一行写 `excluded` / `excluded_reason` / `excluded_detail`（2026-11-11，spec §4.7）。
@@ -10073,6 +10117,55 @@ mod tests {
             2,
             "两个分支都必须走同一个重扫快照"
         );
+    }
+
+    /// ADR-107：`/dbnums` 的「等待手动初始化」与准入门同口径——从没初始化过的 DICT、SYST 不等，
+    /// DESI 照旧等；开关开着、被排除、目录里没有文件的都不算等。
+    #[test]
+    fn dbnums_never_list_meta_libraries_as_awaiting_manual_initialization() {
+        let row = |db_type: &str, initialized: bool| {
+            json!({
+                "dbnum": 1,
+                "db_type": db_type,
+                "initialized": initialized,
+                "excluded": false,
+                "not_in_project": false,
+            })
+            .as_object()
+            .cloned()
+            .expect("row object")
+        };
+        assert!(awaiting_manual_initialization_of(&row("DESI", false), false));
+        assert!(!awaiting_manual_initialization_of(&row("DESI", true), false));
+        assert!(!awaiting_manual_initialization_of(&row("DESI", false), true));
+        for db_type in ["DICT", "SYST", "COMM"] {
+            assert!(
+                !awaiting_manual_initialization_of(&row(db_type, false), false),
+                "{db_type}"
+            );
+        }
+        let mut excluded = row("DESI", false);
+        excluded.insert("excluded".into(), json!(true));
+        assert!(!awaiting_manual_initialization_of(&excluded, false));
+        let mut missing = row("DESI", false);
+        missing.insert("not_in_project".into(), json!(true));
+        assert!(!awaiting_manual_initialization_of(&missing, false));
+    }
+
+    /// ADR-108：人工重新解析的范围门与发现同口径——监听名单不挡 SYS meta，名单外的设计库照旧挡；
+    /// 登记表里没有类型时只能按库号判。
+    #[test]
+    fn reinitialize_scope_never_gates_sys_meta() {
+        use crate::data_interface::watch_scope;
+        let _lease = watch_scope::test_guard();
+        watch_scope::set_dbnums_for_tests(vec![7998], watch_scope::Origin::Config);
+        for db_type in ["SYST", "DICT", "COMM", "MISC", "GLB", "GLOB", "syst"] {
+            assert!(reinitialize_admits(Some(db_type), 8191), "{db_type}");
+        }
+        assert!(reinitialize_admits(Some("DESI"), 7998));
+        assert!(!reinitialize_admits(Some("DESI"), 7997));
+        assert!(!reinitialize_admits(None, 8191), "没有登记类型就只看库号");
+        watch_scope::clear_for_tests();
     }
 
     #[test]

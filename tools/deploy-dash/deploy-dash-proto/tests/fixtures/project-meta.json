@@ -1,0 +1,41 @@
+{
+  "schema": 1,
+  "agent_version": "0.1.6",
+  "state": "ok",
+  "reason": "",
+  "project": "AvevaMarineSample",
+  "mdb": "/ALL",
+  "namespace": "1516",
+  "data_face": "ingest",
+  "queue_paused": true,
+  "libraries": [
+    {
+      "dbnum": 8191, "db_type": "SYST", "project": "AvevaMarineSample", "file_name": "amssys", "file_path": "D:/AVEVA/Projects/E3D3.1/AvevaMarineSample/ams000/amssys",
+      "file_latest_sesno": 1512, "applied_sesno": 1512, "applied_sesno_time": "2026-11-26T11:31:02+08:00", "initialized": true,
+      "write_state": { "status": "finished", "intent": "initialize", "start_sesno": 0, "end_sesno": 1512, "started_at": "2026-11-26T11:31:01+08:00", "finished_at": "2026-11-26T11:31:02+08:00" },
+      "queue": [],
+      "excluded": false, "excluded_reason": null, "excluded_detail": null,
+      "elements": 47,
+      "nouns": [{ "noun": "DB", "rows": 37 }, { "noun": "USER", "rows": 4 }, { "noun": "TEAM", "rows": 3 }, { "noun": "MDB", "rows": 2 }, { "noun": "WORL", "rows": 1 }]
+    },
+    {
+      "dbnum": 8190, "db_type": "COMM", "project": "AvevaMarineSample", "file_name": "amscom", "file_path": "D:/AVEVA/Projects/E3D3.1/AvevaMarineSample/ams000/amscom",
+      "file_latest_sesno": 31, "applied_sesno": 31, "applied_sesno_time": "2026-11-26T11:31:03+08:00", "initialized": true,
+      "write_state": { "status": "finished", "intent": "initialize", "start_sesno": 0, "end_sesno": 31, "started_at": "2026-11-26T11:31:02+08:00", "finished_at": "2026-11-26T11:31:03+08:00" },
+      "queue": [{ "task_id": "db-8190-0042", "state": "queued", "intent": "reinitialize", "reinit_trigger": "manual", "start_sesno": 1, "end_sesno": 31 }],
+      "excluded": false, "excluded_reason": null, "excluded_detail": null,
+      "elements": null,
+      "nouns": []
+    },
+    {
+      "dbnum": 8002, "db_type": "DICT", "project": "AvevaMarineSample", "file_name": "ams8002_0001", "file_path": "D:/AVEVA/Projects/E3D3.1/AvevaMarineSample/ams000/ams8002_0001",
+      "file_latest_sesno": 18, "applied_sesno": 0, "applied_sesno_time": null, "initialized": false,
+      "write_state": null,
+      "queue": [{ "task_id": "db-8002-0043", "state": "running", "intent": "apply_window", "reinit_trigger": null, "start_sesno": 1, "end_sesno": 18 }],
+      "excluded": false, "excluded_reason": null, "excluded_detail": null,
+      "elements": 0,
+      "nouns": []
+    }
+  ],
+  "warnings": ["COMM 8190：元素数没数出来（读库超过 15 秒）"]
+}

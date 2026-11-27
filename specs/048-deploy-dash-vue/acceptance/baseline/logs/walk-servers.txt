@@ -1,0 +1,103 @@
+eval> 走查自己用的小工具；剪贴板换成记下来（无头浏览器里写剪贴板时有时无）；代理信息里的本机局域网地址换成文档专用的两个地址（RFC 5737，真实地址随机器变，也不该进基线）；页面发的请求顺手记下来（不读答复的请求不进浏览器的资源计时记录）: http://localhost:18691
+eval> 重读一次代理信息（局域网地址已换）: 192.0.2.10,198.51.100.7
+OK   登录通过：侧栏只有本页所在的这台，浏览器里没有存别的服务器；代理信息里的局域网地址是换过的两个  ({"login":false,"rows":1,"saved":0,"lan":"192.0.2.10,198.51.100.7"})
+OK   侧栏底部「连接 / 导入站点…」：打开导入框，输入框空着、有焦点，没有预览，「导入选中站点」灰着，「导入后立即切换」勾着  ({"open":true,"input":"","focus":"site-import-input","msg":"","preview":false,"reprobe":false,"off":true,"label":"导入选中站点","sw":true})
+shot> v01-import-empty.png
+dom> v01-import-empty.txt
+OK   点「手动填单台 IP…」：导入框关掉，换成连接服务器的框：标题「连到另一台服务器」，按钮「连接」，有「粘贴分享链接导入…」；地址和备注名空着，账号 admin，密码空着，焦点在地址框  ({"imp":false,"open":true,"title":"连到另一台服务器","submit":"连接","toImport":true,"host":"","name":"","user":"admin","pass":"","err":"","msg":"","focus":"server-host"})
+OK   点「粘贴分享链接导入…」：连接框关掉，换回导入框，输入框空着、有焦点  ({"srv":false,"open":true,"input":"","focus":"site-import-input"})
+shot> v02-server-modal.png
+dom> v02-server-modal.txt
+OK   地址空着点「测试连接」：说先填地址，焦点回到地址框  ({"err":"先填地址","msg":"","focus":"server-host"})
+eval> 地址填一个不认的写法: ok
+OK   地址写法不对点「连接」：说格式不对，框不关，焦点回到地址框  ({"open":true,"err":"地址格式不对（请填 IP 或 http(s):// 地址）","focus":"server-host","saved":0})
+eval> 地址只填「主机名:端口」，不带 http://: ok
+OK   只填「主机名:端口」点「测试连接」：开头那段被当成协议名，也说格式不对（legacy-changes.md 的 L8，新页面保持一样）  ({"err":"地址格式不对（请填 IP 或 http(s):// 地址）","msg":"","focus":"server-host"})
+eval> 地址写全（带 http://，同一个模拟代理换个写法的地址），填备注名，密码填错的: ok
+OK   密码不对时「测试连接」：代理在线，登录被拒，红字写明原因，按钮恢复可点  ({"cls":"field-msg err","text":"✕ 账号或密码不对","err":"","off":false})
+shot> v03-server-test-fail.png
+eval> 密码改成对的；清掉记下的请求: ok
+OK   「测试连接」：探到代理、登录、读代理信息、试一次立即刷新都向那一台发；写「✓ 连接成功」、代理版本、站点名、往返毫秒；只是测试，什么都没存  ({"cls":"field-msg ok","text":"✓ 连接成功 · 代理 0.1.6 · 站点 plant-stack · stack 0.4.0 · 模拟数据 · 25 ms","want":"✓ 连接成功 · 代理 0.1.6 · 站点 plant-stack · stack 0.4.0 · 模拟数据 · ","get":["/v1/ping","/v1/info"],"post":["/v1/auth/login","/v1/refresh"],"saved":0,"open":true})
+OK   在密码框按回车＝「连接」：重新登录，框关掉；这一台连同令牌、账号、备注名存进浏览器并切过去：侧栏两行、第二行高亮写着备注名和地址，顶栏下拉框选中它，用的是存着的令牌  ({"open":false,"saved":[{"base":"http://localhost:18691","name":"走查二号机","user":"admin","tok":true}],"active":"http://localhost:18691","rows":[{"base":"","cur":false,"name":"plant-stack","sub":"127.0.0.1:18691","word":"4/4"},{"base":"http://localhost:18691","cur":true,"name":"走查二号机","sub":"localhost:18691","word":"4/4"}],"sel":"http://localhost:18691","tok":true,"conn":"更新于 17:40:04"})
+eval> 用顶栏的服务器下拉框选「+ 指定服务器 IP…」: 当前面板 (127.0.0.1:18691) | 走查二号机 (localhost:18691) | + 指定服务器 IP… | + 粘贴分享链接导入…
+OK   下拉框选「+ 指定服务器 IP…」：打开连接框，地址先填着正看着的这台；下拉框退回正看着的这台  ({"open":true,"title":"连到另一台服务器","submit":"连接","host":"localhost:18691","name":"","pass":"","sel":"http://localhost:18691"})
+OK   按 Esc：连接框关掉，存着的不变  ({"open":false,"n":1,"name":"走查二号机"})
+OK   点这一台的「编辑服务器」：标题「编辑服务器」，按钮「保存」，没有「粘贴分享链接导入…」；地址、备注名、账号照存着的填好，密码空着，说明留空不重新登录  ({"open":true,"title":"编辑服务器","submit":"保存","toImport":false,"host":"localhost:18691","name":"走查二号机","user":"admin","pass":"","err":"","msg":"field-msg|留空密码表示保持当前登录状态不变；填写新密码会重新登录。","focus":"server-host"})
+shot> v04-edit-server.png
+dom> v04-edit-server.txt
+eval> 备注名改成「走查二号机（改名）」，密码留空；清掉记下的请求: ok
+OK   地址照预填的「主机名:端口」点「保存」：说格式不对，框不关，存着的不变（L8）  ({"open":true,"err":"地址格式不对（请填 IP 或 http(s):// 地址）","name":"走查二号机"})
+eval> 地址改成带 http:// 的写法: ok
+OK   「保存」：不重新登录，令牌不变，备注名改了；侧栏、下拉框跟着改；还看着这一台  ({"open":false,"n":1,"name":"走查二号机（改名）","same":true,"login":false,"row":"走查二号机（改名）","cur":true,"opt":"走查二号机（改名） (localhost:18691)","active":"http://localhost:18691","conn":"更新于 17:40:08"})
+OK   点侧栏第一行：切回本页所在的这台  ({"active":"","cur":[true,false],"sel":"","conn":"更新于 17:40:12"})
+OK   侧栏顶上的「分享站点配置」：列出本页这台和存着的那台，缺省只勾存着的那台；本页这台没勾，不问局域网地址；带令牌；链接以缺省的客户机入口开头，里面是那一台和它的令牌  ({"open":true,"rows":[{"key":"__self__","on":false,"title":"AvevaMarineSample","self":"本机当前面板","tok":true,"sub":"http://127.0.0.1:18691"},{"key":"http://localhost:18691","on":true,"title":"走查二号机（改名）","self":"","tok":true,"sub":"http://localhost:18691"}],"selfName":"AvevaMarineSample","loop":false,"withTok":true,"note":"cfg-alert","origin":"http://127.0.0.1:8600","msg":"已就绪：共 1 台站点（含访问令牌）。客户机点开链接或在「连接 / 导入站点」中粘贴即可同步。","head":"http://127.0.0.1:8600/","payload":{"v":1,"sites":["http://localhost:18691|走查二号机（改名）|true"],"active":"http://localhost:18691"},"off":[false,false]})
+OK   取消「包含访问令牌」：提示换成「当前未包含访问令牌…」，链接里不再带令牌  ({"cls":"field-msg","text":"当前未包含访问令牌：客户机导入后可看到站点地址与名称，执行操作前需单独填入令牌。","toks":[false],"msg":"已就绪：共 1 台站点（不含令牌）。客户机点开链接或在「连接 / 导入站点」中粘贴即可同步。"})
+OK   「全选」：本页这台也勾上；页面是从本机回环地址打开的，要问客户机访问本机用的局域网地址：缺省填代理报的第一个，下面列出代理报的几个，代理只听回环地址时提醒；链接里本页这台换成填的地址  ({"all":[true,true],"loop":true,"host":"192.0.2.10:18691","chips":["192.0.2.10:18691","198.51.100.7:18691"],"chipsText":"检测到的本机局域网地址：192.0.2.10:18691198.51.100.7:18691","warn":"提醒：当前本机代理仅监听 127.0.0.1:18691（回环模式），其他客户机连过来前请确保服务端以 --listen 0.0.0.0:18691 启动并放行防火墙。","sites":["http://192.0.2.10:18691|AvevaMarineSample","http://localhost:18691|走查二号机（改名）"],"active":"http://192.0.2.10:18691","msg":"已就绪：共 2 台站点（不含令牌）。客户机点开链接或在「连接 / 导入站点」中粘贴即可同步。"})
+OK   点下面列的第二个地址：填进地址框，链接里本页这台换成它  ({"host":"198.51.100.7:18691","first":"http://198.51.100.7:18691","active":"http://198.51.100.7:18691"})
+shot> v05-share-loopback.png
+dom> v05-share-loopback.txt
+eval> 地址框填回环地址: ok
+OK   地址框填的是回环地址：不出链接，两个复制按钮灰掉，提醒不能用 127.0.0.1 / localhost  ({"link":"","off":[true,true],"cls":"field-msg warn","text":"请先在上方填写客户机可访问本机的真实局域网 IP（不能用 127.0.0.1 / localhost，否则客户机会连回它自己）。"})
+eval> 地址框换回第一个局域网地址；客户机面板入口填一个不安全的写法: ok
+OK   客户机面板入口写成 javascript: 这类：不用它，链接还是缺省的 http://127.0.0.1:8600 开头，复制按钮恢复  ({"head":"http://127.0.0.1:8600/","off":[false,false],"msg":"已就绪：共 2 台站点（不含令牌）。客户机点开链接或在「连接 / 导入站点」中粘贴即可同步。"})
+eval> 客户机面板入口填 192.0.2.99:8600: ok
+OK   客户机面板入口改了：链接换成它开头  (http://192.0.2.99:8600/)
+OK   「清空」：一台都没勾，不出链接，按钮灰掉，说至少要选一台；局域网地址那一块收起  ({"all":[false,false],"link":"","off":[true,true],"cls":"field-msg warn","text":"至少需要选择 1 台有效的服务器站点","loop":false})
+OK   只勾存着的那台、带上令牌，点「复制通用口令」：复制的是 aios-site:// 开头的口令，里面就这一台、带着它的令牌；提示已复制  ({"n":1,"head":"aios-site://","sites":["http://localhost:18691|走查二号机（改名）|true"],"active":"http://localhost:18691","toasts":["已复制通用分享口令（共 1 台站点）"]})
+OK   点「复制客户机导入链接」：复制的是链接，客户机入口开头，#import= 后面和口令是同一份内容；提示已复制  ({"n":2,"head":"http://192.0.2.99:8600/","same":true,"toasts":["已复制通用分享口令（共 1 台站点）","已复制客户机导入链接（共 1 台站点）"]})
+OK   按 Esc：分享框关掉
+OK   点存着的那台的「从列表移除」：先问一句，写明移除的是哪台，焦点在「移除」上  ({"open":true,"title":"从列表移除 localhost:18691？","body":"只是不再在这里显示，那台服务器不受影响。保存在这个浏览器里的令牌会一起删掉。","ok":"移除","cls":"primary","focus":"confirm-ok"})
+OK   确认以后：侧栏和下拉框里都没有它了，浏览器里存的也删了，还看着本页这台  ({"open":false,"rows":1,"opts":3,"stored":"[]","active":""})
+eval> 用顶栏的服务器下拉框选「+ 粘贴分享链接导入…」: 当前面板 (127.0.0.1:18691) | + 指定服务器 IP… | + 粘贴分享链接导入…
+OK   下拉框选「+ 粘贴分享链接导入…」：打开导入框，输入框空着、有焦点；下拉框退回正看着的这台  ({"open":true,"input":"","focus":"site-import-input","sel":""})
+eval> 粘贴一段坏了的口令: ok
+OK   口令坏了：红字说解析不了，没有预览，「导入选中站点」灰着  ({"cls":"field-msg err","text":"✕ 分享口令损坏或无法解析：包含非法编码字符","preview":false,"off":true})
+eval> 粘贴两行地址：本页这台、另一台（都不带令牌）: ok
+OK   两行地址：解析出两台。本页这台标「当前本机面板（无需添加）」、不勾，探测在线；另一台标「新增站点」、勾上，没带令牌，探测说代理在线但要令牌；「导入选中站点（1 台）」  ({"msg":"field-msg ok|已解析出 2 台服务器站点，请核对勾选后确认导入：","rows":[{"on":false,"title":"127.0.0.1:18691","pill":"st-pill|当前本机面板（无需添加）","tok":"不含令牌","sub":"http://127.0.0.1:18691","probe":"share-probe ok|✓ 在线 · 站点 plant-stack · 代理 v0.1.6"},{"on":true,"title":"localhost:18691","pill":"st-pill ok|新增站点","tok":"不含令牌","sub":"http://localhost:18691","probe":"share-probe warn|代理在线（v0.1.6）· 需访问令牌"}],"reprobe":true,"btn":"false|导入选中站点（1 台）"})
+shot> v06-import-preview.png
+dom> v06-import-preview.txt
+eval> 清掉记下的请求: ok
+OK   「重测连通」：两台再探一遍，结果照旧，勾选不变  ({"on":[false,true],"probe":["share-probe ok","share-probe warn"],"self":["/v1/ping","/v1/info"],"other":["/v1/ping","/v1/info"]})
+OK   不勾「导入后立即切换」点导入：框关掉，另一台存进浏览器（没有令牌、没有名字），还看着本页这台；提示新增 1 台；侧栏多出一行，探测说未授权  ({"open":false,"saved":["http://localhost:18691||false"],"active":"","toasts":["站点同步完成：新增 1 台","读取对比服务器 localhost:18691 版本失败：需要该服务器访问令牌（点左侧站点编辑填入）"],"rows":[{"base":"","cur":true,"name":"AvevaMarineSample","sub":"127.0.0.1:18691","word":"4/4"},{"base":"http://localhost:18691","cur":false,"name":"localhost:18691","sub":"localhost:18691","word":"未授权"}]})
+shot> v07-sidebar-imported.png
+eval> 粘贴刚才复制的口令（带名字和令牌）: aios-site://
+OK   口令：解析出一台，已在列表里但令牌和名字不同，标「更新已有站点」、勾上，用口令里的令牌探测在线；「导入后立即切换」还是上次取消的样子  ({"msg":"已解析出 1 台服务器站点，请核对勾选后确认导入：","rows":[{"on":true,"title":"走查二号机（改名）","pill":"st-pill busy|更新已有站点","tok":true,"sub":"http://localhost:18691","probe":"share-probe ok|✓ 在线 · 站点 plant-stack · 代理 v0.1.6"}],"btn":"false|导入选中站点（1 台）","sw":false})
+shot> v08-import-update.png
+OK   勾上「导入后立即切换」点导入：那一台的令牌和名字换成口令里的，切过去；提示更新 1 台  ({"open":false,"n":1,"name":"走查二号机（改名）","tok":true,"active":"http://localhost:18691","use":true,"toasts":["站点同步完成：更新 1 台"],"cur":[false,true],"row":"走查二号机（改名）","conn":"更新于 17:40:34"})
+OK   正看着的那台点「从列表移除」：一样先问一句  ({"open":true,"title":"从列表移除 localhost:18691？","ok":"移除"})
+shot> v09-confirm-remove.png
+OK   移除正看着的那台：回到本页所在的这台，侧栏一行、下拉框选中它，状态重新读到  ({"stored":"[]","active":"","rows":[true],"sel":"","conn":"更新于 17:40:38"})
+eval> 地址栏换成客户机点开的分享链接（#import= 带一台、有名字、不带令牌），再刷新: 155
+eval> 刷新以后重装走查的小工具: ok
+OK   带 #import= 打开：直接弹导入框，输入框写明来自分享链接、几台站点、地址栏密文已擦除；地址栏里的 #import= 擦掉了；预览里那一台标「新增站点」、勾上；不用重新登录  ({"open":true,"login":false,"hash":"","input":"（来自打开的分享链接，共 1 台站点，地址栏密文已自动擦除）","msg":"已解析出 1 台服务器站点，请核对勾选后确认导入：","rows":[{"on":true,"title":"走查四号机","pill":"st-pill ok|新增站点","tok":"不含令牌","sub":"http://localhost:18691","probe":"share-probe warn|代理在线（v0.1.6）· 需访问令牌"}],"btn":"false|导入选中站点（1 台）","focus":"site-import-input"})
+shot> v10-hash-import.png
+dom> v10-hash-import.txt
+OK   点「取消」：导入框关掉，什么都没存  ({"open":false,"stored":"[]","rows":1})
+OK   整段走查没有未捕获的脚本异常  (0 个未捕获异常)
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/info
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/services/versions
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/status
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/logs?source=backend&after=0&max=1&wait=0
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/status?summary=1
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/info
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://localhost:18691/v1/auth/login
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://localhost:18691/v1/info
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://localhost:18691/v1/info
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://localhost:18691/v1/services/versions
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://localhost:18691/v1/status?summary=1
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://localhost:18691/v1/status?summary=1
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://localhost:18691/v1/info
+reqlog> 412 个请求记在 D:\work\plant-code\old\wt92-dash-vue\gen-model\tools\deploy-dash\target\test-run\legacy-servers-a\walk-servers.reqlog.jsonl
+== 41/41 通过
