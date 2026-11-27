@@ -589,7 +589,10 @@ jobs:
           retention-days: 7
 
   # deploy-dash 部署面板与 stack 脚本门禁（私有 vendor 仓只拉代理读 E3D 系统库要的 e3d-io、e3d-attlib，独立于主仓 nightly 构建）：
-  #   1. Node.js 校验 web/build 源码与内嵌 dashboard.html 一致性，以及 web-walk.js 语法；
+  #   1. Node.js 校验 web-walk.js 语法、旧网页的纯函数单测（web-unit.js，对着 web/build 的旧分片跑，观察期内保留）；
+  #      另校验 web-vue（Spec 048，Vue 版网页）：lint、类型检查、单测、domain 与旧分片逐字节一致、
+  #      页面契约、构建产物门禁，以及内嵌的 dashboard.html 与 Vue 构建产物逐字节一致
+  #      （gate.mjs --check，M6 切换起替代 web/build/build.js --check）；
   #   2. Rust stable 校验 tools/deploy-dash 工作空间（proto / agent / dash / headless-agent）编译与全部单测；
   #      工作目录落在 gen-model 之外（${{ github.workspace }}）并覆写 RUSTFLAGS / CARGO_TARGET_DIR，
   #      避免受根 .cargo/config.toml 中 nightly 专属 `-Z threads=8` 影响；
@@ -637,17 +640,31 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: npm
+          cache-dependency-path: gen-model/tools/deploy-dash/web-vue/package-lock.json
 
-      - name: Verify embedded web dashboard and JS syntax
+      - name: Verify JS syntax and legacy web panel unit checks
         shell: pwsh
         working-directory: gen-model
         run: |
           node --check tools/deploy-dash/tests/web-walk.js
           if ($LASTEXITCODE -ne 0) { throw "web-walk.js syntax check failed ($LASTEXITCODE)" }
-          node tools/deploy-dash/web/build/build.js --check
-          if ($LASTEXITCODE -ne 0) { throw "dashboard.html consistency check failed ($LASTEXITCODE)" }
           node tools/deploy-dash/tests/web-unit.js
           if ($LASTEXITCODE -ne 0) { throw "web panel unit checks failed ($LASTEXITCODE)" }
+
+      # web-vue（Spec 048）：依赖版本写死在 package-lock.json，只用 npm ci 安装。
+      # npm run check 依次跑 lint、类型检查、Vitest、domain 同步检查、页面契约检查、产物门禁（构建两次比对）。
+      # gate.mjs --check 再比对内嵌的 dashboard.html 和构建产物：M6 切换以后 dashboard.html 就是它，由 gate.mjs --write 写入。
+      - name: Verify web-vue sources, domain sync, build gate and embedded dashboard
+        shell: pwsh
+        working-directory: gen-model/tools/deploy-dash/web-vue
+        run: |
+          npm.cmd ci --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw "web-vue npm ci failed ($LASTEXITCODE)" }
+          npm.cmd run check
+          if ($LASTEXITCODE -ne 0) { throw "web-vue checks failed ($LASTEXITCODE)" }
+          node scripts/gate.mjs --check
+          if ($LASTEXITCODE -ne 0) { throw "dashboard.html consistency check failed ($LASTEXITCODE)" }
 
       - name: Install Rust stable
         shell: pwsh

@@ -1,0 +1,14 @@
+# #confirm-modal
+<div aria-describedby="confirm-body" aria-labelledby="confirm-title" aria-modal="true" class="modal-backdrop" id="confirm-modal" role="alertdialog">
+  <div class="modal">
+    <div class="modal-head">
+      <h2 id="confirm-title">
+        "后端正在忙，强行停止？"
+    <div class="modal-body">
+      <p class="modal-desc pre" id="confirm-body">
+        "正在进行：\n• 库 # 增量（解析）\n\n手上的活会停在半截，下次启动需重做；若正在写库版本记录，强制停止可能导致 rs-server 无法启动。"
+    <div class="modal-foot">
+      <button id="confirm-cancel">
+        "取消"
+      <button class="danger-solid" id="confirm-ok">
+        "强行停止"

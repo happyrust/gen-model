@@ -172,12 +172,16 @@ impl DeleteRecordFilter {
         )
     }
 
-    /// 过滤后的总数（不分页）。
+    /// 过滤后的总数（不分页）。有过滤条件时对子查询计数：SurrealDB 2.1.4 的 `count() … GROUP ALL` 命中
+    /// `zone_refno` 的索引时只算索引键上的条件，ZONE 加 reason 会把别的 reason 也数进来（见 `common.surql`
+    /// 里 `pe_dbnum_noun` 那段注释）。
     pub(crate) fn count_sql(&self) -> String {
-        format!(
-            "SELECT count() AS n FROM {DATACENTER_DELETE}{} GROUP ALL;",
-            self.where_clause()
-        )
+        let where_clause = self.where_clause();
+        if where_clause.is_empty() {
+            format!("SELECT count() AS n FROM {DATACENTER_DELETE} GROUP ALL;")
+        } else {
+            format!("SELECT count() AS n FROM (SELECT id FROM {DATACENTER_DELETE}{where_clause}) GROUP ALL;")
+        }
     }
 
     /// 过滤后按 ZONE 计数（不分页）；`zone_refno` 为空的行自成一组，那一组的行里没有 `zone_refno`。
@@ -753,7 +757,8 @@ mod tests {
             .with_timezone(&Utc)
     }
 
-    /// 过滤条件全是字面量、顺序固定；空过滤没有 WHERE；`limit` 缺省 / 夹上限；`START` 跟着 `start`。
+    /// 过滤条件全是字面量、顺序固定；空过滤没有 WHERE；有过滤时对子查询计数；`limit` 缺省 / 夹上限；
+    /// `START` 跟着 `start`。
     #[test]
     fn the_sql_shape_is_literal_and_stable() {
         let all = DeleteRecordFilter::default();
@@ -785,8 +790,8 @@ mod tests {
         );
         assert_eq!(
             narrow.count_sql(),
-            "SELECT count() AS n FROM datacenter_delete WHERE zone_refno IN [pe:7997_5, pe:7997_6] \
-             AND dbnum = 7997 AND reason = 'renamed' AND sesno >= 12 GROUP ALL;"
+            "SELECT count() AS n FROM (SELECT id FROM datacenter_delete WHERE zone_refno IN [pe:7997_5, pe:7997_6] \
+             AND dbnum = 7997 AND reason = 'renamed' AND sesno >= 12) GROUP ALL;"
         );
 
         let timed = DeleteRecordFilter {
@@ -796,9 +801,9 @@ mod tests {
         };
         assert_eq!(
             timed.count_sql(),
-            "SELECT count() AS n FROM datacenter_delete WHERE sesno_time != NONE \
+            "SELECT count() AS n FROM (SELECT id FROM datacenter_delete WHERE sesno_time != NONE \
              AND <datetime> sesno_time >= d'2026-09-20T16:00:00Z' \
-             AND <datetime> sesno_time < d'2026-09-21T16:00:00Z' GROUP ALL;",
+             AND <datetime> sesno_time < d'2026-09-21T16:00:00Z') GROUP ALL;",
             "时间界换成 UTC 字面量；空值守卫排在转换之前"
         );
 
@@ -1009,6 +1014,55 @@ mod tests {
             .take(0)
             .expect("count rows");
         assert_eq!(still[0].n, 3, "读者不删行，同一 refno 只保留首次事件");
+    }
+
+    /// 按 ZONE 过滤（`zone_refno` 建了索引）再翻页：每行正好出现一次、顺序和一次取全一样——这个单字段
+    /// 索引上排序分页实测是对的（`pe_dbnum_noun` 那个坑出在复合索引上），这里钉住。总数要算上 ZONE 以外的
+    /// 条件：`count() … GROUP ALL` 命中这个索引时会丢掉索引键以外的条件（见 `common.surql` 里那段注释）。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn zone_filtered_pages_and_totals_follow_every_condition() {
+        let db = seeded().await;
+        // 记录号越大 sesno 越小：按索引（记录号）顺序截前几行就会拿错
+        for i in 1..=12u64 {
+            db.query(render_datacenter_delete_insert_ignore(&DatacenterDeleteRecord {
+                refno: refu(100 + i),
+                name: "/Z",
+                noun: "BRAN",
+                zone: Some(refu(5)),
+                dbnum: 7997,
+                sesno: 100 - i as u32,
+                sesno_time: None,
+                reason: "deleted",
+            }))
+            .await
+            .expect("insert ignore transport")
+            .check()
+            .expect("insert ignore");
+        }
+        let zone = |start: usize, limit: usize| DeleteRecordFilter {
+            zone_refnos: vec![refu(5)],
+            start,
+            limit,
+            ..Default::default()
+        };
+        let whole = list_delete_records(&db, &zone(0, 100)).await.expect("list zone");
+        assert_eq!(whole.total, 13, "ZONE 5 下这 12 行加 /A-OLD");
+        let expected: Vec<String> = whole.items.iter().map(|row| row.refno.clone()).collect();
+        assert_eq!(expected.len(), 13);
+        let mut walked = Vec::new();
+        for start in (0..13).step_by(5) {
+            let page = list_delete_records(&db, &zone(start, 5)).await.expect("list page");
+            walked.extend(page.items.into_iter().map(|row| row.refno));
+        }
+        assert_eq!(walked, expected, "每页 5 行翻完要和一次取全一样");
+
+        let deleted = DeleteRecordFilter {
+            zone_refnos: vec![refu(5)],
+            reason: Some(DeleteReason::Deleted),
+            ..Default::default()
+        };
+        let page = list_delete_records(&db, &deleted).await.expect("list deleted");
+        assert_eq!((page.total, page.items.len()), (12, 12), "/A-OLD 是 renamed，总数也不算它");
     }
 
     /// 时间界按真实时刻比、不按文本比；`[from, to)` 半开；带了时间界时 `sesno_time` 为空的行不出，

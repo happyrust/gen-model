@@ -172,6 +172,22 @@ pub struct BackendHealth {
     pub room_rule: Option<RoomRule>,
     /// 最近一次「重新初始化房间模型」的回执摘要；没做过、或老后端不报。
     pub room_reinit: Option<RoomReinit>,
+    /// 必备数据（SYST 等）启动入库的结论（健康接口 `essential_data.verdict`）：`ready` / `loading` / `failed` / `off`；
+    /// 空串 = 老后端没有这一格。取值同代理协议的 `essential_verdict`。
+    pub essential_verdict: String,
+    /// 后端给的那句原因（最多 600 字）。
+    pub essential_reason: String,
+    /// 逐库的计数；后端没报是 `None`。
+    pub essential_counts: Option<EssentialCounts>,
+}
+
+/// 必备数据逐库的计数（健康接口 `essential_data` 的 `total` / `reached` / `failed` / `behind`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EssentialCounts {
+    pub total: u32,
+    pub reached: u32,
+    pub failed: u32,
+    pub behind: u32,
 }
 
 impl BackendHealth {
@@ -800,7 +816,7 @@ pub struct QueueRowExtra {
     /// `waiting_on` 里已经失败或停跑（出现在队列顶层 `blockers` 里）的库号。
     pub waiting_on_blocked: Vec<u32>,
     pub origin_refno: String,
-    /// `node_generate` / `prerequisite`：队列暂停时照样出队。
+    /// `node_generate` / `essential`（Meta 库首载）/ `prerequisite`：队列暂停时照样出队。
     pub pause_release: String,
     pub prerequisites: Option<PrereqProgress>,
     pub progress: Option<RowProgress>,
@@ -1082,6 +1098,8 @@ pub enum JobKind {
     UpgradeAgent,
     /// 重新初始化房间参照模型。
     RebuildRooms,
+    /// 重新初始化必备数据（Meta 库，ADR-108）。
+    ReinitMeta,
 }
 
 impl JobKind {
@@ -1100,6 +1118,7 @@ impl JobKind {
             JobKind::Rollback => "回到上一版".into(),
             JobKind::UpgradeAgent => "升级代理".into(),
             JobKind::RebuildRooms => "重新初始化房间模型".into(),
+            JobKind::ReinitMeta => "重新初始化必备数据".into(),
         }
     }
 

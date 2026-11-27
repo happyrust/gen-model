@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "agent_version": "0.1.0",
+  "state": "ok",
+  "reason": "",
+  "version": "surrealdb-2.1.4",
+  "ns": "1516",
+  "db": "AvevaMarineSample",
+  "viewer_ready": true,
+  "write_allowed": true,
+  "tables": 118
+}

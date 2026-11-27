@@ -256,6 +256,7 @@ impl Watcher {
             Command::RestartService(s) => ("重启服务", Some(JobKind::Restart(*s))),
             Command::Init { .. } => ("生成模型", Some(JobKind::Init)),
             Command::RebuildRooms => ("重新初始化房间模型", Some(JobKind::RebuildRooms)),
+            Command::ReinitMeta { .. } => ("重新初始化必备数据", Some(JobKind::ReinitMeta)),
             Command::Doctor => ("自检", Some(JobKind::Doctor)),
             Command::Configure(_) => ("改配置", Some(JobKind::Configure)),
             Command::PreviewUpdate(_) | Command::IncrementalUpdate(_) => ("增量更新", None),
@@ -523,6 +524,7 @@ fn backend_health(j: &Json) -> BackendHealth {
         ..Default::default()
     };
     crate::json::RoomSnap::from_health(j).apply(&mut health);
+    crate::json::EssentialSnap::from_health(j).apply(&mut health);
     health
 }
 

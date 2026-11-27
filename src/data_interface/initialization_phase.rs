@@ -598,6 +598,12 @@ impl InitializationCoordinator {
         std::mem::take(&mut state.needs_rescan)
     }
 
+    /// 只看不取：队列暂停时 worker 据此决定要不要做换阶段重扫，取走留给重扫本身
+    /// （[`Self::take_rescan_requested`]）。
+    pub fn rescan_requested(&self) -> bool {
+        self.state().needs_rescan
+    }
+
     /// 相取自 `blocker` 自己：一条阻断的相与它的肇事者是同一件事的两半，分两个
     /// 参数传就允许它们对不上。
     pub fn mark_failed(&self, epoch_id: u64, blocker: PhaseBlocker) {
@@ -2047,6 +2053,20 @@ mod tests {
         assert_eq!(snap.status, "data_ready");
         assert!(snap.data_ready);
         assert!(!design_to_none.take_rescan_requested());
+    }
+
+    /// ADR-107：暂停中 worker 只看一眼「要不要换阶段重扫」，真去重扫的那一轮才取走。
+    #[test]
+    fn a_requested_rescan_can_be_seen_without_taking_it() {
+        let meta_to_none = coordinator();
+        let epoch = meta_to_none.begin_discovery();
+        meta_to_none.install_manifest(epoch, [DataPhase::Meta], false, []);
+        assert!(!meta_to_none.rescan_requested(), "meta 还没跑完，不该重扫");
+        meta_to_none.reconcile_pending(epoch, []);
+        assert!(meta_to_none.rescan_requested());
+        assert!(meta_to_none.rescan_requested(), "看一眼不取走");
+        assert!(meta_to_none.take_rescan_requested());
+        assert!(!meta_to_none.rescan_requested());
     }
 
     /// GitHub #167：文件事件快道只核对本轮变了的那几份文件，它的 blocker 是**局部**

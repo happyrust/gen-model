@@ -1,0 +1,79 @@
+# #rooms-rule-panel
+<div class="cfg-section-box" id="rooms-rule-panel" style="margin:#px#">
+  <div class="cfg-section-title" style="display:flex;justify-content:space-between;align-items:center;gap:#px;flex-wrap:wrap">
+    <span>
+      "房间规则配置（无需重新部署，改完可先预览，满意后保存并重新初始化）"
+    <label class="check" style="font-weight:#">
+      <input checked="" id="rm-room-enabled" type="checkbox" .value="on" .checked=true>
+      <span>
+        "启用房间模型"
+  <div class="preset-row" style="margin-top:#px">
+    <span class="card-note" style="align-self:center">
+      "快捷预设："
+    <button class="btn-sm" id="rm-preset-rm" type="button">
+      "标准 -RM 模式（FRMW · 如 R#）"
+    <button class="btn-sm" id="rm-preset-r-code" type="button">
+      "-R- 编码模式（FRMW · 如 UJA#·#）"
+  <div class="form-grid" style="margin-top:#px">
+    <label for="rm-room-keywords">
+      "房间名称关键字"
+    <input id="rm-room-keywords" placeholder="如 -RM、-R-（多个用逗号隔开）" type="text" .value="-RM">
+    <label for="rm-room-noun">
+      "房间节点类型"
+    <input id="rm-room-noun" list="cfg-room-noun-list" placeholder="如 FRMW、SBFR" type="text" .value="FRMW">
+    <label for="rm-room-panel-depth">
+      "面板搜索层数"
+    <input id="rm-room-panel-depth" max="#" min="#" placeholder="#~#，如 #" type="number" .value="#">
+    <label for="rm-room-extract-rule">
+      "房间号提取正则"
+    <input id="rm-room-extract-rule" placeholder="留空按 - 分割取最后一段；填正则如 -R-([^-]+) 或 ([A-Z#-#]+·\\d+)（有捕获组取第 # 组）" type="text" .value="">
+    <label for="rm-room-name-rule">
+      "房间号命名正则"
+    <input id="rm-room-name-rule" placeholder="如 ^[A-Z]\\d{#}$ 或 ^[A-Z#-#]+·\\d+$；留空表示不校验房间号" type="text" .value="^[A-Z]\\d{#}$">
+    <div class="field-msg" id="rm-room-note">
+      "后端当前生效：节点类型 FRMW；房间号须为 # 位大写字母加 # 位数字，如 R#；面板取房间节点下第 # 层。修改房间规则无需重新部署，保存后点「保存并重新初始化房间模型」即可按新规则重建。"
+  <div class="form-actions" style="margin-top:#px">
+    <button id="rm-btn-room-preview" type="button">
+      "预览房间号"
+    <button id="rm-btn-room-save" type="button">
+      "保存房间规则"
+    <button class="primary" id="rm-btn-room-save-reinit" type="button">
+      "保存并重新初始化房间模型"
+    <button class="ghost" type="button">
+      "刷新房间数据"
+    <button class="ghost" id="rm-btn-open-plantui" type="button">
+      "打开 plant-ui 房间树 ↗"
+    <span class="field-msg form-msg ok" id="rm-room-save-msg" role="status">
+      "预览完成：共命中 # 间房（不改动现行规则）"
+  <div class="cfg-section-box" id="rm-room-preview" style="margin-top:#px">
+    <div class="cfg-section-title" style="display:flex;justify-content:space-between;align-items:center;gap:#px">
+      <span id="rm-room-preview-summary">
+        "预览：候选 FRMW 节点 # 个 → 含关键字（-RM）# 个 → 提取并合规 # 间房"
+      <button class="btn-sm ghost" type="button">
+        "收起"
+    <div class="short table-scroll" style="max-height:#px">
+      <table class="cfg-drift-table">
+        <thead>
+          <tr>
+            <th>
+              "节点名称"
+            <th>
+              "提取的房间号"
+            <th class="num">
+              "面板数"
+            <th>
+              "状态"
+        <tbody id="rm-room-preview-body">
+          <tr>
+            <td class="cell-mono">
+              "/#RX-RM#-R#"
+            <td class="cell-mono">
+              <button class="cell-mono link-btn" data-tip="在 plant-ui 房间树中打开" type="button">
+                <strong>
+                  "R#"
+                "↗"
+            <td class="num">
+              "#"
+            <td>
+              <span class="ok st-pill">
+                "匹配"

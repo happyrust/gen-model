@@ -768,6 +768,10 @@ fn busy_reason(busy: &stack_cli::BusyCheck) -> String {
 /// 检查：每个启用的服务都在跑且 `ok`，后端自报健康 `ok`，库版本对得上。
 ///
 /// 「连续两份」用 `check_secs` 里的两次采样实现（间隔 3 秒），不依赖面板的节奏。
+///
+/// 必备数据（SYST 等，ADR-110）：后端每次启动都要先把它们入到文件的最新会话。后端报了这一格、结论还是「在入库」时
+/// 不判——健康状态说的还不是最后的样子，接着等；结论是「没有全部入库」时不算通过，原因用后端给的那一句。老后端
+/// 不报这一格，照原来的判。
 fn check_services(p: &Plan, env: &dyn Env, expect_running: bool) -> Check {
     if !expect_running {
         return Check::Ok;
@@ -781,7 +785,9 @@ fn check_services(p: &Plan, env: &dyn Env, expect_running: bool) -> Check {
             let backend = s.backend.as_ref();
             let backend_ok = backend.map(|b| b.status == "ok").unwrap_or(false);
             let storage_ok = backend.map(|b| b.storage_caught_up).unwrap_or(true);
-            if bad.is_empty() && backend_ok && storage_ok {
+            let essential_loading = backend.is_some_and(|b| b.essential_loading());
+            let essential_failed = backend.is_some_and(|b| b.essential_failed());
+            if bad.is_empty() && backend_ok && storage_ok && !essential_loading && !essential_failed {
                 stable += 1;
                 if stable >= 2 {
                     return Check::Ok;
@@ -790,6 +796,11 @@ fn check_services(p: &Plan, env: &dyn Env, expect_running: bool) -> Check {
                 stable = 0;
                 last_why = if !bad.is_empty() {
                     format!("{} 没起来", bad.join("、"))
+                } else if essential_failed {
+                    let reason = backend.map(|b| b.essential_reason.as_str()).filter(|r| !r.is_empty()).unwrap_or("后端没有给出原因");
+                    format!("必备数据（SYST 等）没有全部入库：{reason}")
+                } else if essential_loading {
+                    "必备数据（SYST 等）还在入库，没等到结论".into()
                 } else if !backend_ok {
                     format!("后端自报健康是 {}", backend.map(|b| b.status.as_str()).unwrap_or("（没有）"))
                 } else {
@@ -1556,6 +1567,85 @@ mod tests {
         assert!(hist.contains("\"failed_step\":\"down\""), "{hist}");
         // 日志收了尾：代理重启以后不会把它当成没做完的升级再处理一遍
         assert!(recover(&root, &env).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 快照一份一份地给（最后一份一直重复）：用来表达「后端起来以后必备数据先是在入库，过一会儿才出结论」。
+    struct SeqEnv {
+        snaps: RefCell<Vec<StackState>>,
+        asked: RefCell<usize>,
+    }
+
+    impl SeqEnv {
+        fn new(snaps: Vec<StackState>) -> SeqEnv {
+            SeqEnv { snaps: RefCell::new(snaps), asked: RefCell::new(0) }
+        }
+    }
+
+    impl Env for SeqEnv {
+        fn snapshot(&self) -> Option<StackState> {
+            *self.asked.borrow_mut() += 1;
+            let mut snaps = self.snaps.borrow_mut();
+            if snaps.len() > 1 { Some(snaps.remove(0)) } else { snaps.first().cloned() }
+        }
+        fn stack(&self, _args: &[&str], _on_line: &mut dyn FnMut(&str)) -> anyhow::Result<stack_cli::StackRun> {
+            Ok(stack_cli::StackRun { code: 0, lines: Vec::new() })
+        }
+        fn set_increments(&self, _on: bool) -> Option<bool> {
+            Some(true)
+        }
+        fn line(&self, _text: &str) {}
+        fn sleep(&self, _d: Duration) {}
+    }
+
+    /// 同一份快照，后端报了必备数据的结论。
+    fn essential(mut s: StackState, verdict: &str, reason: &str) -> StackState {
+        let b = s.backend.as_mut().unwrap();
+        b.essential_verdict = verdict.into();
+        b.essential_reason = reason.into();
+        s
+    }
+
+    /// ADR-110：后端每次启动都要先把必备数据（SYST 等）入到文件的最新会话。升级换完文件起服务以后的检查：后端报「还在
+    /// 入库」时不判、接着等（哪怕健康状态已经是 ok），等到结论是「已入库」才数稳定的那两份；一直在入库到时限，说清是
+    /// 没等到结论；结论是「没有全部入库」不算通过，原因用后端给的那一句。老后端不报这一格，照原来的判。
+    #[test]
+    fn check_waits_for_the_essential_data_verdict_and_fails_when_it_did_not_load() {
+        let root = temp_root("essential-check");
+        let mut p = plan(&root, &[], proto::JobKindName::Upgrade);
+        p.check_secs = 1;
+        let ok = || snap(healthy(), "ok", true, 5);
+
+        // 先是在入库（健康状态已经是 ok），第三份起入好了：要等到入好以后的两份才算过。
+        let env = SeqEnv::new(vec![essential(ok(), "loading", "还在入库：SYST 8191（running）"), essential(ok(), "loading", ""), essential(ok(), "ready", "")]);
+        assert_eq!(check_services(&p, &env, true), Check::Ok);
+        assert_eq!(*env.asked.borrow(), 4, "两份在入库的不算数，入好以后再数两份");
+
+        // 一直在入库：等到时限，不算过，说清是没等到结论。
+        let env = SeqEnv::new(vec![essential(ok(), "loading", "还在入库：SYST 8191（running）")]);
+        match check_services(&p, &env, true) {
+            Check::Unhealthy(why) => assert!(why.contains("必备数据") && why.contains("还在入库"), "{why}"),
+            other => panic!("还在入库不该算过: {other:?}"),
+        }
+        assert!(*env.asked.borrow() > 2, "是等到时限的，不是一问就回");
+
+        // 没有全部入库：不算过，原因用后端给的那一句（比「后端自报健康是 degraded」有用）。
+        let failed = essential(snap(healthy(), "degraded", true, 5), "failed", "DICT 5100：入库失败 3 次，已停止自动重试：文件被占用");
+        match check_services(&p, &SeqEnv::new(vec![failed]), true) {
+            Check::Unhealthy(why) => assert!(why.contains("没有全部入库") && why.contains("DICT 5100") && !why.contains("degraded"), "{why}"),
+            other => panic!("没入库不该算过: {other:?}"),
+        }
+        // 健康状态写着 ok 也一样：结论是没入库就不算过；后端没给原因时如实说没给。
+        match check_services(&p, &SeqEnv::new(vec![essential(ok(), "failed", "")]), true) {
+            Check::Unhealthy(why) => assert!(why.contains("没有全部入库") && why.contains("后端没有给出原因"), "{why}"),
+            other => panic!("没入库不该算过: {other:?}"),
+        }
+
+        // 老后端不报这一格、读透形态报 off：照原来的判，两份 ok 就过。
+        let env = SeqEnv::new(vec![ok()]);
+        assert_eq!(check_services(&p, &env, true), Check::Ok);
+        assert_eq!(*env.asked.borrow(), 2);
+        assert_eq!(check_services(&p, &SeqEnv::new(vec![essential(ok(), "off", "读透形态不入库")]), true), Check::Ok);
         let _ = std::fs::remove_dir_all(&root);
     }
 

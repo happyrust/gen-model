@@ -1,0 +1,93 @@
+OK   地址栏带 #token= 打开：令牌取走存进浏览器，地址栏里只擦掉它，别的参数留着  ({"hash":"#keep=1","stored":"walk-bad-token"})
+OK   带来的令牌不对：弹登录框，说登录已失效；焦点在密码框，账号预填 admin  ({"err":"登录已失效或凭据无效，请重新登录","focus":"login-password","user":"admin"})
+OK   要登录时：右上角写「需要令牌」，告警条出现，按钮写「输入令牌…」  ({"t":"需要令牌","btn":"输入令牌…","txt":"拿不到状态：这台服务器要访问令牌。"})
+shot> s01-login.png
+OK   错密码：不放行，框里写明原因  (账号或密码不对)
+eval> 清空密码框: ok
+OK   登录成功：登录框收起，换回来的令牌和账号名存进浏览器，右上角变成「更新于 …」，告警条收起  ({"t":"更新于 14:15:08","tokLen":68})
+OK   登录后：顶栏写站点名，页脚写运行目录和版本，和接口答的一致  ({"top":"AvevaMarineSample","fl":"运行目录 D:\\work\\plant-code\\old\\wt92-dash-vue\\gen-model\\tools\\deploy-dash\\target\\test-run\\mock","fr":"stack 0.4.0 · 代理 0.1.6 · 模拟数据 · 0.1.44（子进程）"})
+OK   侧栏：只有本页所在的这台，选中着；写着站点名、地址和几个服务正常  ({"rows":1,"word":"4/4"})
+OK   只有一个站点：这台服务器下面一条站点清单（就是当前站点，不标「默认」），顶栏没有站点下拉框  ({"kids":["AvevaMarineSample4/4"],"sel":false})
+shot> s02-topbar.png
+shot> s02a-brand.png
+shot> s02b-top-right.png
+shot> s03-sidebar.png
+shot> s04-footer.png
+OK   切到增量任务：只有这一页显示，页签高亮  ({"shown":["queue"],"tab":["queue"],"curView":"queue"})
+OK   切到设计库：只有这一页显示，页签高亮  ({"shown":["dbnums"],"tab":["dbnums"],"curView":"dbnums"})
+OK   切到房间：只有这一页显示，页签高亮  ({"shown":["rooms"],"tab":["rooms"],"curView":"rooms"})
+OK   切到设置：只有这一页显示，页签高亮  ({"shown":["config"],"tab":["config"],"curView":"config"})
+OK   切到任务记录：只有这一页显示，页签高亮  ({"shown":["jobs"],"tab":["jobs"],"curView":"jobs"})
+OK   切回概览：只有这一页显示，页签高亮  ({"shown":["overview"],"tab":["overview"],"curView":"overview"})
+eval> 给 switchView 一个不认识的页名: overview
+OK   不认识的页名：回到概览  (overview)
+OK   切深色：html 带上 dark 类，记进浏览器，按钮图标换成太阳、提示换成「切到浅色」  ({"dark":true,"stored":"dark","ico":"#i-sun","tip":"切到浅色"})
+shot> s05-topbar-dark.png
+shot> s06-sidebar-dark.png
+OK   刷新以后：还是深色，不用再登录，站点清单还在  ({"dark":true,"ico":"#i-sun","modal":false,"conn":"更新于 14:15:23","kids":1})
+OK   切回浅色  ({"dark":false,"stored":"light","ico":"#i-moon","tip":"切到深色"})
+OK   收起侧栏：变窄，记进浏览器，按钮的提示换成「展开站点列表」  ({"collapsed":true,"width":52,"stored":"1","expanded":"false","tip":"展开站点列表（Ctrl+B）"})
+shot> s07-sidebar-collapsed.png
+eval> 按 Ctrl+B: ok
+OK   Ctrl+B：侧栏展开，记进浏览器  ({"collapsed":false,"width":224,"stored":"0","expanded":"true","tip":"收起站点列表（Ctrl+B）"})
+eval> 鼠标移到深浅色按钮上: ok
+OK   鼠标停在按钮上：出提示框，文字就是按钮的 data-tip，落在按钮附近  ({"shown":true,"text":"切到深色","near":true})
+eval> Tip.hide(): ok
+OK   Tip.hide()：提示框收起
+OK   点钥匙按钮：登录框打开，没有报错文字，账号填着上次用的，密码是空的，焦点在密码框  ({"open":true,"err":"","user":"admin","pass":"","focus":"login-password"})
+OK   按 Esc：登录框关掉，焦点回到钥匙按钮  ({"open":false,"focus":"账号登录"})
+eval> 在浏览器里存一台「另一台服务器」：同一个模拟代理换个写法的地址（localhost），带着同一个令牌: http://localhost:18691
+OK   刷新以后：侧栏两行（本页所在的这台选中，另一台没选中，写着别名和地址），顶栏下拉框里多出这一台  ({"rows":["","http://localhost:18691"],"cur":["true",null],"name":"走查二号机","sub":"localhost:18691","opt":"走查二号机 (localhost:18691)","value":"","opts":4})
+OK   巡检：另一台没选中也探测得到，状态字是「几个服务正常」  (4/4)
+shot> s08-sidebar-two-servers.png
+eval> 清掉浏览器记的资源请求: ok
+OK   点侧栏里的另一台：切过去。记进浏览器，下拉框跟着变，这一行高亮，状态重新读到，用的是这一台存着的令牌  ({"stored":"http://localhost:18691","value":"http://localhost:18691","cur":[null,"true"],"conn":"更新于 14:15:36","tok":true,"kids":1})
+OK   切过去以后：状态、代理信息、站点清单都是向这一台要的  ({"status":true,"info":true,"sites":true,"refresh":true})
+eval> 用顶栏的服务器下拉框换回本页所在的这台: 当前面板 (127.0.0.1:18691) | 走查二号机 (localhost:18691) | + 指定服务器 IP… | + 粘贴分享链接导入…
+OK   换回来：当前服务器是本页所在的这台，状态重新读到  ({"stored":"","value":"","cur":["true",null],"conn":"更新于 14:15:39"})
+OK   点另一台的「从列表移除」：先问一句，写明移除的是哪台，焦点在「移除」上  ({"open":true,"title":"从列表移除 localhost:18691？","body":"只是不再在这里显示，那台服务器不受影响。保存在这个浏览器里的令牌会一起删掉。","ok":"移除","cls":"primary","focus":"confirm-ok"})
+shot> s09-confirm-remove.png
+OK   确认以后：侧栏和下拉框里都没有它了，浏览器里存的也删了  ({"open":false,"rows":1,"opts":3,"stored":"[]"})
+eval> 扮一台有两个站点的服务器：站点清单里多答一个 WALK-B，带着这个站点的请求转给默认站点来答；再读一次代理信息: true
+OK   两个站点：侧栏这台服务器下面两条（第一条标「默认」、是当前站点），顶栏出现站点下拉框，默认站点那一项标出来  ({"kids":["","WALK-B"],"tag":[true,false],"active":[true,false],"word":"2/4","wrap":true,"opts":["=AvevaMarineSample（默认）","WALK-B=WALK-B"],"value":"","n":2})
+shot> s10-sidebar-two-sites.png
+shot> s11-topbar-two-sites.png
+OK   点侧栏里的第二个站点：切过去。记进浏览器，顶栏写它的名字，下拉框和侧栏跟着变，状态重新读到  ({"curSite":"WALK-B","stored":"{\"local\":\"WALK-B\"}","top":"WALK-B","value":"WALK-B","active":[false,true],"conn":"更新于 14:15:48"})
+OK   切到第二个站点以后：状态、代理信息、立即刷新的请求路径都带着站点  ({"status":true,"info":true,"refresh":true})
+eval> 用顶栏的站点下拉框换回默认站点: AvevaMarineSample（默认） | WALK-B
+OK   换回默认站点：不再记着第二个站点，侧栏第一条高亮  ({"curSite":"","stored":"{}","active":[true,false],"conn":"更新于 14:15:51"})
+eval> 再换到第二个站点: WALK-B
+eval> 不再替第二个站点答话（带着它的请求原样发给模拟代理，那边没有这个站点），再读一次代理信息: 
+OK   正看着的站点不在了：说明原因，回到默认站点，浏览器里也不再记着它  ({"curSite":"","stored":"{}","toasts":["warn|这台机器上没有叫「WALK-B」的站点。已回到默认站点"]})
+shot> s12-toast-lost-site.png
+eval> 不扮了：站点清单照原样，再读一次代理信息: 2
+OK   又只有一个站点：侧栏一条站点清单，顶栏的站点下拉框收起  ({"kids":1,"wrap":false,"n":1,"conn":"更新于 14:15:58"})
+OK   整段走查没有未捕获的脚本异常  (0 个未捕获异常)
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/#keep=1
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/#keep=1
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/#keep=1
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/#keep=1
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/#keep=1
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/#keep=1
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/info
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/status
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/services/versions
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/logs?source=backend&after=0&max=1&wait=0
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/status?summary=1
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/info
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/auth/login
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/#keep=1
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/#keep=1
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/#keep=1
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/#keep=1
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/#keep=1
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/#keep=1
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/#keep=1
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/#keep=1
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/#keep=1
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/#keep=1
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/#keep=1
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/#keep=1
+[log.error] Failed to load resource: the server responded with a status of 404 (Not Found) http://127.0.0.1:18691/v1/sites/WALK-B/info
+reqlog> 325 个请求记在 D:\work\plant-code\old\wt92-dash-vue\gen-model\tools\deploy-dash\target\test-run\walk-baseline-v4a\walk-shell.reqlog.jsonl
+== 38/38 通过

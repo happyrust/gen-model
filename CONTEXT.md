@@ -272,15 +272,20 @@ _Avoid_: 监听白名单、dbnum 过滤、增量范围（指 MDB 声明范围时
 （`DbOption.toml` 的 `auto_initialize_new_dbnums`，**默认 false**；环境变量
 `AIOS_AUTO_INITIALIZE_NEW_DBNUMS` 双向可压，`serve --auto-initialize-new-dbnums` 单次打开）。全部自动
 发现路（启动重扫 / 周期对账 / watch 文件事件 / scope-refresh / 共享盘重挂）共用 `discover_batch` 里的
-单点判定 `automatic_discovery_admits`：已初始化 ∨ 开关开 ∨ 已在队列，三者皆否才拦（已入队的行不被
-后续重扫撤下——接受了的手动初始化要活过 Meta → Design 清单刷新）。默认形态下新库不入队：重扫收尾
+单点判定 `automatic_discovery_admits`：已初始化 ∨ 开关开 ∨ 已在队列 ∨ Meta 库，四者皆否才拦（已入队的行不被
+后续重扫撤下——接受了的手动初始化要活过 Meta → Design 清单刷新）。默认形态下新的设计库不入队：重扫收尾
 汇总一句、`/health` 点名最近一轮拦下的库（重扫快照，整面覆写、子集补挂只并入）、`/dbnums` 逐行标
-`awaiting_manual_initialization`（按水位现算），由 plant-ui 手动预览 / 执行（`/update/preview` +
+`awaiting_manual_initialization`（按水位现算，与本门同一个判定），由 plant-ui 手动预览 / 执行（`/update/preview` +
 `/update/execute`，不看本门）或规格工具（`bin/initialize_ams_dbnums`）初始化。开着时是历史行为：重扫
 把新库按首次导入自动入队（`needs_initial_load` → `initialize_dbnum_baseline`）。它门的是**冷初始化
 准入**：不是范围（MDB 声明 / 监听限定域）、不是消费（`startup_autorun` / 增量阶段控制）；已初始化库
-的维护（增量窗口、回退重建 Reinitialize、幽灵水位修复）与按需 ensure 一概不归它管；SYS meta 不豁免
-——全新部署由一次手动全范围执行引导（SYS meta 永远随批）。
+的维护（增量窗口、回退重建 Reinitialize、幽灵水位修复）与按需 ensure 一概不归它管。**Meta 库豁免**
+（SYST / DICT / COMM / MISC / GLB / GLOB，2026-11-26 起，ADR-107；此前不豁免，全新部署要靠一次手动全范围执行把它们
+随批带进来）：它们承载 MDB 声明与 UDA 字典，是设计库初始化的前置，站点每次启动重扫都把从没初始化过的那几个
+按首载排进去；队列暂停时这类首载照样出队（行注记 `pause_release = essential`），初始化过的 Meta 库的增量窗口
+仍听暂停；`startup_autorun = false` 的挂起照旧。人在部署面板「项目管理」页点名的 Meta 库重新解析（`Reinitialize` ∧
+`reinit_requested`，2026-11-26 起，ADR-108）队列暂停时也照样出队（行注记 `pause_release = manual_reinit`）；这不归本门管——
+那些库早就初始化过，放行的是人的显式动作。
 _Avoid_: 新库自动初始化开关（当指这道门时，词条以此为准）、初始化白名单、冷启动开关、把 `startup_autorun` 当它用、把它当范围定义
 
 **模型增量类型限定 (Model Incremental Type Scope)**：
