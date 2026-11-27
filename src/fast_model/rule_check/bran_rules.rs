@@ -2230,6 +2230,53 @@ fn finalize_result(
     }
 }
 
+/// 只适用于仪表管线的规则（仪控#24–#30：仪表管坡度与支架）。通风流量计的 `inst-033` 不在其内。
+fn requires_instrument_tubing(rule: &BranRuleSpec) -> bool {
+    matches!(
+        rule.kind,
+        BranRuleKind::InstrumentTubeMinSlope
+            | BranRuleKind::BendFlankingSupports
+            | BranRuleKind::AnchorToFirstSupportRange
+            | BranRuleKind::HorizontalSupportMaxSpan
+            | BranRuleKind::VerticalSupportMaxSpan
+            | BranRuleKind::BendSupportByTemperature
+            | BranRuleKind::DoubleBendSupportPrinciple
+    )
+}
+
+/// 一条 BRAN 的适用范围。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BranScope {
+    /// BRAN 在仪表管线区里（见 [`super::is_instrument_tubing_bran`]）。
+    pub instrument_tubing: bool,
+}
+
+/// 同 [`evaluate_chain`]；不点名规则时按 `scope` 跳过不适用的规则（仪表管专用规则只在仪表管线上跑），
+/// 并在 `warnings` 里点名。显式点名的规则照常跑。
+pub fn evaluate_chain_in_scope(
+    chain: &BranchChain,
+    ids: Option<&[String]>,
+    config: &BranRuleConfig,
+    scope: BranScope,
+) -> BranRuleCheckResponse {
+    if ids.is_some_and(|ids| !ids.is_empty()) {
+        return evaluate_chain(chain, ids, config);
+    }
+    let (applicable, skipped): (Vec<&BranRuleSpec>, Vec<&BranRuleSpec>) = BRAN_RULES
+        .iter()
+        .partition(|rule| scope.instrument_tubing || !requires_instrument_tubing(rule));
+    let applicable: Vec<String> = applicable.iter().map(|rule| rule.id.to_string()).collect();
+    let mut response = evaluate_chain(chain, Some(&applicable), config);
+    if !skipped.is_empty() {
+        let skipped: Vec<&str> = skipped.iter().map(|rule| rule.id).collect();
+        response.warnings.push(format!(
+            "不在仪表管线区（INSTHB / ITUB）内，仪表管专用规则未运行: {}",
+            skipped.join(", ")
+        ));
+    }
+    response
+}
+
 /// 在一条已建好的 [`BranchChain`] 上运行指定（或全部内置）BRAN 拓扑规则。
 pub fn evaluate_chain(
     chain: &BranchChain,
@@ -4214,5 +4261,41 @@ mod tests {
             evaluate_chain(&chain, Some(&["inst-029".into()]), &cfg200).results[0].violation_total,
             1
         );
+    }
+
+    #[test]
+    fn instrument_tubing_rules_only_run_on_instrument_tubing_by_default() {
+        let chain = build_chain(vec![
+            member("1_1", 0, "ELBO", [0.0, 0.0, 0.0], [100.0, 0.0, 0.0], Some(114.3)),
+            member("1_1~1_2", 1, "TUBI", [100.0, 0.0, 0.0], [350.0, 0.0, 0.0], Some(114.3)),
+            member("1_2", 2, "ELBO", [350.0, 0.0, 0.0], [350.0, 100.0, 0.0], Some(114.3)),
+        ]);
+        let cfg = BranRuleConfig::default();
+        let ids = |res: &BranRuleCheckResponse| res.results.iter().map(|r| r.id).collect::<Vec<_>>();
+        let tubing_only = [
+            "inst-024", "inst-025", "inst-026", "inst-027", "inst-028", "inst-029", "inst-030",
+        ];
+
+        let process = evaluate_chain_in_scope(&chain, None, &cfg, BranScope::default());
+        assert!(ids(&process).iter().all(|id| !tubing_only.contains(id)));
+        assert!(ids(&process).contains(&"inst-033"), "通风流量计规则不属于仪表管专用");
+        assert_eq!(process.rules_run, BRAN_RULES.len() - tubing_only.len());
+        assert!(process.warnings.iter().any(|w| w.contains("inst-025")));
+
+        let tubing = BranScope {
+            instrument_tubing: true,
+        };
+        assert_eq!(
+            evaluate_chain_in_scope(&chain, None, &cfg, tubing).rules_run,
+            BRAN_RULES.len()
+        );
+
+        let explicit = evaluate_chain_in_scope(
+            &chain,
+            Some(&["inst-025".to_string()]),
+            &cfg,
+            BranScope::default(),
+        );
+        assert_eq!(ids(&explicit), vec!["inst-025"], "显式点名的规则照常跑");
     }
 }

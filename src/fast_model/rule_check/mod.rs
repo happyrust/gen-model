@@ -2819,15 +2819,27 @@ fn is_instrument_device(item: &Item, attrs: &dyn ElementAttributes) -> bool {
 /// 仪表管 `ITUB` 判定（#204/#205/#207–#210/#212/#221）：
 /// `INSTHB` 结尾 `SITE` 下以 `ITUB` 结尾的 `ZONE`（无 `SITE` 信息时按 `ZONE` 以 `ITUB` 结尾判定）。
 fn is_instrument_tubing(item: &Item, attrs: &dyn ElementAttributes) -> bool {
-    let bran = bran_of(item, attrs);
-    let Some((_, zone_name)) = ancestor_name_with_bran_fallback(item.refno, bran, "ZONE", attrs)
-    else {
+    is_instrument_tubing_refno(item.refno, bran_of(item, attrs), attrs)
+}
+
+/// BRAN 是否在仪表管线区里（口径同 [`is_instrument_tubing`]）。BRAN 拓扑规则里仪表管专用的几条按它
+/// 圈定适用范围（[`bran_rules::BranScope`]）。
+pub fn is_instrument_tubing_bran(bran: RefU64, attrs: &dyn ElementAttributes) -> bool {
+    is_instrument_tubing_refno(bran, Some(bran), attrs)
+}
+
+fn is_instrument_tubing_refno(
+    refno: RefU64,
+    bran: Option<RefU64>,
+    attrs: &dyn ElementAttributes,
+) -> bool {
+    let Some((_, zone_name)) = ancestor_name_with_bran_fallback(refno, bran, "ZONE", attrs) else {
         return false;
     };
     if !zone_name.trim().to_ascii_uppercase().ends_with("ITUB") {
         return false;
     }
-    match ancestor_name_with_bran_fallback(item.refno, bran, "SITE", attrs) {
+    match ancestor_name_with_bran_fallback(refno, bran, "SITE", attrs) {
         Some((_, site_name)) => site_name.trim().to_ascii_uppercase().ends_with("INSTHB"),
         None => true,
     }
@@ -6338,5 +6350,18 @@ mod tests {
         assert!(!rule_needs_equipment(rule_by_id("layout-001")));
         assert!(all_nouns(&[rule_by_id("elec-014")]).is_none());
         assert!(all_nouns(&[rule_by_id("layout-001")]).is_some());
+    }
+
+    #[test]
+    fn instrument_tubing_bran_follows_insthb_site_and_itub_zone() {
+        let mut stub = attrs();
+        stub.ancestors
+            .insert((RefU64(9000), "ZONE"), (RefU64(80), "/1RCP-ITUB".to_string()));
+        stub.ancestors
+            .insert((RefU64(9000), "SITE"), (RefU64(81), "/1RCP-INSTHB".to_string()));
+        stub.ancestors
+            .insert((RefU64(9001), "ZONE"), (RefU64(82), "/1RCP-PIPE".to_string()));
+        assert!(is_instrument_tubing_bran(RefU64(9000), &stub));
+        assert!(!is_instrument_tubing_bran(RefU64(9001), &stub));
     }
 }

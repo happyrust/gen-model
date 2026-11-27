@@ -3503,6 +3503,7 @@ pub async fn rule_check_bran_rules(
 
 /// GET /api/v1/rule-check/bran/run?refno=<bran>[&rules=hyd-007,hyd-002-3] —
 /// 对单条 BRAN 拓扑链执行表驱动规则校验并输出违规清单与高亮定位 refno。
+/// 不点名规则时，仪表管专用的几条（仪控#24–#30）只在仪表管线（INSTHB / ITUB 区）上跑。
 pub async fn rule_check_bran_run(
     State(state): State<AppState>,
     Query(request): Query<RuleCheckReq>,
@@ -3537,11 +3538,24 @@ pub async fn rule_check_bran_run(
     let chain = rule_check::bran::BranchChain::from_query(branch, &query.result)
         .map_err(|message| SpatialApiError::from(ApiError::precondition(message)))?;
     let config = rule_check::bran_rules::BranRuleConfig::default();
-    Ok(Json(rule_check::bran_rules::evaluate_chain(
-        &chain,
-        ids.as_deref(),
-        &config,
-    )))
+    // 读不到属性面就不知道是不是仪表管线：照旧全跑，不按范围跳过。
+    let scope = match state.direct_tree.get().await {
+        Ok(service) => tokio::task::spawn_blocking(move || rule_check::bran_rules::BranScope {
+            instrument_tubing: rule_check::is_instrument_tubing_bran(branch, service.as_ref()),
+        })
+        .await
+        .ok(),
+        Err(_) => None,
+    };
+    Ok(Json(match scope {
+        Some(scope) => rule_check::bran_rules::evaluate_chain_in_scope(
+            &chain,
+            ids.as_deref(),
+            &config,
+            scope,
+        ),
+        None => rule_check::bran_rules::evaluate_chain(&chain, ids.as_deref(), &config),
+    }))
 }
 
 /// GET /api/v1/rule-check/rooms — 房间语义自检（GitHub #177）：
