@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use e3d_io::refno::RefNo;
 
-use crate::data_interface::batch_scheduler::{DiscoveredBatch, RegenRoot};
+use crate::data_interface::batch_scheduler::{BatchFile, DiscoveredBatch, RegenRoot};
 use crate::data_interface::generation_root::{GenerationRoot, refno_to_e3d};
 use crate::data_interface::model_source::SourceVersion;
 use crate::data_interface::structural_connection::roots_on_owner_chain;
@@ -128,26 +128,20 @@ pub(crate) fn model_only_batch(
     regen_roots: Vec<RegenRoot>,
 ) -> DiscoveredBatch {
     let latest = version.sesno as i32;
-    DiscoveredBatch {
-        project,
-        dbnum: version.dbnum,
-        db_type: version.db_type.clone(),
-        phase: crate::data_interface::initialization_phase::DataPhase::Design,
-        epoch_id: 0,
-        intent: crate::data_interface::batch_queue::BatchIntent::ModelOnly,
-        model_start_sesno: Some(latest),
-        file_name: crate::data_interface::project_paths::logical_file_name(&version.file)
-            .unwrap_or_default(),
-        path: version.file.clone(),
-        applied_sesno: latest,
-        file_latest_sesno: latest,
-        previous_observed_sesno: latest,
-        first_pending_sesno_time: None,
-        file_latest_sesno_time: version.session_time.clone(),
-        reinit_requested: false,
+    DiscoveredBatch::roots_only(
+        BatchFile {
+            project,
+            dbnum: version.dbnum,
+            db_type: version.db_type.clone(),
+            file_name: crate::data_interface::project_paths::logical_file_name(&version.file)
+                .unwrap_or_default(),
+            path: version.file.clone(),
+        },
+        latest,
+        version.session_time.clone(),
         regen_roots,
-        catalogue_stamps: BTreeMap::new(),
-    }
+        BTreeMap::new(),
+    )
 }
 
 /// I/O：在 `dbnum` 的 `DbSet@target_sesno` 上把元素折成根——`build_set` + `scan_index` + 根枚举，与

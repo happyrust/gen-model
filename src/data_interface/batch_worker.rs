@@ -3695,9 +3695,9 @@ fn room_generation_stamp_of(
 
 /// 「整库重排的 ModelOnly」：起点模型水位为 0 / 缺席，`DbSet@T` 上的每一个根都在本任务重算。
 /// 库级目录落款（ADR-079）与 durable 侧房间就绪承诺（ADR-073 D14）共用这一句资格判定。
+/// 判据本身写在队列行上（[`FrozenBatch::is_whole_library_rebuild`]），和把起点填成 0 的构造函数放在一起。
 fn whole_library_model_only(job: &FrozenBatch) -> bool {
-    job.intent == crate::data_interface::batch_queue::BatchIntent::ModelOnly
-        && job.model_start_sesno.is_none_or(|floor| floor <= 0)
+    job.is_whole_library_rebuild()
 }
 
 /// 本任务成了要盖的库级目录落款（ADR-079：随 `gen_root` 退役，逐根的 `published_model_target.catalogue`
@@ -4254,27 +4254,11 @@ fn window_remainder_batch(
     committed_end_sesno: i32,
     file_latest_sesno: i32,
 ) -> crate::data_interface::batch_scheduler::DiscoveredBatch {
-    crate::data_interface::batch_scheduler::DiscoveredBatch {
-        project: job.project.clone(),
-        dbnum: job.dbnum,
-        db_type: job.db_type.clone(),
-        phase: job.phase,
-        epoch_id: job.epoch_id,
-        intent: job.intent,
-        model_start_sesno: job.model_start_sesno,
-        path: job.path.clone(),
-        file_name: job.file_name.clone(),
-        applied_sesno: committed_end_sesno,
+    crate::data_interface::batch_scheduler::DiscoveredBatch::remainder_of(
+        job,
+        committed_end_sesno,
         file_latest_sesno,
-        previous_observed_sesno: job.previous_observed_sesno,
-        first_pending_sesno_time: None,
-        file_latest_sesno_time: None,
-        // 余量是同一条重建的续跑：人说过要清库的话跟着走（清库本身在首段已经做完，
-        // 续跑的冻结点若仍判无异常也不会再清——applied 已非 0，走的是增量分支）。
-        reinit_requested: job.reinit_requested,
-        regen_roots: job.regen_roots.clone(),
-        catalogue_stamps: job.catalogue_stamps.clone(),
-    }
+    )
 }
 
 /// 截断窗口的余量排回队列（ADR-017 拆窗）。不指望下一轮重扫——那要等一个
@@ -6263,26 +6247,25 @@ async fn schedule_frozen_source_replacement(
             first,
             replacement_end,
         );
-    let found = crate::data_interface::batch_scheduler::DiscoveredBatch {
-        project: job.project.clone(),
-        dbnum: job.dbnum,
-        db_type: replacement.db_type().to_string(),
-        phase: job.phase,
-        epoch_id: job.epoch_id,
-        intent: crate::data_interface::batch_queue::BatchIntent::Reinitialize,
-        model_start_sesno: Some(0),
-        path: job.path.clone(),
-        file_name: job.file_name.clone(),
-        applied_sesno: 0,
-        file_latest_sesno: replacement_end,
-        previous_observed_sesno: 0,
-        first_pending_sesno_time,
-        file_latest_sesno_time,
+    let found = crate::data_interface::batch_scheduler::DiscoveredBatch::reinitialize(
+        crate::data_interface::batch_scheduler::BatchFile {
+            project: job.project.clone(),
+            dbnum: job.dbnum,
+            db_type: replacement.db_type().to_string(),
+            path: job.path.clone(),
+            file_name: job.file_name.clone(),
+        },
+        crate::data_interface::batch_scheduler::BatchWindow {
+            applied_sesno: 0,
+            file_latest_sesno: replacement_end,
+            previous_observed_sesno: 0,
+            first_pending_sesno_time,
+            file_latest_sesno_time,
+        },
         // 文件被替换：这是检出的重建，不是人点的。
-        reinit_requested: false,
-        regen_roots: Vec::new(),
-        catalogue_stamps: std::collections::BTreeMap::new(),
-    };
+        false,
+    )
+    .behind(job);
     let outcome = scheduler.enqueue(registry, &found, false);
     scheduler.record_frozen_source(job.dbnum, false, replacement.commit_token_json()?);
     Ok(Some(format!(
@@ -7155,17 +7138,31 @@ mod tests {
 
     /// 资格判定只有一处：库级目录落款与 durable 侧房间就绪承诺共用 [`whole_library_model_only`]，
     /// 两边不许各写一遍「起点为 0 的 ModelOnly」——写岔了就会出现「落款盖了、房间代号没盖」这种
-    /// 半截承诺，而它在库上看不出来。
+    /// 半截承诺，而它在库上看不出来。判据本身写在队列行上（`FrozenBatch::is_whole_library_rebuild`），
+    /// 和把起点填成 0 的构造函数放在一起；worker 只问，不自己再写一遍。
     #[test]
     fn the_whole_library_eligibility_is_decided_in_one_place() {
         let source = include_str!("batch_worker.rs")
             .split_once("\n#[cfg(test)]")
             .expect("production code precedes the test modules")
             .0;
+        let scheduler = include_str!("batch_scheduler.rs")
+            .split_once("\n#[cfg(test)]")
+            .expect("production code precedes the test module")
+            .0;
         assert_eq!(
-            source.matches("model_start_sesno.is_none_or").count(),
+            scheduler.matches("model_start_sesno.is_none_or").count(),
             1,
             "「起点为 0 的 ModelOnly」这句判据只许有一处定义"
+        );
+        assert_eq!(
+            source.matches("model_start_sesno.is_none_or").count(),
+            0,
+            "worker 不自己再写一遍这句判据"
+        );
+        assert!(
+            source.contains("job.is_whole_library_rebuild()"),
+            "worker 的资格判定问的是队列行"
         );
         for caller in ["fn task_catalogue_stamps", "fn task_room_generation_stamp"] {
             let body = source

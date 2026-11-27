@@ -166,28 +166,17 @@ fn schedule_reinitialize(
             marker.dbnum
         );
     }
-    let path = std::path::PathBuf::from(&state.file_path);
-    let intent = crate::data_interface::write_state::recovery_batch_intent(marker.intent);
-    let applied = state.applied_sesno.max(0);
-    let found = crate::data_interface::batch_scheduler::DiscoveredBatch {
-        project: state.owner_project.clone(),
-        dbnum: marker.dbnum,
-        db_type: state.db_type.clone(),
-        phase: crate::data_interface::initialization_phase::DataPhase::of_db_type(&state.db_type),
-        epoch_id: 0,
-        intent,
-        model_start_sesno: None,
-        path,
-        file_name: state.file_name.clone(),
-        applied_sesno: applied,
-        file_latest_sesno: marker.end_sesno.max(applied),
-        previous_observed_sesno: applied,
-        first_pending_sesno_time: None,
-        file_latest_sesno_time: None,
-        reinit_requested: false,
-        regen_roots: Vec::new(),
-        catalogue_stamps: BTreeMap::new(),
-    };
+    let found = crate::data_interface::batch_scheduler::DiscoveredBatch::recover_interrupted_write(
+        crate::data_interface::batch_scheduler::BatchFile {
+            project: state.owner_project.clone(),
+            dbnum: marker.dbnum,
+            db_type: state.db_type.clone(),
+            path: std::path::PathBuf::from(&state.file_path),
+            file_name: state.file_name.clone(),
+        },
+        state.applied_sesno.max(0),
+        marker,
+    );
     let outcome = crate::data_interface::batch_scheduler::BatchScheduler::global().enqueue(
         crate::data_interface::task_registry::TaskRegistry::global(),
         &found,
@@ -562,29 +551,24 @@ async fn reconcile_model_coverage_at_startup_inner() -> StartupCoverage {
         }
         windows += 1;
         let model_start_sesno = recovery.model_start_sesno;
-        let found = crate::data_interface::batch_scheduler::DiscoveredBatch {
-            project: state.owner_project.clone(),
-            dbnum,
-            db_type: state.db_type.clone(),
-            phase: crate::data_interface::initialization_phase::DataPhase::Design,
-            epoch_id: 0,
-            intent: crate::data_interface::batch_queue::BatchIntent::ModelOnly,
-            model_start_sesno: Some(model_start_sesno),
-            path: source.file.clone(),
-            file_name: source
-                .file
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| state.file_name.clone()),
-            applied_sesno: state.applied_sesno,
-            file_latest_sesno: state.applied_sesno,
-            previous_observed_sesno: state.applied_sesno,
-            first_pending_sesno_time: None,
-            file_latest_sesno_time: state.applied_sesno_time.clone(),
-            reinit_requested: false,
-            regen_roots: Vec::new(),
-            catalogue_stamps: BTreeMap::new(),
-        };
+        let found = crate::data_interface::batch_scheduler::DiscoveredBatch::model_catch_up(
+            crate::data_interface::batch_scheduler::BatchFile {
+                project: state.owner_project.clone(),
+                dbnum,
+                db_type: state.db_type.clone(),
+                path: source.file.clone(),
+                file_name: source
+                    .file
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| state.file_name.clone()),
+            },
+            model_start_sesno,
+            crate::data_interface::batch_scheduler::BatchWindow::pinned(
+                state.applied_sesno,
+                state.applied_sesno_time.clone(),
+            ),
+        );
         let outcome = crate::data_interface::batch_scheduler::BatchScheduler::global().enqueue(
             crate::data_interface::task_registry::TaskRegistry::global(),
             &found,
@@ -891,29 +875,24 @@ pub(crate) async fn reconcile_model_catch_up_for(
             continue;
         }
         let model_start_sesno = plan.model_start_sesno;
-        let found = crate::data_interface::batch_scheduler::DiscoveredBatch {
-            project: state.owner_project.clone(),
-            dbnum,
-            db_type: state.db_type.clone(),
-            phase: crate::data_interface::initialization_phase::DataPhase::Design,
-            epoch_id: 0,
-            intent: crate::data_interface::batch_queue::BatchIntent::ModelOnly,
-            model_start_sesno: Some(model_start_sesno),
-            path: source.file.clone(),
-            file_name: source
-                .file
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| state.file_name.clone()),
-            applied_sesno: state.applied_sesno,
-            file_latest_sesno: state.applied_sesno,
-            previous_observed_sesno: state.applied_sesno,
-            first_pending_sesno_time: None,
-            file_latest_sesno_time: state.applied_sesno_time.clone(),
-            reinit_requested: false,
-            regen_roots: Vec::new(),
-            catalogue_stamps: BTreeMap::new(),
-        };
+        let found = crate::data_interface::batch_scheduler::DiscoveredBatch::model_catch_up(
+            crate::data_interface::batch_scheduler::BatchFile {
+                project: state.owner_project.clone(),
+                dbnum,
+                db_type: state.db_type.clone(),
+                path: source.file.clone(),
+                file_name: source
+                    .file
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| state.file_name.clone()),
+            },
+            model_start_sesno,
+            crate::data_interface::batch_scheduler::BatchWindow::pinned(
+                state.applied_sesno,
+                state.applied_sesno_time.clone(),
+            ),
+        );
         let outcome = crate::data_interface::batch_scheduler::BatchScheduler::global().enqueue(
             crate::data_interface::task_registry::TaskRegistry::global(),
             &found,

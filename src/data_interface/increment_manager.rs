@@ -4816,7 +4816,7 @@ mod tests {
             .find("queued_applied = 0")
             .expect("幽灵水位必须提升为首次导入形状");
         let intent = body
-            .find("BatchIntent::ApplyWindow")
+            .find("DiscoveredBatch::apply_window(")
             .expect("幽灵水位按首次导入窗口入队");
         assert!(
             read < backing && backing < credential && credential < promote && promote < intent,
@@ -10166,26 +10166,24 @@ impl AiosDBManager {
             )
         })
         .await;
-        crate::data_interface::batch_scheduler::DiscoveredBatch {
-            project: project.to_string(),
-            dbnum: db_num,
-            db_type: db_type.to_string(),
-            phase: crate::data_interface::initialization_phase::DataPhase::of_db_type(db_type),
-            epoch_id: 0,
-            intent: crate::data_interface::batch_queue::BatchIntent::Reinitialize,
-            model_start_sesno: Some(0),
-            path: path.to_path_buf(),
-            file_name,
-            applied_sesno: 0,
-            file_latest_sesno,
-            previous_observed_sesno,
-            first_pending_sesno_time,
-            file_latest_sesno_time,
+        crate::data_interface::batch_scheduler::DiscoveredBatch::reinitialize(
+            crate::data_interface::batch_scheduler::BatchFile {
+                project: project.to_string(),
+                dbnum: db_num,
+                db_type: db_type.to_string(),
+                path: path.to_path_buf(),
+                file_name,
+            },
+            crate::data_interface::batch_scheduler::BatchWindow {
+                applied_sesno: 0,
+                file_latest_sesno,
+                previous_observed_sesno,
+                first_pending_sesno_time,
+                file_latest_sesno_time,
+            },
             // 回退检出的重建：不是人点的（人工重新解析走 manual_update 那条入队路）。
-            reinit_requested: false,
-            regen_roots: Vec::new(),
-            catalogue_stamps: std::collections::BTreeMap::new(),
-        }
+            false,
+        )
     }
 
     /// 一次发现的公共判定：读水位、比会话号，需要更新则给出待入队批次。
@@ -10279,25 +10277,22 @@ impl AiosDBManager {
         })
         .await;
         Ok(DiscoveryOutcome::Batch(
-            crate::data_interface::batch_scheduler::DiscoveredBatch {
-                project: project.to_string(),
-                dbnum: db_num,
-                db_type: db_type.to_string(),
-                phase: crate::data_interface::initialization_phase::DataPhase::of_db_type(db_type),
-                epoch_id: 0,
-                intent: crate::data_interface::batch_queue::BatchIntent::ApplyWindow,
-                model_start_sesno: None,
-                path: path.to_path_buf(),
-                file_name: file_name.to_string(),
-                applied_sesno: queued_applied,
-                file_latest_sesno,
-                previous_observed_sesno,
-                first_pending_sesno_time,
-                file_latest_sesno_time,
-                reinit_requested: false,
-                regen_roots: Vec::new(),
-                catalogue_stamps: std::collections::BTreeMap::new(),
-            },
+            crate::data_interface::batch_scheduler::DiscoveredBatch::apply_window(
+                crate::data_interface::batch_scheduler::BatchFile {
+                    project: project.to_string(),
+                    dbnum: db_num,
+                    db_type: db_type.to_string(),
+                    path: path.to_path_buf(),
+                    file_name: file_name.to_string(),
+                },
+                crate::data_interface::batch_scheduler::BatchWindow {
+                    applied_sesno: queued_applied,
+                    file_latest_sesno,
+                    previous_observed_sesno,
+                    first_pending_sesno_time,
+                    file_latest_sesno_time,
+                },
+            ),
         ))
     }
 
@@ -10692,25 +10687,22 @@ impl AiosDBManager {
         })
         .await;
         Ok(DiscoveryOutcome::Batch(
-            crate::data_interface::batch_scheduler::DiscoveredBatch {
-                project: project.to_string(),
-                dbnum: db_num,
-                db_type: db_type.to_string(),
-                phase: crate::data_interface::initialization_phase::DataPhase::of_db_type(db_type),
-                epoch_id: 0,
-                intent: crate::data_interface::batch_queue::BatchIntent::ApplyWindow,
-                model_start_sesno: None,
-                path: path.to_path_buf(),
-                file_name,
-                applied_sesno: queued_applied,
-                file_latest_sesno,
-                previous_observed_sesno,
-                first_pending_sesno_time,
-                file_latest_sesno_time,
-                reinit_requested: false,
-                regen_roots: Vec::new(),
-                catalogue_stamps: std::collections::BTreeMap::new(),
-            },
+            crate::data_interface::batch_scheduler::DiscoveredBatch::apply_window(
+                crate::data_interface::batch_scheduler::BatchFile {
+                    project: project.to_string(),
+                    dbnum: db_num,
+                    db_type: db_type.to_string(),
+                    path: path.to_path_buf(),
+                    file_name,
+                },
+                crate::data_interface::batch_scheduler::BatchWindow {
+                    applied_sesno: queued_applied,
+                    file_latest_sesno,
+                    previous_observed_sesno,
+                    first_pending_sesno_time,
+                    file_latest_sesno_time,
+                },
+            ),
         ))
     }
 

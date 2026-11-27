@@ -5573,7 +5573,7 @@ impl AiosDBManager {
     ) -> ManualEnqueueReceipt {
         use crate::data_interface::batch_queue::{BatchIntent, Enqueued};
         use crate::data_interface::batch_scheduler::{
-            BatchScheduler, BlockedDbnum, DiscoveredBatch,
+            BatchFile, BatchScheduler, BatchWindow, BlockedDbnum, DiscoveredBatch,
         };
         use crate::data_interface::task_registry::TaskRegistry;
 
@@ -5951,29 +5951,25 @@ impl AiosDBManager {
             if source.is_manual() {
                 crate::data_interface::batch_worker::reset_batch_failure(dbnum);
             }
-            to_enqueue.push(DiscoveredBatch {
+            let batch_file = BatchFile {
                 project: cand.project.clone(),
                 dbnum,
                 db_type: cand.db_type.clone(),
-                phase: crate::data_interface::initialization_phase::DataPhase::of_db_type(
-                    &cand.db_type,
-                ),
-                // 圈后开了 epoch 再盖章。
-                epoch_id: 0,
-                intent,
-                model_start_sesno: (intent
-                    == crate::data_interface::batch_queue::BatchIntent::Reinitialize)
-                    .then_some(0),
                 path: cand.path.clone(),
                 file_name: cand.file_name.clone(),
+            };
+            let batch_window = BatchWindow {
                 applied_sesno: applied,
                 file_latest_sesno: cand.file_latest_sesno,
-                reinit_requested,
                 previous_observed_sesno,
                 first_pending_sesno_time,
                 file_latest_sesno_time,
-                regen_roots: Vec::new(),
-                catalogue_stamps: std::collections::BTreeMap::new(),
+            };
+            // 圈里只收集：构造函数给的章是 0，圈后开了 epoch 再盖。
+            to_enqueue.push(if intent == BatchIntent::Reinitialize {
+                DiscoveredBatch::reinitialize(batch_file, batch_window, reinit_requested)
+            } else {
+                DiscoveredBatch::apply_window(batch_file, batch_window)
             });
             manifest_phases.push(
                 crate::data_interface::initialization_phase::DataPhase::of_db_type(&cand.db_type),
@@ -6069,8 +6065,10 @@ impl AiosDBManager {
         only_dbnums: Option<&std::collections::BTreeSet<u32>>,
     ) -> anyhow::Result<Vec<StartupRoomQueued>> {
         use anyhow::Context as _;
-        use crate::data_interface::batch_queue::{BatchIntent, Enqueued};
-        use crate::data_interface::batch_scheduler::{BatchScheduler, DiscoveredBatch};
+        use crate::data_interface::batch_queue::Enqueued;
+        use crate::data_interface::batch_scheduler::{
+            BatchFile, BatchScheduler, BatchWindow, DiscoveredBatch,
+        };
         use crate::data_interface::batch_worker::batch_failure_parked;
         use crate::data_interface::dbnum_state::DbnumState;
         use crate::data_interface::frozen_source::FrozenSource;
@@ -6201,25 +6199,25 @@ impl AiosDBManager {
                             applied_sesno + 1,
                             file_latest_sesno,
                         );
-                    to_enqueue.push(DiscoveredBatch {
-                        project,
-                        dbnum,
-                        db_type,
-                        phase: DataPhase::Design,
-                        epoch_id: 0,
-                        intent: BatchIntent::ApplyWindow,
-                        model_start_sesno: None,
-                        path,
-                        file_name,
-                        applied_sesno,
-                        file_latest_sesno,
-                        previous_observed_sesno,
-                        first_pending_sesno_time,
-                        file_latest_sesno_time,
-                        reinit_requested: false,
-                        regen_roots: Vec::new(),
-                        catalogue_stamps: BTreeMap::new(),
-                    });
+                    to_enqueue.push(
+                        DiscoveredBatch::apply_window(
+                            BatchFile {
+                                project,
+                                dbnum,
+                                db_type,
+                                path,
+                                file_name,
+                            },
+                            BatchWindow {
+                                applied_sesno,
+                                file_latest_sesno,
+                                previous_observed_sesno,
+                                first_pending_sesno_time,
+                                file_latest_sesno_time,
+                            },
+                        )
+                        .in_phase(DataPhase::Design),
+                    );
                 }
                 StartupRoomDbnumAction::ModelOnly { model_start_sesno } => {
                     targets.push(StartupRoomQueued {
@@ -6234,25 +6232,23 @@ impl AiosDBManager {
                             model_start_sesno + 1,
                             file_latest_sesno,
                         );
-                    to_enqueue.push(DiscoveredBatch {
-                        project,
-                        dbnum,
-                        db_type,
-                        phase: DataPhase::Design,
-                        epoch_id: 0,
-                        intent: BatchIntent::ModelOnly,
-                        model_start_sesno: Some(model_start_sesno),
-                        path,
-                        file_name,
-                        applied_sesno: applied,
-                        file_latest_sesno,
-                        previous_observed_sesno,
-                        first_pending_sesno_time,
-                        file_latest_sesno_time,
-                        reinit_requested: false,
-                        regen_roots: Vec::new(),
-                        catalogue_stamps: BTreeMap::new(),
-                    });
+                    to_enqueue.push(DiscoveredBatch::model_catch_up(
+                        BatchFile {
+                            project,
+                            dbnum,
+                            db_type,
+                            path,
+                            file_name,
+                        },
+                        model_start_sesno,
+                        BatchWindow {
+                            applied_sesno: applied,
+                            file_latest_sesno,
+                            previous_observed_sesno,
+                            first_pending_sesno_time,
+                            file_latest_sesno_time,
+                        },
+                    ));
                 }
             }
         }
@@ -8754,7 +8750,7 @@ mod tests {
             .find("intent = BatchIntent::Reinitialize;")
             .expect("人工请求改写意图");
         let carry = enqueue_body
-            .rfind("reinit_requested,")
+            .rfind("DiscoveredBatch::reinitialize(batch_file, batch_window, reinit_requested)")
             .expect("标记随 DiscoveredBatch 入队");
         assert!(flag < carry, "先定意图再带标记入队: {enqueue_body}");
 
@@ -8815,7 +8811,7 @@ mod tests {
         let early = at("source.enqueues_nothing(&to_enqueue)");
         let gate = at("epoch_activation_guard();");
         assert!(
-            body.rfind("to_enqueue.push(DiscoveredBatch {").unwrap() < early && early < gate,
+            body.rfind("to_enqueue.push(").unwrap() < early && early < gate,
             "全排或不排的早退在收集完之后、活动闸之前"
         );
         assert!(body[early..gate].contains("return receipt;"));
@@ -8850,9 +8846,7 @@ mod tests {
             .find("epoch_activation_guard();")
             .expect("开 epoch 要在活动闸内");
         let begin = body.find(".begin_discovery()").expect("开 epoch");
-        let last_collect = body
-            .rfind("to_enqueue.push(DiscoveredBatch {")
-            .expect("圈里只收集");
+        let last_collect = body.rfind("to_enqueue.push(").expect("圈里只收集");
         let install = body.find(".install_manifest(").expect("装清单");
         let enqueue = body
             .find("scheduler.enqueue(registry, &found, false)")
@@ -8872,8 +8866,8 @@ mod tests {
             &body[gate..adopt]
         );
         assert!(
-            body[..gate].contains("epoch_id: 0,"),
-            "圈里收集的行先盖 0，圈后统一改章: {body}"
+            body[gate..adopt].contains("found.epoch_id = epoch_id;"),
+            "圈里收集的行章是 0（构造函数给的），圈后统一改章: {body}"
         );
         assert!(
             !body[..gate].contains("scheduler.enqueue("),
