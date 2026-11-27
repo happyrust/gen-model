@@ -829,7 +829,8 @@ mod tests {
         };
         assert_eq!(
             unassigned.count_sql(),
-            "SELECT count() AS n FROM datacenter_delete WHERE zone_refno = NONE AND dbnum = 7997 GROUP ALL;"
+            "SELECT count() AS n FROM (SELECT id FROM datacenter_delete WHERE zone_refno = NONE AND dbnum = 7997) \
+             GROUP ALL;"
         );
         let renamed = DeleteRecordFilter {
             dbnum: Some(7997),
