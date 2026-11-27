@@ -129,10 +129,10 @@ impl ProjectedGeometry {
                 self.world_bounds[0].into(),
                 self.world_bounds[1].into(),
             ),
-            world_trans: Transform::from_matrix(self.world_transform.as_mat4()),
+            world_trans: aios_core::transform_from_mat4(self.world_transform.as_mat4()),
             insts: vec![aios_core::ModelHashInst {
                 geo_hash: self.mesh_id.clone(),
-                transform: Transform::from_matrix(local),
+                transform: aios_core::transform_from_mat4(local),
                 ..Default::default()
             }],
             has_neg: self.tube.is_none() && matches!(&self.shape, ProjectedShape::Baked),

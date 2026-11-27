@@ -24,6 +24,7 @@ use aios_core::parsed_data::{
     SProfileData, SRectData, SannData,
 };
 use aios_core::pdms_types::PdmsGenericType;
+use aios_core::prim_geo::sphere::Sphere;
 use aios_core::prim_geo::spine::{Arc3D, Line3D, Spine3D, SpineCurveType, SweepPath3D};
 use aios_core::prim_geo::wire::CurveType;
 use aios_core::prim_geo::{
@@ -33,7 +34,7 @@ use aios_core::prim_geo::{
 use aios_core::rs_transform::RsTransform;
 use aios_core::shape::pdms_shape::{PlantMesh, RsVec3};
 use aios_core::virtual_hole::HoleEleGeosInfo;
-use aios_core::{RefU64, RefnoEnum};
+use aios_core::{NamedAttrMap, NamedAttrValue, RefU64, RefnoEnum};
 use bevy_transform::prelude::Transform;
 use glam::{DVec3, Quat, Vec2, Vec3};
 use parry3d::bounding_volume::Aabb;
@@ -160,8 +161,13 @@ fn collect() -> Vec<String> {
 
     // ── 记录 id 的输入：Transform / Aabb / 关系体字符串 ──
     for (name, transform) in transforms() {
-        bytes_line!(lines, format!("transform.{name}"), transform);
-        hash_line!(lines, format!("transform.{name}"), transform);
+        // 上游 Bevy 的 `Transform` 没有 rkyv 实现：字节经 `RsTransform` 取，哈希走生产代码用的
+        // `gen_transform_hash`。金标准里这几行是 fork 时代直接对 `Transform` 录的，必须原样对上。
+        bytes_line!(lines, format!("transform.{name}"), RsTransform(transform));
+        lines.push(format!(
+            "hash\ttransform.{name}\t{}",
+            aios_core::gen_transform_hash(&transform)
+        ));
     }
     bytes_line!(lines, "aabb", aabb());
     hash_line!(lines, "aabb", aabb());
@@ -559,6 +565,29 @@ fn collect() -> Vec<String> {
         }
     );
     bytes_line!(lines, "PdmsGeoParam.extrusion", PdmsGeoParam::PrimExtrusion(extrusion.clone()));
+
+    // ── 枚举变体里的向量、属性表 ──
+    let sphere = Sphere {
+        center: Vec3::new(1.0, -2.0, 3.5),
+        radius: 4.25,
+        segments: Some(12),
+    };
+    bytes_line!(lines, "Sphere", sphere.clone());
+    bytes_line!(lines, "PdmsGeoParam.sphere", PdmsGeoParam::PrimSphere(sphere));
+    bytes_line!(
+        lines,
+        "NamedAttrValue.vec3",
+        NamedAttrValue::Vec3Type(Vec3::new(1.0, -2.0, 3.5))
+    );
+    let mut attmap = NamedAttrMap::default();
+    attmap
+        .map
+        .insert("POS".into(), NamedAttrValue::Vec3Type(Vec3::new(10.0, 20.5, -30.25)));
+    attmap
+        .map
+        .insert("NAME".into(), NamedAttrValue::StringType("/PIPE-1".into()));
+    attmap.map.insert("HEIG".into(), NamedAttrValue::F32Type(12.5));
+    bytes_line!(lines, "NamedAttrMap", attmap);
 
     lines
 }

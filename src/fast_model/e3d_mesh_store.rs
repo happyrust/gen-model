@@ -336,22 +336,28 @@ mod tests {
 
     #[test]
     fn checked_mesh_reader_preserves_legacy_archive_bytes_and_rejects_corruption() {
+        // 旧格式里顶点是 glam 0.29 自带的 rkyv 实现归档的，归档类型就是 `Vec3` 本身：三个 f32、4 字节对齐。
+        // glam 0.30 起那份实现换成了 rkyv 0.8，这里改用同布局的 `[f32; 3]` 来代表旧格式；「与 glam 派生的
+        // 那份字节相同」这一层证据由 `tests/rkyv_layout_golden.rs` 的金标准接着守（升级前录的）。
         #[derive(rkyv::Archive, rkyv::Serialize)]
         struct LegacyMesh {
             indices: Vec<u32>,
-            vertices: Vec<glam::Vec3>,
-            normals: Vec<glam::Vec3>,
-            wire_vertices: Vec<Vec<glam::Vec3>>,
+            vertices: Vec<[f32; 3]>,
+            normals: Vec<[f32; 3]>,
+            wire_vertices: Vec<Vec<[f32; 3]>>,
             aabb: Option<parry3d::bounding_volume::Aabb>,
         }
+        let arrays = |points: &[glam::Vec3]| -> Vec<[f32; 3]> {
+            points.iter().map(|point| point.to_array()).collect()
+        };
         let mut mesh = box_mesh();
         mesh.wire_vertices = vec![vec![glam::Vec3::new(-0.0, 2.5, -3.0)], vec![]];
         for with_aabb in [false, true] {
             let legacy = LegacyMesh {
                 indices: mesh.indices.clone(),
-                vertices: mesh.vertices.clone(),
-                normals: mesh.normals.clone(),
-                wire_vertices: mesh.wire_vertices.clone(),
+                vertices: arrays(&mesh.vertices),
+                normals: arrays(&mesh.normals),
+                wire_vertices: mesh.wire_vertices.iter().map(|wire| arrays(wire)).collect(),
                 aabb: if with_aabb { mesh.aabb.clone() } else { None },
             };
             let mut current = mesh.clone();

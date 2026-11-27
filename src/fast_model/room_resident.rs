@@ -110,7 +110,7 @@ impl ResidentPanel {
                 .iter()
                 .map(|inst| aios_core::ModelHashInst {
                     geo_hash: inst.geo_hash.clone(),
-                    transform: Transform::from_matrix(inst.matrix),
+                    transform: aios_core::transform_from_mat4(inst.matrix),
                     ..Default::default()
                 })
                 .collect(),
