@@ -503,6 +503,58 @@ pub fn check_session_pair(file: &Path, dbnum: u32, a: u32, b: u32) -> Result<(),
     Ok(())
 }
 
+/// 批次窗口 `from..=b`（一批增量入库的会话区间）的基准：会话链（旧 → 新）上 `from` 之前最近的那个会话。
+/// `from` 自己不必在链上（区间左端是「水位 + 1」，会话号有空洞时它不是链上的会话）；`b` 要在链上。
+/// 窗口从链首开始（首次导入）时没有基准。
+pub fn window_baseline(chain: &[u32], dbnum: u32, from: u32, b: u32) -> Result<u32, UnitVersionsError> {
+    let Some(end) = chain.iter().position(|sesno| *sesno == b) else {
+        return Err(UnitVersionsError::new(
+            "SESSION_NOT_FOUND",
+            format!("会话 {b} 不在 dbnum {dbnum} 的会话链上"),
+        ));
+    };
+    let start = chain
+        .iter()
+        .position(|sesno| *sesno >= from)
+        .unwrap_or(chain.len());
+    if start > end {
+        return Err(UnitVersionsError::new(
+            "INVALID_VERSION_PAIR",
+            format!("from 必须不晚于 b（链序）：from={from} b={b}"),
+        ));
+    }
+    if start == 0 {
+        return Err(UnitVersionsError::new(
+            "INVALID_VERSION_PAIR",
+            format!("窗口 {from}..={b} 从 dbnum {dbnum} 会话链的第一个会话开始，前面没有可比的基准"),
+        ));
+    }
+    Ok(chain[start - 1])
+}
+
+/// 批次窗口入口：基准取 [`window_baseline`]，其余同显式两会话入口（应答的 `a` 是解出来的基准）。
+pub fn name_diff_window(
+    dbnum: u32,
+    from: u32,
+    b: u32,
+    scope: &[RefNo],
+    query: &NameDiffQuery,
+) -> Result<NameDiffReport, UnitVersionsError> {
+    let service = source_service()
+        .map_err(|e| UnitVersionsError::new("SOURCE_NOT_FOUND", format!("{e:#}")))?;
+    let file = service
+        .source_file(dbnum)
+        .map_err(|e| UnitVersionsError::new("SOURCE_NOT_FOUND", format!("{e:#}")))?
+        .to_path_buf();
+    let chain: Vec<u32> = session_chain(&file)
+        .map_err(|e| UnitVersionsError::new("SESSION_TIME_UNAVAILABLE", format!("{e:#}")))?
+        .iter()
+        .map(|stamp| stamp.sesno)
+        .collect();
+    let a = window_baseline(&chain, dbnum, from, b)?;
+    name_diff_sessions(dbnum, a, b, scope, query)
+}
+
 /// 一次两会话对比（不分页、不筛选）：给缺省入口按基准分组复用。
 #[allow(clippy::too_many_arguments)]
 pub fn compare_sessions(
@@ -794,6 +846,20 @@ mod tests {
         assert_eq!(rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(), vec!["/C", "/D"]);
         assert!(truncated);
         assert_eq!(next.as_deref(), Some("4"));
+    }
+
+    /// 批次窗口的基准是窗口起点之前最近的会话；起点不在链上也解得出；从链首开始的窗口没有基准。
+    #[test]
+    fn window_baseline_is_the_session_just_before_the_window() {
+        let chain = [100, 101, 103, 105];
+        let code = |from: u32, b: u32| window_baseline(&chain, 8000, from, b).map_err(|error| error.code);
+        assert_eq!(code(101, 103), Ok(100));
+        assert_eq!(code(102, 105), Ok(101), "from 不在链上：取它之前最近的会话");
+        assert_eq!(code(105, 105), Ok(103));
+        assert_eq!(code(100, 103), Err("INVALID_VERSION_PAIR"), "窗口从链首开始，没有基准");
+        assert_eq!(code(104, 103), Err("INVALID_VERSION_PAIR"));
+        assert_eq!(code(106, 105), Err("INVALID_VERSION_PAIR"));
+        assert_eq!(code(101, 102), Err("SESSION_NOT_FOUND"), "b 要在链上");
     }
 
     #[test]

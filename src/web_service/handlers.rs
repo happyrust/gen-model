@@ -5907,6 +5907,10 @@ pub struct NameDiffReq {
     pub a: Option<u32>,
     #[serde(default)]
     pub b: Option<u32>,
+    /// 批次窗口的起点会话号：与 `b` 同给 = 窗口入口（一批增量入库的会话区间 `from..=b`），基准取会话链上
+    /// `from` 之前最近的那个会话。不与 `a` 同给。
+    #[serde(default)]
+    pub from: Option<u32>,
     /// 逗号分隔：`added` / `deleted` / `modified` / `unchanged`。
     #[serde(default)]
     pub category: Option<String>,
@@ -5928,11 +5932,13 @@ pub(super) struct NameDiffRequest {
     pub dbnum: u32,
     /// `Some((a, b))` = 显式两会话入口。
     pub sessions: Option<(u32, u32)>,
+    /// `Some((from, b))` = 批次窗口入口。
+    pub window: Option<(u32, u32)>,
     pub scope: Vec<e3d_io::refno::RefNo>,
     pub query: crate::fast_model::name_diff_source::NameDiffQuery,
 }
 
-/// 查询串 → 校验过的请求。缺 `dbnum`、`a` / `b` 只给一个、`category` / `unchanged` / `rows` / `cursor` 写错
+/// 查询串 → 校验过的请求。缺 `dbnum`、`a` / `b` 只给一个、`a` 与 `from` 同给、`from` 没带 `b`、`category` / `unchanged` / `rows` / `cursor` 写错
 /// → 400 `bad_request`；`refno` 解不出 → 400 `INVALID_REFNO`。
 pub(super) fn name_diff_request(
     req: &NameDiffReq,
@@ -5943,12 +5949,16 @@ pub(super) fn name_diff_request(
     let dbnum = req
         .dbnum
         .ok_or_else(|| ApiError::bad_request("缺 dbnum"))?;
-    let sessions = match (req.a, req.b) {
-        (Some(a), Some(b)) => Some((a, b)),
-        (None, None) => None,
+    let (sessions, window) = match (req.a, req.from, req.b) {
+        (Some(a), None, Some(b)) => (Some((a, b)), None),
+        (None, Some(from), Some(b)) => (None, Some((from, b))),
+        (None, None, None) => (None, None),
+        (Some(_), Some(_), _) => {
+            return Err(ApiError::bad_request("a 与 from 只能给一个"));
+        }
         _ => {
             return Err(ApiError::bad_request(
-                "a、b 要么都给（显式两会话），要么都不给（以上一次提资为基准）",
+                "a、b 要么都给（显式两会话），要么都不给（以上一次提资为基准）；批次窗口给 from 和 b",
             ));
         }
     };
@@ -5999,6 +6009,7 @@ pub(super) fn name_diff_request(
     Ok(NameDiffRequest {
         dbnum,
         sessions,
+        window,
         scope,
         query: NameDiffQuery {
             categories,
@@ -6013,7 +6024,8 @@ pub(super) fn name_diff_request(
 /// GET /api/v1/name-diff — 名称口径（ADR-098）：同一个库里按 `NAME` 配对构件、不看参考号，给每个有名构件
 /// 一行（新增 / 删除 / 修改 / 未修改，另标换号）、每个有真实名字的单元一条汇总。
 ///
-/// 给了 `a`、`b` 是显式两会话入口；都不给是缺省入口（#137）：目标取这个库的应用水位（还没入库回 409
+/// 给了 `a`、`b` 是显式两会话入口；给 `from`、`b` 是批次窗口入口（基准取会话链上 `from` 之前最近的会话，部署面板用）；
+/// 都不给是缺省入口（#137）：目标取这个库的应用水位（还没入库回 409
 /// `DB_NOT_INGESTED`），基准逐个单元读提资版本记录与交付删除记录。
 /// 只读、不落库：两侧各钉一个会话读库文件，名称表进进程内缓存。别的库里的同名元素只提示（读 `pe`），
 /// 查不了记一条告警。重 I/O，放 `spawn_blocking`。
@@ -6026,10 +6038,11 @@ pub async fn name_diff(
     let NameDiffRequest {
         dbnum,
         sessions,
+        window,
         scope,
         query,
     } = name_diff_request(&req, raw_query.as_deref())?;
-    let published = match sessions {
+    let published = match sessions.or(window) {
         Some(_) => None,
         None => {
             let applied = crate::data_interface::dbnum_state::DbnumState::applied_sesno_on(
@@ -6054,16 +6067,19 @@ pub async fn name_diff(
             Some((target, ledger))
         }
     };
-    let mut report = tokio::task::spawn_blocking(move || match (sessions, published) {
-        (Some((a, b)), _) => {
+    let mut report = tokio::task::spawn_blocking(move || match (sessions, window, published) {
+        (Some((a, b)), _, _) => {
             crate::fast_model::name_diff_source::name_diff_sessions(dbnum, a, b, &scope, &query)
         }
-        (None, Some((target, ledger))) => {
+        (None, Some((from, b)), _) => {
+            crate::fast_model::name_diff_source::name_diff_window(dbnum, from, b, &scope, &query)
+        }
+        (None, None, Some((target, ledger))) => {
             crate::fast_model::name_diff_published::name_diff_published(
                 dbnum, target, &scope, &query, &ledger,
             )
         }
-        (None, None) => unreachable!("缺省入口一定先读了应用水位与台账"),
+        (None, None, None) => unreachable!("缺省入口一定先读了应用水位与台账"),
     })
     .await
     .map_err(|error| {
@@ -7856,9 +7872,40 @@ mod tests {
             None,
         )
         .expect("no sessions = default entry");
-        assert_eq!(default_entry.sessions, None);
+        assert_eq!((default_entry.sessions, default_entry.window), (None, None));
         assert!(default_entry.query.rows);
         assert_eq!(default_entry.query.unchanged, UnchangedRows::Renumbered);
+
+        let window = name_diff_request(
+            &NameDiffReq {
+                dbnum: Some(8000),
+                from: Some(788),
+                b: Some(790),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("from + b = batch window");
+        assert_eq!((window.sessions, window.window), (None, Some((788, 790))));
+        for bad in [
+            NameDiffReq {
+                dbnum: Some(8000),
+                a: Some(787),
+                from: Some(788),
+                b: Some(790),
+                ..Default::default()
+            },
+            NameDiffReq {
+                dbnum: Some(8000),
+                from: Some(788),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                name_diff_request(&bad, None).expect_err("a 与 from 同给、from 没带 b 都拒绝").status,
+                StatusCode::BAD_REQUEST
+            );
+        }
 
         let reject = |req: NameDiffReq, raw: Option<&str>| {
             name_diff_request(&req, raw).expect_err("rejected")

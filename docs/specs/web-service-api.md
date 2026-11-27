@@ -3396,6 +3396,7 @@ A 时不存在 → `kind: "created"`；B 时不存在 → `"deleted"`；两头�
   | `dbnum` | 是 | 库号 |
   | `refno` | 否 | 范围节点 `a/b`（`a_b` 也收），**可重复、也可逗号分隔**。给上级节点，不逐个列单元；一个名称只要有一侧落在某个节点的子树里就算在范围内。缺省整个库 |
   | `a`、`b` | 否 | 基准会话号、目标会话号。**两个都给 = 显式两会话入口**；只给一个 → 400。两个都不给 = 缺省入口（以上一次提资为基准，见下文 §4.17.1） |
+  | `from` | 否 | **批次窗口入口**（2026-11-27）：与 `b` 同给、不与 `a` 同给。`from..=b` 是一批增量入库的会话区间（任务的 `start_sesno → end_sesno`），基准取会话链上 `from` 之前最近的那个会话（`from` 自己不必在链上），其余同显式两会话入口，应答的 `a` 是解出来的基准。窗口从会话链的第一个会话开始（首次导入）时没有基准，回 400 `INVALID_VERSION_PAIR`。部署面板「增量任务」页的「按名称」一档用它 |
   | `category` | 否 | 只要某几类，逗号分隔：`added` / `deleted` / `modified` / `unchanged`（大小写不敏感）。筛 `rows[]` 与 `units[]`；`counts` 不受影响 |
   | `unchanged` | 否 | 未修改的**行**出不出：`renumbered`（缺省，只出换了号的）/ `all` / `none`。不影响 `units[]` |
   | `rows` | 否 | `1`（缺省）出元素行；`0` 只出单元汇总（rs-server 提资时用），`rows` 为空数组 |
@@ -3468,7 +3469,7 @@ A 时不存在 → `kind: "created"`；B 时不存在 → `"deleted"`；两头�
   | `truncated` / `next_cursor` | `rows[]` 还有下一页 / 下一页的 `cursor` |
   | `stats` | 两侧名称表的元素数、索引差分候选数、逐个比过内容的名称数、各段耗时 |
 
-- 错误（与 §4.15 同族）：400 `bad_request`（缺 `dbnum`、`a` / `b` 只给一个、`category` / `unchanged` / `rows` / `cursor` 写错）、
+- 错误（与 §4.15 同族）：400 `bad_request`（缺 `dbnum`、`a` / `b` 只给一个、`a` 与 `from` 同给、`from` 没带 `b`、`category` / `unchanged` / `rows` / `cursor` 写错）、
   400 `INVALID_REFNO`（`refno` 解不出或不属于 `dbnum`）、400 `INVALID_VERSION_PAIR`（`a` 不在 `b` 之前，按链序）、
   404 `SESSION_NOT_FOUND`（会话不在链上）、404 `REFNO_NOT_FOUND`（范围节点两侧都不存在）、503 `SOURCE_NOT_FOUND` / `SOURCE_CHANGED`、
   504 `COMPUTATION_TIMEOUT`（超过 300 秒）、422 `identity_mismatch`（§3）。
