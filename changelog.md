@@ -1,5 +1,10 @@
 ## 2026-11-27
 
+### 部署面板升至 0.1.8：合入 ADR-110 与 #403/#404 并完成 Vue 版主线全量验收
+
+- **内容**：在 `#389`（Spec 048 Vue 部署面板，含项目管理页 ADR-108 与数据管理页 ADR-109）合入 `refactor` 的基础上，并入 `wt92-dash-vue` 的收口提交（#403 口令隐去关键词、#404 走查基线脱敏、#406 ADR-110 必备数据入库结论与启动放行提示），并将 `deploy-dash` / `deploy-agent` / `deploy-dash-proto` 版本号升至 `0.1.8`。
+- **实测**：独立干净 worktree 全量验证通过——`web-unit.js`、`web-vue`（ESLint / `vue-tsc` / Vitest 1250 条 / `gate.mjs --check`）、`deploy-dash` Rust 工作区单测（915 过 0 失败 3 忽略）、`Run-StackTests.ps1`（pwsh 7 与 PowerShell 5.1 各 114 过）、`webcheck.ps1`、`walk-all.ps1` 全轮走查（除已知 L1 手机宽度与 ADR-110 必备数据状态行外功能/请求/SC-1/SC-8 全过）、`storage-compat.ps1`（`reopen` 与 `reload`）及真实浏览器 9 个页签交互验证（0 控制台错误）。
+
 ### 数据管理写模式审计补齐 E3D 口令属性隐去，走查基线脱敏内网地址（#403、#404）
 
 - **为什么**：（1）数据管理写模式（ADR-109）的 `audit_sql` 复用 `DEFAULT_REDACT_KEYWORDS`，此前未覆盖 E3D 用户表的 `PASS`、`PASEXT`（USER）与 `LCKPSW`（USWL）口令属性；（2）Spec 048 录走查基线与验收记录时将运行机器的两枚内网网卡地址写进了请求记录、文档与三张新建站点向导截图。
