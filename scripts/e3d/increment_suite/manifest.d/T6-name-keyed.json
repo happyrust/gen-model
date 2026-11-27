@@ -8,7 +8,28 @@
   ],
   "setup": "common/setup_8000.mac",
   "teardown": "common/teardown_8000.mac",
+  "probes": [
+    {
+      "macro": "name_keyed/v9_cross_db_same_name_probe.mac",
+      "no_savework": true,
+      "purpose": "语法探针（不存盘，带 ONERROR CONTINUE，入口要带 -AllowErrorLines）：在 db7998 里新建一台名叫 /AIOS-SUITE-EQ-A 的设备（db8000 里已有这个名字），看 E3D 在同一个 MDB 里接不接受跨库重名（#133 V9）。结论写在宏的文件头。"
+    }
+  ],
   "description": "名称口径（ADR-098）的八条验收用例（方案 docs/plans/2026-11-10-name-keyed-increment-dev-plan.md §9.1，gen-model #139）里要新写宏的 4–8，在公共基线 /AIOS-SUITE-8000 上。用例 1–3 用主清单现成的：1 = A07-rename（attr/rename_apply.mac），2 = connect/bran_del_member_apply.mac 之后跑 connect/bran_del_member_restore.mac（取最初与最后两个会话），3 = A01-recreate-same（delete/recreate_same_name_apply.mac）；它们在名称口径下的期望写在本片段的 baseline_cases 里。T3 在自己的语料上有同形的用例（T3-ident / T3-unnamed / T3-meta，见各用例的 t3_counterpart），期望可以对照。expect.name_keyed 是按名称口径（GET /api/v1/name-diff）的期望：explicit 键是「显式两会话入口取哪两个会话」，published 是缺省入口（预置一条旧参考号的版本记录）。真机证据还没有：status 都是 draft，宏没在 E3D 上跑过。",
+  "verified_run": {
+    "date": "2026-11-27",
+    "who": "NAMEKEYED（私有副本 ams，起点 8000=1171；命令行 E3D，不开图形界面）",
+    "backend": "feat/sdr-name 编出来的开发版 0.1.53（提交 a9b2e23dd），独立后端，只读这份私有副本",
+    "baseline_cases": "用例 1：runs/NAMEKEYED/20261127-164405-c1-rename-apply、20261127-164449-c1-rename-restore；用例 2：20261127-164624-c2-bran-apply、20261127-164704-c2-bran-restore；用例 3：20261127-164804-c3-recreate-same",
+    "sessions": "库 8000 会话 1174 → 1217：用例 1 = 1174/1175/1177，用例 2 = 1177/1179/1181，用例 3 = 1181/1182，用例 4 = 1182/1184/1186，用例 5 = 1186/1188/1190，用例 6 = 1190/1192/1194（对照组 1194/1196/1198），用例 7a = 1198/1200/1202/1204，用例 7b = 1204/1206/1208，用例 8a = 1208/1210/1211/1213，用例 8b = 1213/1215/1217",
+    "explicit": "name_keyed/Test-NameKeyedCases.ps1：23 条检查 23 条符合（显式两会话入口；每条腿的行、换号、单元汇总、跳过数）",
+    "published": "缺省入口每条腿跑完当时调一次，应答原文留档；六种基准情形在真库上各有一条（提资时的会话号、指纹里的会话号、没有基准、基准不在会话链上、接替、从未提资）；每次调用前后两张台账逐行相同",
+    "geometry": "name_keyed/Test-NameKeyedGeometry.ps1：7 对 7 对符合（用例 2、3、5 与用例 4 还原后两侧几何去掉参考号逐行相同；用例 4、8a 不同）",
+    "v3": "整条 BRAN 删后同名重建：这条样本支管存着的引用全部指向元件库（HSTU、PSPE、LSTU、SPRE），重建前后逐项相同；没有存着的单元内引用，「指向新成员还是原件」这次没有样本",
+    "v7": "`FUNC UNSET` 在 TTY 上接受；清掉以后与从没设过逐项相同",
+    "v9": "同一个 MDB 里 E3D 拒绝跨库重名：在 db7998 里新建 /AIOS-SUITE-EQ-A（db8000 已有）报 `(41,12) Name /AIOS-SUITE-EQ-A already used.`，新设备没有名字（name_keyed/v9_cross_db_same_name_probe.mac，只试跑；runs/NAMEKEYED/20261127-170035-v9-cross-db-name）",
+    "found": "库自带的元数据元素 /*METABLOB HASH（类型 DBMETA）多数存盘都会变，原先会多出一行 modified；ba0a5da44 起不出行"
+  },
   "baseline_cases": [
     {
       "plan_case": 1,
@@ -79,8 +100,8 @@
           "delivery": "resend"
         }
       },
-      "status": "draft",
-      "evidence": null
+      "status": "verified",
+      "evidence": "runs/NAMEKEYED/20261127-164832-c4-resized-apply、20261127-165010-c4-resized-restore"
     },
     {
       "id": "S3-nk-eqb-recreate-renamed",
@@ -105,8 +126,8 @@
           "delivery": "旧位号删除、新位号首次提资"
         }
       },
-      "status": "draft",
-      "evidence": null
+      "status": "verified",
+      "evidence": "runs/NAMEKEYED/20261127-165033-c5-eqb-apply、20261127-165059-c5-eqb-restore"
     },
     {
       "id": "A1-nk-eqa-func",
@@ -128,9 +149,9 @@
           "delivery": "清单到位且提资不读 FUNC 时 skip"
         }
       },
-      "status": "draft",
-      "evidence": null,
-      "unverified_syntax": "restore 的 `FUNC UNSET`（V7）"
+      "status": "verified",
+      "evidence": "runs/NAMEKEYED/20261127-165140-c6-func-apply、20261127-165210-c6-func-restore；对照组 20261127-165235-c6-desc-apply、20261127-165307-c6-desc-restore",
+      "verified_syntax": "restore 的 `FUNC UNSET`：2026-11-27 TTY 实测接受（V7）；清掉以后与从没设过逐项相同（apply 前 → restore 后未修改）"
     },
     {
       "id": "A4-nk-eqcopy-unnamed-edit",
@@ -148,8 +169,8 @@
           "verify_on_first_run": "第 1 腿日志的 Q MEMB：复制出来的成员确实没有名字"
         }
       },
-      "status": "draft",
-      "evidence": null
+      "status": "verified",
+      "evidence": "runs/NAMEKEYED/20261127-165345-c7a-leg1-copy、20261127-165419-c7a-leg2-edit、20261127-165443-c7a-leg3-restore"
     },
     {
       "id": "S1-nk-equi-unnamed-new",
@@ -167,8 +188,8 @@
           "delivery": "legacy：rs-server 对它的做法与改动前相同"
         }
       },
-      "status": "draft",
-      "evidence": null
+      "status": "verified",
+      "evidence": "runs/NAMEKEYED/20261127-165505-c7b-unnamed-apply、20261127-165525-c7b-unnamed-restore"
     },
     {
       "id": "S1-nk-copyof-box",
@@ -185,8 +206,8 @@
           "explicit_leg2": "前 → 后：这个 BOX 不出行；/AIOS-SUITE-EQ-A modified（第 2 个成员的 XLEN）"
         }
       },
-      "status": "draft",
-      "evidence": null
+      "status": "verified",
+      "evidence": "runs/NAMEKEYED/20261127-165547-c8a-leg1-add、20261127-165608-c8a-leg2-edit、20261127-165631-c8a-leg3-restore"
     },
     {
       "id": "S1-nk-copyof-equi",
@@ -204,8 +225,8 @@
           "delivery": "legacy：rs-server 对它的做法与改动前相同（设备名字含 Copy-of，不发）"
         }
       },
-      "status": "draft",
-      "evidence": null
+      "status": "verified",
+      "evidence": "runs/NAMEKEYED/20261127-165653-c8b-copyof-equi-apply、20261127-165720-c8b-copyof-equi-restore"
     }
   ]
 }
