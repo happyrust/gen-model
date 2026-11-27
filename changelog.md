@@ -8,8 +8,8 @@
   - 后端因此比 `0.1.56` 多出主线一支已有的接口与行为：项目管理页的三个接口（ADR-108）、站点启动即把必备数据放进库里（ADR-107）、异地协同控制面（Spec 046 / 047）、MBD 全标注类型批量端点等，逐项见下面按日期记的各节。
   - 一键部署入口随合并带上发布线的两处：安装包带 PBS 的两张配置表并由入口拷进后端的工作目录（`538690192`；缺一张后端就拒绝重建 PBS 树），`project_hd` 构建的后端补尾随房间码脚本（#397，`db94f31fa`）。`tools/deploy-dash` 在合并前后没有差异。
   - **版本同步**：`gen-model` 升至 `0.1.57`（同步 `Cargo.toml`、`Cargo.lock` 与 `python/aios_client.py` 的 `EXPECTED_SERVER_VERSION`）。
-  - 编译用的几何库与 `0.1.56` 相同（e3d-model `62dee52`）：这一版不换生成器。
-- **验证**：`cargo check --offline --locked --bin aios-database` 通过；`cargo test --lib --offline --locked -- pbs project_meta` 39 过 0 失败；`scripts/stack/tests/Run-StackTests.ps1`（pwsh 7）118 过、3 跳过、1 条没过——`process-live` 的「发 Ctrl+C」那条要有交互控制台，在合并前的 `511215b58` 上用同样的无窗口方式跑也是这一条没过。整包与真机验收记在 r11 的构建清单里。
+  - 编译用的几何库与 `0.1.56` 相同（e3d-model `62dee52`），vendor 三家的构建身份都没变。但本仓版本号本身是生成器指纹的一段（`src/fast_model/generator_identity.rs`），所以从 `0.1.56` 升上来，每个已经初始化的设计库会按 `model_generator_changed` 整库重排一次模型（`ModelOnly`，起点 0）；数据不重新解析，数据库架构版本不变。
+- **验证**：`cargo check --offline --locked --bin aios-database` 通过；`cargo test --lib --offline --locked -- pbs project_meta` 39 过 0 失败；`scripts/stack/tests/Run-StackTests.ps1`（pwsh 7）118 过、3 跳过、1 条没过——`process-live` 的「发 Ctrl+C」那条要有交互控制台，在合并前的 `511215b58` 上用同样的无窗口方式跑也是这一条没过。真机：AMS 验收站点由 `20261127-0.1.56-r10` 原地覆盖升级后，后端自报 `0.1.57`、vendor 三家构建身份与升级前逐字相同、库版本 1 对 1；`/api/v1/project/meta` 200，面板「项目管理」页的接口回 17 个必备数据库、全部已入库；`/api/v1/pbs/roots`、`/api/v1/collab/activity` 200；已初始化的 `7997` 按 `model_generator_changed` 重排 6,772 根、0 失败、任务用时 249 秒，数据水位仍是 517；`stack smoke` 19 项通过。
 
 ## 2026-11-27
 
