@@ -1462,6 +1462,21 @@ function Initialize-BackendFiles($Cfg) {
             if (-not $same) { Copy-Item -LiteralPath $file.FullName -Destination $dest -Force }
         }
     }
+    # 配置表：后端也按「当前目录\resource」读，PBS 重建要的 ssc_level.xlsx、专业分类.xlsx 缺一张就拒绝重建。
+    # 包里放在 resource\ 根下，和函数脚本一样拷过去（只拷有变化的）。
+    $tables = Join-Path $work 'resource'
+    if ($Cfg.Backend.ResourceDir -ine $tables) {
+        New-Dir $tables
+        foreach ($file in @(Get-ChildItem -LiteralPath $Cfg.Backend.ResourceDir -Filter '*.xlsx' -File -ErrorAction SilentlyContinue)) {
+            $dest = Join-Path $tables $file.Name
+            $same = $false
+            if (Test-Path -LiteralPath $dest) {
+                $existing = Get-Item -LiteralPath $dest
+                $same = ($existing.Length -eq $file.Length -and $existing.LastWriteTimeUtc -eq $file.LastWriteTimeUtc)
+            }
+            if (-not $same) { Copy-Item -LiteralPath $file.FullName -Destination $dest -Force }
+        }
+    }
 
     $configFile = $Cfg.Backend.ConfigFile
     if (-not (Test-Path -LiteralPath $configFile)) {
@@ -1739,12 +1754,30 @@ function Show-RsServerPlantUi($Cfg) {
     return $ui.Kind
 }
 
+# 后端二进制是否启用了 project_hd（启动时会重放内置 hd 版 fn::room_code）。
+function Test-BackendUsesHdRoomCode($Cfg) {
+    if (-not $Cfg.Backend.Exe -or -not (Test-Path -LiteralPath $Cfg.Backend.Exe -PathType Leaf)) { return $false }
+    $latin1 = [System.Text.Encoding]::GetEncoding(28591)
+    $marker = $latin1.GetString([System.Text.Encoding]::UTF8.GetBytes('重放内置 hd 版 fn::room_code'))
+    return (Test-FileHasAscii $Cfg.Backend.Exe $marker)
+}
+
 # rs-server 的运行目录。它的配置、资源、静态目录全按「当前目录」找，而且会把当前目录下的
 # assets\ 和 target\ 整个对外提供——所以给它一个干净的目录，里面只有它要的东西。
 function Initialize-RsServerFiles($Cfg) {
     $work = $Cfg.RsServer.WorkDir
     foreach ($dir in $work, (Join-Path $work 'target'), (Join-Path $work 'assets')) { New-Dir $dir }
     [void](Copy-TreeIfChanged (Join-Path $Cfg.RsServer.TemplateDir 'resource') (Join-Path $work 'resource'))
+    # rs-server 连库时按文件名升序加载 resource\surreal\*.surql，fn_query_room_code_hh.surql 排在后面会覆盖同名函数；
+    # 当后端是 project_hd 构建时，在运行目录放一份排在最后的 zz_room_code_active.surql（内容同 hd 版），消除进程启动先后造成的口径漂移。
+    $rsSurqlDir = Join-Path $work 'resource\surreal'
+    $hdSurql = Join-Path $rsSurqlDir 'fn_query_room_code.surql'
+    $activeSurql = Join-Path $rsSurqlDir 'zz_room_code_active.surql'
+    if ((Test-Path -LiteralPath $hdSurql -PathType Leaf) -and (Test-BackendUsesHdRoomCode $Cfg)) {
+        Copy-Item -LiteralPath $hdSurql -Destination $activeSurql -Force
+    } elseif (Test-Path -LiteralPath $activeSurql -PathType Leaf) {
+        Remove-Item -LiteralPath $activeSurql -Force
+    }
     [void](Copy-TreeIfChanged (Join-Path $Cfg.RsServer.TemplateDir 'assets') (Join-Path $work 'assets'))
     Copy-RsServerPlantUi $Cfg
 

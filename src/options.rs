@@ -683,6 +683,14 @@ struct DbOptionExtFields {
     #[serde(default)]
     room_enabled: Option<bool>,
     #[serde(default)]
+    room_noun: Option<String>,
+    #[serde(default)]
+    room_panel_depth: Option<usize>,
+    #[serde(default)]
+    room_name_rule: Option<String>,
+    #[serde(default)]
+    room_extract_rule: Option<String>,
+    #[serde(default)]
     spec_value_rules: Option<Vec<SpecValueRuleConfig>>,
     #[serde(default)]
     mbd_type_rules: Option<MbdTypeRulesConfig>,
@@ -2690,11 +2698,128 @@ fn room_membership_capable() -> bool {
     ROOM_HIERARCHY_COMPILED && room_enabled_configured()
 }
 
+/// 运行期动态覆盖的房间开关：0 = 未覆盖（读 DbOption.toml），1 = 开，2 = 关。
+static RUNTIME_ROOM_ENABLED: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// 运行期动态覆盖的房间认定规则（`PUT /api/v1/rooms/rule` 热更新）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuntimeRoomRuleOverride {
+    pub key_words: Option<Vec<String>>,
+    pub room_noun: Option<String>,
+    pub panel_depth: Option<usize>,
+    /// `Some(None)` = 显式不校验房间号；`Some(Some(pat))` = 使用指定正则；`None` = 不覆盖。
+    pub name_rule: Option<Option<String>>,
+    /// `Some(None)` = 恢复默认提取（按 `-` 分割取最后一段）；`Some(Some(pat))` = 按正则提取；`None` = 不覆盖。
+    pub extract_rule: Option<Option<String>>,
+}
+
+fn runtime_room_rule_slot() -> &'static std::sync::RwLock<RuntimeRoomRuleOverride> {
+    static SLOT: std::sync::OnceLock<std::sync::RwLock<RuntimeRoomRuleOverride>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::RwLock::new(RuntimeRoomRuleOverride::default()))
+}
+
+/// 热更新本进程的房间开关与认定规则（不需要重启后端；随后调用重新初始化房间模型生效）。
+pub fn set_runtime_room_rule(enabled: Option<bool>, next: RuntimeRoomRuleOverride) {
+    if let Some(on) = enabled {
+        RUNTIME_ROOM_ENABLED.store(
+            if on { 1 } else { 2 },
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+    if let Ok(mut guard) = runtime_room_rule_slot().write() {
+        if let Some(words) = next.key_words {
+            guard.key_words = Some(words);
+        }
+        if let Some(noun) = next.room_noun {
+            guard.room_noun = Some(noun);
+        }
+        if let Some(depth) = next.panel_depth {
+            guard.panel_depth = Some(depth);
+        }
+        if let Some(rule) = next.name_rule {
+            guard.name_rule = Some(rule);
+        }
+        if let Some(extract) = next.extract_rule {
+            guard.extract_rule = Some(extract);
+        }
+    }
+}
+
+/// 本进程生效的房间名称关键字：运行期热更新优先，否则读 `DbOption.toml` 的 `room_key_word`。
+pub fn effective_room_key_words(db_option: &aios_core::options::DbOption) -> Vec<String> {
+    if let Ok(guard) = runtime_room_rule_slot().read() {
+        if let Some(words) = &guard.key_words {
+            return words.clone();
+        }
+    }
+    db_option.get_room_key_word()
+}
+
+/// 本进程生效的房间节点类型与面板搜索层数：运行期热更新 > `DbOption.toml` > 编译期默认。
+pub fn effective_room_hierarchy(default_noun: &str, default_depth: usize) -> (String, usize) {
+    let ext = load_ext_fields();
+    let runtime = runtime_room_rule_slot().read().ok();
+    let noun = runtime
+        .as_ref()
+        .and_then(|g| g.room_noun.as_deref())
+        .or(ext.room_noun.as_deref())
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_noun.to_string());
+    let depth = runtime
+        .as_ref()
+        .and_then(|g| g.panel_depth)
+        .or(ext.room_panel_depth)
+        .filter(|&d| (1..=8).contains(&d))
+        .unwrap_or(default_depth);
+    (noun, depth)
+}
+
+/// 本进程生效的房间号命名规则正则：运行期热更新 > `DbOption.toml`（空串表示不校验） > 编译期默认。
+pub fn effective_room_name_rule(default_pattern: Option<&str>) -> Option<String> {
+    if let Ok(guard) = runtime_room_rule_slot().read() {
+        if let Some(rule) = &guard.name_rule {
+            return rule.clone();
+        }
+    }
+    if let Some(raw) = load_ext_fields().room_name_rule.as_deref() {
+        let trimmed = raw.trim();
+        return if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+    default_pattern.map(str::to_string)
+}
+
+/// 本进程生效的房间号提取正则：运行期热更新 > `DbOption.toml` > `None`（默认按 `-` 分割取最后一段）。
+pub fn effective_room_extract_rule() -> Option<String> {
+    if let Ok(guard) = runtime_room_rule_slot().read() {
+        if let Some(rule) = &guard.extract_rule {
+            return rule.clone();
+        }
+    }
+    load_ext_fields()
+        .room_extract_rule
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 /// 本站点有没有房间：`DbOption.toml` 的 `room_enabled`，不写 = 有。工程里根本没有房间的现场写 `false`，
 /// 按「算不了房间」处理，与没编房间层级特性同一条路：常驻房间模型不建、不写房间边、启动不等房间初始化，
 /// 空间树照装。只能往关里拨：写 `true` 与不写一样，没编特性的进程照旧算不了。部署面板的设置页与
 /// 「创建站点」写的就是这个键。
 fn room_enabled_configured() -> bool {
+    match RUNTIME_ROOM_ENABLED.load(std::sync::atomic::Ordering::SeqCst) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
     load_ext_fields().room_enabled != Some(false)
 }
 

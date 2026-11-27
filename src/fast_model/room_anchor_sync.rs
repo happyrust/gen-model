@@ -61,7 +61,7 @@ pub(crate) fn compute_room_code(
             };
             Some(format!("{prefix}-{normalized}"))
         }
-        RoomHierarchy::Hh => {
+        RoomHierarchy::Hh | RoomHierarchy::Custom { .. } => {
             if room_num.is_empty() {
                 None
             } else {
@@ -130,7 +130,7 @@ fn build_anchor_statement_blocks(
 
     for (&panel, &(room_refno, room_num)) in panel_owners {
         let room_name = room_names.get(&room_refno).copied().unwrap_or("");
-        let room_code = compute_room_code(hierarchy, room_name, room_num);
+        let room_code = compute_room_code(hierarchy.clone(), room_name, room_num);
         let (min_z, max_z) = match model.panels.get(&panel) {
             Some(resident) => (
                 Some(resident.world_aabb.mins.z),

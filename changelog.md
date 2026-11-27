@@ -174,6 +174,58 @@
   - `scripts/stack/New-StackRelease.ps1` 去掉文件头重复的 UTF-8 BOM，收 mosquitto 时排除 `Uninstall.exe`。
   - 异地协同拓扑与同步实况（Spec 047）：后端新增进程内在途进度登记 `src/relay/activity.rs`、CBA 克隆按块字节进度回调与回环只读接口 `GET /api/v1/collab/activity`（含发布台账、落盘记录与 `data_batch` 增量任务关联）；部署代理新增 `GET /v1/collab/activity` 转发、模拟数据与能力名 `collab.activity.v1`；网页新增 `j2-collab-topo.js` 与 `j3-collab-live.js`，完成组状态列表/拓扑切换、实时连线动效、五段进度、近 10 分钟时间轴及 4 步组网向导（含实时前置校验与拓扑预览）。
 - **实测**：已在云端独立双站沙盒完成 SC-1 至 SC-10 实测，待按需在跨主机生产网复核。记录：`specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24.md`、`specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24-round2.md`。第二轮 SC-1 正向 10/10（落盘 2.0–4.1 秒、入队 12.8–28.3 秒）、反向 1/1（落盘 1.6 秒、入队 28.5 秒），SC-6 为 200/200（485.5 秒，读错 0，`.incoming` / `.bak` 入队 0），SC-8 双站向导 8 秒收敛，SC-10 端口冲突回 409 `broker_port_taken`、代理重启 0.6 秒拉起 broker。沙盒在同一台云端主机上，双站加双代理，进程只听回环。SC-7、SC-9 以及 SC-10 的整包升级停起没有放进这轮步骤。
+## 0.1.56 — 2026-11-26
+
+### PBS 树后端重建与逐层读取接口、顶层构件根收敛及双前端（`plant3d-web` / `plant-ui` v0.1.16）整包更新
+
+- **为什么**：现场项目需要按工程分解结构（PBS：项目 → 厂房 → 机组 → 厂房号 → 层位 → 层 → 房间 → 专业 → 构件）逐层懒加载浏览三维模型，并与房间树、模型树保持统一的显隐、定位、聚焦与隔离交互。
+- **改**：
+  - **后端 PBS 树重建与查询接口（`gen-model`）**：
+    - 新增 `POST /api/v1/pbs/rebuild`（六段编排，构件段开跑前自动重放 hd 版 `fn::room_code`）与 `/api/v1/health` `pbs` 段。
+    - 新增 `GET /api/v1/pbs/roots`、`GET /api/v1/pbs/children?parent=pbs:<n>`（缺父节点回 `404`）、`GET /api/v1/pbs/ancestors?refno=a_b` 与 `GET /api/v1/pbs/refnos?node=pbs:<n>`（返回全量构件 `refnos` 与顶层构件根 `root_refnos`，大幅收敛整间房模型记录查询次数）。
+    - 一键部署入口 `stack.ps1` 与离线包带齐 `resource/ssc_level.xlsx`、`resource/专业分类.xlsx`。
+  - **双前端同步与整包升级**：
+    - `plant-ui` 升至 `v0.1.16`：合入「PBS 树」dock 页签（ADR-0037：逐层懒加载、实际可见性四态眼睛与只读查询、跨页签选中联动、高分屏窄面板横向滚动、`过滤空节点`、多选批量右键菜单、整树核对告警）与「三维数据提资」（ADR-0036）及帮助/关于版本展示。
+    - `plant3d-web` 同步 `0.2.12-pbs`（PBS 页签与部署状态 PBS 卡片），部署面板升级至 `0.1.7`。
+  - **版本同步**：`gen-model` 升至 `0.1.56`（同步 `Cargo.toml`、`Cargo.lock` 与 `python/aios_client.py` 的 `EXPECTED_SERVER_VERSION`）。
+- **验证**：`gen-model` `web_service::pbs` 11 项单测全绿；`plant-ui` 全量单测与 Clippy 通过；经 AIOS 部署监控面板 + `ego-lite` 真机全链路验收通过。
+
+## 0.1.55 — 2026-11-25
+
+### 房间树空房展示优化与空房过滤、离线部署整包更新
+
+- **为什么**：在现场项目（如 AMS）房间树中，部分拥有边界面板但内部实际没有任何归属构件的房间在展开前仍显示 `>` 展开箭头，点击展开后才发现为 `0 个构件`；同时在房间数量较多时，用户需要一键隐藏空房间以聚焦有效房间。
+- **改**：
+  - **前端房间树（`plant-ui`）**：
+    - `crates/plant-ui-app/src/spatial_api.rs`：房间列表请求 `GET /api/v1/spatial/rooms` 固定携带 `member_counts=1`，直接获取每间房的归属构件数（`member_count`）。
+    - `crates/plant-ui/src/room_tree.rs`：`RoomListItem` 新增 `member_count: Option<u64>`；当 `panel_count == 0` 或 `member_count == Some(0)` 时直接作为叶子节点展示（隐藏 `>` 展开图标，不再发树请求，并在悬停提示面板数与 `0 个构件`）。
+    - `crates/plant-ui/src/workbench/room_tree.rs`、`crates/plant-ui/src/vm.rs`、`crates/plant-ui-app/src/main.rs`：在房间树顶部状态栏新增「过滤空房间」开关（`RoomTreeAction::SetHideEmpty`），一键隐藏无边界面板或 0 构件的空房间。
+  - **版本与整包同步**：`gen-model` 升级至 `0.1.55`（同步 `Cargo.toml`、`Cargo.lock` 与 `python/aios_client.py` 的 `EXPECTED_SERVER_VERSION`），并重新打包发布离线部署包。
+- **验证**：
+  - `plant-ui`：`cargo test -p plant-ui room_tree` 15 项测试全部通过（含新增 `zero_member_room_has_no_expand_arrow_and_hide_empty_filters_both`）；`cargo test -p rs-plant spatial_api` 2 项测试全部通过；WASM 发行包构建通过。
+- **发布方式**：GitHub 仅以源码 Tag `v0.1.55` 发布版本说明（不附带 `.exe` 二进制下载），离线部署整包于本地 `releases/` 目录生成。
+
+## 0.1.54 — 2026-11-24
+
+### 部署面板房间规则热配置、正则提取与实时预览、plant-ui 房间树深链接跳转与增量监控定稿
+
+- **为什么**：现场项目的房间节点命名规范各不相同（如标准 `-RM` 模式 `R972` 与 `-R-` 编码模式 `UJA10·30001` / `UJA12.30101-1`），此前规则固定在编译期与 `DbOption.toml` 中，每次调整都需要改配置并重启/重新部署后端，且无法在重建前预览提取结果。本版将房间规则的配置、实时预览、热更新、一键重新初始化与跳转 `plant-ui` 房间树收口到部署面板，并同步收齐增量监控面板与队列保活的近期修正。
+- **改**：
+  - **后端运行期房间规则与预览接口（`gen-model`）**：
+    - `src/options.rs`：新增 `room_noun`、`room_panel_depth`、`room_name_rule`、`room_extract_rule` 配置字段及运行期热覆盖（`set_runtime_room_rule`、`effective_room_key_words`、`effective_room_hierarchy`、`effective_room_name_rule`、`effective_room_extract_rule`）。
+    - `src/fast_model/`（`room_model.rs`、`room_topology.rs`、`room_resident.rs`、`room_anchor_sync.rs`、`lib.rs`、`data_interface/model_update_plan.rs`）：支持运行期 `RoomHierarchy::Custom` 自定义房间节点类型与面板搜索层数、`RoomNumExtractor` 正则提取房间号（留空默认按 `-` 分割取最后一段；填写正则有第 1 捕获组取第 1 组，否则取整段匹配）及 `RoomNameMatcher` 运行期正则校验。
+    - `src/web_service/`（`mod.rs`、`handlers.rs`）：新增 `GET / PUT /api/v1/rooms/rule`（无需重启进程热更新房间开关与规则）和只读预览接口 `POST /api/v1/rooms/rule/preview`（返回漏斗统计、节点 `refno`、节点名称、提取房间号、面板数与未通过原因）。
+  - **部署监控面板与代理（`tools/deploy-dash` 0.1.6，已合入并完善）**：
+    - 在「房间」Tab 页顶部与「设置 → 后端 → 房间」配置栏新增房间规则热配置面板，支持开关、关键字、节点类型、面板层数、房间号提取正则与命名正则，无需停服或重新部署即可保存并触发重新初始化。
+    - 内置 **标准 `-RM` 模式**（`FRMW` · `-RM` · 提取留空 · `^[A-Z]\d{3}$`）与 **`-R-` 编码模式**（`FRMW` · `-R-` · `-R-([^-]+)` · `^[A-Z0-9]+[·.]\d+$`）一键快捷预设，并提供 **预览房间号** 实时试跑表。
+    - 房间清单与预览表支持一键跳转 `plant-ui` 房间树（`?tab=room_tree&room=<refno>`）；配套 `plant-ui`（`crates/plant-ui-app/src/main.rs`）支持 URL 参数自动切换「房间树」并定位展开对应房间节点。
+  - **版本与基准同步**：基于最新 `origin/refactor`（含 PR #321、#323、#325、#326、#331、#337、#338、#339、#340–#345 及增量监控收口）发布 `0.1.54`，同步升级 `Cargo.toml`、`Cargo.lock` 与 `python/aios_client.py` 的 `EXPECTED_SERVER_VERSION`。
+- **验证**：
+  - `cargo check --lib`（`release/0.1.54` 工作树）编译通过。
+  - `node tools/deploy-dash/web/build/build.js` 与 `node tools/deploy-dash/tests/web-unit.js` 全部通过。
+  - `cargo test --manifest-path tools/deploy-dash/Cargo.toml --workspace` 全部通过。
+  - 本机 AMS（`AvevaMarineSample`）实机验收：E3D TTY 改名 `7997` 房间节点为 `-R-` 格式后，在部署面板完成实时预览、预设切换、免重新部署热保存、重新初始化（`4` 间房全部精准提取 `UJA10.30001` / `UJA10.30002` / `UJA12.30101`）、跳转 `plant-ui` 自动展开房间树，以及增量同步暂停/恢复队列与 7 步阶段进度条验收。
+- **发布方式**：本次仅以源码 Tag `v0.1.54` 在 GitHub 发布版本说明，不附带 `.exe` 二进制下载。
 
 ## 0.1.53 — 2026-11-22
 
