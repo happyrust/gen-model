@@ -428,6 +428,22 @@ async fn logs_after_next_reset_wait_and_redaction() {
     assert!(!r.body.contains("fake-secret-value"));
     assert!(r.json::<proto::LogsResponse>().lines[0].text.contains("已隐去"));
 
+    // 「密码本」不能被当成「密码」误脱敏；但同一行含真实口令关键字仍必须整行隐去
+    script.push(lines(
+        LogSourceName::RsServer,
+        [
+            "已加载电缆密码本 (2 条)".to_string(),
+            "已加载密码本，连接参数 v_password = fake-secret".to_string(),
+        ],
+    ));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let rs_logs = get(addr, "/v1/logs?source=rs_server&after=0").await;
+    let rs_parsed: proto::LogsResponse = rs_logs.json();
+    assert_eq!(rs_parsed.lines.len(), 2);
+    assert_eq!(rs_parsed.lines[0].text, "已加载电缆密码本 (2 条)");
+    assert!(!rs_logs.body.contains("fake-secret"));
+    assert!(rs_parsed.lines[1].text.contains("已隐去"));
+
     // 环满 5,000 行：老游标 → reset，从最老的给起，报告丢了几行
     script.push(lines(LogSourceName::Database, (1..=5010).map(|i| format!("db {i}"))));
     tokio::time::sleep(Duration::from_millis(300)).await;

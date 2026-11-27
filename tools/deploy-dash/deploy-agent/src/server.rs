@@ -95,7 +95,20 @@ impl Logs {
 /// 日志行里含口令一类字样就整行隐去（设计 4.3：隐去在代理端做，账号信息不过网）。
 pub fn redact(text: String, keywords: &[String]) -> String {
     let lower = text.to_lowercase();
-    if keywords.iter().any(|k| !k.is_empty() && lower.contains(&k.to_lowercase())) {
+    // 「密码本」是业务配置名称（电缆/桥架密码本），不能误触发「密码」关键字脱敏。
+    let sanitized_for_password_word = lower.replace("密码本", "");
+    let hit = keywords.iter().any(|k| {
+        if k.is_empty() {
+            return false;
+        }
+        let needle = k.to_lowercase();
+        if needle == "密码" {
+            sanitized_for_password_word.contains(&needle)
+        } else {
+            lower.contains(&needle)
+        }
+    });
+    if hit {
         "（这一行可能含账号信息，已隐去）".to_string()
     } else {
         text
@@ -5013,6 +5026,23 @@ mod create_site_tests {
         let (ok, text) = job_outcome(&job(proto::JobState::Done, Some(2), &"很长".repeat(300)));
         assert!(!ok);
         assert_eq!(text.chars().count(), 200, "太长的截掉");
+    }
+
+    #[test]
+    fn redact_does_not_hide_codebook_word_but_hides_real_password() {
+        let keywords: Vec<String> = crate::config::DEFAULT_REDACT_KEYWORDS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let codebook_ok = "已加载电缆密码本 (2 条)".to_string();
+        assert_eq!(redact(codebook_ok.clone(), &keywords), codebook_ok);
+        let codebook_warn = "[2026-11-27 12:00:00] WARN [startup] 密码本未加载".to_string();
+        assert_eq!(redact(codebook_warn.clone(), &keywords), codebook_warn);
+
+        assert_eq!(redact("连接密码=secret".to_string(), &keywords), "（这一行可能含账号信息，已隐去）");
+        assert_eq!(redact("已加载密码本，连接密码=secret".to_string(), &keywords), "（这一行可能含账号信息，已隐去）");
+        assert_eq!(redact("UPDATE USER:1 SET PASS='x'".to_string(), &keywords), "（这一行可能含账号信息，已隐去）");
+        assert_eq!(redact("v_password = root".to_string(), &keywords), "（这一行可能含账号信息，已隐去）");
     }
 }
 

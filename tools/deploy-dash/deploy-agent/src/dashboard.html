@@ -11899,6 +11899,24 @@ var useLogStore = defineStore("log", () => {
 		logCleared = true;
 		renderLogs(false);
 	}
+	/** 复制当前筛选/搜索后可见的日志行 */
+	async function copyLogs() {
+		const visible = rows.value.filter((ln) => !ln.gap);
+		if (!visible.length) {
+			ui.toast("当前没有可复制的日志", "warn");
+			return;
+		}
+		if (await copyText(visible.map((ln) => {
+			const lv = logLv(ln);
+			return [
+				ln.t || "",
+				logSource.value === "all" ? nameOf(ln.src || "") : "",
+				LOG_LV_WORD[lv],
+				logText(ln, lv)
+			].filter(Boolean).join(" ");
+		}).join("\n"))) ui.toast(`已复制 ${visible.length} 行日志`, "ok");
+		else ui.toast("复制不了：浏览器不让写剪贴板，请手动选中复制", "warn");
+	}
 	/** 切换目标时：旧目标的日志全部丢掉，页面回到「正在读取」 */
 	function resetForTarget() {
 		resetLogs();
@@ -11933,6 +11951,7 @@ var useLogStore = defineStore("log", () => {
 		setLogLevel,
 		togglePauseLog,
 		clearLogs,
+		copyLogs,
 		resetForTarget
 	};
 });
@@ -15612,7 +15631,7 @@ var _hoisted_16$25 = {
 };
 var _hoisted_17$23 = { class: "sub-row" };
 var _hoisted_18$23 = { class: "sub-left" };
-var _hoisted_19$19 = [
+var _hoisted_19$20 = [
 	"aria-checked",
 	"aria-disabled",
 	"data-tip"
@@ -15998,7 +16017,7 @@ var HeroStatusRow_default = /* @__PURE__ */ defineComponent({
 						}, null, 2),
 						_cache[12] || (_cache[12] = createBaseVNode("span", null, "增量同步", -1)),
 						createBaseVNode("span", _hoisted_20$18, toDisplayString(queue.value.desc), 1)
-					], 8, _hoisted_19$19),
+					], 8, _hoisted_19$20),
 					createBaseVNode("button", { onClick: _cache[7] || (_cache[7] = ($event) => unref(ui).switchView("dbnums")) }, "生成模型…"),
 					createBaseVNode("span", _hoisted_21$18, [
 						chips.value.drift ? (openBlock(), createElementBlock("button", {
@@ -20451,7 +20470,7 @@ var _hoisted_15$25 = { class: "top-right" };
 var _hoisted_16$24 = ["data-tip"];
 var _hoisted_17$22 = { value: "" };
 var _hoisted_18$22 = ["value"];
-var _hoisted_19$18 = ["data-tip"];
+var _hoisted_19$19 = ["data-tip"];
 var _hoisted_20$17 = ["value", "disabled"];
 var _hoisted_21$17 = ["data-tip"];
 var _hoisted_22$15 = {
@@ -20635,7 +20654,7 @@ var TopHeader_default = /* @__PURE__ */ defineComponent({
 							value: o.value,
 							disabled: o.gone
 						}, toDisplayString(o.label), 9, _hoisted_20$17);
-					}), 128))], 32)), [[unref(vSelectValue), unref(fleet).curSite]])], 10, _hoisted_19$18),
+					}), 128))], 32)), [[unref(vSelectValue), unref(fleet).curSite]])], 10, _hoisted_19$19),
 					createBaseVNode("button", {
 						"aria-label": "创建站点",
 						"data-tip": "创建站点：给还没配置过的服务器做首次配置，或者在已经有站点的服务器上再建一个",
@@ -20808,7 +20827,7 @@ var _hoisted_15$24 = { class: "select-wrap" };
 var _hoisted_16$23 = ["placeholder"];
 var _hoisted_17$21 = ["placeholder"];
 var _hoisted_18$21 = ["placeholder"];
-var _hoisted_19$17 = {
+var _hoisted_19$18 = {
 	class: "port-grid",
 	role: "group",
 	"aria-labelledby": "site-ports-label"
@@ -21102,7 +21121,7 @@ var CreateSiteModal_default = /* @__PURE__ */ defineComponent({
 								placeholder: unref(v).placeholders.dbPass
 							}, null, 8, _hoisted_18$21),
 							_cache[33] || (_cache[33] = createBaseVNode("label", { id: "site-ports-label" }, "服务端口", -1)),
-							createBaseVNode("div", _hoisted_19$17, [
+							createBaseVNode("div", _hoisted_19$18, [
 								createBaseVNode("input", {
 									id: "site-port-db",
 									ref_key: "portDbEl",
@@ -23768,7 +23787,7 @@ var _hoisted_15$22 = { class: "up-key-row" };
 var _hoisted_16$21 = { class: "cmp-grid" };
 var _hoisted_17$19 = { class: "cmp-card" };
 var _hoisted_18$19 = { id: "up-cur-title" };
-var _hoisted_19$16 = {
+var _hoisted_19$17 = {
 	id: "up-cur-tag",
 	class: "tag-pill"
 };
@@ -24003,7 +24022,7 @@ var UpgradeModal_default = /* @__PURE__ */ defineComponent({
 							class: normalizeClass(unref(v).keyCls),
 							role: "status"
 						}, toDisplayString(unref(v).keyText), 3)]),
-						createBaseVNode("div", _hoisted_16$21, [createBaseVNode("div", _hoisted_17$19, [createBaseVNode("h4", null, [createBaseVNode("span", _hoisted_18$19, toDisplayString(unref(v).curTitle), 1), createBaseVNode("span", _hoisted_19$16, toDisplayString(unref(v).curTag), 1)]), createBaseVNode("div", _hoisted_20$15, [
+						createBaseVNode("div", _hoisted_16$21, [createBaseVNode("div", _hoisted_17$19, [createBaseVNode("h4", null, [createBaseVNode("span", _hoisted_18$19, toDisplayString(unref(v).curTitle), 1), createBaseVNode("span", _hoisted_19$17, toDisplayString(unref(v).curTag), 1)]), createBaseVNode("div", _hoisted_20$15, [
 							_cache[23] || (_cache[23] = createBaseVNode("span", { class: "k" }, "版本号", -1)),
 							createBaseVNode("span", _hoisted_21$15, toDisplayString(unref(v).curVer), 1),
 							_cache[24] || (_cache[24] = createBaseVNode("span", { class: "k" }, "构建 / Commit", -1)),
@@ -24438,7 +24457,7 @@ var _hoisted_15$20 = { class: "collab-acts" };
 var _hoisted_16$19 = { class: "ct-chip-row" };
 var _hoisted_17$17 = { class: "ct-card" };
 var _hoisted_18$17 = { class: "table-scroll" };
-var _hoisted_19$15 = { class: "data-table" };
+var _hoisted_19$16 = { class: "data-table" };
 var _hoisted_20$14 = ["data-collab-project"];
 var _hoisted_21$14 = { class: "cell-mono" };
 var _hoisted_22$12 = { class: "card-note" };
@@ -24677,7 +24696,7 @@ var CollabOverview_default = /* @__PURE__ */ defineComponent({
 							class: "ct-member-chip"
 						}, [createBaseVNode("b", null, toDisplayString(c.name), 1), createTextVNode(" · " + toDisplayString(c.dbs) + toDisplayString(c.onBroker ? " · broker 在这台" : ""), 1)]);
 					}), 128))])], 8, _hoisted_10$27);
-				}), 128))])])) : createCommentVNode("", true), createBaseVNode("section", _hoisted_17$17, [_cache[2] || (_cache[2] = createBaseVNode("div", { class: "ct-card-head" }, [createBaseVNode("h3", { class: "ct-card-title" }, "可组网的工程")], -1)), createBaseVNode("div", _hoisted_18$17, [createBaseVNode("table", _hoisted_19$15, [_cache[1] || (_cache[1] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+				}), 128))])])) : createCommentVNode("", true), createBaseVNode("section", _hoisted_17$17, [_cache[2] || (_cache[2] = createBaseVNode("div", { class: "ct-card-head" }, [createBaseVNode("h3", { class: "ct-card-title" }, "可组网的工程")], -1)), createBaseVNode("div", _hoisted_18$17, [createBaseVNode("table", _hoisted_19$16, [_cache[1] || (_cache[1] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
 					createBaseVNode("th", null, "工程代号"),
 					createBaseVNode("th", null, "站点"),
 					createBaseVNode("th", null, "组"),
@@ -26362,7 +26381,7 @@ var _hoisted_15$19 = ["aria-disabled"];
 var _hoisted_16$18 = ["aria-disabled"];
 var _hoisted_17$16 = ["aria-disabled"];
 var _hoisted_18$16 = ["aria-disabled"];
-var _hoisted_19$14 = { "data-collab-status-banner": "" };
+var _hoisted_19$15 = { "data-collab-status-banner": "" };
 var _hoisted_20$13 = {
 	key: 0,
 	class: "collab-banner collab-banner-warn"
@@ -26616,7 +26635,7 @@ var CollabStatus_default = /* @__PURE__ */ defineComponent({
 						"aria-disabled": v.value.top.dis ? "true" : void 0
 					}, "解散组…", 8, _hoisted_18$16)
 				])])) : createCommentVNode("", true)]),
-				createBaseVNode("div", _hoisted_19$14, [v.value.open && v.value.banner ? (openBlock(), createElementBlock("div", _hoisted_20$13, [createTextVNode("这几台的组定义不一致（最新是 rev " + toDisplayString(v.value.banner) + "）。", 1), _cache[7] || (_cache[7] = createBaseVNode("button", {
+				createBaseVNode("div", _hoisted_19$15, [v.value.open && v.value.banner ? (openBlock(), createElementBlock("div", _hoisted_20$13, [createTextVNode("这几台的组定义不一致（最新是 rev " + toDisplayString(v.value.banner) + "）。", 1), _cache[7] || (_cache[7] = createBaseVNode("button", {
 					type: "button",
 					class: "btn-sm",
 					"data-collab-act": "cover"
@@ -27014,7 +27033,7 @@ var _hoisted_15$18 = { class: "ct-field" };
 var _hoisted_16$17 = ["data-member"];
 var _hoisted_17$15 = ["data-collab-dbs", "data-stamp"];
 var _hoisted_18$15 = ["data-collab-member-err"];
-var _hoisted_19$13 = { class: "ct-side" };
+var _hoisted_19$14 = { class: "ct-side" };
 var _hoisted_20$12 = {
 	class: "ct-card",
 	"data-collab-assign-check": ""
@@ -27136,7 +27155,7 @@ var CollabAssign_default = /* @__PURE__ */ defineComponent({
 						"data-collab-member-err": c.key
 					}, toDisplayString(live.value.issues[c.key]), 11, _hoisted_18$15)
 				])]);
-			}), 128))]), createBaseVNode("div", _hoisted_19$13, [createBaseVNode("section", _hoisted_20$12, [createVNode(CollabCheckBox_default)]), createBaseVNode("section", _hoisted_21$12, [
+			}), 128))]), createBaseVNode("div", _hoisted_19$14, [createBaseVNode("section", _hoisted_20$12, [createVNode(CollabCheckBox_default)]), createBaseVNode("section", _hoisted_21$12, [
 				_cache[3] || (_cache[3] = createBaseVNode("div", { class: "ct-card-head" }, [createBaseVNode("h3", { class: "ct-card-title" }, "将组成的网")], -1)),
 				createBaseVNode("div", _hoisted_22$10, [createBaseVNode("div", {
 					ref_key: "topoHost",
@@ -27399,7 +27418,7 @@ var _hoisted_15$16 = { class: "ct-side" };
 var _hoisted_16$15 = { class: "ct-card" };
 var _hoisted_17$14 = { class: "ct-pad" };
 var _hoisted_18$14 = { class: "ct-op-steps" };
-var _hoisted_19$12 = {
+var _hoisted_19$13 = {
 	key: 0,
 	class: "ct-card"
 };
@@ -27480,7 +27499,7 @@ var CollabPrecheck_default = /* @__PURE__ */ defineComponent({
 				createBaseVNode("li", null, "在 broker 创建或更新账号 " + toDisplayString(v.value.user) + " 并启动", 1),
 				_cache[11] || (_cache[11] = createBaseVNode("li", null, "并发向各成员写配置、写组定义、测 broker、激活", -1)),
 				_cache[12] || (_cache[12] = createBaseVNode("li", null, "轮询等待全组连通与对端收敛（最多 120 秒）", -1))
-			])])]), v.value.fw ? (openBlock(), createElementBlock("section", _hoisted_19$12, [createBaseVNode("div", _hoisted_20$11, [_cache[14] || (_cache[14] = createBaseVNode("h3", { class: "ct-card-title" }, "需放行的端口", -1)), createVNode(CollabBtn_default, {
+			])])]), v.value.fw ? (openBlock(), createElementBlock("section", _hoisted_19$13, [createBaseVNode("div", _hoisted_20$11, [_cache[14] || (_cache[14] = createBaseVNode("h3", { class: "ct-card-title" }, "需放行的端口", -1)), createVNode(CollabBtn_default, {
 				act: "copy-fw",
 				label: "复制命令",
 				kind: "btn-sm"
@@ -28051,7 +28070,7 @@ var _hoisted_17$13 = {
 	"^style": "max-height:260px"
 };
 var _hoisted_18$13 = { class: "cfg-drift-table" };
-var _hoisted_19$11 = { id: "rm-room-preview-body" };
+var _hoisted_19$12 = { id: "rm-room-preview-body" };
 var _hoisted_20$10 = { class: "cell-mono" };
 var _hoisted_21$10 = { class: "cell-mono" };
 var _hoisted_22$8 = ["onClick"];
@@ -28275,7 +28294,7 @@ var RoomRulePanel_default = /* @__PURE__ */ defineComponent({
 					createBaseVNode("th", null, "提取的房间号"),
 					createBaseVNode("th", { class: "num" }, "面板数"),
 					createBaseVNode("th", null, "状态")
-				])], -1)), createBaseVNode("tbody", _hoisted_19$11, [p.value.preview.rows ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [(openBlock(true), createElementBlock(Fragment, null, renderList(p.value.preview.rows, (r, i) => {
+				])], -1)), createBaseVNode("tbody", _hoisted_19$12, [p.value.preview.rows ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [(openBlock(true), createElementBlock(Fragment, null, renderList(p.value.preview.rows, (r, i) => {
 					return openBlock(), createElementBlock("tr", { key: i }, [
 						createBaseVNode("td", _hoisted_20$10, toDisplayString(r.name), 1),
 						createBaseVNode("td", _hoisted_21$10, [!r.ok ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createTextVNode(toDisplayString(r.num), 1)], 64)) : r.refno ? (openBlock(), createElementBlock("button", {
@@ -28472,7 +28491,7 @@ var _hoisted_16$13 = {
 };
 var _hoisted_17$12 = { class: "form-grid" };
 var _hoisted_18$12 = ["placeholder"];
-var _hoisted_19$10 = { class: "cfg-group-head" };
+var _hoisted_19$11 = { class: "cfg-group-head" };
 var _hoisted_20$9 = {
 	class: "svc-ico",
 	"data-cfg-ico": "backend",
@@ -28759,7 +28778,7 @@ var ConfigView_default = /* @__PURE__ */ defineComponent({
 						"data-cfg-grp": "backend",
 						"aria-labelledby": "cfg-grp-backend-t"
 					}, [
-						createBaseVNode("header", _hoisted_19$10, [
+						createBaseVNode("header", _hoisted_19$11, [
 							createBaseVNode("span", _hoisted_20$9, [createVNode(SvcIcon_default, { name: "backend" })]),
 							_cache[13] || (_cache[13] = createBaseVNode("div", { class: "cfg-group-ttl" }, [createBaseVNode("h3", { id: "cfg-grp-backend-t" }, "后端"), createBaseVNode("span", { class: "cfg-group-sub" }, "gen-model 的端口与工程参数，会写进 work/backend/DbOption.toml")], -1)),
 							createBaseVNode("span", _hoisted_21$9, [unref(cfg).groupStates.backend ? (openBlock(), createElementBlock("span", {
@@ -29089,7 +29108,7 @@ var _hoisted_15$12 = ["onClick"];
 var _hoisted_16$12 = ["onClick"];
 var _hoisted_17$11 = ["onClick"];
 var _hoisted_18$11 = ["onClick"];
-var _hoisted_19$9 = {
+var _hoisted_19$10 = {
 	key: 0,
 	class: "db-code db-code-err"
 };
@@ -29197,7 +29216,7 @@ var DbResultPane_default = /* @__PURE__ */ defineComponent({
 								onClick: ($event) => download(i, s)
 							}, "CSV", 8, _hoisted_18$11)) : createCommentVNode("", true)
 						], 64)) : createCommentVNode("", true)
-					]), s.status !== "OK" ? (openBlock(), createElementBlock("pre", _hoisted_19$9, toDisplayString(s.result), 1)) : viewOf(i, s) === "table" && tableRows(s) ? (openBlock(), createBlock(DbTable_default, {
+					]), s.status !== "OK" ? (openBlock(), createElementBlock("pre", _hoisted_19$10, toDisplayString(s.result), 1)) : viewOf(i, s) === "table" && tableRows(s) ? (openBlock(), createBlock(DbTable_default, {
 						key: 1,
 						rows: tableRows(s) || [],
 						columns: unref(columnsOf)(tableRows(s) || []),
@@ -53054,7 +53073,7 @@ var _hoisted_17$10 = {
 	class: "db-favs"
 };
 var _hoisted_18$10 = ["data-tip", "onClick"];
-var _hoisted_19$8 = ["aria-label", "onClick"];
+var _hoisted_19$9 = ["aria-label", "onClick"];
 // src/views/data/DbQueryPane.vue
 var DbQueryPane_default = /* @__PURE__ */ defineComponent({
 	__name: "DbQueryPane",
@@ -53227,7 +53246,7 @@ var DbQueryPane_default = /* @__PURE__ */ defineComponent({
 					}, [createVNode(AppIcon_default, {
 						name: "x",
 						cls: "sm"
-					})], 8, _hoisted_19$8)]);
+					})], 8, _hoisted_19$9)]);
 				}), 128))])) : createCommentVNode("", true),
 				createVNode(DbResultPane_default)
 			]);
@@ -53729,7 +53748,7 @@ var _hoisted_17$9 = {
 	class: "empty-cell bad"
 };
 var _hoisted_18$9 = { key: 1 };
-var _hoisted_19$7 = ["data-db"];
+var _hoisted_19$8 = ["data-db"];
 var _hoisted_20$7 = { class: "col-check" };
 var _hoisted_21$7 = ["checked", "aria-label"];
 var _hoisted_22$6 = { class: "cell-mono" };
@@ -53903,7 +53922,7 @@ var DbnumsView_default = /* @__PURE__ */ defineComponent({
 						createBaseVNode("td", null, toDisplayString(d.name || "—"), 1),
 						createBaseVNode("td", _hoisted_23$6, toDisplayString(d.file_size != null ? unref(fmtFileSize)(d.file_size) : "—"), 1),
 						createBaseVNode("td", null, [d.initialized ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createTextVNode("已生成 · " + toDisplayString(d.pieces || 0) + " 构件", 1)], 64)) : (openBlock(), createElementBlock("span", _hoisted_24$6, "未生成"))])
-					], 10, _hoisted_19$7);
+					], 10, _hoisted_19$8);
 				}), 128)) : (openBlock(), createElementBlock("tr", _hoisted_25$6, [createBaseVNode("td", _hoisted_26$6, toDisplayString(unref(db).design.length ? "没有符合的库" : "这个工程里没有设计库"), 1)]))], 32)])])
 			], 2);
 		};
@@ -54122,7 +54141,7 @@ var _hoisted_15$8 = { class: "cell-wrap" };
 var _hoisted_16$8 = { class: "job-out" };
 var _hoisted_17$8 = { class: "job-out-head" };
 var _hoisted_18$8 = { id: "job-out-title" };
-var _hoisted_19$6 = {
+var _hoisted_19$7 = {
 	key: 1,
 	class: "log-empty"
 };
@@ -54222,7 +54241,7 @@ var JobsView_default = /* @__PURE__ */ defineComponent({
 					ref: outEl,
 					class: "log-scroll",
 					tabindex: "0"
-				}, [unref(jobs).jobOut.phase === "none" ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createTextVNode("点一条任务，在这里看它的输出")], 64)) : unref(jobs).jobOut.phase === "loading" ? (openBlock(), createElementBlock("div", _hoisted_19$6, "正在读取…")) : unref(jobs).jobOut.phase === "error" ? (openBlock(), createElementBlock("div", _hoisted_20$6, "读不到任务 " + toDisplayString(unref(jobs).jobOut.id) + "：" + toDisplayString(unref(jobs).jobOut.err), 1)) : (openBlock(), createElementBlock(Fragment, { key: 3 }, [
+				}, [unref(jobs).jobOut.phase === "none" ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createTextVNode("点一条任务，在这里看它的输出")], 64)) : unref(jobs).jobOut.phase === "loading" ? (openBlock(), createElementBlock("div", _hoisted_19$7, "正在读取…")) : unref(jobs).jobOut.phase === "error" ? (openBlock(), createElementBlock("div", _hoisted_20$6, "读不到任务 " + toDisplayString(unref(jobs).jobOut.id) + "：" + toDisplayString(unref(jobs).jobOut.err), 1)) : (openBlock(), createElementBlock(Fragment, { key: 3 }, [
 					createBaseVNode("div", _hoisted_21$6, [createVNode(JobStateCell_default, { job: unref(jobs).jobOut.job }, null, 8, ["job"]), createBaseVNode("span", null, toDisplayString(unref(jobs).jobOut.bits), 1)]),
 					unref(jobs).jobOut.msg ? (openBlock(), createElementBlock("div", _hoisted_22$5, toDisplayString(unref(jobs).jobOut.msg), 1)) : createCommentVNode("", true),
 					unref(jobs).jobOut.reasons ? (openBlock(), createElementBlock("div", _hoisted_23$5, toDisplayString(unref(jobs).jobOut.reasons), 1)) : createCommentVNode("", true),
@@ -54708,7 +54727,7 @@ var _hoisted_15$7 = {
 var _hoisted_16$7 = { class: "q-bar" };
 var _hoisted_17$7 = { class: "kpi-foot" };
 var _hoisted_18$7 = { id: "kpi-job-f1" };
-var _hoisted_19$5 = { id: "kpi-job-f2" };
+var _hoisted_19$6 = { id: "kpi-job-f2" };
 var _hoisted_20$5 = { class: "kpi-top" };
 var _hoisted_21$5 = ["data-tip"];
 var _hoisted_22$4 = ["data-tip"];
@@ -55048,7 +55067,7 @@ var KpiCardsGrid_default = /* @__PURE__ */ defineComponent({
 						points: jobSpark.value,
 						floor: 3
 					}, null, 8, ["points"])) : createCommentVNode("", true)], 8, _hoisted_14$7),
-					createBaseVNode("div", _hoisted_17$7, [createBaseVNode("span", _hoisted_18$7, toDisplayString(job.value ? job.value.f1 : ""), 1), createBaseVNode("span", _hoisted_19$5, [job.value && job.value.failKind === "list" ? (openBlock(), createElementBlock("button", {
+					createBaseVNode("div", _hoisted_17$7, [createBaseVNode("span", _hoisted_18$7, toDisplayString(job.value ? job.value.f1 : ""), 1), createBaseVNode("span", _hoisted_19$6, [job.value && job.value.failKind === "list" ? (openBlock(), createElementBlock("button", {
 						key: "list" + job.value.failN,
 						type: "button",
 						class: "flag bad",
@@ -55170,17 +55189,18 @@ var _hoisted_7$11 = { class: "log-right" };
 var _hoisted_8$11 = ["data-tip"];
 var _hoisted_9$9 = { class: "search-wrap" };
 var _hoisted_10$7 = ["aria-pressed", "data-tip"];
-var _hoisted_11$7 = { class: "log-body" };
-var _hoisted_12$6 = ["data-i"];
+var _hoisted_11$7 = ["disabled"];
+var _hoisted_12$6 = { class: "log-body" };
 var _hoisted_13$6 = ["data-i"];
-var _hoisted_14$6 = { class: "t" };
-var _hoisted_15$6 = {
+var _hoisted_14$6 = ["data-i"];
+var _hoisted_15$6 = { class: "t" };
+var _hoisted_16$6 = {
 	key: 0,
 	class: "src"
 };
-var _hoisted_16$6 = { class: "lv" };
-var _hoisted_17$6 = { class: "x" };
-var _hoisted_18$6 = { key: 0 };
+var _hoisted_17$6 = { class: "lv" };
+var _hoisted_18$6 = { class: "x" };
+var _hoisted_19$5 = { key: 0 };
 // src/views/overview/LogCard.vue
 var LogCard_default = /* @__PURE__ */ defineComponent({
 	__name: "LogCard",
@@ -55248,7 +55268,7 @@ var LogCard_default = /* @__PURE__ */ defineComponent({
 				class: "panel-card log-card",
 				"aria-label": "日志"
 			}, [createBaseVNode("div", _hoisted_1$13, [createBaseVNode("div", _hoisted_2$13, [
-				_cache[3] || (_cache[3] = createBaseVNode("h2", { class: "card-title" }, "日志", -1)),
+				_cache[4] || (_cache[4] = createBaseVNode("h2", { class: "card-title" }, "日志", -1)),
 				createBaseVNode("div", _hoisted_3$12, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(SOURCES), ([src, name]) => {
 					return openBlock(), createElementBlock("button", {
 						key: src,
@@ -55290,10 +55310,16 @@ var LogCard_default = /* @__PURE__ */ defineComponent({
 					onClick: _cache[0] || (_cache[0] = ($event) => unref(log).togglePauseLog())
 				}, toDisplayString(unref(log).logPaused ? "继续" : "暂停"), 9, _hoisted_10$7),
 				createBaseVNode("button", {
+					id: "btn-log-copy",
+					class: "btn-sm",
+					disabled: !unref(log).rows.length,
+					onClick: _cache[1] || (_cache[1] = ($event) => unref(log).copyLogs())
+				}, "复制", 8, _hoisted_11$7),
+				createBaseVNode("button", {
 					class: "btn-sm ghost",
-					onClick: _cache[1] || (_cache[1] = ($event) => unref(log).clearLogs())
+					onClick: _cache[2] || (_cache[2] = ($event) => unref(log).clearLogs())
 				}, "清空")
-			])]), createBaseVNode("div", _hoisted_11$7, [createBaseVNode("div", {
+			])]), createBaseVNode("div", _hoisted_12$6, [createBaseVNode("div", {
 				id: "log-view",
 				ref_key: "viewEl",
 				ref: viewEl,
@@ -55310,22 +55336,22 @@ var LogCard_default = /* @__PURE__ */ defineComponent({
 					key: 0,
 					class: "log-gap",
 					"data-i": ln.i
-				}, toDisplayString("… 中间有 " + ln.gap + " 行没取 …"), 9, _hoisted_12$6)) : (openBlock(), createElementBlock("div", {
+				}, toDisplayString("… 中间有 " + ln.gap + " 行没取 …"), 9, _hoisted_13$6)) : (openBlock(), createElementBlock("div", {
 					key: 1,
 					class: normalizeClass(["log-line", lvCls(ln)]),
 					"data-i": ln.i
 				}, [
-					createBaseVNode("span", _hoisted_14$6, toDisplayString((ln.t || "") + " "), 1),
-					unref(log).logSource === "all" ? (openBlock(), createElementBlock("span", _hoisted_15$6, toDisplayString(srcName(ln)), 1)) : createCommentVNode("", true),
-					createBaseVNode("span", _hoisted_16$6, toDisplayString(lvWord(ln)), 1),
-					createBaseVNode("span", _hoisted_17$6, [(openBlock(true), createElementBlock(Fragment, null, renderList(parts(ln), (p, k) => {
-						return openBlock(), createElementBlock(Fragment, { key: k }, [p.hit ? (openBlock(), createElementBlock("mark", _hoisted_18$6, toDisplayString(p.t), 1)) : (openBlock(), createElementBlock(Fragment, { key: 1 }, [createTextVNode(toDisplayString(p.t), 1)], 64))], 64);
+					createBaseVNode("span", _hoisted_15$6, toDisplayString((ln.t || "") + " "), 1),
+					unref(log).logSource === "all" ? (openBlock(), createElementBlock("span", _hoisted_16$6, toDisplayString(srcName(ln)), 1)) : createCommentVNode("", true),
+					createBaseVNode("span", _hoisted_17$6, toDisplayString(lvWord(ln)), 1),
+					createBaseVNode("span", _hoisted_18$6, [(openBlock(true), createElementBlock(Fragment, null, renderList(parts(ln), (p, k) => {
+						return openBlock(), createElementBlock(Fragment, { key: k }, [p.hit ? (openBlock(), createElementBlock("mark", _hoisted_19$5, toDisplayString(p.t), 1)) : (openBlock(), createElementBlock(Fragment, { key: 1 }, [createTextVNode(toDisplayString(p.t), 1)], 64))], 64);
 					}), 128))])
-				], 10, _hoisted_13$6))], 64);
+				], 10, _hoisted_14$6))], 64);
 			}), 128))], 544), createBaseVNode("button", {
 				id: "log-jump",
 				class: normalizeClass(["btn-sm log-jump", { hidden: !unref(log).jumpShow }]),
-				onClick: _cache[2] || (_cache[2] = ($event) => unref(log).jumpBottom())
+				onClick: _cache[3] || (_cache[3] = ($event) => unref(log).jumpBottom())
 			}, [unref(log).jumpLabel !== null ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createVNode(AppIcon_default, {
 				name: "down",
 				cls: "sm"

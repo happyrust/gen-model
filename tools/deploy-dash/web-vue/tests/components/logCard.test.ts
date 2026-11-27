@@ -6,6 +6,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { nextTick } from 'vue';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useLogStore } from '../../src/stores/logStore';
+import { useUiStore } from '../../src/stores/uiStore';
 import LogCard from '../../src/views/overview/LogCard.vue';
 
 const json = (body: unknown, status = 200) => ({ status, ok: status >= 200 && status < 300, text: async () => JSON.stringify(body), json: async () => body });
@@ -211,5 +212,30 @@ describe('日志卡片', () => {
     log.focusLog('database');
     await nextTick();
     expect(JSON.stringify(calls) + ' | ' + log.logSource).toBe('[{"block":"nearest","behavior":"auto"}] | database');
+  });
+
+  it('复制：没日志时置灰；点「复制」只复制当前筛选后的可见行并弹出成功提示', async () => {
+    const clip: string[] = [];
+    vi.stubGlobal('navigator', { clipboard: { writeText: async (t: string) => { clip.push(t); } } });
+    const { w, log } = open();
+    const copyBtn = w.find('#btn-log-copy');
+    expect(copyBtn.attributes('disabled')).toBeDefined();
+
+    firstBatch([L('GET /api/ok 200', 'INFO', '10:00:00'), L('WARN: 连接慢了', 'warn', '10:00:01')]);
+    log.startPolling();
+    await settle();
+    expect(copyBtn.attributes('disabled')).toBeUndefined();
+
+    const input = w.find('#log-search');
+    (input.element as HTMLInputElement).value = '连接慢';
+    await input.trigger('input');
+    await vi.advanceTimersByTimeAsync(180);
+    await nextTick();
+
+    await copyBtn.trigger('click');
+    await Promise.resolve();
+    const ui = useUiStore();
+    expect(clip).toEqual(['10:00:01 WARN 连接慢了']);
+    expect(ui.toasts.map((t) => `${t.kind}:${t.text}`)).toContain('ok:已复制 1 行日志');
   });
 });
