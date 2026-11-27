@@ -338,7 +338,8 @@ mod tests {
     /// - `RULE_CHECK_LIVE_RUN_JSON`：run 输出 JSON 文件；
     /// - `RULE_CHECK_LIVE_DB_URL` / `_NS` / `_DB` / `_USER` / `_PASS`：SurrealDB 连接；
     /// - `PLANT_MESH_DIR`：网格目录（服务的 `assets/meshes`）。
-    /// 隔热层外扩不在 run 输出里，这里按 0 计（只影响 `expand_by_insulation` 规则的边界）。
+    /// 只看表驱动规则里可复核的（[`super::super::precise_refinable`]），其余跳过。隔热层外扩不在 run 输出里，
+    /// 这里按 0 计，外扩隔热层的规则标上 `pads-ignored`：它们的清掉数是上界。
     #[tokio::test]
     #[ignore = "live：需要真实库、网格目录与一份 rule-check/run 输出 JSON"]
     async fn live_refine_saved_run_violations() {
@@ -365,10 +366,23 @@ mod tests {
             .expect("use ns/db");
         let meshes_dir = PathBuf::from(env("PLANT_MESH_DIR"));
 
+        use crate::fast_model::rule_check::{RULES, TargetSpec, precise_refinable};
+
         let refno_of = |v: &serde_json::Value| RefU64::from_str(v.as_str().unwrap_or_default()).ok();
         let mut per_rule: Vec<(String, Vec<((Side, Side), f64)>)> = Vec::new();
         let mut bounds: HashMap<(Side, Side), f32> = HashMap::new();
+        let mut skipped: Vec<String> = Vec::new();
         for result in run_json["results"].as_array().into_iter().flatten() {
+            let id = result["id"].as_str().unwrap_or_default();
+            let Some(rule) = RULES.iter().find(|r| r.id == id) else {
+                continue;
+            };
+            if !precise_refinable(rule) {
+                skipped.push(id.to_string());
+                continue;
+            }
+            let pads = rule.source.expand_by_insulation
+                || matches!(rule.target, TargetSpec::Set(spec) if spec.expand_by_insulation);
             let mut pairs = Vec::new();
             for v in result["violations"].as_array().into_iter().flatten() {
                 let (Some(s), Some(t)) = (refno_of(&v["source"]["refno"]), refno_of(&v["target"]["refno"]))
@@ -384,8 +398,10 @@ mod tests {
                 bounds.entry(key).and_modify(|b| *b = b.max(bound)).or_insert(bound);
                 pairs.push((key, threshold));
             }
-            per_rule.push((result["id"].as_str().unwrap_or_default().to_string(), pairs));
+            let label = if pads { format!("{id} pads-ignored") } else { id.to_string() };
+            per_rule.push((label, pairs));
         }
+        eprintln!("not refinable, skipped: {skipped:?}");
         let requests: Vec<PairRequest> = bounds
             .into_iter()
             .map(|((source, target), bound_mm)| PairRequest {
@@ -410,7 +426,7 @@ mod tests {
             refnos.len(),
             requests.len()
         );
-        for (id, pairs) in &per_rule {
+        for (id, pairs) in per_rule.iter().filter(|(_, pairs)| !pairs.is_empty()) {
             let (mut cleared, mut kept, mut unavailable) = (0usize, 0usize, 0usize);
             for (key, threshold) in pairs {
                 match exact.get(key) {
