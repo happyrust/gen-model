@@ -149,6 +149,10 @@ describe('增量任务页', () => {
     expect(released({ dbnum: 8191, intent: '增量', db_type: 'SYST', start_sesno: 1457, end_sesno: 1512, source: 'rescan', pause_release: 'startup' }))
       .toBe('1 | 8191 | 放行 | release | 启动时把必备数据库追到文件的最新会话：增量同步暂停时也照做');
   });
+  it('增量任务 暂停时配置了房间的含房设计库也放行，提示说的是将 pe/属性/三维模型落库', () => {
+    expect(released({ dbnum: 7997, intent: '初始化', db_type: 'DESI', end_sesno: 50, source: 'rescan', pause_release: 'startup_room' }))
+      .toBe('1 | 7997 | 放行 | release | 配置了房间：启动时将含房设计库的 pe、属性与三维模型落库，增量同步暂停时也照做');
+  });
   it('增量任务 节点带出的行写系统库走到哪', () => {
     const cells = page(withNode).w.findAll('#q-body tr')[0].findAll('td');
     expect([cells[5].element.firstChild!.textContent, cells[5].find('.q-sub-text').text(), cells[0].text(), cells[1].find('b').text(), cells[6].find('.chip').text()].join(' | ')).toBe('节点带出 | 系统库 1 / 3 | 1 | 8001 | 放行');
