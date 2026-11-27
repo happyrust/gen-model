@@ -82,6 +82,7 @@ onBeforeUnmount(() => {
         <span id="log-count" class="log-count" :data-tip="log.countTip || undefined">{{ log.countText }}</span>
         <div class="search-wrap"><AppIcon name="search" /><input id="log-search" ref="searchEl" type="search" placeholder="搜索" aria-label="搜索日志" @input="onSearchInput"></div>
         <button id="btn-log-pause" class="btn-sm" :aria-pressed="log.logPaused ? 'true' : 'false'" :data-tip="log.logPaused ? '已暂停：新日志先不取。点一下接着取。' : undefined" @click="log.togglePauseLog()">{{ log.logPaused ? '继续' : '暂停' }}</button>
+        <button id="btn-log-copy" class="btn-sm" :disabled="!log.rows.length" @click="log.copyLogs()">复制</button>
         <button class="btn-sm ghost" @click="log.clearLogs()">清空</button>
       </div>
     </div>

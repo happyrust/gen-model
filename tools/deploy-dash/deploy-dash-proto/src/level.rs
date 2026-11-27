@@ -118,4 +118,12 @@ mod tests {
         assert_eq!(guess("[升级 后端] ✗ 后端正在忙，一个服务都没停：队列里排着、还没跑：库 7997（model_only，design）"), Guess::Error);
         assert_eq!(guess("[升级 后端] ✓ 升级完成"), Guess::Info);
     }
+
+    #[test]
+    fn rs_server_bracketed_timestamp_levels() {
+        assert_eq!(guess("[2026-11-27 12:34:56] INFO [startup] 启动完成（错误=0，失败重试已关闭）"), Guess::Info);
+        assert_eq!(guess("[2026-11-27 12:34:56] DEBUG [http] POST /api/metadata/previews status=200"), Guess::Info);
+        assert_eq!(guess("[2026-11-27 12:34:56] WARN [preview] 未提取出任何实例"), Guess::Warn);
+        assert_eq!(guess("[2026-11-27 12:34:56] ERROR [preview] 查询失败"), Guess::Error);
+    }
 }
