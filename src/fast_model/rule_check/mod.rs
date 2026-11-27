@@ -279,7 +279,8 @@ pub struct RuleSpec {
     pub measure: MeasureMode,
     pub threshold_mm: f64,
     pub op: CmpOp,
-    /// 排除与源同一 BRAN 的目标（管-管净空类：同一根管道不算）。
+    /// 排除与源同一 BRAN 的目标（管-管净空类：同一根管道不算）。最小净距规则（`Gt` / `Gte`）同时排除
+    /// 两侧 BRAN 头尾相连的不过阈值候选（见 [`brans_linked`]）。
     pub exclude_same_bran: bool,
     /// 物项互检时把 (a,b) 与 (b,a) 折成一条。
     pub dedup_pairs: bool,
@@ -3047,6 +3048,39 @@ fn is_wall_mounted_case_box(item: &Item, attrs: &dyn ElementAttributes) -> bool 
     ["CR", "AR", "BE"].iter().any(|code| text.contains(code))
 }
 
+/// 一根 BRAN 的 `HREF` / `TREF` 原文，按 BRAN 缓存：同一根管的成员会反复问到它。
+fn bran_links<'c>(
+    bran: RefU64,
+    attrs: &dyn ElementAttributes,
+    cache: &'c mut HashMap<RefU64, [Option<String>; 2]>,
+) -> &'c [Option<String>; 2] {
+    cache
+        .entry(bran)
+        .or_insert_with(|| [attrs.attr_string_of(bran, "HREF"), attrs.attr_string_of(bran, "TREF")])
+}
+
+/// 两物项所属 BRAN 头尾相连：一侧 BRAN 的 `HREF` / `TREF` 指向另一侧物项或它的 BRAN（支管接主管、
+/// 管接管）。接口处两件贴合是连接而不是净距不足（#174 S2 族「HREF 相连件」排除项）。
+fn brans_linked(
+    source_refno: RefU64,
+    source_bran: Option<RefU64>,
+    target_refno: RefU64,
+    target_bran: Option<RefU64>,
+    attrs: &dyn ElementAttributes,
+    cache: &mut HashMap<RefU64, [Option<String>; 2]>,
+) -> bool {
+    let mut links_to = |bran: Option<RefU64>, other: RefU64, other_bran: Option<RefU64>| {
+        bran.is_some_and(|bran| {
+            bran_links(bran, attrs, cache)
+                .iter()
+                .flatten()
+                .any(|raw| refno_matches_attr_link(raw, other, other_bran))
+        })
+    };
+    links_to(source_bran, target_refno, target_bran)
+        || links_to(target_bran, source_refno, source_bran)
+}
+
 fn refno_matches_attr_link(raw: &str, target: RefU64, target_bran: Option<RefU64>) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -3670,6 +3704,12 @@ fn evaluate_raw(
     );
 
     let keep_all = precise_mode && precise_refinable(rule);
+    let exclude_connected = rule.exclude_same_bran
+        && matches!(
+            rule.op,
+            CmpOp::Gt | CmpOp::Gte | CmpOp::GteSourceAttrOrSpanPlus { .. }
+        );
+    let mut link_cache: HashMap<RefU64, [Option<String>; 2]> = HashMap::new();
     let target_expands = match &rule.target {
         TargetSpec::Set(spec) => spec.expand_by_insulation,
         TargetSpec::SameAsSource => rule.source.expand_by_insulation,
@@ -3782,6 +3822,21 @@ fn evaluate_raw(
                 min_exclusive_mm, ..
             } = rule.op
                 && (d as f64) <= min_exclusive_mm
+            {
+                continue;
+            }
+            // 头尾相连的两根管在接口处贴合：与同 BRAN 排除一样要在挑最近目标之前做；只查不过阈值的候选，
+            // 过了阈值的成不了违规。
+            if exclude_connected
+                && !passes(rule.op, d, effective_threshold)
+                && brans_linked(
+                    item.refno,
+                    source_bran,
+                    cand.refno,
+                    target_bran,
+                    attrs,
+                    &mut link_cache,
+                )
             {
                 continue;
             }
@@ -6096,5 +6151,68 @@ mod tests {
         assert!(result.precise.is_none());
         assert_eq!(result.violation_total, 1);
         assert_eq!(result.violations[0].accuracy, ACCURACY_AABB);
+    }
+
+    fn linked_pipes() -> StubAttrs {
+        let mut stub = attrs();
+        stub.brans.insert(RefU64(1), RefU64(9000));
+        stub.brans.insert(RefU64(3), RefU64(9001));
+        stub.brans.insert(RefU64(4), RefU64(9002));
+        stub
+    }
+
+    #[test]
+    fn bran_head_linked_to_the_other_bran_is_not_a_clearance_violation() {
+        // layout-005：支管 BRAN 9001 的 HREF 指向主管 BRAN 9000，接口处两件相距 10 mm < 50 不算违规。
+        let rule = rule_by_id("layout-005");
+        let entries = entries_of(&[
+            bbox(1, "TUBE", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+            bbox(3, "ELBO", [20.0, 0.0, 0.0], [30.0, 10.0, 10.0]),
+        ]);
+        let mut stub = linked_pipes();
+        assert_eq!(evaluate(rule, &entries, &HashMap::new(), &stub).violation_total, 1);
+        stub.attrs
+            .insert((RefU64(9001), "HREF"), RefU64(9000).to_pdms_str());
+        assert_eq!(evaluate(rule, &entries, &HashMap::new(), &stub).violation_total, 0);
+    }
+
+    #[test]
+    fn bran_tail_linked_to_the_other_element_is_not_a_clearance_violation() {
+        let rule = rule_by_id("layout-005");
+        let entries = entries_of(&[
+            bbox(1, "TUBE", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+            bbox(3, "ELBO", [20.0, 0.0, 0.0], [30.0, 10.0, 10.0]),
+        ]);
+        let mut stub = linked_pipes();
+        stub.attrs
+            .insert((RefU64(9000), "TREF"), RefU64(3).to_pdms_str());
+        assert_eq!(evaluate(rule, &entries, &HashMap::new(), &stub).violation_total, 0);
+    }
+
+    #[test]
+    fn linked_neighbor_does_not_mask_an_unlinked_violation() {
+        // 管 1 与相连的支管件 3 贴合（排除），与不相连的管 4 相距 40 mm < 50 仍违规；3 与 4 相距 50 mm 过阈值。
+        let rule = rule_by_id("layout-005");
+        let entries = entries_of(&[
+            bbox(1, "TUBE", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+            bbox(3, "ELBO", [10.0, 0.0, 0.0], [20.0, 10.0, 10.0]),
+            bbox(4, "TUBE", [-50.0, 0.0, 0.0], [-40.0, 10.0, 10.0]),
+        ]);
+        let mut stub = linked_pipes();
+        stub.attrs
+            .insert((RefU64(9001), "HREF"), RefU64(9000).to_pdms_str());
+        let result = evaluate(rule, &entries, &HashMap::new(), &stub);
+        assert_eq!(result.violation_total, 1);
+        let mut pair = [result.violations[0].source.refno.0, result.violations[0].target.refno.0];
+        pair.sort_unstable();
+        assert_eq!(pair, [1, 4]);
+        let raw = evaluate_raw(rule, &entries, &HashMap::new(), &stub, true);
+        let from_1: Vec<u64> = raw
+            .findings
+            .iter()
+            .filter(|f| f.source_refno.0 == 1)
+            .flat_map(|f| f.candidates.iter().map(|c| c.refno.0))
+            .collect();
+        assert_eq!(from_1, vec![4], "精确口径圈候选时同样排除相连件");
     }
 }
