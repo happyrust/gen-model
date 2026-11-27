@@ -300,6 +300,10 @@ aios_core = { path = "../vendor/old-aios-core" }
 # 推上去之后删掉这一段，让 Cargo.lock 锁到新的 rev。
 [patch."https://gitee.com/happydpc/nalgebra"]
 nalgebra = { path = "../forks/nalgebra" }
+# rust-ploop-processor（aios_core 的依赖）同样先指到本地克隆的 `glam-0.33` 分支：它只改了一行 glam 版本，
+# 推上 gitee 之后删掉这一段。留在 0.29 也能编（它与 aios_core 之间只传标量），只是图里会多一份 glam。
+[patch."https://gitee.com/happydpc/rust-ploop-processor"]
+rust-ploop-processor = { path = "../forks/rust-ploop-processor/rust-ploop-processor" }
 #
 # 曾经还有第四路：parse_pdms_db → pdmsdb_engine_v2（git = pdms-io.git）。它是
 # old-pdms-io 那个仓留在依赖图里的最后一条尾巴，2026-09-04 随 parse_pdms_db 一起断了，
