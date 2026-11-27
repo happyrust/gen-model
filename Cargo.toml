@@ -153,8 +153,8 @@ chrono = "0.4.22"
 nalgebra = { git = "https://gitee.com/happydpc/nalgebra.git", features = [
     "serde",
     "rkyv",
-    "glam029",
-    "convert-glam029",
+    "glam033",
+    "convert-glam033",
 ] }
 parry3d = { git = "https://gitee.com/happydpc/parry.git", package = "parry3d", features = [
     "serde-serialize",
@@ -162,8 +162,9 @@ parry3d = { git = "https://gitee.com/happydpc/parry.git", package = "parry3d", f
 ] }
 parry2d = { git = "https://gitee.com/happydpc/parry.git", package = "parry2d" }
 aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "3a3df626a8a32dee303b181e54592559047741b4", default-features = false }
-bevy_transform = { git = "https://gitee.com/happydpc/bevy.git", package = "bevy_transform" }
-bevy_reflect = { git = "https://gitee.com/happydpc/bevy.git", package = "bevy_reflect" }
+# Bevy 用 crates.io 的正式版（以前是 gitee.com/happydpc/bevy 的 fork），版本与 aios_core 里的声明一致。
+bevy_transform = { version = "0.20.1" }
+bevy_reflect = { version = "0.20.1" }
 # old-pdms-io（`pdms_io`）不再是依赖——连 optional 都不是。`cargo tree --workspace -i pdms_io`
 # 必须匹配不到任何包（`scripts/Check-LegacyPdmsIo.ps1`）。
 # 库文件分发（`data_interface::file_sync`，自 old-pdms-io `sync` 搬入）：`.cba` 归档与远端按块 clone。
@@ -195,7 +196,9 @@ tokio = { version = "1.37.0", features = ["full", "test-util"] }
 serde = { version = "1.0.137", features = ["derive"] }
 sysinfo = "0.33.1"
 id_tree = { version = "1.8.0", features = ["serde_support"] }
-glam = { version = "0.29.3", features = ["serde", "rkyv"] }
+# 跟 Bevy 0.20 钉的 glam 0.33 走。glam 0.30 起的 `rkyv` feature 对应 rkyv 0.8，不开：本仓的 rkyv 0.7 归档字节
+# （trans: / aabb: 记录 id、.mesh 文件）由 aios_core 的 `rkyv_glam` 按原布局包装，`tests/rkyv_layout_golden.rs` 钉住。
+glam = { version = "0.33", features = ["serde"] }
 cached = "0.55.1"
 rkyv = { version = "0.7.45", features = ["hashbrown"] }
 
@@ -290,6 +293,13 @@ rmcp = { version = "=3.1.1", features = ["server", "transport-io"] }
 [patch."https://github.com/happyrust/old-aios-core.git"]
 aios_core = { path = "../vendor/old-aios-core" }
 # LOCAL-DEPS PATCH END
+#
+# ── 升级期间的临时重定向（收口时删除）────────────────────────────────────────────────────
+# gitee 的 nalgebra fork 要多一个 glam 0.33 的互转特性（`glam033` / `convert-glam033`，照 v029 那次提交加的）。
+# 那个提交还没推到 gitee，这里先指到本地克隆（old/wt-bevy20/forks/nalgebra，分支 glam-0.33）；
+# 推上去之后删掉这一段，让 Cargo.lock 锁到新的 rev。
+[patch."https://gitee.com/happydpc/nalgebra"]
+nalgebra = { path = "../forks/nalgebra" }
 #
 # 曾经还有第四路：parse_pdms_db → pdmsdb_engine_v2（git = pdms-io.git）。它是
 # old-pdms-io 那个仓留在依赖图里的最后一条尾巴，2026-09-04 随 parse_pdms_db 一起断了，
