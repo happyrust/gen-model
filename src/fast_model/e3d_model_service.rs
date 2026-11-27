@@ -1244,6 +1244,9 @@ impl RootSubplan {
             derived_stale: self.derived_stale.clone(),
             // 跨库级联目标与桥架锚点是整窗规划的产物（e3d-model 2026-11-27 加的两格），给跨库的后续规划用；
             // 按根切出来的子计划只交给 `execute_plan`，不带。
+            // 纯线图元（marks）的重建与清除是 e3d-model 同一天晚些时候又加的两格：这边的规划还不产出它们，空着。
+            regenerate_marks: Default::default(),
+            remove_marks: Default::default(),
             foreign_targets: Vec::new(),
             touched_cable_anchors: Vec::new(),
             ledger: ChangeLedger::new(),
