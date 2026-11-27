@@ -410,11 +410,14 @@ fn config_probe_dbnums_queue_refresh() {
     let c: ConfigSummary = round_trip("config.json");
     assert_eq!(c.guard.protect_ports, vec![8023, 8029]);
     assert_eq!((c.database.host.as_str(), c.database.password_set), ("127.0.0.1", false));
-    // 老代理没有 database 字段时也能反序列化并默认回落到 127.0.0.1
+    assert_eq!(c.rs_server, RsServerConfigSummary::default());
+    // 老代理没有 database / rs_server 字段时也能反序列化并回落默认值
     let mut legacy: serde_json::Value = serde_json::from_str(fixtures::CONFIG).unwrap();
     legacy.as_object_mut().unwrap().remove("database");
+    legacy.as_object_mut().unwrap().remove("rs_server");
     let c_legacy: ConfigSummary = decode(&legacy.to_string()).unwrap();
     assert_eq!((c_legacy.database.host.as_str(), c_legacy.database.password_set), ("127.0.0.1", false));
+    assert_eq!(c_legacy.rs_server, RsServerConfigSummary::default());
     assert_eq!((c.rooms.enabled, c.rooms.key_words.as_slice()), (true, ["-RM".to_string()].as_slice()));
     // 老代理不报 rooms：按有房间、关键字不知道
     legacy.as_object_mut().unwrap().remove("rooms");

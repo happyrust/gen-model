@@ -67,7 +67,10 @@ function open() {
 // 表单：PLANT-B 的设置，端口按用例改
 const formOf = (o?: Partial<ConfigForm>): ConfigForm => ({
   e3d_root: 'D:/AVEVA', name: 'PLANT-B', dir: '', code: '2002', version: 'e3d31', mdb: 'ALL', db_host: '127.0.0.1', db_user: 'root', db_pass: '',
-  port_db: '8109', port_be: '8122', port_rs: '9198', port_fe: '3200', loopback: 'false', ...o
+  port_db: '8109', port_be: '8122', port_rs: '9198',
+  rs_plat_url: '', rs_plat_ukey: '', rs_puhua_ip: '', rs_puhua_user: '', rs_puhua_pass: '',
+  rs_mysql_ip: '', rs_mysql_port: '', rs_mysql_user: '', rs_mysql_pass: '',
+  port_fe: '3200', loopback: 'false', ...o
 });
 
 // =====================================================================================================================
@@ -538,5 +541,95 @@ describe('设置页（Spec 042）：保存前对照别的站点的端口', () =>
     const ctx = make();
     const r = await run(ctx, 'saveAndRedeploy', [A, B], null, { ...running, 'GET /v1/sites': () => { ctx.fleet.switchSite('PLANT-A'); return list([A, B]); } });
     expect([r.said, msg(ctx), ctx.cfg.saving].join(' / ')).toBe(SITES + ' / | / false');
+  });
+});
+
+describe('rs-server 普华接口与 MySQL 配置读写与校验', () => {
+  it('loadConfig 回填 rs_server 非密字段，清空密钥并更新占位提示', async () => {
+    const { cfg } = open();
+    script['GET /v1/config'] = {
+      project: { e3d_root: 'D:/AVEVA', name: 'PLANT-B', code: '2002', e3d_version: 'e3d31', mdb: 'ALL' },
+      services: [{ name: 'database', port: 8109 }, { name: 'backend', port: 8122 }, { name: 'rs_server', port: 9198 }, { name: 'frontend', port: 3200 }],
+      database: { host: '127.0.0.1', user: 'root', password_set: true },
+      rs_server: {
+        plat_url: 'http://10.0.0.10:8080',
+        plat_ukey_set: true,
+        puhua_database_ip: '10.0.0.10:3306',
+        puhua_database_user: 'phuser',
+        puhua_database_password_set: true,
+        mysql_ip: '10.0.0.11',
+        mysql_port: '3307',
+        mysql_user: 'myuser',
+        mysql_password_set: false
+      },
+      listen: { loopback_only: false }
+    };
+    await cfg.loadConfig();
+    expect(cfg.fill.rs_plat_url).toBe('http://10.0.0.10:8080');
+    expect(cfg.fill.rs_plat_ukey).toBe('');
+    expect(cfg.fill.rs_puhua_ip).toBe('10.0.0.10:3306');
+    expect(cfg.fill.rs_puhua_user).toBe('phuser');
+    expect(cfg.fill.rs_puhua_pass).toBe('');
+    expect(cfg.fill.rs_mysql_ip).toBe('10.0.0.11');
+    expect(cfg.fill.rs_mysql_port).toBe('3307');
+    expect(cfg.fill.rs_mysql_user).toBe('myuser');
+    expect(cfg.fill.rs_mysql_pass).toBe('');
+    expect(cfg.platUkeyPlaceholder).toBe('已设置（留空保留原令牌）');
+    expect(cfg.puhuaPassPlaceholder).toBe('已设置（留空保留原密码）');
+    expect(cfg.rsMysqlPassPlaceholder).toBe('输入 MySQL 密码');
+  });
+
+  it('saveConfigOnly 提交 rs_server 字段：非密字段照传，留空密钥不带，非空密钥才带', async () => {
+    const ctx = open();
+    ctx.fleet.agentInfo = { schema: 1, caps: [] };
+    script['GET /v1/config'] = {};
+    let sent: Data = {};
+    script['PUT /v1/config/services'] = (o: RequestInit) => { sent = JSON.parse(String(o.body)); return {}; };
+
+    ctx.cfg.registerForm(() => formOf({
+      rs_plat_url: 'http://10.0.0.10:8080',
+      rs_puhua_ip: '10.0.0.10:3306',
+      rs_puhua_user: 'phuser',
+      rs_mysql_ip: '10.0.0.11',
+      rs_mysql_port: '3307',
+      rs_mysql_user: 'myuser'
+    }));
+    await ctx.cfg.saveConfigOnly();
+    await settle();
+    expect(sent.rs_plat_url).toBe('http://10.0.0.10:8080');
+    expect(sent.rs_puhua_database_ip).toBe('10.0.0.10:3306');
+    expect('rs_plat_ukey' in sent).toBe(false);
+    expect('rs_puhua_database_password' in sent).toBe(false);
+    expect('rs_mysql_password' in sent).toBe(false);
+
+    ctx.cfg.registerForm(() => formOf({
+      rs_plat_url: 'http://10.0.0.10:8080',
+      rs_plat_ukey: 'new-ukey',
+      rs_puhua_pass: 'new-ph-pass',
+      rs_mysql_pass: 'new-my-pass'
+    }));
+    await ctx.cfg.saveConfigOnly();
+    await settle();
+    expect(sent.rs_plat_ukey).toBe('new-ukey');
+    expect(sent.rs_puhua_database_password).toBe('new-ph-pass');
+    expect(sent.rs_mysql_password).toBe('new-my-pass');
+  });
+
+  it('saveConfigOnly 拦截非法 plat_url / mysql_port / mysql_ip，不发 PUT 请求', async () => {
+    const ctx = open();
+    ctx.fleet.agentInfo = { schema: 1, caps: [] };
+    for (const patch of [
+      { rs_plat_url: '10.0.0.10:8080' },
+      { rs_mysql_port: '70000' },
+      { rs_mysql_ip: '10.0.0.11:3306' }
+    ]) {
+      calls.length = 0;
+      ctx.cfg.registerForm(() => formOf(patch));
+      await ctx.cfg.saveConfigOnly();
+      expect(cfgErr(ctx) + '|' + calls.filter((c) => c.startsWith('PUT ')).join()).toMatch(/^[^|]+\|$/);
+    }
+    function cfgErr(c: ReturnType<typeof open>) {
+      return c.cfg.msgCls.includes('err') ? c.cfg.msgText : '';
+    }
   });
 });

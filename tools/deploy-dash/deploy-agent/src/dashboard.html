@@ -12163,6 +12163,65 @@ function plantUiRoomUrl(refno, st, origin) {
 		return "";
 	}
 }
+function hasControlChar(s) {
+	for (let i = 0; i < s.length; i++) {
+		const code = s.charCodeAt(i);
+		if (code < 32 || code === 127) return true;
+	}
+	return false;
+}
+/** 校验 rs-server 的普华接口与 MySQL 可选配置；合法返回空串，否则返回中文错误提示 */
+function validateRsServerConfig(svcs) {
+	if (!svcs) return "";
+	if (svcs.rs_plat_url != null && svcs.rs_plat_url !== "") {
+		const u = String(svcs.rs_plat_url).trim();
+		if (u) {
+			if (u.length > 260) return "普华平台地址不能超过 260 个字符";
+			if (hasControlChar(u) || /\s/.test(u) || /["\\]/.test(u)) return "普华平台地址不能包含空白、引号、反斜杠或控制字符";
+			if (!/^https?:\/\//i.test(u)) return "普华平台地址（plat_url）须以 http:// 或 https:// 开头";
+		}
+	}
+	if (svcs.rs_plat_ukey != null && svcs.rs_plat_ukey !== "") {
+		const k = String(svcs.rs_plat_ukey);
+		if (k.length > 1024) return "平台令牌（plat_ukey）不能超过 1024 个字符";
+		if (hasControlChar(k)) return "平台令牌（plat_ukey）不能包含控制字符";
+	}
+	if (svcs.rs_puhua_database_ip != null && svcs.rs_puhua_database_ip !== "") {
+		const ip = String(svcs.rs_puhua_database_ip).trim();
+		if (ip) {
+			if (ip.length > 253) return "普华材料库地址不能超过 253 个字符";
+			if (hasControlChar(ip) || /[\s"\\/]/.test(ip)) return "普华材料库地址不能包含空白、引号、斜杠或控制字符";
+		}
+	}
+	if (svcs.rs_mysql_ip != null && svcs.rs_mysql_ip !== "") {
+		const mip = String(svcs.rs_mysql_ip).trim();
+		if (mip) {
+			if (mip.length > 253) return "MySQL 业务库地址不能超过 253 个字符";
+			if (hasControlChar(mip) || /[\s"\\/]/.test(mip)) return "MySQL 业务库地址不能包含空白、引号、斜杠或控制字符";
+			if ((mip.match(/:/g) || []).length === 1) return "MySQL 业务库地址请只填 IP 或主机名，端口请在「MySQL 端口」里填";
+		}
+	}
+	if (svcs.rs_mysql_port != null && svcs.rs_mysql_port !== "") {
+		const mp = String(svcs.rs_mysql_port).trim();
+		if (mp) {
+			if (!/^\d+$/.test(mp)) return "MySQL 业务库端口必须是 1 到 65535 之间的整数";
+			const n = Number(mp);
+			if (!Number.isInteger(n) || n < 1 || n > 65535) return "MySQL 业务库端口必须是 1 到 65535 之间的整数";
+		}
+	}
+	for (const [label, val] of [
+		["普华材料库用户名", svcs.rs_puhua_database_user],
+		["普华材料库密码", svcs.rs_puhua_database_password],
+		["MySQL 用户名", svcs.rs_mysql_user],
+		["MySQL 密码", svcs.rs_mysql_password]
+	]) {
+		if (val == null || val === "") continue;
+		const s = String(val);
+		if (s.length > 260) return `${label}不能超过 260 个字符`;
+		if (hasControlChar(s)) return `${label}不能包含控制字符`;
+	}
+	return "";
+}
 var ROOMS_STATES = [
 	"ok",
 	"backend_down",
@@ -13942,12 +14001,24 @@ var useConfigStore = defineStore("config", () => {
 		port_db: "",
 		port_be: "",
 		port_rs: "",
+		rs_plat_url: "",
+		rs_plat_ukey: "",
+		rs_puhua_ip: "",
+		rs_puhua_user: "",
+		rs_puhua_pass: "",
+		rs_mysql_ip: "",
+		rs_mysql_port: "",
+		rs_mysql_user: "",
+		rs_mysql_pass: "",
 		port_fe: "",
 		loopback: "false"
 	});
 	/** E3D 版本下拉框里的项：设置里写的版本不在里面就补一项（旧的 setSelectValueWithFallback） */
 	const versions = /* @__PURE__ */ ref(DEFAULT_VERSIONS.slice());
 	const passPlaceholder = /* @__PURE__ */ ref("留空不修改（或按模板默认）");
+	const platUkeyPlaceholder = /* @__PURE__ */ ref("输入平台令牌 plat_ukey");
+	const puhuaPassPlaceholder = /* @__PURE__ */ ref("输入普华材料库密码");
+	const rsMysqlPassPlaceholder = /* @__PURE__ */ ref("输入 MySQL 密码");
 	/** 工程名锁着（GET …/config 的 project_name_locked === true）：输入框只读，下面说明原因 */
 	const nameLocked = /* @__PURE__ */ ref(false);
 	const nameNote = computed$2(() => nameLocked.value ? NAME_LOCK_NOTE : "");
@@ -14077,6 +14148,7 @@ var useConfigStore = defineStore("config", () => {
 			const svcs = {};
 			for (const s of res.services || []) svcs[s.name] = s.port;
 			const db = res.database || {};
+			const rs = res.rs_server || {};
 			const version = String(p.e3d_version || "e3d31");
 			if (version && !versions.value.includes(version)) versions.value = versions.value.concat(version);
 			fill.value = {
@@ -14093,10 +14165,22 @@ var useConfigStore = defineStore("config", () => {
 				port_db: String(svcs.database || 8009),
 				port_be: String(svcs.backend || 8022),
 				port_rs: String(svcs.rs_server || 9098),
+				rs_plat_url: rs.plat_url || "",
+				rs_plat_ukey: "",
+				rs_puhua_ip: rs.puhua_database_ip || "",
+				rs_puhua_user: rs.puhua_database_user || "",
+				rs_puhua_pass: "",
+				rs_mysql_ip: rs.mysql_ip || "",
+				rs_mysql_port: rs.mysql_port || "",
+				rs_mysql_user: rs.mysql_user || "",
+				rs_mysql_pass: "",
 				port_fe: String(svcs.frontend || 3100),
 				loopback: String(!!(res.listen && res.listen.loopback_only))
 			};
 			passPlaceholder.value = db.password_set ? "已设置（留空保留原密码）" : "输入数据库密码（如 root）";
+			platUkeyPlaceholder.value = rs.plat_ukey_set ? "已设置（留空保留原令牌）" : "输入平台令牌 plat_ukey";
+			puhuaPassPlaceholder.value = rs.puhua_database_password_set ? "已设置（留空保留原密码）" : "输入普华材料库密码";
+			rsMysqlPassPlaceholder.value = rs.mysql_password_set ? "已设置（留空保留原密码）" : "输入 MySQL 密码";
 			guardCfg.value = res.guard || null;
 			nameLocked.value = res.project_name_locked === true;
 			takeExtras(res);
@@ -14156,9 +14240,18 @@ var useConfigStore = defineStore("config", () => {
 			frontend: Number(v("port_fe")),
 			loopback_only: v("loopback") === "true",
 			database_host: v("db_host").trim() || defaultHostIp(fleet.activeBase, fleet.agentInfo, location.hostname),
-			database_user: v("db_user").trim()
+			database_user: v("db_user").trim(),
+			rs_plat_url: v("rs_plat_url").trim(),
+			rs_puhua_database_ip: v("rs_puhua_ip").trim(),
+			rs_puhua_database_user: v("rs_puhua_user").trim(),
+			rs_mysql_ip: v("rs_mysql_ip").trim(),
+			rs_mysql_port: v("rs_mysql_port").trim(),
+			rs_mysql_user: v("rs_mysql_user").trim()
 		};
 		if (v("db_pass")) out.database_password = v("db_pass");
+		if (v("rs_plat_ukey")) out.rs_plat_ukey = v("rs_plat_ukey");
+		if (v("rs_puhua_pass")) out.rs_puhua_database_password = v("rs_puhua_pass");
+		if (v("rs_mysql_pass")) out.rs_mysql_password = v("rs_mysql_pass");
 		return out;
 	}
 	/**
@@ -14185,7 +14278,7 @@ var useConfigStore = defineStore("config", () => {
 		const svcs = readServicesForm();
 		const roomsForm = rooms.readRoomsForm("cfg");
 		Object.assign(svcs, roomsForm.body);
-		const vErr = validateProjectAndPorts(proj, svcs, true, guardCfg.value) || roomsForm.err;
+		const vErr = validateProjectAndPorts(proj, svcs, true, guardCfg.value) || validateRsServerConfig(svcs) || roomsForm.err;
 		if (vErr) {
 			setMsg("form-msg field-msg err", vErr);
 			return;
@@ -14236,7 +14329,7 @@ var useConfigStore = defineStore("config", () => {
 		const svcs = readServicesForm();
 		const roomsForm = rooms.readRoomsForm("cfg");
 		Object.assign(svcs, roomsForm.body);
-		const vErr = validateProjectAndPorts(proj, svcs, true, guardCfg.value) || roomsForm.err;
+		const vErr = validateProjectAndPorts(proj, svcs, true, guardCfg.value) || validateRsServerConfig(svcs) || roomsForm.err;
 		if (vErr) {
 			setMsg("form-msg field-msg err", vErr);
 			return;
@@ -14313,6 +14406,9 @@ var useConfigStore = defineStore("config", () => {
 		fill,
 		versions,
 		passPlaceholder,
+		platUkeyPlaceholder,
+		puhuaPassPlaceholder,
+		rsMysqlPassPlaceholder,
 		nameLocked,
 		nameNote,
 		msgText,
@@ -23730,14 +23826,14 @@ var _hoisted_37$4 = { class: "up-row" };
 var _hoisted_38$4 = { class: "check" };
 var _hoisted_39$4 = { class: "check" };
 var _hoisted_40$4 = { class: "check" };
-var _hoisted_41$3 = { class: "check" };
-var _hoisted_42$3 = {
+var _hoisted_41$4 = { class: "check" };
+var _hoisted_42$4 = {
 	id: "up-history-box",
 	class: "field-msg"
 };
-var _hoisted_43$3 = { class: "cell-mono" };
-var _hoisted_44$3 = { class: "up-progress-head" };
-var _hoisted_45$3 = { id: "up-progress-text" };
+var _hoisted_43$4 = { class: "cell-mono" };
+var _hoisted_44$4 = { class: "up-progress-head" };
+var _hoisted_45$4 = { id: "up-progress-text" };
 var _hoisted_46$2 = {
 	id: "up-progress-pct",
 	class: "num"
@@ -24050,16 +24146,16 @@ var UpgradeModal_default = /* @__PURE__ */ defineComponent({
 									ref: overwriteEl,
 									type: "checkbox"
 								}, null, 512), _cache[37] || (_cache[37] = createBaseVNode("span", null, "覆盖本机改过的文件", -1))]),
-								createBaseVNode("label", _hoisted_41$3, [createBaseVNode("input", {
+								createBaseVNode("label", _hoisted_41$4, [createBaseVNode("input", {
 									id: "up-rel-ignore-unhealthy",
 									ref_key: "ignoreEl",
 									ref: ignoreEl,
 									type: "checkbox"
 								}, null, 512), _cache[38] || (_cache[38] = createBaseVNode("span", null, "忽略升级前异常服务", -1))])
 							]),
-							createBaseVNode("div", _hoisted_42$3, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(v).historyRows, (r, i) => {
+							createBaseVNode("div", _hoisted_42$4, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(v).historyRows, (r, i) => {
 								return openBlock(), createElementBlock("div", { key: i }, [
-									createBaseVNode("span", _hoisted_43$3, toDisplayString(r.when), 1),
+									createBaseVNode("span", _hoisted_43$4, toDisplayString(r.when), 1),
 									_cache[39] || (_cache[39] = createTextVNode(" · ", -1)),
 									createBaseVNode("strong", null, toDisplayString(r.outcome), 1),
 									createTextVNode(" · " + toDisplayString(r.ver) + " · " + toDisplayString(r.message), 1)
@@ -24069,7 +24165,7 @@ var UpgradeModal_default = /* @__PURE__ */ defineComponent({
 						createBaseVNode("div", {
 							id: "up-progress-wrap",
 							class: normalizeClass({ hidden: unref(v).progressHidden })
-						}, [createBaseVNode("div", _hoisted_44$3, [createBaseVNode("span", _hoisted_45$3, toDisplayString(unref(v).progressText), 1), createBaseVNode("span", _hoisted_46$2, toDisplayString(unref(v).progressPct), 1)]), createBaseVNode("div", _hoisted_47$2, [createBaseVNode("div", {
+						}, [createBaseVNode("div", _hoisted_44$4, [createBaseVNode("span", _hoisted_45$4, toDisplayString(unref(v).progressText), 1), createBaseVNode("span", _hoisted_46$2, toDisplayString(unref(v).progressPct), 1)]), createBaseVNode("div", _hoisted_47$2, [createBaseVNode("div", {
 							id: "up-progress-fill",
 							class: "up-progress-fill",
 							style: normalizeStyle(unref(v).progressWidth ? { width: unref(v).progressWidth } : void 0)
@@ -27989,14 +28085,14 @@ var _hoisted_39$3 = {
 	"^style": "display:flex;justify-content:space-between;align-items:center;gap:8px"
 };
 var _hoisted_40$3 = { id: "cfg-room-preview-summary" };
-var _hoisted_41$2 = {
+var _hoisted_41$3 = {
 	class: "table-scroll short",
 	"^style": "max-height:260px"
 };
-var _hoisted_42$2 = { class: "cfg-drift-table" };
-var _hoisted_43$2 = { id: "cfg-room-preview-body" };
-var _hoisted_44$2 = { class: "cell-mono" };
-var _hoisted_45$2 = { class: "cell-mono" };
+var _hoisted_42$3 = { class: "cfg-drift-table" };
+var _hoisted_43$3 = { id: "cfg-room-preview-body" };
+var _hoisted_44$3 = { class: "cell-mono" };
+var _hoisted_45$3 = { class: "cell-mono" };
 var _hoisted_46$1 = ["onClick"];
 var _hoisted_47$1 = { key: 2 };
 var _hoisted_48$1 = { class: "num" };
@@ -28310,15 +28406,15 @@ var RoomRulePanel_default = /* @__PURE__ */ defineComponent({
 					type: "button",
 					class: "btn-sm ghost",
 					onClick: _cache[13] || (_cache[13] = ($event) => unref(rooms).hidePreview("cfg"))
-				}, "收起")]), createBaseVNode("div", _hoisted_41$2, [createBaseVNode("table", _hoisted_42$2, [_cache[36] || (_cache[36] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+				}, "收起")]), createBaseVNode("div", _hoisted_41$3, [createBaseVNode("table", _hoisted_42$3, [_cache[36] || (_cache[36] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
 					createBaseVNode("th", null, "节点名称"),
 					createBaseVNode("th", null, "提取的房间号"),
 					createBaseVNode("th", { class: "num" }, "面板数"),
 					createBaseVNode("th", null, "状态")
-				])], -1)), createBaseVNode("tbody", _hoisted_43$2, [p.value.preview.rows ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [(openBlock(true), createElementBlock(Fragment, null, renderList(p.value.preview.rows, (r, i) => {
+				])], -1)), createBaseVNode("tbody", _hoisted_43$3, [p.value.preview.rows ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [(openBlock(true), createElementBlock(Fragment, null, renderList(p.value.preview.rows, (r, i) => {
 					return openBlock(), createElementBlock("tr", { key: i }, [
-						createBaseVNode("td", _hoisted_44$2, toDisplayString(r.name), 1),
-						createBaseVNode("td", _hoisted_45$2, [!r.ok ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createTextVNode(toDisplayString(r.num), 1)], 64)) : r.refno ? (openBlock(), createElementBlock("button", {
+						createBaseVNode("td", _hoisted_44$3, toDisplayString(r.name), 1),
+						createBaseVNode("td", _hoisted_45$3, [!r.ok ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createTextVNode(toDisplayString(r.num), 1)], 64)) : r.refno ? (openBlock(), createElementBlock("button", {
 							key: 1,
 							type: "button",
 							class: "link-btn cell-mono",
@@ -28410,18 +28506,23 @@ var _hoisted_35$3 = {
 	id: "cfg-state-rs_server",
 	class: "cfg-group-state"
 };
-var _hoisted_36$3 = { class: "cfg-group-head" };
-var _hoisted_37$2 = {
+var _hoisted_36$3 = { class: "form-grid" };
+var _hoisted_37$2 = ["placeholder"];
+var _hoisted_38$2 = ["placeholder"];
+var _hoisted_39$2 = { class: "form-grid" };
+var _hoisted_40$2 = ["placeholder"];
+var _hoisted_41$2 = { class: "cfg-group-head" };
+var _hoisted_42$2 = {
 	class: "svc-ico",
 	"data-cfg-ico": "frontend",
 	"aria-hidden": "true"
 };
-var _hoisted_38$2 = {
+var _hoisted_43$2 = {
 	id: "cfg-state-frontend",
 	class: "cfg-group-state"
 };
-var _hoisted_39$2 = { class: "form-actions" };
-var _hoisted_40$2 = ["disabled"];
+var _hoisted_44$2 = { class: "form-actions" };
+var _hoisted_45$2 = ["disabled"];
 var WS_OPT = "\n              ";
 var WS_END = "\n            ";
 // src/views/config/ConfigView.vue
@@ -28462,6 +28563,15 @@ var ConfigView_default = /* @__PURE__ */ defineComponent({
 			port_db: "cfg-port-db",
 			port_be: "cfg-port-be",
 			port_rs: "cfg-port-rs",
+			rs_plat_url: "cfg-rs-plat-url",
+			rs_plat_ukey: "cfg-rs-plat-ukey",
+			rs_puhua_ip: "cfg-rs-puhua-ip",
+			rs_puhua_user: "cfg-rs-puhua-user",
+			rs_puhua_pass: "cfg-rs-puhua-pass",
+			rs_mysql_ip: "cfg-rs-mysql-ip",
+			rs_mysql_port: "cfg-rs-mysql-port",
+			rs_mysql_user: "cfg-rs-mysql-user",
+			rs_mysql_pass: "cfg-rs-mysql-pass",
 			port_fe: "cfg-port-fe",
 			loopback: "cfg-loopback"
 		};
@@ -28728,39 +28838,72 @@ var ConfigView_default = /* @__PURE__ */ defineComponent({
 						class: normalizeClass(["cfg-group", { flash: flashing.value === "rs_server" }]),
 						"data-cfg-grp": "rs_server",
 						"aria-labelledby": "cfg-grp-rs_server-t"
-					}, [createBaseVNode("header", _hoisted_33$4, [
-						createBaseVNode("span", _hoisted_34$3, [createVNode(SvcIcon_default, { name: "rs_server" })]),
-						_cache[26] || (_cache[26] = createBaseVNode("div", { class: "cfg-group-ttl" }, [createBaseVNode("h3", { id: "cfg-grp-rs_server-t" }, "rs-server"), createBaseVNode("span", { class: "cfg-group-sub" }, "rs-plant 服务（含 plant-ui 网页）的监听端口")], -1)),
-						createBaseVNode("span", _hoisted_35$3, [unref(cfg).groupStates.rs_server ? (openBlock(), createElementBlock("span", {
-							key: 0,
-							class: normalizeClass(["st-pill", unref(cfg).groupStates.rs_server.cls])
-						}, [unref(cfg).groupStates.rs_server.icon ? (openBlock(), createBlock(AppIcon_default, {
-							key: 0,
-							name: unref(cfg).groupStates.rs_server.icon
-						}, null, 8, ["name"])) : createCommentVNode("", true), createTextVNode(toDisplayString(unref(cfg).groupStates.rs_server.text), 1)], 2)) : createCommentVNode("", true)])
-					]), _cache[27] || (_cache[27] = createBaseVNode("div", { class: "form-grid" }, [createBaseVNode("label", { for: "cfg-port-rs" }, "rs-server 端口"), createBaseVNode("input", {
-						id: "cfg-port-rs",
-						type: "number",
-						min: "1",
-						max: "65535",
-						placeholder: "如 9098"
-					})], -1))], 2),
+					}, [
+						createBaseVNode("header", _hoisted_33$4, [
+							createBaseVNode("span", _hoisted_34$3, [createVNode(SvcIcon_default, { name: "rs_server" })]),
+							_cache[26] || (_cache[26] = createBaseVNode("div", { class: "cfg-group-ttl" }, [createBaseVNode("h3", { id: "cfg-grp-rs_server-t" }, "rs-server"), createBaseVNode("span", { class: "cfg-group-sub" }, "rs-plant 服务（含 plant-ui 网页）端口及普华 / MySQL 接口，会写进 work/rs-server/DbOption.toml")], -1)),
+							createBaseVNode("span", _hoisted_35$3, [unref(cfg).groupStates.rs_server ? (openBlock(), createElementBlock("span", {
+								key: 0,
+								class: normalizeClass(["st-pill", unref(cfg).groupStates.rs_server.cls])
+							}, [unref(cfg).groupStates.rs_server.icon ? (openBlock(), createBlock(AppIcon_default, {
+								key: 0,
+								name: unref(cfg).groupStates.rs_server.icon
+							}, null, 8, ["name"])) : createCommentVNode("", true), createTextVNode(toDisplayString(unref(cfg).groupStates.rs_server.text), 1)], 2)) : createCommentVNode("", true)])
+						]),
+						_cache[32] || (_cache[32] = createBaseVNode("div", { class: "form-grid" }, [createBaseVNode("label", { for: "cfg-port-rs" }, "rs-server 端口"), createBaseVNode("input", {
+							id: "cfg-port-rs",
+							type: "number",
+							min: "1",
+							max: "65535",
+							placeholder: "如 9098"
+						})], -1)),
+						_cache[33] || (_cache[33] = createBaseVNode("div", { class: "cfg-sub-title" }, "普华接口与材料库", -1)),
+						createBaseVNode("div", _hoisted_36$3, [
+							_cache[27] || (_cache[27] = createBaseVNode("label", { for: "cfg-rs-plat-url" }, "普华平台地址", -1)),
+							_cache[28] || (_cache[28] = createBaseVNode("input", {
+								id: "cfg-rs-plat-url",
+								type: "text",
+								placeholder: "如 http://10.0.0.10:8080"
+							}, null, -1)),
+							_cache[29] || (_cache[29] = createBaseVNode("label", { for: "cfg-rs-plat-ukey" }, "平台令牌 (plat_ukey)", -1)),
+							createBaseVNode("input", {
+								id: "cfg-rs-plat-ukey",
+								type: "password",
+								autocomplete: "new-password",
+								placeholder: unref(cfg).platUkeyPlaceholder
+							}, null, 8, _hoisted_37$2),
+							_cache[30] || (_cache[30] = createStaticVNode("<label for=\"cfg-rs-puhua-ip\">普华材料库地址</label><input id=\"cfg-rs-puhua-ip\" type=\"text\" placeholder=\"含端口，如 10.0.0.10:3306\"><label for=\"cfg-rs-puhua-user\">普华材料库用户名</label><input id=\"cfg-rs-puhua-user\" type=\"text\" placeholder=\"如 root\"><label for=\"cfg-rs-puhua-pass\">普华材料库密码</label>", 5)),
+							createBaseVNode("input", {
+								id: "cfg-rs-puhua-pass",
+								type: "password",
+								autocomplete: "new-password",
+								placeholder: unref(cfg).puhuaPassPlaceholder
+							}, null, 8, _hoisted_38$2)
+						]),
+						_cache[34] || (_cache[34] = createBaseVNode("div", { class: "cfg-sub-title" }, "MySQL 业务库（可选）", -1)),
+						createBaseVNode("div", _hoisted_39$2, [_cache[31] || (_cache[31] = createStaticVNode("<label for=\"cfg-rs-mysql-ip\">MySQL 地址</label><input id=\"cfg-rs-mysql-ip\" type=\"text\" placeholder=\"不带端口，如 10.0.0.11\"><label for=\"cfg-rs-mysql-port\">MySQL 端口</label><input id=\"cfg-rs-mysql-port\" type=\"number\" min=\"1\" max=\"65535\" placeholder=\"如 3306\"><label for=\"cfg-rs-mysql-user\">MySQL 用户名</label><input id=\"cfg-rs-mysql-user\" type=\"text\" placeholder=\"如 root\"><label for=\"cfg-rs-mysql-pass\">MySQL 密码</label>", 7)), createBaseVNode("input", {
+							id: "cfg-rs-mysql-pass",
+							type: "password",
+							autocomplete: "new-password",
+							placeholder: unref(cfg).rsMysqlPassPlaceholder
+						}, null, 8, _hoisted_40$2)])
+					], 2),
 					createBaseVNode("section", {
 						id: "cfg-grp-frontend",
 						class: normalizeClass(["cfg-group", { flash: flashing.value === "frontend" }]),
 						"data-cfg-grp": "frontend",
 						"aria-labelledby": "cfg-grp-frontend-t"
-					}, [createBaseVNode("header", _hoisted_36$3, [
-						createBaseVNode("span", _hoisted_37$2, [createVNode(SvcIcon_default, { name: "frontend" })]),
-						_cache[28] || (_cache[28] = createBaseVNode("div", { class: "cfg-group-ttl" }, [createBaseVNode("h3", { id: "cfg-grp-frontend-t" }, "前端"), createBaseVNode("span", { class: "cfg-group-sub" }, "plant3d-web 网页的监听端口")], -1)),
-						createBaseVNode("span", _hoisted_38$2, [unref(cfg).groupStates.frontend ? (openBlock(), createElementBlock("span", {
+					}, [createBaseVNode("header", _hoisted_41$2, [
+						createBaseVNode("span", _hoisted_42$2, [createVNode(SvcIcon_default, { name: "frontend" })]),
+						_cache[35] || (_cache[35] = createBaseVNode("div", { class: "cfg-group-ttl" }, [createBaseVNode("h3", { id: "cfg-grp-frontend-t" }, "前端"), createBaseVNode("span", { class: "cfg-group-sub" }, "plant3d-web 网页的监听端口")], -1)),
+						createBaseVNode("span", _hoisted_43$2, [unref(cfg).groupStates.frontend ? (openBlock(), createElementBlock("span", {
 							key: 0,
 							class: normalizeClass(["st-pill", unref(cfg).groupStates.frontend.cls])
 						}, [unref(cfg).groupStates.frontend.icon ? (openBlock(), createBlock(AppIcon_default, {
 							key: 0,
 							name: unref(cfg).groupStates.frontend.icon
 						}, null, 8, ["name"])) : createCommentVNode("", true), createTextVNode(toDisplayString(unref(cfg).groupStates.frontend.text), 1)], 2)) : createCommentVNode("", true)])
-					]), _cache[29] || (_cache[29] = createBaseVNode("div", { class: "form-grid" }, [createBaseVNode("label", { for: "cfg-port-fe" }, "前端端口"), createBaseVNode("input", {
+					]), _cache[36] || (_cache[36] = createBaseVNode("div", { class: "form-grid" }, [createBaseVNode("label", { for: "cfg-port-fe" }, "前端端口"), createBaseVNode("input", {
 						id: "cfg-port-fe",
 						type: "number",
 						min: "1",
@@ -28768,13 +28911,13 @@ var ConfigView_default = /* @__PURE__ */ defineComponent({
 						placeholder: "如 3100"
 					})], -1))], 2)
 				]),
-				createBaseVNode("div", _hoisted_39$2, [
+				createBaseVNode("div", _hoisted_44$2, [
 					createBaseVNode("button", {
 						id: "btn-save-redeploy",
 						class: "primary",
 						disabled: unref(cfg).saving,
 						onClick: _cache[1] || (_cache[1] = ($event) => unref(cfg).saveAndRedeploy())
-					}, "保存并重新部署", 8, _hoisted_40$2),
+					}, "保存并重新部署", 8, _hoisted_45$2),
 					createBaseVNode("button", { onClick: _cache[2] || (_cache[2] = ($event) => unref(cfg).saveConfigOnly()) }, "只保存"),
 					createBaseVNode("button", {
 						class: "ghost",
@@ -28786,7 +28929,7 @@ var ConfigView_default = /* @__PURE__ */ defineComponent({
 						role: "status"
 					}, toDisplayString(unref(cfg).msgText), 3)
 				]),
-				_cache[30] || (_cache[30] = createBaseVNode("p", { class: "form-note" }, "各组设置一起保存。「只保存」要求所有服务已经停止。「保存并重新部署」会先停掉在跑的服务，写入全部设置，再把全套重新启动；改了端口要确认防火墙和云安全组已经放行。", -1))
+				_cache[37] || (_cache[37] = createBaseVNode("p", { class: "form-note" }, "各组设置一起保存。「只保存」要求所有服务已经停止。「保存并重新部署」会先停掉在跑的服务，写入全部设置，再把全套重新启动；改了端口要确认防火墙和云安全组已经放行。", -1))
 			])], 2);
 		};
 	}
