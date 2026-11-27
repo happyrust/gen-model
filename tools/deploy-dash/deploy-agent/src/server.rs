@@ -2135,6 +2135,7 @@ async fn h_create_site(sh: &Arc<Shared>, req: &Request) -> Response {
         room_panel_depth: body.services.room_panel_depth,
         room_extract_rule: body.services.room_extract_rule.clone(),
         room_name_rule: body.services.room_name_rule.clone(),
+        ..Default::default()
     };
     // 不读盘就能查的：端口不是 0、四个不重复，主机、用户、房间关键字合规矩。
     // 和代理的端口撞不撞留给下面的占用表查（那边报的是「冲突」，和撞了别的站点一个说法）
@@ -2353,8 +2354,18 @@ fn finish_create_site(sh: &Arc<Shared>, id: u64, end: CreateEnd) {
 /// 生成配置时的出错信息里万一带着配置文件的内容（解析器会把出错的那一行原样引出来，占好几行），整句换掉：
 /// 这句话会进任务结果和通知，那两处不经过日志的隐去规则，而配置里有数据库的登录信息。
 fn hide_config_text(message: String, services: &stackcfg::ServicesPortUpdate) -> String {
-    let given = services.database_password.as_deref().filter(|p| !p.is_empty());
-    if message.contains('\n') || message.to_ascii_lowercase().contains("password") || given.is_some_and(|p| message.contains(p)) {
+    let lower = message.to_ascii_lowercase();
+    let secrets = [
+        services.database_password.as_deref(),
+        services.rs_plat_ukey.as_deref(),
+        services.rs_puhua_database_password.as_deref(),
+        services.rs_mysql_password.as_deref(),
+    ];
+    if message.contains('\n')
+        || lower.contains("password")
+        || lower.contains("ukey")
+        || secrets.into_iter().flatten().filter(|p| !p.is_empty()).any(|p| message.contains(p))
+    {
         return "详情里带着配置文件的内容，这里不显示".to_string();
     }
     message
@@ -3861,6 +3872,15 @@ async fn h_config_services(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) ->
                     "database_host": u.database_host,
                     "database_user": u.database_user,
                     "database_password_updated": u.database_password.as_deref().is_some_and(|p| !p.is_empty()),
+                    "rs_plat_url": u.rs_plat_url,
+                    "rs_plat_ukey_updated": u.rs_plat_ukey.as_deref().is_some_and(|p| !p.is_empty()),
+                    "rs_puhua_database_ip": u.rs_puhua_database_ip,
+                    "rs_puhua_database_user": u.rs_puhua_database_user,
+                    "rs_puhua_database_password_updated": u.rs_puhua_database_password.as_deref().is_some_and(|p| !p.is_empty()),
+                    "rs_mysql_ip": u.rs_mysql_ip,
+                    "rs_mysql_port": u.rs_mysql_port,
+                    "rs_mysql_user": u.rs_mysql_user,
+                    "rs_mysql_password_updated": u.rs_mysql_password.as_deref().is_some_and(|p| !p.is_empty()),
                     "room_enabled": u.room_enabled,
                     "room_key_words": u.room_key_words,
                 }),
@@ -4935,6 +4955,16 @@ mod create_site_tests {
         }
         // 带着这次给的那一串的
         assert_eq!(hide_config_text("写不进去：s3-样例".into(), &given(Some("s3-样例"))), hidden);
+        let rs_given = stackcfg::ServicesPortUpdate {
+            rs_plat_ukey: Some("ukey-secret-val".into()),
+            rs_puhua_database_password: Some("ph-secret-val".into()),
+            rs_mysql_password: Some("my-secret-val".into()),
+            ..Default::default()
+        };
+        assert_eq!(hide_config_text("plat_ukey 写错了".into(), &rs_given), hidden);
+        assert_eq!(hide_config_text("令牌是 ukey-secret-val".into(), &rs_given), hidden);
+        assert_eq!(hide_config_text("普华密码是 ph-secret-val".into(), &rs_given), hidden);
+        assert_eq!(hide_config_text("MySQL 密码是 my-secret-val".into(), &rs_given), hidden);
     }
 
     #[test]

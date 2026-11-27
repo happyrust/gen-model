@@ -56,8 +56,14 @@ describe('设置页的分组和设置项', () => {
       expect(w.find(`[data-cfg-goto="${g}"]`).exists() && w.find(`#cfg-grp-${g}`).exists()).toBe(true);
     });
   }
-  // 原有的设置项一个不少，只是挪进了分组
-  for (const id of ['cfg-e3d-root', 'cfg-name', 'cfg-dir', 'cfg-code', 'cfg-version', 'cfg-mdb', 'cfg-db-host', 'cfg-port-db', 'cfg-db-user', 'cfg-db-pass', 'cfg-port-be', 'cfg-port-rs', 'cfg-port-fe', 'cfg-loopback', 'cfg-guard-box', 'cfg-drift-box']) {
+  // 原有的设置项一个不少，只是挪进了分组；新增的 rs-server 普华与 MySQL 项也在组里
+  for (const id of [
+    'cfg-e3d-root', 'cfg-name', 'cfg-dir', 'cfg-code', 'cfg-version', 'cfg-mdb',
+    'cfg-db-host', 'cfg-port-db', 'cfg-db-user', 'cfg-db-pass', 'cfg-port-be',
+    'cfg-port-rs', 'cfg-rs-plat-url', 'cfg-rs-plat-ukey', 'cfg-rs-puhua-ip', 'cfg-rs-puhua-user', 'cfg-rs-puhua-pass',
+    'cfg-rs-mysql-ip', 'cfg-rs-mysql-port', 'cfg-rs-mysql-user', 'cfg-rs-mysql-pass',
+    'cfg-port-fe', 'cfg-loopback', 'cfg-guard-box', 'cfg-drift-box'
+  ]) {
     it(`设置项 ${id} 只出现一次`, () => {
       expect(document.querySelectorAll('#' + id).length).toBe(1);
     });
