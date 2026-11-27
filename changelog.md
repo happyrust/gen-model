@@ -1,3 +1,16 @@
+## 0.1.57 — 2026-11-27
+
+### 发布线并入主线一支：后端同时带 PBS 树与部署面板「项目管理」页的接口
+
+- **为什么**：`20261127-0.1.56-r10` 整包的部署面板（Vue `0.1.8`）来自主线一支 `accept/refactor-vue-0.1.8`，有「项目管理」页（ADR-108）；后端 `0.1.56` 来自发布线 `release/0.1.56`，有 PBS 树，却没有 `/api/v1/project/meta*`。面板打开「项目管理」页只能提示「这个版本的后端没有项目管理接口，先升级后端」。两条线自 `0.1.53` 分开，各有对方没有的提交，此前没有一棵树同时带这两样。
+- **改**：
+  - 合并 `a3bfd0fc8`：`release/0.1.56`（`0034a16b2`，含 `0.1.54`、`0.1.55`、`0.1.56` 与 PBS 树）并入 `accept/refactor-vue-0.1.8`（`511215b58`）。冲突两处，都是两边在同一位置各加了一段，两段都留：`src/web_service/mod.rs` 的模块声明（`pbs` 与 `project_meta`）、本文件（主线一支按日期记的条目在前，发布线三节在后）。路由表是自动合并的，`/api/v1/pbs/*` 与 `/api/v1/project/meta*` 两组路由都在。
+  - 后端因此比 `0.1.56` 多出主线一支已有的接口与行为：项目管理页的三个接口（ADR-108）、站点启动即把必备数据放进库里（ADR-107）、异地协同控制面（Spec 046 / 047）、MBD 全标注类型批量端点等，逐项见下面按日期记的各节。
+  - 一键部署入口随合并带上发布线的两处：安装包带 PBS 的两张配置表并由入口拷进后端的工作目录（`538690192`；缺一张后端就拒绝重建 PBS 树），`project_hd` 构建的后端补尾随房间码脚本（#397，`db94f31fa`）。`tools/deploy-dash` 在合并前后没有差异。
+  - **版本同步**：`gen-model` 升至 `0.1.57`（同步 `Cargo.toml`、`Cargo.lock` 与 `python/aios_client.py` 的 `EXPECTED_SERVER_VERSION`）。
+  - 编译用的几何库与 `0.1.56` 相同（e3d-model `62dee52`）：这一版不换生成器。
+- **验证**：`cargo check --offline --locked --bin aios-database` 通过；`cargo test --lib --offline --locked -- pbs project_meta` 39 过 0 失败；`scripts/stack/tests/Run-StackTests.ps1`（pwsh 7）118 过、3 跳过、1 条没过——`process-live` 的「发 Ctrl+C」那条要有交互控制台，在合并前的 `511215b58` 上用同样的无窗口方式跑也是这一条没过。整包与真机验收记在 r11 的构建清单里。
+
 ## 2026-11-27
 
 ### 部署面板升至 0.1.8：合入 ADR-110 与 #403/#404 并完成 Vue 版主线全量验收
@@ -174,6 +187,7 @@
   - `scripts/stack/New-StackRelease.ps1` 去掉文件头重复的 UTF-8 BOM，收 mosquitto 时排除 `Uninstall.exe`。
   - 异地协同拓扑与同步实况（Spec 047）：后端新增进程内在途进度登记 `src/relay/activity.rs`、CBA 克隆按块字节进度回调与回环只读接口 `GET /api/v1/collab/activity`（含发布台账、落盘记录与 `data_batch` 增量任务关联）；部署代理新增 `GET /v1/collab/activity` 转发、模拟数据与能力名 `collab.activity.v1`；网页新增 `j2-collab-topo.js` 与 `j3-collab-live.js`，完成组状态列表/拓扑切换、实时连线动效、五段进度、近 10 分钟时间轴及 4 步组网向导（含实时前置校验与拓扑预览）。
 - **实测**：已在云端独立双站沙盒完成 SC-1 至 SC-10 实测，待按需在跨主机生产网复核。记录：`specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24.md`、`specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24-round2.md`。第二轮 SC-1 正向 10/10（落盘 2.0–4.1 秒、入队 12.8–28.3 秒）、反向 1/1（落盘 1.6 秒、入队 28.5 秒），SC-6 为 200/200（485.5 秒，读错 0，`.incoming` / `.bak` 入队 0），SC-8 双站向导 8 秒收敛，SC-10 端口冲突回 409 `broker_port_taken`、代理重启 0.6 秒拉起 broker。沙盒在同一台云端主机上，双站加双代理，进程只听回环。SC-7、SC-9 以及 SC-10 的整包升级停起没有放进这轮步骤。
+
 ## 0.1.56 — 2026-11-26
 
 ### PBS 树后端重建与逐层读取接口、顶层构件根收敛及双前端（`plant3d-web` / `plant-ui` v0.1.16）整包更新
