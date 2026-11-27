@@ -650,3 +650,126 @@ mod legacy_parse_pdms_db_guard {
         );
     }
 }
+
+/// 队列行护栏：生产代码里手写的 `DiscoveredBatch { .. }` 只许出现在 `batch_scheduler.rs`。
+///
+/// 队列行有 17 个字段。意图、模型起点、阶段、章（epoch）、人工标记、名单与落款怎么填，只写在
+/// `batch_scheduler.rs` 里按意图的构造函数上（`DiscoveredBatch::apply_window` 等）。别处再手写一行，
+/// 这些约定就又多一处要跟着改，加字段也会回到挨个文件改的老样子。要排一种新的行，去
+/// `batch_scheduler.rs` 加构造函数；只差一两格的，在构造函数的返回值上改（`in_phase`、`behind`）。
+///
+/// 只查生产代码：`src/`、`python/src/` 下每个文件第一个顶格 `#[cfg(test)]` 之前的部分。测试要造
+/// 任意形状的行，不管。
+#[cfg(test)]
+mod queue_row_guard {
+    use std::path::{Path, PathBuf};
+
+    const HOME: &str = "src/data_interface/batch_scheduler.rs";
+
+    fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read source dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// 这一行是不是在手写一条队列行：`DiscoveredBatch {` 出现在代码里（不在注释、字符串里），
+    /// 而且不是类型定义、`impl` 块，也不是返回类型后面跟着的函数体。
+    fn writes_a_row_by_hand(line: &str) -> bool {
+        const NEEDLE: &str = "DiscoveredBatch {";
+        let code = line.trim_start();
+        if code.starts_with("//") {
+            return false;
+        }
+        code.match_indices(NEEDLE).any(|(at, _)| {
+            let before = &code[..at];
+            if before.matches('"').count() % 2 == 1 {
+                return false;
+            }
+            let before = before
+                .trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == ':')
+                .trim_end();
+            !["->", "struct", "impl", "for"]
+                .iter()
+                .any(|type_position| before.ends_with(type_position))
+        })
+    }
+
+    #[test]
+    fn the_guard_tells_a_hand_written_row_from_a_type_position() {
+        for line in [
+            "    let found = DiscoveredBatch {",
+            "            to_enqueue.push(DiscoveredBatch {",
+            "    let found = crate::data_interface::batch_scheduler::DiscoveredBatch {",
+            "        Ok(Some(DiscoveredBatch { phase, ..row }))",
+        ] {
+            assert!(writes_a_row_by_hand(line), "应当算手写：{line}");
+        }
+        for line in [
+            "pub struct DiscoveredBatch {",
+            "impl DiscoveredBatch {",
+            "impl From<Row> for DiscoveredBatch {",
+            ") -> DiscoveredBatch {",
+            ") -> crate::data_interface::batch_scheduler::DiscoveredBatch {",
+            "    // let found = DiscoveredBatch {",
+            "        .rfind(\"to_enqueue.push(DiscoveredBatch {\")",
+            "    DiscoveredBatch::apply_window(file, window)",
+        ] {
+            assert!(!writes_a_row_by_hand(line), "不该算手写：{line}");
+        }
+    }
+
+    #[test]
+    fn production_code_writes_queue_rows_only_in_batch_scheduler() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        for dir in ["src", "python/src"] {
+            rust_files(&root.join(dir), &mut files);
+        }
+        assert!(
+            files.len() > 50,
+            "源码枚举失败，只找到 {} 个 .rs",
+            files.len()
+        );
+
+        let mut home_has_the_constructors = false;
+        let mut leaks = Vec::new();
+        for file in files {
+            let relative = file
+                .strip_prefix(root)
+                .unwrap_or(&file)
+                .display()
+                .to_string()
+                .replace('\\', "/");
+            let source = std::fs::read_to_string(&file).expect("read source");
+            let production = source
+                .split_once("\n#[cfg(test)]")
+                .map_or(source.as_str(), |(head, _)| head);
+            if relative == HOME {
+                home_has_the_constructors = production.contains("impl DiscoveredBatch {")
+                    && production.contains("fn apply_window(");
+                continue;
+            }
+            leaks.extend(
+                production
+                    .lines()
+                    .enumerate()
+                    .filter(|(_, line)| writes_a_row_by_hand(line))
+                    .map(|(index, line)| format!("{relative}:{}: {}", index + 1, line.trim())),
+            );
+        }
+        assert!(
+            home_has_the_constructors,
+            "{HOME} 里找不到按意图的构造函数：它们搬家了的话，这道护栏要跟着改"
+        );
+        assert!(
+            leaks.is_empty(),
+            "这些地方在手写队列行。十七个字段怎么填只写在 {HOME} 的构造函数里，\
+             请改用 `DiscoveredBatch::apply_window` 等；要排一种新的行，去那里加构造函数：{leaks:#?}"
+        );
+    }
+}
