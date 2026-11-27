@@ -81,6 +81,10 @@ pub struct DataBatch {
     /// 开关，也不看 `startup_autorun`。后来的触发并进这一行时不动它；出了结论以后新排的行不带，照原来的规矩
     /// （首载放行、人工重新初始化放行、增量窗口听开关）。
     pub startup_essential: bool,
+    /// 启动房间初始化：站点配置了房间时，含房设计库（`room_dbnums`）在启动期间必须将其
+    /// `pe`、属性与三维模型完整落库（[`mark_startup_room`]）。带着它的行不挂起，队列暂停时
+    /// 照样出队；后续重扫合并不会把它重新挂起。
+    pub startup_room: bool,
 }
 
 /// 一次入队的落点。调用方拿它写日志或发事件，不必自己再判一遍。
@@ -147,7 +151,7 @@ pub fn enqueue(
         .find(|b| b.dbnum == dbnum && b.state == BatchState::Queued)
     {
         let previous_model_start = queued.model_start_sesno;
-        if !hold {
+        if !hold || queued.startup_room {
             queued.held = false;
         }
         queued.phase = phase;
@@ -280,6 +284,7 @@ pub fn enqueue(
         held: hold,
         reinit_requested,
         startup_essential: false,
+        startup_room: false,
     });
     outcome
 }
@@ -318,6 +323,26 @@ pub fn mark_startup_essential(queue: &mut [DataBatch], dbnum: u32) -> bool {
         return false;
     };
     row.startup_essential = true;
+    row.held = false;
+    true
+}
+
+/// 含房设计库是否标记为启动期必做落库（[`DataBatch::startup_room`]）。
+pub fn is_startup_room(batch: &DataBatch) -> bool {
+    batch.startup_room
+        && batch.phase == crate::data_interface::initialization_phase::DataPhase::Design
+}
+
+/// 把这个库排队中的那一行标成「启动房间落库」并放行它的挂起（只认 `Design` 相排队行）。
+pub fn mark_startup_room(queue: &mut [DataBatch], dbnum: u32) -> bool {
+    let Some(row) = queue.iter_mut().find(|b| {
+        b.dbnum == dbnum
+            && b.state == BatchState::Queued
+            && b.phase == crate::data_interface::initialization_phase::DataPhase::Design
+    }) else {
+        return false;
+    };
+    row.startup_room = true;
     row.held = false;
     true
 }
@@ -441,6 +466,7 @@ mod tests {
             held: false,
             reinit_requested: false,
             startup_essential: false,
+            startup_room: false,
         }
     }
 
@@ -1002,6 +1028,7 @@ mod tests {
                 held: false,
                 reinit_requested: false,
                 startup_essential: false,
+                startup_room: false,
             },
             queued(7997, 1024, 1038),
         ];
@@ -1254,6 +1281,38 @@ mod tests {
             1,
         );
         assert!(!fresh[0].startup_essential && fresh[0].held);
+    }
+
+    #[test]
+    fn the_startup_room_mark_releases_held_design_rows_and_survives_merges() {
+        use crate::data_interface::initialization_phase::DataPhase;
+        let meta_held = DataBatch {
+            phase: DataPhase::Meta,
+            db_type: "SYST".into(),
+            ..held(8191, 1, 10)
+        };
+        let mut queue = vec![meta_held, held(7997, 0, 50)];
+        assert!(!mark_startup_room(&mut queue, 8191), "Meta 行不认 startup_room");
+        assert!(mark_startup_room(&mut queue, 7997));
+        assert!(queue[1].startup_room && !queue[1].held, "含房 Design 应放行挂起");
+        assert!(is_startup_room(&queue[1]));
+
+        let outcome = enqueue(
+            &mut queue,
+            7997,
+            "DESI",
+            0,
+            55,
+            50,
+            None,
+            true,
+            BatchIntent::ApplyWindow,
+            false,
+            DataPhase::Design,
+            2,
+        );
+        assert_eq!(outcome, Enqueued::Merged);
+        assert!(queue[1].startup_room && !queue[1].held, "重扫合并后不应重新挂起");
     }
 
     /// ADR-108：只有人工点名的 Meta 重新解析算；回退检测排出来的 Meta 重建、设计库的人工重新解析与

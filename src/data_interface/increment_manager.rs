@@ -9631,7 +9631,8 @@ impl AiosDBManager {
                 found.epoch_id = active_epoch;
                 let outcome = scheduler.enqueue(registry, &found, hold);
                 let must = startup_must(&found) && scheduler.mark_startup_essential(found.dbnum);
-                startup_marked |= must;
+                let room_must = scheduler.is_queued_startup_room(found.dbnum);
+                startup_marked |= must || room_must;
                 let verb = match outcome.outcome {
                     Enqueued::New => "新排",
                     Enqueued::Merged => "并入会话",
@@ -9640,7 +9641,7 @@ impl AiosDBManager {
                 };
                 // 只有真的多出一行（New / BehindRunning）才记账；Merged / AlreadyCovered 的行早已在账上。
                 if matches!(outcome.outcome, Enqueued::New | Enqueued::BehindRunning) {
-                    adopted.push((found.phase, hold && !must));
+                    adopted.push((found.phase, hold && !(must || room_must)));
                     if found.phase == crate::data_interface::initialization_phase::DataPhase::Meta {
                         retried.push(found.dbnum);
                     }
@@ -9680,7 +9681,7 @@ impl AiosDBManager {
                 }
             }
             // 有行标成了「启动必做」：清单要是整份挂着（startup_autorun = false），拨到运行，Meta 相才过得了阶段闸。
-            if startup_marked {
+            if startup_marked || scheduler.has_queued_startup_room() {
                 coordinator.arm();
             }
             return;
@@ -9738,7 +9739,8 @@ impl AiosDBManager {
             found.epoch_id = epoch_id;
             let outcome = scheduler.enqueue(registry, &found, hold);
             let must = startup_must(&found) && scheduler.mark_startup_essential(found.dbnum);
-            startup_marked |= must;
+            let room_must = scheduler.is_queued_startup_room(found.dbnum);
+            startup_marked |= must || room_must;
             let verb = match outcome.outcome {
                 Enqueued::New => "新排",
                 Enqueued::Merged => "并入会话",
@@ -9749,7 +9751,7 @@ impl AiosDBManager {
             if merge_into_active
                 && matches!(outcome.outcome, Enqueued::New | Enqueued::BehindRunning)
             {
-                adopted.push((found.phase, hold && !must));
+                adopted.push((found.phase, hold && !(must || room_must)));
             }
             let posture = if must {
                 "，启动必做"
@@ -9777,7 +9779,7 @@ impl AiosDBManager {
         }
         // 有行标成了「启动必做」：清单要是整份挂着（startup_autorun = false），拨到运行，Meta 相才过得了阶段闸。
         // 行各自的挂起不动——设计库的行照旧等触发；Meta 相跑完换阶段重扫，那一轮没有标记行，清单回到「等触发」。
-        if startup_marked {
+        if startup_marked || scheduler.has_queued_startup_room() {
             coordinator.arm();
         }
         // 本轮没再扫到、却还排在队里的行（别的发现轮排的，典型是 `/update/execute` 排的

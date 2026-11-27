@@ -353,6 +353,9 @@ struct CoordinatorState {
     /// 与不经 `run_cli` 的入口没有这一步，不该被它拦住。
     startup_reconcile_pending: bool,
     startup_rooms_pending: bool,
+    /// 启动期常驻房间参照模型尚未建成之前，阻断 `DataPhase::Meta` 之外的相（CATA/DESI）出队：
+    /// 先让 `SYST` 等必备数据入库完成、再装载 `ResidentRoomModel`，避免 Design 任务抢在参照模型前跑。
+    design_blocked_until_resident_ready: bool,
     room_bootstrap: StartupRoomBootstrap,
     /// 本次启动核对到的覆盖面。进程级事实，**不随 `begin_discovery` 清**：重扫开
     /// 一个新 epoch，但启动那一刻核了多少库不会因此改变。
@@ -378,6 +381,7 @@ impl Default for CoordinatorState {
             model_in_flight: false,
             startup_reconcile_pending: false,
             startup_rooms_pending: false,
+            design_blocked_until_resident_ready: false,
             room_bootstrap: StartupRoomBootstrap {
                 status: "idle",
                 ..Default::default()
@@ -518,6 +522,9 @@ impl InitializationCoordinator {
             return true;
         }
         let state = self.state();
+        if state.design_blocked_until_resident_ready && phase != DataPhase::Meta {
+            return false;
+        }
         epoch_id == state.epoch_id
             && state.status == InitializationStatus::Running
             && state.current_phase == Some(phase)
@@ -1024,6 +1031,14 @@ impl InitializationCoordinator {
         state.room_bootstrap.status = "ready";
         state.room_bootstrap.current_dbnum = None;
         state.room_bootstrap.stage = Some("complete".into());
+    }
+
+    pub fn begin_room_resident_gate(&self) {
+        self.state().design_blocked_until_resident_ready = true;
+    }
+
+    pub fn release_room_resident_gate(&self) {
+        self.state().design_blocked_until_resident_ready = false;
     }
 
     pub fn startup_rooms_pending(&self) -> bool {
@@ -2046,6 +2061,32 @@ mod tests {
 
     /// 扫描期的阻断没有任务，也就没有落盘的失败记录。`reason_ref` 这时必须为空
     /// ——指向一条不存在的记录，比不给更费人时间。
+    #[test]
+    fn room_resident_gate_blocks_design_while_allowing_meta() {
+        let coordinator = coordinator();
+        let epoch = coordinator.begin_discovery();
+        coordinator.install_manifest(epoch, [DataPhase::Meta, DataPhase::Design], false, []);
+        coordinator.begin_room_resident_gate();
+
+        assert!(
+            coordinator.allows_dbnum(DataPhase::Meta, epoch, Some(8191)),
+            "Meta（SYST 等必备库）在常驻房间门开闭期间必须照常放行"
+        );
+        assert!(
+            !coordinator.allows_dbnum(DataPhase::Design, epoch, Some(7997)),
+            "常驻房间门未释放前不允许 Design 出队"
+        );
+
+        coordinator.release_room_resident_gate();
+        coordinator.reconcile_pending(epoch, [(DataPhase::Design, false)]);
+        let epoch2 = coordinator.begin_discovery();
+        coordinator.install_manifest(epoch2, [DataPhase::Design], false, []);
+        assert!(
+            coordinator.allows_dbnum(DataPhase::Design, epoch2, Some(7997)),
+            "释放常驻房间门后 Design 恢复放行"
+        );
+    }
+
     #[test]
     fn a_scan_time_blocker_points_at_no_failure_record() {
         let blocker = CatalogueBlocker::new("目录清单不可读").into_phase(DataPhase::Meta);
