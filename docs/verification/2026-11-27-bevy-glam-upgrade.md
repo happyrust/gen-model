@@ -1,0 +1,192 @@
+# Bevy 0.20.1 / glam 0.33 升级：服务端这条线的证据（2026-11-27）
+
+对应 plant-ui 仓的计划 `docs/plans/2026-11-27-bevy-egui-upgrade-plannotator.md` 阶段一。本文只写 gen-model 与它的依赖仓（old-aios-core、e3d-model、plant-mbd、pipe-model、nalgebra fork、rust-ploop-processor）；plant-ui 那一半另记。
+
+全部工作在成套 worktree `D:/work/plant-code/old/wt-bevy20/` 里做，只有本地提交，没有推送。日志在 `_logs/`，产物在 `_evidence/`，脚本在 `_scripts/`（路径都相对 `wt-bevy20/`）。
+
+## 结论
+
+- 这条线已经在 Bevy 0.20.1（crates.io 正式版，不再用 gitee fork）+ glam 0.33.12 上编过、测过，各层结果与升级前逐项相同。
+- 落库字节没变。rkyv 归档布局（`.mesh` 文件、`trans:` / `aabb:` 记录 id 的输入）逐字节一致；语料目录里 118,452 个真实 `.mesh` 文件，新旧两版读出来的内容相同，重新序列化也还是原字节。
+- 数值没变。服务端实际调用的 170 个 glam 函数（4,699 处）在 glam 0.29.3 与 0.33.12 之间逐位相同。升级本来会让 5 个函数的结果末位变掉（共 15 处调用），这 5 个已按旧算式留在本仓代码里；e3d-model 六个样例库全量生成（70,587 件）的产物与升级前逐字节相同。
+- 没做的：推送、把 aios_core 的 rev 改到新提交、并到最新主线，见「交接」。
+
+## 各仓的提交
+
+| 仓 | 分支 | 提交（旧 → 新） |
+|---|---|---|
+| old-aios-core | `upgrade/bevy-0.20`，基点 `1d17e36` | `714f560` rkyv 包装；`e3e0766` Transform 入口与两处旧算式；`39d45a3` derive_more / `angle_to`；`f949901` 换依赖 |
+| e3d-model | `upgrade/glam-0.33`，基点 `aa7fc2b` | `629fb5d` `glam_pin`；`711f60b` glam 0.33 |
+| plant-mbd | `upgrade/glam-0.33`，基点 `3dbf13a` | `cdf5de8` glam 版本要求放宽到 0.29–0.33 |
+| gen-model | `upgrade/bevy-0.20`，基点 `b38334d05` | `f4a9a4e7b` 归档金标准；`09840b5b7` 改走 aios_core 入口、数值金标准；`6625d3dee` 换依赖；`06126bd70` rust-ploop-processor |
+| nalgebra（gitee fork 的本地克隆） | `glam-0.33` | `b1ac7e0f` 加 `glam033` / `convert-glam033` |
+| rust-ploop-processor（本地克隆） | `glam-0.33` | `8c54e6e` glam 0.33 |
+
+提交是按「先做在旧依赖上也成立的准备，最后一步才换依赖」排的：每个仓换依赖之前的提交在 glam 0.29.3 + bevy fork 上不改变任何结果（在基线副本上验过，见 §2.5），换依赖那一个提交只剩清单、锁文件和改名。
+
+`Cargo.lock`（gen-model）：1065 → 1068 个包。Bevy 一族 13 个 crate 从 gitee fork 换成 0.20.1，bevy_log 等 7 个包退出；glam 由 0.29.3 换成 0.33.12（rvm-rs 自带的 0.30.10 不动）；hexasphere 15 → 19；wgpu-types 从 gitee fork 的 24 换成 crates.io 的 30；syn、log、wasm-bindgen 等十几个包是新依赖抬高的下限。逐包清单在 `_logs/stage1/gen-model-lock-diff.txt`。
+
+## 1. 改了什么
+
+1. **依赖**：`bevy_transform` / `bevy_math` / `bevy_ecs` / `bevy_reflect` 换成 crates.io 的 0.20.1；glam 0.29 → 0.33；hexasphere 15 → 19；nalgebra fork 的互转特性 `glam029` → `glam033`。e3d-model 与 plant-mbd 除版本号外源码没有编译级改动。
+2. **rkyv 0.7 留着**（计划 D7）。glam 0.30 起自带的 rkyv 实现是 rkyv 0.8，上游 `Transform` 也没有 rkyv 派生，所以 aios_core 新增 `rkyv_glam`（`GlamArchive`、`TransformArchive`），31 个类型的 90 个字段挂上 `#[with(...)]`，布局与原先逐字节一致。
+3. **fork 私有 API 收回本仓**：`Transform::transform_vec3` / `is_nan` 进 `aios_core::TransformExt`；`trans:` 记录 id 的哈希走 `aios_core::gen_transform_hash`。
+4. **5 个 glam 函数留旧算式**（§3.3）。
+5. **跟着改名的 API**：`compute_matrix` → `to_matrix`；bevy_reflect 的 `Struct` / `DynamicStruct` / `Array` / `List` 搬进子模块；`Resource` 本身已是 `Component`，`VirtualHoleData` 不再双派生；旧 `Event` 拆成 `Event` + `Message`，原先派生 `Event` 的 8 个类型两个都派生。
+
+## 2. 验证
+
+都是「升级前跑一遍、升级后跑一遍、逐项比」。升级前用的是一整套不动的基线副本（`wt-bevy20/base/`）。同一台机器，同一工具链（nightly 1.102.0，2026-11-18）。
+
+### 2.1 gen-model：CI `offline-increment-regression` 的各层
+
+gen-model `refactor` 的 HEAD 自己编不全（带 `http_api` 的 `aios-database` 与 lib 测试缺主目录里未提交的改动），所以两套都跑了：干净 HEAD，以及主目录未提交状态的快照（`upgrade/wip-snapshot`，只为验证，不合并）。
+
+| 层 | 干净 HEAD：前 → 后 | 快照：前 → 后 |
+|---|---|---|
+| `cargo check --bin aios-database`（带 `http_api`） | 编不过 → 编不过（同一处 `db_tree`，与升级无关） | 过 → 过 |
+| 文档测试（生产路径不许回放旧会话） | 1 → 1 | 1 → 1 |
+| 三道护栏脚本 | 过 → 过 | 过 → 过 |
+| 增量契约（5 个测试目标） | 35 → 35 | 35 → 35 |
+| `db8000_two_delete_fixture` | 6 → 6 | 6 → 6 |
+| `db_session_fixture_selfcheck` | 16 → 16 | 16 → 16 |
+| `db8000_session_pairs` | 20 → 20 | 20 → 20 |
+| `baseline_stream_8000` + `read_through_rows_parity` | 10 → 10 | 10 → 10 |
+| `increment_cases_registry` | 5 → 5 | 10 → 10 |
+| lib 测试（`project_hd`） | 编不过 → 编不过（同一处 `root_name_mismatch`） | 3329 过 / 2 败 / 169 忽略 → 相同 |
+| lib 测试（`project_hh`） | 同上 | 3325 过 / 2 败 / 169 忽略 → 相同 |
+| Python 单测 | 过 → 过 | 过 → 过 |
+
+两个失败的 lib 测试升级前后是同一对：`data_interface::cata_dependency::tests::all_three_write_points_persist_catalogue_dependencies`、`data_interface::model_impact::tests::the_generation_read_set_mirrors_e3d_model_and_the_model_side_modules`。
+
+### 2.1.1 CI 之外的
+
+| 项 | 升级前 | 升级后 |
+|---|---|---|
+| CI 不跑的 15 个集成测试目标（MBD 查询、原生 refno 守卫、取证探针，开真实样例库） | 132 过 / 0 败 / 4 忽略 | 逐目标相同 |
+| pipe-model 的测试 | 72 过 | 72 过 |
+| `tools/aios-patch` 的 `cargo check` | 过 | 过 |
+| `python/`（aios-py）的 `cargo check` | 编不过 | 编不过，同样的两处（`OnDemandModelResult.generated_root_refnos`、一处参数个数），与升级无关 |
+| aios_core 单独 `cargo check`（缺省特性；`render` 特性） | 过；过 | 过；过 |
+| plant-mbd 自己的测试（glam 0.29 → 0.33） | 673 过 | 673 过 |
+
+这 15 个集成测试要开真实样例库，模板目录得用本机真的那一份；照 CI 那样把 `AIOS_E3D_TEMPLATE_DIR` 指到仓内的裁剪副本会有 46 个测试失败（升级前后一样），那不是代码问题。
+
+### 2.2 e3d-model：README 列的门
+
+| 门 | 升级前 | 升级后 |
+|---|---|---|
+| `cargo test --lib` | 934 过 / 0 败 / 6 忽略 | 937 / 0 / 6（多的 3 条是 `glam_pin` 的单测） |
+| 四道静态守卫 | 20 / 20 | 20 / 20 |
+| `cargo clippy --all-targets --no-deps -- -D warnings` | 0 告警 | 0 告警 |
+| `cargo test --release --tests`（55 个集成与真库门，不设 `E3D_SKIP_REAL_GATES`） | 1146 / 0 / 19 | 1149 / 0 / 19 |
+| 六个样例库全量生成，36 个产物文件 | — | 与升级前逐字节相同 |
+
+### 2.3 归档字节
+
+- `tests/rkyv_layout_golden.rs`：金标准录于升级之前（glam 0.29.3、bevy fork `9d8f7921`），60 行。钉住的有 `Transform` / `Aabb` / 关系体字符串的归档字节与 `gen_bytes_hash`（也就是 `trans:` / `aabb:` / `geo_relate` 的记录 id）、`PlantMesh`（`.mesh`）的字节，以及 aios_core 里全部 31 个带 glam / `Transform` 字段的 rkyv 类型各一份样本。升级后照过。
+- rkyv 的派生把字段类型的约束放在 `where` 子句里，字段漏了包装并不在定义处报错。第一遍清点就这样漏了两个（`Sphere.center`、`NamedAttrValue::Vec3Type`），是金标准测试编不过才发现的。现在 `aios_core/src/rkyv_glam.rs` 末尾有一张编译期清单：本库 74 个派生了 rkyv 的类型逐个要求仍能归档、序列化、读回，漏项在编译 aios_core 时就报。`ShapeInstancesData`、`PdmsInstanceMeshData` 不在清单里——它们的 `HashMap<RefnoEnum, _>` 字段要求 `ArchivedRefnoEnum: Hash`，这两个派生在升级之前就实例化不出来（在基线副本上验过）。
+- 真实语料：`gen-model/assets/meshes` 下 118,452 个 `.mesh` 文件（1.76 GB）。新旧两版各读一遍，逐文件记「读不读得出、读出内容的摘要、重新序列化是否还是原字节」：两版都是 118,452 个全部读出、全部原字节，两份清单逐字节相同（`_evidence/mesh-corpus/`）。
+
+### 2.4 数值金标准
+
+`tests/numeric_golden.rs`，位模式录于升级之前，升级后逐位比对：
+
+- 矩阵拆成 `Transform`（`aios_core::transform_from_mat4`）4,096 例：任意旋转、绕坐标轴 90° 的整数倍、单位 / 等比 / 不等比 / 镜像缩放、带负零与大坐标的平移。
+- 弯头摆放（`RotateInfo::cal_rotate_info`）2,048 例。
+
+这份测试确实拦得住：把被测函数换回 glam 0.33 自己的实现，矩阵分解 16 块全红、弯头摆放 8 块全红（`_logs/stage1/golden-03-*.log`、`golden-04-*.log`）。
+
+### 2.5 换依赖之前的提交在旧依赖上不改变结果
+
+在基线副本上把 old-aios-core 检到 `39d45a3`、e3d-model 检到 `629fb5d`、gen-model 快照上叠 `09840b5b7`，依赖仍是 glam 0.29.3 + bevy fork：两份金标准照过；e3d-model `cargo test --lib` 937 / 0 / 6，六个样例库的 36 个产物文件与基线逐字节相同。也就是说，留旧算式的那几个函数在旧 glam 上算出来的就是旧 glam 自己的结果。
+
+## 3. 数值是怎么查的
+
+### 3.1 两个版本逐函数对拍
+
+`_probe/glam-drift`：同一个程序同时链接 glam 0.29.3 与 0.33.12，对每个函数喂同一批输入（两万组，输入由程序自己生成，不经过 glam），比结果的位模式。1,037 个用例，覆盖向量、四元数、矩阵、仿射变换的 f32 / f64 两套，含运算符。本机（Windows、nightly 1.102）的结果：996 例逐位相同，41 例不同（`_evidence/glam-drift/windows-nightly-1.102.txt`）。
+
+不同的那些，按算式变化归类：
+
+| 函数 | 变化 |
+|---|---|
+| `Mat4::to_scale_rotation_translation`（f32；`Transform::from_matrix` 就是它） | 改成先取 3×3 再走 `Mat3A` / `Quat::from_mat3a`；约八分之一的输入末位差 1–2 ulp |
+| `Mat3` / `Mat3A` / `DMat3` 的 `determinant`、`inverse`；`Affine3A` / `DAffine3` 的 `inverse` | 行列式由 `z · (x × y)` 改成 `x · (y × z)` |
+| 各向量类型的 `project_onto`、`reject_from` | 先乘倒数改成先除 |
+| `look_to_rh` / `look_to_lh` | 不再替调用方归一化方向（传非单位向量结果完全不同） |
+| `f32` / `f64` 的 `lerp`、`remap`（`FloatExt`） | 算式改写 |
+| `rotate_towards`、`DQuat::is_near_identity`、`Vec3A` / `Vec4` 的 `round` | 行为修正 |
+
+`f64` 的 `DMat4::to_scale_rotation_translation` 两版相同，所以 `persisted_transform`（房间判定与落库用的那一个）本来就不受影响。
+
+`min` / `max` 一族要单说：在 Linux + rustc 1.83 上对拍，两版对正负零的取法不同（数值相等，只差零的符号位）；在本机这套工具链上没有这个差别。换工具链出包时要留意。
+
+### 3.2 调用点普查
+
+把 glam 每个浮点函数标成 deprecated，让编译器把调用点逐处列出来（`_scripts/glam-census/`），不靠文本搜索。范围是 gen-model 的库与全部二进制目标，连同它拉进来的 aios_core、e3d-model、plant-mbd、pipe-model、nalgebra fork、rust-ploop-processor 的库目标；带 `http_api` 的那一份在快照上另跑了一遍。
+
+最终状态（`_evidence/glam-census-server-final/`）：
+
+| crate | 用到的 glam 函数 | 调用处 |
+|---|---|---|
+| aios-database（gen-model） | 95 | 635 |
+| aios_core | 87 | 638 |
+| e3d-model | 77 | 2,261 |
+| plant-mbd | 38 | 1,086 |
+| nalgebra（互转） | 21 | 50 |
+| rust-ploop-processor | 7 | 21 |
+| pipe-model | 5 | 8 |
+| 合计（去重） | 170 | 4,699 |
+
+与 §3.1 的结果一对：170 个函数全部在对拍里有用例，全部逐位相同。带 `http_api` 的那份（4,697 处）结论相同。
+
+### 3.3 留旧算式的 5 个函数
+
+第一遍普查（还没动代码时）找到被用到又不逐位相同的函数 5 个、调用 15 处：
+
+| glam 函数 | 调用处 | 现在走 |
+|---|---|---|
+| `Mat4::to_scale_rotation_translation`（经 `Transform::from_matrix`） | aios_core 6 处（世界变换、本地变换）、gen-model 3 处（`model_memory_store`、`room_resident`） | `aios_core::transform_from_mat4` |
+| `Mat3::inverse` | aios_core 1 处（`RotateInfo::cal_rotate_info`，弯头的圆心与半径） | `prim_geo::helper::mat3_inverse` |
+| `DMat3::determinant` | e3d-model 1 处（`solid` 接缝标架的镜像判定） | `e3d_model::glam_pin` |
+| `DMat3::inverse` | e3d-model 3 处（`solid` 接缝标架 2 处、`elmodl` 附着角 1 处） | 同上 |
+| `DVec3::reject_from` | e3d-model 1 处（`solid` 地板清理） | 同上 |
+
+为什么不让它跟着 glam 变：这些结果进记录 id（`trans:` 是变换字节的哈希）、进落库几何，房间判定还要求现算的与库里读回的逐位相同；e3d-model 的产物要求逐字节可复现，烘焙网格按内容哈希寻址。末位一变，同一份输入就落成新的 id、新的网格。
+
+旧算式都是用 glam 0.33 里逐位未变的基本运算（点积、叉积、向量乘标量、`Quat::from_mat3` 等）重写的，对拍里各有用例（`shim …`，20 例，全部 0 差异），仓内各有金标准守着（§2.4、`glam_pin` 的单测）。
+
+### 3.4 不钉会怎样
+
+实际试过：e3d-model 只改 glam 版本、不加 `glam_pin`，六个样例库里 `aps250110`、`aps250209` 两个库的 `generated.rvm` / `model.obj` / `elements.json` 变了——顶点与体积末位不同，`aps250209` 的 OBJ 多 3 行、RVM 长 160 字节（有元素的三角剖分变了）。加上 `glam_pin` 之后 36 个文件全部与升级前逐字节相同（`_scripts/e3dmodel-compare.ps1`）。
+
+## 4. 没验的与要留意的
+
+- 没有连数据库跑真实工程的整库生成与增量（要现场的数据库栈），`aios-database rvm-check` 的全库对拍也没跑。这一层用 e3d-model 六个样例库全量生成逐字节对比、两份金标准、11.8 万个 `.mesh` 文件回读来替代。
+- Linux 出包（`linux-binary.yml`）没验。除了能不能编，还有 §3.1 说的 `min` / `max` 对正负零的取法：它跟工具链有关，换工具链出包之前，在那套工具链上把对拍程序跑一遍。
+- Bevy 0.20 的 `Transform` 在 `serialize` 特性下多了 `#[serde(default)]`：反序列化时缺字段不再报错、取缺省值；序列化输出不变。没发现依赖「缺字段要报错」的地方，但没有逐处查。
+- 升级前就红的照旧红：gen-model 干净 HEAD 编不全、两个 lib 测试、`python/`（aios-py）。
+- gen-model 除 `aios-database` 外还有十几个二进制目标，调用点普查与 `cargo check` 覆盖了它们，没有逐个运行。
+- plant-ui 那条线的 `vendor/rs-core` 是另一份 aios_core，同一组改动要在计划的阶段三重放一遍；`_scripts/patches/aios_core_*.py` 与 `_scripts/rkyv_glam_with.py` 就是为重放留的。
+
+## 5. 交接：收口时要做的
+
+1. 推 gitee：nalgebra 的 `glam-0.33`（`b1ac7e0f`）、rust-ploop-processor 的 `glam-0.33`（`8c54e6e`）。推完删掉 gen-model `Cargo.toml` 里两段临时 `[patch]`，重新解析 `Cargo.lock`。
+2. 推 old-aios-core 的 `upgrade/bevy-0.20`，然后把 gen-model `Cargo.toml` 与 `python/Cargo.toml` 里 aios_core 的 rev（现在是 `3a3df62`，两处要逐字一致）改到新提交。
+3. e3d-model、plant-mbd 的分支并进各自主线。e3d-model 主线在这期间已经前进，`changelog.md` 顶部两边各加了一节，合并时都留。
+4. gen-model 的 `upgrade/bevy-0.20` 并进 refactor。升级改动在主目录未提交状态的快照上能干净套上（没有冲突），并之前再对一次当时的主线。
+5. plant-ui 也升到 glam 0.33 之后，把 plant-mbd 的 glam 版本要求从 `>=0.29, <0.34` 收紧成 `0.33`。
+
+## 6. 怎么复跑
+
+```powershell
+cd D:\work\plant-code\old\wt-bevy20\_scripts
+pwsh -NoProfile -File genmodel-gate.ps1 -Tag <名字> -RepoDir gen-model-wip      # CI 离线各层
+pwsh -NoProfile -File genmodel-extra.ps1 -Tag <名字> -RepoDir gen-model-wip     # CI 之外的集成测试
+pwsh -NoProfile -File e3dmodel-gate.ps1 -Tag <名字>                             # e3d-model 的门 + 六库全量生成
+pwsh -NoProfile -File e3dmodel-compare.ps1 -A baseline -B <名字>                # 产物逐文件比
+pwsh -NoProfile -File glam-census\run-census.ps1 -Consumer gen-model -Tag <名字> # 调用点普查
+```
+
+对拍程序在 `_probe\glam-drift`（`cargo run --release -- <结果.tsv>`）；基线副本在 `base\`。
