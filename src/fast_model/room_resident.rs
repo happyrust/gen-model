@@ -476,7 +476,7 @@ impl ResidentRoomModel {
             for geo in &inst.insts {
                 entry.insts.push(ResidentInst {
                     geo_hash: geo.geo_hash.clone(),
-                    matrix: (inst.world_trans * geo.transform).compute_matrix(),
+                    matrix: (inst.world_trans * geo.transform).to_matrix(),
                 });
             }
         }

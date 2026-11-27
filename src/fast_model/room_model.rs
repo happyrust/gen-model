@@ -845,7 +845,7 @@ async fn cal_room_refnos_from(
                         let Some(pts) = o_pts else {
                             return false;
                         };
-                        let pt_trans = (g.world_trans * (*trans)).compute_matrix();
+                        let pt_trans = (g.world_trans * (*trans)).to_matrix();
                         any_point_inside(
                             tri_mesh,
                             pts.iter().map(|pt| {
@@ -1117,7 +1117,7 @@ impl PanelMeshes {
                 };
                 let Some(tri_mesh) = crate::fast_model::room_predicate::panel_tri_mesh(
                     &mesh,
-                    (inst.world_trans * geo.transform).compute_matrix(),
+                    (inst.world_trans * geo.transform).to_matrix(),
                 ) else {
                     built
                         .failures
@@ -1765,7 +1765,7 @@ async fn element_world_points(
             let Some(pts) = pts else {
                 continue;
             };
-            let pt_trans = (geom_pts.world_trans * (*trans)).compute_matrix();
+            let pt_trans = (geom_pts.world_trans * (*trans)).to_matrix();
             points.extend(pts.iter().map(|pt| -> Point<Real> {
                 pt_trans.as_dmat4().transform_point3(*pt).as_vec3().into()
             }));
@@ -1842,7 +1842,7 @@ impl RoomInput for crate::fast_model::model_memory_store::ProjectedGeometry {
 ///
 /// **按库上那份 f32 变换合成**：世界变换与本地摆放先各自折成落库的那份 `Transform`
 /// （`e3d_model_service::persisted_transform`），再与库行回读（[`durable_room_inputs`]）同一个乘法、同一个
-/// `compute_matrix()`——bake 时、投影记录、整库重算 / 从零初始化三条路对同一件几何的判定点逐位相同。库里只存得下
+/// `to_matrix()`——bake 时、投影记录、整库重算 / 从零初始化三条路对同一件几何的判定点逐位相同。库里只存得下
 /// f32，所以向它对齐：直接用 e3d-model 的 f64 矩阵会与库行合成的差几微米，正好贴着房间边界的构件（AMS SCTN
 /// 24381_2293 的底面就落在 R230 的地板上）会在重新生成与整库重算之间来回进出房间。
 ///
@@ -1863,7 +1863,7 @@ pub(crate) fn projected_mesh_to_world(
         _ => Transform::IDENTITY,
     };
     (persisted_transform(world_transform) * local)
-        .compute_matrix()
+        .to_matrix()
         .as_dmat4()
 }
 
@@ -1952,7 +1952,7 @@ pub(crate) fn durable_room_inputs(rows: &[GeomInstQuery]) -> Vec<DurableRoomGeom
                 world_bounds,
                 mesh_id: inst.geo_hash.clone(),
                 mesh_to_world: (row.world_trans * inst.transform)
-                    .compute_matrix()
+                    .to_matrix()
                     .as_dmat4(),
             })
         })

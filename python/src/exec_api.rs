@@ -3185,7 +3185,7 @@ pub fn export_obj(py: Python<'_>, refno: String, dir: PathBuf) -> PyResult<Py<Py
                             missing.push(inst.geo_hash.clone());
                             continue;
                         };
-                        let matrix = (geom_inst.world_trans * inst.transform).compute_matrix();
+                        let matrix = (geom_inst.world_trans * inst.transform).to_matrix();
                         let columns = matrix.to_cols_array_2d();
                         let (normal_basis, mirrored) = obj_normal_basis(std::array::from_fn(|i| {
                             [columns[i][0], columns[i][1], columns[i][2]]
