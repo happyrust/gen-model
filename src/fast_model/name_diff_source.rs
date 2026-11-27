@@ -247,6 +247,10 @@ impl ContentSource for SetContent {
         out.dedup();
         Ok(out)
     }
+
+    fn referrers_available(&self) -> bool {
+        self.references.is_some()
+    }
 }
 
 /// 别的库里引用目标现在的名称：按库号开一个钉在文件最新会话上的 `DbSet`，读存的 `NAME`。打不开的库、
@@ -562,7 +566,7 @@ pub fn compare_sessions(
     for (content, sesno) in [(&mut content_a, a), (&mut content_b, b)] {
         if let Err(reason) = content.attach_references(file, sesno) {
             warnings.push(format!(
-                "会话 {sesno} 的反向引用表打不开（{reason}）：被引用对象改名时，引用方可能没有逐个比内容"
+                "会话 {sesno} 的反向引用表打不开（{reason}）：找不了引用方"
             ));
         }
     }

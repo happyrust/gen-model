@@ -106,7 +106,7 @@ fn succession_needs_same_noun_and_another_refno() {
             deleted(51, "/Y", "EQUI", "renamed"),
         ],
     };
-    assert_eq!(successor_record(&unit(52, "EQUI", "/X"), &ledger), None, "类型不同");
+    assert_eq!(successor_record(&unit(52, "EQUI", "/X"), &ledger, &CHAIN), None, "类型不同");
     assert_eq!(
         plan_units(&[unit(51, "EQUI", "/Y")], &ledger, &CHAIN, TARGET)[0].1,
         Plan::Compare { sesno: 102, source: SOURCE_PUBLISHED_SESNO, superseded: None },
@@ -114,16 +114,61 @@ fn succession_needs_same_noun_and_another_refno() {
     );
 }
 
-/// 消失的单元：有版本记录、目标一侧不再是有真实名字的单元、没被接替。
+/// 接替有多条旧记录（同一个位号删了建、建了又删，前一代的删除没推）：取最近一次提资的那条，不取参考号最小的。
 #[test]
-fn gone_records_skip_current_and_taken_over_units() {
+fn succession_takes_the_most_recently_published_record() {
+    let ledger = PublishedLedger {
+        versions: HashMap::from([
+            version(50, None, Some(101)),
+            version(55, Some(103), None),
+            version(58, None, None),
+            version(59, Some(7), None),
+        ]),
+        deletes: vec![
+            deleted(50, "/X", "EQUI", "deleted"),
+            deleted(55, "/X", "EQUI", "deleted"),
+            deleted(58, "/X", "EQUI", "deleted"),
+            deleted(59, "/X", "EQUI", "renamed"),
+        ],
+    };
+    let current = unit(60, "EQUI", "/X");
+    assert_eq!(
+        successor_record(&current, &ledger, &CHAIN).map(|record| record.refno),
+        Some(k(55)),
+        "基准在链上最晚的那条；不在链上的（59）、没有基准的（58）排在后面"
+    );
+    assert_eq!(
+        plan_units(&[current], &ledger, &CHAIN, TARGET)[0].1,
+        Plan::Compare { sesno: 103, source: SOURCE_SUPERSEDED_RECORD, superseded: Some(k(55)) }
+    );
+
+    let no_baseline = PublishedLedger {
+        versions: HashMap::from([version(50, None, None), version(55, None, None)]),
+        deletes: vec![deleted(50, "/X", "EQUI", "deleted"), deleted(55, "/X", "EQUI", "deleted")],
+    };
+    assert_eq!(
+        successor_record(&unit(60, "EQUI", "/X"), &no_baseline, &CHAIN).map(|record| record.refno),
+        Some(k(55)),
+        "分不出先后时取参考号大的"
+    );
+}
+
+/// 消失的单元：有版本记录、还在待删除列表里、目标一侧不再是有真实名字的单元、没被接替。删除已经推过
+/// （交付删除记录清掉了）的不算。
+#[test]
+fn gone_records_need_a_pending_delete_and_skip_current_and_taken_over_units() {
     let ledger = PublishedLedger {
         versions: HashMap::from([
             version(1, Some(100), None),
             version(2, Some(100), None),
             version(3, Some(100), None),
+            version(4, Some(100), None),
         ]),
-        deletes: Vec::new(),
+        deletes: vec![
+            deleted(1, "/A", "EQUI", "renamed"),
+            deleted(2, "/B", "EQUI", "deleted"),
+            deleted(3, "/C", "EQUI", "deleted"),
+        ],
     };
     let current = BTreeSet::from([k(1)]);
     let taken = BTreeSet::from([k(2)]);
@@ -131,7 +176,7 @@ fn gone_records_skip_current_and_taken_over_units() {
         .into_iter()
         .map(|record| record.refno)
         .collect();
-    assert_eq!(gone, vec![k(3)]);
+    assert_eq!(gone, vec![k(3)], "4 的删除已经推过，交付删除记录不在了");
 }
 
 /// 目标一侧选单元：范围里有真实名字的单元；没有真实名字的只计数；重名的不进来、报出来。
@@ -289,4 +334,27 @@ fn reconcile_keeps_the_most_significant_summary() {
     );
     assert_eq!(units.len(), 1);
     assert_eq!(units[0].category, Category::Modified);
+}
+
+/// 对账时同一个名称在两组里判出不同的类别（基准不同）：只留一行，取更重的那个，与先后无关。
+#[test]
+fn reconcile_keeps_one_row_per_name_with_the_most_significant_category() {
+    let a = suite();
+    let mut b = suite();
+    b.set(11, "XLEN", "150");
+    let box_row = |outcome: DiffOutcome| {
+        outcome
+            .rows
+            .into_iter()
+            .find(|row| row.name == "/AIOS-SUITE-BOX-A1")
+            .expect("BOX-A1 的行")
+    };
+    let modified = box_row(group_outcome(&a, &b, &[k(10)]));
+    let unchanged = box_row(group_outcome(&b, &b, &[k(10)]));
+    assert_eq!((modified.category, unchanged.category), (Category::Modified, Category::Unchanged));
+    for rows in [vec![unchanged.clone(), modified.clone()], vec![modified, unchanged]] {
+        let (rows, _) = reconcile(rows, Vec::new());
+        assert_eq!(rows.len(), 1, "同一个名称只留一行");
+        assert_eq!(rows[0].category, Category::Modified);
+    }
 }

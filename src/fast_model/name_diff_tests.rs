@@ -772,3 +772,93 @@ fn change_summaries_are_capped() {
     assert!(equi.changes_truncated);
     assert_eq!(unit(&outcome, "/AIOS-SUITE-EQ-A").changes.len(), MAX_UNIT_CHANGES);
 }
+
+/// 找引用方这一步做不了的一侧：成员、属性照读；`available = false` 是反向引用表没挂上，否则是点查报错。
+struct NoReferrers<'w> {
+    world: &'w World,
+    available: bool,
+}
+
+impl ContentSource for NoReferrers<'_> {
+    fn members(&self, key: Key) -> Result<Vec<Key>, String> {
+        self.world.members(key)
+    }
+
+    fn attributes(&self, key: Key) -> Result<Vec<(String, AttrValue)>, String> {
+        self.world.attributes(key)
+    }
+
+    fn referrers(&self, _key: Key) -> Result<Vec<Key>, String> {
+        if self.available {
+            Err("反向引用表读坏了".to_string())
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    fn referrers_available(&self) -> bool {
+        self.available
+    }
+}
+
+/// 找引用方做不完（表没挂上、点查失败、要查的元素超过上限）时，不留下没比过就记未修改的引用方：范围里每个名称都
+/// 比内容，被改名对象的引用方照样判修改，并记一条告警。
+#[test]
+fn incomplete_referrer_lookup_falls_back_to_comparing_every_name() {
+    let mut a = suite();
+    a.set_ref(33, "CREF", 11);
+    let mut b = a.clone();
+    b.rename(11, Some("/AIOS-SUITE-BOX-A1-NEW"));
+    let candidates = naive_candidates(&a, &b);
+    let (ia, ib) = (a.index(100), b.index(101));
+    let types = unit_types();
+    let rules = NameRules::default();
+    let metadata = PureMetadata::default();
+    let judge = |source_a: &dyn ContentSource, source_b: &dyn ContentSource, cap: usize| {
+        diff_by_name_capped(
+            &DiffInput {
+                dbnum: DB,
+                a: Side { index: &ia, source: source_a },
+                b: Side { index: &ib, source: source_b },
+                scope: &[],
+                candidates: Some(&candidates),
+                unit_types: &types,
+                rules: &rules,
+                metadata: &metadata,
+                foreign: &NoForeignNames,
+            },
+            cap,
+        )
+    };
+    let full = run(&a, &b);
+    let unattached = NoReferrers { world: &a, available: false };
+    let failing = NoReferrers { world: &b, available: true };
+    for (label, outcome) in [
+        ("反向引用表没挂上", judge(&unattached, &b, MAX_REFERRER_LOOKUPS)),
+        ("点查失败", judge(&a, &failing, MAX_REFERRER_LOOKUPS)),
+        ("超过上限", judge(&a, &b, 0)),
+    ] {
+        assert_eq!(row(&outcome, "/AIOS-SUITE-V1").category, Category::Modified, "{label}");
+        assert_eq!(outcome.rows, full.rows, "{label}：与每个名称都比的结论相同");
+        assert_eq!(outcome.warnings.len(), 1, "{label}：{:?}", outcome.warnings);
+    }
+    assert!(
+        judge(&a, &b, MAX_REFERRER_LOOKUPS).warnings.is_empty(),
+        "做得完时不告警"
+    );
+}
+
+/// 被跳过的数量按目标一侧、范围内数：没有名字的元素、自动命名的元素、没有真实名字的单元。两个入口用同一个数法。
+#[test]
+fn skipped_counts_cover_unnamed_auto_named_and_nameless_units() {
+    let mut w = suite();
+    w.add(70, "BRAN", Some(30), None, &[])
+        .add(71, "EQUI", Some(2), Some("/Copy-of-AIOS-SUITE-EQ-B"), &[]);
+    let index = w.index(101);
+    let rules = NameRules::default();
+    let all = skipped_in_scope(&index, &[], &rules, &unit_types());
+    assert_eq!((all.unnamed, all.auto_named, all.unnamed_units), (4, 1, 2));
+    let scoped = skipped_in_scope(&index, &[k(30)], &rules, &unit_types());
+    assert_eq!((scoped.unnamed, scoped.auto_named, scoped.unnamed_units), (3, 0, 1));
+    assert_eq!(run(&w, &w).skipped, all, "对比结果里带的就是这个数");
+}
