@@ -3558,6 +3558,94 @@ pub async fn rule_check_bran_run(
     }))
 }
 
+/// GET /api/v1/rule-check/bran/run-all[?rules=hyd-007,...] — 对全部有隐式管身的 BRAN 执行 BRAN 拓扑规则并
+/// 按规则汇总。适用范围同单根接口；同库的 BRAN 共用一份 DbSet，逐库顺序跑。单根建链失败计入
+/// `brans_failed`，不中断整批。
+pub async fn rule_check_bran_run_all(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<rule_check::bran_rules::BranRunAllResponse>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let started = std::time::Instant::now();
+    let ids: Option<Vec<String>> = request.rules.as_deref().map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    });
+    let brans = crate::fast_model::spatial_tube_index::read_from(&aios_core::SUL_DB)
+        .await
+        .map_err(ApiError::from_domain)?;
+    let brans_total = brans.len();
+    let mut failures: Vec<String> = Vec::new();
+    let mut by_db: std::collections::BTreeMap<u32, Vec<(RefU64, _)>> =
+        std::collections::BTreeMap::new();
+    for &branch in brans.keys() {
+        let text = RefnoEnum::from(branch).to_pdms_str();
+        match crate::fast_model::e3d_model_service::parse_refno(&text) {
+            Ok(refno) => by_db.entry(refno.dbno()).or_default().push((branch, refno)),
+            Err(error) => failures.push(format!("{text}: {error:#}")),
+        }
+    }
+    let service = super::mbd::service().await?;
+    let attrs = state.direct_tree.get().await.ok();
+    let mut per_branch = Vec::new();
+    for (dbno, group) in by_db {
+        let service = service.clone();
+        let attrs = attrs.clone();
+        let ids = ids.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let set = service.build_set(dbno, None)?;
+            let config = rule_check::bran_rules::BranRuleConfig::default();
+            let mut done = Vec::with_capacity(group.len());
+            let mut failed = Vec::new();
+            for (branch, refno) in group {
+                let chain = crate::mbd::branch_query_with_diameters(&set, refno)
+                    .map_err(|error| error.to_string())
+                    .and_then(|query| {
+                        rule_check::bran::BranchChain::from_query(branch, &query.result)
+                    });
+                let chain = match chain {
+                    Ok(chain) => chain,
+                    Err(message) => {
+                        failed.push(format!("{}: {message}", branch.to_pdms_str()));
+                        continue;
+                    }
+                };
+                done.push(match attrs.as_deref() {
+                    Some(attrs) => rule_check::bran_rules::evaluate_chain_in_scope(
+                        &chain,
+                        ids.as_deref(),
+                        &config,
+                        rule_check::bran_rules::BranScope {
+                            instrument_tubing: rule_check::is_instrument_tubing_bran(branch, attrs),
+                        },
+                    ),
+                    None => rule_check::bran_rules::evaluate_chain(&chain, ids.as_deref(), &config),
+                });
+            }
+            anyhow::Ok((done, failed))
+        })
+        .await;
+        match outcome {
+            Ok(Ok((done, failed))) => {
+                per_branch.extend(done);
+                failures.extend(failed);
+            }
+            Ok(Err(error)) => failures.push(format!("库 {dbno} 打不开: {error:#}")),
+            Err(join) => failures.push(format!("库 {dbno} 的评测任务异常结束: {join}")),
+        }
+    }
+    Ok(Json(rule_check::bran_rules::aggregate_run_all(
+        per_branch,
+        ids.as_deref(),
+        brans_total,
+        failures,
+        started.elapsed().as_millis(),
+    )))
+}
+
 /// GET /api/v1/rule-check/rooms — 房间语义自检（GitHub #177）：
 /// `refno` 缺省出全量房间块表；`refno=<a_b>` 追加该物项视图（持久化归属 +
 /// `:Firezone` 原文与安全序列 + 世界盒 + 几何候选房）。

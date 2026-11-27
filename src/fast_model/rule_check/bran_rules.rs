@@ -12,6 +12,8 @@
 //!
 //! 入口：`GET /api/v1/rule-check/bran/rules` 与 `GET /api/v1/rule-check/bran/run?refno=<bran>`。
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use super::bran::{BranchChain, ChainElem, Dir, WeldKind};
@@ -2230,6 +2232,121 @@ fn finalize_result(
     }
 }
 
+/// 全项目汇总里的一条违规：带上所在 BRAN。
+#[derive(Debug, Serialize)]
+pub struct BranRunAllViolationJson {
+    pub branch_refno: String,
+    #[serde(flatten)]
+    pub violation: BranViolationJson,
+}
+
+/// 全项目汇总里的一条规则。
+#[derive(Debug, Serialize)]
+pub struct BranRunAllRuleJson {
+    pub id: &'static str,
+    pub issue: u32,
+    pub discipline: &'static str,
+    pub title: &'static str,
+    pub requirement: &'static str,
+    pub unit: &'static str,
+    /// 跑过这条规则的 BRAN 数（按适用范围跳过的不算）。
+    pub brans_checked: usize,
+    pub checked_pairs: usize,
+    pub violation_total: usize,
+    pub violations: Vec<BranRunAllViolationJson>,
+    pub truncated: bool,
+}
+
+/// `GET /api/v1/rule-check/bran/run-all` 的应答。
+#[derive(Debug, Serialize)]
+pub struct BranRunAllResponse {
+    /// 隐式管身索引里的 BRAN 数。
+    pub brans_total: usize,
+    /// 建链成功、跑了规则的 BRAN 数。
+    pub brans_checked: usize,
+    /// 建链失败、或所在库打不开的 BRAN 数；明细只列前 20 条在 `warnings`。
+    pub brans_failed: usize,
+    pub rules_run: usize,
+    pub results: Vec<BranRunAllRuleJson>,
+    pub elapsed_ms: u128,
+    pub warnings: Vec<String>,
+}
+
+/// 按规则汇总逐根 BRAN 的结果：违规按 BRAN 顺序收，每条规则最多 [`MAX_VIOLATIONS_PER_RULE`] 条；
+/// 逐根的 warnings 按原文去重计数，`failures` 只列前 20 条。
+pub fn aggregate_run_all(
+    per_branch: Vec<BranRuleCheckResponse>,
+    ids: Option<&[String]>,
+    brans_total: usize,
+    failures: Vec<String>,
+    elapsed_ms: u128,
+) -> BranRunAllResponse {
+    let (rules, _) = select_bran_rules(ids);
+    let mut results: Vec<BranRunAllRuleJson> = rules
+        .iter()
+        .map(|rule| BranRunAllRuleJson {
+            id: rule.id,
+            issue: rule.issue,
+            discipline: rule.discipline,
+            title: rule.title,
+            requirement: rule.requirement,
+            unit: UNIT,
+            brans_checked: 0,
+            checked_pairs: 0,
+            violation_total: 0,
+            violations: Vec::new(),
+            truncated: false,
+        })
+        .collect();
+    let brans_checked = per_branch.len();
+    let mut warning_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for response in per_branch {
+        for warning in response.warnings {
+            *warning_counts.entry(warning).or_default() += 1;
+        }
+        for result in response.results {
+            let Some(slot) = results.iter_mut().find(|slot| slot.id == result.id) else {
+                continue;
+            };
+            slot.unit = result.unit;
+            slot.brans_checked += 1;
+            slot.checked_pairs += result.checked_pairs;
+            slot.violation_total += result.violation_total;
+            slot.truncated |= result.truncated;
+            for violation in result.violations {
+                if slot.violations.len() >= MAX_VIOLATIONS_PER_RULE {
+                    slot.truncated = true;
+                    break;
+                }
+                slot.violations.push(BranRunAllViolationJson {
+                    branch_refno: response.branch_refno.clone(),
+                    violation,
+                });
+            }
+        }
+    }
+    let brans_failed = failures.len();
+    let mut warnings: Vec<String> = warning_counts
+        .into_iter()
+        .map(|(text, count)| format!("{text}（{count} 根）"))
+        .collect();
+    warnings.extend(
+        failures
+            .into_iter()
+            .take(20)
+            .map(|failure| format!("BRAN 未能评测: {failure}")),
+    );
+    BranRunAllResponse {
+        brans_total,
+        brans_checked,
+        brans_failed,
+        rules_run: results.len(),
+        results,
+        elapsed_ms,
+        warnings,
+    }
+}
+
 /// 只适用于仪表管线的规则（仪控#24–#30：仪表管坡度与支架）。通风流量计的 `inst-033` 不在其内。
 fn requires_instrument_tubing(rule: &BranRuleSpec) -> bool {
     matches!(
@@ -4297,5 +4414,56 @@ mod tests {
             BranScope::default(),
         );
         assert_eq!(ids(&explicit), vec!["inst-025"], "显式点名的规则照常跑");
+    }
+
+    #[test]
+    fn run_all_aggregates_per_branch_results_by_rule() {
+        let chain_with_run = |run_mm: f64| {
+            build_chain(vec![
+                member("1_1", 0, "ELBO", [0.0, 0.0, 0.0], [100.0, 0.0, 0.0], Some(114.3)),
+                member(
+                    "1_1~1_2",
+                    1,
+                    "TUBI",
+                    [100.0, 0.0, 0.0],
+                    [100.0 + run_mm, 0.0, 0.0],
+                    Some(114.3),
+                ),
+                member(
+                    "1_2",
+                    2,
+                    "ELBO",
+                    [100.0 + run_mm, 0.0, 0.0],
+                    [100.0 + run_mm, 100.0, 0.0],
+                    Some(114.3),
+                ),
+            ])
+        };
+        let cfg = BranRuleConfig::default();
+        let ids = vec!["hyd-007".to_string()];
+        let short = evaluate_chain(&chain_with_run(100.0), Some(&ids), &cfg);
+        let long = evaluate_chain(&chain_with_run(250.0), Some(&ids), &cfg);
+        assert_eq!(short.results[0].violation_total, 1);
+        assert_eq!(long.results[0].violation_total, 0);
+        let short_refno = short.branch_refno.clone();
+
+        let all = aggregate_run_all(
+            vec![short, long],
+            Some(&ids),
+            3,
+            vec!["1/999: 成员表为空".to_string()],
+            7,
+        );
+        assert_eq!(
+            (all.brans_total, all.brans_checked, all.brans_failed, all.rules_run),
+            (3, 2, 1, 1)
+        );
+        let hyd = &all.results[0];
+        assert_eq!(
+            (hyd.id, hyd.brans_checked, hyd.checked_pairs, hyd.violation_total),
+            ("hyd-007", 2, 2, 1)
+        );
+        assert_eq!(hyd.violations[0].branch_refno, short_refno);
+        assert!(all.warnings.iter().any(|w| w.contains("1/999")));
     }
 }
