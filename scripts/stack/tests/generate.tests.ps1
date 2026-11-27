@@ -279,6 +279,48 @@ Test '数据库配置写入：stack.toml 的 host / user / password 会写进后
     Assert-NotMatch $out 'topsecret-pw' 'stack config 绝不打印数据库密码'
 }
 
+Test 'rs-server 接口配置写入：stack.toml 的普华与 MySQL 字段写入 rs-server/DbOption.toml 且不打印密钥' {
+    $script:GenSaid.Clear()
+    $env0 = New-GenRoot ''
+    $extra = @"
+[rs_server]
+plat_url = "http://plat.example.invalid:8080/"
+plat_ukey = "test-ukey-secret"
+puhua_database_ip = "10.0.0.10:3306"
+puhua_database_user = "phuser"
+puhua_database_password = "test-ph-pass-secret"
+mysql_ip = "10.0.0.11"
+mysql_port = "3307"
+mysql_user = "myuser"
+mysql_password = "test-my-pass-secret"
+"@
+    $raw = [System.IO.File]::ReadAllText($env0.Config).Replace('[rs_server]', $extra.TrimEnd())
+    Write-TestFile $env0.Config $raw
+    $cfg = Get-StackConfig $env0.Config
+    Initialize-BackendFiles $cfg
+    Initialize-RsServerFiles $cfg
+    $rs = Read-Lines (Join-Path $cfg.RsServer.WorkDir 'DbOption.toml')
+    Assert-Equal 'plat_url = "http://plat.example.invalid:8080"' (Get-Line $rs 'plat_url') 'rs-server plat_url 写入'
+    Assert-Equal 'plat_ukey = "test-ukey-secret"' (Get-Line $rs 'plat_ukey') 'rs-server plat_ukey 写入'
+    Assert-Equal 'puhua_database_ip = "10.0.0.10:3306"' (Get-Line $rs 'puhua_database_ip') 'rs-server puhua_database_ip 写入'
+    Assert-Equal 'puhua_database_user = "phuser"' (Get-Line $rs 'puhua_database_user') 'rs-server puhua_database_user 写入'
+    Assert-Equal 'puhua_database_password = "test-ph-pass-secret"' (Get-Line $rs 'puhua_database_password') 'rs-server puhua_database_password 写入'
+    Assert-Equal 'ip = "10.0.0.11"' (Get-Line $rs 'ip') 'rs-server ip 写入'
+    Assert-Equal 'port = "3307"' (Get-Line $rs 'port') 'rs-server port 写入'
+    Assert-Equal 'user = "myuser"' (Get-Line $rs 'user') 'rs-server user 写入'
+    Assert-Equal 'password = "test-my-pass-secret"' (Get-Line $rs 'password') 'rs-server password 写入'
+    $script:GenSaid.Clear()
+    [void](Invoke-ShowConfig $cfg)
+    $out = $script:GenSaid -join "`n"
+    Assert-Match $out 'plat\.example\.invalid:8080' 'stack config 显示 plat_url'
+    Assert-Match $out '10\.0\.0\.10:3306' 'stack config 显示 puhua_database_ip'
+    Assert-Match $out 'phuser' 'stack config 显示 puhua_database_user'
+    Assert-Match $out 'myuser' 'stack config 显示 mysql user'
+    Assert-NotMatch $out 'test-ukey-secret' 'stack config 绝不打印 plat_ukey'
+    Assert-NotMatch $out 'test-ph-pass-secret' 'stack config 绝不打印 puhua_database_password'
+    Assert-NotMatch $out 'test-my-pass-secret' 'stack config 绝不打印 mysql_password'
+}
+
 Test '每个服务的环境变量由入口给定：不带调用方的，口令不在里面' {
     $env0 = New-GenRoot
     $cfg = Get-StackConfig $env0.Config

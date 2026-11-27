@@ -370,8 +370,9 @@ function Get-StackConfig([string]$Path) {
 
     # rs-server：可选。有 [rs_server] 这一节就算启用，除非写了 enabled = false。
     $rs = Get-Opt $raw 'rs_server'
-    Assert-KnownKeys $rs 'rs_server' @('enabled', 'exe', 'port', 'template_dir', 'work_dir', 'wait_storage_version', 'public_url', 'plant_ui_config', 'plant_ui_web_root', 'cors_origins', 'env')
+    Assert-KnownKeys $rs 'rs_server' @('enabled', 'exe', 'port', 'template_dir', 'work_dir', 'wait_storage_version', 'public_url', 'plant_ui_config', 'plant_ui_web_root', 'cors_origins', 'plat_url', 'plat_ukey', 'puhua_database_ip', 'puhua_database_user', 'puhua_database_password', 'mysql_ip', 'mysql_port', 'mysql_user', 'mysql_password', 'env')
     foreach ($k in 'enabled', 'wait_storage_version', 'plant_ui_config') { Assert-Type $rs 'rs_server' $k 'bool' }
+    foreach ($k in 'plat_url', 'plat_ukey', 'puhua_database_ip', 'puhua_database_user', 'puhua_database_password', 'mysql_ip', 'mysql_port', 'mysql_user', 'mysql_password') { Assert-Type $rs 'rs_server' $k 'string' }
     $rsEnabled = [bool](Get-Opt $rs 'enabled' ($null -ne $rs))
     if ($rsEnabled) {
         Assert-Required $rs 'rs_server' @('exe', 'port', 'template_dir') '（不想带 rs-server 就写 enabled = false）'
@@ -503,6 +504,15 @@ function Get-StackConfig([string]$Path) {
             PlantUiConfig = [bool](Get-Opt $rs 'plant_ui_config' $true)
             PlantUiWebRoot = $rsPlantUiWebRoot
             CorsOrigins = $rsCors
+            PlatUrl = ([string](Get-Opt $rs 'plat_url' '')).Trim().TrimEnd('/')
+            PlatUkey = [string](Get-Opt $rs 'plat_ukey' '')
+            PuhuaDatabaseIp = ([string](Get-Opt $rs 'puhua_database_ip' '')).Trim()
+            PuhuaDatabaseUser = ([string](Get-Opt $rs 'puhua_database_user' '')).Trim()
+            PuhuaDatabasePassword = [string](Get-Opt $rs 'puhua_database_password' '')
+            MysqlIp = ([string](Get-Opt $rs 'mysql_ip' '')).Trim()
+            MysqlPort = ([string](Get-Opt $rs 'mysql_port' '')).Trim()
+            MysqlUser = ([string](Get-Opt $rs 'mysql_user' '')).Trim()
+            MysqlPassword = [string](Get-Opt $rs 'mysql_password' '')
             Env = ConvertTo-EnvTable (Get-Opt $rs 'env') 'rs_server.env'
         }
         Frontend = @{
@@ -1797,19 +1807,26 @@ function Initialize-RsServerFiles($Cfg) {
         $keys = [ordered]@{
             server_release_ip = $bind
             aios_database_url = (Get-BackendUrl $Cfg)
-            ip = ''
-            user = ''
-            password = ''
-            puhua_database_ip = ''
-            puhua_database_user = ''
-            puhua_database_password = ''
-            plat_url = ''
+            ip = $Cfg.RsServer.MysqlIp
+            user = $Cfg.RsServer.MysqlUser
+            password = $Cfg.RsServer.MysqlPassword
+            puhua_database_ip = $Cfg.RsServer.PuhuaDatabaseIp
+            puhua_database_user = $Cfg.RsServer.PuhuaDatabaseUser
+            puhua_database_password = $Cfg.RsServer.PuhuaDatabasePassword
+            plat_url = $Cfg.RsServer.PlatUrl
         }
+        if ($Cfg.RsServer.MysqlPort) { $keys['port'] = $Cfg.RsServer.MysqlPort }
+        if ($Cfg.RsServer.PlatUkey) { $keys['plat_ukey'] = $Cfg.RsServer.PlatUkey }
         foreach ($key in $keys.Keys) { Set-TomlTopLevelKey $lines $key $keys[$key] }
         $lines.Insert(0, '# 要用登录、工艺 / 仪控提资查材料、项目地址表：填 ip / port / user / password 和 puhua_database_* 三项（MySQL）。要往数据中心推送：填 plat_url，再加一行 plat_ukey = "平台令牌"。改完 stack down 再 stack up。')
         $lines.Insert(0, "# rs-server 的配置。由 stack.ps1 以后端的配置为底生成（$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))），只生成一次，以后不覆盖。入口另写的键：$(@($keys.Keys) -join '、')。")
         [System.IO.File]::WriteAllText($configFile, ($lines -join $newline), $script:Utf8NoBom)
-        Say "  rs-server 的配置已生成：$configFile（库地址、账号、项目照后端那份；MySQL 和数据中心平台几项留空）"
+        $hasRsExt = ($Cfg.RsServer.PlatUrl -or $Cfg.RsServer.PlatUkey -or $Cfg.RsServer.PuhuaDatabaseIp -or $Cfg.RsServer.PuhuaDatabaseUser -or $Cfg.RsServer.PuhuaDatabasePassword -or $Cfg.RsServer.MysqlIp -or $Cfg.RsServer.MysqlPort -or $Cfg.RsServer.MysqlUser -or $Cfg.RsServer.MysqlPassword)
+        if ($hasRsExt) {
+            Say "  rs-server 的配置已生成：$configFile（库地址、账号、项目照后端那份；已写入 stack.toml 里的普华 / MySQL 接口设置）"
+        } else {
+            Say "  rs-server 的配置已生成：$configFile（库地址、账号、项目照后端那份；MySQL 和数据中心平台几项留空）"
+        }
     }
     # 两边必须连同一个库；监听端口必须和 stack 配置一致。
     foreach ($key in 'v_ip', 'v_port', 'v_user', 'surreal_ns', 'project_name') {
@@ -4608,7 +4625,23 @@ function Invoke-ShowConfig($Cfg) {
         Say '    以后端那份配置为底生成一次（库地址、账号、命名空间、项目照抄），以后不覆盖。入口另写的键：'
         Say "      server_release_ip = `"$((Get-BackendBindHost $Cfg) + ':' + $Cfg.RsServer.Port)`"      （它的监听地址）"
         Say "      aios_database_url = `"$(Get-BackendUrl $Cfg)`"      （后端的地址）"
-        Say '      ip、user、password、puhua_database_ip、puhua_database_user、puhua_database_password、plat_url = ""      （MySQL 和数据中心平台，留空）'
+        $hasRsExt = ($Cfg.RsServer.PlatUrl -or $Cfg.RsServer.PlatUkey -or $Cfg.RsServer.PuhuaDatabaseIp -or $Cfg.RsServer.PuhuaDatabaseUser -or $Cfg.RsServer.PuhuaDatabasePassword -or $Cfg.RsServer.MysqlIp -or $Cfg.RsServer.MysqlPort -or $Cfg.RsServer.MysqlUser -or $Cfg.RsServer.MysqlPassword)
+        if ($hasRsExt) {
+            $platUrlText = if ($Cfg.RsServer.PlatUrl) { "`"$($Cfg.RsServer.PlatUrl)`"" } else { '""' }
+            $platUkeyText = if ($Cfg.RsServer.PlatUkey) { '（已配置，不显示）' } else { '（未配置）' }
+            $phIpText = if ($Cfg.RsServer.PuhuaDatabaseIp) { "`"$($Cfg.RsServer.PuhuaDatabaseIp)`"" } else { '""' }
+            $phUserText = if ($Cfg.RsServer.PuhuaDatabaseUser) { "`"$($Cfg.RsServer.PuhuaDatabaseUser)`"" } else { '""' }
+            $phPassText = if ($Cfg.RsServer.PuhuaDatabasePassword) { '（已配置，不显示）' } else { '""' }
+            $myIpText = if ($Cfg.RsServer.MysqlIp) { "`"$($Cfg.RsServer.MysqlIp)`"" } else { '""' }
+            $myPortText = if ($Cfg.RsServer.MysqlPort) { "`"$($Cfg.RsServer.MysqlPort)`"" } else { '（照模板）' }
+            $myUserText = if ($Cfg.RsServer.MysqlUser) { "`"$($Cfg.RsServer.MysqlUser)`"" } else { '""' }
+            $myPassText = if ($Cfg.RsServer.MysqlPassword) { '（已配置，不显示）' } else { '""' }
+            Say "      plat_url = $platUrlText，plat_ukey = $platUkeyText"
+            Say "      puhua_database_ip = $phIpText，puhua_database_user = $phUserText，puhua_database_password = $phPassText"
+            Say "      ip = $myIpText，port = $myPortText，user = $myUserText，password = $myPassText"
+        } else {
+            Say '      ip、user、password、puhua_database_ip、puhua_database_user、puhua_database_password、plat_url = ""      （MySQL 和数据中心平台，留空）'
+        }
         Say "    运行文件从 $($Cfg.RsServer.TemplateDir) 拷进它的运行目录（resource\、assets\）。"
     }
     foreach ($name in (Get-ServiceNames $Cfg)) {
