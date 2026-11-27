@@ -3816,6 +3816,44 @@ fn read_candidate_sesno_cached(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StartupRoomQueued {
+    pub(crate) dbnum: u32,
+    pub(crate) file_latest_sesno: i32,
+    pub(crate) applied_data: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StartupRoomDbnumSkip {
+    OutOfWatchScope,
+    OutOfDebugScope,
+    Parked { cause: String },
+}
+
+pub(crate) fn startup_room_dbnum_skip_with<W, D, P>(
+    dbnum: u32,
+    file_latest_sesno: i32,
+    watch_admits: W,
+    debug_admits: D,
+    parked_cause: P,
+) -> Option<StartupRoomDbnumSkip>
+where
+    W: FnOnce(u32) -> bool,
+    D: FnOnce(u32) -> bool,
+    P: FnOnce(u32, i32) -> Option<String>,
+{
+    if !watch_admits(dbnum) {
+        return Some(StartupRoomDbnumSkip::OutOfWatchScope);
+    }
+    if !debug_admits(dbnum) {
+        return Some(StartupRoomDbnumSkip::OutOfDebugScope);
+    }
+    if let Some(cause) = parked_cause(dbnum, file_latest_sesno) {
+        return Some(StartupRoomDbnumSkip::Parked { cause });
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StartupRoomDbnumAction {
     SkipUpToDate,
     ApplyWindow { applied_sesno: i32 },
@@ -6023,14 +6061,17 @@ impl AiosDBManager {
 
     /// 配置了房间时，将当前常驻房间模型识别出的含房设计库（`room_dbnums`）纳入启动必做队列，
     /// 使其 `pe`、全量属性及三维模型（`inst_relate`/`inst_info`/`inst_geo`）完整落库，即使关闭
-    /// `auto_initialize_new_dbnums` / `startup_autorun` 或队列处于暂停状态也照样执行。
+    /// `auto_initialize_new_dbnums` / `startup_autorun` 或队列处于暂停状态也照样执行；
+    /// 仍遵守进程监听限定（`watch_scope`）、调试限定（`debug_scope`）与批次停跑账本（`batch_failure_parked`）。
     pub(crate) async fn enqueue_startup_room_dbnums(
         &self,
         model: &crate::fast_model::room_resident::ResidentRoomModel,
-    ) -> anyhow::Result<Vec<(u32, i32)>> {
+        only_dbnums: Option<&std::collections::BTreeSet<u32>>,
+    ) -> anyhow::Result<Vec<StartupRoomQueued>> {
         use anyhow::Context as _;
         use crate::data_interface::batch_queue::{BatchIntent, Enqueued};
         use crate::data_interface::batch_scheduler::{BatchScheduler, DiscoveredBatch};
+        use crate::data_interface::batch_worker::batch_failure_parked;
         use crate::data_interface::dbnum_state::DbnumState;
         use crate::data_interface::frozen_source::FrozenSource;
         use crate::data_interface::initialization_phase::{DataPhase, InitializationCoordinator};
@@ -6048,18 +6089,59 @@ impl AiosDBManager {
             }
         }
 
-        let mut targets: Vec<(u32, i32)> = Vec::new();
+        let mut targets: Vec<StartupRoomQueued> = Vec::new();
         let mut to_enqueue: Vec<DiscoveredBatch> = Vec::new();
 
         for dbnum in room_dbnums {
+            if only_dbnums.is_some_and(|filter| !filter.contains(&dbnum)) {
+                continue;
+            }
+            if !watch_scope::admits(dbnum) {
+                println!(
+                    "[房间库初始化] dbnum={dbnum} 不在 watch_dbnums 监听范围内，跳过自动入库"
+                );
+                continue;
+            }
+            if !debug_scope::admits(dbnum) {
+                println!(
+                    "[房间库初始化] dbnum={dbnum} 不在 --debug-dbnum 调试限定范围内，跳过自动入库"
+                );
+                continue;
+            }
             let Some(source) = sources_by_dbnum.get(&dbnum) else {
                 log::warn!(
                     "[房间库初始化] dbnum={dbnum} 定义了房间但常驻模型来源令牌缺席，跳过自动入库"
                 );
                 continue;
             };
-            let path = source.path().to_path_buf();
-            let file_latest_sesno = source.target_sesno() as i32;
+            let path = PathBuf::from(crate::fast_model::e3d_model_service::plain_file_path(
+                source.path(),
+            ));
+            let live_latest = tokio::task::spawn_blocking(move || {
+                crate::data_interface::model_source::latest_source_version(dbnum)
+                    .ok()
+                    .map(|target| target.sesno as i32)
+                    .unwrap_or(0)
+            })
+            .await
+            .unwrap_or(0);
+            let file_latest_sesno = live_latest.max(source.target_sesno() as i32);
+
+            if let Some(skip) = startup_room_dbnum_skip_with(
+                dbnum,
+                file_latest_sesno,
+                watch_scope::admits,
+                debug_scope::admits,
+                |id, end| batch_failure_parked(id, end).map(|verdict| verdict.cause.as_str().to_owned()),
+            ) {
+                if let StartupRoomDbnumSkip::Parked { cause } = skip {
+                    println!(
+                        "[房间库初始化] dbnum={dbnum} 已停跑（{cause}，右端={file_latest_sesno}），启动期不自动重跑"
+                    );
+                }
+                continue;
+            }
+
             let file_name = path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -6107,7 +6189,11 @@ impl AiosDBManager {
             match action {
                 StartupRoomDbnumAction::SkipUpToDate => continue,
                 StartupRoomDbnumAction::ApplyWindow { applied_sesno } => {
-                    targets.push((dbnum, file_latest_sesno));
+                    targets.push(StartupRoomQueued {
+                        dbnum,
+                        file_latest_sesno,
+                        applied_data: true,
+                    });
                     let (first_pending_sesno_time, file_latest_sesno_time) =
                         window_times_rfc3339(
                             &project,
@@ -6136,7 +6222,11 @@ impl AiosDBManager {
                     });
                 }
                 StartupRoomDbnumAction::ModelOnly { model_start_sesno } => {
-                    targets.push((dbnum, file_latest_sesno));
+                    targets.push(StartupRoomQueued {
+                        dbnum,
+                        file_latest_sesno,
+                        applied_data: false,
+                    });
                     let (first_pending_sesno_time, file_latest_sesno_time) =
                         window_times_rfc3339(
                             &project,
@@ -12388,6 +12478,40 @@ mod live_tests {
         assert_eq!(
             super::startup_room_dbnum_action(false, 0, 0, 0, false, None),
             super::StartupRoomDbnumAction::SkipUpToDate
+        );
+    }
+
+    #[test]
+    fn startup_room_dbnum_skip_respects_watch_scope_debug_scope_and_parked_ledger() {
+        assert_eq!(
+            super::startup_room_dbnum_skip_with(7997, 517, |id| id == 8000, |_| true, |_, _| None),
+            Some(super::StartupRoomDbnumSkip::OutOfWatchScope)
+        );
+        assert_eq!(
+            super::startup_room_dbnum_skip_with(7997, 517, |_| true, |id| id == 8000, |_, _| None),
+            Some(super::StartupRoomDbnumSkip::OutOfDebugScope)
+        );
+        assert_eq!(
+            super::startup_room_dbnum_skip_with(
+                8000,
+                725,
+                |_| true,
+                |_| true,
+                |id, end| (id == 8000 && end == 725).then(|| "whole_library_retry_limit".to_owned()),
+            ),
+            Some(super::StartupRoomDbnumSkip::Parked {
+                cause: "whole_library_retry_limit".to_owned(),
+            })
+        );
+        assert_eq!(
+            super::startup_room_dbnum_skip_with(
+                8000,
+                726,
+                |_| true,
+                |_| true,
+                |id, end| (id == 8000 && end == 725).then(|| "whole_library_retry_limit".to_owned()),
+            ),
+            None
         );
     }
 }
