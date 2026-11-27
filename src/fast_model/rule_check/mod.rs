@@ -2288,8 +2288,12 @@ fn collect_tree_entries(tree: &AccelerationTree, nouns: Option<&HashSet<String>>
         .collect()
 }
 
-/// 返回本批规则需要捞取的 noun 白名单；任一规则含 `TargetSpec::AnyOther` 时返回 `None`（全量捞取）。
+/// 返回本批规则需要捞取的 noun 白名单；任一规则含 `TargetSpec::AnyOther`、或要按设备合并名下基本体时
+/// 返回 `None`（全量捞取）。
 fn all_nouns(rules: &[&'static RuleSpec]) -> Option<HashSet<String>> {
+    if rules.iter().any(|rule| rule_needs_equipment(rule)) {
+        return None;
+    }
     let mut set = HashSet::new();
     for rule in rules {
         set.extend(rule.source.nouns.iter().map(|s| s.to_string()));
@@ -2302,6 +2306,50 @@ fn all_nouns(rules: &[&'static RuleSpec]) -> Option<HashSet<String>> {
         }
     }
     Some(set)
+}
+
+fn is_equipment_set(spec: &SetSpec) -> bool {
+    spec.nouns.iter().any(|noun| EQUI_NOUNS.contains(noun))
+}
+
+/// 规则的源集或目标集含设备（EQUI / EQUIP）。设备在空间树上没有自己的条目，几何挂在名下的基本体
+/// （BOX / CYLI / NOZZ…）上，要按设备合并（[`equipment_unions`]）。
+fn rule_needs_equipment(rule: &RuleSpec) -> bool {
+    is_equipment_set(&rule.source)
+        || matches!(rule.target, TargetSpec::Set(spec) if is_equipment_set(&spec))
+}
+
+fn aabb_union(a: &Aabb, b: &Aabb) -> Aabb {
+    Aabb::new(
+        Point::new(a.mins.x.min(b.mins.x), a.mins.y.min(b.mins.y), a.mins.z.min(b.mins.z)),
+        Point::new(a.maxs.x.max(b.maxs.x), a.maxs.y.max(b.maxs.y), a.maxs.z.max(b.maxs.z)),
+    )
+}
+
+/// 按所属设备合并树条目的盒：键是最近的 EQUI 祖先，值是名下全部条目盒的并集。管道、风管、桥架与
+/// 结构类条目不会挂在设备下面，跳过以省掉祖先查找。
+fn equipment_unions(entries: &[Item], attrs: &dyn ElementAttributes) -> HashMap<RefU64, Aabb> {
+    let mut unions: HashMap<RefU64, Aabb> = HashMap::new();
+    for entry in entries {
+        let noun = entry.noun.as_str();
+        if EQUI_NOUNS.contains(&noun)
+            || noun == precise::TUBE_UNION_NOUN
+            || PIPE_NOUNS.contains(&noun)
+            || DUCT_NOUNS.contains(&noun)
+            || CABLE_TRAY_NOUNS.contains(&noun)
+            || STRUCTURE_NOUNS.contains(&noun)
+        {
+            continue;
+        }
+        let Some((equipment, _)) = attrs.ancestor_of_noun(entry.refno, "EQUI") else {
+            continue;
+        };
+        unions
+            .entry(equipment)
+            .and_modify(|aabb| *aabb = aabb_union(aabb, &entry.aabb))
+            .or_insert(entry.aabb);
+    }
+    unions
 }
 
 fn bran_of(item: &Item, attrs: &dyn ElementAttributes) -> Option<RefU64> {
@@ -3510,6 +3558,7 @@ fn collect_set_items(
     spec: &SetSpec,
     entries: &[Item],
     tubes: &HashMap<RefU64, Aabb>,
+    equipment: &HashMap<RefU64, Aabb>,
     attrs: &dyn ElementAttributes,
 ) -> Vec<Item> {
     let mut items: Vec<Item> = entries
@@ -3524,6 +3573,21 @@ fn collect_set_items(
             aabb,
             bran_hint: Some(refno),
         }));
+    }
+    if is_equipment_set(spec) && !equipment.is_empty() {
+        let present: HashSet<RefU64> = items.iter().map(|i| i.refno).collect();
+        let mut merged: Vec<Item> = equipment
+            .iter()
+            .filter(|(refno, _)| !present.contains(refno))
+            .map(|(&refno, &aabb)| Item {
+                refno,
+                noun: "EQUI".to_string(),
+                aabb,
+                bran_hint: None,
+            })
+            .collect();
+        merged.sort_by_key(|item| item.refno.0);
+        items.extend(merged);
     }
     if spec.insulation_filter == InsulationFilter::Any
         && !spec.expand_by_insulation
@@ -3649,7 +3713,15 @@ fn evaluate(
     tubes: &HashMap<RefU64, Aabb>,
     attrs: &dyn ElementAttributes,
 ) -> RuleResultJson {
-    finalize(evaluate_raw(rule, entries, tubes, attrs, false), None)
+    let equipment = if rule_needs_equipment(rule) {
+        equipment_unions(entries, attrs)
+    } else {
+        HashMap::new()
+    };
+    finalize(
+        evaluate_raw(rule, entries, tubes, &equipment, attrs, false),
+        None,
+    )
 }
 
 /// 圈定候选：源集逐个探针找目标，AABB 口径实测不过阈值的记成 [`Finding`]。`precise_mode` 且规则
@@ -3658,12 +3730,13 @@ fn evaluate_raw(
     rule: &'static RuleSpec,
     entries: &[Item],
     tubes: &HashMap<RefU64, Aabb>,
+    equipment: &HashMap<RefU64, Aabb>,
     attrs: &dyn ElementAttributes,
     precise_mode: bool,
 ) -> RawRuleResult {
-    let source = collect_set_items(&rule.source, entries, tubes, attrs);
+    let source = collect_set_items(&rule.source, entries, tubes, equipment, attrs);
     let target_items = match &rule.target {
-        TargetSpec::Set(spec) => collect_set_items(spec, entries, tubes, attrs),
+        TargetSpec::Set(spec) => collect_set_items(spec, entries, tubes, equipment, attrs),
         TargetSpec::SameAsSource => source.clone(),
         TargetSpec::AnyOther => {
             let mut all = entries.to_vec();
@@ -4107,9 +4180,16 @@ pub async fn run_with(
     // 评测里 same-BRAN 排除会走 attrs 同步读库，挪到阻塞线程，不占 worker。
     let precise_mode = options.precise;
     let raws: Vec<RawRuleResult> = tokio::task::spawn_blocking(move || {
+        let equipment = if rules.iter().any(|rule| rule_needs_equipment(rule)) {
+            equipment_unions(&entries, attrs.as_ref())
+        } else {
+            HashMap::new()
+        };
         rules
             .iter()
-            .map(|rule| evaluate_raw(rule, &entries, &tubes, attrs.as_ref(), precise_mode))
+            .map(|rule| {
+                evaluate_raw(rule, &entries, &tubes, &equipment, attrs.as_ref(), precise_mode)
+            })
             .collect()
     })
     .await
@@ -6019,11 +6099,11 @@ mod tests {
             bbox(4, "WALL", [80.0, 50.0, 0.0], [90.0, 60.0, 10.0]),
         ]);
         let rule = rule_by_id("layout-001");
-        let aabb = evaluate_raw(rule, &entries, &HashMap::new(), &attrs(), false);
+        let aabb = evaluate_raw(rule, &entries, &HashMap::new(), &HashMap::new(), &attrs(), false);
         assert_eq!(aabb.findings.len(), 1);
         let nearest: Vec<u64> = aabb.findings[0].candidates.iter().map(|c| c.refno.0).collect();
         assert_eq!(nearest, vec![3], "缺省口径只留最近的一个");
-        let all = evaluate_raw(rule, &entries, &HashMap::new(), &attrs(), true);
+        let all = evaluate_raw(rule, &entries, &HashMap::new(), &HashMap::new(), &attrs(), true);
         let failing: Vec<u64> = all.findings[0].candidates.iter().map(|c| c.refno.0).collect();
         assert_eq!(
             failing,
@@ -6206,7 +6286,7 @@ mod tests {
         let mut pair = [result.violations[0].source.refno.0, result.violations[0].target.refno.0];
         pair.sort_unstable();
         assert_eq!(pair, [1, 4]);
-        let raw = evaluate_raw(rule, &entries, &HashMap::new(), &stub, true);
+        let raw = evaluate_raw(rule, &entries, &HashMap::new(), &HashMap::new(), &stub, true);
         let from_1: Vec<u64> = raw
             .findings
             .iter()
@@ -6214,5 +6294,39 @@ mod tests {
             .flat_map(|f| f.candidates.iter().map(|c| c.refno.0))
             .collect();
         assert_eq!(from_1, vec![4], "精确口径圈候选时同样排除相连件");
+    }
+
+    #[test]
+    fn equipment_rules_see_equipment_through_member_primitives() {
+        // 设备在空间树上没有自己的条目：变压器 /T1-TR 的几何是名下的 CYLI 10 与 BOX 11。
+        let rule = rule_by_id("elec-014");
+        let gap = (rule.threshold_mm / 2.0) as f32;
+        let entries = entries_of(&[
+            bbox(10, "CYLI", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+            bbox(11, "BOX", [10.0, 0.0, 0.0], [20.0, 10.0, 10.0]),
+            bbox(2, "WALL", [20.0 + gap, 0.0, 0.0], [30.0 + gap, 10.0, 10.0]),
+        ]);
+        let mut stub = attrs();
+        stub.names.insert(RefU64(100), "/T1-TR".to_string());
+        for member in [10, 11] {
+            stub.ancestors
+                .insert((RefU64(member), "EQUI"), (RefU64(100), "/T1-TR".to_string()));
+        }
+        let unions = equipment_unions(&entries, &stub);
+        let merged = unions.get(&RefU64(100)).expect("equipment union");
+        assert_eq!((merged.mins.x, merged.maxs.x), (0.0, 20.0));
+        let result = evaluate(rule, &entries, &HashMap::new(), &stub);
+        assert_eq!(result.violation_total, 1);
+        assert_eq!(result.violations[0].source.refno.0, 100);
+        assert_eq!(result.violations[0].source.noun, "EQUI");
+        assert_eq!(result.violations[0].target.refno.0, 2);
+    }
+
+    #[test]
+    fn equipment_rules_collect_every_noun_so_member_primitives_are_available() {
+        assert!(rule_needs_equipment(rule_by_id("elec-014")));
+        assert!(!rule_needs_equipment(rule_by_id("layout-001")));
+        assert!(all_nouns(&[rule_by_id("elec-014")]).is_none());
+        assert!(all_nouns(&[rule_by_id("layout-001")]).is_some());
     }
 }
