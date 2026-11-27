@@ -2329,9 +2329,19 @@ fn aabb_union(a: &Aabb, b: &Aabb) -> Aabb {
 /// 按所属设备合并树条目的盒：键是最近的 EQUI 祖先，值是名下全部条目盒的并集。管道、风管、桥架与
 /// 结构类条目不会挂在设备下面，跳过以省掉祖先查找。
 fn equipment_unions(entries: &[Item], attrs: &dyn ElementAttributes) -> HashMap<RefU64, Aabb> {
+    equipment_unions_from(
+        entries.iter().map(|e| (e.refno, e.noun.as_str(), e.aabb)),
+        attrs,
+    )
+}
+
+/// [`equipment_unions`] 的通用形：房间规则的条目类型不同，也走这一份。
+fn equipment_unions_from<'a>(
+    entries: impl Iterator<Item = (RefU64, &'a str, Aabb)>,
+    attrs: &dyn ElementAttributes,
+) -> HashMap<RefU64, Aabb> {
     let mut unions: HashMap<RefU64, Aabb> = HashMap::new();
-    for entry in entries {
-        let noun = entry.noun.as_str();
+    for (refno, noun, aabb) in entries {
         if EQUI_NOUNS.contains(&noun)
             || noun == precise::TUBE_UNION_NOUN
             || PIPE_NOUNS.contains(&noun)
@@ -2341,13 +2351,13 @@ fn equipment_unions(entries: &[Item], attrs: &dyn ElementAttributes) -> HashMap<
         {
             continue;
         }
-        let Some((equipment, _)) = attrs.ancestor_of_noun(entry.refno, "EQUI") else {
+        let Some((equipment, _)) = attrs.ancestor_of_noun(refno, "EQUI") else {
             continue;
         };
         unions
             .entry(equipment)
-            .and_modify(|aabb| *aabb = aabb_union(aabb, &entry.aabb))
-            .or_insert(entry.aabb);
+            .and_modify(|merged| *merged = aabb_union(merged, &aabb))
+            .or_insert(aabb);
     }
     unions
 }

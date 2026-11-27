@@ -30,7 +30,9 @@ use parry3d::math::{Point, Vector};
 use serde::{Deserialize, Serialize};
 
 use super::room::{self, Item as RoomItem, RoomBlock, RoomSemantics};
-use super::{MAX_VIOLATIONS_PER_RULE, UNIT, directed_clearance_along, parse_dir_vec3};
+use super::{
+    MAX_VIOLATIONS_PER_RULE, UNIT, directed_clearance_along, equipment_unions_from, parse_dir_vec3,
+};
 use crate::fast_model::spatial_query::ElementAttributes;
 use crate::fast_model::spatial_state;
 
@@ -456,6 +458,31 @@ fn is_cabinet_item(item: &RoomItem, attrs: &dyn ElementAttributes) -> bool {
         let upper = n.trim().to_ascii_uppercase();
         CABINET_SUFFIXES.iter().any(|s| upper.ends_with(s))
     })
+}
+
+/// 柜子、蓄电池等设备在空间树上没有自己的条目，几何挂在名下基本体上：按最近的 EQUI 祖先合并成设备
+/// 条目补进来，[`is_cabinet_item`] / [`is_battery_item`] 才认得出（与表驱动规则的设备盒同口径）。
+fn append_equipment_items(entries: &mut Vec<RoomItem>, attrs: &dyn ElementAttributes) {
+    let unions = equipment_unions_from(
+        entries.iter().map(|e| (e.refno, e.noun.as_str(), e.aabb)),
+        attrs,
+    );
+    let present: HashSet<RefU64> = entries
+        .iter()
+        .filter(|e| CABINET_NOUNS.contains(&e.noun.as_str()))
+        .map(|e| e.refno)
+        .collect();
+    let mut merged: Vec<RoomItem> = unions
+        .into_iter()
+        .filter(|(refno, _)| !present.contains(refno))
+        .map(|(refno, aabb)| RoomItem {
+            refno,
+            noun: "EQUI".to_string(),
+            aabb,
+        })
+        .collect();
+    merged.sort_by_key(|item| item.refno.0);
+    entries.extend(merged);
 }
 
 fn is_battery_item(item: &RoomItem, attrs: &dyn ElementAttributes) -> bool {
@@ -1820,6 +1847,8 @@ pub async fn run(
     };
     let config = RoomRuleConfig::default();
     let mut response = tokio::task::spawn_blocking(move || {
+        let mut entries = entries;
+        append_equipment_items(&mut entries, attrs.as_ref());
         evaluate_rooms(
             &semantics,
             &entries,
@@ -2283,5 +2312,31 @@ mod tests {
             &RoomRuleConfig::default(),
         );
         assert_eq!(res_bat.results[0].violation_total, 2);
+    }
+
+    #[test]
+    fn equipment_items_are_merged_from_member_primitives() {
+        // 开关柜 /SW1-RD 在空间树上只有名下的 BOX 1001 / 1002；合并后按名称认得出是柜子。
+        let mut attrs = stub();
+        attrs.names.insert(RefU64(1000), "/SW1-RD".to_string());
+        for member in [1001, 1002] {
+            attrs
+                .ancestors
+                .insert((RefU64(member), "EQUI"), (RefU64(1000), "/SW1-RD".to_string()));
+        }
+        let mut entries = vec![
+            item(1001, "BOX", [0.0, 0.0, 0.0], [600.0, 800.0, 2200.0]),
+            item(1002, "BOX", [600.0, 0.0, 0.0], [1200.0, 800.0, 2200.0]),
+            item(2000, "WALL", [-500.0, 0.0, 0.0], [-300.0, 800.0, 2200.0]),
+        ];
+        append_equipment_items(&mut entries, &attrs);
+        assert_eq!(entries.len(), 4);
+        let cabinet = entries
+            .iter()
+            .find(|e| e.refno == RefU64(1000))
+            .expect("merged equipment");
+        assert_eq!(cabinet.noun, "EQUI");
+        assert_eq!((cabinet.aabb.mins.x, cabinet.aabb.maxs.x), (0.0, 1200.0));
+        assert!(is_cabinet_item(cabinet, &attrs));
     }
 }
