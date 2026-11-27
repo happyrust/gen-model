@@ -1557,7 +1557,7 @@ fn allowed(segs: &[&str]) -> Option<&'static str> {
         ["v1", "auth", "login"] | ["v1", "auth", "logout"] => "POST",
         ["v1", "auth", "me"] => "GET",
         ["v1", "auth", "password"] => "PUT",
-        ["v1", "ping"] | ["v1", "info"] | ["v1", "status"] | ["v1", "logs"] | ["v1", "logs", _] | ["v1", "notices"] | ["v1", "dbnums"] | ["v1", "rooms"] | ["v1", "project"] | ["v1", "project", "elements"] | ["v1", "config"] | ["v1", "fs", "probe"] | ["v1", "e3d", "projects"] | ["v1", "e3d", "mdbs"] | ["v1", "services", "versions"] => "GET",
+        ["v1", "ping"] | ["v1", "info"] | ["v1", "status"] | ["v1", "logs"] | ["v1", "logs", _] | ["v1", "notices"] | ["v1", "dbnums"] | ["v1", "rooms"] | ["v1", "project"] | ["v1", "project", "elements"] | ["v1", "name-diff"] | ["v1", "config"] | ["v1", "fs", "probe"] | ["v1", "e3d", "projects"] | ["v1", "e3d", "mdbs"] | ["v1", "services", "versions"] => "GET",
         ["v1", "jobs"] | ["v1", "sites"] => "GET, POST",
         ["v1", "sites", "new-defaults"] => "GET",
         ["v1", "jobs", _] | ["v1", "jobs", _, "output"] => "GET",
@@ -1654,6 +1654,7 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         ("GET", ["v1", "rooms"]) => h_rooms(sh, site, &req).await,
         ("GET", ["v1", "project"]) => h_project(site).await,
         ("GET", ["v1", "project", "elements"]) => h_project_elements(site, &req).await,
+        ("GET", ["v1", "name-diff"]) => h_name_diff(site, &req).await,
         ("GET", ["v1", "config"]) => h_config(sh, site).await,
         ("PUT", ["v1", "config", "project"]) => match parse_body::<ConfigureRequest>(&req) {
             Ok(c) => {
@@ -2817,6 +2818,8 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         // 有这一项 = 代理有 `GET /v1/project`、`GET /v1/project/elements` 与 `reinit_meta` 任务（ADR-108）；
         // 后端给不给得出看答复里的 `state`。
         "project",
+        // 有这一项 = 代理有 `GET /v1/name-diff`（名称口径，gen-model ADR-098）；后端给不给得出看答复里的 `state`。
+        "name_diff",
         "config",
         "config.project",
         "config.services",
@@ -3782,6 +3785,45 @@ async fn h_project_elements(site: &Site, req: &Request) -> Response {
             &unavailable(project_state::ERROR, project_meta::backend_message(&body).unwrap_or_else(|| format!("后端回了 HTTP {status}"))),
         ),
         Err(e) => json(200, &unavailable(project_state::ERROR, format!("问后端失败：{e}"))),
+    }
+}
+
+/// `GET /v1/name-diff?dbnum=&a=&b=&from=&refno=&category=&unchanged=&rows=&limit=&cursor=`：名称口径的结果
+/// （gen-model ADR-098，网页「增量任务」页的「按名称」一档）。只读、进页才读：查询串校验后转给后端
+/// `GET /api/v1/name-diff`，应答原样放进 `report`，不缓存、不进状态轮询。参数不对回 400；其余 HTTP 一律 200，
+/// 读不到时看 `state` 与 `reason`（后端给了错误码的另带在 `code` 里）。
+async fn h_name_diff(site: &Site, req: &Request) -> Response {
+    use crate::name_diff;
+    let path = match name_diff::backend_path(|key| req.query(key)) {
+        Ok(path) => path,
+        Err(why) => return err(400, code::BAD_REQUEST, why),
+    };
+    if site.mock {
+        return json(200, &name_diff::mock_view(AGENT_VERSION));
+    }
+    let unavailable = |state: &str, reason: String, code: String| name_diff::unavailable(AGENT_VERSION, state, reason, code);
+    let stack = site.stack();
+    if !stack.as_ref().is_some_and(|s| s.backend_ok()) {
+        return json(200, &unavailable(project_state::BACKEND_DOWN, "后端没在跑：先一键启动".into(), String::new()));
+    }
+    match send_backend_json("GET", backend_port_of(stack.as_ref()), &path, "", Duration::from_secs(name_diff::BACKEND_TIMEOUT_SECS)).await {
+        Ok((status, body)) if (200..300).contains(&status) => match serde_json::from_str::<serde_json::Value>(&body) {
+            Ok(report) => json(200, &name_diff::ok(AGENT_VERSION, report)),
+            Err(e) => json(200, &unavailable(project_state::ERROR, format!("后端回的名称口径结果解不开：{e}"), String::new())),
+        },
+        Ok((404, body)) if project_meta::backend_message(&body).is_none() => json(
+            200,
+            &unavailable(project_state::BACKEND_TOO_OLD, "这个版本的后端没有名称口径接口（/api/v1/name-diff），先升级后端".into(), String::new()),
+        ),
+        Ok((status, body)) => json(
+            200,
+            &unavailable(
+                project_state::ERROR,
+                project_meta::backend_message(&body).unwrap_or_else(|| format!("后端回了 HTTP {status}")),
+                name_diff::backend_code(&body),
+            ),
+        ),
+        Err(e) => json(200, &unavailable(project_state::ERROR, format!("问后端失败：{e}"), String::new())),
     }
 }
 
