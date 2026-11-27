@@ -658,8 +658,13 @@ mod legacy_parse_pdms_db_guard {
 /// 这些约定就又多一处要跟着改，加字段也会回到挨个文件改的老样子。要排一种新的行，去
 /// `batch_scheduler.rs` 加构造函数；只差一两格的，在构造函数的返回值上改（`in_phase`、`behind`）。
 ///
-/// 只查生产代码：`src/`、`python/src/` 下每个文件第一个顶格 `#[cfg(test)]` 之前的部分。测试要造
-/// 任意形状的行，不管。
+/// 只查生产代码，范围是 `src/` 和 `python/src/`。测试要造任意形状的行，不管。一行算不算测试代码，
+/// 看包着它的各层里有没有一层挂着 `#[cfg(test)]` 或 `#[test]`。不能从文件里第一个 `#[cfg(test)]`
+/// 起一刀切：`increment_manager.rs` 第 200 行附近就有只给测试用的函数和测试模块，它们后面还有
+/// 一万行生产代码。
+///
+/// 整个文件都是测试的（由别处的 `#[cfg(test)] mod x;` 引进来），里面不带 `#[test]` 的辅助函数
+/// 认不出来，照生产代码查。
 #[cfg(test)]
 mod queue_row_guard {
     use std::path::{Path, PathBuf};
@@ -699,6 +704,80 @@ mod queue_row_guard {
         })
     }
 
+    fn indent_of(line: &str) -> usize {
+        line.len() - line.trim_start().len()
+    }
+
+    /// 第 `head` 行这一项挂没挂测试属性：看它上面紧挨着的属性和注释，以及它自己这一行的开头。
+    fn has_test_attribute(lines: &[&str], head: usize) -> bool {
+        let is_test_attribute = |code: &str| {
+            ["#[cfg(test)]", "#[test]", "#[tokio::test"]
+                .iter()
+                .any(|attribute| code.starts_with(attribute))
+        };
+        is_test_attribute(lines[head].trim_start())
+            || lines[..head]
+                .iter()
+                .rev()
+                .map(|line| line.trim_start())
+                .take_while(|code| code.starts_with("#[") || code.starts_with("//"))
+                .any(is_test_attribute)
+    }
+
+    /// `found` 行所在那一项的项头。`found` 可能只是续行（`) -> T {`、`} else {`、`where`、`where`
+    /// 后面单独一行的 `{`），那就往上走到同缩进的那一行。排版不合常规、认不出来时给 `None`。
+    fn head_of(lines: &[&str], found: usize) -> Option<usize> {
+        let depth = indent_of(lines[found]);
+        let mut head = found;
+        loop {
+            let code = lines[head].trim();
+            let closes_first = code.starts_with([')', '}', ']']);
+            if closes_first && !code.ends_with(['{', '(', '[']) {
+                return None;
+            }
+            let previous = (0..head)
+                .rev()
+                .find(|&i| !lines[i].trim().is_empty() && indent_of(lines[i]) <= depth)
+                .filter(|&i| indent_of(lines[i]) == depth);
+            let continues = closes_first
+                || code == "where"
+                || (code == "{" && previous.is_some_and(|i| lines[i].trim() == "where"));
+            match previous {
+                Some(previous) if continues => head = previous,
+                _ => return Some(head),
+            }
+        }
+    }
+
+    /// 第 `at` 行（从 0 数）是不是测试代码：顺着缩进一层层往外找包着它的项，有一层挂着测试属性就是。
+    ///
+    /// 靠的是 rustfmt 的排版：包着一行的那一项，是它上面第一个缩进更浅的行。排版不合常规时（比如
+    /// 测试里顶格写的多行字符串），只会把测试代码认成生产代码，不会反过来。
+    fn is_test_code(lines: &[&str], at: usize) -> bool {
+        let mut below = at + 1;
+        let mut shallower_than = indent_of(lines[at]) + 1;
+        loop {
+            let Some(found) = (0..below)
+                .rev()
+                .find(|&i| !lines[i].trim().is_empty() && indent_of(lines[i]) < shallower_than)
+            else {
+                return false;
+            };
+            let Some(head) = head_of(lines, found) else {
+                return false;
+            };
+            if has_test_attribute(lines, head) {
+                return true;
+            }
+            let depth = indent_of(lines[found]);
+            if depth == 0 {
+                return false;
+            }
+            below = head;
+            shallower_than = depth;
+        }
+    }
+
     #[test]
     fn the_guard_tells_a_hand_written_row_from_a_type_position() {
         for line in [
@@ -721,6 +800,85 @@ mod queue_row_guard {
         ] {
             assert!(!writes_a_row_by_hand(line), "不该算手写：{line}");
         }
+    }
+
+    /// 测试项不都在文件末尾。夹在中间的测试函数、测试模块、`impl` 里只给测试用的方法都要认得出，
+    /// 它们后面的生产代码也必须还算生产代码（第 32 行）。挂着测试属性的语句后面另起的一个块
+    /// 不归那个属性管（第 41 行）。
+    #[test]
+    fn the_guard_tells_test_code_from_production_code_wherever_it_sits() {
+        let source = [
+            "impl Manager {",
+            "    fn discover(&self) -> DiscoveredBatch {",
+            "        DiscoveredBatch {",
+            "    }",
+            "}",
+            "",
+            "#[cfg(test)]",
+            "pub(crate) fn offline_manager_for_tests(",
+            "    name: &str,",
+            ") -> Manager {",
+            "    let found = DiscoveredBatch {",
+            "}",
+            "",
+            "#[cfg(test)]",
+            "mod early_tests {",
+            "    #[test]",
+            "    fn a_row() {",
+            "        let found = DiscoveredBatch {",
+            "    }",
+            "}",
+            "",
+            "impl Manager {",
+            "    #[cfg(test)]",
+            "    fn probe(&self) -> DiscoveredBatch {",
+            "        DiscoveredBatch {",
+            "    }",
+            "",
+            "    fn reinit_batch(&self) -> DiscoveredBatch {",
+            "        if self.fresh {",
+            "            self.reset();",
+            "        } else {",
+            "            return DiscoveredBatch {",
+            "        }",
+            "    }",
+            "}",
+            "",
+            "fn startup() {",
+            "    #[cfg(test)]",
+            "    probe();",
+            "    {",
+            "        let found = DiscoveredBatch {",
+            "    }",
+            "}",
+            "",
+            "#[cfg(test)]",
+            "fn seeded<T>() -> DiscoveredBatch",
+            "where",
+            "    T: Seed,",
+            "{",
+            "    DiscoveredBatch {",
+            "}",
+        ];
+        let verdicts: Vec<(usize, bool)> = source
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| writes_a_row_by_hand(line))
+            .map(|(at, _)| (at + 1, is_test_code(&source, at)))
+            .collect();
+        assert_eq!(
+            verdicts,
+            [
+                (3, false),
+                (11, true),
+                (18, true),
+                (25, true),
+                (32, false),
+                (41, false),
+                (50, true),
+            ],
+            "每项是（行号，是不是测试代码）"
+        );
     }
 
     #[test]
@@ -746,20 +904,18 @@ mod queue_row_guard {
                 .to_string()
                 .replace('\\', "/");
             let source = std::fs::read_to_string(&file).expect("read source");
-            let production = source
-                .split_once("\n#[cfg(test)]")
-                .map_or(source.as_str(), |(head, _)| head);
             if relative == HOME {
-                home_has_the_constructors = production.contains("impl DiscoveredBatch {")
-                    && production.contains("fn apply_window(");
+                home_has_the_constructors = source.contains("impl DiscoveredBatch {")
+                    && source.contains("fn apply_window(");
                 continue;
             }
+            let lines: Vec<&str> = source.lines().collect();
             leaks.extend(
-                production
-                    .lines()
+                lines
+                    .iter()
                     .enumerate()
-                    .filter(|(_, line)| writes_a_row_by_hand(line))
-                    .map(|(index, line)| format!("{relative}:{}: {}", index + 1, line.trim())),
+                    .filter(|(at, line)| writes_a_row_by_hand(line) && !is_test_code(&lines, *at))
+                    .map(|(at, line)| format!("{relative}:{}: {}", at + 1, line.trim())),
             );
         }
         assert!(
