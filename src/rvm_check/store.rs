@@ -2692,6 +2692,61 @@ mod tests {
         assert_eq!(unit_row["root_refno"], "1/2");
     }
 
+    async fn latest_run_ids(db: &Surreal<Any>, filter: RunFilter) -> Vec<String> {
+        list_runs_on(db, &RunFilter { limit: Some(7), ..filter })
+            .await
+            .unwrap()
+            .iter()
+            .map(|run| run["run_id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// 「最近的」要真是最近的：按建了索引的字段（库号、批号）过滤再按完成时刻倒序截取。记录号越靠前
+    /// 完成得越早，按索引顺序截就会拿到最旧的。这些单字段索引上实测不受 `pe_dbnum_noun` 那个排序分页坑影响
+    /// （那个坑出在复合索引上，见 `common.surql`），这里钉住。
+    #[tokio::test]
+    async fn the_latest_runs_come_first_even_when_an_indexed_field_filters_them() {
+        let db = database("latest-runs").await;
+        let at = chrono::Local::now();
+        for i in 0..40i64 {
+            let mut run = facts(&format!("b-1/ams7999/{i:02}"), &format!("1/{}", i + 2), "pass", Vec::new());
+            run.finished_at = at - chrono::Duration::seconds((40 - i) * 10);
+            put(&db, &run).await;
+        }
+        let expected: Vec<String> = (33..40).rev().map(|i| format!("b-1/ams7999/{i:02}")).collect();
+        let by_dbnum = RunFilter { dbnum: Some(7999), ..RunFilter::default() };
+        assert_eq!(latest_run_ids(&db, by_dbnum).await, expected, "按库号");
+        let by_batch = RunFilter { batch_id: Some("b-1".to_string()), ..RunFilter::default() };
+        assert_eq!(latest_run_ids(&db, by_batch).await, expected, "按批号");
+        assert_eq!(latest_run_ids(&db, RunFilter::default()).await, expected, "不过滤");
+    }
+
+    /// 一次运行的差异行一页一页往后翻（按 `run_id` 过滤走单字段索引）：每行正好出现一次，顺序和一次取全
+    /// 一样。同上，实测是对的，这里钉住。
+    #[tokio::test]
+    async fn mismatch_pages_walk_every_row_once_when_the_run_index_filters_them() {
+        let db = database("mismatch-pages").await;
+        let rows: Vec<RvmMismatch> = (0..12)
+            .map(|i| mismatch("off", reason::AABB_OFF, &format!("/M{i:02}"), "BOX"))
+            .collect();
+        put(&db, &facts("b-1/ams7999/1_2", "1/2", VERDICT_FAIL, rows)).await;
+        let page = |offset: usize, limit: usize| MismatchFilter {
+            run_id: Some("b-1/ams7999/1_2".to_string()),
+            offset: Some(offset),
+            limit: Some(limit),
+            ..MismatchFilter::default()
+        };
+        let seqs = |rows: Vec<Value>| -> Vec<u64> { rows.iter().map(|row| row["seq"].as_u64().unwrap()).collect() };
+        let whole = seqs(list_mismatches_on(&db, &page(0, 100)).await.unwrap());
+        assert!(whole.len() >= 12, "{whole:?}");
+        assert_eq!(whole, (0..whole.len() as u64).collect::<Vec<u64>>(), "一次取全按 seq 排");
+        let mut walked = Vec::new();
+        for offset in (0..whole.len()).step_by(5) {
+            walked.extend(seqs(list_mismatches_on(&db, &page(offset, 5)).await.unwrap()));
+        }
+        assert_eq!(walked, whole, "每页 5 条翻完要和一次取全一样");
+    }
+
     /// 汇总：一批里一个上级根一行，单元数、终态、计数、差异行数都是各单元之和，没过的单元列出来。
     /// 整根那一行与按 ZONE 拆开的各行分开汇总（`mode`），不相加；页面单根不进汇总；最新的批在前。
     #[tokio::test]

@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "agent_version": "0.1.0",
+  "state": "ok",
+  "reason": "",
+  "table": "pe",
+  "start": 0,
+  "limit": 2,
+  "has_more": true,
+  "sorted": true,
+  "rows": [
+    {
+      "id": { "$surreal": "record", "q": "pe:13292_0", "v": "pe:13292_0" },
+      "name": "/1RX-RM01",
+      "noun": "SITE",
+      "dbnum": 7997,
+      "owner": { "$surreal": "record", "q": "pe:13292_1", "v": "pe:13292_1" },
+      "modified": { "$surreal": "datetime", "q": "d\"2026-11-26T06:17:13.500Z\"", "v": "2026-11-26T06:17:13.500Z" },
+      "weight": { "$surreal": "decimal", "q": "12.50dec", "v": "12.50" },
+      "scale": { "$surreal": "float", "q": "1f", "v": 1.0 },
+      "ratio": 0.25,
+      "ttl": { "$surreal": "duration", "q": "1h30m", "v": "1h30m" },
+      "gone": { "$surreal": "none", "q": "NONE", "v": null },
+      "tags": ["pipe", "中文"]
+    },
+    {
+      "id": { "$surreal": "record", "q": "pe:⟨123⟩", "v": "pe:⟨123⟩" },
+      "name": "/2RX",
+      "noun": "ZONE",
+      "dbnum": 8000,
+      "big": { "$surreal": "int", "q": "9007199254740993", "v": "9007199254740993" },
+      "odd": { "$surreal": "unknown", "v": "NaN" },
+      "meta": { "$surreal": "object", "o": { "$surreal": 2 } }
+    }
+  ],
+  "time": "1.2ms"
+}

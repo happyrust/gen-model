@@ -26,7 +26,7 @@ pub fn summary(stack_toml: &Path, root: &Path, snap: Option<&StackState>, browse
     out
 }
 
-fn text(v: Option<&toml::Value>) -> String {
+pub(crate) fn text(v: Option<&toml::Value>) -> String {
     match v {
         Some(toml::Value::String(s)) => s.clone(),
         Some(toml::Value::Integer(i)) => i.to_string(),
@@ -44,11 +44,11 @@ fn num(v: Option<&toml::Value>) -> f64 {
     }
 }
 
-fn read_toml_file(path: &Path) -> Option<toml::Table> {
+pub(crate) fn read_toml_file(path: &Path) -> Option<toml::Table> {
     std::fs::read_to_string(path).ok()?.trim_start_matches('\u{feff}').parse::<toml::Table>().ok()
 }
 
-fn resolve_cfg_path(root: &Path, raw: &str) -> std::path::PathBuf {
+pub(crate) fn resolve_cfg_path(root: &Path, raw: &str) -> std::path::PathBuf {
     let p = Path::new(raw);
     if p.is_absolute() { p.to_path_buf() } else { root.join(p) }
 }

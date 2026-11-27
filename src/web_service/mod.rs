@@ -21,6 +21,8 @@ mod group_write;
 /// MBD 管道尺寸标注端点（`/api/mbd/v2/pipe/{refno}`，前端契约路径，不在 `/api/v1` 下）。
 pub mod mbd;
 pub mod mesh_glb;
+/// 部署面板「项目管理」页（`/api/v1/project/meta*`，ADR-108）：Meta 库状态、元素一页、批量人工重新解析。
+pub(crate) mod project_meta;
 /// 型材 PLINE 线端点（`POST /api/v1/element/plines`），plant3d-web 测量拾取层 Pline 过滤器的来源。
 pub mod plines;
 /// 构件目录 P 点集端点（`POST /api/v1/element/ptset`），plant3d-web 测量捕捉的 P-Point 来源。
@@ -839,6 +841,16 @@ async fn serve_with_ready(
         .route(
             "/api/v1/dbnums/{dbnum}/data/above/{watermark}",
             get(handlers::dbnum_prune_above_preview),
+        )
+        // 部署面板「项目管理」页（ADR-108）：两条只读、一条批量人工重新解析（与上面单库那条同一条路）。
+        .route("/api/v1/project/meta", get(project_meta::project_meta))
+        .route(
+            "/api/v1/project/meta/reinitialize",
+            post(project_meta::project_meta_reinitialize),
+        )
+        .route(
+            "/api/v1/project/meta/{dbnum}/elements",
+            get(project_meta::project_meta_elements),
         )
         .route("/api/v1/trace", get(handlers::trace))
         // 落盘错误事件。`/tasks` 那份回执更全但活不过重启，这两条读 logs/，

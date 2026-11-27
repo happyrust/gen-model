@@ -1,0 +1,48 @@
+<script setup lang="ts">
+// 右栏「最近同步」（旧的 collabRecentHtml、collabRecentRow）：各成员收件箱最近 15 条合在一起按时间倒排，死信能单条重试。
+import { computed } from 'vue';
+import { collabClock, collabInboxTotals, collabInboxWord, collabRecentItems } from '../../domain/collabPlan.js';
+import { useCollabStore, type CollabData } from '../../stores/collabStore';
+import CollabPill from './CollabPill.vue';
+
+type Loose = CollabData;
+const props = defineProps<{ entries: Loose[] }>();
+const collab = useCollabStore();
+
+const r = computed(() => {
+  void collab.paint;
+  const entries = props.entries;
+  const totals = collabInboxTotals(entries);
+  const items: Loose[] = collabRecentItems(entries);
+  let empty = '';
+  if (!collab.s.snap) empty = '正在读取…';
+  else if (!items.length) {
+    let missing = entries.length > 0;
+    for (let i = 0; i < entries.length; i++) if (entries[i].snap && entries[i].snap.inbox) missing = false;
+    empty = missing ? '没读到收件箱' : '最近没有同步记录';
+  }
+  const rows = items.map((row: Loose) => {
+    const it = row.item;
+    const db = it.dbnum != null ? ('库 ' + it.dbnum) : (it.file_name || '');
+    const ses = it.declared_sesno != null ? ('会话 ' + it.declared_sesno) : '';
+    return {
+      dead: it.state === 'dead',
+      clock: collabClock(it.updated_at || it.created_at || it.msg_timestamp) as string,
+      route: [db, ses].filter(Boolean).join(' '),
+      fromTo: (it.location || it.from || '—') + ' → ' + (row.entry.member.location || '—'),
+      word: collabInboxWord(it),
+      retry: !!(it.state === 'dead' && it.id),
+      memberKey: row.entry.key as string,
+      id: String(it.id || '')
+    };
+  });
+  return { totals, empty, rows };
+});
+</script>
+
+<template>
+  <div class="ct-card-head"><h3 class="ct-card-title">最近同步</h3></div>
+  <p v-if="r.empty" class="empty-cell">{{ r.empty }}</p>
+  <div v-else class="ct-recent-list"><div v-for="(row, i) in r.rows" :key="i" class="ct-recent-row" :class="{ 'ct-recent-row-dead': row.dead }"><div class="ct-recent-meta">{{ row.clock }}</div><div class="ct-recent-route">{{ row.route }}<div class="card-note">{{ row.fromTo }}</div></div><div class="ct-recent-meta"><CollabPill :tone="row.word.cls" :text="row.word.text" /><button v-if="row.retry" type="button" class="btn-sm" data-collab-act="retry-inbox" :data-member="row.memberKey" :data-inbox-id="row.id">重试</button></div></div></div>
+  <p class="card-note ct-foot-note">待处理 {{ r.totals.pending }} · 死信 {{ r.totals.dead }} · 已完成 {{ r.totals.done }} · 各成员最近 15 条</p>
+</template>

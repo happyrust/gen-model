@@ -21,7 +21,7 @@ fn round_trip<T: DeserializeOwned + Serialize>(name: &str) -> T {
 }
 
 /// 端点 → 夹具。新增端点时在这里加一行，`every_fixture_is_covered` 会盯着。
-const COVERED: [&str; 51] = [
+const COVERED: [&str; 63] = [
     "ping.json",
     "info.json",
     "status.json",
@@ -77,6 +77,20 @@ const COVERED: [&str; 51] = [
     "broker-start.json",
     "broker-account-put.json",
     "broker-account-delete.json",
+    // 数据管理（ADR-109）
+    "db-info.json",
+    "db-tables.json",
+    "db-table.json",
+    "db-records.json",
+    "db-count.json",
+    "db-record.json",
+    "db-query-request.json",
+    "db-query.json",
+    "db-query-parse-error.json",
+    "db-write-request.json",
+    // 项目管理（ADR-108）
+    "project-meta.json",
+    "project-elements.json",
 ];
 
 #[test]
@@ -134,6 +148,18 @@ fn fixture_constants_match_the_files() {
         ("broker-start.json", f::BROKER_START),
         ("broker-account-put.json", f::BROKER_ACCOUNT_PUT),
         ("broker-account-delete.json", f::BROKER_ACCOUNT_DELETE),
+        ("db-info.json", f::DB_INFO),
+        ("db-tables.json", f::DB_TABLES),
+        ("db-table.json", f::DB_TABLE),
+        ("db-records.json", f::DB_RECORDS),
+        ("db-count.json", f::DB_COUNT),
+        ("db-record.json", f::DB_RECORD),
+        ("db-query-request.json", f::DB_QUERY_REQUEST),
+        ("db-query.json", f::DB_QUERY),
+        ("db-query-parse-error.json", f::DB_QUERY_PARSE_ERROR),
+        ("db-write-request.json", f::DB_WRITE_REQUEST),
+        ("project-meta.json", f::PROJECT_META),
+        ("project-elements.json", f::PROJECT_ELEMENTS),
     ];
     assert_eq!(pairs.len(), COVERED.len());
     for (name, text) in pairs {
@@ -150,6 +176,47 @@ fn every_fixture_is_covered() {
     let mut covered: Vec<String> = COVERED.iter().map(|s| s.to_string()).collect();
     covered.sort();
     assert_eq!(on_disk, covered);
+}
+
+#[test]
+fn db_management() {
+    let info: DbInfo = round_trip("db-info.json");
+    assert_eq!((info.state.as_str(), info.ns.as_str(), info.db.as_str(), info.viewer_ready, info.write_allowed), (db_state::OK, "1516", "AvevaMarineSample", true, true));
+
+    let tables: DbTables = round_trip("db-tables.json");
+    let kinds: Vec<&str> = tables.tables.iter().map(|t| t.kind.as_str()).collect();
+    assert_eq!(kinds, [db_table_kind::NORMAL, db_table_kind::NORMAL, db_table_kind::RELATION, db_table_kind::VIEW]);
+    let table: DbTableInfo = round_trip("db-table.json");
+    assert_eq!((table.fields.len(), table.indexes.len()), (2, 1));
+
+    let page: DbRecordsPage = round_trip("db-records.json");
+    assert!(page.has_more && page.sorted);
+    let id = &page.rows[0]["id"];
+    assert_eq!((id[DB_TYPED_MARK].as_str(), id["q"].as_str()), (Some(db_value_kind::RECORD), Some("pe:13292_0")));
+    assert_eq!(page.rows[0]["scale"]["q"], "1f", "值是整数的浮点带着写法，到了网页也分得清");
+    assert!(page.rows[1]["odd"].get("q").is_none(), "认不得的值没有写法");
+    assert_eq!(page.rows[1]["meta"][DB_TYPED_MARK], db_value_kind::OBJECT);
+
+    let count: DbCount = round_trip("db-count.json");
+    assert_eq!(count.count, Some(23780));
+    let record: DbRecord = round_trip("db-record.json");
+    assert!(record.record.as_ref().is_some_and(|r| r.get("PASS").is_some()), "数据管理页不隐去口令类属性");
+
+    let q: DbQueryRequest = round_trip("db-query-request.json");
+    assert_eq!(q.sql.lines().count(), 3);
+    let r: DbQueryResult = round_trip("db-query.json");
+    assert_eq!((r.mode.as_str(), r.statements.len(), r.truncated), (db_mode::READ, 3, true));
+    assert_eq!((r.statements[0].rows, r.statements[0].truncated), (Some(23780), true));
+    assert_eq!((r.statements[1].status.as_str(), r.statements[1].rows), ("ERR", None));
+    let bad: DbQueryResult = round_trip("db-query-parse-error.json");
+    assert_eq!((bad.state.as_str(), bad.error_line, bad.error_column, bad.statements.len()), (db_state::PARSE_ERROR, Some(1), Some(7), 0));
+
+    let w: DbWriteRequest = round_trip("db-write-request.json");
+    assert!(w.confirm);
+    let no_confirm: DbWriteRequest = decode(r#"{"sql":"DELETE pe:1;"}"#).unwrap();
+    assert!(!no_confirm.confirm, "没写 confirm 就是没确认");
+    let old: DbInfo = decode(r#"{"schema":1,"agent_version":"0.1.0","state":"ok","something_new":1}"#).unwrap();
+    assert_eq!((old.tables, old.write_allowed), (0, false), "少写的字段取缺省值，多出来的忽略");
 }
 
 #[test]
@@ -405,6 +472,59 @@ fn unknown_fields_and_values_are_tolerated() {
     assert_eq!(encode(&JobArgs { force: Some(true), ..Default::default() }), r#"{"force":true}"#, "没用到的参数不写");
 }
 
+/// 状态的 `backend` 后加的三格必备数据（ADR-110：结论、原因、计数）：老快照里没有，读成空的，往返之后也不多出来；
+/// 带了就原样往返，空的格子不写出；只带结论、计数少几格、多出不认识的格子都读得出来。「还在入库」「没入库」两个判据只认
+/// 后端报了的，老后端不报（空串）两样都不算。
+#[test]
+fn essential_data_fields_are_additive() {
+    // 老快照：读成缺省值，写回去不出现
+    let old: StatusSnapshot = decode(fixtures::STATUS).unwrap();
+    let b = old.backend.clone().unwrap();
+    assert_eq!((b.essential_verdict.as_str(), b.essential_reason.as_str(), b.essential_counts), ("", "", None));
+    assert!(!b.essential_loading() && !b.essential_failed(), "老后端不报这一格：两样都不算");
+    let again: serde_json::Value = serde_json::from_str(&encode(&old)).unwrap();
+    for key in ["essential_verdict", "essential_reason", "essential_counts"] {
+        assert!(again["backend"].get(key).is_none(), "老快照往返之后多出了 {key}");
+    }
+
+    // 新快照：没有全部入库
+    let mut s = old.clone();
+    let backend = s.backend.as_mut().unwrap();
+    backend.essential_verdict = "failed".into();
+    backend.essential_reason = "DICT 5100：入库失败 3 次，已停止自动重试：文件被占用".into();
+    backend.essential_counts = Some(EssentialCounts { total: 17, reached: 16, failed: 1, behind: 0 });
+    let text = encode(&s);
+    let back: StatusSnapshot = decode(&text).unwrap();
+    assert_eq!(back, s);
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json["backend"]["essential_verdict"], "failed");
+    assert_eq!(json["backend"]["essential_counts"], serde_json::json!({ "total": 17, "reached": 16, "failed": 1, "behind": 0 }));
+    let b = back.backend.as_ref().unwrap();
+    assert!(b.essential_failed() && !b.essential_loading());
+
+    // 全部入库：没有原因，那一格不写出
+    let backend = s.backend.as_mut().unwrap();
+    backend.essential_verdict = "ready".into();
+    backend.essential_reason = String::new();
+    backend.essential_counts = Some(EssentialCounts { total: 17, reached: 17, failed: 0, behind: 0 });
+    let json: serde_json::Value = serde_json::from_str(&encode(&s)).unwrap();
+    assert!(json["backend"].get("essential_reason").is_none(), "空的原因不该写出");
+    assert_eq!(json["backend"]["essential_verdict"], "ready");
+
+    // 只带了结论、计数少几格、多出不认识的格子：照样读得出来
+    let partial: BackendHealth = decode(
+        r#"{"status":"ok","degraded_sections":[],"mdb_closure_status":"ok","worker_alive":true,"worker_idle_secs":1,"requests_total":null,"queue_paused":false,"storage_caught_up":true,"essential_verdict":"loading","essential_counts":{"total":17,"reached":3,"later":9},"essential_later":true}"#,
+    )
+    .unwrap();
+    assert!(partial.essential_loading() && !partial.essential_failed());
+    assert_eq!(partial.essential_reason, "");
+    assert_eq!(partial.essential_counts, Some(EssentialCounts { total: 17, reached: 3, failed: 0, behind: 0 }));
+    // 读透形态（不入库）：结论是 off，没有计数，两个判据都不算
+    let off = BackendHealth { essential_verdict: "off".into(), ..Default::default() };
+    assert!(!off.essential_loading() && !off.essential_failed());
+    assert!(serde_json::from_str::<serde_json::Value>(&encode(&off)).unwrap().get("essential_counts").is_none());
+}
+
 /// 房间那一节后加的字段（阶段进度、认定的三个数、现行规则、重新初始化的回执）：老快照里没有，往返之后也不多出来；
 /// 新字段写出去再读回来一样、空的格子不写出；回执还没收尾时算在忙，生成模型要挡住。
 #[test]
@@ -537,6 +657,65 @@ fn rooms_list_and_room_generation() {
     assert_eq!(json["backend"]["room_generation"], serde_json::json!(r.read.generation));
     let back: StatusSnapshot = decode(&text).unwrap();
     assert_eq!(back, s);
+}
+
+/// 项目管理（`GET /v1/project`、`GET /v1/project/elements`，ADR-108）：样例往返；元素数「数不出来」写出去是 `null`，
+/// 和 0 行分得开；字段少了、多了照样能读；读不到的回答只有 `state` 与 `reason` 有话。
+#[test]
+fn project_meta_and_elements() {
+    let m: ProjectMeta = round_trip("project-meta.json");
+    assert_eq!((m.state.as_str(), m.data_face.as_str(), m.queue_paused), (project_state::OK, "ingest", true));
+    let libs: Vec<(u32, &str)> = m.libraries.iter().map(|l| (l.dbnum, l.db_type.as_str())).collect();
+    assert_eq!(libs, [(8191, "SYST"), (8190, "COMM"), (8002, "DICT")]);
+    let (syst, comm, dict) = (&m.libraries[0], &m.libraries[1], &m.libraries[2]);
+    assert_eq!((syst.file_latest_sesno, syst.applied_sesno, syst.initialized, syst.elements), (1512, 1512, true, Some(47)));
+    assert_eq!(syst.nouns.iter().map(|n| n.rows).sum::<u64>(), 47);
+    assert_eq!(syst.write_state.as_ref().map(|w| w.status.as_str()), Some("finished"));
+    // 暂停中排着的人工重新初始化
+    assert_eq!(comm.queue.len(), 1);
+    assert_eq!((comm.queue[0].intent.as_str(), comm.queue[0].reinit_trigger.as_deref()), ("reinitialize", Some("manual")));
+    // 元素数数不出来和 0 行是两回事，写出去也分得开
+    assert_eq!((comm.elements, dict.elements), (None, Some(0)));
+    assert!(encode(comm).contains(r#""elements":null"#));
+    assert!(encode(dict).contains(r#""elements":0"#));
+    // 从没被任务写过：写状态是 null；首载在跑
+    assert_eq!((dict.initialized, dict.write_state.is_none(), dict.queue[0].state.as_str()), (false, true, "running"));
+
+    // 字段少了照样能读：全是缺省值；新代理多出来的取值原样留成字符串，字段忽略
+    let bare: ProjectMeta = decode("{}").unwrap();
+    assert_eq!(bare, ProjectMeta::default());
+    let odd: ProjectMeta = decode(r#"{"state":"hibernating","brand_new_field":1,"libraries":[{"dbnum":8191,"brand_new_field":2}]}"#).unwrap();
+    assert_eq!((odd.state.as_str(), odd.libraries.len(), odd.libraries[0].elements), ("hibernating", 1, None));
+
+    // 读不到的回答：没有行，往返不变
+    let down = ProjectMeta {
+        schema: SCHEMA,
+        agent_version: "0.1.6".into(),
+        state: project_state::BACKEND_DOWN.into(),
+        reason: "后端没在跑：先一键启动".into(),
+        ..ProjectMeta::default()
+    };
+    let back: ProjectMeta = decode(&encode(&down)).unwrap();
+    assert_eq!(back, down);
+    assert!(back.libraries.is_empty());
+
+    let p: MetaElementPage = round_trip("project-elements.json");
+    assert_eq!((p.dbnum, p.db_type.as_str(), p.noun.as_deref(), p.q.as_deref()), (8191, "SYST", Some("USER"), None));
+    assert_eq!((p.start, p.limit, p.total, p.items.len()), (0, 2, 4, 2));
+    assert_eq!(p.redacted, ["PASEXT", "PASS"]);
+    assert!(p.items.iter().all(|r| !r.attributes.contains_key("PASS") && !r.attributes.contains_key("PASEXT")));
+    assert!(p.truncated.is_empty());
+    // 值太长只给了开头的键名；老后端不带这一项也能读
+    let cut: MetaElementPage = decode(r#"{"dbnum":8190,"truncated":["UCURD"]}"#).unwrap();
+    assert_eq!(cut.dbnum, 8190);
+    assert_eq!(cut.truncated, ["UCURD"]);
+    let old: MetaElementPage = decode(r#"{"dbnum":8191,"redacted":["PASS"]}"#).unwrap();
+    assert!(old.truncated.is_empty());
+    assert_eq!((p.items[0].sesno, p.items[1].sesno), (Some(1500), None));
+    assert_eq!(p.items[0].attributes["TEAM"], serde_json::json!(["8191_3"]));
+    // 库顶的元素没有父
+    let top: MetaElementRow = decode(r#"{"refno":"8191_1","name":"/*","noun":"WORL"}"#).unwrap();
+    assert_eq!((top.owner, top.attributes.len()), (None, 0));
 }
 
 /// 站点清单：默认站点排第一条；读不到的（端口、服务数）写出去是 `null`，和 0 分得开。

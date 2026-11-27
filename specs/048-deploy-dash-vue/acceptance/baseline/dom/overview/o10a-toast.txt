@@ -1,0 +1,12 @@
+# #toasts
+<div aria-live="polite" class="toasts" id="toasts">
+  <div class="ok toast" role="status">
+    <svg aria-hidden="true" class="ico">
+      <use href="#i-check">
+    <span class="toast-text">
+      "自检通过，可以启动"
+    <button class="btn-sm">
+      "看结果"
+    <button aria-label="关闭这条消息" class="icon-btn sm">
+      <svg aria-hidden="true" class="ico sm">
+        <use href="#i-x">

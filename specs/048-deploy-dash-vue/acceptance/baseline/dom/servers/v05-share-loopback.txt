@@ -1,0 +1,29 @@
+# #share-loopback-box
+<div class="share-loopback-box" id="share-loopback-box">
+  <label for="share-self-host">
+    "当前面板正通过本机回环地址打开，请确认客户机访问本机的局域网地址"
+  <input id="share-self-host" placeholder="如 #" type="text" .value="#">
+  <div class="share-lan-chips" id="share-lan-chips">
+    <span>
+      "检测到的本机局域网地址："
+    <button class="chip" data-lan-host="#" type="button">
+      "#"
+    <button class="chip" data-lan-host="#" type="button">
+      "#"
+  <div class="field-msg warn" id="share-listen-warn">
+    "提醒：当前本机代理仅监听 #（回环模式），其他客户机连过来前请确保服务端以 --listen # 启动并放行防火墙。"
+# #share-sec-note
+<div class="field-msg" id="share-sec-note">
+  "当前未包含访问令牌：客户机导入后可看到站点地址与名称，执行操作前需单独填入令牌。"
+# #site-share-modal .modal-foot
+<div class="modal-foot">
+  <button type="button">
+    "关闭"
+  <button id="btn-copy-share-code" type="button">
+    <svg aria-hidden="true" class="ico sm">
+      <use href="#i-copy">
+    "复制通用口令"
+  <button class="primary" id="btn-copy-share-link" type="button">
+    <svg aria-hidden="true" class="ico sm">
+      <use href="#i-copy">
+    "复制客户机导入链接"

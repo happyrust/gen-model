@@ -1,0 +1,43 @@
+# #server-modal .modal
+<div class="modal">
+  <div class="modal-head">
+    <h2 id="server-modal-title">
+      "编辑服务器"
+    <div class="modal-head-tools">
+      <button id="btn-server-to-import" class="btn-sm hidden">  （藏着，里面不记）
+      <button aria-label="关闭" class="icon-btn">
+        <svg aria-hidden="true" class="ico">
+          <use href="#i-x">
+  <div class="modal-body">
+    <div class="form-grid">
+      <label for="server-host">
+        "地址"
+      <input id="server-host" placeholder="如 # 或 #" type="text" .value="localhost:#">
+      <label for="server-name">
+        "备注名称（可选）"
+      <input id="server-name" maxlength="#" placeholder="如 二号车间生产服（留空自动取远端站点名）" type="text" .value="走查二号机">
+      <label for="server-username">
+        "登录账号"
+      <input autocomplete="username" id="server-username" placeholder="默认 admin" type="text" value="admin" .value="admin">
+      <label for="server-password">
+        "登录密码"
+      <input autocomplete="current-password" id="server-password" placeholder="默认 admin（编辑时留空保持原登录状态）" type="password" .value="">
+      <div id="server-err" class="err field-msg">  （藏着，里面不记）
+      <div class="field-msg" id="server-test-msg" role="status">
+        "留空密码表示保持当前登录状态不变；填写新密码会重新登录。"
+    <p class="form-note">
+      "只填主机或 IP 且不写端口时默认用 #（完整 http:// / https:// 或显式 :#/:# 保留原端口）。默认管理员账号密码为 "
+      <code>
+        "admin"
+      " / "
+      <code>
+        "admin"
+      "。"
+  <div class="modal-foot">
+    <div class="grow">
+      <button id="btn-server-test" type="button">
+        "测试连接"
+    <button type="button">
+      "取消"
+    <button class="primary" id="btn-server-submit" type="button">
+      "保存"

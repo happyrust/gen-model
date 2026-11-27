@@ -1424,7 +1424,7 @@ function Get-BackendConfigKeys($Cfg) {
         http_api_addr = $bind
         server_release_ip = $bind
         # 后端代码自己的缺省是「启动时自动初始化没初始化过的库」。入口明确写成不自动，
-        # 除非配置里 [init] auto_new = true。
+        # 除非配置里 [init] auto_new = true。系统库、字典库不受这一项管，后端启动总会把它们放进库里（ADR-107）。
         auto_initialize_new_dbnums = $Cfg.Init.AutoNew
         # 节点生成时库里缺数据，人确认之后把整库排进入库队列（[init] on_node_generate）
         node_generate_data_ingest = $Cfg.Init.OnNodeGenerate

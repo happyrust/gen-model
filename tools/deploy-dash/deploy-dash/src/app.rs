@@ -808,7 +808,7 @@ impl DashApp {
                     self.cmd(Command::Doctor);
                 }
             }
-            (JobKind::Doctor, _) | (JobKind::Init, 0) | (JobKind::Update, 0) => {}
+            (JobKind::Doctor, _) | (JobKind::Init, 0) | (JobKind::Update, 0) | (JobKind::ReinitMeta, 0) => {}
             (JobKind::RebuildRooms, c) => {
                 let (ok, title, body) = crate::model::rebuild_rooms_notice(c, message);
                 let note = if ok { Notification::success(body) } else { Notification::error(body) };
