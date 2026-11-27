@@ -1242,6 +1242,10 @@ impl RootSubplan {
             remove: self.remove.clone(),
             regenerate_derived: self.regenerate_derived.clone(),
             derived_stale: self.derived_stale.clone(),
+            // 跨库级联目标与桥架锚点是整窗规划的产物（e3d-model 2026-11-27 加的两格），给跨库的后续规划用；
+            // 按根切出来的子计划只交给 `execute_plan`，不带。
+            foreign_targets: Vec::new(),
+            touched_cable_anchors: Vec::new(),
             ledger: ChangeLedger::new(),
             full_rebuild: None,
             report: IncrementReport {
