@@ -2,7 +2,8 @@
 //!
 //! 一条规则 = 物项识别集（noun 白名单 ± 隐式管身并集盒）+ 度量（最近净距）+ 阈值 + 排除项，
 //! 全部落在 [`RuleSpec`] 数据表里，加规则不改执行器。识别谓词后续按工单扩展
-//! （NAME 模式 / attmap 属性谓词），度量后续接 `surface_clearance` 精确表面距。
+//! （NAME 模式 / attmap 属性谓词）。度量缺省走 AABB 盒距；`run?precise=1` 时净距类规则
+//! 再按 `surface_clearance` 的真实网格外表面距复核（[`precise`]）。
 //! 本骨架带两条样板规则端到端走通：
 //!
 //! - `layout-001` 布置#1：管道与墙、柱、梁、下方楼板顶（装修层）净距 ≥100mm
@@ -41,9 +42,21 @@ pub mod room_rules;
 /// 属性 / 命名 / 人员通道 / 桥架分层序列 / 火灾分区规则（S4/S5/S6/S8 族，GitHub #191–#284）。
 pub mod attr_rules;
 
+/// 净距类规则的精确外表面距复核（`run?precise=1`）：AABB 口径不过阈值的候选再按真实网格求距。
+pub mod precise;
+
 pub const UNIT: &str = "mm";
 /// 每条规则最多回报多少条违规（再多的截断，由 `truncated` 标记说明）。
 pub const MAX_VIOLATIONS_PER_RULE: usize = 500;
+/// `ViolationJson::accuracy`：AABB 盒距（真实外表面距的下界）。
+pub const ACCURACY_AABB: &str = "aabb";
+/// `ViolationJson::accuracy`：真实三角网格外表面距（已扣隔热层外扩）。
+pub const ACCURACY_EXACT_SURFACE: &str =
+    crate::fast_model::surface_clearance::ACCURACY_EXACT_SURFACE;
+/// 精确复核上界的余量（mm）：落在阈值附近的候选也拿到精确值再比。
+const PRECISE_BOUND_SLACK_MM: f32 = 1.0;
+/// 一次 `run` 最多精确复核的候选对数；超过时整批按 AABB 口径出结果并在 warnings 说明。
+pub const MAX_PRECISE_PAIRS: usize = 300_000;
 /// 全量枚举条目用的世界探针：够大就行，树条目都落在 E3D 模型毫米坐标里。
 const WORLD_EXTENT: f32 = 1.0e9;
 
@@ -2125,6 +2138,8 @@ pub struct RuleCatalogRow {
     pub requirement: &'static str,
     pub threshold_mm: f64,
     pub unit: &'static str,
+    /// 能否用 `run?precise=1` 做精确外表面距复核（见 [`precise_refinable`]）。
+    pub precise_refinable: bool,
 }
 
 /// 规则目录（对外可见的表驱动清单本身）。
@@ -2139,6 +2154,7 @@ pub fn rules_catalog() -> Vec<RuleCatalogRow> {
             requirement: r.requirement,
             threshold_mm: r.threshold_mm,
             unit: UNIT,
+            precise_refinable: precise_refinable(r),
         })
         .collect()
 }
@@ -2173,13 +2189,19 @@ pub struct ItemJson {
 pub struct ViolationJson {
     pub source: ItemJson,
     pub target: ItemJson,
-    /// 实测最近净距（AABB 表面距，mm）。
+    /// 实测值（mm），口径见 `accuracy`。
     pub measured_mm: f32,
     pub threshold_mm: f64,
     /// `measured - threshold`：负值即缺口量（`Gt` 规则下 `0.0` 也违规）。
     pub margin_mm: f32,
     /// 供前端模型高亮定位的 `a_b` refno 列表。
     pub highlight_refnos: Vec<String>,
+    /// `measured_mm` 的口径：`aabb`（AABB 盒距，真实外表面距的下界）或 `exact-surface`
+    /// （真实三角网格外表面距，已扣隔热层外扩）。
+    pub accuracy: &'static str,
+    /// 精确外表面距（mm，未扣隔热层），只在 `precise=1` 且两侧都有网格时给出。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exact_surface_mm: Option<f32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2197,12 +2219,34 @@ pub struct RuleResultJson {
     pub violation_total: usize,
     pub violations: Vec<ViolationJson>,
     pub truncated: bool,
+    /// `precise=1` 时的复核统计；缺省 AABB 口径不出这格。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub precise: Option<PreciseStatsJson>,
+}
+
+/// `precise=1` 时每条规则的复核统计。
+#[derive(Debug, Default, Serialize)]
+pub struct PreciseStatsJson {
+    /// 规则能否复核（[`precise_refinable`]）；不能复核的规则结果与 AABB 口径相同。
+    pub refinable: bool,
+    /// AABB 口径下有违规的源物项数（复核前）。
+    pub aabb_findings: usize,
+    /// 参与复核的（源, 目标）候选数。
+    pub candidates: usize,
+    /// 拿到精确结论的候选数。
+    pub exact: usize,
+    /// 任一侧缺网格、按 AABB 口径保留的候选数。
+    pub unavailable: usize,
+    /// 复核后全部候选都过了阈值、整条清掉的源物项数。
+    pub cleared: usize,
 }
 
 #[derive(Debug, Serialize)]
 pub struct RuleCheckResponse {
     /// 全局空间树状态（非 Ready 时结果为空并在 warnings 说明）。
     pub tree_state: String,
+    /// 是否做了精确外表面距复核（`precise=1` 且没有整批放弃）。
+    pub precise: bool,
     pub rules_run: usize,
     pub results: Vec<RuleResultJson>,
     pub elapsed_ms: u128,
@@ -3486,13 +3530,103 @@ fn collect_set_items(
     filtered
 }
 
-/// 单条规则：源集逐个探针找最近目标，实测不过阈值即违规。
+/// 一条源物项的未定稿违规：AABB 口径下不过阈值的目标候选（按实测升序）。缺省口径只留最近的
+/// 一个；`precise=1` 且规则可复核时留下全部不过阈值的候选——精确复核清掉最近的巨盒后还要看
+/// 下一个，免得巨盒误报把同一物项的真违规挤掉。
+#[derive(Debug, Clone)]
+struct Finding {
+    source_refno: RefU64,
+    source_noun: String,
+    /// 源集按 `INSU` 外扩的厚度（mm）；规则不外扩或无隔热层时为 0。
+    source_pad_mm: f32,
+    /// 生效阈值（动态阈值规则已叠加基准值）。
+    threshold_mm: f64,
+    candidates: Vec<Candidate>,
+}
+
+#[derive(Debug, Clone)]
+struct Candidate {
+    refno: RefU64,
+    noun: String,
+    /// AABB 口径实测（mm）。
+    measured: f32,
+    /// 目标集按 `INSU` 外扩的厚度（mm）。
+    pad_mm: f32,
+}
+
+/// [`evaluate_raw`] 的产物：候选已圈定，复核、同对去重、排序、截断都在 [`finalize`]。
+struct RawRuleResult {
+    rule: &'static RuleSpec,
+    source_items: usize,
+    target_items: usize,
+    findings: Vec<Finding>,
+}
+
+/// 定稿时为一条源物项挑出的违规。
+struct Verdict<'a> {
+    cand: &'a Candidate,
+    measured: f32,
+    accuracy: &'static str,
+    exact_surface_mm: Option<f32>,
+}
+
+impl<'a> Verdict<'a> {
+    fn aabb(cand: &'a Candidate) -> Self {
+        Self {
+            cand,
+            measured: cand.measured,
+            accuracy: ACCURACY_AABB,
+            exact_surface_mm: None,
+        }
+    }
+}
+
+/// 规则能否用精确外表面距复核：阈值是「实测越大越合规」的下限，且度量恒不小于两物项的外表面
+/// 最近距（AABB 盒距、竖向 / 定向 / 侧向净距都满足）——精确距过了阈值，原度量也一定过。
+/// 斜上 / 斜下方取高差的两种 XY 外扩口径不满足（斜向物项的高差可以小于外表面距），不复核。
+pub fn precise_refinable(rule: &RuleSpec) -> bool {
+    matches!(
+        rule.op,
+        CmpOp::Gt | CmpOp::Gte | CmpOp::GteSourceAttrOrSpanPlus { .. }
+    ) && !matches!(
+        rule.measure,
+        MeasureMode::VerticalAboveExpandedXY { .. } | MeasureMode::BelowExpandedXYNonElec { .. }
+    )
+}
+
+/// 度量本身就是外表面最近距的口径：复核后直接报精确值。其余可复核口径（竖向 / 定向 / 侧向等）
+/// 精确距只用来剔除误报，保留的违规仍报原度量。
+fn measures_surface_distance(mode: MeasureMode, target_noun: &str) -> bool {
+    match mode {
+        MeasureMode::Surface3D
+        | MeasureMode::AlongWallNonPenetrating
+        | MeasureMode::Surface3DWithPairFilter(_)
+        | MeasureMode::ParallelSurface3D { .. } => true,
+        MeasureMode::WallOrUpperSlab { .. } => !FLOOR_NOUNS.contains(&target_noun),
+        _ => false,
+    }
+}
+
+/// 单条规则（AABB 口径）：源集逐个探针找最近目标，实测不过阈值即违规。
+#[cfg(test)]
 fn evaluate(
     rule: &'static RuleSpec,
     entries: &[Item],
     tubes: &HashMap<RefU64, Aabb>,
     attrs: &dyn ElementAttributes,
 ) -> RuleResultJson {
+    finalize(evaluate_raw(rule, entries, tubes, attrs, false), None)
+}
+
+/// 圈定候选：源集逐个探针找目标，AABB 口径实测不过阈值的记成 [`Finding`]。`precise_mode` 且规则
+/// 可复核时留下全部不过阈值的候选并读两侧隔热层外扩厚度，否则只留最近的一个（与缺省口径一致）。
+fn evaluate_raw(
+    rule: &'static RuleSpec,
+    entries: &[Item],
+    tubes: &HashMap<RefU64, Aabb>,
+    attrs: &dyn ElementAttributes,
+    precise_mode: bool,
+) -> RawRuleResult {
     let source = collect_set_items(&rule.source, entries, tubes, attrs);
     let target_items = match &rule.target {
         TargetSpec::Set(spec) => collect_set_items(spec, entries, tubes, attrs),
@@ -3535,8 +3669,13 @@ fn evaluate(
             .collect(),
     );
 
-    let mut violations: Vec<ViolationJson> = Vec::new();
-    let mut seen_pairs: HashSet<(RefU64, RefU64)> = HashSet::new();
+    let keep_all = precise_mode && precise_refinable(rule);
+    let target_expands = match &rule.target {
+        TargetSpec::Set(spec) => spec.expand_by_insulation,
+        TargetSpec::SameAsSource => rule.source.expand_by_insulation,
+        TargetSpec::AnyOther | TargetSpec::AnyOtherExcept(_) => false,
+    };
+    let mut findings: Vec<Finding> = Vec::new();
     for item in &source {
         let effective_threshold = match rule.op {
             CmpOp::GteSourceAttrOrSpanPlus { attr } => {
@@ -3608,6 +3747,7 @@ fn evaluate(
         };
         let probe = build_probe(&item.aabb, rule.measure, probe_r, item_dir);
         let mut nearest: Option<(f32, &RStarBoundingBox)> = None;
+        let mut failing: Vec<(f32, &RStarBoundingBox)> = Vec::new();
         for cand in target_tree.locate_intersecting_bounds(&probe) {
             if cand.refno == item.refno {
                 continue;
@@ -3645,21 +3785,94 @@ fn evaluate(
             {
                 continue;
             }
-            if nearest.map_or(true, |(best, _)| d < best) {
+            if keep_all {
+                if !passes(rule.op, d, effective_threshold) {
+                    failing.push((d, cand));
+                }
+            } else if nearest.map_or(true, |(best, _)| d < best) {
                 nearest = Some((d, cand));
             }
         }
-        let Some((measured, cand)) = nearest else {
-            continue;
+        let picked = if keep_all {
+            // 稳定排序：并列时保持遍历序，最近的一个与缺省口径挑出的那个相同。
+            failing.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            failing
+        } else {
+            match nearest {
+                Some((measured, cand)) if !passes(rule.op, measured, effective_threshold) => {
+                    vec![(measured, cand)]
+                }
+                _ => Vec::new(),
+            }
         };
-        if passes(rule.op, measured, effective_threshold) {
+        if picked.is_empty() {
             continue;
         }
+        let source_pad_mm = if keep_all && rule.source.expand_by_insulation {
+            insulation_mm_of(item, attrs)
+        } else {
+            0.0
+        };
+        let candidates = picked
+            .into_iter()
+            .map(|(measured, cand)| Candidate {
+                refno: cand.refno,
+                noun: cand.noun.clone(),
+                measured,
+                pad_mm: if keep_all && target_expands {
+                    let target = Item {
+                        refno: cand.refno,
+                        noun: cand.noun.clone(),
+                        aabb: cand.aabb,
+                        bran_hint: (cand.noun == precise::TUBE_UNION_NOUN).then_some(cand.refno),
+                    };
+                    insulation_mm_of(&target, attrs)
+                } else {
+                    0.0
+                },
+            })
+            .collect();
+        findings.push(Finding {
+            source_refno: item.refno,
+            source_noun: item.noun.clone(),
+            source_pad_mm,
+            threshold_mm: effective_threshold,
+            candidates,
+        });
+    }
+    RawRuleResult {
+        rule,
+        source_items: source.len(),
+        target_items: target_items.len(),
+        findings,
+    }
+}
+
+/// 定稿：可选的精确复核 → 同对去重 → 按实测升序 → 截断。`exact` 为 None 即缺省 AABB 口径。
+fn finalize(raw: RawRuleResult, exact: Option<&precise::ExactMap>) -> RuleResultJson {
+    let rule = raw.rule;
+    let refine = exact.filter(|_| precise_refinable(rule));
+    let mut stats = exact.map(|_| PreciseStatsJson {
+        refinable: refine.is_some(),
+        aabb_findings: raw.findings.len(),
+        ..PreciseStatsJson::default()
+    });
+    let mut violations: Vec<ViolationJson> = Vec::new();
+    let mut seen_pairs: HashSet<(RefU64, RefU64)> = HashSet::new();
+    for finding in &raw.findings {
+        let verdict = match (refine, stats.as_mut()) {
+            (Some(map), Some(stats)) => refine_finding(rule, finding, map, stats),
+            _ => finding.candidates.first().map(Verdict::aabb),
+        };
+        let Some(verdict) = verdict else {
+            continue;
+        };
+        let target = verdict.cand;
         if rule.dedup_pairs {
-            let pair = if item.refno < cand.refno {
-                (item.refno, cand.refno)
+            let pair = if finding.source_refno < target.refno {
+                (finding.source_refno, target.refno)
             } else {
-                (cand.refno, item.refno)
+                (target.refno, finding.source_refno)
             };
             if !seen_pairs.insert(pair) {
                 continue;
@@ -3667,17 +3880,22 @@ fn evaluate(
         }
         violations.push(ViolationJson {
             source: ItemJson {
-                refno: item.refno,
-                noun: item.noun.clone(),
+                refno: finding.source_refno,
+                noun: finding.source_noun.clone(),
             },
             target: ItemJson {
-                refno: cand.refno,
-                noun: cand.noun.clone(),
+                refno: target.refno,
+                noun: target.noun.clone(),
             },
-            measured_mm: measured,
-            threshold_mm: effective_threshold,
-            margin_mm: margin_for(rule.op, measured, effective_threshold),
-            highlight_refnos: vec![item.refno.to_pdms_str(), cand.refno.to_pdms_str()],
+            measured_mm: verdict.measured,
+            threshold_mm: finding.threshold_mm,
+            margin_mm: margin_for(rule.op, verdict.measured, finding.threshold_mm),
+            highlight_refnos: vec![
+                finding.source_refno.to_pdms_str(),
+                target.refno.to_pdms_str(),
+            ],
+            accuracy: verdict.accuracy,
+            exact_surface_mm: verdict.exact_surface_mm,
         });
     }
     violations.sort_by(|a, b| {
@@ -3695,17 +3913,95 @@ fn evaluate(
         title: rule.title,
         requirement: rule.requirement,
         unit: UNIT,
-        source_items: source.len(),
-        target_items: target_items.len(),
+        source_items: raw.source_items,
+        target_items: raw.target_items,
         violation_total,
         violations,
         truncated,
+        precise: stats,
     }
+}
+
+/// 逐个候选看精确结论，挑出仍不过阈值、实测最小的那个；全部过了阈值返回 None（误报清掉）。
+/// 缺网格的候选按 AABB 口径保留：不确定就不剔。
+fn refine_finding<'a>(
+    rule: &RuleSpec,
+    finding: &'a Finding,
+    exact: &precise::ExactMap,
+    stats: &mut PreciseStatsJson,
+) -> Option<Verdict<'a>> {
+    let source = precise::Side::of(finding.source_refno, &finding.source_noun);
+    let mut best: Option<Verdict<'a>> = None;
+    for cand in &finding.candidates {
+        stats.candidates += 1;
+        let target = precise::Side::of(cand.refno, &cand.noun);
+        let outcome = exact
+            .get(&(source, target))
+            .copied()
+            .unwrap_or(precise::ExactOutcome::Unavailable);
+        let verdict = match outcome {
+            precise::ExactOutcome::Unavailable => {
+                stats.unavailable += 1;
+                Some(Verdict::aabb(cand))
+            }
+            precise::ExactOutcome::Beyond(_) => {
+                stats.exact += 1;
+                None
+            }
+            precise::ExactOutcome::Distance(distance) => {
+                stats.exact += 1;
+                let clearance = (distance - finding.source_pad_mm - cand.pad_mm).max(0.0);
+                if passes(rule.op, clearance, finding.threshold_mm) {
+                    None
+                } else if measures_surface_distance(rule.measure, &cand.noun) {
+                    Some(Verdict {
+                        cand,
+                        measured: clearance,
+                        accuracy: ACCURACY_EXACT_SURFACE,
+                        exact_surface_mm: Some(distance),
+                    })
+                } else {
+                    Some(Verdict {
+                        exact_surface_mm: Some(distance),
+                        ..Verdict::aabb(cand)
+                    })
+                }
+            }
+        };
+        if let Some(verdict) = verdict
+            && best
+                .as_ref()
+                .map_or(true, |kept| verdict.measured < kept.measured)
+        {
+            best = Some(verdict);
+        }
+    }
+    if best.is_none() {
+        stats.cleared += 1;
+    }
+    best
+}
+
+/// `run` 的可选项。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RunOptions {
+    /// 对可复核的净距类规则做精确外表面距复核（见 [`precise`]）。
+    pub precise: bool,
+}
+
+/// 全量跑规则（AABB 口径），即 [`run_with`] 的缺省选项。
+pub async fn run(ids: Option<Vec<String>>, attrs: Arc<dyn ElementAttributes>) -> RuleCheckResponse {
+    run_with(ids, attrs, RunOptions::default()).await
 }
 
 /// 全量跑规则。`ids` 为 None/空时跑全部内置规则；未知 id 进 `warnings`。
 /// 树未 Ready 时结果为空（`tree_state` 与 `warnings` 说明），由上层决定要不要重试。
-pub async fn run(ids: Option<Vec<String>>, attrs: Arc<dyn ElementAttributes>) -> RuleCheckResponse {
+/// `options.precise` 时 AABB 口径不过阈值的候选再读库、读盘按真实网格复核（[`precise`]）。
+pub async fn run_with(
+    ids: Option<Vec<String>>,
+    attrs: Arc<dyn ElementAttributes>,
+    options: RunOptions,
+) -> RuleCheckResponse {
     let t0 = Instant::now();
     let (rules, mut warnings) = {
         let (rules, unknown) = select_rules(ids.as_deref());
@@ -3754,10 +4050,11 @@ pub async fn run(ids: Option<Vec<String>>, attrs: Arc<dyn ElementAttributes>) ->
     };
 
     // 评测里 same-BRAN 排除会走 attrs 同步读库，挪到阻塞线程，不占 worker。
-    let results = tokio::task::spawn_blocking(move || {
+    let precise_mode = options.precise;
+    let raws: Vec<RawRuleResult> = tokio::task::spawn_blocking(move || {
         rules
             .iter()
-            .map(|rule| evaluate(rule, &entries, &tubes, attrs.as_ref()))
+            .map(|rule| evaluate_raw(rule, &entries, &tubes, attrs.as_ref(), precise_mode))
             .collect()
     })
     .await
@@ -3766,12 +4063,94 @@ pub async fn run(ids: Option<Vec<String>>, attrs: Arc<dyn ElementAttributes>) ->
         Vec::new()
     });
 
+    let exact = if precise_mode {
+        refine_exact(&raws, &mut warnings).await
+    } else {
+        None
+    };
+    let results: Vec<RuleResultJson> = raws
+        .into_iter()
+        .map(|raw| finalize(raw, exact.as_ref()))
+        .collect();
+
     RuleCheckResponse {
         tree_state,
+        precise: exact.is_some(),
         rules_run: results.len(),
         results,
         elapsed_ms: t0.elapsed().as_millis(),
         warnings,
+    }
+}
+
+/// 收集可复核规则的全部（源, 目标）候选，读叶子行、拼网格、求精确外表面距。同一对在多条规则
+/// 里出现时只算一次（上界取最大）。候选超过 [`MAX_PRECISE_PAIRS`] 或任务异常时返回 None（AABB 口径）。
+async fn refine_exact(
+    raws: &[RawRuleResult],
+    warnings: &mut Vec<String>,
+) -> Option<precise::ExactMap> {
+    let mut bounds: HashMap<(precise::Side, precise::Side), f32> = HashMap::new();
+    for raw in raws.iter().filter(|raw| precise_refinable(raw.rule)) {
+        for finding in &raw.findings {
+            let source = precise::Side::of(finding.source_refno, &finding.source_noun);
+            for cand in &finding.candidates {
+                let target = precise::Side::of(cand.refno, &cand.noun);
+                let bound = finding.threshold_mm as f32
+                    + finding.source_pad_mm
+                    + cand.pad_mm
+                    + PRECISE_BOUND_SLACK_MM;
+                bounds
+                    .entry((source, target))
+                    .and_modify(|kept| *kept = kept.max(bound))
+                    .or_insert(bound);
+            }
+        }
+    }
+    if bounds.is_empty() {
+        return Some(precise::ExactMap::new());
+    }
+    if bounds.len() > MAX_PRECISE_PAIRS {
+        warnings.push(format!(
+            "精确复核候选 {} 对，超过上限 {MAX_PRECISE_PAIRS}，本次按 AABB 口径出结果",
+            bounds.len()
+        ));
+        return None;
+    }
+    let requests: Vec<precise::PairRequest> = bounds
+        .into_iter()
+        .map(|((source, target), bound_mm)| precise::PairRequest {
+            source,
+            target,
+            bound_mm,
+        })
+        .collect();
+    let refnos: HashSet<RefU64> = requests
+        .iter()
+        .flat_map(|request| [request.source.refno, request.target.refno])
+        .collect();
+    let (rows, fetch_warnings) =
+        precise::fetch_rows(&SUL_DB, refnos, precise::FETCH_CONCURRENCY).await;
+    warnings.extend(fetch_warnings);
+    let meshes_dir = crate::options::meshes_dir();
+    let pair_count = requests.len();
+    match tokio::task::spawn_blocking(move || precise::compute(&requests, &rows, &meshes_dir)).await
+    {
+        Ok(exact) => {
+            let unavailable = exact
+                .values()
+                .filter(|outcome| matches!(outcome, precise::ExactOutcome::Unavailable))
+                .count();
+            if unavailable > 0 {
+                warnings.push(format!(
+                    "精确复核 {pair_count} 对候选中 {unavailable} 对缺网格，按 AABB 口径保留"
+                ));
+            }
+            Some(exact)
+        }
+        Err(join) => {
+            warnings.push(format!("精确复核任务异常结束，本次按 AABB 口径出结果: {join}"));
+            None
+        }
     }
 }
 
@@ -5510,5 +5889,212 @@ mod tests {
             evaluate(r25, &entries, &HashMap::new(), &stub).violation_total,
             1
         );
+    }
+
+    fn rule_by_id(id: &str) -> &'static RuleSpec {
+        RULES.iter().find(|r| r.id == id).expect("builtin rule")
+    }
+
+    fn cand(refno: u64, noun: &str, measured: f32) -> Candidate {
+        Candidate {
+            refno: RefU64(refno),
+            noun: noun.to_string(),
+            measured,
+            pad_mm: 0.0,
+        }
+    }
+
+    fn finding(refno: u64, threshold_mm: f64, candidates: Vec<Candidate>) -> Finding {
+        Finding {
+            source_refno: RefU64(refno),
+            source_noun: "ELBO".to_string(),
+            source_pad_mm: 0.0,
+            threshold_mm,
+            candidates,
+        }
+    }
+
+    fn raw_of(id: &str, findings: Vec<Finding>) -> RawRuleResult {
+        RawRuleResult {
+            rule: rule_by_id(id),
+            source_items: findings.len(),
+            target_items: 0,
+            findings,
+        }
+    }
+
+    fn exact_of(pairs: &[(u64, u64, precise::ExactOutcome)]) -> precise::ExactMap {
+        pairs
+            .iter()
+            .map(|&(source, target, outcome)| {
+                (
+                    (
+                        precise::Side::of(RefU64(source), "ELBO"),
+                        precise::Side::of(RefU64(target), "PANE"),
+                    ),
+                    outcome,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn precise_refinable_covers_min_clearance_rules_only() {
+        assert!(precise_refinable(rule_by_id("layout-001")));
+        assert!(precise_refinable(rule_by_id("hyd-001-2")));
+        assert!(precise_refinable(rule_by_id("layout-004")));
+        assert!(!precise_refinable(rule_by_id("hvac-005")), "Lte 上限规则不复核");
+        assert!(
+            !precise_refinable(rule_by_id("elec-009")),
+            "斜上方取高差的口径不复核"
+        );
+        assert!(
+            rules_catalog()
+                .iter()
+                .any(|row| row.id == "layout-001" && row.precise_refinable)
+        );
+    }
+
+    #[test]
+    fn evaluate_raw_precise_keeps_every_failing_candidate_in_order() {
+        let entries = entries_of(&[
+            bbox(1, "TUBE", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+            bbox(2, "WALL", [60.0, 0.0, 0.0], [70.0, 10.0, 10.0]),
+            bbox(3, "PANE", [-5_000.0, -5_000.0, -5_000.0], [5_000.0, 5_000.0, 5_000.0]),
+            bbox(4, "WALL", [80.0, 50.0, 0.0], [90.0, 60.0, 10.0]),
+        ]);
+        let rule = rule_by_id("layout-001");
+        let aabb = evaluate_raw(rule, &entries, &HashMap::new(), &attrs(), false);
+        assert_eq!(aabb.findings.len(), 1);
+        let nearest: Vec<u64> = aabb.findings[0].candidates.iter().map(|c| c.refno.0).collect();
+        assert_eq!(nearest, vec![3], "缺省口径只留最近的一个");
+        let all = evaluate_raw(rule, &entries, &HashMap::new(), &attrs(), true);
+        let failing: Vec<u64> = all.findings[0].candidates.iter().map(|c| c.refno.0).collect();
+        assert_eq!(
+            failing,
+            vec![3, 2, 4],
+            "精确口径留下全部不过阈值的候选，按 AABB 实测升序"
+        );
+    }
+
+    #[test]
+    fn precise_clears_false_positive_when_exact_distance_passes() {
+        let raw = raw_of("layout-001", vec![finding(1, 100.0, vec![cand(3, "PANE", 0.0)])]);
+        let exact = exact_of(&[(1, 3, precise::ExactOutcome::Beyond(101.0))]);
+        let result = finalize(raw, Some(&exact));
+        assert_eq!(result.violation_total, 0);
+        let stats = result.precise.expect("precise stats");
+        assert!(stats.refinable);
+        assert_eq!(
+            (stats.aabb_findings, stats.candidates, stats.exact, stats.cleared),
+            (1, 1, 1, 1)
+        );
+    }
+
+    #[test]
+    fn precise_falls_through_to_next_candidate_and_reports_exact_value() {
+        // 最近的巨盒（AABB 0 mm）精确距 1060 mm 清掉；下一面墙精确距 40 mm 仍是真违规。
+        let raw = raw_of(
+            "layout-001",
+            vec![finding(1, 100.0, vec![cand(3, "PANE", 0.0), cand(2, "WALL", 30.0)])],
+        );
+        let exact = exact_of(&[
+            (1, 3, precise::ExactOutcome::Distance(1_060.0)),
+            (1, 2, precise::ExactOutcome::Distance(40.0)),
+        ]);
+        let result = finalize(raw, Some(&exact));
+        assert_eq!(result.violation_total, 1);
+        let violation = &result.violations[0];
+        assert_eq!(violation.target.refno.0, 2);
+        assert!((violation.measured_mm - 40.0).abs() < 1e-3);
+        assert!((violation.margin_mm + 60.0).abs() < 1e-3);
+        assert_eq!(violation.accuracy, ACCURACY_EXACT_SURFACE);
+        assert_eq!(violation.exact_surface_mm, Some(40.0));
+    }
+
+    #[test]
+    fn precise_keeps_aabb_violation_when_mesh_is_unavailable() {
+        let raw = raw_of("layout-001", vec![finding(1, 100.0, vec![cand(3, "PANE", 0.0)])]);
+        let result = finalize(raw, Some(&precise::ExactMap::new()));
+        assert_eq!(result.violation_total, 1);
+        assert_eq!(result.violations[0].accuracy, ACCURACY_AABB);
+        assert_eq!(result.violations[0].exact_surface_mm, None);
+        assert_eq!(result.precise.expect("precise stats").unavailable, 1);
+    }
+
+    #[test]
+    fn precise_subtracts_insulation_pads_and_keeps_strict_gt() {
+        // hyd-001-2：Gt 100，源按 INSU 外扩 50 mm。精确距 150 → 净距 100，严格大于不成立，仍违规。
+        let mut insulated = finding(1, 100.0, vec![cand(3, "PANE", 0.0)]);
+        insulated.source_pad_mm = 50.0;
+        let kept = finalize(
+            raw_of("hyd-001-2", vec![insulated.clone()]),
+            Some(&exact_of(&[(1, 3, precise::ExactOutcome::Distance(150.0))])),
+        );
+        assert_eq!(kept.violation_total, 1);
+        assert!((kept.violations[0].measured_mm - 100.0).abs() < 1e-3);
+        let cleared = finalize(
+            raw_of("hyd-001-2", vec![insulated]),
+            Some(&exact_of(&[(1, 3, precise::ExactOutcome::Distance(150.5))])),
+        );
+        assert_eq!(cleared.violation_total, 0);
+    }
+
+    #[test]
+    fn precise_vertical_metric_only_clears_and_keeps_its_own_measure() {
+        // layout-004 竖向净空：精确外表面距只用来剔除，保留的违规仍报 AABB 竖向实测。
+        let kept = finalize(
+            raw_of("layout-004", vec![finding(1, 300.0, vec![cand(3, "PANE", 120.0)])]),
+            Some(&exact_of(&[(1, 3, precise::ExactOutcome::Distance(150.0))])),
+        );
+        assert_eq!(kept.violation_total, 1);
+        assert!((kept.violations[0].measured_mm - 120.0).abs() < 1e-3);
+        assert_eq!(kept.violations[0].accuracy, ACCURACY_AABB);
+        assert_eq!(kept.violations[0].exact_surface_mm, Some(150.0));
+        let cleared = finalize(
+            raw_of("layout-004", vec![finding(1, 300.0, vec![cand(3, "PANE", 120.0)])]),
+            Some(&exact_of(&[(1, 3, precise::ExactOutcome::Beyond(301.0))])),
+        );
+        assert_eq!(cleared.violation_total, 0);
+    }
+
+    #[test]
+    fn precise_leaves_non_refinable_rules_untouched() {
+        let result = finalize(
+            raw_of("hvac-005", vec![finding(1, 100.0, vec![cand(3, "PANE", 400.0)])]),
+            Some(&exact_of(&[(1, 3, precise::ExactOutcome::Beyond(101.0))])),
+        );
+        assert_eq!(result.violation_total, 1);
+        assert_eq!(result.violations[0].accuracy, ACCURACY_AABB);
+        let stats = result.precise.expect("precise stats");
+        assert!(!stats.refinable);
+        assert_eq!(stats.candidates, 0);
+    }
+
+    #[test]
+    fn precise_dedups_pairs_after_refinement() {
+        // layout-005 互检：(1,2) 与 (2,1) 复核后仍违规，只报一条。
+        let findings = vec![
+            finding(1, 50.0, vec![cand(2, "TUBE", 0.0)]),
+            finding(2, 50.0, vec![cand(1, "TUBE", 0.0)]),
+        ];
+        let exact = exact_of(&[
+            (1, 2, precise::ExactOutcome::Distance(10.0)),
+            (2, 1, precise::ExactOutcome::Distance(10.0)),
+        ]);
+        let result = finalize(raw_of("layout-005", findings), Some(&exact));
+        assert_eq!(result.violation_total, 1);
+        assert_eq!(result.violations[0].accuracy, ACCURACY_EXACT_SURFACE);
+    }
+
+    #[test]
+    fn aabb_mode_omits_precise_stats() {
+        let result = finalize(
+            raw_of("layout-001", vec![finding(1, 100.0, vec![cand(3, "PANE", 0.0)])]),
+            None,
+        );
+        assert!(result.precise.is_none());
+        assert_eq!(result.violation_total, 1);
+        assert_eq!(result.violations[0].accuracy, ACCURACY_AABB);
     }
 }

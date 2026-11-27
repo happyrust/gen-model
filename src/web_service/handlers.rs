@@ -3417,6 +3417,9 @@ pub struct RuleCheckReq {
     /// `bran/chain` / `rooms` 子接口用：元素 refno（`a_b` / `a/b`）。
     #[serde(default)]
     pub refno: Option<String>,
+    /// `run` 用：`1` / `true` 时净距类规则再按真实网格做精确外表面距复核（缺省关，AABB 口径）。
+    #[serde(default)]
+    pub precise: Option<String>,
 }
 
 /// GET /api/v1/rule-check/rules — 规则校验目录（GitHub #175）：表驱动规则清单本身，
@@ -3429,13 +3432,16 @@ pub async fn rule_check_rules(
     Ok(Json(rule_check::rules_catalog()))
 }
 
-/// GET /api/v1/rule-check/run — 全量跑规则：默认全部内置规则，`rules=id1,id2` 指定子集。
+/// GET /api/v1/rule-check/run — 全量跑规则：默认全部内置规则，`rules=id1,id2` 指定子集；
+/// `precise=1` 时净距类规则再按真实网格做精确外表面距复核（读库 + 读盘，耗时随候选数增长）。
 /// 空间树未就绪时结果为空（`tree_state`/`warnings` 说明），由调用方决定重试。
 pub async fn rule_check_run(
     State(state): State<AppState>,
     Query(request): Query<RuleCheckReq>,
 ) -> Result<Json<rule_check::RuleCheckResponse>, ApiError> {
     resolve_identity(&state, &request.identity)?;
+    let precise = spatial_query::parse_flag("precise", request.precise.as_deref(), false)
+        .map_err(ApiError::bad_request)?;
     let ids: Option<Vec<String>> = request.rules.as_deref().map(|raw| {
         raw.split(',')
             .map(str::trim)
@@ -3449,7 +3455,9 @@ pub async fn rule_check_run(
         .await
         .map_err(ApiError::from_domain)?;
     let attrs: std::sync::Arc<dyn spatial_query::ElementAttributes> = service;
-    Ok(Json(rule_check::run(ids, attrs).await))
+    Ok(Json(
+        rule_check::run_with(ids, attrs, rule_check::RunOptions { precise }).await,
+    ))
 }
 
 /// GET /api/v1/rule-check/bran/chain?refno=<bran> — BRAN 拓扑链自检视图（GitHub #176）：
