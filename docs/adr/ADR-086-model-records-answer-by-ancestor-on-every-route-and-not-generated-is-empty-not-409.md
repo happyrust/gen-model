@@ -33,6 +33,19 @@ wasm 包，主 plant-ui 工作树里那套文件已被另一会话改名（未�
 模型树上任何一行都能点眼睛）→ `receipt_root_above` 找到头上那根，`overlay_records_under_node` 按祖先链只留它名下的记录。
 三条都落空就是空结果。
 
+> **追记 2026-11-27（GitHub #407）。** 上面三条路在真机上有三处与 rocksdb 路由不同口径，已改：
+>
+> 1. **先看头上，再看名下。** 节点在一个有回执的根里面、又正好是那一根第一条记录的上级时，`receipt_roots_under` 把那一根
+>    列成「在节点名下」，回的是整根（ams7330：问 `23714/812` 回了整根 `23714/804` 的 4 条，库路由是 1 条）。现在
+>    `receipt_root_above` 排在前面，`receipt_roots_under` 也要求祖先在链上排在根的后面。
+> 2. **名下只列最外层的有回执的根。** 嵌套的根（STRU 与它名下的 SUBS 都是生成根）靠祖先链共享记录，外层根的快照已经含着
+>    里层根的；都列出来每条记录回两遍（同一库：SITE 回 138 条，其中 69 条每条两遍）。
+> 3. **允许按根回读的三档里，名下没有回执的根读库上的行**（ADR-071 D8 的两条追记），不再整个不见。「三条都落空就是空结果」
+>    只对不许回读的内存路由（读透等）成立。
+>
+> 这样 D1 说的「两条路由对同一个祖先给出同一口径的结果」在这三档里才成立：同一个节点，记录集与读库时相同，每条一遍。
+> 只有 `owner` 不同：从投影读出来的是生成根，从库里按节点读出来的是请求的那个节点（rocksdb 路由一直如此）。
+
 ### D2　没生成过是空结果
 
 请求里的根在投影 / 库里一个实例都没有时，`records` 为空、HTTP 200，`sources` 照旧按库给。409 只留给真正的冲突
@@ -74,6 +87,10 @@ handler 真跑要一份 `AppState`（本仓 handler 测试一贯是源码钉 + �
    找到它头上的根；一根都没有就是空（存储层测试 `receipt_roots_under_an_ancestor_lists_the_committed_roots_below_it`）。
    handler 里必须经 `receipt_roots_under` / `receipt_root_above` / `overlay_records_under_node` 三条路、不许再出现
    `not_generated`（源码钉 `model_records_answer_by_ancestor_and_never_say_not_generated`）。
+   2026-11-27（GitHub #407）追加：存储层 `receipt_roots_under_lists_only_the_outermost_roots_and_never_a_root_that_encloses_the_node`；
+   展开的行为测试 `a_node_inside_a_receipted_root_reads_only_what_is_under_it`、
+   `a_node_with_some_receipted_roots_reads_the_rest_from_durable_rows`；连内存库的冷读测试
+   `rows_under_shadowed_roots_are_left_out_of_a_durable_read`。
 2. 没生成过回 200 空：同上两条测试——展开为空时 handler 没有任何早退分支，走到分页就是空数组；`conflict` 仍 409（既有测试不动）。
 3. 两条路由同口径：rocksdb 路由的 `durable_scope_reads` 是 `anc CONTAINS <节点>`，内存路由三条路的判据都是记录的祖先链
    （`by_ancestor` 就是同一份索引的内存形态）。没有连库的对拍用例，真机对拍记进 plant-ui 那边的 evidence。
