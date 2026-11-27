@@ -14,7 +14,8 @@
 //!   没有真实名字的交付单元不占位置。读不出来的一律判修改。
 //! - 引用类属性换成目标的描述再比（D23、P8）：目标有真实名字用名称；没有就用最近的有名祖先的名称加往下
 //!   逐级的「类型[同类序号]」；一直到库顶都没有有名祖先的退回参考号；别的库里的目标两侧都用它现在的名称。
-//!   同库里被引用的对象改了名，引用方随之判修改（引用方经库文件自带的反向引用表找）。
+//!   同库里被引用的对象改了名，引用方随之判修改（引用方经库文件自带的反向引用表找）；这一步做不完
+//!   （表用不了、点查失败、要查的元素超过上限）时不再只比动过的，范围里每个名称都比内容。
 //! - 单元自己那一行另带从单元往上各级的 `POS`、`ORI`，逐级比、不用容差（D21 前一半）。
 //! - 有名构件挪到了另一个有名祖先或另一个单元下面判修改；上级只是改名不算。
 //!
@@ -244,6 +245,10 @@ pub trait ContentSource {
     /// 同一个库里经引用类属性指着 `key` 的元素（这一侧的会话上）。
     fn referrers(&self, _key: Key) -> Result<Vec<Key>, String> {
         Ok(Vec::new())
+    }
+    /// 这一侧能不能找引用方。不能（反向引用表没挂上）时对比不再只比动过的，范围里每个名称都比内容。
+    fn referrers_available(&self) -> bool {
+        true
     }
 }
 
@@ -996,7 +1001,7 @@ impl SideCtx<'_, '_> {
     }
 }
 
-/// 一次请求最多为多少个元素找引用方。
+/// 一次对比最多为多少个元素找引用方；超过就不找了，范围里每个名称都比内容。
 const MAX_REFERRER_LOOKUPS: usize = 20_000;
 
 /// 两侧都有的元素，位置或方向变没变；读不出算变了。
@@ -1010,13 +1015,21 @@ fn placement_changed(a: &SideCtx, b: &SideCtx, key: Key) -> bool {
 /// 引用方的内容里有目标的描述（名称、祖先名称、同类序号），目标那边一变，引用方自己的记录没动也要比。
 /// 描述可能变了的元素：候选自己；候选的成员（成员表变了，同类序号可能变）；改了名或换了属主的候选子树里的元素
 /// （描述里带着祖先的名称）。逐个在两侧的反向引用表里找引用方，上卷到所属的有名构件。
+///
+/// 这一步做不完（某一侧找不了引用方、点查失败、要查的元素超过 `cap`）回 `false`：调用方改成范围里每个名称
+/// 都比内容，不留下没比过就记未修改的引用方。
 fn touch_referrers(
     a: &SideCtx,
     b: &SideCtx,
     candidates: &[Key],
+    cap: usize,
     touched: &mut BTreeSet<String>,
     warnings: &mut Vec<String>,
-) {
+) -> bool {
+    if !(a.side.source.referrers_available() && b.side.source.referrers_available()) {
+        warnings.push("有一侧找不了引用方（反向引用表没挂上）：这一次范围里每个名称都逐个比内容".to_string());
+        return false;
+    }
     let mut keys: BTreeSet<Key> = BTreeSet::new();
     for candidate in candidates {
         keys.insert(*candidate);
@@ -1034,15 +1047,16 @@ fn touch_referrers(
             keys.extend(b.side.index.subtree(*candidate));
         }
     }
-    if keys.len() > MAX_REFERRER_LOOKUPS {
+    if keys.len() > cap {
         warnings.push(format!(
-            "引用目标可能变了的元素有 {} 个，只找了前 {MAX_REFERRER_LOOKUPS} 个的引用方",
+            "引用目标可能变了的元素有 {} 个，超过一次找引用方的上限 {cap}：这一次范围里每个名称都逐个比内容",
             keys.len()
         ));
+        return false;
     }
     let mut failures = 0usize;
     let mut first_failure = None;
-    for key in keys.into_iter().take(MAX_REFERRER_LOOKUPS) {
+    for key in keys {
         for ctx in [a, b] {
             match ctx.side.source.referrers(key) {
                 Ok(referrers) => {
@@ -1061,9 +1075,11 @@ fn touch_referrers(
     }
     if let Some(reason) = first_failure {
         warnings.push(format!(
-            "有 {failures} 次找引用方失败（第一次：{reason}），这些目标的引用方没有逐个比内容"
+            "有 {failures} 次找引用方失败（第一次：{reason}）：这一次范围里每个名称都逐个比内容"
         ));
+        return false;
     }
+    true
 }
 
 fn reader<'a, 'b>(input: &'a DiffInput, ctx: &'a SideCtx<'a, 'b>) -> Reader<'a, 'b> {
@@ -1214,6 +1230,11 @@ fn place(row: &mut NameRow, ctx: &SideCtx, key: Key) {
 
 /// 主入口：两侧按名称配对、比内容、归单元、汇总。
 pub fn diff_by_name(input: &DiffInput) -> DiffOutcome {
+    diff_by_name_capped(input, MAX_REFERRER_LOOKUPS)
+}
+
+/// 同 [`diff_by_name`]，一次找引用方的元素数上限可调（测试拿小上限走「超过上限」那条路）。
+pub(crate) fn diff_by_name_capped(input: &DiffInput, referrer_cap: usize) -> DiffOutcome {
     let a = SideCtx {
         side: &input.a,
         names: NameTable::build(input.a.index, input.rules),
@@ -1257,8 +1278,8 @@ pub fn diff_by_name(input: &DiffInput) -> DiffOutcome {
 
     // 动过的名称：候选上卷到的有名构件；候选的属主一侧也上卷一次（有名成员增删、改名、换号会改变
     // 上级成员表里的占位）；候选换了属主时，它子树里的有名构件也算动过（最近的有名祖先可能变了）。
-    // 两侧参考号对不上的名称在配对时另算。
-    let touched: Option<BTreeSet<String>> = input.candidates.map(|candidates| {
+    // 两侧参考号对不上的名称在配对时另算。找引用方做不完时不留候选（`None`）：范围里每个名称都比内容。
+    let touched: Option<BTreeSet<String>> = input.candidates.and_then(|candidates| {
         let mut touched = BTreeSet::new();
         for candidate in candidates {
             for ctx in [&a, &b] {
@@ -1293,8 +1314,8 @@ pub fn diff_by_name(input: &DiffInput) -> DiffOutcome {
                 }
             }
         }
-        touch_referrers(&a, &b, candidates, &mut touched, &mut outcome.warnings);
-        touched
+        touch_referrers(&a, &b, candidates, referrer_cap, &mut touched, &mut outcome.warnings)
+            .then_some(touched)
     });
 
     // 改名：同一个元素两侧的真实名字不同，而且旧名称在目标一侧已经没有了。
@@ -1384,24 +1405,36 @@ pub fn diff_by_name(input: &DiffInput) -> DiffOutcome {
         }
     }
 
-    // 跳过的数量：目标一侧、范围内。
-    for (key, header) in input.b.index.iter() {
-        if !b.in_scope(*key, &scope) {
-            continue;
-        }
-        let kind = input.rules.kind(header.name.as_deref());
-        match kind {
-            NameKind::Unnamed => outcome.skipped.unnamed += 1,
-            NameKind::Auto => outcome.skipped.auto_named += 1,
-            NameKind::Real => {}
-        }
-        if kind != NameKind::Real && is_delivery_unit_noun(&header.noun, input.unit_types) {
-            outcome.skipped.unnamed_units += 1;
-        }
-    }
+    outcome.skipped = skipped_in_scope(input.b.index, input.scope, input.rules, input.unit_types);
 
     outcome.units = summarize_units(&outcome.rows, &forced_units, input.unit_types);
     outcome
+}
+
+/// 目标一侧、范围内被跳过的数量：没有名字的元素、自动命名的元素、没有真实名字的单元。
+pub fn skipped_in_scope(
+    index: &SideIndex,
+    scope: &[Key],
+    rules: &NameRules,
+    unit_types: &[String],
+) -> Skipped {
+    let scope: BTreeSet<Key> = scope.iter().copied().collect();
+    let mut skipped = Skipped::default();
+    for (key, header) in index.iter() {
+        if !(scope.is_empty() || index.chain(*key).iter().any(|at| scope.contains(at))) {
+            continue;
+        }
+        let kind = rules.kind(header.name.as_deref());
+        match kind {
+            NameKind::Unnamed => skipped.unnamed += 1,
+            NameKind::Auto => skipped.auto_named += 1,
+            NameKind::Real => {}
+        }
+        if kind != NameKind::Real && is_delivery_unit_noun(&header.noun, unit_types) {
+            skipped.unnamed_units += 1;
+        }
+    }
+    skipped
 }
 
 /// 按单元汇总（D18、P3、P14）：单元自己那一行是新增或删除就取它；否则属于它的行里有一行不是未修改

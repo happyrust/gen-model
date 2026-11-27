@@ -2,9 +2,11 @@
 //!
 //! - 目标一侧取这个库的应用水位（调用方读好传进来，D22）；
 //! - 逐个单元找基准（D16、P7）：版本记录上的「提资时的会话号」→ 指纹里的会话号 → 都没有按修改处理；
-//!   没有自己的版本记录、但同库的交付删除记录里有同名同类型、旧参考号有版本记录的，是**接替**，用旧记录的基准；
+//!   没有自己的版本记录、但同库的交付删除记录里有同名同类型、旧参考号有版本记录的，是**接替**，用旧记录的基准
+//!   （多条时取最近一次提资的那条）；
 //!   都没有是从未提资。基准不在会话链上按修改处理（D27）；
-//! - 已提资、现在已经不叫原来那个名称、也没有被接替的单元，旧名称出一行删除（P3）；
+//! - 已提资、还在待删除列表（交付删除记录）里、现在已经不叫原来那个名称、也没有被接替的单元，旧名称出一行删除（P3）；
+//!   删除已经推过、交付删除记录清掉了的旧单元不再出行；
 //! - 按基准会话分组，每组做一次两会话对比（[`compare_sessions`]），再跨组对账：同一个名称只留一行、
 //!   同一个单元只留一条汇总；
 //! - 不出容器行、不出所在单元没有真实名字的行（D27、P1）。
@@ -22,14 +24,14 @@ use crate::fast_model::element_versions::SessionSets;
 use crate::fast_model::historical_model::source_service;
 use crate::fast_model::name_diff::{
     AttrValue, Category, ContentSource, DiffInput, DiffOutcome, Duplicate, Key, NameRow,
-    NameRules, NoForeignNames, PureMetadata, Side, SideIndex, Skipped, UnitSummary, diff_by_name,
-    key_text,
+    NameRules, NoForeignNames, PureMetadata, Side, SideIndex, UnitSummary, diff_by_name,
+    key_text, skipped_in_scope,
 };
 use crate::fast_model::name_diff_source::{
     CurrentNames, NameDiffQuery, NameDiffReport, NameDiffStats, SetContent, cap_warnings,
     compare_sessions, configured_name_rules, rules_echo, shape_report, side_index,
 };
-use crate::fast_model::unit_versions::UnitVersionsError;
+use crate::fast_model::unit_versions::{COMPUTE_BUDGET, UnitVersionsError};
 
 /// 一条提资版本记录（`datacenter_version`，rs-server 写）里名称口径要的几样。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -150,8 +152,13 @@ fn plan_from_record(
 }
 
 /// 被 `unit` 接替的交付删除记录（P7）：旧位号等于它的名称、类型相同、旧参考号不是它、旧参考号有版本记录。
-/// 原因是删除还是改名都算；多条时取参考号最小的。
-pub fn successor_record<'a>(unit: &CurrentUnit, ledger: &'a PublishedLedger) -> Option<&'a DeleteRef> {
+/// 原因是删除还是改名都算。多条时取最近一次提资的那条（基准是上一次提资，D6）：比各自版本记录的基准会话在
+/// 链上的先后，不在链上的排在链上的后面，没有基准的排最后；一样时取参考号大的。
+pub fn successor_record<'a>(
+    unit: &CurrentUnit,
+    ledger: &'a PublishedLedger,
+    chain: &[u32],
+) -> Option<&'a DeleteRef> {
     ledger
         .deletes
         .iter()
@@ -161,7 +168,11 @@ pub fn successor_record<'a>(unit: &CurrentUnit, ledger: &'a PublishedLedger) -> 
                 && record.refno != unit.key
                 && ledger.versions.contains_key(&record.refno)
         })
-        .min_by_key(|record| record.refno)
+        .max_by_key(|record| {
+            let baseline = record_baseline(&ledger.versions[&record.refno]).map(|(sesno, _)| sesno);
+            let position = baseline.and_then(|sesno| chain.iter().position(|at| *at == sesno));
+            (position.is_some(), position, baseline.is_some(), record.refno)
+        })
 }
 
 /// 逐个单元找基准（方案 §5.3 第 3 步）。
@@ -176,7 +187,7 @@ pub fn plan_units(
         .map(|unit| {
             let plan = if let Some(record) = ledger.versions.get(&unit.key) {
                 plan_from_record(record, None, chain, target)
-            } else if let Some(old) = successor_record(unit, ledger) {
+            } else if let Some(old) = successor_record(unit, ledger, chain) {
                 plan_from_record(&ledger.versions[&old.refno], Some(old.refno), chain, target)
             } else {
                 Plan::NeverPublished
@@ -186,16 +197,22 @@ pub fn plan_units(
         .collect()
 }
 
-/// 已提资、目标一侧不再是「有真实名字的单元」、也没有被谁接替的版本记录（方案 §5.3 第 5 步）。
+/// 已提资、还在待删除列表（交付删除记录）里、目标一侧不再是「有真实名字的单元」、也没有被谁接替的版本记录
+/// （方案 §5.3 第 5 步）。版本记录只写不删：删除推过之后交付删除记录就清掉了，那样的旧单元不再出删除行。
 pub fn gone_records<'a>(
     ledger: &'a PublishedLedger,
     current_unit_keys: &BTreeSet<Key>,
     taken_over: &BTreeSet<Key>,
 ) -> Vec<&'a VersionRecord> {
+    let pending: BTreeSet<Key> = ledger.deletes.iter().map(|record| record.refno).collect();
     let mut gone: Vec<&VersionRecord> = ledger
         .versions
         .values()
-        .filter(|record| !current_unit_keys.contains(&record.refno) && !taken_over.contains(&record.refno))
+        .filter(|record| {
+            pending.contains(&record.refno)
+                && !current_unit_keys.contains(&record.refno)
+                && !taken_over.contains(&record.refno)
+        })
         .collect();
     gone.sort_by_key(|record| record.refno);
     gone
@@ -361,9 +378,15 @@ pub fn name_diff_published(
         }
     }
 
-    // 已提资、目标一侧不再是有真实名字的单元的：在它基准那一侧确认它当时是范围里的、有真实名字的单元，归进那一组。
+    // 已提资、还在待删除列表里、目标一侧不再是有真实名字的单元的：在它基准那一侧确认它当时是范围里的、有真实名字的
+    // 单元，归进那一组。每条要到它的基准会话取名称表，所以逐条看时间预算。
     let mut gone_without_baseline = 0usize;
+    let mut gone_unchecked = 0usize;
     for record in gone_records(ledger, &selection.all_keys, &taken_over) {
+        if started.elapsed() > COMPUTE_BUDGET {
+            gone_unchecked += 1;
+            continue;
+        }
         match record_baseline(record) {
             Some((sesno, source)) if usable(&chain, sesno, target) => {
                 let index_a = side_index(&file, dbnum, sesno, &mut warnings)?;
@@ -392,8 +415,14 @@ pub fn name_diff_published(
     }
     if gone_without_baseline > 0 {
         warnings.push(format!(
-            "有 {gone_without_baseline} 条版本记录对应的单元在应用水位上已经不是有真实名字的单元，而且读不回它提资时的样子：\
+            "待删除列表里有 {gone_without_baseline} 个已提资的旧单元读不回它提资时的样子（版本记录上没有可用的基准会话）：\
              它们的旧名称没有出删除行，调用方按现有路径处理"
+        ));
+    }
+    if gone_unchecked > 0 {
+        warnings.push(format!(
+            "核对待删除的旧单元时已超过 {} s：还有 {gone_unchecked} 个没有核对，它们的旧名称没有出删除行",
+            COMPUTE_BUDGET.as_secs()
         ));
     }
     stats.non_unit_version_records += ledger
@@ -411,6 +440,7 @@ pub fn name_diff_published(
     let foreign = CurrentNames::new(&service);
     let mut rows: Vec<NameRow> = Vec::new();
     let mut units: Vec<UnitSummary> = Vec::new();
+    let mut duplicates: Vec<Duplicate> = selection.duplicates.clone();
     for (sesno, group) in &groups {
         let scope_keys: Vec<Key> = group.scope.iter().copied().collect();
         let outcome = compare_sessions(
@@ -428,6 +458,7 @@ pub fn name_diff_published(
             started,
         )?;
         warnings.extend(outcome.warnings.iter().cloned());
+        duplicates.extend(outcome.duplicates.iter().cloned());
         let (group_rows, group_units) = keep_group(outcome, &group.scope);
         rows.extend(group_rows);
         units.extend(group_units);
@@ -453,6 +484,7 @@ pub fn name_diff_published(
             metadata: &metadata,
             foreign: &NoForeignNames,
         });
+        duplicates.extend(outcome.duplicates.iter().cloned());
         let (mut never_rows, mut never_units) = keep_group(outcome, &never.scope);
         for row in &mut never_rows {
             row.never_published = true;
@@ -469,12 +501,9 @@ pub fn name_diff_published(
     units.extend(problem_units);
     units.sort_by(|x, y| (x.name.as_str(), x.noun.as_str()).cmp(&(y.name.as_str(), y.noun.as_str())));
 
-    let skipped = Skipped {
-        unnamed: 0,
-        auto_named: 0,
-        unnamed_units: selection.unnamed_units,
-    };
-    let duplicates = selection.duplicates;
+    let skipped = skipped_in_scope(&index_b, &scope, &rules, &unit_types);
+    duplicates.sort_by(|x, y| (x.name.as_str(), x.side, &x.refnos).cmp(&(y.name.as_str(), y.side, &y.refnos)));
+    duplicates.dedup();
     let outcome = DiffOutcome {
         rows,
         units,
@@ -619,14 +648,20 @@ pub fn select_units(
     selection
 }
 
-/// 跨组对账（方案 §5.3 第 6 步）：同一个名称、类型、类别只留一行；同一个单元（名称、类型）只留一条汇总，
-/// 新增 / 删除优先于修改、修改优先于未修改。
+/// 跨组对账（方案 §5.3 第 6 步）：同一个名称、类型只留一行；同一个单元（名称、类型）只留一条汇总。两处都是
+/// 新增 / 删除优先于修改、修改优先于未修改，一样重时留先到的。
 pub fn reconcile(rows: Vec<NameRow>, units: Vec<UnitSummary>) -> (Vec<NameRow>, Vec<UnitSummary>) {
-    let mut seen_rows = BTreeSet::new();
-    let mut kept_rows: Vec<NameRow> = rows
-        .into_iter()
-        .filter(|row| seen_rows.insert((row.name.clone(), row.noun.clone(), row.category)))
-        .collect();
+    let mut by_row: BTreeMap<(String, String), NameRow> = BTreeMap::new();
+    for row in rows {
+        let key = (row.name.clone(), row.noun.clone());
+        match by_row.get(&key) {
+            Some(existing) if existing.category <= row.category => {}
+            _ => {
+                by_row.insert(key, row);
+            }
+        }
+    }
+    let mut kept_rows: Vec<NameRow> = by_row.into_values().collect();
     kept_rows.sort_by(|x, y| (x.name.as_str(), x.category).cmp(&(y.name.as_str(), y.category)));
     let mut by_unit: BTreeMap<(String, String), UnitSummary> = BTreeMap::new();
     for unit in units {
