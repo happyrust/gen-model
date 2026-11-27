@@ -2614,6 +2614,8 @@ mod tests {
             remove: BTreeSet::new(),
             regenerate_derived: BTreeSet::new(),
             derived_stale: BTreeSet::new(),
+            foreign_targets: Vec::new(),
+            touched_cable_anchors: Vec::new(),
             ledger,
             full_rebuild: None,
             report: IncrementReport::default(),
