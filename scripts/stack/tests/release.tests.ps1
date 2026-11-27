@@ -519,6 +519,9 @@ Test '部署工具打包：未配置保持服务包旧布局；配置 deploy_das
     }
     Assert-True ((Get-Content -LiteralPath (Join-Path $r.Stage 'deploy-dash.real.toml') -Raw) -match 'stack_root\s*=\s*"\."') 'deploy-dash.real.toml 指向包根目录'
     Assert-True ((Get-Content -LiteralPath (Join-Path $r.Stage '开始.cmd') -Raw) -match 'stack-dashboard\.ps1') '带部署工具时 开始.cmd 拉起控制面板'
+    $dashPs1 = Get-Content -LiteralPath (Join-Path $r.Stage 'stack-dashboard.ps1') -Raw
+    Assert-True ($dashPs1 -match '\$bindHost\s*=\s*''0\.0\.0\.0''') 'stack-dashboard.ps1 默认监听 0.0.0.0'
+    Assert-True ($dashPs1 -match "return\s+'rebind'") 'stack-dashboard.ps1 对仅绑定回环的旧代理自动重绑到 0.0.0.0'
     $m = $r.Manifest
     Assert-True ($null -ne $m.agent) '清单包含 agent 对象'
     Assert-Equal 'headless' $m.agent.kind 'agent.kind 为 headless'
