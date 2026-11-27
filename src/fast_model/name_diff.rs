@@ -43,6 +43,23 @@ pub const DEFAULT_AUTO_NAME_PREFIXES: [&str; 2] = ["/Copy-of-", "/Copy-({n})-of-
 /// 两个戳：Design 随图形重建写下的缓存计数（e3d-model `PLACEMENT_STAMP_ATTRIBUTES`）。
 pub const STAMP_ATTRIBUTES: [&str; 2] = ["CACHID", "SPAMAP"];
 
+/// 库自带的元数据元素的类型。E3D 每次存盘都会改写它名下的内容（`/*METABLOB HASH` 的 `DBMDAT` 里是整库的校验块），
+/// 它不是模型里的构件：有名字，但不出行、不进计数；在上级（WORL）的成员表里照常占一个位置。
+/// 真机实测（2026-11-27，8000 与 7998 库）：不排除的话任意两个会话之间都会多出一行 `modified`。
+pub const DB_METADATA_NOUNS: [&str; 1] = ["DBMETA"];
+
+pub fn is_db_metadata_noun(noun: &str) -> bool {
+    DB_METADATA_NOUNS
+        .iter()
+        .any(|known| noun.trim().eq_ignore_ascii_case(known))
+}
+
+/// 摘要里一个值最多带多少个字符。属性值可以很长（实测一个 `DBMVAL` 近两万个字符），整段放进应答没有人看，
+/// 还把一页撑到几十 KB；超出的截断并注明总长。
+pub const MAX_CHANGE_VALUE_CHARS: usize = 160;
+/// 两个长值开头相同时，从第一处不同之前留这么多个字符的上文开始截。
+const CHANGE_VALUE_LEAD_CHARS: usize = 24;
+
 pub fn key_text(key: Key) -> String {
     format!("{}/{}", key.0, key.1)
 }
@@ -734,10 +751,38 @@ impl ChangeLog {
     }
 }
 
-fn show(value: Option<&CanonValue>) -> String {
-    value
-        .map(|value| value.text.clone())
-        .unwrap_or_else(|| "（无）".to_string())
+/// 一对新旧值在摘要里的写法：都不超过 [`MAX_CHANGE_VALUE_CHARS`] 就原样；否则各截一段并注明总长。
+/// 两个值开头相同的，从第一处不同的地方附近截，看得出差在哪。
+fn clip_pair(old: Option<&str>, new: Option<&str>) -> (Option<String>, Option<String>) {
+    let longest = old
+        .into_iter()
+        .chain(new)
+        .map(|text| text.chars().count())
+        .max()
+        .unwrap_or(0);
+    if longest <= MAX_CHANGE_VALUE_CHARS {
+        return (old.map(str::to_string), new.map(str::to_string));
+    }
+    let common = match (old, new) {
+        (Some(old), Some(new)) => old
+            .chars()
+            .zip(new.chars())
+            .take_while(|(before, after)| before == after)
+            .count(),
+        _ => 0,
+    };
+    let start = common.saturating_sub(CHANGE_VALUE_LEAD_CHARS);
+    let clip = |text: &str| {
+        let total = text.chars().count();
+        if start == 0 && total <= MAX_CHANGE_VALUE_CHARS {
+            return text.to_string();
+        }
+        let body: String = text.chars().skip(start).take(MAX_CHANGE_VALUE_CHARS).collect();
+        let head = if start > 0 { "…" } else { "" };
+        let tail = if start + MAX_CHANGE_VALUE_CHARS < total { "…" } else { "" };
+        format!("{head}{body}{tail}（共 {total} 个字符）")
+    };
+    (old.map(clip), new.map(clip))
 }
 
 fn diff_attrs(
@@ -754,17 +799,22 @@ fn diff_attrs(
             continue;
         }
         let is_ref = old.is_some_and(|value| value.is_ref) || new.is_some_and(|value| value.is_ref);
+        let (from, to) = clip_pair(
+            old.map(|value| value.text.as_str()),
+            new.map(|value| value.text.as_str()),
+        );
+        let shown = |value: &Option<String>| value.clone().unwrap_or_else(|| "（无）".to_string());
         let text = if is_ref {
-            format!("{prefix}{name} 的引用从 {} 换成 {}", show(old), show(new))
+            format!("{prefix}{name} 的引用从 {} 换成 {}", shown(&from), shown(&to))
         } else {
-            format!("{prefix}{name} 从 {} 改成 {}", show(old), show(new))
+            format!("{prefix}{name} 从 {} 改成 {}", shown(&from), shown(&to))
         };
         log.push(Change {
             kind: if is_ref { ChangeKind::Ref } else { ChangeKind::Attr },
             attr: Some(name.clone()),
             member_index,
-            from: old.map(|value| value.text.clone()),
-            to: new.map(|value| value.text.clone()),
+            from,
+            to,
             text,
         });
     }
@@ -887,7 +937,7 @@ fn diff_members(before: &[Node], after: &[Node], top_index: Option<usize>, prefi
 
 // ── 主算法 ────────────────────────────────────────────────────────────────
 
-/// 一侧的名称表：真实名字 → 键（重名保留多值）。
+/// 一侧的名称表：真实名字 → 键（重名保留多值）。库自带的元数据元素（[`DB_METADATA_NOUNS`]）不进表：不配对、不出行。
 struct NameTable {
     by_name: BTreeMap<String, Vec<Key>>,
 }
@@ -896,6 +946,9 @@ impl NameTable {
     fn build(index: &SideIndex, rules: &NameRules) -> Self {
         let mut by_name: BTreeMap<String, Vec<Key>> = BTreeMap::new();
         for (key, header) in index.iter() {
+            if is_db_metadata_noun(&header.noun) {
+                continue;
+            }
             if let Some(name) = rules.real_name(header.name.as_deref()) {
                 by_name.entry(name).or_default().push(*key);
             }

@@ -862,3 +862,76 @@ fn skipped_counts_cover_unnamed_auto_named_and_nameless_units() {
     assert_eq!((scoped.unnamed, scoped.auto_named, scoped.unnamed_units), (3, 0, 1));
     assert_eq!(run(&w, &w).skipped, all, "对比结果里带的就是这个数");
 }
+
+/// 库自带的元数据元素（类型 `DBMETA`，实际的名字是 `/*METABLOB HASH`）：E3D 每次存盘都改它名下 `DBMDAT` 的 `DBMVAL`。
+/// 它有名字，但不出行；上级（WORL）的成员表里它照常占一个位置，上级那一行不受它的内容影响。全比和只比候选结论相同。
+#[test]
+fn db_metadata_elements_make_no_rows() {
+    let mut a = suite();
+    a.add(900, "WORL", None, Some("/*"), &[])
+        .add(901, "DBMETA", Some(900), Some("/*METABLOB HASH"), &[])
+        .add(902, "DBMDAT", Some(901), None, &[("DBMVAL", "57 49 99 50")]);
+    let mut b = a.clone();
+    b.set(902, "DBMVAL", "57 49 99 51");
+
+    let outcome = run(&a, &b);
+    assert!(
+        outcome.rows.iter().all(|row| row.noun != "DBMETA"),
+        "库元数据元素不出行：{:#?}",
+        outcome.rows
+    );
+    assert!(changed(&outcome).is_empty(), "只有库元数据变了，不该有任何一行不是未修改：{:?}", changed(&outcome));
+    assert_eq!(row(&outcome, "/*").category, Category::Unchanged, "上级的成员表里它只占位置");
+    assert_modes_agree(&a, &b);
+
+    // 它被删掉（或新建）时，上级的成员表少了（多了）一个位置，上级判修改；它自己仍不出行。
+    let mut gone = a.clone();
+    gone.remove(901);
+    let outcome = run(&a, &gone);
+    assert_eq!(changed(&outcome), vec![("/*".to_string(), Category::Modified)]);
+
+    assert!(is_db_metadata_noun("DBMETA") && is_db_metadata_noun(" dbmeta "));
+    assert!(!is_db_metadata_noun("DBMDAT") && !is_db_metadata_noun("EQUI"));
+}
+
+/// 摘要里的长值截断并注明总长；两个长值开头相同的，从第一处不同附近截，看得出差在哪。短值原样。
+#[test]
+fn long_values_in_change_summaries_are_clipped() {
+    let mut a = suite();
+    let mut b = suite();
+    let long = |tail: &str| format!("{}{tail}", "0123456789".repeat(100));
+    let filler = "x".repeat(MAX_CHANGE_VALUE_CHARS + 40);
+    a.set(10, "BLOB", &long("-OLD")).set(10, "NOTE", "short");
+    b.set(10, "BLOB", &long("-NEW")).set(10, "NOTE", &filler);
+
+    let outcome = run(&a, &b);
+    let equi = row(&outcome, "/AIOS-SUITE-EQ-A");
+    let change = |attr: &str| {
+        equi.changes
+            .iter()
+            .find(|change| change.attr.as_deref() == Some(attr))
+            .unwrap_or_else(|| panic!("没有 {attr} 的摘要：{:#?}", equi.changes))
+    };
+
+    let blob = change("BLOB");
+    let (from, to) = (blob.from.as_deref().expect("from"), blob.to.as_deref().expect("to"));
+    assert_eq!(from, "…78901234567890123456789-OLD（共 1004 个字符）");
+    assert_eq!(to, "…78901234567890123456789-NEW（共 1004 个字符）");
+    assert_eq!(blob.text, format!("BLOB 从 {from} 改成 {to}"));
+
+    let note = change("NOTE");
+    assert_eq!(note.from.as_deref(), Some("short"), "短的那一个原样");
+    assert_eq!(
+        note.to.as_deref(),
+        Some(format!("{}…（共 {} 个字符）", "x".repeat(MAX_CHANGE_VALUE_CHARS), MAX_CHANGE_VALUE_CHARS + 40).as_str())
+    );
+
+    // 两个值都不超过上限：一个字也不动。
+    let edge = "y".repeat(MAX_CHANGE_VALUE_CHARS);
+    let mut c = suite();
+    c.set(10, "EDGE", &edge);
+    let outcome = run(&suite(), &c);
+    let equi = row(&outcome, "/AIOS-SUITE-EQ-A");
+    assert_eq!(equi.changes[0].to.as_deref(), Some(edge.as_str()));
+    assert_eq!(equi.changes[0].from, None);
+}
