@@ -9,6 +9,7 @@
 - 这条线已经在 Bevy 0.20.1（crates.io 正式版，不再用 gitee fork）+ glam 0.33.12 上编过、测过，各层结果与升级前逐项相同。
 - 落库字节没变。rkyv 归档布局（`.mesh` 文件、`trans:` / `aabb:` 记录 id 的输入）逐字节一致；语料目录里 118,452 个真实 `.mesh` 文件，新旧两版读出来的内容相同，重新序列化也还是原字节。
 - 数值没变。服务端实际调用的 170 个 glam 函数（4,699 处）在 glam 0.29.3 与 0.33.12 之间逐位相同。升级本来会让 5 个函数的结果末位变掉（共 15 处调用），这 5 个已按旧算式留在本仓代码里；e3d-model 六个样例库全量生成（70,587 件）的产物与升级前逐字节相同。
+- 连真库的一层在阶段四（2026-11-28）补了：隔离栈上对 AMS `dbnum=7997` 整库重生成，换依赖前后的程序落出的 11 张模型表逐行相同，15,508 个 `.mesh` 没有一个被重写（§2.6）。
 - 没做的：推送、把 aios_core 的 rev 改到新提交、并到最新主线，见「交接」。
 
 ## 各仓的提交
@@ -101,6 +102,59 @@ gen-model `refactor` 的 HEAD 自己编不全（带 `http_api` 的 `aios-databas
 
 在基线副本上把 old-aios-core 检到 `39d45a3`、e3d-model 检到 `629fb5d`、gen-model 快照上叠 `09840b5b7`，依赖仍是 glam 0.29.3 + bevy fork：两份金标准照过；e3d-model `cargo test --lib` 937 / 0 / 6，六个样例库的 36 个产物文件与基线逐字节相同。也就是说，留旧算式的那几个函数在旧 glam 上算出来的就是旧 glam 自己的结果。
 
+### 2.6 连真库整库重生成（阶段四合龙，2026-11-28）
+
+阶段一没有起数据库栈（见 §4 第 1 条）。阶段四用隔离栈脚本 `_scripts/stage4-stack.ps1`（`127.0.0.1:8909` SurrealDB 2.1.4 fork + `127.0.0.1:8922` `aios-database`，运行目录 `wt-bevy20/_stack/stage4`），在已正常停机的真实工程冷库 `ams-acceptance-v0.1.56-r10`（AMS `/ALL`，含已初始化的 `dbnum=7997`、15,508 个 `.mesh`、空间树快照 `63,007` 条 / `epoch 516`）上，每轮从只读母本重新冷拷一份干净副本，分别用升级前与升级后的 `aios-database`（debug，经编译锁构建）各跑了整库重生成并逐表对拍（`_scripts/stage4-backend-regen.ps1`、`_scripts/stage4-db-dump.py`）。
+
+启动后因进程携带的生成器指纹（`e3d-model` / `e3d-io` / `e3d-attlib`）与母本库内记录的库级落款不一致，三轮均由后端自动排入 `dbnum=7997` 的整库模型重生成（`intent=model_only`，`model_start_sesno=0 → 517`，`reason=model_generator_changed`）：
+
+| 轮次 | 程序与依赖 | 耗时（任务 id） | 根数 / 失败 / 告警 | `.mesh` 文件 / 新写 | 空间树条数（epoch / flush 次） |
+|---|---|---|---|---|---|
+| 升级前对照（`base`） | `base/gen-model`（`0.1.53+gbef8dc8679fc.1795776691.dirty`，`e3d-model 0.1.0@g629fb5da231e`，glam 0.29.3，bevy fork `9d8f7921`） | 233s（`db-20261128-232123-000000`） | 6,772 / 0 / 52 | 15,508 / 0 | 58,476（`895` / 368） |
+| 升级后第一次（`upgraded`） | `gen-model-wip` @ `37190af6b`（`0.1.53+g37190af6bee6.1795871886`，`e3d-model 0.1.0@g711f60b799e4`，glam 0.33.12，bevy 0.20.1） | 231s（`db-20261128-215027-000000`） | 6,772 / 0 / 52 | 15,508 / 0 | 58,547（`894` / 367） |
+| 升级后第二次（`upgraded2`） | 同上（sha256 `ab8bf6ac18b3ae02`，验证复现稳定性） | 240s（`db-20261128-233040-000000`） | 6,772 / 0 / 52 | 15,508 / 0 | 58,602（`890` / 364） |
+
+「升级前对照」用的程序是 §2.5 做对照时在基线副本上编出来的那一份（`base/gen-model/target/debug/aios-database.exe`，2026-11-27 18:52）：依赖还是 glam 0.29.3 与 bevy fork，已带换依赖之前的那几个提交。
+
+注：三轮的 52 条告警均为 `dbnum=7997: 未产管=…`（隐式管身共轴/反向门判定，非失败）；三轮重生成后常驻房间参照模型均为 `ready`（211 间房 / 226 面板）。
+
+#### 落库表逐行比对
+
+三轮完成后各以只读 `SELECT` 规范导出 13 张模型与派生表（键排序、按 id 或投影列排序后算未压缩内容 SHA-256），交叉比对报告见 `_evidence/stage4-backend/dbrows-compare-{base-vs-upgraded,upgraded-vs-upgraded2,base-vs-upgraded2}.txt`：
+
+| 表 | 行数 | `base` vs `upgraded` | `upgraded` vs `upgraded2` | `base` vs `upgraded2` | 说明 |
+|---|---|---|---|---|---|
+| `inst_relate` | 49,103 | 相同 | 相同 | 相同 | `e1f8771fad876ddd` |
+| `inst_info` | 15,531 | 相同 | 相同 | 相同 | `e8ddbf7c4192f53c` |
+| `geo_relate` | 15,531 | 相同 | 相同 | 相同 | `9d5246df69baceec` |
+| `tubi_relate` | 4,635 | 相同 | 相同 | 相同 | `82c2ae37e445f87e` |
+| `room_relate` | 59,060 | 相同 | 相同 | 相同 | `73e4f6b3815e9062` |
+| `room_panel_relate` | 226 | 相同 | 相同 | 相同 | `1f0e954816539c61` |
+| `room_panel_anchor` | 226 | 相同 | 相同 | 相同 | `5af25ba78c061f91` |
+| `aabb` | 53,772 | 相同 | 相同 | 相同 | `034daae307c3fd4a` |
+| `trans` | 54,670 | 相同 | 相同 | 相同 | `ded186f3c3b0318b` |
+| `inst_geo` | 34 | 相同 | 相同 | 相同 | `d682806914719e41` |
+| `cal_equi` | 995 | 相同 | 相同 | 相同 | `1be9af01349c0f87` |
+| `pe_ptset` | 11,689 | 仅 `written_at` 不同 | 仅 `written_at` 不同 | 仅 `written_at` 不同 | 11,689 条均只有写入时间戳不同，其余字段逐位相同 |
+| `nearest_relate`（投影 `in, out, dist`） | 1,244 | 1 行差 1 ULP | **相同**（`b816146c3aa3f563`） | 1 行差 1 ULP | 仅 `pe:24381_109810 → FLOOR:24381_38695`：`base` 为 `564.99994`（`e08d9d91c5c11c04`），升级后两轮均为精确值 `565` |
+
+- **`.mesh` 网格文件**：`src/fast_model/e3d_mesh_store.rs`（`ensure_mesh_file`）按内容摘要寻址，盘上已有且校验一致即返回 `MeshWrite::Reused`、不重写。三轮重生成后均为 15,508 个文件、0 个新写，说明升级前后生成的网格内容哈希与母本既有语料全部一致。
+- **`nearest_relate` 1 行 1 ULP 说明**：差异仅落在设备 `pe:24381_109810`（子件最小 `z = 645.0`）到楼板 `FLOOR:24381_38695`（顶面 `z = 80.0`，理论净距 `565.0 mm`）：`base` 得出 `564.99994`，升级后两轮均稳定得出 `565`（差 1 个 `f32` 末位即 `0.00006 mm`）。射线精筛经 `AccelerationTree::get_tri_mesh`（`trans.to_matrix()`）与 `parry3d` 三角网格求交；1 ULP 的确切指令级来源未进一步定位，但升级后两轮完全一致且更贴近精确几何值。
+
+#### 空间树条数逐轮波动的原因（升级前既有，与升级无关）
+
+三轮落出的 `inst_relate` 均为精确相同的 49,103 行（49,103 个不重复 `in` refno），但空间树快照条数从母本 `63,007` 分别变为 `58,476`（`base`）、`58,547`（`upgraded`）、`58,602`（`upgraded2`）。经源码核查与直接解码 `r10` 母本和 `base` 重生成后两份快照证实，这是**升级前既有的重复入树行为**（`base/gen-model` 与 `gen-model-wip` 的 `model_db_adapter.rs`、`aabb_tree.rs` diff 均为 0 行）：
+
+1. 7997 的 6,772 个生成根里包含嵌套结构容器（`STRU` → `FRMW` → `TMPL`），共享子构件（例：`24381/565` 同属 `STRU 24381/553`、`FRMW 24381/557`、`TMPL 24381/563` 三个根；`24381/62216` 同属 `STRU 24381/62209` 与 `FRMW 24381/62210`）。SurrealDB 中 `inst_relate` 按 refno 键覆盖，所以表里恒为 1 行。
+2. 落库侧 `persist_projected_roots_batch`（`src/fast_model/model_db_adapter.rs:1569, 1698, 1856, 1928`）把本批 flush 内所有根的 `tree_boxes` 直接 `extend` 进 `boxes_all`（未按 refno 去重），再经 `aabb_tree::converge_tree_after_persist` 交给 `AccelerationTree::sync_refnos`（`old-aios-core/src/accel_tree/acceleration_tree.rs:330-353`）。`sync_refnos` 先按 refno 清一次旧条目，随后对 `bboxes` 逐条 `tree.insert` 且同样不对本批同 refno 去重。
+3. 三轮的 424 个生产批次（`op=1..424`）根名单完全一致，但后台 flush 每次按当时已攒进内存投影的根整批落盘，批数与每批根数随实时时序略变（368 / 367 / 364 次 flush，末批分别为 122 / 117 / 115 根，`db_epoch` 分别停在 895 / 894 / 890）。嵌套祖先根若落入**同一批 flush**，共享子件的相同 `(refno, aabb)` 会被插入 2 或 3 份；落入**不同批 flush**，后一批的 `sync_refnos` 会先摘掉前一批的旧条目，最终只留 1 份。
+4. 解码二进制快照实证：`r10` 母本（63,007 条）与 `base` 重生成后快照（58,476 条）的**去重 refno 集合均为精确相同的 49,103 个**（与 `inst_relate` 49,103 行一一对应，互差 0 个 refno），多出部分全部是同一 `(refno, aabb)` 的重复副本（`r10` 多 13,904 条 / 13,606 个 refno，最高 3 份；`base` 多 9,373 条 / 9,291 个 refno，最高 3 份；如 `24381/565` 在 `r10` 占 3 份、`base` 中三祖先根分落 op 221/223/226 占 1 份，而 `24381/62216` 两祖先根同在 op 246 占 2 份）。射线查询侧（`query_nearest_below_bounded`）已按 refno 合并重复盒，不影响查询正确性。
+
+#### 起栈记录的两处环境要点（供后续复跑参考）
+
+- 后端工作目录需具备 `resource/surreal/*.surql`，否则连库加载公共函数时即报 `os error 3` 退出（`_scripts/stage4-stack.ps1` 已由 `Copy-BackendResource` 从与后端同版的 `resource` 目录拷贝）。
+- 经后台代理进程链拉起的进程会继承忽略 `Ctrl+C` 的控制台标记，导致向 `surreal.exe` 发 `Ctrl+C` 无法优雅停机；`_scripts/stage4-stack.ps1` 已在拉起前调用 `SetConsoleCtrlHandler(IntPtr.Zero, false)` 清除该标记，并在 6 秒未见日志确认时改发 `Ctrl+Break` 兜底。
+
 ## 3. 数值是怎么查的
 
 ### 3.1 两个版本逐函数对拍
@@ -163,7 +217,7 @@ gen-model `refactor` 的 HEAD 自己编不全（带 `http_api` 的 `aios-databas
 
 ## 4. 没验的与要留意的
 
-- 没有连数据库跑真实工程的整库生成与增量（要现场的数据库栈），`aios-database rvm-check` 的全库对拍也没跑。这一层用 e3d-model 六个样例库全量生成逐字节对比、两份金标准、11.8 万个 `.mesh` 文件回读来替代。
+- 阶段四已补跑隔离真库栈上 AMS `dbnum=7997`（6,772 根）的新旧背靠背整库模型重生成（见 §2.6：11 张核心模型/房间表与 15,508 个 `.mesh` 逐位一致，`pe_ptset` 仅 `written_at` 不同，`nearest_relate` 1,244 行仅 1 行差 1 个 f32 末位）。**仍未验的**：人工/真实 E3D 文件会话推进的增量更新、`7997` 之外其余设计库的真库重生成，以及 `aios-database rvm-check` 全库对拍。
 - Linux 出包（`linux-binary.yml`）没验。除了能不能编，还有 §3.1 说的 `min` / `max` 对正负零的取法：它跟工具链有关，换工具链出包之前，在那套工具链上把对拍程序跑一遍。
 - Bevy 0.20 的 `Transform` 在 `serialize` 特性下多了 `#[serde(default)]`：反序列化时缺字段不再报错、取缺省值；序列化输出不变。没发现依赖「缺字段要报错」的地方，但没有逐处查。
 - 升级前就红的照旧红：gen-model 干净 HEAD 编不全、两个 lib 测试、`python/`（aios-py）。
