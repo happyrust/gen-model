@@ -1252,6 +1252,7 @@ impl RootSubplan {
                 derived_to_regenerate: self.regenerate_derived.len(),
                 ..IncrementReport::default()
             },
+            ..UpdatePlan::default()
         };
         (
             plan,
