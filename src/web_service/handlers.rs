@@ -1425,7 +1425,13 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         within_health_budget(sampled_health_census()).await,
         &mut degraded,
     );
-    let blocking_conditions: Vec<&'static str> = Vec::new();
+    // 必备数据（Meta 库）启动入库的结论（ADR-110）：只读进程内的账，不读文件、不查库，所以不套预算。
+    // 没全部入库是「持久状态本身仍阻断」，记进 blocking_conditions；还在入库（loading）不算。
+    let essential_data = crate::data_interface::essential_data::health();
+    let mut blocking_conditions: Vec<&'static str> = Vec::new();
+    if crate::data_interface::essential_data::blocks_health(&essential_data) {
+        blocking_conditions.push("essential_data");
+    }
     let parse_errors = or_degraded(
         "parse_errors",
         within_health_budget(crate::data_interface::parse_error::snapshot()).await,
@@ -1520,6 +1526,8 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         // 非空表示查询虽然答上来了，但持久状态本身仍阻断收敛。它与
         // degraded_sections（查询失败/超时）严格分开，避免把真死信误报成读库故障。
         "blocking_conditions": blocking_conditions,
+        // 必备数据库有没有入到启动时文件的最新会话：结论（off / loading / ready / failed）、原因与逐库状态。
+        "essential_data": essential_data,
         "project": state.identity.project,
         "mdb": state.identity.mdb,
         "namespace": state.identity.namespace,
@@ -6289,14 +6297,6 @@ fn annotate_skeleton_status(
     }
 }
 
-/// 给引导形状的每一行写 `excluded` / `excluded_reason` / `excluded_detail`（2026-11-11，spec §4.7）。
-///
-/// 此前引导形状不带 `excluded`、客户端按 `false` 读，而带身份的形态对同一个库报 `excluded: true`
-/// ——模型树与「模型生成」面板对监听名单之外的库说了两种话。现在两种形态同一个谓词、同一套原因代号
-/// （`AiosDBManager::exclusion`）：没被排除也照写 `false` 与两个 `null`，「没被排除」与「这次没答」分得开。
-///
-/// 判定走闭包（库类型、库号 → 原因），让整形逻辑不依赖一份真的范围与监听名单也能测
-/// （与 `annotate_model_source` 同一纪律）。
 /// `/dbnums` 逐行的「等待手动初始化」：与自动发现同一道准入门（Meta 库从不等，ADR-107）；
 /// 被排除的、项目目录里没有文件的库不算等。
 fn awaiting_manual_initialization_of(
@@ -6312,6 +6312,14 @@ fn awaiting_manual_initialization_of(
         && row.get("not_in_project").and_then(Value::as_bool) != Some(true)
 }
 
+/// 给引导形状的每一行写 `excluded` / `excluded_reason` / `excluded_detail`（2026-11-11，spec §4.7）。
+///
+/// 此前引导形状不带 `excluded`、客户端按 `false` 读，而带身份的形态对同一个库报 `excluded: true`
+/// ——模型树与「模型生成」面板对监听名单之外的库说了两种话。现在两种形态同一个谓词、同一套原因代号
+/// （`AiosDBManager::exclusion`）：没被排除也照写 `false` 与两个 `null`，「没被排除」与「这次没答」分得开。
+///
+/// 判定走闭包（库类型、库号 → 原因），让整形逻辑不依赖一份真的范围与监听名单也能测
+/// （与 `annotate_model_source` 同一纪律）。
 fn annotate_exclusion(
     rows: &mut [Value],
     exclusion_of: impl Fn(&str, u32) -> Option<crate::data_interface::manual_update::Exclusion>,

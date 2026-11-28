@@ -295,6 +295,9 @@ pub mod batch_scheduler;
 
 pub mod initialization_phase;
 
+/// 必备数据（Meta 库）启动入库的账与结论：站点启动的必做一步做没做成（ADR-110）。
+pub(crate) mod essential_data;
+
 pub mod batch_worker;
 
 pub mod queue_stall_diagnostics;
