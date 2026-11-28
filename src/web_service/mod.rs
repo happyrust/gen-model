@@ -19,8 +19,11 @@ pub mod mesh_glb;
 mod mesh_lod1;
 /// 节点模型状态与生成预检（`GET /api/v1/node/model-status`，spec §4.5.3，ADR-099）：只读、不落库。
 pub(crate) mod node_model_status;
+pub use node_model_status::node_model_status_for_manager;
 /// PBS 树（`/api/v1/pbs/*`）：全量重建与逐层读取（计划 `.planning/2026-11-25-pbs-tree`）。
 pub(crate) mod pbs;
+/// 部署面板「项目管理」页（`/api/v1/project/meta*`，ADR-108）：Meta 库状态、元素一页、批量人工重新解析。
+pub(crate) mod project_meta;
 /// 型材 PLINE 线端点（`POST /api/v1/element/plines`），plant3d-web 测量拾取层 Pline 过滤器的来源。
 pub mod plines;
 /// 构件目录 P 点集端点（`POST /api/v1/element/ptset`），plant3d-web 测量捕捉的 P-Point 来源。
@@ -34,6 +37,9 @@ pub(crate) mod room_membership_api;
 mod rvm_check;
 /// 配置向导接口（`/api/v1/setup/*`）与「设置模式」最小启动臂。
 pub mod setup;
+/// 异地协同控制面（`/api/v1/collab/*`，Spec 046）。没有 `collab_relay` 时这些路径整组不存在。
+#[cfg(feature = "collab_relay")]
+pub mod collab;
 mod ws;
 
 use std::path::{Path, PathBuf};
@@ -411,10 +417,11 @@ fn dependency_unavailable(
 
 /// 这几个 503 是「等一等再来」，值得给客户端一个退避时长；别的 503 是「现在不行」，
 /// 不承诺什么时候行，给了反而像承诺。
-const RETRY_AFTER_CODES: [&str; 3] = [
+const RETRY_AFTER_CODES: [&str; 4] = [
     "overlay_rejected",
     "dependency_db_initializing",
     "dependency_db_unreadable",
+    "SOURCE_CHANGED",
 ];
 
 /// 浏览器端要读的响应头（实时历史几何 + 忙拒绝）。
@@ -813,6 +820,14 @@ async fn serve_with_ready(
             "/api/v1/spatial/surface-clearance",
             get(handlers::spatial_surface_clearance),
         )
+        .route(
+            "/api/v1/spatial/point-to-surface",
+            get(handlers::spatial_point_to_surface),
+        )
+        .route(
+            "/api/v1/spatial/pipe-clearance",
+            get(handlers::spatial_pipe_clearance),
+        )
         // 规则校验（GitHub #175）：表驱动规则的批量净距评测；`rules` 只出目录，`run` 跑评测。
         .route("/api/v1/rule-check/rules", get(handlers::rule_check_rules))
         .route("/api/v1/rule-check/run", get(handlers::rule_check_run))
@@ -881,6 +896,16 @@ async fn serve_with_ready(
             "/api/v1/dbnums/{dbnum}/data/above/{watermark}",
             get(handlers::dbnum_prune_above_preview),
         )
+        // 部署面板「项目管理」页（ADR-108）：两条只读、一条批量人工重新解析（与上面单库那条同一条路）。
+        .route("/api/v1/project/meta", get(project_meta::project_meta))
+        .route(
+            "/api/v1/project/meta/reinitialize",
+            post(project_meta::project_meta_reinitialize),
+        )
+        .route(
+            "/api/v1/project/meta/{dbnum}/elements",
+            get(project_meta::project_meta_elements),
+        )
         .route("/api/v1/trace", get(handlers::trace))
         // 落盘错误事件。`/tasks` 那份回执更全但活不过重启，这两条读 logs/，
         // 面板靠它们回答「上一次为什么失败」。分界就是名字：`batch-failures`
@@ -930,6 +955,17 @@ async fn serve_with_ready(
         ui_root.clone(),
         bound_port,
     )));
+    // 协同控制面只在正常启动臂上挂。设置模式不起中继、也不挂这组路由。
+    #[cfg(feature = "collab_relay")]
+    let app = {
+        let ctx = collab::CollabCtx::from_process();
+        crate::relay::paths::set_active(ctx.paths.clone());
+        crate::relay::resume::spawn(crate::relay::resume::ResumeHooks {
+            paths: ctx.paths.clone(),
+            project_roots: std::sync::Arc::clone(&ctx.project_roots),
+        });
+        app.merge(collab::router(ctx))
+    };
 
     // 交接窗口内重试绑定：restart 口的父进程还有零点几秒才交出端口。
     if let Some(ready) = ready {
@@ -1351,6 +1387,8 @@ mod tests {
             "\"/api/v1/spatial/nearest-clearance\",\n            get(handlers::spatial_nearest_clearance)",
             "\"/api/v1/spatial/centerline\",\n            get(handlers::spatial_centerline)",
             "\"/api/v1/spatial/surface-clearance\",\n            get(handlers::spatial_surface_clearance)",
+            "\"/api/v1/spatial/point-to-surface\",\n            get(handlers::spatial_point_to_surface)",
+            "\"/api/v1/spatial/pipe-clearance\",\n            get(handlers::spatial_pipe_clearance)",
             ".route(\"/api/v1/spatial/rooms\", get(handlers::spatial_rooms))",
             "\"/api/v1/spatial/rooms/{refno}/tree\",\n            get(handlers::spatial_room_tree)",
         ] {
@@ -1891,6 +1929,42 @@ mod tests {
         assert_eq!(
             response.headers().get(axum::http::header::RETRY_AFTER),
             Some(&HeaderValue::from_static("2"))
+        );
+    }
+
+    /// #321：版本表打开冻结会话时遇 E3D 正在写文件，必须回 503 `SOURCE_CHANGED` + `Retry-After`，
+    /// 不得误报 404 `SESSION_NOT_FOUND`；真缺会话照旧 404 且不给 `Retry-After`。
+    #[test]
+    fn version_table_source_changed_maps_to_retryable_503_while_missing_session_stays_404() {
+        let changing = handlers::unit_versions_error(
+            crate::fast_model::unit_versions::UnitVersionsError::new(
+                "SOURCE_CHANGED",
+                "打开 dbnum 8000 会话 1200 时库文件正在写入，请稍后重试",
+            ),
+        );
+        assert_eq!(changing.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(changing.code, "SOURCE_CHANGED");
+        let changing_resp = changing.into_response();
+        assert_eq!(changing_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            changing_resp.headers().get(axum::http::header::RETRY_AFTER),
+            Some(&HeaderValue::from_static("2"))
+        );
+
+        let missing = handlers::unit_versions_error(
+            crate::fast_model::unit_versions::UnitVersionsError::new(
+                "SESSION_NOT_FOUND",
+                "以会话 9999 打开 dbnum 8000 失败: session 9999 not found",
+            ),
+        );
+        assert_eq!(missing.status, StatusCode::NOT_FOUND);
+        let missing_resp = missing.into_response();
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+        assert!(
+            missing_resp
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .is_none()
         );
     }
 

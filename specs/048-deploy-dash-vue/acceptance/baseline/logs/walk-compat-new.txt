@@ -1,0 +1,18 @@
+eval> 解开旧页面留下的存储摘要（storage-compat.ps1 从旧页面那一段的输出里取来，只有键名、值的摘要和历史的条数、时刻）: ["aios_agent_token","aios_agent_username","aios_dash_active_server","aios_dash_cmp_server","aios_dash_cur_sites","aios_dash_servers","aios_dash_sidebar_collapsed","aios_dash_theme"]
+OK   打开以后：旧页面写的 localStorage 一个不少、一个字不差，也没有多出来的键  (["aios_agent_token","aios_agent_username","aios_dash_active_server","aios_dash_cmp_server","aios_dash_cur_sites","aios_dash_servers","aios_dash_sidebar_collapsed","aios_dash_theme"])
+OK   登录状态还在：不弹登录框，状态读得到  ({"modal":false,"conn":"更新于 01:41:43","tok":true})
+OK   主题还是深色  ({"dark":true,"ico":"#i-sun","tip":"切到浅色"})
+OK   侧栏还是收起的  ({"collapsed":true,"width":52,"expanded":"false"})
+OK   服务器列表还在：侧栏是本页这台和二号机，二号机写着别名，顶栏下拉框里也有它  ({"rows":["","http://127.0.0.1:18792"],"name":"兼容二号机","opts":["","http://127.0.0.1:18792","__add__","__import__"]})
+OK   正看着的还是二号机：侧栏这一行高亮，顶栏下拉框也是它  ({"cur":"true","sel":"http://127.0.0.1:18792"})
+shot> k02-new-loaded.png
+eval> 用顶栏的服务器下拉框换回本页所在的这台: ok
+OK   本页这台上次看的站点还是「兼容二号」：顶栏站点下拉框停在它上面  ({"sel":"兼容二号","curSite":"兼容二号","rows":["AvevaMarineSample","兼容二号"]})
+OK   对比下拉框还是「不对比」  (__none__)
+shot> k03-new-local-site.png
+OK   15 分钟状态历史接着记：二号机的历史第一条还是旧页面记的，最后一条是新页面记的，没有新出现的键（只在同一个标签页里换代理时查；重开浏览器 sessionStorage 本来就清空）  (重开过浏览器，不查)
+OK   新页面这一段没有未捕获的异常  (0 个未捕获异常)
+storage> localStorage 8 个键、sessionStorage 1 个键，密钥命中 0 处，记在 D:\work\plant-code\old\wt92-dash-vue\gen-model\tools\deploy-dash\target\test-run\storage-base-a\walk-compat-new.storage.json
+reqlog> 73 个请求记在 D:\work\plant-code\old\wt92-dash-vue\gen-model\tools\deploy-dash\target\test-run\storage-base-a\walk-compat-new.reqlog.jsonl
+netlog> 74 个请求记在 D:\work\plant-code\old\wt92-dash-vue\gen-model\tools\deploy-dash\target\test-run\storage-base-a\walk-compat-new.netlog.jsonl
+== 10/10 通过

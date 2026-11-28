@@ -1,0 +1,100 @@
+/* 数据管理页（ADR-109）：新页面自己的样式，手写，不从旧分片生成；scripts/gate.mjs 把它和照搬的三份一起核对。类名一律 db- 开头。 */
+:root{--db-kw:#7c3aed;--db-str:#15803d;--db-num:#b45309;--db-rec:#0369a1;--db-fn:#be185d;--db-var:#a16207;--db-com:#737373}
+html.dark{--db-kw:#c4b5fd;--db-str:#86efac;--db-num:#fcd34d;--db-rec:#7dd3fc;--db-fn:#f9a8d4;--db-var:#fde68a;--db-com:#a3a3a3}
+
+.db-view{min-height:calc(100vh - 170px)}
+.db-view.db-writing{box-shadow:0 0 0 2px var(--bad-border)}
+.db-banner{margin:8px 16px 0;padding:8px 12px;border:1px solid var(--line);border-radius:var(--radius);background:var(--soft);color:var(--ink2);font-size:12px;line-height:1.55}
+.db-banner.warn{border-color:var(--warn-line);background:var(--warn-bg);color:var(--warn-ink)}
+.db-banner.bad{border-color:var(--bad-border);background:var(--bad-bg);color:var(--bad-ink)}
+.db-banner .ico{width:14px;height:14px;margin-right:4px;vertical-align:-2px}
+.db-banner .db-code{margin-top:6px}
+.db-records .db-banner,.db-drawer .db-banner,.db-results .db-banner,.modal .db-banner{margin:0 0 8px}
+.db-spacer{flex:1}
+.db-select{height:28px;font-size:12px}
+.db-note{margin:0 0 6px}
+.db-note-warn{color:var(--warn-text)}
+.db-note-bad{color:var(--bad-text)}
+.db-pill-bad{background:var(--bad-bg);color:var(--bad-ink)}
+.db-pill-ok{background:var(--ok-bg);color:var(--ok-ink)}
+.db-code{margin:0;padding:8px 10px;max-height:60vh;overflow:auto;border-radius:var(--radius);background:var(--soft);font-family:var(--mono);font-size:12px;line-height:1.55;white-space:pre-wrap;word-break:break-word}
+.db-code-err{background:var(--bad-bg);color:var(--bad-ink)}
+
+/* 表浏览：左边表清单，右边记录 */
+.db-explore{display:grid;grid-template-columns:240px minmax(0,1fr);flex:1;min-height:0;margin-top:8px;border-top:1px solid var(--line)}
+.db-tables{max-height:calc(100vh - 230px);overflow:auto;padding:10px;border-right:1px solid var(--line)}
+.db-tables-search{display:flex;margin-bottom:4px}
+.db-tables-search input{width:100%}
+.db-table-group{margin-top:8px}
+.db-group-title{display:flex;justify-content:space-between;padding:4px 6px;color:var(--muted);font-size:11px}
+.db-table-list{margin:0;padding:0;list-style:none}
+.db-table-list li{display:flex;align-items:center;border-radius:var(--radius)}
+.db-table-list li:hover{background:var(--soft)}
+.db-table-list li.active{background:var(--accent-bg)}
+.db-table-item{display:block;flex:1;min-width:0;height:28px;padding:0 6px;overflow:hidden;border:0;background:transparent;color:var(--ink);font-family:var(--mono);font-size:12px;line-height:28px;text-align:left;text-overflow:ellipsis;white-space:nowrap}
+.db-table-list li.active .db-table-item{color:var(--accent-text);font-weight:600}
+.db-pin{width:24px;height:24px;padding:0;border:0;background:transparent;color:var(--line-strong);font-size:12px;visibility:hidden}
+.db-table-list li:hover .db-pin,.db-pin.on{visibility:visible}
+.db-pin.on{color:var(--warn)}
+.db-records{display:flex;flex-direction:column;min-width:0;padding:10px 12px}
+.db-empty{display:flex;flex:1;align-items:center;justify-content:center;min-height:200px;color:var(--muted)}
+.db-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:8px}
+.db-table-name{font-family:var(--mono);font-size:13px}
+.db-filter{flex:1 1 260px}
+.db-filter input{width:100%;font-family:var(--mono)}
+.db-table-scroll{max-height:calc(100vh - 300px);min-height:120px;border:1px solid var(--line);border-radius:var(--radius)}
+.db-table th,.db-table td{max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.db-table td{height:32px;font-size:12px}
+.db-cell{font-family:var(--mono)}
+.db-null{color:var(--muted)}
+.db-link{height:auto;padding:0;border:0;background:transparent;color:var(--db-rec);font-family:var(--mono);font-size:12px;text-decoration:underline dotted;cursor:pointer}
+.db-link:hover{background:transparent;color:var(--accent-text)}
+.db-loading{opacity:.6}
+
+/* 记录抽屉 */
+.db-drawer{position:fixed;top:49px;right:0;bottom:0;z-index:60;display:flex;flex-direction:column;width:min(560px,92vw);border-left:1px solid var(--line-strong);background:var(--page);box-shadow:var(--shadow-pop)}
+.db-drawer.db-drawer-edit{width:min(760px,96vw)}
+.db-drawer-head{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--line)}
+.db-drawer-title{flex:1;min-width:0;overflow:hidden;font-family:var(--mono);text-overflow:ellipsis;white-space:nowrap}
+.db-drawer-body{display:flex;flex:1;flex-direction:column;gap:8px;min-height:0;overflow:auto;padding:10px 12px}
+.db-drawer-foot{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:10px 12px;border-top:1px solid var(--line)}
+.db-drawer-editor{flex:1;min-height:280px}
+.db-drawer .db-code{max-height:none}
+
+/* SurrealQL 编辑器（CodeMirror） */
+.db-editor{display:flex;min-height:120px;overflow:hidden;border:1px solid var(--line-strong);border-radius:var(--radius)}
+.db-editor>.cm-editor{flex:1;min-width:0}
+.db-editor .cm-editor.cm-focused{outline:none}
+.db-editor:focus-within{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-bg)}
+.cm-db-error{background:var(--bad-bg);text-decoration:underline wavy var(--bad)}
+
+/* 查询 */
+.db-query{display:flex;flex-direction:column;gap:8px;margin-top:8px;padding:10px 16px 16px;border-top:1px solid var(--line)}
+.db-query-editor{height:220px;resize:vertical}
+.db-qtabs{display:flex;flex-wrap:wrap;align-items:center;gap:4px}
+.db-qtab{display:inline-flex;align-items:center;height:28px;border:1px solid var(--line);border-radius:var(--radius);background:var(--soft)}
+.db-qtab.active{border-color:var(--line-strong);background:var(--raised)}
+.db-qtab>button{height:26px;padding:0 8px;border:0;background:transparent;font-size:12px}
+.db-qtab>.db-qtab-x{padding:0 4px;color:var(--muted)}
+.db-qtab-name{width:120px;height:24px;font-size:12px}
+.db-query-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.db-query-bar .db-select{max-width:220px}
+.db-kbd{margin-left:6px;padding:0 4px;border:1px solid currentColor;border-radius:4px;font-family:var(--mono);font-size:10px;opacity:.7}
+.db-fav-name{width:150px;height:28px;font-size:12px}
+.db-favs{display:flex;flex-wrap:wrap;gap:4px}
+.db-fav{gap:2px;padding:0 2px 0 8px}
+.db-fav button{height:20px;padding:0 2px;border:0;background:transparent;color:inherit;font-size:12px}
+.db-results{display:flex;flex-direction:column;gap:10px}
+.db-result{display:flex;flex-direction:column;gap:8px;padding:8px 10px;border:1px solid var(--line);border-radius:var(--radius-lg)}
+.db-result.err{border-color:var(--bad-border)}
+.db-result-head{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.db-stmt{max-width:520px;overflow:hidden;color:var(--ink2);font-family:var(--mono);font-size:12px;text-overflow:ellipsis;white-space:nowrap}
+.db-result .db-table-scroll{max-height:50vh}
+
+/* 写确认框 */
+.db-ask-list{display:flex;flex-direction:column;gap:6px;max-height:50vh;margin:0;padding-left:20px;overflow:auto}
+
+@media (max-width:900px){
+  .db-explore{grid-template-columns:1fr}
+  .db-tables{max-height:220px;border-right:0;border-bottom:1px solid var(--line)}
+}

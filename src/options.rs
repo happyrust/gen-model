@@ -1004,7 +1004,11 @@ fn meshes_dir_notice_for(
 fn same_dir(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
+        // 夹具和配置里的 Windows 路径在 Linux 上不存在，按两种斜杠归一后的字面比较。
+        _ => {
+            crate::data_interface::project_paths::path_key(a)
+                == crate::data_interface::project_paths::path_key(b)
+        }
     }
 }
 
@@ -2178,7 +2182,10 @@ pub fn node_generate_data_ingest() -> bool {
 
 /// 缺省**关**：现有测试、回放脚本、开发配置都不受影响；部署包生成的配置显式写开。环境变量两个方向
 /// 都压得过配置，认不出的值按没设处理。
-fn effective_node_generate_data_ingest(configured: Option<bool>, env_override: Option<&str>) -> bool {
+fn effective_node_generate_data_ingest(
+    configured: Option<bool>,
+    env_override: Option<&str>,
+) -> bool {
     env_override
         .and_then(parse_bool_flag)
         .or(configured)
@@ -3807,12 +3814,20 @@ mod tests {
         assert!(!effective_node_generate_data_ingest(None, None));
         assert!(!effective_node_generate_data_ingest(None, Some("typo")));
         assert!(effective_node_generate_data_ingest(Some(true), None));
-        assert!(effective_node_generate_data_ingest(Some(true), Some("typo")));
+        assert!(effective_node_generate_data_ingest(
+            Some(true),
+            Some("typo")
+        ));
         assert!(effective_node_generate_data_ingest(None, Some("on")));
-        assert!(effective_node_generate_data_ingest(Some(false), Some("true")));
-        assert!(!effective_node_generate_data_ingest(Some(true), Some("off")));
-        let fields: DbOptionExtFields =
-            toml::from_str("node_generate_data_ingest = true").unwrap();
+        assert!(effective_node_generate_data_ingest(
+            Some(false),
+            Some("true")
+        ));
+        assert!(!effective_node_generate_data_ingest(
+            Some(true),
+            Some("off")
+        ));
+        let fields: DbOptionExtFields = toml::from_str("node_generate_data_ingest = true").unwrap();
         assert_eq!(fields.node_generate_data_ingest, Some(true));
         assert_eq!(DbOptionExtFields::default().node_generate_data_ingest, None);
     }
@@ -4506,7 +4521,8 @@ mod tests {
         assert_eq!(everything.len(), 4, "{everything:?}");
         assert!(everything[0].contains("按关跑"), "{everything:?}");
         assert!(
-            everything[2].contains("AIOS_SPATIAL_COMPUTE") && everything[2].contains("空间树按开启运行"),
+            everything[2].contains("AIOS_SPATIAL_COMPUTE")
+                && everything[2].contains("空间树按开启运行"),
             "{everything:?}"
         );
         assert!(everything[3].contains("project_hd"), "{everything:?}");
@@ -5530,7 +5546,11 @@ mod tests {
         .expect("被压掉要点名");
         assert!(notice.contains("meshes_path"), "{notice}");
         assert!(notice.contains("PLANT_ASSET_ROOT"), "{notice}");
-        assert!(notice.contains(r"D:\run\assets\meshes"), "{notice}");
+        let folded = notice.replace('\\', "/");
+        assert!(
+            folded.contains("D:/run/assets/meshes"),
+            "{notice}"
+        );
         assert_eq!(
             meshes_dir_notice_for(
                 Some(OsString::from(r"D:\run\assets")),

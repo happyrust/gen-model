@@ -1,0 +1,66 @@
+# #view-jobs .card-head
+<div class="card-head">
+  <div class="card-head-left">
+    <h2 class="card-title">
+      "任务记录"
+  <div class="card-tools">
+    <button aria-label="刷新任务列表" class="btn-sm ghost icon-only" data-tip="刷新任务列表">
+      <svg aria-hidden="true" class="ico sm">
+        <use href="#i-restart">
+# #view-jobs thead
+<thead>
+  <tr>
+    <th>
+      "编号"
+    <th>
+      "任务"
+    <th>
+      "状态"
+    <th>
+      "开始"
+    <th class="num">
+      "用时"
+    <th>
+      "结果"
+# #jobs-body tr.selected
+<tr class="pick selected" data-job="#">
+  <td class="cell-mono">
+    "#"
+  <td>
+    <button class="link-btn" data-job="#" data-tip="看这个任务的结果和输出" type="button">
+      "自检"
+  <td>
+    <span class="st">
+      <span class="dot ok">
+      "完成"
+  <td class="cell-mono" data-tip="#-#-# #">
+    "#"
+  <td class="num">
+    "# 秒"
+  <td class="cell-wrap">
+# #view-jobs .job-out
+<div class="job-out">
+  <div class="job-out-head">
+    <span id="job-out-title">
+      "任务 # · 自检"
+  <div class="log-scroll" id="job-out-view" tabindex="0">
+    <div class="job-sum">
+      <span class="st">
+        <span class="dot ok">
+        "完成"
+      <span>
+        "#-#-# # 开始 · 用时 # 秒 · 来自 web-dashboard · 输出文件 D:\\work\\plant-code\\old\\wt#-dash-vue\\gen-model\\tools\\deploy-dash\\target\\test-run\\mock\\run\\gui\\jobs\\#.log"
+    <div class="doc">
+      <div class="doc-head ok">
+        <svg aria-hidden="true" class="ico">
+          <use href="#i-check">
+        "自检通过，可以启动"
+      <ul class="doc-notes">
+        <li>
+          "数据库程序：SurrealDB #"
+        <li>
+          "后端程序：aios-database #"
+        <li>
+          "可提交内存余量 # GB"
+        <li>
+          "D 盘剩余 # GB"

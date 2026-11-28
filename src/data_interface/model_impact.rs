@@ -560,9 +560,9 @@ fn wnoevt_no_event_names() -> &'static HashSet<String> {
 ///
 /// S6 之前这里问的是「效果表 [`AttributeEffect::DataOnly`] ∧ DCHC = 0」，恰好放行五个名字；
 /// 那张手写表退成报表分类与 `no_model` 的分档依据（[`attribute_is_curated_metadata`]），不再是判决输入。
-/// 字典 3941 个 DCHC = 0 的名字里，读取集合挡 `BRAD CMPR COMPRE DIR ELDATA FILL GTYP HREF HSPE JFRE MINBEN NARE
-/// NGMR OUTD PKEY PSPE TREF UKEY VXREF` 十九个（core 不重画、我们却真拿来生成的输入；`COMPRE` 是 e3d-io 目录求值
-/// 替生成器在设计件上读的，GitHub #132），其余 3922 个都放行。其中 11 个被
+/// 字典 3941 个 DCHC = 0 的名字里，读取集合挡 `BRAD CMPR COMPRE DIR ELDATA FILL GRDREF GTYP HREF HSPE JFRE MINBEN NARE
+/// NGMR OUTD PKEY PSPE TREF UKEY VXREF` 二十个（core 不重画、我们却真拿来生成的输入；`COMPRE` 是 e3d-io 目录求值
+/// 替生成器在设计件上读的，GitHub #132；`GRDREF` 是 REFGLN 对侧网格面），其余 3921 个都放行。其中 11 个被
 /// 手写表登记成几何 / 级联输入（`DKEY DDPR FSPREF SCREF STYP CURD PTYP` 与 `SIZE MAXA ORRF PTOF`）：
 /// 它们既不是 core 的重画输入、生成器也不读——手写表那一格是当年按语义猜的，判决以两票为准；
 /// [`tests::the_two_votes_override_the_hand_tables_for_exactly_eleven_names`] 逐个点名钉住，名单变了就得重新问
@@ -637,6 +637,39 @@ pub fn attribute_is_curated_metadata(raw_name: &str) -> bool {
         && raw_dchc_code(raw_name) == Some(0)
 }
 
+/// 判断一个 `:Name` 形态的 UDA 在 `UdaCatalog` 里是否明确定义为**非数值型**（GitHub #331）。
+///
+/// Core3D `IDCHNG` 对所有 UDA 一律返回类别 0（不重画），而我方几何生成器里**唯一**读 UDA
+/// 的通道是目录表达式 `ParamEnv::uda_number`（`e3d-io::db_param_env::uda_value_number` /
+/// `e3d-model::hvac_tube::uda_value_number`），它只对数值型（`REAL` / `INT` 等，例如
+/// `:HXYsize`）返回数，对 `TEXT` / `TEXTAR` / `WORD` / `WORDAR` / `LOG` / `REF` 恒返 `None`。
+/// 只要字典里有该 UDA 定义、且所有同名定义的 `UTYP` 均属于非数值类型，修改它就不可能影响几何；
+/// 数值型 UDA（如 `:HXYsize`）、无字典、字典未定义、或旧式无名 `UDA:<id>` 一律返回 `false`（保守触发）。
+pub fn uda_is_non_numeric_metadata(
+    raw_name: &str,
+    uda_catalog: Option<&e3d_io::uda_catalog::UdaCatalog>,
+) -> bool {
+    let Some(bare) = raw_name.trim().strip_prefix(':') else {
+        return false;
+    };
+    if bare.is_empty() {
+        return false;
+    }
+    let Some(catalog) = uda_catalog else {
+        return false;
+    };
+    let defs = catalog.by_name(bare);
+    !defs.is_empty()
+        && defs.iter().all(|def| {
+            def.value_type.as_deref().is_some_and(|vt| {
+                matches!(
+                    vt.trim().to_ascii_uppercase().as_str(),
+                    "TEXT" | "TEXTAR" | "WORD" | "WORDAR" | "LOG" | "REF"
+                )
+            })
+        })
+}
+
 /// 一次改动的全部属性名过元数据门的结论：`None` = 至少一个属性没拿到两票（或一个属性都没有），
 /// 照常上卷；`Some(档)` = 全部放行，档位按 [`attribute_is_curated_metadata`] 分——全在老名单里是
 /// [`NoModelTier::MetadataOnly`]，否则 [`NoModelTier::UnreadAttribute`]。戳（[`attribute_is_cache_stamp`]）
@@ -646,10 +679,20 @@ pub fn attribute_is_curated_metadata(raw_name: &str) -> bool {
 /// 这是 `window_root_plan::change_metadata_tier` 与 [`classify_operation_effects`] 共问的那一份名单
 /// （0908 纪律：预览与执行同一谓词）；结构条件（类型 / 属主 / 成员 / opaque）在调用方判。
 pub fn metadata_only_tier<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<NoModelTier> {
+    metadata_only_tier_with_uda(names, None)
+}
+
+/// [`metadata_only_tier`] 的带 UDA 字典版（GitHub #331）：除原有两票规则外，对 `:Name` 形态且在
+/// `uda_catalog` 中全部同名定义均为非数值型（`TEXT`/`WORD`/`LOG`/`REF`）的 UDA 放行归入
+/// [`NoModelTier::UnreadAttribute`]；数值型 UDA（如 `:HXYsize`）与未知 UDA 照旧保守拒放。
+pub fn metadata_only_tier_with_uda<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    uda_catalog: Option<&e3d_io::uda_catalog::UdaCatalog>,
+) -> Option<NoModelTier> {
     let mut tier: Option<NoModelTier> = None;
     let mut any = false;
     for name in names {
-        if !attribute_is_metadata_only(name) {
+        if !attribute_is_metadata_only(name) && !uda_is_non_numeric_metadata(name, uda_catalog) {
             return None;
         }
         any = true;
@@ -2559,11 +2602,12 @@ mod tests {
             other,
             "gen_model.non_attribute_literals 与源码重扫不一致，重跑 output/gen_read_set.py"
         );
-        // 2026-09-15：目录参数 + 结构连接五个 + 电缆端点两个。
+        // 目录参数、结构连接、电缆端点，再加上刚体前移读的 BFORI / ORI / POS。
         assert_eq!(
             file.gen_model.names,
             [
-                "CFRA", "CREF", "ENDREF", "JOIE", "JOIS", "PARA", "PFRE", "STAREF"
+                "BFORI", "CFRA", "CREF", "ENDREF", "JOIE", "JOIS", "ORI", "PARA", "PFRE", "POS",
+                "STAREF",
             ]
         );
 
@@ -2730,11 +2774,11 @@ mod tests {
         }
     }
 
-    /// S5 验收：集合里 DCHC=0 的成员逐个点名（今天十九个。十八个来自 e3d-model：`DIR` catalogue_point、
+    /// S5 验收：集合里 DCHC=0 的成员逐个点名（今天二十个。十九个来自 e3d-model：`DIR` catalogue_point、
     /// `FILL`/`PKEY` section、`GTYP` route、`UKEY` udet、`VXREF` polyhedron、`NGMR` catalogue 的宿主扣减、
     /// 电缆在途段的 `CMPR`/`OUTD`/`MINBEN` 与连接弯半径 `BRAD`、GENPRI 归档里的 B-rep `ELDATA`、跨管分支点接管的
     /// `HREF`/`TREF`（route）、吊架与竖井 spec 门 `HSPE`/`PSPE`（route / pipeline）、PJOI 现算标架找目录件
-    /// 中性轴线的 `NARE`、SJOI 现算标架里关节留不留在站位的 `JFRE`（datum）；一个来自 e3d-io 目录求值的设计侧读点：支撑件的管外径经 `COMPRE` 找被支撑的构件
+    /// 中性轴线的 `NARE`、SJOI 现算标架里关节留不留在站位的 `JFRE`（datum）、REFGLN 对侧网格面的 `GRDREF`；一个来自 e3d-io 目录求值的设计侧读点：支撑件的管外径经 `COMPRE` 找被支撑的构件
     /// （[`E3D_IO_DESIGN_SIDE_READS`]，GitHub #132）——core 会话内不为它们重画，我们却真拿它们生成，S6 的第二票就是
     /// 为它们立的）；老五个元数据名一个都不在（S6 「`NAME` 等仍放行」的前提）。
     #[test]
@@ -2748,8 +2792,8 @@ mod tests {
         assert_eq!(
             zero,
             [
-                "BRAD", "CMPR", "COMPRE", "DIR", "ELDATA", "FILL", "GTYP", "HREF", "HSPE", "JFRE",
-                "MINBEN", "NARE", "NGMR", "OUTD", "PKEY", "PSPE", "TREF", "UKEY", "VXREF"
+                "BRAD", "CMPR", "COMPRE", "DIR", "ELDATA", "FILL", "GRDREF", "GTYP", "HREF", "HSPE",
+                "JFRE", "MINBEN", "NARE", "NGMR", "OUTD", "PKEY", "PSPE", "TREF", "UKEY", "VXREF"
             ]
         );
         for name in DATA_ONLY_ATTR_NAMES {
@@ -2831,7 +2875,11 @@ mod tests {
         // increment 读 `CMPF.CFRA`。**并集条数不变（207）**：`PFRE` 与 `CFRA` 早就由 `gen_model` 那一半
         // （反查级联读 `CMPF.CFRA` / `COFI.PFRE`）进了 `names`，这次只是 `e3d_model` 一半从 204 追到 206
         // ——`the_generation_read_set_mirrors_e3d_model_and_the_model_side_modules` 钉的是那一半。
-        assert_eq!(generation_read_set().len(), 207, "读取集合条数漂移");
+        // 2026-11-23：结构连接在设计元素上读 `BFORI`（`POS` / `ORI` 本来就在并集里），条数 207 → 208。
+        // 2026-11-24：e3d-model `4bac94c`（REFGLN 按两张 GRIDPL 的交线裁网格参考线）读 `GRDREF` /
+        // `LVIS` / `RADIPL`。`e3d_model` 一半 206 → 209，并集 208 → 211。`GRDREF` 是字典 DCHC=0，
+        // 上面那一列从 19 个变成 20 个；`LVIS` 是 DCHC=4，`RADIPL` 不在字典里。
+        assert_eq!(generation_read_set().len(), 211, "读取集合条数漂移");
     }
 
     /// `PLCF`（开发计划 2026-09-15 S1 / D4）：三态与字典快照对得上，且**只作报表**——
@@ -3108,11 +3156,11 @@ mod tests {
                 "{name} 老名单必须是新门的子集"
             );
         }
-        // 规模：字典 3941 个 DCHC=0 的名字，读取集合挡十九个（第十一个是 GENPRI 归档的 `ELDATA`，
+        // 规模：字典 3941 个 DCHC=0 的名字，读取集合挡二十个（第十一个是 GENPRI 归档的 `ELDATA`，
         // 第十二到十五个是 AMS 九库收口带进的 `HREF` / `HSPE` / `PSPE` / `TREF`，第十六个是
         // 2026-11-06 `JFRE`，第十七个是 2026-11-10 电缆连接弯半径的 `BRAD`，第十八个是同日 PJOI 现算标架
         // 找中性轴线的 `NARE`，第十九个是 2026-11-11 支撑件找被支撑构件的 `COMPRE`——e3d-io 目录求值在设计件上
-        // 读的，GitHub #132），其余全部放行。
+        // 读的，GitHub #132，第二十个是 2026-11-24 REFGLN 对侧网格面的 `GRDREF`），其余全部放行。
         let zero: Vec<&String> = dchc_change_classes()
             .iter()
             .filter(|(_, code)| **code == 0)
@@ -3125,7 +3173,7 @@ mod tests {
             .count();
         assert_eq!(
             admitted,
-            3941 - 19,
+            3941 - 20,
             "放行数 = DCHC=0 − 读取集合里的 DCHC=0 成员"
         );
     }
@@ -3422,5 +3470,77 @@ mod tests {
         assert!(total > 100, "att_meta 属性过少: {total}");
         assert!(refs > 0, "未发现 ELEMENT 引用属性");
         println!("att_meta 覆盖：共 {total} 属性，引用类 {refs} 个，全部有判定且引用类均影响模型");
+    }
+
+    /// GitHub #331：非数值型 UDA（TEXT/TEXTAR/WORD/WORDAR/LOG/REF）过元数据门落 `UnreadAttribute`；
+    /// 数值型 UDA（REAL/INT，如目录表达式可读的 `:HXYsize`）、未知 UDA、无字典及旧式 `UDA:<id>` 一律保守拒绝。
+    #[test]
+    fn non_numeric_uda_passes_metadata_tier_while_numeric_and_unknown_stay_conservative() {
+        use e3d_io::RefNo;
+        use e3d_io::uda_catalog::{UdaCatalog, UdaDefinition};
+
+        let def = |key: u32, name: &str, vt: &str| UdaDefinition {
+            refno: RefNo::new(7006, key),
+            owner: RefNo::new(7006, 1),
+            key,
+            old_key: None,
+            element_name: format!("/UDA/{name}"),
+            name: name.to_string(),
+            dynamic_name: false,
+            is_pseudo: false,
+            value_type_hash: 0,
+            value_type: Some(vt.to_string()),
+            length: 1,
+            applicable_nouns: vec![],
+            default_is_defined: false,
+            default_type: None,
+            default_mode: 0,
+            default_text: None,
+            default_real: None,
+            default_location: None,
+            default_attribute: None,
+            default_expression: None,
+        };
+        let catalog = UdaCatalog::from_definitions(vec![
+            def(1, "EQNA", "TEXT"),
+            def(2, "MDSComment", "TEXT"),
+            def(3, "G_ICS", "TEXT"),
+            def(4, "FABTARGET", "WORD"),
+            def(5, "FLAG", "LOG"),
+            def(6, "HXYsize", "REAL"),
+            def(7, "COUNT", "INT"),
+            // 同名冲突（一边 TEXT、一边 REAL）：必须保守拒绝。
+            def(8, "MIXED", "TEXT"),
+            def(9, "MIXED", "REAL"),
+        ]);
+
+        for safe in [":EQNA", ":eqna", ":MDSComment", ":G_ICS", ":FABTARGET", ":FLAG"] {
+            assert_eq!(
+                metadata_only_tier_with_uda([safe], Some(&catalog)),
+                Some(NoModelTier::UnreadAttribute),
+                "{safe} 是非数值型 UDA，应放行进 UnreadAttribute"
+            );
+        }
+        assert_eq!(
+            metadata_only_tier_with_uda(["NAME", ":EQNA", "CACHID"], Some(&catalog)),
+            Some(NoModelTier::UnreadAttribute)
+        );
+        for unsafe_attr in [":HXYsize", ":COUNT", ":MIXED", ":NOT_IN_DICT", "UDA:42"] {
+            assert_eq!(
+                metadata_only_tier_with_uda([unsafe_attr], Some(&catalog)),
+                None,
+                "{unsafe_attr} 必须保守拒绝"
+            );
+        }
+        assert_eq!(
+            metadata_only_tier_with_uda([":EQNA"], None),
+            None,
+            "无 UDA 字典时必须保守拒绝"
+        );
+        assert_eq!(
+            metadata_only_tier_with_uda([":EQNA", "POS"], Some(&catalog)),
+            None,
+            "混入几何/摆放属性时必须保守拒绝"
+        );
     }
 }

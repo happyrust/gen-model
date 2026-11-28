@@ -1,4 +1,4 @@
-// 组装并校验 deploy-agent/src/dashboard.html（完全模块化拼装，不再依赖 backup/dashboard.before.html）。
+// 【已弃用，--write / --check 会被拒绝，见下方说明】组装并校验 deploy-agent/src/dashboard.html（完全模块化拼装，不再依赖 backup/dashboard.before.html）。
 // 用法：
 //   node tools/deploy-dash/web/build/build.js            组装到 tools/deploy-dash/target/web/out.html 并做静态检查
 //   node tools/deploy-dash/web/build/build.js --write    检查通过后写入 tools/deploy-dash/deploy-agent/src/dashboard.html
@@ -7,6 +7,18 @@ const fs = require('fs');
 const path = require('path');
 const cp = require('child_process');
 const crypto = require('crypto');
+
+// 旧网页已弃用（2026-11-26 feat/048 合入主线起）：`deploy-agent/src/dashboard.html` 是 web-vue 的构建产物，由
+// `web-vue/scripts/gate.mjs --write` 写入、`--check` 核对（ADR-106，Spec 048 M6）。这里的分片只在观察期内留作
+// domain / 样式同步的来源和 web-unit.js 的断言对象，不再加功能，清理见 Spec 048 T604。`--write` 会用旧页面覆盖
+// Vue 版，`--check` 拿旧页面和 Vue 版比必然不一致，所以都拦下。
+if (process.argv.includes('--write') || process.argv.includes('--check')) {
+  console.error(
+    '旧网页已弃用：dashboard.html 现在是 web-vue 的构建产物。请在 tools/deploy-dash/web-vue 里跑 ' +
+      '`node scripts/gate.mjs --write`（写入）或 `node scripts/gate.mjs --check`（核对）。'
+  );
+  process.exit(2);
+}
 
 if (require.main === module && !process.execArgv.includes('--expose-internals') && !process.env.AIOS_BUILD_INNER) {
   try {
@@ -52,6 +64,9 @@ const JS_MODULES = [
   'g2-upgrade-cmp.js',
   'h-upgrade-progress.js',
   'g3-upgrade-exec.js',
+  'j-collab.js',
+  'j2-collab-topo.js',
+  'j3-collab-live.js',
   'i-init.js'
 ];
 

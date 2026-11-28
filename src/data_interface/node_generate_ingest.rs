@@ -1274,6 +1274,7 @@ mod tests {
         BatchFailurePeek {
             parked,
             streak: 1,
+            park_after: crate::data_interface::batch_worker::DATA_BATCH_PARK_AFTER,
             cause: ParkCause::DataBatch,
             end_sesno: 92,
             last_reason: "写入通道断开".to_owned(),

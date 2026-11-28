@@ -1,0 +1,63 @@
+# #site-import-modal .modal
+<div class="modal modal-lg">
+  <div class="modal-head">
+    <h2 id="site-import-title">
+      "快速同步 / 导入服务器站点"
+    <div class="modal-head-tools">
+      <button class="btn-sm" type="button">
+        <svg aria-hidden="true" class="ico sm">
+          <use href="#i-plus">
+        "手动填单台 IP…"
+      <button aria-label="关闭" class="icon-btn">
+        <svg aria-hidden="true" class="ico">
+          <use href="#i-x">
+  <div class="modal-body">
+    <div class="share-top-bar">
+      <span class="modal-desc">
+        "粘贴同事发来的分享链接、口令或带令牌地址，自动解析并检测连通性后一键加入左侧站点列表。"
+    <textarea aria-label="分享链接或站点配置输入" class="share-textarea" id="site-import-input" placeholder="支持粘贴：\n#) 面板分享链接 http://#/#import=… 或口令 aios-site://…\n#) 单台服务器链接 http://#/#token=… 或每行一条 IP:端口" rows="#" .value="http://#\nhttp://localhost:#">
+    <div class="field-msg ok" id="site-import-msg" role="status">
+      "已解析出 # 台服务器站点，请核对勾选后确认导入："
+    <div aria-label="待导入站点预览" class="share-list" id="site-import-preview" role="group">
+      <label class="share-row">
+        <input data-imp-idx="#" type="checkbox" .value="on" .checked=false>
+        <span class="share-row-main">
+          <span class="share-row-title">
+            <span>
+              "#"
+            <span class="st-pill">
+              "当前本机面板（无需添加）"
+            <span class="share-tok-tag">
+              "不含令牌"
+          <span class="share-row-sub">
+            "http://#"
+          <span class="share-row-tags">
+            <span class="ok share-probe" id="imp-probe-0">
+              "✓ 在线 · 站点 plant-stack · 代理 v#"
+      <label class="share-row">
+        <input checked="" data-imp-idx="#" type="checkbox" .value="on" .checked=true>
+        <span class="share-row-main">
+          <span class="share-row-title">
+            <span>
+              "localhost:#"
+            <span class="ok st-pill">
+              "新增站点"
+            <span class="share-tok-tag">
+              "不含令牌"
+          <span class="share-row-sub">
+            "http://localhost:#"
+          <span class="share-row-tags">
+            <span class="share-probe warn" id="imp-probe-1">
+              "代理在线（v#）· 需访问令牌"
+  <div class="modal-foot">
+    <div class="grow">
+      <label class="check">
+        <input checked="" id="site-import-switch" type="checkbox" .value="on" .checked=true>
+        <span>
+          "导入后立即切换到目标站点"
+    <button id="btn-import-reprobe" type="button">
+      "重测连通"
+    <button type="button">
+      "取消"
+    <button class="primary" id="btn-site-import-confirm" type="button">
+      "导入选中站点（# 台）"

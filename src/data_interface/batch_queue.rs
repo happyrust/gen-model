@@ -76,6 +76,15 @@ pub struct DataBatch {
     /// 回退那一种照旧不靠它。合并时 OR：人说过的话不因为后来的自动触发被冲掉。
     /// 只对 `Reinitialize` 有意义，其余意图恒 `false`。
     pub reinit_requested: bool,
+    /// 启动必做（ADR-110）：站点启动那一轮排出来的必备数据库（Meta）行——启动的「必备数据」那一步出结论之前，
+    /// 重扫排的 Meta 行都带（[`mark_startup_essential`]）。带着它的行不挂起，队列暂停时照样出队：不看增量同步
+    /// 开关，也不看 `startup_autorun`。后来的触发并进这一行时不动它；出了结论以后新排的行不带，照原来的规矩
+    /// （首载放行、人工重新初始化放行、增量窗口听开关）。
+    pub startup_essential: bool,
+    /// 启动房间初始化：站点配置了房间时，含房设计库（`room_dbnums`）在启动期间必须将其
+    /// `pe`、属性与三维模型完整落库（[`mark_startup_room`]）。带着它的行不挂起，队列暂停时
+    /// 照样出队；后续重扫合并不会把它重新挂起。
+    pub startup_room: bool,
 }
 
 /// 一次入队的落点。调用方拿它写日志或发事件，不必自己再判一遍。
@@ -142,7 +151,7 @@ pub fn enqueue(
         .find(|b| b.dbnum == dbnum && b.state == BatchState::Queued)
     {
         let previous_model_start = queued.model_start_sesno;
-        if !hold {
+        if !hold || queued.startup_room {
             queued.held = false;
         }
         queued.phase = phase;
@@ -274,12 +283,68 @@ pub fn enqueue(
         state: BatchState::Queued,
         held: hold,
         reinit_requested,
+        startup_essential: false,
+        startup_room: false,
     });
     outcome
 }
 
 fn reinitialize_start(file_latest_sesno: i32) -> i32 {
     if file_latest_sesno == 0 { 0 } else { 1 }
+}
+
+/// Meta 库（SYST / DICT / COMM / MISC / GLB / GLOB）从没应用过的首载窗口（ADR-107）：队列暂停时照样出队。
+/// 普通窗口的左端恒为入队时的水位 + 1，左端为 1 就是水位 0；初始化过的库的增量窗口与回退重建
+/// （`Reinitialize`）都不算，仍听暂停。
+pub fn is_essential_first_load(batch: &DataBatch) -> bool {
+    batch.phase == crate::data_interface::initialization_phase::DataPhase::Meta
+        && batch.intent == BatchIntent::ApplyWindow
+        && batch.start_sesno == 1
+}
+
+/// 人工点名的 Meta 库重新解析（ADR-108，部署面板「项目管理」页）：队列暂停时照样出队。
+/// 回退检测排出来的 `Reinitialize`（`reinit_requested = false`）与设计库的人工重新解析都不算，仍听暂停。
+pub fn is_manual_meta_reinit(batch: &DataBatch) -> bool {
+    batch.phase == crate::data_interface::initialization_phase::DataPhase::Meta
+        && batch.intent == BatchIntent::Reinitialize
+        && batch.reinit_requested
+}
+
+/// 把这个库排队中的那一行标成「启动必做」并放行它的挂起（ADR-110，见 [`DataBatch::startup_essential`]）。
+///
+/// 只认 Meta 相的排队行：设计库、目录库的行不归「启动必做」管，在跑的那一行已经出队了。返回有没有标上。
+/// 它不是一次「真实触发」：调用方不该因此给进程上弦，设计库的积压照旧等自己的触发。
+pub fn mark_startup_essential(queue: &mut [DataBatch], dbnum: u32) -> bool {
+    let Some(row) = queue.iter_mut().find(|b| {
+        b.dbnum == dbnum
+            && b.state == BatchState::Queued
+            && b.phase == crate::data_interface::initialization_phase::DataPhase::Meta
+    }) else {
+        return false;
+    };
+    row.startup_essential = true;
+    row.held = false;
+    true
+}
+
+/// 含房设计库是否标记为启动期必做落库（[`DataBatch::startup_room`]）。
+pub fn is_startup_room(batch: &DataBatch) -> bool {
+    batch.startup_room
+        && batch.phase == crate::data_interface::initialization_phase::DataPhase::Design
+}
+
+/// 把这个库排队中的那一行标成「启动房间落库」并放行它的挂起（只认 `Design` 相排队行）。
+pub fn mark_startup_room(queue: &mut [DataBatch], dbnum: u32) -> bool {
+    let Some(row) = queue.iter_mut().find(|b| {
+        b.dbnum == dbnum
+            && b.state == BatchState::Queued
+            && b.phase == crate::data_interface::initialization_phase::DataPhase::Design
+    }) else {
+        return false;
+    };
+    row.startup_room = true;
+    row.held = false;
+    true
 }
 
 /// FIFO 出队并冻结：取最早入队的那条排队项，转 `Running`，返回它的下标。
@@ -400,6 +465,8 @@ mod tests {
             state: BatchState::Queued,
             held: false,
             reinit_requested: false,
+            startup_essential: false,
+            startup_room: false,
         }
     }
 
@@ -960,6 +1027,8 @@ mod tests {
                 state: BatchState::Queued,
                 held: false,
                 reinit_requested: false,
+                startup_essential: false,
+                startup_room: false,
             },
             queued(7997, 1024, 1038),
         ];
@@ -1126,6 +1195,155 @@ mod tests {
             freeze_next_with_pause_exemptions(&mut queue, true, true, |_| false, |_| true, |_| true),
             NextDispatch::Idle,
             "挂起行有例外也不出队：放行挂起行是入队那一侧的事"
+        );
+    }
+
+    /// ADR-107：只有 Meta 库从没应用过的首载窗口算「必备首载」；Meta 的增量窗口、回退重建与设计库首载都不算。
+    #[test]
+    fn only_never_applied_meta_windows_are_essential_first_loads() {
+        use crate::data_interface::initialization_phase::DataPhase;
+        let meta = |start: i32, end: i32| DataBatch {
+            phase: DataPhase::Meta,
+            db_type: "SYST".into(),
+            ..queued(8191, start, end)
+        };
+        assert!(is_essential_first_load(&meta(1, 1512)));
+        assert!(!is_essential_first_load(&meta(1457, 1512)), "初始化过的库的增量窗口");
+        assert!(
+            !is_essential_first_load(&DataBatch {
+                intent: BatchIntent::Reinitialize,
+                ..meta(1, 1512)
+            }),
+            "回退重建"
+        );
+        assert!(!is_essential_first_load(&queued(8000, 1, 40)), "设计库首载");
+    }
+
+    /// ADR-110：「启动必做」只认 Meta 相的排队行——标上、放行挂起；设计库的行、在跑的行、队里没有的库都不认。
+    /// 标记不随后来的并入丢掉，放行了的挂起也不会被下一次重扫（`hold = true`）重新挂上；没标过的行新排出来
+    /// 不带标记。
+    #[test]
+    fn the_startup_mark_releases_held_meta_rows_and_survives_merges() {
+        use crate::data_interface::initialization_phase::DataPhase;
+        let meta_held = |dbnum: u32, start: i32, end: i32| DataBatch {
+            phase: DataPhase::Meta,
+            db_type: "SYST".into(),
+            ..held(dbnum, start, end)
+        };
+        let mut queue = vec![meta_held(8191, 1457, 1512), held(8000, 1, 40)];
+        assert!(mark_startup_essential(&mut queue, 8191));
+        assert!(queue[0].startup_essential && !queue[0].held, "标上并放行");
+        assert!(!mark_startup_essential(&mut queue, 8000), "设计库的行不认");
+        assert!(queue[1].held && !queue[1].startup_essential, "设计库照旧挂着");
+        assert!(!mark_startup_essential(&mut queue, 9999), "队里没有的库");
+
+        // 后来的重扫（hold = true）并进这一行：右端推高，标记还在，也不重新挂起。
+        let outcome = enqueue(
+            &mut queue,
+            8191,
+            "SYST",
+            1456,
+            1515,
+            1512,
+            None,
+            true,
+            BatchIntent::ApplyWindow,
+            false,
+            DataPhase::Meta,
+            1,
+        );
+        assert_eq!(outcome, Enqueued::Merged);
+        assert_eq!((queue[0].start_sesno, queue[0].end_sesno), (1457, 1515));
+        assert!(queue[0].startup_essential && !queue[0].held);
+
+        // 在跑的那一行不认：它已经出队了。
+        let mut running = vec![DataBatch {
+            state: BatchState::Running,
+            ..meta_held(8191, 1457, 1512)
+        }];
+        assert!(!mark_startup_essential(&mut running, 8191));
+        assert!(!running[0].startup_essential);
+
+        // 没标过的行，新排出来不带标记，挂起照调用方给的来。
+        let mut fresh = Vec::new();
+        enqueue(
+            &mut fresh,
+            8190,
+            "COMM",
+            0,
+            1,
+            0,
+            None,
+            true,
+            BatchIntent::ApplyWindow,
+            false,
+            DataPhase::Meta,
+            1,
+        );
+        assert!(!fresh[0].startup_essential && fresh[0].held);
+    }
+
+    #[test]
+    fn the_startup_room_mark_releases_held_design_rows_and_survives_merges() {
+        use crate::data_interface::initialization_phase::DataPhase;
+        let meta_held = DataBatch {
+            phase: DataPhase::Meta,
+            db_type: "SYST".into(),
+            ..held(8191, 1, 10)
+        };
+        let mut queue = vec![meta_held, held(7997, 0, 50)];
+        assert!(!mark_startup_room(&mut queue, 8191), "Meta 行不认 startup_room");
+        assert!(mark_startup_room(&mut queue, 7997));
+        assert!(queue[1].startup_room && !queue[1].held, "含房 Design 应放行挂起");
+        assert!(is_startup_room(&queue[1]));
+
+        let outcome = enqueue(
+            &mut queue,
+            7997,
+            "DESI",
+            0,
+            55,
+            50,
+            None,
+            true,
+            BatchIntent::ApplyWindow,
+            false,
+            DataPhase::Design,
+            2,
+        );
+        assert_eq!(outcome, Enqueued::Merged);
+        assert!(queue[1].startup_room && !queue[1].held, "重扫合并后不应重新挂起");
+    }
+
+    /// ADR-108：只有人工点名的 Meta 重新解析算；回退检测排出来的 Meta 重建、设计库的人工重新解析与
+    /// Meta 首载都不算。
+    #[test]
+    fn only_manual_meta_reinitializations_count_as_manual_meta_reinit() {
+        use crate::data_interface::initialization_phase::DataPhase;
+        let meta_reinit = |requested: bool| DataBatch {
+            phase: DataPhase::Meta,
+            db_type: "SYST".into(),
+            intent: BatchIntent::Reinitialize,
+            reinit_requested: requested,
+            ..queued(8191, 1, 1512)
+        };
+        assert!(is_manual_meta_reinit(&meta_reinit(true)));
+        assert!(!is_manual_meta_reinit(&meta_reinit(false)), "回退检测排出来的重建");
+        assert!(
+            !is_manual_meta_reinit(&DataBatch {
+                intent: BatchIntent::Reinitialize,
+                reinit_requested: true,
+                ..queued(7997, 1, 40)
+            }),
+            "设计库的人工重新解析"
+        );
+        assert!(
+            !is_manual_meta_reinit(&DataBatch {
+                phase: DataPhase::Meta,
+                db_type: "SYST".into(),
+                ..queued(8191, 1, 1512)
+            }),
+            "Meta 首载归 is_essential_first_load"
         );
     }
 

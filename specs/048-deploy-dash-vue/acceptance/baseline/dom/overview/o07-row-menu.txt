@@ -1,0 +1,27 @@
+# #pop
+<div class="pop" id="pop" role="menu" style="left:#px;top:#px">
+  <button class="pop-item" data-pop-act="log" data-svc="backend" role="menuitem" type="button">
+    <svg aria-hidden="true" class="ico">
+      <use href="#i-file">
+    "看日志"
+  <button class="pop-item" data-pop-act="open-web" data-svc="backend" role="menuitem" type="button">
+    <svg aria-hidden="true" class="ico">
+      <use href="#i-ext">
+    "打开网页"
+  <button class="pop-item" data-pop-act="restart" data-svc="backend" role="menuitem" type="button">
+    <svg aria-hidden="true" class="ico">
+      <use href="#i-restart">
+    "重启"
+  <button class="danger pop-item" data-pop-act="stop" data-svc="backend" role="menuitem" type="button">
+    <svg aria-hidden="true" class="ico">
+      <use href="#i-square">
+    "停止…"
+  <div class="pop-sep">
+  <button class="pop-item" data-pop-act="config" data-svc="backend" role="menuitem" type="button">
+    <svg aria-hidden="true" class="ico">
+      <use href="#i-gear">
+    "设置…"
+  <button class="pop-item" data-pop-act="upgrade" data-svc="backend" role="menuitem" type="button">
+    <svg aria-hidden="true" class="ico">
+      <use href="#i-upgrade">
+    "版本与升级…"

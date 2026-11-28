@@ -256,6 +256,44 @@ impl Parser<'_> {
     }
 }
 
+/// `/api/v1/health` 里必备数据那一格（`essential_data`，ADR-110）：后端每次启动都要把 SYST 等库入到文件的最新会话，
+/// 这一格说入完了没有。老后端没有这一格：三样都是空的。面板和只看驱动共用这一份解析。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EssentialSnap {
+    /// `ready` / `loading` / `failed` / `off`；空串 = 后端没报。
+    pub verdict: String,
+    /// 后端给的那句原因，最多留 600 字。
+    pub reason: String,
+    /// 逐库的计数；这种形态不入库（`off`）时后端不报数。
+    pub counts: Option<crate::model::EssentialCounts>,
+}
+
+impl EssentialSnap {
+    /// 原因最多留多少字：后端会把十几个库逐个点名，全留着状态快照太胖。
+    pub const REASON_MAX_CHARS: usize = 600;
+
+    pub fn from_health(j: &Json) -> Self {
+        let ed = j.get("essential_data");
+        if ed.is_null() {
+            return Self::default();
+        }
+        let num = |key: &str| ed.get(key).u64().map(|n| n as u32);
+        let counts = num("total").map(|total| crate::model::EssentialCounts {
+            total,
+            reached: num("reached").unwrap_or(0),
+            failed: num("failed").unwrap_or(0),
+            behind: num("behind").unwrap_or(0),
+        });
+        Self { verdict: ed.get("verdict").text(), reason: ed.get("reason").text().chars().take(Self::REASON_MAX_CHARS).collect(), counts }
+    }
+
+    pub fn apply(&self, h: &mut crate::model::BackendHealth) {
+        h.essential_verdict = self.verdict.clone();
+        h.essential_reason = self.reason.clone();
+        h.essential_counts = self.counts;
+    }
+}
+
 /// `/api/v1/health` 里房间参照模型那一节。面板和只看驱动共用这一份解析。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RoomSnap {
@@ -1203,6 +1241,44 @@ mod tests {
         assert_eq!(note(r#"{"batch":null,"warnings":[]}"#), "后端没有给出原因");
     }
 
+    /// 必备数据那一格（ADR-110）：结论、原因、计数三样都读得出来；老后端没有这一格时三样都是空的；这种形态不入库（off）时
+    /// 后端不报数；太长的原因只留前 600 字；后端多给的格子（逐库清单、读不出头的文件）不碍事。
+    #[test]
+    fn parses_essential_data_and_tolerates_backends_without_it() {
+        let failed = r#"{"status":"degraded","blocking_conditions":["essential_data"],"essential_data":{
+            "verdict":"failed","reason":"DICT 5100：入库失败 3 次，已停止自动重试：文件被占用",
+            "settled_at":"2026-11-26T21:30:00+08:00","waited_ms":70635,
+            "total":17,"reached":16,"failed":1,"behind":0,
+            "libraries":[{"dbnum":5100,"db_type":"DICT","state":"failed","attempts":3}],"unreadable_files":[]}}"#;
+        let snap = EssentialSnap::from_health(&Json::parse(failed).unwrap());
+        assert_eq!(snap.verdict, "failed");
+        assert!(snap.reason.contains("DICT 5100") && snap.reason.contains("已停止自动重试"));
+        assert_eq!(snap.counts, Some(crate::model::EssentialCounts { total: 17, reached: 16, failed: 1, behind: 0 }));
+        let mut health = crate::model::BackendHealth::default();
+        snap.apply(&mut health);
+        assert_eq!((health.essential_verdict.as_str(), health.essential_counts.map(|c| c.reached)), ("failed", Some(16)));
+        assert_eq!(health.essential_reason, snap.reason);
+
+        let loading = r#"{"essential_data":{"verdict":"loading","reason":"还在入库：SYST 8191（running）","settled_at":null,"waited_ms":null,"total":17,"reached":3,"failed":0,"behind":0,"libraries":[]}}"#;
+        let snap = EssentialSnap::from_health(&Json::parse(loading).unwrap());
+        assert_eq!((snap.verdict.as_str(), snap.counts.map(|c| (c.total, c.reached))), ("loading", Some((17, 3))));
+
+        // 老后端：健康接口里没有这一格。
+        let old = EssentialSnap::from_health(&Json::parse(r#"{"status":"ok","queue_paused":false}"#).unwrap());
+        assert_eq!(old, EssentialSnap::default());
+        assert!(old.verdict.is_empty() && old.reason.is_empty() && old.counts.is_none());
+
+        // 读透形态不入库：只有结论和一句缘由，没有数。
+        let off = EssentialSnap::from_health(&Json::parse(r#"{"essential_data":{"verdict":"off","reason":"读透形态不入库，必备数据直接读库文件"}}"#).unwrap());
+        assert_eq!((off.verdict.as_str(), off.counts), ("off", None));
+
+        // 原因太长：只留前 600 字（按字数，不按字节）。
+        let long = format!(r#"{{"essential_data":{{"verdict":"failed","reason":"{}","total":1,"reached":0}}}}"#, "库".repeat(900));
+        let snap = EssentialSnap::from_health(&Json::parse(&long).unwrap());
+        assert_eq!(snap.reason.chars().count(), EssentialSnap::REASON_MAX_CHARS);
+        assert_eq!(snap.counts, Some(crate::model::EssentialCounts { total: 1, reached: 0, failed: 0, behind: 0 }));
+    }
+
     #[test]
     fn parses_room_build_and_normalizes_startup_pending() {
         let raw = r#"{
@@ -1754,5 +1830,55 @@ mod tests {
         for _ in 0..8 {
             assert_eq!(w.step(&snap("ready", "g1", false, None)), RoomWatch::Wait);
         }
+    }
+}
+
+/// 「重新初始化必备数据」的回执（`POST /api/v1/project/meta/reinitialize`，与 `/update/execute` 同形）说成一句：
+/// 排上了哪几个库、被阻断的库与原因。排上的行在「增量任务」页看进度。
+pub fn reinit_meta_message(body: &str) -> String {
+    let Ok(j) = Json::parse(body) else {
+        return "已交给后端重新初始化必备数据".to_string();
+    };
+    let mut queued: Vec<u64> = ["enqueued", "merged", "already_covered"]
+        .iter()
+        .flat_map(|key| j.get(key).arr().iter().filter_map(|row| row.get("dbnum").u64()))
+        .collect();
+    queued.sort_unstable();
+    queued.dedup();
+    let blocked: Vec<String> = j
+        .get("blocked")
+        .arr()
+        .iter()
+        .map(|row| {
+            let dbnum = row.get("dbnum").u64().map_or_else(|| "?".to_string(), |d| d.to_string());
+            format!("库 {dbnum}：{}", row.get("reason").text())
+        })
+        .collect();
+    let mut parts = Vec::new();
+    if queued.is_empty() {
+        parts.push("没有排上任何库".to_string());
+    } else {
+        let list = queued.iter().map(u64::to_string).collect::<Vec<_>>().join("、");
+        parts.push(format!("已排进数据队列：库 {list}，进度看「增量任务」"));
+    }
+    if !blocked.is_empty() {
+        parts.push(format!("被阻断：{}", blocked.join("；")));
+    }
+    parts.join("；")
+}
+
+#[cfg(test)]
+mod reinit_meta_tests {
+    use super::reinit_meta_message;
+
+    #[test]
+    fn a_reinit_meta_receipt_reads_as_one_sentence() {
+        let body = r#"{"enqueued":[{"dbnum":8191},{"dbnum":8190}],"merged":[{"dbnum":8001}],"already_covered":[],"blocked":[{"dbnum":8002,"reason":"库类型变更"}],"warnings":[]}"#;
+        assert_eq!(
+            reinit_meta_message(body),
+            "已排进数据队列：库 8001、8190、8191，进度看「增量任务」；被阻断：库 8002：库类型变更"
+        );
+        assert_eq!(reinit_meta_message(r#"{"enqueued":[]}"#), "没有排上任何库");
+        assert_eq!(reinit_meta_message("not json"), "已交给后端重新初始化必备数据");
     }
 }

@@ -413,8 +413,8 @@ function Get-StackConfig([string]$Path) {
     Assert-Type $guard 'guard' 'wait_lock_file' 'string'
 
     $timeouts = Get-Opt $raw 'timeouts'
-    Assert-KnownKeys $timeouts 'timeouts' @('database_sec', 'backend_sec', 'rs_server_sec', 'storage_version_sec', 'frontend_sec', 'init_sec', 'stop_sec')
-    foreach ($k in 'database_sec', 'backend_sec', 'rs_server_sec', 'storage_version_sec', 'frontend_sec', 'init_sec', 'stop_sec') {
+    Assert-KnownKeys $timeouts 'timeouts' @('database_sec', 'backend_sec', 'essential_sec', 'rs_server_sec', 'storage_version_sec', 'frontend_sec', 'init_sec', 'stop_sec')
+    foreach ($k in 'database_sec', 'backend_sec', 'essential_sec', 'rs_server_sec', 'storage_version_sec', 'frontend_sec', 'init_sec', 'stop_sec') {
         Assert-Type $timeouts 'timeouts' $k 'int'
         $seconds = Get-Opt $timeouts $k
         if ($null -ne $seconds -and $seconds -lt 1) { Stop-Stack "配置$(Get-LineText 'timeouts' $k)[timeouts] $k 要写成不小于 1 的整数（单位是秒），现在是「$seconds」" 2 }
@@ -538,6 +538,8 @@ function Get-StackConfig([string]$Path) {
         Timeouts = @{
             DatabaseSec = [int](Get-Opt $timeouts 'database_sec' 30)
             BackendSec = [int](Get-Opt $timeouts 'backend_sec' 180)
+            # 后端起好之后，等必备数据（SYST 等）入库出结论最多等多久；到点还在入库，按没有全部入库报。
+            EssentialSec = [int](Get-Opt $timeouts 'essential_sec' 300)
             RsServerSec = [int](Get-Opt $timeouts 'rs_server_sec' 120)
             StorageVersionSec = [int](Get-Opt $timeouts 'storage_version_sec' 180)
             FrontendSec = [int](Get-Opt $timeouts 'frontend_sec' 90)
@@ -1424,7 +1426,7 @@ function Get-BackendConfigKeys($Cfg) {
         http_api_addr = $bind
         server_release_ip = $bind
         # 后端代码自己的缺省是「启动时自动初始化没初始化过的库」。入口明确写成不自动，
-        # 除非配置里 [init] auto_new = true。
+        # 除非配置里 [init] auto_new = true。系统库、字典库不受这一项管，后端启动总会把它们放进库里（ADR-107）。
         auto_initialize_new_dbnums = $Cfg.Init.AutoNew
         # 节点生成时库里缺数据，人确认之后把整库排进入库队列（[init] on_node_generate）
         node_generate_data_ingest = $Cfg.Init.OnNodeGenerate
@@ -2658,6 +2660,183 @@ function Show-StorageVersionAdvice($Cfg, $Sv) {
     }
 }
 
+# ─────────────────────────── 必备数据（SYST 等）入库 ───────────────────────────
+# 后端每次启动都要把必备数据库（SYST / DICT / COMM / MISC / GLB / GLOB）入到文件的最新会话，结论写在健康检查的
+# essential_data 一格里。没有全部入库，这一套不算起好——服务照常开着，但入口要说出来（up 退出码 4、冒烟多一项）。
+
+# 把一个值读成整数；空的、不是数的都算 0。
+function ConvertTo-EssentialInt($Value) {
+    $n = 0
+    if ($null -ne $Value) { [void][int]::TryParse("$Value", [ref]$n) }
+    return $n
+}
+
+# 逐库状态的说法。
+function Get-EssentialStateText([string]$State) {
+    if ($State -eq 'current') { return '已是最新' }
+    if ($State -eq 'queued') { return '在排队' }
+    if ($State -eq 'running') { return '正在入库' }
+    if ($State -eq 'retrying') { return '没入成（入库失败或文件读不出），等自动重试' }
+    if ($State -eq 'failed') { return '入库失败' }
+    if ($State -eq 'unreadable') { return '文件读不出' }
+    if ($State -eq 'behind') { return '启动之后文件又有新会话，还没跟上' }
+    return $State
+}
+
+# 一个库的一行：是哪个库、什么状态、库里到哪个会话、要到哪个会话、原因。
+function Format-EssentialLibrary($Lib) {
+    $text = "$($Lib.DbType) $($Lib.Dbnum)"
+    if ($Lib.File) { $text += "（$($Lib.File)）" }
+    $text += "：$(Get-EssentialStateText $Lib.State)，库里到会话 $($Lib.Applied)"
+    # 文件一次都没读出来过的库不知道该入到哪个会话（后端报 0）。
+    if ($Lib.Target -gt 0) { $text += "，要到 $($Lib.Target)" } else { $text += '，要到哪个会话还不知道（文件没读出来）' }
+    if ($Lib.Attempts -gt 0) { $text += "，试过 $($Lib.Attempts) 次" }
+    if ($Lib.Reason) { $text += "；$(Limit-Text $Lib.Reason 200)" }
+    return $text
+}
+
+# 归类（Kind）：
+#   ready    全部入库                      loading  还在入库，后端的这一步还没出结论
+#   failed   没有全部入库（有库读不动、入库失败，或后端等到上限还没入完）
+#   off      这种形态不入库（数据直接读库文件），这一步不适用
+#   absent   后端的健康检查里没有这一格（老一版的后端）
+#   setup    后端在设置模式                unknown  后端没有应答，或者这一格的写法不认识
+# Open 是还没到位的库（状态不是 current / behind）；Syst 是 SYST 库的水位那半句。
+function Get-EssentialDataKind($Health) {
+    $out = @{
+        Kind = 'unknown'; Text = '后端没有应答'; Reason = ''; Verdict = ''
+        Total = 0; Reached = 0; Failed = 0; Behind = 0; WaitedMs = $null; SettledAt = ''
+        Libraries = @(); Open = @(); Syst = ''; WaitedSec = 0
+    }
+    if ($null -eq $Health) { return $out }
+    if ([string](Get-Prop $Health 'mode') -eq 'setup') { $out.Kind = 'setup'; $out.Text = '后端在设置模式（配置还没填完）'; return $out }
+    $ed = Get-Prop $Health 'essential_data'
+    if ($null -eq $ed) { $out.Kind = 'absent'; $out.Text = '后端的健康检查里没有必备数据这一格（老一版的后端）'; return $out }
+    $out.Verdict = [string](Get-Prop $ed 'verdict')
+    $out.Reason = [string](Get-Prop $ed 'reason')
+    $out.Total = ConvertTo-EssentialInt (Get-Prop $ed 'total')
+    $out.Reached = ConvertTo-EssentialInt (Get-Prop $ed 'reached')
+    $out.Failed = ConvertTo-EssentialInt (Get-Prop $ed 'failed')
+    $out.Behind = ConvertTo-EssentialInt (Get-Prop $ed 'behind')
+    $out.WaitedMs = Get-Prop $ed 'waited_ms'
+    $out.SettledAt = [string](Get-Prop $ed 'settled_at')
+    $libraries = New-Object System.Collections.ArrayList
+    foreach ($item in @(Get-Prop $ed 'libraries' | Where-Object { $null -ne $_ })) {
+        [void]$libraries.Add(@{
+            Dbnum = ConvertTo-EssentialInt (Get-Prop $item 'dbnum')
+            DbType = [string](Get-Prop $item 'db_type')
+            Project = [string](Get-Prop $item 'project')
+            File = [string](Get-Prop $item 'file')
+            Target = ConvertTo-EssentialInt (Get-Prop $item 'target_sesno')
+            FileSesno = ConvertTo-EssentialInt (Get-Prop $item 'file_sesno')
+            Applied = ConvertTo-EssentialInt (Get-Prop $item 'applied_sesno')
+            State = [string](Get-Prop $item 'state')
+            Attempts = ConvertTo-EssentialInt (Get-Prop $item 'attempts')
+            Reason = [string](Get-Prop $item 'reason')
+        })
+    }
+    $out.Libraries = @($libraries.ToArray())
+    $out.Open = @($out.Libraries | Where-Object { $_.State -ne 'current' -and $_.State -ne 'behind' })
+    $syst = @($out.Libraries | Where-Object { $_.DbType -eq 'SYST' }) | Select-Object -First 1
+    if ($null -ne $syst) { $out.Syst = "SYST $($syst.Dbnum) 到会话 $($syst.Applied)" }
+    if ($out.Verdict -eq 'ready') {
+        $out.Kind = 'ready'
+        $out.Text = "$($out.Total) 个库都入到了文件的最新会话"
+        if ($out.Syst) { $out.Text += "（$($out.Syst)）" }
+        if ($out.Behind -gt 0) { $out.Text += "；其中 $($out.Behind) 个启动之后文件又有新会话，还没跟上（增量同步关着就停在这，不算没入库）" }
+    } elseif ($out.Verdict -eq 'loading') {
+        $out.Kind = 'loading'
+        if ($out.Total -gt 0) { $out.Text = "还在入库：$($out.Total) 个库里到了 $($out.Reached) 个" } else { $out.Text = '还在入库：后端还没扫完工程目录' }
+    } elseif ($out.Verdict -eq 'failed') {
+        $out.Kind = 'failed'
+        $out.Text = "没有全部入库：$($out.Total) 个库里到了 $($out.Reached) 个"
+    } elseif ($out.Verdict -eq 'off') {
+        $out.Kind = 'off'
+        $out.Text = '这种形态不入库'
+        if ($out.Reason) { $out.Text += "（$($out.Reason)）" }
+    } else {
+        $out.Text = "后端报的结论不认识（essential_data.verdict = 「$($out.Verdict)」）"
+    }
+    return $out
+}
+
+# 问一次后端的健康检查，返回上面那个归类。
+function Get-EssentialDataState($Cfg) {
+    $r = Invoke-StackHttp 'GET' ((Get-BackendUrl $Cfg) + '/api/v1/health') '' 8
+    return (Get-EssentialDataKind (ConvertFrom-JsonSafe $r.Body))
+}
+
+# 这一步算不算过。不拦的：全部入库；不适用（这种形态不入库）；老后端没有这一格（没法核对）；设置模式（还没有数据可入）。
+# 没过的：没有全部入库；等到点还在入库；问不到。
+function Test-EssentialDataOk($Ed) {
+    return ($Ed.Kind -eq 'ready' -or $Ed.Kind -eq 'off' -or $Ed.Kind -eq 'absent' -or $Ed.Kind -eq 'setup')
+}
+
+# 等必备数据出结论。只有「还在入库」和「后端一时没应答」才等，最多等 [timeouts] essential_sec 秒；别的马上回。
+# 返回 Get-EssentialDataKind 的那个归类，另加 WaitedSec（等了几秒）。
+function Wait-EssentialData($Cfg, $State) {
+    $started = Get-Date
+    $deadline = $started.AddSeconds($Cfg.Timeouts.EssentialSec)
+    $said = $false
+    while ($true) {
+        $ed = Get-EssentialDataState $Cfg
+        $ed.WaitedSec = [int]((Get-Date) - $started).TotalSeconds
+        if ($ed.Kind -ne 'loading' -and $ed.Kind -ne 'unknown') { return $ed }
+        if ((Get-Date) -ge $deadline) { return $ed }
+        if (-not $said) { Say "  等必备数据（SYST 等）入库（现在：$($ed.Text)；最多等 $($Cfg.Timeouts.EssentialSec) 秒）…"; $said = $true }
+        $guard = Test-Guards $Cfg $State
+        if ($guard) { Stop-OnGuard $Cfg $guard }
+        Start-Sleep -Seconds 1
+    }
+}
+
+# 把必备数据的结论说出来。过了是一行绿字（几个库、SYST 的水位）；没过说清是哪个库、为什么、下一步。
+function Show-EssentialData($Cfg, $Ed) {
+    if ($Ed.Kind -eq 'ready') {
+        $waited = ''
+        if ($Ed.WaitedSec -ge 1) { $waited = "（等了 $($Ed.WaitedSec) 秒）" }
+        Say "  ✓ 必备数据已入库${waited}：$($Ed.Text)" 'Green'
+        return
+    }
+    if ($Ed.Kind -eq 'off') { Say "  必备数据：$($Ed.Text)。这一步不适用。"; return }
+    if ($Ed.Kind -eq 'absent') { Say "  必备数据：$($Ed.Text)，入口没法核对，跳过这一步。" 'Yellow'; return }
+    if ($Ed.Kind -eq 'setup') { Say "  必备数据：$($Ed.Text)，这时候还没有数据可入。"; return }
+    Say ''
+    if ($Ed.Kind -eq 'failed') { Say '✗ 必备数据（SYST 等）没有全部入库。' 'Red' }
+    elseif ($Ed.Kind -eq 'loading') { Say "✗ 必备数据（SYST 等）还在入库，等了 $($Ed.WaitedSec) 秒没有等到结论。" 'Red' }
+    else { Say '✗ 必备数据（SYST 等）有没有入库，问不到。' 'Red' }
+    Say "  查的是：GET $(Get-BackendUrl $Cfg)/api/v1/health 的 essential_data 一格（后端每次启动都要把这些库入到文件的最新会话）"
+    Say "  结果：$($Ed.Text)"
+    if ($Ed.Reason) { Say "  后端说：$(Limit-Text $Ed.Reason 600)" }
+    $open = @($Ed.Open)
+    foreach ($lib in @($open | Select-Object -First 12)) { Say "    · $(Format-EssentialLibrary $lib)" }
+    if ($open.Count -gt 12) { Say "    · ……还有 $($open.Count - 12) 个，全部见 stack status -Json 的 essential 一节" }
+    if ($Ed.Kind -eq 'failed') {
+        Say '  下一步：照上面的原因修好（库文件被别的程序占着就先放开，文件坏了就换回好的），然后在部署面板的「项目管理」页点' 'Yellow'
+        Say '          「重新初始化」，或者 stack down 再 stack up。其余服务照常开着；要读这些库的功能在入库之前可能不全。' 'Yellow'
+    } elseif ($Ed.Kind -eq 'loading') {
+        Say '  下一步：它还在入库，没有被打断。过一会儿运行 stack status 或 stack smoke 再看。' 'Yellow'
+        Say '          每次都等不到：在 stack.toml 里加一节 [timeouts]，写 essential_sec = 900，让入口多等一会儿。' 'Yellow'
+    } else {
+        Say '  下一步：运行 stack status 看后端是不是正常；正常之后运行 stack smoke，第 0 层会再核对这一项。' 'Yellow'
+    }
+}
+
+# status 的表下面那一行（后端报了这一格才有）。
+function Show-EssentialStatusLine($Ed) {
+    $color = 'Green'
+    if ($Ed.Kind -eq 'loading') { $color = 'Yellow' }
+    elseif ($Ed.Kind -eq 'failed') { $color = 'Red' }
+    elseif ($Ed.Kind -eq 'off') { $color = 'DarkGray' }
+    Say "  必备数据（SYST 等）：$($Ed.Text)" $color
+    if ($Ed.Kind -ne 'failed' -and $Ed.Kind -ne 'loading') { return }
+    if ($Ed.Kind -eq 'failed' -and $Ed.Reason) { Say "    后端说：$(Limit-Text $Ed.Reason 600)" $color }
+    $open = @($Ed.Open)
+    foreach ($lib in @($open | Select-Object -First 12)) { Say "    · $(Format-EssentialLibrary $lib)" $color }
+    if ($open.Count -gt 12) { Say "    · ……还有 $($open.Count - 12) 个，全部见 stack status -Json 的 essential 一节" $color }
+    if ($Ed.Kind -eq 'failed') { Say '    下一步：修好原因后在部署面板的「项目管理」页点「重新初始化」，或者 stack down 再 stack up。' 'Yellow' }
+}
+
 # 这些占着端口的进程里，有没有本套记下的那个进程或它真正的子进程（nginx 的监听可能挂在子进程名下）。
 function Test-PortOwnedBy($Owners, [int]$ProcessId, [string]$Ticks = '') {
     if (@($Owners).Count -eq 0) { return $false }
@@ -3254,7 +3433,10 @@ function Wait-RoomInitReady($Cfg) {
     $said = $false
     while ($true) {
         $r = Invoke-StackHttp 'GET' ((Get-BackendUrl $Cfg) + '/api/v1/health') '' 8
-        $room = Get-RoomInitState (ConvertFrom-JsonSafe $r.Body)
+        $healthJson = ConvertFrom-JsonSafe $r.Body
+        $room = Get-RoomInitState $healthJson
+        $qp = Get-Prop $healthJson 'queue_paused'
+        $room['QueuePaused'] = if ($null -eq $qp) { $null } else { [bool]$qp }
         if ($room.ExplicitBlocked -or $room.Status -eq 'blocked') { return $room }
         $waiting = ($room.ExplicitLoading -or $room.Status -eq 'loading' -or $room.EdgeRecomputeInFlight)
         if (-not $waiting) { return $room }
@@ -3369,103 +3551,131 @@ function Invoke-Init($Cfg, $State, [int[]]$Dbnums, [switch]$AllowDegradedRooms) 
     }
     # 留 5 秒的余地：后端记的完成时间和这里的钟可能差一点。
     $requestedAt = (Get-Date).AddSeconds(-5)
-    if ($need.Count -eq 0) {
-        Say '  都已经初始化过了，不重复做。'
-    } else {
-        $roomGate = Wait-RoomInitReady $Cfg
-        if ($roomGate.ExplicitBlocked -or $roomGate.Status -eq 'blocked') {
-            $why = [string]$roomGate.Reason
-            if (-not $why) { $why = '没有给出原因' }
-            Say "  ✗ 房间参照模型初始化未通过（$why）。" 'Red'
-            foreach ($p in @($roomGate.Problems)) { if ($p) { Say "    · $p" 'Red' } }
-            Say '  请先排查问题后运行 stack rooms-rebuild 重新初始化房间模型。' 'Yellow'
-            Stop-Stack '房间模型初始化未通过，禁止执行库初始化' 4
-        }
-        if ($roomGate.Status -eq 'degraded' -and -not $AllowDegradedRooms) {
-            Say '  房间模型存在缺口，未确认前不初始化库。' 'Yellow'
-            foreach ($p in @($roomGate.Problems)) { if ($p) { Say "    · $p" 'Yellow' } }
-            if (@($roomGate.Problems).Count -eq 0 -and $roomGate.Reason) { Say "    · $($roomGate.Reason)" 'Yellow' }
-            Say '  运行 stack rooms-rebuild 重新初始化房间模型，或确认缺口无影响后加 -AllowDegradedRooms 继续。' 'Yellow'
-            Stop-Stack '房间模型存在缺口，未确认前禁止执行库初始化' 4
-        }
-        if ($roomGate.Status -eq 'unsupported') {
-            $roomOff = [string]$roomGate.Reason
-            if (-not $roomOff) { $roomOff = '后端没有说明原因' }
-            Say "  提示：这个后端算不了房间（$roomOff），本次仅生成模型、不计算房间归属。" 'Yellow'
-        }
-        $body = '{"project":"' + $Cfg.Project.FolderName + '","dbnums":[' + ($need -join ',') + ']}'
-        if ($AllowDegradedRooms) {
-            $body = '{"project":"' + $Cfg.Project.FolderName + '","dbnums":[' + ($need -join ',') + '],"allow_degraded_rooms":true}'
-        }
-        $r = Invoke-StackHttp 'POST' ((Get-BackendUrl $Cfg) + '/api/v1/update/execute') $body 120
-        if (-not $r.Ok) { Stop-Stack "后端没有接受初始化请求（$($r.Error)）：$(Limit-Text $r.Body 300)" 4 }
-        $j = ConvertFrom-JsonSafe $r.Body
-        $enqueued = @(Get-Prop $j 'enqueued' | Where-Object { $null -ne $_ }).Count
-        Say "  已请求初始化库 $($need -join '、')：入队 $enqueued 个批次（系统库和字典库按后端的设计一并处理）"
-        $blocked = @()
-        foreach ($b in @(Get-Prop $j 'blocked')) {
-            if ($null -eq $b) { continue }
-            Say "  ✗ 库 $(Get-Prop $b 'dbnum') 被后端挡下：$(Limit-Text ([string](Get-Prop $b 'reason')) 200)" 'Red'
-            if ($need -contains [int](Get-Prop $b 'dbnum')) { $blocked += [int](Get-Prop $b 'dbnum') }
-        }
-        foreach ($w in @(Get-Prop $j 'warnings')) { if ($w) { Say "  后端提示：$(Limit-Text ([string]$w) 200)" 'Yellow' } }
-        if ($blocked.Count -gt 0) { Stop-Stack "库 $($blocked -join '、') 被后端挡下，没有初始化（原因见上）" 4 }
-        # 后端没有入队的库：这一次不会初始化，不等它们（以前会一直等到超时，再说一句「初始化还在跑」）。
-        $script:InitSkipped = @(Get-NotEnqueuedDbnums @(Get-Prop $j 'warnings') $need | ForEach-Object { $_.Dbnum })
-        if ($script:InitSkipped.Count -gt 0) {
-            Say "  ✗ 库 $($script:InitSkipped -join '、') 后端没有入队，这一次不会初始化（原因见上面的「后端提示」）。" 'Red'
-            Say '    后端只给「库文件在本项目目录里」的库排初始化：库文件在别的项目目录里的（MDB 里引用的外部库）、库文件不在的、库号不对的，都会这样。' 'Yellow'
-            $Dbnums = @($Dbnums | Where-Object { $script:InitSkipped -notcontains $_ })
-            if ($Dbnums.Count -eq 0) { return }
-            $list = @($Dbnums) -join '、'
-            Say "  其余点名的库（$list）照常等它们做完。"
-        }
-    }
-    $started = Get-Date
-    $deadline = $started.AddSeconds($Cfg.Timeouts.InitSec)
-    $lastNote = Get-Date
-    while ($true) {
-        $rows = Get-DbnumRows $Cfg
-        $done = ($null -ne $rows)
-        if ($done) {
-            foreach ($db in $Dbnums) {
-                $row = Get-DbnumRow $rows $db
-                if ($null -eq $row -or (Get-Prop $row 'initialized') -ne $true) { $done = $false }
+    $temporarilyResumed = $false
+    try {
+        if ($need.Count -eq 0) {
+            Say '  都已经初始化过了，不重复做。'
+        } else {
+            $roomGate = Wait-RoomInitReady $Cfg
+            if ($roomGate.ExplicitBlocked -or $roomGate.Status -eq 'blocked') {
+                $why = [string]$roomGate.Reason
+                if (-not $why) { $why = '没有给出原因' }
+                Say "  ✗ 房间参照模型初始化未通过（$why）。" 'Red'
+                foreach ($p in @($roomGate.Problems)) { if ($p) { Say "    · $p" 'Red' } }
+                Say '  请先排查问题后运行 stack rooms-rebuild 重新初始化房间模型。' 'Yellow'
+                Stop-Stack '房间模型初始化未通过，禁止执行库初始化' 4
+            }
+            if ($roomGate.Status -eq 'degraded' -and -not $AllowDegradedRooms) {
+                Say '  房间模型存在缺口，未确认前不初始化库。' 'Yellow'
+                foreach ($p in @($roomGate.Problems)) { if ($p) { Say "    · $p" 'Yellow' } }
+                if (@($roomGate.Problems).Count -eq 0 -and $roomGate.Reason) { Say "    · $($roomGate.Reason)" 'Yellow' }
+                Say '  运行 stack rooms-rebuild 重新初始化房间模型，或确认缺口无影响后加 -AllowDegradedRooms 继续。' 'Yellow'
+                Stop-Stack '房间模型存在缺口，未确认前禁止执行库初始化' 4
+            }
+            if ($roomGate.Status -eq 'unsupported') {
+                $roomOff = [string]$roomGate.Reason
+                if (-not $roomOff) { $roomOff = '后端没有说明原因' }
+                Say "  提示：这个后端算不了房间（$roomOff），本次仅生成模型、不计算房间归属。" 'Yellow'
+            }
+            # 部署面板建的站点缺省暂停批次队列（增量同步关）：命令行跑 stack init 若不临时恢复出队，
+            # 批次只会排在队里直到超时（0.1.53 已知问题）。这里与部署面板保持一致：初始化前先临时恢复，
+            # 无论成功或失败退出前都在 finally 里暂停回去；若队列本来就开着则不动它。
+            $queueWasPaused = if ($null -ne $roomGate.QueuePaused) {
+                $roomGate.QueuePaused -eq $true
+            } else {
+                $null -ne $health.Json -and (Get-Prop $health.Json 'queue_paused') -eq $true
+            }
+            if ($queueWasPaused) {
+                $resume = Invoke-StackHttp 'POST' ((Get-BackendUrl $Cfg) + '/api/v1/queue/resume') '{}' 30
+                if (-not $resume.Ok) {
+                    Stop-Stack "后端的任务队列处于暂停状态（增量同步关着），临时恢复出队失败（$($resume.Error)）：$(Limit-Text $resume.Body 200)。请先在部署面板打开「增量同步」或调用 POST /api/v1/queue/resume 后再运行 stack init" 4
+                }
+                $temporarilyResumed = $true
+                Say '  后端的任务队列处于暂停状态（增量同步关着）：先临时恢复出队，初始化完成后再暂停回去。' 'Yellow'
+            }
+            $body = '{"project":"' + $Cfg.Project.FolderName + '","dbnums":[' + ($need -join ',') + ']}'
+            if ($AllowDegradedRooms) {
+                $body = '{"project":"' + $Cfg.Project.FolderName + '","dbnums":[' + ($need -join ',') + '],"allow_degraded_rooms":true}'
+            }
+            $r = Invoke-StackHttp 'POST' ((Get-BackendUrl $Cfg) + '/api/v1/update/execute') $body 120
+            if (-not $r.Ok) { Stop-Stack "后端没有接受初始化请求（$($r.Error)）：$(Limit-Text $r.Body 300)" 4 }
+            $j = ConvertFrom-JsonSafe $r.Body
+            $enqueued = @(Get-Prop $j 'enqueued' | Where-Object { $null -ne $_ }).Count
+            Say "  已请求初始化库 $($need -join '、')：入队 $enqueued 个批次（系统库和字典库按后端的设计一并处理）"
+            $blocked = @()
+            foreach ($b in @(Get-Prop $j 'blocked')) {
+                if ($null -eq $b) { continue }
+                Say "  ✗ 库 $(Get-Prop $b 'dbnum') 被后端挡下：$(Limit-Text ([string](Get-Prop $b 'reason')) 200)" 'Red'
+                if ($need -contains [int](Get-Prop $b 'dbnum')) { $blocked += [int](Get-Prop $b 'dbnum') }
+            }
+            foreach ($w in @(Get-Prop $j 'warnings')) { if ($w) { Say "  后端提示：$(Limit-Text ([string]$w) 200)" 'Yellow' } }
+            if ($blocked.Count -gt 0) { Stop-Stack "库 $($blocked -join '、') 被后端挡下，没有初始化（原因见上）" 4 }
+            # 后端没有入队的库：这一次不会初始化，不等它们（以前会一直等到超时，再说一句「初始化还在跑」）。
+            $script:InitSkipped = @(Get-NotEnqueuedDbnums @(Get-Prop $j 'warnings') $need | ForEach-Object { $_.Dbnum })
+            if ($script:InitSkipped.Count -gt 0) {
+                Say "  ✗ 库 $($script:InitSkipped -join '、') 后端没有入队，这一次不会初始化（原因见上面的「后端提示」）。" 'Red'
+                Say '    后端只给「库文件在本项目目录里」的库排初始化：库文件在别的项目目录里的（MDB 里引用的外部库）、库文件不在的、库号不对的，都会这样。' 'Yellow'
+                $Dbnums = @($Dbnums | Where-Object { $script:InitSkipped -notcontains $_ })
+                if ($Dbnums.Count -eq 0) { return }
+                $list = @($Dbnums) -join '、'
+                Say "  其余点名的库（$list）照常等它们做完。"
             }
         }
-        if ($done -and (Test-BackendIdle $Cfg)) {
-            Say "  ✓ 初始化完成（$([int]((Get-Date) - $started).TotalSeconds) 秒）" 'Green'
-            foreach ($db in $Dbnums) {
-                $row = Get-DbnumRow $rows $db
-                Say "    库 $db：数据到会话 $(Get-Prop $row 'applied_sesno')（库文件最新 $(Get-Prop $row 'file_latest_sesno')）；模型 $(Get-Prop $row 'model_verdict')；现在从 $(Get-Prop $row 'model_source') 取模型"
+        $started = Get-Date
+        $deadline = $started.AddSeconds($Cfg.Timeouts.InitSec)
+        $lastNote = Get-Date
+        while ($true) {
+            $rows = Get-DbnumRows $Cfg
+            $done = ($null -ne $rows)
+            if ($done) {
+                foreach ($db in $Dbnums) {
+                    $row = Get-DbnumRow $rows $db
+                    if ($null -eq $row -or (Get-Prop $row 'initialized') -ne $true) { $done = $false }
+                }
             }
-            Confirm-RoomAlignment $Cfg $Dbnums
-            return
+            if ($done -and (Test-BackendIdle $Cfg)) {
+                Say "  ✓ 初始化完成（$([int]((Get-Date) - $started).TotalSeconds) 秒）" 'Green'
+                foreach ($db in $Dbnums) {
+                    $row = Get-DbnumRow $rows $db
+                    Say "    库 $db：数据到会话 $(Get-Prop $row 'applied_sesno')（库文件最新 $(Get-Prop $row 'file_latest_sesno')）；模型 $(Get-Prop $row 'model_verdict')；现在从 $(Get-Prop $row 'model_source') 取模型"
+                }
+                Confirm-RoomAlignment $Cfg $Dbnums
+                return
+            }
+            # 点名的库里有一个以失败收场：不用等到超时，马上把后端给的原因说出来。
+            if ($need.Count -gt 0) {
+                $failures = @(Get-FailedInitTasks $Cfg $need $requestedAt)
+                if ($failures.Count -gt 0) {
+                    Show-InitFailure $Cfg $failures
+                    Stop-Stack "库 $(@($failures | ForEach-Object { $_.Dbnum }) -join '、') 没有初始化成" 4 -Quiet
+                }
+            }
+            $check = Test-RecordedProcess $Cfg 'backend' $State['backend']
+            if (-not $check.Ours) {
+                Show-Failure $Cfg 'backend' 2 $total "初始化过程中后端退出了（$($check.Why)）" $State['backend'].log '看上面的输出；再运行 stack up 会把后端补起来并接着初始化'
+                Stop-Stack '初始化过程中后端退出了' 4
+            }
+            $guard = Test-Guards $Cfg $State
+            if ($guard) { Stop-OnGuard $Cfg $guard }
+            if ((Get-Date) -ge $deadline) {
+                Show-Failure $Cfg 'backend' 2 $total "等了 $($Cfg.Timeouts.InitSec) 秒，库 $list 还没初始化完" $State['backend'].log '初始化还在后端里跑着，没有被打断。过一会儿运行 stack smoke 再看，或可在部署面板看进度；库大的话把 [timeouts] init_sec 调大'
+                Stop-Stack "初始化在 $($Cfg.Timeouts.InitSec) 秒内没有完成" 4
+            }
+            if (((Get-Date) - $lastNote).TotalSeconds -ge 20) {
+                Say "  … 还在初始化（$([int]((Get-Date) - $started).TotalSeconds) 秒；后端内存 $(Get-ProcMemGb $State['backend'].pid) GB，可提交余量 $(Get-CommitFreeGb) GB）"
+                $lastNote = Get-Date
+            }
+            Start-Sleep -Seconds 2
         }
-        # 点名的库里有一个以失败收场：不用等到超时，马上把后端给的原因说出来。
-        if ($need.Count -gt 0) {
-            $failures = @(Get-FailedInitTasks $Cfg $need $requestedAt)
-            if ($failures.Count -gt 0) {
-                Show-InitFailure $Cfg $failures
-                Stop-Stack "库 $(@($failures | ForEach-Object { $_.Dbnum }) -join '、') 没有初始化成" 4 -Quiet
+    } finally {
+        if ($temporarilyResumed) {
+            $pause = Invoke-StackHttp 'POST' ((Get-BackendUrl $Cfg) + '/api/v1/queue/pause') '{}' 30
+            if ($pause.Ok) {
+                Say '  初始化结束：后端任务队列已暂停回去（增量同步仍为关）。' 'Yellow'
+            } else {
+                Say "  注意：后端任务队列未能自动暂停回去（$($pause.Error)）；若仍需关闭增量同步，请在部署面板手动关掉或调用 POST /api/v1/queue/pause。" 'Yellow'
             }
         }
-        $check = Test-RecordedProcess $Cfg 'backend' $State['backend']
-        if (-not $check.Ours) {
-            Show-Failure $Cfg 'backend' 2 $total "初始化过程中后端退出了（$($check.Why)）" $State['backend'].log '看上面的输出；再运行 stack up 会把后端补起来并接着初始化'
-            Stop-Stack '初始化过程中后端退出了' 4
-        }
-        $guard = Test-Guards $Cfg $State
-        if ($guard) { Stop-OnGuard $Cfg $guard }
-        if ((Get-Date) -ge $deadline) {
-            Show-Failure $Cfg 'backend' 2 $total "等了 $($Cfg.Timeouts.InitSec) 秒，库 $list 还没初始化完" $State['backend'].log '初始化还在后端里跑着，没有被打断。过一会儿运行 stack smoke 再看，或可在部署面板看进度；库大的话把 [timeouts] init_sec 调大'
-            Stop-Stack "初始化在 $($Cfg.Timeouts.InitSec) 秒内没有完成" 4
-        }
-        if (((Get-Date) - $lastNote).TotalSeconds -ge 20) {
-            Say "  … 还在初始化（$([int]((Get-Date) - $started).TotalSeconds) 秒；后端内存 $(Get-ProcMemGb $State['backend'].pid) GB，可提交余量 $(Get-CommitFreeGb) GB）"
-            $lastNote = Get-Date
-        }
-        Start-Sleep -Seconds 2
     }
 }
 
@@ -3500,7 +3710,13 @@ function Invoke-Up($Cfg) {
     $total = $names.Count
     $index = 0
     $pending = @()
+    $essential = $null
     foreach ($name in $names) {
+        # 后端起好之后、起下一个服务之前：等必备数据（SYST 等）入库出结论。没有全部入库不算起好，但不拦后面的服务。
+        if ($null -eq $essential -and $name -ne 'database' -and $name -ne 'backend') {
+            $essential = Wait-EssentialData $Cfg $state
+            Show-EssentialData $Cfg $essential
+        }
         $index += 1
         $title = Get-ServiceTitle $name
         $port = Get-ServicePort $Cfg $name
@@ -3610,6 +3826,11 @@ function Invoke-Up($Cfg) {
         Start-StackService $Cfg $state $name $index $total
         Wait-ServiceReady $Cfg $state $name $index $total
     }
+    # 后端后面没有别的服务（没配 rs-server 和前端）时，在这里等必备数据。
+    if ($null -eq $essential) {
+        $essential = Wait-EssentialData $Cfg $state
+        Show-EssentialData $Cfg $essential
+    }
 
     # plant-ui 网页版要知道 rs-server 在哪（见 Update-PlantUiWebConfig 上面的说明）。
     if ((Get-ServiceState $Cfg $state 'backend').State -eq 'ok') { Update-PlantUiWebConfig $Cfg }
@@ -3644,6 +3865,10 @@ function Invoke-Up($Cfg) {
     Show-StatusTable $rows
     Say ''
     Show-Urls $Cfg ($pending -notcontains (Get-ServiceTitle 'rs_server'))
+    $essentialBad = -not (Test-EssentialDataOk $essential)
+    if ($essentialBad) {
+        Say "必备数据（SYST 等）没有全部入库：$($essential.Text)（是哪个库、原因和下一步见上面「必备数据」那一段）。服务都照常开着。" 'Yellow'
+    }
     if ($pending.Count -gt 0) {
         Say "还没起的：$($pending -join '、')（原因和下一步见上面「先不起」那一段）。其余已经起好，可以照常用。" 'Yellow'
         Say '（因为还有服务没起，这次的退出码是 4；双击「开始」的窗口最后一行会用英文说 not everything is running，指的就是这件事。）' 'Yellow'
@@ -3654,6 +3879,10 @@ function Invoke-Up($Cfg) {
         Say "服务都起好了。但配置里 [init] dbnums 点名的库 $($skipped -join '、') 没有初始化：后端没有把它们入队（原因见上面的「后端提示」）。" 'Yellow'
         Say '下一步：核对库号，或者把它们从 [init] dbnums 里去掉。（因为点名的库没有全部初始化，这次的退出码是 4。）' 'Yellow'
         Stop-Stack "点名的库没有全部初始化：$($skipped -join '、')" 4 -Quiet
+    }
+    if ($essentialBad) {
+        Say '（因为必备数据没有全部入库，这次的退出码是 4；双击「开始」的窗口最后一行会用英文说 not everything is running，指的就是这件事。）' 'Yellow'
+        Stop-Stack "必备数据没有全部入库：$($essential.Text)" 4 -Quiet
     }
     Say '全部起好。看状态：stack status；检查：stack smoke；停：stack down。' 'Green'
 }
@@ -3943,10 +4172,41 @@ function New-StackStatusDocument($Cfg, $Rows, $Health) {
             dbnums_total = [int]$room.DbnumsTotal
         }
     }
+    # 必备数据（SYST 等）：后端报了这一格才有；老后端、设置模式、问不到时为 null。
+    $ed = Get-EssentialDataKind $Health
+    $essential = $null
+    if ($ed.Kind -eq 'ready' -or $ed.Kind -eq 'loading' -or $ed.Kind -eq 'failed' -or $ed.Kind -eq 'off') {
+        $libraries = New-Object System.Collections.ArrayList
+        foreach ($lib in @($ed.Libraries)) {
+            [void]$libraries.Add([ordered]@{
+                dbnum = [int]$lib.Dbnum
+                db_type = [string]$lib.DbType
+                file = [string]$lib.File
+                state = [string]$lib.State
+                target_sesno = [int]$lib.Target
+                file_sesno = [int]$lib.FileSesno
+                applied_sesno = [int]$lib.Applied
+                attempts = [int]$lib.Attempts
+                reason = [string]$lib.Reason
+            })
+        }
+        $essential = [ordered]@{
+            verdict = [string]$ed.Kind
+            ok = [bool](Test-EssentialDataOk $ed)
+            text = [string]$ed.Text
+            reason = [string]$ed.Reason
+            total = [int]$ed.Total
+            reached = [int]$ed.Reached
+            failed = [int]$ed.Failed
+            behind = [int]$ed.Behind
+            libraries = @($libraries.ToArray())
+        }
+    }
     return [ordered]@{
         name = [string]$Cfg.Name
         services = @($services.ToArray())
         rooms = $rooms
+        essential = $essential
     }
 }
 
@@ -4001,6 +4261,8 @@ function Invoke-Status($Cfg) {
     Show-StatusTable $rows
     $roomLine = Get-RoomInitState $healthJson
     if ($roomLine.Present) { Show-RoomStatusLine $roomLine }
+    $essentialLine = Get-EssentialDataKind $healthJson
+    if ($essentialLine.Kind -eq 'ready' -or $essentialLine.Kind -eq 'loading' -or $essentialLine.Kind -eq 'failed' -or $essentialLine.Kind -eq 'off') { Show-EssentialStatusLine $essentialLine }
     # 不正常的逐个说清楚：是哪个、查的是什么、结果、它自己最后输出了什么、下一步。
     foreach ($row in $bad) {
         if ($row.State -ne 'bad') { continue }
@@ -4151,6 +4413,22 @@ function Invoke-Smoke($Cfg, [int]$MaxLevel, [string]$NodeRef, [bool]$ForceNode =
                 elseif ($svs.Kind -eq 'newer') { $svWhy = '这份数据是更新的后端建的' }
                 elseif ($svs.Kind -eq 'upgrade-failed') { $svWhy = '上一次库升级没有全部成功' }
                 Add-Result 0 '库版本一致' $false "$($svs.Text)。$svWhy；rs-server 因此不起。怎么办：运行 stack status，照它说的选一种办法"
+            }
+            # 必备数据（SYST 等）：全部入库是 ✓；还在入库是「–」——等得到，不算没过；这种形态不入库、老后端没有这一格也是「–」；
+            # 没有全部入库、结论不认识才是 ✗。
+            $eds = Get-EssentialDataKind $j
+            if ($eds.Kind -eq 'ready') {
+                Add-Result 0 '必备数据已入库' $true $eds.Text
+            } elseif ($eds.Kind -eq 'loading') {
+                Add-Skip 0 '必备数据已入库' "$($eds.Text)。后端的这一步还没出结论，过一会儿再冒烟"
+            } elseif ($eds.Kind -eq 'off') {
+                Add-Skip 0 '必备数据已入库' "$($eds.Text)，这一项不适用"
+            } elseif ($eds.Kind -eq 'absent') {
+                Add-Skip 0 '必备数据已入库' "$($eds.Text)，没法核对"
+            } else {
+                $edWhy = $eds.Text
+                if ($eds.Reason) { $edWhy += "。后端说：$(Limit-Text $eds.Reason 300)" }
+                Add-Result 0 '必备数据已入库' $false "$edWhy。怎么办：修好原因后在部署面板「项目管理」页点「重新初始化」，或 stack down 再 stack up；逐库的情况见 stack status"
             }
             $auto = Get-Prop $j 'auto_initialize_new_dbnums'
             Add-Result 0 '启动时不自动初始化新库' ($auto -eq $Cfg.Init.AutoNew) "后端此刻的开关 auto_initialize_new_dbnums=$auto（配置 [init] auto_new=$($Cfg.Init.AutoNew)）"
@@ -4602,7 +4880,9 @@ stack $script:StackVersion —— 读一份配置，把数据库、后端、rs-s
 命令
   up        预检 → 生成各服务的配置 → 按 数据库、后端、rs-server、前端 的顺序起没起的，起一个查一个。
             已经在跑的不动；再跑一遍不会多起进程。
-            缺省不初始化任何库、不生成模型；配置里 [init] dbnums 点了名才初始化那几个库。
+            后端起好之后等必备数据（SYST 等系统库、字典库）入库：后端每次启动都会自己入，入口只等结论。
+            没有全部入库不算起好：其余服务照起，说出是哪个库、为什么，最后退出码 4。
+            缺省不初始化任何设计库、不生成模型；配置里 [init] dbnums 点了名才初始化那几个库。
               -NoInit      配置里点了名也不初始化，只起服务
               -AllowDegradedRooms
                            房间模型有缺口时仍按配置初始化。缺省遇到缺口就停下（退出码 4）
@@ -4613,8 +4893,8 @@ stack $script:StackVersion —— 读一份配置，把数据库、后端、rs-s
               -Force       后端正在忙也照停（它手上的活会停在半截，下次起来重做）
               -WhatIf      只列出会停哪些进程、怎么停，不真停（也可以写 -DryRun）
   status    一张表：每个服务的状态、端口、进程号、起的时间、内存、版本；不正常的说出原因和下一步。
-            后端在跑、并且报了房间参照模型时，表下面多一行房间状态。
-              -Json        同一份结果写成 JSON（原有字段都在，另加 rooms；没报房间状态时 rooms 为 null）
+            后端在跑、并且报了房间参照模型时，表下面多一行房间状态；报了必备数据时再多一行（没全部入库时逐库列出）。
+              -Json        同一份结果写成 JSON（原有字段都在，另加 rooms 和 essential；后端没报的那一节为 null）
   init      初始化点名的库：stack init 7997 8000（库号用空格或逗号隔开）。
             初始化 = 把这个库的全部元素解析进数据库，并生成这个库的模型；后端会把系统库和字典库
             一并处理。已经初始化过的库不重复做。服务要先起好。
@@ -4625,7 +4905,7 @@ stack $script:StackVersion —— 读一份配置，把数据库、后端、rs-s
             让后端重新计算房间参照模型，并等到就绪或报出失败。
             已经有一次在跑时接着看进度。后端算不了房间（编译时没带房间特性）时说明原因并退出。
   smoke     冒烟，三层：
-              第 0 层  各个服务在跑并通过检查；后端健康、读得到工程目录、库版本一致；
+              第 0 层  各个服务在跑并通过检查；后端健康、读得到工程目录、库版本一致、必备数据已入库；
                        plant-ui 首页；rs-server 的接口和元数据网页，它的 plant-ui 网页包认不认 assets_url
               第 1 层  模型树有根（直接读 E3D 库文件，不用初始化）
               第 2 层  取到一个模型（记录 + 网格）。缺省只在已经初始化过的库里取，不触发任何生成；
@@ -4654,7 +4934,10 @@ stack $script:StackVersion —— 读一份配置，把数据库、后端、rs-s
   · 后端的配置（DbOption.toml）从模板生成一次，只改入口管的那十几个键，其余照模板；以后不覆盖，
     在向导页里改的东西留得住。它要连的数据库、监听的端口和 stack 的配置不一致时不起。
     stack.toml 里入口管的键后来又改了的话，它只提醒，不替你覆盖。
-  · 后端启动时不自动初始化库（明确写进后端配置；后端代码自己的缺省是「自动」）。
+  · 后端启动时不自动初始化设计库（明确写进后端配置；后端代码自己的缺省是「自动」）。
+    必备数据（SYST 等系统库、字典库）不归这个开关管：后端每次启动都把它们入到文件的最新会话，没有配置项能关。
+    入口在后端起好之后等它出结论，最多等 [timeouts] essential_sec 秒（缺省 300）：全部入库说一句；有库没入成、
+    或到点还在入，说出是哪个库、为什么、下一步，其余服务照起，up 最后退出码 4。老一版的后端不报这一格，跳过。
   · 「核对」（RVM 比对）的产物目录明确写进后端配置（[rvm_check] work_dir），缺省是 data\rvm-check，
     不跟着后端程序的位置走——换一版程序之后，以前的产物在界面上照样下载得到。
   · rs-server：后端健康、库版本一致之后才起；关掉它的自动升级；给它一个干净的运行目录；
@@ -4690,7 +4973,7 @@ stack $script:StackVersion —— 读一份配置，把数据库、后端、rs-s
 
 退出码
   0 正常              2 配置或用法有问题      3 运行中越过内存线、等让路文件超时、或另一个 stack 正在跑
-  4 预检没过（包括开工时内存余量不够）、有服务没起好、或点名的库没初始化成        5 冒烟没过
+  4 预检没过（包括开工时内存余量不够）、有服务没起好、必备数据没有全部入库、或点名的库没初始化成        5 冒烟没过
   6 down 没有停任何东西：后端正在忙，或者问不到它忙不忙（要停加 -Force）                1 其它
 "@
     Write-Host $text

@@ -72,7 +72,8 @@
 ## Additional Constraints
 
 **技术栈**：Rust（edition 2024 工具链）+ SurrealDB（主库）+ 可选 MySQL/TiDB 旁路
-（feature `sql`）+ MQTT（feature `mqtt`）+ axum（feature `http_api`）。
+（feature `sql`）+ 异地协同中继（feature `collab_relay`，broker 走 MQTT）+ axum（feature `http_api`）。
+旧的 `mqtt` 特性已退役，不要再打开。
 
 **并发模型**：一个进程一条数据批次队列、一个派发器，至多 `data_batch_workers` 个在飞批次
 （上限 8；ADR-011 2026-08-09 修订）。数据批次只有一条路径——直写 RocksDB（ADR-056，kv-mem

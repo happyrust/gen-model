@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "agent_version": "0.1.0",
+  "state": "ok",
+  "reason": "",
+  "name": "pe",
+  "fields": [
+    { "name": "dbnum", "define": "DEFINE FIELD dbnum ON pe TYPE int PERMISSIONS FULL" },
+    { "name": "noun", "define": "DEFINE FIELD noun ON pe TYPE string PERMISSIONS FULL" }
+  ],
+  "indexes": [
+    { "name": "pe_noun", "define": "DEFINE INDEX pe_noun ON pe FIELDS noun" }
+  ]
+}

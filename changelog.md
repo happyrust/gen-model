@@ -1,3 +1,180 @@
+## 2026-11-27
+
+### 部署面板升至 0.1.8：合入 ADR-110 与 #403/#404 并完成 Vue 版主线全量验收
+
+- **内容**：在 `#389`（Spec 048 Vue 部署面板，含项目管理页 ADR-108 与数据管理页 ADR-109）合入 `refactor` 的基础上，并入 `wt92-dash-vue` 的收口提交（#403 口令隐去关键词、#404 走查基线脱敏、#406 ADR-110 必备数据入库结论与启动放行提示），并将 `deploy-dash` / `deploy-agent` / `deploy-dash-proto` 版本号升至 `0.1.8`。
+- **实测**：独立干净 worktree 全量验证通过——`web-unit.js`、`web-vue`（ESLint / `vue-tsc` / Vitest 1250 条 / `gate.mjs --check`）、`deploy-dash` Rust 工作区单测（915 过 0 失败 3 忽略）、`Run-StackTests.ps1`（pwsh 7 与 PowerShell 5.1 各 114 过）、`webcheck.ps1`、`walk-all.ps1` 全轮走查（除已知 L1 手机宽度与 ADR-110 必备数据状态行外功能/请求/SC-1/SC-8 全过）、`storage-compat.ps1`（`reopen` 与 `reload`）及真实浏览器 9 个页签交互验证（0 控制台错误）。
+
+### 数据管理写模式审计补齐 E3D 口令属性隐去，走查基线脱敏内网地址（#403、#404）
+
+- **为什么**：（1）数据管理写模式（ADR-109）的 `audit_sql` 复用 `DEFAULT_REDACT_KEYWORDS`，此前未覆盖 E3D 用户表的 `PASS`、`PASEXT`（USER）与 `LCKPSW`（USWL）口令属性；（2）Spec 048 录走查基线与验收记录时将运行机器的两枚内网网卡地址写进了请求记录、文档与三张新建站点向导截图。
+- **改**：（1）`DEFAULT_REDACT_KEYWORDS` 新增 `pass`、`pasext`、`psw`（注意：`agent.toml` 里已自行配置 `redact_keywords` 的服务器不会自动带上新词，需按需手工补入），并补写模式审计集成测试；（2）模拟代理 `/v1/info` 固定返回文档专用地址 `192.0.2.10`，走查基线请求记录与说明文档中的真实内网地址统一替换为 `192.0.2.10` / `192.0.2.11`，三张新建站点向导基线截图中的「数据库 IP」输入框打码并在 `walk-plan.json` 登记。
+
+### 远程安装说明补上数据管理写模式的开关（ADR-109）
+
+- **为什么**：合入主线后的审核发现，`agent.toml` 的 `db_write` 缺省开，配置里没写这一项的老代理升级上来也会开。
+  网页「数据管理」页因此可以用站点库的 root 改数据（每次确认、进审计）。这是 ADR-109 定的，但装机和运维看的
+  `tools/deploy-dash/docs/INSTALL-remote.zh.md` 没提。
+- **改**：第 1.2 节（安全边界）、第 2.2 节（配置 `agent.toml`）和第 5 节的文件表写明 `db_write` 的意思、缺省值、
+  老配置怎么处理，以及正式服务器建议写 `db_write = false`。只动文档。
+
+## 2026-11-26
+
+### 部署面板网页合入主线：默认用 Vue 版，旧网页标为弃用（#389，Spec 048）
+
+- **为什么**：Spec 048 把面板服务自带的网页改成 Vue 组件构建的单个内嵌 HTML（ADR-106），M6 已切换（`30a1c0dda`）。
+  feat/048 连同「数据管理」页（ADR-109）和「项目管理」页的 Vue 版（ADR-108）一起合入主线；合入后默认用 Vue 版，
+  旧网页作为弃用（deprecated）。
+- **改**：代理内嵌的 `deploy-agent/src/dashboard.html` 只由 `web-vue/scripts/gate.mjs --write` 生成，CI 用 `gate.mjs --check`
+  核对。旧的 `web/build/build.js` 遇到 `--write` / `--check` 拒绝执行（退出码 2）并提示改用 `gate.mjs`，免得用旧页面
+  盖掉 Vue 版。旧分片暂不删：观察期内只留作 domain / 样式逐字节同步的来源和 `tests/web-unit.js` 的断言对象，
+  不再加功能，删除见 Spec 048 T604。ADR-106、`DASHBOARD-DESIGN.md`、Spec 048 的计划和任务记了这一笔。
+- **实测**：`build.js --write` / `--check` 退出码 2，`dashboard.html` 哈希不变；不带参数照常组装到 `target/`
+  并通过静态检查；`web-unit.js`、`npm.cmd run check`、`gate.mjs --check` 通过。
+
+### 审计「走索引的条件 + ORDER BY + LIMIT」与带条件的计数：中台删除记录的总数修正（#400）
+
+- **为什么**：#398 / #399 的坑可能还藏在别的子系统里。逐条对照 `DEFINE INDEX` 审计后用内存库实测：排序分页的坑只在
+  `pe_dbnum_noun` 这个复合索引上出现，`rvm_check` 与 `datacenter_delete` 的单字段索引上是对的；计数的坑在单字段索引上
+  一样有。中台删除记录（`/api/v1/datacenter/deletes`）按 ZONE 再加 reason / 库号 / sesno / 时间界过滤时，`total` 把 ZONE
+  下所有行都数了。
+- **改**：删除记录的总数有过滤条件时对子查询计数（`335b57b19`）。`rvm_check` 的最近运行、差异行分页、批量汇总实测
+  不受影响，补了回归用例、语句不改（`1833ce749`）；`common.surql` 记下两个坑的实测范围。模型读取、持久根恢复、
+  `update_scope` 对数组或子查询排序，评审各表没有索引，都不受影响。审计结论见 #400。
+- **实测**：新用例（ZONE 下 12 行 deleted 加 1 行 renamed，按 deleted 筛）修前总数 13、修后 12；`rvm_check::store`
+  与 `datacenter_delete_reader` 26 条全过。
+
+### 项目管理页与数据管理页：带库号排序翻页时有重复、有行永远翻不到（#398、#399）
+
+- **为什么**：SurrealDB 2.1.4 在 `pe_dbnum_noun` 上做 `ORDER BY … LIMIT … START`（执行计划 Iterate Index → MemoryOrderedLimit）
+  会先按索引顺序截下 START+LIMIT 行再排序，第一页就不是排序后的前几行；排序列并列（大量没有名字的元素）时先后也
+  不固定。AMS 测试站点上：项目管理页 SYST 每页 50 翻完 1207 个重复 195 个；数据管理页 `pe` 过滤
+  `dbnum = 8191 AND noun = 'USER'`、按 name 排、每页 25 行，第一页缺 CHULL、CHULLFWD、CHULLMID，WELDP 翻不到。
+- **改**：先在子查询里按条件过滤，外层按「排序列、id」排序截取，再只为这一页取字段 / 整条记录。项目管理页在 ADR-108
+  那条线修（`371e53bdf` / `3dc354682`）、摘到 feat/048（`89c963f4e`）；数据管理页在代理里修（`c7da4de37`），不带条件的
+  排序只补 id 第二排序键，不排序的不变。`common.surql` 里那句索引的注释记下这条规矩。项目管理页顺带变快：SYST
+  最慢一页 373 ms → 87 ms（owner 只算这一页）。
+- **实测**：内存库用例先红后绿（`project_meta` 10 过）；`tools/deploy-dash` 整个 workspace 911 过；测试站点换上
+  feat/048 的 release 后端与代理后，两个页面 8 组翻页逐页走完都不重不漏、有序（换前 5 组错）。其余子系统里同类语句的
+  审计另开 #400。
+
+### 数据管理页：按条件过滤时「共 N 条」不对，条件里带库号就只按索引那部分计数（#394）
+
+- **为什么**：表计数用 `SELECT count() … WHERE … GROUP ALL`，SurrealDB 2.1.4 命中 `pe_dbnum_noun` 时只算索引键上的条件
+  （和项目管理页 #391 同一个坑）。AMS 测试站点上 `pe` 过滤 `dbnum = 8191 AND noun = 'USER'` 再加名称含 acco，表里 1 行、
+  写「共 38 条」；`dbnum = 8191 AND sesno > 1000` 写 1207、实际 1 行。翻页不受影响。
+- **改**：代理带过滤条件时对子查询计数 `SELECT count() AS count FROM (SELECT id FROM type::table($tb) WHERE (…)) GROUP ALL;`，
+  不带条件的整表计数不变（`d52099c65`）。接口规格里 `dependency_rows`「要精确数」给的语句是同一个坑，
+  改成子查询写法（#395，`99d9947e4`；真库上旧写法 1207、子查询 0）。
+- **实测**：`tools/deploy-dash` 整个 workspace 910 过；AMS 测试站点换上这次的 release 代理后，5 组条件的总数和行数
+  逐条一致，整表计数与换前同值，页面上同一条件写「共 1 条」。
+- **顺带**：项目管理页的类型计数用 `GROUP BY noun`，在挂了生产索引、有墓碑行的库上数得对，补了回归用例
+  （ADR-108 两条线与 feat/048 各一提交）；桌面版房间名单用例「没有人听」那段偶发失败（放掉的端口被并行用例起的
+  代理占上），改成换一个端口再试（#396，`3f4e56ce8`）。
+
+### 项目管理页：按名称搜索时元素总数不对、库里有墓碑时偏大（#391、#392）
+
+- **为什么**：元素页的总数用 `SELECT count() … WHERE … GROUP ALL`，SurrealDB 2.1.4 命中 `pe_dbnum_noun` 时只算索引键上的条件，
+  「未删除」和名称两个条件被丢掉（`common.surql` 早有记载）。真机 USER 里搜 ACCO 是「第 1–1 条，共 38 条」，「下一页」还能点。
+- **改**：计数改成对子查询计数 `SELECT count() FROM (SELECT id FROM pe WHERE …) GROUP ALL`。先在 ADR-108 那条线修
+  （`feat/project-management-page` `5703df928`、`feat/project-management-page-refactor` `d76283717`），再 `cherry-pick -x` 摘到 feat/048（`486f7fba8`）。
+- **实测**：新用例在内存库上建 `common.surql` 那句索引，六种筛选逐一断言总数与这一页一致，旧写法下就挂（5 ≠ 4）；
+  `project_meta` 8 个用例在两条线上都过。AMS 测试站点换上 feat/048 的 release 后端：USER 里搜 ACCO「第 1–1 条，共 1 条」、
+  翻页按钮不可点；不分类型 6 条；搜不到显示「没有符合的元素」；其余接口核对与之前一致。
+
+### 部署面板 Vue 版加「项目管理」页；ADR-107 / ADR-108 摘进 feat/048
+
+- **为什么**：项目管理页（ADR-108）原来只在旧网页上（项目管理那条线），Vue 面板没有。用户 2026-11-26 选定把它并进 Vue 面板：
+  后端和代理的提交照搬，网页那一页用 Vue 重写（计划 `docs/plans/2026-11-26-deploy-dash-vue-project-page-plan.md`，追踪 issue #389）。
+- **改**（分支 `feat/048-deploy-dash-vue`，本地提交，未推送）：
+  - ADR-107 四个、项目管理页计划与 ADR-108 六个提交按原顺序 `cherry-pick -x` 摘过来（不合并 refactor、不带 PBS），冲突解法写在
+    各提交说明末尾：代理的「免令牌模式也要令牌」并进 `token_even_when_open`（和 `/v1/fs`、`/v1/e3d`、`/v1/db` 一组）；
+    `PROTOCOL.md` 里项目管理一节改叫 6.16，`DASHBOARD-DESIGN.md` 里放第 23 节；旧网页只留队列 `qStatus` 与任务名 `JOB_NAME`
+    两处纯逻辑。
+  - Vue 面板新页签「项目管理」（排在「房间」后）：必备数据库状态表、库里的元素（按类型筛、搜索、翻页、展开属性）、
+    手动重新初始化；纯函数从旧网页原样搬到 `web-vue/src/stores/projectModel.ts`；队列页「放行」提示认 `essential` 与
+    `manual_reinit`，任务名加「重新初始化必备数据」。产物 2,290,688 字节（预算 2.4 MB），手写样式多一份 `styles/project.css`。
+  - 走查：`walk-plan.json` 新出口 `M6-project`，登记顶栏多两个页签带来的截图差异；走查没能用录基线时的端口时在出口里写 `ports`，
+    `reqlog-diff.js --ports` 把新记录里写到的端口换回基线的再比（只换登记了的，换回来对不上照样不一致；不带时行为不变）。
+- **注意**：项目管理页由后端隐去口令一类属性（ADR-108），数据管理页原样显示（ADR-109）。
+- **实测**：后端 ADR-107 六个模块 380 过；lib 全量 3774 过、0 失败、166 忽略（跳过读集对照那一条：feat/048 的读集和共用
+  `vendor/e3d-model` 的漂开了，和这次的提交无关）；`tools/deploy-dash` 整个 workspace 909 过；网页 `npm run check` 全过（Vitest 1243 条）；
+  Spec 048 走查 286/287（只差 L1），`M6-project` 判定通过；模拟代理与 AMS 测试站点上 ego lite 走查通过，站点后端换成 feat/048 编的
+  release 以后再走一遍也通过（#390）。真机发现按名称搜索时
+  元素总数不对（后端计数语句，SurrealDB 2.1.4 的 `count() … GROUP ALL` 只算有索引的条件），交给 ADR-108 那条线修（#391、#392）。细节见计划 §7。
+
+### 部署面板加「数据管理」页：照 Surrealist 浏览站点库的表、执行 SurrealQL（ADR-109）
+
+- **为什么**：要在部署面板里直接看站点 SurrealDB 里的表和记录、查数据，必要时改个别记录，不用另开 Surrealist、不用把库账号交给人。
+  站点的库只听本机，面板又常常是远程看别的服务器，所以经面板代理去连。
+- **改**（Vue 面板，分支 `feat/048-deploy-dash-vue`，还没并入 refactor）：
+  - 代理新增 `/v1/db/*`（`deploy-dash-proto/PROTOCOL.md` 6.15）：直连本站点 SurrealDB 的 `POST /rpc`（CBOR），记录 ID、时间、小数、
+    时长、UUID、NONE 都保住类型，以带类型标记的 JSON 给网页（`/sql` 会把它们都变成字符串）。读和查询用代理在库里建的库级
+    只读用户 `deploy_dash_viewer`（口令随机，存站点的 `run/gui/db_viewer.json`）；写模式用 root，接口要 `confirm`，每次进审计
+    （`db.write`）。`agent.toml` 写 `db_write = false` 可以整台关掉写模式。这组接口在免令牌模式下也要令牌。
+  - 网页新增「数据管理」页签：表浏览（分组、搜索、置顶、分页、排序、WHERE 过滤、总数、记录抽屉）、查询（CodeMirror 编辑器、
+    多标签页、历史、收藏、按语句的结果卡、CSV、语法错误标位置）、写模式（进入确认、红色横幅、每次执行确认、闲置 15 分钟退出；
+    抽屉里改和删、新建、勾选多条删除）。
+  - 网页的运行时依赖多了 CodeMirror 6 与 `@surrealdb/lezer`（版本写死，只在一个文件里引）；产物仍不压缩，从约 1.2 MB 到
+    2.25 MB，预算放到 2.4 MB。许可证全文随产物走，另见 `tools/deploy-dash/web-vue/THIRD-PARTY-NOTICES.md`。
+- **注意**：
+  - 库里会多一个库级用户 `deploy_dash_viewer`（只读角色）。要删用 root 执行 `REMOVE USER deploy_dash_viewer ON DATABASE`，代理下次用时会再建。
+  - 口令一类属性（如 `USER` 表的 `PASS`）在这一页原样显示。
+  - 写模式改的是站点在用的库，后端可能同时在写；编辑没有锁，后写的覆盖先写的。
+- **实测**：`tools/deploy-dash` 的 `cargo test` 全过；网页 `npm run check` 全过（Vitest 1198 条）；模拟站点上浏览器走查
+  （浏览、查询、语法错误、写模式改和删）通过；Spec 048 的走查场景 286/287，和旧页面基线一样。真机在 AMS 测试站点（样例工程，
+  118 张表、`pe` 23780 条）上走了只读浏览与查询，写模式只在一张专用表上新建、改、删、删表，root 复查类型都在、只读下的 DELETE
+  没有生效、审计齐全。
+
+### 部署面板「项目管理」页：看 SYST 等必备数据在库里的状态与内容，手动重新初始化（ADR-108）
+
+- **为什么**：用户要在部署监控面板里类似房间页的地方看 SYST 等数据、能手动重新初始化。此前面板「设计库」页只列 DESI / ISOD，
+  库行只有 6 格；查询接口读的是文件，看不到「库里到底有没有」。
+- **改**：
+  - 后端新增 `GET /api/v1/project/meta`（Meta 库的文件、水位、写状态、队列行、按 noun 计数）、
+    `GET /api/v1/project/meta/{dbnum}/elements`（库里的元素与属性，口令类属性不出服务器）、
+    `POST /api/v1/project/meta/reinitialize`（批量人工重新解析，缺省全部 Meta 库）。
+  - 人工重新解析的范围门与发现同口径，SYST 等不再被监听名单挡；人工点名的 Meta 重新解析在增量同步暂停时照样执行
+    （`pause_release = manual_reinit`）。
+  - 面板代理新增 `GET /v1/project`、`GET /v1/project/elements`（免令牌模式也要登录）与任务 `reinit_meta`；网页新页签「项目管理」
+    （排在「房间」后面）：必备数据库状态表、按类型看库里的元素与属性、单库 / 全部重新初始化。
+  - 真机（样例工程 AMS 新站点）补了三处：USER 的口令键 `PASS` / `PASEXT` 与 USWL 的 `LCKPSW` 一并隐去；属性按每 25 个元素分批取、
+    超长值（如 COMM 的 `UCURD`）只给开头并列入 `truncated`；「最后写入」显示本机时间。
+- **验证**与**分支**：见 ADR-108 的实施记录与 `docs/plans/2026-11-26-project-management-page-plan.md`；本地提交，未推送。
+
+### 站点启动即把 SYST 等系统库、字典库放进库里（ADR-107）
+
+- **为什么**：用户要求每次部署面板的站点启动后就把 SYST 等必备数据放进数据库。查下来代码本意就是「首轮重扫把 SYS
+  元数据当普通库首载」，但初始化准入门（`auto_initialize_new_dbnums`，部署包 `[init] auto_new = false`）不看库类型，
+  新站点的 SYST 和设计库一起被挡成「等待手动初始化」；初始化过的站点则被「增量同步」暂停挡住（面板默认站点 8482：
+  SYST 1457..1512 从 11-22 排到 11-26）。
+- **改**：
+  - 准入门豁免 Meta 库（SYST / DICT / COMM / MISC / GLB / GLOB）；`/dbnums` 的 `awaiting_manual_initialization` 同口径。
+    设计库照旧等手动初始化。
+  - 队列暂停时放行 Meta 库从没应用过的首载（行注记 `pause_release = essential`）；Meta 的增量、回退重建与设计库
+    仍听暂停；暂停中照做换阶段重扫，启动不卡在「等 Meta → Design 数据清单」。
+  - 部署面板队列表认 `essential` 的提示；CONTEXT.md「初始化准入门」词条、ADR-107、部署包说明同步。
+  - `startup_autorun = false` 不放行（见 ADR-107「没做的」）。
+- **验证**（cargo 一律经构建锁、`--offline --locked`；明细在 `docs/evidence/2026-11-26-meta-data-at-startup.md`）：相关六个模块
+  单测 379 过；release 构建过；隔离空库真机对照：改前 0.1.55 一个 Meta 库都不入队、`pe` 0 行；改后在预设暂停的
+  空库上 17 个 Meta 库约 11 秒全部入库（SYST 1512/1512），设计库不动，重启不重做。
+- **分支**：`fix/meta-data-at-startup-0.1.55`（基于 `pbs/acceptance-0.1.55`，已验证）与 `fix/meta-data-at-startup`（基于本地
+  `refactor`，同样的提交）；本地提交，未推送。
+
+## 2026-11-23 / 2026-11-24
+
+### 异地协同组网进部署面板；旧 mqtt 特性退役
+
+- **为什么**：多台服务器上工程代号相同的站点要经一台 mosquitto 互传库文件。仓库里原有的 `mqtt` 特性（`sync_publisher`、`mqtt_service`）线格式不同，已确认删掉，不再推荐打开。
+- **改**：
+  - 后端默认带 `collab_relay`：中继收发库文件，控制面是 `/api/v1/collab/*`（只收回环）。
+  - 部署代理转发这组接口、在站点上存组定义、在安装根托管 mosquitto。网页增加「异地协同」页（有 `collab.v1` 才出现入口）。
+  - 删掉 `mqtt` 特性、`src/mqtt_service/`、`src/data_interface/sync_publisher.rs`、只给旧路径用的 `src/data_interface/file_sync/`，以及 `AiosDBManager.mqtt_client`。`rumqttc` 仍给中继用，依赖保留。`aios_core` 上的 `mqtt_host` / `mqtt_port` 是外部仓库的字段，配置里还留着，本仓不再拿它们组网。
+  - 归档 `GET` / `HEAD /api/v1/collab/archives/{name}` 支持 HTTP `Range`（`Accept-Ranges: bytes`；命中回 `206 Partial Content`，范围不合法回 `416`）。`duplicate_location` 在 location 改回去之后消退，不再粘住。
+  - `scripts/stack/New-StackRelease.ps1` 去掉文件头重复的 UTF-8 BOM，收 mosquitto 时排除 `Uninstall.exe`。
+  - 异地协同拓扑与同步实况（Spec 047）：后端新增进程内在途进度登记 `src/relay/activity.rs`、CBA 克隆按块字节进度回调与回环只读接口 `GET /api/v1/collab/activity`（含发布台账、落盘记录与 `data_batch` 增量任务关联）；部署代理新增 `GET /v1/collab/activity` 转发、模拟数据与能力名 `collab.activity.v1`；网页新增 `j2-collab-topo.js` 与 `j3-collab-live.js`，完成组状态列表/拓扑切换、实时连线动效、五段进度、近 10 分钟时间轴及 4 步组网向导（含实时前置校验与拓扑预览）。
+- **实测**：已在云端独立双站沙盒完成 SC-1 至 SC-10 实测，待按需在跨主机生产网复核。记录：`specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24.md`、`specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24-round2.md`。第二轮 SC-1 正向 10/10（落盘 2.0–4.1 秒、入队 12.8–28.3 秒）、反向 1/1（落盘 1.6 秒、入队 28.5 秒），SC-6 为 200/200（485.5 秒，读错 0，`.incoming` / `.bak` 入队 0），SC-8 双站向导 8 秒收敛，SC-10 端口冲突回 409 `broker_port_taken`、代理重启 0.6 秒拉起 broker。沙盒在同一台云端主机上，双站加双代理，进程只听回环。SC-7、SC-9 以及 SC-10 的整包升级停起没有放进这轮步骤。
+
 ## 0.1.53 — 2026-11-22
 
 ### 两条线合成一版出整包：几何库逐顶点对 E3D 的一批修正（e3d-model #89、#90），加上房间线的 0.1.51、0.1.52
@@ -281,6 +458,109 @@
   `cargo check` 通过；plant-ui `cargo test -p rs-plant -p plant-ui -p plant-ui-data` 608 过 / 0 失败 / 16 忽略、wasm32 `cargo check` 通过。
 
 ## 0.1.50 — 2026-11-20
+### 增量规划刚体便宜路：补齐 Core3D `EVALAT`（`0x1022C679`）强制重建排除名词 `POHE` / `POLYHE` / `FLRLAY` / `STRTWR` / `AID*`（GitHub #330）
+
+- **为什么**：Core3D `change/EVALAT`（`0x1022C679`）在进入 `UPGRPH` 的 `P23` 名单之前，另对入口 13 类（除 `P23` 与属主消费开孔外的 `FLRLAY`、`STRTWR`、`AIDLIN`/`AIDARC`/`AIDCIR`/`AIDPOI`/`AIDTEX` 及其组容器 `AIDGRO`）及中部多面体 `POHE`（`636109`，及同族现代多面体 `POLYHE`）强制走 `cls=4` 整件重建、禁走刚体便宜路。此前 `window_root_plan.rs::anchor_noun_exclusion` 未覆盖这批名词，`0.1.46` 实机已在 `D2-pohe-move`、`D2-polyhe-move`、`D2-strtwr-move`、`D2-aidgro-move` 四例上复现误走 `kind=transform`（GitHub #330）。
+- **改**：
+  - `src/data_interface/window_root_plan.rs`：新增 `EVALAT_FORCE_REBUILD_NOUNS`（`POHE`、`POLYHE`、`FLRLAY`、`STRTWR`、`AIDGRO`、`AIDLIN`、`AIDARC`、`AIDCIR`、`AIDPOI`、`AIDTEX`）与 `is_evalat_force_rebuild_noun`，在 `anchor_noun_exclusion` 中拒绝其走刚体前移（回执理由带 `0x1022C679, #330`）；保留非 P23 正向对照 `HANDRA` 走 `transform` 与既有 `PLOPEN`/`WLOPEN`/`BPOPEN` 属主消费口径；新增单测 `evalat_force_rebuild_nouns_never_qualify_for_rigid_motion_while_handra_passes`。
+- **验证**：
+  - L0 单测：`window_root_plan::tests::`（非 live）→ **50 passed / 0 failed**（0.02s）；
+  - L2 实测（隔离程序 `aios-database-330.exe` + `increment_replay-nondesi.exe` + `shadow-ams-nondesi`，`AIOS_REPLAY_STRICT_KEYS=1`）：
+    - `t5-330-p2-pohe-verify`（`D2-pohe-move` + `D2-pohe-vertex-move` + **5 态 E3D 3.1 RVM `02/04/06/08/10`**）：**PASS**（358.9s；`1175/1178` `POHE` 平移精准走 `regen`、`aabb_shift=[±500,0,0]`，全 5 态 RVM 对拍通过，还原逐行相等）；
+    - `t5-330-p3-polyhe-verify`（`D2-polyhe-move`，`1203→1204→1207`）：**PASS**（216.1s；`POLYHE` 平移精准走 `regen`、`aabb_shift=[±500,0,0]`，还原与 `1203` 逐行相等）；
+    - `t5-330-p4-strtwr-aidgro-verify`（`D2-strtwr-move` + `D2-aidgro-move` + `D2-handra-move` + `1198` teardown）：**PASS**（311.2s；`STRTWR` 与 `AIDGRO` 均在规划层命中 `transform=0` + `0x1022C679, #330` 并走 `regen`，正向对照 `HANDRA` 保持 `transform=2 (anchors=2) rejected=0` 不误杀）。
+
+### 增量规划级联：设计引用（`POSREF`）命中的下游 `CWBRAN` / `EQUI` 二次传播至电缆端点/路由级联（GitHub #333）
+
+- **为什么**：`window_root_plan.rs` 此前将 `DesignReferenceCascade`（`POSREF` 等）与 `CableEndpointCascade`（规则 E `CWBRAN` 路由 / 规则 F `EQUI/ELCONN` 端点）完全并行执行且互不传递结果。当用户仅移动上游桥架路径点 `POINTR`（如 `D9-cwbran-rpath-move` 的 `PR-SRC2 24384/33605 +300 U`）时，`DesignReferenceCascade` 通过 `POSREF` 准确命中下游 `RN-DST2` 所属 `CWBRAN-DST (24384/33611)`，但该下游 `CWBRAN` 不在窗口账本里、未进入 `CableEndpointCascade`，导致经 `EXTGEO.ENDREF → RN-DST2` 挂在 `CWBRAN-DST` 上的跨区电缆 `CABLE (24384/33618)` 漏重建（GitHub #333）。
+- **改**：
+  - `src/data_interface/cable_endpoint.rs`：新增纯函数 `secondary_sources_from_roots`（从 `DesignReferenceCascade::referrer_roots` 提取落到 `CWBRAN` 的 `Rule::Route` 二次源与落到 `EQUI`/`ELCONN` 的 `Rule::Endpoint` 二次源并沿 `owners` 展开子孙覆盖 `ELCONN`）、`with_foreign_members_for_sources` 及 `CableEndpointCascade::absorb`；新增 2 项单测；
+  - `src/data_interface/window_root_plan.rs`：`std::thread::scope` 汇合三路级联后，当 `cable_on && design_on && !design_reference.referrer_roots.is_empty()` 且提取到二次源时补跑一次 `CableEndpointCascade::from_sources`（含跨库交接）并 `absorb` 合并进 `cable_endpoint`；无 `CWBRAN`/`EQUI` 命中时零 I/O。
+- **验证**：
+  - L0 单测：`cable_endpoint::tests::` + `window_root_plan::tests::` → 非 live **62 passed / 0 failed**（0.02s）+ 真库 live **4/4 passed**（`live_zdj7200`、`live_aps`、`live_ams8000`、`live_existing_windows`），合计 **66 passed / 0 failed**；
+  - L2 实测（`increment_replay-nondesi.exe` + `shadow-ams-nondesi`，`AIOS_REPLAY_STRICT_KEYS=1`）：
+    - `t5-d9-cwbran-verify`（`D9-cwbran-rpath-move`，`1174→1180`）：修前主线 `aios-database-e3d89.exe` 在 `1175` 复现红（`touched=2`，漏 `24384/33618`）；修后 `aios-database-d9-333.exe` **PASS**（265.1s，`1175` 与 `1178` 均 `touched=3` 拉齐 `24384/33602`、`24384/33611`、`24384/33618` 走 `regen`，4 个记账尾会话 `unit_count=0`，还原后与 `1174` 逐行相等）；
+    - `t5-d9-w2-merged-verify`（`W2-cwbran-roundtrip-merged`，`1174→1180` 并窗净抵消）：**PASS**（145.7s）；
+    - `t5-329-d10-verify`（`D10-zone-move-cable-posref`，`#329`）：**PASS**（144.5s，零回归）。
+
+### L2 增量回放框架：支持非 DESI 伙伴库（`Companion::non_desi`）演进与 `hold_primary` 完整目录级联/行对拍/RVM 断言
+
+- **为什么**：此前 `tests/increment_replay` 将全部 `companions` 无条件并入 `watch_dbnums` 并在 `init` 等待 DESI 三水位，导致无法在 L2 回放中驱动非 DESI 目录库（如 CATA `db5052`）推进以验收 `CT-C1`（目录真变化）、`CT-C4`（非 DESI 孤立目录变更）与 `CT-W2`（目录并窗净抵消）；同时 `hold_primary` 分支未串起目录对账（`expect_catalogue_stamp_only` / `expect_catalogue_out_of_scope_behind`）、级联任务（`companion_tasks`）、行对拍（`records_equal_to_step`）与 E3D RVM 表面对拍。
+- **改**：
+  - `tests/increment_replay/case.rs`：`Companion` 新增 `non_desi: bool`（默认 `false`）；`watch_list` 跳过 `non_desi` 伙伴库；`check_companions` 禁止 `expect_in_sync` 点名 `non_desi` 伙伴库，允许 `hold_primary` 步上的 `companion_tasks` 核对主库收到的目录级联任务；
+  - `tests/increment_replay/assertions.rs`：将 `assert_catalogue_reconcile` 与 `check_rvm_compare` 抽成共享函数供 `assert_step` 与 `hold_primary` 共用；
+  - `tests/increment_replay/main.rs`：`init` 跳过 `non_desi` 伙伴库的 DESI 三水位等待；将 `tasks_before` 与 `mark_log` 提至推伙伴库文件之前消除监听器抢跑竞态；`hold_primary` 分支串联目录对账、级联任务、行对拍、`rvm_compare` 与 `stash_after`；新增 2 项单测并同步 `cases_without_companions_keep_the_single_dbnum_shape` 兼容单库 `hold_primary` 用例。
+- **验证**：
+  - 离线单测：`increment_replay-nondesi.exe --skip replay_cases_land_in_sync_and_match_their_expectations` → **10 passed / 0 failed**（0.01s）；
+  - L2 实测（`AIOS_REPLAY_STRICT_KEYS=1` + `shadow-ams-nondesi`）：在主线 `aios-database-e3d89.exe` 上打通 `t5-nondesi-c4-verify`（PASS，111.8s）与 `t5-cata-c1-w2-merged`（PASS，116.6s），并在 `t5-cata-c1-verify` 捕获目录前移后 `GENERATION_INPUT_CACHE` 复用陈旧 `DbSet` 的实质缺陷；配合修复版 `aios-database-catacache.exe` 三链全绿：`t5-cata-c1-verify`（121.8s，三态 E3D 3.1 RVM L4 `p95 ≤ 0.004 mm / Hausdorff ≤ 0.016 mm`）、`t5-nondesi-c4-verify`（120.5s）、`t5-cata-c1-w2-merged`（123.5s）。
+
+## 未发布（分支 `fix/durable-hydrate-multi-root-epoch`，2026-11-21）
+
+### 修复同库多根批量回读自抬 `commit_epochs` 导致第 2+ 根必然误回退
+
+- **为什么**：冷缓存（整库初始化或重启后）下同一窗口命中的同一库多根（含嵌套根）进入刚体前移或单元级发布时，`durable_root_hydrate::load_on` 对所有根拍下同一个 `observed_epoch = E`；随后 `install_armed` 逐根调 `ModelMemoryStore::restore_root` 装入内存，第 1 根经 `state.insert` 抬高了该库的 `commit_epochs`，导致同批第 2 根及之后的所有根在比对 `commit_epochs != E` 时必然失败，误报 `durable hydrate failed: projection epoch changed while reading root ...` 并被迫退回 `unit` / `regen`。这正是 `ams8000-room-structure-chain@1925`（`24384/103786 + 103787`）与 `t4-room-panel-xdb@661`（`24382/1895 + 1896`）第 2 根在冷缓存首窗双双掉出 `transform` 的根因。
+- **改**：
+  - `src/fast_model/model_memory_store.rs`：`restore_root` 改为返回 `Option<u64>`（装入成功后返回推进后的当前库纪元，纪元不符返 `None`）。
+  - `src/fast_model/durable_root_hydrate.rs`：`install_armed` / `install_one` 按库记录 `(起点纪元, 本批推进后的当前纪元)`，同起点纪元的后续根接续比对新纪元；外部并发真实提交仍打破纪元并照旧拒绝陈旧镜像；补齐多根/嵌套根同库批量装入与并发提交拒旧 2 项单测。
+- **验证**：
+  - L0 单测：`cargo test --offline --lib -- durable_root_hydrate`（8 passed / 0 failed，0.47s）、`cargo test --offline --lib -- model_memory_store::tests::`（45 passed / 0 failed，1.56s）。
+  - L2 实测（隔离程序 `aios-database-hydratefix.exe` + `increment_replay-96a8c4d57.exe`）：
+    - `t4-room-panel-xdb`（PASS，237.7s）：`step → 661` 双嵌套根 `24382/1895` 与 `24382/1896` 均直接走成 `kind=transform` 零回退；
+    - `ams8000-room-structure-chain-both-transform`（PASS，646.5s）：`step → 1925` 双嵌套根 `24384/103786` 与 `24384/103787` 均直接走成 `kind=transform`（`units` 段耗时 `407ms → 318ms`），全 6 步及 `@1925`（236/236/4567）、`@1933`（236/236/4567）、`@1941`（234/234/4566）三处三张房间表均与全新初始化逐行相等。注：主工作区未跟踪用例 `tests/increment_replay/cases/ams8000-room-structure-chain.json` 的 `step 1925` 当初按旧 bug 行为写死了 `103787: "regen"`，合入本修复时需同步改为 `"transform"`。
+
+## 未发布（分支 `fix/room-debt-sweep-targeted-153`，2026-11-21）
+
+### 跨库房间欠账清扫器升级为定向重算（#153 方案 S）
+
+- **为什么**：`debt_sweep`（`b3919c13a`）解决了跨库房间成员在目标库无新会话时长期陈旧的问题，但每拍仍对欠账库执行整库重算（`whole_library`）；在 `D8-room-panel-xdb` 与 `D8-room-rename-xdb` 实测中，`7998` 已精准反查并停放 1 个跨库元素给 `8000`，清扫器却重算了 `8000` 全部 756 根（单步 20–30 秒）。
+- **改**：
+  - `src/data_interface/room_recompute.rs`：抽出与任务路径共用的定向重算核心 `recompute_targeted_for_library`、统一盖章入口 `stamp_dbnum_room_generation` 及清扫准入纯函数 `plan_debt_sweep_scope`（复用 `scope_for_task` 准入链与 `unaccounted_stray_generations` 护栏，停放段优先、换代段次之、链断或定不了自动退整库）；`sweep_once` 切至 `recompute_dbnum_room_edges_for_debt_sweep`，盖章成功后仅按快照清消费过的停放段（`clear_consumed`）；`/health.room_build.debt_sweep.last_swept` 如实报告 `scope: "targeted"` / `recomputed_roots` / `elapsed_ms`，任务表记 `scope: "dbnum_targeted"`；新增 3 项方案 S 单测与源码钉。
+  - `src/data_interface/batch_worker.rs`：`run_targeted_room_recompute` 瘦身为委托 `recompute_targeted_for_library` 的薄壳，同步更新 2 条源码钉。
+- **验证**：
+  - L0 单测：`cargo test --offline --lib -- room`（297 passed / 0 failed / 11 ignored，含 11 项 `debt_sweep_*` 与全部 `room_rebuild_regression_tests`）、`cargo test --offline --lib -- batch_worker::tests::`（83 passed / 0 failed）。
+  - L2 实测回放 + 双步三张房间表全新初始化逐行对拍（`AIOS_REPLAY_STRICT_KEYS=1`）：
+    - `t4-room-panel-xdb-fresh`（PASS，451.6s）：`dbnum=8000` 清扫由 `756 根 / 19,989 ms & 30,170 ms` 降至 `1 根 / 38 ms & 31 ms`（提速 526× / 973×），`@661`（236/236/4578）与 `@663`（236/236/4579）三表与全新初始化逐行相等；
+    - `t4-room-rename-xdb-fresh`（PASS，438.3s）：`dbnum=8000` 清扫由 `756 根 / 22,755 ms & 26,736 ms` 降至 `1 根 / 23 ms & 36 ms`（提速 989× / 743×），`@665`（235/235/4578）与 `@667`（236/236/4579）三表与全新初始化逐行相等；
+    - `ams8000-equi-room-cross`（PASS，315.3s）：单库跨房位移、953 根整库重建逐边对拍与预算门（ok 3 / warn 1 / fail 0）零回归。
+
+### 增量规划元数据门：接入 `UdaCatalog` 按 `UTYP` 放行非数值型 UDA 归入 `UnreadAttribute`，配合 `e3d-model` 顺序无关快筛清零 UDA 过度重建（GitHub #331）
+
+- **为什么**：Core3D `IDCHNG` 对所有 UDA 一律返回类别 0（不重画），而我方几何生成器里唯一读取 UDA 的通道是目录表达式 `ParamEnv::uda_number`（只对 `REAL`/`INT` 等数值型 UDA 如 `:HXYsize` 返回数，对 `TEXT`/`WORD`/`LOG`/`REF` 恒返 `None`）。此前 `change_metadata_tier` 未接入 UDA 字典，导致仅改非数值型 UDA（`A10-uda-text` `:EQNA`、`A10-uda-unset`、`A10-uda-member` `:MDSComment`、`A10-uda-zone-reset` `:G_ICS`/`:FABTARGET`）过不了元数据门、照旧做祖先闭包种子，触发整根或隐含管白算重建；另同窗清空 UDA 再按原值填回会改变显式流槽位顺序，触发 `e3d-model::element_diff` 误亮 `opaque` 致容器整棵子树保守级联（`W2-uda-all-back`、`W2-uda-zone-reset-merged`，GitHub #331）。
+- **改**：
+  - `src/data_interface/model_impact.rs`：新增 `uda_is_non_numeric_metadata` 与 `metadata_only_tier_with_uda`，对 `:Name` 形态且在 `UdaCatalog` 中全部同名定义均为非数值型（`TEXT`/`TEXTAR`/`WORD`/`WORDAR`/`LOG`/`REF`）的 UDA 放行归入 `NoModelTier::UnreadAttribute`；数值型 UDA（如 `:HXYsize`、`:WEIGHT`）、同名类型冲突、无字典、字典未定义及旧式 `UDA:<id>` 一律保持保守拒放；新增单测 `non_numeric_uda_passes_metadata_tier_while_numeric_and_unknown_stay_conservative`。
+  - `src/data_interface/window_root_plan.rs` & `src/fast_model/e3d_model_service.rs`：新增 `change_metadata_tier_with_uda` 与 `metadata_only_change_seeds_no_root_with_uda`，在窗口规划与单元差分生产两处统一接入 `target.uda_catalog()`，并同步更新源码接线守卫断言。
+  - 配套 `e3d-model` 修复（`fix/explicit-attr-order-331@d819cd5`）：`element_diff` 快筛改用按 `hash` 分桶的顺序无关比对 `explicit_attributes_equal_ignoring_order`，消除同窗 UDA 清空填回换位误亮 `opaque`。
+- **验证**：
+  - L0 单测：`e3d-model` `element_diff::tests::` **12 passed / 0 failed**；本仓 `window_root_plan::tests::`（非 live）**49 passed / 0 failed**、`model_impact::tests::` 新增非数值 UDA 门控单测通过（52 passed，仅余基线既有 `gen_read_set` 源码扫描漂移，与本改动无关）；
+  - L2 实测（真实 E3D 3.1 12 步 T3 UDA 会话归档 `replay-331/ams8000_0001.t3uda`，`1301→1324`，`increment_replay-rollup6.exe` 对照修前 `aios-database-rollup6.exe` vs 修后 `aios-database-331.exe`）：
+    - `t5-331-uda-split-verify`（`A10-uda-text` / `A10-uda-unset` / `A10-uda-member` / `A10-uda-zone-reset`，10 步 `1303→1323`）：修前在 `1303→1305` 复现红（`root_regen=1, unread_attribute=0`，`24384/33674` 误进交付）；修后 10 步全绿 **PASS**（384.78s，全步 `touched=0, regen=0, unread_attribute=1, cascades=0, unit_count=0`）；
+    - `t5-331-uda-merged-verify`（`W2-uda-all-back` `1303→1311` + `W2-uda-zone-reset-merged` `1317→1321`）：修前在 `1303→1311` 复现红（`cascades=1, regen=1, root_regen=1, unchanged=0`）；修后 3 窗全绿 **PASS**（174.99s，两端清空再填回并窗均 `unchanged=1, cascades=0, regen=0, root_regen=0, unit_count=0`）。
+
+### 跨库交接与模型输入缓存：追踪预开对等 live 设计库会话、禁止 `generate_refs` 丢弃现算快照，并在跨库交接前主动逐出缓存与作废旧回执（GitHub #337）
+
+- **为什么**：在 APS 双库同时监听（管道库 `250132` + 支撑库 `250104`）实测跨库 `COMPRE` 交接（`D11-compre-target-deleted`、`C3-compre-hstu-xdb`）时捕获两层叠加静默失效：当 `250132` 前移（如 `41→42` 删除被支撑支管）并交接 `250104@15` 重建 `/PS-01-00194` 时，① `build_set` 通过 `set.add_db` 预开的对等 live `DESI` 库未进 `dependency_sessions`，`GENERATION_INPUT_CACHE` 等三缓存命中时未核对其是否前移（且 `from_frozen_source` 因 `generation_identity.is_some()` 跳过核对），复用仍钉在 `250132@41` 的陈旧 `DbSet`；② 即使 `produce_slices` 现算出新的 `300 mm` 几何并装进 `memory_snapshots`，`persist_memory_batch → generate_refs` 因 `ModelTarget` 不含对等设计库、与 `ModelMemoryStore` 中 `250104@15` 旧回执逐位相等而误入 `cached` 短路，直接丢弃现算快照重盖旧章，导致输出几何差 `0/0/0`、与 E3D 3.1 RVM 偏差 `16.285 mm`（GitHub #337）。
+- **改**：
+  - `src/fast_model/e3d_model_service.rs`：为 `GenerationInput` 与 `CachedWindowInputs` 新增独立 `peer_sessions: Arc<BTreeMap<u32, u32>>`（不污染 `dependency_sessions` 与目录水位语义），`build_set_with_peers` 对每个预开 live 对等库（`pin.dbnum != target_dbnum && pin.sesno.is_none()`）经带 `FileStamp` 缓存的 `latest_source_version_of_file` 定格打开会话并记录；`generation_input` / `historical_input` / `UnitDeltaProducer::open` 命中时统一走 `generation_input_still_current`（仅整套冻结初始化 `!service.frozen_file_digests.is_empty()` 跳过）；新增 `forget_generation_inputs_for_peer_db`；`generate_refs` 仅在 `memory_snapshots.is_none()` 时允许 `cached` 短路；新增 3 项 L0 单测；
+  - `src/data_interface/cross_db_handoff.rs`：`hand_off_one` 入队 `ModelOnly` 前主动调用 `forget_generation_input(dbnum)`、`forget_generation_inputs_for_peer_db(source_dbnum)` 及 `ModelMemoryStore::invalidate_receipt(ProjectionScope::Current, root)`。
+- **验证**：
+  - L0 单测：`e3d_model_service::tests::` **78 passed / 0 failed**（0.07s）、`cross_db_handoff::tests::` **4 passed / 0 failed**（0.00s），合计 **82/82 PASS**；
+  - APS 双库 L2 + E3D 3.1 RVM 表面对拍（真实 E3D 3.1 23+22 步录制归档 + per-SUPPO `exportnp:` RVM 快照，隔离程序 `aios-database-peer332.exe` vs 修前 `aios-database-rollup6.exe`）：
+    - `t5-332-aps-xdb-handoff-verify`（**PASS**，254.64s）：修前在 `D11-compre-target-deleted`（`41→42`）复现红（`0/0/0`、RVM `L3 AABB 16.285 mm`）；修后 `D11-compre-target-deleted`（`moved=1/0/0, max_dz=+16.289 mm`，RVM `AABB max 0.028 mm / p95 0.039 mm`）、`S4-compre-target-recreated`（`250104` 15s 零任务 + RVM PASS）、`teardown`（还原逐行相等 + RVM PASS）及 `C3-compre-hstu-xdb` apply & restore（双根 `max_dz=±34.695 mm`，`/PS-01-00194` & `/PS-01-00195` RVM 全绿 + 还原逐行相等）全部 PASS；
+    - `t5-332-aps-null-verify`（**PASS**，254.60s）：`A2-anci-compre-null`、`A2-anci-compre-null-bore`、`A2-anci-compre-null-dn100` 3 例 + 5 态 E3D 3.1 RVM（`AABB ≤ 0.028 mm / p95 ≤ 0.039 mm`）全部 PASS。
+
+### 模型生成输入缓存：目录库前移后校验并逐出持有旧目录会话的 `DbSet`（消除设计库未变时目录级联复用旧几何的静默缺陷）
+
+- **为什么**：`e3d_model_service::GENERATION_INPUT_CACHE`（以及 `HISTORICAL_INPUT_CACHE`、`WINDOW_PLAN_CACHE`）此前仅以 `(dbnum, source_sesno, design_file_identity)` 为键，缓存命中后不核对 `GenerationInput.dependency_sessions` 里经 `E3dDbResolver` 懒开的 CATA 目录库是否已前移到新会话。当设计库停在同一 `sesno`、而目录库连续两次变化（或设计库经历过任意一次常规增量后再改目录）时，目录级联排出的 `ModelOnly` 任务会命中缓存里仍打开着旧目录会话的 `DbSet`（及其 `element_cache`），静默用旧目录参数重算并把新目录落款盖成「已追平」，导致模型永久停留在旧尺寸。L2 实测 `t5-cata-c1-verify`（Paragon `db5052` `191→192→193`、`db8000` 停在 `1174`）在 `192→193` 还原步复现了该缺陷：`24384/33563` 的 `world_aabb.mins[0]` 仍停在 `192` 的 `9336.26` 而未回到 `1174` 基线的 `9365.31`。
+- **改**：
+  - `src/fast_model/e3d_model_service.rs`：新增 `dependency_sessions_match_current` / `dependency_sessions_still_current` / `dependency_sessions_reference_any`、`DbnumLru::remove_key` / `forget_where`、`WindowPlanCache::remove_key` / `forget_where` 与 `forget_generation_inputs_for_catalogues`；`generation_input`、`historical_input` 与 `UnitDeltaProducer::open` 在活服务（非冻结初始化快照）命中缓存时复用带 `FileStamp` 缓存的 `latest_source_version_of_file` 校验全部已打开依赖库会话，发现任一依赖库前移或不可读即在锁外释放旧 `DbSet` 并重建；新增 2 项单测；
+  - `src/fast_model/historical_input.rs`：新增 `HistoricalInputLru::forget_key` / `forget_where`（锁外 drop `OnceCell`）及 1 项单测；
+  - `src/data_interface/model_coverage.rs`：`reconcile_catalogue_group` 发现 `!stale.is_empty()` 时在目录级联排工前主动调用 `forget_generation_inputs_for_catalogues(&stale)`，与命中时校验构成双层防护。
+- **验证**：
+  - L0 单测：`cargo test --offline --lib -- historical_input::tests:: dependency_sessions_match_current dbnum_lru_remove_key model_coverage::tests::` → **28 passed / 0 failed**（0.37s）；
+  - L2 实测（隔离程序 `aios-database-catacache.exe` + `increment_replay-nondesi.exe` + `shadow-ams-nondesi`，`AIOS_REPLAY_STRICT_KEYS=1`）：
+    - `t5-cata-c1-verify`（`CT-C1` `db5052 191→192→193`、`db8000` 零写入 + `c1-02/04/06` 三态 E3D 3.1 RVM 表面对拍）：由红转绿 **PASS**（121.8s；`192→193` 主动释放 1 份陈旧输入缓存，`24384/33561` 精准 `moved=1/0/0 max 位移 [0.0, 0.0, -50.0]`，9 行与 `1174` 逐行相等，三态 L4 表面误差均 `p95 ≤ 0.004 mm / Hausdorff ≤ 0.016 mm`）；
+    - `t5-nondesi-c4-verify`（`CT-C4` 孤立目录件）：**PASS**（120.5s，零回归）；
+    - `t5-cata-c1-w2-merged`（`CT-W2 + CT-C1` 并窗净抵消 + `c1-06` RVM）：**PASS**（123.5s，零回归）。
 
 ### 几何库：写面片前把三角网格整理一遍，贴着的体并干净，夹着角的壁切穿，套管的洞取目录件的洞长；通用图元照剖分的网格写面片，切穿的孔留在板截面里（e3d-model #79、#84、#85、#86、#87）
 

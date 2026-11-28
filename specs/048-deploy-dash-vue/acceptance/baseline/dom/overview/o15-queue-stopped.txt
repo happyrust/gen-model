@@ -1,0 +1,151 @@
+# #view-queue
+<div id="view-queue">
+  <div class="q-head">
+    <h2 class="q-title">
+      "增量任务"
+    <span class="q-note">
+      "文件变了先解析保存，再生成模型"
+  <div id="q-paused" class="hidden q-paused">  （藏着，里面不记）
+  <div class="kpi-grid">
+    <div class="kpi-card" id="q-k-run">
+      <div class="kpi-top">
+        <span class="kpi-label">
+          <span class="accent q-dot">
+          "在跑"
+        <span class="kpi-hint">
+          "一次一个库"
+      <div class="kpi-val-row">
+        <span class="kpi-val" id="q-k-run-val">
+          "—"
+        <span class="kpi-unit">
+          "个库"
+      <div class="kpi-foot">
+        <span id="q-k-run-f1">
+        <span id="q-k-run-f2">
+    <div class="kpi-card" id="q-k-wait">
+      <div class="kpi-top">
+        <span class="kpi-label">
+          "排队"
+        <span class="kpi-hint" id="q-k-wait-hint">
+          "按出队顺序"
+      <div class="kpi-val-row">
+        <span class="kpi-val" id="q-k-wait-val">
+          "—"
+        <span class="kpi-unit">
+          "批"
+      <div class="kpi-foot">
+        <span id="q-k-wait-f1">
+    <div class="kpi-card" data-tip="挂起：巡检发现的变更，这个库来一次真实变更、或者后端空闲时才跑" id="q-k-held" tabindex="0">
+      <div class="kpi-top">
+        <span class="kpi-label">
+          <span class="q-dot warn">
+          "挂起"
+        <span class="kpi-hint">
+          "等真实变更"
+      <div class="kpi-val-row">
+        <span class="kpi-val" id="q-k-held-val">
+          "—"
+        <span class="kpi-unit">
+          "批"
+      <div class="kpi-foot">
+        <span id="q-k-held-f1">
+    <div class="kpi-card" id="q-k-day">
+      <div class="kpi-top">
+        <span class="kpi-label">
+          "近 # 小时"
+        <span class="kpi-hint">
+          "完成 / 失败"
+      <div class="kpi-val-row">
+        <span class="kpi-val" id="q-k-day-val">
+          "—"
+        <span class="kpi-unit" id="q-k-day-unit">
+      <div class="kpi-foot">
+        <span id="q-k-day-f1">
+        <button id="q-k-day-go" class="hidden link-btn">  （藏着，里面不记）
+  <div class="q-cols">
+    <div class="q-main">
+      <section aria-label="正在跑" class="panel-card q-run" id="q-run">
+        <div class="q-note">
+          "后端没在跑"
+      <section aria-label="队列" class="panel-card">
+        <div class="card-head">
+          <div class="card-head-left">
+            <h3 class="card-title">
+              "队列"
+            <span class="chips" id="q-chips">
+          <span class="q-note" id="q-rule">
+            "同一个库只有一行，新的变更会并进去；系统库先于设计库"
+        <div class="table-scroll">
+          <table class="data-table q-table">
+            <thead>
+              <tr>
+                <th>
+                  "位次"
+                <th>
+                  "库"
+                <th>
+                  "类型"
+                <th>
+                  "要做的"
+                <th>
+                  "会话区间"
+                <th>
+                  "来源"
+                <th>
+                  "状态"
+                <th class="num">
+                  "已等"
+            <tbody id="q-body">
+              <tr>
+                <td class="empty-cell" colspan="8">
+                  "后端没在跑"
+        <div class="q-foot">
+          <span id="q-foot-l">
+            "排到的库会跳到「正在跑」；挂起的等这个库来一次真实变更、或者后端空闲时再跑"
+          <span id="q-foot-r">
+    <div class="q-side">
+      <section aria-label="最近完成" class="panel-card">
+        <div class="card-head">
+          <h3 class="card-title">
+            "最近完成"
+          <span class="q-note" id="q-recent-n">
+        <div class="q-recent" id="q-recent">
+          <div class="q-empty">
+            "—"
+      <section aria-label="怎么读" class="panel-card">
+        <div class="card-head">
+          <h3 class="card-title">
+            "怎么读"
+        <dl class="q-dl">
+          <dt>
+            "增量"
+          <dd>
+            "只解析新保存的会话，再重算变了的模型"
+          <dt>
+            "首次导入"
+          <dd>
+            "库里还没有数据，从头解析整个库"
+          <dt>
+            "整库重建"
+          <dd>
+            "清掉这个库重来；上次写库中途断了时会自动排"
+          <dt>
+            "只生成模型"
+          <dd>
+            "数据不动，只把模型重新生成一遍"
+          <dt>
+            "节点带出"
+          <dd>
+            "有人在模型里点了缺数据的节点；增量同步暂停时只有它照样跑"
+          <dt>
+            "挂起"
+          <dd>
+            "巡检发现的变更，等这个库来一次真实变更、或者后端空闲时再跑"
+          <dt>
+            "等系统库"
+          <dd>
+            "设计库用到的系统库还在队里，等它跑完自动放行"
+# #view-tabs [data-view=queue]
+<button aria-current="page" class="active seg-btn" data-view="queue">
+  "增量任务"
+  <span id="q-tab-badge" class="hidden tab-badge">  （藏着，里面不记）

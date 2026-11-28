@@ -124,6 +124,10 @@ pub(crate) fn install_armed(
     if !armed {
         return;
     }
+    // 同库批量预热在读库前拍下的是同一个 `observed_epoch`；前一根 `restore_root` 自己经
+    // `state.insert` 推进了该库的 `commit_epochs`，这里按库记住 `(起点纪元, 本批推进后的当前纪元)`，
+    // 让同起点纪元的后续根接续比对，而外部并发提交仍会打破纪元并照旧拒掉陈旧镜像。
+    let mut self_advanced: HashMap<u32, (u64, u64)> = HashMap::new();
     for spec in specs {
         let image = SLOT.with(|slot| {
             slot.borrow_mut()
@@ -135,7 +139,7 @@ pub(crate) fn install_armed(
         };
         let outcome = match image {
             Err(error) => Err(error),
-            Ok(image) => install_one(store, mesh_dir, spec, image),
+            Ok(image) => install_one(store, mesh_dir, spec, image, &mut self_advanced),
         };
         SLOT.with(|slot| {
             if let Some(slot) = slot.borrow_mut().as_mut() {
@@ -150,24 +154,29 @@ fn install_one(
     mesh_dir: &Path,
     spec: &RepublishRoot,
     image: DurableRootImage,
+    self_advanced: &mut HashMap<u32, (u64, u64)>,
 ) -> Result<(), String> {
     if let Some(reason) = rejection(&image, spec.root, mesh_dir, spec.baseline_sesno, spec.target_sesno)
     {
         return Err(reason);
     }
     let dbnum = spec.root.dbno();
-    let installed = store.restore_root(
+    let expected_epoch = match self_advanced.get(&dbnum).copied() {
+        Some((base_epoch, current_epoch)) if base_epoch == image.observed_epoch => current_epoch,
+        _ => image.observed_epoch,
+    };
+    let Some(new_epoch) = store.restore_root(
         spec.root,
         image.records,
         image.receipt,
-        image.observed_epoch,
-    );
-    if !installed {
+        expected_epoch,
+    ) else {
         return Err(format!(
             "durable hydrate failed: projection epoch changed while reading root {} (dbnum {dbnum})",
             spec.root
         ));
-    }
+    };
+    self_advanced.insert(dbnum, (image.observed_epoch, new_epoch));
     Ok(())
 }
 
@@ -965,6 +974,142 @@ mod tests {
             "{reason}"
         );
         assert!(store.receipt(super::super::model_memory_store::ProjectionScope::Current, root()).is_none());
+    }
+
+    #[test]
+    fn multiple_roots_in_same_dbnum_install_together_without_self_invalidating_epoch() {
+        let store = ModelMemoryStore::default();
+        let dir = mesh_dir();
+        std::fs::write(dir.join("mesh_a.mesh"), b"mesh").unwrap();
+
+        let outer = RefNo::new(24384, 100);
+        let inner = RefNo::new(24384, 101);
+        let peer = RefNo::new(24384, 102);
+
+        let outer_only = ProjectedGeometry {
+            record_id: "24384_200".into(),
+            geometry_id: GeometryId::Element {
+                refno: "24384/200".into(),
+            },
+            source_refno: RefNo::new(24384, 200),
+            ancestors: vec![packed_refno(RefNo::new(24384, 200)), packed_refno(outer)],
+            ..record("mesh_a", 1923)
+        };
+        let shared_pane = ProjectedGeometry {
+            record_id: "24384_201".into(),
+            geometry_id: GeometryId::Element {
+                refno: "24384/201".into(),
+            },
+            source_refno: RefNo::new(24384, 201),
+            ancestors: vec![
+                packed_refno(RefNo::new(24384, 201)),
+                packed_refno(inner),
+                packed_refno(outer),
+            ],
+            ..record("mesh_a", 1923)
+        };
+        let peer_box = ProjectedGeometry {
+            record_id: "24384_202".into(),
+            geometry_id: GeometryId::Element {
+                refno: "24384/202".into(),
+            },
+            source_refno: RefNo::new(24384, 202),
+            ancestors: vec![packed_refno(RefNo::new(24384, 202)), packed_refno(peer)],
+            ..record("mesh_a", 1923)
+        };
+
+        let observed = store.commit_epoch(8000);
+        let images = HashMap::from([
+            (outer, Ok(image(vec![outer_only, shared_pane.clone()], 1923, 2, observed))),
+            (inner, Ok(image(vec![shared_pane], 1923, 1, observed))),
+            (peer, Ok(image(vec![peer_box], 1923, 1, observed))),
+        ]);
+        let specs = [
+            RepublishRoot { root: outer, baseline_sesno: 1923, target_sesno: 1925 },
+            RepublishRoot { root: inner, baseline_sesno: 1923, target_sesno: 1925 },
+            RepublishRoot { root: peer, baseline_sesno: 1923, target_sesno: 1925 },
+        ];
+        let _guard = HydrateGuard::arm(images);
+        install_armed(&store, &dir, &specs);
+
+        for r in [outer, inner, peer] {
+            assert!(
+                store.root_projection_complete(
+                    super::super::model_memory_store::ProjectionScope::Current,
+                    r,
+                    &dir,
+                ),
+                "同库批量装回的根 {r} 必须全部装进内存投影，不能被前一根自己的装入抬纪元挡掉"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_commit_still_rejects_stale_batch_images() {
+        let store = ModelMemoryStore::default();
+        let dir = mesh_dir();
+        std::fs::write(dir.join("mesh_a.mesh"), b"mesh").unwrap();
+
+        let root_a = RefNo::new(24384, 300);
+        let root_b = RefNo::new(24384, 301);
+        let rec_a = ProjectedGeometry {
+            record_id: "24384_310".into(),
+            geometry_id: GeometryId::Element { refno: "24384/310".into() },
+            source_refno: RefNo::new(24384, 310),
+            ancestors: vec![packed_refno(RefNo::new(24384, 310)), packed_refno(root_a)],
+            ..record("mesh_a", 41)
+        };
+        let rec_b = ProjectedGeometry {
+            record_id: "24384_311".into(),
+            geometry_id: GeometryId::Element { refno: "24384/311".into() },
+            source_refno: RefNo::new(24384, 311),
+            ancestors: vec![packed_refno(RefNo::new(24384, 311)), packed_refno(root_b)],
+            ..record("mesh_a", 41)
+        };
+
+        let stale_epoch = store.commit_epoch(8000);
+        let external = ProjectedGeometry {
+            record_id: "24384_399".into(),
+            geometry_id: GeometryId::Element { refno: "24384/399".into() },
+            source_refno: RefNo::new(24384, 399),
+            ancestors: vec![packed_refno(RefNo::new(24384, 399))],
+            ..record("mesh_a", 42)
+        };
+        store.commit(
+            super::super::model_memory_store::ProjectionScope::Current,
+            vec![super::super::model_memory_store::ProjectionCommit {
+                upserts: vec![external],
+                ..Default::default()
+            }],
+        );
+        let fresh_epoch = store.commit_epoch(8000);
+        assert_ne!(stale_epoch, fresh_epoch);
+
+        let _guard = HydrateGuard::arm(HashMap::from([
+            (root_a, Ok(image(vec![rec_a], 41, 1, stale_epoch))),
+            (root_b, Ok(image(vec![rec_b], 41, 1, fresh_epoch))),
+        ]));
+        install_armed(
+            &store,
+            &dir,
+            &[
+                RepublishRoot { root: root_a, baseline_sesno: 41, target_sesno: 42 },
+                RepublishRoot { root: root_b, baseline_sesno: 41, target_sesno: 42 },
+            ],
+        );
+
+        assert!(
+            incomplete_reason(root_a).contains("projection epoch"),
+            "外部真实提交之前读出的陈旧镜像仍必须被拒绝"
+        );
+        assert!(
+            store.root_projection_complete(
+                super::super::model_memory_store::ProjectionScope::Current,
+                root_b,
+                &dir,
+            ),
+            "外部提交之后读出的新镜像照常装入"
+        );
     }
 
     #[test]

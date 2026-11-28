@@ -1,0 +1,301 @@
+{"step":3,"op":"goto","label":"","method":"GET","origin":"","path":"/v1/info","query":[],"auth":false,"xHeaders":["x-client"],"body":null}
+{"step":3,"op":"goto","label":"","method":"GET","origin":"","path":"/v1/status","query":["summary=1"],"auth":false,"xHeaders":["x-client"],"body":null}
+{"step":3,"op":"goto","label":"","method":"GET","origin":"","path":"/v1/status","query":[],"auth":false,"xHeaders":["x-client"],"body":null}
+{"step":3,"op":"goto","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=0","max=1","source=backend","wait=0"],"auth":false,"xHeaders":["x-client"],"body":null}
+{"step":3,"op":"goto","label":"","method":"GET","origin":"","path":"/v1/info","query":[],"auth":false,"xHeaders":["x-client"],"body":null}
+{"step":3,"op":"goto","label":"","method":"GET","origin":"","path":"/v1/services/versions","query":[],"auth":false,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"POST","origin":"","path":"/v1/auth/login","query":[],"auth":false,"xHeaders":["x-client"],"body":{"username":"admin","password":"sha256:8c6976e5b541"}}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/status","query":["summary=1"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/status","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/info","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/services/versions","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/jobs","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/sites","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=0","max=1","source=backend","wait=0"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=0","max=200","source=backend","wait=0"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/status","query":["since=5"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=15","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=16","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=17","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=18","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=19","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/status","query":["since=6"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=20","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=21","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=22","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=23","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":7,"op":"expect","label":"登录成功：令牌和账号名存进浏览器","method":"GET","origin":"","path":"/v1/logs","query":["after=24","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":9,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/status","query":["since=7"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":9,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=25","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":11,"op":"click","label":"button[aria-label='连接或导入站点']","method":"GET","origin":"","path":"/v1/logs","query":["after=26","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":11,"op":"click","label":"button[aria-label='连接或导入站点']","method":"GET","origin":"","path":"/v1/logs","query":["after=27","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":12,"op":"clicktext","label":"#site-import-modal .modal-head-tools button","method":"GET","origin":"","path":"/v1/logs","query":["after=28","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":14,"op":"click","label":"#server-password","method":"GET","origin":"","path":"/v1/logs","query":["after=29","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"GET","origin":"","path":"/v1/status","query":["since=8"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"POST","origin":"http://127.0.0.1:18792","path":"/v1/auth/login","query":[],"auth":false,"xHeaders":["x-client"],"body":{"username":"admin","password":"sha256:8c6976e5b541"}}
+{"step":15,"op":"key","label":"","method":"OPTIONS","origin":"","path":"/v1/auth/login","query":[],"auth":false,"xHeaders":[],"body":null}
+{"step":15,"op":"key","label":"","method":"OPTIONS","origin":"","path":"/v1/status","query":[],"auth":false,"xHeaders":[],"body":null}
+{"step":15,"op":"key","label":"","method":"OPTIONS","origin":"","path":"/v1/refresh","query":[],"auth":false,"xHeaders":[],"body":null}
+{"step":15,"op":"key","label":"","method":"OPTIONS","origin":"","path":"/v1/info","query":[],"auth":false,"xHeaders":[],"body":null}
+{"step":15,"op":"key","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/status","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"POST","origin":"http://127.0.0.1:18792","path":"/v1/refresh","query":[],"auth":true,"xHeaders":["x-client"],"body":{}}
+{"step":15,"op":"key","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/info","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/config","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/services/versions","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"OPTIONS","origin":"","path":"/v1/config","query":[],"auth":false,"xHeaders":[],"body":null}
+{"step":15,"op":"key","label":"","method":"OPTIONS","origin":"","path":"/v1/services/versions","query":[],"auth":false,"xHeaders":[],"body":null}
+{"step":15,"op":"key","label":"","method":"OPTIONS","origin":"","path":"/v1/jobs","query":[],"auth":false,"xHeaders":[],"body":null}
+{"step":15,"op":"key","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/jobs","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/sites","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"OPTIONS","origin":"","path":"/v1/sites","query":[],"auth":false,"xHeaders":[],"body":null}
+{"step":15,"op":"key","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=0","max=1","source=backend","wait=0"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=0","max=1","source=backend","wait=0"],"auth":false,"xHeaders":[],"body":null}
+{"step":15,"op":"key","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=0","max=200","source=backend","wait=0"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=0","max=200","source=backend","wait=0"],"auth":false,"xHeaders":[],"body":null}
+{"step":15,"op":"key","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/sites","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"GET","origin":"","path":"/v1/status","query":["summary=1"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/status","query":["summary=1"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"OPTIONS","origin":"","path":"/v1/status","query":["summary=1"],"auth":false,"xHeaders":[],"body":null}
+{"step":15,"op":"key","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=27","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=27","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":15,"op":"key","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/status","query":["since=7"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"OPTIONS","origin":"","path":"/v1/status","query":["since=7"],"auth":false,"xHeaders":[],"body":null}
+{"step":15,"op":"key","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=28","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=28","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":15,"op":"key","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/status","query":["since=8"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"OPTIONS","origin":"","path":"/v1/status","query":["since=8"],"auth":false,"xHeaders":[],"body":null}
+{"step":15,"op":"key","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=29","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=29","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":15,"op":"key","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=30","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=30","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":15,"op":"key","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/status","query":["since=9"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"OPTIONS","origin":"","path":"/v1/status","query":["since=9"],"auth":false,"xHeaders":[],"body":null}
+{"step":15,"op":"key","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=31","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=31","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":15,"op":"key","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=32","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=32","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":15,"op":"key","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=33","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=33","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":15,"op":"key","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/status","query":["since=10"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"OPTIONS","origin":"","path":"/v1/status","query":["since=10"],"auth":false,"xHeaders":[],"body":null}
+{"step":15,"op":"key","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=34","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=34","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":15,"op":"key","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/status","query":["since=11"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"OPTIONS","origin":"","path":"/v1/status","query":["since=11"],"auth":false,"xHeaders":[],"body":null}
+{"step":15,"op":"key","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=35","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=35","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":15,"op":"key","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=36","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=36","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":15,"op":"key","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=37","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=37","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":15,"op":"key","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=38","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":15,"op":"key","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=38","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":17,"op":"click","label":"#fleet-rows .site-main[data-base='']","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/status","query":["since=12"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"click","label":"#fleet-rows .site-main[data-base='']","method":"OPTIONS","origin":"","path":"/v1/status","query":["since=12"],"auth":false,"xHeaders":[],"body":null}
+{"step":17,"op":"click","label":"#fleet-rows .site-main[data-base='']","method":"GET","origin":"","path":"/v1/status","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"click","label":"#fleet-rows .site-main[data-base='']","method":"POST","origin":"","path":"/v1/refresh","query":[],"auth":true,"xHeaders":["x-client"],"body":{}}
+{"step":17,"op":"click","label":"#fleet-rows .site-main[data-base='']","method":"GET","origin":"","path":"/v1/info","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"click","label":"#fleet-rows .site-main[data-base='']","method":"GET","origin":"","path":"/v1/config","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"click","label":"#fleet-rows .site-main[data-base='']","method":"GET","origin":"","path":"/v1/services/versions","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"click","label":"#fleet-rows .site-main[data-base='']","method":"GET","origin":"","path":"/v1/logs","query":["after=0","max=1","source=backend","wait=0"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"click","label":"#fleet-rows .site-main[data-base='']","method":"GET","origin":"","path":"/v1/jobs","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"click","label":"#fleet-rows .site-main[data-base='']","method":"GET","origin":"","path":"/v1/sites","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"click","label":"#fleet-rows .site-main[data-base='']","method":"GET","origin":"","path":"/v1/logs","query":["after=0","max=200","source=backend","wait=0"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"click","label":"#fleet-rows .site-main[data-base='']","method":"GET","origin":"","path":"/v1/logs","query":["after=40","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"click","label":"#fleet-rows .site-main[data-base='']","method":"GET","origin":"","path":"/v1/status","query":["since=10"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"click","label":"#fleet-rows .site-main[data-base='']","method":"GET","origin":"","path":"/v1/logs","query":["after=41","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"click","label":"#fleet-rows .site-main[data-base='']","method":"GET","origin":"","path":"/v1/logs","query":["after=42","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"click","label":"#fleet-rows .site-main[data-base='']","method":"GET","origin":"","path":"/v1/status","query":["since=11"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"click","label":"#fleet-rows .site-main[data-base='']","method":"GET","origin":"","path":"/v1/logs","query":["after=43","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"click","label":"#fleet-rows .site-main[data-base='']","method":"GET","origin":"","path":"/v1/logs","query":["after=44","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"click","label":"#fleet-rows .site-main[data-base='']","method":"GET","origin":"","path":"/v1/status","query":["since=12"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"click","label":"#fleet-rows .site-main[data-base='']","method":"GET","origin":"","path":"/v1/logs","query":["after=45","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"click","label":"#fleet-rows .site-main[data-base='']","method":"GET","origin":"","path":"/v1/logs","query":["after=46","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"click","label":"#fleet-rows .site-main[data-base='']","method":"GET","origin":"","path":"/v1/status","query":["since=13"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"click","label":"#fleet-rows .site-main[data-base='']","method":"GET","origin":"","path":"/v1/logs","query":["after=47","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":18,"op":"eval","label":"本页这台上再建一个站点（直接调接口备环境，请求体照 walk.json 建站那一条）","method":"POST","origin":"","path":"/v1/sites","query":[],"auth":true,"xHeaders":[],"body":{"project":{"e3d_root":"D:/walk-e3d","name":"兼容二号","dir":"","code":"7102","e3d_version":"e3d31","mdb":"ALL"},"services":{"database":8209,"backend":8222,"rs_server":9298,"frontend":3300,"loopback_only":false,"database_host":"127.0.0.1","room_enabled":true},"start":true,"note":"create-site"}}
+{"step":19,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=48","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":19,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/status","query":["since=14"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":19,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/notices","query":["after=0","max=50"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":19,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/sites","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":19,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=49","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":19,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/status","query":["since=19"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":19,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=50","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":19,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=51","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":19,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/status","query":["since=20"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":19,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=52","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":19,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=53","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":19,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/status","query":["since=21"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":19,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/sites","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":19,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/status","query":["summary=1"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":19,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/status","query":["summary=1"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":19,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/status","query":["summary=1"],"auth":false,"xHeaders":[],"body":null}
+{"step":19,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=54","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":20,"op":"reload","label":"","method":"OPTIONS","origin":"","path":"/v1/info","query":[],"auth":false,"xHeaders":[],"body":null}
+{"step":20,"op":"reload","label":"","method":"GET","origin":"","path":"/v1/info","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":20,"op":"reload","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/info","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":20,"op":"reload","label":"","method":"GET","origin":"","path":"/v1/status","query":["summary=1"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":20,"op":"reload","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/status","query":["summary=1"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":20,"op":"reload","label":"","method":"GET","origin":"","path":"/v1/status","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":20,"op":"reload","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=0","max=1","source=backend","wait=0"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":20,"op":"reload","label":"","method":"GET","origin":"","path":"/v1/info","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":20,"op":"reload","label":"","method":"GET","origin":"","path":"/v1/services/versions","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":20,"op":"reload","label":"","method":"OPTIONS","origin":"","path":"/v1/status","query":["summary=1"],"auth":false,"xHeaders":[],"body":null}
+{"step":20,"op":"reload","label":"","method":"GET","origin":"","path":"/v1/notices","query":["after=0","max=50"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":20,"op":"reload","label":"","method":"GET","origin":"","path":"/v1/jobs","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":20,"op":"reload","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=0","max=200","source=backend","wait=0"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":20,"op":"reload","label":"","method":"GET","origin":"","path":"/v1/sites","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":20,"op":"reload","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=55","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":20,"op":"reload","label":"","method":"GET","origin":"","path":"/v1/status","query":["since=22"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":20,"op":"reload","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=56","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":20,"op":"reload","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=57","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":20,"op":"reload","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=58","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":20,"op":"reload","label":"","method":"GET","origin":"","path":"/v1/status","query":["since=23"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":20,"op":"reload","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=59","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":20,"op":"reload","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=60","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":20,"op":"reload","label":"","method":"GET","origin":"","path":"/v1/status","query":["since=24"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":20,"op":"reload","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=61","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":20,"op":"reload","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=62","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":20,"op":"reload","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=63","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":20,"op":"reload","label":"","method":"GET","origin":"","path":"/v1/status","query":["since=25"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":20,"op":"reload","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=64","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":21,"op":"eval","label":"顶栏的站点下拉框换到「兼容二号」","method":"GET","origin":"","path":"/v1/sites/%E5%85%BC%E5%AE%B9%E4%BA%8C%E5%8F%B7/status","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":21,"op":"eval","label":"顶栏的站点下拉框换到「兼容二号」","method":"POST","origin":"","path":"/v1/sites/%E5%85%BC%E5%AE%B9%E4%BA%8C%E5%8F%B7/refresh","query":[],"auth":true,"xHeaders":["x-client"],"body":{}}
+{"step":21,"op":"eval","label":"顶栏的站点下拉框换到「兼容二号」","method":"GET","origin":"","path":"/v1/sites/%E5%85%BC%E5%AE%B9%E4%BA%8C%E5%8F%B7/info","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":21,"op":"eval","label":"顶栏的站点下拉框换到「兼容二号」","method":"GET","origin":"","path":"/v1/sites/%E5%85%BC%E5%AE%B9%E4%BA%8C%E5%8F%B7/config","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":22,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/sites/%E5%85%BC%E5%AE%B9%E4%BA%8C%E5%8F%B7/jobs","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":22,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/sites","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":22,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/sites/%E5%85%BC%E5%AE%B9%E4%BA%8C%E5%8F%B7/logs","query":["after=0","max=1","source=backend","wait=0"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":22,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/sites/%E5%85%BC%E5%AE%B9%E4%BA%8C%E5%8F%B7/logs","query":["after=0","max=200","source=backend","wait=0"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":22,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/sites/%E5%85%BC%E5%AE%B9%E4%BA%8C%E5%8F%B7/status","query":["since=10"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":22,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/sites/%E5%85%BC%E5%AE%B9%E4%BA%8C%E5%8F%B7/logs","query":["after=9","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":22,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/sites/%E5%85%BC%E5%AE%B9%E4%BA%8C%E5%8F%B7/logs","query":["after=10","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":22,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/sites/%E5%85%BC%E5%AE%B9%E4%BA%8C%E5%8F%B7/status","query":["since=11"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":22,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/sites/%E5%85%BC%E5%AE%B9%E4%BA%8C%E5%8F%B7/logs","query":["after=11","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":22,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/sites/%E5%85%BC%E5%AE%B9%E4%BA%8C%E5%8F%B7/logs","query":["after=12","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":22,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/sites/%E5%85%BC%E5%AE%B9%E4%BA%8C%E5%8F%B7/status","query":["since=12"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":22,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/sites/%E5%85%BC%E5%AE%B9%E4%BA%8C%E5%8F%B7/logs","query":["after=13","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":22,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/sites/%E5%85%BC%E5%AE%B9%E4%BA%8C%E5%8F%B7/status","query":["since=13"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":22,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/sites/%E5%85%BC%E5%AE%B9%E4%BA%8C%E5%8F%B7/logs","query":["after=14","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":22,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/sites/%E5%85%BC%E5%AE%B9%E4%BA%8C%E5%8F%B7/logs","query":["after=15","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"OPTIONS","origin":"","path":"/v1/status","query":[],"auth":false,"xHeaders":[],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/status","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"POST","origin":"http://127.0.0.1:18792","path":"/v1/refresh","query":[],"auth":true,"xHeaders":["x-client"],"body":{}}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/info","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/config","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/services/versions","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"OPTIONS","origin":"","path":"/v1/refresh","query":[],"auth":false,"xHeaders":[],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"OPTIONS","origin":"","path":"/v1/info","query":[],"auth":false,"xHeaders":[],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"OPTIONS","origin":"","path":"/v1/config","query":[],"auth":false,"xHeaders":[],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"OPTIONS","origin":"","path":"/v1/services/versions","query":[],"auth":false,"xHeaders":[],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/services/versions","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=0","max=1","source=backend","wait=0"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=0","max=1","source=backend","wait=0"],"auth":false,"xHeaders":[],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/jobs","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/sites","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"OPTIONS","origin":"","path":"/v1/jobs","query":[],"auth":false,"xHeaders":[],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"OPTIONS","origin":"","path":"/v1/sites","query":[],"auth":false,"xHeaders":[],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=0","max=200","source=backend","wait=0"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=0","max=200","source=backend","wait=0"],"auth":false,"xHeaders":[],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=70","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=70","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/status","query":["since=25"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"OPTIONS","origin":"","path":"/v1/status","query":["since=25"],"auth":false,"xHeaders":[],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=71","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=71","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/status","query":["since=26"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"OPTIONS","origin":"","path":"/v1/status","query":["since=26"],"auth":false,"xHeaders":[],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=72","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=72","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=73","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=73","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/status","query":["since=27"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"OPTIONS","origin":"","path":"/v1/status","query":["since=27"],"auth":false,"xHeaders":[],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=74","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=74","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=75","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=75","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/status","query":["since=28"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"OPTIONS","origin":"","path":"/v1/status","query":["since=28"],"auth":false,"xHeaders":[],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=76","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=76","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/sites","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"GET","origin":"","path":"/v1/status","query":["summary=1"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/status","query":["summary=1"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"OPTIONS","origin":"","path":"/v1/status","query":["summary=1"],"auth":false,"xHeaders":[],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=77","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=77","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=78","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=78","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/status","query":["since=29"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"OPTIONS","origin":"","path":"/v1/status","query":["since=29"],"auth":false,"xHeaders":[],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=79","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":24,"op":"click","label":"#fleet-rows .site-main[data-base='http://127.0.0.1:18792']","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=79","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":26,"op":"click","label":"#btn-theme","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=80","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":26,"op":"click","label":"#btn-theme","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=80","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":26,"op":"click","label":"#btn-theme","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/status","query":["since=30"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":26,"op":"click","label":"#btn-theme","method":"OPTIONS","origin":"","path":"/v1/status","query":["since=30"],"auth":false,"xHeaders":[],"body":null}
+{"step":27,"op":"click","label":"#btn-sidebar-toggle","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=81","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":27,"op":"click","label":"#btn-sidebar-toggle","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=81","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":27,"op":"click","label":"#btn-sidebar-toggle","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=82","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":27,"op":"click","label":"#btn-sidebar-toggle","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=82","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=83","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=83","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/status","query":["since=31"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/status","query":["since=31"],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=84","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=84","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=85","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=85","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/status","query":["since=32"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/status","query":["since=32"],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=86","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=86","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=87","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=87","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/status","query":["since=33"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/status","query":["since=33"],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=88","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=88","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=89","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=89","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=90","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=90","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/status","query":["since=34"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/status","query":["since=34"],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=91","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=91","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=92","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=92","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/status","query":["since=35"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/status","query":["since=35"],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=93","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=93","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=94","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=94","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=95","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=95","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/status","query":["since=36"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/status","query":["since=36"],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=96","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=96","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=97","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=97","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/status","query":["since=37"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/status","query":["since=37"],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=98","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=98","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=99","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=99","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/status","query":["since=38"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/status","query":["since=38"],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=100","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=100","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/sites","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/status","query":["summary=1"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/status","query":["summary=1"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/sites","query":[],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/status","query":["summary=1"],"auth":false,"xHeaders":[],"body":null}
+{"step":29,"op":"wait","label":"","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=101","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":29,"op":"wait","label":"","method":"OPTIONS","origin":"","path":"/v1/logs","query":["after=101","max=200","source=backend","wait=2"],"auth":false,"xHeaders":[],"body":null}
+{"step":32,"op":"noexceptions","label":"旧页面这一段没有未捕获的异常","method":"GET","origin":"http://127.0.0.1:18792","path":"/v1/logs","query":["after=102","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}

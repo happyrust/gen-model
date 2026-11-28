@@ -240,6 +240,108 @@ pub fn sources_from_plan_with_owners(
     out
 }
 
+/// GitHub #333：设计引用级联（如 `POSREF`）命中的同库下游根中，若落到 `CWBRAN`（规则 E）
+/// 或 `EQUI` / `ELCONN`（规则 F）上，它们自身并未改写记录、不在窗口账本里，但其路由节点
+/// （`RNODE` / `HATTA` / `TATTA` / `RATTA`）或端点（`ELCONN`）世界坐标已随参照件漂移。
+/// 把这些下游根作为二次源喂给电缆端点/路由级联，拉入挂在其上的同库/跨库 `CABLE`。
+pub fn secondary_sources_from_roots(
+    hit_roots: &BTreeSet<RefnoEnum>,
+    owners: &BTreeMap<(u32, u32), RefNo>,
+    roots_t: &[GenerationRoot],
+) -> Vec<CascadeSource> {
+    if hit_roots.is_empty() {
+        return Vec::new();
+    }
+    let root_nouns: BTreeMap<(u32, u32), &str> = roots_t
+        .iter()
+        .map(|root| {
+            let refno = refno_to_e3d(root.root);
+            ((refno.word0, refno.word1), root.noun.as_str())
+        })
+        .collect();
+    let cwbran_roots: BTreeSet<(u32, u32)> = roots_t
+        .iter()
+        .filter(|root| root.noun.trim().eq_ignore_ascii_case("CWBRAN"))
+        .map(|root| {
+            let refno = refno_to_e3d(root.root);
+            (refno.word0, refno.word1)
+        })
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut endpoint_containers = Vec::new();
+    for &hit in hit_roots {
+        let refno = refno_to_e3d(hit);
+        let key = (refno.word0, refno.word1);
+        let Some(&noun) = root_nouns.get(&key) else {
+            continue;
+        };
+        let Some(rule) = rule_for(noun) else {
+            continue;
+        };
+        if seen.insert(key) {
+            out.push(CascadeSource {
+                refno,
+                noun: noun.to_string(),
+                rule,
+            });
+            if rule == Rule::Endpoint {
+                endpoint_containers.push(refno);
+            }
+        }
+    }
+    // 对被 POSREF 命中的 EQUI 等端点容器沿 owners 展开子孙（覆盖其下 ELCONN），遇到嵌套 CWBRAN 改按 Rule::Route 收口。
+    if !endpoint_containers.is_empty() && !owners.is_empty() {
+        let children = children_index(owners);
+        let mut visited: BTreeSet<(u32, u32)> = endpoint_containers
+            .iter()
+            .map(|refno| (refno.word0, refno.word1))
+            .collect();
+        let mut frontier = endpoint_containers;
+        for _ in 0..SUBTREE_DEPTH_LIMIT {
+            let mut next = Vec::new();
+            for parent in &frontier {
+                let Some(kids) = children.get(&(parent.word0, parent.word1)) else {
+                    continue;
+                };
+                for &child in kids {
+                    let child_key = (child.word0, child.word1);
+                    if !visited.insert(child_key) {
+                        continue;
+                    }
+                    if cwbran_roots.contains(&child_key) {
+                        if seen.insert(child_key) {
+                            out.push(CascadeSource {
+                                refno: child,
+                                noun: "CWBRAN".to_string(),
+                                rule: Rule::Route,
+                            });
+                        }
+                        continue;
+                    }
+                    if seen.insert(child_key) {
+                        out.push(CascadeSource {
+                            refno: child,
+                            noun: root_nouns
+                                .get(&child_key)
+                                .copied()
+                                .unwrap_or("DESCENDANT")
+                                .to_string(),
+                            rule: Rule::Endpoint,
+                        });
+                    }
+                    next.push(child);
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+    }
+    out
+}
+
 /// 子树遍历的深度上限（`CWBRAN` 下最多两三层：`CTSTRA` → `RNODE` → `RATTA`；超过就是成环 / 坏数据）。
 const SUBTREE_DEPTH_LIMIT: usize = 16;
 
@@ -489,7 +591,7 @@ impl CableEndpointCascade {
     /// 跨库版（GitHub #35）：在同库版的结果上补 MDB 其余设计成员的点查（[`read_foreign_referrers`]）。
     /// 开关关（`off()`）或成员名单空 = 原样返回，一个成员库都不开。
     pub fn with_foreign_members(
-        mut self,
+        self,
         plan: &UpdatePlan,
         owners: &BTreeMap<(u32, u32), RefNo>,
         roots_t: &[GenerationRoot],
@@ -500,8 +602,56 @@ impl CableEndpointCascade {
             return self;
         }
         let sources = sources_from_plan_with_owners(plan, owners, roots_t);
-        self.foreign = read_foreign_referrers(&sources, owners, own_dbnum, members);
+        self.with_foreign_members_for_sources(&sources, owners, own_dbnum, members)
+    }
+
+    /// 给定源列表的跨库版点查（供主通道与 #333 二次传播通道共用）。
+    pub fn with_foreign_members_for_sources(
+        mut self,
+        sources: &[CascadeSource],
+        owners: &BTreeMap<(u32, u32), RefNo>,
+        own_dbnum: u32,
+        members: &[SourceDb],
+    ) -> Self {
+        if !self.enabled || members.is_empty() || sources.is_empty() {
+            return self;
+        }
+        self.foreign = read_foreign_referrers(sources, owners, own_dbnum, members);
         self
+    }
+
+    /// 合并二次传播（GitHub #333）的结果：计数相加、根集与跨库引用者取并集。
+    pub fn absorb(&mut self, other: Self) {
+        if !other.enabled {
+            return;
+        }
+        self.enabled = true;
+        self.engine_unavailable |= other.engine_unavailable;
+        self.sources += other.sources;
+        self.endpoint_sources += other.endpoint_sources;
+        self.route_sources += other.route_sources;
+        self.queries += other.queries;
+        self.query_failures += other.query_failures;
+        self.tables_present = self.tables_present.max(other.tables_present);
+        self.edges += other.edges;
+        self.referrer_without_root += other.referrer_without_root;
+        self.referrer_roots.extend(other.referrer_roots);
+        self.foreign.members_queried = self
+            .foreign
+            .members_queried
+            .max(other.foreign.members_queried);
+        self.foreign.queries += other.foreign.queries;
+        self.foreign.query_failures += other.foreign.query_failures;
+        self.foreign
+            .unreadable_members
+            .extend(other.foreign.unreadable_members);
+        for (dbnum, referrers) in other.foreign.referrers {
+            self.foreign
+                .referrers
+                .entry(dbnum)
+                .or_default()
+                .extend(referrers);
+        }
     }
 
     /// 跨库引用者（跨库交接的输入，[`crate::data_interface::cross_db_handoff::elements_by_dbnum`]）。
@@ -1154,6 +1304,77 @@ mod tests {
             ),
             BTreeMap::from([(250176, vec![cable.to_string(), segment.to_string()])])
         );
+    }
+
+    /// GitHub #333：设计引用级联（如 POSREF）命中的同库下游根中，仅 CWBRAN（Rule::Route）与
+    /// EQUI/ELCONN（Rule::Endpoint + 展开子孙）进入二次电缆级联；普通 STRU / PIPE / BRAN 不触发。
+    #[test]
+    fn secondary_sources_from_design_reference_roots_picks_cwbran_and_equi_elconn_only() {
+        let mut owners = BTreeMap::new();
+        // 300 = CWBRAN-DST -> 301 = RNODE（query_points 会自动展开 CWBRAN 子树）
+        owners.insert((r(301).word0, r(301).word1), r(300));
+        // 400 = EQUI-DST -> 401 = ELCONN
+        owners.insert((r(401).word0, r(401).word1), r(400));
+        // 500 = STRU（无关根，不应进二次源）
+        let roots_t = vec![
+            root(300, "CWBRAN"),
+            root(400, "EQUI"),
+            root(500, "STRU"),
+        ];
+        let hits = set(&[300, 400, 500]);
+        let sources = secondary_sources_from_roots(&hits, &owners, &roots_t);
+        assert!(
+            sources
+                .iter()
+                .any(|s| s.refno == r(300) && s.rule == Rule::Route),
+            "POSREF 命中的 CWBRAN 必须作为 Rule::Route 二次源: {sources:?}"
+        );
+        assert!(
+            sources
+                .iter()
+                .any(|s| s.refno == r(400) && s.rule == Rule::Endpoint),
+            "POSREF 命中的 EQUI 必须作为 Rule::Endpoint 二次源: {sources:?}"
+        );
+        assert!(
+            sources
+                .iter()
+                .any(|s| s.refno == r(401) && s.rule == Rule::Endpoint),
+            "POSREF 命中的 EQUI 下的 ELCONN 子孙必须展开进入二次源: {sources:?}"
+        );
+        assert!(
+            !sources.iter().any(|s| s.refno == r(500)),
+            "无关根 STRU 不应进入电缆二次源: {sources:?}"
+        );
+    }
+
+    #[test]
+    fn absorb_merges_secondary_cable_cascade_roots_counts_and_foreign() {
+        let mut primary =
+            CableEndpointCascade::from_edges(&[equi(1)], &endpoint_edges(&[10]), |refno| {
+                vec![refno]
+            });
+        let mut secondary =
+            CableEndpointCascade::from_edges(&[cwbran(2)], &endpoint_edges(&[20]), |refno| {
+                vec![refno]
+            });
+        let foreign_cable = RefNo::new(word0_of(250176), 77);
+        secondary.foreign = ForeignReferrers {
+            members_queried: 1,
+            queries: 3,
+            query_failures: 0,
+            unreadable_members: BTreeMap::new(),
+            referrers: BTreeMap::from([(
+                250176,
+                BTreeSet::from([(foreign_cable.word0, foreign_cable.word1)]),
+            )]),
+        };
+        primary.absorb(secondary);
+        assert_eq!(primary.sources, 2);
+        assert_eq!(primary.endpoint_sources, 1);
+        assert_eq!(primary.route_sources, 1);
+        assert_eq!(primary.referrer_roots, set(&[10, 20]));
+        assert_eq!(primary.foreign.referrer_count(), 1);
+        assert_eq!(primary.foreign.queries, 3);
     }
 
     // ---- 真库（手动）：zdj7200 的六根电缆 + 现有窗口两态逐字相同 ----

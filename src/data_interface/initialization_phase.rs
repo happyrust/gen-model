@@ -353,6 +353,9 @@ struct CoordinatorState {
     /// 与不经 `run_cli` 的入口没有这一步，不该被它拦住。
     startup_reconcile_pending: bool,
     startup_rooms_pending: bool,
+    /// 启动期常驻房间参照模型尚未建成之前，阻断 `DataPhase::Meta` 之外的相（CATA/DESI）出队：
+    /// 先让 `SYST` 等必备数据入库完成、再装载 `ResidentRoomModel`，避免 Design 任务抢在参照模型前跑。
+    design_blocked_until_resident_ready: bool,
     room_bootstrap: StartupRoomBootstrap,
     /// 本次启动核对到的覆盖面。进程级事实，**不随 `begin_discovery` 清**：重扫开
     /// 一个新 epoch，但启动那一刻核了多少库不会因此改变。
@@ -378,6 +381,7 @@ impl Default for CoordinatorState {
             model_in_flight: false,
             startup_reconcile_pending: false,
             startup_rooms_pending: false,
+            design_blocked_until_resident_ready: false,
             room_bootstrap: StartupRoomBootstrap {
                 status: "idle",
                 ..Default::default()
@@ -518,6 +522,9 @@ impl InitializationCoordinator {
             return true;
         }
         let state = self.state();
+        if state.design_blocked_until_resident_ready && phase != DataPhase::Meta {
+            return false;
+        }
         epoch_id == state.epoch_id
             && state.status == InitializationStatus::Running
             && state.current_phase == Some(phase)
@@ -596,6 +603,12 @@ impl InitializationCoordinator {
     pub fn take_rescan_requested(&self) -> bool {
         let mut state = self.state();
         std::mem::take(&mut state.needs_rescan)
+    }
+
+    /// 只看不取：队列暂停时 worker 据此决定要不要做换阶段重扫，取走留给重扫本身
+    /// （[`Self::take_rescan_requested`]）。
+    pub fn rescan_requested(&self) -> bool {
+        self.state().needs_rescan
     }
 
     /// 相取自 `blocker` 自己：一条阻断的相与它的肇事者是同一件事的两半，分两个
@@ -760,6 +773,30 @@ impl InitializationCoordinator {
             InitializationStatus::AwaitingTrigger
         };
         adopted
+    }
+
+    /// 一个库的行重新排上了（必备数据库失败之后的自动重试，ADR-110）：摘掉当前清单里**只挡它自己**的那些阻断——
+    /// 那是它上一次失败留下的，行既然又排上了就该让它出队；再失败会再挂一条。挡整相的阻断不动。返回摘掉几条；
+    /// 清单期（`epoch_id` 对不上）与 epoch 0 什么都不动。
+    ///
+    /// 整面重扫装新清单时阻断是整份替换的，用不着这个。它给「有行在跑、不换清单」那条并入路用：不摘的话重试的那一行
+    /// 并入活动清单以后被自己上一次失败的阻断挡着（[`Self::allows_dbnum`]），要等到下一次整份装清单（周期对账，最长 300 秒）
+    /// 才出得了队。调用方要先把这一行记进清单（[`Self::adopt_rows`]）再调：屏障由这一行自己接着撑，不会因为阻断摘了
+    /// 就让后面的相抢先。`failed` / `blocked` 计数是这份清单的流水，不回退。
+    pub fn lift_scoped_blockers(&self, epoch_id: u64, dbnum: u32) -> usize {
+        let mut state = self.state();
+        if epoch_id == 0 || epoch_id != state.epoch_id {
+            return 0;
+        }
+        let before = state.blockers.len();
+        state
+            .blockers
+            .retain(|blocker| !(blocker.dbnum_scoped && blocker.dbnum == Some(dbnum)));
+        let lifted = before - state.blockers.len();
+        if lifted > 0 {
+            Self::recompute_barrier(&mut state);
+        }
+        lifted
     }
 
     pub fn data_ready(&self) -> bool {
@@ -994,6 +1031,14 @@ impl InitializationCoordinator {
         state.room_bootstrap.status = "ready";
         state.room_bootstrap.current_dbnum = None;
         state.room_bootstrap.stage = Some("complete".into());
+    }
+
+    pub fn begin_room_resident_gate(&self) {
+        self.state().design_blocked_until_resident_ready = true;
+    }
+
+    pub fn release_room_resident_gate(&self) {
+        self.state().design_blocked_until_resident_ready = false;
     }
 
     pub fn startup_rooms_pending(&self) -> bool {
@@ -1447,6 +1492,110 @@ mod tests {
             2
         );
         assert_eq!(mixed.snapshot().status, "running");
+    }
+
+    /// ADR-110：`startup_autorun = false` 的站点启动时，清单整份挂着装进来；里面有带「启动必做」标记的 Meta 行时，
+    /// 重扫把清单拨到运行（`arm`），Meta 相过得了阶段闸、设计库照旧过不了。Meta 跑完要一轮换阶段重扫；那一轮
+    /// 只剩挂起的设计库行、没有标记行，清单按 `hold` 装，回到「等触发」——和这一轮之前一样。
+    #[test]
+    fn a_held_manifest_armed_for_startup_musts_runs_meta_then_awaits_trigger_again() {
+        let coordinator = coordinator();
+        let epoch = coordinator.begin_discovery();
+        coordinator.install_manifest(
+            epoch,
+            [DataPhase::Meta, DataPhase::Meta, DataPhase::Design],
+            true,
+            [],
+        );
+        assert_eq!(coordinator.snapshot().status, "awaiting_trigger");
+        assert!(
+            !coordinator.allows_dbnum(DataPhase::Meta, epoch, Some(8191)),
+            "整份挂着的清单谁都不放"
+        );
+
+        coordinator.arm();
+        assert_eq!(coordinator.snapshot().status, "running");
+        assert!(coordinator.allows_dbnum(DataPhase::Meta, epoch, Some(8191)));
+        assert!(
+            !coordinator.allows_dbnum(DataPhase::Design, epoch, Some(8000)),
+            "阶段闸照旧：Meta 没跑完，设计库不放"
+        );
+
+        // Meta 两行都跑完，队里只剩那条挂起的设计库行：换阶段，要一轮重扫，重扫之前谁都不放。
+        coordinator.reconcile_pending(epoch, [(DataPhase::Design, false)]);
+        assert!(coordinator.rescan_requested(), "换阶段要一轮重扫");
+        assert_eq!(coordinator.snapshot().status, "discovering");
+        assert!(!coordinator.allows_dbnum(DataPhase::Design, epoch, Some(8000)));
+
+        // 换阶段重扫：Meta 都是最新，没有标记行；设计库那一行还挂着，清单按 hold 装。
+        let next = coordinator.begin_discovery();
+        coordinator.install_manifest(next, [DataPhase::Design], true, []);
+        let after = coordinator.snapshot();
+        assert_eq!(after.status, "awaiting_trigger");
+        assert_eq!(after.current_phase, Some("design"));
+        assert!(!after.data_ready, "设计库没入，数据清单不算就绪");
+        assert!(
+            !coordinator.allows_dbnum(DataPhase::Design, next, Some(8000)),
+            "设计库的行照旧等触发"
+        );
+        assert!(!coordinator.rescan_requested(), "装完清单不再要重扫");
+    }
+
+    /// ADR-110：必备数据库失败之后自动重试，重试的那一行并入活动清单（有别的行在跑、不换清单）时，要摘掉它上一次
+    /// 失败留下的、只挡它自己的阻断，不然它被自己的旧阻断挡着出不了队。只摘这一个库的：别的库的、挡整相的都不动；
+    /// 屏障由并进来的那一行接着撑，后面的相不会抢先。
+    #[test]
+    fn a_retried_library_sheds_only_its_own_scoped_blockers() {
+        let coordinator = coordinator();
+        let epoch = coordinator.begin_discovery();
+        coordinator.install_manifest(
+            epoch,
+            [DataPhase::Meta, DataPhase::Meta, DataPhase::Design],
+            false,
+            [],
+        );
+        // 5100 失败了：只挡它自己；另一个库 6002 也失败了。
+        coordinator.mark_failed(epoch, PhaseBlocker::new(DataPhase::Meta, "文件被占用").scoped_to(5100));
+        coordinator.mark_failed(epoch, PhaseBlocker::new(DataPhase::Meta, "解析失败").scoped_to(6002));
+        coordinator.reconcile_pending(epoch, [(DataPhase::Design, false)]);
+        assert!(!coordinator.allows_dbnum(DataPhase::Meta, epoch, Some(5100)));
+        assert!(
+            !coordinator.allows_dbnum(DataPhase::Design, epoch, Some(8000)),
+            "Meta 还有库没入，设计库不放"
+        );
+
+        assert_eq!(coordinator.lift_scoped_blockers(0, 5100), 0, "epoch 0 不动");
+        assert_eq!(coordinator.lift_scoped_blockers(epoch + 1, 5100), 0, "对不上号不动");
+        assert!(!coordinator.allows_dbnum(DataPhase::Meta, epoch, Some(5100)));
+
+        // 重试的那一行先记进清单，再摘它的旧阻断。
+        assert_eq!(coordinator.adopt_rows(epoch, [(DataPhase::Meta, false)]), 1);
+        assert_eq!(coordinator.lift_scoped_blockers(epoch, 5100), 1);
+        assert!(
+            coordinator.allows_dbnum(DataPhase::Meta, epoch, Some(5100)),
+            "旧阻断摘了，重试的行出得了队"
+        );
+        assert!(
+            !coordinator.allows_dbnum(DataPhase::Meta, epoch, Some(6002)),
+            "别的库的阻断不动"
+        );
+        assert!(
+            !coordinator.allows_dbnum(DataPhase::Design, epoch, Some(8000)),
+            "屏障还在 Meta：设计库不会抢先"
+        );
+        assert_eq!(coordinator.lift_scoped_blockers(epoch, 5100), 0, "摘过了，再摘没有");
+
+        // 挡整相的阻断（扫描期认不准是谁的错）不归这里管，带着库号也不摘。
+        let whole = self::coordinator();
+        let epoch = whole.begin_discovery();
+        whole.install_manifest(
+            epoch,
+            [DataPhase::Meta],
+            false,
+            [PhaseBlocker::new(DataPhase::Meta, "同号多文件").with_dbnum(5100)],
+        );
+        assert_eq!(whole.lift_scoped_blockers(epoch, 5100), 0);
+        assert_eq!(whole.snapshot().status, "blocked");
     }
 
     /// 清单期（epoch 对不上）与 epoch 0 都不收：收进去的行会被下一次 `install_manifest`
@@ -1913,6 +2062,32 @@ mod tests {
     /// 扫描期的阻断没有任务，也就没有落盘的失败记录。`reason_ref` 这时必须为空
     /// ——指向一条不存在的记录，比不给更费人时间。
     #[test]
+    fn room_resident_gate_blocks_design_while_allowing_meta() {
+        let coordinator = coordinator();
+        let epoch = coordinator.begin_discovery();
+        coordinator.install_manifest(epoch, [DataPhase::Meta, DataPhase::Design], false, []);
+        coordinator.begin_room_resident_gate();
+
+        assert!(
+            coordinator.allows_dbnum(DataPhase::Meta, epoch, Some(8191)),
+            "Meta（SYST 等必备库）在常驻房间门开闭期间必须照常放行"
+        );
+        assert!(
+            !coordinator.allows_dbnum(DataPhase::Design, epoch, Some(7997)),
+            "常驻房间门未释放前不允许 Design 出队"
+        );
+
+        coordinator.release_room_resident_gate();
+        coordinator.reconcile_pending(epoch, [(DataPhase::Design, false)]);
+        let epoch2 = coordinator.begin_discovery();
+        coordinator.install_manifest(epoch2, [DataPhase::Design], false, []);
+        assert!(
+            coordinator.allows_dbnum(DataPhase::Design, epoch2, Some(7997)),
+            "释放常驻房间门后 Design 恢复放行"
+        );
+    }
+
+    #[test]
     fn a_scan_time_blocker_points_at_no_failure_record() {
         let blocker = CatalogueBlocker::new("目录清单不可读").into_phase(DataPhase::Meta);
         assert_eq!(blocker.task_id, None);
@@ -2047,6 +2222,20 @@ mod tests {
         assert_eq!(snap.status, "data_ready");
         assert!(snap.data_ready);
         assert!(!design_to_none.take_rescan_requested());
+    }
+
+    /// ADR-107：暂停中 worker 只看一眼「要不要换阶段重扫」，真去重扫的那一轮才取走。
+    #[test]
+    fn a_requested_rescan_can_be_seen_without_taking_it() {
+        let meta_to_none = coordinator();
+        let epoch = meta_to_none.begin_discovery();
+        meta_to_none.install_manifest(epoch, [DataPhase::Meta], false, []);
+        assert!(!meta_to_none.rescan_requested(), "meta 还没跑完，不该重扫");
+        meta_to_none.reconcile_pending(epoch, []);
+        assert!(meta_to_none.rescan_requested());
+        assert!(meta_to_none.rescan_requested(), "看一眼不取走");
+        assert!(meta_to_none.take_rescan_requested());
+        assert!(!meta_to_none.rescan_requested());
     }
 
     /// GitHub #167：文件事件快道只核对本轮变了的那几份文件，它的 blocker 是**局部**

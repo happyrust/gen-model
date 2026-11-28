@@ -1,0 +1,22 @@
+# #room-card
+<section aria-label="房间模型" class="panel-card" id="room-card">
+  <div class="card-head">
+    <div class="card-head-left">
+      <h2 class="card-title">
+        "房间模型"
+      <button class="link-btn" data-tip="看房间清单" id="room-counts" type="button">
+        "# 间房 · # 块面板"
+    <div class="card-tools">
+      <button class="btn-sm" id="btn-room-rebuild">
+        "重新初始化房间模型…"
+  <div class="room-body">
+    <span class="ok st-pill" id="room-badge">
+      "已就绪"
+    <div class="room-meta">
+      <div class="room-line" id="room-line">
+        "就绪 # 间房"
+      <div class="room-sub" id="room-phase">
+      <div class="room-err" id="room-error">
+      <div id="room-empty" class="hidden room-pre room-sub">  （藏着，里面不记）
+      <div id="room-receipt" class="hidden room-pre room-receipt room-sub">  （藏着，里面不记）
+      <div id="room-hint" class="hidden room-err warn">  （藏着，里面不记）

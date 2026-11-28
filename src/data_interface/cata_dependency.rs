@@ -1435,12 +1435,11 @@ mod tests {
             "落库入口必须用同一个写入口把窗口产物里的 CATA 依赖行落库"
         );
         let baseline = include_str!("../versioned_db/baseline_ingest.rs");
+        let compact: String = baseline.split_whitespace().collect::<Vec<_>>().join("");
         assert!(
-            baseline.contains("cata_dependency::resolve_dependency_rows_on(")
-                && baseline
-                    .contains("cata_dependency::render_dependency_transactions_unpersisted(")
-                && baseline.contains(".send_async(WriteJob::new(")
-                && baseline.contains("sql.clone(),"),
+            compact.contains("cata_dependency::resolve_dependency_rows_on(")
+                && compact.contains("cata_dependency::render_dependency_transactions_unpersisted(")
+                && compact.contains(".send_async(WriteJob::new(sql.clone(),"),
             "基线必须经同一条属性 lane 入库 CATA 依赖（单写者不变，ADR-077 D2）"
         );
         let publish = include_str!("model_refresh.rs");
