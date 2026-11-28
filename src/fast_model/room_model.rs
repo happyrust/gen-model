@@ -374,15 +374,142 @@ async fn build_room_panels_relate(room_key_word: &Vec<String>) -> anyhow::Result
     }
 }
 
+pub(crate) const ROOM_NAME_RULE_HD: &str = r"^[A-Z]\d{3}$";
+pub(crate) const ROOM_NAME_RULE_HD_TEXT: &str =
+    "房间号（名称里最后一个 - 之后的一段）须为 1 位大写字母加 3 位数字，如 R972";
+pub(crate) const ROOM_NAME_RULE_HH_TEXT: &str = "不校验房间号";
+
 /// hd 正则匹配是否满足房间命名规则
 pub fn match_room_name_hd(room_name: &str) -> bool {
-    let regex = Regex::new(r"^[A-Z]\d{3}$").unwrap();
-    regex.is_match(room_name)
+    static RULE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(ROOM_NAME_RULE_HD).expect("房间命名规则是合法正则"));
+    RULE.is_match(room_name)
 }
 
 /// hh 正则匹配是否满足房间命名规则
 pub fn match_room_name_hh(room_name: &str) -> bool {
     true
+}
+
+/// 运行期房间号匹配器：持有已编译正则（或 `None` = 不校验）与对应的规则原文/中文说明。
+#[derive(Clone)]
+pub(crate) struct RoomNameMatcher {
+    pattern: Option<String>,
+    regex: Option<Regex>,
+    text: String,
+}
+
+impl RoomNameMatcher {
+    pub(crate) fn from_pattern(pattern: Option<&str>) -> Result<Self, String> {
+        let trimmed = pattern.map(str::trim).filter(|s| !s.is_empty());
+        match trimmed {
+            None => Ok(Self {
+                pattern: None,
+                regex: None,
+                text: ROOM_NAME_RULE_HH_TEXT.to_string(),
+            }),
+            Some(pat) => {
+                let regex = regex::RegexBuilder::new(pat)
+                    .build()
+                    .map_err(|e| format!("房间号命名正则「{pat}」不合法: {e}"))?;
+                let text = if pat == ROOM_NAME_RULE_HD {
+                    ROOM_NAME_RULE_HD_TEXT.to_string()
+                } else {
+                    format!("房间号须匹配正则 {pat}")
+                };
+                Ok(Self {
+                    pattern: Some(pat.to_string()),
+                    regex: Some(regex),
+                    text,
+                })
+            }
+        }
+    }
+
+    pub(crate) fn configured() -> Self {
+        let default_pat = if cfg!(feature = "project_hd") {
+            Some(ROOM_NAME_RULE_HD)
+        } else {
+            None
+        };
+        let effective = crate::options::effective_room_name_rule(default_pat);
+        Self::from_pattern(effective.as_deref())
+            .unwrap_or_else(|_| Self::from_pattern(default_pat).expect("默认房间命名正则合法"))
+    }
+
+    pub(crate) fn is_match(&self, room_name: &str) -> bool {
+        match &self.regex {
+            Some(re) => re.is_match(room_name),
+            None => true,
+        }
+    }
+
+    pub(crate) fn pattern(&self) -> Option<&str> {
+        self.pattern.as_deref()
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+}
+
+/// 运行期房间号提取器：从房间节点全名中提取房间号。
+#[derive(Clone, Default)]
+pub(crate) struct RoomNumExtractor {
+    pattern: Option<String>,
+    regex: Option<Regex>,
+}
+
+impl RoomNumExtractor {
+    pub(crate) fn from_pattern(pattern: Option<&str>) -> Result<Self, String> {
+        let trimmed = pattern.map(str::trim).filter(|s| !s.is_empty());
+        match trimmed {
+            None => Ok(Self {
+                pattern: None,
+                regex: None,
+            }),
+            Some(pat) => {
+                let regex = regex::RegexBuilder::new(pat)
+                    .build()
+                    .map_err(|e| format!("房间号提取正则「{pat}」不合法: {e}"))?;
+                Ok(Self {
+                    pattern: Some(pat.to_string()),
+                    regex: Some(regex),
+                })
+            }
+        }
+    }
+
+    pub(crate) fn configured() -> Self {
+        let effective = crate::options::effective_room_extract_rule();
+        Self::from_pattern(effective.as_deref()).unwrap_or_default()
+    }
+
+    pub(crate) fn extract(&self, full_name: &str) -> Option<String> {
+        match &self.regex {
+            None => Some(
+                full_name
+                    .rsplit('-')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
+            ),
+            Some(re) => {
+                let caps = re.captures(full_name)?;
+                let matched = caps.get(1).or_else(|| caps.get(0))?;
+                let s = matched.as_str().trim();
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(s.to_string())
+                }
+            }
+        }
+    }
+
+    pub(crate) fn pattern(&self) -> Option<&str> {
+        self.pattern.as_deref()
+    }
 }
 
 /// 一间房的 `room_panel_relate` 写入：与 [`render_room_relate_write`] 同样是先清后写。

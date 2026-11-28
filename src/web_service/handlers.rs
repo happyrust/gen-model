@@ -1013,6 +1013,343 @@ fn require_room_resident_ready() -> Result<(), ApiError> {
         .map_err(|error| ApiError::coded(StatusCode::CONFLICT, "updating", error.to_string()))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct RoomRuleUpdateRequest {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub key_words: Option<Vec<String>>,
+    #[serde(default)]
+    pub room_noun: Option<String>,
+    #[serde(default)]
+    pub panel_depth: Option<usize>,
+    /// 省略 = 不改；空串 `""` = 恢复默认提取（按 `-` 分割取最后一段）；非空 = 正则提取房间号。
+    #[serde(default)]
+    pub extract_rule: Option<String>,
+    /// 省略 = 不改；空串 `""` = 不校验房间号；非空 = 校验房间号的正则。
+    #[serde(default)]
+    pub name_rule: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RoomRulePreviewRequest {
+    #[serde(default)]
+    pub key_words: Option<Vec<String>>,
+    #[serde(default)]
+    pub room_noun: Option<String>,
+    #[serde(default)]
+    pub panel_depth: Option<usize>,
+    /// 空串或省略 = 按 `-` 分割取最后一段；非空 = 按正则提取（有第 1 捕获组取第 1 组，否则取整段匹配）。
+    #[serde(default)]
+    pub extract_rule: Option<String>,
+    /// 空串或省略 = 不校验房间号；非空 = 校验房间号的正则。
+    #[serde(default)]
+    pub name_rule: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+fn current_room_rule_response() -> Result<Value, ApiError> {
+    use crate::fast_model::room_model::{RoomNameMatcher, RoomNumExtractor};
+    use crate::fast_model::room_topology::RoomHierarchy;
+
+    let Some(hierarchy) = RoomHierarchy::configured() else {
+        return Err(ApiError::coded(
+            StatusCode::CONFLICT,
+            "unsupported",
+            "本进程没有房间体制（编译时没有 project_hd / project_hh 特性）",
+        ));
+    };
+    let option = aios_core::get_db_option();
+    let key_words = crate::options::effective_room_key_words(option);
+    let matcher = RoomNameMatcher::configured();
+    let extractor = RoomNumExtractor::configured();
+    Ok(json!({
+        "enabled": crate::options::room_membership(),
+        "room_noun": hierarchy.room_noun(),
+        "panel_depth": hierarchy.panel_depth(),
+        "key_words": key_words,
+        "extract_rule": extractor.pattern(),
+        "name_rule": matcher.pattern(),
+        "name_rule_text": matcher.text(),
+    }))
+}
+
+/// GET /api/v1/rooms/rule — 读取本进程当前生效的房间认定规则（含运行期热更新）。
+pub async fn rooms_rule_get(State(_state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(current_room_rule_response()?))
+}
+
+/// PUT /api/v1/rooms/rule — 运行期热更新房间开关与认定规则（无需重启进程；随后调用
+/// `POST /api/v1/rooms/rebuild` 按新规则重新初始化房间模型）。
+pub async fn rooms_rule_put(
+    State(_state): State<AppState>,
+    Json(req): Json<RoomRuleUpdateRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    use crate::fast_model::room_model::{RoomNameMatcher, RoomNumExtractor};
+    use crate::fast_model::room_topology::RoomHierarchy;
+
+    if RoomHierarchy::compile_default().is_none() {
+        return Err(ApiError::coded(
+            StatusCode::CONFLICT,
+            "unsupported",
+            "本进程没有房间体制（编译时没有 project_hd / project_hh 特性）",
+        ));
+    }
+
+    let next_enabled = req.enabled.unwrap_or_else(crate::options::room_membership);
+
+    let key_words = match req.key_words {
+        None => None,
+        Some(raw) => {
+            let mut out = Vec::new();
+            for w in raw.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                if w.chars().count() > 32 {
+                    return Err(ApiError::bad_request(format!(
+                        "房间关键字「{w}」太长（最多 32 个字符）"
+                    )));
+                }
+                if w.chars().any(|c| c.is_control() || c == '"' || c == '\\') {
+                    return Err(ApiError::bad_request(format!(
+                        "房间关键字「{w}」不能含引号、反斜杠或控制字符"
+                    )));
+                }
+                if !out.iter().any(|x| x == w) {
+                    out.push(w.to_string());
+                }
+            }
+            if next_enabled && out.is_empty() {
+                return Err(ApiError::bad_request(
+                    "房间关键字至少要有一个（如 -RM）".to_string(),
+                ));
+            }
+            if out.len() > 16 {
+                return Err(ApiError::bad_request("房间关键字最多 16 个".to_string()));
+            }
+            if out.is_empty() { None } else { Some(out) }
+        }
+    };
+
+    let room_noun = match req.room_noun {
+        None => None,
+        Some(raw) => {
+            let noun = raw.trim().to_ascii_uppercase();
+            if noun.is_empty()
+                || noun.len() > 16
+                || !noun.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return Err(ApiError::bad_request(
+                    "房间节点类型须为 1~16 位字母/数字（如 FRMW、SBFR）".to_string(),
+                ));
+            }
+            Some(noun)
+        }
+    };
+
+    let panel_depth = match req.panel_depth {
+        None => None,
+        Some(d) if (1..=8).contains(&d) => Some(d),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "面板搜索层数须在 1 到 8 之间".to_string(),
+            ));
+        }
+    };
+
+    let extract_rule = match req.extract_rule {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                RoomNumExtractor::from_pattern(Some(trimmed)).map_err(ApiError::bad_request)?;
+                Some(Some(trimmed.to_string()))
+            }
+        }
+    };
+
+    let name_rule = match req.name_rule {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                RoomNameMatcher::from_pattern(Some(trimmed)).map_err(ApiError::bad_request)?;
+                Some(Some(trimmed.to_string()))
+            }
+        }
+    };
+
+    crate::options::set_runtime_room_rule(
+        req.enabled,
+        crate::options::RuntimeRoomRuleOverride {
+            key_words,
+            room_noun,
+            panel_depth,
+            name_rule,
+            extract_rule,
+        },
+    );
+
+    if req.enabled == Some(false) {
+        crate::fast_model::room_resident::mark_disabled(
+            crate::options::room_membership_off_reason(),
+        );
+    }
+
+    Ok(Json(current_room_rule_response()?))
+}
+
+/// POST /api/v1/rooms/rule/preview — 只读预览房间筛选与房间号提取结果：不写库、不改现行规则。
+pub async fn rooms_rule_preview(
+    State(_state): State<AppState>,
+    Json(req): Json<RoomRulePreviewRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    use crate::fast_model::room_model::{RoomNameMatcher, RoomNumExtractor};
+    use crate::fast_model::room_topology::{
+        RoomHierarchy, flatten_groups_by_file, load_room_groups_from_files,
+    };
+
+    let Some(cur_hierarchy) = RoomHierarchy::configured() else {
+        return Err(ApiError::coded(
+            StatusCode::CONFLICT,
+            "unsupported",
+            "本进程没有房间体制（编译时没有 project_hd / project_hh 特性）",
+        ));
+    };
+
+    let noun = match req.room_noun.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => cur_hierarchy.room_noun().to_string(),
+        Some(raw) => {
+            let up = raw.to_ascii_uppercase();
+            if up.len() > 16 || !up.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return Err(ApiError::bad_request(
+                    "房间节点类型须为 1~16 位字母/数字（如 FRMW、SBFR）".to_string(),
+                ));
+            }
+            up
+        }
+    };
+    let depth = match req.panel_depth {
+        None => cur_hierarchy.panel_depth(),
+        Some(d) if (1..=8).contains(&d) => d,
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "面板搜索层数须在 1 到 8 之间".to_string(),
+            ));
+        }
+    };
+    let hierarchy = RoomHierarchy::from_rule(&noun, depth);
+
+    let option = aios_core::get_db_option();
+    let key_words: Vec<String> = match req.key_words {
+        None => crate::options::effective_room_key_words(option),
+        Some(raw) => {
+            let mut out = Vec::new();
+            for w in raw.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                if !out.iter().any(|x| x == w) {
+                    out.push(w.to_string());
+                }
+            }
+            if out.is_empty() {
+                return Err(ApiError::bad_request(
+                    "房间关键字至少要有一个（如 -RM、-R-）".to_string(),
+                ));
+            }
+            out
+        }
+    };
+
+    let extractor = RoomNumExtractor::from_pattern(req.extract_rule.as_deref())
+        .map_err(ApiError::bad_request)?;
+    let matcher =
+        RoomNameMatcher::from_pattern(req.name_rule.as_deref()).map_err(ApiError::bad_request)?;
+
+    let loaded = load_room_groups_from_files(hierarchy.clone())
+        .await
+        .map_err(|e| {
+            ApiError::coded(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                format!("扫描设计文件失败：{e:#}"),
+            )
+        })?;
+    let groups = flatten_groups_by_file(loaded.by_file);
+    let candidates = groups.len();
+    let sample_limit = req.limit.unwrap_or(50).clamp(1, 200);
+    let reject_limit = 20usize;
+
+    let mut keyword_hits = 0usize;
+    let mut compliant = 0usize;
+    let mut samples = Vec::new();
+    let mut rejected = Vec::new();
+
+    for group in &groups {
+        if !key_words
+            .iter()
+            .any(|kw| !kw.is_empty() && group.name.contains(kw.as_str()))
+        {
+            continue;
+        }
+        keyword_hits += 1;
+        match extractor.extract(&group.name) {
+            None => {
+                if rejected.len() < reject_limit {
+                    rejected.push(json!({
+                        "refno": group.room.to_string(),
+                        "name": group.name,
+                        "room_num": "",
+                        "panels": group.panels.len(),
+                        "reason": "房间号提取正则未匹配",
+                    }));
+                }
+            }
+            Some(room_num) => {
+                if matcher.is_match(&room_num) {
+                    compliant += 1;
+                    if samples.len() < sample_limit {
+                        samples.push(json!({
+                            "refno": group.room.to_string(),
+                            "name": group.name,
+                            "room_num": room_num,
+                            "panels": group.panels.len(),
+                        }));
+                    }
+                } else if rejected.len() < reject_limit {
+                    rejected.push(json!({
+                        "refno": group.room.to_string(),
+                        "name": group.name,
+                        "room_num": room_num,
+                        "panels": group.panels.len(),
+                        "reason": "不满足房间号命名正则",
+                    }));
+                }
+            }
+        }
+    }
+
+    Ok(Json(json!({
+        "rule": {
+            "room_noun": hierarchy.room_noun(),
+            "panel_depth": hierarchy.panel_depth(),
+            "key_words": key_words,
+            "extract_rule": extractor.pattern(),
+            "name_rule": matcher.pattern(),
+            "name_rule_text": matcher.text(),
+        },
+        "funnel": {
+            "candidates": candidates,
+            "keyword_hits": keyword_hits,
+            "compliant": compliant,
+        },
+        "total_matched": compliant,
+        "samples": samples,
+        "rejected": rejected,
+    })))
+}
+
 /// POST /api/v1/rooms/rebuild — 「重新生成房间」：删掉全部房间数据、换代重建常驻参照模型、
 /// 逐库整库重算房间边。202 立即返回；进度与阶段看 `/health.room_build.resident.progress`
 /// （`source-snapshot` → `mesh-warm` → `edge-recompute`），生命周期在 `status` 里。
@@ -1398,6 +1735,8 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
             "geometry_concurrency": crate::fast_model::concurrency::snapshot(),
             "runtime_lag": crate::runtime_lag::snapshot(),
             "spatial_serial": crate::fast_model::spatial_state::spatial_serial_snapshot(),
+            // PBS 树重建的状态与最近一次回执：只读进程内那份，不读库，连不上库时一样给。
+            "pbs": crate::fast_model::pbs_rebuild::health(),
             "sul_db": sul_db,
             "static_assets": state.static_assets,
             "debug_dbnums": debug_dbnums,
@@ -1571,6 +1910,8 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         // 客户端知道「模型一致」是否包含房间归属。
         "room_membership": crate::options::room_membership(),
         "storage_version": storage_version_health(),
+        // PBS 树重建（`fast_model::pbs_rebuild`）：部署面板的 PBS 卡片按 `/health.pbs` 读状态与阶段；只读进程内回执，不读库。
+        "pbs": crate::fast_model::pbs_rebuild::health(),
         "model_cache": model_cache_health(true),
         // 本项目此刻生效的最小交付单元名词表。客户端要按元素归并生成根时只能靠它
         // ——`delivery_unit_types` 能整体替换默认值、`append_delivery_unit_types`

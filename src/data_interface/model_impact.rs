@@ -2602,12 +2602,11 @@ mod tests {
             other,
             "gen_model.non_attribute_literals 与源码重扫不一致，重跑 output/gen_read_set.py"
         );
-        // 目录参数、结构连接、电缆端点，再加上刚体前移读的 BFORI / ORI / POS。
+        // 目录参数、结构连接五个、电缆端点两个（刚体前移的 BFORI / ORI / POS 已改走类型化常量，且均属 DCHC=3 位姿类）。
         assert_eq!(
             file.gen_model.names,
             [
-                "BFORI", "CFRA", "CREF", "ENDREF", "JOIE", "JOIS", "ORI", "PARA", "PFRE", "POS",
-                "STAREF",
+                "CFRA", "CREF", "ENDREF", "JOIE", "JOIS", "PARA", "PFRE", "STAREF",
             ]
         );
 
@@ -2879,7 +2878,21 @@ mod tests {
         // 2026-11-24：e3d-model `4bac94c`（REFGLN 按两张 GRIDPL 的交线裁网格参考线）读 `GRDREF` /
         // `LVIS` / `RADIPL`。`e3d_model` 一半 206 → 209，并集 208 → 211。`GRDREF` 是字典 DCHC=0，
         // 上面那一列从 19 个变成 20 个；`LVIS` 是 DCHC=4，`RADIPL` 不在字典里。
-        assert_eq!(generation_read_set().len(), 211, "读取集合条数漂移");
+        // 2026-11-26：同步 e3d-model 新增几何属性读点 `BOTC` / `LBLIND` / `UNIPAR` 并对齐 `gen_model.names`
+        // 类型化常量收口（GitHub #402）。`e3d_model` 一半 209 → 212，并集为 213。`LBLIND` 是字典 DCHC=4，
+        // `BOTC` / `UNIPAR` 不在字典里，DCHC=0 成员仍为 20 个。
+        assert_eq!(generation_read_set().len(), 213, "读取集合条数漂移");
+        for name in ["BOTC", "LBLIND", "UNIPAR"] {
+            assert!(
+                generation_reads_attribute(name),
+                "{name} 必须在生成读取集合中"
+            );
+            assert!(
+                !attribute_is_metadata_only(name),
+                "{name} 不得被元数据门放行"
+            );
+        }
+        assert!(!attribute_is_metadata_only("BFORI"), "BFORI 属 DCHC=3 位姿类，不得被元数据门放行");
     }
 
     /// `PLCF`（开发计划 2026-09-15 S1 / D4）：三态与字典快照对得上，且**只作报表**——
