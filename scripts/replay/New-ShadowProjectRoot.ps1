@@ -79,7 +79,7 @@ function Get-HardLinkCount([string]$Path) {
     return $lines.Count
 }
 
-$summary = [ordered]@{ junctions = 0; hardlinks = 0; relinked = 0; copied = 0; left_for_replay = @() }
+$summary = [ordered]@{ junctions = 0; hardlinks = 0; relinked = 0; copied = 0; left_for_replay = @(); copied_for_replay = @() }
 
 # 1. 根下的文件（custom_evars.bat 等）真拷；其他项目目录 junction。
 Get-ChildItem -LiteralPath $Source -File | ForEach-Object {
@@ -109,6 +109,15 @@ New-Item -ItemType Directory -Force -Path $dbDst | Out-Null
 Get-ChildItem -LiteralPath $dbSrc -File | ForEach-Object {
     $dest = Join-Path $dbDst $_.Name
     if ($replayedFull -contains $_.FullName) {
+        if ($_.Name -match '^[A-Za-z]{2,4}sys$') {
+            # SYS 库（如 amssys）被回放用例覆盖，但同目录其它所有用例都依赖它解析 MDB /ALL，
+            # 不能留空；做独立物理副本（硬链接数 = 1），既保 TH-1 绝不写穿真工程，又保任何单跑/全跑均可启动。
+            if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Force }
+            Copy-Item -LiteralPath $_.FullName -Destination $dest
+            $summary.copied++
+            $summary.copied_for_replay += $dest
+            return
+        }
         $summary.left_for_replay += $dest
         if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Force }
         return
@@ -126,14 +135,21 @@ Get-ChildItem -LiteralPath $dbSrc -Directory | ForEach-Object {
     if ((New-JunctionIfMissing (Join-Path $dbDst $_.Name) $_.FullName) -eq 'junction') { $summary.junctions++ }
 }
 
-# 4. 自检：被回放的路径必须不存在；其它每个文件必须是硬链接（链接数 > 1）。
+# 4. 自检：被回放的非 SYS 路径必须不存在；被回放的 SYS 副本必须存在且硬链接数为 1（不写穿原件）；
+# 其它每个文件必须是硬链接（链接数 > 1）。
 $leftSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($dest in $summary.left_for_replay) {
     [void]$leftSet.Add($dest)
     if (Test-Path -LiteralPath $dest) { throw "自检失败：被回放的 $dest 仍存在" }
 }
+$copiedReplaySet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($dest in $summary.copied_for_replay) {
+    [void]$copiedReplaySet.Add($dest)
+    if (-not (Test-Path -LiteralPath $dest)) { throw "自检失败：SYS 独立副本 $dest 缺失" }
+    if ((Get-HardLinkCount $dest) -ne 1) { throw "自检失败：SYS 独立副本 $dest 是硬链接，会写穿原件" }
+}
 $notLinked = @(Get-ChildItem -LiteralPath $dbDst -File |
-    Where-Object { -not $leftSet.Contains($_.FullName) -and (Get-HardLinkCount $_.FullName) -le 1 } |
+    Where-Object { -not $leftSet.Contains($_.FullName) -and -not $copiedReplaySet.Contains($_.FullName) -and (Get-HardLinkCount $_.FullName) -le 1 } |
     ForEach-Object { $_.FullName })
 if ($notLinked.Count -gt 0) {
     throw "自检失败：这些文件不是到原件的硬链接（服务会读到陈旧库；原件里已没有的文件请手工处置）：$($notLinked -join '; ')"
@@ -149,4 +165,5 @@ if ($notLinked.Count -gt 0) {
     replayed_from = $replayedFrom
     replayed = $Replayed
     left_for_replay = $summary.left_for_replay
+    copied_for_replay = $summary.copied_for_replay
 } | ConvertTo-Json -Compress
