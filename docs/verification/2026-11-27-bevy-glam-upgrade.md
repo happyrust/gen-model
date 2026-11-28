@@ -2,7 +2,7 @@
 
 对应 plant-ui 仓的计划 `docs/plans/2026-11-27-bevy-egui-upgrade-plannotator.md` 阶段一。本文只写 gen-model 与它的依赖仓（old-aios-core、e3d-model、plant-mbd、pipe-model、nalgebra fork、rust-ploop-processor）；plant-ui 那一半另记。
 
-全部工作在成套 worktree `D:/work/plant-code/old/wt-bevy20/` 里做，只有本地提交，没有推送。日志在 `_logs/`，产物在 `_evidence/`，脚本在 `_scripts/`（路径都相对 `wt-bevy20/`）。
+全部工作在成套 worktree `D:/work/plant-code/old/wt-bevy20/` 里做。各仓的升级分支在 2026-11-29 推到了 GitHub（§2.7），各仓的主线都没有动。日志在 `_logs/`，产物在 `_evidence/`，脚本在 `_scripts/`（路径都相对 `wt-bevy20/`）。
 
 ## 结论
 
@@ -10,18 +10,18 @@
 - 落库字节没变。rkyv 归档布局（`.mesh` 文件、`trans:` / `aabb:` 记录 id 的输入）逐字节一致；语料目录里 118,452 个真实 `.mesh` 文件，新旧两版读出来的内容相同，重新序列化也还是原字节。
 - 数值没变。服务端实际调用的 170 个 glam 函数（4,699 处）在 glam 0.29.3 与 0.33.12 之间逐位相同。升级本来会让 5 个函数的结果末位变掉（共 15 处调用），这 5 个已按旧算式留在本仓代码里；e3d-model 六个样例库全量生成（70,587 件）的产物与升级前逐字节相同。
 - 连真库的一层在阶段四（2026-11-28）补了：隔离栈上对 AMS `dbnum=7997` 整库重生成，换依赖前后的程序落出的 11 张模型表逐行相同，15,508 个 `.mesh` 没有一个被重写（§2.6）。
-- 没做的：推送、把 aios_core 的 rev 改到新提交、并到最新主线，见「交接」。
+- 2026-11-29 收口（§2.7）：升级分支并进了 GitHub 上最新的 `refactor`（`cb8ae599b`）；nalgebra、rust-ploop-processor 改用 GitHub，aios_core 的 rev 改到了新提交；各仓的升级分支都推到了 GitHub。合并后的树上，除了两类与升级无关的红（本地提交里对未提交代码的引用、GitHub 主线自己带着的 4 条结构测试），各层与合并前相同或更好。还没做的见「交接」。
 
 ## 各仓的提交
 
 | 仓 | 分支 | 提交（旧 → 新） |
 |---|---|---|
-| old-aios-core | `upgrade/bevy-0.20`，基点 `1d17e36` | `714f560` rkyv 包装；`e3e0766` Transform 入口与两处旧算式；`39d45a3` derive_more / `angle_to`；`f949901` 换依赖 |
+| old-aios-core | `upgrade/bevy-0.20`，基点 `1d17e36` | `714f560` rkyv 包装；`e3e0766` Transform 入口与两处旧算式；`39d45a3` derive_more / `angle_to`；`f949901` 换依赖；`2a96a2f` nalgebra、rust-ploop-processor 改用 GitHub（2026-11-29） |
 | e3d-model | `upgrade/glam-0.33`，基点 `aa7fc2b` | `629fb5d` `glam_pin`；`711f60b` glam 0.33 |
 | plant-mbd | `upgrade/glam-0.33`，基点 `3dbf13a` | `cdf5de8` glam 版本要求放宽到 0.29–0.33 |
-| gen-model | `upgrade/bevy-0.20`，基点 `b38334d05` | `f4a9a4e7b` 归档金标准；`09840b5b7` 改走 aios_core 入口、数值金标准；`6625d3dee` 换依赖；`06126bd70` rust-ploop-processor |
-| nalgebra（gitee fork 的本地克隆） | `glam-0.33` | `b1ac7e0f` 加 `glam033` / `convert-glam033` |
-| rust-ploop-processor（本地克隆） | `glam-0.33` | `8c54e6e` glam 0.33 |
+| gen-model | `upgrade/bevy-0.20`，基点 `b38334d05` | `f4a9a4e7b` 归档金标准；`09840b5b7` 改走 aios_core 入口、数值金标准；`6625d3dee` 换依赖；`06126bd70` rust-ploop-processor；`0cfa4d9ee` 并入 GitHub 的 `refactor`、`f607fdb54` 依赖改用 GitHub（2026-11-29） |
+| nalgebra（fork；2026-11-29 起在 `github.com/happyrust/nalgebra`） | `glam-0.33` | `b1ac7e0f` 加 `glam033` / `convert-glam033` |
+| rust-ploop-processor（2026-11-29 起在 `github.com/happyrust/rust-ploop-processor`） | `glam-0.33` | `8c54e6e` glam 0.33 |
 
 提交是按「先做在旧依赖上也成立的准备，最后一步才换依赖」排的：每个仓换依赖之前的提交在 glam 0.29.3 + bevy fork 上不改变任何结果（在基线副本上验过，见 §2.5），换依赖那一个提交只剩清单、锁文件和改名。
 
@@ -155,6 +155,36 @@ gen-model `refactor` 的 HEAD 自己编不全（带 `http_api` 的 `aios-databas
 - 后端工作目录需具备 `resource/surreal/*.surql`，否则连库加载公共函数时即报 `os error 3` 退出（`_scripts/stage4-stack.ps1` 已由 `Copy-BackendResource` 从与后端同版的 `resource` 目录拷贝）。
 - 经后台代理进程链拉起的进程会继承忽略 `Ctrl+C` 的控制台标记，导致向 `surreal.exe` 发 `Ctrl+C` 无法优雅停机；`_scripts/stage4-stack.ps1` 已在拉起前调用 `SetConsoleCtrlHandler(IntPtr.Zero, false)` 清除该标记，并在 6 秒未见日志确认时改发 `Ctrl+Break` 兜底。
 
+### 2.7 收口：并入 GitHub 上的主线，依赖改用 GitHub（2026-11-29）
+
+用户 01:38「先帮我合并，这些依赖如果是在 gitee的，可以帮我上传到github ，改用 github」；01:44 选的做法是先做成分支：升级分支与 GitHub 上的 `refactor` 合好、验过，连同依赖仓的升级分支推到 GitHub，主目录与共用的 vendor 目录不动。
+
+做了的：
+
+- `0cfa4d9ee`：`origin/refactor`（`cb8ae599b`，比升级分支多 212 个提交）并进 `upgrade/bevy-0.20`。冲突 6 个文件，都出在本地 `refactor` 那 18 个没推的提交与 GitHub 之间，与升级的提交无关：`src/web_service/mod.rs` 的模块声明取两边的并集；`tools/deploy-dash` 的版本号（本地 0.1.7、GitHub 0.1.8）与 `dashboard.html`（GitHub 上已是 `web-vue` 的构建产物）取 GitHub 的，合并后 `tools/deploy-dash` 整个目录与 GitHub 的逐文件相同。
+- `f607fdb54`：`nalgebra` 改指 `github.com/happyrust/nalgebra` 并钉到 `b1ac7e0f`；两段指向本地克隆的临时 `[patch]` 删掉，留一段把 gitee 的 nalgebra 地址并到同一个 GitHub 提交的（gitee 上的 parry fork 自己的清单里还指着 gitee）；`aios_core` 的 rev 改到 `2a96a2f`，根清单、`python/`、`pipe-model/` 三处一致。`Cargo.lock` 只多 3 行 `source = `。
+- old-aios-core `2a96a2f`：它自己的清单里 nalgebra、rust-ploop-processor 改指 GitHub。单独在这个仓里 `cargo check --locked --all-targets` 通过，`cargo tree -i nalgebra` 只有一份。
+- 推到 GitHub 的分支：old-aios-core `upgrade/bevy-0.20`（`2a96a2f`）、e3d-model `upgrade/glam-0.33`（`711f60b`）、plant-mbd `upgrade/glam-0.33`（`cdf5de8`）、gen-model `upgrade/bevy-0.20`；nalgebra、rust-ploop-processor 的 `glam-0.33` 在 `github.com/happyrust` 下的同名仓里。old-aios-core 的升级分支是在本地的 `codex/libgm-snout-caliber`（`1d17e36`）上做的，那个分支比 GitHub 上的多 9 个 PBS 的提交，它们作为祖先一起推上去了。
+
+合并后的树上各层（`_logs/gen-model-merge/summary.txt`，每次 cargo 经编译锁，脚本 `_scripts/genmodel-gate-locked.ps1`；旁边的依赖仓：old-aios-core `2a96a2f`、e3d-model `711f60b`、plant-mbd `cdf5de8`，e3d-io / e3d-attlib 是主目录那两份），与合并前干净提交那一轮（`_logs/gen-model-stage1/`）对照：
+
+| 层 | 合并前的干净提交 | 合并后 |
+|---|---|---|
+| 01-check-bin（带 `http_api` 的二进制） | 编不过 | 编不过，同样的错误 |
+| 02-doc-legacy | 1 过 | 1 过 |
+| 03–05 三道守卫、14 Python 单测 | 过 | 过 |
+| 06–11 | 35 / 6 / 16 / 20 / 10 / 5 过 | 相同 |
+| 12-lib-hd / 13-lib-hh | 编不过（`CompareReport` 缺字段） | 3316 过 / 5 败 / 161 忽略；3312 / 5 / 161 |
+
+红的两类，都不是升级带来的：
+
+- **01-check-bin 的 6 个错误**：本地提交 `5d950b0d4` 把 `src/web_service/mod.rs` 的整个工作副本扫进了提交，带进了对从未提交的代码的引用（`data_interface::db_tree::DbTreeError` 三处、`handlers::rooms_rule_{get,put,preview}` 三处，这些只在主目录的工作区里）；GitHub 上对应的提交 `dc288f4b9` 没有这几行。合并没有动它们：那是没做完的活的接线，在这个分支上拿掉，主目录将来并进这个分支时接线会跟着丢。把这两处临时拿掉再 check（`_scripts/genmodel-check-without-dangling-refs.ps1`，跑完原样恢复）：通过，0 个错误。也就是说，除了这 6 处悬空引用，带 `http_api` 的二进制连同 GitHub 新增的代码，在升级后的依赖上都编得过。
+- **库测试败的 5 条**：4 条是 GitHub 的 `refactor` 自己带着的，都是读源码文本的结构测试，没跟上它最后几个提交的改动——`manual_update::tests` 的 3 条（`a_manual_execute_opens_its_epoch_inside_the_activation_gate_and_stale_rows_are_adopted`、`a_node_enqueue_shares_the_manual_scan_and_branches_only_where_it_must`、`the_manual_receipt_says_what_the_dispatch_gate_waits_for`）读的 `manual_update.rs` 与 GitHub 的逐字节相同；`increment_manager::tests::meta_rows_swept_before_the_startup_verdict_are_marked_startup_essential` 读的那一段（`enqueue_discovered` 到 `sweep_holds_rows`）也逐字节相同，测试要的 `adopted.push((found.phase, hold && !must));` 在 GitHub 的文件里是 0 处（那里写的是 `hold && !(must || room_must)`）。另 1 条 `model_impact::tests::the_generation_read_set_mirrors_e3d_model_and_the_model_side_modules` 升级前后一直失败（§4 说的「两个 lib 测试」之一）：`generation_read_set.json` 与旁边 e3d-model 的数据漂开了。原先失败的另一条 `cata_dependency::tests::all_three_write_points_persist_catalogue_dependencies` 在合并后的树上过了。
+
+GitHub 这 212 个提交新增的 Rust 代码（37,754 行）按文本筛过：没有用到 §3.3 那 5 个留了旧算式的 glam 函数，也没有用到 §1 第 5 条改了名的接口；用到 glam 的新代码只有 `DMat4::from_translation`、`DVec3::new` / `from_array`、向量相减这几样。这是文本筛查，不是 §3.2 那种编译器普查。
+
+这一步没有做的：没有从合并后的分支编出后端起栈（二进制在提交过的代码上编不出来）；§2.1.1 那 15 个 CI 之外的集成测试（要 `http_api`）没有跑；glam 调用点普查没有在合并后的树上重跑；deploy-dash 的 web-vue 检查没有跑（目录与 GitHub 的相同）。
+
 ## 3. 数值是怎么查的
 
 ### 3.1 两个版本逐函数对拍
@@ -226,17 +256,23 @@ gen-model `refactor` 的 HEAD 自己编不全（带 `http_api` 的 `aios-databas
 
 ## 5. 交接：收口时要做的
 
-1. 推 gitee：nalgebra 的 `glam-0.33`（`b1ac7e0f`）、rust-ploop-processor 的 `glam-0.33`（`8c54e6e`）。推完删掉 gen-model `Cargo.toml` 里两段临时 `[patch]`，重新解析 `Cargo.lock`。
-2. 推 old-aios-core 的 `upgrade/bevy-0.20`，然后把 gen-model `Cargo.toml` 与 `python/Cargo.toml` 里 aios_core 的 rev（现在是 `3a3df62`，两处要逐字一致）改到新提交。
-3. e3d-model、plant-mbd 的分支并进各自主线。e3d-model 主线在这期间已经前进，`changelog.md` 顶部两边各加了一节，合并时都留。
-4. gen-model 的 `upgrade/bevy-0.20` 并进 refactor。升级改动在主目录未提交状态的快照上能干净套上（没有冲突），并之前再对一次当时的主线。
-5. plant-ui 也升到 glam 0.33 之后，把 plant-mbd 的 glam 版本要求从 `>=0.29, <0.34` 收紧成 `0.33`。
+2026-11-29 做掉的（§2.7）：两个 fork 的分支推到了 GitHub（不是原先打算的 gitee），临时 `[patch]` 删掉；old-aios-core 的升级分支推了，aios_core 的 rev 改了（根清单、`python/`、`pipe-model/` 三处）；gen-model 的升级分支并进了 GitHub 上的 `refactor` 并推了。
+
+还没做的：
+
+1. gen-model 的 `upgrade/bevy-0.20` 还只是 GitHub 上的一个分支，`refactor` 本身没有动，主目录（本地 `refactor` 加未提交的改动）没有切。把 GitHub 的 `refactor` 试合进主目录未提交状态的快照（`upgrade/wip-snapshot`），冲突是 18 个文件，比干净提交多出来的 12 个都在未提交的改动与 GitHub 的新提交之间，要改动的主人来解。
+2. 带 `http_api` 的二进制在提交过的代码上编不出来（§2.7）。要么把 `data_interface/db_tree.rs` 与 `handlers::rooms_rule_*` 提交上来，要么把 `src/web_service/mod.rs` 里那两处拿掉。
+3. GitHub 的 `refactor` 自己带着 4 条失败的结构测试（§2.7），与升级无关。
+4. 合并后的后端没有起过栈。并进主线之前，在隔离栈上照 §2.6 的做法再走一遍。
+5. e3d-model、plant-mbd 的升级分支并进各自主线。e3d-model 主线在这期间又前进了 20 个提交，试合并只有 `changelog.md` 一处冲突（两边各加了一节，都留）；并完要把 §3.2 的调用点普查在新代码上重跑一遍，看有没有用到那 5 个留旧算式的函数。
+6. plant-ui 的升级并进它的主线之后，把 plant-mbd 的 glam 版本要求从 `>=0.29, <0.34` 收紧成 `0.33`（gen-model 的主目录也升完之后）。
 
 ## 6. 怎么复跑
 
 ```powershell
 cd D:\work\plant-code\old\wt-bevy20\_scripts
 pwsh -NoProfile -File genmodel-gate.ps1 -Tag <名字> -RepoDir gen-model-wip      # CI 离线各层
+pwsh -NoProfile -File genmodel-gate-locked.ps1 -Tag <名字> -RepoDir gen-model   # 同样的各层，每次 cargo 经编译锁（§2.7 用的这个）
 pwsh -NoProfile -File genmodel-extra.ps1 -Tag <名字> -RepoDir gen-model-wip     # CI 之外的集成测试
 pwsh -NoProfile -File e3dmodel-gate.ps1 -Tag <名字>                             # e3d-model 的门 + 六库全量生成
 pwsh -NoProfile -File e3dmodel-compare.ps1 -A baseline -B <名字>                # 产物逐文件比
