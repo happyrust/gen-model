@@ -153,7 +153,9 @@ derive_more = { version = "1.0.0", features = ["deref", "deref_mut"] }
 bitflags = "2.4.0"
 bitvec = "1.0.0"
 chrono = "0.4.22"
-nalgebra = { git = "https://gitee.com/happydpc/nalgebra.git", features = [
+# nalgebra 0.33 的 fork，`glam-0.33` 分支（补了 glam 0.33 的互转特性）。2026-11-29 起用 GitHub 上的那一份并钉到提交，
+# 与 aios_core 里的声明一致；parry 那边还指着 gitee 的，由文件中部的 [patch] 并到同一个提交。
+nalgebra = { git = "https://github.com/happyrust/nalgebra", rev = "b1ac7e0f4c0bd4ed347f03d18bf8a731c3b34518", features = [
     "serde",
     "rkyv",
     "glam033",
@@ -164,7 +166,7 @@ parry3d = { git = "https://gitee.com/happydpc/parry.git", package = "parry3d", f
     "rkyv",
 ] }
 parry2d = { git = "https://gitee.com/happydpc/parry.git", package = "parry2d" }
-aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "3a3df626a8a32dee303b181e54592559047741b4", default-features = false }
+aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "2a96a2f32c2ef2e1fa8c135127c76bccfa090102", default-features = false }
 # Bevy 用 crates.io 的正式版（以前是 gitee.com/happydpc/bevy 的 fork），版本与 aios_core 里的声明一致。
 bevy_transform = { version = "0.20.1" }
 bevy_reflect = { version = "0.20.1" }
@@ -282,7 +284,7 @@ rmcp = { version = "=3.1.1", features = ["server", "transport-io"] }
 #
 # 前提：下面这个 vendor 目录必须存在，且停在与上面 rev 对应的提交上。
 #
-#   ../vendor/old-aios-core      codex/libgm-snout-caliber = 3a3df62
+#   ../vendor/old-aios-core      upgrade/bevy-0.20 = 2a96a2f
 #
 # old-pdms-io 与 old-parse-pdms-db 的那两条分别在 2026-09-04 随 `pdms_io` / `parse_pdms_db`
 # 依赖一起摘掉了（不再是任何 crate 的依赖，留着 patch 只会得到 cargo 的
@@ -299,16 +301,12 @@ rmcp = { version = "=3.1.1", features = ["server", "transport-io"] }
 aios_core = { path = "../vendor/old-aios-core" }
 # LOCAL-DEPS PATCH END
 #
-# ── 升级期间的临时重定向（收口时删除）────────────────────────────────────────────────────
-# gitee 的 nalgebra fork 要多一个 glam 0.33 的互转特性（`glam033` / `convert-glam033`，照 v029 那次提交加的）。
-# 那个提交还没推到 gitee，这里先指到本地克隆（old/wt-bevy20/forks/nalgebra，分支 glam-0.33）；
-# 推上去之后删掉这一段，让 Cargo.lock 锁到新的 rev。
+# ── nalgebra：依赖图里只留一份 ──────────────────────────────────────────────────────────────────
+# 本仓与 aios_core 的 nalgebra 都指 GitHub 上 fork 的 `glam-0.33` 分支（钉了提交，带 glam 0.33 的互转特性）。
+# parry（gitee 上的 fork）自己的清单里 nalgebra 还指着 gitee.com/happydpc/nalgebra；这一段把那个地址并到同一个提交上，
+# 否则依赖图里会有两份 nalgebra，类型对不上。parry 换成不再指 gitee 的版本之后可以删。
 [patch."https://gitee.com/happydpc/nalgebra"]
-nalgebra = { path = "../forks/nalgebra" }
-# rust-ploop-processor（aios_core 的依赖）同样先指到本地克隆的 `glam-0.33` 分支：它只改了一行 glam 版本，
-# 推上 gitee 之后删掉这一段。留在 0.29 也能编（它与 aios_core 之间只传标量），只是图里会多一份 glam。
-[patch."https://gitee.com/happydpc/rust-ploop-processor"]
-rust-ploop-processor = { path = "../forks/rust-ploop-processor/rust-ploop-processor" }
+nalgebra = { git = "https://github.com/happyrust/nalgebra", rev = "b1ac7e0f4c0bd4ed347f03d18bf8a731c3b34518" }
 #
 # 曾经还有第四路：parse_pdms_db → pdmsdb_engine_v2（git = pdms-io.git）。它是
 # old-pdms-io 那个仓留在依赖图里的最后一条尾巴，2026-09-04 随 parse_pdms_db 一起断了，
