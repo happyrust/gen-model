@@ -138,18 +138,7 @@ impl SurfaceClearanceParams {
             Some(other) => return Err(format!("target_kind 只接受 wall/any（收到 {other}）")),
         };
         let perpendicular = parse_flag("perpendicular", raw.perpendicular.as_deref(), true)?;
-        let max_distance_mm = match raw.max_distance_mm.as_deref().map(str::trim) {
-            None | Some("") => DEFAULT_MAX_DISTANCE_MM,
-            Some(text) => {
-                let value = parse_f32("max_distance_mm", text)?;
-                if value <= 0.0 || value > MAX_MAX_DISTANCE_MM {
-                    return Err(format!(
-                        "max_distance_mm 必须在 (0, {MAX_MAX_DISTANCE_MM}] 内（收到 {text}）"
-                    ));
-                }
-                value
-            }
-        };
+        let max_distance_mm = parse_max_distance(raw.max_distance_mm.as_deref())?;
         let debug = parse_flag("debug", raw.debug.as_deref(), false)?;
         Ok(Self {
             source,
@@ -158,6 +147,65 @@ impl SurfaceClearanceParams {
             perpendicular,
             max_distance_mm,
             debug,
+        })
+    }
+}
+
+/// `GET /api/v1/spatial/point-to-surface` 的 query 串原文。
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default)]
+pub struct RawPointToSurfaceQuery {
+    pub target_refno: Option<String>,
+    /// 世界坐标（E3D 世界 mm，与 `surface-clearance` 的结果点同一坐标系）。
+    pub x: Option<String>,
+    pub y: Option<String>,
+    pub z: Option<String>,
+    pub max_distance_mm: Option<String>,
+    pub debug: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PointToSurfaceParams {
+    pub target: RefU64,
+    pub point: [f32; 3],
+    pub max_distance_mm: f32,
+    pub debug: bool,
+}
+
+fn parse_max_distance(raw: Option<&str>) -> Result<f32, String> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(DEFAULT_MAX_DISTANCE_MM),
+        Some(text) => {
+            let value = parse_f32("max_distance_mm", text)?;
+            if value <= 0.0 || value > MAX_MAX_DISTANCE_MM {
+                return Err(format!(
+                    "max_distance_mm 必须在 (0, {MAX_MAX_DISTANCE_MM}] 内（收到 {text}）"
+                ));
+            }
+            Ok(value)
+        }
+    }
+}
+
+impl PointToSurfaceParams {
+    pub fn parse(raw: &RawPointToSurfaceQuery) -> Result<Self, String> {
+        let target = parse_refno("target_refno", raw.target_refno.as_deref())?;
+        let coordinate = |name: &str, value: Option<&str>| -> Result<f32, String> {
+            let text = value
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .ok_or_else(|| format!("{name} 必填：查询点的世界坐标（mm）"))?;
+            parse_f32(name, text)
+        };
+        Ok(Self {
+            target,
+            point: [
+                coordinate("x", raw.x.as_deref())?,
+                coordinate("y", raw.y.as_deref())?,
+                coordinate("z", raw.z.as_deref())?,
+            ],
+            max_distance_mm: parse_max_distance(raw.max_distance_mm.as_deref())?,
+            debug: parse_flag("debug", raw.debug.as_deref(), false)?,
         })
     }
 }
@@ -386,6 +434,74 @@ pub fn surface_clearance(
         stats,
         warnings,
     }
+}
+
+/// 一个世界点到目标网格外表面的最近点（`/point-to-surface`）。
+#[derive(Debug, Clone)]
+pub struct PointSurfaceHit {
+    pub distance: f32,
+    pub target_point: Point<Real>,
+    pub target_leaf: usize,
+    /// 命中三角的法向，翻成指向查询点；点正落在面上时取网格自身法向。取不到三角为 `None`。
+    pub normal: Option<Vector<Real>>,
+    /// `face`：最近点是查询点在命中面上的垂足；`edge`：最近点落在棱 / 角上（连线不沿面法向）。
+    pub feature: &'static str,
+}
+
+/// 点到面（#61）：与 [`surface_clearance`] 同一批叶子网格、同一把弦高误差。叶子按 AABB 到点的下界升序，
+/// 下界超过当前最优就停。`max_distance` 内没有任何面 → `None`。不判点在实体内外：网格未必闭合。
+pub fn point_to_surface(
+    point: Point<Real>,
+    target: &[LeafMesh],
+    max_distance: f32,
+) -> Option<PointSurfaceHit> {
+    let mut order: Vec<(f32, usize)> = target
+        .iter()
+        .enumerate()
+        .map(|(index, leaf)| (leaf.aabb().distance_to_local_point(&point, true), index))
+        .collect();
+    order.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut best: Option<(f32, Point<Real>, usize)> = None;
+    for (lower_bound, index) in order {
+        let bound = best.map_or(max_distance, |(distance, _, _)| distance);
+        if lower_bound > bound {
+            break;
+        }
+        let projected = target[index].mesh.project_local_point(&point, false).point;
+        let distance = (projected - point).norm();
+        if distance <= max_distance
+            && best.is_none_or(|(best_distance, _, _)| distance < best_distance)
+        {
+            best = Some((distance, projected, index));
+        }
+    }
+    let (distance, target_point, target_leaf) = best?;
+
+    let toward_point = unit_or_none(point - target_point);
+    let triangle = hit_candidates(&target[target_leaf].mesh, target_point, toward_point)
+        .into_iter()
+        .next();
+    let normal = match (
+        triangle
+            .and_then(|tri| tri.normal())
+            .map(|n| n.into_inner()),
+        toward_point,
+    ) {
+        (Some(n), Some(dir)) => Some(if n.dot(&dir) < 0.0 { -n } else { n }),
+        (Some(n), None) => Some(n),
+        (None, dir) => dir,
+    };
+    let tolerance = perpendicular_tolerance(distance);
+    let on_face = distance <= tolerance
+        || normal.is_some_and(|n| distance - (point - target_point).dot(&n) <= tolerance);
+    Some(PointSurfaceHit {
+        distance,
+        target_point,
+        target_leaf,
+        normal,
+        feature: if on_face { "face" } else { "edge" },
+    })
 }
 
 fn unit_or_none(v: Vector<Real>) -> Option<Vector<Real>> {
@@ -1481,6 +1597,165 @@ pub async fn run(
     })
 }
 
+pub const METHOD_POINT_TO_SURFACE: &str = "point_to_surface";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PointSurfaceResultJson {
+    pub distance_mm: f32,
+    pub target_point: PointJson,
+    /// `target_point − query_point`。
+    pub vector: DeltaJson,
+    /// 单位法向，指向查询点；取不到为 `null`。
+    pub normal: Option<PointJson>,
+    /// `face` / `edge`（见 [`PointSurfaceHit::feature`]）。
+    pub feature: &'static str,
+    pub target_leaf_refno: String,
+    pub target_leaf_noun: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PointToSurfaceResponse {
+    pub success: bool,
+    pub unit: &'static str,
+    pub method: &'static str,
+    pub accuracy_class: &'static str,
+    pub error_bound_mm: f32,
+    pub query_point: PointJson,
+    pub target: EndpointJson,
+    /// `None` = `max_distance_mm` 内没有面（warnings 里有 `beyond_max_distance`）。
+    pub result: Option<PointSurfaceResultJson>,
+    /// 只有目标侧：`source_sesno` 恒为 `null`（查询点不属于任何模型）。
+    pub model: ModelJson,
+    pub timing_ms: TimingJson,
+    pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub debug: Option<Vec<LeafDebugJson>>,
+}
+
+/// 把点到面的命中组成响应体（纯函数，便于单测）。
+pub fn point_to_surface_response(
+    params: &PointToSurfaceParams,
+    target_noun: &str,
+    target: &[LeafMesh],
+    hit: Option<PointSurfaceHit>,
+    mut warnings: Vec<String>,
+    timing_ms: TimingJson,
+) -> PointToSurfaceResponse {
+    let query = Point::new(params.point[0], params.point[1], params.point[2]);
+    let result = match hit {
+        Some(hit) => {
+            let vector = hit.target_point - query;
+            Some(PointSurfaceResultJson {
+                distance_mm: hit.distance,
+                target_point: hit.target_point.into(),
+                vector: DeltaJson {
+                    dx: vector.x,
+                    dy: vector.y,
+                    dz: vector.z,
+                },
+                normal: hit.normal.map(Into::into),
+                feature: hit.feature,
+                target_leaf_refno: target[hit.target_leaf].refno.clone(),
+                target_leaf_noun: target[hit.target_leaf].noun.clone(),
+            })
+        }
+        None => {
+            warnings.push(format!(
+                "beyond_max_distance: {} mm 内目标网格没有面",
+                params.max_distance_mm
+            ));
+            None
+        }
+    };
+    PointToSurfaceResponse {
+        success: true,
+        unit: UNIT,
+        method: METHOD_POINT_TO_SURFACE,
+        accuracy_class: ACCURACY_EXACT_SURFACE,
+        error_bound_mm: ERROR_BOUND_MM,
+        query_point: query.into(),
+        target: endpoint_json(params.target, target_noun, target),
+        result,
+        model: ModelJson {
+            source_sesno: None,
+            target_sesno: max_sesno(target),
+        },
+        timing_ms,
+        warnings,
+        debug: params.debug.then(|| leaf_debug(target)),
+    }
+}
+
+/// 端到端：取目标叶子行 → 拼网格 → 点到面 → 组响应。目标不限墙族。
+pub async fn run_point_to_surface(
+    db: &Surreal<Any>,
+    meshes_dir: PathBuf,
+    params: &PointToSurfaceParams,
+    noun: String,
+) -> Result<PointToSurfaceResponse, SurfaceClearanceError> {
+    let started = Instant::now();
+    let rows = fetch_leaf_rows(db, params.target).await?;
+    let key = params.target.to_string();
+    let target_noun = if noun.trim().is_empty() {
+        rows.iter()
+            .find(|row| row.refno == key)
+            .map(|row| row.noun.clone())
+            .unwrap_or_default()
+    } else {
+        noun.trim().to_ascii_uppercase()
+    };
+    if rows.is_empty() {
+        return Err(SurfaceClearanceError::NoModelMesh {
+            refno: params.target.to_string().replace('_', "/"),
+            detail: "没有模型面行（inst_relate / tubi_relate 里 anc 不含它，或 model_sesno 为空）"
+                .to_string(),
+        });
+    }
+    let target_refno = params.target;
+    let point = Point::new(params.point[0], params.point[1], params.point[2]);
+    let max_distance = params.max_distance_mm;
+    let (target, hit, warnings, load_ms, query_ms) = tokio::task::spawn_blocking(move || {
+        let mut warnings = Vec::new();
+        let load_started = Instant::now();
+        let target = build_leaf_meshes(&rows, &meshes_dir, &mut warnings);
+        let load_ms = load_started.elapsed().as_millis();
+        if target.is_empty() {
+            return Err(SurfaceClearanceError::NoModelMesh {
+                refno: target_refno.to_string().replace('_', "/"),
+                detail: format!(
+                    "{} 行叶子一个网格文件都读不到: {}",
+                    rows.len(),
+                    warnings.join("; ")
+                ),
+            });
+        }
+        let query_started = Instant::now();
+        let hit = point_to_surface(point, &target, max_distance);
+        Ok((
+            target,
+            hit,
+            warnings,
+            load_ms,
+            query_started.elapsed().as_millis(),
+        ))
+    })
+    .await
+    .map_err(|join| anyhow::anyhow!("point-to-surface 计算任务异常结束: {join}"))??;
+    let timing_ms = TimingJson {
+        load: load_ms,
+        query: query_ms,
+        total: started.elapsed().as_millis(),
+    };
+    Ok(point_to_surface_response(
+        params,
+        &target_noun,
+        &target,
+        hit,
+        warnings,
+        timing_ms,
+    ))
+}
+
 /// 供 handler 复用的 debug 视图（`HashMap` 只是为了不把 `dashmap` 类型漏到 handler 层）。
 pub fn cache_sizes() -> HashMap<&'static str, usize> {
     HashMap::from([
@@ -2390,6 +2665,139 @@ mod tests {
             ..Default::default()
         };
         assert!(SurfaceClearanceParams::parse(&bad_kind).is_err());
+    }
+
+    #[test]
+    fn point_to_surface_finds_the_foot_on_the_nearest_face() {
+        let near = leaf(
+            "1/10",
+            "WALL",
+            box_mesh([0.0, 500.0, 0.0], [1000.0, 700.0, 300.0]),
+        );
+        let far = leaf(
+            "1/11",
+            "PANE",
+            box_mesh([0.0, 2000.0, 0.0], [1000.0, 2200.0, 300.0]),
+        );
+        let hit =
+            point_to_surface(Point::new(400.0, 0.0, 150.0), &[far, near], 50_000.0).expect("hit");
+        assert!(approx(hit.distance, 500.0, 1e-3), "{}", hit.distance);
+        assert_eq!(hit.target_leaf, 1, "近的那片");
+        assert!(approx(hit.target_point.y, 500.0, 1e-3));
+        assert_eq!(hit.feature, "face");
+        let normal = hit.normal.expect("normal");
+        assert!(approx(normal.y, -1.0, 1e-5), "法向指向查询点: {normal:?}");
+    }
+
+    #[test]
+    fn point_to_surface_reports_edges_and_respects_max_distance() {
+        let wall = leaf(
+            "1/10",
+            "WALL",
+            box_mesh([0.0, 500.0, 0.0], [1000.0, 700.0, 300.0]),
+        );
+        // 斜对墙的竖棱：最近点在棱上，连线不沿任一面法向。
+        let hit = point_to_surface(
+            Point::new(-300.0, 100.0, 150.0),
+            std::slice::from_ref(&wall),
+            50_000.0,
+        )
+        .expect("hit");
+        assert!(approx(hit.distance, 500.0, 1e-3), "{}", hit.distance);
+        assert_eq!(hit.feature, "edge");
+        assert!(point_to_surface(Point::new(400.0, 0.0, 150.0), &[wall], 499.0).is_none());
+    }
+
+    #[test]
+    fn point_on_the_surface_is_zero_distance_with_the_mesh_normal() {
+        let wall = leaf(
+            "1/10",
+            "WALL",
+            box_mesh([0.0, 500.0, 0.0], [1000.0, 700.0, 300.0]),
+        );
+        let hit =
+            point_to_surface(Point::new(400.0, 500.0, 150.0), &[wall], 50_000.0).expect("hit");
+        assert!(hit.distance <= 1e-3);
+        assert_eq!(hit.feature, "face");
+        assert!(hit.normal.is_some());
+    }
+
+    #[test]
+    fn point_to_surface_response_carries_provenance_and_beyond_warning() {
+        let params = PointToSurfaceParams::parse(&RawPointToSurfaceQuery {
+            target_refno: Some("1/10".into()),
+            x: Some("400".into()),
+            y: Some("0".into()),
+            z: Some("150".into()),
+            max_distance_mm: Some("100".into()),
+            ..Default::default()
+        })
+        .expect("parse");
+        let wall = leaf(
+            "1/10",
+            "WALL",
+            box_mesh([0.0, 500.0, 0.0], [1000.0, 700.0, 300.0]),
+        );
+        let target = [wall];
+        let timing = || TimingJson {
+            load: 0,
+            query: 0,
+            total: 0,
+        };
+        let miss = point_to_surface_response(&params, "WALL", &target, None, Vec::new(), timing());
+        assert_eq!(miss.method, METHOD_POINT_TO_SURFACE);
+        assert_eq!(miss.accuracy_class, ACCURACY_EXACT_SURFACE);
+        assert_eq!(miss.error_bound_mm, ERROR_BOUND_MM);
+        assert!(miss.result.is_none());
+        assert!(
+            miss.warnings
+                .iter()
+                .any(|w| w.starts_with("beyond_max_distance: "))
+        );
+        assert_eq!(miss.model.target_sesno, Some(1));
+        assert_eq!(miss.model.source_sesno, None);
+
+        let hit = point_to_surface(Point::new(400.0, 0.0, 150.0), &target, 50_000.0);
+        let found = point_to_surface_response(&params, "WALL", &target, hit, Vec::new(), timing());
+        let result = found.result.as_ref().expect("result");
+        assert_eq!(result.target_leaf_noun, "WALL");
+        assert!(approx(result.vector.dy, 500.0, 1e-3));
+        let json = serde_json::to_value(&found).expect("json");
+        assert_eq!(json["query_point"]["x"], 400.0);
+        assert_eq!(json["result"]["feature"], "face");
+    }
+
+    #[test]
+    fn point_to_surface_params_require_a_finite_point() {
+        let base = RawPointToSurfaceQuery {
+            target_refno: Some("1/10".into()),
+            x: Some("1".into()),
+            y: Some("2".into()),
+            z: Some("3".into()),
+            ..Default::default()
+        };
+        let params = PointToSurfaceParams::parse(&base).expect("parse");
+        assert_eq!(params.point, [1.0, 2.0, 3.0]);
+        assert_eq!(params.max_distance_mm, DEFAULT_MAX_DISTANCE_MM);
+        let missing = RawPointToSurfaceQuery {
+            z: None,
+            ..base.clone()
+        };
+        assert!(
+            PointToSurfaceParams::parse(&missing)
+                .unwrap_err()
+                .contains("z 必填")
+        );
+        let infinite = RawPointToSurfaceQuery {
+            x: Some("inf".into()),
+            ..base.clone()
+        };
+        assert!(PointToSurfaceParams::parse(&infinite).is_err());
+        let too_far = RawPointToSurfaceQuery {
+            max_distance_mm: Some("0".into()),
+            ..base
+        };
+        assert!(PointToSurfaceParams::parse(&too_far).is_err());
     }
 
     #[test]

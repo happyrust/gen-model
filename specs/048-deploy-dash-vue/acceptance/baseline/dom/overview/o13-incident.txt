@@ -1,0 +1,365 @@
+# #kpi-grid
+<div class="kpi-grid" id="kpi-grid">
+  <div class="bad kpi-card" id="kpi-svc">
+    <div class="kpi-top">
+      <span class="kpi-label">
+        "服务"
+      <span class="kpi-hint">
+        "近 # 分钟"
+    <div class="kpi-val-row">
+      <span class="kpi-val" id="kpi-svc-val">
+        "# / #"
+      <span class="kpi-unit" id="kpi-svc-unit">
+        "正常"
+    <div class="kpi-viz">
+      <div class="ticks" data-tip="每格 # 秒，取这一格里最差的状态。\n绿：正常　琥珀：在等　红：异常　灰：停着　蓝：正在起停\n空格：那段时间这个页面没开着，没有数据。" id="kpi-svc-ticks">
+        <i class="tick"> ×30
+    <div class="kpi-foot">
+      <span id="kpi-svc-f1">
+        <span class="bad flag">
+          <svg aria-hidden="true" class="ico sm">
+            <use href="#i-x">
+          "rs-server 异常"
+      <span data-tip="整套一起运行了多久：从最晚起来的那个服务算起" id="kpi-svc-f2">
+  <div class="bad kpi-card" id="kpi-job">
+    <div class="kpi-top">
+      <span class="kpi-label">
+        "后端任务"
+      <span class="kpi-top-r">
+        <span class="kpi-hint" id="kpi-job-hint">
+        <button class="link-btn" type="button">
+          "看队列 →"
+    <div class="kpi-val-row">
+      <span class="kpi-val" id="kpi-job-val">
+        "#"
+      <span class="kpi-unit" data-tip="# 批挂起：巡检发现的变更，等对应的库来一次真实变更、或者后端空闲时才跑。" id="kpi-job-unit">
+        "在跑 · # 排队 · # 挂起"
+    <div class="kpi-viz" data-tip="库 # 的解析保存与生成模型进度" id="kpi-job-ticks">
+      <span class="kpi-bars">
+        <span class="kpi-bar">
+          "解析"
+          <span class="q-bar">
+            <span class="q-bar-fill" style="width:#%">
+          <b>
+            "#%"
+        <span class="kpi-bar">
+          "模型"
+          <span class="q-bar">
+            <span class="ok q-bar-fill" style="width:#%">
+          <b>
+            "#%"
+    <div class="kpi-foot">
+      <span id="kpi-job-f1">
+        "库 # · 增量 · 已用 #"
+      <span id="kpi-job-f2">
+        <button aria-expanded="false" aria-haspopup="true" class="bad flag" data-act="fails" type="button">
+          <svg aria-hidden="true" class="ico sm">
+            <use href="#i-x">
+          "# 小时失败 #"
+  <div class="kpi-card warn" id="kpi-disk">
+    <div class="kpi-top">
+      <span class="kpi-label" data-tip="运行目录所在的盘\n系统盘 C: 还剩 # GB" id="kpi-disk-label">
+        "磁盘 D:"
+      <span class="kpi-hint" data-tip="这台服务器配的磁盘护栏线：可用空间低于它就是红色" id="kpi-disk-hint">
+        "红线 # GB"
+    <div class="kpi-val-row">
+      <span class="kpi-val" id="kpi-disk-val">
+        "#"
+      <span class="kpi-unit" id="kpi-disk-unit">
+        "GB 可用"
+    <div class="kpi-viz" data-tip="近 # 分钟的可用空间；红色虚线是红线" id="kpi-disk-bar">
+      <svg aria-hidden="true" class="spark" preserveAspectRatio="none" viewBox="0 0 100 24">
+        <path class="bad ref" d="MH">
+        <path class="line" d="ML">
+    <div class="kpi-foot">
+      <span id="kpi-disk-f1">
+        <span class="flag warn">
+          <svg aria-hidden="true" class="ico sm">
+            <use href="#i-alert">
+          "约 # 分钟到红线"
+      <span id="kpi-disk-f2">
+        "已用 #%"
+  <div class="kpi-card" id="kpi-mem">
+    <div class="kpi-top">
+      <span class="kpi-label">
+        "内存"
+      <span class="kpi-hint" data-tip="开工线 # GB：余量低于它，新任务先不开工。\n收摊线 # GB：余量低于它，在跑的任务会停下来。" id="kpi-mem-hint">
+        "开工线 # GB"
+    <div class="kpi-val-row">
+      <span class="kpi-val" id="kpi-mem-val">
+        "#"
+      <span class="kpi-unit" data-tip="可提交余量：系统还能再答应出去多少内存（物理内存加页面文件，减去已经答应的）。后端按它决定开不开工。" id="kpi-mem-unit">
+        "GB 可提交"
+    <div class="kpi-viz" data-tip="近 # 分钟的可提交余量；琥珀虚线是开工线，红色虚线是收摊线" id="kpi-mem-bar">
+      <svg aria-hidden="true" class="spark" preserveAspectRatio="none" viewBox="0 0 100 24">
+        <path class="ref warn" d="MH">
+        <path class="bad ref" d="MH">
+        <path class="line" d="ML">
+    <div class="kpi-foot">
+      <span id="kpi-mem-f1">
+        "后端 # GB"
+      <span id="kpi-mem-f2">
+        "全机 # GB"
+# #services-card
+<section aria-label="服务" class="panel-card" id="services-card">
+  <div class="card-head">
+    <div class="card-head-left">
+      <h2 class="card-title">
+        "服务"
+      <button aria-checked="false" class="toggle-wrap" data-tip="关着：服务被外部关掉也不自动起。点一下打开，暂停了的服务一并恢复" id="wd-toggle" role="switch" type="button">
+        <span class="switch" id="wd-switch">
+        <span>
+          "自动重启"
+        <span class="toggle-desc" id="wd-desc">
+          "关"
+      <span class="card-note" id="pkg-cmp-summary">
+    <div class="card-tools">
+      <div class="cmp-srv-wrap select-wrap" data-tip="选择或添加一台服务器，实时对比双方四个服务的版本号与哈希">
+        <select aria-label="对比其他服务器版本" id="cmp-server-select" .value="__none__">
+          <option value="__none__">
+            "对比服务器：未选"
+          <option value="__add__">
+            "+ 添加待升级服务器…"
+      <input id="pkg-compare-dir" class="hidden">  （藏着，里面不记）
+      <button class="btn-sm ghost" data-tip="选一个本地发布包目录，和服务器上装的版本逐个对比" id="btn-pkg-compare">
+        <svg aria-hidden="true" class="ico sm">
+          <use href="#i-folder">
+        "对比本地包…"
+      <button class="btn-sm ghost" id="btn-open-upgrade">
+        <svg aria-hidden="true" class="ico sm">
+          <use href="#i-upload">
+        "版本推送…"
+      <button aria-label="刷新版本信息" class="btn-sm ghost icon-only" data-tip="刷新当前与对比服务器的版本信息" id="btn-refresh-versions">
+        <svg aria-hidden="true" class="ico sm">
+          <use href="#i-restart">
+  <div class="table-scroll">
+    <table class="svc-table">
+      <thead>
+        <tr>
+          <th class="col-svc">
+            "服务"
+          <th class="col-state">
+            "状态"
+          <th class="col-hist">
+            "近 # 分钟"
+          <th class="col-cpu num">
+            "CPU"
+          <th class="col-mem num">
+            "内存"
+          <th class="col-up">
+            "已运行"
+          <th class="col-ver">
+            "版本"
+          <th class="col-act">
+            <span class="sr-only">
+              "操作"
+      <tbody id="services-tbody">
+        <tr class="svc-row" data-svc="database">
+          <td class="col-svc">
+            <div class="svc-name">
+              <span class="svc-ico">
+                <svg aria-hidden="true" class="ico" viewBox="0 0 24 24">
+                  <ellipse cx="#" cy="#" rx="#" ry="#">
+                  <path d="MvcsVMcs">
+              <span class="svc-text">
+                <button class="svc-ttl" data-log="database" data-tip="看 数据库 的日志" type="button">
+                  "数据库"
+                <span class="svc-sub">
+                  "端口 #"
+                  <span class="svc-pid">
+                    "· PID #"
+          <td class="col-state">
+            <span class="st" data-tip="查的是：GET /version 要回 #.x 的版本号" tabindex="0">
+              <span class="dot ok">
+              "正常"
+          <td class="col-hist">
+            <div class="mini ticks" data-tip="每格 # 秒，取这一格里最差的状态。\n绿：正常　琥珀：在等　红：异常　灰：停着　蓝：正在起停\n空格：那段时间这个页面没开着，没有数据。">
+              <i class="tick"> ×30
+          <td class="col-cpu num">
+            <span class="metric">
+              <svg aria-hidden="true" class="spark" preserveAspectRatio="none" viewBox="0 0 100 24">
+                <path class="line" d="ML">
+              <span class="metric-val">
+                "#%"
+          <td class="col-mem num">
+            <span class="metric">
+              <svg aria-hidden="true" class="spark" preserveAspectRatio="none" viewBox="0 0 100 24">
+                <path class="line" d="ML">
+              <span class="metric-val">
+                "# MB"
+          <td class="col-up">
+            <span data-tip="起于 #-#-# #">
+              "# 小时 # 分"
+          <td class="col-ver">
+            <div class="ver">
+              <div class="ver-line">
+                <span class="ver-main" data-tip="运行版本：SurrealDB #\n磁盘状态：目标程序尚未部署" tabindex="0">
+                  "#"
+          <td class="col-act">
+            <div class="row-acts">
+              <button class="btn-sm" data-act="restart" data-svc="database" type="button">
+                <svg aria-hidden="true" class="ico sm">
+                  <use href="#i-restart">
+                "重启"
+              <button aria-expanded="false" aria-haspopup="menu" aria-label="数据库 的更多操作" class="btn-sm ghost icon-only" data-act="menu" data-svc="database" type="button">
+                <svg aria-hidden="true" class="ico">
+                  <use href="#i-more">
+        <tr class="selected svc-row" data-svc="backend">
+          <td class="col-svc">
+            <div class="svc-name">
+              <span class="svc-ico">
+                <svg aria-hidden="true" class="ico" viewBox="0 0 24 24">
+                  <rect height="#" rx="#" width="#" x="#" y="#">
+                  <rect height="#" rx="#" width="#" x="#" y="#">
+                  <path d="MhMh">
+              <span class="svc-text">
+                <button class="svc-ttl" data-log="backend" data-tip="看 后端 的日志" type="button">
+                  "后端"
+                <span class="svc-sub">
+                  "端口 #"
+                  <span class="svc-pid">
+                    "· PID #"
+          <td class="col-state">
+            <span class="st" data-tip="查的是：GET /api/v#/health 要有应答、来自本套的后端、并且已经连上数据库" tabindex="0">
+              <span class="dot ok">
+              "正常"
+          <td class="col-hist">
+            <div class="mini ticks" data-tip="每格 # 秒，取这一格里最差的状态。\n绿：正常　琥珀：在等　红：异常　灰：停着　蓝：正在起停\n空格：那段时间这个页面没开着，没有数据。">
+              <i class="tick"> ×30
+          <td class="col-cpu num">
+            <span class="metric">
+              <svg aria-hidden="true" class="spark" preserveAspectRatio="none" viewBox="0 0 100 24">
+                <path class="line" d="ML">
+              <span class="metric-val">
+                "#%"
+          <td class="col-mem num">
+            <span class="metric">
+              <svg aria-hidden="true" class="spark" preserveAspectRatio="none" viewBox="0 0 100 24">
+                <path class="line" d="ML">
+              <span class="metric-val">
+                "# GB"
+          <td class="col-up">
+            <span data-tip="起于 #-#-# #">
+              "# 小时 # 分"
+          <td class="col-ver">
+            <div class="ver">
+              <div class="ver-line">
+                <span class="ver-main" data-tip="运行版本：#（r#）\n磁盘状态：目标程序尚未部署" tabindex="0">
+                  "#"
+              <div class="ver-sub">
+                "r#"
+          <td class="col-act">
+            <div class="row-acts">
+              <button class="btn-sm" data-act="restart" data-svc="backend" type="button">
+                <svg aria-hidden="true" class="ico sm">
+                  <use href="#i-restart">
+                "重启"
+              <button aria-expanded="false" aria-haspopup="menu" aria-label="后端 的更多操作" class="btn-sm ghost icon-only" data-act="menu" data-svc="backend" type="button">
+                <svg aria-hidden="true" class="ico">
+                  <use href="#i-more">
+        <tr class="svc-row" data-svc="rs_server">
+          <td class="col-svc">
+            <div class="svc-name">
+              <span class="svc-ico">
+                <svg aria-hidden="true" class="ico" viewBox="0 0 24 24">
+                  <rect height="#" rx="#" width="#" x="#" y="#">
+                  <rect height="#" rx="#" width="#" x="#" y="#">
+                  <rect height="#" rx="#" width="#" x="#" y="#">
+                  <path d="MvahavMV">
+              <span class="svc-text">
+                <button class="svc-ttl" data-open-svc="rs_server" data-tip="rs-server 异常（进程不在），点击看日志" type="button">
+                  "rs-server"
+                <span class="svc-sub">
+                  "端口 #"
+                  <span class="svc-pid">
+                    "· PID —"
+          <td class="col-state">
+            <span class="st" data-tip="查的是：本套记下的那个进程还在不在、是不是原来那一个\n结果：本套记下的那个进程（进程号 #，起于 #）已经不在了\n下一步：运行 stack up：它会把这一个重新起起来，别的服务不动" tabindex="0">
+              <span class="bad st-pill">
+                <svg aria-hidden="true" class="ico">
+                  <use href="#i-x">
+                "异常"
+              <span class="st-why">
+                "进程不在"
+            <span class="wd-line" data-tip="自动重启关着，进程没了也不会自动起。手动启动它，或者打开「服务」旁边的「自动重启」">
+              "自动重启关着"
+          <td class="col-hist">
+            <div class="mini ticks" data-tip="每格 # 秒，取这一格里最差的状态。\n绿：正常　琥珀：在等　红：异常　灰：停着　蓝：正在起停\n空格：那段时间这个页面没开着，没有数据。">
+              <i class="tick"> ×30
+          <td class="col-cpu num">
+            <span class="dash">
+              "—"
+          <td class="col-mem num">
+            <span class="dash">
+              "—"
+          <td class="col-up">
+            <span class="dash">
+              "—"
+          <td class="col-ver">
+            <div class="ver">
+              <div class="ver-line">
+                <span class="ver-main" data-tip="运行版本：rs-server #\n磁盘版本：rs-server aa#-dirty\n文件校验：##e#bced · # MB\n更新时间：#-#-# #" tabindex="0">
+                  "#"
+              <div class="ver-sub">
+                "aa#-dirty · ##e#bced · # MB"
+          <td class="col-act">
+            <div class="row-acts">
+              <button class="btn-sm ghost" data-log="rs_server" type="button">
+                "日志"
+              <button class="btn-sm" data-act="restart" data-svc="rs_server" type="button">
+                <svg aria-hidden="true" class="ico sm">
+                  <use href="#i-restart">
+                "重启"
+              <button aria-expanded="false" aria-haspopup="menu" aria-label="rs-server 的更多操作" class="btn-sm ghost icon-only" data-act="menu" data-svc="rs_server" type="button">
+                <svg aria-hidden="true" class="ico">
+                  <use href="#i-more">
+        <tr class="svc-row" data-svc="frontend">
+          <td class="col-svc">
+            <div class="svc-name">
+              <span class="svc-ico">
+                <svg aria-hidden="true" class="ico" viewBox="0 0 24 24">
+                  <rect height="#" rx="#" width="#" x="#" y="#">
+                  <path d="MhMv">
+              <span class="svc-text">
+                <button class="svc-ttl" data-log="frontend" data-tip="看 前端 的日志" type="button">
+                  "前端"
+                <span class="svc-sub">
+                  "端口 #"
+                  <span class="svc-pid">
+                    "· PID #"
+          <td class="col-state">
+            <span class="st" data-tip="查的是：GET / 要回前端首页，并且经它转发的 /api/v#/health 来自本套的后端" tabindex="0">
+              <span class="dot ok">
+              "正常"
+          <td class="col-hist">
+            <div class="mini ticks" data-tip="每格 # 秒，取这一格里最差的状态。\n绿：正常　琥珀：在等　红：异常　灰：停着　蓝：正在起停\n空格：那段时间这个页面没开着，没有数据。">
+              <i class="tick"> ×30
+          <td class="col-cpu num">
+            <span class="metric">
+              <svg aria-hidden="true" class="spark" preserveAspectRatio="none" viewBox="0 0 100 24">
+                <path class="line" d="ML">
+              <span class="metric-val">
+                "#%"
+          <td class="col-mem num">
+            <span class="metric">
+              <svg aria-hidden="true" class="spark" preserveAspectRatio="none" viewBox="0 0 100 24">
+                <path class="line" d="ML">
+              <span class="metric-val">
+                "# MB"
+          <td class="col-up">
+            <span data-tip="起于 #-#-# #">
+              "# 小时 # 分"
+          <td class="col-ver">
+            <div class="ver">
+              <div class="ver-line">
+                <span class="ver-main" data-tip="运行版本：plant#d-web #（nginx）\n磁盘状态：目标程序尚未部署" tabindex="0">
+                  "#"
+          <td class="col-act">
+            <div class="row-acts">
+              <button class="btn-sm" data-act="restart" data-svc="frontend" type="button">
+                <svg aria-hidden="true" class="ico sm">
+                  <use href="#i-restart">
+                "重启"
+              <button aria-expanded="false" aria-haspopup="menu" aria-label="前端 的更多操作" class="btn-sm ghost icon-only" data-act="menu" data-svc="frontend" type="button">
+                <svg aria-hidden="true" class="ico">
+                  <use href="#i-more">

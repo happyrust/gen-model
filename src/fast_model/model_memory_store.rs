@@ -1419,13 +1419,13 @@ impl ModelMemoryStore {
         records: Vec<ProjectedGeometry>,
         receipt: RootReceipt,
         expected_epoch: u64,
-    ) -> bool {
+    ) -> Option<u64> {
         let dbnum = root.dbno();
         let packed = packed_refno(root);
         let mut scopes = self.write();
         let state = scopes.entry(ScopeKey::Current).or_default();
         if state.commit_epochs.get(&dbnum).copied().unwrap_or(0) != expected_epoch {
-            return false;
+            return None;
         }
 
         let loaded_ids = records
@@ -1455,7 +1455,7 @@ impl ModelMemoryStore {
         state.invalidated_roots.remove(&packed);
         state.receipts.insert(packed, receipt);
         state.refresh_root_bounds(packed);
-        true
+        Some(state.commit_epochs.get(&dbnum).copied().unwrap_or(0))
     }
 
     /// Drop one resident cache entry because the durable point lookup says it no

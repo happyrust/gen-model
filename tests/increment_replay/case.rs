@@ -123,11 +123,12 @@ pub struct SourceZip {
     pub entry: String,
 }
 
-/// 同一个服务里一起监听、各自回放的伙伴库（INC-H03「一库 park 另一库前进」）。
+/// 同一个服务里一起监听、各自回放的伙伴库（INC-H03「一库 park 另一库前进」），
+/// 或随链演进的非 DESI 伙伴库（如目录库 CATA `db5052`，`non_desi = true`）。
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Companion {
     pub dbnum: u32,
-    /// 相对影子工程根的 DESI 文件路径（同 `Case::db_file`）。影子根要把它列进 `-Replayed`。
+    /// 相对影子工程根的库文件路径（同 `Case::db_file`）。影子根要把它列进 `-Replayed`。
     pub db_file: String,
     /// `aios-session-fixture-v1` 目录；伙伴库不接 `source_zip`。与 `source_file` 二选一。
     #[serde(default)]
@@ -137,6 +138,11 @@ pub struct Companion {
     pub source_file: Option<String>,
     /// 初始化到的会话。
     pub start: u32,
+    /// 非 DESI 库（如 CATA 目录库、DICT 字典库）：只在磁盘上按 `start` / `companion_to` 回放文件，
+    /// 不加入 `watch_dbnums`，也不在 `init` 等待 DESI 三水位；后端通过目录对账（`catalogue_reconcile`）
+    /// 与跨库级联响应它的演进。
+    #[serde(default)]
+    pub non_desi: bool,
 }
 
 /// 「保存中途被看见」（INC-H01）：推到 `to` 后，等监听器把 `to` 的批次跑起来，再把 `next` 按「先页后头」两半写进去；
@@ -526,7 +532,7 @@ pub fn companion_args(companion: &Companion) -> Vec<String> {
     ]
 }
 
-/// 监听名单：用例写了就用它，没写就是主库；伙伴库总在里面。
+/// 监听名单：用例写了就用它，没写就是主库；DESI 伙伴库总在里面，`non_desi` 伙伴库（CATA/DICT 等）不入 DESI 监听名单。
 pub fn watch_list(case: &Case) -> Vec<u32> {
     let mut watch = if case.watch_dbnums.is_empty() {
         vec![case.dbnum]
@@ -534,17 +540,19 @@ pub fn watch_list(case: &Case) -> Vec<u32> {
         case.watch_dbnums.clone()
     };
     for companion in &case.companions {
-        if !watch.contains(&companion.dbnum) {
+        if !companion.non_desi && !watch.contains(&companion.dbnum) {
             watch.push(companion.dbnum);
         }
     }
     watch
 }
 
-/// 伙伴库的声明与步上的引用对得上：库号不重复、不等于主库；`companion_to` 只点伙伴库，
-/// `expect_in_sync` 只点主库或伙伴库。
+/// 伙伴库的声明与步上的引用对得上：库号不重复、不等于主库；`companion_to` 只点伙伴库；
+/// `expect_in_sync` 只点主库或 DESI 伙伴库；`companion_tasks` 点监听范围内的 DESI 库
+/// （`hold_primary` 步允许点主库，用于核对非 DESI 伙伴库前移触发的主库级联任务）。
 pub fn check_companions(case: &Case) {
     let mut declared = BTreeSet::new();
+    let mut desi_companions = BTreeSet::new();
     for companion in &case.companions {
         assert!(
             companion.dbnum != case.dbnum && declared.insert(companion.dbnum),
@@ -552,6 +560,9 @@ pub fn check_companions(case: &Case) {
             case.name,
             companion.dbnum
         );
+        if !companion.non_desi {
+            desi_companions.insert(companion.dbnum);
+        }
     }
     for step in case.init.iter().chain(&case.steps) {
         for dbnum in step.companion_to.keys() {
@@ -562,19 +573,21 @@ pub fn check_companions(case: &Case) {
             );
         }
         for expect in &step.companion_tasks {
+            let allowed_primary = step.hold_primary && expect.dbnum == case.dbnum;
+            let allowed_other = expect.dbnum != case.dbnum
+                && (desi_companions.contains(&expect.dbnum)
+                    || case.watch_dbnums.contains(&expect.dbnum));
             assert!(
-                expect.dbnum != case.dbnum
-                    && (declared.contains(&expect.dbnum)
-                        || case.watch_dbnums.contains(&expect.dbnum)),
-                "用例 {} 的 companion_tasks 点了 {}：它得是主库之外、在监听范围里的库（companions 或 watch_dbnums）",
+                allowed_primary || allowed_other,
+                "用例 {} 的 companion_tasks 点了 {}：它得是监听范围里的 DESI 库（非 hold_primary 时不能点主库，也不能点 non_desi 伙伴库）",
                 case.name,
                 expect.dbnum
             );
         }
         for dbnum in step.expect_in_sync.keys() {
             assert!(
-                *dbnum == case.dbnum || declared.contains(dbnum),
-                "用例 {} 的 expect_in_sync 点了既不是主库也不是伙伴库的 {dbnum}",
+                *dbnum == case.dbnum || desi_companions.contains(dbnum),
+                "用例 {} 的 expect_in_sync 点了既不是主库也不是 DESI 伙伴库的 {dbnum}",
                 case.name
             );
         }

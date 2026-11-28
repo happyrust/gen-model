@@ -497,8 +497,8 @@ async function saveToken() {
 function sitePath(path, site) {
   if (!site || !path.startsWith('/v1/')) return path;
   const bare = path.split('?')[0];
-  // 这几个没有带站点的写法（带了是 404）：问的是代理自己，或者这台机器上有哪些站点。已经带着站点的路径也走这里，不再套一层
-  if (['/v1/ping', '/v1/sites', '/v1/auth'].some(p => bare === p || bare.startsWith(p + '/'))) return path;
+  // 这几个没有带站点的写法（带了是 404）：问的是代理自己、这台机器上有哪些站点，或这台机器上的 broker。已经带着站点的路径也走这里，不再套一层
+  if (['/v1/ping', '/v1/sites', '/v1/auth', '/v1/broker'].some(p => bare === p || bare.startsWith(p + '/'))) return path;
   return '/v1/sites/' + encodeURIComponent(site) + path.slice(3);
 }
 

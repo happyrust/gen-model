@@ -1,0 +1,166 @@
+# #collab-body
+<div data-key="list|||" id="collab-body">
+  <div data-collab-slot="">
+    <div class="ct-page">
+      <div class="ct-kpis">
+        <section class="ct-kpi">
+          <div class="ct-kpi-label">
+            "协同组"
+          <div class="ct-kpi-val">
+            "#"
+            <span class="ct-kpi-unit">
+              "个"
+          <div class="ct-kpi-foot">
+            "还没有建立协同组"
+        <section class="ct-kpi">
+          <div class="ct-kpi-label">
+            "可组网工程"
+          <div class="ct-kpi-val">
+            "#"
+            <span class="ct-kpi-unit">
+              "个"
+          <div class="ct-kpi-foot">
+            "同代号至少 # 个站点可用"
+        <section class="ct-kpi">
+          <div class="ct-kpi-label">
+            "broker 主机"
+          <div class="ct-kpi-val">
+            "#"
+            <span class="ct-kpi-unit">
+              "台在跑"
+          <div class="ct-kpi-foot">
+            "# 台服务器支持 broker.v#"
+        <section class="ct-kpi">
+          <div class="ct-kpi-label">
+            "工程总数"
+          <div class="ct-kpi-val">
+            "#"
+            <span class="ct-kpi-unit">
+              "个"
+          <div class="ct-kpi-foot">
+            "按工程代号自动归并"
+      <section class="ct-card ct-guide-card" data-collab-guide="">
+        <div class="ct-card-head">
+          <div class="ct-top-left">
+            <h3 class="ct-card-title">
+              "快速组网教学向导（# 步上手异地协同）"
+            <span class="st-pill warn">
+              "待添加远端服务器"
+          <button class="btn-sm" data-collab-act="toggle-guide" type="button">
+            "收起教程"
+        <div class="ct-guide-tabs">
+          <button class="ct-guide-tab ct-guide-tab-on" data-collab-act="guide-step" data-step="#" type="button">
+            <span class="ct-guide-num">
+              "#"
+            "• 连接异地站点"
+          <button class="ct-guide-tab" data-collab-act="guide-step" data-step="#" type="button">
+            <span class="ct-guide-num">
+              "#"
+            "• 选成员与 Broker"
+          <button class="ct-guide-tab" data-collab-act="guide-step" data-step="#" type="button">
+            <span class="ct-guide-num">
+              "#"
+            "✓ 划分自有库与地址"
+          <button class="ct-guide-tab" data-collab-act="guide-step" data-step="#" type="button">
+            <span class="ct-guide-num">
+              "#"
+            "✓ 预检与一键激活"
+          <button class="ct-guide-tab" data-collab-act="guide-step" data-step="#" type="button">
+            <span class="ct-guide-num">
+              "#"
+            "看拓扑实况与排障"
+        <div class="ct-guide-body">
+          <div class="ct-guide-left">
+            <div class="ct-guide-title">
+              "第 # 步：把异地服务器的站点连接进面板"
+            <p class="card-note">
+              "两台或多台服务器上的站点，只要「工程代号（project_code，如 AMS、SCB）」相同，面板会自动把它们归并到同一个工程行下。"
+            <ul class="ct-guide-points">
+              <li>
+                "在左侧边栏底部点「连接 / 导入站点…」，填入远端服务器的面板地址（如 http://#）与访问令牌，或直接粘贴分享链接。"
+              <li>
+                "确保参与组网的各站点「后端（aios-database）」服务处于「在跑」状态。"
+              <li>
+                "同一个工程至少要有 # 个可用站点（可跨多台服务器，也可同机多站点）才能开始组网。"
+            <div class="ct-guide-foot">
+              <button class="btn-sm" data-collab-act="guide-next" type="button">
+                "下一步：选成员与 Broker →"
+              <button class="btn-sm primary" data-collab-act="guide-import" data-collab-project="" type="button">
+                "打开「连接 / 导入站点…」"
+          <div class="ct-guide-right">
+            <div class="ct-card-head">
+              <h3 class="ct-card-title">
+                "组网前提检查清单"
+            <div class="ct-define-row">
+              <span>
+                <b>
+                  "工程代号一致"
+              <span>
+                "各站点的 project_code 相同（如都填 AMS 或 SCB，忽略大小写）"
+            <div class="ct-define-row">
+              <span>
+                <b>
+                  "后端服务在跑"
+              <span>
+                "各站点后端已启动，且支持 collab.v# 异地协同能力"
+            <div class="ct-define-row">
+              <span>
+                <b>
+                  "网络可达"
+              <span>
+                "成员之间能访问彼此的后端端口，且能连上 Broker 的 # 端口"
+      <div class="ct-main">
+        <div class="collab-stack">
+          <section class="ct-card">
+            <div class="ct-card-head">
+              <h3 class="ct-card-title">
+                "可组网的工程"
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>
+                      "工程代号"
+                    <th>
+                      "站点"
+                    <th>
+                      "组"
+                    <th>
+                      "操作"
+                <tbody>
+                  <tr data-collab-project="#">
+                    <td class="cell-mono">
+                      "#"
+                    <td>
+                      "#"
+                      <div class="card-note">
+                        "plant-stack / AvevaMarineSample"
+                    <td>
+                      "只有 # 个站点，至少要 # 个"
+                    <td class="collab-acts">
+                      <button aria-disabled="true" class="btn-sm" data-collab-act="open-wizard" data-tip="只有 # 个站点，至少要 # 个" type="button">
+                        "组网"
+        <div class="ct-side">
+          <section class="ct-card">
+            <div class="ct-card-head">
+              <h3 class="ct-card-title">
+                "broker 主机"
+            <div class="ct-define-row">
+              <span>
+                "plant-stack"
+              <span>
+                <span class="off st-pill">
+                  "已装 · 未启动"
+            <div class="ct-pad">
+              <label class="collab-fw">
+                "放行入站端口命令"
+                <textarea readonly="" rows="#" .value="netsh advfirewall firewall add rule name=\"AiosCollabBroker-#\" dir=in action=allow protocol=TCP localport=#">
+                  "netsh advfirewall firewall add rule name=\"AiosCollabBroker-#\" dir=in action=allow protocol=TCP localport=#"
+              <button class="btn-sm" data-collab-act="copy-fw" type="button">
+                "复制命令"
+          <section class="ct-card">
+            <div class="ct-card-head">
+              <h3 class="ct-card-title">
+                "怎么同步"
+            <p class="card-note ct-foot-note">
+              "每个成员勾选自己的自有库（可写），其余成员自动订阅并在收到通知后直接拉取 CBA 增量包落盘。"

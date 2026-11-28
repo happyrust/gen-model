@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "group_id": "scb-main",
+  "project_code": "SCB",
+  "rev": 3,
+  "updated_at": "2026-11-23T09:00:00Z",
+  "updated_by": "TEST-PC\\tester",
+  "broker": {
+    "server": "srv-a",
+    "host": "broker.example",
+    "port": 1883,
+    "username": "collab-scb-main"
+  },
+  "members": [
+    {
+      "server": "srv-a",
+      "agent_url": "http://broker.example:8600",
+      "site": "SCB",
+      "location": "site-a",
+      "location_dbs": [6000, 6001],
+      "broker_host": "127.0.0.1",
+      "advertise_base": "http://broker.example:8022",
+      "joined_at": "2026-11-23T09:00:00Z"
+    },
+    {
+      "server": "srv-b",
+      "agent_url": "http://member-b.example:8600",
+      "site": "SCB",
+      "location": "site-b",
+      "location_dbs": [7000],
+      "broker_host": "broker.example",
+      "advertise_base": "http://member-b.example:8022",
+      "joined_at": "2026-11-23T09:00:00Z"
+    }
+  ]
+}

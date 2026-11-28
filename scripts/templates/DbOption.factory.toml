@@ -98,7 +98,7 @@ http_api_addr = "0.0.0.0:9099"
 # 对外展示地址只生成日志/浏览器/分享链接，不参与 socket 绑定；留空从监听地址派生。
 http_public_addr = ""
 
-#消息队列（未使用，保留缺省）
+# 旧 mqtt 特性已退役。下面两键仍在 aios_core::DbOption 上（外部仓库），留着只为反序列化，不要再拿它们组网。
 mqtt_host = "127.0.0.1"
 mqtt_port = 1881
 

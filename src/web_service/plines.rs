@@ -14,6 +14,12 @@
 //! GENSEC 只接直 SPINE（一段 `POINSP → POINSP`）；含弧的 SPINE 在 E3D 里是 `arc()` 不是 `line()`，
 //! 这里回空并说明原因。
 //!
+//! **SPINE 语义点**（#77）：GENSEC 另给 `spine`——路径的拐点（`spine_vertex`，各段起点 + 末段终点）与弧段
+//! （`spine_arc`：`center` / `rim`（弧起点）/ `end` / `normal`（右手转轴）/ `radius` / `sweep_deg`），都由
+//! `e3d_model::section::spine_path` 的权威路径乘一次 GENSEC 世界矩阵得到，与 p-line 是否可拾无关（含弧的 SPINE
+//! 照样有拐点与弧）。弧的几何退化（半径 / 转轴为零、非有限）就只出拐点，不编几何。`point_id` 是
+//! `SPINE:<a_b>:V<order>` / `SPINE:<a_b>:A<order>`，order 是路径行进序。
+//!
 //! **Significant Snap Points**（E3D Pick Settings「Sections & Walls」的 Fittings / Joints / Nodes 三档）：
 //! `EDGPLINE.snapLine` 在 `intermediates` 开着时 `COLLECT ALL (FITT | SJOI SUBJ | SNOD) FOR sctn`，把每个成员的
 //! `position` 用 `LINE.near` 投到 p-line 上、按到起点的距离排序，Snap / Distance / Proportion / Fraction 只作用在
@@ -35,9 +41,12 @@
 //!   "snap_points": [{ "refno": "24381/177316", "noun": "SNOD", "kind": "node", "zdis": 435.56, "position": [x,y,z] },
 //!                   { "refno": "24381/177317", "noun": "SJOI", "kind": "joint", "zdis": 435.56, "position": [x,y,z] }],
 //!   "reason": null,
-//!   "notes": []
+//!   "notes": [],
+//!   "source_version": { "dbnum": 7997, "sesno": 812, "databases": [ … ] }
 //! }
 //! ```
+//!
+//! `source_version`（#62）：与 `element/ptset` 同一口径的缓存版本令牌（[`crate::mbd::host::source_version`]）。
 //!
 //! 状态语义：
 //! - `200`：构件存在。不是 SCTN / GENSEC、没有 `SPRE`、目录链断、SPRF 无 `PSTR`、GENSEC 含弧 →
@@ -53,8 +62,8 @@ use e3d_io::db_param_env::DbElementParamEnv;
 use e3d_io::refno::RefNo;
 use e3d_model::section::{
     SectionChain, SectionCutPlane, SectionCuts, SectionError, SectionPlacement, SectionProfile,
-    evaluate_section_profile, placement_between, section_catalogue, section_cut_planes,
-    section_fitting_placement, section_placement, spine_path,
+    SpinePath, SpineSegment, evaluate_section_profile, placement_between, section_catalogue,
+    section_cut_planes, section_fitting_placement, section_placement, spine_path,
 };
 use glam::{DMat4, DVec3};
 use serde::{Deserialize, Serialize};
@@ -131,6 +140,123 @@ pub struct ElementPlinesResponse {
     pub reason: Option<String>,
     /// 截面求值 / SPINE 建路径过程中的非致命记录（与实体生成的 notes 同一来源）。
     pub notes: Vec<String>,
+    /// 本次读所钉的会话（前端缓存版本令牌）。
+    pub source_version: Option<plant_mbd::MbdV2SourceVersion>,
+    /// GENSEC 的 SPINE 语义点；其它 noun / 没有 SPINE 时省略。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spine: Option<SpineSemanticsDto>,
+}
+
+/// SPINE 路径的一个拐点（世界系 mm）。
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct SpineVertexDto {
+    /// `SPINE:<a_b>:V<order>`
+    pub point_id: String,
+    pub order: usize,
+    pub position: [f64; 3],
+}
+
+/// SPINE 路径的一段弧（世界系 mm）：从 `rim` 绕 `normal` 右手转 `sweep_deg` 到 `end`。
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct SpineArcDto {
+    /// `SPINE:<a_b>:A<order>`
+    pub point_id: String,
+    /// 这段弧在路径段里的序号。
+    pub order: usize,
+    pub center: [f64; 3],
+    pub rim: [f64; 3],
+    pub end: [f64; 3],
+    pub normal: [f64; 3],
+    pub radius: f64,
+    pub sweep_deg: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct SpineSemanticsDto {
+    pub vertices: Vec<SpineVertexDto>,
+    pub arcs: Vec<SpineArcDto>,
+    /// 弧几何退化、只出拐点等降级原因。
+    pub notes: Vec<String>,
+}
+
+/// 弧半径 / 拐点重合的门（mm），与 `section` 的 `SPINE_POINT_TOL` 同量级。
+const SPINE_TOL: f64 = 1e-4;
+
+fn finite3(v: DVec3) -> bool {
+    v.is_finite()
+}
+
+/// 把局部系的 SPINE 路径乘一次世界矩阵，摊成拐点与弧。
+pub fn spine_semantics(path: &SpinePath, world: DMat4, wire: &str) -> SpineSemanticsDto {
+    let mut out = SpineSemanticsDto::default();
+    let mut points: Vec<DVec3> = Vec::new();
+    for segment in &path.segments {
+        for point in [segment.start(), segment.end()] {
+            let world_point = world.transform_point3(point);
+            if !finite3(world_point) {
+                out.notes.push("SPINE 点坐标不是有限数，跳过".to_string());
+                continue;
+            }
+            if points
+                .last()
+                .is_none_or(|last| (*last - world_point).length() > SPINE_TOL)
+            {
+                points.push(world_point);
+            }
+        }
+    }
+    out.vertices = points
+        .into_iter()
+        .enumerate()
+        .map(|(order, position)| SpineVertexDto {
+            point_id: format!("SPINE:{wire}:V{order}"),
+            order,
+            position: position.to_array(),
+        })
+        .collect();
+    for (order, segment) in path.segments.iter().enumerate() {
+        let SpineSegment::Arc {
+            start,
+            end,
+            centre,
+            axis,
+            sweep,
+        } = segment
+        else {
+            continue;
+        };
+        let center = world.transform_point3(*centre);
+        let rim = world.transform_point3(*start);
+        let end = world.transform_point3(*end);
+        let normal = world.transform_vector3(*axis);
+        let radius = (rim - center).length();
+        let valid = finite3(center)
+            && finite3(rim)
+            && finite3(end)
+            && normal.is_finite()
+            && normal.length() > 1e-9
+            && radius.is_finite()
+            && radius > SPINE_TOL
+            && sweep.is_finite()
+            && *sweep > 0.0;
+        if !valid {
+            out.notes.push(format!(
+                "SPINE 第 {order} 段弧几何退化（半径 / 转轴为零或非有限），只出拐点"
+            ));
+            continue;
+        }
+        out.arcs.push(SpineArcDto {
+            point_id: format!("SPINE:{wire}:A{order}"),
+            order,
+            center: center.to_array(),
+            rim: rim.to_array(),
+            end: end.to_array(),
+            normal: normal.normalize().to_array(),
+            radius,
+            sweep_deg: sweep.to_degrees(),
+        });
+    }
+    out
 }
 
 /// POST /api/v1/element/plines
@@ -167,10 +293,15 @@ pub fn respond(set: &Arc<DbSet>, refno: RefNo) -> Result<ElementPlinesResponse, 
             wire_refno(refno)
         )));
     }
-    element_dto(&element).map_err(|error| match error {
+    let mut response = element_dto(&element).map_err(|error| match error {
         SectionError::Db(db) => db_error(db),
         other => ApiError::from_domain(other.into()),
-    })
+    })?;
+    response.source_version = Some(
+        crate::mbd::host::source_version(set, refno.dbno())
+            .map_err(super::ptset::source_version_error)?,
+    );
+    Ok(response)
 }
 
 /// 截面标架就位后的一段：`local` 把截面平面 `(x, y, z)` 放进构件（属主）局部系，`z ∈ [0, length]`。
@@ -195,7 +326,15 @@ fn element_dto(element: &DbElement) -> Result<ElementPlinesResponse, SectionErro
         snap_points: Vec::new(),
         reason: None,
         notes: Vec::new(),
+        source_version: None,
+        spine: None,
     };
+    if noun == "GENSEC"
+        && let Some(path) = spine_path(element)?
+    {
+        let world = e3d_model::transform::world_matrix(element)?;
+        response.spine = Some(spine_semantics(&path, world, &wire_refno(refno)));
+    }
     if noun != "SCTN" && noun != "GENSEC" {
         response.reason = Some(format!("{noun} 不是 SCTN / GENSEC，没有 PLINE"));
         return Ok(response);
@@ -682,14 +821,22 @@ mod tests {
             }],
             reason: None,
             notes: Vec::new(),
+            source_version: Some(plant_mbd::MbdV2SourceVersion {
+                dbnum: 7997,
+                sesno: 812,
+                databases: Vec::new(),
+            }),
+            spine: None,
         };
         let json = serde_json::to_value(&response).unwrap();
         assert_eq!(json["source"], "e3d-model");
+        assert_eq!(json["source_version"]["sesno"], 812);
         assert_eq!(json["plines"][0]["key"], "NA");
         assert!(json["plines"][0].get("start_cut").is_none());
         assert_eq!(json["snap_points"][0]["kind"], "node");
         assert_eq!(json["snap_points"][0]["zdis"], 435.56);
         assert!(json.get("reason").is_none());
+        assert!(json.get("spine").is_none());
         let empty = ElementPlinesResponse {
             plines: Vec::new(),
             snap_points: Vec::new(),
@@ -734,5 +881,74 @@ mod tests {
         sort_snap_points(&mut points);
         let order: Vec<_> = points.iter().map(|p| p.refno.as_str()).collect();
         assert_eq!(order, ["24381/5", "24381/3", "24381/8", "24381/9"]);
+    }
+
+    fn arc_path() -> SpinePath {
+        SpinePath {
+            segments: vec![
+                SpineSegment::Straight {
+                    start: DVec3::new(0.0, 0.0, 0.0),
+                    end: DVec3::new(1000.0, 0.0, 0.0),
+                },
+                SpineSegment::Arc {
+                    start: DVec3::new(1000.0, 0.0, 0.0),
+                    end: DVec3::new(1500.0, 500.0, 0.0),
+                    centre: DVec3::new(1000.0, 500.0, 0.0),
+                    axis: DVec3::Z,
+                    sweep: std::f64::consts::FRAC_PI_2,
+                },
+                SpineSegment::Straight {
+                    start: DVec3::new(1500.0, 500.0, 0.0),
+                    end: DVec3::new(1500.0, 1500.0, 0.0),
+                },
+            ],
+            ydir: DVec3::Z,
+            drns: DVec3::ZERO,
+            drne: DVec3::ZERO,
+            curve_types: vec!["CENT".into()],
+            problems: Vec::new(),
+        }
+    }
+
+    /// 拐点按行进序去重；弧给圆心 / 起点 / 终点 / 转轴，世界矩阵只乘一次。
+    #[test]
+    fn spine_semantics_publish_vertices_and_arcs_in_world() {
+        let world = DMat4::from_translation(DVec3::new(10.0, 20.0, 30.0));
+        let dto = spine_semantics(&arc_path(), world, "24381_200001");
+        let ids: Vec<_> = dto.vertices.iter().map(|v| v.point_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "SPINE:24381_200001:V0",
+                "SPINE:24381_200001:V1",
+                "SPINE:24381_200001:V2",
+                "SPINE:24381_200001:V3"
+            ]
+        );
+        assert_eq!(dto.vertices[1].position, [1010.0, 20.0, 30.0]);
+        assert_eq!(dto.vertices[3].position, [1510.0, 1520.0, 30.0]);
+        assert_eq!(dto.arcs.len(), 1);
+        let arc = &dto.arcs[0];
+        assert_eq!(arc.point_id, "SPINE:24381_200001:A1");
+        assert_eq!(arc.center, [1010.0, 520.0, 30.0]);
+        assert_eq!(arc.rim, [1010.0, 20.0, 30.0]);
+        assert_eq!(arc.end, [1510.0, 520.0, 30.0]);
+        assert_eq!(arc.normal, [0.0, 0.0, 1.0]);
+        assert!((arc.radius - 500.0).abs() < 1e-9);
+        assert!((arc.sweep_deg - 90.0).abs() < 1e-9);
+        assert!(dto.notes.is_empty());
+    }
+
+    /// 弧几何退化（转轴为零）：只出拐点，不编弧。
+    #[test]
+    fn degenerate_arcs_downgrade_to_vertices_only() {
+        let mut path = arc_path();
+        if let SpineSegment::Arc { axis, .. } = &mut path.segments[1] {
+            *axis = DVec3::ZERO;
+        }
+        let dto = spine_semantics(&path, DMat4::IDENTITY, "1_2");
+        assert_eq!(dto.vertices.len(), 4);
+        assert!(dto.arcs.is_empty());
+        assert_eq!(dto.notes.len(), 1);
     }
 }

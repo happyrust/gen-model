@@ -272,15 +272,20 @@ _Avoid_: 监听白名单、dbnum 过滤、增量范围（指 MDB 声明范围时
 （`DbOption.toml` 的 `auto_initialize_new_dbnums`，**默认 false**；环境变量
 `AIOS_AUTO_INITIALIZE_NEW_DBNUMS` 双向可压，`serve --auto-initialize-new-dbnums` 单次打开）。全部自动
 发现路（启动重扫 / 周期对账 / watch 文件事件 / scope-refresh / 共享盘重挂）共用 `discover_batch` 里的
-单点判定 `automatic_discovery_admits`：已初始化 ∨ 开关开 ∨ 已在队列，三者皆否才拦（已入队的行不被
-后续重扫撤下——接受了的手动初始化要活过 Meta → Design 清单刷新）。默认形态下新库不入队：重扫收尾
+单点判定 `automatic_discovery_admits`：已初始化 ∨ 开关开 ∨ 已在队列 ∨ Meta 库，四者皆否才拦（已入队的行不被
+后续重扫撤下——接受了的手动初始化要活过 Meta → Design 清单刷新）。默认形态下新的设计库不入队：重扫收尾
 汇总一句、`/health` 点名最近一轮拦下的库（重扫快照，整面覆写、子集补挂只并入）、`/dbnums` 逐行标
-`awaiting_manual_initialization`（按水位现算），由 plant-ui 手动预览 / 执行（`/update/preview` +
+`awaiting_manual_initialization`（按水位现算，与本门同一个判定），由 plant-ui 手动预览 / 执行（`/update/preview` +
 `/update/execute`，不看本门）或规格工具（`bin/initialize_ams_dbnums`）初始化。开着时是历史行为：重扫
 把新库按首次导入自动入队（`needs_initial_load` → `initialize_dbnum_baseline`）。它门的是**冷初始化
 准入**：不是范围（MDB 声明 / 监听限定域）、不是消费（`startup_autorun` / 增量阶段控制）；已初始化库
-的维护（增量窗口、回退重建 Reinitialize、幽灵水位修复）与按需 ensure 一概不归它管；SYS meta 不豁免
-——全新部署由一次手动全范围执行引导（SYS meta 永远随批）。
+的维护（增量窗口、回退重建 Reinitialize、幽灵水位修复）与按需 ensure 一概不归它管。**Meta 库豁免**
+（SYST / DICT / COMM / MISC / GLB / GLOB，2026-11-26 起，ADR-107；此前不豁免，全新部署要靠一次手动全范围执行把它们
+随批带进来）：它们承载 MDB 声明与 UDA 字典，是设计库初始化的前置，站点每次启动重扫都把从没初始化过的那几个
+按首载排进去；队列暂停时这类首载照样出队（行注记 `pause_release = essential`），初始化过的 Meta 库的增量窗口
+仍听暂停；`startup_autorun = false` 的挂起照旧。人在部署面板「项目管理」页点名的 Meta 库重新解析（`Reinitialize` ∧
+`reinit_requested`，2026-11-26 起，ADR-108）队列暂停时也照样出队（行注记 `pause_release = manual_reinit`）；这不归本门管——
+那些库早就初始化过，放行的是人的显式动作。
 _Avoid_: 新库自动初始化开关（当指这道门时，词条以此为准）、初始化白名单、冷启动开关、把 `startup_autorun` 当它用、把它当范围定义
 
 **模型增量类型限定 (Model Incremental Type Scope)**：
@@ -970,3 +975,39 @@ _Avoid_: 在规则成员上省略 `via` 键、拿 `via` 渲染规则族/空组�
 **二级父节点 (`secondary_parents`)**：
 `GET /api/v1/tree/ancestors` 附带的反查列表：主链 `refnos` 上各级元素被哪些分组经 `GPITEM` 显式收录，每项为 `{ member, group, group_noun, group_name, via }`（由 `GroupIndex` 反查生成）。仅收录有 `via` 的显式 `GPITEM` 成员，不含无 `via` 的 `SCOSEL` 规则成员；反查表不可用时省略整个 `secondary_parents` 键（不回 `[]`），不阻断主链定位。
 _Avoid_: 把 `secondary_parents` 当主 `OWNER` 链、反查失败时回空数组 `[]` 掩盖故障
+
+## 异地协同（Collaborative Networking）
+
+> 面向「多台服务器上的同工程站点互相同步 E3D 库文件」这件事的词汇；规格见 `specs/046-collab-networking/`，口径见 `docs/adr/ADR-105`。
+
+**协同组 (Collab Group)**：
+部署面板层的概念：一个工程代号（`project_code`）+ 若干成员站点 + 一台 broker 主机，由组标识 `group_id` 识别。组定义（成员、各自的 location 与自有库、broker 在哪）落在每个成员站点的 `run/gui/collab.json`，不含任何密钥，任何一台都能还原。MQTT 主题、broker 账号都按组隔离（`Sync/E3d/<group_id>`、`collab-<group_id>`）。一个站点同一时刻最多属于一个组；后端只知道自己是哪个组的哪个成员，不知道组里还有谁（靠对账清单发现）。
+_Avoid_: 环境卡 / 协同环境（plant-web-server 协同包的旧概念，一站一张、各自激活）、协同网（泛指时）、项目组。
+
+**成员站点 (Member Site)**：
+加入了某个协同组的部署站点（规范 042 的站点，站点名即工程名）。它的后端带一份成员配置 `work/backend/relay/relay.toml`：组标识、`location`、自有库号、broker 地址与账号、共享密钥、对外下载基址。`location` 是它在组内的名字，组内不分大小写唯一，进消息、主题和 MQTT client id。
+_Avoid_: 节点（泛指时）、站（不说是哪个组的成员时）、把 `location` 当地理位置（它只是组内名字）。
+
+**中继 (Relay)**：
+成员站点后端里负责收发库文件的那一组常驻任务（`src/relay/`，特性 `collab_relay`）：检测本站自有库的新会话 → 压成 CBA → 在组主题上广播；收到对端广播或对账清单 → 下载、校验、落盘外库副本。它不解析库、不写模型库；落盘后由后端现有的文件监视排增量。控制面 `/api/v1/collab/*` 只收回环，由部署代理转发；激活意图存在 `state.json`，人停的不自恢复。
+_Avoid_: 同步服务 / 同步模块（泛指时）、旧 `mqtt` 特性（`sync_publisher`、`mqtt_service` 已退役，线格式与中继不同）、把中继当成增量入队的一环（它只落文件）。
+
+**自有库 (Owned Database)**：
+在一个协同组里归某个成员独占写的库号，列在它的 `location_dbs` 里。只有它的设计人员能在 E3D 里改这些库，只有它的中继会广播这些库；别的成员的中继收到这些库号的消息照收，但从不改写本站自己的自有库。同一库号在全组只能属于一个成员（重叠时预检报 `dbnums_overlap`）；没有自有库的成员只收不发。
+_Avoid_: 本地库、主库、源库（泛指时）、`manual_db_nums`（那是生成范围，不是写权归属）。
+
+**外库副本 (Foreign Copy)**：
+本站手里属于别的成员的自有库的文件。只由中继落盘（校验 hash 与会话号 → 旧版本改名 `.bak.s<旧会话号>` → 新文件上位），缺省设只读，防止本站有人改了不属于本站的库；本站改过的会在下次落盘时被源站版本覆盖（旧文件进 `.bak`）。一个库从外库改成自有库时，只读属性要人工清掉。
+_Avoid_: 镜像库、缓存库、只读库（只读是它的属性，不是定义）。
+
+**对账清单 (Manifest)**：
+每个成员以 retain 消息发在 `Sync/E3d/<group_id>/manifest/<location>` 上的一份自述：我是谁、我的自有库各到哪个会话号、各自的 CBA 下载地址（带令牌）、我手里每个库的水位。激活后首轮、每次广播后、水位推进后、以及每 `manifest_interval_secs`（缺省 300 秒）发一次。收到对端清单就对账：落后或缺的入收件箱补齐（新成员首次全量就是这么来的），同时算出对端视图（滞后、冲突）。增量走广播消息，清单只做补课与对账。
+_Avoid_: 心跳（它带内容、要对账）、快照（不含文件内容）、目录（泛指时）。
+
+**拓扑视图 (Topology View)**：
+部署面板「异地协同」组状态页的图形视图（规格见 `specs/047-collab-topology-live/`），与列表视图切换并记住用户选择。上方画 broker（控制面 MQTT 星形实线），下方按服务器机器框分组画各成员站点及成员间直连的 CBA 下载数据面虚线箭头，标注滞后与死信红线，点选连线显示详情与重试/推送入口。自动布局最多支持 8 个成员、4 台机器。
+_Avoid_: 监控大屏、架构图（它是按实时组定义和状态自动生成的交互视图）。
+
+**同步实况 (Live Sync Activity)**：
+拓扑视图打开且页面可见时，面板每 2 秒轮询各成员 `GET /v1/collab/activity` 拼出的实时同步画面（规格见 `specs/047-collab-topology-live/`）：涵盖广播、CBA 下载字节进度、校验、落盘到对端自动增量五段进度、元素变更数、节点活动行及近 10 分钟时间轴；老后端或老代理未报 `collab.activity.v1` 时自动降级到 `inbox` + `status`。
+_Avoid_: 实时推送（当前为轮询 + 事件重放，非 SSE/WebSocket）。

@@ -693,12 +693,17 @@ fn model_capabilities() -> Value {
         // 清几何不带走别的根、别的库共用的东西（GitHub #142，spec §4.1 / §4.5.1）。恒为 true，不是开关：
         // 旧后端没有这一格 = 没修，客户端在那上面发强制重新生成 / 带 purge_meshes 的清理之前要先警告。
         "mesh_purge_keeps_shared": crate::data_interface::mesh_purge::KEEPS_SHARED,
+        // 节点版本表纳入严格祖先位姿与 OWNER 变更传播（GitHub #323）：供前端与 #325 尾段快算联合决定「取最新」是否改查版本表。
+        "node_versions_ancestor_placement": crate::fast_model::node_versions::ANCESTOR_PLACEMENT_PROPAGATED,
         "room_complete_publication_ack": true,
         "room_rebuild_executor": if crate::options::data_face().is_read_through() {
             "memory"
         } else {
             "durable"
         },
+        // 节点版本表 `since_sesno` 走尾段快算与共享窗口差分/尾段缓存（GitHub #325）：
+        // 供前端与 #323 祖先传播能力联合判定，「取最新」可精准按节点版本表只重载真改动节点。
+        "node_versions_since_fastpath": crate::fast_model::node_versions::SINCE_FASTPATH_ENABLED,
     })
 }
 
@@ -1422,7 +1427,13 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         within_health_budget(sampled_health_census()).await,
         &mut degraded,
     );
-    let blocking_conditions: Vec<&'static str> = Vec::new();
+    // 必备数据（Meta 库）启动入库的结论（ADR-110）：只读进程内的账，不读文件、不查库，所以不套预算。
+    // 没全部入库是「持久状态本身仍阻断」，记进 blocking_conditions；还在入库（loading）不算。
+    let essential_data = crate::data_interface::essential_data::health();
+    let mut blocking_conditions: Vec<&'static str> = Vec::new();
+    if crate::data_interface::essential_data::blocks_health(&essential_data) {
+        blocking_conditions.push("essential_data");
+    }
     let parse_errors = or_degraded(
         "parse_errors",
         within_health_budget(crate::data_interface::parse_error::snapshot()).await,
@@ -1517,6 +1528,8 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         // 非空表示查询虽然答上来了，但持久状态本身仍阻断收敛。它与
         // degraded_sections（查询失败/超时）严格分开，避免把真死信误报成读库故障。
         "blocking_conditions": blocking_conditions,
+        // 必备数据库有没有入到启动时文件的最新会话：结论（off / loading / ready / failed）、原因与逐库状态。
+        "essential_data": essential_data,
         "project": state.identity.project,
         "mdb": state.identity.mdb,
         "namespace": state.identity.namespace,
@@ -2338,6 +2351,22 @@ async fn prepare_centerline(
     source_mode: spatial_query::SourceMode,
     branch: Option<RefU64>,
 ) -> Result<Option<crate::fast_model::spatial_centerline::BranCenterline>, SpatialApiError> {
+    prepare_centerline_versioned(source_mode, branch)
+        .await
+        .map(|prepared| prepared.map(|(centerline, _version)| centerline))
+}
+
+/// 同 [`prepare_centerline`]，另回这次读成员序钉住的源库版本（`branch_query` 的 `source_version`）。
+async fn prepare_centerline_versioned(
+    source_mode: spatial_query::SourceMode,
+    branch: Option<RefU64>,
+) -> Result<
+    Option<(
+        crate::fast_model::spatial_centerline::BranCenterline,
+        spatial_clearance::ModelVersionJson,
+    )>,
+    SpatialApiError,
+> {
     use crate::fast_model::spatial_centerline::BranCenterline;
 
     if source_mode != spatial_query::SourceMode::BranCenterline {
@@ -2349,8 +2378,12 @@ async fn prepare_centerline(
         );
     };
     let (query, _dbnum) = query_branch(branch).await?;
+    let version = spatial_clearance::ModelVersionJson {
+        dbnum: query.source_version.dbnum,
+        sesno: query.source_version.sesno,
+    };
     BranCenterline::from_branch(branch, &query.result)
-        .map(Some)
+        .map(|centerline| Some((centerline, version)))
         .map_err(|message| ApiError::precondition(message).into())
 }
 
@@ -2667,15 +2700,23 @@ pub async fn spatial_nearest_clearance(
     resolve_identity(&state, &request.identity)?;
     let params =
         spatial_clearance::ClearanceParams::parse(&request.query).map_err(ApiError::bad_request)?;
-    let centerline = prepare_centerline(params.source_mode, Some(params.source)).await?;
+    let prepared = prepare_centerline_versioned(params.source_mode, Some(params.source)).await?;
+    let (centerline, model_version) = match prepared {
+        Some((centerline, version)) => (Some(centerline), Some(version)),
+        None => (None, None),
+    };
     let service = state
         .direct_tree
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let response =
-        spatial_clearance::nearest_clearance(&params, centerline.as_ref(), service.as_ref())
-            .await?;
+    let response = spatial_clearance::nearest_clearance(
+        &params,
+        centerline.as_ref(),
+        model_version,
+        service.as_ref(),
+    )
+    .await?;
     Ok(Json(response))
 }
 
@@ -3004,41 +3045,135 @@ pub async fn spatial_surface_clearance(
     let meshes_dir = crate::options::meshes_dir();
     let response = surface_clearance::run(&aios_core::SUL_DB, meshes_dir, &params, nouns)
         .await
-        .map_err(|error| match error {
-            surface_clearance::SurfaceClearanceError::NoModelMesh { refno, detail } => {
-                ApiError::not_found(format!("{refno} 没有可用的模型网格: {detail}"))
-                    .with_detail(serde_json::json!({ "reason": "no_model_mesh", "refno": refno }))
-            }
-            surface_clearance::SurfaceClearanceError::TargetNotWall { refno, noun } => {
-                ApiError::precondition(format!(
-                    "target_kind=wall 要求目标是墙族（{}），{refno} 是 {}",
-                    surface_clearance::WALL_NOUNS.join(" / "),
-                    if noun.is_empty() {
-                        "未知类型"
-                    } else {
-                        noun.as_str()
-                    }
-                ))
-                .with_detail(serde_json::json!({
-                    "reason": "target_not_wall", "refno": refno, "noun": noun,
-                    "wall_nouns": surface_clearance::WALL_NOUNS,
-                }))
-            }
-            surface_clearance::SurfaceClearanceError::SharedLeavesOnly {
-                source,
-                target,
-                trimmed_side,
-            } => ApiError::precondition(format!(
-                "{source} 与 {target} 在模型面上是同一批叶子（{} 侧剔除与另一侧重合的叶子后为空），没有可比的第二个表面",
-                trimmed_side.as_str()
+        .map_err(surface_clearance_api_error)?;
+    Ok(Json(response))
+}
+
+/// `surface-clearance` / `point-to-surface` 共用的错误映射。
+fn surface_clearance_api_error(error: surface_clearance::SurfaceClearanceError) -> ApiError {
+    match error {
+        surface_clearance::SurfaceClearanceError::NoModelMesh { refno, detail } => {
+            ApiError::not_found(format!("{refno} 没有可用的模型网格: {detail}"))
+                .with_detail(serde_json::json!({ "reason": "no_model_mesh", "refno": refno }))
+        }
+        surface_clearance::SurfaceClearanceError::TargetNotWall { refno, noun } => {
+            ApiError::precondition(format!(
+                "target_kind=wall 要求目标是墙族（{}），{refno} 是 {}",
+                surface_clearance::WALL_NOUNS.join(" / "),
+                if noun.is_empty() {
+                    "未知类型"
+                } else {
+                    noun.as_str()
+                }
             ))
             .with_detail(serde_json::json!({
-                "reason": "shared_leaves_only", "source": source, "target": target,
-                "trimmed_side": trimmed_side.as_str(),
-            })),
-            surface_clearance::SurfaceClearanceError::Other(error) => ApiError::from_domain(error),
-        })?;
+                "reason": "target_not_wall", "refno": refno, "noun": noun,
+                "wall_nouns": surface_clearance::WALL_NOUNS,
+            }))
+        }
+        surface_clearance::SurfaceClearanceError::SharedLeavesOnly {
+            source,
+            target,
+            trimmed_side,
+        } => ApiError::precondition(format!(
+            "{source} 与 {target} 在模型面上是同一批叶子（{} 侧剔除与另一侧重合的叶子后为空），没有可比的第二个表面",
+            trimmed_side.as_str()
+        ))
+        .with_detail(serde_json::json!({
+            "reason": "shared_leaves_only", "source": source, "target": target,
+            "trimmed_side": trimmed_side.as_str(),
+        })),
+        surface_clearance::SurfaceClearanceError::Other(error) => ApiError::from_domain(error),
+    }
+}
+
+/// `GET /api/v1/spatial/point-to-surface` 的 query 串：身份三格 + 参数原文。
+#[derive(Debug, Default, Deserialize)]
+pub struct SpatialPointToSurfaceReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    #[serde(flatten)]
+    pub query: surface_clearance::RawPointToSurfaceQuery,
+}
+
+/// GET /api/v1/spatial/point-to-surface — 一个世界点（mm）到构件真实三角网格外表面的最近点与法向
+/// （plant3d-web #61）。网格与 `surface-clearance` 同源同缓存，目标不限墙族；错误映射相同。
+pub async fn spatial_point_to_surface(
+    State(state): State<AppState>,
+    Query(request): Query<SpatialPointToSurfaceReq>,
+) -> Result<Json<surface_clearance::PointToSurfaceResponse>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let params = surface_clearance::PointToSurfaceParams::parse(&request.query)
+        .map_err(ApiError::bad_request)?;
+    let noun = match state.direct_tree.get().await {
+        Ok(service) => service.noun_of(params.target).unwrap_or_default(),
+        Err(_) => String::new(),
+    };
+    let response = surface_clearance::run_point_to_surface(
+        &aios_core::SUL_DB,
+        crate::options::meshes_dir(),
+        &params,
+        noun,
+    )
+    .await
+    .map_err(surface_clearance_api_error)?;
     Ok(Json(response))
+}
+
+/// `GET /api/v1/spatial/pipe-clearance` 的 query 串：身份三格 + 参数原文。
+#[derive(Debug, Default, Deserialize)]
+pub struct SpatialPipeClearanceReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    #[serde(flatten)]
+    pub query: crate::fast_model::pipe_clearance::RawPipeClearanceQuery,
+}
+
+/// GET /api/v1/spatial/pipe-clearance — 两条 BRAN 直管身之间的解析外表面净距（plant3d-web #61）：
+/// 轴线与段外径都取 `branch_query`（与 `/centerline` 同源），不碰空间树与网格。错误映射同
+/// `source_mode=bran_centerline`（不是 BRAN / 拼不出 422）。
+pub async fn spatial_pipe_clearance(
+    State(state): State<AppState>,
+    Query(request): Query<SpatialPipeClearanceReq>,
+) -> Result<Json<crate::fast_model::pipe_clearance::PipeClearanceResponse>, SpatialApiError> {
+    use crate::fast_model::pipe_clearance::{self, PipeClearanceParams, PipeSide};
+
+    resolve_identity(&state, &request.identity)?;
+    let params = PipeClearanceParams::parse(&request.query).map_err(ApiError::bad_request)?;
+    let (source, target) =
+        tokio::try_join!(query_branch(params.source), query_branch(params.target))?;
+    let version = |query: &crate::mbd::branch_query::BranchQueryWithDiameters| {
+        spatial_clearance::ModelVersionJson {
+            dbnum: query.source_version.dbnum,
+            sesno: query.source_version.sesno,
+        }
+    };
+    let mut warnings = Vec::new();
+    let source_pipes = pipe_clearance::straight_pipes(
+        &source.0.result,
+        params.source_segment.as_deref(),
+        &mut warnings,
+    );
+    let target_pipes = pipe_clearance::straight_pipes(
+        &target.0.result,
+        params.target_segment.as_deref(),
+        &mut warnings,
+    );
+    Ok(Json(pipe_clearance::assemble(
+        PipeSide {
+            refno: params.source,
+            pipes: &source_pipes,
+            insulation_mm: params.source_insulation_mm,
+            model_version: version(&source.0),
+        },
+        PipeSide {
+            refno: params.target,
+            pipes: &target_pipes,
+            insulation_mm: params.target_insulation_mm,
+            model_version: version(&target.0),
+        },
+        warnings,
+    )))
 }
 
 /// GET /api/v1/spatial/negative-nouns — 负实体 noun 清单（`TOTAL_NEG_NOUN_NAMES` 去重）。
@@ -3426,13 +3561,17 @@ pub struct ModelVersionsReq {
     pub limit: Option<usize>,
 }
 
-fn unit_versions_error(error: crate::fast_model::unit_versions::UnitVersionsError) -> ApiError {
+pub(crate) fn unit_versions_error(
+    error: crate::fast_model::unit_versions::UnitVersionsError,
+) -> ApiError {
     let status = match error.code {
         "INVALID_REFNO" | "INVALID_VERSION_PAIR" => StatusCode::BAD_REQUEST,
         "REFNO_NOT_FOUND" | "SESSION_NOT_FOUND" => StatusCode::NOT_FOUND,
         "NOT_A_DELIVERY_UNIT_ROOT" => StatusCode::UNPROCESSABLE_ENTITY,
         "COMPUTATION_TIMEOUT" => StatusCode::GATEWAY_TIMEOUT,
-        "SOURCE_NOT_FOUND" | "SESSION_TIME_UNAVAILABLE" => StatusCode::SERVICE_UNAVAILABLE,
+        "SOURCE_NOT_FOUND" | "SESSION_TIME_UNAVAILABLE" | "SOURCE_CHANGED" => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     let api = ApiError::coded(status, error.code, error.message);
@@ -5460,15 +5599,15 @@ pub async fn storage_version_upgrade(
 /// `wipe_dbnum_for_reinit` 整库清空 → 首次导入 → 整库模型 → 房间（回退重建同一条路，
 /// ADR-021 §3）。**不要求调用方暂停队列**——清库在 worker 里做，本来就受暂停 /
 /// `startup_autorun` 约束；不受 `auto_initialize_new_dbnums` 门控（手动路径，d-103）。
-/// `watch_scope` 外 400；身份歧义进回执 `blocked` 桶带原因原文（HTTP 仍 202——批量客户端
-/// 要的是逐库回执）；读透形态下没有数据面可清，409。
+/// 监听限定外 400（SYS meta 不受监听限定，与发现同口径，ADR-108）；身份歧义进回执 `blocked` 桶带原因
+/// 原文（HTTP 仍 202——批量客户端要的是逐库回执）；读透形态下没有数据面可清，409。
 pub async fn dbnum_data_reinitialize(
     State(state): State<AppState>,
     Path(dbnum): Path<u32>,
     Json(identity): Json<ProjectReq>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let identity = resolve_identity(&state, &identity)?;
-    if !crate::data_interface::watch_scope::admits(dbnum) {
+    if !reinitialize_admits(registered_db_type(dbnum).await.as_deref(), dbnum) {
         return Err(ApiError::bad_request(
             crate::data_interface::watch_scope::excluded_reason(dbnum),
         ));
@@ -5495,6 +5634,31 @@ pub async fn dbnum_data_reinitialize(
     serde_json::to_value(&receipt)
         .map(|value| (StatusCode::ACCEPTED, Json(value)))
         .map_err(|e| ApiError::from_domain(e.into()))
+}
+
+/// 人工重新解析的范围门（ADR-108）：与发现、调试限定同口径，SYS meta 不受监听限定。
+/// 登记表里没有这个库（`db_type` 为 `None`）时只能按库号判。
+pub(crate) fn reinitialize_admits(db_type: Option<&str>, dbnum: u32) -> bool {
+    match db_type {
+        Some(db_type) => crate::data_interface::increment_manager::watch_scope_admits(
+            &db_type.trim().to_ascii_uppercase(),
+            dbnum,
+        ),
+        None => crate::data_interface::watch_scope::admits(dbnum),
+    }
+}
+
+/// 登记表里这个库的类型。没配监听名单时范围门不看类型，不读库。
+pub(crate) async fn registered_db_type(dbnum: u32) -> Option<String> {
+    if !crate::data_interface::watch_scope::active() {
+        return None;
+    }
+    crate::data_interface::dbnum_state::DbnumState::read(dbnum)
+        .await
+        .ok()
+        .flatten()
+        .map(|state| state.db_type)
+        .filter(|db_type| !db_type.trim().is_empty())
 }
 
 /// 在 `anyhow` 链上找某个领域错误：先看顶层（`Error::new(E)` 与 `.context(..)` 包着的
@@ -5863,15 +6027,11 @@ pub async fn dbnums(
             let (epoch, count) = cache_meta.get(&dbnum).copied().unwrap_or_default();
             object.insert("cache_epoch".into(), json!(epoch));
             object.insert("cached_pe_rows".into(), json!(count));
-            object.insert(
-                "awaiting_manual_initialization".into(),
-                json!(
-                    !crate::options::auto_initialize_new_dbnums()
-                        && object.get("initialized").and_then(Value::as_bool) == Some(false)
-                        && object.get("excluded").and_then(Value::as_bool) != Some(true)
-                        && object.get("not_in_project").and_then(Value::as_bool) != Some(true)
-                ),
+            let awaiting = awaiting_manual_initialization_of(
+                object,
+                crate::options::auto_initialize_new_dbnums(),
             );
+            object.insert("awaiting_manual_initialization".into(), json!(awaiting));
             // 目录库才有这两格；没有依赖行的库整格不写（写 0 读起来像「一个依赖都没有」，那是另一句话）。
             if let Some((sesno, dependency_rows)) = dependency_meta.get(&dbnum).copied() {
                 object.insert("dependency_rows".into(), json!(dependency_rows));
@@ -6139,6 +6299,21 @@ fn annotate_skeleton_status(
         object.insert("model_dead_roots".into(), json!(model.model_dead_roots));
         object.insert("model_lazy_roots".into(), json!(model.model_lazy_roots));
     }
+}
+
+/// `/dbnums` 逐行的「等待手动初始化」：与自动发现同一道准入门（Meta 库从不等，ADR-107）；
+/// 被排除的、项目目录里没有文件的库不算等。
+fn awaiting_manual_initialization_of(
+    row: &serde_json::Map<String, Value>,
+    auto_initialize_new_dbnums: bool,
+) -> bool {
+    !crate::data_interface::increment_manager::automatic_discovery_admits(
+        row.get("db_type").and_then(Value::as_str).unwrap_or_default(),
+        row.get("initialized").and_then(Value::as_bool) != Some(false),
+        auto_initialize_new_dbnums,
+        false,
+    ) && row.get("excluded").and_then(Value::as_bool) != Some(true)
+        && row.get("not_in_project").and_then(Value::as_bool) != Some(true)
 }
 
 /// 给引导形状的每一行写 `excluded` / `excluded_reason` / `excluded_detail`（2026-11-11，spec §4.7）。
@@ -8339,6 +8514,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn health_declares_node_versions_ancestor_placement() {
+        let capabilities = model_capabilities();
+        assert_eq!(capabilities["node_versions_ancestor_placement"], true);
+        assert!(crate::fast_model::node_versions::ANCESTOR_PLACEMENT_PROPAGATED);
+
+        let source = include_str!("handlers.rs");
+        let block = source
+            .split_once("fn model_capabilities() -> Value {")
+            .expect("model_capabilities exists")
+            .1
+            .split_once("fn room_feature_status(")
+            .expect("model_capabilities end exists")
+            .0;
+        assert!(
+            block.contains(
+                "\"node_versions_ancestor_placement\": crate::fast_model::node_versions::ANCESTOR_PLACEMENT_PROPAGATED,"
+            ),
+            "这一格必须取自 node_versions 的声明，不许写死: {block}"
+        );
+    }
+
     /// `capabilities.mesh_purge_keeps_shared`（spec §4.1，GitHub #142）：清几何不带走别的根、别的库共用的东西。
     /// 键名和取值是给前端的契约——它没有这一格就在「强制重新生成」之前先警告，所以名字不许改、值恒为 `true`；
     /// 值取自 `mesh_purge` 里立在那两道闸旁边的声明，不在这里另写一个 `true`（闸撤了声明跟着撤，这一格也跟着变）。
@@ -8361,6 +8558,28 @@ mod tests {
                 "\"mesh_purge_keeps_shared\": crate::data_interface::mesh_purge::KEEPS_SHARED,"
             ),
             "这一格必须取自 mesh_purge 的声明，不许写死: {block}"
+        );
+    }
+
+    #[test]
+    fn health_declares_node_versions_since_fastpath() {
+        let capabilities = model_capabilities();
+        assert_eq!(capabilities["node_versions_since_fastpath"], true);
+        assert!(crate::fast_model::node_versions::SINCE_FASTPATH_ENABLED);
+
+        let source = include_str!("handlers.rs");
+        let block = source
+            .split_once("fn model_capabilities() -> Value {")
+            .expect("model_capabilities exists")
+            .1
+            .split_once("fn room_feature_status(")
+            .expect("model_capabilities end exists")
+            .0;
+        assert!(
+            block.contains(
+                "\"node_versions_since_fastpath\": crate::fast_model::node_versions::SINCE_FASTPATH_ENABLED,"
+            ),
+            "这一格必须取自 node_versions 的声明，不许写死: {block}"
         );
     }
 
@@ -9902,6 +10121,55 @@ mod tests {
             2,
             "两个分支都必须走同一个重扫快照"
         );
+    }
+
+    /// ADR-107：`/dbnums` 的「等待手动初始化」与准入门同口径——从没初始化过的 DICT、SYST 不等，
+    /// DESI 照旧等；开关开着、被排除、目录里没有文件的都不算等。
+    #[test]
+    fn dbnums_never_list_meta_libraries_as_awaiting_manual_initialization() {
+        let row = |db_type: &str, initialized: bool| {
+            json!({
+                "dbnum": 1,
+                "db_type": db_type,
+                "initialized": initialized,
+                "excluded": false,
+                "not_in_project": false,
+            })
+            .as_object()
+            .cloned()
+            .expect("row object")
+        };
+        assert!(awaiting_manual_initialization_of(&row("DESI", false), false));
+        assert!(!awaiting_manual_initialization_of(&row("DESI", true), false));
+        assert!(!awaiting_manual_initialization_of(&row("DESI", false), true));
+        for db_type in ["DICT", "SYST", "COMM"] {
+            assert!(
+                !awaiting_manual_initialization_of(&row(db_type, false), false),
+                "{db_type}"
+            );
+        }
+        let mut excluded = row("DESI", false);
+        excluded.insert("excluded".into(), json!(true));
+        assert!(!awaiting_manual_initialization_of(&excluded, false));
+        let mut missing = row("DESI", false);
+        missing.insert("not_in_project".into(), json!(true));
+        assert!(!awaiting_manual_initialization_of(&missing, false));
+    }
+
+    /// ADR-108：人工重新解析的范围门与发现同口径——监听名单不挡 SYS meta，名单外的设计库照旧挡；
+    /// 登记表里没有类型时只能按库号判。
+    #[test]
+    fn reinitialize_scope_never_gates_sys_meta() {
+        use crate::data_interface::watch_scope;
+        let _lease = watch_scope::test_guard();
+        watch_scope::set_dbnums_for_tests(vec![7998], watch_scope::Origin::Config);
+        for db_type in ["SYST", "DICT", "COMM", "MISC", "GLB", "GLOB", "syst"] {
+            assert!(reinitialize_admits(Some(db_type), 8191), "{db_type}");
+        }
+        assert!(reinitialize_admits(Some("DESI"), 7998));
+        assert!(!reinitialize_admits(Some("DESI"), 7997));
+        assert!(!reinitialize_admits(None, 8191), "没有登记类型就只看库号");
+        watch_scope::clear_for_tests();
     }
 
     #[test]

@@ -650,6 +650,17 @@ impl Service {
             .cloned()
     }
 
+    /// `/dbnums` 骨架只有 MDB 元素库，meta 库不在里面；它们的水位行只在
+    /// `dbnum_watermark` 表里——同步判据读这个兜底（含 `db_type`，meta 判相用它）。
+    fn watermark_row(&self, dbnum: u32) -> Option<Value> {
+        self.store_rows(&format!(
+            "SELECT dbnum, db_type, applied_sesno, file_latest_sesno, model_sesno \
+             FROM ONLY dbnum_watermark:{dbnum};"
+        ))
+        .into_iter()
+        .next()
+    }
+
     /// `/health` 里这个 dbnum 的数据连败账；没失败过、或已经清账，回 `None`。
     pub fn batch_failure(&self, dbnum: u32) -> Option<Value> {
         let health = self.get("health")?;
@@ -706,14 +717,22 @@ impl Service {
         let mut parked_idle_since: Option<Instant> = None;
         while started.elapsed() < timeout {
             self.assert_alive(what);
-            if let Some(row) = self.dbnum_row(dbnum) {
+            // `/dbnums` 的骨架只有 MDB 元素库——meta 库（SYST/DICT/COMM/MISC/GLB/GLOB）
+            // 不在里面，它们的水位行只在 `dbnum_watermark` 表里，直查兜底。
+            if let Some(row) = self.dbnum_row(dbnum).or_else(|| self.watermark_row(dbnum)) {
                 let get = |key: &str| row.get(key).and_then(Value::as_i64);
+                // Meta 库没有模型半边：`model_sesno` 永远不盖，判同步只等数据两水位。
+                let meta = row
+                    .get("db_type")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_meta_db_type);
                 let triple = (
                     get("applied_sesno"),
                     get("file_latest_sesno"),
                     get("model_sesno"),
                 );
-                if triple == (Some(sesno as i64), Some(sesno as i64), Some(sesno as i64)) {
+                let model_ok = meta || triple.2 == Some(sesno as i64);
+                if triple.0 == Some(sesno as i64) && triple.1 == Some(sesno as i64) && model_ok {
                     eprintln!(
                         "  [{what}] dbnum {dbnum} 三水位 = {sesno}（{:.1}s）",
                         started.elapsed().as_secs_f64()
@@ -888,6 +907,63 @@ impl Service {
         })?;
         let id = entry.get("task_id")?.as_str()?;
         self.get(&format!("tasks/{id}"))
+    }
+
+    /// 等 `(dbnum, end)` 的数据批次收尾落终态并返回该终态任务。
+    ///
+    /// `wait_in_sync` 按 ADR-094 在水位追平时即返回（好让带 `AIOS_TEST_DELAY_BEFORE_REGISTRY_FINISH`
+    /// 的用例能在 `running` 期间推新会话）；但真正要读终态回执或预算日志时，水位落盘到
+    /// `registry.finish` 之间仍有瞬时收尾窗口（例如 SYST 落完 `applied_sesno` 后还要跑 ~35–80ms
+    /// `mdb_reload` 再落 `task_end` 与 `finish`，DESI 也有 ~10–30ms）。这里在同 `(dbnum, end)`
+    /// 仍有批次正在收尾、或尚未出现终态批次时短等至多 `timeout`，并确认本进程启动的任务已把
+    /// `[增量] 执行完毕` 落到 stdout 日志，避免预算门 `kill()` 截断尾行。
+    pub fn wait_terminal_task(
+        &mut self,
+        dbnum: u32,
+        end: u32,
+        timeout: Duration,
+        what: &str,
+    ) -> Option<Value> {
+        let started = Instant::now();
+        loop {
+            self.assert_alive(what);
+            let still_closing = self
+                .get("tasks?limit=50&kind=data_batch")
+                .and_then(|list| list.get("tasks").and_then(Value::as_array).cloned())
+                .map_or(true, |tasks| {
+                    data_batch_still_closing_from_tasks(&tasks, dbnum, end)
+                });
+            if !still_closing {
+                if let Some(task) = self.latest_terminal_task(dbnum, end) {
+                    if let Some(task_id) = task.get("task_id").and_then(Value::as_str) {
+                        self.wait_task_finished_log_if_started(task_id, Duration::from_secs(3));
+                    }
+                    return Some(task);
+                }
+            }
+            if started.elapsed() >= timeout {
+                return self.latest_terminal_task(dbnum, end);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// 若当前服务进程的 stdout 日志里已有 `task={task_id}`（说明是本次进程执行而非重启前历史），
+    /// 最多短等 `timeout` 让 `[增量] 执行完毕 task={task_id} ` 落盘，防止预算门紧接着 `kill()` 截断尾行。
+    fn wait_task_finished_log_if_started(&mut self, task_id: &str, timeout: Duration) {
+        let marker = format!("task={task_id}");
+        let done_marker = format!("[增量] 执行完毕 task={task_id} ");
+        let started = Instant::now();
+        loop {
+            let log = fs::read_to_string(&self.stdout_path).unwrap_or_default();
+            if !log.contains(&marker) || log.contains(&done_marker) {
+                return;
+            }
+            if started.elapsed() >= timeout {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// `/model/records` 的行数；根已经不在文件最新会话的索引里（被删）时服务回 400，这里记成 `None`。
@@ -1262,4 +1338,40 @@ impl Drop for Service {
         let _ = self.surreal.kill();
         let _ = self.surreal.wait();
     }
+}
+
+/// 与 `DataPhase::of_db_type` 同一份 meta 库名单：无模型半边，`model_sesno` 永不盖。
+pub(crate) fn is_meta_db_type(db_type: &str) -> bool {
+    matches!(
+        db_type.trim().to_ascii_uppercase().as_str(),
+        "SYST" | "DICT" | "COMM" | "MISC" | "GLB" | "GLOB"
+    )
+}
+
+/// 判断 `(dbnum, sesno)` 上是否有 `data_batch` 正处在「水位已落、任务收尾未完」的瞬时窗口：
+/// - 只要存在处于 `running`（或其它非终态非 `queued`）的 `data_batch`（即使历史里已有更早的
+///   同右端终态任务，如回退后重跑场景），返回 `true`；
+/// - 若存在 `queued` 且尚无任何同 `(dbnum, sesno)` 的终态任务，返回 `true`；
+/// - 若已有终态任务、仅对账轮随后又排了一条 `queued`（2026-10-27 记过的重排场景），返回 `false`。
+pub(crate) fn data_batch_still_closing_from_tasks(
+    tasks: &[Value],
+    dbnum: u32,
+    sesno: u32,
+) -> bool {
+    let mut has_terminal = false;
+    let mut has_queued = false;
+    for task in tasks {
+        if task.get("dbnum").and_then(Value::as_u64) != Some(dbnum as u64)
+            || task.get("end_sesno").and_then(Value::as_u64) != Some(sesno as u64)
+            || task.get("kind").and_then(Value::as_str) != Some("data_batch")
+        {
+            continue;
+        }
+        match task.get("state").and_then(Value::as_str) {
+            Some("succeeded" | "partial" | "yielded" | "failed") => has_terminal = true,
+            Some("queued") => has_queued = true,
+            _ => return true,
+        }
+    }
+    has_queued && !has_terminal
 }

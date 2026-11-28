@@ -681,6 +681,7 @@ pub fn label_for(kind: JobKindName, service: Option<SvcName>) -> String {
         JobKindName::Rollback => "回到上一版".into(),
         JobKindName::UpgradeAgent => "升级代理".into(),
         JobKindName::RebuildRooms => "重新初始化房间模型".into(),
+        JobKindName::ReinitMeta => "重新初始化必备数据".into(),
         JobKindName::CreateSite => "新建站点".into(),
         JobKindName::Unknown => "未知任务".into(),
     }

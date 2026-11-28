@@ -45,6 +45,10 @@
   - 缺省 `require_key = false`：服务器上**没有** `upgrade.key` 时，只凭 `agent.token` 就能推送程序、提交清单、触发升级与回滚。
   - 服务器上**有** `<根>\run\gui\upgrade.key` 时，所有写/应用/推送操作均需用升级密钥做 **HMAC-SHA256** 签名验证，升级密钥本身永不经过网络明文传输。
   - **正式服务器建议**在 `agent.toml` 的 `[upgrade]` 中写 `require_key = true`，再用 `upgrade-key` 生成密钥（见 2.4）：此时没有密钥一律拒绝升级（`403 upgrade_disabled`），仅持有 `agent.token` **无法**推送程序、修改清单或触发升级/回滚。
+- **数据管理的写模式（`agent.toml` 中 `db_write`，ADR-109）**：
+  - 缺省 `db_write = true`：持有令牌的人能在 Web 控制台「数据管理」页进写模式，用站点数据库的 root 账号执行 SurrealQL，每次执行都要确认并进审计（`db.write`）。表浏览和不在写模式下的查询走代理在库里建的只读账号，由库保证改不了数据。
+  - **从没有数据管理的旧代理（0.1.7 以前）升级上来也会开**：较早生成的 `agent.toml` 里没有这一行，按缺省 `true` 处理。
+  - **正式服务器建议**在 `agent.toml` 写 `db_write = false`，改完重启代理：写接口一律回 `403 db_write_disabled`，页面上的「写模式」按钮置灰；只读的浏览和查询不受影响。
 
 ---
 
@@ -71,6 +75,7 @@ listen = "127.0.0.1:8600"
 public_url = ""
 browse_roots = []
 cors_origins = []
+db_write = true
 
 [upgrade]
 accept_channels = []
@@ -81,6 +86,7 @@ require_key = false
 ```
 
 - **`[upgrade] require_key`**：缺省 `false`，没有 `upgrade.key` 时只凭令牌就能升级（见 1.2）。正式服务器改成 `true` 并生成升级密钥（见 2.4），改完重启代理。较早生成的 `agent.toml` 里没有这一行，按缺省 `false` 处理。
+- **`db_write`**：缺省 `true`，「数据管理」页可以进写模式，用站点库的 root 改数据（每次确认、进审计，见 1.2）。不想让面板改这台服务器上的库就写 `db_write = false`，改完重启代理。较早生成的 `agent.toml` 里没有这一行，按缺省 `true` 处理。
 - **允许局域网访问**：把 `listen` 改为 `"0.0.0.0:8600"`（或指定网卡 IP），保存后重启代理。请改在 `agent.toml` 里而不要只依赖 `--listen`，以便同机运行的面板读到正确端口。
 - **保护端口名单**：代理禁止监听系统与业务服务占用的保护端口（如 `8009`、`8022`、`9098`、`3100` 及 `stack.toml` 中的 `[guard] protect_ports`），撞上会拒绝启动（退出码 1）。
 - **`public_url`**：经端口映射或内网域名访问时填写（如 `"http://192.0.2.10"`），用于重写状态快照中各业务页面 URL 的主机名。
@@ -322,7 +328,7 @@ CLI 参数与退出码：
 
 | 路径 | 用途 |
 |---|---|
-| `<根>\run\gui\agent.toml` | 代理配置文件（监听地址、CORS 白名单、`[upgrade]` 渠道策略等） |
+| `<根>\run\gui\agent.toml` | 代理配置文件（监听地址、CORS 白名单、数据管理的写模式开关、`[upgrade]` 渠道策略等） |
 | `<根>\run\gui\agent.token` | 共享 Bearer 访问令牌（仅当前账户可读） |
 | `<根>\run\gui\upgrade.key` | 升级签名密钥（存在时升级与推送都要签名；`require_key = true` 时没有它就不能升级；仅当前账户可读） |
 | `<根>\run\gui\jobs\<id>.log` / `<id>.result.json` | 代理执行任务的逐行日志与结果对象（服务守护交的自动重启任务也在这里，发起者 `by` 是「守护」） |
@@ -509,6 +515,17 @@ CLI 参数与退出码：
 - 有别的站点时升级默认站点。
 - 生成模型以后的内存和磁盘（7.4 的数是空闲时的）。
 - 磁盘不够、路径太长、正在升级这三种拒绝，只在自动测试里验过。
+
+---
+
+## 8. 异地协同（Spec 046）
+
+多台服务器上工程代号相同的站点，经其中一台机器上的 mosquitto 互相收发库文件。面板页的行为见 `DASHBOARD-DESIGN.md` 第 20 节，接口见 `PROTOCOL.md` 6.14。
+
+- **发布包怎么带上 mosquitto**：出包时在发布说明的 `sources.mosquitto_dir` 里写本机那份 Mosquitto 目录。`New-StackRelease.ps1` 把它抄进包内 `bin\mosquitto\`。没写、目录不在、或没有 `mosquitto.exe` 就只警告，包里不带，出包不失败。没有这一目录的机器不能当 broker，别的用途不受影响。
+- **broker 那台的防火墙**：向导的中继屏给出一条 `netsh advfirewall firewall add rule`（规则名 `AiosCollabBroker-<端口>`）。代理只把命令显示出来，不执行。要别的机器连进来，管理员自己在那台机器上执行。
+- **安装根路径不能含空格**。`mosquitto.conf` 里的路径是正斜杠、不加引号；路径里有空格，mosquitto 2.1 会切错。不当 broker 的机器不受这条限制。
+- **在面板里组网**：浏览器打开这台的面板。连着的服务器里有一台 `/v1/info` 报 `collab.v1` 时，顶上才有「异地协同」。按工程点「组网」：勾至少两个成员 → 选一台报了 `broker.v1` 且包里有 `bin\mosquitto` 的服务器当中继 → 给每个成员定 location 和自有库 → 校验 → 生成密钥并预检 → 下发并激活。下发先写中继账号并启动，再逐个成员写配置、写组定义、探测、激活。口令和共享密钥只留在这次打开的页面内存里，不进浏览器存储；刷新页面之后要轮换才能再下发。
 
 ---
 

@@ -1,0 +1,189 @@
+# #collab-body [data-collab-status-top]
+<div data-collab-status-top="">
+  <div class="ct-top">
+    <div class="ct-top-left">
+      <button class="btn-sm" data-collab-act="back-list" type="button">
+        "返回"
+      <span class="ct-gid">
+        "#"
+      <span class="tag-pill">
+        "工程 #"
+      <span class="tag-pill">
+        "# 个成员"
+      <span class="ok st-pill">
+        "全部连通"
+      <span class="card-note">
+        "更新于 # · 每 # 秒"
+    <div class="ct-top-actions">
+      <button class="btn-sm" data-collab-act="push" type="button">
+        <svg aria-hidden="true" class="ico">
+          <use href="#i-upload">
+        "推送"
+      <button class="btn-sm" data-collab-act="pull" type="button">
+        <svg aria-hidden="true" class="ico">
+          <use href="#i-down">
+        "拉齐"
+      <button class="btn-sm" data-collab-act="stop" type="button">
+        <svg aria-hidden="true" class="ico">
+          <use href="#i-square">
+        "停止全组"
+      <button class="btn-sm" data-collab-act="add" type="button">
+        <svg aria-hidden="true" class="ico">
+          <use href="#i-plus">
+        "加成员…"
+      <button class="btn-sm" data-collab-act="edit" type="button">
+        "改分库 / 地址…"
+      <button class="btn-sm" data-collab-act="rotate" type="button">
+        <svg aria-hidden="true" class="ico">
+          <use href="#i-key">
+        "轮换密钥…"
+      <button class="btn-sm danger" data-collab-act="dissolve" type="button">
+        "解散组…"
+# #collab-body [data-collab-status-kpis]
+<div data-collab-status-kpis="">
+  <div class="ct-kpis">
+    <section class="ct-kpi ct-kpi-ok">
+      <div class="ct-kpi-label">
+        "连通"
+      <div class="ct-kpi-val">
+        "# / #"
+        <span class="ct-kpi-unit">
+          "个成员"
+      <div class="ct-kpi-foot">
+        "发布与订阅都已连上"
+    <section class="ct-kpi">
+      <div class="ct-kpi-label">
+        "对端滞后"
+      <div class="ct-kpi-val">
+        "#"
+        <span class="ct-kpi-unit">
+          "个库"
+      <div class="ct-kpi-foot">
+        "最大滞后 # 个会话"
+    <section class="ct-kpi">
+      <div class="ct-kpi-label">
+        "收件箱"
+      <div class="ct-kpi-val">
+        "#"
+        <span class="ct-kpi-unit">
+          "待处理"
+      <div class="ct-kpi-foot">
+        "待处理 # · 死信 # · 已完成 #"
+    <section class="ct-kpi ct-kpi-ok">
+      <div class="ct-kpi-label">
+        "broker"
+      <div class="ct-kpi-val">
+        "在跑"
+      <div class="ct-kpi-foot">
+        "# · collab-#"
+# #collab-body [data-collab-member-head]
+<div data-collab-member-head="">
+  <div class="ct-card-head">
+    <h3 class="ct-card-title">
+      "成员"
+    <div aria-label="成员视图" class="seg-tabs" role="group">
+      <button aria-pressed="true" class="active seg-btn" data-collab-act="view-list" type="button">
+        "列表"
+      <button aria-pressed="false" class="seg-btn" data-collab-act="view-topo" type="button">
+        "拓扑"
+# #collab-body [data-collab-list]
+<div data-collab-list="">
+  <div class="table-scroll">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>
+            "站点 / location"
+          <th>
+            "自有库"
+          <th>
+            "中继 / 连接"
+          <th>
+            "对端滞后"
+          <th>
+            "死信"
+          <th>
+            "预检"
+          <th>
+      <tbody>
+        <tr class="ct-row" data-collab-act="member-open" data-member="http://#|avevamarinesample">
+          <td>
+            "plant-stack · AvevaMarineSample"
+            <div class="ct-member-loc">
+              "plant-stack-AvevaMarineSample"
+          <td class="cell-mono">
+            "# #"
+          <td>
+            <span class="ok st-pill">
+              "在跑"
+            <div class="card-note">
+              "发 已连接 · 订 已连接"
+          <td class="num">
+            "# / #"
+          <td class="num">
+            "#"
+          <td>
+            <span class="ok st-pill">
+              "在跑"
+          <td>
+            <button aria-label="展开" class="icon-btn sm" data-collab-act="member-open" data-member="http://#|avevamarinesample" type="button">
+              <span class="ct-chev">
+                <svg aria-hidden="true" class="ico">
+                  <use href="#i-down">
+        <tr class="ct-row" data-collab-act="member-open" data-member="http://#|avevamarinesample">
+          <td>
+            "协同二号机 · AvevaMarineSample"
+            <div class="ct-member-loc">
+              "AvevaMarineSample"
+          <td class="cell-mono">
+            "# #"
+          <td>
+            <span class="ok st-pill">
+              "在跑"
+            <div class="card-note">
+              "发 已连接 · 订 已连接"
+          <td class="num">
+            "# / #"
+          <td class="num">
+            "#"
+          <td>
+            <span class="ok st-pill">
+              "在跑"
+          <td>
+            <button aria-label="展开" class="icon-btn sm" data-collab-act="member-open" data-member="http://#|avevamarinesample" type="button">
+              <span class="ct-chev">
+                <svg aria-hidden="true" class="ico">
+                  <use href="#i-down">
+  <p class="card-note ct-foot-note">
+    "滞后是我的自有库水位减去对方已收到的水位。只收不发的成员没有出站下载。"
+# #collab-body [data-collab-define]
+<section class="ct-card" data-collab-define="">
+  <div class="ct-card-head">
+    <h3 class="ct-card-title">
+      "组定义"
+    <span class="card-note">
+      "rev #"
+    <span class="ok st-pill">
+      "一致"
+  <div class="ct-define-row">
+    <span>
+      "broker"
+    <span>
+      "plant-stack · # · collab-#"
+  <div class="ct-define-row">
+    <span>
+      "密钥"
+    <span>
+      "本页没有上次的密钥。轮换会重新生成，只写不回显"
+  <div class="ct-define-row">
+    <span>
+      "最近修改"
+    <span>
+      "#-#-# # · web-dashboard"
+  <div class="ct-define-acts">
+    <button class="btn-sm" data-collab-act="edit" type="button">
+      "改分库 / 地址…"
+    <button class="btn-sm" data-collab-act="rotate" type="button">
+      "轮换密钥…"
+    <button class="btn-sm danger" data-collab-act="dissolve" type="button">
+      "解散组…"

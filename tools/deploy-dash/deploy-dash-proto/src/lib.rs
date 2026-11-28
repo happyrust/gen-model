@@ -13,7 +13,9 @@
 pub use serde;
 pub use serde_json;
 
+mod collab;
 mod common;
+mod db;
 mod jobs;
 mod level;
 mod logs;
@@ -24,7 +26,9 @@ mod status;
 mod upgrade;
 mod watchdog;
 
+pub use collab::*;
 pub use common::*;
+pub use db::*;
 pub use jobs::*;
 pub use logs::*;
 pub use misc::*;
@@ -75,6 +79,10 @@ pub mod paths {
     pub const DBNUMS: &str = "/v1/dbnums";
     /// `?fresh=1`：不用代理留着的那一份，重新读。
     pub const ROOMS: &str = "/v1/rooms";
+    /// 必备数据库的状态表（ADR-108）：进页才读，代理不缓存。
+    pub const PROJECT: &str = "/v1/project";
+    /// `?dbnum=<库号>&noun=&q=&start=&limit=`；免令牌模式也要令牌。
+    pub const PROJECT_ELEMENTS: &str = "/v1/project/elements";
     pub const CONFIG: &str = "/v1/config";
     pub const CONFIG_PROJECT: &str = "/v1/config/project";
     /// `?path=<路径>`
@@ -107,6 +115,42 @@ pub mod paths {
     pub const WATCHDOG: &str = "/v1/watchdog";
     /// `POST`：恢复一个暂停了的服务。
     pub const WATCHDOG_RESUME: &str = "/v1/watchdog/resume";
+    /// 异地协同（规范 046）。不带站点 = 默认站点；`/v1/sites/<名字>/collab/…` 是指定站点。
+    /// 后端正文在应答的 `data` 里。`inbox/<id>/retry` 的 `<id>` 是一段路径。
+    pub const COLLAB_STATUS: &str = "/v1/collab/status";
+    pub const COLLAB_CONFIG: &str = "/v1/collab/config";
+    pub const COLLAB_ACTIVATE: &str = "/v1/collab/activate";
+    pub const COLLAB_STOP: &str = "/v1/collab/stop";
+    pub const COLLAB_PEERS: &str = "/v1/collab/peers";
+    pub const COLLAB_DOCTOR: &str = "/v1/collab/doctor";
+    pub const COLLAB_TEST_BROKER: &str = "/v1/collab/test-broker";
+    pub const COLLAB_INBOX: &str = "/v1/collab/inbox";
+    pub const COLLAB_PUSH: &str = "/v1/collab/push";
+    pub const COLLAB_PULL: &str = "/v1/collab/pull";
+    /// 组定义，落在站点的 `run/gui/collab.json`，不转给后端。
+    pub const COLLAB_GROUP: &str = "/v1/collab/group";
+    /// 协同实况（规范 047）。查询参数 `recent` 原样转发。与 [`crate::COLLAB_ACTIVITY`] 同一份。
+    pub const COLLAB_ACTIVITY: &str = crate::COLLAB_ACTIVITY;
+    /// 机器级 mosquitto。只认不带站点的路径。
+    pub const BROKER_STATUS: &str = "/v1/broker/status";
+    pub const BROKER_START: &str = "/v1/broker/start";
+    pub const BROKER_STOP: &str = "/v1/broker/stop";
+    pub const BROKER_ACCOUNTS: &str = "/v1/broker/accounts";
+    /// 数据管理（ADR-109）。带站点的写法 `/v1/sites/<名字>/db/…`；免令牌模式下也要令牌。
+    pub const DB_INFO: &str = "/v1/db/info";
+    pub const DB_TABLES: &str = "/v1/db/tables";
+    /// `?name=<表>`
+    pub const DB_TABLE: &str = "/v1/db/table";
+    /// `?table=<表>&start=<n>&limit=<n>&order=<列>&dir=asc|desc&filter=<WHERE 子句>`
+    pub const DB_RECORDS: &str = "/v1/db/records";
+    /// `?table=<表>&filter=<WHERE 子句>`
+    pub const DB_COUNT: &str = "/v1/db/count";
+    /// `?id=<记录 ID 的 SurrealQL 写法>`
+    pub const DB_RECORD: &str = "/v1/db/record";
+    /// `POST`：只读账号执行。
+    pub const DB_QUERY: &str = "/v1/db/query";
+    /// `POST`：root 执行，要 `confirm: true`。
+    pub const DB_WRITE: &str = "/v1/db/write";
 }
 
 /// 每个端点的样例 JSON（`tests\fixtures\*.json` 的原文）。两端的单测引用这些常量，不写相对路径。
@@ -171,6 +215,43 @@ pub mod fixtures {
     // 服务守护（规范 045）
     /// `GET /v1/watchdog`：后端自动重启过一次、起好了；rs-server 起不来暂停了；前端刚看到进程不在。
     pub const WATCHDOG: &str = include_str!("../tests/fixtures/watchdog.json");
+    // 异地协同（规范 046）。口令那一项是占位符，不是哪台机器上的口令。
+    /// `GET /v1/collab/status` 成功时的信封；`data` 是后端正文原样。
+    pub const COLLAB_FORWARD: &str = include_str!("../tests/fixtures/collab-forward.json");
+    /// `GET /v1/collab/activity` 成功时的信封；`data` 同规范 047 第 4.1 节。
+    pub const COLLAB_ACTIVITY: &str = include_str!("../tests/fixtures/collab-activity.json");
+    /// 一份组定义（`run/gui/collab.json` 的内容）。
+    pub const COLLAB_GROUP: &str = include_str!("../tests/fixtures/collab-group.json");
+    /// `PUT /v1/collab/group` 的请求体。
+    pub const COLLAB_GROUP_PUT: &str = include_str!("../tests/fixtures/collab-group-put.json");
+    /// `GET /v1/broker/status`。
+    pub const BROKER_STATUS: &str = include_str!("../tests/fixtures/broker-status.json");
+    /// `POST /v1/broker/start` 的请求体。
+    pub const BROKER_START: &str = include_str!("../tests/fixtures/broker-start.json");
+    /// `PUT /v1/broker/accounts` 的请求体（口令是占位符）。
+    pub const BROKER_ACCOUNT_PUT: &str = include_str!("../tests/fixtures/broker-account-put.json");
+    /// `DELETE /v1/broker/accounts` 的请求体。
+    pub const BROKER_ACCOUNT_DELETE: &str = include_str!("../tests/fixtures/broker-account-delete.json");
+    // 数据管理（ADR-109）
+    pub const DB_INFO: &str = include_str!("../tests/fixtures/db-info.json");
+    /// 普通表、关系表、视图各一张。
+    pub const DB_TABLES: &str = include_str!("../tests/fixtures/db-tables.json");
+    pub const DB_TABLE: &str = include_str!("../tests/fixtures/db-table.json");
+    /// 一页记录，带各种类型标记的值。
+    pub const DB_RECORDS: &str = include_str!("../tests/fixtures/db-records.json");
+    pub const DB_COUNT: &str = include_str!("../tests/fixtures/db-count.json");
+    pub const DB_RECORD: &str = include_str!("../tests/fixtures/db-record.json");
+    pub const DB_QUERY_REQUEST: &str = include_str!("../tests/fixtures/db-query-request.json");
+    /// 三条语句：一条被截断的结果、一条报错、一条只读下没生效的 `DELETE`。
+    pub const DB_QUERY: &str = include_str!("../tests/fixtures/db-query.json");
+    /// 语法错误：一条都没执行，带出错位置。
+    pub const DB_QUERY_PARSE_ERROR: &str = include_str!("../tests/fixtures/db-query-parse-error.json");
+    pub const DB_WRITE_REQUEST: &str = include_str!("../tests/fixtures/db-write-request.json");
+    // 项目管理（ADR-108）
+    /// 暂停中：SYST 已入库；COMM 排着人工重新初始化、元素数没数出来（`null`）；DICT 首载在跑、0 行。
+    pub const PROJECT_META: &str = include_str!("../tests/fixtures/project-meta.json");
+    /// SYST 的 USER 一页（两行，共 4 行），口令已隐去。
+    pub const PROJECT_ELEMENTS: &str = include_str!("../tests/fixtures/project-elements.json");
 }
 
 /// 把应答体解析成某个类型（客户端用；失败时的文字可以直接显示）。
