@@ -3713,21 +3713,69 @@ pub fn parse_insulation_mm(raw: &str) -> Option<f32> {
     (v.is_finite() && v > 0.0).then_some(v)
 }
 
-/// 物项的有效隔热层厚度（mm）：先读物项自身 `INSU`，缺省回退至所属 `BRAN` 的 `INSU`。
+/// 物项或 `BRAN` 的有效隔热层径向厚度（mm，#426）：
+/// 1. 优先读物项自身或所属 `BRAN` 的直读 `INSU` 属性；
+/// 2. 直读为空或 0 时，若自身或所属 `BRAN` 带有非空 `ISPE`，按 `TEMP` 与管径（`PBOR`/`HBOR`）经 `ISPE` 选型树解析径向保温厚度。
+pub fn resolve_effective_insulation_mm(
+    refno: RefU64,
+    bran_hint: Option<RefU64>,
+    attrs: &dyn ElementAttributes,
+) -> f32 {
+    if let Some(raw) = attrs.attr_string_of(refno, "INSU")
+        && let Some(mm) = parse_insulation_mm(&raw)
+    {
+        return mm;
+    }
+    let bran = bran_hint.or_else(|| attrs.branch_root_of(refno));
+    if let Some(b) = bran
+        && b != refno
+        && let Some(raw) = attrs.attr_string_of(b, "INSU")
+        && let Some(mm) = parse_insulation_mm(&raw)
+    {
+        return mm;
+    }
+
+    let parse_ref = |s: String| -> Option<RefU64> {
+        std::str::FromStr::from_str(s.trim())
+            .ok()
+            .filter(|r: &RefU64| *r != RefU64(0))
+    };
+    let ispe = attrs
+        .attr_string_of(refno, "ISPE")
+        .and_then(parse_ref)
+        .or_else(|| bran.and_then(|b| attrs.attr_string_of(b, "ISPE")).and_then(parse_ref));
+    let Some(ispe_ref) = ispe else {
+        return 0.0;
+    };
+
+    let temp_c = attrs
+        .attr_string_of(refno, "TEMP")
+        .and_then(|s| parse_attr_f64(&s))
+        .filter(|v| *v > -9999.0)
+        .or_else(|| {
+            bran.and_then(|b| attrs.attr_string_of(b, "TEMP"))
+                .and_then(|s| parse_attr_f64(&s))
+                .filter(|v| *v > -9999.0)
+        });
+    let first_pos_bore = |r: RefU64, keys: &[&str]| -> Option<f64> {
+        keys.iter().find_map(|k| {
+            let raw = attrs.attr_string_of(r, k)?;
+            raw.split([',', ' '])
+                .map(str::trim)
+                .find(|t| !t.is_empty())
+                .and_then(parse_attr_f64)
+                .filter(|v| *v > 0.0)
+        })
+    };
+    let bore_mm = first_pos_bore(refno, &["PBOR", "ABORE", "LBORE", "HBOR", "TBOR"])
+        .or_else(|| bran.and_then(|b| first_pos_bore(b, &["HBOR", "TBOR", "PBOR"])));
+
+    attrs.resolve_ispe_mm(ispe_ref, temp_c, bore_mm).unwrap_or(0.0)
+}
+
+/// 物项的有效隔热层厚度（mm）：先读 `INSU`，回退解析 `ISPE`（#426）。
 fn insulation_mm_of(item: &Item, attrs: &dyn ElementAttributes) -> f32 {
-    if let Some(raw) = attrs.attr_string_of(item.refno, "INSU")
-        && let Some(mm) = parse_insulation_mm(&raw)
-    {
-        return mm;
-    }
-    if let Some(bran) = bran_of(item, attrs)
-        && bran != item.refno
-        && let Some(raw) = attrs.attr_string_of(bran, "INSU")
-        && let Some(mm) = parse_insulation_mm(&raw)
-    {
-        return mm;
-    }
-    0.0
+    resolve_effective_insulation_mm(item.refno, item.bran_hint, attrs)
 }
 
 /// 解析属性里的数值（支持 `60`、`85.5C`、`85℃`、`120 degC`、`250mm` 等常见后缀）。

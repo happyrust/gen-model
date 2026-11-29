@@ -27,7 +27,7 @@ use parry3d::math::Point;
 use serde::{Deserialize, Serialize};
 
 use super::room::{self, Item as RoomItem, RoomSemantics};
-use super::{MAX_VIOLATIONS_PER_RULE, UNIT, parse_insulation_mm};
+use super::{MAX_VIOLATIONS_PER_RULE, UNIT, resolve_effective_insulation_mm};
 use crate::fast_model::spatial_query::{self, ElementAttributes};
 use crate::fast_model::spatial_state;
 
@@ -896,19 +896,7 @@ fn attr_with_bran_fallback(
 }
 
 fn effective_insulation_mm(refno: RefU64, attrs: &dyn ElementAttributes) -> f32 {
-    if let Some(raw) = attrs.attr_string_of(refno, "INSU")
-        && let Some(mm) = parse_insulation_mm(&raw)
-    {
-        return mm;
-    }
-    if let Some(bran) = attrs.branch_root_of(refno)
-        && bran != refno
-        && let Some(raw) = attrs.attr_string_of(bran, "INSU")
-        && let Some(mm) = parse_insulation_mm(&raw)
-    {
-        return mm;
-    }
-    0.0
+    resolve_effective_insulation_mm(refno, None, attrs)
 }
 
 fn is_itub_item(refno: RefU64, attrs: &dyn ElementAttributes) -> bool {
@@ -2788,6 +2776,7 @@ mod tests {
         attrs: HashMap<(RefU64, &'static str), String>,
         specs: HashMap<RefU64, i64>,
         ancestors: HashMap<(RefU64, &'static str), (RefU64, String)>,
+        children: HashMap<RefU64, Vec<(RefU64, String)>>,
     }
 
     impl ElementAttributes for StubAttrs {
@@ -2813,6 +2802,9 @@ mod tests {
                 (*r == refno && n.eq_ignore_ascii_case(noun)).then(|| v.clone())
             })
         }
+        fn children_of(&self, parent: RefU64) -> Vec<(RefU64, String)> {
+            self.children.get(&parent).cloned().unwrap_or_default()
+        }
     }
 
     fn stub() -> StubAttrs {
@@ -2822,6 +2814,7 @@ mod tests {
             attrs: HashMap::new(),
             specs: HashMap::new(),
             ancestors: HashMap::new(),
+            children: HashMap::new(),
         }
     }
 
@@ -3541,5 +3534,71 @@ mod tests {
 
         assert_eq!(res.results[1].checked_items, 2);
         assert_eq!(res.results[1].violation_total, 2);
+    }
+
+    #[test]
+    fn ispe_spec_tree_resolves_radial_insulation_for_spatial_and_attr_rules() {
+        let mut st = stub();
+        // 构造真实 E3D ISPE 选型树：SPEC(500, QUES=TYPE) -> SELE(501, TANS=INSU, QUES=TEMP)
+        // -> SELE(502, ANSW=60, MAXA=120, QUES=PBOR)
+        // -> SPCO(503, ANSW=10, MAXA=50, CATR=600[PARA=80 => 径向 40mm])
+        // -> SPCO(504, ANSW=100, MAXA=300, CATR=601[PARA=100 => 径向 50mm])
+        st.attrs.insert((RefU64(500), "QUES"), "TYPE".into());
+        st.children
+            .insert(RefU64(500), vec![(RefU64(501), "SELE".into())]);
+        st.attrs.insert((RefU64(501), "TANS"), "INSU".into());
+        st.attrs.insert((RefU64(501), "QUES"), "TEMP".into());
+        st.children
+            .insert(RefU64(501), vec![(RefU64(502), "SELE".into())]);
+        st.attrs.insert((RefU64(502), "ANSW"), "60".into());
+        st.attrs.insert((RefU64(502), "MAXA"), "120".into());
+        st.attrs.insert((RefU64(502), "QUES"), "PBOR".into());
+        st.children.insert(
+            RefU64(502),
+            vec![(RefU64(503), "SPCO".into()), (RefU64(504), "SPCO".into())],
+        );
+        st.attrs.insert((RefU64(503), "ANSW"), "10".into());
+        st.attrs.insert((RefU64(503), "MAXA"), "50".into());
+        st.attrs
+            .insert((RefU64(503), "CATR"), RefU64(600).to_pdms_str());
+        st.attrs.insert((RefU64(600), "PARA"), "80".into());
+
+        st.attrs.insert((RefU64(504), "ANSW"), "100".into());
+        st.attrs.insert((RefU64(504), "MAXA"), "300".into());
+        st.attrs
+            .insert((RefU64(504), "CATR"), RefU64(601).to_pdms_str());
+        st.attrs.insert((RefU64(601), "PARA"), "100".into());
+
+        // BRAN 901（HBOR=20 => 40mm）通过 inst-032；BRAN 902（HBOR=150 => 50mm ≠ 40mm）触发 inst-032 违规
+        for (item_id, bran_id, hbor) in [(1u64, 901u64, "20"), (2u64, 902u64, "150")] {
+            st.brans.insert(RefU64(item_id), RefU64(bran_id));
+            st.attrs
+                .insert((RefU64(bran_id), "ISPE"), RefU64(500).to_pdms_str());
+            st.attrs.insert((RefU64(bran_id), "TEMP"), "80".into());
+            st.attrs.insert((RefU64(bran_id), "HBOR"), hbor.into());
+            st.ancestors
+                .insert((RefU64(bran_id), "SITE"), (RefU64(700), "/1INSTHB".into()));
+            st.ancestors
+                .insert((RefU64(bran_id), "ZONE"), (RefU64(701), "/1RCP-ITUB".into()));
+        }
+
+        assert!((effective_insulation_mm(RefU64(1), &st) - 40.0).abs() < 1e-3);
+        assert!((effective_insulation_mm(RefU64(2), &st) - 50.0).abs() < 1e-3);
+
+        let entries = vec![
+            item(1, "TUBE", [0.0, 0.0, 0.0], [100.0, 20.0, 20.0]),
+            item(2, "TUBE", [200.0, 0.0, 0.0], [300.0, 20.0, 20.0]),
+        ];
+        let res = evaluate_attrs(
+            &RoomSemantics::default(),
+            &entries,
+            Some(&["inst-032".into()]),
+            None,
+            &st,
+            &AttrRuleConfig::default(),
+        );
+        assert_eq!(res.results[0].checked_items, 2);
+        assert_eq!(res.results[0].violation_total, 1);
+        assert_eq!(res.results[0].violations[0].source_refno, RefU64(902).to_pdms_str());
     }
 }
