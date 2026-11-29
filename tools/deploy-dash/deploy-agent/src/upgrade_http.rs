@@ -1226,6 +1226,11 @@ pub(crate) fn perform_agent_self_update(
         let _ = crate::upgrade_apply::append_history(root, &rep);
         return JobOutcome { exit_code: 2, message: msg, report: Some(rep), cancelled: false, handed_over: false };
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&new_exe, std::fs::Permissions::from_mode(0o755));
+    }
     if store::file_sha256(&new_exe).ok().as_deref() != Some(agent.sha256.as_str()) {
         let _ = std::fs::remove_file(&new_exe);
         let msg = "新代理复制到 .new 后 sha256 校验失败，已删除".to_string();
