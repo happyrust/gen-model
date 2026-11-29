@@ -886,6 +886,7 @@ pub(crate) fn generate_ours_scoped(
         rvm: fused.is_none_or(|fused| fused.emit_rvm),
         compare_baseline: fused.map(|fused| fused.baseline.clone()),
         compare_window_bytes: fused.map(|fused| fused.window_bytes).unwrap_or_default(),
+        compare_phase_dir: fused.map(|_| ours.clone()),
         element_cache_limit,
         ..open_options(spec, node, start_refno, ours.clone())?
     };
