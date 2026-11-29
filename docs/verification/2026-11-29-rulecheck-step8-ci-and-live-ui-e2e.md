@@ -65,3 +65,26 @@ npx.cmd playwright test e2e/rule-check-live-ams.spec.ts --workers=1 --reporter=l
    - `npm run type-check`：`当前 0 条错误 / 0 个文件`
    - `Vitest`：`6` 个测试文件 / **`54 passed`**
    - 离线 Playwright（未设 `RULE_CHECK_LIVE_URL`）：`e2e/rule-check-workbench.spec.ts` **`3 passed`**，`e2e/rule-check-live-ams.spec.ts` **`3 skipped`**（零外部服务依赖）。
+
+---
+
+## 4. Step 9：批内属性记忆化、按 `noun` 分桶与 `SetSpec` `R*` 树复用加速实测（`a446ef95f`）
+
+针对全量 82 条空间规则评测对同一构件/父 `BRAN` 重复解码 Dabacon `NamedAttrMap` 与重复构建相同 `SetSpec` `R*` 树的瓶颈，在保持输出 100% 比特级等价的前提下落地四项无损加速（`a446ef95f`）：
+
+1. `DirectTreeService` 按非零 `lineage_epoch` 共享 `LineageStep` 属主链记忆 + 线程局部 512 槽直映 `NamedAttrMap` 缓存（会话换代自动失效）。
+2. `MemoizedElementAttributes` 统一包装 `rule_check::run_with`、`room_rules::run`、`attr_rules::run`，确保单批内同一 `(refno, key)` / `(refno, ancestor_noun)` 最多查一次底层。
+3. `BatchEvalCache` 预建 `noun -> indices` 分桶、按 `SetSpecKey` 共享物项集合与延迟初始化的 `Arc<AccelerationTree>`，空源集规则直接跳过目标 `R*` 树构建。
+4. `?scope=SITE/ZONE` 下对非 `SameAsSource` 规则前置切分范围内源分区，跳过范围外源物项的谓词与保温层读取。
+
+### 4.1 AMS 真机（`0.1.53+ga446ef95f97a`，`425,074` 空间树条目）提速对比
+
+| 评测场景 | 优化前耗时 | 优化后耗时 | 加速比与一致性核验 |
+| --- | --- | --- | --- |
+| 范围内 82 条空间规则（`?scope=24381_46775`，热缓存） | `61,121 ms` | **`7,955 ms`**（冷启动首跑 `20,965 ms`） | **7.7× 提速**，违规总数 `101` 完全一致 |
+| 范围内 82 条空间规则 + 网格精确复核（`?scope=24381_46775&precise=1`） | `~62,000 ms` | **`6,972 ms`** | **8.9× 提速**，`估算 112 = 精算剔除 8 + 合并 7 + 保留 97` 精确闭环 |
+| 全项目无范围 82 条空间规则（`425,074` 全物项） | `> 75,000 ms` | **`9,318 ms`** | **8×+ 提速**，`57 / 82` 条规则激活 |
+| 全项目房间规则（`211` 房间 / `21` 规则） | — | **`1,729 ms`** | 零告警通过 |
+| 全项目属性/火灾分区规则（`21` 规则） | — | **`15,388 ms`** | 零告警通过 |
+| 真机 Chrome Playwright 端到端全套（3 用例） | `144 s (2.4m)` | **`49.5 s`** | **2.9× 提速**，`3 passed` |
+
