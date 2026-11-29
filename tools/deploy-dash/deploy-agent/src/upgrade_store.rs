@@ -837,8 +837,24 @@ pub fn disk_free_bytes(root: &Path) -> u64 {
     }
     #[cfg(not(windows))]
     {
-        let _ = root;
-        0
+        let existing = root.ancestors().find(|p| p.exists()).unwrap_or_else(|| Path::new("/"));
+        let Ok(out) = std::process::Command::new("df")
+            .args(["-Pk", "--"])
+            .arg(existing)
+            .stdin(std::process::Stdio::null())
+            .output()
+        else {
+            return 0;
+        };
+        if !out.status.success() {
+            return 0;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let Some(line) = text.lines().nth(1) else { return 0 };
+        let Some(avail_kb) = line.split_whitespace().nth(3).and_then(|v| v.parse::<u64>().ok()) else {
+            return 0;
+        };
+        avail_kb.saturating_mul(1024)
     }
 }
 
