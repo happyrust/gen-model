@@ -3423,6 +3423,9 @@ pub struct RuleCheckReq {
     /// `bran/run` 与 `bran/run-all` 用：`1` / `true` 时显式点名的规则同样遵守仪表管适用范围。
     #[serde(default)]
     pub respect_scope: Option<String>,
+    /// `run` 与 `bran/run-all` 共用：逗号分隔的 `SITE` / `ZONE` refno 列表，收窄评测范围（#415、#420）。
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 /// GET /api/v1/rule-check/rules — 规则校验目录（GitHub #175）：表驱动规则清单本身，
@@ -3445,6 +3448,8 @@ pub async fn rule_check_run(
     resolve_identity(&state, &request.identity)?;
     let precise = spatial_query::parse_flag("precise", request.precise.as_deref(), false)
         .map_err(ApiError::bad_request)?;
+    let scope = rule_check::parse_scope_refnos(request.scope.as_deref())
+        .map_err(ApiError::bad_request)?;
     let ids: Option<Vec<String>> = request.rules.as_deref().map(|raw| {
         raw.split(',')
             .map(str::trim)
@@ -3459,7 +3464,7 @@ pub async fn rule_check_run(
         .map_err(ApiError::from_domain)?;
     let attrs: std::sync::Arc<dyn spatial_query::ElementAttributes> = service;
     Ok(Json(
-        rule_check::run_with(ids, attrs, rule_check::RunOptions { precise }).await,
+        rule_check::run_with(ids, attrs, rule_check::RunOptions { precise, scope }).await,
     ))
 }
 
@@ -3583,6 +3588,8 @@ pub async fn rule_check_bran_run_all(
         false,
     )
     .map_err(ApiError::bad_request)?;
+    let requested_scope = rule_check::parse_scope_refnos(request.scope.as_deref())
+        .map_err(ApiError::bad_request)?;
     let ids: Option<Vec<String>> = request.rules.as_deref().map(|raw| {
         raw.split(',')
             .map(str::trim)
@@ -3593,11 +3600,38 @@ pub async fn rule_check_bran_run_all(
     let brans = crate::fast_model::spatial_tube_index::read_from(&aios_core::SUL_DB)
         .await
         .map_err(ApiError::from_domain)?;
-    let brans_total = brans.len();
+    let attrs = match (requested_scope.is_some(), state.direct_tree.get().await) {
+        (_, Ok(service)) => Some(service),
+        // 带了范围参数却读不到属性面时显式报错，不静默退回全项目（#415）。
+        (true, Err(err)) => return Err(ApiError::from_domain(err)),
+        (false, Err(_)) => None,
+    };
+    let mut all_branches: Vec<RefU64> = brans.keys().copied().collect();
+    let (filtered_branches, scope_applied, scope_warnings) = match (&requested_scope, &attrs) {
+        (Some(req_scope), Some(service)) => {
+            let req_scope = req_scope.clone();
+            let service = service.clone();
+            tokio::task::spawn_blocking(move || {
+                let resolved = rule_check::resolve_site_zone_scope(&req_scope, service.as_ref());
+                let kept: Vec<RefU64> = all_branches
+                    .into_iter()
+                    .filter(|&b| rule_check::in_site_zone_scope(b, &resolved, service.as_ref()))
+                    .collect();
+                (kept, Some(resolved.applied), resolved.warnings)
+            })
+            .await
+            .map_err(|join| ApiError::from_domain(anyhow::anyhow!("范围过滤任务异常结束: {join}")))?
+        }
+        _ => {
+            all_branches.shrink_to_fit();
+            (all_branches, None, Vec::new())
+        }
+    };
+    let brans_total = filtered_branches.len();
     let mut failures: Vec<String> = Vec::new();
     let mut by_db: std::collections::BTreeMap<u32, Vec<(RefU64, _)>> =
         std::collections::BTreeMap::new();
-    for &branch in brans.keys() {
+    for branch in filtered_branches {
         let text = RefnoEnum::from(branch).to_pdms_str();
         match crate::fast_model::e3d_model_service::parse_refno(&text) {
             Ok(refno) => by_db.entry(refno.dbno()).or_default().push((branch, refno)),
@@ -3605,7 +3639,6 @@ pub async fn rule_check_bran_run_all(
         }
     }
     let service = super::mbd::service().await?;
-    let attrs = state.direct_tree.get().await.ok();
     let mut per_branch = Vec::new();
     for (dbno, group) in by_db {
         let service = service.clone();
@@ -3654,13 +3687,20 @@ pub async fn rule_check_bran_run_all(
             Err(join) => failures.push(format!("库 {dbno} 的评测任务异常结束: {join}")),
         }
     }
-    Ok(Json(rule_check::bran_rules::aggregate_run_all(
+    let mut aggregated = rule_check::bran_rules::aggregate_run_all(
         per_branch,
         ids.as_deref(),
         brans_total,
         failures,
         started.elapsed().as_millis(),
-    )))
+    );
+    aggregated.scope_applied = scope_applied;
+    if !scope_warnings.is_empty() {
+        let mut combined = scope_warnings;
+        combined.extend(aggregated.warnings);
+        aggregated.warnings = combined;
+    }
+    Ok(Json(aggregated))
 }
 
 /// GET /api/v1/rule-check/rooms — 房间语义自检（GitHub #177）：

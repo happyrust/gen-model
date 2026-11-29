@@ -2266,6 +2266,8 @@ pub struct BranRunAllResponse {
     pub brans_checked: usize,
     /// 建链失败、或所在库打不开的 BRAN 数；明细只列前 20 条在 `warnings`。
     pub brans_failed: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_applied: Option<Vec<String>>,
     pub rules_run: usize,
     pub results: Vec<BranRunAllRuleJson>,
     pub elapsed_ms: u128,
@@ -2359,10 +2361,11 @@ pub fn aggregate_run_all(
             .take(20)
             .map(|failure| format!("BRAN 未能评测: {failure}")),
     );
-    BranRunAllResponse {
+        BranRunAllResponse {
         brans_total,
         brans_checked,
         brans_failed,
+        scope_applied: None,
         rules_run: results.len(),
         results,
         elapsed_ms,

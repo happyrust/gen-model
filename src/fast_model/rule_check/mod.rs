@@ -2274,9 +2274,127 @@ pub struct RuleCheckResponse {
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub precise_pairs_capped: usize,
     pub rules_run: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_applied: Option<Vec<String>>,
     pub results: Vec<RuleResultJson>,
     pub elapsed_ms: u128,
     pub warnings: Vec<String>,
+}
+
+/// 空间规则与 `bran/run-all` 共用的 `SITE` / `ZONE` 范围解析结果（#415、#420）。
+#[derive(Debug, Clone, Default)]
+pub struct SiteZoneScope {
+    pub sites: HashSet<RefU64>,
+    pub zones: HashSet<RefU64>,
+    pub applied: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// 解析 query 里的 `scope=refno1,refno2`（支持 `a_b` 与 `a/b`）；空串返回 `Ok(None)`，非法格式返回 `Err`。
+pub fn parse_scope_refnos(raw: Option<&str>) -> Result<Option<Vec<RefU64>>, String> {
+    use std::str::FromStr;
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    for token in raw
+        .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let normalized = token.replace('_', "/");
+        let parsed = RefU64::from_str(&normalized)
+            .or_else(|_| RefU64::from_str(token))
+            .ok()
+            .filter(RefU64::is_valid)
+            .ok_or_else(|| format!("scope 含非法 refno（应为 a_b 或 a/b）: {token}"))?;
+        if !out.contains(&parsed) {
+            out.push(parsed);
+        }
+    }
+    Ok((!out.is_empty()).then_some(out))
+}
+
+/// 校验并归类 `SITE` / `ZONE` 范围 refno；非 `SITE`/`ZONE` 的条目记入 `warnings` 并跳过。
+pub fn resolve_site_zone_scope(
+    requested: &[RefU64],
+    attrs: &dyn ElementAttributes,
+) -> SiteZoneScope {
+    let mut out = SiteZoneScope::default();
+    for &refno in requested {
+        let noun = attrs
+            .noun_of(refno)
+            .map(|n| n.trim().to_ascii_uppercase())
+            .or_else(|| {
+                if attrs
+                    .ancestor_of_noun(refno, "SITE")
+                    .is_some_and(|(r, _)| r == refno)
+                {
+                    Some("SITE".to_string())
+                } else if attrs
+                    .ancestor_of_noun(refno, "ZONE")
+                    .is_some_and(|(r, _)| r == refno)
+                {
+                    Some("ZONE".to_string())
+                } else {
+                    None
+                }
+            });
+        match noun.as_deref() {
+            Some("SITE") => {
+                if out.sites.insert(refno) {
+                    out.applied.push(refno.to_pdms_str());
+                }
+            }
+            Some("ZONE") => {
+                if out.zones.insert(refno) {
+                    out.applied.push(refno.to_pdms_str());
+                }
+            }
+            Some(other) => {
+                out.warnings.push(format!(
+                    "范围节点 {} 类型为 {other}（仅支持 SITE / ZONE），已忽略",
+                    refno.to_pdms_str()
+                ));
+            }
+            None => {
+                out.warnings.push(format!(
+                    "范围节点 {} 不存在或读不出类型（仅支持 SITE / ZONE），已忽略",
+                    refno.to_pdms_str()
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// 判断物项（或 BRAN）是否落在已解析的 `SITE` / `ZONE` 范围内。
+pub fn in_site_zone_scope(
+    refno: RefU64,
+    scope: &SiteZoneScope,
+    attrs: &dyn ElementAttributes,
+) -> bool {
+    if scope.sites.is_empty() && scope.zones.is_empty() {
+        return false;
+    }
+    if scope.sites.contains(&refno) || scope.zones.contains(&refno) {
+        return true;
+    }
+    if !scope.zones.is_empty()
+        && attrs
+            .ancestor_of_noun(refno, "ZONE")
+            .is_some_and(|(z, _)| scope.zones.contains(&z))
+    {
+        return true;
+    }
+    if !scope.sites.is_empty()
+        && attrs
+            .ancestor_of_noun(refno, "SITE")
+            .is_some_and(|(s, _)| scope.sites.contains(&s))
+    {
+        return true;
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -3781,10 +3899,22 @@ fn evaluate_raw(
     attrs: &dyn ElementAttributes,
     precise_mode: bool,
 ) -> RawRuleResult {
-    let source = collect_set_items(&rule.source, entries, tubes, equipment, attrs);
+    evaluate_raw_scoped(rule, entries, tubes, equipment, attrs, precise_mode, None)
+}
+
+fn evaluate_raw_scoped(
+    rule: &'static RuleSpec,
+    entries: &[Item],
+    tubes: &HashMap<RefU64, Aabb>,
+    equipment: &HashMap<RefU64, Aabb>,
+    attrs: &dyn ElementAttributes,
+    precise_mode: bool,
+    scope: Option<&SiteZoneScope>,
+) -> RawRuleResult {
+    let all_source = collect_set_items(&rule.source, entries, tubes, equipment, attrs);
     let target_items = match &rule.target {
         TargetSpec::Set(spec) => collect_set_items(spec, entries, tubes, equipment, attrs),
-        TargetSpec::SameAsSource => source.clone(),
+        TargetSpec::SameAsSource => all_source.clone(),
         TargetSpec::AnyOther => {
             let mut all = entries.to_vec();
             all.extend(tubes.iter().map(|(&refno, &aabb)| Item {
@@ -3811,6 +3941,13 @@ fn evaluate_raw(
             }
             all
         }
+    };
+    let source = match scope {
+        Some(scope) => all_source
+            .into_iter()
+            .filter(|item| in_site_zone_scope(item.refno, scope, attrs))
+            .collect(),
+        None => all_source,
     };
     let target_tree = AccelerationTree::load(
         target_items
@@ -4219,10 +4356,12 @@ fn tag_copy_named(results: &mut [RuleResultJson], copies: &HashSet<RefU64>) {
 }
 
 /// `run` 的可选项。
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct RunOptions {
     /// 对可复核的净距类规则做精确外表面距复核（见 [`precise`]）。
     pub precise: bool,
+    /// 可选的 `SITE` / `ZONE` 范围 refno 列表：仅收窄源物项，目标集保持全量（#420）。
+    pub scope: Option<Vec<RefU64>>,
 }
 
 /// 全量跑规则（AABB 口径），即 [`run_with`] 的缺省选项。
@@ -4288,24 +4427,42 @@ pub async fn run_with(
     // 评测里 same-BRAN 排除会走 attrs 同步读库，挪到阻塞线程，不占 worker。
     let tag_attrs = Arc::clone(&attrs);
     let precise_mode = options.precise;
-    let raws: Vec<RawRuleResult> = tokio::task::spawn_blocking(move || {
+    let requested_scope = options.scope;
+    let (raws, scope_applied, scope_warnings) = tokio::task::spawn_blocking(move || {
+        let resolved_scope = requested_scope
+            .as_deref()
+            .map(|req| resolve_site_zone_scope(req, attrs.as_ref()));
         let equipment = if rules.iter().any(|rule| rule_needs_equipment(rule)) {
             equipment_unions(&entries, attrs.as_ref())
         } else {
             HashMap::new()
         };
-        rules
+        let raws: Vec<RawRuleResult> = rules
             .iter()
             .map(|rule| {
-                evaluate_raw(rule, &entries, &tubes, &equipment, attrs.as_ref(), precise_mode)
+                evaluate_raw_scoped(
+                    rule,
+                    &entries,
+                    &tubes,
+                    &equipment,
+                    attrs.as_ref(),
+                    precise_mode,
+                    resolved_scope.as_ref(),
+                )
             })
-            .collect()
+            .collect();
+        let (applied, warns) = match resolved_scope {
+            Some(s) => (Some(s.applied), s.warnings),
+            None => (None, Vec::new()),
+        };
+        (raws, applied, warns)
     })
     .await
     .unwrap_or_else(|join| {
         warnings.push(format!("规则评测任务异常结束: {join}"));
-        Vec::new()
+        (Vec::new(), None, Vec::new())
     });
+    warnings.extend(scope_warnings);
 
     let (exact, precise_status, precise_pairs_total, precise_pairs_capped) = if precise_mode {
         match refine_exact(&raws, &mut warnings).await {
@@ -4346,6 +4503,7 @@ pub async fn run_with(
         precise_pairs_total,
         precise_pairs_capped,
         rules_run: results.len(),
+        scope_applied,
         results,
         elapsed_ms: t0.elapsed().as_millis(),
         warnings,
@@ -4502,6 +4660,7 @@ mod tests {
     struct StubAttrs {
         brans: HashMap<RefU64, RefU64>,
         names: HashMap<RefU64, String>,
+        nouns: HashMap<RefU64, String>,
         attrs: HashMap<(RefU64, &'static str), String>,
         specs: HashMap<RefU64, i64>,
         ancestors: HashMap<(RefU64, &'static str), (RefU64, String)>,
@@ -4513,6 +4672,9 @@ mod tests {
         }
         fn name_of(&self, refno: RefU64) -> Option<String> {
             self.names.get(&refno).cloned()
+        }
+        fn noun_of(&self, refno: RefU64) -> Option<String> {
+            self.nouns.get(&refno).cloned()
         }
         fn spec_value_of(&self, refno: RefU64) -> i64 {
             self.specs
@@ -4540,6 +4702,7 @@ mod tests {
         StubAttrs {
             brans: HashMap::new(),
             names: HashMap::new(),
+            nouns: HashMap::new(),
             attrs: HashMap::new(),
             specs: HashMap::new(),
             ancestors: HashMap::new(),
@@ -6449,6 +6612,74 @@ mod tests {
         assert!(reported_pairs.contains(&(1, 2)));
         assert!(reported_pairs.contains(&(4, 5)));
         assert!(reported_pairs.contains(&(2, 4)), "次近违规 (2,4) 不应被 (2,1) 反向去重吞掉");
+    }
+
+    #[test]
+    fn site_zone_scope_narrows_only_source_items_and_keeps_external_targets() {
+        use std::str::FromStr;
+        let mut stub = attrs();
+        let site_in = RefU64::from_str("24381_100").unwrap();
+        let zone_in = RefU64::from_str("24381_200").unwrap();
+        let equi_bad = RefU64::from_str("24381_999").unwrap();
+        stub.nouns.insert(site_in, "SITE".into());
+        stub.nouns.insert(zone_in, "ZONE".into());
+        stub.nouns.insert(equi_bad, "EQUI".into());
+        // 管 1 在 ZONE 24381_200 内；管 2 在另一区域（不在范围内），但与管 1 相距 10 mm < 50 mm；管 3 在范围外距墙近。
+        stub.brans.insert(RefU64(1), RefU64(9001));
+        stub.brans.insert(RefU64(2), RefU64(9002));
+        stub.brans.insert(RefU64(3), RefU64(9003));
+        stub.ancestors
+            .insert((RefU64(1), "ZONE"), (zone_in, "/Z-IN".into()));
+        stub.ancestors
+            .insert((RefU64(2), "ZONE"), (RefU64(201), "/Z-OUT".into()));
+        stub.ancestors
+            .insert((RefU64(3), "SITE"), (RefU64(101), "/S-OUT".into()));
+
+        let parsed = parse_scope_refnos(Some("24381_200, 24381/999")).unwrap().unwrap();
+        let scope = resolve_site_zone_scope(&parsed, &stub);
+        assert_eq!(scope.applied, vec![zone_in.to_pdms_str()]);
+        assert_eq!(scope.warnings.len(), 1, "非 SITE/ZONE 节点产生告警");
+        assert!(parse_scope_refnos(Some("not-a-refno")).is_err());
+
+        let entries = entries_of(&[
+            bbox(1, "TUBE", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+            bbox(2, "TUBE", [20.0, 0.0, 0.0], [30.0, 10.0, 10.0]),
+            bbox(3, "TUBE", [500.0, 0.0, 0.0], [510.0, 10.0, 10.0]),
+            bbox(4, "WALL", [520.0, 0.0, 0.0], [530.0, 10.0, 10.0]), // 范围外的墙靠近范围外的管 3
+            bbox(5, "WALL", [30.0, 0.0, 0.0], [40.0, 10.0, 10.0]),   // 范围外的墙靠近范围内的管 1（距 20 < 100）
+        ]);
+
+        // 1) layout-001（管对墙）：只评测 ZONE 200 内的管 1，范围外的墙 5 照常参与比对；范围外的管 3 不报
+        let raw_wall = evaluate_raw_scoped(
+            rule_by_id("layout-001"),
+            &entries,
+            &HashMap::new(),
+            &HashMap::new(),
+            &stub,
+            false,
+            Some(&scope),
+        );
+        let wall_res = finalize(raw_wall, None);
+        assert_eq!(wall_res.source_items, 1);
+        assert_eq!(wall_res.violation_total, 1);
+        assert_eq!(wall_res.violations[0].source.refno, RefU64(1));
+        assert_eq!(wall_res.violations[0].target.refno, RefU64(5));
+
+        // 2) layout-005（SameAsSource 管对管）：源收窄为管 1，但范围外的邻管 2 仍在目标集里，边界碰撞照报
+        let raw_pipe = evaluate_raw_scoped(
+            rule_by_id("layout-005"),
+            &entries,
+            &HashMap::new(),
+            &HashMap::new(),
+            &stub,
+            false,
+            Some(&scope),
+        );
+        let pipe_res = finalize(raw_pipe, None);
+        assert_eq!(pipe_res.source_items, 1);
+        assert_eq!(pipe_res.target_items, 3);
+        assert_eq!(pipe_res.violation_total, 1);
+        assert_eq!(pipe_res.violations[0].target.refno, RefU64(2));
     }
 
     #[test]
