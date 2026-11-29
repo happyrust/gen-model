@@ -7690,33 +7690,15 @@ async fn collect_model_records(
     // 展开为空就是空结果——「没生成过」是 200 空，不再是 409（ADR-086 D2）；客户端要生成走 `/model/generate`。
     // GitHub #74（2026-10-27）：「模型落后」那档投影里没有任何回执的根——冷重启、初始化直写不留投影——按库路由的
     // 形状回读 durable（`model_records_of_root` 没有 overlay 就是冷读），而不是回空；判据在 `model_read_route`，这里只消费。
-    let durable_fallback = route.allows_durable_fallback();
-    let mut durable_fallback_roots: Vec<String> = Vec::new();
-    let mut expanded_roots: Vec<(
-        String,
-        Vec<(e3d_io::refno::RefNo, Option<e3d_io::refno::RefNo>)>,
-    )> = Vec::with_capacity(roots.len());
-    for (name, root) in roots.iter().zip(parsed_roots) {
-        let under = if route.is_database() || store.receipt(scope, *root).is_some() {
-            vec![(*root, None)]
-        } else {
-            let above = store.receipt_roots_under(scope, *root);
-            if !above.is_empty() {
-                above
-                    .into_iter()
-                    .map(|generation_root| (generation_root, None))
-                    .collect()
-            } else if let Some(generation_root) = store.receipt_root_above(scope, *root) {
-                vec![(generation_root, Some(*root))]
-            } else if durable_fallback {
-                durable_fallback_roots.push(name.clone());
-                vec![(*root, None)]
-            } else {
-                Vec::new()
-            }
-        };
-        expanded_roots.push((name.clone(), under));
-    }
+    // GitHub #407（2026-11-27）：节点名下只有一部分根有回执时，有回执的根读投影、其余的回读库上的行（[`RecordRead`]）。
+    let (expanded_roots, durable_fallback_roots) = expand_requested_roots(
+        route,
+        roots,
+        parsed_roots,
+        |root| store.receipt(scope, root).is_some(),
+        |root| store.receipt_roots_under(scope, root),
+        |root| store.receipt_root_above(scope, root),
+    );
     let mut memory_overlay_used = false;
     let mut db_reads = crate::fast_model::model_read_pool::ReadTally::default();
     let mut per_root: Vec<(
@@ -7733,13 +7715,13 @@ async fn collect_model_records(
         page_room = limit;
     }
     let paging = page.is_some();
-    for (name, under) in &expanded_roots {
+    for (name, pieces) in &expanded_roots {
         if paging && page_room == 0 {
             page_more = true;
             break;
         }
         let mut records = Vec::new();
-        for (root, below) in under {
+        for piece in pieces {
             if paging && page_room == 0 {
                 page_more = true;
                 break;
@@ -7747,11 +7729,11 @@ async fn collect_model_records(
             // Durable reads never hydrate kv-mem.  A resident receipt is a complete
             // newer root snapshot and shadows the RocksDB root; cold roots continue
             // to be served directly by RocksDB.
-            let memory_overlay = store.receipt(scope, *root).is_some();
-            memory_overlay_used |= memory_overlay;
+            if let Some(root) = piece.projection_root() {
+                memory_overlay_used |= store.receipt(scope, root).is_some();
+            }
             if paging {
-                let (window, read) =
-                    load_model_record_window(*root, *below, page_skip, page_room).await?;
+                let (window, read) = load_model_record_window(piece, page_skip, page_room).await?;
                 db_reads.add(read);
                 page_accounted += window.skip_consumed + window.rows.len();
                 page_skip = page_skip.saturating_sub(window.skip_consumed);
@@ -7766,18 +7748,30 @@ async fn collect_model_records(
             }
             // 每条记录 = `GeomInstQuery` 原形 + 隐式管身才有的 `tube{ordinal, from, to}`（spec §4.5，方案 B T2）：
             // 与树路由 `tubes=1` 的直段同一身份四元组，前端据此把直段行对上场景对象。
-            match below {
-                Some(node) => records.extend(
+            match piece {
+                RecordRead::UnderNode { root, node } => records.extend(
                     crate::fast_model::model_record_reader::overlay_records_under_node(
                         store, *root, *node,
                     )
                     .map_err(ApiError::from_domain)?,
                 ),
-                None => {
+                RecordRead::Root(root) => {
                     let refno = RefnoEnum::from(RefU64::from_two_nums(root.word0, root.word1));
                     // 冷读优先走只读连接池；池子没开、借不到、读失败都退回共享连接（`model_read_pool`）。
                     let (rows, read) =
                         crate::fast_model::model_read_pool::model_records_of_root(refno)
+                            .await
+                            .map_err(ApiError::from_domain)?;
+                    db_reads.add(read);
+                    records.extend(rows);
+                }
+                RecordRead::DurableOutside { node, shadowed } => {
+                    let refno = RefnoEnum::from(RefU64::from_two_nums(node.word0, node.word1));
+                    let shadowed = crate::fast_model::model_record_reader::ShadowedRoots::new(
+                        shadowed.iter().copied(),
+                    );
+                    let (rows, read) =
+                        crate::fast_model::model_read_pool::model_records_outside(refno, &shadowed)
                             .await
                             .map_err(ApiError::from_domain)?;
                     db_reads.add(read);
@@ -7801,13 +7795,7 @@ async fn collect_model_records(
         next_cursor: page_more.then_some(cursor + returned),
         per_root_total: Vec::new(),
     });
-    let source = if route.is_database() && memory_overlay_used {
-        "rocksdb+memory-overlay"
-    } else if !durable_fallback_roots.is_empty() {
-        "model-memory+rocksdb-fallback"
-    } else {
-        route.source.records_source_label()
-    };
+    let source = records_source_label(route, memory_overlay_used, &durable_fallback_roots);
     let incomplete_roots = if route.is_database()
         || !crate::data_interface::model_read_route::publication_policy(true).uses_process_store()
     {
@@ -7820,7 +7808,7 @@ async fn collect_model_records(
         // 按展开后的生成根逐根对账：祖先 / 叶子请求下报的是**哪一根**没发布完，不是请求的节点本身。
         expanded_roots
             .iter()
-            .flat_map(|(_, under)| under.iter().map(|(root, _)| *root))
+            .flat_map(|(_, pieces)| pieces.iter().filter_map(RecordRead::projection_root))
             .filter_map(|root| {
                 let receipt = store.receipt(scope, root)?;
                 let complete = (!room_required || room_generation.is_some())
@@ -7845,9 +7833,103 @@ async fn collect_model_records(
     })
 }
 
+/// `/model/records` 把一个请求节点展开成的一次读（[`expand_requested_roots`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RecordRead {
+    /// 整根：投影里有回执就读投影，否则冷读库。库路由、精确根、整个回读库都是它。
+    Root(e3d_io::refno::RefNo),
+    /// 投影里 `root` 这一根名下、`node` 以下的记录（节点在一个有回执的根里面）。
+    UnderNode {
+        root: e3d_io::refno::RefNo,
+        node: e3d_io::refno::RefNo,
+    },
+    /// 库上 `node` 名下、不在 `shadowed` 这些根名下的行（GitHub #407）。`shadowed` 是节点名下有回执的根，它们的记录
+    /// 由紧跟在后面的几个 [`RecordRead::Root`] 读投影带出来：两边按同一份清单分，每条记录恰好一遍。
+    DurableOutside {
+        node: e3d_io::refno::RefNo,
+        shadowed: Vec<e3d_io::refno::RefNo>,
+    },
+}
+
+impl RecordRead {
+    /// 这一次读算在投影的哪一根头上（来源标签、逐根对账用）；只读库的那一种没有。
+    fn projection_root(&self) -> Option<e3d_io::refno::RefNo> {
+        match self {
+            Self::Root(root) | Self::UnderNode { root, .. } => Some(*root),
+            Self::DurableOutside { .. } => None,
+        }
+    }
+}
+
+/// 每个请求节点展成要做的几次读（[`RecordRead`]），连同回读过 durable 的那些请求节点的名字。
+/// 投影查询以闭包传入（生产传 `ModelMemoryStore`），判据只看 `route`。
+///
+/// 内存路由上按这个顺序看（GitHub #407 调过）：
+///
+/// 1. 节点自己有回执：读这一根。
+/// 2. 节点在一个有回执的根**里面**：读那一根里它名下的记录。这一条排在「名下的根」前面——那一根的快照已经是它
+///    名下的全部，再往下找只会拿到一部分，或者把整根拿回来。
+/// 3. 其余（节点在根之上，或者投影里与它无关）：名下最外层的有回执的根逐根读投影；路由允许回读时，这些根以外的
+///    部分再读库上的行（一根有回执的都没有，就是整个回读），并点名这个节点。此前只要名下有一根有回执就不再看库，
+///    没有回执的根整个不见。
+fn expand_requested_roots(
+    route: &crate::data_interface::model_read_route::ModelReadRoute,
+    roots: &[String],
+    parsed_roots: &[e3d_io::refno::RefNo],
+    has_receipt: impl Fn(e3d_io::refno::RefNo) -> bool,
+    receipt_roots_under: impl Fn(e3d_io::refno::RefNo) -> Vec<e3d_io::refno::RefNo>,
+    receipt_root_above: impl Fn(e3d_io::refno::RefNo) -> Option<e3d_io::refno::RefNo>,
+) -> (Vec<(String, Vec<RecordRead>)>, Vec<String>) {
+    let durable_fallback = route.allows_durable_fallback();
+    let mut durable_fallback_roots: Vec<String> = Vec::new();
+    let mut expanded_roots = Vec::with_capacity(roots.len());
+    for (name, root) in roots.iter().zip(parsed_roots) {
+        let pieces = if route.is_database() || has_receipt(*root) {
+            vec![RecordRead::Root(*root)]
+        } else if let Some(generation_root) = receipt_root_above(*root) {
+            vec![RecordRead::UnderNode {
+                root: generation_root,
+                node: *root,
+            }]
+        } else {
+            let under = receipt_roots_under(*root);
+            let mut pieces = Vec::with_capacity(under.len() + 1);
+            if durable_fallback {
+                durable_fallback_roots.push(name.clone());
+                pieces.push(if under.is_empty() {
+                    RecordRead::Root(*root)
+                } else {
+                    RecordRead::DurableOutside {
+                        node: *root,
+                        shadowed: under.clone(),
+                    }
+                });
+            }
+            pieces.extend(under.into_iter().map(RecordRead::Root));
+            pieces
+        };
+        expanded_roots.push((name.clone(), pieces));
+    }
+    (expanded_roots, durable_fallback_roots)
+}
+
+/// `/model/records` 回执的 `source` 一格。
+fn records_source_label(
+    route: &crate::data_interface::model_read_route::ModelReadRoute,
+    memory_overlay_used: bool,
+    durable_fallback_roots: &[String],
+) -> &'static str {
+    if route.is_database() && memory_overlay_used {
+        "rocksdb+memory-overlay"
+    } else if !durable_fallback_roots.is_empty() {
+        "model-memory+rocksdb-fallback"
+    } else {
+        route.source.records_source_label()
+    }
+}
+
 async fn load_model_record_window(
-    root: e3d_io::refno::RefNo,
-    below: Option<e3d_io::refno::RefNo>,
+    piece: &RecordRead,
     skip: usize,
     limit: usize,
 ) -> Result<
@@ -7857,24 +7939,43 @@ async fn load_model_record_window(
     ),
     ApiError,
 > {
-    if let Some(node) = below {
-        let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
-        let records =
-            crate::fast_model::model_record_reader::overlay_records_under_node(store, root, node)
-                .map_err(ApiError::from_domain)?;
-        return Ok((
-            crate::fast_model::model_record_reader::slice_model_records(records, skip, limit),
-            crate::fast_model::model_read_pool::ReadReport {
-                via: crate::fast_model::model_read_pool::ReadVia::Memory,
-                waited: Duration::ZERO,
-            },
-        ));
+    let refno_of = |node: &e3d_io::refno::RefNo| {
+        RefnoEnum::from(RefU64::from_two_nums(node.word0, node.word1))
+    };
+    match piece {
+        RecordRead::UnderNode { root, node } => {
+            let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
+            let records = crate::fast_model::model_record_reader::overlay_records_under_node(
+                store, *root, *node,
+            )
+            .map_err(ApiError::from_domain)?;
+            Ok((
+                crate::fast_model::model_record_reader::slice_model_records(records, skip, limit),
+                crate::fast_model::model_read_pool::ReadReport {
+                    via: crate::fast_model::model_read_pool::ReadVia::Memory,
+                    waited: Duration::ZERO,
+                },
+            ))
+        }
+        // 冷读优先走只读连接池，规则同 `collect_model_records` 里整根那一路。
+        RecordRead::Root(root) => {
+            let refno = refno_of(root);
+            crate::fast_model::model_read_pool::model_records_window(refno, skip, limit)
+                .await
+                .map_err(ApiError::from_domain)
+        }
+        RecordRead::DurableOutside { node, shadowed } => {
+            let refno = refno_of(node);
+            let shadowed = crate::fast_model::model_record_reader::ShadowedRoots::new(
+                shadowed.iter().copied(),
+            );
+            crate::fast_model::model_read_pool::model_records_outside_window(
+                refno, &shadowed, skip, limit,
+            )
+            .await
+            .map_err(ApiError::from_domain)
+        }
     }
-    let refno = RefnoEnum::from(RefU64::from_two_nums(root.word0, root.word1));
-    // 冷读优先走只读连接池，规则同 `collect_model_records` 里整根那一路。
-    crate::fast_model::model_read_pool::model_records_window(refno, skip, limit)
-        .await
-        .map_err(ApiError::from_domain)
 }
 
 /// `/model/records` 的单根是分组（GPWL / GPSET）时的取数（服务端展开）：分组不拥有模型，记录取它管到的
@@ -8791,6 +8892,9 @@ mod tests {
             .0;
         assert!(reads.contains("model_read_pool::model_records_of_root(refno)"));
         assert!(reads.contains("model_read_pool::model_records_window(refno, skip, limit)"));
+        // 库上让开有回执的根之后余下的那一部分（GitHub #407）同样经连接池。
+        assert!(reads.contains("model_read_pool::model_records_outside(refno, &shadowed)"));
+        assert!(reads.contains("model_read_pool::model_records_outside_window("));
         assert!(
             !reads.contains("&aios_core::SUL_DB"),
             "冷读用哪条连接由 model_read_pool 定: {reads}"
@@ -9605,38 +9709,243 @@ mod tests {
         );
     }
 
-    /// GitHub #74 第 1 点：「模型落后」那档按根回读 durable——投影里本身、名下、头上都没有回执的根才回读，
-    /// 点名进 `durable_fallback_roots`，来源标 `model-memory+rocksdb-fallback`。能不能回读只看路由判据。
+    /// GitHub #74 第 1 点：「模型落后」那档按根回读 durable，点名进 `durable_fallback_roots`，来源标
+    /// `model-memory+rocksdb-fallback`。能不能回读只看路由判据。
+    ///
+    /// GitHub #407：回读不再限于「本身、名下、头上都没有回执」的节点——节点名下只有一部分根有回执时，有回执的根读投影，
+    /// 其余的读库上的行，这个节点同样点名。
     #[test]
     fn lagging_model_records_fall_back_to_durable_rows_per_root() {
+        use crate::data_interface::model_read_route::{
+            MemoryReason, ModelReadRoute, ModelReadSource,
+        };
+        use e3d_io::refno::RefNo;
+
+        let rn = |word1: u32| RefNo::new(24383, word1);
+        let route = |source, reason| ModelReadRoute {
+            dbnum: 7330,
+            source,
+            reason,
+        };
+        // 投影里：997 自己有回执；ZONE 900 名下有 997 / 998 两根；1013 落在 997 之下；1001 哪儿都没有。
+        let has_receipt = |root: RefNo| root == rn(997) || root == rn(998);
+        let under = |root: RefNo| {
+            if root == rn(900) {
+                vec![rn(997), rn(998)]
+            } else {
+                Vec::new()
+            }
+        };
+        let above = |root: RefNo| (root == rn(1013)).then_some(rn(997));
+        let names: Vec<String> = ["24383/997", "24383/900", "24383/1013", "24383/1001"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let parsed = [rn(997), rn(900), rn(1013), rn(1001)];
+
+        let lagging = route(ModelReadSource::Memory, Some(MemoryReason::ModelLagging));
+        let (expanded, fallback) =
+            expand_requested_roots(&lagging, &names, &parsed, has_receipt, under, above);
+        assert_eq!(
+            expanded,
+            vec![
+                ("24383/997".to_string(), vec![RecordRead::Root(rn(997))]),
+                (
+                    "24383/900".to_string(),
+                    vec![
+                        RecordRead::DurableOutside {
+                            node: rn(900),
+                            shadowed: vec![rn(997), rn(998)],
+                        },
+                        RecordRead::Root(rn(997)),
+                        RecordRead::Root(rn(998)),
+                    ]
+                ),
+                (
+                    "24383/1013".to_string(),
+                    vec![RecordRead::UnderNode {
+                        root: rn(997),
+                        node: rn(1013),
+                    }]
+                ),
+                ("24383/1001".to_string(), vec![RecordRead::Root(rn(1001))]),
+            ],
+            "有回执的照读投影；ZONE 名下有回执的两根读投影、其余的读库上让开这两根之后的行；投影里与它无关的根整个回读"
+        );
+        assert_eq!(
+            fallback,
+            vec!["24383/900".to_string(), "24383/1001".to_string()],
+            "点名读过库的请求节点：整个回读的，和只回读了一部分的"
+        );
+        assert_eq!(
+            records_source_label(&lagging, false, &fallback),
+            "model-memory+rocksdb-fallback"
+        );
+        // 「任务在飞」「基线没落」两档同样允许回读，展开与「模型落后」逐项相同。
+        for reason in [
+            MemoryReason::InitializationPublishing,
+            MemoryReason::DataWatermarkUnestablished,
+        ] {
+            let other = route(ModelReadSource::Memory, Some(reason));
+            assert_eq!(
+                expand_requested_roots(&other, &names, &parsed, has_receipt, under, above),
+                (expanded.clone(), fallback.clone()),
+                "{reason:?}"
+            );
+        }
+
+        // 读透的库从来不是权威：同样没有回执，也只能回空、不回读；ZONE 名下只读有回执的根。
+        let read_through = route(ModelReadSource::Memory, Some(MemoryReason::ReadThrough));
+        let (expanded, fallback) =
+            expand_requested_roots(&read_through, &names, &parsed, has_receipt, under, above);
+        assert_eq!(
+            expanded[1],
+            (
+                "24383/900".to_string(),
+                vec![RecordRead::Root(rn(997)), RecordRead::Root(rn(998))]
+            )
+        );
+        assert_eq!(expanded[3], ("24383/1001".to_string(), Vec::new()));
+        assert!(fallback.is_empty());
+        assert_eq!(
+            records_source_label(&read_through, false, &fallback),
+            "model-memory"
+        );
+
+        // 库路由本来就读库：每根原样读，谈不上回读。
+        let database = route(ModelReadSource::Database, None);
+        let (expanded, fallback) =
+            expand_requested_roots(&database, &names, &parsed, has_receipt, under, above);
+        assert!(expanded
+            .iter()
+            .zip(parsed)
+            .all(|((_, pieces), root)| pieces == &vec![RecordRead::Root(root)]));
+        assert!(fallback.is_empty());
+        assert_eq!(
+            records_source_label(&database, false, &fallback),
+            "model-database"
+        );
+        assert_eq!(
+            records_source_label(&database, true, &fallback),
+            "rocksdb+memory-overlay"
+        );
+
+        // handler 走的就是这两个函数，回执里点名回读的根。
         let source = include_str!("handlers.rs");
         let body = source
-            .split_once("pub async fn model_records(")
-            .expect("records handler must exist")
+            .split_once("async fn collect_model_records(")
+            .expect("collect_model_records must exist")
             .1
-            .split_once("mod tests {")
-            .expect("records handler end marker")
+            .split_once("fn expand_requested_roots(")
+            .expect("collect_model_records end marker")
             .0;
-        let gate = body
-            .find("let durable_fallback = route.allows_durable_fallback();")
-            .expect("回读与否只看 model_read_route");
-        let under = body
-            .find("store.receipt_roots_under(scope, *root)")
-            .expect("名下");
-        let above = body
-            .find("store.receipt_root_above(scope, *root)")
-            .expect("头上");
-        let fallback = body
-            .find("durable_fallback_roots.push(name.clone());")
-            .expect("回读的根点名");
-        let label = body
-            .find("\"model-memory+rocksdb-fallback\"")
-            .expect("回读有自己的来源标签");
-        assert!(
-            gate < under && under < above && above < fallback && fallback < label,
-            "投影里本身、名下、头上都没有回执，才轮到回读"
+        assert!(body.contains("expand_requested_roots("), "{body}");
+        assert!(body.contains("records_source_label(route, memory_overlay_used, &durable_fallback_roots)"));
+        assert!(source.contains("\"durable_fallback_roots\": durable_fallback_roots"));
+        // 库上余下的那一部分，整读与按页读都走让开有回执的根的那两个读函数（GitHub #407）。
+        assert!(body.contains("model_read_pool::model_records_outside(refno, &shadowed)"));
+        assert!(source.contains("model_read_pool::model_records_outside_window("));
+    }
+
+    /// GitHub #407：节点在一个有回执的根里面时，读那一根里它名下的记录——先看头上，再看名下。顺序反过来的时候，
+    /// 投影只要把这一根列成「在节点名下」（根的第一条记录正好落在节点以下），回的就是整根；节点里面还嵌着有回执的
+    /// 根时，回的则只是那几根。
+    #[test]
+    fn a_node_inside_a_receipted_root_reads_only_what_is_under_it() {
+        use crate::data_interface::model_read_route::{
+            MemoryReason, ModelReadRoute, ModelReadSource,
+        };
+        use e3d_io::refno::RefNo;
+
+        let rn = |word1: u32| RefNo::new(23714, word1);
+        // 804 是有回执的外层根，812 是它里面的节点。投影对「812 名下有哪些根」答了点东西（改之前答的是 804 自己）。
+        let has_receipt = |root: RefNo| root == rn(804);
+        let under = |root: RefNo| {
+            if root == rn(812) {
+                vec![rn(804)]
+            } else {
+                Vec::new()
+            }
+        };
+        let above = |root: RefNo| (root == rn(812)).then_some(rn(804));
+        let names = vec!["23714/812".to_string()];
+        let parsed = [rn(812)];
+        for reason in [
+            MemoryReason::ModelLagging,
+            MemoryReason::InitializationPublishing,
+            MemoryReason::DataWatermarkUnestablished,
+            MemoryReason::ReadThrough,
+        ] {
+            let route = ModelReadRoute {
+                dbnum: 7330,
+                source: ModelReadSource::Memory,
+                reason: Some(reason),
+            };
+            let (expanded, fallback) =
+                expand_requested_roots(&route, &names, &parsed, has_receipt, under, above);
+            assert_eq!(
+                expanded,
+                vec![(
+                    "23714/812".to_string(),
+                    vec![RecordRead::UnderNode {
+                        root: rn(804),
+                        node: rn(812),
+                    }]
+                )],
+                "{reason:?}"
+            );
+            assert!(fallback.is_empty(), "那一根的快照是完整的，不用回读：{reason:?}");
+        }
+    }
+
+    /// GitHub #407：允许回读的内存路由上，节点名下只有一部分根有回执时，读库的那一半排在前面、让开的正是随后逐根读投影的
+    /// 那几根——两边按同一份清单分，每条记录恰好一遍；一根有回执的都没有时仍是整个回读（整根冷读）。
+    #[test]
+    fn a_node_with_some_receipted_roots_reads_the_rest_from_durable_rows() {
+        use crate::data_interface::model_read_route::{
+            MemoryReason, ModelReadRoute, ModelReadSource,
+        };
+        use e3d_io::refno::RefNo;
+
+        let rn = |word1: u32| RefNo::new(23714, word1);
+        let lagging = ModelReadRoute {
+            dbnum: 7330,
+            source: ModelReadSource::Memory,
+            reason: Some(MemoryReason::ModelLagging),
+        };
+        // SITE 1 名下只有 804 有回执；ZONE 2 名下一根有回执的都没有。
+        let has_receipt = |root: RefNo| root == rn(804);
+        let under = |root: RefNo| {
+            if root == rn(1) {
+                vec![rn(804)]
+            } else {
+                Vec::new()
+            }
+        };
+        let above = |_: RefNo| None;
+        let names: Vec<String> = ["23714/1", "23714/2"].into_iter().map(String::from).collect();
+        let (expanded, fallback) =
+            expand_requested_roots(&lagging, &names, &[rn(1), rn(2)], has_receipt, under, above);
+        assert_eq!(
+            expanded,
+            vec![
+                (
+                    "23714/1".to_string(),
+                    vec![
+                        RecordRead::DurableOutside {
+                            node: rn(1),
+                            shadowed: vec![rn(804)],
+                        },
+                        RecordRead::Root(rn(804)),
+                    ]
+                ),
+                ("23714/2".to_string(), vec![RecordRead::Root(rn(2))]),
+            ]
         );
-        assert!(body.contains("\"durable_fallback_roots\": durable_fallback_roots"));
+        assert_eq!(fallback, names, "两个节点都读过库");
+        // 只读库的那一种不算在投影的哪一根头上：逐根对账与「用没用到投影」不看它。
+        assert_eq!(expanded[0].1[0].projection_root(), None);
+        assert_eq!(expanded[0].1[1].projection_root(), Some(rn(804)));
     }
 
     /// 分组（GPWL / GPSET）只登记成员、不拥有模型：清理与 `force` 重新生成对它回 422 `group_scope`，
