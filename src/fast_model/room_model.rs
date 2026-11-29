@@ -374,15 +374,194 @@ async fn build_room_panels_relate(room_key_word: &Vec<String>) -> anyhow::Result
     }
 }
 
+/// hd 的房间号命名规则（正则原文）。判定（[`match_room_name_hd`]）与给人看的现行规则
+/// （[`room_rule`]）读的是这同一个常量，说的和判的不会分家。
+pub(crate) const ROOM_NAME_RULE_HD: &str = r"^[A-Z]\d{3}$";
+
+/// [`ROOM_NAME_RULE_HD`] 的说明文字。房间号的取法见 `room_topology::room_panel_groups`。
+pub(crate) const ROOM_NAME_RULE_HD_TEXT: &str =
+    "房间号（名称里最后一个 - 之后的一段）须为 1 位大写字母加 3 位数字，如 R972";
+
+/// hh 不校验房间号（[`match_room_name_hh`] 恒真）。
+pub(crate) const ROOM_NAME_RULE_HH_TEXT: &str = "不校验房间号";
+
 /// hd 正则匹配是否满足房间命名规则
 pub fn match_room_name_hd(room_name: &str) -> bool {
-    let regex = Regex::new(r"^[A-Z]\d{3}$").unwrap();
-    regex.is_match(room_name)
+    static RULE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(ROOM_NAME_RULE_HD).expect("房间命名规则是合法正则"));
+    RULE.is_match(room_name)
 }
 
 /// hh 正则匹配是否满足房间命名规则
 pub fn match_room_name_hh(room_name: &str) -> bool {
     true
+}
+
+/// 运行期房间号匹配器：持有已编译正则（或 `None` = 不校验）与对应的规则原文/中文说明，
+/// 保证「判定的正则」与「`/health` 对外说的规则」永远同源。
+#[derive(Clone)]
+pub(crate) struct RoomNameMatcher {
+    pattern: Option<String>,
+    regex: Option<Regex>,
+    text: String,
+}
+
+impl RoomNameMatcher {
+    pub(crate) fn from_pattern(pattern: Option<&str>) -> Result<Self, String> {
+        let trimmed = pattern.map(str::trim).filter(|s| !s.is_empty());
+        match trimmed {
+            None => Ok(Self {
+                pattern: None,
+                regex: None,
+                text: ROOM_NAME_RULE_HH_TEXT.to_string(),
+            }),
+            Some(pat) => {
+                let regex = regex::RegexBuilder::new(pat)
+                    .build()
+                    .map_err(|e| format!("房间号命名正则「{pat}」不合法: {e}"))?;
+                let text = if pat == ROOM_NAME_RULE_HD {
+                    ROOM_NAME_RULE_HD_TEXT.to_string()
+                } else {
+                    format!("房间号须匹配正则 {pat}")
+                };
+                Ok(Self {
+                    pattern: Some(pat.to_string()),
+                    regex: Some(regex),
+                    text,
+                })
+            }
+        }
+    }
+
+    pub(crate) fn configured() -> Self {
+        let default_pat = if cfg!(feature = "project_hd") {
+            Some(ROOM_NAME_RULE_HD)
+        } else {
+            None
+        };
+        let effective = crate::options::effective_room_name_rule(default_pat);
+        Self::from_pattern(effective.as_deref())
+            .unwrap_or_else(|_| Self::from_pattern(default_pat).expect("默认房间命名正则合法"))
+    }
+
+    pub(crate) fn is_match(&self, room_name: &str) -> bool {
+        match &self.regex {
+            Some(re) => re.is_match(room_name),
+            None => true,
+        }
+    }
+
+    pub(crate) fn pattern(&self) -> Option<&str> {
+        self.pattern.as_deref()
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+}
+
+/// 运行期房间号提取器：从房间节点全名中提取房间号。
+/// - `pattern = None`（默认）：按 `-` 分割取最后一段（`name.rsplit('-').next()`）。
+/// - `pattern = Some(re)`：用正则匹配节点全名；若有第 1 捕获组则取第 1 组，否则取整段匹配；不匹配返回 `None`。
+#[derive(Clone, Default)]
+pub(crate) struct RoomNumExtractor {
+    pattern: Option<String>,
+    regex: Option<Regex>,
+}
+
+impl RoomNumExtractor {
+    pub(crate) fn from_pattern(pattern: Option<&str>) -> Result<Self, String> {
+        let trimmed = pattern.map(str::trim).filter(|s| !s.is_empty());
+        match trimmed {
+            None => Ok(Self {
+                pattern: None,
+                regex: None,
+            }),
+            Some(pat) => {
+                let regex = regex::RegexBuilder::new(pat)
+                    .build()
+                    .map_err(|e| format!("房间号提取正则「{pat}」不合法: {e}"))?;
+                Ok(Self {
+                    pattern: Some(pat.to_string()),
+                    regex: Some(regex),
+                })
+            }
+        }
+    }
+
+    pub(crate) fn configured() -> Self {
+        let effective = crate::options::effective_room_extract_rule();
+        Self::from_pattern(effective.as_deref()).unwrap_or_default()
+    }
+
+    pub(crate) fn extract(&self, full_name: &str) -> Option<String> {
+        match &self.regex {
+            None => Some(
+                full_name
+                    .rsplit('-')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
+            ),
+            Some(re) => {
+                let caps = re.captures(full_name)?;
+                let matched = caps.get(1).or_else(|| caps.get(0))?;
+                let s = matched.as_str().trim();
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(s.to_string())
+                }
+            }
+        }
+    }
+
+    pub(crate) fn pattern(&self) -> Option<&str> {
+        self.pattern.as_deref()
+    }
+}
+
+/// 现行房间认定规则，给人看的那一份（`/health` 与重新初始化回执）。只描述、不判定：节点类型与
+/// 面板层数取自层级口径，命名规则取自上面的常量——与判定同源。
+pub(crate) fn room_rule(
+    hierarchy: crate::fast_model::room_topology::RoomHierarchy,
+    room_key_words: &[String],
+) -> crate::fast_model::room_load::RoomRule {
+    use crate::fast_model::room_topology::RoomHierarchy;
+    let (name_rule, name_rule_text) = match &hierarchy {
+        RoomHierarchy::Hd => (
+            Some(ROOM_NAME_RULE_HD.to_string()),
+            ROOM_NAME_RULE_HD_TEXT.to_string(),
+        ),
+        RoomHierarchy::Hh | RoomHierarchy::Custom { .. } => {
+            (None, ROOM_NAME_RULE_HH_TEXT.to_string())
+        }
+    };
+    crate::fast_model::room_load::RoomRule {
+        room_noun: hierarchy.room_noun().to_string(),
+        panel_depth: hierarchy.panel_depth(),
+        key_words: room_key_words.to_vec(),
+        extract_rule: None,
+        name_rule,
+        name_rule_text,
+    }
+}
+
+/// 带显式运行期命名匹配器的房间认定规则（`PUT /api/v1/rooms/rule` 热更新后使用）。
+pub(crate) fn room_rule_with_matcher(
+    hierarchy: &crate::fast_model::room_topology::RoomHierarchy,
+    room_key_words: &[String],
+    matcher: &RoomNameMatcher,
+) -> crate::fast_model::room_load::RoomRule {
+    let extractor = RoomNumExtractor::configured();
+    crate::fast_model::room_load::RoomRule {
+        room_noun: hierarchy.room_noun().to_string(),
+        panel_depth: hierarchy.panel_depth(),
+        key_words: room_key_words.to_vec(),
+        extract_rule: extractor.pattern().map(str::to_string),
+        name_rule: matcher.pattern().map(str::to_string),
+        name_rule_text: matcher.text().to_string(),
+    }
 }
 
 /// 一间房的 `room_panel_relate` 写入：与 [`render_room_relate_write`] 同样是先清后写。
@@ -1965,6 +2144,12 @@ pub(crate) fn durable_room_inputs(rows: &[GeomInstQuery]) -> Vec<DurableRoomGeom
 // `e3d_persist_smoke --batched` 要拿着它传；字段仍然私有。
 pub struct MemoryRoomCalculator {
     panels: PanelIndex,
+    /// 仅由纯内存构造口（[`Self::from_memory_panels`]）填充；走常驻模型（[`Self::new`]）时为 `None`。
+    inline_map: Option<RoomPanelMap>,
+    /// 可选的纯内存构件网格表（`mesh_id -> PlantMesh`），用于在跨面板边界触发
+    /// `NeedsPointCheck` 时直接经 [`world_points_of`] 取世界判定点、免磁盘 `.mesh` I/O；
+    /// 未命中时回退至 `panels.mesh_dir()`。
+    inline_component_meshes: HashMap<String, PlantMesh>,
     definition_version: String,
 }
 
@@ -2541,8 +2726,141 @@ impl MemoryRoomCalculator {
         fill_panel_index_from_resident(&mut panels, &model.map, &registered, &model);
         Ok(Self {
             panels,
+            inline_map: None,
+            inline_component_meshes: HashMap::new(),
             definition_version: model.input_version(),
         })
+    }
+
+    /// 纯内存构造最小房间计算器：仅接收房间面板映射与面板内存三角网（`(panel, mesh, world_transform)`），
+    /// 无需常驻模型、E3D 文件或磁盘 `.mesh` 目录，可直接传入
+    /// [`crate::fast_model::model_db_adapter::persist_roots_batched`] 与
+    /// [`crate::fast_model::model_db_adapter::recompute_dbnum_room_edges`]。
+    ///
+    /// 与 [`Self::new`] 遵循同一口径：
+    /// - 在册且提供了有效闭合网格的面板进入候选索引，三角网常驻于条目内存缓存中；
+    /// - 在册但未提供几何的面板进入 [`Self::missing_panel_refnos`] 保护集（ADR-073 D9），逐根写边时不删不写；
+    /// - `definition_version` 由房间映射与全部在册可用面板的包围盒/网格指纹经 SHA-256 确定性算出。
+    pub fn from_memory_panels(
+        map: RoomPanelMap,
+        panel_meshes: impl IntoIterator<Item = (RefnoEnum, PlantMesh, Mat4)>,
+    ) -> anyhow::Result<Self> {
+        use sha2::{Digest, Sha256};
+
+        let mut grouped: std::collections::BTreeMap<RefnoEnum, (Aabb, PanelMeshes)> =
+            std::collections::BTreeMap::new();
+        for (panel, mesh, transform) in panel_meshes {
+            if map.room_num_of(panel).is_none() {
+                continue;
+            }
+            let tri_mesh = crate::fast_model::room_predicate::panel_tri_mesh(&mesh, transform)
+                .ok_or_else(|| anyhow::anyhow!("invalid in-memory room panel mesh: {panel}"))?;
+            let piece_aabb = *tri_mesh.local_aabb();
+            anyhow::ensure!(
+                aabb_is_usable(&piece_aabb),
+                "invalid in-memory room panel bounds: {panel}"
+            );
+            let entry = grouped.entry(panel).or_insert_with(|| {
+                (
+                    piece_aabb,
+                    PanelMeshes {
+                        world_aabbs: Vec::new(),
+                        tri_meshes: Vec::new(),
+                        failures: Vec::new(),
+                    },
+                )
+            });
+            entry.0.merge(&piece_aabb);
+            entry.1.world_aabbs.push(piece_aabb);
+            entry.1.tri_meshes.push(Arc::new(tri_mesh));
+        }
+
+        let registered: Vec<RefnoEnum> = map
+            .rooms
+            .iter()
+            .flat_map(|room| room.panels.iter().copied())
+            .unique()
+            .collect();
+        let mut panels = PanelIndex::default();
+        let mut geom_fingerprint: Vec<(String, [u32; 6], Vec<(usize, usize)>)> = Vec::new();
+        for panel in &registered {
+            let Some(room_num) = map.room_num_of(*panel) else {
+                continue;
+            };
+            if let Some((world_aabb, built_meshes)) = grouped.remove(panel) {
+                let mesh_sig: Vec<(usize, usize)> = built_meshes
+                    .tri_meshes
+                    .iter()
+                    .map(|tri| (tri.vertices().len(), tri.indices().len()))
+                    .collect();
+                geom_fingerprint.push((
+                    panel.to_string(),
+                    [
+                        world_aabb.mins.x.to_bits(),
+                        world_aabb.mins.y.to_bits(),
+                        world_aabb.mins.z.to_bits(),
+                        world_aabb.maxs.x.to_bits(),
+                        world_aabb.maxs.y.to_bits(),
+                        world_aabb.maxs.z.to_bits(),
+                    ],
+                    mesh_sig,
+                ));
+                panels.boxes.push(world_aabb);
+                panels.entries.push(PanelEntry {
+                    panel: *panel,
+                    room_num: room_num.to_string(),
+                    world_aabb,
+                    inst: None,
+                    mesh_cache: OnceLock::from(built_meshes),
+                });
+            } else {
+                panels.missing.push(*panel);
+            }
+        }
+        panels.missing.sort_by_key(RefnoEnum::to_string);
+
+        let mut rooms_sig: Vec<_> = map
+            .rooms
+            .iter()
+            .map(|room| {
+                let mut sorted_panels = room.panels.clone();
+                sorted_panels.sort();
+                (room.room.to_string(), room.room_num.clone(), sorted_panels)
+            })
+            .collect();
+        rooms_sig.sort();
+        let mut excluded_sig: Vec<_> = map.all_panels.iter().copied().collect();
+        excluded_sig.sort();
+        geom_fingerprint.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut digest = Sha256::new();
+        digest.update(b"room-memory-inline-v1");
+        digest.update(format!("{rooms_sig:?}:{excluded_sig:?}:{geom_fingerprint:?}").as_bytes());
+        let definition_version = hex::encode(digest.finalize());
+
+        Ok(Self {
+            panels,
+            inline_map: Some(map),
+            inline_component_meshes: HashMap::new(),
+            definition_version,
+        })
+    }
+
+    /// 附加纯内存构件网格查找表（`mesh_id -> PlantMesh`），使跨面板边界触发
+    /// `NeedsPointCheck` 的构件也能在零磁盘 I/O 环境下经 [`world_points_of`] 完成逐点判定。
+    pub fn with_component_meshes(mut self, meshes: HashMap<String, PlantMesh>) -> Self {
+        self.inline_component_meshes = meshes;
+        self
+    }
+
+    /// 本台计算器冻结的房间定义版本摘要（与落库回执 `PublicationAck::room_generation` 同源）。
+    pub fn definition_version(&self) -> &str {
+        &self.definition_version
+    }
+
+    /// 在册但无可用几何的保护集面板列表（ADR-073 D9）。
+    pub fn missing_panel_refnos(&self) -> &[RefnoEnum] {
+        self.missing_panels()
     }
 
     /// 在册却没进索引的面板（[`PanelIndex::missing_panels`] 同一份）：逐根写边的保护集，
@@ -2560,6 +2878,15 @@ impl MemoryRoomCalculator {
             .resident
             .as_deref()
             .map(|model| model.expected_dbnums.as_slice())
+    }
+
+    fn resolve_world_points<G: RoomInput>(&self, record: &G) -> anyhow::Result<Vec<Point<Real>>> {
+        if let Some(mesh) = self.inline_component_meshes.get(record.mesh_id()) {
+            world_points_of(mesh, record.mesh_to_world())
+                .with_context(|| format!("in-memory component mesh {}", record.mesh_id()))
+        } else {
+            memory_model_world_points(record, self.panels.mesh_dir())
+        }
     }
 
     /// `model_sesno`：记录的 `source_sesno` 不得越过它（算的是哪一版模型）；
@@ -2584,7 +2911,7 @@ impl MemoryRoomCalculator {
                 {
                     *reads.entry(record.mesh_id.clone()).or_default() += 1;
                 }
-                memory_model_world_points(record, self.panels.mesh_dir())
+                self.resolve_world_points(record)
             },
         );
         #[cfg(test)]
@@ -2638,9 +2965,7 @@ impl MemoryRoomCalculator {
         &self,
         records: &[G],
     ) -> anyhow::Result<Vec<ElementRoomEdge>> {
-        self.calculate_edges(records, |record| {
-            memory_model_world_points(record, self.panels.mesh_dir())
-        })
+        self.calculate_edges(records, |record| self.resolve_world_points(record))
     }
 
     /// 这台计算器冻结的 resident generation——**计算输入的摘要**（`ResidentRoomModel::input_version`：
@@ -2653,12 +2978,13 @@ impl MemoryRoomCalculator {
 
     /// 冻结那一刻的房间 → 面板现状（谁是面板、面板属于哪间在册的房）。
     fn room_panel_map(&self) -> &RoomPanelMap {
-        &self
-            .panels
-            .resident
-            .as_ref()
-            .expect("a memory room calculator is always built from a resident model")
-            .map
+        if let Some(model) = self.panels.resident.as_deref() {
+            &model.map
+        } else {
+            self.inline_map
+                .as_ref()
+                .expect("a memory room calculator always carries a room panel map")
+        }
     }
 
     /// 不做成员判定的面板：冻结那一刻的全部房间面板（`RoomPanelMap::all_panels`，在册与命名不合规的都算）。
@@ -3236,6 +3562,86 @@ mod tests {
                 .to_string()
         });
         &SOURCE
+    }
+
+    /// Spec 036 T102：说的和判的是同一个常量。hd 的判定由 `ROOM_NAME_RULE_HD` 构造，生产段里没有第二份
+    /// 正则原文；给人看的现行规则读的也是它。hh 不校验房间号，就不说出一条规则。
+    #[test]
+    fn the_room_name_rule_is_stated_and_judged_from_one_constant() {
+        use crate::fast_model::room_topology::RoomHierarchy;
+
+        let source = production_source();
+        let judge = source
+            .split_once("pub fn match_room_name_hd(")
+            .expect("hd 判定")
+            .1
+            .split_once("\n}\n")
+            .expect("函数总有结尾")
+            .0;
+        assert!(
+            judge.contains("Regex::new(ROOM_NAME_RULE_HD)"),
+            "hd 判定由常量构造: {judge}"
+        );
+        assert_eq!(
+            source.matches("Regex::new(").count(),
+            1,
+            "生产段只有这一处构造正则——第二处就是第二份命名规则"
+        );
+        assert_eq!(
+            source.matches(r#"r"^[A-Z]\d{3}$""#).count(),
+            1,
+            "正则原文只写在常量那一处"
+        );
+
+        let hd = room_rule(RoomHierarchy::Hd, &["-RM".to_string()]);
+        assert_eq!(hd.room_noun, "FRMW");
+        assert_eq!(hd.panel_depth, 2);
+        assert_eq!(hd.key_words, vec!["-RM".to_string()]);
+        assert_eq!(hd.name_rule.as_deref(), Some(ROOM_NAME_RULE_HD));
+        assert_eq!(hd.name_rule_text, ROOM_NAME_RULE_HD_TEXT);
+        let stated = Regex::new(hd.name_rule.as_deref().expect("hd 校验房间号")).expect("合法正则");
+        for room_num in [
+            "R972", "A001", "Z999", "r972", "R97", "R9720", "RM12", "", "R97A", " R972", "R972 ",
+        ] {
+            assert_eq!(
+                match_room_name_hd(room_num),
+                stated.is_match(room_num),
+                "{room_num:?}：判定与说出去的规则不一致"
+            );
+        }
+        assert!(match_room_name_hd("R972") && !match_room_name_hd("RM12"));
+
+        let hh = room_rule(RoomHierarchy::Hh, &[]);
+        assert_eq!(hh.room_noun, "SBFR");
+        assert_eq!(hh.panel_depth, 1);
+        assert!(hh.key_words.is_empty());
+        assert_eq!(hh.name_rule, None, "hh 不校验房间号，就不能说出一条规则");
+        assert_eq!(hh.name_rule_text, ROOM_NAME_RULE_HH_TEXT);
+        for room_num in ["R972", "anything", ""] {
+            assert!(match_room_name_hh(room_num));
+        }
+    }
+
+    /// 当前构建实际用的判定与实际说出去的规则是一对：层级口径与命名判定各由同一组 project 特性选出，
+    /// 选岔了就是「面板上写着一条规则、判的是另一条」，而且不报错。
+    #[cfg(any(feature = "project_hd", feature = "project_hh"))]
+    #[test]
+    fn the_configured_name_judge_matches_the_configured_rule() {
+        use crate::fast_model::room_topology::RoomHierarchy;
+
+        let hierarchy = RoomHierarchy::configured().expect("开了 project 特性就有层级口径");
+        let judge = configured_match_room_fn();
+        let rule = room_rule(hierarchy, &[]);
+        let stated = rule
+            .name_rule
+            .as_deref()
+            .map(|rule| Regex::new(rule).expect("合法正则"));
+        for room_num in ["R972", "A001", "r972", "R97", "R9720", "RM12", ""] {
+            let expected = stated
+                .as_ref()
+                .map_or(true, |stated| stated.is_match(room_num));
+            assert_eq!(judge(room_num), expected, "{room_num:?}");
+        }
     }
 
     /// 无 project 特性构建（CI 单测组合 `ws,gen_model,manifold`，两个 project 特性

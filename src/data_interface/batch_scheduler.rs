@@ -1499,11 +1499,28 @@ impl BatchScheduler {
             } else {
                 Vec::new()
             };
-            let pause_release = exemptions
-                .as_ref()
-                .filter(|exemptions| !running && exemptions.admits(b))
-                .map(|exemptions| {
-                    if exemptions.tagged.contains(&b.dbnum) {
+            let pause_release = exemptions.as_ref().and_then(|exemptions| {
+                if running {
+                    if meta.node_origin.is_some() {
+                        Some("node_generate")
+                    } else if b.startup_essential {
+                        Some("startup")
+                    } else if batch_queue::is_startup_room(b) {
+                        Some("startup_room")
+                    } else if batch_queue::is_essential_first_load(b) {
+                        Some("essential")
+                    } else if batch_queue::is_manual_meta_reinit(b) {
+                        Some("manual_reinit")
+                    } else if exemptions
+                        .latest_tagged_phase
+                        .is_some_and(|phase| b.phase < phase)
+                    {
+                        Some("prerequisite")
+                    } else {
+                        None
+                    }
+                } else if exemptions.admits(b) {
+                    Some(if exemptions.tagged.contains(&b.dbnum) {
                         "node_generate"
                     } else if b.startup_essential {
                         // 启动那一轮排出来的 Meta 行一律写「启动必做」，首载也不例外：它们出队靠的是同一条规矩。
@@ -1517,8 +1534,11 @@ impl BatchScheduler {
                         "manual_reinit"
                     } else {
                         "prerequisite"
-                    }
-                });
+                    })
+                } else {
+                    None
+                }
+            });
             let waiting_on_link = if running || b.held {
                 None
             } else {
@@ -1556,9 +1576,11 @@ struct RowNotes {
     startup_essential: bool,
     /// 这一行带着「启动房间落库」标记：配置了房间时把含房设计库（`pe`/属性/模型）落库。
     startup_room: bool,
-    /// 队列暂停时这一排队行照样出队的缘由：`node_generate`（自己带着节点来源）/ `essential`（Meta 库首载，
+    /// 队列暂停时这一行照样出队的缘由：`node_generate`（自己带着节点来源）/ `essential`（Meta 库首载，
     /// ADR-107）/ `manual_reinit`（人工点名的 Meta 重新解析，ADR-108）/ `startup`（带「启动必做」标记的 Meta 行，
-    /// 首载、增量窗口、回退重建都算，ADR-110）/ `prerequisite`（阶段早于某条带标记的行）。没暂停、在跑的行都没有。
+    /// 首载、增量窗口、回退重建都算，ADR-110）/ `startup_room`（含房设计库启动落库）/ `prerequisite`（阶段早于某条
+    /// 带标记的排队行）。没暂停时都没有。暂停时在跑的行按同一判据标：出队时队列是否处于暂停没有
+    /// 记下来，所以暂停前就在跑的行分不出来，也会被标上。
     pause_release: Option<&'static str>,
     /// 被阶段闸挡着时在等的库号（[`waiting_on`]）；没被挡是空。
     waiting_on: Vec<u32>,
@@ -2707,6 +2729,21 @@ mod tests {
         scheduler.pause();
         let rows = scheduler.panel_rows(&registry);
         assert_eq!(panel_row_of(&rows, 1112)["pause_release"], "prerequisite");
+        assert_eq!(panel_row_of(&rows, 7997)["pause_release"], "node_generate");
+        assert!(panel_row_of(&rows, 8000).get("pause_release").is_none());
+
+        // 暂停中放行出队并正在跑的行也照样标出缘由，面板「正在跑」卡片才能显示「暂停中放行」。
+        let cat_job = scheduler.freeze_next(&registry).expect("prerequisite pops under pause");
+        assert_eq!(cat_job.dbnum, 1112);
+        let rows = scheduler.panel_rows(&registry);
+        assert_eq!(panel_row_of(&rows, 1112)["state"], "running");
+        assert_eq!(panel_row_of(&rows, 1112)["pause_release"], "prerequisite");
+        scheduler.finish(1112);
+
+        let node_job = scheduler.freeze_next(&registry).expect("node_generate pops under pause");
+        assert_eq!(node_job.dbnum, 7997);
+        let rows = scheduler.panel_rows(&registry);
+        assert_eq!(panel_row_of(&rows, 7997)["state"], "running");
         assert_eq!(panel_row_of(&rows, 7997)["pause_release"], "node_generate");
         assert!(panel_row_of(&rows, 8000).get("pause_release").is_none());
     }

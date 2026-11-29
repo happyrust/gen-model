@@ -255,6 +255,54 @@ impl FrozenSource {
         )
     }
 
+    /// [`capture`] 的进程内缓存版：先按 `(稳定文件身份, 长度, mtime)` 盖戳，戳没变就复用上一次的
+    /// 冻结源，戳变了才付一次完整的捕获（开文件、读两遍头、钉 target anchor）。
+    ///
+    /// 失效前提与 `model_source::latest_source_version_of_file` 的 `FileStamp` 同一条：E3D 任何
+    /// 会话写都落在文件尾追加 + 文件头回写——`mtime`/`len` 必动其一；整文件被原子替换时
+    /// `StableFileId` 变。三样都同 ⇒ 文件此刻与上次捕获时逐位相同 ⇒ 结果必然相同。
+    /// 仅供「同一进程里反复为同一批文件取冻结源」的热点（如房间参照换代重建的依赖清点）；
+    /// 跨进程持久化回执仍走 [`commit_token_json`] / [`from_commit_token_json`] 的显式核验。
+    pub fn capture_cached(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        #[derive(PartialEq)]
+        struct CaptureStamp {
+            file_id: StableFileId,
+            len: u64,
+            modified: Option<std::time::SystemTime>,
+        }
+        static CACHE: OnceLock<Mutex<HashMap<PathBuf, (CaptureStamp, FrozenSource)>>> =
+            OnceLock::new();
+
+        let path = path.as_ref().to_path_buf();
+        // 键按 canonicalize 规整（与 `scan_index_cached` 同口径）：同文件异形路径不各攒一份。
+        let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let stamp = {
+            let metadata = std::fs::metadata(&path)
+                .with_context(|| format!("盖戳冻结源 {} 失败", path.display()))?;
+            CaptureStamp {
+                file_id: StableFileId::from_metadata(&metadata)?,
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+            }
+        };
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(hit) = cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+        {
+            if hit.0 == stamp {
+                return Ok(hit.1.clone());
+            }
+        }
+        let captured = Self::capture(&path)?;
+        cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, (stamp, captured.clone()));
+        Ok(captured)
+    }
+
     /// 冻住当前世代、但把目标钉在一个不晚于最新的历史会话上（`DabaconSnapshot::open_at`）。
     pub fn capture_at(path: impl AsRef<Path>, target_sesno: u32) -> anyhow::Result<Self> {
         let mut frozen = Self::capture(path)?;
@@ -474,7 +522,10 @@ pub(crate) fn remember_model_file_identity(frozen: &FrozenSource) -> String {
     if guard.len() >= IDENTITY_CACHE_CAP {
         guard.clear();
     }
-    guard.insert((frozen.file_id.clone(), frozen.target_sesno), digest.clone());
+    guard.insert(
+        (frozen.file_id.clone(), frozen.target_sesno),
+        digest.clone(),
+    );
     digest
 }
 

@@ -1,0 +1,63 @@
+{
+  "format": "aios-session-fixture-v1",
+  "dbnum": 7741,
+  "baseline_sesno": 2,
+  "archive": {
+    "path": "db7741-sesno2-91.zip",
+    "bytes": 3562,
+    "sha256": "5100025c94b64febbae7de6a52569c83d991e3bd9f2cad115dc52303e4c69b58",
+    "compression": "zip-deflate-level-9",
+    "max_bytes": 16777216
+  },
+  "final": {
+    "path": "final/ams7741_0001",
+    "sesno": 91,
+    "bytes": 131072,
+    "sha256": "b4e091f7a100e4a75978283683f88a4b90debe26b127d851cd91c56d2ed335fc"
+  },
+  "session_snapshots": [
+    {
+      "sesno": 2,
+      "bytes": 22528,
+      "sha256": "5c6fd622e0e76e31be7b610fdfffc28406809420f8eaf06609bcb10b6a419497"
+    },
+    {
+      "sesno": 76,
+      "bytes": 38912,
+      "sha256": "da85a68764cbde3e9ff7b5998cb7d9e6303a504cb1ce29ed30b21e08f2bd2ae2"
+    },
+    {
+      "sesno": 77,
+      "bytes": 45056,
+      "sha256": "88c7c46c84b1c2f564e6b35bf9760c3c9e184a3691c49d37d2a11cd6262d0311"
+    },
+    {
+      "sesno": 91,
+      "bytes": 131072,
+      "sha256": "b4e091f7a100e4a75978283683f88a4b90debe26b127d851cd91c56d2ed335fc"
+    }
+  ],
+  "cases": [
+    {
+      "id": "merge-fold",
+      "apply_sesno": 77,
+      "restore_sesno": 91,
+      "elements": [
+        {
+          "refno": "15933/0",
+          "noun": "WORL",
+          "before_apply": true,
+          "after_apply": true,
+          "after_restore": true
+        },
+        {
+          "refno": "15933/59",
+          "noun": "ELEM",
+          "before_apply": true,
+          "after_apply": true,
+          "after_restore": true
+        }
+      ]
+    }
+  ]
+}

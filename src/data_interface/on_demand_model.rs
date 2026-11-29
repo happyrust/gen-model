@@ -134,6 +134,11 @@ impl AiosDBManager {
         } else {
             None
         };
+        let line_keys = if geometry.purges() {
+            Some(mesh_purge::scope_line_ids(requested_refno, durable).await?)
+        } else {
+            None
+        };
         if memory_only || read_through {
             self.clear_projected_scope(requested_refno, roots, read_through)
                 .await?;
@@ -172,9 +177,16 @@ impl AiosDBManager {
         }
         // 几何排在产物行之后：反过来会先把模型还要用的几何删掉、而产物还在。
         match keys {
-            Some(keys) => Ok(Some(
-                mesh_purge::purge_geometry(&SUL_DB, keys, durable).await?,
-            )),
+            Some(keys) => {
+                let mut report = mesh_purge::purge_geometry(&SUL_DB, keys, durable).await?;
+                if let Some(line_keys) = line_keys {
+                    let (removed, kept) =
+                        mesh_purge::purge_line_files(&SUL_DB, line_keys, durable).await?;
+                    report.lines_removed = removed;
+                    report.lines_in_use_kept = kept;
+                }
+                Ok(Some(report))
+            }
             None => Ok(None),
         }
     }
@@ -428,14 +440,17 @@ impl AiosDBManager {
         };
         if !force && cache_current {
             let counts = counts_with_durable_fallback(&[root], durable_cache_allowed).await?;
-            return Ok(describe(
-                requested_refno,
-                root,
-                root_noun,
-                cached_status(counts),
-                counts,
-                false,
-            ));
+            let line_count = line_count_with_durable_fallback(&[root], durable_cache_allowed).await?;
+            let status = if counts.renderable == 0 && line_count > 0 {
+                OnDemandModelStatus::AlreadyAvailable
+            } else {
+                cached_status(counts)
+            };
+            let mut result = describe(requested_refno, root, root_noun, status, counts, false);
+            if line_count > 0 {
+                result.model_available = true;
+            }
+            return Ok(result);
         }
 
         // Existing stable geometry stays readable during initialization, but a
@@ -458,15 +473,17 @@ impl AiosDBManager {
         generate_unit_model(self, &root_refno).await?;
 
         let counts = memory_counts(&[root]);
-        let status = post_generation_status(counts);
-        Ok(describe(
-            requested_refno,
-            root,
-            root_noun,
-            status,
-            counts,
-            true,
-        ))
+        let line_count = memory_line_count(&[root]);
+        let status = if counts.renderable == 0 && line_count > 0 {
+            OnDemandModelStatus::Generated
+        } else {
+            post_generation_status(counts)
+        };
+        let mut result = describe(requested_refno, root, root_noun, status, counts, true);
+        if line_count > 0 {
+            result.model_available = true;
+        }
+        Ok(result)
     }
 
     /// 确保一个树节点覆盖的**全部**生成根都与最新已应用数据一致。
@@ -667,7 +684,10 @@ impl AiosDBManager {
             tally.into_counts(requested_refno, root_count)?;
 
         let counts = counts_with_durable_fallback(&root_refnos, durable_cache_allowed).await?;
-        let status = if counts.renderable == 0 {
+        let line_count =
+            line_count_with_durable_fallback(&root_refnos, durable_cache_allowed).await?;
+        let has_renderable = counts.renderable > 0 || line_count > 0;
+        let status = if !has_renderable {
             OnDemandModelStatus::NoRenderableGeometry
         } else if generated_root_count > 0 {
             OnDemandModelStatus::Generated
@@ -687,7 +707,7 @@ impl AiosDBManager {
             generation_root: requested_refno.to_pdms_str(),
             generation_root_noun: noun,
             status,
-            model_available: counts.renderable > 0,
+            model_available: has_renderable,
             model_instance_count: counts.renderable,
             generated_instance_count: counts.written,
             generation_root_count: root_count,
@@ -1157,6 +1177,67 @@ async fn counts_with_durable_fallback(
         written: total,
         renderable: total,
     })
+}
+
+fn memory_line_count(roots: &[RefnoEnum]) -> usize {
+    let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
+    let mut seen = std::collections::HashSet::new();
+    for root in roots {
+        let Ok(parsed) = crate::fast_model::e3d_model_service::parse_refno(&root.to_pdms_str())
+        else {
+            continue;
+        };
+        for line in store.lines_of_root(
+            crate::fast_model::model_memory_store::ProjectionScope::Current,
+            parsed,
+        ) {
+            seen.insert(line.record_id);
+        }
+    }
+    seen.len()
+}
+
+async fn line_count_with_durable_fallback(
+    roots: &[RefnoEnum],
+    allow_durable: bool,
+) -> anyhow::Result<usize> {
+    let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
+    let mut mem_ids = std::collections::HashSet::new();
+    let mut cold = Vec::new();
+    let mut seen_cold = std::collections::HashSet::new();
+    for root in roots {
+        let Ok(parsed) = crate::fast_model::e3d_model_service::parse_refno(&root.to_pdms_str())
+        else {
+            continue;
+        };
+        let lines = store.lines_of_root(
+            crate::fast_model::model_memory_store::ProjectionScope::Current,
+            parsed,
+        );
+        if !lines.is_empty()
+            || store
+                .receipt(
+                    crate::fast_model::model_memory_store::ProjectionScope::Current,
+                    parsed,
+                )
+                .is_some()
+        {
+            for line in lines {
+                mem_ids.insert(line.record_id);
+            }
+        } else if allow_durable && seen_cold.insert(parsed) {
+            cold.push(parsed);
+        }
+    }
+    let mut durable_total = 0usize;
+    for parsed in cold {
+        durable_total += crate::fast_model::line_rows::durable_scope_line_count(
+            &crate::data_interface::staging::active_data_db(),
+            parsed,
+        )
+        .await?;
+    }
+    Ok(mem_ids.len() + durable_total)
 }
 
 /// 解析不出生成根的两种缘由。调用方（HTTP 层）据此分型：客户端对着容器该做的事

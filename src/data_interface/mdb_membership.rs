@@ -1529,7 +1529,7 @@ impl SysDb {
                 "unavailable".to_string()
             }
         };
-        let schema = crate::data_interface::direct_store::DirectSchema::open_from_env()
+        let schema = crate::data_interface::direct_store::DirectSchema::shared()
             .with_context(|| format!("为 SYS {} 加载 schema", sys.display()))?;
         let selected_schema = schema
             .version()

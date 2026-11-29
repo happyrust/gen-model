@@ -71,7 +71,8 @@ env:
 
 jobs:
   # 离线回归总闸：不需要 E3D 装机、SurrealDB 或任何外部服务的那一档。
-  # 现含 增量纯规划契约（pipe/equi/hvac/ctray + model_impact）、issue-019 增量夹具、
+  # 现含 增量纯规划与离线端到端契约（pipe/equi/hvac/ctray + model_impact + increment_edge_cases
+  # + increment_c3_and_room_e2e）、issue-019 增量夹具、
   # 通用会话切割自检、db8000 会话对回归、基线流回归、读透行级对拍、
   # 删除清理的 lib 用例，以及整个单测层（cargo test --lib，U1–U13）。
   # （原名 db8000-model-increment，范围早已超出 db8000 一个库。）
@@ -257,10 +258,11 @@ jobs:
         shell: pwsh
         run: powershell -NoProfile -File scripts\Check-LegacyParsePdmsDb.ps1
 
-      # 增量纯规划契约：四个学科（管道 / 设备 / HVAC / 电缆桥架）的
-      # 「变化元素 → 生成根 → 窗口去向」矩阵 + 模型影响门。不接 E3D、不接库、
-      # 不要任何夹具，动 generation_root / window_root_plan / model_update_plan /
-      # model_impact 的回归第一时间在这里红。
+      # 增量纯规划与离线端到端契约：四个学科（管道 / 设备 / HVAC / 电缆桥架）的
+      # 「变化元素 → 生成根 → 窗口去向」矩阵 + 模型影响门 + 离线边界契约（increment_edge_cases）
+      # + C3 落库回收与 CT-D8 房间增量 mem SurrealDB 端到端契约（increment_c3_and_room_e2e）。
+      # 不接 E3D、不接外部库、不要任何夹具，动 generation_root / window_root_plan /
+      # model_update_plan / model_impact / model_db_adapter / room_model 的回归第一时间在这里红。
       - name: Run pure planner-contract increment cases
         shell: pwsh
         run: >-
@@ -270,6 +272,8 @@ jobs:
           --test hvac_bran_increment
           --test ctray_increment
           --test model_impact
+          --test increment_edge_cases
+          --test increment_c3_and_room_e2e
           --no-default-features
           --features ws,gen_model,manifold,project_hd
           -- --nocapture
@@ -360,6 +364,19 @@ jobs:
           --no-default-features
           --features ws,gen_model,manifold,project_hd
           -- --nocapture
+
+      # L2 回放 harness（TH-5 / R1）：CI 只保编译与离线自测——14 条回放链已拆为独立 #[ignore]
+      # 用例，无 AIOS_REPLAY_PROJECT_ROOT 且不带 --include-ignored 时输出 `12 passed; 0 failed; 14 ignored`
+      # （含 DECLARED 与 cases/*.json 双向一致性钉，不再假绿）。
+      # 这一步让 tests/increment_replay/ 的改动在 PR 上先过编译，不再只在本机才暴露。
+      - name: Compile and self-test the increment replay harness
+        shell: pwsh
+        run: >-
+          cargo test --locked
+          --test increment_replay
+          --no-default-features
+          --features ws,gen_model,manifold,project_hd
+          -- --test-threads=1
 
       # 单测层总闸（增量单测总纲 §3 的 CI 特性口径）：纯函数、源码契约与
       # 进程内 kv-mem 三层，U1–U13 全组。#[ignore] 的 live 用例照常跳过。

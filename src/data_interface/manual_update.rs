@@ -366,6 +366,38 @@ pub(crate) fn reinit_wipe_decision(
     }
 }
 
+/// 水位记着的会话还在不在文件的会话链上（审核 N1）；不在就给出清库原因。
+///
+/// MERGE CHANGES 把一段会话并进后面的留存会话，被并掉的会话从链上消失。水位落在被并掉的会话上时，
+/// 窗口只能从更早的留存会话算起，拿到的是那个会话与终点的净差分，而库里是水位那一刻的状态。
+/// 两者之间已经入库、之后又被抵消的改动不在差分里，库会停在中间态，而且没有任何报错。
+/// 文件侧分不出被并区间里有没有这种改动，所以一律整库重建，与回退同一条路。
+///
+/// 没有待应用的会话时不判：不开窗，水位在不在链上都不影响。模型水位只在落后于数据水位时才是
+/// 模型计划的左端，所以也只在那时候看它。
+pub(crate) fn merged_watermark_wipe_reason(
+    chain_sesnos: &[u32],
+    applied_sesno: i64,
+    model_floor: Option<i64>,
+    file_latest_sesno: i64,
+) -> Option<String> {
+    if applied_sesno <= 0 || file_latest_sesno <= applied_sesno {
+        return None;
+    }
+    let retained = |sesno: i64| chain_sesnos.iter().any(|n| i64::from(*n) == sesno);
+    if !retained(applied_sesno) {
+        return Some(format!(
+            "数据水位 {applied_sesno} 已被 MERGE CHANGES 并掉，不在文件会话链上"
+        ));
+    }
+    match model_floor {
+        Some(floor) if floor > 0 && floor < applied_sesno && !retained(floor) => Some(format!(
+            "模型水位 {floor} 已被 MERGE CHANGES 并掉，不在文件会话链上"
+        )),
+        _ => None,
+    }
+}
+
 fn needs_initial_load(
     applied_sesno: i32,
     file_latest_sesno: i32,
@@ -3638,9 +3670,8 @@ static CANDIDATE_HEADER_CACHE: Lazy<
     DashMap<PathBuf, (u64, Option<std::time::SystemTime>, Option<DbBasicInfo>)>,
 > = Lazy::new(DashMap::new);
 
-static CANDIDATE_SESNO_CACHE: Lazy<
-    DashMap<PathBuf, (u64, Option<std::time::SystemTime>, u32)>,
-> = Lazy::new(DashMap::new);
+static CANDIDATE_SESNO_CACHE: Lazy<DashMap<PathBuf, (u64, Option<std::time::SystemTime>, u32)>> =
+    Lazy::new(DashMap::new);
 
 struct CandidateHeaderProbe {
     file_size: u64,
@@ -4338,8 +4369,7 @@ impl AiosDBManager {
         };
         let exists_dir = project_dir.clone();
         let project_exists =
-            crate::data_interface::increment_manager::remote_io(move || exists_dir.exists())
-                .await;
+            crate::data_interface::increment_manager::remote_io(move || exists_dir.exists()).await;
         if !project_exists {
             anyhow::bail!("项目目录不存在: {}", project_dir.display());
         }
@@ -4442,11 +4472,8 @@ impl AiosDBManager {
                 .get(&state.dbnum)
                 .filter(|candidates| candidates.len() == 1)
                 .map(|candidates| (candidates[0].file_latest_sesno, candidates[0].file_size));
-            let (file_latest_sesno, file_size) = reported_file_facts(
-                live,
-                scanned,
-                (state.file_latest_sesno, state.file_size),
-            );
+            let (file_latest_sesno, file_size) =
+                reported_file_facts(live, scanned, (state.file_latest_sesno, state.file_size));
             let (file_name, file_path) = match from_member {
                 Some(live) => (live.file_name.clone(), live.file_path.clone()),
                 None => (state.file_name, state.file_path),
@@ -4698,11 +4725,12 @@ impl AiosDBManager {
             .filter_map(|pin| u32::try_from(pin.dbnum).ok().map(|dbnum| (dbnum, pin)))
             .map(|(dbnum, pin)| {
                 crate::data_interface::increment_manager::remote_io(move || {
-                    let version = crate::data_interface::model_source::latest_source_version_of_file(
-                        dbnum,
-                        &pin.db_type,
-                        &pin.file,
-                    );
+                    let version =
+                        crate::data_interface::model_source::latest_source_version_of_file(
+                            dbnum,
+                            &pin.db_type,
+                            &pin.file,
+                        );
                     let file_size = if version.is_ok() {
                         std::fs::metadata(&pin.file)
                             .map(|metadata| metadata.len())
@@ -4795,55 +4823,56 @@ impl AiosDBManager {
         {
             projects.insert(0, requested_project.to_string());
         }
-        let project_scans = futures::future::join_all(projects.into_iter().map(|candidate_project| async move {
-            let mut local_warnings = Vec::new();
-            let mut local_blockers = Vec::new();
-            let Some(candidate_dir) = resolve_project_root(&self.db_option, &candidate_project)
-            else {
-                let message =
-                    format!("无法解析闭包项目目录（不在 MDB 闭包里或未定位）: {candidate_project}");
-                local_warnings.push(message.clone());
-                local_blockers.push(
-                    crate::data_interface::initialization_phase::PhaseBlocker::new(
-                        crate::data_interface::initialization_phase::DataPhase::Meta,
-                        message,
+        let project_scans =
+            futures::future::join_all(projects.into_iter().map(|candidate_project| async move {
+                let mut local_warnings = Vec::new();
+                let mut local_blockers = Vec::new();
+                let Some(candidate_dir) = resolve_project_root(&self.db_option, &candidate_project)
+                else {
+                    let message = format!(
+                        "无法解析闭包项目目录（不在 MDB 闭包里或未定位）: {candidate_project}"
+                    );
+                    local_warnings.push(message.clone());
+                    local_blockers.push(
+                        crate::data_interface::initialization_phase::PhaseBlocker::new(
+                            crate::data_interface::initialization_phase::DataPhase::Meta,
+                            message,
+                        )
+                        .with_project(candidate_project),
+                    );
+                    return (local_warnings, local_blockers, IndexMap::new());
+                };
+                let check_dir = candidate_dir.clone();
+                let dir_exists =
+                    crate::data_interface::increment_manager::remote_io(move || check_dir.exists())
+                        .await;
+                if !dir_exists {
+                    let message = format!("闭包项目目录不存在: {}", candidate_dir.display());
+                    local_warnings.push(message.clone());
+                    local_blockers.push(
+                        crate::data_interface::initialization_phase::PhaseBlocker::new(
+                            crate::data_interface::initialization_phase::DataPhase::Meta,
+                            message,
+                        )
+                        .with_project(candidate_project),
+                    );
+                    return (local_warnings, local_blockers, IndexMap::new());
+                }
+                let mut ignored_out_of_scope = Vec::new();
+                let mut project_duplicates = BTreeMap::new();
+                let scanned = self
+                    .scan_project_candidates(
+                        &candidate_project,
+                        &candidate_dir,
+                        scope,
+                        &mut local_warnings,
+                        &mut ignored_out_of_scope,
+                        &mut project_duplicates,
                     )
-                    .with_project(candidate_project),
-                );
-                return (local_warnings, local_blockers, IndexMap::new());
-            };
-            let check_dir = candidate_dir.clone();
-            let dir_exists = crate::data_interface::increment_manager::remote_io(move || {
-                check_dir.exists()
-            })
+                    .await;
+                (local_warnings, local_blockers, scanned)
+            }))
             .await;
-            if !dir_exists {
-                let message = format!("闭包项目目录不存在: {}", candidate_dir.display());
-                local_warnings.push(message.clone());
-                local_blockers.push(
-                    crate::data_interface::initialization_phase::PhaseBlocker::new(
-                        crate::data_interface::initialization_phase::DataPhase::Meta,
-                        message,
-                    )
-                    .with_project(candidate_project),
-                );
-                return (local_warnings, local_blockers, IndexMap::new());
-            }
-            let mut ignored_out_of_scope = Vec::new();
-            let mut project_duplicates = BTreeMap::new();
-            let scanned = self
-                .scan_project_candidates(
-                    &candidate_project,
-                    &candidate_dir,
-                    scope,
-                    &mut local_warnings,
-                    &mut ignored_out_of_scope,
-                    &mut project_duplicates,
-                )
-                .await;
-            (local_warnings, local_blockers, scanned)
-        }))
-        .await;
 
         let mut by_dbnum: IndexMap<u32, Vec<FileCandidate>> = IndexMap::new();
         let mut blockers = Vec::new();
@@ -4986,10 +5015,7 @@ impl AiosDBManager {
                 if !is_candidate_db_file(path) {
                     continue;
                 }
-                let Some(file_name) = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .map(str::to_owned)
+                let Some(file_name) = path.file_name().and_then(|s| s.to_str()).map(str::to_owned)
                 else {
                     continue;
                 };
@@ -5113,18 +5139,21 @@ impl AiosDBManager {
                 }
             };
 
-            by_dbnum.entry(entry.db_no).or_default().push(FileCandidate {
-                project: project.to_string(),
-                path: entry.path,
-                file_name: entry.file_name,
-                db_type: entry.db_type,
-                db_num: entry.db_no,
-                file_latest_sesno,
-                file_size: entry.file_size,
-                file_modified_at: entry.file_modified_at,
-                frozen: None,
-                extract_parent: None,
-            });
+            by_dbnum
+                .entry(entry.db_no)
+                .or_default()
+                .push(FileCandidate {
+                    project: project.to_string(),
+                    path: entry.path,
+                    file_name: entry.file_name,
+                    db_type: entry.db_type,
+                    db_num: entry.db_no,
+                    file_latest_sesno,
+                    file_size: entry.file_size,
+                    file_modified_at: entry.file_modified_at,
+                    frozen: None,
+                    extract_parent: None,
+                });
         }
 
         let (collapsed, collapsed_dups) =
@@ -5322,6 +5351,41 @@ impl AiosDBManager {
                         // 窗口规划器的产物。legacy「预览自己复刻 PE 分区序列」那条路随 S4 / Q5
                         // 退役（2026-09-08）——数据面只有 e3d-io 一条读路由，没有可选的东西。
                         let base_sesno = pending_range.start().saturating_sub(1) as u32;
+                        // MERGE CHANGES（INC-T04）：左端可能是被并掉、链上不再留存的会话。这样的库
+                        // 执行时会判整库重建（`merged_watermark_wipe_reason`，审核 N1），不走增量窗口。
+                        // 预览不落库，照旧滑到最近的留存会话给一份近似的变化清单，并把这件事说出来。
+                        let chain =
+                            crate::data_interface::db_file_header::session_chain(&cand.path);
+                        match &chain {
+                            Ok(chain) => {
+                                let sesnos: Vec<u32> =
+                                    chain.iter().map(|stamp| stamp.sesno).collect();
+                                if let Some(reason) = merged_watermark_wipe_reason(
+                                    &sesnos,
+                                    i64::from(applied),
+                                    None,
+                                    i64::from(cand.file_latest_sesno),
+                                ) {
+                                    warnings.push(format!(
+                                        "dbnum={}: {reason}，执行时会整库清空重建；\
+                                         下面的变化清单从最近的留存会话算起，仅供参考",
+                                        cand.db_num
+                                    ));
+                                }
+                            }
+                            Err(error) => warnings.push(format!(
+                                "dbnum={}: 读会话链失败，预览按原左端开窗: {error:#}",
+                                cand.db_num
+                            )),
+                        }
+                        let base_sesno = chain
+                            .ok()
+                            .and_then(|chain| {
+                                crate::data_interface::e3d_collector::retained_sesno_at_or_before(
+                                    &chain, base_sesno,
+                                )
+                            })
+                            .unwrap_or(base_sesno);
                         let target_sesno = *pending_range.end() as u32;
                         let model_plan = crate::data_interface::window_root_plan::
                             build_effective_model_update_plan(
@@ -6311,6 +6375,8 @@ impl AiosDBManager {
         // （`reinit_requested`，随 `Reinitialize` 行从入队一路带到这里）且冻结点复核
         // **没有任何异常**时也清库。身份歧义照旧 Skipped，人要求也不放宽；三格判定
         // 收在纯函数 [`reinit_wipe_decision`] 里，测试钉着。
+        // 冻结点读到的会话链，只在走增量窗口那一格读。下面回执里的模型左端要落到它上面。
+        let mut chain_sesnos: Option<Vec<u32>> = None;
         let wipe_reason = match reinit_wipe_decision(
             reinit_requested,
             verdict.block_reason(),
@@ -6321,7 +6387,26 @@ impl AiosDBManager {
         ) {
             ReinitWipeDecision::Skip(reason) => return skipped(reason),
             ReinitWipeDecision::Wipe(reason) => Some(reason),
-            ReinitWipeDecision::Proceed => None,
+            // 没有异常、也没人要求重新解析：再看水位会话还在不在链上（审核 N1）。
+            // 读不出会话链就不判，后面开窗读的是同一份链，自己会报错。
+            ReinitWipeDecision::Proceed => {
+                let chain_path = cand.path.clone();
+                let chain = crate::data_interface::increment_manager::remote_io(move || {
+                    crate::data_interface::db_file_header::session_chain(&chain_path)
+                })
+                .await;
+                chain_sesnos = chain
+                    .ok()
+                    .map(|chain| chain.iter().map(|stamp| stamp.sesno).collect());
+                chain_sesnos.as_deref().and_then(|sesnos| {
+                    merged_watermark_wipe_reason(
+                        sesnos,
+                        i64::from(applied),
+                        model_floor.map(i64::from),
+                        i64::from(cand.file_latest_sesno),
+                    )
+                })
+            }
         };
         if let Some(reason) = wipe_reason {
             Self::stage(
@@ -6651,13 +6736,28 @@ impl AiosDBManager {
             modified_elements: 0,
             deleted_elements: 0,
             credential_advance: None,
-            // 这一窗的模型左端随批次带下去（ADR-092 D1）——与 `apply_one` 内部对
-            // 同一对输入算出的 `base_sesno` 逐位相同；收尾的连续性闸靠它判该不该盖。
+            // 这一窗的模型左端随批次带下去（ADR-092 D1），收尾的连续性闸靠它判该不该盖。它与
+            // `apply_one` 开窗用的基锚是同一个值：两处都过 `model_plan_base_on_chain`（审核 N5）。
+            // 要取落到会话链上之后的值：窗口左端之前隔着被 MERGE CHANGES 并掉的一段时，算术上的
+            // `start - 1` 不在链上，实际基锚是水位所在的留存会话，拿算术值去比会白白拒盖。
+            // 链没读到、或落后的模型水位不在链上（`apply_one` 会报错停下）时退回算术值。
             model_base_sesno: Some(
-                crate::data_interface::increment_pipeline::model_plan_base_sesno(
-                    *plan.range.start(),
-                    model_floor,
-                ) as i32,
+                chain_sesnos
+                    .as_deref()
+                    .and_then(|chain| {
+                        crate::data_interface::increment_pipeline::model_plan_base_on_chain(
+                            chain,
+                            *plan.range.start(),
+                            model_floor,
+                        )
+                        .ok()
+                    })
+                    .unwrap_or_else(|| {
+                        crate::data_interface::increment_pipeline::model_plan_base_sesno(
+                            *plan.range.start(),
+                            model_floor,
+                        )
+                    }) as i32,
             ),
         };
 
@@ -7827,8 +7927,14 @@ mod tests {
         let undeclared = exclusion_of(&scope, "DESI", 8000);
         assert_eq!(undeclared.reason, "not_declared_by_mdb");
         assert!(undeclared.detail.contains("/ALL"), "{}", undeclared.detail);
-        assert_eq!(exclusion_of(&scope, "CATA", 7000).reason, "db_type_not_ingested");
-        assert_eq!(exclusion_of(&scope, "", 5052).reason, "db_type_not_ingested");
+        assert_eq!(
+            exclusion_of(&scope, "CATA", 7000).reason,
+            "db_type_not_ingested"
+        );
+        assert_eq!(
+            exclusion_of(&scope, "", 5052).reason,
+            "db_type_not_ingested"
+        );
         // 三道门都放行还被挡在外面，只剩跨项目那两道过滤。
         let foreign = exclusion_of(&scope, "DESI", 7997);
         assert_eq!(foreign.reason, "foreign_project");
@@ -7870,13 +7976,19 @@ mod tests {
         };
         let stored = (739, 20_938_752);
         // 当前 MDB 的成员：认成员绑定那份文件此刻的头，哪怕这一趟也扫到了它。
-        assert_eq!(reported_file_facts(Some(&member), None, stored), (748, 21_344_256));
+        assert_eq!(
+            reported_file_facts(Some(&member), None, stored),
+            (748, 21_344_256)
+        );
         assert_eq!(
             reported_file_facts(Some(&member), Some((747, 21_000_000)), stored),
             (748, 21_344_256)
         );
         // 不是成员、但这一趟扫到了（目录库、系统库、补充名单里的库）：认刚扫到的。
-        assert_eq!(reported_file_facts(None, Some((27, 4_096)), (25, 2_048)), (27, 4_096));
+        assert_eq!(
+            reported_file_facts(None, Some((27, 4_096)), (25, 2_048)),
+            (27, 4_096)
+        );
         // 两头都没有：只剩登记表里的观察值可报。
         assert_eq!(reported_file_facts(None, None, stored), stored);
     }
@@ -8463,6 +8575,44 @@ mod tests {
                 && !enqueue_body.contains("wipe_dbnum_for_reinit_on("),
             "手动入队路径不得清库（清库归 worker 执行体）: {enqueue_body}"
         );
+    }
+
+    /// 审核 N1：水位落在被 MERGE CHANGES 并掉的会话上时，冻结点要判整库重建。
+    ///
+    /// 链取 ams7741 的真实形状：留存 1、2、76..91，3..75 被并进 76。
+    #[test]
+    fn a_watermark_on_a_merged_session_asks_for_a_wipe() {
+        let chain: Vec<u32> = [1, 2].into_iter().chain(76..=91).collect();
+
+        // 数据水位被并掉：重建。
+        let reason =
+            merged_watermark_wipe_reason(&chain, 75, None, 91).expect("数据水位 75 不在链上");
+        assert!(reason.contains("数据水位 75"), "{reason}");
+        // 数据水位在链上、落后的模型水位被并掉：也重建。
+        let reason = merged_watermark_wipe_reason(&chain, 77, Some(75), 91)
+            .expect("模型水位 75 不在链上");
+        assert!(reason.contains("模型水位 75"), "{reason}");
+
+        // 两枚水位都在链上：照常走增量窗口。链上有缺口本身不算异常。
+        assert_eq!(merged_watermark_wipe_reason(&chain, 2, None, 91), None);
+        assert_eq!(merged_watermark_wipe_reason(&chain, 77, Some(76), 91), None);
+        // 模型水位没落后、或还没盖过章：不看它。
+        assert_eq!(merged_watermark_wipe_reason(&chain, 77, Some(77), 91), None);
+        assert_eq!(merged_watermark_wipe_reason(&chain, 77, Some(0), 91), None);
+        // 没有待应用的会话：不开窗，不判。
+        assert_eq!(merged_watermark_wipe_reason(&chain, 75, None, 75), None);
+        assert_eq!(merged_watermark_wipe_reason(&chain, 0, None, 91), None);
+
+        // 接线钉：执行体在清库之前问过这条判据。
+        let body = include_str!("manual_update.rs")
+            .split_once("pub(crate) async fn execute_one_dbnum(")
+            .expect("execute_one_dbnum must exist")
+            .1;
+        let asked = body
+            .find("merged_watermark_wipe_reason(")
+            .expect("执行体必须问水位在不在链上");
+        let wipe = body.find("wipe_dbnum_for_reinit_on(").expect("wipe");
+        assert!(asked < wipe, "先判水位在不在链上，再清库");
     }
 
     /// 2026-09-10 重新计算契约 C2：冻结点清库的三格裁决。人工请求只在「无异常」那一格说话——
@@ -11638,8 +11788,14 @@ mod tests {
         );
 
         // Sesno cache: miss -> hit (both with hint_stamp and metadata lookup).
-        assert_eq!(read_candidate_sesno_cached(&db_path, p1.stamp), Ok((7, false)));
-        assert_eq!(read_candidate_sesno_cached(&db_path, p1.stamp), Ok((7, true)));
+        assert_eq!(
+            read_candidate_sesno_cached(&db_path, p1.stamp),
+            Ok((7, false))
+        );
+        assert_eq!(
+            read_candidate_sesno_cached(&db_path, p1.stamp),
+            Ok((7, true))
+        );
         assert_eq!(read_candidate_sesno_cached(&db_path, None), Ok((7, true)));
 
         // Length + mtime change (E3D append) invalidates both header and sesno caches.
@@ -11648,8 +11804,14 @@ mod tests {
         let p3 = read_candidate_header_cached(&db_path);
         assert!(!p3.cache_hit, "len change must invalidate header cache");
         assert_eq!(p3.file_size, 1280);
-        assert_eq!(read_candidate_sesno_cached(&db_path, p3.stamp), Ok((8, false)));
-        assert_eq!(read_candidate_sesno_cached(&db_path, p3.stamp), Ok((8, true)));
+        assert_eq!(
+            read_candidate_sesno_cached(&db_path, p3.stamp),
+            Ok((8, false))
+        );
+        assert_eq!(
+            read_candidate_sesno_cached(&db_path, p3.stamp),
+            Ok((8, true))
+        );
 
         // Same-length mtime-only change invalidates both caches cleanly.
         clock += Duration::from_secs(2);
@@ -11660,8 +11822,14 @@ mod tests {
             p4.info.as_ref().map(|i| (i.db_type.as_str(), i.db_no)),
             Some(("ISOD", 8000))
         );
-        assert_eq!(read_candidate_sesno_cached(&db_path, p4.stamp), Ok((9, false)));
-        assert_eq!(read_candidate_sesno_cached(&db_path, p4.stamp), Ok((9, true)));
+        assert_eq!(
+            read_candidate_sesno_cached(&db_path, p4.stamp),
+            Ok((9, false))
+        );
+        assert_eq!(
+            read_candidate_sesno_cached(&db_path, p4.stamp),
+            Ok((9, true))
+        );
 
         // Truncating/corrupting file invalidates sesno cache and cleans up stale entry.
         clock += Duration::from_secs(2);

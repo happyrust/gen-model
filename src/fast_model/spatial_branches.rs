@@ -429,6 +429,7 @@ mod tests {
                     model_target: None,
                     manifest_hash: "branches".into(),
                     geometry_count: boxes.len(),
+                    published_line_count: 0,
                     published_via: "regen".into(),
                     room: None,
                 },

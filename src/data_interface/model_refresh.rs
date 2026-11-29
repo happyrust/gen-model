@@ -710,9 +710,13 @@ impl ModelRefreshPolicy {
             .source_sesno
             .context("generation report carries no source session; cannot write through")?;
         let (file, db_type) = service.source_pin(dbnum)?;
-        let schema = crate::data_interface::direct_store::DirectSchema::open_from_env()?;
-        let set =
-            crate::data_interface::e3d_collector::open_pinned_set(&schema, &file, &db_type, sesno)?;
+        let schema = crate::data_interface::direct_store::DirectSchema::shared()?;
+        let set = crate::data_interface::e3d_collector::open_pinned_set(
+            schema.as_ref(),
+            &file,
+            &db_type,
+            sesno,
+        )?;
         let source = crate::data_interface::read_through::ReadThroughSource { dbnum, file, sesno };
         Ok((set, source))
     }

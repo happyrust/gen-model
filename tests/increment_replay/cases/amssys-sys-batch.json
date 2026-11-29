@@ -1,0 +1,27 @@
+{
+  "name": "amssys-sys-batch",
+  "budget_gate": true,
+  "registry": [
+    "INC-I03"
+  ],
+  "_doc": "INC-I03（SYS 批次只多一个 DBMDAT 会话 ≤2s）：真 SYST 库 amssys（live 文件，1456 会话链）末窗 1455→1456。meta 批次无模型半边（room_half_applies 已跳常驻房间重建——GitHub #69 修复后，2026-11-17 实测 room_*=0）；SYS 批次总耗时 620ms 钉进 sys_batch_ms 预算门（≤2000ms，required）。附带修好两个真缺陷：meta 库模型覆盖门早退（watch 收窄到 SYST 时凭证检查永假）+ harness /dbnums 缺席时水位表兜底。",
+  "dbnum": 8191,
+  "db_file": "AvevaMarineSample/ams000/amssys",
+  "fixture_dir": "tests/fixtures/sessions/amssys-one-session-chain",
+  "start": 1455,
+  "init": {
+    "to": 1455
+  },
+  "steps": [
+    {
+      "to": 1456,
+      "timeout_secs": 300,
+      "task_state": "succeeded",
+      "unit_count": 0,
+      "warnings_contain": [
+        "added=0 deleted=0 modified=1",
+        "基会话=1455"
+      ]
+    }
+  ]
+}

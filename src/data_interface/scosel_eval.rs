@@ -19,6 +19,8 @@
 //! * `start_subscript != 1`、`end_subscript <= 0`、`int_qualifier != 0` 或 `wrt != AttributeWrt::None`
 //!   均记 [`EvalIssueKind::UnsupportedQualifier`] 并返回空集，不静默误算。
 //! * `301` 是 OR（并集）、`302` 是 AND（交集）。
+//! * `1306` / `1307`（After / Before）是字符串函数，返回子串，不能当布尔谓词。
+//!   纯文本截取走 [`eval_text`]；放在条件位置上仍记 [`EvalIssueKind::UnsupportedOp`]。
 
 use std::collections::HashSet;
 
@@ -67,7 +69,8 @@ pub enum EvalIssueKind {
     UnsupportedAttribute,
     /// 限定/切片形状认不出：非 `[2, <noun>, 6]` 的 `OF`、非默认下标切片、非 0 整数限定符、或非空 `WRT`。
     UnsupportedQualifier,
-    /// 操作符/操作数形状算不了：`Before(..)`、裸 `Attr` / 裸 `Text` 当条件。
+    /// 操作符/操作数形状算不了：`After` / `Before` 当布尔谓词、裸 `Attr` / 裸 `Text` 当条件，
+    /// 或纯文本截取的两侧不是文本。
     UnsupportedOp,
     /// 属性值是 hunk（`RawWords`），原文不在 AST 里，做不了全串相等比较。
     HunkValue,
@@ -118,12 +121,17 @@ fn eval_expr(
             let right = eval_expr(rhs, class_noun, scope, issues);
             left.intersection(&right).copied().collect()
         }
-        ScoselExpr::Before(lhs, rhs) => {
-            // 27 条真实样本里一个都没有（它们是等值分组，不是前缀分组），首版不实现求值。
+        ScoselExpr::After(lhs, rhs) | ScoselExpr::Before(lhs, rhs) => {
+            // 返回子串，不是布尔谓词。纯文本截取走 `eval_text`，不能在这里当成命中条件。
+            let name = if matches!(expr, ScoselExpr::After(..)) {
+                "After"
+            } else {
+                "Before"
+            };
             issues.push(EvalIssue {
                 kind: EvalIssueKind::UnsupportedOp,
                 detail: format!(
-                    "Before(..) 未实现求值：{} vs {}",
+                    "{name} 返回子串，不能当布尔谓词：{} vs {}",
                     describe(lhs),
                     describe(rhs)
                 ),
@@ -139,6 +147,49 @@ fn eval_expr(
             HashSet::new()
         }
     }
+}
+
+/// 对纯文本求 `1306`（After）/ `1307`（Before）的子串。
+///
+/// IDA `getTreeStringFunctions`：`1306` 取 b 之后，`1307` 取 b 之前，都返回子串。
+/// 操作数是栈上已有的两个值（各 1 个 opcode 字，弹 2 压 1）。这里只接受两侧都能
+/// 归约成 [`ScoselExpr::Text`] 的表达式：在左侧里找右侧的第一次出现（区分大小写、
+/// 不裁空白，按 Unicode 标量序列）。找到则 After 取匹配之后、Before 取匹配之前，
+/// 分隔串本身不留在结果里。分隔串没出现时不猜结果，记 [`EvalIssueKind::UnsupportedOp`]。
+/// 属性、比较、逻辑运算同样报这个错。
+pub fn eval_text(expr: &ScoselExpr) -> Result<String, EvalIssue> {
+    match expr {
+        ScoselExpr::Text(text) => Ok(text.clone()),
+        ScoselExpr::After(lhs, rhs) => cut_text(lhs, rhs, true),
+        ScoselExpr::Before(lhs, rhs) => cut_text(lhs, rhs, false),
+        other => Err(EvalIssue {
+            kind: EvalIssueKind::UnsupportedOp,
+            detail: format!(
+                "纯文本截取只认 Text、After、Before，遇到 {}",
+                describe(other)
+            ),
+        }),
+    }
+}
+
+/// `after` 为真时取分隔串之后，否则取之前。
+fn cut_text(lhs: &ScoselExpr, rhs: &ScoselExpr, after: bool) -> Result<String, EvalIssue> {
+    let haystack = eval_text(lhs)?;
+    let needle = eval_text(rhs)?;
+    let Some(at) = haystack.find(&needle) else {
+        return Err(EvalIssue {
+            kind: EvalIssueKind::UnsupportedOp,
+            detail: format!(
+                "纯文本 {haystack:?} 里没有分隔串 {needle:?}，IDA 没给缺席时的截取结果"
+            ),
+        });
+    };
+    let end = at + needle.len();
+    Ok(if after {
+        haystack[end..].to_string()
+    } else {
+        haystack[..at].to_string()
+    })
 }
 
 /// `StrEq` 的求值：文本全串相等 + noun 限定取交。
@@ -272,6 +323,7 @@ fn describe(expr: &ScoselExpr) -> String {
             )
         }
         ScoselExpr::Text(text) => format!("Text({text:?})"),
+        ScoselExpr::After(..) => "After(..)".to_string(),
         ScoselExpr::Before(..) => "Before(..)".to_string(),
         ScoselExpr::StrEq(..) => "StrEq(..)".to_string(),
         ScoselExpr::Or(..) => "Or(..)".to_string(),
@@ -845,6 +897,77 @@ mod tests {
 
         let exact = evaluate(&desc_rule(ZONE, "AREA01PIPE"), &scope);
         assert_eq!(exact.members, vec![RefU64(11)], "逐字相同的原文要命中");
+
+        let spaced = evaluate(&desc_rule(ZONE, "AREA01PIPE "), &scope);
+        assert!(spaced.members.is_empty(), "尾部多一个空格不是同一串");
+        assert!(
+            spaced.unsupported.is_empty(),
+            "尾空格不同是「没命中」，不是「算不出来」"
+        );
+        assert_eq!(
+            scope.asked.borrow().last().map(|(_, text)| text.as_str()),
+            Some("AREA01PIPE "),
+            "尾部空格必须原样交给 scope，不得裁掉"
+        );
+    }
+
+    /// `1306`：纯文本 After 取分隔串之后，区分大小写、保留分隔串两侧的空格。
+    #[test]
+    fn after_on_plain_text_takes_the_suffix_past_the_delimiter() {
+        let cut = ScoselExpr::After(
+            Box::new(ScoselExpr::Text("AREA01-PIPE ".to_string())),
+            Box::new(ScoselExpr::Text("-".to_string())),
+        );
+        assert_eq!(eval_text(&cut).unwrap(), "PIPE ");
+
+        let missed_case = eval_text(&ScoselExpr::After(
+            Box::new(ScoselExpr::Text("ABC".to_string())),
+            Box::new(ScoselExpr::Text("b".to_string())),
+        ))
+        .unwrap_err();
+        assert_eq!(missed_case.kind, EvalIssueKind::UnsupportedOp);
+        assert!(
+            missed_case.detail.contains("ABC") && missed_case.detail.contains("\"b\""),
+            "大小写不同应报「没找到 b」，不得折成 C：{}",
+            missed_case.detail
+        );
+
+        let outcome = evaluate(
+            &ScoselRule {
+                class_noun: ZONE,
+                filter: cut,
+            },
+            &FixtureScope::default(),
+        );
+        assert!(outcome.members.is_empty());
+        assert_eq!(kinds(&outcome), vec![EvalIssueKind::UnsupportedOp]);
+    }
+
+    /// `1307`：纯文本 Before 取分隔串之前；分隔串不在（含大小写不同）时报错，不另造一截。
+    #[test]
+    fn before_on_plain_text_takes_the_prefix_up_to_the_delimiter() {
+        let cut = ScoselExpr::Before(
+            Box::new(ScoselExpr::Text("AREA01 PIPE".to_string())),
+            Box::new(ScoselExpr::Text(" PIPE".to_string())),
+        );
+        assert_eq!(eval_text(&cut).unwrap(), "AREA01");
+
+        let missed_case = eval_text(&ScoselExpr::Before(
+            Box::new(ScoselExpr::Text("ABC".to_string())),
+            Box::new(ScoselExpr::Text("b".to_string())),
+        ))
+        .unwrap_err();
+        assert_eq!(missed_case.kind, EvalIssueKind::UnsupportedOp);
+
+        let outcome = evaluate(
+            &ScoselRule {
+                class_noun: ZONE,
+                filter: cut,
+            },
+            &FixtureScope::default(),
+        );
+        assert!(outcome.members.is_empty());
+        assert_eq!(kinds(&outcome), vec![EvalIssueKind::UnsupportedOp]);
     }
 
     /// `DESC` 的 hash 必须与真库 hash 表一致（`library/scosel-semantics.md` §4）。
