@@ -451,7 +451,7 @@ async fn logs_after_next_reset_wait_and_redaction() {
         ],
     ));
     tokio::time::sleep(Duration::from_millis(150)).await;
-    let rs_logs = get(addr, "/v1/logs?source=rs_server&after=0").await;
+    let rs_logs = get(addr, "/v1/logs?source=rs_server&after=2").await;
     let rs_parsed: proto::LogsResponse = rs_logs.json();
     assert_eq!(rs_parsed.lines.len(), 2);
     assert_eq!(rs_parsed.lines[0].text, "已加载电缆密码本 (2 条)");

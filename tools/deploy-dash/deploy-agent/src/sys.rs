@@ -39,6 +39,8 @@ pub struct InstanceGuard {
     /// Global、Local 两个；建不了 Global 时只有 Local；会话 0 里只有 Global。
     #[cfg(windows)]
     handles: Vec<*mut std::ffi::c_void>,
+    #[cfg(not(windows))]
+    _files: Vec<std::fs::File>,
     note: Option<String>,
 }
 
@@ -228,18 +230,35 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    use std::path::Path;
+    use std::fs::{File, OpenOptions, TryLockError};
+    use std::path::{Path, PathBuf};
 
     use super::{InstanceGuard, InstanceNames};
 
-    pub fn acquire(_names: &InstanceNames) -> std::io::Result<Option<InstanceGuard>> {
-        Ok(Some(InstanceGuard { note: None }))
+    fn lock_path(dir: &Path, name: &str) -> PathBuf {
+        let clean: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        dir.join(format!("{clean}.lock"))
+    }
+
+    pub fn acquire(names: &InstanceNames) -> std::io::Result<Option<InstanceGuard>> {
+        let dir = std::env::temp_dir().join("aios-deploy-dash-locks");
+        std::fs::create_dir_all(&dir)?;
+        let mut files = Vec::with_capacity(2);
+        for name in [&names.global, &names.local] {
+            let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path(&dir, name))?;
+            match file.try_lock() {
+                Ok(()) => files.push(file),
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(e)) => return Err(e),
+            }
+        }
+        Ok(Some(InstanceGuard { _files: files, note: None }))
     }
 
     /// `stack.sh` 起停时在这个文件上拿着一把独占的 flock。这里只读打开、试着拿同一把锁，拿到马上放掉；
     /// 别人拿着的时候回 WouldBlock。
     pub fn open_exclusive(path: &Path) -> std::io::Result<()> {
-        let file = std::fs::File::open(path)?;
+        let file = File::open(path)?;
         file.try_lock().map_err(std::io::Error::from)?;
         let _ = file.unlock();
         Ok(())
@@ -250,7 +269,7 @@ mod imp {
     }
 
     pub fn current_user() -> Option<String> {
-        None
+        std::env::var("USER").ok().or_else(|| std::env::var("LOGNAME").ok()).filter(|s| !s.is_empty())
     }
 
     pub fn is_network_drive(_letter: char) -> bool {

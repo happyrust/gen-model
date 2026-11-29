@@ -2308,6 +2308,7 @@ mod tests {
         let _ = fs::remove_dir_all(&outside);
     }
 
+    #[cfg(windows)]
     #[test]
     fn apply_upgrade_handles_dependents_keeps_stage_on_fail_and_deletes_unbacked_new_target() {
         let root = fresh_dir("deps-fail");
@@ -2394,6 +2395,7 @@ function Stop-Stack($m, $c) { throw $m }
         let _ = fs::remove_dir_all(&root2);
     }
 
+    #[cfg(windows)]
     #[test]
     fn busy_query_gets_the_answer_down_would_get() {
         use crate::stack_cli::BusyCheck;
@@ -2439,6 +2441,7 @@ function Get-BackendBusy($c) {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(windows)]
     #[test]
     fn busy_backend_refuses_before_any_service_is_stopped() {
         let root = fresh_dir("busy-gate");
@@ -2680,6 +2683,7 @@ function Stop-Stack($m, $c) { $ex = New-Object System.Exception -ArgumentList $m
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(windows)]
     #[test]
     fn failed_start_leaves_the_backup_as_it_was() {
         let root = fresh_dir("keep-backup-start");
@@ -2735,6 +2739,7 @@ function Stop-Stack($m, $c) { $ex = New-Object System.Exception -ArgumentList $m
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(windows)]
     #[test]
     fn failed_backup_step_starts_what_it_stopped() {
         let root = fresh_dir("backup-step-fail");
@@ -2757,6 +2762,7 @@ function Stop-Stack($m, $c) { $ex = New-Object System.Exception -ArgumentList $m
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(windows)]
     #[test]
     fn frontend_candidate_without_mount_point_is_refused_before_anything_stops() {
         let root = fresh_dir("fe-precheck");
