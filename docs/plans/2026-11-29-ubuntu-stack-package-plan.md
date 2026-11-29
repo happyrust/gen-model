@@ -2,7 +2,7 @@
 
 把 Windows 的离线安装包（入口 `stack.ps1` 加部署面板）扩展为原生支持 Ubuntu 24.04（`x86_64`）的离线包，
 部署到 `123.57.182.243` 并排完成服务编排、面板监控与 `AvevaMarineSample` 外部流程三维校审验收。
-后续运维增强统一收口至总控 Issue **#430** 及子单 **#431–#436、#438**，本阶段成果通过 PR **#437** 合入。
+后续运维增强统一收口至总控 Issue **#430** 及子单 **#431–#436、#451**，本阶段成果通过 PR **#437** 合入。
 
 ## 完成标准与达成结果
 
@@ -36,7 +36,7 @@
 - [x] **#434** — `stack(linux)`：补齐 `init`、`rooms-rebuild`、`status` 房间与库版本明细、游离进程认领及原地解压升级验证（PR #437）
 - [ ] **#435**（`ready-for-agent`，无前置阻塞）— `stack(linux)`：编译 Linux 版 `rs-server` 并接入 `stack.sh` 编排与离线安装包
 - [ ] **#436**（`ready-for-agent`，无前置阻塞）— `deploy-dash(linux)`：补齐 `systemd` 开机自启安装与 `tar.gz` / 单服务在线升级回滚支持
-- [ ] **#438**（`ready-for-agent`，无前置阻塞）— `deploy-dash(linux)`：新建多站点（`POST /v1/sites`）保留可执行文件权限并在 Ubuntu 验证双站点并排隔离
+- [ ] **#451**（`ready-for-agent`，无前置阻塞）— `deploy-dash(linux)`：新建多站点（`POST /v1/sites`）保留可执行文件权限并在 Ubuntu 验证双站点并排隔离
 
 ## 产物与证据索引
 
