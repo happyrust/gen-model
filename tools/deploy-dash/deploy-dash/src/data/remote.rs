@@ -19,6 +19,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -28,7 +29,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deploy_dash_proto as proto;
 use proto::{JobKindName, JobState, LogSourceName};
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+
+#[cfg(not(windows))]
+use crate::winsys::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CommandExt};
 
 use crate::data::{Command, Fault, Fixture, StackDriver};
 use crate::events::{LogLevel, LogLine, LogSource, NoticeKind, UiEvent, guess_level};
