@@ -33,6 +33,13 @@
 - nginx：Ubuntu 自带的 `/usr/sbin/nginx`（1.24.0）拷进包里的 `bin/nginx/`，旁边放 `conf/mime.types`，能用。
 - jq 1.8.2 的静态程序放在 `bin/jq`（官方发布页的校验值核对过）。
 
+- 校审验收的演练（11-30）：把 TEST 包解到全新目录起起来（端口 18009 / 18022 / 13100，只听本机，限内存 3 GB，空库），
+  从本机经 SSH 隧道访问包里的前端，跑 plant3d-web 的 `scripts/online-review-acceptance.mjs`：
+  `smoke` 2/2、`tc1` 20/20、`tc2` 33/33、`resave` 23/23 步全过，三张单都走到 approved。nginx 记录里没有 5xx。
+  404 有两种：`/api/v1/node/model-status`（0.1.44 的后端没有这个接口）和 `/review/config/model-display.config.json`
+  （前端在嵌入页下按相对路径取配置，包里的 nginx 规则对找不到的 JSON 回 404；Windows 包是同一套规则）。
+  这说明验收的跑法在 Linux 的包上走得通。它用的是 0.1.44 的后端，不能代替 0.1.56 的验收。
+
 这些试验用的后端都是服务器上现成的 0.1.44 Linux 版。0.1.56 的 Linux 版还没有。
 
 ## 设计决定
@@ -115,7 +122,11 @@
 
 - [ ] 并排部署：新目录、端口 18009 / 18022 / 13100、`loopback_only = true`、`protect_ports` 列上现有服务的端口、
       用 `systemd-run --scope -p MemoryMax=…` 限内存，工程用 `/data/plant-stack-dev/e3d` 这份副本。不碰现有的库和 60 张校审单。
-- [ ] 从本机经 SSH 隧道访问，跑 plant3d-web 的 `verify-plant3d-web` 技能：只读旅程，再跑建单旅程 tc1、tc2、resave（这套是独立的库，可以写）。
+- [ ] 从本机经 SSH 隧道访问（`ssh -N -L 43100:127.0.0.1:13100 root@<服务器>`），在 plant3d-web 的检出里设 `P3D_BASE=http://127.0.0.1:43100`、
+      `P3D_BROWSER_CHANNEL=chrome`，跑 `node scripts/online-review-acceptance.mjs smoke`，再跑 `tc1`、`tc2`、`resave`（这套是独立的库，可以写）。
+      这样测到的是包里自己的前端。用 0.1.44 的后端演练过一遍，全过（见上面）。
+- [ ] 定包里带哪一版前端。r11 的前端是 `5034e4d0`，不含 11-29 合进 plant3d-web `main` 的四处校审修复（`42af59c0`）。
+      打包脚本只认和 Windows 包一致的前端：要带新前端，得先出一版新的 Windows 包。
 - 验：完成标准的 2、3、4 条。
 
 ### 6. `stack.sh` 补齐（按需）
@@ -125,12 +136,13 @@
 
 ## 服务器上的试验现场
 
-`/data/plant-stack-dev/`，约 5.9 GB，都是这次建的，没有服务在跑：
+`/data/plant-stack-dev/`，约 6.3 GB，都是这次建的，没有服务在跑：
 
 - `e3d/`：样例工程和四个关联工程的副本（5.2 GB）。
 - `proto/`：Linux 程序（surreal、后端 0.1.44、nginx）、r11 包里平台无关的文件和它的 `release.json`。可以直接当打包脚本的 `--from`。
 - `sh2/`、`sh3/`：两次试验的运行目录，里面有 `stack.sh`、配置、日志和空库。
 - `out/`：试打的 TEST 包（`tar.gz`、`.sha256`、`release.json`、打包日志）。
+- `inst-test/`：TEST 包解出来的那一套，校审验收演练用的。库里有演练建的三张 `ACCEPT-20261129-…` 测试单。
 - `dl/`：jq，以及 `scripts/stack/linux/` 的一份副本（含测试）。
 
 要清掉：`rm -rf /data/plant-stack-dev`。现有的 `aios-database`、`aios-surrealdb`、`nginx` 没有动过。
