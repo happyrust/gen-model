@@ -11,15 +11,16 @@
 - 数值没变。服务端实际调用的 170 个 glam 函数（4,699 处）在 glam 0.29.3 与 0.33.12 之间逐位相同。升级本来会让 5 个函数的结果末位变掉（共 15 处调用），这 5 个已按旧算式留在本仓代码里；e3d-model 六个样例库全量生成（70,587 件）的产物与升级前逐字节相同。
 - 连真库的一层在阶段四（2026-11-28）补了：隔离栈上对 AMS `dbnum=7997` 整库重生成，换依赖前后的程序落出的 11 张模型表逐行相同，15,508 个 `.mesh` 没有一个被重写（§2.6）。
 - 2026-11-29 收口（§2.7）：升级分支并进了 GitHub 上最新的 `refactor`（`cb8ae599b`）；nalgebra、rust-ploop-processor 改用 GitHub，aios_core 的 rev 改到了新提交；各仓的升级分支都推到了 GitHub。合并后的树上，除了两类与升级无关的红（本地提交里对未提交代码的引用、GitHub 主线自己带着的 4 条结构测试），各层与合并前相同或更好。还没做的见「交接」。
+- 2026-11-29 下午（§2.8）：e3d-model 的升级分支并进了它的 main（`88be3a7`），六个样例库的产物与 main 逐字节相同；gen-model 的升级分支上补了四个提交（悬空接线、`UpdatePlan` 新字段、4 条结构测试、读取集合），配并好的 e3d-model，CI 离线各层第一次全绿。这一轮的提交只在本地。
 
 ## 各仓的提交
 
 | 仓 | 分支 | 提交（旧 → 新） |
 |---|---|---|
 | old-aios-core | `upgrade/bevy-0.20`，基点 `1d17e36` | `714f560` rkyv 包装；`e3e0766` Transform 入口与两处旧算式；`39d45a3` derive_more / `angle_to`；`f949901` 换依赖；`2a96a2f` nalgebra、rust-ploop-processor 改用 GitHub（2026-11-29） |
-| e3d-model | `upgrade/glam-0.33`，基点 `aa7fc2b` | `629fb5d` `glam_pin`；`711f60b` glam 0.33 |
+| e3d-model | `upgrade/glam-0.33`，基点 `aa7fc2b` | `629fb5d` `glam_pin`；`711f60b` glam 0.33；`88be3a7` 并入 main（`3352bb6`，2026-11-29 下午，未推） |
 | plant-mbd | `upgrade/glam-0.33`，基点 `3dbf13a` | `cdf5de8` glam 版本要求放宽到 0.29–0.33 |
-| gen-model | `upgrade/bevy-0.20`，基点 `b38334d05` | `f4a9a4e7b` 归档金标准；`09840b5b7` 改走 aios_core 入口、数值金标准；`6625d3dee` 换依赖；`06126bd70` rust-ploop-processor；`0cfa4d9ee` 并入 GitHub 的 `refactor`、`f607fdb54` 依赖改用 GitHub（2026-11-29） |
+| gen-model | `upgrade/bevy-0.20`，基点 `b38334d05` | `f4a9a4e7b` 归档金标准；`09840b5b7` 改走 aios_core 入口、数值金标准；`6625d3dee` 换依赖；`06126bd70` rust-ploop-processor；`0cfa4d9ee` 并入 GitHub 的 `refactor`、`f607fdb54` 依赖改用 GitHub（2026-11-29）；`1d5601383` 去掉悬空接线、`382ce5102` `UpdatePlan` 新字段、`ef3182e27` 结构测试、`0e975d865` 读取集合（2026-11-29 下午，未推） |
 | nalgebra（fork；2026-11-29 起在 `github.com/happyrust/nalgebra`） | `glam-0.33` | `b1ac7e0f` 加 `glam033` / `convert-glam033` |
 | rust-ploop-processor（2026-11-29 起在 `github.com/happyrust/rust-ploop-processor`） | `glam-0.33` | `8c54e6e` glam 0.33 |
 
@@ -185,6 +186,37 @@ GitHub 这 212 个提交新增的 Rust 代码（37,754 行）按文本筛过：�
 
 这一步没有做的：没有从合并后的分支编出后端起栈（二进制在提交过的代码上编不出来）；§2.1.1 那 15 个 CI 之外的集成测试（要 `http_api`）没有跑；glam 调用点普查没有在合并后的树上重跑；deploy-dash 的 web-vue 检查没有跑（目录与 GitHub 的相同）。
 
+### 2.8 e3d-model 并入它的 main；gen-model 配上之后 CI 离线各层全绿（2026-11-29 下午）
+
+用户 2026-11-29 下午：「先不管规则检验的分支。先保证我们的库的升级的分值能够正常的合并进来。」选的做法：e3d-model 的升级分支并入本地 main（连同本地没推的 24 个提交），gen-model 去掉悬空接线、配并好的 e3d-model 重跑各层；只在 wt-bevy20 的升级分支上本地提交，各库主线与主目录不动，不推送。查出新问题后用户说「先帮我修复这些问题。」
+
+e3d-model（`upgrade/glam-0.33`）：
+
+- `88be3a7`：本地 main（`3352bb6`，包含 GitHub 上的 main，另有 24 个本地提交；比升级分支多 44 个）并进来。冲突只有 `changelog.md`：取 main 的那份，升级那一节放回最上面。并完相对 main 只多升级本身那 7 个文件。
+- glam 调用点普查（§3.2 的做法，编译器逐处列出）在并好的树上重跑：库加二进制用到 79 个 glam 函数、约 2,500 处调用，两版结果不同的 0 个。main 新代码里的 `inverse` / `determinant` 都在 4×4 矩阵上（两版逐位相同），不用改走 `glam_pin`。
+- 门（`_scripts/e3dmodel-merge-verify.ps1`，每次 cargo 经编译锁）：本地 main 用 glam 0.29 跑对照组，并好的树用 glam 0.33。库测试 969 → 972（多的 3 条是 `glam_pin` 的单测），守卫 20 → 20，clippy 0 → 0 告警，真库测试 1222 / 0 / 17 → 1225 / 0 / 17；六个样例库全量生成，36 个产物文件逐字节相同（`_logs/e3d-model-main-3352bb6/`、`_logs/e3d-model-merge-88be3a7/`）。
+
+gen-model（`upgrade/bevy-0.20`；补丁 `_scripts/patches/genmodel_s6_0[1-4]0_*.py`，提交说明 `_scripts/replay/messages/genmodel_stage6_0*.txt`）：
+
+- `1d5601383`：拿掉 `5d950b0d4` 误带进来的两处接线（§2.7 说的 6 个错误）。带 `http_api` 的二进制在提交过的代码上编得过了。
+- `382ce5102`：e3d-model main 在 11-27 到 11-28 给 `increment::UpdatePlan` 加了 `regenerate_marks` / `remove_marks` / `foreign_targets` / `touched_cable_anchors`，gen-model 所有提交过的分支都没跟上（GitHub 上的 `refactor` 与 e3d-model 的 main 本来就对不上）。构造 `UpdatePlan` 的 12 处（库代码 1、测试 11）把这四个字段填空值，行为与配旧 e3d-model 时相同；把线框记号接进 gen-model 自己的窗口规划是功能活，没做。
+- `ef3182e27`：GitHub 的 `refactor` 自己带着的 4 条结构测试跟上 `cb8ae599b`：`manual_update.rs` 在 `enqueue_from_scan` 与 `execute_one_dbnum` 之间加的 `enqueue_startup_room_dbnums` 落进了三条测试切出的函数体，切片改成停在新函数前；`enqueue_discovered` 把排着的启动房间库也算带标记、队里有它们也拨清单，测试改钉新写法。只改测试。
+- `0e975d865`：读取集合随 e3d-model main 重生成（升级前就红的那条 lib 测试）。`e3d_model` 一半 209 → 250（e3d-model main 11-26 到 11-28 的 14 个提交带进 41 个读点），模型面一半 11 → 8（`51e91ffa6` 起结构连接按 `raw_dchc_code(3)` 认摆放属性，不再写 `BFORI` / `ORI` / `POS`；三者 DCHC=3，元数据门第一票就不放行），并集 211 → 251。新进的 DCHC=0 六个——`CLGREF`（TRNCUR 等高线）、`PDAREF` / `WTHREF` / `NBORE`（管壁厚表）、`SWING`（HRGATE 门）、宽收的名词名 `RESTRI`——元数据门从此不再放行它们的变化。钉名单、条数与放行数的测试跟着改。
+
+配并好的 e3d-model（`88be3a7`）跑 CI 离线各层（`_scripts/genmodel-gate-locked.ps1`），与并入前那一轮对照：
+
+| 层 | 并入前（`_logs/gen-model-merge/`） | 并上 e3d-model（`_logs/gen-model-merge3/`） | 四个提交之后（`_logs/gen-model-merge4/`） |
+|---|---|---|---|
+| 01-check-bin（带 `http_api`） | 编不过（悬空引用） | 过 | 过 |
+| 02-doc-legacy | 1 过 | 1 过 | 1 过 |
+| 03–05 三道守卫、14 Python 单测 | 过 | 过 | 过 |
+| 06–11 | 35 / 6 / 16 / 20 / 10 / 5 过 | 相同 | 相同 |
+| 12-lib-hd / 13-lib-hh | 3316 / 5 / 161；3312 / 5 / 161 | 相同，红的还是那 5 条 | 3321 / 0 / 161；3317 / 0 / 161 |
+
+`gen-model-merge3` 那一轮已带上 `1d5601383` 与 `382ce5102`。并 e3d-model 的 main 没有带来新的红；四个提交之后是这条分支第一次全绿。
+
+这一步没有做的：合并后的后端没有起栈（§5）；CI 之外的集成测试（§2.1.1）没有跑。
+
 ## 3. 数值是怎么查的
 
 ### 3.1 两个版本逐函数对拍
@@ -250,7 +282,7 @@ GitHub 这 212 个提交新增的 Rust 代码（37,754 行）按文本筛过：�
 - 阶段四已补跑隔离真库栈上 AMS `dbnum=7997`（6,772 根）的新旧背靠背整库模型重生成（见 §2.6：11 张核心模型/房间表与 15,508 个 `.mesh` 逐位一致，`pe_ptset` 仅 `written_at` 不同，`nearest_relate` 1,244 行仅 1 行差 1 个 f32 末位）。**仍未验的**：人工/真实 E3D 文件会话推进的增量更新、`7997` 之外其余设计库的真库重生成，以及 `aios-database rvm-check` 全库对拍。
 - Linux 出包（`linux-binary.yml`）没验。除了能不能编，还有 §3.1 说的 `min` / `max` 对正负零的取法：它跟工具链有关，换工具链出包之前，在那套工具链上把对拍程序跑一遍。
 - Bevy 0.20 的 `Transform` 在 `serialize` 特性下多了 `#[serde(default)]`：反序列化时缺字段不再报错、取缺省值；序列化输出不变。没发现依赖「缺字段要报错」的地方，但没有逐处查。
-- 升级前就红的照旧红：gen-model 干净 HEAD 编不全、两个 lib 测试、`python/`（aios-py）。
+- 升级前就红的：gen-model 干净 HEAD 编不全（悬空接线）与两个 lib 测试已经修好（§2.7、§2.8）；`python/`（aios-py）照旧编不过（`OnDemandModelResult.generated_root_refnos`、一处参数个数，与升级无关）。
 - gen-model 除 `aios-database` 外还有十几个二进制目标，调用点普查与 `cargo check` 覆盖了它们，没有逐个运行。
 - plant-ui 那条线的 `vendor/rs-core` 是另一份 aios_core，同一组改动要在计划的阶段三重放一遍；`_scripts/patches/aios_core_*.py` 与 `_scripts/rkyv_glam_with.py` 就是为重放留的。
 
@@ -258,14 +290,15 @@ GitHub 这 212 个提交新增的 Rust 代码（37,754 行）按文本筛过：�
 
 2026-11-29 做掉的（§2.7）：两个 fork 的分支推到了 GitHub（不是原先打算的 gitee），临时 `[patch]` 删掉；old-aios-core 的升级分支推了，aios_core 的 rev 改了（根清单、`python/`、`pipe-model/` 三处）；gen-model 的升级分支并进了 GitHub 上的 `refactor` 并推了。
 
+2026-11-29 下午做掉的（§2.8）：原第 2 条（悬空接线）、原第 3 条（4 条结构测试）、原第 5 条里 e3d-model 那一半（并入 main、普查重跑），另外补了 `UpdatePlan` 的新字段与读取集合。
+
 还没做的：
 
-1. gen-model 的 `upgrade/bevy-0.20` 还只是 GitHub 上的一个分支，`refactor` 本身没有动，主目录（本地 `refactor` 加未提交的改动）没有切。把 GitHub 的 `refactor` 试合进主目录未提交状态的快照（`upgrade/wip-snapshot`），冲突是 18 个文件，比干净提交多出来的 12 个都在未提交的改动与 GitHub 的新提交之间，要改动的主人来解。
-2. 带 `http_api` 的二进制在提交过的代码上编不出来（§2.7）。要么把 `data_interface/db_tree.rs` 与 `handlers::rooms_rule_*` 提交上来，要么把 `src/web_service/mod.rs` 里那两处拿掉。
-3. GitHub 的 `refactor` 自己带着 4 条失败的结构测试（§2.7），与升级无关。
-4. 合并后的后端没有起过栈。并进主线之前，在隔离栈上照 §2.6 的做法再走一遍。
-5. e3d-model、plant-mbd 的升级分支并进各自主线。e3d-model 主线在这期间又前进了 20 个提交，试合并只有 `changelog.md` 一处冲突（两边各加了一节，都留）；并完要把 §3.2 的调用点普查在新代码上重跑一遍，看有没有用到那 5 个留旧算式的函数。
-6. plant-ui 的升级并进它的主线之后，把 plant-mbd 的 glam 版本要求从 `>=0.29, <0.34` 收紧成 `0.33`（gen-model 的主目录也升完之后）。
+1. 这一轮（§2.8）的提交都只在本地：e3d-model `upgrade/glam-0.33` 到 `88be3a7`，gen-model `upgrade/bevy-0.20` 到本记录所在的提交。GitHub 上的这两个升级分支还停在 §2.7 推的那一版。
+2. gen-model 的 `upgrade/bevy-0.20` 还只是一个分支，`refactor` 本身没有动，主目录（本地 `refactor` 加未提交的改动）没有切。把 GitHub 的 `refactor` 试合进主目录未提交状态的快照（`upgrade/wip-snapshot`），冲突是 18 个文件，比干净提交多出来的 12 个都在未提交的改动与 GitHub 的新提交之间，要改动的主人来解。§2.8 补的几处尽量与主目录未提交的改动逐字相同（`UpdatePlan` 测试那 11 处、读取集合的产物、DCHC=0 名单、条数 251、`3941 - 26`、模型面 8 个名字），这些地方并入时不冲突；`RootSubplan::into_update_plan` 那 1 处取主目录那一侧（那边把线框记号真正接进了增量计划），条数前的说明两边历史不同，由改动的主人取舍。主目录那份没提交的 `db_tree` / `rooms_rule_*` 将来提交时，要把 `src/web_service/mod.rs` 里那两处接线一起带上。
+3. 合并后的后端没有起过栈。并进主线之前，在隔离栈上照 §2.6 的做法再走一遍。
+4. e3d-model 并好的 `upgrade/glam-0.33` 进 main、plant-mbd 的升级分支进它的 main，都是快进；e3d-model 那一个会把本地 main 没推的 24 个提交一起带上 GitHub。
+5. plant-ui 的升级并进它的主线之后，把 plant-mbd 的 glam 版本要求从 `>=0.29, <0.34` 收紧成 `0.33`（gen-model 的主目录也升完之后）。
 
 ## 6. 怎么复跑
 
@@ -276,6 +309,7 @@ pwsh -NoProfile -File genmodel-gate-locked.ps1 -Tag <名字> -RepoDir gen-model 
 pwsh -NoProfile -File genmodel-extra.ps1 -Tag <名字> -RepoDir gen-model-wip     # CI 之外的集成测试
 pwsh -NoProfile -File e3dmodel-gate.ps1 -Tag <名字>                             # e3d-model 的门 + 六库全量生成
 pwsh -NoProfile -File e3dmodel-compare.ps1 -A baseline -B <名字>                # 产物逐文件比
+pwsh -NoProfile -File e3dmodel-merge-verify.ps1                               # e3d-model 并 main：对照组与并好的树各跑一遍门，产物逐文件比（§2.8）
 pwsh -NoProfile -File glam-census\run-census.ps1 -Consumer gen-model -Tag <名字> # 调用点普查
 ```
 
