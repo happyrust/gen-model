@@ -124,6 +124,10 @@ pub enum NamePredicate {
     UnderPathSite,
     /// 电气预埋件（电气#25：NAME/SPREF/STEXT/DESC 含埋件关键字 `EMBED`/`YMJ`/`EP`/`埋件`/`预埋`）。
     EmbeddedPlate,
+    /// 管道法兰（布置#2 / 水工#1-3：排除 `HVAC` 属主下的风管法兰，#419）。
+    PipeFlange,
+    /// 风管法兰/接口（通风#2 / 通风#3：含 `SJOI`/`STIF`/`FLAN` 且排除 `PIPE` 属主下的工艺管道法兰，#419）。
+    HvacFlange,
 }
 
 /// 一侧物项集的识别式。
@@ -313,6 +317,8 @@ const PIPE_BODY_NOUNS: &[&str] = &[
 
 /// 法兰类元件 noun（水工#1-1 / #1-3）。
 const FLANGE_NOUNS: &[&str] = &["FLAN", "FLANGE", "FLBI"];
+/// 通风风管法兰与插条/加固接口 noun（通风#2 / #3）。
+const HVAC_FLANGE_NOUNS: &[&str] = &["FLAN", "FLANGE", "FLBI", "SJOI", "STIF"];
 
 /// 阀门类元件 noun（水工#3-1 阀门手轮外缘净距）。
 const VALVE_NOUNS: &[&str] = &["VALV"];
@@ -496,7 +502,10 @@ pub static RULES: &[RuleSpec] = &[
         discipline: "水工",
         title: "法兰外缘与柱、梁、墙、板最小净距",
         requirement: "＞50 mm",
-        source: SetSpec::basic(FLANGE_NOUNS, false),
+        source: SetSpec {
+            name_predicate: NamePredicate::PipeFlange,
+            ..SetSpec::basic(FLANGE_NOUNS, false)
+        },
         target: TargetSpec::Set(SetSpec::basic(STRUCTURE_NOUNS, false)),
         measure: MeasureMode::Surface3D,
         threshold_mm: 50.0,
@@ -810,7 +819,10 @@ pub static RULES: &[RuleSpec] = &[
         discipline: "通风",
         title: "法兰管件外缘与墙、柱、梁、板净距",
         requirement: "≥50 mm",
-        source: SetSpec::basic(FLANGE_NOUNS, false),
+        source: SetSpec {
+            name_predicate: NamePredicate::HvacFlange,
+            ..SetSpec::basic(HVAC_FLANGE_NOUNS, false)
+        },
         target: TargetSpec::Set(SetSpec::basic(STRUCTURE_NOUNS, false)),
         measure: MeasureMode::Surface3D,
         threshold_mm: 50.0,
@@ -824,7 +836,10 @@ pub static RULES: &[RuleSpec] = &[
         discipline: "通风",
         title: "两法兰突出外缘净距（平行布置时）",
         requirement: "≥25 mm",
-        source: SetSpec::basic(FLANGE_NOUNS, false),
+        source: SetSpec {
+            name_predicate: NamePredicate::HvacFlange,
+            ..SetSpec::basic(HVAC_FLANGE_NOUNS, false)
+        },
         target: TargetSpec::SameAsSource,
         measure: MeasureMode::Surface3D,
         threshold_mm: 25.0,
@@ -915,7 +930,10 @@ pub static RULES: &[RuleSpec] = &[
         discipline: "布置",
         title: "法兰等管件外缘与墙、柱、梁、下方楼板顶净距",
         requirement: "≥50 mm",
-        source: SetSpec::basic(FLANGE_NOUNS, false),
+        source: SetSpec {
+            name_predicate: NamePredicate::PipeFlange,
+            ..SetSpec::basic(FLANGE_NOUNS, false)
+        },
         target: TargetSpec::Set(SetSpec::basic(STRUCTURE_NOUNS, false)),
         measure: MeasureMode::Surface3D,
         threshold_mm: 50.0,
@@ -3965,6 +3983,14 @@ fn matches_name_predicate(
         }
         NamePredicate::UnderPathSite => is_under_path_site(item, attrs),
         NamePredicate::EmbeddedPlate => is_embedded_plate(item, attrs),
+        NamePredicate::PipeFlange => {
+            ancestor_name_with_bran_fallback(item.refno, bran_of(item, attrs), "HVAC", attrs)
+                .is_none()
+        }
+        NamePredicate::HvacFlange => {
+            ancestor_name_with_bran_fallback(item.refno, bran_of(item, attrs), "PIPE", attrs)
+                .is_none()
+        }
     }
 }
 
@@ -7599,5 +7625,34 @@ mod tests {
         assert!(rule_relation_of("hyd-005").is_none());
         assert!(rule_relation_of("inst-013").is_none());
         assert!(rule_relation_of("inst-019").is_none());
+    }
+
+    #[test]
+    fn pipe_and_hvac_flange_rules_do_not_cross_report_between_disciplines() {
+        let mut st = attrs();
+        // 法兰 1 属工艺管道 PIPE 500；法兰 2（SJOI）属通风风管 HVAC 600；墙 10 距两者均为 20 mm < 50 mm
+        st.ancestors
+            .insert((RefU64(1), "PIPE"), (RefU64(500), "/1RCV001".into()));
+        st.ancestors
+            .insert((RefU64(2), "HVAC"), (RefU64(600), "/1CAM-HVAC".into()));
+        let entries = entries_of(&[
+            bbox(1, "FLAN", [0.0, 0.0, 0.0], [50.0, 50.0, 50.0]),
+            bbox(2, "SJOI", [0.0, 200.0, 0.0], [50.0, 250.0, 50.0]),
+            bbox(10, "WALL", [70.0, -100.0, 0.0], [120.0, 400.0, 500.0]),
+        ]);
+        let r_layout = select_rules(Some(&["layout-002".to_string()])).0[0];
+        let r_hyd = select_rules(Some(&["hyd-001-3".to_string()])).0[0];
+        let r_hvac = select_rules(Some(&["hvac-002".to_string()])).0[0];
+
+        let res_layout = evaluate(r_layout, &entries, &HashMap::new(), &st);
+        let res_hyd = evaluate(r_hyd, &entries, &HashMap::new(), &st);
+        let res_hvac = evaluate(r_hvac, &entries, &HashMap::new(), &st);
+
+        assert_eq!(res_layout.violation_total, 1);
+        assert_eq!(res_layout.violations[0].source.refno, RefU64(1));
+        assert_eq!(res_hyd.violation_total, 1);
+        assert_eq!(res_hyd.violations[0].source.refno, RefU64(1));
+        assert_eq!(res_hvac.violation_total, 1);
+        assert_eq!(res_hvac.violations[0].source.refno, RefU64(2));
     }
 }
