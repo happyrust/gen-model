@@ -65,7 +65,7 @@ const WORLD_EXTENT: f32 = 1.0e9;
 // ---------------------------------------------------------------------------
 
 /// 隔热层过滤策略：复用 `ElementAttributes::attr_string_of(..., "INSU")`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, std::hash::Hash)]
 pub enum InsulationFilter {
     /// 不按有无隔热层过滤。
     Any,
@@ -76,7 +76,7 @@ pub enum InsulationFilter {
 }
 
 /// 物项名称/编码过滤谓词（大小写不敏感）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, std::hash::Hash)]
 pub enum NamePredicate {
     /// 不按名称/编码过滤。
     Any,
@@ -4116,11 +4116,21 @@ fn collect_set_items(
     equipment: &HashMap<RefU64, Aabb>,
     attrs: &dyn ElementAttributes,
 ) -> Vec<Item> {
-    let mut items: Vec<Item> = entries
+    let items: Vec<Item> = entries
         .iter()
         .filter(|i| spec.nouns.contains(&i.noun.as_str()))
         .cloned()
         .collect();
+    finalize_collected_set_items(spec, items, tubes, equipment, attrs)
+}
+
+fn finalize_collected_set_items(
+    spec: &SetSpec,
+    mut items: Vec<Item>,
+    tubes: &HashMap<RefU64, Aabb>,
+    equipment: &HashMap<RefU64, Aabb>,
+    attrs: &dyn ElementAttributes,
+) -> Vec<Item> {
     if spec.include_tube_union {
         items.extend(tubes.iter().map(|(&refno, &aabb)| Item {
             refno,
@@ -4342,6 +4352,15 @@ fn evaluate_raw_scoped(
             .collect(),
         None => all_source,
     };
+    let target_len = target_items.len();
+    if source.is_empty() {
+        return RawRuleResult {
+            rule,
+            source_items: 0,
+            target_items: target_len,
+            findings: Vec::new(),
+        };
+    }
     let target_tree = AccelerationTree::load(
         target_items
             .iter()
@@ -4352,7 +4371,31 @@ fn evaluate_raw_scoped(
             })
             .collect(),
     );
+    let mut link_cache: HashMap<RefU64, [Option<String>; 2]> = HashMap::new();
+    let mut owner_cache: HashMap<RefU64, Option<RefU64>> = HashMap::new();
+    evaluate_pairs_with_caches(
+        rule,
+        &source,
+        target_len,
+        &target_tree,
+        attrs,
+        precise_mode,
+        &mut link_cache,
+        &mut owner_cache,
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+fn evaluate_pairs_with_caches(
+    rule: &'static RuleSpec,
+    source: &[Item],
+    target_items_len: usize,
+    target_tree: &AccelerationTree,
+    attrs: &dyn ElementAttributes,
+    precise_mode: bool,
+    link_cache: &mut HashMap<RefU64, [Option<String>; 2]>,
+    owner_cache: &mut HashMap<RefU64, Option<RefU64>>,
+) -> RawRuleResult {
     let need_pads = precise_mode && precise_refinable(rule);
     let keep_all = rule.dedup_pairs || need_pads;
     let exclude_connected = rule.exclude_same_bran
@@ -4360,15 +4403,13 @@ fn evaluate_raw_scoped(
             rule.op,
             CmpOp::Gt | CmpOp::Gte | CmpOp::GteSourceAttrOrSpanPlus { .. }
         );
-    let mut link_cache: HashMap<RefU64, [Option<String>; 2]> = HashMap::new();
-    let mut owner_cache: HashMap<RefU64, Option<RefU64>> = HashMap::new();
     let target_expands = match &rule.target {
         TargetSpec::Set(spec) => spec.expand_by_insulation,
         TargetSpec::SameAsSource => rule.source.expand_by_insulation,
         TargetSpec::AnyOther | TargetSpec::AnyOtherExcept(_) => false,
     };
     let mut findings: Vec<Finding> = Vec::new();
-    for item in &source {
+    for item in source {
         let effective_threshold = match rule.op {
             CmpOp::GteSourceAttrOrSpanPlus { attr } => {
                 let depth = attr_f64_of(item, attr, attrs)
@@ -4487,7 +4528,7 @@ fn evaluate_raw_scoped(
                     cand.refno,
                     target_bran,
                     attrs,
-                    &mut link_cache,
+                    link_cache,
                 )
             {
                 continue;
@@ -4500,7 +4541,7 @@ fn evaluate_raw_scoped(
                     &cand.noun,
                     target_bran,
                     attrs,
-                    &mut owner_cache,
+                    owner_cache,
                 );
             if same_owner_junction && !need_pads && d <= JUNCTION_TOUCH_MAX_MM {
                 continue;
@@ -4564,9 +4605,476 @@ fn evaluate_raw_scoped(
     RawRuleResult {
         rule,
         source_items: source.len(),
-        target_items: target_items.len(),
+        target_items: target_items_len,
         findings,
     }
+}
+
+/// 单次规则批跑内的属性记忆包装器：把对底层 `ElementAttributes` 的重复点查收敛为最多一次，
+/// 同时保持 `Send + Sync` 可安全跨 `spawn_blocking` 复用（例如 `copy_named_refnos` 二阶段直取缓存）。
+pub(crate) struct MemoizedElementAttributes {
+    inner: Arc<dyn ElementAttributes>,
+    dbnum: dashmap::DashMap<RefU64, Option<u32>>,
+    name: dashmap::DashMap<RefU64, Option<String>>,
+    noun: dashmap::DashMap<RefU64, Option<String>>,
+    branch_root: dashmap::DashMap<RefU64, Option<RefU64>>,
+    unit_root: dashmap::DashMap<RefU64, Option<crate::fast_model::spatial_tree_view::UnitRoot>>,
+    spec_value: dashmap::DashMap<RefU64, i64>,
+    attr_str: dashmap::DashMap<(RefU64, String), Option<String>>,
+    ancestor: dashmap::DashMap<(RefU64, String), Option<(RefU64, String)>>,
+    children: dashmap::DashMap<RefU64, Vec<(RefU64, String)>>,
+    ispe: dashmap::DashMap<(RefU64, i32, i32), Option<f32>>,
+}
+
+impl MemoizedElementAttributes {
+    pub(crate) fn new(inner: Arc<dyn ElementAttributes>) -> Self {
+        Self {
+            inner,
+            dbnum: dashmap::DashMap::new(),
+            name: dashmap::DashMap::new(),
+            noun: dashmap::DashMap::new(),
+            branch_root: dashmap::DashMap::new(),
+            unit_root: dashmap::DashMap::new(),
+            spec_value: dashmap::DashMap::new(),
+            attr_str: dashmap::DashMap::new(),
+            ancestor: dashmap::DashMap::new(),
+            children: dashmap::DashMap::new(),
+            ispe: dashmap::DashMap::new(),
+        }
+    }
+}
+
+impl ElementAttributes for MemoizedElementAttributes {
+    fn branch_root_of(&self, refno: RefU64) -> Option<RefU64> {
+        if let Some(hit) = self.branch_root.get(&refno) {
+            return *hit;
+        }
+        let val = self.inner.branch_root_of(refno);
+        self.branch_root.insert(refno, val);
+        val
+    }
+
+    fn dbnum_of(&self, refno: RefU64) -> Option<u32> {
+        if let Some(hit) = self.dbnum.get(&refno) {
+            return *hit;
+        }
+        let val = self.inner.dbnum_of(refno);
+        self.dbnum.insert(refno, val);
+        val
+    }
+
+    fn name_of(&self, refno: RefU64) -> Option<String> {
+        if let Some(hit) = self.name.get(&refno) {
+            return hit.clone();
+        }
+        let val = self.inner.name_of(refno);
+        self.name.insert(refno, val.clone());
+        val
+    }
+
+    fn spec_value_of(&self, refno: RefU64) -> i64 {
+        if let Some(hit) = self.spec_value.get(&refno) {
+            return *hit;
+        }
+        let val = self.inner.spec_value_of(refno);
+        self.spec_value.insert(refno, val);
+        val
+    }
+
+    fn unit_root_of(
+        &self,
+        refno: RefU64,
+    ) -> Option<crate::fast_model::spatial_tree_view::UnitRoot> {
+        if let Some(hit) = self.unit_root.get(&refno) {
+            return hit.clone();
+        }
+        let val = self.inner.unit_root_of(refno);
+        self.unit_root.insert(refno, val.clone());
+        val
+    }
+
+    fn noun_of(&self, refno: RefU64) -> Option<String> {
+        if let Some(hit) = self.noun.get(&refno) {
+            return hit.clone();
+        }
+        let val = self.inner.noun_of(refno);
+        self.noun.insert(refno, val.clone());
+        val
+    }
+
+    fn attr_string_of(&self, refno: RefU64, key: &str) -> Option<String> {
+        let lookup_key = (refno, key.to_string());
+        if let Some(hit) = self.attr_str.get(&lookup_key) {
+            return hit.clone();
+        }
+        let val = self.inner.attr_string_of(refno, key);
+        self.attr_str.insert(lookup_key, val.clone());
+        val
+    }
+
+    fn ancestor_of_noun(&self, refno: RefU64, noun: &str) -> Option<(RefU64, String)> {
+        let lookup_key = (refno, noun.trim().to_ascii_uppercase());
+        if let Some(hit) = self.ancestor.get(&lookup_key) {
+            return hit.clone();
+        }
+        let val = self.inner.ancestor_of_noun(refno, &lookup_key.1);
+        self.ancestor.insert(lookup_key, val.clone());
+        val
+    }
+
+    fn children_of(&self, parent: RefU64) -> Vec<(RefU64, String)> {
+        if let Some(hit) = self.children.get(&parent) {
+            return hit.clone();
+        }
+        let val = self.inner.children_of(parent);
+        self.children.insert(parent, val.clone());
+        val
+    }
+
+    fn resolve_ispe_mm(
+        &self,
+        ispe: RefU64,
+        temp_c: Option<f64>,
+        bore_mm: Option<f64>,
+    ) -> Option<f32> {
+        let t_key = temp_c.map(|t| (t * 10.0).round() as i32).unwrap_or(i32::MIN);
+        let b_key = bore_mm.map(|b| (b * 10.0).round() as i32).unwrap_or(0);
+        let key = (ispe, t_key, b_key);
+        if let Some(hit) = self.ispe.get(&key) {
+            return *hit;
+        }
+        let val = self.inner.resolve_ispe_mm(ispe, temp_c, bore_mm);
+        self.ispe.insert(key, val);
+        val
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, std::hash::Hash)]
+struct SetSpecKey {
+    nouns: &'static [&'static str],
+    include_tube_union: bool,
+    insulation_filter: InsulationFilter,
+    expand_by_insulation: bool,
+    name_predicate: NamePredicate,
+    min_attr_bits: Option<(&'static str, u64)>,
+}
+
+impl SetSpecKey {
+    fn of(spec: &SetSpec) -> Self {
+        Self {
+            nouns: spec.nouns,
+            include_tube_union: spec.include_tube_union,
+            insulation_filter: spec.insulation_filter,
+            expand_by_insulation: spec.expand_by_insulation,
+            name_predicate: spec.name_predicate,
+            min_attr_bits: spec.min_attr_f64.map(|(k, v)| (k, v.to_bits())),
+        }
+    }
+}
+
+struct CachedSet {
+    items: Arc<Vec<Item>>,
+    tree: std::sync::OnceLock<Arc<AccelerationTree>>,
+}
+
+impl CachedSet {
+    fn new(items: Vec<Item>) -> Self {
+        Self {
+            items: Arc::new(items),
+            tree: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn tree(&self) -> Arc<AccelerationTree> {
+        Arc::clone(self.tree.get_or_init(|| {
+            Arc::new(AccelerationTree::load(
+                self.items
+                    .iter()
+                    .map(|i| RStarBoundingBox {
+                        aabb: i.aabb,
+                        refno: i.refno,
+                        noun: i.noun.clone(),
+                    })
+                    .collect(),
+            ))
+        }))
+    }
+}
+
+struct ScopedPartition {
+    entries: Vec<Item>,
+    by_noun: HashMap<String, Vec<usize>>,
+    tubes: HashMap<RefU64, Aabb>,
+    equipment: HashMap<RefU64, Aabb>,
+}
+
+/// 批量规则评测缓存：按 `noun` 分桶避免每条规则全扫 37 万条目，跨规则共享相同 `SetSpec` 的物项集与 `R*` 树，
+/// 并在传入 `?scope=SITE/ZONE` 时前置切出源分区、对空源规则跳过目标 `R*` 树构建。
+struct BatchEvalCache<'a> {
+    entries: &'a [Item],
+    by_noun: HashMap<&'a str, Vec<usize>>,
+    tubes: &'a HashMap<RefU64, Aabb>,
+    equipment: &'a HashMap<RefU64, Aabb>,
+    attrs: &'a dyn ElementAttributes,
+    scope: Option<&'a SiteZoneScope>,
+    scope_memo: HashMap<RefU64, bool>,
+    scoped_partition: Option<ScopedPartition>,
+    full_sets: HashMap<SetSpecKey, CachedSet>,
+    scoped_sets: HashMap<SetSpecKey, Arc<Vec<Item>>>,
+    any_other: Option<CachedSet>,
+    any_other_except: HashMap<&'static [&'static str], CachedSet>,
+    link_cache: HashMap<RefU64, [Option<String>; 2]>,
+    owner_cache: HashMap<RefU64, Option<RefU64>>,
+}
+
+impl<'a> BatchEvalCache<'a> {
+    fn new(
+        entries: &'a [Item],
+        tubes: &'a HashMap<RefU64, Aabb>,
+        equipment: &'a HashMap<RefU64, Aabb>,
+        attrs: &'a dyn ElementAttributes,
+        scope: Option<&'a SiteZoneScope>,
+    ) -> Self {
+        let mut by_noun: HashMap<&'a str, Vec<usize>> = HashMap::new();
+        for (idx, item) in entries.iter().enumerate() {
+            by_noun.entry(item.noun.as_str()).or_default().push(idx);
+        }
+        Self {
+            entries,
+            by_noun,
+            tubes,
+            equipment,
+            attrs,
+            scope,
+            scope_memo: HashMap::new(),
+            scoped_partition: None,
+            full_sets: HashMap::new(),
+            scoped_sets: HashMap::new(),
+            any_other: None,
+            any_other_except: HashMap::new(),
+            link_cache: HashMap::new(),
+            owner_cache: HashMap::new(),
+        }
+    }
+
+    fn is_in_scope(&mut self, refno: RefU64) -> bool {
+        let Some(scope) = self.scope else {
+            return true;
+        };
+        if let Some(&hit) = self.scope_memo.get(&refno) {
+            return hit;
+        }
+        let val = in_site_zone_scope(refno, scope, self.attrs);
+        self.scope_memo.insert(refno, val);
+        val
+    }
+
+    fn ensure_scoped_partition(&mut self) {
+        if self.scoped_partition.is_some() || self.scope.is_none() {
+            return;
+        }
+        let mut s_entries = Vec::new();
+        let mut s_by_noun: HashMap<String, Vec<usize>> = HashMap::new();
+        for item in self.entries {
+            if self.is_in_scope(item.refno) {
+                let idx = s_entries.len();
+                s_by_noun.entry(item.noun.clone()).or_default().push(idx);
+                s_entries.push(item.clone());
+            }
+        }
+        let mut s_tubes = HashMap::new();
+        for (&refno, &aabb) in self.tubes {
+            if self.is_in_scope(refno) {
+                s_tubes.insert(refno, aabb);
+            }
+        }
+        let mut s_equip = HashMap::new();
+        for (&refno, &aabb) in self.equipment {
+            if self.is_in_scope(refno) {
+                s_equip.insert(refno, aabb);
+            }
+        }
+        self.scoped_partition = Some(ScopedPartition {
+            entries: s_entries,
+            by_noun: s_by_noun,
+            tubes: s_tubes,
+            equipment: s_equip,
+        });
+    }
+
+    fn collect_from_full_buckets(&self, spec: &SetSpec) -> Vec<Item> {
+        let base_items = select_items_by_nouns(self.entries, &self.by_noun, spec.nouns);
+        finalize_collected_set_items(spec, base_items, self.tubes, self.equipment, self.attrs)
+    }
+
+    fn ensure_full_set(&mut self, spec: &SetSpec) -> SetSpecKey {
+        let key = SetSpecKey::of(spec);
+        if !self.full_sets.contains_key(&key) {
+            let items = self.collect_from_full_buckets(spec);
+            self.full_sets.insert(key, CachedSet::new(items));
+        }
+        key
+    }
+
+    fn get_source_items(&mut self, rule: &'static RuleSpec) -> Arc<Vec<Item>> {
+        let key = SetSpecKey::of(&rule.source);
+        if self.scope.is_none() {
+            self.ensure_full_set(&rule.source);
+            return Arc::clone(&self.full_sets[&key].items);
+        }
+        if let Some(hit) = self.scoped_sets.get(&key) {
+            return Arc::clone(hit);
+        }
+        let scoped_vec = if matches!(rule.target, TargetSpec::SameAsSource)
+            || self.full_sets.contains_key(&key)
+        {
+            self.ensure_full_set(&rule.source);
+            let all = Arc::clone(&self.full_sets[&key].items);
+            all.iter()
+                .filter(|item| self.is_in_scope(item.refno))
+                .cloned()
+                .collect()
+        } else {
+            self.ensure_scoped_partition();
+            let part = self.scoped_partition.as_ref().expect("scoped_partition initialized");
+            let base_items = select_scoped_items_by_nouns(&part.entries, &part.by_noun, rule.source.nouns);
+            finalize_collected_set_items(
+                &rule.source,
+                base_items,
+                &part.tubes,
+                &part.equipment,
+                self.attrs,
+            )
+        };
+        let arc = Arc::new(scoped_vec);
+        self.scoped_sets.insert(key, Arc::clone(&arc));
+        arc
+    }
+
+    fn get_target_len_and_tree(&mut self, rule: &'static RuleSpec, need_tree: bool) -> (usize, Option<Arc<AccelerationTree>>) {
+        match &rule.target {
+            TargetSpec::Set(spec) => {
+                let key = self.ensure_full_set(spec);
+                let cached = &self.full_sets[&key];
+                let tree = need_tree.then(|| cached.tree());
+                (cached.items.len(), tree)
+            }
+            TargetSpec::SameAsSource => {
+                let key = self.ensure_full_set(&rule.source);
+                let cached = &self.full_sets[&key];
+                let tree = need_tree.then(|| cached.tree());
+                (cached.items.len(), tree)
+            }
+            TargetSpec::AnyOther => {
+                if self.any_other.is_none() {
+                    let mut all = self.entries.to_vec();
+                    all.extend(self.tubes.iter().map(|(&refno, &aabb)| Item {
+                        refno,
+                        noun: "TUBI".to_string(),
+                        aabb,
+                        bran_hint: Some(refno),
+                    }));
+                    self.any_other = Some(CachedSet::new(all));
+                }
+                let cached = self.any_other.as_ref().expect("any_other initialized");
+                let tree = need_tree.then(|| cached.tree());
+                (cached.items.len(), tree)
+            }
+            TargetSpec::AnyOtherExcept(excluded) => {
+                if !self.any_other_except.contains_key(excluded) {
+                    let mut all: Vec<Item> = self
+                        .entries
+                        .iter()
+                        .filter(|i| !excluded.contains(&i.noun.as_str()))
+                        .cloned()
+                        .collect();
+                    if !excluded.contains(&"TUBI") {
+                        all.extend(self.tubes.iter().map(|(&refno, &aabb)| Item {
+                            refno,
+                            noun: "TUBI".to_string(),
+                            aabb,
+                            bran_hint: Some(refno),
+                        }));
+                    }
+                    self.any_other_except.insert(*excluded, CachedSet::new(all));
+                }
+                let cached = &self.any_other_except[excluded];
+                let tree = need_tree.then(|| cached.tree());
+                (cached.items.len(), tree)
+            }
+        }
+    }
+
+    fn evaluate_rule(&mut self, rule: &'static RuleSpec, precise_mode: bool) -> RawRuleResult {
+        let source = self.get_source_items(rule);
+        let (target_len, maybe_tree) = self.get_target_len_and_tree(rule, !source.is_empty());
+        let Some(target_tree) = maybe_tree else {
+            return RawRuleResult {
+                rule,
+                source_items: 0,
+                target_items: target_len,
+                findings: Vec::new(),
+            };
+        };
+        evaluate_pairs_with_caches(
+            rule,
+            &source,
+            target_len,
+            &target_tree,
+            self.attrs,
+            precise_mode,
+            &mut self.link_cache,
+            &mut self.owner_cache,
+        )
+    }
+}
+
+fn select_items_by_nouns<'a>(
+    entries: &'a [Item],
+    by_noun: &HashMap<&'a str, Vec<usize>>,
+    nouns: &[&str],
+) -> Vec<Item> {
+    if nouns.is_empty() {
+        return Vec::new();
+    }
+    if nouns.len() == 1 {
+        return by_noun
+            .get(nouns[0])
+            .map(|idxs| idxs.iter().map(|&idx| entries[idx].clone()).collect())
+            .unwrap_or_default();
+    }
+    let mut idxs: Vec<usize> = nouns
+        .iter()
+        .filter_map(|n| by_noun.get(n))
+        .flat_map(|v| v.iter().copied())
+        .collect();
+    idxs.sort_unstable();
+    idxs.dedup();
+    idxs.into_iter().map(|idx| entries[idx].clone()).collect()
+}
+
+fn select_scoped_items_by_nouns(
+    entries: &[Item],
+    by_noun: &HashMap<String, Vec<usize>>,
+    nouns: &[&str],
+) -> Vec<Item> {
+    if nouns.is_empty() {
+        return Vec::new();
+    }
+    if nouns.len() == 1 {
+        return by_noun
+            .get(nouns[0])
+            .map(|idxs| idxs.iter().map(|&idx| entries[idx].clone()).collect())
+            .unwrap_or_default();
+    }
+    let mut idxs: Vec<usize> = nouns
+        .iter()
+        .filter_map(|n| by_noun.get(*n))
+        .flat_map(|v| v.iter().copied())
+        .collect();
+    idxs.sort_unstable();
+    idxs.dedup();
+    idxs.into_iter().map(|idx| entries[idx].clone()).collect()
 }
 
 /// 定稿：可选的精确复核 → 同对去重（顺延检查同一源剩余违规候选，不吞次近真违规）→ 按实测升序 → 截断。
@@ -5020,6 +5528,9 @@ pub async fn run_with(
         (rules, warnings)
     };
 
+    // 批内统一挂上属性记忆包装，避免 82 条规则对同一物项/父 BRAN 反复读取 Dabacon。
+    let attrs: Arc<dyn ElementAttributes> = Arc::new(MemoizedElementAttributes::new(attrs));
+
     // 树上只读一次：把本批规则用到的 noun 条目全捞出来，树的读锁随即释放。
     let wanted_nouns = all_nouns(&rules);
     let (mut entries, tree_state, ready) = {
@@ -5087,19 +5598,16 @@ pub async fn run_with(
         } else {
             HashMap::new()
         };
+        let mut batch_cache = BatchEvalCache::new(
+            &entries,
+            &tubes,
+            &equipment,
+            attrs.as_ref(),
+            resolved_scope.as_ref(),
+        );
         let raws: Vec<RawRuleResult> = rules
             .iter()
-            .map(|rule| {
-                evaluate_raw_scoped(
-                    rule,
-                    &entries,
-                    &tubes,
-                    &equipment,
-                    attrs.as_ref(),
-                    precise_mode,
-                    resolved_scope.as_ref(),
-                )
-            })
+            .map(|rule| batch_cache.evaluate_rule(rule, precise_mode))
             .collect();
         let (applied, warns) = match resolved_scope {
             Some(s) => (Some(s.applied), s.warnings),
@@ -7654,5 +8162,157 @@ mod tests {
         assert_eq!(res_hyd.violations[0].source.refno, RefU64(1));
         assert_eq!(res_hvac.violation_total, 1);
         assert_eq!(res_hvac.violations[0].source.refno, RefU64(2));
+    }
+
+    #[test]
+    fn memoized_element_attributes_queries_inner_at_most_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingAttrs {
+            names: AtomicUsize,
+            attrs: AtomicUsize,
+            ancestors: AtomicUsize,
+            brans: AtomicUsize,
+            ispes: AtomicUsize,
+        }
+        impl ElementAttributes for CountingAttrs {
+            fn dbnum_of(&self, _: RefU64) -> Option<u32> {
+                Some(1)
+            }
+            fn name_of(&self, refno: RefU64) -> Option<String> {
+                self.names.fetch_add(1, Ordering::Relaxed);
+                Some(format!("/ITEM-{}", refno.0))
+            }
+            fn attr_string_of(&self, _refno: RefU64, key: &str) -> Option<String> {
+                self.attrs.fetch_add(1, Ordering::Relaxed);
+                (key == "INSU").then(|| "40".to_string())
+            }
+            fn ancestor_of_noun(&self, _refno: RefU64, noun: &str) -> Option<(RefU64, String)> {
+                self.ancestors.fetch_add(1, Ordering::Relaxed);
+                (noun == "SITE").then(|| (RefU64(900), "/1RCP-PIPE".to_string()))
+            }
+            fn branch_root_of(&self, _refno: RefU64) -> Option<RefU64> {
+                self.brans.fetch_add(1, Ordering::Relaxed);
+                Some(RefU64(800))
+            }
+            fn resolve_ispe_mm(&self, _: RefU64, _: Option<f64>, _: Option<f64>) -> Option<f32> {
+                self.ispes.fetch_add(1, Ordering::Relaxed);
+                Some(25.0)
+            }
+        }
+
+        let inner = Arc::new(CountingAttrs {
+            names: AtomicUsize::new(0),
+            attrs: AtomicUsize::new(0),
+            ancestors: AtomicUsize::new(0),
+            brans: AtomicUsize::new(0),
+            ispes: AtomicUsize::new(0),
+        });
+        let memo = MemoizedElementAttributes::new(inner.clone() as Arc<dyn ElementAttributes>);
+
+        for _ in 0..10 {
+            assert_eq!(memo.name_of(RefU64(1)).as_deref(), Some("/ITEM-1"));
+            assert_eq!(memo.attr_string_of(RefU64(1), "INSU").as_deref(), Some("40"));
+            assert_eq!(memo.attr_string_of(RefU64(1), "TEMP"), None);
+            assert_eq!(memo.ancestor_of_noun(RefU64(1), "site").map(|x| x.0), Some(RefU64(900)));
+            assert_eq!(memo.branch_root_of(RefU64(1)), Some(RefU64(800)));
+            assert_eq!(memo.resolve_ispe_mm(RefU64(55), Some(120.0), Some(50.0)), Some(25.0));
+        }
+
+        assert_eq!(inner.names.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.attrs.load(Ordering::Relaxed), 2);
+        assert_eq!(inner.ancestors.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.brans.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.ispes.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn batch_eval_cache_matches_unmemoized_evaluate_raw_scoped_across_all_rules() {
+        let mut st = attrs();
+        // SITE 900 含管 1、法兰 2、风管 3、桥架 4；SITE 901 含管 5、设备 100（图元 6）、墙 10、板 11
+        for id in [1u64, 2, 3, 4, 200] {
+            st.ancestors
+                .insert((RefU64(id), "SITE"), (RefU64(900), "/1CAM-HVACHB".into()));
+        }
+        for id in [5u64, 6, 10, 11, 100, 201] {
+            st.ancestors
+                .insert((RefU64(id), "SITE"), (RefU64(901), "/1RCV-PIPE".into()));
+        }
+        st.ancestors
+            .insert((RefU64(1), "BRAN"), (RefU64(200), "/B200".into()));
+        st.ancestors
+            .insert((RefU64(2), "PIPE"), (RefU64(500), "/P500".into()));
+        st.ancestors
+            .insert((RefU64(3), "HVAC"), (RefU64(600), "/H600".into()));
+        st.ancestors
+            .insert((RefU64(4), "BRAN"), (RefU64(202), "/MV-TRAY-1".into()));
+        st.ancestors
+            .insert((RefU64(5), "BRAN"), (RefU64(201), "/B201".into()));
+        st.ancestors
+            .insert((RefU64(6), "EQUI"), (RefU64(100), "/T1-TR".into()));
+        st.names.insert(RefU64(100), "/T1-TR".into());
+        st.names.insert(RefU64(900), "/1CAM-HVACHB".into());
+        st.attrs.insert((RefU64(200), "INSU"), "30".into());
+        st.attrs.insert((RefU64(201), "TEMP"), "150".into());
+        st.attrs.insert((RefU64(900), "TYPE"), "SITE".into());
+
+        let entries = entries_of(&[
+            bbox(1, "ELBO", [0.0, 0.0, 0.0], [40.0, 40.0, 40.0]),
+            bbox(2, "FLAN", [60.0, 0.0, 0.0], [90.0, 40.0, 40.0]),
+            bbox(3, "DUCT", [0.0, 80.0, 0.0], [50.0, 130.0, 50.0]),
+            bbox(4, "FTUB", [0.0, 160.0, 0.0], [50.0, 200.0, 30.0]),
+            bbox(5, "TUBE", [10.0, 10.0, 0.0], [50.0, 50.0, 40.0]),
+            bbox(6, "BOX", [100.0, 0.0, 0.0], [160.0, 60.0, 80.0]),
+            bbox(10, "WALL", [45.0, -50.0, 0.0], [55.0, 250.0, 300.0]),
+            bbox(11, "FLOOR", [-50.0, -50.0, 60.0], [250.0, 250.0, 80.0]),
+        ]);
+        let mut tubes = HashMap::new();
+        tubes.insert(
+            RefU64(200),
+            Aabb::new(Point::new(0.0, 0.0, 0.0), Point::new(42.0, 20.0, 20.0)),
+        );
+        tubes.insert(
+            RefU64(201),
+            Aabb::new(Point::new(20.0, 0.0, 0.0), Point::new(44.0, 20.0, 20.0)),
+        );
+        let equipment = equipment_unions(&entries, &st);
+        let all_rules = select_rules(None).0;
+
+        let scope = SiteZoneScope {
+            sites: HashSet::from([RefU64(900)]),
+            zones: HashSet::new(),
+            applied: vec![RefU64(900).to_pdms_str()],
+            warnings: Vec::new(),
+        };
+
+        let memo = MemoizedElementAttributes::new(Arc::new(st) as Arc<dyn ElementAttributes>);
+        for scope_opt in [None, Some(&scope)] {
+            for precise_mode in [false, true] {
+                let mut batch =
+                    BatchEvalCache::new(&entries, &tubes, &equipment, &memo, scope_opt);
+                for &rule in &all_rules {
+                    let expected = finalize(
+                        evaluate_raw_scoped(
+                            rule,
+                            &entries,
+                            &tubes,
+                            &equipment,
+                            &memo,
+                            precise_mode,
+                            scope_opt,
+                        ),
+                        None,
+                    );
+                    let actual = finalize(batch.evaluate_rule(rule, precise_mode), None);
+                    assert_eq!(
+                        serde_json::to_value(&actual).unwrap(),
+                        serde_json::to_value(&expected).unwrap(),
+                        "rule {} mismatch (scope={}, precise={precise_mode})",
+                        rule.id,
+                        scope_opt.is_some()
+                    );
+                }
+            }
+        }
     }
 }

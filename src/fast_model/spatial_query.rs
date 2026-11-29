@@ -619,21 +619,85 @@ pub fn named_attr_to_string(value: &aios_core::types::NamedAttrValue) -> Option<
     }
 }
 
+impl DirectTreeService {
+    /// 同一会话指纹（`lineage_epoch > 0`）下按线程缓存最近 512 个元素的 `NamedAttrMap`，
+    /// 避免规则校验对同一构件或父 `BRAN` 连续读取多个属性键（`INSU`/`ISPE`/`TEMP`/`HBOR`/`SPREF`）时重复解码记录。
+    fn cached_named_attmap(&self, refno: RefU64) -> Option<aios_core::NamedAttrMap> {
+        const SLOTS: usize = 512;
+        type SlotEntry = ((usize, u64, RefU64), Option<aios_core::NamedAttrMap>);
+        thread_local! {
+            static TL_ATTMAP: std::cell::RefCell<Vec<Option<SlotEntry>>> =
+                std::cell::RefCell::new(vec![None; SLOTS]);
+        }
+        let epoch = self.lineage_epoch();
+        if epoch == 0 {
+            return self.tree_store().named_attmap(refno).ok();
+        }
+        let svc_id = std::ptr::from_ref(self) as usize;
+        let idx = ((refno.0 as usize).wrapping_mul(0x9E37_79B9_7F4A_7C15)) & (SLOTS - 1);
+        let key = (svc_id, epoch, refno);
+        let cached = TL_ATTMAP.with(|cell| {
+            let slots = cell.borrow();
+            slots[idx].as_ref().and_then(|(k, v)| (*k == key).then(|| v.clone()))
+        });
+        if let Some(hit) = cached {
+            return hit;
+        }
+        let fetched = self.tree_store().named_attmap(refno).ok();
+        TL_ATTMAP.with(|cell| {
+            cell.borrow_mut()[idx] = Some((key, fetched.clone()));
+        });
+        fetched
+    }
+
+    /// 同一非零会话指纹下共享的 `LineageStep`（`TYPE` / `NAME` / `OWNER`）记忆表；会话前进时整表自动换代。
+    fn shared_lineage_step(
+        &self,
+        epoch: u64,
+        refno: RefU64,
+    ) -> Option<crate::fast_model::spatial_discipline::LineageStep> {
+        use crate::fast_model::spatial_discipline::LineageStep;
+        type StepMap = dashmap::DashMap<RefU64, Option<LineageStep>>;
+        static STEP_MEMO: std::sync::OnceLock<std::sync::RwLock<(u64, Arc<StepMap>)>> =
+            std::sync::OnceLock::new();
+
+        let lock = STEP_MEMO.get_or_init(|| std::sync::RwLock::new((0, Arc::new(dashmap::DashMap::new()))));
+        let map = {
+            let guard = lock.read().unwrap_or_else(|e| e.into_inner());
+            if guard.0 == epoch {
+                Arc::clone(&guard.1)
+            } else {
+                drop(guard);
+                let mut w = lock.write().unwrap_or_else(|e| e.into_inner());
+                if w.0 != epoch {
+                    *w = (epoch, Arc::new(dashmap::DashMap::new()));
+                }
+                Arc::clone(&w.1)
+            }
+        };
+        if let Some(hit) = map.get(&refno) {
+            return hit.clone();
+        }
+        let step = DirectTreeService::lineage_step(self, refno);
+        map.insert(refno, step.clone());
+        step
+    }
+}
+
 impl ElementAttributes for DirectTreeService {
     fn branch_root_of(&self, refno: RefU64) -> Option<RefU64> {
-        self.ancestors(refno)
-            .ok()?
-            .into_iter()
-            .find_map(|ancestor| {
-                let root = ancestor.refno();
-                (ElementAttributes::noun_of(self, root).as_deref() == Some("BRAN")).then_some(root)
-            })
+        self.ancestor_of_noun(refno, "BRAN").map(|(r, _)| r)
     }
     fn dbnum_of(&self, refno: RefU64) -> Option<u32> {
         DirectTreeService::dbnum_of(self, refno)
     }
 
     fn name_of(&self, refno: RefU64) -> Option<String> {
+        let epoch = self.lineage_epoch();
+        if epoch > 0 {
+            let step = self.shared_lineage_step(epoch, refno)?;
+            return (!step.name.is_empty()).then_some(step.name);
+        }
         DirectTreeService::name_of(self, refno)
     }
 
@@ -653,6 +717,12 @@ impl ElementAttributes for DirectTreeService {
     }
 
     fn noun_of(&self, refno: RefU64) -> Option<String> {
+        let epoch = self.lineage_epoch();
+        if epoch > 0 {
+            let step = self.shared_lineage_step(epoch, refno)?;
+            let upper = step.noun.trim().to_ascii_uppercase();
+            return (!upper.is_empty()).then_some(upper);
+        }
         DirectTreeService::noun_of(self, refno)
             .ok()
             .map(|noun| noun.trim().to_ascii_uppercase())
@@ -660,13 +730,36 @@ impl ElementAttributes for DirectTreeService {
     }
 
     fn attr_string_of(&self, refno: RefU64, key: &str) -> Option<String> {
-        let map = self.tree_store().named_attmap(refno).ok()?;
+        let map = self.cached_named_attmap(refno)?;
         named_attr_to_string(map.get(key)?)
     }
 
 
     fn ancestor_of_noun(&self, refno: RefU64, noun: &str) -> Option<(RefU64, String)> {
         let target = noun.trim().to_ascii_uppercase();
+        if target.is_empty() {
+            return None;
+        }
+        let epoch = self.lineage_epoch();
+        if epoch > 0 {
+            let mut seen = HashSet::new();
+            let mut current = refno;
+            let mut found: Option<(RefU64, String)> = None;
+            while current.0 != 0 {
+                if !seen.insert(current) || seen.len() > 4096 {
+                    return None;
+                }
+                let step = self.shared_lineage_step(epoch, current)?;
+                if found.is_none() && step.noun.trim().eq_ignore_ascii_case(&target) {
+                    found = Some((current, step.name));
+                }
+                match step.owner {
+                    Some(owner) if owner.0 != 0 => current = owner,
+                    _ => break,
+                }
+            }
+            return found;
+        }
         self.ancestors(refno)
             .ok()?
             .into_iter()

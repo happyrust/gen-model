@@ -2674,6 +2674,8 @@ pub async fn run(
     attrs: Arc<dyn ElementAttributes>,
 ) -> AttrRuleCheckResponse {
     let t0 = Instant::now();
+    let attrs: Arc<dyn ElementAttributes> =
+        Arc::new(super::MemoizedElementAttributes::new(attrs));
     let (semantics, mut extra_warnings) = match room::load().await {
         Ok(sem) => (sem, Vec::new()),
         Err(err) => (

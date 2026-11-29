@@ -2116,6 +2116,8 @@ pub async fn run(
         };
         (entries, format!("{state:?}"), state.is_ready())
     };
+    let attrs: Arc<dyn ElementAttributes> =
+        Arc::new(super::MemoizedElementAttributes::new(attrs));
     let (config, config_warning) = load_effective_room_rule_config();
     let mut response = tokio::task::spawn_blocking(move || {
         let mut entries = entries;
