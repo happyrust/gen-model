@@ -1,0 +1,333 @@
+name: Ubuntu Stack Package
+
+# 在 Ubuntu 24.04 runner 上完整构建并打包「Ubuntu 监控部署离线包」：
+#   - 后端 bin/aios-database（含最新几何/增量/z-fighting #369/#407 修复）
+#   - 监控面板代理 deploy-dash-agent（含内嵌 Vue 监控面板与 Linux stack.sh / flock / winsys_unix 适配）
+#   - 前端 www/（plant3d-web main 最新构建）与 web/（plant-ui web/public）
+#   - SurrealDB 2.1.4 自研 fork（取自 surreal-linux-x64-fork 制品）、nginx、jq 1.8.2、stack.sh
+# 仅构建、测试、打包并上传 GitHub Actions 制品，不自动覆盖线上服务器。
+
+on:
+  workflow_dispatch:
+    inputs:
+      vendor_ref:
+        description: '五个 vendor 仓统一使用的分支或提交'
+        required: false
+        default: 'main'
+        type: string
+      plant_ui_ref:
+        description: 'plant-ui 分支或提交'
+        required: false
+        default: 'master'
+        type: string
+      plant3d_web_ref:
+        description: 'plant3d-web 分支或提交'
+        required: false
+        default: 'main'
+        type: string
+      release_label:
+        description: '安装包后缀标签（留空则自动用 ci-YYYYMMDD）'
+        required: false
+        default: ''
+        type: string
+  push:
+    branches: ['ci/ubuntu-package-*']
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ubuntu-stack-package-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_NIGHTLY: nightly-2026-11-19
+  PROTOC_ARCHIVE_URL: https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-linux-x86_64.zip
+  JQ_VERSION: 1.8.2
+  JQ_URL: https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64
+  JQ_SHA256: b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f
+  SURREAL_RUN_ID: "35314911199"
+  VENDOR_REF: ${{ inputs.vendor_ref || 'main' }}
+  PLANT_UI_REF: ${{ inputs.plant_ui_ref || 'master' }}
+  PLANT3D_WEB_REF: ${{ inputs.plant3d_web_ref || 'main' }}
+
+jobs:
+  build-ubuntu-stack-package:
+    name: Build & pack Ubuntu monitoring deployment bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+
+    steps:
+      - name: Checkout gen-model
+        uses: actions/checkout@v4
+        with:
+          path: gen-model
+
+      - name: Checkout vendor path dependencies
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_PAT}" ]; then
+            echo "secret GH_PAT 未设置：无法克隆私有 vendor 仓" >&2
+            exit 1
+          fi
+          mkdir -p vendor
+          for repo in e3d-model e3d-io e3d-attlib plant-mbd old-aios-core; do
+            git clone --quiet --depth 1 --branch "${VENDOR_REF}" \
+              "https://x-access-token:${GH_PAT}@github.com/happyrust/${repo}.git" "vendor/${repo}"
+            echo "${repo} -> $(git -C "vendor/${repo}" rev-parse --short HEAD)"
+          done
+          mkdir -p gen-model/vendor
+          ln -sfn "${GITHUB_WORKSPACE}/vendor" gen-model/vendor/shared
+
+      - name: Checkout plant-ui web assets
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          set -euo pipefail
+          git clone --quiet --depth 1 --filter=blob:none --sparse \
+            --branch "${PLANT_UI_REF}" \
+            "https://x-access-token:${GH_PAT}@github.com/happyrust/plant-ui.git" plant-ui
+          git -C plant-ui sparse-checkout set web/public
+          PLANT_UI_SHA="$(git -C plant-ui rev-parse --short HEAD)"
+          echo "PLANT_UI_COMMIT=${PLANT_UI_SHA}" >> "$GITHUB_ENV"
+          echo "plant-ui -> ${PLANT_UI_SHA}"
+          for f in index.html config.example.json \
+                   pkg/rs-plant.js pkg/rs-plant.d.ts \
+                   pkg/rs-plant_bg.wasm pkg/rs-plant_bg.wasm.d.ts \
+                   assets/fonts/AlibabaPuHuiTi-2-55-Regular.ttf \
+                   assets/fonts/AlibabaPuHuiTi-2-65-Medium.ttf \
+                   assets/fonts/AlibabaPuHuiTi-2-75-SemiBold.ttf \
+                   assets/textures/viewport-placeholder.jpg; do
+            [ -f "plant-ui/web/public/$f" ] || { echo "缺 plant-ui/web/public/$f" >&2; exit 1; }
+          done
+
+      - name: Checkout plant3d-web
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          set -euo pipefail
+          git clone --quiet --depth 1 --branch "${PLANT3D_WEB_REF}" \
+            "https://x-access-token:${GH_PAT}@github.com/happyrust/plant3d-web.git" plant3d-web
+          P3W_SHA="$(git -C plant3d-web rev-parse --short HEAD)"
+          P3W_VER="$(node -p "require('./plant3d-web/package.json').version" 2>/dev/null || echo '0.2.12')"
+          echo "PLANT3D_WEB_COMMIT=${P3W_SHA}" >> "$GITHUB_ENV"
+          echo "PLANT3D_WEB_VERSION=${P3W_VER}" >> "$GITHUB_ENV"
+          echo "plant3d-web -> ${P3W_VER} @ ${P3W_SHA}"
+
+      - name: Install system dependencies (build + nginx)
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y cmake clang libclang-dev pkg-config libssl-dev unzip nginx
+          libclang_dir="$(dirname "$(find /usr/lib/llvm-* -name 'libclang.so*' -print -quit)")"
+          echo "LIBCLANG_PATH=${libclang_dir}" >> "$GITHUB_ENV"
+          echo "libclang=${libclang_dir}"
+          /usr/sbin/nginx -v
+
+      - name: Install protoc and static jq
+        run: |
+          set -euo pipefail
+          curl -fsSL "$PROTOC_ARCHIVE_URL" -o /tmp/protoc.zip
+          unzip -q /tmp/protoc.zip -d /tmp/protoc
+          chmod +x /tmp/protoc/bin/protoc
+          echo "PROTOC=/tmp/protoc/bin/protoc" >> "$GITHUB_ENV"
+          /tmp/protoc/bin/protoc --version
+
+          curl -fsSL "$JQ_URL" -o /tmp/jq-linux-amd64
+          echo "${JQ_SHA256}  /tmp/jq-linux-amd64" | sha256sum --check --quiet
+          chmod +x /tmp/jq-linux-amd64
+          /tmp/jq-linux-amd64 --version
+
+      - name: Setup Node.js and build plant3d-web
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: plant3d-web/package-lock.json
+
+      - name: Build plant3d-web frontend (www)
+        working-directory: plant3d-web
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build
+          test -f dist/index.html
+          du -sh dist
+
+      - name: Install Rust toolchains (stable for deploy-dash-agent, nightly for aios-database)
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          if ! rustup toolchain install "$RUST_NIGHTLY" --profile minimal; then
+            echo "::warning::${RUST_NIGHTLY} 不可用，回退最新 nightly"
+            rustup toolchain install nightly --profile minimal
+            echo "RUST_NIGHTLY=nightly" >> "$GITHUB_ENV"
+          fi
+          rustup run stable rustc --version
+          rustup run "$RUST_NIGHTLY" rustc --version || rustup run nightly rustc --version
+
+      - name: Restore deploy-dash cargo cache
+        id: dash-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target-deploy-dash
+          key: cargo-linux-deploy-dash-${{ hashFiles('gen-model/tools/deploy-dash/Cargo.lock') }}
+          restore-keys: |
+            cargo-linux-deploy-dash-
+
+      - name: Test and build Linux deploy-dash-agent (stable)
+        env:
+          RUSTUP_TOOLCHAIN: stable
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-deploy-dash
+        run: |
+          set -euo pipefail
+          cargo test --locked \
+            --manifest-path gen-model/tools/deploy-dash/Cargo.toml \
+            --workspace --features deploy-dash/headless-agent
+          cargo build --release --locked \
+            --manifest-path gen-model/tools/deploy-dash/Cargo.toml \
+            -p deploy-dash --bin deploy-dash-agent --features headless-agent
+          ls -lh "${CARGO_TARGET_DIR}/release/deploy-dash-agent"
+
+      - name: Save deploy-dash cargo cache
+        if: always() && steps.dash-cache.outcome == 'success' && steps.dash-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target-deploy-dash
+          key: cargo-linux-deploy-dash-${{ hashFiles('gen-model/tools/deploy-dash/Cargo.lock') }}
+
+      - name: Restore aios-database cargo cache
+        id: backend-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            gen-model/target
+          key: cargo-linux-ubuntu-pkg-${{ hashFiles('gen-model/Cargo.lock') }}
+          restore-keys: |
+            cargo-linux-ubuntu-pkg-
+            cargo-linux-release-
+
+      - name: Test merged fixes (#369 / #407) and build Linux aios-database (release)
+        working-directory: gen-model
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.RUST_NIGHTLY }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}/gen-model/target
+          RUSTFLAGS: "-Z threads=8 --cfg rustix_use_libc"
+        run: |
+          set -euo pipefail
+          cargo test --locked --lib \
+            --no-default-features \
+            --features ws,gen_model,manifold,project_hd,http_api,collab_relay \
+            -- mesh_coplanar_clean receipt_roots_under e3d_mesh_store generator_identity model_read_route
+          cargo build --release --locked --bin aios-database \
+            --no-default-features \
+            --features ws,gen_model,manifold,project_hd,http_api,collab_relay
+          ls -lh "${CARGO_TARGET_DIR}/release/aios-database"
+          "${CARGO_TARGET_DIR}/release/aios-database" version
+
+      - name: Save aios-database cargo cache
+        if: always() && steps.backend-cache.outcome == 'success' && steps.backend-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            gen-model/target
+          key: cargo-linux-ubuntu-pkg-${{ hashFiles('gen-model/Cargo.lock') }}
+
+      - name: Download SurrealDB 2.1.4 fork (Linux x86_64)
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/surreal-fork
+          gh run download "$SURREAL_RUN_ID" -R happyrust/gen-model \
+            -n surreal-linux-x64-fork -D /tmp/surreal-fork
+          SURREAL_BIN="$(find /tmp/surreal-fork -type f -name surreal | head -n 1)"
+          test -n "$SURREAL_BIN"
+          chmod +x "$SURREAL_BIN"
+          "$SURREAL_BIN" version
+          echo "SURREAL_BIN=${SURREAL_BIN}" >> "$GITHUB_ENV"
+
+      - name: Run stack.sh unit tests (90 assertions)
+        working-directory: gen-model
+        run: |
+          set -euo pipefail
+          JQ=/tmp/jq-linux-amd64 bash scripts/stack/linux/tests/run.sh
+
+      - name: Assemble Ubuntu monitoring deployment package
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          BACKEND_SHORT="$(git -C gen-model rev-parse --short=9 HEAD)"
+          LABEL_ARG=()
+          if [ -n "${{ inputs.release_label }}" ]; then
+            LABEL_ARG=(--label "${{ inputs.release_label }}")
+          fi
+          bash gen-model/scripts/stack/linux/pack-from-ci.sh \
+            --surreal "$SURREAL_BIN" \
+            --backend "${GITHUB_WORKSPACE}/gen-model/target/release/aios-database" \
+            --nginx /usr/sbin/nginx \
+            --mime /etc/nginx/mime.types \
+            --jq /tmp/jq-linux-amd64 \
+            --agent "${GITHUB_WORKSPACE}/target-deploy-dash/release/deploy-dash-agent" \
+            --dboption gen-model/DbOption.toml \
+            --resource-dir gen-model/resource \
+            --schema-dir vendor/e3d-io/schema \
+            --web-dir plant-ui/web/public \
+            --www-dir plant3d-web/dist \
+            --backend-branch "${GITHUB_REF_NAME}" \
+            --backend-commit "$BACKEND_SHORT" \
+            --web-version "${PLANT3D_WEB_VERSION}" \
+            --web-branch "${PLANT3D_WEB_REF}" \
+            --web-commit "${PLANT3D_WEB_COMMIT}" \
+            --plant-ui-branch "${PLANT_UI_REF}" \
+            --plant-ui-commit "${PLANT_UI_COMMIT}" \
+            --out "${GITHUB_WORKSPACE}/dist" \
+            "${LABEL_ARG[@]}"
+          ls -lh dist/
+
+      - name: Smoke-verify extracted Ubuntu monitoring deployment package
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/pkg-verify
+          TARBALL="$(find dist -maxdepth 1 -name '*.tar.gz' | head -n 1)"
+          test -n "$TARBALL"
+          (cd dist && sha256sum -c "$(basename "$TARBALL").sha256")
+          tar -xzf "$TARBALL" -C /tmp/pkg-verify
+          PKG_DIR="$(find /tmp/pkg-verify -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          test -d "$PKG_DIR"
+          (
+            cd "$PKG_DIR"
+            ./bin/jq -r '.files[] | "\(.sha256)  \(.path)"' release.json | sha256sum --check --quiet
+            ./bin/aios-database version
+            ./bin/surreal version
+            ./bin/nginx/nginx -v
+            ./bin/jq --version
+            ./deploy-dash-agent --help >/dev/null
+            echo "✓ 压缩包校验值、全部二进制可执行性与 deploy-dash-agent 验收通过"
+          )
+
+      - name: Upload Ubuntu monitoring deployment package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-stack-package-${{ github.run_number }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+            dist/*.release.json
+          retention-days: 90
+          if-no-files-found: error
