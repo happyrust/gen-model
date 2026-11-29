@@ -3101,6 +3101,33 @@ pub(crate) async fn query_branch(
     Ok((result, dbnum))
 }
 
+/// 规则校验专用的单根 BRAN 建链读取（允许属主为 `HVAC` 的风管 BRAN，#416）。
+async fn query_branch_for_rule_check(
+    branch: RefU64,
+) -> Result<
+    (
+        crate::mbd::branch_query::BranchQueryWithDiameters,
+        Option<u32>,
+    ),
+    SpatialApiError,
+> {
+    let text = RefnoEnum::from(branch).to_pdms_str();
+    let refno = crate::fast_model::e3d_model_service::parse_refno(&text)
+        .map_err(|error| ApiError::bad_request(format!("refno `{text}` 无法解析：{error:#}")))?;
+    let dbnum = u32::try_from(refno.dbno()).ok();
+    let set = super::mbd::service()
+        .await?
+        .build_set(refno.dbno(), None)
+        .map_err(ApiError::from_domain)?;
+    let result = tokio::task::spawn_blocking(move || {
+        crate::mbd::branch_query_for_rule_check(&set, refno)
+    })
+    .await
+    .map_err(|join| ApiError::from_domain(anyhow::anyhow!("rule-check bran task aborted: {join}")))?
+    .map_err(super::mbd::api_error)?;
+    Ok((result, dbnum))
+}
+
 /// `GET /api/v1/spatial/centerline` 的 query 串：身份三格 + `refno`。
 #[derive(Debug, Default, Deserialize)]
 pub struct SpatialCenterlineReq {
@@ -3494,7 +3521,7 @@ pub async fn rule_check_bran_chain(
                 "refno 格式非法（应为 a/b 或 a_b）: {raw}"
             )))
         })?;
-    let (query, _dbnum) = query_branch(branch).await?;
+    let (query, _dbnum) = query_branch_for_rule_check(branch).await?;
     let chain = rule_check::bran::BranchChain::from_query(branch, &query.result)
         .map_err(|message| SpatialApiError::from(ApiError::precondition(message)))?;
     Ok(Json(chain.to_json()))
@@ -3548,7 +3575,7 @@ pub async fn rule_check_bran_run(
         false,
     )
     .map_err(|msg| SpatialApiError::from(ApiError::bad_request(msg)))?;
-    let (query, _dbnum) = query_branch(branch).await?;
+    let (query, _dbnum) = query_branch_for_rule_check(branch).await?;
     let chain = rule_check::bran::BranchChain::from_query(branch, &query.result)
         .map_err(|message| SpatialApiError::from(ApiError::precondition(message)))?;
     let config = rule_check::bran_rules::BranRuleConfig::default();
@@ -3640,6 +3667,8 @@ pub async fn rule_check_bran_run_all(
     }
     let service = super::mbd::service().await?;
     let mut per_branch = Vec::new();
+    let mut brans_skipped = 0usize;
+    let mut brans_missing_db = 0usize;
     for (dbno, group) in by_db {
         let service = service.clone();
         let attrs = attrs.clone();
@@ -3648,14 +3677,38 @@ pub async fn rule_check_bran_run_all(
             let set = service.build_set(dbno, None)?;
             let config = rule_check::bran_rules::BranRuleConfig::default();
             let mut done = Vec::with_capacity(group.len());
+            let mut skipped = 0usize;
+            let mut missing_db = 0usize;
             let mut failed = Vec::new();
             for (branch, refno) in group {
-                let chain = crate::mbd::branch_query_with_diameters(&set, refno)
-                    .map_err(|error| error.to_string())
-                    .and_then(|query| {
-                        rule_check::bran::BranchChain::from_query(branch, &query.result)
-                    });
-                let chain = match chain {
+                let query = match crate::mbd::branch_query_for_rule_check(&set, refno) {
+                    Ok(q) => q,
+                    Err(crate::mbd::BranchQueryError::Db(
+                        e3d_io::db_element::DbElementError::DbNotRegistered { .. },
+                    )) => {
+                        missing_db += 1;
+                        continue;
+                    }
+                    Err(
+                        crate::mbd::BranchQueryError::NotRouteContainer { .. }
+                        | crate::mbd::BranchQueryError::NotPipeRoute { .. },
+                    ) => {
+                        skipped += 1;
+                        continue;
+                    }
+                    Err(error) => {
+                        let msg = error.to_string();
+                        if msg.contains("没注册进这个 DbSet") {
+                            missing_db += 1;
+                        } else if msg.contains("branch has no members") {
+                            skipped += 1;
+                        } else {
+                            failed.push(format!("{}: {msg}", branch.to_pdms_str()));
+                        }
+                        continue;
+                    }
+                };
+                let chain = match rule_check::bran::BranchChain::from_query(branch, &query.result) {
                     Ok(chain) => chain,
                     Err(message) => {
                         failed.push(format!("{}: {message}", branch.to_pdms_str()));
@@ -3675,15 +3728,24 @@ pub async fn rule_check_bran_run_all(
                     None => rule_check::bran_rules::evaluate_chain(&chain, ids.as_deref(), &config),
                 });
             }
-            anyhow::Ok((done, failed))
+            anyhow::Ok((done, skipped, missing_db, failed))
         })
         .await;
         match outcome {
-            Ok(Ok((done, failed))) => {
+            Ok(Ok((done, skipped, missing_db, failed))) => {
                 per_branch.extend(done);
+                brans_skipped += skipped;
+                brans_missing_db += missing_db;
                 failures.extend(failed);
             }
-            Ok(Err(error)) => failures.push(format!("库 {dbno} 打不开: {error:#}")),
+            Ok(Err(error)) => {
+                let msg = format!("{error:#}");
+                if msg.contains("没注册进这个 DbSet") {
+                    brans_missing_db += 1;
+                } else {
+                    failures.push(format!("库 {dbno} 打不开: {msg}"));
+                }
+            }
             Err(join) => failures.push(format!("库 {dbno} 的评测任务异常结束: {join}")),
         }
     }
@@ -3694,6 +3756,20 @@ pub async fn rule_check_bran_run_all(
         failures,
         started.elapsed().as_millis(),
     );
+    aggregated.brans_skipped = brans_skipped;
+    aggregated.brans_missing_db = brans_missing_db;
+    if brans_missing_db > 0 {
+        aggregated.warnings.insert(
+            0,
+            format!("有 {brans_missing_db} 根 BRAN 因依赖库不在当前 MDB 而跳过"),
+        );
+    }
+    if brans_skipped > 0 {
+        aggregated.warnings.insert(
+            0,
+            format!("有 {brans_skipped} 根 BRAN 因非路由容器或空支管跳过"),
+        );
+    }
     aggregated.scope_applied = scope_applied;
     if !scope_warnings.is_empty() {
         let mut combined = scope_warnings;

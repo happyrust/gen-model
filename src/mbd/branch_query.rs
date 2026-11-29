@@ -224,7 +224,7 @@ pub fn branch_query_with_diameters(
     set: &Arc<DbSet>,
     refno: RefNo,
 ) -> Result<BranchQueryWithDiameters, BranchQueryError> {
-    branch_query_with(set, refno, EmptyBranch::RootError)
+    branch_query_inner(set, refno, EmptyBranch::RootError, false)
 }
 
 /// 出图入口用的 [`branch_query_with_diameters`]：空支管照常给一份没有成员的视图（[`EmptyBranch::View`]）。
@@ -232,13 +232,23 @@ pub fn branch_query_for_layout(
     set: &Arc<DbSet>,
     refno: RefNo,
 ) -> Result<BranchQueryWithDiameters, BranchQueryError> {
-    branch_query_with(set, refno, EmptyBranch::View)
+    branch_query_inner(set, refno, EmptyBranch::View, false)
 }
 
-fn branch_query_with(
+/// 规则校验专用入口（#416）：允许构建属主为 `HVAC` 的风管 BRAN 成员链（MBD 入口照旧拦截风管）；
+/// 风管上不回落填充管道外径 `outside_diameter`（避免 `PBOR = 宽 + 高` 被误当管径使用）。
+pub fn branch_query_for_rule_check(
+    set: &Arc<DbSet>,
+    refno: RefNo,
+) -> Result<BranchQueryWithDiameters, BranchQueryError> {
+    branch_query_inner(set, refno, EmptyBranch::RootError, true)
+}
+
+fn branch_query_inner(
     set: &Arc<DbSet>,
     refno: RefNo,
     empty_branch: EmptyBranch,
+    allow_hvac: bool,
 ) -> Result<BranchQueryWithDiameters, BranchQueryError> {
     let container = set.element(refno);
     if !container.exists()? {
@@ -251,7 +261,8 @@ fn branch_query_with(
             noun: container_noun,
         });
     }
-    if route_discipline(&container)? == RouteDiscipline::Hvac {
+    let is_hvac = route_discipline(&container)? == RouteDiscipline::Hvac;
+    if is_hvac && !allow_hvac {
         return Err(BranchQueryError::NotPipeRoute {
             refno,
             noun: container_noun,
@@ -386,15 +397,16 @@ fn branch_query_with(
             None => (None, None),
         };
 
-        // CGETOD：到达这一站的槽位（Head→首站也算）离开侧选中的管子目录件外径。
-        let slot_od = match station {
-            Some(k) => catalogue_od(&route.tubes[k].from)?,
-            None => None,
+        // CGETOD：到达这一站的槽位（Head→首站也算）离开侧选中的管子目录件外径；风管不取管道外径。
+        let slot_od = match (is_hvac, station) {
+            (false, Some(k)) => catalogue_od(&route.tubes[k].from)?,
+            _ => None,
         };
 
         if let (Some(_), Some(arrive_point), Some((from_refno, from, from_dir_known))) =
             (station, arrive, last_leave.as_ref())
         {
+            let before = members.len();
             push_implied_tube(
                 &mut members,
                 &mut diameters,
@@ -408,6 +420,11 @@ fn branch_query_with(
                 ArriveCheck::Member,
                 slot_od,
             );
+            if is_hvac && members.len() > before {
+                if let Some(last) = members.last_mut() {
+                    last.outside_diameter = None;
+                }
+            }
         }
 
         let world = match world_matrix(&member) {
@@ -524,7 +541,11 @@ fn branch_query_with(
             pos: pos.map(|origin: DVec3| origin.to_array()),
             arrive_refno: None,
             order: members.len() as u32,
-            outside_diameter: outside_diameter(slot_od, arrive.and_then(|point| point.bore)),
+            outside_diameter: if is_hvac {
+                None
+            } else {
+                outside_diameter(slot_od, arrive.and_then(|point| point.bore))
+            },
             arrive_noun: None,
             ppoints,
             arrive_ppoint,
@@ -561,12 +582,17 @@ fn branch_query_with(
         } else {
             ArriveCheck::Skip
         };
-        let tail_slot_od = route
-            .tubes
-            .last()
-            .map(|slot| catalogue_od(&slot.from))
-            .transpose()?
-            .flatten();
+        let tail_slot_od = if is_hvac {
+            None
+        } else {
+            route
+                .tubes
+                .last()
+                .map(|slot| catalogue_od(&slot.from))
+                .transpose()?
+                .flatten()
+        };
+        let before = members.len();
         push_implied_tube(
             &mut members,
             &mut diameters,
@@ -580,6 +606,11 @@ fn branch_query_with(
             arrive_check,
             tail_slot_od,
         );
+        if is_hvac && members.len() > before {
+            if let Some(last) = members.last_mut() {
+                last.outside_diameter = None;
+            }
+        }
     }
     fields::assign_navigation(&mut members, &slot_from);
 

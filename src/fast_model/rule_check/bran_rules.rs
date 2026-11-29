@@ -1944,10 +1944,18 @@ fn evaluate_hvac_duct_joint_consistency(
                     ),
                 )
             })
-        } else if let (Some(od_a), Some(od_b)) = (a.outside_diameter_mm, b.outside_diameter_mm) {
-            let d = (od_a - od_b).abs();
-            (d > DUCT_DIM_TOL_MM)
-                .then(|| (d, format!("风管口径不一致（{od_a:.1} vs {od_b:.1} mm）")))
+        } else if a.desp.len() == 1
+            && b.desp.len() == 1
+            && a.desp[0] > 0.0
+            && b.desp[0] > 0.0
+        {
+            let d = (a.desp[0] - b.desp[0]).abs();
+            (d > DUCT_DIM_TOL_MM).then(|| {
+                (
+                    d,
+                    format!("圆形风管截面直径不一致（{:.1} vs {:.1} mm）", a.desp[0], b.desp[0]),
+                )
+            })
         } else {
             None
         };
@@ -2257,14 +2265,24 @@ pub struct BranRunAllRuleJson {
     pub truncated: bool,
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 /// `GET /api/v1/rule-check/bran/run-all` 的应答。
 #[derive(Debug, Serialize)]
 pub struct BranRunAllResponse {
-    /// 隐式管身索引里的 BRAN 数。
+    /// 隐式管身索引里的 BRAN 数（带范围时为范围内的 BRAN 数）。
     pub brans_total: usize,
     /// 建链成功、跑了规则的 BRAN 数。
     pub brans_checked: usize,
-    /// 建链失败、或所在库打不开的 BRAN 数；明细只列前 20 条在 `warnings`。
+    /// 非路由容器或空支管等不适用跳过的 BRAN 数（#416）。
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub brans_skipped: usize,
+    /// 依赖库不在当前 MDB（`DbNotRegistered`）而跳过的 BRAN 数（#416）。
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub brans_missing_db: usize,
+    /// 真实建链失败、或所在库打不开的 BRAN 数；明细只列前 20 条在 `warnings`。
     pub brans_failed: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope_applied: Option<Vec<String>>,
@@ -2361,9 +2379,11 @@ pub fn aggregate_run_all(
             .take(20)
             .map(|failure| format!("BRAN 未能评测: {failure}")),
     );
-        BranRunAllResponse {
+    BranRunAllResponse {
         brans_total,
         brans_checked,
+        brans_skipped: 0,
+        brans_missing_db: 0,
         brans_failed,
         scope_applied: None,
         rules_run: results.len(),

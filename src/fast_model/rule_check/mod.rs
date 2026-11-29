@@ -3261,6 +3261,52 @@ fn is_wall_mounted_case_box(item: &Item, attrs: &dyn ElementAttributes) -> bool 
     ["CR", "AR", "BE"].iter().any(|code| text.contains(code))
 }
 
+/// 同属主（PIPE / HVAC）下两根不同 BRAN 在分支件接头处相碰免报的分支件类型与最大贴合距（#412）。
+const JUNCTION_BRANCH_FITTING_NOUNS: &[&str] = &["BRCO", "TEE", "OLET", "THRE", "CROS"];
+const JUNCTION_TOUCH_MAX_MM: f32 = 1.0;
+
+fn is_junction_branch_fitting(noun: &str) -> bool {
+    JUNCTION_BRANCH_FITTING_NOUNS
+        .iter()
+        .any(|n| n.eq_ignore_ascii_case(noun))
+}
+
+fn bran_route_owner(
+    bran: RefU64,
+    attrs: &dyn ElementAttributes,
+    cache: &mut HashMap<RefU64, Option<RefU64>>,
+) -> Option<RefU64> {
+    *cache.entry(bran).or_insert_with(|| {
+        attrs
+            .ancestor_of_noun(bran, "PIPE")
+            .or_else(|| attrs.ancestor_of_noun(bran, "HVAC"))
+            .map(|(r, _)| r)
+    })
+}
+
+fn is_same_owner_branch_fitting_pair(
+    source_noun: &str,
+    source_bran: Option<RefU64>,
+    target_noun: &str,
+    target_bran: Option<RefU64>,
+    attrs: &dyn ElementAttributes,
+    owner_cache: &mut HashMap<RefU64, Option<RefU64>>,
+) -> bool {
+    if !is_junction_branch_fitting(source_noun) && !is_junction_branch_fitting(target_noun) {
+        return false;
+    }
+    let (Some(sb), Some(tb)) = (source_bran, target_bran) else {
+        return false;
+    };
+    if sb == tb {
+        return false;
+    }
+    let Some(so) = bran_route_owner(sb, attrs, owner_cache) else {
+        return false;
+    };
+    Some(so) == bran_route_owner(tb, attrs, owner_cache)
+}
+
 /// 一根 BRAN 的 `HREF` / `TREF` 原文，按 BRAN 缓存：同一根管的成员会反复问到它。
 fn bran_links<'c>(
     bran: RefU64,
@@ -3815,9 +3861,12 @@ struct Candidate {
     measured: f32,
     /// 目标集按 `INSU` 外扩的厚度（mm）。
     pad_mm: f32,
+    /// 同 PIPE / HVAC 属主下的两根不同 BRAN 且一侧为分支件（`precise=1` 时按精算距离 ≤1 mm 免报，#412）。
+    same_owner_branch_junction: bool,
 }
 
 /// [`evaluate_raw`] 的产物：候选已圈定，复核、同对去重、排序、截断都在 [`finalize`]。
+#[derive(Debug, Clone)]
 struct RawRuleResult {
     rule: &'static RuleSpec,
     source_items: usize,
@@ -3968,6 +4017,7 @@ fn evaluate_raw_scoped(
             CmpOp::Gt | CmpOp::Gte | CmpOp::GteSourceAttrOrSpanPlus { .. }
         );
     let mut link_cache: HashMap<RefU64, [Option<String>; 2]> = HashMap::new();
+    let mut owner_cache: HashMap<RefU64, Option<RefU64>> = HashMap::new();
     let target_expands = match &rule.target {
         TargetSpec::Set(spec) => spec.expand_by_insulation,
         TargetSpec::SameAsSource => rule.source.expand_by_insulation,
@@ -4044,8 +4094,8 @@ fn evaluate_raw_scoped(
             None
         };
         let probe = build_probe(&item.aabb, rule.measure, probe_r, item_dir);
-        let mut nearest: Option<(f32, &RStarBoundingBox)> = None;
-        let mut failing: Vec<(f32, &RStarBoundingBox)> = Vec::new();
+        let mut nearest: Option<(f32, &RStarBoundingBox, bool)> = None;
+        let mut failing: Vec<(f32, &RStarBoundingBox, bool)> = Vec::new();
         for cand in target_tree.locate_intersecting_bounds(&probe) {
             if cand.refno == item.refno {
                 continue;
@@ -4098,12 +4148,25 @@ fn evaluate_raw_scoped(
             {
                 continue;
             }
+            let same_owner_junction = exclude_connected
+                && !passes(rule.op, d, effective_threshold)
+                && is_same_owner_branch_fitting_pair(
+                    &item.noun,
+                    source_bran,
+                    &cand.noun,
+                    target_bran,
+                    attrs,
+                    &mut owner_cache,
+                );
+            if same_owner_junction && !need_pads && d <= JUNCTION_TOUCH_MAX_MM {
+                continue;
+            }
             if keep_all {
                 if !passes(rule.op, d, effective_threshold) {
-                    failing.push((d, cand));
+                    failing.push((d, cand, same_owner_junction));
                 }
-            } else if nearest.map_or(true, |(best, _)| d < best) {
-                nearest = Some((d, cand));
+            } else if nearest.map_or(true, |(best, _, _)| d < best) {
+                nearest = Some((d, cand, same_owner_junction));
             }
         }
         let picked = if keep_all {
@@ -4112,8 +4175,8 @@ fn evaluate_raw_scoped(
             failing
         } else {
             match nearest {
-                Some((measured, cand)) if !passes(rule.op, measured, effective_threshold) => {
-                    vec![(measured, cand)]
+                Some((measured, cand, junc)) if !passes(rule.op, measured, effective_threshold) => {
+                    vec![(measured, cand, junc)]
                 }
                 _ => Vec::new(),
             }
@@ -4128,7 +4191,7 @@ fn evaluate_raw_scoped(
         };
         let candidates = picked
             .into_iter()
-            .map(|(measured, cand)| Candidate {
+            .map(|(measured, cand, same_owner_branch_junction)| Candidate {
                 refno: cand.refno,
                 noun: cand.noun.clone(),
                 measured,
@@ -4143,6 +4206,7 @@ fn evaluate_raw_scoped(
                 } else {
                     0.0
                 },
+                same_owner_branch_junction,
             })
             .collect();
         findings.push(Finding {
@@ -4273,11 +4337,19 @@ fn refine_finding_candidates<'a>(
         let verdict = match outcome {
             precise::ExactOutcome::Unavailable => {
                 stats.unavailable += 1;
-                Some(Verdict::aabb(cand))
+                if cand.same_owner_branch_junction && cand.measured <= JUNCTION_TOUCH_MAX_MM {
+                    None
+                } else {
+                    Some(Verdict::aabb(cand))
+                }
             }
             precise::ExactOutcome::Capped => {
                 stats.capped += 1;
-                Some(Verdict::aabb(cand))
+                if cand.same_owner_branch_junction && cand.measured <= JUNCTION_TOUCH_MAX_MM {
+                    None
+                } else {
+                    Some(Verdict::aabb(cand))
+                }
             }
             precise::ExactOutcome::Beyond(_) => {
                 stats.exact += 1;
@@ -4286,7 +4358,9 @@ fn refine_finding_candidates<'a>(
             precise::ExactOutcome::Distance(distance) => {
                 stats.exact += 1;
                 let clearance = (distance - finding.source_pad_mm - cand.pad_mm).max(0.0);
-                if passes(rule.op, clearance, finding.threshold_mm) {
+                if cand.same_owner_branch_junction && distance <= JUNCTION_TOUCH_MAX_MM {
+                    None
+                } else if passes(rule.op, clearance, finding.threshold_mm) {
                     None
                 } else if measures_surface_distance(rule.measure, &cand.noun) {
                     Some(Verdict {
@@ -6390,6 +6464,7 @@ mod tests {
             noun: noun.to_string(),
             measured,
             pad_mm: 0.0,
+            same_owner_branch_junction: false,
         }
     }
 
@@ -6680,6 +6755,74 @@ mod tests {
         assert_eq!(pipe_res.target_items, 3);
         assert_eq!(pipe_res.violation_total, 1);
         assert_eq!(pipe_res.violations[0].target.refno, RefU64(2));
+    }
+
+    #[test]
+    fn same_pipe_branch_fitting_junction_touching_is_exempt_while_parallel_run_still_reports() {
+        let rule = rule_by_id("layout-005");
+        let mut stub = attrs();
+        stub.brans.insert(RefU64(1), RefU64(9001));
+        stub.brans.insert(RefU64(2), RefU64(9002));
+        stub.brans.insert(RefU64(3), RefU64(9003));
+        stub.ancestors
+            .insert((RefU64(9001), "PIPE"), (RefU64(5000), "/P-A".into()));
+        stub.ancestors
+            .insert((RefU64(9002), "PIPE"), (RefU64(5000), "/P-A".into()));
+        stub.ancestors
+            .insert((RefU64(9003), "PIPE"), (RefU64(5001), "/P-B".into()));
+
+        let entries_touch = entries_of(&[
+            bbox(1, "TEE", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+            bbox(2, "TUBE", [10.5, 0.0, 0.0], [20.0, 10.0, 10.0]),
+            bbox(3, "TUBE", [-50.0, 0.0, 0.0], [-40.0, 10.0, 10.0]),
+        ]);
+        let res_touch = evaluate(rule, &entries_touch, &HashMap::new(), &stub);
+        assert_eq!(res_touch.violation_total, 1);
+        let mut pair = [
+            res_touch.violations[0].source.refno.0,
+            res_touch.violations[0].target.refno.0,
+        ];
+        pair.sort_unstable();
+        assert_eq!(pair, [1, 3], "同 PIPE 分支件相碰免报，异 PIPE 真违规照报");
+
+        let entries_parallel = entries_of(&[
+            bbox(1, "TEE", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+            bbox(2, "TUBE", [40.0, 0.0, 0.0], [50.0, 10.0, 10.0]),
+        ]);
+        assert_eq!(
+            evaluate(rule, &entries_parallel, &HashMap::new(), &stub).violation_total,
+            1
+        );
+
+        let entries_overlap_aabb = entries_of(&[
+            bbox(1, "TEE", [0.0, 0.0, 0.0], [20.0, 20.0, 20.0]),
+            bbox(2, "TUBE", [15.0, 0.0, 0.0], [35.0, 20.0, 20.0]),
+        ]);
+        let raw_precise =
+            evaluate_raw(rule, &entries_overlap_aabb, &HashMap::new(), &HashMap::new(), &stub, true);
+        let exact_parallel: precise::ExactMap = [(
+            precise::canonical_pair(
+                precise::Side::of(RefU64(1), "TEE"),
+                precise::Side::of(RefU64(2), "TUBE"),
+            ),
+            precise::ExactOutcome::Distance(30.0),
+        )]
+        .into_iter()
+        .collect();
+        let refined_parallel = finalize(raw_precise.clone(), Some(&exact_parallel));
+        assert_eq!(refined_parallel.violation_total, 1, "精确距 30 mm > 1 mm，不能因 AABB=0 被误免");
+
+        let exact_touch: precise::ExactMap = [(
+            precise::canonical_pair(
+                precise::Side::of(RefU64(1), "TEE"),
+                precise::Side::of(RefU64(2), "TUBE"),
+            ),
+            precise::ExactOutcome::Distance(0.0),
+        )]
+        .into_iter()
+        .collect();
+        let refined_touch = finalize(raw_precise, Some(&exact_touch));
+        assert_eq!(refined_touch.violation_total, 0, "精确距 0 mm ≤ 1 mm，免报");
     }
 
     #[test]
