@@ -173,3 +173,34 @@ Test '[project] dir 可选文件夹名：解析、同步到后端 project_name �
     Assert-ConfigError (Edit-Base 'name = "Sample"' "name = `"Sample`"`ndir = `"sub/bad`"") '只能是一段文件夹名字' '[project] dir 含斜杠'
     Assert-ConfigError (Edit-Base 'name = "Sample"' "name = `"Sample`"`ndir = `"..`"") '只能是一段文件夹名字' '[project] dir 为 ..'
 }
+
+Test 'rs-server 接口与数据库扩展字段：[rs_server] 可配 plat_* / puhua_database_* / mysql_* 且校验类型' {
+    $text = $script:CfgBase + @'
+
+[rs_server]
+exe = "bin/rs-server.exe"
+port = 51098
+template_dir = "rs-server"
+plat_url = "  http://plat.example.invalid:8080/  "
+plat_ukey = "ukey-sample-token"
+puhua_database_ip = "10.0.0.10:3306"
+puhua_database_user = "phuser"
+puhua_database_password = "phpass-sample"
+mysql_ip = "10.0.0.11"
+mysql_port = "3307"
+mysql_user = "myuser"
+mysql_password = "mypass-sample"
+'@
+    $cfg = Get-StackConfig (New-TestConfig $text)
+    Assert-Equal 'http://plat.example.invalid:8080' $cfg.RsServer.PlatUrl 'plat_url 去首尾空白与末尾斜杠'
+    Assert-Equal 'ukey-sample-token' $cfg.RsServer.PlatUkey 'plat_ukey 原样保留'
+    Assert-Equal '10.0.0.10:3306' $cfg.RsServer.PuhuaDatabaseIp 'puhua_database_ip'
+    Assert-Equal 'phuser' $cfg.RsServer.PuhuaDatabaseUser 'puhua_database_user'
+    Assert-Equal 'phpass-sample' $cfg.RsServer.PuhuaDatabasePassword 'puhua_database_password'
+    Assert-Equal '10.0.0.11' $cfg.RsServer.MysqlIp 'mysql_ip'
+    Assert-Equal '3307' $cfg.RsServer.MysqlPort 'mysql_port'
+    Assert-Equal 'myuser' $cfg.RsServer.MysqlUser 'mysql_user'
+    Assert-Equal 'mypass-sample' $cfg.RsServer.MysqlPassword 'mysql_password'
+    Assert-ConfigError ($text.Replace('mysql_port = "3307"', 'mysql_port = 3307')) '带引号的字符串' '[rs_server] mysql_port 类型不对'
+    Assert-ConfigError ($text.Replace('plat_url = "  http://plat.example.invalid:8080/  "', 'plat_url = 123')) '带引号的字符串' '[rs_server] plat_url 类型不对'
+}

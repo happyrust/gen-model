@@ -43,6 +43,9 @@ function New-FakeRelease([string]$Template = $script:RelTemplate, [bool]$Templat
     if ($TemplateBom) { [System.IO.File]::WriteAllText($templatePath, $text, $script:RelBom) } else { [System.IO.File]::WriteAllText($templatePath, $text, $script:TestUtf8) }
     Write-TestFile (Join-Path $src 'resource\surreal\a.surql' ) 'DEFINE FUNCTION fn::a() { RETURN 1; };'
     Write-TestFile (Join-Path $src 'resource\surreal\b.surql') 'DEFINE FUNCTION fn::b() { RETURN 2; };'
+    Write-TestFile (Join-Path $src 'resource\ssc_level.xlsx') 'fake ssc_level table'
+    Write-TestFile (Join-Path $src 'resource\专业分类.xlsx') 'fake major table'
+    Write-TestFile (Join-Path $src 'resource\ssc_room.xlsx') 'fake table that PBS does not read'
     Write-TestFile (Join-Path $src 'schema\e3d31\nouns.json') '{"nouns":[]}'
     Write-TestFile (Join-Path $src 'schema\README.md') 'schema readme'
     Write-TestFile (Join-Path $src 'web\index.html') '<html>plant-ui</html>'
@@ -210,6 +213,40 @@ Test '排除规则：前端的演示页、plant-ui 的本地配置、rs-server �
     Assert-True ($files2 -notcontains 'rs-server/resource/metadata_archive/y.txt') '新名单里的没带'
     # plant-ui 那三样是写死的，不看名单
     Assert-True ($files2 -notcontains 'web/config.json') 'plant-ui 的 config.json 任何时候都不带'
+}
+
+Test 'PBS 的两张配置表：缺省把 resource 根下的 ssc_level.xlsx、专业分类.xlsx 带进包，别的表不带；缺一张不出包；名单可以换' {
+    $fake = New-FakeRelease
+    $r = Invoke-Release $fake
+    Assert-Equal 0 $r.Code "退出码（$($r.Text)）"
+    $files = Get-StageFiles $r.Stage
+    $listed = @($r.Manifest.files | ForEach-Object { $_.path })
+    foreach ($name in 'ssc_level.xlsx', '专业分类.xlsx') {
+        Assert-True ($files -contains "resource/$name") "resource/$name 带了"
+        Assert-True ($listed -contains "resource/$name") "清单里有 resource/$name"
+        Assert-Equal (Get-RelHash (Join-Path $fake.Src "resource\$name")) (Get-RelHash (Join-Path $r.Stage "resource\$name")) "resource/$name 和来源逐字节相同"
+    }
+    Assert-True ($files -notcontains 'resource/ssc_room.xlsx') 'PBS 不读的表不带'
+
+    $short = New-FakeRelease
+    Remove-Item -LiteralPath (Join-Path $short.Src 'resource\专业分类.xlsx')
+    $r2 = Invoke-Release $short
+    Assert-Equal 2 $r2.Code '缺一张：不出包'
+    Assert-Match $r2.Text '专业分类\.xlsx' '说出了缺的是哪一张'
+
+    $named = New-FakeRelease
+    $named.Spec['backend_resource_files'] = @('ssc_room.xlsx')
+    $r3 = Invoke-Release $named
+    Assert-Equal 0 $r3.Code "按名单出包（$($r3.Text)）"
+    $files3 = Get-StageFiles $r3.Stage
+    Assert-True ($files3 -contains 'resource/ssc_room.xlsx') '名单里的带了'
+    Assert-True ($files3 -notcontains 'resource/ssc_level.xlsx') '名单外的没带'
+
+    $none = New-FakeRelease
+    $none.Spec['backend_resource_files'] = @()
+    $r4 = Invoke-Release $none
+    Assert-Equal 0 $r4.Code "名单写成空的（$($r4.Text)）"
+    Assert-Equal 0 @(Get-StageFiles $r4.Stage | Where-Object { $_ -like 'resource/*.xlsx' }).Count '名单写成空的：一张都不带'
 }
 
 Test 'rs-server 的 plant-ui 网页包：rs-server\web\ 里只有 pkg\ 和 virtual-hole\；写 rs_server_plant_ui: false 就不带；没有 wasm 包不出包' {
