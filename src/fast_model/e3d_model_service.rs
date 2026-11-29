@@ -6064,7 +6064,7 @@ pub(crate) fn local_generated_mesh(element: &GeneratedElement) -> PlantMesh {
             vertex.z = 0.0;
         }
     }
-    mesh
+    crate::fast_model::mesh_coplanar_clean::clean_coplanar_mesh_if_enabled(mesh)
 }
 
 /// 按路径 + 长度 + mtime + 会话记一个文件的身份。**只给模板** `attlib.dat`（静态文件，换版就是换文件）用；
