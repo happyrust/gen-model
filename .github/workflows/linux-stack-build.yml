@@ -360,7 +360,8 @@ jobs:
           "PROTOC=$root\bin\protoc.exe" >> $env:GITHUB_ENV
 
       - name: Restore cargo cache
-        uses: actions/cache@v4
+        id: win-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~\.cargo\registry
@@ -379,3 +380,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "check-production-no-legacy failed ($LASTEXITCODE)" }
           cargo test --locked --lib --no-default-features --features ws,gen_model,manifold,project_hd,http_api
           if ($LASTEXITCODE -ne 0) { throw "aios-database cargo test --lib failed ($LASTEXITCODE)" }
+
+      - name: Save cargo cache
+        if: always() && steps.win-cache.outcome == 'success' && steps.win-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~\.cargo\registry
+            ~\.cargo\git
+            target
+          key: cargo-windows-tests-${{ hashFiles('gen-model/Cargo.lock') }}

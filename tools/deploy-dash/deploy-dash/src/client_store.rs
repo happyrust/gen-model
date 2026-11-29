@@ -874,6 +874,7 @@ pub const ENTROPY_PASSWORD: &[u8] = b"AiosDeployDash servers.toml password v1";
 
 // windows-sys 没开 Win32_Security_Cryptography 特性（开了会让 tokio 等一串基础包连带重编），
 // 照 winsys.rs 处理 DWM 的办法手写这两条。
+#[cfg(windows)]
 #[link(name = "crypt32")]
 unsafe extern "system" {
     fn CryptProtectData(
@@ -896,6 +897,7 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn LocalFree(mem: *mut c_void) -> *mut c_void;
@@ -908,6 +910,7 @@ pub fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// DPAPI 加密，用指定的 entropy（令牌和升级密钥各用各的，密文不能互换）。
+#[cfg(windows)]
 pub fn dpapi_protect_with(plain: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>, String> {
     let input = Blob { len: plain.len() as u32, data: plain.as_ptr() as *mut u8 };
     let entropy = Blob { len: entropy_bytes.len() as u32, data: entropy_bytes.as_ptr() as *mut u8 };
@@ -921,6 +924,11 @@ pub fn dpapi_protect_with(plain: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>,
     Ok(bytes)
 }
 
+#[cfg(not(windows))]
+pub fn dpapi_protect_with(_plain: &[u8], _entropy_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    Err("DPAPI 仅在 Windows 桌面面板上可用".into())
+}
+
 /// DPAPI 解密。换了电脑、换了用户、密文被改过都会失败。
 #[cfg(test)]
 pub fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
@@ -928,6 +936,7 @@ pub fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// DPAPI 解密，用指定的 entropy。
+#[cfg(windows)]
 pub fn dpapi_unprotect_with(cipher: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>, String> {
     let input = Blob { len: cipher.len() as u32, data: cipher.as_ptr() as *mut u8 };
     let entropy = Blob { len: entropy_bytes.len() as u32, data: entropy_bytes.as_ptr() as *mut u8 };
@@ -941,6 +950,11 @@ pub fn dpapi_unprotect_with(cipher: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u
     wipe(plain);
     unsafe { LocalFree(out.data as *mut c_void) };
     Ok(copy)
+}
+
+#[cfg(not(windows))]
+pub fn dpapi_unprotect_with(_cipher: &[u8], _entropy_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    Err("DPAPI 仅在 Windows 桌面面板上可用".into())
 }
 
 /// 令牌 → `dpapi:<base64>`。
@@ -1068,6 +1082,7 @@ mod tests {
         ServerEntry { name: name.into(), address: address.into(), port, token, note: note.into(), order, ..Default::default() }
     }
 
+    #[cfg(windows)]
     #[test]
     fn servers_round_trip_and_token_never_in_plain_text() {
         let tmp = TempDir::new("round-trip");
@@ -1169,6 +1184,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(store.servers_path()).unwrap(), text);
     }
 
+    #[cfg(windows)]
     #[test]
     fn plaintext_token_is_kept_and_flagged_without_echo() {
         let tmp = TempDir::new("plain");
@@ -1232,6 +1248,7 @@ mod tests {
         assert_eq!(store.load_panel().value, up);
     }
 
+    #[cfg(windows)]
     #[test]
     fn dpapi_round_trip_same_account() {
         let plain = "中文 token \u{1F512} 0123456789".as_bytes();
