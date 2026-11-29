@@ -1,4 +1,5 @@
 //! 跑 `stack.ps1`（设计 5.4 的第 4、6 步：`down` / `up`）。
+//! 别的系统上入口是 `stack.sh`，用 bash 跑；子命令、参数、退出码和 Windows 的一样。
 //!
 //! 为什么代理要自己起进程：升级要「停 → 换文件 → 起 → 检查」，其中「换文件」只有代理能写
 //! （它管着 `<根>` 下的 journal 和备份），而真正起停服务的入口是包里的 `stack.ps1`。
@@ -25,10 +26,16 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// 代理若在某个 Job 里，stack 起的服务默认也会在里面；申请脱离（不许就照常起）。
 #[cfg(windows)]
 const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+/// 别的系统上没有 Job，这个标志不起作用。
+#[cfg(not(windows))]
+const CREATE_BREAKAWAY_FROM_JOB: u32 = 0;
 
-/// `stack.ps1` 在包里的位置。
+/// 入口脚本的文件名：Windows 上是 `stack.ps1`，别的系统上是 `stack.sh`。
+pub const ENTRY_SCRIPT: &str = if cfg!(windows) { "stack.ps1" } else { "stack.sh" };
+
+/// 入口脚本在包里的位置。
 pub fn script_of(root: &Path) -> PathBuf {
-    root.join("stack.ps1")
+    root.join(ENTRY_SCRIPT)
 }
 
 /// 配置在包里的位置（`stack.toml` 是用户自己的，升级永远不碰它）。
@@ -36,9 +43,21 @@ pub fn config_of(root: &Path) -> PathBuf {
     root.join("stack.toml")
 }
 
-fn powershell() -> PathBuf {
-    std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Windows")).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+/// 跑入口脚本的程序，和它后面、脚本路径前面的固定参数。Windows 上是系统自带的 PowerShell 5.1。
+#[cfg(windows)]
+fn runner() -> (PathBuf, &'static [&'static str]) {
+    let ps = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Windows")).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    (ps, &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
 }
+
+/// 别的系统上是 bash（按名字从 PATH 里找），脚本路径直接跟在后面。
+#[cfg(not(windows))]
+fn runner() -> (PathBuf, &'static [&'static str]) {
+    (PathBuf::from("bash"), &[])
+}
+
+/// 起不了的时候怎么称呼它。
+const RUNNER_NAME: &str = if cfg!(windows) { "PowerShell" } else { "bash" };
 
 /// 一次 `stack.ps1` 调用的结果。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -104,13 +123,13 @@ pub fn run(root: &Path, args: &[&str], on_line: impl FnMut(&str)) -> anyhow::Res
 pub fn run_with_timeout(root: &Path, args: &[&str], timeout: Duration, mut on_line: impl FnMut(&str)) -> anyhow::Result<StackRun> {
     let script = script_of(root);
     if !script.is_file() {
-        anyhow::bail!("包里没有 stack.ps1（{}）", script.display());
+        anyhow::bail!("包里没有 {ENTRY_SCRIPT}（{}）", script.display());
     }
     let cfg = config_of(root);
-    let ps = powershell();
+    let (ps, before_script) = runner();
     let build = |flags: u32| {
         let mut c = Command::new(&ps);
-        c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+        c.args(before_script)
             .arg(&script)
             .args(args)
             .arg("-Config")
@@ -130,7 +149,7 @@ pub fn run_with_timeout(root: &Path, args: &[&str], timeout: Duration, mut on_li
     let mut child = build(CREATE_BREAKAWAY_FROM_JOB)
         .spawn()
         .or_else(|_| build(0).spawn())
-        .map_err(|e| anyhow::anyhow!("起不了 PowerShell（{}）：{e}", ps.display()))?;
+        .map_err(|e| anyhow::anyhow!("起不了 {RUNNER_NAME}（{}）：{e}", ps.display()))?;
 
     // 输出：stdout 和 stderr 各一个读线程，经 mpsc 实时投递并在互斥保护下同步回调 `on_line`。
     let lines = Arc::new(Mutex::new(Vec::<String>::new()));

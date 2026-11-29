@@ -1769,8 +1769,12 @@ pub fn stage_release(
     pre_command: &str,
     mut on_line: impl FnMut(&str),
 ) -> Result<(), String> {
+    #[cfg(windows)]
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
+
+    #[cfg(not(windows))]
+    use crate::winsys::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let workdir = stage_spec.parent().unwrap_or(source_dir);
