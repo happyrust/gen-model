@@ -2129,6 +2129,72 @@ pub static RULES: &[RuleSpec] = &[
     },
 ];
 
+/// 规则间等价或跨专业对应关系元数据（GitHub #419）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct RuleRelationJson {
+    /// `"exact"` 表示执行器识别条件与阈值 100% 等价；`"related"` 表示跨专业对应但含隔热或开闭区间差异。
+    pub kind: &'static str,
+    pub peer_id: &'static str,
+    /// 完全等价对同时运行时的次要条目（前端默认可折叠重报）。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_secondary: bool,
+    pub note: &'static str,
+}
+
+pub fn rule_relation_of(id: &str) -> Option<RuleRelationJson> {
+    match id {
+        "layout-022" => Some(RuleRelationJson {
+            kind: "exact",
+            peer_id: "layout-023",
+            is_secondary: false,
+            note: "与 layout-023 执行器口径完全等价（源表分列双金属/压力式温度计，模型均按 :YKSX=LT 与 L1+167 mm 判定）",
+        }),
+        "layout-023" => Some(RuleRelationJson {
+            kind: "exact",
+            peer_id: "layout-022",
+            is_secondary: true,
+            note: "与 layout-022 执行器口径完全等价（同批运行时面板默认合并至 layout-022）",
+        }),
+        "layout-001" => Some(RuleRelationJson {
+            kind: "related",
+            peer_id: "hyd-001-2",
+            is_secondary: false,
+            note: "对应水工 hyd-001-2（水工项另计隔热层外扩且按 >100 mm 严判；本条按 ≥100 mm 判）",
+        }),
+        "hyd-001-2" => Some(RuleRelationJson {
+            kind: "related",
+            peer_id: "layout-001",
+            is_secondary: false,
+            note: "对应布置 layout-001（本条计入隔热层外扩且按 >100 mm 严判；布置项按裸管 ≥100 mm 判）",
+        }),
+        "layout-005" => Some(RuleRelationJson {
+            kind: "related",
+            peer_id: "hyd-001-4",
+            is_secondary: false,
+            note: "对应水工 hyd-001-4 / hyd-001-5（水工拆裸管与保温管且按 >50 mm 严判；本条合并判定 ≥50 mm）",
+        }),
+        "hyd-001-4" => Some(RuleRelationJson {
+            kind: "related",
+            peer_id: "layout-005",
+            is_secondary: false,
+            note: "对应布置 layout-005（本条仅查裸管且按 >50 mm 严判，保温管归 hyd-001-5）",
+        }),
+        "layout-002" => Some(RuleRelationJson {
+            kind: "related",
+            peer_id: "hyd-001-3",
+            is_secondary: false,
+            note: "对应水工 hyd-001-3（水工项按 >50 mm 严判；本条按 ≥50 mm 判）",
+        }),
+        "hyd-001-3" => Some(RuleRelationJson {
+            kind: "related",
+            peer_id: "layout-002",
+            is_secondary: false,
+            note: "对应布置 layout-002（本条按 >50 mm 严判；布置项按 ≥50 mm 判）",
+        }),
+        _ => None,
+    }
+}
+
 /// `GET /api/v1/rule-check/rules` 的目录行。
 #[derive(Debug, Serialize)]
 pub struct RuleCatalogRow {
@@ -2141,6 +2207,9 @@ pub struct RuleCatalogRow {
     pub unit: &'static str,
     /// 能否用 `run?precise=1` 做精确外表面距复核（见 [`precise_refinable`]）。
     pub precise_refinable: bool,
+    /// 等价或跨专业对应规则说明（#419）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relation: Option<RuleRelationJson>,
 }
 
 /// 规则目录（对外可见的表驱动清单本身）。
@@ -2156,6 +2225,7 @@ pub fn rules_catalog() -> Vec<RuleCatalogRow> {
             threshold_mm: r.threshold_mm,
             unit: UNIT,
             precise_refinable: precise_refinable(r),
+            relation: rule_relation_of(r.id),
         })
         .collect()
 }
@@ -2227,6 +2297,9 @@ pub struct RuleResultJson {
     /// `precise=1` 时的复核统计；缺省 AABB 口径不出这格。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub precise: Option<PreciseStatsJson>,
+    /// 等价或跨专业对应规则说明（#419）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relation: Option<RuleRelationJson>,
 }
 
 /// `precise=1` 时每条规则的复核统计。
@@ -4561,6 +4634,7 @@ fn finalize(raw: RawRuleResult, exact: Option<&precise::ExactMap>) -> RuleResult
         violations,
         truncated,
         precise: stats,
+        relation: rule_relation_of(rule.id),
     }
 }
 
@@ -7500,5 +7574,30 @@ mod tests {
             serde_json::to_value(&results[0].violations[0]).unwrap()["copy_named"],
             serde_json::Value::Bool(true)
         );
+    }
+
+    #[test]
+    fn rule_catalog_and_results_expose_exact_and_related_rule_relations() {
+        let catalog = rules_catalog();
+        let r022 = catalog.iter().find(|r| r.id == "layout-022").unwrap();
+        let r023 = catalog.iter().find(|r| r.id == "layout-023").unwrap();
+        assert_eq!(
+            r022.relation.map(|x| (x.kind, x.peer_id, x.is_secondary)),
+            Some(("exact", "layout-023", false))
+        );
+        assert_eq!(
+            r023.relation.map(|x| (x.kind, x.peer_id, x.is_secondary)),
+            Some(("exact", "layout-022", true))
+        );
+        let r001 = catalog.iter().find(|r| r.id == "layout-001").unwrap();
+        assert_eq!(
+            r001.relation.map(|x| (x.kind, x.peer_id)),
+            Some(("related", "hyd-001-2"))
+        );
+        // 方向相反的 layout-004 与 hyd-005、以及传感器约束相反的 inst-013 与 inst-019 不得标记为等价/关联重报
+        assert!(rule_relation_of("layout-004").is_none());
+        assert!(rule_relation_of("hyd-005").is_none());
+        assert!(rule_relation_of("inst-013").is_none());
+        assert!(rule_relation_of("inst-019").is_none());
     }
 }
