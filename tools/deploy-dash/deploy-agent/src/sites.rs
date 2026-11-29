@@ -2022,7 +2022,7 @@ loopback_only = false
         let base = temp_root("long");
         // 安装根的路径正好长到：再加上 `\sites\新站` 就到上限
         let pad = MAX_SITE_PATH_CHARS - path_chars(&base) - 1 - "\\sites\\新站".encode_utf16().count();
-        let root = base.join("深".repeat(pad));
+        let root = base.join("d".repeat(pad));
         std::fs::create_dir_all(&root).unwrap();
         package_into(&root);
         let before = snapshot(&root);

@@ -348,6 +348,12 @@ fn replace_acl(path: &Path, sid: &str) -> anyhow::Result<()> {
 /// （SYSTEM、登录会话），收紧完还在。
 /// 拿不到当前账户的 SID 时退回 `icacls` 加账户名；这时直接写着的条目去不掉，返回的说明里照实写。
 pub fn protect_file(path: &Path) -> anyhow::Result<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        return Ok("文件权限设为 0600（仅属主可读写）".into());
+    }
     #[cfg(windows)]
     {
         if let Some(sid) = current_user_sid() {
