@@ -355,10 +355,7 @@ function Get-StackConfig([string]$Path) {
     foreach ($k in 'exe', 'host', 'user', 'password', 'data_dir') { Assert-Type $database 'database' $k 'string' }
     Assert-Type $database 'database' 'port' 'int'
     $dbEnabled = [bool](Get-Opt $database 'enabled' $true)
-    $dbHostRaw = [string](Get-Opt $database 'host' '')
-    if (-not $dbHostRaw.Trim()) {
-        $dbHostRaw = if ([bool](Get-Opt $listen 'loopback_only' $false)) { '127.0.0.1' } else { Get-LocalLanIp }
-    }
+    $dbHostRaw = [string](Get-Opt $database 'host' '127.0.0.1')
     if ($dbEnabled -and (Test-IsLocalHost $dbHostRaw)) {
         Assert-Required $database 'database' @('exe', 'port')
     } else {
@@ -4059,17 +4056,18 @@ function Invoke-Up($Cfg) {
 # $RsServerUp：rs-server 这次有没有起（库版本没对上时它先不起，plant-ui 就还指后端自带的那份）。
 # 单列 rs-server 的那行仍指 /metadata：不托管 plant-ui 的旧 rs-server 没有 /meta-data。
 function Show-Urls($Cfg, [bool]$RsServerUp = $true) {
-    $hostAddr = if ($Cfg.LoopbackOnly) { '127.0.0.1' } else { Get-LocalLanIp }
-    $feUrl = "http://${hostAddr}:$($Cfg.Frontend.Port)"
-    $beUrl = "http://${hostAddr}:$($Cfg.Backend.Port)"
-    $rsUrl = "http://${hostAddr}:$($Cfg.RsServer.Port)"
-    if ($Cfg.Frontend.Enabled) { Say "  plant3d-web      ${feUrl}/" }
+    if ($Cfg.Frontend.Enabled) { Say "  plant3d-web      $(Get-FrontendUrl $Cfg)/" }
     if ($Cfg.RsServer.Enabled -and $RsServerUp -and (Test-RsServerServesPlantUi $Cfg)) {
-        Say "  plant-ui 网页版  ${rsUrl}/        （rs-server 提供；元数据对比 ${rsUrl}/meta-data，接口说明 ${rsUrl}/api/docs）"
-        Say "  后端界面        ${beUrl}/        （后端自带的 plant-ui）"
+        Say "  plant-ui 网页版  $(Get-RsServerUrl $Cfg)/        （rs-server 提供；元数据对比 $(Get-RsServerUrl $Cfg)/meta-data，接口说明 $(Get-RsServerUrl $Cfg)/api/docs）"
+        Say "  后端界面        $(Get-BackendUrl $Cfg)/        （后端自带的 plant-ui）"
     } else {
-        Say "  plant-ui 网页版  ${beUrl}/        （后端自带）"
-        if ($Cfg.RsServer.Enabled) { Say "  rs-server        ${rsUrl}/metadata   （元数据网页；接口说明 ${rsUrl}/api/docs）" }
+        Say "  plant-ui 网页版  $(Get-BackendUrl $Cfg)/        （后端自带）"
+        if ($Cfg.RsServer.Enabled) { Say "  rs-server        $(Get-RsServerUrl $Cfg)/metadata   （元数据网页；接口说明 $(Get-RsServerUrl $Cfg)/api/docs）" }
+    }
+    if (-not $Cfg.LoopbackOnly) {
+        $lanIp = Get-LocalLanIp
+        if ($lanIp -and $lanIp -ne '127.0.0.1') { Say "  （以上是在这台机器上打开用的地址；同网段别的机器可把 127.0.0.1 换成 ${lanIp} 或本机名字）" }
+        else { Say '  （以上是在这台机器上打开用的地址；从别的机器打开，把 127.0.0.1 换成这台机器的名字或地址）' }
     }
 }
 
