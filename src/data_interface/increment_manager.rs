@@ -4228,6 +4228,8 @@ mod tests {
     /// 整个进程上弦，把 `startup_autorun = false` 要挡住的设计库积压一起放开。记账时带标记的行不算挂起；有行标上
     /// 了就把清单拨到运行（整份挂起的清单过不了阶段闸）。行为那一半钉在 `batch_queue` / `batch_scheduler` /
     /// `initialization_phase` 的用例里，这里钉接线。
+    /// 启动时按房间配置排上的含房设计库还在队里时（`is_queued_startup_room`），它的行同样算带标记、记账时不算
+    /// 挂起；队里有这样的库（`has_queued_startup_room`）也把清单拨到运行。
     #[test]
     fn meta_rows_swept_before_the_startup_verdict_are_marked_startup_essential() {
         let source = include_str!("increment_manager.rs");
@@ -4266,14 +4268,14 @@ mod tests {
             "不借真实触发那条路入队：那会给整个进程上弦: {body}"
         );
         assert_eq!(
-            body.matches("adopted.push((found.phase, hold && !must));").count(),
+            body.matches("adopted.push((found.phase, hold && !(must || room_must)));").count(),
             2,
             "记账时带标记的行不算挂起"
         );
         assert_eq!(
-            body.matches("if startup_marked {").count(),
+            body.matches("if startup_marked || scheduler.has_queued_startup_room() {").count(),
             2,
-            "两条路都在有行标上时把清单拨到运行"
+            "两条路都在有行标上或队里有启动房间库时把清单拨到运行"
         );
         assert_eq!(body.matches("coordinator.arm();").count(), 2);
     }
