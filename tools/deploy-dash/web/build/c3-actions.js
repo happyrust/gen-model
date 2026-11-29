@@ -54,21 +54,22 @@ function onLogSearchInput() {
   if (!q) { renderLogs(); return; }
   logSearchTimer = setTimeout(() => renderLogs(), 180);
 }
+function logMatchesFilter(ln, q) {
+  if (ln.gap) return !q && logLevel === 'all';
+  const lv = logLv(ln);
+  if (logLevel === 'warn' && lv === 'info') return false;
+  if (logLevel === 'err' && lv !== 'err') return false;
+  if (!q) return true;
+  const srcLabel = ln.src ? (LOG_SRC_NAME[ln.src] || ln.src) : '';
+  return String(ln.text || '').toLowerCase().includes(q) || srcLabel.toLowerCase().includes(q);
+}
 function renderLogs(incremental) {
   const view = byId('log-view');
   if (!view) return;
   const q = (byId('log-search').value || '').trim().toLowerCase();
   const key = `${logEpoch}|${logSource}|${logLevel}|${q}`;
   const total = logLines.reduce((n, ln) => n + (ln.gap ? 0 : 1), 0);
-  const show = ln => {
-    if (ln.gap) return !q && logLevel === 'all';
-    const lv = logLv(ln);
-    if (logLevel === 'warn' && lv === 'info') return false;
-    if (logLevel === 'err' && lv !== 'err') return false;
-    if (!q) return true;
-    const srcLabel = ln.src ? (LOG_SRC_NAME[ln.src] || ln.src) : '';
-    return String(ln.text || '').toLowerCase().includes(q) || srcLabel.toLowerCase().includes(q);
-  };
+  const show = ln => logMatchesFilter(ln, q);
   let appended = 0, done = false;
   if (incremental === true && logDom.rows && logDom.key === key && logLines.length) {
     const fresh = logLines.filter(ln => ln.i > logDom.upto && show(ln));
@@ -282,6 +283,32 @@ function togglePauseLog() {
 function clearLogs() {
   logLines = []; logUnseen = 0; logCleared = true;
   renderLogs(false);
+}
+async function copyLogs() {
+  const searchEl = byId('log-search');
+  const q = ((searchEl && searchEl.value) || '').trim().toLowerCase();
+  const rows = logLines.filter(ln => !ln.gap && logMatchesFilter(ln, q));
+  if (!rows.length) { toast('没有可复制的日志行', 'info'); return; }
+  const text = rows.map(ln => {
+    const lv = LOG_LV_WORD[logLv(ln)];
+    const src = logSource === 'all' && ln.src ? `[${LOG_SRC_NAME[ln.src] || ln.src}] ` : '';
+    return `${ln.t ? ln.t + ' ' : ''}${src}${lv} ${logText(ln, logLv(ln))}`;
+  }).join('\n');
+  let ok = false;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try { await navigator.clipboard.writeText(text); ok = true; } catch (_) {}
+  }
+  if (!ok) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { ok = !!document.execCommand('copy'); } catch (_) {}
+    document.body.removeChild(ta);
+  }
+  toast(ok ? `已复制 ${rows.length} 行日志` : '复制失败，请手动选中复制', ok ? 'ok' : 'bad');
 }
 
 // =========================================================================

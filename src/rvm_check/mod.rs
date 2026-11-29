@@ -1229,7 +1229,10 @@ pub(crate) fn compare_rvms_with_elements(
 /// （`--stage compare` 复用旧产物时，上一轮导出留下的标记在那里）。返回不一致那一笔，
 /// 调用方把它盖进记录（`run.json` / `summary.json` / 运行行）——只印在 stderr 上的
 /// 警告滚过去就没了（GitHub #169）。
-fn note_baseline_version(out_root: &Path, spec: &RunSpec) -> Option<baseline::BaselineVersionMismatch> {
+fn note_baseline_version(
+    out_root: &Path,
+    spec: &RunSpec,
+) -> Option<baseline::BaselineVersionMismatch> {
     let project_version = baseline::project_e3d_version();
     let check = baseline::check(out_root, spec.baseline_dir.as_deref(), &project_version);
     if let Some(mismatch) = check.mismatch() {
@@ -1328,8 +1331,8 @@ pub(crate) fn write_compare_report(
 ) -> Result<(), String> {
     use std::io::Write;
     let out = task_dir.join("compare.json");
-    let file = std::fs::File::create(&out)
-        .map_err(|error| format!("建 compare.json 失败：{error}"))?;
+    let file =
+        std::fs::File::create(&out).map_err(|error| format!("建 compare.json 失败：{error}"))?;
     let mut writer = std::io::BufWriter::new(file);
     serde_json::to_writer_pretty(&mut writer, report)
         .map_err(|error| format!("比对报告无法序列化：{error}"))?;

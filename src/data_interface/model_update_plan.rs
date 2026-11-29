@@ -531,8 +531,11 @@ pub(crate) async fn reroute_derived_geometry_units(
         return out;
     }
     let unit_types = configured_delivery_unit_types();
-    match crate::data_interface::manual_update::load_base_graph_on(db, targets.iter().copied().collect())
-        .await
+    match crate::data_interface::manual_update::load_base_graph_on(
+        db,
+        targets.iter().copied().collect(),
+    )
+    .await
     {
         Ok(graph) => {
             let (rerouted, warnings) =
@@ -1084,8 +1087,10 @@ pub(crate) async fn build_model_update_plan(
     // 重算；PANE 搬迁 → 自身入队（新旧属主对应的房间都经它的整间分支收敛）。
     // 面板枚举失败降级为告警，并在尾事务持久标记全量重建要求。不能只打一行 warning：
     // 水位推进后必须留下与它共命运的恢复信号（ADR-040）。
-    let room_triggers =
-        collect_room_structural_triggers(range_eles, &db_option.get_room_key_word());
+    let room_triggers = collect_room_structural_triggers(
+        range_eles,
+        &crate::options::effective_room_key_words(db_option),
+    );
     let mut room_rebuild_reasons = Vec::new();
     if !room_triggers.is_empty() {
         let mut panel_targets: std::collections::BTreeSet<String> = room_triggers
@@ -2520,18 +2525,17 @@ mod tests {
             ],
         )]);
 
-        let plan =
-            build_model_update_plan(
-                &SUL_DB,
-                &DbOption::default(),
-                crate::options::data_face(),
-                1,
-                42,
-                "CATA",
-                &range_eles,
-            )
-            .await
-            .expect("build CATA cascade plan");
+        let plan = build_model_update_plan(
+            &SUL_DB,
+            &DbOption::default(),
+            crate::options::data_face(),
+            1,
+            42,
+            "CATA",
+            &range_eles,
+        )
+        .await
+        .expect("build CATA cascade plan");
         assert_eq!(plan.work_items.len(), 3, "{:?}", plan.work_items);
         assert!(
             plan.work_items
@@ -2578,18 +2582,17 @@ mod tests {
             ),
         ]);
 
-        let plan =
-            build_model_update_plan(
-                &SUL_DB,
-                &DbOption::default(),
-                crate::options::data_face(),
-                1,
-                42,
-                "CATA",
-                &range_eles,
-            )
-            .await
-            .expect("build neutral CATA plan");
+        let plan = build_model_update_plan(
+            &SUL_DB,
+            &DbOption::default(),
+            crate::options::data_face(),
+            1,
+            42,
+            "CATA",
+            &range_eles,
+        )
+        .await
+        .expect("build neutral CATA plan");
         assert_eq!(plan.work_items.len(), 1, "{:?}", plan.work_items);
         assert_eq!(plan.work_items[0].target_refno, "1/3");
         assert_eq!(plan.work_items[0].action, ModelWorkAction::CascadeExpand);
@@ -2607,18 +2610,17 @@ mod tests {
             )],
         )]);
 
-        let plan =
-            build_model_update_plan(
-                &SUL_DB,
-                &DbOption::default(),
-                crate::options::data_face(),
-                1,
-                42,
-                "SYST",
-                &range_eles,
-            )
-            .await
-            .expect("build SYST plan");
+        let plan = build_model_update_plan(
+            &SUL_DB,
+            &DbOption::default(),
+            crate::options::data_face(),
+            1,
+            42,
+            "SYST",
+            &range_eles,
+        )
+        .await
+        .expect("build SYST plan");
         assert!(plan.work_items.is_empty(), "{:?}", plan.work_items);
     }
 
@@ -2731,5 +2733,247 @@ mod tests {
         .expect("old plan shape must remain readable");
         assert!(!plan.room_rebuild_required);
         assert!(plan.room_rebuild_reason.is_none());
+    }
+
+    // ---- core3d 一致性矩阵 C2/C3 组（`docs/specs/core3d-partial-update-test-cases.md`）----
+    //
+    // 这组用例的属主图建在 `mem://` 的 `pe` 表上：`fetch_base_graph_nodes_on` 读的
+    // 是每行的 `owner` 列，不查 `pe_owner` 边；整条 `build_model_update_plan` 只读
+    // 传入的这台库（`the_plan_reads_the_passed_db_not_the_global_one` 钉过这一点）。
+
+    async fn core3d_mem_db() -> Surreal<surrealdb::engine::any::Any> {
+        let db = surrealdb::engine::any::connect("mem://")
+            .await
+            .expect("core3d mem db");
+        db.use_ns("core3d_matrix")
+            .use_db("plan")
+            .await
+            .expect("core3d mem ns/db");
+        db
+    }
+
+    /// 在 `pe` 表里种一行：`owner` 列就是 rollup 读的属主链。
+    async fn seed_pe_row(
+        db: &Surreal<surrealdb::engine::any::Any>,
+        refno: RefnoEnum,
+        noun: &str,
+        owner: Option<RefnoEnum>,
+    ) {
+        let owner_clause = owner
+            .map(|owner| format!(", owner = {}", owner.to_pe_key()))
+            .unwrap_or_default();
+        db.query(format!(
+            "CREATE {} SET noun = '{noun}', name = ''{owner_clause};",
+            refno.to_pe_key()
+        ))
+        .await
+        .expect("seed pe row")
+        .check()
+        .expect("valid seed pe row");
+    }
+
+    fn matrix_refno(n: u64) -> RefnoEnum {
+        RefnoEnum::from(aios_core::RefU64((42u64 << 32) | n))
+    }
+
+    /// 指定 noun 的属性修改操作：值不重要，分类只读属性名。
+    fn matrix_modified_op(refno: RefnoEnum, noun: &str, attr: &str) -> EleOperationData {
+        room_modified_op(
+            refno.refno(),
+            noun,
+            attr,
+            aios_core::NamedAttrValue::StringType("old".into()),
+            aios_core::NamedAttrValue::StringType("new".into()),
+        )
+    }
+
+    async fn matrix_plan(
+        db: &Surreal<surrealdb::engine::any::Any>,
+        ops: Vec<EleOperationData>,
+    ) -> ModelUpdatePlan {
+        let range_eles = BTreeMap::from([(42u32, ops)]);
+        build_model_update_plan(
+            db,
+            &DbOption::default(),
+            crate::options::data_face(),
+            42,
+            42,
+            "DESI",
+            &range_eles,
+        )
+        .await
+        .expect("matrix plan")
+    }
+
+    fn work_items_of(plan: &ModelUpdatePlan) -> Vec<(ModelWorkAction, String)> {
+        plan.work_items
+            .iter()
+            .map(|item| (item.action, item.target_refno.clone()))
+            .collect()
+    }
+
+    /// C2-1 / 核对表 R2：XGEOMETRY 子树的位姿与删除变更不产生任何工作项（门打开时）。
+    ///
+    /// 执行门只筛「位姿与删除」两类候选（`gate_candidates`）：XGEOMETRY 下的 `POS`
+    /// 不排 `Transform`、删除不排 `DeleteCleanup`；同一个变更挪到 `EQUI` 下照常排——
+    /// 对照组里 `RegenRoot` 必须出现，证明不是绿在「压根没排上」。
+    ///
+    /// **重建腿不在门内**：XGEOMETRY 下的重建类变更仍经单元 rollup 排出
+    /// `RegenRoot`（容器自身解成 Normal 根）——ADR-090 把这条腿挂起观察、正样本
+    /// 到了再升级；这里把它钉成明账，升级时把这条断言翻成「不排」即可。
+    #[tokio::test]
+    async fn xgeometry_subtree_changes_produce_no_work_items() {
+        let xgeom = matrix_refno(1);
+        let xg_pose = matrix_refno(2);
+        let xg_del = matrix_refno(3);
+        let zone = matrix_refno(11);
+        let equi = matrix_refno(12);
+        let el_pose = matrix_refno(13);
+        let el_del = matrix_refno(14);
+        let el_regen = matrix_refno(15);
+
+        let db = core3d_mem_db().await;
+        seed_pe_row(&db, xgeom, "XGEOM", None).await;
+        seed_pe_row(&db, xg_pose, "NOZZ", Some(xgeom)).await;
+        seed_pe_row(&db, xg_del, "BOX", Some(xgeom)).await;
+        seed_pe_row(&db, zone, "ZONE", None).await;
+        seed_pe_row(&db, equi, "EQUI", Some(zone)).await;
+        seed_pe_row(&db, el_pose, "NOZZ", Some(equi)).await;
+        seed_pe_row(&db, el_del, "BOX", Some(equi)).await;
+        seed_pe_row(&db, el_regen, "NOZZ", Some(equi)).await;
+
+        let ops = || {
+            vec![
+                matrix_modified_op(xg_pose, "NOZZ", "POS"),
+                EleOperationData::new(xg_del.refno(), 42, EleOperationDetail::Deleted),
+                matrix_modified_op(el_pose, "NOZZ", "POS"),
+                EleOperationData::new(el_del.refno(), 42, EleOperationDetail::Deleted),
+                matrix_modified_op(el_regen, "NOZZ", "PARA"),
+            ]
+        };
+
+        {
+            let _gate = crate::options::XgeometryGateOverride::set(true);
+            let work = work_items_of(&matrix_plan(&db, ops()).await);
+            assert!(
+                !work.contains(&(ModelWorkAction::Transform, xg_pose.to_pdms_str()))
+                    && !work.contains(&(ModelWorkAction::DeleteCleanup, xg_del.to_pdms_str())),
+                "XGEOMETRY 下的位姿与删除目标不得排任何工作项: {work:?}"
+            );
+            // 对照组：同样的变更离开 XGEOMETRY 就照常排——位姿给 Transform，删除给
+            // DeleteCleanup，重建给 RegenRoot。少任何一条都说明断言是空转。
+            for expected in [
+                (ModelWorkAction::Transform, el_pose.to_pdms_str()),
+                (ModelWorkAction::DeleteCleanup, el_del.to_pdms_str()),
+                (ModelWorkAction::RegenRoot, equi.to_pdms_str()),
+            ] {
+                assert!(work.contains(&expected), "对照组缺 {expected:?}: {work:?}");
+            }
+            // 明账：重建腿不被门覆盖，XGEOMETRY 容器本身被 rollup 解成 Normal 根。
+            assert!(
+                work.contains(&(ModelWorkAction::RegenRoot, xgeom.to_pdms_str())),
+                "R2 现状明账——XGEOMETRY 下重建类变更仍排出容器根的 RegenRoot: {work:?}"
+            );
+        }
+
+        {
+            let _gate = crate::options::XgeometryGateOverride::set(false);
+            let work = work_items_of(&matrix_plan(&db, ops()).await);
+            assert!(
+                work.contains(&(ModelWorkAction::Transform, xg_pose.to_pdms_str()))
+                    && work.contains(&(ModelWorkAction::DeleteCleanup, xg_del.to_pdms_str())),
+                "门关着时同样的两个目标照常排出——上面的断言钉的是门，不是空计划: {work:?}"
+            );
+        }
+    }
+
+    /// C2-2 / 核对表 R17–R20：祖先抢占去重把 N 条压成 1 条。
+    ///
+    /// 一个窗口同时改动 `EQUI` 与其下 1000 个 `NOZZ`：每个 `NOZZ` 的变更都沿
+    /// 属主链解到同一个交付单元，rollup 按根聚合后 `work_items` 里**只有一条**
+    /// `RegenRoot`，目标是 `EQUI`。
+    #[tokio::test]
+    async fn ancestor_regen_absorbs_descendant_work_items() {
+        const NOZZ_COUNT: u64 = 1000;
+        let zone = matrix_refno(1);
+        let equi = matrix_refno(2);
+
+        let db = core3d_mem_db().await;
+        seed_pe_row(&db, zone, "ZONE", None).await;
+        seed_pe_row(&db, equi, "EQUI", Some(zone)).await;
+        let mut ops = vec![matrix_modified_op(equi, "EQUI", "PARA")];
+        for n in 1..=NOZZ_COUNT {
+            let child = matrix_refno(100 + n);
+            seed_pe_row(&db, child, "NOZZ", Some(equi)).await;
+            ops.push(matrix_modified_op(child, "NOZZ", "PARA"));
+        }
+
+        let plan = matrix_plan(&db, ops).await;
+        let work = work_items_of(&plan);
+        let regen_roots: Vec<&(ModelWorkAction, String)> = work
+            .iter()
+            .filter(|(action, _)| *action == ModelWorkAction::RegenRoot)
+            .collect();
+        assert_eq!(
+            regen_roots.len(),
+            1,
+            "1 个 EQUI + {NOZZ_COUNT} 个 NOZZ 的变更必须收敛成一条 RegenRoot: {work:?}"
+        );
+        assert_eq!(regen_roots[0].1, equi.to_pdms_str());
+        assert_eq!(
+            plan.units.len(),
+            1,
+            "rollup 侧同样只该有一个交付单元: {:?}",
+            plan.units
+        );
+    }
+
+    /// C3-5 / 核对表 R5：DCHC 码不参与重生成范围。
+    ///
+    /// 同一个元素分别改 `HPOS`（DCHC 1）、`TPOS`（DCHC 2）、`BORE`（DCHC 4）——
+    /// 三个事件的 DCHC 确实不同（用 [`classify_operation_effects`] 顺手钉住），
+    /// 但规划出的 `RegenRoot` 集合逐位相同：范围由属主链/名词位决定，不读 DCHC。
+    /// `TransformOnly`（`POS`/`ORI`，DCHC 3）是有意保留的便宜路径，不在检查范围。
+    #[tokio::test]
+    async fn dchc_code_does_not_scope_the_regeneration() {
+        use crate::data_interface::model_impact::classify_operation_effects;
+
+        let zone = matrix_refno(1);
+        let bran = matrix_refno(2);
+        let el = matrix_refno(3);
+        let db = core3d_mem_db().await;
+        seed_pe_row(&db, zone, "ZONE", None).await;
+        seed_pe_row(&db, bran, "BRAN", Some(zone)).await;
+        seed_pe_row(&db, el, "ELBO", Some(bran)).await;
+
+        for (attr, expect_dchc) in [("HPOS", 1), ("TPOS", 2), ("BORE", 4)] {
+            let summary = classify_operation_effects(&matrix_modified_op(el, "ELBO", attr));
+            assert_eq!(
+                summary.max_dchc,
+                Some(expect_dchc),
+                "{attr} 的 DCHC 码不是 {expect_dchc}——用例不再覆盖「不同 DCHC」"
+            );
+        }
+
+        let mut scopes = Vec::new();
+        for attr in ["HPOS", "TPOS", "BORE"] {
+            let plan = matrix_plan(&db, vec![matrix_modified_op(el, "ELBO", attr)]).await;
+            let roots: BTreeSet<String> = plan
+                .work_items
+                .iter()
+                .filter(|item| item.action == ModelWorkAction::RegenRoot)
+                .map(|item| item.target_refno.clone())
+                .collect();
+            scopes.push(roots);
+        }
+        assert_eq!(
+            scopes,
+            vec![
+                BTreeSet::from([bran.to_pdms_str()]),
+                BTreeSet::from([bran.to_pdms_str()]),
+                BTreeSet::from([bran.to_pdms_str()])
+            ],
+            "DCHC 1/2/4 三类变更的重生成范围必须逐位相同: {scopes:?}"
+        );
     }
 }

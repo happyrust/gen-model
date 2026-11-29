@@ -292,11 +292,13 @@ pub struct DbOptionExt {
     #[serde(default)]
     pub model_design_reference_cascade: Option<bool>,
 
-    /// GPSET 规则组 `SCOSEL` 求值（分组节点 G3，**默认 false = 关**）。
+    /// GPSET 规则组 `SCOSEL` 求值（分组节点 G3，**默认开**）。
     ///
-    /// 开着时 `/tree/children?resolved=1`、`/model/generate`、`/model/records` 对规则组会
-    /// 额外回规则命中的成员（`ResolvedMember::Rule`，`via` 是 `null`）；关着时全部响应与
-    /// 引入前**逐字相同**。详见 [`group_scosel`]。
+    /// E3D 没有这道开关。配置缺省、未写或写 `true` 时，`/tree/children?resolved=1`、
+    /// `/model/generate`、`/model/records` 对非空 `SCOSEL` 求值并追加规则命中的成员
+    /// （`ResolvedMember::Rule`，`via` 是 `null`）。显式 `false` 或环境变量
+    /// `AIOS_GROUP_SCOSEL=0` / `false` 才关闭；关闭时不读 `SCOSEL`、不建求值域，响应与旧口径逐字相同。
+    /// 详见 [`group_scosel`]。
     #[serde(default)]
     pub group_scosel: Option<bool>,
 
@@ -682,6 +684,14 @@ struct DbOptionExtFields {
     room_membership: Option<bool>,
     #[serde(default)]
     room_enabled: Option<bool>,
+    #[serde(default)]
+    room_noun: Option<String>,
+    #[serde(default)]
+    room_panel_depth: Option<usize>,
+    #[serde(default)]
+    room_name_rule: Option<String>,
+    #[serde(default)]
+    room_extract_rule: Option<String>,
     #[serde(default)]
     spec_value_rules: Option<Vec<SpecValueRuleConfig>>,
     #[serde(default)]
@@ -2683,11 +2693,129 @@ fn room_membership_capable() -> bool {
     ROOM_HIERARCHY_COMPILED && room_enabled_configured()
 }
 
+/// 运行期动态覆盖的房间开关：0 = 未覆盖（读 DbOption.toml），1 = 开，2 = 关。
+/// `PUT /api/v1/rooms/rule` 在不重启进程的前提下热更新房间开关时写这里。
+static RUNTIME_ROOM_ENABLED: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// 运行期动态覆盖的房间认定规则（`PUT /api/v1/rooms/rule` 热更新）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuntimeRoomRuleOverride {
+    pub key_words: Option<Vec<String>>,
+    pub room_noun: Option<String>,
+    pub panel_depth: Option<usize>,
+    /// `Some(None)` = 显式不校验房间号；`Some(Some(pat))` = 使用指定正则；`None` = 不覆盖。
+    pub name_rule: Option<Option<String>>,
+    /// `Some(None)` = 恢复默认提取（按 `-` 分割取最后一段）；`Some(Some(pat))` = 按正则提取；`None` = 不覆盖。
+    pub extract_rule: Option<Option<String>>,
+}
+
+fn runtime_room_rule_slot() -> &'static std::sync::RwLock<RuntimeRoomRuleOverride> {
+    static SLOT: std::sync::OnceLock<std::sync::RwLock<RuntimeRoomRuleOverride>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::RwLock::new(RuntimeRoomRuleOverride::default()))
+}
+
+/// 热更新本进程的房间开关与认定规则（不需要重启后端；随后调用重新初始化房间模型生效）。
+pub fn set_runtime_room_rule(enabled: Option<bool>, next: RuntimeRoomRuleOverride) {
+    if let Some(on) = enabled {
+        RUNTIME_ROOM_ENABLED.store(
+            if on { 1 } else { 2 },
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+    if let Ok(mut guard) = runtime_room_rule_slot().write() {
+        if let Some(words) = next.key_words {
+            guard.key_words = Some(words);
+        }
+        if let Some(noun) = next.room_noun {
+            guard.room_noun = Some(noun);
+        }
+        if let Some(depth) = next.panel_depth {
+            guard.panel_depth = Some(depth);
+        }
+        if let Some(rule) = next.name_rule {
+            guard.name_rule = Some(rule);
+        }
+        if let Some(extract) = next.extract_rule {
+            guard.extract_rule = Some(extract);
+        }
+    }
+}
+
+/// 本进程生效的房间名称关键字：运行期热更新优先，否则读 `DbOption.toml` 的 `room_key_word`。
+pub fn effective_room_key_words(db_option: &aios_core::options::DbOption) -> Vec<String> {
+    if let Ok(guard) = runtime_room_rule_slot().read() {
+        if let Some(words) = &guard.key_words {
+            return words.clone();
+        }
+    }
+    db_option.get_room_key_word()
+}
+
+/// 本进程生效的房间节点类型与面板搜索层数：运行期热更新 > `DbOption.toml` > 编译期默认。
+pub fn effective_room_hierarchy(default_noun: &str, default_depth: usize) -> (String, usize) {
+    let ext = load_ext_fields();
+    let runtime = runtime_room_rule_slot().read().ok();
+    let noun = runtime
+        .as_ref()
+        .and_then(|g| g.room_noun.as_deref())
+        .or(ext.room_noun.as_deref())
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_noun.to_string());
+    let depth = runtime
+        .as_ref()
+        .and_then(|g| g.panel_depth)
+        .or(ext.room_panel_depth)
+        .filter(|&d| (1..=8).contains(&d))
+        .unwrap_or(default_depth);
+    (noun, depth)
+}
+
+/// 本进程生效的房间号命名规则正则：运行期热更新 > `DbOption.toml`（空串表示不校验） > 编译期默认。
+pub fn effective_room_name_rule(default_pattern: Option<&str>) -> Option<String> {
+    if let Ok(guard) = runtime_room_rule_slot().read() {
+        if let Some(rule) = &guard.name_rule {
+            return rule.clone();
+        }
+    }
+    if let Some(raw) = load_ext_fields().room_name_rule.as_deref() {
+        let trimmed = raw.trim();
+        return if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+    default_pattern.map(str::to_string)
+}
+
+/// 本进程生效的房间号提取正则：运行期热更新 > `DbOption.toml` > `None`（默认按 `-` 分割取最后一段）。
+pub fn effective_room_extract_rule() -> Option<String> {
+    if let Ok(guard) = runtime_room_rule_slot().read() {
+        if let Some(rule) = &guard.extract_rule {
+            return rule.clone();
+        }
+    }
+    load_ext_fields()
+        .room_extract_rule
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 /// 本站点有没有房间：`DbOption.toml` 的 `room_enabled`，不写 = 有。工程里根本没有房间的现场写 `false`，
 /// 按「算不了房间」处理，与没编房间层级特性同一条路：常驻房间模型不建、不写房间边、启动不等房间初始化，
 /// 空间树照装。只能往关里拨：写 `true` 与不写一样，没编特性的进程照旧算不了。部署面板的设置页与
 /// 「创建站点」写的就是这个键。
 fn room_enabled_configured() -> bool {
+    match RUNTIME_ROOM_ENABLED.load(std::sync::atomic::Ordering::SeqCst) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
     load_ext_fields().room_enabled != Some(false)
 }
 
@@ -3144,17 +3272,23 @@ fn effective_default_off_switch(configured: Option<bool>, env_override: Option<&
         .unwrap_or(false)
 }
 
-/// 环境变量名：一次性打开 [`group_scosel`]，不必改配置文件。
+/// 环境变量名：覆盖 [`group_scosel`]，不必改配置文件。
+/// `0` / `false` / `no` / `off` 关，`1` / `true` / `yes` / `on` 开；拼错退回配置值。
 pub const GROUP_SCOSEL_ENV: &str = "AIOS_GROUP_SCOSEL";
 
-/// GPSET 规则组 `SCOSEL` 求值开不开（`DbOption.toml` 的 `group_scosel`，**默认 false**）。
+/// GPSET 规则组 `SCOSEL` 求值开不开（`DbOption.toml` 的 `group_scosel`，**默认开**）。
 ///
-/// 这是分组节点 G3 的灰度开关。APS 真库 29 个 GPSET **全部**是存储成员为 0 的规则组，
-/// 引入前点开是空白；开着时解析视图按 `SCOSEL` 求值追加命中成员（`ResolvedMember::Rule`，
-/// `via` 是 `null`），子树展开与生成根解析由现有机制自动继承。
+/// E3D 没有这个开关。gen-model 默认有非空 `SCOSEL` 就求值；这道开关只用于回退到旧口径。
+/// 取值顺序是环境变量（严格布尔，双向可压）> 配置 > `true`（[`effective_default_on_switch`]）：
+/// 配置缺省、未写或写 `true` 时开；显式 `false`，或 [`GROUP_SCOSEL_ENV`] 为 `0` / `false` 时关。
 ///
-/// 关着时全部响应与引入前**逐字相同**（契约快照 `tests/fixtures/group-contract/` 钉住）。
-/// 环境变量 [`GROUP_SCOSEL_ENV`] 压过配置，取值规则同 [`startup_autorun`]。
+/// APS 真库 28 个 GPSET **全部**是存储成员为 0 的规则组，引入前点开是空白；开着时解析视图按
+/// `SCOSEL` 求值追加命中成员（`ResolvedMember::Rule`，`via` 是 `null`），子树展开与生成根解析
+/// 由现有机制自动继承。
+///
+/// 显式关闭时不读 `SCOSEL`、不建求值域，全部响应与旧口径**逐字相同**
+/// （契约快照 `tests/fixtures/group-contract/tree-children-resolved-gpset-switch-off.json` 钉住）。
+/// 环境变量压过配置，取值规则同 [`startup_autorun`]。
 pub fn group_scosel() -> bool {
     #[cfg(test)]
     match GROUP_SCOSEL_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
@@ -3162,7 +3296,7 @@ pub fn group_scosel() -> bool {
         2 => return false,
         _ => {}
     }
-    effective_default_off_switch(
+    effective_default_on_switch(
         load_ext_fields().group_scosel,
         std::env::var(GROUP_SCOSEL_ENV).ok().as_deref(),
     )
@@ -4734,37 +4868,58 @@ mod tests {
         }
     }
 
-    /// VAL-WIRE-003 / VAL-WIRE-004：`group_scosel` 默认关，环境变量双向压过配置，拼错退回配置值。
+    /// VAL-WIRE-003 / VAL-WIRE-004：`group_scosel` 默认开，环境变量双向压过配置，拼错退回配置值。
     ///
-    /// 配置侧「没写」这一格用 `effective_default_off_switch(None, None)` 断言，与
-    /// `DbOption.toml` 里写死的 `group_scosel = false` 同口径（那一行由 grep 钉住）。
+    /// 配置侧「没写」这一格用 `effective_default_on_switch(None, None)` 断言：缺省、未写或写 `true`
+    /// 都求值；显式 `false` 或 `AIOS_GROUP_SCOSEL=0` / `false` 才关。与 `DbOption.toml` 里写死的
+    /// `group_scosel = true` 同口径（那一行由旁边那条用例钉住）。
     #[test]
-    fn the_group_scosel_switch_is_off_by_default_and_the_environment_wins() {
-        assert!(!effective_default_off_switch(None, None));
-        assert!(effective_default_off_switch(None, Some("1")));
-        assert!(effective_default_off_switch(None, Some("true")));
-        assert!(effective_default_off_switch(None, Some("yes")));
-        assert!(effective_default_off_switch(None, Some("on")));
-        assert!(!effective_default_off_switch(Some(true), Some("0")));
-        assert!(!effective_default_off_switch(Some(true), Some("false")));
-        assert!(!effective_default_off_switch(Some(true), Some("no")));
-        assert!(!effective_default_off_switch(Some(true), Some("off")));
-        // 拼错的环境变量退回配置值（这里配置是 true）。
-        assert!(effective_default_off_switch(Some(true), Some("ture")));
-        assert!(!effective_default_off_switch(Some(false), Some("ture")));
+    fn the_group_scosel_switch_is_on_by_default_unless_explicitly_closed() {
+        assert!(
+            effective_default_on_switch(None, None),
+            "配置缺省、未写就是开"
+        );
+        assert!(
+            effective_default_on_switch(Some(true), None),
+            "写 true 就是开"
+        );
+        assert!(
+            !effective_default_on_switch(Some(false), None),
+            "显式 false 关掉"
+        );
+        assert!(!effective_default_on_switch(None, Some("0")));
+        assert!(!effective_default_on_switch(None, Some("false")));
+        assert!(!effective_default_on_switch(Some(true), Some("0")));
+        assert!(!effective_default_on_switch(Some(true), Some("false")));
+        assert!(!effective_default_on_switch(Some(true), Some("no")));
+        assert!(!effective_default_on_switch(Some(true), Some("off")));
+        assert!(effective_default_on_switch(Some(false), Some("1")));
+        assert!(effective_default_on_switch(Some(false), Some("true")));
+        assert!(effective_default_on_switch(Some(false), Some("yes")));
+        assert!(effective_default_on_switch(Some(false), Some("on")));
+        // 拼错的环境变量退回配置值；没配时退回默认开。
+        assert!(effective_default_on_switch(Some(true), Some("ture")));
+        assert!(!effective_default_on_switch(Some(false), Some("ture")));
+        assert!(
+            effective_default_on_switch(None, Some("ture")),
+            "拼错且没配回默认开"
+        );
 
-        // getter 本身在没有进程内覆盖时也必须是关（DbOption.toml 写 false）。
-        // 同一进程里别的测试可能已设环境变量，所以只在没有任何 AIOS_GROUP_SCOSEL 时断言。
+        // getter 本身在没有进程内覆盖、也没设环境变量时必须是开（DbOption.toml 写 true；
+        // 缺文件时 `group_scosel` 是 None，同样走默认开）。
         //
         // 「没有进程内覆盖」得自己保证：`handlers` / `group_membership` / `direct_tree` 里十几条用例会拿
-        // `GroupScoselOverride` 把取值函数摁成开，并行跑时这里恰好读到那个值就红（2026-11-11 全量库单测里
+        // `GroupScoselOverride` 把取值函数摁成开或关，并行跑时这里恰好读到那个值就红（2026-11-11 全量库单测里
         // 二十几次出一次）。拿同一把锁、不设覆盖：别人的守卫落下时先把覆盖清零再放锁，锁到手时取值函数
         // 一定是「按配置来」。
         let _nobody_overrides = GROUP_SCOSEL_OVERRIDE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if std::env::var(GROUP_SCOSEL_ENV).is_err() {
-            assert!(!group_scosel(), "没设环境变量、配置写 false 时必须默认关");
+            assert!(
+                group_scosel(),
+                "没设环境变量时必须默认开（配置缺省、未写或写 true 都求值）"
+            );
         }
     }
 
@@ -4803,18 +4958,18 @@ mod tests {
         assert_eq!(at_rest(), 0, "第二个守卫落下后同样必须归零");
     }
 
-    /// VAL-WIRE-003 的配置文件那一半：仓库根 `DbOption.toml` 必须**生效地**写着 `group_scosel = false`。
+    /// VAL-WIRE-003 的配置文件那一半：仓库根 `DbOption.toml` 必须**生效地**写着 `group_scosel = true`。
     ///
-    /// 只断言 getter 默认 false 不够——那由 `effective_default_off_switch(None, None)` 决定，
-    /// 与配置文件写没写、写的是什么无关。契约要的是「默认关」这件事落在配置文件里，
-    /// 否则运维打开这份文件时会以为这个开关不存在。逐行扫而不是 `toml::from_str`：
+    /// 只断言 getter 默认 true 不够——那由 `effective_default_on_switch(None, None)` 决定，
+    /// 与配置文件写没写、写的是什么无关。契约要的是「默认开」这件事落在配置文件里，
+    /// 否则运维打开这份文件时会以为这个开关不存在，或仍按旧的默认关去读。逐行扫而不是 `toml::from_str`：
     /// 本文件有大量注释段与历史遗留写法，同目录其它 `DbOption*.toml` 也未必都是合法 TOML，
     /// 已有 `no_db_option_fixture_still_carries_a_store_mode_key` 就是逐行扫的先例。
     ///
-    /// 出厂模板（`scripts/templates/DbOption.factory.toml`）允许不写这个键（缺键 = 代码默认 false，
-    /// 与模板起的现场不分叉）；但只要写了就必须是 false，不许与代码默认分叉（2026-09-15 的教训）。
+    /// 出厂模板（`scripts/templates/DbOption.factory.toml`）允许不写这个键（缺键 = 代码默认 true，
+    /// 与模板起的现场不分叉）；但只要写了就必须是 true，不许与代码默认分叉（2026-09-15 的教训）。
     #[test]
-    fn the_group_scosel_key_is_written_off_in_the_repository_configuration() {
+    fn the_group_scosel_key_is_written_on_in_the_repository_configuration() {
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let read = |relative: &str| {
             std::fs::read_to_string(repo.join(relative))
@@ -4835,14 +4990,14 @@ mod tests {
         let root = read("DbOption.toml");
         assert_eq!(
             live_value(&root).as_deref(),
-            Some("false"),
-            "仓库根 DbOption.toml 必须生效地写着 group_scosel = false（默认关）"
+            Some("true"),
+            "仓库根 DbOption.toml 必须生效地写着 group_scosel = true（默认开）"
         );
 
         if let Some(value) = live_value(&read("scripts/templates/DbOption.factory.toml")) {
             assert_eq!(
-                value, "false",
-                "出厂模板若写了 group_scosel，就必须与代码默认（关）一致"
+                value, "true",
+                "出厂模板若写了 group_scosel，就必须与代码默认（开）一致"
             );
         }
     }

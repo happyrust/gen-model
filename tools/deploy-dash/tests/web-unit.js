@@ -3570,8 +3570,16 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     setText: () => {}, setTip: () => {}, renderLogJump: () => {}, logLv: () => 'info'
   });
   vm.runInContext(acts.match(/^const LOG_SRC_NAME = \{[^\n]*\};$/m)[0], lx);
+  vm.runInContext(acts.match(/^const LOG_LV_WORD = \{[^\n]*\};$/m)[0], lx);
+  vm.runInContext(acts.match(/^const LOG_LV_SAME = \{[^\n]*\};$/m)[0], lx);
   vm.runInContext(grab(core, 'esc'), lx);
+  vm.runInContext(grab(acts, 'logText'), lx);
+  vm.runInContext(grab(acts, 'logMatchesFilter'), lx);
   vm.runInContext(grab(acts, 'renderLogs'), lx);
+  vm.runInContext(grab(acts, 'copyLogs'), lx);
+  let copiedText = '', copiedToast = '';
+  lx.navigator = { clipboard: { writeText: async t => { copiedText = t; } } };
+  lx.toast = (m, k) => { copiedToast = `${k}:${m}`; };
   const emptyLog = (site, src, patch) => {
     Object.assign(lx, { curSite: site, logSource: src, logLoaded: true, logCleared: false, logErr: '' }, patch || {});
     lx.renderLogs();
@@ -3581,6 +3589,20 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   eq('日志 别的站点上选「面板」刚清空过：还是这句（不会有新日志接着出现）', emptyLog('PLANT-B', 'agent', { logCleared: true }), '面板日志只有一份，记在默认站点上。切到默认站点看。');
   eq('日志 默认站点上选「面板」、别的站点上选别的来源：和以前一样', [emptyLog('', 'agent'), emptyLog('PLANT-B', 'backend'), emptyLog('PLANT-B', 'job')].join(' / '), '面板还没有日志。 / 后端还没有日志。 / 还没有任务输出。');
   eq('日志 别的站点上选「面板」还在读、读不到：照实说', [emptyLog('PLANT-B', 'agent', { logLoaded: false }), emptyLog('PLANT-B', 'agent', { logErr: '连不上' })].join(' / '), '正在读取面板日志… / 读不到面板日志：连不上');
+
+  asyncCases.push(async () => {
+    lx.curSite = '';
+    lx.logSource = 'rs_server';
+    lx.logLevel = 'warn';
+    lx.logLv = ln => (String(ln.level).toLowerCase() === 'warn' ? 'warn' : 'info');
+    lx.logLines = [
+      { t: '16:00:00', level: 'info', text: 'INFO 普通信息' },
+      { t: '16:00:01', level: 'warn', text: 'WARN 未提取出可发布实例' },
+      { gap: 3 }
+    ];
+    await lx.copyLogs();
+    eq('日志 复制当前筛选后的非 gap 日志行', copiedText + '|' + copiedToast, '16:00:01 WARN 未提取出可发布实例|ok:已复制 1 行日志');
+  });
 
   asyncCases.push(async () => {
     const reset = site => { ux.curSite = site; calls.length = 0; toasts.length = 0; did.length = 0; };

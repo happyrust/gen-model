@@ -61,7 +61,7 @@ pub(crate) fn compute_room_code(
             };
             Some(format!("{prefix}-{normalized}"))
         }
-        RoomHierarchy::Hh => {
+        RoomHierarchy::Hh | RoomHierarchy::Custom { .. } => {
             if room_num.is_empty() {
                 None
             } else {
@@ -130,7 +130,7 @@ fn build_anchor_statement_blocks(
 
     for (&panel, &(room_refno, room_num)) in panel_owners {
         let room_name = room_names.get(&room_refno).copied().unwrap_or("");
-        let room_code = compute_room_code(hierarchy, room_name, room_num);
+        let room_code = compute_room_code(hierarchy.clone(), room_name, room_num);
         let (min_z, max_z) = match model.panels.get(&panel) {
             Some(resident) => (
                 Some(resident.world_aabb.mins.z),
@@ -224,7 +224,8 @@ pub(crate) async fn sync_room_anchors_with_hierarchy_on(
         }
     }
 
-    let statements = build_anchor_statement_blocks(model, hierarchy, &room_names, &panel_owners, &escaped_gen);
+    let statements =
+        build_anchor_statement_blocks(model, hierarchy, &room_names, &panel_owners, &escaped_gen);
 
     for chunk in statements.chunks(STATEMENTS_PER_TX) {
         let mut tx = String::from("BEGIN TRANSACTION;\n");
@@ -276,16 +277,18 @@ pub(crate) async fn sync_room_anchors_with_hierarchy_on(
             .filter_map(|row| {
                 let id_raw = row.id.id.to_raw();
                 let keep = row.id.tb == "room_panel_relate"
-                    && expected_edges.get(&id_raw).is_some_and(|(in_id, out_id, room_num)| {
-                        row.in_thing
-                            .as_ref()
-                            .is_some_and(|t| t.tb == "pe" && t.id.to_raw() == *in_id)
-                            && row
-                                .out_thing
+                    && expected_edges
+                        .get(&id_raw)
+                        .is_some_and(|(in_id, out_id, room_num)| {
+                            row.in_thing
                                 .as_ref()
-                                .is_some_and(|t| t.tb == "pe" && t.id.to_raw() == *out_id)
-                            && row.room_num.as_deref() == Some(*room_num)
-                    });
+                                .is_some_and(|t| t.tb == "pe" && t.id.to_raw() == *in_id)
+                                && row
+                                    .out_thing
+                                    .as_ref()
+                                    .is_some_and(|t| t.tb == "pe" && t.id.to_raw() == *out_id)
+                                && row.room_num.as_deref() == Some(*room_num)
+                        });
                 (!keep).then(|| format!("DELETE {};", row.id))
             })
             .collect();
@@ -330,6 +333,18 @@ pub(crate) async fn sync_room_anchors_on(
     sync_room_anchors_with_hierarchy_on(db, model, hierarchy).await
 }
 
+/// 进程主库（`SUL_DB`）上同步并交回结果：写了多少间房、多少块面板，或为什么没写上。
+///
+/// 「重新初始化房间模型」用它：那条路刚把 `room_panel_anchor` 整表清过，没回填上就是一处失败，要进回执
+/// （Spec 036 FR-044）。不看「这一代已同步过」的记号——要不要跳过由调用方定。
+pub(crate) async fn sync_room_anchors_reporting(
+    model: &ResidentRoomModel,
+) -> anyhow::Result<AnchorSyncStats> {
+    let stats = sync_room_anchors_on(&aios_core::SUL_DB, model).await?;
+    mark_generation_synced(stats.generation.clone());
+    Ok(stats)
+}
+
 /// 进程主库（`SUL_DB`）尽力同步入口：未连接库（纯单元测试 / read-through 镜像未连）时静默跳过，
 /// 其它错误告警不阻断常驻房间模型就绪；若本进程已成功同步过同一代 `input_version()` 且未作废则直接跳过。
 pub(crate) async fn sync_room_anchors_best_effort(model: &ResidentRoomModel) {
@@ -337,19 +352,12 @@ pub(crate) async fn sync_room_anchors_best_effort(model: &ResidentRoomModel) {
     if is_generation_synced(&generation) {
         return;
     }
-    match sync_room_anchors_on(&aios_core::SUL_DB, model).await {
-        Ok(stats) => {
-            mark_generation_synced(stats.generation);
+    if let Err(error) = sync_room_anchors_reporting(model).await {
+        let rendered = format!("{error:#}");
+        if rendered.contains("Connection uninitialised") {
+            return;
         }
-        Err(error) => {
-            let rendered = format!("{error:#}");
-            if rendered.contains("Connection uninitialised") {
-                return;
-            }
-            eprintln!(
-                "[房间锚点] room_panel_anchor 同步未落库（常驻模型照常就绪）: {rendered}"
-            );
-        }
+        eprintln!("[房间锚点] room_panel_anchor 同步未落库（常驻模型照常就绪）: {rendered}");
     }
 }
 
@@ -370,7 +378,10 @@ mod tests {
             refno,
             old_refno: None,
             owner: RefnoEnum::default(),
-            world_aabb: Aabb::new(Point::new(0.0, 0.0, min_z), Point::new(1000.0, 1000.0, max_z)),
+            world_aabb: Aabb::new(
+                Point::new(0.0, 0.0, min_z),
+                Point::new(1000.0, 1000.0, max_z),
+            ),
             world_trans: Transform::IDENTITY,
             insts: vec![ModelHashInst {
                 geo_hash: "box".into(),
@@ -434,12 +445,17 @@ mod tests {
             vec![sample_inst(panel_a, 0.0, 2500.0)],
             Arc::new(MeshCache::default()),
         );
-        let room_names: HashMap<RefnoEnum, &str> =
-            model.groups.iter().map(|g| (g.room, g.name.as_str())).collect();
+        let room_names: HashMap<RefnoEnum, &str> = model
+            .groups
+            .iter()
+            .map(|g| (g.room, g.name.as_str()))
+            .collect();
         let mut panel_owners: BTreeMap<RefnoEnum, (RefnoEnum, &str)> = BTreeMap::new();
         for r in &model.map.rooms {
             for p in &r.panels {
-                panel_owners.entry(*p).or_insert((r.room, r.room_num.as_str()));
+                panel_owners
+                    .entry(*p)
+                    .or_insert((r.room, r.room_num.as_str()));
             }
         }
         let blocks = build_anchor_statement_blocks(
@@ -452,14 +468,20 @@ mod tests {
         // 1 combined room block + 2 UPSERT blocks
         assert_eq!(blocks.len(), 3);
         assert!(blocks[0].contains(&format!("DELETE {}->room_panel_relate;", room.to_pe_key())));
-        assert!(blocks[0].contains(&format!("DELETE {}<-room_panel_relate;", panel_a.to_pe_key())));
-        assert!(blocks[0].contains(&format!("DELETE {}<-room_panel_relate;", panel_b.to_pe_key())));
+        assert!(blocks[0].contains(&format!(
+            "DELETE {}<-room_panel_relate;",
+            panel_a.to_pe_key()
+        )));
+        assert!(blocks[0].contains(&format!(
+            "DELETE {}<-room_panel_relate;",
+            panel_b.to_pe_key()
+        )));
         assert!(blocks[0].contains("INSERT RELATION INTO room_panel_relate ["));
     }
 
     #[tokio::test]
     async fn sync_room_anchors_populates_anchors_and_prunes_stale_without_touching_pe_or_inst_relate()
-    {
+     {
         let db = surrealdb::engine::any::connect("mem://")
             .await
             .expect("mem boots");
@@ -638,9 +660,7 @@ mod tests {
                 name: "/1RX-RM02-R205-VOLU".into(),
                 panels: vec![panel_b],
             }],
-            room_panel_map_from_groups(vec![(room_b, "R205".to_string(), vec![panel_b])], |_| {
-                true
-            }),
+            room_panel_map_from_groups(vec![(room_b, "R205".to_string(), vec![panel_b])], |_| true),
             vec![sample_inst(panel_b, 0.0, 2500.0)],
             Arc::new(MeshCache::default()),
         );
@@ -661,7 +681,11 @@ mod tests {
             .unwrap()
             .take(0)
             .unwrap();
-        assert_eq!(rows.len(), 1, "retiring room_a must prune its room_panel_relate edge");
+        assert_eq!(
+            rows.len(),
+            1,
+            "retiring room_a must prune its room_panel_relate edge"
+        );
         assert_eq!(rows[0].id.id.to_raw(), "24381_210_24381_211");
         assert_eq!(rows[0].room_num, "R205");
 
@@ -687,7 +711,10 @@ mod tests {
             .unwrap()
             .take(0)
             .unwrap();
-        assert!(remaining.is_empty(), "empty room model must leave zero room_panel_relate");
+        assert!(
+            remaining.is_empty(),
+            "empty room model must leave zero room_panel_relate"
+        );
     }
 
     #[test]

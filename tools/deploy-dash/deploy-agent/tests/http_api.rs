@@ -421,7 +421,21 @@ async fn logs_after_next_reset_wait_and_redaction() {
     assert_eq!((r.from, r.next), (11, 11));
     assert_eq!(r.lines[0].level, LogLevel::Warn);
 
-    // 隐去：含口令字样的整行换掉，原文不过网
+    // 隐去：含口令字样的整行换掉，原文不过网；但「密码本」日志不能被误伤
+    script.push(lines(
+        LogSourceName::RsServer,
+        [
+            "[2026-11-27 16:00:00] WARN [startup] 加载布置密码本映射表失败".to_string(),
+            "连接参数 v_password = fake-secret-value".to_string(),
+        ],
+    ));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let r = get(addr, "/v1/logs?source=rs_server&after=0").await;
+    assert!(!r.body.contains("fake-secret-value"));
+    let rs_lines = r.json::<proto::LogsResponse>().lines;
+    assert!(rs_lines[0].text.contains("密码本"), "密码本日志不应被误隐去: {:?}", rs_lines[0].text);
+    assert!(rs_lines[1].text.contains("已隐去"));
+
     script.push(lines(LogSourceName::Backend, ["连接参数 v_password = fake-secret-value".to_string()]));
     tokio::time::sleep(Duration::from_millis(150)).await;
     let r = get(addr, "/v1/logs?source=backend&after=11").await;

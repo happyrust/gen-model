@@ -17,6 +17,8 @@ pub(crate) mod mesh_batch;
 pub mod mesh_glb;
 /// 显示用粗网格回填（ADR-096）：`/api/v1/mesh-lod1/backfill`。
 mod mesh_lod1;
+/// 独立 3D 线框查询（`POST /api/v1/model/lines`）：支持 JSON 与 8 字节对齐 `PML1` 二进制流。
+pub mod model_lines;
 /// 节点模型状态与生成预检（`GET /api/v1/node/model-status`，spec §4.5.3，ADR-099）：只读、不落库。
 pub(crate) mod node_model_status;
 /// PBS 树（`/api/v1/pbs/*`）：全量重建与逐层读取（计划 `.planning/2026-11-25-pbs-tree`）。
@@ -655,6 +657,7 @@ async fn serve_with_ready(
         // 旧名，别名一版（ADR-086 D4）；handler 打 deprecated。
         .route("/api/v1/model/ensure", post(handlers::model_ensure))
         .route("/api/v1/model/records", post(handlers::model_records))
+        .route("/api/v1/model/lines", post(model_lines::model_lines))
         .route(
             "/api/v1/element/attributes",
             post(handlers::element_attributes),

@@ -1,0 +1,95 @@
+{
+  "format": "aios-session-fixture-v1",
+  "dbnum": 7997,
+  "baseline_sesno": 443,
+  "archive": {
+    "path": "db7997-sesno443-447.zip",
+    "bytes": 12382835,
+    "sha256": "22c1f007362bb76f2231ba7eb42f0578d4f45cfdc75dfe7b52781ec3b3467206",
+    "compression": "zip-deflate-level-9",
+    "max_bytes": 16777216
+  },
+  "final": {
+    "path": "final/ams7997_0001",
+    "sesno": 447,
+    "bytes": 75886592,
+    "sha256": "8ec9faeee864cf0ddfd46cfda129263f8516d37e7293dc310ce1790398331d7d"
+  },
+  "session_snapshots": [
+    {
+      "sesno": 443,
+      "bytes": 75706368,
+      "sha256": "314a0f4ecb1b0488f66ddfee8b4501d96b660f9e124de99f7bed3a7eae414082"
+    },
+    {
+      "sesno": 444,
+      "bytes": 75751424,
+      "sha256": "8842126861cfa391a29662f7c587bfb808d283d22dc36b1991d9391897b1f8dd"
+    },
+    {
+      "sesno": 445,
+      "bytes": 75796480,
+      "sha256": "e125351086f1846384ad1a1eb92dca8d6839ecbc8a1c270b577752864da64c3b"
+    },
+    {
+      "sesno": 446,
+      "bytes": 75841536,
+      "sha256": "b54b585f69553bd010c60116bd6f3734e40596295b9b008be1cf311739ff343a"
+    },
+    {
+      "sesno": 447,
+      "bytes": 75886592,
+      "sha256": "8ec9faeee864cf0ddfd46cfda129263f8516d37e7293dc310ce1790398331d7d"
+    }
+  ],
+  "cases": [
+    {
+      "id": "s444",
+      "apply_sesno": 444,
+      "elements": [
+        {
+          "refno": "24381/100060",
+          "noun": "STRU",
+          "before_apply": true,
+          "after_apply": true
+        }
+      ]
+    },
+    {
+      "id": "s445",
+      "apply_sesno": 445,
+      "elements": [
+        {
+          "refno": "24381/100060",
+          "noun": "STRU",
+          "before_apply": true,
+          "after_apply": true
+        }
+      ]
+    },
+    {
+      "id": "s446",
+      "apply_sesno": 446,
+      "elements": [
+        {
+          "refno": "24381/100060",
+          "noun": "STRU",
+          "before_apply": true,
+          "after_apply": true
+        }
+      ]
+    },
+    {
+      "id": "s447",
+      "apply_sesno": 447,
+      "elements": [
+        {
+          "refno": "24381/100060",
+          "noun": "STRU",
+          "before_apply": true,
+          "after_apply": true
+        }
+      ]
+    }
+  ]
+}

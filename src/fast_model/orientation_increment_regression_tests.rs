@@ -187,6 +187,7 @@ fn publish(store: &ModelMemoryStore, records: Vec<ProjectedGeometry>, sesno: u32
                     model_target: None,
                     manifest_hash: digest,
                     geometry_count: count,
+                    published_line_count: 0,
                     published_via: via.into(),
                     room: None,
                 },

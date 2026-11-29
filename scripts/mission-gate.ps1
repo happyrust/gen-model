@@ -2,7 +2,7 @@
 #
 # 为什么需要这个脚本而不是把一长串命令塞进 services.yaml：
 #   1. L2 必须用独立 CARGO_TARGET_DIR（否则 os error 5，退出码同为 101，会被误读成 L2 红）；
-#   2. L2 必须 --test-threads=1（整个档是一个 #[test]）；
+#   2. L2 必须 --include-ignored --test-threads=1（14 条独立 #[ignore] 回放用例共用影子根）；
 #   3. 预算 check 在 0 样本时按设计返回 1，门里要把它当「无样本」而不是「超预算」；
 #   4. 分项结论：某一层红要能看出是哪一层，而不是一个笼统的非 0。
 #
@@ -83,7 +83,7 @@ if ($OnlyL2) {
         $env:AIOS_REPLAY_PROJECT_ROOT = $root
         $env:CARGO_TARGET_DIR = $L2TargetDir
         try {
-            & cargo test --locked --test increment_replay --features $features -- --test-threads=1 --nocapture
+            & cargo test --locked --test increment_replay --features $features -- --include-ignored --test-threads=1 --nocapture
         } finally {
             Remove-Item Env:\AIOS_REPLAY_PROJECT_ROOT -ErrorAction SilentlyContinue
             Remove-Item Env:\CARGO_TARGET_DIR -ErrorAction SilentlyContinue
@@ -131,7 +131,7 @@ if ($OnlyL2) {
         $env:AIOS_REPLAY_PROJECT_ROOT = $root
         $env:CARGO_TARGET_DIR = $L2TargetDir
         try {
-            & cargo test --locked --test increment_replay --features $features -- --test-threads=1 --nocapture
+            & cargo test --locked --test increment_replay --features $features -- --include-ignored --test-threads=1 --nocapture
         } finally {
             Remove-Item Env:\AIOS_REPLAY_PROJECT_ROOT -ErrorAction SilentlyContinue
             Remove-Item Env:\CARGO_TARGET_DIR -ErrorAction SilentlyContinue

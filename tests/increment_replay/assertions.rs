@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::case::{Case, HealthExpect, OtherDbTaskExpect, Restart, Step};
-use crate::harness::{Service, read_service_logs, repo};
+use crate::harness::{RoomRow, RoomTables, Service, read_service_logs, repo};
 
 fn room_nums(value: Option<&Value>) -> Option<BTreeSet<String>> {
     let items = value?.as_array()?;
@@ -404,6 +404,113 @@ pub fn assert_room_edges(service: &Service, step: &Step, what: &str) {
             expect.present, expect.absent
         );
     }
+}
+
+/// `rooms_equal_fresh_init` 的对拍：增量跑出来的三张房间表（`incremental`）与另一台从零初始化出来的（`fresh`）逐行比。
+/// 相同回空；不同时每张表一段：两边行数、只在一边的行（各列前几条）、identity 相同而数差出容差的行。
+///
+/// 按 identity 归组再配对，不假定表上有唯一约束：同一 identity 两边行数不等（一边重复写了）也算不同。
+pub fn room_tables_differ(
+    incremental: &RoomTables,
+    fresh: &RoomTables,
+    tolerance: f64,
+) -> Vec<String> {
+    const SAMPLE: usize = 6;
+    fn by_identity(rows: &[RoomRow]) -> BTreeMap<&str, Vec<&RoomRow>> {
+        let mut groups: BTreeMap<&str, Vec<&RoomRow>> = BTreeMap::new();
+        for row in rows {
+            groups.entry(row.identity.as_str()).or_default().push(row);
+        }
+        groups
+    }
+    fn close(a: &[Option<f64>], b: &[Option<f64>], tolerance: f64) -> bool {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|pair| match pair {
+                (Some(x), Some(y)) => (x - y).abs() <= tolerance,
+                (None, None) => true,
+                _ => false,
+            })
+    }
+    let sample = |items: &[String]| {
+        let mut text = items
+            .iter()
+            .take(SAMPLE)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n      ");
+        if items.len() > SAMPLE {
+            text.push_str(&format!("\n      ……共 {} 行", items.len()));
+        }
+        text
+    };
+    let empty: Vec<RoomRow> = Vec::new();
+    let tables: BTreeSet<&str> = incremental.keys().chain(fresh.keys()).copied().collect();
+    let mut problems = Vec::new();
+    for table in tables {
+        let ours = incremental.get(table).unwrap_or(&empty);
+        let theirs = fresh.get(table).unwrap_or(&empty);
+        let (ours_by, theirs_by) = (by_identity(ours), by_identity(theirs));
+        let mut only_incremental = Vec::new();
+        let mut only_fresh = Vec::new();
+        let mut numbers_off = Vec::new();
+        for (identity, rows) in &ours_by {
+            let Some(other) = theirs_by.get(identity) else {
+                only_incremental.extend(rows.iter().map(|row| row.identity.clone()));
+                continue;
+            };
+            if rows.len() != other.len() {
+                numbers_off.push(format!(
+                    "{identity}：增量 {} 行、全新初始化 {} 行",
+                    rows.len(),
+                    other.len()
+                ));
+                continue;
+            }
+            for (left, right) in rows.iter().zip(other) {
+                if !close(&left.numbers, &right.numbers, tolerance) {
+                    numbers_off.push(format!(
+                        "{identity}：增量 {:?}、全新初始化 {:?}",
+                        left.numbers, right.numbers
+                    ));
+                }
+            }
+        }
+        for (identity, rows) in &theirs_by {
+            if !ours_by.contains_key(identity) {
+                only_fresh.extend(rows.iter().map(|row| row.identity.clone()));
+            }
+        }
+        if only_incremental.is_empty() && only_fresh.is_empty() && numbers_off.is_empty() {
+            continue;
+        }
+        problems.push(format!(
+            "{table}：增量 {} 行、全新初始化 {} 行；只在增量那边 {} 行、只在全新初始化那边 {} 行、数对不上 {} 行",
+            ours.len(),
+            theirs.len(),
+            only_incremental.len(),
+            only_fresh.len(),
+            numbers_off.len()
+        ));
+        if !only_incremental.is_empty() {
+            problems.push(format!(
+                "    只在增量那边（库里多留的）：\n      {}",
+                sample(&only_incremental)
+            ));
+        }
+        if !only_fresh.is_empty() {
+            problems.push(format!(
+                "    只在全新初始化那边（增量没写上的）：\n      {}",
+                sample(&only_fresh)
+            ));
+        }
+        if !numbers_off.is_empty() {
+            problems.push(format!(
+                "    同一行、数差出 {tolerance}：\n      {}",
+                sample(&numbers_off)
+            ));
+        }
+    }
+    problems
 }
 
 /// 增量结果 == 同数据整库全量重建结果，两种口径共用一次重建：
@@ -1446,8 +1553,20 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
                             .map(|reason| format!(" {key}={reason:?}"))
                     })
                     .collect();
+                // 回执带了房间前后就一起打出来：写 `rooms_changed` / `rooms_unchanged` 的人从这里抄房间号。
+                let rooms = match (
+                    room_nums(unit.get("rooms_before")),
+                    room_nums(unit.get("rooms_after")),
+                ) {
+                    (None, None) => String::new(),
+                    (before, after) => format!(
+                        " 房间 {:?}→{:?}",
+                        before.unwrap_or_default(),
+                        after.unwrap_or_default()
+                    ),
+                };
                 eprintln!(
-                    "  [{what}] 单元 {} kind={} 几何差 moved/added/removed={}/{}/{} 行数 {}→{} 样本 {}{}",
+                    "  [{what}] 单元 {} kind={} 几何差 moved/added/removed={}/{}/{} 行数 {}→{} 样本 {}{}{rooms}",
                     unit.get("root_refno")
                         .and_then(Value::as_str)
                         .unwrap_or("?"),
