@@ -447,8 +447,8 @@ pub trait ElementAttributes: Send + Sync {
     }
 }
 
-/// `NamedAttrValue` → 属性原文。标量类给字符串，复合类型（数组/向量）与 `Invalid` 给 `None`——
-/// 调用方把「不是标量」当「读不出」，与属性不存在同一口径。
+/// `NamedAttrValue` → 属性原文。标量类与三维坐标/浮点参数向量格式化为字符串（`POSS`/`POSE`/`ORI`/`PARA` 等），
+/// 其余复合类型与 `Invalid` 给 `None`。
 pub fn named_attr_to_string(value: &aios_core::types::NamedAttrValue) -> Option<String> {
     use aios_core::types::NamedAttrValue::*;
     match value {
@@ -459,9 +459,20 @@ pub fn named_attr_to_string(value: &aios_core::types::NamedAttrValue) -> Option<
         IntegerType(i) => Some(i.to_string()),
         LongType(i) => Some(i.to_string()),
         F32Type(f) if f.is_finite() => Some(f.to_string()),
+        Vec3Type(v) if v.is_finite() => Some(format!("{},{},{}", v.x, v.y, v.z)),
+        F32VecType(xs) if !xs.is_empty() && xs.iter().all(|f| f.is_finite()) => Some(
+            xs.iter()
+                .map(f32::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        ),
         BoolType(b) => Some(b.to_string()),
-        RefU64Type(r) => Some(r.to_pdms_str()),
-        RefnoEnumType(r) => Some(r.refno().to_pdms_str()),
+        RefU64Type(r) => {
+            (*r != RefU64(0)).then(|| r.to_pdms_str())
+        }
+        RefnoEnumType(r) => {
+            (r.refno() != RefU64(0)).then(|| r.refno().to_pdms_str())
+        }
         _ => None,
     }
 }

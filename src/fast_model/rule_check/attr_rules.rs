@@ -2266,8 +2266,8 @@ pub fn evaluate_attrs(
                 }
             }
             AttrRuleKind::S2SupportBoxBeamEndDistance => {
-                // 电气#13（#243）：S2 型支吊架（STRU.DESC “—”/“-” 前为 S2），
-                // 方钢（SCTN & GTYPE=BOX）底/顶与最下/最上托臂圆板（SCTN & GTYPE=BEAM）距离 ≤ 100 mm
+                // 电气#13（#243 / #427）：S2 型支吊架（STRU.DESC “—”/“-” 前为 S2），
+                // 方钢（SCTN & GTYPE/GTYP=BOX）自由端（POSSTART/POSS）与最外侧托臂根部（SCTN & GTYPE/GTYP=BEAM 的 POSSTART/POSS）距离 ≤ 100 mm
                 let mut s2_groups: HashMap<RefU64, (Vec<&RoomItem>, Vec<&RoomItem>)> =
                     HashMap::new();
                 for item in entries.iter().filter(|e| e.noun == "SCTN") {
@@ -2291,6 +2291,7 @@ pub fn evaluate_attrs(
                     }
                     let gtype = attrs
                         .attr_string_of(item.refno, "GTYPE")
+                        .or_else(|| attrs.attr_string_of(item.refno, "GTYP"))
                         .unwrap_or_default()
                         .trim()
                         .to_ascii_uppercase();
@@ -2306,58 +2307,70 @@ pub fn evaluate_attrs(
                         continue;
                     }
                     checked_items += 1;
-                    let box_min_z = boxes
-                        .iter()
-                        .map(|b| {
-                            attrs
-                                .attr_string_of(b.refno, "POSSTART")
-                                .and_then(|s| super::parse_point_vec3(&s))
-                                .map(|p| p[2] as f64)
-                                .unwrap_or(b.aabb.mins.z as f64)
-                        })
-                        .fold(f64::INFINITY, f64::min);
-                    let box_max_z = boxes
-                        .iter()
-                        .map(|b| {
-                            attrs
-                                .attr_string_of(b.refno, "POSEND")
-                                .and_then(|s| super::parse_point_vec3(&s))
-                                .map(|p| p[2] as f64)
-                                .unwrap_or(b.aabb.maxs.z as f64)
-                        })
-                        .fold(f64::NEG_INFINITY, f64::max);
-                    let beam_zs: Vec<f64> = beams
-                        .iter()
-                        .map(|b| {
-                            attrs
-                                .attr_string_of(b.refno, "POSSTART")
-                                .and_then(|s| super::parse_point_vec3(&s))
-                                .map(|p| p[2] as f64)
-                                .unwrap_or(b.aabb.center().z as f64)
-                        })
-                        .collect();
-                    let min_beam_z = beam_zs.iter().copied().fold(f64::INFINITY, f64::min);
-                    let max_beam_z = beam_zs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    let bot_gap = (min_beam_z - box_min_z).abs();
-                    let top_gap = (box_max_z - max_beam_z).abs();
-                    let worst_gap = bot_gap.max(top_gap);
-                    if worst_gap - MEASURE_EPS_MM > 100.0 {
+                    let read_pt = |r: RefU64, k1: &str, k2: &str| -> Option<[f64; 3]> {
+                        attrs
+                            .attr_string_of(r, k1)
+                            .or_else(|| attrs.attr_string_of(r, k2))
+                            .and_then(|s| super::parse_point_vec3(&s))
+                            .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
+                    };
+
+                    let mut worst_free_end_gap = 0.0f64;
+                    let mut worst_box_ref = boxes[0].refno;
+                    for b in &boxes {
+                        let gap = if let Some(p_start) = read_pt(b.refno, "POSSTART", "POSS") {
+                            let axis = read_pt(b.refno, "POSEND", "POSE")
+                                .and_then(|p_end| {
+                                    let dx = p_end[0] - p_start[0];
+                                    let dy = p_end[1] - p_start[1];
+                                    let dz = p_end[2] - p_start[2];
+                                    let len = (dx * dx + dy * dy + dz * dz).sqrt();
+                                    (len > 1e-3).then_some([dx / len, dy / len, dz / len])
+                                })
+                                .unwrap_or([0.0, 0.0, 1.0]);
+                            beams
+                                .iter()
+                                .map(|bm| {
+                                    let bp = read_pt(bm.refno, "POSSTART", "POSS").unwrap_or([
+                                        bm.aabb.center().x as f64,
+                                        bm.aabb.center().y as f64,
+                                        bm.aabb.center().z as f64,
+                                    ]);
+                                    ((bp[0] - p_start[0]) * axis[0]
+                                        + (bp[1] - p_start[1]) * axis[1]
+                                        + (bp[2] - p_start[2]) * axis[2])
+                                        .abs()
+                                })
+                                .fold(f64::INFINITY, f64::min)
+                        } else {
+                            let box_min_z = b.aabb.mins.z as f64;
+                            beams
+                                .iter()
+                                .map(|bm| ((bm.aabb.center().z as f64) - box_min_z).abs())
+                                .fold(f64::INFINITY, f64::min)
+                        };
+                        if gap.is_finite() && gap > worst_free_end_gap {
+                            worst_free_end_gap = gap;
+                            worst_box_ref = b.refno;
+                        }
+                    }
+
+                    if worst_free_end_gap - MEASURE_EPS_MM > 100.0 {
                         let mut hl = vec![stru_ref.to_pdms_str()];
                         hl.extend(boxes.iter().map(|b| b.refno.to_pdms_str()));
                         violations.push(AttrViolationJson {
                             source_refno: stru_ref.to_pdms_str(),
                             source_noun: "STRU".into(),
-                            target_refno: Some(boxes[0].refno.to_pdms_str()),
+                            target_refno: Some(worst_box_ref.to_pdms_str()),
                             room_num: None,
-                            measured_mm: Some(worst_gap),
+                            measured_mm: Some(worst_free_end_gap),
                             threshold_mm: Some(100.0),
                             highlight_color: None,
                             highlight_refnos: hl,
                             detail: format!(
-                                "S2 支吊架 {} 方钢端距最端托臂超限（底端 {:.1} mm / 顶端 {:.1} mm，要求 ≤100 mm）",
+                                "S2 支吊架 {} 方钢自由端距最外侧托臂根部 {:.1} mm > 规范最大 100 mm",
                                 stru_ref.to_pdms_str(),
-                                bot_gap,
-                                top_gap
+                                worst_free_end_gap
                             ),
                         });
                     }
@@ -3394,5 +3407,64 @@ mod tests {
         assert_eq!(r.checked_items, 2);
         assert_eq!(r.violation_total, 1);
         assert_eq!(r.violations[0].source_refno, RefU64(2).to_pdms_str());
+    }
+
+    #[test]
+    fn elec_013_supports_dabacon_gtyp_and_poss_pose_free_end_projection() {
+        let mut st = stub();
+        // STRU 800（真实 AMS 样本 24383/80213 口径）：BOX POSS=[365,0,-140], POSE=[365,0,788]（顶埋件端），
+        // 下托臂 POSS=[285,0,-40] 距自由端 100 mm → 通过（不得把顶埋件端 788-160=628 mm 误判违规）
+        st.attrs.insert(
+            (RefU64(800), "DESC"),
+            "S2-82-550-HSS160X160X20-YMJ750X750X50".into(),
+        );
+        st.ancestors
+            .insert((RefU64(1), "STRU"), (RefU64(800), String::new()));
+        st.ancestors
+            .insert((RefU64(2), "STRU"), (RefU64(800), String::new()));
+        st.ancestors
+            .insert((RefU64(3), "STRU"), (RefU64(800), String::new()));
+        st.attrs.insert((RefU64(1), "GTYP"), "BOX".into());
+        st.attrs.insert((RefU64(1), "POSS"), "365,0,-140".into());
+        st.attrs.insert((RefU64(1), "POSE"), "365,0,788".into());
+        st.attrs.insert((RefU64(2), "GTYP"), "BEAM".into());
+        st.attrs.insert((RefU64(2), "POSS"), "285,0,-40".into());
+        st.attrs.insert((RefU64(3), "GTYP"), "BEAM".into());
+        st.attrs.insert((RefU64(3), "POSS"), "285,0,160".into());
+
+        // STRU 801：最外侧托臂距 BOX 自由端 135 mm > 100 mm → 报违规 135 mm
+        st.attrs
+            .insert((RefU64(801), "DESC"), "S2-82-550-HSS160X160X20".into());
+        st.ancestors
+            .insert((RefU64(11), "STRU"), (RefU64(801), String::new()));
+        st.ancestors
+            .insert((RefU64(12), "STRU"), (RefU64(801), String::new()));
+        st.attrs.insert((RefU64(11), "GTYP"), "BOX".into());
+        st.attrs.insert((RefU64(11), "POSS"), "365,0,-140".into());
+        st.attrs.insert((RefU64(11), "POSE"), "365,0,788".into());
+        st.attrs.insert((RefU64(12), "GTYP"), "BEAM".into());
+        st.attrs.insert((RefU64(12), "POSS"), "285,0,-5".into());
+
+        let entries = vec![
+            item(1, "SCTN", [0.0, 0.0, 0.0], [100.0, 100.0, 900.0]),
+            item(2, "SCTN", [0.0, 0.0, 100.0], [600.0, 100.0, 150.0]),
+            item(3, "SCTN", [0.0, 0.0, 300.0], [600.0, 100.0, 350.0]),
+            item(11, "SCTN", [1000.0, 0.0, 0.0], [1100.0, 100.0, 900.0]),
+            item(12, "SCTN", [1000.0, 0.0, 135.0], [1600.0, 100.0, 185.0]),
+        ];
+
+        let res = evaluate_attrs(
+            &RoomSemantics::default(),
+            &entries,
+            Some(&["elec-013".into()]),
+            None,
+            &st,
+            &AttrRuleConfig::default(),
+        );
+        let r = &res.results[0];
+        assert_eq!(r.checked_items, 2);
+        assert_eq!(r.violation_total, 1);
+        assert_eq!(r.violations[0].source_refno, RefU64(801).to_pdms_str());
+        assert!((r.violations[0].measured_mm.unwrap() - 135.0).abs() < 1e-3);
     }
 }
