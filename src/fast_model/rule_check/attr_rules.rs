@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use aios_core::RefU64;
+use aios_core::accel_tree::acceleration_tree::{AccelerationTree, RStarBoundingBox};
 use aios_core::room::room::GLOBAL_AABB_TREE;
 use parry3d::bounding_volume::{Aabb, BoundingVolume};
 use parry3d::math::Point;
@@ -1297,6 +1298,40 @@ pub fn evaluate_attrs(
         merged_entries = Some(buf);
     }
     let entries: &[RoomItem] = merged_entries.as_deref().unwrap_or(entries);
+    let entries_tree: std::sync::OnceLock<AccelerationTree> = std::sync::OnceLock::new();
+    let get_intersecting_in_order = |probe: &Aabb| -> Vec<&RoomItem> {
+        let tree = entries_tree.get_or_init(|| {
+            AccelerationTree::load(
+                entries
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, e)| RStarBoundingBox {
+                        aabb: e.aabb,
+                        refno: RefU64(idx as u64),
+                        noun: String::new(),
+                    })
+                    .collect(),
+            )
+        });
+        let mut idxs: Vec<usize> = tree
+            .locate_intersecting_bounds(probe)
+            .map(|b| b.refno.0 as usize)
+            .collect();
+        idxs.sort_unstable();
+        idxs.into_iter().map(|idx| &entries[idx]).collect()
+    };
+    let solid_openings_cache: std::sync::OnceLock<(Vec<&RoomItem>, HashSet<RefU64>)> =
+        std::sync::OnceLock::new();
+    let get_solid_openings = || -> &(Vec<&RoomItem>, HashSet<RefU64>) {
+        solid_openings_cache.get_or_init(|| {
+            let list: Vec<&RoomItem> = entries
+                .iter()
+                .filter(|e| is_solid_opening_entry(e, attrs))
+                .collect();
+            let set: HashSet<RefU64> = list.iter().map(|e| e.refno).collect();
+            (list, set)
+        })
+    };
 
     let mut results = Vec::with_capacity(rules.len());
     for rule in rules {
@@ -1312,7 +1347,7 @@ pub fn evaluate_attrs(
                 let box_ids: HashSet<RefU64> = boxes.iter().map(|b| b.refno).collect();
                 for wb in &boxes {
                     checked_items += 1;
-                    for cand in entries {
+                    for cand in get_intersecting_in_order(&wb.aabb) {
                         if cand.refno == wb.refno || box_ids.contains(&cand.refno) {
                             continue;
                         }
@@ -2069,7 +2104,7 @@ pub fn evaluate_attrs(
                         Point::new(max_x, max_y, base_z + height),
                     );
                     let src_bran = attrs.branch_root_of(item.refno);
-                    for cand in entries {
+                    for cand in get_intersecting_in_order(&op_box) {
                         if cand.refno == item.refno || !op_box.intersects(&cand.aabb) {
                             continue;
                         }
@@ -2133,6 +2168,28 @@ pub fn evaluate_attrs(
                     (dx * dx + dy * dy + dz * dz).sqrt()
                 };
                 for item in entries {
+                    if matches!(
+                        item.noun.as_str(),
+                        "TUBE"
+                            | "TUBI"
+                            | "WELD"
+                            | "GASK"
+                            | "BOLT"
+                            | "WALL"
+                            | "GWALL"
+                            | "CWALL"
+                            | "STWALL"
+                            | "FLOOR"
+                            | "CFLOOR"
+                            | "NBOX"
+                            | "NCYL"
+                            | "NXTR"
+                            | "HOLE"
+                            | "OPEN"
+                            | "SLH"
+                    ) {
+                        continue;
+                    }
                     let text = [
                         attrs.name_of(item.refno),
                         attrs.attr_string_of(item.refno, "SPREF"),
@@ -2241,23 +2298,25 @@ pub fn evaluate_attrs(
                 // 方钢（SCTN & GTYPE/GTYP=BOX）自由端（POSSTART/POSS）与最外侧托臂根部（SCTN & GTYPE/GTYP=BEAM 的 POSSTART/POSS）距离 ≤ 100 mm
                 let mut s2_groups: HashMap<RefU64, (Vec<&RoomItem>, Vec<&RoomItem>)> =
                     HashMap::new();
+                let mut stru_is_s2: HashMap<RefU64, bool> = HashMap::new();
                 for item in entries.iter().filter(|e| e.noun == "SCTN") {
                     let Some((stru_ref, _)) = attrs.ancestor_of_noun(item.refno, "STRU") else {
                         continue;
                     };
-                    let desc = attrs
-                        .attr_string_of(stru_ref, "DESC")
-                        .or_else(|| attrs.name_of(stru_ref))
-                        .unwrap_or_default();
-                    let prefix = desc
-                        .trim()
-                        .trim_start_matches('/')
-                        .split(['—', '-'])
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_ascii_uppercase();
-                    if prefix != "S2" {
+                    let is_s2 = *stru_is_s2.entry(stru_ref).or_insert_with(|| {
+                        let desc = attrs
+                            .attr_string_of(stru_ref, "DESC")
+                            .or_else(|| attrs.name_of(stru_ref))
+                            .unwrap_or_default();
+                        desc.trim()
+                            .trim_start_matches('/')
+                            .split(['—', '-'])
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .eq_ignore_ascii_case("S2")
+                    });
+                    if !is_s2 {
                         continue;
                     }
                     let gtype = attrs
@@ -2353,10 +2412,7 @@ pub fn evaluate_attrs(
                     &["PANE", "BOX", "FIXI", "FIXING", "FITT", "EQUI", "SCOM", "SUBE"];
                 const HOST_WALL_NOUNS: &[&str] = &["WALL", "GWALL", "CWALL", "STWALL"];
 
-                let openings: Vec<&RoomItem> = entries
-                    .iter()
-                    .filter(|e| is_solid_opening_entry(e, attrs))
-                    .collect();
+                let openings: &[&RoomItem] = &get_solid_openings().0;
                 let candidate_walls: Vec<&RoomItem> = entries
                     .iter()
                     .filter(|e| {
@@ -2490,10 +2546,8 @@ pub fn evaluate_attrs(
                     .filter_map(|e| attrs.branch_root_of(e.refno))
                     .collect();
 
-                for open in entries
-                    .iter()
-                    .filter(|e| is_solid_opening_entry(e, attrs))
-                {
+                let (solid_openings, solid_opening_set) = get_solid_openings();
+                for &open in solid_openings {
                     let jgobjbase = jgobjbase_of(open.refno, attrs);
                     let text = [
                         attrs.name_of(open.refno),
@@ -2513,11 +2567,11 @@ pub fn evaluate_attrs(
                     if jgobjbase.as_deref().is_some_and(|jg| jg.contains("有物项")) {
                         continue;
                     }
-                    let occupied = entries.iter().any(|c| {
+                    let occupied = get_intersecting_in_order(&open.aabb).into_iter().any(|c| {
                         c.refno != open.refno
                             && !STRUCT_IGNORE.contains(&c.noun.as_str())
                             && open.aabb.intersects(&c.aabb)
-                            && !is_solid_opening_entry(c, attrs)
+                            && !solid_opening_set.contains(&c.refno)
                     });
                     if occupied {
                         continue;
@@ -2558,7 +2612,7 @@ pub fn evaluate_attrs(
                             open.aabb.mins - parry3d::math::Vector::repeat(51.0),
                             open.aabb.maxs + parry3d::math::Vector::repeat(51.0),
                         );
-                        let has_mesh = entries.iter().any(|c| {
+                        let has_mesh = get_intersecting_in_order(&probe).into_iter().any(|c| {
                             c.refno != open.refno
                                 && probe.intersects(&c.aabb)
                                 && (c.noun == "MESH"
@@ -2612,7 +2666,7 @@ pub fn evaluate_attrs(
                         valve.aabb.mins - parry3d::math::Vector::repeat(10.0),
                         valve.aabb.maxs + parry3d::math::Vector::repeat(10.0),
                     );
-                    let supported = entries.iter().any(|cand| {
+                    let supported = get_intersecting_in_order(&probe).into_iter().any(|cand| {
                         cand.refno != valve.refno
                             && probe.intersects(&cand.aabb)
                             && is_hvac_support_entry(
