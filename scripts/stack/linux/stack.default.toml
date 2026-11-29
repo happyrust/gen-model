@@ -1,0 +1,65 @@
+# 一键部署的配置（Linux 安装包用）。
+#
+# 这份文件有两个名字：
+#   stack.default.toml  安装包里带的缺省配置。不要改它：换新一版安装包时它会被新的盖掉。
+#   stack.toml          你自己的配置。安装包里没有它：第一次运行 ./stack.sh up 时，入口照 stack.default.toml 生成它，
+#                       然后停下来请你改。以后换新一版，解压不会动它。要改就改这一份。
+#
+# 只要改下面 [project] 这一节的几项。改完保存，运行 ./stack.sh up。想先检查一遍不起服务：./stack.sh doctor
+#
+# 写法：字符串加引号。# 后面是注释。写了入口不认识的东西，它会报错并指出行号，不会悄悄忽略。
+# 和 Windows 包的 stack.toml 是同一种写法，节和键的名字一样。
+
+# ───────────── 【要改】工程 ─────────────
+[project]
+e3d_root = "/data/e3d"                 # E3D 工程根目录：它下面是各个项目的文件夹
+name = "AvevaMarineSample"            # 项目名 = 工程根目录下那个文件夹的名字
+code = 1516                           # 项目编码（整数）；同时用作数据库里的命名空间
+e3d_version = "e3d31"                 # E3D 版本：e3d31 或 e3d210
+mdb = "ALL"                           # 用哪个 MDB；"ALL" = 全部
+
+# ───────────── 端口（和这台机器上别的程序冲突时才改） ─────────────
+[database]
+exe = "bin/surreal"
+port = 8009                   # 数据库。只给本机的后端用，别的机器连不到
+
+[backend]
+exe = "bin/aios-database"
+port = 8022                   # 后端。它的根路径就是 plant-ui 网页版（含配置向导）
+config_template = "config/DbOption.factory.toml"
+resource_dir = "resource"
+schema_root = "schema"
+plant_ui_web_root = "web"
+# watch_dbnums = [7997, 8000] # 只让后端管这几个库。不写 = MDB 里的全部
+
+# Linux 版入口的第一版还没有接 rs-server，这一节要写 enabled = false。三维校审用不到它。
+[rs_server]
+enabled = false
+
+[frontend]
+kind = "nginx"
+exe = "bin/nginx/nginx"       # 包里带的 nginx；旁边的 conf/mime.types 也要在
+root = "www"
+port = 3100                   # plant3d-web（浏览器里打开的就是这个端口）
+
+# ───────────── 对谁开放 ─────────────
+[listen]
+loopback_only = false   # false = 后端、plant3d-web 监听所有网卡，别的机器能访问。
+                        # true  = 都只听 127.0.0.1，只有这台机器自己能访问。
+                        # 对后端，这一项只在第一次起（生成它的配置）时生效。
+
+# ───────────── 初始化：缺省只把系统库、字典库放进库里，设计库不初始化、不生成模型 ─────────────
+# 服务起来之后，模型树直接读 E3D 库文件就能看。要哪个库的模型，在 plant3d-web 里初始化。
+# Linux 版入口的第一版没有 stack init 这条命令。
+[init]
+dbnums = []
+auto_new = false        # 不要改成 true：改了以后后端一启动就把所有没初始化过的库全部初始化，大项目会跑很久、很吃内存
+on_node_generate = true # 在模型树的节点上生成模型时，节点所在的库还没解析进数据库，先问一句「要不要先解析保存」
+
+# ───────────── 这台机器上还跑着另一套时 ─────────────
+# [guard]
+# protect_ports = [8009, 8022]  # 这些端口本套不许用，占着它们的进程本套也绝不会停
+
+[stack]
+name = "plant-stack"
+root = "."              # 状态、日志、数据库数据都放在这个目录下面（run/、logs/、data/、work/、tmp/）

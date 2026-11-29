@@ -36,7 +36,11 @@ const groupEl = (g: string): HTMLElement | null => field<HTMLElement>('cfg-grp-'
 const IDS: Record<keyof ConfigForm, string> = {
   e3d_root: 'cfg-e3d-root', name: 'cfg-name', dir: 'cfg-dir', code: 'cfg-code', version: 'cfg-version', mdb: 'cfg-mdb',
   db_host: 'cfg-db-host', db_user: 'cfg-db-user', db_pass: 'cfg-db-pass', port_db: 'cfg-port-db', port_be: 'cfg-port-be',
-  port_rs: 'cfg-port-rs', port_fe: 'cfg-port-fe', loopback: 'cfg-loopback'
+  port_rs: 'cfg-port-rs',
+  rs_plat_url: 'cfg-rs-plat-url', rs_plat_ukey: 'cfg-rs-plat-ukey', rs_puhua_ip: 'cfg-rs-puhua-ip',
+  rs_puhua_user: 'cfg-rs-puhua-user', rs_puhua_pass: 'cfg-rs-puhua-pass',
+  rs_mysql_ip: 'cfg-rs-mysql-ip', rs_mysql_port: 'cfg-rs-mysql-port', rs_mysql_user: 'cfg-rs-mysql-user', rs_mysql_pass: 'cfg-rs-mysql-pass',
+  port_fe: 'cfg-port-fe', loopback: 'cfg-loopback'
 };
 function read(): ConfigForm {
   const out = {} as ConfigForm;
@@ -226,11 +230,26 @@ onBeforeUnmount(() => {
         <section id="cfg-grp-rs_server" class="cfg-group" :class="{ flash: flashing === 'rs_server' }" data-cfg-grp="rs_server" aria-labelledby="cfg-grp-rs_server-t">
           <header class="cfg-group-head">
             <span class="svc-ico" data-cfg-ico="rs_server" aria-hidden="true"><SvcIcon name="rs_server" /></span>
-            <div class="cfg-group-ttl"><h3 id="cfg-grp-rs_server-t">rs-server</h3><span class="cfg-group-sub">rs-plant 服务（含 plant-ui 网页）的监听端口</span></div>
+            <div class="cfg-group-ttl"><h3 id="cfg-grp-rs_server-t">rs-server</h3><span class="cfg-group-sub">rs-plant 服务（含 plant-ui 网页）端口及普华 / MySQL 接口，会写进 work/rs-server/DbOption.toml</span></div>
             <span id="cfg-state-rs_server" class="cfg-group-state"><span v-if="cfg.groupStates.rs_server" class="st-pill" :class="cfg.groupStates.rs_server.cls"><AppIcon v-if="cfg.groupStates.rs_server.icon" :name="cfg.groupStates.rs_server.icon" />{{ cfg.groupStates.rs_server.text }}</span></span>
           </header>
           <div class="form-grid">
             <label for="cfg-port-rs">rs-server 端口</label><input id="cfg-port-rs" type="number" min="1" max="65535" placeholder="如 9098">
+          </div>
+          <div class="cfg-sub-title">普华接口与材料库</div>
+          <div class="form-grid">
+            <label for="cfg-rs-plat-url">普华平台地址</label><input id="cfg-rs-plat-url" type="text" placeholder="如 http://10.0.0.10:8080">
+            <label for="cfg-rs-plat-ukey">平台令牌 (plat_ukey)</label><input id="cfg-rs-plat-ukey" type="password" autocomplete="new-password" :placeholder="cfg.platUkeyPlaceholder">
+            <label for="cfg-rs-puhua-ip">普华材料库地址</label><input id="cfg-rs-puhua-ip" type="text" placeholder="含端口，如 10.0.0.10:3306">
+            <label for="cfg-rs-puhua-user">普华材料库用户名</label><input id="cfg-rs-puhua-user" type="text" placeholder="如 root">
+            <label for="cfg-rs-puhua-pass">普华材料库密码</label><input id="cfg-rs-puhua-pass" type="password" autocomplete="new-password" :placeholder="cfg.puhuaPassPlaceholder">
+          </div>
+          <div class="cfg-sub-title">MySQL 业务库（可选）</div>
+          <div class="form-grid">
+            <label for="cfg-rs-mysql-ip">MySQL 地址</label><input id="cfg-rs-mysql-ip" type="text" placeholder="不带端口，如 10.0.0.11">
+            <label for="cfg-rs-mysql-port">MySQL 端口</label><input id="cfg-rs-mysql-port" type="number" min="1" max="65535" placeholder="如 3306">
+            <label for="cfg-rs-mysql-user">MySQL 用户名</label><input id="cfg-rs-mysql-user" type="text" placeholder="如 root">
+            <label for="cfg-rs-mysql-pass">MySQL 密码</label><input id="cfg-rs-mysql-pass" type="password" autocomplete="new-password" :placeholder="cfg.rsMysqlPassPlaceholder">
           </div>
         </section>
 

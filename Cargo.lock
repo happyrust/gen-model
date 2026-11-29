@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "aios-database"
-version = "0.1.53"
+version = "0.1.56"
 dependencies = [
  "aios_core",
  "anyhow",
