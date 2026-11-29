@@ -38,10 +38,12 @@ pub enum ExactOutcome {
     Beyond(f32),
     /// 任一侧没有完整网格（无模型面行、有叶子网格读不到、剔除重合叶子后为空），或几何查询失败。
     Unavailable,
+    /// 超过单次 `MAX_PRECISE_PAIRS` 配额未精算，调用方按 AABB 口径保留并在统计中记入 `capped`。
+    Capped,
 }
 
 /// 复核的一侧：物项 refno，及是否只取隐式管身叶子（[`TUBE_UNION_NOUN`] 条目）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Side {
     pub refno: RefU64,
     pub tube_only: bool,
@@ -54,6 +56,19 @@ impl Side {
             tube_only: noun == TUBE_UNION_NOUN,
         }
     }
+}
+
+/// 无序规范对：外表面距与祖先重合叶剔除对两侧对称，归并后同一对构件正反向只算一次。
+pub fn canonical_pair(a: Side, b: Side) -> (Side, Side) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+/// 在 `ExactMap` 中按无序规范对（兼容测试直接写入的有向键）取结论。
+pub fn lookup(map: &ExactMap, source: Side, target: Side) -> Option<ExactOutcome> {
+    map.get(&canonical_pair(source, target))
+        .or_else(|| map.get(&(source, target)))
+        .or_else(|| map.get(&(target, source)))
+        .copied()
 }
 
 /// 一对待复核的候选；`bound_mm` 是它需要分辨的上界（阈值 + 两侧隔热层外扩 + 余量）。
@@ -179,13 +194,19 @@ pub fn exact_between(source: &[LeafMesh], target: &[LeafMesh], bound_mm: f32) ->
     let target_ids: HashSet<&str> = target.iter().map(leaf_identity).collect();
     let target_within_source =
         target_ids.is_subset(&source_ids) && !source_ids.is_subset(&target_ids);
+    let source_within_target =
+        source_ids.is_subset(&target_ids) && !target_ids.is_subset(&source_ids);
     let keep = |leaf: &&LeafMesh| !shared.contains(leaf_identity(leaf));
     if target_within_source {
         let source: Vec<LeafMesh> = source.iter().filter(keep).map(clone_leaf).collect();
         measure(&source, target, bound_mm)
-    } else {
+    } else if source_within_target {
         let target: Vec<LeafMesh> = target.iter().filter(keep).map(clone_leaf).collect();
         measure(source, &target, bound_mm)
+    } else {
+        let source: Vec<LeafMesh> = source.iter().filter(keep).map(clone_leaf).collect();
+        let target: Vec<LeafMesh> = target.iter().filter(keep).map(clone_leaf).collect();
+        measure(&source, &target, bound_mm)
     }
 }
 
@@ -389,7 +410,7 @@ mod tests {
                 else {
                     continue;
                 };
-                let key = (
+                let key = canonical_pair(
                     Side::of(s, v["source"]["noun"].as_str().unwrap_or_default()),
                     Side::of(t, v["target"]["noun"].as_str().unwrap_or_default()),
                 );

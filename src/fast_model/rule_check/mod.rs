@@ -2230,6 +2230,8 @@ pub struct RuleResultJson {
 }
 
 /// `precise=1` 时每条规则的复核统计。
+///
+/// 对可复核规则恒满足 `aabb_findings == cleared + dedup_merged + kept`（`kept == violation_total`）。
 #[derive(Debug, Default, Serialize)]
 pub struct PreciseStatsJson {
     /// 规则能否复核（[`precise_refinable`]）；不能复核的规则结果与 AABB 口径相同。
@@ -2242,16 +2244,35 @@ pub struct PreciseStatsJson {
     pub exact: usize,
     /// 任一侧缺网格、按 AABB 口径保留的候选数。
     pub unavailable: usize,
+    /// 因超过 `MAX_PRECISE_PAIRS` 未精算、按 AABB 口径保留的候选数。
+    pub capped: usize,
     /// 复核后全部候选都过了阈值、整条清掉的源物项数。
     pub cleared: usize,
+    /// 互检规则两个方向折成一条时合并掉的源物项数。
+    pub dedup_merged: usize,
+    /// 最终保留的检出数（等于 `violation_total`）。
+    pub kept: usize,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Serialize)]
 pub struct RuleCheckResponse {
     /// 全局空间树状态（非 Ready 时结果为空并在 warnings 说明）。
     pub tree_state: String,
-    /// 是否做了精确外表面距复核（`precise=1` 且没有整批放弃）。
+    /// 是否做了精确外表面距复核（`precise=1` 且全量或部分精算成功）。
     pub precise: bool,
+    /// `precise=1` 时的执行状态：`full` 全量精算、`partial` 超上限部分精算、`failed` 任务异常未执行。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub precise_status: Option<&'static str>,
+    /// `precise=1` 时归并去重后的无序候选对总数。
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub precise_pairs_total: usize,
+    /// `precise=1` 时因超过 `MAX_PRECISE_PAIRS` 未精算的无序候选对数。
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub precise_pairs_capped: usize,
     pub rules_run: usize,
     pub results: Vec<RuleResultJson>,
     pub elapsed_ms: u128,
@@ -3802,7 +3823,8 @@ fn evaluate_raw(
             .collect(),
     );
 
-    let keep_all = precise_mode && precise_refinable(rule);
+    let need_pads = precise_mode && precise_refinable(rule);
+    let keep_all = rule.dedup_pairs || need_pads;
     let exclude_connected = rule.exclude_same_bran
         && matches!(
             rule.op,
@@ -3962,7 +3984,7 @@ fn evaluate_raw(
         if picked.is_empty() {
             continue;
         }
-        let source_pad_mm = if keep_all && rule.source.expand_by_insulation {
+        let source_pad_mm = if need_pads && rule.source.expand_by_insulation {
             insulation_mm_of(item, attrs)
         } else {
             0.0
@@ -3973,7 +3995,7 @@ fn evaluate_raw(
                 refno: cand.refno,
                 noun: cand.noun.clone(),
                 measured,
-                pad_mm: if keep_all && target_expands {
+                pad_mm: if need_pads && target_expands {
                     let target = Item {
                         refno: cand.refno,
                         noun: cand.noun.clone(),
@@ -4002,7 +4024,8 @@ fn evaluate_raw(
     }
 }
 
-/// 定稿：可选的精确复核 → 同对去重 → 按实测升序 → 截断。`exact` 为 None 即缺省 AABB 口径。
+/// 定稿：可选的精确复核 → 同对去重（顺延检查同一源剩余违规候选，不吞次近真违规）→ 按实测升序 → 截断。
+/// `exact` 为 None 即缺省 AABB 口径。
 fn finalize(raw: RawRuleResult, exact: Option<&precise::ExactMap>) -> RuleResultJson {
     let rule = raw.rule;
     let refine = exact.filter(|_| precise_refinable(rule));
@@ -4014,24 +4037,39 @@ fn finalize(raw: RawRuleResult, exact: Option<&precise::ExactMap>) -> RuleResult
     let mut violations: Vec<ViolationJson> = Vec::new();
     let mut seen_pairs: HashSet<(RefU64, RefU64)> = HashSet::new();
     for finding in &raw.findings {
-        let verdict = match (refine, stats.as_mut()) {
-            (Some(map), Some(stats)) => refine_finding(rule, finding, map, stats),
-            _ => finding.candidates.first().map(Verdict::aabb),
+        let surviving = match (refine, stats.as_mut()) {
+            (Some(map), Some(stats)) => refine_finding_candidates(rule, finding, map, stats),
+            _ => finding.candidates.iter().map(Verdict::aabb).collect(),
         };
-        let Some(verdict) = verdict else {
+        if surviving.is_empty() {
+            continue;
+        }
+        let chosen = if rule.dedup_pairs {
+            let mut picked: Option<Verdict<'_>> = None;
+            for verdict in surviving {
+                let pair = if finding.source_refno < verdict.cand.refno {
+                    (finding.source_refno, verdict.cand.refno)
+                } else {
+                    (verdict.cand.refno, finding.source_refno)
+                };
+                if seen_pairs.insert(pair) {
+                    picked = Some(verdict);
+                    break;
+                }
+            }
+            if picked.is_none()
+                && let Some(stats) = stats.as_mut()
+            {
+                stats.dedup_merged += 1;
+            }
+            picked
+        } else {
+            surviving.into_iter().next()
+        };
+        let Some(verdict) = chosen else {
             continue;
         };
         let target = verdict.cand;
-        if rule.dedup_pairs {
-            let pair = if finding.source_refno < target.refno {
-                (finding.source_refno, target.refno)
-            } else {
-                (target.refno, finding.source_refno)
-            };
-            if !seen_pairs.insert(pair) {
-                continue;
-            }
-        }
         violations.push(ViolationJson {
             source: ItemJson {
                 refno: finding.source_refno,
@@ -4059,6 +4097,9 @@ fn finalize(raw: RawRuleResult, exact: Option<&precise::ExactMap>) -> RuleResult
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     let violation_total = violations.len();
+    if let Some(stats) = stats.as_mut() {
+        stats.kept = violation_total;
+    }
     let truncated = violation_total > MAX_VIOLATIONS_PER_RULE;
     violations.truncate(MAX_VIOLATIONS_PER_RULE);
     RuleResultJson {
@@ -4077,26 +4118,28 @@ fn finalize(raw: RawRuleResult, exact: Option<&precise::ExactMap>) -> RuleResult
     }
 }
 
-/// 逐个候选看精确结论，挑出仍不过阈值、实测最小的那个；全部过了阈值返回 None（误报清掉）。
-/// 缺网格的候选按 AABB 口径保留：不确定就不剔。
-fn refine_finding<'a>(
+/// 逐个候选看精确结论，返回全部仍不过阈值的候选（按实测距离升序）；全部过了阈值则记 `cleared` 并返回空。
+/// 缺网格或超上限未算的候选按 AABB 口径保留：不确定就不剔。
+fn refine_finding_candidates<'a>(
     rule: &RuleSpec,
     finding: &'a Finding,
     exact: &precise::ExactMap,
     stats: &mut PreciseStatsJson,
-) -> Option<Verdict<'a>> {
+) -> Vec<Verdict<'a>> {
     let source = precise::Side::of(finding.source_refno, &finding.source_noun);
-    let mut best: Option<Verdict<'a>> = None;
+    let mut kept: Vec<Verdict<'a>> = Vec::new();
     for cand in &finding.candidates {
         stats.candidates += 1;
         let target = precise::Side::of(cand.refno, &cand.noun);
-        let outcome = exact
-            .get(&(source, target))
-            .copied()
+        let outcome = precise::lookup(exact, source, target)
             .unwrap_or(precise::ExactOutcome::Unavailable);
         let verdict = match outcome {
             precise::ExactOutcome::Unavailable => {
                 stats.unavailable += 1;
+                Some(Verdict::aabb(cand))
+            }
+            precise::ExactOutcome::Capped => {
+                stats.capped += 1;
                 Some(Verdict::aabb(cand))
             }
             precise::ExactOutcome::Beyond(_) => {
@@ -4123,18 +4166,20 @@ fn refine_finding<'a>(
                 }
             }
         };
-        if let Some(verdict) = verdict
-            && best
-                .as_ref()
-                .map_or(true, |kept| verdict.measured < kept.measured)
-        {
-            best = Some(verdict);
+        if let Some(verdict) = verdict {
+            kept.push(verdict);
         }
     }
-    if best.is_none() {
+    if kept.is_empty() {
         stats.cleared += 1;
+    } else {
+        kept.sort_by(|a, b| {
+            a.measured
+                .partial_cmp(&b.measured)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
     }
-    best
+    kept
 }
 
 /// E3D 复制元素时给的缺省名：`Copy-of-…` 或 `Copy-(n)-of-…`（名前可带 `/`）。
@@ -4262,10 +4307,16 @@ pub async fn run_with(
         Vec::new()
     });
 
-    let exact = if precise_mode {
-        refine_exact(&raws, &mut warnings).await
+    let (exact, precise_status, precise_pairs_total, precise_pairs_capped) = if precise_mode {
+        match refine_exact(&raws, &mut warnings).await {
+            Some(run) => {
+                let status = if run.pairs_capped > 0 { "partial" } else { "full" };
+                (Some(run.map), Some(status), run.pairs_total, run.pairs_capped)
+            }
+            None => (None, Some("failed"), 0, 0),
+        }
     } else {
-        None
+        (None, None, 0, 0)
     };
     let mut results: Vec<RuleResultJson> = raws
         .into_iter()
@@ -4291,6 +4342,9 @@ pub async fn run_with(
     RuleCheckResponse {
         tree_state,
         precise: exact.is_some(),
+        precise_status,
+        precise_pairs_total,
+        precise_pairs_capped,
         rules_run: results.len(),
         results,
         elapsed_ms: t0.elapsed().as_millis(),
@@ -4298,59 +4352,109 @@ pub async fn run_with(
     }
 }
 
-/// 收集可复核规则的全部（源, 目标）候选，读叶子行、拼网格、求精确外表面距。同一对在多条规则
-/// 里出现时只算一次（上界取最大）。候选超过 [`MAX_PRECISE_PAIRS`] 或任务异常时返回 None（AABB 口径）。
-async fn refine_exact(
+struct RefineExactRun {
+    map: precise::ExactMap,
+    pairs_total: usize,
+    pairs_capped: usize,
+}
+
+/// 按无序规范对归并全部可复核规则的候选对（上界取最大、优先按最小 AABB 实测距排序），并按 `cap` 切分
+/// 本次精算请求与超限保留对。
+fn collect_precise_requests(
     raws: &[RawRuleResult],
-    warnings: &mut Vec<String>,
-) -> Option<precise::ExactMap> {
-    let mut bounds: HashMap<(precise::Side, precise::Side), f32> = HashMap::new();
+    cap: usize,
+) -> (Vec<precise::PairRequest>, Vec<(precise::Side, precise::Side)>) {
+    let mut bounds: HashMap<(precise::Side, precise::Side), (f32, f32)> = HashMap::new();
     for raw in raws.iter().filter(|raw| precise_refinable(raw.rule)) {
         for finding in &raw.findings {
             let source = precise::Side::of(finding.source_refno, &finding.source_noun);
             for cand in &finding.candidates {
                 let target = precise::Side::of(cand.refno, &cand.noun);
+                let key = precise::canonical_pair(source, target);
                 let bound = finding.threshold_mm as f32
                     + finding.source_pad_mm
                     + cand.pad_mm
                     + PRECISE_BOUND_SLACK_MM;
+                let aabb_mm = cand.measured as f32;
                 bounds
-                    .entry((source, target))
-                    .and_modify(|kept| *kept = kept.max(bound))
-                    .or_insert(bound);
+                    .entry(key)
+                    .and_modify(|(kept_bound, min_aabb)| {
+                        *kept_bound = kept_bound.max(bound);
+                        *min_aabb = min_aabb.min(aabb_mm);
+                    })
+                    .or_insert((bound, aabb_mm));
             }
         }
     }
-    if bounds.is_empty() {
-        return Some(precise::ExactMap::new());
+    if bounds.len() <= cap {
+        let requests = bounds
+            .into_iter()
+            .map(|((source, target), (bound_mm, _))| precise::PairRequest {
+                source,
+                target,
+                bound_mm,
+            })
+            .collect();
+        return (requests, Vec::new());
     }
-    if bounds.len() > MAX_PRECISE_PAIRS {
-        warnings.push(format!(
-            "精确复核候选 {} 对，超过上限 {MAX_PRECISE_PAIRS}，本次按 AABB 口径出结果",
-            bounds.len()
-        ));
-        return None;
-    }
-    let requests: Vec<precise::PairRequest> = bounds
+    let mut ordered: Vec<((precise::Side, precise::Side), f32, f32)> = bounds
         .into_iter()
-        .map(|((source, target), bound_mm)| precise::PairRequest {
-            source,
-            target,
-            bound_mm,
-        })
+        .map(|(pair, (bound_mm, min_aabb))| (pair, bound_mm, min_aabb))
         .collect();
+    ordered.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+    let mut requests = Vec::with_capacity(cap);
+    let mut capped = Vec::with_capacity(ordered.len().saturating_sub(cap));
+    for (idx, ((source, target), bound_mm, _)) in ordered.into_iter().enumerate() {
+        if idx < cap {
+            requests.push(precise::PairRequest {
+                source,
+                target,
+                bound_mm,
+            });
+        } else {
+            capped.push((source, target));
+        }
+    }
+    (requests, capped)
+}
+
+/// 收集可复核规则的无序候选对，读叶子行、拼网格、求精确外表面距。同一无序对在多条规则或双向互检里
+/// 只算一次；超过 [`MAX_PRECISE_PAIRS`] 时优先精算最紧的前 `MAX_PRECISE_PAIRS` 对，其余记 `Capped` 保留估算。
+async fn refine_exact(
+    raws: &[RawRuleResult],
+    warnings: &mut Vec<String>,
+) -> Option<RefineExactRun> {
+    let (requests, capped_pairs) = collect_precise_requests(raws, MAX_PRECISE_PAIRS);
+    let pairs_capped = capped_pairs.len();
+    let pairs_total = requests.len() + pairs_capped;
+    if pairs_total == 0 {
+        return Some(RefineExactRun {
+            map: precise::ExactMap::new(),
+            pairs_total: 0,
+            pairs_capped: 0,
+        });
+    }
+    if pairs_capped > 0 {
+        warnings.push(format!(
+            "精确复核无序候选 {pairs_total} 对超过上限 {MAX_PRECISE_PAIRS}，已优先精算前 {} 对，其余 {pairs_capped} 对按 AABB 口径保留",
+            requests.len()
+        ));
+    }
     let refnos: HashSet<RefU64> = requests
         .iter()
         .flat_map(|request| [request.source.refno, request.target.refno])
         .collect();
-    let (rows, fetch_warnings) =
-        precise::fetch_rows(&SUL_DB, refnos, precise::FETCH_CONCURRENCY).await;
+    let (rows, fetch_warnings) = if refnos.is_empty() {
+        (HashMap::new(), Vec::new())
+    } else {
+        precise::fetch_rows(&SUL_DB, refnos, precise::FETCH_CONCURRENCY).await
+    };
     warnings.extend(fetch_warnings);
     let meshes_dir = crate::options::meshes_dir();
     let pair_count = requests.len();
     match tokio::task::spawn_blocking(move || precise::compute(&requests, &rows, &meshes_dir)).await
     {
-        Ok(exact) => {
+        Ok(mut exact) => {
             let unavailable = exact
                 .values()
                 .filter(|outcome| matches!(outcome, precise::ExactOutcome::Unavailable))
@@ -4360,7 +4464,14 @@ async fn refine_exact(
                     "精确复核 {pair_count} 对候选中 {unavailable} 对缺网格，按 AABB 口径保留"
                 ));
             }
-            Some(exact)
+            for pair in capped_pairs {
+                exact.insert(pair, precise::ExactOutcome::Capped);
+            }
+            Some(RefineExactRun {
+                map: exact,
+                pairs_total,
+                pairs_capped,
+            })
         }
         Err(join) => {
             warnings.push(format!("精确复核任务异常结束，本次按 AABB 口径出结果: {join}"));
@@ -6288,18 +6399,89 @@ mod tests {
 
     #[test]
     fn precise_dedups_pairs_after_refinement() {
-        // layout-005 互检：(1,2) 与 (2,1) 复核后仍违规，只报一条。
-        let findings = vec![
-            finding(1, 50.0, vec![cand(2, "TUBE", 0.0)]),
-            finding(2, 50.0, vec![cand(1, "TUBE", 0.0)]),
-        ];
-        let exact = exact_of(&[
-            (1, 2, precise::ExactOutcome::Distance(10.0)),
-            (2, 1, precise::ExactOutcome::Distance(10.0)),
-        ]);
-        let result = finalize(raw_of("layout-005", findings), Some(&exact));
+        // layout-005 互检：(1,2) 与 (2,1) 归并成一对无序请求，复核后只报一条，且 aabb = cleared + dedup_merged + kept。
+        let raws = vec![raw_of(
+            "layout-005",
+            vec![
+                finding(1, 50.0, vec![cand(2, "TUBE", 0.0)]),
+                finding(2, 50.0, vec![cand(1, "TUBE", 0.0)]),
+            ],
+        )];
+        let (requests, capped) = collect_precise_requests(&raws, 100);
+        assert_eq!(requests.len(), 1, "双向互检归并为单一无序候选对");
+        assert!(capped.is_empty());
+
+        let exact = exact_of(&[(1, 2, precise::ExactOutcome::Distance(10.0))]);
+        let result = finalize(raws.into_iter().next().unwrap(), Some(&exact));
         assert_eq!(result.violation_total, 1);
         assert_eq!(result.violations[0].accuracy, ACCURACY_EXACT_SURFACE);
+        let stats = result.precise.expect("precise stats");
+        assert_eq!(
+            (stats.aabb_findings, stats.cleared, stats.dedup_merged, stats.kept),
+            (2, 0, 1, 1)
+        );
+    }
+
+    #[test]
+    fn dedup_pairs_preserves_secondary_violation_when_nearest_pair_already_reported() {
+        // B 最近违例是 A (10 mm，已由 A->B 报出)，次近还违例 D (15 mm)，而 D 最近违例是 E (5 mm，报 D->E)：
+        // B 不能因 B->A 被去重而漏掉与 D 的 15 mm 真违规。
+        let rule = rule_by_id("layout-005");
+        let mut stub = attrs();
+        for (item, bran) in [(1, 9001), (2, 9002), (4, 9004), (5, 9005)] {
+            stub.brans.insert(RefU64(item), RefU64(bran));
+        }
+        let entries = entries_of(&[
+            bbox(1, "TUBE", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+            bbox(2, "TUBE", [20.0, 0.0, 0.0], [30.0, 10.0, 10.0]),   // 距 1 为 10 mm
+            bbox(4, "TUBE", [45.0, 0.0, 0.0], [55.0, 10.0, 10.0]),   // 距 2 为 15 mm，距 1 为 35 mm (<50)
+            bbox(5, "TUBE", [60.0, 0.0, 0.0], [70.0, 10.0, 10.0]),   // 距 4 为 5 mm
+        ]);
+        let result = evaluate(rule, &entries, &HashMap::new(), &stub);
+        let reported_pairs: HashSet<(u64, u64)> = result
+            .violations
+            .iter()
+            .map(|v| {
+                let (a, b) = (v.source.refno.0, v.target.refno.0);
+                if a < b { (a, b) } else { (b, a) }
+            })
+            .collect();
+        assert!(reported_pairs.contains(&(1, 2)));
+        assert!(reported_pairs.contains(&(4, 5)));
+        assert!(reported_pairs.contains(&(2, 4)), "次近违规 (2,4) 不应被 (2,1) 反向去重吞掉");
+    }
+
+    #[test]
+    fn partial_refinement_prioritizes_tightest_pairs_and_tracks_capped_candidates() {
+        let raws = vec![raw_of(
+            "layout-001",
+            vec![
+                finding(1, 100.0, vec![cand(10, "PANE", 40.0)]),
+                finding(2, 100.0, vec![cand(11, "PANE", 0.0)]),
+                finding(3, 100.0, vec![cand(12, "PANE", 80.0)]),
+            ],
+        )];
+        let (requests, capped) = collect_precise_requests(&raws, 2);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(capped.len(), 1);
+        assert_eq!(capped[0], precise::canonical_pair(
+            precise::Side::of(RefU64(3), "ELBO"),
+            precise::Side::of(RefU64(12), "PANE"),
+        ));
+
+        let mut map = exact_of(&[
+            (2, 11, precise::ExactOutcome::Beyond(101.0)),
+            (1, 10, precise::ExactOutcome::Distance(55.0)),
+        ]);
+        for pair in capped {
+            map.insert(pair, precise::ExactOutcome::Capped);
+        }
+        let result = finalize(raws.into_iter().next().unwrap(), Some(&map));
+        let stats = result.precise.expect("precise stats");
+        assert_eq!(
+            (stats.aabb_findings, stats.exact, stats.capped, stats.cleared, stats.kept),
+            (3, 2, 1, 1, 2)
+        );
     }
 
     #[test]

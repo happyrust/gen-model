@@ -3420,6 +3420,9 @@ pub struct RuleCheckReq {
     /// `run` 用：`1` / `true` 时净距类规则再按真实网格做精确外表面距复核（缺省关，AABB 口径）。
     #[serde(default)]
     pub precise: Option<String>,
+    /// `bran/run` 与 `bran/run-all` 用：`1` / `true` 时显式点名的规则同样遵守仪表管适用范围。
+    #[serde(default)]
+    pub respect_scope: Option<String>,
 }
 
 /// GET /api/v1/rule-check/rules — 规则校验目录（GitHub #175）：表驱动规则清单本身，
@@ -3534,6 +3537,12 @@ pub async fn rule_check_bran_run(
             .map(str::to_string)
             .collect()
     });
+    let respect_scope = spatial_query::parse_flag(
+        "respect_scope",
+        request.respect_scope.as_deref(),
+        false,
+    )
+    .map_err(|msg| SpatialApiError::from(ApiError::bad_request(msg)))?;
     let (query, _dbnum) = query_branch(branch).await?;
     let chain = rule_check::bran::BranchChain::from_query(branch, &query.result)
         .map_err(|message| SpatialApiError::from(ApiError::precondition(message)))?;
@@ -3542,6 +3551,7 @@ pub async fn rule_check_bran_run(
     let scope = match state.direct_tree.get().await {
         Ok(service) => tokio::task::spawn_blocking(move || rule_check::bran_rules::BranScope {
             instrument_tubing: rule_check::is_instrument_tubing_bran(branch, service.as_ref()),
+            respect_scope,
         })
         .await
         .ok(),
@@ -3567,6 +3577,12 @@ pub async fn rule_check_bran_run_all(
 ) -> Result<Json<rule_check::bran_rules::BranRunAllResponse>, ApiError> {
     resolve_identity(&state, &request.identity)?;
     let started = std::time::Instant::now();
+    let respect_scope = spatial_query::parse_flag(
+        "respect_scope",
+        request.respect_scope.as_deref(),
+        false,
+    )
+    .map_err(ApiError::bad_request)?;
     let ids: Option<Vec<String>> = request.rules.as_deref().map(|raw| {
         raw.split(',')
             .map(str::trim)
@@ -3620,6 +3636,7 @@ pub async fn rule_check_bran_run_all(
                         &config,
                         rule_check::bran_rules::BranScope {
                             instrument_tubing: rule_check::is_instrument_tubing_bran(branch, attrs),
+                            respect_scope,
                         },
                     ),
                     None => rule_check::bran_rules::evaluate_chain(&chain, ids.as_deref(), &config),

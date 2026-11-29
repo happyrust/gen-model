@@ -2272,8 +2272,8 @@ pub struct BranRunAllResponse {
     pub warnings: Vec<String>,
 }
 
-/// 按规则汇总逐根 BRAN 的结果：违规按 BRAN 顺序收，每条规则最多 [`MAX_VIOLATIONS_PER_RULE`] 条；
-/// 逐根的 warnings 按原文去重计数，`failures` 只列前 20 条。
+/// 按规则汇总逐根 BRAN 的结果：全量统计 `violation_total`，每条规则先按严重度与实测裕量升序排序再截断前
+/// [`MAX_VIOLATIONS_PER_RULE`] 条；逐根的 warnings 按原文去重计数，`failures` 只列前 20 条。
 pub fn aggregate_run_all(
     per_branch: Vec<BranRuleCheckResponse>,
     ids: Option<&[String]>,
@@ -2281,7 +2281,7 @@ pub fn aggregate_run_all(
     failures: Vec<String>,
     elapsed_ms: u128,
 ) -> BranRunAllResponse {
-    let (rules, _) = select_bran_rules(ids);
+    let (rules, unknown) = select_bran_rules(ids);
     let mut results: Vec<BranRunAllRuleJson> = rules
         .iter()
         .map(|rule| BranRunAllRuleJson {
@@ -2313,23 +2313,46 @@ pub fn aggregate_run_all(
             slot.checked_pairs += result.checked_pairs;
             slot.violation_total += result.violation_total;
             slot.truncated |= result.truncated;
-            for violation in result.violations {
-                if slot.violations.len() >= MAX_VIOLATIONS_PER_RULE {
-                    slot.truncated = true;
-                    break;
-                }
-                slot.violations.push(BranRunAllViolationJson {
-                    branch_refno: response.branch_refno.clone(),
-                    violation,
-                });
-            }
+            slot.violations.extend(
+                result
+                    .violations
+                    .into_iter()
+                    .map(|violation| BranRunAllViolationJson {
+                        branch_refno: response.branch_refno.clone(),
+                        violation,
+                    }),
+            );
+        }
+    }
+    let severity_rank = |sev: Option<&str>| match sev {
+        Some("reminder") => 2u8,
+        Some("semi_auto") => 1u8,
+        _ => 0u8,
+    };
+    for slot in &mut results {
+        slot.violations.sort_by(|a, b| {
+            severity_rank(a.violation.severity)
+                .cmp(&severity_rank(b.violation.severity))
+                .then_with(|| a.violation.margin_mm.total_cmp(&b.violation.margin_mm))
+                .then_with(|| a.violation.measured_mm.total_cmp(&b.violation.measured_mm))
+                .then_with(|| a.branch_refno.cmp(&b.branch_refno))
+        });
+        if slot.violations.len() > MAX_VIOLATIONS_PER_RULE {
+            slot.truncated = true;
+            slot.violations.truncate(MAX_VIOLATIONS_PER_RULE);
         }
     }
     let brans_failed = failures.len();
-    let mut warnings: Vec<String> = warning_counts
+    let mut warnings: Vec<String> = unknown
         .into_iter()
-        .map(|(text, count)| format!("{text}（{count} 根）"))
+        .map(|id| format!("未知 BRAN 规则 id: {id}"))
         .collect();
+    warnings.extend(
+        warning_counts
+            .into_iter()
+            .filter(|(text, _)| !text.starts_with("未知 BRAN 规则 id: "))
+            .map(|(text, count)| format!("{text}（{count} 根）")),
+    );
     warnings.extend(
         failures
             .into_iter()
@@ -2366,24 +2389,47 @@ fn requires_instrument_tubing(rule: &BranRuleSpec) -> bool {
 pub struct BranScope {
     /// BRAN 在仪表管线区里（见 [`super::is_instrument_tubing_bran`]）。
     pub instrument_tubing: bool,
+    /// 为 `true` 时，即使显式传入 `ids`（如面板按专业/关键字筛选目录），仍按适用范围跳过不适用的规则。
+    pub respect_scope: bool,
 }
 
-/// 同 [`evaluate_chain`]；不点名规则时按 `scope` 跳过不适用的规则（仪表管专用规则只在仪表管线上跑），
-/// 并在 `warnings` 里点名。显式点名的规则照常跑。
+/// 同 [`evaluate_chain`]；不点名规则或开启 `scope.respect_scope` 时按 `scope` 跳过不适用的规则
+/// （仪表管专用规则只在仪表管线上跑），并在 `warnings` 里点名。默认显式点名的规则照常跑。
 pub fn evaluate_chain_in_scope(
     chain: &BranchChain,
     ids: Option<&[String]>,
     config: &BranRuleConfig,
     scope: BranScope,
 ) -> BranRuleCheckResponse {
-    if ids.is_some_and(|ids| !ids.is_empty()) {
+    if ids.is_some_and(|ids| !ids.is_empty()) && !scope.respect_scope {
         return evaluate_chain(chain, ids, config);
     }
-    let (applicable, skipped): (Vec<&BranRuleSpec>, Vec<&BranRuleSpec>) = BRAN_RULES
-        .iter()
+    let (selected, unknown) = select_bran_rules(ids);
+    let (applicable, skipped): (Vec<&BranRuleSpec>, Vec<&BranRuleSpec>) = selected
+        .into_iter()
         .partition(|rule| scope.instrument_tubing || !requires_instrument_tubing(rule));
-    let applicable: Vec<String> = applicable.iter().map(|rule| rule.id.to_string()).collect();
-    let mut response = evaluate_chain(chain, Some(&applicable), config);
+    let mut response = if applicable.is_empty() {
+        let mut warnings = chain.warnings.clone();
+        for id in unknown {
+            warnings.push(format!("未知 BRAN 规则 id: {id}"));
+        }
+        BranRuleCheckResponse {
+            branch_refno: chain.branch_refno.to_pdms_str(),
+            flow_direction: chain.flow_direction.clone(),
+            elem_count: chain.elems.len(),
+            rules_run: 0,
+            results: Vec::new(),
+            warnings,
+        }
+    } else {
+        let applicable_ids: Vec<String> =
+            applicable.iter().map(|rule| rule.id.to_string()).collect();
+        let mut res = evaluate_chain(chain, Some(&applicable_ids), config);
+        for id in unknown {
+            res.warnings.push(format!("未知 BRAN 规则 id: {id}"));
+        }
+        res
+    };
     if !skipped.is_empty() {
         let skipped: Vec<&str> = skipped.iter().map(|rule| rule.id).collect();
         response.warnings.push(format!(
@@ -4401,6 +4447,7 @@ mod tests {
 
         let tubing = BranScope {
             instrument_tubing: true,
+            respect_scope: false,
         };
         assert_eq!(
             evaluate_chain_in_scope(&chain, None, &cfg, tubing).rules_run,
@@ -4414,6 +4461,79 @@ mod tests {
             BranScope::default(),
         );
         assert_eq!(ids(&explicit), vec!["inst-025"], "显式点名的规则照常跑");
+
+        let filtered = evaluate_chain_in_scope(
+            &chain,
+            Some(&["inst-025".to_string(), "inst-033".to_string()]),
+            &cfg,
+            BranScope {
+                instrument_tubing: false,
+                respect_scope: true,
+            },
+        );
+        assert_eq!(
+            ids(&filtered),
+            vec!["inst-033"],
+            "开启 respect_scope 时，按专业筛选传入的仪表管规则仍按范围跳过"
+        );
+        assert!(filtered.warnings.iter().any(|w| w.contains("inst-025")));
+
+        let all_skipped = evaluate_chain_in_scope(
+            &chain,
+            Some(&["inst-025".to_string()]),
+            &cfg,
+            BranScope {
+                instrument_tubing: false,
+                respect_scope: true,
+            },
+        );
+        assert_eq!(all_skipped.rules_run, 0, "全部点名规则被跳过时不得退回跑全量规则");
+        assert!(all_skipped.warnings.iter().any(|w| w.contains("inst-025")));
+    }
+
+    #[test]
+    fn run_all_sorts_violations_by_worst_margin_before_truncating() {
+        let chain_at = |branch_id: u64, run_mm: f64| {
+            let mut c = build_chain(vec![
+                member("1_1", 0, "ELBO", [0.0, 0.0, 0.0], [100.0, 0.0, 0.0], Some(114.3)),
+                member(
+                    "1_1~1_2",
+                    1,
+                    "TUBI",
+                    [100.0, 0.0, 0.0],
+                    [100.0 + run_mm, 0.0, 0.0],
+                    Some(114.3),
+                ),
+                member(
+                    "1_2",
+                    2,
+                    "ELBO",
+                    [100.0 + run_mm, 0.0, 0.0],
+                    [100.0 + run_mm, 100.0, 0.0],
+                    Some(114.3),
+                ),
+            ]);
+            c.branch_refno = RefU64(branch_id);
+            c
+        };
+        let cfg = BranRuleConfig::default();
+        let ids = vec!["hyd-007".to_string()];
+        let mut per_branch = Vec::new();
+        for i in 1..=505u64 {
+            // 前 504 根轻微违规（直段 160 mm），最后一根最严重（直段 10 mm）
+            let run_mm = if i == 505 { 10.0 } else { 160.0 };
+            per_branch.push(evaluate_chain(&chain_at(i, run_mm), Some(&ids), &cfg));
+        }
+        let worst_branch = RefU64(505).to_pdms_str();
+        let all = aggregate_run_all(per_branch, Some(&ids), 505, Vec::new(), 12);
+        let hyd = &all.results[0];
+        assert_eq!(hyd.violation_total, 505);
+        assert!(hyd.truncated);
+        assert_eq!(hyd.violations.len(), MAX_VIOLATIONS_PER_RULE);
+        assert_eq!(
+            hyd.violations[0].branch_refno, worst_branch,
+            "靠后 BRAN 上的最严重违规必须排在截断列表首位，不能被前面的轻微违规挤掉"
+        );
     }
 
     #[test]
