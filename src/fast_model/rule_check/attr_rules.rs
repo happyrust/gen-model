@@ -900,23 +900,7 @@ fn effective_insulation_mm(refno: RefU64, attrs: &dyn ElementAttributes) -> f32 
 }
 
 fn is_itub_item(refno: RefU64, attrs: &dyn ElementAttributes) -> bool {
-    let bran = attrs.branch_root_of(refno);
-    let zone = attrs
-        .ancestor_of_noun(refno, "ZONE")
-        .or_else(|| bran.and_then(|b| attrs.ancestor_of_noun(b, "ZONE")));
-    let Some((_, zname)) = zone else {
-        return false;
-    };
-    if !zname.trim().to_ascii_uppercase().ends_with("ITUB") {
-        return false;
-    }
-    let site = attrs
-        .ancestor_of_noun(refno, "SITE")
-        .or_else(|| bran.and_then(|b| attrs.ancestor_of_noun(b, "SITE")));
-    match site {
-        Some((_, sname)) => sname.trim().to_ascii_uppercase().ends_with("INSTHB"),
-        None => true,
-    }
+    super::is_instrument_tubing_refno(refno, attrs.branch_root_of(refno), attrs)
 }
 
 fn is_walkway_box(
@@ -2007,31 +1991,15 @@ pub fn evaluate_attrs(
                 }
             }
             AttrRuleKind::InstOperatorMaintenanceSpace => {
-                // 仪控#20（#220）：仪表（INSTHB SITE INST / INST ZONE EQUI）或小三箱（ELECHB SITE + YK ZONE EQUI）
-                // 前向（P80/操作面）1.5×1.0 m、高 2.0 m 检修操作空间内不得有障碍物
+                // 仪控#20（#220 / #425）：仪表或小三箱前向（P80/操作面）1.5×1.0 m、高 2.0 m 检修操作空间内不得有障碍物
+                let scope_naming = super::current_scope_naming_config();
                 for item in entries {
-                    let is_inst = if item.noun == "INST" {
-                        attrs
-                            .ancestor_of_noun(item.refno, "SITE")
-                            .is_some_and(|(_, n)| n.to_ascii_uppercase().ends_with("INSTHB"))
-                            || attrs
-                                .ancestor_of_noun(item.refno, "ZONE")
-                                .is_some_and(|(_, n)| n.to_ascii_uppercase().contains("INST"))
-                    } else if EQUI_NOUNS.contains(&item.noun.as_str()) {
-                        let inst_zone = attrs
-                            .ancestor_of_noun(item.refno, "ZONE")
-                            .is_some_and(|(_, n)| n.to_ascii_uppercase().contains("INST"));
-                        let small_box = attrs
-                            .ancestor_of_noun(item.refno, "SITE")
-                            .is_some_and(|(_, n)| n.to_ascii_uppercase().contains("ELECHB"))
-                            && attrs
-                                .ancestor_of_noun(item.refno, "ZONE")
-                                .is_some_and(|(_, n)| n.to_ascii_uppercase().contains("YK"));
-                        inst_zone || small_box
-                    } else {
-                        false
-                    };
-                    if !is_inst {
+                    if !super::is_inst_or_small_box_item(
+                        item.refno,
+                        &item.noun,
+                        attrs,
+                        &scope_naming,
+                    ) {
                         continue;
                     }
                     checked_items += 1;
@@ -3600,5 +3568,95 @@ mod tests {
         assert_eq!(res.results[0].checked_items, 2);
         assert_eq!(res.results[0].violation_total, 1);
         assert_eq!(res.results[0].violations[0].source_refno, RefU64(902).to_pdms_str());
+    }
+
+    #[test]
+    fn scope_naming_config_supports_cnpe_ams_naming_and_toml_override() {
+        let mut st = stub();
+        // 1) AMS 真实仪表管命名：/1PTU-INST23 + /Copy-of-1RX1-YK-TUBE 与 /仪控ISO测试 + /6ZBR-ITUB-NH 均命中；
+        //    同 SITE 下的工艺管 ZONE /1RND-LX-PIPE 不命中。
+        st.ancestors
+            .insert((RefU64(901), "SITE"), (RefU64(701), "/1PTU-INST23".into()));
+        st.ancestors.insert(
+            (RefU64(901), "ZONE"),
+            (RefU64(702), "/Copy-of-1RX1-YK-TUBE".into()),
+        );
+        st.ancestors
+            .insert((RefU64(902), "SITE"), (RefU64(703), "/仪控ISO测试".into()));
+        st.ancestors
+            .insert((RefU64(902), "ZONE"), (RefU64(704), "/6ZBR-ITUB-NH".into()));
+        st.ancestors
+            .insert((RefU64(903), "SITE"), (RefU64(701), "/1PTU-INST23".into()));
+        st.ancestors
+            .insert((RefU64(903), "ZONE"), (RefU64(705), "/1RND-LX-PIPE".into()));
+
+        assert!(super::super::is_instrument_tubing_bran(RefU64(901), &st));
+        assert!(super::super::is_instrument_tubing_bran(RefU64(902), &st));
+        assert!(!super::super::is_instrument_tubing_bran(RefU64(903), &st));
+
+        // 2) AMS 仪控设备与转接盒：NPIC-EM9-EQUI 与 LBB转接盒 均纳入 inst-020，工艺 ZONE 下 EQUI 不纳入
+        let def_cfg = super::super::ScopeNamingConfig::default();
+        st.ancestors
+            .insert((RefU64(11), "SITE"), (RefU64(701), "/1PTU-INST23".into()));
+        st.ancestors.insert(
+            (RefU64(11), "ZONE"),
+            (RefU64(711), "/Copy-(2)-of-NPIC-EM9-EQUI".into()),
+        );
+        st.ancestors
+            .insert((RefU64(12), "SITE"), (RefU64(701), "/1PTU-INST23".into()));
+        st.ancestors.insert(
+            (RefU64(12), "ZONE"),
+            (RefU64(712), "/Copy-of-NPIC-EM9-LBB转接盒".into()),
+        );
+        st.ancestors
+            .insert((RefU64(13), "SITE"), (RefU64(720), "/1RX03-EQUI".into()));
+        st.ancestors.insert(
+            (RefU64(13), "ZONE"),
+            (RefU64(721), "/Copy-of-1RCS-EQUI-1RX".into()),
+        );
+
+        assert!(super::super::is_inst_or_small_box_item(
+            RefU64(11),
+            "EQUI",
+            &st,
+            &def_cfg,
+        ));
+        assert!(super::super::is_inst_or_small_box_item(
+            RefU64(12),
+            "EQUI",
+            &st,
+            &def_cfg,
+        ));
+        assert!(!super::super::is_inst_or_small_box_item(
+            RefU64(13),
+            "EQUI",
+            &st,
+            &def_cfg,
+        ));
+
+        // 3) rule_check.toml 的 [scope_naming] 自定义覆盖
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("rule_check.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+[scope_naming]
+instrument_site_keywords = ["CUSTOM-IC"]
+instrument_tubing_zone_keywords = ["CUSTOM-TUB"]
+"#,
+        )
+        .unwrap();
+        let (loaded, warn) = super::super::load_scope_naming_config_from_path(&cfg_path, true);
+        assert!(warn.is_none());
+        st.ancestors
+            .insert((RefU64(904), "SITE"), (RefU64(730), "/1-CUSTOM-IC".into()));
+        st.ancestors
+            .insert((RefU64(904), "ZONE"), (RefU64(731), "/Z-CUSTOM-TUB".into()));
+        assert!(super::super::is_instrument_tubing_refno_with_config(
+            RefU64(904),
+            Some(RefU64(904)),
+            &st,
+            &loaded,
+        ));
     }
 }

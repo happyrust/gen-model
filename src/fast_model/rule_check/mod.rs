@@ -20,7 +20,7 @@ use aios_core::room::room::GLOBAL_AABB_TREE;
 use aios_core::{RefU64, SUL_DB};
 use parry3d::bounding_volume::Aabb;
 use parry3d::math::{Point, Vector};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::fast_model::spatial_query::{self, ElementAttributes};
 use crate::fast_model::{spatial_state, spatial_tube_index};
@@ -2943,47 +2943,244 @@ fn attr_string_with_bran_fallback(
     None
 }
 
-/// 仪控仪表本体判定（#202）：`INSTHB` 结尾 `SITE` 下 `INST`，或 `ZONE` 名含 `INST` 下 `INST`/`EQUI/EQUIP`。
+/// 仪控/电气 `SITE` 与 `ZONE` 命名识别配置（`rule_check.toml` 的 `[scope_naming]` 段，#425）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeNamingConfig {
+    /// 仪控专业 `SITE` 名称包含关键字（大小写不敏感，缺省兼容 `*INSTHB`、`*INST*`、`仪控*`）。
+    #[serde(default = "default_instrument_site_keywords")]
+    pub instrument_site_keywords: Vec<String>,
+    /// 仪表管线 `ZONE` 名称包含关键字（大小写不敏感，缺省兼容 `*ITUB`、`*-ITUB-*`、`*-YK-TUBE`）。
+    #[serde(default = "default_instrument_tubing_zone_keywords")]
+    pub instrument_tubing_zone_keywords: Vec<String>,
+    /// 仪控设备 `ZONE` 名称包含关键字（大小写不敏感，缺省兼容 `INST`、`仪表`、`NPIC-EM`、`传感器`、`温度计`）。
+    #[serde(default = "default_instrument_device_zone_keywords")]
+    pub instrument_device_zone_keywords: Vec<String>,
+    /// 电气专业 `SITE` 名称包含关键字（大小写不敏感，缺省兼容 `ELECHB`、`ELEC`、`电气`）。
+    #[serde(default = "default_electrical_site_keywords")]
+    pub electrical_site_keywords: Vec<String>,
+    /// 小三箱/转接盒 `ZONE` 名称包含关键字（大小写不敏感，缺省兼容 `YK`、`转接盒`、`JBOX`）。
+    #[serde(default = "default_small_box_zone_keywords")]
+    pub small_box_zone_keywords: Vec<String>,
+}
+
+fn default_instrument_site_keywords() -> Vec<String> {
+    vec!["INSTHB".into(), "INST".into(), "仪控".into()]
+}
+fn default_instrument_tubing_zone_keywords() -> Vec<String> {
+    vec!["ITUB".into(), "YK-TUBE".into()]
+}
+fn default_instrument_device_zone_keywords() -> Vec<String> {
+    vec![
+        "INST".into(),
+        "仪表".into(),
+        "NPIC-EM".into(),
+        "传感器".into(),
+        "温度计".into(),
+    ]
+}
+fn default_electrical_site_keywords() -> Vec<String> {
+    vec!["ELECHB".into(), "ELEC".into(), "电气".into()]
+}
+fn default_small_box_zone_keywords() -> Vec<String> {
+    vec!["YK".into(), "转接盒".into(), "JBOX".into()]
+}
+
+impl Default for ScopeNamingConfig {
+    fn default() -> Self {
+        Self {
+            instrument_site_keywords: default_instrument_site_keywords(),
+            instrument_tubing_zone_keywords: default_instrument_tubing_zone_keywords(),
+            instrument_device_zone_keywords: default_instrument_device_zone_keywords(),
+            electrical_site_keywords: default_electrical_site_keywords(),
+            small_box_zone_keywords: default_small_box_zone_keywords(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ScopeNamingFileWrapper {
+    #[serde(default)]
+    scope_naming: Option<ScopeNamingConfig>,
+}
+
+pub fn load_scope_naming_config_from_path(
+    path: &std::path::Path,
+    require_exists: bool,
+) -> (ScopeNamingConfig, Option<String>) {
+    if !path.is_file() {
+        if require_exists {
+            return (
+                ScopeNamingConfig::default(),
+                Some(format!(
+                    "规则配置文件 {} 不存在，已退回缺省区域命名识别配置",
+                    path.display()
+                )),
+            );
+        }
+        return (ScopeNamingConfig::default(), None);
+    }
+    let built = config::Config::builder()
+        .add_source(config::File::from(path).format(config::FileFormat::Toml))
+        .build()
+        .and_then(|c| c.try_deserialize::<ScopeNamingFileWrapper>());
+    match built {
+        Ok(file) => (file.scope_naming.unwrap_or_default(), None),
+        Err(err) => (
+            ScopeNamingConfig::default(),
+            Some(format!(
+                "规则配置文件 {} 解析失败，已退回缺省区域命名识别配置: {err}",
+                path.display()
+            )),
+        ),
+    }
+}
+
+pub fn current_scope_naming_config() -> ScopeNamingConfig {
+    let (path, explicit) =
+        if let Some(exp) = std::env::var_os(room_rules::RULE_CHECK_CONFIG_ENV).filter(|v| !v.is_empty()) {
+            (std::path::PathBuf::from(exp), true)
+        } else {
+            let p = std::env::var_os("DB_OPTION_FILE")
+                .filter(|v| !v.is_empty())
+                .and_then(|raw| {
+                    std::path::Path::new(&raw)
+                        .parent()
+                        .filter(|dir| !dir.as_os_str().is_empty())
+                        .map(|dir| dir.join("rule_check.toml"))
+                })
+                .unwrap_or_else(|| std::path::PathBuf::from("rule_check.toml"));
+            (p, false)
+        };
+    let mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+    static CACHE: std::sync::OnceLock<
+        std::sync::RwLock<Option<(std::path::PathBuf, Option<std::time::SystemTime>, ScopeNamingConfig)>>,
+    > = std::sync::OnceLock::new();
+    let lock = CACHE.get_or_init(|| std::sync::RwLock::new(None));
+    if let Ok(guard) = lock.read()
+        && let Some((cached_path, cached_mtime, cached_cfg)) = guard.as_ref()
+        && *cached_path == path
+        && *cached_mtime == mtime
+    {
+        return cached_cfg.clone();
+    }
+    let (cfg, _) = load_scope_naming_config_from_path(&path, explicit);
+    if let Ok(mut guard) = lock.write() {
+        *guard = Some((path, mtime, cfg.clone()));
+    }
+    cfg
+}
+
+fn name_matches_any_keyword(name: &str, keywords: &[String]) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    keywords.iter().any(|kw| {
+        let kw_trim = kw.trim();
+        !kw_trim.is_empty() && upper.contains(&kw_trim.to_ascii_uppercase())
+    })
+}
+
+/// 仪控仪表本体判定（#202 / #425）：仪控 `SITE` 下 `INST`，或仪控设备 `ZONE` 下 `INST`/`EQUI/EQUIP`。
 fn is_instrument_device(item: &Item, attrs: &dyn ElementAttributes) -> bool {
+    let cfg = current_scope_naming_config();
     let bran = bran_of(item, attrs);
-    let zone_has_inst = ancestor_name_with_bran_fallback(item.refno, bran, "ZONE", attrs)
-        .is_some_and(|(_, name)| name.trim().to_ascii_uppercase().contains("INST"));
+    let site_opt = ancestor_name_with_bran_fallback(item.refno, bran, "SITE", attrs);
+    let site_is_inst = site_opt
+        .as_ref()
+        .is_some_and(|(_, sname)| name_matches_any_keyword(sname, &cfg.instrument_site_keywords));
+    let zone_opt = ancestor_name_with_bran_fallback(item.refno, bran, "ZONE", attrs);
+    let zone_has_ascii_inst = zone_opt
+        .as_ref()
+        .is_some_and(|(_, zname)| zname.trim().to_ascii_uppercase().contains("INST"));
+    let zone_matches_inst = zone_opt.as_ref().is_some_and(|(_, zname)| {
+        name_matches_any_keyword(zname, &cfg.instrument_device_zone_keywords)
+    });
     if item.noun == "INST" {
-        let site_ends_insthb = ancestor_name_with_bran_fallback(item.refno, bran, "SITE", attrs)
-            .is_some_and(|(_, name)| name.trim().to_ascii_uppercase().ends_with("INSTHB"));
-        site_ends_insthb || zone_has_inst
+        site_is_inst || zone_matches_inst
     } else if EQUI_NOUNS.contains(&item.noun.as_str()) {
-        zone_has_inst
+        zone_has_ascii_inst || (zone_matches_inst && (site_opt.is_none() || site_is_inst))
     } else {
         false
     }
 }
 
-/// 仪表管 `ITUB` 判定（#204/#205/#207–#210/#212/#221）：
-/// `INSTHB` 结尾 `SITE` 下以 `ITUB` 结尾的 `ZONE`（无 `SITE` 信息时按 `ZONE` 以 `ITUB` 结尾判定）。
+/// 仪控#20（#220 / #425）：仪表或小三箱检修空间受检对象判定，供 `attr_rules` 共用。
+pub(crate) fn is_inst_or_small_box_item(
+    refno: RefU64,
+    noun: &str,
+    attrs: &dyn ElementAttributes,
+    cfg: &ScopeNamingConfig,
+) -> bool {
+    let site_opt = attrs.ancestor_of_noun(refno, "SITE");
+    let zone_opt = attrs.ancestor_of_noun(refno, "ZONE");
+    let site_is_inst = site_opt
+        .as_ref()
+        .is_some_and(|(_, sname)| name_matches_any_keyword(sname, &cfg.instrument_site_keywords));
+    let site_is_elec = site_opt
+        .as_ref()
+        .is_some_and(|(_, sname)| name_matches_any_keyword(sname, &cfg.electrical_site_keywords));
+    let zone_has_ascii_inst = zone_opt
+        .as_ref()
+        .is_some_and(|(_, zname)| zname.trim().to_ascii_uppercase().contains("INST"));
+    let zone_matches_inst = zone_opt.as_ref().is_some_and(|(_, zname)| {
+        name_matches_any_keyword(zname, &cfg.instrument_device_zone_keywords)
+    });
+    if noun == "INST" {
+        site_is_inst || zone_matches_inst
+    } else if EQUI_NOUNS.contains(&noun) {
+        let inst_equi =
+            zone_has_ascii_inst || (zone_matches_inst && (site_opt.is_none() || site_is_inst));
+        let small_box = (site_is_elec || site_is_inst)
+            && zone_opt.as_ref().is_some_and(|(_, zname)| {
+                name_matches_any_keyword(zname, &cfg.small_box_zone_keywords)
+            });
+        inst_equi || small_box
+    } else {
+        false
+    }
+}
+
+/// 仪表管 `ITUB` 判定（#204/#205/#207–#210/#212/#221 / #425）：
+/// 按 `ScopeNamingConfig` 匹配仪表管 `ZONE`（缺省含 `ITUB` / `YK-TUBE`）且所属 `SITE`（若有）匹配仪控站点。
 fn is_instrument_tubing(item: &Item, attrs: &dyn ElementAttributes) -> bool {
-    is_instrument_tubing_refno(item.refno, bran_of(item, attrs), attrs)
+    let cfg = current_scope_naming_config();
+    is_instrument_tubing_refno_with_config(item.refno, bran_of(item, attrs), attrs, &cfg)
 }
 
 /// BRAN 是否在仪表管线区里（口径同 [`is_instrument_tubing`]）。BRAN 拓扑规则里仪表管专用的几条按它
 /// 圈定适用范围（[`bran_rules::BranScope`]）。
 pub fn is_instrument_tubing_bran(bran: RefU64, attrs: &dyn ElementAttributes) -> bool {
-    is_instrument_tubing_refno(bran, Some(bran), attrs)
+    let cfg = current_scope_naming_config();
+    is_instrument_tubing_refno_with_config(bran, Some(bran), attrs, &cfg)
 }
 
-fn is_instrument_tubing_refno(
+pub(crate) fn is_instrument_tubing_refno(
     refno: RefU64,
     bran: Option<RefU64>,
     attrs: &dyn ElementAttributes,
 ) -> bool {
+    let cfg = current_scope_naming_config();
+    is_instrument_tubing_refno_with_config(refno, bran, attrs, &cfg)
+}
+
+pub fn is_instrument_tubing_refno_with_config(
+    refno: RefU64,
+    bran: Option<RefU64>,
+    attrs: &dyn ElementAttributes,
+    cfg: &ScopeNamingConfig,
+) -> bool {
     let Some((_, zone_name)) = ancestor_name_with_bran_fallback(refno, bran, "ZONE", attrs) else {
         return false;
     };
-    if !zone_name.trim().to_ascii_uppercase().ends_with("ITUB") {
+    if !name_matches_any_keyword(&zone_name, &cfg.instrument_tubing_zone_keywords) {
         return false;
     }
     match ancestor_name_with_bran_fallback(refno, bran, "SITE", attrs) {
-        Some((_, site_name)) => site_name.trim().to_ascii_uppercase().ends_with("INSTHB"),
+        Some((_, site_name)) => {
+            name_matches_any_keyword(&site_name, &cfg.instrument_site_keywords)
+        }
         None => true,
     }
 }
