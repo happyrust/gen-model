@@ -7473,8 +7473,8 @@ mod tests {
             .split_once("async fn enqueue_from_scan(")
             .expect("enqueue_from_scan")
             .1
-            .split_once("pub(crate) async fn execute_one_dbnum(")
-            .expect("execute_one_dbnum follows")
+            .split_once("pub(crate) async fn enqueue_startup_room_dbnums(")
+            .expect("enqueue_startup_room_dbnums follows")
             .0;
         let enqueue = body
             .rfind("scheduler.enqueue(registry, &found")
@@ -8548,8 +8548,8 @@ mod tests {
             .split_once(concat!("async fn enqueue_", "from_scan("))
             .expect("人工执行与节点来源共用的扫描入队体")
             .1
-            .split_once("pub(crate) async fn execute_one_dbnum(")
-            .expect("execute_one_dbnum follows")
+            .split_once("pub(crate) async fn enqueue_startup_room_dbnums(")
+            .expect("enqueue_startup_room_dbnums follows")
             .0;
         let at = |needle: &str| {
             body.find(needle)
@@ -8598,8 +8598,8 @@ mod tests {
             .split_once("pub async fn enqueue_manual_update_with(")
             .expect("enqueue_manual_update_with must exist")
             .1
-            .split_once("pub(crate) async fn execute_one_dbnum(")
-            .expect("execute_one_dbnum follows")
+            .split_once("pub(crate) async fn enqueue_startup_room_dbnums(")
+            .expect("enqueue_startup_room_dbnums follows")
             .0;
         assert_eq!(
             body.matches(".begin_discovery()").count(),
