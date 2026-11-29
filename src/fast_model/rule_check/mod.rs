@@ -4766,10 +4766,8 @@ pub(crate) async fn load_negative_openings(
         };
         let mut out = Vec::with_capacity(neg_targets.len());
         for (refno, noun) in neg_targets {
-            let r = e3d_io::refno::RefNo::new(refno.get_0() as i32, refno.get_1() as i32);
-            let Ok(el) = set.element(r) else {
-                continue;
-            };
+            let r = e3d_io::refno::RefNo::new(refno.get_0(), refno.get_1());
+            let el = set.element(r);
             let Some((lmin, lmax)) = negative_local_bounds(&el, &noun) else {
                 continue;
             };
@@ -4817,13 +4815,17 @@ fn negative_local_bounds(
             let mut max_x = f64::NEG_INFINITY;
             let mut min_y = f64::INFINITY;
             let mut max_y = f64::NEG_INFINITY;
-            for lp in el.members().ok().unwrap_or_default() {
-                for vert in lp.members().ok().unwrap_or_default() {
-                    if let Ok(Some([vx, vy, _])) = vert.get_position("POS") {
-                        min_x = min_x.min(vx);
-                        max_x = max_x.max(vx);
-                        min_y = min_y.min(vy);
-                        max_y = max_y.max(vy);
+            if let Ok(loops) = el.members() {
+                for lp in loops {
+                    if let Ok(verts) = lp.members() {
+                        for vert in verts {
+                            if let Ok(Some([vx, vy, _])) = vert.get_position("POS") {
+                                min_x = min_x.min(vx);
+                                max_x = max_x.max(vx);
+                                min_y = min_y.min(vy);
+                                max_y = max_y.max(vy);
+                            }
+                        }
                     }
                 }
             }

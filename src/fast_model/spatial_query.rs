@@ -462,8 +462,8 @@ pub trait ElementAttributes: Send + Sync {
 }
 
 /// 遍历 E3D `ISPE` 规范树（`SPEC -> SELE* -> SPCO -> CATR(SCOM).PARA[0]`），返回径向保温层厚度 `0.5 * PARA[0]`（mm）。
-pub fn walk_ispe_spec_tree(
-    attrs: &dyn ElementAttributes,
+pub fn walk_ispe_spec_tree<A: ElementAttributes + ?Sized>(
+    attrs: &A,
     node_ref: RefU64,
     temp_c: Option<f64>,
     bore_mm: Option<f64>,
