@@ -1885,11 +1885,18 @@ impl ModelMemoryStore {
             .unwrap_or_default()
     }
 
-    /// 一个祖先名下**盖过章的生成根**（ADR-086 D1）：`/model/records` 拿一个不是生成根的节点（ZONE / SITE）来问时，
+    /// 一个祖先名下**最外层的、盖过章的生成根**（ADR-086 D1）：`/model/records` 拿一个不是生成根的节点（ZONE / SITE）来问时，
     /// 先把它展成投影里有回执的根，再按根取记录——记录的 `owner` 仍是各自的生成根，与库上 `inst_relate.in` 同口径。
     ///
-    /// 判据是记录的祖先链（`by_ancestor` 就是旧 `anc CONTAINS` 的索引形态）：根自己等于祖先、或根名下任一条记录的
-    /// 祖先链含这个祖先。没有记录的空根（`NoRenderableGeometry` 的回执）判不出归属，但它本来也贡献不了记录，略过。
+    /// 判据是记录的祖先链（「自身 → 顶层」；`by_ancestor` 就是旧 `anc CONTAINS` 的索引形态）：根名下任一条记录的链里，
+    /// 这个祖先排在根的**后面**。只看「链里有没有这个祖先」不够（GitHub #407）：问的其实是根**里面**的一个节点时，
+    /// 根名下落在这个节点以下的记录，链里同样有它——那是 [`Self::receipt_root_above`] 的情形，这里不该把整根列出来。
+    ///
+    /// 只列最外层的（GitHub #407）：嵌套的根靠祖先链共享记录，外层根的整根快照已经含着里层根的记录，两根都列出来
+    /// 每条记录就读两遍。链上根与祖先之间还有别的有回执的根，这一根就由那一根带出来，不单列；祖先自己有回执时
+    /// 只有它自己。
+    ///
+    /// 没有记录的空根（`NoRenderableGeometry` 的回执）判不出归属，但它本来也贡献不了记录，略过。
     /// 结果按打包 refno 升序，与 [`Self::roots`] 同序。
     pub fn receipt_roots_under(&self, scope: ProjectionScope<'_>, ancestor: RefNo) -> Vec<RefNo> {
         let packed_ancestor = packed_refno(ancestor);
@@ -1897,19 +1904,38 @@ impl ModelMemoryStore {
         let Some(state) = scopes.get(&scope.key()) else {
             return Vec::new();
         };
+        if state.receipts.contains_key(&packed_ancestor) {
+            return vec![ancestor];
+        }
         state
             .receipts
             .keys()
             .filter(|&&packed_root| {
-                if packed_root == packed_ancestor {
-                    return true;
-                }
-                state
+                let Some(record) = state
                     .by_ancestor
                     .get(&packed_root)
                     .and_then(|bucket| bucket.iter().next())
                     .and_then(|record_id| state.geometries.get(record_id))
-                    .is_some_and(|record| record.ancestors.contains(&packed_ancestor))
+                else {
+                    return false;
+                };
+                let Some(at_root) = record
+                    .ancestors
+                    .iter()
+                    .position(|&packed| packed == packed_root)
+                else {
+                    return false;
+                };
+                let above_root = &record.ancestors[at_root + 1..];
+                let Some(to_ancestor) = above_root
+                    .iter()
+                    .position(|&packed| packed == packed_ancestor)
+                else {
+                    return false;
+                };
+                !above_root[..to_ancestor]
+                    .iter()
+                    .any(|packed| state.receipts.contains_key(packed))
             })
             .map(|&packed| RefNo::new((packed >> 32) as u32, packed as u32))
             .collect()
@@ -4077,6 +4103,86 @@ mod tests {
             store.receipt_root_above(ProjectionScope::Current, RefNo::new(7997, 99)),
             None
         );
+    }
+
+    /// GitHub #407：祖先名下只列最外层的有回执的根（外层根的快照已经含着里层根的记录，都列出来每条记录读两遍）；
+    /// 问的是根里面的节点时，哪怕根的第一条记录正好落在这个节点以下，也不把整根列成「在它名下」。
+    #[test]
+    fn receipt_roots_under_lists_only_the_outermost_roots_and_never_a_root_that_encloses_the_node() {
+        let store = store();
+        let site = RefNo::new(7330, 1);
+        let zone = RefNo::new(7330, 2);
+        let stru = RefNo::new(7330, 804);
+        let subs_a = RefNo::new(7330, 812);
+        let subs_b = RefNo::new(7330, 823);
+        let lone_subs = RefNo::new(7330, 911);
+        let lone_stru = RefNo::new(7330, 906);
+        // STRU 804 名下两个 SUBS，各一条记录；链是「自身 → SUBS → STRU → ZONE → SITE」。
+        let nested = |id: &str, source: u32, subs: RefNo, outer: RefNo| {
+            let mut geometry = record(id, RefNo::new(7330, source), subs, 7330);
+            geometry
+                .ancestors
+                .extend([outer, zone, site].map(packed_refno));
+            geometry
+        };
+        // 外层根与两个里层根都有回执（整库逐根生成就是这样）。
+        store.commit(
+            ProjectionScope::Current,
+            vec![
+                ProjectionCommit {
+                    upserts: vec![
+                        nested("a", 813, subs_a, stru),
+                        nested("b", 824, subs_b, stru),
+                    ],
+                    receipt: Some((stru, limit_receipt("manifest-stru", 2))),
+                    ..Default::default()
+                },
+                ProjectionCommit {
+                    receipt: Some((subs_a, limit_receipt("manifest-subs-a", 1))),
+                    ..Default::default()
+                },
+                ProjectionCommit {
+                    receipt: Some((subs_b, limit_receipt("manifest-subs-b", 1))),
+                    ..Default::default()
+                },
+                // 另一个 STRU 906 没有回执，只有它名下的 SUBS 911 有：这时 911 就是最外层。
+                ProjectionCommit {
+                    upserts: vec![nested("c", 912, lone_subs, lone_stru)],
+                    receipt: Some((lone_subs, limit_receipt("manifest-lone", 1))),
+                    ..Default::default()
+                },
+            ],
+        );
+        let under = |node: RefNo| store.receipt_roots_under(ProjectionScope::Current, node);
+        assert_eq!(
+            under(site),
+            vec![stru, lone_subs],
+            "SITE 名下：804 把 812 / 823 带出来，不单列；911 头上的 906 没有回执，它自己就是最外层"
+        );
+        assert_eq!(under(zone), vec![stru, lone_subs]);
+        assert_eq!(under(stru), vec![stru], "自己有回执：只有自己");
+        assert_eq!(
+            under(lone_stru),
+            vec![lone_subs],
+            "没有回执的外层节点：列它名下有回执的根"
+        );
+        assert_eq!(under(subs_a), vec![subs_a]);
+        // 根里面的节点：813 是 804 名下第一条记录的构件，链里有它，但它在根的里面，不是根的祖先。
+        let inner = RefNo::new(7330, 813);
+        assert!(
+            under(inner).is_empty(),
+            "根里面的节点名下没有根：不能因为链里有它就把整根列出来"
+        );
+        assert_eq!(
+            store.receipt_root_above(ProjectionScope::Current, inner),
+            Some(subs_a),
+            "它头上最近的有回执的根"
+        );
+        // 外层根的整根快照含着里层根的记录：只读最外层那一根，每条记录一遍。
+        let (_, records) = store
+            .root_snapshot(ProjectionScope::Current, stru)
+            .expect("804 有回执");
+        assert_eq!(records.len(), 2);
     }
 
     /// d-149：按根数限额只逐出**已 durable ACK 且与回执逐字相符**的根，最旧一次盖回执的先出；
