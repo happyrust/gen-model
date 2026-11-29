@@ -3,9 +3,11 @@
 import { computed } from 'vue';
 import { useFleetStore } from '../../stores/fleetStore';
 import { useStatusStore } from '../../stores/statusStore';
+import { useUiStore } from '../../stores/uiStore';
 
 const fleet = useFleetStore();
 const status = useStatusStore();
+const ui = useUiStore();
 
 const left = computed(() => {
   const st = status.lastStatus;
@@ -26,6 +28,9 @@ const right = computed(() => {
 <template>
   <footer class="footer-bar">
     <span id="foot-left">{{ left }}</span>
-    <span id="foot-right">{{ right }}</span>
+    <span class="foot-end">
+      <span id="foot-right">{{ right }}</span>
+      <button id="btn-foot-changelog" type="button" class="link-btn foot-cl-btn" data-tip="查看全栈各组件版本与更新日志汇总" @click="ui.showModal('changelog-modal', '#changelog-search')">更新日志</button>
+    </span>
   </footer>
 </template>
