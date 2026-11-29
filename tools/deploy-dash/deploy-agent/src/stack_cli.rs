@@ -249,9 +249,9 @@ mod tests {
 
     #[test]
     fn paths_are_under_the_root() {
-        let root = Path::new("C:\\stack");
-        assert_eq!(script_of(root), PathBuf::from("C:\\stack\\stack.ps1"));
-        assert_eq!(config_of(root), PathBuf::from("C:\\stack\\stack.toml"));
+        let root = Path::new(if cfg!(windows) { "C:\\stack" } else { "/opt/stack" });
+        assert_eq!(script_of(root), root.join(ENTRY_SCRIPT));
+        assert_eq!(config_of(root), root.join("stack.toml"));
     }
 
     #[test]
@@ -297,7 +297,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let e = run(&dir, &["up"], |_| {}).unwrap_err().to_string();
-        assert!(e.contains("stack.ps1"), "{e}");
+        assert!(e.contains(ENTRY_SCRIPT), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -306,10 +306,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("stack-cli-run-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        // 一个假 stack.ps1：回两行、按参数决定退出码。要认 -Config，真的 stack.ps1 也认。
+        // 一个假入口脚本：回两行、按参数决定退出码。要认 -Config，真的 stack 脚本也认。
+        #[cfg(windows)]
         std::fs::write(
-            dir.join("stack.ps1"),
+            dir.join(ENTRY_SCRIPT),
             "param([Parameter(Position=0)][string]$Command = 'help', [string]$Config = '')\r\nWrite-Output \"fake stack: $Command\"\r\nWrite-Output \"config: $Config\"\r\nif ($Command -eq 'down') { exit 6 }\r\nexit 0\r\n",
+        )
+        .unwrap();
+        #[cfg(not(windows))]
+        std::fs::write(
+            dir.join(ENTRY_SCRIPT),
+            "#!/usr/bin/env bash\ncmd=\"$1\"; shift\ncfg=\"\"\nwhile [[ $# -gt 0 ]]; do\n  if [[ \"$1\" == \"-Config\" ]]; then cfg=\"$2\"; shift 2; else shift; fi\ndone\necho \"fake stack: $cmd\"\necho \"config: $cfg\"\nif [[ \"$cmd\" == \"down\" ]]; then exit 6; fi\nexit 0\n",
         )
         .unwrap();
         let mut seen = Vec::new();
@@ -331,9 +338,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // 先输出第一行，然后睡 1.2 秒再输出第二行，验证第一行在子进程结束前就已回调
+        #[cfg(windows)]
         std::fs::write(
-            dir.join("stack.ps1"),
+            dir.join(ENTRY_SCRIPT),
             "param([Parameter(Position=0)][string]$Command = 'help', [string]$Config = '')\r\nWrite-Output 'line-first'\r\nStart-Sleep -Milliseconds 1200\r\nWrite-Output 'line-second'\r\n",
+        )
+        .unwrap();
+        #[cfg(not(windows))]
+        std::fs::write(
+            dir.join(ENTRY_SCRIPT),
+            "#!/usr/bin/env bash\necho 'line-first'\nsleep 1.2\necho 'line-second'\n",
         )
         .unwrap();
         let mut first_seen_at = None;
@@ -350,9 +364,16 @@ mod tests {
         assert!(first_seen_at.unwrap() + Duration::from_millis(400) < total, "第一行应在子进程睡完前实时回调：first={:?}, total={total:?}", first_seen_at);
 
         // 超时强杀
+        #[cfg(windows)]
         std::fs::write(
-            dir.join("stack.ps1"),
+            dir.join(ENTRY_SCRIPT),
             "param([Parameter(Position=0)][string]$Command = 'help', [string]$Config = '')\r\nWrite-Output 'stuck'\r\nStart-Sleep -Seconds 30\r\n",
+        )
+        .unwrap();
+        #[cfg(not(windows))]
+        std::fs::write(
+            dir.join(ENTRY_SCRIPT),
+            "#!/usr/bin/env bash\necho 'stuck'\nexec sleep 30\n",
         )
         .unwrap();
         let t1 = Instant::now();
