@@ -31,6 +31,10 @@ resource_dir = "resource"
 schema_root = "schema"
 plant_ui_web_root = "web"
 # watch_dbnums = [7997, 8000] # 只让后端管这几个库。不写 = MDB 里的全部
+# [backend.env]               # 物理内存 <= 20 GB 或无 swap 时，入口未见以下键会自动设为 2；显式填写以本节为准
+# RAYON_NUM_THREADS = 2
+# MALLOC_ARENA_MAX = 2
+# AIOS_MODEL_READ_CONNECTIONS = 2
 
 # Linux 版入口的第一版还没有接 rs-server，这一节要写 enabled = false。三维校审用不到它。
 [rs_server]

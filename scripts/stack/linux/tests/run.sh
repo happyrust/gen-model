@@ -220,5 +220,52 @@ ROOT=/opt/stack
 under_root /opt/stack/bin/x; check '在运行目录下面' 0 "$?"
 under_root /opt/stack2/bin/x; check '名字只是开头相同的目录不算' 1 "$?"
 
+# ─────────────────────────── 低内存与无交换区自动配额 ───────────────────────────
+
+LOGS_DIR="$WORK/logs"; TMP_DIR="$WORK/tmp"; PRIVATE_TEMP=false
+BACKEND_EXE=/opt/stack/bin/aios-database; BACKEND_WORK=/opt/stack/work/backend
+BACKEND_CONFIG=/opt/stack/work/backend/DbOption.toml; BACKEND_SCHEMA=/opt/stack/schema; BACKEND_PLANT_UI=/opt/stack/web
+
+cat >"$WORK/mem-15g-noswap" <<'MEM'
+MemTotal:       15810012 kB
+MemAvailable:    6291456 kB
+SwapTotal:             0 kB
+MEM
+cat >"$WORK/mem-16g-swap" <<'MEM'
+MemTotal:       16777216 kB
+MemAvailable:   12582912 kB
+SwapTotal:       8388608 kB
+MEM
+cat >"$WORK/mem-64g-swap" <<'MEM'
+MemTotal:       67108864 kB
+MemAvailable:   50331648 kB
+SwapTotal:      16777216 kB
+MEM
+
+CFG=()
+STACK_MEMINFO_FILE="$WORK/mem-15g-noswap" service_spec backend
+env_blob=$(printf '%s\n' "${SPEC_ENV[@]}")
+contains '低内存无 swap：自动注入 RAYON_NUM_THREADS=2' 'RAYON_NUM_THREADS=2' "$env_blob"
+contains '低内存无 swap：自动注入 MALLOC_ARENA_MAX=2' 'MALLOC_ARENA_MAX=2' "$env_blob"
+contains '低内存无 swap：自动注入 AIOS_MODEL_READ_CONNECTIONS=2' 'AIOS_MODEL_READ_CONNECTIONS=2' "$env_blob"
+contains '低内存无 swap：提示含内存与无交换区原因' '物理内存 15.1 GB，无交换区' "$AUTO_MEM_NOTE"
+
+CFG=([backend.env.RAYON_NUM_THREADS]=6)
+STACK_MEMINFO_FILE="$WORK/mem-16g-swap" service_spec backend
+env_blob=$(printf '%s\n' "${SPEC_ENV[@]}")
+check '用户覆盖单个键：RAYON_NUM_THREADS 只出现一次且取用户值' 'RAYON_NUM_THREADS=6' "$(printf '%s\n' "$env_blob" | grep '^RAYON_NUM_THREADS=')"
+contains '用户覆盖单个键：未覆盖的键仍自动注入' 'MALLOC_ARENA_MAX=2' "$env_blob"
+check '用户覆盖单个键：提示只列自动注入的两个键' '低内存/无交换区保护（物理内存 16.0 GB）：自动设 MALLOC_ARENA_MAX=2 AIOS_MODEL_READ_CONNECTIONS=2（可在 [backend.env] 覆盖）' "$AUTO_MEM_NOTE"
+
+CFG=([backend.env.RAYON_NUM_THREADS]=8 [backend.env.MALLOC_ARENA_MAX]=4 [backend.env.AIOS_MODEL_READ_CONNECTIONS]=6)
+STACK_MEMINFO_FILE="$WORK/mem-15g-noswap" service_spec backend
+check '用户显式配齐三项：不再输出自动保护提示' '' "$AUTO_MEM_NOTE"
+
+CFG=()
+STACK_MEMINFO_FILE="$WORK/mem-64g-swap" service_spec backend
+env_blob=$(printf '%s\n' "${SPEC_ENV[@]}")
+check '大内存有交换区：不注入自动配额' '' "$(printf '%s\n' "$env_blob" | grep -E '^(RAYON_NUM_THREADS|MALLOC_ARENA_MAX|AIOS_MODEL_READ_CONNECTIONS)=' || true)"
+check '大内存有交换区：无自动保护提示' '' "$AUTO_MEM_NOTE"
+
 printf '\n%s\n' "测了 $(( passed + failed )) 项：过 $passed，没过 $failed。"
 (( failed == 0 ))

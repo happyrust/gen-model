@@ -250,7 +250,7 @@ protected_port_of() {
     done
     return 1
 }
-mem_available_gb() { awk '/^MemAvailable:/ { printf "%.1f", $2 / 1048576 }' /proc/meminfo; }
+mem_available_gb() { awk '/^MemAvailable:/ { printf "%.1f", $2 / 1048576 }' "${STACK_MEMINFO_FILE:-/proc/meminfo}"; }
 under_root() { [[ "$1/" == "$ROOT/"* ]]; }
 
 # ─────────────────────────── HTTP 和 JSON ───────────────────────────
@@ -527,10 +527,36 @@ base_env() {
 }
 extra_env() { local prefix="$1." key; for key in "${!CFG[@]}"; do [[ "$key" == "$prefix"* ]] && SPEC_ENV+=("${key#"$prefix"}=${CFG[$key]}"); done; }
 
+# 物理内存 <= 20 GiB 或未启用交换区时，对未在 [backend.env] 显式指定的并发与内存池变量注入温和默认值。
+AUTO_MEM_NOTE=''
+backend_auto_mem_env() {
+    AUTO_MEM_NOTE=''
+    local mem_file="${1:-${STACK_MEMINFO_FILE:-/proc/meminfo}}"
+    [[ -r "$mem_file" ]] || return 0
+    local mem_kb swap_kb
+    read -r mem_kb swap_kb < <(awk '/^MemTotal:/ { m = $2 } /^SwapTotal:/ { s = $2 } END { printf "%d %d\n", m + 0, s + 0 }' "$mem_file")
+    (( mem_kb > 0 )) || return 0
+    if (( mem_kb > 20971520 && swap_kb > 0 )); then return 0; fi
+    local applied=() item key val
+    for item in RAYON_NUM_THREADS=2 MALLOC_ARENA_MAX=2 AIOS_MODEL_READ_CONNECTIONS=2; do
+        key="${item%%=*}"; val="${item#*=}"
+        if ! cfg_has "backend.env.$key"; then
+            SPEC_ENV+=("$key=$val")
+            applied+=("$key=$val")
+        fi
+    done
+    (( ${#applied[@]} > 0 )) || return 0
+    local mem_gb why
+    mem_gb=$(awk -v k="$mem_kb" 'BEGIN { printf "%.1f", k / 1048576 }')
+    if (( swap_kb == 0 )); then why="物理内存 ${mem_gb} GB，无交换区"; else why="物理内存 ${mem_gb} GB"; fi
+    AUTO_MEM_NOTE="低内存/无交换区保护（${why}）：自动设 ${applied[*]}（可在 [backend.env] 覆盖）"
+}
+
 # 算出一个服务的启动说明：SPEC_EXE、SPEC_ARGS、SPEC_CWD、SPEC_ENV、SPEC_LOG。$2 = secrets 时才带数据库账号。
 service_spec() {
     local name="$1" secrets="${2-}"
     SPEC_LOG="$LOGS_DIR/$name/$name-$(date '+%Y%m%d-%H%M%S').log"
+    AUTO_MEM_NOTE=''
     base_env
     case "$name" in
         database)
@@ -549,6 +575,7 @@ service_spec() {
             SPEC_ENV+=("DB_OPTION_FILE=$BACKEND_CONFIG" "AIOS_STORE_MODE=rocksdb" "PLANT_ASSET_ROOT=$BACKEND_WORK/assets" "GEN_MODEL_RUN_DIR=$BACKEND_WORK"
                 "AIOS_DIRECT_INDEX_DIR=$BACKEND_WORK/direct-index" "AIOS_E3D_SCHEMA_ROOT=$BACKEND_SCHEMA" "AIOS_OPEN_BROWSER=0" "RUST_MIN_STACK=134217728" "RUST_BACKTRACE=1")
             [[ -n "$BACKEND_PLANT_UI" ]] && SPEC_ENV+=("PLANT_UI_WEB_ROOT=$BACKEND_PLANT_UI")
+            backend_auto_mem_env
             extra_env backend.env ;;
         frontend)
             SPEC_EXE="$FRONTEND_EXE"; SPEC_CWD="$FRONTEND_WORK"; SPEC_ARGS=(-p "$FRONTEND_WORK/" -c conf/nginx.conf)
@@ -561,6 +588,7 @@ service_spec() {
 start_service() {
     local name="$1" title; title=$(service_title "$name")
     service_spec "$name" secrets
+    [[ -n "$AUTO_MEM_NOTE" ]] && say "  $AUTO_MEM_NOTE"
     mkdir -p "$RUN_DIR" "$(dirname "$SPEC_LOG")" "$SPEC_CWD"; [[ "$PRIVATE_TEMP" == true ]] && mkdir -p "$TMP_DIR"
     local pid_file="$RUN_DIR/$name.spawn.pid"; rm -f "$pid_file"
     # 子 shell 里一路 exec 下去，不留下等着的 bash；输入输出都接到别处，锁文件（9 号）先关掉——

@@ -11,6 +11,7 @@
 - 要有这些命令：bash（4 以上）、curl、awk、ss、setsid、flock、realpath。Ubuntu Server 缺省都有。
   缺了就装：`apt install curl iproute2 util-linux coreutils gawk`。
 - E3D 工程文件在这台机器上，或者挂载上来。
+- 物理内存 `<= 20 GB` 或未启用交换区（`SwapTotal = 0`）的机器上，`stack.sh` 启动后端时会自动将未在 `[backend.env]` 中显式指定的 `RAYON_NUM_THREADS`、`MALLOC_ARENA_MAX`、`AIOS_MODEL_READ_CONNECTIONS` 设为 `2`，防止首次入库并发峰值引发内存抖动。
 - 包里的 nginx 取自 Ubuntu 24.04 的 nginx 1.24.0。它在别的发行版上起不来的话，装那个系统自己的 nginx，
   再把它的程序文件拷过来换掉包里的：`cp "$(readlink -f "$(command -v nginx)")" bin/nginx/nginx`。
 
@@ -51,6 +52,7 @@
 | 3100 | plant3d-web，浏览器打开的就是它 |
 | 8022 | 后端。它的根路径是 plant-ui 网页版 |
 | 8009 | 数据库。只听 127.0.0.1，别的机器连不到 |
+| 8600 | 部署监控面板代理（可选：`./bin/deploy-dash-agent serve --root . --bind 127.0.0.1:8600`） |
 
 和别的程序冲突时，改 `stack.toml` 里对应的 `port`。
 同一台机器上还有另一套时，把那一套的端口写进 `[guard] protect_ports`：这些端口本套不用，占着它们的进程本套也不会停。
@@ -75,6 +77,5 @@ bin/jq -r '.files[] | "\(.sha256)  \(.path)"' release.json | sha256sum -c --quie
 
 - 初始化库和生成模型的命令（Windows 包的 `stack init`）。请在 plant3d-web 的界面里做。
 - rs-server。
-- 部署面板。
-- 开机自启。
+- 开机自启与面板远程升级（包内已带 `bin/deploy-dash-agent`，可看状态、日志与单服务启停）。
 - 换新一版的做法还没有验证过。有正式数据的目录先不要覆盖安装。
