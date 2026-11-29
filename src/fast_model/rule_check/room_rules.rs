@@ -56,6 +56,11 @@ const DOOR_CANDIDATE_NOUNS: &[&str] = &["DOOR", "FITT", "OPEN", "HOLE"];
 
 pub const DEFAULT_ELECTRICAL_ROOM_KEYWORDS: &[&str] =
     &["电气设备间", "配电室", "配电间", "SWITCHGEAR", "ELEC"];
+pub const DEFAULT_CABINET_NAME_SUFFIXES: &[&str] = &["RD", "DL", "TB"];
+pub const DEFAULT_BATTERY_NAME_KEYWORDS: &[&str] = &["BT"];
+pub const DEFAULT_TRANSFORMER_NAME_SUFFIXES: &[&str] = &["TR"];
+/// 可选外部规则配置文件环境变量（缺省查 `DbOption.toml` 同目录的 `rule_check.toml`）。
+pub const RULE_CHECK_CONFIG_ENV: &str = "RULE_CHECK_CONFIG";
 
 // ---------------------------------------------------------------------------
 // 外置配置
@@ -69,9 +74,21 @@ pub struct RoomRuleConfig {
     /// 同排机柜沿正面进深方向的中心偏差容差（mm）。
     #[serde(default = "default_cabinet_row_depth_tol_mm")]
     pub cabinet_row_depth_tol_mm: f64,
+    /// 精确匹配的电气房间号清单（大小写不敏感，如 `["R512", "1N0304"]`）。
+    #[serde(default)]
+    pub electrical_room_numbers: Vec<String>,
     /// 电气设备间/配电室识别关键字（匹配 `room_num` 或房间元素 `NAME`，大小写不敏感）。
     #[serde(default = "default_electrical_room_keywords")]
     pub electrical_room_keywords: Vec<String>,
+    /// 开关柜/机柜设备名称结尾后缀（大小写不敏感，缺省 `RD / DL / TB`）。
+    #[serde(default = "default_cabinet_name_suffixes")]
+    pub cabinet_name_suffixes: Vec<String>,
+    /// 蓄电池设备名称包含关键字（大小写不敏感，缺省 `BT`）。
+    #[serde(default = "default_battery_name_keywords")]
+    pub battery_name_keywords: Vec<String>,
+    /// 变压器设备名称结尾后缀（大小写不敏感，缺省 `TR`）。
+    #[serde(default = "default_transformer_name_suffixes")]
+    pub transformer_name_suffixes: Vec<String>,
     /// 配电室多出口间最小距离（mm，默认 6000 mm = 6 m）。
     #[serde(default = "default_exit_min_spacing_mm")]
     pub exit_min_spacing_mm: f64,
@@ -98,6 +115,24 @@ fn default_electrical_room_keywords() -> Vec<String> {
         .map(|s| (*s).to_string())
         .collect()
 }
+fn default_cabinet_name_suffixes() -> Vec<String> {
+    DEFAULT_CABINET_NAME_SUFFIXES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+fn default_battery_name_keywords() -> Vec<String> {
+    DEFAULT_BATTERY_NAME_KEYWORDS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+fn default_transformer_name_suffixes() -> Vec<String> {
+    DEFAULT_TRANSFORMER_NAME_SUFFIXES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
 fn default_exit_min_spacing_mm() -> f64 {
     6000.0
 }
@@ -116,13 +151,74 @@ impl Default for RoomRuleConfig {
         Self {
             cabinet_row_gap_max_mm: default_cabinet_row_gap_max_mm(),
             cabinet_row_depth_tol_mm: default_cabinet_row_depth_tol_mm(),
+            electrical_room_numbers: Vec::new(),
             electrical_room_keywords: default_electrical_room_keywords(),
+            cabinet_name_suffixes: default_cabinet_name_suffixes(),
+            battery_name_keywords: default_battery_name_keywords(),
+            transformer_name_suffixes: default_transformer_name_suffixes(),
             exit_min_spacing_mm: default_exit_min_spacing_mm(),
             exit_2_room_len_mm: default_exit_2_room_len_mm(),
             exit_3_room_len_mm: default_exit_3_room_len_mm(),
             door_search_margin_mm: default_door_search_margin_mm(),
         }
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RuleCheckConfigFile {
+    #[serde(default)]
+    rooms: Option<RoomRuleConfig>,
+}
+
+/// 从给定 TOML 路径读取 `RoomRuleConfig`：
+/// - `require_exists = false` 且文件不存在 → 静默返回缺省值；
+/// - 文件存在但解析失败（或显式指定路径却不存在）→ 返回缺省值与一条告警，不中断请求。
+pub fn load_room_rule_config_from_path(
+    path: &std::path::Path,
+    require_exists: bool,
+) -> (RoomRuleConfig, Option<String>) {
+    if !path.is_file() {
+        if require_exists {
+            return (
+                RoomRuleConfig::default(),
+                Some(format!(
+                    "规则配置文件 {} 不存在，已退回缺省房间识别配置",
+                    path.display()
+                )),
+            );
+        }
+        return (RoomRuleConfig::default(), None);
+    }
+    let built = config::Config::builder()
+        .add_source(config::File::from(path).format(config::FileFormat::Toml))
+        .build()
+        .and_then(|c| c.try_deserialize::<RuleCheckConfigFile>());
+    match built {
+        Ok(file) => (file.rooms.unwrap_or_default(), None),
+        Err(err) => (
+            RoomRuleConfig::default(),
+            Some(format!(
+                "规则配置文件 {} 解析失败，已退回缺省房间识别配置: {err}",
+                path.display()
+            )),
+        ),
+    }
+}
+
+fn load_effective_room_rule_config() -> (RoomRuleConfig, Option<String>) {
+    if let Some(explicit) = std::env::var_os(RULE_CHECK_CONFIG_ENV).filter(|v| !v.is_empty()) {
+        return load_room_rule_config_from_path(std::path::Path::new(&explicit), true);
+    }
+    let default_path = std::env::var_os("DB_OPTION_FILE")
+        .filter(|v| !v.is_empty())
+        .and_then(|p| {
+            std::path::Path::new(&p)
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .map(|dir| dir.join("rule_check.toml"))
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("rule_check.toml"));
+    load_room_rule_config_from_path(&default_path, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -405,10 +501,32 @@ pub struct RoomRuleResultJson {
     pub truncated: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EquipmentSuffixCountJson {
+    pub suffix: String,
+    pub count: usize,
+}
+
+/// 房间语义识别统计诊断（#413）：定位 0 检查究竟卡在房间包围盒、设备入房、柜子/蓄电池后缀还是房间关键字。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoomDiagnosticsJson {
+    pub rooms_total: usize,
+    pub rooms_with_bounds: usize,
+    pub rooms_with_items: usize,
+    pub equipments_in_rooms: usize,
+    pub multi_room_equipments: usize,
+    pub cabinets_matched: usize,
+    pub batteries_matched: usize,
+    pub transformers_matched: usize,
+    pub electrical_rooms_matched: usize,
+    pub top_equipment_suffixes: Vec<EquipmentSuffixCountJson>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct RoomRuleCheckResponse {
     pub tree_state: String,
     pub room_count: usize,
+    pub diagnostics: RoomDiagnosticsJson,
     pub rules_run: usize,
     pub results: Vec<RoomRuleResultJson>,
     pub elapsed_ms: u128,
@@ -450,13 +568,22 @@ struct CorridorClearance {
     target_refno: Option<RefU64>,
 }
 
-fn is_cabinet_item(item: &RoomItem, attrs: &dyn ElementAttributes) -> bool {
+fn is_cabinet_item(
+    item: &RoomItem,
+    attrs: &dyn ElementAttributes,
+    config: &RoomRuleConfig,
+) -> bool {
     if !CABINET_NOUNS.contains(&item.noun.as_str()) {
         return false;
     }
     attrs.name_of(item.refno).is_some_and(|n| {
         let upper = n.trim().to_ascii_uppercase();
-        CABINET_SUFFIXES.iter().any(|s| upper.ends_with(s))
+        config
+            .cabinet_name_suffixes
+            .iter()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .any(|s| upper.ends_with(&s))
     })
 }
 
@@ -485,13 +612,63 @@ pub(super) fn append_equipment_items(entries: &mut Vec<RoomItem>, attrs: &dyn El
     entries.extend(merged);
 }
 
-fn is_battery_item(item: &RoomItem, attrs: &dyn ElementAttributes) -> bool {
+fn is_battery_item(
+    item: &RoomItem,
+    attrs: &dyn ElementAttributes,
+    config: &RoomRuleConfig,
+) -> bool {
     if !CABINET_NOUNS.contains(&item.noun.as_str()) {
         return false;
     }
-    attrs
-        .name_of(item.refno)
-        .is_some_and(|n| n.to_ascii_uppercase().contains("BT"))
+    attrs.name_of(item.refno).is_some_and(|n| {
+        let upper = n.to_ascii_uppercase();
+        config
+            .battery_name_keywords
+            .iter()
+            .map(|k| k.trim().to_ascii_uppercase())
+            .filter(|k| !k.is_empty())
+            .any(|k| upper.contains(&k))
+    })
+}
+
+fn is_transformer_item(
+    item: &RoomItem,
+    attrs: &dyn ElementAttributes,
+    config: &RoomRuleConfig,
+) -> bool {
+    if !CABINET_NOUNS.contains(&item.noun.as_str()) {
+        return false;
+    }
+    attrs.name_of(item.refno).is_some_and(|n| {
+        let upper = n.trim().to_ascii_uppercase();
+        config
+            .transformer_name_suffixes
+            .iter()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .any(|s| upper.ends_with(&s))
+    })
+}
+
+fn extract_equipment_suffix(name: &str) -> Option<String> {
+    let trimmed = name.trim().trim_start_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let tail = trimmed
+        .rsplit(['-', '_', '/'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end_matches(|c: char| c.is_ascii_digit());
+    let alpha: String = tail
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    (!alpha.is_empty()).then(|| alpha.to_ascii_uppercase())
 }
 
 fn is_door_item(item: &RoomItem, attrs: &dyn ElementAttributes) -> bool {
@@ -880,6 +1057,15 @@ fn is_electrical_room(
     config: &RoomRuleConfig,
 ) -> bool {
     let room_name = attrs.name_of(block.room.refno()).unwrap_or_default();
+    let num_trimmed = block.room_num.trim().trim_start_matches('/');
+    let name_trimmed = room_name.trim().trim_start_matches('/');
+    if config.electrical_room_numbers.iter().any(|target| {
+        let t = target.trim().trim_start_matches('/');
+        !t.is_empty()
+            && (num_trimmed.eq_ignore_ascii_case(t) || name_trimmed.eq_ignore_ascii_case(t))
+    }) {
+        return true;
+    }
     let combined_upper = format!("{} {}", block.room_num, room_name).to_ascii_uppercase();
     let combined_raw = format!("{} {}", block.room_num, room_name);
     config
@@ -965,6 +1151,10 @@ pub fn evaluate_rooms(
     }
 
     let mut scenes: Vec<RoomScene<'_>> = Vec::new();
+    let mut equi_room_counts: std::collections::HashMap<RefU64, usize> =
+        std::collections::HashMap::new();
+    let mut equi_items: std::collections::HashMap<RefU64, &RoomItem> =
+        std::collections::HashMap::new();
     for block in &semantics.blocks {
         let Some(room_aabb) = block.aabb else {
             continue;
@@ -989,12 +1179,16 @@ pub fn evaluate_rooms(
                 continue;
             }
             room_items.push(item);
+            if CABINET_NOUNS.contains(&item.noun.as_str()) {
+                *equi_room_counts.entry(item.refno).or_default() += 1;
+                equi_items.entry(item.refno).or_insert(item);
+            }
             if WALL_NOUNS.contains(&item.noun.as_str()) {
                 walls.push(item);
             } else if COLUMN_NOUNS.contains(&item.noun.as_str()) {
                 columns.push(item);
             }
-            if is_cabinet_item(item, attrs) {
+            if is_cabinet_item(item, attrs, config) {
                 cabinets.push(CabinetInfo {
                     refno: item.refno,
                     aabb: item.aabb,
@@ -1002,7 +1196,7 @@ pub fn evaluate_rooms(
                     needs_rear_maint: parse_rear_maint(item.refno, attrs),
                 });
             }
-            if is_battery_item(item, attrs) {
+            if is_battery_item(item, attrs, config) {
                 let ext = item.aabb.extents();
                 let front_xy = if ext.x >= ext.y {
                     [0.0, 1.0]
@@ -1036,6 +1230,84 @@ pub fn evaluate_rooms(
             all_cabinet_rows,
             battery_rows,
         });
+    }
+
+    let mut suffix_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    let mut cabinets_matched = 0usize;
+    let mut batteries_matched = 0usize;
+    let mut transformers_matched = 0usize;
+    for (&refno, &item) in &equi_items {
+        if is_cabinet_item(item, attrs, config) {
+            cabinets_matched += 1;
+        }
+        if is_battery_item(item, attrs, config) {
+            batteries_matched += 1;
+        }
+        if is_transformer_item(item, attrs, config) {
+            transformers_matched += 1;
+        }
+        if let Some(name) = attrs.name_of(refno)
+            && let Some(suffix) = extract_equipment_suffix(&name)
+        {
+            *suffix_counts.entry(suffix).or_default() += 1;
+        }
+    }
+    let mut top_suffixes: Vec<EquipmentSuffixCountJson> = suffix_counts
+        .into_iter()
+        .map(|(suffix, count)| EquipmentSuffixCountJson { suffix, count })
+        .collect();
+    top_suffixes.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.suffix.cmp(&b.suffix)));
+    top_suffixes.truncate(10);
+
+    let electrical_rooms_matched = scenes
+        .iter()
+        .filter(|s| is_electrical_room(s.block, attrs, config))
+        .count();
+    let diagnostics = RoomDiagnosticsJson {
+        rooms_total: semantics.blocks.len(),
+        rooms_with_bounds: scenes.len(),
+        rooms_with_items: scenes.iter().filter(|s| !s.room_items.is_empty()).count(),
+        equipments_in_rooms: equi_room_counts.len(),
+        multi_room_equipments: equi_room_counts.values().filter(|&&c| c > 1).count(),
+        cabinets_matched,
+        batteries_matched,
+        transformers_matched,
+        electrical_rooms_matched,
+        top_equipment_suffixes: top_suffixes,
+    };
+    if diagnostics.rooms_total > 0 {
+        if diagnostics.rooms_with_bounds == 0 {
+            warnings.push(format!(
+                "房间识别诊断：共 {} 个房间均无包围盒，无法执行房间规则",
+                diagnostics.rooms_total
+            ));
+        } else {
+            if diagnostics.cabinets_matched == 0 {
+                let sample: Vec<String> = diagnostics
+                    .top_equipment_suffixes
+                    .iter()
+                    .take(5)
+                    .map(|s| format!("{}({})", s.suffix, s.count))
+                    .collect();
+                warnings.push(format!(
+                    "房间识别诊断：房内共 {} 台设备，按柜子后缀 {:?} 命中 0 台{}",
+                    diagnostics.equipments_in_rooms,
+                    config.cabinet_name_suffixes,
+                    if sample.is_empty() {
+                        String::new()
+                    } else {
+                        format!("；常见后缀：{}", sample.join("、"))
+                    }
+                ));
+            }
+            if diagnostics.electrical_rooms_matched == 0 {
+                warnings.push(format!(
+                    "房间识别诊断：有包围盒房间 {} 间，按电气房间号/关键字命中 0 间（可在 rule_check.toml 的 [rooms] 配置）",
+                    diagnostics.rooms_with_bounds
+                ));
+            }
+        }
     }
 
     let mut results = Vec::with_capacity(rules.len());
@@ -1604,10 +1876,8 @@ pub fn evaluate_rooms(
                         .filter(|e| {
                             CABINET_NOUNS.contains(&e.noun.as_str())
                                 && (attrs.spec_value_of(e.refno) == 2
-                                    || is_cabinet_item(e, attrs)
-                                    || attrs.name_of(e.refno).is_some_and(|n| {
-                                        n.trim().to_ascii_uppercase().ends_with("TR")
-                                    }))
+                                    || is_cabinet_item(e, attrs, config)
+                                    || is_transformer_item(e, attrs, config))
                         })
                         .filter_map(|e| {
                             let name = attrs.name_of(e.refno)?;
@@ -1706,7 +1976,7 @@ pub fn evaluate_rooms(
                         let is_pipe_or_duct = PIPE_OR_DUCT_NOUNS.contains(&item.noun.as_str());
                         let is_foreign_equi = is_battery_room
                             && CABINET_NOUNS.contains(&item.noun.as_str())
-                            && !is_battery_item(item, attrs)
+                            && !is_battery_item(item, attrs, config)
                             && attrs.spec_value_of(item.refno) != 2;
                         if !is_pipe_or_duct && !is_foreign_equi {
                             continue;
@@ -1811,6 +2081,7 @@ pub fn evaluate_rooms(
     RoomRuleCheckResponse {
         tree_state: "Ready".to_string(),
         room_count: semantics.blocks.len(),
+        diagnostics,
         rules_run: results.len(),
         results,
         elapsed_ms: t0.elapsed().as_millis(),
@@ -1845,7 +2116,7 @@ pub async fn run(
         };
         (entries, format!("{state:?}"), state.is_ready())
     };
-    let config = RoomRuleConfig::default();
+    let (config, config_warning) = load_effective_room_rule_config();
     let mut response = tokio::task::spawn_blocking(move || {
         let mut entries = entries;
         append_equipment_items(&mut entries, attrs.as_ref());
@@ -1859,6 +2130,9 @@ pub async fn run(
     })
     .await
     .map_err(|join| anyhow::anyhow!("房间规则评测任务异常结束: {join}"))?;
+    if let Some(warning) = config_warning {
+        response.warnings.insert(0, warning);
+    }
     response.tree_state = tree_state.clone();
     if !ready {
         response
@@ -2337,6 +2611,74 @@ mod tests {
             .expect("merged equipment");
         assert_eq!(cabinet.noun, "EQUI");
         assert_eq!((cabinet.aabb.mins.x, cabinet.aabb.maxs.x), (0.0, 1200.0));
-        assert!(is_cabinet_item(cabinet, &attrs));
+        assert!(is_cabinet_item(cabinet, &attrs, &RoomRuleConfig::default()));
+    }
+
+    #[test]
+    fn room_diagnostics_and_toml_config_support_custom_room_numbers_and_suffixes() {
+        let mut st = stub();
+        // 房间 R512（不含默认关键字）内有一台后缀为 -SWG 的机柜（不在默认 RD/DL/TB 中）和两扇近距门洞
+        let sem = single_room("R512", 10, [0.0, 0.0, 0.0], [12_000.0, 6_000.0, 3_500.0]);
+        st.names.insert(RefU64(1), "/1LHA-01-SWG".into());
+        st.attrs.insert((RefU64(1), "FRONT_DIR"), "0 1 0".into());
+        let entries = vec![
+            item(1, "EQUI", [1000.0, 1000.0, 0.0], [1800.0, 1600.0, 2200.0]),
+            item(2, "WALL", [0.0, 2500.0, 0.0], [12_000.0, 2700.0, 3500.0]), // 盘前仅 900 < 1500
+            item(3, "DOOR", [1000.0, 0.0, 0.0], [1900.0, 200.0, 2100.0]),
+            item(4, "DOOR", [3000.0, 0.0, 0.0], [3900.0, 200.0, 2100.0]), // 门距 2000 < 6000
+        ];
+
+        // 1) 缺省配置：柜子 0、电气房间 0，诊断给出常见后缀 SWG(1) 并点名原因
+        let def_res = evaluate_rooms(
+            &sem,
+            &entries,
+            Some(&["elec-b25".into(), "elec-031".into()]),
+            &st,
+            &RoomRuleConfig::default(),
+        );
+        assert_eq!(def_res.diagnostics.rooms_total, 1);
+        assert_eq!(def_res.diagnostics.equipments_in_rooms, 1);
+        assert_eq!(def_res.diagnostics.cabinets_matched, 0);
+        assert_eq!(def_res.diagnostics.electrical_rooms_matched, 0);
+        assert_eq!(def_res.diagnostics.top_equipment_suffixes[0].suffix, "SWG");
+        assert!(def_res.warnings.iter().any(|w| w.contains("SWG(1)")));
+
+        // 2) rule_check.toml 配置精确房间号 R512 与柜子后缀 SWG：两条规则均命中并检出违规
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("rule_check.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+[rooms]
+electrical_room_numbers = ["R512"]
+cabinet_name_suffixes = ["SWG"]
+"#,
+        )
+        .unwrap();
+        let (cfg, warn) = load_room_rule_config_from_path(&cfg_path, false);
+        assert!(warn.is_none());
+        let custom_res = evaluate_rooms(
+            &sem,
+            &entries,
+            Some(&["elec-b25".into(), "elec-031".into()]),
+            &st,
+            &cfg,
+        );
+        assert_eq!(custom_res.diagnostics.cabinets_matched, 1);
+        assert_eq!(custom_res.diagnostics.electrical_rooms_matched, 1);
+        assert_eq!(custom_res.results[0].rooms_checked, 1);
+        assert_eq!(custom_res.results[0].violation_total, 1);
+        assert_eq!(custom_res.results[1].rooms_checked, 1);
+        assert_eq!(custom_res.results[1].violation_total, 1);
+
+        // 3) 文件缺失 = 静默缺省；文件损坏 = 退回缺省并产生告警
+        let (_, missing_warn) =
+            load_room_rule_config_from_path(&tmp.path().join("nope.toml"), false);
+        assert!(missing_warn.is_none());
+        let bad_path = tmp.path().join("broken.toml");
+        std::fs::write(&bad_path, "[rooms\ncabinet_name_suffixes = 123").unwrap();
+        let (fallback_cfg, bad_warn) = load_room_rule_config_from_path(&bad_path, false);
+        assert!(bad_warn.is_some());
+        assert_eq!(fallback_cfg.cabinet_name_suffixes, vec!["RD", "DL", "TB"]);
     }
 }
