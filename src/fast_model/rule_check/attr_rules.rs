@@ -50,6 +50,17 @@ const SPEC_VALUE_ELEC: i64 = 2;
 // 外置可配置表（不写死在执行器里）
 // ---------------------------------------------------------------------------
 
+/// 命名规定校验的对象层级（#414）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NamingCheckLevel {
+    /// 逐物项查其自身的 `NAME`（缺省，兼容既有外部规定表）。
+    #[default]
+    Item,
+    /// 有 `BRAN` 属主时上移按所属 `BRAN` 的 `NAME` 校验并按 `BRAN` 去重；无 `BRAN` 属主时照查自身。
+    OwnerBran,
+}
+
 /// 电气命名规定单条配置（#269，可由外部 CNPE 命名规定文件整表覆盖）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NamingRuleSpec {
@@ -58,6 +69,9 @@ pub struct NamingRuleSpec {
     /// 若为 `true`，仅校验所属专业为电气（`spec_value == 2`）的对象。
     #[serde(default)]
     pub require_elec_spec: bool,
+    /// 校验层级：缺省按物项自身，`owner_bran` 按所属 `BRAN` 校验并去重（#414）。
+    #[serde(default)]
+    pub check_at: NamingCheckLevel,
     #[serde(default)]
     pub required_prefix: Option<String>,
     #[serde(default)]
@@ -316,6 +330,7 @@ fn default_naming_rules() -> Vec<NamingRuleSpec> {
             label: "电气设备命名".into(),
             nouns: EQUI_NOUNS.iter().map(|s| (*s).to_string()).collect(),
             require_elec_spec: true,
+            check_at: NamingCheckLevel::Item,
             required_prefix: Some("/".into()),
             required_separator: None,
             min_len: 4,
@@ -326,6 +341,7 @@ fn default_naming_rules() -> Vec<NamingRuleSpec> {
             label: "电缆桥架命名".into(),
             nouns: CABLE_TRAY_NOUNS.iter().map(|s| (*s).to_string()).collect(),
             require_elec_spec: false,
+            check_at: NamingCheckLevel::OwnerBran,
             required_prefix: Some("/".into()),
             required_separator: Some("-".into()),
             min_len: 4,
@@ -336,6 +352,7 @@ fn default_naming_rules() -> Vec<NamingRuleSpec> {
             label: "电气支吊架命名".into(),
             nouns: SUPPORT_NOUNS.iter().map(|s| (*s).to_string()).collect(),
             require_elec_spec: true,
+            check_at: NamingCheckLevel::Item,
             required_prefix: Some("/".into()),
             required_separator: None,
             min_len: 4,
@@ -777,13 +794,47 @@ fn is_walkway_box(
         .is_some_and(|(_, name)| name.to_ascii_uppercase().contains("PATH"))
 }
 
+fn tray_owner_bran(refno: RefU64, attrs: &dyn ElementAttributes) -> Option<RefU64> {
+    attrs
+        .branch_root_of(refno)
+        .or_else(|| attrs.ancestor_of_noun(refno, "BRAN").map(|(r, _)| r))
+}
+
 fn tray_effective_name(refno: RefU64, attrs: &dyn ElementAttributes) -> String {
     let own = attrs.name_of(refno).unwrap_or_default();
-    let bran_name = attrs
-        .branch_root_of(refno)
+    let bran_name = tray_owner_bran(refno, attrs)
         .and_then(|b| attrs.name_of(b))
         .unwrap_or_default();
     format!("{own} {bran_name}")
+}
+
+fn check_naming_spec(name: &str, spec: &NamingRuleSpec) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Some("缺少 NAME".into());
+    }
+    if trimmed.len() < spec.min_len || trimmed.len() > spec.max_len {
+        return Some(format!(
+            "长度 {} 超出允许范围 [{}..={}]",
+            trimmed.len(),
+            spec.min_len,
+            spec.max_len
+        ));
+    }
+    if spec.forbid_whitespace && trimmed.chars().any(char::is_whitespace) {
+        return Some("包含空白字符".into());
+    }
+    if let Some(prefix) = &spec.required_prefix
+        && !trimmed.starts_with(prefix.as_str())
+    {
+        return Some(format!("未以规定前缀 `{prefix}` 开头"));
+    }
+    if let Some(sep) = &spec.required_separator
+        && !trimmed.contains(sep.as_str())
+    {
+        return Some(format!("缺少规定分隔符 `{sep}`"));
+    }
+    None
 }
 
 fn resolve_tray_layer_rank(name: &str, order: &[String]) -> Option<(usize, String)> {
@@ -1090,6 +1141,19 @@ pub fn evaluate_attrs(
     for id in unknown {
         warnings.push(format!("未知属性规则 id: {id}"));
     }
+
+    let mut merged_entries: Option<Vec<RoomItem>> = None;
+    if rules.iter().any(|r| {
+        matches!(
+            r.kind,
+            AttrRuleKind::ElectricalNamingConvention | AttrRuleKind::InstOperatorMaintenanceSpace
+        )
+    }) {
+        let mut buf = entries.to_vec();
+        super::room_rules::append_equipment_items(&mut buf, attrs);
+        merged_entries = Some(buf);
+    }
+    let entries: &[RoomItem] = merged_entries.as_deref().unwrap_or(entries);
 
     let mut results = Vec::with_capacity(rules.len());
     for rule in rules {
@@ -1412,39 +1476,32 @@ pub fn evaluate_attrs(
                 }
             }
             AttrRuleKind::ElectricalNamingConvention => {
+                // `OwnerBran` 层级按 (spec_idx, bran_refno) 聚合子件后只校验一次 BRAN 名称（#414）。
+                let mut bran_groups: std::collections::BTreeMap<(usize, RefU64), Vec<RefU64>> =
+                    std::collections::BTreeMap::new();
                 for item in entries {
-                    let Some(spec) = config.naming_rules.iter().find(|r| {
-                        r.nouns.iter().any(|n| n.eq_ignore_ascii_case(&item.noun))
-                            && (!r.require_elec_spec
-                                || attrs.spec_value_of(item.refno) == SPEC_VALUE_ELEC)
-                    }) else {
+                    let Some((spec_idx, spec)) =
+                        config.naming_rules.iter().enumerate().find(|(_, r)| {
+                            r.nouns.iter().any(|n| n.eq_ignore_ascii_case(&item.noun))
+                                && (!r.require_elec_spec
+                                    || attrs.spec_value_of(item.refno) == SPEC_VALUE_ELEC)
+                        })
+                    else {
                         continue;
                     };
+                    if spec.check_at == NamingCheckLevel::OwnerBran
+                        && let Some(bran) = tray_owner_bran(item.refno, attrs)
+                    {
+                        bran_groups
+                            .entry((spec_idx, bran))
+                            .or_default()
+                            .push(item.refno);
+                        continue;
+                    }
                     checked_items += 1;
                     let name = attrs.name_of(item.refno).unwrap_or_default();
                     let trimmed = name.trim();
-                    let mut bad_reason: Option<String> = None;
-                    if trimmed.is_empty() {
-                        bad_reason = Some("缺少 NAME".into());
-                    } else if trimmed.len() < spec.min_len || trimmed.len() > spec.max_len {
-                        bad_reason = Some(format!(
-                            "长度 {} 超出允许范围 [{}..={}]",
-                            trimmed.len(),
-                            spec.min_len,
-                            spec.max_len
-                        ));
-                    } else if spec.forbid_whitespace && trimmed.chars().any(char::is_whitespace) {
-                        bad_reason = Some("包含空白字符".into());
-                    } else if let Some(prefix) = &spec.required_prefix
-                        && !trimmed.starts_with(prefix.as_str())
-                    {
-                        bad_reason = Some(format!("未以规定前缀 `{prefix}` 开头"));
-                    } else if let Some(sep) = &spec.required_separator
-                        && !trimmed.contains(sep.as_str())
-                    {
-                        bad_reason = Some(format!("缺少规定分隔符 `{sep}`"));
-                    }
-                    if let Some(reason) = bad_reason {
+                    if let Some(reason) = check_naming_spec(trimmed, spec) {
                         violations.push(AttrViolationJson {
                             source_refno: item.refno.to_pdms_str(),
                             source_noun: item.noun.clone(),
@@ -1459,6 +1516,39 @@ pub fn evaluate_attrs(
                                 item.refno.to_pdms_str(),
                                 item.noun,
                                 trimmed,
+                                spec.label,
+                                reason
+                            ),
+                        });
+                    }
+                }
+                for ((spec_idx, bran), members) in bran_groups {
+                    let spec = &config.naming_rules[spec_idx];
+                    checked_items += 1;
+                    let name = attrs.name_of(bran).unwrap_or_default();
+                    let trimmed = name.trim();
+                    if let Some(reason) = check_naming_spec(trimmed, spec) {
+                        let mut highlight_refnos = vec![bran.to_pdms_str()];
+                        for m in members.iter().take(8) {
+                            let s = m.to_pdms_str();
+                            if !highlight_refnos.contains(&s) {
+                                highlight_refnos.push(s);
+                            }
+                        }
+                        violations.push(AttrViolationJson {
+                            source_refno: bran.to_pdms_str(),
+                            source_noun: "BRAN".into(),
+                            target_refno: None,
+                            room_num: None,
+                            measured_mm: None,
+                            threshold_mm: None,
+                            highlight_color: None,
+                            highlight_refnos,
+                            detail: format!(
+                                "{}（BRAN `{}`，含 {} 个子件）违反{}：{}",
+                                bran.to_pdms_str(),
+                                trimmed,
+                                members.len(),
                                 spec.label,
                                 reason
                             ),
@@ -1857,6 +1947,13 @@ pub fn evaluate_attrs(
                             continue;
                         }
                         if src_bran.is_some() && attrs.branch_root_of(cand.refno) == src_bran {
+                            continue;
+                        }
+                        if EQUI_NOUNS.contains(&item.noun.as_str())
+                            && attrs
+                                .ancestor_of_noun(cand.refno, "EQUI")
+                                .is_some_and(|(eq, _)| eq == item.refno)
+                        {
                             continue;
                         }
                         if op_box.intersects(&cand.aabb) {
@@ -2651,9 +2748,9 @@ mod tests {
             item(4, "CTRAY", [3000.0, 0.0, 1500.0], [4000.0, 300.0, 1600.0]), // 中层 LV(I)
             item(5, "CTRAY", [3000.0, 0.0, 1000.0], [4000.0, 300.0, 1100.0]), // 下层 C(PAMS1)
         ];
-        // 补给 1 含 '-' 后的独立用例留给命名验证：这里 1 名为 "/MVCO001"（无 '-' → 026 违规；且 MV/CO 仍可设在 BRAN 名或直接换用 "/MV-CO001"）
+        // 桥架 1 所属 BRAN 9901 名为 "/MV_CO_BRAN"（MV/CO 代码存在供 035/036 识别，但缺 '-' 触发 026）
         st.brans.insert(RefU64(1), RefU64(9901));
-        st.names.insert(RefU64(9901), "/MV-CO-BRAN".into());
+        st.names.insert(RefU64(9901), "/MV_CO_BRAN".into());
 
         let res = evaluate_attrs(
             &RoomSemantics::default(),
@@ -2865,5 +2962,123 @@ mod tests {
         assert_eq!(res.results[0].violation_total, 1);
         assert_eq!(res.results[1].violation_total, 1);
         assert_eq!(res.results[2].violation_total, 1);
+    }
+
+    #[test]
+    fn elec_026_tray_checks_owner_bran_once_and_falls_back_for_orphan_items() {
+        let mut st = stub();
+        // BRAN 9001 命名合规（"/MV-CO-001"），下辖 2 个无名 FTUB → 0 违规
+        st.names.insert(RefU64(9001), "/MV-CO-001".into());
+        st.brans.insert(RefU64(1), RefU64(9001));
+        st.brans.insert(RefU64(2), RefU64(9001));
+
+        // BRAN 9002 无名，下辖 3 个无名 FTUB → 只报 1 条（在 BRAN 9002 上）
+        st.brans.insert(RefU64(3), RefU64(9002));
+        st.brans.insert(RefU64(4), RefU64(9002));
+        st.brans.insert(RefU64(5), RefU64(9002));
+
+        // 独立无 BRAN 属主的 CTRAY 6 缺名 → 照报 1 条（在物项 6 上）
+        let entries = vec![
+            item(1, "FTUB", [0.0, 0.0, 0.0], [100.0, 100.0, 50.0]),
+            item(2, "FTUB", [100.0, 0.0, 0.0], [200.0, 100.0, 50.0]),
+            item(3, "FTUB", [300.0, 0.0, 0.0], [400.0, 100.0, 50.0]),
+            item(4, "FTUB", [400.0, 0.0, 0.0], [500.0, 100.0, 50.0]),
+            item(5, "FTUB", [500.0, 0.0, 0.0], [600.0, 100.0, 50.0]),
+            item(6, "CTRAY", [800.0, 0.0, 0.0], [900.0, 100.0, 50.0]),
+        ];
+
+        let res = evaluate_attrs(
+            &RoomSemantics::default(),
+            &entries,
+            Some(&["elec-026".into()]),
+            None,
+            &st,
+            &AttrRuleConfig::default(),
+        );
+        let r = &res.results[0];
+        assert_eq!(r.checked_items, 3, "2 根 BRAN + 1 个无属主 CTRAY = 3 个被检对象");
+        assert_eq!(r.violation_total, 2);
+        let sources: Vec<(&str, &str)> = r
+            .violations
+            .iter()
+            .map(|v| (v.source_noun.as_str(), v.source_refno.as_str()))
+            .collect();
+        assert!(sources.contains(&("CTRAY", &RefU64(6).to_pdms_str())));
+        assert!(sources.contains(&("BRAN", &RefU64(9002).to_pdms_str())));
+        let bran_v = r
+            .violations
+            .iter()
+            .find(|v| v.source_noun == "BRAN")
+            .unwrap();
+        assert!(bran_v.detail.contains("含 3 个子件"));
+
+        // 外部规定表省略 check_at 时反序列化缺省仍为 Item
+        let custom: NamingRuleSpec = serde_json::from_value(serde_json::json!({
+            "label": "自定义桥架",
+            "nouns": ["FTUB"]
+        }))
+        .unwrap();
+        assert_eq!(custom.check_at, NamingCheckLevel::Item);
+    }
+
+    #[test]
+    fn attr_rules_merge_equipment_primitives_without_self_obstacle() {
+        let mut st = stub();
+        // 设备 100（电气设备，名字缺 '/' 违规）与设备 200（小三箱 ELECHB + YK，前方无外部障碍物），
+        // 空间树里只有它们名下的 BOX/CYLI 基本体。
+        st.specs.insert(RefU64(100), SPEC_VALUE_ELEC);
+        st.names.insert(RefU64(100), "BADNAME".into());
+        st.ancestors
+            .insert((RefU64(10), "EQUI"), (RefU64(100), "BADNAME".into()));
+        st.ancestors
+            .insert((RefU64(11), "EQUI"), (RefU64(100), "BADNAME".into()));
+
+        st.names.insert(RefU64(200), "/1YK-BOX-01".into());
+        st.ancestors
+            .insert((RefU64(20), "EQUI"), (RefU64(200), "/1YK-BOX-01".into()));
+        st.ancestors
+            .insert((RefU64(200), "SITE"), (RefU64(700), "/1ELECHB".into()));
+        st.ancestors
+            .insert((RefU64(200), "ZONE"), (RefU64(701), "/1YK-ZONE".into()));
+        st.attrs.insert((RefU64(200), "FRONT_DIR"), "0 -1 0".into());
+
+        let mut entries = vec![
+            item(10, "BOX", [0.0, 0.0, 1000.0], [200.0, 200.0, 1500.0]),
+            item(11, "CYLI", [200.0, 0.0, 1000.0], [400.0, 200.0, 1500.0]),
+            item(20, "BOX", [5000.0, 5000.0, 1200.0], [5400.0, 5400.0, 1800.0]),
+        ];
+        let res = evaluate_attrs(
+            &RoomSemantics::default(),
+            &entries,
+            Some(&["elec-026".into(), "inst-020".into()]),
+            None,
+            &st,
+            &AttrRuleConfig::default(),
+        );
+        assert_eq!(res.results[0].checked_items, 1);
+        assert_eq!(res.results[0].violation_total, 1);
+        assert_eq!(res.results[0].violations[0].source_refno, RefU64(100).to_pdms_str());
+
+        assert_eq!(res.results[1].checked_items, 1, "小三箱 EQUI 200 被合并检出");
+        assert_eq!(
+            res.results[1].violation_total, 0,
+            "名下 BOX 20 不得被误判为侵入自身前方检修空间的障碍物"
+        );
+
+        // 在 EQUI 200 正前方 y=4500..4900 放一面墙 → 正确检出侵入违规
+        entries.push(item(30, "WALL", [4800.0, 4500.0, 0.0], [5600.0, 4900.0, 3000.0]));
+        let res_blocked = evaluate_attrs(
+            &RoomSemantics::default(),
+            &entries,
+            Some(&["inst-020".into()]),
+            None,
+            &st,
+            &AttrRuleConfig::default(),
+        );
+        assert_eq!(res_blocked.results[0].violation_total, 1);
+        assert_eq!(
+            res_blocked.results[0].violations[0].target_refno.as_deref(),
+            Some(RefU64(30).to_pdms_str().as_str())
+        );
     }
 }

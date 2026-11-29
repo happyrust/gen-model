@@ -462,7 +462,7 @@ fn is_cabinet_item(item: &RoomItem, attrs: &dyn ElementAttributes) -> bool {
 
 /// 柜子、蓄电池等设备在空间树上没有自己的条目，几何挂在名下基本体上：按最近的 EQUI 祖先合并成设备
 /// 条目补进来，[`is_cabinet_item`] / [`is_battery_item`] 才认得出（与表驱动规则的设备盒同口径）。
-fn append_equipment_items(entries: &mut Vec<RoomItem>, attrs: &dyn ElementAttributes) {
+pub(super) fn append_equipment_items(entries: &mut Vec<RoomItem>, attrs: &dyn ElementAttributes) {
     let unions = equipment_unions_from(
         entries.iter().map(|e| (e.refno, e.noun.as_str(), e.aabb)),
         attrs,
