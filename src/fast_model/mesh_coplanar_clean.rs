@@ -1065,19 +1065,51 @@ mod tests {
         assert_eq!(cut_roundtrip.genus(), 1);
     }
 
-    /// 现场真实 `.mesh` 资产只读抽检（手工运行：`AIOS_AUDIT_MESH_DIR=... cargo test --lib live_audit_assets_meshes_coplanar -- --ignored --nocapture`）。
+    /// 现场真实 `.mesh` 资产只读抽检与不变量核对（手工运行：
+    /// `AIOS_AUDIT_MESH_DIR=... [AIOS_AUDIT_MESH_PREFIX=e3d_baked_v2_] cargo test --lib live_audit_assets_meshes_coplanar -- --ignored --nocapture`）。
     #[test]
     #[ignore]
     fn live_audit_assets_meshes_coplanar() {
         let dir_buf = std::env::var_os("AIOS_AUDIT_MESH_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from("assets/meshes"));
+        let prefix = std::env::var("AIOS_AUDIT_MESH_PREFIX").unwrap_or_default();
+        let limit: usize = std::env::var("AIOS_AUDIT_MESH_LIMIT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(3000);
         let dir = dir_buf.as_path();
         if !dir.is_dir() {
             return;
         }
+        if let Ok(fname) = std::env::var("AIOS_AUDIT_INSPECT_FILE") {
+            let path = dir.join(&fname);
+            let mesh =
+                crate::fast_model::e3d_mesh_store::read_mesh_file(&path).expect("read inspect");
+            let (cleaned, report) = clean_coplanar_mesh(&mesh);
+            let v_before = crate::fast_model::mesh_assert::mesh_volume(&mesh);
+            let v_after = crate::fast_model::mesh_assert::mesh_volume(&cleaned);
+            println!(
+                "[inspect {fname}] tris={}->{} vol={v_before:.4}->{v_after:.4} aabb_before={:?} aabb_after={:?} report={report:?}",
+                mesh.indices.len() / 3,
+                cleaned.indices.len() / 3,
+                mesh.aabb,
+                cleaned.aabb
+            );
+            for (i, tri) in mesh.indices.chunks_exact(3).take(12).enumerate() {
+                println!(
+                    "  tri[{i}]: {:?} {:?} {:?}",
+                    mesh.vertices[tri[0] as usize],
+                    mesh.vertices[tri[1] as usize],
+                    mesh.vertices[tri[2] as usize],
+                );
+            }
+            return;
+        }
+
         let mut scanned = 0usize;
         let mut affected = 0usize;
+        let mut cleaned_files = 0usize;
         let mut total_in_tris = 0usize;
         let mut total_out_tris = 0usize;
         let mut total_opp = 0usize;
@@ -1087,7 +1119,11 @@ mod tests {
         let mut total_micro_shells = 0usize;
         let mut total_micro_tris = 0usize;
         let mut total_partial = 0usize;
+        let mut aabb_drift_over_tol = 0usize;
+        let mut vol_drift_over_1pct = 0usize;
+        let mut emptied = 0usize;
         let mut samples = Vec::<String>::new();
+        let mut anomalies = Vec::<String>::new();
         for entry in std::fs::read_dir(dir)
             .expect("read assets/meshes")
             .flatten()
@@ -1096,14 +1132,18 @@ mod tests {
             if path.extension().and_then(|e| e.to_str()) != Some("mesh") {
                 continue;
             }
-            if scanned >= 3000 {
+            let fname = path.file_name().unwrap_or_default().to_string_lossy();
+            if !prefix.is_empty() && !fname.starts_with(&prefix) {
+                continue;
+            }
+            if scanned >= limit {
                 break;
             }
             let Ok(mesh) = crate::fast_model::e3d_mesh_store::read_mesh_file(&path) else {
                 continue;
             };
             scanned += 1;
-            let report = inspect_coplanar_faces(&mesh);
+            let (cleaned, report) = clean_coplanar_mesh(&mesh);
             total_in_tris += report.input_triangles;
             total_out_tris += report.output_triangles;
             if report.has_findings() {
@@ -1115,28 +1155,75 @@ mod tests {
                 total_micro_shells += report.micro_shells_removed;
                 total_micro_tris += report.micro_shell_triangles_removed;
                 total_partial += report.partial_opposite_overlaps;
-                if samples.len() < 15 && report.removed_total() > 0 {
-                    samples.push(format!(
-                        "{}: {}->{} tris (opp={} mutual_pairs={} occ={} dup={} micro={} partial={})",
-                        path.file_name().unwrap_or_default().to_string_lossy(),
-                        report.input_triangles,
-                        report.output_triangles,
-                        report.opposite_cancelled_triangles,
-                        report.opposite_mutual_pairs,
-                        report.opposite_occluded_removed,
-                        report.duplicate_same_normal_removed,
-                        report.micro_shell_triangles_removed,
-                        report.partial_opposite_overlaps,
-                    ));
+                if report.removed_total() > 0 {
+                    cleaned_files += 1;
+                    let v_before = crate::fast_model::mesh_assert::mesh_volume(&mesh).abs();
+                    let v_after = crate::fast_model::mesh_assert::mesh_volume(&cleaned).abs();
+                    let aabb_diff = match (mesh.aabb, cleaned.aabb) {
+                        (Some(a), Some(b)) => (a.mins.x - b.mins.x)
+                            .abs()
+                            .max((a.mins.y - b.mins.y).abs())
+                            .max((a.mins.z - b.mins.z).abs())
+                            .max((a.maxs.x - b.maxs.x).abs())
+                            .max((a.maxs.y - b.maxs.y).abs())
+                            .max((a.maxs.z - b.maxs.z).abs()),
+                        (Some(_), None) => f32::INFINITY,
+                        _ => 0.0,
+                    };
+                    let vol_rel = if v_before > 1.0 {
+                        (v_after - v_before).abs() / v_before
+                    } else {
+                        0.0
+                    };
+                    if report.output_triangles == 0 {
+                        emptied += 1;
+                    }
+                    if aabb_diff > 0.1 {
+                        aabb_drift_over_tol += 1;
+                    }
+                    if vol_rel > 0.01 {
+                        vol_drift_over_1pct += 1;
+                    }
+                    if (aabb_diff > 0.1 || vol_rel > 0.01 || report.output_triangles == 0)
+                        && anomalies.len() < 15
+                    {
+                        anomalies.push(format!(
+                            "{fname}: {}->{} tris aabb_diff={aabb_diff:.4} vol={v_before:.2}->{v_after:.2} ({:.2}%) opp={} dup={} micro={}",
+                            report.input_triangles,
+                            report.output_triangles,
+                            vol_rel * 100.0,
+                            report.opposite_cancelled_triangles,
+                            report.duplicate_same_normal_removed,
+                            report.micro_shell_triangles_removed,
+                        ));
+                    }
+                    if samples.len() < 12 {
+                        samples.push(format!(
+                            "{fname}: {}->{} tris aabb_diff={aabb_diff:.4} vol_rel={:.4}% (opp={} mutual_pairs={} occ={} dup={} micro={} partial={})",
+                            report.input_triangles,
+                            report.output_triangles,
+                            vol_rel * 100.0,
+                            report.opposite_cancelled_triangles,
+                            report.opposite_mutual_pairs,
+                            report.opposite_occluded_removed,
+                            report.duplicate_same_normal_removed,
+                            report.micro_shell_triangles_removed,
+                            report.partial_opposite_overlaps,
+                        ));
+                    }
                 }
             }
         }
         println!(
-            "[audit {}] scanned={scanned} affected={affected} tris={total_in_tris}->{total_out_tris} opp_tris={total_opp} (mutual_pairs={total_mutual_pairs} occ={total_occluded}) dup_tris={total_dup} micro_shells={total_micro_shells}({total_micro_tris} tris) partial_pairs={total_partial}",
-            dir.display()
+            "[audit {} prefix='{}'] scanned={scanned} affected={affected} cleaned_files={cleaned_files} tris={total_in_tris}->{total_out_tris} opp_tris={total_opp} (mutual_pairs={total_mutual_pairs} occ={total_occluded}) dup_tris={total_dup} micro_shells={total_micro_shells}({total_micro_tris} tris) partial_pairs={total_partial} | anomalies: emptied={emptied} aabb_gt_0.1mm={aabb_drift_over_tol} vol_gt_1pct={vol_drift_over_1pct}",
+            dir.display(),
+            prefix,
         );
         for s in samples {
             println!("  sample: {s}");
+        }
+        for a in anomalies {
+            println!("  ANOMALY: {a}");
         }
     }
 }
