@@ -21,6 +21,8 @@ pub mod historical_model;
 pub(crate) mod line_rows;
 /// 显示用粗精度网格（`lod1-v1/`，ADR-096）：按 L0 键命名的显示增强副本，标准图元按键预生成。
 pub mod mesh_lod1;
+/// `.mesh` 写出前的共面/重合面对消、同向去重与离群碎楔清理（GitHub #369）。
+pub mod mesh_coplanar_clean;
 pub(crate) mod model_artifact;
 pub mod model_db_adapter;
 /// 初始化直写的模型侧渲染（ADR-077 D4 / D5）：切片 → 逐根 SQL（Initial + 房间边 + UPSERT 回执）→ 按 8 MiB 装笔。

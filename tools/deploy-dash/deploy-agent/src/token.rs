@@ -352,34 +352,37 @@ pub fn protect_file(path: &Path) -> anyhow::Result<String> {
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        return Ok("文件权限设为 0600（仅属主可读写）".into());
+        return Ok("权限只给当前账户（0600）".to_string());
     }
-    #[cfg(windows)]
+    #[cfg(not(unix))]
     {
-        if let Some(sid) = current_user_sid() {
-            replace_acl(path, &sid)?;
-            return Ok(format!("ACL 只给当前账户（{sid}）"));
+        #[cfg(windows)]
+        {
+            if let Some(sid) = current_user_sid() {
+                replace_acl(path, &sid)?;
+                return Ok(format!("ACL 只给当前账户（{sid}）"));
+            }
         }
+        let account = std::env::var("USERNAME")
+            .ok()
+            .map(|user| match std::env::var("USERDOMAIN") {
+                Ok(d) if !d.is_empty() => format!("{d}\\{user}"),
+                _ => user,
+            })
+            .ok_or_else(|| anyhow::anyhow!("认不出当前账户"))?;
+        let mut cmd = Command::new(sys32("icacls.exe"));
+        cmd.args(icacls_args(path, &account));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let out = cmd.output()?;
+        if !out.status.success() {
+            anyhow::bail!("icacls 退出码 {:?}：{}", out.status.code(), decode_console(&out.stdout).trim());
+        }
+        Ok(format!("ACL 给了当前账户（{account}）、去掉了继承来的权限；没拿到账户的 SID，文件上直接写着的别人的权限（如果有）去不掉"))
     }
-    let account = std::env::var("USERNAME")
-        .ok()
-        .map(|user| match std::env::var("USERDOMAIN") {
-            Ok(d) if !d.is_empty() => format!("{d}\\{user}"),
-            _ => user,
-        })
-        .ok_or_else(|| anyhow::anyhow!("认不出当前账户"))?;
-    let mut cmd = Command::new(sys32("icacls.exe"));
-    cmd.args(icacls_args(path, &account));
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let out = cmd.output()?;
-    if !out.status.success() {
-        anyhow::bail!("icacls 退出码 {:?}：{}", out.status.code(), decode_console(&out.stdout).trim());
-    }
-    Ok(format!("ACL 给了当前账户（{account}）、去掉了继承来的权限；没拿到账户的 SID，文件上直接写着的别人的权限（如果有）去不掉"))
 }
 
 /// 控制台程序的输出：先当 UTF-8，不是就按系统代码页（CP936 / GBK 与 ACP）解码。

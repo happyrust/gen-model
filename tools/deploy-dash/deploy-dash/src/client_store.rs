@@ -8,10 +8,12 @@
 //!   内存里是 [`Secret`]：没有 `Display`，`Debug` 只打 `••••`，丢掉时清零。提示文字里从不出现令牌。
 #![cfg_attr(any(test, not(feature = "remote"), feature = "headless-agent"), allow(dead_code))]
 
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::fmt;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::ptr::{null, null_mut};
 use std::time::Duration;
 
@@ -859,12 +861,14 @@ fn quote(s: &str) -> String {
 
 // ───────────────────────── DPAPI ─────────────────────────
 
+#[cfg(windows)]
 #[repr(C)]
 struct Blob {
     len: u32,
     data: *mut u8,
 }
 
+#[cfg(windows)]
 const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
 /// 附加熵：同一个用户下别的程序调 DPAPI 也解不开这些令牌，除非知道这串字。
 const ENTROPY: &[u8] = b"AiosDeployDash servers.toml token v1";
@@ -926,7 +930,7 @@ pub fn dpapi_protect_with(plain: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>,
 
 #[cfg(not(windows))]
 pub fn dpapi_protect_with(_plain: &[u8], _entropy_bytes: &[u8]) -> Result<Vec<u8>, String> {
-    Err("DPAPI 仅在 Windows 桌面面板上可用".into())
+    Err("当前系统不支持 Windows DPAPI 加密".into())
 }
 
 /// DPAPI 解密。换了电脑、换了用户、密文被改过都会失败。
@@ -954,7 +958,7 @@ pub fn dpapi_unprotect_with(cipher: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u
 
 #[cfg(not(windows))]
 pub fn dpapi_unprotect_with(_cipher: &[u8], _entropy_bytes: &[u8]) -> Result<Vec<u8>, String> {
-    Err("DPAPI 仅在 Windows 桌面面板上可用".into())
+    Err("当前系统不支持 Windows DPAPI 解密".into())
 }
 
 /// 令牌 → `dpapi:<base64>`。
