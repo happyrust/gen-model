@@ -14,10 +14,10 @@
 #   * 缺省不初始化任何库、不生成模型。
 #
 # 第一版没有的（stack.ps1 有）：init、rooms-rebuild、watch、prepare、认领游离进程、rs-server、开发档的前端、
-# 必备数据和库版本的细查。依赖：bash 4+、coreutils、curl、awk、ss（iproute2）、setsid 和 flock（util-linux）、jq（包里 bin/jq）。
+# 库版本的细查、房间。依赖：bash 4+、coreutils、curl、awk、ss（iproute2）、setsid 和 flock（util-linux）、jq（包里 bin/jq）。
 
 set -u
-STACK_VERSION='0.4.0-linux.2'
+STACK_VERSION='0.4.0-linux.3'
 SERVICES=(database backend frontend)
 export LC_ALL=C.UTF-8 2>/dev/null || true
 
@@ -197,7 +197,7 @@ load_config() {
     MIN_DISK_FREE_GB=$(cfg guard.min_disk_free_gb 2)
     MIN_FREE_GB=$(cfg guard.min_commit_free_gb 0)
     T_DATABASE=$(cfg timeouts.database_sec 30); T_BACKEND=$(cfg timeouts.backend_sec 180)
-    T_FRONTEND=$(cfg timeouts.frontend_sec 90); T_STOP=$(cfg timeouts.stop_sec 30)
+    T_FRONTEND=$(cfg timeouts.frontend_sec 90); T_STOP=$(cfg timeouts.stop_sec 30); T_ESSENTIAL=$(cfg timeouts.essential_sec 300)
 
     JQ="$ROOT/bin/jq"; [[ -x "$JQ" ]] || JQ=$(command -v jq 2>/dev/null || true)
 }
@@ -737,7 +737,7 @@ preflight() {
 service_state() {
     local name="$1" port owners
     port=$(service_port "$name")
-    S_STATE=stopped; S_REASON=''; S_PID=0; S_VERSION=''; S_START=''; S_MEM=0; S_LOG=''; S_DETAIL=''; S_CHECKED=''; S_NEXT=''
+    H_JSON=''; S_STATE=stopped; S_REASON=''; S_PID=0; S_VERSION=''; S_START=''; S_MEM=0; S_LOG=''; S_DETAIL=''; S_CHECKED=''; S_NEXT=''
     owners=$(port_owners "$port")
     if ! state_has "$name"; then
         if [[ -n "$owners" ]]; then
@@ -763,13 +763,16 @@ service_state() {
 
 state_word() { case "$1" in ok) printf '正常' ;; bad) printf '不正常' ;; *) printf '没在跑' ;; esac; }
 
-# 打状态表（-Json 时改打一份 JSON，形状和 stack.ps1 的 status -Json 一样；Linux 第一版不查房间和必备数据，这两格是 null）。
+# 打状态表（-Json 时改打一份 JSON，形状和 stack.ps1 的 status -Json 一样；Linux 版还不查房间，那一格是 null）。
+# 后端的健康应答原文留在 STATUS_BACKEND_HEALTH 里，调用方拿它说必备数据。
 # 返回不正常的服务个数。
 show_status() {
     local as_json="$1" name bad=0 rows='[]' notes=()
+    STATUS_BACKEND_HEALTH=''
     [[ "$as_json" == true ]] || say "$(pad 服务 11)$(pad 状态 8)$(pad 端口 7)$(pad 进程号 9)$(pad 起于 10)$(pad 内存 9)版本 / 说明"
     for name in $(enabled_services); do
         service_state "$name"
+        [[ "$name" == backend ]] && STATUS_BACKEND_HEALTH="$H_JSON"
         [[ "$S_STATE" == bad ]] && bad=$(( bad + 1 ))
         if [[ "$as_json" == true ]]; then
             rows=$(printf '%s' "$rows" | "$JQ" -c --arg name "$name" --arg title "$(service_title "$name")" --arg state "$S_STATE" --arg port "$(service_port "$name")" --arg pid "$S_PID" \
@@ -784,11 +787,156 @@ show_status() {
         fi
     done
     if [[ "$as_json" == true ]]; then
-        "$JQ" -n --arg name "$NAME" --argjson services "$rows" '{name: $name, services: $services, rooms: null, essential: null}'
+        essential_kind "$STATUS_BACKEND_HEALTH"
+        "$JQ" -n --arg name "$NAME" --argjson services "$rows" --argjson essential "$E_JSON" '{name: $name, services: $services, rooms: null, essential: $essential}'
     else
         local line; for line in "${notes[@]+"${notes[@]}"}"; do say "$line"; done
     fi
     return "$bad"
+}
+
+# ─────────────────────────── 必备数据（SYST 等）入库 ───────────────────────────
+# 后端每次启动都要把必备数据库（SYST / DICT / COMM / MISC / GLB / GLOB）入到文件的最新会话，结论写在健康检查的
+# essential_data 一格里。没有全部入库，这一套不算起好——服务照常开着，但入口要说出来（up 退出码 4、冒烟多一项）。
+# 归类和说法照 stack.ps1 的 Get-EssentialDataKind。
+#
+# 归类（E_KIND）：
+#   ready    全部入库                      loading  还在入库，后端的这一步还没出结论
+#   failed   没有全部入库（有库读不动、入库失败，或后端等到上限还没入完）
+#   off      这种形态不入库（数据直接读库文件），这一步不适用
+#   absent   后端的健康检查里没有这一格（老一版的后端）
+#   setup    后端在设置模式                unknown  后端没有应答，或者这一格的写法不认识
+# 另外：E_TEXT 一句话的结论；E_REASON 后端说的原因；E_OPEN 还没到位的库（状态不是 current / behind），一行一个；
+#       E_JSON 是 status -Json 里 essential 那一节（后端没报这一格时是 null）；E_WAITED 是 wait_essential 等了几秒。
+
+E_KIND=unknown; E_TEXT=''; E_REASON=''; E_OPEN=''; E_JSON=null; E_WAITED=0
+
+ESSENTIAL_JQ='
+def as_int: (tonumber? // 0) | floor;
+def text: if . == null then "" else tostring end;
+def cut($n): if length > $n then .[0:$n] + " …" else . end;
+def state_text:
+    if . == "current" then "已是最新" elif . == "queued" then "在排队" elif . == "running" then "正在入库"
+    elif . == "retrying" then "没入成（入库失败或文件读不出），等自动重试" elif . == "failed" then "入库失败"
+    elif . == "unreadable" then "文件读不出" elif . == "behind" then "启动之后文件又有新会话，还没跟上" else . end;
+.essential_data as $ed
+| [($ed.libraries // [])[] | select(. != null) | {
+        dbnum: (.dbnum | as_int), db_type: (.db_type | text), file: (.file | text), state: (.state | text),
+        target_sesno: (.target_sesno | as_int), file_sesno: (.file_sesno | as_int), applied_sesno: (.applied_sesno | as_int),
+        attempts: (.attempts | as_int), reason: (.reason | text)
+    }] as $libs
+| ($ed.verdict | text) as $verdict | ($ed.reason | text) as $reason
+| ($ed.total | as_int) as $total | ($ed.reached | as_int) as $reached | ($ed.failed | as_int) as $failed | ($ed.behind | as_int) as $behind
+| ([$libs[] | select(.db_type == "SYST")] | first) as $syst
+| (if $syst then "（SYST \($syst.dbnum) 到会话 \($syst.applied_sesno)）" else "" end) as $syst_text
+| (if $verdict == "ready" then
+        {kind: "ready", text: ("\($total) 个库都入到了文件的最新会话" + $syst_text
+            + (if $behind > 0 then "；其中 \($behind) 个启动之后文件又有新会话，还没跟上（增量同步关着就停在这，不算没入库）" else "" end))}
+   elif $verdict == "loading" then
+        {kind: "loading", text: (if $total > 0 then "还在入库：\($total) 个库里到了 \($reached) 个" else "还在入库：后端还没扫完工程目录" end)}
+   elif $verdict == "failed" then {kind: "failed", text: "没有全部入库：\($total) 个库里到了 \($reached) 个"}
+   elif $verdict == "off" then {kind: "off", text: ("这种形态不入库" + (if $reason != "" then "（\($reason)）" else "" end))}
+   else {kind: "unknown", text: "后端报的结论不认识（essential_data.verdict = 「\($verdict)」）"} end) as $k
+| {
+    kind: $k.kind, text: $k.text, reason: $reason,
+    open: [$libs[] | select(.state != "current" and .state != "behind")
+        | "\(.db_type) \(.dbnum)" + (if .file != "" then "（\(.file)）" else "" end)
+          + "：\(.state | state_text)，库里到会话 \(.applied_sesno)"
+          + (if .target_sesno > 0 then "，要到 \(.target_sesno)" else "，要到哪个会话还不知道（文件没读出来）" end)
+          + (if .attempts > 0 then "，试过 \(.attempts) 次" else "" end)
+          + (if .reason != "" then "；\(.reason | cut(200))" else "" end)],
+    json: (if $k.kind == "unknown" then null else
+        {verdict: $k.kind, ok: ($k.kind == "ready" or $k.kind == "off"), text: $k.text, reason: $reason,
+         total: $total, reached: $reached, failed: $failed, behind: $behind, libraries: $libs} end)
+}'
+
+# 把后端健康检查的应答（原文，可以是空的）归类，结果写进 E_* 变量。
+essential_kind() {
+    local health="$1" parsed
+    E_KIND=unknown; E_TEXT='后端没有应答'; E_REASON=''; E_OPEN=''; E_JSON=null
+    is_json "$health" || return 0
+    if [[ "$(json_get "$health" '.mode')" == setup ]]; then E_KIND=setup; E_TEXT='后端在设置模式（配置还没填完）'; return 0; fi
+    if [[ "$(printf '%s' "$health" | "$JQ" -r '.essential_data | type' 2>/dev/null)" != object ]]; then
+        E_KIND=absent; E_TEXT='后端的健康检查里没有必备数据这一格（老一版的后端）'; return 0
+    fi
+    if ! parsed=$(printf '%s' "$health" | "$JQ" -c "$ESSENTIAL_JQ" 2>/dev/null); then E_TEXT='后端报的必备数据这一格读不懂'; return 0; fi
+    E_KIND=$(json_get "$parsed" '.kind'); E_TEXT=$(json_get "$parsed" '.text'); E_REASON=$(json_get "$parsed" '.reason')
+    E_OPEN=$(printf '%s' "$parsed" | "$JQ" -r '.open[]' 2>/dev/null)
+    E_JSON=$(printf '%s' "$parsed" | "$JQ" -c '.json' 2>/dev/null)
+    return 0
+}
+
+# 这一步算不算过。不拦的：全部入库；不适用；老后端没有这一格（没法核对）；设置模式（还没有数据可入）。
+# 没过的：没有全部入库；等到点还在入库；问不到。
+essential_ok() { [[ "$E_KIND" == ready || "$E_KIND" == off || "$E_KIND" == absent || "$E_KIND" == setup ]]; }
+
+# 问一次后端的健康检查，归类。
+essential_state() { http_get "$BACKEND_URL/api/v1/health" 8 || true; essential_kind "$HTTP_BODY"; }
+
+# 等必备数据出结论。只有「还在入库」和「后端一时没应答」才等，最多等 [timeouts] essential_sec 秒；别的马上回。
+wait_essential() {
+    local started=$SECONDS said=0
+    while true; do
+        essential_state; E_WAITED=$(( SECONDS - started ))
+        [[ "$E_KIND" != loading && "$E_KIND" != unknown ]] && return 0
+        (( E_WAITED >= T_ESSENTIAL )) && return 0
+        if (( said == 0 )); then say "  等必备数据（SYST 等）入库（现在：$E_TEXT；最多等 $T_ESSENTIAL 秒）…"; said=1; fi
+        sleep 1
+    done
+}
+
+# 还没到位的库，最多列 12 个。$1 是行首的缩进。
+show_essential_open() {
+    local indent="$1" count=0 total line
+    [[ -n "$E_OPEN" ]] || return 0
+    total=$(printf '%s\n' "$E_OPEN" | grep -c '')
+    while IFS= read -r line; do
+        count=$(( count + 1 )); (( count > 12 )) && break
+        say "$indent· $line"
+    done <<<"$E_OPEN"
+    (( total > 12 )) && say "$indent· ……还有 $(( total - 12 )) 个，全部见 stack status -Json 的 essential 一节"
+    return 0
+}
+
+# 把必备数据的结论说出来（up 用）。过了是一行；没过说清是哪个库、为什么、下一步。
+show_essential() {
+    case "$E_KIND" in
+        ready) local waited=''; (( E_WAITED >= 1 )) && waited="（等了 $E_WAITED 秒）"; say "  ✓ 必备数据已入库${waited}：$E_TEXT"; return 0 ;;
+        off) say "  必备数据：$E_TEXT。这一步不适用。"; return 0 ;;
+        absent) say "  必备数据：$E_TEXT，入口没法核对，跳过这一步。"; return 0 ;;
+        setup) say "  必备数据：$E_TEXT，这时候还没有数据可入。"; return 0 ;;
+    esac
+    say ''
+    case "$E_KIND" in
+        failed) say '✗ 必备数据（SYST 等）没有全部入库。' ;;
+        loading) say "✗ 必备数据（SYST 等）还在入库，等了 $E_WAITED 秒没有等到结论。" ;;
+        *) say '✗ 必备数据（SYST 等）有没有入库，问不到。' ;;
+    esac
+    say "  查的是：GET $BACKEND_URL/api/v1/health 的 essential_data 一格（后端每次启动都要把这些库入到文件的最新会话）"
+    say "  结果：$E_TEXT"
+    [[ -n "$E_REASON" ]] && say "  后端说：$(limit_text "$E_REASON" 600)"
+    show_essential_open '    '
+    case "$E_KIND" in
+        failed)
+            say '  下一步：照上面的原因修好（库文件被别的程序占着就先放开，文件坏了就换回好的），然后 stack down 再 stack up。'
+            say '          其余服务照常开着；要读这些库的功能在入库之前可能不全。' ;;
+        loading)
+            say '  下一步：它还在入库，没有被打断。过一会儿运行 stack status 或 stack smoke 再看。'
+            say '          每次都等不到：在 stack.toml 里加一节 [timeouts]，写 essential_sec = 900，让入口多等一会儿。' ;;
+        *) say '  下一步：运行 stack status 看后端是不是正常；正常之后运行 stack smoke，第 0 层会再核对这一项。' ;;
+    esac
+    return 0
+}
+
+# status 的表下面那一行（后端报了这一格才有）。
+show_essential_status_line() {
+    case "$E_KIND" in ready|loading|failed|off) ;; *) return 0 ;; esac
+    say "  必备数据（SYST 等）：$E_TEXT"
+    [[ "$E_KIND" == failed || "$E_KIND" == loading ]] || return 0
+    [[ "$E_KIND" == failed && -n "$E_REASON" ]] && say "    后端说：$(limit_text "$E_REASON" 600)"
+    show_essential_open '    '
+    [[ "$E_KIND" == failed ]] && say '    下一步：修好原因后 stack down 再 stack up。'
+    return 0
 }
 
 # ─────────────────────────── 后端忙不忙 ───────────────────────────
@@ -852,8 +1000,10 @@ cmd_up() {
     say "stack up —— $NAME（配置 $CONFIG_PATH）"
     say '预检'
     preflight || die 2 "预检有 $PROBLEMS 处没过，这一次什么都没有起"
-    local names; names=($(enabled_services)); local total=${#names[@]} index=0 name title
+    local names; names=($(enabled_services)); local total=${#names[@]} index=0 name title essential_done=0
     for name in "${names[@]}"; do
+        # 后端起好之后、起下一个服务之前：等必备数据（SYST 等）入库出结论。没有全部入库不算起好，但不拦后面的服务。
+        if (( essential_done == 0 )) && [[ "$name" != database && "$name" != backend ]]; then wait_essential; show_essential; essential_done=1; fi
         index=$(( index + 1 )); title=$(service_title "$name")
         say "[$index/$total] $title（端口 $(service_port "$name")）"
         if state_has "$name" && record_is_ours "$name"; then say "  已经在跑（进程 $(state_get "$name" pid)），不动它"; continue; fi
@@ -866,10 +1016,19 @@ cmd_up() {
         start_service "$name"
         wait_ready "$name"
     done
+    # 后端后面没有别的服务（没配前端）时，在这里等必备数据。
+    if (( essential_done == 0 )); then wait_essential; show_essential; fi
+    local e_kind="$E_KIND" e_text="$E_TEXT"
     say '没有点名要初始化的库：不初始化、不生成模型。要初始化某个库，在界面里做。'
     say ''
     show_status false || true
     show_urls
+    E_KIND="$e_kind"
+    if ! essential_ok; then
+        say "必备数据（SYST 等）没有全部入库：$e_text（是哪个库、原因和下一步见上面「必备数据」那一段）。服务都照常开着。"
+        say '（因为必备数据没有全部入库，这次的退出码是 4。）'
+        die 4 "必备数据没有全部入库：$e_text"
+    fi
     say '全部起好。看状态：stack status；检查：stack smoke；停：stack down。'
 }
 
@@ -949,6 +1108,7 @@ cmd_status() {
     local as_json="$1"
     [[ "$as_json" == true ]] || say "stack status —— $NAME（$(date '+%H:%M:%S')；可用内存 $(mem_available_gb) GB）"
     show_status "$as_json"; local bad=$?
+    if [[ "$as_json" != true ]]; then essential_kind "$STATUS_BACKEND_HEALTH"; show_essential_status_line; fi
     (( bad == 0 )) || return 5
 }
 
@@ -966,6 +1126,16 @@ cmd_smoke() {
         local health="$HTTP_BODY" status; status=$(json_get "$health" '.status')
         if [[ "$status" == ok ]]; then result ✓ 0 '后端自报健康' 'status=ok'
         else result ✗ 0 '后端自报健康' "status=$status；降级项 [$(json_get "$health" '(.degraded_sections // []) | join(",")')]；阻断项 [$(json_get "$health" '(.blocking_conditions // []) | join(",")')]"; fi
+        # 必备数据（SYST 等）：全部入库是 ✓；还在入库是「–」——等得到，不算没过；这种形态不入库、老后端没有这一格也是「–」；
+        # 没有全部入库、结论不认识才是 ✗。
+        essential_kind "$health"
+        case "$E_KIND" in
+            ready) result ✓ 0 '必备数据已入库' "$E_TEXT" ;;
+            loading) result – 0 '必备数据已入库' "$E_TEXT。后端的这一步还没出结论，过一会儿再冒烟" ;;
+            off) result – 0 '必备数据已入库' "$E_TEXT，这一项不适用" ;;
+            absent) result – 0 '必备数据已入库' "$E_TEXT，没法核对" ;;
+            *) result ✗ 0 '必备数据已入库' "$E_TEXT${E_REASON:+。后端说：$(limit_text "$E_REASON" 300)}" ;;
+        esac
     else result ✗ 0 '后端自报健康' "没有应答（$HTTP_ERROR）"; fi
     if [[ -n "$BACKEND_PLANT_UI" ]]; then
         if http_get "$BACKEND_URL/" 8; then result ✓ 0 'plant-ui 网页版首页打得开' "GET $BACKEND_URL/ → HTTP $HTTP_STATUS，${#HTTP_BODY} 字节"
@@ -980,7 +1150,7 @@ cmd_smoke() {
     fi
     say ''
     if (( failed > 0 )); then say "冒烟没过：$total 项里 $failed 项不通过。下一步：先运行 stack status 看服务是否都正常，再对照上面每一项后面的说明。"; return 5; fi
-    say "冒烟通过：$total 项。"
+    if (( skipped > 0 )); then say "冒烟通过：$(( total - skipped )) 项通过，$skipped 项没法核对或不适用（标「–」的）。"; else say "冒烟通过：$total 项。"; fi
 }
 
 # ─────────────────────────── 单个服务的起、停 ───────────────────────────
@@ -1101,7 +1271,7 @@ stack.sh $STACK_VERSION —— 读一份配置，把数据库、后端、前端�
   help                这段说明
 
 退出码
-  0 成功；2 配置或预检有问题；3 另一个 stack 命令在跑；4 服务没起好或没停下来；5 状态或冒烟有不正常的；6 后端在忙，什么都没停
+  0 成功；2 配置或预检有问题；3 另一个 stack 命令在跑；4 服务没起好、没停下来，或必备数据没有全部入库；5 状态或冒烟有不正常的；6 后端在忙，什么都没停
 
 这一版没有的（Windows 的 stack.ps1 有）
   init、rooms-rebuild、watch、prepare、rs-server、开发档前端。初始化库请在 plant3d-web 的界面里做。
@@ -1185,4 +1355,6 @@ main() {
     exit "$code"
 }
 
+# `source stack.sh __lib`：只把上面的函数装进来，不执行任何命令（测试用，和 stack.ps1 的 __lib 一个意思）。
+if [[ "${1-}" == __lib ]]; then return 0 2>/dev/null || exit 0; fi
 main "$@"
