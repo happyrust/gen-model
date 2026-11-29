@@ -2891,7 +2891,9 @@ mod tests {
         // 摆放属性，源码里不再写 `BFORI` / `ORI` / `POS`；`POS` / `ORI` 仍由 `e3d_model` 一半带着，`BFORI` 出了
         // 并集——三者字典 DCHC=3，元数据门第一票就不放行，第二票对它们不起作用。并集 211 → 251。新进的 DCHC=0
         // 有六个：`CLGREF`、`NBORE` / `PDAREF` / `WTHREF`、`SWING` 与宽收的 `RESTRI`，上面那一列从 20 个变成 26 个。
-        assert_eq!(generation_read_set().len(), 251, "读取集合条数漂移");
+        // 2026-11-29：e3d-model 接入布局式舱壁 `CTWALL`（Core3D `0x10A00340` / `ACC_MDR_CSGWall`），
+        // `bpanel::cabin_wall_local_solid` 新增读 `VANGLE`（DCHC=4），`e3d_model` 一半 250 → 251，并集 251 → 252。
+        assert_eq!(generation_read_set().len(), 252, "读取集合条数漂移");
     }
 
     /// `PLCF`（开发计划 2026-09-15 S1 / D4）：三态与字典快照对得上，且**只作报表**——
