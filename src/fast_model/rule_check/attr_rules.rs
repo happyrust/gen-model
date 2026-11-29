@@ -2064,7 +2064,18 @@ pub fn evaluate_attrs(
                     );
                     let src_bran = attrs.branch_root_of(item.refno);
                     for cand in entries {
-                        if cand.refno == item.refno {
+                        if cand.refno == item.refno || !op_box.intersects(&cand.aabb) {
+                            continue;
+                        }
+                        if matches!(cand.noun.as_str(), "NBOX" | "NCYL" | "NXTR" | "HOLE" | "OPEN" | "SLH") {
+                            continue;
+                        }
+                        // 房间正体积 PANE（SBFR 名含 -VOLU 或 ZONE PURP=NI 的房间包络体）不是实体障碍物
+                        if cand.noun == "PANE"
+                            && attrs
+                                .ancestor_of_noun(cand.refno, "SBFR")
+                                .is_some_and(|(_, n)| n.to_ascii_uppercase().contains("VOLU"))
+                        {
                             continue;
                         }
                         if src_bran.is_some() && attrs.branch_root_of(cand.refno) == src_bran {
@@ -2077,28 +2088,26 @@ pub fn evaluate_attrs(
                         {
                             continue;
                         }
-                        if op_box.intersects(&cand.aabb) {
-                            violations.push(AttrViolationJson {
-                                source_refno: item.refno.to_pdms_str(),
-                                source_noun: item.noun.clone(),
-                                target_refno: Some(cand.refno.to_pdms_str()),
-                                room_num: None,
-                                measured_mm: Some(0.0),
-                                threshold_mm: Some(1500.0),
-                                highlight_color: None,
-                                highlight_refnos: vec![
-                                    item.refno.to_pdms_str(),
-                                    cand.refno.to_pdms_str(),
-                                ],
-                                detail: format!(
-                                    "仪表/小三箱 {} 前方 1.5×1.0×2.0 m 检修操作空间被 {}（{}）侵入",
-                                    item.refno.to_pdms_str(),
-                                    cand.refno.to_pdms_str(),
-                                    cand.noun
-                                ),
-                            });
-                            break;
-                        }
+                        violations.push(AttrViolationJson {
+                            source_refno: item.refno.to_pdms_str(),
+                            source_noun: item.noun.clone(),
+                            target_refno: Some(cand.refno.to_pdms_str()),
+                            room_num: None,
+                            measured_mm: Some(0.0),
+                            threshold_mm: Some(1500.0),
+                            highlight_color: None,
+                            highlight_refnos: vec![
+                                item.refno.to_pdms_str(),
+                                cand.refno.to_pdms_str(),
+                            ],
+                            detail: format!(
+                                "仪表/小三箱 {} 前方 1.5×1.0×2.0 m 检修操作空间被 {}（{}）侵入",
+                                item.refno.to_pdms_str(),
+                                cand.refno.to_pdms_str(),
+                                cand.noun
+                            ),
+                        });
+                        break;
                     }
                 }
             }
@@ -2501,8 +2510,8 @@ pub fn evaluate_attrs(
                     let occupied = entries.iter().any(|c| {
                         c.refno != open.refno
                             && !STRUCT_IGNORE.contains(&c.noun.as_str())
-                            && !is_solid_opening_entry(c, attrs)
                             && open.aabb.intersects(&c.aabb)
+                            && !is_solid_opening_entry(c, attrs)
                     });
                     if occupied {
                         continue;
