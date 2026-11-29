@@ -1250,6 +1250,7 @@ mod tests {
             source_sesno: 42,
             manifest_hash: manifest.into(),
             geometry_count: 0,
+            published_line_count: 0,
             model_target: None,
             published_via: "regen".into(),
             room: None,
@@ -1430,6 +1431,7 @@ mod tests {
             model_target: None,
             manifest_hash: "placeholder".into(),
             geometry_count: 99,
+            published_line_count: 0,
             published_via: "unit".into(),
             room: None,
         };

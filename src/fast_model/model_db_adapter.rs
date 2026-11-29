@@ -627,6 +627,8 @@ struct RootShare {
     /// 这根路由成员的目录 P 点集（`pe_ptset` 行，[`crate::fast_model::ptset_rows`]）。`None` = 内存投影里没有这根的条目
     /// （这一世没带着点集提交过），库里的 `pe_ptset` 行一个不动；`Some` 才清旧行、写新行。
     point_sets: Option<Vec<crate::fast_model::ptset_rows::ProjectedPointSet>>,
+    /// 这根的 3D 线框投影（`model_line` 独立分表，绝不进入 `inst_relate` / 空间树 / 房间 / 体积）。
+    lines: Option<Vec<crate::fast_model::model_memory_store::ProjectedLine>>,
 }
 
 impl RootShare {
@@ -635,6 +637,7 @@ impl RootShare {
         let records = store.records_of_root(scope, root);
         let receipt = store.receipt(scope, root);
         let point_sets = store.point_sets_of_root(scope, root);
+        let lines = store.lines_of_exact_root_opt(scope, root);
         if let Some(receipt) = receipt.as_ref() {
             anyhow::ensure!(
                 receipt.geometry_count == records.len(),
@@ -660,6 +663,7 @@ impl RootShare {
             records,
             receipt,
             point_sets,
+            lines,
         })
     }
 
@@ -1975,6 +1979,22 @@ async fn persist_group(
                 }
             }
         }
+        // `model_line` 独立分表行：绝不写入 `inst_relate` / `tubi_relate` / `aabb` / `room_relate`。
+        if let (Some(lines), Some(receipt)) =
+            (live.share.lines.as_ref(), live.share.receipt.as_ref())
+        {
+            let rows = crate::fast_model::line_rows::render_rows(
+                live.share.root,
+                receipt.source_sesno,
+                lines,
+            );
+            if !rows.is_empty() {
+                match rendered.last_mut() {
+                    Some((_, sql)) => sql.push_str(&rows),
+                    None => rendered.push((0, rows)),
+                }
+            }
+        }
         pieces.extend(rendered);
     }
 
@@ -2026,6 +2046,11 @@ async fn persist_group(
     for live in group {
         if live.share.reconciliation_ready() && live.share.point_sets.is_some() {
             prelude.push_str(&crate::fast_model::ptset_rows::render_root_clear(
+                live.share.root,
+            ));
+        }
+        if live.share.reconciliation_ready() && live.share.lines.is_some() {
+            prelude.push_str(&crate::fast_model::line_rows::render_root_clear(
                 live.share.root,
             ));
         }
@@ -2181,6 +2206,7 @@ async fn persist_root_impl(
     let records = store.records_of_root(scope, root);
     let receipt = store.receipt(scope, root);
     let point_sets = store.point_sets_of_root(scope, root);
+    let lines = store.lines_of_exact_root_opt(scope, root);
     let reconciliation_ready = if let Some(receipt) = receipt.as_ref() {
         anyhow::ensure!(
             receipt.geometry_count == records.len(),
@@ -2286,6 +2312,19 @@ async fn persist_root_impl(
             }
         }
     }
+    let lines_live = match (reconciliation_ready, lines.as_ref(), receipt.as_ref()) {
+        (true, Some(lines), Some(receipt)) => Some((receipt.source_sesno, lines)),
+        _ => None,
+    };
+    if let Some((sesno, lines)) = lines_live {
+        let rows = crate::fast_model::line_rows::render_rows(root, sesno, lines);
+        if !rows.is_empty() {
+            match pieces.last_mut() {
+                Some((_, sql)) => sql.push_str(&rows),
+                None => pieces.push((0, rows)),
+            }
+        }
+    }
 
     let mut prelude = String::new();
     // 整片删排在分支重置**之前**：它靠 `tubi_relate` 行上的 `aabb` / `world_trans` 指针去删
@@ -2294,6 +2333,9 @@ async fn persist_root_impl(
     prelude.push_str(&render_slice_delete(&sliced_roots));
     if ptset_live.is_some() {
         prelude.push_str(&crate::fast_model::ptset_rows::render_root_clear(root));
+    }
+    if lines_live.is_some() {
+        prelude.push_str(&crate::fast_model::line_rows::render_root_clear(root));
     }
     for &(word0, word1) in &branches {
         append_tube_branch_reset(&mut prelude, RefNo::new(word0, word1));
@@ -2545,6 +2587,14 @@ pub fn render_spooled_root(store: &ModelMemoryStore, root: RefNo) -> anyhow::Res
             &point_sets,
         ));
     }
+    if let Some(lines) = store.lines_of_exact_root_opt(ProjectionScope::Current, root) {
+        statements.push_str(&crate::fast_model::line_rows::render_root_clear(root));
+        statements.push_str(&crate::fast_model::line_rows::render_rows(
+            root,
+            receipt.source_sesno,
+            &lines,
+        ));
+    }
     statements.push_str(&crate::fast_model::aabb_tree::render_spatial_epoch_bump());
     statements.push('\n');
     Ok(publication_transaction(&statements))
@@ -2560,8 +2610,9 @@ pub fn render_spooled_scope_deletion(
 ) -> String {
     let mut statements = render_spooled_scope_cleanup(root);
     statements.push_str(&render_tube_branch_resets(tube_branches));
-    // 根没了，它名下的 `pe_ptset` 行也跟着墓碑走。
+    // 根没了，它名下的 `pe_ptset` 与 `model_line` 行也跟着墓碑走。
     statements.push_str(&crate::fast_model::ptset_rows::render_root_clear(root));
+    statements.push_str(&crate::fast_model::line_rows::render_root_clear(root));
     // 被波及的根不再有库里的凭证行要删（`gen_root` 退役，ADR-079）：它们在进程内账本上的那一条
     // 由调用方 `model_root_ledger::forget_root` 摘掉。
     let _ = affected_roots;
@@ -3710,6 +3761,7 @@ mod tests {
             records: vec![record],
             receipt: Some(test_receipt(BRANCH, 1).1),
             point_sets: None,
+            lines: None,
         }];
         let (live, failed) = room_stage(&shares, None);
         assert!(failed.is_empty());
@@ -3752,6 +3804,7 @@ mod tests {
                 model_target: None,
                 manifest_hash: format!("test-{geometry_count}"),
                 geometry_count,
+                published_line_count: 0,
                 published_via: "regen".into(),
                 room: None,
             },
@@ -4527,6 +4580,7 @@ mod tests {
             model_target: None,
             manifest_hash: "abc123".into(),
             geometry_count: 2,
+            published_line_count: 0,
             published_via: "regen".into(),
             room: None,
         }
@@ -5208,6 +5262,7 @@ mod tests {
             model_target: None,
             manifest_hash: format!("test-{geometry_count}"),
             geometry_count,
+            published_line_count: 0,
             published_via: via.into(),
             room: None,
         };
@@ -6376,6 +6431,7 @@ mod tests {
                 records: records.clone(),
                 receipt: Some(receipt),
                 point_sets: None,
+                lines: None,
             }
         };
 
@@ -9584,5 +9640,181 @@ mod tests {
                 .check()
                 .expect("reset statement");
         }
+    }
+
+    /// C3-1 / 核对表 R22：缺失图元回收——完整投影重画后，模型表里不得残留
+    /// 被删图元的行。
+    ///
+    /// 回执盖章的那一次持久化就是重画：回执声明的几何全集之外、上一轮还挂在
+    /// 根下的行被整片清掉。反向对照（无回执的部分投影**不得**清）由
+    /// `an_unreceipted_partial_projection_does_not_delete_nested_root_rows` 钉住，
+    /// 这里不再重复。
+    #[tokio::test]
+    async fn absent_primitives_are_reclaimed_before_redraw() {
+        let db = surreal_mem().await;
+        seed_pe(&db).await;
+        let root = RefNo::new(24383, 1);
+        let target = PersistTarget::new(&db, PersistMedium::Mem);
+
+        // 基线：根下两件（其中 24383_600 是待删的那个图元/成员）。
+        let full = ModelMemoryStore::default();
+        full.commit(
+            ProjectionScope::Current,
+            vec![ProjectionCommit {
+                upserts: vec![baked_record(), nested_root_record()],
+                receipt: Some(test_receipt(root, 2)),
+                ..ProjectionCommit::default()
+            }],
+        );
+        persist_root_on(target, &full, root)
+            .await
+            .expect("initial persist");
+        assert_eq!(count(&db, "inst_relate").await, 2);
+
+        // 窗口：24383_600 被删、根上另一件仍在（保证根会重画）。
+        let redrawn = ModelMemoryStore::default();
+        redrawn.commit(
+            ProjectionScope::Current,
+            vec![ProjectionCommit {
+                upserts: vec![baked_record()],
+                receipt: Some(test_receipt(root, 1)),
+                ..ProjectionCommit::default()
+            }],
+        );
+        persist_root_on(target, &redrawn, root)
+            .await
+            .expect("redraw persist");
+        assert_eq!(
+            count(&db, "inst_relate").await,
+            1,
+            "回执声明的全集之外不得残留上一轮的行"
+        );
+        assert_eq!(count_record(&db, "inst_relate", "24383_73948").await, 1);
+        assert_eq!(count_record(&db, "inst_relate", "24383_600").await, 0);
+    }
+
+    /// C3-2 / 核对表 R10：块内成员清理——后代根先单独画，祖先根再重画后，
+    /// 该后代名下**只剩一份行**（按 id 幂等重写，不复制、不残留）。
+    #[tokio::test]
+    async fn member_of_changed_significant_leaves_exactly_one_row() {
+        let db = surreal_mem().await;
+        seed_pe(&db).await;
+        let descendant = NESTED_ROOT;
+        let ancestor = RefNo::new(24383, 1);
+        let target = PersistTarget::new(&db, PersistMedium::Mem);
+
+        // 先单独重画后代根（嵌套显著根自己排的工作项）：它名下那件先落一份行。
+        let own = ModelMemoryStore::default();
+        own.commit(
+            ProjectionScope::Current,
+            vec![ProjectionCommit {
+                upserts: vec![nested_root_record()],
+                receipt: Some(test_receipt(descendant, 1)),
+                ..ProjectionCommit::default()
+            }],
+        );
+        persist_root_on(target, &own, descendant)
+            .await
+            .expect("persist descendant root");
+        assert_eq!(count_record(&db, "inst_relate", "24383_600").await, 1);
+
+        // 再重画祖先根：它的投影覆盖整棵子树，包括嵌套根名下那一件。
+        let redrawn = ModelMemoryStore::default();
+        redrawn.commit(
+            ProjectionScope::Current,
+            vec![ProjectionCommit {
+                upserts: vec![baked_record(), nested_root_record()],
+                receipt: Some(test_receipt(ancestor, 2)),
+                ..ProjectionCommit::default()
+            }],
+        );
+        persist_root_on(target, &redrawn, ancestor)
+            .await
+            .expect("persist ancestor root");
+
+        assert_eq!(
+            count_record(&db, "inst_relate", "24383_600").await,
+            1,
+            "祖先重画后嵌套根名下成员不得复制出第二份行"
+        );
+        assert_eq!(count(&db, "inst_relate").await, 2);
+    }
+
+    /// C3-3 / 核对表 R25：擦除分两条路径——元素（块）行与图元行互不误删。
+    ///
+    /// core 用两个 `EraseModel` 重载按 significant 位分派；我方对应物是
+    /// 「记录的全部表示」（`geo_relate` / `inst_info` / `inst_relate` / `aabb` /
+    /// `trans`，按记录 id 删）与「共享图元行」（`inst_geo`，按 mesh 内容寻址、
+    /// 只增不删、留给可达性 GC）。块级擦除不得顺走 `inst_geo`——同一 mesh
+    /// 可能正被别的元素指着；按 id 的擦除也不得碰邻居记录的行；管身的
+    /// `tubi_relate` 走第三条分支重置的路，同样不在其中。
+    #[tokio::test]
+    async fn block_rows_and_primitive_rows_are_erased_independently() {
+        let db = surreal_mem().await;
+        let gone = canonical_record();
+        let shared = other_canonical_record();
+        let keeper = tube_record(0, TUBE_A);
+        db.query(
+            render_records(
+                &[gone.clone(), shared.clone(), keeper.clone()],
+                WriteMode::Initial,
+            )
+            .expect("render records"),
+        )
+        .await
+        .expect("seed records")
+        .check()
+        .expect("seed records sql");
+        // 管身走 `tubi_relate`/`inst_tubi` 那条路，不写 `inst_relate`。
+        assert_eq!(count(&db, "inst_relate").await, 2);
+        let inst_geo_before = count(&db, "inst_geo").await;
+        let geo_relate_before = count(&db, "geo_relate").await;
+        let tubi_before = count(&db, "tubi_relate").await;
+        assert!(inst_geo_before >= 1 && tubi_before >= 1);
+
+        // 块级擦除路径：`gone` 的记录 id 被点名删除。
+        db.query(render_removals(&[gone.record_id.clone()]))
+            .await
+            .expect("removals")
+            .check()
+            .expect("removals sql");
+        assert_eq!(count_record(&db, "inst_relate", &gone.record_id).await, 0);
+        assert_eq!(
+            count(&db, "geo_relate").await,
+            geo_relate_before - 1,
+            "被删记录的 geo_relate 边随它走，邻居的留下"
+        );
+        assert_eq!(
+            count_record(&db, "inst_relate", &shared.record_id).await,
+            1,
+            "共享同一 mesh 的邻居记录不得被误删"
+        );
+        assert_eq!(
+            count(&db, "inst_geo").await,
+            inst_geo_before,
+            "inst_geo 不在元素擦除路径上——共享图元行只增不删"
+        );
+        assert_eq!(
+            count(&db, "tubi_relate").await,
+            tubi_before,
+            "管身行不归记录级擦除管"
+        );
+
+        // 连邻居也删掉：共享图元行照样在——它不归这条路径管，由可达性 GC 收。
+        db.query(render_removals(&[shared.record_id.clone()]))
+            .await
+            .expect("removals 2")
+            .check()
+            .expect("removals 2 sql");
+        assert_eq!(
+            count(&db, "inst_relate").await,
+            0,
+            "两条元素记录都清完后 inst_relate 必须干净"
+        );
+        assert_eq!(
+            count(&db, "inst_geo").await,
+            inst_geo_before,
+            "最后一个引用者被删也不许顺走共享图元行"
+        );
     }
 }

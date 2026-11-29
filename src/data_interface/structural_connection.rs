@@ -840,6 +840,13 @@ mod tests {
         let desc = placement_moved_descendants(&make_plan(ledger), &owners);
         assert_eq!(desc, vec![r(21), r(22)]);
 
+        // 正例 4：ZONE 20 改 BFORI（DCHC=3 位姿类成员，非 PLACEMENT_ATTRIBUTES 字面量）→ 仍展开子孙 21, 22
+        let mut ledger = ChangeLedger::default();
+        ledger.record(r(20), &attr_diff(r(20), "ZONE", &["BFORI"]));
+        ledger.dispose(r(20), Disposition::RolledUp);
+        let desc = placement_moved_descendants(&make_plan(ledger), &owners);
+        assert_eq!(desc, vec![r(21), r(22)]);
+
         // 反例 1：STRU 10 只改 NAME（NoModel）+ ZONE 20 只改成员表 + WORL 1 改 POS → 全部 0 展开
         let mut ledger = ChangeLedger::default();
         ledger.record(r(10), &attr_diff(r(10), "STRU", &["NAME"]));

@@ -480,7 +480,7 @@ pub(crate) fn spool_write_through(
             super::mdb_membership::resolve(option, &option.project_name, &option.mdb_name)
                 .map(Arc::new)
         })?;
-    let schema = Arc::new(super::direct_store::DirectSchema::open_from_env()?);
+    let schema = super::direct_store::DirectSchema::shared()?;
     let provider = super::uda_catalog_provider::UdaCatalogProvider::shared(&membership, schema);
     // Dictionary epoch and the source (dbnum, sesno) below describe this job;
     // rendering its UDA definitions does not require an MDB element snapshot.

@@ -959,11 +959,13 @@ fn classify_scope_root_outcomes(
     after: &HashMap<String, Option<ReceiptStamp>>,
     forced: bool,
 ) -> Vec<(String, AggRootOutcome)> {
-    let failed_map: HashMap<&str, &aios_database::data_interface::on_demand_model::ScopeRootFailure> =
-        failed_roots
-            .iter()
-            .map(|f| (f.generation_root.as_str(), f))
-            .collect();
+    let failed_map: HashMap<
+        &str,
+        &aios_database::data_interface::on_demand_model::ScopeRootFailure,
+    > = failed_roots
+        .iter()
+        .map(|f| (f.generation_root.as_str(), f))
+        .collect();
 
     let mut non_failed = Vec::new();
     for root in roots {
@@ -1105,7 +1107,10 @@ async fn count_unique_instances_across_roots(roots: &[String]) -> anyhow::Result
         let Ok(parsed_e3d) = parse_e3d_refno(&clean_refno_text(root)) else {
             continue;
         };
-        if store.receipt(ProjectionScope::Current, parsed_e3d).is_some() {
+        if store
+            .receipt(ProjectionScope::Current, parsed_e3d)
+            .is_some()
+        {
             for record in store.records_of_root(ProjectionScope::Current, parsed_e3d) {
                 let key = match &record.tube {
                     Some(tube) => format!(
@@ -1167,28 +1172,29 @@ async fn execute_group_scope(
     }
     let group = refno.refno();
     let tree_for_scope = tree.clone();
-    let (noun, scope, batches, unrouted) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let unit_types = configured_delivery_unit_types();
-        let noun = tree_for_scope.noun_of(group)?;
-        let scope = tree_for_scope
-            .group_generation_scope(group, &unit_types)?
-            .context("请求的分组展开前已不再是分组")?;
-        let mut batches: Vec<(u32, Vec<GenerationRoot>)> = Vec::new();
-        let mut unrouted = Vec::new();
-        for generation_root in &scope.roots {
-            let Some(dbnum) = tree_for_scope.dbnum_of(generation_root.root.refno()) else {
-                unrouted.push(generation_root.root.to_pdms_str());
-                continue;
-            };
-            match batches.iter_mut().find(|(batch, _)| *batch == dbnum) {
-                Some((_, roots)) => roots.push(generation_root.clone()),
-                None => batches.push((dbnum, vec![generation_root.clone()])),
+    let (noun, scope, batches, unrouted) =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let unit_types = configured_delivery_unit_types();
+            let noun = tree_for_scope.noun_of(group)?;
+            let scope = tree_for_scope
+                .group_generation_scope(group, &unit_types)?
+                .context("请求的分组展开前已不再是分组")?;
+            let mut batches: Vec<(u32, Vec<GenerationRoot>)> = Vec::new();
+            let mut unrouted = Vec::new();
+            for generation_root in &scope.roots {
+                let Some(dbnum) = tree_for_scope.dbnum_of(generation_root.root.refno()) else {
+                    unrouted.push(generation_root.root.to_pdms_str());
+                    continue;
+                };
+                match batches.iter_mut().find(|(batch, _)| *batch == dbnum) {
+                    Some((_, roots)) => roots.push(generation_root.clone()),
+                    None => batches.push((dbnum, vec![generation_root.clone()])),
+                }
             }
-        }
-        Ok((noun, scope, batches, unrouted))
-    })
-    .await
-    .map_err(|error| anyhow::anyhow!("group generation-scope task failed: {error}"))??;
+            Ok((noun, scope, batches, unrouted))
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("group generation-scope task failed: {error}"))??;
 
     let mut failed_roots: Vec<ScopeRootFailure> = unrouted
         .into_iter()
@@ -1204,9 +1210,8 @@ async fn execute_group_scope(
         .collect();
 
     if !batches.is_empty() {
-        aios_database::fast_model::model_db_adapter::required_room_generation().context(
-            "常驻房间参照模型未就绪，请先完成 full_init 或等待房间模型加载完成",
-        )?;
+        aios_database::fast_model::model_db_adapter::required_room_generation()
+            .context("常驻房间参照模型未就绪，请先完成 full_init 或等待房间模型加载完成")?;
     }
 
     let mut routed = Vec::with_capacity(batches.len());
@@ -1427,9 +1432,8 @@ async fn execute_single_scope(
         Ok(dbnum) => Some(route_for(dbnum).await?),
         Err(_) => None,
     };
-    aios_database::fast_model::model_db_adapter::required_room_generation().context(
-        "常驻房间参照模型未就绪，请先完成 full_init 或等待房间模型加载完成",
-    )?;
+    aios_database::fast_model::model_db_adapter::required_room_generation()
+        .context("常驻房间参照模型未就绪，请先完成 full_init 或等待房间模型加载完成")?;
     let memory_only_dbnum = route
         .filter(|route| !route.is_database())
         .map(|route| route.dbnum);
@@ -1454,8 +1458,9 @@ async fn execute_single_scope(
         roots.iter().map(|root| root.root.to_pdms_str()).collect();
     // 同一批 generate(refnos, force=True) 内若后一个作用域的所有根已在前一个作用域里生成过，
     // 则复用当轮产物不再二次清空重算。
-    let effective_force =
-        force && (resolved_root_strs.is_empty() || !resolved_root_strs.iter().all(|r| settled_roots.contains(r)));
+    let effective_force = force
+        && (resolved_root_strs.is_empty()
+            || !resolved_root_strs.iter().all(|r| settled_roots.contains(r)));
     let before_receipts = snapshot_root_receipts(&resolved_root_strs);
 
     let mgr_clone = mgr.clone();
@@ -1505,7 +1510,11 @@ async fn execute_single_scope(
         object.insert("snapshot_epoch".into(), json!(snapshot_epoch));
         object.insert(
             "publication_status".into(),
-            json!(if result.model_available { "ready" } else { "empty" }),
+            json!(if result.model_available {
+                "ready"
+            } else {
+                "empty"
+            }),
         );
         object.insert(
             "mirror".into(),
@@ -1518,7 +1527,11 @@ async fn execute_single_scope(
         object.insert("generation_roots".into(), json!(result.generation_roots));
         object.insert(
             "publication_status".into(),
-            json!(if result.model_available { "ready" } else { "empty" }),
+            json!(if result.model_available {
+                "ready"
+            } else {
+                "empty"
+            }),
         );
     } else {
         append_publication_state(&mut payload, &result.generation_root)?;
@@ -1598,10 +1611,7 @@ pub fn generate(py: Python<'_>, refnos: Vec<String>, force: bool) -> PyResult<Py
                             }
                         };
                     for (root, outcome) in &scope.root_outcomes {
-                        if matches!(
-                            outcome,
-                            AggRootOutcome::Generated | AggRootOutcome::Cached
-                        ) {
+                        if matches!(outcome, AggRootOutcome::Generated | AggRootOutcome::Cached) {
                             settled_roots.insert(root.clone());
                         } else if !scope.is_group {
                             settled_roots.remove(root);
@@ -1661,7 +1671,8 @@ pub fn generate(py: Python<'_>, refnos: Vec<String>, force: bool) -> PyResult<Py
                     (model_count, gen_count)
                 } else {
                     // 若存在某个作用域正好覆盖全部去重根且无未更新项，可优先复用；否则按去重根实盘/投影数。
-                    let unique_count = count_unique_instances_across_roots(&generation_roots).await?;
+                    let unique_count =
+                        count_unique_instances_across_roots(&generation_roots).await?;
                     (unique_count, unique_count)
                 };
 
@@ -1904,7 +1915,9 @@ pub fn dbnum_roots(
         .detach(|| {
             runtime().block_on(async {
                 use aios_database::data_interface::model_coverage::generation_roots_cache_current;
-                use aios_database::data_interface::model_dbnum_ensure::{current_roots, task_roots};
+                use aios_database::data_interface::model_dbnum_ensure::{
+                    current_roots, task_roots,
+                };
 
                 let view = match task_id.as_deref() {
                     Some(task_id) => task_roots(task_id, dbnum).with_context(|| {
@@ -1973,8 +1986,7 @@ pub fn backfill_lod1(py: Python<'_>, dbnums: Vec<u32>) -> PyResult<Py<PyAny>> {
                 let service =
                     aios_database::fast_model::e3d_model_service::E3dModelService::from_current()
                         .await?;
-                let mut total =
-                    aios_database::fast_model::mesh_lod1::Lod1BackfillReport::default();
+                let mut total = aios_database::fast_model::mesh_lod1::Lod1BackfillReport::default();
                 for dbnum in dbnums {
                     match service.backfill_lod1(dbnum, &|_, _| {}).await {
                         Ok(report) => total.absorb(report),
@@ -2076,9 +2088,8 @@ fn slice_model_records_window(
     usize,
     bool,
 ) {
-    let window = aios_database::fast_model::model_record_reader::slice_model_records(
-        records, skip, limit,
-    );
+    let window =
+        aios_database::fast_model::model_record_reader::slice_model_records(records, skip, limit);
     (window.rows, window.skip_consumed, window.more)
 }
 
@@ -2105,9 +2116,7 @@ async fn collect_records_for_route(
     use aios_database::fast_model::e3d_model_service::parse_refno as parse_e3d_refno;
     use aios_database::fast_model::model_db_adapter::required_room_generation;
     use aios_database::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
-    use aios_database::fast_model::model_read_pool::{
-        model_records_of_root, model_records_window,
-    };
+    use aios_database::fast_model::model_read_pool::{model_records_of_root, model_records_window};
     use aios_database::fast_model::model_record_reader::overlay_records_under_node;
 
     let dbnum = route.dbnum;
@@ -2171,10 +2180,8 @@ async fn collect_records_for_route(
                         page_room,
                     ),
                     None => {
-                        let refno =
-                            RefnoEnum::from(RefU64::from_two_nums(root.word0, root.word1));
-                        let (window, _) =
-                            model_records_window(refno, page_skip, page_room).await?;
+                        let refno = RefnoEnum::from(RefU64::from_two_nums(root.word0, root.word1));
+                        let (window, _) = model_records_window(refno, page_skip, page_room).await?;
                         (window.rows, window.skip_consumed, window.more)
                     }
                 };
@@ -2222,29 +2229,29 @@ async fn collect_records_for_route(
         route.source.records_source_label()
     };
 
-    let incomplete_roots =
-        if route.is_database() || !publication_policy(true).uses_process_store() {
-            Vec::new()
-        } else {
-            let room_required = aios_database::options::room_membership();
-            let room_generation = required_room_generation().ok().flatten();
-            expanded_roots
-                .iter()
-                .flat_map(|(_, under)| under.iter().map(|(root, _)| *root))
-                .filter_map(|root| {
-                    let receipt = store.receipt(scope, root)?;
-                    let complete = (!room_required || room_generation.is_some())
-                        && store.publication_ack(scope, root).is_some_and(|ack| {
-                            ack.dbnum == dbnum
-                                && ack.source_sesno >= receipt.source_sesno
-                                && ack.geometry_count == receipt.geometry_count
-                                && ack.room_membership == room_required
-                                && ack.room_generation.as_deref() == room_generation.as_deref()
-                        });
-                    (!complete).then(|| format!("{}/{}", root.word0, root.word1))
-                })
-                .collect()
-        };
+    let incomplete_roots = if route.is_database() || !publication_policy(true).uses_process_store()
+    {
+        Vec::new()
+    } else {
+        let room_required = aios_database::options::room_membership();
+        let room_generation = required_room_generation().ok().flatten();
+        expanded_roots
+            .iter()
+            .flat_map(|(_, under)| under.iter().map(|(root, _)| *root))
+            .filter_map(|root| {
+                let receipt = store.receipt(scope, root)?;
+                let complete = (!room_required || room_generation.is_some())
+                    && store.publication_ack(scope, root).is_some_and(|ack| {
+                        ack.dbnum == dbnum
+                            && ack.source_sesno >= receipt.source_sesno
+                            && ack.geometry_count == receipt.geometry_count
+                            && ack.room_membership == room_required
+                            && ack.room_generation.as_deref() == room_generation.as_deref()
+                    });
+                (!complete).then(|| format!("{}/{}", root.word0, root.word1))
+            })
+            .collect()
+    };
 
     Ok((
         per_root,
@@ -2537,8 +2544,9 @@ pub fn gen_history(
     let selector =
         aios_database::fast_model::historical_model::parse_selector(sesno, time.as_deref())
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-    let refno = aios_database::fast_model::e3d_model_service::parse_refno(&clean_refno_text(&refno))
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    let refno =
+        aios_database::fast_model::e3d_model_service::parse_refno(&clean_refno_text(&refno))
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     let result = py
         .detach(|| {
             runtime().block_on(aios_database::fast_model::historical_model::generate_historical(
@@ -2587,7 +2595,9 @@ pub fn query_history(
                         .and_then(Value::as_str)
                         .map(clean_refno_text)
                         .filter(|value| !value.is_empty())
-                        .context("tool='attributes' 需要非空的 arguments['refno']（如 '24384/23262'）")?;
+                        .context(
+                            "tool='attributes' 需要非空的 arguments['refno']（如 '24384/23262'）",
+                        )?;
                     let service = crate::db_api::element_attributes().await?;
                     return store
                         .attributes_at(&snapshot_key, &raw_refno, service)
@@ -2963,9 +2973,9 @@ pub fn delete_dbnum(py: Python<'_>, dbnum: u32, purge_meshes: bool) -> PyResult<
                 let result = wipe_dbnum_model_face(dbnum, geometry)
                     .await
                     .map_err(|error| {
-                        let busy = error.chain().any(|cause| {
-                            cause.downcast_ref::<ModelFaceGenerationBusy>().is_some()
-                        });
+                        let busy = error
+                            .chain()
+                            .any(|cause| cause.downcast_ref::<ModelFaceGenerationBusy>().is_some());
                         if busy {
                             error.context("model_face_generation_busy")
                         } else {
@@ -3040,9 +3050,8 @@ pub fn export_glb(
                 if let Some(parent) = out_path.parent()
                     && !parent.as_os_str().is_empty()
                 {
-                    std::fs::create_dir_all(parent).with_context(|| {
-                        format!("创建输出目录 {} 失败", parent.display())
-                    })?;
+                    std::fs::create_dir_all(parent)
+                        .with_context(|| format!("创建输出目录 {} 失败", parent.display()))?;
                 }
                 std::fs::write(&out_path, &glb)
                     .with_context(|| format!("写 GLB 文件 {} 失败", out_path.display()))?;
@@ -3338,10 +3347,9 @@ pub fn baseline(
                     .iter()
                     .filter(|unit| unit.status == UnitGenStatus::Generated)
                     .count();
-                let model_summary = outcome
-                    .model
-                    .as_ref()
-                    .map(|model| model_outcome_json(model, units_total, units_succeeded, units_failed));
+                let model_summary = outcome.model.as_ref().map(|model| {
+                    model_outcome_json(model, units_total, units_succeeded, units_failed)
+                });
                 anyhow::Ok(json!({
                     "dbnum": dbnum,
                     // 保留旧键名兼容既有脚本；真实口径为该 dbnum 的 pe 行数（与 elements 同值）。
@@ -3717,7 +3725,10 @@ mod tests {
             .find("load_all_on(&aios_core::SUL_DB)")
             .expect("full_init 必须把库里的范围重生成留痕装进登记表");
         assert!(
-            load_at < full_init_body.find("install_loaded(rows)").expect("装进登记表"),
+            load_at
+                < full_init_body
+                    .find("install_loaded(rows)")
+                    .expect("装进登记表"),
             "{full_init_body}"
         );
         assert!(
@@ -3937,7 +3948,10 @@ mod tests {
             anyhow::anyhow!("open \\\\share\\ams8000_0001: source changed"),
         ];
         for err in &retryables {
-            assert!(root_failure_is_retryable(err), "should be retryable: {err:#}");
+            assert!(
+                root_failure_is_retryable(err),
+                "should be retryable: {err:#}"
+            );
         }
         assert!(!root_failure_is_retryable(&anyhow::anyhow!("几何坏了")));
     }
@@ -4089,8 +4103,7 @@ mod tests {
         assert!(close(normal, [-1.0, 0.0, 0.0]), "{normal:?}");
 
         // 整体很小的缩放不能被当成奇异矩阵。
-        let (tiny, _) =
-            obj_normal_basis([[1e-3, 0.0, 0.0], [0.0, 2e-3, 0.0], [0.0, 0.0, 1e-3]]);
+        let (tiny, _) = obj_normal_basis([[1e-3, 0.0, 0.0], [0.0, 2e-3, 0.0], [0.0, 0.0, 1e-3]]);
         let normal = obj_normal(&tiny, [1.0, 1.0, 0.0]);
         assert!(close(normal, [2.0 / s, 1.0 / s, 0.0]), "{normal:?}");
 
@@ -4101,8 +4114,14 @@ mod tests {
 
         let source = include_str!("exec_api.rs");
         let body = py_function_body(source, "pub fn export_obj(");
-        assert!(body.contains("obj_normal(&normal_basis"), "export_obj 的法线要走逆转置");
-        assert!(body.contains("std::mem::swap(&mut b, &mut c)"), "镜像实例要翻绕向");
+        assert!(
+            body.contains("obj_normal(&normal_basis"),
+            "export_obj 的法线要走逆转置"
+        );
+        assert!(
+            body.contains("std::mem::swap(&mut b, &mut c)"),
+            "镜像实例要翻绕向"
+        );
     }
 
     #[test]

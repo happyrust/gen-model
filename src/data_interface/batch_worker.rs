@@ -3717,7 +3717,14 @@ async fn execute_model_only_body(
     )
     .await
     {
-        Ok(planned) => planned,
+        Ok(planned) => {
+            // 开窗退化（水位会话被并掉等）不能只活在内存 report 里：进任务 warnings，
+            // 回执与任务历史都留得到（ADR-056 约束 5）。
+            if let Some(reason) = &planned.degraded {
+                warnings.push(format!("模型恢复开窗退化: {reason}"));
+            }
+            planned
+        }
         Err(error) => {
             warnings.push(format!("模型恢复规划失败: {error:#}"));
             return DataBatchTaskResult {
@@ -5339,10 +5346,8 @@ async fn run_unit_worklist(
     };
     let rooms_before_ms = snapshot_started.elapsed().as_millis();
     // 几何的「前」同一处拍（计划 2026-10-24 W4）：整根重算先删行再写行，过了这一行就问不到了。
-    let geometry_gated = crate::data_interface::unit_geometry_snapshot::gate_skips(
-        &snapshot_roots,
-        env.data_face,
-    );
+    let geometry_gated =
+        crate::data_interface::unit_geometry_snapshot::gate_skips(&snapshot_roots, env.data_face);
     let geometry_before = if geometry_gated {
         std::collections::HashMap::new()
     } else {

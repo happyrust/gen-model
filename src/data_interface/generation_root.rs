@@ -113,7 +113,7 @@ fn core_noun_granularity() -> &'static CoreNounGranularity {
     })
 }
 
-fn normalized_noun(noun: &str) -> String {
+pub(crate) fn normalized_noun(noun: &str) -> String {
     noun.trim().to_ascii_uppercase()
 }
 
@@ -611,13 +611,30 @@ pub struct SubtreeElement {
 pub fn enumerate_generation_roots_in_subtree(
     root: RefnoEnum,
     unit_types: &[String],
+    lookup: impl FnMut(RefnoEnum) -> anyhow::Result<SubtreeElement>,
+) -> anyhow::Result<Vec<GenerationRoot>> {
+    let mut seen = HashSet::new();
+    enumerate_from_seeds(
+        [(root, false)],
+        unit_types,
+        |refno| seen.insert(refno),
+        lookup,
+    )
+}
+
+/// DFS 核：种子栈与去重判据可注入——串行调用给本地 `HashSet`；并行调用（按成员切
+/// 单元的枚举）给共享 claim，先 claim 后读、claim 不过连子树一起跳过，与原 `seen`
+/// 语义逐字一致。`inside_delivery` 为种子元组的第二分量。
+pub(crate) fn enumerate_from_seeds(
+    seeds: impl IntoIterator<Item = (RefnoEnum, bool)>,
+    unit_types: &[String],
+    mut claim: impl FnMut(RefnoEnum) -> bool,
     mut lookup: impl FnMut(RefnoEnum) -> anyhow::Result<SubtreeElement>,
 ) -> anyhow::Result<Vec<GenerationRoot>> {
     let mut out = Vec::new();
-    let mut stack = vec![(root, false)];
-    let mut seen = HashSet::new();
+    let mut stack: Vec<(RefnoEnum, bool)> = seeds.into_iter().collect();
     while let Some((current, inside_delivery)) = stack.pop() {
-        if !seen.insert(current) {
+        if !claim(current) {
             continue;
         }
         let element = lookup(current)?;

@@ -52,6 +52,56 @@
       "gate": false,
       "registry": "INC-I05",
       "note": "冷初始化 / 重启后首次 /model/generate 走「补常驻根」重算；实测 394–1269。只记不判（gate=false）：一根 EQUI/BRAN 的重算随根大小走，700 只是参考值。"
+    },
+    "task_queue_ms": {
+      "baseline_ms": 10,
+      "limit_ms": null,
+      "required": false,
+      "gate": false,
+      "registry": "INC-I04",
+      "note": "排队段 = started_at - created_at（task-history 账）。2026-11-17 move-chain 实测 0-21ms；被 supersede/重启重排的窗可以到 150s，属预期——所以只记不判（gate=false）。落盘→检测那半的量见 INC-I04 标题（要 harness 步时刻）。"
+    },
+    "room_topology_ms": {
+      "baseline_ms": 7500,
+      "limit_ms": null,
+      "required": false,
+      "gate": false,
+      "registry": "INC-I02",
+      "note": "每窗房间拓扑重算（非 cached 轮才收）。ams7997 链 2026-11-17 实测 7468ms/窗（1079 组，文件版本变→组缓存失效）——batch 14s 里的第一大头；8000 侧小库无此样本。只记不判。"
+    },
+    "listener_ms": {
+      "baseline_ms": 1000,
+      "limit_ms": null,
+      "required": false,
+      "gate": false,
+      "registry": "INC-I04",
+      "note": "落盘→检测段 = task.created_at − harness steps.jsonl 的 applied_at（回放步时刻 2026-11-17 起落盘，TH-3 闸后由用户授权承接）。监听器防抖+扫描量程秒级，先只记不判攒样本再定门限。"
+    },
+    "sys_batch_ms": {
+      "baseline_ms": 620,
+      "limit_ms": 2000,
+      "required": false,
+      "max_elements": 2,
+      "registry": "INC-I03",
+      "note": "SYS/meta 批次（db_type ∈ SYST/DICT/COMM/MISC/GLB/GLOB，按任务史 db_type 分流）总耗时。amssys-sys-batch 2026-11-17 两跑 620/736ms（1455→1456 一窗一改 DBMDAT；分解 stage_apply=259 collect_window=165 mdb_reload=82 room_*=0——#69 之后 meta 批次不再付常驻房间重建，修复前 live ~11s 的大头就是它）。limit 即 I03 判据 ≤2s。"
+    }
+  },
+  "case_overrides": {
+    "ams7997-plan-chain": {
+      "room_snapshot_ms_per_root": {
+        "required": false,
+        "note": "四窗全是纯属性小改，快照工项 根=0（[单元快照] 行照常发射、parser 按规矩不采 0 根）——该指标在此用例本无适用样本，不是格式漂移。"
+      }
+    },
+    "amssys-sys-batch": {
+      "sys_batch_ms": {
+        "required": true,
+        "note": "I03 判据的直接读数：这条用例就是为一个 DBMDAT 增量窗的 SYS 批次耗时建的，样本必到（缺席=采集面漂移，不许静默放行）。"
+      },
+      "room_snapshot_ms_per_root": {
+        "required": false,
+        "note": "SYST 是 meta 库无房间半边（room_half_applies 对 DataPhase::Meta 直接跳过），结构性零样本——与 ams7997 的「无适用工作」同型，不是格式漂移。"
+      }
     }
   }
 }

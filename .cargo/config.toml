@@ -19,6 +19,10 @@ LIBCLANG_PATH = { value = "D:\\LLVM\\bin", force = false }
 #codegen-backend = "cranelift"
 
 [build]
+# 并行前端：nightly-2026-11-14 起默认开启，但默认只用 2 线程，这里拉到 8。
+# 注意：新写法 `-Zunstable-options --jobs-frontend=8` 与 huacnlee/cargo 自动注入的
+# `-Zthreads=8` 互斥（rustc 报 "cannot use both `--jobs-frontend` and `-Zthreads`"），
+# 所以这里保留 `-Z threads` 这个等价别名（rustc -Z help 标注它等价于 --jobs-frontend）。
 rustflags = ["-Z", "threads=8"]
 # 本仓库 19 个 bin 目标 × 前端 8 线程，默认 -j（=逻辑核数）会耗尽系统句柄/提交内存，
 # 触发 "could not create 8 threads (os error 1450)" 并留下半成品 rlib（表现为 std/Vec 找不到）。

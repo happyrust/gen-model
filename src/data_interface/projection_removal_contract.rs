@@ -65,6 +65,7 @@ fn receipt(geometry_count: usize, manifest_hash: &str) -> RootReceipt {
         model_target: None,
         manifest_hash: manifest_hash.into(),
         geometry_count,
+        published_line_count: 0,
         published_via: "regen".into(),
         room: None,
     }

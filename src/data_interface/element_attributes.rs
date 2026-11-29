@@ -577,8 +577,13 @@ impl ElementAttributeService {
             };
             let open_source = source.clone();
             let (set, source) = tokio::task::spawn_blocking(move || {
-                let schema = DirectSchema::open_from_env()?;
-                let set = open_pinned_set(&schema, &open_source.file, &db_type, open_source.sesno)?;
+                let schema = DirectSchema::shared()?;
+                let set = open_pinned_set(
+                    schema.as_ref(),
+                    &open_source.file,
+                    &db_type,
+                    open_source.sesno,
+                )?;
                 Ok::<_, anyhow::Error>((set, open_source))
             })
             .await
@@ -717,8 +722,8 @@ impl ElementAttributeService {
             };
             let opened = source.clone();
             let (set, source) = tokio::task::spawn_blocking(move || {
-                let schema = DirectSchema::open_from_env()?;
-                let set = open_pinned_set(&schema, &opened.file, &db_type, opened.sesno)?;
+                let schema = DirectSchema::shared()?;
+                let set = open_pinned_set(schema.as_ref(), &opened.file, &db_type, opened.sesno)?;
                 Ok::<_, anyhow::Error>((set, opened))
             })
             .await
@@ -775,8 +780,13 @@ impl ElementAttributeService {
             sesno: snapshot.sesno,
         };
         let durable = (|| -> anyhow::Result<()> {
-            let schema = DirectSchema::open_from_env()?;
-            let set = open_pinned_set(&schema, &source.file, &snapshot.db_type, source.sesno)?;
+            let schema = DirectSchema::shared()?;
+            let set = open_pinned_set(
+                schema.as_ref(),
+                &source.file,
+                &snapshot.db_type,
+                source.sesno,
+            )?;
             let prerequisites = snapshot
                 .explicit_attributes
                 .iter()
@@ -2401,7 +2411,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn element_attribute_provider_drops_stale_service_when_is_current_false_and_invalidate_all_clears_slot() {
+    async fn element_attribute_provider_drops_stale_service_when_is_current_false_and_invalidate_all_clears_slot()
+     {
         use crate::data_interface::direct_store::DirectSchema;
         use crate::data_interface::mdb_membership::MdbDatabase;
         use crate::data_interface::mdb_route_directory::MdbRouteDirectory;
@@ -2440,7 +2451,10 @@ mod tests {
             for (index, value) in [13_387_743_u32, 0, 2, 2, 0, 53].into_iter().enumerate() {
                 put(&mut pages[2], (index + 1) * 4, value);
             }
-            for (index, value) in [word0, 42_u32, 3, (20_u32 << 12) | 1].into_iter().enumerate() {
+            for (index, value) in [word0, 42_u32, 3, (20_u32 << 12) | 1]
+                .into_iter()
+                .enumerate()
+            {
                 put(&mut pages[2], (7 + index) * 4, value);
             }
             put(&mut pages[3], 0x00, 7);
@@ -2453,11 +2467,8 @@ mod tests {
             std::fs::write(&db_path, pages.concat()).expect("write synthetic db");
         }
 
-        let pack = e3d_io::schema::SchemaPack::open_version(
-            e3d_io::bundled_schema_root(),
-            "e3d31",
-        )
-        .expect("bundled schema pack");
+        let pack = e3d_io::schema::SchemaPack::open_version(e3d_io::bundled_schema_root(), "e3d31")
+            .expect("bundled schema pack");
         let templates = pack
             .attlib()
             .expect("attlib")
@@ -2475,12 +2486,8 @@ mod tests {
             project: Some("attr-provider-drop-test".into()),
             shadowed: Vec::new(),
         }];
-        let directory = MdbRouteDirectory::from_databases(
-            "attr-provider-drop-test",
-            "ALL",
-            &dbs,
-            &templates,
-        );
+        let directory =
+            MdbRouteDirectory::from_databases("attr-provider-drop-test", "ALL", &dbs, &templates);
         let membership = Arc::new(MdbMembership::test_with_databases(
             "attr-provider-drop-test",
             "ALL",
@@ -2497,11 +2504,17 @@ mod tests {
         let store = reader.view().expect("view");
         let word0 = (dbnum & 0x1FFF) | (1 << 13) | ((dbnum & 0x3E000) << 13);
         let refno = RefU64::from_two_nums(word0, 42);
-        store.element(refno).expect("element").parsed().expect("warm open");
+        store
+            .element(refno)
+            .expect("element")
+            .parsed()
+            .expect("warm open");
         assert_eq!(store.opened_dbnums(), vec![9221]);
 
-        let catalog = super::super::uda_catalog_provider::UdaCatalogProvider::shared(&membership, schema);
-        let spool = Arc::new(MirrorSpool::open(tmp.path().join("spool"), 1024 * 1024).expect("spool"));
+        let catalog =
+            super::super::uda_catalog_provider::UdaCatalogProvider::shared(&membership, schema);
+        let spool =
+            Arc::new(MirrorSpool::open(tmp.path().join("spool"), 1024 * 1024).expect("spool"));
         let (backup_tx, _backup_rx) = mpsc::channel(4);
         let snapshot_epoch = store.epoch;
         let svc = Arc::new(ElementAttributeService {
@@ -2530,10 +2543,21 @@ mod tests {
 
         let mut provider = provider;
         provider.project = "nonexistent-share-offline-project".into();
-        let err = provider.get().await.err().expect("open must fail when file/project unavailable");
+        let err = provider
+            .get()
+            .await
+            .err()
+            .expect("open must fail when file/project unavailable");
         let _ = err;
-        assert!(provider.service.read().await.is_none(), "stale attribute service slot must be cleared on failed open");
-        assert_eq!(weak_svc.strong_count(), 0, "stale ElementAttributeService (and its DbSet File handles) must be dropped immediately");
+        assert!(
+            provider.service.read().await.is_none(),
+            "stale attribute service slot must be cleared on failed open"
+        );
+        assert_eq!(
+            weak_svc.strong_count(),
+            0,
+            "stale ElementAttributeService (and its DbSet File handles) must be dropped immediately"
+        );
         let _ = crate::data_interface::mdb_read_store::invalidate_all();
 
         let store2 = reader.view().expect("view2");
