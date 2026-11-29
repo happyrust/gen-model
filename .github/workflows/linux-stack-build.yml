@@ -1,0 +1,381 @@
+name: Linux stack build
+
+# 编译 Ubuntu 离线安装包所需的 Linux 程序（aios-database 0.1.56 与 deploy-dash-agent），
+# 并同时在 Ubuntu 24.04 与 Windows 上跑编译与单测门禁。
+# 只上传构建产物 artifact，绝不触碰 123.57.182.243 上的生产服务。
+
+on:
+  push:
+    branches:
+      - 'cursor/ubuntu-stack-*'
+      - 'ci/ubuntu-stack-*'
+  workflow_dispatch:
+    inputs:
+      vendor_ref:
+        description: '五个 vendor 仓统一使用的分支或提交'
+        required: false
+        default: 'main'
+        type: string
+      plant_ui_ref:
+        description: 'plant-ui（web_service 内嵌的前端资源）使用的分支或提交'
+        required: false
+        default: 'master'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-stack-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  VENDOR_REF: ${{ inputs.vendor_ref || 'main' }}
+  PLANT_UI_REF: ${{ inputs.plant_ui_ref || 'master' }}
+
+jobs:
+  linux-binaries:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      RUST_NIGHTLY: nightly-2026-08-02
+      PROTOC_ARCHIVE_URL: https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-linux-x86_64.zip
+
+    steps:
+      - name: Checkout gen-model
+        uses: actions/checkout@v4
+        with:
+          path: gen-model
+
+      - name: Checkout vendor path dependencies
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_PAT}" ]; then
+            echo "secret GH_PAT 未设置：e3d-model / e3d-io / e3d-attlib / plant-mbd / old-aios-core 都是私有仓" >&2
+            exit 1
+          fi
+          mkdir -p vendor
+          for repo in e3d-model e3d-io e3d-attlib plant-mbd old-aios-core; do
+            git clone --quiet --depth 1 --branch "${VENDOR_REF}" \
+              "https://x-access-token:${GH_PAT}@github.com/happyrust/${repo}.git" "vendor/${repo}"
+            echo "${repo} -> $(git -C "vendor/${repo}" rev-parse --short=12 HEAD)"
+          done
+          mkdir -p gen-model/vendor
+          ln -sfn "${GITHUB_WORKSPACE}/vendor" gen-model/vendor/shared
+
+      - name: Checkout plant-ui web assets
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          set -euo pipefail
+          git clone --quiet --depth 1 --filter=blob:none --sparse \
+            --branch "${PLANT_UI_REF}" \
+            "https://x-access-token:${GH_PAT}@github.com/happyrust/plant-ui.git" plant-ui
+          git -C plant-ui sparse-checkout set web/public
+          echo "plant-ui -> $(git -C plant-ui rev-parse --short=12 HEAD)"
+          for f in index.html config.example.json \
+                   pkg/rs-plant.js pkg/rs-plant.d.ts \
+                   pkg/rs-plant_bg.wasm pkg/rs-plant_bg.wasm.d.ts \
+                   assets/fonts/AlibabaPuHuiTi-2-55-Regular.ttf \
+                   assets/fonts/AlibabaPuHuiTi-2-65-Medium.ttf \
+                   assets/fonts/AlibabaPuHuiTi-2-75-SemiBold.ttf \
+                   assets/textures/viewport-placeholder.jpg; do
+            [ -f "plant-ui/web/public/$f" ] || { echo "缺 plant-ui/web/public/$f" >&2; exit 1; }
+          done
+
+      - name: Run Linux stack.sh unit tests
+        run: |
+          set -euo pipefail
+          JQ="$(command -v jq)" bash gen-model/scripts/stack/linux/tests/run.sh
+
+      - name: Install system build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y musl-tools cmake clang libclang-dev pkg-config libssl-dev unzip
+          libclang_dir="$(dirname "$(find /usr/lib/llvm-* -name 'libclang.so*' -print -quit)")"
+          echo "LIBCLANG_PATH=${libclang_dir}" >> "$GITHUB_ENV"
+          echo "libclang: ${libclang_dir}"
+
+      - name: Install protoc
+        run: |
+          set -euo pipefail
+          curl -fsSL "$PROTOC_ARCHIVE_URL" -o /tmp/protoc.zip
+          unzip -q /tmp/protoc.zip -d /tmp/protoc
+          chmod +x /tmp/protoc/bin/protoc
+          echo "PROTOC=/tmp/protoc/bin/protoc" >> "$GITHUB_ENV"
+          /tmp/protoc/bin/protoc --version
+
+      - name: Install Rust stable + musl target for deploy-dash-agent
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl
+
+      - name: Restore deploy-dash Linux cargo cache
+        id: dash-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target-deploy-dash
+          key: cargo-linux-deploy-dash-${{ hashFiles('gen-model/tools/deploy-dash/Cargo.lock') }}
+          restore-keys: |
+            cargo-linux-deploy-dash-
+
+      - name: Test and build deploy-dash-agent (Linux static musl)
+        env:
+          RUSTUP_TOOLCHAIN: stable
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-deploy-dash
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          set -euo pipefail
+          cargo test --locked --manifest-path gen-model/tools/deploy-dash/Cargo.toml -p deploy-dash-proto
+          cargo test --locked --manifest-path gen-model/tools/deploy-dash/Cargo.toml -p deploy-agent --lib
+          cargo test --locked --manifest-path gen-model/tools/deploy-dash/Cargo.toml -p deploy-dash --bin deploy-dash-agent --features headless-agent
+          cargo build --release --locked --target x86_64-unknown-linux-musl \
+            --manifest-path gen-model/tools/deploy-dash/Cargo.toml \
+            -p deploy-dash --bin deploy-dash-agent --features headless-agent
+          "${CARGO_TARGET_DIR}/x86_64-unknown-linux-musl/release/deploy-dash-agent" --version
+
+      - name: Save deploy-dash Linux cargo cache
+        if: always() && steps.dash-cache.outcome == 'success' && steps.dash-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target-deploy-dash
+          key: cargo-linux-deploy-dash-${{ hashFiles('gen-model/tools/deploy-dash/Cargo.lock') }}
+
+      - name: Install Rust nightly for aios-database
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_NIGHTLY" --profile minimal
+          rustup default "$RUST_NIGHTLY"
+          rustc --version
+          cargo --version
+
+      - name: Restore aios-database Linux cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            gen-model/target
+          key: cargo-linux-release-${{ hashFiles('gen-model/Cargo.lock') }}
+          restore-keys: |
+            cargo-linux-release-
+
+      - name: Build aios-database release binary
+        working-directory: gen-model
+        env:
+          CARGO_TARGET_DIR: target
+          CARGO_BUILD_JOBS: "4"
+          RUSTFLAGS: "-Z threads=4 --cfg rustix_use_libc"
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bin aios-database \
+            --no-default-features \
+            --features ws,gen_model,manifold,project_hd,http_api
+          ./target/release/aios-database version
+
+      - name: Save aios-database Linux cargo cache
+        if: always() && steps.cargo-cache.outcome == 'success' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            gen-model/target
+          key: cargo-linux-release-${{ hashFiles('gen-model/Cargo.lock') }}
+
+      - name: Assemble Linux stack binaries
+        run: |
+          set -euo pipefail
+          out=dist/ubuntu-stack-linux-x64
+          mkdir -p "$out"
+          cp gen-model/target/release/aios-database "$out/aios-database"
+          cp target-deploy-dash/x86_64-unknown-linux-musl/release/deploy-dash-agent "$out/deploy-dash-agent"
+          chmod 755 "$out/aios-database" "$out/deploy-dash-agent"
+          {
+            echo "commit=${GITHUB_SHA}"
+            echo "ref=${GITHUB_REF}"
+            echo "vendor_ref=${VENDOR_REF}"
+            echo "plant_ui_ref=${PLANT_UI_REF}"
+            echo "built_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+            echo "backend_version=$(./dist/ubuntu-stack-linux-x64/aios-database version | head -1)"
+            echo "agent_version=$(./dist/ubuntu-stack-linux-x64/deploy-dash-agent --version | head -1)"
+          } > "$out/BUILD.txt"
+          ( cd "$out" && sha256sum aios-database deploy-dash-agent BUILD.txt > SHA256SUMS )
+          cat "$out/BUILD.txt"
+          cat "$out/SHA256SUMS"
+
+      - name: Upload Linux stack binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-stack-linux-x64
+          path: dist/ubuntu-stack-linux-x64
+          if-no-files-found: error
+          retention-days: 7
+
+  windows-deploy-dash:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      RUST_TOOLCHAIN: stable
+      RUSTFLAGS: -C link-arg=/DEBUG:NONE
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target-deploy-dash
+    defaults:
+      run:
+        working-directory: ${{ github.workspace }}
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: gen-model
+
+      - name: Check out vendor/e3d-io and vendor/e3d-attlib
+        uses: actions/checkout@v6
+        with:
+          repository: happyrust/e3d-io
+          token: ${{ secrets.GH_PAT }}
+          path: vendor/e3d-io
+
+      - uses: actions/checkout@v6
+        with:
+          repository: happyrust/e3d-attlib
+          token: ${{ secrets.GH_PAT }}
+          path: vendor/e3d-attlib
+
+      - name: Install Rust stable
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
+          rustup default $env:RUST_TOOLCHAIN
+
+      - name: Restore deploy-dash cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\.cargo\registry
+            ~\.cargo\git
+            target-deploy-dash
+          key: cargo-deploy-dash-${{ hashFiles('gen-model/tools/deploy-dash/Cargo.lock') }}
+          restore-keys: |
+            cargo-deploy-dash-
+
+      - name: Check and test deploy-dash workspace on Windows
+        shell: pwsh
+        run: |
+          cargo check --locked --manifest-path gen-model\tools\deploy-dash\Cargo.toml --workspace --all-targets
+          if ($LASTEXITCODE -ne 0) { throw "deploy-dash cargo check --workspace failed ($LASTEXITCODE)" }
+          cargo check --locked --manifest-path gen-model\tools\deploy-dash\Cargo.toml -p deploy-dash --bin deploy-dash-agent --features headless-agent
+          if ($LASTEXITCODE -ne 0) { throw "deploy-dash-agent cargo check failed ($LASTEXITCODE)" }
+          cargo test --locked --manifest-path gen-model\tools\deploy-dash\Cargo.toml --workspace
+          if ($LASTEXITCODE -ne 0) { throw "deploy-dash cargo test failed ($LASTEXITCODE)" }
+
+  windows-backend-gate:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target
+      CARGO_BUILD_JOBS: "2"
+      RUSTFLAGS: -Z threads=2 -C link-arg=/DEBUG:NONE
+      RUST_TOOLCHAIN: nightly-2026-08-02
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      CXXFLAGS: /std:c++17
+      PROTOC_ARCHIVE_URL: https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-win64.zip
+      PROTOC_ARCHIVE_SHA256: 5d3ff218d7d91eea95f7569bcb5a98f3030f8996d44151279d9772edcff76082
+      AIOS_E3D_TEMPLATE_DIR: ${{ github.workspace }}\gen-model\tests\fixtures\e3d-templates
+    defaults:
+      run:
+        working-directory: gen-model
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: gen-model
+
+      - uses: actions/checkout@v6
+        with:
+          repository: happyrust/e3d-io
+          token: ${{ secrets.GH_PAT }}
+          path: vendor/e3d-io
+      - uses: actions/checkout@v6
+        with:
+          repository: happyrust/e3d-attlib
+          token: ${{ secrets.GH_PAT }}
+          path: vendor/e3d-attlib
+      - uses: actions/checkout@v6
+        with:
+          repository: happyrust/e3d-model
+          token: ${{ secrets.GH_PAT }}
+          path: vendor/e3d-model
+      - uses: actions/checkout@v6
+        with:
+          repository: happyrust/plant-mbd
+          token: ${{ secrets.GH_PAT }}
+          path: vendor/plant-mbd
+      - uses: actions/checkout@v6
+        with:
+          repository: happyrust/old-aios-core
+          token: ${{ secrets.GH_PAT }}
+          path: vendor/old-aios-core
+
+      - name: Link vendor into gen-model/vendor/shared
+        shell: pwsh
+        run: |
+          $repo = Join-Path $env:GITHUB_WORKSPACE 'gen-model'
+          $link = Join-Path $repo 'vendor\shared'
+          New-Item -ItemType Directory -Force (Join-Path $repo 'vendor') | Out-Null
+          New-Item -ItemType Junction -Path $link -Target (Join-Path $env:GITHUB_WORKSPACE 'vendor') | Out-Null
+
+      - name: Check out plant-ui web assets
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        shell: pwsh
+        working-directory: ${{ github.workspace }}
+        run: |
+          git clone --quiet --depth 1 --filter=blob:none --sparse --branch master "https://x-access-token:$($env:GH_PAT)@github.com/happyrust/plant-ui.git" plant-ui
+          git -C plant-ui sparse-checkout set web/public
+
+      - name: Install Rust nightly and protoc
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
+          rustup default $env:RUST_TOOLCHAIN
+          $archive = "$env:RUNNER_TEMP\protoc.zip"
+          $root = "$env:RUNNER_TEMP\protoc"
+          Invoke-WebRequest $env:PROTOC_ARCHIVE_URL -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLower() -ne $env:PROTOC_ARCHIVE_SHA256) {
+            throw 'protoc archive checksum mismatch'
+          }
+          Expand-Archive $archive $root
+          "PROTOC=$root\bin\protoc.exe" >> $env:GITHUB_ENV
+
+      - name: Restore cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\.cargo\registry
+            ~\.cargo\git
+            target
+          key: cargo-windows-tests-${{ hashFiles('gen-model/Cargo.lock') }}
+          restore-keys: |
+            cargo-windows-tests-
+
+      - name: Check production build and run lib tests on merged refactor
+        shell: pwsh
+        run: |
+          cargo check --locked --bin aios-database --no-default-features --features ws,gen_model,manifold,project_hd,http_api
+          if ($LASTEXITCODE -ne 0) { throw "aios-database cargo check failed ($LASTEXITCODE)" }
+          ./scripts/check-production-no-legacy.ps1
+          if ($LASTEXITCODE -ne 0) { throw "check-production-no-legacy failed ($LASTEXITCODE)" }
+          cargo test --locked --lib --no-default-features --features ws,gen_model,manifold,project_hd,http_api
+          if ($LASTEXITCODE -ne 0) { throw "aios-database cargo test --lib failed ($LASTEXITCODE)" }
