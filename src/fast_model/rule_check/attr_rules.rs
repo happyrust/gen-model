@@ -684,6 +684,171 @@ pub struct AttrRuleCheckResponse {
 // 通用辅助函数
 // ---------------------------------------------------------------------------
 
+fn is_solid_opening_entry(entry: &RoomItem, attrs: &dyn ElementAttributes) -> bool {
+    const DIRECT_OPENING_NOUNS: &[&str] = &["HOLE", "OPEN", "SLH", "NBOX", "NCYL", "NXTR"];
+    const SOLID_FITTING_NOUNS: &[&str] = &["PFIT", "FIXING", "FIXI", "FITT", "SBFI"];
+    if DIRECT_OPENING_NOUNS.contains(&entry.noun.as_str()) {
+        return true;
+    }
+    if !SOLID_FITTING_NOUNS.contains(&entry.noun.as_str()) {
+        return false;
+    }
+    let text = [
+        attrs.name_of(entry.refno),
+        attrs.attr_string_of(entry.refno, "JGOBJBASE"),
+        attrs.attr_string_of(entry.refno, "DESC"),
+        attrs.attr_string_of(entry.refno, "STEXT"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" ");
+    let u = text.to_ascii_uppercase();
+    text.contains("孔洞")
+        || text.contains("门洞")
+        || text.contains("套管")
+        || u.contains("HOLE")
+        || u.contains("OPEN")
+        || u.contains("SLEEVE")
+}
+
+fn resolve_embedded_plate_type(
+    item: &RoomItem,
+    jgobjbase: Option<&str>,
+    desc: Option<&str>,
+    attrs: &dyn ElementAttributes,
+) -> Option<String> {
+    if let Some(pt) = attrs
+        .attr_string_of(item.refno, "PLATE_TYPE")
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(pt);
+    }
+    // CNPE 2016 项目埋件 UDA 格式：`标准埋件（P）|A|矩形|600*600*25` / `非标埋件（N）|Y2|矩形|700*500*25`
+    if let Some(jg) = jgobjbase
+        && jg.contains("埋件")
+        && let Some(code) = jg.split('|').nth(1).map(str::trim)
+        && !code.is_empty()
+    {
+        return Some(code.to_ascii_uppercase());
+    }
+    if let Some(d) = desc.map(str::trim)
+        && !d.is_empty()
+        && d.len() <= 4
+        && d.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Some(d.to_ascii_uppercase());
+    }
+    attrs
+        .attr_string_of(item.refno, "TYPE")
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty() && s != item.noun.as_str())
+}
+
+/// 若预埋件 `plate` 贴附/嵌入于竖向宿主墙 `wall`（非地面水平埋件且与墙表面接触 ≤5 mm），
+/// 返回预埋件四边到该宿主墙上下标高边与水平端边的最小面内边距（mm）；不属于该墙宿主面时返回 `None`。
+fn host_wall_edge_margin_mm(plate: &Aabb, wall: &RoomItem) -> Option<f64> {
+    const HOST_CONTACT_TOL_MM: f32 = 5.0;
+    const MAX_FLAT_WALL_THICK_MM: f32 = 1500.0;
+
+    if spatial_query::aabb_min_distance(plate, &wall.aabb) > HOST_CONTACT_TOL_MM {
+        return None;
+    }
+    let p_dx = (plate.maxs.x - plate.mins.x).max(0.0);
+    let p_dy = (plate.maxs.y - plate.mins.y).max(0.0);
+    let p_dz = (plate.maxs.z - plate.mins.z).max(0.0);
+    // 水平楼板埋件（Z 向仅为板厚，如 700×500×25）嵌在楼板内，不属于竖墙面埋件
+    if p_dz < p_dx.min(p_dy) * 0.4 {
+        return None;
+    }
+
+    let w = &wall.aabb;
+    let w_dx = (w.maxs.x - w.mins.x).max(0.0);
+    let w_dy = (w.maxs.y - w.mins.y).max(0.0);
+    let w_dz = (w.maxs.z - w.mins.z).max(0.0);
+    if w_dz <= 100.0
+        || plate.mins.z < w.mins.z - HOST_CONTACT_TOL_MM
+        || plate.maxs.z > w.maxs.z + HOST_CONTACT_TOL_MM
+    {
+        return None;
+    }
+
+    let z_margin = ((plate.mins.z - w.mins.z).max(0.0)).min((w.maxs.z - plate.maxs.z).max(0.0)) as f64;
+
+    let min_xy = w_dx.min(w_dy);
+    let max_xy = w_dx.max(w_dy);
+    if min_xy <= MAX_FLAT_WALL_THICK_MM && max_xy > min_xy * 1.5 {
+        let horiz_margin = if w_dx >= w_dy {
+            ((plate.mins.x - w.mins.x).max(0.0)).min((w.maxs.x - plate.maxs.x).max(0.0)) as f64
+        } else {
+            ((plate.mins.y - w.mins.y).max(0.0)).min((w.maxs.y - plate.maxs.y).max(0.0)) as f64
+        };
+        Some(z_margin.min(horiz_margin))
+    } else if wall.noun == "STWALL" {
+        let dx_end = ((plate.mins.x - w.mins.x).max(0.0)).min((w.maxs.x - plate.maxs.x).max(0.0)) as f64;
+        let dy_end = ((plate.mins.y - w.mins.y).max(0.0)).min((w.maxs.y - plate.maxs.y).max(0.0)) as f64;
+        Some(z_margin.min(dx_end.hypot(dy_end)))
+    } else {
+        Some(z_margin)
+    }
+}
+
+fn is_mds_support_container(
+    container_ref: RefU64,
+    container_name: &str,
+    attrs: &dyn ElementAttributes,
+    cache: &mut HashMap<RefU64, bool>,
+) -> bool {
+    if let Some(&cached) = cache.get(&container_ref) {
+        return cached;
+    }
+    let uname = container_name.trim().to_ascii_uppercase();
+    let is_supp = uname.contains("SUPP")
+        || uname.starts_with("/MDS/")
+        || attrs
+            .attr_string_of(container_ref, "PURP")
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("SUPP"));
+    cache.insert(container_ref, is_supp);
+    is_supp
+}
+
+fn is_hvac_support_entry(
+    entry: &RoomItem,
+    attrs: &dyn ElementAttributes,
+    container_cache: &mut HashMap<RefU64, bool>,
+    item_cache: &mut HashMap<RefU64, bool>,
+) -> bool {
+    const DIRECT_SUPPORT_NOUNS: &[&str] = &[
+        "SUPP", "HANG", "HANGER", "ANCI", "REST", "SUPPO", "SUPC", "SNUB", "PCLA",
+    ];
+    const MDS_MEMBER_NOUNS: &[&str] = &[
+        "SCTN", "GENSEC", "PANE", "BOX", "CYLI", "EXTR", "SUBS", "FIXI", "FIXING", "FITT",
+    ];
+    if let Some(&cached) = item_cache.get(&entry.refno) {
+        return cached;
+    }
+    let matched = if DIRECT_SUPPORT_NOUNS.contains(&entry.noun.as_str()) {
+        true
+    } else if entry.noun == "ATTA" {
+        attrs
+            .name_of(entry.refno)
+            .is_some_and(|n| n.to_ascii_uppercase().contains("SUPP"))
+    } else if MDS_MEMBER_NOUNS.contains(&entry.noun.as_str()) {
+        ["STRU", "ZONE", "SITE"].iter().any(|anc_noun| {
+            attrs
+                .ancestor_of_noun(entry.refno, anc_noun)
+                .is_some_and(|(anc_ref, anc_name)| {
+                    is_mds_support_container(anc_ref, &anc_name, attrs, container_cache)
+                })
+        })
+    } else {
+        false
+    };
+    item_cache.insert(entry.refno, matched);
+    matched
+}
+
 fn has_delimited_code(text_upper: &str, code: &str) -> bool {
     let bytes = text_upper.as_bytes();
     let code_bytes = code.as_bytes();
@@ -2199,25 +2364,38 @@ pub fn evaluate_attrs(
                 }
             }
             AttrRuleKind::SupportEmbeddedPlateMargins => {
-                // 电气#38（#278）：支吊架预埋件距孔洞或墙体边缘最小距离（按埋件类型配置表）
+                // 电气#38（#278 / #418）：支吊架预埋件距孔洞或宿主墙体边缘最小距离（按埋件类型配置表）
                 const PLATE_NOUNS: &[&str] =
-                    &["PANE", "BOX", "FIXI", "FITT", "EQUI", "SCOM", "SUBE"];
-                const WALL_OPEN_NOUNS: &[&str] = &[
-                    "WALL", "GWALL", "CWALL", "STWALL", "HOLE", "OPEN", "SLH", "NBOX", "NCYL",
-                ];
-                let targets: Vec<&RoomItem> = entries
+                    &["PANE", "BOX", "FIXI", "FIXING", "FITT", "EQUI", "SCOM", "SUBE"];
+                const HOST_WALL_NOUNS: &[&str] = &["WALL", "GWALL", "CWALL", "STWALL"];
+
+                let openings: Vec<&RoomItem> = entries
                     .iter()
-                    .filter(|e| WALL_OPEN_NOUNS.contains(&e.noun.as_str()))
+                    .filter(|e| is_solid_opening_entry(e, attrs))
                     .collect();
+                let candidate_walls: Vec<&RoomItem> = entries
+                    .iter()
+                    .filter(|e| {
+                        HOST_WALL_NOUNS.contains(&e.noun.as_str())
+                            && e.noun != "CWALL"
+                            && !attrs
+                                .attr_string_of(e.refno, "FUNC")
+                                .is_some_and(|f| f.trim().eq_ignore_ascii_case("RING"))
+                    })
+                    .collect();
+
                 for item in entries
                     .iter()
                     .filter(|e| PLATE_NOUNS.contains(&e.noun.as_str()))
                 {
+                    let jgobjbase = attrs.attr_string_of(item.refno, "JGOBJBASE");
+                    let desc = attrs.attr_string_of(item.refno, "DESC");
                     let text = [
                         attrs.name_of(item.refno),
                         attrs.attr_string_of(item.refno, "SPREF"),
                         attrs.attr_string_of(item.refno, "STEXT"),
-                        attrs.attr_string_of(item.refno, "DESC"),
+                        desc.clone(),
+                        jgobjbase.clone(),
                     ]
                     .into_iter()
                     .flatten()
@@ -2234,10 +2412,8 @@ pub fn evaluate_attrs(
                         continue;
                     }
                     checked_items += 1;
-                    let plate_type = attrs
-                        .attr_string_of(item.refno, "PLATE_TYPE")
-                        .or_else(|| attrs.attr_string_of(item.refno, "TYPE"))
-                        .map(|s| s.trim().to_ascii_uppercase());
+                    let plate_type =
+                        resolve_embedded_plate_type(item, jgobjbase.as_deref(), desc.as_deref(), attrs);
                     let threshold = config
                         .embedded_plate_margins
                         .iter()
@@ -2248,17 +2424,41 @@ pub fn evaluate_attrs(
                         })
                         .map(|e| e.min_margin_mm)
                         .unwrap_or(config.embedded_plate_default_margin_mm);
-                    let nearest = targets
+
+                    let nearest_opening = openings
                         .iter()
                         .filter(|t| t.refno != item.refno)
                         .map(|t| {
                             (
                                 spatial_query::aabb_min_distance(&item.aabb, &t.aabb) as f64,
                                 t.refno,
+                                "孔洞",
                             )
                         })
                         .min_by(|a, b| a.0.total_cmp(&b.0));
-                    if let Some((dist, tgt_ref)) = nearest
+
+                    let nearest_wall_edge = candidate_walls
+                        .iter()
+                        .filter(|w| w.refno != item.refno)
+                        .filter_map(|w| {
+                            host_wall_edge_margin_mm(&item.aabb, w).map(|d| (d, w.refno, "墙体边缘"))
+                        })
+                        .min_by(|a, b| a.0.total_cmp(&b.0));
+
+                    let nearest = match (nearest_opening, nearest_wall_edge) {
+                        (Some(a), Some(b)) => {
+                            if a.0 <= b.0 {
+                                Some(a)
+                            } else {
+                                Some(b)
+                            }
+                        }
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+
+                    if let Some((dist, tgt_ref, kind_label)) = nearest
                         && dist + MEASURE_EPS_MM < threshold
                     {
                         violations.push(AttrViolationJson {
@@ -2271,8 +2471,9 @@ pub fn evaluate_attrs(
                             highlight_color: None,
                             highlight_refnos: vec![item.refno.to_pdms_str(), tgt_ref.to_pdms_str()],
                             detail: format!(
-                                "支吊架预埋件 {} 距墙/孔洞 {} 仅 {:.1} mm < 类型表最小 {:.0} mm",
+                                "支吊架预埋件 {} 距{} {} 仅 {:.1} mm < 类型表最小 {:.0} mm",
                                 item.refno.to_pdms_str(),
+                                kind_label,
                                 tgt_ref.to_pdms_str(),
                                 dist,
                                 threshold
@@ -2391,17 +2592,9 @@ pub fn evaluate_attrs(
                 }
             }
             AttrRuleKind::HvacValveDedicatedSupport => {
-                // 通风#28（#306）：防火阀 VAF、隔离阀 VAI、止回阀 VAN 包围盒外扩 10 mm 内须有支架
-                let supports: Vec<&RoomItem> = entries
-                    .iter()
-                    .filter(|e| {
-                        SUPPORT_NOUNS.contains(&e.noun.as_str())
-                            || (e.noun == "ATTA"
-                                && attrs
-                                    .name_of(e.refno)
-                                    .is_some_and(|n| n.to_ascii_uppercase().contains("SUPP")))
-                    })
-                    .collect();
+                // 通风#28（#306 / #418）：防火阀 VAF、隔离阀 VAI、止回阀 VAN 包围盒外扩 10 mm 内须有支架
+                let mut supp_container_cache: HashMap<RefU64, bool> = HashMap::new();
+                let mut supp_item_cache: HashMap<RefU64, bool> = HashMap::new();
                 for valve in entries
                     .iter()
                     .filter(|e| matches!(e.noun.as_str(), "DAMP" | "VALV"))
@@ -2425,7 +2618,16 @@ pub fn evaluate_attrs(
                         valve.aabb.mins - parry3d::math::Vector::repeat(10.0),
                         valve.aabb.maxs + parry3d::math::Vector::repeat(10.0),
                     );
-                    let supported = supports.iter().any(|s| probe.intersects(&s.aabb));
+                    let supported = entries.iter().any(|cand| {
+                        cand.refno != valve.refno
+                            && probe.intersects(&cand.aabb)
+                            && is_hvac_support_entry(
+                                cand,
+                                attrs,
+                                &mut supp_container_cache,
+                                &mut supp_item_cache,
+                            )
+                    });
                     if !supported {
                         violations.push(AttrViolationJson {
                             source_refno: valve.refno.to_pdms_str(),
@@ -3080,5 +3282,117 @@ mod tests {
             res_blocked.results[0].violations[0].target_refno.as_deref(),
             Some(RefU64(30).to_pdms_str().as_str())
         );
+    }
+
+    #[test]
+    fn elec_038_measures_host_wall_edge_margin_and_ignores_ring_wall_aabb_and_parses_jgobjbase() {
+        let mut st = stub();
+        // 1) 贴装在平直墙中部的非标埋件（距墙四边均 ≥ 500 mm）→ 不应因贴墙接触报 0 mm 假违规
+        st.names.insert(RefU64(1), "/1LR05SS0106N".into());
+        st.attrs.insert((RefU64(1), "DESC"), "非标埋件（N）".into());
+        st.attrs.insert((RefU64(1), "TYPE"), "PANE".into());
+
+        // 2) 贴装在平直墙边角（距墙左端仅 30 mm < 默认 150 mm）→ 报真实墙体边缘违规 30 mm
+        st.names.insert(RefU64(2), "/1LR05SS0199N".into());
+        st.attrs.insert((RefU64(2), "DESC"), "非标埋件（N）".into());
+
+        // 3) 地面水平埋件位于环形墙（FUNC=RING）包围盒下方 20 mm → 不得误报 20 mm
+        st.names.insert(RefU64(3), "/1RS03JJ0016N".into());
+        st.attrs
+            .insert((RefU64(3), "JGOBJBASE"), "非标埋件（N）|Y2|矩形|700*500*25".into());
+        st.attrs.insert((RefU64(20), "FUNC"), "RING".into());
+
+        // 4) CNPE 2016 标准埋件（A 类阈值 50 mm）距实体套管 PFIT 40 mm → 报孔洞违规 40 mm
+        st.names.insert(RefU64(4), "/1RS03VV0200P-2".into());
+        st.attrs
+            .insert((RefU64(4), "JGOBJBASE"), "标准埋件（P）|A|矩形|300*300*25".into());
+        st.names.insert(RefU64(30), "/1RS03TT0073T".into());
+        st.attrs
+            .insert((RefU64(30), "JGOBJBASE"), "套管（T）|Φ150|圆形|186*186*1780".into());
+        // 普通钢结构连接板 FITT（非孔洞）距埋件 4 仅 10 mm，不得误认作孔洞
+        st.names.insert(RefU64(31), "/-RX-CCV-S2008-V1/F1".into());
+
+        let entries = vec![
+            // 平直墙 10：X 向长 5000，Y 向厚 300，Z 高 3000
+            item(10, "STWALL", [0.0, 0.0, 0.0], [5000.0, 300.0, 3000.0]),
+            item(1, "PANE", [2000.0, 275.0, 1000.0], [2300.0, 300.0, 1300.0]),
+            item(2, "PANE", [30.0, 275.0, 1000.0], [330.0, 300.0, 1300.0]),
+            // 环形墙 20：28m×28m 大包围盒，Z=0..3600；地面埋件 3 位于 Z=-45..-20
+            item(20, "WALL", [-28000.0, -28000.0, 0.0], [0.0, 0.0, 3600.0]),
+            item(3, "PANE", [-22824.0, -2399.0, -45.0], [-22124.0, -1899.0, -20.0]),
+            // 标准埋件 4 与套管 PFIT 30（间距 40 mm < A 类 50 mm）及普通 FITT 31
+            item(4, "PANE", [8000.0, 0.0, 0.0], [8300.0, 300.0, 25.0]),
+            item(30, "PFIT", [8340.0, 0.0, -500.0], [8526.0, 186.0, 500.0]),
+            item(31, "FITT", [8000.0, 310.0, 0.0], [8100.0, 410.0, 25.0]),
+        ];
+
+        let res = evaluate_attrs(
+            &RoomSemantics::default(),
+            &entries,
+            Some(&["elec-038".into()]),
+            None,
+            &st,
+            &AttrRuleConfig::default(),
+        );
+        let r = &res.results[0];
+        assert_eq!(r.checked_items, 4);
+        assert_eq!(r.violation_total, 2, "仅墙边过近埋件 2 与距套管过近埋件 4 违规: {:?}", r.violations);
+
+        let v2 = r
+            .violations
+            .iter()
+            .find(|v| v.source_refno == RefU64(2).to_pdms_str())
+            .unwrap();
+        assert!((v2.measured_mm.unwrap() - 30.0).abs() < 1e-3);
+        assert!(v2.detail.contains("距墙体边缘"));
+
+        let v4 = r
+            .violations
+            .iter()
+            .find(|v| v.source_refno == RefU64(4).to_pdms_str())
+            .unwrap();
+        assert!((v4.measured_mm.unwrap() - 40.0).abs() < 1e-3);
+        assert!((v4.threshold_mm.unwrap() - 50.0).abs() < 1e-3);
+        assert!(v4.detail.contains("距孔洞"));
+    }
+
+    #[test]
+    fn hvac_028_recognizes_mds_structural_supports_without_room_volume_false_pass() {
+        let mut st = stub();
+        st.names.insert(RefU64(1), "/1CAM067VAF".into());
+        st.names.insert(RefU64(2), "/1VES525VAF".into());
+
+        // 支架型钢 11 位于 PURP=SUPP 的暖通支吊架 ZONE 下（距风阀 1 为 5 mm ≤ 10 mm）→ 风阀 1 通过
+        st.names.insert(RefU64(11), "/-KX-CAM-S4005-BAR-1".into());
+        st.ancestors.insert(
+            (RefU64(11), "ZONE"),
+            (RefU64(500), "/-KX-CAM-4-HVAC-SUPP".into()),
+        );
+        st.attrs.insert((RefU64(500), "PURP"), "SUPP".into());
+
+        // 房间正体积 PANE 12 虽与风阀 2 相交（0 mm），但属房间 ZONE（PURP=NI）→ 不得误认作支架，风阀 2 仍报缺支架
+        st.ancestors
+            .insert((RefU64(12), "ZONE"), (RefU64(600), "/1RX-RM".into()));
+        st.attrs.insert((RefU64(600), "PURP"), "NI".into());
+
+        let entries = vec![
+            item(1, "DAMP", [0.0, 0.0, 1000.0], [300.0, 800.0, 1900.0]),
+            item(11, "SCTN", [0.0, -60.0, 1000.0], [300.0, -5.0, 1900.0]),
+            item(2, "DAMP", [5000.0, 0.0, 1000.0], [5300.0, 800.0, 1900.0]),
+            item(12, "PANE", [4000.0, -1000.0, 0.0], [7000.0, 2000.0, 3000.0]),
+        ];
+
+        let res = evaluate_attrs(
+            &RoomSemantics::default(),
+            &entries,
+            Some(&["hvac-028".into()]),
+            None,
+            &st,
+            &AttrRuleConfig::default(),
+        );
+        let r = &res.results[0];
+        assert_eq!(r.checked_items, 2);
+        assert_eq!(r.violation_total, 1);
+        assert_eq!(r.violations[0].source_refno, RefU64(2).to_pdms_str());
     }
 }

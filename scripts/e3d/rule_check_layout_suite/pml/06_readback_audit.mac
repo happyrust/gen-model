@@ -1,0 +1,85 @@
+-- ============================================================================
+-- 06_readback_audit.mac
+-- Module: Design (Read-only audit, NO SAVEWORK)
+-- Purpose: Enumerate every created SITE, structural member, piping branch,
+--          component, equipment, walkway BOX, and custom SPCO; print structured
+--          REFNO / NAME / TYPE / OWNER / WVOL / key attributes for verification.
+-- ============================================================================
+ONERROR CONTINUE
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P RC-LAYOUT-06-READBACK-ALIVE
+
+$P === SUMMARY OF CUSTOM SPECS IN DB 250193 ===
+VAR !rcSpcos COLLECT ALL SPCO FOR /RC-LAYOUT-SPEC
+DO !e VALUES !rcSpcos
+  !!CE = !e.dbref()
+  $P [CATA-ITEM]
+  Q REF
+  Q NAME
+  Q TYPE
+  Q CATR
+  Q DETR
+ENDDO
+
+VAR !clSpcos COLLECT ALL SPCO FOR /RC-CL6000-SPEC
+DO !e VALUES !clSpcos
+  !!CE = !e.dbref()
+  $P [CATA-ITEM]
+  Q REF
+  Q NAME
+  Q TYPE
+  Q CATR
+  Q DETR
+ENDDO
+
+$P === SUMMARY OF DESIGN ELEMENTS IN DB 250132 ===
+/SITE-PIPING-AREA01
+OWNER
+VAR !rcSites COLLECT ALL SITE WITH (MATCHWILD(NAME,'/RC-LAYOUT-*')) FOR CE
+Q VAR !rcSites
+
+DO !s VALUES !rcSites
+  !!CE = !s.dbref()
+  $P [SITE-ROOT]
+  Q REF
+  Q NAME
+  Q TYPE
+  Q DBNUM
+  VAR !descendants COLLECT ALL FOR CE
+  DO !d VALUES !descendants
+    !!CE = !d.dbref()
+    !tp = !!CE.type
+    IF (!tp NE 'PLOO' AND !tp NE 'PAVE') THEN
+      $P [DESI-ITEM]
+      Q REF
+      Q NAME
+      Q TYPE
+      Q OWNER
+      Q WVOL
+    ENDIF
+    IF (!tp EQ 'BRAN') THEN
+      Q PSPE
+      Q ISPE
+      Q FLOW
+      Q FUNC
+      Q DESC
+      Q :MDSComment
+      Q HPOS WRT /*
+      Q TPOS WRT /*
+    ENDIF
+    IF (!tp EQ 'ELBO' OR !tp EQ 'FLAN' OR !tp EQ 'FBLI' OR !tp EQ 'PCOM' OR !tp EQ 'VALV' OR !tp EQ 'OLET' OR !tp EQ 'TEE' OR !tp EQ 'INST' OR !tp EQ 'WELD' OR !tp EQ 'ATTA') THEN
+      Q SPRE
+      Q SPSP
+      Q POS WRT /*
+      Q ORI WRT /*
+    ENDIF
+    IF (!tp EQ 'BOX') THEN
+      Q XLEN
+      Q YLEN
+      Q ZLEN
+    ENDIF
+  ENDDO
+ENDDO
+
+$P RC-LAYOUT-06-READBACK-DONE
+ALPHA LOG END

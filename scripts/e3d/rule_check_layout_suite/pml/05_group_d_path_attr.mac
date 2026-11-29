@@ -1,0 +1,345 @@
+-- ============================================================================
+-- 05_group_d_path_attr.mac
+-- Module: Design
+-- Target DB: 250132
+-- Purpose: Group D personnel walkway PATH envelopes & H2 / CL6000 pipe attributes:
+--   * layout-020 (#191): Walkway clearance (no obstacle intersecting PATH BOX)
+--   * layout-027 (#196): Walkway min width >= 600mm
+--   * layout-028 (#197): Walkway min height >= 2200mm
+--   * Edge Trap 1: Compliant walkway BOX resting flush on FLOOR top (Z=0) & STWALL face (Y=40200)
+--   * Edge Trap 2: 45-deg rotated narrow walkway BOX (500x3000x2400 -> world AABB 2474x2474mm)
+--   * layout-030 (#199): Hydrogen pipe forbids short-radius elbow (SR) & socket-weld (SW)
+--   * layout-033 (#200): CL6000 branch fitting restricted to VM OLET CP04E4001-036 (+ TEE trap)
+-- ============================================================================
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P RC-LAYOUT-05-GROUP-D-ALIVE
+
+/SITE-PIPING-AREA01
+OWNER
+!world = !!CE
+
+VAR !oldPathSites COLLECT ALL SITE WITH (NAME EQ '/RC-LAYOUT-D-PATH') FOR CE
+DO !s VALUES !oldPathSites
+  !!CE = !s.dbref()
+  DELETE SITE
+ENDDO
+
+!!CE = !world
+VAR !oldAttrSites COLLECT ALL SITE WITH (NAME EQ '/RC-LAYOUT-D-ATTR') FOR CE
+DO !s VALUES !oldAttrSites
+  !!CE = !s.dbref()
+  DELETE SITE
+ENDDO
+
+-- ============================================================================
+-- D1. Personnel Walkway Envelopes under SITE '/RC-LAYOUT-D-PATH' (contains 'PATH')
+-- Ground slab /RC-FLOOR-PATH-GROUND covers X=600000..614000, Y=40000..50000, top Z=0.
+-- Wall /RC-WALL-PATH covers X=600000..610000, north face Y=40200, Z=0..3500.
+-- ============================================================================
+!!CE = !world
+NEW SITE /RC-LAYOUT-D-PATH
+Q REF
+Q NAME
+NEW ZONE /RC-D-PATH-ZONE
+!pathZone = !!CE
+Q REF
+Q NAME
+
+-- D-01 PASS (800x3000x2400, suspended 10mm above ground Z=0, clear of wall & obstacles)
+!!CE = !pathZone
+NEW EQUI /RC-D-PATH-PASS-EQ
+POS E 602000 N 45000 U 1210 WRT /*
+Q REF
+Q NAME
+NEW BOX /RC-D-PATH-BOX-PASS
+XLEN 800
+YLEN 3000
+ZLEN 2400
+Q REF
+Q NAME
+
+-- D-02 EDGE TRAP 1 (Flush on floor Z=0 and flush against wall Y=40200: 800x3000x2400):
+-- Center (605500, 41700, 1200) -> mins.z=0 touches FLOOR maxs.z=0; mins.y=40200 touches STWALL maxs.y=40200!
+-- Reproduces 100% false positive in parry3d::Aabb::intersects (closed interval <=).
+!!CE = !pathZone
+NEW EQUI /RC-D-PATH-TOUCH-TRAP-EQ
+POS E 605500 N 41700 U 1200 WRT /*
+Q REF
+Q NAME
+NEW BOX /RC-D-PATH-BOX-TOUCH-TRAP
+XLEN 800
+YLEN 3000
+ZLEN 2400
+Q REF
+Q NAME
+
+-- D-03 VIOLATION (layout-020): Compliant-sized walkway (800x3000x2400) pierced by crossing pipe & equipment
+!!CE = !pathZone
+NEW EQUI /RC-D-PATH-BLOCKED-EQ
+POS E 610000 N 45000 U 1210 WRT /*
+Q REF
+Q NAME
+NEW BOX /RC-D-PATH-BOX-BLOCKED
+XLEN 800
+YLEN 3000
+ZLEN 2400
+Q REF
+Q NAME
+
+-- D-04 VIOLATION (layout-027): Narrow walkway 500 x 3000 x 2400 mm (< 600mm; placed at X=618000 clear of slab)
+!!CE = !pathZone
+NEW EQUI /RC-D-PATH-NARROW-EQ
+POS E 618000 N 45000 U 1210 WRT /*
+Q REF
+Q NAME
+NEW BOX /RC-D-PATH-BOX-NARROW
+XLEN 500
+YLEN 3000
+ZLEN 2400
+Q REF
+Q NAME
+
+-- D-05 VIOLATION (layout-028): Low-headroom walkway 800 x 3000 x 2000 mm (< 2200mm; placed at X=621000 clear of slab)
+!!CE = !pathZone
+NEW EQUI /RC-D-PATH-LOW-EQ
+POS E 621000 N 45000 U 1010 WRT /*
+Q REF
+Q NAME
+NEW BOX /RC-D-PATH-BOX-LOW
+XLEN 800
+YLEN 3000
+ZLEN 2000
+Q REF
+Q NAME
+
+-- D-06 EDGE TRAP 2 (layout-027 false negative): 45-deg rotated narrow walkway (500 x 3000 x 2400 mm)!
+-- True width = 500mm < 600mm, but world AABB X/Y extents are both ~2475mm >= 600mm!
+!!CE = !pathZone
+NEW EQUI /RC-D-PATH-DIAG45-TRAP-EQ
+POS E 625000 N 45000 U 1210 WRT /*
+ORI Y IS N 45 E AND Z IS U WRT /*
+Q REF
+Q NAME
+NEW BOX /RC-D-PATH-BOX-DIAG45-TRAP
+XLEN 500
+YLEN 3000
+ZLEN 2400
+Q REF
+Q NAME
+
+-- ============================================================================
+-- D2. Intruder obstacles (for D-03) + Hydrogen (layout-030) + CL6000 (layout-033)
+-- Placed under non-PATH site '/RC-LAYOUT-D-ATTR'
+-- ============================================================================
+!!CE = !world
+NEW SITE /RC-LAYOUT-D-ATTR
+Q REF
+Q NAME
+NEW ZONE /RC-D-OBS-ZONE
+Q REF
+Q NAME
+
+-- Intruding equipment inside /RC-D-PATH-BOX-BLOCKED (610000, 45000)
+NEW EQUI /RC-D-EQUI-INTRUDER
+POS E 610000 N 44500 U 900 WRT /*
+Q REF
+Q NAME
+NEW BOX /RC-D-BOX-INTRUDER
+XLEN 300
+YLEN 300
+ZLEN 600
+Q REF
+Q NAME
+
+/RC-LAYOUT-D-ATTR
+NEW ZONE /RC-D-PIPE-ZONE
+!dPipeZone = !!CE
+Q REF
+Q NAME
+
+-- Intruding pipe crossing through /RC-D-PATH-BOX-BLOCKED
+NEW PIPE /RC-D-PIPE-OBS
+PSPE /A3B
+Q REF
+Q NAME
+NEW BRAN /RC-D-BRAN-INTRUDER
+PSPE /A3B
+HBOR 100
+TBOR 100
+HPOS E 608500 N 45500 U 1500 WRT /*
+TPOS E 611500 N 45500 U 1500 WRT /*
+HDIR E
+TDIR E
+HSTU /A3B/PA100
+Q REF
+Q NAME
+
+NEW VALV /RC-D-VALV-INTRUDER
+SPRE /A3B/VG100
+LSTU /A3B/PA100
+POS E 610000 N 45500 U 1500 WRT /*
+ORI Y IS N AND Z IS U WRT /*
+Q REF
+Q NAME
+
+-- D-07 & D-08: layout-030 (#199 Hydrogen pipe restrictions: no SR elbow, no SW socket-weld)
+!!CE = !dPipeZone
+NEW PIPE /RC-D-PIPE-H2
+PSPE /A3B
+FUNC 'H2-HYDROGEN'
+DESC 'ZD_FLUID=H2'
+Q REF
+Q NAME
+
+-- D-07 VIOLATION: H2 branch carrying short-radius elbow (/RC-LAYOUT-SPEC/ELBO-SR-90-100) + SWF valve (/RC-LAYOUT-SPEC/VALV-SWF-100)
+NEW BRAN /RC-D-BRAN-030-H2-FAIL
+PSPE /A3B
+FUNC 'H2'
+DESC 'ZD_FLUID=H2-HYDROGEN'
+DUTY 'HYDROGEN'
+:MDSComment 'ZD_FLUID=H2-HYDROGEN'
+HBOR 100
+TBOR 100
+HPOS E 601000 N 60000 U 1500 WRT /*
+TPOS E 603500 N 61000 U 1500 WRT /*
+HDIR N
+TDIR E
+HSTU /A3B/PA100
+Q REF
+Q NAME
+
+NEW ELBO /RC-D-ELBO-030-H2-SR-FAIL
+SPRE /RC-LAYOUT-SPEC/ELBO-SR-90-100
+LSTU /A3B/PA100
+SPSP 'ZD_FLUID=H2;SR'
+POS E 601000 N 61000 U 1500 WRT /*
+ORI Y IS E AND Z IS D WRT /*
+Q REF
+Q NAME
+
+NEW VALV /RC-D-VALV-030-H2-SW-FAIL
+SPRE /RC-LAYOUT-SPEC/VALV-SWF-100
+LSTU /A3B/PA100
+SPSP 'ZD_FLUID=H2;ACONN=SWF'
+POS E 602200 N 61000 U 1500 WRT /*
+ORI Y IS N AND Z IS U WRT /*
+Q REF
+Q NAME
+
+-- D-08 PASS: H2 branch carrying long-radius butt-weld elbow (/RC-LAYOUT-SPEC/ELBO-LR-90-100, BWD)
+/RC-D-PIPE-H2
+NEW BRAN /RC-D-BRAN-030-H2-PASS
+PSPE /A3B
+FUNC 'H2'
+DESC 'ZD_FLUID=H2-HYDROGEN'
+DUTY 'HYDROGEN'
+:MDSComment 'ZD_FLUID=H2-HYDROGEN'
+HBOR 100
+TBOR 100
+HPOS E 605000 N 60000 U 1500 WRT /*
+TPOS E 607500 N 61000 U 1500 WRT /*
+HDIR N
+TDIR E
+HSTU /A3B/PA100
+Q REF
+Q NAME
+
+NEW ELBO /RC-D-ELBO-030-H2-LR-PASS
+SPRE /RC-LAYOUT-SPEC/ELBO-LR-90-100
+LSTU /A3B/PA100
+SPSP 'ZD_FLUID=H2;LR;BWD'
+POS E 605000 N 61000 U 1500 WRT /*
+ORI Y IS E AND Z IS D WRT /*
+Q REF
+Q NAME
+
+-- D-09, D-10, D-11: layout-033 (#200 CL6000 branch fitting restricted to VM OLET CP04E4001-036)
+!!CE = !dPipeZone
+NEW PIPE /RC-D-PIPE-CL6000
+PSPE /RC-CL6000-SPEC
+FUNC 'CL6000'
+DESC 'RTEXT=PIPE-CL6000-STD'
+Q REF
+Q NAME
+
+-- D-09 PASS: CL6000 branch with allowed VM non-standard OLET (/RC-CL6000-SPEC/VM-CP04E4001-036)
+NEW BRAN /RC-D-BRAN-033-CL6000-PASS
+PSPE /RC-CL6000-SPEC
+FUNC 'CL6000'
+DESC 'RTEXT=PIPE-CL6000-STD'
+:MDSComment 'RTEXT=PIPE-CL6000-STD'
+HBOR 100
+TBOR 100
+HPOS E 610000 N 61000 U 1500 WRT /*
+TPOS E 612000 N 61000 U 1500 WRT /*
+HDIR E
+TDIR E
+HSTU /RC-CL6000-SPEC/PA100
+Q REF
+Q NAME
+
+NEW OLET /RC-D-OLET-033-VM-CP04E4001-036-PASS
+SPRE /RC-CL6000-SPEC/VM-CP04E4001-036
+LSTU /RC-CL6000-SPEC/PA100
+SPSP 'RTEXT=CL6000;CODE=CP04E4001-036'
+POS E 611000 N 61000 U 1500 WRT /*
+ORI Y IS E AND Z IS U WRT /*
+Q REF
+Q NAME
+
+-- D-10 VIOLATION: CL6000 branch with disallowed socket-weld OLET (/RC-CL6000-SPEC/SOCKOLET-SW-100)
+/RC-D-PIPE-CL6000
+NEW BRAN /RC-D-BRAN-033-CL6000-FAIL
+PSPE /RC-CL6000-SPEC
+FUNC 'CL6000'
+DESC 'RTEXT=PIPE-CL6000-STD'
+:MDSComment 'RTEXT=PIPE-CL6000-STD'
+HBOR 100
+TBOR 100
+HPOS E 613000 N 61000 U 1500 WRT /*
+TPOS E 615000 N 61000 U 1500 WRT /*
+HDIR E
+TDIR E
+HSTU /RC-CL6000-SPEC/PA100
+Q REF
+Q NAME
+
+NEW OLET /RC-D-OLET-033-SOCKOLET-FAIL
+SPRE /RC-CL6000-SPEC/SOCKOLET-SW-100
+LSTU /RC-CL6000-SPEC/PA100
+SPSP 'RTEXT=CL6000;SOCKOLET-SW'
+POS E 614000 N 61000 U 1500 WRT /*
+ORI Y IS E AND Z IS U WRT /*
+Q REF
+Q NAME
+
+-- D-11 EDGE TRAP: CL6000 branch with standard equal butt-weld TEE (/RC-CL6000-SPEC/TEE-STD-100)
+-- Falsely flagged in 39f3e731d because BRANCH_FITTING_NOUNS includes "TEE" and demands CP04E4001-036!
+/RC-D-PIPE-CL6000
+NEW BRAN /RC-D-BRAN-033-CL6000-TEE-TRAP
+PSPE /RC-CL6000-SPEC
+FUNC 'CL6000'
+DESC 'RTEXT=PIPE-CL6000-STD'
+:MDSComment 'RTEXT=PIPE-CL6000-STD'
+HBOR 100
+TBOR 100
+HPOS E 616000 N 61000 U 1500 WRT /*
+TPOS E 618000 N 61000 U 1500 WRT /*
+HDIR E
+TDIR E
+HSTU /RC-CL6000-SPEC/PA100
+Q REF
+Q NAME
+
+NEW TEE /RC-D-TEE-033-STD-TRAP
+SPRE /RC-CL6000-SPEC/TEE-STD-100
+LSTU /RC-CL6000-SPEC/PA100
+SPSP 'RTEXT=CL6000;STD-TEE'
+POS E 617000 N 61000 U 1500 WRT /*
+ORI Y IS N AND Z IS U WRT /*
+Q REF
+Q NAME
+
+SAVEWORK 'RC layout suite 05_group_d_path_attr: Group D cases in db 250132'
+$P RC-LAYOUT-05-GROUP-D-DONE
+ALPHA LOG END
