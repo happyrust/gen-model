@@ -360,6 +360,10 @@ async fn main() -> anyhow::Result<()> {
                     )
                 },
             );
+            let mesh =
+                aios_database::fast_model::mesh_coplanar_clean::clean_coplanar_mesh_if_enabled(
+                    mesh,
+                );
             let mesh_id = mesh_identity(&mesh);
             let mesh_path = args.mesh_dir.join(format!("{mesh_id}.mesh"));
             if write_and_verify_mesh(&mesh_path, &mesh)? {
