@@ -143,6 +143,6 @@ mod tests {
         #[cfg(windows)]
         assert!(check_path("D:\\AVEVA\\Projects").is_ok());
         #[cfg(not(windows))]
-        assert!(check_path("/data/e3d").is_ok());
+        assert!(check_path("/opt/aveva/projects").is_ok());
     }
 }

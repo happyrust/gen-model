@@ -216,7 +216,9 @@ pub async fn apply_cata_neg_boolean_manifold(
                     {
                         let new_id = g.refno.hash_with_another_refno(bg[0]);
                         let final_manifold = subtract_negatives(pos_manifold, &neg_manifolds);
-                        let mesh = manifold_to_plant_mesh(&final_manifold);
+                        let mesh = crate::fast_model::mesh_coplanar_clean::clean_coplanar_mesh_if_enabled(
+                            manifold_to_plant_mesh(&final_manifold),
+                        );
                         // 与设计路径同一条 T025 门：差集为空不落盘、不写 inst_geo，
                         // 标记 bad_bool 出声，禁止空网格顶掉可见几何。
                         if mesh.indices.len() < 3 || mesh.vertices.len() < 3 {
@@ -527,7 +529,9 @@ pub async fn apply_insts_boolean_manifold_single(
                                         subtract_negatives(pos_manifold, &neg_manifolds);
                                     #[cfg(feature = "debug_model")]
                                     dbg!(final_manifold.num_tri());
-                                    let mesh = manifold_to_plant_mesh(&final_manifold);
+                                    let mesh = crate::fast_model::mesh_coplanar_clean::clean_coplanar_mesh_if_enabled(
+                                        manifold_to_plant_mesh(&final_manifold),
+                                    );
                                     // T025 / ADR-029 决策 3：空差集是失败不是结果——不写盘、
                                     // 不覆盖 booled_id，标记 bad_bool 出声，禁止渲染端悄悄少件。
                                     if mesh.indices.len() < 3 || mesh.vertices.len() < 3 {

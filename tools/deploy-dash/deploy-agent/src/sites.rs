@@ -2020,9 +2020,20 @@ loopback_only = false
     #[test]
     fn a_site_folder_path_that_would_be_too_long_is_refused_before_anything_is_written() {
         let base = temp_root("long");
-        // 安装根的路径正好长到：再加上 `\sites\新站` 就到上限
-        let pad = MAX_SITE_PATH_CHARS - path_chars(&base) - 1 - "\\sites\\新站".encode_utf16().count();
-        let root = base.join("d".repeat(pad));
+        // 安装根的路径正好长到：再加上 `\sites\新站` 就到上限；按多级子目录拼，避免单段目录名在 ext4 上超 255 字节
+        let target_root_len = MAX_SITE_PATH_CHARS - "\\sites\\新站".encode_utf16().count();
+        let mut root = base.clone();
+        while path_chars(&root) < target_root_len {
+            let rem = target_root_len - path_chars(&root) - 1;
+            let seg_len = if rem <= 40 {
+                rem
+            } else if rem == 41 {
+                39
+            } else {
+                40
+            };
+            root = root.join("深".repeat(seg_len));
+        }
         std::fs::create_dir_all(&root).unwrap();
         package_into(&root);
         let before = snapshot(&root);

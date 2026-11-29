@@ -189,10 +189,52 @@ pub(super) async fn durable_model_records_of_root(
     Ok(records)
 }
 
+/// 冷读时要让开的根（GitHub #407）：这些根在进程内投影里有回执，名下的记录由投影那一份带出来，库上的行不读。
+///
+/// `/model/records` 在允许回读的内存路由上按上级节点（ZONE / SITE）取数时，节点名下只有一部分根有回执：有回执的根读
+/// 投影，其余的读库上的行（[`durable_model_records_outside`]）。两边按这同一份根的清单分，所以每条记录恰好一遍。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShadowedRoots {
+    packed: std::collections::BTreeSet<i64>,
+}
+
+impl ShadowedRoots {
+    pub fn new(roots: impl IntoIterator<Item = e3d_io::refno::RefNo>) -> Self {
+        Self {
+            packed: roots
+                .into_iter()
+                .map(crate::fast_model::model_memory_store::packed_refno)
+                .collect(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.packed.is_empty()
+    }
+
+    /// 这一行在不在某个要让开的根名下：行挂的构件（`in`）就是这样的根，或者祖先链 `anc` 里有。两样都看：
+    /// `anc` 缺失的历史行只有 `in` 说得出归属（与 [`durable_scope_reads`] 的两路同理）。
+    fn covers(&self, inst: &GeomInstQuery, anc: &[i64]) -> bool {
+        self.packed.contains(&(inst.refno.refno().0 as i64))
+            || anc.iter().any(|packed| self.packed.contains(packed))
+    }
+
+    /// 续读缓存的键的一半：同一个节点、同一批要让开的根，翻页才接着上次读；这批根变了就是另一个序列，从头读。
+    /// 不为 0——0 留给不让开任何根的整根读法。
+    fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.packed.hash(&mut hasher);
+        hasher.finish().max(1)
+    }
+}
+
 /// 冷读回来的一行：记录本体 + 管身三格（只有 `tubi_relate` 有）。
 struct DurableRow {
     inst: GeomInstQuery,
     meta: TubeColumns,
+    /// 这一行的祖先链 `anc`。只有要按根让开时才读（[`ShadowedRoots`]），别的读法不带这一格，是空的。
+    anc: Vec<i64>,
 }
 
 /// 冷读一页里的一行在库端的形状（[`durable_page_sql`] 外层那一句的投影）。
@@ -210,6 +252,9 @@ struct DurablePageRow {
     tube_to: Option<String>,
     #[serde(default)]
     tube_ordinal: Option<u32>,
+    /// 祖先链。只有 [`durable_page_sql_with`] 的 `with_anc` 打开时语句才投出这一格。
+    #[serde(default)]
+    anc: Option<Vec<i64>>,
     row: GeomInstQuery,
 }
 
@@ -260,7 +305,7 @@ async fn read_durable_in_chunks_with(
     let mut out: Vec<DurableRow> = Vec::new();
     let mut cursor: Option<Thing> = None;
     loop {
-        let page = read_durable_page(db, root, table, cursor.as_ref(), chunk, flat).await?;
+        let page = read_durable_page(db, root, table, cursor.as_ref(), chunk, flat, false).await?;
         out.extend(page.rows);
         match page.next {
             Some(next) => cursor = Some(next),
@@ -281,15 +326,17 @@ async fn read_durable_page(
     cursor: Option<&Thing>,
     limit: usize,
     flat: bool,
+    with_anc: bool,
 ) -> anyhow::Result<DurablePage> {
     let literal = cursor.map(Thing::to_string);
-    let sql = durable_page_sql(
+    let sql = durable_page_sql_with(
         table,
         root.refno().0,
         &root.to_pe_key(),
         literal.as_deref(),
         limit,
         flat,
+        with_anc,
     );
     let mut response = db.query(sql).await?.check()?;
     let wire: Vec<DurablePageRow> = response.take(0)?;
@@ -308,6 +355,7 @@ async fn read_durable_page(
                 tube_to: row.tube_to,
                 tube_ordinal: row.tube_ordinal,
             },
+            anc: row.anc.unwrap_or_default(),
         })
         .collect();
     Ok(DurablePage { rows, next })
@@ -407,8 +455,14 @@ impl DurableProgress {
     }
 }
 
-fn durable_windows() -> &'static StdMutex<HashMap<u64, std::sync::Arc<Mutex<DurableProgress>>>> {
-    static SLOTS: OnceLock<StdMutex<HashMap<u64, std::sync::Arc<Mutex<DurableProgress>>>>> = OnceLock::new();
+/// 续读缓存的键：`(节点, 要让开的根的指纹)`。整根读法（不让开任何根）的指纹是 0，与让开根的读法不共用进度。
+type DurableWindowKey = (u64, u64);
+
+fn durable_windows(
+) -> &'static StdMutex<HashMap<DurableWindowKey, std::sync::Arc<Mutex<DurableProgress>>>> {
+    static SLOTS: OnceLock<
+        StdMutex<HashMap<DurableWindowKey, std::sync::Arc<Mutex<DurableProgress>>>>,
+    > = OnceLock::new();
     SLOTS.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
@@ -432,7 +486,24 @@ async fn durable_model_records_window_with(
     chunk: usize,
     flat: bool,
 ) -> anyhow::Result<RecordWindow> {
-    let key = root.refno().0;
+    durable_window(db, root, None, skip, limit, chunk, flat).await
+}
+
+/// 按窗口冷读的本体。`shadowed` 给了就让开这些根名下的行（[`ShadowedRoots`]）：窗口按让开之后剩下的行数，
+/// 一页让开得所剩无几就接着读下一页，直到凑够或读到头。
+async fn durable_window(
+    db: &Surreal<Any>,
+    root: RefnoEnum,
+    shadowed: Option<&ShadowedRoots>,
+    skip: usize,
+    limit: usize,
+    chunk: usize,
+    flat: bool,
+) -> anyhow::Result<RecordWindow> {
+    let key = (
+        root.refno().0,
+        shadowed.map_or(0, ShadowedRoots::fingerprint),
+    );
     let slot = {
         let mut map = durable_windows().lock().expect("durable record windows");
         if map.len() > 16 && !map.contains_key(&key) {
@@ -448,7 +519,7 @@ async fn durable_model_records_window_with(
     }
     let target = skip.saturating_add(limit);
     while progress.records.len() < target && !progress.finished() {
-        pull_durable_chunk(db, root, &mut progress, chunk, flat).await?;
+        pull_durable_chunk(db, root, &mut progress, chunk, flat, shadowed).await?;
     }
     let finished = progress.finished();
     let (start, end, skip_consumed, more) =
@@ -459,13 +530,18 @@ async fn durable_model_records_window_with(
 
 /// 往续读缓存里再读库上的一页：先把 `inst_relate` 读到头，再读 `tubi_relate`。
 /// 进度只在一页读成之后才往前挪——读失败的那一页不留痕，换一条连接重读是安全的（`model_read_pool`）。
+///
+/// `shadowed` 给了就把这些根名下的行让开（[`ShadowedRoots`]）：翻页的游标照旧按库上读到的最后一行走，让开的只是
+/// 放进缓存的那一步；管身的序号先按读到的全部行补好再让开，留下的行拿到的序号与不让开时相同。
 async fn pull_durable_chunk(
     db: &Surreal<Any>,
     root: RefnoEnum,
     progress: &mut DurableProgress,
     chunk: usize,
     flat: bool,
+    shadowed: Option<&ShadowedRoots>,
 ) -> anyhow::Result<()> {
+    let covered = |row: &DurableRow| shadowed.is_some_and(|roots| roots.covers(&row.inst, &row.anc));
     if !progress.inst_done {
         let page = read_durable_page(
             db,
@@ -474,14 +550,18 @@ async fn pull_durable_chunk(
             progress.inst_cursor.as_ref(),
             chunk,
             flat,
+            shadowed.is_some(),
         )
         .await?;
-        progress
-            .records
-            .extend(page.rows.into_iter().map(|row| ModelRecord {
-                inst: row.inst,
-                tube: None,
-            }));
+        progress.records.extend(
+            page.rows
+                .into_iter()
+                .filter(|row| !covered(row))
+                .map(|row| ModelRecord {
+                    inst: row.inst,
+                    tube: None,
+                }),
+        );
         match page.next {
             Some(next) => progress.inst_cursor = Some(next),
             None => progress.inst_done = true,
@@ -498,10 +578,15 @@ async fn pull_durable_chunk(
         progress.tubi_cursor.as_ref(),
         chunk,
         flat,
+        shadowed.is_some(),
     )
     .await?;
     for row in page.rows {
+        let skip = covered(&row);
         let tube = tube_identity(&mut progress.tube_seen, &row.inst, row.meta);
+        if skip {
+            continue;
+        }
         progress.records.push(ModelRecord {
             inst: row.inst,
             tube,
@@ -512,6 +597,52 @@ async fn pull_durable_chunk(
         None => progress.tubi_done = true,
     }
     Ok(())
+}
+
+/// 库上 `node` 名下、不在 `shadowed` 这些根名下的全部行（GitHub #407），顺序与整根冷读相同（`inst_relate` 先、
+/// `tubi_relate` 后，各按记录 id）。不看投影：让开哪些根由调用方定，这样读投影的那一半与读库的这一半按同一份清单分。
+pub async fn durable_model_records_outside(
+    db: &Surreal<Any>,
+    node: RefnoEnum,
+    shadowed: &ShadowedRoots,
+) -> anyhow::Result<Vec<ModelRecord>> {
+    durable_model_records_outside_with(db, node, shadowed, DURABLE_READ_CHUNK, flat_read()).await
+}
+
+/// [`durable_model_records_outside`] 的本体；库上一页多少条与读法明给，单测好用几行一页把翻页走一遍。
+async fn durable_model_records_outside_with(
+    db: &Surreal<Any>,
+    node: RefnoEnum,
+    shadowed: &ShadowedRoots,
+    chunk: usize,
+    flat: bool,
+) -> anyhow::Result<Vec<ModelRecord>> {
+    let mut progress = DurableProgress::default();
+    while !progress.finished() {
+        pull_durable_chunk(db, node, &mut progress, chunk, flat, Some(shadowed)).await?;
+    }
+    Ok(progress.records)
+}
+
+/// [`durable_model_records_outside`] 的一个窗口，续读规则同 [`durable_model_records_window`]：`skip == 0` 从库上重新读，
+/// `skip > 0` 接着上次的游标往后读。要让开的根变了（两页之间有根新拿到回执或被逐出）就是另一个序列，从头读到这一窗。
+pub async fn durable_model_records_outside_window(
+    db: &Surreal<Any>,
+    node: RefnoEnum,
+    shadowed: &ShadowedRoots,
+    skip: usize,
+    limit: usize,
+) -> anyhow::Result<RecordWindow> {
+    durable_window(
+        db,
+        node,
+        Some(shadowed),
+        skip,
+        limit,
+        DURABLE_READ_CHUNK,
+        flat_read(),
+    )
+    .await
 }
 
 /// 投影里有回执就从内存切窗口；没有就按页冷读。两种都不把整根读完再丢掉前面的页。
@@ -708,15 +839,36 @@ fn durable_page_sql(
     limit: usize,
     flat: bool,
 ) -> String {
-    let (projection, tube_columns) = match table {
+    durable_page_sql_with(table, packed, owner, cursor, limit, flat, false)
+}
+
+/// [`durable_page_sql`] 的本体。`with_anc` 时每行多投出祖先链 `anc`（按根让开时用，[`ShadowedRoots`]，GitHub #407）：
+/// 两路的谓词、截页与排序一个字不动，只是投影多一格——让开在读回来之后做，不写进 WHERE（要让开的根可以有几千个，
+/// 写成 `anc CONTAINSNONE […]` 每行都要比一遍）。不带时与原来逐字相同。
+fn durable_page_sql_with(
+    table: DurableTable,
+    packed: u64,
+    owner: &str,
+    cursor: Option<&str>,
+    limit: usize,
+    flat: bool,
+    with_anc: bool,
+) -> String {
+    let (mut projection, tube_columns) = match table {
         DurableTable::InstRelate => (inst_projection_for(owner, flat), ""),
         DurableTable::TubiRelate => (tubi_projection(owner), ", tube_from, tube_to, tube_ordinal"),
+    };
+    let anc_column = if with_anc {
+        projection.push_str(", anc");
+        ", anc"
+    } else {
+        ""
     };
     // 游标谓词排在哪儿见 [`durable_scope_reads_from`]。
     let [by_anc, by_owner] =
         durable_scope_reads_from(table.name(), &projection, packed, owner, cursor, flat);
     format!(
-        "SELECT record_order AS rid{tube_columns}, $this AS row \
+        "SELECT record_order AS rid{tube_columns}{anc_column}, $this AS row \
          FROM array::union(({by_anc} LIMIT {limit}), ({by_owner} LIMIT {limit})) \
          ORDER BY rid LIMIT {limit}"
     )
@@ -1772,6 +1924,205 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// GitHub #407：按根让开时语句只多投一格 `anc`——两路的投影各一处、外层一处，谓词、截页、排序一个字不动；
+    /// 不让开时与原来逐字相同（原有的读法不多读这一格）。
+    #[test]
+    fn telling_rows_apart_by_root_only_adds_the_anc_column() {
+        for table in [super::DurableTable::InstRelate, super::DurableTable::TubiRelate] {
+            for flat in [true, false] {
+                for cursor in [None, Some("inst_relate:x")] {
+                    let plain = super::durable_page_sql(table, 42, "pe:⟨1_2⟩", cursor, 7, flat);
+                    assert_eq!(
+                        super::durable_page_sql_with(table, 42, "pe:⟨1_2⟩", cursor, 7, flat, false),
+                        plain
+                    );
+                    let with_anc =
+                        super::durable_page_sql_with(table, 42, "pe:⟨1_2⟩", cursor, 7, flat, true);
+                    assert_eq!(with_anc.matches(", anc").count(), 3, "{with_anc}");
+                    assert_eq!(with_anc.replace(", anc", ""), plain);
+                    assert!(
+                        with_anc.contains(", anc, $this AS row"),
+                        "外层把祖先链单独投出来: {with_anc}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// GitHub #407：库上一个上级节点名下、让开有回执的根之后余下的行。夹具：节点名下三根 A / B / C，A、B 各三条构件行，
+    /// 三根各一条分支的管身；A 自己的几何是 `anc` 里没有 A 的历史形态（只有 `in` 说得出它是 A 的）；节点自己也有一条几何。
+    /// 让开 A、C：只剩 B 的行与节点自己那一条，顺序与整读相同；几行一页、按窗口翻都与一次读完逐条相同（一页全被让开时
+    /// 接着读下一页）；一根都不让开时与整根冷读逐条相同。
+    #[tokio::test]
+    async fn rows_under_shadowed_roots_are_left_out_of_a_durable_read() {
+        use super::ShadowedRoots;
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test")
+            .use_db("outside_shadowed_roots")
+            .await
+            .unwrap();
+        db.query(crate::fast_model::pdms_inst::INST_RELATE_INDEX_SQL)
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let node: aios_core::RefnoEnum = "24384_90000".into();
+        let root_a: aios_core::RefnoEnum = "24384_91000".into();
+        let root_b: aios_core::RefnoEnum = "24384_92000".into();
+        let root_c: aios_core::RefnoEnum = "24384_93000".into();
+        let (n, a, b, c) = (
+            node.refno().0,
+            root_a.refno().0,
+            root_b.refno().0,
+            root_c.refno().0,
+        );
+        let (n_key, a_key) = (node.to_pe_key(), root_a.to_pe_key());
+        db.query(format!(
+            r#"
+          CREATE aabb:box SET d={{mins:[0,0,0],maxs:[1,1,1]}};
+          CREATE trans:world SET d={{translation:[0,0,0],rotation:[0,0,0,1],scale:[1,1,1]}};
+          -- A、B 名下各三条构件行，祖先链是「自身 → 根 → 节点」
+          FOR $i IN 0..3 {{
+            LET $ka = 'a' + <string> $i;
+            CREATE type::thing('inst_relate', $ka) SET in = type::thing('pe', '24384_9110' + <string> $i),
+              anc = [7, {a}, {n}], aabb = aabb:box, world_trans = trans:world, generic = 'BOX', booled_id = $ka;
+            LET $kb = 'b' + <string> $i;
+            CREATE type::thing('inst_relate', $kb) SET in = type::thing('pe', '24384_9210' + <string> $i),
+              anc = [8, {b}, {n}], aabb = aabb:box, world_trans = trans:world, generic = 'BOX', booled_id = $kb;
+          }};
+          -- A 自己的几何：`anc` 里没有 A，只有 `in` 说得出它是 A 的
+          CREATE inst_relate:a_own SET in = {a_key}, anc = [{n}],
+            aabb = aabb:box, world_trans = trans:world, generic = 'EQUI', booled_id = 'a_own';
+          -- 节点自己的几何
+          CREATE inst_relate:n_own SET in = {n_key}, anc = [{n}],
+            aabb = aabb:box, world_trans = trans:world, generic = 'ZONE', booled_id = 'n_own';
+          -- 管身：A 名下两段、B 名下三段、C 名下两段
+          FOR $s IN 0..2 {{
+            CREATE type::thing('tubi_relate', [pe:⟨24384_911⟩, $s]) SET in = pe:⟨24384_911⟩,
+              out = type::thing('inst_geo', 'ta_' + <string> $s), anc = [9, {a}, {n}],
+              aabb = aabb:box, world_trans = trans:world, leave = pe:⟨24384_1⟩, arrive = pe:⟨24384_2⟩;
+            CREATE type::thing('tubi_relate', [pe:⟨24384_931⟩, $s]) SET in = pe:⟨24384_931⟩,
+              out = type::thing('inst_geo', 'tc_' + <string> $s), anc = [9, {c}, {n}],
+              aabb = aabb:box, world_trans = trans:world, leave = pe:⟨24384_1⟩, arrive = pe:⟨24384_2⟩;
+          }};
+          FOR $s IN 0..3 {{
+            CREATE type::thing('tubi_relate', [pe:⟨24384_921⟩, $s]) SET in = pe:⟨24384_921⟩,
+              out = type::thing('inst_geo', 'tb_' + <string> $s), anc = [9, {b}, {n}],
+              aabb = aabb:box, world_trans = trans:world, leave = pe:⟨24384_1⟩, arrive = pe:⟨24384_2⟩;
+          }};
+        "#
+        ))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+
+        let tag = |record: &super::ModelRecord| record.inst.insts[0].geo_hash.clone();
+        let to_refno = |root: aios_core::RefnoEnum| {
+            let packed = root.refno().0;
+            e3d_io::refno::RefNo::new((packed >> 32) as u32, packed as u32)
+        };
+        let whole: Vec<String> = super::durable_model_records_of_root(&db, node)
+            .await
+            .unwrap()
+            .iter()
+            .map(tag)
+            .collect();
+        assert_eq!(
+            whole,
+            [
+                "a0", "a1", "a2", "a_own", "b0", "b1", "b2", "n_own", "ta_0", "ta_1", "tb_0",
+                "tb_1", "tb_2", "tc_0", "tc_1"
+            ],
+            "整读：节点名下三根的行都在"
+        );
+
+        let shadowed = ShadowedRoots::new([to_refno(root_a), to_refno(root_c)]);
+        let want = ["b0", "b1", "b2", "n_own", "tb_0", "tb_1", "tb_2"];
+        for (chunk, flat) in [(1, true), (2, false), (3, true), (5, true), (100, false)] {
+            let records =
+                super::durable_model_records_outside_with(&db, node, &shadowed, chunk, flat)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                records.iter().map(tag).collect::<Vec<_>>(),
+                want,
+                "让开 A、C：只剩 B 的行与节点自己那一条；一页 {chunk} 行，flat={flat}"
+            );
+            assert_eq!(
+                records
+                    .iter()
+                    .filter_map(|record| record.tube.as_ref().map(|tube| tube.ordinal))
+                    .collect::<Vec<_>>(),
+                [0, 1, 2],
+                "留下的管身序号照旧从 0 数"
+            );
+            assert!(
+                records
+                    .iter()
+                    .all(|record| record.inst.owner == node),
+                "`owner` 仍是问的那个节点，与整读同口径"
+            );
+            for window in [1, 2, 100] {
+                let mut paged = Vec::new();
+                let mut finished = false;
+                for _ in 0..(want.len() + 2) {
+                    let page = super::durable_window(
+                        &db,
+                        node,
+                        Some(&shadowed),
+                        paged.len(),
+                        window,
+                        chunk,
+                        flat,
+                    )
+                    .await
+                    .unwrap();
+                    assert!(page.rows.len() <= window);
+                    paged.extend(page.rows.iter().map(tag));
+                    if !page.more {
+                        finished = true;
+                        break;
+                    }
+                }
+                assert!(finished, "按窗口翻得完：一页 {chunk} 行、一窗 {window} 行");
+                assert_eq!(paged, want, "按窗口，一页 {chunk} 行、一窗 {window} 行，flat={flat}");
+            }
+        }
+
+        // 只让开 B：A 自己那条历史形态的行留着（它不在 B 名下）。
+        let only_b = ShadowedRoots::new([to_refno(root_b)]);
+        assert_eq!(
+            super::durable_model_records_outside_with(&db, node, &only_b, 4, true)
+                .await
+                .unwrap()
+                .iter()
+                .map(tag)
+                .collect::<Vec<_>>(),
+            ["a0", "a1", "a2", "a_own", "n_own", "ta_0", "ta_1", "tc_0", "tc_1"]
+        );
+        // 一根都不让开：与整根冷读逐条相同。
+        let nothing = ShadowedRoots::default();
+        assert!(nothing.is_empty() && !shadowed.is_empty());
+        assert_eq!(
+            super::durable_model_records_outside_with(&db, node, &nothing, 4, true)
+                .await
+                .unwrap()
+                .iter()
+                .map(tag)
+                .collect::<Vec<_>>(),
+            whole
+        );
+        // 续读缓存的键：要让开的根不同就是不同的序列；与不让开的整根读法（指纹 0）也不共用。
+        assert_ne!(shadowed.fingerprint(), only_b.fingerprint());
+        assert_ne!(nothing.fingerprint(), 0);
+        assert_eq!(
+            shadowed.fingerprint(),
+            ShadowedRoots::new([to_refno(root_c), to_refno(root_a)]).fingerprint(),
+            "指纹与给的顺序无关"
+        );
     }
 
     /// `/model/records` 的直段元数据（方案 B T2）：管身行的 `leave` / `arrive` / `route_ordinal` 折成记录一级的 `tube{ordinal, from, to}`；

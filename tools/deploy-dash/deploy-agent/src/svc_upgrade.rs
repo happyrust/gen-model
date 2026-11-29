@@ -2582,6 +2582,7 @@ function Stop-Stack($m, $c) { $ex = New-Object System.Exception -ArgumentList $m
 
     /// 四个服务都在跑、都是本套的假 stack.ps1：真正的停和起记进 seq.log；
     /// 装着的 rs-server.exe 里带 BAD 字样时 rs-server 起不来（当作推了个坏包）。
+    #[cfg(windows)]
     fn write_fake_running_stack(root: &Path) {
         fs::write(root.join("stack.toml"), "[database]\n[backend]\n[rs_server]\n[frontend]\n").unwrap();
         let fake_ps1 = r#"param([string]$Mode = '')
