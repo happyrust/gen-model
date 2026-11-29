@@ -190,6 +190,7 @@ load_config() {
         for key in frontend.root frontend.port frontend.exe; do cfg_has "$key" || die 2 "配置里缺 [frontend] ${key#*.}（不想带前端就写 enabled = false）"; done
     fi
 
+    INIT_DBNUMS=$(cfg init.dbnums)
     INIT_AUTO_NEW=$(cfg init.auto_new false)
     INIT_ON_NODE=$(cfg init.on_node_generate false)
     PROTECT_PORTS=$(cfg guard.protect_ports)
@@ -198,6 +199,7 @@ load_config() {
     MIN_FREE_GB=$(cfg guard.min_commit_free_gb 0)
     T_DATABASE=$(cfg timeouts.database_sec 30); T_BACKEND=$(cfg timeouts.backend_sec 180)
     T_FRONTEND=$(cfg timeouts.frontend_sec 90); T_STOP=$(cfg timeouts.stop_sec 30); T_ESSENTIAL=$(cfg timeouts.essential_sec 300)
+    T_STORAGE_VER=$(cfg timeouts.storage_version_sec 180); T_INIT=$(cfg timeouts.init_sec 600)
 
     JQ="$ROOT/bin/jq"; [[ -x "$JQ" ]] || JQ=$(command -v jq 2>/dev/null || true)
 }
@@ -265,6 +267,15 @@ http_get() {
     if (( HTTP_STATUS == 0 )); then HTTP_ERROR='连不上或超时'; elif (( HTTP_STATUS >= 400 )); then HTTP_ERROR="HTTP $HTTP_STATUS"; fi
     (( HTTP_STATUS >= 200 && HTTP_STATUS < 400 ))
 }
+http_post() {
+    local url="$1" body='{}' timeout="${3:-30}" body_file; (( $# >= 2 )) && body="$2"; body_file=$(mktemp "${TMPDIR:-/tmp}/stack-http.XXXXXX")
+    HTTP_STATUS=$(curl -s --noproxy '*' -m "$timeout" -X POST -H 'Content-Type: application/json' --data-raw "$body" -o "$body_file" -w '%{http_code}' "$url" 2>/dev/null) || true
+    HTTP_BODY=$(cat "$body_file" 2>/dev/null); rm -f "$body_file"
+    [[ "$HTTP_STATUS" =~ ^[0-9]+$ ]] || HTTP_STATUS=0
+    HTTP_ERROR=''
+    if (( HTTP_STATUS == 0 )); then HTTP_ERROR='连不上或超时'; elif (( HTTP_STATUS >= 400 )); then HTTP_ERROR="HTTP $HTTP_STATUS"; fi
+    (( HTTP_STATUS >= 200 && HTTP_STATUS < 400 ))
+}
 # 从一段 JSON 里取一个值（jq 的路径写法）。不是 JSON、或没有这个值，回空串。
 json_get() { printf '%s' "$1" | "$JQ" -r "$2 // empty" 2>/dev/null; }
 is_json() { printf '%s' "$1" | "$JQ" -e 'type == "object"' >/dev/null 2>&1; }
@@ -283,11 +294,49 @@ state_write() {
         && mv "$STATE_FILE.tmp" "$STATE_FILE"
 }
 state_record() {
-    local name="$1" pid="$2" log="$3"
-    state_write '.services[$name] = {exe: $exe, marker: "", pid: ($pid | tonumber), startedAt: $started, log: $log, wrapperTicks: "", wrapperPid: 0, startTicks: $ticks, adopted: "", port: ($port | tonumber)}' \
-        --arg name "$name" --arg exe "$(proc_exe "$pid")" --arg pid "$pid" --arg started "$(proc_started_at "$pid")" --arg log "$log" --arg ticks "$(proc_start_ticks "$pid")" --arg port "$(service_port "$name")"
+    local name="$1" pid="$2" log="$3" adopted="${4-}"
+    state_write '.services[$name] = {exe: $exe, marker: "", pid: ($pid | tonumber), startedAt: $started, log: $log, wrapperTicks: "", wrapperPid: 0, startTicks: $ticks, adopted: $adopted, port: ($port | tonumber)}' \
+        --arg name "$name" --arg exe "$(proc_exe "$pid")" --arg pid "$pid" --arg started "$(proc_started_at "$pid")" --arg log "$log" --arg ticks "$(proc_start_ticks "$pid")" --arg adopted "$adopted" --arg port "$(service_port "$name")"
 }
 state_forget() { state_write 'del(.services[$name])' --arg name "$1"; }
+
+# 认领游离进程：程序路径就是配置里这个服务的程序、且在 [stack] root 下、占着本套的端口、没占受保护端口。
+find_adoptable_pid() {
+    local name="$1" exe port owner ppid hops pticks cticks
+    exe=$(service_exe "$name"); port=$(service_port "$name")
+    [[ -n "$exe" ]] && under_root "$exe" || return 1
+    for owner in $(port_owners "$port"); do
+        [[ "$owner" =~ ^[0-9]+$ ]] && (( owner > 0 )) || continue
+        [[ "$(proc_exe "$owner" 2>/dev/null)" == "$exe" ]] || continue
+        for (( hops = 0; hops < 4; hops++ )); do
+            ppid=$(proc_field "$owner" 2 2>/dev/null || true)
+            [[ "$ppid" =~ ^[0-9]+$ ]] && (( ppid > 1 )) && proc_alive "$ppid" || break
+            [[ "$(proc_exe "$ppid" 2>/dev/null)" == "$exe" ]] || break
+            pticks=$(proc_start_ticks "$ppid" 2>/dev/null || true); cticks=$(proc_start_ticks "$owner" 2>/dev/null || true)
+            [[ -n "$pticks" && -n "$cticks" ]] && (( pticks <= cticks )) || break
+            owner="$ppid"
+        done
+        protected_port_of "$owner" >/dev/null && continue
+        printf '%s' "$owner"
+        return 0
+    done
+    return 1
+}
+
+ADOPTED_PID=0
+adopt_service() {
+    local name="$1" persist="${2:-false}" pid log=''
+    ADOPTED_PID=0
+    if state_has "$name" && record_is_ours "$name"; then return 1; fi
+    pid=$(find_adoptable_pid "$name") || return 1
+    ADOPTED_PID="$pid"
+    if [[ "$persist" == true ]]; then
+        log=$(ls -1t "$LOGS_DIR/$name/"*.log 2>/dev/null | head -1 || true)
+        state_record "$name" "$pid" "$log" "$(date '+%m-%d %H:%M:%S')"
+        say "  已认领 $(service_title "$name")：$(proc_brief "$pid")"
+    fi
+    return 0
+}
 
 # 状态文件里记着的那个进程还是不是原来那一个。是：返回 0。不是：返回 1，原因在 RECORD_WHY。
 RECORD_WHY=''
@@ -720,9 +769,12 @@ check_port_of() {
     if state_has "$name" && record_is_ours "$name"; then
         local recorded; recorded=$(state_get "$name" pid)
         for owner in $owners; do [[ "$owner" == "$recorded" || "$(proc_field "$owner" 2)" == "$recorded" ]] && ours=1; done
+        (( ours == 1 )) && { note "$title 已经在跑（进程 $recorded，端口 $port）"; return 0; }
+    elif adopt_service "$name" false; then
+        note "$title 已经在跑，可认领（进程 $ADOPTED_PID，端口 $port）"
+        return 0
     fi
-    if (( ours == 1 )); then note "$title 已经在跑（进程 $(state_get "$name" pid)，端口 $port）"
-    else problem "$title 的端口 $port 被别的进程占着：$(proc_brief "$(printf '%s\n' $owners | head -1)")" '那个进程不是本套起的，入口不会动它。停掉它，或把配置里这个服务的 port 换一个'; fi
+    problem "$title 的端口 $port 被别的进程占着：$(proc_brief "$(printf '%s\n' $owners | head -1)")" '那个进程不是本套起的，入口不会动它。停掉它，或把配置里这个服务的 port 换一个'
     return 0
 }
 
@@ -763,26 +815,29 @@ preflight() {
 # 一个服务此刻的状态，写进 S_* 变量。S_STATE：stopped / ok / bad。
 
 service_state() {
-    local name="$1" port owners
+    local name="$1" port owners pid=0
     port=$(service_port "$name")
     H_JSON=''; S_STATE=stopped; S_REASON=''; S_PID=0; S_VERSION=''; S_START=''; S_MEM=0; S_LOG=''; S_DETAIL=''; S_CHECKED=''; S_NEXT=''
     owners=$(port_owners "$port")
-    if ! state_has "$name"; then
+    if state_has "$name" && record_is_ours "$name"; then
+        pid=$(state_get "$name" pid); S_LOG=$(state_get "$name" log)
+    elif adopt_service "$name" false; then
+        pid="$ADOPTED_PID"; S_LOG=$(ls -1t "$LOGS_DIR/$name/"*.log 2>/dev/null | head -1 || true)
+    elif ! state_has "$name"; then
         if [[ -n "$owners" ]]; then
             S_STATE=bad; S_CHECKED="本套有没有起它的记录；端口 $port 上有没有进程在听"
             S_REASON="本套没起它，但端口 $port 被别的进程占着：$(proc_brief "$(printf '%s\n' $owners | head -1)")"
             S_NEXT='那个进程不是本套起的，入口不会动它。停掉它，或把配置里这个服务的 port 换一个，再运行 stack up'
         fi
         return 0
-    fi
-    S_LOG=$(state_get "$name" log)
-    if ! record_is_ours "$name"; then
+    else
+        S_LOG=$(state_get "$name" log)
         S_STATE=bad; S_CHECKED="本套记下的那个进程（进程号 $(state_get "$name" pid)，起于 $(state_get "$name" startedAt)）还在不在、是不是原来那一个"
         S_REASON="$RECORD_WHY。本套上次起它是在 $(state_get "$name" startedAt)"; S_NEXT='运行 stack up：它会把这一个重新起起来，别的服务不动'
         [[ -n "$owners" ]] && { S_REASON+="；端口 $port 现在被 $(proc_brief "$(printf '%s\n' $owners | head -1)") 占着"; S_NEXT="端口 $port 现在被别的进程占着，入口不会动它。先停掉那个进程（或换端口），再运行 stack up"; }
         return 0
     fi
-    S_PID=$(state_get "$name" pid); S_START=$(proc_started_at "$S_PID" '%H:%M:%S'); S_MEM=$(proc_mem_gb "$S_PID")
+    S_PID="$pid"; S_START=$(proc_started_at "$S_PID" '%H:%M:%S'); S_MEM=$(proc_mem_gb "$S_PID")
     service_health "$name" || true
     S_VERSION="$H_VERSION"; S_DETAIL="$H_DETAIL"; S_CHECKED="$H_CHECKED"
     if (( H_OK == 1 )); then S_STATE=ok
@@ -816,11 +871,205 @@ show_status() {
     done
     if [[ "$as_json" == true ]]; then
         essential_kind "$STATUS_BACKEND_HEALTH"
-        "$JQ" -n --arg name "$NAME" --argjson services "$rows" --argjson essential "$E_JSON" '{name: $name, services: $services, rooms: null, essential: $essential}'
+        room_kind "$STATUS_BACKEND_HEALTH"
+        storage_version_kind "$STATUS_BACKEND_HEALTH"
+        "$JQ" -n --arg name "$NAME" --argjson services "$rows" --argjson rooms "$R_JSON" --argjson sv "$SV_JSON" --argjson essential "$E_JSON" \
+            '{name: $name, services: $services, rooms: $rooms, storage_version: $sv, essential: $essential}'
     else
         local line; for line in "${notes[@]+"${notes[@]}"}"; do say "$line"; done
     fi
     return "$bad"
+}
+
+# ─────────────────────────── 房间参照模型与库版本 ───────────────────────────
+
+R_PRESENT=false; R_STATUS=unknown; R_PHASE=''; R_PROGRESS_PHASE=''; R_GENERATION=''
+R_ROOMS=0; R_PANELS_READY=0; R_PANELS_TOTAL=0; R_PANELS_DONE=0; R_PANELS_TO_GEN=0
+R_EDGE_IN_FLIGHT=false; R_REASON=''; R_PROBLEMS=''; R_OWED=''; R_DBNUMS_DONE=0; R_DBNUMS_TOTAL=0
+R_EXPLICIT_LOADING=false; R_EXPLICIT_BLOCKED=false; R_QUEUE_PAUSED=false
+R_REINIT_KNOWN=false; R_REINIT_JSON=null; R_JSON=null
+
+ROOM_JQ='
+def as_int: (tonumber? // 0) | if . < 0 then 0 else floor end;
+def opt_int: if . == null or (. | type) == "boolean" then null else (tonumber? | select(. != null and . >= 0) | floor) end;
+def text: if . == null then "" else tostring end;
+def cut($n): if length > $n then .[0:$n] + " …" else . end;
+def comma: tostring | explode | reverse | [range(0; length; 3) as $i | .[$i:$i+3]] | map(reverse | implode) | reverse | join(",");
+(.room_build // null) as $rb
+| ($rb.resident // null) as $res
+| (.initialization // null) as $init
+| ($init.room_bootstrap // null) as $boot
+| ($res.progress // null) as $prog
+| (($res | type) == "object") as $present
+| [($res.problems // [])[] | select(. != null and (. | tostring) != "") | tostring] as $problems
+| [($rb.alignment_debt.owed_dbnums // [])[] | .dbnum? | tonumber? | select(. != null) | floor] as $owed
+| ($prog.edge_recompute_in_flight == true) as $edge
+| ($prog.dbnums_done | as_int) as $db_done
+| ($prog.dbnums_total | as_int) as $db_total
+| ($prog.panels_done | as_int) as $pan_done
+| ($prog.panels_total | as_int) as $pan_to_gen
+| ($prog.phase | text) as $prog_phase
+| ($res.rooms | as_int) as $rooms
+| ($res.panels_ready | as_int) as $pan_ready
+| ($res.registered_panels | as_int) as $pan_total
+| ([($res.phase | text), ($boot.stage | text), $prog_phase] | map(select(. != "")) | first // "") as $phase
+| ($res.generation | text) as $gen
+| ([($res.last_failure.reason? | text), (($boot.failure_samples // [])[]? | text), ($problems[0]? // ""), ($res.reason | text)] | map(select(. != "")) | first // "") as $reason
+| ($res.status | text) as $rstat
+| ($boot.status | text) as $bstat
+| ($init.startup_rooms_pending == true) as $pending
+| ($rstat == "blocked" or $bstat == "blocked") as $exp_blocked
+| ($rstat == "loading" or $bstat == "initializing" or $pending) as $exp_loading
+| (if (["ready","loading","degraded","blocked","unsupported","disabled"] | index($rstat)) != null then $rstat
+   elif $bstat == "blocked" then "blocked"
+   elif $bstat == "initializing" then "loading"
+   elif $bstat == "partial" then "degraded"
+   elif $bstat == "ready" then "ready"
+   elif $pending then "loading"
+   else "unknown" end) as $status
+| (($rb | type) == "object" and ($rb | has("reinit"))) as $reinit_known
+| ($rb.reinit // null) as $rr
+| (if ($rr | type) == "object" and (($rr.state | text) != "") then
+    ($rr.state | text) as $rs
+    | ($rr.generate // null) as $rg
+    | ($rr.recompute // null) as $rc
+    | ($rr.startup // null) as $ru
+    | ($rg.funnel // null) as $rf
+    | ($rc.targets | opt_int | if . != null and . > 0 then . else null end) as $libs
+    | (($rc.failed | opt_int) // 0) as $libs_failed
+    | [($rc.libraries // [])[] | select(. != null and .stamped == false) | ("\(.dbnum)" + (if (.detail | text) != "" then "（\(.detail | text | cut(80))）" else "" end))][0:3] as $failed_libs
+    | ($ru.action | text) as $su_act
+    | ($ru.error | text | cut(600)) as $su_err
+    | ($ru.duration_ms | opt_int) as $su_ms
+    | {
+        state: $rs,
+        stage: ($rr.stage | text),
+        started_at: ($rr.started_at | text),
+        duration_ms: ($rr.duration_ms | opt_int),
+        error: ($rr.error | text | cut(600)),
+        cleared: ($rr.clear_committed == true or $rr.cleared_before == true),
+        rooms: ($rg.rooms | opt_int),
+        panels: ($rg.panels | opt_int),
+        funnel: (if ($rf | type) == "object" then "候选节点 \((($rf.candidates | opt_int) // 0) | comma) 个 → 名称含关键字 \((($rf.keyword_hits | opt_int) // 0) | comma) 个 → 房间号合规 \((($rf.compliant | opt_int) // 0) | comma) 个" else "" end),
+        libraries: $libs,
+        libraries_failed: $libs_failed,
+        failed_libraries: $failed_libs,
+        startup_action: $su_act,
+        startup_error: $su_err,
+        startup_duration_ms: $su_ms,
+        completing: (($rs == "interrupted" or $rs == "failed") and ($su_act != "") and ($su_err == "") and ($su_ms == null))
+      }
+   else null end) as $reinit
+| {
+    present: $present, status: $status, phase: $phase, progress_phase: $prog_phase, generation: $gen,
+    rooms: $rooms, panels_ready: $pan_ready, panels_total: $pan_total, panels_done: $pan_done, panels_to_gen: $pan_to_gen,
+    edge_in_flight: $edge, reason: $reason, problems: $problems, owed: $owed, dbnums_done: $db_done, dbnums_total: $db_total,
+    explicit_loading: $exp_loading, explicit_blocked: $exp_blocked, queue_paused: (.queue_paused == true),
+    reinit_known: $reinit_known, reinit: $reinit,
+    json: (if $present then {
+        status: $status, phase: $phase, generation: $gen, rooms: $rooms,
+        panels_ready: $pan_ready, registered_panels: $pan_total, edge_recompute_in_flight: $edge,
+        reason: $reason, problems: $problems, owed_dbnums: $owed, dbnums_done: $db_done, dbnums_total: $db_total
+    } else null end)
+}'
+
+room_kind() {
+    local health="$1" parsed
+    R_PRESENT=false; R_STATUS=unknown; R_PHASE=''; R_PROGRESS_PHASE=''; R_GENERATION=''
+    R_ROOMS=0; R_PANELS_READY=0; R_PANELS_TOTAL=0; R_PANELS_DONE=0; R_PANELS_TO_GEN=0
+    R_EDGE_IN_FLIGHT=false; R_REASON=''; R_PROBLEMS=''; R_OWED=''; R_DBNUMS_DONE=0; R_DBNUMS_TOTAL=0
+    R_EXPLICIT_LOADING=false; R_EXPLICIT_BLOCKED=false; R_QUEUE_PAUSED=false
+    R_REINIT_KNOWN=false; R_REINIT_JSON=null; R_JSON=null
+    is_json "$health" || return 0
+    parsed=$(printf '%s' "$health" | "$JQ" -c "$ROOM_JQ" 2>/dev/null) || return 0
+    R_PRESENT=$(json_get "$parsed" '.present | tostring')
+    R_STATUS=$(json_get "$parsed" '.status'); R_PHASE=$(json_get "$parsed" '.phase')
+    R_PROGRESS_PHASE=$(json_get "$parsed" '.progress_phase'); R_GENERATION=$(json_get "$parsed" '.generation')
+    R_ROOMS=$(json_get "$parsed" '.rooms | tostring'); R_PANELS_READY=$(json_get "$parsed" '.panels_ready | tostring')
+    R_PANELS_TOTAL=$(json_get "$parsed" '.panels_total | tostring'); R_PANELS_DONE=$(json_get "$parsed" '.panels_done | tostring')
+    R_PANELS_TO_GEN=$(json_get "$parsed" '.panels_to_gen | tostring')
+    R_EDGE_IN_FLIGHT=$(json_get "$parsed" '.edge_in_flight | tostring')
+    R_REASON=$(json_get "$parsed" '.reason')
+    R_PROBLEMS=$(printf '%s' "$parsed" | "$JQ" -r '.problems[]' 2>/dev/null)
+    R_OWED=$(printf '%s' "$parsed" | "$JQ" -r '.owed | map(tostring) | join(" ")' 2>/dev/null)
+    R_DBNUMS_DONE=$(json_get "$parsed" '.dbnums_done | tostring'); R_DBNUMS_TOTAL=$(json_get "$parsed" '.dbnums_total | tostring')
+    R_EXPLICIT_LOADING=$(json_get "$parsed" '.explicit_loading | tostring'); R_EXPLICIT_BLOCKED=$(json_get "$parsed" '.explicit_blocked | tostring')
+    R_QUEUE_PAUSED=$(json_get "$parsed" '.queue_paused | tostring')
+    R_REINIT_KNOWN=$(json_get "$parsed" '.reinit_known | tostring')
+    R_REINIT_JSON=$(printf '%s' "$parsed" | "$JQ" -c '.reinit' 2>/dev/null)
+    R_JSON=$(printf '%s' "$parsed" | "$JQ" -c '.json' 2>/dev/null)
+    return 0
+}
+
+SV_KIND=unknown; SV_CAUGHT_UP=false; SV_TEXT='后端没有应答'; SV_JSON=null
+
+STORAGE_VER_JQ='
+def text: if . == null then "" else tostring end;
+(.mode | text) as $mode
+| if $mode == "setup" then {kind: "setup", caught_up: false, text: "后端在设置模式（配置还没填完）", json: {kind: "setup", caught_up: false, stored: null, expected: null, text: "后端在设置模式（配置还没填完）"}}
+  elif (.storage_version | type) != "object" then
+    {kind: "unknown", caught_up: false, text: "后端还没核对过库版本", json: null}
+  else
+    .storage_version as $sv
+    | ($sv.caught_up == true) as $caught
+    | $sv.stored as $stored
+    | $sv.expected as $expected
+    | (.initialization.model_ready == true) as $model_ready
+    | (.initialization.status | text) as $init_status
+    | ($sv.upgrade.state? | text) as $upg_state
+    | ("库里的版本记录：" + (if $stored == null then "还没有" else ($stored | tostring) end) + "；程序要的：\($expected)") as $txt
+    | (if $caught then "ok"
+       elif $upg_state == "running" then "upgrading"
+       elif $upg_state == "failed" then "upgrade-failed"
+       elif $stored == null then
+         if $model_ready then "no-record"
+         elif ($init_status == "" or $init_status == "discovering") then "starting"
+         else "awaiting-model" end
+       elif ($stored | tonumber) < ($expected | tonumber) then "old"
+       else "newer" end) as $base_kind
+    | {kind: $base_kind, caught_up: $caught, text: $txt, json: {kind: $base_kind, caught_up: $caught, stored: $stored, expected: $expected, text: $txt}}
+  end'
+
+storage_version_kind() {
+    local health="$1" parsed
+    SV_KIND=unknown; SV_CAUGHT_UP=false; SV_TEXT='后端没有应答'; SV_JSON=null
+    is_json "$health" || return 0
+    room_kind "$health"
+    parsed=$(printf '%s' "$health" | "$JQ" -c "$STORAGE_VER_JQ" 2>/dev/null) || return 0
+    SV_KIND=$(json_get "$parsed" '.kind'); SV_CAUGHT_UP=$(json_get "$parsed" '.caught_up | tostring')
+    SV_TEXT=$(json_get "$parsed" '.text'); SV_JSON=$(printf '%s' "$parsed" | "$JQ" -c '.json' 2>/dev/null)
+    if [[ "$SV_CAUGHT_UP" != true && "$SV_KIND" != setup && "$SV_KIND" != upgrading && "$SV_KIND" != upgrade-failed ]]; then
+        if [[ "$R_EXPLICIT_BLOCKED" == true ]]; then
+            local why="${R_REASON:-没有给出原因}"
+            SV_KIND=room-blocked; SV_TEXT="$SV_TEXT；房间参照模型初始化未通过（$why）"
+            SV_JSON=$(printf '%s' "$parsed" | "$JQ" -c --arg t "$SV_TEXT" '(.json // {caught_up: false, stored: null, expected: null}) | .kind = "room-blocked" | .text = $t')
+        elif [[ "$R_EXPLICIT_LOADING" == true && "$(printf '%s' "$parsed" | "$JQ" -r '.json.stored // empty')" == '' ]]; then
+            local pnote=''; [[ -n "$R_PHASE" ]] && pnote="（阶段 $R_PHASE）"
+            SV_KIND=room-loading; SV_TEXT="$SV_TEXT；后端正在初始化房间参照模型$pnote"
+            SV_JSON=$(printf '%s' "$parsed" | "$JQ" -c --arg t "$SV_TEXT" '(.json // {caught_up: false, stored: null, expected: null}) | .kind = "room-loading" | .text = $t')
+        fi
+    fi
+    return 0
+}
+
+show_room_status_line() {
+    [[ "$R_PRESENT" == true ]] || return 0
+    local word="$R_STATUS" extra=''
+    case "$R_STATUS" in
+        ready) word='就绪'; extra="（房间数 $R_ROOMS，面板 $R_PANELS_READY/$R_PANELS_TOTAL${R_GENERATION:+，代号 $R_GENERATION}）" ;;
+        loading) word='正在初始化'; extra="${R_PHASE:+（阶段 $R_PHASE）}" ;;
+        degraded) word='有缺口'; extra="（房间数 $R_ROOMS，面板 $R_PANELS_READY/$R_PANELS_TOTAL${R_REASON:+；$R_REASON}）" ;;
+        blocked) word='未通过'; extra="（${R_REASON:-没有给出原因}）" ;;
+        unsupported) word='不支持'; extra="${R_REASON:+（$R_REASON）}" ;;
+        disabled) word='已关闭' ;;
+    esac
+    [[ -n "$R_OWED" ]] && extra+="；待对齐库：${R_OWED// /、}"
+    say "  房间参照模型：${word}${extra}"
+}
+
+show_storage_version_status_line() {
+    [[ "$SV_KIND" != unknown ]] || return 0
+    say "  库版本（$SV_KIND）：$SV_TEXT"
 }
 
 # ─────────────────────────── 必备数据（SYST 等）入库 ───────────────────────────
@@ -1025,7 +1274,9 @@ cmd_doctor() {
 }
 
 cmd_up() {
+    local no_init="${1:-false}" allow_degraded="${2:-false}" sname
     say "stack up —— $NAME（配置 $CONFIG_PATH）"
+    for sname in $(enabled_services); do adopt_service "$sname" true || true; done
     say '预检'
     preflight || die 2 "预检有 $PROBLEMS 处没过，这一次什么都没有起"
     local names; names=($(enabled_services)); local total=${#names[@]} index=0 name title essential_done=0
@@ -1035,6 +1286,7 @@ cmd_up() {
         index=$(( index + 1 )); title=$(service_title "$name")
         say "[$index/$total] $title（端口 $(service_port "$name")）"
         if state_has "$name" && record_is_ours "$name"; then say "  已经在跑（进程 $(state_get "$name" pid)），不动它"; continue; fi
+        if adopt_service "$name" true; then wait_ready "$name"; continue; fi
         state_has "$name" && state_forget "$name"
         case "$name" in
             database) prepare_backend_files; mkdir -p "$DB_DATA_DIR" ;;
@@ -1046,11 +1298,22 @@ cmd_up() {
     done
     # 后端后面没有别的服务（没配前端）时，在这里等必备数据。
     if (( essential_done == 0 )); then wait_essential; show_essential; fi
-    local e_kind="$E_KIND" e_text="$E_TEXT"
-    say '没有点名要初始化的库：不初始化、不生成模型。要初始化某个库，在界面里做。'
+    local e_kind="$E_KIND" e_text="$E_TEXT" init_skipped=''
+    if [[ "$no_init" == true ]]; then
+        [[ -n "$INIT_DBNUMS" ]] && say "按 -NoInit 不初始化（配置里点名的库 ${INIT_DBNUMS// /、} 这次不做）"
+    elif [[ -n "$INIT_DBNUMS" ]]; then
+        run_init "$allow_degraded" $INIT_DBNUMS
+        init_skipped="$INIT_SKIPPED"
+    else
+        say '没有点名要初始化的库：不初始化、不生成模型。要初始化某个库，运行 ./stack.sh init <库号> 或在界面里做。'
+    fi
     say ''
     show_status false || true
     show_urls
+    if [[ -n "$init_skipped" ]]; then
+        say "服务都起好了。但配置里 [init] dbnums 点名的库 ${init_skipped// /、} 没有初始化：后端没有把它们入队（原因见上面的「后端提示」）。"
+        die 4 "点名的库没有全部初始化：${init_skipped// /、}"
+    fi
     E_KIND="$e_kind"
     if ! essential_ok; then
         say "必备数据（SYST 等）没有全部入库：$e_text（是哪个库、原因和下一步见上面「必备数据」那一段）。服务都照常开着。"
@@ -1093,6 +1356,9 @@ stop_service() {
 cmd_down() {
     local only_tell="$1" force="$2" name title stopped=0 failed=0
     if [[ "$only_tell" == true ]]; then say "stack down -WhatIf —— 只说不做（$NAME）"; else say "stack down —— $NAME"; fi
+    if [[ "$only_tell" != true ]]; then
+        for name in $(enabled_services); do adopt_service "$name" true || true; done
+    fi
     # 后端在忙、或问不到它忙不忙：什么都不停，要 -Force。
     if [[ "$only_tell" != true && "$force" != true ]] && state_has backend && record_is_ours backend; then
         backend_busy
@@ -1136,7 +1402,10 @@ cmd_status() {
     local as_json="$1"
     [[ "$as_json" == true ]] || say "stack status —— $NAME（$(date '+%H:%M:%S')；可用内存 $(mem_available_gb) GB）"
     show_status "$as_json"; local bad=$?
-    if [[ "$as_json" != true ]]; then essential_kind "$STATUS_BACKEND_HEALTH"; show_essential_status_line; fi
+    if [[ "$as_json" != true ]]; then
+        essential_kind "$STATUS_BACKEND_HEALTH"; show_essential_status_line
+        storage_version_kind "$STATUS_BACKEND_HEALTH"; show_room_status_line; show_storage_version_status_line
+    fi
     (( bad == 0 )) || return 5
 }
 
@@ -1216,6 +1485,12 @@ cmd_start_one() {
     fi
     service_enabled "$name" || die 2 "配置里没有启用${title}（[frontend] enabled = false），没有可起的"
 
+    if adopt_service "$name" true; then
+        service_state "$name"
+        if [[ "$S_STATE" == ok ]]; then say "  $title 已经在跑（进程 $S_PID），不动它"; return 0; fi
+        wait_ready_one "$name"
+        return 0
+    fi
     service_state "$name"
     if [[ "$S_STATE" == ok ]]; then say "  $title 已经在跑（进程 $S_PID），不动它"; return 0; fi
     if state_has "$name" && record_is_ours "$name"; then
@@ -1260,6 +1535,7 @@ cmd_stop_one() {
     local name="$1" force="$2" title; title=$(service_title "$name")
     say "停止单个服务：$title"
     if [[ "$name" == database && "$DB_MANAGED" != true ]]; then say "  数据库不归本套起（$DB_HOST:$DB_PORT），也不由本套停"; return 0; fi
+    adopt_service "$name" true || true
     if ! state_has "$name"; then say "  $title：本套没有起它的记录，不用停"; return 0; fi
     if ! record_is_ours "$name"; then say "  $title：$RECORD_WHY。不动它，只把记录清掉"; state_forget "$name"; return 0; fi
     local pid held; pid=$(state_get "$name" pid)
@@ -1278,38 +1554,397 @@ cmd_stop_one() {
     stop_service "$name" || die 4 "$title 没有停下来"
 }
 
+# ─────────────────────────── 房间重建（rooms-rebuild）与库初始化（init） ───────────────────────────
+
+format_room_stage() {
+    local rstage="${1-}" stage
+    [[ "$rstage" == done ]] && return 0
+    stage="$rstage"
+    if [[ -z "$stage" ]]; then
+        stage="$R_PHASE"
+        [[ "$R_STATUS" == loading && -n "$R_PROGRESS_PHASE" ]] && stage="$R_PROGRESS_PHASE"
+        [[ "$R_EDGE_IN_FLIGHT" == true ]] && stage='edge-recompute'
+    fi
+    if [[ "$stage" == edge-recompute ]]; then printf 'edge-recompute %s/%s' "$R_DBNUMS_DONE" "$R_DBNUMS_TOTAL"
+    elif [[ "$stage" == panel-generate ]] && (( R_PANELS_TO_GEN > 0 )); then printf 'panel-generate 面板 %s/%s' "$R_PANELS_DONE" "$R_PANELS_TO_GEN"
+    else printf '%s' "$stage"; fi
+}
+
+REINIT_RESULT_JQ='
+def comma: tostring | explode | reverse | [range(0; length; 3) as $i | .[$i:$i+3]] | map(reverse | implode) | reverse | join(",");
+def took($p; $ms): (($ms / 1000) | floor) as $s
+  | if $s < 1 then "\($p)不到 1 秒"
+    elif $s >= 86400 then "\($p) \(($s / 86400) | floor) 天 \((($s % 86400) / 3600) | floor) 小时"
+    elif $s >= 3600 then "\($p) \(($s / 3600) | floor) 小时 \((($s % 3600) / 60) | floor) 分"
+    elif $s >= 60 then "\($p) \(($s / 60) | floor) 分 \($s % 60) 秒"
+    else "\($p) \($s) 秒" end;
+[
+  (if .rooms != null then "\(.rooms | comma) 间房" else empty end),
+  (if .panels != null then "\(.panels | comma) 块面板" else empty end),
+  (if .startup_action == "finish-only" then "逐库重算在中断前已做完" elif .libraries != null then "重算 \(.libraries) 个库" else empty end),
+  (if .state == "completed_at_startup" and .startup_duration_ms != null then took("重启后补齐用时"; .startup_duration_ms)
+   elif .duration_ms != null then took("用时"; .duration_ms) else empty end)
+] | join("、")'
+
+format_reinit_result() { printf '%s' "$1" | "$JQ" -r "$REINIT_RESULT_JQ" 2>/dev/null; }
+
+REINIT_FAILURE_JQ='
+def join_sent($a; $b): if $b == "" then $a elif ($a == "" or ($a | endswith("。"))) then ($a + $b) else ($a + "。" + $b) end;
+. as $r
+| ($r.state == "failed" or $r.state == "interrupted") as $unf
+| (if $r.state == "failed" then "房间模型重建失败" elif $r.state == "interrupted" then "房间模型重建被中断" else "房间模型重建没有做全：\($r.libraries_failed) 个库的房间关系没算成" end)
+| (if $unf and $r.error != "" then . + "：\($r.error)" else . end)
+| (if $r.libraries_failed > 0 and ($r.failed_libraries | length) > 0 then
+     join_sent(.; "没算成的库：\($r.failed_libraries | join("、"))" + (if $r.libraries_failed > ($r.failed_libraries | length) then " 等 \($r.libraries_failed) 个" else "" end))
+   else . end)
+| join_sent(.;
+    if ($unf | not) then "处理好原因后再运行一次 stack rooms-rebuild。"
+    elif $r.startup_error != "" then join_sent("后端重启后的补齐没做成：\($r.startup_error)"; "房间数据还没补齐，请再运行一次 stack rooms-rebuild。")
+    elif ($r.cleared | not) then "这一次在清掉旧数据之前就停了，原有的房间数据没有动。"
+    elif $r.state == "failed" then "房间数据已经清掉、没有补齐。处理好原因后再运行一次 stack rooms-rebuild；后端重启时也会自动补齐。"
+    else "房间数据已经清掉、没有补齐。后端启动时会自动补齐；没有补上就再运行一次 stack rooms-rebuild。" end)'
+
+format_reinit_failure() { printf '%s' "$1" | "$JQ" -r "$REINIT_FAILURE_JQ" 2>/dev/null; }
+
+cmd_rooms_rebuild() {
+    service_health backend || die 4 "后端现在不正常（$H_REASON），没法重建房间模型。先运行 stack status / stack up"
+    [[ "$(json_get "$H_JSON" '.mode')" == setup ]] && die 4 '后端在设置模式（配置还不完整），先在向导页里填完，再运行 stack rooms-rebuild'
+    room_kind "$H_JSON"
+    local stale_at='' expect_receipt=false mine_at='' mine_last=null
+    [[ "$R_REINIT_JSON" != null ]] && stale_at=$(json_get "$R_REINIT_JSON" '.started_at')
+    say '重建房间参照模型'
+    http_post "$BACKEND_URL/api/v1/rooms/rebuild" '{}' 60 || true
+    if (( HTTP_STATUS == 409 )); then
+        local code msg; code=$(json_get "$HTTP_BODY" '.code'); msg=$(json_get "$HTTP_BODY" '.message')
+        if [[ "$code" == unsupported ]]; then die 4 "这个后端算不了房间参照模型（${msg:-编译时没带房间特性}）"
+        elif [[ "$code" == updating ]]; then
+            say "  房间模型正在重建（后端说已经在跑：${msg:-已经有一次重建在跑}），接着看进度。"
+            if [[ "$R_REINIT_JSON" != null && -n "$stale_at" ]]; then
+                local st cp; st=$(json_get "$R_REINIT_JSON" '.state'); cp=$(json_get "$R_REINIT_JSON" '.completing | tostring')
+                if [[ "$st" == running || "$cp" == true ]]; then mine_at="$stale_at"; mine_last="$R_REINIT_JSON"; stale_at=''; fi
+            fi
+        else die 4 "后端拒绝重建房间模型（HTTP 409 $code）：$(limit_text "$HTTP_BODY" 300)"; fi
+    elif (( HTTP_STATUS < 200 || HTTP_STATUS >= 400 )); then
+        die 4 "后端没有接受房间重建（$HTTP_ERROR）：$(limit_text "$HTTP_BODY" 300)"
+    else
+        [[ "$R_REINIT_KNOWN" == true ]] && expect_receipt=true
+        local ap; ap=$(json_get "$HTTP_BODY" '.phase')
+        if [[ -n "$ap" ]]; then say "  已请求重建房间模型（阶段 $ap）"; else say '  已请求重建房间模型（后端已接受）'; fi
+    fi
+
+    local started=$SECONDS last_stage='' stalled=0 lost_looks=0
+    while true; do
+        http_get "$BACKEND_URL/api/v1/health" 8 || true
+        room_kind "$HTTP_BODY"
+        local receipt="$R_REINIT_JSON" lost='' at=''
+        [[ "$receipt" != null ]] && at=$(json_get "$receipt" '.started_at')
+        [[ -z "$mine_at" && -n "$at" && "$at" != "$stale_at" ]] && mine_at="$at"
+        if [[ -z "$at" || "$at" != "$mine_at" ]]; then
+            receipt=null
+            if [[ "$R_PRESENT" == true && ( -n "$mine_at" || "$expect_receipt" == true ) ]]; then
+                if [[ -z "$at" ]]; then lost=missing
+                elif [[ "$at" == "$stale_at" ]]; then lost=reverted
+                else lost=replaced; fi
+            fi
+        fi
+        if [[ "$receipt" != null ]]; then
+            mine_last="$receipt"
+        elif [[ -n "$lost" && "$mine_last" != null ]]; then
+            local mst; mst=$(json_get "$mine_last" '.state')
+            if [[ "$mst" == succeeded || "$mst" == completed_at_startup ]]; then receipt="$mine_last"; lost=''; fi
+        fi
+
+        local busy=false settled=false
+        [[ "$R_STATUS" == loading || "$R_EDGE_IN_FLIGHT" == true ]] && busy=true
+        [[ ( "$R_STATUS" == ready || "$R_STATUS" == degraded ) && "$R_EDGE_IN_FLIGHT" != true ]] && settled=true
+
+        local rstage='' stage=''
+        if [[ "$receipt" != null ]]; then
+            local rst rcp; rst=$(json_get "$receipt" '.state'); rcp=$(json_get "$receipt" '.completing | tostring')
+            [[ "$rst" == running || "$rcp" == true ]] && rstage=$(json_get "$receipt" '.stage')
+        fi
+        if [[ -n "$rstage" ]]; then stage=$(format_room_stage "$rstage")
+        elif [[ "$receipt" != null ]]; then [[ "$busy" == true ]] && stage=$(format_room_stage '')
+        elif [[ "$settled" != true ]]; then stage=$(format_room_stage ''); fi
+        if [[ -n "$stage" && "$stage" != "$last_stage" ]]; then say "  房间重建：$stage"; last_stage="$stage"; fi
+
+        if [[ -n "$lost" && "$settled" == true ]]; then lost_looks=$(( lost_looks + 1 )); else lost_looks=0; fi
+        if (( lost_looks >= 3 )); then
+            [[ "$lost" == replaced ]] && die 4 '房间模型重建的结局没法确认：后端现在报的是另一趟重建的回执，这一趟的读不到了（后端中途重启过，或者别处又触发了一次）。先运行 stack status 看房间模型现在的状态，要重建就再运行一次 stack rooms-rebuild。'
+            if [[ "$mine_last" != null && "$(json_get "$mine_last" '.cleared | tostring')" == true ]]; then
+                die 4 '房间模型重建被中断：后端中途重启了。这一趟已经清掉了旧的房间数据、还没有重建完，重启之后后端却报不出它的回执，补没补齐没法确认。请再运行一次 stack rooms-rebuild 把它做完。'
+            fi
+            [[ "$lost" == reverted ]] && die 4 '房间模型重建被中断：后端中途重启了，这一趟停在清掉旧数据之前（重启之后后端报的还是之前那一趟的回执），库里原有的房间数据没有动。要重建就再运行一次 stack rooms-rebuild。'
+            die 4 '房间模型重建被中断：后端中途重启了，重启之后查不到这一趟的回执。回执是和清理旧数据一起写进库的，查不到通常说明清理没有提交、库里原有的房间数据没有动；后端启动时没读出回执也会这样，所以请再运行一次 stack rooms-rebuild 把它做完。'
+        fi
+
+        local open=false
+        if [[ "$receipt" != null ]]; then
+            local rst rcp rcl rsu rlf; rst=$(json_get "$receipt" '.state'); rcp=$(json_get "$receipt" '.completing | tostring')
+            rcl=$(json_get "$receipt" '.cleared | tostring'); rsu=$(json_get "$receipt" '.startup_action'); rlf=$(json_get "$receipt" '.libraries_failed | tostring')
+            if [[ "$rst" == succeeded || "$rst" == completed_at_startup ]]; then
+                if [[ "$busy" != true ]] && (( rlf > 0 )); then die 4 "$(format_reinit_failure "$receipt")"; fi
+            elif [[ "$rst" == failed || "$rst" == interrupted ]]; then
+                if [[ "$rcp" == true || ( "$rst" == interrupted && "$R_STATUS" == loading ) ]]; then stalled=0; open=true
+                elif [[ "$rst" == interrupted && "$rcl" == true && -z "$rsu" ]] && (( stalled < 3 )); then stalled=$(( stalled + 1 )); open=true
+                else die 4 "$(format_reinit_failure "$receipt")"; fi
+            else open=true; fi
+        fi
+
+        if [[ "$open" != true && ( "$R_EXPLICIT_BLOCKED" == true || "$R_STATUS" == blocked ) ]]; then
+            local p; while IFS= read -r p; do [[ -n "$p" ]] && say "    · $p"; done <<<"$R_PROBLEMS"
+            die 4 "房间模型重建没有通过：${R_REASON:-没有给出原因}"
+        fi
+        if [[ "$settled" == true && "$open" != true && -z "$lost" ]]; then
+            say "  ✓ 房间模型已就绪（房间数 $R_ROOMS，面板 $R_PANELS_READY/$R_PANELS_TOTAL，代号 ${R_GENERATION:-（没有）}）"
+            if [[ "$receipt" != null ]]; then
+                local res_txt rrm rfn; res_txt=$(format_reinit_result "$receipt"); rrm=$(json_get "$receipt" '.rooms | tostring'); rfn=$(json_get "$receipt" '.funnel')
+                if [[ -n "$res_txt" && "$(json_get "$receipt" '.state')" == completed_at_startup ]]; then say "    这一趟中途被中断，后端重启后已补齐：$res_txt"
+                elif [[ -n "$res_txt" ]]; then say "    这一趟：$res_txt"; fi
+                [[ "$rrm" == 0 ]] && say "  注意：没有符合规则的房间${rfn:+（$rfn）}。"
+            fi
+            if [[ "$R_STATUS" == degraded ]]; then
+                local probs="${R_PROBLEMS//$'\n'/；}"; probs="${probs%；}"
+                say "  注意：房间模型有缺口（${probs:-${R_REASON:-后端没有给出具体缺口}}）。用它做初始化要加 -AllowDegradedRooms。"
+            fi
+            return 0
+        fi
+        if (( SECONDS - started >= T_INIT )); then
+            local snote log_hint=''; snote=$(format_room_stage "$rstage"); [[ -n "$snote" ]] && snote="（阶段 $snote）"
+            state_has backend && log_hint=" 日志：$(state_get backend log)。"
+            die 4 "等了 $T_INIT 秒，房间模型还没重建完${snote}。$log_hint"
+        fi
+        sleep 2
+    done
+}
+
+wait_room_init_ready() {
+    local started=$SECONDS said=0
+    while true; do
+        http_get "$BACKEND_URL/api/v1/health" 8 || true
+        room_kind "$HTTP_BODY"
+        if [[ "$R_STATUS" != loading && "$R_EXPLICIT_LOADING" != true ]]; then return 0; fi
+        if (( SECONDS - started >= T_STORAGE_VER )); then return 0; fi
+        if (( said == 0 )); then say "  等房间参照模型初始化完成（阶段 ${R_PHASE:-loading}；最多等 $T_STORAGE_VER 秒）…"; said=1; fi
+        sleep 2
+    done
+}
+
+confirm_room_alignment() {
+    local target_dbs=("$@") started=$SECONDS budget=$(( T_STORAGE_VER < 120 ? T_STORAGE_VER : 120 ))
+    while true; do
+        http_get "$BACKEND_URL/api/v1/health" 8 || return 0
+        room_kind "$HTTP_BODY"
+        [[ "$R_PRESENT" == true ]] || return 0
+        local still=() db
+        for db in "${target_dbs[@]}"; do
+            [[ " $R_OWED " == *" $db "* ]] && still+=("$db")
+        done
+        local waiting=false
+        [[ "$R_STATUS" == loading || "$R_EXPLICIT_LOADING" == true || "$R_EDGE_IN_FLIGHT" == true ]] && waiting=true
+        [[ ( "$R_STATUS" == ready || "$R_STATUS" == degraded ) && ${#still[@]} -gt 0 ]] && waiting=true
+        if [[ "$waiting" == true ]]; then
+            if (( SECONDS - started >= budget )); then
+                if (( ${#still[@]} > 0 )); then local s="${still[*]}"; say "  注意：房间归属还没对齐，这些库仍在欠账里：${s// /、}。"
+                else say "  注意：等了 $budget 秒，房间参照模型还在初始化（阶段 $R_PHASE），库本身已经初始化完了。"; fi
+                return 0
+            fi
+            sleep 2; continue
+        fi
+        if [[ "$R_STATUS" == ready || "$R_STATUS" == degraded ]]; then
+            say "  ✓ 房间归属自动计算已对齐（房间数 $R_ROOMS，代号 ${R_GENERATION:-（没有）}）"
+            if [[ "$R_STATUS" == degraded ]]; then
+                local probs="${R_PROBLEMS//$'\n'/；}"; probs="${probs%；}"
+                say "  注意：房间模型仍有缺口（${probs:-${R_REASON:-后端没有给出具体缺口}}）。"
+            fi
+        elif [[ "$R_STATUS" == blocked || "$R_EXPLICIT_BLOCKED" == true ]]; then
+            say "  ✗ 库初始化做完了，但房间参照模型未通过（${R_REASON:-没有给出原因}）。请运行 stack rooms-rebuild 重新初始化房间模型。"
+        fi
+        return 0
+    done
+}
+
+INIT_SKIPPED=''
+run_init() {
+    local allow_degraded="$1"; shift
+    local dbs=("$@")
+    INIT_SKIPPED=''
+    (( ${#dbs[@]} > 0 )) || return 0
+    if [[ " $PROTECT_PORTS " == *" $BACKEND_PORT "* ]]; then die 2 '后端端口在受保护名单里，不向它发初始化请求'; fi
+    service_health backend || die 4 "后端现在不正常（$H_REASON），没法初始化库。先运行 stack status / stack up"
+    local health_before="$H_JSON"
+    if [[ "$(json_get "$health_before" '.mode')" == setup ]]; then
+        say '后端在设置模式（配置还不完整），先不初始化库。在向导页里填完之后再运行 stack up。'
+        return 0
+    fi
+    local list="${dbs[*]}"; say "初始化库 ${list// /、}（解析数据并生成这些库的模型）"
+    http_get "$BACKEND_URL/api/v1/dbnums" 60 && is_json "$HTTP_BODY" || die 4 '后端的库列表（GET /api/v1/dbnums）读不出来，没法初始化。运行 stack status 看后端是否正常'
+    local dbnums_doc="$HTTP_BODY" need=() db
+    for db in "${dbs[@]}"; do
+        if [[ "$(printf '%s' "$dbnums_doc" | "$JQ" -r --argjson d "$db" '[(.dbnums // [])[] | select(.dbnum == $d)] | length')" == 0 ]]; then
+            local count shown
+            count=$(printf '%s' "$dbnums_doc" | "$JQ" -r '(.dbnums // []) | length')
+            shown=$(printf '%s' "$dbnums_doc" | "$JQ" -r '[(.dbnums // [])[].dbnum] | sort | (.[0:40] | map(tostring) | join("、")) + (if length > 40 then " …" else "" end)')
+            die 4 "库 $db 不在后端的库列表里：这个 MDB 里没有它，或者它的库文件不在。后端列表里有 $count 个库：$shown。请核对库号和 [project] mdb"
+        fi
+        if [[ "$(printf '%s' "$dbnums_doc" | "$JQ" -r --argjson d "$db" '[(.dbnums // [])[] | select(.dbnum == $d and .initialized == true)] | length')" == 0 ]]; then
+            need+=("$db")
+        fi
+    done
+
+    local resumed=false
+    restore_queue() { [[ "$resumed" == true ]] && http_post "$BACKEND_URL/api/v1/queue/pause" '{}' 15 >/dev/null 2>&1 || true; }
+
+    if (( ${#need[@]} == 0 )); then
+        say '  都已经初始化过了，不重复做。'
+    else
+        wait_room_init_ready
+        if [[ "$R_EXPLICIT_BLOCKED" == true || "$R_STATUS" == blocked ]]; then
+            say "  ✗ 房间参照模型初始化未通过（${R_REASON:-没有给出原因}）。"
+            local p; while IFS= read -r p; do [[ -n "$p" ]] && say "    · $p"; done <<<"$R_PROBLEMS"
+            say '  请先排查问题后运行 stack rooms-rebuild 重新初始化房间模型。'
+            die 4 '房间模型初始化未通过，禁止执行库初始化'
+        fi
+        if [[ "$R_STATUS" == degraded && "$allow_degraded" != true ]]; then
+            say '  房间模型存在缺口，未确认前不初始化库。'
+            local p; while IFS= read -r p; do [[ -n "$p" ]] && say "    · $p"; done <<<"$R_PROBLEMS"
+            [[ -z "$R_PROBLEMS" && -n "$R_REASON" ]] && say "    · $R_REASON"
+            say '  运行 stack rooms-rebuild 重新初始化房间模型，或确认缺口无影响后加 -AllowDegradedRooms 继续。'
+            die 4 '房间模型存在缺口，未确认前禁止执行库初始化'
+        fi
+        [[ "$R_STATUS" == unsupported ]] && say "  提示：这个后端算不了房间（${R_REASON:-后端没有说明原因}），本次仅生成模型、不计算房间归属。"
+
+        if [[ "$R_QUEUE_PAUSED" == true ]]; then
+            if ! http_post "$BACKEND_URL/api/v1/queue/resume" '{}' 30; then
+                die 4 "后端的任务队列处于暂停状态（增量同步关着），临时恢复出队失败（$HTTP_ERROR）：$(limit_text "$HTTP_BODY" 200)"
+            fi
+            resumed=true
+            say '  后端的任务队列处于暂停状态（增量同步关着）：先临时恢复出队，初始化完成后再暂停回去。'
+        fi
+
+        local csv body; csv=$(IFS=,; printf '%s' "${need[*]}")
+        body=$("$JQ" -nc --arg p "$PROJECT_FOLDER" --argjson dbs "[$csv]" --argjson allow "$allow_degraded" \
+            'if $allow then {project: $p, dbnums: $dbs, allow_degraded_rooms: true} else {project: $p, dbnums: $dbs} end')
+        if ! http_post "$BACKEND_URL/api/v1/update/execute" "$body" 120; then
+            restore_queue
+            die 4 "后端没有接受初始化请求（$HTTP_ERROR）：$(limit_text "$HTTP_BODY" 300)"
+        fi
+        local exec_doc="$HTTP_BODY" enqueued blocked_dbs w
+        enqueued=$(printf '%s' "$exec_doc" | "$JQ" -r '(.enqueued // []) | map(select(. != null)) | length' 2>/dev/null || echo 0)
+        local need_txt="${need[*]}"; say "  已请求初始化库 ${need_txt// /、}：入队 $enqueued 个批次（系统库和字典库按后端的设计一并处理）"
+        while IFS= read -r w; do [[ -n "$w" ]] && say "  ✗ $w"; done < <(printf '%s' "$exec_doc" | "$JQ" -r '(.blocked // [])[] | select(. != null) | "库 \(.dbnum) 被后端挡下：\((.reason // "") | .[0:200])"' 2>/dev/null)
+        while IFS= read -r w; do [[ -n "$w" ]] && say "  后端提示：$(limit_text "$w" 200)"; done < <(printf '%s' "$exec_doc" | "$JQ" -r '(.warnings // [])[] | select(. != null and . != "")' 2>/dev/null)
+        blocked_dbs=$(printf '%s' "$exec_doc" | "$JQ" -r --argjson n "[$(IFS=,; printf '%s' "${need[*]}")]" '[(.blocked // [])[] | select(. != null) | (.dbnum | tonumber?) | select(. != null and (. as $x | ($n | index($x)) != null))] | map(tostring) | join("、")' 2>/dev/null)
+        if [[ -n "$blocked_dbs" ]]; then restore_queue; die 4 "库 $blocked_dbs 被后端挡下，没有初始化（原因见上）"; fi
+
+        # 提取警告里明确没入队的库号
+        local skipped=()
+        for db in "${need[@]}"; do
+            if printf '%s' "$exec_doc" | "$JQ" -e --arg d "$db" '[(.warnings // [])[] | tostring | select(test("^\\s*dbnum=" + $d + "\\s*[:：].*(没有可入队的批次|已拒绝)"))] | length > 0' >/dev/null 2>&1; then
+                skipped+=("$db")
+            fi
+        done
+        if (( ${#skipped[@]} > 0 )); then
+            INIT_SKIPPED="${skipped[*]}"
+            say "  ✗ 库 ${INIT_SKIPPED// /、} 后端没有入队，这一次不会初始化（原因见上面的「后端提示」）。"
+            local kept=()
+            for db in "${dbs[@]}"; do [[ " $INIT_SKIPPED " == *" $db "* ]] || kept+=("$db"); done
+            dbs=("${kept[@]+"${kept[@]}"}")
+            if (( ${#dbs[@]} == 0 )); then restore_queue; return 0; fi
+            local kt="${dbs[*]}"; say "  其余点名的库（${kt// /、}）照常等它们做完。"
+        fi
+    fi
+
+    local started=$SECONDS last_note=$SECONDS
+    while true; do
+        if http_get "$BACKEND_URL/api/v1/dbnums" 30 && is_json "$HTTP_BODY"; then
+            local cur_doc="$HTTP_BODY" all_done=true
+            for db in "${dbs[@]}"; do
+                if [[ "$(printf '%s' "$cur_doc" | "$JQ" -r --argjson d "$db" '[(.dbnums // [])[] | select(.dbnum == $d and .initialized == true)] | length')" == 0 ]]; then
+                    all_done=false; break
+                fi
+            done
+            backend_busy
+            if [[ "$all_done" == true && "$BUSY_KNOWN" == true && -z "$BUSY_REASONS" ]]; then
+                restore_queue
+                say "  ✓ 初始化完成（$(( SECONDS - started )) 秒）"
+                for db in "${dbs[@]}"; do
+                    local line_info
+                    line_info=$(printf '%s' "$cur_doc" | "$JQ" -r --argjson d "$db" '(.dbnums // [])[] | select(.dbnum == $d) | "    库 \($d)：数据到会话 \(.applied_sesno)（库文件最新 \(.file_latest_sesno)）；模型 \(.model_verdict)；现在从 \(.model_source) 取模型"' 2>/dev/null)
+                    [[ -n "$line_info" ]] && say "$line_info"
+                done
+                confirm_room_alignment "${dbs[@]}"
+                return 0
+            fi
+        fi
+
+        if (( ${#need[@]} > 0 )) && http_get "$BACKEND_URL/api/v1/tasks?state=failed&limit=20" 15 && is_json "$HTTP_BODY"; then
+            local fail_msg
+            fail_msg=$(printf '%s' "$HTTP_BODY" | "$JQ" -r --argjson n "[$(IFS=,; printf '%s' "${need[*]}")]" \
+                '[(.tasks // [])[] | select((.dbnum | tonumber?) as $x | $x != null and ($n | index($x)) != null) | "库 \(.dbnum)：\((.error // .message // "失败") | .[0:240])"] | join("；")' 2>/dev/null)
+            if [[ -n "$fail_msg" ]]; then
+                restore_queue
+                say "  ✗ 初始化任务失败：$fail_msg"
+                die 4 "初始化失败：$fail_msg"
+            fi
+        fi
+
+        if (( SECONDS - last_note >= 15 )); then
+            backend_busy
+            [[ -n "$BUSY_REASONS" ]] && say "  还在初始化（已用 $(( SECONDS - started )) 秒）：${BUSY_REASONS//$'\n'/；}"
+            last_note=$SECONDS
+        fi
+        if (( SECONDS - started >= T_INIT )); then
+            restore_queue
+            die 4 "等了 $T_INIT 秒，初始化还没做完（它仍在后台继续跑；可用 stack status 查看，或调大 [timeouts] init_sec）"
+        fi
+        sleep 2
+    done
+}
+
+cmd_init() {
+    local allow_degraded="$1"; shift
+    run_init "$allow_degraded" "$@"
+    if [[ -n "$INIT_SKIPPED" ]]; then
+        die 4 "库 ${INIT_SKIPPED// /、} 后端没有入队，没有初始化"
+    fi
+}
+
 cmd_help() {
     cat <<HELP
 stack.sh $STACK_VERSION —— 读一份配置，把数据库、后端、前端按顺序起起来，起一个查一个（Linux 版）
 
 用法
   ./stack.sh <命令> [-Config <配置文件>]
-      不给 -Config 时用当前目录下的 stack.toml。参数也可以写成 --config、--force、--json、--dry-run。
+      不给 -Config 时用当前目录下的 stack.toml。参数也可以写成 --config、--force、--json、--dry-run、--no-init、--allow-degraded-rooms。
 
 命令
-  doctor              只检查，不起任何服务：配置、程序和版本、端口、内存和磁盘
-  up                  按数据库、后端、前端的顺序起；已经在跑的不动
-  down [-Force]       反序停。后端在忙、或问不到它忙不忙时什么都不停，加 -Force 才停
-  down -WhatIf        只说会停哪些，不动手
-  start <服务>        只起一个：database、backend 或 frontend。起后端之前数据库要已经在跑
-  stop <服务>         只停一个。停后端时它在忙、或问不到它忙不忙就不停，加 -Force 才停
-  restart <服务>      停了再起。停的那一步等于 stop -Force：后端在忙也照停
-  status [-Json]      各服务此刻的状态；-Json 打一份 JSON（面板代理用）
-  smoke [-Level 0|1]  冒烟检查，缺省做到第 1 层；不初始化、不生成模型
-  help                这段说明
+  doctor                      只检查，不起任何服务：配置、程序和版本、端口、内存和磁盘
+  up [-NoInit]                按数据库、后端、前端的顺序起；已经在跑的不动
+  down [-Force]               反序停。后端在忙、或问不到它忙不忙时什么都不停，加 -Force 才停
+  down -WhatIf                只说会停哪些，不动手
+  start <服务>                只起一个：database、backend 或 frontend。起后端之前数据库要已经在跑
+  stop <服务> [-Force]        只停一个。停后端时它在忙、或问不到它忙不忙就不停，加 -Force 才停
+  restart <服务>              停了再起。停的那一步等于 stop -Force：后端在忙也照停
+  init <库号…> [-AllowDegradedRooms]
+                              把点名的库解析进数据库并生成模型；房间模型有缺口时加 -AllowDegradedRooms 才继续
+  rooms-rebuild               重新初始化房间参照模型，并跟踪后端回执等到就绪或报出原因
+  status [-Json]              各服务、必备数据、房间模型与库版本此刻的状态；-Json 打一份 JSON（面板代理用）
+  smoke [-Level 0|1]          冒烟检查，缺省做到第 1 层；不初始化、不生成模型
+  help                        这段说明
 
 退出码
-  0 成功；2 配置或预检有问题；3 另一个 stack 命令在跑；4 服务没起好、没停下来，或必备数据没有全部入库；5 状态或冒烟有不正常的；6 后端在忙，什么都没停
+  0 成功；2 配置或预检有问题；3 另一个 stack 命令在跑；4 服务没起好、没停下来、必备数据未入全或初始化/房间重建未成；5 状态或冒烟有不正常的；6 后端在忙，什么都没停
 
 这一版没有的（Windows 的 stack.ps1 有）
-  init、rooms-rebuild、watch、prepare、rs-server、开发档前端。初始化库请在 plant3d-web 的界面里做。
+  watch、prepare、config、rs-server、开发档前端。
 HELP
 }
 
 # ─────────────────────────── 主流程 ───────────────────────────
 
 main() {
-    local command='help' target='' config='' force=false as_json=false only_tell=false level=1 extra=()
+    local command='help' target='' config='' force=false as_json=false only_tell=false no_init=false allow_degraded=false level=1 extra=() init_dbs=()
     if (( $# > 0 )) && [[ "$1" != -* ]]; then command="${1,,}"; shift; fi
     while (( $# > 0 )); do
         case "${1,,}" in
@@ -1317,18 +1952,31 @@ main() {
             -force|--force) force=true ;;
             -json|--json) as_json=true ;;
             -whatif|-dryrun|--dry-run|--what-if) only_tell=true ;;
-            -noinit|--no-init) ;;
+            -noinit|--no-init) no_init=true ;;
+            -allowdegradedrooms|--allow-degraded-rooms) allow_degraded=true ;;
             -level|--level) [[ $# -ge 2 ]] || die 2 '-Level 后面要跟一个数'; level="$2"; shift ;;
             -h|--help|-\?|/\?) command=help ;;
-            # start / stop / restart 后面跟一个服务名
-            *) if [[ "$command" =~ ^(start|stop|restart)$ && -z "$target" && "$1" != -* ]]; then target="${1,,}"; else extra+=("$1"); fi ;;
+            *)
+                if [[ "$command" =~ ^(start|stop|restart)$ && -z "$target" && "$1" != -* ]]; then
+                    target="${1,,}"
+                elif [[ "$command" == init && "$1" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+                    local part; IFS=',' read -r -a parts <<<"$1"
+                    for part in "${parts[@]}"; do (( part > 0 )) && init_dbs+=("$part") || extra+=("$1"); done
+                else
+                    extra+=("$1")
+                fi ;;
         esac
         shift
     done
-    local commands='up、down、start、stop、restart、status、doctor、smoke、help'
+    local commands='up、down、start、stop、restart、init、rooms-rebuild、status、doctor、smoke、help'
     case "$command" in
         help) cmd_help; exit 0 ;;
-        up|down|status|doctor|smoke) ;;
+        up|down|rooms-rebuild|status|doctor|smoke) ;;
+        init)
+            if (( ${#extra[@]} == 0 && ${#init_dbs[@]} == 0 )); then
+                printf '%s\n' '要初始化哪几个库？用法：stack.sh init <库号> [<库号> …]，例如 ./stack.sh init 7997 8000。' >&2
+                exit 2
+            fi ;;
         start|stop|restart)
             case "$target" in
                 database|backend|frontend) ;;
@@ -1336,10 +1984,10 @@ main() {
                 '') printf '%s\n' "「$command」后面要跟一个服务名：database、backend 或 frontend。例如：stack.sh $command backend" >&2; exit 2 ;;
                 *) printf '%s\n' "不认识的服务名「$target」。认识的有 database、backend、frontend。" >&2; exit 2 ;;
             esac ;;
-        init|rooms-rebuild|watch|prepare|config) printf '%s\n' "Linux 版入口的第一版还没有「$command」这个命令。可用的命令：$commands。" >&2; exit 2 ;;
+        watch|prepare|config) printf '%s\n' "Linux 版入口的第一版还没有「$command」这个命令。可用的命令：$commands。" >&2; exit 2 ;;
         *) printf '%s\n' "不认识的命令「$command」。可用的命令：$commands。" >&2; exit 2 ;;
     esac
-    if (( ${#extra[@]} > 0 )); then printf '%s\n' "不认识的参数：${extra[*]}。认识的有 -Config、-Force、-Json、-WhatIf（-DryRun）、-Level。用法见 stack.sh help。" >&2; exit 2; fi
+    if (( ${#extra[@]} > 0 )); then printf '%s\n' "不认识的参数：${extra[*]}。认识的有 -Config、-Force、-Json、-WhatIf（-DryRun）、-NoInit、-AllowDegradedRooms、-Level；init 后面跟正整数库号。用法见 stack.sh help。" >&2; exit 2; fi
 
     [[ -n "$config" ]] || config="$PWD/stack.toml"
     # 安装包里带的是 stack.default.toml；stack.toml 是用户自己的那一份，包里没有。第一次运行时照缺省配置拷一份出来，然后停下。
@@ -1357,7 +2005,7 @@ main() {
     fi
     load_config "$config"
 
-    # 会起停进程的命令：同一个运行目录上同一时刻只许一个。
+    # 会起停进程的命令：同一个运行目录上同一时刻只许一个（init 与 rooms-rebuild 只调后端接口，不占这把锁）。
     local changes=false
     case "$command" in up|start|stop|restart) changes=true ;; down) [[ "$only_tell" == true ]] || changes=true ;; esac
     case "$command" in up|start|restart) mkdir -p "$ROOT" "$RUN_DIR" "$LOGS_DIR" ;; esac
@@ -1370,11 +2018,13 @@ main() {
 
     local code=0
     case "$command" in
-        up) cmd_up ;;
+        up) cmd_up "$no_init" "$allow_degraded" ;;
         down) cmd_down "$only_tell" "$force" ;;
         start) cmd_start_one "$target" ;;
         stop) cmd_stop_one "$target" "$force" ;;
         restart) cmd_stop_one "$target" true; cmd_start_one "$target" ;;
+        init) cmd_init "$allow_degraded" "${init_dbs[@]}" || code=$? ;;
+        rooms-rebuild) cmd_rooms_rebuild || code=$? ;;
         status) cmd_status "$as_json" || code=$? ;;
         doctor) cmd_doctor || code=$? ;;
         smoke) cmd_smoke "$level" || code=$? ;;
