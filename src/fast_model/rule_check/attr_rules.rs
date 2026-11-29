@@ -684,6 +684,12 @@ pub struct AttrRuleCheckResponse {
 // 通用辅助函数
 // ---------------------------------------------------------------------------
 
+fn jgobjbase_of(refno: RefU64, attrs: &dyn ElementAttributes) -> Option<String> {
+    attrs
+        .attr_string_of(refno, ":JGOBJBASE")
+        .or_else(|| attrs.attr_string_of(refno, "JGOBJBASE"))
+}
+
 fn is_solid_opening_entry(entry: &RoomItem, attrs: &dyn ElementAttributes) -> bool {
     const DIRECT_OPENING_NOUNS: &[&str] = &["HOLE", "OPEN", "SLH", "NBOX", "NCYL", "NXTR"];
     const SOLID_FITTING_NOUNS: &[&str] = &["PFIT", "FIXING", "FIXI", "FITT", "SBFI"];
@@ -695,7 +701,7 @@ fn is_solid_opening_entry(entry: &RoomItem, attrs: &dyn ElementAttributes) -> bo
     }
     let text = [
         attrs.name_of(entry.refno),
-        attrs.attr_string_of(entry.refno, "JGOBJBASE"),
+        jgobjbase_of(entry.refno, attrs),
         attrs.attr_string_of(entry.refno, "DESC"),
         attrs.attr_string_of(entry.refno, "STEXT"),
     ]
@@ -2366,7 +2372,7 @@ pub fn evaluate_attrs(
                     .iter()
                     .filter(|e| PLATE_NOUNS.contains(&e.noun.as_str()))
                 {
-                    let jgobjbase = attrs.attr_string_of(item.refno, "JGOBJBASE");
+                    let jgobjbase = jgobjbase_of(item.refno, attrs);
                     let desc = attrs.attr_string_of(item.refno, "DESC");
                     let text = [
                         attrs.name_of(item.refno),
@@ -2488,7 +2494,7 @@ pub fn evaluate_attrs(
                     .iter()
                     .filter(|e| is_solid_opening_entry(e, attrs))
                 {
-                    let jgobjbase = attrs.attr_string_of(open.refno, "JGOBJBASE");
+                    let jgobjbase = jgobjbase_of(open.refno, attrs);
                     let text = [
                         attrs.name_of(open.refno),
                         attrs.attr_string_of(open.refno, "SPREF"),

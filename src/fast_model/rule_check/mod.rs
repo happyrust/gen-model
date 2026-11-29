@@ -4697,7 +4697,7 @@ pub(crate) async fn load_negative_openings(
         "FLOOR", "CFLOOR", "WALL", "GWALL", "CWALL", "STWALL", "PANE", "PFIT", "FIXING", "FITT",
         "SBFI",
     ];
-    let hosts: Vec<RefU64> = {
+    let hosts: Vec<(RefU64, Aabb)> = {
         let tree = GLOBAL_AABB_TREE.read().await;
         if !spatial_state::current_state().is_ready() {
             return Arc::new(Vec::new());
@@ -4708,7 +4708,7 @@ pub(crate) async fn load_negative_openings(
         );
         tree.locate_intersecting_bounds(&probe)
             .filter(|e| HOST_NOUNS.contains(&e.noun.as_str()))
-            .map(|e| e.refno)
+            .map(|e| (e.refno, e.aabb))
             .collect()
     };
     if hosts.is_empty() {
@@ -4738,18 +4738,18 @@ pub(crate) async fn load_negative_openings(
         const SUB_CONTAINERS: &[&str] = &[
             "SBFI", "CMPF", "TMPL", "PFIT", "FIXING", "FITT", "FLOOR", "CFLOOR",
         ];
-        let mut neg_targets: Vec<(RefU64, String)> = Vec::new();
+        let mut neg_targets: Vec<(RefU64, String, Aabb)> = Vec::new();
         let mut seen: HashSet<RefU64> = HashSet::new();
-        for host in hosts {
+        for (host, host_aabb) in hosts {
             for (child_ref, child_noun) in attrs.children_of(host) {
                 if NEG_NOUNS.contains(&child_noun.as_str()) {
                     if seen.insert(child_ref) {
-                        neg_targets.push((child_ref, child_noun));
+                        neg_targets.push((child_ref, child_noun, host_aabb));
                     }
                 } else if SUB_CONTAINERS.contains(&child_noun.as_str()) {
                     for (sub_ref, sub_noun) in attrs.children_of(child_ref) {
                         if NEG_NOUNS.contains(&sub_noun.as_str()) && seen.insert(sub_ref) {
-                            neg_targets.push((sub_ref, sub_noun));
+                            neg_targets.push((sub_ref, sub_noun, host_aabb));
                         }
                     }
                 }
@@ -4758,14 +4758,14 @@ pub(crate) async fn load_negative_openings(
         if neg_targets.is_empty() {
             return Vec::new();
         }
-        let Some(first_dbnum) = neg_targets.iter().find_map(|(r, _)| attrs.dbnum_of(*r)) else {
+        let Some(first_dbnum) = neg_targets.iter().find_map(|(r, _, _)| attrs.dbnum_of(*r)) else {
             return Vec::new();
         };
         let Ok(set) = svc.build_set(first_dbnum, None) else {
             return Vec::new();
         };
         let mut out = Vec::with_capacity(neg_targets.len());
-        for (refno, noun) in neg_targets {
+        for (refno, noun, host_aabb) in neg_targets {
             let r = e3d_io::refno::RefNo::new(refno.get_0(), refno.get_1());
             let el = set.element(r);
             let Some((lmin, lmax)) = negative_local_bounds(&el, &noun) else {
@@ -4774,8 +4774,10 @@ pub(crate) async fn load_negative_openings(
             let Ok(world) = e3d_model::transform::world_matrix(&el) else {
                 continue;
             };
-            if let Some(aabb) = transform_local_bounds(&world, lmin, lmax) {
-                out.push((refno, noun, aabb));
+            if let Some(raw_aabb) = transform_local_bounds(&world, lmin, lmax)
+                && let Some(clipped) = clip_negative_to_host(&raw_aabb, &host_aabb)
+            {
+                out.push((refno, noun, clipped));
             }
         }
         out
@@ -4792,19 +4794,33 @@ fn negative_local_bounds(
     el: &e3d_io::db_element::DbElement,
     noun: &str,
 ) -> Option<([f64; 3], [f64; 3])> {
+    // 排除建筑级大尺度布尔挖空（如直径 33m 的安全壳环形楼板掏空 NCYL），并对超长冲孔高度做有限截断后再与宿主相交裁剪。
+    const MAX_OPENING_SPAN_MM: f64 = 8000.0;
+    const MAX_CYL_DIAM_MM: f64 = 6000.0;
+    const MAX_PUNCH_DEPTH_MM: f64 = 20000.0;
     match noun {
         "NBOX" => {
             let x = el.get_double("XLEN").ok().flatten()?;
             let y = el.get_double("YLEN").ok().flatten()?;
             let z = el.get_double("ZLEN").ok().flatten()?;
-            (x > 0.0 && y > 0.0 && z > 0.0)
-                .then_some(([-0.5 * x, -0.5 * y, -0.5 * z], [0.5 * x, 0.5 * y, 0.5 * z]))
+            if !(x > 0.0 && y > 0.0 && z > 0.0 && x.min(y).min(z) <= MAX_OPENING_SPAN_MM)
+                || (x > MAX_OPENING_SPAN_MM && y > MAX_OPENING_SPAN_MM)
+            {
+                return None;
+            }
+            let xc = x.min(MAX_PUNCH_DEPTH_MM);
+            let yc = y.min(MAX_PUNCH_DEPTH_MM);
+            let zc = z.min(MAX_PUNCH_DEPTH_MM);
+            Some(([-0.5 * xc, -0.5 * yc, -0.5 * zc], [0.5 * xc, 0.5 * yc, 0.5 * zc]))
         }
         "NCYL" => {
             let d = el.get_double("DIAM").ok().flatten()?;
             let h = el.get_double("HEIG").ok().flatten()?.abs();
-            (d > 0.0 && h > 0.0)
-                .then_some(([-0.5 * d, -0.5 * d, -0.5 * h], [0.5 * d, 0.5 * d, 0.5 * h]))
+            if !(d > 0.0 && d <= MAX_CYL_DIAM_MM && h > 0.0) {
+                return None;
+            }
+            let hc = h.min(MAX_PUNCH_DEPTH_MM);
+            Some(([-0.5 * d, -0.5 * d, -0.5 * hc], [0.5 * d, 0.5 * d, 0.5 * hc]))
         }
         "NXTR" => {
             let h = el.get_double("HEIG").ok().flatten()?;
@@ -4829,11 +4845,30 @@ fn negative_local_bounds(
                     }
                 }
             }
-            (min_x.is_finite() && max_x > min_x && max_y > min_y)
-                .then_some(([min_x, min_y, 0.0f64.min(h)], [max_x, max_y, 0.0f64.max(h)]))
+            let hc = h.clamp(-MAX_PUNCH_DEPTH_MM, MAX_PUNCH_DEPTH_MM);
+            (min_x.is_finite()
+                && max_x > min_x
+                && max_y > min_y
+                && (max_x - min_x) <= MAX_OPENING_SPAN_MM
+                && (max_y - min_y) <= MAX_OPENING_SPAN_MM)
+                .then_some(([min_x, min_y, 0.0f64.min(hc)], [max_x, max_y, 0.0f64.max(hc)]))
         }
         _ => None,
     }
+}
+
+fn clip_negative_to_host(neg: &Aabb, host: &Aabb) -> Option<Aabb> {
+    let mins = Point::new(
+        neg.mins.x.max(host.mins.x),
+        neg.mins.y.max(host.mins.y),
+        neg.mins.z.max(host.mins.z),
+    );
+    let maxs = Point::new(
+        neg.maxs.x.min(host.maxs.x),
+        neg.maxs.y.min(host.maxs.y),
+        neg.maxs.z.min(host.maxs.z),
+    );
+    (mins.x <= maxs.x && mins.y <= maxs.y && mins.z <= maxs.z).then(|| Aabb::new(mins, maxs))
 }
 
 fn transform_local_bounds(
