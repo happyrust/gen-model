@@ -1,0 +1,45 @@
+# =============================================================================
+# 三维模型规范校验按项目外置配置模板（rule_check.toml）
+# =============================================================================
+# 搜索顺序（按文件 mtime 自动热加载，无需重启 aios-database）：
+#   1. 环境变量 RULE_CHECK_CONFIG 指定的绝对或相对路径
+#   2. 服务当前工作目录下的 ./rule_check.toml
+#   3. ./resource/rule_check.toml
+#
+# 以下所有字段均展示内置缺省值；按项目只需覆盖与缺省不同的键即可。
+
+[rooms]
+# 同排并柜间距上限（mm，与电气#B35 一致：<= 200 mm 视为同排）
+cabinet_row_gap_max_mm = 200.0
+# 同排机柜沿正面进深方向的中心偏差容差（mm）
+cabinet_row_depth_tol_mm = 400.0
+# 精确匹配的电气房间号白名单（大小写不敏感，例如 ["R512", "1N0304"]）
+electrical_room_numbers = []
+# 电气设备间 / 配电室识别关键字（匹配 room_num 或房间元素 NAME，大小写不敏感）
+electrical_room_keywords = ["电气设备间", "配电室", "配电间", "SWITCHGEAR", "ELEC"]
+# 开关柜 / 机柜设备名称结尾后缀（大小写不敏感）
+cabinet_name_suffixes = ["RD", "DL", "TB"]
+# 蓄电池设备名称包含关键字（大小写不敏感）
+battery_name_keywords = ["BT"]
+# 变压器设备名称结尾后缀（大小写不敏感）
+transformer_name_suffixes = ["TR"]
+# 配电室多出口间最小距离（mm，默认 6000 mm = 6 m）
+exit_min_spacing_mm = 6000.0
+# 需 >= 2 个出口的配电室长度阈值（mm，默认 7000 mm = 7 m）
+exit_2_room_len_mm = 7000.0
+# 需 >= 3 个出口的配电室长度阈值（mm，默认 60000 mm = 60 m）
+exit_3_room_len_mm = 60000.0
+# 搜索房间周界门洞时的房间包围盒外扩余量（mm，覆盖嵌在墙体厚度内的门洞）
+door_search_margin_mm = 500.0
+
+[scope_naming]
+# 仪控专业 SITE 名称包含关键字（大小写不敏感）
+instrument_site_keywords = ["INSTHB", "INST", "仪控"]
+# 仪表管线 ZONE 名称包含关键字（大小写不敏感）
+instrument_tubing_zone_keywords = ["ITUB", "YK-TUBE"]
+# 仪控设备 ZONE 名称包含关键字（大小写不敏感）
+instrument_device_zone_keywords = ["INST", "仪表", "NPIC-EM", "传感器", "温度计"]
+# 电气专业 SITE 名称包含关键字（大小写不敏感）
+electrical_site_keywords = ["ELECHB", "ELEC", "电气"]
+# 小三箱 / 转接盒 ZONE 名称包含关键字（大小写不敏感）
+small_box_zone_keywords = ["YK", "转接盒", "JBOX"]

@@ -8315,4 +8315,21 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn example_rule_check_toml_parses_and_matches_defaults() {
+        #[derive(Deserialize)]
+        struct FullExampleToml {
+            rooms: room_rules::RoomRuleConfig,
+            scope_naming: ScopeNamingConfig,
+        }
+        let raw = include_str!("../../../scripts/templates/rule_check.example.toml");
+        let parsed: FullExampleToml = toml::from_str(raw).expect("valid rule_check.example.toml");
+        assert_eq!(parsed.scope_naming, ScopeNamingConfig::default());
+        let def_rooms = room_rules::RoomRuleConfig::default();
+        assert_eq!(parsed.rooms.cabinet_name_suffixes, def_rooms.cabinet_name_suffixes);
+        assert_eq!(parsed.rooms.battery_name_keywords, def_rooms.battery_name_keywords);
+        assert_eq!(parsed.rooms.transformer_name_suffixes, def_rooms.transformer_name_suffixes);
+        assert_eq!(parsed.rooms.electrical_room_keywords, def_rooms.electrical_room_keywords);
+    }
 }
