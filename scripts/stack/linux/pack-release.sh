@@ -26,19 +26,25 @@ pack-release.sh —— 出 Linux（x86_64）的离线安装包
 
 用法
   pack-release.sh --from <Windows 包解开的目录> --surreal <文件> --backend <文件> \
-                  --nginx <文件> --mime <文件> --jq <文件> [--agent <文件>] --out <输出目录>
+                  --nginx <文件> --mime <文件> --jq <文件> [--agent <文件>] \
+                  [--backend-commit <提交号> [--backend-branch <分支名>]] --out <输出目录>
 
 参数
   --from <目录>      Windows 离线包解开的目录：里面要有 release.json 和 config、resource、schema、web、www
   --surreal <文件>   Linux 版数据库程序（自家分支的 surreal）；版本要和 Windows 包里的相同
-  --backend <文件>   Linux 版后端程序 aios-database；版本和提交要和 Windows 包里的相同
+  --backend <文件>   Linux 版后端程序 aios-database；版本要相同，提交默认核对 Windows 包里的那一个
+  --backend-commit <提交号>
+                     （可选）Linux 版后端从并入发布线后的新提交编译时，指定期望的提交号前缀（7–40 位十六进制）；
+                     版本号仍须与 Windows 包相同，清单如实记录该提交号
+  --backend-branch <分支名>
+                     （可选）配 --backend-commit 使用，写进清单的后端分支名（缺省沿用 Windows 包的记录）
   --nginx <文件>     nginx 程序
   --mime <文件>      nginx 的 mime.types
   --jq <文件>        jq 的静态程序（入口读写 JSON 用；本脚本也用它）
   --agent <文件>     （可选）面板代理 deploy-dash-agent 的 Linux 版
   --out <目录>       输出目录：里面会多出 <包名>/、<包名>.tar.gz、<包名>.tar.gz.sha256、<包名>.release.json
   --allow-backend-mismatch
-                     后端的版本或提交和 Windows 包里的不一样时照样出包。出来的包名带 TEST，清单里 channel 是 test。
+                     后端的版本或提交和期望值不一样时照样出包。出来的包名带 TEST，清单里 channel 是 test。
                      只用来试打包流程，不能当正式包发。
 
 退出码：0 出好了；2 有东西不对，没有出包。
@@ -47,13 +53,16 @@ USAGE
 
 # ─────────────────────────── 参数 ───────────────────────────
 
-FROM=''; SURREAL=''; BACKEND=''; NGINX=''; MIME=''; JQ_SRC=''; AGENT=''; OUT=''; ALLOW_MISMATCH=false
+FROM=''; SURREAL=''; BACKEND=''; NGINX=''; MIME=''; JQ_SRC=''; AGENT=''; OUT=''
+BACKEND_EXPECT_COMMIT=''; BACKEND_EXPECT_BRANCH=''; ALLOW_MISMATCH=false
 need() { [[ $# -ge 2 && -n "$2" ]] || die "$1 后面要跟一个值"; }
 while (( $# > 0 )); do
     case "$1" in
         --from) need "$@"; FROM="$2"; shift 2 ;;
         --surreal) need "$@"; SURREAL="$2"; shift 2 ;;
         --backend) need "$@"; BACKEND="$2"; shift 2 ;;
+        --backend-commit) need "$@"; BACKEND_EXPECT_COMMIT="$2"; shift 2 ;;
+        --backend-branch) need "$@"; BACKEND_EXPECT_BRANCH="$2"; shift 2 ;;
         --nginx) need "$@"; NGINX="$2"; shift 2 ;;
         --mime) need "$@"; MIME="$2"; shift 2 ;;
         --jq) need "$@"; JQ_SRC="$2"; shift 2 ;;
@@ -64,6 +73,12 @@ while (( $# > 0 )); do
         *) die "不认识的参数：$1（用法见 --help）" ;;
     esac
 done
+if [[ -n "$BACKEND_EXPECT_COMMIT" && ! "$BACKEND_EXPECT_COMMIT" =~ ^[0-9a-f]{7,40}$ ]]; then
+    die "--backend-commit 要是 7–40 位小写十六进制提交号，收到：$BACKEND_EXPECT_COMMIT"
+fi
+if [[ -n "$BACKEND_EXPECT_BRANCH" && -z "$BACKEND_EXPECT_COMMIT" ]]; then
+    die "--backend-branch 只能配合 --backend-commit 使用"
+fi
 if [[ -z "$FROM" || -z "$SURREAL" || -z "$BACKEND" || -z "$NGINX" || -z "$MIME" || -z "$JQ_SRC" || -z "$OUT" ]]; then
     die '参数不全：--from、--surreal、--backend、--nginx、--mime、--jq、--out 都要给（用法见 --help）'
 fi
@@ -168,8 +183,11 @@ SURREAL_LINE=$(first_line "$STAGE/bin/surreal" version)
 say "  数据库  $SURREAL_LINE"
 
 want_backend=$(win '.components[] | select(.id == "backend") | .version')
-want_commit=$(win '.components[] | select(.id == "backend") | .commit')
-[[ -n "$want_backend" && -n "$want_commit" ]] || die "$WIN_MANIFEST 的 components 里没有 backend 的版本或提交"
+win_commit=$(win '.components[] | select(.id == "backend") | .commit')
+win_branch=$(win '.components[] | select(.id == "backend") | .branch')
+[[ -n "$want_backend" && -n "$win_commit" ]] || die "$WIN_MANIFEST 的 components 里没有 backend 的版本或提交"
+want_commit="${BACKEND_EXPECT_COMMIT:-$win_commit}"
+want_branch="${BACKEND_EXPECT_BRANCH:-$win_branch}"
 BACKEND_LINE=$(first_line "$STAGE/bin/aios-database" version)
 if [[ "$BACKEND_LINE" =~ ([0-9]+\.[0-9]+\.[0-9]+)\+g([0-9a-f]{7,40})(\.[0-9]+)? ]]; then
     BACKEND_VERSION="${BASH_REMATCH[1]}"; BACKEND_COMMIT="${BASH_REMATCH[2]}"; BACKEND_BUILD="${BASH_REMATCH[0]}"
@@ -180,8 +198,8 @@ say "  后端    $BACKEND_LINE"
 MISMATCH=false
 if [[ "$BACKEND_VERSION" != "$want_backend" || ( "$BACKEND_COMMIT" != "$want_commit"* && "$want_commit" != "$BACKEND_COMMIT"* ) ]]; then
     MISMATCH=true
-    mismatch_text="Windows 包里的后端是 $want_backend @ $want_commit，给的这一个是 $BACKEND_VERSION @ $BACKEND_COMMIT"
-    [[ "$ALLOW_MISMATCH" == true ]] || die "后端程序和 Windows 包里的不是同一版：$mismatch_text。没有出包（只是试打包流程的话，加 --allow-backend-mismatch）"
+    mismatch_text="期望后端是 $want_backend @ $want_commit，给的这一个是 $BACKEND_VERSION @ $BACKEND_COMMIT"
+    [[ "$ALLOW_MISMATCH" == true ]] || die "后端程序和期望的不是同一版：$mismatch_text。没有出包（只是试打包流程的话，加 --allow-backend-mismatch）"
     say "  注意：$mismatch_text。按 --allow-backend-mismatch 照样出，包名带 TEST"
 fi
 
@@ -193,6 +211,14 @@ JQ_LINE=$(first_line "$STAGE/bin/jq" --version)
 [[ "$JQ_LINE" =~ ([0-9]+\.[0-9]+(\.[0-9]+)?) ]] || die "读不出 jq 的版本：jq --version 报的是「${JQ_LINE:-没有输出}」"
 JQ_VERSION="${BASH_REMATCH[1]}"
 say "  jq      $JQ_LINE"
+
+AGENT_LINE=''; AGENT_VERSION=''
+if [[ -n "$AGENT" ]]; then
+    AGENT_LINE=$(first_line "$STAGE/deploy-dash-agent" --version)
+    [[ "$AGENT_LINE" =~ ([0-9]+\.[0-9]+\.[0-9]+) ]] || die "读不出面板代理的版本：deploy-dash-agent --version 报的是「${AGENT_LINE:-没有输出}」"
+    AGENT_VERSION="${BASH_REMATCH[1]}"
+    say "  面板代理 $AGENT_LINE"
+fi
 
 STACK_VERSION=$(sed -n "s/^STACK_VERSION='\(.*\)'\$/\1/p" "$STAGE/stack.sh")
 [[ -n "$STACK_VERSION" ]] || die "读不出 stack.sh 的版本（没找到 STACK_VERSION='…' 那一行）"
@@ -225,7 +251,9 @@ has_agent=false; [[ -z "$AGENT" ]] || has_agent=true
     --arg name "$NAME" --arg created "$(date '+%Y-%m-%dT%H:%M:%S%:z')" --arg win_sha "$(sha256sum "$WIN_MANIFEST" | cut -c1-64)" \
     --arg stack_version "$STACK_VERSION" --arg glibc "$GLIBC" \
     --arg surreal_line "$SURREAL_LINE" --arg backend_line "$BACKEND_LINE" --arg backend_version "$BACKEND_VERSION" --arg backend_build "$BACKEND_BUILD" \
+    --arg backend_commit "$BACKEND_COMMIT" --arg backend_branch "$want_branch" --arg explicit_commit "$BACKEND_EXPECT_COMMIT" \
     --arg nginx_line "$NGINX_LINE" --arg nginx_version "$NGINX_VERSION" --arg jq_version "$JQ_VERSION" \
+    --arg agent_line "$AGENT_LINE" --arg agent_version "$AGENT_VERSION" \
     --arg mismatch "$MISMATCH" --arg mismatch_text "${mismatch_text-}" --arg has_agent "$has_agent" '
     def w: $win[0];
     def f: $files[0];
@@ -254,13 +282,15 @@ has_agent=false; [[ -z "$AGENT" ]] || has_agent=true
         components: ([
             {id: "database", title: (wcomp("database") | .title), version: (wcomp("database") | .version), path: "bin/surreal", reports: $surreal_line},
             ({id: "backend", title: (wcomp("backend") | .title), version: $backend_version, path: "bin/aios-database", build_id: $backend_build, reports: $backend_line}
-                + (if $mismatch == "true" then {mismatch: $mismatch_text} else (wcomp("backend") | {repo, branch, commit}) end)),
+                + (if $mismatch == "true" then {mismatch: $mismatch_text}
+                   elif $explicit_commit != "" then {repo: (wcomp("backend") | .repo), branch: $backend_branch, commit: $backend_commit}
+                   else (wcomp("backend") | {repo, branch, commit}) end)),
             (wcomp("plant3d-web") | {id, title, version, path, built_at, repo, branch, commit, source}),
             (wcomp("plant-ui") | {id, title, version, path, repo, branch, commit, source}),
             {id: "stack", title: "一键部署入口 stack（Linux 版）", version: $stack_version, path: "stack.sh"},
             {id: "nginx", title: "nginx", version: $nginx_version, path: "bin/nginx/nginx", reports: $nginx_line},
             {id: "jq", title: "jq", version: $jq_version, path: "bin/jq"}
-        ] + (if $has_agent == "true" then [{id: "deploy-agent", title: "部署面板代理 deploy-dash-agent（Linux 版）", path: "deploy-dash-agent"}] else [] end)
+        ] + (if $has_agent == "true" then [{id: "deploy-agent", title: "部署面板代理 deploy-dash-agent（Linux 版）", version: $agent_version, path: "deploy-dash-agent", reports: $agent_line}] else [] end)
             | map(. + info(.path))),
         not_included: ([
             "rs-server（Linux 版入口还没有接）",
@@ -287,7 +317,9 @@ cp -- "$OUT/$NAME/release.json" "$OUT/$NAME.release.json"
 
 # 出完再查一遍：压缩包里入口和程序带着执行权限，文件个数和清单一致。
 tar -tvzf "$OUT/$NAME.tar.gz" >"$TMP/listing"
-for path in stack.sh bin/surreal bin/aios-database bin/nginx/nginx bin/jq; do
+exec_paths=(stack.sh bin/surreal bin/aios-database bin/nginx/nginx bin/jq)
+[[ -z "$AGENT" ]] || exec_paths+=(deploy-dash-agent)
+for path in "${exec_paths[@]}"; do
     grep -qE "^-rwxr-xr-x .* $NAME/$path\$" "$TMP/listing" || die "压缩包里 $path 没有带上执行权限（或者不在）"
 done
 in_tar=$(grep -c '^-' "$TMP/listing"); in_manifest=$("$JQ" '.totals.files' "$OUT/$NAME.release.json")
