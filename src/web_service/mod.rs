@@ -315,17 +315,6 @@ impl ApiError {
             .and_then(|error| dependency_unavailable(error, &message))
         {
             classified
-        } else if let Some(db_tree_error) =
-            error.downcast_ref::<crate::data_interface::db_tree::DbTreeError>()
-        {
-            match db_tree_error {
-                crate::data_interface::db_tree::DbTreeError::NotDurable => {
-                    Self::precondition(message)
-                }
-                crate::data_interface::db_tree::DbTreeError::NotFound(_) => {
-                    Self::not_found(message)
-                }
-            }
         } else if error
             .downcast_ref::<crate::data_interface::model_rebuild::ModelFullRebuildDisabled>()
             .is_some()
@@ -755,16 +744,6 @@ async fn serve_with_ready(
         .route("/api/v1/pbs/children", get(pbs::pbs_children))
         .route("/api/v1/pbs/ancestors", get(pbs::pbs_ancestors))
         .route("/api/v1/pbs/refnos", get(pbs::pbs_refnos))
-        // 运行期读取 / 热更新房间认定规则（不重启进程；改完后点「重新初始化房间模型」生效）。
-        .route(
-            "/api/v1/rooms/rule",
-            get(handlers::rooms_rule_get).put(handlers::rooms_rule_put),
-        )
-        // 只读预览：按传入的房间筛选与提取规则试跑，返回候选/命中统计与房间号样本，不改动数据库与现行规则。
-        .route(
-            "/api/v1/rooms/rule/preview",
-            post(handlers::rooms_rule_preview),
-        )
         .route(
             "/api/v1/dbnums/{dbnum}/model/ensure",
             post(handlers::dbnum_model_ensure),
