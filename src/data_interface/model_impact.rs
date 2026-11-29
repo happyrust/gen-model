@@ -560,9 +560,11 @@ fn wnoevt_no_event_names() -> &'static HashSet<String> {
 ///
 /// S6 之前这里问的是「效果表 [`AttributeEffect::DataOnly`] ∧ DCHC = 0」，恰好放行五个名字；
 /// 那张手写表退成报表分类与 `no_model` 的分档依据（[`attribute_is_curated_metadata`]），不再是判决输入。
-/// 字典 3941 个 DCHC = 0 的名字里，读取集合挡 `BRAD CMPR COMPRE DIR ELDATA FILL GRDREF GTYP HREF HSPE JFRE MINBEN NARE
-/// NGMR OUTD PKEY PSPE TREF UKEY VXREF` 二十个（core 不重画、我们却真拿来生成的输入；`COMPRE` 是 e3d-io 目录求值
-/// 替生成器在设计件上读的，GitHub #132；`GRDREF` 是 REFGLN 对侧网格面），其余 3921 个都放行。其中 11 个被
+/// 字典 3941 个 DCHC = 0 的名字里，读取集合挡 `BRAD CLGREF CMPR COMPRE DIR ELDATA FILL GRDREF GTYP HREF HSPE JFRE
+/// MINBEN NARE NBORE NGMR OUTD PDAREF PKEY PSPE RESTRI SWING TREF UKEY VXREF WTHREF` 二十六个（core 不重画、我们却
+/// 真拿来生成的输入；`COMPRE` 是 e3d-io 目录求值替生成器在设计件上读的，GitHub #132；`GRDREF` 是 REFGLN 对侧网格面；
+/// `CLGREF` 是 TRNCUR 等高线取高程，`PDAREF` / `WTHREF` / `NBORE` 是管壁厚表，`SWING` 是 HRGATE 门开没开；`RESTRI`
+/// 只是 category 非图形名词表里的名字，按扫描规则宽收），其余 3915 个都放行。其中 11 个被
 /// 手写表登记成几何 / 级联输入（`DKEY DDPR FSPREF SCREF STYP CURD PTYP` 与 `SIZE MAXA ORRF PTOF`）：
 /// 它们既不是 core 的重画输入、生成器也不读——手写表那一格是当年按语义猜的，判决以两票为准；
 /// [`tests::the_two_votes_override_the_hand_tables_for_exactly_eleven_names`] 逐个点名钉住，名单变了就得重新问
@@ -2602,12 +2604,11 @@ mod tests {
             other,
             "gen_model.non_attribute_literals 与源码重扫不一致，重跑 output/gen_read_set.py"
         );
-        // 目录参数、结构连接、电缆端点，再加上刚体前移读的 BFORI / ORI / POS。
+        // 2026-09-15：目录参数 + 结构连接五个 + 电缆端点两个。
         assert_eq!(
             file.gen_model.names,
             [
-                "BFORI", "CFRA", "CREF", "ENDREF", "JOIE", "JOIS", "ORI", "PARA", "PFRE", "POS",
-                "STAREF",
+                "CFRA", "CREF", "ENDREF", "JOIE", "JOIS", "PARA", "PFRE", "STAREF"
             ]
         );
 
@@ -2774,11 +2775,14 @@ mod tests {
         }
     }
 
-    /// S5 验收：集合里 DCHC=0 的成员逐个点名（今天二十个。十九个来自 e3d-model：`DIR` catalogue_point、
+    /// S5 验收：集合里 DCHC=0 的成员逐个点名（今天二十六个。二十五个来自 e3d-model：`DIR` catalogue_point、
     /// `FILL`/`PKEY` section、`GTYP` route、`UKEY` udet、`VXREF` polyhedron、`NGMR` catalogue 的宿主扣减、
     /// 电缆在途段的 `CMPR`/`OUTD`/`MINBEN` 与连接弯半径 `BRAD`、GENPRI 归档里的 B-rep `ELDATA`、跨管分支点接管的
     /// `HREF`/`TREF`（route）、吊架与竖井 spec 门 `HSPE`/`PSPE`（route / pipeline）、PJOI 现算标架找目录件
-    /// 中性轴线的 `NARE`、SJOI 现算标架里关节留不留在站位的 `JFRE`（datum）、REFGLN 对侧网格面的 `GRDREF`；一个来自 e3d-io 目录求值的设计侧读点：支撑件的管外径经 `COMPRE` 找被支撑的构件
+    /// 中性轴线的 `NARE`、SJOI 现算标架里关节留不留在站位的 `JFRE`（datum）、REFGLN 对侧网格面的 `GRDREF`、
+    /// TRNCUR 等高线取高程的 `CLGREF`（terrain）、管壁厚表的 `PDAREF`/`WTHREF`/`NBORE`（catalogue_point）、
+    /// HRGATE 门开没开的 `SWING`（handrail），外加按扫描规则宽收的名词名 `RESTRI`（category，不是读点）；
+    /// 一个来自 e3d-io 目录求值的设计侧读点：支撑件的管外径经 `COMPRE` 找被支撑的构件
     /// （[`E3D_IO_DESIGN_SIDE_READS`]，GitHub #132）——core 会话内不为它们重画，我们却真拿它们生成，S6 的第二票就是
     /// 为它们立的）；老五个元数据名一个都不在（S6 「`NAME` 等仍放行」的前提）。
     #[test]
@@ -2792,8 +2796,9 @@ mod tests {
         assert_eq!(
             zero,
             [
-                "BRAD", "CMPR", "COMPRE", "DIR", "ELDATA", "FILL", "GRDREF", "GTYP", "HREF", "HSPE",
-                "JFRE", "MINBEN", "NARE", "NGMR", "OUTD", "PKEY", "PSPE", "TREF", "UKEY", "VXREF"
+                "BRAD", "CLGREF", "CMPR", "COMPRE", "DIR", "ELDATA", "FILL", "GRDREF", "GTYP",
+                "HREF", "HSPE", "JFRE", "MINBEN", "NARE", "NBORE", "NGMR", "OUTD", "PDAREF",
+                "PKEY", "PSPE", "RESTRI", "SWING", "TREF", "UKEY", "VXREF", "WTHREF"
             ]
         );
         for name in DATA_ONLY_ATTR_NAMES {
@@ -2879,7 +2884,13 @@ mod tests {
         // 2026-11-24：e3d-model `4bac94c`（REFGLN 按两张 GRIDPL 的交线裁网格参考线）读 `GRDREF` /
         // `LVIS` / `RADIPL`。`e3d_model` 一半 206 → 209，并集 208 → 211。`GRDREF` 是字典 DCHC=0，
         // 上面那一列从 19 个变成 20 个；`LVIS` 是 DCHC=4，`RADIPL` 不在字典里。
-        assert_eq!(generation_read_set().len(), 211, "读取集合条数漂移");
+        // 2026-11-29：随 e3d-model main 11-26 到 11-28 的 14 个提交（到 `3352bb6`：板类成孔、ZDJ / YCYK 订正、
+        // 船舶管壁厚、制图辅助、HRGATE / STRFLT / CTCOUP、平台、舱室装修、吊顶砖、直爬梯、斜梯）重生成。
+        // `e3d_model` 一半 209 → 250（+41）。模型面一半 11 → 8：`51e91ffa6` 起结构连接按 `raw_dchc_code(3)` 认
+        // 摆放属性，源码里不再写 `BFORI` / `ORI` / `POS`；`POS` / `ORI` 仍由 `e3d_model` 一半带着，`BFORI` 出了
+        // 并集——三者字典 DCHC=3，元数据门第一票就不放行，第二票对它们不起作用。并集 211 → 251。新进的 DCHC=0
+        // 有六个：`CLGREF`、`NBORE` / `PDAREF` / `WTHREF`、`SWING` 与宽收的 `RESTRI`，上面那一列从 20 个变成 26 个。
+        assert_eq!(generation_read_set().len(), 251, "读取集合条数漂移");
     }
 
     /// `PLCF`（开发计划 2026-09-15 S1 / D4）：三态与字典快照对得上，且**只作报表**——
@@ -3156,11 +3167,13 @@ mod tests {
                 "{name} 老名单必须是新门的子集"
             );
         }
-        // 规模：字典 3941 个 DCHC=0 的名字，读取集合挡二十个（第十一个是 GENPRI 归档的 `ELDATA`，
+        // 规模：字典 3941 个 DCHC=0 的名字，读取集合挡二十六个（第十一个是 GENPRI 归档的 `ELDATA`，
         // 第十二到十五个是 AMS 九库收口带进的 `HREF` / `HSPE` / `PSPE` / `TREF`，第十六个是
         // 2026-11-06 `JFRE`，第十七个是 2026-11-10 电缆连接弯半径的 `BRAD`，第十八个是同日 PJOI 现算标架
         // 找中性轴线的 `NARE`，第十九个是 2026-11-11 支撑件找被支撑构件的 `COMPRE`——e3d-io 目录求值在设计件上
-        // 读的，GitHub #132，第二十个是 2026-11-24 REFGLN 对侧网格面的 `GRDREF`），其余全部放行。
+        // 读的，GitHub #132，第二十个是 2026-11-24 REFGLN 对侧网格面的 `GRDREF`，第二十一到二十六个是 2026-11-29
+        // 随 e3d-model main 重生成带进的 `CLGREF`、`NBORE` / `PDAREF` / `WTHREF`、`SWING` 与宽收的 `RESTRI`），
+        // 其余全部放行。
         let zero: Vec<&String> = dchc_change_classes()
             .iter()
             .filter(|(_, code)| **code == 0)
@@ -3173,7 +3186,7 @@ mod tests {
             .count();
         assert_eq!(
             admitted,
-            3941 - 20,
+            3941 - 26,
             "放行数 = DCHC=0 − 读取集合里的 DCHC=0 成员"
         );
     }
