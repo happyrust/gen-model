@@ -17,7 +17,7 @@
 # 必备数据和库版本的细查。依赖：bash 4+、coreutils、curl、awk、ss（iproute2）、setsid 和 flock（util-linux）、jq（包里 bin/jq）。
 
 set -u
-STACK_VERSION='0.4.0-linux.1'
+STACK_VERSION='0.4.0-linux.2'
 SERVICES=(database backend frontend)
 export LC_ALL=C.UTF-8 2>/dev/null || true
 
@@ -241,6 +241,14 @@ port_owners() {
             found = 0; rest = $0
             while (match(rest, /pid=[0-9]+/)) { print substr(rest, RSTART + 4, RLENGTH - 4); rest = substr(rest, RSTART + RLENGTH); found = 1 }
             if (!found) print 0 }' | sort -un
+}
+# 这个进程是不是在听某个受保护的端口。是：打出那个端口号，返回 0。
+protected_port_of() {
+    local pid="$1" port
+    for port in $PROTECT_PORTS; do
+        if [[ " $(port_owners "$port" | tr '\n' ' ') " == *" $pid "* ]]; then printf '%s' "$port"; return 0; fi
+    done
+    return 1
 }
 mem_available_gb() { awk '/^MemAvailable:/ { printf "%.1f", $2 / 1048576 }' /proc/meminfo; }
 under_root() { [[ "$1/" == "$ROOT/"* ]]; }
@@ -643,49 +651,62 @@ wait_ready() {
 
 # ─────────────────────────── 预检 ───────────────────────────
 
-PROBLEMS=0
-problem() { say "  ✗ $1"; [[ -n "${2-}" ]] && say "      怎么办：$2"; PROBLEMS=$(( PROBLEMS + 1 )); }
+PROBLEMS=0; FIRST_PROBLEM=''
+problem() { say "  ✗ $1"; [[ -n "${2-}" ]] && say "      怎么办：$2"; (( PROBLEMS == 0 )) && FIRST_PROBLEM="$1"; PROBLEMS=$(( PROBLEMS + 1 )); }
 note() { say "  · $1"; }
 
-preflight() {
-    PROBLEMS=0
+# 预检分成几块：up 和 doctor 全做；只起一个服务（start）时只做和那个服务有关的几块。
+check_tools() {
     local tool
     for tool in curl awk ss setsid flock realpath; do command -v "$tool" >/dev/null 2>&1 || problem "这台机器上没有 $tool" '装上它（Ubuntu：apt install curl iproute2 util-linux coreutils gawk）'; done
     [[ -n "$JQ" && -x "$JQ" ]] || problem '找不到 jq（读后端的应答、写状态文件都要它）' "把 jq 放到 $ROOT/bin/jq，或者 apt install jq"
-    (( PROBLEMS > 0 )) && return 1
-
-    local name exe title
-    for name in $(enabled_services); do
-        exe=$(service_exe "$name"); title=$(service_title "$name")
-        if [[ ! -f "$exe" ]]; then problem "${title}程序不在：$exe" "检查配置里这个服务的 exe（相对路径相对运行目录 $ROOT）"; continue; fi
-        [[ -x "$exe" ]] || problem "${title}程序没有执行权限：$exe" "chmod +x $exe"
-        [[ -L "$exe" ]] && problem "${title}程序是一个符号链接：$exe" '入口按程序的真实路径认进程，请把程序文件本身放在这里'
-        if [[ "$REQUIRE_UNDER_ROOT" == true ]] && ! under_root "$exe"; then problem "${title}程序不在运行目录下面：$exe" "把它放到 $ROOT 下面（入口靠程序路径认进程），或者写 [guard] require_exe_under_root = false"; fi
-    done
+    return 0
+}
+check_exe_of() {
+    local name="$1" exe title; exe=$(service_exe "$name"); title=$(service_title "$name")
+    if [[ ! -f "$exe" ]]; then problem "${title}程序不在：$exe" "检查配置里这个服务的 exe（相对路径相对运行目录 $ROOT）"; return 0; fi
+    [[ -x "$exe" ]] || problem "${title}程序没有执行权限：$exe" "chmod +x $exe"
+    [[ -L "$exe" ]] && problem "${title}程序是一个符号链接：$exe" '入口按程序的真实路径认进程，请把程序文件本身放在这里'
+    if [[ "$REQUIRE_UNDER_ROOT" == true ]] && ! under_root "$exe"; then problem "${title}程序不在运行目录下面：$exe" "把它放到 $ROOT 下面（入口靠程序路径认进程），或者写 [guard] require_exe_under_root = false"; fi
+    return 0
+}
+check_backend_inputs() {
     [[ -f "$BACKEND_TEMPLATE" ]] || problem "后端配置模板不在：$BACKEND_TEMPLATE" '检查 [backend] config_template'
     compgen -G "$BACKEND_RESOURCE/surreal/*.surql" >/dev/null || problem "数据库函数脚本不在：$BACKEND_RESOURCE/surreal/*.surql" '检查 [backend] resource_dir'
     [[ -f "$BACKEND_SCHEMA/$E3D_VERSION/manifest.json" ]] || problem "E3D 库结构定义不在：$BACKEND_SCHEMA/$E3D_VERSION/manifest.json" '检查 [backend] schema_root 和 [project] e3d_version'
     [[ -d "$E3D_ROOT/$PROJECT_FOLDER" ]] || problem "E3D 工程目录不在：$E3D_ROOT/$PROJECT_FOLDER" '检查 [project] e3d_root 和 name（name 是工程根目录下面那个文件夹的名字）'
-    if [[ "$FRONTEND_ENABLED" == true ]]; then
-        [[ -f "$FRONTEND_ROOT/index.html" ]] || problem "前端产物不在：$FRONTEND_ROOT/index.html" '检查 [frontend] root'
-        [[ -f "$(dirname "$FRONTEND_EXE")/conf/mime.types" ]] || problem "nginx 的 mime.types 不在：$(dirname "$FRONTEND_EXE")/conf/mime.types" '把 nginx 自带的 mime.types 放到 nginx 程序旁边的 conf/ 下面'
+    return 0
+}
+check_frontend_inputs() {
+    [[ -f "$FRONTEND_ROOT/index.html" ]] || problem "前端产物不在：$FRONTEND_ROOT/index.html" '检查 [frontend] root'
+    [[ -f "$(dirname "$FRONTEND_EXE")/conf/mime.types" ]] || problem "nginx 的 mime.types 不在：$(dirname "$FRONTEND_EXE")/conf/mime.types" '把 nginx 自带的 mime.types 放到 nginx 程序旁边的 conf/ 下面'
+    return 0
+}
+# 端口：要么空着，要么就是本套记着的那个进程在听；受保护的端口本套不许用。
+check_port_of() {
+    local name="$1" port title owners owner ours=0
+    port=$(service_port "$name"); title=$(service_title "$name")
+    if [[ " $PROTECT_PORTS " == *" $port "* ]]; then problem "$title 的端口 $port 在 [guard] protect_ports 里" '给这个服务换一个端口'; return 0; fi
+    owners=$(port_owners "$port")
+    [[ -z "$owners" ]] && return 0
+    if state_has "$name" && record_is_ours "$name"; then
+        local recorded; recorded=$(state_get "$name" pid)
+        for owner in $owners; do [[ "$owner" == "$recorded" || "$(proc_field "$owner" 2)" == "$recorded" ]] && ours=1; done
     fi
+    if (( ours == 1 )); then note "$title 已经在跑（进程 $(state_get "$name" pid)，端口 $port）"
+    else problem "$title 的端口 $port 被别的进程占着：$(proc_brief "$(printf '%s\n' $owners | head -1)")" '那个进程不是本套起的，入口不会动它。停掉它，或把配置里这个服务的 port 换一个'; fi
+    return 0
+}
 
-    # 端口：要么空着，要么就是本套记着的那个进程在听；受保护的端口本套不许用。
-    local port owners owner ours
-    for name in $(enabled_services); do
-        port=$(service_port "$name"); title=$(service_title "$name")
-        if [[ " $PROTECT_PORTS " == *" $port "* ]]; then problem "$title 的端口 $port 在 [guard] protect_ports 里" '给这个服务换一个端口'; continue; fi
-        owners=$(port_owners "$port")
-        [[ -z "$owners" ]] && continue
-        ours=0
-        if state_has "$name" && record_is_ours "$name"; then
-            local recorded; recorded=$(state_get "$name" pid)
-            for owner in $owners; do [[ "$owner" == "$recorded" || "$(proc_field "$owner" 2)" == "$recorded" ]] && ours=1; done
-        fi
-        if (( ours == 1 )); then note "$title 已经在跑（进程 $(state_get "$name" pid)，端口 $port）"
-        else problem "$title 的端口 $port 被别的进程占着：$(proc_brief "$(printf '%s\n' $owners | head -1)")" '那个进程不是本套起的，入口不会动它。停掉它，或把配置里这个服务的 port 换一个'; fi
-    done
+preflight() {
+    PROBLEMS=0; FIRST_PROBLEM=''
+    check_tools
+    (( PROBLEMS > 0 )) && return 1
+    local name
+    for name in $(enabled_services); do check_exe_of "$name"; done
+    check_backend_inputs
+    [[ "$FRONTEND_ENABLED" == true ]] && check_frontend_inputs
+    for name in $(enabled_services); do check_port_of "$name"; done
 
     if [[ "$DB_MANAGED" == true && -x "$DB_EXE" ]]; then
         local version; version=$(cd "$ROOT" && timeout 60 "$DB_EXE" version 2>&1 | head -1)
@@ -806,7 +827,7 @@ backend_busy() {
 take_lock() {
     mkdir -p "$RUN_DIR"
     exec 9>>"$RUN_DIR/stack.lock"
-    flock -n 9 || die 3 "另一个 stack 命令（up 或 down）正在这个运行目录上跑（$RUN_DIR/stack.lock 被占着）。等它结束再来"
+    flock -n 9 || die 3 "另一个会起停服务的 stack 命令正在这个运行目录上跑（$RUN_DIR/stack.lock 被占着）。等它结束再来"
 }
 
 show_urls() {
@@ -908,8 +929,8 @@ cmd_down() {
         title=$(service_title "$name")
         if ! state_has "$name"; then say "  $title：本套没有起它的记录，不用停"; continue; fi
         if ! record_is_ours "$name"; then say "  $title：$RECORD_WHY。不动它，只把记录清掉"; [[ "$only_tell" == true ]] || state_forget "$name"; continue; fi
-        local pid; pid=$(state_get "$name" pid)
-        local port; for port in $PROTECT_PORTS; do if [[ " $(port_owners "$port" | tr '\n' ' ') " == *" $pid "* ]]; then say "  $title：进程 $pid 占着受保护的端口 $port，不动它"; continue 2; fi; done
+        local pid held; pid=$(state_get "$name" pid)
+        if held=$(protected_port_of "$pid"); then say "  $title：进程 $pid 占着受保护的端口 $held，不动它"; continue; fi
         if [[ "$only_tell" == true ]]; then
             local how='直接结束（这个程序没有自己退出的入口）'
             [[ "$name" == database ]] && how="先发 Ctrl+C 请它自己退出，最多等 $T_STOP 秒"
@@ -962,6 +983,103 @@ cmd_smoke() {
     say "冒烟通过：$total 项。"
 }
 
+# ─────────────────────────── 单个服务的起、停 ───────────────────────────
+# 面板上每个服务各有一组起停按钮，走的是这几条。规矩和 up / down 一样，只是只动点到的那一个。
+
+# 前端首页打不打得开（不看经它转发的后端）。
+frontend_page_ok() { http_get "http://127.0.0.1:$FRONTEND_PORT/" 5 && [[ "$HTTP_BODY" == *'id="app"'* ]]; }
+
+# 等点到的那个服务通过检查。前端单独起、而后端此刻没在跑的时候，只要求首页打得开。
+wait_ready_one() {
+    local name="$1"
+    if [[ "$name" == frontend ]]; then
+        service_state backend
+        if [[ "$S_STATE" != ok ]]; then
+            local title timeout started pid
+            title=$(service_title frontend); timeout=$(service_timeout frontend); started=$SECONDS; pid=$(state_get frontend pid)
+            while true; do
+                if frontend_page_ok; then say "  ✓ $title 起好了（$(( SECONDS - started )) 秒）：首页打得开；后端此刻没在跑，接口请求要等后端起来才通"; return 0; fi
+                if ! proc_alive "$pid"; then say "  ✗ $title：进程 $pid 退出了"; show_log_tail "$(state_get frontend log)"; die 4 "$title 起来之后又退出了"; fi
+                if (( SECONDS - started >= timeout )); then say "  ✗ $title：等了 $timeout 秒首页还打不开（${HTTP_ERROR:-应答不是前端首页}）"; show_log_tail "$(state_get frontend log)"; die 4 "$title 在 $timeout 秒内没有起好"; fi
+                sleep 1
+            done
+        fi
+    fi
+    wait_ready "$name"
+}
+
+cmd_start_one() {
+    local name="$1" title port
+    title=$(service_title "$name"); port=$(service_port "$name")
+    say "启动单个服务：$title（端口 $port）"
+    if [[ "$name" == database && "$DB_MANAGED" != true ]]; then
+        if service_health database; then say "  ✓ 数据库不归本套起（$DB_HOST:$DB_PORT）；它连得通（$H_VERSION）"; return 0; fi
+        die 4 "数据库不归本套起（$DB_HOST:$DB_PORT）；现在连不上它：$H_REASON"
+    fi
+    service_enabled "$name" || die 2 "配置里没有启用${title}（[frontend] enabled = false），没有可起的"
+
+    service_state "$name"
+    if [[ "$S_STATE" == ok ]]; then say "  $title 已经在跑（进程 $S_PID），不动它"; return 0; fi
+    if state_has "$name" && record_is_ours "$name"; then
+        say "  进程 $(state_get "$name" pid) 在，检查还没通过。等它…"
+        wait_ready_one "$name"
+        return 0
+    fi
+    state_has "$name" && state_forget "$name"
+
+    PROBLEMS=0; FIRST_PROBLEM=''
+    check_tools
+    if (( PROBLEMS == 0 )); then
+        check_exe_of "$name"
+        case "$name" in
+            # 数据库的账号从后端配置里读；后端配置还没生成的话要靠模板生成。
+            database) [[ -f "$BACKEND_CONFIG" || -f "$BACKEND_TEMPLATE" ]] || problem "后端配置模板不在：$BACKEND_TEMPLATE（数据库的账号从后端配置里读）" '检查 [backend] config_template' ;;
+            backend) check_backend_inputs ;;
+            frontend) check_frontend_inputs ;;
+        esac
+        check_port_of "$name"
+    fi
+    (( PROBLEMS == 0 )) || die 2 "没有起 $title：$FIRST_PROBLEM"
+
+    case "$name" in
+        database) prepare_backend_files; mkdir -p "$DB_DATA_DIR" ;;
+        backend)
+            if [[ "$DB_MANAGED" == true ]]; then
+                service_state database
+                [[ "$S_STATE" == ok ]] || die 4 '数据库没在正常运行，起不了后端。先起数据库：stack start database'
+            else
+                service_health database || die 4 "数据库（$DB_HOST:$DB_PORT）连不上，起不了后端：$H_REASON"
+            fi
+            prepare_backend_files ;;
+        frontend) prepare_nginx_files ;;
+    esac
+    start_service "$name"
+    wait_ready_one "$name"
+}
+
+# $2 = true：后端在忙、或问不到它忙不忙，也照停。
+cmd_stop_one() {
+    local name="$1" force="$2" title; title=$(service_title "$name")
+    say "停止单个服务：$title"
+    if [[ "$name" == database && "$DB_MANAGED" != true ]]; then say "  数据库不归本套起（$DB_HOST:$DB_PORT），也不由本套停"; return 0; fi
+    if ! state_has "$name"; then say "  $title：本套没有起它的记录，不用停"; return 0; fi
+    if ! record_is_ours "$name"; then say "  $title：$RECORD_WHY。不动它，只把记录清掉"; state_forget "$name"; return 0; fi
+    local pid held; pid=$(state_get "$name" pid)
+    if held=$(protected_port_of "$pid"); then die 4 "$title：进程 $pid 占着受保护的端口 $held，不动它"; fi
+    if [[ "$name" == backend ]]; then
+        backend_busy
+        if [[ "$BUSY_KNOWN" != true ]]; then
+            if [[ "$force" == true ]]; then say '  注意：后端的接口没有应答，问不到它忙不忙；按 -Force 直接停'
+            else die 6 '后端的进程在，但接口没有应答，问不到它是不是正在写东西。没有停它；确实要现在停，加 -Force'; fi
+        elif [[ -n "$BUSY_REASONS" ]]; then
+            local reasons="${BUSY_REASONS%$'\n'}"; reasons="${reasons//$'\n'/；}"
+            if [[ "$force" == true ]]; then say "  注意：后端正在忙（$reasons）；按 -Force 直接停"
+            else die 6 "后端正在忙：$reasons。没有停它；等它做完再停，确实要现在停就加 -Force"; fi
+        fi
+    fi
+    stop_service "$name" || die 4 "$title 没有停下来"
+}
+
 cmd_help() {
     cat <<HELP
 stack.sh $STACK_VERSION —— 读一份配置，把数据库、后端、前端按顺序起起来，起一个查一个（Linux 版）
@@ -975,12 +1093,15 @@ stack.sh $STACK_VERSION —— 读一份配置，把数据库、后端、前端�
   up                  按数据库、后端、前端的顺序起；已经在跑的不动
   down [-Force]       反序停。后端在忙、或问不到它忙不忙时什么都不停，加 -Force 才停
   down -WhatIf        只说会停哪些，不动手
+  start <服务>        只起一个：database、backend 或 frontend。起后端之前数据库要已经在跑
+  stop <服务>         只停一个。停后端时它在忙、或问不到它忙不忙就不停，加 -Force 才停
+  restart <服务>      停了再起。停的那一步等于 stop -Force：后端在忙也照停
   status [-Json]      各服务此刻的状态；-Json 打一份 JSON（面板代理用）
   smoke [-Level 0|1]  冒烟检查，缺省做到第 1 层；不初始化、不生成模型
   help                这段说明
 
 退出码
-  0 成功；2 配置或预检有问题；3 另一个 stack 命令在跑；4 服务没起好；5 状态或冒烟有不正常的；6 后端在忙，down 什么都没停
+  0 成功；2 配置或预检有问题；3 另一个 stack 命令在跑；4 服务没起好或没停下来；5 状态或冒烟有不正常的；6 后端在忙，什么都没停
 
 这一版没有的（Windows 的 stack.ps1 有）
   init、rooms-rebuild、watch、prepare、rs-server、开发档前端。初始化库请在 plant3d-web 的界面里做。
@@ -990,7 +1111,7 @@ HELP
 # ─────────────────────────── 主流程 ───────────────────────────
 
 main() {
-    local command='help' config='' force=false as_json=false only_tell=false level=1 extra=()
+    local command='help' target='' config='' force=false as_json=false only_tell=false level=1 extra=()
     if (( $# > 0 )) && [[ "$1" != -* ]]; then command="${1,,}"; shift; fi
     while (( $# > 0 )); do
         case "${1,,}" in
@@ -1001,15 +1122,24 @@ main() {
             -noinit|--no-init) ;;
             -level|--level) [[ $# -ge 2 ]] || die 2 '-Level 后面要跟一个数'; level="$2"; shift ;;
             -h|--help|-\?|/\?) command=help ;;
-            *) extra+=("$1") ;;
+            # start / stop / restart 后面跟一个服务名
+            *) if [[ "$command" =~ ^(start|stop|restart)$ && -z "$target" && "$1" != -* ]]; then target="${1,,}"; else extra+=("$1"); fi ;;
         esac
         shift
     done
+    local commands='up、down、start、stop、restart、status、doctor、smoke、help'
     case "$command" in
         help) cmd_help; exit 0 ;;
         up|down|status|doctor|smoke) ;;
-        init|rooms-rebuild|watch|prepare|config) printf '%s\n' "Linux 版入口的第一版还没有「$command」这个命令。可用的命令：up、down、status、doctor、smoke、help。" >&2; exit 2 ;;
-        *) printf '%s\n' "不认识的命令「$command」。可用的命令：up、down、status、doctor、smoke、help。" >&2; exit 2 ;;
+        start|stop|restart)
+            case "$target" in
+                database|backend|frontend) ;;
+                rs_server|rs-server) printf '%s\n' 'Linux 版入口的第一版还没有接 rs-server。' >&2; exit 2 ;;
+                '') printf '%s\n' "「$command」后面要跟一个服务名：database、backend 或 frontend。例如：stack.sh $command backend" >&2; exit 2 ;;
+                *) printf '%s\n' "不认识的服务名「$target」。认识的有 database、backend、frontend。" >&2; exit 2 ;;
+            esac ;;
+        init|rooms-rebuild|watch|prepare|config) printf '%s\n' "Linux 版入口的第一版还没有「$command」这个命令。可用的命令：$commands。" >&2; exit 2 ;;
+        *) printf '%s\n' "不认识的命令「$command」。可用的命令：$commands。" >&2; exit 2 ;;
     esac
     if (( ${#extra[@]} > 0 )); then printf '%s\n' "不认识的参数：${extra[*]}。认识的有 -Config、-Force、-Json、-WhatIf（-DryRun）、-Level。用法见 stack.sh help。" >&2; exit 2; fi
 
@@ -1029,18 +1159,24 @@ main() {
     fi
     load_config "$config"
 
-    if [[ "$command" == up ]]; then mkdir -p "$ROOT" "$RUN_DIR" "$LOGS_DIR"; fi
+    # 会起停进程的命令：同一个运行目录上同一时刻只许一个。
+    local changes=false
+    case "$command" in up|start|stop|restart) changes=true ;; down) [[ "$only_tell" == true ]] || changes=true ;; esac
+    case "$command" in up|start|restart) mkdir -p "$ROOT" "$RUN_DIR" "$LOGS_DIR" ;; esac
     if [[ -d "$LOGS_DIR" && "$as_json" != true ]]; then
         mkdir -p "$LOGS_DIR/stack"; LOG_FILE="$LOGS_DIR/stack/stack-$(date '+%Y%m%d').log"
-        printf '%s  ──── stack %s（stack.sh %s，进程 %s）────\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$command" "$STACK_VERSION" "$$" >>"$LOG_FILE" 2>/dev/null || LOG_FILE=''
+        printf '%s  ──── stack %s（stack.sh %s，进程 %s）────\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$command${target:+ $target}" "$STACK_VERSION" "$$" >>"$LOG_FILE" 2>/dev/null || LOG_FILE=''
     fi
     if [[ "$command" != doctor ]]; then [[ -n "$JQ" && -x "$JQ" ]] || die 2 "找不到 jq。把 jq 放到 $ROOT/bin/jq，或者 apt install jq"; fi
-    if [[ "$command" == up || ( "$command" == down && "$only_tell" != true ) ]]; then take_lock; fi
+    if [[ "$changes" == true ]]; then take_lock; fi
 
     local code=0
     case "$command" in
         up) cmd_up ;;
         down) cmd_down "$only_tell" "$force" ;;
+        start) cmd_start_one "$target" ;;
+        stop) cmd_stop_one "$target" "$force" ;;
+        restart) cmd_stop_one "$target" true; cmd_start_one "$target" ;;
         status) cmd_status "$as_json" || code=$? ;;
         doctor) cmd_doctor || code=$? ;;
         smoke) cmd_smoke "$level" || code=$? ;;
