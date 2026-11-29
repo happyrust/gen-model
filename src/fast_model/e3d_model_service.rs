@@ -1242,8 +1242,12 @@ impl RootSubplan {
             remove: self.remove.clone(),
             regenerate_derived: self.regenerate_derived.clone(),
             derived_stale: self.derived_stale.clone(),
+            regenerate_marks: BTreeSet::new(),
+            remove_marks: BTreeSet::new(),
             ledger: ChangeLedger::new(),
             full_rebuild: None,
+            foreign_targets: Vec::new(),
+            touched_cable_anchors: Vec::new(),
             report: IncrementReport {
                 base_sesno,
                 target_sesno,

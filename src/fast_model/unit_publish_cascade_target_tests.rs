@@ -171,8 +171,12 @@ fn fixture_sources(regenerate: &[u32], closure: &[u32]) -> WindowRootSources {
             remove: BTreeSet::new(),
             regenerate_derived: BTreeSet::new(),
             derived_stale: BTreeSet::new(),
+            regenerate_marks: BTreeSet::new(),
+            remove_marks: BTreeSet::new(),
             ledger: ChangeLedger::new(),
             full_rebuild: None,
+            foreign_targets: Vec::new(),
+            touched_cable_anchors: Vec::new(),
             report: Default::default(),
         },
         closure: AffectedClosure {

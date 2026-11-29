@@ -2614,8 +2614,12 @@ mod tests {
             remove: BTreeSet::new(),
             regenerate_derived: BTreeSet::new(),
             derived_stale: BTreeSet::new(),
+            regenerate_marks: BTreeSet::new(),
+            remove_marks: BTreeSet::new(),
             ledger,
             full_rebuild: None,
+            foreign_targets: Vec::new(),
+            touched_cable_anchors: Vec::new(),
             report: IncrementReport::default(),
         };
         let attr_diff = |refno: RefNo, noun: &str, attrs: &[&str]| ElementDiff {

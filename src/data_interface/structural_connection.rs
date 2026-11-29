@@ -766,8 +766,12 @@ mod tests {
             remove: BTreeSet::new(),
             regenerate_derived: BTreeSet::new(),
             derived_stale: BTreeSet::new(),
+            regenerate_marks: BTreeSet::new(),
+            remove_marks: BTreeSet::new(),
             ledger,
             full_rebuild: None,
+            foreign_targets: Vec::new(),
+            touched_cable_anchors: Vec::new(),
             report: IncrementReport::default(),
         };
         let attr_diff = |refno: RefNo, noun: &str, attrs: &[&str]| ElementDiff {
@@ -1680,8 +1684,12 @@ mod tests {
                 remove: BTreeSet::new(),
                 regenerate_derived: BTreeSet::new(),
                 derived_stale: BTreeSet::new(),
+                regenerate_marks: BTreeSet::new(),
+                remove_marks: BTreeSet::new(),
                 ledger,
                 full_rebuild: None,
+                foreign_targets: Vec::new(),
+                touched_cable_anchors: Vec::new(),
                 report: e3d_model::increment::IncrementReport::default(),
             };
             let direct: BTreeSet<RefnoEnum> = root_chain(site, source).into_iter().collect();
