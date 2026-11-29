@@ -54,15 +54,20 @@ USAGE
 # ─────────────────────────── 参数 ───────────────────────────
 
 FROM=''; SURREAL=''; BACKEND=''; NGINX=''; MIME=''; JQ_SRC=''; AGENT=''; OUT=''
-BACKEND_EXPECT_COMMIT=''; BACKEND_EXPECT_BRANCH=''; ALLOW_MISMATCH=false
+BACKEND_EXPECT_VERSION=''; BACKEND_EXPECT_COMMIT=''; BACKEND_EXPECT_BRANCH=''
+WWW_OVERRIDE=''; PKG_NAME_OVERRIDE=''; PKG_VERSION_OVERRIDE=''; ALLOW_MISMATCH=false
 need() { [[ $# -ge 2 && -n "$2" ]] || die "$1 后面要跟一个值"; }
 while (( $# > 0 )); do
     case "$1" in
         --from) need "$@"; FROM="$2"; shift 2 ;;
         --surreal) need "$@"; SURREAL="$2"; shift 2 ;;
         --backend) need "$@"; BACKEND="$2"; shift 2 ;;
+        --backend-version) need "$@"; BACKEND_EXPECT_VERSION="$2"; shift 2 ;;
         --backend-commit) need "$@"; BACKEND_EXPECT_COMMIT="$2"; shift 2 ;;
         --backend-branch) need "$@"; BACKEND_EXPECT_BRANCH="$2"; shift 2 ;;
+        --www-dir) need "$@"; WWW_OVERRIDE="$2"; shift 2 ;;
+        --package-name) need "$@"; PKG_NAME_OVERRIDE="$2"; shift 2 ;;
+        --package-version) need "$@"; PKG_VERSION_OVERRIDE="$2"; shift 2 ;;
         --nginx) need "$@"; NGINX="$2"; shift 2 ;;
         --mime) need "$@"; MIME="$2"; shift 2 ;;
         --jq) need "$@"; JQ_SRC="$2"; shift 2 ;;
@@ -153,6 +158,19 @@ if [[ -n "$extra" ]]; then
 fi
 say "  $(wc -l <"$TMP/portable.want") 个文件，和 Windows 包的清单一致"
 
+WWW_VER_OVERRIDE=''; WWW_COMMIT_OVERRIDE=''; WWW_BUILT_OVERRIDE=''
+if [[ -n "$WWW_OVERRIDE" ]]; then
+    [[ -d "$WWW_OVERRIDE" && -f "$WWW_OVERRIDE/index.html" && -f "$WWW_OVERRIDE/version.json" ]] \
+        || die "--www-dir 下要有 index.html 和 version.json：$WWW_OVERRIDE"
+    WWW_VER_OVERRIDE=$("$JQ" -r '.version // empty' "$WWW_OVERRIDE/version.json")
+    WWW_COMMIT_OVERRIDE=$("$JQ" -r '.commit // empty' "$WWW_OVERRIDE/version.json")
+    WWW_BUILT_OVERRIDE=$("$JQ" -r '.buildDate // empty' "$WWW_OVERRIDE/version.json")
+    [[ -n "$WWW_VER_OVERRIDE" && -n "$WWW_COMMIT_OVERRIDE" ]] || die "--www-dir/version.json 里缺 version 或 commit"
+    rm -rf -- "$STAGE/www"
+    cp -rL --preserve=timestamps -- "$WWW_OVERRIDE" "$STAGE/www"
+    say "  已用 --www-dir 替换 www/（plant3d-web $WWW_VER_OVERRIDE @ $WWW_COMMIT_OVERRIDE）"
+fi
+
 say '放进 Linux 的程序和入口'
 install -D -p -m 755 -- "$SURREAL" "$STAGE/bin/surreal"
 install -D -p -m 755 -- "$BACKEND" "$STAGE/bin/aios-database"
@@ -182,10 +200,11 @@ SURREAL_LINE=$(first_line "$STAGE/bin/surreal" version)
 [[ "$SURREAL_LINE" == *"$want_db"* ]] || die "数据库程序的版本不对：Windows 包里是 $want_db，给的这一个报的是「${SURREAL_LINE:-没有输出}」"
 say "  数据库  $SURREAL_LINE"
 
-want_backend=$(win '.components[] | select(.id == "backend") | .version')
+win_backend=$(win '.components[] | select(.id == "backend") | .version')
 win_commit=$(win '.components[] | select(.id == "backend") | .commit')
 win_branch=$(win '.components[] | select(.id == "backend") | .branch')
-[[ -n "$want_backend" && -n "$win_commit" ]] || die "$WIN_MANIFEST 的 components 里没有 backend 的版本或提交"
+[[ -n "$win_backend" && -n "$win_commit" ]] || die "$WIN_MANIFEST 的 components 里没有 backend 的版本或提交"
+want_backend="${BACKEND_EXPECT_VERSION:-$win_backend}"
 want_commit="${BACKEND_EXPECT_COMMIT:-$win_commit}"
 want_branch="${BACKEND_EXPECT_BRANCH:-$win_branch}"
 BACKEND_LINE=$(first_line "$STAGE/bin/aios-database" version)
@@ -228,7 +247,15 @@ programs=("$STAGE/bin/surreal" "$STAGE/bin/aios-database" "$STAGE/bin/nginx/ngin
 [[ -z "$AGENT" ]] || programs+=("$STAGE/deploy-dash-agent")
 GLIBC=$( { grep -aoEh 'GLIBC_2\.[0-9]+(\.[0-9]+)?' -- "${programs[@]}" || true; } | sed 's/^GLIBC_//' | sort -uV | tail -n 1)
 
-if [[ "$MISMATCH" == true ]]; then NAME="$WIN_NAME-linux-x86_64-TEST-backend-$BACKEND_VERSION"; else NAME="$WIN_NAME-linux-x86_64"; fi
+BASE_NAME="${PKG_NAME_OVERRIDE:-$WIN_NAME}"
+FINAL_VERSION="${PKG_VERSION_OVERRIDE:-$WIN_VERSION}"
+if [[ "$MISMATCH" == true ]]; then
+    NAME="$BASE_NAME-linux-x86_64-TEST-backend-$BACKEND_VERSION"
+elif [[ "$BASE_NAME" == *-linux-x86_64 ]]; then
+    NAME="$BASE_NAME"
+else
+    NAME="$BASE_NAME-linux-x86_64"
+fi
 for path in "$OUT/$NAME" "$OUT/$NAME.tar.gz"; do
     [[ ! -e "$path" ]] || die "已经有了：$path。删掉它，或者换一个 --out"
 done
@@ -248,10 +275,11 @@ paste "$TMP/paths" "$TMP/sizes" "$TMP/sums" >"$TMP/files.tsv"
 has_agent=false; [[ -z "$AGENT" ]] || has_agent=true
 "$JQ" -n \
     --slurpfile win "$WIN_MANIFEST" --slurpfile files "$TMP/files.json" \
-    --arg name "$NAME" --arg created "$(date '+%Y-%m-%dT%H:%M:%S%:z')" --arg win_sha "$(sha256sum "$WIN_MANIFEST" | cut -c1-64)" \
+    --arg name "$NAME" --arg pkg_version "$FINAL_VERSION" --arg created "$(date '+%Y-%m-%dT%H:%M:%S%:z')" --arg win_sha "$(sha256sum "$WIN_MANIFEST" | cut -c1-64)" \
     --arg stack_version "$STACK_VERSION" --arg glibc "$GLIBC" \
     --arg surreal_line "$SURREAL_LINE" --arg backend_line "$BACKEND_LINE" --arg backend_version "$BACKEND_VERSION" --arg backend_build "$BACKEND_BUILD" \
     --arg backend_commit "$BACKEND_COMMIT" --arg backend_branch "$want_branch" --arg explicit_commit "$BACKEND_EXPECT_COMMIT" \
+    --arg www_ver "$WWW_VER_OVERRIDE" --arg www_commit "$WWW_COMMIT_OVERRIDE" --arg www_built "$WWW_BUILT_OVERRIDE" \
     --arg nginx_line "$NGINX_LINE" --arg nginx_version "$NGINX_VERSION" --arg jq_version "$JQ_VERSION" \
     --arg agent_line "$AGENT_LINE" --arg agent_version "$AGENT_VERSION" \
     --arg mismatch "$MISMATCH" --arg mismatch_text "${mismatch_text-}" --arg has_agent "$has_agent" '
@@ -262,13 +290,14 @@ has_agent=false; [[ -z "$AGENT" ]] || has_agent=true
     {
         schema: 1,
         name: $name,
-        version: w.version,
+        version: $pkg_version,
         platform: "linux-x86_64",
         channel: (if $mismatch == "true" then "test" else w.channel end),
         created_at: $created,
         derived_from: {
             name: w.name, version: w.version, release_json_sha256: $win_sha,
-            note: "config、resource、schema、web、www 照这个 Windows 包原样拷，并逐个文件对着它的清单核对过校验值"
+            note: (if $www_ver != "" then "config、resource、schema、web 照这个 Windows 包原样拷并核对校验值；www 替换为新版构建产物"
+                   else "config、resource、schema、web、www 照这个 Windows 包原样拷，并逐个文件对着它的清单核对过校验值" end)
         },
         entry: {
             script: "stack.sh", version: $stack_version, config: "stack.toml", default_config: "stack.default.toml",
@@ -285,7 +314,11 @@ has_agent=false; [[ -z "$AGENT" ]] || has_agent=true
                 + (if $mismatch == "true" then {mismatch: $mismatch_text}
                    elif $explicit_commit != "" then {repo: (wcomp("backend") | .repo), branch: $backend_branch, commit: $backend_commit}
                    else (wcomp("backend") | {repo, branch, commit}) end)),
-            (wcomp("plant3d-web") | {id, title, version, path, built_at, repo, branch, commit, source}),
+            (if $www_ver != "" then
+                {id: "plant3d-web", title: "plant3d-web", version: $www_ver, path: "www/index.html", built_at: $www_built, repo: "plant3d-web", branch: "main", commit: $www_commit, source: ("plant3d-web main @ " + $www_commit + " 生产构建（v" + $www_ver + "）")}
+             else
+                (wcomp("plant3d-web") | {id, title, version, path, built_at, repo, branch, commit, source})
+             end),
             (wcomp("plant-ui") | {id, title, version, path, repo, branch, commit, source}),
             {id: "stack", title: "一键部署入口 stack（Linux 版）", version: $stack_version, path: "stack.sh"},
             {id: "nginx", title: "nginx", version: $nginx_version, path: "bin/nginx/nginx", reports: $nginx_line},
