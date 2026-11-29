@@ -906,10 +906,14 @@ rebuild、不推进应用/模型水位。
   `dbnum` / `model_source` / `model_source_reason` / `durable` 四格见 §4.12。
   `complete` 表示这些记录对应的完整根发布已提交；`model-memory` 可在数据库/房间事务失败后仍返回
   候选几何供诊断，此时 `complete=false` 且 `incomplete_roots` 点名根，绝不能把候选 receipt 当成功。
-  **`model_source_reason = model_lagging` 时按根回读**（2026-10-27，GitHub #74）：投影里没有任何回执的根（冷重启、
-  初始化直写不留投影）改从库里模型水位 S 时刻的那份回读，而不是回空；这时 `source = "model-memory+rocksdb-fallback"`，
-  `durable_fallback_roots` 点名哪几根是回读的（请求里的写法），`durable` 仍为 false。其它 memory 理由（读透 / 基线未落 /
-  任务在飞 / 水位缺席或倒挂）不回读，`durable_fallback_roots` 恒空。
+  **内存路由上按根回读**（GitHub #74，2026-10-27 起；GitHub #407，2026-11-27 补全）：`model_source_reason` 是
+  `model_lagging`、`initialization_publishing`、`data_watermark_unestablished` 这三档时，请求的节点名下，投影里有回执的根
+  读投影，其余的读库里的行，每条记录一遍；一条回执都没有就是整个回读（冷重启、初始化直写不留投影）。读过库的请求节点在
+  `durable_fallback_roots` 里点名（请求里的写法），这时 `source = "model-memory+rocksdb-fallback"`，`durable` 仍为 false。
+  从库里读出来的记录 `owner` 是请求的那个节点（与库路由按同一个节点问时相同），从投影读出来的 `owner` 是生成根；一份应答里
+  两种可以都有。此前只在节点名下一条回执都没有时才回读：名下有一部分根有回执（任务跑着时已经重新生成的根、模型落后
+  期间重新生成成的根、这一世按需生成的根）时，没回执的根整个不见。其它 memory 理由（读透 / 水位缺席或倒挂）不回读，
+  `durable_fallback_roots` 恒空。
 - **`tube`**（2026-09-22，plant3d-web 方案 B T2；实现 `model_record_reader::model_records_of_root` / `ModelRecord`）：隐式管身的记录
   （`generic = TUBI`、`insts[0].is_tubi = true`，挂在容器 BRAN 自己的 refno 上）在**记录一级**多一格
   `"tube": {"ordinal": 0, "from": "24381_100678", "to": "24381_100679"}`——两端管件的 `a_b` 与同 `(from, to)` 内的序号，
@@ -920,9 +924,11 @@ rebuild、不推进应用/模型水位。
   `ModelHashInst` 是 `aios_core` 的类型，这一格只属于本仓的读面，且一条管身记录恰好一个实例。
 - 错误：refno 连格式都不对、或解不出所属库（不在 MDB）→ `400 bad_request`。
 - **根按祖先理解（ADR-086，2026-10-09）**：`generation_root` 不必是生成根——给 ZONE / SITE 也行，给生成根以下的一个件
-  （BRAN 里的一个 VALV）也行。库路由本来就按 `anc CONTAINS` 取子树；内存形态下没有回执的节点分两种：在根之上的展成投影里
-  它名下盖过章的生成根再逐根取，在根之下的取它头上那根的记录、按祖先链只留它名下的（每条记录的 `owner` 两种情形下都是
-  生成根）。名下一条都没有 → **`200` 空数组**；`409 conflict` 只剩该库正被整库任务占用。`not_generated:` 退役——
+  （BRAN 里的一个 VALV）也行。库路由本来就按 `anc CONTAINS` 取子树；内存形态下没有回执的节点分两种，先看头上、再看名下
+  （GitHub #407）：在一个有回执的根里面的，取头上那根的记录、按祖先链只留它名下的；其余的展成投影里它名下**最外层的**、
+  盖过章的生成根再逐根取——外层根的记录已经含着里层根的（STRU 与它名下的 SUBS 都是生成根），只列最外层每条记录才是一遍
+  （这两种情形下每条记录的 `owner` 都是生成根）。允许按根回读的三档里，名下没有回执的根还要读库里的行（见上）。名下一条
+  都没有 → **`200` 空数组**；`409 conflict` 只剩该库正被整库任务占用。`not_generated:` 退役——
   「没生成过」在读接口上不是错误，要生成走 §4.5 `/model/generate`。
 
 **分组回执（`generation_root` 是 GPWL / GPSET 时）**
@@ -2222,11 +2228,12 @@ gen-model-v1 读透形态只存烘好的网格；PLINE 是目录 `SPRF.PSTR`（P
 - **水位超前 = 不一致**（`model_read_route.rs:190`：「两枚水位必须严格相等；模型水位落后或异常超前时，持久层都不能冒充权威读源」）：
   模型水位跑到数据前面报 `watermarks_inconsistent`、走 `memory`，不再按「不算落后」放行读库。模型水位缺席同理
   fail closed 到内存读源（「缺席不是相等」，`:222-259`），报 `model_watermark_unavailable`。
-- **按根回读 durable 只给 `model_lagging`**（`ModelReadRoute::allows_durable_fallback`，`:124-130`，GitHub #74，2026-10-27）：
-  数据到了 T、模型水位停在 S < T 时，库里那份是 S 时刻整库落过的完整旧快照，投影里没有回执的根（冷重启、初始化直写
-  不留投影）读它比读空集对。其余五档不许：读透的库从来不是权威；基线没落的库里没有已收尾的行（有也只是按需生成先写下的、
-  没有水位作保，§4.5）；任务在飞时行可能写到一半；
-  水位缺席 / 倒挂说明库行不可信。
+- **按根回读 durable 给三档**（`ModelReadRoute::allows_durable_fallback`）：`model_lagging`（GitHub #74，2026-10-27）、
+  `initialization_publishing`（2026-10-28）、`data_watermark_unestablished`（2026-11-11，GitHub #146）。三档里库上的行都是
+  一根一笔事务写下的完整的某一版：模型落后时是 S 时刻整库落过的旧快照，加上此后逐根落成的新行；任务在飞时，在飞的写者替换
+  一根要么整根成、要么一行不落；基线没落时是按需生成经写后台整根落下的（没有水位作保，§4.5）。`/model/records` 对请求的节点：
+  投影里有回执的根读投影，其余的读库里的行（GitHub #407，2026-11-27；此前只在节点名下一条回执都没有时才回读）。
+  其余三档不许：读透的库从来不是权威；水位缺席 / 倒挂说明库行不可信。
 - **`memory` 库上的 `POST /model/generate`（旧名 `/model/ensure`）**：不等初始化队列、自己不进数据批次队列、不盖水位；
   库里缺这个节点的数据时，入库只在人确认之后经 §4.5.4 排（整库，2026-11-19，Spec 041，ADR-103）。ingest 的
   内存路由以进程内投影为准；持久层是外部那台库时，每个发布的根另由写后台整根落库（2026-11-11 用户定：基线没落的库，
