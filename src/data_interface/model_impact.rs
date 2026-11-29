@@ -2738,7 +2738,7 @@ mod tests {
              E3D_IO_DESIGN_SIDE_READS（进第二票），不是才加进这里的目录侧名单"
         );
         // `COMPRE` 归设计侧的依据钉在 e3d-io 的源码形状上：它只经 `COMPONENT_REFERENCE` 这一个常量读，读它的是求值
-        // 环境里的**设计件**（`catalogue_component_trace` 的 `design.get_element(COMPONENT_REFERENCE)`）。形状变了
+        // 环境里的**设计件**（`tube_component` 的 `design.reference(COMPONENT_REFERENCE)`）。形状变了
         // 就回来重判它还是不是设计侧的读点。
         let env_source = std::fs::read_to_string(root.join("src/db_param_env.rs"))
             .expect("e3d-io src/db_param_env.rs 可读");
@@ -2751,15 +2751,14 @@ mod tests {
             !direct.contains("COMPRE"),
             "COMPRE 多了一处直接按名读取：核一遍那一处读的是不是设计件"
         );
+        // 数的是拿这个常量当实参的调用，换一种读法也算一处读点。
         assert_eq!(
-            env_source
-                .matches("get_element(COMPONENT_REFERENCE)")
-                .count(),
+            env_source.matches("(COMPONENT_REFERENCE)").count(),
             1,
             "COMPONENT_REFERENCE 的读点不再只有一处"
         );
         assert!(
-            env_source.contains("design.get_element(COMPONENT_REFERENCE)"),
+            env_source.contains("design.reference(COMPONENT_REFERENCE)"),
             "COMPRE 不再是在求值环境的设计件上读的"
         );
         // 它单独读到、而第二票之外的名字里，没有一个是设计侧 DCHC=0 的：设计侧那几个要么 DCHC≠0、要么已在
