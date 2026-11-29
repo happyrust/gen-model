@@ -39,6 +39,8 @@
 | 看状态 | `./stack.sh status` |
 | 全部停掉 | `./stack.sh down` |
 | 只起、停、重启一个服务 | `./stack.sh start backend`、`./stack.sh stop backend`、`./stack.sh restart backend`（服务名：`database`、`backend`、`frontend`） |
+| 初始化指定设计库并生成模型 | `./stack.sh init 7997 8000`（房间有缺口仍要继续时加 `-AllowDegradedRooms`） |
+| 重新初始化房间参照模型 | `./stack.sh rooms-rebuild` |
 | 全部命令和退出码 | `./stack.sh help` |
 
 后端正在初始化库或写模型的时候，`down` 和 `stop backend` 不停它，会说它在忙什么。确实要停，加 `-Force`。
@@ -73,9 +75,20 @@ bin/jq -r '.files[] | "\(.sha256)  \(.path)"' release.json | sha256sum -c --quie
 
 没有输出就是全部一致。
 
+## 原地升级新一版安装包
+
+安装包内不含 `stack.toml`、`data/`、`work/`、`logs/`、`run/`，解压覆盖到现有运行目录不会改动工程配置和已有数据库数据：
+
+```sh
+cd /opt/<运行目录>
+./stack.sh down
+tar -xzf /path/to/<新版包名>.tar.gz --strip-components=1 -C .
+./stack.sh doctor
+./stack.sh up
+./stack.sh smoke
+```
+
 ## 这一版没有的
 
-- 初始化库和生成模型的命令（Windows 包的 `stack init`）。请在 plant3d-web 的界面里做。
 - rs-server。
-- 开机自启与面板远程升级（包内已带 `bin/deploy-dash-agent`，可看状态、日志与单服务启停）。
-- 换新一版的做法还没有验证过。有正式数据的目录先不要覆盖安装。
+- 开机自启安装命令与面板网页端推送 `tar.gz` 在线升级（包内已带 `bin/deploy-dash-agent`，支持查看状态、日志、单服务启停与触发库初始化）。
