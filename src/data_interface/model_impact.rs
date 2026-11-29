@@ -2748,8 +2748,9 @@ mod tests {
         assert_eq!(
             zero,
             [
-                "BRAD", "CMPR", "COMPRE", "DIR", "ELDATA", "FILL", "GTYP", "HREF", "HSPE", "JFRE",
-                "MINBEN", "NARE", "NGMR", "OUTD", "PKEY", "PSPE", "TREF", "UKEY", "VXREF"
+                "BRAD", "CLGREF", "CMPR", "COMPRE", "DIR", "ELDATA", "FILL", "GRDREF", "GTYP",
+                "HREF", "HSPE", "JFRE", "MINBEN", "NARE", "NBORE", "NGMR", "OUTD", "PDAREF",
+                "PKEY", "PSPE", "RESTRI", "SWING", "TREF", "UKEY", "VXREF", "WTHREF"
             ]
         );
         for name in DATA_ONLY_ATTR_NAMES {
@@ -2831,7 +2832,27 @@ mod tests {
         // increment 读 `CMPF.CFRA`。**并集条数不变（207）**：`PFRE` 与 `CFRA` 早就由 `gen_model` 那一半
         // （反查级联读 `CMPF.CFRA` / `COFI.PFRE`）进了 `names`，这次只是 `e3d_model` 一半从 204 追到 206
         // ——`the_generation_read_set_mirrors_e3d_model_and_the_model_side_modules` 钉的是那一半。
-        assert_eq!(generation_read_set().len(), 207, "读取集合条数漂移");
+        // 2026-11-27（Round 19）：随 e3d-model 同步重生成 `attribute-read-set.json`（206 → 220）与本仓
+        // `generation_read_set.json`（207 → 221）：新增 14 个属性字面量（`CPOS`/`GRDREF`/`LBLIND`/`LVIS`/
+        // `NBORE`/`NOMDIR`/`OFFTOL`/`PDAREF`/`RADIPL`/`RADS`/`RESTRI`/`RLST`/`UNIPAR`/`WTHREF`），其中 5 个
+        // 字典 DCHC=0（`GRDREF`/`NBORE`/`PDAREF`/`RESTRI`/`WTHREF`），DCHC=0 拦截数 19 → 24。
+        // 2026-11-27（Round 21，e3d-model #167）：11 种制图辅助（`AIDARC`/`AIDCIR`/`AIDLIN`/`AIDPOI`/
+        // `REFGAR`/`SUBCOM`/`TRNCUR` 等）收口，新增 4 个属性字面量（`CLGREF`/`ELEVAT`/`STAN`/`SWEEP`），
+        // 其中 `CLGREF` 字典 DCHC=0，本仓 `generation_read_set.json` 221 → 225，DCHC=0 拦截数 24 → 25。
+        // 2026-11-27（e3d-model `HRGATE`/`STRFLT`/`CTCOUP` 补齐）：新增 5 个属性字面量（`GAPLEN`/`HGSIDE`/
+        // `LRISE`/`STRJUS`/`SWING`），其中 `SWING` 字典 DCHC=0，本仓 `generation_read_set.json` 225 → 230，
+        // DCHC=0 拦截数 25 → 26。
+        // 2026-11-28（e3d-model `PLTFRM`/`STRLNG` 平台建体器）：新增 2 个属性字面量（`HEADRO`/`THICKN`），
+        // 二者均非 DCHC=0，本仓 `generation_read_set.json` 230 → 232，DCHC=0 拦截数保持 26。
+        // 2026-11-28（e3d-model `FLRLAY`/`INSURQ` 舱室装修）：新增 2 个属性字面量（`FLLTHK`/`HEID`），
+        // 二者均为 DCHC=4，本仓 `generation_read_set.json` 232 → 234，DCHC=0 拦截数保持 26。
+        // 2026-11-28（e3d-model `CLNTIL` 吊顶砖）：新增 1 个属性字面量（`TANGLE`，DCHC=4），
+        // 本仓 `generation_read_set.json` 234 → 235，DCHC=0 拦截数保持 26。
+        // 2026-11-28（e3d-model `RLADDR`/`RLCAGE`/`RLGATE` 布局直爬梯）：新增 12 个属性字面量（全为 DCHC=4），
+        // 本仓 `generation_read_set.json` 235 → 247，DCHC=0 拦截数保持 26。
+        // 2026-11-28（e3d-model `SLADDR` 布局船用斜梯）：新增 4 个属性字面量（`EXEXTE`/`HRCLE`/`TOPSTR`/`TPOSTO`，全为 DCHC=4），
+        // 本仓 `generation_read_set.json` 247 → 251，DCHC=0 拦截数保持 26。
+        assert_eq!(generation_read_set().len(), 251, "读取集合条数漂移");
     }
 
     /// `PLCF`（开发计划 2026-09-15 S1 / D4）：三态与字典快照对得上，且**只作报表**——
@@ -3125,7 +3146,7 @@ mod tests {
             .count();
         assert_eq!(
             admitted,
-            3941 - 19,
+            3941 - 26,
             "放行数 = DCHC=0 − 读取集合里的 DCHC=0 成员"
         );
     }
@@ -3422,5 +3443,243 @@ mod tests {
         assert!(total > 100, "att_meta 属性过少: {total}");
         assert!(refs > 0, "未发现 ELEMENT 引用属性");
         println!("att_meta 覆盖：共 {total} 属性，引用类 {refs} 个，全部有判定且引用类均影响模型");
+    }
+
+    /// C4-1 / 核对表 R9：三向对账——core `significant` 位 vs 我们的根名单。
+    ///
+    /// 报告型用例（`#[ignore]`），`--nocapture` 打 Markdown。三方：
+    /// 1. core 判 `significant = true` 的 noun 集合（E3D 3.1 live `getField` 导出快照）；
+    /// 2. `DEFAULT_DELIVERY_UNIT_TYPES` ∪ 配置追加（交付单元根）；
+    /// 3. `resolve_element_generation_root` 会当作 Normal 根返回的 noun——操作化为
+    ///    「非粗粒度容器 ∧ 非点/环容器」（判定链里 component-only 只滤 owner 位，
+    ///    自身照样可当根，这里与代码同口径）。
+    ///
+    /// 第 2 类（core 显著、我们不当根）是唯一可能对应线上模型陈旧的一类，
+    /// 逐条打印待人工判词「真缺口 / 有意为之」。
+    #[test]
+    #[ignore = "报告型对账：cargo test -- --ignored --nocapture"]
+    fn report_noun_significance_reconciliation() {
+        use crate::data_interface::generation_root::{
+            DEFAULT_DELIVERY_UNIT_TYPES, is_coarse_hierarchy_noun, is_delivery_unit_noun,
+        };
+
+        let snapshot: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/core-noun-granularity-e3d31.json"
+        ))
+        .expect("core noun snapshot json");
+        let nouns = snapshot["fields"]["significant"]["nouns"]
+            .as_object()
+            .expect("significant nouns map");
+        let unit_types: Vec<String> =
+            crate::data_interface::manual_update::configured_delivery_unit_types();
+        let our_root = |noun: &str| -> bool {
+            is_delivery_unit_noun(noun, &unit_types)
+                || (!is_coarse_hierarchy_noun(noun) && !is_loop_container_noun(noun))
+        };
+
+        let mut over = Vec::new();
+        let mut under = Vec::new();
+        let mut unknown = Vec::new();
+        let mut agree = 0usize;
+        for (noun, bit) in nouns {
+            let noun = noun.as_str();
+            match (bit.as_bool(), our_root(noun)) {
+                (Some(true), true) | (Some(false), false) => agree += 1,
+                (Some(false), true) => over.push(noun),
+                (Some(true), false) => under.push(noun),
+                (None, _) => unknown.push(noun),
+            }
+        }
+        // 快照外的 noun 同样要进对账：core unknown → 保守取真。
+        for noun in DEFAULT_DELIVERY_UNIT_TYPES {
+            if !nouns.contains_key(*noun) {
+                unknown.push(*noun);
+            }
+        }
+        over.sort_unstable();
+        under.sort_unstable();
+        unknown.sort_unstable();
+
+        println!("# C4-1 significant 三向对账（core 快照 vs 我们的根名单）");
+        println!();
+        println!(
+            "- universe = {} nouns（快照 significant 位 resolved ∪ MDU 名单）",
+            nouns.len()
+        );
+        println!("- 双方一致: {agree}");
+        println!("- 我们多算（core 不显著、我们当根）: {}", over.len());
+        println!("- **我们少算（core 显著、我们不当根）: {}**", under.len());
+        println!("- core unknown（快照缺项，保守取真）: {}", unknown.len());
+        println!();
+        println!("## 我们多算的（多做，记账）");
+        for noun in &over {
+            println!("- `{noun}`");
+        }
+        println!();
+        println!("## 我们少算的（必须逐条落判：真缺口 / 有意为之）");
+        for noun in &under {
+            println!("- `{noun}` —— 判词：___");
+        }
+        println!();
+        println!("## core unknown（保守取真）");
+        for noun in &unknown {
+            println!("- `{noun}`");
+        }
+        assert_eq!(
+            agree + over.len() + under.len(),
+            nouns.len(),
+            "分桶必须覆盖全部 resolved nouns"
+        );
+        // 报告型断言：分桶跑完即过；内容靠 --nocapture 人工读。
+    }
+
+    /// C4-2 / 核对表 R9：同法对 `primitive`——core 两位或 vs 离线字典分类器。
+    ///
+    /// 三方：
+    /// 1. core 判 primitive 的 noun 集合（快照 `primitive_a | primitive_b` 两位的或）；
+    /// 2. `default_noun_classifier().primitive_nouns()`（离线 dabacon 字典）；
+    /// 3. 交集/差集同 C4-1 四桶。primitive 判错的方向性：多算＝把非图元当图元擦，
+    ///    少算＝缺席图元漏回收（R22 的输入面）。
+    #[test]
+    #[ignore = "报告型对账：cargo test -- --ignored --nocapture"]
+    fn report_noun_primitive_reconciliation() {
+        use std::collections::BTreeSet;
+
+        let snapshot: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/core-noun-granularity-e3d31.json"
+        ))
+        .expect("core noun snapshot json");
+        let mut universe: BTreeSet<String> = BTreeSet::new();
+        for field in ["primitive_a", "primitive_b"] {
+            for (noun, _) in snapshot["fields"][field]["nouns"]
+                .as_object()
+                .expect("primitive nouns map")
+            {
+                universe.insert(noun.clone());
+            }
+        }
+        let ours: BTreeSet<String> = crate::noun_dict::default_noun_classifier()
+            .primitive_nouns()
+            .into_iter()
+            .collect();
+        universe.extend(ours.iter().cloned());
+
+        let mut over = Vec::new();
+        let mut under = Vec::new();
+        let mut unknown = Vec::new();
+        let mut agree = 0usize;
+        for noun in &universe {
+            let noun = noun.as_str();
+            let bits = crate::data_interface::generation_root::core_primitive_bits(noun);
+            let core = bits.map(|(a, b)| a || b);
+            let ours_hit = ours.contains(noun);
+            match (core, ours_hit) {
+                (Some(true), true) | (Some(false), false) => agree += 1,
+                (Some(false), true) => over.push(noun),
+                (Some(true), false) => under.push((noun, bits)),
+                (None, _) => unknown.push(noun),
+            }
+        }
+        over.sort_unstable();
+        under.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        unknown.sort_unstable();
+
+        println!("# C4-2 primitive 三向对账（core 两位或 vs 字典 primitive_nouns）");
+        println!();
+        println!("- universe = {} nouns", universe.len());
+        println!("- 双方一致: {agree}");
+        println!("- 我们多算（字典判图元、core 不判）: {}", over.len());
+        println!("- **我们少算（core 判图元、字典不判）: {}**", under.len());
+        println!("- core unknown（快照缺项）: {}", unknown.len());
+        println!();
+        println!("## 我们多算的");
+        for noun in &over {
+            println!("- `{noun}`");
+        }
+        println!();
+        println!("## 我们少算的（缺席图元漏回收方向，必须逐条落判）");
+        println!();
+        println!("口径注记：字典 `primitive` 旗标按定义只映射 `primitive_a`（field 659518），");
+        println!("`a=false∧b=true` 的行是结构/面板族的 `primitive_b`（196958940）专属位——");
+        println!("生产判定 `noun_is_primitive` 取两位之或，本桶里 `(a,b)=Some((false,true))`");
+        println!("的行在生产侧**已被盖住**，判词只需回答「字典旗标要不要扩到两位」。");
+        for (noun, bits) in &under {
+            println!("- `{noun}` `(a,b)={bits:?}` —— 判词：___");
+        }
+        println!();
+        println!("## core unknown");
+        for noun in &unknown {
+            println!("- `{noun}`");
+        }
+        assert_eq!(
+            agree + over.len() + under.len() + unknown.len(),
+            universe.len(),
+            "分桶必须覆盖全部 universe"
+        );
+    }
+
+    /// CT-A7（PostSetRefListAttribute）：ref-list 引用属性没有专门分支——分类只看属性名、
+    /// 字典 DCHC、生成器读取集合与 schema `att_type`，与标量属性同一条链。schema 里
+    /// `att_type=ELEMENT ∧ SIZE>1` 的 121 个真实 ref-list 名按三票分成两档，两档都钉：
+    ///
+    /// - 簿记档（DCHC=0 ∧ 生成器不读）：元数据门放行，不排模型工作；
+    /// - 变更档（DCHC=4）：拿不到门两票，未命中静态清单时按 `att_type=ELEMENT` 走 A2
+    ///   引用升级 → `DependencyCascade` → 重生成——与标量引用（`HREF`/`PRTREF` 一族）
+    ///   同一个判据、同一档结果。「列表型」三个字在判据里根本不可见。
+    #[test]
+    fn ref_list_attributes_take_the_ordinary_classification_path() {
+        for name in ["CONNRE", "ACRLI", "COCORE", "DCRFA", "DMFA"] {
+            assert!(attribute_is_reference(name), "{name}");
+            assert!(attribute_is_metadata_only(name), "{name}");
+            // 连 A2 升级都拿不到机会：元数据门先放行——底下 `with_meta` 给出的
+            // DependencyCascade 形状被门整个盖住。
+            assert_eq!(
+                classify_operation_impact(&modified_operation(name)),
+                OperationImpact::Skip,
+                "{name}"
+            );
+        }
+        for name in ["CRFA", "CFRA"] {
+            assert!(attribute_is_reference(name), "{name}");
+            assert!(!attribute_is_metadata_only(name), "{name}");
+            assert_eq!(
+                classify_attribute_effect_with_meta(name, attribute_is_reference(name)),
+                AttributeEffect::DependencyCascade,
+                "{name}"
+            );
+            assert_eq!(
+                classify_operation_impact(&modified_operation(name)),
+                OperationImpact::Regen,
+                "{name}"
+            );
+        }
+    }
+
+    /// CT-A9（VDESPT 回写规则 / MLSADD）：E3D 自己补写的派生属性落盘成普通属性变化——
+    /// diff 只带属性名、不带「谁写的」，回写族名字按同一套三票 + 清单判档，没有
+    /// provenance 分支。`PRTREF`/`DESP`/`SPRE`（DCHC=4 ∧ 生成器读）上卷级联重生成；
+    /// `DKEY`（DCHC=0 ∧ 不读）照样过元数据门——清单说它级联，门说它簿记，门先判。
+    #[test]
+    fn rule_written_attributes_are_ordinary_attribute_changes() {
+        for name in ["PRTREF", "DESP", "SPRE"] {
+            assert!(!attribute_is_metadata_only(name), "{name}");
+            assert_eq!(
+                classify_operation_impact(&modified_operation(name)),
+                OperationImpact::Regen,
+                "{name}"
+            );
+        }
+        assert!(attribute_is_metadata_only("DKEY"));
+        assert_eq!(
+            classify_operation_impact(&modified_operation("DKEY")),
+            OperationImpact::Skip
+        );
+        // 过门也只认属性名集合：回写簿记名混进普通簿记，照记 `UnreadAttribute` 档；
+        // 没拿到两票的回写名（`PRTREF`）照样 `None`，门上卷。
+        assert_eq!(
+            metadata_only_tier(["NAME", "DKEY"]),
+            Some(NoModelTier::UnreadAttribute)
+        );
+        assert_eq!(metadata_only_tier(["PRTREF"]), None);
     }
 }

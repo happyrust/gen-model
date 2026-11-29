@@ -1901,6 +1901,7 @@ mod tests {
             unkeyable_generated_members: Vec::new(),
             container_tube_groups: 0,
             container_tubes: ContainerTubeTally::default(),
+            ..Default::default()
         };
 
         apply_to_report(&dir, &mut report, &[]);

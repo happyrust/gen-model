@@ -76,9 +76,6 @@ const OWNER_CHAIN_LIMIT: usize = 256;
 /// 移动容器展开子孙时的深度上限（与 `cable_endpoint` 同型环保护，同时覆盖深层 STRU/FRMW/SBFR/SNOD 嵌套）。
 const SUBTREE_DESCENDANT_DEPTH_LIMIT: usize = 32;
 
-/// 账本 `AttributesModified` 明细中会带动子孙世界矩阵漂移的属性名（对齐 `e3d_model::transform::PLACEMENT_ATTRIBUTES`）。
-const PLACEMENT_ATTR_NAMES: &[&str] = &["POS", "ORI", "BFORI"];
-
 /// 回执里逐条点名的跨库边上限（与删除覆盖账 `delete_coverage_gap_warning` 同值），多出来的只报条数。
 const CROSS_DB_NAMED_LIMIT: usize = 12;
 
@@ -145,11 +142,19 @@ pub struct ConnectionEdges {
     pub unreadable_sources: usize,
 }
 
+/// 属性名是否属于会带动子孙世界矩阵漂移的位姿属性：
+/// 复用 `e3d_model::transform::PLACEMENT_ATTRIBUTES`（`POS`/`ORI`），并用字典 DCHC=3 补齐
+/// 内核位姿类其余成员（`BFORI`），不在本模块重复手写属性名大写字面量（避免漂移并被 L0 读取集守卫误扫）。
+fn is_placement_attr(attr: &str) -> bool {
+    e3d_model::transform::PLACEMENT_ATTRIBUTES
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(attr))
+        || crate::data_interface::model_impact::raw_dchc_code(attr) == Some(3)
+}
+
 fn detail_touches_placement_attr(detail: &str) -> bool {
     let raw = detail.strip_suffix(" 变了").unwrap_or(detail);
-    raw.split(" / ")
-        .map(str::trim)
-        .any(|attr| PLACEMENT_ATTR_NAMES.iter().any(|p| p.eq_ignore_ascii_case(attr)))
+    raw.split(" / ").map(str::trim).any(is_placement_attr)
 }
 
 /// 账本中被元数据门或规划器判为 `NoModel` 的元素键集合。
@@ -765,8 +770,12 @@ mod tests {
             remove: BTreeSet::new(),
             regenerate_derived: BTreeSet::new(),
             derived_stale: BTreeSet::new(),
+            regenerate_marks: BTreeSet::new(),
+            remove_marks: BTreeSet::new(),
             ledger,
             full_rebuild: None,
+            foreign_targets: Vec::new(),
+            touched_cable_anchors: Vec::new(),
             report: IncrementReport::default(),
         };
         let attr_diff = |refno: RefNo, noun: &str, attrs: &[&str]| ElementDiff {
@@ -823,6 +832,13 @@ mod tests {
         // 正例 3：ZONE 20 同时改 ORI 与 DESC（非 placement_only，但触及 ORI）→ 仍展开子孙 21, 22
         let mut ledger = ChangeLedger::default();
         ledger.record(r(20), &attr_diff(r(20), "ZONE", &["ORI", "DESC"]));
+        ledger.dispose(r(20), Disposition::RolledUp);
+        let desc = placement_moved_descendants(&make_plan(ledger), &owners);
+        assert_eq!(desc, vec![r(21), r(22)]);
+
+        // 正例 4：ZONE 20 改 BFORI（DCHC=3 位姿类成员，非 PLACEMENT_ATTRIBUTES 字面量）→ 仍展开子孙 21, 22
+        let mut ledger = ChangeLedger::default();
+        ledger.record(r(20), &attr_diff(r(20), "ZONE", &["BFORI"]));
         ledger.dispose(r(20), Disposition::RolledUp);
         let desc = placement_moved_descendants(&make_plan(ledger), &owners);
         assert_eq!(desc, vec![r(21), r(22)]);
@@ -1671,8 +1687,12 @@ mod tests {
                 remove: BTreeSet::new(),
                 regenerate_derived: BTreeSet::new(),
                 derived_stale: BTreeSet::new(),
+                regenerate_marks: BTreeSet::new(),
+                remove_marks: BTreeSet::new(),
                 ledger,
                 full_rebuild: None,
+                foreign_targets: Vec::new(),
+                touched_cable_anchors: Vec::new(),
                 report: e3d_model::increment::IncrementReport::default(),
             };
             let direct: BTreeSet<RefnoEnum> = root_chain(site, source).into_iter().collect();

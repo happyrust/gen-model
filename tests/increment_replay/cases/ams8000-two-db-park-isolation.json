@@ -1,0 +1,40 @@
+{
+  "name": "ams8000-two-db-park-isolation",
+  "registry": ["INC-H03"],
+  "_doc": "IU-INV-04 / H03 两库互不阻断（h03-harness-multidb-plan.md §4 落地）：主库 8000 用 ams8000-equi-move-chain 夹具、伙伴库 7997 用 ams7997-plan-chain 夹具（会话号各自独立——伙伴库推进 7997:443→444 与主库 8000:725→727 互不参照）。AIOS_TEST_FAIL_DATA_ENDS=8000:726 只打主库右端 726 一窗（数据失败→park，同 fail-park 口径，别的库会话号相同也不命中）。步序：① 推主库 726 → 主库 park（expect_batch_parked）；② hold_primary 主库不动、只把伙伴库 7997 推到 444 并等它三水位追平——这一步就是 IU-INV-04 本体：8000 挂着连败账停在 726，7997 的会话照常发现、排队、跑完，expect_batch_parked 复核主库仍 park（失败没有连坐到健康库，健康库的前进也没有顺带清账）；③ 推主库 727（不在失败名单）→ 右端前进、账清掉、任务 succeeded、三水位追平。监听名单由 companions 自动并入（watch_dbnums=[8000,7997]）。对账/限频/轮询调短与 fail-park 同套。链尾 probe_execute + expect_unselected_non_empty：两库夹具落地后把 assertions.rs 预留的那格打开——/update/execute 勾 [8000] 时 7997 应进 unselected（by_dbnum 按 watch 收窄、subset_selects 只放勾选 DESI）。不挂 budget_gate：失败注入链的样本形状不同（与 data-fail-park 同一约定）。2026-11-17 首跑全绿：init 8000@725/7997@443 并发 → 726 park（streak=1、applied 停 725）→ 7997@444 三水位 9.9s 追平且主库账不动 → 727 清账 succeeded。",
+  "dbnum": 8000,
+  "db_file": "AvevaMarineSample/ams000/ams8000_0001",
+  "fixture_dir": "tests/fixtures/sessions/ams8000-equi-move-chain",
+  "start": 725,
+  "probe_execute": true,
+  "expect_unselected_non_empty": true,
+  "companions": [
+    {
+      "dbnum": 7997,
+      "db_file": "AvevaMarineSample/ams000/ams7997_0001",
+      "fixture_dir": "tests/fixtures/sessions/ams7997-plan-chain",
+      "start": 443
+    }
+  ],
+  "service_env": {
+    "AIOS_TEST_FAIL_DATA_ENDS": "8000:726",
+    "AIOS_WATCH_RECONCILE_SECS": "2",
+    "AIOS_WATCH_MIN_SWEEP_GAP_SECS": "1",
+    "AIOS_WATCH_POLL_SECS": "1",
+    "AIOS_ROOT_ENUMERATION_PARITY": "0",
+    "AIOS_ROOM_COLLECT_PARITY": "0"
+  },
+  "init": { "to": 725 },
+  "steps": [
+    { "to": 726, "expect_batch_parked": true, "timeout_secs": 240 },
+    {
+      "to": 726,
+      "hold_primary": true,
+      "companion_to": { "7997": 444 },
+      "expect_in_sync": { "7997": 444 },
+      "expect_batch_parked": true,
+      "timeout_secs": 300
+    },
+    { "to": 727, "expect_batch_failure_cleared": true, "task_state": "succeeded", "timeout_secs": 300 }
+  ]
+}

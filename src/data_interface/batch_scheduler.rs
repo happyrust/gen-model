@@ -1434,16 +1434,28 @@ impl BatchScheduler {
             } else {
                 Vec::new()
             };
-            let pause_release = exemptions
-                .as_ref()
-                .filter(|exemptions| !running && exemptions.admits(b))
-                .map(|exemptions| {
-                    if exemptions.tagged.contains(&b.dbnum) {
+            let pause_release = exemptions.as_ref().and_then(|exemptions| {
+                if running {
+                    if meta.node_origin.is_some() {
+                        Some("node_generate")
+                    } else if exemptions
+                        .latest_tagged_phase
+                        .is_some_and(|phase| b.phase < phase)
+                    {
+                        Some("prerequisite")
+                    } else {
+                        None
+                    }
+                } else if exemptions.admits(b) {
+                    Some(if exemptions.tagged.contains(&b.dbnum) {
                         "node_generate"
                     } else {
                         "prerequisite"
-                    }
-                });
+                    })
+                } else {
+                    None
+                }
+            });
             let waiting_on_link = if running || b.held {
                 None
             } else {
@@ -1474,8 +1486,9 @@ struct RowNotes {
     source: &'static str,
     /// 带出这一库的节点（行上有 [`NodeOrigin`] 时）。
     origin_refno: Option<String>,
-    /// 队列暂停时这一排队行照样出队的缘由：`node_generate`（自己带着节点来源）/ `prerequisite`（阶段早于某条
-    /// 带标记的行）。没暂停、在跑的行都没有。
+    /// 队列暂停时这一行照样出队的缘由：`node_generate`（自己带着节点来源）/ `prerequisite`（阶段早于某条
+    /// 带标记的排队行）。没暂停时都没有。暂停时在跑的行按同一判据标：出队时队列是否处于暂停没有
+    /// 记下来，所以暂停前就在跑的行分不出来，也会被标上。
     pause_release: Option<&'static str>,
     /// 被阶段闸挡着时在等的库号（[`waiting_on`]）；没被挡是空。
     waiting_on: Vec<u32>,
@@ -2618,6 +2631,21 @@ mod tests {
         scheduler.pause();
         let rows = scheduler.panel_rows(&registry);
         assert_eq!(panel_row_of(&rows, 1112)["pause_release"], "prerequisite");
+        assert_eq!(panel_row_of(&rows, 7997)["pause_release"], "node_generate");
+        assert!(panel_row_of(&rows, 8000).get("pause_release").is_none());
+
+        // 暂停中放行出队并正在跑的行也照样标出缘由，面板「正在跑」卡片才能显示「暂停中放行」。
+        let cat_job = scheduler.freeze_next(&registry).expect("prerequisite pops under pause");
+        assert_eq!(cat_job.dbnum, 1112);
+        let rows = scheduler.panel_rows(&registry);
+        assert_eq!(panel_row_of(&rows, 1112)["state"], "running");
+        assert_eq!(panel_row_of(&rows, 1112)["pause_release"], "prerequisite");
+        scheduler.finish(1112);
+
+        let node_job = scheduler.freeze_next(&registry).expect("node_generate pops under pause");
+        assert_eq!(node_job.dbnum, 7997);
+        let rows = scheduler.panel_rows(&registry);
+        assert_eq!(panel_row_of(&rows, 7997)["state"], "running");
         assert_eq!(panel_row_of(&rows, 7997)["pause_release"], "node_generate");
         assert!(panel_row_of(&rows, 8000).get("pause_release").is_none());
     }

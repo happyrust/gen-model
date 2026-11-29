@@ -85,7 +85,7 @@ impl OnDemandDbSession {
             ref0_to_dbnum,
             HashMap::from([(dbnum, (db_type.clone(), String::new(), path.to_path_buf()))]),
         );
-        let schema = Arc::new(DirectSchema::open_from_env()?);
+        let schema = DirectSchema::shared()?;
         let store = DirectStore::new(schema, Arc::new(locator));
         store.pin(DbPin {
             dbnum: dbnum as i32,

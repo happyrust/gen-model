@@ -315,6 +315,54 @@ impl std::fmt::Debug for DirectSchema {
     }
 }
 
+/// [`DirectSchema::shared`] 打开失败之后，隔多久才再试一次。
+///
+/// 热路径一窗要调好几次，失败时每次都重开会刷满日志；但也不能一直不试，否则一次瞬时故障
+/// 就要重启进程才能恢复。
+const SHARED_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 进程级共享实例的缓存格：成功的实例一直留着，失败只记到冷却结束。
+struct SharedSlot<T> {
+    ready: Option<Arc<T>>,
+    /// 上一次失败的文案和时刻。
+    failed: Option<(String, Instant)>,
+}
+
+/// 取共享实例：有就复用；没有就打开一次。上次失败还在冷却期内时不重开，回同一句错误。
+///
+/// 打开函数和时刻都从外面给，测试才能不碰真文件、不等真时间。
+fn shared_or_open<T>(
+    slot: &std::sync::Mutex<SharedSlot<T>>,
+    now: Instant,
+    cooldown: std::time::Duration,
+    open: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<Arc<T>> {
+    let mut slot = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(ready) = &slot.ready {
+        return Ok(Arc::clone(ready));
+    }
+    if let Some((message, failed_at)) = &slot.failed {
+        if now.saturating_duration_since(*failed_at) < cooldown {
+            anyhow::bail!("{message}");
+        }
+    }
+    match open() {
+        Ok(value) => {
+            let value = Arc::new(value);
+            slot.ready = Some(Arc::clone(&value));
+            slot.failed = None;
+            Ok(value)
+        }
+        Err(error) => {
+            let message = format!("{error:#}");
+            slot.failed = Some((message.clone(), now));
+            anyhow::bail!("{message}")
+        }
+    }
+}
+
 impl DirectSchema {
     /// TOML 手动版本优先，其次 [`TEMPLATE_DIR_ENV`]；均未设置时读取项目数据库的
     /// 版本证据供诊断，然后打开 [`DEFAULT_E3D_VERSION`]。
@@ -552,18 +600,22 @@ impl DirectSchema {
     /// 进程级共享单例：与 [`template_dir_from_env`] 同一论证——env / DbOption 进程内不变，
     /// 但 [`Self::open_from_env`] 每次都真开一遍 pack + attlib（~60ms；回放实测一窗 9 次）。
     /// 热路径调用方拿共享的 `Arc`，探针与测试钩仍走 [`Self::open_from_env`]——它们要的是
-    /// 「此刻 env 下真开一遍」，给共享单例反而测不到重载。首调失败把错误信息钉住，之后照旧报。
+    /// 「此刻 env 下真开一遍」，给共享单例反而测不到重载。
+    ///
+    /// 只有成功的实例长期留着。打开失败只记到冷却结束（[`SHARED_RETRY_COOLDOWN`]）：冷却期内
+    /// 回同一句错误、不重开；冷却过后再试，瞬时故障不用重启进程。
     pub fn shared() -> anyhow::Result<Arc<Self>> {
-        static SHARED: std::sync::OnceLock<Result<Arc<DirectSchema>, String>> =
-            std::sync::OnceLock::new();
-        match SHARED.get_or_init(|| {
-            Self::open_from_env()
-                .map(Arc::new)
-                .map_err(|error| format!("{error:#}"))
-        }) {
-            Ok(schema) => Ok(Arc::clone(schema)),
-            Err(message) => anyhow::bail!("{message}"),
-        }
+        static SHARED: std::sync::Mutex<SharedSlot<DirectSchema>> =
+            std::sync::Mutex::new(SharedSlot {
+                ready: None,
+                failed: None,
+            });
+        shared_or_open(
+            &SHARED,
+            Instant::now(),
+            SHARED_RETRY_COOLDOWN,
+            Self::open_from_env,
+        )
     }
 
     /// 缓存是安全的：解析只依赖 DbOption 的 `e3d_version`、[`SCHEMA_ROOT_ENV`]、
@@ -1864,6 +1916,60 @@ mod tests {
         assert!(attrs.map.map.contains_key("OWNER"));
         assert!(attrs.map.map.contains_key("REFNO"));
         assert!(store.pinned_sesno(8000).is_some());
+    }
+
+    /// INC-I02：进程级 schema 单例必须真复用——两次 `shared()` 返回同一个 Arc，
+    /// 否则热路径上的 `E3dModelService` 每窗重开一遍 pack + attlib（回放实测 ~60ms×9/窗）。
+    #[test]
+    fn shared_returns_one_process_wide_instance() {
+        let a = DirectSchema::shared().expect("process-wide schema opens");
+        let b = DirectSchema::shared().expect("process-wide schema reopens");
+        assert!(Arc::ptr_eq(&a, &b), "shared() 必须复用同一个进程级实例");
+    }
+
+    /// 审核 N3：首次打开失败不能把进程钉死。冷却期内回同一句错误、不重开；
+    /// 冷却过后再试，成功了就一直复用。
+    #[test]
+    fn a_failed_first_open_is_retried_after_the_cooldown() {
+        use std::time::Duration;
+
+        let slot = std::sync::Mutex::new(super::SharedSlot::<u32> {
+            ready: None,
+            failed: None,
+        });
+        let cooldown = Duration::from_secs(30);
+        let start = std::time::Instant::now();
+        let opens = std::cell::Cell::new(0);
+        let succeed = || -> anyhow::Result<u32> {
+            opens.set(opens.get() + 1);
+            Ok(7)
+        };
+
+        let first = super::shared_or_open(&slot, start, cooldown, || -> anyhow::Result<u32> {
+            opens.set(opens.get() + 1);
+            anyhow::bail!("模板目录暂时不可用")
+        })
+        .expect_err("首调失败");
+        assert!(format!("{first:#}").contains("模板目录暂时不可用"));
+        assert_eq!(opens.get(), 1);
+
+        // 冷却期内：不重开，回同一句。
+        let again = super::shared_or_open(&slot, start + Duration::from_secs(5), cooldown, succeed)
+            .expect_err("冷却期内不重试");
+        assert!(format!("{again:#}").contains("模板目录暂时不可用"));
+        assert_eq!(opens.get(), 1, "冷却期内不许重开");
+
+        // 冷却过后：再试一次，成功。
+        let ready = super::shared_or_open(&slot, start + cooldown, cooldown, succeed)
+            .expect("冷却过后重试成功");
+        assert_eq!(*ready, 7);
+        assert_eq!(opens.get(), 2);
+
+        // 之后一直复用同一个实例，不再打开。
+        let reused = super::shared_or_open(&slot, start + cooldown * 3, cooldown, succeed)
+            .expect("复用");
+        assert!(Arc::ptr_eq(&ready, &reused));
+        assert_eq!(opens.get(), 2, "成功之后不许再打开");
     }
 }
 

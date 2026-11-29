@@ -412,7 +412,8 @@ fn startup_chain_does_not_prewarm_the_element_skeleton() {
     // 收口调用可能被 rustfmt 拆行；去空白只忽略空白，参数与 `.await` 少一环仍然失败。
     let run_cli_flat = without_space(run_cli);
     let core_flat = without_space(core);
-    let settle_call = "prepare_and_settle_startup_rooms(&db_option,initialization,rooms_required).await";
+    let settle_call =
+        "prepare_and_settle_startup_rooms(&db_option,initialization,rooms_required).await";
     assert!(
         run_cli_flat.contains(settle_call),
         "run_cli 必须调用 prepare_and_settle_startup_rooms(&db_option, initialization, rooms_required).await"

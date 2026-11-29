@@ -30,8 +30,29 @@ function Format-HostPort([string]$h, [int]$p) {
     return "{0}:{1}" -f $clean, $p
 }
 
+function Get-LocalLanIp {
+    try {
+        foreach ($probe in @('192.168.1.1', '10.0.0.1', '192.0.2.1')) {
+            $udp = New-Object System.Net.Sockets.UdpClient
+            try {
+                $udp.Connect($probe, 80)
+                $ep = [System.Net.IPEndPoint]$udp.Client.LocalEndPoint
+                $ip = $ep.Address.ToString()
+                if ($ip -and $ip -ne '0.0.0.0' -and $ip -notlike '127.*' -and $ip -notlike '169.254.*') { return $ip }
+            } catch { } finally { $udp.Dispose() }
+        }
+        foreach ($address in [System.Net.Dns]::GetHostAddresses([Environment]::MachineName)) {
+            if ($address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { continue }
+            $text = $address.ToString()
+            if ($text -like '127.*' -or $text -like '169.254.*' -or $text -eq '0.0.0.0') { continue }
+            return $text
+        }
+    } catch { }
+    return '127.0.0.1'
+}
+
 $cfgPath = Join-Path $rootPath 'run\gui\agent.toml'
-$bindHost = '127.0.0.1'
+$bindHost = '0.0.0.0'
 $port = 8600
 if (Test-Path -LiteralPath $cfgPath -PathType Leaf) {
     $txt = [System.IO.File]::ReadAllText($cfgPath, [System.Text.Encoding]::UTF8)
@@ -48,6 +69,11 @@ $connHost = if ($cleanBind -eq '0.0.0.0') {
     '127.0.0.1'
 } elseif ($cleanBind -eq '::') {
     '::1'
+} else {
+    $cleanBind
+}
+$openHost = if ($cleanBind -eq '0.0.0.0' -or $cleanBind -eq '::') {
+    Get-LocalLanIp
 } else {
     $cleanBind
 }
@@ -186,14 +212,23 @@ if ($state -ne 'same') {
     }
 }
 
-$hpFinal = Format-HostPort $connHost $port
+$hpFinal = Format-HostPort $openHost $port
 $url = "http://{0}/" -f $hpFinal
 $tok = Read-AgentToken
 Write-Host '============================================================'
 Write-Host '  AIOS Deploy Control Panel (Web Dashboard)'
 Write-Host ("  Root:  {0}" -f $rootPath)
 Write-Host ("  URL:   {0}" -f $url)
-if ($tok) { Write-Host '  Auth:  run\gui\agent.token (auto-injected into local browser)' }
+if ($tok) {
+    Write-Host '  Auth:  run\gui\agent.token (auto-injected into local browser)'
+} elseif (-not $NoAuth) {
+    # 令牌模式却读不到令牌：写操作会被 401 拒掉，而面板对 401 只说一句提示，
+    # 现场容易看成「点了没反应」。这里当面说清怎么补（2026-11-18）。
+    Write-Host '  Auth:  MISSING run\gui\agent.token — 写操作（生成模型 / 重新初始化房间模型 / 启停服务）会被拒。'
+    Write-Host '         重启代理会重新生成：关掉这个窗口，再双击一次「开始」。'
+} else {
+    Write-Host '  Auth:  免令牌模式（只读查看；写操作仍需令牌）'
+}
 Write-Host '  CLI:   stack.cmd up / down / status'
 Write-Host '============================================================'
 $launchUrl = if ($tok) { "{0}#token={1}" -f $url, [uri]::EscapeDataString($tok) } else { $url }

@@ -35,6 +35,9 @@ use parry3d::bounding_volume::{Aabb, BoundingVolume};
 use parry3d::shape::TriMesh;
 use sha2::{Digest, Sha256};
 
+use crate::fast_model::room_load::{
+    PanelProvenance, RoomFunnel, RoomLoadPolicy, RoomLoadReport, RoomLoadSummary,
+};
 use crate::fast_model::room_model::{RoomPanelMap, RoomPanels, room_panel_map_from_groups};
 use crate::fast_model::room_predicate::aabb_is_usable;
 use crate::fast_model::room_topology::{RoomGroup, RoomHierarchy, room_panel_groups};
@@ -284,7 +287,30 @@ pub(crate) fn registered_map(
     room_key_words: &[String],
     match_room_fn: impl Fn(&str) -> bool,
 ) -> RoomPanelMap {
-    room_panel_map_from_groups(room_panel_groups(groups, room_key_words), match_room_fn)
+    registered_map_with_funnel(groups, room_key_words, match_room_fn).0
+}
+
+/// [`registered_map`] 连同认定漏斗（Spec 036 FR-042）：候选房间节点（全部分组）→ 名字含关键字 →
+/// 房间号合规（在册房间）。三个数就在认定的那一趟里数出来，不另算一遍——两份实现会各说各的。
+pub(crate) fn registered_map_with_funnel(
+    groups: &[RoomGroup],
+    room_key_words: &[String],
+    match_room_fn: impl Fn(&str) -> bool,
+) -> (RoomPanelMap, RoomFunnel) {
+    let extractor = crate::fast_model::room_model::RoomNumExtractor::configured();
+    let (keyword_groups, keyword_hits) =
+        crate::fast_model::room_topology::room_panel_groups_with_extractor(
+            groups,
+            room_key_words,
+            &extractor,
+        );
+    let map = room_panel_map_from_groups(keyword_groups, match_room_fn);
+    let funnel = RoomFunnel {
+        candidates: groups.len(),
+        keyword_hits,
+        compliant: map.rooms.len(),
+    };
+    (map, funnel)
 }
 
 /// 在册面板（去重、按 refno 排序）——几何要查的就是这一批。
@@ -331,6 +357,10 @@ pub(crate) struct ResidentRoomModel {
     /// （见 [`ResidentStats::missing_panels_by_dbnum`]）；纯测搭的模型可以是空的，那时退回
     /// 面板 refno 的头一段。跨文件的面板（`compose` 支持、真库未见）算在它房间那个文件名下。
     pub room_files: BTreeMap<RefnoEnum, u32>,
+    /// 这份模型是怎么装出来的（Spec 036）：装载策略、分组与面板各读了多少缓存 / 重做了多少、认定漏斗、
+    /// 现行规则。只有从设计文件装载的模型有（`load_file_backed`）；纯测搭的模型是 `None`，`/health`
+    /// 那三格随之为 `null`。对外报数走 [`ResidentRoomModel::load_summary`]。
+    pub load: Option<RoomLoadReport>,
     pub built_at: std::time::Instant,
     meshes: Arc<MeshCache>,
     mesh_warm: MeshWarmStats,
@@ -513,6 +543,7 @@ impl ResidentRoomModel {
             source_tokens: Vec::new(),
             expected_dbnums: Vec::new(),
             room_files: BTreeMap::new(),
+            load: None,
             built_at: std::time::Instant::now(),
             meshes,
             mesh_warm: MeshWarmStats::default(),
@@ -586,6 +617,20 @@ impl ResidentRoomModel {
     pub(crate) fn with_room_files(mut self, room_files: BTreeMap<RefnoEnum, u32>) -> Self {
         self.room_files = room_files;
         self
+    }
+
+    pub(crate) fn with_load_report(mut self, report: RoomLoadReport) -> Self {
+        self.load = Some(report);
+        self
+    }
+
+    /// 装载报告对着**此刻**的几何算好的样子：读缓存 / 重新生成两格只数现在有可用几何的面板，拿回来却
+    /// 没有可用几何的进「无几何」。网格预热会把读不出网格的面板降级，所以报数在这里现算，不在装载时定死。
+    /// 没有装载报告就是 `None`。
+    pub(crate) fn load_summary(&self) -> Option<RoomLoadSummary> {
+        self.load
+            .as_ref()
+            .map(|report| report.summarize(|panel| self.panels.contains_key(&panel)))
     }
 
     /// 房间算在哪个文件库号名下：先查 `room_files`，纯测未填时退回 refno 头一段。
@@ -1310,6 +1355,7 @@ pub(crate) async fn load_published(
         room_key_words,
         match_room_fn,
         meshes,
+        RoomLoadPolicy::Reuse,
     )
     .await
     .map(Some)
@@ -1329,6 +1375,7 @@ pub(crate) async fn load_latest(
         room_key_words,
         match_room_fn,
         meshes,
+        RoomLoadPolicy::Reuse,
     )
     .await
 }
@@ -1336,27 +1383,38 @@ pub(crate) async fn load_latest(
 /// Build the calculation view from frozen MDB files and e3d-model output for
 /// either serving face. `form` is only the resident slot selected by callers;
 /// topology and panel geometry never come from the database.
+///
+/// `policy`（Spec 036）：读缓存，还是分组与面板几何全部从设计文件重新生成（写回照旧）。装载顺手记的账
+/// （各读了多少缓存 / 重做了多少、认定漏斗、现行规则）挂在模型上，哪条路装的都是同一套数。
 async fn load_file_backed(
     form: ResidentForm,
     hierarchy: RoomHierarchy,
     room_key_words: &[String],
     match_room_fn: impl Fn(&str) -> bool,
     meshes: Arc<MeshCache>,
+    policy: RoomLoadPolicy,
 ) -> anyhow::Result<ResidentRoomModel> {
+    let load_started = Instant::now();
     let crate::fast_model::room_topology::RoomGroupsFromFiles {
         composite,
         tokens,
         by_file,
         missing_design,
-    } = crate::fast_model::room_topology::load_room_groups_from_files(hierarchy)
+        counts: group_counts,
+    } = crate::fast_model::room_topology::load_room_groups_from_files(hierarchy.clone(), policy)
         .await
         .map_err(|error| {
             ResidentBuildError::new(form, None, format!("读文件侧房间分组失败: {error:#}"))
         })?;
+    println!(
+        "[ams-phase] phase=room_resident_groups elapsed_ms={}",
+        load_started.elapsed().as_millis()
+    );
     let room_files = room_files_of(&by_file);
     let groups = crate::fast_model::room_topology::flatten_groups_by_file(by_file);
-    let map = registered_map(&groups, room_key_words, match_room_fn);
-    let preload = preload_panel_projection(&tokens, &map, &room_files).await?;
+    let (map, funnel) = registered_map_with_funnel(&groups, room_key_words, match_room_fn);
+    let preload = preload_panel_projection(&tokens, &map, &room_files, policy).await?;
+    let assemble_started = Instant::now();
     let expected_dbnums = tokens
         .iter()
         .filter_map(|token| {
@@ -1365,7 +1423,7 @@ async fn load_file_backed(
                 .map(|source| source.dbnum() as u32)
         })
         .collect();
-    Ok(ResidentRoomModel::from_projection(
+    let model = ResidentRoomModel::from_projection(
         ResidentManifest {
             form,
             key: composite,
@@ -1376,10 +1434,26 @@ async fn load_file_backed(
         meshes,
     )
     .with_source_tokens(tokens)
+    .with_load_report(RoomLoadReport {
+        policy,
+        groups: group_counts,
+        funnel,
+        rule: crate::fast_model::room_model::room_rule_with_matcher(
+            &hierarchy,
+            room_key_words,
+            &crate::fast_model::room_model::RoomNameMatcher::configured(),
+        ),
+        panels: preload.provenance,
+    })
     .with_expected_dbnums(expected_dbnums)
     .with_room_files(room_files)
     .with_missing_dbnums(missing_design)
-    .with_problems(preload.problems))
+    .with_problems(preload.problems);
+    println!(
+        "[ams-phase] phase=room_resident_assemble elapsed_ms={}",
+        assemble_started.elapsed().as_millis()
+    );
+    Ok(model)
 }
 
 /// [`preload_panel_projection`] 的回执：拿到几何的面板投影行，以及没拿到的那些的缺口记录。
@@ -1389,6 +1463,8 @@ struct PanelPreload {
     /// `dbnum=… panel=… stage=panel-preload reason=…`。没拿到几何的面板在 `assemble` 里
     /// 自然落进 `missing_panels`（一条几何行都没有），这里只补原因。
     problems: Vec<String>,
+    /// 每块在册面板的几何是怎么来的：读缓存 / 重新生成 / 失败（Spec 036）。
+    provenance: PanelProvenance,
 }
 
 struct PanelPreloadPlanEntry {
@@ -1396,6 +1472,7 @@ struct PanelPreloadPlanEntry {
     source: crate::data_interface::frozen_source::FrozenSource,
     panels: BTreeSet<RefnoEnum>,
     target_hash: String,
+    deps_digest: String,
     cached_records: Vec<crate::fast_model::model_memory_store::ProjectedGeometry>,
     missing_roots: Vec<String>,
     cached_count: usize,
@@ -1403,13 +1480,17 @@ struct PanelPreloadPlanEntry {
 
 fn plan_panel_preload_entries<FHash>(
     tokens: &[String],
+    dep_tokens: &[String],
+    dict_identities: &HashMap<u32, String>,
     by_file: &mut BTreeMap<u32, BTreeSet<RefnoEnum>>,
     cache_dir: &Path,
     mesh_dir: &Path,
+    policy: RoomLoadPolicy,
     mut target_hash_of: FHash,
 ) -> anyhow::Result<Vec<PanelPreloadPlanEntry>>
 where
-    FHash: FnMut(&crate::data_interface::frozen_source::FrozenSource, &str) -> anyhow::Result<String>,
+    FHash:
+        FnMut(&crate::data_interface::frozen_source::FrozenSource, &str) -> anyhow::Result<String>,
 {
     use crate::data_interface::frozen_source::FrozenSource;
     use crate::fast_model::model_artifact;
@@ -1422,16 +1503,108 @@ where
             continue;
         };
         let target_hash = target_hash_of(&source, token)?;
+        let deps_digest = crate::fast_model::e3d_model_service::panel_deps_digest(
+            dep_tokens,
+            dict_identities,
+            dbnum,
+        );
         let mut cached_records = Vec::new();
         let mut missing_roots = Vec::new();
+        let mut missing_parsed = Vec::new();
         let mut cached_count = 0usize;
-        for panel in &panels {
-            let root = crate::fast_model::e3d_model_service::parse_refno(&panel.to_string())?;
-            if let Some(commit) = model_artifact::load(cache_dir, mesh_dir, &target_hash, root) {
-                cached_records.extend(commit.upserts);
-                cached_count += 1;
-            } else {
-                missing_roots.push(root.to_string());
+        // 工件查找是纯 IO（读 JSON + 逐记录网格在盘校验），逐面板互不依赖：两轮查找都按
+        // par_iter 收集、按面板序折回，append 序与串行版逐字一致。
+        use rayon::prelude::*;
+        let panels_parsed: Vec<_> = panels
+            .iter()
+            .map(|panel| crate::fast_model::e3d_model_service::parse_refno(&panel.to_string()))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let version_pass_started = Instant::now();
+        // 全部重新生成（Spec 036）：版本键与内容签名键两次查找都不做，在册面板全部待生成；生成之后
+        // 两种键照旧写回（`preload_panel_projection`）。
+        let reads_cache = policy.reads_cache();
+        let first_pass: Vec<_> = panels_parsed
+            .par_iter()
+            .map(|root| {
+                reads_cache
+                    .then(|| model_artifact::load(cache_dir, mesh_dir, &target_hash, *root))
+                    .flatten()
+            })
+            .collect();
+        println!(
+            "[ams-phase] phase=room_preload_version_pass dbnum={dbnum} panels={} elapsed_ms={}",
+            panels_parsed.len(),
+            version_pass_started.elapsed().as_millis()
+        );
+        for (root, hit) in panels_parsed.into_iter().zip(first_pass) {
+            match hit {
+                Some(commit) => {
+                    cached_records.extend(commit.upserts);
+                    cached_count += 1;
+                }
+                None => {
+                    missing_roots.push(root.to_string());
+                    missing_parsed.push(root);
+                }
+            }
+        }
+        // 内容签名二查：版本键全失效时（文件代数变了但面板子树可能一个位置没动）再按
+        // 「子树元素位置」找——扫一次冻结会话的索引头部，比 229 块全量重生成便宜得多。
+        // 签名由生成侧在「读面 ⊆ 子树」时写进工件；读面越界的根永远没有签名键，照旧 miss。
+        if reads_cache && !missing_parsed.is_empty() {
+            let sig_started = Instant::now();
+            if let Ok(index) = crate::fast_model::e3d_model_service::scan_index_cached(
+                source.path(),
+                Some(source.target_sesno()),
+            ) {
+                let signature_index =
+                    crate::fast_model::e3d_model_service::PanelSignatureIndex::from_index(&index);
+                println!(
+                    "[ams-phase] phase=room_preload_sig_index dbnum={dbnum} elapsed_ms={}",
+                    sig_started.elapsed().as_millis()
+                );
+                let sig_pass_started = Instant::now();
+                let second_pass: Vec<_> = missing_parsed
+                    .par_iter()
+                    .map(|&root| {
+                        let hit = signature_index
+                            .subtree_with_signature(root)
+                            .map(|(_subtree, sig)| {
+                                crate::fast_model::e3d_model_service::panel_signature_input(
+                                    &deps_digest,
+                                    &sig,
+                                )
+                            })
+                            .and_then(|input| {
+                                model_artifact::load(cache_dir, mesh_dir, &input, root)
+                                    .map(|commit| (input, commit))
+                            });
+                        (root, hit)
+                    })
+                    .collect();
+                println!(
+                    "[ams-phase] phase=room_preload_sig_pass dbnum={dbnum} missing={} elapsed_ms={}",
+                    missing_parsed.len(),
+                    sig_pass_started.elapsed().as_millis()
+                );
+                missing_parsed.clear();
+                let mut healed = Vec::new();
+                for (root, hit) in second_pass {
+                    match hit {
+                        Some((_input, commit)) => healed.push((root, commit)),
+                        None => missing_parsed.push(root),
+                    }
+                }
+                // 同代内再查直接走版本键，自愈成一次签名 miss 的代价；写盘互不依赖，
+                // 229 块串行 fsync 太亏，并行写、顺序无关。
+                healed.par_iter().for_each(|(root, commit)| {
+                    let _ = model_artifact::store(cache_dir, &target_hash, *root, commit);
+                });
+                for (_root, commit) in healed {
+                    cached_records.extend(commit.upserts);
+                    cached_count += 1;
+                }
+                missing_roots = missing_parsed.iter().map(|root| root.to_string()).collect();
             }
         }
         entries.push(PanelPreloadPlanEntry {
@@ -1439,6 +1612,7 @@ where
             source,
             panels,
             target_hash,
+            deps_digest,
             cached_records,
             missing_roots,
             cached_count,
@@ -1458,6 +1632,7 @@ async fn preload_panel_projection(
     tokens: &[String],
     map: &RoomPanelMap,
     room_files: &BTreeMap<RefnoEnum, u32>,
+    policy: RoomLoadPolicy,
 ) -> anyhow::Result<PanelPreload> {
     use crate::data_interface::frozen_source::{FrozenSource, remember_model_file_identity};
     use crate::fast_model::{
@@ -1482,6 +1657,7 @@ async fn preload_panel_projection(
         return Ok(PanelPreload {
             records: Vec::new(),
             problems: Vec::new(),
+            provenance: PanelProvenance::default(),
         });
     }
 
@@ -1496,12 +1672,13 @@ async fn preload_panel_projection(
         crate::data_interface::increment_manager::remote_io(move || {
             let dbnum = pin.dbnum as u32;
             let is_dict = pin.db_type.eq_ignore_ascii_case("DICT");
-            let frozen = FrozenSource::capture(pin.file)?;
+            let frozen = FrozenSource::capture_cached(pin.file)?;
             let dict_identity = is_dict.then(|| remember_model_file_identity(&frozen));
             let token = frozen.commit_token_json()?;
             Ok::<_, anyhow::Error>((dbnum, token, dict_identity))
         })
     });
+    let deps_started = Instant::now();
     let captured_non_desi = futures::future::try_join_all(capture_non_desi).await?;
     let mut dict_identities = HashMap::new();
     let mut dependencies = tokens.to_vec();
@@ -1513,13 +1690,20 @@ async fn preload_panel_projection(
     }
     dependencies.sort();
     dependencies.dedup();
+    println!(
+        "[ams-phase] phase=room_preload_deps files={} elapsed_ms={}",
+        dependencies.len(),
+        deps_started.elapsed().as_millis()
+    );
 
     // 3. 轻量计算与 `E3dModelService::initialization_target_hash` 逐位一致的哈希，先行检查磁盘缓存。
+    let plan_started = Instant::now();
+    let dependencies_for_planner = dependencies.clone();
+    let dict_for_planner = dict_identities.clone();
     let planner = tokio::task::spawn_blocking(move || {
-        let dependencies_clone = dependencies.clone();
         let planner =
-            InitializationTargetPlanner::prepare(&dependencies_clone, &dict_identities)?;
-        Ok::<_, anyhow::Error>((planner, dependencies_clone))
+            InitializationTargetPlanner::prepare(&dependencies_for_planner, &dict_for_planner)?;
+        Ok::<_, anyhow::Error>((planner, dependencies_for_planner))
     })
     .await
     .map_err(|error| anyhow::anyhow!("prepare initialization target planner failed: {error}"))??;
@@ -1527,11 +1711,18 @@ async fn preload_panel_projection(
 
     let plan_entries = plan_panel_preload_entries(
         tokens,
+        &dependencies,
+        &dict_identities,
         &mut by_file,
         &cache_dir,
         &mesh_dir,
+        policy,
         |source, token| planner.target_hash(source, token),
     )?;
+    println!(
+        "[ams-phase] phase=room_preload_plan elapsed_ms={}",
+        plan_started.elapsed().as_millis()
+    );
     anyhow::ensure!(
         by_file.is_empty(),
         "room definitions reference an unselected source file"
@@ -1539,6 +1730,14 @@ async fn preload_panel_projection(
 
     let mut records = Vec::new();
     let mut problems = Vec::new();
+    let mut provenance = PanelProvenance::default();
+    // 这一轮要从设计文件生成多少块：确有待生成的才开「面板生成」这一段进度，全部命中缓存时没有这一段。
+    note_panel_generate_total(
+        plan_entries
+            .iter()
+            .map(|entry| entry.missing_roots.len())
+            .sum(),
+    );
     let any_missing = plan_entries
         .iter()
         .any(|entry| !entry.missing_roots.is_empty());
@@ -1554,6 +1753,7 @@ async fn preload_panel_projection(
             source,
             panels,
             target_hash: input,
+            deps_digest,
             cached_records,
             missing_roots: missing,
             cached_count: cached,
@@ -1563,6 +1763,14 @@ async fn preload_panel_projection(
         records.extend(cached_records);
         let generated = missing.len();
         let mut failed = Vec::<(String, String)>::new();
+        // 来源记账用：本文件每块在册面板的根键（与 `missing` / `failed` 里的写法同一个取法）。
+        let panel_roots = panels
+            .iter()
+            .map(|panel| {
+                crate::fast_model::e3d_model_service::parse_refno(&panel.to_string())
+                    .map(|root| (*panel, root.to_string()))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
         if !missing.is_empty() {
             let verified_inventory = inventory
                 .as_ref()
@@ -1575,6 +1783,14 @@ async fn preload_panel_projection(
                         "dbnum={dbnum} panels={} stage=panel-preload reason=e3d-service-unavailable: {error:#}",
                         panels.len()
                     ));
+                    // 没命中缓存的那些全部算失败、同一个原因；命中缓存的照常算读缓存。
+                    provenance.note_file_unavailable(
+                        dbnum,
+                        &panel_roots,
+                        &missing,
+                        &format!("e3d-service-unavailable: {error:#}"),
+                    );
+                    note_panel_generate_done(missing.len());
                     continue;
                 }
             };
@@ -1592,6 +1808,7 @@ async fn preload_panel_projection(
                         received.insert(result.root.to_string()),
                         "duplicate room panel output"
                     );
+                    note_panel_generate_done(1);
                     let commit = match result.outcome {
                         Ok(commit) => commit,
                         Err(reason) => {
@@ -1601,17 +1818,31 @@ async fn preload_panel_projection(
                         }
                     };
                     anyhow::ensure!(
-                        commit.upserts.iter().all(|row| row.dbnum == dbnum
-                            && row.source_sesno == source.target_sesno()),
+                        commit
+                            .upserts
+                            .iter()
+                            .all(|row| row.dbnum == dbnum
+                                && row.source_sesno == source.target_sesno()),
                         "room panel output version mismatch"
                     );
                     model_artifact::store(&cache_dir, &input, result.root, &commit)?;
+                    // 生成侧证实过读面 ⊆ 子树时，同一份工件再挂内容签名键：
+                    // 下一个窗口文件代数变、子树位置没变，按签名键照样命中。
+                    if let Some(subtree_sig) = &commit.panel_signature {
+                        let signature_input =
+                            crate::fast_model::e3d_model_service::panel_signature_input(
+                                &deps_digest,
+                                subtree_sig,
+                            );
+                        model_artifact::store(&cache_dir, &signature_input, result.root, &commit)?;
+                    }
                     records.extend(commit.upserts);
                 }
                 // 生产者没交回执的根同样算失败：没有几何行就是缺几何，原因写「没有回执」。
                 for root in &missing {
                     if !received.contains(root) {
                         failed.push((root.clone(), "no generation receipt".to_string()));
+                        note_panel_generate_done(1);
                     }
                 }
                 anyhow::Ok(())
@@ -1627,6 +1858,7 @@ async fn preload_panel_projection(
             .await?;
         }
         failed.sort();
+        provenance.note_file(dbnum, &panel_roots, &missing, &failed);
         for (root, reason) in &failed {
             problems.push(format!(
                 "dbnum={dbnum} panel={root} stage=panel-preload reason={reason}"
@@ -1648,7 +1880,11 @@ async fn preload_panel_projection(
         })
     });
     futures::future::try_join_all(verify_tasks).await?;
-    Ok(PanelPreload { records, problems })
+    Ok(PanelPreload {
+        records,
+        problems,
+        provenance,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2049,12 +2285,68 @@ impl ResidentRooms {
             .filter_map(|form| self.slot(form).current.as_ref().map(|model| model.stats()))
             .collect()
     }
+
+    /// 「重新初始化房间模型」的进程内清理（Spec 036 FR-003）：两种形态的两代模型、面板网格缓存、换代段账本
+    /// 一起放掉，回到进程刚起来、还没建过模型的样子。返回放掉了什么。
+    ///
+    /// 网格缓存**换一份新的**、不就地清空：已开工的任务手里那台计算器还指着旧的那份，让它按旧模型算完
+    /// （之后逐库重算会把那个库整库重写）；新模型从空缓存建起，一块旧网格都拿不到。账本清空与进程重启等价：
+    /// 之后接不上段的库一律整库重算（`room_recompute::scope_for_task`），只会多算、不会漏算。
+    ///
+    /// 字段逐个点名解构：以后加了新的常驻状态，这里编不过，逼着人决定它该不该跟着清。
+    pub(crate) fn forget_all(&mut self) -> ForgottenRooms {
+        let Self {
+            published,
+            latest,
+            meshes,
+            swaps,
+        } = self;
+        let forgotten = ForgottenRooms {
+            models: [
+                &published.current,
+                &published.previous,
+                &latest.current,
+                &latest.previous,
+            ]
+            .into_iter()
+            .filter(|generation| generation.is_some())
+            .count(),
+            meshes: meshes.len(),
+            swap_segments: swaps.len(),
+        };
+        *published = Generations::default();
+        *latest = Generations::default();
+        *meshes = Arc::new(MeshCache::default());
+        *swaps = SwapLedger::default();
+        forgotten
+    }
+}
+
+/// [`ResidentRooms::forget_all`] 放掉了什么（日志与测试用）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ForgottenRooms {
+    /// 放掉的模型代数（两种形态 × 当前 / 上一代，0–4）。
+    pub models: usize,
+    /// 被换掉的那份网格缓存里的网格块数。
+    pub meshes: usize,
+    /// 放掉的换代段数。
+    pub swap_segments: usize,
 }
 
 /// 进程级单例。锁只在取放 `Arc` 的那一瞬持有，不跨 `await`。
 pub(crate) fn resident_rooms() -> &'static RwLock<ResidentRooms> {
     static ROOMS: OnceLock<RwLock<ResidentRooms>> = OnceLock::new();
     ROOMS.get_or_init(|| RwLock::new(ResidentRooms::default()))
+}
+
+/// 把进程里已装上的房间模型、面板网格缓存、换代段账本一起放掉（[`ResidentRooms::forget_all`]）。
+/// 只许「重新初始化房间模型」在库内清理提交之后调：此后到新模型装上之前生命周期是 `Loading`，
+/// 计算器冻不出来（[`ensure_ready`]），没有人会来拿这份已经不在的模型。
+pub(crate) fn forget_installed_models() -> ForgottenRooms {
+    resident_rooms()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .forget_all()
 }
 
 /// 进程内换代段账本的全部段（[`SwapLedger`]，M1）：定向准入的取数口，`room_recompute::swaps_for_task` 经它拿。
@@ -2159,7 +2451,7 @@ async fn ensure_current_inner(
     mesh_dir: &Path,
 ) -> anyhow::Result<Option<EnsureOutcome>> {
     let form = ResidentForm::for_face(face);
-    let Some(manifest) = probe_manifest(form, hierarchy).await? else {
+    let Some(manifest) = probe_manifest(form, hierarchy.clone()).await? else {
         return Err(ResidentBuildError::new(
             form,
             None,
@@ -2400,12 +2692,15 @@ pub(crate) async fn initialize_at_startup(
     match_room_fn: impl Fn(&str) -> bool,
     mesh_dir: &Path,
 ) -> anyhow::Result<StartupInitOutcome> {
+    // 启动只读缓存：这个入口不接策略参数，「全部重新生成」只有重新初始化房间模型那一条链要
+    // （源码钉 `room_load::tests::regenerate_is_requested_only_by_the_reinitialize_entry`）。
     initialize_file_backed_at_startup(
         ResidentForm::for_face(face),
         hierarchy,
         room_key_words,
         match_room_fn,
         mesh_dir,
+        RoomLoadPolicy::Reuse,
     )
     .await
 }
@@ -2418,20 +2713,39 @@ async fn initialize_file_backed_at_startup(
     room_key_words: &[String],
     match_room_fn: impl Fn(&str) -> bool,
     mesh_dir: &Path,
+    policy: RoomLoadPolicy,
 ) -> anyhow::Result<StartupInitOutcome> {
     let started = Instant::now();
     let meshes = resident_rooms()
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .mesh_cache();
-    let mut model =
-        load_file_backed(form, hierarchy, room_key_words, match_room_fn, meshes).await?;
+    let mut model = load_file_backed(
+        form,
+        hierarchy,
+        room_key_words,
+        match_room_fn,
+        meshes,
+        policy,
+    )
+    .await?;
+    println!(
+        "[ams-phase] phase=room_resident_load elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
     // 拓扑分片（`room_topology_source`）随房间流程退役（t-678）：没有分片要冻，回执那一格空着。
     let frozen = Vec::new();
     // 与 `ensure_current` 同一处分阶段：网格预热是构建的第二段，`/health` 的进度条跟着换段。
     mark_loading("mesh-warm");
+    let warm_started = Instant::now();
     warm_for_install(&mut model, mesh_dir).await?;
+    println!(
+        "[ams-phase] phase=room_resident_warm expected={} elapsed_ms={}",
+        model.mesh_warm.expected,
+        warm_started.elapsed().as_millis()
+    );
     let _serial = crate::fast_model::spatial_state::lock_spatial_serial().await;
+    let install_started = Instant::now();
     let InstallOutcome {
         model,
         diff,
@@ -2440,6 +2754,10 @@ async fn initialize_file_backed_at_startup(
         .write()
         .unwrap_or_else(PoisonError::into_inner)
         .install(model);
+    println!(
+        "[ams-phase] phase=room_resident_install elapsed_ms={}",
+        install_started.elapsed().as_millis()
+    );
     Ok(StartupInitOutcome {
         form,
         steps: Vec::new(),
@@ -2690,8 +3008,9 @@ pub(crate) fn ensure_ready() -> anyhow::Result<()> {
 /// 只计数——`Loading` 期间实时前进，翻篇后留最后一帧给事后对账与客户端进度条。
 /// 唯一的决策用途是重建准入借 `edge-recompute` 的 done/total 判断上一趟逐库重算
 /// 是否还在飞（#53）：只看那一段的完成计数，其余计数仍只报数、不做决策。
-/// 三段各有一对 done/total：`source-snapshot` 数 MDB 设计库文件，`mesh-warm` 数唯一网格键，
-/// `edge-recompute` 数整库房间边重算的库数（「重新生成房间」菜单的第三段，生命周期已回
+/// 各段各有一对 done/total：`source-snapshot` 数 MDB 设计库文件，`panel-generate` 数要从设计文件生成的
+/// 在册面板（确有待生成的才有这一段，Spec 036），`mesh-warm` 数唯一网格键，
+/// `edge-recompute` 数整库房间边重算的库数（「重新生成房间」菜单收尾的那一段，生命周期已回
 /// `Ready`、不进 `ensure_ready` 的拦截面）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ResidentProgress {
@@ -2706,6 +3025,10 @@ pub(crate) struct ResidentProgress {
     pub meshes_done: usize,
     pub meshes_total: usize,
     pub meshes_failed: usize,
+    /// `panel-generate`：已处理完的待生成在册面板 / 这一轮要从设计文件生成的总数（成败都算处理完）。
+    /// 全部命中缓存的那一轮没有这一段，两格都是 0（Spec 036 FR-040）。
+    pub panels_done: usize,
+    pub panels_total: usize,
     /// `edge-recompute`：「重新生成房间」收尾那一半——整库房间边重算完的库数 / 要重算的库数。
     pub dbnums_done: usize,
     pub dbnums_total: usize,
@@ -2820,6 +3143,54 @@ fn note_source_file_done_in(progress: &RwLock<ResidentProgress>) {
         .files_done += 1;
 }
 
+/// 面板预生成那一段的相位名（生命周期与进度帧共用同一串字面）。
+pub(crate) const PANEL_GENERATE_PHASE: &str = "panel-generate";
+
+/// 面板预生成报数：这一轮确有 `total` 块在册面板要从设计文件生成（没命中缓存的，或「全部重新生成」）。
+/// `total == 0` 什么都不做——全部命中缓存的那一轮没有这一段，阶段序列与此前一样（Spec 036 FR-040）。
+///
+/// 正在装载（启动首建 / 重新初始化房间模型，生命周期是 `Loading`）时换段：生命周期相位与进度帧一起换成
+/// `panel-generate`。任务开工前对齐的重建跑在 `Ready` / `Degraded` 下，这里不许把它拉成 `Loading` 拒生成
+/// ——那条路只报数、不换段（它的源文件计数也是这么报的）。
+pub(crate) fn note_panel_generate_total(total: usize) {
+    note_panel_generate_total_in(lifecycle_slot(), progress_slot(), total);
+}
+
+/// 本地槽版本（测试用；生产走 [`note_panel_generate_total`]）。
+fn note_panel_generate_total_in(
+    lifecycle: &RwLock<ResidentLifecycle>,
+    progress: &RwLock<ResidentProgress>,
+    total: usize,
+) {
+    if total == 0 {
+        return;
+    }
+    // 锁序与 `try_begin_rebuild_in` 相同：先生命周期、后进度。
+    let mut state = lifecycle.write().unwrap_or_else(PoisonError::into_inner);
+    if matches!(*state, ResidentLifecycle::Loading { .. }) {
+        reset_progress_in(progress, PANEL_GENERATE_PHASE);
+        *state = ResidentLifecycle::Loading {
+            phase: PANEL_GENERATE_PHASE.to_owned(),
+            started_at: chrono::Local::now().to_rfc3339(),
+        };
+    }
+    let mut slot = progress.write().unwrap_or_else(PoisonError::into_inner);
+    slot.panels_total = total;
+    slot.panels_done = 0;
+}
+
+/// 待生成的面板处理完 `count` 块（拿到回执——成败都算，或确认拿不到回执）。
+pub(crate) fn note_panel_generate_done(count: usize) {
+    note_panel_generate_done_in(progress_slot(), count);
+}
+
+fn note_panel_generate_done_in(progress: &RwLock<ResidentProgress>, count: usize) {
+    progress
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .panels_done += count;
+}
+
 /// `warm_meshes` 开工时报这一轮的唯一网格键总数。
 pub(crate) fn note_mesh_warm_total(total: usize) {
     let mut progress = progress_slot()
@@ -2881,50 +3252,198 @@ fn note_edge_recompute_finished_in(progress: &RwLock<ResidentProgress>) {
 /// （`mark_loading`）会清零展示帧，拿相位当判据会被它抹开；反过来，循环里炸掉之后停在半路的
 /// 展示帧同样不是判据——它会把重建口焊死到重启（2026-10-15）。
 /// 其余各态（含 `Blocked`、`Degraded`）都许进：这一按就是让人把坏掉的那代换掉。
-pub(crate) fn try_begin_rebuild() -> bool {
-    try_begin_rebuild_in(lifecycle_slot(), progress_slot())
+///
+/// 放进来时交回一张凭据（[`RebuildTicket`]，Spec 036）：里面是被换下的那一帧——清理提交之前中止，要把它原样放回去
+/// （[`RebuildTicket::restore_displaced`]）——和这一趟的独占（[`RebuildExclusive`]）。`None` = 没放进来。
+/// 起步阶段是 `clear`——重新初始化的第一步是清理。
+pub(crate) fn try_begin_rebuild() -> Option<RebuildTicket> {
+    // 先取独占、再过闸：没过闸时 `exclusive` 就地放下，独占随之归还。
+    let exclusive = RebuildExclusive::try_take()?;
+    let displaced = try_begin_rebuild_in(lifecycle_slot(), progress_slot())?;
+    Some(RebuildTicket {
+        displaced,
+        _exclusive: exclusive,
+    })
+}
+
+/// 有一趟「重新初始化房间模型」正在做：占到门的那一刻立起，那一趟的后台任务走完才放下。
+static REBUILD_EXCLUSIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 「重新初始化房间模型」一趟的独占（Spec 036）。取到 = 此刻没有别的一趟在做；放下（`Drop`）= 这一趟走完了。
+///
+/// 为什么闸门只看生命周期与「在飞」不够：占门之后、后台任务拿到 [`refresh_lock`] 之前，一趟在占门之前就开始了的
+/// 开工前对齐收尾时会按它自己的结果改写生命周期——闸门写的 `Loading` 被盖成就绪。那一小段里生命周期不是
+/// `Loading`、逐库重算也还没开始，第二次触发能过闸；两趟随后一前一后拿锁，后一趟的清理落在前一趟的逐库重算
+/// 中间（#53 那种交错）。所以「有一趟在做」单独记一格，不随生命周期被人改写。
+///
+/// 同一格也是生成入口的判据（[`rebuild_in_progress`]）：从触发到逐库重算结束，经接口触发的生成一律不接
+/// （FR-031）——上面那一小段里生命周期是就绪，只看生命周期同样会漏。
+pub(crate) struct RebuildExclusive(());
+
+impl RebuildExclusive {
+    fn try_take() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        REBUILD_EXCLUSIVE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(()))
+    }
+}
+
+impl Drop for RebuildExclusive {
+    fn drop(&mut self) {
+        REBUILD_EXCLUSIVE.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// 此刻是不是有一趟「重新初始化房间模型」在做：从占到门，到那一趟的后台任务走完（回执落定、「在飞」放下）。
+pub(crate) fn rebuild_in_progress() -> bool {
+    REBUILD_EXCLUSIVE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// 启动补齐（Spec 036 FR-033，`room_reinit::complete_at_startup`）接着做上一次没做完的重新初始化时，取的是同一份
+/// 独占：补齐期间再触发的那一趟过不了闸（[`try_begin_rebuild`] 先取独占），经接口触发的生成同样不接
+/// （[`rebuild_in_progress`]）。不翻生命周期——启动装上的模型就是补齐要用的那一份。
+///
+/// 取不到 = 此刻已经有一趟重新初始化在做：它会从清理重新来过，补齐让位。
+pub(crate) fn try_resume_rebuild() -> Option<RebuildExclusive> {
+    RebuildExclusive::try_take()
+}
+
+/// 占到门的凭据：被换下的那一帧 + 这一趟的独占。交给后台任务拿着，任务走完放下——下一次触发才过得了闸。
+pub(crate) struct RebuildTicket {
+    displaced: DisplacedState,
+    _exclusive: RebuildExclusive,
+}
+
+impl RebuildTicket {
+    /// 拿到 [`refresh_lock`] 之后重申「初始化中 · 清理」，并记下此刻真正被换下的那一帧（Spec 036 S0）。
+    ///
+    /// 占门在 HTTP 入口里同步做（好立刻回 202 / 409），之后才等这把锁。占门那一刻已经过了自己那道再查、
+    /// 正在重建的开工前对齐，会在这段等待里把展示帧换成它的相位，收尾时把生命周期写成它自己的结局
+    /// （就绪 / 有缺口 / 未通过）。拿到锁时那一趟已经走完：生命周期若已不是 `Loading`，就是被它改写过——
+    /// 此刻的状态才是真正要换下的那一帧（它可能刚装上新的一代），中止时放回去的是它，不是占门时记下的那份。
+    /// 仍是 `Loading` = 没人改写过，沿用占门时那一份。两种情况都把进度帧清零重记成 `clear`。
+    pub(crate) fn reassert_loading(&mut self) {
+        self.displaced =
+            reassert_rebuild_loading_in(lifecycle_slot(), progress_slot(), self.displaced.clone());
+    }
+
+    /// 清理提交之前中止：把被换下的那一帧放回去（见 [`DisplacedState`]）。独占不在这里放——它跟着凭据，
+    /// 到后台任务走完（回执落定）才放下。
+    pub(crate) fn restore_displaced(&self) {
+        restore_displaced_in(lifecycle_slot(), progress_slot(), self.displaced.clone());
+    }
 }
 
 // Tests own the lifecycle and progress slots instead of process-global state.
 fn try_begin_rebuild_in(
     lifecycle: &RwLock<ResidentLifecycle>,
     progress: &RwLock<ResidentProgress>,
-) -> bool {
+) -> Option<DisplacedState> {
     let mut slot = lifecycle.write().unwrap_or_else(PoisonError::into_inner);
     if matches!(*slot, ResidentLifecycle::Loading { .. }) {
-        return false;
+        return None;
     }
     // 只看「在飞」那一格（2026-10-15 第五笔）：相位 + 计数是展示——循环里 panic 展开之后那一帧
     // 会如实停在半路（此后谁也不会再改它），拿它当判据等于把重建口焊死到进程重启。
-    if progress
+    let displaced_progress = progress
         .read()
         .unwrap_or_else(PoisonError::into_inner)
-        .edge_recompute_in_flight
-    {
-        return false;
+        .clone();
+    if displaced_progress.edge_recompute_in_flight {
+        return None;
     }
-    reset_progress_in(progress, "source-snapshot");
+    reset_progress_in(progress, "clear");
+    let displaced = DisplacedState {
+        lifecycle: slot.clone(),
+        progress: displaced_progress,
+    };
     *slot = ResidentLifecycle::Loading {
-        phase: "source-snapshot".to_owned(),
+        phase: "clear".to_owned(),
         started_at: chrono::Local::now().to_rfc3339(),
     };
-    true
+    Some(displaced)
+}
+
+/// 「重新初始化房间模型」占门时被换下的那一帧：生命周期 + 进度帧（Spec 036 FR-005 / D1）。
+///
+/// 库内清理提交之前的任何失败（清单来源读不出来、盘上缓存删不掉、清理事务没提交）都是「什么都没毁」：
+/// 旧房间数据与旧模型原样，状态也要原样——[`RebuildTicket::restore_displaced`] 把这一帧放回去。清理一旦提交就不再用它，
+/// 此后的结局由 [`record_startup_init`] 按新模型写。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DisplacedState {
+    lifecycle: ResidentLifecycle,
+    progress: ResidentProgress,
+}
+
+/// 把占门时换下的那一帧放回去（见 [`DisplacedState`]）。生产走 [`RebuildTicket::restore_displaced`]（全局槽），
+/// 测试拿本地槽直接调。
+fn restore_displaced_in(
+    lifecycle: &RwLock<ResidentLifecycle>,
+    progress: &RwLock<ResidentProgress>,
+    displaced: DisplacedState,
+) {
+    // 锁序与占门相同：先生命周期、后进度。
+    let mut state = lifecycle.write().unwrap_or_else(PoisonError::into_inner);
+    let mut slot = progress.write().unwrap_or_else(PoisonError::into_inner);
+    // 「在飞」那一格不归展示帧管（见 `reset_progress_in`）：放回旧帧时照样从当前帧接手。
+    let in_flight = slot.edge_recompute_in_flight;
+    *slot = ResidentProgress {
+        edge_recompute_in_flight: in_flight,
+        ..displaced.progress
+    };
+    *state = displaced.lifecycle;
+}
+
+/// 重申「初始化中 · 清理」，交回此刻真正被换下的那一帧：生命周期仍是 `Loading` 就沿用传进来的那份，否则换成
+/// 此刻的状态。生产走 [`RebuildTicket::reassert_loading`]（全局槽，缘由写在那里），测试拿本地槽直接调。
+fn reassert_rebuild_loading_in(
+    lifecycle: &RwLock<ResidentLifecycle>,
+    progress: &RwLock<ResidentProgress>,
+    displaced: DisplacedState,
+) -> DisplacedState {
+    // 锁序与占门相同：先生命周期、后进度。
+    let mut state = lifecycle.write().unwrap_or_else(PoisonError::into_inner);
+    let displaced = if matches!(*state, ResidentLifecycle::Loading { .. }) {
+        displaced
+    } else {
+        DisplacedState {
+            lifecycle: state.clone(),
+            progress: progress
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        }
+    };
+    reset_progress_in(progress, "clear");
+    *state = ResidentLifecycle::Loading {
+        phase: "clear".to_owned(),
+        started_at: chrono::Local::now().to_rfc3339(),
+    };
+    displaced
 }
 
 /// 「重新生成房间」的重建本体（**不翻生命周期**）：与启动段同一份口径
-/// （`ResidentInputs::configured` 取配置 → [`initialize_at_startup`] 建模并装进单例）。
+/// （`ResidentInputs::configured` 取配置 → 与 [`initialize_at_startup`] 同一个装载器建模并装进单例）。
 /// 生命周期何时翻由调用方定：「重新生成房间」要在 [`record_startup_init`] 翻 `Ready`
 /// 之前把两张房间边表清掉——`Loading` 还拦着生成，不会有人把新边写进来再被清掉。
-pub(crate) async fn rebuild_resident_model() -> anyhow::Result<StartupInitOutcome> {
+///
+/// 与启动段的差别只在 `policy`（Spec 036）：启动恒读缓存；这里由调用方定——「全部重新生成」时分组与
+/// 面板几何的缓存一律不读、只认设计文件，生成之后照旧写回。
+pub(crate) async fn rebuild_resident_model(
+    policy: RoomLoadPolicy,
+) -> anyhow::Result<StartupInitOutcome> {
     let Some(inputs) = ResidentInputs::configured() else {
         anyhow::bail!("本进程没有 resident 体制（编译时没有 project_hd / project_hh 特性）");
     };
-    initialize_at_startup(
-        crate::options::data_face(),
+    initialize_file_backed_at_startup(
+        ResidentForm::for_face(crate::options::data_face()),
         inputs.hierarchy,
         &inputs.room_key_words,
-        inputs.match_room_fn,
+        |name| inputs.name_matcher.is_match(name),
         &inputs.mesh_dir,
+        policy,
     )
     .await
 }
@@ -3038,22 +3557,19 @@ pub(crate) async fn record_startup_init(result: Result<&StartupInitOutcome, &any
 pub(crate) struct ResidentInputs {
     pub hierarchy: RoomHierarchy,
     pub room_key_words: Vec<String>,
-    pub match_room_fn: fn(&str) -> bool,
+    pub name_matcher: crate::fast_model::room_model::RoomNameMatcher,
     pub mesh_dir: PathBuf,
 }
 
 impl ResidentInputs {
     pub(crate) fn configured() -> Option<Self> {
         let hierarchy = RoomHierarchy::configured()?;
-        #[cfg(any(feature = "project_hd", feature = "project_hh"))]
-        let match_room_fn = crate::fast_model::room_model::configured_match_room_fn();
-        #[cfg(not(any(feature = "project_hd", feature = "project_hh")))]
-        let match_room_fn: fn(&str) -> bool = |_| false;
+        let name_matcher = crate::fast_model::room_model::RoomNameMatcher::configured();
         let option = aios_core::get_db_option();
         Some(Self {
             hierarchy,
-            room_key_words: option.get_room_key_word(),
-            match_room_fn,
+            room_key_words: crate::options::effective_room_key_words(option),
+            name_matcher,
             mesh_dir: crate::options::meshes_dir_for(option),
         })
     }
@@ -3160,6 +3676,14 @@ impl RoomReferenceRefresh {
 fn refresh_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// 「重新初始化房间模型」借开工前对齐的那把串行锁（Spec 036 S0）：持着它清理、重新生成、装上新模型，
+/// 期间没有任何一趟开工前对齐能装上自己建的模型、把状态改回就绪（[`refresh_before_task`] 拿到锁会再查一遍）。
+///
+/// **持锁期间不许拿库任务锁**：持着库任务锁等对齐的任务会与它互相等死——逐库重算开始之前必须放开。
+pub(crate) async fn hold_refresh_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    refresh_lock().lock().await
 }
 
 /// 同一文件版本下重建刚失败过的退避账（审核 P3-6，2026-09-17）。
@@ -3292,6 +3816,12 @@ pub(crate) async fn refresh_before_task() -> RoomReferenceRefresh {
         return RoomReferenceRefresh::NotApplicable;
     };
     let _serial_refresh = refresh_lock().lock().await;
+    // 等锁期间「重新初始化房间模型」可能占了门（Spec 036 S0）：入口那一道查在等锁之前，拿到锁再查一遍。
+    // 它正等着这把锁去清理、重新生成、装上新模型——这一趟不抢着按缓存再建一份，也不去改它立的「初始化中」；
+    // 本批任务按「模型没就绪」处理，与启动段正在建时一样。
+    if matches!(lifecycle(), ResidentLifecycle::Loading { .. }) {
+        return RoomReferenceRefresh::NotApplicable;
+    }
     let face = crate::options::data_face();
     let installed = resident_rooms()
         .read()
@@ -3333,8 +3863,9 @@ pub(crate) async fn refresh_before_task() -> RoomReferenceRefresh {
         ResidentForm::for_face(face),
         inputs.hierarchy,
         &inputs.room_key_words,
-        inputs.match_room_fn,
+        |name| inputs.name_matcher.is_match(name),
         &inputs.mesh_dir,
+        RoomLoadPolicy::Reuse,
     )
     .await;
     match rebuilt {
@@ -3485,6 +4016,10 @@ pub(crate) fn resident_health(is_watched: impl Fn(u32) -> bool) -> serde_json::V
     let active = rooms
         .for_membership(crate::options::data_face())
         .map(|model| model.stats());
+    // 当前这一份模型是怎么装出来的（Spec 036）：没有模型、或模型不是从文件装的，就是 `None`。
+    let load = rooms
+        .for_membership(crate::options::data_face())
+        .and_then(|model| model.load_summary());
     let swap_ledger = rooms.swap_ledger_health(Instant::now());
     drop(rooms);
     let startup = startup_report();
@@ -3551,6 +4086,10 @@ pub(crate) fn resident_health(is_watched: impl Fn(u32) -> bool) -> serde_json::V
             "progress".to_string(),
             serde_json::to_value(progress()).unwrap_or(serde_json::Value::Null),
         );
+        // 认定漏斗、现行规则、装载计数（Spec 036 FR-042）：拿不到就是 null，不填 0。
+        for (name, value) in crate::fast_model::room_load::health_fields(load.as_ref()) {
+            target.insert(name.to_string(), value);
+        }
         let room_record = last_room_update_record();
         target.insert(
             "room_updated_at".to_string(),
@@ -3787,6 +4326,10 @@ mod tests {
         let load_ms = started.elapsed().as_millis();
         warm_for_install(&mut model, &crate::options::meshes_dir_for(option)).await?;
         let stats = model.stats();
+        // 装载计数、认定漏斗、现行规则（Spec 036）：与 `/health` 那三格是同一份渲染。
+        let load = model
+            .load_summary()
+            .context("a file-backed model carries its load report")?;
         let report = serde_json::json!({
             "project": option.project_name, "mdb": option.mdb_name,
             "dbnums": model.expected_dbnums, "rooms": stats.rooms,
@@ -3794,9 +4337,16 @@ mod tests {
             "panels_ready": stats.panels_with_geometry,
             "missing_panels": stats.missing_panels,
             "preload_ms": load_ms, "total_ms": started.elapsed().as_millis(),
-            "mesh_bytes": stats.mesh_bytes, "input_version": model.input_version()
+            "mesh_bytes": stats.mesh_bytes, "input_version": model.input_version(),
+            "funnel": load.funnel_json(), "rule": load.rule_json(), "load": load.load_json()
         });
         println!("AMS_ROOM_PRELOAD {}", report);
+        anyhow::ensure!(
+            load.panels.registered == stats.registered_panels
+                && load.panels.from_cache + load.panels.regenerated == stats.panels_with_geometry
+                && load.funnel.compliant == stats.rooms,
+            "load counts disagree with the model they describe: {load:?}"
+        );
         if let Some(path) = std::env::var_os("AMS_ROOM_TIMING_REPORT") {
             std::fs::write(path, serde_json::to_vec_pretty(&report)?)?;
         }
@@ -3805,6 +4355,427 @@ mod tests {
             "AMS rooms missing"
         );
         anyhow::ensure!(stats.missing_panels == 0, "AMS room panels incomplete");
+        Ok(())
+    }
+
+    /// Spec 036 T310（SC-001「脏缓存 = 空缓存」、SC-002）。真实 AMS /ALL 文件、不连库。
+    ///
+    /// **会删光并重写 `<meshes_dir>/room-input-cache`**，所以只在私有网格目录上跑：环境变量
+    /// `AMS_ROOM_PRIVATE_MESHES_DIR` 必须正好指着配置解析出来的那个网格目录，否则不动手。
+    ///
+    /// 1. 空的缓存目录装一遍，留作对照；这一遍把盘上工件写全。
+    /// 2. 把工件改脏——走生产的写入口，校验和是对的、读得进来：一个库的分组工件少一间在册房间；一块面板的
+    ///    几何整体挪了位置（块数不变、内容是错的）；另一块面板的几何行被抹光。再放一个不属于任何键的旧文件。
+    /// 3. 对照组：按「读缓存」装一遍，脏内容确实进了模型。没有这一步，第 4 步的「相同」什么也说明不了。
+    /// 4. 「全部重新生成」对着这份脏缓存装（盘上不清，进程内分组缓存里也留着第 3 步读进来的脏分组）：拓扑摘要、
+    ///    几何摘要、房间数、面板数与第 1 步相同，两处读缓存计数都是 0，三份脏工件被本次的结果盖掉。
+    /// 5. 再改脏一遍，按重新初始化的顺序走「清盘上缓存 → 全部重新生成」：结果仍与第 1 步相同；缓存目录里没有
+    ///    早于本次开始的文件，文件名集合与第 1 步写出来的一样；重新生成数 = 在册 − 无几何 − 失败。
+    #[tokio::test]
+    #[ignore = "real AMS /ALL files; wipes and rewrites <meshes>/room-input-cache: isolated DB_OPTION_FILE + AMS_ROOM_PRIVATE_MESHES_DIR required"]
+    async fn ams_regenerate_from_a_dirty_cache_equals_a_load_from_an_empty_one()
+    -> anyhow::Result<()> {
+        use crate::fast_model::model_artifact;
+        use crate::fast_model::model_memory_store::ProjectionCommit;
+        use crate::fast_model::room_reinit::{ROOM_INPUT_CACHE_DIR, clear_room_input_cache};
+        use crate::fast_model::room_topology::clear_group_cache;
+
+        /// 一次装载里要比的东西。
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct Shape {
+            topology_digest: String,
+            geometry_digest: String,
+            input_version: String,
+            rooms: usize,
+            registered_panels: usize,
+            panels_with_geometry: usize,
+        }
+
+        async fn load_with(
+            policy: RoomLoadPolicy,
+        ) -> anyhow::Result<(ResidentRoomModel, Shape, RoomLoadSummary)> {
+            let option = aios_core::get_db_option();
+            let started = Instant::now();
+            let mut model = load_file_backed(
+                ResidentForm::Latest,
+                RoomHierarchy::configured().context("room hierarchy")?,
+                &option.get_room_key_word(),
+                crate::fast_model::room_model::configured_match_room_fn(),
+                Arc::<MeshCache>::default(),
+                policy,
+            )
+            .await?;
+            warm_for_install(&mut model, &crate::options::meshes_dir()).await?;
+            let stats = model.stats();
+            let load = model
+                .load_summary()
+                .context("a file-backed model carries its load report")?;
+            let shape = Shape {
+                topology_digest: stats.digest,
+                geometry_digest: stats.geometry_digest,
+                input_version: model.input_version(),
+                rooms: stats.rooms,
+                registered_panels: stats.registered_panels,
+                panels_with_geometry: stats.panels_with_geometry,
+            };
+            println!(
+                "AMS_ROOM_DIRTY_CACHE_LOAD policy={} elapsed_ms={} rooms={} panels={} with_geometry={} load={}",
+                policy.as_str(),
+                started.elapsed().as_millis(),
+                shape.rooms,
+                shape.registered_panels,
+                shape.panels_with_geometry,
+                load.load_json()
+            );
+            Ok((model, shape, load))
+        }
+
+        async fn clear_cache() -> anyhow::Result<u64> {
+            clear_room_input_cache()
+                .await
+                .map_err(|error| anyhow::anyhow!("清盘上的房间输入缓存失败: {error}"))
+        }
+
+        /// 缓存目录里的全部文件（相对路径）。
+        fn cache_files(root: &Path) -> anyhow::Result<BTreeSet<String>> {
+            fn walk(root: &Path, dir: &Path, out: &mut BTreeSet<String>) -> anyhow::Result<()> {
+                for entry in std::fs::read_dir(dir)? {
+                    let entry = entry?;
+                    let path = entry.path();
+                    if entry.file_type()?.is_dir() {
+                        walk(root, &path, out)?;
+                    } else {
+                        out.insert(path.strip_prefix(root)?.to_string_lossy().into_owned());
+                    }
+                }
+                Ok(())
+            }
+            let mut out = BTreeSet::new();
+            if root.is_dir() {
+                walk(root, root, &mut out)?;
+            }
+            Ok(out)
+        }
+
+        /// 每份工件的键：信封的 `input` 一格。不是工件的文件（没有这一格）不在里面。
+        fn artifact_keys(cache: &Path) -> anyhow::Result<Vec<String>> {
+            let mut keys = Vec::new();
+            for name in cache_files(cache)? {
+                let bytes = std::fs::read(cache.join(&name))?;
+                let Ok(envelope) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                    continue;
+                };
+                if let Some(key) = envelope["input"].as_str() {
+                    keys.push(key.to_string());
+                }
+            }
+            keys.sort();
+            Ok(keys)
+        }
+
+        /// 改脏了什么，以及改之前各是什么样（用来验「被本次的结果盖掉了」）。
+        struct Dirt {
+            group_key: String,
+            dropped_room: RoomGroup,
+            clean_groups: Vec<RoomGroup>,
+            moved_panel: RefnoEnum,
+            emptied_panel: RefnoEnum,
+            clean_commits: BTreeMap<String, ProjectionCommit>,
+            stale_file: PathBuf,
+        }
+
+        /// 把一块面板名下的工件（版本键与内容签名键各一份）改掉，改之前的样子记进 `clean_commits`。
+        fn tamper(
+            cache: &Path,
+            keys: &[String],
+            panel: RefnoEnum,
+            clean_commits: &mut BTreeMap<String, ProjectionCommit>,
+            edit: &dyn Fn(&mut ProjectionCommit),
+        ) -> anyhow::Result<()> {
+            let root = crate::fast_model::e3d_model_service::parse_refno(&panel.to_string())?;
+            let prefix = format!("root:{root}:");
+            let mut touched = 0;
+            for key in keys.iter().filter(|key| key.starts_with(&prefix)) {
+                let mut commit: ProjectionCommit = model_artifact::load_value(cache, key)
+                    .with_context(|| format!("panel artifact {key} reads back"))?;
+                anyhow::ensure!(
+                    !commit.upserts.is_empty(),
+                    "panel {panel} has geometry in the model but none in its artifact"
+                );
+                clean_commits.insert(key.clone(), commit.clone());
+                edit(&mut commit);
+                model_artifact::store_value(cache, key, &commit)?;
+                touched += 1;
+            }
+            anyhow::ensure!(touched > 0, "panel {panel} has no artifact");
+            Ok(())
+        }
+
+        fn make_dirty(cache: &Path, clean: &ResidentRoomModel) -> anyhow::Result<Dirt> {
+            let keys = artifact_keys(cache)?;
+            let registered: BTreeSet<RefnoEnum> =
+                clean.map.rooms.iter().map(|room| room.room).collect();
+
+            let mut dropped = None;
+            for key in keys.iter().filter(|key| key.starts_with("room-groups-v2:")) {
+                let clean_groups: Vec<RoomGroup> = model_artifact::load_value(cache, key)
+                    .with_context(|| format!("group artifact {key} reads back"))?;
+                let Some(at) = clean_groups
+                    .iter()
+                    .position(|group| registered.contains(&group.room))
+                else {
+                    continue;
+                };
+                let mut dirty = clean_groups.clone();
+                let room = dirty.remove(at);
+                model_artifact::store_value(cache, key, &dirty)?;
+                dropped = Some((key.clone(), room, clean_groups));
+                break;
+            }
+            let (group_key, dropped_room, clean_groups) =
+                dropped.context("no group artifact holds a registered room")?;
+
+            let mut victims = clean
+                .panels
+                .keys()
+                .copied()
+                .filter(|panel| !dropped_room.panels.contains(panel));
+            let moved_panel = victims.next().context("a panel with geometry to move")?;
+            let emptied_panel = victims
+                .next()
+                .context("another panel with geometry to empty")?;
+
+            let mut clean_commits = BTreeMap::new();
+            tamper(
+                cache,
+                &keys,
+                moved_panel,
+                &mut clean_commits,
+                &|commit: &mut ProjectionCommit| {
+                    for row in &mut commit.upserts {
+                        row.world_transform.w_axis.x += 1000.0;
+                        row.world_bounds[0][0] += 1000.0;
+                        row.world_bounds[1][0] += 1000.0;
+                    }
+                },
+            )?;
+            tamper(
+                cache,
+                &keys,
+                emptied_panel,
+                &mut clean_commits,
+                &|commit: &mut ProjectionCommit| commit.upserts.clear(),
+            )?;
+
+            let stale_file = cache.join("stale-from-an-earlier-run.json");
+            std::fs::write(&stale_file, b"{\"left\":\"behind\"}")?;
+            Ok(Dirt {
+                group_key,
+                dropped_room,
+                clean_groups,
+                moved_panel,
+                emptied_panel,
+                clean_commits,
+                stale_file,
+            })
+        }
+
+        /// 三份脏工件都被本次的结果盖掉了：内容与改脏之前相同。
+        fn assert_healed(cache: &Path, dirt: &Dirt) -> anyhow::Result<()> {
+            let by_room = |groups: &[RoomGroup]| {
+                let mut sorted = groups.to_vec();
+                sorted.sort_by_key(|group| group.room);
+                sorted
+            };
+            let groups: Vec<RoomGroup> = model_artifact::load_value(cache, &dirt.group_key)
+                .context("the group artifact reads back")?;
+            anyhow::ensure!(
+                by_room(&groups) == by_room(&dirt.clean_groups),
+                "分组工件没有被本次的结果盖掉：现在 {} 组，改脏之前 {} 组",
+                groups.len(),
+                dirt.clean_groups.len()
+            );
+            let by_record = |commit: &ProjectionCommit| {
+                let mut rows = commit.upserts.clone();
+                rows.sort_by(|left, right| left.record_id.cmp(&right.record_id));
+                rows
+            };
+            for (key, clean) in &dirt.clean_commits {
+                let commit: ProjectionCommit = model_artifact::load_value(cache, key)
+                    .with_context(|| format!("panel artifact {key} reads back"))?;
+                anyhow::ensure!(
+                    by_record(&commit) == by_record(clean),
+                    "面板工件没有被本次的结果盖掉：{key}"
+                );
+            }
+            Ok(())
+        }
+
+        let option = aios_core::get_db_option();
+        anyhow::ensure!(
+            option.project_name == "AvevaMarineSample"
+                && option.mdb_name.trim_start_matches('/') == "ALL",
+            "this measurement requires AMS /ALL"
+        );
+        let meshes_dir = crate::options::meshes_dir();
+        let confirmed = std::env::var_os("AMS_ROOM_PRIVATE_MESHES_DIR").context(
+            "AMS_ROOM_PRIVATE_MESHES_DIR 未设置：这条用例会删光并重写 room-input-cache，只许在私有网格目录上跑",
+        )?;
+        anyhow::ensure!(
+            std::fs::canonicalize(&confirmed)? == std::fs::canonicalize(&meshes_dir)?,
+            "AMS_ROOM_PRIVATE_MESHES_DIR（{}）不是配置解析出来的网格目录（{}）",
+            Path::new(&confirmed).display(),
+            meshes_dir.display()
+        );
+        let cache = meshes_dir.join(ROOM_INPUT_CACHE_DIR);
+
+        // 1. 空的缓存目录装一遍。
+        clear_cache().await?;
+        clear_group_cache();
+        let (clean_model, clean, clean_load) = load_with(RoomLoadPolicy::Reuse).await?;
+        anyhow::ensure!(
+            clean.rooms > 0 && clean.registered_panels > 0,
+            "AMS rooms missing"
+        );
+        anyhow::ensure!(
+            clean_load.groups.from_cache == 0 && clean_load.panels.from_cache == 0,
+            "空缓存那一遍不该读到任何缓存: {clean_load:?}"
+        );
+        let design_files = clean_load.groups.rescanned;
+        let clean_files = cache_files(&cache)?;
+
+        // 2. 改脏。
+        let dirt = make_dirty(&cache, &clean_model)?;
+        println!(
+            "AMS_ROOM_DIRTY_CACHE_DIRT dropped_room={} moved_panel={} emptied_panel={} artifacts={}",
+            dirt.dropped_room.name,
+            dirt.moved_panel,
+            dirt.emptied_panel,
+            clean_files.len()
+        );
+
+        // 3. 对照组：读缓存，脏内容进了模型。
+        clear_group_cache();
+        let (control_model, control, control_load) = load_with(RoomLoadPolicy::Reuse).await?;
+        anyhow::ensure!(
+            control_load.groups.from_cache == design_files
+                && control_load.groups.rescanned == 0
+                && control_load.panels.regenerated == 0,
+            "对照组应当全部读缓存: {control_load:?}"
+        );
+        let dropped = dirt.dropped_room.room;
+        let control_rooms = &control_model.map.rooms;
+        anyhow::ensure!(
+            control.rooms + 1 == clean.rooms
+                && !control_rooms.iter().any(|room| room.room == dropped)
+                && control.topology_digest != clean.topology_digest,
+            "少一间房的分组工件没有被读进来，这条用例证明不了什么:\n  clean={clean:?}\n  control={control:?}"
+        );
+        let moved_clean = &clean_model.panels[&dirt.moved_panel].insts;
+        let moved_control = control_model
+            .panels
+            .get(&dirt.moved_panel)
+            .map(|panel| &panel.insts)
+            .context("the moved panel still has geometry in the control load")?;
+        anyhow::ensure!(
+            moved_control.len() == moved_clean.len() && moved_control != moved_clean,
+            "挪了位置的面板几何没有被读进来，这条用例证明不了什么: {}",
+            dirt.moved_panel
+        );
+        anyhow::ensure!(
+            !control_model.panels.contains_key(&dirt.emptied_panel)
+                && control_model.missing_panels.contains(&dirt.emptied_panel),
+            "抹光几何行的面板工件没有被读进来，这条用例证明不了什么: {}",
+            dirt.emptied_panel
+        );
+        anyhow::ensure!(
+            control.geometry_digest != clean.geometry_digest,
+            "脏的面板工件没有改变几何摘要"
+        );
+
+        // 4. 全部重新生成，盘上不清；进程内分组缓存里是第 3 步读进来的脏分组。
+        let (_, regenerated, regenerated_load) = load_with(RoomLoadPolicy::Regenerate).await?;
+        anyhow::ensure!(
+            regenerated == clean,
+            "脏缓存上的全部重新生成与空缓存装出来的不一样:\n  clean={clean:?}\n  regenerated={regenerated:?}"
+        );
+        anyhow::ensure!(
+            regenerated_load.policy == RoomLoadPolicy::Regenerate
+                && regenerated_load.groups == clean_load.groups
+                && regenerated_load.funnel == clean_load.funnel
+                && regenerated_load.panels == clean_load.panels,
+            "全部重新生成的装载计数应与空缓存那一遍逐格相同（两处读缓存都是 0）:\n  clean={clean_load:?}\n  regenerated={regenerated_load:?}"
+        );
+        assert_healed(&cache, &dirt)?;
+        anyhow::ensure!(
+            dirt.stale_file.is_file(),
+            "装载不删缓存目录里的文件——那是清盘上缓存那一步的事"
+        );
+
+        // 5. 再改脏，按重新初始化的顺序：清盘上缓存 → 全部重新生成。
+        let dirt = make_dirty(&cache, &clean_model)?;
+        let before_clear = cache_files(&cache)?.len() as u64;
+        // 文件时间戳比 `SystemTime::now()` 粗（一个时钟节拍）：前后各让开 50 毫秒，先后才分得清。
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let run_started = std::time::SystemTime::now();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let cleared = clear_cache().await?;
+        anyhow::ensure!(
+            cleared == before_clear && cache.is_dir() && cache_files(&cache)?.is_empty(),
+            "清盘上缓存应当删光 {before_clear} 个文件并留着目录，实际删了 {cleared} 个"
+        );
+        let (_, reinit, reinit_load) = load_with(RoomLoadPolicy::Regenerate).await?;
+        anyhow::ensure!(
+            reinit == clean,
+            "清盘上缓存再全部重新生成，与空缓存装出来的不一样:\n  clean={clean:?}\n  reinit={reinit:?}"
+        );
+        anyhow::ensure!(
+            reinit_load.groups.from_cache == 0
+                && reinit_load.panels.from_cache == 0
+                && reinit_load.panels.regenerated
+                    == reinit_load.panels.registered
+                        - reinit_load.panels.without_geometry
+                        - reinit_load.panels.failed
+                && reinit_load.panels == clean_load.panels,
+            "读缓存计数应为 0，重新生成数 = 在册 − 无几何 − 失败: {reinit_load:?}"
+        );
+        let after = cache_files(&cache)?;
+        anyhow::ensure!(
+            after == clean_files,
+            "做完后的缓存目录与空缓存装出来的不是同一批文件：多出 {:?}，少了 {:?}",
+            after.difference(&clean_files).take(5).collect::<Vec<_>>(),
+            clean_files.difference(&after).take(5).collect::<Vec<_>>()
+        );
+        for name in &after {
+            let modified = std::fs::metadata(cache.join(name))?.modified()?;
+            anyhow::ensure!(
+                modified >= run_started,
+                "缓存目录里有早于本次开始的文件: {name}"
+            );
+        }
+        assert_healed(&cache, &dirt)?;
+
+        println!(
+            "AMS_ROOM_DIRTY_CACHE_RESULT {}",
+            serde_json::json!({
+                "rooms": clean.rooms,
+                "registered_panels": clean.registered_panels,
+                "panels_with_geometry": clean.panels_with_geometry,
+                "topology_digest": clean.topology_digest,
+                "geometry_digest": clean.geometry_digest,
+                "design_files": design_files,
+                "cache_files": clean_files.len(),
+                "empty_cache": clean_load.load_json(),
+                "control_reads_dirt": {
+                    "rooms": control.rooms,
+                    "panels_with_geometry": control.panels_with_geometry,
+                    "load": control_load.load_json(),
+                },
+                "regenerate_over_dirt": regenerated_load.load_json(),
+                "clear_then_regenerate": reinit_load.load_json(),
+                "cleared_files": cleared,
+            })
+        );
         Ok(())
     }
 
@@ -4592,6 +5563,168 @@ mod tests {
         assert_eq!(current.unwrap().manifest.key, "p-c");
         assert_eq!(previous.unwrap().manifest.key, "p-b", "只留两代");
         assert_eq!(rooms.stats().len(), 2);
+    }
+
+    /// 「重新初始化房间模型」的进程内清理（Spec 036 FR-003）：两种形态的两代模型、面板网格缓存、换代段账本一起放掉。
+    /// 清过之后两种形态都拿不到模型（冻不出计算器）、两代都是空的、账本没有段；网格缓存换成了另一份空的——
+    /// 已开工的任务手里那份旧模型与旧缓存原样不动（它按旧模型算完），新模型从空缓存建起。清过之后照常装第一代：
+    /// 没有上一代可比，也不往账本里记段。
+    #[tokio::test]
+    async fn forgetting_all_rooms_drops_both_forms_both_generations_the_meshes_and_the_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        box_mesh()
+            .ser_to_file(&dir.path().join("box.mesh"))
+            .unwrap();
+        let mut rooms = ResidentRooms::default();
+        let old_meshes = rooms.mesh_cache();
+
+        // 摄入一路两代（第二代把面板 8 挪了房间 → 账本记一段，并带一块预热过的网格），读透一路一代。
+        rooms.install(model_of(groups(), vec![], rooms.mesh_cache()));
+        let moved = vec![
+            group(5, "/1RX-RM03-R301", &[7]),
+            group(6, "/1RX-RM03-R302", &[9, 8]),
+        ];
+        let mut second = model_of(
+            moved,
+            vec![inst(7, "box", 0.0, (0.0, 1.0))],
+            rooms.mesh_cache(),
+        );
+        second.warm_meshes(dir.path()).await.unwrap();
+        rooms.install(second);
+        rooms.install(ResidentRoomModel::assemble(
+            manifest(ResidentForm::Latest, "l-1"),
+            groups(),
+            map_of(&groups()),
+            vec![],
+            rooms.mesh_cache(),
+        ));
+        let held = rooms
+            .for_membership(DataFace::Ingest)
+            .expect("control: 摄入一路装着模型");
+        assert!(rooms.for_membership(DataFace::ReadThrough).is_some());
+        assert_eq!(old_meshes.len(), 1, "control: 缓存里有一块预热过的网格");
+        assert_eq!(
+            rooms.swap_segments().len(),
+            1,
+            "control: 面板挪了房间，账本记了一段"
+        );
+
+        assert_eq!(
+            rooms.forget_all(),
+            ForgottenRooms {
+                models: 3,
+                meshes: 1,
+                swap_segments: 1,
+            }
+        );
+
+        for (face, name) in [(DataFace::Ingest, "摄入"), (DataFace::ReadThrough, "读透")] {
+            assert!(
+                rooms.for_membership(face).is_none(),
+                "{name}：清过之后拿不到模型"
+            );
+        }
+        for form in [ResidentForm::Published, ResidentForm::Latest] {
+            let (current, previous) = rooms.generations(form);
+            assert!(
+                current.is_none() && previous.is_none(),
+                "{}：两代都放掉",
+                form.as_str()
+            );
+        }
+        assert!(rooms.stats().is_empty());
+        assert!(rooms.swap_segments().is_empty(), "账本清空");
+        let fresh = rooms.mesh_cache();
+        assert!(
+            !Arc::ptr_eq(&fresh, &old_meshes) && fresh.len() == 0,
+            "网格缓存换成另一份空的"
+        );
+        // 已开工的任务手里那份旧模型与旧缓存原样不动。
+        assert_eq!(old_meshes.len(), 1);
+        assert!(held.panel(r(7)).is_some());
+        assert_eq!(
+            rooms.forget_all(),
+            ForgottenRooms::default(),
+            "已经空了再清：什么都没有"
+        );
+
+        let first = rooms.install(model_of(groups(), vec![], rooms.mesh_cache()));
+        assert!(
+            first.diff.is_none() && first.panels.is_none(),
+            "清过之后装的是第一代"
+        );
+        assert!(rooms.swap_segments().is_empty());
+    }
+
+    /// 与「重新初始化房间模型」互斥（Spec 036 S0）：开工前对齐入口那一道 `Loading` 查在等锁之前，等锁期间
+    /// 重新初始化占了门的话，拿到锁必须**再查一遍**并原样退出——不按缓存再建一份模型，也不去改它立的「初始化中」。
+    ///
+    /// 确定性的做法：测试自己先持住那把锁，把对齐推进一步——它过了入口检查、停在等锁上（`Pending`）；这时把
+    /// 生命周期翻成 `Loading`（重新初始化占门），再放锁：对齐拿到锁后直接回 `NotApplicable`，生命周期还是那份
+    /// `Loading`。没有那道再查的话，它会接着去探文件版本、重建并把状态写成就绪 / 未通过。
+    #[cfg(any(feature = "project_hd", feature = "project_hh"))]
+    #[tokio::test]
+    async fn a_refresh_waiting_for_the_lock_steps_aside_once_reinitialize_holds_the_gate() {
+        let scope = TestLifecycleScope::enter();
+        let _on = crate::options::RoomMembershipOverride::set(true);
+        scope.set(ResidentLifecycle::Ready {
+            generation: "g1".into(),
+            completed_at: String::new(),
+        });
+
+        let held = hold_refresh_lock().await;
+        let mut refresh = Box::pin(refresh_before_task());
+        let first =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(refresh.as_mut().poll(cx))).await;
+        assert!(
+            first.is_pending(),
+            "control: 过了入口检查（房间开关开着、状态就绪、有 resident 体制），停在等锁上: {first:?}"
+        );
+
+        let reinitializing = ResidentLifecycle::Loading {
+            phase: "clear".into(),
+            started_at: "fixture".into(),
+        };
+        scope.set(reinitializing.clone());
+        drop(held);
+
+        assert_eq!(refresh.await, RoomReferenceRefresh::NotApplicable);
+        assert_eq!(lifecycle(), reinitializing, "它立的「初始化中」原样不动");
+    }
+
+    /// 源码钉（Spec 036 S0）：开工前对齐拿到串行锁之后、读已装模型与探文件版本之前，再查一遍 `Loading`。
+    /// 行为见 `a_refresh_waiting_for_the_lock_steps_aside_once_reinitialize_holds_the_gate`。
+    #[test]
+    fn the_task_start_refresh_rechecks_loading_between_the_lock_and_the_probe() {
+        let source = include_str!("room_resident.rs").replace("\r\n", "\n");
+        let body = source
+            .split_once("pub(crate) async fn refresh_before_task(")
+            .expect("开工前对齐")
+            .1
+            .split_once("\n}\n")
+            .expect("函数体闭合")
+            .0;
+        let lock = body
+            .find("refresh_lock().lock().await")
+            .expect("对齐共用一把串行锁");
+        let recheck = body[lock..]
+            .find("if matches!(lifecycle(), ResidentLifecycle::Loading { .. }) {")
+            .map(|at| lock + at)
+            .expect("拿到锁之后要再查一遍 Loading");
+        let installed = body
+            .find("let installed = resident_rooms()")
+            .expect("读已装上的那份模型");
+        let probe = body
+            .find("latest_frozen_sources().await")
+            .expect("探文件版本");
+        assert!(
+            recheck < installed && recheck < probe,
+            "再查必须在读已装模型、探文件版本之前——晚了就是按缓存再建一份、把「初始化中」改回就绪: {body}"
+        );
+        assert!(
+            body[recheck..installed].contains("return RoomReferenceRefresh::NotApplicable;"),
+            "查到 Loading 原样退出，不探针、不重建: {body}"
+        );
     }
 
     /// 反向传播的输入（ADR-073 D13 反查，D1）：`install()` 对着被换下的那一代给出 [`PanelDelta`]——拓扑差点到的
@@ -5628,7 +6761,11 @@ mod tests {
             "过 30s 允许重探自愈"
         );
         note_degraded_probe_unchanged("k1", t1);
-        assert!(!degraded_self_heal_due(built, "k1", t1 + Duration::from_secs(10)));
+        assert!(!degraded_self_heal_due(
+            built,
+            "k1",
+            t1 + Duration::from_secs(10)
+        ));
         let t2 = t1 + REBUILD_BACKOFF_BASE;
         assert!(degraded_self_heal_due(built, "k1", t2));
         note_degraded_probe_unchanged("k1", t2);
@@ -5636,7 +6773,11 @@ mod tests {
             !degraded_self_heal_due(built, "k1", t2 + REBUILD_BACKOFF_BASE),
             "第二次无变化重探退避翻倍到 60s"
         );
-        assert!(degraded_self_heal_due(built, "k1", t2 + REBUILD_BACKOFF_BASE * 2));
+        assert!(degraded_self_heal_due(
+            built,
+            "k1",
+            t2 + REBUILD_BACKOFF_BASE * 2
+        ));
         assert!(
             degraded_self_heal_due(built, "k2", t2 + Duration::from_secs(1)),
             "换了 composite 不继承旧键的退避"
@@ -6368,6 +7509,8 @@ mod tests {
         for (name, source) in [
             ("room_resident.rs", include_str!("room_resident.rs")),
             ("room_topology.rs", include_str!("room_topology.rs")),
+            ("room_load.rs", include_str!("room_load.rs")),
+            ("room_reinit.rs", include_str!("room_reinit.rs")),
         ] {
             for (index, line) in source.lines().enumerate() {
                 let code = line.split("//").next().unwrap_or_default();
@@ -6466,6 +7609,7 @@ mod tests {
                     model_target: None,
                     manifest_hash: target_hash_hit.clone(),
                     geometry_count: 1,
+                    published_line_count: 0,
                     published_via: "e3d-model".into(),
                     room: None,
                 },
@@ -6479,11 +7623,15 @@ mod tests {
             (7002, BTreeSet::from([panel_miss])),
         ]);
         let mut hashed_dbnums = Vec::new();
+        let dep_tokens = vec![token_hit.clone(), token_miss.clone(), token_unused.clone()];
         let entries = plan_panel_preload_entries(
             &[token_hit.clone(), token_miss, token_unused],
+            &dep_tokens,
+            &HashMap::new(),
             &mut by_file,
             &cache_dir,
             &mesh_dir,
+            RoomLoadPolicy::Reuse,
             |source, _| {
                 hashed_dbnums.push(source.dbnum());
                 Ok(format!("hash-{}-v1", source.dbnum()))
@@ -6509,13 +7657,52 @@ mod tests {
         assert_eq!(entries[1].cached_count, 0);
         assert_eq!(entries[1].missing_roots, vec!["24384/202".to_string()]);
 
+        // 全部重新生成（Spec 036）：版本键工件就在盘上、依赖也没变，照样一块都不读——在册面板全部待生成。
+        let mut by_file_regenerate = BTreeMap::from([(7001, BTreeSet::from([panel_hit]))]);
+        let entries_regenerate = plan_panel_preload_entries(
+            &[token_hit.clone()],
+            &dep_tokens,
+            &HashMap::new(),
+            &mut by_file_regenerate,
+            &cache_dir,
+            &mesh_dir,
+            RoomLoadPolicy::Regenerate,
+            |source, _| Ok(format!("hash-{}-v1", source.dbnum())),
+        )
+        .unwrap();
+        assert_eq!(entries_regenerate[0].cached_count, 0);
+        assert!(entries_regenerate[0].cached_records.is_empty());
+        assert_eq!(
+            entries_regenerate[0].missing_roots,
+            vec!["24384/101".to_string()],
+            "regenerate must not read the artifact that is sitting on disk"
+        );
+        // 不读不等于删：同一份工件随后按读缓存的口径仍然命中。
+        let mut by_file_reuse = BTreeMap::from([(7001, BTreeSet::from([panel_hit]))]);
+        let entries_reuse = plan_panel_preload_entries(
+            &[token_hit.clone()],
+            &dep_tokens,
+            &HashMap::new(),
+            &mut by_file_reuse,
+            &cache_dir,
+            &mesh_dir,
+            RoomLoadPolicy::Reuse,
+            |source, _| Ok(format!("hash-{}-v1", source.dbnum())),
+        )
+        .unwrap();
+        assert_eq!(entries_reuse[0].cached_count, 1);
+        assert!(entries_reuse[0].missing_roots.is_empty());
+
         // Changing target hash (simulating dependency change) invalidates cache lookup.
         let mut by_file_changed = BTreeMap::from([(7001, BTreeSet::from([panel_hit]))]);
         let entries_changed = plan_panel_preload_entries(
             &[token_hit.clone()],
+            &dep_tokens,
+            &HashMap::new(),
             &mut by_file_changed,
             &cache_dir,
             &mesh_dir,
+            RoomLoadPolicy::Reuse,
             |source, _| Ok(format!("hash-{}-v2", source.dbnum())),
         )
         .unwrap();
@@ -6531,9 +7718,12 @@ mod tests {
         let mut by_file_missing_mesh = BTreeMap::from([(7001, BTreeSet::from([panel_hit]))]);
         let entries_missing_mesh = plan_panel_preload_entries(
             &[token_hit],
+            &dep_tokens,
+            &HashMap::new(),
             &mut by_file_missing_mesh,
             &cache_dir,
             &mesh_dir,
+            RoomLoadPolicy::Reuse,
             |source, _| Ok(format!("hash-{}-v1", source.dbnum())),
         )
         .unwrap();
@@ -6566,5 +7756,290 @@ mod tests {
         }
         note_source_file_done_in(&progress);
         assert_eq!(progress.read().unwrap().files_done, 1);
+    }
+
+    /// 认定漏斗三格由同一遍认定数出来（Spec 036 FR-041）：候选 = 收到的分组数，关键字命中 = 过了关键字的
+    /// 组数，合规 = 在册房间数。不带漏斗的 [`registered_map`] 是同一份实现的包装。
+    #[test]
+    fn the_funnel_counts_each_stage_of_the_same_pass_that_registers_the_rooms() {
+        let (map, funnel) = registered_map_with_funnel(&groups(), &keywords(), match_room_name_hd);
+        assert_eq!(
+            funnel,
+            RoomFunnel {
+                candidates: 4,
+                keyword_hits: 3,
+                compliant: 2,
+            },
+            "4 组候选；F001 没有关键字 → 3；LOBBY 房间号不合规 → 2"
+        );
+        assert_eq!(
+            map.rooms.len(),
+            funnel.compliant,
+            "合规那一格就是在册房间数"
+        );
+
+        let wrapped = registered_map(&groups(), &keywords(), match_room_name_hd);
+        assert_eq!(registered_panels(&wrapped), registered_panels(&map));
+        assert_eq!(wrapped.all_panels, map.all_panels);
+        assert_eq!(wrapped.rooms.len(), map.rooms.len());
+
+        // 一个关键字都没配：候选照数，后两格是 0——不是「全部命中」。
+        let (unkeyed, funnel) = registered_map_with_funnel(&groups(), &[], match_room_name_hd);
+        assert!(unkeyed.rooms.is_empty());
+        assert_eq!(
+            funnel,
+            RoomFunnel {
+                candidates: 4,
+                keyword_hits: 0,
+                compliant: 0,
+            }
+        );
+
+        // 一个候选都没有：三格都是 0。
+        let (_, funnel) = registered_map_with_funnel(&[], &keywords(), match_room_name_hd);
+        assert_eq!(funnel, RoomFunnel::default());
+    }
+
+    /// 装载计数对着模型**此刻**的几何算（Spec 036 FR-041）：读缓存 / 重新生成只数有可用几何的，拿回来却
+    /// 没有可用几何的进「无几何」；网格预热把面板降级之后数字跟着变；四格加起来恒等于在册。不是从文件装的
+    /// 模型没有装载报告，`/health` 那三格是 null、不是 0。
+    #[test]
+    fn the_load_summary_is_counted_against_the_geometry_the_model_holds_now() {
+        use crate::fast_model::room_load::{GroupLoadCounts, PanelLoadCounts, health_fields};
+
+        // 7、8 的几何读自缓存，9 是这次重新生成的；没有生成失败的。
+        let report = RoomLoadReport {
+            policy: RoomLoadPolicy::Reuse,
+            groups: GroupLoadCounts {
+                from_cache: 1,
+                rescanned: 0,
+            },
+            funnel: RoomFunnel {
+                candidates: 4,
+                keyword_hits: 3,
+                compliant: 2,
+            },
+            rule: crate::fast_model::room_model::room_rule(RoomHierarchy::Hd, &keywords()),
+            panels: PanelProvenance {
+                cached: BTreeSet::from([r(7), r(8)]),
+                generated: BTreeSet::from([r(9)]),
+                failed: Vec::new(),
+            },
+        };
+        let mut model = model_of(
+            groups(),
+            vec![
+                inst(7, "mesh-a", 0.0, (0.0, 1.0)),
+                // 9 有行、包围盒不可用：生成拿回来了，却没有可用几何。8 的工件里一条行都没有。
+                inst(9, "mesh-d", 0.0, (f32::NAN, 1.0)),
+            ],
+            Arc::default(),
+        )
+        .with_load_report(report);
+
+        let summary = model.load_summary().expect("带着装载报告");
+        assert_eq!(
+            summary.panels,
+            PanelLoadCounts {
+                registered: 3,
+                from_cache: 1,
+                regenerated: 0,
+                without_geometry: 2,
+                failed: 0,
+            }
+        );
+        let stats = model.stats();
+        assert_eq!(summary.panels.registered, stats.registered_panels);
+        assert_eq!(
+            summary.panels.from_cache + summary.panels.regenerated,
+            stats.panels_with_geometry
+        );
+
+        // 网格预热读不出 7 的网格 → 降级：它不再算「读缓存」，进「无几何」；总数不变。
+        model.demote_panel(r(7));
+        let demoted = model.load_summary().expect("带着装载报告");
+        assert_eq!(
+            demoted.panels,
+            PanelLoadCounts {
+                registered: 3,
+                from_cache: 0,
+                regenerated: 0,
+                without_geometry: 3,
+                failed: 0,
+            }
+        );
+        for (name, value) in health_fields(Some(&demoted)) {
+            assert!(value.is_object(), "{name} 有报告时是一个对象");
+        }
+
+        let bare = model_of(groups(), Vec::new(), Arc::default());
+        assert!(
+            bare.load_summary().is_none(),
+            "不是从文件装的模型没有装载报告"
+        );
+        for (name, value) in health_fields(bare.load_summary().as_ref()) {
+            assert!(value.is_null(), "{name} 拿不到就是 null，不填 0");
+        }
+    }
+
+    /// 「面板生成」这一段进度（Spec 036 FR-040）：确有待生成的才开段；装载中连生命周期相位一起换；跑在
+    /// `Ready` 下的开工前对齐只报数、不换段（不把生成入口拉成拒绝）；进下一段清零时两格归零、在飞保留。
+    #[test]
+    fn panel_generate_progress_opens_its_own_phase_only_when_there_is_something_to_generate() {
+        let lifecycle = RwLock::new(ResidentLifecycle::Loading {
+            phase: "source-snapshot".to_owned(),
+            started_at: "t0".to_owned(),
+        });
+        let progress = RwLock::new(ResidentProgress {
+            phase: "source-snapshot".to_owned(),
+            files_done: 2,
+            files_total: 2,
+            edge_recompute_in_flight: true,
+            ..ResidentProgress::default()
+        });
+
+        // 全部命中缓存：没有这一段，相位、计数、生命周期原样。
+        note_panel_generate_total_in(&lifecycle, &progress, 0);
+        assert_eq!(
+            *lifecycle.read().unwrap(),
+            ResidentLifecycle::Loading {
+                phase: "source-snapshot".to_owned(),
+                started_at: "t0".to_owned(),
+            }
+        );
+        {
+            let frame = progress.read().unwrap();
+            assert_eq!(frame.phase, "source-snapshot");
+            assert_eq!((frame.files_done, frame.files_total), (2, 2));
+            assert_eq!((frame.panels_done, frame.panels_total), (0, 0));
+        }
+
+        // 装载中、有 3 块要生成：生命周期与进度帧一起换段，上一段的计数清零，在飞不抹。
+        note_panel_generate_total_in(&lifecycle, &progress, 3);
+        assert!(matches!(
+            &*lifecycle.read().unwrap(),
+            ResidentLifecycle::Loading { phase, .. } if phase == PANEL_GENERATE_PHASE
+        ));
+        note_panel_generate_done_in(&progress, 1);
+        note_panel_generate_done_in(&progress, 2);
+        {
+            let frame = progress.read().unwrap();
+            assert_eq!(frame.phase, PANEL_GENERATE_PHASE);
+            assert_eq!((frame.files_done, frame.files_total), (0, 0));
+            assert_eq!((frame.panels_done, frame.panels_total), (3, 3));
+            assert!(frame.edge_recompute_in_flight);
+            let json = serde_json::to_value(&*frame).unwrap();
+            assert_eq!(json["phase"], "panel-generate");
+            assert_eq!(json["panels_done"], 3);
+            assert_eq!(json["panels_total"], 3);
+        }
+
+        // 进下一段（网格预热）：面板两格归零，在飞仍然保留。
+        reset_progress_in(&progress, "mesh-warm");
+        {
+            let frame = progress.read().unwrap();
+            assert_eq!((frame.panels_done, frame.panels_total), (0, 0));
+            assert!(frame.edge_recompute_in_flight);
+        }
+
+        // 任务开工前对齐：模型在 `Ready` 下重建，生成入口照常放行——只报数，相位与生命周期不动。
+        let ready = ResidentLifecycle::Ready {
+            generation: "g1".to_owned(),
+            completed_at: "t1".to_owned(),
+        };
+        let lifecycle = RwLock::new(ready.clone());
+        let progress = RwLock::new(ResidentProgress {
+            phase: "edge-recompute".to_owned(),
+            dbnums_done: 1,
+            dbnums_total: 2,
+            ..ResidentProgress::default()
+        });
+        note_panel_generate_total_in(&lifecycle, &progress, 4);
+        note_panel_generate_done_in(&progress, 1);
+        assert_eq!(*lifecycle.read().unwrap(), ready);
+        let frame = progress.read().unwrap();
+        assert_eq!(frame.phase, "edge-recompute");
+        assert_eq!((frame.dbnums_done, frame.dbnums_total), (1, 2));
+        assert_eq!((frame.panels_done, frame.panels_total), (1, 4));
+    }
+
+    /// 源码钉（Spec 036 FR-011 / FR-012）：面板工件的两次查找——版本键、内容签名键——都过装载策略，
+    /// 「全部重新生成」时一次都不读；写回不看策略。内容签名键那一次单测走不到（合成的冻结来源没有可扫的
+    /// 索引），所以两次查找由这枚钉一起看住；版本键那一次的行为见
+    /// `panel_preload_plan_skips_service_on_full_cache_hit_and_falls_back_on_miss`。
+    #[test]
+    fn both_panel_artifact_lookups_are_gated_by_the_load_policy() {
+        let source = include_str!("room_resident.rs")
+            .split_once("\n#[cfg(test)]")
+            .expect("production code precedes the test modules")
+            .0;
+        fn function_body<'a>(source: &'a str, start: &str) -> &'a str {
+            let body = source.split_once(start).expect("函数头").1;
+            let end = body
+                .find("\n}\r\n")
+                .or_else(|| body.find("\n}\n"))
+                .expect("函数总有结尾");
+            &body[..end]
+        }
+
+        let plan = function_body(source, "fn plan_panel_preload_entries<FHash>(");
+        assert!(
+            plan.contains("let reads_cache = policy.reads_cache();"),
+            "读不读缓存只问装载策略这一句"
+        );
+        let lookup = "model_artifact::load(";
+        assert_eq!(
+            plan.matches(lookup).count(),
+            2,
+            "面板工件只有两次查找（版本键、内容签名键）；多出一次就要回答它过不过装载策略"
+        );
+        let version_pass = plan
+            .split_once("let first_pass")
+            .expect("版本键查找")
+            .1
+            .split_once(".collect();")
+            .expect("版本键查找收尾")
+            .0;
+        assert!(
+            version_pass.contains("reads_cache") && version_pass.contains(lookup),
+            "版本键查找必须过 reads_cache"
+        );
+        let gate = "if reads_cache && !missing_parsed.is_empty() {";
+        assert_eq!(
+            plan.matches(gate).count(),
+            1,
+            "内容签名键二查整段由这一句守着"
+        );
+        assert!(
+            plan.find(gate).expect("二查的入口") < plan.rfind(lookup).expect("二查里的查找"),
+            "内容签名键查找在 reads_cache 守着的那一段里"
+        );
+
+        // 写回照旧：生成拿到的每块面板按版本键写一份、有内容签名的再写一份，都不问策略。
+        let preload = function_body(source, "async fn preload_panel_projection(");
+        assert_eq!(preload.matches("model_artifact::store(").count(), 2);
+        assert!(
+            !preload.contains("reads_cache"),
+            "全部重新生成只跳过读取，写回不看策略"
+        );
+    }
+
+    /// `/health.room_build.resident` 总带着认定漏斗、现行规则、装载计数三格（Spec 036 FR-042）：有从文件装的
+    /// 模型时是对象，否则是 null；进度帧带面板两格。别的用例可能正往进程级单例里装模型，所以这里只钉「键在、
+    /// 形状对」；数值由 `the_load_summary_is_counted_against_the_geometry_the_model_holds_now` 钉。
+    #[test]
+    fn resident_health_always_carries_the_funnel_the_rule_and_the_load_counts() {
+        let health = resident_health(|_| true);
+        for key in ["funnel", "rule", "load"] {
+            let value = health
+                .get(key)
+                .unwrap_or_else(|| panic!("/health 的房间段缺 {key} 这一格"));
+            assert!(value.is_null() || value.is_object(), "{key} = {value}");
+        }
+        let progress = &health["progress"];
+        assert!(
+            progress["panels_done"].is_u64() && progress["panels_total"].is_u64(),
+            "进度帧带面板两格: {progress}"
+        );
     }
 }

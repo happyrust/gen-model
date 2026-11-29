@@ -36,7 +36,7 @@
 //! 里（[`WindowRootSources::removed_units`] 在 `collect` 里带上 S 端属主链，[`uncovered_removed_units`]
 //! 算差集，[`delete_coverage_gap_warning`] 进回执 `warnings`）——只点名，不改任何桶、不判 `Partial`。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -52,9 +52,11 @@ use e3d_model::increment::{
 };
 use e3d_model::ledger::{ChangeKind, ChangeLedger, Disposition};
 
+use crate::data_interface::e3d_collector::open_pinned_set;
 use crate::data_interface::generation_root::{
-    GenerationRoot, enumerate_generation_roots, enumerate_generation_roots_in_subtree,
-    refno_from_e3d, refno_to_e3d, subtree_element_from_set,
+    GenerationRoot, GenerationRootKind, enumerate_from_seeds, enumerate_generation_roots,
+    enumerate_generation_roots_in_subtree, is_coarse_hierarchy_noun, is_delivery_unit_noun,
+    normalized_noun, noun_is_significant, refno_from_e3d, refno_to_e3d, subtree_element_from_set,
 };
 use crate::data_interface::manual_update::DeliveryUnitSummary;
 use crate::data_interface::model_update_plan::{ModelUpdatePlan, ModelWorkAction, ModelWorkItem};
@@ -62,7 +64,7 @@ use crate::data_interface::rigid_motion::{
     CandidateKind, TransformClassification, TransformUnit, WindowCandidate,
     classify_transform_roots,
 };
-use crate::fast_model::e3d_model_service::{SourceIndex, scan_index};
+use crate::fast_model::e3d_model_service::{SourceIndex, scan_index, scan_index_cached};
 
 #[cfg(test)]
 #[path = "window_root_plan_matrix_tests.rs"]
@@ -458,15 +460,24 @@ fn root_set_cache() -> &'static Mutex<HashMap<(u32, PathBuf), CachedRootSet>> {
     ROOT_SET_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// 根集缓存的文件键：同一文件可能以不同字符串进来（冻结源路径 vs MDB 目录清单路径），
+/// 归一成 canonical 形态，分隔符 / `..` / 8.3 短名差异不再漏命中；canonicalize 失败
+/// （文件暂时不存在）就退原样——那次 lookup 反正也会因索引形状对不上而失配。
+fn root_set_file_key(file: &Path) -> PathBuf {
+    file.canonicalize().unwrap_or_else(|_| file.to_path_buf())
+}
+
 fn root_set_reuse_enabled() -> bool {
     std::env::var_os("AIOS_ROOT_ENUMERATION_REUSE").is_none_or(|value| value != "0")
 }
 
-/// 增量枚举要不要同时跑一遍全枚举对拍：debug 构建恒开（回放夹具跑的就是它），release 用
-/// `AIOS_ROOT_ENUMERATION_PARITY=1` 打开。对不上时以全枚举为准并出声。
+/// 增量枚举要不要同时跑一遍全枚举对拍：debug 构建默认开（回放夹具跑的就是它），release 用
+/// `AIOS_ROOT_ENUMERATION_PARITY=1` 打开；显式 `=0` 连 debug 也关（预算门要量 release 路径时
+/// 逐用例关，INC-I02 的 ams7997-plan-chain 这么用）。对不上时以全枚举为准并出声。
 fn root_enumeration_parity_enabled() -> bool {
-    cfg!(debug_assertions)
-        || std::env::var_os("AIOS_ROOT_ENUMERATION_PARITY").is_some_and(|value| value != "0")
+    std::env::var_os("AIOS_ROOT_ENUMERATION_PARITY")
+        .map(|value| value != "0")
+        .unwrap_or_else(|| cfg!(debug_assertions))
 }
 
 fn refno_key(refno: RefNo) -> (u32, u32) {
@@ -490,7 +501,7 @@ fn cached_root_set(
     let cache = root_set_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let cached = cache.get(&(dbnum, file.to_path_buf()))?;
+    let cached = cache.get(&(dbnum, root_set_file_key(file)))?;
     (cached.sesno == sesno
         && cached.unit_types == unit_types
         && cached.owners_len == index.owners.len()
@@ -498,7 +509,10 @@ fn cached_root_set(
     .then(|| cached.roots.clone())
 }
 
-fn remember_root_set(
+/// 把一次枚举出的根集按 `(dbnum, file)` 记下：下一窗在同一文件、同 sesno、同口径、
+/// 同索引形状时，`roots_S` 直接命中（GitHub #68 第 1 步）。init 枚举过全库根的
+/// `initialization_roots` 也写这里——首个数据窗不再冷枚举。
+pub(crate) fn remember_root_set(
     dbnum: u32,
     file: &Path,
     sesno: u32,
@@ -513,7 +527,7 @@ fn remember_root_set(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(
-            (dbnum, file.to_path_buf()),
+            (dbnum, root_set_file_key(file)),
             CachedRootSet {
                 sesno,
                 unit_types: unit_types.to_vec(),
@@ -532,9 +546,16 @@ fn top_level_member(
     refno: RefNo,
 ) -> RefNo {
     let mut current = refno;
+    if worl.contains(&refno_key(current)) {
+        return current;
+    }
     for _ in 0..RIGID_MOTION_MAX_ANCESTOR_DEPTH {
         match owners.get(&refno_key(current)) {
-            Some(&owner) if owner != current && !worl.contains(&refno_key(owner)) => {
+            Some(&owner)
+                if owner != current
+                    && !(owner.word0 == 0 && owner.word1 == 0)
+                    && !worl.contains(&refno_key(owner)) =>
+            {
                 current = owner;
             }
             _ => break,
@@ -603,7 +624,12 @@ fn incremental_target_roots(
     let mut out = Vec::with_capacity(roots_s.len());
     let mut seen_members: BTreeSet<(u32, u32)> = BTreeSet::new();
     for worl in &index.roots {
-        let members = subtree_element_from_set(target, refno_from_e3d(*worl))?.members;
+        let worl_el = subtree_element_from_set(target, refno_from_e3d(*worl))?;
+        if normalized_noun(&worl_el.noun) != "WORL" {
+            // 顶层索引根不是 WORL 容器（例如根自身即 SITE/EQUI 的夹具或非常规库）：回全枚举，不按 WORL.members 切子树。
+            return Ok(None);
+        }
+        let members = worl_el.members;
         for member in members {
             let member_refno = refno_to_e3d(member);
             if !seen_members.insert(refno_key(member_refno)) {
@@ -1360,6 +1386,109 @@ fn collect_rigid_motion_sources(
     out
 }
 
+/// `enumerate_generation_roots` 的并行版：先把 DFS 挂起集按弹出序串行展开到
+/// `PARALLEL_TARGET_UNITS` 个待处理单元（展开即发射，发射序 = DFS 前序逐字不变；
+/// 顶层窄树如 WORL→单 SITE 的链也会被走穿直到够宽或走尽），然后对每个挂起单元并行
+/// 串行 DFS——每单元一个同会话 `DbSet`（`map_init` 按迭代分段开池，不用
+/// thread_local：多任务在 rayon 全局池交错时线程级槽会被别的文件先占），结果按
+/// 挂起序拼接 = 前序逐字不变。去重：扩展阶段按弹出序 claim（与串行完全一致），
+/// 并行阶段共享 claim——树文件上每个元素只属于一个单元、零竞争，输出与串行
+/// 完全一致；病态 DAG 下谁抢到共享点不定，根集不变、仅序可能变。树太小、凑不够
+/// 宽度时，前沿展开阶段自己就把整棵树走完了，不会进并行段。
+///
+/// 开库失败当错误交回去：这里跑在规划的阻塞任务里，panic 传到调用方只剩一句
+/// 「任务失败」，原因就丢了。
+fn enumerate_generation_roots_parallel(
+    file: &Path,
+    sesno: u32,
+    db_type: &str,
+    roots: &[RefNo],
+    unit_types: &[String],
+) -> anyhow::Result<Vec<GenerationRoot>> {
+    use rayon::prelude::*;
+
+    const PARALLEL_TARGET_UNITS: usize = 64;
+
+    let schema = crate::data_interface::direct_store::DirectSchema::shared()?;
+    let db_type = db_type.to_string();
+    let file = file.to_path_buf();
+    let build_local = move || -> anyhow::Result<Arc<DbSet>> {
+        open_pinned_set(&schema, &file, &db_type, sesno).context("pin db for root enumeration")
+    };
+    let bootstrap = build_local()?;
+    let mut out = Vec::new();
+    for &root in roots {
+        let mut claimed = HashSet::new();
+        let mut frontier: Vec<(RefnoEnum, bool)> = vec![(refno_from_e3d(root), false)];
+        // 前沿 = DFS 挂起栈按弹出序展开。每次取队首：claim → 读元素 → 发射判据
+        // （与串行 DFS 逐字一致，含 DBMETA/DBMDAT 整支剪除）→ 成员原位展开到队首。
+        while !frontier.is_empty() && frontier.len() < PARALLEL_TARGET_UNITS {
+            let (current, inside_delivery) = frontier[0];
+            let members = if !claimed.insert(current) {
+                Vec::new()
+            } else {
+                let element = subtree_element_from_set(&bootstrap, current)?;
+                let noun = normalized_noun(&element.noun);
+                if matches!(noun.as_str(), "DBMETA" | "DBMDAT") {
+                    Vec::new()
+                } else {
+                    let delivery = is_delivery_unit_noun(&noun, unit_types);
+                    if delivery
+                        || (!inside_delivery
+                            && !is_coarse_hierarchy_noun(&noun)
+                            && noun_is_significant(&noun))
+                    {
+                        out.push(GenerationRoot {
+                            root: current,
+                            noun: noun.clone(),
+                            name: element.name.trim().to_string(),
+                            kind: if delivery {
+                                GenerationRootKind::DeliveryUnit
+                            } else {
+                                GenerationRootKind::Normal
+                            },
+                        });
+                    }
+                    let next_inside = inside_delivery || delivery;
+                    element
+                        .members
+                        .iter()
+                        .map(|&member| (member, next_inside))
+                        .collect()
+                }
+            };
+            frontier.splice(0..1, members);
+        }
+        if frontier.is_empty() {
+            continue;
+        }
+        // 循环退出时前沿要么走尽、要么够宽；走尽的上面已经 continue，到这里一定够宽。
+        let claimed = std::sync::Mutex::new(claimed);
+        let units = frontier
+            .par_iter()
+            .map_init(&build_local, |local, &(node, inside)| {
+                // 这一段开库失败：把原因带回去，整次枚举按错误收场。
+                let local = local
+                    .as_ref()
+                    .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+                let claim = |refno| {
+                    claimed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(refno)
+                };
+                enumerate_from_seeds([(node, inside)], unit_types, claim, |refno| {
+                    subtree_element_from_set(local, refno)
+                })
+            })
+            .collect::<anyhow::Result<Vec<Vec<GenerationRoot>>>>()?;
+        for unit in units {
+            out.extend(unit);
+        }
+    }
+    Ok(out)
+}
+
 fn nested_root_observation(
     roots: &[GenerationRoot],
     owners: &BTreeMap<(u32, u32), RefNo>,
@@ -1392,14 +1521,21 @@ fn nested_root_observation(
         }
         false
     };
+    // 两段计数都是 `owners`/`root_keys` 上的纯读闭包，直接并行——
+    // `duplicate_coverage` 要扫全文件每个元素（N 可达数十万），串行单窗要 ~0.5s。
+    use rayon::prelude::*;
     let nested_roots = root_keys
         .iter()
-        .filter(|root| root_is_nested(**root))
+        .collect::<Vec<_>>()
+        .par_iter()
+        .filter(|root| root_is_nested(***root))
         .count();
     let duplicate_coverage_elements = owners
         .keys()
+        .collect::<Vec<_>>()
+        .par_iter()
         .filter(|start| {
-            let mut current = **start;
+            let mut current = ***start;
             let mut seen = BTreeSet::new();
             let mut covering_roots = usize::from(root_keys.contains(&current));
             for _ in 0..256 {
@@ -1574,11 +1710,30 @@ impl WindowRootSources {
         timings.xgeometry = lap(&mut tick);
         // `roots_S`：左端文件上的根集（ADR-079）。左端是模型水位，它承诺 S 时刻的每个根都已发布，
         // 于是「S 端有哪些根」直接问 `DbSet@S`，与 T 端同一段枚举、同一套 MDU / significant 口径。
-        let base_index = Arc::new(
-            scan_index(file, Some(base_sesno))
-                .with_context(|| format!("scan index of {} at {base_sesno}", file.display()))?,
+        // S/T 两端索引扫描互不相干（同一文件的两次只读遍历），并行跑——各自计时仍分开记账。
+        // `scan_index_cached`：(文件戳,sesno) 键进程内复用——上一窗的 index_T 正好就是本窗
+        // index_S；房间拓扑收组与面板签名扫的也是同一份 (file,target_sesno)。
+        let (base_index, index_t_pair) = rayon::join(
+            || {
+                let started = Instant::now();
+                scan_index_cached(file, Some(base_sesno))
+                    .with_context(|| format!("scan index of {} at {base_sesno}", file.display()))
+                    .map(|index| (index, started.elapsed()))
+            },
+            || {
+                let started = Instant::now();
+                scan_index_cached(file, Some(target_sesno))
+                    .with_context(|| format!("scan index of {} at {target_sesno}", file.display()))
+                    .map(|index| (index, started.elapsed()))
+            },
         );
-        timings.index_s = lap(&mut tick);
+        let (base_index_inner, index_s_elapsed) = base_index?;
+        let (index_inner, index_t_elapsed) = index_t_pair?;
+        let base_index = Arc::new(base_index_inner);
+        timings.index_s = index_s_elapsed;
+        timings.index_t = index_t_elapsed;
+        // 双扫并行时墙钟不归入任何 lap 分项——各自 CPU 时长已记入 index_s/index_t，tick 从这里重新起算。
+        let _ = lap(&mut tick);
         // GitHub #68 第 1 步：上一窗在同一文件上枚举过的 `roots_T`（会话 == S、口径与索引形状都对得上）就是这一窗的
         // `roots_S`；认不出来照旧在 `DbSet@S` 上全枚举。
         let roots_s_full: Arc<Vec<GenerationRoot>> =
@@ -1590,13 +1745,19 @@ impl WindowRootSources {
                 None => {
                     timings.roots_s_mode = "full";
                     Arc::new(
-                        enumerate_generation_roots(base, &base_index.roots, unit_types)
-                            .with_context(|| {
-                                format!(
-                                    "enumerate generation roots of {} at {base_sesno}",
-                                    file.display()
-                                )
-                            })?,
+                        enumerate_generation_roots_parallel(
+                            file,
+                            base_sesno,
+                            &base_index.db_type,
+                            &base_index.roots,
+                            unit_types,
+                        )
+                        .with_context(|| {
+                            format!(
+                                "enumerate generation roots of {} at {base_sesno}",
+                                file.display()
+                            )
+                        })?,
                     )
                 }
             };
@@ -1605,15 +1766,18 @@ impl WindowRootSources {
             .map(PersistedRoot::from)
             .collect::<Vec<_>>();
         timings.roots_s = lap(&mut tick);
-        let index = Arc::new(
-            scan_index(file, Some(target_sesno))
-                .with_context(|| format!("scan index of {} at {target_sesno}", file.display()))?,
-        );
-        timings.index_t = lap(&mut tick);
+        let index = Arc::new(index_inner);
         // GitHub #68 第 2 步：T 端只重枚举账本触到的顶层子树，其余沿用 S 端根集；debug 构建 / 开了对拍时同时跑
         // 一遍全枚举比对，对不上以全枚举为准并出声。
         let full_target_roots = || {
-            enumerate_generation_roots(target, &index.roots, unit_types).with_context(|| {
+            enumerate_generation_roots_parallel(
+                file,
+                target_sesno,
+                &index.db_type,
+                &index.roots,
+                unit_types,
+            )
+            .with_context(|| {
                 format!(
                     "enumerate generation roots of {} at {target_sesno}",
                     file.display()
@@ -1710,9 +1874,12 @@ impl WindowRootSources {
         let structural_on = crate::options::model_structural_connection_cascade();
         let cable_on = crate::options::model_cable_endpoint_cascade();
         let design_on = crate::options::model_design_reference_cascade();
-        let ((structural_connection, structural_ms), (cable_endpoint, cable_ms), (design_reference, design_ref_ms)) =
-            std::thread::scope(|scope| {
-                let structural = structural_on.then(|| {
+        let (
+            (structural_connection, structural_ms),
+            (cable_endpoint, cable_ms),
+            (design_reference, design_ref_ms),
+        ) = std::thread::scope(|scope| {
+            let structural = structural_on.then(|| {
                     scope.spawn(|| {
                         let started = Instant::now();
                         let cascade =
@@ -1726,73 +1893,74 @@ impl WindowRootSources {
                         (cascade, started.elapsed())
                     })
                 });
-                let cable = cable_on.then(|| {
-                    scope.spawn(|| {
-                        let started = Instant::now();
-                        let cascade =
-                            crate::data_interface::cable_endpoint::CableEndpointCascade::collect(
-                                &plan,
-                                file,
-                                target_sesno,
-                                &index.owners,
-                                &roots_t,
-                            )
-                            .with_foreign_members(
-                                &plan,
-                                &index.owners,
-                                &roots_t,
-                                index.dbnum,
-                                design_dbs,
-                            );
-                        (cascade, started.elapsed())
-                    })
-                });
-                let design = design_on.then(|| {
-                    scope.spawn(|| {
-                        let started = Instant::now();
-                        let cascade =
-                            crate::data_interface::reverse_reference::DesignReferenceCascade::collect(
-                                &plan,
-                                index.dbnum,
-                                file,
-                                target_sesno,
-                                design_dbs,
-                                &index.owners,
-                                &roots_t,
-                                base,
-                                target,
-                            );
-                        (cascade, started.elapsed())
-                    })
-                });
-                // 开关关 = 对应 handle 为 None，直接 off()，不占线程。
-                let (structural_connection, structural_ms) = match structural {
-                    Some(handle) => handle.join().expect("结构连接级联线程 panic"),
-                    None => (
-                        crate::data_interface::structural_connection::StructuralConnectionCascade::off(),
-                        Duration::ZERO,
-                    ),
-                };
-                let (cable_endpoint, cable_ms) = match cable {
-                    Some(handle) => handle.join().expect("电缆端点级联线程 panic"),
-                    None => (
-                        crate::data_interface::cable_endpoint::CableEndpointCascade::off(),
-                        Duration::ZERO,
-                    ),
-                };
-                let (design_reference, design_ref_ms) = match design {
-                    Some(handle) => handle.join().expect("设计引用级联线程 panic"),
-                    None => (
-                        crate::data_interface::reverse_reference::DesignReferenceCascade::off(),
-                        Duration::ZERO,
-                    ),
-                };
-                (
-                    (structural_connection, structural_ms),
-                    (cable_endpoint, cable_ms),
-                    (design_reference, design_ref_ms),
-                )
+            let cable = cable_on.then(|| {
+                scope.spawn(|| {
+                    let started = Instant::now();
+                    let cascade =
+                        crate::data_interface::cable_endpoint::CableEndpointCascade::collect(
+                            &plan,
+                            file,
+                            target_sesno,
+                            &index.owners,
+                            &roots_t,
+                        )
+                        .with_foreign_members(
+                            &plan,
+                            &index.owners,
+                            &roots_t,
+                            index.dbnum,
+                            design_dbs,
+                        );
+                    (cascade, started.elapsed())
+                })
             });
+            let design = design_on.then(|| {
+                scope.spawn(|| {
+                    let started = Instant::now();
+                    let cascade =
+                        crate::data_interface::reverse_reference::DesignReferenceCascade::collect(
+                            &plan,
+                            index.dbnum,
+                            file,
+                            target_sesno,
+                            design_dbs,
+                            &index.owners,
+                            &roots_t,
+                            base,
+                            target,
+                        );
+                    (cascade, started.elapsed())
+                })
+            });
+            // 开关关 = 对应 handle 为 None，直接 off()，不占线程。
+            let (structural_connection, structural_ms) = match structural {
+                Some(handle) => handle.join().expect("结构连接级联线程 panic"),
+                None => (
+                    crate::data_interface::structural_connection::StructuralConnectionCascade::off(
+                    ),
+                    Duration::ZERO,
+                ),
+            };
+            let (cable_endpoint, cable_ms) = match cable {
+                Some(handle) => handle.join().expect("电缆端点级联线程 panic"),
+                None => (
+                    crate::data_interface::cable_endpoint::CableEndpointCascade::off(),
+                    Duration::ZERO,
+                ),
+            };
+            let (design_reference, design_ref_ms) = match design {
+                Some(handle) => handle.join().expect("设计引用级联线程 panic"),
+                None => (
+                    crate::data_interface::reverse_reference::DesignReferenceCascade::off(),
+                    Duration::ZERO,
+                ),
+            };
+            (
+                (structural_connection, structural_ms),
+                (cable_endpoint, cable_ms),
+                (design_reference, design_ref_ms),
+            )
+        });
         timings.cascade_structural = structural_ms;
         timings.cascade_cable = cable_ms;
         timings.cascade_design_ref = design_ref_ms;
@@ -2908,10 +3076,14 @@ pub async fn reconcile_startup_window(
                 Err(error) => {
                     // 开窗失败（水位会话不在链上、文件读不了……）不许静默跳过：退到
                     // 「全部根按过期处理」，与比例护栏退化同一个去向（ADR-056 实施约束 5）。
-                    report.degraded = Some(format!(
+                    let reason = format!(
                         "startup window {base}→{target_sesno} failed: {error:#}; \
                          全部根按过期重排（DbSet@T 枚举）"
-                    ));
+                    );
+                    // 退化必须留声（ADR-056 约束 5）：report 之外 stdout 也落一行，
+                    // 调用方再把 reason 并进任务 warnings。
+                    println!("启动退化窗口 dbnum={dbnum}: {reason}");
+                    report.degraded = Some(reason);
                     None
                 }
             }
@@ -3027,7 +3199,11 @@ mod tests {
     #[test]
     fn the_timing_line_names_how_many_members_could_not_be_read() {
         let clean = WindowSourceTimings::default();
-        assert!(clean.line().ends_with("unreadable=[m0 d0]"), "{}", clean.line());
+        assert!(
+            clean.line().ends_with("unreadable=[m0 d0]"),
+            "{}",
+            clean.line()
+        );
 
         let degraded = WindowSourceTimings {
             unreadable_members: 3,
@@ -4032,9 +4208,12 @@ mod tests {
         let file = Path::new("issue68-root-set-cache-test");
         let dbnum = 68_000_001;
         let index = SourceIndex {
+            db_type: "DESI".to_string(),
             dbnum,
             roots: vec![RefNo::new(1, 1)],
             owners: Arc::new(BTreeMap::from([((1, 10), RefNo::new(1, 1))])),
+            locations: Arc::new(BTreeMap::new()),
+            noun_hashes: Arc::new(HashMap::new()),
         };
         let unit_types = vec!["EQUI".to_string()];
         let roots = Arc::new(vec![root(10, "EQUI", GenerationRootKind::DeliveryUnit)]);
@@ -4046,18 +4225,24 @@ mod tests {
         assert!(cached_root_set(dbnum, file, 8, &unit_types, &index).is_none());
         assert!(cached_root_set(dbnum, file, 7, &["BRAN".to_string()], &index).is_none());
         let wider = SourceIndex {
+            db_type: "DESI".to_string(),
             dbnum,
             roots: vec![RefNo::new(1, 1)],
             owners: Arc::new(BTreeMap::from([
                 ((1, 10), RefNo::new(1, 1)),
                 ((1, 11), RefNo::new(1, 1)),
             ])),
+            locations: Arc::new(BTreeMap::new()),
+            noun_hashes: Arc::new(HashMap::new()),
         };
         assert!(cached_root_set(dbnum, file, 7, &unit_types, &wider).is_none());
         let other_worl = SourceIndex {
+            db_type: "DESI".to_string(),
             dbnum,
             roots: vec![RefNo::new(1, 2)],
             owners: index.owners.clone(),
+            locations: index.locations.clone(),
+            noun_hashes: index.noun_hashes.clone(),
         };
         assert!(cached_root_set(dbnum, file, 7, &unit_types, &other_worl).is_none());
         assert!(cached_root_set(dbnum + 1, file, 7, &unit_types, &index).is_none());
@@ -4084,8 +4269,12 @@ mod tests {
                 remove: BTreeSet::new(),
                 regenerate_derived: BTreeSet::new(),
                 derived_stale: BTreeSet::new(),
+                regenerate_marks: BTreeSet::new(),
+                remove_marks: BTreeSet::new(),
                 ledger: ChangeLedger::new(),
                 full_rebuild: None,
+                foreign_targets: Vec::new(),
+                touched_cable_anchors: Vec::new(),
                 report: Default::default(),
             },
             closure: AffectedClosure {
@@ -4225,8 +4414,12 @@ mod tests {
                 remove: BTreeSet::new(),
                 regenerate_derived: BTreeSet::new(),
                 derived_stale: BTreeSet::new(),
+                regenerate_marks: BTreeSet::new(),
+                remove_marks: BTreeSet::new(),
                 ledger: ChangeLedger::new(),
                 full_rebuild: None,
+                foreign_targets: Vec::new(),
+                touched_cable_anchors: Vec::new(),
                 report: Default::default(),
             },
             closure: AffectedClosure {
@@ -4317,8 +4510,12 @@ mod tests {
                 remove: BTreeSet::new(),
                 regenerate_derived: BTreeSet::new(),
                 derived_stale: BTreeSet::new(),
+                regenerate_marks: BTreeSet::new(),
+                remove_marks: BTreeSet::new(),
                 ledger: ChangeLedger::new(),
                 full_rebuild: None,
+                foreign_targets: Vec::new(),
+                touched_cable_anchors: Vec::new(),
                 report: Default::default(),
             },
             closure: AffectedClosure {
@@ -5879,12 +6076,21 @@ mod tests {
             "计划半要与 totals_line 的前半段逐字相同:\n{line}\n{full}"
         );
         let execution_half = &full[line.len()..];
-        for field in ["regenerated=", "skipped=", "derived regen=", "retired=", "tubes +"] {
+        for field in [
+            "regenerated=",
+            "skipped=",
+            "derived regen=",
+            "retired=",
+            "tubes +",
+        ] {
             assert!(
                 execution_half.contains(field),
                 "e3d-model 那一行的后半段应当还是执行账（{field}）: {execution_half}"
             );
-            assert!(!line.contains(field), "计划那一行不带执行账 {field}: {line}");
+            assert!(
+                !line.contains(field),
+                "计划那一行不带执行账 {field}: {line}"
+            );
         }
     }
 
@@ -6882,6 +7088,66 @@ mod tests {
     }
 
     /// **GitHub #75 的真库门**（`#[ignore]`，手动）：ams7997 385→387——2026-10-26 23:13 那一次 SAVEWORK，BRAN
+    /// 真文件门：`enumerate_generation_roots`（串行）与 `_parallel`（前沿展开 + map_init 分段）
+    /// 在 ams7997 上产出**逐字相等**的根集（含顺序）——并行版默认路径跑在 7997 重链上，
+    /// `AIOS_ROOT_ENUMERATION_PARITY` 对拍只盖 T 端增量半边，串行基线靠这条钉。
+    /// 只读文件：`AIOS_PROJAMS_7997_FILE`（默认 ams7997_0001）+ E3D 模板目录。
+    #[test]
+    #[ignore = "manual live: needs the real ams7997 DESI file and the E3D template directory"]
+    fn live_ams7997_enumeration_serial_matches_parallel() {
+        use crate::data_interface::direct_store::DirectSchema;
+        use crate::data_interface::e3d_collector::open_pinned_set;
+        use crate::data_interface::generation_root::resolve_delivery_unit_types;
+        use crate::fast_model::e3d_model_service::scan_index;
+
+        let file =
+            std::path::PathBuf::from(std::env::var("AIOS_PROJAMS_7997_FILE").unwrap_or_else(
+                |_| r"D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000\ams7997_0001".into(),
+            ));
+        let schema = DirectSchema::open_from_env().expect("E3D template directory");
+        let index = scan_index(&file, None).expect("scan index");
+        let sesno = e3d_io::ReadOnlyEngine::open(&file)
+            .expect("open 7997")
+            .session()
+            .sesno;
+        let started = std::time::Instant::now();
+        let set = open_pinned_set(&schema, &file, "DESI", sesno).expect("pin DESI");
+        let pin_once_ms = started.elapsed().as_millis();
+        let unit_types = resolve_delivery_unit_types(&[]);
+        let started = std::time::Instant::now();
+        let serial =
+            enumerate_generation_roots(&set, &index.roots, &unit_types).expect("serial roots");
+        let serial_ms = started.elapsed().as_millis();
+        // 审核 N2 附带的量：并行版一共开了几次库（引导句柄 1 次 + `map_init` 每个 rayon 分段 1 次）。
+        // 只量不判：分段数随线程数与切分变。
+        let reads_before = e3d_io::read_stats::snapshot();
+        let started = std::time::Instant::now();
+        let parallel = enumerate_generation_roots_parallel(
+            &file,
+            sesno,
+            &index.db_type,
+            &index.roots,
+            &unit_types,
+        )
+        .expect("parallel roots");
+        let parallel_ms = started.elapsed().as_millis();
+        let parallel_opens = e3d_io::read_stats::snapshot()
+            .delta_from(reads_before)
+            .database_opens;
+        assert_eq!(
+            serial,
+            parallel,
+            "并行枚举必须与串行逐字相等（根 {} 个）",
+            serial.len()
+        );
+        println!(
+            "ams7997 生成根枚举：serial={serial_ms}ms parallel={parallel_ms}ms roots={} \
+             parallel_database_opens={parallel_opens} pin_once={pin_once_ms}ms rayon_threads={}",
+            serial.len(),
+            rayon::current_num_threads()
+        );
+    }
+
     /// `24381/145764` 只把 `HPOS` 的 U 从 450 改到 950（连带 `CACHID`），紧跟一个只动 `DBMDAT` 的尾会话。
     /// 规划器的账：这条 BRAN 上卷、不出单元、记 1 条派生容器，根进 `regen`；回执那一行只有计划半。
     /// （执行结果是另一回事：管身落在已存的管件点之间，这一窗几何一条都不变，E3D 的 RVM 也不变。）
@@ -6890,9 +7156,10 @@ mod tests {
     #[test]
     #[ignore = "manual live: needs the real ams7997 DESI file and the E3D template directory"]
     fn live_ams7997_385_to_387_a_bran_hpos_only_change_plans_one_derived_container() {
-        let file = std::path::PathBuf::from(std::env::var("AIOS_HPOS_ONLY_7997_FILE").unwrap_or_else(
-            |_| r"D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000\ams7997_0001".into(),
-        ));
+        let file =
+            std::path::PathBuf::from(std::env::var("AIOS_HPOS_ONLY_7997_FILE").unwrap_or_else(
+                |_| r"D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000\ams7997_0001".into(),
+            ));
         let (sources, plan) = live_window_plan(&file, 385, 387);
         let line = plan_totals_line(&sources.plan.report);
         println!(
@@ -12028,5 +12295,116 @@ mod tests {
                 red.len()
             );
         }
+    }
+
+    /// CT-C4：`GETWORK` 只听 DESI(1)/ISOD(6)，非 DESI 库在窗口规划入口直接拿回空计划——
+    /// 早退在 `E3dModelService::from_current` 与任何文件 I/O 之前，乱填的 dbnum/会话号
+    /// 也必须 `Ok` 回来。空计划 ⇒ 账本为空 ⇒ `task_change_list` 无清单可寄存。
+    #[tokio::test]
+    async fn non_desi_windows_return_an_empty_plan() {
+        for db_type in ["CATA", "PADD", "SYST", "cata"] {
+            let plan = build_model_update_plan_from_window(9999, db_type, 1, 2)
+                .await
+                .unwrap_or_else(|e| panic!("{db_type}: {e}"));
+            assert!(plan.work_items.is_empty(), "{db_type}");
+            assert!(plan.units.is_empty(), "{db_type}");
+            assert!(plan.design_refnos.is_empty(), "{db_type}");
+            assert!(plan.warnings.is_empty(), "{db_type}");
+            assert!(plan.lazy_roots.is_none(), "{db_type}");
+            assert!(plan.base_roots.is_none(), "{db_type}");
+        }
+    }
+
+    /// 审核 N2：开库失败要当错误交回来，不能 panic。
+    ///
+    /// 修之前 `build_local` 里是 `expect`，这条会直接 panic。
+    #[test]
+    fn parallel_root_enumeration_reports_an_unopenable_file_as_an_error() {
+        let missing = std::env::temp_dir().join("aios-n2-no-such-db-file");
+        let error = enumerate_generation_roots_parallel(
+            &missing,
+            1,
+            "DESI",
+            &[RefNo::new(1, 1)],
+            &["EQUI".to_string()],
+        )
+        .expect_err("打不开的文件必须是 Err");
+        assert!(
+            format!("{error:#}").contains("aios-n2-no-such-db-file"),
+            "错误里要点名文件: {error:#}"
+        );
+    }
+
+    /// ams7741 真库文件：`AIOS_PROJAMS_7741_FILE`，默认取本机 AMS 工程里的那一份。
+    fn live_ams7741_file() -> std::path::PathBuf {
+        std::path::PathBuf::from(std::env::var("AIOS_PROJAMS_7741_FILE").unwrap_or_else(
+            |_| r"D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000\ams7741_0001".into(),
+        ))
+    }
+
+    /// 审核 N2 的真库门：ams7741 的会话 75 已经被 MERGE CHANGES 并掉，钉在它上面开库会失败。
+    /// 并行枚举要把这个失败当错误交回来。
+    ///
+    /// 只读文件：`AIOS_PROJAMS_7741_FILE`（默认 ams7741_0001）+ E3D 模板目录。
+    #[test]
+    #[ignore = "manual live: needs the real ams7741 DESI file and the E3D template directory"]
+    fn live_ams7741_merged_session_is_an_error_not_a_panic() {
+        use crate::fast_model::e3d_model_service::scan_index;
+
+        let file = live_ams7741_file();
+        let index = scan_index(&file, None).expect("scan index");
+        let error = enumerate_generation_roots_parallel(
+            &file,
+            75,
+            &index.db_type,
+            &index.roots,
+            &["EQUI".to_string()],
+        )
+        .expect_err("会话 75 不在链上，开库必须失败");
+        println!("ams7741 会话 75: {error:#}");
+    }
+
+    /// 审核 N4 的真库门：ams7741 是只有 20 条记录的小库，前沿凑不到并行宽度，整棵树由
+    /// 前沿展开阶段走完。串行与并行要逐字相等。
+    ///
+    /// 只读文件：`AIOS_PROJAMS_7741_FILE`（默认 ams7741_0001）+ E3D 模板目录。
+    #[test]
+    #[ignore = "manual live: needs the real ams7741 DESI file and the E3D template directory"]
+    fn live_ams7741_small_tree_enumeration_serial_matches_parallel() {
+        use crate::data_interface::direct_store::DirectSchema;
+        use crate::data_interface::e3d_collector::open_pinned_set;
+        use crate::data_interface::generation_root::resolve_delivery_unit_types;
+        use crate::fast_model::e3d_model_service::scan_index;
+
+        let file = live_ams7741_file();
+        let schema = DirectSchema::open_from_env().expect("E3D template directory");
+        let index = scan_index(&file, None).expect("scan index");
+        let sesno = e3d_io::ReadOnlyEngine::open(&file)
+            .expect("open 7741")
+            .session()
+            .sesno;
+        let set = open_pinned_set(&schema, &file, &index.db_type, sesno).expect("pin 7741");
+        let unit_types = resolve_delivery_unit_types(&[]);
+        let serial =
+            enumerate_generation_roots(&set, &index.roots, &unit_types).expect("serial roots");
+        let parallel = enumerate_generation_roots_parallel(
+            &file,
+            sesno,
+            &index.db_type,
+            &index.roots,
+            &unit_types,
+        )
+        .expect("parallel roots");
+        assert_eq!(
+            serial,
+            parallel,
+            "小树上并行枚举必须与串行逐字相等（根 {} 个）",
+            serial.len()
+        );
+        println!(
+            "ams7741 生成根枚举：sesno={sesno} worl_roots={} roots={}",
+            index.roots.len(),
+            serial.len()
+        );
     }
 }

@@ -20,6 +20,7 @@ const COMPONENT_F32: u32 = 5126;
 const COMPONENT_U32: u32 = 5125;
 const TARGET_ARRAY_BUFFER: u32 = 34962;
 const TARGET_ELEMENT_ARRAY_BUFFER: u32 = 34963;
+const MODE_LINES: u32 = 1;
 const MODE_TRIANGLES: u32 = 4;
 
 /// 把一份 [`PlantMesh`] 编成一个自包含的 GLB 字节串。
@@ -127,6 +128,72 @@ pub fn plant_mesh_to_glb(mesh: &PlantMesh) -> anyhow::Result<Vec<u8>> {
                 "attributes": attributes,
                 "indices": indices_accessor,
                 "mode": MODE_TRIANGLES,
+            }]
+        }],
+        "nodes": [{ "mesh": 0 }],
+        "scenes": [{ "nodes": [0] }],
+        "scene": 0,
+    });
+    let mut json_chunk = serde_json::to_vec(&document)?;
+    pad_to_4(&mut json_chunk, b' ');
+    pad_to_4(&mut bin, 0);
+
+    let total = 12 + 8 + json_chunk.len() + 8 + bin.len();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+    out.extend_from_slice(&GLB_VERSION.to_le_bytes());
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(&(json_chunk.len() as u32).to_le_bytes());
+    out.extend_from_slice(&CHUNK_JSON.to_le_bytes());
+    out.extend_from_slice(&json_chunk);
+    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    out.extend_from_slice(&CHUNK_BIN.to_le_bytes());
+    out.extend_from_slice(&bin);
+    debug_assert_eq!(out.len(), total);
+    Ok(out)
+}
+
+/// 将扁平世界系线段端点（`[x0, y0, z0, x1, y1, z1, ...]` mm）编为 glTF 2.0 `mode: 1 (LINES)` GLB。
+pub fn lines_to_glb(points: &[f32]) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(
+        !points.is_empty() && points.len() % 6 == 0,
+        "线段端点浮点长度 {} 必须非空且为 6 的倍数",
+        points.len()
+    );
+    let vertex_count = points.len() / 3;
+    let mut bin = Vec::with_capacity(points.len() * 4);
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for chunk in points.chunks_exact(3) {
+        for axis in 0..3 {
+            let v = chunk[axis];
+            anyhow::ensure!(v.is_finite(), "线段坐标包含非有限值");
+            min[axis] = min[axis].min(v);
+            max[axis] = max[axis].max(v);
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let document = json!({
+        "asset": { "version": "2.0", "generator": "gen-model lines→glb" },
+        "buffers": [{ "byteLength": bin.len() }],
+        "bufferViews": [{
+            "buffer": 0,
+            "byteOffset": 0,
+            "byteLength": bin.len(),
+            "target": TARGET_ARRAY_BUFFER,
+        }],
+        "accessors": [{
+            "bufferView": 0,
+            "componentType": COMPONENT_F32,
+            "count": vertex_count,
+            "type": "VEC3",
+            "min": [min[0], min[1], min[2]],
+            "max": [max[0], max[1], max[2]],
+        }],
+        "meshes": [{
+            "primitives": [{
+                "attributes": { "POSITION": 0 },
+                "mode": MODE_LINES,
             }]
         }],
         "nodes": [{ "mesh": 0 }],
@@ -341,5 +408,19 @@ mod tests {
         if seen == 0 {
             eprintln!("assets/meshes 下没有 1/2/3.mesh，跳过实物转换");
         }
+    }
+
+    #[test]
+    fn lines_to_glb_encodes_mode_lines_primitive_with_exact_bounds() {
+        let pts = [0.0f32, 1.0, 2.0, 10.0, 20.0, 30.0, -5.0, 0.0, 0.0, 5.0, 0.0, 0.0];
+        let glb = lines_to_glb(&pts).unwrap();
+        let (doc, bin) = split(&glb);
+        assert_eq!(doc["meshes"][0]["primitives"][0]["mode"], MODE_LINES);
+        assert_eq!(doc["accessors"][0]["count"], 4);
+        assert_eq!(doc["accessors"][0]["min"], json!([-5.0, 0.0, 0.0]));
+        assert_eq!(doc["accessors"][0]["max"], json!([10.0, 20.0, 30.0]));
+        assert_eq!(bin.len(), 4 * 12);
+        assert!(lines_to_glb(&[]).is_err());
+        assert!(lines_to_glb(&[0.0, 1.0, 2.0]).is_err());
     }
 }

@@ -261,7 +261,7 @@ impl SessionSets {
         let (file, db_type) = service
             .source_pin(dbnum)
             .map_err(|e| UnitVersionsError::new("SOURCE_NOT_FOUND", format!("{e:#}")))?;
-        let schema = DirectSchema::open_from_env()
+        let schema = DirectSchema::shared()
             .map_err(|e| UnitVersionsError::new("SOURCE_NOT_FOUND", format!("{e:#}")))?;
         let attlib_path = schema.template_dir().join("attlib.dat");
         let attlib = e3d_attlib::AttlibData::parse_file(&attlib_path).map_err(|e| {
