@@ -2497,16 +2497,20 @@ pub fn evaluate_attrs(
             }
             AttrRuleKind::EmptyVvOpeningHeightAboveFloor
             | AttrRuleKind::EmptyVvOpeningRequiresMesh => {
-                // 通风#8（#294）与 通风#22（#305）：编号 VV 且孔洞内无物项的结构孔洞
-                const OPEN_NOUNS: &[&str] =
-                    &["HOLE", "OPEN", "SLH", "FITT", "FIXI", "NBOX", "NCYL"];
+                // 通风#8（#294）与 通风#22（#305）/ #428：编号 VV 且孔洞内无物项的结构孔洞（含墙板负几何 NBOX/NCYL/NXTR 与实体套管 PFIT）
                 const STRUCT_IGNORE: &[&str] = &[
-                    "WALL", "GWALL", "CWALL", "STWALL", "FLOOR", "PANE", "HOLE", "OPEN", "SLH",
-                    "NBOX", "NCYL",
+                    "WALL", "GWALL", "CWALL", "STWALL", "FLOOR", "CFLOOR", "PANE", "HOLE", "OPEN",
+                    "SLH", "NBOX", "NCYL", "NXTR",
                 ];
                 let floors: Vec<&RoomItem> = entries
                     .iter()
-                    .filter(|e| matches!(e.noun.as_str(), "FLOOR" | "PANE"))
+                    .filter(|e| {
+                        matches!(e.noun.as_str(), "FLOOR" | "CFLOOR")
+                            || (e.noun == "PANE"
+                                && (e.aabb.maxs.x - e.aabb.mins.x) >= 1000.0
+                                && (e.aabb.maxs.y - e.aabb.mins.y) >= 1000.0
+                                && (e.aabb.maxs.z - e.aabb.mins.z) <= 1500.0)
+                    })
                     .collect();
                 // 预计算含 MESH 元件的 BRAN 集合（#305：51 mm 内有含 MESH 的 BRAN）
                 let mesh_brans: HashSet<RefU64> = entries
@@ -2517,12 +2521,14 @@ pub fn evaluate_attrs(
 
                 for open in entries
                     .iter()
-                    .filter(|e| OPEN_NOUNS.contains(&e.noun.as_str()))
+                    .filter(|e| is_solid_opening_entry(e, attrs))
                 {
+                    let jgobjbase = attrs.attr_string_of(open.refno, "JGOBJBASE");
                     let text = [
                         attrs.name_of(open.refno),
                         attrs.attr_string_of(open.refno, "SPREF"),
                         attrs.attr_string_of(open.refno, "DESC"),
+                        jgobjbase.clone(),
                     ]
                     .into_iter()
                     .flatten()
@@ -2532,10 +2538,14 @@ pub fn evaluate_attrs(
                     if !has_delimited_code(&text, "VV") && !text.contains("VV") {
                         continue;
                     }
-                    // 孔洞内无物项判定
+                    // 孔洞内无物项判定（兼认 CNPE 2016 JGOBJBASE「有物项」标记与三维实体相交）
+                    if jgobjbase.as_deref().is_some_and(|jg| jg.contains("有物项")) {
+                        continue;
+                    }
                     let occupied = entries.iter().any(|c| {
                         c.refno != open.refno
                             && !STRUCT_IGNORE.contains(&c.noun.as_str())
+                            && !is_solid_opening_entry(c, attrs)
                             && open.aabb.intersects(&c.aabb)
                     });
                     if occupied {
@@ -2702,10 +2712,10 @@ pub async fn run(
             )],
         ),
     };
-    let (entries, tree_state, ready) = {
+    let (mut entries, tree_state, ready) = {
         let tree = GLOBAL_AABB_TREE.read().await;
         let state = spatial_state::current_state();
-        let entries = if state.is_ready() {
+        let entries: Vec<RoomItem> = if state.is_ready() {
             let probe = Aabb::new(
                 Point::new(-WORLD_EXTENT, -WORLD_EXTENT, -WORLD_EXTENT),
                 Point::new(WORLD_EXTENT, WORLD_EXTENT, WORLD_EXTENT),
@@ -2724,6 +2734,18 @@ pub async fn run(
     };
     if !ready {
         extra_warnings.push(format!("空间树未就绪（{tree_state}），属性规则结果为空"));
+    } else {
+        let existing: HashSet<RefU64> = entries.iter().map(|e| e.refno).collect();
+        let neg_openings = super::load_negative_openings(Arc::clone(&attrs)).await;
+        for (refno, noun, aabb) in neg_openings.iter() {
+            if !existing.contains(refno) {
+                entries.push(RoomItem {
+                    refno: *refno,
+                    noun: noun.clone(),
+                    aabb: *aabb,
+                });
+            }
+        }
     }
     let config = AttrRuleConfig::default();
     let mut response = tokio::task::spawn_blocking(move || {
@@ -3466,5 +3488,58 @@ mod tests {
         assert_eq!(r.violation_total, 1);
         assert_eq!(r.violations[0].source_refno, RefU64(801).to_pdms_str());
         assert!((r.violations[0].measured_mm.unwrap() - 135.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn hvac_008_022_recognizes_nbox_and_pfit_openings_and_skips_jgobjbase_occupied_and_room_volu() {
+        let mut st = stub();
+        // NBOX 1：JGOBJBASE 标注「有物项」→ 即使无显式管道相交也跳过（不误判为空孔洞）
+        st.names.insert(RefU64(1), "/1RS03VV0045K".into());
+        st.attrs.insert(
+            (RefU64(1), "JGOBJBASE"),
+            "专业孔洞（有物项）（K）||矩形|600*600*1780".into(),
+        );
+
+        // NBOX 2：空 VV 结构孔洞，距下方真实 FLOOR 10 仅 1400 mm < 2000 mm（即使存在高 3600 mm 的房间正体积 PANE 11）
+        st.names.insert(RefU64(2), "/1RS03VV0001K".into());
+        st.attrs.insert(
+            (RefU64(2), "JGOBJBASE"),
+            "专业孔洞（无物项）（K）||矩形|600*600*300".into(),
+        );
+
+        // PFIT 3：VV 实体套管，距地面 2500 mm（hvac-008 通过），但 51 mm 内无含 MESH 的 BRAN（hvac-022 违规）
+        st.names.insert(RefU64(3), "/1RS03VV0004T".into());
+        st.attrs
+            .insert((RefU64(3), "JGOBJBASE"), "套管（T）|Φ300|圆形".into());
+
+        // 普通通风预埋件 PANE 4（虽名含 VV，但不是孔洞）→ 不纳入 hvac-008/022
+        st.names.insert(RefU64(4), "/1RS03VV0359P".into());
+        st.attrs
+            .insert((RefU64(4), "JGOBJBASE"), "标准埋件（P）|X|矩形|300*300*25".into());
+
+        let entries = vec![
+            item(10, "FLOOR", [-1000.0, -1000.0, -200.0], [6000.0, 6000.0, 0.0]),
+            // 高 3600 mm 的房间正体积 PANE 11 不得当成楼板
+            item(11, "PANE", [-1000.0, -1000.0, 0.0], [6000.0, 6000.0, 3600.0]),
+            item(1, "NBOX", [0.0, 0.0, 1200.0], [600.0, 300.0, 1800.0]),
+            item(2, "NBOX", [1500.0, 0.0, 1400.0], [2100.0, 300.0, 1700.0]),
+            item(3, "PFIT", [3000.0, 0.0, 2500.0], [3300.0, 300.0, 2800.0]),
+            item(4, "PANE", [4500.0, 0.0, 1000.0], [4800.0, 25.0, 1300.0]),
+        ];
+
+        let res = evaluate_attrs(
+            &RoomSemantics::default(),
+            &entries,
+            Some(&["hvac-008".into(), "hvac-022".into()]),
+            None,
+            &st,
+            &AttrRuleConfig::default(),
+        );
+        assert_eq!(res.results[0].checked_items, 2);
+        assert_eq!(res.results[0].violation_total, 1);
+        assert_eq!(res.results[0].violations[0].source_refno, RefU64(2).to_pdms_str());
+
+        assert_eq!(res.results[1].checked_items, 2);
+        assert_eq!(res.results[1].violation_total, 2);
     }
 }

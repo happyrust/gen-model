@@ -4438,6 +4438,183 @@ pub struct RunOptions {
     pub scope: Option<Vec<RefU64>>,
 }
 
+/// 采集墙/板构件名下的负几何孔洞（`NBOX` / `NCYL` / `NXTR`，#428）。
+/// `GLOBAL_AABB_TREE` 只收录正实体构件，孔洞类规则通过本入口补齐负几何的世界包围盒。
+pub(crate) async fn load_negative_openings(
+    attrs: Arc<dyn ElementAttributes>,
+) -> Arc<Vec<(RefU64, String, Aabb)>> {
+    static E3D_SVC: tokio::sync::OnceCell<Arc<crate::fast_model::e3d_model_service::E3dModelService>> =
+        tokio::sync::OnceCell::const_new();
+    static NEG_CACHE: tokio::sync::RwLock<Option<(usize, Arc<Vec<(RefU64, String, Aabb)>>)>> =
+        tokio::sync::RwLock::const_new(None);
+
+    const HOST_NOUNS: &[&str] = &[
+        "FLOOR", "CFLOOR", "WALL", "GWALL", "CWALL", "STWALL", "PANE", "PFIT", "FIXING", "FITT",
+        "SBFI",
+    ];
+    let hosts: Vec<RefU64> = {
+        let tree = GLOBAL_AABB_TREE.read().await;
+        if !spatial_state::current_state().is_ready() {
+            return Arc::new(Vec::new());
+        }
+        let probe = Aabb::new(
+            Point::new(-WORLD_EXTENT, -WORLD_EXTENT, -WORLD_EXTENT),
+            Point::new(WORLD_EXTENT, WORLD_EXTENT, WORLD_EXTENT),
+        );
+        tree.locate_intersecting_bounds(&probe)
+            .filter(|e| HOST_NOUNS.contains(&e.noun.as_str()))
+            .map(|e| e.refno)
+            .collect()
+    };
+    if hosts.is_empty() {
+        return Arc::new(Vec::new());
+    }
+    if let Some((cached_hosts, cached_items)) = NEG_CACHE.read().await.as_ref()
+        && *cached_hosts == hosts.len()
+    {
+        return Arc::clone(cached_items);
+    }
+
+    let Ok(svc) = E3D_SVC
+        .get_or_try_init(|| async {
+            crate::fast_model::e3d_model_service::E3dModelService::from_current()
+                .await
+                .map(Arc::new)
+        })
+        .await
+        .cloned()
+    else {
+        return Arc::new(Vec::new());
+    };
+
+    let host_len = hosts.len();
+    let computed = tokio::task::spawn_blocking(move || {
+        const NEG_NOUNS: &[&str] = &["NBOX", "NCYL", "NXTR"];
+        const SUB_CONTAINERS: &[&str] = &[
+            "SBFI", "CMPF", "TMPL", "PFIT", "FIXING", "FITT", "FLOOR", "CFLOOR",
+        ];
+        let mut neg_targets: Vec<(RefU64, String)> = Vec::new();
+        let mut seen: HashSet<RefU64> = HashSet::new();
+        for host in hosts {
+            for (child_ref, child_noun) in attrs.children_of(host) {
+                if NEG_NOUNS.contains(&child_noun.as_str()) {
+                    if seen.insert(child_ref) {
+                        neg_targets.push((child_ref, child_noun));
+                    }
+                } else if SUB_CONTAINERS.contains(&child_noun.as_str()) {
+                    for (sub_ref, sub_noun) in attrs.children_of(child_ref) {
+                        if NEG_NOUNS.contains(&sub_noun.as_str()) && seen.insert(sub_ref) {
+                            neg_targets.push((sub_ref, sub_noun));
+                        }
+                    }
+                }
+            }
+        }
+        if neg_targets.is_empty() {
+            return Vec::new();
+        }
+        let Some(first_dbnum) = neg_targets.iter().find_map(|(r, _)| attrs.dbnum_of(*r)) else {
+            return Vec::new();
+        };
+        let Ok(set) = svc.build_set(first_dbnum, None) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(neg_targets.len());
+        for (refno, noun) in neg_targets {
+            let r = e3d_io::refno::RefNo::new(refno.get_0() as i32, refno.get_1() as i32);
+            let Ok(el) = set.element(r) else {
+                continue;
+            };
+            let Some((lmin, lmax)) = negative_local_bounds(&el, &noun) else {
+                continue;
+            };
+            let Ok(world) = e3d_model::transform::world_matrix(&el) else {
+                continue;
+            };
+            if let Some(aabb) = transform_local_bounds(&world, lmin, lmax) {
+                out.push((refno, noun, aabb));
+            }
+        }
+        out
+    })
+    .await
+    .unwrap_or_default();
+
+    let arc = Arc::new(computed);
+    *NEG_CACHE.write().await = Some((host_len, Arc::clone(&arc)));
+    arc
+}
+
+fn negative_local_bounds(
+    el: &e3d_io::db_element::DbElement,
+    noun: &str,
+) -> Option<([f64; 3], [f64; 3])> {
+    match noun {
+        "NBOX" => {
+            let x = el.get_double("XLEN").ok().flatten()?;
+            let y = el.get_double("YLEN").ok().flatten()?;
+            let z = el.get_double("ZLEN").ok().flatten()?;
+            (x > 0.0 && y > 0.0 && z > 0.0)
+                .then_some(([-0.5 * x, -0.5 * y, -0.5 * z], [0.5 * x, 0.5 * y, 0.5 * z]))
+        }
+        "NCYL" => {
+            let d = el.get_double("DIAM").ok().flatten()?;
+            let h = el.get_double("HEIG").ok().flatten()?.abs();
+            (d > 0.0 && h > 0.0)
+                .then_some(([-0.5 * d, -0.5 * d, -0.5 * h], [0.5 * d, 0.5 * d, 0.5 * h]))
+        }
+        "NXTR" => {
+            let h = el.get_double("HEIG").ok().flatten()?;
+            if h.abs() <= 0.0 {
+                return None;
+            }
+            let mut min_x = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for lp in el.members().ok().unwrap_or_default() {
+                for vert in lp.members().ok().unwrap_or_default() {
+                    if let Ok(Some([vx, vy, _])) = vert.get_position("POS") {
+                        min_x = min_x.min(vx);
+                        max_x = max_x.max(vx);
+                        min_y = min_y.min(vy);
+                        max_y = max_y.max(vy);
+                    }
+                }
+            }
+            (min_x.is_finite() && max_x > min_x && max_y > min_y)
+                .then_some(([min_x, min_y, 0.0f64.min(h)], [max_x, max_y, 0.0f64.max(h)]))
+        }
+        _ => None,
+    }
+}
+
+fn transform_local_bounds(
+    world: &glam::DMat4,
+    lmin: [f64; 3],
+    lmax: [f64; 3],
+) -> Option<Aabb> {
+    let mut mins = [f32::INFINITY; 3];
+    let mut maxs = [f32::NEG_INFINITY; 3];
+    for &x in &[lmin[0], lmax[0]] {
+        for &y in &[lmin[1], lmax[1]] {
+            for &z in &[lmin[2], lmax[2]] {
+                let p = world.transform_point3(glam::DVec3::new(x, y, z));
+                if !p.is_finite() {
+                    return None;
+                }
+                mins[0] = mins[0].min(p.x as f32);
+                mins[1] = mins[1].min(p.y as f32);
+                mins[2] = mins[2].min(p.z as f32);
+                maxs[0] = maxs[0].max(p.x as f32);
+                maxs[1] = maxs[1].max(p.y as f32);
+                maxs[2] = maxs[2].max(p.z as f32);
+            }
+        }
+    }
+    Some(Aabb::new(mins.into(), maxs.into()))
+}
+
 /// 全量跑规则（AABB 口径），即 [`run_with`] 的缺省选项。
 pub async fn run(ids: Option<Vec<String>>, attrs: Arc<dyn ElementAttributes>) -> RuleCheckResponse {
     run_with(ids, attrs, RunOptions::default()).await
@@ -4462,12 +4639,12 @@ pub async fn run_with(
     };
 
     // 树上只读一次：把本批规则用到的 noun 条目全捞出来，树的读锁随即释放。
-    let (entries, tree_state, ready) = {
+    let wanted_nouns = all_nouns(&rules);
+    let (mut entries, tree_state, ready) = {
         let tree = GLOBAL_AABB_TREE.read().await;
         let state = spatial_state::current_state();
         let entries = if state.is_ready() {
-            let nouns = all_nouns(&rules);
-            collect_tree_entries(&tree, nouns.as_ref())
+            collect_tree_entries(&tree, wanted_nouns.as_ref())
         } else {
             Vec::new()
         };
@@ -4475,6 +4652,23 @@ pub async fn run_with(
     };
     if !ready {
         warnings.push(format!("空间树未就绪（{tree_state}），结果为空"));
+    } else if wanted_nouns.as_ref().is_none_or(|set| {
+        set.contains("NBOX") || set.contains("NCYL") || set.contains("NXTR")
+    }) {
+        let existing: HashSet<RefU64> = entries.iter().map(|e| e.refno).collect();
+        let neg_openings = load_negative_openings(Arc::clone(&attrs)).await;
+        for (refno, noun, aabb) in neg_openings.iter() {
+            if !existing.contains(refno)
+                && wanted_nouns.as_ref().is_none_or(|set| set.contains(noun))
+            {
+                entries.push(Item {
+                    refno: *refno,
+                    noun: noun.clone(),
+                    aabb: *aabb,
+                    bran_hint: None,
+                });
+            }
+        }
     }
 
     // 隐式管身并集盒：任一规则的源、目标或全物项对撞需要时读库。

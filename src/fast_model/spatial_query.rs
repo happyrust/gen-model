@@ -445,6 +445,10 @@ pub trait ElementAttributes: Send + Sync {
     fn ancestor_of_noun(&self, _refno: RefU64, _noun: &str) -> Option<(RefU64, String)> {
         None
     }
+    /// 直接子元素 `(refno, uppercase_noun)` 列表；用于采集墙板名下未入正体空间树的负几何孔洞（#428）。
+    fn children_of(&self, _parent: RefU64) -> Vec<(RefU64, String)> {
+        Vec::new()
+    }
 }
 
 /// `NamedAttrValue` → 属性原文。标量类与三维坐标/浮点参数向量格式化为字符串（`POSS`/`POSE`/`ORI`/`PARA` 等），
@@ -539,6 +543,17 @@ impl ElementAttributes for DirectTreeService {
                     },
                 )
             })
+    }
+
+    fn children_of(&self, parent: RefU64) -> Vec<(RefU64, String)> {
+        DirectTreeService::children(self, parent)
+            .map(|nodes| {
+                nodes
+                    .into_iter()
+                    .map(|n| (n.refno.refno(), n.noun.trim().to_ascii_uppercase()))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 }
 
