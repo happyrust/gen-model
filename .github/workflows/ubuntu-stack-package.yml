@@ -152,6 +152,8 @@ jobs:
 
       - name: Build plant3d-web frontend (www)
         working-directory: plant3d-web
+        env:
+          NODE_OPTIONS: "--max-old-space-size=6144"
         run: |
           set -euo pipefail
           npm ci
