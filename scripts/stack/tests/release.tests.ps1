@@ -547,3 +547,29 @@ Test '部件表里 stack 的版本：说明文件里手填的旧版本号不算�
     Assert-Equal $r.Manifest.entry.version $stack.version '和 entry.version 一致'
     Assert-True ($r.Text.Contains('0.0.0-stale')) '说明文件里写错的版本号在输出里点出来'
 }
+
+Test 'frontend_version 只核对不改写：和前端产物的 version.json 对不上就不出包；对得上就原样带上，前端部件的版本和提交取自 version.json' {
+    $versionText = '{"version":"0.2.10","commit":"abc1234def5678","buildDate":"2026-11-30T08:00:00.000Z"}'
+    $fake = New-FakeRelease
+    Write-TestFile (Join-Path $fake.Src 'www\version.json') $versionText
+    $fake.Spec['frontend_version'] = [ordered]@{ version = '0.2.13'; commit = 'abc1234'; buildDate = '2026-11-30T08:00:00.000Z' }
+    $r = Invoke-Release $fake
+    Assert-True ($r.Code -ne 0) "版本号对不上时不出包（它说：$($r.Text)）"
+    Assert-True ($r.Text.Contains('package.json')) '输出里点明前端的版本号以 package.json 为准'
+
+    $fake = New-FakeRelease
+    Write-TestFile (Join-Path $fake.Src 'www\version.json') $versionText
+    $fake.Spec['frontend_version'] = [ordered]@{ version = '0.2.10'; commit = 'abc9999' }
+    $r = Invoke-Release $fake
+    Assert-True ($r.Code -ne 0) "提交号对不上时不出包（它说：$($r.Text)）"
+
+    $fake = New-FakeRelease
+    Write-TestFile (Join-Path $fake.Src 'www\version.json') $versionText
+    $fake.Spec['frontend_version'] = [ordered]@{ version = '0.2.10'; commit = 'abc1234' }
+    $r = Invoke-Release $fake
+    Assert-Equal 0 $r.Code "对得上时照常出包（它说：$($r.Text)）"
+    Assert-Equal (Get-RelHash (Join-Path $fake.Src 'www\version.json')) (Get-RelHash (Join-Path $r.Stage 'www\version.json')) 'version.json 原样带上，没有被改写'
+    $frontend = @($r.Manifest.components | Where-Object { $_.id -eq 'frontend' })[0]
+    Assert-Equal '0.2.10' $frontend.version '前端部件的版本取自 version.json（说明文件里写的是 0.0.1）'
+    Assert-Equal 'abc1234def5678' $frontend.commit '前端部件的提交取自 version.json'
+}
