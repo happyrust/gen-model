@@ -36,7 +36,15 @@
   "backend_config_keep_keys": ["v_user", "v_password"],
   "_comment_backend_resource_files": "backend_resource_files（可以不写）：sources.backend_resource 根下要带进包的文件，放在包里的 resource\\ 根下，入口起后端之前拷进后端的工作目录。缺省是 PBS 重建要的两张配置表；缺一张不出包；写成空数组 = 一张不带。",
   "backend_resource_files": ["ssc_level.xlsx", "专业分类.xlsx"],
-  "rs_server_resource_exclude": ["HOLE_RECORD\\*.json", "metadata_archive\\*", "threed_blueprint\\*"],
+  "rs_server_resource_exclude": [
+    "HOLE_RECORD\\*.json",
+    "metadata_archive\\*",
+    "threed_blueprint\\*",
+    "【元数据】计划安排*.xlsx",
+    "20220614-SSC房间下组织结构.pdf",
+    "化工元数据导入测试.xlsx"
+  ],
+  "rs_server_resource_required": ["布置密码本-新元数据标准映射.xlsx", "公称直径对照表.txt"],
   "_comment_rs_server_plant_ui": "rs_server_plant_ui（可以不写，缺省 true）：带 rs-server 时，从 sources.plant_ui_web 把 pkg/、virtual-hole/ 另拷一份到 rs-server/web/，rs-server 在根路径上提供 plant-ui 网页版要用它（包大约多 91 MB）。plant_ui_web 里没有 pkg/rs-plant.js 时出包失败。写 false 不带这一份，入口起 rs-server 时借后端那份 web/。带 rs-server 的包里，这份网页包还必须认启动配置里的 assets_url（脚本看 pkg/rs-plant_bg.wasm 里有没有这个字段名；rs_server_plant_ui 写不写 false 都查）：不认的是旧包，rs-server 提供的 plant-ui 里三维网格出不来，出包失败。确实要带旧包出，另写 allow_plant_ui_without_assets_url: true。",
   "rs_server_plant_ui": true,
   "frontend_exclude": ["incremental-demo\\*", "dimension-kernel-demo.html", "dimension-perf.html", "pms-review-simulator.html", "test-parquet-7997.html"],

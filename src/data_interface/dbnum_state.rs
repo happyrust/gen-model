@@ -792,6 +792,21 @@ fn render_legacy_applied_migration(protected: &[u32]) -> String {
     )
 }
 
+/// 剥离 Windows `canonicalize()` 产生的长路径前缀（`\\?\D:\…` → `D:\…`、`\\?\UNC\srv\share` → `\\srv\share`），
+/// 避免登记行写入 `\\?\` 后被后续扫描误判成 `PathMigrated`。
+pub(crate) fn normalize_stored_file_path(path: &str) -> String {
+    if path
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\?\unc\"))
+    {
+        format!(r"\\{}", &path[8..])
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
+}
+
 /// Classify one observed file for one `dbnum` against its stored state.
 ///
 /// Returns `Some(anomaly)` when there is something to report/handle, `None` when
@@ -1626,6 +1641,7 @@ impl DbnumState {
             }
         }
 
+        let normalized_observed_path = normalize_stored_file_path(&obs.file_path);
         let anomaly = check_file_against_state(
             prior
                 .as_ref()
@@ -1637,7 +1653,7 @@ impl DbnumState {
                 .filter(|s| !s.is_empty()),
             prior.as_ref().map(|s| s.applied_sesno).unwrap_or(0),
             &obs.db_type,
-            &obs.file_path,
+            &normalized_observed_path,
             obs.file_latest_sesno,
         );
         // 回退卡要说的是两条保存的时刻（plant-ui ADR-0019 Q6）。判据函数给不出它们，
@@ -1654,7 +1670,7 @@ impl DbnumState {
                 applied_sesno,
                 file_latest_sesno_time: crate::data_interface::manual_update::session_time_rfc3339(
                     &obs.project,
-                    std::path::Path::new(&obs.file_path),
+                    std::path::Path::new(&normalized_observed_path),
                     file_latest_sesno,
                 ),
                 applied_sesno_time: prior
@@ -1790,7 +1806,7 @@ impl DbnumState {
             owner_project = escape_surql_str(&obs.project),
             db_type = escape_surql_str(&obs.db_type),
             file_name = escape_surql_str(&obs.file_name),
-            file_path = escape_surql_str(&obs.file_path),
+            file_path = escape_surql_str(&normalize_stored_file_path(&obs.file_path)),
             file_size = obs.file_size,
             file_latest_sesno = obs.file_latest_sesno,
         );
@@ -3181,5 +3197,56 @@ mod legacy_model_watermark_seed_tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("1 个已有模型投影的库") && lines[0].contains("8000@26"));
         assert!(lines[1].contains("1 个库数据在、模型一行没有") && lines[1].contains("8002"));
+    }
+
+    #[tokio::test]
+    async fn normalize_stored_file_path_strips_verbatim_and_avoids_false_migration() {
+        assert_eq!(
+            normalize_stored_file_path(r"\\?\D:\ams\ams7997_0001"),
+            r"D:\ams\ams7997_0001"
+        );
+        assert_eq!(
+            normalize_stored_file_path(r"\\?\UNC\srv\share\ams7997_0001"),
+            r"\\srv\share\ams7997_0001"
+        );
+        assert_eq!(
+            normalize_stored_file_path(r"\\?\unc\srv\share\ams7997_0001"),
+            r"\\srv\share\ams7997_0001"
+        );
+
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("normalize_path").use_db("test").await.unwrap();
+        let obs_verbatim = FileObservation {
+            dbnum: 7997,
+            project: "AvevaMarineSample".into(),
+            db_type: "DESI".into(),
+            file_name: "ams7997_0001".into(),
+            file_path: r"\\?\D:\ams\ams000\ams7997_0001".into(),
+            file_size: 4096,
+            file_latest_sesno: 10,
+            file_modified_at: None,
+        };
+        let v1 = DbnumState::classify_scan_on(&db, &obs_verbatim)
+            .await
+            .unwrap();
+        assert!(v1.anomaly.is_none());
+        DbnumState::record_observation_on(&db, &obs_verbatim, &v1)
+            .await
+            .unwrap();
+        let stored = DbnumState::read_on(&db, 7997).await.unwrap().unwrap();
+        assert_eq!(stored.file_path, r"D:\ams\ams000\ams7997_0001");
+
+        let obs_plain = FileObservation {
+            file_path: r"D:\ams\ams000\ams7997_0001".into(),
+            ..obs_verbatim
+        };
+        let v2 = DbnumState::classify_scan_on(&db, &obs_plain)
+            .await
+            .unwrap();
+        assert!(
+            v2.anomaly.is_none(),
+            "剥离 \\\\?\\ 后后续普通路径不应触发 PathMigrated: {:?}",
+            v2.anomaly
+        );
     }
 }
