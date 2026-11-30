@@ -16,6 +16,8 @@ Test '归类：一致 / 新库在启动 / 等初始化 / 有数据没记录 / �
         @{ Want = 'unknown'; Json = '{"status":"ok","storage_version":null}' }
         @{ Want = 'ok'; Json = '{"storage_version":{"expected":1,"stored":1,"caught_up":true,"upgrade":{"state":"idle"}},"initialization":{"status":"model_ready","model_ready":true}}' }
         @{ Want = 'starting'; Json = '{"storage_version":{"expected":1,"stored":null,"caught_up":false,"upgrade":{"state":"idle"}},"initialization":{"status":"discovering","model_ready":false}}' }
+        @{ Want = 'starting'; Json = '{"storage_version":{"expected":1,"stored":null,"caught_up":false,"upgrade":{"state":"idle"}},"initialization":{"status":"running","data_ready":false,"model_ready":false,"startup_reconcile_pending":true}}' }
+        @{ Want = 'starting'; Json = '{"storage_version":{"expected":1,"stored":null,"caught_up":false,"upgrade":{"state":"idle"}},"initialization":{"status":"ready","data_ready":true,"model_ready":false,"startup_reconcile_pending":true}}' }
         @{ Want = 'starting'; Json = '{"storage_version":{"expected":1,"stored":null,"caught_up":false,"upgrade":{"state":"idle"}}}' }
         @{ Want = 'awaiting-model'; Json = '{"storage_version":{"expected":1,"stored":null,"caught_up":false,"upgrade":{"state":"idle"}},"initialization":{"status":"model_running","data_ready":true,"model_ready":false},"watch_dbnums":[7352]}' }
         @{ Want = 'awaiting-model'; Json = '{"storage_version":{"expected":1,"stored":null,"caught_up":false,"upgrade":{"state":"idle"}},"initialization":{"status":"running","data_ready":false,"model_ready":false}}' }

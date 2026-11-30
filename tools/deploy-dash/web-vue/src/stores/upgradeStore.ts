@@ -195,7 +195,7 @@ export const useUpgradeStore = defineStore('upgrade', () => {
     newSha: { text: '--', tone: '' } as CmpField,
     sourceTitle: '新版本从哪来：从本机选文件上传、填服务器路径，或选择另一台服务器对比版本',
     pickHidden: false,
-    pickText: '选择本地程序或 .zip',
+    pickText: '选择本地程序或压缩包（.zip / .tar.gz）',
     feHidden: false,
     relHidden: true,
     clearHidden: false,
@@ -1268,7 +1268,7 @@ export const useUpgradeStore = defineStore('upgrade', () => {
         const u8 = total === 0 ? new Uint8Array(0) : new Uint8Array(await file.slice(off, end).arrayBuffer());
         const fin = end >= total ? 1 : 0;
         const rst = first ? 1 : 0;
-        const wantSha = (fin && !/\.zip$/i.test(file.name) && localCmp.artifact && localCmp.artifact.sha256)
+        const wantSha = (fin && !/\.(zip|tar\.gz|tgz)$/i.test(file.name) && localCmp.artifact && localCmp.artifact.sha256)
           ? `&sha256=${encodeURIComponent(localCmp.artifact.sha256)}`
           : '';
         const qs = `service=${encodeURIComponent(svc)}&rel_path=${encodeURIComponent(file.name)}&offset=${off}&total=${total}&reset=${rst}&finalize=${fin}${wantSha}`;

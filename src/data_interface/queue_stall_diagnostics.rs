@@ -57,13 +57,11 @@ fn inspect_and_record(state: &mut WatchState, directory: &Path) {
     let (worker_alive, worker_idle_secs) = crate::data_interface::batch_worker::worker_liveness();
     let initialization =
         crate::data_interface::initialization_phase::InitializationCoordinator::global().snapshot();
+    let rows = scheduler.snapshot();
+    let has_running_row = rows.iter().any(|row| row.state == "running");
     let mut active = HashSet::new();
 
-    for row in scheduler
-        .snapshot()
-        .into_iter()
-        .filter(|row| row.state != "running")
-    {
+    for row in rows.into_iter().filter(|row| row.state != "running") {
         let key = row_key(&row);
         active.insert(key.clone());
         let first_seen = *state.first_seen.entry(key.clone()).or_insert(now_secs);
@@ -87,7 +85,11 @@ fn inspect_and_record(state: &mut WatchState, directory: &Path) {
             auto_work_armed,
             data_incremental,
             worker_alive,
+            has_running_row,
         );
+        if reasons.is_empty() {
+            continue;
+        }
         let record = json!({
             "event": "queue_stall",
             "at": now.to_rfc3339(),
@@ -141,6 +143,7 @@ fn classify(
     auto_work_armed: bool,
     data_incremental: bool,
     worker_alive: bool,
+    has_running_row: bool,
 ) -> Vec<String> {
     let mut reasons = Vec::new();
     if paused {
@@ -161,7 +164,8 @@ fn classify(
     if !worker_alive {
         reasons.push("worker_not_alive".to_string());
     }
-    if reasons.is_empty() {
+    // 单消费者模式下已有批次正常执行时，后续 queued 行只是排队等待，不应误判为未认领。
+    if reasons.is_empty() && !(has_running_row && row.state == "queued") {
         reasons.push("dispatcher_not_claiming_eligible_row".to_string());
     }
     reasons
@@ -216,7 +220,7 @@ mod tests {
 
     #[test]
     fn stall_reason_explains_every_closed_dispatch_gate() {
-        let reasons = classify(&row("held", Some("catalogue")), true, false, false, false);
+        let reasons = classify(&row("held", Some("catalogue")), true, false, false, false, false);
         assert_eq!(
             reasons,
             [
@@ -229,8 +233,16 @@ mod tests {
             ]
         );
         assert_eq!(
-            classify(&row("queued", None), false, true, true, true),
+            classify(&row("queued", None), false, true, true, true, false),
             ["dispatcher_not_claiming_eligible_row"]
+        );
+        assert!(
+            classify(&row("queued", None), false, true, true, true, true).is_empty(),
+            "有其他批次正常执行中时，queued 行只是在排队，不应报未认领停滞"
+        );
+        assert_eq!(
+            classify(&row("queued", None), false, true, true, false, true),
+            ["worker_not_alive"]
         );
     }
 

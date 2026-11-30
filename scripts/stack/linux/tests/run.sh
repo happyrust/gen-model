@@ -56,10 +56,12 @@ printf '[s]\nk =\n' >"$WORK/e5.toml";            contains '等号后面没有值
 run_stack help;                 check 'help 退出码 0' 0 "$CODE"; contains 'help 里有单个服务的命令' 'start <服务>' "$OUT"
 run_stack;                      check '不带命令就是 help' 0 "$CODE"
 run_stack bogus;                check '不认识的命令：退出码 2' 2 "$CODE"; contains '不认识的命令：说出来' '不认识的命令「bogus」' "$OUT"
-run_stack init;                 check 'init 还没有：退出码 2' 2 "$CODE"; contains 'init 还没有：说出来' '还没有「init」' "$OUT"
+run_stack init;                 check 'init 不带库号：退出码 2' 2 "$CODE"; contains 'init 不带库号：提示用法' '要初始化哪几个库' "$OUT"
+run_stack init abc;             check 'init 非正整数库号：退出码 2' 2 "$CODE"; contains 'init 非正整数库号：报不认识参数' '不认识的参数：abc' "$OUT"
+run_stack watch;                check 'watch 还没有：退出码 2' 2 "$CODE"; contains 'watch 还没有：说出来' '还没有「watch」' "$OUT"
 run_stack start;                check 'start 不带服务名：退出码 2' 2 "$CODE"; contains 'start 不带服务名：说出来' '后面要跟一个服务名' "$OUT"
 run_stack stop nope;            check '不认识的服务名：退出码 2' 2 "$CODE"; contains '不认识的服务名：说出来' '不认识的服务名「nope」' "$OUT"
-run_stack restart rs_server;    check 'rs-server 还没接：退出码 2' 2 "$CODE"
+run_stack restart rs-server -Config "$WORK/missing.toml"; check 'rs-server 服务名被接受（缺配置报退出码 2）' 2 "$CODE"; contains 'rs-server 缺配置提示' '找不到配置文件' "$OUT"
 run_stack up backend;           check 'up 后面多了东西：退出码 2' 2 "$CODE"; contains 'up 后面多了东西：说出来' '不认识的参数：backend' "$OUT"
 run_stack status -Bogus;        check '不认识的参数：退出码 2' 2 "$CODE"
 run_stack doctor -Config "$WORK/missing.toml"; check '配置文件不在：退出码 2' 2 "$CODE"; contains '配置文件不在：说出来' '找不到配置文件' "$OUT"
@@ -99,7 +101,7 @@ bad_config '不认识的键' 's/^name = "P"/nmae = "P"/' '配置第 3 行：[pro
 bad_config '缺必填的键' '/^e3d_root/d' '配置里缺 [project] e3d_root'
 bad_config '端口写成了字符串' 's/^port = 8009/port = "8009"/' '[database] port 要写成整数'
 bad_config 'E3D 版本不认识' 's/e3d31/e3d99/' 'e3d_version 只能是 e3d31 或 e3d210'
-bad_config '开着 rs-server' 's/^enabled = false/enabled = true/' '还没有接 rs-server'
+bad_config '开着 rs-server 但缺必填项' 's/^enabled = false/enabled = true/' '配置里缺 [rs_server] exe'
 bad_config '前端不是 nginx' 's/^kind = "nginx"/kind = "vite-dev"/' '只支持 [frontend] kind = "nginx"'
 bad_config '值没加引号' 's/^name = "P"/name = P/' '配置第 3 行：'
 
@@ -219,6 +221,192 @@ check '补空格：超宽时至少留一个空格' '服务 |' "$(pad 服务 2)|"
 ROOT=/opt/stack
 under_root /opt/stack/bin/x; check '在运行目录下面' 0 "$?"
 under_root /opt/stack2/bin/x; check '名字只是开头相同的目录不算' 1 "$?"
+
+# ─────────────────────────── 低内存与无交换区自动配额 ───────────────────────────
+
+LOGS_DIR="$WORK/logs"; TMP_DIR="$WORK/tmp"; PRIVATE_TEMP=false
+BACKEND_EXE=/opt/stack/bin/aios-database; BACKEND_WORK=/opt/stack/work/backend
+BACKEND_CONFIG=/opt/stack/work/backend/DbOption.toml; BACKEND_SCHEMA=/opt/stack/schema; BACKEND_PLANT_UI=/opt/stack/web
+
+cat >"$WORK/mem-15g-noswap" <<'MEM'
+MemTotal:       15810012 kB
+MemAvailable:    6291456 kB
+SwapTotal:             0 kB
+MEM
+cat >"$WORK/mem-16g-swap" <<'MEM'
+MemTotal:       16777216 kB
+MemAvailable:   12582912 kB
+SwapTotal:       8388608 kB
+MEM
+cat >"$WORK/mem-64g-swap" <<'MEM'
+MemTotal:       67108864 kB
+MemAvailable:   50331648 kB
+SwapTotal:      16777216 kB
+MEM
+
+CFG=()
+STACK_MEMINFO_FILE="$WORK/mem-15g-noswap" service_spec backend
+env_blob=$(printf '%s\n' "${SPEC_ENV[@]}")
+contains '低内存无 swap：自动注入 RAYON_NUM_THREADS=2' 'RAYON_NUM_THREADS=2' "$env_blob"
+contains '低内存无 swap：自动注入 MALLOC_ARENA_MAX=2' 'MALLOC_ARENA_MAX=2' "$env_blob"
+contains '低内存无 swap：自动注入 AIOS_MODEL_READ_CONNECTIONS=2' 'AIOS_MODEL_READ_CONNECTIONS=2' "$env_blob"
+contains '低内存无 swap：提示含内存与无交换区原因' '物理内存 15.1 GB，无交换区' "$AUTO_MEM_NOTE"
+
+CFG=([backend.env.RAYON_NUM_THREADS]=6)
+STACK_MEMINFO_FILE="$WORK/mem-16g-swap" service_spec backend
+env_blob=$(printf '%s\n' "${SPEC_ENV[@]}")
+check '用户覆盖单个键：RAYON_NUM_THREADS 只出现一次且取用户值' 'RAYON_NUM_THREADS=6' "$(printf '%s\n' "$env_blob" | grep '^RAYON_NUM_THREADS=')"
+contains '用户覆盖单个键：未覆盖的键仍自动注入' 'MALLOC_ARENA_MAX=2' "$env_blob"
+check '用户覆盖单个键：提示只列自动注入的两个键' '低内存/无交换区保护（物理内存 16.0 GB）：自动设 MALLOC_ARENA_MAX=2 AIOS_MODEL_READ_CONNECTIONS=2（可在 [backend.env] 覆盖）' "$AUTO_MEM_NOTE"
+
+CFG=([backend.env.RAYON_NUM_THREADS]=8 [backend.env.MALLOC_ARENA_MAX]=4 [backend.env.AIOS_MODEL_READ_CONNECTIONS]=6)
+STACK_MEMINFO_FILE="$WORK/mem-15g-noswap" service_spec backend
+check '用户显式配齐三项：不再输出自动保护提示' '' "$AUTO_MEM_NOTE"
+
+CFG=()
+STACK_MEMINFO_FILE="$WORK/mem-64g-swap" service_spec backend
+env_blob=$(printf '%s\n' "${SPEC_ENV[@]}")
+check '大内存有交换区：不注入自动配额' '' "$(printf '%s\n' "$env_blob" | grep -E '^(RAYON_NUM_THREADS|MALLOC_ARENA_MAX|AIOS_MODEL_READ_CONNECTIONS)=' || true)"
+check '大内存有交换区：无自动保护提示' '' "$AUTO_MEM_NOTE"
+
+# ─────────────────────────── 房间模型、库版本、rooms-rebuild 与 init ───────────────────────────
+
+room_kind '{"queue_paused":true,"room_build":{"resident":{"status":"ready","phase":"complete","generation":"g1","rooms":215,"panels_ready":230,"registered_panels":230,"problems":[],"progress":{"phase":"idle","edge_recompute_in_flight":false,"dbnums_done":29,"dbnums_total":29,"panels_done":230,"panels_total":230}},"alignment_debt":{"owed_dbnums":[{"dbnum":7997}]},"reinit":{"state":"succeeded","stage":"done","started_at":"2026-11-30T10:00:00.123456Z","duration_ms":166000,"clear_committed":true,"generate":{"rooms":215,"panels":230,"funnel":{"candidates":63632,"keyword_hits":420,"compliant":215}},"recompute":{"targets":29,"failed":0,"libraries":[]}}}}'
+check '房间状态：就绪字段与欠账库解析正确' 'true|ready|215|230/230|7997|true|true' "$R_PRESENT|$R_STATUS|$R_ROOMS|$R_PANELS_READY/$R_PANELS_TOTAL|$R_OWED|$R_QUEUE_PAUSED|$R_REINIT_KNOWN"
+check '房间 JSON：12 个字段与 stack.ps1 对齐' 'ready|215|230|230|false|[7997]' "$(printf '%s' "$R_JSON" | "$JQ" -r '[.status, .rooms, .panels_ready, .registered_panels, .edge_recompute_in_flight, (.owed_dbnums | tojson)] | map(tostring) | join("|")')"
+check '房间重建结果摘要：千分位与分秒格式对齐' '215 间房、230 块面板、重算 29 个库、用时 2 分 46 秒' "$(format_reinit_result "$R_REINIT_JSON")"
+
+room_kind '{"room_build":{"resident":{"status":"loading","phase":"complete","progress":{"phase":"panel-generate","panels_done":80,"panels_total":230,"edge_recompute_in_flight":false}}}}'
+check '房间重建阶段：panel-generate 带面板进度' 'panel-generate 面板 80/230' "$(format_room_stage '')"
+
+fail_rec='{"state":"failed","error":"磁盘空间不足","cleared":true,"libraries_failed":2,"failed_libraries":["7997（写入失败）","8000"],"startup_error":""}'
+contains '房间重建失败摘要：包含原因、失败库与自动补齐提示' '房间模型重建失败：磁盘空间不足。没算成的库：7997（写入失败）、8000。房间数据已经清掉、没有补齐。' "$(format_reinit_failure "$fail_rec")"
+
+storage_version_kind '{"storage_version":{"caught_up":true,"stored":7,"expected":7},"initialization":{"model_ready":true,"status":"ready"}}'
+check '库版本：一致为 ok' 'ok|true|库里的版本记录：7；程序要的：7' "$SV_KIND|$SV_CAUGHT_UP|$SV_TEXT"
+
+storage_version_kind '{"storage_version":{"caught_up":false,"stored":null,"expected":7},"initialization":{"model_ready":false,"status":"ready"},"room_build":{"resident":{"status":"blocked","reason":"缺房间配置"}}}'
+check '库版本：房间被挡时改判为 room-blocked' 'room-blocked' "$SV_KIND"
+contains '库版本：room-blocked 原因带出' '房间参照模型初始化未通过（缺房间配置）' "$SV_TEXT"
+
+storage_version_kind '{"storage_version":{"caught_up":false,"stored":null,"expected":7},"initialization":{"model_ready":false,"status":"discovering"},"room_build":{"resident":{"status":"loading","phase":"source-snapshot"}}}'
+check '库版本：房间加载中改判为 room-loading' 'room-loading' "$SV_KIND"
+
+# 用假 HTTP 验证 cmd_init（暂停队列时自动恢复出队、完成后暂停回去；有缺口未带 -AllowDegradedRooms 拒绝）与 cmd_rooms_rebuild
+PROJECT_FOLDER='AvevaMarineSample'; PROTECT_PORTS=''; BACKEND_PORT=28022; BACKEND_URL='http://127.0.0.1:28022'
+T_STORAGE_VER=10; T_INIT=10; LOG_FILE=''
+POST_CALLS=()
+MOCK_MODE=degraded
+eval "$(declare -f service_health | sed '1s/^service_health/real_service_health/')"
+service_health() { H_OK=1; H_REASON=''; H_JSON='{"status":"ok","mode":"normal"}'; return 0; }
+http_get() {
+    HTTP_STATUS=200; HTTP_ERROR=''
+    case "$1" in
+        */api/v1/dbnums)
+            if [[ "$MOCK_MODE" == init_ok_done ]]; then
+                HTTP_BODY='{"dbnums":[{"dbnum":7997,"initialized":true,"applied_sesno":12,"file_latest_sesno":12,"model_verdict":"ok","model_source":"db"}]}'
+            else
+                HTTP_BODY='{"dbnums":[{"dbnum":7997,"initialized":false,"applied_sesno":0,"file_latest_sesno":12,"model_verdict":"missing","model_source":"direct"}]}'
+            fi ;;
+        */api/v1/health)
+            if [[ "$MOCK_MODE" == degraded ]]; then
+                HTTP_BODY='{"status":"ok","queue_paused":true,"room_build":{"resident":{"status":"degraded","rooms":210,"panels_ready":220,"registered_panels":230,"problems":["库 8001 缺面板"]}}}'
+            elif [[ "$MOCK_MODE" == rebuild_lost ]]; then
+                HTTP_BODY='{"status":"ok","room_build":{"resident":{"status":"ready","rooms":215,"panels_ready":230,"registered_panels":230},"reinit":null}}'
+            else
+                HTTP_BODY='{"status":"ok","queue_paused":true,"model_cache":{"write_behind":{"pending_unique_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":215,"panels_ready":230,"registered_panels":230,"problems":[]},"alignment_debt":{"owed_dbnums":[]},"reinit":{"state":"succeeded","stage":"done","started_at":"2026-11-30T11:00:00Z","duration_ms":2000,"clear_committed":true,"generate":{"rooms":215,"panels":230},"recompute":{"targets":2,"failed":0,"libraries":[]}}}}'
+            fi ;;
+        */api/v1/queue) HTTP_BODY='{"rows":[]}' ;;
+        */api/v1/tasks*) HTTP_BODY='{"tasks":[]}' ;;
+    esac
+    return 0
+}
+http_post() {
+    POST_CALLS+=("$1|$2")
+    HTTP_STATUS=200; HTTP_ERROR=''; HTTP_BODY='{"enqueued":[{"dbnum":7997}],"blocked":[],"warnings":[]}'
+    [[ "$1" == */api/v1/update/execute ]] && MOCK_MODE=init_ok_done
+    return 0
+}
+
+OUT=$( ( MOCK_MODE=degraded; cmd_init false 7997 ) 2>&1 ); CODE=$?
+check 'cmd_init：房间有缺口未加 -AllowDegradedRooms 时退出码 4' 4 "$CODE"
+contains 'cmd_init：提示加 -AllowDegradedRooms' '-AllowDegradedRooms' "$OUT"
+
+POST_CALLS=(); MOCK_MODE=init_ok
+cmd_init false 7997 >/dev/null
+check 'cmd_init：暂停队列先 resume、调 execute、完成后再 pause' $'http://127.0.0.1:28022/api/v1/queue/resume|{}\nhttp://127.0.0.1:28022/api/v1/update/execute|{"project":"AvevaMarineSample","dbnums":[7997]}\nhttp://127.0.0.1:28022/api/v1/queue/pause|{}' "$(printf '%s\n' "${POST_CALLS[@]}")"
+
+MOCK_MODE=init_ok
+OUT=$( ( cmd_rooms_rebuild ) 2>&1 ); CODE=$?
+check 'cmd_rooms_rebuild：回执成功退出码 0' 0 "$CODE"
+contains 'cmd_rooms_rebuild：输出房间就绪与统计' '215 间房、230 块面板、重算 2 个库' "$OUT"
+
+OUT=$( ( sleep() { :; }; service_health() { H_OK=1; H_JSON='{"status":"ok","room_build":{"resident":{"status":"ready"},"reinit":null}}'; return 0; }; MOCK_MODE=rebuild_lost; cmd_rooms_rebuild ) 2>&1 ); CODE=$?
+check 'cmd_rooms_rebuild：答应重建后回执丢失满 3 次判中断退出码 4' 4 "$CODE"
+contains 'cmd_rooms_rebuild：回执丢失说明中断原因' '查不到这一趟的回执' "$OUT"
+
+OUT=$( (
+    http_get() { HTTP_STATUS=200; HTTP_ERROR=''; case "$1" in */api/v1/dbnums) HTTP_BODY='{"dbnums":[{"dbnum":6003,"initialized":false}]}' ;; *) HTTP_BODY='{"status":"ok","queue_paused":false,"room_build":{"resident":{"status":"ready","rooms":215,"panels_ready":230,"registered_panels":230}}}' ;; esac; return 0; }
+    http_post() { HTTP_STATUS=200; HTTP_ERROR=''; HTTP_BODY='{"enqueued":[],"blocked":[],"warnings":["dbnum=6003: 在执行范围内，但本次扫描没有找到它的候选文件，没有可入队的批次"]}'; return 0; }
+    cmd_init false 6003
+) 2>&1 ); CODE=$?
+check 'cmd_init：后端报没有可入队的批次时立即退出码 4 不死等' 4 "$CODE"
+contains 'cmd_init：报没有入队' '没有入队' "$OUT"
+eval "$(declare -f real_service_health | sed '1s/^real_service_health/service_health/')"
+
+# ─────────────────────────── rs-server 配置生成、环境变量与健康检查 ───────────────────────────
+
+RS_TEST_ROOT="$WORK/rs-site"
+mkdir -p "$RS_TEST_ROOT/work/backend" "$RS_TEST_ROOT/rs-server/resource/surreal" "$RS_TEST_ROOT/rs-server/assets" "$RS_TEST_ROOT/rs-server/web/pkg"
+printf 'SELECT 1;\n' >"$RS_TEST_ROOT/rs-server/resource/surreal/fn_query_room_code.surql"
+printf '// plant-ui\n' >"$RS_TEST_ROOT/rs-server/web/pkg/rs-plant.js"
+cat >"$RS_TEST_ROOT/work/backend/DbOption.toml" <<'TOML'
+# 由 stack.sh 从模板生成
+v_ip = "127.0.0.1"
+v_port = "28009"
+v_user = "root"
+v_password = "secret"
+surreal_ns = 1516
+project_name = "AvevaMarineSample"
+server_release_ip = "127.0.0.1:28022"
+
+[rvm_check]
+work_dir = '/tmp/rvm'
+TOML
+cat >"$RS_TEST_ROOT/bin-hd" <<'BIN'
+重放内置 hd 版 fn::room_code
+BIN
+
+ROOT="$RS_TEST_ROOT"; BIND_HOST='127.0.0.1'; LOOPBACK_ONLY=true
+DB_PORT=28009; BACKEND_PORT=28022; BACKEND_URL='http://127.0.0.1:28022'; BACKEND_CONFIG="$RS_TEST_ROOT/work/backend/DbOption.toml"; BACKEND_EXE="$RS_TEST_ROOT/bin-hd"; BACKEND_PLANT_UI=''
+RS_ENABLED=true; RS_EXE="$RS_TEST_ROOT/bin/rs-server"; RS_PORT=29098; RS_URL='http://127.0.0.1:29098'; RS_TEMPLATE="$RS_TEST_ROOT/rs-server"; RS_WORK="$RS_TEST_ROOT/work/rs-server"; RS_CONFIG="$RS_WORK/DbOption.toml"
+RS_PUBLIC_URL=''; RS_PLANT_UI_CFG=true; RS_PLANT_UI_SET=false; RS_PLANT_UI_RAW=''; RS_PLANT_UI=''; RS_CORS='http://10.0.0.5:3100'
+RS_PLAT_URL='http://plat.local'; RS_PLAT_UKEY='ukey-1'; RS_PUHUA_IP='10.1.1.2'; RS_PUHUA_USER='ph'; RS_PUHUA_PASS='ph-pw'; RS_MYSQL_IP='10.1.1.3'; RS_MYSQL_PORT='3307'; RS_MYSQL_USER='my'; RS_MYSQL_PASS='my-pw'
+FRONTEND_PORT=23100
+
+prepare_rs_server_files >/dev/null
+rs_cfg_txt=$(cat "$RS_CONFIG")
+contains 'rs-server 配置：监听端口写入 server_release_ip' 'server_release_ip = "127.0.0.1:29098"' "$rs_cfg_txt"
+contains 'rs-server 配置：写入后端地址 aios_database_url' 'aios_database_url = "http://127.0.0.1:28022"' "$rs_cfg_txt"
+contains 'rs-server 配置：写入普华与 MySQL 字段' 'puhua_database_ip = "10.1.1.2"' "$rs_cfg_txt"
+check 'rs-server 配置：剥离后端专属 [rvm_check] 节' 0 "$(grep -c '^\[rvm_check\]' "$RS_CONFIG" || true)"
+check 'rs-server 资源：hd 后端生成 zz_room_code_active.surql' yes "$([[ -f "$RS_WORK/resource/surreal/zz_room_code_active.surql" ]] && echo yes || echo no)"
+check 'rs-server 网页包：拷入运行目录 web/pkg/rs-plant.js' yes "$([[ -f "$RS_WORK/web/pkg/rs-plant.js" ]] && echo yes || echo no)"
+
+CFG=()
+service_spec rs_server
+rs_env=$(printf '%s\n' "${SPEC_ENV[@]}")
+contains 'rs-server 环境变量：关闭自动升级 AIOS_STORAGE_VERSION_UPGRADE=off' 'AIOS_STORAGE_VERSION_UPGRADE=off' "$rs_env"
+contains 'rs-server 环境变量：挂载运行目录网页包 PLANT_UI_WEB_ROOT' "PLANT_UI_WEB_ROOT=$RS_WORK/web" "$rs_env"
+contains 'rs-server 环境变量：跨域白名单含自定义源' 'http://10.0.0.5:3100' "$rs_env"
+
+http_get() { HTTP_STATUS=200; HTTP_ERROR=''; HTTP_BODY='{"version":"0.2.0","database":{"address":"127.0.0.1:28009"},"project":{"name":"AvevaMarineSample"}}'; return 0; }
+service_health rs_server
+check 'rs-server 健康检查：端口匹配判 ok' '1|rs-server 0.2.0|连的是本套的数据库；项目 AvevaMarineSample' "$H_OK|$H_VERSION|$H_DETAIL"
+
+http_get() { HTTP_STATUS=200; HTTP_ERROR=''; HTTP_BODY='{"version":"0.2.0","database":{"address":"127.0.0.1:18009"},"project":{"name":"Other"}}'; return 0; }
+service_health rs_server
+check 'rs-server 健康检查：连错数据库端口判不通过' 0 "$H_OK"
 
 printf '\n%s\n' "测了 $(( passed + failed )) 项：过 $passed，没过 $failed。"
 (( failed == 0 ))

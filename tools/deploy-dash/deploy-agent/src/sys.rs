@@ -39,9 +39,8 @@ pub struct InstanceGuard {
     /// Global、Local 两个；建不了 Global 时只有 Local；会话 0 里只有 Global。
     #[cfg(windows)]
     handles: Vec<*mut std::ffi::c_void>,
-    /// Unix 上用临时目录下的 flock 文件句柄保持单实例锁，drop 时自动释放。
     #[cfg(not(windows))]
-    _locks: Vec<std::fs::File>,
+    _files: Vec<std::fs::File>,
     note: Option<String>,
 }
 
@@ -231,51 +230,35 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
+    use std::fs::{File, OpenOptions, TryLockError};
     use std::path::{Path, PathBuf};
 
     use super::{InstanceGuard, InstanceNames};
 
-    fn lock_path(name: &str) -> PathBuf {
-        let sanitized: String = name
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
-            .collect();
-        std::env::temp_dir().join(format!("{sanitized}.lock"))
-    }
-
-    fn try_lock_name(name: &str) -> std::io::Result<Option<std::fs::File>> {
-        let path = lock_path(name);
-        let file = match std::fs::OpenOptions::new().create(true).read(true).write(true).open(&path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => std::fs::File::open(&path)?,
-            Err(e) => return Err(e),
-        };
-        match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            Err(std::fs::TryLockError::Error(e)) => Err(e),
-        }
+    fn lock_path(dir: &Path, name: &str) -> PathBuf {
+        let clean: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        dir.join(format!("{clean}.lock"))
     }
 
     pub fn acquire(names: &InstanceNames) -> std::io::Result<Option<InstanceGuard>> {
-        let mut locks = Vec::with_capacity(2);
-        match try_lock_name(&names.global)? {
-            Some(f) => locks.push(f),
-            None => return Ok(None),
-        }
-        if names.local != names.global {
-            match try_lock_name(&names.local)? {
-                Some(f) => locks.push(f),
-                None => return Ok(None),
+        let dir = std::env::temp_dir().join("aios-deploy-dash-locks");
+        std::fs::create_dir_all(&dir)?;
+        let mut files = Vec::with_capacity(2);
+        for name in [&names.global, &names.local] {
+            let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path(&dir, name))?;
+            match file.try_lock() {
+                Ok(()) => files.push(file),
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(e)) => return Err(e),
             }
         }
-        Ok(Some(InstanceGuard { _locks: locks, note: None }))
+        Ok(Some(InstanceGuard { _files: files, note: None }))
     }
 
     /// `stack.sh` 起停时在这个文件上拿着一把独占的 flock。这里只读打开、试着拿同一把锁，拿到马上放掉；
     /// 别人拿着的时候回 WouldBlock。
     pub fn open_exclusive(path: &Path) -> std::io::Result<()> {
-        let file = std::fs::File::open(path)?;
+        let file = File::open(path)?;
         file.try_lock().map_err(std::io::Error::from)?;
         let _ = file.unlock();
         Ok(())
@@ -286,10 +269,7 @@ mod imp {
     }
 
     pub fn current_user() -> Option<String> {
-        std::env::var("USER")
-            .or_else(|_| std::env::var("LOGNAME"))
-            .ok()
-            .filter(|s| !s.is_empty())
+        std::env::var("USER").ok().or_else(|| std::env::var("LOGNAME").ok()).filter(|s| !s.is_empty())
     }
 
     pub fn is_network_drive(_letter: char) -> bool {

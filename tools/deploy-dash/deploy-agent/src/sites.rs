@@ -1100,7 +1100,7 @@ pub fn copy_release(
         let named = |why: String| CopyStop::Failed(format!("{}：{why}", f.path));
         let src = upgrade_store::safe_join(install_root, &f.path).map_err(named)?;
         let dst = upgrade_store::safe_join(site_root, &f.path).map_err(named)?;
-        let (bytes, sha) = copy_checked(&src, &dst, &mut buf, cancelled).map_err(|stop| match stop {
+        let (bytes, sha) = copy_checked(&f.path, &src, &dst, &mut buf, cancelled).map_err(|stop| match stop {
             CopyStop::Failed(why) => named(why),
             CopyStop::Cancelled => CopyStop::Cancelled,
         })?;
@@ -1114,7 +1114,7 @@ pub fn copy_release(
         return Err(CopyStop::Cancelled);
     }
     on_file(plan.files.len(), total, "release.json");
-    let (bytes, _) = copy_checked(&install_root.join("release.json"), &site_root.join("release.json"), &mut buf, cancelled).map_err(|stop| match stop {
+    let (bytes, _) = copy_checked("release.json", &install_root.join("release.json"), &site_root.join("release.json"), &mut buf, cancelled).map_err(|stop| match stop {
         CopyStop::Failed(why) => CopyStop::Failed(format!("release.json：{why}")),
         CopyStop::Cancelled => CopyStop::Cancelled,
     })?;
@@ -1125,7 +1125,7 @@ pub fn copy_release(
 }
 
 /// 拷一个文件：边读边写边算哈希，写完再读回来核对。返回（字节数, sha256）。
-fn copy_checked(src: &Path, dst: &Path, buf: &mut [u8], cancelled: &dyn Fn() -> bool) -> Result<(u64, String), CopyStop> {
+fn copy_checked(rel: &str, src: &Path, dst: &Path, buf: &mut [u8], cancelled: &dyn Fn() -> bool) -> Result<(u64, String), CopyStop> {
     use std::io::{Read, Write};
     let failed = |what: &str, e: std::io::Error| CopyStop::Failed(format!("{what}（{e}）"));
     if let Some(parent) = dst.parent() {
@@ -1149,6 +1149,7 @@ fn copy_checked(src: &Path, dst: &Path, buf: &mut [u8], cancelled: &dyn Fn() -> 
     }
     to.flush().map_err(|e| failed("写不进新站点的文件夹", e))?;
     drop(to);
+    upgrade_store::sync_executable_permission(rel, Some(src), dst).map_err(|e| failed("设不了可执行权限", e))?;
     let sha: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
     let written = upgrade_store::file_sha256(dst).map_err(|e| failed("拷过去之后读不回来", e))?;
     if written != sha {
@@ -1836,7 +1837,7 @@ loopback_only = false
         let checked = check(root, name, code, ports).unwrap();
         begin_site_dir(root, &checked.plan, &marker(&new_marker_token())).unwrap();
         let report = copy_release(root, &checked.plan.root, &checked.copy, &mut |_, _, _| {}, &|| false).unwrap();
-        assert_eq!((report.files, report.differing.len()), (PACKAGED_FILES.len() + 1, 0));
+        assert_eq!((report.files, report.differing.len()), (checked.copy.total(), 0));
         write_site_config(&checked.plan.root, &services(ports, &format!("pw-{code}")), &project(name, code), &checked.occupancy).unwrap();
         let registered = SiteEntry { name: checked.plan.name.clone(), dir: checked.plan.dir.clone(), created_at: "2026-11-19T20:00:00+08:00".into(), created_version: checked.copy.version.clone() };
         register_site(root, registered).unwrap();
@@ -2385,6 +2386,36 @@ loopback_only = false
         }
         let refused = SiteError::NameReadOnly { name: "手改的".into() }.to_string();
         assert!(refused.contains("「手改的」") && refused.contains("不能改") && refused.contains("新建一个站点"), "{refused}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copying_a_site_preserves_executable_mode_on_scripts_and_elf_binaries() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("unix-exec");
+        put(&root, "stack.default.toml", PACKAGED_CONFIG.as_bytes());
+        put(&root, "stack.sh", b"#!/usr/bin/env bash\necho ok\n");
+        put(&root, "bin/aios-database", b"\x7fELF\x02\x01\x01\x00fake-elf");
+        put(&root, "www/index.html", b"<div id=\"app\"></div>");
+        std::fs::set_permissions(root.join("stack.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(root.join("bin/aios-database"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut items = Vec::new();
+        for rel in ["stack.default.toml", "stack.sh", "bin/aios-database", "www/index.html"] {
+            let p = join(&root, rel);
+            let bytes = std::fs::metadata(&p).unwrap().len();
+            let sha = upgrade_store::file_sha256(&p).unwrap();
+            items.push(format!(r#"{{"path":"{rel}","bytes":{bytes},"sha256":"{sha}"}}"#));
+        }
+        put(&root, "release.json", format!(r#"{{"name":"plant-stack","version":"0.1.57","files":[{}]}}"#, items.join(",")).as_bytes());
+
+        let sub = build(&root, "二号站", "2002", FREE_PORTS);
+        let sh_mode = std::fs::metadata(sub.root.join("stack.sh")).unwrap().permissions().mode();
+        let bin_mode = std::fs::metadata(sub.root.join("bin/aios-database")).unwrap().permissions().mode();
+        let html_mode = std::fs::metadata(sub.root.join("www/index.html")).unwrap().permissions().mode();
+        assert_ne!(sh_mode & 0o111, 0, "stack.sh 必须保留可执行权限: {sh_mode:o}");
+        assert_ne!(bin_mode & 0o111, 0, "bin/aios-database 必须保留可执行权限: {bin_mode:o}");
+        assert_eq!(html_mode & 0o111, 0, "普通静态文件不应带可执行位: {html_mode:o}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -7905,7 +7905,9 @@ impl AiosDBManager {
             project: project.to_string(),
             db_type: db_type.to_string(),
             file_name: file_name.to_string(),
-            file_path: path.display().to_string(),
+            file_path: crate::data_interface::dbnum_state::normalize_stored_file_path(
+                &path.display().to_string(),
+            ),
             file_size,
             file_latest_sesno,
             file_modified_at: None,
