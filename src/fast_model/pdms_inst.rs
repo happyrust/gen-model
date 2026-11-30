@@ -1397,11 +1397,7 @@ pub(crate) async fn execute_save_plan(plan: SavePlan) -> anyhow::Result<SaveOutc
                 let mut handles = Vec::with_capacity(packet_group.len());
                 for packet in packet_group {
                     let packet = (*packet).clone();
-                    handles.push(
-                        crate::data_interface::staging::write_context::spawn_with_staged_io(
-                            async move { execute_packet(&packet).await },
-                        ),
-                    );
+                    handles.push(tokio::spawn(async move { execute_packet(&packet).await }));
                 }
                 let mut first_error = None;
                 for handle in handles {
@@ -3200,11 +3196,9 @@ mod tests {
     #[tokio::test]
     async fn failed_instance_write_reaches_the_caller() {
         let mut tasks = FuturesUnordered::new();
-        tasks.push(
-            crate::data_interface::staging::write_context::spawn_with_staged_io(async {
-                Err::<(), anyhow::Error>(anyhow::anyhow!("forced instance write failure"))
-            }),
-        );
+        tasks.push(tokio::spawn(async {
+            Err::<(), anyhow::Error>(anyhow::anyhow!("forced instance write failure"))
+        }));
 
         let error = finish_db_writes(tasks)
             .await
@@ -3221,18 +3215,14 @@ mod tests {
         let completed = Arc::new(AtomicBool::new(false));
         let delayed_completed = completed.clone();
         let mut tasks = FuturesUnordered::new();
-        tasks.push(
-            crate::data_interface::staging::write_context::spawn_with_staged_io(async {
-                Err::<(), anyhow::Error>(anyhow::anyhow!("first write failed"))
-            }),
-        );
-        tasks.push(
-            crate::data_interface::staging::write_context::spawn_with_staged_io(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                delayed_completed.store(true, Ordering::SeqCst);
-                Ok(())
-            }),
-        );
+        tasks.push(tokio::spawn(async {
+            Err::<(), anyhow::Error>(anyhow::anyhow!("first write failed"))
+        }));
+        tasks.push(tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            delayed_completed.store(true, Ordering::SeqCst);
+            Ok(())
+        }));
 
         finish_db_writes(tasks)
             .await
