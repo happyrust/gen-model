@@ -44,7 +44,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:StackVersion = '0.5.0'
+$script:StackVersion = '0.5.1'
 $script:LogFile = $null
 $script:ExitCode = 0
 $script:ListenCache = $null
@@ -355,10 +355,7 @@ function Get-StackConfig([string]$Path) {
     foreach ($k in 'exe', 'host', 'user', 'password', 'data_dir') { Assert-Type $database 'database' $k 'string' }
     Assert-Type $database 'database' 'port' 'int'
     $dbEnabled = [bool](Get-Opt $database 'enabled' $true)
-    $dbHostRaw = [string](Get-Opt $database 'host' '')
-    if (-not $dbHostRaw.Trim()) {
-        $dbHostRaw = if ([bool](Get-Opt $listen 'loopback_only' $false)) { '127.0.0.1' } else { Get-LocalLanIp }
-    }
+    $dbHostRaw = [string](Get-Opt $database 'host' '127.0.0.1')
     if ($dbEnabled -and (Test-IsLocalHost $dbHostRaw)) {
         Assert-Required $database 'database' @('exe', 'port')
     } else {
@@ -636,8 +633,76 @@ function Get-MachineName {
     try { return ([Environment]::MachineName).ToLowerInvariant() } catch { return 'localhost' }
 }
 
+function Test-VirtualLanAdapter([string]$Name, [string]$Description, [bool]$IsVirtual, [bool]$IsHardware) {
+    if ($IsVirtual -or (-not $IsHardware)) { return $true }
+    $text = "$Name $Description"
+    return ($text -match '(?i)vEthernet|Hyper-V|WSL|Docker|VMware|VirtualBox|Loopback|Tunnel|\bTUN\b|\bTAP\b|WireGuard|Tailscale|ZeroTier|Clash|sing-tun|Mihomo|Wintun|Radmin|Hamachi|VPN')
+}
+
+function Select-PreferredLanIp($Candidates) {
+    $valid = New-Object System.Collections.ArrayList
+    foreach ($c in @($Candidates)) {
+        if ($null -eq $c) { continue }
+        $ip = [string]$c.Ip
+        if (-not $ip -or $ip -eq '0.0.0.0' -or $ip -like '127.*' -or $ip -like '169.254.*') { continue }
+        $isVert = Test-VirtualLanAdapter ([string]$c.Name) ([string]$c.Description) ([bool]$c.IsVirtual) ([bool]$c.IsHardware)
+        if ($isVert) { continue }
+        $isPrivateLan = ($ip -match '^192\.168\.' -or $ip -match '^10\.' -or $ip -match '^172\.(1[6-9]|2[0-9]|3[01])\.')
+        $hasDefault = [bool]$c.HasDefaultRoute
+        $tier = if ($hasDefault) { 0 } elseif ($isPrivateLan) { 1 } else { 2 }
+        [void]$valid.Add([PSCustomObject]@{
+            Ip           = $ip
+            Tier         = $tier
+            IsPrivateLan = $isPrivateLan
+            Metric       = [int]$c.Metric
+        })
+    }
+    if ($valid.Count -eq 0) { return $null }
+    $picked = @($valid | Sort-Object `
+        @{ Expression = { $_.Tier } }, `
+        @{ Expression = { $_.Metric } }, `
+        @{ Expression = { if ($_.IsPrivateLan) { 0 } else { 1 } } }, `
+        @{ Expression = { $_.Ip } }) | Select-Object -First 1
+    return $picked.Ip
+}
+
 function Get-LocalLanIp {
     try {
+        if (Get-Command Get-NetAdapter -ErrorAction SilentlyContinue) {
+            $adapters = @{}
+            foreach ($ad in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' })) {
+                $adapters[[int]$ad.ifIndex] = $ad
+            }
+            $defaultRoutes = @{}
+            foreach ($rt in @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)) {
+                $idx = [int]$rt.InterfaceIndex
+                $rm = if ($null -ne $rt.RouteMetric) { [int]$rt.RouteMetric } else { 0 }
+                $im = if ($null -ne $rt.InterfaceMetric) { [int]$rt.InterfaceMetric } else { 0 }
+                $totalMetric = $rm + $im
+                if (-not $defaultRoutes.ContainsKey($idx) -or $totalMetric -lt $defaultRoutes[$idx]) {
+                    $defaultRoutes[$idx] = $totalMetric
+                }
+            }
+            $candidates = New-Object System.Collections.ArrayList
+            foreach ($addr in @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue)) {
+                $idx = [int]$addr.InterfaceIndex
+                if (-not $adapters.ContainsKey($idx)) { continue }
+                $ad = $adapters[$idx]
+                $hasDefault = $defaultRoutes.ContainsKey($idx)
+                $metric = if ($hasDefault) { [int]$defaultRoutes[$idx] } else { [int]::MaxValue }
+                [void]$candidates.Add([PSCustomObject]@{
+                    Ip              = [string]$addr.IPAddress
+                    Name            = [string]$ad.Name
+                    Description     = [string]$ad.InterfaceDescription
+                    IsVirtual       = [bool]$ad.Virtual
+                    IsHardware      = [bool]$ad.HardwareInterface
+                    HasDefaultRoute = $hasDefault
+                    Metric          = $metric
+                })
+            }
+            $picked = Select-PreferredLanIp $candidates
+            if ($picked) { return $picked }
+        }
         foreach ($probe in @('192.168.1.1', '10.0.0.1', '192.0.2.1')) {
             $udp = New-Object System.Net.Sockets.UdpClient
             try {
@@ -2650,8 +2715,8 @@ function Update-StorageVersionRoomKind($Out) {
 # 把后端健康检查里和库版本有关的几格归成一种情况。这个函数不碰系统（测试直接喂假数据）。
 # $Health 是 /api/v1/health 解析出来的对象（$null = 后端没有应答）。Kind：
 #   ok             库里的版本记录和程序要的一致
-#   starting       还没有版本记录，后端还在做启动（initialization.status = discovering）——全新的库，
-#                  缺省配置下后端做完启动时自己会写上（样例工程十来秒）
+#   starting       还没有版本记录，后端还在做启动（initialization.status = discovering，或 startup_reconcile_pending = true）——
+#                  全新的库，缺省配置下后端做完启动时自己会写上（样例工程十来秒，含房冷启动再多约一两分钟）
 #   awaiting-model 还没有版本记录，后端的启动做完了，但它管的库的模型面还没就绪（initialization.model_ready 不是 true）：
 #                  要么有库正在初始化（做完会写），要么在等库被初始化——配了 watch_dbnums 的新库就停在这里，
 #                  第一次初始化完成才写版本记录
@@ -2670,7 +2735,7 @@ function Update-StorageVersionRoomKind($Out) {
 function Get-StorageVersionKind($Health) {
     $out = @{
         Kind = 'unknown'; Known = $false; CaughtUp = $false; Text = '后端没有应答'; Stored = $null; Expected = $null
-        ModelReady = $false; InitStatus = ''; Watch = @(); Idle = $false; UpgradeDone = 0; UpgradeTotal = 0
+        ModelReady = $false; InitStatus = ''; StartupReconcilePending = $false; Watch = @(); Idle = $false; UpgradeDone = 0; UpgradeTotal = 0
         RoomStatus = 'unknown'; RoomPhase = ''; RoomReason = ''; RoomGeneration = ''; Rooms = 0
         RoomPanelsReady = 0; RoomPanelsTotal = 0; RoomProblems = @(); RoomOwedDbnums = @()
         RoomExplicitLoading = $false; RoomExplicitBlocked = $false; RoomPresent = $false; RoomEdgeInFlight = $false
@@ -2687,6 +2752,7 @@ function Get-StorageVersionKind($Health) {
     $init = Get-Prop $Health 'initialization'
     $out.ModelReady = ((Get-Prop $init 'model_ready') -eq $true)
     $out.InitStatus = [string](Get-Prop $init 'status')
+    $out.StartupReconcilePending = ((Get-Prop $init 'startup_reconcile_pending') -eq $true)
     $out.Watch = @(Get-Prop $Health 'watch_dbnums' | Where-Object { $null -ne $_ })
     $shown = $out.Stored
     if ($null -eq $shown) { $shown = '还没有' }
@@ -2700,7 +2766,7 @@ function Get-StorageVersionKind($Health) {
     elseif ($upgradeState -eq 'failed') { $out.Kind = 'upgrade-failed' }
     elseif ($null -eq $out.Stored) {
         if ($out.ModelReady) { $out.Kind = 'no-record' }
-        elseif ($out.InitStatus -eq '' -or $out.InitStatus -eq 'discovering') { $out.Kind = 'starting' }
+        elseif ($out.InitStatus -eq '' -or $out.InitStatus -eq 'discovering' -or $out.StartupReconcilePending) { $out.Kind = 'starting' }
         else { $out.Kind = 'awaiting-model' }
     }
     elseif ([long]$out.Stored -lt [long]$out.Expected) { $out.Kind = 'old' }
@@ -4059,17 +4125,18 @@ function Invoke-Up($Cfg) {
 # $RsServerUp：rs-server 这次有没有起（库版本没对上时它先不起，plant-ui 就还指后端自带的那份）。
 # 单列 rs-server 的那行仍指 /metadata：不托管 plant-ui 的旧 rs-server 没有 /meta-data。
 function Show-Urls($Cfg, [bool]$RsServerUp = $true) {
-    $hostAddr = if ($Cfg.LoopbackOnly) { '127.0.0.1' } else { Get-LocalLanIp }
-    $feUrl = "http://${hostAddr}:$($Cfg.Frontend.Port)"
-    $beUrl = "http://${hostAddr}:$($Cfg.Backend.Port)"
-    $rsUrl = "http://${hostAddr}:$($Cfg.RsServer.Port)"
-    if ($Cfg.Frontend.Enabled) { Say "  plant3d-web      ${feUrl}/" }
+    if ($Cfg.Frontend.Enabled) { Say "  plant3d-web      $(Get-FrontendUrl $Cfg)/" }
     if ($Cfg.RsServer.Enabled -and $RsServerUp -and (Test-RsServerServesPlantUi $Cfg)) {
-        Say "  plant-ui 网页版  ${rsUrl}/        （rs-server 提供；元数据对比 ${rsUrl}/meta-data，接口说明 ${rsUrl}/api/docs）"
-        Say "  后端界面        ${beUrl}/        （后端自带的 plant-ui）"
+        Say "  plant-ui 网页版  $(Get-RsServerUrl $Cfg)/        （rs-server 提供；元数据对比 $(Get-RsServerUrl $Cfg)/meta-data，接口说明 $(Get-RsServerUrl $Cfg)/api/docs）"
+        Say "  后端界面        $(Get-BackendUrl $Cfg)/        （后端自带的 plant-ui）"
     } else {
-        Say "  plant-ui 网页版  ${beUrl}/        （后端自带）"
-        if ($Cfg.RsServer.Enabled) { Say "  rs-server        ${rsUrl}/metadata   （元数据网页；接口说明 ${rsUrl}/api/docs）" }
+        Say "  plant-ui 网页版  $(Get-BackendUrl $Cfg)/        （后端自带）"
+        if ($Cfg.RsServer.Enabled) { Say "  rs-server        $(Get-RsServerUrl $Cfg)/metadata   （元数据网页；接口说明 $(Get-RsServerUrl $Cfg)/api/docs）" }
+    }
+    if (-not $Cfg.LoopbackOnly) {
+        $lanIp = Get-LocalLanIp
+        if ($lanIp -and $lanIp -ne '127.0.0.1') { Say "  （以上是在这台机器上打开用的地址；同网段别的机器可把 127.0.0.1 换成 ${lanIp} 或本机名字）" }
+        else { Say '  （以上是在这台机器上打开用的地址；从别的机器打开，把 127.0.0.1 换成这台机器的名字或地址）' }
     }
 }
 

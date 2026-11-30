@@ -1,3 +1,14 @@
+## 2026-11-30
+
+### 后端升至 0.1.57、部署面板升至 0.1.9、stack 升至 0.5.1：Ubuntu 24.04 原生离线部署包落定与全栈更新日志进面板
+
+- **版本升级**：`aios-database`（及 `python/aios_client.py`）升至 `0.1.57`，`deploy-dash` / `deploy-agent` / `deploy-dash-proto` 升至 `0.1.9`（`web-vue` `0.3.1`），`stack.ps1` 与 `stack.sh` 统一升至 `0.5.1`，配套离线包前端 `plant3d-web` 升至 `0.2.13`。
+- **内容**：
+  - **部署面板更新日志汇总**：`web-vue` 新增全栈「更新日志」弹窗（`ChangelogModal.vue`，顶栏与页脚双入口），集中展示部署面板、后端、`stack` 入口、`plant3d-web`、`plant-ui`、`rs-server` 的版本演进，支持按组件与关键词筛选，并与当前连接站点的实时运行版本对表。
+  - **Linux 版面板代理与 Ubuntu 离线包**：完成 `deploy-dash-agent` 的 Linux 静态 `musl` 构建支持（`winsys_unix` 采集 `/proc` 进程/端口/内存与挂载点容量、`agent.token` `0600` 权限、`flock` 单实例与 `stack.lock` 探测、调用 `stack.sh start/stop/restart`）；`pack-release.sh` 支持按指定后端版本、提交号及新版前端产物打出正式 `tar.gz` 离线包。
+  - **后端主线合入与跨平台门禁**：合入 Bevy 0.20 / glam 0.33 升级线、`release/0.1.56-r11` 发布线及 `e3d-io` 分组写入 `GPRFTY` 支持，新增 `.github/workflows/linux-stack-build.yml` 在 Ubuntu 24.04 与 Windows 双端同步验证编译和单测。
+- **实测**：Ubuntu 24.04（`123.57.182.243`）独立并排实例从 `tar.gz` 全新解压启动，必备数据 13 库自动入库、215 间房空间模型就绪、`smoke` 8/8 全绿、部署面板网页与单服务启停及守护拉起通过；经包内前端跑通 `AvevaMarineSample` 外部流程三维校审全套验收（`SMOKE` 2/2、`TC1` 20/20、`TC2` 33/33、`RESAVE` 23/23），同机生产服务进程号与健康检查前后零变化。
+
 ## 2026-11-27
 
 ### 部署面板升至 0.1.8：合入 ADR-110 与 #403/#404 并完成 Vue 版主线全量验收

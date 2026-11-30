@@ -2280,13 +2280,15 @@ impl Poller {
 
         let (commit, mem_total) = winsys::memory_status_gb();
         let (free, total) = winsys::disk_free_gb(&self.shared.root).unwrap_or((0.0, 0.0));
-        let (sys_free, sys_total) = winsys::disk_free_gb(Path::new("C:\\")).unwrap_or((0.0, 0.0));
-        let drive = self.shared.root.display().to_string().chars().take(2).collect::<String>();
+        let sys_root = Path::new(winsys::SYS_DISK_ROOT);
+        let (sys_free, sys_total) = winsys::disk_free_gb(sys_root).unwrap_or((0.0, 0.0));
+        let drive = winsys::disk_label(&self.shared.root);
+        let sys_drive = winsys::disk_label(sys_root);
         self.send(UiEvent::Metrics(Box::new(MetricSample {
             at: Instant::now(),
             per_svc,
             disk: DiskInfo { drive, free_gb: free, total_gb: total },
-            sys_disk: DiskInfo { drive: "C:".into(), free_gb: sys_free, total_gb: sys_total },
+            sys_disk: DiskInfo { drive: sys_drive, free_gb: sys_free, total_gb: sys_total },
             commit_free_gb: commit,
             mem_total_gb: mem_total,
             cores,

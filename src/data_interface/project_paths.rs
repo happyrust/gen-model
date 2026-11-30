@@ -289,24 +289,17 @@ pub fn path_identity(path: &Path) -> String {
 /// （根的去重、闭包缓存的 key）必须用这个，不能用 identity；identity 留给已经扫到、确知可达
 /// 的目录（联接与目标、8.3 短名这类字面不同实为一处的写法只有它认得出）。
 pub fn path_key(path: &Path) -> String {
-    // 先剥掉 Windows `canonicalize()` 附带的 verbatim 前缀（`\\?\UNC\...` / `\\?\...`），
-    // 否则冻结源路径与普通监控目录登记表按前缀比会失配。
-    let raw = path.to_string_lossy();
-    let stripped = if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
-        format!(r"\\{}", &raw[8..])
-    } else if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("//?/UNC/") {
-        format!("//{}", &raw[8..])
-    } else if raw.len() >= 4
-        && (raw[..4].eq_ignore_ascii_case(r"\\?\") || raw[..4].eq_ignore_ascii_case("//?/"))
-    {
-        raw[4..].to_string()
-    } else {
-        raw.into_owned()
-    };
     // 两种斜杠都折成当前平台的分隔符，否则 Linux 上 `D:\a\b` 是一整段，前缀比较永远失败。
-    let mut text = stripped.replace(['/', '\\'], &SEP.to_string());
+    let mut text = path
+        .to_string_lossy()
+        .replace(['/', '\\'], &SEP.to_string());
     if cfg!(windows) {
         text = text.to_ascii_lowercase();
+        if let Some(rest) = text.strip_prefix(r"\\?\unc\") {
+            text = format!(r"\\{rest}");
+        } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+            text = rest.to_string();
+        }
     }
     let trimmed = text.trim_end_matches(SEP);
     // 根本身（`/`、`C:\`）修完会变空，那时保留原值。
@@ -1104,19 +1097,20 @@ mod tests {
         let _ = dir;
     }
 
+    #[cfg(windows)]
     #[test]
-    fn path_key_strips_windows_verbatim_prefix_for_prefix_matching() {
-        assert!(path_starts_with(
-            Path::new(r"\\?\D:\AVEVA\Projects\AvevaMarineSample\ams000\ams7997_0001"),
-            Path::new(r"D:\AVEVA\Projects\AvevaMarineSample\ams000")
-        ));
-        assert!(path_starts_with(
-            Path::new(r"\\?\UNC\fileserver\share\ams000\ams7997_0001"),
-            Path::new(r"\\fileserver\share\ams000")
-        ));
+    fn windows_verbatim_prefix_stripped_in_path_key_and_prefix_match() {
         assert_eq!(
-            path_key(Path::new(r"\\?\D:\Proj\ams000\ams8000_0001")),
-            path_key(Path::new(r"D:\Proj\ams000\ams8000_0001"))
+            path_key(Path::new(r"\\?\D:\AVEVA\Projects\ams000")),
+            path_key(Path::new(r"D:\AVEVA\Projects\ams000"))
         );
+        assert_eq!(
+            path_key(Path::new(r"\\?\UNC\filesrv\share\ams000")),
+            path_key(Path::new(r"\\filesrv\share\ams000"))
+        );
+        assert!(path_starts_with(
+            Path::new(r"\\?\D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000\ams7997_0001"),
+            Path::new(r"D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000")
+        ));
     }
 }

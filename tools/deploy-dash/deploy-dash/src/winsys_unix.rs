@@ -150,6 +150,16 @@ pub fn proc_sample(pid: u32) -> Option<ProcSample> {
     Some(ProcSample { alive, cpu_100ns: cpu_ticks * (10_000_000 / CLK_TCK), working_set: resident, private_bytes: resident, created })
 }
 
+/// 系统盘根路径。
+pub const SYS_DISK_ROOT: &str = "/";
+
+/// 某个路径所在文件系统的挂载点（例如 `/`、`/data`）。
+pub fn disk_label(path: &Path) -> String {
+    command_output("df", &["-Pk", "--", &path.display().to_string()])
+        .and_then(|text| text.lines().nth(1)?.split_whitespace().nth(5).map(str::to_string))
+        .unwrap_or_else(|| "/".into())
+}
+
 /// 某个路径所在文件系统的（可用 GB, 总 GB）。读 `df -Pk`：第二行依次是设备、1K 块总数、已用、可用。
 pub fn disk_free_gb(path: &Path) -> Option<(f64, f64)> {
     let text = command_output("df", &["-Pk", "--", &path.display().to_string()])?;
@@ -209,7 +219,9 @@ mod tests {
     fn memory_and_disk_report_positive_totals() {
         let (available, total) = memory_status_gb();
         assert!(total > 0.0 && available > 0.0 && available <= total);
-        let (free, size) = disk_free_gb(Path::new("/")).expect("根目录总问得到");
+        let root = Path::new(SYS_DISK_ROOT);
+        let (free, size) = disk_free_gb(root).expect("根目录总问得到");
         assert!(size > 0.0 && free <= size);
+        assert_eq!(disk_label(root), "/");
     }
 }
