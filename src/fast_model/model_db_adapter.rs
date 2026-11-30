@@ -2608,6 +2608,35 @@ pub fn render_spooled_scope_deletion(
     affected_roots: &[RefNo],
     tube_branches: &[RefNo],
 ) -> String {
+    let mut statements = render_scope_deletion_statements(root, affected_roots, tube_branches);
+    statements.push_str(&crate::fast_model::aabb_tree::render_spatial_epoch_bump());
+    statements.push('\n');
+    publication_transaction(&statements)
+}
+
+/// 同一份墓碑、**不带**空间版本号递增，给摄入形态并发直写库用（`projection_removal` 的写库墓碑）。
+///
+/// 每笔都带递增的话，几笔同时在飞就必然撞在 `spatial_epoch:current` 那一行上（乐观事务「read or write
+/// conflict」），并发等于没有。递增改由调用方在**同一段空间串行锁内**前后各提交一次（ADR-110）；
+/// 进 spool 的那一份回放时一笔一笔独立执行，照旧自带递增（[`render_spooled_scope_deletion`]）。
+pub(crate) fn render_bracketed_scope_deletion(
+    root: RefNo,
+    affected_roots: &[RefNo],
+    tube_branches: &[RefNo],
+) -> String {
+    publication_transaction(&render_scope_deletion_statements(
+        root,
+        affected_roots,
+        tube_branches,
+    ))
+}
+
+/// 一根的墓碑正文：整片删 + 管身分支重置 + 点集与线行，不含事务头尾，也不含空间版本号递增。
+fn render_scope_deletion_statements(
+    root: RefNo,
+    affected_roots: &[RefNo],
+    tube_branches: &[RefNo],
+) -> String {
     let mut statements = render_spooled_scope_cleanup(root);
     statements.push_str(&render_tube_branch_resets(tube_branches));
     // 根没了，它名下的 `pe_ptset` 与 `model_line` 行也跟着墓碑走。
@@ -2616,9 +2645,7 @@ pub fn render_spooled_scope_deletion(
     // 被波及的根不再有库里的凭证行要删（`gen_root` 退役，ADR-079）：它们在进程内账本上的那一条
     // 由调用方 `model_root_ledger::forget_root` 摘掉。
     let _ = affected_roots;
-    statements.push_str(&crate::fast_model::aabb_tree::render_spatial_epoch_bump());
-    statements.push('\n');
-    publication_transaction(&statements)
+    statements
 }
 
 /// 镜像 spool / 墓碑那一路的整片删：一根名下模型面的全部行。
@@ -4710,6 +4737,23 @@ mod tests {
         }
         assert_eq!(count(&db, "inst_relate").await, 0);
         assert!(!tombstone.contains("gen_root"), "{tombstone}");
+    }
+
+    /// 并发直写库的那一份墓碑（ADR-110）与进 spool 的那一份只差一句空间版本号递增：正文同一份，
+    /// 递增由写库的那一头在同一段空间串行锁内前后各提交一次。
+    #[test]
+    fn the_bracketed_tombstone_is_the_spooled_one_without_the_epoch_bump() {
+        let root = RefNo::new(24383, 1);
+        let branch = RefNo::new(24383, 2);
+        let spooled = render_spooled_scope_deletion(root, &[root], &[branch]);
+        let bracketed = render_bracketed_scope_deletion(root, &[root], &[branch]);
+        let bump = format!(
+            "{}\n",
+            crate::fast_model::aabb_tree::render_spatial_epoch_bump()
+        );
+        assert_eq!(spooled.matches(&bump).count(), 1, "{spooled}");
+        assert!(!bracketed.contains("spatial_epoch"), "{bracketed}");
+        assert_eq!(spooled.replace(&bump, ""), bracketed);
     }
 
     #[tokio::test]

@@ -29,6 +29,7 @@ pub mod model_db_adapter;
 pub(crate) mod model_initial_persist;
 pub mod model_memory_store;
 pub mod model_read_pool;
+pub mod model_write_lanes;
 pub mod model_record_reader;
 /// 冷读翻页的回归与基准夹具：造行数过页的根，把整根与按窗口两种翻法对着不分页的读法逐条比。
 #[cfg(test)]
