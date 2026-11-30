@@ -75,13 +75,11 @@ pub struct BatchFailure<'a> {
     /// 到了上限这一次就停（`park_cause = whole_library_retry_limit`）。别的失败为 `None`。
     pub whole_library_run: Option<(u32, usize)>,
     pub elapsed_ms: u128,
-    /// 落记录这一刻，该 dbnum 名下还挂着的暂存窗口（`staging::lifecycle::
-    /// resource_snapshots_for` 的原样输出，与 `/health` 的 `staging_windows` 同形）。
+    /// 落记录这一刻，该 dbnum 名下还挂着的暂存窗口（与 `/health` 的 `staging_windows` 同形）。
     ///
-    /// 语义是「失败之后窗口回滚了还是残留着」：空数组 = 记录时已无窗口（回滚干净，
-    /// 或这一批走直写根本没建窗口）；非空 = 残留，重跑多半撞同一堵墙。面板那张
-    /// 「暂存窗口」卡活在进程内、重启即清空，而人来问的时候往往已经重启过了——
-    /// 这一格是它落盘的那一半（ISSUE-025 §四 4a）。
+    /// 暂存窗口退役（ADR-056 P1）以后没有窗口可挂，写记录的地方恒给空数组。字段留着，
+    /// 记录的 JSON 形状不变。老记录里非空表示失败后窗口残留，空表示回滚干净或那一批走直写
+    /// （ISSUE-025 §四 4a）。
     pub staging: &'a [Value],
     /// 分步账（ISSUE-025 §一）：任务经过的每个阶段各一行 `{name, at, ms, ok}`，
     /// `TaskRegistry::finish` 已结算完最后一步。`died_at` 只答得出「死在哪」，
