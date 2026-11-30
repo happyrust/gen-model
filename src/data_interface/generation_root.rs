@@ -507,6 +507,9 @@ pub async fn resolve_generation_roots_with_targets_on(
     unit_types: &[String],
 ) -> anyhow::Result<Vec<(RefnoEnum, GenerationRoot)>> {
     let mut nodes: HashMap<RefnoEnum, Option<GenerationNode>> = HashMap::new();
+    if refnos.len() >= PRELOAD_NODES_AT {
+        preload_nodes(db, refnos, &mut nodes).await;
+    }
     let mut roots = Vec::new();
     for &refno in refnos {
         load_chain_into(db, refno, &mut nodes).await?;
@@ -518,6 +521,71 @@ pub async fn resolve_generation_roots_with_targets_on(
         }
     }
     Ok(roots)
+}
+
+/// 一次要解析的元素到这个数才整块预读：少的时候逐条读，多半只读得到几个祖先。
+const PRELOAD_NODES_AT: usize = 64;
+/// 整块预读一块读多少个 `pe`、同时在飞几块（库端一条连接默认同时处理 24 条请求）。
+const PRELOAD_NODES_BATCH: usize = 256;
+const PRELOAD_NODES_CONCURRENCY: usize = 8;
+
+/// 把 `refnos` 自己的 `pe` 行整块读进 `nodes`，省掉 [`load_chain_into`] 里逐个元素的那一次往返。
+///
+/// 一棵大子树的元素互为祖先，逐个读就是「每个元素一次往返」：7997 最大的 SITE 有 75,969 个元素，
+/// 光这一步 12.5 s（2026-12-01 实测）。整块读一块 256 个、8 块同时在飞。
+///
+/// **只是预热，不改判定**：读回来的是与 [`aios_core::get_pe_on`] 同一份投影（`* OMIT id`）、同一个
+/// `SPdmsElement`。一行只有在「id 列与行上的 `refno` 对得上」时才进缓存；哪一块读不动、条数对不上、
+/// 或者哪一行对不上，就当没预读过，那些元素照旧由 [`load_chain_into`] 逐个读、逐个报错。
+/// 库里没有的元素不进缓存（不在这里记「缺行」），同样留给逐个读去认。
+async fn preload_nodes(
+    db: &Surreal<Any>,
+    refnos: &[RefnoEnum],
+    nodes: &mut HashMap<RefnoEnum, Option<GenerationNode>>,
+) {
+    use futures::StreamExt as _;
+
+    let mut pending = Vec::with_capacity(refnos.len().div_ceil(PRELOAD_NODES_BATCH));
+    for chunk in refnos.chunks(PRELOAD_NODES_BATCH) {
+        let keys = chunk
+            .iter()
+            .map(RefnoEnum::to_pe_key)
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("SELECT VALUE id FROM [{keys}]; SELECT * OMIT id FROM [{keys}];");
+        pending.push(async move {
+            let mut response = db.query(sql).await?;
+            let ids = response.take::<Vec<surrealdb::sql::Thing>>(0)?;
+            let rows = response.take::<Vec<aios_core::pe::SPdmsElement>>(1)?;
+            Ok::<_, anyhow::Error>((ids, rows))
+        });
+    }
+    let mut loaded = futures::stream::iter(pending).buffered(PRELOAD_NODES_CONCURRENCY);
+    while let Some(chunk) = loaded.next().await {
+        let (ids, rows) = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                log::debug!("[生成根] 整块预读 pe 失败，这一块退回逐个读: {error:#}");
+                continue;
+            }
+        };
+        if ids.len() != rows.len() {
+            continue;
+        }
+        for (id, pe) in ids.into_iter().zip(rows) {
+            let refno = RefnoEnum::from(id);
+            if !refno.is_valid() || pe.refno != refno {
+                continue;
+            }
+            nodes.entry(refno).or_insert_with(|| {
+                Some(GenerationNode {
+                    owner: (pe.owner.is_valid() && pe.owner != refno).then_some(pe.owner),
+                    noun: pe.noun,
+                    name: pe.name,
+                })
+            });
+        }
+    }
 }
 
 /// 把 `start` 到根的整条 owner 链读进 `nodes`；已缓存的祖先不再查库。
@@ -2461,5 +2529,104 @@ mod tests {
                 "不显著的 TMPL 成员不该自己成根：{row}"
             );
         }
+    }
+
+    async fn mem_db() -> Surreal<Any> {
+        let db = surrealdb::engine::any::connect("mem://")
+            .await
+            .expect("mem:// 需要 kv-mem feature");
+        db.use_ns("generation_root")
+            .use_db("preload")
+            .await
+            .unwrap();
+        db
+    }
+
+    /// 与解析入库同一份行形状（`SPdmsElement::gen_sur_json`）。
+    fn pe_row(refno: RefnoEnum, owner: RefnoEnum, noun: &str, name: &str) -> String {
+        let pe = aios_core::pe::SPdmsElement {
+            refno,
+            owner,
+            name: name.to_owned(),
+            noun: noun.to_owned(),
+            dbnum: 7997,
+            sesno: 1,
+            ..Default::default()
+        };
+        format!(
+            "INSERT INTO pe {};\n",
+            pe.gen_sur_json(Some(refno.to_pe_key()))
+        )
+    }
+
+    /// 整块预读只是预热（2026-12-01 方案 A2）：读进缓存的节点必须与逐个读的一模一样，解出来的根也一样。
+    /// 库里没有的元素、id 与行上 `refno` 对不上的行都不进缓存，留给逐个读去认。
+    #[tokio::test]
+    async fn preloaded_nodes_match_the_one_by_one_reads() {
+        let db = mem_db().await;
+        let site = r(1);
+        let zone = r(2);
+        let mut sql = pe_row(site, RefnoEnum::default(), "SITE", "/SITE");
+        sql += &pe_row(zone, site, "ZONE", "/ZONE");
+        let mut refnos = vec![site, zone];
+        for index in 0..70u32 {
+            let equi = r(1000 + index * 2);
+            let part = r(1001 + index * 2);
+            sql += &pe_row(equi, zone, "EQUI", &format!("/E{index}"));
+            sql += &pe_row(part, equi, "BOX", "");
+            refnos.extend([equi, part]);
+        }
+        // 行在，但行上的 `refno` 指着别的元素：不许按那个 `refno` 进缓存。
+        let crooked = r(9000);
+        sql += &pe_row(crooked, zone, "EQUI", "/CROOKED");
+        sql += &format!(
+            "UPDATE {} SET refno = {};\n",
+            crooked.to_pe_key(),
+            r(1000).refno().to_table_key("EQUI")
+        );
+        // 库里没有的元素。
+        let missing = r(9001);
+        refnos.extend([crooked, missing]);
+        db.query(sql).await.unwrap().check().unwrap();
+        assert!(refnos.len() >= PRELOAD_NODES_AT);
+
+        let mut one_by_one = HashMap::new();
+        for &refno in &refnos {
+            load_chain_into(&db, refno, &mut one_by_one).await.unwrap();
+        }
+        let mut warm = HashMap::new();
+        preload_nodes(&db, &refnos, &mut warm).await;
+        assert!(
+            !warm.contains_key(&crooked) && !warm.contains_key(&missing),
+            "对不上的行与缺行都留给逐个读"
+        );
+        assert_eq!(warm.len(), refnos.len() - 2, "其余的元素都预读到了");
+        for (refno, node) in &warm {
+            assert!(node.is_some(), "预读不记缺行: {refno}");
+            assert_eq!(one_by_one.get(refno), Some(node), "{refno}");
+        }
+
+        let unit_types = owned(DEFAULT_DELIVERY_UNIT_TYPES);
+        let resolved = resolve_generation_roots_with_targets_on(&db, &refnos, &unit_types)
+            .await
+            .unwrap();
+        let expected = refnos
+            .iter()
+            .filter_map(|&refno| {
+                resolve_element_generation_root(refno, &unit_types, |candidate| {
+                    one_by_one.get(&candidate).cloned().flatten()
+                })
+                .map(|root| (refno, root))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(resolved, expected, "预读过与逐个读，解出来的根一样");
+        assert!(
+            resolved
+                .iter()
+                .filter(|(_, root)| root.noun == "EQUI")
+                .count()
+                >= 140,
+            "EQUI 与它名下的成员都解到 EQUI: {resolved:?}"
+        );
     }
 }

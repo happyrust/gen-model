@@ -254,7 +254,7 @@ impl AiosDBManager {
                 .into_iter()
                 .collect::<Vec<_>>();
         drop(subtree_probe);
-        subtree.sort_by_key(RefnoEnum::to_string);
+        subtree.sort_by_cached_key(RefnoEnum::to_string);
 
         let unit_types = configured_delivery_unit_types();
         let resolve_probe = crate::bench_probe::stage("delete.resolve_generation_roots");
@@ -267,6 +267,10 @@ impl AiosDBManager {
         .into_iter()
         .map(|root| root.root)
         .collect::<Vec<_>>();
+        // 解出来的是「每个元素一个根」，同一个根重复几十次：先去重（保持首次出现的顺序），
+        // 后面的成员查找、根锁、墓碑、账本都按根走一遍就够。
+        let mut distinct = std::collections::HashSet::with_capacity(roots.len());
+        roots.retain(|root| distinct.insert(*root));
         drop(resolve_probe);
         crate::bench_probe::note(|| {
             format!(
@@ -306,10 +310,26 @@ impl AiosDBManager {
         })
         .await?;
         drop(removal_probe);
-        let mut cleanup = vec![requested_refno];
-        cleanup.extend(deleted_members);
+        // 清理范围 = 请求节点的 pe 子树 ∪ 已删成员各自的 pe 子树。请求节点那一棵解根之前已经收过
+        // （墓碑不动 `pe` / `pe_owner`），不再沿边重收一遍；只有已删成员名下的还要现展开。
         let relate_probe = crate::bench_probe::stage("delete.inst_relate_subtree");
-        crate::data_interface::helper::delete_inst_relate_subtree(&cleanup, 300).await?;
+        let mut cleanup = subtree.clone();
+        if !deleted_members.is_empty() {
+            let mut covered = subtree
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>();
+            let mut under_members =
+                crate::data_interface::helper::collect_pe_subtree_refnos(&deleted_members)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("collect deleted PE subtree failed: {e}"))?
+                    .into_iter()
+                    .filter(|refno| covered.insert(*refno))
+                    .collect::<Vec<_>>();
+            under_members.sort_by_cached_key(RefnoEnum::to_string);
+            cleanup.extend(under_members);
+        }
+        crate::data_interface::helper::delete_inst_relate_elements(cleanup, 300).await?;
         drop(relate_probe);
 
         // 库里没有逐根凭证行可删（`gen_root` 退役，ADR-079）：这些根在进程内账本上的那一条摘掉，
@@ -1811,8 +1831,8 @@ mod tests {
                 "the removal entry rejects roots with active generation and its locks stay held",
             );
         let delete_at = body
-            .find("delete_inst_relate_subtree(&cleanup, 300)")
-            .expect("cleanup must cover the requested refno and its deleted members");
+            .find("delete_inst_relate_elements(cleanup, 300)")
+            .expect("cleanup must cover the requested subtree and its deleted members");
         let forget_at = body
             .find("model_root_ledger::forget_root(")
             .expect("deleted roots leave the process ledger");
@@ -1825,10 +1845,18 @@ mod tests {
                 && delete_at < forget_at,
             "scope discovery, root locking, and exact deletion must stay ordered; the tombstone drops the anc rows: {body}"
         );
+        // 请求节点的子树只收一遍（解根之前那一次），清理时接着用；已删成员名下的另外展开再并进来。
+        assert_eq!(
+            body.matches("collect_pe_subtree_refnos(&[requested_refno])")
+                .count(),
+            1,
+            "the requested subtree is walked once and reused by the cleanup: {body}"
+        );
         assert!(
-            body.contains("let mut cleanup = vec![requested_refno];")
-                && body.contains("cleanup.extend(deleted_members);"),
-            "the cleanup scope is the requested refno plus the deleted members found under it and its roots: {body}"
+            body.contains("let mut cleanup = subtree.clone();")
+                && body.contains("collect_pe_subtree_refnos(&deleted_members)")
+                && body.contains("cleanup.extend(under_members);"),
+            "the cleanup scope is the requested subtree plus the subtrees of the deleted members found under it and its roots: {body}"
         );
         assert!(
             body.contains("let member_scope = [roots.as_slice(), &[requested_refno]].concat();")
