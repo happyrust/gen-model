@@ -1837,7 +1837,7 @@ loopback_only = false
         let checked = check(root, name, code, ports).unwrap();
         begin_site_dir(root, &checked.plan, &marker(&new_marker_token())).unwrap();
         let report = copy_release(root, &checked.plan.root, &checked.copy, &mut |_, _, _| {}, &|| false).unwrap();
-        assert_eq!((report.files, report.differing.len()), (PACKAGED_FILES.len() + 1, 0));
+        assert_eq!((report.files, report.differing.len()), (checked.copy.total(), 0));
         write_site_config(&checked.plan.root, &services(ports, &format!("pw-{code}")), &project(name, code), &checked.occupancy).unwrap();
         let registered = SiteEntry { name: checked.plan.name.clone(), dir: checked.plan.dir.clone(), created_at: "2026-11-19T20:00:00+08:00".into(), created_version: checked.copy.version.clone() };
         register_site(root, registered).unwrap();
