@@ -1303,6 +1303,212 @@ async fn post_sync(body: serde_json::Value) -> (StatusCode, SyncWorkflowResponse
     (status, payload)
 }
 
+async fn review_route_request(
+    router: Router<()>,
+    method: &str,
+    uri: &str,
+    token: &str,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, serde_json::Value) {
+    ensure_test_db().await;
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"));
+    let body = match body {
+        Some(json) => {
+            builder = builder.header("content-type", "application/json");
+            Body::from(json.to_string())
+        }
+        None => Body::empty(),
+    };
+    let response = router.oneshot(builder.body(body).unwrap()).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        panic!("{method} {uri} body: {e}: {}", String::from_utf8_lossy(&bytes))
+    });
+    (status, json)
+}
+
+/// 校对节点上的一条批注先经设计标「已修改」、校对同意（fixed / agreed，最近处理人 JH），再把单子交到审核节点。返回 task id。
+async fn seed_agreed_annotation_at_sh(form_id: &str, annotation_id: &str) -> String {
+    cleanup_form_bundle(form_id).await;
+    let _ = test_db()
+        .await
+        .query("DELETE review_annotation_states WHERE form_id = $form_id")
+        .bind(("form_id", form_id.to_string()))
+        .await;
+    seed_task_with_record(
+        form_id,
+        "jd",
+        "submitted",
+        annotation_id,
+        "管径复核",
+        None,
+        None,
+        "rec-stale-snapshot",
+    )
+    .await;
+    let task = super::review_form::find_task_by_form_id(form_id)
+        .await
+        .expect("query task")
+        .expect("seeded task");
+    let sj = create_token("P-456", "SJ", Some("设计"), Some("sj"), None)
+        .expect("sj token")
+        .0;
+    let jh = create_token("P-456", "JH", Some("校核"), Some("jd"), None)
+        .expect("jd token")
+        .0;
+    for (token, action) in [(&sj, "fixed"), (&jh, "agree")] {
+        let (status, body) = review_route_request(
+            super::super::annotation_state::routes::<()>(),
+            "POST",
+            "/api/review/annotation-states/apply",
+            token,
+            Some(serde_json::json!({
+                "formId": form_id,
+                "taskId": task.id,
+                "annotationId": annotation_id,
+                "annotationType": "text",
+                "action": action,
+                "note": action
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{action}: {body}");
+    }
+    test_db()
+        .await
+        .query("UPDATE type::thing('review_tasks', $id) SET current_node = 'sh'")
+        .bind(("id", task.id.clone()))
+        .await
+        .expect("move task to sh")
+        .check()
+        .expect("move task to sh statements");
+    task.id
+}
+
+/// 审核人 SH 保存一条确认记录，批注快照里带的是校对确认时的旧状态（open / pending），
+/// 另带一条还没有任何处理状态的新批注。返回 SH 的 token。
+async fn save_record_with_stale_snapshot(
+    task_id: &str,
+    annotation_id: &str,
+    new_annotation_id: &str,
+) -> String {
+    let sh = create_token("P-456", "SH", Some("审核"), Some("sh"), None)
+        .expect("sh token")
+        .0;
+    let stale = serde_json::json!({ "resolutionStatus": "open", "decisionStatus": "pending" });
+    let (status, body) = review_route_request(
+        super::super::records::routes::<()>(),
+        "POST",
+        "/api/review/records",
+        &sh,
+        Some(serde_json::json!({
+            "taskId": task_id,
+            "type": "batch",
+            "annotations": [
+                { "id": annotation_id, "annotationType": "text", "text": "管径复核", "refnos": ["24381/145018"], "reviewState": stale },
+                { "id": new_annotation_id, "annotationType": "text", "text": "审核新提的", "refnos": ["24381/145018"], "reviewState": stale }
+            ],
+            "cloudAnnotations": [],
+            "rectAnnotations": [],
+            "obbAnnotations": [],
+            "measurements": [],
+            "note": "审核带旧快照确认"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    sh
+}
+
+async fn annotation_state_by_id(
+    form_id: &str,
+    task_id: &str,
+    token: &str,
+    annotation_id: &str,
+) -> serde_json::Value {
+    let (status, body) = review_route_request(
+        super::super::annotation_state::routes::<()>(),
+        "GET",
+        &format!("/api/review/annotation-states?form_id={form_id}&task_id={task_id}"),
+        token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["states"]
+        .as_array()
+        .expect("states array")
+        .iter()
+        .find(|s| s["annotationId"] == annotation_id)
+        .cloned()
+        .unwrap_or_else(|| panic!("no state for {annotation_id}: {body}"))
+}
+
+/// #456：已同意的批注，下一节点负责人带旧快照保存确认记录后，处理状态、最近处理人和节点都不变；
+/// 还没有处理状态的新批注照旧按快照建初始行。
+#[tokio::test]
+async fn test_record_save_with_stale_snapshot_keeps_agreed_annotation_state() {
+    let form_id = "FORM-456-STALE";
+    let task_id = seed_agreed_annotation_at_sh(form_id, "ann-456-agreed").await;
+    let sh = save_record_with_stale_snapshot(&task_id, "ann-456-agreed", "ann-456-new").await;
+
+    let agreed = annotation_state_by_id(form_id, &task_id, &sh, "ann-456-agreed").await;
+    assert_eq!(agreed["resolutionStatus"], "fixed", "{agreed}");
+    assert_eq!(agreed["decisionStatus"], "agreed", "{agreed}");
+    assert_eq!(agreed["updatedById"], "JH", "{agreed}");
+    assert_eq!(agreed["workflowNode"], "jd", "{agreed}");
+
+    let fresh = annotation_state_by_id(form_id, &task_id, &sh, "ann-456-new").await;
+    assert_eq!(fresh["resolutionStatus"], "open", "{fresh}");
+    assert_eq!(fresh["decisionStatus"], "pending", "{fresh}");
+
+    cleanup_form_bundle(form_id).await;
+}
+
+/// #456：第 1 轮已同意的批注，单子驳回进第 2 轮后有人带旧快照确认，不能给它建一条第 2 轮的 open / pending。
+#[tokio::test]
+async fn test_record_save_in_next_round_does_not_reopen_agreed_annotation() {
+    let form_id = "FORM-456-ROUND";
+    let task_id = seed_agreed_annotation_at_sh(form_id, "ann-456-round").await;
+    test_db()
+        .await
+        .query(
+            "CREATE review_workflow_history SET task_id = $task_id, form_id = $form_id, \
+             node = 'sh', action = 'return', target_node = 'sj', actor_id = 'SH', \
+             actor_role = 'sh', actor_name = '审核', source = 'test', created_at = time::now()",
+        )
+        .bind(("task_id", task_id.clone()))
+        .bind(("form_id", form_id.to_string()))
+        .await
+        .expect("seed return history")
+        .check()
+        .expect("seed return history statements");
+    let sh = save_record_with_stale_snapshot(&task_id, "ann-456-round", "ann-456-round-new").await;
+
+    let agreed = annotation_state_by_id(form_id, &task_id, &sh, "ann-456-round").await;
+    assert_eq!(agreed["resolutionStatus"], "fixed", "{agreed}");
+    assert_eq!(agreed["decisionStatus"], "agreed", "{agreed}");
+    let mut rounds = test_db()
+        .await
+        .query(
+            "SELECT VALUE review_round FROM review_annotation_states \
+             WHERE form_id = $form_id AND annotation_id = 'ann-456-round'",
+        )
+        .bind(("form_id", form_id.to_string()))
+        .await
+        .expect("query rounds");
+    let rounds: Vec<u32> = rounds.take(0).expect("rounds");
+    assert_eq!(rounds, vec![1], "只有第 1 轮那一行");
+
+    cleanup_form_bundle(form_id).await;
+}
+
 /// 只有 obb 批注的确认记录（`obb_annotations` 有一条 open，其余三类为空）。
 async fn insert_obb_only_record(task_id: &str, form_id: &str, annotation_id: &str) {
     test_db()
