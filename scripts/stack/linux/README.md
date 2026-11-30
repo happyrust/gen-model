@@ -54,7 +54,7 @@
 | 3100 | plant3d-web，浏览器打开的就是它 |
 | 8022 | 后端。它的根路径是 plant-ui 网页版 |
 | 8009 | 数据库。只听 127.0.0.1，别的机器连不到 |
-| 8600 | 部署监控面板代理（可选：`./bin/deploy-dash-agent serve --root . --bind 127.0.0.1:8600`） |
+| 8600 | 部署监控面板代理（可选：`./deploy-dash-agent --root . --listen 127.0.0.1:8600`；配置开机自启：`./deploy-dash-agent install-boot-start --root . --dry-run`） |
 
 和别的程序冲突时，改 `stack.toml` 里对应的 `port`。
 同一台机器上还有另一套时，把那一套的端口写进 `[guard] protect_ports`：这些端口本套不用，占着它们的进程本套也不会停。
@@ -90,5 +90,4 @@ tar -xzf /path/to/<新版包名>.tar.gz --strip-components=1 -C .
 
 ## 这一版没有的
 
-- rs-server。
-- 开机自启安装命令与面板网页端推送 `tar.gz` 在线升级（包内已带 `bin/deploy-dash-agent`，支持查看状态、日志、单服务启停与触发库初始化）。
+- rs-server（`[rs_server]` 当前需保持 `enabled = false`；包内 `deploy-dash-agent` 已支持查看状态、日志、单服务启停、库初始化、`systemd` 开机自启安装、多站点新建及单服务/整包在线升级与回滚）。
