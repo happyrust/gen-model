@@ -216,6 +216,7 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "4"
           CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+          RUSTFLAGS: "-Z threads=4 --cfg rustix_use_libc"
         run: |
           set -euo pipefail
           export RS_SERVER_COMMIT="$(git rev-parse HEAD)"
