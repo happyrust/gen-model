@@ -192,6 +192,11 @@ pub struct PersistTarget<'a> {
     /// 账本与空间树同一条纪律：它镜像的是**全局那个库**的模型面，只有写全局库的目标才该记；
     /// 自带句柄的目标（测试、旁路库）写的是别处，记进账本就是拿别的库的成败冒充本进程的。
     record_ledger: bool,
+    /// 发布事务能不能分到写道上并发提交（ADR-112）。
+    ///
+    /// 写道（`model_write_lanes`）另开的连接连的是**本进程配置的那台库**，所以也只有写全局库的目标才能用：
+    /// 自带句柄的目标走写道，行就落到别的库里去了。
+    write_lanes: bool,
 }
 
 impl PersistTarget<'_> {
@@ -213,6 +218,7 @@ impl PersistTarget<'_> {
             medium,
             converge_spatial: true,
             record_ledger: true,
+            write_lanes: true,
         }
     }
 
@@ -223,6 +229,7 @@ impl PersistTarget<'_> {
             medium,
             converge_spatial: false,
             record_ledger: false,
+            write_lanes: false,
         }
     }
 
@@ -1625,7 +1632,9 @@ async fn persist_roots_batched_unacked_impl(
         // 正常路径把最多 512 根合进同一笔原子事务，避免大库退化成几万次网络往返。
         // 若 SQL 硬上限、数据事件或传输错误让整组失败，事务本身零提交；随后二分重试，
         // 直到定位到单根。于是成功路径保留合块吞吐，异常路径仍以根为赔付边界。
-        match persist_group(db, &live, &stray_epilogue).await {
+        // 写道每组现问一次（ADR-112）：上一组在写道上出过错，那组写道已经收掉，这里问到的就是没有。
+        let lanes = publication_lanes(target).await;
+        match persist_group(db, &live, &stray_epilogue, lanes.as_ref()).await {
             Ok(outcome) => {
                 accept_group_outcome(
                     &live,
@@ -1660,7 +1669,8 @@ async fn persist_roots_batched_unacked_impl(
                 retries.push_back((middle, live.len()));
                 while let Some((start, end)) = retries.pop_front() {
                     let retry = &live[start..end];
-                    match persist_group(db, retry, &stray_epilogue).await {
+                    let lanes = publication_lanes(target).await;
+                    match persist_group(db, retry, &stray_epilogue, lanes.as_ref()).await {
                         Ok(outcome) => {
                             accept_group_outcome(
                                 retry,
@@ -1779,7 +1789,8 @@ async fn persist_shares_concurrently(
     let mut pending = Vec::with_capacity(live.len());
     for (index, one) in live.iter().enumerate() {
         pending.push(async move {
-            let outcome = persist_group(db, std::slice::from_ref(one), stray_epilogue).await;
+            // 多写者这个实验开关自己已经是「每根一个写者」，不再叠写道。
+            let outcome = persist_group(db, std::slice::from_ref(one), stray_epilogue, None).await;
             (index, outcome)
         });
     }
@@ -1886,14 +1897,139 @@ fn publication_failure_kind(error: &anyhow::Error) -> PersistFailureKind {
     }
 }
 
+/// 这个目标的发布事务此刻能用的写道（ADR-112）；`None` = 一笔一笔发在目标自己的连接上。
+///
+/// 只有写全局库的目标才问得到（[`PersistTarget::write_lanes`]）；写道没开、歇着、建不出来也是 `None`。
+async fn publication_lanes(
+    target: PersistTarget<'_>,
+) -> Option<std::sync::Arc<crate::fast_model::model_write_lanes::WriteLanes>> {
+    if !target.write_lanes {
+        return None;
+    }
+    crate::fast_model::model_write_lanes::lanes().await
+}
+
+/// 写道上一笔发布事务装到这么多字节就封。一根自己的块不劈（`pieces` 的一项是原子的），所以单笔可以更大。
+///
+/// 取小不取大：一片（写道数那么多笔）提交期间攥着空间串行锁，空间查询要等它；笔小、片就短。
+const LANE_TRANSACTION_BYTES: usize = 512 * 1024;
+
+/// 一组的几何块装出来至少这么多笔才走写道。只有一笔的组（增量窗口一次几个根）没有并发可言：照老路一笔发在
+/// 目标的连接上是一次往返、不碰空间串行锁，走写道是四次往返加一次锁。
+const LANE_GROUP_MIN_TRANSACTIONS: usize = 2;
+
+/// 把一组的几何块装成给写道的事务：按字节贪心装，装到 [`LANE_TRANSACTION_BYTES`] 或 [`PERSIST_CHUNK`] 条就封。
+/// 每笔自己包好 `BEGIN … COMMIT`，**不带**空间版本号递增（[`commit_group_bracketed`] 在片前片后各递增一次）。
+fn pack_lane_transactions(pieces: &[(usize, String)]) -> Vec<String> {
+    let mut transactions = Vec::new();
+    let mut current = String::new();
+    let mut packed = 0usize;
+    for (records, sql) in pieces {
+        if !current.is_empty()
+            && (current.len() + sql.len() > LANE_TRANSACTION_BYTES
+                || packed + records > PERSIST_CHUNK)
+        {
+            transactions.push(publication_transaction(&std::mem::take(&mut current)));
+            packed = 0;
+        }
+        current.push_str(sql);
+        packed += records;
+    }
+    if !current.is_empty() {
+        transactions.push(publication_transaction(&current));
+    }
+    transactions
+}
+
+/// [`commit_group_bracketed`] 提交了几笔、最大一笔多少字节。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LaneCommit {
+    commits: usize,
+    max_transaction_bytes: usize,
+}
+
+/// 一组的发布事务分到写道上并发提交（ADR-112）。`transactions` 是装好的几何事务（[`pack_lane_transactions`]），
+/// `lane` 把一批互不相干的事务在写道上跑完（生产上是 [`WriteLanes::run_all_bounded`]），`shared` 在目标自己的连接上
+/// 提交一笔（生产上是 [`commit_publication_transaction`]，与库连接断开的信号竞速），`width` 是写道数。
+///
+/// 与 [`pack_publication_transactions`] 那条老路的差别：
+///
+/// - **开头那一笔走目标自己的连接、先行**：`opening`（整片删、分支重置、清边，加上调用方的 F3 那一句）单独一笔，
+///   在任何一笔几何之前提交。两个理由。它删的是这些根名下的全部旧行，排到插入之后就会把刚插的行删掉。而且它
+///   **不能**上写道：写道上的语句带期限，到期就在目标的连接上整组重做，一笔迟到的删除会把重做出来的行删掉
+///   （`model_write_lanes` 的模块文档）；同一条连接上它一定先于重做的那几笔开始，迟到不了。F3 那一句先行是为了
+///   「库里有这一代的边 ⇒ 水位行上记着这一代」不靠最后一笔：记早了只是让下一个任务多欠一次重算。
+/// - **几何块同时在飞**：`width` 笔一片，片内各笔并发；
+/// - **空间版本号在片前片后各递增一次**，整片攥着空间串行锁（[`lock_spatial_serial`]）。每笔自带递增的话，几笔
+///   同时在飞必然撞在 `spatial_epoch:current` 那一行上。两个读这个号的人各自被哪一次递增护住，见 ADR-111 的论证
+///   （ADR-112 把它从删除搬到发布）：先递增护启动时的指纹比对（中途崩了，库上的号已经比落盘快照新）；后递增护
+///   指针重建前后那一对读数（它第二次读数要拿串行锁，拿到时这一片已经做完、号已经变了）。
+///
+/// 中途出错时这一组可能只写了一部分：后递增照做（号只多不少），错误上抛。调用方照老路在目标的连接上整组重做。
+///
+/// [`WriteLanes::run_all_bounded`]: crate::fast_model::model_write_lanes::WriteLanes::run_all_bounded
+/// [`lock_spatial_serial`]: crate::fast_model::spatial_state::lock_spatial_serial
+async fn commit_group_bracketed<Lane, LaneRun, Shared, SharedRun>(
+    width: usize,
+    opening: &str,
+    transactions: Vec<String>,
+    lane: Lane,
+    shared: Shared,
+) -> anyhow::Result<LaneCommit>
+where
+    Lane: Fn(Vec<String>, &'static str) -> LaneRun,
+    LaneRun: std::future::Future<Output = anyhow::Result<()>>,
+    Shared: Fn(String) -> SharedRun,
+    SharedRun: std::future::Future<Output = anyhow::Result<()>>,
+{
+    let landed = LaneCommit {
+        commits: transactions.len() + usize::from(!opening.is_empty()),
+        max_transaction_bytes: transactions
+            .iter()
+            .map(String::len)
+            .chain([opening.len()])
+            .max()
+            .unwrap_or(0),
+    };
+    let bump = crate::fast_model::aabb_tree::render_spatial_epoch_bump();
+    let width = width.max(1);
+    // 只有开头那一笔、没有几何事务时照样要走一片：整片删也改了树应有的内容。
+    let slices = transactions.len().div_ceil(width).max(1);
+    let mut transactions = transactions.into_iter();
+    for slice in 0..slices {
+        let batch = transactions.by_ref().take(width).collect::<Vec<_>>();
+        let _serial = crate::fast_model::spatial_state::lock_spatial_serial().await;
+        let _probe = crate::bench_probe::span("wb.lanes_slice");
+        lane(vec![bump.clone()], "model publication bracket").await?;
+        let written = async {
+            if slice == 0 && !opening.is_empty() {
+                shared(opening.to_owned()).await?;
+            }
+            if !batch.is_empty() {
+                lane(batch, "model publication group").await?;
+            }
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+        let closed = lane(vec![bump.clone()], "model publication bracket").await;
+        written?;
+        closed?;
+    }
+    Ok(landed)
+}
+
 /// 一组过了房间关卡的根：渲一笔、发一笔。失败即返回 Err，调用方把这一组记成失败。
 /// 每根的顺序：最终几何 → 房间归属 → 同事务写模型行与房间边（回执不落库，ADR-079）。
 /// `epilogue` 是调用方要随本组**最后一笔**一起提交的语句（[`stray_room_generation_statement`]：本组按另一代写边时
 /// 在水位行上记一笔，F3 落库）；本组一条几何都没有（只有回执没有几何的根）时不带——没有边可陈旧，不必记。
+///
+/// `lanes` 给了，这一组的几何块就分到写道上并发提交（[`commit_group_bracketed`]，ADR-112）；中途出了错就把
+/// 那组写道收掉、这一组照老路在 `db` 上整组重做——重做从整片删开始，结果不会比没有写道时差。
 async fn persist_group(
     db: &Surreal<Any>,
     group: &[LiveShare<'_>],
     epilogue: &str,
+    lanes: Option<&std::sync::Arc<crate::fast_model::model_write_lanes::WriteLanes>>,
 ) -> anyhow::Result<GroupOutcome> {
     // 本根要渲的完整记录；跨根重复由数据库幂等语义收敛。
     let records = group
@@ -2071,6 +2207,66 @@ async fn persist_group(
     let touches_geometry = !pieces.is_empty() || !sliced_roots.is_empty() || !branches.is_empty();
     // F3 落库那一句（调用方给的 epilogue）随本组最后一笔；一条几何都没有的组不带——没有边可陈旧。
     let epilogue = if pieces.is_empty() { "" } else { epilogue };
+    // 写道（ADR-112）：几何块装出来不到 [`LANE_GROUP_MIN_TRANSACTIONS`] 笔的组照老路走。
+    let on_lanes = lanes
+        .map(|lanes| (lanes, pack_lane_transactions(&pieces)))
+        .filter(|(_, transactions)| transactions.len() >= LANE_GROUP_MIN_TRANSACTIONS);
+    if let Some((lanes, transactions)) = on_lanes {
+        let commit_started = std::time::Instant::now();
+        let opening = format!("{prelude}{epilogue}");
+        let link = crate::sul_db_link::LinkHandle::process();
+        let landed = commit_group_bracketed(
+            lanes.width(),
+            &opening,
+            transactions,
+            |batch, what| lanes.run_all_bounded(batch, what),
+            |opening| {
+                let link = &link;
+                async move {
+                    let what = "model publication opening";
+                    let commit = commit_publication_transaction(db, &opening, what);
+                    crate::sul_db_link::on_link(link, what, commit).await
+                }
+            },
+        )
+        .await;
+        crate::bench_probe::add("wb.commit", commit_started.elapsed().as_micros());
+        match landed {
+            Ok(landed) => {
+                log::info!(
+                    "model publication group settled on the write lanes: roots={} records={} ptset_rows={ptset_rows} sliced_roots={} slice_sources={} read={:.1}ms tx={} lanes={} commit={:.1}ms",
+                    group.len(),
+                    records.len(),
+                    sliced_roots.len(),
+                    slice_sources.len(),
+                    slice_read_elapsed.as_secs_f64() * 1000.0,
+                    landed.commits,
+                    lanes.width(),
+                    commit_started.elapsed().as_secs_f64() * 1000.0,
+                );
+                return Ok(GroupOutcome {
+                    upserted: records.len(),
+                    removed: cleared_room_edges.len(),
+                    receipts: receipted,
+                    commits: landed.commits,
+                    room_edges: room_edge_count,
+                    room_carried,
+                    room_recomputed,
+                    max_transaction_bytes: landed.max_transaction_bytes,
+                    refresh: deferred_refresh,
+                    boxes: tree_boxes,
+                    cleared: cleared_room_edges,
+                });
+            }
+            Err(error) => {
+                crate::fast_model::model_write_lanes::retire(lanes, &error);
+                log::warn!(
+                    "model publication group of {} roots failed on the write lanes; redoing it on the shared connection: {error:#}",
+                    group.len()
+                );
+            }
+        }
+    }
     let transactions = pack_publication_transactions(&prelude, &pieces, epilogue, touches_geometry);
     if transactions.is_empty() {
         return Ok(GroupOutcome {
@@ -3799,7 +3995,7 @@ mod tests {
         let (live, failed) = room_stage(&shares, None);
         assert!(failed.is_empty());
         let db = Surreal::<Any>::init();
-        let error = persist_group(&db, &live, "").await.err().unwrap();
+        let error = persist_group(&db, &live, "", None).await.err().unwrap();
         assert_eq!(
             publication_failure_kind(&error),
             PersistFailureKind::Blocked
@@ -5593,6 +5789,382 @@ mod tests {
         assert_eq!(count(&db, "tubi_relate").await, 1);
         assert_eq!(publication_status_of(&store, ancestor_root).await, "ready");
         assert_eq!(publication_status_of(&store, NESTED_ROOT).await, "ready");
+    }
+
+    /// 一个库的全部内容，一张表一条字串（按 id 排好），空间版本号那张表除外——两条落库路径递增的次数本来就不同。
+    async fn dump_except_epoch(db: &Surreal<Any>) -> BTreeMap<String, String> {
+        let mut response = db
+            .query("INFO FOR DB;")
+            .await
+            .expect("info")
+            .check()
+            .expect("info statement");
+        let info: Option<serde_json::Value> = response.take(0).expect("decode info");
+        let tables = info
+            .as_ref()
+            .and_then(|value| value.get("tables"))
+            .and_then(|tables| tables.as_object())
+            .map(|tables| tables.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let mut dump = BTreeMap::new();
+        for table in tables {
+            if table == "spatial_epoch" {
+                continue;
+            }
+            let mut response = db
+                .query(format!(
+                    "RETURN <string> (SELECT * FROM {table} ORDER BY id);"
+                ))
+                .await
+                .expect("dump")
+                .check()
+                .expect("dump statement");
+            let rows: Option<String> = response.take(0).expect("dump row");
+            dump.insert(table, rows.unwrap_or_default());
+        }
+        dump
+    }
+
+    /// 够装出好几笔写道事务的一份投影：祖先根（带嵌套根的记录与一段管身）、嵌套根（只有回执），外加
+    /// [`BULK_ROOTS`] 个互不相干的根、每根 [`BULK_RECORDS`] 件烘焙几何。
+    fn bulk_store() -> (ModelMemoryStore, Vec<RefNo>) {
+        let ancestor_root = RefNo::new(24383, 1);
+        let store = ModelMemoryStore::default();
+        store.commit(ProjectionScope::Current, vec![ProjectionCommit {
+            upserts: vec![baked_record(), nested_root_record(), tube_record(0, TUBE_A)],
+            receipt: Some(test_receipt(ancestor_root, 3)),
+            ..ProjectionCommit::default()
+        }]);
+        store.commit(ProjectionScope::Current, vec![ProjectionCommit {
+            receipt: Some(test_receipt(NESTED_ROOT, 1)),
+            ..ProjectionCommit::default()
+        }]);
+        let mut roots = vec![ancestor_root, NESTED_ROOT];
+        for index in 0..BULK_ROOTS {
+            let root = bulk_root(index);
+            store.commit(ProjectionScope::Current, vec![ProjectionCommit {
+                upserts: (0..BULK_RECORDS)
+                    .map(|member| bulk_record(root, member))
+                    .collect(),
+                receipt: Some(test_receipt(root, BULK_RECORDS as usize)),
+                ..ProjectionCommit::default()
+            }]);
+            roots.push(root);
+        }
+        (store, roots)
+    }
+
+    const BULK_ROOTS: u32 = 6;
+    const BULK_RECORDS: u32 = 500;
+
+    fn bulk_root(index: u32) -> RefNo {
+        RefNo::new(24400 + index, 1)
+    }
+
+    /// `root` 名下的第 `member` 件：各件的来源、网格、盒都不同。
+    fn bulk_record(root: RefNo, member: u32) -> ProjectedGeometry {
+        let refno = RefNo::new(root.word0, 100 + member);
+        ProjectedGeometry {
+            record_id: format!("{}_{}", refno.word0, refno.word1),
+            geometry_id: GeometryId::Element {
+                refno: format!("{}/{}", refno.word0, refno.word1),
+            },
+            source_refno: refno,
+            mesh_id: format!("e3d_baked_v2_{:04x}{member:04x}", root.word0),
+            world_bounds: [[member as f32, 0.0, 0.0], [member as f32 + 1.0, 2.0, 3.0]],
+            ancestors: vec![packed_refno(refno), packed_refno(root)],
+            ..baked_record()
+        }
+    }
+
+    /// ADR-112：同一组根，走写道与走老路落下的行逐表逐字相同（空间版本号除外：老路每笔递增一次，写道每片前后各一次）。
+    /// 先落一遍、改掉几根再落一遍，第二遍的整片删也在比的范围里。
+    #[tokio::test]
+    async fn a_group_published_on_the_write_lanes_lands_exactly_what_the_single_writer_lands() {
+        use crate::fast_model::model_write_lanes::WriteLanes;
+
+        let single = surreal_mem().await;
+        let laned = surreal_mem().await;
+        seed_pe(&single).await;
+        seed_pe(&laned).await;
+        let lanes = WriteLanes::from_connections(vec![laned.clone(), laned.clone(), laned.clone()]);
+        let (store, roots) = bulk_store();
+
+        let mut lane_epoch = 0;
+        for round in 0..2 {
+            if round == 1 {
+                // 第二遍：祖先根丢掉管身、换一条记录的网格；第一个批量根只剩前一半的件。别的根原样重发。
+                let mut changed = baked_record();
+                changed.mesh_id = "e3d_baked_v2_feedface".into();
+                store.commit(ProjectionScope::Current, vec![ProjectionCommit {
+                    upserts: vec![changed],
+                    removals: vec![TUBE_A.into()],
+                    tube_branch_resets: vec![BRANCH],
+                    receipt: Some(test_receipt(roots[0], 2)),
+                    ..ProjectionCommit::default()
+                }]);
+                let kept = BULK_RECORDS / 2;
+                store.commit(ProjectionScope::Current, vec![ProjectionCommit {
+                    removals: (kept..BULK_RECORDS)
+                        .map(|member| bulk_record(bulk_root(0), member).record_id)
+                        .collect(),
+                    receipt: Some(test_receipt(bulk_root(0), kept as usize)),
+                    ..ProjectionCommit::default()
+                }]);
+            }
+            let shares = roots
+                .iter()
+                .map(|root| RootShare::load(&store, *root).expect("share"))
+                .collect::<Vec<_>>();
+            let (live, failed) = room_stage(&shares, None);
+            assert!(failed.is_empty());
+            let old = persist_group(&single, &live, "", None)
+                .await
+                .expect("single writer");
+            let new = persist_group(&laned, &live, "", Some(&lanes))
+                .await
+                .expect("write lanes");
+            assert_eq!(
+                (new.upserted, new.removed, new.receipts),
+                (old.upserted, old.removed, old.receipts),
+                "第 {round} 遍的账"
+            );
+            assert_eq!(
+                dump_except_epoch(&laned).await,
+                dump_except_epoch(&single).await,
+                "第 {round} 遍落下的行"
+            );
+            // 这一遍确实走了写道：开头那一笔之外至少两笔几何，每片前后各递增一次。
+            let transactions = new.commits - 1;
+            assert!(
+                transactions >= LANE_GROUP_MIN_TRANSACTIONS,
+                "{transactions}"
+            );
+            lane_epoch += 2 * transactions.div_ceil(lanes.width()) as i64;
+            assert_eq!(spatial_epoch(&laned).await, lane_epoch, "第 {round} 遍");
+        }
+        // 第二遍的整片删生效了。
+        assert_eq!(count(&single, "tubi_relate").await, 0);
+        let expected = 2 + i64::from(BULK_ROOTS * BULK_RECORDS - BULK_RECORDS / 2);
+        assert_eq!(count(&single, "inst_relate").await, expected);
+    }
+
+    /// ADR-112：写道上出了错，这一组照老路在给定的连接上整组重做，结果与没有写道时相同。
+    #[tokio::test]
+    async fn a_group_that_fails_on_the_write_lanes_is_redone_on_the_shared_connection() {
+        use crate::fast_model::model_write_lanes::WriteLanes;
+
+        let plain = surreal_mem().await;
+        let db = surreal_mem().await;
+        seed_pe(&plain).await;
+        seed_pe(&db).await;
+        // 一条没连上的连接：发什么都失败。
+        let broken = WriteLanes::from_connections(vec![Surreal::<Any>::init()]);
+        let (store, roots) = bulk_store();
+        let shares = roots
+            .iter()
+            .map(|root| RootShare::load(&store, *root).expect("share"))
+            .collect::<Vec<_>>();
+        let (live, failed) = room_stage(&shares, None);
+        assert!(failed.is_empty());
+        let old = persist_group(&plain, &live, "", None)
+            .await
+            .expect("single writer");
+        let redone = persist_group(&db, &live, "", Some(&broken))
+            .await
+            .expect("falls back to the shared connection");
+        assert_eq!(redone.commits, old.commits, "老路的笔数");
+        assert_eq!(
+            dump_except_epoch(&db).await,
+            dump_except_epoch(&plain).await
+        );
+        // 老路每笔自带一次递增。
+        assert_eq!(spatial_epoch(&db).await, old.commits as i64);
+    }
+
+    /// 几何块装出来只有一笔的组不走写道：照老路一笔发在目标的连接上（给的写道是坏的也无妨）。
+    #[tokio::test]
+    async fn a_group_that_packs_into_one_transaction_stays_off_the_write_lanes() {
+        use crate::fast_model::model_write_lanes::WriteLanes;
+
+        let db = surreal_mem().await;
+        seed_pe(&db).await;
+        let broken = WriteLanes::from_connections(vec![Surreal::<Any>::init()]);
+        let store = ModelMemoryStore::default();
+        let root = RefNo::new(24383, 1);
+        store.commit(ProjectionScope::Current, vec![ProjectionCommit {
+            upserts: vec![baked_record(), nested_root_record()],
+            receipt: Some(test_receipt(root, 2)),
+            ..ProjectionCommit::default()
+        }]);
+        let shares = vec![RootShare::load(&store, root).expect("share")];
+        let (live, failed) = room_stage(&shares, None);
+        assert!(failed.is_empty());
+        let outcome = persist_group(&db, &live, "", Some(&broken))
+            .await
+            .expect("single transaction");
+        assert_eq!(outcome.commits, 1);
+        assert_eq!(count(&db, "inst_relate").await, 2);
+        assert_eq!(spatial_epoch(&db).await, 1, "那一笔自带递增");
+    }
+
+    /// ADR-112 的提交次序：每片攥着锁「先递增 → 这一片的事务 → 后递增」；开头那一笔（整片删与 F3 那一句）只在
+    /// 第一片、走目标自己的连接、排在任何几何之前；片内出错照样补后递增，再把错误上抛。
+    #[tokio::test]
+    async fn lane_slices_are_bracketed_and_the_opening_goes_first_on_the_shared_connection() {
+        let bump = crate::fast_model::aabb_tree::render_spatial_epoch_bump();
+        // 五笔几何，写道宽 2 → 三片。
+        let transactions = || ["a", "b", "c", "d", "e"].map(String::from).to_vec();
+        let seen = std::sync::Mutex::new(Vec::<String>::new());
+        // 写道上的一批记成一条：各笔用加号连起来，递增记成 bump。
+        let labels = |batch: &[String]| {
+            batch
+                .iter()
+                .map(|sql| if *sql == bump { "bump" } else { sql.as_str() })
+                .collect::<Vec<_>>()
+                .join("+")
+        };
+        let lane = |batch: Vec<String>, _: &'static str| {
+            seen.lock().unwrap().push(labels(&batch));
+            async { Ok(()) }
+        };
+        // 目标自己的连接上的那一笔：记下它的全文（调用方给的语句原样、不带递增）。
+        let shared = |opening: String| {
+            seen.lock().unwrap().push(format!("shared[{opening}]"));
+            async { Ok(()) }
+        };
+
+        let landed = commit_group_bracketed(2, "delete; stray;", transactions(), lane, shared)
+            .await
+            .expect("commit");
+        assert_eq!(landed.commits, 6, "五笔几何 + 开头那一笔");
+        assert_eq!(landed.max_transaction_bytes, "delete; stray;".len());
+        let first = ["bump", "shared[delete; stray;]", "a+b", "bump"];
+        let second = ["bump", "c+d", "bump"];
+        let third = ["bump", "e", "bump"];
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [&first[..], &second[..], &third[..]].concat()
+        );
+
+        // 没有几何事务、只有开头那一笔：照样一片，前后各递增一次。
+        seen.lock().unwrap().clear();
+        commit_group_bracketed(2, "delete;", Vec::new(), lane, shared)
+            .await
+            .expect("delete only");
+        assert_eq!(*seen.lock().unwrap(), ["bump", "shared[delete;]", "bump"]);
+
+        // 第二片的几何失败：这一片照样补上后递增，后面的片不再做，错误上抛。
+        seen.lock().unwrap().clear();
+        let failing = |batch: Vec<String>, _: &'static str| {
+            let batch = labels(&batch);
+            seen.lock().unwrap().push(batch.clone());
+            async move {
+                anyhow::ensure!(batch != "c+d", "lane boom");
+                Ok(())
+            }
+        };
+        let error = commit_group_bracketed(2, "", transactions(), failing, shared)
+            .await
+            .expect_err("the failed slice surfaces");
+        assert!(format!("{error:#}").contains("lane boom"));
+        assert_eq!(*seen.lock().unwrap(), [
+            "bump", "a+b", "bump", "bump", "c+d", "bump"
+        ]);
+
+        // 开头那一笔失败：几何一笔都不发，后递增照补，错误上抛。
+        seen.lock().unwrap().clear();
+        let refusing = |_: String| {
+            seen.lock().unwrap().push("shared".to_owned());
+            async { anyhow::bail!("link lost") }
+        };
+        let error = commit_group_bracketed(2, "delete;", transactions(), lane, refusing)
+            .await
+            .expect_err("the opening transaction surfaces");
+        assert!(format!("{error:#}").contains("link lost"));
+        assert_eq!(*seen.lock().unwrap(), ["bump", "shared", "bump"]);
+    }
+
+    /// 给写道的事务按字节装：小块合进一笔，装满就封；一根自己的块再大也不劈；每笔自己包好事务头尾、不带递增。
+    #[test]
+    fn lane_transactions_pack_by_bytes_and_never_split_a_piece() {
+        let small = "INSERT IGNORE INTO aabb [] RETURN NONE;\n".to_owned();
+        let half = "y".repeat(LANE_TRANSACTION_BYTES / 2 + 1);
+        let huge = "z".repeat(LANE_TRANSACTION_BYTES * 3);
+        let packed = pack_lane_transactions(&[
+            (1, small.clone()),
+            (1, small.clone()),
+            (1, half.clone()),
+            (1, half.clone()),
+            (1, huge.clone()),
+            (1, small.clone()),
+        ]);
+        assert_eq!(packed.len(), 4);
+        let first = format!("{small}{small}{half}");
+        assert_eq!(packed[0], publication_transaction(&first));
+        assert_eq!(packed[1], publication_transaction(&half));
+        // 一根自己的块不劈。
+        assert_eq!(packed[2], publication_transaction(&huge));
+        assert_eq!(packed[3], publication_transaction(&small));
+        let bump = crate::fast_model::aabb_tree::render_spatial_epoch_bump();
+        assert!(packed.iter().all(|sql| !sql.contains(&bump)));
+        // 条数上限与老路同一个 [`PERSIST_CHUNK`]。
+        let full = (PERSIST_CHUNK, small.clone());
+        assert_eq!(pack_lane_transactions(&[full, (1, small)]).len(), 2);
+        assert!(pack_lane_transactions(&[]).is_empty());
+    }
+
+    /// 写道建好时先把名单里的表建一遍（`model_write_lanes::TABLES_WRITTEN_ON_LANES`）：发布事务写的每一张表都得在
+    /// 名单里——并发写时隐式建表会把表定义弄丢（见那个模块的文档）。
+    #[test]
+    fn every_table_a_publication_writes_is_defined_before_the_lanes_use_it() {
+        let listed = crate::fast_model::model_write_lanes::TABLES_WRITTEN_ON_LANES;
+        let sql = render_records(
+            &[
+                canonical_record(),
+                other_canonical_record(),
+                nested_root_record(),
+                tube_record(0, TUBE_A),
+            ],
+            WriteMode::Initial,
+        )
+        .expect("render");
+        let mut written = sql
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("INSERT RELATION IGNORE INTO ")
+                    .or_else(|| line.strip_prefix("INSERT IGNORE INTO "))
+                    .and_then(|rest| rest.split(' ').next())
+            })
+            .collect::<Vec<_>>();
+        assert!(written.len() >= 6, "样例应当写到几何那几张表: {written:?}");
+        // 随几何同笔写的另外几张：点集、线框、两张房间边，以及片前片后递增的那一行。
+        written.extend([
+            "pe_ptset",
+            "model_line",
+            "room_relate",
+            "room_panel_relate",
+            "spatial_epoch",
+        ]);
+        for table in written {
+            assert!(listed.contains(&table), "{table} 不在写道的建表名单里");
+        }
+        // 这几张的名字钉在渲染它们的源码上：改名或换表的人会在这里被拦住，回头把名单一起改。
+        for (source, needle) in [
+            (include_str!("ptset_rows.rs"), "\"pe_ptset\""),
+            (include_str!("line_rows.rs"), "\"model_line\""),
+            (
+                include_str!("room_model.rs"),
+                "INSERT RELATION INTO room_relate [",
+            ),
+            (
+                include_str!("room_model.rs"),
+                "INSERT RELATION INTO room_panel_relate [",
+            ),
+            (include_str!("aabb_tree.rs"), "spatial_epoch:current"),
+        ] {
+            assert!(source.contains(needle), "源码里找不到 {needle}");
+        }
     }
 
     /// 对账只读一次库：库里挂在根名下、存储里已经没有的几何在下一批里被删掉，
@@ -8358,7 +8930,7 @@ mod tests {
             .find("stray_room_generation_statement(db, dbnum, rooms.resident_generation())")
             .expect("那一句在分组之前算一次");
         let first_group = batched
-            .find("persist_group(db, &live, &stray_epilogue)")
+            .find("persist_group(db, &live, &stray_epilogue, lanes.as_ref())")
             .expect("合块那一路带着它");
         assert!(statement_at < first_group, "{batched}");
         assert_eq!(
