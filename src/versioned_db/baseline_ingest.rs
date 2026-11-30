@@ -506,7 +506,9 @@ fn dispatch_chunk(
             .extend(seeds);
     }
     // 与增量路同一个渲染器（`element_batch`，Fresh）：每笔事务就是一条消息，切块按 `tx_limits`。
+    let render_probe = crate::bench_probe::span("init.attr.render");
     let (transactions, report) = render_baseline_batches(chunk, dbnum as i32, uda_keys)?;
+    drop(render_probe);
     if let Some(notice) = report.split_notice(dbnum) {
         println!("{notice}");
     }
@@ -523,6 +525,8 @@ fn dispatch_chunk(
         progress.add_data_done(direct);
     }
     for ((index, sql), units) in transactions.into_iter().enumerate().zip(units) {
+        // 队列满了这里就等写者：这一格的累计用时就是解析被属性 lane 拖住的时间。
+        let _send_probe = crate::bench_probe::span("init.attr.lane_send");
         sender
             .send(
                 WriteJob::new(
@@ -586,6 +590,7 @@ async fn persist_dependency_closure(
         .map(String::len)
         .sum();
     let segment = dependency_segment(&batches, progress);
+    let _send_probe = crate::bench_probe::span("init.attr.dependency_send");
     for (cata_dbnum, batch) in &batches.by_dbnum {
         for (index, sql) in batch.transactions.iter().enumerate() {
             sender

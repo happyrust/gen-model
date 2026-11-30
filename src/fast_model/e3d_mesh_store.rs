@@ -132,6 +132,7 @@ pub fn geometry_record_id(geometry_id: &GeometryId, source_refno: RefNo) -> Stri
 
 pub fn ensure_mesh_file(path: &Path, mesh: &PlantMesh) -> anyhow::Result<MeshWrite> {
     if path.exists() {
+        let _probe = crate::bench_probe::span("mesh.verify_existing");
         return match verify_mesh_file(path, mesh) {
             Ok(()) => Ok(MeshWrite::Reused),
             Err(mismatch) => repair_mesh_file(path, mesh, &mismatch),
@@ -141,6 +142,7 @@ pub fn ensure_mesh_file(path: &Path, mesh: &PlantMesh) -> anyhow::Result<MeshWri
     let parent = path.parent().context("mesh 路径没有父目录")?;
     std::fs::create_dir_all(parent)?;
     let temp = stage_mesh_file(parent, path, mesh)?;
+    let _publish_probe = crate::bench_probe::span("mesh.publish");
     // `rename` overwrites an existing destination on Windows, so it is not a
     // create-if-absent primitive there. A same-directory hard-link publishes
     // the fully closed inode atomically without replacing a concurrent winner;
@@ -186,13 +188,19 @@ fn stage_mesh_file(
         std::process::id(),
         TEMP_MESH_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ));
-    let staged = mesh
-        .ser_to_file(&temp)
-        .and_then(|()| verify_mesh_file(&temp, mesh))
+    let write_probe = crate::bench_probe::span("mesh.stage_write");
+    let written = mesh.ser_to_file(&temp);
+    drop(write_probe);
+    let staged = written
+        .and_then(|()| {
+            let _probe = crate::bench_probe::span("mesh.stage_verify");
+            verify_mesh_file(&temp, mesh)
+        })
         // 校验过的是页缓存里的字节，不落盘等于没写：发布队列的 Result 帧 fsync 过、引用着
         // 这个 mesh id，掉电后帧还在而文件缺了半截，那条结果就只能作废重生成。所以先把临时
         // 文件本身刷下去，再发布到目标名上。
         .and_then(|()| {
+            let _probe = crate::bench_probe::span("mesh.stage_sync");
             std::fs::OpenOptions::new()
                 .write(true)
                 .open(&temp)?
