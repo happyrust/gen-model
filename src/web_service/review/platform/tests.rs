@@ -1303,6 +1303,215 @@ async fn post_sync(body: serde_json::Value) -> (StatusCode, SyncWorkflowResponse
     (status, payload)
 }
 
+async fn review_route_request(
+    router: Router<()>,
+    method: &str,
+    uri: &str,
+    token: &str,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, serde_json::Value) {
+    ensure_test_db().await;
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"));
+    let body = match body {
+        Some(json) => {
+            builder = builder.header("content-type", "application/json");
+            Body::from(json.to_string())
+        }
+        None => Body::empty(),
+    };
+    let response = router.oneshot(builder.body(body).unwrap()).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        panic!(
+            "{method} {uri} body: {e}: {}",
+            String::from_utf8_lossy(&bytes)
+        )
+    });
+    (status, json)
+}
+
+/// 校对节点上的一条批注先经设计标「已修改」、校对同意（fixed / agreed，最近处理人 JH），再把单子交到审核节点。返回 task id。
+async fn seed_agreed_annotation_at_sh(form_id: &str, annotation_id: &str) -> String {
+    cleanup_form_bundle(form_id).await;
+    let _ = test_db()
+        .await
+        .query("DELETE review_annotation_states WHERE form_id = $form_id")
+        .bind(("form_id", form_id.to_string()))
+        .await;
+    seed_task_with_record(
+        form_id,
+        "jd",
+        "submitted",
+        annotation_id,
+        "管径复核",
+        None,
+        None,
+        "rec-stale-snapshot",
+    )
+    .await;
+    let task = super::review_form::find_task_by_form_id(form_id)
+        .await
+        .expect("query task")
+        .expect("seeded task");
+    let sj = create_token("P-456", "SJ", Some("设计"), Some("sj"), None)
+        .expect("sj token")
+        .0;
+    let jh = create_token("P-456", "JH", Some("校核"), Some("jd"), None)
+        .expect("jd token")
+        .0;
+    for (token, action) in [(&sj, "fixed"), (&jh, "agree")] {
+        let (status, body) = review_route_request(
+            super::super::annotation_state::routes::<()>(),
+            "POST",
+            "/api/review/annotation-states/apply",
+            token,
+            Some(serde_json::json!({
+                "formId": form_id,
+                "taskId": task.id,
+                "annotationId": annotation_id,
+                "annotationType": "text",
+                "action": action,
+                "note": action
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{action}: {body}");
+    }
+    test_db()
+        .await
+        .query("UPDATE type::thing('review_tasks', $id) SET current_node = 'sh'")
+        .bind(("id", task.id.clone()))
+        .await
+        .expect("move task to sh")
+        .check()
+        .expect("move task to sh statements");
+    task.id
+}
+
+/// 审核人 SH 保存一条确认记录，批注快照里带的是校对确认时的旧状态（open / pending），
+/// 另带一条还没有任何处理状态的新批注。返回 SH 的 token。
+async fn save_record_with_stale_snapshot(
+    task_id: &str,
+    annotation_id: &str,
+    new_annotation_id: &str,
+) -> String {
+    let sh = create_token("P-456", "SH", Some("审核"), Some("sh"), None)
+        .expect("sh token")
+        .0;
+    let stale = serde_json::json!({ "resolutionStatus": "open", "decisionStatus": "pending" });
+    let (status, body) = review_route_request(
+        super::super::records::routes::<()>(),
+        "POST",
+        "/api/review/records",
+        &sh,
+        Some(serde_json::json!({
+            "taskId": task_id,
+            "type": "batch",
+            "annotations": [
+                { "id": annotation_id, "annotationType": "text", "text": "管径复核", "refnos": ["24381/145018"], "reviewState": stale },
+                { "id": new_annotation_id, "annotationType": "text", "text": "审核新提的", "refnos": ["24381/145018"], "reviewState": stale }
+            ],
+            "cloudAnnotations": [],
+            "rectAnnotations": [],
+            "obbAnnotations": [],
+            "measurements": [],
+            "note": "审核带旧快照确认"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    sh
+}
+
+async fn annotation_state_by_id(
+    form_id: &str,
+    task_id: &str,
+    token: &str,
+    annotation_id: &str,
+) -> serde_json::Value {
+    let (status, body) = review_route_request(
+        super::super::annotation_state::routes::<()>(),
+        "GET",
+        &format!("/api/review/annotation-states?form_id={form_id}&task_id={task_id}"),
+        token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["states"]
+        .as_array()
+        .expect("states array")
+        .iter()
+        .find(|s| s["annotationId"] == annotation_id)
+        .cloned()
+        .unwrap_or_else(|| panic!("no state for {annotation_id}: {body}"))
+}
+
+/// #456：已同意的批注，下一节点负责人带旧快照保存确认记录后，处理状态、最近处理人和节点都不变；
+/// 还没有处理状态的新批注照旧按快照建初始行。
+#[tokio::test]
+async fn test_record_save_with_stale_snapshot_keeps_agreed_annotation_state() {
+    let form_id = "FORM-456-STALE";
+    let task_id = seed_agreed_annotation_at_sh(form_id, "ann-456-agreed").await;
+    let sh = save_record_with_stale_snapshot(&task_id, "ann-456-agreed", "ann-456-new").await;
+
+    let agreed = annotation_state_by_id(form_id, &task_id, &sh, "ann-456-agreed").await;
+    assert_eq!(agreed["resolutionStatus"], "fixed", "{agreed}");
+    assert_eq!(agreed["decisionStatus"], "agreed", "{agreed}");
+    assert_eq!(agreed["updatedById"], "JH", "{agreed}");
+    assert_eq!(agreed["workflowNode"], "jd", "{agreed}");
+
+    let fresh = annotation_state_by_id(form_id, &task_id, &sh, "ann-456-new").await;
+    assert_eq!(fresh["resolutionStatus"], "open", "{fresh}");
+    assert_eq!(fresh["decisionStatus"], "pending", "{fresh}");
+
+    cleanup_form_bundle(form_id).await;
+}
+
+/// #456：第 1 轮已同意的批注，单子驳回进第 2 轮后有人带旧快照确认，不能给它建一条第 2 轮的 open / pending。
+#[tokio::test]
+async fn test_record_save_in_next_round_does_not_reopen_agreed_annotation() {
+    let form_id = "FORM-456-ROUND";
+    let task_id = seed_agreed_annotation_at_sh(form_id, "ann-456-round").await;
+    test_db()
+        .await
+        .query(
+            "CREATE review_workflow_history SET task_id = $task_id, form_id = $form_id, \
+             node = 'sh', action = 'return', target_node = 'sj', actor_id = 'SH', \
+             actor_role = 'sh', actor_name = '审核', source = 'test', created_at = time::now()",
+        )
+        .bind(("task_id", task_id.clone()))
+        .bind(("form_id", form_id.to_string()))
+        .await
+        .expect("seed return history")
+        .check()
+        .expect("seed return history statements");
+    let sh = save_record_with_stale_snapshot(&task_id, "ann-456-round", "ann-456-round-new").await;
+
+    let agreed = annotation_state_by_id(form_id, &task_id, &sh, "ann-456-round").await;
+    assert_eq!(agreed["resolutionStatus"], "fixed", "{agreed}");
+    assert_eq!(agreed["decisionStatus"], "agreed", "{agreed}");
+    let mut rounds = test_db()
+        .await
+        .query(
+            "SELECT VALUE review_round FROM review_annotation_states \
+             WHERE form_id = $form_id AND annotation_id = 'ann-456-round'",
+        )
+        .bind(("form_id", form_id.to_string()))
+        .await
+        .expect("query rounds");
+    let rounds: Vec<u32> = rounds.take(0).expect("rounds");
+    assert_eq!(rounds, vec![1], "只有第 1 轮那一行");
+
+    cleanup_form_bundle(form_id).await;
+}
+
 /// 只有 obb 批注的确认记录（`obb_annotations` 有一条 open，其余三类为空）。
 async fn insert_obb_only_record(task_id: &str, form_id: &str, annotation_id: &str) {
     test_db()
@@ -2522,4 +2731,644 @@ async fn test_external_workflow_mode_blocks_internal_transitions() {
         assert_eq!(payload["error_code"], "WORKFLOW_MODE_EXTERNAL");
         assert_eq!(payload["error_message"], "外部流程模式下流转由 PMS 驱动");
     }
+}
+
+async fn annotation_state_request(
+    method: &str,
+    uri: &str,
+    token: &str,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, serde_json::Value) {
+    ensure_test_db().await;
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"));
+    let body = match body {
+        Some(json) => {
+            builder = builder.header("content-type", "application/json");
+            Body::from(json.to_string())
+        }
+        None => Body::empty(),
+    };
+    let response = super::super::annotation_state::routes::<()>()
+        .oneshot(builder.body(body).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|e| panic!("{method} {uri} body: {e}: {}", String::from_utf8_lossy(&bytes)));
+    (status, json)
+}
+
+/// #445：设计将批注标为 `wont_fix` 后校对点 `agree`，必须保留 `resolutionStatus = "wont_fix"`
+/// （含 history 第二条），且过 `POST /api/review/annotations/check` 判为已通过、不拦流转。
+#[tokio::test]
+async fn test_agree_after_wont_fix_preserves_wont_fix_and_passes_annotation_check() {
+    let form_id = "FORM-445-WONT-FIX";
+    cleanup_form_bundle(form_id).await;
+    seed_task_with_record(
+        form_id,
+        "jd",
+        "submitted",
+        "ann-445-wontfix",
+        "直管段长度复核",
+        None,
+        None,
+        "rec-445-wontfix",
+    )
+    .await;
+    let task = super::review_form::find_task_by_form_id(form_id)
+        .await
+        .expect("query task")
+        .expect("seeded task");
+
+    let sj_token = create_token("P-445", "SJ", Some("设计"), Some("sj"), None)
+        .expect("sj token")
+        .0;
+    let jd_token = create_token("P-445", "JH", Some("校核"), Some("jd"), None)
+        .expect("jd token")
+        .0;
+
+    let (status, first) = annotation_state_request(
+        "POST",
+        "/api/review/annotation-states/apply",
+        &sj_token,
+        Some(serde_json::json!({
+            "formId": form_id,
+            "taskId": task.id,
+            "annotationId": "ann-445-wontfix",
+            "annotationType": "text",
+            "action": "wont_fix",
+            "note": "实测 2338 mm 与图面一致，无需修改"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["state"]["resolutionStatus"], "wont_fix");
+    assert_eq!(first["state"]["decisionStatus"], "pending");
+
+    let (status, second) = annotation_state_request(
+        "POST",
+        "/api/review/annotation-states/apply",
+        &jd_token,
+        Some(serde_json::json!({
+            "formId": form_id,
+            "taskId": task.id,
+            "annotationId": "ann-445-wontfix",
+            "annotationType": "text",
+            "action": "agree",
+            "note": "已核对测量证据，同意不修改"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["state"]["resolutionStatus"], "wont_fix");
+    assert_eq!(second["state"]["decisionStatus"], "agreed");
+    let history = second["state"]["history"]
+        .as_array()
+        .expect("state history array");
+    assert_eq!(history.len(), 2, "{second}");
+    assert_eq!(history[0]["action"], "wont_fix");
+    assert_eq!(history[0]["resolutionStatus"], "wont_fix");
+    assert_eq!(history[1]["action"], "agree");
+    assert_eq!(history[1]["resolutionStatus"], "wont_fix");
+    assert_eq!(history[1]["decisionStatus"], "agreed");
+
+    let (status, queried) = annotation_state_request(
+        "GET",
+        &format!(
+            "/api/review/annotation-states?form_id={}&task_id={}",
+            form_id, task.id
+        ),
+        &jd_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{queried}");
+    let states = queried["states"].as_array().expect("states array");
+    assert_eq!(states.len(), 1, "{queried}");
+    assert_eq!(states[0]["resolutionStatus"], "wont_fix");
+    assert_eq!(states[0]["decisionStatus"], "agreed");
+    assert_eq!(states[0]["history"][1]["resolutionStatus"], "wont_fix");
+
+    // 独立批注闸门接口：`wont_fix` / `agreed` 判为已通过，不拦流转
+    let (status, bytes) = post_json(
+        "/api/review/annotations/check",
+        serde_json::json!({
+            "form_id": form_id,
+            "token": s2s_token("JH", "jd"),
+            "intent": "agree_advance"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let check: serde_json::Value = serde_json::from_slice(&bytes).expect("check json");
+    assert_eq!(check["success"], true, "{check}");
+    assert_eq!(check["data"]["passed"], true, "{check}");
+    assert_eq!(check["data"]["recommended_action"], "submit", "{check}");
+    assert_eq!(check["data"]["summary"]["total"], 1, "{check}");
+    assert_eq!(check["data"]["summary"]["approved"], 1, "{check}");
+    assert_eq!(check["data"]["summary"]["open"], 0, "{check}");
+    assert_eq!(check["data"]["summary"]["pending_review"], 0, "{check}");
+    assert_eq!(check["data"]["summary"]["rejected"], 0, "{check}");
+    assert!(
+        check["data"]["blockers"]
+            .as_array()
+            .is_some_and(|b| b.is_empty()),
+        "{check}"
+    );
+
+    cleanup_form_bundle(form_id).await;
+}
+
+/// #445：设计标为 `fixed` 后校对点 `agree`，保持 `fixed` / `agreed` 与原行为一致。
+#[tokio::test]
+async fn test_agree_after_fixed_keeps_fixed_in_state_and_history() {
+    let form_id = "FORM-445-FIXED";
+    cleanup_form_bundle(form_id).await;
+    seed_task_with_record(
+        form_id,
+        "jd",
+        "submitted",
+        "ann-445-fixed",
+        "管径已修正",
+        None,
+        None,
+        "rec-445-fixed",
+    )
+    .await;
+    let task = super::review_form::find_task_by_form_id(form_id)
+        .await
+        .expect("query task")
+        .expect("seeded task");
+
+    let sj_token = create_token("P-445", "SJ", Some("设计"), Some("sj"), None)
+        .expect("sj token")
+        .0;
+    let jd_token = create_token("P-445", "JH", Some("校核"), Some("jd"), None)
+        .expect("jd token")
+        .0;
+
+    let (status, first) = annotation_state_request(
+        "POST",
+        "/api/review/annotation-states/apply",
+        &sj_token,
+        Some(serde_json::json!({
+            "formId": form_id,
+            "taskId": task.id,
+            "annotationId": "ann-445-fixed",
+            "annotationType": "text",
+            "action": "fixed",
+            "note": "已按意见修改"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["state"]["resolutionStatus"], "fixed");
+    assert_eq!(first["state"]["decisionStatus"], "pending");
+
+    let (status, second) = annotation_state_request(
+        "POST",
+        "/api/review/annotation-states/apply",
+        &jd_token,
+        Some(serde_json::json!({
+            "formId": form_id,
+            "taskId": task.id,
+            "annotationId": "ann-445-fixed",
+            "annotationType": "text",
+            "action": "agree",
+            "note": "复核确认"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["state"]["resolutionStatus"], "fixed");
+    assert_eq!(second["state"]["decisionStatus"], "agreed");
+    let history = second["state"]["history"]
+        .as_array()
+        .expect("state history array");
+    assert_eq!(history.len(), 2, "{second}");
+    assert_eq!(history[1]["action"], "agree");
+    assert_eq!(history[1]["resolutionStatus"], "fixed");
+    assert_eq!(history[1]["decisionStatus"], "agreed");
+
+    cleanup_form_bundle(form_id).await;
+}
+
+async fn records_request(
+    method: &str,
+    uri: &str,
+    token: &str,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, serde_json::Value) {
+    ensure_test_db().await;
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"));
+    let body = match body {
+        Some(json) => {
+            builder = builder.header("content-type", "application/json");
+            Body::from(json.to_string())
+        }
+        None => Body::empty(),
+    };
+    let response = super::super::records::routes::<()>()
+        .oneshot(builder.body(body).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|e| panic!("{method} {uri} body: {e}: {}", String::from_utf8_lossy(&bytes)));
+    (status, json)
+}
+
+/// #446：终态（approved / cancelled）确认记录读写守卫，以及审核中单据的 recordBaseRevision CAS。
+#[tokio::test]
+async fn test_record_terminal_readonly_and_revision_cas_handlers() {
+    // 1. approved 终态：POST / DELETE item / DELETE clear-task 一律 409 只读，GET 照常返回。
+    let approved_form = "FORM-446-APPROVED";
+    cleanup_form_bundle(approved_form).await;
+    insert_task_seed(approved_form, "SJ", "JH", "PZ", "pz", "approved").await;
+    let approved_task = super::review_form::find_task_by_form_id(approved_form)
+        .await
+        .expect("query approved task")
+        .expect("approved task");
+    insert_review_record_with_state(
+        &approved_task.id,
+        approved_form,
+        "ann-446-approved",
+        "已批准证据",
+        Some("fixed"),
+        Some("agreed"),
+        "rec-446-approved",
+    )
+    .await;
+    let pz_token = create_token("P-446", "PZ", Some("批准人"), Some("pz"), None)
+        .expect("pz token")
+        .0;
+
+    let (status, post_res) = records_request(
+        "POST",
+        "/api/review/records",
+        &pz_token,
+        Some(serde_json::json!({
+            "taskId": approved_task.id,
+            "type": "batch",
+            "note": "终态写入应被拒"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{post_res}");
+    assert_eq!(
+        post_res["errorMessage"],
+        "当前校审任务已结束，确认记录只读"
+    );
+
+    let (status, list_res) = records_request(
+        "GET",
+        &format!("/api/review/records/by-task/{}", approved_task.id),
+        &pz_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list_res}");
+    let existing_records = list_res["records"].as_array().expect("records array");
+    assert_eq!(existing_records.len(), 1, "{list_res}");
+    let existing_id = existing_records[0]["id"].as_str().expect("record id");
+
+    let (status, del_res) = records_request(
+        "DELETE",
+        &format!("/api/review/records/item/{existing_id}"),
+        &pz_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{del_res}");
+    assert_eq!(
+        del_res["error_message"],
+        "当前校审任务已结束，确认记录只读"
+    );
+
+    let (status, clear_res) = records_request(
+        "DELETE",
+        &format!("/api/review/records/clear-task/{}", approved_task.id),
+        &pz_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{clear_res}");
+    assert_eq!(
+        clear_res["error_message"],
+        "当前校审任务已结束，确认记录只读"
+    );
+
+    let (status, after_res) = records_request(
+        "GET",
+        &format!("/api/review/records/by-task/{}", approved_task.id),
+        &pz_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{after_res}");
+    assert_eq!(after_res["records"].as_array().unwrap().len(), 1);
+    cleanup_form_bundle(approved_form).await;
+
+    // 2. cancelled 终态同样 409 只读。
+    let cancelled_form = "FORM-446-CANCELLED";
+    cleanup_form_bundle(cancelled_form).await;
+    insert_task_seed(cancelled_form, "SJ", "JH", "PZ", "jd", "cancelled").await;
+    let cancelled_task = super::review_form::find_task_by_form_id(cancelled_form)
+        .await
+        .expect("query cancelled task")
+        .expect("cancelled task");
+    let jh_token = create_token("P-446", "JH", Some("校核人"), Some("jd"), None)
+        .expect("jh token")
+        .0;
+    let (status, cancel_res) = records_request(
+        "POST",
+        "/api/review/records",
+        &jh_token,
+        Some(serde_json::json!({
+            "taskId": cancelled_task.id,
+            "type": "batch",
+            "note": "已取消写入应被拒"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{cancel_res}");
+    assert_eq!(
+        cancel_res["errorMessage"],
+        "当前校审任务已结束，确认记录只读"
+    );
+    cleanup_form_bundle(cancelled_form).await;
+
+    // 3. 审核中单据：新建无需基线；二次保存带正确基线换新修订号；旧/错误/空基线 409 且内容不变。
+    let active_form = "FORM-446-ACTIVE";
+    cleanup_form_bundle(active_form).await;
+    insert_task_seed(active_form, "SJ", "JH", "PZ", "jd", "submitted").await;
+    let active_task = super::review_form::find_task_by_form_id(active_form)
+        .await
+        .expect("query active task")
+        .expect("active task");
+
+    let (status, first_save) = records_request(
+        "POST",
+        "/api/review/records",
+        &jh_token,
+        Some(serde_json::json!({
+            "taskId": active_task.id,
+            "type": "batch",
+            "note": "第一版确认"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first_save}");
+    let rev1 = first_save["record"]["recordRevision"]
+        .as_str()
+        .expect("rev1")
+        .to_string();
+    assert!(!rev1.is_empty());
+
+    // 带错误基线被拒 409
+    let (status, bad_base) = records_request(
+        "POST",
+        "/api/review/records",
+        &jh_token,
+        Some(serde_json::json!({
+            "taskId": active_task.id,
+            "recordBaseRevision": "00000000-0000-0000-0000-000000000000",
+            "type": "batch",
+            "note": "错误基线覆盖"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{bad_base}");
+    assert!(
+        bad_base["errorMessage"]
+            .as_str()
+            .unwrap_or("")
+            .contains("确认记录已更新或删除"),
+        "{bad_base}"
+    );
+
+    // 带正确基线二次保存成功并换新修订号
+    let (status, second_save) = records_request(
+        "POST",
+        "/api/review/records",
+        &jh_token,
+        Some(serde_json::json!({
+            "taskId": active_task.id,
+            "recordBaseRevision": rev1,
+            "type": "batch",
+            "note": "第二版确认"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second_save}");
+    let rev2 = second_save["record"]["recordRevision"]
+        .as_str()
+        .expect("rev2")
+        .to_string();
+    assert_ne!(rev1, rev2);
+
+    // 复用旧基线 rev1（包括无变化和改备注）均被拒 409，且内容保持「第二版确认」
+    let (status, stale_save) = records_request(
+        "POST",
+        "/api/review/records",
+        &jh_token,
+        Some(serde_json::json!({
+            "taskId": active_task.id,
+            "recordBaseRevision": rev1,
+            "type": "batch",
+            "note": "旧基线回写"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale_save}");
+    assert!(
+        stale_save["errorMessage"]
+            .as_str()
+            .unwrap_or("")
+            .contains("确认记录已更新或删除"),
+        "{stale_save}"
+    );
+
+    // 再次保存相同内容（no-op 刷新路径）带正确基线 rev2 成功并换 rev3
+    let (status, noop_save) = records_request(
+        "POST",
+        "/api/review/records",
+        &jh_token,
+        Some(serde_json::json!({
+            "taskId": active_task.id,
+            "recordBaseRevision": rev2,
+            "type": "batch",
+            "note": "第二版确认"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{noop_save}");
+    let rev3 = noop_save["record"]["recordRevision"]
+        .as_str()
+        .expect("rev3")
+        .to_string();
+    assert_ne!(rev2, rev3);
+
+    let (status, final_list) = records_request(
+        "GET",
+        &format!("/api/review/records/by-task/{}", active_task.id),
+        &jh_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{final_list}");
+    assert_eq!(final_list["records"][0]["note"], "第二版确认");
+    assert_eq!(final_list["records"][0]["recordRevision"], rev3);
+
+    cleanup_form_bundle(active_form).await;
+}
+
+async fn move_task_to_node(task_id: &str, node: &str) {
+    test_db()
+        .await
+        .query("UPDATE type::thing('review_tasks', $id) SET current_node = $node")
+        .bind(("id", task_id.to_string()))
+        .bind(("node", node.to_string()))
+        .await
+        .expect("move task")
+        .check()
+        .expect("move task statements");
+}
+
+/// 前端确认时带上的尺寸文档：documentId 按单据生成，每个节点保存的都是同一份文档。
+async fn save_dimension_record(
+    task_id: &str,
+    form_id: &str,
+    token: &str,
+    base_version: u64,
+    note: &str,
+    record_base_revision: Option<&str>,
+) -> (StatusCode, serde_json::Value) {
+    let mut body = serde_json::json!({
+        "taskId": task_id,
+        "type": "batch",
+        "note": note,
+        "dimensionDocument": {
+            "documentId": format!("dimension-document:form:{form_id}"),
+            "dimensions": [],
+            "note": note
+        },
+        "dimensionDocumentBaseVersion": base_version
+    });
+    if let Some(revision) = record_base_revision {
+        body["recordBaseRevision"] = serde_json::json!(revision);
+    }
+    records_request("POST", "/api/review/records", token, Some(body)).await
+}
+
+/// #454：校对确认后流转到审核、再到批准，下一节点负责人首次确认带单据最新的尺寸文档版本作基线，
+/// 三次都保存成功，版本依次 1、2、3。拿自己槽位里的旧版本作基线再存要 409，回包里是单据最新的记录。
+#[tokio::test]
+async fn test_next_node_first_confirm_follows_form_dimension_version() {
+    let form_id = "FORM-454-NEXT-NODE";
+    cleanup_form_bundle(form_id).await;
+    insert_task_seed(form_id, "SJ", "JH", "SH", "jd", "submitted").await;
+    let task = super::review_form::find_task_by_form_id(form_id)
+        .await
+        .expect("query task")
+        .expect("seeded task");
+    let jh = create_token("P-454", "JH", Some("校核"), Some("jd"), None)
+        .expect("jh token")
+        .0;
+    let sh = create_token("P-454", "SH", Some("审核"), Some("sh"), None)
+        .expect("sh token")
+        .0;
+    let pz = create_token("P-454", "SH", Some("批准"), Some("pz"), None)
+        .expect("pz token")
+        .0;
+
+    let (status, jd_first) =
+        save_dimension_record(&task.id, form_id, &jh, 0, "校对确认", None).await;
+    assert_eq!(status, StatusCode::OK, "{jd_first}");
+    assert_eq!(
+        jd_first["record"]["dimensionDocumentVersion"], 1,
+        "{jd_first}"
+    );
+
+    move_task_to_node(&task.id, "sh").await;
+    let (status, sh_first) =
+        save_dimension_record(&task.id, form_id, &sh, 1, "审核首次确认", None).await;
+    assert_eq!(status, StatusCode::OK, "{sh_first}");
+    assert_eq!(
+        sh_first["record"]["dimensionDocumentVersion"], 2,
+        "{sh_first}"
+    );
+
+    move_task_to_node(&task.id, "pz").await;
+    let (status, pz_first) =
+        save_dimension_record(&task.id, form_id, &pz, 2, "批准首次确认", None).await;
+    assert_eq!(status, StatusCode::OK, "{pz_first}");
+    assert_eq!(
+        pz_first["record"]["dimensionDocumentVersion"], 3,
+        "{pz_first}"
+    );
+
+    let (status, listed) = records_request(
+        "GET",
+        &format!("/api/review/records/by-task/{}", task.id),
+        &pz,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let mut versions: Vec<u64> = listed["records"]
+        .as_array()
+        .expect("records array")
+        .iter()
+        .map(|record| {
+            record["dimensionDocumentVersion"]
+                .as_u64()
+                .expect("version")
+        })
+        .collect();
+    versions.sort_unstable();
+    assert_eq!(versions, vec![1, 2, 3], "{listed}");
+
+    move_task_to_node(&task.id, "jd").await;
+    let jd_revision = jd_first["record"]["recordRevision"]
+        .as_str()
+        .expect("jd revision")
+        .to_string();
+    let (status, stale) = save_dimension_record(
+        &task.id,
+        form_id,
+        &jh,
+        1,
+        "校对拿自己槽位的旧版本再存",
+        Some(&jd_revision),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+    assert_eq!(stale["record"]["dimensionDocumentVersion"], 3, "{stale}");
+
+    let (status, fresh) = save_dimension_record(
+        &task.id,
+        form_id,
+        &jh,
+        3,
+        "校对按最新基线再存",
+        Some(&jd_revision),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fresh}");
+    assert_eq!(fresh["record"]["dimensionDocumentVersion"], 4, "{fresh}");
+
+    cleanup_form_bundle(form_id).await;
 }

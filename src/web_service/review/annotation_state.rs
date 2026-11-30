@@ -284,7 +284,6 @@ async fn apply_annotation_state(
         }
     };
 
-    let (resolution_status, decision_status) = action_to_statuses(&action);
     let note = request.note.as_deref().unwrap_or("").trim().to_string();
     let user_id = claims.user_id.trim().to_string();
     let user_name = claims.user_name.trim().to_string();
@@ -299,18 +298,6 @@ async fn apply_annotation_state(
         "{}:{}:{}:{}:{}",
         form_id, task_id, annotation_type, annotation_id, review_round
     );
-
-    let history_entry = serde_json::json!({
-        "action": action,
-        "resolutionStatus": resolution_status,
-        "decisionStatus": decision_status,
-        "note": note,
-        "operatorId": user_id,
-        "operatorName": user_name,
-        "operatorRole": user_role,
-        "workflowNode": current_node,
-        "timestamp": chrono::Utc::now().timestamp_millis(),
-    });
 
     let db = match fresh_review_db().await {
         Ok(db) => db,
@@ -351,6 +338,23 @@ async fn apply_annotation_state(
             }),
         );
     }
+
+    let existing_resolution = existing
+        .as_ref()
+        .and_then(|r| r.resolution_status.as_deref());
+    let (resolution_status, decision_status) = action_to_statuses(&action, existing_resolution);
+
+    let history_entry = serde_json::json!({
+        "action": action,
+        "resolutionStatus": resolution_status,
+        "decisionStatus": decision_status,
+        "note": note,
+        "operatorId": user_id,
+        "operatorName": user_name,
+        "operatorRole": user_role,
+        "workflowNode": current_node,
+        "timestamp": chrono::Utc::now().timestamp_millis(),
+    });
 
     let mut merged_history: Vec<Value> = existing
         .as_ref()
@@ -542,11 +546,24 @@ fn is_valid_annotation_type(t: &str) -> bool {
     matches!(t, "text" | "cloud" | "rect" | "obb")
 }
 
-fn action_to_statuses(action: &str) -> (&'static str, &'static str) {
+fn action_to_statuses(
+    action: &str,
+    existing_resolution: Option<&str>,
+) -> (&'static str, &'static str) {
     match action {
         "fixed" => ("fixed", "pending"),
         "wont_fix" => ("wont_fix", "pending"),
-        "agree" => ("fixed", "agreed"),
+        "agree" => {
+            let preserved = match existing_resolution
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("wont_fix") => "wont_fix",
+                _ => "fixed",
+            };
+            (preserved, "agreed")
+        }
         "reject" => ("open", "rejected"),
         _ => ("open", "pending"),
     }
@@ -692,7 +709,10 @@ fn state_view_from_row(row: AnnotationStateRow) -> AnnotationStateView {
     }
 }
 
-/// 供 `create_record` 调用：从批注快照中提取 reviewState 并同步到独立状态表。
+/// 供 `create_record` 调用：给快照里还没有任何处理状态行的批注建初始行。
+///
+/// 已有状态行（任一轮次）的批注不动：处理状态只由 `POST /api/review/annotation-states/apply` 改，
+/// 确认记录里的快照可能是保存人手里的旧状态，拿它覆盖会把已同意的批注改回未处理。
 pub async fn sync_annotation_states_from_snapshot(
     form_id: &str,
     task_id: &str,
@@ -706,6 +726,21 @@ pub async fn sync_annotation_states_from_snapshot(
     obb_annotations: &[Value],
 ) {
     let review_round = compute_review_round(task_id).await.unwrap_or(1);
+    let existing: HashSet<(String, String)> = match load_annotation_states_by_task(form_id, task_id)
+        .await
+    {
+        Ok(states) => states
+            .into_iter()
+            .map(|state| (state.annotation_type, state.annotation_id))
+            .collect(),
+        Err(e) => {
+            warn!(
+                "sync_annotation_states_from_snapshot skipped: failed to load existing states: {}",
+                e
+            );
+            return;
+        }
+    };
     let db = match fresh_review_db().await {
         Ok(db) => db,
         Err(e) => {
@@ -734,6 +769,9 @@ pub async fn sync_annotation_states_from_snapshot(
             else {
                 continue;
             };
+            if existing.contains(&(anno_type.to_string(), annotation_id.to_string())) {
+                continue;
+            }
 
             let review_state = item.get("reviewState").or_else(|| item.get("review_state"));
 
@@ -967,5 +1005,28 @@ mod tests {
         assert_eq!(result[0].annotation_id, "ann-c");
         assert_eq!(result[1].annotation_id, "ann-a");
         assert_eq!(result[2].annotation_id, "ann-b");
+    }
+
+    #[test]
+    fn action_to_statuses_agree_preserves_wont_fix_and_fixed() {
+        assert_eq!(action_to_statuses("wont_fix", None), ("wont_fix", "pending"));
+        assert_eq!(
+            action_to_statuses("agree", Some("wont_fix")),
+            ("wont_fix", "agreed")
+        );
+        assert_eq!(
+            action_to_statuses("agree", Some(" WONT_FIX ")),
+            ("wont_fix", "agreed")
+        );
+        assert_eq!(action_to_statuses("fixed", None), ("fixed", "pending"));
+        assert_eq!(
+            action_to_statuses("agree", Some("fixed")),
+            ("fixed", "agreed")
+        );
+        assert_eq!(action_to_statuses("agree", None), ("fixed", "agreed"));
+        assert_eq!(
+            action_to_statuses("reject", Some("wont_fix")),
+            ("open", "rejected")
+        );
     }
 }
