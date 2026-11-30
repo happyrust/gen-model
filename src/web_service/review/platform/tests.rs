@@ -2749,3 +2749,279 @@ async fn test_agree_after_fixed_keeps_fixed_in_state_and_history() {
 
     cleanup_form_bundle(form_id).await;
 }
+
+async fn records_request(
+    method: &str,
+    uri: &str,
+    token: &str,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, serde_json::Value) {
+    ensure_test_db().await;
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"));
+    let body = match body {
+        Some(json) => {
+            builder = builder.header("content-type", "application/json");
+            Body::from(json.to_string())
+        }
+        None => Body::empty(),
+    };
+    let response = super::super::records::routes::<()>()
+        .oneshot(builder.body(body).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|e| panic!("{method} {uri} body: {e}: {}", String::from_utf8_lossy(&bytes)));
+    (status, json)
+}
+
+/// #446：终态（approved / cancelled）确认记录读写守卫，以及审核中单据的 recordBaseRevision CAS。
+#[tokio::test]
+async fn test_record_terminal_readonly_and_revision_cas_handlers() {
+    // 1. approved 终态：POST / DELETE item / DELETE clear-task 一律 409 只读，GET 照常返回。
+    let approved_form = "FORM-446-APPROVED";
+    cleanup_form_bundle(approved_form).await;
+    insert_task_seed(approved_form, "SJ", "JH", "PZ", "pz", "approved").await;
+    let approved_task = super::review_form::find_task_by_form_id(approved_form)
+        .await
+        .expect("query approved task")
+        .expect("approved task");
+    insert_review_record_with_state(
+        &approved_task.id,
+        approved_form,
+        "ann-446-approved",
+        "已批准证据",
+        Some("fixed"),
+        Some("agreed"),
+        "rec-446-approved",
+    )
+    .await;
+    let pz_token = create_token("P-446", "PZ", Some("批准人"), Some("pz"), None)
+        .expect("pz token")
+        .0;
+
+    let (status, post_res) = records_request(
+        "POST",
+        "/api/review/records",
+        &pz_token,
+        Some(serde_json::json!({
+            "taskId": approved_task.id,
+            "type": "batch",
+            "note": "终态写入应被拒"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{post_res}");
+    assert_eq!(
+        post_res["errorMessage"],
+        "当前校审任务已结束，确认记录只读"
+    );
+
+    let (status, list_res) = records_request(
+        "GET",
+        &format!("/api/review/records/by-task/{}", approved_task.id),
+        &pz_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list_res}");
+    let existing_records = list_res["records"].as_array().expect("records array");
+    assert_eq!(existing_records.len(), 1, "{list_res}");
+    let existing_id = existing_records[0]["id"].as_str().expect("record id");
+
+    let (status, del_res) = records_request(
+        "DELETE",
+        &format!("/api/review/records/item/{existing_id}"),
+        &pz_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{del_res}");
+    assert_eq!(
+        del_res["error_message"],
+        "当前校审任务已结束，确认记录只读"
+    );
+
+    let (status, clear_res) = records_request(
+        "DELETE",
+        &format!("/api/review/records/clear-task/{}", approved_task.id),
+        &pz_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{clear_res}");
+    assert_eq!(
+        clear_res["error_message"],
+        "当前校审任务已结束，确认记录只读"
+    );
+
+    let (status, after_res) = records_request(
+        "GET",
+        &format!("/api/review/records/by-task/{}", approved_task.id),
+        &pz_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{after_res}");
+    assert_eq!(after_res["records"].as_array().unwrap().len(), 1);
+    cleanup_form_bundle(approved_form).await;
+
+    // 2. cancelled 终态同样 409 只读。
+    let cancelled_form = "FORM-446-CANCELLED";
+    cleanup_form_bundle(cancelled_form).await;
+    insert_task_seed(cancelled_form, "SJ", "JH", "PZ", "jd", "cancelled").await;
+    let cancelled_task = super::review_form::find_task_by_form_id(cancelled_form)
+        .await
+        .expect("query cancelled task")
+        .expect("cancelled task");
+    let jh_token = create_token("P-446", "JH", Some("校核人"), Some("jd"), None)
+        .expect("jh token")
+        .0;
+    let (status, cancel_res) = records_request(
+        "POST",
+        "/api/review/records",
+        &jh_token,
+        Some(serde_json::json!({
+            "taskId": cancelled_task.id,
+            "type": "batch",
+            "note": "已取消写入应被拒"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{cancel_res}");
+    assert_eq!(
+        cancel_res["errorMessage"],
+        "当前校审任务已结束，确认记录只读"
+    );
+    cleanup_form_bundle(cancelled_form).await;
+
+    // 3. 审核中单据：新建无需基线；二次保存带正确基线换新修订号；旧/错误/空基线 409 且内容不变。
+    let active_form = "FORM-446-ACTIVE";
+    cleanup_form_bundle(active_form).await;
+    insert_task_seed(active_form, "SJ", "JH", "PZ", "jd", "submitted").await;
+    let active_task = super::review_form::find_task_by_form_id(active_form)
+        .await
+        .expect("query active task")
+        .expect("active task");
+
+    let (status, first_save) = records_request(
+        "POST",
+        "/api/review/records",
+        &jh_token,
+        Some(serde_json::json!({
+            "taskId": active_task.id,
+            "type": "batch",
+            "note": "第一版确认"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first_save}");
+    let rev1 = first_save["record"]["recordRevision"]
+        .as_str()
+        .expect("rev1")
+        .to_string();
+    assert!(!rev1.is_empty());
+
+    // 带错误基线被拒 409
+    let (status, bad_base) = records_request(
+        "POST",
+        "/api/review/records",
+        &jh_token,
+        Some(serde_json::json!({
+            "taskId": active_task.id,
+            "recordBaseRevision": "00000000-0000-0000-0000-000000000000",
+            "type": "batch",
+            "note": "错误基线覆盖"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{bad_base}");
+    assert!(
+        bad_base["errorMessage"]
+            .as_str()
+            .unwrap_or("")
+            .contains("确认记录已更新或删除"),
+        "{bad_base}"
+    );
+
+    // 带正确基线二次保存成功并换新修订号
+    let (status, second_save) = records_request(
+        "POST",
+        "/api/review/records",
+        &jh_token,
+        Some(serde_json::json!({
+            "taskId": active_task.id,
+            "recordBaseRevision": rev1,
+            "type": "batch",
+            "note": "第二版确认"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second_save}");
+    let rev2 = second_save["record"]["recordRevision"]
+        .as_str()
+        .expect("rev2")
+        .to_string();
+    assert_ne!(rev1, rev2);
+
+    // 复用旧基线 rev1（包括无变化和改备注）均被拒 409，且内容保持「第二版确认」
+    let (status, stale_save) = records_request(
+        "POST",
+        "/api/review/records",
+        &jh_token,
+        Some(serde_json::json!({
+            "taskId": active_task.id,
+            "recordBaseRevision": rev1,
+            "type": "batch",
+            "note": "旧基线回写"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale_save}");
+    assert!(
+        stale_save["errorMessage"]
+            .as_str()
+            .unwrap_or("")
+            .contains("确认记录已更新或删除"),
+        "{stale_save}"
+    );
+
+    // 再次保存相同内容（no-op 刷新路径）带正确基线 rev2 成功并换 rev3
+    let (status, noop_save) = records_request(
+        "POST",
+        "/api/review/records",
+        &jh_token,
+        Some(serde_json::json!({
+            "taskId": active_task.id,
+            "recordBaseRevision": rev2,
+            "type": "batch",
+            "note": "第二版确认"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{noop_save}");
+    let rev3 = noop_save["record"]["recordRevision"]
+        .as_str()
+        .expect("rev3")
+        .to_string();
+    assert_ne!(rev2, rev3);
+
+    let (status, final_list) = records_request(
+        "GET",
+        &format!("/api/review/records/by-task/{}", active_task.id),
+        &jh_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{final_list}");
+    assert_eq!(final_list["records"][0]["note"], "第二版确认");
+    assert_eq!(final_list["records"][0]["recordRevision"], rev3);
+
+    cleanup_form_bundle(active_form).await;
+}
