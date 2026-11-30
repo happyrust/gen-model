@@ -2,7 +2,7 @@
 
 把 Windows 的离线安装包（入口 `stack.ps1` 加部署面板）扩展为原生支持 Ubuntu 24.04（`x86_64`）的离线包，
 部署到 `123.57.182.243` 并排完成服务编排、面板监控与 `AvevaMarineSample` 外部流程三维校审验收。
-后续运维增强统一收口至总控 Issue **#430** 及子单 **#431–#436、#451**，本阶段成果通过 PR **#437** 合入。
+后续运维能力已收口至总控 Issue **#430** 及子单 **#431–#436、#451**，其中 **#431–#434、#436、#451** 已在本阶段完成并通过 PR **#437** 合入。
 
 ## 完成标准与达成结果
 
@@ -19,24 +19,26 @@
 
 - **Linux 部署入口 `scripts/stack/linux/stack.sh`（v0.5.1）与函数级自测 `tests/run.sh`（122/122 通过）**：
   - 支持 `doctor`、`up [-NoInit]`、`down`、`status`（含 `-Json`）、`smoke`、单服务 `start / stop / restart <服务>`、`init <库号…> [-AllowDegradedRooms]` 与 `rooms-rebuild`。
-  - **#431 低内存与无交换区保护**：检测到物理内存 `<= 20 GB` 或 `SwapTotal = 0` 时，自动为未在 `[backend.env]` 显式配置的 `RAYON_NUM_THREADS`、`MALLOC_ARENA_MAX`、`AIOS_MODEL_READ_CONNECTIONS` 注入默认值 `2` 并给出启动提示。
-  - **#434 库初始化、房间重建、状态细查、游离进程认领与原地覆盖升级**：`status -Json` 输出完整 `rooms`（12 字段）与 `storage_version` 结构；支持无 `state.json` 时按程序真实路径与父子关系认领游离进程（零重启写回状态）；`init` 自动衔接暂停队列恢复与房间对齐校验，`rooms-rebuild` 完整跟踪回执与中断判据；实测新版 `tar.gz` 原地覆盖旧版目录完整保留 `stack.toml` 与已有数据库数据。
-- **Windows 入口与跨平台 CI 门禁对齐（#432、#433）**：
-  - **#432**：`web-vue/vitest.config.ts` 固定 `TZ=Asia/Shanghai`（`pool: 'forks'`）并重生成 `dashboard.html`；补入 `scripts/check_task_changes_parity.py` 恢复 `INC-F03` 注册表自检；同步 `e3d-model` 上游 `VANGLE` 读取集。
-  - **#433**：恢复 `scripts/stack/stack.ps1` 的 `[database] host` 缺省回环地址 `127.0.0.1` 与 `Show-Urls` 本机地址清单（附局域网地址提示），与 `stack.default.toml`、ADR-109 数据管理页及 `Run-StackTests.ps1` 门禁一致。
+  - **#431 低内存与无交换区保护**：物理内存 `<= 20 GB` 或 `SwapTotal = 0` 时，自动为未在 `[backend.env]` 显式配置的 `RAYON_NUM_THREADS`、`MALLOC_ARENA_MAX`、`AIOS_MODEL_READ_CONNECTIONS` 注入默认值 `2` 并给出启动提示。
+  - **#434 库初始化、房间重建、状态细查、游离进程认领与原地覆盖升级**：`status -Json` 输出完整 `rooms`（12 字段）与 `storage_version` 结构；支持无 `state.json` 时的游离进程零重启认领；实测新版 `tar.gz` 原地覆盖旧版目录完整保留 `stack.toml` 与已有数据库数据。
 - **跨平台面板代理 `tools/deploy-dash`（v0.1.9，Web v0.3.1）**：
-  - 补齐 `winsys_unix.rs`、Unix `0600` 令牌权限、`flock` 单实例锁与 Linux `stack.sh` 调用链；产出静态链接 `x86_64-unknown-linux-musl` 二进制 `bin/deploy-dash-agent`。
+  - 补齐 `winsys_unix.rs`、Unix `0600` 令牌权限、`flock` 单实例锁与 Linux `stack.sh` 调用链；产出静态链接 `x86_64-unknown-linux-musl` 二进制 `deploy-dash-agent`。
   - 顶栏与页脚新增「更新日志」汇总弹窗（`ChangelogModal.vue`），集中展示六大部件演进记录并与当前站点实测版本对表。
+  - **#451 多站点新建与双站点隔离**：`sites::copy_release` 在 Unix 上自动为脚本与 ELF 可执行程序设置 `0755` 权限，Ubuntu 24.04 实测 `POST /v1/sites` 一键新建并自动拉起第二站点 `AvevaPlantSample`，双站点并排运行与独立停服互不干扰。
+  - **#436 `systemd` 开机自启与 `.tar.gz` 在线升级回滚**：`install-boot-start` / `uninstall-autostart` 支持生成、校验（`systemd-analyze verify`）与移除 `aios-deploy-dash-agent.service` 及配套 `aios-plant-stack.service` 模板；单服务与整包在线升级支持 `.tar.gz` 解包、调用 `stack.sh` 忙闲探测与停起、可执行位保持及一键回滚，Ubuntu 24.04 实测 `0.2.13 -> 0.2.14 -> 0.2.13` 在线升级回滚闭环。
+- **Windows 入口与跨平台 CI 门禁对齐（#432、#433）**：
+  - **#432**：`web-vue/vitest.config.ts` 固定 `TZ=Asia/Shanghai`（`pool: 'forks'`）并重生成 `dashboard.html`；补入 `scripts/check_task_changes_parity.py` 恢复 `INC-F03` 注册表自检；同步 `e3d-model` 上游读取集。
+  - **#433**：恢复 `scripts/stack/stack.ps1` 的 `[database] host` 缺省回环地址 `127.0.0.1` 与 `Show-Urls` 本机地址清单（附局域网地址提示），与 `stack.default.toml`、ADR-109 数据管理页及 `Run-StackTests.ps1` 门禁一致。
 
-## 后续跟踪切片（总控 #430）
+## 切片收口与剩余路线（总控 #430）
 
 - [x] **#431** — `stack(linux)`：无 swap 或低内存服务器启动后端时自动收窄并发与内存池配额（PR #437）
 - [x] **#432** — `ci(gen-model,deploy-dash)`：固定 `web-vue` 单测时区并补入 `INC-F03` 对拍脚本以恢复 CI 门禁（PR #437）
 - [x] **#433** — `stack(windows)`：恢复数据库缺省回环监听 `127.0.0.1` 与地址清单口径，对齐 ADR-109 与 4 条门禁测试（PR #437）
 - [x] **#434** — `stack(linux)`：补齐 `init`、`rooms-rebuild`、`status` 房间与库版本明细、游离进程认领及原地解压升级验证（PR #437）
-- [ ] **#435**（`ready-for-agent`，无前置阻塞）— `stack(linux)`：编译 Linux 版 `rs-server` 并接入 `stack.sh` 编排与离线安装包
-- [ ] **#436**（`ready-for-agent`，无前置阻塞）— `deploy-dash(linux)`：补齐 `systemd` 开机自启安装与 `tar.gz` / 单服务在线升级回滚支持
-- [ ] **#451**（`ready-for-agent`，无前置阻塞）— `deploy-dash(linux)`：新建多站点（`POST /v1/sites`）保留可执行文件权限并在 Ubuntu 验证双站点并排隔离
+- [x] **#451** — `deploy-dash(linux)`：新建多站点（`POST /v1/sites`）保留可执行文件权限并在 Ubuntu 验证双站点并排隔离（PR #437）
+- [x] **#436** — `deploy-dash(linux)`：补齐 `systemd` 开机自启安装与 `tar.gz` / 单服务在线升级回滚支持（PR #437）
+- [ ] **#435**（`ready-for-agent`，唯一剩余跨仓特性）— `stack(linux)`：在 `rs-server` 仓产出 Ubuntu 24.04 Release 二进制，并接入 `gen-model` 的 `stack.sh` 编排与 `pack-release.sh`
 
 ## 产物与证据索引
 
