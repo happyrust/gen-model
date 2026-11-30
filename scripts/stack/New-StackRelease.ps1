@@ -513,6 +513,16 @@ if ($mosquittoCopied) {
         })
     }
 }
+# 入口 stack 的版本以 stack.ps1 里的 StackVersion 为准；说明文件里手填的那一份常常还是上一版的。
+if ($entryVersion) {
+    foreach ($c in $componentsList) {
+        if ([string](Opt $c 'id' '') -ne 'stack') { continue }
+        $specVersion = [string](Opt $c 'version' '')
+        if ($specVersion -eq $entryVersion) { continue }
+        if ($specVersion) { Step "  注意：说明文件里 stack 部件写的是 $specVersion，stack.ps1 里是 $entryVersion；清单按 stack.ps1 记" }
+        Add-Member -InputObject $c -NotePropertyName 'version' -NotePropertyValue $entryVersion -Force
+    }
+}
 $components = $componentsList.ToArray()
 
 $notIncluded = @(Opt $s 'not_included_fixes' @())
