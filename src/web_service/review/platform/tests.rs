@@ -2862,19 +2862,28 @@ async fn test_next_node_first_confirm_follows_form_dimension_version() {
     let (status, jd_first) =
         save_dimension_record(&task.id, form_id, &jh, 0, "校对确认", None).await;
     assert_eq!(status, StatusCode::OK, "{jd_first}");
-    assert_eq!(jd_first["record"]["dimensionDocumentVersion"], 1, "{jd_first}");
+    assert_eq!(
+        jd_first["record"]["dimensionDocumentVersion"], 1,
+        "{jd_first}"
+    );
 
     move_task_to_node(&task.id, "sh").await;
     let (status, sh_first) =
         save_dimension_record(&task.id, form_id, &sh, 1, "审核首次确认", None).await;
     assert_eq!(status, StatusCode::OK, "{sh_first}");
-    assert_eq!(sh_first["record"]["dimensionDocumentVersion"], 2, "{sh_first}");
+    assert_eq!(
+        sh_first["record"]["dimensionDocumentVersion"], 2,
+        "{sh_first}"
+    );
 
     move_task_to_node(&task.id, "pz").await;
     let (status, pz_first) =
         save_dimension_record(&task.id, form_id, &pz, 2, "批准首次确认", None).await;
     assert_eq!(status, StatusCode::OK, "{pz_first}");
-    assert_eq!(pz_first["record"]["dimensionDocumentVersion"], 3, "{pz_first}");
+    assert_eq!(
+        pz_first["record"]["dimensionDocumentVersion"], 3,
+        "{pz_first}"
+    );
 
     let (status, listed) = records_request(
         "GET",
@@ -2888,7 +2897,11 @@ async fn test_next_node_first_confirm_follows_form_dimension_version() {
         .as_array()
         .expect("records array")
         .iter()
-        .map(|record| record["dimensionDocumentVersion"].as_u64().expect("version"))
+        .map(|record| {
+            record["dimensionDocumentVersion"]
+                .as_u64()
+                .expect("version")
+        })
         .collect();
     versions.sort_unstable();
     assert_eq!(versions, vec![1, 2, 3], "{listed}");
