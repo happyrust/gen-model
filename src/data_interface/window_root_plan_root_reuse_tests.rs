@@ -159,3 +159,73 @@ fn only_worl_nouns_count_as_worl_roots() {
     };
     assert_eq!(worl_root_keys(&index), BTreeSet::from([(1, 1)]));
 }
+
+/// 临时探针，不进主线（GitHub #462 的第 2 件事）：同一个库、同一个会话上串行全枚举和并行全枚举各跑几遍，
+/// 记耗时和并行版开库的次数。名字里带着 CI 那一步的过滤词，好让它在几乎空闲的进程里跑。
+/// 结果靠 panic 交出来，这条分支上红是预期的。
+#[test]
+fn probe_child_delete_then_parent_delete_across_sessions_schedules_only_the_parent() {
+    let schema = DirectSchema::open_from_env().expect("E3D template directory");
+    let unit_types = resolve_delivery_unit_types(&[]);
+    let mut report = Vec::new();
+    for (case, archive, db_file, sesno, rounds) in [
+        (
+            "ams8000-equi-move-chain",
+            "db8000-sesno725-731.zip",
+            "ams8000_0001",
+            727u32,
+            5usize,
+        ),
+        (
+            "ams7997-plan-chain",
+            "db7997-sesno443-447.zip",
+            "ams7997_0001",
+            444u32,
+            3usize,
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = unpack_session_fixture(dir.path(), case, archive, db_file);
+        let started = Instant::now();
+        let index = scan_index(&file, Some(sesno)).expect("scan index");
+        let scan_ms = started.elapsed().as_millis();
+        let (mut pin_ms, mut serial_ms, mut parallel_ms, mut opens) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut roots = 0;
+        for _ in 0..rounds {
+            let started = Instant::now();
+            let set = open_pinned_set(&schema, &file, "DESI", sesno).expect("pin");
+            pin_ms.push(started.elapsed().as_millis());
+            let started = Instant::now();
+            let serial =
+                enumerate_generation_roots(&set, &index.roots, &unit_types).expect("serial");
+            serial_ms.push(started.elapsed().as_millis());
+            let before = e3d_io::read_stats::snapshot();
+            let started = Instant::now();
+            let parallel = enumerate_generation_roots_parallel(
+                &file,
+                sesno,
+                &index.db_type,
+                &index.roots,
+                &unit_types,
+            )
+            .expect("parallel");
+            parallel_ms.push(started.elapsed().as_millis());
+            opens.push(
+                e3d_io::read_stats::snapshot()
+                    .delta_from(before)
+                    .database_opens,
+            );
+            assert_eq!(serial, parallel, "{case}: 串行和并行的根集必须逐位相同");
+            roots = serial.len();
+        }
+        report.push(format!(
+            "{case}@{sesno}: elements={} roots={roots} scan_index={scan_ms}ms pin={pin_ms:?}ms \
+             serial={serial_ms:?}ms parallel={parallel_ms:?}ms parallel_opens={opens:?} \
+             rayon_threads={}",
+            index.owners.len(),
+            rayon::current_num_threads()
+        ));
+    }
+    panic!("探针结果（不是失败）：\n{}", report.join("\n"));
+}
