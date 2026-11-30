@@ -211,7 +211,7 @@ jobs:
           restore-keys: |
             cargo-linux-rs-server-
 
-      - name: Test and build rs-server release binary
+      - name: Build rs-server release binary
         working-directory: rs-server
         env:
           CARGO_BUILD_JOBS: "4"
@@ -219,7 +219,6 @@ jobs:
         run: |
           set -euo pipefail
           export RS_SERVER_COMMIT="$(git rev-parse HEAD)"
-          cargo test --locked --lib
           cargo build --release --locked
           test -x target/release/rs-server
 

@@ -2,7 +2,7 @@
 
 把 Windows 的离线安装包（入口 `stack.ps1` 加部署面板）扩展为原生支持 Ubuntu 24.04（`x86_64`）的离线包，
 部署到 `123.57.182.243` 并排完成服务编排、面板监控与 `AvevaMarineSample` 外部流程三维校审验收。
-后续运维能力已收口至总控 Issue **#430** 及子单 **#431–#436、#451**，其中 **#431–#434、#436、#451** 已在本阶段完成并通过 PR **#437** 合入。
+后续运维能力已收口至总控 Issue **#430** 及全部子单 **#431–#436、#451**（上游构建配套 **happyrust/rs-server#6**），全部子单均已在本阶段完成并通过 PR **#437**（及 **happyrust/rs-server#7**）收口。
 
 ## 完成标准与达成结果
 
@@ -21,6 +21,7 @@
   - 支持 `doctor`、`up [-NoInit]`、`down`、`status`（含 `-Json`）、`smoke`、单服务 `start / stop / restart <服务>`、`init <库号…> [-AllowDegradedRooms]` 与 `rooms-rebuild`。
   - **#431 低内存与无交换区保护**：物理内存 `<= 20 GB` 或 `SwapTotal = 0` 时，自动为未在 `[backend.env]` 显式配置的 `RAYON_NUM_THREADS`、`MALLOC_ARENA_MAX`、`AIOS_MODEL_READ_CONNECTIONS` 注入默认值 `2` 并给出启动提示。
   - **#434 库初始化、房间重建、状态细查、游离进程认领与原地覆盖升级**：`status -Json` 输出完整 `rooms`（12 字段）与 `storage_version` 结构；支持无 `state.json` 时的游离进程零重启认领；实测新版 `tar.gz` 原地覆盖旧版目录完整保留 `stack.toml` 与已有数据库数据。
+  - **#435 `rs-server` Linux 构建、打包与四服务编排**：`linux-stack-build.yml` 在 Ubuntu 24.04 编译 `rs-server` Release 二进制，`pack-release.sh` 支持 `--rs-server` 核对并带入 `rs-server/` 资源与网页包，`stack.sh` 完整支持 `[rs_server]` 配置生成、`wait_storage_version` 门控、`plant-ui` `config.json` / `assets_url` 联动及 `status / smoke / down`。
 - **跨平台面板代理 `tools/deploy-dash`（v0.1.9，Web v0.3.1）**：
   - 补齐 `winsys_unix.rs`、Unix `0600` 令牌权限、`flock` 单实例锁与 Linux `stack.sh` 调用链；产出静态链接 `x86_64-unknown-linux-musl` 二进制 `deploy-dash-agent`。
   - 顶栏与页脚新增「更新日志」汇总弹窗（`ChangelogModal.vue`），集中展示六大部件演进记录并与当前站点实测版本对表。
@@ -38,7 +39,7 @@
 - [x] **#434** — `stack(linux)`：补齐 `init`、`rooms-rebuild`、`status` 房间与库版本明细、游离进程认领及原地解压升级验证（PR #437）
 - [x] **#451** — `deploy-dash(linux)`：新建多站点（`POST /v1/sites`）保留可执行文件权限并在 Ubuntu 验证双站点并排隔离（PR #437）
 - [x] **#436** — `deploy-dash(linux)`：补齐 `systemd` 开机自启安装与 `tar.gz` / 单服务在线升级回滚支持（PR #437）
-- [ ] **#435**（`ready-for-agent`，唯一剩余跨仓特性）— `stack(linux)`：在 `rs-server` 仓产出 Ubuntu 24.04 Release 二进制，并接入 `gen-model` 的 `stack.sh` 编排与 `pack-release.sh`
+- [x] **#435** — `stack(linux)`：编译 Linux 版 `rs-server` 并接入 `stack.sh` 编排与 `pack-release.sh`（PR #437 + happyrust/rs-server#7）
 
 ## 产物与证据索引
 
