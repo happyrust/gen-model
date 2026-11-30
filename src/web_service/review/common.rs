@@ -1969,8 +1969,9 @@ mod tests {
                 "SELECT * FROM review_workflow_history WHERE task_id = $task_id ORDER BY timestamp DESC",
                 "review_api.rs:2923",
             ),
+            // 流转步：`/workflow` 与任务对象上的 `workflowHistory` 共用 `query_workflow_steps_by_task`。
             (
-                "tasks.rs",
+                "common.rs",
                 1,
                 "ORDER BY timestamp ASC",
                 "review_api.rs:5644",
