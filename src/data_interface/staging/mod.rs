@@ -1,7 +1,6 @@
 //! ADR-017 暂存与写回的应用侧基础设施。
 //!
 //! - [`executor`]：StagedExecutor——暂存执行 + 语句日志 + TX_CHUNK 分块写回（T0.2）；
-//! - [`replay_safe`]：ReplaySafe 语句规范与 validator，进日志的语句在入口处过检（T0.5）；
 //! - [`lifecycle`]：staging database 命名 / 建库初始化 / 登记表 / 终态清扫（T0.3）；
 //! - [`resources`]：资源三级状态机（告警 / 拒绝吸收 / 废弃暂存）（T0.3）。
 //!
@@ -22,7 +21,6 @@
 pub mod executor;
 pub mod lifecycle;
 pub mod preload;
-pub mod replay_safe;
 pub mod resources;
 pub mod write_context;
 
