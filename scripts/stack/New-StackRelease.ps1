@@ -357,13 +357,22 @@ foreach ($file in @(Get-ChildItem -LiteralPath $frontendSource -Recurse -File -F
 $n = Copy-Tree $frontendSource 'www' $frontendExclude
 Step "  www\：$n 个文件（没带的 $($frontendSkipped.Count) 个：$(($frontendSkipped | Select-Object -First 6) -join '、')$(if ($frontendSkipped.Count -gt 6) { ' …' })）"
 if (-not (Test-Path -LiteralPath (Join-Path $stage 'www\index.html'))) { Fail 'sources.frontend_dist 里没有 index.html，不像是前端的构建产物' }
+# 前端的版本号以 plant3d-web 的 package.json 为准，构建时写进 version.json。这里只核对，不改写。
+$frontendVersionDoc = $null
+$frontendVersionPath = Join-Path $stage 'www\version.json'
+if (Test-Path -LiteralPath $frontendVersionPath) {
+    try { $frontendVersionDoc = [System.IO.File]::ReadAllText($frontendVersionPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json }
+    catch { Fail "前端产物里的 version.json 读不出来：$($_.Exception.Message)" }
+}
 $fv = Opt $s 'frontend_version'
 if ($null -ne $fv) {
-    # PowerShell 7 读 JSON 时会把 ISO 写法的时间自动变成时间对象，这里写回 ISO 写法。
-    $buildDate = Opt $fv 'buildDate' ''
-    if ($buildDate -is [datetime]) { $buildDate = $buildDate.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'") }
-    $versionDoc = [ordered]@{ version = [string](Opt $fv 'version' ''); commit = [string](Opt $fv 'commit' ''); buildDate = [string]$buildDate }
-    [System.IO.File]::WriteAllText((Join-Path $stage 'www\version.json'), (($versionDoc | ConvertTo-Json) + "`n"), $utf8NoBom)
+    if ($null -eq $frontendVersionDoc) { Fail '说明文件写了 frontend_version，可前端产物里没有 version.json。要用会写 version.json 的前端构建（版本号取 plant3d-web 的 package.json）' }
+    $wantVersion = [string](Opt $fv 'version' '')
+    $haveVersion = [string]$frontendVersionDoc.version
+    if ($wantVersion -and $wantVersion -ne $haveVersion) { Fail "前端产物的 version.json 是 $haveVersion，说明文件的 frontend_version 写的是 $wantVersion。前端的版本号以 plant3d-web 的 package.json 为准：要发 $wantVersion 就先改 package.json 再构建，否则把说明文件改成 $haveVersion" }
+    $wantCommit = [string](Opt $fv 'commit' '')
+    $haveCommit = [string]$frontendVersionDoc.commit
+    if ($wantCommit -and (-not $haveCommit -or -not ($haveCommit.StartsWith($wantCommit) -or $wantCommit.StartsWith($haveCommit)))) { Fail "前端产物的 version.json 记的提交是 $haveCommit，说明文件的 frontend_version 写的是 $wantCommit，不是同一次构建" }
 }
 
 # ───────────── rs-server 的运行文件 ─────────────
@@ -521,6 +530,17 @@ if ($entryVersion) {
         if ($specVersion -eq $entryVersion) { continue }
         if ($specVersion) { Step "  注意：说明文件里 stack 部件写的是 $specVersion，stack.ps1 里是 $entryVersion；清单按 stack.ps1 记" }
         Add-Member -InputObject $c -NotePropertyName 'version' -NotePropertyValue $entryVersion -Force
+    }
+}
+# 前端部件的版本和提交以前端产物的 version.json 为准。
+if ($null -ne $frontendVersionDoc) {
+    foreach ($c in $componentsList) {
+        if (@('plant3d-web', 'frontend') -notcontains [string](Opt $c 'id' '')) { continue }
+        $specVersion = [string](Opt $c 'version' '')
+        $builtVersion = [string]$frontendVersionDoc.version
+        if ($specVersion -and $specVersion -ne $builtVersion) { Step "  注意：说明文件里前端部件写的是 $specVersion，前端产物的 version.json 是 $builtVersion；清单按 version.json 记" }
+        Add-Member -InputObject $c -NotePropertyName 'version' -NotePropertyValue $builtVersion -Force
+        if ($frontendVersionDoc.commit) { Add-Member -InputObject $c -NotePropertyName 'commit' -NotePropertyValue ([string]$frontendVersionDoc.commit) -Force }
     }
 }
 $components = $componentsList.ToArray()

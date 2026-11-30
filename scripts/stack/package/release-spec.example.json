@@ -44,12 +44,13 @@
   "redactions": [
     { "files": "<例如 www/assets/index-*.js>", "pattern": "<正则>", "replacement": "<换成什么>", "what": "<抹掉的是什么>" }
   ],
+  "_comment_frontend_version": "frontend_version（可以不写）：只用来核对，脚本不改写前端产物。前端的版本号以 plant3d-web 的 package.json 为准，构建时写进 www 的 version.json；这里写了 version 或 commit，就和它比，对不上不出包。要发一个新的前端版本号，先改 package.json 再构建。",
   "frontend_version": {
     "version": "<前端版本，例如 0.2.10>",
     "commit": "<前端构建用的提交号>",
     "buildDate": "<构建时间，ISO 写法，例如 2026-11-11T09:47:22.000Z>"
   },
-  "_comment_components": "components：每个部件一条，照实写版本、来源、带不带没提交的改动。脚本只替 path 指的那个文件补上大小和校验值，别的都不核对——写的是什么，清单里就是什么。打包了 deploy_dash_exe / deploy_agent_exe 时可显式写上条目（id 用 deploy-dash / deploy-agent），不写也会由脚本自动补入。",
+  "_comment_components": "components：每个部件一条，照实写版本、来源、带不带没提交的改动。脚本替 path 指的那个文件补上大小和校验值。有两处版本以程序本身为准：stack 部件的版本取自 stack.ps1；前端部件（id 为 plant3d-web 或 frontend）的版本和提交，取自前端产物的 version.json。这里写的不一样时，出包输出里会点出来。别的照写，不核对。打包了 deploy_dash_exe / deploy_agent_exe 时可显式写上条目（id 用 deploy-dash / deploy-agent），不写也会由脚本自动补入。",
   "components": [
     {
       "id": "database",
