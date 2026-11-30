@@ -297,6 +297,7 @@ PROJECT_FOLDER='AvevaMarineSample'; PROTECT_PORTS=''; BACKEND_PORT=28022; BACKEN
 T_STORAGE_VER=10; T_INIT=10; LOG_FILE=''
 POST_CALLS=()
 MOCK_MODE=degraded
+eval "$(declare -f service_health | sed '1s/^service_health/real_service_health/')"
 service_health() { H_OK=1; H_REASON=''; H_JSON='{"status":"ok","mode":"normal"}'; return 0; }
 http_get() {
     HTTP_STATUS=200; HTTP_ERROR=''
@@ -351,6 +352,7 @@ OUT=$( (
 ) 2>&1 ); CODE=$?
 check 'cmd_init：后端报没有可入队的批次时立即退出码 4 不死等' 4 "$CODE"
 contains 'cmd_init：报没有入队' '没有入队' "$OUT"
+eval "$(declare -f real_service_health | sed '1s/^real_service_health/service_health/')"
 
 # ─────────────────────────── rs-server 配置生成、环境变量与健康检查 ───────────────────────────
 
