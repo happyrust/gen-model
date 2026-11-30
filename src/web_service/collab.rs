@@ -381,9 +381,17 @@ async fn put_config(
     }
     let saved = !input.check_only;
     if saved {
+        let secret_rotated = previous
+            .as_ref()
+            .is_some_and(|prev| prev.shared_secret != candidate.shared_secret);
         candidate.updated_at = Some(now_rfc3339());
         write_relay_toml(&ctx.paths, &candidate)?;
-        manifest::purge_foreign_group_peers(&candidate.group_id).await;
+        if secret_rotated {
+            manifest::clear_peers().await;
+            conflicts::clear();
+        } else {
+            manifest::purge_foreign_group_peers(&candidate.group_id).await;
+        }
         log::info!(
             "collab: 已写入成员配置 group={} location={}",
             candidate.group_id,
@@ -4013,5 +4021,29 @@ mod tests {
         let (st, doc_bad_sig) = call(app(ctx.clone(), "127.0.0.1:9"), "GET", "/api/v1/collab/doctor", "").await;
         assert_eq!(st, StatusCode::OK, "{doc_bad_sig}");
         assert_eq!(find_check(&doc_bad_sig, "peers.signature"), "fail", "{doc_bad_sig}");
+
+        // 5. 同组轮换 shared_secret（如移出成员后轮换全组密钥 #447）后，清空旧密钥时期的 relay_peers（含被移出的同组成员），保留台账与收件箱。
+        let rotated_cfg = json!({
+            "group_id": "ams-1516",
+            "project_code": "SCB",
+            "location": "site-c",
+            "location_dbs": [],
+            "broker": { "host": "127.0.0.1", "port": 1884, "username": "u", "password": "p" },
+            "shared_secret": "b".repeat(64),
+            "advertise_base": "http://10.8.8.12:9",
+        })
+        .to_string();
+        let (st, body) = call(app(ctx.clone(), "127.0.0.1:9"), "PUT", "/api/v1/collab/config", &rotated_cfg).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let (st, peers_rotated) = call(app(ctx.clone(), "127.0.0.1:9"), "GET", "/api/v1/collab/peers", "").await;
+        assert_eq!(st, StatusCode::OK, "{peers_rotated}");
+        assert_eq!(peers_rotated["total"], 0, "轮换密钥后同组旧对端行应清空：{peers_rotated}");
+        {
+            let conn = rusqlite::Connection::open(&ctx.paths.sqlite).unwrap();
+            let ledger_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM e3d_sync_ledger", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ledger_count, 1, "轮换密钥不得清空历史同步台账");
+        }
     }
 }

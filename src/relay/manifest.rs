@@ -789,9 +789,6 @@ pub async fn pull_all(context: &RelayContext) -> (usize, usize) {
         if !config::same_ident(&manifest.group_id, &context.config.group_id) {
             continue;
         }
-        if !config::same_ident(&manifest.group_id, &context.config.group_id) {
-            continue;
-        }
         considered += 1;
         queued += reconcile(context, &manifest).await;
     }
