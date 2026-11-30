@@ -155,7 +155,8 @@ if ($rsExe) { Copy-One $rsExe 'bin\rs-server.exe' }
 Copy-One (Get-Source 'nginx_exe') 'bin\nginx\nginx.exe'
 Copy-One (Get-Source 'nginx_mime_types') 'bin\nginx\conf\mime.types'
 
-# 异地协同的 broker（可选）。sources.mosquitto_dir 没写、或目录不在、或里面没有 mosquitto.exe：只警告，包里不带，出包不失败。
+# 异地协同的 broker（可选）。sources.mosquitto_dir 没写、或目录不在、或里面没有 mosquitto.exe：只警告，包里不带，出包不失败；
+# 随包说明第 8 节和 release.json 的 checks.collab_broker 写明没带。
 $mosquittoCopied = $false
 $mosquittoExe = ''
 $mosquittoVersion = ''
@@ -188,6 +189,11 @@ if (-not $mosqSrc) {
         $mosquittoVersion = Get-ExeVersionString (Join-Path $dst 'mosquitto.exe') '2.1.2'
         Step "  mosquitto $mosquittoVersion ：$n 个文件 → bin\mosquitto（EPL-2.0 / BSD-3）"
     }
+}
+# 装的人只看随包说明和 release.json，看不到出包时的警告。
+$collabBrokerNote = ''
+if (-not $mosquittoCopied) {
+    $collabBrokerNote = '这个包不带中继程序（bin\mosquitto）：用它装的站点不能当异地协同的 broker。要当 broker，把一份 Windows 版 Eclipse Mosquitto 的程序目录复制到安装根的 bin\mosquitto\，见第 11 节「异地协同的 broker」。'
 }
 
 # 部署工具（可选，向后兼容）：deploy-dash.exe 与 deploy-dash-agent.exe
@@ -537,6 +543,7 @@ foreach ($item in $notIncluded) {
 $knownIssues = @(Opt $s 'known_issues' @())
 $knownLines = @()
 foreach ($item in $knownIssues) { $knownLines += "$($knownLines.Count + 1). $item" }
+if ($collabBrokerNote) { $knownLines += "$($knownLines.Count + 1). $collabBrokerNote" }
 $doc = Read-Text (Join-Path $here 'package\INSTALL.zh.md')
 $doc = $doc.Replace('{{KNOWN_ISSUES}}', ($knownLines -join "`n"))
 $doc = $doc.Replace('{{PACKAGE}}', $name).Replace('{{VERSION}}', [string](Opt $s 'version' '')).Replace('{{CREATED}}', $created.ToString('yyyy-MM-dd HH:mm')).Replace('{{ENTRY_VERSION}}', $entryVersion)
@@ -665,7 +672,8 @@ $manifest = [ordered]@{
     not_included_fixes = $notIncluded
     not_included_note = [string](Opt $s 'not_included_note' '')
     # rs_server_plant_ui：rs-server 用的 plant-ui 网页包是包里哪一份、认不认启动配置里的 assets_url（包里不带 rs-server、或来源里没有网页包时是空的）。
-    checks = [ordered]@{ surql_libraries = $surqlCheck; rs_server_plant_ui = $plantUiCheck }
+    # collab_broker：包里带没带异地协同的 broker（bin\mosquitto）；没带时 note 就是说明第 8 节里的那句话。
+    checks = [ordered]@{ surql_libraries = $surqlCheck; rs_server_plant_ui = $plantUiCheck; collab_broker = [ordered]@{ bundled = $mosquittoCopied; note = $collabBrokerNote } }
     # 来源里有、这个包里故意没带的文件（前端的调试 / 演示页和演示数据）。
     excluded = [ordered]@{ frontend = $frontendSkipped }
     # 在包里的副本上抹掉的字样（来源没动）。

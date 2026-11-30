@@ -358,7 +358,7 @@ plant3d-web 模型树里的「PBS」页签，按标准 SSC 结构逐层列出厂
 
 ### 异地协同的 broker（有 `bin\mosquitto` 才有）
 
-出包脚本 `New-StackRelease.ps1` 看发布说明里的 `sources.mosquitto_dir`。它指向本机一份 Windows 版 Eclipse Mosquitto 的目录。没写、目录不在、或里面没有 `mosquitto.exe`：只警告，包里不带 `bin\mosquitto`，出包照样成功。写了就把该目录里的 exe、dll 和许可证文件抄进 `bin\mosquitto\`（`mosquitto.exe`、`mosquitto_passwd.exe` 和配套 DLL）。许可证是 EPL-2.0 和 BSD-3，原文在同一目录的 `epl-v20`、`edl-v10`、`NOTICE.md`。没有这一目录的包照常用，只是不能在这台机器上当协同的 broker。
+出包脚本 `New-StackRelease.ps1` 看发布说明里的 `sources.mosquitto_dir`。它指向本机一份 Windows 版 Eclipse Mosquitto 的目录。没写、目录不在、或里面没有 `mosquitto.exe`：包里不带 `bin\mosquitto`，出包照样成功，第 8 节和 `release.json` 的 `checks.collab_broker` 会写明。写了就把该目录里的 exe、dll 和许可证文件抄进 `bin\mosquitto\`（`mosquitto.exe`、`mosquitto_passwd.exe` 和配套 DLL）。许可证是 EPL-2.0 和 BSD-3，原文在同一目录的 `epl-v20`、`edl-v10`、`NOTICE.md`。没有这一目录的包照常用，只是不能在这台机器上当协同的 broker。装好以后也能自己补：把一份 Windows 版 Eclipse Mosquitto 的程序目录（`mosquitto.exe`、`mosquitto_passwd.exe`、同目录的 DLL 和许可证文件）复制到安装根的 `bin\mosquitto\`，刷新部署面板的「异地协同」页，中继卡由「没装中继程序」变成「已装 · 未启动」，向导里就能选它当中继。验证时用的是 Mosquitto 2.1.2。
 
 装好以后，部署代理用它做异地协同的消息中转。配置、口令文件和保留的消息在 `run\broker\`，运行日志在 `logs\broker.log`，启动失败时的标准错误在 `logs\broker.err`。升级覆盖程序时不碰 `run\broker\` 和这两份日志。`mosquitto.conf` 里的路径写成正斜杠、不加引号，所以安装根路径不能含空格，含了 mosquitto 会把空格后面当成另一项。
 
