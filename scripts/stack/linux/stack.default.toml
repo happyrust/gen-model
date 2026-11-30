@@ -31,6 +31,10 @@ resource_dir = "resource"
 schema_root = "schema"
 plant_ui_web_root = "web"
 # watch_dbnums = [7997, 8000] # 只让后端管这几个库。不写 = MDB 里的全部
+# [backend.env]               # 物理内存 <= 20 GB 或无 swap 时，入口未见以下键会自动设为 2；显式填写以本节为准
+# RAYON_NUM_THREADS = 2
+# MALLOC_ARENA_MAX = 2
+# AIOS_MODEL_READ_CONNECTIONS = 2
 
 # Linux 版入口的第一版还没有接 rs-server，这一节要写 enabled = false。三维校审用不到它。
 [rs_server]
@@ -49,8 +53,7 @@ loopback_only = false   # false = 后端、plant3d-web 监听所有网卡，别�
                         # 对后端，这一项只在第一次起（生成它的配置）时生效。
 
 # ───────────── 初始化：缺省只把系统库、字典库放进库里，设计库不初始化、不生成模型 ─────────────
-# 服务起来之后，模型树直接读 E3D 库文件就能看。要哪个库的模型，在 plant3d-web 里初始化。
-# Linux 版入口的第一版没有 stack init 这条命令。
+# 服务起来之后，模型树直接读 E3D 库文件就能看。要哪个库的模型，在 plant3d-web 里初始化，或运行 ./stack.sh init 7997 8000。
 [init]
 dbnums = []
 auto_new = false        # 不要改成 true：改了以后后端一启动就把所有没初始化过的库全部初始化，大项目会跑很久、很吃内存

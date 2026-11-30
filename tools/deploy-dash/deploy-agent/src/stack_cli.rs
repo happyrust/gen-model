@@ -249,7 +249,7 @@ mod tests {
 
     #[test]
     fn paths_are_under_the_root() {
-        let root = Path::new(if cfg!(windows) { "C:\\stack" } else { "/opt/stack" });
+        let root = Path::new("C:\\stack");
         assert_eq!(script_of(root), root.join(ENTRY_SCRIPT));
         assert_eq!(config_of(root), root.join("stack.toml"));
     }
@@ -306,19 +306,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("stack-cli-run-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        // 一个假入口脚本：回两行、按参数决定退出码。要认 -Config，真的 stack 脚本也认。
         #[cfg(windows)]
-        std::fs::write(
-            dir.join(ENTRY_SCRIPT),
-            "param([Parameter(Position=0)][string]$Command = 'help', [string]$Config = '')\r\nWrite-Output \"fake stack: $Command\"\r\nWrite-Output \"config: $Config\"\r\nif ($Command -eq 'down') { exit 6 }\r\nexit 0\r\n",
-        )
-        .unwrap();
+        let body = "param([Parameter(Position=0)][string]$Command = 'help', [string]$Config = '')\r\nWrite-Output \"fake stack: $Command\"\r\nWrite-Output \"config: $Config\"\r\nif ($Command -eq 'down') { exit 6 }\r\nexit 0\r\n";
         #[cfg(not(windows))]
-        std::fs::write(
-            dir.join(ENTRY_SCRIPT),
-            "#!/usr/bin/env bash\ncmd=\"$1\"; shift\ncfg=\"\"\nwhile [[ $# -gt 0 ]]; do\n  if [[ \"$1\" == \"-Config\" ]]; then cfg=\"$2\"; shift 2; else shift; fi\ndone\necho \"fake stack: $cmd\"\necho \"config: $cfg\"\nif [[ \"$cmd\" == \"down\" ]]; then exit 6; fi\nexit 0\n",
-        )
-        .unwrap();
+        let body = "#!/usr/bin/env bash\ncmd=\"${1:-help}\"; shift || true\ncfg=''\nwhile (( $# > 0 )); do if [[ \"$1\" == '-Config' ]]; then cfg=\"$2\"; shift 2; else shift; fi; done\necho \"fake stack: $cmd\"\necho \"config: $cfg\"\n[[ \"$cmd\" == 'down' ]] && exit 6\nexit 0\n";
+        std::fs::write(dir.join(ENTRY_SCRIPT), body).unwrap();
         let mut seen = Vec::new();
         let r = run(&dir, &["up"], |l| seen.push(l.to_string())).unwrap();
         assert_eq!(r.code, 0, "{:?}", r.lines);
@@ -339,17 +331,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         // 先输出第一行，然后睡 1.2 秒再输出第二行，验证第一行在子进程结束前就已回调
         #[cfg(windows)]
-        std::fs::write(
-            dir.join(ENTRY_SCRIPT),
-            "param([Parameter(Position=0)][string]$Command = 'help', [string]$Config = '')\r\nWrite-Output 'line-first'\r\nStart-Sleep -Milliseconds 1200\r\nWrite-Output 'line-second'\r\n",
-        )
-        .unwrap();
+        let stream_body = "param([Parameter(Position=0)][string]$Command = 'help', [string]$Config = '')\r\nWrite-Output 'line-first'\r\nStart-Sleep -Milliseconds 1200\r\nWrite-Output 'line-second'\r\n";
         #[cfg(not(windows))]
-        std::fs::write(
-            dir.join(ENTRY_SCRIPT),
-            "#!/usr/bin/env bash\necho 'line-first'\nsleep 1.2\necho 'line-second'\n",
-        )
-        .unwrap();
+        let stream_body = "#!/usr/bin/env bash\necho 'line-first'\nsleep 1.2\necho 'line-second'\n";
+        std::fs::write(dir.join(ENTRY_SCRIPT), stream_body).unwrap();
         let mut first_seen_at = None;
         let t0 = Instant::now();
         let r = run_with_timeout(&dir, &["up"], Duration::from_secs(10), |line| {
@@ -365,17 +350,10 @@ mod tests {
 
         // 超时强杀
         #[cfg(windows)]
-        std::fs::write(
-            dir.join(ENTRY_SCRIPT),
-            "param([Parameter(Position=0)][string]$Command = 'help', [string]$Config = '')\r\nWrite-Output 'stuck'\r\nStart-Sleep -Seconds 30\r\n",
-        )
-        .unwrap();
+        let stuck_body = "param([Parameter(Position=0)][string]$Command = 'help', [string]$Config = '')\r\nWrite-Output 'stuck'\r\nStart-Sleep -Seconds 30\r\n";
         #[cfg(not(windows))]
-        std::fs::write(
-            dir.join(ENTRY_SCRIPT),
-            "#!/usr/bin/env bash\necho 'stuck'\nexec sleep 30\n",
-        )
-        .unwrap();
+        let stuck_body = "#!/usr/bin/env bash\necho 'stuck'\nsleep 30\n";
+        std::fs::write(dir.join(ENTRY_SCRIPT), stuck_body).unwrap();
         let t1 = Instant::now();
         let err = run_with_timeout(&dir, &["up"], Duration::from_millis(500), |_| {}).unwrap_err().to_string();
         assert!(err.contains("超时"), "{err}");
