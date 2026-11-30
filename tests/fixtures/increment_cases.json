@@ -1833,6 +1833,170 @@
       "change_types": [
         "CT-W6"
       ]
+    },
+    {
+      "id": "INC-T05",
+      "group": "T",
+      "layer": "L0",
+      "title": "CT-S7：基于 core.dll sub_5CB8300 与字典 CHANGE 字段（18 组 110 noun）的合法 CHANGETYPE TO 互转契约（PIPE↔HVAC / PANE↔GWALL / GENSEC↔WALL / SCTN↔STWALL / ELBO↔BEND），空属性差亦触发重算与子树级联",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "test:increment_ida_gaps_contract"
+      ],
+      "change_types": [
+        "CT-S7"
+      ]
+    },
+    {
+      "id": "INC-T06",
+      "group": "T",
+      "layer": "L0",
+      "title": "CT-A12：core.dll dabGetRule(-attr_id) 规则变化在显式流落补码负数伪名 #FFF... 或未解码区 opaque，绝不被元数据门放行或进刚体便宜路",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "test:increment_ida_gaps_contract"
+      ],
+      "change_types": [
+        "CT-A12"
+      ]
+    },
+    {
+      "id": "INC-T07",
+      "group": "T",
+      "layer": "L0",
+      "title": "CT-A13：core.dll primaryList（PRMLST=297853135）次级列表门控与 GPITEM.GPREF 元数据放行契约",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "test:increment_ida_gaps_contract"
+      ],
+      "change_types": [
+        "CT-A13"
+      ]
+    },
+    {
+      "id": "INC-T08",
+      "group": "T",
+      "layer": "L0",
+      "title": "CT-D2：Core3D UPGRPH P23（23 名词）+ EVALAT 入口强制 cls=4 名词（含 NonGraphic WLFEAT 下的 WLOPEN、PLFEAT 下的 PLOPEN、BPOPEN、APOLYH、GRDM）禁止走刚体便宜路",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:ida_audit_wlopen_under_non_graphic_wlfeat_and_polyhedron_twins_reject_rigid_motion",
+        "test:increment_ida_gaps_contract"
+      ],
+      "change_types": [
+        "CT-D2"
+      ]
+    },
+    {
+      "id": "INC-T09",
+      "group": "T",
+      "layer": "L0",
+      "title": "CT-D5：Core3D ADSTCH/EVALRF/RECON0 结构连接双向核对（CREF↔JOIS/JOIE、CFRA↔PFRE、STRU 门）及 SCTN↔SJOI/PJOI、跨板 COFI 子树边界刚体排除",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:ida_audit_subtree_exclusion_rejects_sctn_sjoi_pjoi_and_cross_panel_cofi",
+        "test:increment_ida_gaps_contract"
+      ],
+      "change_types": [
+        "CT-D5"
+      ]
+    },
+    {
+      "id": "INC-T10",
+      "group": "T",
+      "layer": "L0",
+      "title": "CT-D6：Core3D ELCXRF/CLIST 电缆端点（EQUI/ELCONN）与桥架子路径（CWBRAN/RPATH/POINTR/RNODE）反向表 STAREF/ENDREF 同库与跨库级联契约",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "test:increment_ida_gaps_contract"
+      ],
+      "change_types": [
+        "CT-D6"
+      ]
+    },
+    {
+      "id": "INC-T11",
+      "group": "T",
+      "layer": "L0",
+      "title": "CT-D7：现算标架（GENSEC/SCTN/WALL）与 e3d-model Wave 3-8 新建体器宿主（CTWALL/RBRAN/SLADDR/FLRCOV/CLNPNG）子件排除刚体、整根宿主放行契约",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:ida_audit_new_implicit_frame_hosts_reject_child_rigid_motion_while_whole_host_passes",
+        "test:increment_ida_gaps_contract"
+      ],
+      "change_types": [
+        "CT-D7"
+      ]
+    },
+    {
+      "id": "INC-T12",
+      "group": "T",
+      "layer": "L0",
+      "title": "CT-D11：支撑件管外径 COMPRE→LSTU/HSTU 条件级联（仅规格变化触发同库/跨库支撑件，纯位姿/改名不误触发）",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "test:increment_ida_gaps_contract"
+      ],
+      "change_types": [
+        "CT-D11"
+      ]
+    },
+    {
+      "id": "INC-T13",
+      "group": "T",
+      "layer": "L0",
+      "title": "CT-C3：跨库远端联动与 UpdatePlan::foreign_targets（JointBeam / CrossPanelCofi / BranchConnection）汇入 cross_db_handoff 按库去重与目标库折根契约",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "lib:ida_audit_cross_db_cascade_elements_forwards_plan_foreign_targets",
+        "test:increment_ida_gaps_contract"
+      ],
+      "change_types": [
+        "CT-C3"
+      ]
+    },
+    {
+      "id": "INC-T14",
+      "group": "T",
+      "layer": "L0",
+      "title": "CT-W7：core.dll Extract Flush（DB_Operation=1，opcode 400/402）单调前进与失败回滚（db_undo_failed_flush 408 / dbx_rewind_owning_ext 428）判 Rollback 并转 Reinitialize 队列吞并契约",
+      "oracle": [
+        "O3"
+      ],
+      "status": "has",
+      "tests": [
+        "test:increment_ida_gaps_contract"
+      ],
+      "change_types": [
+        "CT-W7"
+      ]
     }
   ]
 }

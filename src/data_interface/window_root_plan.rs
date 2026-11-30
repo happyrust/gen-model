@@ -937,22 +937,38 @@ fn owner_chain_in_set(set: &Arc<DbSet>, refno: RefNo) -> anyhow::Result<Vec<Refn
 ///   它们自己没有挂在自己 refno 上的记录，挪它 = 属主网格变；core 侧对应 `EVALAT` 规则 J（`HOLC` 孔洞 → 自身类别 4）
 ///   与规则 S（`POPF` 点 → `FNDEQP` 所属几何件类别 4）。
 ///
-/// Core3D `change/EVALAT`（`0x1022C679`，GitHub #330）在进 `UPGRPH` 之前直接强制 `cls = 4`
-/// （整件重建、禁走刚体便宜路）且未被 `P23`（`0x1022EAEE`）与属主消费规则覆盖的名词：
-/// - 入口 13 类中除 P23（`HRGATE`/`RAIL`/`KICKPL`/`HRPOST`）与开孔（`WLOPEN`/`BPOPEN`）之外：
-///   `FLRLAY`、`STRTWR`、`AIDLIN`、`AIDARC`、`AIDCIR`、`AIDPOI`、`AIDTEX`（并含承载辅助图形的组容器 `AIDGRO`）；
-/// - 中部显式强制 `cls = 4` 的多面体 `POHE`（`636109`）及同族现代多面体 `POLYHE`。
-const EVALAT_FORCE_REBUILD_NOUNS: [&str; 10] = [
-    "POHE", "POLYHE", "FLRLAY", "STRTWR", "AIDGRO", "AIDLIN", "AIDARC", "AIDCIR", "AIDPOI",
-    "AIDTEX",
+/// Core3D `change/EVALAT`（`0x1022C679`，GitHub #330 及 2026-11-30 ida-bridge 复核）在进 `UPGRPH` 之前直接强制 `cls = 4`
+/// （整件重建、禁走刚体便宜路）且不能只靠 `P23`（`0x1022EAEE`）或单层属主消费规则兜底的名词：
+/// - 入口 13 类中除 P23（`HRGATE`/`RAIL`/`KICKPL`/`HRPOST`）之外的全部 9 类：
+///   `FLRLAY`、`STRTWR`、`WLOPEN`、`BPOPEN`、`AIDLIN`、`AIDARC`、`AIDCIR`、`AIDPOI`、`AIDTEX`
+///   （并含承载辅助图形的组容器 `AIDGRO`）；
+///   注：`WLOPEN` 实际挂在 `CTWALL → WLFEAT → WLOPEN` 下，而直接属主 `WLFEAT` 属 `NonGraphic` 不消费成员，
+///   单靠 `anchor_owner_exclusion` 会漏放，必须直接列入本表；`BPOPEN` 同理。
+/// - 中部显式强制 `cls = 4` 的多面体 `POHE`（`636109`）及 `e3d-model` 同归 `Category::Polyhedron` 的
+///   `POLYHE`、`APOLYH`、`GRDM`。
+const EVALAT_FORCE_REBUILD_NOUNS: [&str; 14] = [
+    "POHE", "POLYHE", "APOLYH", "GRDM", "FLRLAY", "STRTWR", "WLOPEN", "BPOPEN", "AIDGRO",
+    "AIDLIN", "AIDARC", "AIDCIR", "AIDPOI", "AIDTEX",
 ];
 
 fn is_evalat_force_rebuild_noun(noun: &str) -> bool {
     EVALAT_FORCE_REBUILD_NOUNS.contains(&noun)
 }
 
+/// Core3D `change/EVALAT`（`0x1022C679`）规则 R 在 `cls ∈ {3, 4}` 时经 `FNDTOP` 强制 `cls = 4` 的名词。
+/// 放在 `anchor_lineage_exclusion` 中（`anchor_owner_exclusion` 之后）作为兜底：直接挂在消费型板墙下的
+/// `PLOPEN` 仍优先由 `anchor_owner_exclusion` 报 `consumes its members`；若中间夹了 `PLFEAT` 等
+/// `NonGraphic` 特征容器，则由本表拦下，避免穿透刚体排除。
+const EVALAT_RULE_R_NOUNS: [&str; 5] = ["PLOPEN", "DPCA", "DPCY", "DPSP", "DPSE"];
+
+/// `e3d-model` `increment::implicit_frame_host_of` 中对其子件现算标架、裁剪或累加偏移的宿主名词：
+/// 子件（锚点严格位于这些宿主之下）单独挪位时，宿主需要按新几何重新裁剪/计算偏移，不得走刚体左乘 Δ；
+/// 宿主自身随整根一起刚体平移不受影响。
+const IMPLICIT_FRAME_HOST_ANCESTOR_NOUNS: [&str; 5] =
+    ["CTWALL", "RBRAN", "SLADDR", "FLRCOV", "CLNPNG"];
+
 /// 返回 `Err(reason)` 时 reason 原样进 `CandidateKind::Anchor { rigid }`，回执 `transform_fallback_reason` 带出。
-fn anchor_noun_exclusion(refno: RefNo, noun: &str) -> Result<(), String> {
+pub fn anchor_noun_exclusion(refno: RefNo, noun: &str) -> Result<(), String> {
     let noun = noun.trim().to_ascii_uppercase();
     if e3d_model::is_cable_tray_element(&noun) {
         return Err(format!(
@@ -975,7 +991,7 @@ fn anchor_noun_exclusion(refno: RefNo, noun: &str) -> Result<(), String> {
             "anchor {refno} is negative geometry ({noun}); its owner's mesh consumes it (CSG), core EVALAT rule J"
         ));
     }
-    if matches!(category, e3d_model::category::Category::ProfileData) {
+    if matches!(category, e3d_model::category::Category::ProfileData) || noun == "POINSP" {
         return Err(format!(
             "anchor {refno} is profile/path data ({noun}); its owner's mesh consumes it, core EVALAT rule S"
         ));
@@ -1036,7 +1052,7 @@ fn is_structural_member_rule_m(noun: &str) -> bool {
 /// （`CWBRAN` 子树、点 / 环容器 `graphics_ignored_below`、规则 M 结构件）。`lineage` 是 T 端严格祖先
 /// `(refno, noun)`，自下而上、不含自身。唯一要读元素的那条——路由容器 `derives_implied_tubes`（BRAN 的属主是不是
 /// HVAC）——不在这里，由 [`rigid_anchor`] 在这之后补。
-fn anchor_lineage_exclusion(
+pub fn anchor_lineage_exclusion(
     refno: RefNo,
     noun: &str,
     lineage: &[(RefnoEnum, String)],
@@ -1045,18 +1061,37 @@ fn anchor_lineage_exclusion(
     if let Some((owner, owner_noun)) = lineage.first() {
         anchor_owner_exclusion(refno, noun, *owner, owner_noun)?;
     }
+    let own_upper = noun.trim().to_ascii_uppercase();
+    if EVALAT_RULE_R_NOUNS.contains(&own_upper.as_str()) {
+        return Err(format!(
+            "anchor {refno} ({own_upper}) is a core EVALAT rule R opening/design-point noun (0x1022C679); \
+             FNDTOP forces cls=4 even when nested under a non-consuming feature container"
+        ));
+    }
     for (ancestor, ancestor_noun) in lineage {
-        if ancestor_noun == "CWBRAN" {
+        let anc_upper = ancestor_noun.trim().to_ascii_uppercase();
+        if anc_upper == "CWBRAN" {
             return Err(format!("anchor inside CWBRAN {ancestor}"));
         }
-        if e3d_model::category::graphics_ignored_below(ancestor_noun) {
+        if e3d_model::category::graphics_ignored_below(&anc_upper)
+            || matches!(
+                e3d_model::category::classify(&anc_upper),
+                e3d_model::category::Category::ProfileData
+            )
+        {
             return Err(format!(
                 "anchor under point/loop container {ancestor_noun} {ancestor}"
             ));
         }
-        if is_structural_member_rule_m(ancestor_noun) {
+        if is_structural_member_rule_m(&anc_upper) {
             return Err(format!(
                 "anchor under structural member {ancestor_noun} {ancestor}; core EVALAT rule M rebuilds the member"
+            ));
+        }
+        if IMPLICIT_FRAME_HOST_ANCESTOR_NOUNS.contains(&anc_upper.as_str()) {
+            return Err(format!(
+                "anchor under implicit-frame host {ancestor_noun} {ancestor}; \
+                 host geometry/clipping depends on child placement"
             ));
         }
     }
@@ -1090,16 +1125,20 @@ struct AnchorSubtreeFacts {
     /// 子树里、从锚点往下钻没穿过同名刀也没穿过同类宿主就碰到的刀：`(刀, 刀 noun)`——只有这些会被锚点**之上**的
     /// 宿主收走（子树里自带的宿主连刀一起挪，不算）。
     host_cutters: Vec<(RefNo, &'static str)>,
-    /// 子树里 GENSEC 的关节：`(梁, JOIS | JOIE, 关节元素)`，只收指着 FIXING 或指到别的库的（后者读不了 noun，算关节）。
+    /// 子树里 GENSEC / SCTN 的关节：`(梁, JOIS | JOIE, 关节元素)`，收指着 FIXING / SJOI / PJOI
+    /// 或指到别的库的（后者读不了 noun，按关节保守处理）。
     beam_joints: Vec<(RefNo, &'static str, RefNo)>,
-    /// 子树里的关节 FIXING 被哪根梁用：`(FIXING, 梁)`——`CREF` 回指的 GENSEC 的 `JOIS` / `JOIE` 指回它才算；
-    /// `CREF` 指到别的库的也收（读不了梁，算关节）。
+    /// 子树里的关节 FIXING / SJOI / PJOI 被哪根梁用：`(关节, 梁)`——`CREF` 回指的 GENSEC / SCTN 的
+    /// `JOIS` / `JOIE` 指回它才算；`CREF` 指到别的库的也收（读不了梁，按关节保守处理）。
     joint_consumers: Vec<(RefNo, RefNo)>,
+    /// 跨板开孔 `CFRA ↔ PFRE`（`CMPF` / `PFIT` → `COFI`）：`(本侧元素, 对端元素)`，
+    /// 对端落在锚点子树外或跨库时，移动本侧不能让对端面板上的洞保持原位。
+    cross_panel_cofis: Vec<(RefNo, RefNo)>,
     /// 子树超过 [`ANCHOR_SUBTREE_CAP`]，没审完。
     truncated: bool,
 }
 
-/// 读 T 端文件收集 [`AnchorSubtreeFacts`]。只读成员表、noun、`DESP`、`JOIS` / `JOIE` / `CREF`。
+/// 读 T 端文件收集 [`AnchorSubtreeFacts`]。只读成员表、noun、`DESP`、`JOIS` / `JOIE` / `CREF` / `CFRA` / `PFRE`。
 fn anchor_subtree_facts(target: &Arc<DbSet>, anchor: RefNo) -> anyhow::Result<AnchorSubtreeFacts> {
     let mut facts = AnchorSubtreeFacts::default();
     // `(元素, 已穿过的刀 / 宿主 noun)`：收刀照 e3d-model 的下钻——遇到刀 noun 就停；子树里自带的宿主
@@ -1138,44 +1177,76 @@ fn anchor_subtree_facts(target: &Arc<DbSet>, anchor: RefNo) -> anyhow::Result<An
             }
         }
         match noun.as_str() {
-            "GENSEC" => {
+            // 对齐 e3d-model `joint_beam_noun` / `beam_feeds_joint`：
+            // GENSEC 对应 FIXING / PJOI；SCTN 对应 SJOI / PJOI。
+            "GENSEC" | "SCTN" => {
+                let is_gensec = noun == "GENSEC";
                 for attribute in ["JOIS", "JOIE"] {
                     let Some(joint) = element
                         .get_ref(attribute)
-                        .with_context(|| format!("{attribute} of GENSEC {refno}"))?
+                        .with_context(|| format!("{attribute} of {noun} {refno}"))?
                     else {
                         continue;
                     };
-                    let is_fixing = joint.dbno() != refno.dbno()
-                        || target
-                            .element(joint)
-                            .element_type()
-                            .is_ok_and(|joint_noun| joint_noun == "FIXING");
-                    if is_fixing {
+                    let is_joint = joint.dbno() != refno.dbno()
+                        || target.element(joint).element_type().is_ok_and(|jn| {
+                            if is_gensec {
+                                matches!(jn.as_str(), "FIXING" | "PJOI")
+                            } else {
+                                matches!(jn.as_str(), "SJOI" | "PJOI")
+                            }
+                        });
+                    if is_joint {
                         facts.beam_joints.push((refno, attribute, joint));
                     }
                 }
             }
-            "FIXING" => {
+            "FIXING" | "SJOI" | "PJOI" => {
                 if let Some(beam) = element
                     .get_ref("CREF")
-                    .with_context(|| format!("CREF of FIXING {refno}"))?
+                    .with_context(|| format!("CREF of {noun} {refno}"))?
                 {
                     let consumes = if beam.dbno() != refno.dbno() {
                         true
                     } else {
                         let beam_element = target.element(beam);
-                        beam_element
-                            .element_type()
-                            .is_ok_and(|beam_noun| beam_noun == "GENSEC")
-                            && ["JOIS", "JOIE"].iter().any(|attribute| {
-                                beam_element
-                                    .get_ref(attribute)
-                                    .is_ok_and(|joint| joint == Some(refno))
-                            })
+                        beam_element.element_type().is_ok_and(|beam_noun| {
+                            match noun.as_str() {
+                                "FIXING" => beam_noun == "GENSEC",
+                                "SJOI" => beam_noun == "SCTN",
+                                "PJOI" => matches!(beam_noun.as_str(), "SCTN" | "GENSEC"),
+                                _ => false,
+                            }
+                        }) && ["JOIS", "JOIE"].iter().any(|attribute| {
+                            beam_element
+                                .get_ref(attribute)
+                                .is_ok_and(|joint| joint == Some(refno))
+                        })
                     };
                     if consumes {
                         facts.joint_consumers.push((refno, beam));
+                    }
+                }
+            }
+            // 对齐 e3d-model `cross_panel_cofi_targets_of`：源配件 CFRA 指向的 COFI 或跨库目标
+            "CMPF" | "PFIT" => {
+                if let Ok(Some(cfra)) = element.get_ref_array("CFRA") {
+                    for cofi_ref in cfra.into_iter().filter(RefNo::is_valid) {
+                        let linked = cofi_ref.dbno() != refno.dbno()
+                            || target
+                                .element(cofi_ref)
+                                .element_type()
+                                .is_ok_and(|t| t == "COFI");
+                        if linked {
+                            facts.cross_panel_cofis.push((refno, cofi_ref));
+                        }
+                    }
+                }
+            }
+            "COFI" => {
+                if let Ok(Some(source_fitting)) = element.get_ref("PFRE") {
+                    if source_fitting.is_valid() {
+                        facts.cross_panel_cofis.push((refno, source_fitting));
                     }
                 }
             }
@@ -1257,18 +1328,28 @@ fn anchor_subtree_exclusion(
         .find(|(_, _, joint)| !inside(*joint))
     {
         return Err(format!(
-            "anchor {refno} carries GENSEC {beam} whose {attribute} joint FIXING {joint} lies outside it; \
+            "anchor {refno} carries beam {beam} whose {attribute} joint {joint} lies outside it; \
              the beam's end cut comes from that structural connection (e3d-model collect_joint_negatives) and does not move with Δ"
         ));
     }
-    if let Some((fixing, beam)) = facts
+    if let Some((joint, beam)) = facts
         .joint_consumers
         .iter()
         .find(|(_, beam)| !inside(*beam))
     {
         return Err(format!(
-            "anchor {refno} carries joint FIXING {fixing} of GENSEC {beam} outside it; \
+            "anchor {refno} carries joint {joint} of beam {beam} outside it; \
              that structural connection moves the beam's end cut with Δ while the beam stays"
+        ));
+    }
+    if let Some((local, peer)) = facts
+        .cross_panel_cofis
+        .iter()
+        .find(|(_, peer)| !inside(*peer))
+    {
+        return Err(format!(
+            "anchor {refno} carries cross-panel COFI link {local} <-> {peer} across the anchor boundary; \
+             panel openings depend on both panels and cannot shift rigidly with Δ"
         ));
     }
     Ok(())
@@ -2200,16 +2281,21 @@ impl WindowRootSources {
             .collect()
     }
 
-    /// 三条级联命中、却落在**别的设计库**里的元素——跨库交接的输入（GitHub #34 前置 2 / #35 / #143）：C2 的跨库对端、
-    /// C8 的跨库引用者、P4 里带条件那一类触发了的跨库引用者（被支撑的管件换了规格，别的库里经 `COMPRE` 指着它的
-    /// 支撑件）。关着的级联那一份是空的。
-    pub(crate) fn cross_db_cascade_elements(&self) -> impl Iterator<Item = e3d_io::RefNo> + '_ {
+    /// 跨库级联命中、落在**别的设计库**里的全部元素——跨库交接的输入（GitHub #34 前置 2 / #35 / #143 +
+    /// `e3d-model` 内建 `UpdatePlan::foreign_targets`）：
+    /// - C2 的跨库结构连接对端；
+    /// - C8 的跨库电缆引用者；
+    /// - P4 里带条件那一类触发的跨库支撑件引用者（`COMPRE → LSTU/HSTU`）；
+    /// - `e3d-model` 规划器识别的跨库目标（`JointBeam`、`CrossPanelCofi` 跨板开孔、`BranchConnection` 跨库支管对端）。
+    /// 重复元素由下游 `cross_db_handoff::elements_by_dbnum` 自动按库去重。
+    pub fn cross_db_cascade_elements(&self) -> impl Iterator<Item = e3d_io::RefNo> + '_ {
         self.structural_connection
             .far_end_cross_db
             .iter()
             .map(|far_end| far_end.target)
             .chain(self.cable_endpoint.foreign_referrer_elements())
             .chain(self.design_reference.handoff_referrer_elements())
+            .chain(self.plan.foreign_targets.iter().map(|target| target.target))
     }
 
     /// D10 的前置（用户 2026-09-17 拍板「级联关着 ⇒ D10 不分桶」，安全优先）：三条级联 C2 / C8 / P4 **都开着**
@@ -5557,6 +5643,197 @@ mod tests {
         truncated.truncated = true;
         let reason = anchor_subtree_exclusion(anchor, &frame, &truncated).unwrap_err();
         assert!(reason.contains("not vetted"), "{reason}");
+    }
+
+    /// 2026-11-30 ida-bridge 复核回归：
+    /// - `WLOPEN` 实际挂在 `CTWALL -> WLFEAT -> WLOPEN` 下，直接属主 `WLFEAT` 为 `NonGraphic`（不消费成员），
+    ///   若不列入 `EVALAT_FORCE_REBUILD_NOUNS` 会穿透全部 4 道刚体排除；`BPOPEN`、`PLOPEN` 夹在特征容器下同理；
+    /// - `APOLYH`、`GRDM` 与 `POHE`/`POLYHE` 同归 `Category::Polyhedron`，同样禁止走刚体便宜路。
+    #[test]
+    fn ida_audit_wlopen_under_non_graphic_wlfeat_and_polyhedron_twins_reject_rigid_motion() {
+        let refno = RefNo::new(24384, 77);
+        // 1) WLOPEN / BPOPEN / APOLYH / GRDM 在 noun 级直接拦截
+        for noun in ["WLOPEN", "BPOPEN", "APOLYH", "GRDM"] {
+            let reason = anchor_noun_exclusion(refno, noun).expect_err(noun);
+            assert!(
+                reason.contains("EVALAT") && reason.contains("0x1022C679") && reason.contains(noun),
+                "{noun}: {reason}"
+            );
+        }
+        // 2) 还原真机层级 CTWALL -> WLFEAT(NonGraphic) -> WLOPEN：整链必须被拒
+        let wlopen_chain = lineage(&[(301, "WLFEAT"), (302, "CTWALL"), (303, "ZONE")]);
+        assert!(
+            !e3d_model::category::classify("WLFEAT").consumes_members(),
+            "夹具前提：WLFEAT 为 NonGraphic 且不消费成员"
+        );
+        let reason = anchor_lineage_exclusion(refno, "WLOPEN", &wlopen_chain)
+            .expect_err("WLOPEN under WLFEAT/CTWALL 绝不能走刚体便宜路");
+        assert!(reason.contains("WLOPEN"), "{reason}");
+
+        // 3) PLOPEN 夹在 NonGraphic 特征容器 PLFEAT 下：虽绕过单层属主消费门，仍由 EVALAT 规则 R 兜底拦下
+        let plopen_under_feat = lineage(&[(401, "PLFEAT"), (402, "PANE"), (403, "ZONE")]);
+        let reason = anchor_lineage_exclusion(refno, "PLOPEN", &plopen_under_feat)
+            .expect_err("PLOPEN 夹在 PLFEAT 下也不得走刚体便宜路");
+        assert!(reason.contains("EVALAT rule R"), "{reason}");
+    }
+
+    /// 2026-11-30 ida-bridge 复核回归：
+    /// `e3d-model` 新接入的 5 类现算标架/裁剪宿主（`CTWALL`/`RBRAN`/`SLADDR`/`FLRCOV`/`CLNPNG`）
+    /// 作为严格祖先时，子件单独挪位必须退回 regen；宿主自身随整根挪位仍放行。
+    #[test]
+    fn ida_audit_new_implicit_frame_hosts_reject_child_rigid_motion_while_whole_host_passes() {
+        let refno = RefNo::new(24384, 88);
+        for (child, host) in [
+            ("WLPANE", "CTWALL"),
+            ("WLJOIN", "CTWALL"),
+            ("WLPROF", "CTWALL"),
+            ("RSEG", "RBRAN"),
+            ("GENSEC", "SLADDR"),
+            ("BOX", "FLRCOV"),
+            ("BOX", "CLNPNG"),
+        ] {
+            let reason =
+                anchor_lineage_exclusion(refno, child, &lineage(&[(500, host), (501, "ZONE")]))
+                    .expect_err(&format!("{child} under {host} 应拒绝刚体前移"));
+            assert!(
+                reason.contains("implicit-frame host") && reason.contains(host),
+                "{child} under {host}: {reason}"
+            );
+        }
+        // 正向对照：非 P23 宿主自己（在纯容器 ZONE 下）整根挪位允许刚体前移；
+        // FLRCOV 自身在 Core3D UPGRPH P23 名单中，连宿主自身都应拒绝刚体前移。
+        for host in ["CTWALL", "RBRAN", "SLADDR", "CLNPNG"] {
+            assert_eq!(
+                anchor_lineage_exclusion(refno, host, &lineage(&[(501, "ZONE")])),
+                Ok(()),
+                "整根挪动宿主 {host} 本身不应被祖先排除误伤"
+            );
+        }
+        assert!(
+            anchor_lineage_exclusion(refno, "FLRCOV", &lineage(&[(501, "ZONE")]))
+                .unwrap_err()
+                .contains("P23")
+        );
+    }
+
+    /// 2026-11-30 ida-bridge 复核回归：
+    /// `anchor_subtree_exclusion` 补齐 `SCTN <-> SJOI/PJOI` 关节负体与跨板 `CFRA <-> COFI` 开孔跨边界拦截。
+    #[test]
+    fn ida_audit_subtree_exclusion_rejects_sctn_sjoi_pjoi_and_cross_panel_cofi() {
+        let anchor = RefNo::new(24381, 100);
+        let frame = lineage(&[(204, "STRU"), (205, "SITE")]);
+        let facts_with = |extra: &[RefNo]| {
+            let mut facts = AnchorSubtreeFacts::default();
+            facts.inside.insert((anchor.word0, anchor.word1));
+            for refno in extra {
+                facts.inside.insert((refno.word0, refno.word1));
+            }
+            facts
+        };
+
+        // 1) SCTN 经 JOIS 指着锚点外的 SJOI / PJOI -> 拒绝
+        let (sctn, pjoi) = (RefNo::new(24381, 400), RefNo::new(24381, 401));
+        let mut sctn_leaving = facts_with(&[sctn]);
+        sctn_leaving.beam_joints.push((sctn, "JOIS", pjoi));
+        let reason = anchor_subtree_exclusion(anchor, &frame, &sctn_leaving).unwrap_err();
+        assert!(
+            reason.contains("structural connection") && reason.contains("JOIS"),
+            "{reason}"
+        );
+
+        // 2) 跨板开孔 CMPF(子树内) --CFRA--> COFI(子树外) -> 拒绝
+        let (cmpf, cofi) = (RefNo::new(24381, 500), RefNo::new(24381, 501));
+        let mut cofi_cross = facts_with(&[cmpf]);
+        cofi_cross.cross_panel_cofis.push((cmpf, cofi));
+        let reason = anchor_subtree_exclusion(anchor, &frame, &cofi_cross).unwrap_err();
+        assert!(reason.contains("cross-panel COFI"), "{reason}");
+
+        // 3) 两端都在同一锚点子树内（连同对端面板一起平移）-> 放行
+        let mut cofi_closed = facts_with(&[cmpf, cofi]);
+        cofi_closed.cross_panel_cofis.push((cmpf, cofi));
+        assert_eq!(anchor_subtree_exclusion(anchor, &frame, &cofi_closed), Ok(()));
+
+        // 4) 跨库 COFI 目标（word0 不同）-> 即使强行写进 inside 也算越出边界
+        let foreign_cofi = RefNo::new(24384, 501);
+        let mut cofi_foreign = facts_with(&[cmpf, foreign_cofi]);
+        cofi_foreign.cross_panel_cofis.push((cmpf, foreign_cofi));
+        let reason = anchor_subtree_exclusion(anchor, &frame, &cofi_foreign).unwrap_err();
+        assert!(reason.contains("cross-panel COFI"), "{reason}");
+    }
+
+    /// 2026-11-30 ida-bridge 复核回归：
+    /// `e3d-model` 产出的 `UpdatePlan::foreign_targets`（跨库关节梁、跨库 COFI 面板开孔、跨库 BRAN 支管对端）
+    /// 必须由 `WindowRootSources::cross_db_cascade_elements` 汇入跨库交接并按库去重。
+    #[test]
+    fn ida_audit_cross_db_cascade_elements_forwards_plan_foreign_targets() {
+        use e3d_model::increment::{ForeignTarget, ForeignTargetKind};
+
+        let joint_beam = e3d_io::RefNo::new(24385, 11);
+        let cofi_peer = e3d_io::RefNo::new(24386, 22);
+        let branch_peer = e3d_io::RefNo::new(24385, 33);
+
+        let sources = WindowRootSources {
+            base_sesno: 10,
+            target_sesno: 11,
+            roots_s: Vec::new(),
+            roots_t: Vec::new(),
+            plan: UpdatePlan {
+                regenerate: BTreeSet::new(),
+                remove: BTreeSet::new(),
+                regenerate_derived: BTreeSet::new(),
+                derived_stale: BTreeSet::new(),
+                regenerate_marks: BTreeSet::new(),
+                remove_marks: BTreeSet::new(),
+                ledger: ChangeLedger::new(),
+                full_rebuild: None,
+                foreign_targets: vec![
+                    ForeignTarget {
+                        kind: ForeignTargetKind::JointBeam,
+                        source: e3d_io::RefNo::new(24384, 1),
+                        target: joint_beam,
+                    },
+                    ForeignTarget {
+                        kind: ForeignTargetKind::CrossPanelCofi,
+                        source: e3d_io::RefNo::new(24384, 2),
+                        target: cofi_peer,
+                    },
+                    ForeignTarget {
+                        kind: ForeignTargetKind::BranchConnection,
+                        source: e3d_io::RefNo::new(24384, 3),
+                        target: branch_peer,
+                    },
+                ],
+                touched_cable_anchors: Vec::new(),
+                report: Default::default(),
+            },
+            closure: AffectedClosure {
+                refnos: BTreeSet::new(),
+                unreadable: Vec::new(),
+            },
+            index_keys: 0,
+            xgeometry_observed: 0,
+            xgeometry_unreadable: 0,
+            nested_roots: 0,
+            duplicate_coverage_elements: 0,
+            structural_connection: Default::default(),
+            cable_endpoint: Default::default(),
+            design_reference: Default::default(),
+            changes: Default::default(),
+            timings: Default::default(),
+            rigid: Default::default(),
+            removed_units: Vec::new(),
+        };
+
+        let grouped = crate::data_interface::cross_db_handoff::elements_by_dbnum(
+            sources.cross_db_cascade_elements(),
+        );
+        assert_eq!(
+            grouped,
+            BTreeMap::from([
+                (8001, vec![joint_beam.to_string(), branch_peer.to_string()]),
+                (8002, vec![cofi_peer.to_string()]),
+            ])
+        );
     }
 
     /// 真库对照（`#[ignore]`，手动）：ADR-066 D1 规则 3 在 2026-09-29 补的两类排除，拿真库里的形状当**假想锚点**问

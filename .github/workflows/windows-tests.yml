@@ -274,6 +274,7 @@ jobs:
           --test model_impact
           --test increment_edge_cases
           --test increment_c3_and_room_e2e
+          --test increment_ida_gaps_contract
           --no-default-features
           --features ws,gen_model,manifold,project_hd
           -- --nocapture
