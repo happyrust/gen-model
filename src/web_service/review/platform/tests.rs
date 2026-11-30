@@ -212,7 +212,6 @@ async fn insert_task_with_form_id(form_id: &str, user_id: &str) {
                 components = [],
                 attachments = NONE,
                 current_node = $current_node,
-                workflow_history = [],
                 created_at = time::now(),
                 updated_at = time::now()
             "#,
@@ -262,7 +261,6 @@ async fn insert_task_seed(
                 components = [],
                 attachments = NONE,
                 current_node = $current_node,
-                workflow_history = [],
                 created_at = time::now(),
                 updated_at = time::now()
             "#,
@@ -1631,7 +1629,7 @@ async fn test_annotation_gate_sees_records_hung_on_sibling_task_of_same_form() {
                 status = 'submitted', priority = 'medium', requester_id = 'SJ', requester_name = 'SJ',
                 checker_id = 'JH', checker_name = 'JH', approver_id = 'SH', approver_name = 'SH',
                 reviewer_id = 'JH', reviewer_name = 'JH', components = [], attachments = NONE,
-                current_node = 'jd', workflow_history = [],
+                current_node = 'jd',
                 created_at = time::now(), updated_at = time::now();
             "#,
         )
@@ -2573,14 +2571,14 @@ async fn test_create_task_dedup_and_find_task_by_form_id_pick_the_same_task() {
                 status = 'draft', priority = 'medium', requester_id = 'SJ', requester_name = 'SJ',
                 checker_id = 'JH', checker_name = 'JH', approver_id = 'SH', approver_name = 'SH',
                 reviewer_id = 'JH', reviewer_name = 'JH', components = [], attachments = NONE,
-                current_node = 'sj', workflow_history = [],
+                current_node = 'sj',
                 created_at = time::now() - 2h, updated_at = time::now() - 2h;
             CREATE ONLY type::thing('review_tasks', 'task-dedup-newer') SET
                 form_id = $form_id, title = 'newer', description = '', model_name = 'newer',
                 status = 'draft', priority = 'medium', requester_id = 'SJ', requester_name = 'SJ',
                 checker_id = 'JH', checker_name = 'JH', approver_id = 'SH', approver_name = 'SH',
                 reviewer_id = 'JH', reviewer_name = 'JH', components = [], attachments = NONE,
-                current_node = 'sj', workflow_history = [],
+                current_node = 'sj',
                 created_at = time::now() - 1h, updated_at = time::now() - 1h;
             "#,
         )
@@ -2794,8 +2792,13 @@ async fn test_task_detail_and_list_carry_the_return_step() {
     assert_eq!(last["operatorId"], "JH", "{history}");
     assert_eq!(last["comment"], "复现用", "{history}");
 
-    let (status, detail) =
-        tasks_request("GET", &format!("/api/review/tasks/{task_id}"), &designer, None).await;
+    let (status, detail) = tasks_request(
+        "GET",
+        &format!("/api/review/tasks/{task_id}"),
+        &designer,
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{detail}");
     assert_eq!(detail["task"]["workflowHistory"], history, "详情");
 
@@ -2863,7 +2866,11 @@ async fn test_task_detail_carries_the_pms_return_step() {
 #[tokio::test]
 async fn test_task_list_keeps_each_tasks_own_history() {
     let requester = "SJ-86-LIST";
-    let forms = ["FORM-HISTORY-86-A", "FORM-HISTORY-86-B", "FORM-HISTORY-86-C"];
+    let forms = [
+        "FORM-HISTORY-86-A",
+        "FORM-HISTORY-86-B",
+        "FORM-HISTORY-86-C",
+    ];
     for form_id in forms {
         insert_task_seed(form_id, requester, "JH", "SH", "sj", "draft").await;
     }

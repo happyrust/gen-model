@@ -117,6 +117,7 @@ async fn export_review_data(Json(request): Json<ExportRequest>) -> impl IntoResp
             for row in rows {
                 hydrated.push(hydrate_task_attachments(row.to_review_task()).await);
             }
+            attach_workflow_history(&mut hydrated).await;
             hydrated
         }
         Err(e) => {

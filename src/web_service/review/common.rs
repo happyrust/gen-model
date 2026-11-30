@@ -274,7 +274,6 @@ pub(super) struct TaskRow {
     /// 护栏 `task_row_reads_every_due_date_shape_through_the_sdk_bridge`。
     pub(super) due_date: Option<Value>,
     pub(super) current_node: Option<String>,
-    pub(super) workflow_history: Option<Vec<WorkflowStep>>,
     pub(super) return_reason: Option<String>,
 }
 
@@ -319,7 +318,9 @@ impl TaskRow {
             updated_at: datetime_to_millis(&self.updated_at),
             due_date: self.due_date.as_ref().and_then(value_to_timestamp_millis),
             current_node: self.current_node.unwrap_or_else(default_current_node),
-            workflow_history: self.workflow_history.unwrap_or_default(),
+            // 任务行上不存流转步；要带流转步的响应用 `attach_workflow_history` 从
+            // `review_workflow_history` 取。
+            workflow_history: Vec::new(),
             return_reason: self.return_reason,
         }
     }
@@ -579,37 +580,75 @@ pub(crate) async fn hydrate_task_attachments(mut task: ReviewTask) -> ReviewTask
     task
 }
 
-pub(super) fn workflow_step_from_value(value: &Value) -> WorkflowStep {
-    let map = value.as_object();
+/// `review_workflow_history` 的一行。两条写入路径（内部流转与 PMS 同步）都同时写
+/// `operator_*` 和 `actor_*`；更早的行可能只有 `actor_*`。
+#[derive(Debug, Deserialize)]
+struct WorkflowHistoryRow {
+    task_id: Option<String>,
+    node: Option<String>,
+    action: Option<String>,
+    operator_id: Option<String>,
+    operator_name: Option<String>,
+    actor_id: Option<String>,
+    actor_name: Option<String>,
+    comment: Option<String>,
+    timestamp: Option<surrealdb::sql::Datetime>,
+    created_at: Option<surrealdb::sql::Datetime>,
+}
 
-    WorkflowStep {
-        node: map
-            .and_then(|entry| entry.get("node"))
-            .and_then(value_to_string)
-            .unwrap_or_default(),
-        action: map
-            .and_then(|entry| entry.get("action"))
-            .and_then(value_to_string)
-            .unwrap_or_default(),
-        operator_id: map
-            .and_then(|entry| entry.get("operator_id").or_else(|| entry.get("operatorId")))
-            .and_then(value_to_string)
-            .unwrap_or_default(),
-        operator_name: map
-            .and_then(|entry| {
-                entry
-                    .get("operator_name")
-                    .or_else(|| entry.get("operatorName"))
-            })
-            .and_then(value_to_string)
-            .unwrap_or_default(),
-        comment: map
-            .and_then(|entry| entry.get("comment"))
-            .and_then(value_to_string),
-        timestamp: map
-            .and_then(|entry| entry.get("timestamp"))
-            .and_then(value_to_timestamp_millis)
-            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis()),
+impl WorkflowHistoryRow {
+    fn into_step(self) -> WorkflowStep {
+        WorkflowStep {
+            node: self.node.unwrap_or_default(),
+            action: self.action.unwrap_or_default(),
+            operator_id: self.operator_id.or(self.actor_id).unwrap_or_default(),
+            operator_name: self.operator_name.or(self.actor_name).unwrap_or_default(),
+            comment: self.comment,
+            timestamp: parse_datetime_value(&self.timestamp.or(self.created_at)),
+        }
+    }
+}
+
+/// 一次查询取一批任务的流转步，按 `task_id` 分组，组内按时间先后。
+pub(super) async fn query_workflow_steps_by_task(
+    task_ids: &[String],
+) -> Result<std::collections::HashMap<String, Vec<WorkflowStep>>> {
+    let mut grouped = std::collections::HashMap::<String, Vec<WorkflowStep>>::new();
+    if task_ids.is_empty() {
+        return Ok(grouped);
+    }
+    let db = fresh_review_db().await?;
+    let sql = "SELECT task_id, node, action, operator_id, operator_name, actor_id, actor_name, comment, \
+               timestamp, created_at FROM review_workflow_history WHERE task_id IN $task_ids \
+               ORDER BY timestamp ASC";
+    let mut response = await_review_query(
+        "review.workflow_history.by_task",
+        db.query(sql).bind(("task_ids", task_ids.to_vec())),
+    )
+    .await?;
+    let rows: Vec<WorkflowHistoryRow> = response.take(0)?;
+    for row in rows {
+        if let Some(task_id) = row.task_id.clone() {
+            grouped.entry(task_id).or_default().push(row.into_step());
+        }
+    }
+    Ok(grouped)
+}
+
+/// 给任务填上 `workflow_history`。读失败只记日志，任务照样返回（流转步留空）。
+pub(super) async fn attach_workflow_history(tasks: &mut [ReviewTask]) {
+    let task_ids: Vec<String> = tasks.iter().map(|task| task.id.clone()).collect();
+    match query_workflow_steps_by_task(&task_ids).await {
+        Ok(mut grouped) => {
+            for task in tasks.iter_mut() {
+                task.workflow_history = grouped.remove(&task.id).unwrap_or_default();
+            }
+        }
+        Err(error) => warn!(
+            "Failed to load workflow history for {} review task(s): {}",
+            task_ids.len(),
+            error
+        ),
     }
 }
 
@@ -662,13 +701,6 @@ pub(super) fn review_task_from_value(value: Value) -> Option<ReviewTask> {
         .get("attachments")
         .and_then(|value| value.as_array())
         .map(|items| items.iter().map(attachment_from_value).collect::<Vec<_>>());
-    let workflow_history = map
-        .get("workflow_history")
-        .or_else(|| map.get("workflowHistory"))
-        .and_then(|value| value.as_array())
-        .map(|items| items.iter().map(workflow_step_from_value).collect())
-        .unwrap_or_default();
-
     Some(ReviewTask {
         id: map.get("id").and_then(value_to_string).unwrap_or_default(),
         form_id: map
@@ -746,7 +778,7 @@ pub(super) fn review_task_from_value(value: Value) -> Option<ReviewTask> {
             .or_else(|| map.get("currentNode"))
             .and_then(value_to_string)
             .unwrap_or_else(default_current_node),
-        workflow_history,
+        workflow_history: Vec::new(),
         return_reason: map
             .get("return_reason")
             .or_else(|| map.get("returnReason"))
@@ -1210,7 +1242,6 @@ mod tests {
             updated_at: None,
             due_date: None,
             current_node: Some("jd".to_string()),
-            workflow_history: None,
             return_reason: None,
         };
 
@@ -1258,7 +1289,6 @@ mod tests {
             updated_at: None,
             due_date: None,
             current_node: None,
-            workflow_history: None,
             return_reason: None,
         };
 
