@@ -784,7 +784,7 @@ mod tests {
     fn cascade_delete_keeps_the_edge_delete_and_refcount_gc_in_one_transaction() {
         let sql = render_cascade_delete("inst_relate:7997_1", "pe:7997_1");
 
-        crate::data_interface::staging::replay_safe::validate_scoped_delete_transaction(&sql)
+        crate::data_interface::statement_check::validate_scoped_delete_transaction(&sql)
             .expect("级联删除必须能进入暂存 journal");
 
         assert!(sql.starts_with("BEGIN TRANSACTION;"), "{sql}");
@@ -879,7 +879,7 @@ mod tests {
         assert!(!sql.contains(" OR out IN ["), "{sql}");
         // 被 validator 拒的语句连执行都到不了，而拒绝是静默的：准入本身必须有断言，
         // 否则 staged 模式下每一次删除清理都失败、窗口零落盘，外面只看到「没反应」。
-        crate::data_interface::staging::replay_safe::validate_statement(&sql)
+        crate::data_interface::statement_check::validate_statement(&sql)
             .unwrap_or_else(|error| panic!("房间归属清理必须能进 journal：{error}\n{sql}"));
     }
 

@@ -1,3 +1,7 @@
+//! 写语句的校验和估行。原来是 `staging/replay_safe.rs`，暂存窗口退役后搬到这里，内容没改。
+//! 生产代码里还在用它的：`pe_batch` 用 [`estimate_write_rows`] 估行，`manifold_bool` 用
+//! [`validate_statement`] 校验。下面是它在暂存时期的原说明。
+//!
 //! ReplaySafe 语句规范 + journal validator（ADR-017 §4 / 开发方案 T0.5）。
 //!
 //! 语句日志不是 redo log：写回是把**语句文本**按原序对持久层重放，且写回失败后
