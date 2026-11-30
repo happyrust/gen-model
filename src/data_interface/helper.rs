@@ -12,6 +12,12 @@ use crate::surreal_retry::{execute_model_write, execute_surreal_checked};
 /// 图端点查询只拼 record id；256 个仍远低于 ws 消息上限，同时避免大子树产生数百次往返。
 const SUBTREE_QUERY_BATCH: usize = 256;
 
+/// 互不依赖的只读查询同时在飞几条。库端一条连接默认同时处理 24 条请求，这里只占一小半。
+///
+/// 结果一律按发出的顺序收（`buffered`），所以收上来的集合、下一步的分块都与逐条发时一样，
+/// 只是不再一条等一条：7997 最大的 SITE（75,969 个元素）展开子树串行 5.5 s（2026-12-01 实测）。
+const READ_QUERY_CONCURRENCY: usize = 8;
+
 pub(crate) fn pe_thing_to_refno(value: Thing) -> anyhow::Result<RefnoEnum> {
     let raw = value.to_string();
     let refno = RefnoEnum::from(value);
@@ -29,11 +35,15 @@ pub(crate) async fn collect_pe_subtree_refnos_from(
     db: &Surreal<Any>,
     refnos: &[RefnoEnum],
 ) -> anyhow::Result<HashSet<RefnoEnum>> {
+    use futures::StreamExt as _;
+
     let mut all: HashSet<RefnoEnum> = refnos.iter().copied().collect();
     let mut frontier = refnos.to_vec();
 
     while !frontier.is_empty() {
         let mut next = Vec::new();
+        // 同一层的各块互不依赖：一起发出去，按发出的顺序收（见 `READ_QUERY_CONCURRENCY`）。
+        let mut pending = Vec::with_capacity(frontier.len().div_ceil(SUBTREE_QUERY_BATCH));
         for chunk in frontier.chunks(SUBTREE_QUERY_BATCH) {
             let pe_keys = chunk
                 .iter()
@@ -43,8 +53,14 @@ pub(crate) async fn collect_pe_subtree_refnos_from(
             let sql = format!(
                 "array::distinct(array::flatten(SELECT VALUE <-pe_owner.in FROM [{pe_keys}]));"
             );
-            let mut response = db.query(&sql).await?.check()?;
-            for value in response.take::<Vec<Thing>>(0)? {
+            pending.push(async move {
+                let mut response = db.query(sql).await?.check()?;
+                Ok::<_, anyhow::Error>(response.take::<Vec<Thing>>(0)?)
+            });
+        }
+        let mut children = futures::stream::iter(pending).buffered(READ_QUERY_CONCURRENCY);
+        while let Some(found) = children.next().await {
+            for value in found? {
                 let refno = pe_thing_to_refno(value)?;
                 if all.insert(refno) {
                     next.push(refno);
@@ -103,17 +119,25 @@ pub(crate) async fn deleted_geometry_members_under_on(
     db: &Surreal<Any>,
     nodes: &[RefnoEnum],
 ) -> anyhow::Result<Vec<RefnoEnum>> {
+    use futures::StreamExt as _;
+
     let mut queried = HashSet::new();
-    let mut members = HashSet::new();
+    // 一个节点一条查询，互不依赖：一起发出去，按发出的顺序收（见 `READ_QUERY_CONCURRENCY`）。
+    let mut pending = Vec::new();
     for &node in nodes {
         if !queried.insert(node) {
             continue;
         }
-        let mut response = db
-            .query(deleted_geometry_members_sql(node))
-            .await?
-            .check()?;
-        for thing in response.take::<Vec<Thing>>(1)? {
+        let sql = deleted_geometry_members_sql(node);
+        pending.push(async move {
+            let mut response = db.query(sql).await?.check()?;
+            Ok::<_, anyhow::Error>(response.take::<Vec<Thing>>(1)?)
+        });
+    }
+    let mut members = HashSet::new();
+    let mut found = futures::stream::iter(pending).buffered(READ_QUERY_CONCURRENCY);
+    while let Some(things) = found.next().await {
+        for thing in things? {
             members.insert(pe_thing_to_refno(thing)?);
         }
     }
@@ -270,19 +294,122 @@ pub async fn delete_inst_relate_subtree(
         .map_err(|e| anyhow!("collect deleted PE subtree failed: {e}"))?;
     drop(collect_probe);
 
-    let all_vec: Vec<RefnoEnum> = all.into_iter().collect();
     crate::bench_probe::note(|| {
         format!(
             "delete_inst_relate_subtree seeds={} elements={} chunk_size={chunk_size}",
             refnos.len(),
-            all_vec.len()
+            all.len()
         )
     });
+    delete_inst_relate_elements(all.into_iter().collect(), chunk_size).await
+}
+
+/// [`delete_inst_relate_subtree`] 的后一半：`elements` 是**已经展开好**的构件名单（自身 + 后代），
+/// 级联删它们的几何行，再清房间归属与空间树。
+///
+/// 调用方手里已经有这份名单时直接进这里，不再沿 `pe_owner` 重收一遍：`AiosDBManager::delete_model_subtree`
+/// 解生成根之前就把请求节点的子树收过了，7997 最大的 SITE 重收一遍是 5.6 s（2026-12-01 实测）。
+///
+/// 级联删除只发给**有东西可删**的构件（[`cascade_delete_targets`]）：按整根删几何的墓碑先走过一遍之后，
+/// 名单里绝大多数构件既没有 `inst_relate` 行也没有管身出边，对它们发那笔事务是空操作，一样要付一笔事务的钱
+/// （同一个 SITE：75,969 笔空事务 10.8 s）。房间归属照旧按整份名单清——房间边不随几何行走，
+/// 没有几何行的构件也可能还挂着边。
+pub(crate) async fn delete_inst_relate_elements(
+    elements: Vec<RefnoEnum>,
+    chunk_size: usize,
+) -> anyhow::Result<()> {
+    if elements.is_empty() {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        chunk_size > 0,
+        "delete chunk_size must be greater than zero"
+    );
     let cascade_probe = crate::bench_probe::stage("relate.cascade");
-    delete_inst_relate_cascade(&all_vec, chunk_size).await?;
+    // 问的与删的是同一个库：级联删除（`execute_surreal_checked`）直写 `SUL_DB`。
+    let targets = cascade_delete_targets(&SUL_DB, &elements).await?;
+    crate::bench_probe::note(|| {
+        format!(
+            "delete_inst_relate_elements elements={} cascade_targets={} chunk_size={chunk_size}",
+            elements.len(),
+            targets.len()
+        )
+    });
+    delete_inst_relate_cascade(&targets, chunk_size).await?;
     drop(cascade_probe);
     let _room_probe = crate::bench_probe::stage("relate.room_membership");
-    delete_room_membership(&all_vec, chunk_size).await
+    delete_room_membership(&elements, chunk_size).await
+}
+
+/// `refnos` 里 [`render_cascade_delete`] **有东西可删**的那些，保持传入的顺序。
+///
+/// 那笔事务只动两样东西：这个构件自己的 `inst_relate` 行（连带按引用计数回收 `inst_info`），和它名下的
+/// `tubi_relate` 出边。两样都没有，事务从头到尾是空操作——所以先问一遍「行在不在、出边有没有」，
+/// 只对答「有」的发事务，结果与逐个都发完全一样。
+///
+/// 问法与删法用同一套寻址：行按 record id 点名（`record::exists`），出边用的是删的那句的同一个目标
+/// `pe:⟨…⟩->tubi_relate`——它看得见哪些边，这里就看得见哪些边（`pe` 行自己在不在都一样）。
+/// 一块 256 个、整块一条 `RETURN [...]`，答案与提问一一对应；条数对不上就报错，不猜。
+async fn cascade_delete_targets(
+    db: &Surreal<Any>,
+    refnos: &[RefnoEnum],
+) -> anyhow::Result<Vec<RefnoEnum>> {
+    use futures::StreamExt as _;
+
+    let mut pending = Vec::with_capacity(refnos.len().div_ceil(SUBTREE_QUERY_BATCH));
+    for chunk in refnos.chunks(SUBTREE_QUERY_BATCH) {
+        let sql = render_cascade_target_probe(chunk);
+        pending.push(async move {
+            let mut response = db
+                .query(sql)
+                .await
+                .map_err(|error| anyhow!("查询待清模型关系失败: {error}"))?
+                .check()
+                .map_err(|error| anyhow!("查询待清模型关系语句失败: {error}"))?;
+            let present = response
+                .take::<Vec<bool>>(0)
+                .map_err(|error| anyhow!("解析待清模型关系失败: {error}"))?;
+            anyhow::ensure!(
+                present.len() == chunk.len(),
+                "待清模型关系的答案条数对不上：问了 {} 个，答了 {} 个",
+                chunk.len(),
+                present.len()
+            );
+            Ok::<_, anyhow::Error>(present)
+        });
+    }
+    let mut targets = Vec::new();
+    let mut answered = futures::stream::iter(pending).buffered(READ_QUERY_CONCURRENCY);
+    let mut chunks = refnos.chunks(SUBTREE_QUERY_BATCH);
+    while let Some(present) = answered.next().await {
+        let chunk = chunks.next().expect("一块提问对应一块答案");
+        targets.extend(
+            chunk
+                .iter()
+                .zip(present?)
+                .filter_map(|(refno, present)| present.then_some(*refno)),
+        );
+    }
+    Ok(targets)
+}
+
+/// 一块构件各问一句「级联删除有没有东西可删」，答案是与 `refnos` 等长、同序的布尔数组。
+///
+/// 出边要包成子查询：`pe:⟨…⟩->tubi_relate` 单独出现在表达式里是一个「边目标」而不是数组，
+/// 只有放在 `FROM` / `DELETE` 后面才展开（`array::len(pe:⟨…⟩->tubi_relate)` 报参数类型错）。
+fn render_cascade_target_probe(refnos: &[RefnoEnum]) -> String {
+    let probes = refnos
+        .iter()
+        .map(|refno| {
+            format!(
+                "record::exists({}) OR array::len((SELECT VALUE id FROM {}->tubi_relate LIMIT 1)) > 0",
+                refno.to_inst_relate_key(),
+                refno.to_pe_key()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("RETURN [{probes}];")
 }
 
 /// 这些 refno 里，当前**确实还有** `inst_relate` 行的那些。
@@ -918,6 +1045,163 @@ mod tests {
         // 否则 staged 模式下每一次删除清理都失败、窗口零落盘，外面只看到「没反应」。
         crate::data_interface::staging::replay_safe::validate_statement(&sql)
             .unwrap_or_else(|error| panic!("房间归属清理必须能进 journal：{error}\n{sql}"));
+    }
+
+    /// 级联删除只发给有东西可删的构件（2026-12-01 方案 A2）：还留着 `inst_relate` 行的，或者名下还有管身
+    /// 出边的——哪怕它自己的 `pe` 行不在。两样都没有的构件那笔事务是空操作；筛掉它们之后库里剩下的东西
+    /// 必须与逐个都发时一模一样，两个构件共用一条 `inst_info` 的引用计数回收也不许走样。
+    #[tokio::test]
+    async fn cascade_targets_are_exactly_the_elements_the_cascade_would_change() {
+        let setup = "CREATE pe:24383_81000 SET deleted = false;
+            CREATE pe:24383_81001 SET deleted = false;
+            CREATE pe:24383_81002 SET deleted = false;
+            CREATE pe:24383_81003 SET deleted = false;
+            CREATE pe:24383_81004 SET deleted = true;
+            CREATE pe:24383_81099 SET deleted = false;
+            CREATE inst_info:zz_shared SET n = 1;
+            CREATE inst_info:zz_own4 SET n = 1;
+            CREATE inst_info:zz_other SET n = 1;
+            INSERT RELATION INTO inst_relate [
+                { id: inst_relate:24383_81001, in: pe:24383_81001, out: inst_info:zz_shared },
+                { id: inst_relate:24383_81002, in: pe:24383_81002, out: inst_info:zz_shared },
+                { id: inst_relate:24383_81004, in: pe:24383_81004, out: inst_info:zz_own4 },
+                { id: inst_relate:24383_81099, in: pe:24383_81099, out: inst_info:zz_other }
+            ] RETURN NONE;
+            INSERT RELATION INTO geo_relate [
+                { id: geo_relate:zz_shared_0, in: inst_info:zz_shared, out: inst_geo:zz_g1 },
+                { id: geo_relate:zz_own4_0, in: inst_info:zz_own4, out: inst_geo:zz_g1 },
+                { id: geo_relate:zz_other_0, in: inst_info:zz_other, out: inst_geo:zz_g1 }
+            ] RETURN NONE;
+            INSERT RELATION INTO tubi_relate [
+                { id: tubi_relate:zz_81000_0, in: pe:24383_81000, out: inst_info:zz_tube_a },
+                { id: tubi_relate:zz_81006_0, in: pe:24383_81006, out: inst_info:zz_tube_b },
+                { id: tubi_relate:zz_81099_0, in: pe:24383_81099, out: inst_info:zz_tube_c }
+            ] RETURN NONE;";
+        let elements = [
+            "24383/81000",
+            "24383/81001",
+            "24383/81002",
+            "24383/81003",
+            "24383/81004",
+            "24383/81005",
+            "24383/81006",
+        ]
+        .map(RefnoEnum::from);
+        let dump = "SELECT * FROM inst_relate ORDER BY id; SELECT * FROM tubi_relate ORDER BY id; \
+                    SELECT * FROM inst_info ORDER BY id; SELECT * FROM geo_relate ORDER BY id;";
+
+        let mut left = Vec::new();
+        for filtered in [false, true] {
+            let db = mem_db().await;
+            db.query(setup).await.unwrap().check().unwrap();
+            let targets = if filtered {
+                let targets = cascade_delete_targets(&db, &elements).await.unwrap();
+                assert_eq!(
+                    targets,
+                    [
+                        "24383/81000",
+                        "24383/81001",
+                        "24383/81002",
+                        "24383/81004",
+                        "24383/81006"
+                    ]
+                    .map(RefnoEnum::from)
+                    .to_vec(),
+                    "有行或有管身出边的才是目标，顺序与传入一致"
+                );
+                targets
+            } else {
+                elements.to_vec()
+            };
+            for refno in targets {
+                db.query(render_cascade_delete(
+                    &refno.to_inst_relate_key(),
+                    &refno.to_pe_key(),
+                ))
+                .await
+                .unwrap()
+                .check()
+                .unwrap();
+            }
+            let mut response = db.query(dump).await.unwrap().check().unwrap();
+            left.push(
+                (0..4)
+                    .map(|index| {
+                        response
+                            .take::<surrealdb::Value>(index)
+                            .unwrap()
+                            .to_string()
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(left[0], left[1], "筛过与逐个都发，库里剩下的必须一样");
+        let [relates, tubes, infos, geos] = left[1].as_slice() else {
+            panic!("四张表各一份");
+        };
+        assert!(
+            relates.contains("24383_81099") && !relates.contains("24383_8100"),
+            "名单里的行都删了，名单外的那一行还在: {relates}"
+        );
+        assert!(
+            tubes.contains("zz_81099_0")
+                && !tubes.contains("zz_81000_0")
+                && !tubes.contains("zz_81006_0"),
+            "名单里的管身出边都删了（含 pe 行不在的那一个）: {tubes}"
+        );
+        assert!(
+            infos.contains("zz_other")
+                && !infos.contains("zz_shared")
+                && !infos.contains("zz_own4"),
+            "两个构件共用的 inst_info 在第二个也删掉之后回收: {infos}"
+        );
+        assert!(
+            geos.contains("zz_other_0")
+                && !geos.contains("zz_shared_0")
+                && !geos.contains("zz_own4_0"),
+            "{geos}"
+        );
+    }
+
+    /// 清理一份已经展开好的名单：先问哪些构件级联删除有东西可删、只对它们发事务；房间归属照旧按整份名单清
+    /// ——房间边不随几何行走，没有几何行的构件也可能还挂着边。
+    #[test]
+    fn expanded_cleanup_filters_the_cascade_but_not_the_room_membership() {
+        let source = include_str!("helper.rs");
+        let body = source
+            .split_once("pub(crate) async fn delete_inst_relate_elements(")
+            .expect("delete_inst_relate_elements exists")
+            .1
+            .split_once("async fn cascade_delete_targets(")
+            .expect("the target probe follows")
+            .0;
+        let probe_at = body
+            .find("cascade_delete_targets(&SUL_DB, &elements)")
+            .expect("问的与删的是同一个库");
+        let cascade_at = body
+            .find("delete_inst_relate_cascade(&targets, chunk_size)")
+            .expect("级联删除只发给目标");
+        let room_at = body
+            .find("delete_room_membership(&elements, chunk_size)")
+            .expect("房间归属按整份名单清");
+        assert!(probe_at < cascade_at && cascade_at < room_at, "{body}");
+
+        let probe =
+            render_cascade_target_probe(&[RefnoEnum::from("7997/1"), RefnoEnum::from("7997/2")]);
+        for key in ["7997_1", "7997_2"] {
+            assert!(
+                probe.contains(&format!(
+                    "record::exists({}) OR array::len((SELECT VALUE id FROM {}->tubi_relate LIMIT 1)) > 0",
+                    RefnoEnum::from(key.replace('_', "/").as_str()).to_inst_relate_key(),
+                    RefnoEnum::from(key.replace('_', "/").as_str()).to_pe_key()
+                )),
+                "问法与删法同一套寻址（行按 id 点名、出边用删除那句的同一个目标）: {probe}"
+            );
+        }
+        assert!(
+            probe.starts_with("RETURN [") && probe.ends_with("];"),
+            "{probe}"
+        );
     }
 
     #[tokio::test]
