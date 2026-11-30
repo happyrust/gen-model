@@ -2799,3 +2799,128 @@ async fn test_record_terminal_readonly_and_revision_cas_handlers() {
 
     cleanup_form_bundle(active_form).await;
 }
+
+async fn move_task_to_node(task_id: &str, node: &str) {
+    test_db()
+        .await
+        .query("UPDATE type::thing('review_tasks', $id) SET current_node = $node")
+        .bind(("id", task_id.to_string()))
+        .bind(("node", node.to_string()))
+        .await
+        .expect("move task")
+        .check()
+        .expect("move task statements");
+}
+
+/// 前端确认时带上的尺寸文档：documentId 按单据生成，每个节点保存的都是同一份文档。
+async fn save_dimension_record(
+    task_id: &str,
+    form_id: &str,
+    token: &str,
+    base_version: u64,
+    note: &str,
+    record_base_revision: Option<&str>,
+) -> (StatusCode, serde_json::Value) {
+    let mut body = serde_json::json!({
+        "taskId": task_id,
+        "type": "batch",
+        "note": note,
+        "dimensionDocument": {
+            "documentId": format!("dimension-document:form:{form_id}"),
+            "dimensions": [],
+            "note": note
+        },
+        "dimensionDocumentBaseVersion": base_version
+    });
+    if let Some(revision) = record_base_revision {
+        body["recordBaseRevision"] = serde_json::json!(revision);
+    }
+    records_request("POST", "/api/review/records", token, Some(body)).await
+}
+
+/// #454：校对确认后流转到审核、再到批准，下一节点负责人首次确认带单据最新的尺寸文档版本作基线，
+/// 三次都保存成功，版本依次 1、2、3。拿自己槽位里的旧版本作基线再存要 409，回包里是单据最新的记录。
+#[tokio::test]
+async fn test_next_node_first_confirm_follows_form_dimension_version() {
+    let form_id = "FORM-454-NEXT-NODE";
+    cleanup_form_bundle(form_id).await;
+    insert_task_seed(form_id, "SJ", "JH", "SH", "jd", "submitted").await;
+    let task = super::review_form::find_task_by_form_id(form_id)
+        .await
+        .expect("query task")
+        .expect("seeded task");
+    let jh = create_token("P-454", "JH", Some("校核"), Some("jd"), None)
+        .expect("jh token")
+        .0;
+    let sh = create_token("P-454", "SH", Some("审核"), Some("sh"), None)
+        .expect("sh token")
+        .0;
+    let pz = create_token("P-454", "SH", Some("批准"), Some("pz"), None)
+        .expect("pz token")
+        .0;
+
+    let (status, jd_first) =
+        save_dimension_record(&task.id, form_id, &jh, 0, "校对确认", None).await;
+    assert_eq!(status, StatusCode::OK, "{jd_first}");
+    assert_eq!(jd_first["record"]["dimensionDocumentVersion"], 1, "{jd_first}");
+
+    move_task_to_node(&task.id, "sh").await;
+    let (status, sh_first) =
+        save_dimension_record(&task.id, form_id, &sh, 1, "审核首次确认", None).await;
+    assert_eq!(status, StatusCode::OK, "{sh_first}");
+    assert_eq!(sh_first["record"]["dimensionDocumentVersion"], 2, "{sh_first}");
+
+    move_task_to_node(&task.id, "pz").await;
+    let (status, pz_first) =
+        save_dimension_record(&task.id, form_id, &pz, 2, "批准首次确认", None).await;
+    assert_eq!(status, StatusCode::OK, "{pz_first}");
+    assert_eq!(pz_first["record"]["dimensionDocumentVersion"], 3, "{pz_first}");
+
+    let (status, listed) = records_request(
+        "GET",
+        &format!("/api/review/records/by-task/{}", task.id),
+        &pz,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let mut versions: Vec<u64> = listed["records"]
+        .as_array()
+        .expect("records array")
+        .iter()
+        .map(|record| record["dimensionDocumentVersion"].as_u64().expect("version"))
+        .collect();
+    versions.sort_unstable();
+    assert_eq!(versions, vec![1, 2, 3], "{listed}");
+
+    move_task_to_node(&task.id, "jd").await;
+    let jd_revision = jd_first["record"]["recordRevision"]
+        .as_str()
+        .expect("jd revision")
+        .to_string();
+    let (status, stale) = save_dimension_record(
+        &task.id,
+        form_id,
+        &jh,
+        1,
+        "校对拿自己槽位的旧版本再存",
+        Some(&jd_revision),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+    assert_eq!(stale["record"]["dimensionDocumentVersion"], 3, "{stale}");
+
+    let (status, fresh) = save_dimension_record(
+        &task.id,
+        form_id,
+        &jh,
+        3,
+        "校对按最新基线再存",
+        Some(&jd_revision),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fresh}");
+    assert_eq!(fresh["record"]["dimensionDocumentVersion"], 4, "{fresh}");
+
+    cleanup_form_bundle(form_id).await;
+}

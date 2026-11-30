@@ -1586,6 +1586,66 @@ mod tests {
         assert_eq!(record_ids(&db).await, vec!["rec_a", "rec_b", "rec_c"]);
     }
 
+    /// #454：预检查之后别的节点先存了一版尺寸文档，事务里的版本核对要拒绝，记录和任务写一并回滚。
+    #[tokio::test]
+    async fn record_mutation_guard_rejects_stale_form_dimension_version() {
+        let db = probe_db("records_dimension_guard").await;
+        db.query(
+            r#"
+            CREATE review_tasks:t1 SET form_id='F-1', status='submitted', current_node='sh',
+                requester_id='SJ', checker_id='JH', reviewer_id='JH', approver_id='SH';
+            CREATE review_records:rec_jd SET task_id='t1', form_id='F-1', current_node='jd',
+                operator_id='JH', dimension_document_version=1;
+            CREATE review_records:rec_pz SET task_id='t1', form_id='F-1', current_node='pz',
+                operator_id='SH', dimension_document_version=2;
+        "#,
+        )
+        .await
+        .expect("seed")
+        .check()
+        .expect("seed ok");
+        let create = r#"
+            CREATE ONLY type::thing('review_records', $id) CONTENT {
+                task_id: $task_id, form_id: $form_id, current_node: $current_node,
+                operator_id: $operator_id, dimension_document_version: $dimension_document_base_version + 1
+            } RETURN AFTER
+        "#;
+        let attempt = |base: u64| {
+            let db = db.clone();
+            async move {
+                let response = db
+                    .query(guarded_record_mutation_sql(create))
+                    .bind(("id", "rec_sh"))
+                    .bind(("task_id", "t1"))
+                    .bind(("form_id", "F-1"))
+                    .bind(("current_node", "sh"))
+                    .bind(("operator_id", "SH"))
+                    .bind(("expected_status", "submitted"))
+                    .bind(("check_record_revision", true))
+                    .bind(("record_base_revision", Option::<String>::None))
+                    .bind(("check_dimension_version", true))
+                    .bind(("dimension_document_base_version", base))
+                    .await?;
+                let mut response = check_record_response(response)?;
+                response.take::<Vec<ReviewRecordRow>>(3)
+            }
+        };
+
+        let err = attempt(1).await.unwrap_err();
+        assert!(err.to_string().contains("REVIEW_DIMENSION_VERSION_CONFLICT"), "{err}");
+        assert_eq!(record_ids(&db).await, vec!["rec_jd", "rec_pz"]);
+        let mut response = db
+            .query("SELECT VALUE record_write_revision FROM review_tasks:t1")
+            .await
+            .unwrap();
+        let write_revision: Vec<Option<u64>> = response.take(0).unwrap();
+        assert_eq!(write_revision, vec![None], "任务的写入计数也要回滚");
+
+        let rows = attempt(2).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].dimension_document_version, Some(3));
+    }
+
     /// #446：整条快照修订 CAS 与持久化 RocksDB 并发保存验证。
     /// 并发验收设置 `AIOS_REVIEW_CAS_ENDPOINT=ws://127.0.0.1:18249` 连向独立 RocksDB SurrealDB 实例。
     #[tokio::test]
