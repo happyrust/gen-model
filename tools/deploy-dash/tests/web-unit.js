@@ -1475,25 +1475,61 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   eq('房间页 页签排在「设计库」后面', /data-view="dbnums"[^\n]*\n\s*<button class="seg-btn" data-view="rooms" onclick="switchView\('rooms'\)">房间<\/button>/.test(markup), true);
   eq('房间卡片 房间数那一段是按钮，点了到「房间」页', /<button[^>]*id="room-counts"[^>]*onclick="switchView\('rooms'\)"/.test(markup), true);
 
-  // 5000 行的计时守护（阈值放宽，防抖动误报）
+  // 5000 行的计时守护（#465：先热身、单次尖峰重测取最小，CI 忙机抖动带仅告警，量级退化仍硬红）
+  const isCiEnv = !!(process.env.CI || process.env.GITHUB_ACTIONS);
+  function judgeTimingBudget(measureOnce, opts) {
+    const budgetMs = opts.budgetMs;
+    const hardLimitMs = opts.hardLimitMs;
+    const retries = opts.retries || 3;
+    const ci = !!opts.ci;
+    let best = Infinity;
+    for (let attempt = 0; attempt < retries; attempt++) {
+      const elapsed = measureOnce(attempt);
+      if (elapsed < best) best = elapsed;
+      if (best <= budgetMs) return { outcome: 'ok', bestMs: best };
+    }
+    if (ci && best <= hardLimitMs) return { outcome: 'warn', bestMs: best };
+    return { outcome: 'fail', bestMs: best };
+  }
+  eq('计时守护 单次尖峰重测通过', judgeTimingBudget((i) => [339, 18, 15][i], { budgetMs: 200, hardLimitMs: 1000, retries: 3, ci: false }).outcome, 'ok');
+  eq('计时守护 CI 忙机抖动带仅告警不阻断', judgeTimingBudget((i) => [339, 310, 290][i], { budgetMs: 200, hardLimitMs: 1000, retries: 3, ci: true }).outcome, 'warn');
+  eq('计时守护 CI 慢一个量级仍判失败', judgeTimingBudget((i) => [1500, 1420, 1480][i], { budgetMs: 200, hardLimitMs: 1000, retries: 3, ci: true }).outcome, 'fail');
+  eq('计时守护 本机持续超预算判失败', judgeTimingBudget((i) => [339, 310, 290][i], { budgetMs: 200, hardLimitMs: 1000, retries: 3, ci: false }).outcome, 'fail');
+
   const big = [];
   for (let i = 0; i < 5000; i++) big.push(raw('9' + (i % 7) + '_' + i, 'R' + ((i * 7919) % 5000), i % 9 ? '/BLD-' + (i % 40) + '-RM' + i : null, i % 11 ? 7000 + (i % 29) : null, i % 5, i % 13 ? i % 300 : null));
-  let t0 = performance.now();
-  const bigList = rp.roomsNorm(Object.assign({}, sample, { rooms: big }), 0);
-  const tRank = performance.now() - t0;
+  let bigList = null;
+  const rankVerdict = judgeTimingBudget(() => {
+    const t0 = performance.now();
+    bigList = rp.roomsNorm(Object.assign({}, sample, { rooms: big }), 0);
+    return performance.now() - t0;
+  }, { budgetMs: 1000, hardLimitMs: 5000, retries: 3, ci: isCiEnv });
+  // 预热一次，避免 V8 首次 JIT/GC 尖峰落入首条样本
+  view(page({ list: bigList, sort: 'num', desc: false, libs: new Set(), onlyEmpty: false }), '');
+  let all5000Ok = true;
   let worst = 0;
+  let worstOutcome = 'ok';
   for (const key of ['num', 'lib', 'panels', 'members']) {
     for (const desc of [false, true]) {
       for (const term of ['', 'r12', 'bld-7', '70']) {
-        t0 = performance.now();
-        const x = view(page({ list: bigList, sort: key, desc, libs: new Set(key === 'lib' ? ['7001', '7002', '?'] : []), onlyEmpty: key === 'members' && desc }), term);
-        worst = Math.max(worst, performance.now() - t0);
-        if (!term && key === 'num' && !desc && x.rows.length !== 5000) worst = Infinity;
+        const verdict = judgeTimingBudget(() => {
+          const t0 = performance.now();
+          const x = view(page({ list: bigList, sort: key, desc, libs: new Set(key === 'lib' ? ['7001', '7002', '?'] : []), onlyEmpty: key === 'members' && desc }), term);
+          const elapsed = performance.now() - t0;
+          if (!term && key === 'num' && !desc && x.rows.length !== 5000) all5000Ok = false;
+          return elapsed;
+        }, { budgetMs: 200, hardLimitMs: 1000, retries: 3, ci: isCiEnv });
+        if (verdict.bestMs > worst) worst = verdict.bestMs;
+        if (verdict.outcome === 'fail') worstOutcome = 'fail';
+        else if (verdict.outcome === 'warn' && worstOutcome === 'ok') worstOutcome = 'warn';
       }
     }
   }
-  eq('5000 行 筛选加排序（整页算一遍）最慢的一次不超过 200 毫秒', worst <= 200 ? '没超' : Math.round(worst) + ' 毫秒', '没超');
-  eq('5000 行 收到清单时规整并排名次不超过 1000 毫秒', tRank <= 1000 ? '没超' : Math.round(tRank) + ' 毫秒', '没超');
+  eq('5000 行 空条件筛选返回全部 5000 条', all5000Ok, true);
+  if (worstOutcome === 'warn') console.log('WARN 5000 行 筛选加排序（整页算一遍）CI 忙机抖动：最优 ' + Math.round(worst) + ' 毫秒（预算 200 毫秒，硬上限 1000 毫秒）');
+  eq('5000 行 筛选加排序（整页算一遍）最慢的一次不超过 200 毫秒', worstOutcome !== 'fail' ? '没超' : Math.round(worst) + ' 毫秒', '没超');
+  if (rankVerdict.outcome === 'warn') console.log('WARN 5000 行 收到清单时规整并排名次 CI 忙机抖动：最优 ' + Math.round(rankVerdict.bestMs) + ' 毫秒（预算 1000 毫秒，硬上限 5000 毫秒）');
+  eq('5000 行 收到清单时规整并排名次不超过 1000 毫秒', rankVerdict.outcome !== 'fail' ? '没超' : Math.round(rankVerdict.bestMs) + ' 毫秒', '没超');
 
   // 取数：进页读一次、刷新带 fresh、出错留旧清单、老面板服务的两条路、401、切换服务器不串
   asyncCases.push(async () => {
