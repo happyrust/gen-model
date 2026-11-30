@@ -487,15 +487,56 @@ impl ModelRefreshPolicy {
             let mut commits = 0usize;
             let mut max_transaction_bytes = 0usize;
             let mut publishable: Vec<(String, e3d_io::refno::RefNo)> = Vec::new();
+            // 一次交来好几根时，目录依赖合起来只办一次（seed 取并集、闭包解一遍）。没有数据窗口的调用方
+            // （页面上对一个范围按需生成）逐根办会把同一个闭包重解几千遍。合办失败就退回下面的逐根，
+            // 那条路照旧一根坏了只点它的名。
+            let mut dependencies_persisted = false;
+            if let Some(set) = dependency_source.as_ref()
+                && roots.len() > 1
+            {
+                let mut visited_lists = Vec::with_capacity(roots.len());
+                for root in roots {
+                    if generation_failed_roots.contains(root) {
+                        continue;
+                    }
+                    let refno = crate::fast_model::e3d_model_service::parse_refno(root)?;
+                    if let Some(visited) = persisted.visited_by_root.get(&refno) {
+                        visited_lists.push(visited.as_slice());
+                    }
+                }
+                let project = aios_core::get_db_option().project_name.clone();
+                let _probe = crate::bench_probe::span("gen.cata_dependency_batch");
+                match crate::data_interface::cata_dependency::persist_for_design_subtrees(
+                    &project,
+                    dbnum,
+                    set,
+                    &visited_lists,
+                )
+                .await
+                {
+                    Ok(report) => {
+                        if let Some(warning) = report.warning(dbnum) {
+                            log::warn!("dbnum {dbnum} 本批 {} 根: {warning}", roots.len());
+                        }
+                        dependencies_persisted = true;
+                    }
+                    Err(error) => log::warn!(
+                        "cata_dependency_degraded: dbnum {dbnum} 本批 {} 根的目录依赖合办失败，退回逐根（不拦发布）：{error:#}",
+                        roots.len()
+                    ),
+                }
+            }
             for root in roots {
                 if generation_failed_roots.contains(root) {
                     continue;
                 }
                 let refno = crate::fast_model::e3d_model_service::parse_refno(root)?;
-                if let (Some(set), Some(visited)) = (
-                    dependency_source.as_ref(),
-                    persisted.visited_by_root.get(&refno),
-                ) {
+                if !dependencies_persisted
+                    && let (Some(set), Some(visited)) = (
+                        dependency_source.as_ref(),
+                        persisted.visited_by_root.get(&refno),
+                    )
+                {
                     let project = aios_core::get_db_option().project_name.clone();
                     let _probe = crate::bench_probe::span("gen.cata_dependency_per_root");
                     match crate::data_interface::cata_dependency::persist_for_design_subtree(

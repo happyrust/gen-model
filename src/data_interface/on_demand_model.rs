@@ -703,6 +703,9 @@ impl AiosDBManager {
         };
         drop(current_probe);
         let loop_probe = crate::bench_probe::stage("scope.root_loop");
+        // 没命中的根攒起来一次交齐（见 `generate_scope_group`）；宽度写 0 就回到一根一根排队的老路。
+        let batch_width = scope_batch_roots();
+        let mut misses = Vec::new();
         for root in roots {
             // A scope can contain hundreds of delivery roots. Calling
             // `ensure_model_generated` for every cache hit would recount each
@@ -736,6 +739,10 @@ impl AiosDBManager {
                 align_room_reference_before_generate(root.root).await;
                 rooms_aligned = true;
             }
+            if batch_width > 0 {
+                misses.push(root);
+                continue;
+            }
             match self
                 .ensure_exact_generation_root(root.root, root.root, &root.noun, force, false)
                 .await
@@ -743,6 +750,29 @@ impl AiosDBManager {
                 Ok(result) => tally.settled(&result),
                 Err(error) => tally.failed(requested_refno, &root, error, force),
             }
+        }
+        // 批量入口一次只收一个库的根；范围里的根已按 refno 排好，同库的本来就挨着。
+        let mut start = 0;
+        while start < misses.len() {
+            let dbnum =
+                crate::data_interface::generation_root::refno_to_e3d(misses[start].root).dbno();
+            let mut end = start + 1;
+            while end < misses.len()
+                && end - start < batch_width
+                && crate::data_interface::generation_root::refno_to_e3d(misses[end].root).dbno()
+                    == dbnum
+            {
+                end += 1;
+            }
+            self.generate_scope_group(
+                requested_refno,
+                &misses[start..end],
+                force,
+                durable_cache_allowed,
+                &mut tally,
+            )
+            .await;
+            start = end;
         }
         drop(loop_probe);
         let (cached_root_count, generated_root_count, generated_root_refnos, failed_roots) =
@@ -796,6 +826,168 @@ impl AiosDBManager {
             failed_roots,
         })
     }
+
+    /// 范围里没命中的一组根（同一个库）一次交给批量入口 `generate_roots_report`，不再一根一根排队。
+    ///
+    /// 逐根排队时每一根都单独建一个生成服务、把自己当成一批交出去、再开一次设计文件办目录依赖：
+    /// 批量入口里的常驻 worker 每次只领得到一根，并发用不上。7997 最大的 SITE（1541 根）实测这一段 102 s，
+    /// 同一批根一次交齐只要几秒。
+    ///
+    /// 逐根的结局与 [`Self::ensure_exact_generation_root`] 同一口径：
+    /// - 根锁逐个 try-lock，被占的那几根点名成「正在后台生成」，不排队，其余照常；
+    /// - 生成入口整个报错（初始化门、源文件读不开……）是全组同一个错，逐根点名、类型留给第一根；
+    /// - 入口点名失败的根只记它自己，不拦同组别的根；
+    /// - 生成期间源文件前移、或回执核对不过，按「刚生成完就被判成不是最新」报。
+    ///
+    /// 根锁攥到这一组结完账为止。
+    async fn generate_scope_group(
+        &self,
+        requested_refno: RefnoEnum,
+        group: &[crate::data_interface::generation_root::GenerationRoot],
+        force: bool,
+        durable_cache_allowed: bool,
+        tally: &mut ScopeRootTally,
+    ) {
+        let _probe = crate::bench_probe::span("scope.group");
+        let mut owned = Vec::with_capacity(group.len());
+        let mut guards = Vec::with_capacity(group.len());
+        for root in group {
+            if let Err(error) =
+                crate::data_interface::model_rebuild::reject_ensure_during_rebuild(root.root).await
+            {
+                tally.failed(requested_refno, root, error, force);
+                continue;
+            }
+            match try_generation_root(&root.root.to_pdms_str()) {
+                Ok(guard) => {
+                    owned.push(root);
+                    guards.push(guard);
+                }
+                Err(busy) => tally.failed(requested_refno, root, busy.into(), force),
+            }
+        }
+        let Some(first) = owned.first().map(|root| root.root) else {
+            return;
+        };
+        // 一组根在同一个库、同一份源文件里，身份问一次。
+        let version = match generation_source_identity(first).await {
+            Ok(version) => version,
+            Err(error) => {
+                tally.group_failed(requested_refno, &owned, error, force);
+                return;
+            }
+        };
+        let root_refnos = owned
+            .iter()
+            .map(|root| root.root.to_pdms_str())
+            .collect::<Vec<_>>();
+        let generate_probe = crate::bench_probe::span("scope.group.generate");
+        let report =
+            crate::data_interface::model_refresh::ModelRefreshPolicy::generate_roots_report(
+                self,
+                &root_refnos,
+                None,
+            )
+            .await;
+        drop(generate_probe);
+        let report = match report {
+            Ok(report) => report,
+            Err(error) => {
+                tally.group_failed(requested_refno, &owned, error, force);
+                return;
+            }
+        };
+        let _settle_probe = crate::bench_probe::span("scope.group.settle");
+        // 两道后验与逐根那条路相同，都不是「正在后台生成」：生成已经完成，只是世界变了。
+        match generation_source_identity(first).await {
+            Ok(now) if now == version => {}
+            Ok(_) => {
+                for root in &owned {
+                    tally.failed(
+                        requested_refno,
+                        root,
+                        ModelStaleAfterGeneration {
+                            root_refno: root.root.to_pdms_str(),
+                            reason: "源文件版本在生成期间前移",
+                        }
+                        .into(),
+                        force,
+                    );
+                }
+                return;
+            }
+            Err(error) => {
+                tally.group_failed(requested_refno, &owned, error, force);
+                return;
+            }
+        }
+        let failures = report
+            .failures
+            .into_iter()
+            .map(|failure| (failure.root, failure.error))
+            .collect::<std::collections::HashMap<_, _>>();
+        // 回执核对要做文件 stat：整组只借一次阻塞线程。
+        let pinned = pinned_data_window();
+        let candidates = owned.iter().map(|root| root.root).collect::<Vec<_>>();
+        let receipts_current = match tokio::task::spawn_blocking(move || {
+            candidates
+                .into_iter()
+                .filter(|root| memory_root_current_on_thread(*root, pinned, SessionRule::NotBehind))
+                .collect::<std::collections::HashSet<_>>()
+        })
+        .await
+        {
+            Ok(current) => current,
+            Err(error) => {
+                tally.group_failed(requested_refno, &owned, error.into(), force);
+                return;
+            }
+        };
+        for (root, root_refno) in owned.iter().zip(&root_refnos) {
+            if let Some(error) = failures.get(root_refno) {
+                tally.failed(
+                    requested_refno,
+                    root,
+                    anyhow::anyhow!(
+                        "e3d-model generation failed for 1 root(s): {root_refno}: {error}"
+                    ),
+                    force,
+                );
+                continue;
+            }
+            let counts = memory_counts(&[root.root]);
+            let line_count = memory_line_count(&[root.root]);
+            let status = if counts.renderable == 0 && line_count > 0 {
+                OnDemandModelStatus::Generated
+            } else {
+                post_generation_status(counts)
+            };
+            let receipt_ok = match status {
+                OnDemandModelStatus::Generated => receipts_current.contains(&root.root),
+                _ if durable_cache_allowed => true,
+                _ => receipts_current.contains(&root.root),
+            };
+            if !receipt_ok {
+                tally.failed(
+                    requested_refno,
+                    root,
+                    ModelStaleAfterGeneration {
+                        root_refno: root_refno.clone(),
+                        reason: "投影回执的模型目标核对不过，原因见日志 [模型目标核对]",
+                    }
+                    .into(),
+                    force,
+                );
+                continue;
+            }
+            let mut result = describe(root.root, root.root, &root.noun, status, counts, true);
+            if line_count > 0 {
+                result.model_available = true;
+            }
+            tally.settled(&result);
+        }
+        drop(guards);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -842,6 +1034,29 @@ pub(super) fn try_generation_root(
         })
 }
 
+/// 环境变量名：范围按需生成一次交给批量入口的根数上限（[`scope_batch_roots`]）。
+pub const SCOPE_BATCH_ROOTS_ENV: &str = "AIOS_ON_DEMAND_SCOPE_BATCH_ROOTS";
+
+/// 缺省一组最多 2048 根。7997 最大的 SITE（1541 根）整个装进一组，生成中内存峰值 1.3 GB（工具形态实测）；
+/// 再大的范围按这个宽度切成几组，一组结完账才交下一组，在算的东西不随范围无限长大。
+const DEFAULT_SCOPE_BATCH_ROOTS: usize = 2048;
+
+/// 取值规则：没设、空白、认不出的值 → 缺省；`0` → 不攒批，回到一根一根排队（回退开关）。
+fn scope_batch_roots_from(raw: Option<&str>) -> usize {
+    raw.map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .and_then(|raw| raw.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_SCOPE_BATCH_ROOTS)
+}
+
+/// 范围按需生成（[`AiosDBManager::generate_scope_group`]）一组交多少根。进程启动后读一次。
+fn scope_batch_roots() -> usize {
+    static WIDTH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *WIDTH.get_or_init(|| {
+        scope_batch_roots_from(std::env::var(SCOPE_BATCH_ROOTS_ENV).ok().as_deref())
+    })
+}
+
 /// 范围生成的逐根结局（2026-10-20 不全修复）：一根失败只点名进 `failed`、不中止整片——`force` 已先把
 /// 范围清成空，首错上抛会把「已删未重生」的半截状态留给用户。`first_failure` 留住首错的 anyhow 链：
 /// 全灭时原样抛回，`ensure_error` 照样分型。
@@ -880,6 +1095,23 @@ impl ScopeRootTally {
     ) {
         let rendered = format!("{error:#}");
         let retryable = root_failure_is_retryable(&error);
+        self.failed_as(requested_refno, root, rendered, retryable, forced);
+        if self.first_failure.is_none() {
+            self.first_failure = Some(error);
+        }
+    }
+
+    /// [`Self::failed`] 的记账那一半，错误已经渲成文字、可否重试已经判好。一组根被同一个错误拦下时用
+    /// （[`Self::group_failed`]）：`anyhow::Error` 不能克隆，各根只带它的文字和同一个判决进来，
+    /// 带类型的那一个由调用方留作首错。
+    fn failed_as(
+        &mut self,
+        requested_refno: RefnoEnum,
+        root: &crate::data_interface::generation_root::GenerationRoot,
+        rendered: String,
+        retryable: bool,
+        forced: bool,
+    ) {
         log::error!(
             "[按需生成] 范围 {} 内生成根 {} 失败（retryable={}），继续其余根: {}",
             requested_refno.to_pdms_str(),
@@ -898,6 +1130,25 @@ impl ScopeRootTally {
             error: rendered,
             retryable,
         });
+    }
+
+    /// 同一个错误拦下了整组根：逐根点名，记同一句话、同一个判决；带类型的错误本身留作首错
+    /// （全灭时上抛的就是它，HTTP 面还分得出类型）。
+    fn group_failed(
+        &mut self,
+        requested_refno: RefnoEnum,
+        roots: &[&crate::data_interface::generation_root::GenerationRoot],
+        error: anyhow::Error,
+        forced: bool,
+    ) {
+        if roots.is_empty() {
+            return;
+        }
+        let rendered = format!("{error:#}");
+        let retryable = root_failure_is_retryable(&error);
+        for root in roots {
+            self.failed_as(requested_refno, root, rendered.clone(), retryable, forced);
+        }
         if self.first_failure.is_none() {
             self.first_failure = Some(error);
         }
@@ -2002,6 +2253,142 @@ mod tests {
         assert_eq!(
             ScopeRootTally::default().into_counts(requested, 0).unwrap(),
             (0, 0, vec![], vec![])
+        );
+    }
+
+    /// 一组根被同一个错误拦下（批量入口整个报错）：逐根点名、判决相同、次序不变；全灭时上抛的仍是
+    /// 那个带类型的错误，HTTP 面照旧靠 `downcast_ref` 分得出 409。
+    #[test]
+    fn a_group_stopped_by_one_error_names_every_root_and_keeps_the_typed_error() {
+        let requested = RefnoEnum::from("6911/3");
+        let roots = [
+            scope_root(31, "BRAN"),
+            scope_root(32, "EQUI"),
+            scope_root(33, "BRAN"),
+        ];
+        let group = roots.iter().collect::<Vec<_>>();
+
+        let mut all_failed = ScopeRootTally::default();
+        all_failed.group_failed(requested, &group, in_progress("6911/31"), false);
+        let error = all_failed
+            .into_counts(requested, 3)
+            .expect_err("全部失败 = 请求失败");
+        assert_eq!(
+            error
+                .downcast_ref::<ModelGenerationInProgress>()
+                .map(|busy| busy.root_refno.as_str()),
+            Some("6911/31")
+        );
+
+        let mut partial = ScopeRootTally::default();
+        partial.settled(&sample_result(
+            "6911/30",
+            OnDemandModelStatus::Generated,
+            true,
+        ));
+        partial.group_failed(requested, &group, in_progress("6911/31"), false);
+        let (_, generated, _, failed) = partial
+            .into_counts(requested, 4)
+            .expect("部分失败仍回成功回执");
+        assert_eq!(generated, 1);
+        assert_eq!(
+            failed
+                .iter()
+                .map(|failure| (failure.generation_root.as_str(), failure.retryable))
+                .collect::<Vec<_>>(),
+            vec![("6911/31", true), ("6911/32", true), ("6911/33", true)]
+        );
+        assert!(
+            failed
+                .iter()
+                .all(|failure| failure.error == failed[0].error),
+            "同一个错误拦下的根记同一句话: {failed:?}"
+        );
+
+        let mut nothing = ScopeRootTally::default();
+        nothing.group_failed(requested, &[], anyhow::anyhow!("没有根"), false);
+        assert_eq!(
+            nothing.into_counts(requested, 0).unwrap(),
+            (0, 0, vec![], vec![])
+        );
+    }
+
+    /// 一组交多少根：没设、空白、认不出的值按缺省；`0` 是回退开关（回到一根一根排队）。
+    #[test]
+    fn the_scope_batch_width_defaults_and_zero_turns_batching_off() {
+        assert_eq!(scope_batch_roots_from(None), DEFAULT_SCOPE_BATCH_ROOTS);
+        assert_eq!(
+            scope_batch_roots_from(Some("  ")),
+            DEFAULT_SCOPE_BATCH_ROOTS
+        );
+        assert_eq!(
+            scope_batch_roots_from(Some("abc")),
+            DEFAULT_SCOPE_BATCH_ROOTS
+        );
+        assert_eq!(scope_batch_roots_from(Some("0")), 0);
+        assert_eq!(scope_batch_roots_from(Some(" 64 ")), 64);
+    }
+
+    /// 范围里没命中的根攒成组、一组一次交给批量入口，不再一根一根排队（2026-12-01 方案 A1）：
+    /// 逐根排队时批量入口的常驻 worker 每次只领得到一根，1541 根的 SITE 实测 102 s，一次交齐只要几秒。
+    /// 根锁必须在交出去之前拿齐（被占的点名、不排队），两道后验排在生成之后；宽度写 0 的老路留着当回退。
+    #[test]
+    fn scope_misses_are_handed_to_the_batch_entry_one_group_at_a_time() {
+        let source = include_str!("on_demand_model.rs");
+        let production = source.split_once("#[cfg(test)]").expect("tests follow").0;
+        let scope = production
+            .split_once("async fn regenerate_scope(")
+            .expect("regenerate_scope exists")
+            .1
+            .split_once("async fn generate_scope_group(")
+            .expect("generate_scope_group follows regenerate_scope")
+            .0;
+        let collect = scope
+            .find("misses.push(root);")
+            .expect("misses are collected");
+        let legacy = scope
+            .find("ensure_exact_generation_root(")
+            .expect("the one-by-one path stays as the fallback");
+        let hand_off = scope
+            .find("self.generate_scope_group(")
+            .expect("groups are handed off");
+        assert!(
+            scope.contains("if batch_width > 0 {") && collect < legacy && legacy < hand_off,
+            "没命中的根先攒、宽度 0 才走逐根、循环之后按组交: {scope}"
+        );
+
+        let group = production
+            .split_once("async fn generate_scope_group(")
+            .expect("generate_scope_group exists")
+            .1
+            .split_once("pub struct ModelGenerationInProgress")
+            .expect("generate_scope_group end exists")
+            .0;
+        let lock = group.find("try_generation_root(").expect("root locks");
+        let generate = group
+            .find("ModelRefreshPolicy::generate_roots_report(")
+            .expect("batch entry");
+        let moved = group
+            .find("源文件版本在生成期间前移")
+            .expect("source identity post-check");
+        let receipt = group
+            .find("投影回执的模型目标核对不过")
+            .expect("receipt post-check");
+        assert!(
+            lock < generate && generate < moved && moved < receipt,
+            "根锁 → 批量入口 → 两道后验: {group}"
+        );
+        assert_eq!(
+            group
+                .matches("ModelRefreshPolicy::generate_roots_report(")
+                .count(),
+            1,
+            "一组只交一次"
+        );
+        assert!(
+            !group.contains("ensure_exact_generation_root(")
+                && !group.contains("generate_unit_model("),
+            "组里不得再绕回逐根入口: {group}"
         );
     }
 
