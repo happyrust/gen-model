@@ -2733,6 +2733,84 @@ async fn test_external_workflow_mode_blocks_internal_transitions() {
     }
 }
 
+/// happyrust/plant3d-web#86：退回之后，任务详情和任务列表上的 `workflowHistory` 都带着 return 那一步，
+/// 和 `/workflow` 读到的是同一份。设计侧「批注处理」面板的「退回自 / 退回时间」只读前两条。
+#[tokio::test]
+async fn test_task_detail_and_list_carry_the_return_step() {
+    let form_id = "FORM-HISTORY-86";
+    cleanup_form_bundle(form_id).await;
+    seed_form_stub(form_id, "SJ", Some("sj")).await;
+    let designer = designer_token_with_mode("project-1", "SJ", Some("manual"));
+    let checker = designer_token_with_mode("project-1", "JH", Some("manual"));
+
+    let (status, created) = tasks_request(
+        "POST",
+        "/api/review/tasks",
+        &designer,
+        Some(create_task_body(form_id, "退回单", "", &["24381/86"])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let task_id = created["task"]["id"].as_str().expect("task id").to_string();
+
+    let (status, submitted) = tasks_request(
+        "POST",
+        &format!("/api/review/tasks/{task_id}/submit"),
+        &designer,
+        Some(serde_json::json!({ "comment": "送审" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{submitted}");
+
+    let (status, returned) = tasks_request(
+        "POST",
+        &format!("/api/review/tasks/{task_id}/return"),
+        &checker,
+        Some(serde_json::json!({ "targetNode": "sj", "reason": "复现用" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{returned}");
+
+    let (status, workflow) = tasks_request(
+        "GET",
+        &format!("/api/review/tasks/{task_id}/workflow"),
+        &designer,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{workflow}");
+    let history = workflow["history"].clone();
+    let last = history
+        .as_array()
+        .and_then(|steps| steps.last())
+        .unwrap_or_else(|| panic!("/workflow 应有流转步：{workflow}"));
+    assert_eq!(last["action"], "return", "{history}");
+    assert_eq!(last["node"], "jd", "{history}");
+    assert_eq!(last["operatorId"], "JH", "{history}");
+    assert_eq!(last["comment"], "复现用", "{history}");
+
+    let (status, detail) =
+        tasks_request("GET", &format!("/api/review/tasks/{task_id}"), &designer, None).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["task"]["workflowHistory"], history, "详情");
+
+    let (status, list) = tasks_request(
+        "GET",
+        &format!("/api/review/tasks?form_id={form_id}"),
+        &designer,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let listed = list["tasks"]
+        .as_array()
+        .and_then(|tasks| tasks.iter().find(|task| task["id"] == task_id.as_str()))
+        .unwrap_or_else(|| panic!("列表里没有 {task_id}：{list}"));
+    assert_eq!(listed["workflowHistory"], history, "列表");
+
+    cleanup_form_bundle(form_id).await;
+}
+
 async fn annotation_state_request(
     method: &str,
     uri: &str,
