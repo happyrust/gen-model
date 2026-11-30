@@ -7538,14 +7538,14 @@ mod tests {
             catalogue_stamps: std::collections::BTreeMap::new(),
         };
         let found = window_remainder_batch(&job, 60, 90);
-        assert_eq!(found.applied_sesno, 60, "左端 = 刚提交的水位");
-        assert_eq!(found.file_latest_sesno, 90, "右端沿用冻结的文件真实值");
+        assert_eq!(found.applied_sesno(), 60, "左端 = 刚提交的水位");
+        assert_eq!(found.file_latest_sesno(), 90, "右端沿用冻结的文件真实值");
         assert_eq!(
-            found.previous_observed_sesno, 39,
+            found.previous_observed_sesno(), 39,
             "并入基线沿用冻结那份，余量不是新观察"
         );
         assert_eq!(
-            (found.dbnum, found.epoch_id, found.intent, found.phase),
+            (found.dbnum(), found.epoch_id(), found.intent(), found.phase()),
             (job.dbnum, job.epoch_id, job.intent, job.phase),
             "身份字段全部取自冻结批次"
         );

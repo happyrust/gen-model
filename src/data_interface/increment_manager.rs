@@ -135,20 +135,20 @@ fn park_blocker_before_enqueue(
     println!(
         "[{origin}] dbnum={} 数据批次已失败（同右端第 {} 次）且右端未前进，入队前复判命中，\
          本轮不自动重跑（保存新会话或人工执行恢复）",
-        found.dbnum, parked.streak
+        found.dbnum(), parked.streak
     );
     if parked.first_notice {
         crate::data_interface::batch_failure_log::record_park(
             &crate::data_interface::batch_failure_log::BatchPark {
-                dbnum: found.dbnum,
-                db_type: &found.db_type,
-                project: &found.project,
-                phase: found.phase.as_str(),
+                dbnum: found.dbnum(),
+                db_type: found.db_type(),
+                project: found.project(),
+                phase: found.phase().as_str(),
                 streak: parked.streak,
                 max_attempts: parked.park_after,
                 cause: parked.cause,
                 end_sesno: parked.end_sesno,
-                file_path: found.path.to_str(),
+                file_path: found.path().to_str(),
                 last_reason: &parked.last_reason,
                 first_at: &parked.first_at,
                 last_at: &parked.last_at,
@@ -156,14 +156,14 @@ fn park_blocker_before_enqueue(
         );
     }
     crate::data_interface::initialization_phase::PhaseBlocker::new(
-        found.phase,
+        found.phase(),
         format!(
             "dbnum={} 数据批次已失败（同右端第 {} 次），已暂停自动重试（新会话或人工执行恢复）",
-            found.dbnum, parked.streak
+            found.dbnum(), parked.streak
         ),
     )
-    .with_dbnum(found.dbnum)
-    .with_project(found.project.clone())
+    .with_dbnum(found.dbnum())
+    .with_project(found.project().to_owned())
 }
 
 /// 入队前的退避复判（ADR-110）：必备数据库的数据批次失败之后、退避到期之前，哪一轮发现都不重排它。
@@ -181,20 +181,20 @@ fn backoff_blocker_before_enqueue(
 ) -> crate::data_interface::initialization_phase::PhaseBlocker {
     println!(
         "[{origin}] dbnum={} 上一次入库失败（同右端第 {} 次，上限 {}），约 {} 秒后自动重试，本轮不排",
-        found.dbnum,
+        found.dbnum(),
         backoff.streak,
         backoff.park_after,
         backoff.left.as_secs().max(1)
     );
     crate::data_interface::initialization_phase::PhaseBlocker::new(
-        found.phase,
+        found.phase(),
         format!(
             "dbnum={} 上一次入库失败（同右端第 {} 次），等自动重试：{}",
-            found.dbnum, backoff.streak, backoff.last_reason
+            found.dbnum(), backoff.streak, backoff.last_reason
         ),
     )
-    .scoped_to(found.dbnum)
-    .with_project(found.project.clone())
+    .scoped_to(found.dbnum())
+    .with_project(found.project().to_owned())
 }
 
 /// 不连任何外部服务的管理器，给 `_on` 系列在 mem:// 上做行为测试。
@@ -1611,9 +1611,9 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{db_type} dbnum={dbnum}: {error:#}"));
             match (outcome, meta) {
                 (super::DiscoveryOutcome::Batch(found), true) => {
-                    assert_eq!(found.phase, DataPhase::Meta, "{db_type}");
-                    assert_eq!(found.applied_sesno, 0, "{db_type} 按首载入队");
-                    assert_eq!(found.file_latest_sesno, 10, "{db_type}");
+                    assert_eq!(found.phase(), DataPhase::Meta, "{db_type}");
+                    assert_eq!(found.applied_sesno(), 0, "{db_type} 按首载入队");
+                    assert_eq!(found.file_latest_sesno(), 10, "{db_type}");
                 }
                 (super::DiscoveryOutcome::AwaitingManualInitialization, false) => {}
                 (super::DiscoveryOutcome::Batch(_), false) => {
@@ -2678,9 +2678,9 @@ mod tests {
         else {
             panic!("7821 应产出待入队批次");
         };
-        assert_eq!(batch_a.previous_observed_sesno, 125);
+        assert_eq!(batch_a.previous_observed_sesno(), 125);
         assert_eq!(
-            sessions_merged_after(&[126], batch_a.previous_observed_sesno),
+            sessions_merged_after(&[126], batch_a.previous_observed_sesno()),
             vec![126]
         );
 
@@ -2704,9 +2704,9 @@ mod tests {
         else {
             panic!("7822 应产出待入队批次");
         };
-        assert_eq!(batch_b.previous_observed_sesno, 40);
+        assert_eq!(batch_b.previous_observed_sesno(), 40);
         assert_eq!(
-            sessions_merged_after(&[41, 42], batch_b.previous_observed_sesno),
+            sessions_merged_after(&[41, 42], batch_b.previous_observed_sesno()),
             vec![41, 42]
         );
     }
@@ -4949,11 +4949,11 @@ mod tests {
             "只在启动那一步出结论之前标: {body}"
         );
         assert!(
-            body.contains("essential_data::is_startup_must(startup_pending, found.phase)"),
+            body.contains("essential_data::is_startup_must(startup_pending, found.phase())"),
             "只认 Meta 相的行: {body}"
         );
         let enqueue = "scheduler.enqueue(registry, &found, hold)";
-        let mark = "scheduler.mark_startup_essential(found.dbnum)";
+        let mark = "scheduler.mark_startup_essential(found.dbnum())";
         assert_eq!(body.matches(enqueue).count(), 2, "两条入队路");
         assert_eq!(body.matches(mark).count(), 2, "两条入队路各标一次");
         let mut rest = body;
@@ -4972,7 +4972,7 @@ mod tests {
             "不借真实触发那条路入队：那会给整个进程上弦: {body}"
         );
         assert_eq!(
-            body.matches("adopted.push((found.phase, hold && !(must || room_must)));").count(),
+            body.matches("adopted.push((found.phase(), hold && !(must || room_must)));").count(),
             2,
             "记账时带标记的行不算挂起"
         );
@@ -5061,7 +5061,7 @@ mod tests {
             .expect("helper 以 } 收口")
             .0;
         assert!(
-            helper.contains(".with_dbnum(found.dbnum)") && !helper.contains(".scoped_to("),
+            helper.contains(".with_dbnum(found.dbnum())") && !helper.contains(".scoped_to("),
             "park blocker 要用 HEAD 已有的 with_dbnum 带库号，不得依赖未提交的 scoped_to: {helper}"
         );
         assert!(
@@ -5108,7 +5108,7 @@ mod tests {
             .expect("helper 以 } 收口")
             .0;
         assert!(
-            helper.contains(".scoped_to(found.dbnum)"),
+            helper.contains(".scoped_to(found.dbnum())"),
             "只挡本库，同相的兄弟库照常出队: {helper}"
         );
         let blocker = helper
@@ -5134,7 +5134,7 @@ mod tests {
             .expect("重新排上的必备数据库要摘掉自己的旧阻断");
         assert!(adopt < lift, "先记账、后摘阻断：屏障由这一行接着撑: {running_arm}");
         assert!(
-            running_arm.contains("if found.phase == crate::data_interface::initialization_phase::DataPhase::Meta {"),
+            running_arm.contains("if found.phase() == crate::data_interface::initialization_phase::DataPhase::Meta {"),
             "只管必备数据库的行: {running_arm}"
         );
     }
@@ -8888,7 +8888,7 @@ impl AiosDBManager {
                             &project,
                             file_name,
                             Some(file_latest_sesno as i32),
-                            Some(found.applied_sesno),
+                            Some(found.applied_sesno()),
                             crate::data_interface::essential_data::Sighting::Queued,
                         );
                         params.insert(path.to_path_buf(), found);
@@ -9098,7 +9098,7 @@ impl AiosDBManager {
                 ));
             }
             params.retain(|_p, found| {
-                !blocked_dupes.contains_key(&(found.project.clone(), found.dbnum))
+                !blocked_dupes.contains_key(&(found.project().to_owned(), found.dbnum()))
             });
             manifest_totals.retain(|(_, project, dbnum)| {
                 !blocked_dupes.contains_key(&(project.clone(), *dbnum))
@@ -10044,7 +10044,7 @@ impl AiosDBManager {
                 ));
             }
             params.retain(|_p, found| {
-                !blocked_dupes.contains_key(&(found.project.clone(), found.dbnum))
+                !blocked_dupes.contains_key(&(found.project().to_owned(), found.dbnum()))
             });
             manifest_totals.retain(|(_, owner_project, manifest_dbnum)| {
                 !blocked_dupes.contains_key(&(owner_project.clone(), *manifest_dbnum))
@@ -10338,12 +10338,12 @@ impl AiosDBManager {
         ] {
             let candidates = params
                 .values()
-                .filter(|found| found.db_type.eq_ignore_ascii_case(db_type))
+                .filter(|found| found.db_type().eq_ignore_ascii_case(db_type))
                 .map(
                     |found| crate::data_interface::initialization_phase::CatalogueCandidate {
-                        project: found.project.clone(),
-                        dbnum: found.dbnum,
-                        path: found.path.clone(),
+                        project: found.project().to_owned(),
+                        dbnum: found.dbnum(),
+                        path: found.path().to_path_buf(),
                     },
                 )
                 .collect::<Vec<_>>();
@@ -10362,7 +10362,7 @@ impl AiosDBManager {
                 .map(|candidate| candidate.path.clone())
                 .collect::<HashSet<_>>();
             params.retain(|path, found| {
-                !found.db_type.eq_ignore_ascii_case(db_type) || selected.contains(path)
+                !found.db_type().eq_ignore_ascii_case(db_type) || selected.contains(path)
             });
             for candidate in selection.shadowed {
                 sweep_log::note(format!(
@@ -10389,7 +10389,7 @@ impl AiosDBManager {
         // 以及不走启动主线的进程，这一位恒为假，下面一行都不会标。
         let startup_pending = crate::data_interface::essential_data::startup_pending();
         let startup_must = |found: &crate::data_interface::batch_scheduler::DiscoveredBatch| {
-            crate::data_interface::essential_data::is_startup_must(startup_pending, found.phase)
+            crate::data_interface::essential_data::is_startup_must(startup_pending, found.phase())
         };
         // park 复判（2026-10-28，见 [`park_blocker_before_enqueue`]）：扫描循环判过一次，但从那一判到这里，
         // 另一条发现路排的同右端批次可能刚失败、账本刚写——此刻再排就是同右端第二次。放在 running 闸之前、
@@ -10399,8 +10399,8 @@ impl AiosDBManager {
         // 与其它 blocker 一样留待下一次全清单重扫；控制台与首次落盘由 helper 打出，每库每轮最多消耗一次 `first_notice`。
         params.retain(
             |_path, found| match crate::data_interface::batch_worker::batch_failure_parked(
-                found.dbnum,
-                found.file_latest_sesno,
+                found.dbnum(),
+                found.file_latest_sesno(),
             ) {
                 Some(parked) => {
                     phase_blockers.push(park_blocker_before_enqueue(origin, found, &parked));
@@ -10413,8 +10413,8 @@ impl AiosDBManager {
         // 不排。与上面的 park 复判同一个位置、同一个理由：本函数是唯一的入队入口，闸前剔一次就盖住所有发现路。
         params.retain(
             |_path, found| match crate::data_interface::batch_worker::batch_failure_backoff(
-                found.dbnum,
-                found.file_latest_sesno,
+                found.dbnum(),
+                found.file_latest_sesno(),
             ) {
                 Some(backoff) => {
                     phase_blockers.push(backoff_blocker_before_enqueue(origin, found, &backoff));
@@ -10426,17 +10426,17 @@ impl AiosDBManager {
         // 过期窗口复判：扫描期间运行中批次可能刚把该库水位从 `found.applied_sesno` 推到 `>= found.file_latest_sesno`，
         // 此刻再把扫描时拍到的旧 ApplyWindow 入队只会跑出一笔 0 变更空任务覆盖前序任务的真实回执（如 partial）。
         params.retain(|_path, found| {
-            if found.intent == crate::data_interface::batch_queue::BatchIntent::ApplyWindow
+            if found.intent() == crate::data_interface::batch_queue::BatchIntent::ApplyWindow
                 && let Some(applied_after) =
                     crate::data_interface::batch_worker::apply_window_already_completed(
-                        found.dbnum,
-                        found.applied_sesno,
-                        found.file_latest_sesno,
+                        found.dbnum(),
+                        found.applied_sesno(),
+                        found.file_latest_sesno(),
                     )
             {
                 println!(
                     "[{origin}] dbnum={} 扫描期间已有批次将水位从 {} 推至 {applied_after}，跳过过期 ApplyWindow（右端 {}）",
-                    found.dbnum, found.applied_sesno, found.file_latest_sesno
+                    found.dbnum(), found.applied_sesno(), found.file_latest_sesno()
                 );
                 return false;
             }
@@ -10458,11 +10458,11 @@ impl AiosDBManager {
             let mut adopted = Vec::new();
             let mut retried = Vec::new();
             let mut startup_marked = false;
-            for (_path, mut found) in params.drain(..) {
-                found.epoch_id = active_epoch;
+            for (_path, found) in params.drain(..) {
+                let found = found.in_epoch(active_epoch);
                 let outcome = scheduler.enqueue(registry, &found, hold);
-                let must = startup_must(&found) && scheduler.mark_startup_essential(found.dbnum);
-                let room_must = scheduler.is_queued_startup_room(found.dbnum);
+                let must = startup_must(&found) && scheduler.mark_startup_essential(found.dbnum());
+                let room_must = scheduler.is_queued_startup_room(found.dbnum());
                 startup_marked |= must || room_must;
                 let verb = match outcome.outcome {
                     Enqueued::New => "新排",
@@ -10472,9 +10472,9 @@ impl AiosDBManager {
                 };
                 // 只有真的多出一行（New / BehindRunning）才记账；Merged / AlreadyCovered 的行早已在账上。
                 if matches!(outcome.outcome, Enqueued::New | Enqueued::BehindRunning) {
-                    adopted.push((found.phase, hold && !(must || room_must)));
-                    if found.phase == crate::data_interface::initialization_phase::DataPhase::Meta {
-                        retried.push(found.dbnum);
+                    adopted.push((found.phase(), hold && !(must || room_must)));
+                    if found.phase() == crate::data_interface::initialization_phase::DataPhase::Meta {
+                        retried.push(found.dbnum());
                     }
                 }
                 let posture = if must {
@@ -10486,7 +10486,7 @@ impl AiosDBManager {
                 };
                 println!(
                     "[{origin}] dbnum={} {verb}（并入活动 epoch={active_epoch}）：sesno {}..={}（task {}，排在第 {} 位{posture}）",
-                    found.dbnum,
+                    found.dbnum(),
                     outcome.info.start_sesno,
                     outcome.info.end_sesno,
                     outcome.info.task_id,
@@ -10556,7 +10556,7 @@ impl AiosDBManager {
             active_epoch
         } else {
             let epoch_id = coordinator.begin_discovery();
-            let phases = params.values().map(|found| found.phase).collect::<Vec<_>>();
+            let phases = params.values().map(|found| found.phase()).collect::<Vec<_>>();
             coordinator.install_manifest(epoch_id, phases, hold, phase_blockers);
             coordinator.set_phase_totals(epoch_id, manifest_totals);
             coordinator.set_shadowed(epoch_id, shadowed);
@@ -10566,11 +10566,11 @@ impl AiosDBManager {
         // 在这里用它会把别的库的 total/pending 一起抹平。
         let mut adopted = Vec::new();
         let mut startup_marked = false;
-        for (_path, mut found) in params.drain(..) {
-            found.epoch_id = epoch_id;
+        for (_path, found) in params.drain(..) {
+            let found = found.in_epoch(epoch_id);
             let outcome = scheduler.enqueue(registry, &found, hold);
-            let must = startup_must(&found) && scheduler.mark_startup_essential(found.dbnum);
-            let room_must = scheduler.is_queued_startup_room(found.dbnum);
+            let must = startup_must(&found) && scheduler.mark_startup_essential(found.dbnum());
+            let room_must = scheduler.is_queued_startup_room(found.dbnum());
             startup_marked |= must || room_must;
             let verb = match outcome.outcome {
                 Enqueued::New => "新排",
@@ -10582,7 +10582,7 @@ impl AiosDBManager {
             if merge_into_active
                 && matches!(outcome.outcome, Enqueued::New | Enqueued::BehindRunning)
             {
-                adopted.push((found.phase, hold && !(must || room_must)));
+                adopted.push((found.phase(), hold && !(must || room_must)));
             }
             let posture = if must {
                 "，启动必做"
@@ -10593,7 +10593,7 @@ impl AiosDBManager {
             };
             println!(
                 "[{origin}] dbnum={} {verb}：sesno {}..={}（task {}，排在第 {} 位{posture}）",
-                found.dbnum,
+                found.dbnum(),
                 outcome.info.start_sesno,
                 outcome.info.end_sesno,
                 outcome.info.task_id,

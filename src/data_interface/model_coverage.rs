@@ -2148,8 +2148,8 @@ async fn enqueue_catalogue_cascade(
         );
         println!(
             "目录级联已排 ModelOnly 任务 dbnum={dbnum} roots={} stamps={:?} target={latest} outcome={:?} task={}",
-            found.regen_roots.len(),
-            found.catalogue_stamps,
+            found.regen_roots().len(),
+            found.catalogue_stamps(),
             outcome.outcome,
             outcome.info.task_id
         );

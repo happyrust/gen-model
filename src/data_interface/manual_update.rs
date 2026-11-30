@@ -315,7 +315,7 @@ impl EnqueueSource<'_> {
         match self {
             Self::Manual => false,
             Self::Node(ledger) => {
-                ledger.enqueues_nothing(to_enqueue.iter().map(|found| found.dbnum))
+                ledger.enqueues_nothing(to_enqueue.iter().map(|found| found.dbnum()))
             }
         }
     }
@@ -6009,9 +6009,9 @@ impl AiosDBManager {
             coordinator.install_manifest(epoch_id, manifest_phases, false, phase_blockers);
             coordinator.set_phase_totals(epoch_id, manifest_totals);
             coordinator.set_shadowed(epoch_id, shadowed);
-            for mut found in to_enqueue {
-                found.epoch_id = epoch_id;
-                let dbnum = found.dbnum;
+            for found in to_enqueue {
+                let found = found.in_epoch(epoch_id);
+                let dbnum = found.dbnum();
                 // 人按下的执行永不挂起：回执刚告诉他「已入队」，行却不动，是
                 // 最难自查的一种失望。它同时放行这个 dbnum 启动时挂起的积压。
                 let outcome = scheduler.enqueue(registry, &found, false);
@@ -6020,10 +6020,10 @@ impl AiosDBManager {
                 // 看不见它（计划 §2 现场 A）。
                 debug_scope::trace(debug_scope::TracePoint::Enqueue, dbnum, || {
                     serde_json::json!({
-                        "intent": format!("{:?}", found.intent),
-                        "applied_sesno": found.applied_sesno,
-                        "file_latest_sesno": found.file_latest_sesno,
-                        "previous_observed_sesno": found.previous_observed_sesno,
+                        "intent": format!("{:?}", found.intent()),
+                        "applied_sesno": found.applied_sesno(),
+                        "file_latest_sesno": found.file_latest_sesno(),
+                        "previous_observed_sesno": found.previous_observed_sesno(),
                         "epoch_id": epoch_id,
                         "outcome": format!("{:?}", outcome.outcome),
                     })
@@ -6267,16 +6267,16 @@ impl AiosDBManager {
             if has_running {
                 let active_epoch = coordinator.snapshot().epoch_id;
                 let mut adopted = Vec::new();
-                for mut found in to_enqueue {
-                    found.epoch_id = active_epoch;
+                for found in to_enqueue {
+                    let found = found.in_epoch(active_epoch);
                     let outcome = scheduler.enqueue(registry, &found, false);
-                    let _ = scheduler.mark_startup_room(found.dbnum);
+                    let _ = scheduler.mark_startup_room(found.dbnum());
                     if matches!(outcome.outcome, Enqueued::New | Enqueued::BehindRunning) {
-                        adopted.push((found.phase, false));
+                        adopted.push((found.phase(), false));
                     }
                     println!(
                         "[startup-room] 含房设计库 dbnum={} 入队（并入活动 epoch={active_epoch}）：sesno {}..={}（task {}）",
-                        found.dbnum,
+                        found.dbnum(),
                         outcome.info.start_sesno,
                         outcome.info.end_sesno,
                         outcome.info.task_id
@@ -6287,15 +6287,15 @@ impl AiosDBManager {
             } else {
                 let epoch_id = coordinator.begin_discovery();
                 let manifest_phases: Vec<DataPhase> =
-                    to_enqueue.iter().map(|found| found.phase).collect();
+                    to_enqueue.iter().map(|found| found.phase()).collect();
                 coordinator.install_manifest(epoch_id, manifest_phases, false, Vec::new());
-                for mut found in to_enqueue {
-                    found.epoch_id = epoch_id;
+                for found in to_enqueue {
+                    let found = found.in_epoch(epoch_id);
                     let outcome = scheduler.enqueue(registry, &found, false);
-                    let _ = scheduler.mark_startup_room(found.dbnum);
+                    let _ = scheduler.mark_startup_room(found.dbnum());
                     println!(
                         "[startup-room] 含房设计库 dbnum={} 入队（epoch={epoch_id}）：sesno {}..={}（task {}）",
-                        found.dbnum,
+                        found.dbnum(),
                         outcome.info.start_sesno,
                         outcome.info.end_sesno,
                         outcome.info.task_id
@@ -8866,7 +8866,7 @@ mod tests {
             &body[gate..adopt]
         );
         assert!(
-            body[gate..adopt].contains("found.epoch_id = epoch_id;"),
+            body[gate..adopt].contains("let found = found.in_epoch(epoch_id);"),
             "圈里收集的行章是 0（构造函数给的），圈后统一改章: {body}"
         );
         assert!(

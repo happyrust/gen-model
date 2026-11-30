@@ -279,7 +279,7 @@ async fn hand_off_one(source_dbnum: u32, dbnum: u32, refnos: &[String]) -> Strin
     );
     let line = format!(
         "{prefix}: {} root(s) [{}] queued as ModelOnly at session {} (outcome={:?}, task={}){unresolved}",
-        found.regen_roots.len(),
+        found.regen_roots().len(),
         named(&root_names),
         version.sesno,
         outcome.outcome,
@@ -400,23 +400,23 @@ mod tests {
         }];
         let found = model_only_batch("APS".into(), &version, roots.clone());
         assert_eq!(
-            found.intent,
+            found.intent(),
             crate::data_interface::batch_queue::BatchIntent::ModelOnly
         );
-        assert_eq!(found.dbnum, 250110);
-        assert_eq!(found.model_start_sesno, Some(30));
+        assert_eq!(found.dbnum(), 250110);
+        assert_eq!(found.model_start_sesno(), Some(30));
         assert_eq!(
             (
-                found.applied_sesno,
-                found.file_latest_sesno,
-                found.previous_observed_sesno
+                found.applied_sesno(),
+                found.file_latest_sesno(),
+                found.previous_observed_sesno()
             ),
             (30, 30, 30)
         );
-        assert_eq!(found.file_name, "aps250110_0001");
-        assert_eq!(found.regen_roots, roots);
-        assert!(found.catalogue_stamps.is_empty());
-        assert!(!found.reinit_requested);
+        assert_eq!(found.file_name(), "aps250110_0001");
+        assert_eq!(found.regen_roots(), roots);
+        assert!(found.catalogue_stamps().is_empty());
+        assert!(!found.reinit_requested());
     }
 
     /// 交接只在执行体、只在落地之后：`manual_update` 的成功分支在 `collect_unit_tasks` 之后调一次，规划器

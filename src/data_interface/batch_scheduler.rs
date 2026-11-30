@@ -309,6 +309,75 @@ impl DiscoveredBatch {
         self.phase = job.phase;
         self
     }
+
+    /// 盖上章（epoch）。构造时章是 0，发现方装完清单、临入队前调。
+    pub(crate) fn in_epoch(mut self, epoch_id: u64) -> Self {
+        self.epoch_id = epoch_id;
+        self
+    }
+}
+
+/// 只读访问。排好的行在模块外只能读：要改章走 [`DiscoveredBatch::in_epoch`]，其余在构造时定死。
+impl DiscoveredBatch {
+    pub(crate) fn project(&self) -> &str {
+        &self.project
+    }
+
+    pub(crate) fn dbnum(&self) -> u32 {
+        self.dbnum
+    }
+
+    pub(crate) fn db_type(&self) -> &str {
+        &self.db_type
+    }
+
+    pub(crate) fn phase(&self) -> DataPhase {
+        self.phase
+    }
+
+    pub(crate) fn epoch_id(&self) -> u64 {
+        self.epoch_id
+    }
+
+    pub(crate) fn intent(&self) -> BatchIntent {
+        self.intent
+    }
+
+    pub(crate) fn model_start_sesno(&self) -> Option<i32> {
+        self.model_start_sesno
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    pub(crate) fn file_name(&self) -> &str {
+        &self.file_name
+    }
+
+    pub(crate) fn applied_sesno(&self) -> i32 {
+        self.applied_sesno
+    }
+
+    pub(crate) fn file_latest_sesno(&self) -> i32 {
+        self.file_latest_sesno
+    }
+
+    pub(crate) fn previous_observed_sesno(&self) -> i32 {
+        self.previous_observed_sesno
+    }
+
+    pub(crate) fn reinit_requested(&self) -> bool {
+        self.reinit_requested
+    }
+
+    pub(crate) fn regen_roots(&self) -> &[RegenRoot] {
+        &self.regen_roots
+    }
+
+    pub(crate) fn catalogue_stamps(&self) -> &BTreeMap<u32, u32> {
+        &self.catalogue_stamps
+    }
 }
 
 /// 库级目录落款并入：同一目录库取较新的会话（两次核对先后排的都要盖到，盖到更新的那一版
