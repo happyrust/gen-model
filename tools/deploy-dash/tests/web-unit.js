@@ -1525,10 +1525,17 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
       }
     }
   }
+  function emitCiTimingWarn(label, bestMs, budgetMs, hardLimitMs) {
+    const line = 'WARN ' + label + ' CI 忙机抖动：最优 ' + Math.round(bestMs) + ' 毫秒（预算 ' + budgetMs + ' 毫秒，硬上限 ' + hardLimitMs + ' 毫秒）';
+    console.log(line);
+    if (process.env.GITHUB_STEP_SUMMARY) {
+      try { fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, '- ' + line + '\n', 'utf8'); } catch (_) {}
+    }
+  }
   eq('5000 行 空条件筛选返回全部 5000 条', all5000Ok, true);
-  if (worstOutcome === 'warn') console.log('WARN 5000 行 筛选加排序（整页算一遍）CI 忙机抖动：最优 ' + Math.round(worst) + ' 毫秒（预算 200 毫秒，硬上限 1000 毫秒）');
+  if (worstOutcome === 'warn') emitCiTimingWarn('5000 行 筛选加排序（整页算一遍）', worst, 200, 1000);
   eq('5000 行 筛选加排序（整页算一遍）最慢的一次不超过 200 毫秒', worstOutcome !== 'fail' ? '没超' : Math.round(worst) + ' 毫秒', '没超');
-  if (rankVerdict.outcome === 'warn') console.log('WARN 5000 行 收到清单时规整并排名次 CI 忙机抖动：最优 ' + Math.round(rankVerdict.bestMs) + ' 毫秒（预算 1000 毫秒，硬上限 5000 毫秒）');
+  if (rankVerdict.outcome === 'warn') emitCiTimingWarn('5000 行 收到清单时规整并排名次', rankVerdict.bestMs, 1000, 5000);
   eq('5000 行 收到清单时规整并排名次不超过 1000 毫秒', rankVerdict.outcome !== 'fail' ? '没超' : Math.round(rankVerdict.bestMs) + ' 毫秒', '没超');
 
   // 取数：进页读一次、刷新带 fresh、出错留旧清单、老面板服务的两条路、401、切换服务器不串
