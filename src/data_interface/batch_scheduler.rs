@@ -38,44 +38,44 @@ pub(crate) fn epoch_activation_guard() -> MutexGuard<'static, ()> {
 /// 一次发现（文件会话号超过水位）携带的全部入队信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredBatch {
-    pub project: String,
-    pub dbnum: u32,
-    pub db_type: String,
-    pub phase: DataPhase,
-    pub epoch_id: u64,
-    pub intent: BatchIntent,
-    pub model_start_sesno: Option<i32>,
-    pub path: PathBuf,
+    project: String,
+    dbnum: u32,
+    db_type: String,
+    phase: DataPhase,
+    epoch_id: u64,
+    intent: BatchIntent,
+    model_start_sesno: Option<i32>,
+    path: PathBuf,
     /// 完整文件名（含扩展名，由 `discover_batch` 从 path 现取；仅作展示与
     /// 冻结重扫失败时的 fallback，执行一律以 `path` 为准）。
-    pub file_name: String,
+    file_name: String,
     /// 当前水位（入队时定左端用；执行时 worker 会重新读）。
-    pub applied_sesno: i32,
-    pub file_latest_sesno: i32,
+    applied_sesno: i32,
+    file_latest_sesno: i32,
     /// `merged_sesnos` 的基线：本次触发**登记观察之前**的上一次扫描观察值，
     /// 由发现方从裁决（`ScanVerdict::previous_file_latest_sesno`）里取、在
     /// `record_observation` 覆盖它之前冻结。执行侧不得再现读（见
     /// [`batch_queue::DataBatch::previous_observed_sesno`]）。
-    pub previous_observed_sesno: i32,
+    previous_observed_sesno: i32,
     /// 第一条待应用保存（`applied_sesno + 1`）的 E3D 写入时刻（RFC3339）。
     /// 队列「保存窗口」列的左端（plant-ui ADR-0019）；读不到就是 `None`，那一格留空。
-    pub first_pending_sesno_time: Option<String>,
+    first_pending_sesno_time: Option<String>,
     /// `file_latest_sesno` 那条保存的 E3D 写入时刻，窗口右端。
-    pub file_latest_sesno_time: Option<String>,
+    file_latest_sesno_time: Option<String>,
     /// 人工「重新解析」（2026-09-10 重新计算契约 C2）：随 `Reinitialize` 意图一路带到冻结点，
     /// 见 [`batch_queue::DataBatch::reinit_requested`]。自动发现与回退检测恒 `false`。
-    pub reinit_requested: bool,
+    reinit_requested: bool,
     /// **明确要重算的根**（ADR-071 S4，2026-09-10）：目录级联反查命中、落款仍在旧目录上的根。
     /// 空 = 由规划器按凭证定（绝大多数入队）。它随队列行走（并入已排队行时取并集）、随冻结进
     /// [`FrozenBatch::regen_roots`]，任务体把它并进本任务的工作单——此前这份名单是写成
     /// `model_update_pending` 行等 drain 领的，那张队列表随 ADR-071 退役。
-    pub regen_roots: Vec<RegenRoot>,
+    regen_roots: Vec<RegenRoot>,
     /// **这条任务成了就盖的库级目录落款**（ADR-079）：`CATA dbnum → 会话`。目录级联排的任务带着它
     /// ——反查命中的根全部重算成了，「这个库的整份模型与该目录到这一版一致」就成立，收尾那一笔
     /// 随 `model_sesno` 合并写进 `dbnum_watermark.model_catalogue_sessions`；下一次目录版本核对
     /// 才不会把同一批根再排一遍。空 = 本任务没资格说这句话（绝大多数入队）。并入已排队行时取并集，
     /// 同一目录库取**较新**的会话。
-    pub catalogue_stamps: BTreeMap<u32, u32>,
+    catalogue_stamps: BTreeMap<u32, u32>,
 }
 
 /// 一个明确要重算的生成根（`a/b` 拼法 + noun）。
