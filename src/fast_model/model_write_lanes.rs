@@ -57,7 +57,7 @@ use surrealdb::{Surreal, engine::any::Any};
 
 use super::concurrency::configured_write_lanes;
 
-/// 建一组写道最多用多久。库不在的时候不让第一次删除陪着干等。
+/// 建一组写道最多用多久。库不在的时候不让第一个要用写道的调用方陪着干等。
 const OPEN_LIMIT: Duration = Duration::from_secs(10);
 
 /// 这一组收掉（或开不出来）之后隔多久再试。
@@ -257,7 +257,7 @@ enum GateView {
     Open(Arc<WriteLanes>),
     /// 还没开过，或者歇够了：可以开。
     Empty,
-    /// 歇着：这段时间删除一律走共享连接。
+    /// 歇着：这段时间删除与发布一律走共享连接。
     Closed,
 }
 
@@ -346,7 +346,7 @@ pub(crate) async fn lanes() -> Option<Arc<WriteLanes>> {
     match WriteLanes::open(wanted).await {
         Ok(lanes) => {
             println!(
-                "[model-write-lanes] 模型面的删除另开了 {} 条写连接（{}，缺省 {}，0 = 不开）",
+                "[model-write-lanes] 模型面的删除与发布另开了 {} 条写连接（{}，缺省 {}，0 = 不开）",
                 lanes.width(),
                 super::concurrency::WRITE_LANES_ENV,
                 super::concurrency::DEFAULT_WRITE_LANES
@@ -358,7 +358,7 @@ pub(crate) async fn lanes() -> Option<Arc<WriteLanes>> {
         }
         Err(error) => {
             eprintln!(
-                "[model-write-lanes] 写连接没开出来，模型面的删除照旧走共享连接，{} 秒后再试: {error:#}",
+                "[model-write-lanes] 写连接没开出来，模型面的删除与发布照旧走共享连接，{} 秒后再试: {error:#}",
                 REOPEN_AFTER.as_secs()
             );
             if let Ok(mut gate) = gate().lock() {
