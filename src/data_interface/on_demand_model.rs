@@ -130,16 +130,27 @@ impl AiosDBManager {
         // 几何键在删行之前收：行一删掉，库与投影都再也说不出这片范围引用过哪些网格。
         // 收不动就整趟中止（一行不删）——半成品比不删更难收拾。
         let keys = if geometry.purges() {
+            let _probe = crate::bench_probe::stage("clear.scope_mesh_ids");
             Some(mesh_purge::scope_mesh_ids(requested_refno, durable).await?)
         } else {
             None
         };
         let line_keys = if geometry.purges() {
+            let _probe = crate::bench_probe::stage("clear.scope_line_ids");
             Some(mesh_purge::scope_line_ids(requested_refno, durable).await?)
         } else {
             None
         };
+        crate::bench_probe::note(|| {
+            format!(
+                "clear_model_scope roots={} mesh_keys={} line_keys={} memory_only={memory_only} read_through={read_through} durable={durable}",
+                roots.len(),
+                keys.as_ref().map_or(0, |keys| keys.len()),
+                line_keys.as_ref().map_or(0, |keys| keys.len()),
+            )
+        });
         if memory_only || read_through {
+            let _probe = crate::bench_probe::stage("clear.projected_scope");
             self.clear_projected_scope(requested_refno, roots, read_through)
                 .await?;
             if unbaselined_durable {
@@ -173,13 +184,17 @@ impl AiosDBManager {
                 }
             }
         } else {
+            let _probe = crate::bench_probe::stage("clear.delete_model_subtree");
             self.delete_model_subtree(requested_refno).await?;
         }
         // 几何排在产物行之后：反过来会先把模型还要用的几何删掉、而产物还在。
         match keys {
             Some(keys) => {
+                let purge_probe = crate::bench_probe::stage("clear.purge_geometry");
                 let mut report = mesh_purge::purge_geometry(&SUL_DB, keys, durable).await?;
+                drop(purge_probe);
                 if let Some(line_keys) = line_keys {
+                    let _probe = crate::bench_probe::stage("clear.purge_line_files");
                     let (removed, kept) =
                         mesh_purge::purge_line_files(&SUL_DB, line_keys, durable).await?;
                     report.lines_removed = removed;
@@ -232,14 +247,17 @@ impl AiosDBManager {
             return self.clear_projected_scope(requested_refno, &[], true).await;
         }
 
+        let subtree_probe = crate::bench_probe::stage("delete.collect_pe_subtree");
         let mut subtree =
             crate::data_interface::helper::collect_pe_subtree_refnos(&[requested_refno])
                 .await?
                 .into_iter()
                 .collect::<Vec<_>>();
+        drop(subtree_probe);
         subtree.sort_by_key(RefnoEnum::to_string);
 
         let unit_types = configured_delivery_unit_types();
+        let resolve_probe = crate::bench_probe::stage("delete.resolve_generation_roots");
         let mut roots = crate::data_interface::generation_root::resolve_generation_roots_on(
             &SUL_DB,
             &subtree,
@@ -249,6 +267,14 @@ impl AiosDBManager {
         .into_iter()
         .map(|root| root.root)
         .collect::<Vec<_>>();
+        drop(resolve_probe);
+        crate::bench_probe::note(|| {
+            format!(
+                "delete_model_subtree subtree_elements={} generation_roots={}",
+                subtree.len(),
+                roots.len()
+            )
+        });
         if roots.is_empty() {
             roots.push(requested_refno);
         }
@@ -256,22 +282,35 @@ impl AiosDBManager {
 
         // 墓碑按根、按同一个 `anc` 删几何行，删完就认不出这些已删构件了。
         let member_scope = [roots.as_slice(), &[requested_refno]].concat();
+        let members_probe = crate::bench_probe::stage("delete.deleted_members");
         let deleted_members = crate::data_interface::helper::deleted_geometry_members_under_on(
             &SUL_DB,
             &member_scope,
         )
         .await
         .map_err(|e| e.context(format!("collect deleted members under {requested_refno}")))?;
+        drop(members_probe);
+        crate::bench_probe::note(|| {
+            format!(
+                "delete_model_subtree member_scope={} deleted_members={}",
+                member_scope.len(),
+                deleted_members.len()
+            )
+        });
 
+        let removal_probe = crate::bench_probe::stage("delete.remove_subtree");
         let _removal = projection_removal::remove_subtree(RemovalRequest {
             subtrees: roots,
             lock_roots: lock_roots.clone(),
             tombstone: TombstoneSink::Database,
         })
         .await?;
+        drop(removal_probe);
         let mut cleanup = vec![requested_refno];
         cleanup.extend(deleted_members);
+        let relate_probe = crate::bench_probe::stage("delete.inst_relate_subtree");
         crate::data_interface::helper::delete_inst_relate_subtree(&cleanup, 300).await?;
+        drop(relate_probe);
 
         // 库里没有逐根凭证行可删（`gen_root` 退役，ADR-079）：这些根在进程内账本上的那一条摘掉，
         // 别让「上一版成了」的记录把刚删掉的几何当成还在。
@@ -331,7 +370,9 @@ impl AiosDBManager {
         static FLIGHTS: std::sync::OnceLock<
             super::generation_flight::Flights<OnDemandModelResult>,
         > = std::sync::OnceLock::new();
+        let identity_probe = crate::bench_probe::span("root.source_identity_before");
         let version = generation_source_identity(root).await?;
+        drop(identity_probe);
         let memory_scope = super::model_read_route::memory_only_scope();
         let key = format!(
             "{}|{}|{}|{}|{}|{:?}",
@@ -352,11 +393,14 @@ impl AiosDBManager {
                 None => work.await,
             }
         });
+        let flight_probe = crate::bench_probe::span("root.flight");
         let mut result = tokio::time::timeout(std::time::Duration::from_secs(110), future)
             .await
             .map_err(|_| ModelGenerationInProgress {
                 root_refno: root.to_pdms_str(),
             })??;
+        drop(flight_probe);
+        let _after_probe = crate::bench_probe::span("root.post_checks");
         // 两道后验失败都不是「正在后台生成」：生成已经完成，只是世界变了（源文件在生成期间前移）
         // 或判据说这根不算新。报成 `ModelGenerationInProgress` 会把这两种都藏在同一句 409 里
         // （2026-09-19 字典库会话位 0 那一桩就是这么被盖了一天）。
@@ -393,9 +437,12 @@ impl AiosDBManager {
         force: bool,
         align_rooms: bool,
     ) -> anyhow::Result<OnDemandModelResult> {
+        let rebuild_probe = crate::bench_probe::span("root.inner.reject_during_rebuild");
         crate::data_interface::model_rebuild::reject_ensure_during_rebuild(root).await?;
+        drop(rebuild_probe);
         let root_refno = root.to_pdms_str();
         let _guard = try_generation_root(&root_refno)?;
+        let cache_probe = crate::bench_probe::span("root.inner.cache_current");
 
         // 「只写内存」作用域（plan 2026-09-06 §8 R2）：这个库在 rocksdb 里还没准备好，模型面的
         // 状态只在进程内投影里——判「已可用」、数 renderable、都只问投影；durable pending 与
@@ -438,7 +485,9 @@ impl AiosDBManager {
                 && (durable_cache_allowed
                     || memory_root_current(root, SessionRule::NotBehind).await?)
         };
+        drop(cache_probe);
         if !force && cache_current {
+            let _probe = crate::bench_probe::span("root.inner.cached_counts");
             let counts = counts_with_durable_fallback(&[root], durable_cache_allowed).await?;
             let line_count = line_count_with_durable_fallback(&[root], durable_cache_allowed).await?;
             let status = if counts.renderable == 0 && line_count > 0 {
@@ -468,9 +517,12 @@ impl AiosDBManager {
         // `/model/generate` 都付一遍文件版本探针。范围请求会先对齐一次再把
         // `align_rooms` 传 false，同一请求不重复探针。
         if align_rooms {
+            let _probe = crate::bench_probe::span("root.inner.align_rooms");
             align_room_reference_before_generate(root).await;
         }
+        let generate_probe = crate::bench_probe::span("root.inner.generate_unit_model");
         generate_unit_model(self, &root_refno).await?;
+        drop(generate_probe);
 
         let counts = memory_counts(&[root]);
         let line_count = memory_line_count(&[root]);
@@ -573,12 +625,20 @@ impl AiosDBManager {
             // 根锁 / 库级锁，范围内有根正在生成就按「正在后台生成」回，不与它抢。
             // 连几何一起清（2026-10-22）：马上就重新生成，这片范围还在用的 `inst_geo` 行与 `.mesh`
             // 会被写回，旧键不留着占盘；单位几何与共享键的取舍见 `mesh_purge`。
+            let _probe = crate::bench_probe::stage("scope.clear");
             self.clear_model_scope(requested_refno, &roots, ClearGeometry::Purge)
                 .await?;
         }
         if roots.is_empty() {
             return self.ensure_model_generated(requested_refno, force).await;
         }
+        crate::bench_probe::note(|| {
+            format!(
+                "regenerate_scope refno={} roots={} force={force}",
+                requested_refno.to_pdms_str(),
+                roots.len()
+            )
+        });
 
         let root_count = roots.len();
         let root_refnos = roots.iter().map(|root| root.root).collect::<Vec<_>>();
@@ -597,6 +657,7 @@ impl AiosDBManager {
         let memory_only = crate::data_interface::model_read_route::memory_only_scope().is_some();
         let read_through = crate::options::data_face().is_read_through();
         let durable_cache_allowed = !read_through && crate::options::store_mode().is_durable();
+        let current_probe = crate::bench_probe::stage("scope.current_roots");
         let current_roots = if force {
             std::collections::HashSet::new()
         } else if memory_only || read_through {
@@ -640,6 +701,8 @@ impl AiosDBManager {
             )
             .await?
         };
+        drop(current_probe);
+        let loop_probe = crate::bench_probe::stage("scope.root_loop");
         for root in roots {
             // A scope can contain hundreds of delivery roots. Calling
             // `ensure_model_generated` for every cache hit would recount each
@@ -669,6 +732,7 @@ impl AiosDBManager {
                 continue;
             }
             if !rooms_aligned {
+                let _probe = crate::bench_probe::stage("scope.align_rooms");
                 align_room_reference_before_generate(root.root).await;
                 rooms_aligned = true;
             }
@@ -680,12 +744,25 @@ impl AiosDBManager {
                 Err(error) => tally.failed(requested_refno, &root, error, force),
             }
         }
+        drop(loop_probe);
         let (cached_root_count, generated_root_count, generated_root_refnos, failed_roots) =
             tally.into_counts(requested_refno, root_count)?;
 
+        let counts_probe = crate::bench_probe::stage("scope.counts");
         let counts = counts_with_durable_fallback(&root_refnos, durable_cache_allowed).await?;
+        drop(counts_probe);
+        let lines_probe = crate::bench_probe::stage("scope.line_count");
         let line_count =
             line_count_with_durable_fallback(&root_refnos, durable_cache_allowed).await?;
+        drop(lines_probe);
+        crate::bench_probe::note(|| {
+            format!(
+                "regenerate_scope done cached={cached_root_count} generated={generated_root_count} failed={} records={} lines={line_count}",
+                failed_roots.len(),
+                counts.renderable
+            )
+        });
+        crate::bench_probe::dump("regenerate_scope");
         let has_renderable = counts.renderable > 0 || line_count > 0;
         let status = if !has_renderable {
             OnDemandModelStatus::NoRenderableGeometry
@@ -1169,7 +1246,15 @@ async fn counts_with_durable_fallback(
         }
     }
     let mut durable_total = 0usize;
+    crate::bench_probe::note(|| {
+        format!(
+            "counts_with_durable_fallback roots={} cold_roots={}",
+            roots.len(),
+            cold_roots.len()
+        )
+    });
     for root in cold_roots {
+        let _probe = crate::bench_probe::span("counts.durable_count_per_root");
         durable_total += cached_durable_renderable_count(root).await?;
     }
     let total = ids.len() + durable_total;
@@ -1230,7 +1315,15 @@ async fn line_count_with_durable_fallback(
         }
     }
     let mut durable_total = 0usize;
+    crate::bench_probe::note(|| {
+        format!(
+            "line_count_with_durable_fallback roots={} cold_roots={}",
+            roots.len(),
+            cold.len()
+        )
+    });
     for parsed in cold {
+        let _probe = crate::bench_probe::span("counts.durable_line_count_per_root");
         durable_total += crate::fast_model::line_rows::durable_scope_line_count(
             &crate::data_interface::staging::active_data_db(),
             parsed,

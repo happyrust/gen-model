@@ -277,7 +277,9 @@ impl ModelRefreshPolicy {
         } else {
             generate_roots.as_slice()
         };
+        let dbnum_probe = crate::bench_probe::span("gen.dbnum_for_roots");
         let dbnum = E3dModelService::dbnum_for_roots(roots).await?;
+        drop(dbnum_probe);
         // memory 读源作用域（plan 2026-09-06 §8 R2）不等 ingest 初始化写者，也不把库当权威；发布目标另判：
         // ingest fallback 不走同步的逐根发布、就绪只看投影（`ProjectionOnly`），read-through 的 kv-mem
         // 是本进程正式 process store，仍走逐根模型行 + 房间边 + 回执事务。
@@ -314,6 +316,7 @@ impl ModelRefreshPolicy {
                 explicit_source.is_some()
             ),
         );
+        let service_probe = crate::bench_probe::span("gen.service_open");
         let service = match explicit_source {
             Some(source) => {
                 anyhow::ensure!(
@@ -335,10 +338,12 @@ impl ModelRefreshPolicy {
                 None => E3dModelService::from_current().await?,
             },
         };
+        drop(service_probe);
         diagnostic.stage(
             "model.geometry.begin",
             format!("dbnum={dbnum} roots={roots:?}"),
         );
+        let generate_probe = crate::bench_probe::span("gen.generate_and_persist_roots");
         let persisted = service
             .generate_and_persist_roots(
                 dbnum,
@@ -351,6 +356,7 @@ impl ModelRefreshPolicy {
                 diagnostic.finish(format!("geometry_failed dbnum={dbnum}: {error:#}"));
                 error
             })?;
+        drop(generate_probe);
         // `failed=0 failures=[]` 是这一行的常态，而「按设计不画」的那几根管就消失在这份
         // 常态里（2026-09-18 的 HBOR 探针：E3D 与本引擎同样不画，但只有 E3D 那边报得出来）。
         // 点名账非空时就挂在同一行上——查的人本来就在看它。
@@ -425,6 +431,7 @@ impl ModelRefreshPolicy {
             // 走按需 ensure 时属性面板也有目录属性可读。独立于模型发布事务，失败只 warning、不拦发布
             // （ADR-056 D1 的对偶：依赖块也不拦模型）。memory 路由不摄入属性/目录依赖；
             // read-through process store 只接模型行、房间边与根回执。
+            let dependency_probe = crate::bench_probe::span("gen.open_dependency_source");
             let dependency_source = if !memory_only
                 && !crate::options::data_face().is_read_through()
                 && crate::options::store_mode().is_durable()
@@ -443,6 +450,7 @@ impl ModelRefreshPolicy {
             } else {
                 None
             };
+            drop(dependency_probe);
             // 生成通过 ModelWriteBehind::publish 原子写内存并登记根。持久档到这里时只报告
             // memory=ready；后台再跨根合块写 RocksDB。非持久档仍在这里同步调用适配器。
             //
@@ -489,6 +497,7 @@ impl ModelRefreshPolicy {
                     persisted.visited_by_root.get(&refno),
                 ) {
                     let project = aios_core::get_db_option().project_name.clone();
+                    let _probe = crate::bench_probe::span("gen.cata_dependency_per_root");
                     match crate::data_interface::cata_dependency::persist_for_design_subtree(
                         &project, dbnum, set, visited,
                     )

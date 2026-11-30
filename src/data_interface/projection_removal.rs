@@ -80,10 +80,12 @@ pub(crate) async fn remove_subtree(request: RemovalRequest) -> anyhow::Result<Re
     }
     lock_roots.sort_unstable();
     lock_roots.dedup();
+    let locks_probe = crate::bench_probe::stage("remove.root_locks");
     let root_guards = lock_roots
         .iter()
         .map(|root| try_generation_root(root))
         .collect::<Result<Vec<_>, _>>()?;
+    drop(locks_probe);
 
     let mut nodes = request
         .subtrees
@@ -96,16 +98,30 @@ pub(crate) async fn remove_subtree(request: RemovalRequest) -> anyhow::Result<Re
     dbnums.sort_unstable();
     dbnums.dedup();
     let mut generation_guards = Vec::with_capacity(dbnums.len());
+    let generation_probe = crate::bench_probe::stage("remove.db_generation_lock");
     for dbnum in dbnums {
         generation_guards
             .push(crate::fast_model::e3d_model_service::lock_db_generation(dbnum).await);
     }
+    drop(generation_probe);
 
     let store = ModelMemoryStore::global();
     let scope = ProjectionScope::Current;
+    let closure_probe = crate::bench_probe::stage("remove.subtree_closure");
     let closure = store.subtree_closure(scope, &nodes);
+    drop(closure_probe);
     let mut affected_roots = closure.removed_roots.clone();
     affected_roots.extend(closure.outer_roots.iter().copied());
+    crate::bench_probe::note(|| {
+        format!(
+            "remove_subtree nodes={} records={} removed_roots={} outer_roots={}",
+            nodes.len(),
+            closure.records.len(),
+            closure.removed_roots.len(),
+            closure.outer_roots.len()
+        )
+    });
+    let tombstone_probe = crate::bench_probe::stage("remove.tombstone");
     match request.tombstone {
         TombstoneSink::Spool => {
             for node in &nodes {
@@ -118,6 +134,7 @@ pub(crate) async fn remove_subtree(request: RemovalRequest) -> anyhow::Result<Re
         }
         TombstoneSink::None => {}
     }
+    drop(tombstone_probe);
 
     let commit = ProjectionCommit {
         tube_branch_resets: tube_branches(closure.records.iter()),
@@ -129,15 +146,19 @@ pub(crate) async fn remove_subtree(request: RemovalRequest) -> anyhow::Result<Re
         ..Default::default()
     };
     // 投影里本来就没有这片就不发：写后台停收之后连空提交也回绝。
+    let publish_probe = crate::bench_probe::stage("remove.publish");
     if !commit.is_empty() {
         crate::fast_model::model_write_behind::publish(vec![commit])?;
     }
+    drop(publish_probe);
+    let retire_probe = crate::bench_probe::stage("remove.retire_roots");
     store.retire_roots(
         &RemovalAuthority(()),
         scope,
         &closure.removed_roots,
         &closure.outer_roots,
     );
+    drop(retire_probe);
     Ok(Removal {
         report: RemovalReport {
             removed_records: closure.records.len(),
@@ -238,13 +259,29 @@ async fn write_database_tombstone(
     records: &[ProjectedGeometry],
     affected_roots: &[RefNo],
 ) -> anyhow::Result<()> {
-    for node in nodes {
+    let started = std::time::Instant::now();
+    for (done, node) in nodes.iter().enumerate() {
+        let render_probe = crate::bench_probe::span("remove.tombstone.render");
         let tombstone = crate::fast_model::model_db_adapter::render_spooled_scope_deletion(
             *node,
             affected_roots,
             &tube_branches(records_under(records, *node)),
         );
+        drop(render_probe);
+        let query_probe = crate::bench_probe::span("remove.tombstone.query");
         aios_core::SUL_DB.query(tombstone).await?.check()?;
+        drop(query_probe);
+        // 每 50 笔报一次进度：卡住时看得出跑到第几个根。
+        if (done + 1) % 50 == 0 {
+            crate::bench_probe::note(|| {
+                format!(
+                    "tombstone progress {}/{} elapsed_ms={}",
+                    done + 1,
+                    nodes.len(),
+                    started.elapsed().as_millis()
+                )
+            });
+        }
     }
     Ok(())
 }
