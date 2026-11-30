@@ -408,5 +408,117 @@ http_get() { HTTP_STATUS=200; HTTP_ERROR=''; HTTP_BODY='{"version":"0.2.0","data
 service_health rs_server
 check 'rs-server 健康检查：连错数据库端口判不通过' 0 "$H_OK"
 
+# ─────────────────────────── pack-from-ci.sh 四件套组装与边界防护 ───────────────────────────
+
+CC_BIN=$(command -v cc || command -v gcc || command -v clang || true)
+if [[ -n "$CC_BIN" && "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]] && command -v python3 >/dev/null 2>&1; then
+    PFC_DIR="$WORK/pfc"
+    mkdir -p "$PFC_DIR/bins" "$PFC_DIR/res/surreal" "$PFC_DIR/schema/e3d31" \
+        "$PFC_DIR/web/pkg" "$PFC_DIR/web/virtual-hole" "$PFC_DIR/web/assets/config" \
+        "$PFC_DIR/www/incremental-demo" \
+        "$PFC_DIR/rs-res/surreal" "$PFC_DIR/rs-res/HOLE_RECORD" "$PFC_DIR/rs-res/metadata_archive" \
+        "$PFC_DIR/rs-assets/metadata" "$PFC_DIR/out"
+
+    mk_elf() {
+        local out="$1" msg="$2" extra="${3:-}"
+        cat >"$PFC_DIR/stub.c" <<EOF
+#include <stdio.h>
+static const char marker[] __attribute__((used)) = "$extra";
+int main(void) { puts("$msg"); return marker[0] == 127 ? 1 : 0; }
+EOF
+        "$CC_BIN" -O1 "$PFC_DIR/stub.c" -o "$out"
+    }
+    mk_elf "$PFC_DIR/bins/surreal" '2.1.4+20250317.45013fc9e for linux on x86_64'
+    mk_elf "$PFC_DIR/bins/aios-database" 'aios-database 0.1.57+g25eda94a1.1796009999 (release 0.1.57)'
+    mk_elf "$PFC_DIR/bins/nginx" 'nginx version: nginx/1.24.0'
+    mk_elf "$PFC_DIR/bins/rs-server" 'rs-server' 'rs-server-version=0.2.0\0rs-server-commit=e3aac120ad87120e803ccf739b0a5c73a8b86fe6\0'
+    mk_elf "$PFC_DIR/bins/deploy-dash-agent" 'deploy-dash-agent 0.1.9'
+    printf 'types {}\n' >"$PFC_DIR/bins/mime.types"
+
+    cat >"$PFC_DIR/DbOption.toml" <<'TOML'
+v_user = "root"
+v_password = "root"
+user = "mysql_u" # inline secret comment
+password = "mysql_p"
+puhua_database_user = "ph_u"
+puhua_database_password = "ph_p"
+project_name = "AvevaMarineSample"
+TOML
+    printf 'DEFINE FUNCTION fn::a() { RETURN 1; };\n' >"$PFC_DIR/res/surreal/common.surql"
+    printf 'xlsx\n' >"$PFC_DIR/res/ssc_level.xlsx"
+    printf 'xlsx\n' >"$PFC_DIR/res/专业分类.xlsx"
+    printf '{"schema":"e3d31"}\n' >"$PFC_DIR/schema/e3d31/manifest.json"
+
+    printf '<html>plant-ui</html>\n' >"$PFC_DIR/web/index.html"
+    printf '{"static":"bad"}\n' >"$PFC_DIR/web/config.json"
+    printf '{"example":"bad"}\n' >"$PFC_DIR/web/config.example.json"
+    printf 'local\n' >"$PFC_DIR/web/assets/config/dev.json"
+    printf '// js\n' >"$PFC_DIR/web/pkg/rs-plant.js"
+    printf 'wasm-without-field\n' >"$PFC_DIR/web/pkg/rs-plant_bg.wasm"
+    printf '// hole\n' >"$PFC_DIR/web/virtual-hole/worker.js"
+
+    printf '<html>p3w</html>\n' >"$PFC_DIR/www/index.html"
+    printf 'demo\n' >"$PFC_DIR/www/dimension-perf.html"
+    printf 'demo\n' >"$PFC_DIR/www/incremental-demo/a.js"
+
+    printf 'DEFINE FUNCTION fn::a() { RETURN 0; };\n' >"$PFC_DIR/rs-res/surreal/common.surql"
+    printf '{"hole":1}\n' >"$PFC_DIR/rs-res/HOLE_RECORD/leak.json"
+    printf 'old\n' >"$PFC_DIR/rs-res/metadata_archive/old.bin"
+    printf '<html>meta</html>\n' >"$PFC_DIR/rs-assets/metadata/index.html"
+
+    pfc_common=(
+        --surreal "$PFC_DIR/bins/surreal"
+        --backend "$PFC_DIR/bins/aios-database"
+        --nginx "$PFC_DIR/bins/nginx"
+        --mime "$PFC_DIR/bins/mime.types"
+        --jq "$JQ"
+        --rs-server "$PFC_DIR/bins/rs-server"
+        --rs-server-resource "$PFC_DIR/rs-res"
+        --rs-server-assets "$PFC_DIR/rs-assets"
+        --agent "$PFC_DIR/bins/deploy-dash-agent"
+        --dboption "$PFC_DIR/DbOption.toml"
+        --resource-dir "$PFC_DIR/res"
+        --schema-dir "$PFC_DIR/schema"
+        --web-dir "$PFC_DIR/web"
+        --www-dir "$PFC_DIR/www"
+        --web-version 0.2.13
+        --web-commit 42af59c0
+        --plant-ui-commit b26eb0479
+        --label unit-r14
+        --out "$PFC_DIR/out"
+    )
+
+    OUT=$(bash "$HERE/../pack-from-ci.sh" "${pfc_common[@]}" 2>&1); CODE=$?
+    check 'pack-from-ci：共享 .surql 不一致且未加 --sync-surql 时退出码 2' 2 "$CODE"
+    contains 'pack-from-ci：点名不一致的 .surql 文件' 'common.surql' "$OUT"
+
+    OUT=$(bash "$HERE/../pack-from-ci.sh" "${pfc_common[@]}" --sync-surql 2>&1); CODE=$?
+    check 'pack-from-ci：plant-ui wasm 不含 assets_url 时退出码 2' 2 "$CODE"
+    contains 'pack-from-ci：提示 assets_url 缺失' 'assets_url' "$OUT"
+
+    printf 'wasm-with-assets_url-support\n' >"$PFC_DIR/web/pkg/rs-plant_bg.wasm"
+    cp "$PFC_DIR/DbOption.toml" "$PFC_DIR/DbOption.leak.toml"
+    printf 'custom_api_token = "should-not-ship"\n' >>"$PFC_DIR/DbOption.leak.toml"
+    OUT=$(bash "$HERE/../pack-from-ci.sh" "${pfc_common[@]}" --dboption "$PFC_DIR/DbOption.leak.toml" --sync-surql 2>&1); CODE=$?
+    check 'pack-from-ci：DbOption 残留未知口令/令牌键时退出码 2' 2 "$CODE"
+    contains 'pack-from-ci：报告残留敏感键名' 'custom_api_token' "$OUT"
+
+    OUT=$(bash "$HERE/../pack-from-ci.sh" "${pfc_common[@]}" --sync-surql 2>&1); CODE=$?
+    check 'pack-from-ci：四件套正常打包退出码 0' 0 "$CODE"
+    PFC_PKG="$PFC_DIR/out/plant3d-web-offline-v0.2.13-backend-v0.1.57-unit-r14-linux-x86_64"
+    check 'pack-from-ci：从二进制提取 rs-server 版本与提交号' '0.2.0|e3aac120ad87120e803ccf739b0a5c73a8b86fe6' \
+        "$("$JQ" -r '.components[] | select(.id == "rs-server") | "\(.version)|\(.commit)"' "$PFC_PKG.release.json")"
+    check 'pack-from-ci：default_ports 含 rs_server 9098' '9098' \
+        "$("$JQ" -r '.default_ports.rs_server' "$PFC_PKG.release.json")"
+    check 'pack-from-ci：stack.default.toml 启用 bin/rs-server 默认路径' 1 \
+        "$(grep -c '^exe = "bin/rs-server"$' "$PFC_PKG/stack.default.toml" || true)"
+    check 'pack-from-ci：DbOption 清空口令并剥除行尾注释' 'password = ""' \
+        "$(grep '^password =' "$PFC_PKG/config/DbOption.factory.toml")"
+    check 'pack-from-ci：剔除 web/config.json 与 HOLE_RECORD/*.json 及 www 演示页' 'no|no|no' \
+        "$([[ -e "$PFC_PKG/web/config.json" ]] && echo yes || echo no)|$([[ -e "$PFC_PKG/rs-server/resource/HOLE_RECORD/leak.json" ]] && echo yes || echo no)|$([[ -e "$PFC_PKG/www/dimension-perf.html" ]] && echo yes || echo no)"
+    ( cd "$PFC_PKG" && "$JQ" -r '.files[] | "\(.sha256)  \(.path)"' release.json | sha256sum --check --quiet )
+    check 'pack-from-ci：包内全部文件 SHA-256 与 release.json 一致' 0 "$?"
+fi
+
 printf '\n%s\n' "测了 $(( passed + failed )) 项：过 $passed，没过 $failed。"
 (( failed == 0 ))
