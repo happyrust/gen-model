@@ -216,7 +216,9 @@ cavalier_contours = { git = "https://gitee.com/happydpc/cavalier_contours" }
 earcutr = "0.4.3"
 
 # ADR-029：设计布尔走本地 manifold-csg（不经 aios-core 的旧 manifold-sys）。
-manifold-csg = { git = "https://github.com/zmerlynn/manifold-csg", rev = "2233c5a1162eba981e3f43efcd39a6bc25581335", optional = true }
+# 不开缺省的 `parallel`（Manifold 连 TBB）：根与根已经在几何并发闸里并发算，库内再起一池线程就是 ADR-041 第 3 条要消灭的
+# 「两层各限各的」（实测见 changelog 2026-12-01）。cargo 的特性是合并的，vendor/e3d-model 那一头的同名依赖要一起关才生效。
+manifold-csg = { git = "https://github.com/zmerlynn/manifold-csg", rev = "2233c5a1162eba981e3f43efcd39a6bc25581335", optional = true, default-features = false }
 serde_with = { version = "3.9.0", features = ["macros"] }
 rayon = "1.10.0"
 # 几何并发闸默认额度 = 物理核数（specs/023 / ADR-041 第 3 条）；
