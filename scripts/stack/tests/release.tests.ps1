@@ -535,3 +535,34 @@ Test '部署工具打包：未配置保持服务包旧布局；配置 deploy_das
     Assert-True ($null -ne $compAgent -and $compAgent.sha256 -eq $agentHash) 'components 自动补入 deploy-agent 指纹'
     Assert-True ($null -ne $compDash -and $compDash.sha256 -eq $dashHash) 'components 自动补入 deploy-dash 指纹'
 }
+
+Test '异地协同的 broker：没给 mosquitto_dir 时说明第 8 节和 release.json 写明不带中继程序；给了就带上 bin\mosquitto 并记进部件表' {
+    $fake = New-FakeRelease
+    $r = Invoke-Release $fake
+    Assert-Equal 0 $r.Code "没给 mosquitto_dir：照样出包（$($r.Text)）"
+    Assert-Equal 0 @(Get-StageFiles $r.Stage | Where-Object { $_ -like 'bin/mosquitto/*' }).Count '包里没有 bin/mosquitto'
+    Assert-True ($r.Manifest.checks.collab_broker.bundled -eq $false) 'release.json 里记着没带'
+    Assert-Match ([string]$r.Manifest.checks.collab_broker.note) '这个包不带中继程序' 'release.json 里有那句话'
+    $doc = [System.IO.File]::ReadAllText((Join-Path $r.Stage 'README.txt'), [System.Text.Encoding]::UTF8)
+    Assert-Match $doc '3\. 这个包不带中继程序' '说明第 8 节接着已知问题写明不带中继程序'
+    Assert-Equal 2 @($r.Manifest.known_issues).Count 'release.json 的 known_issues 仍是说明文件里写的那两条'
+
+    $with = New-FakeRelease
+    $mdir = Join-Path $with.Src 'mosquitto'
+    foreach ($n in 'mosquitto.exe', 'mosquitto_passwd.exe', 'mosquitto.dll', 'epl-v20', 'edl-v10', 'Uninstall.exe', 'other.txt') { Write-TestFile (Join-Path $mdir $n) "fake $n" }
+    $with.Spec.sources['mosquitto_dir'] = $mdir
+    $r2 = Invoke-Release $with
+    Assert-Equal 0 $r2.Code "给了 mosquitto_dir：退出码（$($r2.Text)）"
+    $files2 = Get-StageFiles $r2.Stage
+    foreach ($must in 'bin/mosquitto/mosquitto.exe', 'bin/mosquitto/mosquitto_passwd.exe', 'bin/mosquitto/mosquitto.dll', 'bin/mosquitto/epl-v20', 'bin/mosquitto/edl-v10') {
+        Assert-True ($files2 -contains $must) "带了 $must"
+    }
+    Assert-True ($files2 -notcontains 'bin/mosquitto/Uninstall.exe') '卸载程序不带'
+    Assert-True ($files2 -notcontains 'bin/mosquitto/other.txt') '别的文件不带'
+    $comp = @($r2.Manifest.components | Where-Object { $_.id -eq 'mosquitto' })
+    Assert-Equal 1 $comp.Count '部件表里有 mosquitto'
+    Assert-Equal 'bin/mosquitto/mosquitto.exe' $comp[0].path '部件表里记的是 bin/mosquitto/mosquitto.exe'
+    Assert-True ($r2.Manifest.checks.collab_broker.bundled -eq $true) 'release.json 里记着带了'
+    $doc2 = [System.IO.File]::ReadAllText((Join-Path $r2.Stage 'README.txt'), [System.Text.Encoding]::UTF8)
+    Assert-NotMatch $doc2 '这个包不带中继程序' '带了就不写那一条'
+}
