@@ -40,6 +40,8 @@ interface Seen { who: string; method: string; path: string; body: string }
 let seen: Seen[] = [];
 /** 两个站点是不是已经在组里 */
 let grouped = false;
+/** 模拟服务端上最新的组定义（PUT /collab/group 后更新，peers.total 跟着成员数减 1） */
+let currentGroup: typeof GROUP = GROUP;
 /** 个别用例改某个请求的答复；返回 undefined 就按缺省的答，抛错就是服务器报错 */
 let override: (s: Seen) => unknown = () => undefined;
 
@@ -48,6 +50,13 @@ function answer(s: Seen): unknown {
   const local = s.who === '本机';
   const p = s.path;
   const pre = local ? '/v1' : '/v1/sites/PLANT-B';
+  if (s.method === 'PUT' && p === pre + '/collab/group' && s.body) {
+    try {
+      const parsed = JSON.parse(s.body);
+      if (parsed && parsed.group) currentGroup = parsed.group;
+    } catch { /* ignore */ }
+    return {};
+  }
   if (s.method === 'GET') {
     if (p === '/v1/info') return { name: local ? '甲' : '乙', caps: local ? ['collab.v1', 'broker.v1'] : ['collab.v1', 'collab.activity.v1'] };
     if (p.startsWith('/v1/broker/status')) return { installed: true, running: grouped, port_owner: null, firewall: { command: FW } };
@@ -59,8 +68,8 @@ function answer(s: Seen): unknown {
       };
     }
     if (p === pre + '/collab/config') return grouped ? { config: { group_id: 'scb' } } : {};
-    if (p === pre + '/collab/group') return grouped ? { group: GROUP } : {};
-    if (p === pre + '/collab/peers') return { total: 1, warnings: [], items: [] };
+    if (p === pre + '/collab/group') return grouped ? { group: currentGroup } : {};
+    if (p === pre + '/collab/peers') return { total: Math.max(0, (currentGroup.members || []).length - 1), warnings: [], items: [] };
     if (p.startsWith(pre + '/collab/inbox?')) return { items: [] };
     if (p.startsWith(pre + '/collab/activity?')) return { location: local ? 'site-a' : 'site-b', queued: 0, in_flight: null, published: [], landed: [] };
     if (p === pre + '/collab/doctor') return { checks: [{ name: 'broker', status: 'ok' }], latency_ms: 12 };
@@ -113,6 +122,7 @@ function setup(prepare?: () => void) {
 beforeEach(() => {
   seen = [];
   grouped = false;
+  currentGroup = GROUP;
   override = () => undefined;
   vi.stubGlobal('fetch', async (url: string, o: RequestInit = {}) => {
     const m = /^https?:\/\/[^/]+/.exec(url);
@@ -479,6 +489,49 @@ describe('组上的操作和操作弹窗', () => {
     const doc = JSON.parse(seen.find((x) => x.who === '本机' && x.path === '/v1/collab/group')!.body);
     expect(doc.group.rev + '|' + doc.group.members.map((m: { location: string }) => m.location).join(',') + '|' + doc.expect_rev).toBe('3|site-a|2');
     expect(toasts[0]).toBe('ok:已移出');
+  });
+  it('移出 site-b 并勾着轮换（#447）：被移出站点只有停止、删配置、删组定义三条写请求，轮换只发给中继和剩余成员', async () => {
+    const { c, page } = await toStatus();
+    await c.onAct('remove', { member: KEY_B });
+    expect(page.op.removeRotate).toBe(true);
+    await c.opOk();
+    await flush();
+    expect(writesOf(OTHER)).toEqual([
+      'POST /v1/sites/PLANT-B/collab/stop',
+      'DELETE /v1/sites/PLANT-B/collab/config',
+      'DELETE /v1/sites/PLANT-B/collab/group'
+    ]);
+    expect(writesOf('本机')).toEqual([
+      'PUT /v1/collab/group',
+      'PUT /v1/broker/accounts',
+      'PUT /v1/collab/config',
+      'POST /v1/collab/activate'
+    ]);
+  });
+  it('移出唯一持有自有库的成员并轮换（#447 三站/只收不发场景）：剩余只收不发成员照常轮换，被移出成员不再收写请求', async () => {
+    const groupOnlyBOwns = {
+      ...GROUP,
+      members: [
+        { ...GROUP.members[0], location_dbs: [] },
+        { ...GROUP.members[1], location_dbs: [1112] }
+      ]
+    };
+    override = (s) => (s.method === 'GET' && s.path.endsWith('/collab/group') ? { group: groupOnlyBOwns } : undefined);
+    const { c } = await toStatus();
+    await c.onAct('remove', { member: KEY_B });
+    await c.opOk();
+    await flush();
+    expect(writesOf(OTHER)).toEqual([
+      'POST /v1/sites/PLANT-B/collab/stop',
+      'DELETE /v1/sites/PLANT-B/collab/config',
+      'DELETE /v1/sites/PLANT-B/collab/group'
+    ]);
+    expect(writesOf('本机')).toEqual([
+      'PUT /v1/collab/group',
+      'PUT /v1/broker/accounts',
+      'PUT /v1/collab/config',
+      'POST /v1/collab/activate'
+    ]);
   });
   it('移出时不勾「移出后轮换」：移完弹一条常驻提示建议轮换，重读列表', async () => {
     const { c, toasts, page } = await toStatus();

@@ -368,7 +368,7 @@ THE SOFTWARE.
 <title>AIOS 部署面板 · Web Dashboard</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23171717'/%3E%3Cpath d='M16 8 7 12.5l9 4.5 9-4.5L16 8ZM7 19.5l9 4.5 9-4.5M7 16l9 4.5 9-4.5' fill='none' stroke='%23fafafa' stroke-width='2' stroke-linejoin='round' stroke-linecap='round'/%3E%3C/svg%3E">
 <script>try{if(localStorage.getItem('aios_dash_theme')==='dark')document.documentElement.classList.add('dark');}catch(_){}</script>
-  <script type="module" crossorigin>// node_modules/@vue/shared/dist/shared.esm-bundler.js
+  <script type="module" crossorigin>// ../../../../gen-model-ubuntu-merge/tools/deploy-dash/web-vue/node_modules/@vue/shared/dist/shared.esm-bundler.js
 /**
 * @vue/shared v3.5.46
 * (c) 2018-present Yuxi (Evan) You and Vue contributors
@@ -595,7 +595,7 @@ var stringifySymbol = (v, i = "") => {
 	var _a;
 	return isSymbol(v) ? `Symbol(${(_a = v.description) != null ? _a : i})` : v;
 };
-// node_modules/@vue/reactivity/dist/reactivity.esm-bundler.js
+// ../../../../gen-model-ubuntu-merge/tools/deploy-dash/web-vue/node_modules/@vue/reactivity/dist/reactivity.esm-bundler.js
 /**
 * @vue/reactivity v3.5.46
 * (c) 2018-present Yuxi (Evan) You and Vue contributors
@@ -1971,7 +1971,7 @@ function traverse(value, depth = Infinity, seen) {
 	}
 	return value;
 }
-// node_modules/@vue/runtime-core/dist/runtime-core.esm-bundler.js
+// ../../../../gen-model-ubuntu-merge/tools/deploy-dash/web-vue/node_modules/@vue/runtime-core/dist/runtime-core.esm-bundler.js
 /**
 * @vue/runtime-core v3.5.46
 * (c) 2018-present Yuxi (Evan) You and Vue contributors
@@ -4375,7 +4375,7 @@ function isMemoSame(cached, memo) {
 	return true;
 }
 var version$1 = "3.5.46";
-// node_modules/@vue/runtime-dom/dist/runtime-dom.esm-bundler.js
+// ../../../../gen-model-ubuntu-merge/tools/deploy-dash/web-vue/node_modules/@vue/runtime-dom/dist/runtime-dom.esm-bundler.js
 /**
 * @vue/runtime-dom v3.5.46
 * (c) 2018-present Yuxi (Evan) You and Vue contributors
@@ -4800,7 +4800,7 @@ function normalizeContainer(container) {
 	if (isString(container)) return document.querySelector(container);
 	return container;
 }
-// node_modules/pinia/dist/pinia.js
+// ../../../../gen-model-ubuntu-merge/tools/deploy-dash/web-vue/node_modules/pinia/dist/pinia.js
 /*!
 * pinia v4.1.0
 * (c) 2026 Eduardo San Martin Morote
@@ -16280,13 +16280,14 @@ function collabMemberName(members, index) {
 function validateCollabPlan(plan) {
 	const errors = [];
 	const members = plan && Array.isArray(plan.members) ? plan.members : [];
+	const rotating = !!(plan && plan.mode === "rotate");
 	if (!collabIdOk(String(plan && plan.group_id || "").trim())) errors.push({
 		rule: "group_id",
 		message: "组标识要以字母或数字开头，最长 32 个字符，只能含字母、数字、下划线和连字符"
 	});
-	if (members.length < 2) errors.push({
+	if (members.length < (rotating ? 1 : 2)) errors.push({
 		rule: "member_count",
-		message: "至少勾选 2 个成员"
+		message: rotating ? "至少需要 1 个成员" : "至少勾选 2 个成员"
 	});
 	const seenLoc = /* @__PURE__ */ new Map();
 	for (let i = 0; i < members.length; i++) {
@@ -16354,7 +16355,7 @@ function validateCollabPlan(plan) {
 			});
 		}
 	}
-	if (members.length && !members.some((m) => collabDbList(m && m.location_dbs).length > 0)) errors.push({
+	if (!rotating && members.length && !members.some((m) => collabDbList(m && m.location_dbs).length > 0)) errors.push({
 		rule: "no_owned",
 		message: "至少一个成员要有自有库，不能全组只收不发"
 	});
@@ -18953,6 +18954,7 @@ var useCollabStore = defineStore("collab", () => {
 		op: emptyOp()
 	});
 	let secrets = null;
+	let lastDeployPlan = null;
 	let replayTimers = [];
 	/** 重画的次数：视图读状态时依赖它 */
 	const paint = /* @__PURE__ */ ref(0);
@@ -19417,6 +19419,7 @@ var useCollabStore = defineStore("collab", () => {
 		s.result = null;
 		s.converge = null;
 		s.live = "正在下发…";
+		lastDeployPlan = plan;
 		if (s.draft) s.draft._plan = plan;
 		render();
 		let result = null;
@@ -19444,7 +19447,7 @@ var useCollabStore = defineStore("collab", () => {
 		await startDeploy(planFromDraft());
 	}
 	function retryFrom(act, memberKey) {
-		const plan = s.draft && s.draft._plan;
+		const plan = s.draft && s.draft._plan || lastDeployPlan;
 		if (!plan || !s.result || !secrets) {
 			rotate();
 			return;
@@ -19820,8 +19823,8 @@ var useCollabStore = defineStore("collab", () => {
 		s.busy = false;
 		return result;
 	}
-	async function rotate(skipConfirm) {
-		const plan = s.draft && s.draft._plan || statusPlan();
+	async function rotate(skipConfirm, explicitPlan) {
+		const plan = explicitPlan || s.draft && s.draft._plan || statusPlan();
 		if (!plan) return;
 		if (!skipConfirm) {
 			opOpenRotate();
@@ -19866,17 +19869,27 @@ var useCollabStore = defineStore("collab", () => {
 		const result = await runOpList(collabRemoveSteps(plan, memberKey), runPlan);
 		if (!result) return;
 		ui.toast(result.ok ? "已移出" : "移出没全部做成", result.ok ? "ok" : "bad");
-		if (result.ok && rotateAfter) {
-			await rotate(true);
-			return;
+		if (result.ok) {
+			s.draft = null;
+			lastDeployPlan = null;
+			if (rotateAfter) {
+				const rotatePlan = Object.assign({}, reduced, {
+					groupDoc: doc,
+					plannedRev: doc.rev
+				});
+				s.epoch += 1;
+				await refreshFleet();
+				await rotate(true, rotatePlan);
+				return;
+			}
+			ui.toast("建议轮换密钥。", "warn", {
+				actionLabel: "轮换密钥",
+				onAction: function() {
+					rotate();
+				},
+				sticky: true
+			});
 		}
-		if (result.ok) ui.toast("建议轮换密钥。", "warn", {
-			actionLabel: "轮换密钥",
-			onAction: function() {
-				rotate();
-			},
-			sticky: true
-		});
 		s.epoch += 1;
 		await refreshFleet();
 		if (s.stage === "status") refreshStatus();
@@ -19893,6 +19906,7 @@ var useCollabStore = defineStore("collab", () => {
 		if (!result) return;
 		ui.toast(result.ok ? "组已解散" : "解散没全部做成", result.ok ? "ok" : "bad");
 		secrets = null;
+		lastDeployPlan = null;
 		s.stage = "list";
 		s.memberOpen = "";
 		s.topoSel = "";
@@ -20146,6 +20160,7 @@ var useCollabStore = defineStore("collab", () => {
 			s.stage = "list";
 			s.draft = null;
 			secrets = null;
+			lastDeployPlan = null;
 			s.memberOpen = "";
 			s.topoSel = "";
 			render();
@@ -29619,7 +29634,7 @@ var DbResultPane_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// node_modules/@marijn/find-cluster-break/src/index.js
+// ../../../../gen-model-ubuntu-merge/tools/deploy-dash/web-vue/node_modules/@marijn/find-cluster-break/src/index.js
 var rangeFrom = [];
 var rangeTo = [];
 (() => {
@@ -29689,7 +29704,7 @@ function surrogateHigh$1(ch) {
 function codePointSize$1(code) {
 	return code < 65536 ? 1 : 2;
 }
-// node_modules/@codemirror/state/dist/index.js
+// ../../../../gen-model-ubuntu-merge/tools/deploy-dash/web-vue/node_modules/@codemirror/state/dist/index.js
 /**
 The data structure for documents. @nonabstract
 */
@@ -33102,7 +33117,7 @@ function findColumn(string, col, tabSize, strict) {
 	}
 	return strict === true ? -1 : string.length;
 }
-// node_modules/style-mod/src/style-mod.js
+// ../../../../gen-model-ubuntu-merge/tools/deploy-dash/web-vue/node_modules/style-mod/src/style-mod.js
 var C = "ͼ";
 var COUNT = typeof Symbol == "undefined" ? "__ͼ" : Symbol.for(C);
 var SET = typeof Symbol == "undefined" ? "__styleSet" + Math.floor(Math.random() * 1e8) : Symbol("styleSet");
@@ -33219,7 +33234,7 @@ var StyleSet = class {
 		if (this.styleTag && this.styleTag.getAttribute("nonce") != nonce) this.styleTag.setAttribute("nonce", nonce);
 	}
 };
-// node_modules/w3c-keyname/index.js
+// ../../../../gen-model-ubuntu-merge/tools/deploy-dash/web-vue/node_modules/w3c-keyname/index.js
 var base = {
 	8: "Backspace",
 	9: "Tab",
@@ -33319,7 +33334,7 @@ function keyName(event) {
 	if (name == "Down") name = "ArrowDown";
 	return name;
 }
-// node_modules/crelt/index.js
+// ../../../../gen-model-ubuntu-merge/tools/deploy-dash/web-vue/node_modules/crelt/index.js
 function crelt() {
 	var elt = arguments[0];
 	if (typeof elt == "string") elt = document.createElement(elt);
@@ -33341,7 +33356,7 @@ function add$1(elt, child) {
 	else if (Array.isArray(child)) for (var i = 0; i < child.length; i++) add$1(elt, child[i]);
 	else throw new RangeError("Unsupported child node: " + child);
 }
-// node_modules/@codemirror/view/dist/index.js
+// ../../../../gen-model-ubuntu-merge/tools/deploy-dash/web-vue/node_modules/@codemirror/view/dist/index.js
 var nav = typeof navigator != "undefined" ? navigator : {
 	userAgent: "",
 	vendor: "",
@@ -42615,7 +42630,7 @@ line](https://codemirror.net/6/docs/ref/#view.highlightActiveLine).
 function highlightActiveLineGutter() {
 	return activeLineGutterHighlighter;
 }
-// node_modules/@lezer/common/dist/index.js
+// ../../../../gen-model-ubuntu-merge/tools/deploy-dash/web-vue/node_modules/@lezer/common/dist/index.js
 /**
 The default maximum length of a `TreeBuffer` node.
 */
@@ -44149,7 +44164,7 @@ var StringInput = class {
 	}
 };
 new NodeProp({ perNode: true });
-// node_modules/@lezer/highlight/dist/index.js
+// ../../../../gen-model-ubuntu-merge/tools/deploy-dash/web-vue/node_modules/@lezer/highlight/dist/index.js
 var nextTagID = 0;
 /**
 Highlighting tags are markers that denote a highlighting category.
@@ -45021,7 +45036,7 @@ tagHighlighter([
 		class: "tok-punctuation"
 	}
 ]);
-// node_modules/@codemirror/language/dist/index.js
+// ../../../../gen-model-ubuntu-merge/tools/deploy-dash/web-vue/node_modules/@codemirror/language/dist/index.js
 var _a;
 /**
 Node prop stored in a parser's top syntax node to provide the
@@ -46248,7 +46263,7 @@ function createTokenType(extra, tagStr) {
 	return type.id;
 }
 Direction.RTL, Direction.LTR;
-// node_modules/@codemirror/autocomplete/dist/index.js
+// ../../../../gen-model-ubuntu-merge/tools/deploy-dash/web-vue/node_modules/@codemirror/autocomplete/dist/index.js
 /**
 An instance of this is passed to completion source functions.
 */
@@ -47726,7 +47741,7 @@ var completionKeymap = [
 	}
 ];
 var completionKeymapExt = /*@__PURE__*/ Prec.highest(/*@__PURE__*/ keymap.computeN([completionConfig], (state) => state.facet(completionConfig).defaultKeymap ? [completionKeymap] : []));
-// node_modules/@codemirror/commands/dist/index.js
+// ../../../../gen-model-ubuntu-merge/tools/deploy-dash/web-vue/node_modules/@codemirror/commands/dist/index.js
 /**
 Comment or uncomment the current selection. Will use line comments
 if available, otherwise falling back to block comments.
@@ -49449,7 +49464,7 @@ var indentWithTab = {
 	run: indentMore,
 	shift: indentLess
 };
-// node_modules/@codemirror/search/dist/index.js
+// ../../../../gen-model-ubuntu-merge/tools/deploy-dash/web-vue/node_modules/@codemirror/search/dist/index.js
 var basicNormalize = typeof String.prototype.normalize == "function" ? (x) => x.normalize("NFKD") : (x) => x;
 /**
 A search cursor provides an iterator over text matches in a
@@ -50597,7 +50612,7 @@ var searchExtensions = [
 	/*@__PURE__*/ Prec.low(searchHighlighter),
 	baseTheme
 ];
-// node_modules/@lezer/lr/dist/index.js
+// ../../../../gen-model-ubuntu-merge/tools/deploy-dash/web-vue/node_modules/@lezer/lr/dist/index.js
 /**
 A parse stack. These are used internally by the parser to track
 parsing progress. They also provide some properties and methods
@@ -52074,7 +52089,7 @@ function getSpecializer(spec) {
 	}
 	return spec.get;
 }
-// node_modules/@surrealdb/lezer/dist/index.js
+// ../../../../gen-model-ubuntu-merge/tools/deploy-dash/web-vue/node_modules/@surrealdb/lezer/dist/index.js
 var objectOpen = 1;
 var Version = 2;
 var rangeOp = 3;

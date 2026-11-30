@@ -101,9 +101,10 @@ function collabMemberName(members, index) {
 function validateCollabPlan(plan) {
   const errors = [];
   const members = (plan && Array.isArray(plan.members)) ? plan.members : [];
+  const rotating = !!(plan && plan.mode === 'rotate');
   const gid = String((plan && plan.group_id) || '').trim();
   if (!collabIdOk(gid)) errors.push({ rule: 'group_id', message: '组标识要以字母或数字开头，最长 32 个字符，只能含字母、数字、下划线和连字符' });
-  if (members.length < 2) errors.push({ rule: 'member_count', message: '至少勾选 2 个成员' });
+  if (members.length < (rotating ? 1 : 2)) errors.push({ rule: 'member_count', message: rotating ? '至少需要 1 个成员' : '至少勾选 2 个成员' });
   const seenLoc = new Map();
   for (let i = 0; i < members.length; i++) {
     const m = members[i] || {};
@@ -132,7 +133,7 @@ function validateCollabPlan(plan) {
       if (overlap.length) errors.push({ rule: 'db_overlap', a: i, b: j, dbnums: overlap, message: '「' + collabMemberName(members, i) + '」和「' + collabMemberName(members, j) + '」的自有库重叠：' + overlap.join('、') });
     }
   }
-  if (members.length && !members.some(m => collabDbList(m && m.location_dbs).length > 0)) errors.push({ rule: 'no_owned', message: '至少一个成员要有自有库，不能全组只收不发' });
+  if (!rotating && members.length && !members.some(m => collabDbList(m && m.location_dbs).length > 0)) errors.push({ rule: 'no_owned', message: '至少一个成员要有自有库，不能全组只收不发' });
   if (members.length) {
     const want = collabCodeKey(plan && plan.project_code);
     let first = '';
