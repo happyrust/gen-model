@@ -877,10 +877,74 @@ public static class StackConsoleCtrl {
 }
 '@
 
+# 把 35 行 C# 辅助类按 PowerShell 版本（Desktop 5.1 / Core 7）与源码哈希缓存成 DLL：
+# Windows PowerShell 5.1 每次调 Add-Type -TypeDefinition 都会现起 csc.exe 并触发实时查杀，
+# 忙机上单次可达 30–40 秒（#467）；复用已编好的 DLL 后加载只需毫秒级。
+function Ensure-StackCtrlAssembly([string]$CacheDir = '') {
+    $dir = $CacheDir
+    if (-not $dir) { $dir = [System.IO.Path]::GetTempPath() }
+    $edition = 'Desktop'
+    if ($PSVersionTable -and $PSVersionTable.PSEdition) { $edition = "$($PSVersionTable.PSEdition)" }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($script:CtrlSource)
+        $hashBytes = $sha.ComputeHash($bytes)
+        $hash = ([System.BitConverter]::ToString($hashBytes) -replace '-', '').ToLowerInvariant().Substring(0, 12)
+    } finally {
+        $sha.Dispose()
+    }
+    $dllPath = Join-Path $dir ("stack-ctrl-$edition-$hash.dll")
+    try {
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
+            [void](New-Item -ItemType Directory -Path $dir -Force)
+        }
+        if (-not (Test-Path -LiteralPath $dllPath -PathType Leaf)) {
+            $tmpDll = Join-Path $dir ("stack-ctrl-$edition-$hash.$PID.tmp.dll")
+            try {
+                Add-Type -TypeDefinition $script:CtrlSource -OutputAssembly $tmpDll -ErrorAction Stop
+                if (-not (Test-Path -LiteralPath $dllPath -PathType Leaf)) {
+                    Move-Item -LiteralPath $tmpDll -Destination $dllPath -ErrorAction SilentlyContinue
+                }
+            } finally {
+                if (Test-Path -LiteralPath $tmpDll -PathType Leaf) {
+                    Remove-Item -LiteralPath $tmpDll -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+        if (Test-Path -LiteralPath $dllPath -PathType Leaf) {
+            if (-not ('StackConsoleCtrl' -as [type])) {
+                Add-Type -Path $dllPath -ErrorAction Stop
+            }
+            return $dllPath
+        }
+    } catch {
+        # 缓存目录不可写或被占用时回落到内存现编，不丢原有功能。
+    }
+    if (-not ('StackConsoleCtrl' -as [type])) {
+        Add-Type -TypeDefinition $script:CtrlSource -ErrorAction Stop
+    }
+    return ''
+}
+
+function Write-CtrlStage([string]$Stage) {
+    try { [Console]::Error.WriteLine("[ctrl-stage] $Stage") } catch { }
+}
+
+function Get-LastCtrlStage([string]$StderrText) {
+    if (-not $StderrText) { return '启动进程/载入脚本' }
+    $last = ''
+    foreach ($line in ($StderrText -split "`r?`n")) {
+        if ($line -match '^\[ctrl-stage\]\s*(.+)$') { $last = $Matches[1].Trim() }
+    }
+    if ($last) { return $last }
+    return '启动进程/载入脚本'
+}
+
 # 内部命令 __ctrl：stack.ps1 __ctrl <进程号> <启动时间> <名单：逗号隔开的进程号>。不读配置。
 # 用退出码说话：0 发出去了；21 这台机器编不了那一小段程序；22 进程已经不在或换了主人；23 接不上它的控制台；
 # 24 控制台上还有名单之外的进程（另输出一行，列出是哪些进程号）；25 没发出去；26 参数不对。
 function Invoke-CtrlCommand([string[]]$Values) {
+    Write-CtrlStage 'args'
     $vals = @($Values | Where-Object { $null -ne $_ -and "$_" -ne '' })
     if ($vals.Count -lt 3) { return 26 }
     $targetPid = 0
@@ -891,10 +955,14 @@ function Invoke-CtrlCommand([string[]]$Values) {
         if ([uint32]::TryParse($piece.Trim(), [ref]$n)) { $allowed.Add($n) }
     }
     # 动手之前再核对一次：这个进程号上还是不是原来那个进程。
+    Write-CtrlStage 'procinfo'
     $proc = Get-ProcInfo $targetPid
     if ($null -eq $proc -or -not (Test-SameStart "$($vals[1])" $proc)) { return 22 }
-    try { Add-Type -TypeDefinition $script:CtrlSource -ErrorAction Stop } catch { return 21 }
+    Write-CtrlStage 'add-type'
+    try { [void](Ensure-StackCtrlAssembly) } catch { return 21 }
+    Write-CtrlStage 'attach-send'
     $code = [StackConsoleCtrl]::Send([uint32]$targetPid, $allowed.ToArray())
+    Write-CtrlStage 'done'
     if ($code -eq 0) { return 0 }
     if ($code -eq 1) { return 23 }
     if ($code -eq 2) {
@@ -915,13 +983,18 @@ function Send-ConsoleCtrl($Cfg, [int]$ProcessId, [string]$Ticks, [int[]]$Allowed
         $hostExe = (Get-Process -Id $PID).Path
         New-Dir $Cfg.RunDir
         if ($Cfg.PrivateTemp) { New-Dir $Cfg.TmpDir }
-        $argLine = '-NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" __ctrl ' + $ProcessId + ' ' + $Ticks + ' ' + (@($Allowed) -join ',')
+        $argLine = '-NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" __ctrl ' + $ProcessId + ' ' + $Ticks + ' ' + (@($Allowed) -join ',')
         $r = Invoke-Capture $Cfg $hostExe $argLine $Cfg.RunDir 40
     } catch {
         $out.Why = "发信号的小进程没能起来（$($_.Exception.Message)）"
         return $out
     }
-    if ($r.TimedOut) { $out.Why = '发信号的小进程 40 秒没有结束'; return $out }
+    if ($r.TimedOut) {
+        $elapsedSec = if ($r.ContainsKey('ElapsedMs') -and [int]$r.ElapsedMs -gt 0) { [math]::Round([double]$r.ElapsedMs / 1000.0, 1) } else { 40.0 }
+        $stage = Get-LastCtrlStage ($(if ($r.ContainsKey('StderrText')) { "$($r.StderrText)" } else { '' }))
+        $out.Why = "发信号的小进程 40 秒没有结束（耗时 ${elapsedSec} 秒，停在阶段：$stage）"
+        return $out
+    }
     $code = [int]$r.ExitCode
     if ($code -eq 0) { $out.Sent = $true }
     elseif ($code -eq 21) { $out.Why = '这台机器上编不了发信号用的那一小段程序（PowerShell 的 Add-Type 用不了）' }
@@ -2251,7 +2324,8 @@ function Set-StartInfoEnv($StartInfo, $EnvTable) {
 
 # 跑一个很快就结束的程序（问版本用），拿回它的输出。同样给明确的环境变量和工作目录。
 function Invoke-Capture($Cfg, [string]$Exe, [string]$ArgLine, [string]$Cwd, [int]$TimeoutSec = 20) {
-    $out = @{ Ok = $false; Text = ''; TimedOut = $false; ExitCode = -1 }
+    $out = @{ Ok = $false; Text = ''; TimedOut = $false; ExitCode = -1; ElapsedMs = 0; StderrText = '' }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
     try {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $Exe
@@ -2259,25 +2333,37 @@ function Invoke-Capture($Cfg, [string]$Exe, [string]$ArgLine, [string]$Cwd, [int
         $psi.WorkingDirectory = $Cwd
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
+        $psi.RedirectStandardInput = $true
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
         Set-StartInfoEnv $psi (New-BaseEnv $Cfg @())
         $process = [System.Diagnostics.Process]::Start($psi)
+        try { $process.StandardInput.Close() } catch { }
         $stdout = $process.StandardOutput.ReadToEndAsync()
         $stderr = $process.StandardError.ReadToEndAsync()
         if (-not $process.WaitForExit($TimeoutSec * 1000)) {
             # 这个进程是这里刚起的（手里拿着它的进程对象），不是按进程号或名字找来的。
             try { $process.Kill() } catch { }
+            try { [void]$stderr.Wait(1000) } catch { }
+            $out.ElapsedMs = [int]$sw.ElapsedMilliseconds
+            if ($stderr.IsCompleted -and -not $stderr.IsFaulted) { $out.StderrText = "$($stderr.Result)".Trim() }
             $out.Text = "等了 $TimeoutSec 秒没有结束"
             $out.TimedOut = $true
             return $out
         }
+        $out.ElapsedMs = [int]$sw.ElapsedMilliseconds
+        $errRaw = "$($stderr.Result)".Trim()
+        $out.StderrText = $errRaw
         $text = "$($stdout.Result)".Trim()
-        if (-not $text) { $text = "$($stderr.Result)".Trim() }
+        if (-not $text) {
+            $nonStage = @($errRaw -split "`r?`n" | Where-Object { $_ -and $_ -notmatch '^\[ctrl-stage\]' })
+            $text = ($nonStage -join "`n").Trim()
+        }
         $out.Text = (($text -split "`r?`n") | Select-Object -First 1)
         $out.ExitCode = [int]$process.ExitCode
         $out.Ok = ($process.ExitCode -eq 0)
     } catch {
+        $out.ElapsedMs = [int]$sw.ElapsedMilliseconds
         $out.Text = $_.Exception.Message
     }
     return $out
