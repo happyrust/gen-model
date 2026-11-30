@@ -1191,6 +1191,7 @@ def text: if . == null then "" else tostring end;
     | $sv.expected as $expected
     | (.initialization.model_ready == true) as $model_ready
     | (.initialization.status | text) as $init_status
+    | (.initialization.startup_reconcile_pending == true) as $startup_reconcile
     | ($sv.upgrade.state? | text) as $upg_state
     | ("库里的版本记录：" + (if $stored == null then "还没有" else ($stored | tostring) end) + "；程序要的：\($expected)") as $txt
     | (if $caught then "ok"
@@ -1198,7 +1199,7 @@ def text: if . == null then "" else tostring end;
        elif $upg_state == "failed" then "upgrade-failed"
        elif $stored == null then
          if $model_ready then "no-record"
-         elif ($init_status == "" or $init_status == "discovering") then "starting"
+         elif ($init_status == "" or $init_status == "discovering" or $startup_reconcile) then "starting"
          else "awaiting-model" end
        elif ($stored | tonumber) < ($expected | tonumber) then "old"
        else "newer" end) as $base_kind
