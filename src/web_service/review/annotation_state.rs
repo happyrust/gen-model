@@ -692,7 +692,10 @@ fn state_view_from_row(row: AnnotationStateRow) -> AnnotationStateView {
     }
 }
 
-/// 供 `create_record` 调用：从批注快照中提取 reviewState 并同步到独立状态表。
+/// 供 `create_record` 调用：给快照里还没有任何处理状态行的批注建初始行。
+///
+/// 已有状态行（任一轮次）的批注不动：处理状态只由 `POST /api/review/annotation-states/apply` 改，
+/// 确认记录里的快照可能是保存人手里的旧状态，拿它覆盖会把已同意的批注改回未处理。
 pub async fn sync_annotation_states_from_snapshot(
     form_id: &str,
     task_id: &str,
@@ -706,6 +709,21 @@ pub async fn sync_annotation_states_from_snapshot(
     obb_annotations: &[Value],
 ) {
     let review_round = compute_review_round(task_id).await.unwrap_or(1);
+    let existing: HashSet<(String, String)> = match load_annotation_states_by_task(form_id, task_id)
+        .await
+    {
+        Ok(states) => states
+            .into_iter()
+            .map(|state| (state.annotation_type, state.annotation_id))
+            .collect(),
+        Err(e) => {
+            warn!(
+                "sync_annotation_states_from_snapshot skipped: failed to load existing states: {}",
+                e
+            );
+            return;
+        }
+    };
     let db = match fresh_review_db().await {
         Ok(db) => db,
         Err(e) => {
@@ -734,6 +752,9 @@ pub async fn sync_annotation_states_from_snapshot(
             else {
                 continue;
             };
+            if existing.contains(&(anno_type.to_string(), annotation_id.to_string())) {
+                continue;
+            }
 
             let review_state = item.get("reviewState").or_else(|| item.get("review_state"));
 

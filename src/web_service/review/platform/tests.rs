@@ -1328,7 +1328,10 @@ async fn review_route_request(
         .await
         .unwrap();
     let json = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-        panic!("{method} {uri} body: {e}: {}", String::from_utf8_lossy(&bytes))
+        panic!(
+            "{method} {uri} body: {e}: {}",
+            String::from_utf8_lossy(&bytes)
+        )
     });
     (status, json)
 }
