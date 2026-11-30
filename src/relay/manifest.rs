@@ -460,6 +460,15 @@ pub async fn handle_incoming(context: &RelayContext, topic: &str, payload: &[u8]
     }
     let group_bad = (!topic_group.is_empty() && !config::same_ident(topic_group, &context.config.group_id))
         || !config::same_ident(&manifest.group_id, &context.config.group_id);
+    if group_bad {
+        log::warn!(
+            "relay-manifest 忽略异组清单 group={} location={}（本站 group={}）",
+            manifest.group_id,
+            manifest.location,
+            context.config.group_id
+        );
+        return;
+    }
     let own_echo = config::same_ident(&manifest.location, &context.config.location);
     let our_host = context.config.archives_url();
     let self_host = same_host(&manifest.file_server_host, &our_host);
@@ -486,18 +495,13 @@ pub async fn handle_incoming(context: &RelayContext, topic: &str, payload: &[u8]
             &manifest.file_server_host,
             "manifest_on_own_topic",
         );
-    } else if own_echo && self_host && !group_bad && sig_rejected.is_none() {
+    } else if own_echo && self_host && sig_rejected.is_none() {
         super::conflicts::clear_duplicate_location(&manifest.location);
     }
-    if own_echo && !group_bad {
+    if own_echo {
         return;
     }
-    let rejected = match (group_bad, sig_rejected) {
-        (false, reason) => reason,
-        (true, None) => Some("rejected: group_mismatch".to_string()),
-        (true, Some(reason)) if reason.contains("group_mismatch") => Some(reason),
-        (true, Some(reason)) => Some(format!("{reason}; group_mismatch")),
-    };
+    let rejected = sig_rejected;
     if !own_echo {
         let overlap: Vec<u32> = manifest
             .location_dbs
@@ -785,6 +789,9 @@ pub async fn pull_all(context: &RelayContext) -> (usize, usize) {
         if !config::same_ident(&manifest.group_id, &context.config.group_id) {
             continue;
         }
+        if !config::same_ident(&manifest.group_id, &context.config.group_id) {
+            continue;
+        }
         considered += 1;
         queued += reconcile(context, &manifest).await;
     }
@@ -821,8 +828,65 @@ pub async fn load_peers() -> Vec<StoredPeer> {
     .unwrap_or_default()
 }
 
+/// 退出协同时清空 `relay_peers` 与内存冲突簿；台账与收件箱历史记录不动。
+pub async fn clear_peers() -> usize {
+    super::conflicts::clear();
+    if !super::paths::active().is_some_and(|p| p.sqlite.is_file()) {
+        return 0;
+    }
+    tokio::task::spawn_blocking(|| -> rusqlite::Result<usize> {
+        let conn = ledger::open_shared()?;
+        conn.execute("DELETE FROM relay_peers", [])
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or(0)
+}
+
+/// 切换协同组或重新激活时删掉 `relay_peers` 中不属于 `own_group` 的旧组记录；台账与收件箱不动。
+pub async fn purge_foreign_group_peers(own_group: &str) -> usize {
+    let own_group = own_group.trim().to_string();
+    if own_group.is_empty() {
+        return clear_peers().await;
+    }
+    if !super::paths::active().is_some_and(|p| p.sqlite.is_file()) {
+        return 0;
+    }
+    tokio::task::spawn_blocking(move || -> rusqlite::Result<usize> {
+        let conn = ledger::open_shared()?;
+        let rows: Vec<(String, String)> = {
+            let mut stmt = conn.prepare("SELECT location, manifest FROM relay_peers")?;
+            let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut removed = 0usize;
+        for (location, body) in rows {
+            let matches_group = serde_json::from_str::<Manifest>(&body)
+                .ok()
+                .is_some_and(|m| config::same_ident(&m.group_id, &own_group));
+            if !matches_group {
+                removed += conn.execute(
+                    "DELETE FROM relay_peers WHERE location = ?1",
+                    params![location],
+                )?;
+                super::conflicts::clear_dbnums_overlap(&location);
+                super::conflicts::clear_duplicate_location(&location);
+            }
+        }
+        Ok(removed)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or(0)
+}
+
 /// `GET /api/remote-sync/peers` 的响应体（纯函数部分 [`peers_view_from`]）。
 pub async fn peers_view(own_group: &str, own_location: &str, own_dbs: &[u32]) -> Value {
+    if own_group.trim().is_empty() {
+        return peers_view_from(own_group, own_location, own_dbs, &BTreeMap::new(), &[], Utc::now());
+    }
     let peers = load_peers().await;
     let last_broadcast: BTreeMap<u32, u32> = match tokio::task::spawn_blocking(ledger::load_watermarks_blocking).await {
         Ok(Ok(map)) => map.into_iter().map(|(dbnum, w)| (dbnum, w.sesno)).collect(),
@@ -857,6 +921,17 @@ pub fn peers_view_from(
     let own_set: BTreeSet<u32> = own_dbs.iter().copied().collect();
     let mut items = Vec::new();
     let mut warnings: Vec<Value> = Vec::new();
+    if own_group.trim().is_empty() {
+        return json!({
+            "success": true,
+            "own": {"location": own_location, "location_dbs": own_dbs},
+            "items": items,
+            "total": 0,
+            "warnings": warnings,
+            "generated_at": now.to_rfc3339(),
+            "mode": "standalone-real"
+        });
+    }
     for peer in peers {
         let received = DateTime::parse_from_rfc3339(&peer.received_at).ok().map(|t| t.with_timezone(&Utc));
         let age_secs = received.map(|t| (now - t).num_seconds().max(0));
@@ -868,6 +943,10 @@ pub fn peers_view_from(
             }));
             continue;
         };
+        // 异组旧记录不计入本组对端数、收敛、预检与冲突警告（#448）。
+        if !config::same_ident(&manifest.group_id, own_group) {
+            continue;
+        }
         let held: BTreeMap<u32, u32> = manifest.held.iter().map(|h| (h.dbnum, h.sesno)).collect();
         // 我的每个自有库：对方落后几个会话（对方没水位 = 从没收过）
         let lag: Vec<Value> = own_dbs
@@ -898,16 +977,7 @@ pub fn peers_view_from(
         if !overlap.is_empty() {
             warnings.push(json!({"kind": "dbnums_overlap", "location": manifest.location, "dbnums": overlap}));
         }
-        let (outcome, detail) = if config::same_ident(&manifest.group_id, own_group) {
-            (peer.outcome.clone(), peer.detail.clone())
-        } else {
-            let detail = match peer.detail.as_deref() {
-                Some(text) if text.contains("group_mismatch") => text.to_string(),
-                Some(text) => format!("{text}; group_mismatch"),
-                None => "rejected: group_mismatch".to_string(),
-            };
-            ("rejected".to_string(), Some(detail))
-        };
+        let (outcome, detail) = (peer.outcome.clone(), peer.detail.clone());
         items.push(json!({
             "location": manifest.location,
             "group_id": manifest.group_id,
@@ -1111,19 +1181,40 @@ mod tests {
         let mut foreign = m.clone();
         foreign.group_id = "other-group".into();
         foreign.location = "site-c".into();
-        let peers = vec![StoredPeer {
+        foreign.location_dbs = vec![6001];
+        let foreign_peers = vec![StoredPeer {
             location: "site-c".into(),
             manifest: serde_json::to_string(&foreign).unwrap(),
             outcome: "ok".into(),
             detail: None,
+            received_at: "2026-11-05T00:00:00Z".into(),
+        }];
+        let filtered = peers_view_from("scb-main", "site-b", &[6001], &mine, &foreign_peers, now);
+        assert_eq!(filtered["total"], 0, "异组旧对端不能计入总数：{filtered}");
+        assert!(filtered["items"].as_array().unwrap().is_empty());
+        assert!(filtered["warnings"].as_array().unwrap().is_empty(), "异组旧对端不能报库号重叠：{filtered}");
+
+        let unconfigured = peers_view_from("", "site-b", &[6001], &mine, &peers, now);
+        assert_eq!(unconfigured["total"], 0, "未配置协同组时不应返回旧对端");
+        assert!(unconfigured["items"].as_array().unwrap().is_empty());
+
+        let same_group_bad_sig = vec![StoredPeer {
+            location: "site-a".into(),
+            manifest: serde_json::to_string(&m).unwrap(),
+            outcome: "rejected".into(),
+            detail: Some("rejected: 清单签名校验不通过".into()),
             received_at: "2026-11-06T10:00:30Z".into(),
         }];
-        let rejected = peers_view_from("scb-main", "site-b", &[], &mine, &peers, now);
-        assert_eq!(rejected["items"][0]["outcome"], "rejected");
+        let bad_sig_view = peers_view_from("scb-main", "site-b", &[], &mine, &same_group_bad_sig, now);
+        assert_eq!(bad_sig_view["total"], 1);
+        assert_eq!(bad_sig_view["items"][0]["outcome"], "rejected");
         assert!(
-            rejected["items"][0]["detail"].as_str().unwrap_or("").contains("group_mismatch"),
+            bad_sig_view["items"][0]["detail"]
+                .as_str()
+                .unwrap_or("")
+                .contains("签名"),
             "{}",
-            rejected["items"][0]["detail"]
+            bad_sig_view["items"][0]["detail"]
         );
     }
 
@@ -1224,6 +1315,87 @@ mod tests {
         );
         assert!(warns("dbnums_overlap", "stkp"), "清旧行时不能波及仍在重叠的对端");
 
+        match previous {
+            Some(paths) => crate::relay::paths::set_active(paths),
+            None => crate::relay::paths::clear_active(),
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_incoming_and_purge_ignore_foreign_group_but_keep_same_group_bad_sig() {
+        let _guard = crate::relay::paths::test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let relay_paths = crate::relay::paths::RelayPaths::under(dir.path().join("relay"));
+        relay_paths.ensure_dirs().unwrap();
+        let previous = crate::relay::paths::active();
+        crate::relay::paths::set_active(relay_paths.clone());
+        crate::relay::ledger::ensure_schema_blocking().unwrap();
+        crate::relay::conflicts::clear();
+
+        let mut config = RelayConfig::for_test("ams-1516", "site-c");
+        config.shared_secret = "new-group-secret-0123456789abcdef".into();
+        config.require_signature = true;
+        config.location_dbs = vec![1112];
+        config.advertise_base = "http://10.8.8.12:9".into();
+        let context = RelayContext {
+            config: std::sync::Arc::new(config),
+            paths: relay_paths.clone(),
+            project_roots: Vec::new(),
+            files: std::sync::Arc::new(crate::relay::db_index::LocalFileIndex::default()),
+        };
+
+        // 1. 收到旧组 1516 且库号重叠的清单：不得写入 relay_peers，也不得记 dbnums_overlap。
+        let foreign_manifest = Manifest {
+            version: MANIFEST_VERSION,
+            group_id: "1516".into(),
+            location: "site-a".into(),
+            project_code: "SCB".into(),
+            location_dbs: vec![1112],
+            file_server_host: "http://10.8.8.10:9/api/v1/collab/archives".into(),
+            relay_version: "0.1".into(),
+            generated_at: "2026-11-29T12:54:30Z".into(),
+            owned: Vec::new(),
+            held: Vec::new(),
+            sig: String::new(),
+        };
+        let foreign_bytes = serde_json::to_vec(&foreign_manifest).unwrap();
+        handle_incoming(&context, "Sync/E3d/1516/manifest/site-a", &foreign_bytes).await;
+        assert!(load_peers().await.is_empty(), "异组清单不得写入 relay_peers");
+        assert!(!warns("dbnums_overlap", "site-a"), "异组清单不得写入库号重叠冲突");
+
+        // 2. 收到同组 ams-1516 但共享密钥不一致的清单：必须落库为 rejected 以便 peers.signature 报 fail。
+        let mut same_bad_sig = foreign_manifest.clone();
+        same_bad_sig.group_id = "ams-1516".into();
+        same_bad_sig.location = "site-b".into();
+        same_bad_sig.location_dbs = vec![];
+        same_bad_sig.sig = "deadbeef".into();
+        let bad_sig_bytes = serde_json::to_vec(&same_bad_sig).unwrap();
+        handle_incoming(&context, "Sync/E3d/ams-1516/manifest/site-b", &bad_sig_bytes).await;
+        let peers = load_peers().await;
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].location, "site-b");
+        assert_eq!(peers[0].outcome, "rejected");
+
+        // 3. 模拟库里原本残留了旧组行：purge_foreign_group_peers 只清旧组，保留当前组；clear_peers 全部清空。
+        {
+            let conn = rusqlite::Connection::open(&relay_paths.sqlite).unwrap();
+            conn.execute(
+                "INSERT INTO relay_peers (location, manifest, outcome, detail, received_at) VALUES (?1, ?2, 'ok', NULL, '2026-11-29T12:54:30Z')",
+                rusqlite::params!["site-a", String::from_utf8(foreign_bytes).unwrap()],
+            )
+            .unwrap();
+        }
+        assert_eq!(load_peers().await.len(), 2);
+        let removed = purge_foreign_group_peers("ams-1516").await;
+        assert_eq!(removed, 1);
+        let after_purge = load_peers().await;
+        assert_eq!(after_purge.len(), 1);
+        assert_eq!(after_purge[0].location, "site-b");
+
+        assert_eq!(clear_peers().await, 1);
+        assert!(load_peers().await.is_empty());
+
+        crate::relay::conflicts::clear();
         match previous {
             Some(paths) => crate::relay::paths::set_active(paths),
             None => crate::relay::paths::clear_active(),
