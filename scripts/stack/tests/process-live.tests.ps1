@@ -98,6 +98,7 @@ enabled = false
             for ($attempt = 0; $attempt -lt 3; $attempt++) {
                 $res = Send-ConsoleCtrl $CfgArg $PidArg $TicksArg $AllowedArg
                 if ($res.Why -notmatch '发信号的小进程 40 秒没有结束') { return $res }
+                Write-Host "    [process-live retry $($attempt + 1)] $($res.Why)"
             }
             return $res
         }

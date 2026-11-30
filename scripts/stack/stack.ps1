@@ -955,9 +955,20 @@ function Invoke-CtrlCommand([string[]]$Values) {
         if ([uint32]::TryParse($piece.Trim(), [ref]$n)) { $allowed.Add($n) }
     }
     # 动手之前再核对一次：这个进程号上还是不是原来那个进程。
+    # 用 .NET Process.GetProcessById 直接取 StartTime（与 WMI CreationDate 偏差 < 1 ms，远小于 2 秒容差），
+    # 避免在裁剪环境变量后的 Windows PowerShell 5.1 子进程里冷加载 CimCmdlets / 连 WMI 服务造成几十秒卡顿（#467）。
     Write-CtrlStage 'procinfo'
-    $proc = Get-ProcInfo $targetPid
-    if ($null -eq $proc -or -not (Test-SameStart "$($vals[1])" $proc)) { return 22 }
+    $actualTicks = [long]0
+    try {
+        $procObj = [System.Diagnostics.Process]::GetProcessById($targetPid)
+        $actualTicks = $procObj.StartTime.ToUniversalTime().Ticks
+    } catch {
+        return 22
+    }
+    $recordedTicks = [long]0
+    if (-not [long]::TryParse("$($vals[1])", [ref]$recordedTicks) -or [math]::Abs($recordedTicks - $actualTicks) -ge 20000000) {
+        return 22
+    }
     Write-CtrlStage 'add-type'
     try { [void](Ensure-StackCtrlAssembly) } catch { return 21 }
     Write-CtrlStage 'attach-send'
@@ -5422,7 +5433,13 @@ stack $script:StackVersion —— 读一份配置，把数据库、后端、rs-s
 if ($Command -eq '__lib') { return }
 
 # 内部命令：接到另一个进程的控制台上发 Ctrl+C（down 请数据库自己退出时另起的那个小进程）。不读配置，只用退出码说话。
-if ($Command -eq '__ctrl') { exit (Invoke-CtrlCommand $Rest) }
+# 离开控制台（FreeConsole）后显式刷出输出并调用 Environment.Exit，避免 Windows PowerShell 5.1 宿主收尾阶段在无控制台句柄上久等（#467）。
+if ($Command -eq '__ctrl') {
+    $ctrlExit = Invoke-CtrlCommand $Rest
+    try { [Console]::Out.Flush() } catch { }
+    try { [Console]::Error.Flush() } catch { }
+    [Environment]::Exit([int]$ctrlExit)
+}
 
 try {
     $commandName = $Command.ToLowerInvariant()
