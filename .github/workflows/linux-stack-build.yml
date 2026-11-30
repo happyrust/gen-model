@@ -58,12 +58,16 @@ jobs:
             echo "secret GH_PAT 未设置：e3d-model / e3d-io / e3d-attlib / plant-mbd / old-aios-core 都是私有仓" >&2
             exit 1
           fi
+          git config --global url."https://x-access-token:${GH_PAT}@github.com/happyrust/".insteadOf "https://github.com/happyrust/"
           mkdir -p vendor
           for repo in e3d-model e3d-io e3d-attlib plant-mbd old-aios-core; do
             git clone --quiet --depth 1 --branch "${VENDOR_REF}" \
               "https://x-access-token:${GH_PAT}@github.com/happyrust/${repo}.git" "vendor/${repo}"
             echo "${repo} -> $(git -C "vendor/${repo}" rev-parse --short=12 HEAD)"
           done
+          git clone --quiet --depth 1 --branch develop \
+            "https://x-access-token:${GH_PAT}@github.com/happyrust/rs-server.git" rs-server
+          echo "rs-server -> $(git -C rs-server rev-parse --short=12 HEAD)"
           mkdir -p gen-model/vendor
           ln -sfn "${GITHUB_WORKSPACE}/vendor" gen-model/vendor/shared
 
@@ -195,14 +199,49 @@ jobs:
             gen-model/target
           key: cargo-linux-release-${{ hashFiles('gen-model/Cargo.lock') }}
 
+      - name: Restore rs-server Linux cargo cache
+        id: rs-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rs-server/target
+          key: cargo-linux-rs-server-${{ hashFiles('rs-server/Cargo.lock') }}
+          restore-keys: |
+            cargo-linux-rs-server-
+
+      - name: Test and build rs-server release binary
+        working-directory: rs-server
+        env:
+          CARGO_BUILD_JOBS: "4"
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+        run: |
+          set -euo pipefail
+          export RS_SERVER_COMMIT="$(git rev-parse HEAD)"
+          cargo test --locked --lib
+          cargo build --release --locked
+          test -x target/release/rs-server
+
+      - name: Save rs-server Linux cargo cache
+        if: always() && steps.rs-cache.outcome == 'success' && steps.rs-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rs-server/target
+          key: cargo-linux-rs-server-${{ hashFiles('rs-server/Cargo.lock') }}
+
       - name: Assemble Linux stack binaries
         run: |
           set -euo pipefail
           out=dist/ubuntu-stack-linux-x64
           mkdir -p "$out"
           cp gen-model/target/release/aios-database "$out/aios-database"
+          cp rs-server/target/release/rs-server "$out/rs-server"
           cp target-deploy-dash/x86_64-unknown-linux-musl/release/deploy-dash-agent "$out/deploy-dash-agent"
-          chmod 755 "$out/aios-database" "$out/deploy-dash-agent"
+          chmod 755 "$out/aios-database" "$out/rs-server" "$out/deploy-dash-agent"
           {
             echo "commit=${GITHUB_SHA}"
             echo "ref=${GITHUB_REF}"

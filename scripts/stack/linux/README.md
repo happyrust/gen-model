@@ -52,6 +52,7 @@
 | 端口 | 是什么 |
 | --- | --- |
 | 3100 | plant3d-web，浏览器打开的就是它 |
+| 9098 | rs-server（可选，包内带 `bin/rs-server` 时启用：元数据、提资与同源 plant-ui 入口） |
 | 8022 | 后端。它的根路径是 plant-ui 网页版 |
 | 8009 | 数据库。只听 127.0.0.1，别的机器连不到 |
 | 8600 | 部署监控面板代理（可选：`./deploy-dash-agent --root . --listen 127.0.0.1:8600`；配置开机自启：`./deploy-dash-agent install-boot-start --root . --dry-run`） |
@@ -90,4 +91,4 @@ tar -xzf /path/to/<新版包名>.tar.gz --strip-components=1 -C .
 
 ## 这一版没有的
 
-- rs-server（`[rs_server]` 当前需保持 `enabled = false`；包内 `deploy-dash-agent` 已支持查看状态、日志、单服务启停、库初始化、`systemd` 开机自启安装、多站点新建及单服务/整包在线升级与回滚）。
+- 开发档 Vite 前端与桌面版原生面板程序（离线生产包内置 nginx 前端与 Web 部署监控面板，已支持全套四服务编排、`init`、`rooms-rebuild`、`systemd` 自启、多站点与 `.tar.gz` 在线升级回滚）。
