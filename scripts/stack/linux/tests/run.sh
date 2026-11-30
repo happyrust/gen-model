@@ -61,7 +61,7 @@ run_stack init abc;             check 'init 非正整数库号：退出码 2' 2 
 run_stack watch;                check 'watch 还没有：退出码 2' 2 "$CODE"; contains 'watch 还没有：说出来' '还没有「watch」' "$OUT"
 run_stack start;                check 'start 不带服务名：退出码 2' 2 "$CODE"; contains 'start 不带服务名：说出来' '后面要跟一个服务名' "$OUT"
 run_stack stop nope;            check '不认识的服务名：退出码 2' 2 "$CODE"; contains '不认识的服务名：说出来' '不认识的服务名「nope」' "$OUT"
-run_stack restart rs_server;    check 'rs-server 还没接：退出码 2' 2 "$CODE"
+run_stack restart rs-server -Config "$WORK/missing.toml"; check 'rs-server 服务名被接受（缺配置报退出码 2）' 2 "$CODE"; contains 'rs-server 缺配置提示' '找不到配置文件' "$OUT"
 run_stack up backend;           check 'up 后面多了东西：退出码 2' 2 "$CODE"; contains 'up 后面多了东西：说出来' '不认识的参数：backend' "$OUT"
 run_stack status -Bogus;        check '不认识的参数：退出码 2' 2 "$CODE"
 run_stack doctor -Config "$WORK/missing.toml"; check '配置文件不在：退出码 2' 2 "$CODE"; contains '配置文件不在：说出来' '找不到配置文件' "$OUT"
@@ -101,7 +101,7 @@ bad_config '不认识的键' 's/^name = "P"/nmae = "P"/' '配置第 3 行：[pro
 bad_config '缺必填的键' '/^e3d_root/d' '配置里缺 [project] e3d_root'
 bad_config '端口写成了字符串' 's/^port = 8009/port = "8009"/' '[database] port 要写成整数'
 bad_config 'E3D 版本不认识' 's/e3d31/e3d99/' 'e3d_version 只能是 e3d31 或 e3d210'
-bad_config '开着 rs-server' 's/^enabled = false/enabled = true/' '还没有接 rs-server'
+bad_config '开着 rs-server 但缺必填项' 's/^enabled = false/enabled = true/' '配置里缺 [rs_server] exe'
 bad_config '前端不是 nginx' 's/^kind = "nginx"/kind = "vite-dev"/' '只支持 [frontend] kind = "nginx"'
 bad_config '值没加引号' 's/^name = "P"/name = P/' '配置第 3 行：'
 
@@ -351,6 +351,60 @@ OUT=$( (
 ) 2>&1 ); CODE=$?
 check 'cmd_init：后端报没有可入队的批次时立即退出码 4 不死等' 4 "$CODE"
 contains 'cmd_init：报没有入队' '没有入队' "$OUT"
+
+# ─────────────────────────── rs-server 配置生成、环境变量与健康检查 ───────────────────────────
+
+RS_TEST_ROOT="$WORK/rs-site"
+mkdir -p "$RS_TEST_ROOT/work/backend" "$RS_TEST_ROOT/rs-server/resource/surreal" "$RS_TEST_ROOT/rs-server/assets" "$RS_TEST_ROOT/rs-server/web/pkg"
+printf 'SELECT 1;\n' >"$RS_TEST_ROOT/rs-server/resource/surreal/fn_query_room_code.surql"
+printf '// plant-ui\n' >"$RS_TEST_ROOT/rs-server/web/pkg/rs-plant.js"
+cat >"$RS_TEST_ROOT/work/backend/DbOption.toml" <<'TOML'
+# 由 stack.sh 从模板生成
+v_ip = "127.0.0.1"
+v_port = "28009"
+v_user = "root"
+v_password = "secret"
+surreal_ns = 1516
+project_name = "AvevaMarineSample"
+server_release_ip = "127.0.0.1:28022"
+
+[rvm_check]
+work_dir = '/tmp/rvm'
+TOML
+cat >"$RS_TEST_ROOT/bin-hd" <<'BIN'
+重放内置 hd 版 fn::room_code
+BIN
+
+ROOT="$RS_TEST_ROOT"; BIND_HOST='127.0.0.1'; LOOPBACK_ONLY=true
+DB_PORT=28009; BACKEND_PORT=28022; BACKEND_URL='http://127.0.0.1:28022'; BACKEND_CONFIG="$RS_TEST_ROOT/work/backend/DbOption.toml"; BACKEND_EXE="$RS_TEST_ROOT/bin-hd"; BACKEND_PLANT_UI=''
+RS_ENABLED=true; RS_EXE="$RS_TEST_ROOT/bin/rs-server"; RS_PORT=29098; RS_URL='http://127.0.0.1:29098'; RS_TEMPLATE="$RS_TEST_ROOT/rs-server"; RS_WORK="$RS_TEST_ROOT/work/rs-server"; RS_CONFIG="$RS_WORK/DbOption.toml"
+RS_PUBLIC_URL=''; RS_PLANT_UI_CFG=true; RS_PLANT_UI_SET=false; RS_PLANT_UI_RAW=''; RS_PLANT_UI=''; RS_CORS='http://10.0.0.5:3100'
+RS_PLAT_URL='http://plat.local'; RS_PLAT_UKEY='ukey-1'; RS_PUHUA_IP='10.1.1.2'; RS_PUHUA_USER='ph'; RS_PUHUA_PASS='ph-pw'; RS_MYSQL_IP='10.1.1.3'; RS_MYSQL_PORT='3307'; RS_MYSQL_USER='my'; RS_MYSQL_PASS='my-pw'
+FRONTEND_PORT=23100
+
+prepare_rs_server_files >/dev/null
+rs_cfg_txt=$(cat "$RS_CONFIG")
+contains 'rs-server 配置：监听端口写入 server_release_ip' 'server_release_ip = "127.0.0.1:29098"' "$rs_cfg_txt"
+contains 'rs-server 配置：写入后端地址 aios_database_url' 'aios_database_url = "http://127.0.0.1:28022"' "$rs_cfg_txt"
+contains 'rs-server 配置：写入普华与 MySQL 字段' 'puhua_database_ip = "10.1.1.2"' "$rs_cfg_txt"
+check 'rs-server 配置：剥离后端专属 [rvm_check] 节' 0 "$(grep -c '^\[rvm_check\]' "$RS_CONFIG" || true)"
+check 'rs-server 资源：hd 后端生成 zz_room_code_active.surql' yes "$([[ -f "$RS_WORK/resource/surreal/zz_room_code_active.surql" ]] && echo yes || echo no)"
+check 'rs-server 网页包：拷入运行目录 web/pkg/rs-plant.js' yes "$([[ -f "$RS_WORK/web/pkg/rs-plant.js" ]] && echo yes || echo no)"
+
+CFG=()
+service_spec rs_server
+rs_env=$(printf '%s\n' "${SPEC_ENV[@]}")
+contains 'rs-server 环境变量：关闭自动升级 AIOS_STORAGE_VERSION_UPGRADE=off' 'AIOS_STORAGE_VERSION_UPGRADE=off' "$rs_env"
+contains 'rs-server 环境变量：挂载运行目录网页包 PLANT_UI_WEB_ROOT' "PLANT_UI_WEB_ROOT=$RS_WORK/web" "$rs_env"
+contains 'rs-server 环境变量：跨域白名单含自定义源' 'http://10.0.0.5:3100' "$rs_env"
+
+http_get() { HTTP_STATUS=200; HTTP_ERROR=''; HTTP_BODY='{"version":"0.2.0","database":{"address":"127.0.0.1:28009"},"project":{"name":"AvevaMarineSample"}}'; return 0; }
+service_health rs_server
+check 'rs-server 健康检查：端口匹配判 ok' '1|rs-server 0.2.0|连的是本套的数据库；项目 AvevaMarineSample' "$H_OK|$H_VERSION|$H_DETAIL"
+
+http_get() { HTTP_STATUS=200; HTTP_ERROR=''; HTTP_BODY='{"version":"0.2.0","database":{"address":"127.0.0.1:18009"},"project":{"name":"Other"}}'; return 0; }
+service_health rs_server
+check 'rs-server 健康检查：连错数据库端口判不通过' 0 "$H_OK"
 
 printf '\n%s\n' "测了 $(( passed + failed )) 项：过 $passed，没过 $failed。"
 (( failed == 0 ))

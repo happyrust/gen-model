@@ -18,7 +18,7 @@
 
 set -u
 STACK_VERSION='0.5.1'
-SERVICES=(database backend frontend)
+SERVICES=(database backend rs_server frontend)
 export LC_ALL=C.UTF-8 2>/dev/null || true
 
 # ─────────────────────────── 输出 ───────────────────────────
@@ -131,7 +131,7 @@ load_config() {
     for key in project.e3d_root project.name project.code project.e3d_version backend.exe backend.port backend.config_template backend.resource_dir backend.schema_root database.port; do
         cfg_has "$key" || die 2 "配置里缺 [${key%%.*}] ${key#*.}"
     done
-    for key in project.code database.port backend.port frontend.port; do
+    for key in project.code database.port backend.port rs_server.port frontend.port; do
         if cfg_has "$key" && [[ "${CFG_TYPE[$key]}" != int ]]; then die 2 "配置$(cfg_at "$key")[${key%%.*}] ${key#*.} 要写成整数，现在是「${CFG[$key]}」"; fi
     done
 
@@ -175,7 +175,28 @@ load_config() {
 
     RS_ENABLED=false
     if cfg_has rs_server.__present; then RS_ENABLED=$(cfg rs_server.enabled true); fi
-    [[ "$RS_ENABLED" == true ]] && die 2 'Linux 版入口的第一版还没有接 rs-server。请在 [rs_server] 里写 enabled = false（三维校审用不到它）'
+    RS_EXE=$(resolve_path "$(cfg rs_server.exe)" "$ROOT")
+    RS_PORT=$(cfg rs_server.port 0)
+    RS_TEMPLATE=$(resolve_path "$(cfg rs_server.template_dir)" "$ROOT")
+    RS_WORK=$(resolve_path "$(cfg rs_server.work_dir work/rs-server)" "$ROOT")
+    RS_CONFIG="$RS_WORK/DbOption.toml"
+    RS_WAIT_SV=$(cfg rs_server.wait_storage_version true)
+    RS_PUBLIC_URL=$(cfg rs_server.public_url)
+    RS_PLANT_UI_CFG=$(cfg rs_server.plant_ui_config true)
+    RS_PLANT_UI_SET=false; cfg_has rs_server.plant_ui_web_root && RS_PLANT_UI_SET=true
+    RS_PLANT_UI_RAW=$(cfg rs_server.plant_ui_web_root)
+    RS_PLANT_UI=''
+    [[ -n "$RS_PLANT_UI_RAW" ]] && RS_PLANT_UI=$(resolve_path "$RS_PLANT_UI_RAW" "$ROOT")
+    RS_CORS=$(cfg rs_server.cors_origins)
+    RS_PLAT_URL=$(cfg rs_server.plat_url); RS_PLAT_UKEY=$(cfg rs_server.plat_ukey)
+    RS_PUHUA_IP=$(cfg rs_server.puhua_database_ip); RS_PUHUA_USER=$(cfg rs_server.puhua_database_user); RS_PUHUA_PASS=$(cfg rs_server.puhua_database_password)
+    RS_MYSQL_IP=$(cfg rs_server.mysql_ip); RS_MYSQL_PORT=$(cfg rs_server.mysql_port); RS_MYSQL_USER=$(cfg rs_server.mysql_user); RS_MYSQL_PASS=$(cfg rs_server.mysql_password)
+    RS_URL="http://127.0.0.1:$RS_PORT"
+    if [[ "$RS_ENABLED" == true ]]; then
+        for key in rs_server.exe rs_server.port rs_server.template_dir; do
+            cfg_has "$key" || die 2 "配置里缺 [rs_server] ${key#*.}（不想带 rs-server 就写 enabled = false）"
+        done
+    fi
 
     FRONTEND_ENABLED=false
     if cfg_has frontend.__present; then FRONTEND_ENABLED=$(cfg frontend.enabled true); fi
@@ -197,7 +218,7 @@ load_config() {
     REQUIRE_UNDER_ROOT=$(cfg guard.require_exe_under_root true)
     MIN_DISK_FREE_GB=$(cfg guard.min_disk_free_gb 2)
     MIN_FREE_GB=$(cfg guard.min_commit_free_gb 0)
-    T_DATABASE=$(cfg timeouts.database_sec 30); T_BACKEND=$(cfg timeouts.backend_sec 180)
+    T_DATABASE=$(cfg timeouts.database_sec 30); T_BACKEND=$(cfg timeouts.backend_sec 180); T_RS=$(cfg timeouts.rs_server_sec 120)
     T_FRONTEND=$(cfg timeouts.frontend_sec 90); T_STOP=$(cfg timeouts.stop_sec 30); T_ESSENTIAL=$(cfg timeouts.essential_sec 300)
     T_STORAGE_VER=$(cfg timeouts.storage_version_sec 180); T_INIT=$(cfg timeouts.init_sec 600)
 
@@ -208,13 +229,14 @@ service_enabled() {
     case "$1" in
         database) [[ "$DB_MANAGED" == true ]] ;;
         backend) return 0 ;;
+        rs_server) [[ "$RS_ENABLED" == true ]] ;;
         frontend) [[ "$FRONTEND_ENABLED" == true ]] ;;
     esac
 }
-service_title() { case "$1" in database) printf '数据库' ;; backend) printf '后端' ;; frontend) printf '前端' ;; esac; }
-service_port() { case "$1" in database) printf '%s' "$DB_PORT" ;; backend) printf '%s' "$BACKEND_PORT" ;; frontend) printf '%s' "$FRONTEND_PORT" ;; esac; }
-service_exe() { case "$1" in database) printf '%s' "$DB_EXE" ;; backend) printf '%s' "$BACKEND_EXE" ;; frontend) printf '%s' "$FRONTEND_EXE" ;; esac; }
-service_timeout() { case "$1" in database) printf '%s' "$T_DATABASE" ;; backend) printf '%s' "$T_BACKEND" ;; frontend) printf '%s' "$T_FRONTEND" ;; esac; }
+service_title() { case "$1" in database) printf '数据库' ;; backend) printf '后端' ;; rs_server) printf 'rs-server' ;; frontend) printf '前端' ;; esac; }
+service_port() { case "$1" in database) printf '%s' "$DB_PORT" ;; backend) printf '%s' "$BACKEND_PORT" ;; rs_server) printf '%s' "$RS_PORT" ;; frontend) printf '%s' "$FRONTEND_PORT" ;; esac; }
+service_exe() { case "$1" in database) printf '%s' "$DB_EXE" ;; backend) printf '%s' "$BACKEND_EXE" ;; rs_server) printf '%s' "$RS_EXE" ;; frontend) printf '%s' "$FRONTEND_EXE" ;; esac; }
+service_timeout() { case "$1" in database) printf '%s' "$T_DATABASE" ;; backend) printf '%s' "$T_BACKEND" ;; rs_server) printf '%s' "$T_RS" ;; frontend) printf '%s' "$T_FRONTEND" ;; esac; }
 enabled_services() { local s; for s in "${SERVICES[@]}"; do service_enabled "$s" && printf '%s\n' "$s"; done; }
 
 # ─────────────────────────── 进程、端口、内存 ───────────────────────────
@@ -446,6 +468,136 @@ prepare_backend_files() {
     fi
 }
 
+rs_public_url() {
+    if [[ -n "$RS_PUBLIC_URL" ]]; then printf '%s' "$RS_PUBLIC_URL"; return 0; fi
+    local host=127.0.0.1
+    if [[ "$LOOPBACK_ONLY" != true ]]; then
+        host=$(hostname -I 2>/dev/null | awk '{print $1}')
+        [[ -n "$host" ]] || host=127.0.0.1
+    fi
+    printf 'http://%s:%s' "$host" "$RS_PORT"
+}
+
+# rs-server 网页包来源：off / config:<dir> / template:<dir> / backend:<dir> / none
+rs_plant_ui_source() {
+    if [[ "$RS_PLANT_UI_SET" == true ]]; then
+        [[ -z "$RS_PLANT_UI_RAW" ]] && { printf 'off'; return 0; }
+        printf 'config:%s' "$RS_PLANT_UI"; return 0
+    fi
+    if [[ -f "$RS_TEMPLATE/web/pkg/rs-plant.js" ]]; then printf 'template:%s' "$RS_TEMPLATE/web"; return 0; fi
+    if [[ -n "$BACKEND_PLANT_UI" && -f "$BACKEND_PLANT_UI/pkg/rs-plant.js" ]]; then printf 'backend:%s' "$BACKEND_PLANT_UI"; return 0; fi
+    printf 'none'
+}
+
+rs_serves_plant_ui() {
+    local src; src=$(rs_plant_ui_source)
+    [[ "$src" == off ]] && return 1
+    [[ "$src" == none ]] && { [[ -f "$RS_WORK/web/pkg/rs-plant.js" ]]; return $?; }
+    return 0
+}
+
+rs_cors_origins() {
+    local hosts=(127.0.0.1 localhost) h p origins=() item seen=' '
+    if [[ "$LOOPBACK_ONLY" != true ]]; then
+        local hn; hn=$(hostname 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)
+        [[ -n "$hn" ]] && hosts+=("$hn")
+        for h in $(hostname -I 2>/dev/null || true); do [[ "$h" != *:* ]] && hosts+=("$h"); done
+    fi
+    for h in "${hosts[@]}"; do
+        for p in "$BACKEND_PORT" "$FRONTEND_PORT" "$RS_PORT"; do
+            (( p > 0 )) || continue
+            item="http://$h:$p"
+            [[ "$seen" == *" $item "* ]] || { origins+=("$item"); seen+="$item "; }
+        done
+    done
+    for item in $RS_CORS; do
+        [[ "$seen" == *" $item "* ]] || { origins+=("$item"); seen+="$item "; }
+    done
+    local IFS=,; printf '%s' "${origins[*]}"
+}
+
+prepare_rs_server_files() {
+    mkdir -p "$RS_WORK" "$RS_WORK/target" "$RS_WORK/assets"
+    [[ -d "$RS_TEMPLATE/resource" ]] && { mkdir -p "$RS_WORK/resource"; cp -ru -- "$RS_TEMPLATE/resource/." "$RS_WORK/resource/"; }
+    if [[ -f "$RS_WORK/resource/surreal/fn_query_room_code.surql" && -f "$BACKEND_EXE" ]] && grep -aqF '重放内置 hd 版 fn::room_code' "$BACKEND_EXE" 2>/dev/null; then
+        cp -f -- "$RS_WORK/resource/surreal/fn_query_room_code.surql" "$RS_WORK/resource/surreal/zz_room_code_active.surql"
+    else
+        rm -f -- "$RS_WORK/resource/surreal/zz_room_code_active.surql"
+    fi
+    [[ -d "$RS_TEMPLATE/assets" ]] && cp -ru -- "$RS_TEMPLATE/assets/." "$RS_WORK/assets/"
+    local ui_src; ui_src=$(rs_plant_ui_source)
+    if [[ "$ui_src" == *:* ]]; then
+        local src_dir="${ui_src#*:}" sub
+        for sub in pkg virtual-hole; do
+            [[ -d "$src_dir/$sub" ]] && { mkdir -p "$RS_WORK/web/$sub"; cp -ru -- "$src_dir/$sub/." "$RS_WORK/web/$sub/"; }
+        done
+    fi
+
+    [[ -f "$BACKEND_CONFIG" ]] || prepare_backend_files
+    local bind="$BIND_HOST:$RS_PORT"
+    if [[ ! -f "$RS_CONFIG" ]]; then
+        awk '
+            NR == 1 && /^# 由 stack\./ { next }
+            /^[ \t]*\[[ \t]*rvm_check[ \t]*\]/ { skip = 1; next }
+            skip && /^[ \t]*\[/ { skip = 0 }
+            !skip { print }
+        ' "$BACKEND_CONFIG" >"$RS_CONFIG"
+        toml_top_set "$RS_CONFIG" server_release_ip string "$bind"
+        toml_top_set "$RS_CONFIG" aios_database_url string "$BACKEND_URL"
+        toml_top_set "$RS_CONFIG" ip string "$RS_MYSQL_IP"
+        toml_top_set "$RS_CONFIG" user string "$RS_MYSQL_USER"
+        toml_top_set "$RS_CONFIG" password string "$RS_MYSQL_PASS"
+        toml_top_set "$RS_CONFIG" puhua_database_ip string "$RS_PUHUA_IP"
+        toml_top_set "$RS_CONFIG" puhua_database_user string "$RS_PUHUA_USER"
+        toml_top_set "$RS_CONFIG" puhua_database_password string "$RS_PUHUA_PASS"
+        toml_top_set "$RS_CONFIG" plat_url string "$RS_PLAT_URL"
+        [[ -n "$RS_MYSQL_PORT" ]] && toml_top_set "$RS_CONFIG" port string "$RS_MYSQL_PORT"
+        [[ -n "$RS_PLAT_UKEY" ]] && toml_top_set "$RS_CONFIG" plat_ukey string "$RS_PLAT_UKEY"
+        sed -i "1i # rs-server 的配置。由 stack.sh 以后端的配置为底生成（$(date '+%Y-%m-%d %H:%M:%S')），只生成一次，以后不覆盖。" "$RS_CONFIG"
+        chmod 600 "$RS_CONFIG"
+        say "  rs-server 的配置已生成：$RS_CONFIG（库地址、账号、项目照后端那份）"
+    fi
+    local k a b
+    for k in v_ip v_port v_user surreal_ns project_name; do
+        a=$(toml_top_get "$RS_CONFIG" "$k"); b=$(toml_top_get "$BACKEND_CONFIG" "$k")
+        [[ "$a" == "$b" ]] || die 2 "rs-server 的配置 $RS_CONFIG 里 $k 是「$a」，后端配置里是「$b」。两边连的不是同一个库，不起 rs-server"
+    done
+    [[ "$(toml_top_get "$RS_CONFIG" v_password)" == "$(toml_top_get "$BACKEND_CONFIG" v_password)" ]] \
+        || die 2 "rs-server 的配置 $RS_CONFIG 里的数据库密码与后端配置不一致，不起 rs-server"
+    local rs_addr; rs_addr=$(toml_top_get "$RS_CONFIG" server_release_ip)
+    [[ "$rs_addr" == *":$RS_PORT" ]] || die 2 "rs-server 的配置 $RS_CONFIG 里的监听地址是 $rs_addr，而 stack 配置里它的端口是 $RS_PORT"
+}
+
+update_plant_ui_web_config() {
+    [[ -n "$BACKEND_PLANT_UI" ]] || return 0
+    local file="$BACKEND_PLANT_UI/config.json" marker="$RUN_DIR/plant-ui-web-config.generated"
+    if [[ "$RS_ENABLED" != true || "$RS_PLANT_UI_CFG" != true ]]; then
+        if [[ -f "$file" && -f "$marker" ]]; then
+            rm -f -- "$file" "$marker"
+            say '  去掉了入口以前生成的 plant-ui 网页版配置（恢复成后端现算的那份）'
+        fi
+        return 0
+    fi
+    if [[ -f "$file" && ! -f "$marker" ]]; then
+        say "  注意：$file 已经在，而且不是入口生成的，没有动它。"
+        return 0
+    fi
+    rm -f -- "$file"
+    if ! http_get "$BACKEND_URL/config.json" 10 || ! is_json "$HTTP_BODY" || [[ "$(printf '%s' "$HTTP_BODY" | "$JQ" -r '.db | type' 2>/dev/null)" != object ]]; then
+        say '  注意：没能从后端取到 plant-ui 网页版的配置（后端可能在设置模式），这次没有写数据服务地址。'
+        return 0
+    fi
+    local pub; pub=$(rs_public_url)
+    printf '%s' "$HTTP_BODY" | "$JQ" --arg pub "$pub" '{
+        db: {host: .db.host, port: .db.port, secure: .db.secure, namespace: .db.namespace, database: .db.database, mdb: .db.mdb, username: "", password: ""},
+        model_api_url: "",
+        data_api_url: $pub
+    }' >"$file"
+    mkdir -p "$RUN_DIR"
+    printf '由 stack.sh 生成于 %s：%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$file" >"$marker"
+    say "  plant-ui 网页版的配置已写好：数据服务（rs-server）地址 $pub（$file）"
+}
+
 prepare_nginx_files() {
     mkdir -p "$FRONTEND_WORK/conf" "$FRONTEND_WORK/logs" "$FRONTEND_WORK/temp"
     local listen="$FRONTEND_PORT"; [[ "$LOOPBACK_ONLY" == true ]] && listen="127.0.0.1:$FRONTEND_PORT"
@@ -626,6 +778,13 @@ service_spec() {
             [[ -n "$BACKEND_PLANT_UI" ]] && SPEC_ENV+=("PLANT_UI_WEB_ROOT=$BACKEND_PLANT_UI")
             backend_auto_mem_env
             extra_env backend.env ;;
+        rs_server)
+            SPEC_EXE="$RS_EXE"; SPEC_CWD="$RS_WORK"; SPEC_ARGS=()
+            SPEC_ENV+=("AIOS_STORE_MODE=rocksdb" "AIOS_DATABASE_URL=$BACKEND_URL" "AIOS_STORAGE_VERSION_UPGRADE=off"
+                "SESSION_COOKIE_SECURE=false" "RUST_BACKTRACE=1" "CORS_ALLOWED_ORIGINS=$(rs_cors_origins)")
+            local ui_src; ui_src=$(rs_plant_ui_source)
+            [[ "$ui_src" == *:* ]] && SPEC_ENV+=("PLANT_UI_WEB_ROOT=$RS_WORK/web")
+            extra_env rs_server.env ;;
         frontend)
             SPEC_EXE="$FRONTEND_EXE"; SPEC_CWD="$FRONTEND_WORK"; SPEC_ARGS=(-p "$FRONTEND_WORK/" -c conf/nginx.conf)
             extra_env frontend.env ;;
@@ -700,6 +859,16 @@ service_health() {
             if [[ "$status" != ok ]]; then
                 H_DETAIL+="（降级项：$(json_get "$H_JSON" '(.degraded_sections // []) | join(",")')；阻断项：$(json_get "$H_JSON" '(.blocking_conditions // []) | join(",")')）"
             fi ;;
+        rs_server)
+            local url="$RS_URL/api/metadata/meta"
+            H_CHECKED="GET $url 要有应答，并且它连的是本套的数据库"
+            http_get "$url" 8 || { H_REASON="没有应答（$HTTP_ERROR）"; return 1; }
+            is_json "$HTTP_BODY" || { H_REASON='应答不是预期的格式'; return 1; }
+            H_JSON="$HTTP_BODY"
+            H_VERSION="rs-server $(json_get "$H_JSON" '.version')"
+            local db_addr; db_addr=$(json_get "$H_JSON" '.database.address'); db_addr="${db_addr%/}"
+            if [[ -n "$db_addr" && "$db_addr" != *":$DB_PORT" ]]; then H_REASON="应答来自另一个 rs-server（它连的数据库是 $db_addr），不是本套的"; return 1; fi
+            H_OK=1; H_DETAIL="连的是本套的数据库；项目 $(json_get "$H_JSON" '.project.name')" ;;
         frontend)
             local url="http://127.0.0.1:$FRONTEND_PORT"
             H_CHECKED="GET $url/ 要回前端首页，并且经它转发的 /api/v1/health 来自本套的后端"
@@ -754,6 +923,11 @@ check_backend_inputs() {
     [[ -d "$E3D_ROOT/$PROJECT_FOLDER" ]] || problem "E3D 工程目录不在：$E3D_ROOT/$PROJECT_FOLDER" '检查 [project] e3d_root 和 name（name 是工程根目录下面那个文件夹的名字）'
     return 0
 }
+check_rs_inputs() {
+    [[ -d "$RS_TEMPLATE" ]] || problem "rs-server 模板目录不在：$RS_TEMPLATE" '检查 [rs_server] template_dir'
+    [[ -d "$RS_TEMPLATE/resource" ]] || problem "rs-server 的 resource 目录不在：$RS_TEMPLATE/resource" '检查 [rs_server] template_dir'
+    return 0
+}
 check_frontend_inputs() {
     [[ -f "$FRONTEND_ROOT/index.html" ]] || problem "前端产物不在：$FRONTEND_ROOT/index.html" '检查 [frontend] root'
     [[ -f "$(dirname "$FRONTEND_EXE")/conf/mime.types" ]] || problem "nginx 的 mime.types 不在：$(dirname "$FRONTEND_EXE")/conf/mime.types" '把 nginx 自带的 mime.types 放到 nginx 程序旁边的 conf/ 下面'
@@ -785,6 +959,7 @@ preflight() {
     local name
     for name in $(enabled_services); do check_exe_of "$name"; done
     check_backend_inputs
+    [[ "$RS_ENABLED" == true ]] && check_rs_inputs
     [[ "$FRONTEND_ENABLED" == true ]] && check_frontend_inputs
     for name in $(enabled_services); do check_port_of "$name"; done
 
@@ -1256,11 +1431,36 @@ take_lock() {
 }
 
 show_urls() {
-    local host=127.0.0.1
+    local rs_up="${1:-true}" host=127.0.0.1
     if [[ "$LOOPBACK_ONLY" != true ]]; then host=$(hostname -I 2>/dev/null | awk '{print $1}'); [[ -n "$host" ]] || host=127.0.0.1; fi
     say ''
     [[ "$FRONTEND_ENABLED" == true ]] && say "  plant3d-web      http://$host:$FRONTEND_PORT/"
-    [[ -n "$BACKEND_PLANT_UI" ]] && say "  plant-ui 网页版  http://$host:$BACKEND_PORT/        （后端自带）"
+    if [[ "$RS_ENABLED" == true && "$rs_up" == true ]] && rs_serves_plant_ui; then
+        say "  plant-ui 网页版  http://$host:$RS_PORT/        （rs-server 提供；元数据对比 http://$host:$RS_PORT/meta-data，接口说明 http://$host:$RS_PORT/api/docs）"
+        [[ -n "$BACKEND_PLANT_UI" ]] && say "  后端界面         http://$host:$BACKEND_PORT/        （后端自带的 plant-ui）"
+    else
+        [[ -n "$BACKEND_PLANT_UI" ]] && say "  plant-ui 网页版  http://$host:$BACKEND_PORT/        （后端自带）"
+        [[ "$RS_ENABLED" == true ]] && say "  rs-server        http://$host:$RS_PORT/metadata   （元数据网页；接口说明 http://$host:$RS_PORT/api/docs）"
+    fi
+}
+
+SV_WAITED=0
+wait_storage_version() {
+    local started=$SECONDS said=0
+    while true; do
+        http_get "$BACKEND_URL/api/v1/health" 8 || true
+        storage_version_kind "$HTTP_BODY"
+        SV_WAITED=$(( SECONDS - started ))
+        local waitable=false
+        case "$SV_KIND" in
+            starting|room-loading|upgrading|unknown) waitable=true ;;
+            awaiting-model) backend_busy; [[ "$BUSY_KNOWN" == true && -n "$BUSY_REASONS" ]] && waitable=true ;;
+        esac
+        [[ "$waitable" != true ]] && return 0
+        (( SV_WAITED >= T_STORAGE_VER )) && return 0
+        if (( said == 0 )); then say "  等后端库版本一致（现在：$SV_TEXT；最多等 $T_STORAGE_VER 秒）…"; said=1; fi
+        sleep 2
+    done
 }
 
 cmd_doctor() {
@@ -1279,7 +1479,7 @@ cmd_up() {
     for sname in $(enabled_services); do adopt_service "$sname" true || true; done
     say '预检'
     preflight || die 2 "预检有 $PROBLEMS 处没过，这一次什么都没有起"
-    local names; names=($(enabled_services)); local total=${#names[@]} index=0 name title essential_done=0
+    local names; names=($(enabled_services)); local total=${#names[@]} index=0 name title essential_done=0 rs_deferred=false rs_up=true
     for name in "${names[@]}"; do
         # 后端起好之后、起下一个服务之前：等必备数据（SYST 等）入库出结论。没有全部入库不算起好，但不拦后面的服务。
         if (( essential_done == 0 )) && [[ "$name" != database && "$name" != backend ]]; then wait_essential; show_essential; essential_done=1; fi
@@ -1291,25 +1491,53 @@ cmd_up() {
         case "$name" in
             database) prepare_backend_files; mkdir -p "$DB_DATA_DIR" ;;
             backend) prepare_backend_files ;;
+            rs_server)
+                service_state backend
+                [[ "$S_STATE" == ok ]] || die 4 "后端不是正常状态（$S_REASON），不起 rs-server"
+                if [[ "$RS_WAIT_SV" == true ]]; then
+                    wait_storage_version
+                    if [[ "$SV_KIND" != ok ]]; then
+                        local wnote=''; (( SV_WAITED >= 1 )) && wnote="等了 $SV_WAITED 秒，"
+                        say "  先不起 rs-server：${wnote}后端的库版本还没对上（$SV_TEXT）。plant3d-web、后端和 plant-ui 网页版不受影响，照常能用。"
+                        [[ "$SV_KIND" == awaiting-model ]] && say '  下一步：先初始化至少一个设计库（./stack.sh init <库号> 或在界面初始化），做完再运行 ./stack.sh up 即可补起 rs-server。'
+                        rs_deferred=true; rs_up=false
+                        continue
+                    fi
+                    say "  后端的库版本一致（$SV_TEXT），可以起"
+                fi
+                prepare_rs_server_files ;;
             frontend) prepare_nginx_files ;;
         esac
         start_service "$name"
         wait_ready "$name"
     done
-    # 后端后面没有别的服务（没配前端）时，在这里等必备数据。
+    # 后端后面没有别的服务（没配前端和 rs-server）时，在这里等必备数据。
     if (( essential_done == 0 )); then wait_essential; show_essential; fi
     local e_kind="$E_KIND" e_text="$E_TEXT" init_skipped=''
+    service_state backend
+    [[ "$S_STATE" == ok ]] && update_plant_ui_web_config
     if [[ "$no_init" == true ]]; then
         [[ -n "$INIT_DBNUMS" ]] && say "按 -NoInit 不初始化（配置里点名的库 ${INIT_DBNUMS// /、} 这次不做）"
     elif [[ -n "$INIT_DBNUMS" ]]; then
         run_init "$allow_degraded" $INIT_DBNUMS
         init_skipped="$INIT_SKIPPED"
+        if [[ "$rs_deferred" == true ]] && ! state_has rs_server; then
+            http_get "$BACKEND_URL/api/v1/health" 8 || true
+            storage_version_kind "$HTTP_BODY"
+            if [[ "$SV_KIND" == ok && -z "$(port_owners "$RS_PORT")" ]]; then
+                say "rs-server（端口 $RS_PORT）：初始化之后库版本一致了（$SV_TEXT），现在把它补起来"
+                prepare_rs_server_files
+                start_service rs_server
+                wait_ready rs_server
+                rs_up=true
+            fi
+        fi
     else
         say '没有点名要初始化的库：不初始化、不生成模型。要初始化某个库，运行 ./stack.sh init <库号> 或在界面里做。'
     fi
     say ''
     show_status false || true
-    show_urls
+    show_urls "$rs_up"
     if [[ -n "$init_skipped" ]]; then
         say "服务都起好了。但配置里 [init] dbnums 点名的库 ${init_skipped// /、} 没有初始化：后端没有把它们入队（原因见上面的「后端提示」）。"
         die 4 "点名的库没有全部初始化：${init_skipped// /、}"
@@ -1438,6 +1666,21 @@ cmd_smoke() {
         if http_get "$BACKEND_URL/" 8; then result ✓ 0 'plant-ui 网页版首页打得开' "GET $BACKEND_URL/ → HTTP $HTTP_STATUS，${#HTTP_BODY} 字节"
         else result ✗ 0 'plant-ui 网页版首页打得开' "GET $BACKEND_URL/ → $HTTP_ERROR"; fi
     fi
+    if [[ "$RS_ENABLED" == true ]] && state_has rs_server && record_is_ours rs_server && rs_serves_plant_ui; then
+        if http_get "$RS_URL/config.json" 8 && is_json "$HTTP_BODY" && [[ -n "$(json_get "$HTTP_BODY" '.data_api_url')" ]]; then
+            local aurl wasm="$RS_WORK/web/pkg/rs-plant_bg.wasm"; aurl=$(json_get "$HTTP_BODY" '.assets_url')
+            if ! http_get "$RS_URL/pkg/rs-plant.js" 8; then
+                result ✗ 0 'rs-server 的网页包认 assets_url' "取不到 $RS_URL/pkg/rs-plant.js（$HTTP_ERROR）"
+            elif [[ -n "$aurl" && -f "$wasm" ]]; then
+                if grep -aqF 'assets_url' "$wasm" 2>/dev/null; then result ✓ 0 'rs-server 的网页包认 assets_url' "assets_url=$aurl"
+                else result ✗ 0 'rs-server 的网页包认 assets_url' '网页包是旧版（wasm 里没有 assets_url）'; fi
+            else
+                result – 0 'rs-server 的网页包认 assets_url' '网页包打得开，assets_url 无需或无法核对'
+            fi
+        else
+            result – 0 'rs-server 的网页包认 assets_url' '这版 rs-server 不提供 plant-ui 启动配置'
+        fi
+    fi
     if (( level >= 1 )); then
         if http_get "$BACKEND_URL/api/v1/dbnums" 60 && is_json "$HTTP_BODY"; then
             result ✓ 1 '后端的库列表读得出来' "$(json_get "$HTTP_BODY" '(.dbnums // []) | length') 个库"
@@ -1483,7 +1726,7 @@ cmd_start_one() {
         if service_health database; then say "  ✓ 数据库不归本套起（$DB_HOST:$DB_PORT）；它连得通（$H_VERSION）"; return 0; fi
         die 4 "数据库不归本套起（$DB_HOST:$DB_PORT）；现在连不上它：$H_REASON"
     fi
-    service_enabled "$name" || die 2 "配置里没有启用${title}（[frontend] enabled = false），没有可起的"
+    service_enabled "$name" || die 2 "配置里没有启用${title}（[${name}] enabled = false），没有可起的"
 
     if adopt_service "$name" true; then
         service_state "$name"
@@ -1508,6 +1751,7 @@ cmd_start_one() {
             # 数据库的账号从后端配置里读；后端配置还没生成的话要靠模板生成。
             database) [[ -f "$BACKEND_CONFIG" || -f "$BACKEND_TEMPLATE" ]] || problem "后端配置模板不在：$BACKEND_TEMPLATE（数据库的账号从后端配置里读）" '检查 [backend] config_template' ;;
             backend) check_backend_inputs ;;
+            rs_server) check_rs_inputs ;;
             frontend) check_frontend_inputs ;;
         esac
         check_port_of "$name"
@@ -1524,10 +1768,19 @@ cmd_start_one() {
                 service_health database || die 4 "数据库（$DB_HOST:$DB_PORT）连不上，起不了后端：$H_REASON"
             fi
             prepare_backend_files ;;
+        rs_server)
+            service_state backend
+            [[ "$S_STATE" == ok ]] || die 4 '后端没在正常运行，起不了 rs-server。先起后端：stack start backend'
+            if [[ "$RS_WAIT_SV" == true ]]; then
+                wait_storage_version
+                [[ "$SV_KIND" == ok ]] || die 4 "后端的库版本还没对上（$SV_TEXT），起不了 rs-server"
+            fi
+            prepare_rs_server_files ;;
         frontend) prepare_nginx_files ;;
     esac
     start_service "$name"
     wait_ready_one "$name"
+    [[ "$name" == rs_server ]] && update_plant_ui_web_config
 }
 
 # $2 = true：后端在忙、或问不到它忙不忙，也照停。
@@ -1923,7 +2176,7 @@ stack.sh $STACK_VERSION —— 读一份配置，把数据库、后端、前端�
   up [-NoInit]                按数据库、后端、前端的顺序起；已经在跑的不动
   down [-Force]               反序停。后端在忙、或问不到它忙不忙时什么都不停，加 -Force 才停
   down -WhatIf                只说会停哪些，不动手
-  start <服务>                只起一个：database、backend 或 frontend。起后端之前数据库要已经在跑
+  start <服务>                只起一个：database、backend、rs_server 或 frontend。起后端之前数据库要已经在跑
   stop <服务> [-Force]        只停一个。停后端时它在忙、或问不到它忙不忙就不停，加 -Force 才停
   restart <服务>              停了再起。停的那一步等于 stop -Force：后端在忙也照停
   init <库号…> [-AllowDegradedRooms]
@@ -1937,7 +2190,7 @@ stack.sh $STACK_VERSION —— 读一份配置，把数据库、后端、前端�
   0 成功；2 配置或预检有问题；3 另一个 stack 命令在跑；4 服务没起好、没停下来、必备数据未入全或初始化/房间重建未成；5 状态或冒烟有不正常的；6 后端在忙，什么都没停
 
 这一版没有的（Windows 的 stack.ps1 有）
-  watch、prepare、config、rs-server、开发档前端。
+  watch、prepare、config、开发档前端。
 HELP
 }
 
@@ -1978,11 +2231,11 @@ main() {
                 exit 2
             fi ;;
         start|stop|restart)
+            [[ "$target" == rs-server ]] && target=rs_server
             case "$target" in
-                database|backend|frontend) ;;
-                rs_server|rs-server) printf '%s\n' 'Linux 版入口的第一版还没有接 rs-server。' >&2; exit 2 ;;
-                '') printf '%s\n' "「$command」后面要跟一个服务名：database、backend 或 frontend。例如：stack.sh $command backend" >&2; exit 2 ;;
-                *) printf '%s\n' "不认识的服务名「$target」。认识的有 database、backend、frontend。" >&2; exit 2 ;;
+                database|backend|rs_server|frontend) ;;
+                '') printf '%s\n' "「$command」后面要跟一个服务名：database、backend、rs_server 或 frontend。例如：stack.sh $command backend" >&2; exit 2 ;;
+                *) printf '%s\n' "不认识的服务名「$target」。认识的有 database、backend、rs_server、frontend。" >&2; exit 2 ;;
             esac ;;
         watch|prepare|config) printf '%s\n' "Linux 版入口的第一版还没有「$command」这个命令。可用的命令：$commands。" >&2; exit 2 ;;
         *) printf '%s\n' "不认识的命令「$command」。可用的命令：$commands。" >&2; exit 2 ;;
