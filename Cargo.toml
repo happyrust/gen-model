@@ -341,6 +341,14 @@ proptest = "1"
 cc = { version = "1.0", features = ["parallel"] }
 winresource = "0.1.31"
 
+# e3d-model 的 CSG 内核（manifold-rust）在 debug 构建里也开优化：依赖里写的 profile 不生效，得在这里写；
+# 旧内核是编好的 C++ 静态库，debug 测试也跑在优化过的内核上。
+[profile.dev.package.manifold-rust]
+opt-level = 3
+
+[profile.dev.package.clipper2-rust]
+opt-level = 3
+
 
 #[profile.release]
 #lto = true
