@@ -2647,8 +2647,8 @@ function Update-StorageVersionRoomKind($Out) {
 # 把后端健康检查里和库版本有关的几格归成一种情况。这个函数不碰系统（测试直接喂假数据）。
 # $Health 是 /api/v1/health 解析出来的对象（$null = 后端没有应答）。Kind：
 #   ok             库里的版本记录和程序要的一致
-#   starting       还没有版本记录，后端还在做启动（initialization.status = discovering）——全新的库，
-#                  缺省配置下后端做完启动时自己会写上（样例工程十来秒）
+#   starting       还没有版本记录，后端还在做启动（initialization.status = discovering，或 startup_reconcile_pending = true）——
+#                  全新的库，缺省配置下后端做完启动时自己会写上（样例工程十来秒，含房冷启动再多约一两分钟）
 #   awaiting-model 还没有版本记录，后端的启动做完了，但它管的库的模型面还没就绪（initialization.model_ready 不是 true）：
 #                  要么有库正在初始化（做完会写），要么在等库被初始化——配了 watch_dbnums 的新库就停在这里，
 #                  第一次初始化完成才写版本记录
@@ -2667,7 +2667,7 @@ function Update-StorageVersionRoomKind($Out) {
 function Get-StorageVersionKind($Health) {
     $out = @{
         Kind = 'unknown'; Known = $false; CaughtUp = $false; Text = '后端没有应答'; Stored = $null; Expected = $null
-        ModelReady = $false; InitStatus = ''; Watch = @(); Idle = $false; UpgradeDone = 0; UpgradeTotal = 0
+        ModelReady = $false; InitStatus = ''; StartupReconcilePending = $false; Watch = @(); Idle = $false; UpgradeDone = 0; UpgradeTotal = 0
         RoomStatus = 'unknown'; RoomPhase = ''; RoomReason = ''; RoomGeneration = ''; Rooms = 0
         RoomPanelsReady = 0; RoomPanelsTotal = 0; RoomProblems = @(); RoomOwedDbnums = @()
         RoomExplicitLoading = $false; RoomExplicitBlocked = $false; RoomPresent = $false; RoomEdgeInFlight = $false
@@ -2684,6 +2684,7 @@ function Get-StorageVersionKind($Health) {
     $init = Get-Prop $Health 'initialization'
     $out.ModelReady = ((Get-Prop $init 'model_ready') -eq $true)
     $out.InitStatus = [string](Get-Prop $init 'status')
+    $out.StartupReconcilePending = ((Get-Prop $init 'startup_reconcile_pending') -eq $true)
     $out.Watch = @(Get-Prop $Health 'watch_dbnums' | Where-Object { $null -ne $_ })
     $shown = $out.Stored
     if ($null -eq $shown) { $shown = '还没有' }
@@ -2697,7 +2698,7 @@ function Get-StorageVersionKind($Health) {
     elseif ($upgradeState -eq 'failed') { $out.Kind = 'upgrade-failed' }
     elseif ($null -eq $out.Stored) {
         if ($out.ModelReady) { $out.Kind = 'no-record' }
-        elseif ($out.InitStatus -eq '' -or $out.InitStatus -eq 'discovering') { $out.Kind = 'starting' }
+        elseif ($out.InitStatus -eq '' -or $out.InitStatus -eq 'discovering' -or $out.StartupReconcilePending) { $out.Kind = 'starting' }
         else { $out.Kind = 'awaiting-model' }
     }
     elseif ([long]$out.Stored -lt [long]$out.Expected) { $out.Kind = 'old' }

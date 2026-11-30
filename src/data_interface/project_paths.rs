@@ -295,6 +295,11 @@ pub fn path_key(path: &Path) -> String {
         .replace(['/', '\\'], &SEP.to_string());
     if cfg!(windows) {
         text = text.to_ascii_lowercase();
+        if let Some(rest) = text.strip_prefix(r"\\?\unc\") {
+            text = format!(r"\\{rest}");
+        } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+            text = rest.to_string();
+        }
     }
     let trimmed = text.trim_end_matches(SEP);
     // 根本身（`/`、`C:\`）修完会变空，那时保留原值。
@@ -1090,5 +1095,22 @@ mod tests {
                 .is_empty()
         );
         let _ = dir;
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_verbatim_prefix_stripped_in_path_key_and_prefix_match() {
+        assert_eq!(
+            path_key(Path::new(r"\\?\D:\AVEVA\Projects\ams000")),
+            path_key(Path::new(r"D:\AVEVA\Projects\ams000"))
+        );
+        assert_eq!(
+            path_key(Path::new(r"\\?\UNC\filesrv\share\ams000")),
+            path_key(Path::new(r"\\filesrv\share\ams000"))
+        );
+        assert!(path_starts_with(
+            Path::new(r"\\?\D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000\ams7997_0001"),
+            Path::new(r"D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000")
+        ));
     }
 }
