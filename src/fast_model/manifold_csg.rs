@@ -70,11 +70,42 @@ pub(crate) fn plant_mesh_to_manifold(mesh: &PlantMesh, mat: DMat4) -> anyhow::Re
         .map_err(|error| anyhow!("manifold-csg ingest failed: {error}"))
 }
 
+/// 能导出 f64 网格、能整只仿射变换的实体，转 `PlantMesh` 只用这两样。
+///
+/// 这里自己的设计布尔（ADR-029）用 manifold-csg 的 `Manifold`；e3d-model 交来的实体是它的 `csg::Manifold`
+/// （纯 Rust 的 manifold-rust 内核）。两种实体走同一套转换口径。
+pub trait MeshSolid: Sized {
+    /// `(顶点属性, 每点属性数, 三角形下标)`，前三个属性是 x、y、z。
+    fn to_mesh_f64(&self) -> (Vec<f64>, usize, Vec<u64>);
+    /// 列主序 4×3 仿射（同 [`dmat4_to_affine4x3`]）。
+    fn transform(&self, m: &[f64; 12]) -> Self;
+}
+
+impl MeshSolid for Manifold {
+    fn to_mesh_f64(&self) -> (Vec<f64>, usize, Vec<u64>) {
+        Manifold::to_mesh_f64(self)
+    }
+
+    fn transform(&self, m: &[f64; 12]) -> Self {
+        Manifold::transform(self, m)
+    }
+}
+
+impl MeshSolid for e3d_model::csg::Manifold {
+    fn to_mesh_f64(&self) -> (Vec<f64>, usize, Vec<u64>) {
+        e3d_model::csg::Manifold::to_mesh_f64(self)
+    }
+
+    fn transform(&self, m: &[f64; 12]) -> Self {
+        e3d_model::csg::Manifold::transform(self, m)
+    }
+}
+
 /// 把 libgm/Core3D 兼容的 Manifold 实体转成 Plant UI 旧版 `.mesh` 格式。
 ///
 /// 直读生成器和原有参数化生成器必须共用这一个转换口径，否则硬边
 /// 法线、f32 退化三角形和 AABB 处理会漂移。
-pub fn manifold_to_plant_mesh(solid: &Manifold) -> PlantMesh {
+pub fn manifold_to_plant_mesh(solid: &impl MeshSolid) -> PlantMesh {
     let (props, n_props, tri) = solid.to_mesh_f64();
     if n_props < 3 || tri.len() < 3 || props.len() < n_props {
         return PlantMesh::default();
@@ -186,14 +217,17 @@ pub fn manifold_to_plant_mesh(solid: &Manifold) -> PlantMesh {
 /// Convert and concatenate independent display parts without a boolean union.
 /// This preserves E3D RVM component boundaries for touching or overlapping
 /// catalogue primitives.
-pub fn manifolds_to_plant_mesh(solids: &[Manifold]) -> PlantMesh {
+pub fn manifolds_to_plant_mesh<S: MeshSolid>(solids: &[S]) -> PlantMesh {
     manifolds_to_transformed_plant_mesh(solids, DMat4::IDENTITY)
 }
 
 /// Apply one placement to every independent part, then concatenate their
 /// triangles without a boolean union.  Persistence uses this with the inverse
 /// world matrix so content addressing remains local and reusable.
-pub fn manifolds_to_transformed_plant_mesh(solids: &[Manifold], transform: DMat4) -> PlantMesh {
+pub fn manifolds_to_transformed_plant_mesh<S: MeshSolid>(
+    solids: &[S],
+    transform: DMat4,
+) -> PlantMesh {
     let mut out = PlantMesh::default();
     let mut aabb = Aabb::new_invalid();
     for solid in solids {

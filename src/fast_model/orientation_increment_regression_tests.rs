@@ -13,7 +13,6 @@ use crate::fast_model::room_model::{
 use crate::fast_model::room_resident::{
     MeshCache, ResidentForm, ResidentManifest, ResidentRoomModel,
 };
-use ::manifold_csg;
 use e3d_model::element_diff::ElementDiff;
 use glam::DVec3;
 
@@ -136,7 +135,7 @@ fn plan(before: State, after: State) -> Vec<TransformAnchor> {
 
 fn generated(state: State) -> GeneratedElement {
     let world = state.child_world();
-    let solid = manifold_csg::Manifold::cube(state.size.x, state.size.y, state.size.z, true)
+    let solid = e3d_model::csg::Manifold::cube(state.size.x, state.size.y, state.size.z, true)
         .transform(&dmat4_to_affine4x3(world));
     GeneratedElement {
         geometry_id: GeometryId::Element {
