@@ -533,6 +533,40 @@ describe('组上的操作和操作弹窗', () => {
       'POST /v1/collab/activate'
     ]);
   });
+  it('移出成功但轮换中途失败后点重试（#447）：仍只向剩余成员重发，绝不再向已移出成员发请求', async () => {
+    let failOnce = true;
+    override = (s) => {
+      if (s.method === 'PUT' && s.path === '/v1/collab/config' && failOnce) {
+        failOnce = false;
+        throw Object.assign(new Error('写入配置失败'), { status: 400 });
+      }
+      return undefined;
+    };
+    const { c } = await toStatus();
+    await c.onAct('remove', { member: KEY_B });
+    await c.opOk();
+    await flush();
+    expect(writesOf(OTHER)).toEqual([
+      'POST /v1/sites/PLANT-B/collab/stop',
+      'DELETE /v1/sites/PLANT-B/collab/config',
+      'DELETE /v1/sites/PLANT-B/collab/group'
+    ]);
+    // 轮换写配置阶段失败后，从失败步重试仍只落在本机剩余成员上，不触碰已移出的 PLANT-B
+    expect(c.s.result).toMatchObject({ ok: false });
+    const failedKey = Object.keys((c.s.result as { members: Record<string, { ok: boolean }> }).members)
+      .find((k) => (c.s.result as { members: Record<string, { ok: boolean }> }).members[k]?.ok === false);
+    expect(failedKey).toBe(KEY_A);
+    c.retryFrom('retry-member', KEY_A);
+    await flush();
+    expect(c.s.result).toMatchObject({ ok: true });
+    expect(writesOf(OTHER)).toEqual([
+      'POST /v1/sites/PLANT-B/collab/stop',
+      'DELETE /v1/sites/PLANT-B/collab/config',
+      'DELETE /v1/sites/PLANT-B/collab/group'
+    ]);
+    expect(writesOf('本机').filter((w) => w === 'PUT /v1/collab/config')).toHaveLength(2);
+    expect(writesOf('本机').filter((w) => w === 'POST /v1/collab/activate')).toHaveLength(1);
+  });
   it('移出时不勾「移出后轮换」：移完弹一条常驻提示建议轮换，重读列表', async () => {
     const { c, toasts, page } = await toStatus();
     await c.onAct('remove', { member: KEY_B });
