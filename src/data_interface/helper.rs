@@ -22,7 +22,7 @@ pub(crate) fn pe_thing_to_refno(value: Thing) -> anyhow::Result<RefnoEnum> {
 pub(crate) async fn collect_pe_subtree_refnos(
     refnos: &[RefnoEnum],
 ) -> anyhow::Result<HashSet<RefnoEnum>> {
-    collect_pe_subtree_refnos_from(&crate::data_interface::staging::active_data_db(), refnos).await
+    collect_pe_subtree_refnos_from(&aios_core::SUL_DB.clone(), refnos).await
 }
 
 pub(crate) async fn collect_pe_subtree_refnos_from(
@@ -274,7 +274,8 @@ async fn existing_inst_relate_refnos(
             .map(RefnoEnum::to_inst_relate_key)
             .collect::<Vec<_>>()
             .join(",");
-        let mut response = crate::data_interface::staging::active_data_db()
+        let mut response = aios_core::SUL_DB
+            .clone()
             .query(format!(
                 "SELECT VALUE in FROM [{keys}] WHERE record::exists(id);"
             ))

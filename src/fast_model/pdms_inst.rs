@@ -655,7 +655,7 @@ impl ResolvedInstMeta {
 pub(crate) async fn resolve_inst_meta(
     refnos: &[RefnoEnum],
 ) -> anyhow::Result<HashMap<RefU64, ResolvedInstMeta>> {
-    let db = crate::data_interface::staging::active_data_db();
+    let db = aios_core::SUL_DB.clone();
     resolve_inst_meta_on(&db, refnos).await
 }
 

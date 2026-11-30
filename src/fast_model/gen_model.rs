@@ -533,9 +533,7 @@ pub async fn gen_geos_data_by_dbnum(
                         .collect::<Vec<_>>()
                         .join(",")
                 );
-                let mut response = crate::data_interface::staging::active_data_db()
-                    .query(sql)
-                    .await?;
+                let mut response = aios_core::SUL_DB.clone().query(sql).await?;
                 // response.take_errors()
                 let tuples: Vec<(RefnoEnum, f32, String)> = response.take(0)?;
                 // dbg!(&tuples[0]);
@@ -868,10 +866,7 @@ pub async fn gen_geos_data(
                     .collect::<Vec<_>>()
                     .join(",")
             );
-            let mut response = crate::data_interface::staging::active_data_db()
-                .query(sql)
-                .await?
-                .check()?;
+            let mut response = aios_core::SUL_DB.clone().query(sql).await?.check()?;
             let bran_children_refnos = response.take::<Vec<RefnoEnum>>(0)?;
             let single_refnos = target_refnos
                 .iter()
