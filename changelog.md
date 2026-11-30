@@ -1,3 +1,10 @@
+## 2026-12-01
+
+### 校审任务列表和详情带上真实流转步（happyrust/plant3d-web#86）
+
+- **为什么**：任务对象上的 `workflowHistory` 一直是建单时写的 `[]`，真流转步只在 `review_workflow_history` 表里，只有 `GET /api/review/tasks/{id}/workflow` 读它。设计侧「批注处理」面板因此显示「退回自 —」，退回时间只能标「约」，退回单排序跟着 `updatedAt` 变。
+- **改**：返回任务的接口按本批 `task_id` 一次查询 `review_workflow_history` 合入 `workflowHistory`（`operator*` 为空时回退 `actor*`），`/workflow` 用同一份映射；建单不再写任务行上的 `workflow_history`，任务行映射不再读它。前端的归一已在 plant3d-web `165c3d46` 合入，不用再改。
+
 ## 2026-11-30
 
 ### 后端升至 0.1.57、部署面板升至 0.1.9、stack 升至 0.5.1：Ubuntu 24.04 原生离线部署包落定与全栈更新日志进面板

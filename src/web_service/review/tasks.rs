@@ -622,7 +622,6 @@ async fn create_task(
             attachments = $attachments,
             due_date = $due_date,
             current_node = 'sj',
-            workflow_history = [],
             created_at = time::now(),
             updated_at = time::now()
     "#;
@@ -1057,7 +1056,8 @@ async fn resave_existing_task(
     .and_then(|rows| rows.into_iter().next());
     match reread {
         Some(row) => {
-            let task = hydrate_task_attachments(row.to_review_task()).await;
+            let mut task = hydrate_task_attachments(row.to_review_task()).await;
+            attach_workflow_history(std::slice::from_mut(&mut task)).await;
             info!(
                 "[REVIEW_API.create_task] RESAVE_OK task_id={} form_id={} actor_id={} components={} elapsed_ms={}",
                 task.id,
@@ -1203,6 +1203,7 @@ async fn list_tasks(Query(query): Query<TaskListQuery>) -> impl IntoResponse {
             }
 
             let total = total.saturating_sub(skipped_rows as i64);
+            attach_workflow_history(&mut tasks).await;
 
             (
                 StatusCode::OK,
@@ -1255,7 +1256,8 @@ async fn get_task(Path(id): Path<String>) -> impl IntoResponse {
         Ok(mut response) => {
             let rows: Vec<TaskRow> = response.take(0).unwrap_or_default();
             if let Some(row) = rows.into_iter().next() {
-                let task = hydrate_task_attachments(row.to_review_task()).await;
+                let mut task = hydrate_task_attachments(row.to_review_task()).await;
+                attach_workflow_history(std::slice::from_mut(&mut task)).await;
                 (
                     StatusCode::OK,
                     Json(TaskResponse {
@@ -1421,7 +1423,8 @@ async fn update_task(
             {
                 let rows: Vec<TaskRow> = resp.take(0).unwrap_or_default();
                 if let Some(row) = rows.into_iter().next() {
-                    let task = hydrate_task_attachments(row.to_review_task()).await;
+                    let mut task = hydrate_task_attachments(row.to_review_task()).await;
+                    attach_workflow_history(std::slice::from_mut(&mut task)).await;
                     // `components` 变了就同步 `review_form_model`（PMS `workflow/sync` 的 `data.models`
                     // 读的是它；计划 D6 / T1-4）。失败不回滚任务行——与 `create_task` 首建回填同口径，
                     // 但要响亮：进响应 `error_message`，前端会原文展示。
@@ -2773,45 +2776,8 @@ async fn get_workflow_history(Path(id): Path<String>) -> impl IntoResponse {
     };
 
     // 2. 查询工作流历史
-    #[derive(Debug, Deserialize)]
-    struct WorkflowRow {
-        task_id: Option<String>,
-        node: Option<String>,
-        action: Option<String>,
-        operator_id: Option<String>,
-        operator_name: Option<String>,
-        comment: Option<String>,
-        timestamp: Option<surrealdb::sql::Datetime>,
-    }
-
-    let history_sql = r#"
-        SELECT * FROM review_workflow_history
-        WHERE task_id = $task_id
-        ORDER BY timestamp ASC
-    "#;
-
-    let history = match await_review_query(
-        "review.workflow.history",
-        db.query(history_sql).bind(("task_id", id.clone())),
-    )
-    .await
-    {
-        Ok(mut resp) => {
-            let rows: Vec<WorkflowRow> = resp.take(0).unwrap_or_default();
-            rows.into_iter()
-                .map(|r| WorkflowStep {
-                    node: r.node.unwrap_or_default(),
-                    action: r.action.unwrap_or_default(),
-                    operator_id: r.operator_id.unwrap_or_default(),
-                    operator_name: r.operator_name.unwrap_or_default(),
-                    comment: r.comment,
-                    timestamp: r
-                        .timestamp
-                        .map(|dt| dt.timestamp_millis())
-                        .unwrap_or_else(|| chrono::Utc::now().timestamp_millis()),
-                })
-                .collect()
-        }
+    let history = match query_workflow_steps_by_task(std::slice::from_ref(&id)).await {
+        Ok(mut grouped) => grouped.remove(&id).unwrap_or_default(),
         Err(e) => {
             warn!("Failed to get workflow history: {}", e);
             vec![]

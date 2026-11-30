@@ -99,6 +99,8 @@ claims：`{project_id, user_id, user_name, role?, workflow_mode?, exp, iat}`；*
 ```
 
 `status` 取值：`draft | submitted | in_review | approved | rejected | cancelled`（旧端口径）；`priority` 缺省 `medium`。
+
+`workflowHistory` 取自 `review_workflow_history`：列表、详情与 `GET /api/review/tasks/{id}/workflow` 同源同序（`timestamp` 升序），`operatorId / operatorName` 为空时回退 `actor_id / actor_name`。任务行上不存流转步。
 信封：`TaskResponse = {success, task?, error_message?}`、`TaskListResponse = {success, tasks, total, error_message?}`、
 `ActionResponse = {success, message?, error_message?}`。
 
@@ -305,3 +307,9 @@ CollisionItem = { ObjectOneLoc, ObjectOne, ObjectTowLoc, ObjectTow,   // "Tow" �
 - `workflow/verify`：`active` 对「主单据存在但未建 task」不再放行，改 `passed=false, block_code="TASK_NOT_CREATED"`；主单据不存在一律 404；通过响应新回填 `actor_id / owner_id / owner_source`（诊断）。
 - `POST /api/review/tasks` 带 `formId` 命中 `sj` 节点活动任务 → 更新而非返回旧任务；非 `sj` → 409（新错误文本，键集不变）。`PATCH /api/review/tasks/{id}` 改 `components` 同步 `review_form_model`。`review_forms.project_id` 不再被 `modelName` 覆盖。
 - 同日 T6 / T7：`workflow/verify` / `sync` 的 `actor.id` 须与 token 持有人一致（403 `ACTOR_MISMATCH`）；external 模式 `agree` / `return` 校当前节点负责人（verify `OWNER_MISMATCH` 软阻断 / sync 403）；批注闸门加 `obb`、取记录按 `form_id` 兼收 `task_id`。
+
+### 2026-12-01 任务对象补回流转步（happyrust/plant3d-web#86）
+
+- 返回任务的接口（列表、详情、`PATCH`、二次保存、`sync` 导出、PMS 按 `form_id` 取任务）的 `workflowHistory` 改为按本批 `task_id` 一次查询 `review_workflow_history` 合入，和 `GET /api/review/tasks/{id}/workflow` 逐条相同。此前一直是建单时写的 `[]`。
+- 建单不再写 `review_tasks.workflow_history`，任务行映射不再读它，老行上的值被忽略。
+- 计划：plant3d-web `docs/plans/2026-10-10-review-task-workflow-history-fix-plan.md`（T1–T4）。

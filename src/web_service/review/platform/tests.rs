@@ -212,7 +212,6 @@ async fn insert_task_with_form_id(form_id: &str, user_id: &str) {
                 components = [],
                 attachments = NONE,
                 current_node = $current_node,
-                workflow_history = [],
                 created_at = time::now(),
                 updated_at = time::now()
             "#,
@@ -262,7 +261,6 @@ async fn insert_task_seed(
                 components = [],
                 attachments = NONE,
                 current_node = $current_node,
-                workflow_history = [],
                 created_at = time::now(),
                 updated_at = time::now()
             "#,
@@ -1631,7 +1629,7 @@ async fn test_annotation_gate_sees_records_hung_on_sibling_task_of_same_form() {
                 status = 'submitted', priority = 'medium', requester_id = 'SJ', requester_name = 'SJ',
                 checker_id = 'JH', checker_name = 'JH', approver_id = 'SH', approver_name = 'SH',
                 reviewer_id = 'JH', reviewer_name = 'JH', components = [], attachments = NONE,
-                current_node = 'jd', workflow_history = [],
+                current_node = 'jd',
                 created_at = time::now(), updated_at = time::now();
             "#,
         )
@@ -2573,14 +2571,14 @@ async fn test_create_task_dedup_and_find_task_by_form_id_pick_the_same_task() {
                 status = 'draft', priority = 'medium', requester_id = 'SJ', requester_name = 'SJ',
                 checker_id = 'JH', checker_name = 'JH', approver_id = 'SH', approver_name = 'SH',
                 reviewer_id = 'JH', reviewer_name = 'JH', components = [], attachments = NONE,
-                current_node = 'sj', workflow_history = [],
+                current_node = 'sj',
                 created_at = time::now() - 2h, updated_at = time::now() - 2h;
             CREATE ONLY type::thing('review_tasks', 'task-dedup-newer') SET
                 form_id = $form_id, title = 'newer', description = '', model_name = 'newer',
                 status = 'draft', priority = 'medium', requester_id = 'SJ', requester_name = 'SJ',
                 checker_id = 'JH', checker_name = 'JH', approver_id = 'SH', approver_name = 'SH',
                 reviewer_id = 'JH', reviewer_name = 'JH', components = [], attachments = NONE,
-                current_node = 'sj', workflow_history = [],
+                current_node = 'sj',
                 created_at = time::now() - 1h, updated_at = time::now() - 1h;
             "#,
         )
@@ -2731,6 +2729,235 @@ async fn test_external_workflow_mode_blocks_internal_transitions() {
         assert_eq!(payload["error_code"], "WORKFLOW_MODE_EXTERNAL");
         assert_eq!(payload["error_message"], "外部流程模式下流转由 PMS 驱动");
     }
+}
+
+/// happyrust/plant3d-web#86：退回之后，任务详情和任务列表上的 `workflowHistory` 都带着 return 那一步，
+/// 和 `/workflow` 读到的是同一份。设计侧「批注处理」面板的「退回自 / 退回时间」只读前两条。
+#[tokio::test]
+async fn test_task_detail_and_list_carry_the_return_step() {
+    let form_id = "FORM-HISTORY-86";
+    cleanup_form_bundle(form_id).await;
+    seed_form_stub(form_id, "SJ", Some("sj")).await;
+    let designer = designer_token_with_mode("project-1", "SJ", Some("manual"));
+    let checker = designer_token_with_mode("project-1", "JH", Some("manual"));
+
+    let (status, created) = tasks_request(
+        "POST",
+        "/api/review/tasks",
+        &designer,
+        Some(create_task_body(form_id, "退回单", "", &["24381/86"])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let task_id = created["task"]["id"].as_str().expect("task id").to_string();
+
+    let (status, submitted) = tasks_request(
+        "POST",
+        &format!("/api/review/tasks/{task_id}/submit"),
+        &designer,
+        Some(serde_json::json!({ "comment": "送审" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{submitted}");
+
+    let (status, returned) = tasks_request(
+        "POST",
+        &format!("/api/review/tasks/{task_id}/return"),
+        &checker,
+        Some(serde_json::json!({ "targetNode": "sj", "reason": "复现用" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{returned}");
+
+    let (status, workflow) = tasks_request(
+        "GET",
+        &format!("/api/review/tasks/{task_id}/workflow"),
+        &designer,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{workflow}");
+    let history = workflow["history"].clone();
+    assert_eq!(
+        history.as_array().map(Vec::len),
+        Some(2),
+        "送审一步、退回一步：{history}"
+    );
+    let last = history
+        .as_array()
+        .and_then(|steps| steps.last())
+        .unwrap_or_else(|| panic!("/workflow 应有流转步：{workflow}"));
+    assert_eq!(last["action"], "return", "{history}");
+    assert_eq!(last["node"], "jd", "{history}");
+    assert_eq!(last["operatorId"], "JH", "{history}");
+    assert_eq!(last["comment"], "复现用", "{history}");
+
+    let (status, detail) = tasks_request(
+        "GET",
+        &format!("/api/review/tasks/{task_id}"),
+        &designer,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["task"]["workflowHistory"], history, "详情");
+
+    let (status, list) = tasks_request(
+        "GET",
+        &format!("/api/review/tasks?form_id={form_id}"),
+        &designer,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let listed = list["tasks"]
+        .as_array()
+        .and_then(|tasks| tasks.iter().find(|task| task["id"] == task_id.as_str()))
+        .unwrap_or_else(|| panic!("列表里没有 {task_id}：{list}"));
+    assert_eq!(listed["workflowHistory"], history, "列表");
+
+    cleanup_form_bundle(form_id).await;
+}
+
+/// happyrust/plant3d-web#86：PMS `workflow/sync action=return` 之后，任务详情同样带着 return 那一步。
+#[tokio::test]
+async fn test_task_detail_carries_the_pms_return_step() {
+    let form_id = "FORM-HISTORY-86-PMS";
+    insert_task_seed(form_id, "SJ", "JH", "SH", "jd", "submitted").await;
+    seed_form_stub(form_id, "SJ", Some("sj")).await;
+    let task_id = format!("task-{}", form_id.to_lowercase());
+
+    let (status, payload) = post_sync(serde_json::json!({
+        "form_id": form_id,
+        "token": s2s_token("JH", "jd"),
+        "action": "return",
+        "actor": { "id": "JH", "name": "JH", "roles": "jd" },
+        "next_step": { "assignee_id": "SJ", "name": "SJ", "roles": "sj" },
+        "comments": "PMS 退回"
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", payload.message);
+
+    let token = designer_token("project-1", "SJ");
+    let (status, workflow) = tasks_request(
+        "GET",
+        &format!("/api/review/tasks/{task_id}/workflow"),
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{workflow}");
+    let history = workflow["history"].clone();
+    assert_eq!(history.as_array().map(Vec::len), Some(1), "{history}");
+    assert_eq!(history[0]["action"], "return", "{history}");
+    assert_eq!(history[0]["node"], "jd", "{history}");
+    assert_eq!(history[0]["operatorId"], "JH", "{history}");
+    assert_eq!(history[0]["comment"], "PMS 退回", "{history}");
+
+    let (status, detail) =
+        tasks_request("GET", &format!("/api/review/tasks/{task_id}"), &token, None).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["task"]["workflowHistory"], history, "详情");
+
+    cleanup_form(form_id).await;
+}
+
+/// happyrust/plant3d-web#86：一页列表里各单只带自己的流转步，按时间先后；没有流转步的单是空数组。
+#[tokio::test]
+async fn test_task_list_keeps_each_tasks_own_history() {
+    let requester = "SJ-86-LIST";
+    let forms = [
+        "FORM-HISTORY-86-A",
+        "FORM-HISTORY-86-B",
+        "FORM-HISTORY-86-C",
+    ];
+    for form_id in forms {
+        insert_task_seed(form_id, requester, "JH", "SH", "sj", "draft").await;
+    }
+    let task_id = |form_id: &str| format!("task-{}", form_id.to_lowercase());
+    // 倒着写进去，读回来要按 timestamp 升序
+    for (form_id, action, at) in [
+        (forms[0], "return", "2026-11-30T02:00:00Z"),
+        (forms[0], "submit", "2026-11-30T01:00:00Z"),
+        (forms[1], "submit", "2026-11-30T01:30:00Z"),
+    ] {
+        test_db()
+            .await
+            .query(
+                "CREATE review_workflow_history CONTENT { task_id: $task_id, form_id: $form_id, \
+                 node: 'jd', action: $action, operator_id: 'JH', operator_name: 'JH', \
+                 actor_id: 'JH', actor_name: 'JH', comment: $action, timestamp: <datetime> $at }",
+            )
+            .bind(("task_id", task_id(form_id)))
+            .bind(("form_id", form_id.to_string()))
+            .bind(("action", action.to_string()))
+            .bind(("at", at.to_string()))
+            .await
+            .expect("seed history")
+            .check()
+            .expect("seed history statements");
+    }
+
+    let token = designer_token("project-1", requester);
+    let (status, list) = tasks_request(
+        "GET",
+        &format!("/api/review/tasks?requester_id={requester}"),
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let actions = |form_id: &str| -> Vec<String> {
+        let id = task_id(form_id);
+        list["tasks"]
+            .as_array()
+            .and_then(|tasks| tasks.iter().find(|task| task["id"] == id.as_str()))
+            .unwrap_or_else(|| panic!("列表里没有 {id}：{list}"))["workflowHistory"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{id} 的 workflowHistory 不是数组：{list}"))
+            .iter()
+            .map(|step| step["action"].as_str().unwrap_or_default().to_string())
+            .collect()
+    };
+    assert_eq!(actions(forms[0]), vec!["submit", "return"]);
+    assert_eq!(actions(forms[1]), vec!["submit"]);
+    assert!(actions(forms[2]).is_empty());
+
+    for form_id in forms {
+        cleanup_form(form_id).await;
+    }
+}
+
+/// happyrust/plant3d-web#86：只有 `actor_*` 的旧流转行，任务对象上那一步的操作人照样有值。
+#[tokio::test]
+async fn test_task_detail_falls_back_to_actor_fields() {
+    let form_id = "FORM-HISTORY-86-ACTOR";
+    insert_task_seed(form_id, "SJ", "JH", "SH", "sj", "draft").await;
+    let task_id = format!("task-{}", form_id.to_lowercase());
+    test_db()
+        .await
+        .query(
+            "CREATE review_workflow_history CONTENT { task_id: $task_id, form_id: $form_id, \
+             node: 'jd', action: 'return', actor_id: 'JH', actor_name: '张校对', \
+             comment: '只有 actor', timestamp: time::now() }",
+        )
+        .bind(("task_id", task_id.clone()))
+        .bind(("form_id", form_id.to_string()))
+        .await
+        .expect("seed history")
+        .check()
+        .expect("seed history statements");
+
+    let token = designer_token("project-1", "SJ");
+    let (status, detail) =
+        tasks_request("GET", &format!("/api/review/tasks/{task_id}"), &token, None).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let steps = &detail["task"]["workflowHistory"];
+    assert_eq!(steps.as_array().map(Vec::len), Some(1), "{steps}");
+    assert_eq!(steps[0]["operatorId"], "JH", "{steps}");
+    assert_eq!(steps[0]["operatorName"], "张校对", "{steps}");
+
+    cleanup_form(form_id).await;
 }
 
 async fn annotation_state_request(

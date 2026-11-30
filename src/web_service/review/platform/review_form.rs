@@ -22,8 +22,8 @@ use surrealdb::sql::Thing;
 
 use super::super::annotation_state::delete_annotation_states_by_form_id;
 use super::super::common::{
-    ReviewTask, TaskRow, await_review_query, fresh_review_db, hydrate_task_attachments,
-    record_id_to_string,
+    ReviewTask, TaskRow, attach_workflow_history, await_review_query, fresh_review_db,
+    hydrate_task_attachments, record_id_to_string,
 };
 use super::super::schema::review_schema_ready;
 use super::types::{
@@ -506,14 +506,16 @@ pub(in crate::web_service::review) async fn find_active_task_row_by_form_id(
     Ok(rows.into_iter().next())
 }
 
-/// 按 `form_id` 取最近更新的一条**活动**任务（软删过滤 [`REVIEW_TASK_ACTIVE_SQL`]），并水合附件。
+/// 按 `form_id` 取最近更新的一条**活动**任务（软删过滤 [`REVIEW_TASK_ACTIVE_SQL`]），并水合附件与流转步。
 pub async fn find_task_by_form_id(form_id: &str) -> anyhow::Result<Option<ReviewTask>> {
     let task = find_active_task_row_by_form_id(form_id)
         .await?
         .map(TaskRow::to_review_task);
 
     if let Some(task) = task {
-        return Ok(Some(hydrate_task_attachments(task).await));
+        let mut task = hydrate_task_attachments(task).await;
+        attach_workflow_history(std::slice::from_mut(&mut task)).await;
+        return Ok(Some(task));
     }
 
     Ok(None)
