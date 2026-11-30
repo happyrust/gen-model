@@ -2523,3 +2523,229 @@ async fn test_external_workflow_mode_blocks_internal_transitions() {
         assert_eq!(payload["error_message"], "外部流程模式下流转由 PMS 驱动");
     }
 }
+
+async fn annotation_state_request(
+    method: &str,
+    uri: &str,
+    token: &str,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, serde_json::Value) {
+    ensure_test_db().await;
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"));
+    let body = match body {
+        Some(json) => {
+            builder = builder.header("content-type", "application/json");
+            Body::from(json.to_string())
+        }
+        None => Body::empty(),
+    };
+    let response = super::super::annotation_state::routes::<()>()
+        .oneshot(builder.body(body).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|e| panic!("{method} {uri} body: {e}: {}", String::from_utf8_lossy(&bytes)));
+    (status, json)
+}
+
+/// #445：设计将批注标为 `wont_fix` 后校对点 `agree`，必须保留 `resolutionStatus = "wont_fix"`
+/// （含 history 第二条），且过 `POST /api/review/annotations/check` 判为已通过、不拦流转。
+#[tokio::test]
+async fn test_agree_after_wont_fix_preserves_wont_fix_and_passes_annotation_check() {
+    let form_id = "FORM-445-WONT-FIX";
+    cleanup_form_bundle(form_id).await;
+    seed_task_with_record(
+        form_id,
+        "jd",
+        "submitted",
+        "ann-445-wontfix",
+        "直管段长度复核",
+        None,
+        None,
+        "rec-445-wontfix",
+    )
+    .await;
+    let task = super::review_form::find_task_by_form_id(form_id)
+        .await
+        .expect("query task")
+        .expect("seeded task");
+
+    let sj_token = create_token("P-445", "SJ", Some("设计"), Some("sj"), None)
+        .expect("sj token")
+        .0;
+    let jd_token = create_token("P-445", "JH", Some("校核"), Some("jd"), None)
+        .expect("jd token")
+        .0;
+
+    let (status, first) = annotation_state_request(
+        "POST",
+        "/api/review/annotation-states/apply",
+        &sj_token,
+        Some(serde_json::json!({
+            "formId": form_id,
+            "taskId": task.id,
+            "annotationId": "ann-445-wontfix",
+            "annotationType": "text",
+            "action": "wont_fix",
+            "note": "实测 2338 mm 与图面一致，无需修改"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["state"]["resolutionStatus"], "wont_fix");
+    assert_eq!(first["state"]["decisionStatus"], "pending");
+
+    let (status, second) = annotation_state_request(
+        "POST",
+        "/api/review/annotation-states/apply",
+        &jd_token,
+        Some(serde_json::json!({
+            "formId": form_id,
+            "taskId": task.id,
+            "annotationId": "ann-445-wontfix",
+            "annotationType": "text",
+            "action": "agree",
+            "note": "已核对测量证据，同意不修改"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["state"]["resolutionStatus"], "wont_fix");
+    assert_eq!(second["state"]["decisionStatus"], "agreed");
+    let history = second["state"]["history"]
+        .as_array()
+        .expect("state history array");
+    assert_eq!(history.len(), 2, "{second}");
+    assert_eq!(history[0]["action"], "wont_fix");
+    assert_eq!(history[0]["resolutionStatus"], "wont_fix");
+    assert_eq!(history[1]["action"], "agree");
+    assert_eq!(history[1]["resolutionStatus"], "wont_fix");
+    assert_eq!(history[1]["decisionStatus"], "agreed");
+
+    let (status, queried) = annotation_state_request(
+        "GET",
+        &format!(
+            "/api/review/annotation-states?form_id={}&task_id={}",
+            form_id, task.id
+        ),
+        &jd_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{queried}");
+    let states = queried["states"].as_array().expect("states array");
+    assert_eq!(states.len(), 1, "{queried}");
+    assert_eq!(states[0]["resolutionStatus"], "wont_fix");
+    assert_eq!(states[0]["decisionStatus"], "agreed");
+    assert_eq!(states[0]["history"][1]["resolutionStatus"], "wont_fix");
+
+    // 独立批注闸门接口：`wont_fix` / `agreed` 判为已通过，不拦流转
+    let (status, bytes) = post_json(
+        "/api/review/annotations/check",
+        serde_json::json!({
+            "form_id": form_id,
+            "token": s2s_token("JH", "jd"),
+            "intent": "agree_advance"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let check: serde_json::Value = serde_json::from_slice(&bytes).expect("check json");
+    assert_eq!(check["success"], true, "{check}");
+    assert_eq!(check["data"]["passed"], true, "{check}");
+    assert_eq!(check["data"]["recommended_action"], "submit", "{check}");
+    assert_eq!(check["data"]["summary"]["total"], 1, "{check}");
+    assert_eq!(check["data"]["summary"]["approved"], 1, "{check}");
+    assert_eq!(check["data"]["summary"]["open"], 0, "{check}");
+    assert_eq!(check["data"]["summary"]["pending_review"], 0, "{check}");
+    assert_eq!(check["data"]["summary"]["rejected"], 0, "{check}");
+    assert!(
+        check["data"]["blockers"]
+            .as_array()
+            .is_some_and(|b| b.is_empty()),
+        "{check}"
+    );
+
+    cleanup_form_bundle(form_id).await;
+}
+
+/// #445：设计标为 `fixed` 后校对点 `agree`，保持 `fixed` / `agreed` 与原行为一致。
+#[tokio::test]
+async fn test_agree_after_fixed_keeps_fixed_in_state_and_history() {
+    let form_id = "FORM-445-FIXED";
+    cleanup_form_bundle(form_id).await;
+    seed_task_with_record(
+        form_id,
+        "jd",
+        "submitted",
+        "ann-445-fixed",
+        "管径已修正",
+        None,
+        None,
+        "rec-445-fixed",
+    )
+    .await;
+    let task = super::review_form::find_task_by_form_id(form_id)
+        .await
+        .expect("query task")
+        .expect("seeded task");
+
+    let sj_token = create_token("P-445", "SJ", Some("设计"), Some("sj"), None)
+        .expect("sj token")
+        .0;
+    let jd_token = create_token("P-445", "JH", Some("校核"), Some("jd"), None)
+        .expect("jd token")
+        .0;
+
+    let (status, first) = annotation_state_request(
+        "POST",
+        "/api/review/annotation-states/apply",
+        &sj_token,
+        Some(serde_json::json!({
+            "formId": form_id,
+            "taskId": task.id,
+            "annotationId": "ann-445-fixed",
+            "annotationType": "text",
+            "action": "fixed",
+            "note": "已按意见修改"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["state"]["resolutionStatus"], "fixed");
+    assert_eq!(first["state"]["decisionStatus"], "pending");
+
+    let (status, second) = annotation_state_request(
+        "POST",
+        "/api/review/annotation-states/apply",
+        &jd_token,
+        Some(serde_json::json!({
+            "formId": form_id,
+            "taskId": task.id,
+            "annotationId": "ann-445-fixed",
+            "annotationType": "text",
+            "action": "agree",
+            "note": "复核确认"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["state"]["resolutionStatus"], "fixed");
+    assert_eq!(second["state"]["decisionStatus"], "agreed");
+    let history = second["state"]["history"]
+        .as_array()
+        .expect("state history array");
+    assert_eq!(history.len(), 2, "{second}");
+    assert_eq!(history[1]["action"], "agree");
+    assert_eq!(history[1]["resolutionStatus"], "fixed");
+    assert_eq!(history[1]["decisionStatus"], "agreed");
+
+    cleanup_form_bundle(form_id).await;
+}

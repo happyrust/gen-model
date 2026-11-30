@@ -284,7 +284,6 @@ async fn apply_annotation_state(
         }
     };
 
-    let (resolution_status, decision_status) = action_to_statuses(&action);
     let note = request.note.as_deref().unwrap_or("").trim().to_string();
     let user_id = claims.user_id.trim().to_string();
     let user_name = claims.user_name.trim().to_string();
@@ -299,18 +298,6 @@ async fn apply_annotation_state(
         "{}:{}:{}:{}:{}",
         form_id, task_id, annotation_type, annotation_id, review_round
     );
-
-    let history_entry = serde_json::json!({
-        "action": action,
-        "resolutionStatus": resolution_status,
-        "decisionStatus": decision_status,
-        "note": note,
-        "operatorId": user_id,
-        "operatorName": user_name,
-        "operatorRole": user_role,
-        "workflowNode": current_node,
-        "timestamp": chrono::Utc::now().timestamp_millis(),
-    });
 
     let db = match fresh_review_db().await {
         Ok(db) => db,
@@ -351,6 +338,23 @@ async fn apply_annotation_state(
             }),
         );
     }
+
+    let existing_resolution = existing
+        .as_ref()
+        .and_then(|r| r.resolution_status.as_deref());
+    let (resolution_status, decision_status) = action_to_statuses(&action, existing_resolution);
+
+    let history_entry = serde_json::json!({
+        "action": action,
+        "resolutionStatus": resolution_status,
+        "decisionStatus": decision_status,
+        "note": note,
+        "operatorId": user_id,
+        "operatorName": user_name,
+        "operatorRole": user_role,
+        "workflowNode": current_node,
+        "timestamp": chrono::Utc::now().timestamp_millis(),
+    });
 
     let mut merged_history: Vec<Value> = existing
         .as_ref()
@@ -542,11 +546,24 @@ fn is_valid_annotation_type(t: &str) -> bool {
     matches!(t, "text" | "cloud" | "rect" | "obb")
 }
 
-fn action_to_statuses(action: &str) -> (&'static str, &'static str) {
+fn action_to_statuses(
+    action: &str,
+    existing_resolution: Option<&str>,
+) -> (&'static str, &'static str) {
     match action {
         "fixed" => ("fixed", "pending"),
         "wont_fix" => ("wont_fix", "pending"),
-        "agree" => ("fixed", "agreed"),
+        "agree" => {
+            let preserved = match existing_resolution
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("wont_fix") => "wont_fix",
+                _ => "fixed",
+            };
+            (preserved, "agreed")
+        }
         "reject" => ("open", "rejected"),
         _ => ("open", "pending"),
     }
@@ -967,5 +984,28 @@ mod tests {
         assert_eq!(result[0].annotation_id, "ann-c");
         assert_eq!(result[1].annotation_id, "ann-a");
         assert_eq!(result[2].annotation_id, "ann-b");
+    }
+
+    #[test]
+    fn action_to_statuses_agree_preserves_wont_fix_and_fixed() {
+        assert_eq!(action_to_statuses("wont_fix", None), ("wont_fix", "pending"));
+        assert_eq!(
+            action_to_statuses("agree", Some("wont_fix")),
+            ("wont_fix", "agreed")
+        );
+        assert_eq!(
+            action_to_statuses("agree", Some(" WONT_FIX ")),
+            ("wont_fix", "agreed")
+        );
+        assert_eq!(action_to_statuses("fixed", None), ("fixed", "pending"));
+        assert_eq!(
+            action_to_statuses("agree", Some("fixed")),
+            ("fixed", "agreed")
+        );
+        assert_eq!(action_to_statuses("agree", None), ("fixed", "agreed"));
+        assert_eq!(
+            action_to_statuses("reject", Some("wont_fix")),
+            ("open", "rejected")
+        );
     }
 }
