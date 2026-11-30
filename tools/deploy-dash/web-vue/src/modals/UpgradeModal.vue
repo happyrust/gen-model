@@ -155,7 +155,7 @@ async function picked(e: Event, take: (files: FileList | null) => Promise<void>)
       <div class="up-source">
         <div id="up-source-title" class="up-source-title">{{ v.sourceTitle }}</div>
         <div class="up-row">
-          <input id="up-file-single" ref="fileSingleEl" type="file" class="hidden" accept=".exe,.zip" @change="picked($event, up.onPickSingleUpgradeFile)">
+          <input id="up-file-single" ref="fileSingleEl" type="file" class="hidden" @change="picked($event, up.onPickSingleUpgradeFile)">
           <input id="up-file-dir" ref="fileDirEl" type="file" class="hidden" webkitdirectory multiple @change="picked($event, up.onPickFrontendDir)">
           <input id="up-file-release-dir" ref="fileRelEl" type="file" class="hidden" webkitdirectory multiple @change="picked($event, up.onPickReleaseDir)">
           <button id="btn-pick-file" type="button" :class="{ hidden: v.pickHidden }" @click="fileSingleEl && fileSingleEl.click()">{{ v.pickText }}</button>

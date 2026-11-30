@@ -2720,7 +2720,7 @@ mod tests {
             "e3d-io 不再把 COMPRE 记在 COMPONENT_REFERENCE 里"
         );
         assert!(
-            production.contains("let target = match design.get_element(COMPONENT_REFERENCE) {"),
+            production.contains("let target_ref = match design.reference(COMPONENT_REFERENCE) {"),
             "被支撑的构件不再是经设计件的 COMPRE 取到的"
         );
         // 形态 A / B 都在 `for attribute in [...]` 里问一遍，属性名取自这张数组。
@@ -2737,9 +2737,9 @@ mod tests {
             [r#""LSTU", "HSTU""#],
             "e3d-io 在 COMPRE 的目标上读的入口属性变了"
         );
-        // 每一格都经 `spec_reference(&target, attribute)` 取，不另开读法。
+        // 每一格都经 `spec_reference(target, attribute)` 取，不另开读法。
         assert_eq!(
-            production.matches("spec_reference(&target, attribute)").count(),
+            production.matches("spec_reference(target, attribute)").count(),
             reads.len(),
             "被支撑的构件多了一处别的读法：核一遍读的是哪一格"
         );
