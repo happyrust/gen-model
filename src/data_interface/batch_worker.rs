@@ -6263,7 +6263,7 @@ async fn schedule_frozen_source_replacement(
             file_latest_sesno_time,
         },
         // 文件被替换：这是检出的重建，不是人点的。
-        false,
+        crate::data_interface::batch_scheduler::ReinitTrigger::Detected,
     )
     .behind(job);
     let outcome = scheduler.enqueue(registry, &found, false);

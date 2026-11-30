@@ -121,6 +121,15 @@ impl BatchWindow {
     }
 }
 
+/// 重建是谁要的。只有人工「重新解析」会把标记带到冻结点。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReinitTrigger {
+    /// 检出来的：文件回退、冻结源被替换。
+    Detected,
+    /// 人工「重新解析」。
+    RequestedByUser,
+}
+
 /// 按意图造队列行。调用方只给这种意图要的那几样；意图、模型起点、阶段、章（epoch）、人工标记、
 /// 名单与落款怎么填，只写在这里。
 impl DiscoveredBatch {
@@ -161,16 +170,15 @@ impl DiscoveredBatch {
 
     /// 重建：把整个文件当作待应用窗口重新解析，模型从 0 起。清库归 worker 的冻结点。
     ///
-    /// `requested_by_user` 为真是人工「重新解析」，为假是检出来的（文件回退、冻结源被替换）。
     /// 重建的左端按 0 排，`window.applied_sesno` 由调用方给 0。
     pub(crate) fn reinitialize(
         file: BatchFile,
         window: BatchWindow,
-        requested_by_user: bool,
+        trigger: ReinitTrigger,
     ) -> Self {
         let phase = DataPhase::of_db_type(&file.db_type);
         Self {
-            reinit_requested: requested_by_user,
+            reinit_requested: trigger == ReinitTrigger::RequestedByUser,
             ..Self::row(file, window, BatchIntent::Reinitialize, Some(0), phase)
         }
     }
@@ -3424,12 +3432,16 @@ mod tests {
             ..found(8000, 0, 43)
         };
         assert_eq!(
-            DiscoveredBatch::reinitialize(file_of(8000), window_of(0, 43), true),
+            DiscoveredBatch::reinitialize(
+                file_of(8000),
+                window_of(0, 43),
+                ReinitTrigger::RequestedByUser,
+            ),
             expected(true),
             "人工重新解析"
         );
         assert_eq!(
-            DiscoveredBatch::reinitialize(file_of(8000), window_of(0, 43), false),
+            DiscoveredBatch::reinitialize(file_of(8000), window_of(0, 43), ReinitTrigger::Detected),
             expected(false),
             "回退检出、冻结源被替换"
         );

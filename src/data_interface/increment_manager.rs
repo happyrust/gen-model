@@ -10184,7 +10184,7 @@ impl AiosDBManager {
                 file_latest_sesno_time,
             },
             // 回退检出的重建：不是人点的（人工重新解析走 manual_update 那条入队路）。
-            false,
+            crate::data_interface::batch_scheduler::ReinitTrigger::Detected,
         )
     }
 

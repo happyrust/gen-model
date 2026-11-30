@@ -5573,7 +5573,7 @@ impl AiosDBManager {
     ) -> ManualEnqueueReceipt {
         use crate::data_interface::batch_queue::{BatchIntent, Enqueued};
         use crate::data_interface::batch_scheduler::{
-            BatchFile, BatchScheduler, BatchWindow, BlockedDbnum, DiscoveredBatch,
+            BatchFile, BatchScheduler, BatchWindow, BlockedDbnum, DiscoveredBatch, ReinitTrigger,
         };
         use crate::data_interface::task_registry::TaskRegistry;
 
@@ -5967,7 +5967,12 @@ impl AiosDBManager {
             };
             // 圈里只收集：构造函数给的章是 0，圈后开了 epoch 再盖。
             to_enqueue.push(if intent == BatchIntent::Reinitialize {
-                DiscoveredBatch::reinitialize(batch_file, batch_window, reinit_requested)
+                let trigger = if reinit_requested {
+                    ReinitTrigger::RequestedByUser
+                } else {
+                    ReinitTrigger::Detected
+                };
+                DiscoveredBatch::reinitialize(batch_file, batch_window, trigger)
             } else {
                 DiscoveredBatch::apply_window(batch_file, batch_window)
             });
@@ -8750,7 +8755,7 @@ mod tests {
             .find("intent = BatchIntent::Reinitialize;")
             .expect("人工请求改写意图");
         let carry = enqueue_body
-            .rfind("DiscoveredBatch::reinitialize(batch_file, batch_window, reinit_requested)")
+            .rfind("DiscoveredBatch::reinitialize(batch_file, batch_window, trigger)")
             .expect("标记随 DiscoveredBatch 入队");
         assert!(flag < carry, "先定意图再带标记入队: {enqueue_body}");
 
