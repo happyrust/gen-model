@@ -70,6 +70,10 @@ use crate::fast_model::e3d_model_service::{SourceIndex, scan_index, scan_index_c
 #[path = "window_root_plan_matrix_tests.rs"]
 mod recorded_matrix_tests;
 
+#[cfg(test)]
+#[path = "window_root_plan_root_reuse_tests.rs"]
+mod root_reuse_tests;
+
 /// 候选数占索引键数的比例超过它就不信闭包、全部持久根按过期重排（ADR-056 实施约束 5、审核 P1-1）。
 pub const CREDENTIAL_ADVANCE_CANDIDATE_RATIO: f64 = 0.30;
 
