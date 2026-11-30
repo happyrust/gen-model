@@ -86,3 +86,49 @@ fn ams7997_plan_chain_enumerates_target_roots_incrementally() {
         "T 端根集没走增量枚举：\n{report}"
     );
 }
+
+/// 顶层单元：WORL 之下停在它的直接成员；不是 WORL 的顶层根之下上卷到根自己。
+#[test]
+fn top_level_unit_is_the_worl_member_or_the_non_worl_root() {
+    let worl = RefNo::new(1, 1);
+    let site = RefNo::new(1, 10);
+    let equi = RefNo::new(1, 30);
+    let meta = RefNo::new(2, 1);
+    let mdat = RefNo::new(2, 2);
+    let none = RefNo::new(0, 0);
+    let owners: BTreeMap<(u32, u32), RefNo> = BTreeMap::from([
+        ((1, 1), none),
+        ((1, 10), worl),
+        ((1, 30), site),
+        ((2, 1), none),
+        ((2, 2), meta),
+    ]);
+    let tops: BTreeSet<(u32, u32)> = BTreeSet::from([(1, 1), (2, 1)]);
+    let worls: BTreeSet<(u32, u32)> = BTreeSet::from([(1, 1)]);
+    assert_eq!(top_level_unit(&owners, &tops, &worls, equi), site);
+    assert_eq!(top_level_unit(&owners, &tops, &worls, site), site);
+    assert_eq!(top_level_unit(&owners, &tops, &worls, worl), worl);
+    assert_eq!(
+        top_level_unit(&owners, &tops, &worls, mdat),
+        meta,
+        "簿记根之下的元素归到根自己"
+    );
+    assert_eq!(top_level_unit(&owners, &tops, &worls, meta), meta);
+}
+
+/// 顶层根里只有 noun 是 WORL 的按直接成员切单元，簿记根不算。
+#[test]
+fn only_worl_nouns_count_as_worl_roots() {
+    let index = SourceIndex {
+        db_type: "DESI".to_string(),
+        dbnum: 68_000_462,
+        roots: vec![RefNo::new(1, 1), RefNo::new(2, 1)],
+        owners: Arc::new(BTreeMap::new()),
+        locations: Arc::new(BTreeMap::new()),
+        noun_hashes: Arc::new(HashMap::from([
+            ((1, 1), e3d_attlib::db1_hash("WORL")),
+            ((2, 1), e3d_attlib::db1_hash("DBMETA")),
+        ])),
+    };
+    assert_eq!(worl_root_keys(&index), BTreeSet::from([(1, 1)]));
+}
