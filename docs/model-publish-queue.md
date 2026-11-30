@@ -25,6 +25,8 @@ model_publish_disk_bytes = 21474836480
 
 这仅关闭 RPC 响应的定时缓冲，不修改 RocksDB WAL、事务或刷盘设置。7997 的本机对照中，默认缓冲使持久 WebSocket 空查询约需 15.4 ms；关闭后约为 0.17 ms。
 
+没关的库后端自己认得出来：常驻探活攒够约一分钟后，留着的那些次里最快的一次往返也在 2 ms 以上，就在控制台和日志里喊一声「库往返慢」并点出这个环境变量，`/health` 的 `sul_db.link.probe_ms.slow` 同时为 `true`。只喊一次；库只是忙（探活排在大事务后面）不算，那种时候总有几次是快的。
+
 ## 持久边界
 
 0. 初始化只接受模型投影为空的库（`inst_relate` / `tubi_relate` 无该 dbnum 的行）。清库按 dbnum → ref0 区间做（`fast_delete::wipe_dbnum_for_reinit`），是 `needs_initial_load` 之外唯一的入口。登记时投影非空直接拒绝；保留下来的旧清单若是在非空投影上登记的，消费时以 FailedHold 停下。发布路径不再对非空库逐根对账（2026-09-07：批内跨根 reparent 时冻结的 removal 会删掉新根刚写的几何）。
