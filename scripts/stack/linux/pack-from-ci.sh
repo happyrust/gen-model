@@ -54,6 +54,12 @@ while (( $# > 0 )); do
     esac
 done
 
+# 发布编号（r13 这样）归同版本的 Windows 包：带发布编号的 Linux 包要用 pack-release.sh 从那个 Windows 包派生，
+# 同一个版本号才是同一套代码。CI 直接组的包用 ci-日期 这类标签。
+if [[ "$RELEASE_LABEL" =~ ^r[0-9]+$ ]]; then
+    die "--label $RELEASE_LABEL 是发布编号，归同版本的 Windows 包。带发布编号的 Linux 包用 pack-release.sh 从那个 Windows 包派生；CI 直接组的包用 ci-日期 这类标签（不给 --label 就是 ci-$(date -u '+%Y%m%d')）"
+fi
+
 for req in SURREAL BACKEND NGINX MIME JQ_SRC DBOPTION_SRC RESOURCE_DIR SCHEMA_DIR WEB_DIR WWW_DIR OUT; do
     [[ -n "${!req}" ]] || die "缺少必填参数：$req"
 done

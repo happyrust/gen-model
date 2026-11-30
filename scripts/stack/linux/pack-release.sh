@@ -48,6 +48,19 @@ pack-release.sh —— 出 Linux（x86_64）的离线安装包
                      后端的版本或提交和期望值不一样时照样出包。出来的包名带 TEST，清单里 channel 是 test。
                      只用来试打包流程，不能当正式包发。
 
+  下面几项让 Linux 包和 Windows 包不再是同一套东西，只能配合另起的版本号用：
+  --www-dir <目录>   （可选）用这个目录换掉 www/（里面要有 index.html 和 version.json）
+  --backend-version <版本>
+                     （可选）期望的后端版本，缺省是 Windows 包里的那个
+  --package-version <版本>、--package-name <包名>
+                     （可选）给 Linux 包另起版本号和包名，两个要一起给
+  --release-note <文字>
+                     另起版本号时必给：这一版的发布说明（Windows 包的说明讲的是另一版，不能照搬）
+
+同一个版本号就是同一套代码：沿用 Windows 包的版本号时，不能换 www，后端版本要相同；后端换了提交
+（--backend-commit）时，那个提交的源码树要和 Windows 包后端的提交相同，清单里记下 same_tree_as。
+核对源码树用本脚本所在的 git 仓库；环境变量 PACK_GIT_DIR 可以指到别的仓库。
+
 退出码：0 出好了；2 有东西不对，没有出包。
 USAGE
 }
@@ -56,7 +69,7 @@ USAGE
 
 FROM=''; SURREAL=''; BACKEND=''; NGINX=''; MIME=''; JQ_SRC=''; RS_SERVER=''; AGENT=''; OUT=''
 BACKEND_EXPECT_VERSION=''; BACKEND_EXPECT_COMMIT=''; BACKEND_EXPECT_BRANCH=''
-WWW_OVERRIDE=''; PKG_NAME_OVERRIDE=''; PKG_VERSION_OVERRIDE=''; ALLOW_MISMATCH=false
+WWW_OVERRIDE=''; PKG_NAME_OVERRIDE=''; PKG_VERSION_OVERRIDE=''; RELEASE_NOTE=''; ALLOW_MISMATCH=false
 need() { [[ $# -ge 2 && -n "$2" ]] || die "$1 后面要跟一个值"; }
 while (( $# > 0 )); do
     case "$1" in
@@ -69,6 +82,7 @@ while (( $# > 0 )); do
         --www-dir) need "$@"; WWW_OVERRIDE="$2"; shift 2 ;;
         --package-name) need "$@"; PKG_NAME_OVERRIDE="$2"; shift 2 ;;
         --package-version) need "$@"; PKG_VERSION_OVERRIDE="$2"; shift 2 ;;
+        --release-note) need "$@"; RELEASE_NOTE="$2"; shift 2 ;;
         --nginx) need "$@"; NGINX="$2"; shift 2 ;;
         --mime) need "$@"; MIME="$2"; shift 2 ;;
         --jq) need "$@"; JQ_SRC="$2"; shift 2 ;;
@@ -233,6 +247,34 @@ if [[ "$BACKEND_VERSION" != "$want_backend" || ( "$BACKEND_COMMIT" != "$want_com
     say "  注意：$mismatch_text。按 --allow-backend-mismatch 照样出，包名带 TEST"
 fi
 
+# 同一个版本号就是同一套代码。沿用 Windows 包的版本号时，前端、后端源码都得和它相同；另起版本号时，
+# Windows 包的发布说明讲的是另一版，包名和说明都要另给。试打包流程出的 TEST 包不在此列。
+FINAL_VERSION="${PKG_VERSION_OVERRIDE:-$WIN_VERSION}"
+SAME_TREE=''
+if [[ "$MISMATCH" != true ]]; then
+    if [[ "$FINAL_VERSION" == "$WIN_VERSION" ]]; then
+        keep="版本号还是 $WIN_VERSION，就得和 Windows 包是同一套代码"
+        [[ -z "$WWW_OVERRIDE" ]] || die "换了 www（--www-dir）就不是 Windows 包里那一套前端，$keep。去掉 --www-dir，或者用 --package-version、--package-name 另起版本号和包名，并用 --release-note 写明这一版"
+        [[ "$want_backend" == "$win_backend" ]] || die "后端是 $want_backend，Windows 包里是 $win_backend，$keep。用 --package-version、--package-name 另起版本号和包名，并用 --release-note 写明这一版"
+        [[ -z "$RELEASE_NOTE" ]] || die "版本号沿用 Windows 包的 $WIN_VERSION 时，发布说明也沿用它的，不要另给 --release-note"
+        if [[ "$BACKEND_COMMIT" != "$win_commit"* && "$win_commit" != "$BACKEND_COMMIT"* ]]; then
+            git_dir="${PACK_GIT_DIR:-$SELF_DIR}"
+            tree_have=$(git -C "$git_dir" rev-parse -q --verify "$BACKEND_COMMIT^{tree}" 2>/dev/null || true)
+            tree_want=$(git -C "$git_dir" rev-parse -q --verify "$win_commit^{tree}" 2>/dev/null || true)
+            [[ -n "$tree_have" && -n "$tree_want" ]] \
+                || die "要核对后端提交 $BACKEND_COMMIT 和 Windows 包后端的 $win_commit 是不是同一份源码，可 $git_dir 所在的 git 仓库里查不到其中一个。先 git fetch，或者用环境变量 PACK_GIT_DIR 指到有这两个提交的仓库"
+            [[ "$tree_have" == "$tree_want" ]] \
+                || die "后端提交 $BACKEND_COMMIT 和 Windows 包后端的 $win_commit 源码不同（git tree ${tree_have:0:12} / ${tree_want:0:12}），$keep。用 $win_commit 编译后端，或者另起版本号"
+            SAME_TREE="$tree_want"
+            say "  后端提交 $BACKEND_COMMIT 和 Windows 包后端的 $win_commit 源码树相同（${SAME_TREE:0:12}）"
+        fi
+    else
+        [[ -n "$PKG_NAME_OVERRIDE" && "$PKG_NAME_OVERRIDE" != "$WIN_NAME" && "$PKG_NAME_OVERRIDE" != "$WIN_NAME-linux-x86_64" ]] \
+            || die "版本号另起成 $FINAL_VERSION，包名也要另起（--package-name），不能还用 Windows 包 $WIN_NAME 的名字"
+        [[ -n "$RELEASE_NOTE" ]] || die "版本号另起成 $FINAL_VERSION，Windows 包的发布说明讲的是 $WIN_VERSION，不能照搬：用 --release-note 写明这一版"
+    fi
+fi
+
 NGINX_LINE=$(first_line "$STAGE/bin/nginx/nginx" -v)
 [[ "$NGINX_LINE" =~ nginx/([0-9]+\.[0-9]+\.[0-9]+) ]] || die "读不出 nginx 的版本：nginx -v 报的是「${NGINX_LINE:-没有输出}」"
 NGINX_VERSION="${BASH_REMATCH[1]}"
@@ -244,10 +286,11 @@ say "  jq      $JQ_LINE"
 
 RS_VERSION=''; RS_COMMIT=''
 if [[ -n "$RS_SERVER" ]]; then
-    RS_VERSION=$(grep -aoE 'RS_SERVER_VERSION:[0-9]+\.[0-9]+(\.[0-9]+)?' "$STAGE/bin/rs-server" | head -n 1 | cut -d: -f2 || true)
+    # 程序里记版本和提交有两种写法：RS_SERVER_VERSION:… 与 rs-server-version=…，提交同理。
+    RS_VERSION=$(grep -aoE '(RS_SERVER_VERSION:|rs-server-version=)[0-9]+\.[0-9]+(\.[0-9]+)?' "$STAGE/bin/rs-server" | head -n 1 | sed -E 's/^[^0-9]+//' || true)
     [[ -n "$RS_VERSION" ]] || RS_VERSION=$(win '.components[] | select(.id == "rs-server") | .version')
     [[ -n "$RS_VERSION" ]] || RS_VERSION='0.2.0'
-    RS_COMMIT=$(grep -aoE 'RS_SERVER_COMMIT:[0-9a-f]{7,40}' "$STAGE/bin/rs-server" | head -n 1 | cut -d: -f2 || true)
+    RS_COMMIT=$(grep -aoE '(RS_SERVER_COMMIT:|rs-server-commit=)[0-9a-f]{7,40}' "$STAGE/bin/rs-server" | head -n 1 | sed -E 's/^(RS_SERVER_COMMIT:|rs-server-commit=)//' || true)
     say "  rs-server $RS_VERSION${RS_COMMIT:+ @ ${RS_COMMIT:0:8}}"
 fi
 
@@ -269,7 +312,6 @@ programs=("$STAGE/bin/surreal" "$STAGE/bin/aios-database" "$STAGE/bin/nginx/ngin
 GLIBC=$( { grep -aoEh 'GLIBC_2\.[0-9]+(\.[0-9]+)?' -- "${programs[@]}" || true; } | sed 's/^GLIBC_//' | sort -uV | tail -n 1)
 
 BASE_NAME="${PKG_NAME_OVERRIDE:-$WIN_NAME}"
-FINAL_VERSION="${PKG_VERSION_OVERRIDE:-$WIN_VERSION}"
 if [[ "$MISMATCH" == true ]]; then
     NAME="$BASE_NAME-linux-x86_64-TEST-backend-$BACKEND_VERSION"
 elif [[ "$BASE_NAME" == *-linux-x86_64 ]]; then
@@ -301,6 +343,7 @@ has_agent=false; [[ -z "$AGENT" ]] || has_agent=true
     --arg stack_version "$STACK_VERSION" --arg glibc "$GLIBC" \
     --arg surreal_line "$SURREAL_LINE" --arg backend_line "$BACKEND_LINE" --arg backend_version "$BACKEND_VERSION" --arg backend_build "$BACKEND_BUILD" \
     --arg backend_commit "$BACKEND_COMMIT" --arg backend_branch "$want_branch" --arg explicit_commit "$BACKEND_EXPECT_COMMIT" \
+    --arg same_tree "$SAME_TREE" --arg own_note "$RELEASE_NOTE" \
     --arg www_ver "$WWW_VER_OVERRIDE" --arg www_commit "$WWW_COMMIT_OVERRIDE" --arg www_built "$WWW_BUILT_OVERRIDE" \
     --arg nginx_line "$NGINX_LINE" --arg nginx_version "$NGINX_VERSION" --arg jq_version "$JQ_VERSION" \
     --arg rs_version "$RS_VERSION" --arg rs_commit "$RS_COMMIT" --arg has_rs "$has_rs" \
@@ -336,7 +379,8 @@ has_agent=false; [[ -z "$AGENT" ]] || has_agent=true
             ({id: "backend", title: (wcomp("backend") | .title), version: $backend_version, path: "bin/aios-database", build_id: $backend_build, reports: $backend_line}
                 + (if $mismatch == "true" then {mismatch: $mismatch_text}
                    elif $explicit_commit != "" then {repo: (wcomp("backend") | .repo), branch: $backend_branch, commit: $backend_commit}
-                   else (wcomp("backend") | {repo, branch, commit}) end)),
+                   else (wcomp("backend") | {repo, branch, commit}) end)
+                + (if $same_tree != "" then {same_tree_as: {commit: (wcomp("backend") | .commit), tree: $same_tree}} else {} end)),
             (if $www_ver != "" then
                 {id: "plant3d-web", title: "plant3d-web", version: $www_ver, path: "www/index.html", built_at: $www_built, repo: "plant3d-web", branch: "main", commit: $www_commit, source: ("plant3d-web main @ " + $www_commit + " 生产构建（v" + $www_ver + "）")}
              else
@@ -355,7 +399,7 @@ has_agent=false; [[ -z "$AGENT" ]] || has_agent=true
           + (if $has_agent == "true" then [] else ["部署面板代理 deploy-dash-agent（这个包没有带）"] end)),
         backend_config_template: w.backend_config_template,
         excluded: w.excluded,
-        release_note: w.release_note,
+        release_note: (if $own_note != "" then $own_note else w.release_note end),
         known_issues: w.known_issues,
         totals: {files: ((f | length) + 1), bytes_without_manifest: (f | map(.bytes) | add)},
         files: f

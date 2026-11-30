@@ -26,7 +26,7 @@ on:
         default: 'main'
         type: string
       release_label:
-        description: '安装包后缀标签（留空则自动用 ci-YYYYMMDD）'
+        description: '安装包后缀标签（留空则自动用 ci-YYYYMMDD；不能用 r13 这类发布编号，带发布编号的 Linux 包用 pack-release.sh 从同版本的 Windows 包派生）'
         required: false
         default: ''
         type: string
