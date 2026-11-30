@@ -408,5 +408,104 @@ http_get() { HTTP_STATUS=200; HTTP_ERROR=''; HTTP_BODY='{"version":"0.2.0","data
 service_health rs_server
 check 'rs-server 健康检查：连错数据库端口判不通过' 0 "$H_OK"
 
+# ─────────────────────────── 出 Linux 包：同一个版本号就是同一套代码 ───────────────────────────
+# pack-release.sh 从 Windows 包派生 Linux 包。沿用 Windows 包的版本号时，前端和后端源码都要和它相同；
+# 另起版本号时包名、发布说明都要自己给。pack-from-ci.sh 不拿发布编号（rN）当标签。
+
+PACK="$HERE/../pack-release.sh"
+PACK_CI="$HERE/../pack-from-ci.sh"
+CC_FOR_TEST=$(command -v cc || command -v gcc || true)
+if [[ -z "$CC_FOR_TEST" ]]; then
+    printf '%s\n' '跳过出包的测试：没有 C 编译器（cc / gcc），做不出给出包脚本核对版本用的小程序'
+else
+    PK="$WORK/pack"; mkdir -p "$PK/bin"
+    # 只打印一行字的小程序：出包脚本要求程序是 x86_64 的 ELF，还会运行它们读版本。
+    stub() { # 输出文件 要打印的那一行 [另外嵌进程序里的字符串]
+        printf '#include <stdio.h>\n__attribute__((used)) static const char extra[] = "%s";\nint main(void) { puts("%s"); return 0; }\n' "${3:-}" "$2" >"$PK/stub.c"
+        "$CC_FOR_TEST" -O0 -o "$1" "$PK/stub.c"
+    }
+    # 一个小仓库：C1、C2 源码树相同（C2 是又记了一次的提交，像合并提交那样），C3 改了文件。
+    G="$PK/repo"; mkdir -p "$G"; git -C "$G" init -q
+    gitc() { git -C "$G" -c user.name=t -c user.email=t@t "$@"; }
+    printf 'v1\n' >"$G/src.txt"; gitc add src.txt; gitc commit -qm c1
+    C1=$(gitc rev-parse HEAD); TREE1=$(gitc rev-parse "$C1^{tree}")
+    C2=$(gitc commit-tree "$TREE1" -p "$C1" -m c2)
+    printf 'v2\n' >"$G/src.txt"; gitc commit -qam c3; C3=$(gitc rev-parse HEAD)
+    for c in C1 C2 C3; do stub "$PK/bin/backend-$c" "aios-database 0.1.57+g${!c:0:12}.1796000000 (release 0.1.57)"; done
+    stub "$PK/bin/surreal" '2.1.4+20250317.45013fc9e for linux on x86_64'
+    stub "$PK/bin/nginx" 'nginx version: nginx/1.24.0'
+    RS_COMMIT_FULL=e3aac120ad87120e803ccf739b0a5c73a8b86fe6
+    stub "$PK/bin/rs-server" 'rs-server' "rs-server-commit=$RS_COMMIT_FULL rs-server-version=0.2.0"
+    printf 'types {}\n' >"$PK/bin/mime.types"
+    # 解开的 Windows 包：清单里的后端提交是 C1。
+    W="$PK/win"; mkdir -p "$W/config" "$W/resource" "$W/schema" "$W/web" "$W/www" "$W/rs-server/web"
+    printf 'room_enabled = true\n' >"$W/config/DbOption.factory.toml"
+    printf 'r\n' >"$W/resource/a.surql"; printf '{}\n' >"$W/schema/s.json"; printf 'plant-ui\n' >"$W/web/index.html"
+    printf 'www\n' >"$W/www/index.html"; printf '{"version":"0.2.13","commit":"9419b8a3"}\n' >"$W/www/version.json"
+    printf 'pkg\n' >"$W/rs-server/web/pkg.js"
+    ( cd "$W" && find config resource schema web www rs-server -type f | LC_ALL=C sort | while read -r p; do
+        printf '%s\t%s\t%s\n' "$p" "$(stat -c %s "$p")" "$(sha256sum "$p" | cut -c1-64)"; done ) >"$PK/win-files.tsv"
+    "$JQ" -n --arg c1 "${C1:0:9}" --slurpfile files <("$JQ" -R -n '[inputs | split("\t") | {path: .[0], bytes: (.[1] | tonumber), sha256: .[2]}]' "$PK/win-files.tsv") '{
+        name: "win-r13", version: "20261130-0.1.57-r13", channel: "release",
+        default_ports: {database: 8009, backend: 8022, rs_server: 9098, frontend: 3100},
+        components: [
+            {id: "database", title: "数据库", version: "2.1.4+20250317.45013fc9"},
+            {id: "backend", title: "后端 aios-database", version: "0.1.57", repo: "gen-model", branch: "origin/refactor", commit: $c1},
+            {id: "plant3d-web", title: "plant3d-web", version: "0.2.13", path: "www/index.html", built_at: "x", repo: "plant3d-web", branch: "main", commit: "9419b8a3", source: "s"},
+            {id: "plant-ui", title: "plant-ui", version: "0.1.19", path: "web/index.html", repo: "plant-ui", branch: "b", commit: "c", source: "s"},
+            {id: "rs-server", title: "rs-server", version: "0.2.0", commit: "e3aac12"}],
+        backend_config_template: {path: "config/DbOption.factory.toml"}, excluded: {}, release_note: "WIN NOTE", known_issues: [],
+        files: $files[0]}' >"$W/release.json"
+    mkdir -p "$PK/www2"; printf 'other www\n' >"$PK/www2/index.html"
+    printf '{"version":"0.2.13","commit":"42af59c0","buildDate":"x"}\n' >"$PK/www2/version.json"
+
+    packs=0
+    pack() { # 其余参数原样交给 pack-release.sh。输出在 OUT，退出码在 CODE，出的清单是 MANIFEST。
+        packs=$(( packs + 1 ))
+        OUT=$(PACK_GIT_DIR="$G" bash "$PACK" --from "$W" --surreal "$PK/bin/surreal" --nginx "$PK/bin/nginx" \
+            --mime "$PK/bin/mime.types" --jq "$JQ_FOR_TEST" --out "$PK/out$packs" "$@" 2>&1); CODE=$?
+        MANIFEST=$(find "$PK/out$packs" -maxdepth 1 -name '*.release.json' 2>/dev/null | head -n 1)
+    }
+    field() { if [[ -n "$MANIFEST" ]]; then "$JQ" -r "$1" "$MANIFEST"; else printf '（没出包）'; fi; }
+    backend_field() { field ".components[] | select(.id == \"backend\") | $1"; }
+
+    pack --backend "$PK/bin/backend-C1"
+    check '出包：后端就是 Windows 包的那个提交：照常出' 0 "$CODE"
+    check '出包：版本号、发布说明沿用 Windows 包，不记源码树' '20261130-0.1.57-r13|WIN NOTE|null' "$(field '.version')|$(field '.release_note')|$(backend_field '.same_tree_as')"
+
+    pack --backend "$PK/bin/backend-C2" --backend-commit "${C2:0:12}"
+    check '出包：后端换了提交但源码树相同：照常出' 0 "$CODE"
+    check '出包：清单记下它和 Windows 包哪个提交源码树相同' "${C1:0:9}|$TREE1" "$(backend_field '"\(.same_tree_as.commit)|\(.same_tree_as.tree)"')"
+
+    pack --backend "$PK/bin/backend-C3" --backend-commit "${C3:0:12}"
+    check '出包：后端源码和 Windows 包不同却沿用它的版本号：不出，退出码 2' 2 "$CODE"
+    contains '出包：后端源码不同：说出来' '源码不同' "$OUT"
+
+    pack --backend "$PK/bin/backend-C1" --www-dir "$PK/www2"
+    check '出包：换了前端却沿用 Windows 包的版本号：不出，退出码 2' 2 "$CODE"
+    contains '出包：换了前端：点名 --www-dir' '--www-dir' "$OUT"
+
+    pack --backend "$PK/bin/backend-C1" --www-dir "$PK/www2" --package-name lin-ci1 --package-version 20261130-0.1.57-ci1
+    check '出包：另起版本号却没写发布说明：不出，退出码 2' 2 "$CODE"
+    contains '出包：没写发布说明：点名 --release-note' '--release-note' "$OUT"
+
+    pack --backend "$PK/bin/backend-C1" --www-dir "$PK/www2" --package-version 20261130-0.1.57-ci1 --release-note 'LINUX NOTE'
+    check '出包：另起版本号却还用 Windows 包的名字：不出，退出码 2' 2 "$CODE"
+    contains '出包：包名没另起：点名 --package-name' '--package-name' "$OUT"
+
+    pack --backend "$PK/bin/backend-C1" --www-dir "$PK/www2" --package-name lin-ci1 --package-version 20261130-0.1.57-ci1 --release-note 'LINUX NOTE'
+    check '出包：另起版本号、包名并写了发布说明：照常出' 0 "$CODE"
+    check '出包：另起版本号时用自己的发布说明，仍记下从哪个 Windows 包派生' '20261130-0.1.57-ci1|LINUX NOTE|20261130-0.1.57-r13' "$(field '.version')|$(field '.release_note')|$(field '.derived_from.version')"
+
+    pack --backend "$PK/bin/backend-C1" --rs-server "$PK/bin/rs-server"
+    check '出包：读出 rs-server 程序里记的提交' "0|$RS_COMMIT_FULL" "$CODE|$(field '.components[] | select(.id == "rs-server") | .commit')"
+
+    OUT=$(bash "$PACK_CI" --label r13 2>&1); CODE=$?
+    check 'CI 出包：拿发布编号 r13 当标签：退出码 2' 2 "$CODE"
+    contains 'CI 出包：发布编号归同版本的 Windows 包，指去 pack-release.sh' 'pack-release.sh' "$OUT"
+    OUT=$(bash "$PACK_CI" --label ci-20261130 2>&1); CODE=$?
+    contains 'CI 出包：ci- 标签照常往下走（这里是缺参数才停）' '缺少必填参数' "$OUT"
+fi
+
 printf '\n%s\n' "测了 $(( passed + failed )) 项：过 $passed，没过 $failed。"
 (( failed == 0 ))
