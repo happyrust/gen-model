@@ -358,6 +358,14 @@ pub fn proc_sample(pid: u32) -> Option<ProcSample> {
     }
 }
 
+/// 系统盘根路径。
+pub const SYS_DISK_ROOT: &str = "C:\\";
+
+/// 盘符标识（例如 `C:`、`D:`）。
+pub fn disk_label(path: &Path) -> String {
+    path.display().to_string().chars().take(2).collect()
+}
+
 /// 某个路径所在盘的（可用 GB, 总 GB）。
 pub fn disk_free_gb(path: &Path) -> Option<(f64, f64)> {
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
