@@ -1351,6 +1351,10 @@ mod tests {
 
     fn record_with_task_id(task_id: &str) -> WorkflowRecord {
         WorkflowRecord {
+            record_revision: None,
+            form_id: String::new(),
+            current_node: String::new(),
+            operator_id: String::new(),
             id: format!("rec-{}", task_id),
             task_id: task_id.to_string(),
             r#type: "batch".to_string(),
@@ -2408,6 +2412,10 @@ async fn query_workflow_attachments(form_id: &str) -> anyhow::Result<Vec<Workflo
 /// `review_records` 行（两条查询共用；旧端各自内联了一份同形结构体）。
 #[derive(Debug, Deserialize)]
 struct WorkflowRecordRow {
+    record_revision: Option<String>,
+    form_id: Option<String>,
+    current_node: Option<String>,
+    operator_id: Option<String>,
     id: Thing,
     task_id: Option<String>,
     r#type: Option<String>,
@@ -2424,7 +2432,17 @@ struct WorkflowRecordRow {
 
 impl WorkflowRecordRow {
     fn into_workflow_record(self, fallback_task_id: Option<&str>) -> WorkflowRecord {
+        let record_revision = self
+            .record_revision
+            .as_deref()
+            .map(str::trim)
+            .filter(|revision| !revision.is_empty())
+            .map(str::to_string);
         WorkflowRecord {
+            record_revision,
+            form_id: self.form_id.unwrap_or_default(),
+            current_node: self.current_node.unwrap_or_default(),
+            operator_id: self.operator_id.unwrap_or_default(),
             id: record_id_to_string(self.id),
             task_id: self
                 .task_id
@@ -2446,7 +2464,7 @@ impl WorkflowRecordRow {
     }
 }
 
-const WORKFLOW_RECORD_COLUMNS: &str = "id, task_id, type, annotations, cloud_annotations, rect_annotations, obb_annotations, measurements, dimension_document, dimension_document_version, note, confirmed_at";
+const WORKFLOW_RECORD_COLUMNS: &str = "id, task_id, form_id, current_node, operator_id, record_revision, type, annotations, cloud_annotations, rect_annotations, obb_annotations, measurements, dimension_document, dimension_document_version, note, confirmed_at";
 
 async fn query_workflow_records_by_form_id(form_id: &str) -> anyhow::Result<Vec<WorkflowRecord>> {
     let db = fresh_review_db().await?;
