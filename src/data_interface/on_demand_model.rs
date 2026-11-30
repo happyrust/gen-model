@@ -315,9 +315,7 @@ impl AiosDBManager {
         align_rooms: bool,
     ) -> anyhow::Result<OnDemandModelResult> {
         // Detached producers must never lose an active transaction or frozen window.
-        if super::batch_worker::active_data_window().is_some()
-            || super::staging::write_context::active_staging_writes().is_some()
-        {
+        if super::batch_worker::active_data_window().is_some() {
             return self
                 .ensure_exact_generation_root_inner(
                     requested_refno,
@@ -978,14 +976,12 @@ fn describe(
     }
 }
 
-/// Frozen-window and staging scopes are task-locals: they must be read on the calling
-/// task, because they do not follow a closure onto a blocking thread.
+/// 冻结窗口是 task-local，必须在调用方自己的任务上读：它不会跟着闭包到阻塞线程上。
 fn pinned_data_window() -> bool {
     super::batch_worker::active_data_window().is_some()
-        || super::staging::write_context::active_staging_writes().is_some()
 }
 
-/// 核对源文件身份要做文件 stat，不能占着 runtime 线程；判「窗口已钉」的那两个
+/// 核对源文件身份要做文件 stat，不能占着 runtime 线程；判「窗口已钉」的那个
 /// task-local 由调用方在自己的任务上读好再传进来。`rule` 见 [`SessionRule`]（ADR-089 D1 / D5）。
 async fn memory_root_current(root: RefnoEnum, rule: SessionRule) -> anyhow::Result<bool> {
     let pinned = pinned_data_window();

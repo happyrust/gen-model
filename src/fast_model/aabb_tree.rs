@@ -85,27 +85,6 @@ pub(crate) async fn converge_tree_after_persist(
     synced
 }
 
-/// 账本重放的过渡壳：`side_effect_pending::publish_one_spatial_round` 还在调它，
-/// 随第二条异步账整体退役（ADR-072 D5 / 计划 R4）。盒同样来自内存投影——按来源在
-/// `ModelMemoryStore::global()` 里查记录——不再回读库。
-pub(crate) async fn apply_deferred_spatial_mutations(
-    deferred: crate::data_interface::staging::write_context::DeferredSpatialMutations,
-) -> anyhow::Result<()> {
-    let refreshed = deferred.refresh.into_iter().collect::<Vec<_>>();
-    let removed = deferred.remove.into_iter().collect::<Vec<_>>();
-    let members = refreshed
-        .iter()
-        .map(|refno| refno.refno().0 as i64)
-        .collect::<std::collections::BTreeSet<_>>();
-    let boxes = crate::fast_model::model_memory_store::ModelMemoryStore::global()
-        .room_records_for_members(&members)
-        .iter()
-        .filter_map(projected_tree_entry)
-        .collect::<Vec<_>>();
-    converge_tree_after_persist(&refreshed, boxes, &removed).await;
-    Ok(())
-}
-
 /// 测试专用：把这些来源的条目从全局树上摘掉（用例的准备 / 收尾）。树的写点白名单
 /// （`tree_write_sites_stay_on_the_audited_whitelist`）只认本文件，别的模块的用例经这里动树。
 #[cfg(test)]
