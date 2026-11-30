@@ -563,10 +563,104 @@ fn render_room_membership_delete_transaction(pe_keys: &[String]) -> String {
 /// 「先删旧几何再写新几何」，而那条路径上元素还活着，房间边不该被动。两段各自幂等，
 /// 中间崩了 `DeleteCleanup` 任务会重试，从头再走一遍即可收敛。
 ///
-/// 窗口外分支按块走「锁下探测 → 边删除与 epoch bump 同事务 → 摘树 → 标脏」
+/// 构件多（不止一块）而且有写道（`model_write_lanes`，ADR-111）就按片并发删边
+/// （[`delete_room_membership_on_lanes`]）。只有一块、没开写道、或者写道上没删完，就在共享连接上按块删
+/// （[`delete_room_membership_in_transactions`]），与原来一样——增量窗口的删除清理、重生成收尾一次只有几个构件，
+/// 走的都是这条。两条路都幂等：写道上做到一半再按块从头走一遍，已经删掉的边只是再删一遍空集。
+async fn delete_room_membership(refnos: &[RefnoEnum], chunk_size: usize) -> anyhow::Result<()> {
+    if refnos.len() > chunk_size
+        && let Some(lanes) = crate::fast_model::model_write_lanes::lanes().await
+    {
+        match delete_room_membership_on_lanes(refnos, chunk_size, &lanes).await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                crate::fast_model::model_write_lanes::retire(&lanes, &error);
+                log::warn!("[房间归属] 写道上没删完，改在共享连接上按块删: {error:#}");
+            }
+        }
+    }
+    delete_room_membership_in_transactions(refnos, chunk_size).await
+}
+
+/// 按片并发删房间边（ADR-111）：一片是「写道数 × `chunk_size`」个构件，片内每块一句、分到各条写道上同时跑。
+/// 次序是「锁下探测 → epoch bump 先提交 → 片内各块并发删边 → 摘树 → 标脏」。
+///
+/// 现在的删法对每个构件做 4 次图端点扫描（两张边表、两个方向），一块 300 个就是 1200 次，放在一笔事务里
+/// 只能一条一条来：7997 最大的 SITE（75,969 个构件，其中 29,725 个带边、共 75,604 条）254 块串行 15.1 s
+/// （2026-12-01 实测）。块与块之间的构件不重叠，分到几条连接上各删各的就不用排队。
+///
+/// **bump 先于边删除提交，不与它们同一个事务。** 要守住的是「树被摘过、而库侧版本号没动」这一种错位
+/// （见 [`render_room_membership_delete_transaction`] 的说明：少 bump 一次，「摘完树、落盘前崩溃」的重启会按
+/// 指纹相等复用一棵还留着被删构件的树），所以 bump 必须先于摘树提交；它与边删除是否同一笔并不要紧——
+/// bump 提交了而边没删完（库报错、进程死），至多让下次启动多做一次指针重建，清理任务重试时再走一遍。
+/// 整片攥着空间串行锁与树写锁，快照落盘进不到「bump 之后、摘树之前」来。同一笔的代价是并发不了。
+///
+/// 一片的持锁时长与原来一块一把锁同一量级（8 条写道、每块 300 个构件，一片约 0.1 s）。
+async fn delete_room_membership_on_lanes(
+    refnos: &[RefnoEnum],
+    chunk_size: usize,
+    lanes: &crate::fast_model::model_write_lanes::WriteLanes,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        chunk_size > 0,
+        "delete chunk_size must be greater than zero"
+    );
+    for slice in refnos.chunks(chunk_size.saturating_mul(lanes.width().max(1))) {
+        let stale: HashSet<aios_core::RefU64> = slice.iter().map(RefnoEnum::refno).collect();
+
+        // 锁序与探测的纪律同按块那条路：SPATIAL_STATE_SERIAL → GLOBAL_AABB_TREE，写锁跨「探测 → 提交 → 摘除」。
+        let lock_probe = crate::bench_probe::span("relate.room.lock_wait");
+        let _serial = crate::fast_model::spatial_state::lock_spatial_serial().await;
+        let mut tree = GLOBAL_AABB_TREE.write().await;
+        drop(lock_probe);
+        let scan_probe = crate::bench_probe::span("relate.room.tree_scan");
+        let present = tree.iter().any(|bbox| stale.contains(&bbox.refno));
+        drop(scan_probe);
+        if present {
+            // 树上本来就没有这些条目时不 bump：删边不改变「树应有内容」，不作废别人的树文件。
+            // bump 也走写道：共享连接上此刻可能正排着写后台的大事务，排在它后面就是攥着两把锁干等。
+            let _probe = crate::bench_probe::span("relate.room.epoch_bump");
+            lanes
+                .run_all(
+                    vec![crate::fast_model::aabb_tree::render_spatial_epoch_bump()],
+                    "bump spatial epoch before deleting room membership",
+                )
+                .await?;
+        }
+        let query_probe = crate::bench_probe::span("relate.room.edge_delete");
+        let statements = slice
+            .chunks(chunk_size)
+            .map(|chunk| {
+                let pe_keys = chunk.iter().map(RefnoEnum::to_pe_key).collect::<Vec<_>>();
+                render_room_membership_delete(&pe_keys)
+            })
+            .collect::<Vec<_>>();
+        lanes.run_all(statements, "delete room membership").await?;
+        drop(query_probe);
+        if present {
+            // 崩溃窗口 ①（direct 删除侧，一致性闭环方案 §8）：库侧都已提交
+            // （epoch 已 bump）、树未摘除——重启判据必然认出失配并重建。
+            crate::fast_model::spatial_state::failpoint("spatial_direct_after_db_commit");
+        }
+        let _remove_probe = crate::bench_probe::span("relate.room.tree_remove");
+        if tree.remove_by_refnos(&stale) > 0 {
+            // 摘除同样是「内存树相对项目树文件的未持久化变更」：不标脏的话，
+            // 重启读回旧文件，被删构件会重新以候选身份出现在房间重算里。
+            crate::fast_model::aabb_tree::mark_aabb_tree_dirty();
+        }
+    }
+    Ok(())
+}
+
+/// 在共享连接上按块删房间边：没开写道时的路，也是写道上出错之后的退路。
+///
+/// 按块走「锁下探测 → 边删除与 epoch bump 同事务 → 摘树 → 标脏」
 /// （见 [`render_room_membership_delete_transaction`]）：直写路径的变更必须在库里留下
 /// 痕迹，崩溃后启动判据才认得出「树文件之后还有过空间提交」。
-async fn delete_room_membership(refnos: &[RefnoEnum], chunk_size: usize) -> anyhow::Result<()> {
+async fn delete_room_membership_in_transactions(
+    refnos: &[RefnoEnum],
+    chunk_size: usize,
+) -> anyhow::Result<()> {
     // 树上留着已删元素的包围盒，`locate_intersecting_bounds` 会继续把它当候选返回，
     // 于是重算时一个已经不存在的构件仍会被算进某间房（缺陷 D4）。
     // ADR-056 P1：暂存窗口退役，「窗口内不动树、摘除意图寄存到尾事务」那一臂随之消失，
@@ -902,8 +996,8 @@ mod tests {
     fn direct_delete_bumps_under_the_tree_lock_before_it_evicts() {
         let source = include_str!("helper.rs");
         let body = source
-            .split_once("async fn delete_room_membership(")
-            .expect("delete_room_membership must exist")
+            .split_once("async fn delete_room_membership_in_transactions(")
+            .expect("delete_room_membership_in_transactions must exist")
             .1
             .split_once("\n#[cfg(test)]")
             .map(|(body, _)| body)
@@ -942,6 +1036,93 @@ mod tests {
             "bump 必须先于摘树，否则崩溃即静默漂移: {body}"
         );
         assert!(evict_at < dirty_at, "标脏在摘树之后: {body}");
+    }
+
+    /// 写道上删房间边的次序纪律（ADR-111）：写锁 → 锁下探测 → epoch bump 先提交 → 片内各块删边 → 摘树 → 标脏。
+    ///
+    /// 与按块那条路守的是同一件事：bump 必须先于 `remove_by_refnos` 提交，崩溃时才只会多做一次指针重建而不是
+    /// 静默漂移；探测在锁下，树上本来没有就不 bump。不同的只有一处：bump 不与边删除同一笔事务（同一笔就只能
+    /// 一条一条删），它先提交，边在同一把锁下分到各条写道上删。两把锁一片只拿一次、攥到摘完树：中途放锁，
+    /// 快照落盘就能插进「bump 之后、摘树之前」。写道用不上时退回按块那条路。回退即红。
+    #[test]
+    fn lane_delete_bumps_first_under_the_tree_lock_then_deletes_edges_and_evicts() {
+        let source = include_str!("helper.rs");
+        let body = source
+            .split_once("async fn delete_room_membership_on_lanes(")
+            .expect("delete_room_membership_on_lanes must exist")
+            .1
+            .split_once("async fn delete_room_membership_in_transactions(")
+            .expect("the per-chunk path follows")
+            .0;
+        let serial_at = body
+            .find("lock_spatial_serial().await")
+            .expect("先取空间串行锁（锁序 D6）");
+        let lock_at = body
+            .find("GLOBAL_AABB_TREE.write().await")
+            .expect("必须持树写锁");
+        let probe_at = body
+            .find("tree.iter().any(")
+            .expect("present 探测必须在锁下进行");
+        let gate_at = body.find("if present {").expect("树上确有条目才 bump");
+        let bump_at = body
+            .find("render_spatial_epoch_bump()")
+            .expect("确有条目时必须先提交 epoch bump");
+        let edges_at = body
+            .find("lanes.run_all(statements, \"delete room membership\").await?")
+            .expect("边分到各条写道上删");
+        let evict_at = body.find("remove_by_refnos").expect("摘树缺失");
+        let dirty_at = body.find("mark_aabb_tree_dirty").expect("标脏缺失");
+        assert!(
+            serial_at < lock_at && lock_at < probe_at,
+            "锁序 SPATIAL_STATE_SERIAL → GLOBAL_AABB_TREE，探测在锁下: {body}"
+        );
+        assert!(
+            probe_at < gate_at && gate_at < bump_at,
+            "bump 与否由锁下那一个快照裁决: {body}"
+        );
+        assert!(
+            bump_at < edges_at && edges_at < evict_at && evict_at < dirty_at,
+            "bump 先提交，再删边，然后摘树、标脏: {body}"
+        );
+        assert_eq!(
+            body.matches("lock_spatial_serial().await").count(),
+            1,
+            "{body}"
+        );
+        assert_eq!(
+            body.matches("GLOBAL_AABB_TREE.write().await").count(),
+            1,
+            "{body}"
+        );
+        assert!(
+            body.contains("render_room_membership_delete(&pe_keys)")
+                && !body.contains("render_room_membership_delete_transaction(&"),
+            "写道上发的是不带 bump 的那一份: {body}"
+        );
+
+        let entry = source
+            .split_once("async fn delete_room_membership(")
+            .expect("delete_room_membership must exist")
+            .1
+            .split_once("async fn delete_room_membership_on_lanes(")
+            .expect("the lane path follows")
+            .0;
+        let few_at = entry
+            .find("refnos.len() > chunk_size")
+            .expect("只有一块不走写道");
+        let lanes_at = entry
+            .find("model_write_lanes::lanes().await")
+            .expect("再问有没有写道");
+        let retire_at = entry
+            .find("model_write_lanes::retire(&lanes, &error)")
+            .expect("写道上出错就收掉");
+        let fallback_at = entry
+            .find("delete_room_membership_in_transactions(refnos, chunk_size).await")
+            .expect("退回共享连接按块删");
+        assert!(
+            few_at < lanes_at && lanes_at < retire_at && retire_at < fallback_at,
+            "{entry}"
+        );
     }
 
     #[test]
