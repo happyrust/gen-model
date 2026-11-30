@@ -177,31 +177,34 @@ pub(super) struct DimensionDocumentVersionConflict {
     latest_version: u64,
 }
 
+/// 尺寸文档是单据级的：前端按单据号生成 documentId，取按任务读回的记录里版本最高的一份作基线。
+/// 所以基线和单据上最新的版本（`form_latest_version`）比，而不是只和本节点本人槽位里的那份（`existing_version`）比。
+/// Update 的 `base_version` 仍是本槽位的版本，供写语句核对这一行在预检查之后没有被改。
 pub(super) fn plan_dimension_document_version(
     record_exists: bool,
     existing_version: Option<u64>,
+    form_latest_version: u64,
     has_dimension_document: bool,
     base_version: u64,
 ) -> Result<DimensionDocumentVersionPlan, DimensionDocumentVersionConflict> {
-    let latest_version = existing_version.unwrap_or(0);
+    let slot_version = existing_version.unwrap_or(0);
     if !has_dimension_document {
         return Ok(DimensionDocumentVersionPlan::Preserve {
-            version: latest_version,
+            version: slot_version,
         });
     }
-    if !record_exists {
-        return if base_version == 0 {
-            Ok(DimensionDocumentVersionPlan::Create { next_version: 1 })
-        } else {
-            Err(DimensionDocumentVersionConflict { latest_version: 0 })
-        };
-    }
+    let latest_version = form_latest_version.max(slot_version);
     if base_version != latest_version {
         return Err(DimensionDocumentVersionConflict { latest_version });
     }
+    if !record_exists {
+        return Ok(DimensionDocumentVersionPlan::Create {
+            next_version: latest_version + 1,
+        });
+    }
     Ok(DimensionDocumentVersionPlan::Update {
-        base_version,
-        next_version: base_version + 1,
+        base_version: slot_version,
+        next_version: latest_version + 1,
     })
 }
 
@@ -389,6 +392,8 @@ fn authorize_record_mutation(
 
 /// 与流程变更写同一任务行，避免预检查后节点/负责人/修订号变化仍落盘。
 /// guard 与记录变更在同一事务内执行；失败时连 record_write_revision 一并回滚。索引 3 是记录语句结果。
+/// 带尺寸文档的写入（`$check_dimension_version`）在同一事务里再核对单据最新版本仍等于基线，
+/// 两个节点同时保存时不会拿到同一个新版本号。
 fn guarded_record_mutation_sql(body: &str) -> String {
     format!(
         r#"
@@ -413,7 +418,12 @@ fn guarded_record_mutation_sql(body: &str) -> String {
         IF $check_record_revision = true AND
             string::trim((SELECT VALUE record_revision FROM type::thing('review_records', $id))[0] ?? '')
                 != string::trim($record_base_revision ?? '')
-        {{ THROW 'REVIEW_RECORD_REVISION_CONFLICT'; }};
+        {{ THROW 'REVIEW_RECORD_REVISION_CONFLICT'; }}
+        ELSE IF $check_dimension_version = true AND
+            (math::max((SELECT VALUE dimension_document_version FROM review_records
+                WHERE task_id = $task_id AND dimension_document_version != NONE)) ?? 0)
+                != $dimension_document_base_version
+        {{ THROW 'REVIEW_DIMENSION_VERSION_CONFLICT'; }};
         {};
         COMMIT TRANSACTION;
     "#,
@@ -432,10 +442,10 @@ fn check_record_response(
     let meaningful = errors
         .iter()
         .position(|error| {
-            error.to_string().contains("REVIEW_RECORD_STATE_CHANGED")
-                || error
-                    .to_string()
-                    .contains("REVIEW_RECORD_REVISION_CONFLICT")
+            let text = error.to_string();
+            text.contains("REVIEW_RECORD_STATE_CHANGED")
+                || text.contains("REVIEW_RECORD_REVISION_CONFLICT")
+                || text.contains("REVIEW_DIMENSION_VERSION_CONFLICT")
         })
         .or_else(|| {
             errors.iter().position(|error| {
@@ -446,6 +456,26 @@ fn check_record_response(
         })
         .unwrap_or(0);
     Err(errors.swap_remove(meaningful))
+}
+
+/// 按任务读回的记录里尺寸文档版本最高的一条，版本相同时取确认时间较晚的（与前端 `newestRecordWithDocument` 同一取法）。
+async fn load_latest_dimension_record(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    task_id: &str,
+) -> Result<Option<ReviewRecordRow>, String> {
+    let mut response = await_review_query(
+        "review.records.latest_dimension",
+        db.query(
+            "SELECT * FROM review_records \
+             WHERE task_id = $task_id AND dimension_document_version != NONE \
+             ORDER BY dimension_document_version DESC, confirmed_at DESC LIMIT 1",
+        )
+        .bind(("task_id", task_id.to_string())),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let rows: Vec<ReviewRecordRow> = response.take(0).map_err(|e| e.to_string())?;
+    Ok(rows.into_iter().next())
 }
 
 /// POST /api/review/records - 保存确认记录
@@ -615,11 +645,34 @@ pub(super) async fn create_record(
     }
     // 每次写入换一个修订号。前端收到空的 recordRevision 会把 HTTP 200 当成确认失败。
     let record_revision = uuid::Uuid::new_v4().to_string();
+    let latest_dimension_row = if request.dimension_document.is_some() {
+        match load_latest_dimension_record(&db, &request.task_id).await {
+            Ok(row) => row,
+            Err(e) => {
+                warn!("Failed to query latest dimension document record: {}", e);
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ConfirmedRecordResponse {
+                        success: false,
+                        record: None,
+                        records: None,
+                        error_message: Some(format!("查询尺寸文档最新版本失败: {}", e)),
+                    }),
+                );
+            }
+        }
+    } else {
+        None
+    };
     let dimension_version_plan = match plan_dimension_document_version(
         record_existed,
         existing_row
             .as_ref()
             .and_then(|row| row.dimension_document_version),
+        latest_dimension_row
+            .as_ref()
+            .and_then(|row| row.dimension_document_version)
+            .unwrap_or(0),
         request.dimension_document.is_some(),
         request.dimension_document_base_version,
     ) {
@@ -629,7 +682,9 @@ pub(super) async fn create_record(
                 StatusCode::CONFLICT,
                 Json(ConfirmedRecordResponse {
                     success: false,
-                    record: existing_row.map(confirmed_record_with_meta_from_row),
+                    record: latest_dimension_row
+                        .or(existing_row)
+                        .map(confirmed_record_with_meta_from_row),
                     records: None,
                     error_message: Some(format!(
                         "尺寸文档版本冲突：当前版本为 {}，请刷新后确认是否重放本地修改",
@@ -875,6 +930,10 @@ pub(super) async fn create_record(
         }
     };
     let write_sql = guarded_record_mutation_sql(write_sql);
+    let check_dimension_version = !matches!(
+        dimension_version_plan,
+        DimensionDocumentVersionPlan::Preserve { .. }
+    );
     let (base_dimension_document_version, next_dimension_document_version) =
         match dimension_version_plan {
             DimensionDocumentVersionPlan::Preserve { version } => (version, version),
@@ -920,6 +979,11 @@ pub(super) async fn create_record(
                     db.query(write_sql)
                         .bind(("expected_status", expected_status))
                         .bind(("check_record_revision", true))
+                        .bind(("check_dimension_version", check_dimension_version))
+                        .bind((
+                            "dimension_document_base_version",
+                            request.dimension_document_base_version,
+                        ))
                         .bind(("record_base_revision", requested_base_revision))
                         .bind(("id", record_id))
                         .bind(("task_id", request.task_id.clone()))
@@ -1082,6 +1146,23 @@ pub(super) async fn create_record(
                         records: None,
                         error_message: Some(
                             "确认记录已更新或删除，请刷新后核对本地修改再保存".into(),
+                        ),
+                    }),
+                );
+            }
+            if e.to_string().contains("REVIEW_DIMENSION_VERSION_CONFLICT") {
+                let latest = load_latest_dimension_record(&db, &request.task_id)
+                    .await
+                    .ok()
+                    .flatten();
+                return (
+                    StatusCode::CONFLICT,
+                    Json(ConfirmedRecordResponse {
+                        success: false,
+                        record: latest.map(confirmed_record_with_meta_from_row),
+                        records: None,
+                        error_message: Some(
+                            "尺寸文档版本冲突，请刷新后确认是否重放本地修改".to_string(),
                         ),
                     }),
                 );
@@ -1632,7 +1713,11 @@ mod tests {
         };
 
         let err = attempt(1).await.unwrap_err();
-        assert!(err.to_string().contains("REVIEW_DIMENSION_VERSION_CONFLICT"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("REVIEW_DIMENSION_VERSION_CONFLICT"),
+            "{err}"
+        );
         assert_eq!(record_ids(&db).await, vec!["rec_jd", "rec_pz"]);
         let mut response = db
             .query("SELECT VALUE record_write_revision FROM review_tasks:t1")
@@ -1935,30 +2020,54 @@ mod tests {
     #[test]
     fn test_dimension_document_version_plan_covers_create_update_stale_and_legacy_preserve() {
         assert_eq!(
-            plan_dimension_document_version(false, None, true, 0),
+            plan_dimension_document_version(false, None, 0, true, 0),
             Ok(DimensionDocumentVersionPlan::Create { next_version: 1 })
         );
         assert_eq!(
-            plan_dimension_document_version(true, Some(1), true, 1),
+            plan_dimension_document_version(true, Some(1), 1, true, 1),
             Ok(DimensionDocumentVersionPlan::Update {
                 base_version: 1,
                 next_version: 2,
             })
         );
         assert_eq!(
-            plan_dimension_document_version(true, Some(2), true, 1),
+            plan_dimension_document_version(true, Some(2), 2, true, 1),
             Err(DimensionDocumentVersionConflict { latest_version: 2 })
         );
         assert_eq!(
-            plan_dimension_document_version(true, None, true, 0),
+            plan_dimension_document_version(true, None, 0, true, 0),
             Ok(DimensionDocumentVersionPlan::Update {
                 base_version: 0,
                 next_version: 1,
             })
         );
         assert_eq!(
-            plan_dimension_document_version(true, Some(7), false, 0),
+            plan_dimension_document_version(true, Some(7), 9, false, 0),
             Ok(DimensionDocumentVersionPlan::Preserve { version: 7 })
+        );
+    }
+
+    /// #454：下一节点槽位还没有记录时，基线等于单据最新版本就新建；槽位落后于单据时按单据版本判。
+    #[test]
+    fn test_dimension_document_version_plan_follows_form_latest_version() {
+        assert_eq!(
+            plan_dimension_document_version(false, None, 1, true, 1),
+            Ok(DimensionDocumentVersionPlan::Create { next_version: 2 })
+        );
+        assert_eq!(
+            plan_dimension_document_version(false, None, 2, true, 1),
+            Err(DimensionDocumentVersionConflict { latest_version: 2 })
+        );
+        assert_eq!(
+            plan_dimension_document_version(true, Some(1), 3, true, 3),
+            Ok(DimensionDocumentVersionPlan::Update {
+                base_version: 1,
+                next_version: 4,
+            })
+        );
+        assert_eq!(
+            plan_dimension_document_version(true, Some(1), 3, true, 1),
+            Err(DimensionDocumentVersionConflict { latest_version: 3 })
         );
     }
 
