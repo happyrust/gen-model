@@ -535,3 +535,15 @@ Test '部署工具打包：未配置保持服务包旧布局；配置 deploy_das
     Assert-True ($null -ne $compAgent -and $compAgent.sha256 -eq $agentHash) 'components 自动补入 deploy-agent 指纹'
     Assert-True ($null -ne $compDash -and $compDash.sha256 -eq $dashHash) 'components 自动补入 deploy-dash 指纹'
 }
+
+Test '部件表里 stack 的版本：说明文件里手填的旧版本号不算，按 stack.ps1 里的 StackVersion 记，并在输出里点出来' {
+    $fake = New-FakeRelease
+    $fake.Spec.components = @($fake.Spec.components) + @([ordered]@{ id = 'stack'; title = '一键部署入口 stack'; version = '0.0.0-stale'; path = 'stack.ps1' })
+    $r = Invoke-Release $fake
+    Assert-Equal 0 $r.Code "出包脚本的退出码（它说：$($r.Text)）"
+    $stack = @($r.Manifest.components | Where-Object { $_.id -eq 'stack' })[0]
+    Assert-True ($null -ne $stack) '部件表里有 stack'
+    Assert-Equal $script:StackVersion $stack.version '部件表里 stack 的版本就是 stack.ps1 里那个'
+    Assert-Equal $r.Manifest.entry.version $stack.version '和 entry.version 一致'
+    Assert-True ($r.Text.Contains('0.0.0-stale')) '说明文件里写错的版本号在输出里点出来'
+}
