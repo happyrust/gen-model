@@ -370,9 +370,24 @@ if ($null -ne $fv) {
 $surqlCheck = $null
 $plantUiCheck = $null
 if ($rsExe) {
-    $rsExclude = @(Opt $s 'rs_server_resource_exclude' @('HOLE_RECORD\*.json', 'metadata_archive\*', 'threed_blueprint\*'))
+    $rsExclude = @(Opt $s 'rs_server_resource_exclude' @(
+        'HOLE_RECORD\*.json',
+        'metadata_archive\*',
+        'threed_blueprint\*',
+        '【元数据】计划安排*.xlsx',
+        '20220614-SSC房间下组织结构.pdf',
+        '化工元数据导入测试.xlsx'
+    ))
     $n = Copy-Tree (Get-Source 'rs_server_resource') 'rs-server\resource' $rsExclude
     Step "  rs-server\resource\：$n 个文件"
+    $rsRequiredFiles = @(Opt $s 'rs_server_resource_required' @('布置密码本-新元数据标准映射.xlsx', '公称直径对照表.txt'))
+    foreach ($reqFile in $rsRequiredFiles) {
+        if ("$reqFile" -notmatch '^[^\\/:*?"<>|]+$') { Fail "rs_server_resource_required 里只能写 rs-server\\resource 根下的文件名，现在有一个「$reqFile」" }
+        $reqPath = Join-Path (Join-Path $stage 'rs-server\resource') $reqFile
+        if (-not (Test-Path -LiteralPath $reqPath -PathType Leaf)) {
+            Fail "rs-server 的 resource 下缺少必需运行文件 $reqFile（缺它会导致元数据映射或公称直径转换失效；确实不要可在说明文件里设 rs_server_resource_required）：$reqPath"
+        }
+    }
     $rsAssets = Get-Source 'rs_server_assets' -Optional
     if ($rsAssets) { $n = Copy-Tree $rsAssets 'rs-server\assets'; Step "  rs-server\assets\：$n 个文件" }
     if (@(Get-ChildItem -LiteralPath (Join-Path $stage 'rs-server\resource\surreal') -Filter '*.surql' -ErrorAction SilentlyContinue).Count -eq 0) { Fail 'rs-server 的 resource\surreal\ 里没有 .surql，它起不来' }
