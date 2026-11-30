@@ -588,6 +588,8 @@ async fn prepare_room_resident_at_startup(db_option: &DbOption) {
 }
 
 pub mod api;
+/// 基准用的计时探针（`AIOS_BENCH_TIMING=1` 才出声）。
+pub mod bench_probe;
 pub mod build_info;
 pub mod cata;
 pub mod consts;

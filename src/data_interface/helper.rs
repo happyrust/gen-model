@@ -208,7 +208,9 @@ pub async fn delete_inst_relate_cascade(
         "delete chunk_size must be greater than zero"
     );
 
-    for chunk in refnos.chunks(chunk_size) {
+    let started = std::time::Instant::now();
+    let total_chunks = refnos.len().div_ceil(chunk_size);
+    for (done, chunk) in refnos.chunks(chunk_size).enumerate() {
         let mut delete_sql_vec = vec![];
 
         for refno in chunk {
@@ -218,7 +220,19 @@ pub async fn delete_inst_relate_cascade(
             ));
         }
         if !delete_sql_vec.is_empty() {
+            let _probe = crate::bench_probe::span("relate.cascade.batch");
             execute_surreal_checked(&delete_sql_vec.join("\n"), "delete model relations").await?;
+        }
+        // 每 10 批报一次进度。
+        if (done + 1) % 10 == 0 {
+            crate::bench_probe::note(|| {
+                format!(
+                    "cascade progress {}/{} batches elapsed_ms={}",
+                    done + 1,
+                    total_chunks,
+                    started.elapsed().as_millis()
+                )
+            });
         }
     }
 
@@ -250,12 +264,24 @@ pub async fn delete_inst_relate_subtree(
 
     // 自身 + 全部后代（沿 pe_owner 向下），刻意不加 `!in.deleted`：
     // 我们要清理的正是已软删节点。
+    let collect_probe = crate::bench_probe::stage("relate.collect_pe_subtree");
     let all = collect_pe_subtree_refnos(refnos)
         .await
         .map_err(|e| anyhow!("collect deleted PE subtree failed: {e}"))?;
+    drop(collect_probe);
 
     let all_vec: Vec<RefnoEnum> = all.into_iter().collect();
+    crate::bench_probe::note(|| {
+        format!(
+            "delete_inst_relate_subtree seeds={} elements={} chunk_size={chunk_size}",
+            refnos.len(),
+            all_vec.len()
+        )
+    });
+    let cascade_probe = crate::bench_probe::stage("relate.cascade");
     delete_inst_relate_cascade(&all_vec, chunk_size).await?;
+    drop(cascade_probe);
+    let _room_probe = crate::bench_probe::stage("relate.room_membership");
     delete_room_membership(&all_vec, chunk_size).await
 }
 
@@ -427,9 +453,18 @@ async fn delete_room_membership(refnos: &[RefnoEnum], chunk_size: usize) -> anyh
         // 写锁跨「探测 → 提交 → 摘除」：探测放在锁下，「要不要 bump」与「树到底动
         // 没动」才由同一个快照裁决，不会出现 bump 了却无人落盘追平（白白触发下次
         // 重建）、或动了树却没 bump（回到静默漂移）的错位。
+        let lock_probe = crate::bench_probe::span("relate.room.lock_wait");
         let _serial = crate::fast_model::spatial_state::lock_spatial_serial().await;
         let mut tree = GLOBAL_AABB_TREE.write().await;
+        drop(lock_probe);
+        let scan_probe = crate::bench_probe::span("relate.room.tree_scan");
         let present = tree.iter().any(|bbox| stale.contains(&bbox.refno));
+        drop(scan_probe);
+        let query_probe = crate::bench_probe::span(if present {
+            "relate.room.query_with_epoch"
+        } else {
+            "relate.room.query_plain"
+        });
         if present {
             execute_surreal_checked(
                 &render_room_membership_delete_transaction(&pe_keys),
@@ -447,6 +482,8 @@ async fn delete_room_membership(refnos: &[RefnoEnum], chunk_size: usize) -> anyh
             )
             .await?;
         }
+        drop(query_probe);
+        let _remove_probe = crate::bench_probe::span("relate.room.tree_remove");
         if tree.remove_by_refnos(&stale) > 0 {
             // 摘除同样是「内存树相对项目树文件的未持久化变更」：不标脏的话，
             // 重启读回旧文件，被删构件会重新以候选身份出现在房间重算里。
