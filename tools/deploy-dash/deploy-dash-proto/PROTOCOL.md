@@ -20,6 +20,7 @@
 - 2026-11-24 只加（`schema` 仍是 1，Spec 047）：能力名 `collab.activity.v1`（3.2，每个站点都报）；`GET /v1/collab/activity`（6.14，查询参数 `recent`，超时 10 秒，不记审计，应答 `data` 同规范 047 第 4.1 节）；夹具 `collab-activity.json`。
 - 2026-11-26 只加（`schema` 仍是 1，ADR-109）：数据管理——新端点 `/v1/db/*`（6.15）；能力名 `db.v1`、`db.write.v1`（3.2）；错误码 `db_write_disabled`（403）；审计动作 `db.query`、`db.write`（第 7 节）；`agent.toml` 多 `db_write`（缺省 `true`）；夹具 `db-info.json`、`db-tables.json`、`db-table.json`、`db-records.json`、`db-count.json`、`db-record.json`、`db-query-request.json`、`db-query.json`、`db-query-parse-error.json`、`db-write-request.json`。
 - 2026-11-26 只加（`schema` 仍是 1，ADR-108）：新端点 `GET /v1/project`、`GET /v1/project/elements`（6.16）；任务种类 `reinit_meta`（5.1）；`caps` 多 `project`（3.2）；队列行的 `pause_release` 多一个取值 `manual_reinit`（人工点名的必备数据重新初始化，增量同步暂停时照样执行）；夹具多两份 `project-meta.json`、`project-elements.json`。
+- 2026-11-27 只加（`schema` 仍是 1）：新端点 `GET /v1/name-diff`（6.17，名称口径：同一个库里名称相同就是同一个构件，网页「增量任务」页的「按名称」一档用）；`caps` 多 `name_diff`（3.2）；夹具多一份 `name-diff.json`。
 - 2026-11-26 只加（`schema` 仍是 1，ADR-110）：状态的 `backend` 多三格可缺省的 `essential_verdict`、`essential_reason`、`essential_counts`（必备数据启动入库的结论，3.3）；队列行的 `pause_release` 多一个取值 `startup`（后端启动那一轮把必备数据库追到文件的最新会话，增量同步暂停时照样出队）。自动升级（6.8）换完文件、起服务以后的检查在 `essential_verdict = loading` 时接着等、`failed` 时不算通过。
 - 文中主机一律写 `<服务器地址>`，没有真实地址、口令、令牌。
 
@@ -115,6 +116,7 @@
 | `GET /v1/rooms?fresh=` | 房间清单（按需读，不进状态轮询）〔新增〕 | `RoomList` | `rooms.json` |
 | `GET /v1/project` | 必备数据库的状态表（按需读，不进状态轮询）〔新增〕 | `ProjectMeta` | `project-meta.json` |
 | `GET /v1/project/elements?dbnum=&noun=&q=&start=&limit=` | 必备数据库在库里的元素一页（免令牌模式也要令牌）〔新增〕 | `MetaElementPage` | `project-elements.json` |
+| `GET /v1/name-diff?dbnum=&a=&b=&from=&refno=&category=&unchanged=&rows=&limit=&cursor=` | 名称口径的结果：一批增量、两个会话之间、或以上一次提资为基准（按需读，不进状态轮询）〔新增〕 | `NameDiffView` | `name-diff.json` |
 | `GET /v1/config` | 配置摘要（白名单字段） | `ConfigSummary` | `config.json` |
 | `PUT /v1/config/project` | 改 `[project]`，然后自动 `doctor` | 202 `JobAccepted` | `configure-request.json`（请求） |
 | `PUT /v1/config/services` | 改服务端口与 `loopback_only` / `stack.name` / 房间开关与关键字，同步 `work\*\DbOption.toml` | 200 `OkResponse` | — |
@@ -177,7 +179,7 @@
 
 `AgentInfo`：`agent`、`instance`（这次运行的标识，`<启动时刻>-<进程号>`；变了 = 代理重启过）、`name`、`root`、`stack_version`、`agent_started_at`、`listen`（实际在听的地址）、`caps`、`backend`（「真实服务（stack）」/「模拟数据」，同 `StackDriver::source_label`）、`mock`。
 
-`caps` 现有：`status.long_poll`、`status.summary`、`logs`、`logs.wait`、`notices`、`jobs`、`jobs.output`、`jobs.cancel`、`queue`、`dbnums`、`rooms`（有 `GET /v1/rooms`；给不给得出清单看那个端点答复里的 `state`，见 6.11）、`project`（有 `GET /v1/project`、`GET /v1/project/elements` 与任务 `reinit_meta`；后端给不给得出看答复里的 `state`，见 6.16）、`config`、`config.project`、`config.services`、`services.versions`、`services.push`、`fs.probe`、`refresh`、`upgrade.v1`、`upgrade.skip_installed`（收升级清单时只要这次要换、盘上又没有的内容，现状里多给 `installed_sha256`、`release_json_sha256`，见 `docs/UPGRADE-DESIGN.md` 4.1、4.4）；当后端支持单服务停起时含 `jobs.stop_single`；mock 身份另有 `debug.fault`、`debug.fixture`；管得了多个站点的代理另有 `sites.v1`（6.12）；有服务守护的代理另有 `watchdog.v1`（6.13，每个站点都报）；有异地协同转发的代理另有 `collab.v1`（6.14，每个站点都报）；有协同实况转发的代理另有 `collab.activity.v1`（6.14，每个站点都报，不进只对默认站点开放的那一组）；托管 mosquitto 的代理另有 `broker.v1`（6.14，只在默认站点的 `/v1/info` 报，带着别的站点来问时拿掉）；有数据管理的代理另有 `db.v1`（6.15，每个站点都报），开着写模式的另有 `db.write.v1`（6.15，`agent.toml` 的 `db_write = false` 时不报）。老面板据此知道新代理多了什么。
+`caps` 现有：`status.long_poll`、`status.summary`、`logs`、`logs.wait`、`notices`、`jobs`、`jobs.output`、`jobs.cancel`、`queue`、`dbnums`、`rooms`（有 `GET /v1/rooms`；给不给得出清单看那个端点答复里的 `state`，见 6.11）、`project`（有 `GET /v1/project`、`GET /v1/project/elements` 与任务 `reinit_meta`；后端给不给得出看答复里的 `state`，见 6.16）、`name_diff`（有 `GET /v1/name-diff`；后端给不给得出看答复里的 `state`，见 6.17）、`config`、`config.project`、`config.services`、`services.versions`、`services.push`、`fs.probe`、`refresh`、`upgrade.v1`、`upgrade.skip_installed`（收升级清单时只要这次要换、盘上又没有的内容，现状里多给 `installed_sha256`、`release_json_sha256`，见 `docs/UPGRADE-DESIGN.md` 4.1、4.4）；当后端支持单服务停起时含 `jobs.stop_single`；mock 身份另有 `debug.fault`、`debug.fixture`；管得了多个站点的代理另有 `sites.v1`（6.12）；有服务守护的代理另有 `watchdog.v1`（6.13，每个站点都报）；有异地协同转发的代理另有 `collab.v1`（6.14，每个站点都报）；有协同实况转发的代理另有 `collab.activity.v1`（6.14，每个站点都报，不进只对默认站点开放的那一组）；托管 mosquitto 的代理另有 `broker.v1`（6.14，只在默认站点的 `/v1/info` 报，带着别的站点来问时拿掉）；有数据管理的代理另有 `db.v1`（6.15，每个站点都报），开着写模式的另有 `db.write.v1`（6.15，`agent.toml` 的 `db_write = false` 时不报）。老面板据此知道新代理多了什么。
 
 ### 3.3 `GET /v1/status?since=<seq>&summary=0|1`
 
@@ -823,6 +825,32 @@ ADR-109。网页的「数据管理」页照 Surrealist 浏览站点库里的表�
 - **重新初始化**走任务 `reinit_meta`（5.1）：代理交给后端 `POST /api/v1/project/meta/reinitialize`，排进数据队列就算这个任务做完，
   结果句说排上了哪几个库、哪些被阻断；每个库的进度在状态的 `jobs_summary.rows[]` 里看（行上 `pause_release = manual_reinit` 表示增量同步暂停中照样执行）。
 - **新旧混用**：老代理没有这两个端点（404），`caps` 里也没有 `project`，客户端据此写「面板服务版本较旧」；老代理收到 `reinit_meta` 回 400（`kind` 不认识）。
+
+### 6.17 名称口径：`GET /v1/name-diff`〔新增〕
+
+网页「增量任务」页的「按名称」一档用。名称口径（gen-model ADR-098）：同一个库里 E3D 存的名称相同就是同一个构件，不看参考号；
+给每个有名构件一行（新增、删除、修改、未修改，另标换没换参考号）。**进页才读**：代理把查询串校验后转给自己的后端
+`GET /api/v1/name-diff`（后端接口文档 §4.17），不缓存、不进状态轮询，状态的 `seq` 不变。只读：不写任何东西，也不触发入库或生成。
+模拟站点给一份内置样例。
+
+- **查询串**：`dbnum`（必给，正整数）。入口三选一：
+  - `from` + `b`：一批增量的会话区间（队列行的 `start_sesno` → `end_sesno`），基准由后端取会话链上 `from` 之前最近的那个会话；
+  - `a` + `b`：两个会话之间；
+  - 都不给：以上一次提资为基准，目标取这个库已入库的那个会话。
+
+  可选：`refno`（范围节点，多个用逗号分开）、`category`（`added` / `deleted` / `modified` / `unchanged`，逗号分开）、
+  `unchanged`（`renumbered` 缺省，只出换了号的未修改行 / `all` / `none`）、`rows`（`0` 只要单元汇总）、`limit`、`cursor`。
+  别的组合（缺 `dbnum`、`a` 或 `from` 没带 `b`、`a` 与 `from` 同给、数不是非负整数）代理直接回 400 `bad_request`，不去问后端。
+- **应答** `NameDiffView { schema, agent_version, state, reason, code, report }`：`report` 是后端的应答原样（`counts`、`units[]`、`rows[]`、
+  `duplicates[]`、`same_name_elsewhere[]`、`skipped`、`truncated`、`next_cursor`、`warnings[]` 等，字段含义见后端接口文档 §4.17），
+  代理不解释、不增删字段；读不到时是 `null`。
+- **状态码**：参数对的请求读得出读不出都是 200，看 `state`（取值同 `project_state`）与 `reason`。后端对不认识的路由回空体 404 →
+  `backend_too_old`；后端带着话的错误（会话不在链上、这个库还没入库、算了 300 秒没算完……）→ `error`，那句话放在 `reason`，
+  后端的错误码（`SESSION_NOT_FOUND`、`INVALID_VERSION_PAIR`、`DB_NOT_INGESTED`、`COMPUTATION_TIMEOUT` 等）放在 `code`。
+  后端冷算最多 300 秒，代理等 320 秒。
+- **鉴权**与其余只读接口一样，带站点的写法同样。只认 `GET`，其余方法 405 并带 `Allow: GET`。
+- **新旧混用**：老代理没有这个端点（404），`caps` 里也没有 `name_diff`，客户端据此写「面板服务版本较旧」；老后端没有
+  `/api/v1/name-diff`，`state` 是 `backend_too_old`；老后端不认 `from`（按缺省入口处理或回 400），那句话照实放在 `reason`。
 
 ---
 
