@@ -617,6 +617,69 @@ DEFINE FUNCTION OVERWRITE fn::anc_u64($r: record) {
     RETURN array::map($chain, |$a| fn::refno_u64($a));
 };
 
+-- ===== 层级索引 tree_idx（docs/plans/2026-12-01-tree-idx-subtree-index-plan.md）=====
+-- tree_idx:[dbnum, 顶, …, 父, 自己] → { target: pe:⟨…⟩, noun }，例如 tree_idx:[7997, WORL, SITE, ZONE, EQUI]。
+-- 路径是 [dbnum] 加上从顶到自己的属主链，每一级是 fn::refno_u64 那个打包值。「顶」是属主链上最后一个库里有行的元素：
+-- 一般是 WORL；库的元数据元素（MNUM、DBMETA）属主是 pe:0_0，它们自己就是顶，和 WORL 并排。
+-- 整个库是 [dbnum, NONE]..=[dbnum]（[dbnum] 这个键上没有行）。库里的键序是「子孙在前，自己在后」：
+--   [P, NONE]..=[P]      子孙加自己
+--   [P, NONE]..=[P, ..]  只有子孙
+-- 下界写成 [P] 的区间只命中 [P] 自己。函数里拼区间只有 type::thing('tree_idx', <下界>..=<上界>) 这一种
+-- 写法走得通，type::range 与 tree_idx:$a..=$b 都不行（2026-12-01 在 rocksdb 上实测）。
+-- 索引行由后端按 pe 行对账写（src/data_interface/tree_idx.rs），不随元素事务写；能不能用看 fn::tree_idx_ready。
+DEFINE TABLE IF NOT EXISTS tree_idx SCHEMALESS;
+DEFINE TABLE IF NOT EXISTS tree_idx_state SCHEMALESS;
+
+-- 一个元素在 tree_idx 里的键。库里没有这个元素回 NONE。规则与后端建索引时相同：沿 owner 往上，
+-- 走到库里没有的属主就到顶，它不占一段；WORL 和别的元素一样占一段。
+-- 只走 12 跳（与 fn::anc_u64 相同）；12 跳还没到顶就报错，不交一条截断的键。
+DEFINE FUNCTION OVERWRITE fn::tree_path($r: record) {
+    IF $r.id == NONE { RETURN NONE; };
+    LET $chain = (SELECT VALUE [id,
+            owner,
+            owner.owner,
+            owner.owner.owner,
+            owner.owner.owner.owner,
+            owner.owner.owner.owner.owner,
+            owner.owner.owner.owner.owner.owner,
+            owner.owner.owner.owner.owner.owner.owner,
+            owner.owner.owner.owner.owner.owner.owner.owner,
+            owner.owner.owner.owner.owner.owner.owner.owner.owner,
+            owner.owner.owner.owner.owner.owner.owner.owner.owner.owner,
+            owner.owner.owner.owner.owner.owner.owner.owner.owner.owner.owner,
+            owner.owner.owner.owner.owner.owner.owner.owner.owner.owner.owner.owner]
+         FROM ONLY $r LIMIT 1);
+    LET $top = $chain[12];
+    IF $top != NONE AND record::exists($top) AND $top.owner != NONE AND record::exists($top.owner) {
+        THROW 'fn::tree_path: owner chain is deeper than 12 hops';
+    };
+    LET $nodes = array::filter($chain, |$a| $a != NONE AND record::exists($a));
+    RETURN array::concat([$r.dbnum], array::reverse(array::map($nodes, |$a| fn::refno_u64($a))));
+};
+
+-- 这个库的索引现在能不能用：状态行在、对到的水位等于库上的数据水位、此刻没有任务在写这个库。
+DEFINE FUNCTION OVERWRITE fn::tree_idx_ready($dbnum: int) {
+    LET $state = type::thing('tree_idx_state', $dbnum);
+    LET $water = type::thing('dbnum_watermark', $dbnum);
+    LET $mark = type::thing('dbnum_write_state', $dbnum);
+    RETURN $state.sesno != NONE AND $state.sesno == $water.applied_sesno AND $mark.status != 'writing';
+};
+
+-- 一个元素连同它的全部子孙（pe 记录号数组；顺序是库的键序，不是成员序）。库里没有这个元素回空数组。
+-- 索引能用就走主键区间；不能用（还没对上水位、有任务在写、不是设计库、元素是墓碑行）就沿 pe_owner 走 12 跳，
+-- 与现有的深度子节点查询同一个写法，结果相同、只是慢。
+DEFINE FUNCTION OVERWRITE fn::subtree($r: record) {
+    LET $path = fn::tree_path($r);
+    IF $path == NONE { RETURN []; };
+    IF fn::tree_idx_ready($path[0]) {
+        LET $rows = (SELECT VALUE target FROM type::thing('tree_idx', array::append($path, NONE)..=$path));
+        IF array::len($rows) > 0 { RETURN $rows; };
+    };
+    RETURN array::flatten(object::values(
+        (SELECT [id] AS p0, <-pe_owner<-(? AS p1)<-pe_owner<-(? AS p2)<-pe_owner<-(? AS p3)<-pe_owner<-(? AS p4)<-pe_owner<-(? AS p5)<-pe_owner<-(? AS p6)<-pe_owner<-(? AS p7)<-pe_owner<-(? AS p8)<-pe_owner<-(? AS p9)<-pe_owner<-(? AS p10)<-pe_owner<-(? AS p11)
+         FROM ONLY $r WHERE record::exists(id)) ?: {}));
+};
+
 -- anc 尾部定位（层级查询优化 P3 的读侧便捷层）：anc = 自身→顶（含自身），
 -- SITE/ZONE 是最上面的两个业务层级，从链尾取即为 O(1)，与元素深度无关。
 -- 链尾有两种真实形态（生产以 1 为准）：
