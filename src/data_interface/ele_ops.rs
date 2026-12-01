@@ -334,6 +334,26 @@ pub fn diff_ele_data(prev: &EleData, latest: &EleData) -> Option<ModifiedElement
     })
 }
 
+/// 同属主原地换类型（`CT-S7 CHANGETYPE TO`）的 `ModifiedElement` 构造：
+/// 复用 [`diff_ele_data`] 的属性与成员差分，即使合成输入未填 `TYPE` 字段也保证返回修改项，
+/// 从而避免退成 `Add` 误删父属主尚未重插的 `pe_owner` 边。
+pub fn diff_ele_data_for_type_change(prev: &EleData, latest: &EleData) -> ModifiedElement {
+    diff_ele_data(prev, latest).unwrap_or_else(|| ModifiedElement {
+        noun: latest.att_map().get_type(),
+        current_data: latest.clone(),
+        added_attrs: HashMap::new(),
+        deleted_attrs: HashMap::new(),
+        modified_attrs: HashMap::new(),
+        added_explicit_attrs: HashMap::new(),
+        deleted_explicit_attrs: HashMap::new(),
+        modified_explicit_attrs: HashMap::new(),
+        added_uda_attrs: HashMap::new(),
+        deleted_uda_attrs: HashMap::new(),
+        modified_uda_attrs: HashMap::new(),
+        children_changed: None,
+    })
+}
+
 fn changed_indices<T: PartialEq>(old: &[T], new: &[T]) -> Vec<usize> {
     (0..old.len().max(new.len()))
         .filter(|&index| old.get(index) != new.get(index))

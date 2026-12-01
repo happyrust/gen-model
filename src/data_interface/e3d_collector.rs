@@ -45,7 +45,9 @@ use super::db_file_header::SessionStamp;
 use super::direct_attmap::{self, DirectAttrError};
 use super::direct_store::DirectSchema;
 use super::ele_data::EleData;
-use super::ele_ops::{EleOperationData, EleOperationDetail, diff_ele_data};
+use super::ele_ops::{
+    EleOperationData, EleOperationDetail, diff_ele_data, diff_ele_data_for_type_change,
+};
 use super::frozen_source::FrozenSource;
 
 /// attlib 有登记、但本仓 `all_attr_info.json` 没导出的 noun 里，唯一仍按名字豁免的
@@ -813,18 +815,33 @@ pub fn collect_net_window(
                 })?;
                 match read_element(base_set, refno) {
                     Ok(base) if base.noun != latest.noun => {
-                        // refno 复用：终稿按新增全量写，旧 noun 行另行删除。
+                        // 窗口内换了类型（原地 CHANGETYPE TO 或跨属主 refno 复用）：旧 noun 行必须随删除块一并删除。
                         outcome.retired_type_rows.push(RetiredTypeRow {
                             refno: refno64,
                             old_noun: base.whole_attmap.att_map().get_type(),
                             new_noun: latest.whole_attmap.att_map().get_type(),
                         });
-                        push(
-                            &mut outcome.window,
-                            sesno,
-                            refno64,
-                            EleOperationDetail::Add(latest),
-                        );
+                        if base.owner == latest.owner {
+                            // 同属主原地改类型（CT-S7 CHANGETYPE TO）：E3D 不会改写父属主记录，父属主不在本窗内。
+                            // 若误记成 Add，element_batch 前置块会发 `DELETE pe:<id>->pe_owner` 把它从父属主名下永久删断；
+                            // 按 Modified 落库保留既有 pe_owner 边，并由 retired_type_rows 清理旧 noun 表行。
+                            push(
+                                &mut outcome.window,
+                                sesno,
+                                refno64,
+                                EleOperationDetail::Modified(diff_ele_data_for_type_change(
+                                    &base, &latest,
+                                )),
+                            );
+                        } else {
+                            // 跨属主 refno 复用：新属主在本窗内会重插成员边，按 Add 清理旧属主出向边。
+                            push(
+                                &mut outcome.window,
+                                sesno,
+                                refno64,
+                                EleOperationDetail::Add(latest),
+                            );
+                        }
                     }
                     Ok(base) => match diff_ele_data(&base, &latest) {
                         Some(modified) => push(
