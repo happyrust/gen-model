@@ -42,6 +42,7 @@ const batchMeta = (b: NameBatch): string => [b.ok ? '' : '失败', fmtShortTime(
           <dt>按名称</dt><dd>同一个库里名称相同就认作同一个构件，不看参考号</dd>
           <dt>换号</dt><dd>名称没变、参考号变了（删掉以后同名重建）；内容一样仍算未修改</dd>
           <dt>未修改</dt><dd>「全部」里只列换了号的；点「未修改」列出所有的</dd>
+          <dt>纯元数据</dt><dd>启用提资读取清单后，只改非几何、非提资的元数据属性（例如 FUNC）判为未修改</dd>
           <dt>不出行的</dt><dd>没有名字或自动命名的元素只计数，它们的变化算在所属的有名构件上</dd>
           <dt>只读</dt><dd>这一档只是按需对比库文件，不入库、不生成模型、不写任何表</dd>
         </dl>
@@ -54,14 +55,22 @@ const batchMeta = (b: NameBatch): string => [b.ok ? '' : '失败', fmtShortTime(
           <div class="card-tools"><button id="qn-refresh" type="button" class="btn-sm ghost icon-only" aria-label="重新对比" data-tip="重新对比" :aria-disabled="names.query ? undefined : 'true'" @click="names.load()"><AppIcon name="restart" cls="sm" /></button></div>
         </div>
         <p id="qn-baseline" class="card-note qn-line" :class="{ hidden: !names.baselineText }">{{ names.baselineText }}</p>
+        <p id="qn-rules" class="card-note qn-line" :class="{ hidden: !names.rulesText }">{{ names.rulesText }}</p>
         <div id="qn-notes" class="rooms-notes" :class="{ hidden: !names.note }">
           <div v-if="names.note" class="rooms-note" :class="names.note.tone || undefined">
             <div>{{ names.note.text + (names.note.retry ? ' ' : '') }}<button v-if="names.note.retry" type="button" class="link-btn" @click="names.load()">重试</button></div>
           </div>
         </div>
-        <div id="qn-chips" class="qn-chips" :class="{ hidden: !names.report }" aria-label="按类别筛选">
-          <button v-for="c in names.chips" :key="c.filter" type="button" class="chip" :class="{ accent: names.filter === c.filter }" :data-filter="c.filter || 'all'" @click="names.setFilter(c.filter)">{{ c.label + (c.rows != null ? ' ' : '') }}<span v-if="c.rows != null" class="cell-muted">{{ c.rows }}</span></button>
-          <span v-if="names.loading" class="q-note">正在读取…</span>
+        <div class="qn-filter-row" :class="{ hidden: !names.report }">
+          <div id="qn-chips" class="qn-chips" :class="{ hidden: !names.report }" aria-label="按类别筛选">
+            <button v-for="c in names.chips" :key="c.filter" type="button" class="chip" :class="{ accent: names.filter === c.filter }" :data-filter="c.filter || 'all'" @click="names.setFilter(c.filter)">{{ c.label + (c.rows != null ? ' ' : '') }}<span v-if="c.rows != null" class="cell-muted">{{ c.rows }}</span></button>
+            <span v-if="names.loading" class="q-note">正在读取…</span>
+          </div>
+          <div id="qn-local-filter" class="qn-local" :class="{ hidden: !names.report }" aria-label="本页筛选">
+            <button id="qn-renumbered" type="button" class="chip" :class="{ accent: names.renumberedOnly }" :aria-pressed="names.renumberedOnly ? 'true' : 'false'" @click="names.toggleRenumbered()">仅换号</button>
+            <input id="qn-search" v-model="names.search" type="search" class="qn-search" placeholder="筛选名称 / 类型 / 参考号 / 单元…" aria-label="按关键字筛选当前页">
+            <span id="qn-match-count" class="q-note" :class="{ hidden: !names.report || !names.localFiltered }">当前页匹配 {{ names.rows.length }} / {{ names.rawRows.length }} 行{{ names.report && names.report.truncated ? '（仅筛当前页）' : '' }}</span>
+          </div>
         </div>
         <div class="table-scroll tall">
           <table class="data-table">
