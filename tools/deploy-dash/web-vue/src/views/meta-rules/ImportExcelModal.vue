@@ -1,8 +1,16 @@
 <script setup lang="ts">
+import { ref, watch } from 'vue';
 import ModalFrame from '../../components/common/ModalFrame.vue';
 import { useMetaRulesStore } from '../../stores/metaRulesStore';
+import { useUiStore } from '../../stores/uiStore';
 
 const store = useMetaRulesStore();
+const ui = useUiStore();
+const fileInput = ref<HTMLInputElement | null>(null);
+
+watch([() => ui.isModalOpen('mr-import-modal'), () => store.importKind], () => {
+  if (fileInput.value) fileInput.value.value = '';
+});
 
 async function onFileChange(e: Event): Promise<void> {
   const input = e.target as HTMLInputElement;
@@ -35,7 +43,7 @@ async function runPreview(): Promise<void> {
       <div class="mr-form">
         <div class="mr-field mr-bar-grow">
           <label for="mr-import-file">{{ store.importKind === 'dn' ? '选择文本文件 (.txt)' : store.importKind === 'dq' ? '选择 Excel 文件 (.xls / .xlsx)' : '选择 Excel 文件 (.xlsx)' }}</label>
-          <input id="mr-import-file" type="file" :accept="store.importKind === 'dn' ? '.txt' : store.importKind === 'dq' ? '.xls,.xlsx' : '.xlsx'" @change="onFileChange">
+          <input id="mr-import-file" ref="fileInput" type="file" :accept="store.importKind === 'dn' ? '.txt' : store.importKind === 'dq' ? '.xls,.xlsx' : '.xlsx'" @change="onFileChange">
         </div>
         <div class="mr-field">
           <label for="mr-import-strategy">导入策略</label>

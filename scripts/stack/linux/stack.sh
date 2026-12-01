@@ -516,7 +516,24 @@ rs_cors_origins() {
     local IFS=,; printf '%s' "${origins[*]}"
 }
 
+ensure_rs_rules_token() {
+    local gui_dir="$RUN_DIR/gui" token_file="$RUN_DIR/gui/rs_rules.token" token=''
+    mkdir -p "$gui_dir"
+    chmod 700 "$gui_dir" 2>/dev/null || true
+    if [[ -s "$token_file" ]]; then
+        token=$(tr -d ' \t\r\n' < "$token_file" 2>/dev/null || true)
+    fi
+    if [[ -z "$token" ]]; then
+        token=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \t\r\n')
+        [[ -n "$token" ]] || die 4 "生成元数据规则内部令牌失败（$token_file）"
+        ( umask 077 && printf '%s' "$token" > "$token_file" )
+    fi
+    chmod 600 "$token_file" 2>/dev/null || true
+    printf '%s' "$token"
+}
+
 prepare_rs_server_files() {
+    ensure_rs_rules_token >/dev/null
     mkdir -p "$RS_WORK" "$RS_WORK/target" "$RS_WORK/assets"
     [[ -d "$RS_TEMPLATE/resource" ]] && { mkdir -p "$RS_WORK/resource"; cp -ru -- "$RS_TEMPLATE/resource/." "$RS_WORK/resource/"; }
     if [[ -f "$RS_WORK/resource/surreal/fn_query_room_code.surql" && -f "$BACKEND_EXE" ]] && grep -aqF '重放内置 hd 版 fn::room_code' "$BACKEND_EXE" 2>/dev/null; then
@@ -784,6 +801,11 @@ service_spec() {
                 "SESSION_COOKIE_SECURE=false" "RUST_BACKTRACE=1" "CORS_ALLOWED_ORIGINS=$(rs_cors_origins)")
             local ui_src; ui_src=$(rs_plant_ui_source)
             [[ "$ui_src" == *:* ]] && SPEC_ENV+=("PLANT_UI_WEB_ROOT=$RS_WORK/web")
+            if [[ "$secrets" == secrets ]]; then
+                local rules_token
+                rules_token=$(ensure_rs_rules_token)
+                SPEC_ENV+=("RS_SERVER_RULES_TOKEN=$rules_token")
+            fi
             extra_env rs_server.env ;;
         frontend)
             SPEC_EXE="$FRONTEND_EXE"; SPEC_CWD="$FRONTEND_WORK"; SPEC_ARGS=(-p "$FRONTEND_WORK/" -c conf/nginx.conf)

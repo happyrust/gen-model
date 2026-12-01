@@ -56020,8 +56020,17 @@ var CopyFromSiteModal_default = /* @__PURE__ */ defineComponent({
 			sourceErr.value = res.error;
 			sourceSetId.value = sourceSets.value[0]?.meta.id || "";
 		}
+		watch(() => [fleet.activeBase, fleet.curSite], () => {
+			sourceSite.value = "";
+			sourceSets.value = [];
+			sourceSetId.value = "";
+			sourceErr.value = "";
+		});
 		watch([() => ui.isModalOpen("mr-copy-site-modal"), sourceSite], ([open]) => {
-			if (open) loadSource();
+			if (open) {
+				if (sourceSite.value && !siteChoices.value.some((s) => s.key === sourceSite.value)) sourceSite.value = "";
+				loadSource();
+			}
 		});
 		async function submitCopy() {
 			if (!sourceSetId.value) return;
@@ -56138,6 +56147,11 @@ var ImportExcelModal_default = /* @__PURE__ */ defineComponent({
 	__name: "ImportExcelModal",
 	setup(__props) {
 		const store = useMetaRulesStore();
+		const ui = useUiStore();
+		const fileInput = /* @__PURE__ */ ref(null);
+		watch([() => ui.isModalOpen("mr-import-modal"), () => store.importKind], () => {
+			if (fileInput.value) fileInput.value.value = "";
+		});
 		async function onFileChange(e) {
 			const input = e.target;
 			const f = input.files && input.files[0];
@@ -56176,6 +56190,8 @@ var ImportExcelModal_default = /* @__PURE__ */ defineComponent({
 						createBaseVNode("div", _hoisted_5$20, [
 							createBaseVNode("div", _hoisted_6$20, [createBaseVNode("label", _hoisted_7$20, toDisplayString(unref(store).importKind === "dn" ? "选择文本文件 (.txt)" : unref(store).importKind === "dq" ? "选择 Excel 文件 (.xls / .xlsx)" : "选择 Excel 文件 (.xlsx)"), 1), createBaseVNode("input", {
 								id: "mr-import-file",
+								ref_key: "fileInput",
+								ref: fileInput,
 								type: "file",
 								accept: unref(store).importKind === "dn" ? ".txt" : unref(store).importKind === "dq" ? ".xls,.xlsx" : ".xlsx",
 								onChange: onFileChange

@@ -269,7 +269,8 @@ fn build_upstream_target(req: &Request) -> Result<String, Response> {
     if req.path.chars().any(|c| c.is_control() || c == ' ') {
         return Err(err(400, code::BAD_REQUEST, "请求路径包含非法字符"));
     }
-    let clean_path = format!("/api{}", req.path.trim_end_matches('/'));
+    let segs: Vec<&str> = req.path.split('/').filter(|s| !s.is_empty()).collect();
+    let clean_path = if segs.is_empty() { "/api".to_string() } else { format!("/api/{}", segs.join("/")) };
     if req.query.is_empty() {
         return Ok(clean_path);
     }

@@ -34,8 +34,20 @@ async function loadSource(): Promise<void> {
   sourceSetId.value = sourceSets.value[0]?.meta.id || '';
 }
 
+watch(() => [fleet.activeBase, fleet.curSite], () => {
+  sourceSite.value = '';
+  sourceSets.value = [];
+  sourceSetId.value = '';
+  sourceErr.value = '';
+});
+
 watch([() => ui.isModalOpen('mr-copy-site-modal'), sourceSite], ([open]) => {
-  if (open) void loadSource();
+  if (open) {
+    if (sourceSite.value && !siteChoices.value.some((s) => s.key === sourceSite.value)) {
+      sourceSite.value = '';
+    }
+    void loadSource();
+  }
 });
 
 async function submitCopy(): Promise<void> {
