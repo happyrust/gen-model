@@ -618,10 +618,11 @@ DEFINE FUNCTION OVERWRITE fn::anc_u64($r: record) {
 };
 
 -- ===== 层级索引 tree_idx（docs/plans/2026-12-01-tree-idx-subtree-index-plan.md）=====
--- tree_idx:[dbnum, 顶, …, 父, 自己] → { target: pe:⟨…⟩, noun }，例如 tree_idx:[7997, WORL, SITE, ZONE, EQUI]。
--- 路径是 [dbnum] 加上从顶到自己的属主链，每一级是 fn::refno_u64 那个打包值。「顶」是属主链上最后一个库里有行的元素：
--- 一般是 WORL；库的元数据元素（MNUM、DBMETA）属主是 pe:0_0，它们自己就是顶，和 WORL 并排。
--- 整个库是 [dbnum, NONE]..=[dbnum]（[dbnum] 这个键上没有行）。库里的键序是「子孙在前，自己在后」：
+-- tree_idx:[dbnum, 顶层成员, …, 父, 自己] → { target: pe:⟨…⟩, noun }，例如 tree_idx:[7997, SITE, ZONE, EQUI]。
+-- 路径是 [dbnum] 加上从顶到自己的属主链，每一级是 fn::refno_u64 那个打包值。「顶」是属主链上最后一个库里有行的元素。
+-- 顶是 WORL 时它不占一段，它自己的键就是 [dbnum]。库的元数据元素（MNUM、DBMETA）属主是 pe:0_0，它们自己就是顶，
+-- 键是 [dbnum, 自己]，和 WORL 的成员并排。
+-- 整个库是 [dbnum, NONE]..=[dbnum]，比「WORL 的子树」多出不在 WORL 底下的那几个。库里的键序是「子孙在前，自己在后」：
 --   [P, NONE]..=[P]      子孙加自己
 --   [P, NONE]..=[P, ..]  只有子孙
 -- 下界写成 [P] 的区间只命中 [P] 自己。函数里拼区间只有 type::thing('tree_idx', <下界>..=<上界>) 这一种
@@ -631,7 +632,7 @@ DEFINE TABLE IF NOT EXISTS tree_idx SCHEMALESS;
 DEFINE TABLE IF NOT EXISTS tree_idx_state SCHEMALESS;
 
 -- 一个元素在 tree_idx 里的键。库里没有这个元素回 NONE。规则与后端建索引时相同：沿 owner 往上，
--- 走到库里没有的属主就到顶，它不占一段；WORL 和别的元素一样占一段。
+-- 走到库里没有的属主就到顶，它不占一段；顶是 WORL 时它也不占一段（WORL 自己的键是 [dbnum]）。
 -- 只走 12 跳（与 fn::anc_u64 相同）；12 跳还没到顶就报错，不交一条截断的键。
 DEFINE FUNCTION OVERWRITE fn::tree_path($r: record) {
     IF $r.id == NONE { RETURN NONE; };
@@ -654,18 +655,22 @@ DEFINE FUNCTION OVERWRITE fn::tree_path($r: record) {
         THROW 'fn::tree_path: owner chain is deeper than 12 hops';
     };
     LET $nodes = array::filter($chain, |$a| $a != NONE AND record::exists($a));
-    RETURN array::concat([$r.dbnum], array::reverse(array::map($nodes, |$a| fn::refno_u64($a))));
+    LET $kept = IF array::last($nodes).noun == 'WORL' { array::slice($nodes, 0, array::len($nodes) - 1) } ELSE { $nodes };
+    RETURN array::concat([$r.dbnum], array::reverse(array::map($kept, |$a| fn::refno_u64($a))));
 };
 
--- 这个库的索引现在能不能用：它有状态行，而且每个数据已入库的设计库都对齐了——状态行对到的水位等于库上的数据水位、
--- 此刻没有任务在写它。只看这一个库不够：属主可以跨库，别的库有元素挂在这个库的节点底下时，那个库建不了索引
+-- 这个库的索引现在能不能用：它有状态行，而且每个数据已入库的设计库都对齐了——状态行在、键是按现在这一版规则算的
+-- （layout，与后端的 tree_idx::LAYOUT 同一个数）、状态行对到的水位等于库上的数据水位、此刻没有任务在写它。
+-- 只看这一个库不够：属主可以跨库，别的库有元素挂在这个库的节点底下时，那个库建不了索引
 -- （状态行一直没有），这个库按键的前缀取子树却会漏掉它们。判断与后端的 tree_idx::ready_on 相同。
 DEFINE FUNCTION OVERWRITE fn::tree_idx_ready($dbnum: int) {
-    IF type::thing('tree_idx_state', $dbnum).sesno == NONE { RETURN false; };
+    LET $state = type::thing('tree_idx_state', $dbnum);
+    IF $state.sesno == NONE OR $state.layout != 2 { RETURN false; };
     LET $behind = (SELECT VALUE dbnum FROM dbnum_watermark
         WHERE dbnum != NONE AND db_type != NONE AND string::uppercase(db_type) == 'DESI'
           AND applied_sesno != NONE AND applied_sesno > 0
           AND (type::thing('tree_idx_state', dbnum).sesno != applied_sesno
+               OR type::thing('tree_idx_state', dbnum).layout != 2
                OR type::thing('dbnum_write_state', dbnum).status == 'writing')
         LIMIT 1);
     RETURN array::len($behind) == 0;
@@ -674,11 +679,23 @@ DEFINE FUNCTION OVERWRITE fn::tree_idx_ready($dbnum: int) {
 -- 一个元素连同它的全部子孙（pe 记录号数组；顺序是库的键序，不是成员序）。库里没有这个元素回空数组。
 -- 索引能用就走主键区间；不能用（还没对上水位、有任务在写、不是设计库、元素是墓碑行）就沿 pe_owner 走 12 跳，
 -- 与现有的深度子节点查询同一个写法，结果相同、只是慢。
+--
+-- $r 是这个库的 WORL 时它的键是 [dbnum]，那一段是整个库，里面还有不在它底下的元素（库的元数据元素、属主那一行
+-- 不在库里的）。它们的键和 WORL 的成员一样是 [dbnum, 自己, …]，要看键的第二段（顶层元素）的属主：属主不是 $r 的，
+-- 连同它名下的整棵子树剔掉。后端的 tree_idx::subtree_on 是同一个做法。
 DEFINE FUNCTION OVERWRITE fn::subtree($r: record) {
     LET $path = fn::tree_path($r);
     IF $path == NONE { RETURN []; };
     IF fn::tree_idx_ready($path[0]) {
-        LET $rows = (SELECT VALUE target FROM type::thing('tree_idx', array::append($path, NONE)..=$path));
+        LET $range = type::thing('tree_idx', array::append($path, NONE)..=$path);
+        LET $rows = IF array::len($path) == 1 {
+            LET $tops = array::distinct(SELECT VALUE record::id(id)[1] FROM $range WHERE array::len(record::id(id)) >= 2);
+            LET $beside = (SELECT VALUE $this FROM $tops
+                WHERE type::thing('pe', string::concat(<string> math::floor($this / 4294967296), '_', <string> ($this % 4294967296))).owner != $r);
+            (SELECT VALUE target FROM $range WHERE record::id(id)[1] NOTINSIDE $beside)
+        } ELSE {
+            (SELECT VALUE target FROM $range)
+        };
         IF array::len($rows) > 0 { RETURN $rows; };
     };
     RETURN array::flatten(object::values(
