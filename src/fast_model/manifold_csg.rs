@@ -1,4 +1,4 @@
-//! ADR-029 / ADR-112：把磁盘 `.mesh` 送进 e3d-model 的 CSG 门面 `e3d_model::csg`（纯 Rust 的 manifold-rust）
+//! ADR-029 / ADR-113：把磁盘 `.mesh` 送进 e3d-model 的 CSG 门面 `e3d_model::csg`（纯 Rust 的 manifold-rust）
 //! 做 CSG，再写回 `PlantMesh`。
 //!
 //! 导入用 f64 顶点 + 同一份 `DMat4` 变换，失败上浮，不吞成空流形。
@@ -483,7 +483,7 @@ mod tests {
         assert_eq!(groups.len(), 3, "箱体角点必须保留三组互相垂直的硬边法线");
     }
 
-    /// CSG 内核只经 e3d-model 的门面 `e3d_model::csg` 用（ADR-112）：门面按 C++ Manifold 对齐了惰性合批求值、
+    /// CSG 内核只经 e3d-model 的门面 `e3d_model::csg` 用（ADR-113）：门面按 C++ Manifold 对齐了惰性合批求值、
     /// `batch_union` / `batch_difference` 的合批方式与带符号的体积，绕过它直接用 manifold-rust 就丢了这些。
     /// 旧内核 manifold-csg 也不许回来。
     #[test]

@@ -1,6 +1,6 @@
 ## 2026-12-01
 
-### 设计布尔与参数化三角化改走 e3d-model 的纯 Rust CSG 内核，本仓与 aios-core 不再带 C++ Manifold（ADR-112）
+### 设计布尔与参数化三角化改走 e3d-model 的纯 Rust CSG 内核，本仓与 aios-core 不再带 C++ Manifold（ADR-113）
 
 - **为什么**：e3d-model 已把 CSG 内核换成纯 Rust 的 manifold-rust（经门面 `e3d_model::csg`），本仓却还为自己的设计布尔与参数化三角化链着 C++ 的 manifold-csg：两个内核并存，构建与 CI 一直要 cmake、C++ 编译器与 libclang。aios-core 里另挂着一份没人开的 C++ 绑定 `manifold-sys`。
 - **改**：

@@ -1,4 +1,4 @@
-# ADR-112：设计布尔与参数化三角化只经 e3d-model 的 CSG 门面用纯 Rust 的 manifold-rust；本仓与 aios-core 不再链接 C++ Manifold
+# ADR-113：设计布尔与参数化三角化只经 e3d-model 的 CSG 门面用纯 Rust 的 manifold-rust；本仓与 aios-core 不再链接 C++ Manifold
 
 - 状态：**已接受**（2026-12-01。e3d-model 的迁移计划第五稿经 plannotator 批准：gen-model 自己的设计布尔一起迁、aios-core 的
   `manifold-sys` 一起删）。取代 ADR-029 的内核选择（决策 1 的 manifold-csg）与决策 4（aios-core 的 `manifold-sys` 先不动）。
