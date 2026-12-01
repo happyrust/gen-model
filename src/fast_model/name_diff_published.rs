@@ -29,7 +29,8 @@ use crate::fast_model::name_diff::{
 };
 use crate::fast_model::name_diff_source::{
     CurrentNames, NameDiffQuery, NameDiffReport, NameDiffStats, SetContent, cap_warnings,
-    compare_sessions, configured_name_rules, rules_echo, shape_report, side_index,
+    compare_sessions, configured_name_rules, configured_pure_metadata, rules_echo, shape_report,
+    side_index,
 };
 use crate::fast_model::unit_versions::{COMPUTE_BUDGET, UnitVersionsError};
 
@@ -311,7 +312,7 @@ pub fn name_diff_published(
     let mut warnings = Vec::new();
     let mut stats = NameDiffStats::default();
     let rules = configured_name_rules();
-    let metadata = PureMetadata::default();
+    let metadata = configured_pure_metadata();
     let unit_types = configured_delivery_unit_types();
     let scope: Vec<Key> = scope.iter().map(|refno| (refno.word0, refno.word1)).collect();
     let index_b = side_index(&file, dbnum, target, &mut warnings)?;
