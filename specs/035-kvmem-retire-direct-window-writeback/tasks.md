@@ -36,7 +36,7 @@ gen-model）与 **ADR-058**（初始化启动收敛为退化窗口、CATA 不入
   建议把这两条拆成 P1 半 / P3 半两个编号，让 T172 只依赖 P1 那半。T174 依赖 T003（用户侧，仍未做），
   T406 又依赖 T174，一条用户侧任务卡着整个 P4。
   （**14:40 更新**：T125 已收口，这个死结只剩 T112 一条边——它的剩余工作是「随 P3 删 `staging/` 目录」，
-  确实该拆成 P1 半 / P3 半，否则 T172 还是要等 P3。）
+  确实该拆成 P1 半 / P3 半，否则 T172 还是要等 P3。**2026-12-01 收口**：T112 与 P3 删 `staging/` 目录已随增量架构 7.5 完成。）
 
 **13:55 二次复核（接班会话）**：上一遍留下两处自相矛盾和一批没验的行号，这次收掉，仍然只改台账不改代码。
 
@@ -189,30 +189,25 @@ durable 落定」（直写路径 `applied` ⇒ 尾事务已提交），`model_st
       **2026-09-02 14:35 完成**（fable-5-1-7）：删 `a_stale_staged_attempt_is_rebuilt_into_the_newer_sessions` /
       `nothing_else_discards_a_prepared_attempt`；`staged_finalize_keeps_regen_roots_until_generation_settles_them` 翻成
       `the_finalize_tail_receives_the_full_pre_persist_plan`；对账见 `docs/evidence/2026-09-02-kvmem-retire-p1-libtest-account.md`。
-- [ ] T112 删 `stage_parsed_window`（参数 `ActiveStagedWindow` / `ExecMode`）；`increment_pipeline.rs` 的 `mod cache_tests`
+- [x] T112 删 `stage_parsed_window`（参数 `ActiveStagedWindow` / `ExecMode`）；`increment_pipeline.rs` 的 `mod cache_tests`
       （借 `create_window_on` + `stage_parsed_window` 当 `mem://` 载体）与 `mod datacenter_tests`（`init_staging_schema`）
       里的用例改成直接起 `in_memory_db` 实例 + 生产 schema 断言直写渲染；用例数与名单对照基线 `increment_pipeline::` 52 条逐条说明。
-      依赖：T111。**当前状态（2026-09-03 复核）**：原「阻塞：`window_repair::repair_committed_window` 是第二条暂存路径」
-      已解除（见下 15:25 那条），`IncrementPipeline::stage_parsed_window` 本体也已随 T304 删除、搬成
-      `staging::lifecycle::ActiveStagedWindow::stage_parsed_window`（cfg(test)）。**本条只剩「随 P3 删目录」这一步**，
-      现存载体两个：`staging/parity.rs`（T171 保留的 3 条 ignored）、`fast_model/room_fixture.rs`（ignored live）。
-      `datacenter_tests` 那一半**不是暂存分叉**，只是名字：`init_staging_schema` 的本体已随 T171 搬进
-      `table_parity::init_schema_on`，`lifecycle.rs` 只剩委托，这里改指新名字是 P3 的调用点改名（`increment_pipeline`
-      / `pdms_inst` / `fork_surreal_compat` 各自还在按老名字调），不属于本条要改的用例形态。
+      依赖：T111。
       **2026-09-02 15:25 第一步完成**（fable-5-1-7，用户「开始执行」）：`window_repair.rs::repair_committed_window` 改直写重放——
       去 `create_window` / 预载 / `stage_parsed_window` / `commit_to`，同一份 `render_persist_statements` + `build_reverse_index_statements`
       经 `execute_surreal_checked` 逐条幂等重放，`delete_inst_relate_subtree` 与硬删除直打持久层，水位守卫 + 空间 epoch bump 收成一个
       `BEGIN…COMMIT` 尾事务；`registered_windows` 预检删除，回执 `staging_windows` 恒 0（字段留一版给 bin，P5 删）。
-      `cargo check --lib --bins` 绿、rustfmt 干净；**未 live 验证**（要停服务 + 8009）。`stage_parsed_window` 的**生产**调用点从此为零，
-      剩 `room_fixture.rs:729`（ignored live）、`staging/{parity,issue10_add_node}.rs`、`increment_pipeline` 两条 `mem://` 载体用例——
-      函数删除随 T171（parity）/ T303（issue10、room_fixture）/ 本条第二步（两条用例改 `in_memory_db` 直起）一起做。
+      `cargo check --lib --bins` 绿、rustfmt 干净；**未 live 验证**（要停服务 + 8009）。`stage_parsed_window` 的**生产**调用点从此为零。
       **2026-09-02 16:05 第二步完成**（fable-5-1-7）：`cache_tests` 两条 `mem://` 暂存载体用例改用 `table_parity::{fresh_mem_db,
       init_schema_on, apply_all}` 直起生产 schema 实例——`staged_parse_keeps_one_journal_and_does_not_finalize` →
-      `persist_statements_never_touch_the_watermark`（一条 Deleted 渲染恰好 2 条：`pe` 软删 + `ref_rev` 清理；执行后
-      `dbnum_watermark` 仍空、`pe.deleted == true`）；`the_window_cannot_see_the_ownership_of_deleted_or_modified_targets` →
-      `deleted_and_modified_targets_never_materialise_pe_rows`（Deleted / Modified 只渲染 `UPDATE`，打在空实例上 `pe` 仍零行）。
-      `increment_pipeline.rs` 内 `create_window_on` / `ResourceThresholds` / `stage_parsed_window` 调用已归零，`increment_pipeline::`
-      48 绿 / 3 ignored。（`staging/issue10_add_node.rs` 已随 T304 删除，其载体一并消失。）
+      `persist_statements_never_touch_the_watermark`；`the_window_cannot_see_the_ownership_of_deleted_or_modified_targets` →
+      `deleted_and_modified_targets_never_materialise_pe_rows`。`increment_pipeline.rs` 内 `create_window_on` / `ResourceThresholds` /
+      `stage_parsed_window` 调用归零。（`staging/issue10_add_node.rs` 已随 T304 删除。）
+      **2026-12-01 收口完成**（增量架构 7.5，S2–S4）：四处 `init_staging_schema` 调用点（`increment_pipeline`、`pdms_inst` 两处、
+      `fork_surreal_compat`）统一改为 `table_parity::init_schema_on`；`room_model::panel_state_transaction_rolls_back_both_tables_on_midway_failure`
+      改直接对普通 `mem://` 库注入故障并补对照断言；删掉已 ignore 的 `cata_model::tubi_relation_stays_in_staging_until_commit` 与失效的
+      `utils::vec3_statement_failure_reaches_the_mesh_caller`；`src/data_interface/staging/` 全部 6 个文件（含 `ActiveStagedWindow::stage_parsed_window`
+      与 33 条暂存测试）、`pub mod staging;` 及无调用方的 `cata_closure::ensure_cata_refnos_parsed` 已物理删除。
 - [x] T113 [P] doc 漂移：`:448` `staging::executor::StagedExecutor::commit_to …` 段、`:1656` `Self::apply_window_staged`
       改成描述直写路径；`render_persist_statements` 本体不动（P4 复用）。依赖：无。（`:448` 段随函数删除；`:1656` 已改。）
 - [x] T114 新增源码断言 `apply_one_has_no_staging_fork`（`include_str!` 切 `async fn apply_one(` 到 `fn anc_repair_statements_for_window(`，
@@ -437,12 +432,18 @@ durable 落定」（直写路径 `applied` ⇒ 尾事务已提交），`model_st
 
 - [ ] T301 `GEN/src/data_interface/staging/attempts.rs` → `GEN/src/data_interface/window_attempts.rs`（`/health` 键
       `staging_window_blocks` → `window_blocks`，`web/ops.html` 同批）。依赖：P1 全部、T171 绿。
-- [ ] T302 `active_data_db` / `query_valid_insts` / `OWNER_PROJECTION` 搬到 `GEN/src/fast_model/shared.rs` 或
+- [x] T302 `active_data_db` / `query_valid_insts` / `OWNER_PROJECTION` 搬到 `GEN/src/fast_model/shared.rs` 或
       `GEN/src/data_interface/helper.rs`；`routing_tests` 两条随迁。依赖：T301。
-- [ ] T303 删 `GEN/src/data_interface/staging/{executor,replay_safe,lifecycle,resources,ancestor_preload,preload,write_context,parity,issue10_add_node,mod}.rs`
+      **2026-12-01 完成**（增量架构 7.1–7.4，PR #455 / #463 / #474 / #475）：`active_data_db()` 调用处改直取全局库，`spawn_with_staged_io`
+      改 `tokio::spawn`，`active_staging_writes()` 三处分支删除，`replay_safe.rs` 迁为 `data_interface/statement_check.rs`，
+      `query_valid_insts` 迁至 `data_interface/helper.rs`。
+- [x] T303 删 `GEN/src/data_interface/staging/{executor,replay_safe,lifecycle,resources,ancestor_preload,preload,write_context,parity,issue10_add_node,mod}.rs`
       与 `GEN/src/data_interface/mod.rs` 的 `pub mod staging`；删 `batch_worker.rs` 剩余 staged 护栏、
       `model_update_pending.rs::run_staged_non_regen_work` / `defer_staged_regen_settlement`、`increment_pipeline.rs` 残留 doc。
       依赖：T302。
+      **2026-12-01 完成**（增量架构 7.5，S2–S4）：`src/data_interface/staging/` 剩余 6 个文件（`executor.rs` / `lifecycle.rs` /
+      `preload.rs` / `write_context.rs` / `resources.rs` / `mod.rs`，共 3,349 行、33 条测试）、`pub mod staging;` 与
+      `cata_closure::ensure_cata_refnos_parsed` 已全部物理删除；本仓对 `data_interface::staging` 与 `aios_core::staging` 零引用。
 - [x] T304 删 `GEN/tests/staged_regen_e2e.rs`、`staged_transform_e2e.rs`、`staged_pane_replay_probe.rs`；issue #10「连续增量新增分支
       落进模型树」在直写路径补一条对应用例。依赖：T171、T303。
       **2026-09-02 16:30 前半完成**（fable-5-1-7，用户指令）：新增 `src/data_interface/issue10_direct_add_node.rs`（cfg(test)）
@@ -458,11 +459,11 @@ durable 落定」（直写路径 `applied` ⇒ 尾事务已提交），`model_st
       替身 `issue10_direct_add_node.rs` 16:30 已在。要抄场景搭建从历史拿：退役前原文 `git show 27f27f15^:tests/staged_regen_e2e.rs`
       （另两个同法），`#![cfg(any())]` 版在 `27f27f15`。删后 `cargo check --all-targets` 绿。`docs/specs/core3d-partial-update-test-cases.md:261`
       仍把 `tests/staged_regen_e2e.rs` 写成「落点」，该落点应改指直写侧用例，未在本步改。
-- [ ] T308 **新增（清理清单 A 桶，2026-09-02）**：`manual_update::expand_staged_reverse_cascade` 删；`fast_model/room_fixture.rs`
+- [x] T308 **新增（清理清单 A 桶，2026-09-02）**：`manual_update::expand_staged_reverse_cascade` 删；`fast_model/room_fixture.rs`
       的 ignored live 用例（唯一剩下的 `stage_parsed_window` 生产外载体）改直写形态或删；`stage_parsed_window` 随 T303
       一并删（T112 第二步）。依赖：T303。
-      **2026-09-03 复核**：`expand_staged_reverse_cascade` 已删（`rg` 零命中）。本条剩余 = `room_fixture.rs` 那条载体
-      + 随 T303 删函数本体。
+      **2026-09-03 复核**：`expand_staged_reverse_cascade` 已删（`rg` 零命中）。
+      **2026-12-01 收口**：`stage_parsed_window` 已随 `staging/lifecycle.rs` 删除，目录外零残留。
       **2026-09-02 15:50 提前做掉一半**（fable-5-1-7，用户「继续删除其他不需要的逻辑」）——`active_staging_writes()` 恒 `None` 后的
       死分支与零调用函数：`model_update_pending::{run_staged_non_regen_work, StagedNonRegenReport}` 删（T125 的 P3 半边提前）、
       `refresh_post_regen_aabbs` 的 `defer_room_changes` 臂删；`manual_update::expand_staged_reverse_cascade` 删、

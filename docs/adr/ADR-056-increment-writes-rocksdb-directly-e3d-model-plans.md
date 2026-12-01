@@ -2,8 +2,7 @@
 
 状态：**已接受**（2026-09-02 用户拍板：D1–D8 全按推荐项；原话「现在新架构下，模型增量生成是使用的 e3d-model，
 不需要使用 kv-mem 来做中间层了。属性数据的增量更新可以直接写入到 rocksdb。」）；
-**未实施**（实施按 `docs/plans/2026-09-02-e3d-model-increment-direct-rocksdb-plan.md` P1–P5 推进；
-在 P1 落地前，ADR-017 描述的仍是**运行中**的行为）；
+**实施进度**：按 `docs/plans/2026-09-02-e3d-model-increment-direct-rocksdb-plan.md` P1–P5 推进；P1 已落地（`27f27f15`，直写成为唯一数据路径）；2026-12-01（spec 035 P3 / 增量架构 7.1–7.5）完成暂存基础设施拆除，`src/data_interface/staging/` 目录已物理删除，本仓对 `aios_core::staging` 零引用；
 **追记（2026-09-02 二轮）**：同日「增量是否还依赖提前解析 / 提前生成模型」分析后用户拍板补 **D9**（eager 生成只对受影响根）
 与 **N7**（模型面不以 `pe` 行为前置），并把 `prepare_required_dependencies` 的摘除从 P2 提前到 P1、选根根集改为从文件枚举
 （计划文档 F10 / P2-1 / P2-7 / 附二）；共识已 `record_decision` 登记为 **d-58**，与 d-38 并列；
