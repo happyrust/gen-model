@@ -1243,4 +1243,149 @@ mod tests {
             "重建落盘后指纹必须追平: {recovered}"
         );
     }
+
+    /// C2-3 / 核对表 R19+R24：删除路径**不做**祖先吸收，但两条 `DeleteCleanup`
+    /// 的最终模型行集合与只做父级那一条**完全相同**。
+    ///
+    /// 同一窗口删掉 `EQUI` 下的一个 `NOZZ` 和 `EQUI` 自己：把 `[equi, nozz]` 与
+    /// `[equi]` 分别喂给同一套级联删除（子树收集 → 逐 refno 渲 `render_cascade_delete`），
+    /// 两台 `mem://` 库的最终 `inst_relate` / `inst_info` / `geo_relate` / `inst_geo` /
+    /// `pe` / `pe_owner` 行集合逐表相等——后代再单排一条只是重复劳动（生产计划层
+    /// `topmost_deleted_refnos` 已把这类项收敛掉，本条钉的是执行语义上的等价）。
+    /// 旁边一棵不受波及的支系两库都得活着（不许多删），被删的每一件都得干净（不许少删）。
+    #[tokio::test]
+    async fn delete_cleanup_rows_are_equivalent_with_or_without_the_descendant_item() {
+        let zone = RefnoEnum::from(aios_core::RefU64((7997u64 << 32) | 1));
+        let equi = RefnoEnum::from(aios_core::RefU64((7997u64 << 32) | 2));
+        let nozz = RefnoEnum::from(aios_core::RefU64((7997u64 << 32) | 3));
+        let sibling = RefnoEnum::from(aios_core::RefU64((7997u64 << 32) | 4));
+        let nephew = RefnoEnum::from(aios_core::RefU64((7997u64 << 32) | 5));
+
+        // 建一台「初始全量落过库」的 mem 库：pe_owner 属主图 +
+        // 每个元素 inst_relate → inst_info → geo_relate → inst_geo 一份模型行。
+        async fn seed_model_db(pairs: &[(RefnoEnum, Option<RefnoEnum>)]) -> Surreal<Any> {
+            let db = surrealdb::engine::any::connect("mem://")
+                .await
+                .expect("mem db");
+            db.use_ns("c2_3").use_db("model").await.expect("ns/db");
+            for (el, owner) in pairs.iter().copied() {
+                let info_key = el.to_pe_key().replacen("pe:", "inst_info:", 1);
+                let geo_key = format!("inst_geo:mesh_{}", el.refno());
+                let mut sql = format!(
+                    "CREATE {}; CREATE {info_key};\n\
+                     RELATE {}->{}->{info_key};\n\
+                     CREATE {geo_key}; RELATE {info_key}->geo_relate->{geo_key};",
+                    el.to_pe_key(),
+                    el.to_pe_key(),
+                    el.to_inst_relate_key()
+                );
+                if let Some(owner) = owner {
+                    sql.push_str(&format!(
+                        "\nRELATE {}->pe_owner->{};",
+                        el.to_pe_key(),
+                        owner.to_pe_key()
+                    ));
+                }
+                db.query(&sql)
+                    .await
+                    .expect("seed")
+                    .check()
+                    .expect("seed sql");
+            }
+            db
+        }
+
+        /// 节点表按行 id 对拍；边表（`geo_relate`/`pe_owner`）的 id 是 RELATE 现场
+        /// 生成的随机串，对拍要比端点对。
+        async fn dump(db: &Surreal<Any>, table: &str) -> Vec<String> {
+            let value = if ["geo_relate", "pe_owner"].contains(&table) {
+                format!("SELECT VALUE string::concat(<string>in, '->', <string>out) FROM {table};")
+            } else {
+                format!("SELECT VALUE <string>id FROM {table};")
+            };
+            let mut response = db
+                .query(&value)
+                .await
+                .expect("dump")
+                .check()
+                .expect("dump sql");
+            let mut ids: Vec<String> = response.take(0).expect("dump rows");
+            ids.sort();
+            ids
+        }
+
+        let pairs = [
+            (zone, None),
+            (equi, Some(zone)),
+            (nozz, Some(equi)),
+            (sibling, Some(zone)),
+            (nephew, Some(sibling)),
+        ];
+        let db_single = seed_model_db(&pairs).await;
+        let db_double = seed_model_db(&pairs).await;
+
+        // 子树收集本身就幂等收敛：多排一条后代项与只排父项得到同一个 refno 集。
+        let single = collect_pe_subtree_refnos_from(&db_single, &[equi])
+            .await
+            .expect("collect single");
+        let double = collect_pe_subtree_refnos_from(&db_double, &[equi, nozz])
+            .await
+            .expect("collect double");
+        assert_eq!(
+            single,
+            HashSet::from([equi, nozz]),
+            "父项一条要覆盖整棵被删子树"
+        );
+        assert_eq!(single, double, "多排一条后代项不得改变被删集合");
+
+        // 与 `delete_inst_relate_cascade` 同一路径逐 refno 渲级联删除（它内部就是
+        // `render_cascade_delete` 按块拼接，这里直接渲单条跑在传入库上）。
+        for (db, refnos) in [(&db_single, &single), (&db_double, &double)] {
+            let mut ordered: Vec<RefnoEnum> = refnos.iter().copied().collect();
+            ordered.sort();
+            for refno in ordered {
+                db.query(render_cascade_delete(
+                    &refno.to_inst_relate_key(),
+                    &refno.to_pe_key(),
+                ))
+                .await
+                .expect("cascade delete")
+                .check()
+                .expect("cascade delete sql");
+            }
+        }
+
+        for table in [
+            "inst_relate",
+            "inst_info",
+            "geo_relate",
+            "inst_geo",
+            "pe",
+            "pe_owner",
+        ] {
+            assert_eq!(
+                dump(&db_single, table).await,
+                dump(&db_double, table).await,
+                "{table} 两条 DeleteCleanup 与一条的最终行集合必须相同"
+            );
+        }
+        // 不许多删：sibling/nephew 两库都活着；不许少删：equi/nozz 的模型行两库都干净。
+        for (el, alive) in [
+            (sibling, true),
+            (nephew, true),
+            (equi, false),
+            (nozz, false),
+        ] {
+            let remaining = dump(&db_single, "inst_info")
+                .await
+                .into_iter()
+                .any(|id| id.contains(&el.refno().to_string()));
+            assert_eq!(
+                remaining,
+                alive,
+                "{} 的 inst_info 行残留状态不对",
+                el.to_pdms_str()
+            );
+        }
+    }
 }

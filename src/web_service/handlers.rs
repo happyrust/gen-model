@@ -134,6 +134,7 @@ pub struct ElementRoomsReq {
     pub refno: Option<String>,
 }
 
+
 /// GET /api/v1/element/rooms — 一个构件的全部房间归属（契约见 `web-service-api.md` §4.13.8）。
 ///
 /// 客户端（plant-ui）此前自己拼 `room_relate` 图查询，那套写法要求构件在库里有 `pe` 记录、
@@ -685,6 +686,7 @@ fn model_capabilities() -> Value {
     json!({
         "dbnum_model_ensure": true,
         "dbnum_model_ready_roots": true,
+        "model_lines": true,
         "model_records_batch_max_roots": MAX_MODEL_RECORDS_ROOTS,
         "mesh_formats": ["mesh", "glb"],
         // 打包取网格（spec §4.11.4）：有这两格 = 有 `POST /api/v1/meshes/batch`，数值是它的两条上限。
@@ -820,9 +822,7 @@ fn room_feature_status(store_connected: bool, worker_alive: bool) -> Value {
 /// - `Loading`（或启动期 `startup_rooms_pending` 尚未评估）→ 409 `room_init_loading`；
 /// - `Blocked` → 409 `room_init_blocked`。
 pub(crate) fn check_room_init_gate(allow_degraded: bool) -> Result<(), ApiError> {
-    use crate::fast_model::room_resident::{
-        self, ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE,
-    };
+    use crate::fast_model::room_resident::{self, ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE};
 
     if !crate::options::room_membership() {
         return Ok(());
@@ -898,9 +898,7 @@ pub(crate) fn check_room_init_gate(allow_degraded: bool) -> Result<(), ApiError>
 
 /// 供 `GET /api/v1/setup/state` 返回的房间门禁摘要。
 pub(crate) fn room_gate_summary_json(mode: &str) -> Value {
-    use crate::fast_model::room_resident::{
-        self, ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE,
-    };
+    use crate::fast_model::room_resident::{self, ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE};
 
     let required = crate::options::room_membership();
     if mode != "normal" {
@@ -1004,33 +1002,463 @@ pub(crate) fn room_gate_summary_json(mode: &str) -> Value {
 /// （`persist_roots_batched` → `frozen_room_calculator`），常驻 `Loading`/`Blocked` 时等不到它——
 /// 不加这道门，请求会跑完整趟几何再让 write-behind flush 把全部根记 `Blocked`，响应却已经回 200。
 /// 在开工前快败成 409/updating（可重试冲突），与 `ensure_error` 归的同一码，任何介质、任何路由同判。
+///
+/// 「重新初始化房间模型」从触发到逐库重算结束，这道门同样不放（Spec 036 FR-031）：那一趟的后半段跑在就绪 /
+/// 有缺口之下，只看生命周期拦不住。判定在 [`room_generation_door`]。
 fn require_room_resident_ready() -> Result<(), ApiError> {
-    if !crate::options::room_membership() {
-        return Ok(());
-    }
-    crate::fast_model::room_resident::current_for_calculation()
-        .map(|_| ())
-        .map_err(|error| ApiError::coded(StatusCode::CONFLICT, "updating", error.to_string()))
+    use crate::fast_model::room_resident as resident;
+    let room_membership = crate::options::room_membership();
+    // 先问计算器、后看「有一趟在做」：反过来的话，两次读之间开始的那一趟若正好处在生命周期被开工前对齐
+    // 改写成就绪的那一小段里，两样都会放行。
+    let calculator = if room_membership {
+        resident::current_for_calculation()
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    } else {
+        Ok(())
+    };
+    room_generation_door(
+        room_membership,
+        resident::rebuild_in_progress(),
+        &resident::progress(),
+        calculator,
+    )
+    .map_err(|message| ApiError::coded(StatusCode::CONFLICT, "updating", message))
 }
 
-/// POST /api/v1/rooms/rebuild — 「重新生成房间」：删掉全部房间数据、换代重建常驻参照模型、
-/// 逐库整库重算房间边。202 立即返回；进度与阶段看 `/health.room_build.resident.progress`
-/// （`source-snapshot` → `mesh-warm` → `edge-recompute`），生命周期在 `status` 里。
+/// 整库生成的两条异步入口（[`dbnum_model_rebuild`]、[`dbnum_model_ensure`]）的房间门：只拦「重新初始化房间模型」
+/// 那一趟——从占门到逐库重算走完，经接口触发的生成一律 409 `updating`（Spec 036 FR-031），判定与文案同
+/// [`require_room_resident_ready`]（[`room_generation_door`] 的前两条）。常驻模型装载中 / 未通过不归这道门管：
+/// 那两种情形下这两条入口原来怎么受理、现在还怎么受理，任务自己的准入与对齐不在这里改。
+fn require_no_room_reinit_in_progress() -> Result<(), ApiError> {
+    use crate::fast_model::room_resident as resident;
+    room_generation_door(
+        crate::options::room_membership(),
+        resident::rebuild_in_progress(),
+        &resident::progress(),
+        Ok(()),
+    )
+    .map_err(|message| ApiError::coded(StatusCode::CONFLICT, "updating", message))
+}
+
+/// [`require_room_resident_ready`] 的判定，纯函数。本进程不算房间（`room_membership` 关）= 没有这道门；
+/// 其余按次序：
+/// 1. 有一趟重新初始化在做（`reinit_active`：从占门到那一趟走完）→ 不接；
+/// 2. 逐库重算在飞（`edge_recompute_in_flight`）→ 不接；
+/// 3. 冻不出房间计算器（装载中 / 未通过，`calculator` 带着原因）→ 不接，原因照传。
 ///
-/// 与启动首建同一份初始化路径（`rebuild_resident_model`），区别是这里先占门再清账：
-/// - `try_begin_rebuild` 原子地「判 + 翻 `Loading`」——startup 首建或上一趟重建在跑就 409。
-/// - 清边插在 `record_startup_init` 翻 `Ready` **之前**：`Loading` 还拦着生成
-///   （`ensure_ready`/`require_room_resident_ready`），不会有人把新边写进来再被清掉。
-/// - 逐库重算在 `Ready` 下跑：生成照常放行（两边写的都是同一代的边，幂等），
-///   单库失败不盖 `model_room_generation`——电平型欠账留着，下个任务自动补。
-/// - 第三段开工拿守卫（`room_resident::start_edge_recompute`）：相位 / 库数 / 「在飞」一次
-///   就位，守卫活到函数末尾（收尾之后）——它 `Drop` 的那一刻才是准入闸重开的那一刻（正常
-///   返回与 panic 展开同一条路，手工成对在展开的路上到不了）；那一刻库上的账（边 + 水位 +
-///   记录）必须已经一致，不然第二趟能踩着一个「说已最新」的记录清账。
+/// 前两种的文案带当前阶段与进度（[`room_progress_text`]），并以 `RESIDENT_MODEL_UPDATING` 打头——与装载中
+/// 那一种（`room_resident::ensure_ready`）同一个前缀。调用方一律回 409 `updating`，客户端按「稍后重试」处理。
+fn room_generation_door(
+    room_membership: bool,
+    reinit_active: bool,
+    progress: &crate::fast_model::room_resident::ResidentProgress,
+    calculator: Result<(), String>,
+) -> Result<(), String> {
+    use crate::fast_model::room_resident::RESIDENT_MODEL_UPDATING;
+    if !room_membership {
+        return Ok(());
+    }
+    if reinit_active {
+        return Err(format!(
+            "{RESIDENT_MODEL_UPDATING}: 房间模型正在重新初始化（{}），做完之前不接生成任务，请稍后重试",
+            room_progress_text(progress)
+        ));
+    }
+    if progress.edge_recompute_in_flight {
+        return Err(format!(
+            "{RESIDENT_MODEL_UPDATING}: 房间关系正在逐库重算（{}），算完之前不接生成任务，请稍后重试",
+            room_progress_text(progress)
+        ));
+    }
+    calculator
+}
+
+/// 进度帧的一句话：阶段名，加上这一阶段数的那一对「已完成 / 总数」。不计数的阶段（`clear`）只有阶段名。
+fn room_progress_text(progress: &crate::fast_model::room_resident::ResidentProgress) -> String {
+    use crate::fast_model::room_resident::PANEL_GENERATE_PHASE;
+    let counted = match progress.phase.as_str() {
+        "source-snapshot" => Some((progress.files_done, progress.files_total, "个设计库文件")),
+        PANEL_GENERATE_PHASE => Some((progress.panels_done, progress.panels_total, "块面板")),
+        "mesh-warm" => Some((progress.meshes_done, progress.meshes_total, "个网格")),
+        "edge-recompute" => Some((progress.dbnums_done, progress.dbnums_total, "个库")),
+        _ => None,
+    };
+    let phase = if progress.phase.is_empty() {
+        "未知"
+    } else {
+        progress.phase.as_str()
+    };
+    match counted {
+        Some((done, total, unit)) => format!("阶段 {phase}，已完成 {done}/{total} {unit}"),
+        None => format!("阶段 {phase}"),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RoomRuleUpdateRequest {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub key_words: Option<Vec<String>>,
+    #[serde(default)]
+    pub room_noun: Option<String>,
+    #[serde(default)]
+    pub panel_depth: Option<usize>,
+    /// 省略 = 不改；空串 `""` = 恢复默认提取（按 `-` 分割取最后一段）；非空 = 正则提取房间号。
+    #[serde(default)]
+    pub extract_rule: Option<String>,
+    /// 省略 = 不改；空串 `""` = 不校验房间号；非空 = 校验房间号的正则。
+    #[serde(default)]
+    pub name_rule: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RoomRulePreviewRequest {
+    #[serde(default)]
+    pub key_words: Option<Vec<String>>,
+    #[serde(default)]
+    pub room_noun: Option<String>,
+    #[serde(default)]
+    pub panel_depth: Option<usize>,
+    /// 空串或省略 = 按 `-` 分割取最后一段；非空 = 按正则提取（有第 1 捕获组取第 1 组，否则取整段匹配）。
+    #[serde(default)]
+    pub extract_rule: Option<String>,
+    /// 空串或省略 = 不校验房间号；非空 = 校验房间号的正则。
+    #[serde(default)]
+    pub name_rule: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+fn current_room_rule_response() -> Result<Value, ApiError> {
+    use crate::fast_model::room_model::{RoomNameMatcher, room_rule_with_matcher};
+    use crate::fast_model::room_topology::RoomHierarchy;
+
+    let Some(hierarchy) = RoomHierarchy::configured() else {
+        return Err(ApiError::coded(
+            StatusCode::CONFLICT,
+            "unsupported",
+            "本进程没有房间体制（编译时没有 project_hd / project_hh 特性）",
+        ));
+    };
+    let option = aios_core::get_db_option();
+    let key_words = crate::options::effective_room_key_words(option);
+    let matcher = RoomNameMatcher::configured();
+    let rule = room_rule_with_matcher(&hierarchy, &key_words, &matcher);
+    Ok(json!({
+        "enabled": crate::options::room_membership(),
+        "room_noun": rule.room_noun,
+        "panel_depth": rule.panel_depth,
+        "key_words": rule.key_words,
+        "extract_rule": rule.extract_rule,
+        "name_rule": rule.name_rule,
+        "name_rule_text": rule.name_rule_text,
+    }))
+}
+
+/// GET /api/v1/rooms/rule — 读取本进程当前生效的房间认定规则（含运行期热更新）。
+pub async fn rooms_rule_get(State(_state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(current_room_rule_response()?))
+}
+
+/// PUT /api/v1/rooms/rule — 运行期热更新房间开关与认定规则（无需重启进程；随后调用
+/// `POST /api/v1/rooms/rebuild` 按新规则重新初始化房间模型）。
+pub async fn rooms_rule_put(
+    State(_state): State<AppState>,
+    Json(req): Json<RoomRuleUpdateRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    use crate::fast_model::room_model::RoomNameMatcher;
+    use crate::fast_model::room_topology::RoomHierarchy;
+
+    if RoomHierarchy::compile_default().is_none() {
+        return Err(ApiError::coded(
+            StatusCode::CONFLICT,
+            "unsupported",
+            "本进程没有房间体制（编译时没有 project_hd / project_hh 特性）",
+        ));
+    }
+
+    let next_enabled = req.enabled.unwrap_or_else(crate::options::room_membership);
+
+    let key_words = match req.key_words {
+        None => None,
+        Some(raw) => {
+            let mut out = Vec::new();
+            for w in raw.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                if w.chars().count() > 32 {
+                    return Err(ApiError::bad_request(format!(
+                        "房间关键字「{w}」太长（最多 32 个字符）"
+                    )));
+                }
+                if w.chars().any(|c| c.is_control() || c == '"' || c == '\\') {
+                    return Err(ApiError::bad_request(format!(
+                        "房间关键字「{w}」不能含引号、反斜杠或控制字符"
+                    )));
+                }
+                if !out.iter().any(|x| x == w) {
+                    out.push(w.to_string());
+                }
+            }
+            if next_enabled && out.is_empty() {
+                return Err(ApiError::bad_request(
+                    "房间关键字至少要有一个（如 -RM）".to_string(),
+                ));
+            }
+            if out.len() > 16 {
+                return Err(ApiError::bad_request("房间关键字最多 16 个".to_string()));
+            }
+            if out.is_empty() { None } else { Some(out) }
+        }
+    };
+
+    let room_noun = match req.room_noun {
+        None => None,
+        Some(raw) => {
+            let noun = raw.trim().to_ascii_uppercase();
+            if noun.is_empty()
+                || noun.len() > 16
+                || !noun.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return Err(ApiError::bad_request(
+                    "房间节点类型须为 1~16 位字母/数字（如 FRMW、SBFR）".to_string(),
+                ));
+            }
+            Some(noun)
+        }
+    };
+
+    let panel_depth = match req.panel_depth {
+        None => None,
+        Some(d) if (1..=8).contains(&d) => Some(d),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "面板搜索层数须在 1 到 8 之间".to_string(),
+            ));
+        }
+    };
+
+    let extract_rule = match req.extract_rule {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                crate::fast_model::room_model::RoomNumExtractor::from_pattern(Some(trimmed))
+                    .map_err(ApiError::bad_request)?;
+                Some(Some(trimmed.to_string()))
+            }
+        }
+    };
+
+    let name_rule = match req.name_rule {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                RoomNameMatcher::from_pattern(Some(trimmed))
+                    .map_err(ApiError::bad_request)?;
+                Some(Some(trimmed.to_string()))
+            }
+        }
+    };
+
+    crate::options::set_runtime_room_rule(
+        req.enabled,
+        crate::options::RuntimeRoomRuleOverride {
+            key_words,
+            room_noun,
+            panel_depth,
+            name_rule,
+            extract_rule,
+        },
+    );
+
+    if req.enabled == Some(false) {
+        crate::fast_model::room_resident::mark_disabled(
+            crate::options::room_membership_off_reason(),
+        );
+    }
+
+    Ok(Json(current_room_rule_response()?))
+}
+
+/// POST /api/v1/rooms/rule/preview — 只读预览房间筛选与房间号提取结果：不写库、不改现行规则。
+pub async fn rooms_rule_preview(
+    State(_state): State<AppState>,
+    Json(req): Json<RoomRulePreviewRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    use crate::fast_model::room_load::RoomLoadPolicy;
+    use crate::fast_model::room_model::{RoomNameMatcher, RoomNumExtractor};
+    use crate::fast_model::room_topology::{
+        RoomHierarchy, flatten_groups_by_file, load_room_groups_from_files,
+    };
+
+    let Some(cur_hierarchy) = RoomHierarchy::configured() else {
+        return Err(ApiError::coded(
+            StatusCode::CONFLICT,
+            "unsupported",
+            "本进程没有房间体制（编译时没有 project_hd / project_hh 特性）",
+        ));
+    };
+
+    let noun = match req.room_noun.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => cur_hierarchy.room_noun().to_string(),
+        Some(raw) => {
+            let up = raw.to_ascii_uppercase();
+            if up.len() > 16 || !up.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return Err(ApiError::bad_request(
+                    "房间节点类型须为 1~16 位字母/数字（如 FRMW、SBFR）".to_string(),
+                ));
+            }
+            up
+        }
+    };
+    let depth = match req.panel_depth {
+        None => cur_hierarchy.panel_depth(),
+        Some(d) if (1..=8).contains(&d) => d,
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "面板搜索层数须在 1 到 8 之间".to_string(),
+            ));
+        }
+    };
+    let hierarchy = RoomHierarchy::from_rule(&noun, depth);
+
+    let option = aios_core::get_db_option();
+    let key_words: Vec<String> = match req.key_words {
+        None => crate::options::effective_room_key_words(option),
+        Some(raw) => {
+            let mut out = Vec::new();
+            for w in raw.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                if !out.iter().any(|x| x == w) {
+                    out.push(w.to_string());
+                }
+            }
+            if out.is_empty() {
+                return Err(ApiError::bad_request(
+                    "房间关键字至少要有一个（如 -RM、-R-）".to_string(),
+                ));
+            }
+            out
+        }
+    };
+
+    let extractor = RoomNumExtractor::from_pattern(req.extract_rule.as_deref())
+        .map_err(ApiError::bad_request)?;
+    let matcher =
+        RoomNameMatcher::from_pattern(req.name_rule.as_deref()).map_err(ApiError::bad_request)?;
+
+    let loaded = load_room_groups_from_files(hierarchy.clone(), RoomLoadPolicy::Reuse)
+        .await
+        .map_err(|e| {
+            ApiError::coded(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                format!("扫描设计文件失败：{e:#}"),
+            )
+        })?;
+    let groups = flatten_groups_by_file(loaded.by_file);
+    let candidates = groups.len();
+    let sample_limit = req.limit.unwrap_or(50).clamp(1, 200);
+    let reject_limit = 20usize;
+
+    let mut keyword_hits = 0usize;
+    let mut compliant = 0usize;
+    let mut samples = Vec::new();
+    let mut rejected = Vec::new();
+
+    for group in &groups {
+        if !key_words
+            .iter()
+            .any(|kw| !kw.is_empty() && group.name.contains(kw.as_str()))
+        {
+            continue;
+        }
+        keyword_hits += 1;
+        match extractor.extract(&group.name) {
+            None => {
+                if rejected.len() < reject_limit {
+                    rejected.push(json!({
+                        "refno": group.room.to_string(),
+                        "name": group.name,
+                        "room_num": "",
+                        "panels": group.panels.len(),
+                        "reason": "房间号提取正则未匹配",
+                    }));
+                }
+            }
+            Some(room_num) => {
+                if matcher.is_match(&room_num) {
+                    compliant += 1;
+                    if samples.len() < sample_limit {
+                        samples.push(json!({
+                            "refno": group.room.to_string(),
+                            "name": group.name,
+                            "room_num": room_num,
+                            "panels": group.panels.len(),
+                        }));
+                    }
+                } else if rejected.len() < reject_limit {
+                    rejected.push(json!({
+                        "refno": group.room.to_string(),
+                        "name": group.name,
+                        "room_num": room_num,
+                        "panels": group.panels.len(),
+                        "reason": "不满足房间号命名正则",
+                    }));
+                }
+            }
+        }
+    }
+
+    Ok(Json(json!({
+        "rule": {
+            "room_noun": hierarchy.room_noun(),
+            "panel_depth": hierarchy.panel_depth(),
+            "key_words": key_words,
+            "extract_rule": extractor.pattern(),
+            "name_rule": matcher.pattern(),
+            "name_rule_text": matcher.text(),
+        },
+        "funnel": {
+            "candidates": candidates,
+            "keyword_hits": keyword_hits,
+            "compliant": compliant,
+        },
+        "total_matched": compliant,
+        "samples": samples,
+        "rejected": rejected,
+    })))
+}
+
+/// POST /api/v1/rooms/rebuild — 「重新初始化房间模型」（Spec 036）：把房间数据清干净（库里三张表与各库对齐代号、
+/// 盘上的房间输入缓存、进程内的房间缓存）、从设计文件全部重新生成参照模型、逐库整库重算房间边。
+/// 202 立即返回；进度与阶段看 `/health.room_build.resident.progress`
+/// （`clear` → `source-snapshot` → `panel-generate` → `mesh-warm` → `edge-recompute`），生命周期在 `status` 里，
+/// 每一步的结果看 `/health.room_build.reinit`（回执）。
+///
+/// 这里只同步做两件事，好立刻回 202 / 409；其余在后台（[`run_rooms_rebuild`]，顺序写在那里）：
+/// - 占门：`try_begin_rebuild` 原子地「判 + 翻 `Loading`」并取这一趟的独占——startup 首建、开工前对齐的换代、
+///   上一趟重新初始化（直到它的逐库重算走完）在跑就 409。
+/// - 回执开张：占到门的那一刻起，`/health.room_build.reinit` 说的就是这一趟。
+///
+/// 从占门到这一趟走完，经接口触发的生成一律 409（FR-031）：按需生成过 `require_room_resident_ready`，整库的两条
+/// 异步入口过 `require_no_room_reinit_in_progress`。后台那一半里：
+/// - 清理在装载之前，全程 `Loading`：没有人能把新边写进来再被清掉。
+/// - 逐库重算在就绪 / 有缺口之下跑；单库失败不盖 `model_room_generation`——电平型欠账留着，下个任务自动补。
+/// - 逐库重算开工拿守卫（`room_resident::start_edge_recompute`）：相位 / 库数 / 「在飞」一次
+///   就位，守卫活到函数末尾（收尾之后）才 `Drop`，独占紧跟着放下（正常返回与 panic 展开同一条路，
+///   手工成对在展开的路上到不了）——那一刻准入闸才重开；那一刻库上的账（边 + 水位 + 记录）必须已经一致，
+///   不然第二趟能踩着一个「说已最新」的记录清账。
 pub async fn rooms_rebuild(
     State(_state): State<AppState>,
     _body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
+    use crate::fast_model::room_reinit as reinit;
     use crate::fast_model::room_resident as resident;
     if resident::ResidentInputs::configured().is_none() {
         return Err(ApiError::coded(
@@ -1049,19 +1477,23 @@ pub async fn rooms_rebuild(
             ),
         ));
     }
-    if !resident::try_begin_rebuild() {
+    let Some(ticket) = resident::try_begin_rebuild() else {
         return Err(ApiError::coded(
             StatusCode::CONFLICT,
             "updating",
-            "房间参照模型正在装载或重建中，等它翻篇再试",
+            "房间参照模型正在装载、重新初始化或逐库重算中，等它翻篇再试",
         ));
-    }
-    tokio::spawn(run_rooms_rebuild());
+    };
+    // 回执在占到门的这一刻开张（Spec 036 FR-041）：每一步做了什么、哪一步没成，`/health` 的
+    // `room_build.reinit` 随时看得到；收尾落进 `room_build:main`，重启后仍可查。
+    let receipt =
+        reinit::ReinitRun::open(reinit::TRIGGER_ROOMS_REBUILD, reinit::ReinitStage::Clear);
+    tokio::spawn(run_rooms_rebuild(ticket, receipt));
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({
             "status": "accepted",
-            "phase": "source-snapshot",
+            "phase": "clear",
             "progress_in": "/api/v1/health -> room_build.resident",
         })),
     ))
@@ -1072,78 +1504,241 @@ pub async fn rooms_rebuild(
 // `library_alignment_owed` 只比代号就会判「不欠」，逐库重算失败 / 被跳过的库
 // 便永不补（#52）。`NONE` + 空 stray 与 `task_end` 的 `Cleared` 同一种写法；
 // 没有水位行时 UPDATE 不建行，算齐的库随后在 `recompute_dbnum_room_edges_now` 盖回。
+//
+// 同一笔里还有两项（Spec 036 FR-001）：`resident_reference = NONE`——上次结算所依据的文件版本与拓扑摘要，
+// 房间数据清掉之后它不再对应任何东西；回执标记 `running_receipt`——「进行中、清理已提交」的那份回执
+// （`room_reinit::ReinitRun::clear_marker`）。标记与清理同进退：提交了，进程此后没了，重启读回的回执也说得出
+// 「库里的房间数据清过、没做完」；回滚了，库里还是上一次的回执。
 pub(crate) async fn clear_room_rebuild_edges_on(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
-) -> Result<surrealdb::Response, surrealdb::Error> {
+    running_receipt: &str,
+) -> Result<crate::fast_model::room_reinit::ClearCounts, surrealdb::Error> {
     // One request is not one transaction: failure of either invalidation must
     // roll back both edge deletes, otherwise old credentials can certify empty edges.
-    let res = db
-        .query("BEGIN TRANSACTION; DELETE room_relate; DELETE room_panel_relate; DELETE room_panel_anchor; UPDATE dbnum_watermark SET model_room_generation = NONE, model_room_stray_generations = []; UPSERT room_build:main SET room_update_record = NONE, room_updated_at = NONE; COMMIT TRANSACTION;")
+    // 清理之前各有多少，在同一笔事务里先数后删（Spec 036 FR-041）：数与删之间没有别的写者插得进来，
+    // 回执里的「清掉多少」就是这一笔删掉的。
+    let mut response = db
+        .query(format!(
+            "BEGIN TRANSACTION; \
+             LET $room_relate = (SELECT count() FROM room_relate GROUP ALL)[0].count ?? 0; \
+             LET $room_panel_relate = (SELECT count() FROM room_panel_relate GROUP ALL)[0].count ?? 0; \
+             LET $room_panel_anchor = (SELECT count() FROM room_panel_anchor GROUP ALL)[0].count ?? 0; \
+             LET $alignment_rows = (SELECT count() FROM dbnum_watermark WHERE model_room_generation != NONE GROUP ALL)[0].count ?? 0; \
+             DELETE room_relate; DELETE room_panel_relate; DELETE room_panel_anchor; \
+             UPDATE dbnum_watermark SET model_room_generation = NONE, model_room_stray_generations = []; \
+             UPSERT room_build:main SET room_update_record = NONE, room_updated_at = NONE, resident_reference = NONE, {receipt}; \
+             RETURN {{ room_relate: $room_relate, room_panel_relate: $room_panel_relate, room_panel_anchor: $room_panel_anchor, alignment_rows: $alignment_rows }}; \
+             COMMIT TRANSACTION;",
+            receipt = crate::fast_model::room_reinit::receipt_assignment(running_receipt),
+        ))
         .await
         .and_then(|response| response.check())?;
     if std::ptr::eq(db, &*aios_core::SUL_DB) {
         crate::fast_model::room_anchor_sync::invalidate_synced_generation();
     }
-    Ok(res)
+    // 走到这里事务已经提交。计数取不出来不是清理失败：那几格如实留空（「没数」），不拿它否掉已经做完的清理。
+    let counted = response.num_statements().saturating_sub(1);
+    let counts = response
+        .take::<Option<crate::fast_model::room_reinit::ClearCounts>>(counted)
+        .unwrap_or_else(|error| {
+            eprintln!("[房间重建] 清理已提交，但清理前的行数取不出来（回执里这几格留空）: {error}");
+            None
+        })
+        .unwrap_or_default();
+    Ok(counts)
 }
 
-/// 「重新生成房间」的后台本体。全表清边与凭据作废在同一事务中，失败一起回滚；
-/// 整轮不作跨阶段回滚或重试。`record_startup_init` 把生命周期翻成 `Blocked`/`Ready`，
-/// 清边成功后未完成的逐库欠账靠 `model_room_generation` 与常驻代号的不等兜底。
-async fn run_rooms_rebuild() {
+/// 「重新初始化房间模型」的后台本体（Spec 036 plan §1）。先清、再生成、后重算：
+///
+/// - S0 拿开工前对齐的串行锁、重申 `Loading`：持锁到新模型装上为止，期间没有哪一趟对齐能装上自己建的模型。
+/// - S1 读库内三路清单来源 → S2 清盘上的房间输入缓存 → S3 库内清理（一笔事务）。这三步任何一步没成：
+///   旧房间数据与旧模型原样，状态放回占门之前那一帧，回执点名，结束。
+/// - S4 作废进程内的房间缓存与镜像 → S5 全部重新生成并装上新模型（缓存一律不读）→ S6 回填面板锚点。
+///   S5 没成 = 「未通过」：库里没有房间数据、没有对齐代号，修好之后再触发一次。
+/// - S7 五路并集定逐库清单 → 立「在飞」→ 翻就绪 / 有缺口 → 放开串行锁。
+/// - S8 逐库整库重算 → S9 全部成功才写房间更新记录 → S10 回执收尾落库。
+///
+/// 清理提交之后整轮不作跨阶段回滚或重试；未完成的逐库欠账靠 `model_room_generation` 与常驻代号的不等兜底。
+/// 每个出口都先把回执收尾落库（FR-044）：哪一步没成、为什么，回执里都有。
+///
+/// 两个参数放下的次序与声明相反：函数体里的东西（「在飞」守卫在内）先放，然后是回执，最后是 `ticket`——
+/// 独占最后归还，下一次触发过得了闸时，这一趟的一切都已落定。
+async fn run_rooms_rebuild(
+    mut ticket: crate::fast_model::room_resident::RebuildTicket,
+    mut receipt: crate::fast_model::room_reinit::ReinitRun<'static>,
+) {
+    use crate::fast_model::room_load::RoomLoadPolicy;
+    use crate::fast_model::room_reinit::{self as reinit, RecordSettle, ReinitStage};
     use crate::fast_model::room_resident as resident;
     let initialization =
         crate::data_interface::initialization_phase::InitializationCoordinator::global();
-    if initialization.startup_rooms_pending() {
-        initialization.begin_startup_rooms();
-    }
-    let outcome = match resident::rebuild_resident_model().await {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            eprintln!(
-                "[房间重建] 常驻参照模型重建失败（旧边原样保留，生成按 blocked 拒）: {error:#}"
-            );
-            resident::record_startup_init(Err(&error)).await;
-            initialization.fail_startup_rooms("blocked", format!("{error:#}"));
+    // S0：持开工前对齐的那把串行锁，直到新模型装上、状态翻过（S7）。拿到锁时排在前面的那一趟对齐已经走完——
+    // 它可能把占门时写下的 `Loading` 改写成了自己的结局，所以重申一次，并改记此刻真正被换下的那一帧。
+    // 持锁期间不拿任何库任务锁：持着库任务锁等这把锁的任务会与这里互相等死。
+    let refresh_guard = resident::hold_refresh_lock().await;
+    ticket.reassert_loading();
+
+    // S1：逐库清单在库里的三路来源必须在**清理之前**读齐：清理那一笔会把水位行整表改写、把
+    // `room_update_record` 清空，之后再想枚举「哪些库有过房间 / 有过模型」就晚了。任何一路读不出来就此中止
+    // （D1）——少读一路，就会有库的边被整表清掉却不在重算清单里，永远补不回来（2026-11-17）。
+    let reads = reinit::SourceReads {
+        registered: crate::data_interface::dbnum_state::DbnumState::list_registered()
+            .await
+            .map(|states| {
+                states
+                    .iter()
+                    .map(|state| (state.dbnum, state.db_type.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .map_err(|error| format!("{error:#}")),
+        model_rows: crate::data_interface::room_recompute::dbnums_with_model_rows()
+            .await
+            .map_err(|error| format!("{error:#}")),
+        previous_record: resident::read_room_update_record_on(&aios_core::SUL_DB)
+            .await
+            .map(|record| {
+                record
+                    .map(|record| record.room_dbnum_sesnos.keys().copied().collect::<Vec<_>>())
+                    .unwrap_or_default()
+            })
+            .map_err(|error| format!("{error:#}")),
+    };
+    let sources = match reads.settle() {
+        Ok(sources) => sources,
+        Err(unreadable) => {
+            for (route, error) in &unreadable.routes {
+                eprintln!(
+                    "[房间重建] 重算清单的来源「{}」读不出来，什么都没清就中止（旧房间数据与旧模型原样）: {error}",
+                    route.label()
+                );
+            }
+            receipt.note_sources_unreadable(&unreadable);
+            ticket.restore_displaced();
+            receipt.finish().await;
             return;
         }
     };
-    // 仍在 `Loading`：清持久面。两张边表全库归零（「所有删除」的字面），停放链里
-    // 旧代的段对不上新代准入链一并清掉。
-    resident::record_room_update_record(None);
-    let clear_succeeded = match clear_room_rebuild_edges_on(&aios_core::SUL_DB).await {
-        Ok(_) => {
-            // 水位已整表改写：进程内镜像整表作废，免得 `DbnumState::read`
-            // 还拿旧代号冒充已对齐（整表清理正是 `invalidate_mirror` 的用途）。
-            crate::data_interface::dbnum_state::DbnumState::invalidate_mirror();
-            // 逐出候选看的另一层镜像也整表清：库上那一格现在是 `NONE`，留着旧代号就等于替库里说
-            // 「已经是那一代了」——那一代的 ACK 会被放行逐出，而它是「那几根的边是另一代算的」的
-            // 唯一凭据（ADR-073 F3，2026-10-15）。
-            crate::fast_model::model_memory_store::ModelMemoryStore::global()
-                .clear_stamped_room_generations();
-            true
-        }
+    receipt.note_sources_settled(&sources.model_rows);
+
+    // S2：盘上的房间输入缓存。任何一项删不掉就中止：库还没动；已经删掉的几项只是少了加速，下次装载照设计文件重建。
+    match reinit::clear_room_input_cache().await {
+        Ok(files) => receipt.note_cache_cleared(files),
         Err(error) => {
             eprintln!(
-                "[房间重建] 清房间边表失败，边里可能混着旧代数据（逐库重算照跑，但整轮不盖最新记录）: {error:#}"
+                "[房间重建] 盘上的房间输入缓存没清完，库没动就中止（旧房间数据与旧模型原样）: {error}"
             );
-            false
+            receipt.note_cache_clear_failed(&error);
+            ticket.restore_displaced();
+            receipt.finish().await;
+            return;
+        }
+    }
+
+    // S3：库内清理，一笔事务——三张表、各库对齐代号、更新记录、`resident_reference`，连同回执标记
+    // 「进行中、清理已提交」。没提交 = 回滚 = 什么都没删，就此中止。
+    let marker = receipt.clear_marker();
+    let cleared = match clear_room_rebuild_edges_on(&aios_core::SUL_DB, &marker).await {
+        Ok(counts) => counts,
+        Err(error) => {
+            eprintln!("[房间重建] 库内清理没提交（事务回滚，旧房间数据与旧模型原样）: {error:#}");
+            receipt.note_clear_failed(format!("{error:#}"));
+            ticket.restore_displaced();
+            receipt.finish().await;
+            return;
         }
     };
-    crate::fast_model::room_anchor_sync::invalidate_synced_generation();
-    crate::fast_model::room_anchor_sync::sync_room_anchors_best_effort(&outcome.model).await;
-    let cleared = crate::data_interface::room_reverse::clear_all();
-    if cleared > 0 {
-        println!("[房间重建] 清掉停放链 {cleared} 条");
+    receipt.note_cleared(cleared);
+
+    // S4：库里的房间数据清掉了，进程里照着它们记的东西一并作废。
+    // 水位已整表改写：进程内镜像整表作废，免得 `DbnumState::read`
+    // 还拿旧代号冒充已对齐（整表清理正是 `invalidate_mirror` 的用途）。
+    crate::data_interface::dbnum_state::DbnumState::invalidate_mirror();
+    // 逐出候选看的另一层镜像也整表清：库上那一格现在是 `NONE`，留着旧代号就等于替库里说
+    // 「已经是那一代了」——那一代的 ACK 会被放行逐出，而它是「那几根的边是另一代算的」的
+    // 唯一凭据（ADR-073 F3，2026-10-15）。
+    crate::fast_model::model_memory_store::ModelMemoryStore::global()
+        .clear_stamped_room_generations();
+    // 其余的收在一处（FR-003）：分组缓存、已装上的房间模型与面板网格、停放的反查链（旧代的段对不上新代
+    // 准入链）、面板锚点同步代号、上一笔更新记录的镜像。
+    let invalidated = reinit::invalidate_in_process();
+    println!(
+        "[房间重建] 清理已提交，进程内作废：分组缓存 {} 代、房间模型 {} 代、面板网格 {} 块、换代段 {} 段、停放链 {} 条",
+        invalidated.group_generations,
+        invalidated.rooms.models,
+        invalidated.rooms.meshes,
+        invalidated.rooms.swap_segments,
+        invalidated.parked_reverse
+    );
+    // 启动首建还没结算过（上次启动没建起来）时，这一趟顶替它：协调器回到「初始化中」。放在清理提交之后——
+    // 此前中止的那三种失败什么都没动，协调器也不该动。
+    if initialization.startup_rooms_pending() {
+        initialization.begin_startup_rooms();
     }
-    // 第三段的相位与库数在翻 `Ready` **之前**就位：就绪与「逐库重算在跑」必须同时被
+
+    // S5：全部重新生成——分组与面板几何的缓存一律不读，只认设计文件；生成之后照旧写回。
+    // 阶段从 `clear` 换成装载的第一段，后面几段由装载器自己推进。
+    resident::mark_loading("source-snapshot");
+    receipt.enter(ReinitStage::SourceSnapshot);
+    let generate_started = std::time::Instant::now();
+    let outcome = match resident::rebuild_resident_model(RoomLoadPolicy::Regenerate).await {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            eprintln!(
+                "[房间重建] 房间模型重新生成失败（库里的房间数据已清，生成按 blocked 拒；修好后再触发一次）: {error:#}"
+            );
+            // 装载器那句原因带着「存量边不动」，这条路上房间数据已经清了：往下三处记的是改写之后的同一份。
+            let error = reinit::generate_failure(error);
+            receipt.note_generate_failed(reinit::generating_stage_now(), format!("{error:#}"));
+            resident::record_startup_init(Err(&error)).await;
+            initialization.fail_startup_rooms("blocked", format!("{error:#}"));
+            receipt.finish().await;
+            return;
+        }
+    };
+    receipt.note_generated(
+        &outcome.model,
+        generate_started.elapsed().as_millis() as u64,
+    );
+
+    // S6：锚点表随库内清理整表清过，照新模型回填。没回填上是一处失败，要进回执，不是「尽力而为」（FR-044）。
+    match crate::fast_model::room_anchor_sync::sync_room_anchors_reporting(&outcome.model).await {
+        Ok(stats) => receipt.note_anchors(stats.rooms, stats.panels),
+        Err(error) => {
+            eprintln!("[房间重建] 面板锚点（room_panel_anchor）没回填上: {error:#}");
+            receipt.note_anchor_failure(format!("{error:#}"));
+        }
+    }
+
+    // S7：逐库清单 = 清理之前读齐的库内三路 + 新模型的两路（MDB 声明的设计库、常驻含房的库），五路并集。
+    // 只拿 MDB 声明的 DESI 库号会漏掉「已经生成过模型、但不在声明里」的库——它们的边被整表清掉后永远补不回来
+    // （2026-11-17）。不看限定域：整库重建属房间侧，watch 只是增量监测的范围（房间是参照系，不是增量的
+    // 一部分，2026-10-15 口径）。
+    let resident_room_dbnums = outcome.model.room_dbnums();
+    let dbnums: Vec<u32> = crate::data_interface::room_recompute::room_rebuild_targets(
+        &outcome.expected_dbnums(),
+        &resident_room_dbnums,
+        &sources.registered,
+        &sources.model_rows,
+        &sources.previous_record,
+    )
+    .into_iter()
+    .collect();
+    println!(
+        "[房间重建] 目标库 {} 个（MDB 声明 {}、常驻含房 {}、注册水位 {}、模型行 {}、上轮记录 {}，五路并集去重后 {}）",
+        dbnums.len(),
+        outcome.expected_dbnums().len(),
+        resident_room_dbnums.len(),
+        sources.registered.len(),
+        sources.model_rows.len(),
+        sources.previous_record.len(),
+        dbnums.len()
+    );
+    // 逐库重算的相位与库数在翻就绪**之前**就位：就绪与「逐库重算在跑」必须同时被
     // `/health` 看见，不然客户端会拿 `ready` + 旧相位（`mesh-warm`）当「全做完了」提前收摊。
-    // 逐库列表不看限定域：整库重建属房间侧，watch 只是增量监测的范围
-    // （房间是参照系，不是增量的一部分，2026-10-15 口径）。
-    let dbnums: Vec<u32> = outcome.expected_dbnums();
-    // 第三段开工：相位 / 库数 / 「在飞」一格一次就位，守卫由它交付；放开只走它的 Drop
+    // 相位 / 库数 / 「在飞」一格一次就位，守卫由它交付；放开只走它的 Drop
     // （2026-10-15，`room_resident::RoomRebuildFlight`）。
     let _flight = resident::start_edge_recompute(dbnums.len());
+    receipt.begin_recompute(dbnums.len());
     resident::record_startup_init(Ok(&outcome)).await;
     initialization.settle_startup_rooms();
     if crate::options::data_face().is_read_through() {
@@ -1152,23 +1747,27 @@ async fn run_rooms_rebuild() {
     } else {
         crate::data_interface::batch_scheduler::BatchScheduler::global().wake();
     }
-    // 逐库整库重算房间边。生命周期已 `Ready`，这段不进 `ensure_ready` 的拦截面；
-    // 进度只走 `progress` 槽的 `edge-recompute` 相位。
-    // 全表清边失败时仍逐库尝试恢复，但不能把本轮盖成「最新」：未枚举到的旧根没有逐库重算兜底。
-    let mut all_ok = clear_succeeded;
+    // 新模型装上、状态翻过了，串行锁到此放开：下面逐库要拿库任务锁，而持着库任务锁的任务正等着这把锁。
+    drop(refresh_guard);
+
+    // S8：逐库整库重算房间边。生命周期已是就绪 / 有缺口，这段不进 `ensure_ready` 的拦截面（经接口触发的生成
+    // 由 `require_room_resident_ready` 拦到这一趟走完）；进度只走 `progress` 槽的 `edge-recompute` 相位。
+    let mut all_ok = true;
     for dbnum in &dbnums {
-        if !crate::data_interface::room_recompute::recompute_dbnum_room_edges_now(
+        let library = crate::data_interface::room_recompute::recompute_dbnum_room_edges_reporting(
             *dbnum,
-            "rooms_rebuild",
+            reinit::TRIGGER_ROOMS_REBUILD,
         )
-        .await
-        {
+        .await;
+        if !library.stamped {
             all_ok = false;
         }
+        receipt.note_library(library);
         resident::note_recompute_dbnum_done();
     }
+    // S9：全部成功才写房间更新记录。
     if all_ok {
-        // 整库重建没有「没看」的库：空集合 + 上一笔记录为空（这一路开头就把记录清了）。
+        // 整库重建没有「没看」的库：空集合 + 上一笔记录为空（库里那一格随清理清了，进程内的镜像随 S4 清了）。
         if crate::data_interface::room_recompute::refresh_room_update_record_with_model(
             &outcome.model,
             &std::collections::BTreeSet::new(),
@@ -1176,21 +1775,26 @@ async fn run_rooms_rebuild() {
         )
         .await
         {
+            receipt.note_record(RecordSettle::Written);
             println!("[房间重建] 收尾：{} 个库的整库房间边重算完成", dbnums.len());
         } else {
+            receipt.note_record(RecordSettle::WriteFailed);
             eprintln!(
                 "[房间重建] 收尾：{} 个库的整库房间边已重算，但更新记录没写进库，room_updated_at 不推进，下次启动继续补检",
                 dbnums.len()
             );
         }
     } else {
+        receipt.note_record(RecordSettle::NotAttempted);
         eprintln!(
             "[房间重建] 收尾：{} 个库里有未完成项（见上面逐库日志），未全部重算完成，room_updated_at 不推进",
             dbnums.len()
         );
     }
+    // S10：回执在「在飞」放下之前落定：下一趟过闸时，这一趟的结局已经在库里。
+    receipt.finish().await;
     // 「在飞」不在这里手工放下：`_flight` 活到函数末尾，Drop 才是放开的那一刻——第五笔的
-    // 「收尾落定之后才放」与第三处未闭面的「panic 展开也要放下」由它同一条路保证。
+    // 「收尾落定之后才放」与第三处未闭面的「panic 展开也要放下」由它同一条路保证。独占（`ticket`）跟在它后面放下。
 }
 
 pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -1201,11 +1805,9 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     // 存储架构版本未追平时先重读一次库里的记录：重建完成后那条记录才写进去，
     // 一次性缓存会让 `/health` 一直报 `caught_up: false` 直到进程重启，而「重建
     // 有没有生效」正是运维要当场看见的事。已追平则不加库往返。
-    if within_health_budget(
-        crate::data_interface::storage_version_reconcile::refresh_if_stale(),
-    )
-    .await
-    .is_none()
+    if within_health_budget(crate::data_interface::storage_version_reconcile::refresh_if_stale())
+        .await
+        .is_none()
     {
         degraded.push("storage_version_refresh");
     }
@@ -1398,6 +2000,8 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
             "geometry_concurrency": crate::fast_model::concurrency::snapshot(),
             "runtime_lag": crate::runtime_lag::snapshot(),
             "spatial_serial": crate::fast_model::spatial_state::spatial_serial_snapshot(),
+            // PBS 树重建的状态与最近一次回执：只读进程内那份，不读库，连不上库时一样给。
+            "pbs": crate::fast_model::pbs_rebuild::health(),
             "sul_db": sul_db,
             "static_assets": state.static_assets,
             "debug_dbnums": debug_dbnums,
@@ -1410,6 +2014,11 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
             // 无关。放在 `model_cache` 里时面板永远读不到、横幅不会出现（2026-10-29 演练发现）。
             "storage_version": storage_version_health(),
             "model_cache": model_cache_health(false),
+            "tree_sources": {
+                "direct": true,
+                "db": crate::options::store_mode().is_durable(),
+                "default": "direct",
+            },
         }));
     }
     // 以下每一项都读库，因此每一项都过 within_health_budget；超时的记进
@@ -1491,6 +2100,9 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         // 看 `last_swept[].scope` 区分 `whole_library` / `skipped` / `backoff`；
         // `failures` 反映连续补失败次数与剩余退避拍数。
         "debt_sweep": crate::data_interface::room_recompute::debt_sweep_health(),
+        // 最近一次「重新初始化房间模型」的回执（Spec 036 FR-041）：进行中的、做完的、没做成的都在这一格，
+        // 清理 / 生成 / 重算三段各自的数与失败原因；重启后从 `room_build:main` 读回。`null` = 从没跑过。
+        "reinit": crate::fast_model::room_reinit::health(),
     });
     let read_through = match within_health_budget(state.element_attributes.health()).await {
         Some(health) => health,
@@ -1571,6 +2183,8 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         // 客户端知道「模型一致」是否包含房间归属。
         "room_membership": crate::options::room_membership(),
         "storage_version": storage_version_health(),
+        // PBS 树重建（`fast_model::pbs_rebuild`）：部署面板的 PBS 卡片按 `/health.pbs` 读状态与阶段；只读进程内回执，不读库。
+        "pbs": crate::fast_model::pbs_rebuild::health(),
         "model_cache": model_cache_health(true),
         // 本项目此刻生效的最小交付单元名词表。客户端要按元素归并生成根时只能靠它
         // ——`delivery_unit_types` 能整体替换默认值、`append_delivery_unit_types`
@@ -1675,6 +2289,11 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         // 两档退役之后两个答案恰好一致，但别把这一栏当成端点判据来读）。老客户端只认得
         // 这一栏，所以留着。
         "in_memory_db": !crate::options::store_mode().is_durable(),
+        "tree_sources": {
+            "direct": true,
+            "db": crate::options::store_mode().is_durable(),
+            "default": "direct",
+        },
     }))
 }
 
@@ -1794,6 +2413,9 @@ pub struct TreeReq {
     /// 设计元素），缺省回存储视图。见 [`tree_resolved_view`]。
     #[serde(default)]
     pub resolved: Option<String>,
+    /// 模型树数据源：`direct`（默认，e3d-io 直读项目数据）或 `db`（SurrealDB 查询接口）。
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 /// `resolved=`：缺省 / 空 / `0` / `false` 是存储视图，`1` / `true` 是解析视图；别的值 400，
@@ -1838,7 +2460,15 @@ fn tree_nodes_with_dbnum(
         .collect()
 }
 
-/// GET /api/v1/tree/roots[?nouns=SITE,APPLDW] — roots decoded from DESI files by e3d-io.
+fn db_tree_nodes_to_json(
+    rows: Vec<crate::data_interface::db_tree::DbTreeNode>,
+) -> Result<Vec<Value>, ApiError> {
+    rows.into_iter()
+        .map(|row| tree_node_value(&row.node, row.dbnum))
+        .collect()
+}
+
+/// GET /api/v1/tree/roots[?nouns=SITE,APPLDW] — roots decoded from DESI files by e3d-io or queried from SurrealDB (`?source=db`).
 ///
 /// 库的 WORLD 直接成员里有两类生成根：`SITE` 与 `APPLDW`，构件集合互不重叠、合起来才是整库
 /// （`docs/guides/rvm-check-batch.md`）。缺省只给 `SITE`，保持模型树等既有调用方的形状；
@@ -1850,7 +2480,30 @@ pub async fn tree_roots(
     Query(request): Query<TreeReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     resolve_identity(&state, &request.identity)?;
+    let source = crate::data_interface::db_tree::TreeSource::parse(request.source.as_deref())
+        .map_err(ApiError::bad_request)?;
     let nouns = requested_root_nouns(request.nouns.as_deref())?;
+    if source == crate::data_interface::db_tree::TreeSource::Db {
+        crate::data_interface::db_tree::ensure_db_tree_available()
+            .map_err(|error| ApiError::from_domain(error.into()))?;
+        let extra = crate::options::extra_element_dbnums();
+        let rows = crate::data_interface::db_tree::db_tree_roots_on(
+            &aios_core::SUL_DB,
+            &state.identity.mdb,
+            &nouns,
+            &extra,
+        )
+        .await
+        .map_err(ApiError::from_domain)?;
+        let nodes = db_tree_nodes_to_json(rows)?;
+        return Ok(Json(json!({
+            "source": "db",
+            "project": state.identity.project,
+            "mdb": state.identity.mdb,
+            "nouns": nouns,
+            "nodes": nodes,
+        })));
+    }
     let service = state
         .direct_tree
         .get()
@@ -1918,8 +2571,24 @@ pub async fn tree_children(
     Query(request): Query<TreeReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     resolve_identity(&state, &request.identity)?;
+    let source = crate::data_interface::db_tree::TreeSource::parse(request.source.as_deref())
+        .map_err(ApiError::bad_request)?;
     let parent = tree_refno(&request)?;
     let resolved = tree_resolved_view(&request)?;
+    if source == crate::data_interface::db_tree::TreeSource::Db {
+        crate::data_interface::db_tree::ensure_db_tree_available()
+            .map_err(|error| ApiError::from_domain(error.into()))?;
+        let rows = crate::data_interface::db_tree::db_tree_children_on(&aios_core::SUL_DB, parent)
+            .await
+            .map_err(ApiError::from_domain)?;
+        let nodes = db_tree_nodes_to_json(rows)?;
+        return Ok(Json(json!({
+            "source": "db",
+            "parent": RefnoEnum::from(parent).to_pdms_str(),
+            "view": "stored",
+            "nodes": nodes,
+        })));
+    }
     let service = state
         .direct_tree
         .get()
@@ -2182,7 +2851,21 @@ pub async fn tree_ancestors(
     Query(request): Query<TreeReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     resolve_identity(&state, &request.identity)?;
+    let source = crate::data_interface::db_tree::TreeSource::parse(request.source.as_deref())
+        .map_err(ApiError::bad_request)?;
     let start = tree_refno(&request)?;
+    if source == crate::data_interface::db_tree::TreeSource::Db {
+        crate::data_interface::db_tree::ensure_db_tree_available()
+            .map_err(|error| ApiError::from_domain(error.into()))?;
+        let refnos =
+            crate::data_interface::db_tree::db_tree_ancestors_on(&aios_core::SUL_DB, start)
+                .await
+                .map_err(ApiError::from_domain)?;
+        return Ok(Json(json!({
+            "source": "db",
+            "refnos": refnos,
+        })));
+    }
     let service = state
         .direct_tree
         .get()
@@ -2217,7 +2900,8 @@ fn tree_ancestors_body(refnos: Vec<RefnoEnum>, secondary_parents: Option<Vec<Val
     body
 }
 
-/// `/tree/ancestors` 的 `secondary_parents`：主链上每一级被哪些分组经 GPITEM 收录。
+/// `/tree/ancestors` 的 `secondary_parents`：主链上每一级被哪些分组收录。
+/// 显式 GPITEM 带 `via`；规则命中另加 `rule: true`，`via` 为 null 且键还在。
 /// `group_name` 是分组的 `NAME`（无名回 null），每条多一次记录读——这张表通常只有几条。
 ///
 /// 反查表建不出来时只记一条警告并省掉这格：「定位到树」走的是主链，不能被分组层级里的坏数据
@@ -2244,13 +2928,18 @@ where
             }
         };
         for parent in parents {
-            out.push(json!({
+            let mut row = json!({
                 "member": member,
                 "group": RefnoEnum::from(parent.group),
                 "group_noun": parent.group_noun,
                 "group_name": name_of(parent.group),
-                "via": RefnoEnum::from(parent.via),
-            }));
+                "via": parent.via.map(RefnoEnum::from),
+            });
+            // 显式成员不带 `rule`，旧字段保持。规则行才加这一格。
+            if parent.rule {
+                row["rule"] = json!(true);
+            }
+            out.push(row);
         }
     }
     Some(out)
@@ -2724,6 +3413,7 @@ pub struct RuleCheckReq {
     /// 逗号分隔的规则 id 列表；缺省跑全部内置规则。
     #[serde(default)]
     pub rules: Option<String>,
+
     /// `bran/chain` / `rooms` 子接口用：元素 refno（`a_b` / `a/b`）。
     #[serde(default)]
     pub refno: Option<String>,
@@ -4952,6 +5642,10 @@ fn publication_state_of(generation_root: &str, model_available: bool) -> serde_j
                 "published_geometry_count".into(),
                 serde_json::json!(receipt.geometry_count),
             );
+            object.insert(
+                "published_line_count".into(),
+                serde_json::json!(receipt.published_line_count),
+            );
         }
         if let Some(entry) = &ledger {
             object.insert("status".into(), serde_json::json!(entry.status_label()));
@@ -5340,6 +6034,8 @@ fn memory_dbnum_task_error(dbnum: u32, error: anyhow::Error) -> ApiError {
 
 /// POST /api/v1/dbnums/{dbnum}/model/rebuild — 强制把该库当前全部权威生成根投入
 /// 现有模型协调器。端点不直调全量生成器，不删旧模型，也不触碰数据水位。
+/// 「重新初始化房间模型」在做时不建任务，回 409 `updating`（Spec 036 FR-031，
+/// [`require_no_room_reinit_in_progress`]）；范围判定（400）先于它。
 pub async fn dbnum_model_rebuild(
     State(state): State<AppState>,
     Path(dbnum): Path<u32>,
@@ -5355,12 +6051,14 @@ pub async fn dbnum_model_rebuild(
                 crate::data_interface::watch_scope::excluded_reason(dbnum),
             ));
         }
+        require_no_room_reinit_in_progress()?;
         serde_json::to_value(
             crate::data_interface::model_rebuild::start(&state.mgr, dbnum)
                 .await
                 .map_err(ApiError::from_domain)?,
         )
     } else {
+        require_no_room_reinit_in_progress()?;
         serde_json::to_value(
             crate::data_interface::model_dbnum_ensure::start_forced(
                 state.mgr.clone(),
@@ -5377,6 +6075,8 @@ pub async fn dbnum_model_rebuild(
 
 /// POST /api/v1/dbnums/{dbnum}/model/ensure — 对 memory-routed 库冻结一次源与根集合，
 /// 创建进程内异步整库任务。与 durable 的 `model/rebuild` 是两条入口。
+/// 「重新初始化房间模型」在做时同样不建任务，回 409 `updating`（Spec 036 FR-031）；「以 database 模型为准」的
+/// 拒绝先于它。
 pub async fn dbnum_model_ensure(
     State(state): State<AppState>,
     Path(dbnum): Path<u32>,
@@ -5392,6 +6092,7 @@ pub async fn dbnum_model_ensure(
              投影，需要持久重建时请调用 POST /api/v1/dbnums/{dbnum}/model/rebuild"
         )));
     }
+    require_no_room_reinit_in_progress()?;
     let receipt = crate::data_interface::model_dbnum_ensure::start(
         state.mgr.clone(),
         &identity.project,
@@ -6158,7 +6859,9 @@ pub async fn dbnums(
             Ok::<_, anyhow::Error>((skeleton, dbnums))
         })
         .await
-        .map_err(|error| ApiError::from_domain(anyhow::anyhow!("skeleton dbnums task failed: {error}")))?
+        .map_err(|error| {
+            ApiError::from_domain(anyhow::anyhow!("skeleton dbnums task failed: {error}"))
+        })?
         .map_err(ApiError::from_domain)?;
         // 这一份不带身份参数：**不扫项目目录、不碰源文件**，所以付不起整项目扫描的代价。
         // 但队列面板拿的正是它（1–5 秒一拍），而库行三枚按钮据 `initialized` 判灰——少了
@@ -6232,15 +6935,19 @@ pub async fn dbnums(
         let (skeleton, dbnums) = tokio::task::spawn_blocking(move || {
             let skeleton = service.metadata()?;
             let mut dbnums = Vec::new();
-            append_cold_read_through_dbnums_with_sizes(&mut dbnums, skeleton.databases(), |database| {
-                skeleton.file_size_of(database.dbnum)
-            });
+            append_cold_read_through_dbnums_with_sizes(
+                &mut dbnums,
+                skeleton.databases(),
+                |database| skeleton.file_size_of(database.dbnum),
+            );
             annotate_ref0s(&mut dbnums, |dbnum| skeleton.ref0s_of(dbnum));
             Ok::<_, anyhow::Error>((skeleton, dbnums))
         })
         .await
         .map_err(|error| {
-            ApiError::from_domain(anyhow::anyhow!("cold read-through dbnums task failed: {error}"))
+            ApiError::from_domain(anyhow::anyhow!(
+                "cold read-through dbnums task failed: {error}"
+            ))
         })?
         .map_err(ApiError::from_domain)?;
         return Ok(Json(json!({
@@ -6897,19 +7604,57 @@ pub struct SearchReq {
     pub query: String,
     pub limit: Option<usize>,
     pub cursor: Option<usize>,
+    /// 搜索数据源：`direct`（默认，e3d-io 快照索引）或 `db`（SurrealDB `pe.name` 索引范围扫）。
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
-/// GET /api/v1/search — NAME substring search against the pinned file indexes.
+/// GET /api/v1/search — NAME search against the pinned file indexes or SurrealDB (`?source=db`).
 pub async fn search(
     State(state): State<AppState>,
     Query(request): Query<SearchReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     resolve_identity(&state, &request.identity)?;
+    let source = crate::data_interface::db_tree::TreeSource::parse(request.source.as_deref())
+        .map_err(ApiError::bad_request)?;
     if request.query.trim().is_empty() {
         return Err(ApiError::bad_request("query 不能为空"));
     }
     let limit = request.limit.unwrap_or(100).clamp(1, 500);
     let cursor = request.cursor.unwrap_or(0);
+    if source == crate::data_interface::db_tree::TreeSource::Db {
+        crate::data_interface::db_tree::ensure_db_tree_available()
+            .map_err(|error| ApiError::from_domain(error.into()))?;
+        let (hits, total, truncated) = crate::data_interface::db_tree::db_search_names_on(
+            &aios_core::SUL_DB,
+            &request.query,
+            limit,
+            cursor,
+        )
+        .await
+        .map_err(ApiError::from_domain)?;
+        let nodes = hits
+            .into_iter()
+            .map(|hit| {
+                json!({
+                    "name": hit.name,
+                    "refno": hit.refno.to_pdms_str(),
+                    "dbnum": hit.dbnum,
+                    "noun": hit.noun,
+                })
+            })
+            .collect::<Vec<_>>();
+        let next = cursor.saturating_add(nodes.len());
+        return Ok(Json(json!({
+            "source": "db",
+            "epoch": 0,
+            "session_vector": [],
+            "items": nodes,
+            "total": total,
+            "truncated": truncated,
+            "next_cursor": truncated.then_some(next),
+        })));
+    }
     let service = state
         .direct_tree
         .get()
@@ -7234,33 +7979,15 @@ async fn collect_model_records(
     // 展开为空就是空结果——「没生成过」是 200 空，不再是 409（ADR-086 D2）；客户端要生成走 `/model/generate`。
     // GitHub #74（2026-10-27）：「模型落后」那档投影里没有任何回执的根——冷重启、初始化直写不留投影——按库路由的
     // 形状回读 durable（`model_records_of_root` 没有 overlay 就是冷读），而不是回空；判据在 `model_read_route`，这里只消费。
-    let durable_fallback = route.allows_durable_fallback();
-    let mut durable_fallback_roots: Vec<String> = Vec::new();
-    let mut expanded_roots: Vec<(
-        String,
-        Vec<(e3d_io::refno::RefNo, Option<e3d_io::refno::RefNo>)>,
-    )> = Vec::with_capacity(roots.len());
-    for (name, root) in roots.iter().zip(parsed_roots) {
-        let under = if route.is_database() || store.receipt(scope, *root).is_some() {
-            vec![(*root, None)]
-        } else {
-            let above = store.receipt_roots_under(scope, *root);
-            if !above.is_empty() {
-                above
-                    .into_iter()
-                    .map(|generation_root| (generation_root, None))
-                    .collect()
-            } else if let Some(generation_root) = store.receipt_root_above(scope, *root) {
-                vec![(generation_root, Some(*root))]
-            } else if durable_fallback {
-                durable_fallback_roots.push(name.clone());
-                vec![(*root, None)]
-            } else {
-                Vec::new()
-            }
-        };
-        expanded_roots.push((name.clone(), under));
-    }
+    // GitHub #407（2026-11-27）：节点名下只有一部分根有回执时，有回执的根读投影、其余的回读库上的行（[`RecordRead`]）。
+    let (expanded_roots, durable_fallback_roots) = expand_requested_roots(
+        route,
+        roots,
+        parsed_roots,
+        |root| store.receipt(scope, root).is_some(),
+        |root| store.receipt_roots_under(scope, root),
+        |root| store.receipt_root_above(scope, root),
+    );
     let mut memory_overlay_used = false;
     let mut db_reads = crate::fast_model::model_read_pool::ReadTally::default();
     let mut per_root: Vec<(
@@ -7277,13 +8004,13 @@ async fn collect_model_records(
         page_room = limit;
     }
     let paging = page.is_some();
-    for (name, under) in &expanded_roots {
+    for (name, pieces) in &expanded_roots {
         if paging && page_room == 0 {
             page_more = true;
             break;
         }
         let mut records = Vec::new();
-        for (root, below) in under {
+        for piece in pieces {
             if paging && page_room == 0 {
                 page_more = true;
                 break;
@@ -7291,11 +8018,11 @@ async fn collect_model_records(
             // Durable reads never hydrate kv-mem.  A resident receipt is a complete
             // newer root snapshot and shadows the RocksDB root; cold roots continue
             // to be served directly by RocksDB.
-            let memory_overlay = store.receipt(scope, *root).is_some();
-            memory_overlay_used |= memory_overlay;
+            if let Some(root) = piece.projection_root() {
+                memory_overlay_used |= store.receipt(scope, root).is_some();
+            }
             if paging {
-                let (window, read) =
-                    load_model_record_window(*root, *below, page_skip, page_room).await?;
+                let (window, read) = load_model_record_window(piece, page_skip, page_room).await?;
                 db_reads.add(read);
                 page_accounted += window.skip_consumed + window.rows.len();
                 page_skip = page_skip.saturating_sub(window.skip_consumed);
@@ -7310,18 +8037,30 @@ async fn collect_model_records(
             }
             // 每条记录 = `GeomInstQuery` 原形 + 隐式管身才有的 `tube{ordinal, from, to}`（spec §4.5，方案 B T2）：
             // 与树路由 `tubes=1` 的直段同一身份四元组，前端据此把直段行对上场景对象。
-            match below {
-                Some(node) => records.extend(
+            match piece {
+                RecordRead::UnderNode { root, node } => records.extend(
                     crate::fast_model::model_record_reader::overlay_records_under_node(
                         store, *root, *node,
                     )
                     .map_err(ApiError::from_domain)?,
                 ),
-                None => {
+                RecordRead::Root(root) => {
                     let refno = RefnoEnum::from(RefU64::from_two_nums(root.word0, root.word1));
                     // 冷读优先走只读连接池；池子没开、借不到、读失败都退回共享连接（`model_read_pool`）。
                     let (rows, read) =
                         crate::fast_model::model_read_pool::model_records_of_root(refno)
+                            .await
+                            .map_err(ApiError::from_domain)?;
+                    db_reads.add(read);
+                    records.extend(rows);
+                }
+                RecordRead::DurableOutside { node, shadowed } => {
+                    let refno = RefnoEnum::from(RefU64::from_two_nums(node.word0, node.word1));
+                    let shadowed = crate::fast_model::model_record_reader::ShadowedRoots::new(
+                        shadowed.iter().copied(),
+                    );
+                    let (rows, read) =
+                        crate::fast_model::model_read_pool::model_records_outside(refno, &shadowed)
                             .await
                             .map_err(ApiError::from_domain)?;
                     db_reads.add(read);
@@ -7335,21 +8074,17 @@ async fn collect_model_records(
         }
     }
     let returned = page_rows.len();
-    let ready_page = page.map(|(cursor, _limit)| {
-        RecordsPage {
-            items: page_rows,
-            total: if page_more { page_accounted + 1 } else { page_accounted },
-            next_cursor: page_more.then_some(cursor + returned),
-            per_root_total: Vec::new(),
-        }
+    let ready_page = page.map(|(cursor, _limit)| RecordsPage {
+        items: page_rows,
+        total: if page_more {
+            page_accounted + 1
+        } else {
+            page_accounted
+        },
+        next_cursor: page_more.then_some(cursor + returned),
+        per_root_total: Vec::new(),
     });
-    let source = if route.is_database() && memory_overlay_used {
-        "rocksdb+memory-overlay"
-    } else if !durable_fallback_roots.is_empty() {
-        "model-memory+rocksdb-fallback"
-    } else {
-        route.source.records_source_label()
-    };
+    let source = records_source_label(route, memory_overlay_used, &durable_fallback_roots);
     let incomplete_roots = if route.is_database()
         || !crate::data_interface::model_read_route::publication_policy(true).uses_process_store()
     {
@@ -7362,7 +8097,7 @@ async fn collect_model_records(
         // 按展开后的生成根逐根对账：祖先 / 叶子请求下报的是**哪一根**没发布完，不是请求的节点本身。
         expanded_roots
             .iter()
-            .flat_map(|(_, under)| under.iter().map(|(root, _)| *root))
+            .flat_map(|(_, pieces)| pieces.iter().filter_map(RecordRead::projection_root))
             .filter_map(|root| {
                 let receipt = store.receipt(scope, root)?;
                 let complete = (!room_required || room_generation.is_some())
@@ -7387,9 +8122,103 @@ async fn collect_model_records(
     })
 }
 
+/// `/model/records` 把一个请求节点展开成的一次读（[`expand_requested_roots`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RecordRead {
+    /// 整根：投影里有回执就读投影，否则冷读库。库路由、精确根、整个回读库都是它。
+    Root(e3d_io::refno::RefNo),
+    /// 投影里 `root` 这一根名下、`node` 以下的记录（节点在一个有回执的根里面）。
+    UnderNode {
+        root: e3d_io::refno::RefNo,
+        node: e3d_io::refno::RefNo,
+    },
+    /// 库上 `node` 名下、不在 `shadowed` 这些根名下的行（GitHub #407）。`shadowed` 是节点名下有回执的根，它们的记录
+    /// 由紧跟在后面的几个 [`RecordRead::Root`] 读投影带出来：两边按同一份清单分，每条记录恰好一遍。
+    DurableOutside {
+        node: e3d_io::refno::RefNo,
+        shadowed: Vec<e3d_io::refno::RefNo>,
+    },
+}
+
+impl RecordRead {
+    /// 这一次读算在投影的哪一根头上（来源标签、逐根对账用）；只读库的那一种没有。
+    fn projection_root(&self) -> Option<e3d_io::refno::RefNo> {
+        match self {
+            Self::Root(root) | Self::UnderNode { root, .. } => Some(*root),
+            Self::DurableOutside { .. } => None,
+        }
+    }
+}
+
+/// 每个请求节点展成要做的几次读（[`RecordRead`]），连同回读过 durable 的那些请求节点的名字。
+/// 投影查询以闭包传入（生产传 `ModelMemoryStore`），判据只看 `route`。
+///
+/// 内存路由上按这个顺序看（GitHub #407 调过）：
+///
+/// 1. 节点自己有回执：读这一根。
+/// 2. 节点在一个有回执的根**里面**：读那一根里它名下的记录。这一条排在「名下的根」前面——那一根的快照已经是它
+///    名下的全部，再往下找只会拿到一部分，或者把整根拿回来。
+/// 3. 其余（节点在根之上，或者投影里与它无关）：名下最外层的有回执的根逐根读投影；路由允许回读时，这些根以外的
+///    部分再读库上的行（一根有回执的都没有，就是整个回读），并点名这个节点。此前只要名下有一根有回执就不再看库，
+///    没有回执的根整个不见。
+fn expand_requested_roots(
+    route: &crate::data_interface::model_read_route::ModelReadRoute,
+    roots: &[String],
+    parsed_roots: &[e3d_io::refno::RefNo],
+    has_receipt: impl Fn(e3d_io::refno::RefNo) -> bool,
+    receipt_roots_under: impl Fn(e3d_io::refno::RefNo) -> Vec<e3d_io::refno::RefNo>,
+    receipt_root_above: impl Fn(e3d_io::refno::RefNo) -> Option<e3d_io::refno::RefNo>,
+) -> (Vec<(String, Vec<RecordRead>)>, Vec<String>) {
+    let durable_fallback = route.allows_durable_fallback();
+    let mut durable_fallback_roots: Vec<String> = Vec::new();
+    let mut expanded_roots = Vec::with_capacity(roots.len());
+    for (name, root) in roots.iter().zip(parsed_roots) {
+        let pieces = if route.is_database() || has_receipt(*root) {
+            vec![RecordRead::Root(*root)]
+        } else if let Some(generation_root) = receipt_root_above(*root) {
+            vec![RecordRead::UnderNode {
+                root: generation_root,
+                node: *root,
+            }]
+        } else {
+            let under = receipt_roots_under(*root);
+            let mut pieces = Vec::with_capacity(under.len() + 1);
+            if durable_fallback {
+                durable_fallback_roots.push(name.clone());
+                pieces.push(if under.is_empty() {
+                    RecordRead::Root(*root)
+                } else {
+                    RecordRead::DurableOutside {
+                        node: *root,
+                        shadowed: under.clone(),
+                    }
+                });
+            }
+            pieces.extend(under.into_iter().map(RecordRead::Root));
+            pieces
+        };
+        expanded_roots.push((name.clone(), pieces));
+    }
+    (expanded_roots, durable_fallback_roots)
+}
+
+/// `/model/records` 回执的 `source` 一格。
+fn records_source_label(
+    route: &crate::data_interface::model_read_route::ModelReadRoute,
+    memory_overlay_used: bool,
+    durable_fallback_roots: &[String],
+) -> &'static str {
+    if route.is_database() && memory_overlay_used {
+        "rocksdb+memory-overlay"
+    } else if !durable_fallback_roots.is_empty() {
+        "model-memory+rocksdb-fallback"
+    } else {
+        route.source.records_source_label()
+    }
+}
+
 async fn load_model_record_window(
-    root: e3d_io::refno::RefNo,
-    below: Option<e3d_io::refno::RefNo>,
+    piece: &RecordRead,
     skip: usize,
     limit: usize,
 ) -> Result<
@@ -7399,25 +8228,43 @@ async fn load_model_record_window(
     ),
     ApiError,
 > {
-    if let Some(node) = below {
-        let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
-        let records = crate::fast_model::model_record_reader::overlay_records_under_node(
-            store, root, node,
-        )
-        .map_err(ApiError::from_domain)?;
-        return Ok((
-            crate::fast_model::model_record_reader::slice_model_records(records, skip, limit),
-            crate::fast_model::model_read_pool::ReadReport {
-                via: crate::fast_model::model_read_pool::ReadVia::Memory,
-                waited: Duration::ZERO,
-            },
-        ));
+    let refno_of = |node: &e3d_io::refno::RefNo| {
+        RefnoEnum::from(RefU64::from_two_nums(node.word0, node.word1))
+    };
+    match piece {
+        RecordRead::UnderNode { root, node } => {
+            let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
+            let records = crate::fast_model::model_record_reader::overlay_records_under_node(
+                store, *root, *node,
+            )
+            .map_err(ApiError::from_domain)?;
+            Ok((
+                crate::fast_model::model_record_reader::slice_model_records(records, skip, limit),
+                crate::fast_model::model_read_pool::ReadReport {
+                    via: crate::fast_model::model_read_pool::ReadVia::Memory,
+                    waited: Duration::ZERO,
+                },
+            ))
+        }
+        // 冷读优先走只读连接池，规则同 `collect_model_records` 里整根那一路。
+        RecordRead::Root(root) => {
+            let refno = refno_of(root);
+            crate::fast_model::model_read_pool::model_records_window(refno, skip, limit)
+                .await
+                .map_err(ApiError::from_domain)
+        }
+        RecordRead::DurableOutside { node, shadowed } => {
+            let refno = refno_of(node);
+            let shadowed = crate::fast_model::model_record_reader::ShadowedRoots::new(
+                shadowed.iter().copied(),
+            );
+            crate::fast_model::model_read_pool::model_records_outside_window(
+                refno, &shadowed, skip, limit,
+            )
+            .await
+            .map_err(ApiError::from_domain)
+        }
     }
-    let refno = RefnoEnum::from(RefU64::from_two_nums(root.word0, root.word1));
-    // 冷读优先走只读连接池，规则同 `collect_model_records` 里整根那一路。
-    crate::fast_model::model_read_pool::model_records_window(refno, skip, limit)
-        .await
-        .map_err(ApiError::from_domain)
 }
 
 /// `/model/records` 的单根是分组（GPWL / GPSET）时的取数（服务端展开）：分组不拥有模型，记录取它管到的
@@ -8536,6 +9383,9 @@ mod tests {
             .0;
         assert!(reads.contains("model_read_pool::model_records_of_root(refno)"));
         assert!(reads.contains("model_read_pool::model_records_window(refno, skip, limit)"));
+        // 库上让开有回执的根之后余下的那一部分（GitHub #407）同样经连接池。
+        assert!(reads.contains("model_read_pool::model_records_outside(refno, &shadowed)"));
+        assert!(reads.contains("model_read_pool::model_records_outside_window("));
         assert!(
             !reads.contains("&aios_core::SUL_DB"),
             "冷读用哪条连接由 model_read_pool 定: {reads}"
@@ -8967,6 +9817,7 @@ mod tests {
         let capabilities = model_capabilities();
         assert_eq!(capabilities["dbnum_model_ensure"], true);
         assert_eq!(capabilities["dbnum_model_ready_roots"], true);
+        assert_eq!(capabilities["model_lines"], true);
         assert_eq!(
             capabilities["model_records_batch_max_roots"],
             MAX_MODEL_RECORDS_ROOTS
@@ -9349,38 +10200,243 @@ mod tests {
         );
     }
 
-    /// GitHub #74 第 1 点：「模型落后」那档按根回读 durable——投影里本身、名下、头上都没有回执的根才回读，
-    /// 点名进 `durable_fallback_roots`，来源标 `model-memory+rocksdb-fallback`。能不能回读只看路由判据。
+    /// GitHub #74 第 1 点：「模型落后」那档按根回读 durable，点名进 `durable_fallback_roots`，来源标
+    /// `model-memory+rocksdb-fallback`。能不能回读只看路由判据。
+    ///
+    /// GitHub #407：回读不再限于「本身、名下、头上都没有回执」的节点——节点名下只有一部分根有回执时，有回执的根读投影，
+    /// 其余的读库上的行，这个节点同样点名。
     #[test]
     fn lagging_model_records_fall_back_to_durable_rows_per_root() {
+        use crate::data_interface::model_read_route::{
+            MemoryReason, ModelReadRoute, ModelReadSource,
+        };
+        use e3d_io::refno::RefNo;
+
+        let rn = |word1: u32| RefNo::new(24383, word1);
+        let route = |source, reason| ModelReadRoute {
+            dbnum: 7330,
+            source,
+            reason,
+        };
+        // 投影里：997 自己有回执；ZONE 900 名下有 997 / 998 两根；1013 落在 997 之下；1001 哪儿都没有。
+        let has_receipt = |root: RefNo| root == rn(997) || root == rn(998);
+        let under = |root: RefNo| {
+            if root == rn(900) {
+                vec![rn(997), rn(998)]
+            } else {
+                Vec::new()
+            }
+        };
+        let above = |root: RefNo| (root == rn(1013)).then_some(rn(997));
+        let names: Vec<String> = ["24383/997", "24383/900", "24383/1013", "24383/1001"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let parsed = [rn(997), rn(900), rn(1013), rn(1001)];
+
+        let lagging = route(ModelReadSource::Memory, Some(MemoryReason::ModelLagging));
+        let (expanded, fallback) =
+            expand_requested_roots(&lagging, &names, &parsed, has_receipt, under, above);
+        assert_eq!(
+            expanded,
+            vec![
+                ("24383/997".to_string(), vec![RecordRead::Root(rn(997))]),
+                (
+                    "24383/900".to_string(),
+                    vec![
+                        RecordRead::DurableOutside {
+                            node: rn(900),
+                            shadowed: vec![rn(997), rn(998)],
+                        },
+                        RecordRead::Root(rn(997)),
+                        RecordRead::Root(rn(998)),
+                    ]
+                ),
+                (
+                    "24383/1013".to_string(),
+                    vec![RecordRead::UnderNode {
+                        root: rn(997),
+                        node: rn(1013),
+                    }]
+                ),
+                ("24383/1001".to_string(), vec![RecordRead::Root(rn(1001))]),
+            ],
+            "有回执的照读投影；ZONE 名下有回执的两根读投影、其余的读库上让开这两根之后的行；投影里与它无关的根整个回读"
+        );
+        assert_eq!(
+            fallback,
+            vec!["24383/900".to_string(), "24383/1001".to_string()],
+            "点名读过库的请求节点：整个回读的，和只回读了一部分的"
+        );
+        assert_eq!(
+            records_source_label(&lagging, false, &fallback),
+            "model-memory+rocksdb-fallback"
+        );
+        // 「任务在飞」「基线没落」两档同样允许回读，展开与「模型落后」逐项相同。
+        for reason in [
+            MemoryReason::InitializationPublishing,
+            MemoryReason::DataWatermarkUnestablished,
+        ] {
+            let other = route(ModelReadSource::Memory, Some(reason));
+            assert_eq!(
+                expand_requested_roots(&other, &names, &parsed, has_receipt, under, above),
+                (expanded.clone(), fallback.clone()),
+                "{reason:?}"
+            );
+        }
+
+        // 读透的库从来不是权威：同样没有回执，也只能回空、不回读；ZONE 名下只读有回执的根。
+        let read_through = route(ModelReadSource::Memory, Some(MemoryReason::ReadThrough));
+        let (expanded, fallback) =
+            expand_requested_roots(&read_through, &names, &parsed, has_receipt, under, above);
+        assert_eq!(
+            expanded[1],
+            (
+                "24383/900".to_string(),
+                vec![RecordRead::Root(rn(997)), RecordRead::Root(rn(998))]
+            )
+        );
+        assert_eq!(expanded[3], ("24383/1001".to_string(), Vec::new()));
+        assert!(fallback.is_empty());
+        assert_eq!(
+            records_source_label(&read_through, false, &fallback),
+            "model-memory"
+        );
+
+        // 库路由本来就读库：每根原样读，谈不上回读。
+        let database = route(ModelReadSource::Database, None);
+        let (expanded, fallback) =
+            expand_requested_roots(&database, &names, &parsed, has_receipt, under, above);
+        assert!(expanded
+            .iter()
+            .zip(parsed)
+            .all(|((_, pieces), root)| pieces == &vec![RecordRead::Root(root)]));
+        assert!(fallback.is_empty());
+        assert_eq!(
+            records_source_label(&database, false, &fallback),
+            "model-database"
+        );
+        assert_eq!(
+            records_source_label(&database, true, &fallback),
+            "rocksdb+memory-overlay"
+        );
+
+        // handler 走的就是这两个函数，回执里点名回读的根。
         let source = include_str!("handlers.rs");
         let body = source
-            .split_once("pub async fn model_records(")
-            .expect("records handler must exist")
+            .split_once("async fn collect_model_records(")
+            .expect("collect_model_records must exist")
             .1
-            .split_once("mod tests {")
-            .expect("records handler end marker")
+            .split_once("fn expand_requested_roots(")
+            .expect("collect_model_records end marker")
             .0;
-        let gate = body
-            .find("let durable_fallback = route.allows_durable_fallback();")
-            .expect("回读与否只看 model_read_route");
-        let under = body
-            .find("store.receipt_roots_under(scope, *root)")
-            .expect("名下");
-        let above = body
-            .find("store.receipt_root_above(scope, *root)")
-            .expect("头上");
-        let fallback = body
-            .find("durable_fallback_roots.push(name.clone());")
-            .expect("回读的根点名");
-        let label = body
-            .find("\"model-memory+rocksdb-fallback\"")
-            .expect("回读有自己的来源标签");
-        assert!(
-            gate < under && under < above && above < fallback && fallback < label,
-            "投影里本身、名下、头上都没有回执，才轮到回读"
+        assert!(body.contains("expand_requested_roots("), "{body}");
+        assert!(body.contains("records_source_label(route, memory_overlay_used, &durable_fallback_roots)"));
+        assert!(source.contains("\"durable_fallback_roots\": durable_fallback_roots"));
+        // 库上余下的那一部分，整读与按页读都走让开有回执的根的那两个读函数（GitHub #407）。
+        assert!(body.contains("model_read_pool::model_records_outside(refno, &shadowed)"));
+        assert!(source.contains("model_read_pool::model_records_outside_window("));
+    }
+
+    /// GitHub #407：节点在一个有回执的根里面时，读那一根里它名下的记录——先看头上，再看名下。顺序反过来的时候，
+    /// 投影只要把这一根列成「在节点名下」（根的第一条记录正好落在节点以下），回的就是整根；节点里面还嵌着有回执的
+    /// 根时，回的则只是那几根。
+    #[test]
+    fn a_node_inside_a_receipted_root_reads_only_what_is_under_it() {
+        use crate::data_interface::model_read_route::{
+            MemoryReason, ModelReadRoute, ModelReadSource,
+        };
+        use e3d_io::refno::RefNo;
+
+        let rn = |word1: u32| RefNo::new(23714, word1);
+        // 804 是有回执的外层根，812 是它里面的节点。投影对「812 名下有哪些根」答了点东西（改之前答的是 804 自己）。
+        let has_receipt = |root: RefNo| root == rn(804);
+        let under = |root: RefNo| {
+            if root == rn(812) {
+                vec![rn(804)]
+            } else {
+                Vec::new()
+            }
+        };
+        let above = |root: RefNo| (root == rn(812)).then_some(rn(804));
+        let names = vec!["23714/812".to_string()];
+        let parsed = [rn(812)];
+        for reason in [
+            MemoryReason::ModelLagging,
+            MemoryReason::InitializationPublishing,
+            MemoryReason::DataWatermarkUnestablished,
+            MemoryReason::ReadThrough,
+        ] {
+            let route = ModelReadRoute {
+                dbnum: 7330,
+                source: ModelReadSource::Memory,
+                reason: Some(reason),
+            };
+            let (expanded, fallback) =
+                expand_requested_roots(&route, &names, &parsed, has_receipt, under, above);
+            assert_eq!(
+                expanded,
+                vec![(
+                    "23714/812".to_string(),
+                    vec![RecordRead::UnderNode {
+                        root: rn(804),
+                        node: rn(812),
+                    }]
+                )],
+                "{reason:?}"
+            );
+            assert!(fallback.is_empty(), "那一根的快照是完整的，不用回读：{reason:?}");
+        }
+    }
+
+    /// GitHub #407：允许回读的内存路由上，节点名下只有一部分根有回执时，读库的那一半排在前面、让开的正是随后逐根读投影的
+    /// 那几根——两边按同一份清单分，每条记录恰好一遍；一根有回执的都没有时仍是整个回读（整根冷读）。
+    #[test]
+    fn a_node_with_some_receipted_roots_reads_the_rest_from_durable_rows() {
+        use crate::data_interface::model_read_route::{
+            MemoryReason, ModelReadRoute, ModelReadSource,
+        };
+        use e3d_io::refno::RefNo;
+
+        let rn = |word1: u32| RefNo::new(23714, word1);
+        let lagging = ModelReadRoute {
+            dbnum: 7330,
+            source: ModelReadSource::Memory,
+            reason: Some(MemoryReason::ModelLagging),
+        };
+        // SITE 1 名下只有 804 有回执；ZONE 2 名下一根有回执的都没有。
+        let has_receipt = |root: RefNo| root == rn(804);
+        let under = |root: RefNo| {
+            if root == rn(1) {
+                vec![rn(804)]
+            } else {
+                Vec::new()
+            }
+        };
+        let above = |_: RefNo| None;
+        let names: Vec<String> = ["23714/1", "23714/2"].into_iter().map(String::from).collect();
+        let (expanded, fallback) =
+            expand_requested_roots(&lagging, &names, &[rn(1), rn(2)], has_receipt, under, above);
+        assert_eq!(
+            expanded,
+            vec![
+                (
+                    "23714/1".to_string(),
+                    vec![
+                        RecordRead::DurableOutside {
+                            node: rn(1),
+                            shadowed: vec![rn(804)],
+                        },
+                        RecordRead::Root(rn(804)),
+                    ]
+                ),
+                ("23714/2".to_string(), vec![RecordRead::Root(rn(2))]),
+            ]
         );
-        assert!(body.contains("\"durable_fallback_roots\": durable_fallback_roots"));
+        assert_eq!(fallback, names, "两个节点都读过库");
+        // 只读库的那一种不算在投影的哪一根头上：逐根对账与「用没用到投影」不看它。
+        assert_eq!(expanded[0].1[0].projection_root(), None);
+        assert_eq!(expanded[0].1[1].projection_root(), Some(rn(804)));
     }
 
     /// 分组（GPWL / GPSET）只登记成员、不拥有模型：清理与 `force` 重新生成对它回 422 `group_scope`，
@@ -9576,13 +10632,16 @@ mod tests {
 
     impl ContractScope {
         fn with_text(mut self, attr_hash: u32, text: &str, refnos: &[RefU64]) -> Self {
-            self.texts
-                .insert((attr_hash, text.to_string()), refnos.iter().copied().collect());
+            self.texts.insert(
+                (attr_hash, text.to_string()),
+                refnos.iter().copied().collect(),
+            );
             self
         }
 
         fn with_noun(mut self, noun_hash: u32, refnos: &[RefU64]) -> Self {
-            self.nouns.insert(noun_hash, refnos.iter().copied().collect());
+            self.nouns
+                .insert(noun_hash, refnos.iter().copied().collect());
             self
         }
     }
@@ -9731,14 +10790,16 @@ mod tests {
         assert_group_contract("tree-children-resolved-gpset.json", &body);
     }
 
-    /// VAL-CONTRACT-004：开关**关**时的基准必须与现有 `tree-children-resolved-gpset.json` 逐字相同。
+    /// VAL-CONTRACT-004：开关**显式关闭**时的基准必须与现有 `tree-children-resolved-gpset.json` 逐字相同。
     ///
-    /// 这条不是重复上一用例，而是钉住「开关关 = 逐字不变」这个不变量：驱动的是**带规则**的
-    /// 夹具（GPSET 2/11 上有非空 `SCOSEL`、求值域也给了），只有开关是关的。若哪天判据顺序
-    /// 被改动（比如开关判据被挪到读规则之后），这一条会立刻变红。
+    /// 这条不是重复上一用例，而是钉住「显式关闭 = 旧口径逐字不变」：驱动的是**带规则**的
+    /// 夹具（GPSET 2/11 上有非空 `SCOSEL`、求值域也给了），进程默认已是开，这里用
+    /// `GroupScoselOverride::set(false)` 把开关摁关。若哪天判据顺序被改动（比如开关判据被挪到
+    /// 读规则之后），这一条会立刻变红。
     ///
     /// 两份基准文件内容相同是**有意为之**：`tree-children-resolved-gpset-switch-off.json`
     /// 与 `tree-children-resolved-gpset.json` 逐字相同，差异只在文件名与它背后的场景。
+    /// 开关关的那份仍是「显式关闭」的基准，字节不因默认改成开而改。
     #[test]
     fn resolved_children_with_the_switch_off_match_the_group_contract_word_for_word() {
         use crate::data_interface::group_membership::{
@@ -9749,7 +10810,7 @@ mod tests {
         let gpset = r(2, 11);
         let scope = group_contract_rule_scope();
 
-        // 开关关：即使夹具带规则、即使传了 scope，也不许追加规则成员。
+        // 显式关闭：即使夹具带规则、即使传了 scope，也不许追加规则成员。默认开，不能靠进程缺省。
         let body = {
             let _off = crate::options::GroupScoselOverride::set(false);
             let resolved =
@@ -9758,11 +10819,11 @@ mod tests {
             assert_eq!(
                 resolved,
                 resolved_members_on(&group_contract_store(), gpset).unwrap(),
-                "开关关时必须与纯存储成员解析逐字相同（多一个规则成员就说明判据顺序错了）"
+                "显式关闭时必须与纯存储成员解析逐字相同（多一个规则成员就说明判据顺序错了）"
             );
             assert!(
                 resolved.members.iter().all(|member| !member.is_rule()),
-                "开关关时不许出现规则成员：{:?}",
+                "显式关闭时不许出现规则成员：{:?}",
                 resolved.members
             );
             resolved_children_body(gpset, &contract_layer(resolved), group_contract_dbnum).unwrap()
@@ -9771,8 +10832,8 @@ mod tests {
         assert_group_contract("tree-children-resolved-gpset-switch-off.json", &body);
 
         // 两份基准必须逐字相同（除文件名）——VAL-CONTRACT-004 的判定就是这条。
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/group-contract");
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/group-contract");
         let read = |name: &str| {
             std::fs::read_to_string(dir.join(name))
                 .unwrap_or_else(|error| panic!("{name}: {error}"))
@@ -9781,7 +10842,7 @@ mod tests {
         assert_eq!(
             read("tree-children-resolved-gpset-switch-off.json"),
             read("tree-children-resolved-gpset.json"),
-            "开关关的基准必须与现有分组契约基准逐字相同"
+            "显式关闭的基准必须与现有分组契约基准逐字相同"
         );
     }
 
@@ -9818,8 +10879,8 @@ mod tests {
             "规则只应命中 ZONE 1/8（1/3 虽是 ZONE 但 DESC 不匹配，交集把它筛掉）"
         );
 
-        let body = resolved_children_body(gpset, &contract_layer(resolved), group_contract_dbnum)
-            .unwrap();
+        let body =
+            resolved_children_body(gpset, &contract_layer(resolved), group_contract_dbnum).unwrap();
 
         // 规则行的三键：`via` 必须在且为 null，`secondary: true`，`rule: true`。
         let rule_row = body["nodes"]
@@ -9901,10 +10962,7 @@ mod tests {
         assert_eq!(nodes[1]["rule"], json!(false), "{}", nodes[1]);
 
         assert!(
-            nodes[2]
-                .as_object()
-                .unwrap()
-                .contains_key("via"),
+            nodes[2].as_object().unwrap().contains_key("via"),
             "规则成员的 via 键必须出现（值为 null，不是省略）：{}",
             nodes[2]
         );
@@ -9997,7 +11055,9 @@ mod tests {
             (desc_attribute_hash(), "AREA01PIPE".to_string()),
             [r(1, 3)].into_iter().collect(),
         );
-        scope.nouns.insert(ZONE_HASH, [r(1, 3)].into_iter().collect());
+        scope
+            .nouns
+            .insert(ZONE_HASH, [r(1, 3)].into_iter().collect());
 
         let _on = crate::options::GroupScoselOverride::set(true);
         let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
@@ -10056,6 +11116,113 @@ mod tests {
             "{body}"
         );
         assert_group_contract("tree-ancestors-secondary-parents.json", &body);
+    }
+
+    /// 规则反查行要能和显式 GPITEM 分开：`rule: true`，`via` 键在且为 null。
+    /// 显式行不增加 `rule` 键。
+    #[test]
+    fn a_rule_hit_secondary_parent_sets_rule_and_keeps_via_null() {
+        use crate::data_interface::group_membership::fake_store::FakeStore;
+        use crate::data_interface::group_membership::GroupIndex;
+        use crate::data_interface::scosel::{
+            ATTR_TYPE_TEXT, AttributeWrt, IdExpr, Scosel, ScoselExpr, ScoselRule, encode,
+        };
+        use crate::data_interface::scosel_eval::{ScoselScope, desc_attribute_hash};
+
+        #[derive(Default)]
+        struct FixtureScope {
+            texts: std::collections::HashMap<(u32, String), std::collections::HashSet<RefU64>>,
+            nouns: std::collections::HashMap<u32, std::collections::HashSet<RefU64>>,
+        }
+        impl ScoselScope for FixtureScope {
+            fn refnos_with_attr_text(
+                &self,
+                attr_hash: u32,
+                text: &str,
+            ) -> std::collections::HashSet<RefU64> {
+                self.texts
+                    .get(&(attr_hash, text.to_string()))
+                    .cloned()
+                    .unwrap_or_default()
+            }
+            fn refnos_of_noun(&self, noun_hash: u32) -> std::collections::HashSet<RefU64> {
+                self.nouns.get(&noun_hash).cloned().unwrap_or_default()
+            }
+        }
+
+        const ZONE_HASH: u32 = 640_493;
+        let r = RefU64::from_two_nums;
+        let mut store = FakeStore::default();
+        store.add(r(2, 1), "WORL", &[r(2, 10)]);
+        store.add(r(2, 10), "GPWL", &[r(2, 11)]);
+        // 显式 GPITEM 2/12 → BRAN 1/4；规则另命中 ZONE 1/3。
+        store.add(r(2, 11), "GPSET", &[r(2, 12)]);
+        store.item(r(2, 12), Some(r(1, 4)));
+        store.add(r(1, 3), "ZONE", &[]);
+        store.add(r(1, 4), "BRAN", &[]);
+        let rule = Scosel {
+            classes: Vec::new(),
+            rules: vec![ScoselRule {
+                class_noun: ZONE_HASH,
+                filter: ScoselExpr::StrEq(
+                    Box::new(ScoselExpr::Attr {
+                        attr_type: ATTR_TYPE_TEXT,
+                        hash: desc_attribute_hash(),
+                        start_subscript: 1,
+                        end_subscript: 120,
+                        int_qualifier: 0,
+                        of: Some(IdExpr {
+                            words: vec![2, ZONE_HASH as i32, 6],
+                        }),
+                        wrt: AttributeWrt::None,
+                    }),
+                    Box::new(ScoselExpr::Text("AREA01PIPE".into())),
+                ),
+            }],
+        };
+        store.scosel(r(2, 11), &encode(&rule));
+        let mut scope = FixtureScope::default();
+        scope.texts.insert(
+            (desc_attribute_hash(), "AREA01PIPE".to_string()),
+            [r(1, 3)].into_iter().collect(),
+        );
+        scope
+            .nouns
+            .insert(ZONE_HASH, [r(1, 3)].into_iter().collect());
+
+        let _on = crate::options::GroupScoselOverride::set(true);
+        let index = GroupIndex::build_with_scope(&store, &[r(2, 1)], Some(&scope)).unwrap();
+        let chain: Vec<RefnoEnum> = [r(1, 4), r(1, 3)]
+            .into_iter()
+            .map(RefnoEnum::from)
+            .collect();
+        let rows = tree_secondary_parents(
+            &chain,
+            |refno| Ok(index.parents_of(refno).to_vec()),
+            |group| (group == r(2, 11)).then(|| "/GROUP-PUMPS".to_string()),
+        )
+        .expect("反查表应可用");
+        assert_eq!(rows.len(), 2, "{rows:?}");
+
+        let explicit = &rows[0];
+        assert_eq!(explicit["member"], json!("1_4"));
+        assert_eq!(explicit["via"], json!("2_12"));
+        assert_eq!(explicit["group"], json!("2_11"));
+        assert_eq!(explicit["group_noun"], json!("GPSET"));
+        assert!(
+            !explicit.as_object().unwrap().contains_key("rule"),
+            "显式成员不增加 rule 键：{explicit}"
+        );
+
+        let rule_row = &rows[1];
+        assert_eq!(rule_row["member"], json!("1_3"));
+        assert!(
+            rule_row.as_object().unwrap().contains_key("via"),
+            "规则反查的 via 键必须出现：{rule_row}"
+        );
+        assert_eq!(rule_row["via"], Value::Null, "{rule_row}");
+        assert_eq!(rule_row["rule"], json!(true), "{rule_row}");
+        assert_eq!(rule_row["group_name"], json!("/GROUP-PUMPS"));
     }
 
     #[test]
@@ -11338,8 +12505,9 @@ mod tests {
     // ```
     //
     // **必须 `--test-threads=1`**：开关用进程级静态量（`GroupScoselOverride`），与要求
-    // 「29 个 GPSET 全部 resolved=0」的既有真库测试并发会互相干扰（见
-    // `data_interface::direct_tree::lazy_live_tests` 里那条的注释）。
+    // 「28 个 GPSET 全部 resolved=0」的既有真库测试并发会互相干扰（见
+    // `data_interface::direct_tree::lazy_live_tests` 里那条的注释；那条显式关闭开关，
+    // 进程默认已是开）。
 
     /// E3D 侧的真值夹具：27 条规则组的 `Q ATT` 原文、`Q ALL` 成员名、成员 refno。
     ///
@@ -11536,8 +12704,7 @@ mod tests {
         parent: RefU64,
     ) -> Value {
         let layer = service.resolved_children(parent).expect("解析一层");
-        resolved_children_body(parent, &layer, |refno| service.dbnum_of(refno))
-            .expect("回执本体")
+        resolved_children_body(parent, &layer, |refno| service.dbnum_of(refno)).expect("回执本体")
     }
 
     /// 27 条规则组的名字 → refno（`library/scosel-semantics.md` §7 的样本夹具同一份数据）。
@@ -11773,7 +12940,10 @@ mod tests {
             let rust = rust_scosel_tuple(&words_of(name));
             eprintln!("{name}");
             eprintln!("  E3D 原文：{e3d_text}");
-            eprintln!("  E3D 四元组：noun={} attr={} op={} text={:?}", e3d.0, e3d.1, e3d.2, e3d.3);
+            eprintln!(
+                "  E3D 四元组：noun={} attr={} op={} text={:?}",
+                e3d.0, e3d.1, e3d.2, e3d.3
+            );
             eprintln!(
                 "  Rust 四元组：noun={} attr={} op={} text={:?}",
                 rust.0, rust.1, rust.2, rust.3
@@ -11953,5 +13123,45 @@ mod tests {
         if !was_pending {
             coordinator.settle_startup_rooms();
         }
+    }
+
+    #[test]
+    fn tree_and_search_requests_parse_source_and_map_db_tree_errors() {
+        let tree_default: TreeReq = serde_json::from_value(json!({})).expect("default TreeReq");
+        assert_eq!(tree_default.source, None);
+
+        let tree_db: TreeReq = serde_json::from_value(json!({ "source": "db" })).expect("db TreeReq");
+        assert_eq!(tree_db.source.as_deref(), Some("db"));
+
+        let search_db: SearchReq =
+            serde_json::from_value(json!({ "query": "PIPE", "source": "db" })).expect("db SearchReq");
+        assert_eq!(search_db.source.as_deref(), Some("db"));
+
+        let not_durable = ApiError::from_domain(
+            crate::data_interface::db_tree::DbTreeError::NotDurable.into(),
+        );
+        assert_eq!(not_durable.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(not_durable.code, "precondition");
+
+        let not_found = ApiError::from_domain(
+            crate::data_interface::db_tree::DbTreeError::NotFound(RefU64::from_two_nums(100, 1))
+                .into(),
+        );
+        assert_eq!(not_found.status, StatusCode::NOT_FOUND);
+        assert_eq!(not_found.code, "not_found");
+
+        let source = include_str!("handlers.rs");
+        let health = source
+            .split_once("pub async fn health(")
+            .expect("health exists")
+            .1
+            .split_once("pub async fn update_preview(")
+            .expect("health end exists")
+            .0;
+        assert_eq!(
+            health.matches("\"tree_sources\"").count(),
+            2,
+            "connected and disconnected health responses must both expose tree_sources"
+        );
     }
 }

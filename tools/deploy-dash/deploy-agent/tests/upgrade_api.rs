@@ -732,16 +732,33 @@ fn fake_stack_root_with(tag: &str, up_exit: i32, down_exit: i32) -> PathBuf {
         ),
     )
     .unwrap();
-    let script = format!(
-        "param([Parameter(Position=0)][string]$Command = 'help', [string]$Config = '', [switch]$NoInit)\r\n\
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "param([Parameter(Position=0)][string]$Command = 'help', [string]$Config = '', [switch]$NoInit)\r\n\
 Write-Output \"fake: $Command\"\r\n\
 $callLog = Join-Path $PSScriptRoot 'run\\stack-calls.log'\r\n\
 if (Test-Path -LiteralPath (Split-Path -Parent $callLog)) {{ Add-Content -LiteralPath $callLog -Value $Command }}\r\n\
 if ($Command -eq 'up') {{ Write-Output 'fake: starting services'; exit {up_exit} }}\r\n\
 if ($Command -eq 'down') {{ Write-Output 'fake: stopping services'; exit {down_exit} }}\r\n\
 exit 0\r\n"
-    );
-    std::fs::write(root.join("stack.ps1"), script).unwrap();
+        );
+        std::fs::write(root.join("stack.ps1"), script).unwrap();
+    }
+    #[cfg(not(windows))]
+    {
+        let script = format!(
+            "#!/usr/bin/env bash\n\
+cmd=\"${{1:-help}}\"\n\
+echo \"fake: $cmd\"\n\
+root=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n\
+if [[ -d \"$root/run\" ]]; then echo \"$cmd\" >> \"$root/run/stack-calls.log\"; fi\n\
+if [[ \"$cmd\" == \"up\" ]]; then echo 'fake: starting services'; exit {up_exit}; fi\n\
+if [[ \"$cmd\" == \"down\" ]]; then echo 'fake: stopping services'; exit {down_exit}; fi\n\
+exit 0\n"
+        );
+        std::fs::write(root.join("stack.sh"), script).unwrap();
+    }
     std::fs::write(root.join("stack.toml"), "[project]\nname = \"t\"\n").unwrap();
     root
 }
@@ -751,6 +768,7 @@ exit 0\r\n"
 /// 后端手上的活一行一条：问的时候读 `<根>\busy.txt`；`down` 读 `<根>\down-busy.txt`（没有就也读 `busy.txt`），
 /// 有活又没带 `-Force` 就照真脚本的样子拒停（退出码 6）。`stack-calls.log` 里记的命令带着 `-Force`。
 /// 脚本带 BOM：Windows PowerShell 5.1 才按 UTF-8 读里面的中文。
+#[cfg(windows)]
 fn fake_stack_root_with_busy(tag: &str, busy: &[&str]) -> PathBuf {
     let root = fake_stack_root(tag, false);
     std::fs::create_dir_all(root.join("run")).unwrap();
@@ -998,6 +1016,7 @@ async fn real_upgrade_whose_down_fails_starts_services_again_and_writes_history(
 }
 
 /// 交清单、传内容、下升级任务（把 `bin/aios-database.exe` 换成 `new_bytes`），等它结束，返回报告。
+#[cfg(windows)]
 async fn upgrade_backend_exe(root: &PathBuf, new_bytes: &[u8]) -> (AgentHandle, proto::UpgradeReport) {
     let key = UpgradeKey::generate().unwrap();
     upgrade_key::write_key(root, &key, false).unwrap();
@@ -1017,11 +1036,13 @@ async fn upgrade_backend_exe(root: &PathBuf, new_bytes: &[u8]) -> (AgentHandle, 
 }
 
 /// 代理跑过的 `up` / `down`（带着 `-Force`）。
+#[cfg(windows)]
 fn stack_calls(root: &Path) -> Vec<String> {
     let log = std::fs::read_to_string(root.join("run").join("stack-calls.log")).unwrap_or_default();
     log.lines().map(str::trim).filter(|l| l.starts_with("up") || l.starts_with("down")).map(String::from).collect()
 }
 
+#[cfg(windows)]
 #[tokio::test]
 async fn real_upgrade_with_only_queued_rows_in_a_paused_queue_stops_with_force() {
     // 2026-11-21 腾讯云：队列暂停着、里面排着一行，`stack down` 不带 -Force 就拒停（退出码 6），升级一次都成不了
@@ -1036,6 +1057,7 @@ async fn real_upgrade_with_only_queued_rows_in_a_paused_queue_stops_with_force()
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg(windows)]
 #[tokio::test]
 async fn real_upgrade_whose_down_refuses_stops_nothing_and_says_why() {
     // 问的时候后端还闲，轮到 `stack down` 时又接了活：它在动任何一个服务之前就拒停（退出码 6）。
@@ -1400,6 +1422,11 @@ async fn upgrade_agent_trial_fail_and_live_takeover_self_update() {
     let _ = cfg2;
     let running_exe = root.join("bin").join("deploy-agent-live.exe");
     std::fs::copy(&dev_bin, &running_exe).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&running_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     // 构造合法的 v2 PE（在末尾追加 8 字节 overlay 数据：保持 PE 可执行与 --self-test 有效，同时改变 sha256）
     let mut v2_bytes = std::fs::read(&dev_bin).unwrap();
@@ -1497,6 +1524,24 @@ async fn upgrade_agent_trial_fail_and_live_takeover_self_update() {
             ])
             .env_remove("PSModulePath")
             .output();
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(target) = std::fs::canonicalize(&running_exe) {
+            if let Ok(entries) = std::fs::read_dir("/proc") {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let pid = name.to_string_lossy();
+                    if pid.chars().all(|c| c.is_ascii_digit()) {
+                        if let Ok(exe) = std::fs::read_link(entry.path().join("exe")) {
+                            if exe == target {
+                                let _ = std::process::Command::new("kill").args(["-TERM", &pid]).output();
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     for _ in 0..10 {
         if std::fs::remove_dir_all(&root).is_ok() {

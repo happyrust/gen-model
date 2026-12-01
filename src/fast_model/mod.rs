@@ -4,10 +4,10 @@ pub mod attribute_diff;
 pub mod attribute_history;
 /// 实时历史计算的取消标志（`CancelToken` / `CancelOnDrop`）与 DFS 停止钩子。
 pub mod cancel;
-pub mod e3d_mesh_store;
-pub mod e3d_model_service;
 /// 持久库里一根的投影按需装回内存（刚体前移 / 单元增量的冷根）。不把整片作用域装进内存。
 pub(crate) mod durable_root_hydrate;
+pub mod e3d_mesh_store;
+pub mod e3d_model_service;
 /// 单个构件的模型版本表：同一条链、只认它自己，并排给所属单元那一列。
 pub mod element_versions;
 #[cfg(feature = "legacy_model")]
@@ -17,8 +17,12 @@ pub mod generator_identity;
 /// 只给历史用的生成输入缓存：键 `(dbnum, sesno, identity)`，不挤掉当前模型那份输入。
 pub mod historical_input;
 pub mod historical_model;
+/// `model_line` 分表：3D 线框按 `(root, kind, line_id)` 聚合落库的独立持久层（绝不进入 `inst_relate` / `tubi_relate`）。
+pub(crate) mod line_rows;
 /// 显示用粗精度网格（`lod1-v1/`，ADR-096）：按 L0 键命名的显示增强副本，标准图元按键预生成。
 pub mod mesh_lod1;
+/// `.mesh` 写出前的共面/重合面对消、同向去重与离群碎楔清理（GitHub #369）。
+pub mod mesh_coplanar_clean;
 pub(crate) mod model_artifact;
 pub mod model_db_adapter;
 /// 初始化直写的模型侧渲染（ADR-077 D4 / D5）：切片 → 逐根 SQL（Initial + 房间边 + UPSERT 回执）→ 按 8 MiB 装笔。
@@ -87,9 +91,15 @@ pub mod room_model;
 
 pub(crate) mod room_topology;
 
+pub(crate) mod room_load;
+
 pub(crate) mod room_resident;
 
 pub(crate) mod room_anchor_sync;
+
+pub(crate) mod room_reinit;
+
+pub(crate) mod pbs_rebuild;
 
 pub mod cal_model;
 
@@ -130,7 +140,6 @@ pub mod surface_clearance;
 
 /// 两条 BRAN 直管身之间的解析外表面净距（plant3d-web #61）。
 pub mod pipe_clearance;
-
 /// 三维模型规则校验引擎骨架与原语（GitHub #175/#176/#177）：表驱动规则 + BRAN 拓扑链 + 房间语义。
 pub mod rule_check;
 

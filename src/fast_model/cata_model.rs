@@ -5,6 +5,7 @@ use crate::data_interface::structs::PlantAxisMap;
 use crate::fast_model;
 use crate::fast_model::{SEND_INST_SIZE, get_generic_type, resolve_desi_comp, shared};
 use aios_core::consts::{CIVIL_TYPES, NGMR_OWN_TYPES};
+use aios_core::TransformExt;
 use aios_core::geometry::*;
 use aios_core::options::DbOption;
 use aios_core::parsed_data::CateGeomsInfo;
@@ -648,7 +649,7 @@ fn render_tubi_branch_replace(
     let mut relations = BTreeMap::new();
 
     for row in rows {
-        let transform_hash = gen_bytes_hash::<_, 64>(&row.transform);
+        let transform_hash = aios_core::gen_transform_hash(&row.transform);
         let transform_json = serde_json::to_string(&row.transform)?;
         transforms.insert(
             transform_hash,

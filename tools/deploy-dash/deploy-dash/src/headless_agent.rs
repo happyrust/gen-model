@@ -22,6 +22,10 @@ mod room_list;
 mod ui_layer;
 #[cfg(feature = "watch-driver")]
 mod watch;
+#[cfg(windows)]
+mod winsys;
+#[cfg(not(windows))]
+#[path = "winsys_unix.rs"]
 mod winsys;
 mod ui {
     pub mod format;
@@ -163,6 +167,9 @@ fn parse_args(raw: &[String]) -> Result<Option<ParsedArgs>, String> {
     Ok(Some(a))
 }
 
+/// 入口脚本的文件名：exe 旁边（或上一级）有它，那个目录就是离线包解开的目录。
+const ENTRY_SCRIPT: &str = if cfg!(windows) { "stack.ps1" } else { "stack.sh" };
+
 fn detect_stack_root(exe_dir: &Path) -> Option<PathBuf> {
     if let Ok(text) = std::fs::read_to_string(exe_dir.join("deploy-dash.real.toml"))
         && let Some(p) = text.lines().find_map(|l| {
@@ -173,10 +180,10 @@ fn detect_stack_root(exe_dir: &Path) -> Option<PathBuf> {
     {
         return Some(if p.is_relative() { exe_dir.join(p) } else { p });
     }
-    if exe_dir.join("stack.ps1").is_file() {
+    if exe_dir.join(ENTRY_SCRIPT).is_file() {
         return Some(exe_dir.to_path_buf());
     }
-    exe_dir.parent().filter(|p| p.join("stack.ps1").is_file()).map(Path::to_path_buf)
+    exe_dir.parent().filter(|p| p.join(ENTRY_SCRIPT).is_file()).map(Path::to_path_buf)
 }
 
 fn cleanup_old_exe() {
@@ -191,11 +198,16 @@ fn cleanup_old_exe() {
 }
 
 fn run() -> i32 {
-    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
-
     // 同面板 exe 的 `--agent`：被带 CREATE_NEW_PROCESS_GROUP 拉起时 Windows 设的「不理 Ctrl+C」会传给子孙，
     // stack.ps1 停数据库时发的 Ctrl+C 就没人理。恢复缺省处理，之后起的进程不再继承。
-    let ctrl_c_kept = if unsafe { SetConsoleCtrlHandler(None, 0) } != 0 { None } else { Some(std::io::Error::last_os_error()) };
+    #[cfg(windows)]
+    let ctrl_c_kept = {
+        use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+        if unsafe { SetConsoleCtrlHandler(None, 0) } != 0 { None } else { Some(std::io::Error::last_os_error()) }
+    };
+    // 别的系统上没有这回事：stack.sh 停数据库发的是 SIGINT，直接给到那一个进程。
+    #[cfg(not(windows))]
+    let ctrl_c_kept: Option<std::io::Error> = None;
 
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let args = match parse_args(&raw) {
@@ -265,7 +277,7 @@ fn run() -> i32 {
     }
 
     let Some(root) = args.root.clone().or_else(|| exe_dir.as_deref().and_then(detect_stack_root)) else {
-        eprintln!("要给 --root <离线包解开的目录>（或在旁边放 deploy-dash.real.toml / stack.ps1）\n{}", usage());
+        eprintln!("要给 --root <离线包解开的目录>（或在旁边放 deploy-dash.real.toml / {ENTRY_SCRIPT}）\n{}", usage());
         return 1;
     };
     let root = canonical_root(&root);
@@ -610,7 +622,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&sub).unwrap();
         assert!(detect_stack_root(&dir).is_none());
-        std::fs::write(dir.join("stack.ps1"), "# test").unwrap();
+        std::fs::write(dir.join(ENTRY_SCRIPT), "# test").unwrap();
         assert_eq!(detect_stack_root(&dir), Some(dir.clone()));
         assert_eq!(detect_stack_root(&sub), Some(dir.clone()));
         std::fs::write(sub.join("deploy-dash.real.toml"), "stack_root = \"..\"\n").unwrap();

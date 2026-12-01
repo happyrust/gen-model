@@ -140,6 +140,9 @@ mod tests {
         assert!(check_path("C:x").is_err());
         assert!(check_path("C:\\a\nb").is_err());
         assert!(check_path("").is_err());
+        #[cfg(windows)]
         assert!(check_path("D:\\AVEVA\\Projects").is_ok());
+        #[cfg(not(windows))]
+        assert!(check_path("/opt/aveva/projects").is_ok());
     }
 }

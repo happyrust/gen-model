@@ -22,9 +22,11 @@ use std::process::Command;
 use crate::config::AgentConfig;
 use crate::token::{self, Token};
 
-/// 防火墙规则名、任务计划名（设计第 6 节）。
+/// 防火墙规则名、任务计划名（设计第 6 节）与 Linux systemd 单元名。
 pub const RULE_NAME: &str = "AIOS 部署代理";
 pub const TASK_NAME: &str = "AIOS 部署代理";
+pub const SYSTEMD_AGENT_UNIT: &str = "aios-deploy-dash-agent.service";
+pub const SYSTEMD_STACK_UNIT: &str = "aios-plant-stack.service";
 
 /// 子命令的执行结果：成功的说明，或者失败时交给人的原文。
 #[derive(Debug, PartialEq, Eq)]
@@ -766,20 +768,40 @@ pub fn install_boot_start_preview(script: &str, user: &str, store_password: bool
 
 /// `open-firewall` 子命令：缺省打印，`apply` 时提权执行。回进程退出码：0 = 打印了或做成了；1 = 没做成（原文已打出来）。
 pub fn open_firewall(port: u16, program: &Path, remote: &RemoteIp, apply: bool) -> i32 {
+    #[cfg(not(windows))]
+    {
+        let _ = program;
+        let scope = if remote.is_local_subnet() { "<本网段，例如 192.168.1.0/24>".to_string() } else { remote.to_string() };
+        let cmd = format!("sudo ufw allow from {scope} to any port {port} proto tcp comment 'AIOS deploy-dash-agent'");
+        if !apply {
+            println!("（只打印，没执行）Linux 防火墙放行参考命令（按发行版选用 ufw 或 firewalld）：\n{cmd}");
+            return 0;
+        }
+        println!("Linux 防火墙策略因发行版（ufw / firewalld / nftables）不同，请管理员核对网段后手工执行：\n{cmd}");
+        return 1;
+    }
+    #[cfg(windows)]
     print_or_apply(apply, || open_firewall_preview(port, program, remote), || execute_open_firewall_scoped(port, program, remote))
 }
 
 /// `install-autostart` 子命令：缺省打印，`apply` 时执行（不提权，建不了任务计划时退到启动文件夹的快捷方式）。退出码同上。
 pub fn install_autostart(cfg: &AgentConfig, program: &Path, listen_explicit: bool, apply: bool) -> i32 {
-    let Some(user) = crate::sys::current_user() else {
-        println!("取不到当前账户名，登录自启没法装");
-        return 1;
-    };
-    print_or_apply(
-        apply,
-        || install_autostart_preview(cfg, program, listen_explicit, &user),
-        || execute_install_autostart(cfg, program, listen_explicit, &user),
-    )
+    #[cfg(not(windows))]
+    {
+        return install_boot_start(cfg, program, listen_explicit, false, apply);
+    }
+    #[cfg(windows)]
+    {
+        let Some(user) = crate::sys::current_user() else {
+            println!("取不到当前账户名，登录自启没法装");
+            return 1;
+        };
+        print_or_apply(
+            apply,
+            || install_autostart_preview(cfg, program, listen_explicit, &user),
+            || execute_install_autostart(cfg, program, listen_explicit, &user),
+        )
+    }
 }
 
 pub fn execute_install_autostart(cfg: &AgentConfig, program: &Path, listen_explicit: bool, user: &str) -> Outcome {
@@ -819,6 +841,11 @@ fn shortcut_fallback(reason: &str, shortcut: Outcome, script: String) -> Outcome
 
 /// `uninstall-autostart` 子命令：缺省打印，`apply` 时执行（任务计划拒绝访问时提权再删，会弹 UAC）。退出码同上。
 pub fn uninstall_autostart(apply: bool) -> i32 {
+    #[cfg(not(windows))]
+    {
+        return print_or_apply(apply, linux_uninstall_autostart_preview, execute_linux_uninstall_autostart);
+    }
+    #[cfg(windows)]
     print_or_apply(apply, uninstall_autostart_preview, execute_uninstall_autostart)
 }
 
@@ -871,24 +898,213 @@ fn elevated_uninstall_outcome(code: Option<i32>, already: &str, lines: &str, lau
 
 /// `install-boot-start` 子命令：缺省打印，`apply` 时执行。退出码同上。账户名、启动文件夹在这里（提权之前）取。
 pub fn install_boot_start(cfg: &AgentConfig, program: &Path, listen_explicit: bool, store_password: bool, apply: bool) -> i32 {
-    let Some(user) = crate::sys::current_user() else {
+    let user = crate::sys::current_user().unwrap_or_else(|| if cfg!(windows) { String::new() } else { "root".into() });
+    if user.is_empty() {
         println!("取不到当前账户名，开机自启没法装");
         return 1;
-    };
-    let stack_toml = std::fs::read_to_string(cfg.stack_toml_path()).ok();
-    let warnings = boot_path_warnings(&cfg.root, stack_toml.as_deref(), &crate::sys::is_network_drive);
-    let xml = task_xml(TaskKind::Boot { store_password }, &user, program, &task_args(cfg, listen_explicit), &cfg.root);
-    let script = boot_start_script(&xml, &user, store_password, startup_shortcut().as_deref());
-    print_or_apply(
-        apply,
-        || install_boot_start_preview(&script, &user, store_password, &warnings),
-        || {
-            for w in &warnings {
-                println!("路径检查：{w}");
-            }
-            execute_install_boot_start(&script)
-        },
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = store_password;
+        let args = agent_args(cfg, listen_explicit);
+        let agent_unit = systemd_agent_unit(&user, program, &args, &cfg.root);
+        let stack_unit = systemd_stack_unit_template(&user, &cfg.root);
+        return print_or_apply(
+            apply,
+            || linux_install_boot_start_preview(&agent_unit, &stack_unit, &user),
+            || execute_linux_install_boot_start(&agent_unit),
+        );
+    }
+    #[cfg(windows)]
+    {
+        let stack_toml = std::fs::read_to_string(cfg.stack_toml_path()).ok();
+        let warnings = boot_path_warnings(&cfg.root, stack_toml.as_deref(), &crate::sys::is_network_drive);
+        let xml = task_xml(TaskKind::Boot { store_password }, &user, program, &task_args(cfg, listen_explicit), &cfg.root);
+        let script = boot_start_script(&xml, &user, store_password, startup_shortcut().as_deref());
+        print_or_apply(
+            apply,
+            || install_boot_start_preview(&script, &user, store_password, &warnings),
+            || {
+                for w in &warnings {
+                    println!("路径检查：{w}");
+                }
+                execute_install_boot_start(&script)
+            },
+        )
+    }
+}
+
+/// systemd `ExecStart=` / `WorkingDirectory=` 参数转义：含空白、引号或反斜杠时加双引号并转义。
+pub fn systemd_quote(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '$')) {
+        return arg.to_string();
+    }
+    let mut out = String::from("\"");
+    for c in arg.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '$' => out.push_str("$$"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Linux 上监控面板代理的 `systemd` 服务单元全文（`Type=simple`，异常退出 5 秒自动拉起）。
+pub fn systemd_agent_unit(user: &str, program: &Path, args: &[String], workdir: &Path) -> String {
+    let mut cmd_parts = vec![systemd_quote(&program.display().to_string())];
+    cmd_parts.extend(args.iter().map(|a| systemd_quote(a)));
+    format!(
+        "[Unit]\n\
+         Description=AIOS 部署监控面板代理 ({TASK_NAME})\n\
+         After=network-online.target\n\
+         Wants=network-online.target\n\n\
+         [Service]\n\
+         Type=simple\n\
+         User={user}\n\
+         WorkingDirectory={wd}\n\
+         ExecStart={exec}\n\
+         Restart=always\n\
+         RestartSec=5\n\n\
+         [Install]\n\
+         WantedBy=multi-user.target\n",
+        user = user.trim(),
+        wd = systemd_quote(&workdir.display().to_string()),
+        exec = cmd_parts.join(" "),
     )
+}
+
+/// 站点服务开机自动运行 `stack.sh up -NoInit` 的配套 `systemd` 单元模板（预览供管理员按需启用）。
+pub fn systemd_stack_unit_template(user: &str, root: &Path) -> String {
+    let r = root.display().to_string().replace('\\', "/");
+    let r_trimmed = r.trim_end_matches('/');
+    let base = if r_trimmed.is_empty() { "/" } else { r_trimmed };
+    let script = format!("{base}/stack.sh");
+    let cfg = format!("{base}/stack.toml");
+    format!(
+        "[Unit]\n\
+         Description=AIOS 离线部署栈服务 ({r})\n\
+         After=network-online.target\n\
+         Wants=network-online.target\n\n\
+         [Service]\n\
+         Type=oneshot\n\
+         RemainAfterExit=yes\n\
+         User={user}\n\
+         WorkingDirectory={wd}\n\
+         ExecStart=/bin/bash {script} up -NoInit -Config {cfg}\n\
+         ExecStop=/bin/bash {script} down -Config {cfg}\n\
+         TimeoutStartSec=600\n\
+         TimeoutStopSec=120\n\n\
+         [Install]\n\
+         WantedBy=multi-user.target\n",
+        r = r,
+        user = user.trim(),
+        wd = systemd_quote(&r),
+        script = systemd_quote(&script),
+        cfg = systemd_quote(&cfg),
+    )
+}
+
+pub fn linux_install_boot_start_preview(agent_unit: &str, stack_unit: &str, user: &str) -> String {
+    format!(
+        "（只打印，没执行）Linux 开机自启：写入 /etc/systemd/system/{SYSTEMD_AGENT_UNIT} 并启用，开机自动以账户 {user} 启动面板代理（异常退出 5 秒自动重启）。\n\n\
+         ─── /etc/systemd/system/{SYSTEMD_AGENT_UNIT} ───\n\
+         {agent_unit}\n\
+         将执行：\n\
+         sudo systemctl daemon-reload && sudo systemctl enable --now {SYSTEMD_AGENT_UNIT}\n\n\
+         ─── 可选：若还需站点三件套随开机自动拉起，可另存 /etc/systemd/system/{SYSTEMD_STACK_UNIT} ───\n\
+         {stack_unit}\n\
+         {APPLY_HINT}（需 root 权限写入 /etc/systemd/system）。"
+    )
+}
+
+pub fn linux_uninstall_autostart_preview() -> String {
+    format!(
+        "（只打印，没执行）卸载 Linux 开机自启单元 /etc/systemd/system/{SYSTEMD_AGENT_UNIT}：\n\
+         sudo systemctl disable --now {SYSTEMD_AGENT_UNIT}\n\
+         sudo rm -f /etc/systemd/system/{SYSTEMD_AGENT_UNIT}\n\
+         sudo systemctl daemon-reload\n\n\
+         {APPLY_HINT}（需 root 权限）。"
+    )
+}
+
+#[cfg(not(windows))]
+fn linux_systemd_unit_dir() -> PathBuf {
+    std::env::var_os("DEPLOY_AGENT_SYSTEMD_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/etc/systemd/system"))
+}
+
+#[cfg(not(windows))]
+pub fn execute_linux_install_boot_start(agent_unit: &str) -> Outcome {
+    let unit_dir = linux_systemd_unit_dir();
+    let unit_path = unit_dir.join(SYSTEMD_AGENT_UNIT);
+    let manual_cmd = format!(
+        "sudo tee {} >/dev/null <<'UNIT'\n{agent_unit}UNIT\nsudo systemctl daemon-reload && sudo systemctl enable --now {SYSTEMD_AGENT_UNIT}",
+        unit_path.display()
+    );
+    if let Err(e) = std::fs::create_dir_all(&unit_dir).and_then(|()| std::fs::write(&unit_path, agent_unit)) {
+        return Outcome::Manual {
+            reason: format!("写不了 {}（{e}）。请用 root 或 sudo 执行下面这段命令", unit_path.display()),
+            command: manual_cmd,
+        };
+    }
+    if std::env::var_os("DEPLOY_AGENT_SYSTEMD_NO_SYSTEMCTL").is_some() {
+        return Outcome::Done(format!("已写入单元文件 {}（测试模式跳过 systemctl）", unit_path.display()));
+    }
+    for args in [&["daemon-reload"][..], &["enable", "--now", SYSTEMD_AGENT_UNIT][..]] {
+        match Command::new("systemctl").args(args).output() {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                return Outcome::Manual {
+                    reason: format!(
+                        "单元已写入 {}，但 systemctl {} 退出码 {:?}：{}",
+                        unit_path.display(),
+                        args.join(" "),
+                        o.status.code(),
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    ),
+                    command: manual_cmd,
+                };
+            }
+            Err(e) => {
+                return Outcome::Manual {
+                    reason: format!("单元已写入 {}，但调不了 systemctl（{e}）", unit_path.display()),
+                    command: manual_cmd,
+                };
+            }
+        }
+    }
+    Outcome::Done(format!("已安装并启用 systemd 开机自启单元：{}", unit_path.display()))
+}
+
+#[cfg(not(windows))]
+pub fn execute_linux_uninstall_autostart() -> Outcome {
+    let unit_dir = linux_systemd_unit_dir();
+    let unit_path = unit_dir.join(SYSTEMD_AGENT_UNIT);
+    let manual_cmd = format!(
+        "sudo systemctl disable --now {SYSTEMD_AGENT_UNIT}\nsudo rm -f {}\nsudo systemctl daemon-reload",
+        unit_path.display()
+    );
+    if !unit_path.exists() {
+        return Outcome::Failed(format!("没有找到已安装的开机自启单元：{}", unit_path.display()));
+    }
+    if std::env::var_os("DEPLOY_AGENT_SYSTEMD_NO_SYSTEMCTL").is_none() {
+        let _ = Command::new("systemctl").args(["disable", "--now", SYSTEMD_AGENT_UNIT]).output();
+    }
+    if let Err(e) = std::fs::remove_file(&unit_path) {
+        return Outcome::Manual {
+            reason: format!("删不掉 {}（{e}）。请用 root 或 sudo 执行下面这段命令", unit_path.display()),
+            command: manual_cmd,
+        };
+    }
+    if std::env::var_os("DEPLOY_AGENT_SYSTEMD_NO_SYSTEMCTL").is_none() {
+        let _ = Command::new("systemctl").arg("daemon-reload").output();
+    }
+    Outcome::Done(format!("已停用并移除 systemd 开机自启单元：{}", unit_path.display()))
 }
 
 /// 真去装开机自启：提权跑 `script`（会弹 UAC），结论见 [`boot_start_outcome`]。
@@ -1999,5 +2215,23 @@ dirs = ["\\\\fs02\\web", "C:/web"]
         assert_eq!((store_http.as_str(), p_http), ("192.168.1.20", 8600));
         let (_, store_https, p_https) = normalize_share_endpoint("https://plant.example.com").unwrap();
         assert_eq!((store_https.as_str(), p_https), ("https://plant.example.com", 443));
+    }
+
+    #[test]
+    fn systemd_unit_and_preview_quote_paths_and_include_stack_template() {
+        let root = Path::new("/opt/plant stack");
+        let prog = Path::new("/opt/plant stack/deploy-dash-agent");
+        let args = vec!["--root".to_string(), "/opt/plant stack".to_string(), "--listen".to_string(), "0.0.0.0:8600".to_string()];
+        let unit = systemd_agent_unit("ubuntu", prog, &args, root);
+        assert!(unit.contains("User=ubuntu"), "{unit}");
+        assert!(unit.contains("WorkingDirectory=\"/opt/plant stack\""), "{unit}");
+        assert!(unit.contains("ExecStart=\"/opt/plant stack/deploy-dash-agent\" --root \"/opt/plant stack\" --listen 0.0.0.0:8600"), "{unit}");
+        assert!(!unit.contains("--quiet-if-running"), "systemd Type=simple 常驻监管不带 --quiet-if-running");
+        assert!(unit.contains("Restart=always\nRestartSec=5"), "{unit}");
+
+        let stack_tpl = systemd_stack_unit_template("ubuntu", root);
+        assert!(stack_tpl.contains("ExecStart=/bin/bash \"/opt/plant stack/stack.sh\" up -NoInit -Config \"/opt/plant stack/stack.toml\""), "{stack_tpl}");
+        let preview = linux_install_boot_start_preview(&unit, &stack_tpl, "ubuntu");
+        assert!(preview.contains(SYSTEMD_AGENT_UNIT) && preview.contains(SYSTEMD_STACK_UNIT) && preview.contains("--apply"), "{preview}");
     }
 }

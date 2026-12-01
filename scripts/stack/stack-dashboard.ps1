@@ -40,6 +40,94 @@ function Get-ProbeBindAddress([string]$h) {
     return [System.Net.IPAddress]::Loopback
 }
 
+function Test-VirtualLanAdapter([string]$Name, [string]$Description, [bool]$IsVirtual, [bool]$IsHardware) {
+    if ($IsVirtual -or (-not $IsHardware)) { return $true }
+    $text = "$Name $Description"
+    return ($text -match '(?i)vEthernet|Hyper-V|WSL|Docker|VMware|VirtualBox|Loopback|Tunnel|\bTUN\b|\bTAP\b|WireGuard|Tailscale|ZeroTier|Clash|sing-tun|Mihomo|Wintun|Radmin|Hamachi|VPN')
+}
+
+function Select-PreferredLanIp($Candidates) {
+    $valid = New-Object System.Collections.ArrayList
+    foreach ($c in @($Candidates)) {
+        if ($null -eq $c) { continue }
+        $ip = [string]$c.Ip
+        if (-not $ip -or $ip -eq '0.0.0.0' -or $ip -like '127.*' -or $ip -like '169.254.*') { continue }
+        $isVert = Test-VirtualLanAdapter ([string]$c.Name) ([string]$c.Description) ([bool]$c.IsVirtual) ([bool]$c.IsHardware)
+        if ($isVert) { continue }
+        $isPrivateLan = ($ip -match '^192\.168\.' -or $ip -match '^10\.' -or $ip -match '^172\.(1[6-9]|2[0-9]|3[01])\.')
+        $hasDefault = [bool]$c.HasDefaultRoute
+        $tier = if ($hasDefault) { 0 } elseif ($isPrivateLan) { 1 } else { 2 }
+        [void]$valid.Add([PSCustomObject]@{
+            Ip           = $ip
+            Tier         = $tier
+            IsPrivateLan = $isPrivateLan
+            Metric       = [int]$c.Metric
+        })
+    }
+    if ($valid.Count -eq 0) { return $null }
+    $picked = @($valid | Sort-Object `
+        @{ Expression = { $_.Tier } }, `
+        @{ Expression = { $_.Metric } }, `
+        @{ Expression = { if ($_.IsPrivateLan) { 0 } else { 1 } } }, `
+        @{ Expression = { $_.Ip } }) | Select-Object -First 1
+    return $picked.Ip
+}
+
+function Get-LocalLanIp {
+    try {
+        if (Get-Command Get-NetAdapter -ErrorAction SilentlyContinue) {
+            $adapters = @{}
+            foreach ($ad in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' })) {
+                $adapters[[int]$ad.ifIndex] = $ad
+            }
+            $defaultRoutes = @{}
+            foreach ($rt in @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)) {
+                $idx = [int]$rt.InterfaceIndex
+                $rm = if ($null -ne $rt.RouteMetric) { [int]$rt.RouteMetric } else { 0 }
+                $im = if ($null -ne $rt.InterfaceMetric) { [int]$rt.InterfaceMetric } else { 0 }
+                $totalMetric = $rm + $im
+                if (-not $defaultRoutes.ContainsKey($idx) -or $totalMetric -lt $defaultRoutes[$idx]) {
+                    $defaultRoutes[$idx] = $totalMetric
+                }
+            }
+            $candidates = New-Object System.Collections.ArrayList
+            foreach ($addr in @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue)) {
+                $idx = [int]$addr.InterfaceIndex
+                if (-not $adapters.ContainsKey($idx)) { continue }
+                $ad = $adapters[$idx]
+                $hasDefault = $defaultRoutes.ContainsKey($idx)
+                $metric = if ($hasDefault) { [int]$defaultRoutes[$idx] } else { [int]::MaxValue }
+                [void]$candidates.Add([PSCustomObject]@{
+                    Ip              = [string]$addr.IPAddress
+                    Name            = [string]$ad.Name
+                    Description     = [string]$ad.InterfaceDescription
+                    IsVirtual       = [bool]$ad.Virtual
+                    IsHardware      = [bool]$ad.HardwareInterface
+                    HasDefaultRoute = $hasDefault
+                    Metric          = $metric
+                })
+            }
+            $picked = Select-PreferredLanIp $candidates
+            if ($picked) { return $picked }
+        }
+        foreach ($probe in @('192.168.1.1', '10.0.0.1', '192.0.2.1')) {
+            $udp = New-Object System.Net.Sockets.UdpClient
+            try {
+                $udp.Connect($probe, 80)
+                $ep = [System.Net.IPEndPoint]$udp.Client.LocalEndPoint
+                $ip = $ep.Address.ToString()
+                if ($ip -and $ip -ne '0.0.0.0' -and $ip -notlike '127.*' -and $ip -notlike '169.254.*') { return $ip }
+            } catch { } finally { $udp.Dispose() }
+        }
+        foreach ($address in [System.Net.Dns]::GetHostAddresses([Environment]::MachineName)) {
+            if ($address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { continue }
+            $text = $address.ToString()
+            if ($text -like '127.*' -or $text -like '169.254.*' -or $text -eq '0.0.0.0') { continue }
+            return $text
+        }
+    } catch { }
+    return '127.0.0.1'
+}
 $cfgPath = Join-Path $rootPath 'run\gui\agent.toml'
 $bindHost = '0.0.0.0'
 $port = 8600
@@ -58,6 +146,11 @@ $connHost = if ($cleanBind -eq '0.0.0.0') {
     '127.0.0.1'
 } elseif ($cleanBind -eq '::') {
     '::1'
+} else {
+    $cleanBind
+}
+$openHost = if ($cleanBind -eq '0.0.0.0' -or $cleanBind -eq '::') {
+    Get-LocalLanIp
 } else {
     $cleanBind
 }
@@ -228,7 +321,7 @@ if ($state -ne 'same') {
     }
 }
 
-$hpFinal = Format-HostPort $connHost $port
+$hpFinal = Format-HostPort $openHost $port
 $url = "http://{0}/" -f $hpFinal
 $tok = Read-AgentToken
 $lanIps = @()
@@ -253,7 +346,16 @@ Write-Host ("  URL:   {0}" -f $url)
 foreach ($ip in $lanIps) {
     Write-Host ("  LAN:   http://{0}:{1}/" -f $ip, $port)
 }
-if ($tok) { Write-Host '  Auth:  run\gui\agent.token (auto-injected into local browser)' }
+if ($tok) {
+    Write-Host '  Auth:  run\gui\agent.token (auto-injected into local browser)'
+} elseif (-not $NoAuth) {
+    # 令牌模式却读不到令牌：写操作会被 401 拒掉，而面板对 401 只说一句提示，
+    # 现场容易看成「点了没反应」。这里当面说清怎么补（2026-11-18）。
+    Write-Host '  Auth:  MISSING run\gui\agent.token — 写操作（生成模型 / 重新初始化房间模型 / 启停服务）会被拒。'
+    Write-Host '         重启代理会重新生成：关掉这个窗口，再双击一次「开始」。'
+} else {
+    Write-Host '  Auth:  免令牌模式（只读查看；写操作仍需令牌）'
+}
 Write-Host '  CLI:   stack.cmd up / down / status'
 Write-Host '============================================================'
 $launchUrl = if ($tok) { "{0}#token={1}" -f $url, [uri]::EscapeDataString($tok) } else { $url }

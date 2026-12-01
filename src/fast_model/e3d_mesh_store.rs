@@ -330,28 +330,319 @@ fn vec3_buffers_bit_equal(actual: &[glam::Vec3], expected: &[glam::Vec3]) -> boo
         })
 }
 
+const BAKED_LINES_DOMAIN: &[u8] = b"e3d-model/baked-lines/v1\0";
+const LINES_FILE_MAGIC: &[u8; 4] = b"E3DL";
+const LINES_FILE_VERSION: u16 = 1;
+const LINES_HEADER_BYTES: usize = 16;
+
+/// 3D 线框的语义图层分类（与 2026-11-27 全链路线框规范 D1 及 `e3d-sdk::LineKind` 逐码一致）。
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum LineKind {
+    /// 参考网格线与圆弧（`REFGLN` / `REFGAR`）。
+    Grid,
+    /// 制图辅助线框（`AIDLIN` / `AIDCIR` / `AIDARC`）。
+    DraftingAid,
+    /// 地形等高线（`TRNCUR`）。
+    Terrain,
+    /// 结构/路由/控制节点记号（`SNOD` / `RNODE` / `CNODE`）。
+    Node,
+    /// 目录 `LINE`/`SLINE` 及无规格中心线（`CABLE`/`SCTN`/`GENSEC`/`STRFLT` 等）。
+    Centreline,
+}
+
+impl LineKind {
+    pub const ALL: [Self; 5] = [
+        Self::Grid,
+        Self::DraftingAid,
+        Self::Terrain,
+        Self::Node,
+        Self::Centreline,
+    ];
+
+    pub fn from_noun(noun: &str) -> Self {
+        match noun.trim().to_ascii_uppercase().as_str() {
+            "REFGLN" | "REFGAR" => Self::Grid,
+            "AIDLIN" | "AIDCIR" | "AIDARC" => Self::DraftingAid,
+            "TRNCUR" => Self::Terrain,
+            "SNOD" | "RNODE" | "CNODE" => Self::Node,
+            _ => Self::Centreline,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Grid => "grid",
+            Self::DraftingAid => "drafting_aid",
+            Self::Terrain => "terrain",
+            Self::Node => "node",
+            Self::Centreline => "centreline",
+        }
+    }
+
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Grid => 0,
+            Self::DraftingAid => 1,
+            Self::Terrain => 2,
+            Self::Node => 3,
+            Self::Centreline => 4,
+        }
+    }
+
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Grid),
+            1 => Some(Self::DraftingAid),
+            2 => Some(Self::Terrain),
+            3 => Some(Self::Node),
+            4 => Some(Self::Centreline),
+            _ => None,
+        }
+    }
+
+    pub fn from_str_name(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "grid" => Some(Self::Grid),
+            "drafting_aid" => Some(Self::DraftingAid),
+            "terrain" => Some(Self::Terrain),
+            "node" => Some(Self::Node),
+            "centreline" => Some(Self::Centreline),
+            _ => None,
+        }
+    }
+}
+
+/// 线框二进制文件内容寻址键：覆盖独立域标签、`LineKind` 与全部端点浮点位模式。
+pub fn baked_lines_id(kind: LineKind, points: &[f32]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(BAKED_LINES_DOMAIN);
+    hash.update([kind.code()]);
+    hash.update((points.len() as u64).to_le_bytes());
+    for value in points {
+        hash.update(value.to_bits().to_le_bytes());
+    }
+    format!("e3d_lines_v1_{}", hex::encode(hash.finalize()))
+}
+
+/// 编码 `.lines` 二进制内容：16 字节定长头（`E3DL` + v1 + kind + segment_count + reserved）+ `segment_count * 6` 小端 `f32`。
+pub fn encode_lines_bytes(kind: LineKind, points: &[f32]) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(
+        points.len() % 6 == 0,
+        "线段端点浮点长度 {} 不是 6 的倍数",
+        points.len()
+    );
+    let segment_count = u32::try_from(points.len() / 6).context("线段数超出 u32 上限")?;
+    let mut bytes = Vec::with_capacity(LINES_HEADER_BYTES + points.len() * 4);
+    bytes.extend_from_slice(LINES_FILE_MAGIC);
+    bytes.extend_from_slice(&LINES_FILE_VERSION.to_le_bytes());
+    bytes.push(kind.code());
+    bytes.push(0);
+    bytes.extend_from_slice(&segment_count.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    for value in points {
+        bytes.extend_from_slice(&value.to_bits().to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+/// 解码 `.lines` 二进制内容，严格校验魔数、版本、分类码与字节长度。
+pub fn decode_lines_bytes(bytes: &[u8]) -> anyhow::Result<(LineKind, Vec<f32>)> {
+    if bytes.len() < LINES_HEADER_BYTES {
+        bail!("lines 文件头不完整（仅 {} 字节）", bytes.len());
+    }
+    if &bytes[0..4] != LINES_FILE_MAGIC {
+        bail!("lines 文件魔数非法");
+    }
+    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if version != LINES_FILE_VERSION {
+        bail!("不支持的 lines 文件版本 {version}");
+    }
+    let kind = LineKind::from_code(bytes[6])
+        .ok_or_else(|| anyhow::anyhow!("lines 文件 LineKind 码 {} 非法", bytes[6]))?;
+    let segment_count = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let expected_payload = segment_count.checked_mul(24).context("lines 线段数溢出")?;
+    let expected_len = LINES_HEADER_BYTES
+        .checked_add(expected_payload)
+        .context("lines 文件长度溢出")?;
+    if bytes.len() != expected_len {
+        bail!(
+            "lines 文件字节数不符：实际 {}，期望 {}（{} 段）",
+            bytes.len(),
+            expected_len,
+            segment_count
+        );
+    }
+    let mut points = Vec::with_capacity(segment_count * 6);
+    for chunk in bytes[LINES_HEADER_BYTES..].chunks_exact(4) {
+        points.push(f32::from_bits(u32::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3],
+        ])));
+    }
+    Ok((kind, points))
+}
+
+pub fn read_lines_file(path: &Path) -> anyhow::Result<(LineKind, Vec<f32>)> {
+    let bytes = std::fs::read(path).with_context(|| format!("read lines {}", path.display()))?;
+    decode_lines_bytes(&bytes).with_context(|| format!("decode lines {}", path.display()))
+}
+
+pub fn verify_content_addressed_lines(path: &Path, line_id: &str) -> anyhow::Result<()> {
+    let Some(expected) = line_id.strip_prefix("e3d_lines_v1_") else {
+        bail!("非法内容寻址 line_id: {line_id}");
+    };
+    let (kind, points) = read_lines_file(path)?;
+    let actual = baked_lines_id(kind, &points);
+    if actual.strip_prefix("e3d_lines_v1_") != Some(expected) {
+        bail!(
+            "{} 的内容摘要与它的 id 不符（算出来是 {actual}）",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// 原子写-校-修 `<meshes_dir>/<line_id>.lines`，与 [`ensure_mesh_file`] 同一条并发与损坏自愈纪律。
+pub fn ensure_lines_file(
+    path: &Path,
+    kind: LineKind,
+    points: &[f32],
+) -> anyhow::Result<MeshWrite> {
+    let expected_bytes = encode_lines_bytes(kind, points)?;
+    if path.exists() {
+        return match verify_lines_file(path, &expected_bytes) {
+            Ok(()) => Ok(MeshWrite::Reused),
+            Err(mismatch) => repair_lines_file(path, &expected_bytes, &mismatch),
+        };
+    }
+    let parent = path.parent().context("lines 路径没有父目录")?;
+    std::fs::create_dir_all(parent)?;
+    let temp = stage_lines_file(parent, path, &expected_bytes)?;
+    match std::fs::hard_link(&temp, path) {
+        Ok(()) => {
+            std::fs::remove_file(&temp)?;
+            #[cfg(unix)]
+            std::fs::File::open(parent)?.sync_all()?;
+            Ok(MeshWrite::Written)
+        }
+        Err(error) if path.exists() => {
+            let _ = std::fs::remove_file(&temp);
+            match verify_lines_file(path, &expected_bytes) {
+                Ok(()) => Ok(MeshWrite::Reused),
+                Err(mismatch) => repair_lines_file(
+                    path,
+                    &expected_bytes,
+                    &mismatch.context(format!("并发写入胜者校验失败: {error}")),
+                ),
+            }
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(error).with_context(|| format!("发布 {}", path.display()))
+        }
+    }
+}
+
+fn verify_lines_file(path: &Path, expected_bytes: &[u8]) -> anyhow::Result<()> {
+    let actual = std::fs::read(path).with_context(|| format!("read lines {}", path.display()))?;
+    if actual != expected_bytes {
+        bail!("{} 内容字节与内容寻址载荷不一致", path.display());
+    }
+    Ok(())
+}
+
+fn stage_lines_file(
+    parent: &Path,
+    path: &Path,
+    bytes: &[u8],
+) -> anyhow::Result<std::path::PathBuf> {
+    let temp = parent.join(format!(
+        ".{}.{}.{}.tmp",
+        path.file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("lines"),
+        std::process::id(),
+        TEMP_MESH_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write_res = (|| -> anyhow::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+            .with_context(|| format!("落盘 {}", temp.display()))?;
+        verify_lines_file(&temp, bytes)?;
+        Ok(())
+    })();
+    if let Err(error) = write_res {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    Ok(temp)
+}
+
+fn repair_lines_file(
+    path: &Path,
+    expected_bytes: &[u8],
+    mismatch: &anyhow::Error,
+) -> anyhow::Result<MeshWrite> {
+    static LINE_REPAIRS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _serial = LINE_REPAIRS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if verify_lines_file(path, expected_bytes).is_ok() {
+        return Ok(MeshWrite::Reused);
+    }
+    log::warn!(
+        "[lines] {} 与它的身份不符，原子重写: {mismatch:#}",
+        path.display()
+    );
+    let parent = path.parent().context("lines 路径没有父目录")?;
+    let temp = stage_lines_file(parent, path, expected_bytes)?;
+    if let Err(error) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        if verify_lines_file(path, expected_bytes).is_ok() {
+            return Ok(MeshWrite::Reused);
+        }
+        return Err(error)
+            .with_context(|| format!("重写 {}（原文件: {mismatch:#}）", path.display()));
+    }
+    #[cfg(unix)]
+    std::fs::File::open(parent)?.sync_all()?;
+    verify_lines_file(path, expected_bytes)
+        .with_context(|| format!("{} 重写后校验失败", path.display()))?;
+    Ok(MeshWrite::Repaired)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn checked_mesh_reader_preserves_legacy_archive_bytes_and_rejects_corruption() {
+        // 旧格式里顶点是 glam 0.29 自带的 rkyv 实现归档的，归档类型就是 `Vec3` 本身：三个 f32、4 字节对齐。
+        // glam 0.30 起那份实现换成了 rkyv 0.8，这里改用同布局的 `[f32; 3]` 来代表旧格式；「与 glam 派生的
+        // 那份字节相同」这一层证据由 `tests/rkyv_layout_golden.rs` 的金标准接着守（升级前录的）。
         #[derive(rkyv::Archive, rkyv::Serialize)]
         struct LegacyMesh {
             indices: Vec<u32>,
-            vertices: Vec<glam::Vec3>,
-            normals: Vec<glam::Vec3>,
-            wire_vertices: Vec<Vec<glam::Vec3>>,
+            vertices: Vec<[f32; 3]>,
+            normals: Vec<[f32; 3]>,
+            wire_vertices: Vec<Vec<[f32; 3]>>,
             aabb: Option<parry3d::bounding_volume::Aabb>,
         }
+        let arrays = |points: &[glam::Vec3]| -> Vec<[f32; 3]> {
+            points.iter().map(|point| point.to_array()).collect()
+        };
         let mut mesh = box_mesh();
         mesh.wire_vertices = vec![vec![glam::Vec3::new(-0.0, 2.5, -3.0)], vec![]];
         for with_aabb in [false, true] {
             let legacy = LegacyMesh {
                 indices: mesh.indices.clone(),
-                vertices: mesh.vertices.clone(),
-                normals: mesh.normals.clone(),
-                wire_vertices: mesh.wire_vertices.clone(),
+                vertices: arrays(&mesh.vertices),
+                normals: arrays(&mesh.normals),
+                wire_vertices: mesh.wire_vertices.iter().map(|wire| arrays(wire)).collect(),
                 aabb: if with_aabb { mesh.aabb.clone() } else { None },
             };
             let mut current = mesh.clone();
@@ -395,7 +686,7 @@ mod tests {
         let solid =
             e3d_model::primitive_instance::canonical_primitive_mesh(PrimitiveMeshKey::BoxV1)
                 .unwrap();
-        crate::fast_model::manifold_csg::manifold_to_plant_mesh(&solid)
+        crate::fast_model::manifold_csg::manifold_to_plant_mesh(&*solid)
     }
 
     #[test]
@@ -593,5 +884,84 @@ mod tests {
             ensure_mesh_file(&nan_path, &nan_mesh).unwrap(),
             MeshWrite::Reused
         );
+    }
+
+    #[test]
+    fn line_kind_classification_and_wire_codes_round_trip() {
+        assert_eq!(LineKind::from_noun("REFGLN"), LineKind::Grid);
+        assert_eq!(LineKind::from_noun("REFGAR"), LineKind::Grid);
+        assert_eq!(LineKind::from_noun("AIDLIN"), LineKind::DraftingAid);
+        assert_eq!(LineKind::from_noun("AIDCIR"), LineKind::DraftingAid);
+        assert_eq!(LineKind::from_noun("AIDARC"), LineKind::DraftingAid);
+        assert_eq!(LineKind::from_noun("TRNCUR"), LineKind::Terrain);
+        assert_eq!(LineKind::from_noun("SNOD"), LineKind::Node);
+        assert_eq!(LineKind::from_noun("RNODE"), LineKind::Node);
+        assert_eq!(LineKind::from_noun("CNODE"), LineKind::Node);
+        assert_eq!(LineKind::from_noun("ELBO"), LineKind::Centreline);
+        for kind in LineKind::ALL {
+            assert_eq!(LineKind::from_code(kind.code()), Some(kind));
+            assert_eq!(LineKind::from_str_name(kind.as_str()), Some(kind));
+        }
+        assert_eq!(LineKind::from_code(99), None);
+    }
+
+    #[test]
+    fn lines_file_round_trips_repairs_corruption_and_handles_concurrent_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let pts = vec![
+            0.0f32, 1.0, 2.0, 100.0, 200.0, 300.0, -5.0, 0.0, 0.0, 5.0, 0.0, 0.0,
+        ];
+        let id_grid = baked_lines_id(LineKind::Grid, &pts);
+        let id_terrain = baked_lines_id(LineKind::Terrain, &pts);
+        assert!(is_valid_mesh_key(&id_grid));
+        assert_ne!(id_grid, id_terrain, "摘要必须覆盖 LineKind");
+
+        let path = dir.path().join(format!("{id_grid}.lines"));
+        assert_eq!(
+            ensure_lines_file(&path, LineKind::Grid, &pts).unwrap(),
+            MeshWrite::Written
+        );
+        assert_eq!(
+            ensure_lines_file(&path, LineKind::Grid, &pts).unwrap(),
+            MeshWrite::Reused
+        );
+        verify_content_addressed_lines(&path, &id_grid).unwrap();
+        let (kind, decoded) = read_lines_file(&path).unwrap();
+        assert_eq!(kind, LineKind::Grid);
+        assert_eq!(decoded, pts);
+
+        // 损坏原地原子修复
+        std::fs::write(&path, b"corrupted").unwrap();
+        assert!(verify_content_addressed_lines(&path, &id_grid).is_err());
+        assert_eq!(
+            ensure_lines_file(&path, LineKind::Grid, &pts).unwrap(),
+            MeshWrite::Repaired
+        );
+        verify_content_addressed_lines(&path, &id_grid).unwrap();
+
+        // 并发发布只写一次
+        let c_pts = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let c_id = baked_lines_id(LineKind::DraftingAid, &c_pts);
+        let c_path = dir.path().join(format!("{c_id}.lines"));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let outcomes: Vec<_> = (0..8)
+            .map(|_| {
+                let barrier = barrier.clone();
+                let c_path = c_path.clone();
+                let c_pts = c_pts.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    ensure_lines_file(&c_path, LineKind::DraftingAid, &c_pts).unwrap()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect();
+        assert_eq!(
+            outcomes.iter().filter(|o| **o == MeshWrite::Written).count(),
+            1
+        );
+        verify_content_addressed_lines(&c_path, &c_id).unwrap();
     }
 }

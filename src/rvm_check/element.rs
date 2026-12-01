@@ -815,6 +815,7 @@ mod tests {
             unkeyable_generated_members: Vec::new(),
             container_tube_groups: 0,
             container_tubes,
+            ..Default::default()
         }
     }
 

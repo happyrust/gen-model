@@ -522,12 +522,12 @@ mod tests {
             remove: BTreeSet::new(),
             regenerate_derived: BTreeSet::new(),
             derived_stale: BTreeSet::new(),
-            regenerate_marks: Default::default(),
-            remove_marks: Default::default(),
-            foreign_targets: Vec::new(),
-            touched_cable_anchors: Vec::new(),
+            regenerate_marks: BTreeSet::new(),
+            remove_marks: BTreeSet::new(),
             ledger,
             full_rebuild: None,
+            foreign_targets: Vec::new(),
+            touched_cable_anchors: Vec::new(),
             report: Default::default(),
         }
     }

@@ -119,6 +119,27 @@ Test '后端配置：只改入口管的键，账号口令两行和别的行一�
     Assert-True (Test-Path -LiteralPath (Join-Path $cfg.Backend.WorkDir 'resource\surreal\common.surql')) '函数脚本拷进了后端的工作目录'
 }
 
+Test '后端的工作目录：resource 根下的配置表（PBS 重建要的 ssc_level.xlsx、专业分类.xlsx）跟函数脚本一起拷过去；表换了再起会重拷' {
+    $script:GenSaid.Clear()
+    $env0 = New-GenRoot
+    Write-TestFile (Join-Path $env0.Root 'resource\ssc_level.xlsx') 'fake ssc_level table'
+    Write-TestFile (Join-Path $env0.Root 'resource\专业分类.xlsx') 'fake major table'
+    Write-TestFile (Join-Path $env0.Root 'resource\notes.txt') 'not a table'
+    $cfg = Get-StackConfig $env0.Config
+    Initialize-BackendFiles $cfg
+    $tables = Join-Path $cfg.Backend.WorkDir 'resource'
+    foreach ($name in 'ssc_level.xlsx', '专业分类.xlsx') {
+        $copied = Join-Path $tables $name
+        Assert-True (Test-Path -LiteralPath $copied -PathType Leaf) "$name 拷进了后端的工作目录"
+        Assert-Equal ([System.IO.File]::ReadAllText((Join-Path $env0.Root "resource\$name"))) ([System.IO.File]::ReadAllText($copied)) "$name 和包里的一样"
+    }
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $tables 'notes.txt'))) '不是表格的不拷'
+
+    Write-TestFile (Join-Path $env0.Root 'resource\ssc_level.xlsx') 'fake ssc_level table, newer release'
+    Initialize-BackendFiles $cfg
+    Assert-Equal 'fake ssc_level table, newer release' ([System.IO.File]::ReadAllText((Join-Path $tables 'ssc_level.xlsx'))) '包里的表换了：再起一次就是新的'
+}
+
 Test '后端配置：[init] on_node_generate 写成 node_generate_data_ingest；早先生成、没有这个键的配置只在要开时提醒' {
     # 安装包的写法：写开
     $script:GenSaid.Clear()
@@ -207,6 +228,34 @@ Test 'rs-server 的配置：库地址、账号照后端那份；MySQL 和平台�
     Assert-Equal 'http://127.0.0.1:51022' $spec.Env['AIOS_DATABASE_URL'] '后端地址经环境变量给它'
 }
 
+Test 'rs-server 的房间码脚本：后端是 project_hd 构建时生成尾随 zz_room_code_active.surql 保持 hd 口径，换成 hh 后端时自动清掉' {
+    $script:GenSaid.Clear()
+    $env0 = New-GenRoot
+    $hdText = 'DEFINE FUNCTION fn::room_code($pe:record) { RETURN fn::single_room_code($pe); };'
+    $hhText = 'REMOVE FUNCTION fn::room_code; DEFINE FUNCTION fn::room_code($pe:record) { let $uda_room = []; RETURN $uda_room; };'
+    foreach ($dir in 'resource\surreal', 'rs-server\resource\surreal') {
+        Write-TestFile (Join-Path $env0.Root "$dir\fn_query_room_code.surql") $hdText
+        Write-TestFile (Join-Path $env0.Root "$dir\fn_query_room_code_hh.surql") $hhText
+    }
+    Write-TestFile (Join-Path $env0.Root 'bin\aios-database.exe') 'binary-header 重放内置 hd 版 fn::room_code失败 binary-footer'
+
+    $cfg = Get-StackConfig $env0.Config
+    Initialize-BackendFiles $cfg
+    Initialize-RsServerFiles $cfg
+
+    $rsSurql = Join-Path $cfg.RsServer.WorkDir 'resource\surreal'
+    $active = Join-Path $rsSurql 'zz_room_code_active.surql'
+    Assert-True (Test-Path -LiteralPath $active -PathType Leaf) 'project_hd 后端下补上了尾随脚本'
+    Assert-Equal $hdText ([System.IO.File]::ReadAllText($active, [System.Text.Encoding]::UTF8).Trim()) '尾随脚本内容等于 hd 版'
+    $ordered = @(Get-ChildItem -LiteralPath $rsSurql -Filter '*.surql' -File | Sort-Object Name | ForEach-Object { $_.Name })
+    Assert-Equal 'zz_room_code_active.surql' $ordered[$ordered.Count - 1] '按文件名升序排在 fn_query_room_code_hh.surql 之后'
+
+    # 换成不带 hd 标记的后端再初始化：尾随脚本被清理，恢复 hh 最后生效
+    Write-TestFile (Join-Path $env0.Root 'bin\aios-database.exe') 'binary-header project_hh build binary-footer'
+    Initialize-RsServerFiles $cfg
+    Assert-True (-not (Test-Path -LiteralPath $active)) 'project_hh 后端下移除了尾随脚本'
+}
+
 Test '数据库配置写入：stack.toml 的 host / user / password 会写进后端和 rs-server DbOption.toml 且不打印密码' {
     $script:GenSaid.Clear()
     $env0 = New-GenRoot ''
@@ -228,6 +277,48 @@ Test '数据库配置写入：stack.toml 的 host / user / password 会写进后
     $out = $script:GenSaid -join "`n"
     Assert-Match $out 'dbops' 'stack config 显示用户名'
     Assert-NotMatch $out 'topsecret-pw' 'stack config 绝不打印数据库密码'
+}
+
+Test 'rs-server 接口配置写入：stack.toml 的普华与 MySQL 字段写入 rs-server/DbOption.toml 且不打印密钥' {
+    $script:GenSaid.Clear()
+    $env0 = New-GenRoot ''
+    $extra = @"
+[rs_server]
+plat_url = "http://plat.example.invalid:8080/"
+plat_ukey = "test-ukey-secret"
+puhua_database_ip = "10.0.0.10:3306"
+puhua_database_user = "phuser"
+puhua_database_password = "test-ph-pass-secret"
+mysql_ip = "10.0.0.11"
+mysql_port = "3307"
+mysql_user = "myuser"
+mysql_password = "test-my-pass-secret"
+"@
+    $raw = [System.IO.File]::ReadAllText($env0.Config).Replace('[rs_server]', $extra.TrimEnd())
+    Write-TestFile $env0.Config $raw
+    $cfg = Get-StackConfig $env0.Config
+    Initialize-BackendFiles $cfg
+    Initialize-RsServerFiles $cfg
+    $rs = Read-Lines (Join-Path $cfg.RsServer.WorkDir 'DbOption.toml')
+    Assert-Equal 'plat_url = "http://plat.example.invalid:8080"' (Get-Line $rs 'plat_url') 'rs-server plat_url 写入'
+    Assert-Equal 'plat_ukey = "test-ukey-secret"' (Get-Line $rs 'plat_ukey') 'rs-server plat_ukey 写入'
+    Assert-Equal 'puhua_database_ip = "10.0.0.10:3306"' (Get-Line $rs 'puhua_database_ip') 'rs-server puhua_database_ip 写入'
+    Assert-Equal 'puhua_database_user = "phuser"' (Get-Line $rs 'puhua_database_user') 'rs-server puhua_database_user 写入'
+    Assert-Equal 'puhua_database_password = "test-ph-pass-secret"' (Get-Line $rs 'puhua_database_password') 'rs-server puhua_database_password 写入'
+    Assert-Equal 'ip = "10.0.0.11"' (Get-Line $rs 'ip') 'rs-server ip 写入'
+    Assert-Equal 'port = "3307"' (Get-Line $rs 'port') 'rs-server port 写入'
+    Assert-Equal 'user = "myuser"' (Get-Line $rs 'user') 'rs-server user 写入'
+    Assert-Equal 'password = "test-my-pass-secret"' (Get-Line $rs 'password') 'rs-server password 写入'
+    $script:GenSaid.Clear()
+    [void](Invoke-ShowConfig $cfg)
+    $out = $script:GenSaid -join "`n"
+    Assert-Match $out 'plat\.example\.invalid:8080' 'stack config 显示 plat_url'
+    Assert-Match $out '10\.0\.0\.10:3306' 'stack config 显示 puhua_database_ip'
+    Assert-Match $out 'phuser' 'stack config 显示 puhua_database_user'
+    Assert-Match $out 'myuser' 'stack config 显示 mysql user'
+    Assert-NotMatch $out 'test-ukey-secret' 'stack config 绝不打印 plat_ukey'
+    Assert-NotMatch $out 'test-ph-pass-secret' 'stack config 绝不打印 puhua_database_password'
+    Assert-NotMatch $out 'test-my-pass-secret' 'stack config 绝不打印 mysql_password'
 }
 
 Test '每个服务的环境变量由入口给定：不带调用方的，口令不在里面' {

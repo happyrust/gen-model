@@ -1,0 +1,257 @@
+// 全栈各组件版本与更新日志汇总数据及筛选纯逻辑（供 ChangelogModal 渲染与单测验证）。
+
+export interface StatusServiceLike {
+  name?: string;
+  enabled?: boolean;
+  version?: string | null;
+  [key: string]: unknown;
+}
+
+export interface StatusSnapshotLike {
+  agent_version?: string | null;
+  backend_exe_note?: string | null;
+  stack?: { version?: string | null; [key: string]: unknown } | null;
+  services?: StatusServiceLike[] | null;
+  [key: string]: unknown;
+}
+
+export type ChangelogCompId = 'all' | 'stack' | 'deploy-dash' | 'backend' | 'frontend' | 'plant-ui' | 'rs-server';
+
+export interface ChangelogCompTab {
+  id: ChangelogCompId;
+  label: string;
+  latestVersion: string;
+}
+
+export interface ChangelogSection {
+  comp: Exclude<ChangelogCompId, 'all'>;
+  compLabel: string;
+  version: string;
+  items: string[];
+}
+
+export interface ChangelogRelease {
+  id: string;
+  date: string;
+  headline: string;
+  tag: string;
+  sections: ChangelogSection[];
+}
+
+export interface LiveCompBadge {
+  comp: Exclude<ChangelogCompId, 'all'>;
+  label: string;
+  current: string;
+  latest: string;
+  upToDate: boolean;
+}
+
+export const CHANGELOG_TABS: readonly ChangelogCompTab[] = [
+  { id: 'all', label: '全部组件', latestVersion: '20261130-r12' },
+  { id: 'deploy-dash', label: '部署面板', latestVersion: '0.1.9' },
+  { id: 'backend', label: '后端 aios-database', latestVersion: '0.1.57' },
+  { id: 'stack', label: '部署入口 stack', latestVersion: '0.5.1' },
+  { id: 'frontend', label: '前端 plant3d-web', latestVersion: '0.2.13' },
+  { id: 'plant-ui', label: '三维端 plant-ui', latestVersion: '0.1.20' },
+  { id: 'rs-server', label: '中台 rs-server', latestVersion: '0.2.1' }
+];
+
+export const CHANGELOG_RELEASES: readonly ChangelogRelease[] = [
+  {
+    id: '2026-11-30-r12',
+    date: '2026-11-30',
+    headline: 'Ubuntu 24.04 原生离线部署包落定、Linux 面板代理上线与全栈版本号统一升级',
+    tag: '20261130-0.1.57-r12',
+    sections: [
+      {
+        comp: 'deploy-dash',
+        compLabel: '部署面板与代理 (deploy-dash / web-vue)',
+        version: '0.1.9 (Web 0.3.1)',
+        items: [
+          '新增全栈「更新日志」汇总弹窗（顶栏与页脚双入口）：集中展示各子系统版本演进，并实时比对当前连接站点的运行版本与目标版本。',
+          '完成 deploy-dash-agent 的 Linux 原生支持（winsys_unix）：读 /proc 与 ss/df/date 采集进程 CPU、常驻内存、监听端口归属与挂载点磁盘容量，编译为 x86_64 静态 musl 程序。',
+          '补齐非 Windows 平台安全与互斥闭环：agent.token 自动设为 0600 仅属主可读写，按安装根与会话双锁文件 flock 实现单实例互斥，try_lock 探测 stack.sh 的 run/stack.lock。',
+          'Linux 下单服务启停直接调用 stack.sh start / stop / restart，守护进程（Spec 045）在 Ubuntu 24.04 真机实测可自动拉起异常退出的服务。'
+        ]
+      },
+      {
+        comp: 'backend',
+        compLabel: '后端 (aios-database / gen-model)',
+        version: '0.1.57',
+        items: [
+          '合入 Bevy 0.20 / glam 0.33 升级主线与 release/0.1.56-r11 发布线全部能力，打通 Ubuntu 24.04 (x86_64-unknown-linux-gnu) 原生 Release 编译与跨平台 CI 门禁。',
+          '合入 e3d-io 分组写入 GPRFTY 显式整数支持与 e3d-model 主线共面/重合面对消及属性编码等价判据（#93、#369）。',
+          '在 Ubuntu 24.04 独立并排实例上跑通 AvevaMarineSample 必备数据 13 库启动自动入库、215 间房常驻空间模型就绪，以及 /api/v1/node/model-status 与三维校审全流程接口。'
+        ]
+      },
+      {
+        comp: 'stack',
+        compLabel: '一键部署入口与打包工具 (stack.ps1 / stack.sh)',
+        version: '0.5.1',
+        items: [
+          '新增纯 Bash 版 Ubuntu 部署入口 stack.sh（不依赖 PowerShell），支持 doctor / up / down / status (-Json) / smoke 与 start / stop / restart 单服务起停，退出码与状态文件严格对齐 stack.ps1。',
+          'stack.sh up 支持等待必备数据（SYST 等）启动入库与超时判据，stop / down 在后端忙时默认拒停（退出码 6）并支持 -Force 强停；90 项函数级自测全绿。',
+          'pack-release.sh 支持按指定后端版本、提交号与新版前端产物组装正式 tar.gz 离线包，逐文件校验 SHA-256、校验可执行位并生成完整 release.json 清单。'
+        ]
+      },
+      {
+        comp: 'frontend',
+        compLabel: '三维校审与查看器前端 (plant3d-web)',
+        version: '0.2.13',
+        items: [
+          '合入 #210 三维校审四处修复：回放后的已确认批注和测量不再误判为「有未确认修改」；嵌入页单据不在退回列表时不再误跳到其他退回单。',
+          '离线与线上部署补齐 Zrimo 旧版 .doc 转换 worker 静态资源（消除预览崩溃 404），发布切换改为传完再原子切换目录消除部署瞬时白屏。',
+          '在 Ubuntu 24.04 新部署栈上通过外部流程模式三维校审全套真机验收：SMOKE (2/2)、TC1 正向全通 (20/20)、TC2 驳回闭环 (33/33)、RESAVE 二次保存与 409 拦截 (23/23)。'
+        ]
+      },
+      {
+        comp: 'plant-ui',
+        compLabel: '三维端与内嵌网页 (plant-ui)',
+        version: '0.1.20',
+        items: [
+          '新增视口渲染统计面板：实时显示显卡信息、帧率、三角形与相机可见网格实例计数（排除视野外原点模型误计）。',
+          '修复树视图点选定位时受滚动区物理惯性干扰未滚到目标行的回归问题。'
+        ]
+      },
+      {
+        comp: 'rs-server',
+        compLabel: '协同与中台服务 (rs-server)',
+        version: '0.2.1',
+        items: [
+          '新增结构化启动配置摘要、HTTP 访问日志与 BRAN 预览提取全链路漏斗 / 0 实例原因诊断日志。',
+          '统一数据中心提资错误契约，补齐 MGMT_THR_DIM_MOD 房间号与内嵌构建提交号元数据。'
+        ]
+      }
+    ]
+  },
+  {
+    id: '2026-11-28-r11',
+    date: '2026-11-28',
+    headline: '0.1.56-r11 统一离线发布包与 Vue 面板 0.1.8 全量收口',
+    tag: '20261128-0.1.56-r11',
+    sections: [
+      {
+        comp: 'deploy-dash',
+        compLabel: '部署面板与代理 (deploy-dash)',
+        version: '0.1.8',
+        items: [
+          '合入 ADR-110 必备数据启动入库状态展示与队列放行提示，修复日志脱敏误伤「密码本」字样的问题并支持日志一键复制。',
+          '数据管理写模式审计补齐 PASS / PASEXT / LCKPSW 等 E3D 口令属性脱敏（#403），走查基线全面去除内网真实 IP（#404）。',
+          '面板配置页与代理支持读写 rs-server 的普华库与 MySQL 连接参数。'
+        ]
+      },
+      {
+        comp: 'backend',
+        compLabel: '后端 (aios-database)',
+        version: '0.1.56',
+        items: [
+          '统一合入项目管理页后端接口（ADR-108 `/api/v1/project/meta*`）、必备数据启动必做与自动重试（ADR-107/110），修复全新空库早期写 pe 导致 storage_version 漏写。',
+          '修复 SurrealDB 2.1.4 在复合索引 `pe_dbnum_noun` 上带过滤条件计数偏大与排序分页重漏行问题（#391、#394、#398、#400）。',
+          '合入 PBS 树重建与逐层读取接口及顶层构件根收敛。'
+        ]
+      },
+      {
+        comp: 'frontend',
+        compLabel: '三维前端 (plant3d-web)',
+        version: '0.2.12-r7',
+        items: [
+          '上线 PBS 树页签（眼睛显隐、多选、右键聚焦/隔离/加载模型、关联房间查看）与近距裁剪修复（#191）。',
+          '支持库内核对结果按构件查看与按 refno 直查（gen-model#128）。'
+        ]
+      },
+      {
+        comp: 'plant-ui',
+        compLabel: '三维端与网页版 (plant-ui)',
+        version: '0.1.19',
+        items: [
+          '合入 PBS 树交互、房间树联动跳转与空房过滤优化（#19、#20、#22、#23、#24）。'
+        ]
+      }
+    ]
+  },
+  {
+    id: '2026-11-26-spec048',
+    date: '2026-11-26',
+    headline: '部署面板默认切换至 Vue 3 单文件架构，新增项目管理页与数据管理页',
+    tag: 'Spec 048 / ADR-106~109',
+    sections: [
+      {
+        comp: 'deploy-dash',
+        compLabel: '部署面板与代理 (deploy-dash)',
+        version: '0.1.7',
+        items: [
+          '内嵌网页切换为 Vue 3 + Pinia 单文件构建产物（ADR-106），通过确定性双构建门禁 gate.mjs 保障零外部请求与逐字节可复现。',
+          '新增「项目管理」页（ADR-108）：查看必备数据库状态表、按类型浏览搜索元素属性、支持手动重新初始化必备库。',
+          '新增「数据管理」页（ADR-109）：经代理由只读账号浏览站点 SurrealDB 表结构与记录、CodeMirror 6 执行 SurrealQL 查询，受控写模式全量记入审计日志。'
+        ]
+      },
+      {
+        comp: 'backend',
+        compLabel: '后端 (aios-database)',
+        version: '0.1.55',
+        items: [
+          '房间树空房展示优化与空房过滤（v0.1.55），部署面板房间规则热配置与预览（v0.1.54）。',
+          '房间重新初始化改为先清后建、持久化回执与启动自动补齐（v0.1.47–0.1.53）。'
+        ]
+      }
+    ]
+  }
+];
+
+function cleanVer(raw: string | undefined | null): string {
+  if (!raw) return '';
+  const m = /(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)/.exec(String(raw));
+  return m ? m[1] : String(raw).trim();
+}
+
+export function extractLiveBadges(st: StatusSnapshotLike | null | undefined): LiveCompBadge[] {
+  const svcs: StatusServiceLike[] = (st && st.services) || [];
+  const findSvc = (name: string): StatusServiceLike | undefined => svcs.find((s: StatusServiceLike) => s.name === name);
+  const beVer = cleanVer(findSvc('backend')?.version) || cleanVer(st?.backend_exe_note);
+  const feVer = cleanVer(findSvc('frontend')?.version);
+  const rsSvc = findSvc('rs_server');
+  const rsVer = rsSvc && rsSvc.enabled === false ? '未启用' : cleanVer(rsSvc?.version);
+  const agentVer = cleanVer(st?.agent_version);
+  const stackVer = cleanVer(st?.stack?.version);
+
+  const rows: Array<{ comp: Exclude<ChangelogCompId, 'all'>; label: string; current: string; latest: string }> = [
+    { comp: 'deploy-dash', label: '面板代理', current: agentVer, latest: '0.1.9' },
+    { comp: 'backend', label: '后端', current: beVer, latest: '0.1.57' },
+    { comp: 'stack', label: 'stack 入口', current: stackVer, latest: '0.5.1' },
+    { comp: 'frontend', label: '前端', current: feVer, latest: '0.2.13' },
+    { comp: 'plant-ui', label: 'plant-ui', current: st ? '随包内嵌' : '', latest: '0.1.20' },
+    { comp: 'rs-server', label: 'rs-server', current: rsVer, latest: '0.2.1' }
+  ];
+
+  return rows.map((r) => ({
+    ...r,
+    current: r.current || '—',
+    upToDate: !!r.current && r.current !== '—' && r.current !== '未启用' && r.current.startsWith(r.latest)
+  }));
+}
+
+export function filterChangelogReleases(
+  releases: readonly ChangelogRelease[],
+  comp: ChangelogCompId,
+  keyword: string
+): ChangelogRelease[] {
+  const q = keyword.trim().toLowerCase();
+  const out: ChangelogRelease[] = [];
+  for (const rel of releases) {
+    const relHit = !q || rel.headline.toLowerCase().includes(q) || rel.tag.toLowerCase().includes(q) || rel.date.includes(q);
+    const sections: ChangelogSection[] = [];
+    for (const sec of rel.sections) {
+      if (comp !== 'all' && sec.comp !== comp) continue;
+      if (!q || relHit || sec.compLabel.toLowerCase().includes(q) || sec.version.toLowerCase().includes(q)) {
+        sections.push(sec);
+      } else {
+        const items = sec.items.filter((it) => it.toLowerCase().includes(q));
+        if (items.length > 0) sections.push({ ...sec, items });
+      }
+    }
+    if (sections.length > 0) {
+      out.push({ ...rel, sections });
+    }
+  }
+  return out;
+}

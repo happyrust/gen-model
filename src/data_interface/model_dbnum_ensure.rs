@@ -246,9 +246,9 @@ async fn capture_snapshot(
         );
         source.verify_path_identity()?;
 
-        let schema = crate::data_interface::direct_store::DirectSchema::open_from_env()?;
+        let schema = crate::data_interface::direct_store::DirectSchema::shared()?;
         let set = crate::data_interface::e3d_collector::open_pinned_set(
-            &schema,
+            schema.as_ref(),
             source.path(),
             source.db_type(),
             source.target_sesno(),
@@ -864,6 +864,7 @@ mod tests {
             model_target: None,
             manifest_hash: "old".into(),
             geometry_count: 0,
+            published_line_count: 0,
             published_via: "regen".into(),
             room: None,
         };

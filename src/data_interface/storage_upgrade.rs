@@ -144,6 +144,8 @@ static LOADED: AtomicBool = AtomicBool::new(false);
 /// 进程启动时是否「整库为空」：没有 `storage_version:current`，也没有任何 `pe` 行。
 /// D-7：这种库从零初始化完成时自动写版本记录，不需要人工点升级。
 static FRESH_DATABASE: AtomicBool = AtomicBool::new(false);
+/// 是否已在启动早期（`essential-data` 与模型/房间写库之前）做过一次空库探测。
+static PRE_STARTUP_PROBED: AtomicBool = AtomicBool::new(false);
 
 fn progress_lock() -> std::sync::RwLockReadGuard<'static, Option<StorageUpgradeProgress>> {
     LAST_PROGRESS
@@ -255,11 +257,43 @@ async fn write_progress(progress: &StorageUpgradeProgress) -> anyhow::Result<()>
 /// 只读一条 `LIMIT 1`：大库上不必数全表；空库上也不会误把「老库但没模型行」当成新库——
 /// 版本记录缺失时，老库同样可能没有 `pe` 行，但那种库确实需要重新初始化，自动写版本
 /// 与人工升级的差别只是少一次点击。判据写进 D-7 的落定说明。
+pub(crate) fn is_fresh_database() -> bool {
+    FRESH_DATABASE.load(Ordering::SeqCst)
+}
+
+/// 在启动阶段尚未向 `pe` 写入任何必备库/房间数据前，锁存一次「库里既没有版本记录、也没有 `pe` 行」的结论。
+pub(crate) async fn probe_fresh_database_before_startup_writes() {
+    let is_fresh = match crate::data_interface::storage_version_reconcile::stored_version().await {
+        Ok(None) => match aios_core::SUL_DB
+            .query("SELECT VALUE id FROM pe LIMIT 1;")
+            .await
+        {
+            Ok(mut response) => match response.take::<Vec<surrealdb::sql::Thing>>(0) {
+                Ok(rows) => rows.is_empty(),
+                Err(_) => false,
+            },
+            Err(_) => false,
+        },
+        Ok(Some(_)) | Err(_) => false,
+    };
+    FRESH_DATABASE.store(is_fresh, Ordering::SeqCst);
+    PRE_STARTUP_PROBED.store(true, Ordering::SeqCst);
+    if is_fresh {
+        println!(
+            "存储架构版本：库里没有版本记录，也没有任何模型行——按全新空库处理，首次初始化完成时自动写版本 {}",
+            aios_core::model_storage::MODEL_STORAGE_VERSION
+        );
+    }
+}
+
 pub(crate) async fn observe_startup(
     report: &crate::data_interface::storage_version_reconcile::StorageVersionReport,
 ) {
     if report.stored.is_some() {
         FRESH_DATABASE.store(false, Ordering::SeqCst);
+        return;
+    }
+    if PRE_STARTUP_PROBED.load(Ordering::SeqCst) {
         return;
     }
     let has_pe = match aios_core::SUL_DB

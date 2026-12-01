@@ -93,9 +93,23 @@ impl Logs {
 }
 
 /// 日志行里含口令一类字样就整行隐去（设计 4.3：隐去在代理端做，账号信息不过网）。
+///
+/// `"密码本"`（如 `rs-server` 的布置密码本映射日志）不是凭证，不触发 `"密码"` 关键字的整行隐去；
+/// 若同一行里除 `"密码本"` 外仍出现 `"密码"` 或其他敏感词，照旧整行隐去。
 pub fn redact(text: String, keywords: &[String]) -> String {
     let lower = text.to_lowercase();
-    if keywords.iter().any(|k| !k.is_empty() && lower.contains(&k.to_lowercase())) {
+    let hit = keywords.iter().any(|k| {
+        if k.is_empty() {
+            return false;
+        }
+        let needle = k.to_lowercase();
+        if needle == "密码" {
+            lower.replace("密码本", "").contains("密码")
+        } else {
+            lower.contains(&needle)
+        }
+    });
+    if hit {
         "（这一行可能含账号信息，已隐去）".to_string()
     } else {
         text
@@ -2136,6 +2150,7 @@ async fn h_create_site(sh: &Arc<Shared>, req: &Request) -> Response {
         room_panel_depth: body.services.room_panel_depth,
         room_extract_rule: body.services.room_extract_rule.clone(),
         room_name_rule: body.services.room_name_rule.clone(),
+        ..Default::default()
     };
     // 不读盘就能查的：端口不是 0、四个不重复，主机、用户、房间关键字合规矩。
     // 和代理的端口撞不撞留给下面的占用表查（那边报的是「冲突」，和撞了别的站点一个说法）
@@ -2354,8 +2369,18 @@ fn finish_create_site(sh: &Arc<Shared>, id: u64, end: CreateEnd) {
 /// 生成配置时的出错信息里万一带着配置文件的内容（解析器会把出错的那一行原样引出来，占好几行），整句换掉：
 /// 这句话会进任务结果和通知，那两处不经过日志的隐去规则，而配置里有数据库的登录信息。
 fn hide_config_text(message: String, services: &stackcfg::ServicesPortUpdate) -> String {
-    let given = services.database_password.as_deref().filter(|p| !p.is_empty());
-    if message.contains('\n') || message.to_ascii_lowercase().contains("password") || given.is_some_and(|p| message.contains(p)) {
+    let lower = message.to_ascii_lowercase();
+    let secrets = [
+        services.database_password.as_deref(),
+        services.rs_plat_ukey.as_deref(),
+        services.rs_puhua_database_password.as_deref(),
+        services.rs_mysql_password.as_deref(),
+    ];
+    if message.contains('\n')
+        || lower.contains("password")
+        || lower.contains("ukey")
+        || secrets.into_iter().flatten().filter(|p| !p.is_empty()).any(|p| message.contains(p))
+    {
         return "详情里带着配置文件的内容，这里不显示".to_string();
     }
     message
@@ -3903,6 +3928,15 @@ async fn h_config_services(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) ->
                     "database_host": u.database_host,
                     "database_user": u.database_user,
                     "database_password_updated": u.database_password.as_deref().is_some_and(|p| !p.is_empty()),
+                    "rs_plat_url": u.rs_plat_url,
+                    "rs_plat_ukey_updated": u.rs_plat_ukey.as_deref().is_some_and(|p| !p.is_empty()),
+                    "rs_puhua_database_ip": u.rs_puhua_database_ip,
+                    "rs_puhua_database_user": u.rs_puhua_database_user,
+                    "rs_puhua_database_password_updated": u.rs_puhua_database_password.as_deref().is_some_and(|p| !p.is_empty()),
+                    "rs_mysql_ip": u.rs_mysql_ip,
+                    "rs_mysql_port": u.rs_mysql_port,
+                    "rs_mysql_user": u.rs_mysql_user,
+                    "rs_mysql_password_updated": u.rs_mysql_password.as_deref().is_some_and(|p| !p.is_empty()),
                     "room_enabled": u.room_enabled,
                     "room_key_words": u.room_key_words,
                 }),
@@ -4977,6 +5011,16 @@ mod create_site_tests {
         }
         // 带着这次给的那一串的
         assert_eq!(hide_config_text("写不进去：s3-样例".into(), &given(Some("s3-样例"))), hidden);
+        let rs_given = stackcfg::ServicesPortUpdate {
+            rs_plat_ukey: Some("ukey-secret-val".into()),
+            rs_puhua_database_password: Some("ph-secret-val".into()),
+            rs_mysql_password: Some("my-secret-val".into()),
+            ..Default::default()
+        };
+        assert_eq!(hide_config_text("plat_ukey 写错了".into(), &rs_given), hidden);
+        assert_eq!(hide_config_text("令牌是 ukey-secret-val".into(), &rs_given), hidden);
+        assert_eq!(hide_config_text("普华密码是 ph-secret-val".into(), &rs_given), hidden);
+        assert_eq!(hide_config_text("MySQL 密码是 my-secret-val".into(), &rs_given), hidden);
     }
 
     #[test]
@@ -5025,6 +5069,40 @@ mod create_site_tests {
         let (ok, text) = job_outcome(&job(proto::JobState::Done, Some(2), &"很长".repeat(300)));
         assert!(!ok);
         assert_eq!(text.chars().count(), 200, "太长的截掉");
+    }
+
+    #[test]
+    fn redact_keeps_codebook_logs_while_hiding_real_passwords() {
+        let kws: Vec<String> = crate::config::DEFAULT_REDACT_KEYWORDS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let codebook_ok = "[2026-11-27 16:00:00] INFO [startup] 成功加载布置密码本映射表".to_string();
+        assert_eq!(redact(codebook_ok.clone(), &kws), codebook_ok);
+        let codebook_warn = "[2026-11-27 16:00:00] WARN [preview] assemble_bran: 密码本为空".to_string();
+        assert_eq!(redact(codebook_warn.clone(), &kws), codebook_warn);
+
+        let real_pwd = "密码本失败，数据库密码=123456".to_string();
+        assert_eq!(redact(real_pwd, &kws), "（这一行可能含账号信息，已隐去）");
+        let v_pwd = "v_password=secret".to_string();
+        assert_eq!(redact(v_pwd, &kws), "（这一行可能含账号信息，已隐去）");
+    }
+
+    #[test]
+    fn redact_does_not_hide_codebook_word_but_hides_real_password() {
+        let keywords: Vec<String> = crate::config::DEFAULT_REDACT_KEYWORDS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let codebook_ok = "已加载电缆密码本 (2 条)".to_string();
+        assert_eq!(redact(codebook_ok.clone(), &keywords), codebook_ok);
+        let codebook_warn = "[2026-11-27 12:00:00] WARN [startup] 密码本未加载".to_string();
+        assert_eq!(redact(codebook_warn.clone(), &keywords), codebook_warn);
+
+        assert_eq!(redact("连接密码=secret".to_string(), &keywords), "（这一行可能含账号信息，已隐去）");
+        assert_eq!(redact("已加载密码本，连接密码=secret".to_string(), &keywords), "（这一行可能含账号信息，已隐去）");
+        assert_eq!(redact("UPDATE USER:1 SET PASS='x'".to_string(), &keywords), "（这一行可能含账号信息，已隐去）");
+        assert_eq!(redact("v_password = root".to_string(), &keywords), "（这一行可能含账号信息，已隐去）");
     }
 }
 

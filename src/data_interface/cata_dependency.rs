@@ -2579,8 +2579,7 @@ mod tests {
         if !project_dir.is_dir() {
             return None;
         }
-        let schema = DirectSchema::open_from_env().ok()?;
-        let template_dir = schema.template_dir().to_path_buf();
+        let template_dir = DirectSchema::template_dir_from_env().ok()?.to_path_buf();
         let mut dirs = vec![project_dir.to_path_buf()];
         if let Some(projects) = project_dir.parent().and_then(Path::parent) {
             let acp = projects.join("AvevaCatalogue").join("acp000");

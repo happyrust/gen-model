@@ -1,3 +1,28 @@
+## 2026-12-01
+
+### 设计布尔与参数化三角化改走 e3d-model 的纯 Rust CSG 内核，本仓与 aios-core 不再带 C++ Manifold（ADR-113）
+
+- **为什么**：e3d-model 已把 CSG 内核换成纯 Rust 的 manifold-rust（经门面 `e3d_model::csg`），本仓却还为自己的设计布尔与参数化三角化链着 C++ 的 manifold-csg：两个内核并存，构建与 CI 一直要 cmake、C++ 编译器与 libclang。aios-core 里另挂着一份没人开的 C++ 绑定 `manifold-sys`。
+- **改**：
+  - `fast_model::manifold_csg`、`manifold_bool`、`manifold_tessellate` 改用 `e3d_model::csg`（门面补了 `batch_difference`，即 C++ `BatchBoolean(Subtract)`）；删 `manifold-csg` 依赖，`manifold` feature 留名改成空；Phase 4 的桥接 trait `MeshSolid` 删掉，三个转网格函数改回收具体类型。
+  - 新守卫 `the_csg_kernel_is_reached_only_through_e3d_model`：不许出现 crate 路径 `manifold_csg::`、`manifold_rust`，也不许有对应依赖。
+  - 生成器指纹 `RULE_TAGS` 追加 `csg-kernel-manifold-rust-v1`：部署后每个盖过模型水位的 DESI 库整库重排一次（ADR-093）。
+  - CI 去掉 cmake、clang、libclang-dev、`LIBCLANG_PATH`、`CXXFLAGS`；`.cargo/config.toml` 去掉 `[env] LIBCLANG_PATH`。
+  - old-aios-core（分支 `refactor/drop-manifold-sys`）删 `manifold` feature、`manifold-sys` 依赖与 `src/csg/`；合并后本仓 `aios_core` 的 `rev` 跟上。
+- **影响**：设计布尔与参数化三角化写出的 `.mesh`、`baked_mesh_id` 变一次；几何验收照旧对 E3D 基准（`rvm-check`，见 e3d-model 计划 Phase 5）。
+- **实测**：`cargo check --all-targets` 无错误、无代码警告；`cargo test --lib` 3993 过 / 0 败 / 177 忽略；`--test model_impact` 2/2；`--bin direct_model_persist` 8/8；`cargo tree -i` 找不到 `manifold-csg`、`manifold-csg-sys`、`manifold-sys`、`cmake`；不设 `LIBCLANG_PATH`、`MANIFOLD_CSG_LIB_*`、`CXXFLAGS` 时 `cargo build --release --bin aios-database` 通过（10 分 51 秒，release 依赖图 598 个包重编了 597 个，没有一个 C++ 或 bindgen 构建）。old-aios-core 缺省 feature `cargo build` 通过，`cargo test` 与起点 `2a96a2f` 同为 161 过 59 败，失败的 59 条逐条相同（都要连活库或本机配置）。
+
+## 2026-11-30
+
+### 后端升至 0.1.57、部署面板升至 0.1.9、stack 升至 0.5.1：Ubuntu 24.04 原生离线部署包落定与全栈更新日志进面板
+
+- **版本升级**：`aios-database`（及 `python/aios_client.py`）升至 `0.1.57`，`deploy-dash` / `deploy-agent` / `deploy-dash-proto` 升至 `0.1.9`（`web-vue` `0.3.1`），`stack.ps1` 与 `stack.sh` 统一升至 `0.5.1`，配套离线包前端 `plant3d-web` 升至 `0.2.13`。
+- **内容**：
+  - **部署面板更新日志汇总**：`web-vue` 新增全栈「更新日志」弹窗（`ChangelogModal.vue`，顶栏与页脚双入口），集中展示部署面板、后端、`stack` 入口、`plant3d-web`、`plant-ui`、`rs-server` 的版本演进，支持按组件与关键词筛选，并与当前连接站点的实时运行版本对表。
+  - **Linux 版面板代理与 Ubuntu 离线包**：完成 `deploy-dash-agent` 的 Linux 静态 `musl` 构建支持（`winsys_unix` 采集 `/proc` 进程/端口/内存与挂载点容量、`agent.token` `0600` 权限、`flock` 单实例与 `stack.lock` 探测、调用 `stack.sh start/stop/restart`）；`pack-release.sh` 支持按指定后端版本、提交号及新版前端产物打出正式 `tar.gz` 离线包。
+  - **后端主线合入与跨平台门禁**：合入 Bevy 0.20 / glam 0.33 升级线、`release/0.1.56-r11` 发布线及 `e3d-io` 分组写入 `GPRFTY` 支持，新增 `.github/workflows/linux-stack-build.yml` 在 Ubuntu 24.04 与 Windows 双端同步验证编译和单测。
+- **实测**：Ubuntu 24.04（`123.57.182.243`）独立并排实例从 `tar.gz` 全新解压启动，必备数据 13 库自动入库、215 间房空间模型就绪、`smoke` 8/8 全绿、部署面板网页与单服务启停及守护拉起通过；经包内前端跑通 `AvevaMarineSample` 外部流程三维校审全套验收（`SMOKE` 2/2、`TC1` 20/20、`TC2` 33/33、`RESAVE` 23/23），同机生产服务进程号与健康检查前后零变化。
+
 ## 2026-11-27
 
 ### 名称口径收口：缺省入口四处修正、批次窗口入口、部署面板「按名称」一档，八条用例在 E3D 真机跑通，提资接上了（ADR-098，#133 #134 #137 #139 #99 #113）
@@ -190,6 +215,32 @@
 - **分支**：`fix/meta-data-at-startup-0.1.55`（基于 `pbs/acceptance-0.1.55`，已验证）与 `fix/meta-data-at-startup`（基于本地
   `refactor`，同样的提交）；本地提交，未推送。
 
+### `/model/records` 按上级节点问：名下只有一部分根有回执时不再漏、不再重复（GitHub #407）
+
+- **为什么**：前端显示模型是拿 SITE / ZONE 问 `POST /api/v1/model/records` 的。库的模型路由是 `memory` 时，只要进程里有这个节点名下一部分根的回执，应答就不对：没回执的根不回读库里的行；外层根与里层根都有回执时每条记录回两遍；问根里面的节点回的是整根。任务在跑、模型落后、只按需生成的站点都会遇到。#74 第 1 点修的是「一条回执都没有」的情形，这是「有一部分」的情形。
+- **改**：
+  - 展开（`handlers::expand_requested_roots`）：先看节点头上有没有有回执的根，再看名下。允许回读的三档（`model_lagging`、`initialization_publishing`、`data_watermark_unestablished`）里，名下有回执的根读投影，其余的读库上让开这些根之后的行，节点在 `durable_fallback_roots` 里点名。
+  - 投影（`ModelMemoryStore::receipt_roots_under`）：只列最外层的有回执的根，并且要求祖先在记录的祖先链上排在根的后面。
+  - 冷读（`model_record_reader`）：新读法 `durable_model_records_outside` / `durable_model_records_outside_window`，每行多带出 `anc`，读回来之后按根让开；原有读法的语句不变。经只读连接池（`model_read_pool::model_records_outside` / `model_records_outside_window`）。
+- **不变**：读库路由（两枚水位相等、没有任务在跑）的应答；单独按根问、批量按根问。不许回读的内存路由（读透等）仍只读投影，但同样不再重复、不再把整根当成在节点名下。
+- **要知道**：
+  - 一份应答里，从库里读出来的记录 `owner` 是请求的那个节点，从投影读出来的是生成根。两种来源各自的 `owner` 此前就是这样，只是原来不会出现在同一份应答里。
+  - 这三档里按上级节点问，现在要读一遍库。
+  - 翻页中途有根新拿到回执时，后一页按新的序列取，这一根的记录可能在后面的页里再出现一次；任务结束后重新取即一致。
+- **验证**：
+  - 用例（经构建锁，`--offline --locked`）：读路上五个模块 189 过 / 0 失败 / 7 忽略，新增 5 条、改 1 条；读源码的两组守卫 4 + 12 过。
+  - 真机（隔离的测试站点，库 ams7330，SITE 读库时 72 条，dev 版），同一个脚本改前改后各跑一遍，改后六段 71 项全部对上：
+
+    | 情形 | 改前按 SITE 问 | 改后 |
+    |---|---|---|
+    | 正常跑一次整库模型重建，任务跑着时反复问 | 65 次里 62 次不是 72 条，从 9 条涨到 144 条 | 52 次都是 72 条 |
+    | 模型落后，强制重新生成一根 | 4 条 | 72 条 |
+    | 模型落后，进程内整库即时生成，4 根失败 | 138 条：69 条每条两遍，另 3 条没有 | 72 条 |
+    | 只按需生成的站点：生成一根、重启、再生成另一根 | 4 条，只有后一根的 | 7 条 |
+
+    问根里面的节点：改前回整根的 4 条，改后 1 条。模型落后的两种情形下，改后按 SITE 一页 20 条翻四页，合起来也与读库时一样。记录：`docs/evidence/2026-11-27-model-records-partial-projection.md`。
+- **没做 / 没验证**：读透形态只有用例，没有在读透的站点上试；真有根失败的增量窗口没有造出来（模型落后是改水位造的，根失败是测试钩造的）；大库上多读一遍库的开销没有量；release 版与前端联调没有跑。按上级节点读库时 `owner` 填的是请求的节点，这一点没有动。
+
 ## 2026-11-25
 
 ### 名称口径的只读接口 `GET /api/v1/name-diff` 与待删除列表的「已被接替」（ADR-098，#133 #134 #137 #138；套件用例 #139）
@@ -223,6 +274,58 @@
   - `scripts/stack/New-StackRelease.ps1` 去掉文件头重复的 UTF-8 BOM，收 mosquitto 时排除 `Uninstall.exe`。
   - 异地协同拓扑与同步实况（Spec 047）：后端新增进程内在途进度登记 `src/relay/activity.rs`、CBA 克隆按块字节进度回调与回环只读接口 `GET /api/v1/collab/activity`（含发布台账、落盘记录与 `data_batch` 增量任务关联）；部署代理新增 `GET /v1/collab/activity` 转发、模拟数据与能力名 `collab.activity.v1`；网页新增 `j2-collab-topo.js` 与 `j3-collab-live.js`，完成组状态列表/拓扑切换、实时连线动效、五段进度、近 10 分钟时间轴及 4 步组网向导（含实时前置校验与拓扑预览）。
 - **实测**：已在云端独立双站沙盒完成 SC-1 至 SC-10 实测，待按需在跨主机生产网复核。记录：`specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24.md`、`specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24-round2.md`。第二轮 SC-1 正向 10/10（落盘 2.0–4.1 秒、入队 12.8–28.3 秒）、反向 1/1（落盘 1.6 秒、入队 28.5 秒），SC-6 为 200/200（485.5 秒，读错 0，`.incoming` / `.bak` 入队 0），SC-8 双站向导 8 秒收敛，SC-10 端口冲突回 409 `broker_port_taken`、代理重启 0.6 秒拉起 broker。沙盒在同一台云端主机上，双站加双代理，进程只听回环。SC-7、SC-9 以及 SC-10 的整包升级停起没有放进这轮步骤。
+## 0.1.56 — 2026-11-26
+
+### PBS 树后端重建与逐层读取接口、顶层构件根收敛及双前端（`plant3d-web` / `plant-ui` v0.1.16）整包更新
+
+- **为什么**：现场项目需要按工程分解结构（PBS：项目 → 厂房 → 机组 → 厂房号 → 层位 → 层 → 房间 → 专业 → 构件）逐层懒加载浏览三维模型，并与房间树、模型树保持统一的显隐、定位、聚焦与隔离交互。
+- **改**：
+  - **后端 PBS 树重建与查询接口（`gen-model`）**：
+    - 新增 `POST /api/v1/pbs/rebuild`（六段编排，构件段开跑前自动重放 hd 版 `fn::room_code`）与 `/api/v1/health` `pbs` 段。
+    - 新增 `GET /api/v1/pbs/roots`、`GET /api/v1/pbs/children?parent=pbs:<n>`（缺父节点回 `404`）、`GET /api/v1/pbs/ancestors?refno=a_b` 与 `GET /api/v1/pbs/refnos?node=pbs:<n>`（返回全量构件 `refnos` 与顶层构件根 `root_refnos`，大幅收敛整间房模型记录查询次数）。
+    - 一键部署入口 `stack.ps1` 与离线包带齐 `resource/ssc_level.xlsx`、`resource/专业分类.xlsx`。
+  - **双前端同步与整包升级**：
+    - `plant-ui` 升至 `v0.1.16`：合入「PBS 树」dock 页签（ADR-0037：逐层懒加载、实际可见性四态眼睛与只读查询、跨页签选中联动、高分屏窄面板横向滚动、`过滤空节点`、多选批量右键菜单、整树核对告警）与「三维数据提资」（ADR-0036）及帮助/关于版本展示。
+    - `plant3d-web` 同步 `0.2.12-pbs`（PBS 页签与部署状态 PBS 卡片），部署面板升级至 `0.1.7`。
+  - **版本同步**：`gen-model` 升至 `0.1.56`（同步 `Cargo.toml`、`Cargo.lock` 与 `python/aios_client.py` 的 `EXPECTED_SERVER_VERSION`）。
+- **验证**：`gen-model` `web_service::pbs` 11 项单测全绿；`plant-ui` 全量单测与 Clippy 通过；经 AIOS 部署监控面板 + `ego-lite` 真机全链路验收通过。
+
+## 0.1.55 — 2026-11-25
+
+### 房间树空房展示优化与空房过滤、离线部署整包更新
+
+- **为什么**：在现场项目（如 AMS）房间树中，部分拥有边界面板但内部实际没有任何归属构件的房间在展开前仍显示 `>` 展开箭头，点击展开后才发现为 `0 个构件`；同时在房间数量较多时，用户需要一键隐藏空房间以聚焦有效房间。
+- **改**：
+  - **前端房间树（`plant-ui`）**：
+    - `crates/plant-ui-app/src/spatial_api.rs`：房间列表请求 `GET /api/v1/spatial/rooms` 固定携带 `member_counts=1`，直接获取每间房的归属构件数（`member_count`）。
+    - `crates/plant-ui/src/room_tree.rs`：`RoomListItem` 新增 `member_count: Option<u64>`；当 `panel_count == 0` 或 `member_count == Some(0)` 时直接作为叶子节点展示（隐藏 `>` 展开图标，不再发树请求，并在悬停提示面板数与 `0 个构件`）。
+    - `crates/plant-ui/src/workbench/room_tree.rs`、`crates/plant-ui/src/vm.rs`、`crates/plant-ui-app/src/main.rs`：在房间树顶部状态栏新增「过滤空房间」开关（`RoomTreeAction::SetHideEmpty`），一键隐藏无边界面板或 0 构件的空房间。
+  - **版本与整包同步**：`gen-model` 升级至 `0.1.55`（同步 `Cargo.toml`、`Cargo.lock` 与 `python/aios_client.py` 的 `EXPECTED_SERVER_VERSION`），并重新打包发布离线部署包。
+- **验证**：
+  - `plant-ui`：`cargo test -p plant-ui room_tree` 15 项测试全部通过（含新增 `zero_member_room_has_no_expand_arrow_and_hide_empty_filters_both`）；`cargo test -p rs-plant spatial_api` 2 项测试全部通过；WASM 发行包构建通过。
+- **发布方式**：GitHub 仅以源码 Tag `v0.1.55` 发布版本说明（不附带 `.exe` 二进制下载），离线部署整包于本地 `releases/` 目录生成。
+
+## 0.1.54 — 2026-11-24
+
+### 部署面板房间规则热配置、正则提取与实时预览、plant-ui 房间树深链接跳转与增量监控定稿
+
+- **为什么**：现场项目的房间节点命名规范各不相同（如标准 `-RM` 模式 `R972` 与 `-R-` 编码模式 `UJA10·30001` / `UJA12.30101-1`），此前规则固定在编译期与 `DbOption.toml` 中，每次调整都需要改配置并重启/重新部署后端，且无法在重建前预览提取结果。本版将房间规则的配置、实时预览、热更新、一键重新初始化与跳转 `plant-ui` 房间树收口到部署面板，并同步收齐增量监控面板与队列保活的近期修正。
+- **改**：
+  - **后端运行期房间规则与预览接口（`gen-model`）**：
+    - `src/options.rs`：新增 `room_noun`、`room_panel_depth`、`room_name_rule`、`room_extract_rule` 配置字段及运行期热覆盖（`set_runtime_room_rule`、`effective_room_key_words`、`effective_room_hierarchy`、`effective_room_name_rule`、`effective_room_extract_rule`）。
+    - `src/fast_model/`（`room_model.rs`、`room_topology.rs`、`room_resident.rs`、`room_anchor_sync.rs`、`lib.rs`、`data_interface/model_update_plan.rs`）：支持运行期 `RoomHierarchy::Custom` 自定义房间节点类型与面板搜索层数、`RoomNumExtractor` 正则提取房间号（留空默认按 `-` 分割取最后一段；填写正则有第 1 捕获组取第 1 组，否则取整段匹配）及 `RoomNameMatcher` 运行期正则校验。
+    - `src/web_service/`（`mod.rs`、`handlers.rs`）：新增 `GET / PUT /api/v1/rooms/rule`（无需重启进程热更新房间开关与规则）和只读预览接口 `POST /api/v1/rooms/rule/preview`（返回漏斗统计、节点 `refno`、节点名称、提取房间号、面板数与未通过原因）。
+  - **部署监控面板与代理（`tools/deploy-dash` 0.1.6，已合入并完善）**：
+    - 在「房间」Tab 页顶部与「设置 → 后端 → 房间」配置栏新增房间规则热配置面板，支持开关、关键字、节点类型、面板层数、房间号提取正则与命名正则，无需停服或重新部署即可保存并触发重新初始化。
+    - 内置 **标准 `-RM` 模式**（`FRMW` · `-RM` · 提取留空 · `^[A-Z]\d{3}$`）与 **`-R-` 编码模式**（`FRMW` · `-R-` · `-R-([^-]+)` · `^[A-Z0-9]+[·.]\d+$`）一键快捷预设，并提供 **预览房间号** 实时试跑表。
+    - 房间清单与预览表支持一键跳转 `plant-ui` 房间树（`?tab=room_tree&room=<refno>`）；配套 `plant-ui`（`crates/plant-ui-app/src/main.rs`）支持 URL 参数自动切换「房间树」并定位展开对应房间节点。
+  - **版本与基准同步**：基于最新 `origin/refactor`（含 PR #321、#323、#325、#326、#331、#337、#338、#339、#340–#345 及增量监控收口）发布 `0.1.54`，同步升级 `Cargo.toml`、`Cargo.lock` 与 `python/aios_client.py` 的 `EXPECTED_SERVER_VERSION`。
+- **验证**：
+  - `cargo check --lib`（`release/0.1.54` 工作树）编译通过。
+  - `node tools/deploy-dash/web/build/build.js` 与 `node tools/deploy-dash/tests/web-unit.js` 全部通过。
+  - `cargo test --manifest-path tools/deploy-dash/Cargo.toml --workspace` 全部通过。
+  - 本机 AMS（`AvevaMarineSample`）实机验收：E3D TTY 改名 `7997` 房间节点为 `-R-` 格式后，在部署面板完成实时预览、预设切换、免重新部署热保存、重新初始化（`4` 间房全部精准提取 `UJA10.30001` / `UJA10.30002` / `UJA12.30101`）、跳转 `plant-ui` 自动展开房间树，以及增量同步暂停/恢复队列与 7 步阶段进度条验收。
+- **发布方式**：本次仅以源码 Tag `v0.1.54` 在 GitHub 发布版本说明，不附带 `.exe` 二进制下载。
 
 ## 0.1.53 — 2026-11-22
 

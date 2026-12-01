@@ -56,7 +56,7 @@ impl AiosDBManager {
     ) -> anyhow::Result<Option<PlantMesh>> {
         self.get_plant_mesh(geo_hash)
             .await
-            .map(|x| x.map(|x| x.transform_by(&t.compute_matrix().as_dmat4())))
+            .map(|x| x.map(|x| x.transform_by(&t.to_matrix().as_dmat4())))
     }
 
     ///获得变换后的mesh的标高

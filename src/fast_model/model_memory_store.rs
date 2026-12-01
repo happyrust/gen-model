@@ -32,6 +32,7 @@ use glam::DMat4;
 use serde::{Deserialize, Serialize};
 
 use crate::data_interface::projection_removal::RemovalAuthority;
+use crate::fast_model::e3d_mesh_store::LineKind;
 use crate::fast_model::e3d_model_service::ModelTarget;
 
 /// 一条记录落在哪个投影域里。
@@ -129,10 +130,10 @@ impl ProjectedGeometry {
                 self.world_bounds[0].into(),
                 self.world_bounds[1].into(),
             ),
-            world_trans: Transform::from_matrix(self.world_transform.as_mat4()),
+            world_trans: aios_core::transform_from_mat4(self.world_transform.as_mat4()),
             insts: vec![aios_core::ModelHashInst {
                 geo_hash: self.mesh_id.clone(),
-                transform: Transform::from_matrix(local),
+                transform: aios_core::transform_from_mat4(local),
                 ..Default::default()
             }],
             has_neg: self.tube.is_none() && matches!(&self.shape, ProjectedShape::Baked),
@@ -143,6 +144,39 @@ impl ProjectedGeometry {
     }
 }
 
+/// 一条独立投影的 3D 线框记录（2026-11-27 全链路线框计划 Phase 3 Task 3.1）。
+///
+/// 按构造与 [`ProjectedGeometry`] 完全隔离：绝不进入 `geometries` / `GLOBAL_AABB_TREE` /
+/// 房间归属 / 碰撞净距 / 体积统计。端点坐标落内容寻址 `<meshes_dir>/<line_id>.lines`，
+/// 同 `(root, kind)` 共享同一个 `.lines` 文件以避免万级轴网产生零碎文件。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectedLine {
+    /// 投影域内唯一记录 id（`mark_<w0>_<w1>` 或 `cl_<geom_record_id>`）。
+    pub record_id: String,
+    /// 所属生成根。
+    #[serde(with = "refno_wire")]
+    pub root: RefNo,
+    /// 产出该线框的源元素 refno。
+    #[serde(with = "refno_wire")]
+    pub source_refno: RefNo,
+    pub dbnum: u32,
+    pub source_sesno: u32,
+    pub noun: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    pub kind: LineKind,
+    /// 内容寻址 `.lines` 文件键（`<meshes_dir>/<line_id>.lines`）。
+    pub line_id: String,
+    /// 本条目在 `<line_id>.lines` 内的起始线段下标（每段 6 个 `f32`）。
+    pub segment_offset: u32,
+    /// 本条目的独立线段数。
+    pub segment_count: u32,
+    /// 世界系包围盒（mm）。
+    pub world_bounds: [[f32; 3]; 2],
+    /// 「自身 → 顶层」打包祖先链（供 `/api/v1/model/lines` 祖先查询）。
+    pub ancestors: Vec<i64>,
+}
+
 /// 一个生成根上一次投影留下的回执，用来判断「目标没变，不必重算」。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RootReceipt {
@@ -150,6 +184,9 @@ pub struct RootReceipt {
     pub model_target: Option<ModelTarget>,
     pub manifest_hash: String,
     pub geometry_count: usize,
+    /// 本根发布的 3D 线框条目数（纯线框根如 `GRIDWL` / `AIDGRO` / 纯等高线靠此区分于空根）。
+    #[serde(default)]
+    pub published_line_count: usize,
     /// 这一根这轮是怎么发布的（ADR-066，观测用）：`"regen"` 整根重算 / `"transform"` 刚体前移便宜路。
     /// 旧回执没有这一列 → `"regen"`。落 `gen_root.published_via` 供观测，不进任何判据。
     #[serde(default = "default_published_via")]
@@ -272,6 +309,21 @@ pub struct ProjectionCommit {
     /// 与它们被写下时的语义一致。
     #[serde(default)]
     pub scope: CommitScope,
+    /// 面板子树内容签名（子树元素位置的定序摘要）：生成侧证实「DFS 读到的元素
+    /// 全在子树内」才填——此时 preload 把它组装进内容键（`panelsig-v1:{依赖摘要}:{子树摘要}`）
+    /// 跨会话复用；文件代数变了但子树位置没动仍是真命中。`None` = 这根的读面越出子树或
+    /// 不是面板量级，退回版本键的语义（每代全失效）。旧工件无此格，反序列化落 `None`。
+    #[serde(default)]
+    pub panel_signature: Option<String>,
+    /// 这根整根重生成带来的全部 3D 线框（`WholeRoot` 提交为 `Some`，按根整批替换；`None` = 不动已有线框）。
+    #[serde(default)]
+    pub lines: Option<Vec<ProjectedLine>>,
+    /// 局部提交（`Partial`）要删掉的 3D 线框 `record_id`。
+    #[serde(default)]
+    pub line_removals: Vec<String>,
+    /// 局部提交（`Partial`）要新增或替换的 3D 线框记录。
+    #[serde(default)]
+    pub line_upserts: Vec<ProjectedLine>,
 }
 
 mod refno_wire {
@@ -324,6 +376,9 @@ impl ProjectionCommit {
             && self.upserts.is_empty()
             && self.receipt.is_none()
             && self.point_sets.is_none()
+            && self.lines.is_none()
+            && self.line_removals.is_empty()
+            && self.line_upserts.is_empty()
     }
 }
 
@@ -345,6 +400,14 @@ struct ScopeState {
     /// 生成根 → 这根最近一次 `WholeRoot` 提交带来的路由成员 P 点集（`pe_ptset` 行的来源）。
     /// 有条目 = 本进程这一世真提交过（空表也是条目）；没条目的根（从库里恢复的视图、没带点集的旧产物）落库时不动它的 `pe_ptset` 行。
     point_sets: BTreeMap<i64, Vec<crate::fast_model::ptset_rows::ProjectedPointSet>>,
+    /// 独立 3D 线框存储：绝不混入 `geometries` / `by_ancestor` / `root_bounds` / `room_changes`。
+    lines: BTreeMap<String, ProjectedLine>,
+    /// 生成根 → 挂在该根下的线框 `record_id`。
+    lines_by_root: BTreeMap<i64, BTreeSet<String>>,
+    /// 打包祖先 → 挂在该祖先下的线框 `record_id`（供 `/api/v1/model/lines` 祖先查询）。
+    lines_by_ancestor: BTreeMap<i64, BTreeSet<String>>,
+    /// 本进程明确提交过线框全集的根（哪怕为空集，落库时用于清理 `model_line` 旧行）。
+    line_roots_committed: BTreeSet<i64>,
     /// Roots remain discoverable after failed refresh, including empty roots.
     invalidated_roots: BTreeSet<i64>,
     /// 生成根 → 整根有效几何的并集盒缓存（N3：周边管道查询粗筛用，避免每次遍历全部投影记录）。
@@ -610,6 +673,72 @@ impl ScopeState {
         Some(record)
     }
 
+    fn insert_line(&mut self, line: ProjectedLine) {
+        self.remove_line(&line.record_id);
+        let packed_root = packed_refno(line.root);
+        self.lines_by_root
+            .entry(packed_root)
+            .or_default()
+            .insert(line.record_id.clone());
+        for &ancestor in &line.ancestors {
+            self.lines_by_ancestor
+                .entry(ancestor)
+                .or_default()
+                .insert(line.record_id.clone());
+        }
+        self.lines.insert(line.record_id.clone(), line);
+    }
+
+    fn remove_line(&mut self, record_id: &str) -> Option<ProjectedLine> {
+        let line = self.lines.remove(record_id)?;
+        let packed_root = packed_refno(line.root);
+        if let Some(bucket) = self.lines_by_root.get_mut(&packed_root) {
+            bucket.remove(record_id);
+            if bucket.is_empty() {
+                self.lines_by_root.remove(&packed_root);
+            }
+        }
+        for &ancestor in &line.ancestors {
+            if let Some(bucket) = self.lines_by_ancestor.get_mut(&ancestor) {
+                bucket.remove(record_id);
+                if bucket.is_empty() {
+                    self.lines_by_ancestor.remove(&ancestor);
+                }
+            }
+        }
+        Some(line)
+    }
+
+    fn replace_root_lines(&mut self, root: RefNo, new_lines: Vec<ProjectedLine>) {
+        let packed = packed_refno(root);
+        if let Some(old_ids) = self.lines_by_root.remove(&packed) {
+            for id in old_ids {
+                self.remove_line(&id);
+            }
+        }
+        self.line_roots_committed.insert(packed);
+        for line in new_lines {
+            self.insert_line(line);
+        }
+    }
+
+    fn clear_root_lines(&mut self, root: RefNo) {
+        let packed = packed_refno(root);
+        self.line_roots_committed.remove(&packed);
+        if let Some(old_ids) = self.lines_by_root.remove(&packed) {
+            for id in old_ids {
+                self.remove_line(&id);
+            }
+        }
+    }
+
+    fn line_ids_under(&self, root: RefNo) -> Vec<String> {
+        self.lines_by_ancestor
+            .get(&packed_refno(root))
+            .map(|bucket| bucket.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     fn record_ids_under(&self, root: RefNo) -> Vec<String> {
         self.by_ancestor
             .get(&packed_refno(root))
@@ -630,6 +759,9 @@ impl ScopeState {
         for record_id in &commit.removals {
             self.remove(record_id);
         }
+        for line_id in &commit.line_removals {
+            self.remove_line(line_id);
+        }
     }
 
     /// 落 upserts、盖回执；返回**实际入库**的那份回执。`WholeRoot` 原样入库；`Partial` 的章在
@@ -641,15 +773,28 @@ impl ScopeState {
     ) -> Option<(RefNo, RootReceipt)> {
         let scope = commit.scope;
         let point_sets = commit.point_sets;
+        let lines = commit.lines;
+        let line_upserts = commit.line_upserts;
         for record in commit.upserts {
             self.insert(record);
+        }
+        for line in line_upserts {
+            let packed_root = packed_refno(line.root);
+            self.line_roots_committed.insert(packed_root);
+            self.insert_line(line);
         }
         let (root, mut receipt) = commit.receipt?;
         if scope == CommitScope::Partial {
             self.stamp_partial_receipt(root, &mut receipt);
-        } else if let Some(point_sets) = point_sets {
-            // 整根提交带的点集就是这根的全集，整批替换；没带（只重盖章）与局部提交不动已有的。
-            self.point_sets.insert(packed_refno(root), point_sets);
+        } else {
+            if let Some(point_sets) = point_sets {
+                // 整根提交带的点集就是这根的全集，整批替换；没带（只重盖章）与局部提交不动已有的。
+                self.point_sets.insert(packed_refno(root), point_sets);
+            }
+            if let Some(lines) = lines {
+                receipt.published_line_count = lines.len();
+                self.replace_root_lines(root, lines);
+            }
         }
         let sesno = self
             .published_sesno
@@ -680,6 +825,7 @@ impl ScopeState {
         self.root_bounds.remove(&packed);
         self.commit_ticks.remove(&packed);
         self.point_sets.remove(&packed);
+        self.clear_root_lines(root);
         for id in self.record_ids_under(root) {
             let shared = self.geometries.get(&id).is_some_and(|record| {
                 record
@@ -704,6 +850,7 @@ impl ScopeState {
     fn retire_deleted_root(&mut self, root: RefNo) -> usize {
         let packed = packed_refno(root);
         self.point_sets.remove(&packed);
+        self.clear_root_lines(root);
         let ids = self.record_ids_under(root);
         let branches = ids
             .iter()
@@ -829,6 +976,10 @@ impl ScopeState {
                 .expect("projection is serializable");
         receipt.manifest_hash = manifest_hash;
         receipt.geometry_count = geometry_count;
+        receipt.published_line_count = self
+            .lines_by_root
+            .get(&packed_refno(root))
+            .map_or(0, BTreeSet::len);
     }
 
     #[cfg(test)]
@@ -1379,6 +1530,18 @@ impl ModelMemoryStore {
         for id in old {
             state.remove(&id);
         }
+        let old_lines = state
+            .lines
+            .values()
+            .filter(|line| line.dbnum == dbnum)
+            .map(|line| line.record_id.clone())
+            .collect::<Vec<_>>();
+        for id in old_lines {
+            state.remove_line(&id);
+        }
+        state
+            .line_roots_committed
+            .retain(|packed| RefNo::new((*packed >> 32) as u32, *packed as u32).dbno() != dbnum);
         state.receipts.retain(|_, receipt| {
             receipt
                 .model_target
@@ -1527,6 +1690,18 @@ impl ModelMemoryStore {
         for id in old {
             state.remove(&id);
         }
+        let old_lines = state
+            .lines
+            .values()
+            .filter(|line| line.dbnum == dbnum)
+            .map(|line| line.record_id.clone())
+            .collect::<Vec<_>>();
+        for id in old_lines {
+            state.remove_line(&id);
+        }
+        state
+            .line_roots_committed
+            .retain(|packed| RefNo::new((*packed >> 32) as u32, *packed as u32).dbno() != dbnum);
         state.receipts.retain(|_, receipt| {
             // A targetless receipt is legacy/ambiguous: after any whole-dbnum
             // wipe it cannot prove ownership or freshness, so fail closed and
@@ -1710,11 +1885,18 @@ impl ModelMemoryStore {
             .unwrap_or_default()
     }
 
-    /// 一个祖先名下**盖过章的生成根**（ADR-086 D1）：`/model/records` 拿一个不是生成根的节点（ZONE / SITE）来问时，
+    /// 一个祖先名下**最外层的、盖过章的生成根**（ADR-086 D1）：`/model/records` 拿一个不是生成根的节点（ZONE / SITE）来问时，
     /// 先把它展成投影里有回执的根，再按根取记录——记录的 `owner` 仍是各自的生成根，与库上 `inst_relate.in` 同口径。
     ///
-    /// 判据是记录的祖先链（`by_ancestor` 就是旧 `anc CONTAINS` 的索引形态）：根自己等于祖先、或根名下任一条记录的
-    /// 祖先链含这个祖先。没有记录的空根（`NoRenderableGeometry` 的回执）判不出归属，但它本来也贡献不了记录，略过。
+    /// 判据是记录的祖先链（「自身 → 顶层」；`by_ancestor` 就是旧 `anc CONTAINS` 的索引形态）：根名下任一条记录的链里，
+    /// 这个祖先排在根的**后面**。只看「链里有没有这个祖先」不够（GitHub #407）：问的其实是根**里面**的一个节点时，
+    /// 根名下落在这个节点以下的记录，链里同样有它——那是 [`Self::receipt_root_above`] 的情形，这里不该把整根列出来。
+    ///
+    /// 只列最外层的（GitHub #407）：嵌套的根靠祖先链共享记录，外层根的整根快照已经含着里层根的记录，两根都列出来
+    /// 每条记录就读两遍。链上根与祖先之间还有别的有回执的根，这一根就由那一根带出来，不单列；祖先自己有回执时
+    /// 只有它自己。
+    ///
+    /// 没有记录的空根（`NoRenderableGeometry` 的回执）判不出归属，但它本来也贡献不了记录，略过。
     /// 结果按打包 refno 升序，与 [`Self::roots`] 同序。
     pub fn receipt_roots_under(&self, scope: ProjectionScope<'_>, ancestor: RefNo) -> Vec<RefNo> {
         let packed_ancestor = packed_refno(ancestor);
@@ -1722,19 +1904,38 @@ impl ModelMemoryStore {
         let Some(state) = scopes.get(&scope.key()) else {
             return Vec::new();
         };
+        if state.receipts.contains_key(&packed_ancestor) {
+            return vec![ancestor];
+        }
         state
             .receipts
             .keys()
             .filter(|&&packed_root| {
-                if packed_root == packed_ancestor {
-                    return true;
-                }
-                state
+                let Some(record) = state
                     .by_ancestor
                     .get(&packed_root)
                     .and_then(|bucket| bucket.iter().next())
                     .and_then(|record_id| state.geometries.get(record_id))
-                    .is_some_and(|record| record.ancestors.contains(&packed_ancestor))
+                else {
+                    return false;
+                };
+                let Some(at_root) = record
+                    .ancestors
+                    .iter()
+                    .position(|&packed| packed == packed_root)
+                else {
+                    return false;
+                };
+                let above_root = &record.ancestors[at_root + 1..];
+                let Some(to_ancestor) = above_root
+                    .iter()
+                    .position(|&packed| packed == packed_ancestor)
+                else {
+                    return false;
+                };
+                !above_root[..to_ancestor]
+                    .iter()
+                    .any(|packed| state.receipts.contains_key(packed))
             })
             .map(|&packed| RefNo::new((packed >> 32) as u32, packed as u32))
             .collect()
@@ -1805,6 +2006,19 @@ impl ModelMemoryStore {
                 outer.extend(above.iter().copied().filter(|packed| resident(packed)));
                 records.entry(record_id).or_insert_with(|| record.clone());
             }
+            for line_id in state.line_ids_under(*node) {
+                let Some(line) = state.lines.get(&line_id) else {
+                    continue;
+                };
+                let split = line
+                    .ancestors
+                    .iter()
+                    .position(|packed| *packed == packed_node)
+                    .map_or(0, |position| position + 1);
+                let (inside, above) = line.ancestors.split_at(split);
+                removed.extend(inside.iter().copied().filter(|packed| resident(packed)));
+                outer.extend(above.iter().copied().filter(|packed| resident(packed)));
+            }
         }
         let unpack = |packed: i64| RefNo::new((packed >> 32) as u32, packed as u32);
         SubtreeClosure {
@@ -1823,6 +2037,7 @@ impl ModelMemoryStore {
             state.publication_acks.remove(&packed);
             state.root_bounds.remove(&packed);
             state.point_sets.remove(&packed);
+            state.clear_root_lines(root);
         }
     }
 
@@ -1875,6 +2090,92 @@ impl ModelMemoryStore {
             .point_sets
             .get(&packed_refno(root))
             .cloned()
+    }
+
+    /// 祖先/根名下的全部 3D 线框（按 `lines_by_ancestor` 索引，支持 SITE/ZONE/生成根/单件查询）。
+    pub fn lines_of_root(&self, scope: ProjectionScope<'_>, root: RefNo) -> Vec<ProjectedLine> {
+        let scopes = self.read();
+        let Some(state) = scopes.get(&scope.key()) else {
+            return Vec::new();
+        };
+        state
+            .line_ids_under(root)
+            .into_iter()
+            .filter_map(|id| state.lines.get(&id).cloned())
+            .collect()
+    }
+
+    /// 本进程明确提交过线框全集的单个生成根的线框表（供落库适配器判断是清旧写新还是不动库行）。
+    pub fn lines_of_exact_root_opt(
+        &self,
+        scope: ProjectionScope<'_>,
+        root: RefNo,
+    ) -> Option<Vec<ProjectedLine>> {
+        let scopes = self.read();
+        let state = scopes.get(&scope.key())?;
+        let packed = packed_refno(root);
+        if !state.line_roots_committed.contains(&packed) {
+            return None;
+        }
+        Some(
+            state
+                .lines_by_root
+                .get(&packed)
+                .map(|ids| {
+                    ids.iter()
+                        .filter_map(|id| state.lines.get(id).cloned())
+                        .collect()
+                })
+                .unwrap_or_default(),
+        )
+    }
+
+    /// 某库在进程内投影里的全部 3D 线框。
+    pub fn lines_of_dbnum(&self, scope: ProjectionScope<'_>, dbnum: u32) -> Vec<ProjectedLine> {
+        let scopes = self.read();
+        let Some(state) = scopes.get(&scope.key()) else {
+            return Vec::new();
+        };
+        state
+            .lines
+            .values()
+            .filter(|line| line.dbnum == dbnum)
+            .cloned()
+            .collect()
+    }
+
+    /// 某祖先/根名下的 3D 线框条目数（零克隆快路径）。
+    pub fn line_count_of_root(&self, scope: ProjectionScope<'_>, root: RefNo) -> usize {
+        let scopes = self.read();
+        scopes
+            .get(&scope.key())
+            .and_then(|state| state.lines_by_ancestor.get(&packed_refno(root)))
+            .map_or(0, BTreeSet::len)
+    }
+
+    /// 查出候选 `line_id` 中哪些仍在投影里被任何线框条目引用（`.lines` 回收保护）。
+    pub fn line_ids_in_use(
+        &self,
+        scope: ProjectionScope<'_>,
+        candidates: &BTreeSet<String>,
+    ) -> BTreeSet<String> {
+        if candidates.is_empty() {
+            return BTreeSet::new();
+        }
+        let scopes = self.read();
+        let Some(state) = scopes.get(&scope.key()) else {
+            return BTreeSet::new();
+        };
+        let mut found = BTreeSet::new();
+        for line in state.lines.values() {
+            if candidates.contains(&line.line_id) {
+                found.insert(line.line_id.clone());
+                if found.len() == candidates.len() {
+                    break;
+                }
+            }
+        }
+        found
     }
 
     pub fn receipt(&self, scope: ProjectionScope<'_>, root: RefNo) -> Option<RootReceipt> {
@@ -2137,6 +2438,7 @@ mod tests {
             model_target: None,
             manifest_hash: hash.into(),
             geometry_count: count,
+            published_line_count: 0,
             published_via: "regen".into(),
             room: None,
         }
@@ -2410,6 +2712,7 @@ mod tests {
                         model_target: None,
                         manifest_hash: whole_hash.clone(),
                         geometry_count: whole_count,
+                        published_line_count: 0,
                         published_via: "regen".into(),
                         room: None,
                     },
@@ -2434,6 +2737,7 @@ mod tests {
                         model_target: None,
                         manifest_hash: "placeholder".into(),
                         geometry_count: 0,
+                        published_line_count: 0,
                         published_via: "unit".into(),
                         room: None,
                     },
@@ -2484,6 +2788,7 @@ mod tests {
             model_target: None,
             manifest_hash: "as-written".into(),
             geometry_count: 9,
+            published_line_count: 0,
             published_via: "regen".into(),
             room: None,
         };
@@ -2521,6 +2826,7 @@ mod tests {
                         model_target: None,
                         manifest_hash: "seed".into(),
                         geometry_count: 1,
+                        published_line_count: 0,
                         published_via: "regen".into(),
                         room: None,
                     },
@@ -2555,6 +2861,7 @@ mod tests {
                                     model_target: None,
                                     manifest_hash: "placeholder".into(),
                                     geometry_count: 0,
+                                    published_line_count: 0,
                                     published_via: "unit".into(),
                                     room: None,
                                 },
@@ -2634,6 +2941,7 @@ mod tests {
                                     model_target: None,
                                     manifest_hash: version.to_string(),
                                     geometry_count: count,
+                                    published_line_count: 0,
                                     published_via: default_published_via(),
                                     room: None,
                                 },
@@ -2676,6 +2984,7 @@ mod tests {
                             model_target: None,
                             manifest_hash: manifest.into(),
                             geometry_count: 1,
+                            published_line_count: 0,
                             published_via: default_published_via(),
                             room: None,
                         },
@@ -2709,6 +3018,7 @@ mod tests {
             model_target: None,
             manifest_hash: "manifest".into(),
             geometry_count: 1,
+            published_line_count: 0,
             published_via: default_published_via(),
             room: None,
         };
@@ -2813,6 +3123,7 @@ mod tests {
             model_target: None,
             manifest_hash: "manifest".into(),
             geometry_count: 1,
+            published_line_count: 0,
             published_via: default_published_via(),
             room: None,
         };
@@ -2875,6 +3186,7 @@ mod tests {
             model_target: None,
             manifest_hash: "test".into(),
             geometry_count: 1,
+            published_line_count: 0,
             published_via: "regen".into(),
             room: None,
         };
@@ -3047,6 +3359,7 @@ mod tests {
                         model_target: None,
                         manifest_hash: "legacy".into(),
                         geometry_count: 1,
+                        published_line_count: 0,
                         published_via: default_published_via(),
                         room: None,
                     },
@@ -3522,6 +3835,7 @@ mod tests {
                         model_target: None,
                         manifest_hash: "manifest".into(),
                         geometry_count: 1,
+                        published_line_count: 0,
                         published_via: "regen".into(),
                         room: None,
                     },
@@ -3565,6 +3879,7 @@ mod tests {
                         model_target: None,
                         manifest_hash: "manifest".into(),
                         geometry_count: 1,
+                        published_line_count: 0,
                         published_via: "regen".into(),
                         room: None,
                     },
@@ -3609,6 +3924,7 @@ mod tests {
                         model_target: None,
                         manifest_hash: "new-content".into(),
                         geometry_count: 0,
+                        published_line_count: 0,
                         published_via: "regen".into(),
                         room: None,
                     },
@@ -3657,6 +3973,7 @@ mod tests {
             model_target: None,
             manifest_hash: manifest_hash.into(),
             geometry_count,
+            published_line_count: 0,
             published_via: "regen".into(),
             room: None,
         }
@@ -3720,7 +4037,11 @@ mod tests {
             store.receipt_sesnos(ProjectionScope::Historical("7997_11@42"), &[generated]),
             vec![None]
         );
-        assert!(store.receipt_sesnos(ProjectionScope::Current, &[]).is_empty());
+        assert!(
+            store
+                .receipt_sesnos(ProjectionScope::Current, &[])
+                .is_empty()
+        );
     }
 
     /// ADR-086 D1：拿一个不是生成根的祖先来问，展成投影里它名下盖过章的根（按打包 refno 升序）；
@@ -3782,6 +4103,86 @@ mod tests {
             store.receipt_root_above(ProjectionScope::Current, RefNo::new(7997, 99)),
             None
         );
+    }
+
+    /// GitHub #407：祖先名下只列最外层的有回执的根（外层根的快照已经含着里层根的记录，都列出来每条记录读两遍）；
+    /// 问的是根里面的节点时，哪怕根的第一条记录正好落在这个节点以下，也不把整根列成「在它名下」。
+    #[test]
+    fn receipt_roots_under_lists_only_the_outermost_roots_and_never_a_root_that_encloses_the_node() {
+        let store = store();
+        let site = RefNo::new(7330, 1);
+        let zone = RefNo::new(7330, 2);
+        let stru = RefNo::new(7330, 804);
+        let subs_a = RefNo::new(7330, 812);
+        let subs_b = RefNo::new(7330, 823);
+        let lone_subs = RefNo::new(7330, 911);
+        let lone_stru = RefNo::new(7330, 906);
+        // STRU 804 名下两个 SUBS，各一条记录；链是「自身 → SUBS → STRU → ZONE → SITE」。
+        let nested = |id: &str, source: u32, subs: RefNo, outer: RefNo| {
+            let mut geometry = record(id, RefNo::new(7330, source), subs, 7330);
+            geometry
+                .ancestors
+                .extend([outer, zone, site].map(packed_refno));
+            geometry
+        };
+        // 外层根与两个里层根都有回执（整库逐根生成就是这样）。
+        store.commit(
+            ProjectionScope::Current,
+            vec![
+                ProjectionCommit {
+                    upserts: vec![
+                        nested("a", 813, subs_a, stru),
+                        nested("b", 824, subs_b, stru),
+                    ],
+                    receipt: Some((stru, limit_receipt("manifest-stru", 2))),
+                    ..Default::default()
+                },
+                ProjectionCommit {
+                    receipt: Some((subs_a, limit_receipt("manifest-subs-a", 1))),
+                    ..Default::default()
+                },
+                ProjectionCommit {
+                    receipt: Some((subs_b, limit_receipt("manifest-subs-b", 1))),
+                    ..Default::default()
+                },
+                // 另一个 STRU 906 没有回执，只有它名下的 SUBS 911 有：这时 911 就是最外层。
+                ProjectionCommit {
+                    upserts: vec![nested("c", 912, lone_subs, lone_stru)],
+                    receipt: Some((lone_subs, limit_receipt("manifest-lone", 1))),
+                    ..Default::default()
+                },
+            ],
+        );
+        let under = |node: RefNo| store.receipt_roots_under(ProjectionScope::Current, node);
+        assert_eq!(
+            under(site),
+            vec![stru, lone_subs],
+            "SITE 名下：804 把 812 / 823 带出来，不单列；911 头上的 906 没有回执，它自己就是最外层"
+        );
+        assert_eq!(under(zone), vec![stru, lone_subs]);
+        assert_eq!(under(stru), vec![stru], "自己有回执：只有自己");
+        assert_eq!(
+            under(lone_stru),
+            vec![lone_subs],
+            "没有回执的外层节点：列它名下有回执的根"
+        );
+        assert_eq!(under(subs_a), vec![subs_a]);
+        // 根里面的节点：813 是 804 名下第一条记录的构件，链里有它，但它在根的里面，不是根的祖先。
+        let inner = RefNo::new(7330, 813);
+        assert!(
+            under(inner).is_empty(),
+            "根里面的节点名下没有根：不能因为链里有它就把整根列出来"
+        );
+        assert_eq!(
+            store.receipt_root_above(ProjectionScope::Current, inner),
+            Some(subs_a),
+            "它头上最近的有回执的根"
+        );
+        // 外层根的整根快照含着里层根的记录：只读最外层那一根，每条记录一遍。
+        let (_, records) = store
+            .root_snapshot(ProjectionScope::Current, stru)
+            .expect("804 有回执");
+        assert_eq!(records.len(), 2);
     }
 
     /// d-149：按根数限额只逐出**已 durable ACK 且与回执逐字相符**的根，最旧一次盖回执的先出；

@@ -1,0 +1,79 @@
+{
+  "name": "ams7997-plan-chain",
+  "registry": ["INC-I02"],
+  "budget_gate": true,
+  "_doc": "INC-I02 的 7997 录链（2026-11-17 由影子根实跑录制）：真机 E3D3.1 工程 ams7997_0001（DESI，447 会话、6772 根）443 基线 → 444–447 四窗全断言过、水位全走齐。**预算门 2026-11-17 已全绿、known_red 摘除**（实测 n=4：plan_ms 中位 1107/max 1121 ≤1500；window_batch_ms 中位 2928/max 3085 ≤5000 且 ≤基线×1.5；room_topology 中位 437ms 只记；room_snapshot_ms_per_root 经 case_overrides 声明不适用——四窗快照工项 根=0，[单元快照] 行照常发射）。修复履历：① debug 对拍 tax 隔离（service_env PARITY=0）；② DirectSchema::shared 单例（schema 加载 9 次/窗→全程 2 次）；③ 房间收组并行化 map_init 分段 DbSet；④ plan 内三刀——index_S/T 双扫 rayon::join、nested dup_coverage par_iter（545→~40ms）、生成根枚举前沿展开并行；⑤ init 暖根集缓存 + 键 canonicalize；⑥ 面板工件内容签名 panelsig-v1（位置=E3D 版本戳，visited ⊆ 子树才签；preload 2.5s→~0）；⑦ **换代装配段分解 + 三连修**：`FrozenSource::capture_cached`（文件戳命中免重捕，非 DESI 依赖清点 ~0.8s→1ms）、工件查找/自愈合写 par_iter、签名 children BTreeMap→HashMap；⑧ **有界收组 room_groups_from_file_bounded**——noun_hash 挑 FRMW/SBFR 候选 + owner 链判可达 + 成员图 ≤panel_depth 分层 BFS 并行读行，读集 17 万→候选锥（room_topology 3107→**437ms**），`AIOS_ROOM_COLLECT_PARITY` 对拍路（debug 默认开，不一致以全量为准并出声；service_env 显式关）；⑨ **scan_index_cached**——(文件戳,sesno) 键进程内复用，同窗 plan/topology/签名三处扫描只付一次（E3D 会话不可变，戳变即重扫）。教训：签名键不得含随代分量（target_hash 入键=永 miss）；thread_local 槽会被 rayon 全局池上交错任务先占（用 map_init）。探针 STRU =24381/100060。",
+  "service_env": {
+    "AIOS_ROOT_ENUMERATION_PARITY": "0",
+    "AIOS_ROOM_COLLECT_PARITY": "0"
+  },
+  "dbnum": 7997,
+  "db_file": "AvevaMarineSample/ams000/ams7997_0001",
+  "fixture_dir": "tests/fixtures/sessions/ams7997-plan-chain",
+  "start": 443,
+  "init": {
+    "to": 443
+  },
+  "steps": [
+    {
+      "to": 444,
+      "task_state": "succeeded",
+      "unit_count": 0,
+      "plan_totals": {
+        "candidates": 1,
+        "added": 0,
+        "modified": 1,
+        "deleted": 0,
+        "no_model": 1,
+        "touched": 0,
+        "regen": 0,
+        "remove": 0
+      }
+    },
+    {
+      "to": 445,
+      "task_state": "succeeded",
+      "unit_count": 0,
+      "plan_totals": {
+        "candidates": 1,
+        "added": 0,
+        "modified": 1,
+        "deleted": 0,
+        "no_model": 1,
+        "touched": 0,
+        "regen": 0,
+        "remove": 0
+      }
+    },
+    {
+      "to": 446,
+      "task_state": "succeeded",
+      "unit_count": 0,
+      "plan_totals": {
+        "candidates": 1,
+        "added": 0,
+        "modified": 1,
+        "deleted": 0,
+        "no_model": 1,
+        "touched": 0,
+        "regen": 0,
+        "remove": 0
+      }
+    },
+    {
+      "to": 447,
+      "task_state": "succeeded",
+      "unit_count": 0,
+      "plan_totals": {
+        "candidates": 1,
+        "added": 0,
+        "modified": 1,
+        "deleted": 0,
+        "no_model": 1,
+        "touched": 0,
+        "regen": 0,
+        "remove": 0
+      }
+    }
+  ]
+}

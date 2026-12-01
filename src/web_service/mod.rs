@@ -7,20 +7,23 @@
 //! - 任务进度经 WebSocket 广播，任务记录仅内存保留（durable 语义由水位 + pending 表承担）。
 
 pub mod events;
+/// 分组写侧（GPWL / GPSET / GPITEM）：`/api/v1/group/write`。
+mod group_write;
 pub(crate) mod handlers;
-mod rvm_check;
+/// MBD 管道尺寸标注端点（`/api/mbd/v2/pipe/{refno}`，前端契约路径，不在 `/api/v1` 下）。
+pub mod mbd;
 /// 一次取一批网格（`POST /api/v1/meshes/batch`，spec §4.11.4）：一个键一帧的二进制流。
 pub(crate) mod mesh_batch;
+pub mod mesh_glb;
+/// 显示用粗网格回填（ADR-096）：`/api/v1/mesh-lod1/backfill`。
+mod mesh_lod1;
+/// 独立 3D 线框查询（`POST /api/v1/model/lines`）：支持 JSON 与 8 字节对齐 `PML1` 二进制流。
+pub mod model_lines;
 /// 节点模型状态与生成预检（`GET /api/v1/node/model-status`，spec §4.5.3，ADR-099）：只读、不落库。
 pub(crate) mod node_model_status;
 pub use node_model_status::node_model_status_for_manager;
-/// 显示用粗网格回填（ADR-096）：`/api/v1/mesh-lod1/backfill`。
-mod mesh_lod1;
-/// 分组写侧（GPWL / GPSET / GPITEM）：`/api/v1/group/write`。
-mod group_write;
-/// MBD 管道尺寸标注端点（`/api/mbd/v2/pipe/{refno}`，前端契约路径，不在 `/api/v1` 下）。
-pub mod mbd;
-pub mod mesh_glb;
+/// PBS 树（`/api/v1/pbs/*`）：全量重建与逐层读取（计划 `.planning/2026-11-25-pbs-tree`）。
+pub(crate) mod pbs;
 /// 部署面板「项目管理」页（`/api/v1/project/meta*`，ADR-108）：Meta 库状态、元素一页、批量人工重新解析。
 pub(crate) mod project_meta;
 /// 型材 PLINE 线端点（`POST /api/v1/element/plines`），plant3d-web 测量拾取层 Pline 过滤器的来源。
@@ -33,6 +36,7 @@ pub mod review;
 /// 构件 → 房间归属（`GET /api/v1/element/rooms`）：把归属口径收到服务端一处，
 /// 客户端不再自己拼 `room_relate` 图查询。
 pub(crate) mod room_membership_api;
+mod rvm_check;
 /// 配置向导接口（`/api/v1/setup/*`）与「设置模式」最小启动臂。
 pub mod setup;
 /// 异地协同控制面（`/api/v1/collab/*`，Spec 046）。没有 `collab_relay` 时这些路径整组不存在。
@@ -80,21 +84,33 @@ pub(crate) fn effective_http_api_addr(configured: Option<&str>, server_release_i
 static BOUND_HTTP_ADDR: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
 
 pub(crate) fn runtime_http_api_addr(configured: Option<&str>, legacy: &str) -> String {
-    BOUND_HTTP_ADDR.read().unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone().unwrap_or_else(|| effective_http_api_addr(configured, legacy))
+    BOUND_HTTP_ADDR
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .unwrap_or_else(|| effective_http_api_addr(configured, legacy))
 }
 
 /// Keep the successful socket open: probing and rebinding would race another process.
 async fn bind_http_address(addr: &str, automatic: bool) -> anyhow::Result<tokio::net::TcpListener> {
     match setup::bind_with_handoff(addr).await {
         Ok(listener) => Ok(listener),
-        Err(error) if automatic && error.downcast_ref::<std::io::Error>()
-            .is_some_and(|error| error.kind() == std::io::ErrorKind::AddrInUse) => {
-            let mut endpoint = tokio::net::lookup_host(addr).await?
-                .next().ok_or_else(|| anyhow::anyhow!("HTTP address has no resolved endpoint: {addr}"))?;
+        Err(error)
+            if automatic
+                && error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::AddrInUse) =>
+        {
+            let mut endpoint = tokio::net::lookup_host(addr)
+                .await?
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("HTTP address has no resolved endpoint: {addr}"))?;
             endpoint.set_port(0);
             let listener = tokio::net::TcpListener::bind(endpoint).await?;
-            println!("HTTP 默认端口 {addr} 已占用，自动选择 {}", listener.local_addr()?);
+            println!(
+                "HTTP 默认端口 {addr} 已占用，自动选择 {}",
+                listener.local_addr()?
+            );
             Ok(listener)
         }
         Err(error) => Err(error),
@@ -244,7 +260,11 @@ impl ApiError {
     }
 
     pub fn identity_mismatch(message: impl Into<String>) -> Self {
-        Self::coded(StatusCode::UNPROCESSABLE_ENTITY, "identity_mismatch", message)
+        Self::coded(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "identity_mismatch",
+            message,
+        )
     }
 
     pub fn from_query(error: QueryError) -> Self {
@@ -297,6 +317,17 @@ impl ApiError {
             .and_then(|error| dependency_unavailable(error, &message))
         {
             classified
+        } else if let Some(db_tree_error) =
+            error.downcast_ref::<crate::data_interface::db_tree::DbTreeError>()
+        {
+            match db_tree_error {
+                crate::data_interface::db_tree::DbTreeError::NotDurable => {
+                    Self::precondition(message)
+                }
+                crate::data_interface::db_tree::DbTreeError::NotFound(_) => {
+                    Self::not_found(message)
+                }
+            }
         } else if error
             .downcast_ref::<crate::data_interface::model_rebuild::ModelFullRebuildDisabled>()
             .is_some()
@@ -343,22 +374,22 @@ fn dependency_unavailable(
     use crate::data_interface::batch_scheduler::{DbnumIngestState, dbnum_ingest_state};
     use crate::data_interface::direct_store::DirectStoreError;
 
-    let detail = |dbnum: i32, ingest: Option<&DbnumIngestState>| {
-        serde_json::json!({ "dbnum": dbnum, "ingest": ingest })
-    };
+    let detail = |dbnum: i32, ingest: Option<&DbnumIngestState>| serde_json::json!({ "dbnum": dbnum, "ingest": ingest });
     match error {
         // 定位器登记不出文件。数据面还在动 = 还没轮到它；已经收敛 = 它真的不在。
         DirectStoreError::NoFileForDbnum { dbnum } => {
             let ingest = dbnum_ingest_state(*dbnum as u32);
-            Some(match ingest {
-                DbnumIngestState::Settled => ApiError::coded(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "dependency_file_missing",
-                    message,
-                ),
-                _ => ApiError::service_unavailable("dependency_db_initializing", message),
-            }
-            .with_detail(detail(*dbnum, Some(&ingest))))
+            Some(
+                match ingest {
+                    DbnumIngestState::Settled => ApiError::coded(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "dependency_file_missing",
+                        message,
+                    ),
+                    _ => ApiError::service_unavailable("dependency_db_initializing", message),
+                }
+                .with_detail(detail(*dbnum, Some(&ingest))),
+            )
         }
         // 文件在，但它自报的库号不是这个：重试多少次都是同一份文件。
         DirectStoreError::DbNumberMismatch {
@@ -462,11 +493,22 @@ async fn serve_configured(
             println!("http_api_addr 未配置，兼容使用 server_release_ip 监听 {addr}");
         }
     }
-    let automatic = ext.http_api_addr.as_deref().is_none_or(|value| value.trim().is_empty());
+    let automatic = ext
+        .http_api_addr
+        .as_deref()
+        .is_none_or(|value| value.trim().is_empty());
     let listener = bind_http_address(&addr, automatic).await?;
     let addr = listener.local_addr()?.to_string();
     let public_addr = public_http_addr(&addr, ext.http_public_addr.as_deref());
-    serve_with_ready(mgr, &addr, &public_addr, ext.http_api_cors.clone(), ready, Some(listener)).await
+    serve_with_ready(
+        mgr,
+        &addr,
+        &public_addr,
+        ext.http_api_cors.clone(),
+        ready,
+        Some(listener),
+    )
+    .await
 }
 
 /// 在 `addr` 上启动服务并阻塞运行（正常情况下不返回）。
@@ -491,7 +533,9 @@ async fn serve_with_ready(
         Some(listener) => listener,
         None => setup::bind_with_handoff(addr).await?,
     };
-    *BOUND_HTTP_ADDR.write().unwrap_or_else(std::sync::PoisonError::into_inner) =
+    *BOUND_HTTP_ADDR
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
         Some(listener.local_addr()?.to_string());
     let db_option = aios_core::get_db_option();
     let ui_root = PathBuf::from(
@@ -586,7 +630,10 @@ async fn serve_with_ready(
         .route("/api/v1/rvm-check/preflight", post(rvm_check::preflight))
         .route("/api/v1/rvm-check/runs", post(rvm_check::start_run))
         .route("/api/v1/rvm-check/runs/{id}", get(rvm_check::get_run))
-        .route("/api/v1/mesh-lod1/backfill", post(mesh_lod1::backfill_start))
+        .route(
+            "/api/v1/mesh-lod1/backfill",
+            post(mesh_lod1::backfill_start),
+        )
         // 分组写侧（GPWL / GPSET / GPITEM）：一批 op 后台落库，202 回 `task_id`，进度看 `/tasks/{id}`。
         .route("/api/v1/group/write", post(group_write::group_write_start))
         .route(
@@ -608,10 +655,7 @@ async fn serve_with_ready(
             "/api/v1/rvm-check/element-grades",
             get(rvm_check::element_grades),
         )
-        .route(
-            "/api/v1/tasks/{id}/changes",
-            get(handlers::task_changes),
-        )
+        .route("/api/v1/tasks/{id}/changes", get(handlers::task_changes))
         .route(
             "/api/v1/model/subtree",
             delete(handlers::model_delete_subtree),
@@ -620,6 +664,7 @@ async fn serve_with_ready(
         // 旧名，别名一版（ADR-086 D4）；handler 打 deprecated。
         .route("/api/v1/model/ensure", post(handlers::model_ensure))
         .route("/api/v1/model/records", post(handlers::model_records))
+        .route("/api/v1/model/lines", post(model_lines::model_lines))
         .route(
             "/api/v1/element/attributes",
             post(handlers::element_attributes),
@@ -709,6 +754,22 @@ async fn serve_with_ready(
         // 「重新生成房间」（全库）：清掉两张房间边表 + 换代常驻参照模型 + 逐库整库重算。
         // 202 立即返回，进度看 /health.room_build.resident.progress。
         .route("/api/v1/rooms/rebuild", post(handlers::rooms_rebuild))
+        // PBS 树：全量重建（202，进度看 /health.pbs）+ 逐层读取。重建进行中读接口回空并带 rebuilding。
+        .route("/api/v1/pbs/rebuild", post(pbs::pbs_rebuild))
+        .route("/api/v1/pbs/roots", get(pbs::pbs_roots))
+        .route("/api/v1/pbs/children", get(pbs::pbs_children))
+        .route("/api/v1/pbs/ancestors", get(pbs::pbs_ancestors))
+        .route("/api/v1/pbs/refnos", get(pbs::pbs_refnos))
+        // 运行期读取 / 热更新房间认定规则（不重启进程；改完后点「重新初始化房间模型」生效）。
+        .route(
+            "/api/v1/rooms/rule",
+            get(handlers::rooms_rule_get).put(handlers::rooms_rule_put),
+        )
+        // 只读预览：按传入的房间筛选与提取规则试跑，返回候选/命中统计与房间号样本，不改动数据库与现行规则。
+        .route(
+            "/api/v1/rooms/rule/preview",
+            post(handlers::rooms_rule_preview),
+        )
         .route(
             "/api/v1/dbnums/{dbnum}/model/ensure",
             post(handlers::dbnum_model_ensure),
@@ -731,7 +792,10 @@ async fn serve_with_ready(
         // `rooms/{refno}/tree` 是同一条流水线折成房间层级树，plant3d-web ADR 0068；`nearby/branches` 把候选
         // 折成所属 BRAN 根、再并进当前投影里的隐式管身，§4.13.7）。
         .route("/api/v1/spatial/nearby", get(handlers::spatial_nearby))
-        .route("/api/v1/spatial/nearby/branches", get(handlers::spatial_nearby_branches))
+        .route(
+            "/api/v1/spatial/nearby/branches",
+            get(handlers::spatial_nearby_branches),
+        )
         .route(
             "/api/v1/spatial/nearby/refnos",
             get(handlers::spatial_nearby_refnos),
@@ -1148,8 +1212,10 @@ fn build_attachment_content_disposition(stored_name: &str, query: &str) -> Strin
         attachment_query_param(query, "download").as_deref(),
         Some("1") | Some("true")
     );
-    let display_name =
-        resolve_attachment_display_name(stored_name, attachment_query_param(query, "name").as_deref());
+    let display_name = resolve_attachment_display_name(
+        stored_name,
+        attachment_query_param(query, "name").as_deref(),
+    );
 
     let ascii_fallback: String = display_name
         .chars()
@@ -1339,7 +1405,8 @@ mod tests {
             assert!(serve.contains(route), "missing spatial GET route: {route}");
         }
         assert!(
-            !serve.contains("post(handlers::spatial_") && !serve.contains("delete(handlers::spatial_"),
+            !serve.contains("post(handlers::spatial_")
+                && !serve.contains("delete(handlers::spatial_"),
             "spatial routes must stay read-only"
         );
     }
@@ -1386,8 +1453,16 @@ mod tests {
             1,
             "exactly one versions route"
         );
-        for forbidden in ["/api/v1/model/diff", "/api/model-version", "compare-readiness", "/releases"] {
-            assert!(!serve.contains(forbidden), "no {forbidden} route in this service");
+        for forbidden in [
+            "/api/v1/model/diff",
+            "/api/model-version",
+            "compare-readiness",
+            "/releases",
+        ] {
+            assert!(
+                !serve.contains(forbidden),
+                "no {forbidden} route in this service"
+            );
         }
     }
 
@@ -1534,8 +1609,14 @@ mod tests {
         let fallback = serve
             .find(".fallback(get(handlers::plant_ui_web))")
             .expect("plant-ui web fallback must exist");
-        assert!(review < cors, "review router must be merged before the CORS layer");
-        assert!(review < fallback, "review router must be merged before the web fallback");
+        assert!(
+            review < cors,
+            "review router must be merged before the CORS layer"
+        );
+        assert!(
+            review < fallback,
+            "review router must be merged before the web fallback"
+        );
     }
 
     /// issue #59：服务起来就挂上强制范围重生成的启动续跑，解根用 `AppState` 里那份 `direct_tree`。
@@ -1668,7 +1749,10 @@ mod tests {
     fn the_attachment_display_name_is_sanitised_before_it_reaches_the_header() {
         let disposition = build_attachment_content_disposition("att-1.pdf", "name=%E5%9B%BE.pdf");
         assert!(disposition.starts_with("inline;"), "{disposition}");
-        assert!(disposition.contains("filename*=UTF-8''%E5%9B%BE.pdf"), "{disposition}");
+        assert!(
+            disposition.contains("filename*=UTF-8''%E5%9B%BE.pdf"),
+            "{disposition}"
+        );
 
         let forced = build_attachment_content_disposition("att-1.pdf", "download=1&name=a.pdf");
         assert!(forced.starts_with("attachment;"), "{forced}");
@@ -1691,7 +1775,10 @@ mod tests {
             "a_b_c_.pdf",
             "路径分隔符与引号要被换掉，防响应头注入"
         );
-        assert_eq!(resolve_attachment_display_name("att-1.pdf", None), "att-1.pdf");
+        assert_eq!(
+            resolve_attachment_display_name("att-1.pdf", None),
+            "att-1.pdf"
+        );
     }
 
     #[test]
@@ -1728,7 +1815,9 @@ mod tests {
     async fn automatic_http_port_skips_an_occupied_address_without_releasing_the_socket() {
         let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let requested = occupied.local_addr().unwrap();
-        let selected = bind_http_address(&requested.to_string(), true).await.unwrap();
+        let selected = bind_http_address(&requested.to_string(), true)
+            .await
+            .unwrap();
         let actual = selected.local_addr().unwrap();
         assert_eq!(actual.ip(), requested.ip());
         assert_ne!(actual.port(), requested.port());
@@ -1743,14 +1832,21 @@ mod tests {
     async fn explicit_http_port_remains_strict() {
         let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let error = bind_http_address(&occupied.local_addr().unwrap().to_string(), false)
-            .await.unwrap_err();
-        assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(),
-            std::io::ErrorKind::AddrInUse);
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
     }
 
     #[tokio::test]
     async fn automatic_http_binding_does_not_hide_invalid_addresses() {
-        assert!(bind_http_address("127.0.0.1:not-a-port", true).await.is_err());
+        assert!(
+            bind_http_address("127.0.0.1:not-a-port", true)
+                .await
+                .is_err()
+        );
     }
 
     #[test]
@@ -1832,7 +1928,10 @@ mod tests {
         assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(error.code, "dependency_db_initializing");
         assert_eq!(
-            error.detail.as_ref().and_then(|detail| detail["dbnum"].as_i64()),
+            error
+                .detail
+                .as_ref()
+                .and_then(|detail| detail["dbnum"].as_i64()),
             Some(6001),
             "点名是哪个库，客户端不必从 message 里抠数字"
         );

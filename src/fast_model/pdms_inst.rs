@@ -990,7 +990,7 @@ fn build_canonical_save_plan(
                     .into());
                 }
                 let transform_json = serde_json::to_string(&inst.transform)?;
-                let transform_hash = gen_bytes_hash::<_, 64>(&inst.transform);
+                let transform_hash = aios_core::gen_transform_hash(&inst.transform);
                 insert_unique_record(
                     &mut transforms,
                     "transform",
@@ -1078,7 +1078,7 @@ fn build_canonical_save_plan(
             )?;
 
             let transform_json = serde_json::to_string(&info.world_transform)?;
-            let transform_hash = gen_bytes_hash::<_, 64>(&info.world_transform);
+            let transform_hash = aios_core::gen_transform_hash(&info.world_transform);
             insert_unique_record(
                 &mut transforms,
                 "transform",
@@ -1132,7 +1132,7 @@ fn build_canonical_save_plan(
                 format!("{{'id':aabb:⟨{aabb_hash}⟩, 'd':{aabb_json}}}"),
             )?;
             let transform_json = serde_json::to_string(&info.world_transform)?;
-            let transform_hash = gen_bytes_hash::<_, 64>(&info.world_transform);
+            let transform_hash = aios_core::gen_transform_hash(&info.world_transform);
             insert_unique_record(
                 &mut transforms,
                 "transform",

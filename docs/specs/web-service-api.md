@@ -118,6 +118,7 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
   "capabilities": {
     "dbnum_model_ensure": true,
     "dbnum_model_ready_roots": true,
+    "model_lines": true,
     "model_records_batch_max_roots": 64,
     "mesh_formats": ["mesh", "glb"],
     "mesh_batch_max_keys": 1024,
@@ -219,6 +220,61 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
   进度覆盖 MDB 全部可读 DESI，不受 `watch_dbnums` 限制。
 - `features.room.status=available` 必须同时满足配置开启、resident ready、启动屏障 ready、
   process store 可用且对应执行器在线；仅数据库连通不能推出 available。
+- `room_build`（2026-11-18 补记，Spec 036 / ADR-101）：房间这一面的读数，进程内读数、不套 2 秒预算。六格：`resident`（常驻房间模型的
+  状态、代号、统计与进度）、`bootstrap`（同 `initialization.room_bootstrap`）、`parked`（停放给别的库的根级工作项）、
+  `alignment_debt`（哪些库欠着整库房间重算；`null` = 这一面不作数，别当成零欠账）、`debt_sweep`（欠账清扫器最近一拍）、
+  `reinit`（最近一次「重新初始化房间模型」的回执）。回执的结局与各库的欠账不进顶层 `status`：判断「房间就绪且已对齐」要读
+  `resident.status`、`alignment_debt` 与 `reinit`。这里只写 Spec 036 新增或用到的格，其余格的口径见 `handlers.rs` 里拼
+  `room_build` 那一段的注释与 `room_resident::resident_health`。
+  - `resident.status`：`disabled | loading | ready | degraded | blocked | unsupported`。`degraded` = 装好了、带着已点名的缺口
+    （个别库文件缺失、个别面板没有几何），房间照常算；`blocked` = 没建成，没有可用的当前代；`disabled` / `unsupported` = 本进程不算房间
+    （刚启动、还没评估到房间时也是 `disabled`）。
+  - `resident.progress`：`{phase, started_at, files_done, files_total, panels_done, panels_total, meshes_done, meshes_total,
+    meshes_failed, dbnums_done, dbnums_total, edge_recompute_in_flight}`。`phase` 取 `clear`、`source-snapshot`、`panel-generate`、
+    `mesh-warm`、`edge-recompute`。2026-11-18 新增：`panels_done` / `panels_total` 两格；阶段名 `clear`（只在重新初始化时出现）与
+    `panel-generate`（确有面板要从设计文件生成时才有这一段——重新初始化，或启动首建时有面板没命中缓存；全部命中缓存的启动没有它，
+    阶段序列与以前一样；任务开工前对齐的重建只报这两格计数、不换阶段名）。客户端遇到不认识的阶段名应当原样显示。
+    每进一个装载阶段计数清零重记，进 `edge-recompute` 时不清；各阶段实际做了多少看回执，不要从做完之后的这一帧倒推。
+    `edge_recompute_in_flight = true` = 逐库重算还在跑（此时 `status` 已经是 `ready` / `degraded`）。
+  - `resident.funnel`（新增）：房间认定漏斗 `{candidates, keyword_hits, compliant}`——候选房间节点数（各设计库文件收到的分组数之和）
+    → 其中名字含关键字的 → 其中房间号合规的。`compliant` 就是在册房间数；0 间房时看这三个数卡在哪一级。
+  - `resident.rule`（新增）：现行认定规则 `{room_noun, panel_depth, key_words, name_rule, name_rule_text}`——房间节点的类型、面板离
+    房间节点最多几层、关键字清单、房间号要满足的正则（`null` = 这一层级口径不校验房间号）与给人看的一句说明。只读，不能经接口改。
+  - `resident.load`（新增）：最近一次装载的账 `{policy, groups_from_cache, groups_rescanned, panels, panels_from_cache,
+    panels_regenerated, panels_without_geometry, panels_failed, failed_panels}`。`policy` = `reuse`（启动、任务开工前对齐：缓存命中就用）
+    | `regenerate`（重新初始化：缓存一律不读，只认设计文件）。`groups_from_cache + groups_rescanned` = 有文件的设计库数；
+    `panels_from_cache + panels_regenerated + panels_without_geometry + panels_failed = panels`（在册面板数）恒成立；
+    `failed_panels` 是 `[{dbnum, panel, reason}]`，最多点名 50 块，总数看 `panels_failed`。
+    `funnel` / `rule` / `load` 三格在没有装载账时（没有模型，或模型不是从文件装的）都是 `null`，不填 0。
+  - `reinit`（新增）：最近一次重新初始化的回执——进行中的、做完的、没做成的都在这一格；库里另存一份
+    （`room_build:main.reinit_receipt`），重启后读回。**从没跑过是 `null`**。回执里「没数出来 / 没做到」一律是 `null`，
+    数出来是零才写 `0`。完整例子见 §4.7.3。
+    - 顶层：`state` = `running | succeeded | failed | interrupted | completed_at_startup`（`succeeded` = 清理、生成、锚点回填、
+      每个库的重算、更新记录全部做成；`interrupted` = 做到一半进程没了；`completed_at_startup` = 清理之后没成功收尾的那一次由
+      后来的启动补齐做完了）；`stage` = 做到 / 停在哪一步：`clear | source-snapshot | panel-generate | mesh-warm | edge-recompute | done`
+      （失败时停在第一处失败的那一步；还在生成的那一次跟着 `resident.progress.phase` 走）；`trigger`（`rooms_rebuild`）；
+      `started_at`、`finished_at`、`duration_ms`；`error`（没成的每一处按发生次序连成一句，全成了是 `null`）；
+      `persisted`（库里那一份是不是就是这一份；`false` = 没落库，重启后这一次查不到）；`clear_committed`（库内清理那笔事务
+      提交了没有——提交之后库里已经没有旧的房间数据）；`cleared_before`（这一次开工时库里就已经是「清过、没补齐」的，
+      更早一次留下的账）。
+    - `clear`：清理之前各有多少 `{room_relate, room_panel_relate, room_panel_anchor, alignment_rows, cache_files}`——三张表的行数、
+      带着房间对齐代号而被清掉代号的库数、盘上房间输入缓存删掉的条目数。
+    - `generate`：新模型是怎么装出来的 `{libraries_declared, libraries_scanned, libraries_missing, rooms, anchors, generation,
+      duration_ms}`，外加与 `resident` 同一份的 `funnel`、`rule`，以及摊平在这一段里的装载计数（`policy`、`groups_*`、`panels*`、
+      `failed_panels`，键名与 `resident.load` 相同）。`anchors` = 面板锚点回填 `{rooms, panels, error}`，还没做到是 `null`。
+    - `recompute`：逐库重算 `{sources, libraries_with_models, libraries_with_models_recomputed, targets, succeeded, failed,
+      relations, libraries, record_written, duration_ms}`。`sources` = 库内三路清单来源各读到没有
+      `{registered, model_rows, previous_record}`（`null` = 还没读，`"ok"` = 读到了，其余 = 读不出来的原因）；
+      `libraries_with_models` 与 `libraries_with_models_recomputed` 相等 = 有模型的库全部重算到了；`libraries` 逐库全列，每行
+      `{dbnum, stamped, detail, has_model_rows, roots, covered, relations, elapsed_ms}`（与 §4.4 `room_rebuild` 任务行的 `result`
+      同一份）；`relations` 是写入数的累加，生成根有嵌套时大于实际行数；`record_written` = 房间更新记录写没写进库。
+    - `rows_after`：收尾时库里三张房间表的实际行数 `{room_relate, room_panel_relate, room_panel_anchor}`；库内清理没提交的那一次
+      不数，是 `null`。核对「库里现在有多少」看这一组。
+    - `startup`：启动补齐最近一次做的情况 `{at, action, duration_ms, error}`，没轮到过是 `null`。`action` = `recompute`
+      （按五路并集逐库重算）| `finish-only`（逐库重算其实已经做完，只补回执的收尾，一个库都不重算）| `recompute-fallback`
+      （库内来源读不出来，只按启动原有的清单重算；不算补齐，下一次启动再补）。
+    - 欠不欠补齐：`state` 是 `interrupted` 或 `failed`，并且 `clear_committed` 或 `cleared_before` 为真。欠着的时候房间数据是缺的，
+      不能当成「已就绪且已对齐」，哪怕 `resident.status = ready`。
 - `initialization.blockers` / `initialization.blocked_by`：同一批阻断的两副面孔。
   前者是渲染好的 `"<phase>: <message>"` 字符串数组，形状与结构化之前一字不差；
   后者是结构化那份，每条形如
@@ -439,8 +495,15 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
 - `kind = "room_rebuild"`：整库房间重算（`recompute_dbnum_room_edges_now`：启动对齐 / 完整房间初始化 / `POST /rooms/rebuild`
   逐库那一轮）每库一行：`running -> succeeded | failed`（按「盖上对齐代号没有」定），`dbnum` 在，
   `detail = {"scope": "dbnum_full", "trigger": "startup_alignment" | "startup_full_init" | "rooms_rebuild"}`，
-  `result = {"status", "stamped", "trigger", "detail"}`（`detail` 是与 stderr 同文的那一句：「整库重算完成并盖章：根 N、成员边 M」
+  `result = {"status", "stamped", "trigger", "detail", "dbnum", "has_model_rows", "roots", "covered", "relations", "elapsed_ms"}`
+  （`detail` 是与 stderr 同文的那一句：「整库重算完成并盖章：根 N、成员边 M」
   或失败原因）。它不是退役的 `room_recalc`（§4.7.2）。
+  后六格是 2026-11-18 加的（Spec 036），不论哪种触发都带，与重新初始化回执里逐库那一行是同一份
+  （§4.1 `room_build.reinit.recompute.libraries[]`）：`has_model_rows` = 这个库有没有模型行（进程内投影，或库里的
+  `inst_relate` / `tubi_relate`），`null` = 没走到那一步或查不出来，是「不知道」不是「没有」；`roots` = 这一轮要覆盖的生成根数，
+  `covered` = 实际覆盖到的根数；`relations` = 这一轮**写入**的成员关系数（生成根有嵌套时同一条边会写不止一次，所以它可以大于
+  库里实际的行数，实际行数看回执的 `rows_after`）；`elapsed_ms` = 这个库这一轮的用时。这一行是在该库算完的那一刻才登记并随即
+  收口的，实际上看不到停在 `running` 的 `room_rebuild` 行；用时看 `result.elapsed_ms`，不要拿行上的起止时间算。
 - 详情响应：
 
 ```json
@@ -627,8 +690,9 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
 `generation_root_count` / `scope_refnos` / `unresolved_count` / `dbnum` / `routes` 全一样），
 前端只能回一句含糊的「分组为空或成员不可解析」。有了 `reason` 才能分流文案。
 
-**开关关时（`group_scosel = false`，默认）**：规则组不追加规则成员、也不产生规则族坏槽，分组本身又
-没有存储成员，所以 `unresolved` 这一格自然不出现；`unresolved_count` 与改动前逐字相同，其余字段一字不改。
+**显式关闭时（`group_scosel = false`，或 `AIOS_GROUP_SCOSEL=0` / `false`）**：E3D 没有这道开关。
+gen-model 默认有非空 `SCOSEL` 就求值；开关只用于回退。关掉之后规则组不追加规则成员、也不产生规则族坏槽，
+分组本身又没有存储成员，所以 `unresolved` 这一格自然不出现；`unresolved_count` 与旧口径逐字相同，其余字段一字不改。
 若某个分组在开关关时确有 GPREF 族坏槽（有 GPITEM 但引用链断），`unresolved` 会出现——那是数据事实，
 不是开关带来的行为变化。
 
@@ -704,6 +768,11 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
 `model_full_rebuild_enabled=false` 时返回 `409 unsupported`（配置性拒绝，不是 500）。本端点只重算模型，
 **不写 `storage_version:current`**，也不是架构升级手段——升级走 §4.5.1D。
 
+「重新生成房间」（§4.7.3）在做时——从它占门到逐库重算走完，启动补齐在跑时同样——返回 `409 updating`、不建任务（2026-11-18，
+Spec 036 FR-031）：`message` 以 `RESIDENT_MODEL_UPDATING: ` 打头并带当前阶段与进度，做完再调。两条路由都过这道门；`Database`
+路由下 `watch_scope` 之外的 `400` 先于它，`model_full_rebuild_enabled=false` 的 `409 unsupported` 在它之后（那一段里先看到的是
+`updating`）。常驻房间模型装载中或未通过不归这道门管，那两种情形下本端点的行为不变。
+
 ### 4.5.1B `POST /api/v1/dbnums/{dbnum}/model/ensure` — 整库即时生成
 
 请求体复用 `ProjectReq`。入口先调用 `model_read_route::route_for(dbnum)`：
@@ -711,6 +780,8 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
 - `Memory`：允许，返回 `202 Accepted`；
 - `Database`：返回 `409 conflict`，本端点不会改走 rebuild，也不会推进水位；
 - 不受 `watch_scope` 限制，与单节点按需显示同轴。
+- 「重新生成房间」（§4.7.3）在做时，`Memory` 路由返回 `409 updating`、不建任务（2026-11-18，Spec 036 FR-031；范围与文案同
+  §4.5.1A 的那一段）；`Database` 路由的 `409 conflict` 先于它。
 
 任务创建前只冻结一次设计文件的稳定身份、库类型与源会话，并从这份冻结源枚举固定、去重保序的
 生成根集合。`expected_roots`、`TaskRegistry.total_units`、后台生成和 §4.5.1C 的任务 roots
@@ -906,10 +977,14 @@ rebuild、不推进应用/模型水位。
   `dbnum` / `model_source` / `model_source_reason` / `durable` 四格见 §4.12。
   `complete` 表示这些记录对应的完整根发布已提交；`model-memory` 可在数据库/房间事务失败后仍返回
   候选几何供诊断，此时 `complete=false` 且 `incomplete_roots` 点名根，绝不能把候选 receipt 当成功。
-  **`model_source_reason = model_lagging` 时按根回读**（2026-10-27，GitHub #74）：投影里没有任何回执的根（冷重启、
-  初始化直写不留投影）改从库里模型水位 S 时刻的那份回读，而不是回空；这时 `source = "model-memory+rocksdb-fallback"`，
-  `durable_fallback_roots` 点名哪几根是回读的（请求里的写法），`durable` 仍为 false。其它 memory 理由（读透 / 基线未落 /
-  任务在飞 / 水位缺席或倒挂）不回读，`durable_fallback_roots` 恒空。
+  **内存路由上按根回读**（GitHub #74，2026-10-27 起；GitHub #407，2026-11-27 补全）：`model_source_reason` 是
+  `model_lagging`、`initialization_publishing`、`data_watermark_unestablished` 这三档时，请求的节点名下，投影里有回执的根
+  读投影，其余的读库里的行，每条记录一遍；一条回执都没有就是整个回读（冷重启、初始化直写不留投影）。读过库的请求节点在
+  `durable_fallback_roots` 里点名（请求里的写法），这时 `source = "model-memory+rocksdb-fallback"`，`durable` 仍为 false。
+  从库里读出来的记录 `owner` 是请求的那个节点（与库路由按同一个节点问时相同），从投影读出来的 `owner` 是生成根；一份应答里
+  两种可以都有。此前只在节点名下一条回执都没有时才回读：名下有一部分根有回执（任务跑着时已经重新生成的根、模型落后
+  期间重新生成成的根、这一世按需生成的根）时，没回执的根整个不见。其它 memory 理由（读透 / 水位缺席或倒挂）不回读，
+  `durable_fallback_roots` 恒空。
 - **`tube`**（2026-09-22，plant3d-web 方案 B T2；实现 `model_record_reader::model_records_of_root` / `ModelRecord`）：隐式管身的记录
   （`generic = TUBI`、`insts[0].is_tubi = true`，挂在容器 BRAN 自己的 refno 上）在**记录一级**多一格
   `"tube": {"ordinal": 0, "from": "24381_100678", "to": "24381_100679"}`——两端管件的 `a_b` 与同 `(from, to)` 内的序号，
@@ -920,9 +995,11 @@ rebuild、不推进应用/模型水位。
   `ModelHashInst` 是 `aios_core` 的类型，这一格只属于本仓的读面，且一条管身记录恰好一个实例。
 - 错误：refno 连格式都不对、或解不出所属库（不在 MDB）→ `400 bad_request`。
 - **根按祖先理解（ADR-086，2026-10-09）**：`generation_root` 不必是生成根——给 ZONE / SITE 也行，给生成根以下的一个件
-  （BRAN 里的一个 VALV）也行。库路由本来就按 `anc CONTAINS` 取子树；内存形态下没有回执的节点分两种：在根之上的展成投影里
-  它名下盖过章的生成根再逐根取，在根之下的取它头上那根的记录、按祖先链只留它名下的（每条记录的 `owner` 两种情形下都是
-  生成根）。名下一条都没有 → **`200` 空数组**；`409 conflict` 只剩该库正被整库任务占用。`not_generated:` 退役——
+  （BRAN 里的一个 VALV）也行。库路由本来就按 `anc CONTAINS` 取子树；内存形态下没有回执的节点分两种，先看头上、再看名下
+  （GitHub #407）：在一个有回执的根里面的，取头上那根的记录、按祖先链只留它名下的；其余的展成投影里它名下**最外层的**、
+  盖过章的生成根再逐根取——外层根的记录已经含着里层根的（STRU 与它名下的 SUBS 都是生成根），只列最外层每条记录才是一遍
+  （这两种情形下每条记录的 `owner` 都是生成根）。允许按根回读的三档里，名下没有回执的根还要读库里的行（见上）。名下一条
+  都没有 → **`200` 空数组**；`409 conflict` 只剩该库正被整库任务占用。`not_generated:` 退役——
   「没生成过」在读接口上不是错误，要生成走 §4.5 `/model/generate`。
 
 **分组回执（`generation_root` 是 GPWL / GPSET 时）**
@@ -996,6 +1073,22 @@ plant-ui 的单根调用零影响。
   **未 live**：本机在跑的 `:9099` 是 0.1.21 出厂包，没有这段代码；起新构建后
   `curl -X POST :8022/api/v1/model/records -d '{"generation_roots":["24381/145018","24381/145052"],"limit":5}'`
   应回 `generation_roots` + `roots[]` + 平铺 `items`，单根请求回执与之前逐字段相同。
+
+### 4.5.2B `POST /api/v1/model/lines` — 按生成根取独立 3D 线框（JSON / `PML1` 二进制流，2026-11-27）
+
+实现 `web_service::model_lines::model_lines`；`/api/v1/health` 通过 `capabilities.model_lines = true` 宣告可用，老后端无此能力时客户端自动跳过。
+
+- **隔离不变量**：3D 线框（`REFGLN`/`REFGAR`、`AIDLIN`/`AIDCIR`/`AIDARC`、`TRNCUR`、`SNOD`/`RNODE`/`CNODE`、目录 `LINE`/`SLINE` 与无规格中心线）存储于独立投影 `ProjectedLine`、独立内容寻址 `<line_id>.lines` 与独立持久表 `model_line`，绝不进入 `ProjectedGeometry`、`inst_relate`、`tubi_relate`、`GLOBAL_AABB_TREE`、房间归属、净距碰撞或体积表。
+- **请求体（JSON）**：与 `/api/v1/model/records` 同一套身份与根校验：
+  - `generation_root` 或 `generation_roots[]`（互斥，批量上限 64）；
+  - `kinds?: ("grid" | "drafting_aid" | "terrain" | "node" | "centreline")[]`（缺省全类）；
+  - `format?: "json" | "bin"`（缺省 `"json"`；传 `"bin"` 或请求头带 `Accept: application/octet-stream` 时返回 8 字节对齐 `PML1` 二进制流）；
+  - `include_points?: boolean`（JSON 模式缺省 `true`）。
+- **JSON 响应**：返回 `{ source, dbnum, generation_root | generation_roots + roots[], total_entries, total_segments, items[] }`。
+- **二进制流响应（`application/octet-stream`，小端 8 字节对齐，前端可零拷贝直建 `Float32Array`）**：
+  - 流头（16 B）：`"PML1"` | `u16 version=1` | `u16 flags=0` | `u32 group_count` | `u32 total_segments`；
+  - 每组帧（按 `(root, kind)` 聚合）：`u8 kind_code (0..4)` | `u8 root_len` | `u16 reserved(0)` | `u32 entry_count` | `u32 segment_count` | `u32 dbnum` | `[f32; 6] world_bounds`（共 40 B）+ `root` UTF-8 补零至 8 B + `segment_count * 6 * f32` 世界系端点（mm，每段 24 B 天然 8 B 对齐）；
+  - 流尾（8 B）：`"PMLE"` | `u32 group_count`。
 
 ### 4.5.3 `GET /api/v1/node/model-status` — 节点模型状态与生成预检（只读、不落库，ADR-099，2026-11-10）
 
@@ -1327,6 +1420,8 @@ plant-ui 的单根调用零影响。
   不补的是 `blocked` / `anomaly` / `write_state` / `room_alignment` / `cached_pe_rows`
   ——它们要扫源文件、拿登记身份对现场文件才答得出来，缺席时客户端按 `false` / 不画处理。
   要全量就带上身份三件套（本项目全量实测约 50 s；监听名单收窄到 5 个库的现场 2026-11-11 实测约 5 s）。
+  引导形状的行集是模型树骨架钉的 MDB 元素库（`direct_tree` `element_databases`）——SYST/COMM 等 meta 库不是 MDB
+  成员，即使已被监听并有水位也不在这一份里出现；它们的水位在 `dbnum_watermark` 表里照常落账（2026-11-17）。
 - **两种形态的一致性**（2026-11-11）：同一个库在两种形态里都有行时，下面这些格是同一个答案——
   - `file_latest_sesno` / `file_size`：**库文件头上此刻的数**。引导形状读模型树骨架钉的会话；全量形态读 MDB 成员
     绑定的那份文件的头（`model_source::latest_source_version_of_file`，与 §4.5.3 节点模型状态的
@@ -1561,27 +1656,115 @@ plant3d-web 的 `/api/room/*` 与 `/api/room-tree/*` 属于另一套旧后端，
 
 ### 4.7.3 `POST /api/v1/rooms/rebuild` — 重新生成房间（全库）
 
-出处：路由 `src/web_service/mod.rs:611-613`（注释：清掉两张房间边表 + 换代常驻参照模型 + 逐库整库重算，202 立即返回，进度看
-`/health.room_build.resident.progress`）；handler `rooms_rebuild`（`src/web_service/handlers.rs:690-739`）。
+出处：路由 `src/web_service/mod.rs:720`；handler `rooms_rebuild`（`src/web_service/handlers.rs:1117`：占门、开回执、回 202），后台本体
+`run_rooms_rebuild`（同文件 `:1226`），库内清理 `clear_room_rebuild_edges_on`（`:1172`）；回执与启动补齐在
+`src/fast_model/room_reinit.rs`，装载策略在 `src/fast_model/room_load.rs`。202 立即返回，进度看
+`/health.room_build.resident.progress`，结果看 `/health.room_build.reinit`。决策记录：ADR-101。
 
 - 请求：无请求体、不校验身份。
-- 走与启动同一条 `rebuild_resident_model` 路径，阶段 `source-snapshot` → `mesh-warm` → `edge-recompute`；边在参照模型 `Ready` 之前清掉，
-  逐 dbnum 重算在 `Ready` 下跑，某库失败不盖 `model_room_generation` 章。逐库产生 `kind = room_rebuild` 任务（`trigger = rooms_rebuild`，见 §4.4）。
+- **顺序**（2026-11-18 起，Spec 036 / ADR-101）：先清、再全部重新生成、后逐库重算。一趟依次是：占门并开回执（此刻回 202）→
+  读库内三路清单来源 → 清盘上的房间输入缓存 → 库内清理（一笔事务）→ 作废进程内的房间缓存 → 不读任何缓存、从设计库文件把全部房间
+  与面板重新生成并装上新模型 → 回填面板锚点 → 定逐库清单 → 逐 dbnum 整库重算 → 全部库成功才写房间更新记录 → 回执收尾落库。
+  此前的顺序是先建模型（读缓存）、再清库、再逐库重算。装载仍是与启动同一条 `rebuild_resident_model` 路径，只多带一个装载策略
+  `RoomLoadPolicy::Regenerate`：进程内分组缓存、盘上分组工件、面板的两种几何工件一律不读，生成之后照旧写回；启动与任务开工前对齐
+  用 `Reuse`，行为不变。房间的认定规则不变。
+- **阶段**（`/health.room_build.resident.progress.phase`）：`clear` → `source-snapshot` → `panel-generate` → `mesh-warm` → `edge-recompute`。
+  从 `clear` 到新模型装上，常驻状态一直是 `loading`；之后翻 `ready`（或带缺口的 `degraded`），
+  逐 dbnum 重算在它之下跑（`progress.edge_recompute_in_flight = true`），某库失败不盖 `model_room_generation` 章。逐库产生
+  `kind = room_rebuild` 任务（`trigger = rooms_rebuild`，见 §4.4）。各阶段看哪一对计数：`source-snapshot` 看 `files_done / files_total`，
+  `panel-generate` 看 `panels_done / panels_total`，`mesh-warm` 看 `meshes_done / meshes_total`，`edge-recompute` 看
+  `dbnums_done / dbnums_total`；`clear` 不计数。
+- **清边范围**：`room_relate` / `room_panel_relate` / `room_panel_anchor` 三张表整表清空，并把整表 `dbnum_watermark.model_room_generation`
+  写成 `NONE`（同一笔事务，见 `handlers::clear_room_rebuild_edges_on`）。
+- **逐库清单口径**：清边是全表删除，所以重算清单必须是「库上可能有房间边的库」的全集，而不是 MDB 声明的 DESI 库号。
+  取五路并集（`room_recompute::room_rebuild_targets`，清边**之前**读齐）：
+  `expected_dbnums`（MDB 声明的设计库）∪ 常驻参照此刻含房的库 ∪ `dbnum_watermark` 有行的库 ∪
+  `inst_relate` / `tubi_relate` 有行的库（`room_recompute::dbnums_with_model_rows`，即「已经生成过模型」的持久证据）∪
+  上一笔 `room_update_record` 记过的含房库。只看 MDB 声明会漏掉副本库 / 只经读透注册过的库 / 别的会话生成过模型的库——
+  它们的边被全表清掉后无人补算（2026-11-17）。
+- **空清单不算算齐**：库上有模型行（投影或持久层）却一根根清单都折不出来时，该库记失败、不盖对齐章，欠账留给
+  `/health.room_build.alignment_debt` 点名；只有「库上确实没有任何模型行」才允许空清单算齐（`room_recompute.rs`）。
+- **清理范围**（2026-11-18，Spec 036）：上面那笔事务一直还做两件事——`dbnum_watermark.model_room_stray_generations` 写成 `[]`，
+  `room_build:main` 的 `room_update_record` / `room_updated_at` 写成 `NONE`。这次在同一笔里新加三样：`room_build:main.resident_reference`
+  写成 `NONE`；先数出清理之前三张表各多少行、多少个库带着对齐代号；把回执写成「进行中、清理已提交」
+  （`room_build:main.reinit_receipt`）。事务之外还清两处：盘上 `<meshes_dir>/room-input-cache` 里的全部条目（逐项删除并计数，
+  目录本身留着；遇到链接只删链接、不跟过去）；进程内的房间缓存（分组缓存、已装上的房间模型与面板网格缓存、停放的反查链、
+  面板锚点同步代号、更新记录与水位的镜像）。不碰：构件模型行、空间树、与构件模型共用的 `.mesh` 文件、队列与水位里和房间无关的字段。
+- **清单的读取时机**（2026-11-18，Spec 036）：顺序改成先清后建之后，「逐库清单口径」里的「清边之前读齐」只对库内三路成立——
+  `dbnum_watermark` 有行的库、`inst_relate` / `tubi_relate` 有行的库、上一笔 `room_update_record` 记过的含房库在清理之前读
+  （读不出来就能在动库之前中止，而且上一笔更新记录会被这次清理抹掉）；`expected_dbnums` 与「常驻参照此刻含房的库」取自新装上的
+  模型，在重新生成之后取。五路并集不变。库内三路里有一路读不出来，这一趟在清理之前中止（见下一条），不再当成空集往下走。
+- **失败语义**（2026-11-18，Spec 036）：库内清理那笔事务的提交是不可回头点。
+  - 提交之前失败（清单来源有一路读不出来 / 盘上缓存有一项删不掉 / 清理事务没成）：中止。库与旧模型原样，常驻状态放回触发之前
+    那一帧，回执 `state = failed`、`stage = clear`、`clear_committed = false`，`error` 点名是哪一路、哪个路径、什么原因。
+  - 提交之后失败：不回滚，也不拿旧数据顶上。重新生成整体失败 → 常驻状态 `blocked`，库里没有房间数据、没有对齐代号、没有更新记录；
+    某个库算不成 → 该库不盖章并在回执里点名，其余库照算，更新记录不写；面板锚点回填失败 → 记入回执、结果失败，逐库重算照做。
+    修好原因后再触发一次；**后端重启时也会自动补齐**（下一条）。补齐之前房间数据是缺的。
+- **启动补齐**（2026-11-18，Spec 036）：清理已提交而没有成功收尾的那一趟（回执 `state` 是 `interrupted` 或 `failed`，且
+  `clear_committed` 或 `cleared_before` 为真），下一次启动在房间检查的第一步接着做完：按五路并集逐库整库重算（任务行的
+  `trigger = startup_full_init`），全部做成后回执改记 `completed_at_startup`，`startup` 一格写明做的是哪一种（§4.1）。进程被杀时
+  库里写着 `running` 的回执，读回来一律记 `interrupted`。启动的装载仍读缓存——缓存目录在清理时已经清空，里面只可能有被打断的
+  那一趟自己写下的条目。没有欠账回执时启动行为与之前相同。
+- **期间的互斥**（2026-11-18，Spec 036）：从占门到逐库重算结束是一趟独占（启动补齐在跑时同样）。
+  - 再次 `POST /rooms/rebuild` → 409 `updating`（下表）。
+  - 同步的生成接口 `POST /api/v1/model/generate`（§4.5，含旧名 `/api/v1/model/ensure` 与按分组生成）→ 409 `updating`。`message` 以
+    `RESIDENT_MODEL_UPDATING: ` 打头并带当前阶段与进度，例如「房间模型正在重新初始化（阶段 panel-generate，已完成 120/230 块面板），
+    做完之前不接生成任务，请稍后重试」；另有一句防线文案「房间关系正在逐库重算（…），算完之前不接生成任务，请稍后重试」，用于
+    逐库重算在飞而独占不在手里的情形。此前这道门只看常驻状态，逐库重算阶段（`ready` 之下）不拦。
+  - 整库的两条异步入口 `POST /api/v1/dbnums/{dbnum}/model/rebuild`（§4.5.1A）与 `POST /api/v1/dbnums/{dbnum}/model/ensure`
+    （§4.5.1B）→ 409 `updating`，不建任务，`message` 是上一项的那两句（2026-11-18 补，Spec 036 FR-031）。补之前这两条入口
+    不看「有一趟在做」：`Memory` 路由在建模型的几个阶段因为冻不出房间计算器回 500 `internal`，到逐库重算阶段照常受理（202）；
+    `Database` 路由的整库重算只往队列里排一行，不看房间状态。这道门只看「有一趟重新初始化在做 / 逐库重算在飞」，不看常驻模型
+    是否装载中或未通过——那两种情形下这两条入口的行为没有变。各自的范围 / 路由拒绝先于它：§4.5.1A 的范围外 `400`，§4.5.1B 对
+    `Database` 路由的 409 `conflict`。
+  - 后台增量任务不另加闸：建模型期间它们算不了房间（原有行为，与启动段正在建模型时一样），逐库重算阶段靠库任务锁与逐库重算
+    串行；清理之后还按旧模型写边的在途任务，由「逐库重算等它结束再把该库整库重写」与「对齐代号与常驻代号不等即欠账」两条
+    原有机制兜住。触发之前已经受理、此时还在跑的整库任务同样对待。代价：期间在跑的整库任务会让逐库重算在那个库上等它，
+    这一趟相应变长。
+- **结果以回执为准**（2026-11-18，Spec 036）：202 只表示受理。做没做成、清了多少、生成了多少、哪个库没算成，看
+  `/health.room_build.reinit`（字段见 §4.1）；`state = succeeded` 才是整套做成。0 间房不算失败：回执的 `generate` 段与
+  `resident.funnel` / `resident.rule` 给出候选、关键字命中、合规三个数与现行认定规则，说得出为什么是 0。
+- **用时**（2026-11-18 实测）：清理与重新生成几秒到十几秒，其余是逐库重算，随有模型的库的生成根数增长。本机样例
+  （29 个设计库、215 间房、230 块面板，有模型的库 2 个、共 7,726 个生成根）一趟约 2 分 40 秒到 3 分 5 秒。
 
 | 响应 202 字段 | 类型 | 说明 |
 |---|---|---|
 | `status` | string | `"accepted"` |
-| `phase` | string | 起步阶段，恒 `"source-snapshot"` |
+| `phase` | string | 起步阶段，恒 `"clear"`（2026-11-18 之前是 `"source-snapshot"`） |
 | `progress_in` | string | `"/api/v1/health -> room_build.resident"`：进度去这里看 |
 
 | HTTP | `code` | 何时 |
 |---|---|---|
 | 409 | `unsupported` | 本进程没有房间体制（编译时没有 `project_hd`·`project_hh` 特性） |
 | 409 | `unsupported` | 房间归属被关（「{原因}，没有可重建的参照模型」） |
-| 409 | `updating` | 房间参照模型正在装载或重建中（`try_begin_rebuild` 拿不到），「等它翻篇再试」 |
+| 409 | `updating` | `try_begin_rebuild` 拿不到门：启动首建、开工前对齐的换代、上一趟重新初始化（直到它的逐库重算走完）或启动补齐在跑。`message`：「房间参照模型正在装载、重新初始化或逐库重算中，等它翻篇再试」 |
 
 ```json
-{ "status": "accepted", "phase": "source-snapshot", "progress_in": "/api/v1/health -> room_build.resident" }
+{ "status": "accepted", "phase": "clear", "progress_in": "/api/v1/health -> room_build.resident" }
+```
+
+做完之后的回执（`GET /api/v1/health` → `room_build.reinit`；2026-11-18 本机样例，逐库结果只留一行）：
+
+```json
+{ "state": "succeeded", "stage": "done", "trigger": "rooms_rebuild",
+  "started_at": "2026-11-18T19:39:20.700078400+08:00", "finished_at": "2026-11-18T19:42:25.821319300+08:00",
+  "duration_ms": 185121, "error": null, "persisted": true, "clear_committed": true, "cleared_before": false,
+  "clear": { "room_relate": 63632, "room_panel_relate": 230, "room_panel_anchor": 230, "alignment_rows": 29, "cache_files": 489 },
+  "generate": { "libraries_declared": 29, "libraries_scanned": 29, "libraries_missing": [], "rooms": 215,
+    "anchors": { "rooms": 215, "panels": 230, "error": null }, "generation": "9b655a48…e168", "duration_ms": 11484,
+    "funnel": { "candidates": 7339, "keyword_hits": 215, "compliant": 215 },
+    "rule": { "room_noun": "FRMW", "panel_depth": 2, "key_words": ["-RM"], "name_rule": "^[A-Z]\\d{3}$",
+      "name_rule_text": "房间号（名称里最后一个 - 之后的一段）须为 1 位大写字母加 3 位数字，如 R972" },
+    "policy": "regenerate", "groups_from_cache": 0, "groups_rescanned": 29, "panels": 230, "panels_from_cache": 0,
+    "panels_regenerated": 230, "panels_without_geometry": 0, "panels_failed": 0, "failed_panels": [] },
+  "recompute": { "sources": { "registered": "ok", "model_rows": "ok", "previous_record": "ok" },
+    "libraries_with_models": 2, "libraries_with_models_recomputed": 2, "targets": 29, "succeeded": 29, "failed": 0,
+    "relations": 72265,
+    "libraries": [ { "dbnum": 7997, "stamped": true, "detail": "整库重算完成并盖章：根 6451、成员边 67936",
+      "has_model_rows": true, "roots": 6772, "covered": 6772, "relations": 67936, "elapsed_ms": 157004 }, … ],
+    "record_written": true, "duration_ms": 168452 },
+  "rows_after": { "room_relate": 63632, "room_panel_relate": 230, "room_panel_anchor": 230 },
+  "startup": null }
 ```
 
 ### 4.7.4 `/api/v1/project/meta*` — 必备数据库（Meta 库）的状态、元素与批量重新解析（ADR-108，2026-11-26）
@@ -1905,25 +2088,29 @@ SYST / COMM / MISC / GLB / GLOB / DICT），名单取登记表里 Meta 类型的
   现成只读工具。同一句话的规格出处见 `specs/002-watermark-data-backing/spec.md`
   的 FR-012 / FR-012a。
 
-### 4.10 `GET /api/v1/tree/{roots,children,ancestors}`、`GET /api/v1/search` — 直读模型树
-- 数据源是 e3d-io 直读（`DirectTreeService` + 进程级骨架），**不查 `pe` / `pe_owner`**：
-  读透形态（`data_face = read-through`）下 SurrealDB 里根本没有元素行，树只能从文件解。
-  四条端点都只读，可选 `?project=&mdb=&namespace=`——给了就必须与本进程身份一致，
+### 4.10 `GET /api/v1/tree/{roots,children,ancestors}`、`GET /api/v1/search` — 模型树与名称搜索（支持双数据源切换）
+- 支持可选查询参数 `?source=direct|db`（大小写不敏感，别名支持 `e3d` / `database` / `surreal`；缺省或空串默认 `direct`；其它值回 `400 bad_request`）：
+  - **`source=direct`（默认）**：数据源是 e3d-io 直读（`DirectTreeService` + 进程级骨架），**不查 `pe` / `pe_owner`**：
+    读透形态（`data_face = read-through` / `store_mode = mem`）下 SurrealDB 里根本没有元素行，树只能从文件解。
+  - **`source=db`**：直接查询 SurrealDB 中的 `MDB` / `pe` / `pe_owner` 表（`data_interface::db_tree`），响应顶层返回 `"source": "db"`。
+    该模式**要求 `store_mode = rocksdb`（持久化模式）**；若服务端运行在 `store_mode = mem`（读透）模式，请求 `source=db` 会回 **422 `precondition`**。`source=db` 不进行 `GPWL` / `GPSET` / `SCOSEL` 分组规则展开（`resolved=1` 仍按存储关系返回），`ancestors` 不附带 `secondary_parents`，`search` 采用 `pe.name` 索引友好前缀区间扫描（窗口上限 2500）。
+  - 能力探测：`GET /api/v1/health` 响应附加 `tree_sources: { "direct": true, "db": <bool>, "default": "direct" }`，其中 `db` 指示当前部署是否允许 `source=db`。
+- 四条端点都只读，可选 `?project=&mdb=&namespace=`——给了就必须与本进程身份一致，
   否则 422 `identity_mismatch`（§3）。`?refno=` 收 `a/b` 与 `a_b` 两种写法。
-- `GET /tree/roots[?nouns=SITE,APPLDW,GPWL]` → `{ "source": "direct", "project": "…", "mdb": "/ALL", "nouns": ["SITE", …], "nodes": [...] }`：
+- `GET /tree/roots[?nouns=SITE,APPLDW,GPWL]` → `{ "source": "direct"|"db", "project": "…", "mdb": "/ALL", "nouns": ["SITE", …], "nodes": [...] }`：
   每个 DESI/ISOD 库 WORL 下的直接成员平铺。可选 `?nouns=`（逗号分隔、大小写不敏感、自动去重），
   仅接受 `SITE` / `APPLDW`（WORLD 直接成员里的生成根）与 `GPWL`（分组入口，只供树导航、自身不是生成根），
   缺省 `["SITE"]`，响应通过 `nouns` 原样回显生效列表；传空串或未知 noun 回 `400 bad_request`。
   **没有单一 WORL 根**——一个 MDB 挂多个库、每库一棵，客户端要单根就自己合成一个虚拟根。
-- `GET /tree/children?refno=a/b` → `{ "source": "direct", "parent": "a/b", "view": "stored", "nodes": [...] }`：直接成员，
+- `GET /tree/children?refno=a/b` → `{ "source": "direct"|"db", "parent": "a/b", "view": "stored", "nodes": [...] }`：直接成员，
   未传 `resolved=1` / `resolved=true` 时默认返回存储视图（`"view": "stored"`），
-  按元素记录里成员表的存储顺序，服务端不截断（要分页的自己截）。
-- `GET /tree/ancestors?refno=a/b` → `{ "source": "direct", "refnos": ["a_b", …], "secondary_parents": [...] }`：自己在前，
-  沿 OWNER 向上到库顶。
+  按元素记录里成员表的存储顺序（`db` 模式按 `pe_owner` 边有序序号），服务端不截断（要分页的自己截）。
+- `GET /tree/ancestors?refno=a/b` → `{ "source": "direct"|"db", "refnos": ["a_b", …], "secondary_parents": [...] }`：自己在前，
+  沿 OWNER 向上到库顶（`db` 模式上限 64 层，不返回 `secondary_parents`）。
   - `secondary_parents`（数组）：主链 `refnos` 上每一级被哪些分组经 `GPITEM` 显式收录，每项形状
     `{ "member": "a_b", "group": "g_b", "group_noun": "GPSET", "group_name": "/..." | null, "via": "i_b" }`
     （`member` / `group` / `via` 均为 `RefnoEnum` 下划线形，`group_name` 无名时为 `null`；只收有 `via` 的显式 GPITEM 成员，
-    不含无 `via` 的 `SCOSEL` 规则成员；开关 `group_scosel` 开着时嵌套规则组仍会继续向下展开以索引其内显式成员）。
+    不含无 `via` 的 `SCOSEL` 规则成员；`group_scosel` 默认开，嵌套规则组会继续向下展开以索引其内显式成员，显式关闭时不展开）。
     反查表（`GroupIndex`）建不出来时**省略整个 `secondary_parents` 键**（不回 `[]`），避免前端把「反查不可用」误判为「不在任何分组里」，
     且不阻断主链定位。
 - `children` / `ancestors` 的 `refno` 不在本 MDB 时回 **404 `not_found`**：既包括库里索引不到
@@ -1943,16 +2130,18 @@ SYST / COMM / MISC / GLB / GLOB / DICT），名单取登记表里 Meta 类型的
   不是库号（`CONTEXT.md`「Ref0 库归属」），而浏览器端的几何缓存、可见性、选中全按
   库号分桶。Ref0 不在本 MDB 骨架里时为 `null`——那是「答不出」，不是 0 号库。
 - `GET /tree/children?refno=a/b&resolved=1` → 解析视图（`"view": "resolved"`）：`GPWL` / `GPSET`
-  的 `GPITEM` 换成 `GPREF` 指向的设计元素，规则组的 `SCOSEL` 命中成员也一并回出（开关
-  `group_scosel` 开着时）。行上按类型多出 `via` / `secondary` / `rule` 三格：主链子节点三格都不出现；
+  的 `GPITEM` 换成 `GPREF` 指向的设计元素，规则组有非空 `SCOSEL` 时默认求值并回出命中成员
+  （E3D 没有 `group_scosel` 这道开关；gen-model 的开关只用于显式关闭回退）。行上按类型多出 `via` / `secondary` / `rule` 三格：主链子节点三格都不出现；
   `GPITEM` 解析成员是「那个 GPITEM 的 refno + `secondary: true` + `rule: false`」；规则成员是
   「`via: null`（键必须出现）+ `secondary: true` + `rule: true`」。
   展开时解析不出的坏槽在顶层 `unresolved` 数组里，每项 `{ via, target, reason }`（`via` / `target`
   **下划线形**，`reason` 是 7 个原因码之一），**空表时整个键不出现**。这一格与 §4.5 / §4.5.2 分组回执的
   `unresolved[]` 逐字段同形，同一个 `handlers::unresolved_slots_json`。
-- `GET /search?query=&limit=&cursor=` → `{ "source": "snapshot", "epoch", "session_vector",
-  "items": [{ "name", "refno": "a/b", "dbnum", "noun" }], "total", "truncated", "next_cursor" }`：
-  NAME 子串、大小写不敏感、全库扫描；`limit` 默认 100、夹在 `1..=500`；`query` 为空 400。
+- `GET /search?query=&limit=&cursor=`：
+  - `direct`（默认）→ `{ "source": "snapshot", "epoch", "session_vector", "items": [{ "name", "refno": "a/b", "dbnum", "noun" }], "total", "truncated", "next_cursor" }`：
+    NAME 子串、大小写不敏感、全库扫描；`limit` 默认 100、夹在 `1..=500`；`query` 为空 400。
+  - `source=db` → `{ "source": "db", "project", "mdb", "items": [{ "name", "refno", "dbnum", "noun" }], "total", "truncated", "next_cursor" }`：
+    使用 `pe.name` 索引友好区间前缀扫描（`name >= $lo AND name < $hi`，覆盖带 `/` 与大小写变体，单次扫描窗口上限 2500），受 `store_mode = rocksdb` 约束（`mem` 回 `422 precondition`）。
 - `noun` 只给**这一页**解：名称索引里没有类型，要它就得回元素记录读一次 `TYPE`——
   搜「PIPE」在大库上命中几万条，对全集解会把搜索拖成秒级。读不出来给空串而不是
   `null`：plant-ui 那边 `noun: String` 带 `serde(default)`，缺省可以，`null` 会让整页
@@ -2295,11 +2484,12 @@ gen-model-v1 读透形态只存烘好的网格；PLINE 是目录 `SPRF.PSTR`（P
 - **水位超前 = 不一致**（`model_read_route.rs:190`：「两枚水位必须严格相等；模型水位落后或异常超前时，持久层都不能冒充权威读源」）：
   模型水位跑到数据前面报 `watermarks_inconsistent`、走 `memory`，不再按「不算落后」放行读库。模型水位缺席同理
   fail closed 到内存读源（「缺席不是相等」，`:222-259`），报 `model_watermark_unavailable`。
-- **按根回读 durable 只给 `model_lagging`**（`ModelReadRoute::allows_durable_fallback`，`:124-130`，GitHub #74，2026-10-27）：
-  数据到了 T、模型水位停在 S < T 时，库里那份是 S 时刻整库落过的完整旧快照，投影里没有回执的根（冷重启、初始化直写
-  不留投影）读它比读空集对。其余五档不许：读透的库从来不是权威；基线没落的库里没有已收尾的行（有也只是按需生成先写下的、
-  没有水位作保，§4.5）；任务在飞时行可能写到一半；
-  水位缺席 / 倒挂说明库行不可信。
+- **按根回读 durable 给三档**（`ModelReadRoute::allows_durable_fallback`）：`model_lagging`（GitHub #74，2026-10-27）、
+  `initialization_publishing`（2026-10-28）、`data_watermark_unestablished`（2026-11-11，GitHub #146）。三档里库上的行都是
+  一根一笔事务写下的完整的某一版：模型落后时是 S 时刻整库落过的旧快照，加上此后逐根落成的新行；任务在飞时，在飞的写者替换
+  一根要么整根成、要么一行不落；基线没落时是按需生成经写后台整根落下的（没有水位作保，§4.5）。`/model/records` 对请求的节点：
+  投影里有回执的根读投影，其余的读库里的行（GitHub #407，2026-11-27；此前只在节点名下一条回执都没有时才回读）。
+  其余三档不许：读透的库从来不是权威；水位缺席 / 倒挂说明库行不可信。
 - **`memory` 库上的 `POST /model/generate`（旧名 `/model/ensure`）**：不等初始化队列、自己不进数据批次队列、不盖水位；
   库里缺这个节点的数据时，入库只在人确认之后经 §4.5.4 排（整库，2026-11-19，Spec 041，ADR-103）。ingest 的
   内存路由以进程内投影为准；持久层是外部那台库时，每个发布的根另由写后台整根落库（2026-11-11 用户定：基线没落的库，

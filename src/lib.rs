@@ -28,10 +28,6 @@ use aios_core::pdms_data::AttInfoMap;
 use aios_core::pdms_types::*;
 use aios_core::room::room::GLOBAL_AABB_TREE;
 use aios_core::shape::pdms_shape::PlantMesh;
-use aios_core::ssc_setting::{
-    set_pbs_fixed_node, set_pbs_node, set_pbs_room_major_node, set_pbs_room_node,
-    set_pdms_major_code,
-};
 use aios_core::tool::db_tool::{db1_dehash, db1_hash};
 use aios_core::{SUL_DB, build_cate_relate, pdms_types::*};
 use aios_core::{get_db_option, init_demo_test_surreal, init_surreal};
@@ -490,21 +486,18 @@ async fn initialize_resident_rooms_at_startup(db_option: &DbOption) {
         println!("[房间初始化] 房间子系统需要 project_hd 或 project_hh 特性：跳过");
         return;
     };
-    #[cfg(any(feature = "project_hd", feature = "project_hh"))]
-    let match_room_fn = crate::fast_model::room_model::configured_match_room_fn();
-    #[cfg(not(any(feature = "project_hd", feature = "project_hh")))]
-    let match_room_fn = |_: &str| false;
+    let name_matcher = crate::fast_model::room_model::RoomNameMatcher::configured();
     println!(
         "正在初始化房间（常驻房间模型 · {}）：MDB 全部设计库...",
         crate::options::data_face().as_str(),
     );
-    let room_key_words = db_option.get_room_key_word();
+    let room_key_words = crate::options::effective_room_key_words(db_option);
     let mesh_dir = crate::options::meshes_dir_for(db_option);
     let result = room_resident::initialize_at_startup(
         crate::options::data_face(),
         hierarchy,
         &room_key_words,
-        match_room_fn,
+        |name| name_matcher.is_match(name),
         &mesh_dir,
     )
     .await;
@@ -557,6 +550,10 @@ async fn prepare_room_resident_at_startup(db_option: &DbOption) {
         room_resident::mark_unsupported("project_hd/project_hh feature is absent");
         return;
     }
+
+    // 上一次「重新初始化房间模型」的回执读回进程（Spec 036 FR-041）：只读回，不改启动走向——
+    // 重启之后 `/health` 的 `room_build.reinit` 仍答得出上一次做了什么、成没成。
+    crate::fast_model::room_reinit::restore_at_startup().await;
 
     room_resident::mark_loading("spatial-tree");
     println!("正在装载空间树（指纹一致直接复用，失配则重建）...");
@@ -1131,6 +1128,7 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
         stage,
         &format!("dbnums={}", hydrated_states.len()),
     );
+    crate::data_interface::storage_upgrade::probe_fresh_database_before_startup_writes().await;
     let stage = startup_step_begin("retired-tables", "确认退役表与函数不存在（一次性幂等迁移）");
     retire_publish_run_tables().await;
     startup_step_done("retired-tables", stage, "");
@@ -1305,6 +1303,11 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
             initialization.begin_room_resident_gate();
         }
     }
+
+    // PBS 重建：接口触发用启动这一份配置（`aios_core::get_db_option()` 不含环境变量覆盖与资产根）；
+    // 上一次的回执在 Web 服务起来之前读回，`/health.pbs` 一开始就说得出上一次的结局。
+    crate::fast_model::pbs_rebuild::install_db_option(&db_option);
+    crate::fast_model::pbs_rebuild::restore_at_startup().await;
 
     // 先把健康接口起起来，再做 watcher 的首次全目录扫描。扫描慢或阻断时，外部仍能
     // 从 /health 看到初始化快照，而不是只能等到扫描结束才连得上服务。
@@ -1672,15 +1675,9 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     // Surreal，给它自己的写入路径，别再把这条 MySQL 镜像接回来。
 
     if db_option.rebuild_ssc_tree {
-        let stage = startup_step_begin("ssc-tree", "生成 PBS 节点树");
-        println!("生成PBS节点...");
-        set_pdms_major_code(&aios_mgr).await?;
-        let mut handles = vec![];
-        set_pbs_fixed_node(&mut handles).await?;
-        let rooms = set_pbs_room_node(&mut handles).await?;
-        set_pbs_room_major_node(&rooms, &mut handles).await?;
-        set_pbs_node(&mut handles).await?;
-        futures::future::join_all(handles).await;
+        // 与 `POST /api/v1/pbs/rebuild` 同一道门、同一份回执；没成只记回执，启动继续（PBS 不影响模型生成）。
+        let stage = startup_step_begin("ssc-tree", "生成 PBS 节点树（全量先清后建）");
+        crate::fast_model::pbs_rebuild::run_at_startup(&aios_mgr.db_option).await;
         startup_step_done("ssc-tree", stage, "");
     }
 

@@ -145,6 +145,17 @@ pub fn resolve_window_anchors(
     Ok((base_sesno, target_sesno))
 }
 
+/// 水位会话可能已被 MERGE CHANGES 并入邻会话而不再留存（CT-W6）：返回链上
+/// 「不晚于 `sesno` 的最近留存会话」。`sesno` 本身留存时返回自身；它比最早留存
+/// 会话还旧时 `None`——退化形状由调用方决定，这里不猜。
+pub fn retained_sesno_at_or_before(chain: &[SessionStamp], sesno: u32) -> Option<u32> {
+    chain
+        .iter()
+        .map(|stamp| stamp.sesno)
+        .filter(|n| *n <= sesno)
+        .max()
+}
+
 /// 页号 → 写下它的会话（old-pdms-io `PdmsIO::get_sesno(pgno)` 的替身）。
 ///
 /// dabacon 是追加模型：会话 n 写的页都落在 `(end(n-1), end(n)]`。链按 `end_pgno` 升序，
@@ -309,9 +320,9 @@ pub fn read_element_at(frozen: &FrozenSource, refno: RefU64) -> anyhow::Result<E
     frozen
         .verify_path_identity()
         .map_err(|error| anyhow::anyhow!("冻结文件身份校验失败: {error:#}"))?;
-    let schema = DirectSchema::open_from_env()?;
+    let schema = DirectSchema::shared()?;
     let set = open_pinned_set(
-        &schema,
+        schema.as_ref(),
         frozen.path(),
         frozen.db_type(),
         frozen.target_sesno(),
@@ -486,9 +497,9 @@ fn open_frozen_target(
     frozen: &FrozenSource,
     db_type: &str,
     sesno: u32,
-) -> anyhow::Result<(DirectSchema, Arc<DbSet>)> {
-    let schema = DirectSchema::open_from_env()?;
-    let set = open_pinned_set(&schema, frozen.path(), db_type, sesno)?;
+) -> anyhow::Result<(Arc<DirectSchema>, Arc<DbSet>)> {
+    let schema = DirectSchema::shared()?;
+    let set = open_pinned_set(schema.as_ref(), frozen.path(), db_type, sesno)?;
     Ok((schema, set))
 }
 
@@ -722,7 +733,12 @@ pub fn collect_net_window(
                 )
             }) =>
         {
-            Some(open_pinned_set(&schema, frozen.path(), db_type, base)?)
+            Some(open_pinned_set(
+                schema.as_ref(),
+                frozen.path(),
+                db_type,
+                base,
+            )?)
         }
         _ => None,
     };
@@ -923,6 +939,50 @@ mod tests {
         assert!(resolve_window_anchors(&chain, 0, 7).is_err());
         assert!(resolve_window_anchors(&chain, 3, 8).is_err());
         assert!(resolve_window_anchors(&chain, 5, 4).is_err());
+    }
+
+    /// CT-W6（MERGE CHANGES 并掉窗口 S 端）：差分这半边不报错，窗口向后变宽——
+    /// `ams7000_0001` 的真实形状（`SessionSelector::AtOrBefore` 文档，MERGE 后链上只剩
+    /// 1 / 237 / 238 / 262 / 263）：水位记在 200 时，基锚滑到起点前最近的留存会话 1，
+    /// 201..236 被并进去的变化随窗口重新报出，不丢。起点前一无所有时 `None`，
+    /// 上游整棵目标索引按新增收（`collect_net_window` 的 `base_sesno: None` 分支）。
+    /// 窗内会话清单照实只列留存会话。
+    #[test]
+    fn a_merged_base_session_slides_the_window_open() {
+        let chain = [
+            stamp(1, 10),
+            stamp(237, 2370),
+            stamp(238, 2380),
+            stamp(262, 2620),
+            stamp(263, 2630),
+        ];
+        assert_eq!(
+            resolve_window_anchors(&chain, 200, 263).unwrap(),
+            (Some(1), 263)
+        );
+        assert_eq!(resolve_window_anchors(&chain, 1, 263).unwrap(), (None, 263));
+        // 终点被并同样滑动：200..=250 的窗落在留存的 238 上。
+        assert_eq!(
+            resolve_window_anchors(&chain, 200, 250).unwrap(),
+            (Some(1), 238)
+        );
+        assert_eq!(
+            crate::data_interface::db_file_header::session_sesnos_in_range(&chain, &(200..=263)),
+            vec![237, 238, 262, 263]
+        );
+    }
+
+    /// CT-W6 第二层：模型计划的左端锚（`model_plan_base_sesno` 算出的水位）同样会被
+    /// MERGE 并掉——水位 75 不在链上时基锚滑到不晚于它的最近留存会话 2，被并区间的
+    /// 变化随 S→T 差分照旧重报；水位本身留存时原地不动；比最早留存会话还旧时 `None`
+    /// 留给调用方决定退化形状，这里不猜。
+    #[test]
+    fn a_merged_model_floor_slides_to_the_retained_anchor() {
+        let chain = [stamp(1, 10), stamp(2, 20), stamp(76, 760), stamp(77, 770)];
+        assert_eq!(retained_sesno_at_or_before(&chain, 75), Some(2));
+        assert_eq!(retained_sesno_at_or_before(&chain, 76), Some(76));
+        assert_eq!(retained_sesno_at_or_before(&chain, 2), Some(2));
+        assert_eq!(retained_sesno_at_or_before(&chain, 0), None);
     }
 
     /// 页号反查 last-touch 会话：会话 n 的页落在 `(end(n-1), end(n)]`。

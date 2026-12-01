@@ -705,7 +705,7 @@ async fn rewrite_world_trans(equip: RefnoEnum) -> anyhow::Result<()> {
     let world_trans = aios_core::get_world_transform(equip)
         .await?
         .unwrap_or_default();
-    let transform_hash = gen_bytes_hash::<_, 64>(&world_trans);
+    let transform_hash = aios_core::gen_transform_hash(&world_trans);
     let mut transform_map: HashMap<u64, String> = HashMap::new();
     transform_map.insert(transform_hash, serde_json::to_string(&world_trans)?);
     save_transforms_to_surreal(&transform_map).await?;
@@ -1022,7 +1022,7 @@ pub async fn update_cal_equip_wtrans() -> anyhow::Result<()> {
         let world_trans = aios_core::get_world_transform(refno)
             .await?
             .unwrap_or_default();
-        let transform_hash = gen_bytes_hash::<_, 64>(&world_trans);
+        let transform_hash = aios_core::gen_transform_hash(&world_trans);
         if !transform_map.contains_key(&transform_hash) {
             transform_map.insert(transform_hash, serde_json::to_string(&world_trans).unwrap());
         }
@@ -2083,7 +2083,7 @@ mod incremental_live_tests {
             .await?
             .check()?;
         let trans_id: Option<String> = r.take(0)?;
-        let expected = gen_bytes_hash::<_, 64>(
+        let expected = aios_core::gen_transform_hash(
             &aios_core::get_world_transform(equip)
                 .await?
                 .unwrap_or_default(),
