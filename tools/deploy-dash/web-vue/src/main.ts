@@ -6,9 +6,10 @@ import { installWalkBridge } from './compat/walkBridge';
 import './styles/tokens.css';
 import './styles/base.css';
 import './styles/collab.css';
-// 新页面自己的样式（数据管理页 ADR-109、项目管理页 ADR-108）：手写，不从旧分片生成，排在照搬的三份后面
+// 新页面自己的样式（数据管理页 ADR-109、项目管理页 ADR-108、增量任务页的「按名称」一档 ADR-098）：手写，不从旧分片生成，排在照搬的三份后面
 import './styles/data.css';
 import './styles/project.css';
+import './styles/names.css';
 
 const app = createApp(App);
 app.use(createPinia());

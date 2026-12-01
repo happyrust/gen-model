@@ -1,0 +1,26 @@
+/* 增量任务页的两档切换与「按名称」一档（ADR-098）：手写，不从旧分片生成 */
+#q-mode{margin-left:auto;align-self:center}
+.qn-cols{display:grid;grid-template-columns:300px minmax(0,1fr);gap:12px;align-items:start}
+@media (max-width:1100px){.qn-cols{grid-template-columns:minmax(0,1fr)}}
+.qn-batch{display:grid;grid-template-columns:16px minmax(0,1fr) auto;align-items:center;gap:2px 8px;width:100%;height:auto;padding:8px 12px;border:0;border-bottom:1px solid var(--line);border-radius:0;background:transparent;color:var(--ink);font-size:12px;text-align:left;cursor:pointer}
+.qn-batch:last-child{border-bottom:0}
+.qn-batch:hover{background:var(--soft)}
+.qn-batch.selected{background:var(--accent-bg)}
+.qn-form{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:10px 12px}
+.qn-form input{flex:1 1 72px;width:72px}
+.qn-form .q-sub-text{flex:1 1 100%;margin-left:0}
+.qn-form .q-note{flex:1 1 100%}
+.qn-line{margin:10px 16px 0}
+.qn-filter-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin:10px 16px}
+.qn-chips{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.qn-local{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-left:auto}
+.qn-search{min-width:190px;max-width:260px;height:26px;padding:0 8px;font-size:12px}
+.qn-tag{margin-left:6px}
+.qn-changes{max-width:420px;font-size:12px;color:var(--ink2)}
+.qn-pager{display:flex;gap:8px;align-items:center;justify-content:flex-end;margin:8px 16px}
+.qn-box{margin:8px 16px}
+.qn-detail-head{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.qn-list{margin:0;padding-left:18px;font-size:12px;color:var(--ink2);line-height:1.7}
+.qn-more{margin:0;padding:8px 16px;border-top:1px solid var(--line);font-size:12px;color:var(--ink2)}
+.qn-more summary{cursor:pointer}
+.qn-more[open] summary{margin-bottom:8px}

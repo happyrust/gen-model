@@ -21,7 +21,7 @@ fn round_trip<T: DeserializeOwned + Serialize>(name: &str) -> T {
 }
 
 /// 端点 → 夹具。新增端点时在这里加一行，`every_fixture_is_covered` 会盯着。
-const COVERED: [&str; 63] = [
+const COVERED: [&str; 64] = [
     "ping.json",
     "info.json",
     "status.json",
@@ -91,6 +91,8 @@ const COVERED: [&str; 63] = [
     // 项目管理（ADR-108）
     "project-meta.json",
     "project-elements.json",
+    // 名称口径（gen-model ADR-098）
+    "name-diff.json",
 ];
 
 #[test]
@@ -160,6 +162,7 @@ fn fixture_constants_match_the_files() {
         ("db-write-request.json", f::DB_WRITE_REQUEST),
         ("project-meta.json", f::PROJECT_META),
         ("project-elements.json", f::PROJECT_ELEMENTS),
+        ("name-diff.json", f::NAME_DIFF),
     ];
     assert_eq!(pairs.len(), COVERED.len());
     for (name, text) in pairs {
@@ -660,6 +663,37 @@ fn rooms_list_and_room_generation() {
     assert_eq!(json["backend"]["room_generation"], serde_json::json!(r.read.generation));
     let back: StatusSnapshot = decode(&text).unwrap();
     assert_eq!(back, s);
+}
+
+/// 名称口径（`GET /v1/name-diff`）：样例往返，后端的应答原样留在 `report` 里（代理不解释，多出来的字段也不丢）；
+/// 读不到的回答只有 `state`、`reason`、`code` 有话，`report` 写出去是 `null`。
+#[test]
+fn name_diff_view() {
+    let v: NameDiffView = round_trip("name-diff.json");
+    assert_eq!((v.state.as_str(), v.code.as_str()), (project_state::OK, ""));
+    let report = v.report.as_ref().expect("样例带结果");
+    assert_eq!((&report["dbnum"], &report["a"], &report["target_sesno"]), (&serde_json::json!(8000), &serde_json::json!(787), &serde_json::json!(788)));
+    let rows = report["rows"].as_array().expect("rows");
+    assert_eq!(rows.len(), 4);
+    assert_eq!((rows[0]["category"].as_str(), rows[0]["renumbered"].as_bool()), (Some("modified"), Some(true)));
+    assert_eq!(report["counts"]["renumbered"], 2);
+
+    let bare: NameDiffView = decode("{}").unwrap();
+    assert_eq!(bare, NameDiffView::default());
+    let odd: NameDiffView = decode(r#"{"state":"ok","brand_new_field":1,"report":{"brand_new_field":[1,2]}}"#).unwrap();
+    assert_eq!(odd.report.as_ref().unwrap()["brand_new_field"][1], 2, "report 里不认识的字段原样留着");
+
+    let failed = NameDiffView {
+        schema: SCHEMA,
+        agent_version: "0.1.8".into(),
+        state: project_state::ERROR.into(),
+        reason: "会话 9 不在 dbnum 8000 的会话链上".into(),
+        code: "SESSION_NOT_FOUND".into(),
+        report: None,
+    };
+    let back: NameDiffView = decode(&encode(&failed)).unwrap();
+    assert_eq!(back, failed);
+    assert!(encode(&failed).contains(r#""report":null"#));
 }
 
 /// 项目管理（`GET /v1/project`、`GET /v1/project/elements`，ADR-108）：样例往返；元素数「数不出来」写出去是 `null`，
