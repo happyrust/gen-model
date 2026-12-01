@@ -236,11 +236,15 @@ pub(crate) async fn deleted_geometry_members_under_via(
     nodes: &[RefnoEnum],
 ) -> anyhow::Result<Vec<RefnoEnum>> {
     let mut queried = HashSet::new();
-    // 一个节点一条查询，互不依赖：一起发出去，按发出的顺序收（见 `read_in_order`）。
-    let statements = nodes
+    let distinct = nodes
         .iter()
-        .filter(|node| queried.insert(**node))
-        .map(|node| deleted_geometry_members_sql(*node))
+        .copied()
+        .filter(|node| queried.insert(*node))
+        .collect::<Vec<_>>();
+    // 一条查询问一组节点，各条互不依赖：一起发出去，按发出的顺序收（见 `read_in_order`）。
+    let statements = distinct
+        .chunks(DELETED_MEMBERS_QUERY_NODES)
+        .map(deleted_geometry_members_sql)
         .collect::<Vec<_>>();
     let mut members = HashSet::new();
     read_in_order(via, statements, |_, response| {
@@ -254,12 +258,23 @@ pub(crate) async fn deleted_geometry_members_under_via(
     Ok(members.into_iter().collect())
 }
 
-fn deleted_geometry_members_sql(node: RefnoEnum) -> String {
-    let packed = node.refno().0;
+/// 找已删成员一条查询问几个节点。一个范围删除要问上千个根，一根一条就是上千次往返：7997 最大的 SITE
+/// 1850 个节点 1.5 s（2026-12-01 实测，已经分到写道上）。
+const DELETED_MEMBERS_QUERY_NODES: usize = 32;
+
+/// 一组节点名下几何行的来源里已经删掉的那些。`anc CONTAINSANY […]` 选出来的是逐个 `anc CONTAINS` 的并集
+/// （同样走 `idx_*_anc`，与整片删、`increment_pipeline` 的搬家维护同一种写法）；调用方本来就把各个节点的
+/// 答案并在一起，所以几个节点合成一条问，收上来的集合不变。
+fn deleted_geometry_members_sql(nodes: &[RefnoEnum]) -> String {
+    let packed = nodes
+        .iter()
+        .map(|node| node.refno().0.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
         "LET $members = array::union(\
-         (SELECT VALUE in FROM inst_relate WHERE anc CONTAINS {packed}), \
-         (SELECT VALUE in FROM tubi_relate WHERE anc CONTAINS {packed}));\n\
+         (SELECT VALUE in FROM inst_relate WHERE anc CONTAINSANY [{packed}]), \
+         (SELECT VALUE in FROM tubi_relate WHERE anc CONTAINSANY [{packed}]));\n\
          SELECT VALUE id FROM $members WHERE deleted = true;"
     )
 }
@@ -953,10 +968,10 @@ mod tests {
             sorted(vec![RefnoEnum::from(moved), RefnoEnum::from(elsewhere)])
         );
 
-        let sql = deleted_geometry_members_sql(node);
+        let sql = deleted_geometry_members_sql(&[node]);
         for table in ["inst_relate", "tubi_relate"] {
             let select = format!(
-                "SELECT VALUE in FROM {table} WHERE anc CONTAINS {}",
+                "SELECT VALUE in FROM {table} WHERE anc CONTAINSANY [{}]",
                 node.refno().0
             );
             assert!(sql.contains(&format!("({select})")), "{sql}");
@@ -1039,6 +1054,20 @@ mod tests {
         assert_eq!(
             sorted(found.clone()),
             sorted(vec![RefnoEnum::from(pane_a), RefnoEnum::from(pane_b)])
+        );
+
+        // 一条查询问一组节点：节点多到要分几条问时，答案还是各个节点的并集，与根排在第几条里无关。
+        let mut many = (0..DELETED_MEMBERS_QUERY_NODES as u32 * 2 + 5)
+            .map(|n| RefnoEnum::from(format!("24383/{}", 90_000 + n).as_str()))
+            .collect::<Vec<_>>();
+        many.push(root);
+        many.insert(1, first);
+        let spread = deleted_geometry_members_under_on(&db, &many).await.unwrap();
+        assert_eq!(sorted(spread), sorted(found.clone()));
+        assert_eq!(
+            many.chunks(DELETED_MEMBERS_QUERY_NODES).count(),
+            3,
+            "这一组要分三条问"
         );
 
         let keys = std::iter::once(first)
