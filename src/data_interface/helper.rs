@@ -99,7 +99,7 @@ async fn read_in_order_on(
             }
         }
     }
-    // 每句的 future 先攻进 `Vec` 再交给 `buffered`：惰性的 `map(闭包)` 会让调用方那些要 `Send` 的 future
+    // 每句的 future 先攒进 `Vec` 再交给 `buffered`：惰性的 `map(闭包)` 会让调用方那些要 `Send` 的 future
     // 过不了编译（rust-lang/rust#100013）。
     let mut pending = Vec::with_capacity(statements.len() - done);
     for sql in &statements[done..] {
