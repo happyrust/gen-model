@@ -123,62 +123,108 @@ async fn room_rebuild_regression_same_generation_failure_keeps_alignment_owed() 
     );
 }
 
-#[test]
-fn room_rebuild_regression_success_stamp_has_mirror_invalidation_contract() {
-    // Structural contract, not a cache-behavior test. Do not initialize the
-    // process-global database/mirror to inspect this write boundary.
-    let source = include_str!("../data_interface/room_recompute.rs");
-    let body = source
-        .split_once("async fn recompute_dbnum_room_edges_now(")
-        .expect("recompute boundary exists")
-        .1
-        .split_once("\n#[cfg(test)]")
-        .expect("recompute boundary ends before the test module")
-        .0;
-    let write = body
-        .find("UPSERT dbnum_watermark:")
-        .expect("room generation stamp exists");
-    let invalidate = body
-        .find("DbnumState::invalidate_mirrored(dbnum)")
-        .or_else(|| body.find("DbnumState::invalidate_mirrored_on("));
-    assert!(
-        invalidate.is_some_and(|position| position > write),
-        "successful room generation stamp must invalidate its mirror after the write (source contract)"
+#[tokio::test]
+async fn room_rebuild_regression_success_stamp_has_mirror_invalidation_contract() {
+    use crate::data_interface::dbnum_state::{DbnumState, mirror_test_support::MirrorTestScope};
+    use crate::data_interface::room_recompute::stamp_dbnum_room_generation_on;
+    use crate::data_interface::watermark_row::{
+        render_room_generation_stamp, unsettled_drop_count,
+    };
+    use crate::fast_model::model_memory_store::ModelMemoryStore;
+
+    let db = surrealdb::engine::any::connect("mem://")
+        .await
+        .expect("mem boots");
+    db.use_ns("room_rebuild")
+        .use_db("stamp_mirror_contract")
+        .await
+        .expect("use db");
+    db.query(
+        "CREATE dbnum_watermark:7000 SET dbnum = 7000, applied_sesno = 1, model_sesno = 1, \
+         model_room_generation = 'g-old', model_room_stray_generations = ['g-stray'];",
+    )
+    .await
+    .expect("seed")
+    .check()
+    .expect("seed check");
+
+    let store = ModelMemoryStore::default();
+    let drops_before = unsettled_drop_count();
+    let stamped = stamp_dbnum_room_generation_on(&db, &store, 7000, "g-new", "整库").await;
+    assert!(stamped, "mem 库上盖章必须成功");
+
+    let state = DbnumState::read_on(&db, 7000)
+        .await
+        .expect("read watermark")
+        .expect("watermark row exists");
+    assert_eq!(state.model_room_generation.as_deref(), Some("g-new"));
+    assert!(state.model_room_stray_generations.is_empty());
+    assert_eq!(
+        store.stamped_room_generation_for_test(7000).as_deref(),
+        Some("g-new")
     );
+
+    // 同一渲染入口的凭据在生产句柄提交后必须作废旧水位镜像，且不漏结算。
+    let scope = MirrorTestScope::enable("room-stamp-mirror-invalidation");
+    scope.seed(7000, 1, Some("g-old"));
+    let (_, due) = render_room_generation_stamp(7000, "g-new").into_parts();
+    due.committed(&aios_core::SUL_DB);
+    assert!(
+        !scope.is_cached(7000),
+        "盖章凭据提交后必须作废该库水位镜像格"
+    );
+    assert_eq!(unsettled_drop_count(), drops_before);
 }
 
 /// 同一格的**第二个镜像**：库上 `model_room_generation` 的进程镜像
 /// （`ModelMemoryStore::stamped_room_generations`，`ack_is_stray_room_evidence` 拿它判一枚 ACK 还能不能逐）。
 ///
-/// 上一枚钉子只护到 `DbnumState` 那一层镜像；逐出候选看的是这一层。库上那一格改了、这一层没跟上的两种后果：
-/// 库上盖了**新**代而镜像还留**旧**代 → 旧代的 ACK 被当成「库上已经是这一代」放行逐出，可它是
-/// 「那几根的边是另一代算的」的唯一证据（`room_recompute::request_for_task` 的准入与
-/// `query_service::room_calculation_status` 的一票否决都靠它）；清边那一笔把**整表**写成 `NONE` 而镜像
-/// 没清 → 同样放行。两处写库的地方因此都要镜像，且都在库上确认成功之后。
-///
-/// 仍是源码契约守卫（与第 3 条同一种证据等级）：它证明调用在写库之后、且在成功分支那一侧；
-/// 「真的跑到那一支」靠代码评审。
-#[test]
-fn room_rebuild_regression_generation_stamp_feeds_the_process_eviction_mirror() {
-    let source = include_str!("../data_interface/room_recompute.rs");
-    let body = source
-        .split_once("async fn recompute_dbnum_room_edges_now(")
-        .expect("recompute boundary exists")
-        .1
-        .split_once("\n#[cfg(test)]")
-        .expect("recompute boundary ends before the test module")
-        .0;
-    let write = body
-        .find("UPSERT dbnum_watermark:")
-        .expect("room generation stamp exists");
-    let mirror = body
-        .find("note_room_generation_stamped(dbnum, Some(")
-        .expect("整库重算盖章之后要把这一代告诉进程逐出镜像（否则另一代的 ACK 会被误判成库上那一代、放行逐出）");
-    assert!(mirror > write, "先写库、确认成功之后再镜像");
-    assert!(
-        !body[write..mirror].contains("Err("),
-        "镜像要落在成功分支那一侧（写库与镜像之间不该出现失败分支）"
+/// 盖章成功后库行与逐出镜像读到同一代；写库失败时逐出镜像保持旧值不动，且凭据显式放弃不漏结算。
+#[tokio::test]
+async fn room_rebuild_regression_generation_stamp_feeds_the_process_eviction_mirror() {
+    use crate::data_interface::dbnum_state::DbnumState;
+    use crate::data_interface::room_recompute::stamp_dbnum_room_generation_on;
+    use crate::data_interface::watermark_row::unsettled_drop_count;
+    use crate::fast_model::model_memory_store::ModelMemoryStore;
+
+    let db = surrealdb::engine::any::connect("mem://")
+        .await
+        .expect("mem boots");
+    db.use_ns("room_rebuild")
+        .use_db("stamp_eviction_mirror")
+        .await
+        .expect("use db");
+
+    let store = ModelMemoryStore::default();
+    let drops_before = unsettled_drop_count();
+    let stamped = stamp_dbnum_room_generation_on(&db, &store, 7001, "g2", "整库").await;
+    assert!(stamped);
+    assert_eq!(
+        DbnumState::read_on(&db, 7001)
+            .await
+            .expect("read")
+            .expect("row")
+            .model_room_generation
+            .as_deref(),
+        Some("g2")
     );
+    assert_eq!(
+        store.stamped_room_generation_for_test(7001).as_deref(),
+        Some("g2"),
+        "整库重算盖章成功后逐出镜像读到的必须是同一代"
+    );
+
+    // 写库失败分支不得改写逐出镜像，且凭据必须走 abandoned 不触发漏结算。
+    let disconnected: surrealdb::Surreal<surrealdb::engine::any::Any> =
+        surrealdb::Surreal::init();
+    let failed = stamp_dbnum_room_generation_on(&disconnected, &store, 7001, "g3", "整库").await;
+    assert!(!failed, "未连接句柄盖章必须返回 false");
+    assert_eq!(
+        store.stamped_room_generation_for_test(7001).as_deref(),
+        Some("g2"),
+        "写库失败不得污染进程逐出镜像"
+    );
+    assert_eq!(unsettled_drop_count(), drops_before);
 
     let rebuild = include_str!("handlers.rs")
         .split_once("async fn run_rooms_rebuild(")
@@ -198,8 +244,8 @@ fn room_rebuild_regression_generation_stamp_feeds_the_process_eviction_mirror() 
 /// （`DurableAlignment::owed()`）产出，不许长出并行的简化判据——不然 health 报的欠账、
 /// 清扫器真正会补的欠账与任务触发真正会补的欠账对不上。这一格不作数时（开关关着 / 非落盘 /
 /// 常驻没装上）必须是 `null`，不能冒充零欠账。
-#[test]
-fn room_rebuild_regression_health_alignment_debt_uses_the_same_owed_verdict() {
+#[tokio::test]
+async fn room_rebuild_regression_health_alignment_debt_uses_the_same_owed_verdict() {
     let source = include_str!("../data_interface/room_recompute.rs");
     let face = source
         .split_once("struct AlignmentDebtSnapshot {")
@@ -263,10 +309,33 @@ fn room_rebuild_regression_health_alignment_debt_uses_the_same_owed_verdict() {
     // 盖章要 UPSERT 不能 UPDATE（issue #57 副案，副本库实测）：期望集里的库可能从没在这台
     // 节点入库过——水位行不存在时 UPDATE 静默空转，账面盖章、库里什么都没有，欠账永远还不掉。
     // 且建行时行内 `dbnum` 列必须一起写：登记表按行内 dbnum 认库，光有 record id 的稀疏行
-    // 会被 states_from_rows 滤掉、等于没注册。
+    // 会被 states_from_rows 滤掉、等于没注册。这里直接在空 mem:// 库上实跑盖章行为验收。
+    let db = surrealdb::engine::any::connect("mem://")
+        .await
+        .expect("mem boots");
+    db.use_ns("room_rebuild")
+        .use_db("upsert_registers_missing_row")
+        .await
+        .expect("use db");
+    let store = crate::fast_model::model_memory_store::ModelMemoryStore::default();
     assert!(
-        recompute.contains("UPSERT dbnum_watermark:{dbnum} SET dbnum = {dbnum},"),
-        "整库房间对齐盖章必须建行并写行内 dbnum（行缺/缺 dbnum 列 = 期望库永远欠账）: {recompute}"
+        crate::data_interface::room_recompute::stamp_dbnum_room_generation_on(
+            &db, &store, 7009, "g-fresh", "整库"
+        )
+        .await
+    );
+    let registered = crate::data_interface::dbnum_state::DbnumState::list_registered_on(&db)
+        .await
+        .expect("list registered");
+    let row = registered
+        .iter()
+        .find(|state| state.dbnum == 7009)
+        .expect("空库上盖章必须建行并写行内 dbnum，否则登记表认不出该库");
+    assert_eq!(row.model_room_generation.as_deref(), Some("g-fresh"));
+    assert!(row.model_room_stray_generations.is_empty());
+    assert_eq!(
+        store.stamped_room_generation_for_test(7009).as_deref(),
+        Some("g-fresh")
     );
     let handlers = include_str!("handlers.rs");
     assert!(

@@ -366,6 +366,18 @@ pub(crate) fn render_task_end_watermark_update(end: &TaskEnd) -> RowWrite {
     RowWrite::new(sql, MirrorScope::Dbnum(dbnum))
 }
 
+/// 整库 / 定向房间重算完成后的对齐代号盖章语句（原 `room_recompute::stamp_dbnum_room_generation`）。
+///
+/// 必须用 `UPSERT` 并同时写行内 `dbnum` 列（issue #57 副案）：期望集里的库可能尚未落过水位行，
+/// `UPDATE` 会静默空转；缺 `dbnum` 列的稀疏行会被登记表过滤掉。
+pub(crate) fn render_room_generation_stamp(dbnum: u32, generation: &str) -> RowWrite {
+    let sql = format!(
+        "UPSERT dbnum_watermark:{dbnum} SET dbnum = {dbnum}, model_room_generation = '{}', model_room_stray_generations = [];",
+        escape_surql_str(generation)
+    );
+    RowWrite::new(sql, MirrorScope::Dbnum(dbnum))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -626,6 +638,18 @@ mod tests {
              updated_at = time::now() RETURN id, model_sesno;"
         );
 
+        assert_eq!(unsettled_drop_count(), drops_before);
+    }
+
+    #[test]
+    fn room_generation_stamp_matches_legacy_sql_verbatim() {
+        let drops_before = unsettled_drop_count();
+        let (sql, due) = render_room_generation_stamp(7000, "g'1").into_parts();
+        due.abandoned();
+        assert_eq!(
+            sql,
+            "UPSERT dbnum_watermark:7000 SET dbnum = 7000, model_room_generation = 'g\\'1', model_room_stray_generations = [];"
+        );
         assert_eq!(unsettled_drop_count(), drops_before);
     }
 }

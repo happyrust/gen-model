@@ -1402,9 +1402,13 @@ impl DbnumState {
     /// 「SELECT 已发出 → 某任务落库并作废了那一格 → 这里再用 SELECT 之前的旧行整表盖回去」
     /// 的窗口，那一格从此陈旧，而且再没有人来作废它。
     pub async fn list_registered() -> anyhow::Result<Vec<DbnumState>> {
-        Ok(Self::states_from_rows(
-            Self::registered_rows_on(&SUL_DB).await?,
-        ))
+        Self::list_registered_on(&SUL_DB).await
+    }
+
+    pub(crate) async fn list_registered_on(
+        db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    ) -> anyhow::Result<Vec<DbnumState>> {
+        Ok(Self::states_from_rows(Self::registered_rows_on(db).await?))
     }
 
     /// 启动统一水化段（ADR-071 D7 / S6）的第一步：把整张登记表从库读回来，**一次性**替换
