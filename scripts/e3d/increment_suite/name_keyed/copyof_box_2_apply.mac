@@ -1,0 +1,26 @@
+-- 登记: 名称口径用例 8a 第 2 腿（变更类型 CT-A4） | 语义: 改第 1 腿建的 Copy-of BOX 的尺寸（XLEN 300 → 600）
+-- expected_net: cancelled（链尾 restore 删掉它） | restore 搭档: name_keyed/copyof_box_restore.mac
+-- 预期名称口径（本腿前→后）: 这个 BOX 仍不出行；/AIOS-SUITE-EQ-A 判修改，摘要指到第 2 个成员的 XLEN。
+-- 不按 /Copy-of-… 导航（照 T3 ident/copyof_member_2_apply.mac 的做法：TTY 是否保留大小写未验），遍历 EQ-A 的成员找非 BOX-A1 的 BOX。
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-NK-COPYOF-BOX-2-APPLY-ALIVE
+/AIOS-SUITE-EQ-A
+Q REF
+Q NAME
+Q MEMB
+!mm = !!CE.MEMBERS
+DO !b VALUES !mm
+  !!CE = !b
+  IF (!!CE.TYPE EQ 'BOX') THEN
+    !cn = !!CE.NAME
+    IF (NOT (!cn EQ '/AIOS-SUITE-BOX-A1')) THEN
+      Q REF
+      Q NAME
+      XLEN 600
+      Q XLEN
+    ENDIF
+  ENDIF
+ENDDO
+SAVEWORK 'AIOS suite name_keyed/copyof_box leg 2: Copy-of BOX XLEN 600'
+$P SUITE-NK-COPYOF-BOX-2-APPLY-DONE
+ALPHA LOG END
