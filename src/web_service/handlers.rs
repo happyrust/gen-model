@@ -1940,6 +1940,8 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
                 "endpoint": sul_db.get("endpoint").cloned().unwrap_or(Value::Null),
                 "watermark_mirror_enabled": crate::data_interface::dbnum_state::DbnumState::watermark_mirror_enabled(),
                 "watermark_mirrored_dbnums": crate::data_interface::dbnum_state::DbnumState::mirrored_dbnums(),
+                // 层级索引（`tree_idx`）后台对账最近一次对各库的结果：进程内的记录，不问库。
+                "tree_idx": crate::data_interface::tree_idx::last_reconciles(),
                 "spool_depth": read_through.spool_depth,
                 "spool_bytes": read_through.spool_bytes,
                 "spool_oldest_age_ms": read_through.spool_oldest_age_ms,
@@ -2121,6 +2123,8 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
             "endpoint": sul_db.get("endpoint").cloned().unwrap_or(Value::Null),
             "watermark_mirror_enabled": crate::data_interface::dbnum_state::DbnumState::watermark_mirror_enabled(),
             "watermark_mirrored_dbnums": crate::data_interface::dbnum_state::DbnumState::mirrored_dbnums(),
+            // 层级索引（`tree_idx`）后台对账最近一次对各库的结果：进程内的记录，不问库。
+            "tree_idx": crate::data_interface::tree_idx::last_reconciles(),
             "spool_depth": read_through.spool_depth,
             "spool_bytes": read_through.spool_bytes,
             "spool_oldest_age_ms": read_through.spool_oldest_age_ms,
