@@ -26,6 +26,7 @@ pub use node_model_status::node_model_status_for_manager;
 pub(crate) mod pbs;
 /// 部署面板「项目管理」页（`/api/v1/project/meta*`，ADR-108）：Meta 库状态、元素一页、批量人工重新解析。
 pub(crate) mod project_meta;
+mod tree_index_api;
 /// 型材 PLINE 线端点（`POST /api/v1/element/plines`），plant3d-web 测量拾取层 Pline 过滤器的来源。
 pub mod plines;
 /// 构件目录 P 点集端点（`POST /api/v1/element/ptset`），plant3d-web 测量捕捉的 P-Point 来源。
@@ -905,6 +906,15 @@ async fn serve_with_ready(
         .route(
             "/api/v1/dbnums/{dbnum}/data/above/{watermark}",
             get(handlers::dbnum_prune_above_preview),
+        )
+        // 层级索引表 `tree_idx`（ADR-114）：一条只读对拍，一条现在就对一遍账。都不碰 `pe`、`pe_owner` 和水位。
+        .route(
+            "/api/v1/dbnums/{dbnum}/tree-index",
+            get(tree_index_api::dbnum_tree_index_check),
+        )
+        .route(
+            "/api/v1/dbnums/{dbnum}/tree-index/reconcile",
+            post(tree_index_api::dbnum_tree_index_reconcile),
         )
         // 部署面板「项目管理」页（ADR-108）：两条只读、一条批量人工重新解析（与上面单库那条同一条路）。
         .route("/api/v1/project/meta", get(project_meta::project_meta))
