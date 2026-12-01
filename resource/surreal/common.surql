@@ -657,12 +657,18 @@ DEFINE FUNCTION OVERWRITE fn::tree_path($r: record) {
     RETURN array::concat([$r.dbnum], array::reverse(array::map($nodes, |$a| fn::refno_u64($a))));
 };
 
--- 这个库的索引现在能不能用：状态行在、对到的水位等于库上的数据水位、此刻没有任务在写这个库。
+-- 这个库的索引现在能不能用：它有状态行，而且每个数据已入库的设计库都对齐了——状态行对到的水位等于库上的数据水位、
+-- 此刻没有任务在写它。只看这一个库不够：属主可以跨库，别的库有元素挂在这个库的节点底下时，那个库建不了索引
+-- （状态行一直没有），这个库按键的前缀取子树却会漏掉它们。判断与后端的 tree_idx::ready_on 相同。
 DEFINE FUNCTION OVERWRITE fn::tree_idx_ready($dbnum: int) {
-    LET $state = type::thing('tree_idx_state', $dbnum);
-    LET $water = type::thing('dbnum_watermark', $dbnum);
-    LET $mark = type::thing('dbnum_write_state', $dbnum);
-    RETURN $state.sesno != NONE AND $state.sesno == $water.applied_sesno AND $mark.status != 'writing';
+    IF type::thing('tree_idx_state', $dbnum).sesno == NONE { RETURN false; };
+    LET $behind = (SELECT VALUE dbnum FROM dbnum_watermark
+        WHERE dbnum != NONE AND db_type != NONE AND string::uppercase(db_type) == 'DESI'
+          AND applied_sesno != NONE AND applied_sesno > 0
+          AND (type::thing('tree_idx_state', dbnum).sesno != applied_sesno
+               OR type::thing('dbnum_write_state', dbnum).status == 'writing')
+        LIMIT 1);
+    RETURN array::len($behind) == 0;
 };
 
 -- 一个元素连同它的全部子孙（pe 记录号数组；顺序是库的键序，不是成员序）。库里没有这个元素回空数组。
