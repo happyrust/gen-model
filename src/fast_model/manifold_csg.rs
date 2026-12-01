@@ -1,12 +1,12 @@
-//! ADR-029：把磁盘 `.mesh` 送进本地 `manifold-csg` 做 CSG，再写回 `PlantMesh`。
+//! ADR-029 / ADR-113：把磁盘 `.mesh` 送进 e3d-model 的 CSG 门面 `e3d_model::csg`（纯 Rust 的 manifold-rust）
+//! 做 CSG，再写回 `PlantMesh`。
 //!
-//! 旧 `ManifoldRust` 在 ingest 前用 f32 截断坐标；这里用 f64 顶点 + 同一份
-//! `DMat4` 变换，失败上浮，不吞成空流形。
+//! 导入用 f64 顶点 + 同一份 `DMat4` 变换，失败上浮，不吞成空流形。
 
 use aios_core::shape::pdms_shape::PlantMesh;
 use anyhow::anyhow;
+use e3d_model::csg::Manifold;
 use glam::{DMat4, Vec3};
-use manifold_csg::Manifold;
 use parry3d::bounding_volume::Aabb;
 use parry3d::math::Point;
 use std::collections::HashMap;
@@ -23,7 +23,7 @@ const WELD_EPS: f32 = 1e-4;
 /// 把折线挤出体的普通转角误判成圆弧；端盖/侧壁、箱体棱边也仍保持 E3D 的硬边。
 const SMOOTH_NORMAL_COS: f64 = 0.984_807_753_012_208; // cos(10°)
 
-/// glam 列主序 4×4 → manifold-csg 的 4×3 仿射（列主序，末列平移）。
+/// glam 列主序 4×4 → [`Manifold::transform`] 的 4×3 仿射（列主序，末列平移）。
 pub(crate) fn dmat4_to_affine4x3(m: DMat4) -> [f64; 12] {
     [
         m.x_axis.x, m.x_axis.y, m.x_axis.z, m.y_axis.x, m.y_axis.y, m.y_axis.z, m.z_axis.x,
@@ -67,7 +67,7 @@ pub(crate) fn plant_mesh_to_manifold(mesh: &PlantMesh, mat: DMat4) -> anyhow::Re
         .map(|&index| vertex_ids[index as usize])
         .collect();
     Manifold::from_mesh_f64(&vert_props, 3, &tri)
-        .map_err(|error| anyhow!("manifold-csg ingest failed: {error}"))
+        .map_err(|error| anyhow!("manifold ingest failed: {error}"))
 }
 
 /// 把 libgm/Core3D 兼容的 Manifold 实体转成 Plant UI 旧版 `.mesh` 格式。
@@ -411,7 +411,7 @@ mod tests {
     #[test]
     fn manifold_output_has_flat_normals_and_round_trips() {
         let solid = Manifold::extrude(
-            &manifold_csg::CrossSection::from_polygons(&[vec![
+            &e3d_model::csg::CrossSection::from_polygons(&[vec![
                 [-100.0, 0.0],
                 [-100.0, -350.0],
                 [-3.59, -350.0],
@@ -481,5 +481,60 @@ mod tests {
             }
         }
         assert_eq!(groups.len(), 3, "箱体角点必须保留三组互相垂直的硬边法线");
+    }
+
+    /// CSG 内核只经 e3d-model 的门面 `e3d_model::csg` 用（ADR-113）：门面按 C++ Manifold 对齐了惰性合批求值、
+    /// `batch_union` / `batch_difference` 的合批方式与带符号的体积，绕过它直接用 manifold-rust 就丢了这些。
+    /// 旧内核 manifold-csg 也不许回来。
+    #[test]
+    fn the_csg_kernel_is_reached_only_through_e3d_model() {
+        fn rust_sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    rust_sources(&path, out);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+
+        // 拆开写，这条测试自己才不会被扫到。
+        let old_kernel = concat!("manifold", "_csg::");
+        let kernel = concat!("manifold", "_rust");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut sources = Vec::new();
+        for dir in ["src", "tests", "benches", "examples"] {
+            rust_sources(&root.join(dir), &mut sources);
+        }
+        let mut offenders = Vec::new();
+        for path in &sources {
+            let text = std::fs::read_to_string(path).unwrap();
+            for (number, line) in text.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or_default();
+                // `fast_model::manifold_csg::…` 是本模块的路径；前面没有 `::` 的才是那个 crate。
+                let names_old_kernel = code
+                    .match_indices(old_kernel)
+                    .any(|(at, _)| !code[..at].ends_with("::"));
+                if names_old_kernel || code.contains(kernel) {
+                    let shown = path.strip_prefix(root).unwrap_or(path).display();
+                    offenders.push(format!("{shown}:{}", number + 1));
+                }
+            }
+        }
+        let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+        for (number, line) in manifest.lines().enumerate() {
+            let key = line.split('=').next().unwrap_or_default().trim();
+            if [concat!("manifold", "-csg"), concat!("manifold", "-rust")].contains(&key) {
+                offenders.push(format!("Cargo.toml:{}", number + 1));
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "绕过 e3d_model::csg 直接用 CSG 内核：{offenders:?}"
+        );
     }
 }
