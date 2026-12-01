@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "agent_version": "0.1.8",
+  "state": "ok",
+  "reason": "",
+  "code": "",
+  "report": {
+    "dbnum": 8000,
+    "baseline": "sessions",
+    "a": 787,
+    "target_sesno": 788,
+    "rules": { "auto_name_prefixes": ["/Copy-of-", "/Copy-({n})-of-"], "pure_metadata": "stamps_only", "read_manifest": null },
+    "counts": { "added": 1, "deleted": 1, "modified": 1, "unchanged": 2, "renumbered": 2, "never_published": 0 },
+    "units": [
+      { "refno": "24384/26616", "noun": "BRAN", "name": "/AIOS-SUITE-BRAN-S", "category": "unchanged", "old_refno": "24384/26603", "new_refno": "24384/26616", "renumbered": true, "never_published": false, "renamed_from": null, "renamed_to": null, "baseline_sesno": null, "baseline_source": null, "baseline_problem": null, "superseded_refno": null, "changes": [], "row_counts": { "added": 0, "deleted": 0, "modified": 0, "unchanged": 1 } },
+      { "refno": "24384/26560", "noun": "EQUI", "name": "/AIOS-SUITE-EQ-A", "category": "modified", "old_refno": "24384/26560", "new_refno": "24384/26560", "renumbered": false, "never_published": false, "renamed_from": null, "renamed_to": null, "baseline_sesno": null, "baseline_source": null, "baseline_problem": null, "superseded_refno": null, "changes": [], "row_counts": { "added": 0, "deleted": 0, "modified": 1, "unchanged": 1 } },
+      { "refno": "24384/26580", "noun": "EQUI", "name": "/AIOS-SUITE-EQ-B", "category": "deleted", "old_refno": "24384/26580", "new_refno": "24384/26580", "renumbered": false, "never_published": false, "renamed_from": null, "renamed_to": "/AIOS-SUITE-EQ-B-RENAMED", "baseline_sesno": null, "baseline_source": null, "baseline_problem": null, "superseded_refno": null, "changes": [], "row_counts": { "added": 0, "deleted": 1, "modified": 0, "unchanged": 0 } },
+      { "refno": "24384/26580", "noun": "EQUI", "name": "/AIOS-SUITE-EQ-B-RENAMED", "category": "added", "old_refno": "24384/26580", "new_refno": "24384/26580", "renumbered": false, "never_published": false, "renamed_from": "/AIOS-SUITE-EQ-B", "renamed_to": null, "baseline_sesno": null, "baseline_source": null, "baseline_problem": null, "superseded_refno": null, "changes": [], "row_counts": { "added": 1, "deleted": 0, "modified": 0, "unchanged": 0 } }
+    ],
+    "rows": [
+      { "name": "/AIOS-SUITE-BOX-A1", "noun": "BOX", "category": "modified", "old_refno": "24384/26570", "new_refno": "24384/26620", "renumbered": true, "never_published": false, "unit": { "refno": "24384/26560", "noun": "EQUI", "name": "/AIOS-SUITE-EQ-A" }, "changes": [{ "kind": "attr", "attr": "XLEN", "from": "2000", "to": "2500", "text": "XLEN 从 2000 改成 2500" }], "changes_truncated": false, "noun_changed": false },
+      { "name": "/AIOS-SUITE-BRAN-S", "noun": "BRAN", "category": "unchanged", "old_refno": "24384/26603", "new_refno": "24384/26616", "renumbered": true, "never_published": false, "unit": { "refno": "24384/26616", "noun": "BRAN", "name": "/AIOS-SUITE-BRAN-S" }, "changes": [], "changes_truncated": false, "noun_changed": false },
+      { "name": "/AIOS-SUITE-EQ-B", "noun": "EQUI", "category": "deleted", "old_refno": "24384/26580", "new_refno": "24384/26580", "renumbered": false, "never_published": false, "unit": { "refno": "24384/26580", "noun": "EQUI", "name": "/AIOS-SUITE-EQ-B" }, "changes": [], "changes_truncated": false, "renamed_to": "/AIOS-SUITE-EQ-B-RENAMED", "noun_changed": false },
+      { "name": "/AIOS-SUITE-EQ-B-RENAMED", "noun": "EQUI", "category": "added", "old_refno": "24384/26580", "new_refno": "24384/26580", "renumbered": false, "never_published": false, "unit": { "refno": "24384/26580", "noun": "EQUI", "name": "/AIOS-SUITE-EQ-B-RENAMED" }, "changes": [], "changes_truncated": false, "renamed_from": "/AIOS-SUITE-EQ-B", "noun_changed": false }
+    ],
+    "duplicates": [],
+    "same_name_elsewhere": [],
+    "skipped": { "unnamed": 1203, "auto_named": 35, "unnamed_units": 120 },
+    "truncated": false,
+    "next_cursor": null,
+    "elapsed_ms": 812,
+    "stats": { "base_elements": 26601, "target_elements": 26614, "candidates": 26, "compared": 15, "index_diff_ms": 40, "scan_ms": 610, "compare_ms": 150, "baseline_groups": 0, "non_unit_version_records": 0 }
+  }
+}

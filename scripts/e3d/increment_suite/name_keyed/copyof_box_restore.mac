@@ -1,0 +1,25 @@
+-- 登记: 名称口径用例 8a 的链尾 | 语义: 删掉 EQ-A 下除 BOX-A1 之外的 BOX（就是前两腿建、改的那个 Copy-of BOX）
+-- expected_net: cancelled（按名、按 refno 都回到链开始之前） | restore 搭档: 本文件是 name_keyed/copyof_box_1_apply.mac / 2_apply.mac 的 restore
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-NK-COPYOF-BOX-RESTORE-ALIVE
+/AIOS-SUITE-EQ-A
+Q REF
+Q NAME
+Q MEMB
+!mm = !!CE.MEMBERS
+DO !b VALUES !mm
+  !!CE = !b
+  IF (!!CE.TYPE EQ 'BOX') THEN
+    !cn = !!CE.NAME
+    IF (NOT (!cn EQ '/AIOS-SUITE-BOX-A1')) THEN
+      Q REF
+      Q NAME
+      DELETE BOX
+    ENDIF
+  ENDIF
+ENDDO
+/AIOS-SUITE-EQ-A
+Q MEMB
+SAVEWORK 'AIOS suite name_keyed/copyof_box restore: delete the Copy-of BOX'
+$P SUITE-NK-COPYOF-BOX-RESTORE-DONE
+ALPHA LOG END
