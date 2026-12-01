@@ -24,6 +24,15 @@
 //! `define_common_functions` 静默吞语句错误，validator 与执行器不得继承——凡进
 //! 暂存或进日志的语句必须 `check()`。
 
+#![deny(
+    clippy::unwrap_used,
+    clippy::panic_in_result_fn,
+    clippy::fn_params_excessive_bools,
+    clippy::struct_excessive_bools,
+    clippy::await_holding_lock,
+    clippy::let_underscore_lock
+)]
+
 use std::ops::Bound;
 
 use anyhow::bail;
@@ -365,7 +374,7 @@ mod tests {
             "{}",
             format!(
                 "{:#}",
-                validate_statement("CREATE pe SET x = 1").unwrap_err()
+                validate_statement("CREATE pe SET x = 1").expect_err("裸表 CREATE 必须被拒")
             )
         );
         assert!(
