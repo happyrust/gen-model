@@ -378,6 +378,19 @@ pub(crate) fn render_room_generation_stamp(dbnum: u32, generation: &str) -> RowW
     RowWrite::new(sql, MirrorScope::Dbnum(dbnum))
 }
 
+/// 记录房间归属按另一代写过根的游离代号语句（原 `model_db_adapter::stray_room_generation_statement`）。
+///
+/// 末尾保留 `\n`，与 `pack_publication_transactions` 原 epilogue 逐字一致；
+/// `array::union` 是为兼容这一版 SurrealDB 不支持数组 `+` 的限制。
+pub(crate) fn render_stray_room_generation(dbnum: u32, generation: &str) -> RowWrite {
+    let sql = format!(
+        "UPDATE dbnum_watermark:{dbnum} SET model_room_stray_generations = \
+         array::union(model_room_stray_generations ?? [], ['{}']);\n",
+        escape_surql_str(generation)
+    );
+    RowWrite::new(sql, MirrorScope::Dbnum(dbnum))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -649,6 +662,18 @@ mod tests {
         assert_eq!(
             sql,
             "UPSERT dbnum_watermark:7000 SET dbnum = 7000, model_room_generation = 'g\\'1', model_room_stray_generations = [];"
+        );
+        assert_eq!(unsettled_drop_count(), drops_before);
+    }
+
+    #[test]
+    fn stray_room_generation_matches_legacy_sql_verbatim() {
+        let drops_before = unsettled_drop_count();
+        let (sql, due) = render_stray_room_generation(8000, "g'2").into_parts();
+        due.abandoned();
+        assert_eq!(
+            sql,
+            "UPDATE dbnum_watermark:8000 SET model_room_stray_generations = array::union(model_room_stray_generations ?? [], ['g\\'2']);\n"
         );
         assert_eq!(unsettled_drop_count(), drops_before);
     }

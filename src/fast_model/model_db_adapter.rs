@@ -1408,34 +1408,27 @@ async fn stray_room_generation_statement(
     db: &Surreal<Any>,
     dbnum: u32,
     generation: &str,
-) -> String {
+) -> Option<crate::data_interface::watermark_row::RowWrite> {
     let (library, stray) = match room_alignment_row_on(db, dbnum).await {
         Ok(Some(row)) => row,
-        Ok(None) => return String::new(),
+        Ok(None) => return None,
         Err(error) => {
             log::warn!(
                 "dbnum={dbnum} 读不出水位行上的房间对齐代号，这一批按 {} 写的边不记进 model_room_stray_generations: {error:#}",
                 generation.chars().take(12).collect::<String>()
             );
-            return String::new();
+            return None;
         }
     };
-    let Some(library) = library else {
-        return String::new();
-    };
+    let library = library?;
     if library == generation || stray.iter().any(|recorded| recorded == generation) {
-        return String::new();
+        return None;
     }
-    // `array::union` 而不是 `+`：这一版 SurrealDB 不给数组做加法（"Cannot perform addition with '[]' and '[…]'"）。
-    format!(
-        "UPDATE dbnum_watermark:{dbnum} SET model_room_stray_generations = \
-         array::union(model_room_stray_generations ?? [], ['{}']);\n",
-        escape_surql_str(generation)
-    )
+    Some(crate::data_interface::watermark_row::render_stray_room_generation(dbnum, generation))
 }
 
-/// 带着 [`stray_room_generation_statement`] 的那一组提交成功之后：水位镜像那一格作废，下一次读回填（生产库才有镜像；
-/// 旁路连接 / 测试夹具不影响主库镜像——`invalidate_mirrored_on` 自己判）。空 epilogue = 这一批没写那一格，不动镜像。
+/// 带着 [`stray_room_generation_statement`] 的那一组提交成功之后：结算镜像作废凭据（生产库才有镜像；
+/// 旁路连接 / 测试夹具不影响主库镜像——`MirrorDue` 自己判）。`None` = 这一批没写那一格，不动镜像。
 /// 那一句随本组提交成功之后的两件事：作废水位镜像（那一格变了）；在投影上记下「本进程这一世按这一代写过这一格」
 /// （`ModelMemoryStore::note_stray_generation_written`，F3 落库收口 2026-09-19 晚）——准入据此分辨那一格里哪些代号的根
 /// 在投影里有 ACK 可点名、哪些是重启前那一世写的（点不到，整库）。这不是 ACK 状态：`persist_roots_batched_unacked`
@@ -1445,12 +1438,12 @@ fn note_stray_generation_written(
     store: &ModelMemoryStore,
     dbnum: u32,
     rooms: Option<&crate::fast_model::room_model::MemoryRoomCalculator>,
-    stray_epilogue: &str,
+    stray_due: &mut Option<crate::data_interface::watermark_row::MirrorDue>,
 ) {
-    if stray_epilogue.is_empty() {
+    let Some(due) = stray_due.as_mut() else {
         return;
-    }
-    crate::data_interface::dbnum_state::DbnumState::invalidate_mirrored_on(db, dbnum);
+    };
+    due.note_committed_in_batch(db);
     if let Some(rooms) = rooms {
         store.note_stray_generation_written(dbnum, rooms.resident_generation());
     }
@@ -1576,11 +1569,13 @@ async fn persist_roots_batched_unacked_impl(
     // F3 落库（ADR-073 D14 追记，2026-09-19）：本批按 `rooms` 这一代写边，而库上盖章的是另一代——这一代记进
     // `dbnum_watermark.model_room_stray_generations`，与各组的行同一笔事务；库上已含这一代 / 与盖章同代 / 从没盖过
     // （③ 本来就欠着）都不写。稳态一个字都不写。
-    let stray_epilogue = match rooms {
-        Some(rooms) => {
-            stray_room_generation_statement(db, dbnum, rooms.resident_generation()).await
-        }
-        None => String::new(),
+    #[deny(unused_must_use)]
+    let (stray_epilogue, mut stray_due) = match rooms {
+        Some(rooms) => stray_room_generation_statement(db, dbnum, rooms.resident_generation())
+            .await
+            .map(crate::data_interface::watermark_row::RowWrite::into_parts)
+            .map_or((String::new(), None), |(sql, due)| (sql, Some(due))),
+        None => (String::new(), None),
     };
 
     // 多写者（`AIOS_MODEL_PERSIST_WRITERS` > 1）：每根一个写者、并发提交，不合块、不二分。
@@ -1597,6 +1592,7 @@ async fn persist_roots_batched_unacked_impl(
             &shares,
             writers,
             &stray_epilogue,
+            &mut stray_due,
             &mut total,
             &mut out,
             &mut refresh_all,
@@ -1638,7 +1634,7 @@ async fn persist_roots_batched_unacked_impl(
                     &mut boxes_all,
                     &mut cleared_all,
                 );
-                note_stray_generation_written(db, store, dbnum, rooms, &stray_epilogue);
+                note_stray_generation_written(db, store, dbnum, rooms, &mut stray_due);
             }
             Err(error) if live.len() == 1 => {
                 out.push_failure(
@@ -1673,7 +1669,7 @@ async fn persist_roots_batched_unacked_impl(
                                 &mut boxes_all,
                                 &mut cleared_all,
                             );
-                            note_stray_generation_written(db, store, dbnum, rooms, &stray_epilogue);
+                            note_stray_generation_written(db, store, dbnum, rooms, &mut stray_due);
                         }
                         Err(error) if retry.len() == 1 => {
                             out.push_failure(
@@ -1695,6 +1691,10 @@ async fn persist_roots_batched_unacked_impl(
                 }
             }
         }
+    }
+
+    if let Some(due) = stray_due {
+        due.finish_batch();
     }
 
     // 行已经提交，进程内空间树还停在旧盒上——就地收敛：盒是刚落库那批记录的 `world_bounds`
@@ -1751,6 +1751,7 @@ async fn persist_shares_concurrently(
     shares: &[RootShare],
     writers: usize,
     stray_epilogue: &str,
+    stray_due: &mut Option<crate::data_interface::watermark_row::MirrorDue>,
     total: &mut PersistedRows,
     out: &mut BatchedPersist,
     refresh_all: &mut Vec<aios_core::RefnoEnum>,
@@ -1800,7 +1801,7 @@ async fn persist_shares_concurrently(
                     boxes_all,
                     cleared_all,
                 );
-                note_stray_generation_written(db, store, dbnum, rooms, stray_epilogue);
+                note_stray_generation_written(db, store, dbnum, rooms, stray_due);
             }
             Err(error) => out.push_failure(
                 one[0].share.root,
@@ -8149,7 +8150,7 @@ mod tests {
         assert!(
             stray_room_generation_statement(&db, BATCH_DBNUM, &g2)
                 .await
-                .is_empty()
+                .is_none()
         );
         db.query(format!(
             "UPSERT dbnum_watermark:{BATCH_DBNUM} SET dbnum={BATCH_DBNUM}, applied_sesno=1, model_sesno=1;"
@@ -8161,7 +8162,7 @@ mod tests {
         assert!(
             stray_room_generation_statement(&db, BATCH_DBNUM, &g2)
                 .await
-                .is_empty(),
+                .is_none(),
             "库上从没盖过：③ 欠着，整库一次就盖上，不必记"
         );
         db.query(format!(
@@ -8174,10 +8175,14 @@ mod tests {
         assert!(
             stray_room_generation_statement(&db, BATCH_DBNUM, &g1)
                 .await
-                .is_empty(),
+                .is_none(),
             "与盖章同代（稳态）：一个字都不写"
         );
-        let statement = stray_room_generation_statement(&db, BATCH_DBNUM, &g2).await;
+        let (statement, stray_due) = stray_room_generation_statement(&db, BATCH_DBNUM, &g2)
+            .await
+            .expect("非同代必须产出 RowWrite")
+            .into_parts();
+        stray_due.abandoned();
         assert!(
             statement.starts_with(&format!(
                 "UPDATE dbnum_watermark:{BATCH_DBNUM} SET model_room_stray_generations = array::union("
@@ -8228,7 +8233,7 @@ mod tests {
         assert!(
             stray_room_generation_statement(&db, BATCH_DBNUM, &g2)
                 .await
-                .is_empty(),
+                .is_none(),
             "已含这一代：不再写"
         );
 
@@ -8313,7 +8318,7 @@ mod tests {
         assert!(statement_at < first_group, "{batched}");
         assert_eq!(
             batched
-                .matches("note_stray_generation_written(db, store, dbnum, rooms, &stray_epilogue)")
+                .matches("note_stray_generation_written(db, store, dbnum, rooms, &mut stray_due)")
                 .count(),
             2,
             "合块 + 二分重试两处提交成功之后作废镜像、在投影上记下本进程写过这一代: {batched}"
@@ -8326,7 +8331,7 @@ mod tests {
                 .split_once("\n}\n")
                 .expect("fan-out end")
                 .0
-                .contains("note_stray_generation_written(db, store, dbnum, rooms, stray_epilogue)"),
+                .contains("note_stray_generation_written(db, store, dbnum, rooms, stray_due)"),
             "多写者那一路同样"
         );
     }
