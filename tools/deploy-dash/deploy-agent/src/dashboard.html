@@ -368,7 +368,7 @@ THE SOFTWARE.
 <title>AIOS 部署面板 · Web Dashboard</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23171717'/%3E%3Cpath d='M16 8 7 12.5l9 4.5 9-4.5L16 8ZM7 19.5l9 4.5 9-4.5M7 16l9 4.5 9-4.5' fill='none' stroke='%23fafafa' stroke-width='2' stroke-linejoin='round' stroke-linecap='round'/%3E%3C/svg%3E">
 <script>try{if(localStorage.getItem('aios_dash_theme')==='dark')document.documentElement.classList.add('dark');}catch(_){}</script>
-  <script type="module" crossorigin>// node_modules/@vue/shared/dist/shared.esm-bundler.js
+  <script type="module" crossorigin>// ../../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@vue/shared/dist/shared.esm-bundler.js
 /**
 * @vue/shared v3.5.46
 * (c) 2018-present Yuxi (Evan) You and Vue contributors
@@ -595,7 +595,7 @@ var stringifySymbol = (v, i = "") => {
 	var _a;
 	return isSymbol(v) ? `Symbol(${(_a = v.description) != null ? _a : i})` : v;
 };
-// node_modules/@vue/reactivity/dist/reactivity.esm-bundler.js
+// ../../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@vue/reactivity/dist/reactivity.esm-bundler.js
 /**
 * @vue/reactivity v3.5.46
 * (c) 2018-present Yuxi (Evan) You and Vue contributors
@@ -1971,7 +1971,7 @@ function traverse(value, depth = Infinity, seen) {
 	}
 	return value;
 }
-// node_modules/@vue/runtime-core/dist/runtime-core.esm-bundler.js
+// ../../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@vue/runtime-core/dist/runtime-core.esm-bundler.js
 /**
 * @vue/runtime-core v3.5.46
 * (c) 2018-present Yuxi (Evan) You and Vue contributors
@@ -4375,7 +4375,7 @@ function isMemoSame(cached, memo) {
 	return true;
 }
 var version$1 = "3.5.46";
-// node_modules/@vue/runtime-dom/dist/runtime-dom.esm-bundler.js
+// ../../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@vue/runtime-dom/dist/runtime-dom.esm-bundler.js
 /**
 * @vue/runtime-dom v3.5.46
 * (c) 2018-present Yuxi (Evan) You and Vue contributors
@@ -4800,7 +4800,7 @@ function normalizeContainer(container) {
 	if (isString(container)) return document.querySelector(container);
 	return container;
 }
-// node_modules/pinia/dist/pinia.js
+// ../../../../../gen-model/tools/deploy-dash/web-vue/node_modules/pinia/dist/pinia.js
 /*!
 * pinia v4.1.0
 * (c) 2026 Eduardo San Martin Morote
@@ -23718,6 +23718,32 @@ function nameExtras(r) {
 		warnings
 	};
 }
+/** 规则口径：是否启用 rs-server 提资读取清单跳过纯元数据 */
+function nameRulesText(r) {
+	const rules = r && r.rules;
+	if (!rules || !rules.pure_metadata) return "";
+	if (rules.pure_metadata === "manifest") {
+		const m = rules.read_manifest;
+		const shortCommit = m && m.commit ? String(m.commit).slice(0, 12) : "";
+		const src = [m && m.repo ? String(m.repo) : "", shortCommit].filter(Boolean).join("@");
+		return "规则：按提资读取清单跳过纯元数据" + (src ? `（${src}）` : "");
+	}
+	if (rules.pure_metadata === "stamps_only") return "规则：仅跳过时间戳与维护字段（未启用提资读取清单）";
+	return "规则：纯元数据判定 " + String(rules.pure_metadata);
+}
+/** 当前页本地筛选：支持按「仅换号」与关键字（名称、类型、参考号、所属单元、变化）过滤 */
+function nameRowMatches(r, search, renumberedOnly) {
+	if (renumberedOnly && !r.renumbered) return false;
+	const q = String(search || "").trim().toLowerCase();
+	if (!q) return true;
+	return [
+		r.name || "",
+		r.noun || "",
+		nameRefText(r),
+		nameUnitText(r).text,
+		nameChangeLines(r).join(" ")
+	].join("\n").toLowerCase().includes(q);
+}
 /** 翻页：只有一页时是 null */
 function namePager(page, rows, r) {
 	if (!r) return null;
@@ -23798,6 +23824,9 @@ var useNameDiffStore = defineStore("nameDiff", () => {
 	/** 点中的那一批；手工填的是 '' */
 	const picked = /* @__PURE__ */ ref("");
 	const filter = /* @__PURE__ */ ref("");
+	/** 当前页本地筛选：关键字与仅看换号 */
+	const search = /* @__PURE__ */ ref("");
+	const renumberedOnly = /* @__PURE__ */ ref(false);
 	/** 走过的每一页用的 cursor，最后一个是当前页；第一页是 '' */
 	const cursors = /* @__PURE__ */ ref([""]);
 	/** 展开看全部变化的那一行 */
@@ -23811,13 +23840,16 @@ var useNameDiffStore = defineStore("nameDiff", () => {
 	const note = /* @__PURE__ */ shallowRef(null);
 	const loading = /* @__PURE__ */ ref(false);
 	let reads = 0;
-	const rows = computed$2(() => report.value && Array.isArray(report.value.rows) ? report.value.rows : []);
+	const rawRows = computed$2(() => report.value && Array.isArray(report.value.rows) ? report.value.rows : []);
+	const localFiltered = computed$2(() => Boolean(search.value.trim() || renumberedOnly.value));
+	const rows = computed$2(() => localFiltered.value ? rawRows.value.filter((r) => nameRowMatches(r, search.value, renumberedOnly.value)) : rawRows.value);
 	const page = computed$2(() => cursors.value.length - 1);
 	const title = computed$2(() => nameQueryTitle(query.value));
 	const summary = computed$2(() => loading.value && !report.value ? "正在对比…" : nameSummary(report.value));
 	const baselineText = computed$2(() => nameBaselineText(report.value));
+	const rulesText = computed$2(() => nameRulesText(report.value));
 	const chips = computed$2(() => nameFilterChips(report.value));
-	const pager = computed$2(() => namePager(page.value, rows.value.length, report.value));
+	const pager = computed$2(() => namePager(page.value, rawRows.value.length, report.value));
 	const units = computed$2(() => nameUnitList(report.value));
 	const extras = computed$2(() => nameExtras(report.value));
 	const detailRow = computed$2(() => rows.value.find((r) => nameRowKey(r) === detail.value) || null);
@@ -23826,6 +23858,7 @@ var useNameDiffStore = defineStore("nameDiff", () => {
 		if (!query.value) return "在左边点一批，或者填库号和会话直接比";
 		if (loading.value) return "正在对比…整库头一次比要读两侧的库文件，可能要等一会儿";
 		if (!report.value) return "—";
+		if (rawRows.value.length && localFiltered.value) return "当前页没有匹配筛选条件的行";
 		if (filter.value) return "这一类没有行";
 		return "没有新增、删除、修改的有名构件，也没有换号的";
 	});
@@ -23881,11 +23914,13 @@ var useNameDiffStore = defineStore("nameDiff", () => {
 			note.value = nameUnavailable(res);
 		} else report.value = res.report;
 	}
-	/** 换一次对比：类别、页、展开都回到头，上一次的结果不留在新标题下面 */
+	/** 换一次对比：类别、页、展开和本地筛选都回到头，上一次的结果不留在新标题下面 */
 	function start(q, batchKey) {
 		query.value = q;
 		picked.value = batchKey;
 		filter.value = "";
+		search.value = "";
+		renumberedOnly.value = false;
 		cursors.value = [""];
 		detail.value = "";
 		report.value = null;
@@ -23912,6 +23947,16 @@ var useNameDiffStore = defineStore("nameDiff", () => {
 		cursors.value = [""];
 		load();
 	}
+	function setSearch(text) {
+		search.value = text;
+	}
+	function toggleRenumbered() {
+		renumberedOnly.value = !renumberedOnly.value;
+	}
+	function clearLocalFilter() {
+		search.value = "";
+		renumberedOnly.value = false;
+	}
 	/** 翻页：后端只给下一页的 cursor，往回翻靠记下来的那几个 */
 	function goPage(delta) {
 		const r = report.value;
@@ -23934,6 +23979,8 @@ var useNameDiffStore = defineStore("nameDiff", () => {
 		query.value = null;
 		picked.value = "";
 		filter.value = "";
+		search.value = "";
+		renumberedOnly.value = false;
 		cursors.value = [""];
 		detail.value = "";
 		formDb.value = "";
@@ -23952,6 +23999,9 @@ var useNameDiffStore = defineStore("nameDiff", () => {
 		query,
 		picked,
 		filter,
+		search,
+		renumberedOnly,
+		localFiltered,
 		cursors,
 		detail,
 		formDb,
@@ -23961,11 +24011,13 @@ var useNameDiffStore = defineStore("nameDiff", () => {
 		report,
 		note,
 		loading,
+		rawRows,
 		rows,
 		page,
 		title,
 		summary,
 		baselineText,
+		rulesText,
 		chips,
 		pager,
 		units,
@@ -23976,6 +24028,9 @@ var useNameDiffStore = defineStore("nameDiff", () => {
 		pickBatch,
 		runManual,
 		setFilter,
+		setSearch,
+		toggleRenumbered,
+		clearLocalFilter,
 		goPage,
 		showRow,
 		resetForTarget
@@ -24779,7 +24834,7 @@ var _hoisted_46$3 = {
 var _hoisted_47$3 = { class: "up-progress-bar" };
 var _hoisted_48$3 = { class: "modal-foot" };
 var _hoisted_49$3 = { class: "grow" };
-var _hoisted_50$1 = ["disabled", "data-tip"];
+var _hoisted_50$2 = ["disabled", "data-tip"];
 var _hoisted_51$1 = { class: "check" };
 var _hoisted_52$1 = { class: "check" };
 var _hoisted_53$1 = ["disabled"];
@@ -25128,7 +25183,7 @@ var UpgradeModal_default = /* @__PURE__ */ defineComponent({
 							}, [createVNode(AppIcon_default, {
 								name: "undo",
 								cls: "sm"
-							}), _cache[41] || (_cache[41] = createTextVNode("回滚上一版…", -1))], 10, _hoisted_50$1),
+							}), _cache[41] || (_cache[41] = createTextVNode("回滚上一版…", -1))], 10, _hoisted_50$2),
 							createBaseVNode("label", _hoisted_51$1, [withDirectives(createBaseVNode("input", {
 								id: "up-auto-start",
 								ref_key: "autoStartEl",
@@ -30151,7 +30206,7 @@ var DbResultPane_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// node_modules/@marijn/find-cluster-break/src/index.js
+// ../../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@marijn/find-cluster-break/src/index.js
 var rangeFrom = [];
 var rangeTo = [];
 (() => {
@@ -30221,7 +30276,7 @@ function surrogateHigh$1(ch) {
 function codePointSize$1(code) {
 	return code < 65536 ? 1 : 2;
 }
-// node_modules/@codemirror/state/dist/index.js
+// ../../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@codemirror/state/dist/index.js
 /**
 The data structure for documents. @nonabstract
 */
@@ -33634,7 +33689,7 @@ function findColumn(string, col, tabSize, strict) {
 	}
 	return strict === true ? -1 : string.length;
 }
-// node_modules/style-mod/src/style-mod.js
+// ../../../../../gen-model/tools/deploy-dash/web-vue/node_modules/style-mod/src/style-mod.js
 var C = "ͼ";
 var COUNT = typeof Symbol == "undefined" ? "__ͼ" : Symbol.for(C);
 var SET = typeof Symbol == "undefined" ? "__styleSet" + Math.floor(Math.random() * 1e8) : Symbol("styleSet");
@@ -33751,7 +33806,7 @@ var StyleSet = class {
 		if (this.styleTag && this.styleTag.getAttribute("nonce") != nonce) this.styleTag.setAttribute("nonce", nonce);
 	}
 };
-// node_modules/w3c-keyname/index.js
+// ../../../../../gen-model/tools/deploy-dash/web-vue/node_modules/w3c-keyname/index.js
 var base = {
 	8: "Backspace",
 	9: "Tab",
@@ -33851,7 +33906,7 @@ function keyName(event) {
 	if (name == "Down") name = "ArrowDown";
 	return name;
 }
-// node_modules/crelt/index.js
+// ../../../../../gen-model/tools/deploy-dash/web-vue/node_modules/crelt/index.js
 function crelt() {
 	var elt = arguments[0];
 	if (typeof elt == "string") elt = document.createElement(elt);
@@ -33873,7 +33928,7 @@ function add$1(elt, child) {
 	else if (Array.isArray(child)) for (var i = 0; i < child.length; i++) add$1(elt, child[i]);
 	else throw new RangeError("Unsupported child node: " + child);
 }
-// node_modules/@codemirror/view/dist/index.js
+// ../../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@codemirror/view/dist/index.js
 var nav = typeof navigator != "undefined" ? navigator : {
 	userAgent: "",
 	vendor: "",
@@ -43147,7 +43202,7 @@ line](https://codemirror.net/6/docs/ref/#view.highlightActiveLine).
 function highlightActiveLineGutter() {
 	return activeLineGutterHighlighter;
 }
-// node_modules/@lezer/common/dist/index.js
+// ../../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@lezer/common/dist/index.js
 /**
 The default maximum length of a `TreeBuffer` node.
 */
@@ -44681,7 +44736,7 @@ var StringInput = class {
 	}
 };
 new NodeProp({ perNode: true });
-// node_modules/@lezer/highlight/dist/index.js
+// ../../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@lezer/highlight/dist/index.js
 var nextTagID = 0;
 /**
 Highlighting tags are markers that denote a highlighting category.
@@ -45553,7 +45608,7 @@ tagHighlighter([
 		class: "tok-punctuation"
 	}
 ]);
-// node_modules/@codemirror/language/dist/index.js
+// ../../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@codemirror/language/dist/index.js
 var _a;
 /**
 Node prop stored in a parser's top syntax node to provide the
@@ -46780,7 +46835,7 @@ function createTokenType(extra, tagStr) {
 	return type.id;
 }
 Direction.RTL, Direction.LTR;
-// node_modules/@codemirror/autocomplete/dist/index.js
+// ../../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@codemirror/autocomplete/dist/index.js
 /**
 An instance of this is passed to completion source functions.
 */
@@ -48258,7 +48313,7 @@ var completionKeymap = [
 	}
 ];
 var completionKeymapExt = /*@__PURE__*/ Prec.highest(/*@__PURE__*/ keymap.computeN([completionConfig], (state) => state.facet(completionConfig).defaultKeymap ? [completionKeymap] : []));
-// node_modules/@codemirror/commands/dist/index.js
+// ../../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@codemirror/commands/dist/index.js
 /**
 Comment or uncomment the current selection. Will use line comments
 if available, otherwise falling back to block comments.
@@ -49981,7 +50036,7 @@ var indentWithTab = {
 	run: indentMore,
 	shift: indentLess
 };
-// node_modules/@codemirror/search/dist/index.js
+// ../../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@codemirror/search/dist/index.js
 var basicNormalize = typeof String.prototype.normalize == "function" ? (x) => x.normalize("NFKD") : (x) => x;
 /**
 A search cursor provides an iterator over text matches in a
@@ -51129,7 +51184,7 @@ var searchExtensions = [
 	/*@__PURE__*/ Prec.low(searchHighlighter),
 	baseTheme
 ];
-// node_modules/@lezer/lr/dist/index.js
+// ../../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@lezer/lr/dist/index.js
 /**
 A parse stack. These are used internally by the parser to track
 parsing progress. They also provide some properties and methods
@@ -52606,7 +52661,7 @@ function getSpecializer(spec) {
 	}
 	return spec.get;
 }
-// node_modules/@surrealdb/lezer/dist/index.js
+// ../../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@surrealdb/lezer/dist/index.js
 var objectOpen = 1;
 var Version = 2;
 var rangeOp = 3;
@@ -57642,63 +57697,64 @@ var _hoisted_19$2 = {
 	key: 0,
 	class: "q-note"
 };
-var _hoisted_20$2 = { class: "table-scroll tall" };
-var _hoisted_21$2 = { class: "data-table" };
-var _hoisted_22$2 = { id: "qn-body" };
-var _hoisted_23$2 = ["data-name", "onClick"];
-var _hoisted_24$2 = {
+var _hoisted_20$2 = ["aria-pressed"];
+var _hoisted_21$2 = { class: "table-scroll tall" };
+var _hoisted_22$2 = { class: "data-table" };
+var _hoisted_23$2 = { id: "qn-body" };
+var _hoisted_24$2 = ["data-name", "onClick"];
+var _hoisted_25$2 = {
 	key: 0,
 	class: "chip accent qn-tag"
 };
-var _hoisted_25$2 = { class: "cell-mono" };
-var _hoisted_26$2 = {
+var _hoisted_26$2 = { class: "cell-mono" };
+var _hoisted_27$2 = {
 	key: 0,
 	class: "cell-muted"
 };
-var _hoisted_27$2 = { class: "qn-changes" };
-var _hoisted_28$2 = {
+var _hoisted_28$2 = { class: "qn-changes" };
+var _hoisted_29$2 = {
 	key: 1,
 	class: "cell-muted"
 };
-var _hoisted_29$2 = { key: 0 };
-var _hoisted_30$2 = {
+var _hoisted_30$2 = { key: 0 };
+var _hoisted_31$2 = {
 	colspan: "6",
 	class: "empty-cell"
 };
-var _hoisted_31$2 = { class: "card-note" };
-var _hoisted_32$2 = ["disabled"];
+var _hoisted_32$2 = { class: "card-note" };
 var _hoisted_33$2 = ["disabled"];
-var _hoisted_34$1 = { class: "cfg-section-title qn-detail-head" };
-var _hoisted_35$1 = { class: "cell-mono" };
-var _hoisted_36$1 = { class: "qn-list" };
-var _hoisted_37$1 = {
+var _hoisted_34$1 = ["disabled"];
+var _hoisted_35$1 = { class: "cfg-section-title qn-detail-head" };
+var _hoisted_36$1 = { class: "cell-mono" };
+var _hoisted_37$1 = { class: "qn-list" };
+var _hoisted_38$1 = {
 	key: 0,
 	class: "cell-muted"
 };
-var _hoisted_38$1 = {
+var _hoisted_39$1 = {
 	key: 1,
 	class: "cell-muted"
 };
-var _hoisted_39$1 = { class: "table-scroll short" };
-var _hoisted_40$1 = { class: "data-table" };
-var _hoisted_41$1 = { id: "qn-units-body" };
-var _hoisted_42$1 = ["data-unit"];
-var _hoisted_43$1 = {
+var _hoisted_40$1 = { class: "table-scroll short" };
+var _hoisted_41$1 = { class: "data-table" };
+var _hoisted_42$1 = { id: "qn-units-body" };
+var _hoisted_43$1 = ["data-unit"];
+var _hoisted_44$1 = {
 	key: 0,
 	class: "chip accent qn-tag"
 };
-var _hoisted_44$1 = { class: "cell-mono" };
-var _hoisted_45$1 = {
-	key: 1,
-	class: "cell-muted"
-};
+var _hoisted_45$1 = { class: "cell-mono" };
 var _hoisted_46$1 = {
 	key: 1,
 	class: "cell-muted"
 };
-var _hoisted_47$1 = { key: 0 };
-var _hoisted_48$1 = { class: "qn-list" };
-var _hoisted_49$1 = { "data-extra": "skipped" };
+var _hoisted_47$1 = {
+	key: 1,
+	class: "cell-muted"
+};
+var _hoisted_48$1 = { key: 0 };
+var _hoisted_49$1 = { class: "qn-list" };
+var _hoisted_50$1 = { "data-extra": "skipped" };
 // src/views/queue/QueueNamesView.vue
 var QueueNamesView_default = /* @__PURE__ */ defineComponent({
 	__name: "QueueNamesView",
@@ -57710,7 +57766,7 @@ var QueueNamesView_default = /* @__PURE__ */ defineComponent({
 				id: "q-names",
 				class: normalizeClass(["qn-cols", { hidden: !unref(names).on }])
 			}, [createBaseVNode("div", _hoisted_1$6, [
-				createBaseVNode("section", _hoisted_2$6, [_cache[9] || (_cache[9] = createBaseVNode("div", { class: "card-head" }, [createBaseVNode("h3", { class: "card-title" }, "最近的增量批次"), createBaseVNode("span", { class: "q-note" }, "点一批看按名称的结果")], -1)), createBaseVNode("div", _hoisted_3$5, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(names).batches, (b) => {
+				createBaseVNode("section", _hoisted_2$6, [_cache[11] || (_cache[11] = createBaseVNode("div", { class: "card-head" }, [createBaseVNode("h3", { class: "card-title" }, "最近的增量批次"), createBaseVNode("span", { class: "q-note" }, "点一批看按名称的结果")], -1)), createBaseVNode("div", _hoisted_3$5, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(names).batches, (b) => {
 					return openBlock(), createElementBlock("button", {
 						key: b.key,
 						type: "button",
@@ -57727,7 +57783,7 @@ var QueueNamesView_default = /* @__PURE__ */ defineComponent({
 						createBaseVNode("span", _hoisted_6$4, toDisplayString(batchMeta(b)), 1)
 					], 10, _hoisted_4$5);
 				}), 128)), !unref(names).batches.length ? (openBlock(), createElementBlock("div", _hoisted_7$4, "最近没有做完的增量批次；可以在下面填库号和会话直接比")) : createCommentVNode("", true)])]),
-				createBaseVNode("section", _hoisted_8$4, [_cache[12] || (_cache[12] = createBaseVNode("div", { class: "card-head" }, [createBaseVNode("h3", { class: "card-title" }, "直接对比")], -1)), createBaseVNode("form", {
+				createBaseVNode("section", _hoisted_8$4, [_cache[14] || (_cache[14] = createBaseVNode("div", { class: "card-head" }, [createBaseVNode("h3", { class: "card-title" }, "直接对比")], -1)), createBaseVNode("form", {
 					id: "qn-form",
 					class: "qn-form",
 					onSubmit: _cache[3] || (_cache[3] = withModifiers(($event) => unref(names).runManual(), ["prevent"]))
@@ -57756,7 +57812,7 @@ var QueueNamesView_default = /* @__PURE__ */ defineComponent({
 						placeholder: "目标会话",
 						"aria-label": "目标会话"
 					}, null, 512), [[vModelText, unref(names).formB]]),
-					_cache[10] || (_cache[10] = createBaseVNode("button", {
+					_cache[12] || (_cache[12] = createBaseVNode("button", {
 						id: "qn-go",
 						type: "submit",
 						class: "btn-sm"
@@ -57766,9 +57822,9 @@ var QueueNamesView_default = /* @__PURE__ */ defineComponent({
 						class: normalizeClass(["q-sub-text warn", { hidden: !unref(names).formErr }]),
 						role: "alert"
 					}, toDisplayString(unref(names).formErr), 3),
-					_cache[11] || (_cache[11] = createBaseVNode("span", { class: "q-note" }, "两个会话都不填：以上一次提资为基准，比到这个库现在入库到的会话", -1))
+					_cache[13] || (_cache[13] = createBaseVNode("span", { class: "q-note" }, "两个会话都不填：以上一次提资为基准，比到这个库现在入库到的会话", -1))
 				], 32)]),
-				_cache[13] || (_cache[13] = createStaticVNode("<section class=\"panel-card\" aria-label=\"怎么读\"><div class=\"card-head\"><h3 class=\"card-title\">怎么读</h3></div><dl class=\"q-dl\"><dt>按名称</dt><dd>同一个库里名称相同就认作同一个构件，不看参考号</dd><dt>换号</dt><dd>名称没变、参考号变了（删掉以后同名重建）；内容一样仍算未修改</dd><dt>未修改</dt><dd>「全部」里只列换了号的；点「未修改」列出所有的</dd><dt>不出行的</dt><dd>没有名字或自动命名的元素只计数，它们的变化算在所属的有名构件上</dd><dt>只读</dt><dd>这一档只是按需对比库文件，不入库、不生成模型、不写任何表</dd></dl></section>", 1))
+				_cache[15] || (_cache[15] = createStaticVNode("<section class=\"panel-card\" aria-label=\"怎么读\"><div class=\"card-head\"><h3 class=\"card-title\">怎么读</h3></div><dl class=\"q-dl\"><dt>按名称</dt><dd>同一个库里名称相同就认作同一个构件，不看参考号</dd><dt>换号</dt><dd>名称没变、参考号变了（删掉以后同名重建）；内容一样仍算未修改</dd><dt>未修改</dt><dd>「全部」里只列换了号的；点「未修改」列出所有的</dd><dt>纯元数据</dt><dd>启用提资读取清单后，只改非几何、非提资的元数据属性（例如 FUNC）判为未修改</dd><dt>不出行的</dt><dd>没有名字或自动命名的元素只计数，它们的变化算在所属的有名构件上</dd><dt>只读</dt><dd>这一档只是按需对比库文件，不入库、不生成模型、不写任何表</dd></dl></section>", 1))
 			]), createBaseVNode("div", _hoisted_9$4, [createBaseVNode("section", _hoisted_10$3, [
 				createBaseVNode("div", _hoisted_11$3, [createBaseVNode("div", _hoisted_12$2, [createBaseVNode("h3", _hoisted_13$2, toDisplayString(unref(names).title), 1), createBaseVNode("span", _hoisted_14$2, toDisplayString(unref(names).summary), 1)]), createBaseVNode("div", _hoisted_15$2, [createBaseVNode("button", {
 					id: "qn-refresh",
@@ -57786,6 +57842,10 @@ var QueueNamesView_default = /* @__PURE__ */ defineComponent({
 					id: "qn-baseline",
 					class: normalizeClass(["card-note qn-line", { hidden: !unref(names).baselineText }])
 				}, toDisplayString(unref(names).baselineText), 3),
+				createBaseVNode("p", {
+					id: "qn-rules",
+					class: normalizeClass(["card-note qn-line", { hidden: !unref(names).rulesText }])
+				}, toDisplayString(unref(names).rulesText), 3),
 				createBaseVNode("div", {
 					id: "qn-notes",
 					class: normalizeClass(["rooms-notes", { hidden: !unref(names).note }])
@@ -57798,7 +57858,7 @@ var QueueNamesView_default = /* @__PURE__ */ defineComponent({
 					class: "link-btn",
 					onClick: _cache[5] || (_cache[5] = ($event) => unref(names).load())
 				}, "重试")) : createCommentVNode("", true)])], 2)) : createCommentVNode("", true)], 2),
-				createBaseVNode("div", {
+				createBaseVNode("div", { class: normalizeClass(["qn-filter-row", { hidden: !unref(names).report }]) }, [createBaseVNode("div", {
 					id: "qn-chips",
 					class: normalizeClass(["qn-chips", { hidden: !unref(names).report }]),
 					"aria-label": "按类别筛选"
@@ -57810,15 +57870,39 @@ var QueueNamesView_default = /* @__PURE__ */ defineComponent({
 						"data-filter": c.filter || "all",
 						onClick: ($event) => unref(names).setFilter(c.filter)
 					}, [createTextVNode(toDisplayString(c.label + (c.rows != null ? " " : "")), 1), c.rows != null ? (openBlock(), createElementBlock("span", _hoisted_18$2, toDisplayString(c.rows), 1)) : createCommentVNode("", true)], 10, _hoisted_17$2);
-				}), 128)), unref(names).loading ? (openBlock(), createElementBlock("span", _hoisted_19$2, "正在读取…")) : createCommentVNode("", true)], 2),
-				createBaseVNode("div", _hoisted_20$2, [createBaseVNode("table", _hoisted_21$2, [_cache[14] || (_cache[14] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+				}), 128)), unref(names).loading ? (openBlock(), createElementBlock("span", _hoisted_19$2, "正在读取…")) : createCommentVNode("", true)], 2), createBaseVNode("div", {
+					id: "qn-local-filter",
+					class: normalizeClass(["qn-local", { hidden: !unref(names).report }]),
+					"aria-label": "本页筛选"
+				}, [
+					createBaseVNode("button", {
+						id: "qn-renumbered",
+						type: "button",
+						class: normalizeClass(["chip", { accent: unref(names).renumberedOnly }]),
+						"aria-pressed": unref(names).renumberedOnly ? "true" : "false",
+						onClick: _cache[6] || (_cache[6] = ($event) => unref(names).toggleRenumbered())
+					}, "仅换号", 10, _hoisted_20$2),
+					withDirectives(createBaseVNode("input", {
+						id: "qn-search",
+						"onUpdate:modelValue": _cache[7] || (_cache[7] = ($event) => unref(names).search = $event),
+						type: "search",
+						class: "qn-search",
+						placeholder: "筛选名称 / 类型 / 参考号 / 单元…",
+						"aria-label": "按关键字筛选当前页"
+					}, null, 512), [[vModelText, unref(names).search]]),
+					createBaseVNode("span", {
+						id: "qn-match-count",
+						class: normalizeClass(["q-note", { hidden: !unref(names).report || !unref(names).localFiltered }])
+					}, "当前页匹配 " + toDisplayString(unref(names).rows.length) + " / " + toDisplayString(unref(names).rawRows.length) + " 行" + toDisplayString(unref(names).report && unref(names).report.truncated ? "（仅筛当前页）" : ""), 3)
+				], 2)], 2),
+				createBaseVNode("div", _hoisted_21$2, [createBaseVNode("table", _hoisted_22$2, [_cache[16] || (_cache[16] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
 					createBaseVNode("th", null, "名称"),
 					createBaseVNode("th", null, "类型"),
 					createBaseVNode("th", null, "类别"),
 					createBaseVNode("th", null, "参考号"),
 					createBaseVNode("th", null, "所属单元"),
 					createBaseVNode("th", null, "变化")
-				])], -1)), createBaseVNode("tbody", _hoisted_22$2, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(names).rows, (r) => {
+				])], -1)), createBaseVNode("tbody", _hoisted_23$2, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(names).rows, (r) => {
 					return openBlock(), createElementBlock("tr", {
 						key: unref(nameRowKey)(r),
 						class: normalizeClass(["pick", { selected: unref(names).detail === unref(nameRowKey)(r) }]),
@@ -57827,76 +57911,76 @@ var QueueNamesView_default = /* @__PURE__ */ defineComponent({
 					}, [
 						createBaseVNode("td", null, toDisplayString(r.name), 1),
 						createBaseVNode("td", null, toDisplayString(r.noun || "—"), 1),
-						createBaseVNode("td", null, [createBaseVNode("span", { class: normalizeClass(["chip", unref(nameCategoryTone)(r.category) || void 0]) }, toDisplayString(unref(nameCategoryWord)(r.category)), 3), r.renumbered ? (openBlock(), createElementBlock("span", _hoisted_24$2, "换号")) : createCommentVNode("", true)]),
-						createBaseVNode("td", _hoisted_25$2, toDisplayString(unref(nameRefText)(r)), 1),
-						createBaseVNode("td", null, [unref(nameUnitText)(r).own ? (openBlock(), createElementBlock("span", _hoisted_26$2, "单元本身")) : (openBlock(), createElementBlock(Fragment, { key: 1 }, [createTextVNode(toDisplayString(unref(nameUnitText)(r).text), 1)], 64))]),
-						createBaseVNode("td", _hoisted_27$2, [unref(nameChangeBrief)(r) ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createTextVNode(toDisplayString(unref(nameChangeBrief)(r)), 1)], 64)) : (openBlock(), createElementBlock("span", _hoisted_28$2, "—"))])
-					], 10, _hoisted_23$2);
-				}), 128)), !unref(names).rows.length ? (openBlock(), createElementBlock("tr", _hoisted_29$2, [createBaseVNode("td", _hoisted_30$2, toDisplayString(unref(names).emptyText), 1)])) : createCommentVNode("", true)])])]),
+						createBaseVNode("td", null, [createBaseVNode("span", { class: normalizeClass(["chip", unref(nameCategoryTone)(r.category) || void 0]) }, toDisplayString(unref(nameCategoryWord)(r.category)), 3), r.renumbered ? (openBlock(), createElementBlock("span", _hoisted_25$2, "换号")) : createCommentVNode("", true)]),
+						createBaseVNode("td", _hoisted_26$2, toDisplayString(unref(nameRefText)(r)), 1),
+						createBaseVNode("td", null, [unref(nameUnitText)(r).own ? (openBlock(), createElementBlock("span", _hoisted_27$2, "单元本身")) : (openBlock(), createElementBlock(Fragment, { key: 1 }, [createTextVNode(toDisplayString(unref(nameUnitText)(r).text), 1)], 64))]),
+						createBaseVNode("td", _hoisted_28$2, [unref(nameChangeBrief)(r) ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createTextVNode(toDisplayString(unref(nameChangeBrief)(r)), 1)], 64)) : (openBlock(), createElementBlock("span", _hoisted_29$2, "—"))])
+					], 10, _hoisted_24$2);
+				}), 128)), !unref(names).rows.length ? (openBlock(), createElementBlock("tr", _hoisted_30$2, [createBaseVNode("td", _hoisted_31$2, toDisplayString(unref(names).emptyText), 1)])) : createCommentVNode("", true)])])]),
 				createBaseVNode("div", {
 					id: "qn-pager",
 					class: normalizeClass(["qn-pager", { hidden: !unref(names).pager }])
 				}, [unref(names).pager ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [
-					createBaseVNode("span", _hoisted_31$2, toDisplayString(unref(names).pager.text), 1),
+					createBaseVNode("span", _hoisted_32$2, toDisplayString(unref(names).pager.text), 1),
 					createBaseVNode("button", {
 						type: "button",
 						class: "btn-sm ghost",
 						"data-page": "prev",
 						disabled: unref(names).pager.prevOff,
-						onClick: _cache[6] || (_cache[6] = ($event) => unref(names).goPage(-1))
-					}, "上一页", 8, _hoisted_32$2),
+						onClick: _cache[8] || (_cache[8] = ($event) => unref(names).goPage(-1))
+					}, "上一页", 8, _hoisted_33$2),
 					createBaseVNode("button", {
 						type: "button",
 						class: "btn-sm ghost",
 						"data-page": "next",
 						disabled: unref(names).pager.nextOff,
-						onClick: _cache[7] || (_cache[7] = ($event) => unref(names).goPage(1))
-					}, "下一页", 8, _hoisted_33$2)
+						onClick: _cache[9] || (_cache[9] = ($event) => unref(names).goPage(1))
+					}, "下一页", 8, _hoisted_34$1)
 				], 64)) : createCommentVNode("", true)], 2),
 				createBaseVNode("div", {
 					id: "qn-detail",
 					class: normalizeClass(["cfg-section-box qn-box", { hidden: !unref(names).detailRow }])
-				}, [unref(names).detailRow ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createBaseVNode("div", _hoisted_34$1, [createBaseVNode("span", null, [createTextVNode(toDisplayString(unref(names).detailRow.name) + " · " + toDisplayString(unref(names).detailRow.noun) + " · " + toDisplayString(unref(nameCategoryWord)(unref(names).detailRow.category)) + " · ", 1), createBaseVNode("span", _hoisted_35$1, toDisplayString(unref(nameRefText)(unref(names).detailRow)), 1)]), createBaseVNode("button", {
+				}, [unref(names).detailRow ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createBaseVNode("div", _hoisted_35$1, [createBaseVNode("span", null, [createTextVNode(toDisplayString(unref(names).detailRow.name) + " · " + toDisplayString(unref(names).detailRow.noun) + " · " + toDisplayString(unref(nameCategoryWord)(unref(names).detailRow.category)) + " · ", 1), createBaseVNode("span", _hoisted_36$1, toDisplayString(unref(nameRefText)(unref(names).detailRow)), 1)]), createBaseVNode("button", {
 					type: "button",
 					class: "btn-sm ghost",
-					onClick: _cache[8] || (_cache[8] = ($event) => unref(names).showRow(""))
-				}, "收起")]), createBaseVNode("ul", _hoisted_36$1, [
+					onClick: _cache[10] || (_cache[10] = ($event) => unref(names).showRow(""))
+				}, "收起")]), createBaseVNode("ul", _hoisted_37$1, [
 					(openBlock(true), createElementBlock(Fragment, null, renderList(unref(nameChangeLines)(unref(names).detailRow), (t, i) => {
 						return openBlock(), createElementBlock("li", { key: i }, toDisplayString(t), 1);
 					}), 128)),
-					!unref(nameChangeLines)(unref(names).detailRow).length ? (openBlock(), createElementBlock("li", _hoisted_37$1, "这一行没有变化摘要")) : createCommentVNode("", true),
-					unref(names).detailRow.changes_truncated ? (openBlock(), createElementBlock("li", _hoisted_38$1, "后端只给前 20 条摘要，还有没列出来的")) : createCommentVNode("", true)
+					!unref(nameChangeLines)(unref(names).detailRow).length ? (openBlock(), createElementBlock("li", _hoisted_38$1, "这一行没有变化摘要")) : createCommentVNode("", true),
+					unref(names).detailRow.changes_truncated ? (openBlock(), createElementBlock("li", _hoisted_39$1, "后端只给前 20 条摘要，还有没列出来的")) : createCommentVNode("", true)
 				])], 64)) : createCommentVNode("", true)], 2),
 				createBaseVNode("details", {
 					id: "qn-units",
 					class: normalizeClass(["qn-more", { hidden: !unref(names).report }])
-				}, [createBaseVNode("summary", null, "交付单元 " + toDisplayString(unref(names).units.total) + " 个，其中有变化、换了号或基准有问题的 " + toDisplayString(unref(names).units.notable) + " 个" + toDisplayString(unref(names).units.total > unref(names).units.shown.length ? `（只列前 ${unref(names).units.shown.length} 个）` : ""), 1), createBaseVNode("div", _hoisted_39$1, [createBaseVNode("table", _hoisted_40$1, [_cache[16] || (_cache[16] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+				}, [createBaseVNode("summary", null, "交付单元 " + toDisplayString(unref(names).units.total) + " 个，其中有变化、换了号或基准有问题的 " + toDisplayString(unref(names).units.notable) + " 个" + toDisplayString(unref(names).units.total > unref(names).units.shown.length ? `（只列前 ${unref(names).units.shown.length} 个）` : ""), 1), createBaseVNode("div", _hoisted_40$1, [createBaseVNode("table", _hoisted_41$1, [_cache[18] || (_cache[18] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
 					createBaseVNode("th", null, "单元"),
 					createBaseVNode("th", null, "类型"),
 					createBaseVNode("th", null, "类别"),
 					createBaseVNode("th", null, "参考号"),
 					createBaseVNode("th", null, "基准"),
 					createBaseVNode("th", null, "属于它的行")
-				])], -1)), createBaseVNode("tbody", _hoisted_41$1, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(names).units.shown, (u) => {
+				])], -1)), createBaseVNode("tbody", _hoisted_42$1, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(names).units.shown, (u) => {
 					return openBlock(), createElementBlock("tr", {
 						key: u.name + "|" + u.noun + "|" + u.category,
 						"data-unit": u.name
 					}, [
 						createBaseVNode("td", null, toDisplayString(u.name), 1),
 						createBaseVNode("td", null, toDisplayString(u.noun || "—"), 1),
-						createBaseVNode("td", null, [createBaseVNode("span", { class: normalizeClass(["chip", unref(nameCategoryTone)(u.category) || void 0]) }, toDisplayString(unref(nameCategoryWord)(u.category)), 3), u.renumbered ? (openBlock(), createElementBlock("span", _hoisted_43$1, "换号")) : createCommentVNode("", true)]),
-						createBaseVNode("td", _hoisted_44$1, toDisplayString(unref(nameRefText)(u)), 1),
-						createBaseVNode("td", null, [unref(nameUnitBaseline)(u) ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createTextVNode(toDisplayString(unref(nameUnitBaseline)(u)), 1)], 64)) : (openBlock(), createElementBlock("span", _hoisted_45$1, "—"))]),
-						createBaseVNode("td", null, [unref(nameUnitRows)(u) ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createTextVNode(toDisplayString(unref(nameUnitRows)(u)), 1)], 64)) : (openBlock(), createElementBlock("span", _hoisted_46$1, "—"))])
-					], 8, _hoisted_42$1);
-				}), 128)), !unref(names).units.shown.length ? (openBlock(), createElementBlock("tr", _hoisted_47$1, [..._cache[15] || (_cache[15] = [createBaseVNode("td", {
+						createBaseVNode("td", null, [createBaseVNode("span", { class: normalizeClass(["chip", unref(nameCategoryTone)(u.category) || void 0]) }, toDisplayString(unref(nameCategoryWord)(u.category)), 3), u.renumbered ? (openBlock(), createElementBlock("span", _hoisted_44$1, "换号")) : createCommentVNode("", true)]),
+						createBaseVNode("td", _hoisted_45$1, toDisplayString(unref(nameRefText)(u)), 1),
+						createBaseVNode("td", null, [unref(nameUnitBaseline)(u) ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createTextVNode(toDisplayString(unref(nameUnitBaseline)(u)), 1)], 64)) : (openBlock(), createElementBlock("span", _hoisted_46$1, "—"))]),
+						createBaseVNode("td", null, [unref(nameUnitRows)(u) ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createTextVNode(toDisplayString(unref(nameUnitRows)(u)), 1)], 64)) : (openBlock(), createElementBlock("span", _hoisted_47$1, "—"))])
+					], 8, _hoisted_43$1);
+				}), 128)), !unref(names).units.shown.length ? (openBlock(), createElementBlock("tr", _hoisted_48$1, [..._cache[17] || (_cache[17] = [createBaseVNode("td", {
 					colspan: "6",
 					class: "empty-cell"
 				}, "范围里没有有真实名字的交付单元", -1)])])) : createCommentVNode("", true)])])])], 2),
 				createBaseVNode("details", {
 					id: "qn-extras",
 					class: normalizeClass(["qn-more", { hidden: !unref(names).report }])
-				}, [createBaseVNode("summary", null, toDisplayString(unref(names).extras.summary), 1), createBaseVNode("ul", _hoisted_48$1, [
+				}, [createBaseVNode("summary", null, toDisplayString(unref(names).extras.summary), 1), createBaseVNode("ul", _hoisted_49$1, [
 					(openBlock(true), createElementBlock(Fragment, null, renderList(unref(names).extras.warnings, (w, i) => {
 						return openBlock(), createElementBlock("li", {
 							key: "w" + i,
@@ -57915,7 +57999,7 @@ var QueueNamesView_default = /* @__PURE__ */ defineComponent({
 							"data-extra": "elsewhere"
 						}, "别的库里也有这个名称（只提示，不算同一个构件）：" + toDisplayString(e), 1);
 					}), 128)),
-					createBaseVNode("li", _hoisted_49$1, "只计数、不出行的：" + toDisplayString(unref(names).extras.skipped), 1)
+					createBaseVNode("li", _hoisted_50$1, "只计数、不出行的：" + toDisplayString(unref(names).extras.skipped), 1)
 				])], 2)
 			])])], 2);
 		};
@@ -60151,7 +60235,10 @@ html.dark{--db-kw:#c4b5fd;--db-str:#86efac;--db-num:#fcd34d;--db-rec:#7dd3fc;--d
 .qn-form .q-sub-text{flex:1 1 100%;margin-left:0}
 .qn-form .q-note{flex:1 1 100%}
 .qn-line{margin:10px 16px 0}
-.qn-chips{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:10px 16px}
+.qn-filter-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin:10px 16px}
+.qn-chips{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.qn-local{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-left:auto}
+.qn-search{min-width:190px;max-width:260px;height:26px;padding:0 8px;font-size:12px}
 .qn-tag{margin-left:6px}
 .qn-changes{max-width:420px;font-size:12px;color:var(--ink2)}
 .qn-pager{display:flex;gap:8px;align-items:center;justify-content:flex-end;margin:8px 16px}

@@ -280,3 +280,42 @@ describe('比不出来', () => {
     expect([p.w.find('#qn-summary').text(), p.w.find('#qn-body .empty-cell').text().startsWith('正在对比…')].join(' | ')).toBe('正在对比… | true');
   });
 });
+
+// =====================================================================================================================
+// 规则口径显示与当前页本地筛选
+// =====================================================================================================================
+describe('规则口径与当前页筛选', () => {
+  it('显示提资读取清单规则（stamps_only 与 manifest），并能用关键字和仅换号筛选表行', async () => {
+    const p = open('names');
+    await p.pick();
+    expect([p.hidden('#qn-rules'), p.w.find('#qn-rules').text(), p.hidden('#qn-match-count')].join(' | '))
+      .toBe('false | 规则：仅跳过时间戳与维护字段（未启用提资读取清单） | true');
+
+    answer = () => json(view({
+      rules: {
+        pure_metadata: 'manifest',
+        read_manifest: { repo: 'happyrust/rs-server', commit: 'bea9fdd7a5bfc34ce03e90237590a010469f29dc', path: 'data/datacenter_read_set.json' }
+      }
+    }));
+    await p.w.find('#qn-refresh').trigger('click');
+    await settle();
+    expect(p.w.find('#qn-rules').text()).toBe('规则：按提资读取清单跳过纯元数据（happyrust/rs-server@bea9fdd7a5bf）');
+
+    await p.w.find('#qn-renumbered').trigger('click');
+    expect([
+      p.w.find('#qn-renumbered').attributes('aria-pressed'),
+      p.hidden('#qn-match-count'),
+      p.w.find('#qn-match-count').text(),
+      p.w.findAll('#qn-body tr').map((tr) => tr.attributes('data-name')).join(',')
+    ].join(' | ')).toBe('true | false | 当前页匹配 2 / 4 行 | /AIOS-SUITE-BOX-A1,/AIOS-SUITE-BRAN-S');
+
+    await p.w.find('#qn-search').setValue('BRAN-S');
+    expect([
+      p.w.find('#qn-match-count').text(),
+      p.w.findAll('#qn-body tr').map((tr) => tr.attributes('data-name')).join(',')
+    ].join(' | ')).toBe('当前页匹配 1 / 4 行 | /AIOS-SUITE-BRAN-S');
+
+    await p.w.find('#qn-search').setValue('NOT_FOUND');
+    expect(p.w.find('#qn-body .empty-cell').text()).toBe('当前页没有匹配筛选条件的行');
+  });
+});
