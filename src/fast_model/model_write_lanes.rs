@@ -133,7 +133,7 @@ pub(crate) async fn read_on(
     }
     anyhow::ensure!(!connections.is_empty(), "没有写道可读");
     let width = connections.len();
-    // 每句的 future 先攻进 `Vec` 再交给 `buffered`：惰性的 `map(闭包)` 会让调用方那些要 `Send` 的 future
+    // 每句的 future 先攒进 `Vec` 再交给 `buffered`：惰性的 `map(闭包)` 会让调用方那些要 `Send` 的 future
     // 过不了编译（rust-lang/rust#100013）。
     let mut pending = Vec::with_capacity(statements.len());
     for (index, sql) in statements.iter().enumerate() {
