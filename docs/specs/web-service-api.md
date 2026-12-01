@@ -3079,6 +3079,7 @@ plant-ui「房间」页签与「查看所属房间」在服务供数下只问这
   | 参数 | 类型 | 含义 |
   |---|---|---|
   | `zone_refno` | `a/b[,a/b…]` | 只要 `zone_refno` 在其中的行（走 `idx_datacenter_delete_zone`）。`a_b` 也收。缺省不按 ZONE 筛 |
+  | `unassigned` | bool | `true` = 只要 `zone_refno` 为 `null`（owner 链上找不到 ZONE）的行，即 §4.14.1 的「未归属区域」。**不能与 `zone_refno` 同用**（→ 400）。缺省 `false` |
   | `dbnum` | int | 只要这个库的行 |
   | `reason` | `deleted` \| `renamed` | 大小写不敏感；缺省两种都要 |
   | `since_sesno` | int | 只要 `sesno >= since_sesno`（发生在这一版及之后）的行。**须同时给 `dbnum`**：sesno 是各库自己的会话号，跨库比大小没有意义，缺 `dbnum` → 400 |
@@ -3086,6 +3087,7 @@ plant-ui「房间」页签与「查看所属房间」在服务供数下只问这
   | `to` | RFC3339 \| `YYYY-MM-DD` | 只要 `sesno_time < to` 的行（**不含**），写法同 `from`。`to=2026-09-28` = 到 9/28 北京时间零点为止，即含 9/27 全天 |
   | `limit` | int | 一页几条：缺省（或 `0`）500、上限 5000（超过夹到上限、不报错） |
   | `start` | int | 跳过前几条 |
+  | `superseded` | bool | `true` 只要已被接替的行、`false` 只要没被接替的（见下「已被接替」）；缺省不筛 |
 
 - **按时间范围查**（`from` / `to`，2026-09-24）：半开区间 `[from, to)`，按天 / 按周连着查不重不漏；两个都可只给一个。按真实时刻比、不按文本比，
   存的文本带什么时区都对。带了任一个，`sesno_time` 为 `null` 的行就不出。查询串里时区的 `+` 必须写成 `%2B`（否则被解成空格、回 400），或者直接用 `Z`：
@@ -3123,7 +3125,14 @@ GET /api/v1/datacenter/deletes?dbnum=7997&from=2026-09-22T16:00:00Z
   | `reason` | `deleted` \| `renamed` |
   | `published` | `datacenter_version:{refno}` 有行 = 这个单元提资过。新写事件在写前已过存在性门，正常恒为 `true`；`false` 只用于兼容旧行或异常诊断 |
   | `published_status` | 那行的 `status`（`Insert` / `Modify` / `Delete`）；旧行或异常情况下 `published = false` 时 `null` |
+  | `superseded` / `superseded_by` | 名称口径的「已被接替」与接替它的新单元 `a/b`（没被接替为 `false` / `null`），见下 |
   | `total` / `start` / `limit` / `has_more` | 过滤后总数（不分页）/ 起点 / 实际生效的页大小 / `start + items.len() < total` |
+
+- **已被接替**（名称口径，2026-11-25，gen-model #138）：记录所在的库里，现在（`pe` 里没有软删的行，即应用水位上的状态）有一个叫这个旧位号、
+  类型相同、有真实名字（§4.17 的规则，自动命名的不算）的单元，而且它的参考号与记录上的不同，这条记录就标 `superseded: true`，`superseded_by`
+  给出那个单元；原因是删除还是改名都算；多个候选取参考号最小的。改回原名（还是同一个参考号）不算；别的库里同名不算。读的时候现算，不落库。
+  rs-server 提资时不为已被接替的记录推送删除，plant-ui 的待删除列表与删除确认里缺省不勾它们（#113）。带了 `superseded` 入参时整张表
+  （按其它条件）读出、现算、筛过再分页，`total` 是筛过之后的数；不带时分页语句与原来相同，只多一次 `pe` 点查（按库号、类型走 `pe_dbnum_noun`）。
 
 - **边处理边删的调用方别推进 `start`**：删掉的行会让后面的行整体前移，按「已读条数」翻下一页会整页跳过；这种用法始终 `start=0`
   反复拉，直到 `items` 为空。同一 refno 后续事件由 `INSERT IGNORE` 忽略，已有行不会改字段或挪位。
@@ -3131,9 +3140,45 @@ GET /api/v1/datacenter/deletes?dbnum=7997&from=2026-09-22T16:00:00Z
   改回原名这条路由不判——调用方自己比对再跳过，判据是**待删位号推出的 `instance_code` == 该单元当前 `NAME` 推出的 `instance_code`**
   （即本次要发布的那个）。**别拿 `datacenter_version` 行上的 `instance_code` 比**：那是上次提资的值，普通改名（以 X 提资后改成 Y、还没再提资）
   时它仍是 X，会把该删的 X 误判成改回原名跳过。
-- 错误：400 `bad_request`（`zone_refno` 解不出 refno、`reason` 不是两个枚举之一、带 `since_sesno` 没带 `dbnum`、`from` / `to` 解不出或
-  `from >= to`、数字参数非数字）、422 `identity_mismatch`（§3）；
+- 错误：400 `bad_request`（`zone_refno` 解不出 refno、`unassigned=true` 又带了 `zone_refno`、`reason` 不是两个枚举之一、带 `since_sesno`
+  没带 `dbnum`、`from` / `to` 解不出或 `from >= to`、数字 / 布尔参数写不对）、422 `identity_mismatch`（§3）；
   库读不到按 §3 统一信封。
+
+### 4.14.1 `GET /api/v1/datacenter/deletes/tree` — 交付删除记录按 SITE → ZONE 计数（2026-11-07，gen-model #94）
+
+- 模型中心「待删除节点」页签（plant3d-web 模型树第三个页签、plant-ui「待删除」面板）的第一、二层：每个 SITE、它下面每个 ZONE 还有多少条
+  交付删除记录没被消费（rs-server 在中台 `remove-apply` 成功后删行，§4.14）。**只读**，读的是 §4.14 同一张表；鉴权 / 身份同 §4.14。
+- 单元一级**不在这里**：展开 ZONE 调 §4.14 `?zone_refno={zone_refno}`，展开「未归属区域」调 §4.14 `?unassigned=true`，并带上本次的
+  `dbnum` / `reason`——同一个 WHERE，各级计数与展开出来的行数一致。
+- 查询串：`dbnum`（int，只要这个库的行）、`reason`（`deleted` | `renamed`，大小写不敏感，缺省两种都要）。时间范围 / `since_sesno` 不进聚合。
+- 做法：一条 `SELECT zone_refno, count() AS n FROM datacenter_delete … GROUP BY zone_refno`，再按 200 个一块点查这些 ZONE 的 `pe` 行
+  （`name`、`deleted`，以及沿 `owner` 链接带出的 `noun` / `name` / `deleted`）。名字只能从 `pe` 读：整块删掉的 ZONE 在当前文件里已经没有了，
+  `pe` 的墓碑行还留着删前的 `NAME` 与 owner。owner 的 noun 是 `SITE` 才认作所属 SITE。
+- 响应（`DeleteRecordTree`）：
+
+```json
+{ "total": 9, "unassigned": 2,
+  "sites": [
+    { "site_refno": "24381/2", "site_name": "/1PTU-PIPE", "site_deleted": false, "count": 5,
+      "zones": [
+        { "zone_refno": "24381/5", "zone_name": "/1PTU-PIPE-Z1", "zone_deleted": false, "count": 3 },
+        { "zone_refno": "24381/6", "zone_name": "/1PTU-PIPE-Z2", "zone_deleted": true, "count": 2 } ] },
+    { "site_refno": null, "site_name": null, "site_deleted": false, "count": 2,
+      "zones": [ { "zone_refno": "24381/99", "zone_name": null, "zone_deleted": false, "count": 2 } ] } ] }
+```
+
+  | 字段 | 含义 |
+  |---|---|
+  | `total` | 过滤后的总行数。恒等于 `Σ sites[].count + unassigned`：一行都不漏 |
+  | `unassigned` | `zone_refno` 为 `null`（owner 链上找不到 ZONE）的行数——「未归属区域」，展开用 §4.14 `?unassigned=true` |
+  | `sites[].site_refno` / `site_name` | ZONE 的 owner（`noun = SITE`）`a/b` 与 `NAME`。`site_refno = null` 的那一组是**认不出所属 SITE 的 ZONE**（`pe` 里没有这个 ZONE 的行，或它的 owner 不是 SITE），排在最后 |
+  | `sites[].site_deleted` / `zones[].zone_deleted` | 那一行在 `pe` 里已软删（墓碑）：名字是删前的，模型树里已经看不到它 |
+  | `sites[].count` | 名下 ZONE 计数之和 |
+  | `zones[].zone_refno` / `zone_name` / `count` | 记录上的 `zone_refno`（`a/b`，原样拿去调 §4.14）、ZONE 的 `NAME`（`pe` 里没有为 `null`）、这个 ZONE 的行数 |
+  | `superseded` / `unassigned_superseded` / `sites[].superseded_count` / `zones[].superseded_count` | 其中已被接替的行数（§4.14「已被接替」，#138）：全部、「未归属区域」、每个 SITE、每个 ZONE。各级都是 `count` 的一部分，不另算进 `total` |
+
+  排序：SITE 与 ZONE 都按名字排（有名字的在前），同名或都没名字按 refno 数值；没有任何行时 `sites` 为空数组（表还不存在的新库同样）。
+- 错误：400 `bad_request`（`reason` 不是两个枚举之一、`dbnum` 非数字）、422 `identity_mismatch`（§3）；库读不到按 §3 统一信封。
 
 ### 4.15 版本视图与历史投影（ADR-081）
 
@@ -3522,6 +3567,145 @@ A 时不存在 → `kind: "created"`；B 时不存在 → `"deleted"`；两头�
   （名额随计算闭包进阻塞线程，计算停下才归还）。`input_cache` 是只给历史用的生成输入缓存。
 - 与 `historical` 分项**互不影响**：实时路径不碰 `HistoricalModelStore`，`historical.snapshots` 不因它变动。
 - 只报读数，不参与任何 health gate。
+
+### 4.17 `GET /api/v1/name-diff` — 名称口径：同一个库里按名称配对构件（2026-11-25，ADR-098，gen-model #133）
+
+- **名称口径**（CONTEXT 词条）：同一个库里 E3D 存的 `NAME` 原文整串相同（带前导 `/`、只去首尾空白、区分大小写）就认作同一个构件，
+  不看参考号。给每个**有名构件**（有真实名字的元素）一行，类别只有 `added` / `deleted` / `modified` / `unchanged` 四种，另标是否**换号**
+  （同一个名称前后参考号不同）；给每个有真实名字的最小交付单元一条汇总。方案 `docs/plans/2026-11-10-name-keyed-increment-dev-plan.md` §5、§6。
+- **只读、按需算、不落库**（ADR-081 同一条纪律）：两侧各钉一个会话读库文件，名称表（一次 Named 档全库扫描）进进程内缓存，键
+  `(库号, 会话号, 文件指纹)`。现有的增量处理、任务回执、模型落库与 §4.14 两张台账都不动；这条路由不写任何表。鉴权 / 身份同本组其余路由。
+- **没有真实名字的不出行**：没有 `NAME` 的元素、以自动命名前缀开头的元素（配置项 `name_keyed_auto_name_prefixes`，缺省
+  `["/Copy-of-", "/Copy-({n})-of-"]`，`{n}` 匹配一个或多个数字，其余逐字、区分大小写）只计数。它们是所属有名构件的**内容**：
+  增、删、改、换顺序让所属的有名构件判修改；只换参考号不算。没有真实名字的交付单元**整个不在结果里**（没有汇总，它下面没有真实名字的
+  成员怎么变都不影响任何一行，在上级的成员表里也不占位置）；**不在 `units[]` 里的单元 = 名称口径不管，调用方走老路径**。
+- **库自带的元数据元素不出行**（2026-11-27，真机实测后加）：类型 `DBMETA` 的元素（每个库 WORL 下的 `/*METABLOB HASH`）有名字，但不是模型里的构件——
+  E3D 每次存盘都改写它名下 `DBMDAT` 的 `DBMVAL`（整库的校验块）。它不配对、不出行、不进 `counts`；在上级的成员表里照常占一个位置。
+  不排除的话，8000、7998 两个库上任意两个会话之间都会多出一行 `modified`（不属于任何单元，不影响 `units[]`）。
+- 查询串：
+
+  | 参数 | 必填 | 含义 |
+  |---|---|---|
+  | `dbnum` | 是 | 库号 |
+  | `refno` | 否 | 范围节点 `a/b`（`a_b` 也收），**可重复、也可逗号分隔**。给上级节点，不逐个列单元；一个名称只要有一侧落在某个节点的子树里就算在范围内。缺省整个库 |
+  | `a`、`b` | 否 | 基准会话号、目标会话号。**两个都给 = 显式两会话入口**；只给一个 → 400。两个都不给 = 缺省入口（以上一次提资为基准，见下文 §4.17.1） |
+  | `from` | 否 | **批次窗口入口**（2026-11-27）：与 `b` 同给、不与 `a` 同给。`from..=b` 是一批增量入库的会话区间（任务的 `start_sesno → end_sesno`），基准取会话链上 `from` 之前最近的那个会话（`from` 自己不必在链上），其余同显式两会话入口，应答的 `a` 是解出来的基准。窗口从会话链的第一个会话开始（首次导入）时没有基准，回 400 `INVALID_VERSION_PAIR`。部署面板「增量任务」页的「按名称」一档用它 |
+  | `category` | 否 | 只要某几类，逗号分隔：`added` / `deleted` / `modified` / `unchanged`（大小写不敏感）。筛 `rows[]` 与 `units[]`；`counts` 不受影响 |
+  | `unchanged` | 否 | 未修改的**行**出不出：`renumbered`（缺省，只出换了号的）/ `all` / `none`。不影响 `units[]` |
+  | `rows` | 否 | `1`（缺省）出元素行；`0` 只出单元汇总（rs-server 提资时用），`rows` 为空数组 |
+  | `limit`、`cursor` | 否 | 分页**只切 `rows[]`**：`limit` 缺省 500、上限 5000；`cursor` 是上一页回的 `next_cursor`（不透明串）。`units[]` 总是完整的 |
+
+- 怎么判（方案 §5.1、§5.2）：
+  - 两侧各建「真实名字 → 参考号」表，逐个名称配对。只在一侧有：`added` / `deleted`；两侧都有且类型相同：比内容，相同 `unchanged`、不同
+    `modified`；两侧参考号不同标 `renumbered`。
+  - **改名**（同一个参考号、名称变了，而且旧名称在目标一侧已经没有了）：旧名一行 `deleted` 带 `renamed_to`、新名一行 `added` 带
+    `renamed_from`，两行的参考号相同。旧名称被别的新构件占用时不算改名，旧名称按「两侧都有」比内容。
+  - **重名**（同一侧一个名称对到多个元素）：不配对、不出行，进 `duplicates[]`；它们所在的单元判修改。**同名不同类型**：不配对，旧的
+    `deleted`、新的 `added`，都标 `noun_changed: true`（结果里有两行同名）。
+  - **内容** = 自己的类型与存着的属性（模板默认值、推导值不算；显式流里名字表之外的条目按 `#%08X` 伪名带上；去掉 `NAME`、`OWNER` 和纯元数据，
+    本节只认 `CACHID`、`SPAMAP` 两个戳）+ 名下没有真实名字的成员**按成员顺序**递归（类型与属性，不带它们的参考号，自动命名成员的名称不参与）
+    + 下面的有名成员只占一个位置（类型 + 名称，它的内容在它自己那一行里比）+ 没有真实名字的交付单元不占位置。所以往 ZONE 下新增一台有名设备，
+    ZONE 自己那一行也判 `modified`（成员表里多了一个位置）。读不出来、判不了的一律判 `modified`。
+  - **引用类属性换成目标的描述再比**（#134，方案 D23、P8），不比参考号，引用数组逐项：目标有真实名字用它的名称；没有就用「最近的有名祖先的名称
+    + 往下逐级的 `类型[同类序号]`」（如 `/BRAN-S/TEE[2]`，序号从 1 数、只数同类型的兄弟）；一直到库顶都没有有名祖先的退回参考号；别的库里的目标
+    两侧都用它**现在**的名称（打开那个库最新会话读 `NAME`；读不到退回 `外库 a/b`）；空引用记 `<空引用>`、目标在这一侧不存在记 `<目标不存在>`。
+    所以目标删后同名重建（参考号变、名称不变）引用方不变；换到另一个名称的对象（如规格 `/YBS2` → `/YBS3`）判修改，摘要 `kind: "ref"` 给出属性名与
+    新旧目标的描述。
+  - **同库里被引用的对象改了名**：引用方自己的记录没动，也要比。做法：对每个动过的元素、它的成员、改了名或换了属主的元素子树里的元素，
+    在两侧会话上点查库文件自带的反向引用表（只认引用者全是本库的表，与「联动查询」同一判据）找引用方，上卷到所属的有名构件再比内容。
+    这一步做不完时（某一侧的反向表打不开、点查失败、一次对比要查的元素超过 20,000 个）**不再只比动过的**：范围里每个名称都逐个比内容，
+    并记一条 `warnings`（2026-11-27；此前只记告警，没找到的引用方会留在 `unchanged`）。别的库里的目标改名看不出来（已知）。
+  - **上级位置**（方案 D21 前一半）：单元自己那一行另带从单元往上各级的 `POS`、`ORI`，**逐级比原文、不用容差**（没有折成世界矩阵：上级之间
+    互相抵消的移动也判修改，偏保守）。上级 ZONE 移动，它下面每个有真实名字的单元判 `modified`，摘要 `kind: "parent_moved"`，如
+    「上级第 1 级 ZONE /Z 的 POS 从 … 改成 …」；单元里其它有名构件的行不因此变成修改。层级数变了也记一条。
+  - **挪动**：两侧最近的有名祖先或所属单元不是「同一个」（名称相同，或者就是同一个元素自己改了名，都算同一个），判 `modified`，带
+    `moved_from` 与一条 `kind: "moved"` 的摘要；新旧两个单元都判修改。上级只是改名不算挪动。
+  - **只比动过的**：两侧之间的索引差分候选（`collect_window`）上卷到所属的有名构件（走到所在单元的根为止）才逐个比内容；候选的属主一侧也上卷一次，
+    候选换了属主时它子树里的有名构件也比；单元之上的候选位置或方向变了，它下面有真实名字的单元也比；引用方见上。其余名称直接记 `unchanged`。
+    构造数据的测试逐条对拍过它与「每个名称都比内容」结论相同；8000 库 issue-019 夹具（会话 24、25、26）上三对会话也逐行、逐单元对拍一致
+    （`tests/name_diff_db8000.rs`）。
+- 响应（`NameDiffReport`）：
+
+```json
+{ "dbnum": 8000, "baseline": "sessions", "a": 787, "target_sesno": 788,
+  "rules": { "auto_name_prefixes": ["/Copy-of-", "/Copy-({n})-of-"], "pure_metadata": "stamps_only", "read_manifest": null },
+  "counts": { "added": 0, "deleted": 0, "modified": 0, "unchanged": 14, "renumbered": 13, "never_published": 0 },
+  "units": [
+    { "refno": "24384/26616", "noun": "BRAN", "name": "/AIOS-SUITE-BRAN-S", "category": "unchanged",
+      "old_refno": "24384/26603", "new_refno": "24384/26616", "renumbered": true, "never_published": false,
+      "renamed_from": null, "renamed_to": null, "baseline_sesno": null, "baseline_source": null, "baseline_problem": null,
+      "superseded_refno": null, "changes": [], "row_counts": { "added": 0, "deleted": 0, "modified": 0, "unchanged": 4 } } ],
+  "rows": [
+    { "name": "/AIOS-SUITE-BRAN-S", "noun": "BRAN", "category": "unchanged",
+      "old_refno": "24384/26603", "new_refno": "24384/26616", "renumbered": true, "never_published": false,
+      "unit": { "refno": "24384/26616", "noun": "BRAN", "name": "/AIOS-SUITE-BRAN-S" },
+      "changes": [], "changes_truncated": false, "noun_changed": false } ],
+  "duplicates": [], "same_name_elsewhere": [],
+  "skipped": { "unnamed": 1203, "auto_named": 35, "unnamed_units": 120 },
+  "truncated": false, "next_cursor": null, "elapsed_ms": 812,
+  "stats": { "base_elements": 26601, "target_elements": 26614, "candidates": 26, "compared": 15,
+             "index_diff_ms": 40, "scan_ms": 610, "compare_ms": 150 } }
+```
+
+  | 字段 | 含义 |
+  |---|---|
+  | `baseline` | `sessions`（显式两会话）\| `published`（缺省入口） |
+  | `a` / `target_sesno` | 基准会话号（缺省入口为 `null`）/ 目标会话号 |
+  | `rules` | 本次用的规则：自动命名前缀清单、纯元数据用的是哪一份（`stamps_only` = 只认两个戳；`manifest` = 按提资读取清单三条判定）、清单来源（`{repo, commit, path}` 或 `null`）。两边联调时用来确认是同一份 |
+  | `counts` | 各类**行**数（筛选、分页之前），另有换号行数、从未提资行数 |
+  | `units[]` | 范围内每个有真实名字的单元一条，名称序。`category`：单元自己那一行是 `added` / `deleted` 就取它；否则属于它的行里有一行不是 `unchanged`（或它下面有重名构件、有构件挪进挪出）就是 `modified`。`refno` 取新参考号（删除的取旧的）；`changes` 是单元自己那一行的前 5 条摘要（字符串）；`row_counts` 是属于它的各类行数。`baseline_*`、`superseded_refno` 只在缺省入口有值 |
+  | `rows[]` | 每个有名构件一行，名称序（同名不同类型时删除在前）。`unit` 是所属的最小交付单元（`delete` 行取基准一侧的）；`unit` 为空时 `unit_scope` 说明原因：`no_unit`（不在任何单元里：SITE、ZONE、PIPE 等容器）或 `unit_unnamed`（所在单元没有真实名字）。`renamed_from` / `renamed_to` / `moved_from{owner, unit}` 只在有值时出现 |
+  | `rows[].changes[]` | 变化摘要，最多 20 条，超出 `changes_truncated: true`。元素 `{ kind, attr?, member_index?, from?, to?, text }`：`kind` 是 `attr`（属性）/ `ref`（引用类属性）/ `member`（第几个成员增、删、换了）/ `order`（成员顺序变了）/ `moved`（换了有名祖先或单元）/ `parent_moved`（上级位置变了，§4.17 后续节）；`member_index` 从 0 数；`text` 是给人看的一句中文。属性值超过 160 个字符时 `from` / `to` / `text` 里都截断并注明总长（如 `…89-OLD（共 1004 个字符）`）；新旧两个长值开头相同的，从第一处不同之前 24 个字符起截（2026-11-27；实测一个 `DBMVAL` 近两万个字符） |
+  | `duplicates[]` | 重名：`{ name, side: "base" \| "target", refnos }` |
+  | `same_name_elsewhere[]` | 新增、删除两类的名称在**别的库**里现在也有的元素（读 `pe`，没有软删的）：`{ name, dbnum, refno }`。**别的库里同名不等于同一个构件**，只提示、不配对；查不了时为空并记一条 `warnings`。2026-11-27 实测（#133 V9，增量套件私有副本，命令行 E3D）：同一个 MDB 里 E3D 拒绝跨库重名（在另一个库里起已有的名字报 `(41,12) Name … already used.`），所以这一栏只会出在不同 MDB 的库之间，按普通提示看待 |
+  | `skipped` | 范围内、目标一侧：没有名字的元素数、自动命名的元素数、没有真实名字的单元数 |
+  | `truncated` / `next_cursor` | `rows[]` 还有下一页 / 下一页的 `cursor` |
+  | `stats` | 两侧名称表的元素数、索引差分候选数、逐个比过内容的名称数、各段耗时 |
+
+- 错误（与 §4.15 同族）：400 `bad_request`（缺 `dbnum`、`a` / `b` 只给一个、`a` 与 `from` 同给、`from` 没带 `b`、`category` / `unchanged` / `rows` / `cursor` 写错）、
+  400 `INVALID_REFNO`（`refno` 解不出或不属于 `dbnum`）、400 `INVALID_VERSION_PAIR`（`a` 不在 `b` 之前，按链序）、
+  404 `SESSION_NOT_FOUND`（会话不在链上）、404 `REFNO_NOT_FOUND`（范围节点两侧都不存在）、503 `SOURCE_NOT_FOUND` / `SOURCE_CHANGED`、
+  504 `COMPUTATION_TIMEOUT`（超过 300 秒）、422 `identity_mismatch`（§3）。
+
+#### 4.17.1 缺省入口：以上一次提资为基准（2026-11-25，gen-model #137）
+
+- 不给 `a`、`b` 就是缺省入口：rs-server 提资（#99，`rows=0`）与提资预览（#100）用它。应答 `baseline: "published"`、`a: null`。
+- **目标一侧**取这个库的**应用水位**（`dbnum_watermark` 的 `applied_sesno`，rs-server 提资读的就是数据库里这个会话的状态），写在 `target_sesno` 上；
+  库还没有入库（应用水位为 0）回 409 `DB_NOT_INGESTED`。范围节点要在应用水位上存在，否则 404 `REFNO_NOT_FOUND`。
+- **列单元**：范围里当前有真实名字的最小交付单元。没有真实名字的单元不处理，只计 `skipped.unnamed_units`；同名的单元进 `duplicates[]`、不出汇总。
+  `skipped` 的三个数与显式入口同一个数法（应用水位上、请求的范围内）；`duplicates[]` 另带各组对比里发现的成员级重名（2026-11-27）。
+- **逐个单元找基准**（读 `datacenter_version` 与本库的 `datacenter_delete`，都只读）：
+
+  | 情形 | 基准 | `baseline_source` / `baseline_problem` |
+  |---|---|---|
+  | 版本记录上有「提资时的会话号」`published_sesno`（rs-server #99 写入） | 它 | `published_sesno` |
+  | 没有 `published_sesno`，指纹里有 `published_fingerprint.max_sesno` | 它 | `fingerprint_sesno` |
+  | 两个都没有 | 无，单元按 `modified` 处理、不出元素行 | `no_baseline` |
+  | 基准会话不在会话链上（会话被合并），或晚于应用水位 | 无，同上 | `baseline_not_on_chain`（另记一条 `warnings`） |
+  | 自己没有版本记录，但本库交付删除记录里有一条旧位号等于它的名称、类型相同、旧参考号有版本记录（**接替**；原因是删除还是改名都算；这样的记录有多条时取**最近一次提资**的那条：比各自版本记录的基准会话在链上的先后，一样时取参考号大的，2026-11-27） | 旧参考号版本记录上的基准（同上两档） | `superseded_record`；`superseded_refno` / `old_refno` 是旧参考号，`renumbered` 按新旧参考号是否不同 |
+  | 都没有 | 不比：单元与属于它的行都是 `added`，`never_published: true` | — |
+
+- 把单元按基准会话分组，每组做一次两会话对比（与显式入口同一套算法，范围是这一组单元的新参考号与被接替的旧参考号）。
+- **删除与改名**：已提资（有版本记录）、**还在本库的交付删除记录里**（待删除列表，§4.14）、在应用水位上已经不是有真实名字的单元、
+  也没有被谁接替的，在它的基准会话上确认它当时是范围里的、
+  有真实名字的单元，旧名称出一行 `deleted`。元素还在、只是改了名的，新名称那一行 `added` 并与旧名称互相指明（`renamed_from` / `renamed_to`），
+  它有自己的版本记录，**不标** `never_published`。读不回基准的这类记录记一条 `warnings`，调用方对它们走现有路径。
+  版本记录只写不删：**删除已经推过、交付删除记录清掉了的旧单元不再出行**（2026-11-27；此前每次都会再出一行 `deleted`）。
+  核对这一步要到各条记录的基准会话取名称表，逐条看 300 秒的时间预算，超了剩下的不核对、不出行，记一条 `warnings`。
+- **跨单元对账**：各组结果合并时，同一个名称、类型只留一行，同一个单元只留一条汇总，类别都取更重的（`added` / `deleted` 优先于 `modified`，`modified`
+  优先于 `unchanged`）。有名构件从一个单元挪到另一个单元：一行 `modified`，两个单元都判 `modified`。改名后旧名称被别的新构件占用的，以接替为准。
+- **不出这些行**：不属于任何单元的容器（SITE、ZONE、PIPE 等）、所在单元没有真实名字的有名构件。
+- `stats` 多两格：`baseline_groups`（不同基准会话的组数，每组一次对比，冷算开销主要在这里，#137 V6）、`non_unit_version_records`
+  （版本记录对到的元素在应用水位上存在、但类型不属于最小交付单元的条数——工艺、仪控支吊架的 `:SUPP` ZONE、电气接地 STRU 等；它们不在结果里，
+  调用方走现有路径，#137 V10）。
+- **只读**：这条路由对 `datacenter_version`、`datacenter_delete` 一条写语句都不发。
+- **已知问题（2026-11-27 端到端时发现，还没改）**：单元**自己有版本记录**，同时本库交付删除记录里还挂着一条同名、同类型、旧参考号有版本记录的
+  （rs-server 的开关关着时同名重建又提过资的单元都是这样），那条旧记录会被当成「已经不在的旧单元」另成一组去比。它和现在的单元同名，
+  比出来不是 `deleted`，而是一行「旧参考号 → 新参考号」，再按「类别取更重的」并进单元的汇总：汇总上 `baseline_*` 是单元自己的，
+  `old_refno` / `renumbered` 却是那一组的，`superseded_refno` 为空，类别可能被带成 `modified`。该有的结果是只和单元自己的基准比，那条旧记录
+  不出行。rs-server 不依赖这几格：它自己查台账认这种旧记录，不推它的删除、处理完把它清掉（清掉以后这里的结果也就对了）；直接看本接口的
+  （部署面板「按名称」的缺省视图）在那之前会看到「修改，换号」。改法：算「已经不在的旧单元」时，把旧位号在应用水位上仍由一个有真实名字的
+  同类型单元占着的记录排除，并在那个单元的汇总上单列出来。
 
 ## 5. WebSocket 协议（`GET /api/v1/ws`）
 

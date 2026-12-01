@@ -177,6 +177,8 @@ ZONE 无法解析时进入显式警告桶，不阻止数据批次。
 
 `DbOption.toml` 提供两个配置项：`delivery_unit_types` 完全取代默认集合（写成 `[]` 表示不使用交付单元，全部按正常颗粒生成），`append_delivery_unit_types` 在默认集合之外追加、仅在未配置前者时生效。两者都会 trim、转大写、去重；层级容器 WORL/WORLD/SITE/ZONE 和管件 FTUB 始终被拒绝，配置里写了也会被忽略并告警。
 
+名称口径（ADR-098，`GET /api/v1/name-diff`，`web-service-api.md` §4.17）用的「最小交付单元」就是上面这一份配置。它另有一个配置项 `name_keyed_auto_name_prefixes`：自动命名的前缀清单，名称以其中之一开头的元素不算有真实名字。`{n}` 匹配一个或多个数字，其余逐字、区分大小写；只去掉空白项，不转大写。不配或配成空数组时用缺省的 `["/Copy-of-", "/Copy-({n})-of-"]`。例：开发库里那个 `/-Copy-of--RX-CSV-S2018-BAR-3` 缺省算真实名字，要当自动命名就写 `name_keyed_auto_name_prefixes = ["/Copy-of-", "/Copy-({n})-of-", "/-Copy-of-"]`。
+
 FTUB 是 BRAN 内的普通管件，不是最小交付单元；FTUB 本身及其子件变化归并到所属 BRAN。即使项目显式清空或替换最小交付单元集合，正常颗粒解析也必须跨过 FTUB，不能把 FTUB 重新选成生成根。
 配置归一会拒绝 FTUB，避免项目配置重新引入错误生成根。
 
