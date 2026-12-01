@@ -1,0 +1,28 @@
+-- 登记: 名称口径 #113 的「换号且修改」（变更类型 CT-S3 + CT-S1） | 语义: 同一 SAVEWORK 里删掉 EQ-B（空设备），同名重建在抬高 500 的位置上。refno 变了，名称没变，内容（POS）变了
+-- expected_net: modified | restore 搭档: name_keyed/eqb_recreate_moved_restore.mac
+-- 预期名称口径（#133）: /AIOS-SUITE-EQ-B 一行「修改，换号」，摘要指出 POS；EQ-B 已提资时缺省入口（#137）按接替找基准（superseded_record）。
+-- 预期提资（#113）: 按原位号重发，是这个实例的修改（版本号接着旧记录的），不推旧参考号的删除；确认后版本记录落在新参考号上。
+-- 预期 gen-model（按 refno）: 旧根清掉、新根 regen 一次；EQ-B 已提资时旧 refno 记一条 datacenter_delete reason=deleted。
+-- 幂等：用 COLLECT 找 EQ-B，不按名导航；没找到也照样新建。
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-NK-EQB-RECREATE-MOVED-APPLY-ALIVE
+/AIOS-SUITE-8000-Z
+Q REF
+Q NAME
+VAR !old COLLECT ALL EQUIPMENT WITH (NAME EQ '/AIOS-SUITE-EQ-B') FOR CE
+DO !e VALUES !old
+  !!CE = !e.dbref()
+  Q REF
+  Q NAME
+  Q POS
+  DELETE EQUI
+ENDDO
+/AIOS-SUITE-8000-Z
+NEW EQUIPMENT /AIOS-SUITE-EQ-B
+POS E 43000 N 5000 U 500
+Q REF
+Q NAME
+Q POS
+SAVEWORK 'AIOS suite name_keyed/eqb_recreate_moved apply: EQ-B deleted, recreated same name at U 500'
+$P SUITE-NK-EQB-RECREATE-MOVED-APPLY-DONE
+ALPHA LOG END

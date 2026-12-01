@@ -2,6 +2,7 @@
 // 「增量任务」页（旧的 renderQueue / qRowHtml）：暂停时的说明、四张卡（在跑、排队、挂起、近 24 小时）、「正在跑」卡片、
 // 队列表、最近完成、怎么读。数都来自状态里的 jobs_summary；格子缺席就不画那一块，不猜。
 // 视图常驻页面，切页只切换 .hidden（方案 D6）。
+// 页头有两档（ADR-098）：「批次」是上面这些（缺省），「按名称」是 QueueNamesView；两档都常驻，换档也只切换 .hidden，选的哪一档记在浏览器里。
 import { computed } from 'vue';
 import { parseTs, srvNow } from '../../domain/core.js';
 import { qClock, qIntentWord, qLinkWait, qSourceWord, qTableRows } from '../../domain/queue.js';
@@ -9,8 +10,10 @@ import { backendNoDb, backendUnresponsive, fmtShortTime, recentFails } from '../
 import FlagText from '../../components/common/FlagText.vue';
 import AppIcon from '../../components/icons/AppIcon.vue';
 import FailListPop from '../../components/pops/FailListPop.vue';
+import { useNameDiffStore } from '../../stores/nameDiffStore';
 import { useStatusStore } from '../../stores/statusStore';
 import { useUiStore } from '../../stores/uiStore';
+import QueueNamesView from './QueueNamesView.vue';
 import QueueRecentList from './QueueRecentList.vue';
 import QueueRunningCard from './QueueRunningCard.vue';
 
@@ -19,6 +22,7 @@ type Data = any;
 
 const ui = useUiStore();
 const status = useStatusStore();
+const names = useNameDiffStore();
 
 const q = computed(() => {
   const c = status.ctx;
@@ -99,14 +103,20 @@ function openFails(e: MouseEvent): void {
 
 <template>
   <div id="view-queue" :class="{ hidden: ui.curView !== 'queue' }">
-    <div class="q-head"><h2 class="q-title">增量任务</h2><span class="q-note">文件变了先解析保存，再生成模型</span></div>
+    <div class="q-head">
+      <h2 class="q-title">增量任务</h2><span class="q-note">{{ names.on ? '同一个库里名称相同就认作同一个构件，不看参考号' : '文件变了先解析保存，再生成模型' }}</span>
+      <div id="q-mode" class="seg-tabs" role="group" aria-label="看批次还是按名称看">
+        <button type="button" class="seg-btn" :class="{ active: !names.on }" data-q-mode="batch" :aria-pressed="names.on ? 'false' : 'true'" @click="names.setMode('batch')">批次</button>
+        <button type="button" class="seg-btn" :class="{ active: names.on }" data-q-mode="names" :aria-pressed="names.on ? 'true' : 'false'" @click="names.setMode('names')">按名称</button>
+      </div>
+    </div>
     <div id="q-paused" class="q-paused" :class="{ hidden: !q.paused }" role="status">
       <AppIcon name="clock" />
       <strong>增量同步已暂停</strong>
       <span class="q-paused-text">巡检和人工排的批次停在队里不出队；有人在模型里点了缺数据的节点，那个库照样跑</span>
       <button id="q-resume" type="button" class="primary" :aria-disabled="q.resumeOff ? 'true' : undefined" :data-tip="q.resumeTip" @click="status.toggleQueue()"><AppIcon name="play" cls="sm" />恢复增量同步</button>
     </div>
-    <div class="kpi-grid">
+    <div class="kpi-grid" :class="{ hidden: names.on }">
       <div id="q-k-run" class="kpi-card">
         <div class="kpi-top"><span class="kpi-label"><span class="q-dot accent"></span>在跑</span><span class="kpi-hint">一次一个库</span></div>
         <div class="kpi-val-row"><span id="q-k-run-val" class="kpi-val">{{ q.runVal }}</span><span class="kpi-unit">个库</span></div>
@@ -128,7 +138,7 @@ function openFails(e: MouseEvent): void {
         <div class="kpi-foot"><span id="q-k-day-f1"><FlagText :text="q.dayF1.text" :tone="q.dayF1.tone" /></span><button id="q-k-day-go" type="button" class="link-btn" :class="{ hidden: !q.dayGo }" aria-haspopup="true" @click="openFails">看失败</button></div>
       </div>
     </div>
-    <div class="q-cols">
+    <div class="q-cols" :class="{ hidden: names.on }">
       <div class="q-main">
         <section id="q-run" class="panel-card q-run" :class="{ on: !!q.run }" aria-label="正在跑"><QueueRunningCard v-if="q.js" :run="q.run" :paused="q.paused" :now="q.now" /><div v-else class="q-note">{{ q.why }}</div></section>
         <section class="panel-card" aria-label="队列">
@@ -170,5 +180,6 @@ function openFails(e: MouseEvent): void {
         </section>
       </div>
     </div>
+    <QueueNamesView />
   </div>
 </template>

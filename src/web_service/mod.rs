@@ -715,6 +715,8 @@ async fn serve_with_ready(
             "/api/v1/node/diff-summary",
             get(handlers::node_diff_summary),
         )
+        // 名称口径（ADR-098）：同一个库里按 NAME 配对构件、不看参考号。只读、按需算、不落库。
+        .route("/api/v1/name-diff", get(handlers::name_diff))
         // 任意节点按对比范围折叠的版本表（同一节 ADR 0066 的第三条）：容器「所有子节点」下的时间线只有它能列，
         // 每版附「动了几个最小交付单元」。同样按需算、只活在进程内。
         .route("/api/v1/node/versions", get(handlers::node_versions))
@@ -877,6 +879,11 @@ async fn serve_with_ready(
         .route(
             "/api/v1/datacenter/deletes",
             get(handlers::datacenter_deletes),
+        )
+        // 同一张表按 SITE → ZONE 计数（模型中心「待删除节点」页签，spec §4.14.1）；单元一级仍走上一条。
+        .route(
+            "/api/v1/datacenter/deletes/tree",
+            get(handlers::datacenter_delete_tree),
         )
         .route("/api/v1/dbnums", get(handlers::dbnums))
         .route(

@@ -1,0 +1,33 @@
+-- 登记: 名称口径用例 8a 第 1 腿（变更类型 CT-S1；方案 §9.1） | 语义: 在 EQ-A 下、BOX-A1 之后新建一个名叫 /Copy-of-AIOS-SUITE-BOX-A1 的 BOX
+-- expected_net: cancelled（链：本文件 → name_keyed/copyof_box_2_apply.mac → name_keyed/copyof_box_restore.mac）
+-- ★ TTY 的 COPY 不会自动起名（套件实测：COPY 进来的子件全部无名），所以显式起这个名字（方案 §9.1、#139）。
+-- 预期名称口径: 这个 BOX 不出行（自动命名），计入 skipped.auto_named；/AIOS-SUITE-EQ-A 判修改（多了一个成员）。
+-- 幂等：先清掉 EQ-A 下除 BOX-A1 之外的 BOX（上一次链没走完留下的）。
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-NK-COPYOF-BOX-1-APPLY-ALIVE
+/AIOS-SUITE-EQ-A
+Q REF
+Q NAME
+Q MEMB
+!mm = !!CE.MEMBERS
+DO !b VALUES !mm
+  !!CE = !b
+  IF (!!CE.TYPE EQ 'BOX') THEN
+    !cn = !!CE.NAME
+    IF (NOT (!cn EQ '/AIOS-SUITE-BOX-A1')) THEN
+      DELETE BOX
+    ENDIF
+  ENDIF
+ENDDO
+/AIOS-SUITE-BOX-A1
+NEW BOX XLEN 300 YLEN 300 ZLEN 300
+NAME /Copy-of-AIOS-SUITE-BOX-A1
+POS E 1500 N 0 U 0
+Q REF
+Q NAME
+Q OWNE
+/AIOS-SUITE-EQ-A
+Q MEMB
+SAVEWORK 'AIOS suite name_keyed/copyof_box leg 1: add BOX named Copy-of under EQ-A'
+$P SUITE-NK-COPYOF-BOX-1-APPLY-DONE
+ALPHA LOG END
