@@ -100,10 +100,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y musl-tools cmake clang libclang-dev pkg-config libssl-dev unzip
-          libclang_dir="$(dirname "$(find /usr/lib/llvm-* -name 'libclang.so*' -print -quit)")"
-          echo "LIBCLANG_PATH=${libclang_dir}" >> "$GITHUB_ENV"
-          echo "libclang: ${libclang_dir}"
+          sudo apt-get install -y musl-tools pkg-config libssl-dev unzip
 
       - name: Install protoc
         run: |
@@ -327,8 +324,6 @@ jobs:
       CARGO_BUILD_JOBS: "2"
       RUSTFLAGS: -Z threads=2 -C link-arg=/DEBUG:NONE
       RUST_TOOLCHAIN: nightly-2026-08-02
-      LIBCLANG_PATH: C:\Program Files\LLVM\bin
-      CXXFLAGS: /std:c++17
       PROTOC_ARCHIVE_URL: https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-win64.zip
       PROTOC_ARCHIVE_SHA256: 5d3ff218d7d91eea95f7569bcb5a98f3030f8996d44151279d9772edcff76082
       AIOS_E3D_TEMPLATE_DIR: ${{ github.workspace }}\gen-model\tests\fixtures\e3d-templates

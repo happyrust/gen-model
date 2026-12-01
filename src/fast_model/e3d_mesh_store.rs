@@ -694,7 +694,7 @@ mod tests {
         let solid =
             e3d_model::primitive_instance::canonical_primitive_mesh(PrimitiveMeshKey::BoxV1)
                 .unwrap();
-        crate::fast_model::manifold_csg::manifold_to_plant_mesh(&solid)
+        crate::fast_model::manifold_csg::manifold_to_plant_mesh(&*solid)
     }
 
     #[test]
