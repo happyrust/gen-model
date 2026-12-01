@@ -247,9 +247,10 @@ impl AiosDBManager {
             return self.clear_projected_scope(requested_refno, &[], true).await;
         }
 
+        // 这几步只读查询在一个 SITE 上是几百到上千句：走持久层的大批量版，语句多时分到写道上读。
         let subtree_probe = crate::bench_probe::stage("delete.collect_pe_subtree");
         let mut subtree =
-            crate::data_interface::helper::collect_pe_subtree_refnos(&[requested_refno])
+            crate::data_interface::helper::collect_pe_subtree_refnos_durable(&[requested_refno])
                 .await?
                 .into_iter()
                 .collect::<Vec<_>>();
@@ -258,8 +259,7 @@ impl AiosDBManager {
 
         let unit_types = configured_delivery_unit_types();
         let resolve_probe = crate::bench_probe::stage("delete.resolve_generation_roots");
-        let mut roots = crate::data_interface::generation_root::resolve_generation_roots_on(
-            &SUL_DB,
+        let mut roots = crate::data_interface::generation_root::resolve_generation_roots_durable(
             &subtree,
             &unit_types,
         )
@@ -287,8 +287,8 @@ impl AiosDBManager {
         // 墓碑按根、按同一个 `anc` 删几何行，删完就认不出这些已删构件了。
         let member_scope = [roots.as_slice(), &[requested_refno]].concat();
         let members_probe = crate::bench_probe::stage("delete.deleted_members");
-        let deleted_members = crate::data_interface::helper::deleted_geometry_members_under_on(
-            &SUL_DB,
+        let deleted_members = crate::data_interface::helper::deleted_geometry_members_under_via(
+            crate::data_interface::helper::ReadVia::Durable,
             &member_scope,
         )
         .await
@@ -320,7 +320,7 @@ impl AiosDBManager {
                 .copied()
                 .collect::<std::collections::HashSet<_>>();
             let mut under_members =
-                crate::data_interface::helper::collect_pe_subtree_refnos(&deleted_members)
+                crate::data_interface::helper::collect_pe_subtree_refnos_durable(&deleted_members)
                     .await
                     .map_err(|e| anyhow::anyhow!("collect deleted PE subtree failed: {e}"))?
                     .into_iter()
@@ -569,10 +569,11 @@ impl AiosDBManager {
         requested_refno: RefnoEnum,
         force: bool,
     ) -> anyhow::Result<OnDemandModelResult> {
-        let subtree = crate::data_interface::helper::collect_pe_subtree_refnos(&[requested_refno])
-            .await?
-            .into_iter()
-            .collect::<Vec<_>>();
+        let subtree =
+            crate::data_interface::helper::collect_pe_subtree_refnos_durable(&[requested_refno])
+                .await?
+                .into_iter()
+                .collect::<Vec<_>>();
         self.ensure_model_scope_generated_from_refnos(requested_refno, subtree, force)
             .await
     }
@@ -592,8 +593,7 @@ impl AiosDBManager {
         }
 
         let unit_types = configured_delivery_unit_types();
-        let mut roots = crate::data_interface::generation_root::resolve_generation_roots_on(
-            &SUL_DB,
+        let mut roots = crate::data_interface::generation_root::resolve_generation_roots_durable(
             &subtree,
             &unit_types,
         )
@@ -1819,13 +1819,18 @@ mod tests {
             .0;
 
         let collect_at = body
-            .find("collect_pe_subtree_refnos(&[requested_refno])")
+            .find("collect_pe_subtree_refnos_durable(&[requested_refno])")
             .expect("delete must inspect the exact requested subtree for lock coverage");
         let resolve_at = body
-            .find("resolve_generation_roots_on(")
+            .find("resolve_generation_roots_durable(")
             .expect("delete must resolve every covered generation root");
-        let members_at = body.find("deleted_geometry_members_under_on(").expect(
+        let members_at = body.find("deleted_geometry_members_under_via(").expect(
             "children deleted with the request have no pe_owner edge; only anc still finds them",
+        );
+        // 这三步都读持久层，语句多时分到写道上（`helper::ReadVia::Durable`）：一个 SITE 是几百到上千句。
+        assert!(
+            body.contains("crate::data_interface::helper::ReadVia::Durable,"),
+            "找已删成员也走持久层的大批量读: {body}"
         );
         let lock_at = body
             .find("let _removal = projection_removal::remove_subtree(")
@@ -1849,14 +1854,14 @@ mod tests {
         );
         // 请求节点的子树只收一遍（解根之前那一次），清理时接着用；已删成员名下的另外展开再并进来。
         assert_eq!(
-            body.matches("collect_pe_subtree_refnos(&[requested_refno])")
+            body.matches("collect_pe_subtree_refnos_durable(&[requested_refno])")
                 .count(),
             1,
             "the requested subtree is walked once and reused by the cleanup: {body}"
         );
         assert!(
             body.contains("let mut cleanup = subtree.clone();")
-                && body.contains("collect_pe_subtree_refnos(&deleted_members)")
+                && body.contains("collect_pe_subtree_refnos_durable(&deleted_members)")
                 && body.contains("cleanup.extend(under_members);"),
             "the cleanup scope is the requested subtree plus the subtrees of the deleted members found under it and its roots: {body}"
         );
