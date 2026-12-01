@@ -83,6 +83,8 @@ pub mod paths {
     pub const PROJECT: &str = "/v1/project";
     /// `?dbnum=<库号>&noun=&q=&start=&limit=`；免令牌模式也要令牌。
     pub const PROJECT_ELEMENTS: &str = "/v1/project/elements";
+    /// `?dbnum=<库号>&a=&b=&from=&refno=&category=&unchanged=&rows=&limit=&cursor=`：名称口径（gen-model ADR-098）。
+    pub const NAME_DIFF: &str = "/v1/name-diff";
     pub const CONFIG: &str = "/v1/config";
     pub const CONFIG_PROJECT: &str = "/v1/config/project";
     /// `?path=<路径>`
@@ -252,6 +254,9 @@ pub mod fixtures {
     pub const PROJECT_META: &str = include_str!("../tests/fixtures/project-meta.json");
     /// SYST 的 USER 一页（两行，共 4 行），口令已隐去。
     pub const PROJECT_ELEMENTS: &str = include_str!("../tests/fixtures/project-elements.json");
+    /// 8000 库一批增量（会话 787 → 788）按名称口径的结果：一条支管整条删后同名重建（未修改、换号）、一个成员重建时改了尺寸、
+    /// 一台设备改名（旧名删除、新名新增）。
+    pub const NAME_DIFF: &str = include_str!("../tests/fixtures/name-diff.json");
 }
 
 /// 把应答体解析成某个类型（客户端用；失败时的文字可以直接显示）。

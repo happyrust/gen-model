@@ -1,0 +1,15 @@
+-- 登记: 名称口径用例 6 的 restore | 语义: 把 EQ-A 的 FUNC 清回没设过的样子
+-- expected_net: modified | apply 搭档: name_keyed/eqa_func_apply.mac
+-- ★ `FUNC UNSET` 这一句在 TTY 上没有试过（#139 V7）：首跑先经入口 -DryRun 走一遍；不认就改成写回一个固定基线值，
+--   并在 setup 里补同一个基线值（照 T3 的 EQ-CP：setup 里先写 'AIOS T3 func base'）。
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-NK-EQA-FUNC-RESTORE-ALIVE
+/AIOS-SUITE-EQ-A
+Q REF
+Q NAME
+Q FUNC
+FUNC UNSET
+Q FUNC
+SAVEWORK 'AIOS suite name_keyed/eqa_func restore: EQ-A FUNC unset'
+$P SUITE-NK-EQA-FUNC-RESTORE-DONE
+ALPHA LOG END

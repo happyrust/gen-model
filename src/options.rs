@@ -47,6 +47,12 @@ pub struct DbOptionExt {
     #[serde(default)]
     pub append_delivery_unit_types: Option<Vec<String>>,
 
+    /// 名称口径（ADR-098）的自动命名前缀：名称以其中之一开头的不算真实名字。`{n}` 匹配一个或多个数字，
+    /// 其余逐字、区分大小写。未配置或为空时用缺省
+    /// [`crate::fast_model::name_diff::DEFAULT_AUTO_NAME_PREFIXES`]（`/Copy-of-`、`/Copy-({n})-of-`）。
+    #[serde(default)]
+    pub name_keyed_auto_name_prefixes: Option<Vec<String>>,
+
     /// Web 服务（REST + WebSocket）监听地址，如 `0.0.0.0:8020`。
     /// 未配置或留空时兼容使用 [`DbOption::server_release_ip`]；后者也为空时只监听
     /// `127.0.0.1:9099`，服务不会因缺少新键而静默退出。
@@ -580,6 +586,7 @@ impl From<DbOption> for DbOptionExt {
             http_port: None,
             delivery_unit_types: None,
             append_delivery_unit_types: None,
+            name_keyed_auto_name_prefixes: None,
             http_api_addr: None,
             http_public_addr: None,
             http_api_cors: None,
@@ -660,6 +667,8 @@ struct DbOptionExtFields {
     delivery_unit_types: Option<Vec<String>>,
     #[serde(default)]
     append_delivery_unit_types: Option<Vec<String>>,
+    #[serde(default)]
+    name_keyed_auto_name_prefixes: Option<Vec<String>>,
     #[serde(default)]
     http_api_addr: Option<String>,
     #[serde(default)]
@@ -1049,6 +1058,7 @@ pub fn get_db_option_ext() -> DbOptionExt {
         http_port: ext.http_port,
         delivery_unit_types: ext.delivery_unit_types.clone(),
         append_delivery_unit_types: ext.append_delivery_unit_types.clone(),
+        name_keyed_auto_name_prefixes: ext.name_keyed_auto_name_prefixes.clone(),
         http_api_addr: ext.http_api_addr.clone(),
         http_public_addr: ext.http_public_addr.clone(),
         http_api_cors: ext.http_api_cors.clone(),

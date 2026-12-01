@@ -47,9 +47,9 @@ export interface LiveCompBadge {
 }
 
 export const CHANGELOG_TABS: readonly ChangelogCompTab[] = [
-  { id: 'all', label: '全部组件', latestVersion: '20261130-r12' },
-  { id: 'deploy-dash', label: '部署面板', latestVersion: '0.1.9' },
-  { id: 'backend', label: '后端 aios-database', latestVersion: '0.1.57' },
+  { id: 'all', label: '全部组件', latestVersion: '20261202-r15' },
+  { id: 'deploy-dash', label: '部署面板', latestVersion: '0.1.10' },
+  { id: 'backend', label: '后端 aios-database', latestVersion: '0.1.58' },
   { id: 'stack', label: '部署入口 stack', latestVersion: '0.5.1' },
   { id: 'frontend', label: '前端 plant3d-web', latestVersion: '0.2.13' },
   { id: 'plant-ui', label: '三维端 plant-ui', latestVersion: '0.1.20' },
@@ -57,6 +57,32 @@ export const CHANGELOG_TABS: readonly ChangelogCompTab[] = [
 ];
 
 export const CHANGELOG_RELEASES: readonly ChangelogRelease[] = [
+  {
+    id: '2026-12-02-r15',
+    date: '2026-12-02',
+    headline: '名称口径接入提资读取清单跳过纯元数据（#135/#136），部署面板「按名称」筛选增强',
+    tag: '20261202-0.1.58-r15',
+    sections: [
+      {
+        comp: 'deploy-dash',
+        compLabel: '部署面板与代理 (deploy-dash / web-vue)',
+        version: '0.1.10 (Web 0.3.2)',
+        items: [
+          '「增量任务 → 按名称」新增规则口径提示行 `#qn-rules`，实时展示后端提资读取清单状态（`pure_metadata: manifest` 与 `happyrust/rs-server@commit`）或仅跳过时间戳提示。',
+          '「增量任务 → 按名称」新增本页关键字过滤框（按名称、类型、参考号、所属单元、变化摘要过滤）、`仅换号` 快捷开关与当前页匹配计数，可跨类别芯片切换保留过滤。'
+        ]
+      },
+      {
+        comp: 'backend',
+        compLabel: '后端 (aios-database / gen-model)',
+        version: '0.1.58',
+        items: [
+          '接入 rs-server 提资读取清单（`PureMetadata::manifest()`，#136）：仅修改非几何、非提资的纯元数据属性（如 `FUNC`）在 `name_diff` 中判为未修改，改 `DESC` 等提资字段仍判为修改。',
+          '对齐纯 Rust CSG 内核（manifold-rust，ADR-113）与主线最新几何修复，无外置 C++ / libclang 依赖。'
+        ]
+      }
+    ]
+  },
   {
     id: '2026-11-30-r12',
     date: '2026-11-30',
@@ -215,8 +241,8 @@ export function extractLiveBadges(st: StatusSnapshotLike | null | undefined): Li
   const stackVer = cleanVer(st?.stack?.version);
 
   const rows: Array<{ comp: Exclude<ChangelogCompId, 'all'>; label: string; current: string; latest: string }> = [
-    { comp: 'deploy-dash', label: '面板代理', current: agentVer, latest: '0.1.9' },
-    { comp: 'backend', label: '后端', current: beVer, latest: '0.1.57' },
+    { comp: 'deploy-dash', label: '面板代理', current: agentVer, latest: '0.1.10' },
+    { comp: 'backend', label: '后端', current: beVer, latest: '0.1.58' },
     { comp: 'stack', label: 'stack 入口', current: stackVer, latest: '0.5.1' },
     { comp: 'frontend', label: '前端', current: feVer, latest: '0.2.13' },
     { comp: 'plant-ui', label: 'plant-ui', current: st ? '随包内嵌' : '', latest: '0.1.20' },
