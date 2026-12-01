@@ -1,5 +1,5 @@
 //! ADR-030 Phase 2：按 libgm `gm_CreateBox` / `gm_CreateCylinder` / `gm_CreateExtrusion`
-//! 语义用 manifold-csg 出 `PlantMesh`。
+//! 语义用 CSG 内核（e3d-model 的 `e3d_model::csg`，ADR-112）出 `PlantMesh`。
 //!
 //! 箱与柱走 **单位几何**（与 aios-core `BOX_SHAPE` / `CYLINDER_SHAPE` 同一信封）：
 //! 边长 1 的中心立方、半径 0.5 高 1 的圆柱。尺寸进实例变换，不烤进网格。
@@ -21,7 +21,7 @@ use aios_core::prim_geo::wire::CurveType;
 use aios_core::shape::pdms_shape::{BrepShapeTrait, PlantMesh, VerifiedShape};
 use anyhow::anyhow;
 use cavalier_contours::polyline::PlineSource;
-use manifold_csg::{CrossSection, FillRule, Manifold};
+use e3d_model::csg::{CrossSection, FillRule, Manifold};
 
 /// 相邻点近于这个距离就并成一个点（PDMS 单位 mm，与 `sweep_mesh::POS_EPS` 同一口径）。
 const POS_EPS: f64 = 1e-4;
