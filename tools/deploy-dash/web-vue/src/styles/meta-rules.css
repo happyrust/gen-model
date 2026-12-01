@@ -3,7 +3,7 @@
 .mr-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius);background:var(--soft)}
 .mr-bar-grow{flex:1 1 220px;min-width:180px}
 .mr-bar .tag-pill{max-width:none}
-.mr-select{height:30px;font-size:12px;max-width:280px}
+.mr-select{height:30px;font-size:12px}
 .mr-form{display:flex;flex-wrap:wrap;align-items:flex-end;gap:8px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius);background:var(--page)}
 .mr-field{display:flex;flex-direction:column;gap:3px;min-width:120px}
 .mr-field label{font-size:11px;color:var(--muted)}

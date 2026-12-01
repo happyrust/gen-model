@@ -66,7 +66,7 @@ async function submitCopy(): Promise<void> {
           <select id="mr-copy-set-select" v-model="sourceSetId">
             <option v-if="!sourceSets.length" value="">（该站点暂无可读规则库）</option>
             <option v-for="r in sourceSets" :key="r.meta.id" :value="r.meta.id">
-              {{ r.meta.name }} (rev {{ r.meta.revision }} · {{ r.classCount }} 类 / {{ r.dnCount }} 口径)
+              {{ r.meta.name }} (rev {{ r.meta.revision }} · {{ r.classCount }} 类 / {{ r.dnCount }} 口径 / {{ r.dqMaterialCount ?? 0 }} 电气材料)
             </option>
           </select>
         </div>
