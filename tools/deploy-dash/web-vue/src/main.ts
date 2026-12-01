@@ -9,6 +9,7 @@ import './styles/collab.css';
 // 新页面自己的样式（数据管理页 ADR-109、项目管理页 ADR-108）：手写，不从旧分片生成，排在照搬的三份后面
 import './styles/data.css';
 import './styles/project.css';
+import './styles/meta-rules.css';
 
 const app = createApp(App);
 app.use(createPinia());
