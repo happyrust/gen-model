@@ -1639,7 +1639,49 @@ fn return_cache(pool: &CachePool, cache: CatalogueMeshCache) {
         .push(cache);
 }
 
-/// The roots of one production run, and the sliding window that keeps their
+/// 环境变量名：生成可以跑在组装前面多远（[`run_ahead`]）。
+pub const RUN_AHEAD_ELEMENTS_ENV: &str = "AIOS_MODEL_RUN_AHEAD_ELEMENTS";
+
+/// 缺省的领先预算 = 切片元素预算（`model_memory_slice_elements`）的这么多倍。
+///
+/// 等着被取走的是烘焙之后的根（[`BakedSnapshot`]：网格已经在盘上，手里只剩 id、盒和变换，一件几百字节），
+/// 四片的量是几十 MB；`Manifold` 实体只活在正在算的那几根里，那一头由 worker 数管着。
+const RUN_AHEAD_SLICES: usize = 4;
+
+/// How far generation may run ahead of the assembler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunAhead {
+    /// The original window: a worker may start a root at most this many roots
+    /// past the last one the assembler took.  Kept as the rollback
+    /// (`AIOS_MODEL_RUN_AHEAD_ELEMENTS=0`).
+    Roots(usize),
+    /// Finished roots the assembler has not taken yet may hold at most this
+    /// many generated elements between them.
+    Elements(usize),
+}
+
+/// 取值规则：没设、空白、认不出的值 → 切片元素预算的 [`RUN_AHEAD_SLICES`] 倍；`0` → 回到按根数的老窗口
+/// （`roots_window` 根，回退开关）；别的数就是元素预算本身。
+fn run_ahead_from(raw: Option<&str>, slice_elements: usize, roots_window: usize) -> RunAhead {
+    match raw
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .and_then(|raw| raw.parse::<usize>().ok())
+    {
+        Some(0) => RunAhead::Roots(roots_window.max(1)),
+        Some(elements) => RunAhead::Elements(elements),
+        None => RunAhead::Elements(slice_elements.max(1).saturating_mul(RUN_AHEAD_SLICES)),
+    }
+}
+
+/// 这一次生产的领先预算。环境变量进程启动后读一次；切片预算与 cohort 宽度每次现读（配置可以热改）。
+fn run_ahead(slice_elements: usize, roots_window: usize) -> RunAhead {
+    static RAW: OnceLock<Option<String>> = OnceLock::new();
+    let raw = RAW.get_or_init(|| std::env::var(RUN_AHEAD_ELEMENTS_ENV).ok());
+    run_ahead_from(raw.as_deref(), slice_elements, roots_window)
+}
+
+/// The roots of one production run, and the run-ahead budget that keeps their
 /// generated geometry bounded.
 ///
 /// Workers claim by index and write back **into their own slot**; the assembler
@@ -1647,30 +1689,69 @@ fn return_cache(pool: &CachePool, cache: CatalogueMeshCache) {
 /// what makes slice boundaries and the `Required` verdict reproducible, and it
 /// is why `geometry_workers = 1` replays the old sequential run exactly.
 ///
-/// The window is what replaces a per-cohort barrier.  Waiting for a whole
+/// The budget is what replaces a per-cohort barrier.  Waiting for a whole
 /// cohort to finish before starting the next one costs the slowest root of
-/// every cohort, and geometry load is long-tailed; here a worker may run up to
-/// `window` roots ahead of the last one the assembler took, so only the head of
-/// the line can stall anyone.
+/// every cohort, and geometry load is long-tailed.  A fixed window of roots
+/// has the same disease in a milder form: with 16 roots of run-ahead, one slow
+/// root at the head of the line idles every other worker as soon as the 15
+/// behind it are done (7997's largest SITE held 5.6 of 16 permits on average).
+/// So the bound is on what the run-ahead actually costs — the elements parked
+/// in finished roots the assembler has not taken yet ([`RunAhead::Elements`]) —
+/// and a slow head only stalls the others once that much has piled up behind
+/// it.
 struct RootQueue {
     roots: Vec<RefNo>,
     /// Next index a worker may claim.
     next: std::sync::atomic::AtomicUsize,
     /// How many roots the assembler has taken off the front.
     committed: std::sync::atomic::AtomicUsize,
-    window: usize,
+    run_ahead: RunAhead,
+    /// Elements held by finished roots the assembler has not taken yet.  Only
+    /// written under the `slots` lock, so a slot and its weight move together.
+    parked: std::sync::atomic::AtomicUsize,
+    /// The assembler is gone ([`AbandonOnDrop`]): nobody will take another root.
+    abandoned: std::sync::atomic::AtomicBool,
     slots: std::sync::Mutex<Vec<Option<anyhow::Result<BakedSnapshot>>>>,
+    /// Wakes the assembler whenever a root lands in its slot, not only when a
+    /// worker runs out of roots to claim: the sooner the head is taken, the
+    /// sooner its slice goes downstream and its weight leaves the budget.
+    landed: tokio::sync::Notify,
 }
 
 impl RootQueue {
-    fn new(roots: Vec<RefNo>, window: usize) -> Self {
+    fn new(roots: Vec<RefNo>, run_ahead: RunAhead) -> Self {
         let slots = std::sync::Mutex::new((0..roots.len()).map(|_| None).collect());
         Self {
             roots,
             next: std::sync::atomic::AtomicUsize::new(0),
             committed: std::sync::atomic::AtomicUsize::new(0),
-            window,
+            run_ahead,
+            parked: std::sync::atomic::AtomicUsize::new(0),
+            abandoned: std::sync::atomic::AtomicBool::new(false),
             slots,
+            landed: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// What a finished root weighs against the run-ahead budget: its generated
+    /// elements, and never less than one — a run of empty or failed roots must
+    /// still fill the budget when nobody is taking them.
+    fn weight(outcome: &anyhow::Result<BakedSnapshot>) -> usize {
+        outcome
+            .as_ref()
+            .map_or(1, |snapshot| snapshot.elements.len().max(1))
+    }
+
+    /// One past the last index a worker may start right now.
+    fn ceiling(&self) -> usize {
+        use std::sync::atomic::Ordering::Acquire;
+        if self.abandoned.load(Acquire) {
+            return 0;
+        }
+        match self.run_ahead {
+            RunAhead::Roots(window) => self.roots.len().min(self.committed.load(Acquire) + window),
+            RunAhead::Elements(budget) if self.parked.load(Acquire) < budget => self.roots.len(),
+            RunAhead::Elements(_) => 0,
         }
     }
 
@@ -1678,25 +1759,17 @@ impl RootQueue {
     /// it to decide how many workers to keep resident.
     fn claimable(&self) -> usize {
         let next = self.next.load(std::sync::atomic::Ordering::Acquire);
-        let ceiling = self
-            .roots
-            .len()
-            .min(self.committed.load(std::sync::atomic::Ordering::Acquire) + self.window);
-        ceiling.saturating_sub(next)
+        self.ceiling().saturating_sub(next)
     }
 
-    /// Claim the next root, or `None` when the run is done or the window is
-    /// full.  Returning `None` is how a worker hands its permit back rather
+    /// Claim the next root, or `None` when the run is done or the budget is
+    /// spent.  Returning `None` is how a worker hands its permit back rather
     /// than waiting on the assembler: a permit holder that waits is exactly the
     /// capacity inversion ADR-052 opens with.
     fn claim(&self) -> Option<(usize, RefNo)> {
         let mut next = self.next.load(std::sync::atomic::Ordering::Acquire);
         loop {
-            let ceiling = self
-                .roots
-                .len()
-                .min(self.committed.load(std::sync::atomic::Ordering::Acquire) + self.window);
-            if next >= ceiling {
+            if next >= self.ceiling() {
                 return None;
             }
             match self.next.compare_exchange_weak(
@@ -1712,33 +1785,59 @@ impl RootQueue {
     }
 
     fn store(&self, slot: usize, outcome: anyhow::Result<BakedSnapshot>) {
-        self.slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)[slot] = Some(outcome);
+        let weight = Self::weight(&outcome);
+        {
+            let mut slots = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slots[slot] = Some(outcome);
+            self.parked
+                .fetch_add(weight, std::sync::atomic::Ordering::Release);
+        }
+        self.landed.notify_one();
     }
 
     /// Take the next root in source order, if its worker has finished.  Taking
-    /// it is also what slides the window forward.
+    /// it is also what gives its weight back to the budget (and, under
+    /// [`RunAhead::Roots`], what slides the window forward).
     fn take_ready(&self) -> Option<(RefNo, anyhow::Result<BakedSnapshot>)> {
         let committed = self.committed.load(std::sync::atomic::Ordering::Acquire);
-        let outcome = self
-            .slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_mut(committed)?
-            .take()?;
+        let outcome = {
+            let mut slots = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let outcome = slots.get_mut(committed)?.take()?;
+            self.parked
+                .fetch_sub(Self::weight(&outcome), std::sync::atomic::Ordering::Release);
+            outcome
+        };
         self.committed
             .store(committed + 1, std::sync::atomic::Ordering::Release);
         Some((self.roots[committed], outcome))
     }
 }
 
+/// Tells the workers of a run that its assembler is gone — it returned early
+/// (a `Required` failure, a closed consumer) or was dropped mid-await — so they
+/// stop at their next claim instead of generating into slots nobody will take.
+struct AbandonOnDrop(Arc<RootQueue>);
+
+impl Drop for AbandonOnDrop {
+    fn drop(&mut self) {
+        self.0
+            .abandoned
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// One resident worker: one permit, one catalogue cache, and a loop that keeps
-/// claiming until the run is done or the window is full.
+/// claiming until the run is done or the run-ahead budget is spent.
 ///
 /// Dropping the returned future does not cancel the closure — a synchronous CPU
-/// segment cannot be interrupted.  An abandoned worker stops on its own within
-/// at most `window` roots, because nothing is advancing `committed` any more.
+/// segment cannot be interrupted.  An abandoned worker stops at its next claim:
+/// the assembler's [`AbandonOnDrop`] closes the queue on its way out.
 fn spawn_generation_worker(
     set: Arc<DbSet>,
     index: Arc<SourceIndex>,
@@ -2860,17 +2959,23 @@ impl E3dModelService {
     /// the atomic publication unit.
     ///
     /// Generation runs continuously: `min(quota, claimable)` resident workers
-    /// keep claiming roots off a shared queue, and may run up to
-    /// `model_regen_execution_group` roots ahead of the last one folded into a
-    /// slice.  That run-ahead is what decouples generation from publication —
-    /// the workers do not stop at every cohort boundary waiting for the slowest
-    /// root in it — and it is also the memory bound: the peak is one window of
-    /// generated roots plus the partial slice.  Under parallel workers the
-    /// element budget can only seal *publication* slices, not cap the in-flight
-    /// set: N workers means N roots being built no matter what the budget says.
-    /// Projects whose roots are unusually fat should lower
-    /// `model_regen_execution_group`, which narrows the window and the cohort
-    /// together.
+    /// keep claiming roots off a shared queue, and may run ahead of the last
+    /// root folded into a slice until the finished roots waiting to be taken
+    /// hold [`run_ahead`] elements between them (four slices' worth unless
+    /// `AIOS_MODEL_RUN_AHEAD_ELEMENTS` says otherwise).  That run-ahead is what
+    /// decouples generation from publication — the workers do not stop at every
+    /// cohort boundary waiting for the slowest root in it, nor behind one slow
+    /// root at the head of the line — and it is also the memory bound: the peak
+    /// is one run-ahead budget of baked roots, plus the roots being built, plus
+    /// the partial slice.  Under parallel workers neither budget caps the
+    /// in-flight set: N workers means N roots being built no matter what the
+    /// budgets say, and each of them still lands after the budget is spent.
+    /// `AIOS_MODEL_RUN_AHEAD_ELEMENTS=0` restores the fixed window of
+    /// `model_regen_execution_group` roots.
+    ///
+    /// The assembler wakes on every finished root, not only when a worker runs
+    /// out of roots to claim: a slice is sealed and handed downstream as soon
+    /// as its last root lands, while the workers keep going.
     ///
     /// The producer takes no `db_generation_lock`: reading the source file and
     /// evaluating geometry touches neither the projection store nor the root
@@ -2900,13 +3005,17 @@ impl E3dModelService {
         // evaluating inside that mutex is the convoy ADR-052 opens with — and
         // the pool outlives the waves so the window is the whole run.
         let caches = CachePool::default();
-        let queue = Arc::new(RootQueue::new(roots, root_budget));
+        let queue = Arc::new(RootQueue::new(
+            roots,
+            run_ahead(element_budget, root_budget),
+        ));
+        let _abandon = AbandonOnDrop(queue.clone());
         let mut workers = futures::stream::FuturesUnordered::new();
         let mut slice = MemorySlice::default();
         loop {
-            // Top the pool back up: a worker that hit the window returned its
-            // permit rather than sit on it, so it has to be re-launched once
-            // the assembler slid the window forward.
+            // Top the pool back up: a worker that found the budget spent
+            // returned its permit rather than sit on it, so it has to be
+            // re-launched once the assembler took roots off the front.
             let wanted = crate::fast_model::concurrency::resident_workers(queue.claimable());
             while workers.len() < wanted {
                 workers.push(spawn_generation_worker(
@@ -2918,12 +3027,24 @@ impl E3dModelService {
                     rooms.clone(),
                 ));
             }
-            let waiting = crate::bench_probe::span("gen.wait_worker");
-            let Some(finished) = futures::StreamExt::next(&mut workers).await else {
+            // Nothing left to claim and nobody running: every root has landed
+            // and the drain below took them all on the previous turn.  (A
+            // worker that has finished but was not reaped yet still counts as
+            // running here, so its last root cannot be left behind.)
+            if workers.is_empty() {
                 break;
-            };
+            }
+            let waiting = crate::bench_probe::span("gen.wait_worker");
+            tokio::select! {
+                biased;
+                finished = futures::StreamExt::next(&mut workers) => {
+                    if let Some(finished) = finished {
+                        finished?;
+                    }
+                }
+                () = queue.landed.notified() => {}
+            }
             drop(waiting);
-            finished?;
             while let Some((root, outcome)) = queue.take_ready() {
                 // A root that cannot be read or evaluated is one dead letter,
                 // not a reason to drop the whole page: a single permanently
@@ -12461,11 +12582,12 @@ mod tests {
 
     /// 窗口是「无栏并行」与「内存有界」之间那根绳子：worker 最多跑在装配端前面
     /// 一个窗口，再多就得先把许可还回去（攥着许可等装配端正是 ADR-052 开篇那个
-    /// 容量倒置）。
+    /// 容量倒置）。这一条钉的是按根数的老窗口（`AIOS_MODEL_RUN_AHEAD_ELEMENTS=0` 的回退档）；
+    /// 缺省的按元素预算那一档见 `a_slow_head_stalls_the_others_only_once_the_element_budget_has_piled_up`。
     #[test]
     fn the_generation_window_bounds_how_far_workers_may_run_ahead() {
         let roots = (0..5).map(|index| RefNo::new(7, index)).collect::<Vec<_>>();
-        let queue = RootQueue::new(roots.clone(), 2);
+        let queue = RootQueue::new(roots.clone(), RunAhead::Roots(2));
 
         assert_eq!(queue.claimable(), 2);
         assert_eq!(queue.claim(), Some((0, roots[0])));
@@ -12489,7 +12611,7 @@ mod tests {
     #[test]
     fn finished_roots_are_assembled_in_source_order_not_completion_order() {
         let roots = (0..4).map(|index| RefNo::new(9, index)).collect::<Vec<_>>();
-        let queue = RootQueue::new(roots.clone(), 4);
+        let queue = RootQueue::new(roots.clone(), RunAhead::Elements(100));
         for _ in 0..4 {
             queue.claim().expect("窗口容得下全部四根");
         }
@@ -12553,6 +12675,159 @@ mod tests {
             lines: Vec::new(),
             lod1: Default::default(),
         }
+    }
+
+    fn queue_of(roots: u32, run_ahead: RunAhead) -> RootQueue {
+        RootQueue::new(
+            (0..roots).map(|index| RefNo::new(7, index)).collect(),
+            run_ahead,
+        )
+    }
+
+    /// 领先预算的取值：缺省是切片元素预算的四倍；`0` 回到按根数的老窗口（回退开关）；别的数就是预算本身。
+    #[test]
+    fn run_ahead_defaults_to_four_slices_and_zero_restores_the_root_window() {
+        assert_eq!(RUN_AHEAD_ELEMENTS_ENV, "AIOS_MODEL_RUN_AHEAD_ELEMENTS");
+        for unset in [None, Some(""), Some("  "), Some("many"), Some("-1")] {
+            assert_eq!(
+                run_ahead_from(unset, 8000, 16),
+                RunAhead::Elements(32_000),
+                "{unset:?}"
+            );
+        }
+        assert_eq!(run_ahead_from(Some("0"), 8000, 16), RunAhead::Roots(16));
+        assert_eq!(run_ahead_from(Some(" 0 "), 8000, 0), RunAhead::Roots(1));
+        assert_eq!(
+            run_ahead_from(Some("500"), 8000, 16),
+            RunAhead::Elements(500)
+        );
+        assert_eq!(run_ahead_from(None, 0, 16), RunAhead::Elements(4));
+    }
+
+    /// 队头那一根慢：按根数的老窗口领先满了就一根都不让领；按元素预算，后面的照领，
+    /// 直到算完没取走的攒够预算才停——取走一根、腾出份量，又能领。
+    #[test]
+    fn a_slow_head_stalls_the_others_only_once_the_element_budget_has_piled_up() {
+        let by_roots = queue_of(6, RunAhead::Roots(2));
+        assert_eq!(by_roots.claimable(), 2);
+        assert_eq!(by_roots.claim().map(|(slot, _)| slot), Some(0));
+        assert_eq!(by_roots.claim().map(|(slot, _)| slot), Some(1));
+        by_roots.store(1, Ok(snapshot_with_elements(1)));
+        assert!(
+            by_roots.claim().is_none(),
+            "队头没取走，窗口不动：第二根早算完了也白搭"
+        );
+        assert_eq!(by_roots.claimable(), 0);
+
+        let queue = queue_of(6, RunAhead::Elements(10));
+        assert_eq!(queue.claimable(), 6, "预算没花：剩下的根都可以领");
+        for slot in 0..3 {
+            assert_eq!(queue.claim().map(|(slot, _)| slot), Some(slot));
+        }
+        // 队头（0）还在算；1 和 2 先算完。
+        queue.store(1, Ok(snapshot_with_elements(4)));
+        assert_eq!(
+            queue.claim().map(|(slot, _)| slot),
+            Some(3),
+            "攒了 4 件，没到 10"
+        );
+        queue.store(2, Ok(snapshot_with_elements(6)));
+        assert!(queue.claim().is_none(), "攒够 10 件：不再领");
+        assert_eq!(queue.claimable(), 0);
+        assert!(
+            queue.take_ready().is_none(),
+            "队头没算完，按源顺序一根都取不走"
+        );
+
+        // 队头落槽：它自己也算份量（11 件），取走它（剩 10）还不够，再取走 1 号（剩 6）才又能领。
+        queue.store(0, Ok(snapshot_with_elements(1)));
+        assert_eq!(
+            queue.take_ready().map(|(root, _)| root),
+            Some(RefNo::new(7, 0))
+        );
+        assert!(queue.claim().is_none());
+        assert_eq!(
+            queue.take_ready().map(|(root, _)| root),
+            Some(RefNo::new(7, 1))
+        );
+        assert_eq!(queue.claimable(), 2);
+        assert_eq!(queue.claim().map(|(slot, _)| slot), Some(4));
+        // 按源顺序：2 号在，3 号还没落槽，取到 2 号为止。
+        assert_eq!(
+            queue.take_ready().map(|(root, _)| root),
+            Some(RefNo::new(7, 2))
+        );
+        assert!(queue.take_ready().is_none());
+        assert_eq!(queue.parked.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    /// 空根和算失败的根各算一件：没人取的时候，一串空根也得把预算顶满，不然被丢下的 worker 会一路领到底。
+    #[test]
+    fn empty_and_failed_roots_still_weigh_one_against_the_budget() {
+        let queue = queue_of(5, RunAhead::Elements(2));
+        for slot in 0..2 {
+            assert_eq!(queue.claim().map(|(slot, _)| slot), Some(slot));
+        }
+        queue.store(0, Ok(snapshot_with_elements(0)));
+        assert_eq!(queue.claim().map(|(slot, _)| slot), Some(2));
+        queue.store(1, Err(anyhow::anyhow!("boom")));
+        assert!(queue.claim().is_none(), "一个空根加一个失败的根 = 2 件");
+        assert!(queue.take_ready().expect("the empty root").1.is_ok());
+        assert!(queue.take_ready().expect("the failed root").1.is_err());
+        assert_eq!(queue.parked.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert_eq!(queue.claim().map(|(slot, _)| slot), Some(3));
+    }
+
+    /// 组装的那一头走了（提前返回或被丢弃）：worker 下一次来领就领不到，不再往没人取的槽里算。
+    #[test]
+    fn an_abandoned_queue_hands_out_no_more_roots() {
+        for run_ahead in [RunAhead::Roots(4), RunAhead::Elements(100)] {
+            let queue = Arc::new(queue_of(8, run_ahead));
+            let abandon = AbandonOnDrop(queue.clone());
+            assert_eq!(queue.claim().map(|(slot, _)| slot), Some(0));
+            drop(abandon);
+            assert!(queue.claim().is_none(), "{run_ahead:?}");
+            assert_eq!(queue.claimable(), 0, "{run_ahead:?}");
+        }
+    }
+
+    /// 每落一根就给组装的那一头留一次叫醒：它当时没在等（正忙着往下游交片）也不丢。
+    #[tokio::test]
+    async fn every_landing_leaves_a_wake_up_for_the_assembler() {
+        let queue = queue_of(2, RunAhead::Elements(100));
+        queue.claim();
+        queue.store(0, Ok(snapshot_with_elements(1)));
+        tokio::time::timeout(std::time::Duration::from_secs(5), queue.landed.notified())
+            .await
+            .expect("落槽在先、等在后，也等得到");
+    }
+
+    /// 源码钉：组装循环每落一根就醒（不是等到有 worker 领不到根退出才醒），醒了先取走按源顺序排在前头的；
+    /// 「没人在算、也没根可领」才收尾；组装的那一头一走，队列就关。
+    #[test]
+    fn the_assembler_wakes_on_every_landing_and_closes_the_queue_on_its_way_out() {
+        let source = service_source();
+        let producer = memory_producer_body(&source);
+        let abandon = producer
+            .find("let _abandon = AbandonOnDrop(queue.clone());")
+            .expect("队列建好就挂上收尾");
+        let done = producer
+            .find("if workers.is_empty() {\n                break;")
+            .expect("没人在算才收尾");
+        let wake = producer
+            .find("() = queue.landed.notified() => {}")
+            .expect("每落一根就醒");
+        let drain = producer
+            .find("while let Some((root, outcome)) = queue.take_ready() {")
+            .expect("醒了就取");
+        assert!(
+            abandon < done && done < wake && wake < drain,
+            "{abandon} {done} {wake} {drain}"
+        );
+        assert!(
+            producer.contains("run_ahead(element_budget, root_budget)"),
+            "领先预算从切片元素预算与 cohort 宽度派生"
+        );
     }
 
     /// 一页 100 根就是 100 份同一张 owner 表同时在内存里，而拼记录读的一直是批自己
