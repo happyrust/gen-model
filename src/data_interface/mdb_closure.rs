@@ -53,6 +53,8 @@ pub struct MdbDeclaration {
     /// CURD 里没能落成成员的声明数（`UnboundDeclaration::undecoded`）。非零 = `databases` 不是 MDB 的
     /// 全部成员，见 `MdbMembership::declaration_complete`。
     pub undecoded: usize,
+    /// 文件号与库号不同的库：库号 → 文件号（`FINO`）。库文件名里的数是文件号，绑定用它。
+    pub file_numbers: std::collections::BTreeMap<u32, u32>,
 }
 
 impl MdbDeclaration {
@@ -167,6 +169,7 @@ pub fn reload_declaration(
         access: read.access,
         problems: read.problems,
         undecoded: read.undecoded,
+        file_numbers: read.file_numbers,
     }))
 }
 
@@ -194,6 +197,7 @@ pub fn seed_declaration(project: &str, mdb: &str, entries: &[(Option<&str>, u32,
         access: Default::default(),
         problems: Vec::new(),
         undecoded: 0,
+        file_numbers: Default::default(),
     });
 }
 
