@@ -324,7 +324,7 @@ async fn main() -> anyhow::Result<()> {
             element.primitive_instance.as_ref()
         {
             let canonical = canonical_primitive_mesh(instance.key)?;
-            let mesh = aios_database::fast_model::manifold_csg::manifold_to_plant_mesh(&canonical);
+            let mesh = aios_database::fast_model::manifold_csg::manifold_to_plant_mesh(&*canonical);
             let mesh_id = shared_mesh_identity(instance.key, &mesh);
             let mesh_path = args.mesh_dir.join(format!("{mesh_id}.mesh"));
             if written_shared_meshes.insert(mesh_id.clone()) {
@@ -477,7 +477,7 @@ mod tests {
 
     fn box_mesh() -> PlantMesh {
         let canonical = canonical_primitive_mesh(PrimitiveMeshKey::BoxV1).unwrap();
-        aios_database::fast_model::manifold_csg::manifold_to_plant_mesh(&canonical)
+        aios_database::fast_model::manifold_csg::manifold_to_plant_mesh(&*canonical)
     }
 
     #[test]
