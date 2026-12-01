@@ -391,6 +391,17 @@ pub(crate) fn render_stray_room_generation(dbnum: u32, generation: &str) -> RowW
     RowWrite::new(sql, MirrorScope::Dbnum(dbnum))
 }
 
+/// 整表清空房间对齐代号与游离代号语句（原 `web_service::handlers::clear_room_rebuild_edges_on`）。
+///
+/// 整表改写，提交成功后必须作废整张水位镜像（[`MirrorScope::WholeTable`]）。
+pub(crate) fn render_clear_all_room_generations() -> RowWrite {
+    RowWrite::new(
+        "UPDATE dbnum_watermark SET model_room_generation = NONE, model_room_stray_generations = [];"
+            .to_owned(),
+        MirrorScope::WholeTable,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -674,6 +685,18 @@ mod tests {
         assert_eq!(
             sql,
             "UPDATE dbnum_watermark:8000 SET model_room_stray_generations = array::union(model_room_stray_generations ?? [], ['g\\'2']);\n"
+        );
+        assert_eq!(unsettled_drop_count(), drops_before);
+    }
+
+    #[test]
+    fn clear_all_room_generations_matches_legacy_sql_verbatim() {
+        let drops_before = unsettled_drop_count();
+        let (sql, due) = render_clear_all_room_generations().into_parts();
+        due.abandoned();
+        assert_eq!(
+            sql,
+            "UPDATE dbnum_watermark SET model_room_generation = NONE, model_room_stray_generations = [];"
         );
         assert_eq!(unsettled_drop_count(), drops_before);
     }

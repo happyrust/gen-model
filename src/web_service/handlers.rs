@@ -1509,6 +1509,7 @@ pub async fn rooms_rebuild(
 // 房间数据清掉之后它不再对应任何东西；回执标记 `running_receipt`——「进行中、清理已提交」的那份回执
 // （`room_reinit::ReinitRun::clear_marker`）。标记与清理同进退：提交了，进程此后没了，重启读回的回执也说得出
 // 「库里的房间数据清过、没做完」；回滚了，库里还是上一次的回执。
+#[deny(unused_must_use)]
 pub(crate) async fn clear_room_rebuild_edges_on(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     running_receipt: &str,
@@ -1517,7 +1518,9 @@ pub(crate) async fn clear_room_rebuild_edges_on(
     // roll back both edge deletes, otherwise old credentials can certify empty edges.
     // 清理之前各有多少，在同一笔事务里先数后删（Spec 036 FR-041）：数与删之间没有别的写者插得进来，
     // 回执里的「清掉多少」就是这一笔删掉的。
-    let mut response = db
+    let (clear_watermark_sql, clear_due) =
+        crate::data_interface::watermark_row::render_clear_all_room_generations().into_parts();
+    let mut response = match db
         .query(format!(
             "BEGIN TRANSACTION; \
              LET $room_relate = (SELECT count() FROM room_relate GROUP ALL)[0].count ?? 0; \
@@ -1525,14 +1528,24 @@ pub(crate) async fn clear_room_rebuild_edges_on(
              LET $room_panel_anchor = (SELECT count() FROM room_panel_anchor GROUP ALL)[0].count ?? 0; \
              LET $alignment_rows = (SELECT count() FROM dbnum_watermark WHERE model_room_generation != NONE GROUP ALL)[0].count ?? 0; \
              DELETE room_relate; DELETE room_panel_relate; DELETE room_panel_anchor; \
-             UPDATE dbnum_watermark SET model_room_generation = NONE, model_room_stray_generations = []; \
+             {clear_watermark_sql} \
              UPSERT room_build:main SET room_update_record = NONE, room_updated_at = NONE, resident_reference = NONE, {receipt}; \
              RETURN {{ room_relate: $room_relate, room_panel_relate: $room_panel_relate, room_panel_anchor: $room_panel_anchor, alignment_rows: $alignment_rows }}; \
              COMMIT TRANSACTION;",
             receipt = crate::fast_model::room_reinit::receipt_assignment(running_receipt),
         ))
         .await
-        .and_then(|response| response.check())?;
+        .and_then(|response| response.check())
+    {
+        Ok(response) => {
+            clear_due.committed(db);
+            response
+        }
+        Err(error) => {
+            clear_due.abandoned();
+            return Err(error);
+        }
+    };
     if std::ptr::eq(db, &*aios_core::SUL_DB) {
         crate::fast_model::room_anchor_sync::invalidate_synced_generation();
     }
@@ -1650,9 +1663,7 @@ async fn run_rooms_rebuild(
     receipt.note_cleared(cleared);
 
     // S4：库里的房间数据清掉了，进程里照着它们记的东西一并作废。
-    // 水位已整表改写：进程内镜像整表作废，免得 `DbnumState::read`
-    // 还拿旧代号冒充已对齐（整表清理正是 `invalidate_mirror` 的用途）。
-    crate::data_interface::dbnum_state::DbnumState::invalidate_mirror();
+    // 水位镜像的整表作废已由 `clear_room_rebuild_edges_on` 随 `watermark_row` 整表凭据在提交确认后完成。
     // 逐出候选看的另一层镜像也整表清：库上那一格现在是 `NONE`，留着旧代号就等于替库里说
     // 「已经是那一代了」——那一代的 ACK 会被放行逐出，而它是「那几根的边是另一代算的」的
     // 唯一凭据（ADR-073 F3，2026-10-15）。
