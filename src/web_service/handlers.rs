@@ -303,6 +303,8 @@ fn model_cache_health(store_reachable: bool) -> Value {
         },
     });
     health["write_behind"] = json!(crate::fast_model::model_write_behind::snapshot());
+    // 算完就释放（方案 2026-12-01 的 D2 / D3）：闲多久放、最近一次放掉了多少、这一段的私有内存峰值。
+    health["idle_release"] = json!(crate::fast_model::model_idle_release::snapshot());
     // 实时历史几何（spec `model-version-timeline-scrub`）：结果缓存、并发闸与历史输入缓存三项。
     // 只报读数，不参与任何 health gate；`in_flight` 是真正还在占 CPU 的计算数（permit 随闭包
     // 进阻塞线程，计算停下才归还）。实时路径不碰 `HistoricalModelStore`，上面 `historical`
