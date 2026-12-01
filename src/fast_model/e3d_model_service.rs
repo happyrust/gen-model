@@ -2080,6 +2080,11 @@ impl<V: Clone> DbnumLru<V> {
             .collect()
     }
 
+    /// 全部忘掉（闲下来之后的释放），不计入按上限的逐出数。
+    fn forget_all(&mut self) -> Vec<V> {
+        self.entries.drain().map(|(_, (value, _))| value).collect()
+    }
+
     /// 摘掉单条过期缓存（例如它打开的目录依赖库已前移），不计入按上限的逐出数。
     fn remove_key(&mut self, key: &GenerationInputKey) -> Option<V> {
         self.entries.remove(key).map(|(value, _)| value)
@@ -2292,6 +2297,8 @@ fn generation_input(
     dbnum: u32,
     source_sesno: u32,
 ) -> anyhow::Result<GenerationInput> {
+    // 闲下来之后的释放从这一刻重新算时间（命中缓存也算，`model_idle_release`）。
+    crate::fast_model::model_idle_release::note_generation_use();
     let cache = generation_input_cache();
     let key = (
         dbnum,
@@ -2442,6 +2449,38 @@ pub(crate) fn forget_generation_input(dbnum: u32) -> usize {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .forget_dbnum(dbnum);
     removed.len()
+}
+
+/// [`forget_all_generation_inputs`] 放掉了什么。体量是放之前量的（`generation_input_cache_footprint`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct GenerationInputsReleased {
+    /// 放掉了几份（一库一份）。
+    pub inputs: usize,
+    /// 这几份的元素缓存里有多少条解析记录。
+    pub parsed_entries: usize,
+    /// 这几份的元素缓存估算多少字节。
+    pub approx_bytes: usize,
+}
+
+/// 生成输入缓存整份放掉（`model_idle_release`：生成闲下来之后）。
+///
+/// 与 [`forget_generation_input`] 同一口径：还握着 `Arc` 的调用方照旧用完，下一次 `generation_input` 从文件重开；
+/// 放掉的值在缓存锁外 drop。历史输入缓存与窗口计划缓存不在这里——它们各有各的容量，窗口计划重算一遍是分钟级的，
+/// 闲下来不该顺手丢掉；三份一起清的是 [`forget_all_cached_db_handles`]（共享盘失联时用，那是另一回事）。
+pub(crate) fn forget_all_generation_inputs() -> GenerationInputsReleased {
+    let Some(cache) = GENERATION_INPUT_CACHE.get() else {
+        return GenerationInputsReleased::default();
+    };
+    let footprint = generation_input_cache_footprint();
+    let removed: Vec<GenerationInput> = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .forget_all();
+    GenerationInputsReleased {
+        inputs: removed.len(),
+        parsed_entries: footprint.iter().map(|db| db.parsed_entries).sum(),
+        approx_bytes: footprint.iter().map(|db| db.approx_bytes).sum(),
+    }
 }
 
 /// 目录库前移后，主动逐出所有在其 `dependency_sessions` 里打开过这些目录库的
@@ -7226,6 +7265,17 @@ mod tests {
         let ticks: Vec<(u32, u64)> = cache.iter().map(|(key, _, tick)| (key.0, tick)).collect();
         assert_eq!(ticks.len(), 1);
         assert_eq!(ticks[0].0, 6001);
+
+        // forget_all（闲下来之后的释放）：全部拿走、原样交还、不计逐出；之后照常能进新的。
+        assert!(cache.insert(key(6002, 1), "6002@1", 0).is_empty());
+        let mut released = cache.forget_all();
+        released.sort_unstable();
+        assert_eq!(released, vec!["6001@1", "6002@1"]);
+        assert_eq!(cache.dbnum_count(), 0);
+        assert_eq!(cache.evicted_dbnums, 5);
+        assert!(cache.forget_all().is_empty());
+        assert!(cache.insert(key(6001, 2), "6001@2", 1).is_empty());
+        assert_eq!(cache.get_touch(&key(6001, 2)), Some("6001@2"));
     }
 
     /// f32 印进 SQL 时只许带 f32 有的那几位。`json!` 的 `value as f64` 会把二进制展开的
