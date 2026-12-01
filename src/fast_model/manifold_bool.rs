@@ -6,8 +6,8 @@ use aios_core::shape::pdms_shape::PlantMesh;
 use aios_core::{RefnoEnum, get_inst_relate_keys, init_test_surreal};
 use anyhow::anyhow;
 use bevy_transform::prelude::Transform;
+use e3d_model::csg::Manifold;
 use glam::DMat4;
-use manifold_csg::Manifold;
 use nalgebra::Isometry;
 use parry3d::bounding_volume::Aabb;
 use std::collections::HashMap;
@@ -747,7 +747,7 @@ fn manifold_io_uses_the_staged_router_and_propagates_worker_failures() {
     );
     assert!(
         design.contains("subtract_negatives"),
-        "设计布尔必须走 manifold-csg 适配层"
+        "设计布尔必须走 `fast_model::manifold_csg` 适配层"
     );
     assert!(
         !design.contains("ManifoldRust") && !catalogue.contains("ManifoldRust"),

@@ -1,10 +1,6 @@
 [net]
 git-fetch-with-cli = true
 
-# manifold-sys 的 bindgen 需要 libclang，缺失时 build script 直接 panic
-[env]
-LIBCLANG_PATH = { value = "D:\\LLVM\\bin", force = false }
-
 # [target.x86_64-pc-windows-msvc]
 # linker = "rust-lld.exe"
 # rustdocflags = ["-Clinker=rust-lld.exe"]
