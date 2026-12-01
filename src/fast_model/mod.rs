@@ -38,6 +38,9 @@ pub mod model_record_reader;
 mod model_record_reader_bench;
 pub(crate) mod model_write_behind;
 /// 节点两版之间的差异摘要：索引差分 + 模型影响，按最小交付单元分组，不生成几何。
+pub mod name_diff;
+pub mod name_diff_published;
+pub mod name_diff_source;
 pub mod node_diff_summary;
 /// 节点模型状态与生成预检（ADR-099）：生成过没有、是不是最新、要生成多少——按需算，不落库。
 pub mod node_model_status;
