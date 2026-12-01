@@ -1,0 +1,21 @@
+-- 登记: 名称口径用例 4（变更类型 CT-S4；方案 §9.1） | 语义: 同一 SAVEWORK 里删掉 EQ-A 下的 BOX-A1，按同名重建但 XLEN 2000 → 2500（新 refno）
+-- expected_net: modified | restore 搭档: name_keyed/box_recreate_resized_restore.mac
+-- 预期名称口径（#133，显式两会话 apply 前→后）: /AIOS-SUITE-BOX-A1 一行「修改，换号」，摘要指出 XLEN 2000 → 2500；/AIOS-SUITE-EQ-A 那一行未修改、不换号；单元 EQ-A 判修改。
+-- 预期 gen-model（按 refno）: 旧 BOX-A1 deleted、新 BOX-A1 added，EQ-A regen 一次；BOX 不是交付单元，不落 datacenter_delete。
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-NK-BOX-RECREATE-RESIZED-APPLY-ALIVE
+/AIOS-SUITE-BOX-A1
+Q REF
+Q NAME
+Q XLEN
+DELETE BOX
+/AIOS-SUITE-EQ-A
+NEW BOX XLEN 2500 YLEN 1000 ZLEN 500
+NAME /AIOS-SUITE-BOX-A1
+Q REF
+Q NAME
+Q OWNE
+Q XLEN
+SAVEWORK 'AIOS suite name_keyed/box_recreate_resized apply: BOX-A1 recreated with XLEN 2500'
+$P SUITE-NK-BOX-RECREATE-RESIZED-APPLY-DONE
+ALPHA LOG END

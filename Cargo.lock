@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "aios-database"
-version = "0.1.57"
+version = "0.1.58"
 dependencies = [
  "aios_core",
  "anyhow",
@@ -5258,7 +5258,7 @@ dependencies = [
 [[package]]
 name = "manifold-rust"
 version = "0.19.6"
-source = "git+https://github.com/happyrust/manifold-rust?rev=e0e47c732ed5e01d7e8ccc30d03b49d2d2b889cb#e0e47c732ed5e01d7e8ccc30d03b49d2d2b889cb"
+source = "git+https://github.com/happyrust/manifold-rust?rev=298d606dfb7b3c57041fd5a0f4e32e3f3534a52c#298d606dfb7b3c57041fd5a0f4e32e3f3534a52c"
 dependencies = [
  "clipper2-rust",
  "dashu-int",
