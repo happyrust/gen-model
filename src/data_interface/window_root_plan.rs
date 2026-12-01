@@ -3194,17 +3194,25 @@ pub async fn reconcile_startup_window(
         work_items.extend(plan.work_items);
     }
 
+    #[deny(unused_must_use)]
     if let Some(lazy) = lazy_roots {
-        aios_core::SUL_DB
-            .query(
-                crate::data_interface::increment_tail::render_model_root_observation(
-                    dbnum,
-                    lazy,
-                    target_sesno as i32,
-                ),
-            )
-            .await?
-            .check()?;
+        let (sql, due) = crate::data_interface::watermark_row::render_model_root_observation(
+            dbnum,
+            lazy,
+            target_sesno as i32,
+        )
+        .into_parts();
+        let outcome = aios_core::SUL_DB
+            .query(sql)
+            .await
+            .and_then(|response| response.check());
+        match outcome {
+            Ok(_) => due.committed(&aios_core::SUL_DB),
+            Err(error) => {
+                due.abandoned();
+                return Err(error.into());
+            }
+        }
     }
 
     work_items.sort_by(|a, b| {

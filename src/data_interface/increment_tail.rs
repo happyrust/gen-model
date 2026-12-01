@@ -24,77 +24,11 @@
 use aios_core::SUL_DB;
 use surrealdb::{Surreal, engine::any::Any};
 
-use crate::data_interface::dbnum_state::escape_surql_str;
 use crate::data_interface::model_update_plan::ModelUpdatePlan;
-
-/// The monotonic watermark advance for one `dbnum`. Rendered in one place so
-/// the window and baseline transactions cannot drift apart.
-///
-/// `end_sesno_time` 是右端那条保存在 E3D 里的**写入时刻**（RFC3339，ADR-020 那把尺子）。
-/// 存它的唯一理由是回退阻断卡（plant-ui ADR-0019 Q6）：文件被换回旧版本之后，
-/// `applied_sesno` 那一页在当前文件里读不到了，它的写入时刻现读不出来——水位推进的
-/// 这一刻是唯一能顺手存下来的时机。
-///
-/// 两条硬规矩：
-///
-/// 1. **时刻跟着序号那条单调条件走。** 序号是 `math::max`，刻意不回退；时刻若无条件
-///    赋值，一个 `end_sesno` 低于存量水位的批次会让序号不动、时刻却退回去，而阻断卡
-///    恰好靠这一对说话。条件子句必须排在 `applied_sesno` 被覆盖**之前**——SurrealDB
-///    的 `SET` 顺序求值，排在后面读到的就是刚写完的新值（同 `render_upsert` 的复活子句）。
-/// 2. **拿不到时刻就整条子句都不写**（不是写 `NONE`），让旧行与读不到时刻的新行走同一
-///    条降级路径：界面说「应用时刻无记录」，**绝不拿挂钟 `applied_at` 兜底**——回退本来
-///    就是时间倒挂场景，两把尺子混用最容易骗人。
-///
-/// 存的是 RFC3339 **字符串**而不是 `type::datetime`，与本表其余时间列（`applied_at` /
-/// `scanned_at` / `file_modified_at`）不同：那些没人读回 Rust，而这一列要原样露给界面。
-/// 走 datetime 读回来会被规范化成 UTC，同一张阻断卡上「文件端」（现读，带 +08:00）与
-/// 「已应用端」就会差八个小时——同一条保存两种说法，正是这轮改造要消灭的东西。
-pub(crate) fn render_watermark_advance(
-    dbnum: u32,
-    end_sesno: i32,
-    end_sesno_time: Option<&str>,
-) -> String {
-    let time_clause = end_sesno_time
-        .map(|time| {
-            format!(
-                "applied_sesno_time = IF {end_sesno} >= (applied_sesno ?: 0) \
-                 THEN '{}' ELSE applied_sesno_time END, ",
-                escape_surql_str(time)
-            )
-        })
-        .unwrap_or_default();
-    let source_hash = crate::data_interface::batch_worker::active_frozen_source()
-        .ok()
-        .flatten()
-        .filter(|source| {
-            source.dbnum() as u32 == dbnum && source.target_sesno() as i32 == end_sesno
-        })
-        .and_then(|source| source.commit_token_json().ok())
-        .map(|token| crate::data_interface::digest::digest(token.as_bytes()));
-    let source_clause = source_hash.map(|hash| format!(
-        "applied_source_hash = IF {end_sesno} >= (applied_sesno ?: 0) THEN '{hash}' ELSE applied_source_hash END, "))
-        .unwrap_or_else(|| format!("applied_source_hash = IF {end_sesno} > (applied_sesno ?: 0) THEN NONE ELSE applied_source_hash END, "));
-    format!(
-        "UPSERT dbnum_watermark:{dbnum} SET dbnum = {dbnum}, \
-         {time_clause}{source_clause}\
-         applied_sesno = math::max([applied_sesno?:0, {end_sesno}]), \
-         sesno = math::max([sesno?:0, {end_sesno}]), \
-         state_revision = (state_revision ?? 0) + 1, \
-         applied_at = time::now(), updated_at = time::now();"
-    )
-}
-
-/// 记录窗口规划时观察到的懒生成根数。它是观察值，不是承诺，也不参与两条链放行。
-pub(crate) fn render_model_root_observation(
-    dbnum: u32,
-    lazy_roots: u32,
-    observed_at: i32,
-) -> String {
-    format!(
-        "UPDATE dbnum_watermark:{dbnum} SET model_lazy_roots = {lazy_roots}, \
-         model_roots_observed_at = {observed_at}, updated_at = time::now();"
-    )
-}
+use crate::data_interface::watermark_row::{
+    MirrorDue, render_confirmed_empty_baseline, render_model_root_observation,
+    render_watermark_advance,
+};
 
 /// 窗口语句批的分块大小。与主数据落库的 `TX_CHUNK` 同一纪律（`increment_pipeline::
 /// persist_latest_main_data`）：整窗口单事务撑爆 SurrealDB ws 通道是已记录事故。
@@ -141,6 +75,35 @@ fn render_window_statement_batches(window_statements: &[String]) -> Vec<String> 
 /// 计划里的工作项**不进**这一笔（ADR-072 D5）：它们随 `IncrFileSuccess::model_plan` 交回任务，
 /// 由任务在内存里执行。写入标记 `dbnum_write_state:{dbnum}` 也**不在这里动**：数据尾事务盖的
 /// 是 `applied_sesno`，而「本任务的写库结束了」由任务收尾那一笔说（ADR-072 D1 / W2）。
+#[deny(unused_must_use)]
+fn render_finalize_tail_write(
+    dbnum: u32,
+    end_sesno: i32,
+    end_sesno_time: Option<&str>,
+    plan: &ModelUpdatePlan,
+    window_statements: &[String],
+) -> (FinalizeRender, MirrorDue) {
+    let mut statements: Vec<String> = Vec::new();
+    let (advance_sql, advance_due) =
+        render_watermark_advance(dbnum, end_sesno, end_sesno_time).into_parts();
+    let due = if let Some(lazy_roots) = plan.lazy_roots {
+        let (obs_sql, obs_due) =
+            render_model_root_observation(dbnum, lazy_roots, end_sesno).into_parts();
+        statements.push(obs_sql);
+        obs_due.merge(advance_due)
+    } else {
+        advance_due
+    };
+    statements.push(advance_sql);
+    (
+        FinalizeRender {
+            window_batches: render_window_statement_batches(window_statements),
+            tail: statements.join("\n"),
+        },
+        due,
+    )
+}
+
 pub(crate) fn render_finalize_tail(
     dbnum: u32,
     end_sesno: i32,
@@ -148,15 +111,10 @@ pub(crate) fn render_finalize_tail(
     plan: &ModelUpdatePlan,
     window_statements: &[String],
 ) -> FinalizeRender {
-    let mut statements: Vec<String> = Vec::new();
-    if let Some(lazy_roots) = plan.lazy_roots {
-        statements.push(render_model_root_observation(dbnum, lazy_roots, end_sesno));
-    }
-    statements.push(render_watermark_advance(dbnum, end_sesno, end_sesno_time));
-    FinalizeRender {
-        window_batches: render_window_statement_batches(window_statements),
-        tail: statements.join("\n"),
-    }
+    let (render, due) =
+        render_finalize_tail_write(dbnum, end_sesno, end_sesno_time, plan, window_statements);
+    due.abandoned();
+    render
 }
 
 /// Render the transaction that closes a freshly parsed baseline: watermark + the
@@ -164,35 +122,38 @@ pub(crate) fn render_finalize_tail(
 /// 与模型水位、写入标记并进 `task_end::TaskEnd::data` 那一笔；这里只剩「已有基线、重复点名」
 /// 的幂等收口（`manual_update::initialize_dbnum_baseline` 的尾巴）。基线的写入标记（`writing{0,T}`）
 /// 同样不在这一笔里收——收它的是任务收尾（ADR-072 D1）。
+#[deny(unused_must_use)]
+fn render_baseline_finalize_write(
+    dbnum: u32,
+    end_sesno: i32,
+    end_sesno_time: Option<&str>,
+    confirmed_empty: bool,
+) -> (FinalizeRender, MirrorDue) {
+    let (advance_sql, advance_due) =
+        render_watermark_advance(dbnum, end_sesno, end_sesno_time).into_parts();
+    let (empty_sql, empty_due) =
+        render_confirmed_empty_baseline(dbnum, end_sesno, confirmed_empty).into_parts();
+    let tail = vec![advance_sql, empty_sql];
+    (
+        FinalizeRender {
+            window_batches: Vec::new(),
+            tail: tail.join("\n"),
+        },
+        advance_due.merge(empty_due),
+    )
+}
+
+#[allow(dead_code)]
 pub(crate) fn render_baseline_finalize(
     dbnum: u32,
     end_sesno: i32,
     end_sesno_time: Option<&str>,
     confirmed_empty: bool,
 ) -> FinalizeRender {
-    let tail = vec![
-        render_watermark_advance(dbnum, end_sesno, end_sesno_time),
-        render_confirmed_empty_baseline(dbnum, end_sesno, confirmed_empty),
-    ];
-    FinalizeRender {
-        window_batches: Vec::new(),
-        tail: tail.join("\n"),
-    }
-}
-
-/// 空基线凭据那一句（ADR-021）：合法空库把 `confirmed_empty_baseline_sesno` 钉在这一版，
-/// 非空基线清掉它。初始化收尾那一笔（`task_end::TaskEnd::data`，ADR-077 D7）与
-/// [`render_baseline_finalize`] 共用这一句。
-pub(crate) fn render_confirmed_empty_baseline(
-    dbnum: u32,
-    end_sesno: i32,
-    confirmed_empty: bool,
-) -> String {
-    if confirmed_empty {
-        format!("UPDATE dbnum_watermark:{dbnum} SET confirmed_empty_baseline_sesno = {end_sesno};")
-    } else {
-        format!("UPDATE dbnum_watermark:{dbnum} SET confirmed_empty_baseline_sesno = NONE;")
-    }
+    let (render, due) =
+        render_baseline_finalize_write(dbnum, end_sesno, end_sesno_time, confirmed_empty);
+    due.abandoned();
+    render
 }
 
 /// Establish durable model work and advance the authoritative watermark
@@ -211,6 +172,7 @@ pub(crate) fn render_confirmed_empty_baseline(
 /// `plan.credential_advance`（ADR-056 P2-2 的未触根名单）在这里**不再有动作**（ADR-079）：
 /// 那些根到 T 仍有效，由任务收尾盖到 T 的 `model_sesno` 一并承诺；名单只进回执
 /// （`CredentialAdvanceReceipt::from_plan`）。
+#[deny(unused_must_use)]
 pub async fn finalize_attempt(
     db: &Surreal<Any>,
     dbnum: u32,
@@ -219,35 +181,54 @@ pub async fn finalize_attempt(
     plan: &ModelUpdatePlan,
     window_statements: &[String],
 ) -> anyhow::Result<()> {
-    let render = render_finalize_tail(dbnum, end_sesno, end_sesno_time, plan, window_statements);
+    let (render, due) =
+        render_finalize_tail_write(dbnum, end_sesno, end_sesno_time, plan, window_statements);
     for (index, batch) in render.window_batches.iter().enumerate() {
-        db.query(batch)
+        let batch_result = db
+            .query(batch)
             .await
             .map_err(|error| {
                 anyhow::anyhow!(
                     "finalize increment attempt dbnum={dbnum} window batch {index} failed: {error}"
                 )
-            })?
-            .check()
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "finalize increment attempt dbnum={dbnum} window batch {index} \
-                     statement failed: {error}"
-                )
-            })?;
+            })
+            .and_then(|response| {
+                response.check().map_err(|error| {
+                    anyhow::anyhow!(
+                        "finalize increment attempt dbnum={dbnum} window batch {index} \
+                         statement failed: {error}"
+                    )
+                })
+            });
+        if let Err(error) = batch_result {
+            due.abandoned();
+            return Err(error);
+        }
     }
-    db.query(format!(
-        "BEGIN TRANSACTION;\n{}\nCOMMIT TRANSACTION;",
-        render.tail
-    ))
-    .await
-    .map_err(|error| anyhow::anyhow!("finalize increment attempt dbnum={dbnum} failed: {error}"))?
-    .check()
-    .map_err(|error| {
-        anyhow::anyhow!("finalize increment attempt dbnum={dbnum} statement failed: {error}")
-    })?;
-    crate::data_interface::dbnum_state::DbnumState::invalidate_mirrored_on(db, dbnum);
-    Ok(())
+    let tail_result = db
+        .query(format!(
+            "BEGIN TRANSACTION;\n{}\nCOMMIT TRANSACTION;",
+            render.tail
+        ))
+        .await
+        .map_err(|error| anyhow::anyhow!("finalize increment attempt dbnum={dbnum} failed: {error}"))
+        .and_then(|response| {
+            response.check().map_err(|error| {
+                anyhow::anyhow!(
+                    "finalize increment attempt dbnum={dbnum} statement failed: {error}"
+                )
+            })
+        });
+    match tail_result {
+        Ok(_) => {
+            due.committed(db);
+            Ok(())
+        }
+        Err(error) => {
+            due.abandoned();
+            Err(error)
+        }
+    }
 }
 
 /// Advance an already-baselined `dbnum`'s watermark (idempotent re-run only).
@@ -265,6 +246,7 @@ pub async fn finalize_baseline(
 }
 
 /// [`finalize_baseline`] 的显式句柄版。
+#[deny(unused_must_use)]
 pub(crate) async fn finalize_baseline_on(
     db: &Surreal<Any>,
     dbnum: u32,
@@ -272,18 +254,30 @@ pub(crate) async fn finalize_baseline_on(
     end_sesno_time: Option<&str>,
     confirmed_empty: bool,
 ) -> anyhow::Result<()> {
-    let render = render_baseline_finalize(dbnum, end_sesno, end_sesno_time, confirmed_empty);
-    db.query(format!(
-        "BEGIN TRANSACTION;\n{}\nCOMMIT TRANSACTION;",
-        render.tail
-    ))
-    .await
-    .map_err(|error| anyhow::anyhow!("finalize baseline dbnum={dbnum} failed: {error}"))?
-    .check()
-    .map_err(|error| {
-        anyhow::anyhow!("finalize baseline dbnum={dbnum} statement failed: {error}")
-    })?;
-    Ok(())
+    let (render, due) =
+        render_baseline_finalize_write(dbnum, end_sesno, end_sesno_time, confirmed_empty);
+    let tail_result = db
+        .query(format!(
+            "BEGIN TRANSACTION;\n{}\nCOMMIT TRANSACTION;",
+            render.tail
+        ))
+        .await
+        .map_err(|error| anyhow::anyhow!("finalize baseline dbnum={dbnum} failed: {error}"))
+        .and_then(|response| {
+            response.check().map_err(|error| {
+                anyhow::anyhow!("finalize baseline dbnum={dbnum} statement failed: {error}")
+            })
+        });
+    match tail_result {
+        Ok(_) => {
+            due.committed(db);
+            Ok(())
+        }
+        Err(error) => {
+            due.abandoned();
+            Err(error)
+        }
+    }
 }
 
 #[cfg(test)]

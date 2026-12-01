@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use aios_core::SUL_DB;
 use surrealdb::{Surreal, engine::any::Any};
 
-use super::dbnum_state::DbnumState;
+use super::dbnum_state::{DbnumState, escape_surql_str};
 
 static UNSETTLED_DROP_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -157,6 +157,84 @@ impl Drop for MirrorDue {
 /// 进程内未经结算就被丢弃的 [`MirrorDue`] 累计次数，供观测与行为测试断言。
 pub(crate) fn unsettled_drop_count() -> u64 {
     UNSETTLED_DROP_COUNT.load(Ordering::Relaxed)
+}
+
+/// 单个 `dbnum` 的单调应用水位推进语句（原 `increment_tail::render_watermark_advance`）。
+///
+/// 窗口尾事务、基线收口、任务初始化收尾与 `DbnumState::advance_applied` 共用这一处，
+/// 避免两套渲染漂移。`applied_sesno_time` 与 `applied_source_hash` 的单调条件子句必须
+/// 排在 `applied_sesno` 赋值之前（SurrealDB `SET` 按顺序求值）。
+pub(crate) fn render_watermark_advance(
+    dbnum: u32,
+    end_sesno: i32,
+    end_sesno_time: Option<&str>,
+) -> RowWrite {
+    let time_clause = end_sesno_time
+        .map(|time| {
+            format!(
+                "applied_sesno_time = IF {end_sesno} >= (applied_sesno ?: 0) \
+                 THEN '{}' ELSE applied_sesno_time END, ",
+                escape_surql_str(time)
+            )
+        })
+        .unwrap_or_default();
+    let source_hash = crate::data_interface::batch_worker::active_frozen_source()
+        .ok()
+        .flatten()
+        .filter(|source| {
+            source.dbnum() as u32 == dbnum && source.target_sesno() as i32 == end_sesno
+        })
+        .and_then(|source| source.commit_token_json().ok())
+        .map(|token| crate::data_interface::digest::digest(token.as_bytes()));
+    let source_clause = source_hash
+        .map(|hash| {
+            format!(
+                "applied_source_hash = IF {end_sesno} >= (applied_sesno ?: 0) THEN '{hash}' ELSE applied_source_hash END, "
+            )
+        })
+        .unwrap_or_else(|| {
+            format!(
+                "applied_source_hash = IF {end_sesno} > (applied_sesno ?: 0) THEN NONE ELSE applied_source_hash END, "
+            )
+        });
+    let sql = format!(
+        "UPSERT dbnum_watermark:{dbnum} SET dbnum = {dbnum}, \
+         {time_clause}{source_clause}\
+         applied_sesno = math::max([applied_sesno?:0, {end_sesno}]), \
+         sesno = math::max([sesno?:0, {end_sesno}]), \
+         state_revision = (state_revision ?? 0) + 1, \
+         applied_at = time::now(), updated_at = time::now();"
+    );
+    RowWrite::new(sql, MirrorScope::Dbnum(dbnum))
+}
+
+/// 记录窗口规划时观察到的懒生成根数（原 `increment_tail::render_model_root_observation`）。
+/// 它是观察值，不是承诺，也不参与两条链放行。
+pub(crate) fn render_model_root_observation(
+    dbnum: u32,
+    lazy_roots: u32,
+    observed_at: i32,
+) -> RowWrite {
+    let sql = format!(
+        "UPDATE dbnum_watermark:{dbnum} SET model_lazy_roots = {lazy_roots}, \
+         model_roots_observed_at = {observed_at}, updated_at = time::now();"
+    );
+    RowWrite::new(sql, MirrorScope::Dbnum(dbnum))
+}
+
+/// 空基线凭据语句（ADR-021，原 `increment_tail::render_confirmed_empty_baseline`）：
+/// 合法空库把 `confirmed_empty_baseline_sesno` 钉在这一版，非空基线清掉它。
+pub(crate) fn render_confirmed_empty_baseline(
+    dbnum: u32,
+    end_sesno: i32,
+    confirmed_empty: bool,
+) -> RowWrite {
+    let sql = if confirmed_empty {
+        format!("UPDATE dbnum_watermark:{dbnum} SET confirmed_empty_baseline_sesno = {end_sesno};")
+    } else {
+        format!("UPDATE dbnum_watermark:{dbnum} SET confirmed_empty_baseline_sesno = NONE;")
+    };
+    RowWrite::new(sql, MirrorScope::Dbnum(dbnum))
 }
 
 #[cfg(test)]
@@ -297,5 +375,60 @@ mod tests {
         drop(forgotten_whole);
         assert!(!scope.is_cached(8021), "整表凭据漏结算丢弃必须兜底整表作废");
         assert_eq!(unsettled_drop_count(), drops_before + 2);
+    }
+
+    #[test]
+    fn increment_tail_renderers_match_legacy_sql_verbatim() {
+        let drops_before = unsettled_drop_count();
+
+        let (sql_with_time, due) =
+            render_watermark_advance(7997, 42, Some("2026-11-07T10:00:00+08:00")).into_parts();
+        due.abandoned();
+        assert_eq!(
+            sql_with_time,
+            "UPSERT dbnum_watermark:7997 SET dbnum = 7997, \
+             applied_sesno_time = IF 42 >= (applied_sesno ?: 0) THEN '2026-11-07T10:00:00+08:00' ELSE applied_sesno_time END, \
+             applied_source_hash = IF 42 > (applied_sesno ?: 0) THEN NONE ELSE applied_source_hash END, \
+             applied_sesno = math::max([applied_sesno?:0, 42]), \
+             sesno = math::max([sesno?:0, 42]), \
+             state_revision = (state_revision ?? 0) + 1, \
+             applied_at = time::now(), updated_at = time::now();"
+        );
+
+        let (sql_no_time, due) = render_watermark_advance(7997, 42, None).into_parts();
+        due.abandoned();
+        assert_eq!(
+            sql_no_time,
+            "UPSERT dbnum_watermark:7997 SET dbnum = 7997, \
+             applied_source_hash = IF 42 > (applied_sesno ?: 0) THEN NONE ELSE applied_source_hash END, \
+             applied_sesno = math::max([applied_sesno?:0, 42]), \
+             sesno = math::max([sesno?:0, 42]), \
+             state_revision = (state_revision ?? 0) + 1, \
+             applied_at = time::now(), updated_at = time::now();"
+        );
+
+        let (sql_obs, due) = render_model_root_observation(8000, 17, 55).into_parts();
+        due.abandoned();
+        assert_eq!(
+            sql_obs,
+            "UPDATE dbnum_watermark:8000 SET model_lazy_roots = 17, \
+             model_roots_observed_at = 55, updated_at = time::now();"
+        );
+
+        let (sql_empty_true, due) = render_confirmed_empty_baseline(8001, 12, true).into_parts();
+        due.abandoned();
+        assert_eq!(
+            sql_empty_true,
+            "UPDATE dbnum_watermark:8001 SET confirmed_empty_baseline_sesno = 12;"
+        );
+
+        let (sql_empty_false, due) = render_confirmed_empty_baseline(8001, 12, false).into_parts();
+        due.abandoned();
+        assert_eq!(
+            sql_empty_false,
+            "UPDATE dbnum_watermark:8001 SET confirmed_empty_baseline_sesno = NONE;"
+        );
+
+        assert_eq!(unsettled_drop_count(), drops_before);
     }
 }

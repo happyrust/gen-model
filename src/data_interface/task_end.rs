@@ -25,6 +25,7 @@ use anyhow::Context;
 use surrealdb::{Surreal, engine::any::Any};
 
 use super::dbnum_state::{DbnumState, WATERMARK_TABLE, escape_surql_str};
+use super::watermark_row::MirrorDue;
 
 /// 本任务模型阶段的结果。房间归属开关开启时，`all_roots_ok` 里的「成功」含该根的房间
 /// 归属；开关关闭时模型根不计算房间，几何持久化成功即可参与模型水位收尾。
@@ -254,47 +255,65 @@ pub(crate) fn render_catalogue_stamp_merge(stamps: &BTreeMap<u32, u32>) -> Strin
     )
 }
 
+#[deny(unused_must_use)]
+fn render_task_end_tail_with_data_due(end: &TaskEnd) -> (String, Option<MirrorDue>) {
+    // 数据水位（初始化并进来的那一半，ADR-077 D7）排最前：它是 `UPSERT`，建行；后面的模型水位
+    // 那句是 `UPDATE … WHERE applied_sesno >= T`，同一笔里读到的就是刚推上去的值。
+    let (data, data_due) = match end.data.as_ref() {
+        Some(data) => {
+            let (advance, advance_due) = super::watermark_row::render_watermark_advance(
+                end.dbnum,
+                end.target_sesno,
+                end.target_time.as_deref(),
+            )
+            .into_parts();
+            let (empty, empty_due) = super::watermark_row::render_confirmed_empty_baseline(
+                end.dbnum,
+                end.target_sesno,
+                data.confirmed_empty,
+            )
+            .into_parts();
+            (format!("{advance}\n{empty}\n"), Some(advance_due.merge(empty_due)))
+        }
+        None => (String::new(), None),
+    };
+    let finished = super::write_state::render_mark_finished(end.dbnum);
+    (
+        format!(
+            "BEGIN TRANSACTION;\n{data}{finished}\n{}\nCOMMIT TRANSACTION;",
+            render_watermark_update(end)
+        ),
+        data_due,
+    )
+}
+
 /// 整笔收尾事务。
 ///
 /// 写入标记那一句排在水位**之前**（ADR-072 D1）：它与两水位同生同死，但不带数据水位闸
 /// ——闸挡下水位说的是「这一版没盖成」，而本任务的写库确实结束了。位置也有讲究：
 /// [`commit_task_end_on`] 按 `num_statements() - 1` 取水位那一条的回执，水位必须是最后一句。
 pub(crate) fn render_task_end_tail(end: &TaskEnd) -> String {
-    // 数据水位（初始化并进来的那一半，ADR-077 D7）排最前：它是 `UPSERT`，建行；后面的模型水位
-    // 那句是 `UPDATE … WHERE applied_sesno >= T`，同一笔里读到的就是刚推上去的值。
-    let data = end
-        .data
-        .as_ref()
-        .map(|data| {
-            let advance = super::increment_tail::render_watermark_advance(
-                end.dbnum,
-                end.target_sesno,
-                end.target_time.as_deref(),
-            );
-            let empty = super::increment_tail::render_confirmed_empty_baseline(
-                end.dbnum,
-                end.target_sesno,
-                data.confirmed_empty,
-            );
-            format!("{advance}\n{empty}\n")
-        })
-        .unwrap_or_default();
-    let finished = super::write_state::render_mark_finished(end.dbnum);
-    format!(
-        "BEGIN TRANSACTION;\n{data}{finished}\n{}\nCOMMIT TRANSACTION;",
-        render_watermark_update(end)
-    )
+    let (sql, due) = render_task_end_tail_with_data_due(end);
+    if let Some(due) = due {
+        due.abandoned();
+    }
+    sql
 }
 
 /// 落一笔收尾事务，成功后作废这个 dbnum 的镜像格（一致性普查读进程内账本，没有缓存要作废，ADR-079）。
+#[deny(unused_must_use)]
 pub(crate) async fn commit_task_end_on(
     db: &Surreal<Any>,
     end: &TaskEnd,
 ) -> anyhow::Result<TaskEndReceipt> {
-    let touched_model_sesno =
+    let (touched_model_sesno, data_due) =
         commit_task_end_via(end, |sql| async move { db.query(sql).await }).await?;
 
-    DbnumState::invalidate_mirrored_on(db, end.dbnum);
+    if let Some(due) = data_due {
+        due.committed(db);
+    } else {
+        DbnumState::invalidate_mirrored_on(db, end.dbnum);
+    }
 
     let stamped = touched_model_sesno.is_some();
     let wanted_stamp = end.model_stamps();
@@ -333,19 +352,27 @@ pub(crate) async fn commit_task_end_on(
 /// 与 write-behind 刷盘的 stray epilogue 同写水位行，两台引擎（surrealkv / rocksdb）都是**谁后提交谁输**、
 /// 输的那一笔整笔零提交；这里的语句都是绝对值的 UPSERT / UPDATE，重发安全。只有「read or write conflict」
 /// 那句才重试（16 次、25 ms 起指数退避），`THROW` / 语法错照旧第一次就报。
-async fn commit_task_end_via<F, Fut>(end: &TaskEnd, mut run: F) -> anyhow::Result<Option<i32>>
+#[deny(unused_must_use)]
+async fn commit_task_end_via<F, Fut>(
+    end: &TaskEnd,
+    mut run: F,
+) -> anyhow::Result<(Option<i32>, Option<MirrorDue>)>
 where
     F: FnMut(String) -> Fut,
     Fut: std::future::Future<Output = surrealdb::Result<surrealdb::Response>>,
 {
-    let sql = render_task_end_tail(end);
-    anyhow::ensure!(
-        sql.len() <= max_tail_bytes(),
-        "任务收尾事务超出字节上限（dbnum={}）：{} > {}",
-        end.dbnum,
-        sql.len(),
-        max_tail_bytes()
-    );
+    let (sql, data_due) = render_task_end_tail_with_data_due(end);
+    if sql.len() > max_tail_bytes() {
+        if let Some(due) = data_due {
+            due.abandoned();
+        }
+        anyhow::bail!(
+            "任务收尾事务超出字节上限（dbnum={}）：{} > {}",
+            end.dbnum,
+            sql.len(),
+            max_tail_bytes()
+        );
+    }
     #[derive(serde::Deserialize)]
     struct Touched {
         #[allow(dead_code)]
@@ -353,7 +380,7 @@ where
         model_sesno: Option<i32>,
     }
     let dbnum = end.dbnum;
-    crate::surreal_retry::retry_surreal_write_operation(
+    let outcome = crate::surreal_retry::retry_surreal_write_operation(
         &format!("commit task end of dbnum {dbnum}"),
         || {
             // 每次尝试重发同一段 SQL（输的那一笔什么都没提交）。
@@ -388,7 +415,16 @@ where
             }
         },
     )
-    .await
+    .await;
+    match outcome {
+        Ok(touched) => Ok((touched, data_due)),
+        Err(error) => {
+            if let Some(due) = data_due {
+                due.abandoned();
+            }
+            Err(error)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -958,7 +994,7 @@ mod tests {
         });
 
         let attempts = AtomicUsize::new(0);
-        let stamped = commit_task_end_via(&aligned, |sql| {
+        let (stamped, due) = commit_task_end_via(&aligned, |sql| {
             let attempt = attempts.fetch_add(1, SeqCst);
             let db = db.clone();
             async move {
@@ -979,6 +1015,9 @@ mod tests {
         })
         .await
         .expect("the tail must retry past the conflict instead of failing the task");
+        if let Some(due) = due {
+            due.committed(&db);
+        }
         assert_eq!(stamped, Some(26), "重发那一笔碰到了水位行并读回盖上的水位");
         assert_eq!(attempts.load(SeqCst), 2, "输一次、重发一次");
 

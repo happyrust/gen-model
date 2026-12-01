@@ -1935,24 +1935,37 @@ impl DbnumState {
     /// `increment_tail::render_watermark_advance`，那句注释写着「只渲染一处，
     /// 窗口与基线事务不可能漂移」——这个函数曾经是同一条 SQL 的第二份拷贝，
     /// 那句话在两者之间早就不成立了。现在它只是那一处的独立调用外壳。
+    #[deny(unused_must_use)]
     pub async fn advance_applied(
         dbnum: u32,
         end_sesno: i32,
         end_sesno_time: Option<&str>,
     ) -> anyhow::Result<()> {
-        let sql = crate::data_interface::increment_tail::render_watermark_advance(
+        let (sql, due) = crate::data_interface::watermark_row::render_watermark_advance(
             dbnum,
             end_sesno,
             end_sesno_time,
-        );
-        SUL_DB
+        )
+        .into_parts();
+        let outcome = SUL_DB
             .query(sql)
             .await
-            .map_err(|e| anyhow::anyhow!("推进应用水位失败 dbnum={}: {}", dbnum, e))?
-            .check()
-            .map_err(|e| anyhow::anyhow!("推进应用水位语句失败 dbnum={}: {}", dbnum, e))?;
-        Self::invalidate_mirrored(dbnum);
-        Ok(())
+            .map_err(|e| anyhow::anyhow!("推进应用水位失败 dbnum={}: {}", dbnum, e))
+            .and_then(|response| {
+                response
+                    .check()
+                    .map_err(|e| anyhow::anyhow!("推进应用水位语句失败 dbnum={}: {}", dbnum, e))
+            });
+        match outcome {
+            Ok(_) => {
+                due.committed(&SUL_DB);
+                Ok(())
+            }
+            Err(error) => {
+                due.abandoned();
+                Err(error)
+            }
+        }
     }
 }
 
