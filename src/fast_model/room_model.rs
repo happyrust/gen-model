@@ -4541,32 +4541,33 @@ mod tests {
         assert!(ids(&db, "room_panel_relate").await.is_empty());
     }
 
-    /// 真实 mem 暂存库故障注入：成员表已经执行 DELETE/INSERT 后、拓扑表写入前抛错，
-    /// 整条 panel state 事务必须回滚，两张表都保留旧边，不能出现半提交。
+    /// 真实 mem 库故障注入：成员表已经执行 DELETE/INSERT 后、拓扑表写入前抛错，
+    /// 整条 panel state 事务必须回滚，两张表都保留旧边，不能出现半提交；
+    /// 对照段把同一段未注入故障的语句打在同一个库上，确认它会把旧边换成新边。
     #[tokio::test(flavor = "multi_thread")]
     async fn panel_state_transaction_rolls_back_both_tables_on_midway_failure() {
-        use crate::data_interface::staging::ResourceThresholds;
-        use crate::data_interface::staging::lifecycle::create_window_on;
         use surrealdb::engine::any::connect;
         use surrealdb::sql::Thing;
 
-        let instance = connect("mem://").await.expect("mem boots");
-        let window = create_window_on(&instance, 9199, 61, 61, ResourceThresholds::default())
+        let db = connect("mem://").await.expect("mem boots");
+        db.use_ns("room_model")
+            .use_db("panel_state_rollback")
             .await
-            .expect("staged window");
-        window
-            .staging_db()
-            .query(
-                "INSERT RELATION INTO room_relate [{ id: room_relate:old_member, \
-                 in: pe:4000000001_10, out: pe:4000000001_20, room_num: 'OLD', \
-                 inside_count: 8, center_dist: 0.0 }];\
-                 INSERT RELATION INTO room_panel_relate [{ id: room_panel_relate:old_topology, \
-                 in: pe:4000000001_1, out: pe:4000000001_10, room_num: 'OLD' }];",
-            )
+            .expect("use db");
+        crate::data_interface::table_parity::init_schema_on(&db)
             .await
-            .expect("fixture transport")
-            .check()
-            .expect("fixture statements");
+            .expect("schema");
+        db.query(
+            "INSERT RELATION INTO room_relate [{ id: room_relate:old_member, \
+             in: pe:4000000001_10, out: pe:4000000001_20, room_num: 'OLD', \
+             inside_count: 8, center_dist: 0.0 }];\
+             INSERT RELATION INTO room_panel_relate [{ id: room_panel_relate:old_topology, \
+             in: pe:4000000001_1, out: pe:4000000001_10, room_num: 'OLD' }];",
+        )
+        .await
+        .expect("fixture transport")
+        .check()
+        .expect("fixture statements");
 
         let room = RoomPanels {
             room: RefnoEnum::from("4000000001_2"),
@@ -4583,14 +4584,10 @@ mod tests {
         assert_ne!(injected, sql, "故障点必须插在两张表之间");
         surrealdb::sql::parse(&injected).expect("故障脚本必须先完整解析，不能靠语法错误假回滚");
 
-        let failed = window
-            .scope(async {
-                match aios_core::SUL_DB.clone().query(injected).await {
-                    Ok(response) => response.check().is_err(),
-                    Err(_) => true,
-                }
-            })
-            .await;
+        let failed = match db.query(injected).await {
+            Ok(response) => response.check().is_err(),
+            Err(_) => true,
+        };
         assert!(failed, "注入的 THROW 必须让事务失败");
 
         async fn ids(
@@ -4614,14 +4611,29 @@ mod tests {
         }
 
         assert_eq!(
-            ids(window.staging_db(), "room_relate").await,
+            ids(&db, "room_relate").await,
             vec!["room_relate:old_member".to_string()]
         );
         assert_eq!(
-            ids(window.staging_db(), "room_panel_relate").await,
+            ids(&db, "room_panel_relate").await,
             vec!["room_panel_relate:old_topology".to_string()]
         );
-        window.drop_database().await.expect("cleanup");
+
+        // 对照：同一段语句去掉 THROW 后在同一个库上执行，必须真正落库替换旧边，
+        // 防止「库未连导致任何查询都报错」让回滚断言空过。
+        db.query(sql)
+            .await
+            .expect("control transport")
+            .check()
+            .expect("control statements");
+        assert_eq!(
+            ids(&db, "room_relate").await,
+            vec!["room_relate:4000000001_10_4000000001_21".to_string()]
+        );
+        assert_eq!(
+            ids(&db, "room_panel_relate").await,
+            vec!["room_panel_relate:4000000001_2_4000000001_10".to_string()]
+        );
     }
 
     // -----------------------------------------------------------------------

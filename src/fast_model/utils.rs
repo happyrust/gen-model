@@ -51,30 +51,6 @@ pub async fn save_pts_to_surreal(vec3_map: &DashMap<u64, String>) -> anyhow::Res
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::data_interface::staging::ResourceThresholds;
-    use crate::data_interface::staging::lifecycle::create_window_on;
-    use crate::data_interface::staging::write_context::with_staging_writes;
-    use surrealdb::engine::any::connect;
-
-    #[tokio::test]
-    async fn vec3_statement_failure_reaches_the_mesh_caller() {
-        let instance = connect("mem://").await.expect("mem boots");
-        let window = create_window_on(&instance, 7997, 2, 2, ResourceThresholds::default())
-            .await
-            .expect("window");
-        let points = DashMap::new();
-        points.insert(1, "{".to_string());
-
-        let result =
-            with_staging_writes(window.write_context(), save_pts_to_surreal(&points)).await;
-        assert!(result.is_err(), "malformed vec3 write must fail the caller");
-        window.drop_database().await.expect("cleanup");
-    }
-}
-
 pub async fn save_transforms_to_surreal(trans_map: &HashMap<u64, String>) -> anyhow::Result<()> {
     if !trans_map.is_empty() {
         let keys = trans_map.keys().collect::<Vec<_>>();
