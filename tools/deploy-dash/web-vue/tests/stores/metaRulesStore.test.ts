@@ -42,6 +42,16 @@ function defaultAnswer(url: string): unknown {
   if (url.includes('/nominal-diameters')) {
     return json({ ruleSetId: 'default-excel-bootstrap', revision: 1, items: [{ dnIn: '24', dnMm: '600', preferReverse: true, sortOrder: 1, enabled: true }] });
   }
+  if (url.includes('/dq-materials')) {
+    return json({
+      ruleSetId: 'default-excel-bootstrap',
+      revision: 1,
+      total: 1,
+      page: 1,
+      limit: 50,
+      items: [{ itemId: 'dq-00001', catrName: '/ACP1000-LS-1-2', code: 'CFL00005', name: '小螺栓', unit: '套', count: '2', level: 'QA2', sortOrder: 1, enabled: true }]
+    });
+  }
   return json({});
 }
 
@@ -173,5 +183,47 @@ describe('metaRulesStore', () => {
     expect(store.offlineReason).toBe('');
     expect(store.error).toBe('');
     expect(ui.toasts.length).toBe(0);
+  });
+
+  it('电气大宗材料：加载分页、增删改 409 冲突重试、切站点重置与两步 xls 导入', async () => {
+    const fleet = useFleetStore();
+    const ui = useUiStore();
+    const store = useMetaRulesStore();
+    await store.loadState();
+    expect(store.dqTotal).toBe(1);
+    expect(store.dqMaterials[0].itemId).toBe('dq-00001');
+
+    // 单行修改遇到 409 触发警告并刷新状态
+    answer = (url) => {
+      if (url.includes('/dq-materials/dq-00001')) return json({ error: 'revision_conflict', message: '版本冲突' }, 409);
+      return defaultAnswer(url);
+    };
+    const conflictOk = await store.upsertDqMaterial('dq-00001', { catrName: '/ACP1000-LS-1-2', code: 'NEW' });
+    await settle();
+    expect(conflictOk).toBe(false);
+    expect(ui.toasts.some((t) => t.kind === 'warn' && t.text.includes('冲突'))).toBe(true);
+
+    // 两步 import-dq-material 走二进制 PUT
+    store.importKind = 'dq';
+    answer = (url) => {
+      if (url.includes('import-dq-material') && url.includes('mode=preview')) {
+        return json({ mode: 'preview', report: { classCount: 0, attrCount: 0, dnCount: 0, dqMaterialCount: 1485, dqEmptyCodeCount: 37, dqExprCountRows: 816, skippedRows: [], warnings: [] } });
+      }
+      if (url.includes('import-dq-material') && url.includes('mode=apply')) {
+        return json({ mode: 'apply', meta: defaultState('default-excel-bootstrap', 2).ruleSets[0].meta, report: { classCount: 0, attrCount: 0, dnCount: 0, dqMaterialCount: 1485, skippedRows: [], warnings: [] } });
+      }
+      return defaultAnswer(url);
+    };
+    await store.previewImport('dq.xls', new Uint8Array([0xd0, 0xcf, 0x11, 0xe0]));
+    expect(store.importPreview?.dqMaterialCount).toBe(1485);
+    const applied = await store.applyImport();
+    expect(applied).toBe(true);
+    expect(sent.some((s) => s.url.includes('import-dq-material') && s.url.includes('mode=apply') && s.o.method === 'PUT')).toBe(true);
+
+    fleet.curSite = 'SiteB';
+    store.resetForTarget();
+    expect(store.dqMaterials.length).toBe(0);
+    expect(store.dqTotal).toBe(0);
+    expect(store.dqQuery).toBe('');
   });
 });

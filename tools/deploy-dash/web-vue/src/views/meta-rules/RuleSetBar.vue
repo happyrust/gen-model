@@ -36,7 +36,7 @@ function onSelectChange(e: Event): void {
         <select id="mr-set-select" class="mr-select" :value="store.selectedSetId" :disabled="!store.state?.ruleSets?.length" @change="onSelectChange">
           <option v-if="!store.state?.ruleSets?.length" value="">（暂无规则库）</option>
           <option v-for="s in (store.state?.ruleSets || [])" :key="s.meta.id" :value="s.meta.id">
-            {{ s.meta.name }} (rev {{ s.meta.revision }} · {{ s.classCount }} 类 / {{ s.dnCount }} 口径){{ s.isBound ? ' [已绑定]' : '' }}
+            {{ s.meta.name }} (rev {{ s.meta.revision }} · {{ s.classCount }} 类 / {{ s.dnCount }} 口径 / {{ s.dqMaterialCount ?? 0 }} 电气材料){{ s.isBound ? ' [已绑定]' : '' }}
           </option>
         </select>
       </div>

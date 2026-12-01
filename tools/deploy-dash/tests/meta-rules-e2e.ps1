@@ -56,8 +56,9 @@ if (-not $RsServerExe) {
 $verifyHelper = Join-Path $genModelRoot '.agents\skills\verify\helpers\verify-meta-rules.ps1'
 $xlsxPath = Join-Path $RsRepoRoot 'resource\布置密码本-新元数据标准映射.xlsx'
 $dnPath = Join-Path $RsRepoRoot 'resource\公称直径对照表.txt'
+$dqXlsPath = Join-Path $RsRepoRoot 'resource\电气专业大宗材料属性对应关系表.xls'
 
-foreach ($reqFile in @($AgentExe, $SurrealExe, $RsServerExe, $xlsxPath, $dnPath, $verifyHelper)) {
+foreach ($reqFile in @($AgentExe, $SurrealExe, $RsServerExe, $xlsxPath, $dnPath, $dqXlsPath, $verifyHelper)) {
     if (-not $reqFile -or -not (Test-Path -LiteralPath $reqFile -PathType Leaf)) {
         throw "Required file not found: $reqFile"
     }
@@ -372,20 +373,20 @@ created_at = "2026-12-01T12:00:00+08:00"
     $stateB = Invoke-Api $agentUrl 'GET' '/v1/sites/SiteB/meta-rules/state' $agentTok
     $setA0 = $stateA.Json.ruleSets | Select-Object -First 1
     $setB0 = $stateB.Json.ruleSets | Select-Object -First 1
-    Assert-Check 'Cold-start bootstrap parity on Site A & Site B (71 classes, 1478 attrs, 66 DNs)' (
+    Assert-Check 'Cold-start bootstrap parity on Site A & Site B (71 classes, 1478 attrs, 66 DNs, 1485 DQ materials)' (
         $stateA.Status -eq 200 -and $stateB.Status -eq 200 -and
-        $setA0.classCount -eq 71 -and $setA0.attrCount -eq 1478 -and $setA0.dnCount -eq 66 -and
-        $setB0.classCount -eq 71 -and $setB0.attrCount -eq 1478 -and $setB0.dnCount -eq 66
-    ) "A=($($setA0.classCount),$($setA0.attrCount),$($setA0.dnCount)) B=($($setB0.classCount),$($setB0.attrCount),$($setB0.dnCount))"
+        $setA0.classCount -eq 71 -and $setA0.attrCount -eq 1478 -and $setA0.dnCount -eq 66 -and $setA0.dqMaterialCount -eq 1485 -and
+        $setB0.classCount -eq 71 -and $setB0.attrCount -eq 1478 -and $setB0.dnCount -eq 66 -and $setB0.dqMaterialCount -eq 1485
+    ) "A=($($setA0.classCount),$($setA0.attrCount),$($setA0.dnCount),$($setA0.dqMaterialCount)) B=($($setB0.classCount),$($setB0.attrCount),$($setB0.dnCount),$($setB0.dqMaterialCount))"
 
-    # 7. Capture bootstrap codebook baseline, create fresh rule set on Site A, import real Excel + DN via agent, bind, and diff-json
+    # 7. Capture bootstrap codebook baseline, create fresh rule set on Site A, import real Excel + DN + DQ .xls via agent, bind, and diff-json
     $baseCb = (Invoke-Api $rsUrlA 'GET' '/api/metadata/codebook').Json
     $baseCanon = [ordered]@{ objects = $baseCb.objects; note = $baseCb.note }
     $baseFile = Join-Path $EvidenceDir 'codebook-baseline.json'
     $candFile = Join-Path $EvidenceDir 'codebook-candidate.json'
     $baseCanon | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $baseFile -Encoding UTF8
 
-    $newSet = Invoke-Api $agentUrl 'POST' '/v1/meta-rules/sets' $agentTok '{"name":"SiteA-E2E-Excel","description":"E2E real xlsx+dn import"}'
+    $newSet = Invoke-Api $agentUrl 'POST' '/v1/meta-rules/sets' $agentTok '{"name":"SiteA-E2E-Excel","description":"E2E real xlsx+dn+dq import"}'
     Assert-Check 'Create empty rule set on Site A via deploy-dash-agent' ($newSet.Status -eq 201) "id=$($newSet.Json.id)"
     $importedId = [string]$newSet.Json.id
 
@@ -409,7 +410,17 @@ created_at = "2026-12-01T12:00:00+08:00"
         $dnPrev.Json.report.dnCount -eq 66 -and @($dnPrev.Json.report.warnings).Count -ge 1
     ) "dnCount=$($dnPrev.Json.report.dnCount)"
 
-    $bindA = Invoke-Api $agentUrl 'PUT' '/v1/meta-rules/binding' $agentTok ("{""ruleSetId"":""$importedId"",""expectedRevision"":3}")
+    $dqXlsBytes = [IO.File]::ReadAllBytes($dqXlsPath)
+    $dqPrev = Invoke-Api $agentUrl 'PUT' "/v1/meta-rules/sets/$importedId/import-dq-material?mode=preview&strategy=replace&filename=dq.xls" $agentTok '' $dqXlsBytes
+    $dqApply = Invoke-Api $agentUrl 'PUT' "/v1/meta-rules/sets/$importedId/import-dq-material?mode=apply&strategy=replace&filename=dq.xls&expected_revision=3" $agentTok '' $dqXlsBytes
+    Assert-Check 'DQ material .xls 2-step preview & apply via agent (1485 rows, 37 empty codes, 816 expr counts)' (
+        $dqPrev.Status -eq 200 -and $dqApply.Status -eq 200 -and
+        $dqPrev.Json.report.dqMaterialCount -eq 1485 -and
+        $dqPrev.Json.report.dqEmptyCodeCount -eq 37 -and
+        $dqPrev.Json.report.dqExprCountRows -eq 816
+    ) "prev=$($dqPrev.Status) apply=$($dqApply.Status) dqCount=$($dqPrev.Json.report.dqMaterialCount)"
+
+    $bindA = Invoke-Api $agentUrl 'PUT' '/v1/meta-rules/binding' $agentTok ("{""ruleSetId"":""$importedId"",""expectedRevision"":4}")
     Assert-Check 'Bind imported rule set on Site A' ($bindA.Status -eq 200) "rev=$($bindA.Json.boundRevision)"
 
     $candCb = (Invoke-Api $rsUrlA 'GET' '/api/metadata/codebook').Json
@@ -419,13 +430,18 @@ created_at = "2026-12-01T12:00:00+08:00"
     & pwsh -NoProfile -File $verifyHelper -Action diff-json -Baseline $baseFile -Candidate $candFile -EvidenceDir $EvidenceDir
     Assert-Check '0-diff parity on GET /api/metadata/codebook objects after real Excel+DN import' ($LASTEXITCODE -eq 0 -and $candCb.source -eq "surrealdb://$importedId") "source=$($candCb.source) diff-report=$EvidenceDir\diff-report.json"
 
-    # 8. Live hot-reload (< 1s) + Site B strict isolation
-    $upsert = Invoke-Api $agentUrl 'PUT' "/v1/meta-rules/sets/$importedId/classes/E2E_PUMP" $agentTok '{"internalName":"E2E测试泵","datacenterCode":"PE_E2E_PUMP","datacenterName":"测试离心泵","idePreSym":"equals","expectedRevision":3}'
+    # 8. Live hot-reload (< 1s) + Site B strict isolation (both codebook class & DQ material item)
+    $upsert = Invoke-Api $agentUrl 'PUT' "/v1/meta-rules/sets/$importedId/classes/E2E_PUMP" $agentTok '{"internalName":"E2E测试泵","datacenterCode":"PE_E2E_PUMP","datacenterName":"测试离心泵","idePreSym":"equals","expectedRevision":4}'
+    $upsertDq = Invoke-Api $agentUrl 'PUT' "/v1/meta-rules/sets/$importedId/dq-materials/dq-00001" $agentTok '{"catrName":"/ACP1000-LS-1-2","standerNum":"1","code":"E2E-DQ-LIVE","name":"E2E电气热更","unit":"套","unitEn":"Set","count":"2","level":"QA2","sortOrder":1,"enabled":true,"expectedRevision":5}'
     $cbSiteA1 = (Invoke-Api $rsUrlA 'GET' '/api/metadata/codebook').Json
     $cbSiteB1 = (Invoke-Api $rsUrlB 'GET' '/api/metadata/codebook').Json
     $hasPumpA1 = @($cbSiteA1.objects | Where-Object { $_.internalCode -eq 'E2E_PUMP' -and $_.datacenterCode -eq 'PE_E2E_PUMP' }).Count -eq 1
     $hasPumpB1 = @($cbSiteB1.objects | Where-Object { $_.internalCode -eq 'E2E_PUMP' }).Count -gt 0
-    Assert-Check 'Live hot-reload in Site A (< 1s) with strict Site B isolation' ($upsert.Status -eq 200 -and $hasPumpA1 -and -not $hasPumpB1) "hasA=$hasPumpA1 hasB=$hasPumpB1"
+    $dqLiveA = Invoke-Api $agentUrl 'GET' "/v1/meta-rules/sets/$importedId/dq-materials?q=E2E-DQ-LIVE" $agentTok
+    $dqLiveB = Invoke-Api $agentUrl 'GET' "/v1/sites/SiteB/meta-rules/sets/default-excel-bootstrap/dq-materials?q=E2E-DQ-LIVE" $agentTok
+    $hasDqA1 = $dqLiveA.Status -eq 200 -and $dqLiveA.Json.total -eq 1
+    $isolatedDqB = $dqLiveB.Status -eq 200 -and $dqLiveB.Json.total -eq 0
+    Assert-Check 'Live hot-reload in Site A (< 1s) with strict Site B isolation (class + DQ material)' ($upsert.Status -eq 200 -and $upsertDq.Status -eq 200 -and $hasPumpA1 -and -not $hasPumpB1 -and $hasDqA1 -and $isolatedDqB) "pump=($hasPumpA1,$hasPumpB1) dq=($hasDqA1,$isolatedDqB)"
 
     # 9. Cross-site bundle export (Site A) -> import + bind (Site B)
     $bundleResp = Invoke-Api $agentUrl 'GET' "/v1/meta-rules/sets/$importedId/export-bundle" $agentTok
@@ -435,13 +451,17 @@ created_at = "2026-12-01T12:00:00+08:00"
     $bindB = Invoke-Api $agentUrl 'PUT' '/v1/sites/SiteB/meta-rules/binding' $agentTok ("{""ruleSetId"":""$setBId"",""expectedRevision"":1}")
     $cbSiteB2 = (Invoke-Api $rsUrlB 'GET' '/api/metadata/codebook').Json
     $hasPumpB2 = @($cbSiteB2.objects | Where-Object { $_.internalCode -eq 'E2E_PUMP' }).Count -eq 1
-    Assert-Check 'Cross-site bundle copy & bind hot-reloads Site B immediately' ($impB.Status -eq 201 -and $bindB.Status -eq 200 -and $hasPumpB2) "siteBSet=$setBId hasB=$hasPumpB2"
+    $dqSiteB2 = Invoke-Api $agentUrl 'GET' "/v1/sites/SiteB/meta-rules/sets/$setBId/dq-materials?q=E2E-DQ-LIVE" $agentTok
+    $hasDqB2 = $dqSiteB2.Status -eq 200 -and $dqSiteB2.Json.total -eq 1
+    Assert-Check 'Cross-site bundle copy & bind hot-reloads Site B immediately (class + DQ materials)' ($impB.Status -eq 201 -and $bindB.Status -eq 200 -and $hasPumpB2 -and $hasDqB2) "siteBSet=$setBId hasPumpB=$hasPumpB2 hasDqB=$hasDqB2"
 
-    # 10. Rollback Site A -> E2E_PUMP removed on Site A, still present on Site B
-    $rbA = Invoke-Api $agentUrl 'POST' "/v1/meta-rules/sets/$importedId/rollback" $agentTok '{"targetRevision":3,"expectedRevision":4}'
+    # 10. Rollback Site A -> E2E_PUMP & E2E-DQ-LIVE removed on Site A, still present on Site B
+    $rbA = Invoke-Api $agentUrl 'POST' "/v1/meta-rules/sets/$importedId/rollback" $agentTok '{"targetRevision":4,"expectedRevision":6}'
     $cbSiteA2 = (Invoke-Api $rsUrlA 'GET' '/api/metadata/codebook').Json
     $hasPumpA2 = @($cbSiteA2.objects | Where-Object { $_.internalCode -eq 'E2E_PUMP' }).Count -gt 0
-    Assert-Check 'Rollback hot-reloads Site A (E2E_PUMP gone) while Site B retains it' ($rbA.Status -eq 200 -and -not $hasPumpA2) "hasA=$hasPumpA2"
+    $dqRestoredA = Invoke-Api $agentUrl 'GET' "/v1/meta-rules/sets/$importedId/dq-materials?q=dq-00001" $agentTok
+    $codeRestoredA = if ($dqRestoredA.Json.items.Count -ge 1) { [string]$dqRestoredA.Json.items[0].code } else { '' }
+    Assert-Check 'Rollback hot-reloads Site A (E2E_PUMP gone & DQ dq-00001 restored to CFL00005)' ($rbA.Status -eq 200 -and -not $hasPumpA2 -and $codeRestoredA -eq 'CFL00005') "hasPumpA=$hasPumpA2 dqCodeA=$codeRestoredA"
 
     # 11. Restart Site B rs-server.exe -> DB rules survive over static resource/ files on disk
     Stop-TrackedPid $pidRsB
@@ -452,7 +472,9 @@ created_at = "2026-12-01T12:00:00+08:00"
 
     $cbSiteB3 = (Invoke-Api $rsUrlB 'GET' '/api/metadata/codebook').Json
     $hasPumpB3 = @($cbSiteB3.objects | Where-Object { $_.internalCode -eq 'E2E_PUMP' }).Count -eq 1
-    Assert-Check 'DB-wins persistence across Site B rs-server restart (E2E_PUMP survived)' $hasPumpB3 "hasB=$hasPumpB3"
+    $dqSiteB3 = Invoke-Api $agentUrl 'GET' "/v1/sites/SiteB/meta-rules/sets/$setBId/dq-materials?q=E2E-DQ-LIVE" $agentTok
+    $hasDqB3 = $dqSiteB3.Status -eq 200 -and $dqSiteB3.Json.total -eq 1
+    Assert-Check 'DB-wins persistence across Site B rs-server restart (class + DQ E2E-DQ-LIVE survived)' ($hasPumpB3 -and $hasDqB3) "hasPumpB=$hasPumpB3 hasDqB=$hasDqB3"
 
     $summary = [ordered]@{
         status = 'PASS'

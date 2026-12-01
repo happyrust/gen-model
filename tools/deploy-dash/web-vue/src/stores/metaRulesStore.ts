@@ -22,6 +22,7 @@ export interface RuleSetMeta {
   sourceFilename?: string | null;
   updatedBy: string;
   updatedAt: string;
+  dqMaterialSeeded?: boolean;
 }
 
 export interface RuleSetSummary {
@@ -29,6 +30,7 @@ export interface RuleSetSummary {
   classCount: number;
   attrCount: number;
   dnCount: number;
+  dqMaterialCount?: number;
   isBound: boolean;
 }
 
@@ -106,6 +108,9 @@ export interface ImportPreviewReport {
   classCount: number;
   attrCount: number;
   dnCount: number;
+  dqMaterialCount?: number;
+  dqEmptyCodeCount?: number;
+  dqExprCountRows?: number;
   skippedRows: ImportRowIssue[];
   warnings: ImportRowIssue[];
 }
@@ -119,11 +124,36 @@ export interface RuleRevisionSummary {
   createdAt: string;
 }
 
+export interface DqMaterialRule {
+  itemId: string;
+  catrName: string;
+  standerNum?: string | null;
+  code?: string | null;
+  name?: string | null;
+  desc?: string | null;
+  unit?: string | null;
+  unitEn?: string | null;
+  count?: string | null;
+  level?: string | null;
+  sortOrder: number;
+  enabled: boolean;
+}
+
+export interface DqMaterialListReply {
+  ruleSetId: string;
+  revision: number;
+  total: number;
+  page: number;
+  limit: number;
+  items: DqMaterialRule[];
+}
+
 export interface RuleBundle {
   meta: RuleSetMeta;
   classes: CodebookClassRule[];
   attrs: CodebookAttrRule[];
   nominalDiameters: NominalDiameterRule[];
+  dqMaterials?: DqMaterialRule[];
 }
 
 const enc = encodeURIComponent;
@@ -136,7 +166,7 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
 
   const state = ref<MetaRulesStateReply | null>(null);
   const selectedSetId = ref('');
-  const activeTab = ref<'codebook' | 'dn'>('codebook');
+  const activeTab = ref<'codebook' | 'dn' | 'dq'>('codebook');
   const loading = ref(false);
   const offlineReason = ref('');
   const error = ref('');
@@ -151,10 +181,16 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
   const dnQuery = ref('');
   const nominalDiameters = ref<NominalDiameterRule[]>([]);
 
+  const dqQuery = ref('');
+  const dqPage = ref(1);
+  const dqLimit = ref(50);
+  const dqTotal = ref(0);
+  const dqMaterials = ref<DqMaterialRule[]>([]);
+
   const revisions = ref<RuleRevisionSummary[]>([]);
   const revisionsOpen = ref(false);
 
-  const importKind = ref<'excel' | 'dn'>('excel');
+  const importKind = ref<'excel' | 'dn' | 'dq'>('excel');
   const importPreview = ref<ImportPreviewReport | null>(null);
   const importFile = ref<{ name: string; bytes: Uint8Array } | null>(null);
   const importStrategy = ref<ImportStrategy>('replace');
@@ -207,6 +243,7 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
         limit: String(classLimit.value)
       });
       const reply = (await api(`/v1/meta-rules/sets/${enc(id)}/classes?${qs.toString()}`)) as ClassListReply;
+      if (selectedSetId.value !== id) return;
       classes.value = reply.items || [];
       classTotal.value = reply.total || 0;
       classPage.value = reply.page || 1;
@@ -223,14 +260,38 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
     }
     await guarded(async () => {
       const reply = (await api(`/v1/meta-rules/sets/${enc(id)}/nominal-diameters`)) as NominalDiameterListReply;
+      if (selectedSetId.value !== id) return;
       nominalDiameters.value = reply.items || [];
       offlineReason.value = '';
       error.value = '';
     }, (e) => handleError(e, '读取公称直径失败'));
   }
 
+  async function loadDqMaterials(page = dqPage.value): Promise<void> {
+    const id = selectedSetId.value;
+    if (!id) {
+      dqMaterials.value = [];
+      dqTotal.value = 0;
+      return;
+    }
+    await guarded(async () => {
+      const qs = new URLSearchParams({
+        q: dqQuery.value.trim(),
+        page: String(Math.max(1, page)),
+        limit: String(dqLimit.value)
+      });
+      const reply = (await api(`/v1/meta-rules/sets/${enc(id)}/dq-materials?${qs.toString()}`)) as DqMaterialListReply;
+      if (selectedSetId.value !== id) return;
+      dqMaterials.value = reply.items || [];
+      dqTotal.value = reply.total || 0;
+      dqPage.value = reply.page || 1;
+      offlineReason.value = '';
+      error.value = '';
+    }, (e) => handleError(e, '读取电气大宗材料失败'));
+  }
+
   async function loadSelectedData(): Promise<void> {
-    await Promise.all([loadClasses(1), loadNominalDiameters()]);
+    await Promise.all([loadClasses(1), loadNominalDiameters(), loadDqMaterials(1)]);
   }
 
   async function loadState(preferSetId?: string): Promise<void> {
@@ -254,6 +315,8 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
         classes.value = [];
         classTotal.value = 0;
         nominalDiameters.value = [];
+        dqMaterials.value = [];
+        dqTotal.value = 0;
       }
     }, (e) => handleError(e, '读取元数据规则状态失败'));
     if (gen === targetGen) loading.value = false;
@@ -429,7 +492,61 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
     }, (e) => handleError(e, '删除公称直径失败'));
   }
 
-  function openImport(kind: 'excel' | 'dn'): void {
+  async function upsertDqMaterial(
+    itemId: string,
+    input: {
+      catrName: string;
+      standerNum?: string | null;
+      code?: string | null;
+      name?: string | null;
+      desc?: string | null;
+      unit?: string | null;
+      unitEn?: string | null;
+      count?: string | null;
+      level?: string | null;
+      enabled?: boolean;
+    }
+  ): Promise<boolean> {
+    const id = selectedSetId.value;
+    if (!id) return false;
+    let saved = false;
+    await guarded(async () => {
+      await api(`/v1/meta-rules/sets/${enc(id)}/dq-materials/${enc(itemId)}`, {
+        method: 'PUT',
+        body: JSON.stringify({ ...input, expectedRevision: currentRevision.value })
+      });
+      ui.toast(`已保存电气材料 ${input.catrName}`, 'ok');
+      await loadState(id);
+      saved = true;
+    }, (e) => handleError(e, '保存电气材料失败'));
+    return saved;
+  }
+
+  async function deleteDqMaterial(itemId: string): Promise<void> {
+    const id = selectedSetId.value;
+    if (!id) return;
+    const ok = await ui.askConfirm({
+      title: '删除电气大宗材料',
+      body: `确定删除材料条目「${itemId}」吗？`,
+      okLabel: '删除',
+      danger: true
+    });
+    if (!ok) return;
+    await guarded(async () => {
+      const qs = currentRevision.value !== undefined ? `?expected_revision=${currentRevision.value}` : '';
+      await api(`/v1/meta-rules/sets/${enc(id)}/dq-materials/${enc(itemId)}${qs}`, { method: 'DELETE' });
+      ui.toast(`已删除电气材料 ${itemId}`, 'ok');
+      await loadState(id);
+    }, (e) => handleError(e, '删除电气材料失败'));
+  }
+
+  function importEndpoint(): string {
+    if (importKind.value === 'excel') return 'import-excel';
+    if (importKind.value === 'dq') return 'import-dq-material';
+    return 'import-dn';
+  }
+
+  function openImport(kind: 'excel' | 'dn' | 'dq'): void {
     importKind.value = kind;
     importPreview.value = null;
     importFile.value = null;
@@ -448,7 +565,7 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
     importFile.value = { name: fileName, bytes };
     importPreview.value = null;
     importBusy.value = true;
-    const endpoint = importKind.value === 'excel' ? 'import-excel' : 'import-dn';
+    const endpoint = importEndpoint();
     await guarded(async () => {
       const qs = new URLSearchParams({ mode: 'preview', strategy: importStrategy.value, filename: fileName });
       const res = (await apiUpload(`/v1/meta-rules/sets/${enc(id)}/${endpoint}?${qs.toString()}`, bytes)) as { report: ImportPreviewReport };
@@ -464,7 +581,7 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
     const gen = targetGen;
     importBusy.value = true;
     let applied = false;
-    const endpoint = importKind.value === 'excel' ? 'import-excel' : 'import-dn';
+    const endpoint = importEndpoint();
     await guarded(async () => {
       const qs = new URLSearchParams({ mode: 'apply', strategy: importStrategy.value, filename: file.name });
       if (currentRevision.value !== undefined) qs.set('expected_revision', String(currentRevision.value));
@@ -587,6 +704,10 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
     expandedClass.value = '';
     dnQuery.value = '';
     nominalDiameters.value = [];
+    dqQuery.value = '';
+    dqPage.value = 1;
+    dqTotal.value = 0;
+    dqMaterials.value = [];
     revisions.value = [];
     revisionsOpen.value = false;
     importPreview.value = null;
@@ -612,6 +733,11 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
     expandedClass,
     dnQuery,
     nominalDiameters,
+    dqQuery,
+    dqPage,
+    dqLimit,
+    dqTotal,
+    dqMaterials,
     revisions,
     revisionsOpen,
     importKind,
@@ -630,6 +756,7 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
     selectRuleSet,
     loadClasses,
     loadNominalDiameters,
+    loadDqMaterials,
     loadRevisions,
     createRuleSet,
     renameRuleSet,
@@ -641,6 +768,8 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
     deleteAttr,
     upsertNominalDiameter,
     deleteNominalDiameter,
+    upsertDqMaterial,
+    deleteDqMaterial,
     openImport,
     closeImport,
     previewImport,
