@@ -35,7 +35,7 @@ collab_relay = ["dep:rusqlite", "dep:hmac", "dep:uuid"]
 viewer = []                                                           #是否开启视图
 gen_model = ["aios_core/gen_model"]
 # 参数化三角化与设计布尔（`fast_model::manifold_tessellate` / `manifold_csg`）的开关。内核是 e3d-model 的 `e3d_model::csg`
-# （纯 Rust 的 manifold-rust，ADR-112），不再带依赖；名字留着，CI 与脚本里的 feature 清单不用改。
+# （纯 Rust 的 manifold-rust，ADR-113），不再带依赖；名字留着，CI 与脚本里的 feature 清单不用改。
 manifold = []
 # `sql`（MySQL 落库路）2026-09-07 整条退役：它从来没被任何默认集 / CI / 脚本打开过，
 # 而门后的代码早已编不过（`AiosDBMgr::get_global_pool` / `get_project_pools` 不在 aios_core 里）。
