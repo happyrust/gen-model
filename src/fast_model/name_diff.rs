@@ -270,6 +270,10 @@ pub trait ContentSource {
     fn referrers_available(&self) -> bool {
         true
     }
+    /// 这一侧的反向引用索引是否覆盖指定引用属性（自定义 UDA 引用可能没有反向表）。
+    fn has_reverse_table_for(&self, _ref_attr: &str) -> bool {
+        self.referrers_available()
+    }
 }
 
 /// 别的库里的引用目标现在叫什么：两侧用同一份，所以目标只是换了参考号、名称没变时两侧相同。
@@ -307,11 +311,22 @@ pub struct AncestorReadRule {
     pub attr: String,
 }
 
-/// 清单声明的「经引用读」规则：经 `ref_attr` 指向同库目标身上的 `target_attr` 变了，引用方判修改。
+/// 清单声明的「经引用读」规则：经 `ref_attr`（及其可选目标祖先 `target_ancestor_noun`）
+/// 读到的 `target_attr` 变了，引用方判修改。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ViaRefReadRule {
     pub ref_attr: String,
+    pub target_ancestor_noun: Option<String>,
     pub target_attr: String,
+}
+
+fn normalize_manifest_attr(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with(':') {
+        trimmed.to_string()
+    } else {
+        trimmed.to_ascii_uppercase()
+    }
 }
 
 /// 哪些属性算纯元数据（不参与比较）。
@@ -349,12 +364,7 @@ impl PureMetadata {
         let mut ancestor_rules = BTreeSet::new();
         let mut via_ref_rules = BTreeSet::new();
         for entry in &file.entries {
-            let attr = entry.attribute.trim();
-            let attr_norm = if attr.starts_with(':') {
-                attr.to_string()
-            } else {
-                attr.to_ascii_uppercase()
-            };
+            let attr_norm = normalize_manifest_attr(&entry.attribute);
             for access in &entry.access {
                 match access {
                     DatacenterReadAccess::Direct => {}
@@ -369,13 +379,24 @@ impl PureMetadata {
                         }
                     }
                     DatacenterReadAccess::ViaRef { ref_attr } => {
-                        // 引用目标的 NAME 已由 D23 `describe_target` 比较。
+                        // 直接引用目标的 NAME 已由 D23 `describe_target` 比较。
                         if attr_norm != "NAME" {
                             via_ref_rules.insert(ViaRefReadRule {
-                                ref_attr: ref_attr.trim().to_ascii_uppercase(),
+                                ref_attr: normalize_manifest_attr(ref_attr),
+                                target_ancestor_noun: None,
                                 target_attr: attr_norm.clone(),
                             });
                         }
+                    }
+                    DatacenterReadAccess::ViaRefAncestor {
+                        ref_attr,
+                        ancestor_noun,
+                    } => {
+                        via_ref_rules.insert(ViaRefReadRule {
+                            ref_attr: normalize_manifest_attr(ref_attr),
+                            target_ancestor_noun: Some(ancestor_noun.trim().to_ascii_uppercase()),
+                            target_attr: attr_norm.clone(),
+                        });
                     }
                 }
             }
@@ -765,7 +786,24 @@ impl Reader<'_, '_> {
         Ok(out)
     }
 
-    fn read_single_attr(&self, key: Key, attr_name: &str) -> Result<Option<String>, String> {
+    fn attributes_cached<'s>(
+        &self,
+        key: Key,
+        cache: &'s mut HashMap<Key, Vec<(String, AttrValue)>>,
+    ) -> Result<&'s [(String, AttrValue)], String> {
+        if !cache.contains_key(&key) {
+            let loaded = self.side.source.attributes(key)?;
+            cache.insert(key, loaded);
+        }
+        Ok(cache.get(&key).map(Vec::as_slice).unwrap_or(&[]))
+    }
+
+    fn read_single_attr_cached(
+        &self,
+        key: Key,
+        attr_name: &str,
+        cache: &mut HashMap<Key, Vec<(String, AttrValue)>>,
+    ) -> Result<Option<String>, String> {
         let header = self
             .side
             .index
@@ -782,10 +820,11 @@ impl Reader<'_, '_> {
         if attr_name.eq_ignore_ascii_case("TYPE") {
             return Ok(Some(header.noun.clone()));
         }
-        for (name, value) in self.side.source.attributes(key)? {
+        let attrs = self.attributes_cached(key, cache)?;
+        for (name, value) in attrs {
             if name.trim().eq_ignore_ascii_case(attr_name) {
                 let text = match value {
-                    AttrValue::Text(text) => text,
+                    AttrValue::Text(text) => text.clone(),
                     AttrValue::Refs(targets) => targets
                         .iter()
                         .map(|target| self.describe_target(*target))
@@ -804,6 +843,7 @@ impl Reader<'_, '_> {
             return Ok(Vec::new());
         }
         let index = self.side.index;
+        let mut cache = HashMap::new();
         let mut out = Vec::new();
         for (depth, at) in index.chain(key).into_iter().skip(1).enumerate() {
             let level = depth + 1;
@@ -817,7 +857,7 @@ impl Reader<'_, '_> {
                 let matched = header.noun.eq_ignore_ascii_case(&rule.ancestor_noun)
                     || (rule.ancestor_noun == "OWNER" && level == 1);
                 if matched && seen_attrs.insert(rule.attr.clone()) {
-                    let value = self.read_single_attr(at, &rule.attr)?;
+                    let value = self.read_single_attr_cached(at, &rule.attr, &mut cache)?;
                     out.push((
                         level,
                         header.noun.clone(),
@@ -831,17 +871,143 @@ impl Reader<'_, '_> {
         Ok(out)
     }
 
-    /// 构件及其名下无名成员经 `via_ref_reads` 规则读到的同库引用目标属性。
-    fn via_ref_reads(
-        &self,
-        key: Key,
-    ) -> Result<BTreeMap<(String, String, usize, String), (String, Option<String>)>, String> {
+    /// 构件及其名下无名成员经 `via_ref_reads` 规则读到的同库引用目标（及目标祖先、HREF 多跳）属性。
+    fn via_ref_reads(&self, key: Key) -> Result<ViaRefMap, String> {
         let mut out = BTreeMap::new();
         if self.metadata.via_ref_reads.is_empty() {
             return Ok(out);
         }
-        self.collect_via_ref_reads(key, "", 0, &mut out)?;
+        let mut cache = HashMap::new();
+        self.collect_via_ref_reads(key, "", 0, &mut cache, &mut out)?;
         Ok(out)
+    }
+
+    fn record_via_ref_rules(
+        &self,
+        path: &str,
+        ref_key: &str,
+        idx: usize,
+        hop: usize,
+        cur: Key,
+        cur_label: &str,
+        rules: &[&ViaRefReadRule],
+        cache: &mut HashMap<Key, Vec<(String, AttrValue)>>,
+        out: &mut ViaRefMap,
+    ) -> Result<(), String> {
+        for rule in rules {
+            if hop > 0 && rule.target_ancestor_noun.is_none() {
+                continue;
+            }
+            match &rule.target_ancestor_noun {
+                None => {
+                    let val = self.read_single_attr_cached(cur, &rule.target_attr, cache)?;
+                    out.insert(
+                        (
+                            path.to_string(),
+                            ref_key.to_string(),
+                            idx,
+                            hop,
+                            String::new(),
+                            rule.target_attr.clone(),
+                        ),
+                        (cur_label.to_string(), val),
+                    );
+                }
+                Some(anc_noun) => {
+                    let anc = self.side.index.chain(cur).into_iter().find(|at| {
+                        self.side
+                            .index
+                            .header(*at)
+                            .is_some_and(|hdr| hdr.noun.eq_ignore_ascii_case(anc_noun))
+                    });
+                    let entry = match anc {
+                        Some(anc_key) => {
+                            let anc_label = self.describe_target(anc_key);
+                            let val = self.read_single_attr_cached(anc_key, &rule.target_attr, cache)?;
+                            (anc_label, val)
+                        }
+                        None => (cur_label.to_string(), None),
+                    };
+                    out.insert(
+                        (
+                            path.to_string(),
+                            ref_key.to_string(),
+                            idx,
+                            hop,
+                            anc_noun.clone(),
+                            rule.target_attr.clone(),
+                        ),
+                        entry,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn record_href_valves(
+        &self,
+        path: &str,
+        idx: usize,
+        hop: usize,
+        cur: Key,
+        cur_label: &str,
+        out: &mut ViaRefMap,
+    ) -> Result<(), String> {
+        if !self
+            .side
+            .index
+            .header(cur)
+            .is_some_and(|hdr| hdr.noun.eq_ignore_ascii_case("BRAN"))
+        {
+            return Ok(());
+        }
+        let mut valves = Vec::new();
+        for member in self.side.source.members(cur)? {
+            if self
+                .side
+                .index
+                .header(member)
+                .is_some_and(|hdr| hdr.noun.eq_ignore_ascii_case("VALV"))
+            {
+                valves.push(self.describe_target(member));
+            }
+        }
+        if !valves.is_empty() {
+            valves.sort();
+            out.insert(
+                (
+                    path.to_string(),
+                    "HREF".to_string(),
+                    idx,
+                    hop,
+                    String::new(),
+                    "VALV.NAME".to_string(),
+                ),
+                (cur_label.to_string(), Some(valves.join(", "))),
+            );
+        }
+        Ok(())
+    }
+
+    fn next_href_target(
+        &self,
+        cur: Key,
+        cache: &mut HashMap<Key, Vec<(String, AttrValue)>>,
+    ) -> Result<Option<Key>, String> {
+        for (name, value) in self.attributes_cached(cur, cache)? {
+            if !name.trim().eq_ignore_ascii_case("HREF") {
+                continue;
+            }
+            if let AttrValue::Refs(targets) = value {
+                return Ok(targets.iter().copied().find(|t| {
+                    !is_null_key(*t)
+                        && dbno_of(*t) == self.dbnum
+                        && self.side.index.header(*t).is_some()
+                }));
+            }
+        }
+        Ok(None)
     }
 
     fn collect_via_ref_reads(
@@ -849,21 +1015,24 @@ impl Reader<'_, '_> {
         key: Key,
         path: &str,
         depth: usize,
-        out: &mut BTreeMap<(String, String, usize, String), (String, Option<String>)>,
+        cache: &mut HashMap<Key, Vec<(String, AttrValue)>>,
+        out: &mut ViaRefMap,
     ) -> Result<(), String> {
         if depth > MAX_OWNER_DEPTH {
             return Err(format!("{} 下成员嵌套超过 {MAX_OWNER_DEPTH} 层", key_text(key)));
         }
-        for (name, value) in self.side.source.attributes(key)? {
+        let own_attrs = self.attributes_cached(key, cache)?.to_vec();
+        for (name, value) in own_attrs {
             let AttrValue::Refs(targets) = value else {
                 continue;
             };
-            let ref_upper = name.trim().to_ascii_uppercase();
+            let ref_trimmed = name.trim();
+            let ref_key = normalize_manifest_attr(ref_trimmed);
             let rules: Vec<&ViaRefReadRule> = self
                 .metadata
                 .via_ref_reads
                 .iter()
-                .filter(|rule| rule.ref_attr == ref_upper)
+                .filter(|rule| rule.ref_attr.eq_ignore_ascii_case(ref_trimmed))
                 .collect();
             if rules.is_empty() {
                 continue;
@@ -875,18 +1044,40 @@ impl Reader<'_, '_> {
                 {
                     continue;
                 }
-                let target_label = self.describe_target(target);
-                for rule in &rules {
-                    let val = self.read_single_attr(target, &rule.target_attr)?;
-                    out.insert(
-                        (
-                            path.to_string(),
-                            ref_upper.clone(),
-                            idx,
-                            rule.target_attr.clone(),
-                        ),
-                        (target_label.clone(), val),
-                    );
+                if ref_key == "HREF" {
+                    let mut cur = target;
+                    let mut visited = BTreeSet::from([key, target]);
+                    for hop in 0..MAX_HREF_HOPS {
+                        let cur_label = self.describe_target(cur);
+                        if hop > 0 {
+                            out.insert(
+                                (
+                                    path.to_string(),
+                                    "HREF".to_string(),
+                                    idx,
+                                    hop,
+                                    String::new(),
+                                    "NAME".to_string(),
+                                ),
+                                (cur_label.clone(), Some(cur_label.clone())),
+                            );
+                        }
+                        self.record_via_ref_rules(
+                            path, &ref_key, idx, hop, cur, &cur_label, &rules, cache, out,
+                        )?;
+                        self.record_href_valves(path, idx, hop, cur, &cur_label, out)?;
+                        match self.next_href_target(cur, cache)? {
+                            Some(next_target) if visited.insert(next_target) => {
+                                cur = next_target;
+                            }
+                            _ => break,
+                        }
+                    }
+                } else {
+                    let target_label = self.describe_target(target);
+                    self.record_via_ref_rules(
+                        path, &ref_key, idx, 0, target, &target_label, &rules, cache, out,
+                    )?;
                 }
             }
         }
@@ -904,7 +1095,7 @@ impl Reader<'_, '_> {
             } else {
                 format!("{path}.{}", idx + 1)
             };
-            self.collect_via_ref_reads(member, &child_path, depth + 1, out)?;
+            self.collect_via_ref_reads(member, &child_path, depth + 1, cache, out)?;
         }
         Ok(())
     }
@@ -1148,13 +1339,17 @@ fn diff_ancestor_reads(
     }
 }
 
+const MAX_HREF_HOPS: usize = 5;
+const MAX_REFERRER_HOPS: usize = 5;
+type ViaRefKey = (String, String, usize, usize, String, String);
+type ViaRefMap = BTreeMap<ViaRefKey, (String, Option<String>)>;
+
 fn diff_via_ref_reads(
-    before: &BTreeMap<(String, String, usize, String), (String, Option<String>)>,
-    after: &BTreeMap<(String, String, usize, String), (String, Option<String>)>,
+    before: &ViaRefMap,
+    after: &ViaRefMap,
     log: &mut ChangeLog,
 ) {
-    let keys: BTreeSet<&(String, String, usize, String)> =
-        before.keys().chain(after.keys()).collect();
+    let keys: BTreeSet<&ViaRefKey> = before.keys().chain(after.keys()).collect();
     let shown = |value: &Option<String>| value.clone().unwrap_or_else(|| "（无）".to_string());
     for key in keys {
         let old = before.get(key);
@@ -1164,7 +1359,7 @@ fn diff_via_ref_reads(
         if old_val == new_val {
             continue;
         }
-        let (path, ref_attr, _, target_attr) = key;
+        let (path, ref_attr, _, hop, anc_noun, target_attr) = key;
         let label = new
             .or(old)
             .map(|(label, _)| label.as_str())
@@ -1174,6 +1369,16 @@ fn diff_via_ref_reads(
         } else {
             format!("成员[{path}] ")
         };
+        let hop_note = if *hop == 0 {
+            String::new()
+        } else {
+            format!("（第 {} 跳）", hop + 1)
+        };
+        let anc_note = if anc_noun.is_empty() {
+            String::new()
+        } else {
+            format!("的上级 {anc_noun}")
+        };
         let (from, to) = clip_pair(old_val, new_val);
         log.push(Change {
             kind: ChangeKind::Ref,
@@ -1182,7 +1387,7 @@ fn diff_via_ref_reads(
             from: from.clone(),
             to: to.clone(),
             text: format!(
-                "{prefix}经 {ref_attr} 引用的 {label} 的 {target_attr} 从 {} 改成 {}",
+                "{prefix}经 {ref_attr}{hop_note} 引用的 {label}{anc_note} 的 {target_attr} 从 {} 改成 {}",
                 shown(&from),
                 shown(&to)
             ),
@@ -1396,6 +1601,7 @@ fn placement_changed(a: &SideCtx, b: &SideCtx, key: Key) -> bool {
 
 /// 两侧都有的上级元素，是否改动了清单声明「从上级读」的属性（含上级改名）；读不出算变了。
 fn ancestor_attrs_changed(
+    input: &DiffInput,
     a: &SideCtx,
     b: &SideCtx,
     key: Key,
@@ -1434,6 +1640,7 @@ fn ancestor_attrs_changed(
         return true;
     };
     let extract = |attrs: Vec<(String, AttrValue)>, ctx: &SideCtx| -> BTreeMap<String, String> {
+        let r = reader(input, ctx);
         let mut out = BTreeMap::new();
         for (name, val) in attrs {
             let trimmed = name.trim();
@@ -1445,15 +1652,7 @@ fn ancestor_attrs_changed(
                 AttrValue::Text(text) => text,
                 AttrValue::Refs(targets) => targets
                     .iter()
-                    .map(|target| {
-                        if is_null_key(*target) {
-                            "<空引用>".to_string()
-                        } else if dbno_of(*target) != dbno_of(key) {
-                            key_text(*target)
-                        } else {
-                            ctx.real_name_of(*target).unwrap_or_else(|| key_text(*target))
-                        }
-                    })
+                    .map(|target| r.describe_target(*target))
                     .collect::<Vec<_>>()
                     .join(" "),
             };
@@ -1464,13 +1663,93 @@ fn ancestor_attrs_changed(
     extract(before, a) != extract(after, b)
 }
 
-/// 引用方的内容里有目标的描述（名称、祖先名称、同类序号），目标那边一变，引用方自己的记录没动也要比。
-/// 描述可能变了的元素：候选自己；候选的成员（成员表变了，同类序号可能变）；改了名或换了属主的候选子树里的元素
-/// （描述里带着祖先的名称）。逐个在两侧的反向引用表里找引用方，上卷到所属的有名构件。
+fn ancestor_attr_value_on_side(
+    input: &DiffInput,
+    ctx: &SideCtx,
+    key: Key,
+    ancestor_noun: &str,
+    attr_name: &str,
+) -> Result<Option<String>, String> {
+    let anc = ctx.side.index.chain(key).into_iter().find(|at| {
+        ctx.header(*at)
+            .is_some_and(|hdr| hdr.noun.eq_ignore_ascii_case(ancestor_noun))
+    });
+    let Some(anc_key) = anc else {
+        return Ok(None);
+    };
+    let mut cache = HashMap::new();
+    reader(input, ctx).read_single_attr_cached(anc_key, attr_name, &mut cache)
+}
+
+fn candidate_may_affect_unindexed_uda_rule(
+    input: &DiffInput,
+    a: &SideCtx,
+    b: &SideCtx,
+    candidates: &[Key],
+    rule: &ViaRefReadRule,
+) -> bool {
+    for candidate in candidates {
+        let old = a.header(*candidate);
+        let new = b.header(*candidate);
+        match &rule.target_ancestor_noun {
+            Some(anc_noun) => {
+                if old.is_some() && new.is_some() {
+                    let anc_rule = AncestorReadRule {
+                        ancestor_noun: anc_noun.clone(),
+                        attr: rule.target_attr.clone(),
+                    };
+                    if ancestor_attrs_changed(input, a, b, *candidate, &[anc_rule]) {
+                        return true;
+                    }
+                }
+                let owner_or_presence_changed = match (old, new) {
+                    (Some(o), Some(n)) => o.owner != n.owner,
+                    (None, None) => false,
+                    _ => true,
+                };
+                if owner_or_presence_changed {
+                    let before_val = ancestor_attr_value_on_side(
+                        input,
+                        a,
+                        *candidate,
+                        anc_noun,
+                        &rule.target_attr,
+                    );
+                    let after_val = ancestor_attr_value_on_side(
+                        input,
+                        b,
+                        *candidate,
+                        anc_noun,
+                        &rule.target_attr,
+                    );
+                    match (before_val, after_val) {
+                        (Ok(bv), Ok(av)) if bv != av => return true,
+                        (Err(_), _) | (_, Err(_)) => return true,
+                        _ => {}
+                    }
+                }
+            }
+            None => {
+                let single_rule = AncestorReadRule {
+                    ancestor_noun: "OWNER".to_string(),
+                    attr: rule.target_attr.clone(),
+                };
+                if ancestor_attrs_changed(input, a, b, *candidate, &[single_rule]) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 引用方的内容里有目标的描述（名称、祖先名称、同类序号）以及经引用读取的属性；目标那边一变，
+/// 引用方自己的记录没动也要比（支持到多跳 `via_ref` 与目标祖先/子 VALV 读取）。
 ///
-/// 这一步做不完（某一侧找不了引用方、点查失败、要查的元素超过 `cap`）回 `false`：调用方改成范围里每个名称
-/// 都比内容，不留下没比过就记未修改的引用方。
+/// 这一步做不完（某一侧找不了引用方、自定义 UDA 引用缺反向表且命中相关属性变化、点查失败、
+/// 或要查的元素超过 `cap`）回 `false`：调用方改成范围里每个名称都比内容。
 fn touch_referrers(
+    input: &DiffInput,
     a: &SideCtx,
     b: &SideCtx,
     candidates: &[Key],
@@ -1482,48 +1761,124 @@ fn touch_referrers(
         warnings.push("有一侧找不了引用方（反向引用表没挂上）：这一次范围里每个名称都逐个比内容".to_string());
         return false;
     }
-    let mut keys: BTreeSet<Key> = BTreeSet::new();
+    for rule in &input.metadata.via_ref_reads {
+        if rule.ref_attr.starts_with(':')
+            && (!a.side.source.has_reverse_table_for(&rule.ref_attr)
+                || !b.side.source.has_reverse_table_for(&rule.ref_attr))
+            && candidate_may_affect_unindexed_uda_rule(input, a, b, candidates, rule)
+        {
+            warnings.push(format!(
+                "反向引用表未覆盖自定义属性 {} 且候选触及 {}：这一次范围里每个名称都逐个比内容",
+                rule.ref_attr, rule.target_attr
+            ));
+            return false;
+        }
+    }
+    let via_ref_ancestor_rules: Vec<AncestorReadRule> = input
+        .metadata
+        .via_ref_reads
+        .iter()
+        .filter_map(|rule| {
+            rule.target_ancestor_noun
+                .as_ref()
+                .map(|noun| AncestorReadRule {
+                    ancestor_noun: noun.clone(),
+                    attr: rule.target_attr.clone(),
+                })
+        })
+        .collect();
+    let mut visited: BTreeSet<Key> = BTreeSet::new();
     for candidate in candidates {
-        keys.insert(*candidate);
+        visited.insert(*candidate);
         for ctx in [a, b] {
             if ctx.header(*candidate).is_some()
                 && let Ok(members) = ctx.side.source.members(*candidate)
             {
-                keys.extend(members);
+                visited.extend(members);
             }
         }
-        if let (Some(old), Some(new)) = (a.header(*candidate), b.header(*candidate))
-            && (old.name != new.name || old.owner != new.owner)
-        {
-            keys.extend(a.side.index.subtree(*candidate));
-            keys.extend(b.side.index.subtree(*candidate));
+        let old = a.header(*candidate);
+        let new = b.header(*candidate);
+        if old.is_some_and(|h| h.noun.eq_ignore_ascii_case("VALV")) {
+            if let Some(owner) = old.and_then(|h| h.owner) {
+                visited.insert(owner);
+            }
+        }
+        if new.is_some_and(|h| h.noun.eq_ignore_ascii_case("VALV")) {
+            if let Some(owner) = new.and_then(|h| h.owner) {
+                visited.insert(owner);
+            }
+        }
+        let header_or_anc_changed = match (old, new) {
+            (Some(o), Some(n)) => {
+                o.name != n.name
+                    || o.owner != n.owner
+                    || ancestor_attrs_changed(input, a, b, *candidate, &via_ref_ancestor_rules)
+            }
+            _ => false,
+        };
+        if header_or_anc_changed {
+            visited.extend(a.side.index.subtree(*candidate));
+            visited.extend(b.side.index.subtree(*candidate));
         }
     }
-    if keys.len() > cap {
+    if visited.len() > cap {
         warnings.push(format!(
             "引用目标可能变了的元素有 {} 个，超过一次找引用方的上限 {cap}：这一次范围里每个名称都逐个比内容",
-            keys.len()
+            visited.len()
         ));
         return false;
     }
+    let mut frontier: Vec<Key> = visited.iter().copied().collect();
     let mut failures = 0usize;
     let mut first_failure = None;
-    for key in keys {
-        for ctx in [a, b] {
-            match ctx.side.source.referrers(key) {
-                Ok(referrers) => {
-                    for referrer in referrers {
-                        if ctx.header(referrer).is_some() {
+    for _hop in 0..MAX_REFERRER_HOPS {
+        if frontier.is_empty() {
+            break;
+        }
+        let mut next_frontier = Vec::new();
+        for key in frontier {
+            for ctx in [a, b] {
+                match ctx.side.source.referrers(key) {
+                    Ok(referrers) => {
+                        for referrer in referrers {
+                            if ctx.header(referrer).is_none() {
+                                continue;
+                            }
                             touched.extend(ctx.roll_up(referrer));
+                            if visited.insert(referrer) {
+                                if visited.len() > cap {
+                                    warnings.push(format!(
+                                        "多跳追踪引用方超过上限 {cap}：这一次范围里每个名称都逐个比内容"
+                                    ));
+                                    return false;
+                                }
+                                next_frontier.push(referrer);
+                            }
+                            if let Some(unit_key) = ctx.unit_of(referrer)
+                                && visited.insert(unit_key)
+                            {
+                                if visited.len() > cap {
+                                    warnings.push(format!(
+                                        "多跳追踪引用方超过上限 {cap}：这一次范围里每个名称都逐个比内容"
+                                    ));
+                                    return false;
+                                }
+                                next_frontier.push(unit_key);
+                            }
                         }
                     }
-                }
-                Err(reason) => {
-                    failures += 1;
-                    first_failure.get_or_insert(reason);
+                    Err(reason) => {
+                        failures += 1;
+                        first_failure.get_or_insert(reason);
+                    }
                 }
             }
         }
+        if first_failure.is_some() {
+            break;
+        }
+        frontier = next_frontier;
     }
     if let Some(reason) = first_failure {
         warnings.push(format!(
@@ -1765,12 +2120,17 @@ pub(crate) fn diff_by_name_capped(input: &DiffInput, referrer_cap: usize) -> Dif
                     touched.extend(b.real_name_of(key));
                 }
             }
-            // 单元之上的元素位置/方向、或清单声明从上级读的属性变了：它下面每个有真实名字的单元都要比（D21）。
+            // 单元（含外层单元及其嵌套成员）位置/方向、或清单声明从上级读的属性变了：它下面每个有真实名字的单元都要比（D21）。
             if old.is_some()
                 && new.is_some()
-                && b.unit_of(*candidate).is_none()
                 && (placement_changed(&a, &b, *candidate)
-                    || ancestor_attrs_changed(&a, &b, *candidate, &input.metadata.ancestor_reads))
+                    || ancestor_attrs_changed(
+                        input,
+                        &a,
+                        &b,
+                        *candidate,
+                        &input.metadata.ancestor_reads,
+                    ))
             {
                 for key in b.side.index.subtree(*candidate) {
                     if b.is_unit(key) {
@@ -1779,8 +2139,16 @@ pub(crate) fn diff_by_name_capped(input: &DiffInput, referrer_cap: usize) -> Dif
                 }
             }
         }
-        touch_referrers(&a, &b, candidates, referrer_cap, &mut touched, &mut outcome.warnings)
-            .then_some(touched)
+        touch_referrers(
+            input,
+            &a,
+            &b,
+            candidates,
+            referrer_cap,
+            &mut touched,
+            &mut outcome.warnings,
+        )
+        .then_some(touched)
     });
 
     // 改名：同一个元素两侧的真实名字不同，而且旧名称在目标一侧已经没有了。

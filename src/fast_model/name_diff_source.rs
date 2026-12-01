@@ -258,6 +258,18 @@ impl ContentSource for SetContent {
     fn referrers_available(&self) -> bool {
         self.references.is_some()
     }
+
+    fn has_reverse_table_for(&self, ref_attr: &str) -> bool {
+        let Some(references) = &self.references else {
+            return false;
+        };
+        let target = ref_attr.trim();
+        references
+            .borrow()
+            .tables
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(target))
+    }
 }
 
 /// 别的库里引用目标现在的名称：按库号开一个钉在文件最新会话上的 `DbSet`，读存的 `NAME`。打不开的库、
