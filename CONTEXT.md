@@ -22,6 +22,10 @@ _Avoid_: 重生成根、regen root、目标根
 一个合法 refno 属于哪个 `dbnum`，由它自己的 `word0` **按位解出**：`w0 & 0x1FFF | (w0 >> 13) & 0x3E000`（`vendor/e3d-io` `RefNo::dbno()`，与 core.dll `DB_Element::dbno` / `sub_5B05260` 同式，2.1 / 3.1 一致；证据 `docs/evidence/2026-09-12-ida-core-dabacon-refno-routing.md`）。bits 13..25 是 extent 号，所以同一库每个 extent 一个不同的 `word0`——`word0` 不是 `dbnum`，但也**不需要任何表**来反查。gen-model 里唯一的解法是 `data_interface::refno_route::refno_dbnum()`（`tests/refno_native_guards.rs` 守着，位公式别处不得再写）；解不出（`word1` 为负、dbno 为 0）是 `InvalidRefNo`，与「不在 MDB」分开报。
 _Avoid_: Ref0 库归属、ref0 反查、ref0 → dbnum 表、把 word0 当作 dbnum、逐库试查
 
+**层级索引 (Tree Index, `tree_idx`)**：
+`pe` 之外另存的一份「每个元素在层级里的位置」：`tree_idx:[dbnum, 顶, …, 父, 自己] → { target, noun }`，例如 `[7997, WORL, SITE, ZONE, EQUI]`。路径是 `[dbnum]` 加上从顶到自己的属主链，每一级是 refno 的打包值（`fn::refno_u64`），第一段的 `dbnum` 由 refno 按位解出（见「RefNo 库归属」）；WORL 和别的元素一样占一段，库里没有的属主（`pe:0_0`）不占。查一个节点的整棵子树是一段主键区间 `[P, NONE]..=[P]`（库里的键序是子孙在前、自己在后）。只给设计库建；行由后台按 `pe` 行对账写（`data_interface::tree_idx`），不随元素事务写。能不能用看状态行 `tree_idx_state:{dbnum}`：它在、对到的水位等于 `applied_sesno`、此刻没有任务在写这个库，才用；否则沿 `pe_owner` 走（ADR-114）。层级的权威仍是 `pe.owner` 与 `pe_owner`，索引只是它们的一份排好序的副本。
+_Avoid_: 不看状态行直接用索引、拿索引当层级的权威、路径里用成员槽位、下界写成 `[P]` 的区间、指望区间扫出来是成员序、一句话把整个库的行读回来（连接上一帧上限 16 MiB，要按主键分页）
+
 **dbnum 路由目录 (dbnum Route Directory)**：
 `dbnum → 文件`的那张表（`data_interface::mdb_route_directory::MdbRouteDirectory`），只从当前 MDB 的 SYS/CURD 成员清单与每个成员文件的 60 字节头造（`from_membership`），再并入依赖项目（MDB 闭包里的每个项目，ADR-078）的 CATA / PROP 文件头（`add_dependency_dir`），**不读任何元素**。它回答的是「这个 dbnum 的文件在哪、是什么类型、用哪份模板」（`pin` / `pin_for(preferred_project)`，`sesno: None` = 开库时冻最新），不回答「这个 refno 在哪个库」——那是位解码的事。同号跨项目按 `preferred_project` 选同类型副本并核头，MDB 声明路径胜出，落选的只记 `shadowed`。属性服务、树服务、探针三处的定位器都从它造；解出的 dbnum 不在目录里是 `DbNotInMdb`（声明了没文件是 `NoFileForDbnum`），**不回退扫描**。
 _Avoid_: 定位器（泛指时）、ref0 定位器、`InMemoryCataLocator`（生产路径）、骨架的 `locator_parts()`
