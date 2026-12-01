@@ -307,7 +307,7 @@ const WALL_FLOOR_NOUNS: &[&str] = &["WALL", "GWALL", "CWALL", "STWALL", "PANE", 
 /// 管道全部件（BRAN 下所有带几何的元件）。
 const PIPE_NOUNS: &[&str] = &[
     "TUBE", "ELBO", "BEND", "TEE", "REDU", "OLET", "CAP", "WELD", "PCOM", "SPBL", "FLAN", "FLANGE",
-    "FLBI", "VALV", "GASK", "ATTA", "VTEX", "FIXI", "SEAM", "SCOM",
+    "FBLI", "FLBI", "VALV", "GASK", "ATTA", "VTEX", "FIXI", "SEAM", "SCOM",
 ];
 
 /// 管身口径（不含法兰和阀门）。
@@ -316,9 +316,9 @@ const PIPE_BODY_NOUNS: &[&str] = &[
 ];
 
 /// 法兰类元件 noun（水工#1-1 / #1-3）。
-const FLANGE_NOUNS: &[&str] = &["FLAN", "FLANGE", "FLBI"];
+const FLANGE_NOUNS: &[&str] = &["FLAN", "FLANGE", "FBLI", "FLBI"];
 /// 通风风管法兰与插条/加固接口 noun（通风#2 / #3）。
-const HVAC_FLANGE_NOUNS: &[&str] = &["FLAN", "FLANGE", "FLBI", "SJOI", "STIF"];
+const HVAC_FLANGE_NOUNS: &[&str] = &["FLAN", "FLANGE", "FBLI", "FLBI", "SJOI", "STIF"];
 
 /// 阀门类元件 noun（水工#3-1 阀门手轮外缘净距）。
 const VALVE_NOUNS: &[&str] = &["VALV"];
@@ -349,8 +349,8 @@ const OPENING_NOUNS: &[&str] = &["HOLE", "OPEN", "SLH", "FITT", "FIXI", "NBOX", 
 /// 管道与风管合集（通风#10 管道与孔洞四周净距）。
 const PIPE_AND_DUCT_NOUNS: &[&str] = &[
     "TUBE", "ELBO", "BEND", "TEE", "REDU", "OLET", "CAP", "WELD", "PCOM", "SPBL", "FLAN", "FLANGE",
-    "FLBI", "VALV", "GASK", "ATTA", "VTEX", "FIXI", "SEAM", "SCOM", "STRT", "TAPE", "TRNS", "BRCO",
-    "OFST", "THRE", "MESH",
+    "FBLI", "FLBI", "VALV", "GASK", "ATTA", "VTEX", "FIXI", "SEAM", "SCOM", "STRT", "TAPE", "TRNS",
+    "BRCO", "OFST", "THRE", "MESH",
 ];
 
 /// 设备 noun（通风#12 风机：含 ZV 关键字的 EQUI/EQUIP）。
@@ -367,9 +367,9 @@ const DUCT_NOUNS: &[&str] = &[
 /// 电缆桥架元件 noun（含 `FTUB`/`FTUBE`，覆盖电气#1/#2/#5/#6/#7/#8/#62）。
 const CABLE_TRAY_NOUNS: &[&str] = &["CTRAY", "FTUB", "FTUBE", "CABLE", "TRYB", "TRYS"];
 
-/// 布置#6 法兰集：`FLAN`/`FLANGE` 全收，`PCOM`/`FLBI` 仅收命名含 `KD` 者。
-const LAYOUT_FLANGE_NOUNS: &[&str] = &["FLAN", "FLANGE", "PCOM", "FLBI"];
-const LAYOUT_FLANGE_KD_ONLY_NOUNS: &[&str] = &["PCOM", "FLBI"];
+/// 布置#6 法兰集：`FLAN`/`FLANGE` 全收，`PCOM`/`FBLI`/`FLBI` 仅收命名含 `KD` 者。
+const LAYOUT_FLANGE_NOUNS: &[&str] = &["FLAN", "FLANGE", "PCOM", "FBLI", "FLBI"];
+const LAYOUT_FLANGE_KD_ONLY_NOUNS: &[&str] = &["PCOM", "FBLI", "FLBI"];
 
 /// 仪表元件 noun（仪控#17 带毛细管通风温度开关：INST 名含 ST）。
 const INST_NOUNS: &[&str] = &["INST"];
@@ -381,7 +381,7 @@ const REMOTE_ACTUATOR_NOUNS: &[&str] = &["QUIP", "EQUI", "EQUIP"];
 /// 仪控管座 noun（布置#22–#25：OLET 的 `:YKSX`/`YKSX` 含仪表位号）。
 const OLET_NOUNS: &[&str] = &["OLET"];
 const YKSX_ATTR_KEYS: &[&str] = &[":YKSX", "YKSX"];
-const OLET_DIR_ATTR_KEYS: &[&str] = &["P1_P2_DIR", "P2_DIR", "DIR", "ORI"];
+const OLET_DIR_ATTR_KEYS: &[&str] = &["P1_P2_DIR", "P2_DIR", "DIR", "SPSP", ":MDSComment", "ORI"];
 
 /// 配电开关柜命名后缀（电气#17/#18/#19/#B35：EQUI NAME 以 RD/DL/TB 结尾）。
 const CABINET_SUFFIXES: &[&str] = &["RD", "DL", "TB"];
@@ -1025,7 +1025,7 @@ pub static RULES: &[RuleSpec] = &[
         measure: MeasureMode::Surface3D,
         threshold_mm: 100.0,
         op: CmpOp::Gte,
-        exclude_same_bran: false,
+        exclude_same_bran: true,
         dedup_pairs: true,
     },
     RuleSpec {
@@ -2569,6 +2569,36 @@ fn equipment_unions(entries: &[Item], attrs: &dyn ElementAttributes) -> HashMap<
     )
 }
 
+fn is_non_equipment_child_noun(noun: &str) -> bool {
+    EQUI_NOUNS.contains(&noun)
+        || noun == precise::TUBE_UNION_NOUN
+        || PIPE_NOUNS.contains(&noun)
+        || DUCT_NOUNS.contains(&noun)
+        || CABLE_TRAY_NOUNS.contains(&noun)
+        || STRUCTURE_NOUNS.contains(&noun)
+}
+
+/// 判断空间条目 `cand` 是否与合并后的设备 `item`（或反向）属于同一台 `EQUI`。
+/// 设备在 `TargetSpec::AnyOther` / 全库树里会遇到自己名下的 `BOX`/`CYLI`/`NOZZ` 等基本体，
+/// 合并盒包裹它们导致距离恒为 `0.0 mm`，必须在最近目标筛选前排除。
+fn is_same_equipment_member(
+    item: &Item,
+    cand: &RStarBoundingBox,
+    attrs: &dyn ElementAttributes,
+) -> bool {
+    if EQUI_NOUNS.contains(&item.noun.as_str()) && !is_non_equipment_child_noun(&cand.noun) {
+        return attrs
+            .ancestor_of_noun(cand.refno, "EQUI")
+            .is_some_and(|(eq, _)| eq == item.refno);
+    }
+    if EQUI_NOUNS.contains(&cand.noun.as_str()) && !is_non_equipment_child_noun(&item.noun) {
+        return attrs
+            .ancestor_of_noun(item.refno, "EQUI")
+            .is_some_and(|(eq, _)| eq == cand.refno);
+    }
+    false
+}
+
 /// [`equipment_unions`] 的通用形：房间规则的条目类型不同，也走这一份。
 fn equipment_unions_from<'a>(
     entries: impl Iterator<Item = (RefU64, &'a str, Aabb)>,
@@ -2576,13 +2606,7 @@ fn equipment_unions_from<'a>(
 ) -> HashMap<RefU64, Aabb> {
     let mut unions: HashMap<RefU64, Aabb> = HashMap::new();
     for (refno, noun, aabb) in entries {
-        if EQUI_NOUNS.contains(&noun)
-            || noun == precise::TUBE_UNION_NOUN
-            || PIPE_NOUNS.contains(&noun)
-            || DUCT_NOUNS.contains(&noun)
-            || CABLE_TRAY_NOUNS.contains(&noun)
-            || STRUCTURE_NOUNS.contains(&noun)
-        {
+        if is_non_equipment_child_noun(noun) {
             continue;
         }
         let Some((equipment, _)) = attrs.ancestor_of_noun(refno, "EQUI") else {
@@ -2669,7 +2693,11 @@ fn xy_min_distance(a: &Aabb, b: &Aabb) -> f32 {
 fn horizontal_axis_xy(aabb: &Aabb, refno: RefU64, attrs: &dyn ElementAttributes) -> [f32; 2] {
     for key in ["AXIS", "DIR", "ORI"] {
         if let Some(raw) = attrs.attr_string_of(refno, key)
-            && let Some(v) = parse_dir_vec3(&raw)
+            && let Some(v) = if key.eq_ignore_ascii_case("ORI") {
+                parse_cardinal_or_pdms_z_dir(&raw)
+            } else {
+                parse_dir_vec3(&raw)
+            }
         {
             let h = v[0].hypot(v[1]);
             if h > 1.0e-4 {
@@ -2732,9 +2760,13 @@ fn resolve_cabinet_front_xy(
     dir_attrs: &[&str],
     attrs: &dyn ElementAttributes,
 ) -> [f32; 2] {
-    for key in dir_attrs {
+    for &key in dir_attrs {
         if let Some(raw) = attrs.attr_string_of(refno, key)
-            && let Some(v) = parse_dir_vec3(&raw)
+            && let Some(v) = if key.eq_ignore_ascii_case("ORI") {
+                parse_cardinal_or_pdms_z_dir(&raw)
+            } else {
+                parse_dir_vec3(&raw)
+            }
         {
             let h = v[0].hypot(v[1]);
             if h > 1.0e-4 {
@@ -2781,22 +2813,145 @@ fn normalize_dir3(v: [f32; 3]) -> Option<[f32; 3]> {
     Some([v[0] / len, v[1] / len, v[2] / len])
 }
 
-/// 解析方向字符串：支持 PDMS 轴向词（`U`/`D`/`E`/`W`/`N`/`S`/`+Z` 等）与三维向量。
-fn parse_dir_vec3(raw: &str) -> Option<[f32; 3]> {
-    let upper = raw.trim().to_ascii_uppercase();
-    match upper.as_str() {
-        "U" | "UP" | "+Z" | "Z" => return Some([0.0, 0.0, 1.0]),
-        "D" | "DOWN" | "-Z" => return Some([0.0, 0.0, -1.0]),
-        "E" | "EAST" | "+X" | "X" => return Some([1.0, 0.0, 0.0]),
-        "W" | "WEST" | "-X" => return Some([-1.0, 0.0, 0.0]),
-        "N" | "NORTH" | "+Y" | "Y" => return Some([0.0, 1.0, 0.0]),
-        "S" | "SOUTH" | "-Y" => return Some([0.0, -1.0, 0.0]),
-        _ => {}
+/// 检查大写文本中是否含非字母数字边界的编码（如 `H2` 命中 `ZD_FLUID=H2`/`H2-HYDROGEN`，而不误命中 `H2O`）。
+pub(crate) fn has_token_code(text_upper: &str, code_upper: &str) -> bool {
+    let bytes = text_upper.as_bytes();
+    let code_bytes = code_upper.as_bytes();
+    if code_bytes.is_empty() || bytes.len() < code_bytes.len() {
+        return false;
+    }
+    for start in 0..=bytes.len() - code_bytes.len() {
+        if &bytes[start..start + code_bytes.len()] != code_bytes {
+            continue;
+        }
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let end = start + code_bytes.len();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// 检查大写文本中是否含非英文字母边界的编码（如 `KD` 命中 `-KD-` / `KD01` 而不误命中 `NOKD`）。
+fn has_delimited_code(text_upper: &str, code_upper: &str) -> bool {
+    let bytes = text_upper.as_bytes();
+    let code_bytes = code_upper.as_bytes();
+    if code_bytes.is_empty() || bytes.len() < code_bytes.len() {
+        return false;
+    }
+    for start in 0..=bytes.len() - code_bytes.len() {
+        if &bytes[start..start + code_bytes.len()] != code_bytes {
+            continue;
+        }
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphabetic();
+        let end = start + code_bytes.len();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphabetic();
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// 从 `KEY=VALUE;KEY2=VALUE2` 格式字符串中提取指定键的值（大小写不敏感）。
+pub(crate) fn extract_kv_tag<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
+    for seg in raw.split([';', ',', '\n', '\r']) {
+        for tok in seg.split_whitespace() {
+            if let Some((k, v)) = tok.split_once('=')
+                && k.trim().eq_ignore_ascii_case(key)
+            {
+                let cleaned = v.trim().trim_matches(&['\'', '"'][..]);
+                if !cleaned.is_empty() {
+                    return Some(cleaned);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_cardinal_word(token: &str) -> Option<[f32; 3]> {
+    match token.trim().to_ascii_uppercase().as_str() {
+        "U" | "UP" | "+Z" | "Z" => Some([0.0, 0.0, 1.0]),
+        "D" | "DOWN" | "-Z" => Some([0.0, 0.0, -1.0]),
+        "E" | "EAST" | "+X" | "X" => Some([1.0, 0.0, 0.0]),
+        "W" | "WEST" | "-X" => Some([-1.0, 0.0, 0.0]),
+        "N" | "NORTH" | "+Y" | "Y" => Some([0.0, 1.0, 0.0]),
+        "S" | "SOUTH" | "-Y" => Some([0.0, -1.0, 0.0]),
+        _ => None,
+    }
+}
+
+/// 仅从 PDMS 轴向词、`DIR=<轴向>` 或复合朝向串（如 `Y IS E AND Z IS N WRT /*`）解析方向，
+/// 绝不把 Dabacon 三元欧拉角 `ORI`（`rx,ry,rz`）误当笛卡尔向量。
+pub(crate) fn parse_cardinal_or_pdms_z_dir(raw: &str) -> Option<[f32; 3]> {
+    let trimmed = raw.trim();
+    if let Some(dir) = parse_cardinal_word(trimmed) {
+        return Some(dir);
+    }
+    if let Some(kv) = extract_kv_tag(trimmed, "DIR")
+        && let Some(dir) = parse_cardinal_word(kv)
+    {
+        return Some(dir);
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if let Some(idx) = upper.find("Z IS ") {
+        let rest = upper[idx + 5..].trim_start();
+        let token = rest.split_whitespace().next()?;
+        return parse_cardinal_word(token);
+    }
+    None
+}
+
+/// 解析方向字符串：支持 PDMS 轴向词（`U`/`D`/`E`/`W`/`N`/`S`/`+Z` 等）、`Z IS <dir>` 与显式三维向量。
+pub(crate) fn parse_dir_vec3(raw: &str) -> Option<[f32; 3]> {
+    if let Some(dir) = parse_cardinal_or_pdms_z_dir(raw) {
+        return Some(dir);
     }
     parse_point_vec3(raw).and_then(normalize_dir3)
 }
 
-/// 解析物项安装空间方向：优先 `P1`/`P2` 坐标差 `P1→P2`，其次 `dir_attrs`，缺省回退 `default_dir`。
+fn ori_rot_mat(ori_deg: [f32; 3]) -> glam::DMat3 {
+    glam::DMat3::from_rotation_z((ori_deg[2] as f64).to_radians())
+        * glam::DMat3::from_rotation_y((ori_deg[1] as f64).to_radians())
+        * glam::DMat3::from_rotation_x((ori_deg[0] as f64).to_radians())
+}
+
+fn resolve_world_ori_dir(
+    refno: RefU64,
+    local_dir: [f32; 3],
+    attrs: &dyn ElementAttributes,
+) -> Option<[f32; 3]> {
+    let mut chain: Vec<glam::DMat3> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cur = Some(refno);
+    let mut saw_euler = false;
+    while let Some(r) = cur {
+        if r.0 == 0 || !seen.insert(r) || chain.len() >= 64 {
+            break;
+        }
+        if let Some(raw) = attrs.attr_string_of(r, "ORI")
+            && let Some(ang) = parse_point_vec3(&raw)
+        {
+            saw_euler = true;
+            chain.push(ori_rot_mat(ang));
+        }
+        cur = attrs.owner_of(r);
+    }
+    if !saw_euler {
+        return None;
+    }
+    let mut rot = glam::DMat3::IDENTITY;
+    for r in chain.iter().rev() {
+        rot *= *r;
+    }
+    let v = rot * glam::DVec3::new(local_dir[0] as f64, local_dir[1] as f64, local_dir[2] as f64);
+    normalize_dir3([v.x as f32, v.y as f32, v.z as f32])
+}
+
+/// 解析物项安装空间方向：优先 `P1`/`P2` 坐标差 `P1→P2`，其次 `dir_attrs`（区分 PDMS 文本与 Dabacon 欧拉 `ORI`），缺省回退 `default_dir`。
 fn resolve_item_direction(
     item: &Item,
     dir_attrs: &[&str],
@@ -2816,12 +2971,34 @@ fn resolve_item_direction(
     {
         return dir;
     }
-    for key in dir_attrs {
+    let mut wants_ori = false;
+    for &key in dir_attrs {
+        if key.eq_ignore_ascii_case("ORI") {
+            wants_ori = true;
+            if let Some(raw) = attrs.attr_string_of(item.refno, key)
+                && let Some(dir) = parse_cardinal_or_pdms_z_dir(&raw)
+            {
+                return dir;
+            }
+            continue;
+        }
+        if key.eq_ignore_ascii_case("SPSP") || key.eq_ignore_ascii_case(":MDSComment") {
+            if let Some(raw) = attrs.attr_string_of(item.refno, key)
+                && let Some(dir_val) = extract_kv_tag(&raw, "DIR")
+                && let Some(dir) = parse_dir_vec3(dir_val)
+            {
+                return dir;
+            }
+            continue;
+        }
         if let Some(raw) = attrs.attr_string_of(item.refno, key)
             && let Some(dir) = parse_dir_vec3(&raw)
         {
             return dir;
         }
+    }
+    if wants_ori && let Some(dir) = resolve_world_ori_dir(item.refno, default_dir, attrs) {
+        return dir;
     }
     normalize_dir3(default_dir).unwrap_or([0.0, 0.0, 1.0])
 }
@@ -3390,37 +3567,104 @@ fn is_wall_penetrating(
     crosses_thin && overlaps_long && overlaps_z
 }
 
-fn is_liquid_root_valve(item: &Item, attrs: &dyn ElementAttributes) -> bool {
-    let has_tag = YKSX_ATTR_KEYS.iter().any(|k| {
-        attrs
-            .attr_string_of(item.refno, k)
-            .is_some_and(|v| !v.trim().is_empty())
-    });
-    if !has_tag {
-        return false;
+/// 解析仪控位号标记（优先 `:YKSX`/`YKSX`，其次标准字典 `SPLN` 或 `SPSP`/`:MDSComment` 中的 `YKSX=` 键值）。
+pub(crate) fn resolve_yksx_tag(
+    refno: RefU64,
+    bran: Option<RefU64>,
+    attrs: &dyn ElementAttributes,
+) -> Option<String> {
+    for &key in YKSX_ATTR_KEYS {
+        if let Some(v) = attrs.attr_string_of(refno, key)
+            && !v.trim().is_empty()
+        {
+            return Some(v.trim().to_string());
+        }
     }
-    let bran = bran_of(item, attrs);
-    let Some(fluid) = attr_string_with_bran_fallback(
-        item.refno,
-        bran,
-        &[":ZD_FLUID", "ZD_FLUID", "FLUID"],
-        attrs,
-    ) else {
-        return false;
-    };
+    if let Some(v) = attrs.attr_string_of(refno, "SPLN")
+        && !v.trim().is_empty()
+    {
+        return Some(v.trim().to_string());
+    }
+    for owner in std::iter::once(refno).chain(bran) {
+        for key in ["SPSP", ":MDSComment"] {
+            if let Some(raw) = attrs.attr_string_of(owner, key)
+                && let Some(val) = extract_kv_tag(&raw, "YKSX")
+            {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 解析管线流体介质（优先 `:ZD_FLUID`/`ZD_FLUID`/`FLUID`，其次 `SPSP`/`DESC`/`:MDSComment` 中 `ZD_FLUID=`，再回退 `BRAN`/`PIPE` 的 `FUNC`/`DUTY`）。
+pub(crate) fn resolve_fluid_medium(
+    refno: RefU64,
+    bran: Option<RefU64>,
+    attrs: &dyn ElementAttributes,
+) -> Option<String> {
+    let pipe = ancestor_name_with_bran_fallback(refno, bran, "PIPE", attrs).map(|(r, _)| r);
+    let chain: Vec<RefU64> = std::iter::once(refno)
+        .chain(bran)
+        .chain(pipe)
+        .collect();
+    for &r in &chain {
+        for key in [":ZD_FLUID", "ZD_FLUID", "FLUID"] {
+            if let Some(v) = attrs.attr_string_of(r, key)
+                && !v.trim().is_empty()
+            {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    for &r in &chain {
+        for key in ["SPSP", "DESC", ":MDSComment"] {
+            if let Some(raw) = attrs.attr_string_of(r, key)
+                && let Some(val) = extract_kv_tag(&raw, "ZD_FLUID")
+            {
+                return Some(val.to_string());
+            }
+        }
+    }
+    for r_opt in [bran, pipe] {
+        if let Some(r) = r_opt {
+            for key in ["FUNC", "DUTY"] {
+                if let Some(v) = attrs.attr_string_of(r, key)
+                    && !v.trim().is_empty()
+                {
+                    return Some(v.trim().to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_gas_fluid_str(fluid: &str) -> bool {
     let u = fluid.to_ascii_uppercase();
-    // 气体/蒸汽介质排除；水/油/冷凝液/液体类介质命中
-    if u.contains("GAS")
+    u.contains("GAS")
         || u.contains("AIR")
         || u.contains("STEAM")
-        || u.contains("H2")
-        || u.contains("N2")
+        || has_token_code(&u, "H2")
+        || has_token_code(&u, "N2")
         || fluid.contains('气')
         || fluid.contains('汽')
-    {
+}
+
+fn is_liquid_root_valve(item: &Item, attrs: &dyn ElementAttributes) -> bool {
+    let bran = bran_of(item, attrs);
+    if resolve_yksx_tag(item.refno, bran, attrs).is_none() {
         return false;
     }
+    let Some(fluid) = resolve_fluid_medium(item.refno, bran, attrs) else {
+        return false;
+    };
+    if is_gas_fluid_str(&fluid) {
+        return false;
+    }
+    let u = fluid.to_ascii_uppercase();
     u.contains("WATER")
+        || has_token_code(&u, "H2O")
         || u.contains("LIQ")
         || u.contains("OIL")
         || u.contains("COND")
@@ -3444,31 +3688,14 @@ fn is_elec_or_inst_cabinet_zone(item: &Item, attrs: &dyn ElementAttributes) -> b
 }
 
 fn is_gas_root_valve(item: &Item, attrs: &dyn ElementAttributes) -> bool {
-    let has_tag = YKSX_ATTR_KEYS.iter().any(|k| {
-        attrs
-            .attr_string_of(item.refno, k)
-            .is_some_and(|v| !v.trim().is_empty())
-    });
-    if !has_tag {
+    let bran = bran_of(item, attrs);
+    if resolve_yksx_tag(item.refno, bran, attrs).is_none() {
         return false;
     }
-    let bran = bran_of(item, attrs);
-    let Some(fluid) = attr_string_with_bran_fallback(
-        item.refno,
-        bran,
-        &[":ZD_FLUID", "ZD_FLUID", "FLUID"],
-        attrs,
-    ) else {
+    let Some(fluid) = resolve_fluid_medium(item.refno, bran, attrs) else {
         return false;
     };
-    let u = fluid.to_ascii_uppercase();
-    u.contains("GAS")
-        || u.contains("AIR")
-        || u.contains("STEAM")
-        || u.contains("H2")
-        || u.contains("N2")
-        || fluid.contains('气')
-        || fluid.contains('汽')
+    is_gas_fluid_str(&fluid)
 }
 
 /// 桥架电压/类型等级识别（电气#3 MV/LV 或 BXT 二位 W/X；电气#4 C/M 或 BXT 二位 Y/Z）。
@@ -3914,9 +4141,14 @@ fn matches_name_predicate(
                 return true;
             }
             let upper = needle.to_ascii_uppercase();
-            attrs
-                .name_of(refno)
-                .is_some_and(|n| n.to_ascii_uppercase().contains(&upper))
+            attrs.name_of(refno).is_some_and(|n| {
+                let nu = n.to_ascii_uppercase();
+                if upper.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                    has_delimited_code(&nu, &upper)
+                } else {
+                    nu.contains(&upper)
+                }
+            })
         }
         NamePredicate::NameOrSpecContains(needle) => {
             let upper = needle.to_ascii_uppercase();
@@ -3952,11 +4184,19 @@ fn matches_name_predicate(
         }),
         NamePredicate::AttrContains { keys, needle } => {
             let upper = needle.to_ascii_uppercase();
-            keys.iter().any(|key| {
+            let direct = keys.iter().any(|key| {
                 attrs
                     .attr_string_of(refno, key)
                     .is_some_and(|v| v.to_ascii_uppercase().contains(&upper))
-            })
+            });
+            if direct {
+                return true;
+            }
+            if *keys == *YKSX_ATTR_KEYS {
+                return resolve_yksx_tag(refno, bran_of(item, attrs), attrs)
+                    .is_some_and(|v| v.to_ascii_uppercase().contains(&upper));
+            }
+            false
         }
         NamePredicate::NameEndsWithAny(suffixes) => attrs.name_of(refno).is_some_and(|n| {
             let upper = n.trim().to_ascii_uppercase();
@@ -4482,7 +4722,7 @@ fn evaluate_pairs_with_caches(
         let mut nearest: Option<(f32, &RStarBoundingBox, bool)> = None;
         let mut failing: Vec<(f32, &RStarBoundingBox, bool)> = Vec::new();
         for cand in target_tree.locate_intersecting_bounds(&probe) {
-            if cand.refno == item.refno {
+            if cand.refno == item.refno || is_same_equipment_member(item, cand, attrs) {
                 continue;
             }
             let target_bran = if need_brans {
@@ -4622,6 +4862,7 @@ pub(crate) struct MemoizedElementAttributes {
     spec_value: dashmap::DashMap<RefU64, i64>,
     attr_str: dashmap::DashMap<(RefU64, String), Option<String>>,
     ancestor: dashmap::DashMap<(RefU64, String), Option<(RefU64, String)>>,
+    owner: dashmap::DashMap<RefU64, Option<RefU64>>,
     children: dashmap::DashMap<RefU64, Vec<(RefU64, String)>>,
     ispe: dashmap::DashMap<(RefU64, i32, i32), Option<f32>>,
 }
@@ -4638,6 +4879,7 @@ impl MemoizedElementAttributes {
             spec_value: dashmap::DashMap::new(),
             attr_str: dashmap::DashMap::new(),
             ancestor: dashmap::DashMap::new(),
+            owner: dashmap::DashMap::new(),
             children: dashmap::DashMap::new(),
             ispe: dashmap::DashMap::new(),
         }
@@ -4719,6 +4961,15 @@ impl ElementAttributes for MemoizedElementAttributes {
         }
         let val = self.inner.ancestor_of_noun(refno, &lookup_key.1);
         self.ancestor.insert(lookup_key, val.clone());
+        val
+    }
+
+    fn owner_of(&self, refno: RefU64) -> Option<RefU64> {
+        if let Some(hit) = self.owner.get(&refno) {
+            return *hit;
+        }
+        let val = self.inner.owner_of(refno);
+        self.owner.insert(refno, val);
         val
     }
 
@@ -5817,6 +6068,7 @@ mod tests {
 
     struct StubAttrs {
         brans: HashMap<RefU64, RefU64>,
+        owners: HashMap<RefU64, RefU64>,
         names: HashMap<RefU64, String>,
         nouns: HashMap<RefU64, String>,
         attrs: HashMap<(RefU64, &'static str), String>,
@@ -5843,6 +6095,9 @@ mod tests {
         fn branch_root_of(&self, refno: RefU64) -> Option<RefU64> {
             self.brans.get(&refno).copied()
         }
+        fn owner_of(&self, refno: RefU64) -> Option<RefU64> {
+            self.owners.get(&refno).copied()
+        }
         fn attr_string_of(&self, refno: RefU64, key: &str) -> Option<String> {
             self.attrs
                 .iter()
@@ -5859,6 +6114,7 @@ mod tests {
     fn attrs() -> StubAttrs {
         StubAttrs {
             brans: HashMap::new(),
+            owners: HashMap::new(),
             names: HashMap::new(),
             nouns: HashMap::new(),
             attrs: HashMap::new(),
@@ -6520,10 +6776,10 @@ mod tests {
             1
         );
 
-        // layout-008: 同一根或跨管两阀门相距 80 mm < 100 → 去重 1 条违规
+        // layout-008: 跨管两平行阀门相距 80 mm < 100 → 去重 1 条违规
         let v_pair = entries_of(&[
             bbox(1, "VALV", [0.0, 0.0, 0.0], [50.0, 50.0, 50.0]),
-            bbox(2, "VALV", [130.0, 0.0, 0.0], [180.0, 50.0, 50.0]),
+            bbox(10, "VALV", [130.0, 0.0, 0.0], [180.0, 50.0, 50.0]),
         ]);
         assert_eq!(
             evaluate(r8, &v_pair, &HashMap::new(), &stub).violation_total,
@@ -8331,5 +8587,176 @@ mod tests {
         assert_eq!(parsed.rooms.battery_name_keywords, def_rooms.battery_name_keywords);
         assert_eq!(parsed.rooms.transformer_name_suffixes, def_rooms.transformer_name_suffixes);
         assert_eq!(parsed.rooms.electrical_room_keywords, def_rooms.electrical_room_keywords);
+    }
+
+    #[test]
+    fn h2o_liquid_root_valve_is_not_misclassified_as_gas_and_uses_spsp_fallback() {
+        let mut st = attrs();
+        st.brans.insert(RefU64(1), RefU64(10));
+        st.attrs.insert((RefU64(1), "SPLN"), "1RCP005MP".into());
+        st.attrs
+            .insert((RefU64(10), ":MDSComment"), "ZD_FLUID=H2O;YKSX=1RCP005MP".into());
+        st.attrs.insert((RefU64(10), "FUNC"), "H2O".into());
+        st.attrs.insert((RefU64(10), "DUTY"), "LIQUID-WATER".into());
+
+        st.brans.insert(RefU64(2), RefU64(20));
+        st.attrs
+            .insert((RefU64(2), "SPSP"), "YKSX=1RCP003MP;ZD_FLUID=GAS".into());
+        st.attrs.insert((RefU64(20), "FUNC"), "GAS".into());
+
+        let entries = entries_of(&[
+            bbox(1, "VALV", [0.0, 0.0, 700.0], [200.0, 200.0, 1732.0]),
+            bbox(2, "VALV", [500.0, 0.0, 1644.0], [700.0, 200.0, 2000.0]),
+            bbox(3, "FLOOR", [-100.0, -100.0, -200.0], [1000.0, 1000.0, 0.0]),
+            bbox(4, "FLOOR", [-100.0, -100.0, 3500.0], [1000.0, 1000.0, 3700.0]),
+        ]);
+        let rule12 = select_rules(Some(&["layout-012".to_string()])).0[0];
+        let r12 = evaluate(rule12, &entries, &HashMap::new(), &st);
+        assert_eq!(r12.violations.len(), 1);
+        assert_eq!(r12.violations[0].source.refno, RefU64(1));
+
+        let rule13 = select_rules(Some(&["layout-013".to_string()])).0[0];
+        let r13 = evaluate(rule13, &entries, &HashMap::new(), &st);
+        assert_eq!(r13.violations.len(), 1);
+        assert_eq!(r13.violations[0].source.refno, RefU64(2));
+    }
+
+    #[test]
+    fn olet_directed_clearance_resolves_pdms_ori_euler_ori_and_spsp_spln_tags() {
+        let mut st = attrs();
+        // OLET 1: lateral +Y via PDMS ORI string, tag via SPLN (no :YKSX UDA)
+        st.attrs.insert((RefU64(1), "SPLN"), "1RCP021ST".into());
+        st.attrs.insert((RefU64(1), "ORI"), "Y IS E AND Z IS N WRT /*".into());
+        // OLET 2: lateral +Y via owner-chain Dabacon Euler angles:
+        // owner Rz(90) * item Ry(90) * [0,0,1] = Rz(90) * [1,0,0] = [0,1,0] (+Y)
+        st.owners.insert(RefU64(2), RefU64(200));
+        st.attrs.insert((RefU64(200), "ORI"), "0,0,90".into());
+        st.attrs.insert((RefU64(2), "SPSP"), "YKSX=1RCP022ST".into());
+        st.attrs.insert((RefU64(2), "ORI"), "0,90,0".into());
+
+        let entries = entries_of(&[
+            bbox(1, "OLET", [0.0, 0.0, 1437.0], [126.0, 108.0, 1563.0]),
+            bbox(10, "SCTN", [0.0, 258.0, 1437.0], [126.0, 458.0, 1563.0]),
+            bbox(2, "OLET", [1000.0, 0.0, 1437.0], [1126.0, 108.0, 1563.0]),
+            bbox(11, "SCTN", [1000.0, 258.0, 1437.0], [1126.0, 458.0, 1563.0]),
+        ]);
+        let rule24 = select_rules(Some(&["layout-024".to_string()])).0[0];
+        let r24 = evaluate(rule24, &entries, &HashMap::new(), &st);
+        assert_eq!(r24.violations.len(), 2);
+        let refs: Vec<RefU64> = r24.violations.iter().map(|v| v.source.refno).collect();
+        assert!(refs.contains(&RefU64(1)));
+        assert!(refs.contains(&RefU64(2)));
+    }
+
+    #[test]
+    fn resolve_cabinet_front_xy_ignores_numeric_euler_ori() {
+        let mut st = attrs();
+        st.attrs.insert((RefU64(1), "ORI"), "-90,0,0".into());
+        st.attrs.insert((RefU64(2), "ORI"), "Y IS E AND Z IS N WRT /*".into());
+        // Wide box (ext.x=1200 >= ext.y=600): default front should be [0, -1], not Euler [-1, 0]
+        let box1 = Aabb::new(Point::new(0.0, 0.0, 0.0), Point::new(1200.0, 600.0, 2000.0));
+        assert_eq!(
+            resolve_cabinet_front_xy(&box1, RefU64(1), CABINET_DIR_ATTR_KEYS, &st),
+            [0.0, -1.0]
+        );
+        // Explicit PDMS Z IS N string resolves to [0, 1]
+        assert_eq!(
+            resolve_cabinet_front_xy(&box1, RefU64(2), CABINET_DIR_ATTR_KEYS, &st),
+            [0.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn layout_006_catches_e3d_fbli_blind_flange_with_kd_and_skips_non_kd() {
+        let mut st = attrs();
+        st.names.insert(RefU64(1), "/RC-A-FBLI-KD-TRAP".into());
+        st.names.insert(RefU64(2), "/RC-A-PCOM-NOKD-CTRL".into());
+        st.brans.insert(RefU64(1), RefU64(10));
+        st.brans.insert(RefU64(2), RefU64(10));
+
+        let entries = entries_of(&[
+            bbox(1, "FBLI", [0.0, 0.0, 0.0], [40.0, 100.0, 100.0]),
+            bbox(2, "PCOM", [300.0, 0.0, 0.0], [340.0, 100.0, 100.0]),
+        ]);
+        let mut tubes = HashMap::new();
+        tubes.insert(
+            RefU64(20),
+            Aabb::new(Point::new(0.0, 115.0, 0.0), Point::new(400.0, 172.0, 100.0)),
+        );
+
+        let rule06 = select_rules(Some(&["layout-006".to_string()])).0[0];
+        let res = evaluate(rule06, &entries, &tubes, &st);
+        let srcs: Vec<RefU64> = res.violations.iter().map(|v| v.source.refno).collect();
+        assert!(
+            srcs.contains(&RefU64(1)),
+            "FBLI with KD in name at 15 mm from adjacent TUBI must fail layout-006"
+        );
+        assert!(
+            !srcs.contains(&RefU64(2)),
+            "PCOM without KD in name must be skipped by layout-006"
+        );
+    }
+
+    #[test]
+    fn layout_008_skips_series_valves_on_same_bran_and_flags_parallel_valves() {
+        let mut st = attrs();
+        // Series valves on same BRAN 10 (70 mm apart) must NOT fail layout-008
+        st.brans.insert(RefU64(1), RefU64(10));
+        st.brans.insert(RefU64(2), RefU64(10));
+        // Parallel valve on BRAN 20 (70 mm from valve 1) MUST fail layout-008
+        st.brans.insert(RefU64(3), RefU64(20));
+
+        let entries = entries_of(&[
+            bbox(1, "VALV", [0.0, 0.0, 0.0], [200.0, 200.0, 200.0]),
+            bbox(2, "VALV", [290.0, 0.0, 0.0], [490.0, 200.0, 200.0]),
+            bbox(3, "VALV", [0.0, 270.0, 0.0], [200.0, 470.0, 200.0]),
+        ]);
+
+        let rule08 = select_rules(Some(&["layout-008".to_string()])).0[0];
+        let res = evaluate(rule08, &entries, &HashMap::new(), &st);
+        assert_eq!(res.violations.len(), 1, "only cross-BRAN parallel pair fails: {:?}", res.violations);
+        let pair = (res.violations[0].source.refno, res.violations[0].target.refno);
+        assert!(pair == (RefU64(1), RefU64(3)) || pair == (RefU64(3), RefU64(1)));
+    }
+
+    #[test]
+    fn olet_direction_reads_dir_kv_from_mds_comment_uda() {
+        let mut st = attrs();
+        st.attrs
+            .insert((RefU64(1), ":MDSComment"), "YKSX=1RCP021ST;DIR=+Y".into());
+        let entries = entries_of(&[
+            bbox(1, "OLET", [0.0, 0.0, 1437.0], [126.0, 108.0, 1563.0]),
+            bbox(10, "SCTN", [0.0, 258.0, 1437.0], [126.0, 458.0, 1563.0]),
+        ]);
+        let rule24 = select_rules(Some(&["layout-024".to_string()])).0[0];
+        let res = evaluate(rule24, &entries, &HashMap::new(), &st);
+        assert_eq!(res.violations.len(), 1, "OLET with :MDSComment DIR=+Y must resolve lateral +Y clearance");
+    }
+
+    #[test]
+    fn layout_019_equi_skips_own_child_primitives_and_checks_external_targets() {
+        let mut st = attrs();
+        st.names.insert(RefU64(100), "/RC-A-EQUI-ACT-YC-PASS".into());
+        st.names.insert(RefU64(200), "/RC-A-EQUI-ACT-YC-FAIL".into());
+        st.ancestors
+            .insert((RefU64(101), "EQUI"), (RefU64(100), "/RC-A-EQUI-ACT-YC-PASS".into()));
+        st.ancestors
+            .insert((RefU64(201), "EQUI"), (RefU64(200), "/RC-A-EQUI-ACT-YC-FAIL".into()));
+
+        let entries = entries_of(&[
+            // PASS EQUI (child BOX [0..400, 0..400, 0..600]) at 300 mm from external SCTN [0..400, 700..800, 0..600]
+            bbox(101, "BOX", [0.0, 0.0, 0.0], [400.0, 400.0, 600.0]),
+            bbox(110, "SCTN", [0.0, 700.0, 0.0], [400.0, 800.0, 600.0]),
+            // FAIL EQUI (child BOX [2000..2400, 0..400, 0..600]) at 150 mm from external SCTN [2000..2400, 550..650, 0..600]
+            bbox(201, "BOX", [2000.0, 0.0, 0.0], [2400.0, 400.0, 600.0]),
+            bbox(210, "SCTN", [2000.0, 550.0, 0.0], [2400.0, 650.0, 600.0]),
+        ]);
+
+        let rule19 = select_rules(Some(&["layout-019".to_string()])).0[0];
+        let res = evaluate(rule19, &entries, &HashMap::new(), &st);
+        assert_eq!(res.violations.len(), 1, "only the 150 mm EQUI must fail: {:?}", res.violations);
+        assert_eq!(res.violations[0].source.refno, RefU64(200));
+        assert_eq!(res.violations[0].target.refno, RefU64(210));
+        assert!((res.violations[0].measured_mm - 150.0).abs() < 0.1);
     }
 }

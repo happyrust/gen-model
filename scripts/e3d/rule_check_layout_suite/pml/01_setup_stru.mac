@@ -59,7 +59,7 @@ POS E 570000 N 30000 U 0
 NEW PAVE
 POS E 500000 N 30000 U 0
 
--- Upper ceiling slab covering Groups A & B: X 500000..570000, Y 0..30000, Z 3500..3700
+-- Upper ceiling slab for A-01 & A-03: X 500000..514000, Y 0..30000, Z 3500..3700 (leaves A-05 riser at X=515000 open)
 !!CE = !frmwSlabs
 NEW FLOOR /RC-FLOOR-CEILING
 POS E 0 N 0 U 3500 WRT /*
@@ -70,11 +70,28 @@ HEIG 200
 NEW PAVE
 POS E 500000 N 0 U 0
 NEW PAVE
-POS E 570000 N 0 U 0
+POS E 514000 N 0 U 0
 NEW PAVE
-POS E 570000 N 30000 U 0
+POS E 514000 N 30000 U 0
 NEW PAVE
 POS E 500000 N 30000 U 0
+
+-- Localized ceiling slab directly above only the low horizontal leg of A-05 (X 516500..519000, Y 4000..6000, Z 3500..3700)
+!!CE = !frmwSlabs
+NEW FLOOR /RC-FLOOR-CEIL-A05-TRAP
+POS E 0 N 0 U 3500 WRT /*
+Q REF
+Q NAME
+NEW PLOO
+HEIG 200
+NEW PAVE
+POS E 516500 N 4000 U 0
+NEW PAVE
+POS E 519000 N 4000 U 0
+NEW PAVE
+POS E 519000 N 6000 U 0
+NEW PAVE
+POS E 516500 N 6000 U 0
 
 -- Ground slab for Group D walkway touch-trap test: X 600000..614000, Y 40000..50000, Z -200..0
 !!CE = !frmwSlabs
@@ -203,13 +220,13 @@ NEW SBFR /RC-SBFR-BEAMS
 Q REF
 Q NAME
 
--- A-15a: Beam 60mm above valve top (valve top Z=2105 -> beam bottom Z=2165 -> center Z=2215)
+-- A-15a: Beam 60mm above valve top (/A3B/VG100 top Z=1200+611=1811 -> beam bottom Z=1871 -> center Z=1921)
 !!CE = !sbBeams
 NEW SCTN /RC-BEAM-A07-VALV-FAIL
 SPRE /CH-HW100x100x16.9
 JUSL NA
-POSS E 540500 N 5000 U 2215 WRT /*
-POSE E 541500 N 5000 U 2215 WRT /*
+POSS E 540500 N 5000 U 1921 WRT /*
+POSE E 541500 N 5000 U 1921 WRT /*
 Q REF
 Q NAME
 

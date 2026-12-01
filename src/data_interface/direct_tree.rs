@@ -472,6 +472,63 @@ impl DirectTreeService {
             status_code: None,
         })
     }
+
+    /// 解析 Dictionary 注册的 `:UDA` 属性（不走逐元素全量 `materialize` 与磁盘 `stat`）：
+    /// 按 `(membership 指针, store.epoch)` 缓存一次大写名称索引表，先查字典再按需读元素显式流。
+    pub(crate) fn uda_attr_value(
+        &self,
+        refno: RefU64,
+        bare_uda_name: &str,
+    ) -> Option<aios_core::types::NamedAttrValue> {
+        type Bucket = HashMap<String, Vec<e3d_io::uda_catalog::UdaDefinition>>;
+        static UDA_BY_NAME: std::sync::OnceLock<
+            dashmap::DashMap<(usize, u64), Option<Arc<Bucket>>>,
+        > = std::sync::OnceLock::new();
+
+        let target = bare_uda_name.trim().to_ascii_uppercase();
+        if target.is_empty() {
+            return None;
+        }
+
+        let cache = UDA_BY_NAME.get_or_init(dashmap::DashMap::new);
+        let cache_key = (Arc::as_ptr(&self.membership) as usize, self.store.epoch);
+        let bucket_opt = if let Some(hit) = cache.get(&cache_key) {
+            hit.clone()
+        } else {
+            let built = super::uda_catalog_provider::UdaCatalogProvider::shared(
+                &self.membership,
+                self.reader.schema.clone(),
+            )
+            .get()
+            .ok()
+            .map(|catalog| {
+                let mut by_name: Bucket = HashMap::new();
+                for def in catalog.definitions() {
+                    if def.name.is_empty() {
+                        continue;
+                    }
+                    by_name
+                        .entry(def.name.to_ascii_uppercase())
+                        .or_default()
+                        .push(def.clone());
+                }
+                Arc::new(by_name)
+            });
+            if cache.len() > 16 {
+                cache.clear();
+            }
+            cache.insert(cache_key, built.clone());
+            built
+        };
+
+        let bucket = bucket_opt?;
+        let defs = bucket.get(&target)?;
+        let element = self.store.element(refno).ok()?;
+        let parsed = element.parsed().ok()?;
+        let def = defs.iter().find(|def| def.applies_to(parsed.noun_hash))?;
+        let (_, desc_val) = def.value_for(&parsed.explicit_attributes);
+        super::direct_attmap::natural_value(&desc_val)
+    }
 }
 
 /// `SCOSEL` 求值域：MDB 声明范围内**所有**有文件的元素库的索引，跨库聚合。

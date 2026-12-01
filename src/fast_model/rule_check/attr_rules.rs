@@ -910,6 +910,58 @@ fn is_itub_item(refno: RefU64, attrs: &dyn ElementAttributes) -> bool {
     super::is_instrument_tubing_refno(refno, attrs.branch_root_of(refno), attrs)
 }
 
+fn is_room_volume_pane(cand: &RoomItem, attrs: &dyn ElementAttributes) -> bool {
+    cand.noun == "PANE"
+        && attrs
+            .ancestor_of_noun(cand.refno, "SBFR")
+            .is_some_and(|(_, n)| n.to_ascii_uppercase().contains("VOLU"))
+}
+
+fn positive_attr_f64(refno: RefU64, keys: &[&str], attrs: &dyn ElementAttributes) -> Option<f64> {
+    keys.iter().find_map(|k| {
+        attrs
+            .attr_string_of(refno, k)
+            .and_then(|raw| raw.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+    })
+}
+
+fn walkway_local_width_height_mm(wb: &RoomItem, attrs: &dyn ElementAttributes) -> (f64, f64) {
+    let ext = wb.aabb.extents();
+    let width = match (
+        positive_attr_f64(wb.refno, &["XLEN", "XLENGTH"], attrs),
+        positive_attr_f64(wb.refno, &["YLEN", "YLENGTH"], attrs),
+    ) {
+        (Some(x), Some(y)) => x.min(y),
+        _ => (ext.x.min(ext.y)) as f64,
+    };
+    let height = positive_attr_f64(wb.refno, &["ZLEN", "ZLENGTH"], attrs).unwrap_or(ext.z as f64);
+    (width, height)
+}
+
+fn has_socket_weld_marker(item_refno: RefU64, attrs: &dyn ElementAttributes) -> bool {
+    let conn_text = [
+        attrs.attr_string_of(item_refno, "ACONN"),
+        attrs.attr_string_of(item_refno, "LCONN"),
+        attrs.attr_string_of(item_refno, "P3_CONN"),
+        attrs.attr_string_of(item_refno, "CONN"),
+        attrs.attr_string_of(item_refno, "SPREF"),
+        attrs.attr_string_of(item_refno, "SPSP"),
+        attrs.attr_string_of(item_refno, ":MDSComment"),
+        attrs.attr_string_of(item_refno, "STEXT"),
+        attrs.attr_string_of(item_refno, "DESC"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" ")
+    .to_ascii_uppercase();
+    has_delimited_code(&conn_text, "SW")
+        || conn_text.contains("SWF")
+        || conn_text.contains("SWM")
+        || conn_text.contains("SOCK")
+}
+
 fn is_walkway_box(
     item: &RoomItem,
     scope: Option<&HashSet<RefU64>>,
@@ -1347,11 +1399,22 @@ pub fn evaluate_attrs(
                 let box_ids: HashSet<RefU64> = boxes.iter().map(|b| b.refno).collect();
                 for wb in &boxes {
                     checked_items += 1;
+                    let equi_owner = attrs.ancestor_of_noun(wb.refno, "EQUI").map(|(r, _)| r);
                     for cand in get_intersecting_in_order(&wb.aabb) {
-                        if cand.refno == wb.refno || box_ids.contains(&cand.refno) {
+                        if cand.refno == wb.refno
+                            || box_ids.contains(&cand.refno)
+                            || equi_owner.is_some_and(|e| e == cand.refno)
+                            || is_room_volume_pane(cand, attrs)
+                        {
                             continue;
                         }
-                        if wb.aabb.intersects(&cand.aabb) {
+                        let ox = wb.aabb.maxs.x.min(cand.aabb.maxs.x)
+                            - wb.aabb.mins.x.max(cand.aabb.mins.x);
+                        let oy = wb.aabb.maxs.y.min(cand.aabb.maxs.y)
+                            - wb.aabb.mins.y.max(cand.aabb.mins.y);
+                        let oz = wb.aabb.maxs.z.min(cand.aabb.maxs.z)
+                            - wb.aabb.mins.z.max(cand.aabb.mins.z);
+                        if ox > 1.0 && oy > 1.0 && oz > 1.0 {
                             violations.push(AttrViolationJson {
                                 source_refno: wb.refno.to_pdms_str(),
                                 source_noun: wb.noun.clone(),
@@ -1378,8 +1441,7 @@ pub fn evaluate_attrs(
             AttrRuleKind::WalkwayMinWidth => {
                 for wb in entries.iter().filter(|e| is_walkway_box(e, scope, attrs)) {
                     checked_items += 1;
-                    let ext = wb.aabb.extents();
-                    let width = (ext.x.min(ext.y)) as f64;
+                    let (width, _) = walkway_local_width_height_mm(wb, attrs);
                     if width + MEASURE_EPS_MM < config.walkway_min_width_mm {
                         violations.push(AttrViolationJson {
                             source_refno: wb.refno.to_pdms_str(),
@@ -1403,7 +1465,7 @@ pub fn evaluate_attrs(
             AttrRuleKind::WalkwayMinHeight => {
                 for wb in entries.iter().filter(|e| is_walkway_box(e, scope, attrs)) {
                     checked_items += 1;
-                    let height = wb.aabb.extents().z as f64;
+                    let (_, height) = walkway_local_width_height_mm(wb, attrs);
                     if height + MEASURE_EPS_MM < config.walkway_min_height_mm {
                         violations.push(AttrViolationJson {
                             source_refno: wb.refno.to_pdms_str(),
@@ -1429,16 +1491,18 @@ pub fn evaluate_attrs(
                     .iter()
                     .filter(|e| PIPE_NOUNS.contains(&e.noun.as_str()))
                 {
-                    let Some(fluid) = attr_with_bran_fallback(
-                        item.refno,
-                        &[":ZD_FLUID", "ZD_FLUID", "FLUID"],
-                        attrs,
-                    ) else {
+                    let bran = attrs.branch_root_of(item.refno);
+                    let Some(fluid) = super::resolve_fluid_medium(item.refno, bran, attrs) else {
                         continue;
                     };
                     let fu = fluid.to_ascii_uppercase();
                     let is_h2 = config.hydrogen_fluid_keywords.iter().any(|k| {
-                        fluid.contains(k.as_str()) || fu.contains(&k.to_ascii_uppercase())
+                        let ku = k.to_ascii_uppercase();
+                        if k.is_ascii() && k.chars().all(|c| c.is_ascii_alphanumeric()) {
+                            super::has_token_code(&fu, &ku)
+                        } else {
+                            fluid.contains(k.as_str()) || fu.contains(&ku)
+                        }
                     });
                     if !is_h2 {
                         continue;
@@ -1451,6 +1515,8 @@ pub fn evaluate_attrs(
                         attrs.attr_string_of(item.refno, "STEXT"),
                         attrs.attr_string_of(item.refno, "DESC"),
                         attrs.attr_string_of(item.refno, "DESPARAM"),
+                        attrs.attr_string_of(item.refno, "SPSP"),
+                        attrs.attr_string_of(item.refno, ":MDSComment"),
                     ]
                     .into_iter()
                     .flatten()
@@ -1481,23 +1547,7 @@ pub fn evaluate_attrs(
                         }
                     }
 
-                    let conn_text = [
-                        attrs.attr_string_of(item.refno, "ACONN"),
-                        attrs.attr_string_of(item.refno, "LCONN"),
-                        attrs.attr_string_of(item.refno, "P3_CONN"),
-                        attrs.attr_string_of(item.refno, "CONN"),
-                        attrs.attr_string_of(item.refno, "SPREF"),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .to_ascii_uppercase();
-                    if has_delimited_code(&conn_text, "SW")
-                        || conn_text.contains("SWF")
-                        || conn_text.contains("SWM")
-                        || conn_text.contains("SOCK")
-                    {
+                    if has_socket_weld_marker(item.refno, attrs) {
                         violations.push(AttrViolationJson {
                             source_refno: item.refno.to_pdms_str(),
                             source_noun: item.noun.clone(),
@@ -1522,9 +1572,23 @@ pub fn evaluate_attrs(
                     .filter(|e| BRANCH_FITTING_NOUNS.contains(&e.noun.as_str()))
                 {
                     let bran = attrs.branch_root_of(item.refno);
+                    let pipe = bran
+                        .and_then(|b| attrs.ancestor_of_noun(b, "PIPE"))
+                        .or_else(|| attrs.ancestor_of_noun(item.refno, "PIPE"))
+                        .map(|(r, _)| r);
                     let mut class_parts = Vec::new();
-                    for refno in std::iter::once(item.refno).chain(bran) {
-                        for key in ["RTEXT", "rtext", "RTEX", "SPREF"] {
+                    for refno in std::iter::once(item.refno).chain(bran).chain(pipe) {
+                        for key in [
+                            "RTEXT",
+                            "rtext",
+                            "RTEX",
+                            "SPREF",
+                            "PSPE",
+                            "FUNC",
+                            "DESC",
+                            ":MDSComment",
+                            "SPSP",
+                        ] {
                             if let Some(v) = attrs.attr_string_of(refno, key) {
                                 class_parts.push(v);
                             }
@@ -1539,12 +1603,17 @@ pub fn evaluate_attrs(
                         continue;
                     }
                     checked_items += 1;
+                    if item.noun == "TEE" && !has_socket_weld_marker(item.refno, attrs) {
+                        continue;
+                    }
                     let item_text = [
                         attrs.name_of(item.refno),
                         attrs.attr_string_of(item.refno, "SPREF"),
                         attrs.attr_string_of(item.refno, "STEXT"),
                         attrs.attr_string_of(item.refno, "DESC"),
                         attrs.attr_string_of(item.refno, "RTEXT"),
+                        attrs.attr_string_of(item.refno, "SPSP"),
+                        attrs.attr_string_of(item.refno, ":MDSComment"),
                     ]
                     .into_iter()
                     .flatten()
@@ -2049,7 +2118,13 @@ pub fn evaluate_attrs(
                         .find_map(|k| {
                             attrs
                                 .attr_string_of(item.refno, k)
-                                .and_then(|s| super::parse_dir_vec3(&s))
+                                .and_then(|s| {
+                                    if k.eq_ignore_ascii_case("ORI") {
+                                        super::parse_cardinal_or_pdms_z_dir(&s)
+                                    } else {
+                                        super::parse_dir_vec3(&s)
+                                    }
+                                })
                                 .and_then(|v| {
                                     let h = v[0].hypot(v[1]);
                                     (h > 1.0e-4).then_some([v[0] / h, v[1] / h])
@@ -2112,11 +2187,7 @@ pub fn evaluate_attrs(
                             continue;
                         }
                         // 房间正体积 PANE（SBFR 名含 -VOLU 或 ZONE PURP=NI 的房间包络体）不是实体障碍物
-                        if cand.noun == "PANE"
-                            && attrs
-                                .ancestor_of_noun(cand.refno, "SBFR")
-                                .is_some_and(|(_, n)| n.to_ascii_uppercase().contains("VOLU"))
-                        {
+                        if is_room_volume_pane(cand, attrs) {
                             continue;
                         }
                         if src_bran.is_some() && attrs.branch_root_of(cand.refno) == src_bran {
@@ -3729,5 +3800,85 @@ instrument_tubing_zone_keywords = ["CUSTOM-TUB"]
             &st,
             &loaded,
         ));
+    }
+
+    #[test]
+    fn walkway_clearance_ignores_flush_floor_wall_and_rotated_width_uses_local_xlen_ylen() {
+        let mut st = stub();
+        st.ancestors
+            .insert((RefU64(1), "SITE"), (RefU64(900), "/RC-LAYOUT-D-PATH".into()));
+        st.attrs.insert((RefU64(1), "XLEN"), "800".into());
+        st.attrs.insert((RefU64(1), "YLEN"), "3000".into());
+        st.attrs.insert((RefU64(1), "ZLEN"), "2400".into());
+
+        // 45-degree rotated narrow walkway: world AABB is 2475x2475, local XLEN=500 < 600
+        st.ancestors
+            .insert((RefU64(2), "SITE"), (RefU64(900), "/RC-LAYOUT-D-PATH".into()));
+        st.attrs.insert((RefU64(2), "XLEN"), "500".into());
+        st.attrs.insert((RefU64(2), "YLEN"), "3000".into());
+        st.attrs.insert((RefU64(2), "ZLEN"), "2400".into());
+
+        let entries = vec![
+            item(1, "BOX", [605100.0, 40200.0, 0.0], [605900.0, 43200.0, 2400.0]),
+            item(2, "BOX", [623762.0, 43762.0, 10.0], [626237.0, 46237.0, 2410.0]),
+            // Flush floor (top Z=0) and flush wall (north face Y=40200) touching BOX 1
+            item(10, "FLOOR", [600000.0, 40000.0, -200.0], [614000.0, 50000.0, 0.0]),
+            item(11, "STWALL", [600000.0, 40000.0, 0.0], [610000.0, 40200.0, 3500.0]),
+        ];
+
+        let resp = evaluate_attrs(
+            &RoomSemantics::default(),
+            &entries,
+            Some(&["layout-020".into(), "layout-027".into()]),
+            None,
+            &st,
+            &AttrRuleConfig::default(),
+        );
+        let r20 = resp.results.iter().find(|r| r.id == "layout-020").unwrap();
+        assert_eq!(r20.violation_total, 0, "flush floor/wall touch must not trigger layout-020: {:?}", r20.violations);
+        let r27 = resp.results.iter().find(|r| r.id == "layout-027").unwrap();
+        assert_eq!(r27.violation_total, 1, "rotated narrow BOX (XLEN=500) must trigger layout-027");
+        assert_eq!(r27.violations[0].source_refno, RefU64(2).to_pdms_str());
+    }
+
+    #[test]
+    fn h2o_is_ignored_by_hydrogen_rule_and_cl6000_allows_buttweld_tee() {
+        let mut st = stub();
+        // PIPE 1: H2O water line with SR elbow must NOT trigger layout-030
+        st.brans.insert(RefU64(1), RefU64(10));
+        st.attrs.insert((RefU64(1), "SPREF"), "/SPEC/ELBO-SR-90-100".into());
+        st.attrs.insert((RefU64(10), "FUNC"), "H2O".into());
+        st.attrs.insert((RefU64(10), ":MDSComment"), "ZD_FLUID=H2O".into());
+
+        // PIPE 2: CL6000 via PIPE PSPE/FUNC ancestor, with standard butt-weld TEE (pass) & SOCKOLET (fail)
+        st.brans.insert(RefU64(2), RefU64(20));
+        st.brans.insert(RefU64(3), RefU64(20));
+        st.ancestors.insert((RefU64(20), "PIPE"), (RefU64(200), "/RC-D-PIPE-CL6000".into()));
+        st.attrs.insert((RefU64(200), "PSPE"), "/RC-CL6000-SPEC".into());
+        st.attrs.insert((RefU64(200), "FUNC"), "CL6000".into());
+        st.attrs.insert((RefU64(2), "SPREF"), "/RC-CL6000-SPEC/TEE-STD-100".into());
+        st.attrs.insert((RefU64(2), "SPSP"), "RTEXT=CL6000;STD-TEE".into());
+        st.attrs.insert((RefU64(3), "SPREF"), "/RC-CL6000-SPEC/SOCKOLET-SW-100".into());
+        st.attrs.insert((RefU64(3), "SPSP"), "RTEXT=CL6000;SOCKOLET-SW".into());
+
+        let entries = vec![
+            item(1, "ELBO", [0.0, 0.0, 0.0], [100.0, 100.0, 100.0]),
+            item(2, "TEE", [1000.0, 0.0, 0.0], [1100.0, 100.0, 100.0]),
+            item(3, "OLET", [2000.0, 0.0, 0.0], [2100.0, 100.0, 100.0]),
+        ];
+
+        let resp = evaluate_attrs(
+            &RoomSemantics::default(),
+            &entries,
+            Some(&["layout-030".into(), "layout-033".into()]),
+            None,
+            &st,
+            &AttrRuleConfig::default(),
+        );
+        let r30 = resp.results.iter().find(|r| r.id == "layout-030").unwrap();
+        assert_eq!(r30.violation_total, 0, "H2O line must not trigger layout-030");
+        let r33 = resp.results.iter().find(|r| r.id == "layout-033").unwrap();
+        assert_eq!(r33.violation_total, 1, "only SOCKOLET fails layout-033, standard TEE passes: {:?}", r33.violations);
+        assert_eq!(r33.violations[0].source_refno, RefU64(3).to_pdms_str());
     }
 }

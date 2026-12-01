@@ -318,7 +318,8 @@ try {
         $secs = [math]::Round(((Get-Date) - $tStep).TotalSeconds, 1)
         $sesAfter = Get-DbSesno $p.dbnum
 
-        $logText = if (Test-Path -LiteralPath $p.log) { [string](Get-Content -LiteralPath $p.log -Raw -Encoding UTF8) } else { '' }
+        $rawLog = if (Test-Path -LiteralPath $p.log) { Get-Content -LiteralPath $p.log -Raw -Encoding UTF8 } else { $null }
+        $logText = if ($null -ne $rawLog) { [string]$rawLog } else { '' }
         $markerOk = $logText.Contains($p.marker)
         $errLines = @($logText -split "`r?`n" | Where-Object { $_ -match '^\s*\(\d+,\s*\d+\)' })
 

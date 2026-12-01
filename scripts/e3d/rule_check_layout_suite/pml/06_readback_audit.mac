@@ -70,6 +70,7 @@ DO !s VALUES !rcSites
     IF (!tp EQ 'ELBO' OR !tp EQ 'FLAN' OR !tp EQ 'FBLI' OR !tp EQ 'PCOM' OR !tp EQ 'VALV' OR !tp EQ 'OLET' OR !tp EQ 'TEE' OR !tp EQ 'INST' OR !tp EQ 'WELD' OR !tp EQ 'ATTA') THEN
       Q SPRE
       Q SPSP
+      Q :MDSComment
       Q POS WRT /*
       Q ORI WRT /*
     ENDIF

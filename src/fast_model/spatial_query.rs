@@ -445,6 +445,10 @@ pub trait ElementAttributes: Send + Sync {
     fn ancestor_of_noun(&self, _refno: RefU64, _noun: &str) -> Option<(RefU64, String)> {
         None
     }
+    /// 直接属主（`OWNER`），用于沿父级链折叠方向矩阵。
+    fn owner_of(&self, _refno: RefU64) -> Option<RefU64> {
+        None
+    }
     /// 直接子元素 `(refno, uppercase_noun)` 列表；用于采集墙板名下未入正体空间树的负几何孔洞（#428）与遍历 `ISPE` 选型树（#426）。
     fn children_of(&self, _parent: RefU64) -> Vec<(RefU64, String)> {
         Vec::new()
@@ -730,8 +734,19 @@ impl ElementAttributes for DirectTreeService {
     }
 
     fn attr_string_of(&self, refno: RefU64, key: &str) -> Option<String> {
-        let map = self.cached_named_attmap(refno)?;
-        named_attr_to_string(map.get(key)?)
+        let trimmed = key.trim();
+        if let Some(bare) = trimmed.strip_prefix(':') {
+            return self
+                .uda_attr_value(refno, bare)
+                .and_then(|v| named_attr_to_string(&v));
+        }
+        if let Some(map) = self.cached_named_attmap(refno)
+            && let Some(val) = map.get(trimmed)
+        {
+            return named_attr_to_string(val);
+        }
+        self.uda_attr_value(refno, trimmed)
+            .and_then(|v| named_attr_to_string(&v))
     }
 
 
@@ -774,6 +789,16 @@ impl ElementAttributes for DirectTreeService {
                     },
                 )
             })
+    }
+
+    fn owner_of(&self, refno: RefU64) -> Option<RefU64> {
+        let epoch = self.lineage_epoch();
+        if epoch > 0 {
+            return self.shared_lineage_step(epoch, refno)?.owner;
+        }
+        let map = self.cached_named_attmap(refno)?;
+        map.get_refu64("OWNER")
+            .filter(|owner| owner.0 != 0 && *owner != refno)
     }
 
     fn children_of(&self, parent: RefU64) -> Vec<(RefU64, String)> {

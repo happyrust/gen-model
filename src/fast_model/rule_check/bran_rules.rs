@@ -1017,14 +1017,14 @@ fn evaluate_atta_surface_weld_pairs(
             let (_, up_boundary) = chain.run_boundary(atta_idx, Dir::Upstream);
             if let Some(up_idx) = up_boundary {
                 anchors.push((up_idx, chain.elems[up_idx].along_end_mm, "上游管件端口"));
-            } else if atta_idx > 0 {
+            } else if atta.along_start_mm > 1.0e-3 {
                 anchors.push((0, 0.0, "分支首端"));
             }
 
             let (_, dn_boundary) = chain.run_boundary(atta_idx, Dir::Downstream);
             if let Some(dn_idx) = dn_boundary {
                 anchors.push((dn_idx, chain.elems[dn_idx].along_start_mm, "下游管件端口"));
-            } else if atta_idx + 1 < chain.elems.len() {
+            } else if (chain.total_length_mm - atta.along_start_mm) > 1.0e-3 {
                 let last_idx = chain.elems.len() - 1;
                 anchors.push((last_idx, chain.total_length_mm, "分支末端"));
             }
@@ -1150,16 +1150,19 @@ fn is_inline_flow_meter(elem: &ChainElem, nouns: &[&str], keywords: &[&str]) -> 
         .as_deref()
         .unwrap_or("")
         .to_ascii_uppercase();
-    keywords
-        .iter()
-        .any(|kw| name.contains(kw) || spref.contains(kw))
+    keywords.iter().any(|kw| {
+        let ku = kw.to_ascii_uppercase();
+        has_delimited_code(&name, &ku) || has_delimited_code(&spref, &ku)
+    })
 }
 
 fn is_backward_flow(chain: &BranchChain) -> bool {
-    chain
-        .flow_direction
-        .as_deref()
-        .is_some_and(|f| f.trim().eq_ignore_ascii_case("BACKWARD"))
+    chain.flow_direction.as_deref().is_some_and(|f| {
+        matches!(
+            f.trim().to_ascii_uppercase().as_str(),
+            "BACK" | "BACKWARD" | "BWD"
+        )
+    })
 }
 
 /// 沿链从 `idx` 附近解析局部管段向量 `(dx, dy, dz)`（mm）：优先元件自身非零向量，缺省取紧邻直管段。
@@ -1725,7 +1728,13 @@ fn evaluate_straight_run_support_max_span(
         if !matches_orientation || run.supp_indices.len() < 2 {
             continue;
         }
-        for pair in run.supp_indices.windows(2) {
+        let mut supps = run.supp_indices.clone();
+        supps.sort_by(|&a, &b| {
+            chain.elems[a]
+                .along_start_mm
+                .total_cmp(&chain.elems[b].along_start_mm)
+        });
+        for pair in supps.windows(2) {
             let sa = &chain.elems[pair[0]];
             let sb = &chain.elems[pair[1]];
             let gap = (sb.along_start_mm - sa.along_start_mm).abs();
@@ -4608,5 +4617,325 @@ mod tests {
         );
         assert_eq!(hyd.violations[0].branch_refno, short_refno);
         assert!(all.warnings.iter().any(|w| w.contains("1/999")));
+    }
+
+    #[test]
+    fn layout_014_and_029_ignore_field_and_weld_substring_false_positives() {
+        // Non-flow transmitter named FIELD-PT01 on a downward vertical pipe with < 5D run:
+        // "LD" is a substring of "FIELD" and must NOT match flow-meter codes MD/LD/SD.
+        let field_chain = build_chain(vec![
+            member(
+                "1_e1",
+                0,
+                "ELBO",
+                [0.0, 0.0, 1200.0],
+                [0.0, 0.0, 1000.0],
+                Some(100.0),
+            ),
+            member(
+                "1_e1~1_f",
+                1,
+                "TUBI",
+                [0.0, 0.0, 1000.0],
+                [0.0, 0.0, 800.0],
+                Some(100.0),
+            ),
+            named_member(
+                "1_f",
+                2,
+                "INST",
+                "/RC-C-INST-FIELD-PT01",
+                [0.0, 0.0, 800.0],
+                [0.0, 0.0, 790.0],
+                Some(100.0),
+            ),
+            member(
+                "1_f~1_e2",
+                3,
+                "TUBI",
+                [0.0, 0.0, 790.0],
+                [0.0, 0.0, 690.0],
+                Some(100.0),
+            ),
+        ]);
+        let field_res = evaluate_chain(
+            &field_chain,
+            Some(&["layout-014".to_string(), "layout-029".to_string()]),
+            &BranRuleConfig::default(),
+        );
+        for r in &field_res.results {
+            assert_eq!(
+                r.checked_pairs, 0,
+                "FIELD-PT01 must not trigger flow-meter rule {}: {:?}",
+                r.id, r.violations
+            );
+        }
+
+        // Valid delimited flow-meter codes MD / LD / SD MUST still match
+        for code in ["/RC-C-INST-MD-UP-FAIL", "1RCP001MD", "/RC-C-INST-LD-DN-FAIL", "/RC-C-INST-SD-BWD-FAIL"] {
+            let meter_chain = build_chain(vec![
+                member(
+                    "1_e1",
+                    0,
+                    "ELBO",
+                    [0.0, 0.0, 1200.0],
+                    [0.0, 0.0, 1000.0],
+                    Some(100.0),
+                ),
+                member(
+                    "1_e1~1_m",
+                    1,
+                    "TUBI",
+                    [0.0, 0.0, 1000.0],
+                    [0.0, 0.0, 800.0],
+                    Some(100.0),
+                ),
+                named_member(
+                    "1_m",
+                    2,
+                    "INST",
+                    code,
+                    [0.0, 0.0, 800.0],
+                    [0.0, 0.0, 790.0],
+                    Some(100.0),
+                ),
+                member(
+                    "1_m~1_e2",
+                    3,
+                    "TUBI",
+                    [0.0, 0.0, 790.0],
+                    [0.0, 0.0, 690.0],
+                    Some(100.0),
+                ),
+            ]);
+            let res = evaluate_chain(
+                &meter_chain,
+                Some(&["layout-014".to_string(), "layout-029".to_string()]),
+                &BranRuleConfig::default(),
+            );
+            assert_eq!(res.results[0].violation_total, 2, "flow meter {code} must fail 5D & 3D");
+            assert_eq!(res.results[1].violation_total, 1, "flow meter {code} must fail downward vertical");
+        }
+    }
+
+    #[test]
+    fn flow_back_dabacon_token_reverses_layout_014_and_029() {
+        let mut chain_014 = build_chain(vec![
+            member(
+                "1_e1",
+                0,
+                "ELBO",
+                [0.0, 0.0, 0.0],
+                [150.0, 0.0, 0.0],
+                Some(100.0),
+            ),
+            member(
+                "1_e1~1_m",
+                1,
+                "TUBI",
+                [150.0, 0.0, 0.0],
+                [856.0, 0.0, 0.0],
+                Some(100.0),
+            ),
+            named_member(
+                "1_m",
+                2,
+                "INST",
+                "/RC-C-INST-SD-BWD-FAIL",
+                [856.0, 0.0, 0.0],
+                [860.0, 0.0, 0.0],
+                Some(100.0),
+            ),
+            member(
+                "1_m~1_e2",
+                3,
+                "TUBI",
+                [860.0, 0.0, 0.0],
+                [1266.0, 0.0, 0.0],
+                Some(100.0),
+            ),
+            member(
+                "1_e2",
+                4,
+                "ELBO",
+                [1266.0, 0.0, 0.0],
+                [1266.0, 150.0, 0.0],
+                Some(100.0),
+            ),
+        ]);
+        chain_014.flow_direction = Some("BACK".to_string());
+        let res_014 = evaluate_chain(
+            &chain_014,
+            Some(&["layout-014".to_string()]),
+            &BranRuleConfig::default(),
+        );
+        assert_eq!(
+            res_014.results[0].violation_total, 1,
+            "FLOW BACK makes tail-side 406 mm straight run the 5D upstream run and must fail"
+        );
+
+        let mut chain_029 = build_chain(vec![
+            member(
+                "2_h~2_m",
+                0,
+                "TUBI",
+                [0.0, 0.0, 800.0],
+                [0.0, 0.0, 1795.0],
+                Some(100.0),
+            ),
+            named_member(
+                "2_m",
+                1,
+                "INST",
+                "/RC-C-INST-029-SD-BWD-TRAP",
+                [0.0, 0.0, 1795.0],
+                [0.0, 0.0, 1805.0],
+                Some(100.0),
+            ),
+            member(
+                "2_m~2_t",
+                2,
+                "TUBI",
+                [0.0, 0.0, 1805.0],
+                [0.0, 0.0, 2800.0],
+                Some(100.0),
+            ),
+        ]);
+        chain_029.flow_direction = Some("BACK".to_string());
+        let res_029 = evaluate_chain(
+            &chain_029,
+            Some(&["layout-029".to_string()]),
+            &BranRuleConfig::default(),
+        );
+        assert_eq!(
+            res_029.results[0].violation_total, 1,
+            "upward +Z pipe with FLOW BACK has downward net flow and must fail layout-029"
+        );
+    }
+
+    #[test]
+    fn passthrough_atta_preceding_unsplit_host_tubi_projects_true_along_mm() {
+        // Matches mbd::branch_query member order for !SPKBRK ATTA inside an unsplit TUBI:
+        // [Head~ELBO, ELBO, ATTA, ELBO~Tail].
+        let pass_chain = build_chain(vec![
+            member(
+                "1_b~1_e1",
+                0,
+                "TUBI",
+                [0.0, 0.0, 0.0],
+                [0.0, 347.6, 0.0],
+                Some(114.3),
+            ),
+            member(
+                "1_e1",
+                1,
+                "ELBO",
+                [0.0, 347.6, 0.0],
+                [152.4, 500.0, 0.0],
+                Some(114.3),
+            ),
+            atta(
+                "1_a1",
+                2,
+                [500.0, 500.0, 0.0],
+                Some("/RC-LAYOUT-SPEC/NPHS-ATTA-PAD-03"),
+                Some(100.0),
+                Some(10.0),
+                true,
+            ),
+            member(
+                "1_e1~Tail",
+                3,
+                "TUBI",
+                [152.4, 500.0, 0.0],
+                [1500.0, 500.0, 0.0],
+                Some(114.3),
+            ),
+        ]);
+        let r_pass = &evaluate_chain(
+            &pass_chain,
+            Some(&["layout-018".to_string()]),
+            &BranRuleConfig::default(),
+        )
+        .results[0];
+        assert_eq!(
+            r_pass.violation_total, 0,
+            "347.6 mm downstream - 60 mm pad = 287.6 mm must pass layout-018: {:?}",
+            r_pass.violations
+        );
+
+        let fail_chain = build_chain(vec![
+            member(
+                "2_b~2_e1",
+                0,
+                "TUBI",
+                [0.0, 0.0, 0.0],
+                [0.0, 347.6, 0.0],
+                Some(114.3),
+            ),
+            member(
+                "2_e1",
+                1,
+                "ELBO",
+                [0.0, 347.6, 0.0],
+                [152.4, 500.0, 0.0],
+                Some(114.3),
+            ),
+            atta(
+                "2_a1",
+                2,
+                [217.0, 500.0, 0.0],
+                Some("/RC-LAYOUT-SPEC/NPHS-ATTA-PAD-03"),
+                Some(100.0),
+                Some(10.0),
+                true,
+            ),
+            member(
+                "2_e1~Tail",
+                3,
+                "TUBI",
+                [152.4, 500.0, 0.0],
+                [1500.0, 500.0, 0.0],
+                Some(114.3),
+            ),
+        ]);
+        let r_fail = &evaluate_chain(
+            &fail_chain,
+            Some(&["layout-018".to_string()]),
+            &BranRuleConfig::default(),
+        )
+        .results[0];
+        assert_eq!(r_fail.violation_total, 1, "64.6 mm - 60 mm = 4.6 mm must fail");
+        assert!((r_fail.violations[0].measured_mm - 4.6).abs() < 0.2);
+
+        // 1 WELD + ATTA in [WELD, ATTA, WELD~Tail] order
+        let one_weld = build_chain(vec![
+            weld("3_w1", 0, [500.0, 0.0, 0.0], None, Some("W-1")),
+            atta(
+                "3_a1",
+                1,
+                [565.0, 0.0, 0.0],
+                Some("/RC-LAYOUT-SPEC/NPHS-ATTA-PAD-03"),
+                Some(100.0),
+                Some(10.0),
+                true,
+            ),
+            member(
+                "3_w1~Tail",
+                2,
+                "TUBI",
+                [500.0, 0.0, 0.0],
+                [2000.0, 0.0, 0.0],
+                Some(114.3),
+            ),
+        ]);
+        let r_1w = &evaluate_chain(
+            &one_weld,
+            Some(&["layout-018".to_string()]),
+            &BranRuleConfig::default(),
+        )
+        .results[0];
+        assert_eq!(r_1w.violation_total, 1, "65 mm - 60 mm = 5 mm from 1st WELD must fail");
+        assert!((r_1w.violations[0].measured_mm - 5.0).abs() < 0.2);
     }
 }

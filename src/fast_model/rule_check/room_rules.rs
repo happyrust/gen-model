@@ -31,7 +31,8 @@ use serde::{Deserialize, Serialize};
 
 use super::room::{self, Item as RoomItem, RoomBlock, RoomSemantics};
 use super::{
-    MAX_VIOLATIONS_PER_RULE, UNIT, directed_clearance_along, equipment_unions_from, parse_dir_vec3,
+    MAX_VIOLATIONS_PER_RULE, UNIT, directed_clearance_along, equipment_unions_from,
+    parse_cardinal_or_pdms_z_dir, parse_dir_vec3,
 };
 use crate::fast_model::spatial_query::ElementAttributes;
 use crate::fast_model::spatial_state;
@@ -699,7 +700,11 @@ fn is_door_item(item: &RoomItem, attrs: &dyn ElementAttributes) -> bool {
 fn resolve_front_xy(aabb: &Aabb, refno: RefU64, attrs: &dyn ElementAttributes) -> [f32; 2] {
     for &key in CABINET_DIR_ATTR_KEYS {
         if let Some(raw) = attrs.attr_string_of(refno, key)
-            && let Some(v) = parse_dir_vec3(&raw)
+            && let Some(v) = if key.eq_ignore_ascii_case("ORI") {
+                parse_cardinal_or_pdms_z_dir(&raw)
+            } else {
+                parse_dir_vec3(&raw)
+            }
         {
             let h = v[0].hypot(v[1]);
             if h > 1.0e-4 {
