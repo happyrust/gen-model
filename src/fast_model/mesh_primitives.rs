@@ -1,7 +1,7 @@
 //! 纯 Rust 三维原语网格生成器。
 //!
-//! 每个函数直接生成 `PlantMesh`（顶点 + 三角索引），不依赖 manifold-csg 或 OCC。
-//! manifold-csg 只用于布尔运算（见 `manifold_bool.rs`）。
+//! 每个函数直接生成 `PlantMesh`（顶点 + 三角索引），不依赖 CSG 内核或 OCC。
+//! CSG 内核（`e3d_model::csg`）只用于布尔运算（见 `manifold_bool.rs`）。
 
 use aios_core::shape::pdms_shape::PlantMesh;
 use glam::Vec3;
