@@ -25,6 +25,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
+use crate::data_interface::datacenter_read_set::{
+    DatacenterReadAccess, datacenter_read_set_file, name_diff_pure_metadata_names,
+};
 use crate::data_interface::generation_root::is_delivery_unit_noun;
 
 /// 元素键：`RefNo` 的两个字（`word0`, `word1`）。
@@ -289,6 +292,28 @@ pub struct Side<'a> {
     pub source: &'a dyn ContentSource,
 }
 
+/// 提资读取清单的来源登记（回显在 `/api/v1/name-diff` 的 `rules.read_manifest`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReadManifestRef {
+    pub repo: String,
+    pub commit: String,
+    pub path: String,
+}
+
+/// 清单声明的「从上级读」规则：某级上级身上的 `attr` 变了，下面的单元判修改。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AncestorReadRule {
+    pub ancestor_noun: String,
+    pub attr: String,
+}
+
+/// 清单声明的「经引用读」规则：经 `ref_attr` 指向同库目标身上的 `target_attr` 变了，引用方判修改。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ViaRefReadRule {
+    pub ref_attr: String,
+    pub target_attr: String,
+}
+
 /// 哪些属性算纯元数据（不参与比较）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PureMetadata {
@@ -296,6 +321,12 @@ pub struct PureMetadata {
     pub mode: &'static str,
     /// 除两个戳之外，判定为纯元数据的属性名（大写）。
     pub names: BTreeSet<String>,
+    #[serde(skip)]
+    pub read_manifest: Option<ReadManifestRef>,
+    #[serde(skip)]
+    pub ancestor_reads: Vec<AncestorReadRule>,
+    #[serde(skip)]
+    pub via_ref_reads: Vec<ViaRefReadRule>,
 }
 
 impl Default for PureMetadata {
@@ -303,13 +334,74 @@ impl Default for PureMetadata {
         Self {
             mode: "stamps_only",
             names: BTreeSet::new(),
+            read_manifest: None,
+            ancestor_reads: Vec::new(),
+            via_ref_reads: Vec::new(),
         }
     }
 }
 
 impl PureMetadata {
+    /// 接入 #135 / #136 提资读取清单：三票（DCHC=0、生成器不读、提资不读）判纯元数据，
+    /// 并把清单声明的「从上级读」「经引用读」纳入比较。
+    pub fn manifest() -> Self {
+        let file = datacenter_read_set_file();
+        let mut ancestor_rules = BTreeSet::new();
+        let mut via_ref_rules = BTreeSet::new();
+        for entry in &file.entries {
+            let attr = entry.attribute.trim();
+            let attr_norm = if attr.starts_with(':') {
+                attr.to_string()
+            } else {
+                attr.to_ascii_uppercase()
+            };
+            for access in &entry.access {
+                match access {
+                    DatacenterReadAccess::Direct => {}
+                    DatacenterReadAccess::FromAncestor { ancestor_noun } => {
+                        let noun = ancestor_noun.trim().to_ascii_uppercase();
+                        // POS/ORI 已由 `placements` 覆盖；BRAN 自身是交付单元根。
+                        if noun != "BRAN" && attr_norm != "POS" && attr_norm != "ORI" {
+                            ancestor_rules.insert(AncestorReadRule {
+                                ancestor_noun: noun,
+                                attr: attr_norm.clone(),
+                            });
+                        }
+                    }
+                    DatacenterReadAccess::ViaRef { ref_attr } => {
+                        // 引用目标的 NAME 已由 D23 `describe_target` 比较。
+                        if attr_norm != "NAME" {
+                            via_ref_rules.insert(ViaRefReadRule {
+                                ref_attr: ref_attr.trim().to_ascii_uppercase(),
+                                target_attr: attr_norm.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            mode: "manifest",
+            names: name_diff_pure_metadata_names(),
+            read_manifest: Some(ReadManifestRef {
+                repo: file.source_repo.clone(),
+                commit: file.source_commit.clone(),
+                path: file.source_path.clone(),
+            }),
+            ancestor_reads: ancestor_rules.into_iter().collect(),
+            via_ref_reads: via_ref_rules.into_iter().collect(),
+        }
+    }
+
     pub fn is_pure(&self, attribute: &str) -> bool {
-        let upper = attribute.trim().to_ascii_uppercase();
+        let trimmed = attribute.trim();
+        if trimmed.starts_with(':') {
+            return false;
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        if upper == "NAME" || upper == "DESC" {
+            return false;
+        }
         STAMP_ATTRIBUTES.contains(&upper.as_str()) || self.names.contains(&upper)
     }
 }
@@ -673,6 +765,150 @@ impl Reader<'_, '_> {
         Ok(out)
     }
 
+    fn read_single_attr(&self, key: Key, attr_name: &str) -> Result<Option<String>, String> {
+        let header = self
+            .side
+            .index
+            .header(key)
+            .ok_or_else(|| format!("{} 不在名称表里", key_text(key)))?;
+        if attr_name.eq_ignore_ascii_case("NAME") {
+            return Ok(header
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string));
+        }
+        if attr_name.eq_ignore_ascii_case("TYPE") {
+            return Ok(Some(header.noun.clone()));
+        }
+        for (name, value) in self.side.source.attributes(key)? {
+            if name.trim().eq_ignore_ascii_case(attr_name) {
+                let text = match value {
+                    AttrValue::Text(text) => text,
+                    AttrValue::Refs(targets) => targets
+                        .iter()
+                        .map(|target| self.describe_target(*target))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                };
+                return Ok(Some(text));
+            }
+        }
+        Ok(None)
+    }
+
+    /// 单元往上各级匹配 `ancestor_reads` 清单规则的属性快照。
+    fn ancestor_reads(&self, key: Key) -> Result<Vec<(usize, String, String, String, Option<String>)>, String> {
+        if self.metadata.ancestor_reads.is_empty() {
+            return Ok(Vec::new());
+        }
+        let index = self.side.index;
+        let mut out = Vec::new();
+        for (depth, at) in index.chain(key).into_iter().skip(1).enumerate() {
+            let level = depth + 1;
+            let header = index.header(at).expect("chain stays inside the index");
+            let label = self
+                .rules
+                .real_name(header.name.as_deref())
+                .unwrap_or_else(|| "无名".to_string());
+            let mut seen_attrs = BTreeSet::new();
+            for rule in &self.metadata.ancestor_reads {
+                let matched = header.noun.eq_ignore_ascii_case(&rule.ancestor_noun)
+                    || (rule.ancestor_noun == "OWNER" && level == 1);
+                if matched && seen_attrs.insert(rule.attr.clone()) {
+                    let value = self.read_single_attr(at, &rule.attr)?;
+                    out.push((
+                        level,
+                        header.noun.clone(),
+                        label.clone(),
+                        rule.attr.clone(),
+                        value,
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// 构件及其名下无名成员经 `via_ref_reads` 规则读到的同库引用目标属性。
+    fn via_ref_reads(
+        &self,
+        key: Key,
+    ) -> Result<BTreeMap<(String, String, usize, String), (String, Option<String>)>, String> {
+        let mut out = BTreeMap::new();
+        if self.metadata.via_ref_reads.is_empty() {
+            return Ok(out);
+        }
+        self.collect_via_ref_reads(key, "", 0, &mut out)?;
+        Ok(out)
+    }
+
+    fn collect_via_ref_reads(
+        &self,
+        key: Key,
+        path: &str,
+        depth: usize,
+        out: &mut BTreeMap<(String, String, usize, String), (String, Option<String>)>,
+    ) -> Result<(), String> {
+        if depth > MAX_OWNER_DEPTH {
+            return Err(format!("{} 下成员嵌套超过 {MAX_OWNER_DEPTH} 层", key_text(key)));
+        }
+        for (name, value) in self.side.source.attributes(key)? {
+            let AttrValue::Refs(targets) = value else {
+                continue;
+            };
+            let ref_upper = name.trim().to_ascii_uppercase();
+            let rules: Vec<&ViaRefReadRule> = self
+                .metadata
+                .via_ref_reads
+                .iter()
+                .filter(|rule| rule.ref_attr == ref_upper)
+                .collect();
+            if rules.is_empty() {
+                continue;
+            }
+            for (idx, target) in targets.into_iter().enumerate() {
+                if is_null_key(target)
+                    || dbno_of(target) != self.dbnum
+                    || self.side.index.header(target).is_none()
+                {
+                    continue;
+                }
+                let target_label = self.describe_target(target);
+                for rule in &rules {
+                    let val = self.read_single_attr(target, &rule.target_attr)?;
+                    out.insert(
+                        (
+                            path.to_string(),
+                            ref_upper.clone(),
+                            idx,
+                            rule.target_attr.clone(),
+                        ),
+                        (target_label.clone(), val),
+                    );
+                }
+            }
+        }
+        for (idx, member) in self.side.source.members(key)?.into_iter().enumerate() {
+            let Some(header) = self.side.index.header(member) else {
+                return Err(format!("{} 不在名称表里", key_text(member)));
+            };
+            if self.rules.real_name(header.name.as_deref()).is_some()
+                || is_delivery_unit_noun(&header.noun, self.unit_types)
+            {
+                continue;
+            }
+            let child_path = if path.is_empty() {
+                format!("{}", idx + 1)
+            } else {
+                format!("{path}.{}", idx + 1)
+            };
+            self.collect_via_ref_reads(member, &child_path, depth + 1, out)?;
+        }
+        Ok(())
+    }
+
     fn content(&self, key: Key) -> Result<Content, String> {
         Ok(Content {
             attrs: self.attrs(key)?,
@@ -858,6 +1094,99 @@ fn diff_levels(before: &[Level], after: &[Level], log: &mut ChangeLog) {
                 ),
             });
         }
+    }
+}
+
+fn diff_ancestor_reads(
+    before: &[(usize, String, String, String, Option<String>)],
+    after: &[(usize, String, String, String, Option<String>)],
+    log: &mut ChangeLog,
+) {
+    let before_map: BTreeMap<(usize, &str), (&str, &str, &Option<String>)> = before
+        .iter()
+        .map(|(depth, noun, label, attr, val)| {
+            ((*depth, attr.as_str()), (noun.as_str(), label.as_str(), val))
+        })
+        .collect();
+    let after_map: BTreeMap<(usize, &str), (&str, &str, &Option<String>)> = after
+        .iter()
+        .map(|(depth, noun, label, attr, val)| {
+            ((*depth, attr.as_str()), (noun.as_str(), label.as_str(), val))
+        })
+        .collect();
+    let keys: BTreeSet<(usize, &str)> = before_map
+        .keys()
+        .chain(after_map.keys())
+        .copied()
+        .collect();
+    let shown = |value: &Option<String>| value.clone().unwrap_or_else(|| "（无）".to_string());
+    for (depth, attr) in keys {
+        let old = before_map.get(&(depth, attr));
+        let new = after_map.get(&(depth, attr));
+        let old_val = old.and_then(|(_, _, val)| val.as_deref());
+        let new_val = new.and_then(|(_, _, val)| val.as_deref());
+        if old_val == new_val {
+            continue;
+        }
+        let (noun, label) = new
+            .or(old)
+            .map(|(noun, label, _)| (*noun, *label))
+            .unwrap_or(("?", "无名"));
+        let (from, to) = clip_pair(old_val, new_val);
+        log.push(Change {
+            kind: ChangeKind::Attr,
+            attr: Some(attr.to_string()),
+            member_index: None,
+            from: from.clone(),
+            to: to.clone(),
+            text: format!(
+                "上级第 {depth} 级 {noun} {label} 的 {attr} 从 {} 改成 {}",
+                shown(&from),
+                shown(&to)
+            ),
+        });
+    }
+}
+
+fn diff_via_ref_reads(
+    before: &BTreeMap<(String, String, usize, String), (String, Option<String>)>,
+    after: &BTreeMap<(String, String, usize, String), (String, Option<String>)>,
+    log: &mut ChangeLog,
+) {
+    let keys: BTreeSet<&(String, String, usize, String)> =
+        before.keys().chain(after.keys()).collect();
+    let shown = |value: &Option<String>| value.clone().unwrap_or_else(|| "（无）".to_string());
+    for key in keys {
+        let old = before.get(key);
+        let new = after.get(key);
+        let old_val = old.and_then(|(_, val)| val.as_deref());
+        let new_val = new.and_then(|(_, val)| val.as_deref());
+        if old_val == new_val {
+            continue;
+        }
+        let (path, ref_attr, _, target_attr) = key;
+        let label = new
+            .or(old)
+            .map(|(label, _)| label.as_str())
+            .unwrap_or("?");
+        let prefix = if path.is_empty() {
+            String::new()
+        } else {
+            format!("成员[{path}] ")
+        };
+        let (from, to) = clip_pair(old_val, new_val);
+        log.push(Change {
+            kind: ChangeKind::Ref,
+            attr: Some(ref_attr.clone()),
+            member_index: None,
+            from: from.clone(),
+            to: to.clone(),
+            text: format!(
+                "{prefix}经 {ref_attr} 引用的 {label} 的 {target_attr} 从 {} 改成 {}",
+                shown(&from),
+                shown(&to)
+            ),
+        });
     }
 }
 
@@ -1065,6 +1394,76 @@ fn placement_changed(a: &SideCtx, b: &SideCtx, key: Key) -> bool {
     }
 }
 
+/// 两侧都有的上级元素，是否改动了清单声明「从上级读」的属性（含上级改名）；读不出算变了。
+fn ancestor_attrs_changed(
+    a: &SideCtx,
+    b: &SideCtx,
+    key: Key,
+    rules: &[AncestorReadRule],
+) -> bool {
+    if rules.is_empty() {
+        return false;
+    }
+    let (Some(old_hdr), Some(new_hdr)) = (a.header(key), b.header(key)) else {
+        return true;
+    };
+    let mut watched = BTreeSet::new();
+    for rule in rules {
+        if rule.ancestor_noun == "OWNER"
+            || old_hdr.noun.eq_ignore_ascii_case(&rule.ancestor_noun)
+            || new_hdr.noun.eq_ignore_ascii_case(&rule.ancestor_noun)
+        {
+            watched.insert(rule.attr.as_str());
+        }
+    }
+    if watched.is_empty() {
+        return false;
+    }
+    if watched.contains("NAME") {
+        let old_name = old_hdr.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let new_name = new_hdr.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if old_name != new_name {
+            return true;
+        }
+    }
+    let needs_attrs = watched.iter().any(|attr| *attr != "NAME");
+    if !needs_attrs {
+        return false;
+    }
+    let (Ok(before), Ok(after)) = (a.side.source.attributes(key), b.side.source.attributes(key)) else {
+        return true;
+    };
+    let extract = |attrs: Vec<(String, AttrValue)>, ctx: &SideCtx| -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for (name, val) in attrs {
+            let trimmed = name.trim();
+            let matched = watched.iter().find(|w| trimmed.eq_ignore_ascii_case(w));
+            let Some(&canonical) = matched else {
+                continue;
+            };
+            let text = match val {
+                AttrValue::Text(text) => text,
+                AttrValue::Refs(targets) => targets
+                    .iter()
+                    .map(|target| {
+                        if is_null_key(*target) {
+                            "<空引用>".to_string()
+                        } else if dbno_of(*target) != dbno_of(key) {
+                            key_text(*target)
+                        } else {
+                            ctx.real_name_of(*target).unwrap_or_else(|| key_text(*target))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            };
+            out.insert(canonical.to_string(), text);
+        }
+        out
+    };
+    extract(before, a) != extract(after, b)
+}
+
 /// 引用方的内容里有目标的描述（名称、祖先名称、同类序号），目标那边一变，引用方自己的记录没动也要比。
 /// 描述可能变了的元素：候选自己；候选的成员（成员表变了，同类序号可能变）；改了名或换了属主的候选子树里的元素
 /// （描述里带着祖先的名称）。逐个在两侧的反向引用表里找引用方，上卷到所属的有名构件。
@@ -1202,10 +1601,22 @@ fn judge_pair(
         }
         (before, after) => unreadable(&mut log, before.err().or(after.err()).unwrap_or_default()),
     }
+    if !input.metadata.via_ref_reads.is_empty() {
+        match (read_a.via_ref_reads(a_key), read_b.via_ref_reads(b_key)) {
+            (Ok(before), Ok(after)) => diff_via_ref_reads(&before, &after, &mut log),
+            (before, after) => unreadable(&mut log, before.err().or(after.err()).unwrap_or_default()),
+        }
+    }
     if a.unit_of(a_key) == Some(a_key) && b.unit_of(b_key) == Some(b_key) {
         match (read_a.placements(a_key), read_b.placements(b_key)) {
             (Ok(before), Ok(after)) => diff_levels(&before, &after, &mut log),
             (before, after) => unreadable(&mut log, before.err().or(after.err()).unwrap_or_default()),
+        }
+        if !input.metadata.ancestor_reads.is_empty() {
+            match (read_a.ancestor_reads(a_key), read_b.ancestor_reads(b_key)) {
+                (Ok(before), Ok(after)) => diff_ancestor_reads(&before, &after, &mut log),
+                (before, after) => unreadable(&mut log, before.err().or(after.err()).unwrap_or_default()),
+            }
         }
     }
 
@@ -1354,11 +1765,12 @@ pub(crate) fn diff_by_name_capped(input: &DiffInput, referrer_cap: usize) -> Dif
                     touched.extend(b.real_name_of(key));
                 }
             }
-            // 单元之上的元素位置或方向变了：它下面每个有真实名字的单元都要比上级位置（D21）。
+            // 单元之上的元素位置/方向、或清单声明从上级读的属性变了：它下面每个有真实名字的单元都要比（D21）。
             if old.is_some()
                 && new.is_some()
                 && b.unit_of(*candidate).is_none()
-                && placement_changed(&a, &b, *candidate)
+                && (placement_changed(&a, &b, *candidate)
+                    || ancestor_attrs_changed(&a, &b, *candidate, &input.metadata.ancestor_reads))
             {
                 for key in b.side.index.subtree(*candidate) {
                     if b.is_unit(key) {

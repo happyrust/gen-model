@@ -935,3 +935,130 @@ fn long_values_in_change_summaries_are_clipped() {
     assert_eq!(equi.changes[0].to.as_deref(), Some(edge.as_str()));
     assert_eq!(equi.changes[0].from, None);
 }
+
+fn run_with_metadata(
+    a: &World,
+    b: &World,
+    candidates: Option<&[Key]>,
+    metadata: &PureMetadata,
+) -> DiffOutcome {
+    let (ia, ib) = (a.index(100), b.index(101));
+    let types = unit_types();
+    let rules = NameRules::default();
+    diff_by_name(&DiffInput {
+        dbnum: DB,
+        a: Side { index: &ia, source: a },
+        b: Side { index: &ib, source: b },
+        scope: &[],
+        candidates,
+        unit_types: &types,
+        rules: &rules,
+        metadata,
+        foreign: &NoForeignNames,
+    })
+}
+
+fn assert_manifest_modes_agree(a: &World, b: &World, metadata: &PureMetadata) {
+    let full = run_with_metadata(a, b, None, metadata);
+    let candidates = naive_candidates(a, b);
+    let narrowed = run_with_metadata(a, b, Some(&candidates), metadata);
+    assert_eq!(full.rows, narrowed.rows, "清单模式下全比与只比候选的行不同");
+    assert_eq!(full.units, narrowed.units, "清单模式下全比与只比候选的单元汇总不同");
+}
+
+/// #136 用例 6（接清单后）：只改 FUNC / PURP / 戳在 name_diff 下判为 unchanged；
+/// 改 DESC、TSPE、UDA 或字典无票属性判为 modified。
+#[test]
+fn case6_func_only_is_unchanged_and_desc_tspe_uda_are_modified_under_manifest() {
+    let metadata = PureMetadata::manifest();
+    let a = suite();
+
+    for (attr, val) in [
+        ("FUNC", "AIOS name-keyed func changed"),
+        ("PURP", "PROCESS"),
+        ("CACHID", "42"),
+        ("SPAMAP", "1 2"),
+    ] {
+        let mut b = a.clone();
+        b.set(10, attr, val);
+        let outcome = run_with_metadata(&a, &b, None, &metadata);
+        assert!(changed(&outcome).is_empty(), "{attr} only should be unchanged: {:?}", changed(&outcome));
+        assert_eq!(unit(&outcome, "/AIOS-SUITE-EQ-A").category, Category::Unchanged);
+        assert_manifest_modes_agree(&a, &b, &metadata);
+    }
+
+    for (target_key, unit_name, attr, val) in [
+        (10, "/AIOS-SUITE-EQ-A", "DESC", "pump updated"),
+        (31, "/AIOS-SUITE-BRAN-S", "TSPE", "/TRACE-1"),
+        (10, "/AIOS-SUITE-EQ-A", ":ZD_WJBM", "DOC-001"),
+        (10, "/AIOS-SUITE-EQ-A", ":ANY_CUSTOM_UDA", "VAL"),
+        (10, "/AIOS-SUITE-EQ-A", "UNKNOWN_ATTR", "123"),
+    ] {
+        let mut b = a.clone();
+        b.set(target_key, attr, val);
+        let outcome = run_with_metadata(&a, &b, None, &metadata);
+        assert_eq!(
+            row(&outcome, unit_name).category,
+            Category::Modified,
+            "{attr} change must mark {unit_name} modified"
+        );
+        assert_eq!(unit(&outcome, unit_name).category, Category::Modified);
+        assert_manifest_modes_agree(&a, &b, &metadata);
+    }
+}
+
+/// #136 清单声明「从上级读」的属性变了（例如所属 PIPE 改名、SITE 改 DESC），读它的单元判修改并记在单元行上。
+#[test]
+fn manifest_ancestor_reads_mark_unit_modified_on_pipe_rename_and_site_desc() {
+    let metadata = PureMetadata::manifest();
+    let a = suite();
+
+    let mut pipe_renamed = a.clone();
+    pipe_renamed.rename(30, Some("/AIOS-SUITE-PIPE-RENAMED"));
+    let outcome = run_with_metadata(&a, &pipe_renamed, None, &metadata);
+    let bran = row(&outcome, "/AIOS-SUITE-BRAN-S");
+    assert_eq!(bran.category, Category::Modified);
+    assert_eq!(bran.moved_from, None, "上级改名不算构件换属主（P9）");
+    assert!(
+        bran.changes.iter().any(|c| c.attr.as_deref() == Some("NAME")),
+        "应记录上级 NAME 变化：{:?}",
+        bran.changes
+    );
+    assert_eq!(unit(&outcome, "/AIOS-SUITE-BRAN-S").category, Category::Modified);
+    assert_eq!(unit(&outcome, "/AIOS-SUITE-EQ-A").category, Category::Unchanged);
+    assert_manifest_modes_agree(&a, &pipe_renamed, &metadata);
+
+    let mut site_desc = a.clone();
+    site_desc.set(1, "DESC", "site-desc-v2");
+    let outcome = run_with_metadata(&a, &site_desc, None, &metadata);
+    for unit_name in ["/AIOS-SUITE-BRAN-S", "/AIOS-SUITE-EQ-A", "/AIOS-SUITE-EQ-B"] {
+        assert_eq!(row(&outcome, unit_name).category, Category::Modified);
+        assert_eq!(unit(&outcome, unit_name).category, Category::Modified);
+    }
+    assert_manifest_modes_agree(&a, &site_desc, &metadata);
+}
+
+/// #136 清单声明「经引用读」的同库目标属性变了（例如经 HREF 引用的另一条 BRAN 改了 HSTU），引用方判修改。
+#[test]
+fn manifest_via_ref_same_db_attr_change_marks_referrer_modified() {
+    let metadata = PureMetadata::manifest();
+    let mut a = suite();
+    a.add(40, "PIPE", Some(2), Some("/AIOS-SUITE-PIPE-2"), &[])
+        .add(41, "BRAN", Some(40), Some("/AIOS-SUITE-BRAN-2"), &[("HSTU", "/SPEC-A")])
+        .set_ref(31, "HREF", 41);
+    let mut b = a.clone();
+    b.set(41, "HSTU", "/SPEC-B");
+
+    let outcome = run_with_metadata(&a, &b, None, &metadata);
+    let bran = row(&outcome, "/AIOS-SUITE-BRAN-S");
+    assert_eq!(bran.category, Category::Modified);
+    assert!(
+        bran.changes
+            .iter()
+            .any(|c| c.kind == ChangeKind::Ref && c.attr.as_deref() == Some("HREF") && c.text.contains("HSTU")),
+        "应记录经 HREF 引用的目标 HSTU 变化：{:?}",
+        bran.changes
+    );
+    assert_eq!(unit(&outcome, "/AIOS-SUITE-BRAN-S").category, Category::Modified);
+    assert_manifest_modes_agree(&a, &b, &metadata);
+}
