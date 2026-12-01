@@ -723,8 +723,39 @@ pub(crate) fn bind_declared_files(
             db_dirs: dirs.clone(),
         })
         .collect();
-    let binding = e3d_io::mdb::MdbBinding::bind_located(&declared, declaring, located, true)
-        .with_context(|| format!("绑定项目 {declaring} 的 MDB 声明"))?;
+    // 逐目录先打「开始」、再打结论：远程盘上 `read_dir` 真卡死时，只有开始没有完成的那一行指着卡在哪个目录。
+    let binding = e3d_io::mdb::MdbBinding::bind_located_observed(
+        &declared,
+        declaring,
+        located,
+        true,
+        &mut |event| match event {
+            e3d_io::mdb::DirScanEvent::Started { project, dir } => report_sys_info(&format!(
+                "[mdb-bind] 目录枚举开始: project={project} dir={}",
+                dir.display()
+            )),
+            e3d_io::mdb::DirScanEvent::Finished {
+                project,
+                dir,
+                entries,
+                db_files,
+                elapsed,
+            } => report_sys_info(&format!(
+                "[mdb-bind] 目录枚举完成: project={project} dir={} entries={entries} db_files={db_files} elapsed_ms={}",
+                dir.display(),
+                elapsed.as_millis()
+            )),
+            e3d_io::mdb::DirScanEvent::Failed {
+                project,
+                dir,
+                reason,
+            } => report_sys_error(&format!(
+                "[mdb-bind] 库目录 {}（项目 {project}）枚举失败：{reason}",
+                dir.display()
+            )),
+        },
+    )
+    .with_context(|| format!("绑定项目 {declaring} 的 MDB 声明"))?;
     let bound: Vec<MdbDatabase> = databases
         .iter()
         .zip(&binding.databases)
