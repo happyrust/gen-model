@@ -499,6 +499,24 @@ pub struct MetaElementPage {
     pub truncated: Vec<String>,
 }
 
+/// `GET /v1/name-diff?dbnum=&a=&b=&from=&refno=&category=&unchanged=&rows=&limit=&cursor=`：名称口径的结果
+/// （gen-model ADR-098：同一个库里名称相同就是同一个构件，不看参考号）。网页「增量任务」页的「按名称」一档用。
+/// 代理进页才问后端 `GET /api/v1/name-diff`，不缓存、不进状态轮询；HTTP 状态一律 200，读不到时看 `state` 与 `reason`
+/// （取值同 [`project_state`]）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NameDiffView {
+    pub schema: u32,
+    pub agent_version: String,
+    pub state: String,
+    pub reason: String,
+    /// 后端回的错误码（`SESSION_NOT_FOUND`、`INVALID_VERSION_PAIR`、`DB_NOT_INGESTED`、`COMPUTATION_TIMEOUT` 等）；
+    /// 读到了、或者后端没给错误码时是空串。
+    pub code: String,
+    /// 后端的应答原样带过来（后端接口文档 §4.17 的 `NameDiffReport`），代理不解释里面的字段；读不到时是 `null`。
+    pub report: Option<serde_json::Value>,
+}
+
 /// `POST /v1/queue/pause|resume` 的应答。`paused` 是后端确认后的状态；
 /// 代理 20 秒内没等到确认时 `pending: true`、`paused: null`，结果看之后的快照。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
