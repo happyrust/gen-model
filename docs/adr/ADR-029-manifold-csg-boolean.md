@@ -1,6 +1,7 @@
 # ADR-029：设计布尔改走本地 manifold-csg，OCC 只保留三角化
 
-状态：Accepted（2026-08-15）
+状态：Accepted（2026-08-15）。内核选择（决策 1 的 manifold-csg）与决策 4 已被 ADR-112 取代（2026-12-01）：设计布尔与三角化改走
+e3d-model 的 `e3d_model::csg`（纯 Rust 的 manifold-rust），aios-core 的 `manifold-sys` 已删。
 
 关联：ADR-002（几何权威在 core3d / 已解析参数，不在 OCC 布尔）；生产布尔入口
 `apply_insts_boolean_manifold` / `apply_cata_neg_boolean_manifold`。
