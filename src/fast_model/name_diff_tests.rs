@@ -7,12 +7,13 @@ pub(crate) fn k(n: u32) -> Key {
     (DB, n)
 }
 
-/// 构造的一侧：元素头、成员表（原序）、属性。
+/// 构造的一侧：元素头、成员表（原序）、属性、可选缺失的反向引用属性名（模拟无索引的 UDA 引用）。
 #[derive(Debug, Clone, Default)]
 pub(crate) struct World {
     pub(crate) headers: BTreeMap<Key, Header>,
     pub(crate) members: HashMap<Key, Vec<Key>>,
     pub(crate) attrs: HashMap<Key, Vec<(String, AttrValue)>>,
+    pub(crate) missing_reverse_attrs: BTreeSet<String>,
 }
 
 impl World {
@@ -113,14 +114,23 @@ impl ContentSource for World {
             .attrs
             .iter()
             .filter(|(_, attrs)| {
-                attrs
-                    .iter()
-                    .any(|(_, value)| matches!(value, AttrValue::Refs(targets) if targets.contains(&key)))
+                attrs.iter().any(|(name, value)| {
+                    !self.missing_reverse_attrs.contains(name.trim())
+                        && matches!(value, AttrValue::Refs(targets) if targets.contains(&key))
+                })
             })
             .map(|(referrer, _)| *referrer)
             .collect();
         out.sort_unstable();
         Ok(out)
+    }
+
+    fn has_reverse_table_for(&self, ref_attr: &str) -> bool {
+        let target = ref_attr.trim();
+        !self
+            .missing_reverse_attrs
+            .iter()
+            .any(|missing| missing.eq_ignore_ascii_case(target))
     }
 }
 
@@ -934,4 +944,298 @@ fn long_values_in_change_summaries_are_clipped() {
     let equi = row(&outcome, "/AIOS-SUITE-EQ-A");
     assert_eq!(equi.changes[0].to.as_deref(), Some(edge.as_str()));
     assert_eq!(equi.changes[0].from, None);
+}
+
+fn run_with_metadata(
+    a: &World,
+    b: &World,
+    candidates: Option<&[Key]>,
+    metadata: &PureMetadata,
+) -> DiffOutcome {
+    let (ia, ib) = (a.index(100), b.index(101));
+    let types = unit_types();
+    let rules = NameRules::default();
+    diff_by_name(&DiffInput {
+        dbnum: DB,
+        a: Side { index: &ia, source: a },
+        b: Side { index: &ib, source: b },
+        scope: &[],
+        candidates,
+        unit_types: &types,
+        rules: &rules,
+        metadata,
+        foreign: &NoForeignNames,
+    })
+}
+
+fn assert_manifest_modes_agree(a: &World, b: &World, metadata: &PureMetadata) {
+    let full = run_with_metadata(a, b, None, metadata);
+    let candidates = naive_candidates(a, b);
+    let narrowed = run_with_metadata(a, b, Some(&candidates), metadata);
+    assert_eq!(full.rows, narrowed.rows, "清单模式下全比与只比候选的行不同");
+    assert_eq!(full.units, narrowed.units, "清单模式下全比与只比候选的单元汇总不同");
+}
+
+/// #136 用例 6（接清单后）：只改 FUNC / PURP / 戳在 name_diff 下判为 unchanged；
+/// 改 DESC、TSPE、UDA 或字典无票属性判为 modified。
+#[test]
+fn case6_func_only_is_unchanged_and_desc_tspe_uda_are_modified_under_manifest() {
+    let metadata = PureMetadata::manifest();
+    let a = suite();
+
+    for (attr, val) in [
+        ("FUNC", "AIOS name-keyed func changed"),
+        ("PURP", "PROCESS"),
+        ("CACHID", "42"),
+        ("SPAMAP", "1 2"),
+    ] {
+        let mut b = a.clone();
+        b.set(10, attr, val);
+        let outcome = run_with_metadata(&a, &b, None, &metadata);
+        assert!(changed(&outcome).is_empty(), "{attr} only should be unchanged: {:?}", changed(&outcome));
+        assert_eq!(unit(&outcome, "/AIOS-SUITE-EQ-A").category, Category::Unchanged);
+        assert_manifest_modes_agree(&a, &b, &metadata);
+    }
+
+    for (target_key, unit_name, attr, val) in [
+        (10, "/AIOS-SUITE-EQ-A", "DESC", "pump updated"),
+        (31, "/AIOS-SUITE-BRAN-S", "TSPE", "/TRACE-1"),
+        (10, "/AIOS-SUITE-EQ-A", ":ZD_WJBM", "DOC-001"),
+        (10, "/AIOS-SUITE-EQ-A", ":ANY_CUSTOM_UDA", "VAL"),
+        (10, "/AIOS-SUITE-EQ-A", "UNKNOWN_ATTR", "123"),
+    ] {
+        let mut b = a.clone();
+        b.set(target_key, attr, val);
+        let outcome = run_with_metadata(&a, &b, None, &metadata);
+        assert_eq!(
+            row(&outcome, unit_name).category,
+            Category::Modified,
+            "{attr} change must mark {unit_name} modified"
+        );
+        assert_eq!(unit(&outcome, unit_name).category, Category::Modified);
+        assert_manifest_modes_agree(&a, &b, &metadata);
+    }
+}
+
+/// #136 清单声明「从上级读」的属性变了（例如所属 PIPE 改名、SITE 改 DESC），读它的单元判修改并记在单元行上。
+#[test]
+fn manifest_ancestor_reads_mark_unit_modified_on_pipe_rename_and_site_desc() {
+    let metadata = PureMetadata::manifest();
+    let a = suite();
+
+    let mut pipe_renamed = a.clone();
+    pipe_renamed.rename(30, Some("/AIOS-SUITE-PIPE-RENAMED"));
+    let outcome = run_with_metadata(&a, &pipe_renamed, None, &metadata);
+    let bran = row(&outcome, "/AIOS-SUITE-BRAN-S");
+    assert_eq!(bran.category, Category::Modified);
+    assert_eq!(bran.moved_from, None, "上级改名不算构件换属主（P9）");
+    assert!(
+        bran.changes.iter().any(|c| c.attr.as_deref() == Some("NAME")),
+        "应记录上级 NAME 变化：{:?}",
+        bran.changes
+    );
+    assert_eq!(unit(&outcome, "/AIOS-SUITE-BRAN-S").category, Category::Modified);
+    assert_eq!(unit(&outcome, "/AIOS-SUITE-EQ-A").category, Category::Unchanged);
+    assert_manifest_modes_agree(&a, &pipe_renamed, &metadata);
+
+    let mut site_desc = a.clone();
+    site_desc.set(1, "DESC", "site-desc-v2");
+    let outcome = run_with_metadata(&a, &site_desc, None, &metadata);
+    for unit_name in ["/AIOS-SUITE-BRAN-S", "/AIOS-SUITE-EQ-A", "/AIOS-SUITE-EQ-B"] {
+        assert_eq!(row(&outcome, unit_name).category, Category::Modified);
+        assert_eq!(unit(&outcome, unit_name).category, Category::Modified);
+    }
+    assert_manifest_modes_agree(&a, &site_desc, &metadata);
+}
+
+/// #136 清单声明「经引用读」的同库目标属性变了（例如经 HREF 引用的另一条 BRAN 改了 HSTU），引用方判修改。
+#[test]
+fn manifest_via_ref_same_db_attr_change_marks_referrer_modified() {
+    let metadata = PureMetadata::manifest();
+    let mut a = suite();
+    a.add(40, "PIPE", Some(2), Some("/AIOS-SUITE-PIPE-2"), &[])
+        .add(41, "BRAN", Some(40), Some("/AIOS-SUITE-BRAN-2"), &[("HSTU", "/SPEC-A")])
+        .set_ref(31, "HREF", 41);
+    let mut b = a.clone();
+    b.set(41, "HSTU", "/SPEC-B");
+
+    let outcome = run_with_metadata(&a, &b, None, &metadata);
+    let bran = row(&outcome, "/AIOS-SUITE-BRAN-S");
+    assert_eq!(bran.category, Category::Modified);
+    assert!(
+        bran.changes
+            .iter()
+            .any(|c| c.kind == ChangeKind::Ref && c.attr.as_deref() == Some("HREF") && c.text.contains("HSTU")),
+        "应记录经 HREF 引用的目标 HSTU 变化：{:?}",
+        bran.changes
+    );
+    assert_eq!(unit(&outcome, "/AIOS-SUITE-BRAN-S").category, Category::Modified);
+    assert_manifest_modes_agree(&a, &b, &metadata);
+}
+
+/// #135 / #136：经 ATTA.CREF 找到支架 STRU 再上溯 ZONE，ZONE 改 :ZD_BZBM 或 NAME 时，
+/// 所属仪表 BRAN 在全比与只比候选下都判修改。
+#[test]
+fn manifest_via_ref_ancestor_cref_zone_change_marks_unit_modified() {
+    let metadata = PureMetadata::manifest();
+    let mut a = suite();
+    a.add(50, "ZONE", None, Some("/SUPP-ZONE-1"), &[(":ZD_BZBM", "BZ-01")])
+        .add(51, "SUPPO", Some(50), Some("/SUPP-1"), &[])
+        .add(52, "STRU", Some(51), None, &[])
+        .add(35, "ATTA", Some(31), None, &[])
+        .set_ref(35, "CREF", 52);
+
+    let mut bzbm_changed = a.clone();
+    bzbm_changed.set(50, ":ZD_BZBM", "BZ-02");
+    let out1 = run_with_metadata(&a, &bzbm_changed, None, &metadata);
+    assert_eq!(row(&out1, "/AIOS-SUITE-BRAN-S").category, Category::Modified);
+    assert_eq!(unit(&out1, "/AIOS-SUITE-BRAN-S").category, Category::Modified);
+    assert_manifest_modes_agree(&a, &bzbm_changed, &metadata);
+
+    let mut zone_renamed = a.clone();
+    zone_renamed.rename(50, Some("/SUPP-ZONE-2"));
+    let out2 = run_with_metadata(&a, &zone_renamed, None, &metadata);
+    assert_eq!(row(&out2, "/AIOS-SUITE-BRAN-S").category, Category::Modified);
+    assert_eq!(unit(&out2, "/AIOS-SUITE-BRAN-S").category, Category::Modified);
+    assert_manifest_modes_agree(&a, &zone_renamed, &metadata);
+}
+
+/// #135 / #136：经 UDA 引用 :NphsAsr 找到支架 STRU 的 ZONE，哪怕反向表不含 :NphsAsr，
+/// 在 ZONE 改 :ZD_BZBM、目标 STRU 改名/被删、或无名 STRU 上级 ZONE 改名时，只比候选也能安全退回并判仪表 BRAN 修改。
+#[test]
+fn manifest_uda_via_ref_nphsasr_zone_bzbm_falls_back_safely() {
+    let metadata = PureMetadata::manifest();
+    let mut a = suite();
+    a.add(50, "ZONE", None, Some("/SUPP-ZONE-N"), &[(":ZD_BZBM", "N-01")])
+        .add(51, "STRU", Some(50), Some("/NPHS-STRU-1"), &[])
+        .add(52, "STRU", Some(50), None, &[])
+        .add(35, "ATTA", Some(31), None, &[])
+        .set_ref(35, ":NphsAsr", 51);
+    a.missing_reverse_attrs.insert(":NphsAsr".to_string());
+
+    let mut bzbm = a.clone();
+    bzbm.set(50, ":ZD_BZBM", "N-02");
+    let out = run_with_metadata(&a, &bzbm, None, &metadata);
+    assert_eq!(row(&out, "/AIOS-SUITE-BRAN-S").category, Category::Modified);
+    assert_eq!(unit(&out, "/AIOS-SUITE-BRAN-S").category, Category::Modified);
+    assert_manifest_modes_agree(&a, &bzbm, &metadata);
+
+    let mut target_renamed = a.clone();
+    target_renamed.rename(51, Some("/NPHS-STRU-2"));
+    assert_eq!(
+        row(&run_with_metadata(&a, &target_renamed, None, &metadata), "/AIOS-SUITE-BRAN-S").category,
+        Category::Modified
+    );
+    assert_manifest_modes_agree(&a, &target_renamed, &metadata);
+
+    let mut target_deleted = a.clone();
+    target_deleted.remove(51);
+    assert_eq!(
+        row(&run_with_metadata(&a, &target_deleted, None, &metadata), "/AIOS-SUITE-BRAN-S").category,
+        Category::Modified
+    );
+    assert_manifest_modes_agree(&a, &target_deleted, &metadata);
+
+    let mut unnamed_base = a.clone();
+    unnamed_base.set_ref(35, ":NphsAsr", 52);
+    let mut zone_renamed = unnamed_base.clone();
+    zone_renamed.rename(50, Some("/SUPP-ZONE-N2"));
+    assert_eq!(
+        row(&run_with_metadata(&unnamed_base, &zone_renamed, None, &metadata), "/AIOS-SUITE-BRAN-S").category,
+        Category::Modified
+    );
+    assert_manifest_modes_agree(&unnamed_base, &zone_renamed, &metadata);
+}
+
+/// #135 / #136：TREF -> NOZZ -> EQUI.NAME 与 HREF -> 子件 -> BRAN.NAME 在全比与只比候选下都判修改。
+#[test]
+fn manifest_via_ref_ancestor_tref_equi_and_href_bran_modes_agree() {
+    let metadata = PureMetadata::manifest();
+    let mut a = suite();
+    a.add(60, "SITE", None, Some("/M-SITE"), &[])
+        .add(61, "ZONE", Some(60), Some("/M-ZONE"), &[])
+        .add(62, "EQUI", Some(61), Some("/TARGET-EQ-1"), &[])
+        .add(63, "NOZZ", Some(62), Some("/TARGET-NOZZ-1"), &[])
+        .add(64, "PIPE", Some(61), Some("/M-PIPE"), &[])
+        .add(65, "BRAN", Some(64), Some("/TARGET-BRAN-1"), &[])
+        .add(66, "TEE", Some(65), Some("/TARGET-TEE-1"), &[])
+        .set_ref(31, "TREF", 63)
+        .set_ref(31, "HREF", 66);
+
+    let mut equi_renamed = a.clone();
+    equi_renamed.rename(62, Some("/TARGET-EQ-2"));
+    assert_eq!(
+        row(&run_with_metadata(&a, &equi_renamed, None, &metadata), "/AIOS-SUITE-BRAN-S").category,
+        Category::Modified
+    );
+    assert_manifest_modes_agree(&a, &equi_renamed, &metadata);
+
+    let mut bran_renamed = a.clone();
+    bran_renamed.rename(65, Some("/TARGET-BRAN-2"));
+    assert_eq!(
+        row(&run_with_metadata(&a, &bran_renamed, None, &metadata), "/AIOS-SUITE-BRAN-S").category,
+        Category::Modified
+    );
+    assert_manifest_modes_agree(&a, &bran_renamed, &metadata);
+}
+
+/// #135 / #136：两跳 via_ref（BRAN-1 -> HREF -> BRAN-2 -> HSTU -> SPCO）与多跳 HREF（含 SITE.:CNPEspco、child VALV）
+/// 在全比与只比候选下都判修改。
+#[test]
+fn manifest_multi_hop_via_ref_and_href_valv_modes_agree() {
+    let metadata = PureMetadata::manifest();
+    let mut a = suite();
+    a.add(60, "SITE", None, Some("/PROC-SITE-1"), &[(":CNPEspco", "T")])
+        .add(61, "ZONE", Some(60), Some("/PROC-ZONE-1"), &[(":CNPEdivco", "D1")])
+        .add(62, "PIPE", Some(61), Some("/PROC-PIPE-1"), &[])
+        .add(63, "BRAN", Some(62), Some("/PROC-BRAN-2"), &[])
+        .add(64, "BRAN", Some(62), Some("/PROC-BRAN-3"), &[])
+        .add(65, "VALV", Some(64), Some("/PROC-VALV-1"), &[])
+        .add(70, "SPCO", Some(61), Some("/SPCO-A"), &[])
+        .set_ref(31, "HREF", 63)
+        .set_ref(63, "HREF", 64)
+        .set_ref(63, "HSTU", 70);
+
+    // 2-hop HSTU target SPCO 改名
+    let mut spco_renamed = a.clone();
+    spco_renamed.rename(70, Some("/SPCO-B"));
+    assert_eq!(row(&run_with_metadata(&a, &spco_renamed, None, &metadata), "/AIOS-SUITE-BRAN-S").category, Category::Modified);
+    assert_manifest_modes_agree(&a, &spco_renamed, &metadata);
+
+    // 第 2 跳 BRAN-3 所属 SITE 改 :CNPEspco
+    let mut site_uda = a.clone();
+    site_uda.set(60, ":CNPEspco", "P");
+    assert_eq!(row(&run_with_metadata(&a, &site_uda, None, &metadata), "/AIOS-SUITE-BRAN-S").category, Category::Modified);
+    assert_manifest_modes_agree(&a, &site_uda, &metadata);
+
+    // 第 2 跳 BRAN-3 名下子 VALV 改名
+    let mut valv_renamed = a.clone();
+    valv_renamed.rename(65, Some("/PROC-VALV-2"));
+    assert_eq!(row(&run_with_metadata(&a, &valv_renamed, None, &metadata), "/AIOS-SUITE-BRAN-S").category, Category::Modified);
+    assert_manifest_modes_agree(&a, &valv_renamed, &metadata);
+}
+
+/// #136 嵌套交付单元（SUPPO -> STRU -> HANG）：改内嵌 STRU.DESC 或外层 SUPPO.POS 时，
+/// 内层 HANG 在全比与只比候选下都判修改。
+#[test]
+fn nested_delivery_unit_ancestor_reads_and_placement_modes_agree() {
+    let metadata = PureMetadata::manifest();
+    let mut a = suite();
+    a.add(80, "SUPPO", Some(2), Some("/SUPPO-OUTER"), &[("POS", "0 0 0")])
+        .add(81, "STRU", Some(80), None, &[("DESC", "stru-v1")])
+        .add(82, "HANG", Some(81), Some("/HANG-INNER"), &[]);
+
+    let mut stru_desc = a.clone();
+    stru_desc.set(81, "DESC", "stru-v2");
+    let out1 = run_with_metadata(&a, &stru_desc, None, &metadata);
+    assert_eq!(row(&out1, "/HANG-INNER").category, Category::Modified);
+    assert_eq!(unit(&out1, "/HANG-INNER").category, Category::Modified);
+    assert_manifest_modes_agree(&a, &stru_desc, &metadata);
+
+    let mut suppo_pos = a.clone();
+    suppo_pos.set(80, "POS", "10 0 0");
+    let out2 = run_with_metadata(&a, &suppo_pos, None, &metadata);
+    assert_eq!(row(&out2, "/HANG-INNER").category, Category::Modified);
+    assert_eq!(unit(&out2, "/HANG-INNER").category, Category::Modified);
+    assert_manifest_modes_agree(&a, &suppo_pos, &metadata);
 }

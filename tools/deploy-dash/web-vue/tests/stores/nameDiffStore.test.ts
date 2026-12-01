@@ -313,3 +313,48 @@ describe('切换目标', () => {
     expect([cleared, names.report === null, names.loading].join(' / ')).toBe('true||||true|true|false|names / true / false');
   });
 });
+
+// =====================================================================================================================
+// 规则口径与当前页本地筛选
+// =====================================================================================================================
+describe('规则口径与当前页本地筛选', () => {
+  it('rulesText 显示清单或仅跳过时间戳；本地关键字与仅换号筛选保留 across 类别切换，并在切批次与切目标时清掉', async () => {
+    const { names } = open();
+    answer = () => json(view({
+      truncated: true,
+      next_cursor: 'c1',
+      rules: {
+        pure_metadata: 'manifest',
+        read_manifest: { repo: 'happyrust/rs-server', commit: 'bea9fdd7a5bfc34ce03e90237590a010469f29dc', path: 'data/datacenter_read_set.json' }
+      }
+    }));
+    names.pickBatch(batch);
+    await settle();
+    expect(names.rulesText).toBe('规则：按提资读取清单跳过纯元数据（happyrust/rs-server@bea9fdd7a5bf）');
+
+    names.setSearch('RENAMED');
+    expect([names.rawRows.length, names.rows.length, names.pager!.text, names.localFiltered].join(' | '))
+      .toBe('4 | 2 | 第 1 页 · 本页 4 行 | true');
+
+    names.setFilter('modified');
+    await settle();
+    expect([names.search, names.rows.length].join(',')).toBe('RENAMED,2');
+
+    names.setSearch('NO_SUCH_ROW');
+    expect([names.rows.length, names.emptyText].join(' | ')).toBe('0 | 当前页没有匹配筛选条件的行');
+
+    names.clearLocalFilter();
+    names.toggleRenumbered();
+    expect([names.renumberedOnly, names.rows.map((r) => r.name).join(',')].join(' | '))
+      .toBe('true | /AIOS-SUITE-BOX-A1,/AIOS-SUITE-BRAN-S');
+
+    names.pickBatch({ ...batch, key: 'k2', dbnum: 8000, from: 788, to: 790 });
+    await settle();
+    expect([names.search, names.renumberedOnly, names.localFiltered].join(',')).toBe(',false,false');
+
+    names.setSearch('BOX');
+    names.toggleRenumbered();
+    names.resetForTarget();
+    expect([names.search, names.renumberedOnly, names.rulesText].join('|')).toBe('|false|');
+  });
+});

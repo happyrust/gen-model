@@ -5,8 +5,8 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   NAME_UNIT_ROWS, nameBaselineText, nameBatches, nameCategoryTone, nameCategoryWord, nameChangeBrief, nameChangeLines, nameDiffPath, nameExtras,
-  nameFilterChips, nameManualQuery, namePager, nameQueryTitle, nameRefText, nameSummary, nameUnavailable, nameUnitBaseline, nameUnitList,
-  nameUnitRows, nameUnitText,
+  nameFilterChips, nameManualQuery, namePager, nameQueryTitle, nameRefText, nameRowMatches, nameRulesText, nameSummary, nameUnavailable,
+  nameUnitBaseline, nameUnitList, nameUnitRows, nameUnitText,
   type NameReport, type NameRow, type NameUnit
 } from '../../src/stores/nameDiffModel';
 
@@ -220,5 +220,35 @@ describe('比不出来时说什么', () => {
   it('其余的算出错：带上原因，给重试；答复是空的也一样', () => {
     expect([text({ state: 'error', code: 'COMPUTATION_TIMEOUT', reason: '超过 300 秒' }), text({ state: 'error' }), text(null), text({ state: 'not_provided' })].join(' | '))
       .toBe('比不出来：超过 300 秒[bad,重试] | 比不出来[bad,重试] | 比不出来[bad,重试] | 这套部署不提供按名称对比[]');
+  });
+});
+
+describe('规则口径与本地关键字筛选', () => {
+  it('规则口径：manifest 带仓名与短提交号，manifest 无清单，stamps_only，缺失返回空', () => {
+    const withManifest: NameReport = {
+      ...report,
+      rules: {
+        pure_metadata: 'manifest',
+        read_manifest: { repo: 'happyrust/rs-server', commit: 'bea9fdd7a5bfc34ce03e90237590a010469f29dc', path: 'data/datacenter_read_set.json' }
+      }
+    };
+    const manifestBare: NameReport = { ...report, rules: { pure_metadata: 'manifest', read_manifest: null } };
+    const noRules: NameReport = { ...report, rules: null };
+    expect([nameRulesText(withManifest), nameRulesText(manifestBare), nameRulesText(report), nameRulesText(noRules), nameRulesText(null)].join(' | '))
+      .toBe('规则：按提资读取清单跳过纯元数据（happyrust/rs-server@bea9fdd7a5bf） | 规则：按提资读取清单跳过纯元数据 | 规则：仅跳过时间戳与维护字段（未启用提资读取清单） |  | ');
+  });
+
+  it('本地筛选：按名称、类型、参考号、所属单元、变化关键字匹配（忽略大小写）和仅换号', () => {
+    const box = row('/AIOS-SUITE-BOX-A1');
+    const eq = row('/AIOS-SUITE-EQ-B');
+    expect([
+      nameRowMatches(box, 'box-a1', false),
+      nameRowMatches(box, 'XLEN 从 2000', false),
+      nameRowMatches(box, '24384/26620', false),
+      nameRowMatches(box, '/AIOS-SUITE-EQ-A', false),
+      nameRowMatches(eq, 'xlen', false),
+      nameRowMatches(box, '', true),
+      nameRowMatches(eq, '', true)
+    ].join(',')).toBe('true,true,true,true,false,true,false');
   });
 });

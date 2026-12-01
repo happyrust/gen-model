@@ -34,6 +34,7 @@ use crate::fast_model::name_diff::{
     Key, NameRow, NameRules, PureMetadata, Side, SideIndex, Skipped, UnitSummary, diff_by_name,
     key_text,
 };
+pub use crate::fast_model::name_diff::ReadManifestRef;
 use crate::fast_model::unit_versions::{COMPUTE_BUDGET, DEFAULT_LIMIT, MAX_LIMIT, UnitVersionsError};
 
 /// 名称表缓存最多留几张；满了整体清空。
@@ -58,6 +59,12 @@ pub fn configured_name_rules() -> NameRules {
             NameRules::from_config(ext.name_keyed_auto_name_prefixes.as_deref())
         })
         .clone()
+}
+
+/// 接入 rs-server 提资读取清单后的纯元数据判定（懒构建一次）。
+pub fn configured_pure_metadata() -> PureMetadata {
+    static INSTANCE: OnceLock<PureMetadata> = OnceLock::new();
+    INSTANCE.get_or_init(PureMetadata::manifest).clone()
 }
 
 // ── 名称表 ────────────────────────────────────────────────────────────────
@@ -251,6 +258,18 @@ impl ContentSource for SetContent {
     fn referrers_available(&self) -> bool {
         self.references.is_some()
     }
+
+    fn has_reverse_table_for(&self, ref_attr: &str) -> bool {
+        let Some(references) = &self.references else {
+            return false;
+        };
+        let target = ref_attr.trim();
+        references
+            .borrow()
+            .tables
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(target))
+    }
 }
 
 /// 别的库里引用目标现在的名称：按库号开一个钉在文件最新会话上的 `DbSet`，读存的 `NAME`。打不开的库、
@@ -340,13 +359,6 @@ pub struct NameDiffQuery {
     pub cursor: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ReadManifestRef {
-    pub repo: String,
-    pub commit: String,
-    pub path: String,
-}
-
 /// 本次用的规则，联调时两边对一下是不是同一份。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RulesEcho {
@@ -419,7 +431,7 @@ pub fn rules_echo(rules: &NameRules, metadata: &PureMetadata) -> RulesEcho {
     RulesEcho {
         auto_name_prefixes: rules.auto_name_prefixes.clone(),
         pure_metadata: metadata.mode,
-        read_manifest: None,
+        read_manifest: metadata.read_manifest.clone(),
     }
 }
 
@@ -690,7 +702,7 @@ pub fn name_diff_sessions(
         }
     }
     let rules = configured_name_rules();
-    let metadata = PureMetadata::default();
+    let metadata = configured_pure_metadata();
     let mut sets = SessionSets::open(&service, dbnum)?;
     let foreign = CurrentNames::new(&service);
     let outcome = compare_sessions(
@@ -874,6 +886,19 @@ mod tests {
                 "pure_metadata": "stamps_only",
                 "read_manifest": null
             })
+        );
+
+        let manifest_meta = configured_pure_metadata();
+        let manifest_echo = rules_echo(&NameRules::default(), &manifest_meta);
+        let manifest_json = serde_json::to_value(&manifest_echo).unwrap();
+        assert_eq!(manifest_json["pure_metadata"], "manifest");
+        assert_eq!(manifest_json["read_manifest"]["repo"], "happyrust/rs-server");
+        assert_eq!(manifest_json["read_manifest"]["path"], "data/datacenter_read_set.json");
+        assert_eq!(
+            manifest_json["read_manifest"]["commit"]
+                .as_str()
+                .map(str::len),
+            Some(40)
         );
     }
 }

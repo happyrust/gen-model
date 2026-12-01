@@ -8,7 +8,7 @@ import { api, isStale, type ApiData, type ApiError } from '../services/apiClient
 import { useFleetStore } from './fleetStore';
 import {
   NAME_AGENT_OLD, nameBaselineText, nameBatches, nameDiffPath, nameExtras, nameFilterChips, nameManualQuery, namePager, nameQueryTitle,
-  nameSummary, nameUnavailable, nameUnitList,
+  nameRowMatches, nameRulesText, nameSummary, nameUnavailable, nameUnitList,
   type NameBatch, type NameFilter, type NameNote, type NameQuery, type NameReport, type NameRow
 } from './nameDiffModel';
 import { useStatusStore } from './statusStore';
@@ -56,6 +56,9 @@ export const useNameDiffStore = defineStore('nameDiff', () => {
   /** 点中的那一批；手工填的是 '' */
   const picked = ref('');
   const filter = ref<NameFilter>('');
+  /** 当前页本地筛选：关键字与仅看换号 */
+  const search = ref('');
+  const renumberedOnly = ref(false);
   /** 走过的每一页用的 cursor，最后一个是当前页；第一页是 '' */
   const cursors = ref<string[]>(['']);
   /** 展开看全部变化的那一行 */
@@ -75,13 +78,16 @@ export const useNameDiffStore = defineStore('nameDiff', () => {
   const loading = ref(false);
   let reads = 0;
 
-  const rows = computed<NameRow[]>(() => (report.value && Array.isArray(report.value.rows) ? report.value.rows : []));
+  const rawRows = computed<NameRow[]>(() => (report.value && Array.isArray(report.value.rows) ? report.value.rows : []));
+  const localFiltered = computed(() => Boolean(search.value.trim() || renumberedOnly.value));
+  const rows = computed<NameRow[]>(() => (localFiltered.value ? rawRows.value.filter((r) => nameRowMatches(r, search.value, renumberedOnly.value)) : rawRows.value));
   const page = computed(() => cursors.value.length - 1);
   const title = computed(() => nameQueryTitle(query.value));
   const summary = computed(() => (loading.value && !report.value ? '正在对比…' : nameSummary(report.value)));
   const baselineText = computed(() => nameBaselineText(report.value));
+  const rulesText = computed(() => nameRulesText(report.value));
   const chips = computed(() => nameFilterChips(report.value));
-  const pager = computed(() => namePager(page.value, rows.value.length, report.value));
+  const pager = computed(() => namePager(page.value, rawRows.value.length, report.value));
   const units = computed(() => nameUnitList(report.value));
   const extras = computed(() => nameExtras(report.value));
   const detailRow = computed<NameRow | null>(() => rows.value.find((r) => nameRowKey(r) === detail.value) || null);
@@ -91,6 +97,7 @@ export const useNameDiffStore = defineStore('nameDiff', () => {
     if (!query.value) return '在左边点一批，或者填库号和会话直接比';
     if (loading.value) return '正在对比…整库头一次比要读两侧的库文件，可能要等一会儿';
     if (!report.value) return '—';
+    if (rawRows.value.length && localFiltered.value) return '当前页没有匹配筛选条件的行';
     if (filter.value) return '这一类没有行';
     return '没有新增、删除、修改的有名构件，也没有换号的';
   });
@@ -140,11 +147,13 @@ export const useNameDiffStore = defineStore('nameDiff', () => {
     }
   }
 
-  /** 换一次对比：类别、页、展开都回到头，上一次的结果不留在新标题下面 */
+  /** 换一次对比：类别、页、展开和本地筛选都回到头，上一次的结果不留在新标题下面 */
   function start(q: NameQuery, batchKey: string): void {
     query.value = q;
     picked.value = batchKey;
     filter.value = '';
+    search.value = '';
+    renumberedOnly.value = false;
     cursors.value = [''];
     detail.value = '';
     report.value = null;
@@ -168,6 +177,19 @@ export const useNameDiffStore = defineStore('nameDiff', () => {
     filter.value = f;
     cursors.value = [''];
     void load();
+  }
+
+  function setSearch(text: string): void {
+    search.value = text;
+  }
+
+  function toggleRenumbered(): void {
+    renumberedOnly.value = !renumberedOnly.value;
+  }
+
+  function clearLocalFilter(): void {
+    search.value = '';
+    renumberedOnly.value = false;
   }
 
   /** 翻页：后端只给下一页的 cursor，往回翻靠记下来的那几个 */
@@ -194,6 +216,8 @@ export const useNameDiffStore = defineStore('nameDiff', () => {
     query.value = null;
     picked.value = '';
     filter.value = '';
+    search.value = '';
+    renumberedOnly.value = false;
     cursors.value = [''];
     detail.value = '';
     formDb.value = '';
@@ -207,8 +231,8 @@ export const useNameDiffStore = defineStore('nameDiff', () => {
 
   return {
     mode, on, setMode,
-    batches, query, picked, filter, cursors, detail, formDb, formA, formB, formErr,
-    report, note, loading, rows, page, title, summary, baselineText, chips, pager, units, extras, detailRow, emptyText,
-    load, pickBatch, runManual, setFilter, goPage, showRow, resetForTarget
+    batches, query, picked, filter, search, renumberedOnly, localFiltered, cursors, detail, formDb, formA, formB, formErr,
+    report, note, loading, rawRows, rows, page, title, summary, baselineText, rulesText, chips, pager, units, extras, detailRow, emptyText,
+    load, pickBatch, runManual, setFilter, setSearch, toggleRenumbered, clearLocalFilter, goPage, showRow, resetForTarget
   };
 });
