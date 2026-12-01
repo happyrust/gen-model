@@ -22,12 +22,14 @@
     clippy::let_underscore_lock
 )]
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use aios_core::SUL_DB;
 use surrealdb::{Surreal, engine::any::Any};
 
-use super::dbnum_state::{DbnumState, escape_surql_str};
+use super::dbnum_state::{DbnumState, WATERMARK_TABLE, escape_surql_str};
+use super::task_end::{RoomGenerationStamp, TaskEnd};
 
 static UNSETTLED_DROP_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -237,6 +239,133 @@ pub(crate) fn render_confirmed_empty_baseline(
     RowWrite::new(sql, MirrorScope::Dbnum(dbnum))
 }
 
+/// `model_catalogue_sessions` 的合并表达式（不含 `field = ` 前缀）：连续性闸（ADR-092 D2）
+/// 把它包进 `IF` 时需要右值本身，[`render_catalogue_stamp_merge`] 则是整句。
+fn catalogue_stamp_merge_expr(stamps: &BTreeMap<u32, u32>) -> String {
+    let dbnums = stamps
+        .keys()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let entries = stamps
+        .iter()
+        .map(|(dbnum, session)| format!("{{ dbnum: {dbnum}, session: {session} }}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "array::concat(\
+         (model_catalogue_sessions ?? []).filter(|$stamp| $stamp.dbnum NOT IN [{dbnums}]), \
+         [{entries}])"
+    )
+}
+
+/// 库级目录落款那一句（ADR-079）：`model_catalogue_sessions` 是 `[{ dbnum, session }, …]`，
+/// 合并写——先把点名的目录从旧数组里摘掉，再把新落款并进去；没点名的目录原样保留。
+#[allow(dead_code)]
+pub(crate) fn render_catalogue_stamp_merge(stamps: &BTreeMap<u32, u32>) -> String {
+    format!(
+        "model_catalogue_sessions = {}",
+        catalogue_stamp_merge_expr(stamps)
+    )
+}
+
+/// 任务收尾的水位更新语句（原 `task_end::render_watermark_update`），含 ADR-092 D1/D2 连续性闸
+/// 与数据水位闸 `WHERE (applied_sesno ?: 0) >= T`。模型水位不用盖时只剩 `state_revision` 前进，
+/// 不带数据水位闸。
+pub(crate) fn render_task_end_watermark_update(end: &TaskEnd) -> RowWrite {
+    let TaskEnd {
+        dbnum,
+        target_sesno,
+        ..
+    } = *end;
+    let mut sets: Vec<String> = Vec::new();
+    let mut stamps = false;
+
+    if let Some(model) = &end.model {
+        if end.model_stamps() {
+            stamps = true;
+            // ADR-092 D1/D2 连续性闸：本任务模型左端越过库上当前模型水位时拒盖
+            // （`model_base_sesno <= (model_sesno ?: 0)`，NONE 视为 0）。≤0 与没带
+            // 左端的旧路径恒真，渲染出的 SQL 与从前逐位相同。判据落在 SET 表达式里
+            // ——同一笔事务内读判改写，不是「读后写两笔」。
+            let base = end.model_base_sesno.unwrap_or(0).max(0);
+            let gate = |field: &str, expr: String| -> String {
+                if base > 0 {
+                    format!(
+                        "{field} = IF {base} <= (model_sesno ?: 0) THEN {expr} ELSE {field} END"
+                    )
+                } else {
+                    format!("{field} = {expr}")
+                }
+            };
+            if let Some(time) = end.target_time.as_deref() {
+                sets.push(gate(
+                    "model_sesno_time",
+                    format!(
+                        "IF {target_sesno} >= (model_sesno ?: 0) \
+                         THEN '{}' ELSE model_sesno_time END",
+                        escape_surql_str(time)
+                    ),
+                ));
+            }
+            sets.push(gate(
+                "model_sesno",
+                format!("math::max([model_sesno ?: 0, {target_sesno}])"),
+            ));
+            sets.push(gate("model_settled_at", "time::now()".to_owned()));
+            sets.push(gate(
+                "model_generator",
+                format!(
+                    "'{}'",
+                    escape_surql_str(
+                        crate::fast_model::generator_identity::generator_fingerprint()
+                    )
+                ),
+            ));
+            if let Some(catalogue_stamps) = model
+                .catalogue_sessions
+                .as_ref()
+                .filter(|stamps| !stamps.is_empty())
+            {
+                sets.push(gate(
+                    "model_catalogue_sessions",
+                    catalogue_stamp_merge_expr(catalogue_stamps),
+                ));
+            }
+            match &model.room_generation {
+                RoomGenerationStamp::Untouched => {}
+                RoomGenerationStamp::Cleared => {
+                    sets.push(gate("model_room_generation", "NONE".to_owned()));
+                    sets.push(gate("model_room_stray_generations", "[]".to_owned()));
+                }
+                RoomGenerationStamp::Aligned(generation) => {
+                    sets.push(gate(
+                        "model_room_generation",
+                        format!("'{}'", escape_surql_str(generation)),
+                    ));
+                    sets.push(gate("model_room_stray_generations", "[]".to_owned()));
+                }
+            }
+        }
+        sets.push(format!("model_dead_roots = {}", model.dead_roots));
+        sets.push(format!("model_roots_observed_at = {target_sesno}"));
+    }
+
+    sets.push("state_revision = (state_revision ?? 0) + 1".to_owned());
+    sets.push("updated_at = time::now()".to_owned());
+
+    let guard = if stamps {
+        format!(" WHERE (applied_sesno ?: 0) >= {target_sesno}")
+    } else {
+        String::new()
+    };
+    let sql = format!(
+        "UPDATE {WATERMARK_TABLE}:{dbnum} SET {}{guard} RETURN id, model_sesno;",
+        sets.join(", ")
+    );
+    RowWrite::new(sql, MirrorScope::Dbnum(dbnum))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,6 +556,74 @@ mod tests {
         assert_eq!(
             sql_empty_false,
             "UPDATE dbnum_watermark:8001 SET confirmed_empty_baseline_sesno = NONE;"
+        );
+
+        assert_eq!(unsettled_drop_count(), drops_before);
+    }
+
+    #[test]
+    fn task_end_watermark_update_matches_legacy_sql_and_continuity_gate_verbatim() {
+        use crate::data_interface::task_end::TaskModelOutcome;
+
+        let drops_before = unsettled_drop_count();
+        let fp = escape_surql_str(crate::fast_model::generator_identity::generator_fingerprint());
+
+        let mut catalogues = BTreeMap::new();
+        catalogues.insert(7000, 274);
+        let gated_end = TaskEnd {
+            dbnum: 8000,
+            target_sesno: 26,
+            data: None,
+            target_time: Some("2026-09-10T09:00:00+08:00".to_owned()),
+            model: Some(TaskModelOutcome {
+                all_roots_ok: true,
+                dead_roots: 0,
+                catalogue_sessions: Some(catalogues),
+                room_generation: RoomGenerationStamp::Aligned("g1".to_owned()),
+            }),
+            model_base_sesno: Some(20),
+        };
+        let (sql, due) = render_task_end_watermark_update(&gated_end).into_parts();
+        due.abandoned();
+        let expected = format!(
+            "UPDATE dbnum_watermark:8000 SET \
+             model_sesno_time = IF 20 <= (model_sesno ?: 0) THEN IF 26 >= (model_sesno ?: 0) THEN '2026-09-10T09:00:00+08:00' ELSE model_sesno_time END ELSE model_sesno_time END, \
+             model_sesno = IF 20 <= (model_sesno ?: 0) THEN math::max([model_sesno ?: 0, 26]) ELSE model_sesno END, \
+             model_settled_at = IF 20 <= (model_sesno ?: 0) THEN time::now() ELSE model_settled_at END, \
+             model_generator = IF 20 <= (model_sesno ?: 0) THEN '{fp}' ELSE model_generator END, \
+             model_catalogue_sessions = IF 20 <= (model_sesno ?: 0) THEN array::concat((model_catalogue_sessions ?? []).filter(|$stamp| $stamp.dbnum NOT IN [7000]), [{{ dbnum: 7000, session: 274 }}]) ELSE model_catalogue_sessions END, \
+             model_room_generation = IF 20 <= (model_sesno ?: 0) THEN 'g1' ELSE model_room_generation END, \
+             model_room_stray_generations = IF 20 <= (model_sesno ?: 0) THEN [] ELSE model_room_stray_generations END, \
+             model_dead_roots = 0, \
+             model_roots_observed_at = 26, \
+             state_revision = (state_revision ?? 0) + 1, \
+             updated_at = time::now() \
+             WHERE (applied_sesno ?: 0) >= 26 RETURN id, model_sesno;"
+        );
+        assert_eq!(sql, expected);
+
+        let failed_end = TaskEnd {
+            dbnum: 8000,
+            target_sesno: 26,
+            data: None,
+            target_time: None,
+            model: Some(TaskModelOutcome {
+                all_roots_ok: false,
+                dead_roots: 3,
+                catalogue_sessions: None,
+                room_generation: RoomGenerationStamp::Cleared,
+            }),
+            model_base_sesno: Some(20),
+        };
+        let (failed_sql, due) = render_task_end_watermark_update(&failed_end).into_parts();
+        due.abandoned();
+        assert_eq!(
+            failed_sql,
+            "UPDATE dbnum_watermark:8000 SET \
+             model_dead_roots = 3, \
+             model_roots_observed_at = 26, \
+             state_revision = (state_revision ?? 0) + 1, \
+             updated_at = time::now() RETURN id, model_sesno;"
         );
 
         assert_eq!(unsettled_drop_count(), drops_before);
