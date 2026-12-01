@@ -162,6 +162,8 @@ pub struct DirectTreeService {
     /// 规则组 `SCOSEL` 求值域（MDB 全量跨库），首次要用时建，理由同 `group_index`：
     /// 逐库索引钉在本服务那只冻结会话上，会话一换 provider 就换整只服务，所以与服务同寿命即正确。
     scosel_scope: std::sync::Mutex<Option<Arc<MdbScoselScope>>>,
+    /// 当前冻结会话内按 `(ispe, temp, bore)` 记忆的保温层厚度；随服务实例一同释放。
+    ispe_memo: std::sync::Mutex<HashMap<(RefU64, i32, i32), Option<f32>>>,
 }
 
 impl DirectTreeService {
@@ -183,6 +185,7 @@ impl DirectTreeService {
             resolved_memo: std::sync::Mutex::new(HashMap::new()),
             group_index: std::sync::Mutex::new(None),
             scosel_scope: std::sync::Mutex::new(None),
+            ispe_memo: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -473,35 +476,40 @@ impl DirectTreeService {
         })
     }
 
-    /// 解析 Dictionary 注册的 `:UDA` 属性（不走逐元素全量 `materialize` 与磁盘 `stat`）：
-    /// 按 `(membership 指针, store.epoch)` 缓存一次大写名称索引表，先查字典再按需读元素显式流。
+    /// 解析 Dictionary 注册的 `:UDA` 属性（不走逐元素全量 `materialize`）：
+    /// 按 `UdaCatalogProvider::snapshot()` 的 `(epoch, Arc<UdaCatalog>)` 身份缓存大写名称索引表，
+    /// 先查字典再按需读元素显式流。
     pub(crate) fn uda_attr_value(
         &self,
         refno: RefU64,
         bare_uda_name: &str,
     ) -> Option<aios_core::types::NamedAttrValue> {
         type Bucket = HashMap<String, Vec<e3d_io::uda_catalog::UdaDefinition>>;
-        static UDA_BY_NAME: std::sync::OnceLock<
-            dashmap::DashMap<(usize, u64), Option<Arc<Bucket>>>,
-        > = std::sync::OnceLock::new();
+        type BucketEntry = (u64, Arc<e3d_io::uda_catalog::UdaCatalog>, Arc<Bucket>);
+        static UDA_BY_NAME: std::sync::OnceLock<std::sync::Mutex<Vec<BucketEntry>>> =
+            std::sync::OnceLock::new();
 
         let target = bare_uda_name.trim().to_ascii_uppercase();
         if target.is_empty() {
             return None;
         }
 
-        let cache = UDA_BY_NAME.get_or_init(dashmap::DashMap::new);
-        let cache_key = (Arc::as_ptr(&self.membership) as usize, self.store.epoch);
-        let bucket_opt = if let Some(hit) = cache.get(&cache_key) {
-            hit.clone()
-        } else {
-            let built = super::uda_catalog_provider::UdaCatalogProvider::shared(
-                &self.membership,
-                self.reader.schema.clone(),
-            )
-            .get()
-            .ok()
-            .map(|catalog| {
+        let (cat_epoch, catalog) = super::uda_catalog_provider::UdaCatalogProvider::shared(
+            &self.membership,
+            self.reader.schema.clone(),
+        )
+        .snapshot()
+        .ok()?;
+
+        let bucket = {
+            let cache = UDA_BY_NAME.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = guard
+                .iter()
+                .find(|(ep, cat, _)| *ep == cat_epoch && Arc::ptr_eq(cat, &catalog))
+            {
+                Arc::clone(&hit.2)
+            } else {
                 let mut by_name: Bucket = HashMap::new();
                 for def in catalog.definitions() {
                     if def.name.is_empty() {
@@ -512,22 +520,34 @@ impl DirectTreeService {
                         .or_default()
                         .push(def.clone());
                 }
-                Arc::new(by_name)
-            });
-            if cache.len() > 16 {
-                cache.clear();
+                let built = Arc::new(by_name);
+                if guard.len() >= 8 {
+                    guard.remove(0);
+                }
+                guard.push((cat_epoch, Arc::clone(&catalog), Arc::clone(&built)));
+                built
             }
-            cache.insert(cache_key, built.clone());
-            built
         };
 
-        let bucket = bucket_opt?;
         let defs = bucket.get(&target)?;
         let element = self.store.element(refno).ok()?;
         let parsed = element.parsed().ok()?;
         let def = defs.iter().find(|def| def.applies_to(parsed.noun_hash))?;
         let (_, desc_val) = def.value_for(&parsed.explicit_attributes);
         super::direct_attmap::natural_value(&desc_val)
+    }
+
+    pub(crate) fn cached_ispe_mm(&self, key: &(RefU64, i32, i32)) -> Option<Option<f32>> {
+        self.ispe_memo
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(key).copied())
+    }
+
+    pub(crate) fn store_cached_ispe_mm(&self, key: (RefU64, i32, i32), value: Option<f32>) {
+        if let Ok(mut guard) = self.ispe_memo.lock() {
+            guard.insert(key, value);
+        }
     }
 }
 
@@ -1663,6 +1683,7 @@ mod lazy_live_tests {
             metadata: std::sync::Mutex::new(None),
             children_memo: std::sync::Mutex::new(HashMap::new()),
             resolved_memo: std::sync::Mutex::new(HashMap::new()),
+            ispe_memo: std::sync::Mutex::new(HashMap::new()),
             group_index: std::sync::Mutex::new(None),
             scosel_scope: std::sync::Mutex::new(None),
         });
@@ -1695,6 +1716,7 @@ mod lazy_live_tests {
             metadata: std::sync::Mutex::new(None),
             children_memo: std::sync::Mutex::new(HashMap::new()),
             resolved_memo: std::sync::Mutex::new(HashMap::new()),
+            ispe_memo: std::sync::Mutex::new(HashMap::new()),
             group_index: std::sync::Mutex::new(None),
             scosel_scope: std::sync::Mutex::new(None),
         });

@@ -5547,11 +5547,6 @@ pub struct RunOptions {
 pub(crate) async fn load_negative_openings(
     attrs: Arc<dyn ElementAttributes>,
 ) -> Arc<Vec<(RefU64, String, Aabb)>> {
-    static E3D_SVC: tokio::sync::OnceCell<Arc<crate::fast_model::e3d_model_service::E3dModelService>> =
-        tokio::sync::OnceCell::const_new();
-    static NEG_CACHE: tokio::sync::RwLock<Option<(usize, Arc<Vec<(RefU64, String, Aabb)>>)>> =
-        tokio::sync::RwLock::const_new(None);
-
     const HOST_NOUNS: &[&str] = &[
         "FLOOR", "CFLOOR", "WALL", "GWALL", "CWALL", "STWALL", "PANE", "PFIT", "FIXING", "FITT",
         "SBFI",
@@ -5573,25 +5568,12 @@ pub(crate) async fn load_negative_openings(
     if hosts.is_empty() {
         return Arc::new(Vec::new());
     }
-    if let Some((cached_hosts, cached_items)) = NEG_CACHE.read().await.as_ref()
-        && *cached_hosts == hosts.len()
-    {
-        return Arc::clone(cached_items);
-    }
 
-    let Ok(svc) = E3D_SVC
-        .get_or_try_init(|| async {
-            crate::fast_model::e3d_model_service::E3dModelService::from_current()
-                .await
-                .map(Arc::new)
-        })
-        .await
-        .cloned()
+    let Ok(svc) = crate::fast_model::e3d_model_service::E3dModelService::from_current().await
     else {
         return Arc::new(Vec::new());
     };
 
-    let host_len = hosts.len();
     let computed = tokio::task::spawn_blocking(move || {
         const NEG_NOUNS: &[&str] = &["NBOX", "NCYL", "NXTR"];
         const SUB_CONTAINERS: &[&str] = &[
@@ -5644,9 +5626,7 @@ pub(crate) async fn load_negative_openings(
     .await
     .unwrap_or_default();
 
-    let arc = Arc::new(computed);
-    *NEG_CACHE.write().await = Some((host_len, Arc::clone(&arc)));
-    arc
+    Arc::new(computed)
 }
 
 fn negative_local_bounds(

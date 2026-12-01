@@ -818,17 +818,18 @@ impl ElementAttributes for DirectTreeService {
         temp_c: Option<f64>,
         bore_mm: Option<f64>,
     ) -> Option<f32> {
-        static ISPE_MEMO: std::sync::OnceLock<dashmap::DashMap<(u64, RefU64, i32, i32), Option<f32>>> =
-            std::sync::OnceLock::new();
-        let memo = ISPE_MEMO.get_or_init(dashmap::DashMap::new);
+        let epoch = self.lineage_epoch();
+        if epoch == 0 {
+            return walk_ispe_spec_tree(self, ispe, temp_c, bore_mm, 0);
+        }
         let t_key = temp_c.map(|t| (t * 10.0).round() as i32).unwrap_or(i32::MIN);
         let b_key = bore_mm.map(|b| (b * 10.0).round() as i32).unwrap_or(0);
-        let key = (self.lineage_epoch(), ispe, t_key, b_key);
-        if let Some(hit) = memo.get(&key) {
-            return *hit;
+        let key = (ispe, t_key, b_key);
+        if let Some(hit) = self.cached_ispe_mm(&key) {
+            return hit;
         }
         let val = walk_ispe_spec_tree(self, ispe, temp_c, bore_mm, 0);
-        memo.insert(key, val);
+        self.store_cached_ispe_mm(key, val);
         val
     }
 }
