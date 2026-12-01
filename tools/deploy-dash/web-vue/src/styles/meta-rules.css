@@ -1,7 +1,7 @@
 /* 元数据规则页：手写样式，复用 tokens.css 变量，类名以 .mr- 开头，与 data.css / project.css 并列进构建产物。 */
-.mr-view{min-height:calc(100vh - 170px);display:flex;flex-direction:column;gap:10px}
+.mr-view{display:flex;flex-direction:column;gap:10px}
 .mr-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius);background:var(--soft)}
-.mr-bar-grow{flex:1 1 220px;min-width:180px}
+.mr-bar-grow{flex:1 1 360px;min-width:min(280px,100%)}
 .mr-bar .tag-pill{max-width:none}
 .mr-select{height:30px;font-size:12px}
 .mr-form{display:flex;flex-wrap:wrap;align-items:flex-end;gap:8px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius);background:var(--page)}
@@ -19,3 +19,9 @@
 .mr-stat-row{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}
 .mr-inline-check{display:inline-flex;align-items:center;gap:6px;height:28px;font-size:12px;cursor:pointer}
 .mr-actions{display:inline-flex;gap:4px;white-space:nowrap}
+.mr-table-scroll{max-height:calc(100vh - 400px);min-height:220px}
+.mr-rev-drawer{width:min(780px,96vw)}
+.mr-rev-drawer .table-scroll{flex:1 1 auto;min-height:140px}
+.mr-rev-table th,.mr-rev-table td{padding:6px 8px;white-space:nowrap}
+.mr-rev-table th:first-child,.mr-rev-table td:first-child{padding-left:10px}
+.mr-rev-table td.mr-rev-summary{white-space:normal;min-width:160px;word-break:break-word}

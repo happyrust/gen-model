@@ -101,7 +101,7 @@ async function saveDq(): Promise<void> {
       <button id="btn-mr-dq-cancel" type="button" class="btn-sm ghost" @click="editing = false">取消</button>
     </form>
 
-    <div class="table-scroll">
+    <div class="table-scroll mr-table-scroll">
       <table class="data-table">
         <thead>
           <tr><th>ID</th><th>元件等级名称</th><th>物项代码</th><th>名称</th><th>数量</th><th>单位</th><th>质保</th><th></th></tr>

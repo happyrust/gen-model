@@ -143,7 +143,7 @@ async function saveAttr(): Promise<void> {
       <button id="btn-mr-cls-cancel" type="button" class="btn-sm ghost" @click="editingClass = false">取消</button>
     </form>
 
-    <div class="table-scroll">
+    <div class="table-scroll mr-table-scroll">
       <table class="data-table">
         <thead>
           <tr><th>内部类编码</th><th>内部名称</th><th>数据中心类编码</th><th>数据中心名称</th><th>前缀</th><th class="num">属性数</th><th></th></tr>
