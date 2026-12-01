@@ -1,3 +1,17 @@
+## 2026-12-01
+
+### 设计布尔与参数化三角化改走 e3d-model 的纯 Rust CSG 内核，本仓与 aios-core 不再带 C++ Manifold（ADR-113）
+
+- **为什么**：e3d-model 已把 CSG 内核换成纯 Rust 的 manifold-rust（经门面 `e3d_model::csg`），本仓却还为自己的设计布尔与参数化三角化链着 C++ 的 manifold-csg：两个内核并存，构建与 CI 一直要 cmake、C++ 编译器与 libclang。aios-core 里另挂着一份没人开的 C++ 绑定 `manifold-sys`。
+- **改**：
+  - `fast_model::manifold_csg`、`manifold_bool`、`manifold_tessellate` 改用 `e3d_model::csg`（门面补了 `batch_difference`，即 C++ `BatchBoolean(Subtract)`）；删 `manifold-csg` 依赖，`manifold` feature 留名改成空；Phase 4 的桥接 trait `MeshSolid` 删掉，三个转网格函数改回收具体类型。
+  - 新守卫 `the_csg_kernel_is_reached_only_through_e3d_model`：不许出现 crate 路径 `manifold_csg::`、`manifold_rust`，也不许有对应依赖。
+  - 生成器指纹 `RULE_TAGS` 追加 `csg-kernel-manifold-rust-v1`：部署后每个盖过模型水位的 DESI 库整库重排一次（ADR-093）。
+  - CI 去掉 cmake、clang、libclang-dev、`LIBCLANG_PATH`、`CXXFLAGS`；`.cargo/config.toml` 去掉 `[env] LIBCLANG_PATH`。
+  - old-aios-core（分支 `refactor/drop-manifold-sys`）删 `manifold` feature、`manifold-sys` 依赖与 `src/csg/`；合并后本仓 `aios_core` 的 `rev` 跟上。
+- **影响**：设计布尔与参数化三角化写出的 `.mesh`、`baked_mesh_id` 变一次；几何验收照旧对 E3D 基准（`rvm-check`，见 e3d-model 计划 Phase 5）。
+- **实测**：`cargo check --all-targets` 无错误、无代码警告；`cargo test --lib` 3993 过 / 0 败 / 177 忽略；`--test model_impact` 2/2；`--bin direct_model_persist` 8/8；`cargo tree -i` 找不到 `manifold-csg`、`manifold-csg-sys`、`manifold-sys`、`cmake`；不设 `LIBCLANG_PATH`、`MANIFOLD_CSG_LIB_*`、`CXXFLAGS` 时 `cargo build --release --bin aios-database` 通过（10 分 51 秒，release 依赖图 598 个包重编了 597 个，没有一个 C++ 或 bindgen 构建）。old-aios-core 缺省 feature `cargo build` 通过，`cargo test` 与起点 `2a96a2f` 同为 161 过 59 败，失败的 59 条逐条相同（都要连活库或本机配置）。
+
 ## 2026-11-30
 
 ### 后端升至 0.1.57、部署面板升至 0.1.9、stack 升至 0.5.1：Ubuntu 24.04 原生离线部署包落定与全栈更新日志进面板
