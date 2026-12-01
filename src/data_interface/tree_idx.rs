@@ -4,15 +4,18 @@
 //! 「每个元素在层级里的位置」：
 //!
 //! ```text
-//! tree_idx:[dbnum, 顶, …, 父, 自己]            → { target: pe:⟨ref0_ref1⟩, noun }
-//! tree_idx:[7997, WORL, SITE, ZONE, EQUI]   一个设备
-//! tree_idx:[7997, WORL]                     这个库的 WORL
+//! tree_idx:[dbnum, 顶层成员, …, 父, 自己]   → { target: pe:⟨ref0_ref1⟩, noun }
+//! tree_idx:[7997, SITE, ZONE, EQUI]       一个设备
+//! tree_idx:[7997]                         这个库的 WORL
 //! ```
 //!
 //! - 路径是 `[dbnum]` 加上从顶到自己的属主链，每一级是 refno 的打包值 `ref0 * 2^32 + ref1`（`fn::refno_u64` 算的那个数，
-//!   模型行 `anc` 里也是它）。「顶」是属主链上最后一个库里有行的元素：一般是 WORL；库的元数据元素（MNUM、DBMETA）
-//!   属主是 `pe:0_0`，它们自己就是顶，和 WORL 并排（2026-12-02 在 7997 / 1112 / 8000 上实测各有一到三个）。
-//!   规则没有例外，WORL 也占一段，所以「WORL 的子树」不会把这些元数据元素算进去。
+//!   模型行 `anc` 里也是它）。「顶」是属主链上最后一个库里有行的元素。顶是 WORL 时它不占一段：dbnum 已经代表它，
+//!   它自己的键就是 `[dbnum]`（方案 Q1）。
+//! - 不在 WORL 底下的元素照样一个一行：库的元数据元素（MNUM、DBMETA）属主是 `pe:0_0`，它们自己就是顶，键是
+//!   `[dbnum, 自己]`，和 WORL 的成员并排（2026-12-02 在 7997 / 1112 / 8000 上实测各有一到三个）。所以
+//!   `[dbnum, NONE]..=[dbnum]` 是整个库，比「WORL 的子树」多出这几个；取 WORL 的子树时把它们剔掉（[`subtree_on`]）。
+//! - 一个库有两个没删的顶层 WORL 时，两个的键都是 `[dbnum]`。这样的库不建索引（[`IndexRows::extra_worlds`]）。
 //! - 第一段的 dbnum 由 refno 自己按位解出（`CONTEXT.md`「RefNo 库归属」），不查表。路径里用 refno 不用成员槽位：
 //!   槽位随兄弟的增删整体移位，refno 不变。代价是区间扫出来的顺序不是成员序，要成员序照旧查 `pe_owner`。
 //! - 库里的键序是「子孙在前，自己在后」：`[P, NONE]..=[P]` 是子孙加自己，`[P, NONE]..=[P, ..]` 只有子孙。
@@ -35,9 +38,13 @@
 //! - 状态行在、它的 `sesno` 等于库上的 `applied_sesno`、这个库此刻没有任务在写，才用索引；
 //! - 否则照旧沿 `pe_owner` 走。结果不会错，只是慢。
 //!
-//! 状态行在三处作废：写数据面的任务开工时（`write_state::render_mark_writing`，第一笔写库之前）、整库清除时
-//! （`fast_delete::wipe_dbnum_rows_on`，连索引行一起删）、对账要动索引行时（算出差异之后、第一笔写之前；没有差异就不作废）。
+//! 状态行在四处作废：写数据面的任务开工时（`write_state::render_mark_writing`，第一笔写库之前）、整库清除时
+//! （`fast_delete::wipe_dbnum_rows_on`，连索引行一起删）、对账要动索引行时（算出差异之后、第一笔写之前；没有差异就不作废）、
+//! 服务停着时用维护工具重放一个已提交的窗口时（`window_repair::repair_committed_window`：它改 `pe` 行而不动水位）。
 //! 对账做完要再读一遍水位与写入标记，与开工时一样才写状态行：期间有任务写过这个库，这一遍就不算数，等那个任务收尾时再对。
+//!
+//! 状态行还记着键是按哪一版规则算的（[`LAYOUT`]）。版本不是现在这一版的状态行当它不在：索引行是旧规则写的，
+//! 后台对账会按现在的规则重对一遍。
 //!
 //! 只给设计库（`DESI`）建：目录库的元素会被别的库的依赖闭包带进来、版本前移，不经过它自己的水位，口径要另定。
 
@@ -58,6 +65,12 @@ use super::refno_route::{EXTENTS, word0_of};
 pub(crate) const TABLE: &str = "tree_idx";
 /// 每库一行：索引对到了哪个数据水位。
 pub(crate) const STATE_TABLE: &str = "tree_idx_state";
+/// 键的规则是第几版，记在状态行里。规则一变（哪些元素占一段、段里放什么）就加一：旧版本的状态行不算数，
+/// 后台对账把索引行按新规则重对一遍。1 = WORL 占一段（没有发布过，状态行里没有这一格）；2 = 顶上的 WORL 不占一段。
+/// `common.surql` 的 `fn::tree_idx_ready` 里写着同一个数，单测 `the_database_functions_agree_with_the_backend` 钉着两边一致。
+pub(crate) const LAYOUT: u32 = 2;
+/// 顶上的元素是这个类型时不占一段。
+const WORLD: &str = "WORL";
 
 /// 一句写几行索引。一行约 150 字节，1000 行远低于一笔事务的字节上限。
 const WRITE_ROWS: usize = 1000;
@@ -128,6 +141,9 @@ pub(crate) struct IndexRows {
     /// 属主在别的库里的元素，记它们的属主。有它们的库不建索引：别的库的节点底下挂着这个库的元素，
     /// 按键的前缀取那个节点的子树会漏掉它们。
     pub foreign_owners: Vec<RefU64>,
+    /// 没删的顶层 WORL 不止一个时，除 refno 最小的那个以外的几个。它们的键都是 `[dbnum]`，只有最小的那个有行。
+    /// 有它们的库不建索引。
+    pub extra_worlds: Vec<RefU64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,9 +155,12 @@ pub(crate) struct IndexRow {
 /// 从一个库的全部元素算出它应有的索引行。
 ///
 /// - 路径 = `[dbnum]` + 从顶到自己的打包值。往上走属主链，走到库里没有的属主、走到没有属主的元素就到顶；
-///   库里没有的属主不占一段。WORL 和别的元素一样占一段，一个库有几个 WORL、有没有 WORL 都不用另外处理。
-/// - 已删的元素（墓碑行）不建行；它还在别人的属主链上时照样占一段。
+///   库里没有的属主不占一段。顶是 WORL 时它也不占一段，它自己的键是 `[dbnum]`，它的成员是 `[dbnum, 成员]`。
+///   库里没有 WORL 行时成员的键不变。不在 WORL 底下的顶（库的元数据元素、属主那一行不在库里的）自己占一段，
+///   键是 `[dbnum, 自己]`。
+/// - 已删的元素（墓碑行）不建行；它还在别人的属主链上时照样占一段（顶上的 WORL 删没删都不占）。
 /// - 属主在别的库里（库号由属主的 refno 解出）的元素照旧从顶起算，属主记进 `foreign_owners`。
+/// - 没删的顶层 WORL 不止一个时只有 refno 最小的那个有行，其余记进 `extra_worlds`。
 /// - 属主成环时在环上断开。元素按 refno 排过序再算，结果与传入的顺序无关。
 pub(crate) fn index_rows(dbnum: u32, elements: &[Element]) -> IndexRows {
     let mut ordered = elements.iter().collect::<Vec<_>>();
@@ -167,10 +186,13 @@ pub(crate) fn index_rows(dbnum: u32, elements: &[Element]) -> IndexRows {
             continue;
         }
         // 往上走到一个已经算过路径的祖先，或者走到顶；路上还没算过的节点记在 `pending` 里，回头一起落。
+        // 走到了顶时，`pending` 里最后一个就是顶上的元素。
         let mut pending = Vec::new();
         let mut current = element.refno;
+        let mut reached_top = true;
         let mut path = loop {
             if let Some(known) = paths.get(&current) {
+                reached_top = false;
                 break known.clone();
             }
             if pending.contains(&current) {
@@ -185,29 +207,39 @@ pub(crate) fn index_rows(dbnum: u32, elements: &[Element]) -> IndexRows {
                 _ => break top.clone(),
             }
         };
-        for refno in pending.into_iter().rev() {
-            path.push(packed(refno));
+        for (above, refno) in pending.into_iter().rev().enumerate() {
+            // 顶上的 WORL 不占一段：它的键就是 `[dbnum]`。
+            let world_on_top = reached_top && above == 0 && by_refno[&refno].noun == WORLD;
+            if !world_on_top {
+                path.push(packed(refno));
+            }
             paths.insert(refno, path.clone());
         }
     }
 
-    let rows = ordered
-        .iter()
-        .filter(|element| !element.deleted)
-        .filter_map(|element| {
-            let path = paths.remove(&element.refno)?;
-            Some((
-                path,
-                IndexRow {
-                    target: element.refno,
-                    noun: element.noun.clone(),
-                },
-            ))
-        })
-        .collect();
+    let mut rows = HashMap::with_capacity(ordered.len());
+    let mut extra_worlds = Vec::new();
+    for element in ordered.iter().filter(|element| !element.deleted) {
+        let Some(path) = paths.remove(&element.refno) else {
+            continue;
+        };
+        // 只有顶上的 WORL 的键会相撞（别的键都以元素自己收尾）。按 refno 从小到大走，第一个占住 `[dbnum]`。
+        if rows.contains_key(&path) {
+            extra_worlds.push(element.refno);
+            continue;
+        }
+        rows.insert(
+            path,
+            IndexRow {
+                target: element.refno,
+                noun: element.noun.clone(),
+            },
+        );
+    }
     IndexRows {
         rows,
         foreign_owners,
+        extra_worlds,
     }
 }
 
@@ -435,10 +467,12 @@ pub struct IndexState {
     pub rows: u64,
 }
 
-/// 状态行；没有就是这个库的索引现在不能用。
+/// 状态行；没有就是这个库的索引现在不能用。键的规则不是现在这一版的状态行当它不在（[`LAYOUT`]）。
 pub(crate) async fn state_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<Option<IndexState>> {
     let rows: Vec<IndexState> = db
-        .query(format!("SELECT sesno, rows FROM {STATE_TABLE}:{dbnum};"))
+        .query(format!(
+            "SELECT sesno, rows FROM {STATE_TABLE}:{dbnum} WHERE layout = {LAYOUT};"
+        ))
         .await
         .with_context(|| format!("读 dbnum={dbnum} 的索引状态没送达"))?
         .check()
@@ -566,6 +600,13 @@ pub(crate) async fn reconcile_dbnum_on(
         );
         return Ok(Reconciled::Skipped("这个库有元素的属主在别的库里"));
     }
+    if let Some(world) = desired.extra_worlds.first() {
+        run(db, render_retire_state(dbnum), "作废索引状态").await?;
+        log::warn!(
+            "[tree_idx] dbnum={dbnum} 有不止一个 WORL（多出来的例如 {world}），它们的键都是 [{dbnum}]，这个库不建索引"
+        );
+        return Ok(Reconciled::Skipped("这个库有不止一个 WORL"));
+    }
     let index_started = Instant::now();
     let existing = existing_on(db, dbnum).await?;
     let read_index_ms = index_started.elapsed().as_millis() as u64;
@@ -639,7 +680,8 @@ pub(crate) async fn reconcile_dbnum_on(
     run(
         db,
         format!(
-            "UPSERT {STATE_TABLE}:{dbnum} SET dbnum = {dbnum}, sesno = {}, rows = {}, built_at = time::now();",
+            "UPSERT {STATE_TABLE}:{dbnum} SET dbnum = {dbnum}, sesno = {}, rows = {}, layout = {LAYOUT}, \
+             built_at = time::now();",
             report.sesno, report.rows
         ),
         "写索引状态",
@@ -655,6 +697,8 @@ pub(crate) async fn path_on(db: &Surreal<Any>, refno: RefU64) -> anyhow::Result<
     };
     let mut chain = Vec::new();
     let mut current = refno;
+    // `chain` 里最后一个（眼下走到的最高一层）是不是 WORL。
+    let mut world_on_top = false;
     // 真实的层级十层上下；读到 64 层还没到顶当链坏了。
     for hop in 0..64 {
         let rows: Vec<PeRow> = db
@@ -676,10 +720,15 @@ pub(crate) async fn path_on(db: &Surreal<Any>, refno: RefU64) -> anyhow::Result<
             break;
         };
         chain.push(packed(current));
+        world_on_top = row.noun.as_deref() == Some(WORLD);
         match row.owner.and_then(latest_refno) {
             Some(owner) if owner != current && !chain.contains(&packed(owner)) => current = owner,
             _ => break,
         }
+    }
+    // 顶上的 WORL 不占一段。
+    if world_on_top {
+        chain.pop();
     }
     // `chain` 是「自身 → 顶」。
     let mut path = vec![i64::from(dbnum)];
@@ -689,6 +738,9 @@ pub(crate) async fn path_on(db: &Surreal<Any>, refno: RefU64) -> anyhow::Result<
 
 /// `root` 连同它的全部子孙，走索引。这个库的索引现在不能用、或者索引里没有 `root` 这一行，回 `None`，
 /// 调用方照旧沿 `pe_owner` 走。顺序是库的键序，不是成员序。
+///
+/// `root` 是这个库的 WORL 时它的键是 `[dbnum]`，那一段区间是整个库，要把不在它底下的元素剔掉
+/// （[`world_targets_paged_on`]）。
 pub(crate) async fn subtree_on(
     db: &Surreal<Any>,
     root: RefU64,
@@ -702,8 +754,12 @@ pub(crate) async fn subtree_on(
     let Some(path) = path_on(db, root).await? else {
         return Ok(None);
     };
-    let subtree = targets_paged_on(db, &path, TARGET_ROWS, READ_ROWS)
-        .await
+    let targets = if path.len() == 1 {
+        world_targets_paged_on(db, &path, root, READ_ROWS).await
+    } else {
+        targets_paged_on(db, &path, TARGET_ROWS, READ_ROWS).await
+    };
+    let subtree = targets
         .with_context(|| format!("按索引读 {root} 的子树"))?
         .into_iter()
         .filter_map(latest_refno)
@@ -734,7 +790,20 @@ async fn targets_paged_on(
     if !is_full(targets.len(), first) {
         return Ok(targets);
     }
-    let mut targets = Vec::new();
+    Ok(keyed_targets_paged_on(db, path, page)
+        .await?
+        .into_iter()
+        .map(|(_, target)| target)
+        .collect())
+}
+
+/// `path` 这棵子树的全部行：键和目标。一页 `page` 行，下一页从上一页最后一个键接着读。
+async fn keyed_targets_paged_on(
+    db: &Surreal<Any>,
+    path: &[i64],
+    page: usize,
+) -> anyhow::Result<Vec<(Vec<i64>, Thing)>> {
+    let mut keyed = Vec::new();
     let mut after: Option<Vec<i64>> = None;
     loop {
         let from = match &after {
@@ -753,12 +822,62 @@ async fn targets_paged_on(
             .context("解不出来")?;
         let more = is_full(rows.len(), page);
         after = rows.last().map(|(key, _)| key.clone());
-        targets.extend(rows.into_iter().map(|(_, target)| target));
+        keyed.extend(rows);
         if !more {
             break;
         }
     }
-    Ok(targets)
+    Ok(keyed)
+}
+
+/// 一句问几个顶层元素的属主。
+const OWNER_QUERY_NODES: usize = 256;
+
+/// 这个库的 WORL（`world`，键是 `library` = `[dbnum]`）连同它的全部子孙。
+///
+/// `[dbnum, NONE]..=[dbnum]` 是整个库。里面除了 WORL 和它底下的，还有和它并排的：库的元数据元素（MNUM、DBMETA 及其下的
+/// DBMDAT，属主是 `pe:0_0`）、属主那一行不在库里的元素。它们的键和 WORL 的成员一样是 `[dbnum, 自己, …]`，
+/// 从键上分不开，要看键的第二段（顶层元素）的属主：属主不是 `world` 的，连同它名下的整棵子树剔掉。
+/// 沿 `pe_owner` 从 WORL 往下走到不了它们，剔掉之后两条路取到的是同一批。
+async fn world_targets_paged_on(
+    db: &Surreal<Any>,
+    library: &[i64],
+    world: RefU64,
+    page: usize,
+) -> anyhow::Result<Vec<Thing>> {
+    let keyed = keyed_targets_paged_on(db, library, page).await?;
+    let tops = keyed
+        .iter()
+        .filter_map(|(key, _)| key.get(1).copied())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let mut members = BTreeSet::new();
+    for chunk in tops.chunks(OWNER_QUERY_NODES) {
+        let nodes = chunk
+            .iter()
+            .map(|top| RefU64(*top as u64).to_pe_key())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let rows: Vec<PeRow> = db
+            .query(format!("SELECT id, owner FROM [{nodes}];"))
+            .await
+            .context("读顶层元素的属主没送达")?
+            .check()
+            .context("读顶层元素的属主失败")?
+            .take(0)
+            .context("解顶层元素的属主失败")?;
+        for row in rows {
+            if row.owner.and_then(latest_refno) == Some(world) {
+                members.extend(latest_refno(row.id).map(packed));
+            }
+        }
+    }
+    Ok(keyed
+        .into_iter()
+        .filter(|(key, _)| key.get(1).is_none_or(|top| members.contains(top)))
+        .map(|(_, target)| target)
+        .collect())
 }
 
 /// 对拍的结果：索引里的行与按 `pe` 行算出来应有的行差在哪。
@@ -960,11 +1079,11 @@ mod tests {
             .collect()
     }
 
-    /// 路径从顶往下排，WORL 和别的元素一样占一段；没有属主的库元数据元素自己是顶，和 WORL 并排，不在 WORL 的子树里；
-    /// 属主不在库里的从自己起算；墓碑行不建行，但它还在别人的属主链上时照样占一段；同一个库的另一个 ref0 照常排在链上。
-    /// 结果与传入的顺序无关。
+    /// 路径从顶往下排。顶上的 WORL 不占一段，它自己的键是 `[dbnum]`，它的成员紧跟在 dbnum 后面；没有属主的库元数据元素
+    /// 自己是顶、占一段，键和 WORL 的成员并排；属主不在库里的从自己起算；墓碑行不建行，但它还在别人的属主链上时照样占一段；
+    /// 同一个库的另一个 ref0 照常排在链上。结果与传入的顺序无关。
     #[test]
-    fn paths_run_from_the_top_down_and_the_world_is_a_segment_like_any_other() {
+    fn paths_run_from_the_top_down_and_the_world_on_top_takes_no_segment() {
         let (world, site, zone) = (at(1, 0), at(2, 10), at(2, 20));
         let equi = at(3, 1);
         let (meta, meta_child) = (at(1, 1), at(2, 70));
@@ -989,16 +1108,18 @@ mod tests {
             index.foreign_owners.is_empty(),
             "属主不在库里但同属这个库，不算在别的库里"
         );
+        assert!(index.extra_worlds.is_empty());
         assert_eq!(index.rows.len(), 8, "墓碑行不建行");
-        assert_eq!(index.rows[&key(&[world])].target, world);
-        assert_eq!(index.rows[&key(&[world, site])].noun, "SITE");
-        assert_eq!(index.rows[&key(&[world, site, zone])].target, zone);
-        assert_eq!(index.rows[&key(&[world, site, zone, equi])].target, equi);
+        assert_eq!(index.rows[&key(&[])].target, world, "WORL 的键就是 [dbnum]");
+        assert_eq!(index.rows[&key(&[])].noun, "WORL");
+        assert_eq!(index.rows[&key(&[site])].noun, "SITE");
+        assert_eq!(index.rows[&key(&[site, zone])].target, zone);
+        assert_eq!(index.rows[&key(&[site, zone, equi])].target, equi);
         assert_eq!(index.rows[&key(&[meta])].noun, "DBMETA");
         assert_eq!(index.rows[&key(&[meta, meta_child])].target, meta_child);
         assert_eq!(index.rows[&key(&[orphan])].target, orphan);
         assert_eq!(
-            index.rows[&key(&[world, site, gone, under_gone])].target,
+            index.rows[&key(&[site, gone, under_gone])].target,
             under_gone
         );
 
@@ -1007,10 +1128,11 @@ mod tests {
         assert_eq!(index_rows(DB, &reversed), index);
     }
 
-    /// 库里没有 WORL 行时（属主指着一个没入库的 WORL）顶层成员自己是顶；属主成环不会转不出来；
-    /// 一个库有两个 WORL 时各占各的键，不相撞。
+    /// 库里没有 WORL 行时（属主指着一个没入库的 WORL）顶层成员自己是顶，键和有 WORL 行时一样；属主成环不会转不出来，
+    /// 环上的 WORL 也只在顶上才不占一段；一个库有两个没删的顶层 WORL 时键相撞，refno 小的那个有行，另一个报出来；
+    /// 已删的 WORL 不算，它的成员照样紧跟在 dbnum 后面。
     #[test]
-    fn a_missing_world_row_a_cycle_and_a_second_world_all_get_their_own_rows() {
+    fn a_missing_world_row_and_a_cycle_are_fine_and_a_second_world_is_reported() {
         let (world, site, zone) = (at(1, 0), at(2, 10), at(2, 20));
         let index = index_rows(
             DB,
@@ -1032,20 +1154,56 @@ mod tests {
             ],
         );
         assert_eq!(looped.rows.len(), 2, "每个元素仍然恰好一行");
+        assert!(looped.extra_worlds.is_empty());
 
         let second = at(4, 0);
         let two_worlds = index_rows(
             DB,
             &[
-                element(world, None, "WORL"),
                 element(second, None, "WORL"),
+                element(world, None, "WORL"),
                 element(site, Some(second), "SITE"),
             ],
         );
-        assert_eq!(two_worlds.rows.len(), 3);
-        assert_eq!(two_worlds.rows[&key(&[world])].target, world);
-        assert_eq!(two_worlds.rows[&key(&[second])].target, second);
-        assert_eq!(two_worlds.rows[&key(&[second, site])].target, site);
+        assert_eq!(two_worlds.extra_worlds, vec![second]);
+        assert_eq!(two_worlds.rows.len(), 2, "第二个 WORL 没有行");
+        assert_eq!(two_worlds.rows[&key(&[])].target, world);
+        assert_eq!(two_worlds.rows[&key(&[site])].target, site);
+
+        let one_gone = index_rows(
+            DB,
+            &[
+                Element {
+                    deleted: true,
+                    ..element(world, None, "WORL")
+                },
+                element(second, None, "WORL"),
+                element(site, Some(world), "SITE"),
+            ],
+        );
+        assert!(
+            one_gone.extra_worlds.is_empty(),
+            "已删的 WORL 没有行，不相撞"
+        );
+        assert_eq!(one_gone.rows.len(), 2);
+        assert_eq!(one_gone.rows[&key(&[])].target, second);
+        assert_eq!(
+            one_gone.rows[&key(&[site])].target,
+            site,
+            "顶上的 WORL 删没删都不占一段"
+        );
+
+        // WORL 不在顶上（数据坏了才会这样）：和别的元素一样占一段。
+        let buried = index_rows(
+            DB,
+            &[
+                element(site, None, "SITE"),
+                element(world, Some(site), "WORL"),
+                element(zone, Some(world), "ZONE"),
+            ],
+        );
+        assert_eq!(buried.rows[&key(&[site, world])].target, world);
+        assert_eq!(buried.rows[&key(&[site, world, zone])].target, zone);
     }
 
     #[test]
@@ -1224,7 +1382,7 @@ mod tests {
         // 索引被人动过：对拍报得出来。
         seed(
             &db,
-            format!("DELETE {};", record(&key(&[world, site, pipe, equi, sube]))),
+            format!("DELETE {};", record(&key(&[site, pipe, equi, sube]))),
         )
         .await;
         let broken = check_dbnum_on(&db, DB).await.unwrap();
@@ -1289,8 +1447,8 @@ mod tests {
         assert!(existing_on(&db, DB).await.unwrap().is_empty());
     }
 
-    /// 目录库不建；数据还没入库的不建；有行的 `dbnum` 列与它的 id 对不上的不建（按主键圈不全），原来对好的也作废。
-    /// 一个库有两个 WORL 不碍事。
+    /// 目录库不建；数据还没入库的不建；有两个没删的顶层 WORL 的不建（两个的键都是 `[dbnum]`）；
+    /// 有行的 `dbnum` 列与它的 id 对不上的不建（按主键圈不全）。原来对好的也作废。
     #[tokio::test]
     async fn libraries_that_must_not_be_indexed_are_skipped() {
         let db = database().await;
@@ -1307,13 +1465,23 @@ mod tests {
             Reconciled::Skipped("数据还没入库")
         );
         watermark(&db, "DESI", 5).await;
+        done(&db).await;
+        assert!(ready_on(&db, DB).await.unwrap());
+
+        // 第二个顶层 WORL。多出来的那个删掉（落成墓碑）以后恢复。
         seed(&db, pe_row(second, None, "WORL")).await;
-        let report = done(&db).await;
         assert_eq!(
-            (report.elements, report.rows),
-            (2, 2),
-            "两个 WORL 各占各的键"
+            reconcile_dbnum_on(&db, DB).await.unwrap(),
+            Reconciled::Skipped("这个库有不止一个 WORL")
         );
+        assert!(!ready_on(&db, DB).await.unwrap(), "原来对好的也作废");
+        seed(
+            &db,
+            format!("UPDATE {} SET deleted = true;", second.to_pe_key()),
+        )
+        .await;
+        let report = done(&db).await;
+        assert_eq!((report.elements, report.rows), (2, 1), "已删的 WORL 没有行");
         assert!(ready_on(&db, DB).await.unwrap());
 
         // 这个库的 id 段里混进一行 `dbnum` 列写着别的库的。
@@ -1534,11 +1702,8 @@ mod tests {
                 "{refno}"
             );
         }
-        assert_eq!(sql_path(&db, world).await, Some(key(&[world])));
-        assert_eq!(
-            sql_path(&db, equi).await,
-            Some(key(&[world, site, zone, equi]))
-        );
+        assert_eq!(sql_path(&db, world).await, Some(key(&[])));
+        assert_eq!(sql_path(&db, equi).await, Some(key(&[site, zone, equi])));
         assert_eq!(sql_path(&db, meta).await, Some(key(&[meta])));
         assert_eq!(sql_path(&db, at(2, 999)).await, None);
         assert_eq!(path_on(&db, at(2, 999)).await.unwrap(), None);
@@ -1558,11 +1723,35 @@ mod tests {
         assert!(sql_ready(&db).await);
         assert!(ready_on(&db, DB).await.unwrap());
         seed(&db, format!("DELETE {}->pe_owner;", equi.to_pe_key())).await;
-        assert_eq!(sql_subtree(&db, world).await, whole);
+        assert_eq!(
+            sql_subtree(&db, world).await,
+            whole,
+            "和 WORL 并排的元数据元素不在 WORL 的子树里"
+        );
+        assert_eq!(
+            Some(sql_subtree(&db, world).await),
+            subtree(&db, world).await
+        );
         assert_eq!(sql_subtree(&db, site).await, under_site);
         assert_eq!(Some(sql_subtree(&db, zone).await), subtree(&db, zone).await);
         assert_eq!(Some(sql_subtree(&db, meta).await), subtree(&db, meta).await);
         assert_eq!(subtree(&db, meta).await, set([meta]));
+
+        // 键的规则版本不是现在这一版：两边都说不能用（`fn::tree_idx_ready` 里写的数要与 `LAYOUT` 一致）。
+        seed(
+            &db,
+            format!("UPDATE {STATE_TABLE}:{DB} SET layout = {};", LAYOUT - 1),
+        )
+        .await;
+        assert!(!sql_ready(&db).await);
+        assert!(!ready_on(&db, DB).await.unwrap());
+        seed(
+            &db,
+            format!("UPDATE {STATE_TABLE}:{DB} SET layout = {LAYOUT};"),
+        )
+        .await;
+        assert!(sql_ready(&db).await);
+        assert!(ready_on(&db, DB).await.unwrap());
 
         // 有任务在写：两边都说不能用。
         seed(
@@ -1572,5 +1761,149 @@ mod tests {
         .await;
         assert!(!sql_ready(&db).await);
         assert!(!ready_on(&db, DB).await.unwrap());
+    }
+
+    /// WORL 的键是 `[dbnum]`，那一段是整个库。取它的子树时，和它并排的元素（库的元数据元素和它们底下的、属主那一行
+    /// 不在库里的和它们底下的）都不算；翻页翻在哪都一样。别的根照旧是一段前缀。
+    #[tokio::test]
+    async fn the_world_subtree_leaves_out_whatever_sits_beside_the_world() {
+        let db = database().await;
+        let (world, site, zone, equi) = (at(1, 0), at(2, 10), at(2, 20), at(3, 30));
+        let (number, meta, meta_child) = (at(1, 1), at(2, 70), at(2, 71));
+        let (orphan, under_orphan) = (at(2, 90), at(2, 91));
+        seed(
+            &db,
+            [
+                pe_row(world, None, "WORL"),
+                pe_row(site, Some(world), "SITE"),
+                pe_row(zone, Some(site), "ZONE"),
+                pe_row(equi, Some(zone), "EQUI"),
+                meta_row(number, "MNUM"),
+                meta_row(meta, "DBMETA"),
+                pe_row(meta_child, Some(meta), "DBMDAT"),
+                pe_row(orphan, Some(at(2, 999)), "ZONE"),
+                pe_row(under_orphan, Some(orphan), "EQUI"),
+            ]
+            .join("\n"),
+        )
+        .await;
+        watermark(&db, "DESI", 5).await;
+        let report = done(&db).await;
+        assert_eq!((report.elements, report.rows), (9, 9), "每个没删的元素一行");
+        assert_eq!(path_on(&db, world).await.unwrap(), Some(key(&[])));
+        assert_eq!(path_on(&db, site).await.unwrap(), Some(key(&[site])));
+        assert_eq!(
+            path_on(&db, equi).await.unwrap(),
+            Some(key(&[site, zone, equi]))
+        );
+        assert_eq!(
+            path_on(&db, meta_child).await.unwrap(),
+            Some(key(&[meta, meta_child]))
+        );
+        assert_eq!(
+            path_on(&db, under_orphan).await.unwrap(),
+            Some(key(&[orphan, under_orphan]))
+        );
+
+        let under_world = set([world, site, zone, equi]);
+        assert_eq!(subtree(&db, world).await, under_world);
+        for page in [1, 2, 3, 4, 100] {
+            let paged = world_targets_paged_on(&db, &key(&[]), world, page)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(latest_refno)
+                .collect::<HashSet<_>>();
+            assert_eq!(Some(paged), under_world, "一页 {page} 行");
+        }
+        assert_eq!(
+            existing_on(&db, DB).await.unwrap().len(),
+            9,
+            "整个库的区间比 WORL 的子树多出并排的那几个"
+        );
+        assert_eq!(subtree(&db, number).await, set([number]));
+        assert_eq!(subtree(&db, meta).await, set([meta, meta_child]));
+        assert_eq!(subtree(&db, orphan).await, set([orphan, under_orphan]));
+        assert_eq!(subtree(&db, site).await, set([site, zone, equi]));
+
+        // 元数据元素删了、它底下的还在：仍然不算在 WORL 的子树里。
+        seed(
+            &db,
+            format!("UPDATE {} SET deleted = true;", meta.to_pe_key()),
+        )
+        .await;
+        watermark(&db, "DESI", 6).await;
+        assert_eq!(done(&db).await.removed, 1);
+        assert_eq!(subtree(&db, world).await, under_world);
+
+        // WORL 自己删了：索引里没有它这一行，交回老路。它的成员的键不变。
+        seed(
+            &db,
+            format!("UPDATE {} SET deleted = true;", world.to_pe_key()),
+        )
+        .await;
+        watermark(&db, "DESI", 7).await;
+        let report = done(&db).await;
+        assert_eq!((report.written, report.removed), (0, 1));
+        assert_eq!(subtree(&db, world).await, None);
+        assert_eq!(subtree(&db, site).await, set([site, zone, equi]));
+    }
+
+    /// 状态行记着键是按哪一版规则算的。没有这一格（旧规则写的）或者数不对的状态行当它不在：索引不能用，
+    /// 对账把旧规则的行换成现在的规则。
+    #[tokio::test]
+    async fn a_state_row_from_another_layout_does_not_count() {
+        let db = database().await;
+        let (world, site) = (at(1, 0), at(2, 10));
+        seed(
+            &db,
+            [
+                pe_row(world, None, "WORL"),
+                pe_row(site, Some(world), "SITE"),
+            ]
+            .join("\n"),
+        )
+        .await;
+        watermark(&db, "DESI", 5).await;
+        // 旧规则（WORL 占一段）建的索引：两行，状态行里没有 layout 这一格。
+        seed(
+            &db,
+            format!(
+                "INSERT INTO {TABLE} [{{ id: [{DB}, {w}], target: {world_pe}, noun: 'WORL' }}, \
+                 {{ id: [{DB}, {w}, {s}], target: {site_pe}, noun: 'SITE' }}];\n\
+                 UPSERT {STATE_TABLE}:{DB} SET dbnum = {DB}, sesno = 5, rows = 2, built_at = time::now();",
+                w = packed(world),
+                s = packed(site),
+                world_pe = world.to_pe_key(),
+                site_pe = site.to_pe_key(),
+            ),
+        )
+        .await;
+        assert_eq!(state_on(&db, DB).await.unwrap(), None);
+        assert!(!ready_on(&db, DB).await.unwrap());
+        assert_eq!(subtree(&db, site).await, None);
+
+        let report = done(&db).await;
+        assert_eq!((report.rows, report.written, report.removed), (2, 2, 2));
+        assert_eq!(
+            state_on(&db, DB).await.unwrap(),
+            Some(IndexState { sesno: 5, rows: 2 })
+        );
+        assert!(ready_on(&db, DB).await.unwrap());
+        assert_eq!(subtree(&db, world).await, set([world, site]));
+        let rows = existing_on(&db, DB).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.contains_key(&key(&[])) && rows.contains_key(&key(&[site])));
+
+        // 版本号不对的也一样。索引行本来就对，对账只把状态行写回来。
+        seed(
+            &db,
+            format!("UPDATE {STATE_TABLE}:{DB} SET layout = {};", LAYOUT + 1),
+        )
+        .await;
+        assert!(!ready_on(&db, DB).await.unwrap());
+        let again = done(&db).await;
+        assert_eq!((again.written, again.removed), (0, 0));
+        assert!(ready_on(&db, DB).await.unwrap());
     }
 }
