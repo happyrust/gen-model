@@ -2431,6 +2431,7 @@ mod tests {
             noun: "EQUI".to_string(),
             owner: Some("SITE /SITE-1".to_string()),
             ordinal: 3,
+            root_name: "/SITE-1".to_string(),
         };
         write_scope_file(
             &dir,
