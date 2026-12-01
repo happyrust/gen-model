@@ -366,6 +366,11 @@ fn dchc_change_classes() -> &'static HashMap<String, i32> {
     })
 }
 
+/// 暴露 E3D 属性字典 DCHC 快照，供 `datacenter_read_set` 计算名称口径纯元数据名单。
+pub(crate) fn dchc_change_classes_snapshot() -> &'static HashMap<String, i32> {
+    dchc_change_classes()
+}
+
 /// E3D 字典 `PLCF` 字段（652066）的快照：`change/IDCHNG`（Core3D `0x1022E302`）在读 DCHC 之后
 /// **再**读它，`== 1` 才置 INTUBE 旗标 `dword_10E98500`，`UPDATD` 收尾时据此调 `PLCDEL` 让隐含
 /// 管段的放置缓存失效（2026-09-15 取证文档 §3.2；0906 把这一下写成「DCHC == 1 时置」，已改正）。
