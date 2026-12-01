@@ -19,6 +19,7 @@ mod db;
 mod jobs;
 mod level;
 mod logs;
+mod meta_rules;
 mod misc;
 mod release_order;
 mod sites;
@@ -31,6 +32,7 @@ pub use common::*;
 pub use db::*;
 pub use jobs::*;
 pub use logs::*;
+pub use meta_rules::*;
 pub use misc::*;
 pub use release_order::*;
 pub use sites::*;
@@ -151,6 +153,10 @@ pub mod paths {
     pub const DB_QUERY: &str = "/v1/db/query";
     /// `POST`：root 执行，要 `confirm: true`。
     pub const DB_WRITE: &str = "/v1/db/write";
+    /// 元数据规则库管理（站点作用域 `/v1/meta-rules/...` 或 `/v1/sites/<名字>/meta-rules/...`）；免令牌模式下也要令牌。
+    pub const META_RULES_STATE: &str = "/v1/meta-rules/state";
+    pub const META_RULES_SETS: &str = "/v1/meta-rules/sets";
+    pub const META_RULES_BINDING: &str = "/v1/meta-rules/binding";
 }
 
 /// 每个端点的样例 JSON（`tests\fixtures\*.json` 的原文）。两端的单测引用这些常量，不写相对路径。

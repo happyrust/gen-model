@@ -22,6 +22,7 @@ pub mod fsx;
 pub mod http;
 pub mod install;
 pub mod jobs;
+pub mod meta_rules;
 pub mod mock;
 pub mod mock_rooms;
 pub mod project_meta;
