@@ -161,6 +161,12 @@ pub(crate) fn unsettled_drop_count() -> u64 {
     UNSETTLED_DROP_COUNT.load(Ordering::Relaxed)
 }
 
+/// 测试期协调全局 [`UNSETTLED_DROP_COUNT`] 观测的读写锁：
+/// 断言计数不变的测试拿读锁（可并行），唯一故意触发漏结算丢弃的测试拿写锁，避免并发测试互串计数。
+#[cfg(test)]
+pub(crate) static UNSETTLED_DROP_TEST_LOCK: std::sync::LazyLock<tokio::sync::RwLock<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::RwLock::new(()));
+
 /// 单个 `dbnum` 的单调应用水位推进语句（原 `increment_tail::render_watermark_advance`）。
 ///
 /// 窗口尾事务、基线收口、任务初始化收尾与 `DbnumState::advance_applied` 共用这一处，
@@ -422,6 +428,7 @@ mod tests {
 
     #[tokio::test]
     async fn committed_invalidates_only_the_production_handle_and_keeps_other_dbs_untouched() {
+        let _drop_lock = UNSETTLED_DROP_TEST_LOCK.read().await;
         let mem_db = surrealdb::engine::any::connect("mem://")
             .await
             .expect("mem boots");
@@ -489,6 +496,7 @@ mod tests {
 
     #[test]
     fn abandoned_leaves_mirror_and_drop_counter_untouched() {
+        let _drop_lock = UNSETTLED_DROP_TEST_LOCK.blocking_read();
         let scope = MirrorTestScope::enable("watermark-row-abandoned");
         scope.seed(8002, 5, None);
         let drops_before = unsettled_drop_count();
@@ -506,6 +514,7 @@ mod tests {
 
     #[test]
     fn merge_combines_scopes_without_counting_consumed_dues_as_unsettled() {
+        let _drop_lock = UNSETTLED_DROP_TEST_LOCK.blocking_read();
         let scope = MirrorTestScope::enable("watermark-row-merge");
         scope.seed(8010, 1, None);
         scope.seed(8011, 1, None);
@@ -530,6 +539,7 @@ mod tests {
 
     #[test]
     fn unsettled_drop_invalidates_mirror_as_safety_net_and_increments_counter() {
+        let _drop_lock = UNSETTLED_DROP_TEST_LOCK.blocking_write();
         let scope = MirrorTestScope::enable("watermark-row-unsettled-drop");
         scope.seed(8020, 7, None);
         scope.seed(8021, 8, None);
@@ -557,6 +567,7 @@ mod tests {
 
     #[test]
     fn increment_tail_renderers_match_legacy_sql_verbatim() {
+        let _drop_lock = UNSETTLED_DROP_TEST_LOCK.blocking_read();
         let drops_before = unsettled_drop_count();
 
         let (sql_with_time, due) =
@@ -614,6 +625,7 @@ mod tests {
     fn task_end_watermark_update_matches_legacy_sql_and_continuity_gate_verbatim() {
         use crate::data_interface::task_end::TaskModelOutcome;
 
+        let _drop_lock = UNSETTLED_DROP_TEST_LOCK.blocking_read();
         let drops_before = unsettled_drop_count();
         let fp = escape_surql_str(crate::fast_model::generator_identity::generator_fingerprint());
 
@@ -680,6 +692,7 @@ mod tests {
 
     #[test]
     fn room_generation_stamp_matches_legacy_sql_verbatim() {
+        let _drop_lock = UNSETTLED_DROP_TEST_LOCK.blocking_read();
         let drops_before = unsettled_drop_count();
         let (sql, due) = render_room_generation_stamp(7000, "g'1").into_parts();
         due.abandoned();
@@ -692,6 +705,7 @@ mod tests {
 
     #[test]
     fn stray_room_generation_matches_legacy_sql_verbatim() {
+        let _drop_lock = UNSETTLED_DROP_TEST_LOCK.blocking_read();
         let drops_before = unsettled_drop_count();
         let (sql, due) = render_stray_room_generation(8000, "g'2").into_parts();
         due.abandoned();
@@ -704,6 +718,7 @@ mod tests {
 
     #[test]
     fn clear_all_room_generations_matches_legacy_sql_verbatim() {
+        let _drop_lock = UNSETTLED_DROP_TEST_LOCK.blocking_read();
         let drops_before = unsettled_drop_count();
         let (sql, due) = render_clear_all_room_generations().into_parts();
         due.abandoned();
@@ -716,12 +731,404 @@ mod tests {
 
     #[test]
     fn repair_watermark_reassert_matches_legacy_sql_verbatim() {
+        let _drop_lock = UNSETTLED_DROP_TEST_LOCK.blocking_read();
         let drops_before = unsettled_drop_count();
         let (sql, due) = render_repair_watermark_reassert(7997, 42).into_parts();
         due.abandoned();
         assert_eq!(
             sql,
             "UPDATE dbnum_watermark:7997 SET applied_sesno = 42, sesno = 42;"
+        );
+        assert_eq!(unsettled_drop_count(), drops_before);
+    }
+
+    /// W2a.8 行为验收：每一种水位行事实在 `mem://` 库上真实写一次，凭据结算后旧镜像作废，
+    /// 再读库行与回填后的镜像两边逐字段一致；离线纠正走 `abandoned()` 保持镜像不动。
+    #[tokio::test]
+    async fn every_watermark_fact_writes_row_and_keeps_database_and_mirror_in_sync() {
+        use crate::data_interface::dbnum_state::mirror_test_support::read_raw_row_on;
+        use crate::data_interface::dbnum_state::{CatalogueStampRow, DbnumState};
+        use crate::data_interface::task_end::TaskModelOutcome;
+
+        let _drop_lock = UNSETTLED_DROP_TEST_LOCK.read().await;
+        let db = surrealdb::engine::any::connect("mem://")
+            .await
+            .expect("mem boots");
+        db.use_ns("watermark_row")
+            .use_db("all_facts_parity")
+            .await
+            .expect("use db");
+        let drops_before = unsettled_drop_count();
+
+        async fn exec_and_verify_mirror(
+            db: &Surreal<Any>,
+            dbnum: u32,
+            write: RowWrite,
+            tag: &str,
+        ) -> DbnumState {
+            let (sql, due) = write.into_parts();
+            db.query(sql)
+                .await
+                .expect("write transport")
+                .check()
+                .expect("write statement");
+            let from_db = DbnumState::read_on(db, dbnum)
+                .await
+                .expect("read_on")
+                .expect("watermark row must exist");
+            let raw_row = read_raw_row_on(db, dbnum).await.expect("read raw row");
+            let from_mirror = {
+                let scope = MirrorTestScope::enable(tag);
+                scope.seed(dbnum, -1, Some("stale-gen"));
+                due.committed(&SUL_DB);
+                assert!(
+                    !scope.is_cached(dbnum),
+                    "提交凭据必须先作废旧镜像（tag={tag}）"
+                );
+                scope
+                    .reload_from_db_row_and_read(dbnum, raw_row)
+                    .expect("mirror row after reload")
+            };
+            assert_eq!(from_mirror.dbnum, from_db.dbnum);
+            assert_eq!(from_mirror.applied_sesno, from_db.applied_sesno);
+            assert_eq!(from_mirror.applied_sesno_time, from_db.applied_sesno_time);
+            assert_eq!(
+                from_mirror.confirmed_empty_baseline_sesno,
+                from_db.confirmed_empty_baseline_sesno
+            );
+            assert_eq!(from_mirror.model_sesno, from_db.model_sesno);
+            assert_eq!(from_mirror.model_lazy_roots, from_db.model_lazy_roots);
+            assert_eq!(from_mirror.model_dead_roots, from_db.model_dead_roots);
+            assert_eq!(
+                from_mirror.model_roots_observed_at,
+                from_db.model_roots_observed_at
+            );
+            assert_eq!(
+                from_mirror.model_catalogue_sessions,
+                from_db.model_catalogue_sessions
+            );
+            assert_eq!(
+                from_mirror.model_room_generation,
+                from_db.model_room_generation
+            );
+            assert_eq!(
+                from_mirror.model_room_stray_generations,
+                from_db.model_room_stray_generations
+            );
+            assert_eq!(from_mirror.state_revision, from_db.state_revision);
+            from_db
+        }
+
+        // 1. 应用水位推进
+        let s1 = exec_and_verify_mirror(
+            &db,
+            8100,
+            render_watermark_advance(8100, 30, Some("2026-12-01T10:00:00+08:00")),
+            "w2a8-advance",
+        )
+        .await;
+        assert_eq!(s1.applied_sesno, 30);
+        assert_eq!(
+            s1.applied_sesno_time.as_deref(),
+            Some("2026-12-01T10:00:00+08:00")
+        );
+
+        // 2. 懒生成根观察
+        let s2 = exec_and_verify_mirror(
+            &db,
+            8100,
+            render_model_root_observation(8100, 12, 30),
+            "w2a8-lazy-obs",
+        )
+        .await;
+        assert_eq!(s2.model_lazy_roots, Some(12));
+        assert_eq!(s2.model_roots_observed_at, Some(30));
+
+        // 3. 空基线凭据（置位 + 清空）
+        let s3 = exec_and_verify_mirror(
+            &db,
+            8100,
+            render_confirmed_empty_baseline(8100, 30, true),
+            "w2a8-empty-true",
+        )
+        .await;
+        assert_eq!(s3.confirmed_empty_baseline_sesno, Some(30));
+        let s3_clear = exec_and_verify_mirror(
+            &db,
+            8100,
+            render_confirmed_empty_baseline(8100, 30, false),
+            "w2a8-empty-false",
+        )
+        .await;
+        assert_eq!(s3_clear.confirmed_empty_baseline_sesno, None);
+
+        // 4. 任务收尾（模型水位 + 目录落款 + 房间代号）
+        let mut catalogues = BTreeMap::new();
+        catalogues.insert(7000, 274);
+        let s4 = exec_and_verify_mirror(
+            &db,
+            8100,
+            render_task_end_watermark_update(&TaskEnd {
+                dbnum: 8100,
+                target_sesno: 30,
+                data: None,
+                target_time: Some("2026-12-01T10:00:00+08:00".to_owned()),
+                model: Some(TaskModelOutcome {
+                    all_roots_ok: true,
+                    dead_roots: 0,
+                    catalogue_sessions: Some(catalogues),
+                    room_generation: RoomGenerationStamp::Aligned("g-init".to_owned()),
+                }),
+                model_base_sesno: None,
+            }),
+            "w2a8-task-end",
+        )
+        .await;
+        assert_eq!(s4.model_sesno, 30);
+        assert_eq!(
+            s4.model_catalogue_sessions,
+            vec![CatalogueStampRow {
+                dbnum: 7000,
+                session: 274
+            }]
+        );
+        assert_eq!(s4.model_room_generation.as_deref(), Some("g-init"));
+        assert!(s4.model_room_stray_generations.is_empty());
+
+        // 5. 游离房间代号追加
+        let s5 = exec_and_verify_mirror(
+            &db,
+            8100,
+            render_stray_room_generation(8100, "g-stray-1"),
+            "w2a8-stray",
+        )
+        .await;
+        assert_eq!(
+            s5.model_room_stray_generations,
+            vec!["g-stray-1".to_owned()]
+        );
+
+        // 6. 房间代号独立盖章（同时清空游离代号）
+        let s6 = exec_and_verify_mirror(
+            &db,
+            8100,
+            render_room_generation_stamp(8100, "g-recomputed"),
+            "w2a8-room-stamp",
+        )
+        .await;
+        assert_eq!(s6.model_room_generation.as_deref(), Some("g-recomputed"));
+        assert!(s6.model_room_stray_generations.is_empty());
+
+        // 7. 整表清房间代号（WholeTable 凭据）
+        let s7 = exec_and_verify_mirror(
+            &db,
+            8100,
+            render_clear_all_room_generations(),
+            "w2a8-clear-all",
+        )
+        .await;
+        assert_eq!(s7.model_room_generation, None);
+        assert!(s7.model_room_stray_generations.is_empty());
+
+        // 8. 离线纠正原值写回：凭据走 abandoned，不作废镜像，库上水位原值保留
+        let (repair_sql, repair_due) = render_repair_watermark_reassert(8100, 30).into_parts();
+        db.query(repair_sql)
+            .await
+            .expect("repair transport")
+            .check()
+            .expect("repair statement");
+        {
+            let scope = MirrorTestScope::enable("w2a8-repair-abandoned");
+            scope.seed(8100, 30, None);
+            repair_due.abandoned();
+            assert!(scope.is_cached(8100), "离线纠正走 abandoned 不得作废镜像");
+        }
+        let s8 = DbnumState::read_on(&db, 8100)
+            .await
+            .expect("read after repair")
+            .expect("row remains");
+        assert_eq!(s8.applied_sesno, 30);
+
+        assert_eq!(unsettled_drop_count(), drops_before);
+    }
+
+    /// W2a.8 行为验收：连续性闸放行（`model_base_sesno <= 库上 model_sesno`），
+    /// 模型水位、目录落款、房间代号与生成器落款一并盖上，镜像作废后与库行一致。
+    #[tokio::test]
+    async fn continuity_gate_allows_contiguous_stamp_and_syncs_mirror() {
+        use crate::data_interface::dbnum_state::mirror_test_support::read_raw_row_on;
+        use crate::data_interface::dbnum_state::{CatalogueStampRow, DbnumState};
+        use crate::data_interface::task_end::TaskModelOutcome;
+
+        let _drop_lock = UNSETTLED_DROP_TEST_LOCK.read().await;
+        let db = surrealdb::engine::any::connect("mem://")
+            .await
+            .expect("mem boots");
+        db.use_ns("watermark_row")
+            .use_db("continuity_allow")
+            .await
+            .expect("use db");
+        db.query(
+            "CREATE dbnum_watermark:8200 SET dbnum = 8200, applied_sesno = 26, model_sesno = 20, \
+             state_revision = 4, model_room_generation = 'g0', model_room_stray_generations = ['g-old'];",
+        )
+        .await
+        .expect("seed transport")
+        .check()
+        .expect("seed statement");
+
+        let drops_before = unsettled_drop_count();
+        let mut catalogues = BTreeMap::new();
+        catalogues.insert(7000, 274);
+        let (sql, due) = render_task_end_watermark_update(&TaskEnd {
+            dbnum: 8200,
+            target_sesno: 26,
+            data: None,
+            target_time: Some("2026-12-01T11:00:00+08:00".to_owned()),
+            model: Some(TaskModelOutcome {
+                all_roots_ok: true,
+                dead_roots: 0,
+                catalogue_sessions: Some(catalogues),
+                room_generation: RoomGenerationStamp::Aligned("g1".to_owned()),
+            }),
+            model_base_sesno: Some(20),
+        })
+        .into_parts();
+
+        db.query(sql)
+            .await
+            .expect("update transport")
+            .check()
+            .expect("update statement");
+
+        let from_db = DbnumState::read_on(&db, 8200)
+            .await
+            .expect("read_on")
+            .expect("row");
+        let raw_row = read_raw_row_on(&db, 8200).await.expect("raw row");
+        let from_mirror = {
+            let scope = MirrorTestScope::enable("w2a8-continuity-allow");
+            scope.seed(8200, 26, Some("g0"));
+            due.committed(&SUL_DB);
+            assert!(!scope.is_cached(8200));
+            scope
+                .reload_from_db_row_and_read(8200, raw_row)
+                .expect("reloaded mirror")
+        };
+
+        assert_eq!(from_db.model_sesno, 26);
+        assert_eq!(from_db.model_room_generation.as_deref(), Some("g1"));
+        assert!(from_db.model_room_stray_generations.is_empty());
+        assert_eq!(
+            from_db.model_catalogue_sessions,
+            vec![CatalogueStampRow {
+                dbnum: 7000,
+                session: 274
+            }]
+        );
+        assert_eq!(from_db.state_revision, 5);
+        assert_eq!(from_mirror.model_sesno, from_db.model_sesno);
+        assert_eq!(
+            from_mirror.model_room_generation,
+            from_db.model_room_generation
+        );
+        assert_eq!(
+            from_mirror.model_catalogue_sessions,
+            from_db.model_catalogue_sessions
+        );
+        assert_eq!(unsettled_drop_count(), drops_before);
+    }
+
+    /// W2a.8 行为验收：连续性闸挡下（`model_base_sesno > 库上 model_sesno`），
+    /// 模型水位、目录落款、房间代号均保持旧值不被覆盖，修订号与根观测照常更新。
+    #[tokio::test]
+    async fn continuity_gate_blocks_skip_stamp_while_preserving_prior_stamps() {
+        use crate::data_interface::dbnum_state::mirror_test_support::read_raw_row_on;
+        use crate::data_interface::dbnum_state::{CatalogueStampRow, DbnumState};
+        use crate::data_interface::task_end::TaskModelOutcome;
+
+        let _drop_lock = UNSETTLED_DROP_TEST_LOCK.read().await;
+        let db = surrealdb::engine::any::connect("mem://")
+            .await
+            .expect("mem boots");
+        db.use_ns("watermark_row")
+            .use_db("continuity_block")
+            .await
+            .expect("use db");
+        db.query(
+            "CREATE dbnum_watermark:8201 SET dbnum = 8201, applied_sesno = 26, model_sesno = 15, \
+             state_revision = 4, model_room_generation = 'g0', \
+             model_catalogue_sessions = [{ dbnum: 7000, session: 200 }];",
+        )
+        .await
+        .expect("seed transport")
+        .check()
+        .expect("seed statement");
+
+        let drops_before = unsettled_drop_count();
+        let mut catalogues = BTreeMap::new();
+        catalogues.insert(7000, 274);
+        let (sql, due) = render_task_end_watermark_update(&TaskEnd {
+            dbnum: 8201,
+            target_sesno: 26,
+            data: None,
+            target_time: Some("2026-12-01T11:00:00+08:00".to_owned()),
+            model: Some(TaskModelOutcome {
+                all_roots_ok: true,
+                dead_roots: 1,
+                catalogue_sessions: Some(catalogues),
+                room_generation: RoomGenerationStamp::Aligned("g1".to_owned()),
+            }),
+            model_base_sesno: Some(20),
+        })
+        .into_parts();
+
+        db.query(sql)
+            .await
+            .expect("update transport")
+            .check()
+            .expect("update statement");
+
+        let from_db = DbnumState::read_on(&db, 8201)
+            .await
+            .expect("read_on")
+            .expect("row");
+        let raw_row = read_raw_row_on(&db, 8201).await.expect("raw row");
+        let from_mirror = {
+            let scope = MirrorTestScope::enable("w2a8-continuity-block");
+            scope.seed(8201, 26, Some("g0"));
+            due.committed(&SUL_DB);
+            assert!(!scope.is_cached(8201));
+            scope
+                .reload_from_db_row_and_read(8201, raw_row)
+                .expect("reloaded mirror")
+        };
+
+        assert_eq!(from_db.model_sesno, 15, "跨洞不得前移模型水位");
+        assert_eq!(
+            from_db.model_room_generation.as_deref(),
+            Some("g0"),
+            "跨洞不得覆盖旧房间对齐代号"
+        );
+        assert_eq!(
+            from_db.model_catalogue_sessions,
+            vec![CatalogueStampRow {
+                dbnum: 7000,
+                session: 200
+            }],
+            "跨洞不得推进目录落款"
+        );
+        assert_eq!(from_db.model_dead_roots, Some(1));
+        assert_eq!(from_db.model_roots_observed_at, Some(26));
+        assert_eq!(from_db.state_revision, 5);
+        assert_eq!(from_mirror.model_sesno, from_db.model_sesno);
+        assert_eq!(
+            from_mirror.model_room_generation,
+            from_db.model_room_generation
+        );
+        assert_eq!(
+            from_mirror.model_catalogue_sessions,
+            from_db.model_catalogue_sessions
         );
         assert_eq!(unsettled_drop_count(), drops_before);
     }

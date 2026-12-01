@@ -349,6 +349,42 @@ pub(crate) mod mirror_test_support {
         pub(crate) fn is_cached(&self, dbnum: u32) -> bool {
             mirror::has_cached_facts(dbnum)
         }
+
+        /// 将刚从库里读回来的行装入镜像，并立刻按镜像命中路径读回 `DbnumState`，
+        /// 用于验证「写库 → 凭据作废旧镜像 → 回填后库行与镜像逐字段一致」。
+        pub(crate) fn reload_from_db_row_and_read(
+            &self,
+            dbnum: u32,
+            row: RawStateRowForTest,
+        ) -> Option<super::DbnumState> {
+            match mirror::acquire(dbnum) {
+                mirror::Acquire::Load(ticket) => {
+                    let published = mirror::publish(ticket, mirror::Facts { row: row.0 });
+                    assert!(published, "reload into invalidated mirror slot must publish");
+                }
+                mirror::Acquire::Hit(_) => {
+                    panic!("expected mirror slot for dbnum={dbnum} to be invalidated before reload");
+                }
+                mirror::Acquire::Wait(_) | mirror::Acquire::Disabled => {
+                    panic!("mirror must be enabled and idle during test reload");
+                }
+            }
+            match mirror::acquire(dbnum) {
+                mirror::Acquire::Hit(facts) => {
+                    facts.row.map(|cached| super::DbnumState::state_of(dbnum, cached))
+                }
+                _ => panic!("mirror slot for dbnum={dbnum} must hit immediately after reload"),
+            }
+        }
+    }
+
+    pub(crate) struct RawStateRowForTest(Option<super::StateRow>);
+
+    pub(crate) async fn read_raw_row_on(
+        db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+        dbnum: u32,
+    ) -> anyhow::Result<RawStateRowForTest> {
+        Ok(RawStateRowForTest(super::DbnumState::read_row(db, dbnum).await?))
     }
 
     impl Drop for MirrorTestScope {

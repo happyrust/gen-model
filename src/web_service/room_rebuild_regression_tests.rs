@@ -128,9 +128,11 @@ async fn room_rebuild_regression_success_stamp_has_mirror_invalidation_contract(
     use crate::data_interface::dbnum_state::{DbnumState, mirror_test_support::MirrorTestScope};
     use crate::data_interface::room_recompute::stamp_dbnum_room_generation_on;
     use crate::data_interface::watermark_row::{
-        render_room_generation_stamp, unsettled_drop_count,
+        UNSETTLED_DROP_TEST_LOCK, render_room_generation_stamp, unsettled_drop_count,
     };
     use crate::fast_model::model_memory_store::ModelMemoryStore;
+
+    let _drop_lock = UNSETTLED_DROP_TEST_LOCK.read().await;
 
     let db = surrealdb::engine::any::connect("mem://")
         .await
@@ -184,8 +186,10 @@ async fn room_rebuild_regression_success_stamp_has_mirror_invalidation_contract(
 async fn room_rebuild_regression_generation_stamp_feeds_the_process_eviction_mirror() {
     use crate::data_interface::dbnum_state::DbnumState;
     use crate::data_interface::room_recompute::stamp_dbnum_room_generation_on;
-    use crate::data_interface::watermark_row::unsettled_drop_count;
+    use crate::data_interface::watermark_row::{UNSETTLED_DROP_TEST_LOCK, unsettled_drop_count};
     use crate::fast_model::model_memory_store::ModelMemoryStore;
+
+    let _drop_lock = UNSETTLED_DROP_TEST_LOCK.read().await;
 
     let db = surrealdb::engine::any::connect("mem://")
         .await
