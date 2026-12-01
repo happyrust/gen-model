@@ -269,15 +269,23 @@ pub async fn repair_committed_window(
     }
 
     // 尾事务：水位守卫 + 空间 epoch 推进，一个事务；水位值原样写回（纠正不推进水位）。
-    let tail = format!(
-        "BEGIN TRANSACTION;\n\
-         LET $wm = (SELECT VALUE applied_sesno FROM ONLY dbnum_watermark:{dbnum});\n\
-         IF $wm != {expect_watermark} {{ THROW '纠正提交时水位已变化'; }};\n\
-         UPDATE dbnum_watermark:{dbnum} SET applied_sesno = {expect_watermark}, sesno = {expect_watermark};\n\
-         {}\n\
-         COMMIT TRANSACTION;",
-        crate::fast_model::aabb_tree::render_spatial_epoch_bump()
-    );
+    // 离线修复工具不作废进程内水位镜像（第 3 版 4.8 第 2 条，与既有行为一致），凭据显式走 abandoned。
+    #[deny(unused_must_use)]
+    let tail = {
+        let (watermark_sql, watermark_due) =
+            super::watermark_row::render_repair_watermark_reassert(dbnum, expect_watermark)
+                .into_parts();
+        watermark_due.abandoned();
+        format!(
+            "BEGIN TRANSACTION;\n\
+             LET $wm = (SELECT VALUE applied_sesno FROM ONLY dbnum_watermark:{dbnum});\n\
+             IF $wm != {expect_watermark} {{ THROW '纠正提交时水位已变化'; }};\n\
+             {watermark_sql}\n\
+             {}\n\
+             COMMIT TRANSACTION;",
+            crate::fast_model::aabb_tree::render_spatial_epoch_bump()
+        )
+    };
     crate::surreal_retry::execute_surreal_checked(&tail, "纠正窗口尾事务")
         .await
         .context("纠正窗口尾事务失败")?;

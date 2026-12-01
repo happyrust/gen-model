@@ -402,6 +402,19 @@ pub(crate) fn render_clear_all_room_generations() -> RowWrite {
     )
 }
 
+/// 离线窗口纠正尾事务里的水位原值写回语句（原 `window_repair::repair_committed_window`）。
+///
+/// 纠正只按原值重申、不推进水位，调用方按第 3 版 4.8 第 2 条显式走 [`MirrorDue::abandoned`]，
+/// 保持「写完不作废进程镜像」的既有行为。
+pub(crate) fn render_repair_watermark_reassert(dbnum: u32, expect_watermark: i32) -> RowWrite {
+    RowWrite::new(
+        format!(
+            "UPDATE dbnum_watermark:{dbnum} SET applied_sesno = {expect_watermark}, sesno = {expect_watermark};"
+        ),
+        MirrorScope::Dbnum(dbnum),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -697,6 +710,18 @@ mod tests {
         assert_eq!(
             sql,
             "UPDATE dbnum_watermark SET model_room_generation = NONE, model_room_stray_generations = [];"
+        );
+        assert_eq!(unsettled_drop_count(), drops_before);
+    }
+
+    #[test]
+    fn repair_watermark_reassert_matches_legacy_sql_verbatim() {
+        let drops_before = unsettled_drop_count();
+        let (sql, due) = render_repair_watermark_reassert(7997, 42).into_parts();
+        due.abandoned();
+        assert_eq!(
+            sql,
+            "UPDATE dbnum_watermark:7997 SET applied_sesno = 42, sesno = 42;"
         );
         assert_eq!(unsettled_drop_count(), drops_before);
     }
