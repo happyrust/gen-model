@@ -5258,7 +5258,7 @@ dependencies = [
 [[package]]
 name = "manifold-rust"
 version = "0.19.6"
-source = "git+https://github.com/happyrust/manifold-rust?rev=e0e47c732ed5e01d7e8ccc30d03b49d2d2b889cb#e0e47c732ed5e01d7e8ccc30d03b49d2d2b889cb"
+source = "git+https://github.com/happyrust/manifold-rust?rev=0d1e6f3abe7d4b07dd2b26ba72237990f715506d#0d1e6f3abe7d4b07dd2b26ba72237990f715506d"
 dependencies = [
  "clipper2-rust",
  "dashu-int",
