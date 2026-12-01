@@ -7,7 +7,7 @@
 import { defineStore } from 'pinia';
 import { computed, ref, shallowRef } from 'vue';
 import { fmtGb } from '../domain/core.js';
-import { isLocalServiceRunning, portsClashWithSites, saveClashNote, validateProjectAndPorts } from '../domain/config.js';
+import { isLocalServiceRunning, portsClashWithSites, saveClashNote, validateProjectAndPorts, validateRsServerConfig } from '../domain/config.js';
 import { cfgTargetText, defaultHostIp, hasSitesCap } from '../domain/servers.js';
 import { errWhy, jobIdOf, stateWord } from '../domain/status.js';
 import { api, isStale, type ApiData, type ApiError } from '../services/apiClient';
@@ -34,6 +34,15 @@ export interface ConfigForm {
   port_db: string;
   port_be: string;
   port_rs: string;
+  rs_plat_url: string;
+  rs_plat_ukey: string;
+  rs_puhua_ip: string;
+  rs_puhua_user: string;
+  rs_puhua_pass: string;
+  rs_mysql_ip: string;
+  rs_mysql_port: string;
+  rs_mysql_user: string;
+  rs_mysql_pass: string;
   port_fe: string;
   loopback: string;
 }
@@ -62,10 +71,19 @@ export const useConfigStore = defineStore('config', () => {
   const fleet = useFleetStore();
   const status = useStatusStore();
 
-  const fill = ref<ConfigFill>({ seq: 0, e3d_root: '', name: '', dir: '', code: '', version: '', mdb: '', db_host: '', db_user: '', db_pass: '', port_db: '', port_be: '', port_rs: '', port_fe: '', loopback: 'false' });
+  const fill = ref<ConfigFill>({
+    seq: 0, e3d_root: '', name: '', dir: '', code: '', version: '', mdb: '',
+    db_host: '', db_user: '', db_pass: '', port_db: '', port_be: '', port_rs: '',
+    rs_plat_url: '', rs_plat_ukey: '', rs_puhua_ip: '', rs_puhua_user: '', rs_puhua_pass: '',
+    rs_mysql_ip: '', rs_mysql_port: '', rs_mysql_user: '', rs_mysql_pass: '',
+    port_fe: '', loopback: 'false'
+  });
   /** E3D 版本下拉框里的项：设置里写的版本不在里面就补一项（旧的 setSelectValueWithFallback） */
   const versions = ref<string[]>(DEFAULT_VERSIONS.slice());
   const passPlaceholder = ref('留空不修改（或按模板默认）');
+  const platUkeyPlaceholder = ref('输入平台令牌 plat_ukey');
+  const puhuaPassPlaceholder = ref('输入普华材料库密码');
+  const rsMysqlPassPlaceholder = ref('输入 MySQL 密码');
   /** 工程名锁着（GET …/config 的 project_name_locked === true）：输入框只读，下面说明原因 */
   const nameLocked = ref(false);
   const nameNote = computed(() => (nameLocked.value ? NAME_LOCK_NOTE : ''));
@@ -169,6 +187,7 @@ export const useConfigStore = defineStore('config', () => {
       const svcs: Record<string, unknown> = {};
       for (const s of res.services || []) svcs[s.name] = s.port;
       const db = res.database || {};
+      const rs = res.rs_server || {};
       const version = String(p.e3d_version || 'e3d31');
       if (version && !versions.value.includes(version)) versions.value = versions.value.concat(version);
       fill.value = {
@@ -185,10 +204,22 @@ export const useConfigStore = defineStore('config', () => {
         port_db: String(svcs.database || 8009),
         port_be: String(svcs.backend || 8022),
         port_rs: String(svcs.rs_server || 9098),
+        rs_plat_url: rs.plat_url || '',
+        rs_plat_ukey: '',
+        rs_puhua_ip: rs.puhua_database_ip || '',
+        rs_puhua_user: rs.puhua_database_user || '',
+        rs_puhua_pass: '',
+        rs_mysql_ip: rs.mysql_ip || '',
+        rs_mysql_port: rs.mysql_port || '',
+        rs_mysql_user: rs.mysql_user || '',
+        rs_mysql_pass: '',
         port_fe: String(svcs.frontend || 3100),
         loopback: String(!!(res.listen && res.listen.loopback_only))
       };
       passPlaceholder.value = db.password_set ? '已设置（留空保留原密码）' : '输入数据库密码（如 root）';
+      platUkeyPlaceholder.value = rs.plat_ukey_set ? '已设置（留空保留原令牌）' : '输入平台令牌 plat_ukey';
+      puhuaPassPlaceholder.value = rs.puhua_database_password_set ? '已设置（留空保留原密码）' : '输入普华材料库密码';
+      rsMysqlPassPlaceholder.value = rs.mysql_password_set ? '已设置（留空保留原密码）' : '输入 MySQL 密码';
       guardCfg.value = res.guard || null;
       nameLocked.value = res.project_name_locked === true;
       takeExtras(res);
@@ -250,9 +281,18 @@ export const useConfigStore = defineStore('config', () => {
       frontend: Number(v('port_fe')),
       loopback_only: v('loopback') === 'true',
       database_host: v('db_host').trim() || defaultHostIp(fleet.activeBase, fleet.agentInfo, location.hostname),
-      database_user: v('db_user').trim()
+      database_user: v('db_user').trim(),
+      rs_plat_url: v('rs_plat_url').trim(),
+      rs_puhua_database_ip: v('rs_puhua_ip').trim(),
+      rs_puhua_database_user: v('rs_puhua_user').trim(),
+      rs_mysql_ip: v('rs_mysql_ip').trim(),
+      rs_mysql_port: v('rs_mysql_port').trim(),
+      rs_mysql_user: v('rs_mysql_user').trim()
     };
     if (v('db_pass')) out.database_password = v('db_pass');
+    if (v('rs_plat_ukey')) out.rs_plat_ukey = v('rs_plat_ukey');
+    if (v('rs_puhua_pass')) out.rs_puhua_database_password = v('rs_puhua_pass');
+    if (v('rs_mysql_pass')) out.rs_mysql_password = v('rs_mysql_pass');
     return out;
   }
 
@@ -281,7 +321,7 @@ export const useConfigStore = defineStore('config', () => {
     const svcs = readServicesForm();
     const roomsForm = rooms.readRoomsForm('cfg');
     Object.assign(svcs, roomsForm.body);
-    const vErr = validateProjectAndPorts(proj, svcs, true, guardCfg.value) || roomsForm.err;
+    const vErr = validateProjectAndPorts(proj, svcs, true, guardCfg.value) || validateRsServerConfig(svcs) || roomsForm.err;
     if (vErr) {
       setMsg('form-msg field-msg err', vErr);
       return;
@@ -326,7 +366,7 @@ export const useConfigStore = defineStore('config', () => {
     const svcs = readServicesForm();
     const roomsForm = rooms.readRoomsForm('cfg');
     Object.assign(svcs, roomsForm.body);
-    const vErr = validateProjectAndPorts(proj, svcs, true, guardCfg.value) || roomsForm.err;
+    const vErr = validateProjectAndPorts(proj, svcs, true, guardCfg.value) || validateRsServerConfig(svcs) || roomsForm.err;
     if (vErr) {
       setMsg('form-msg field-msg err', vErr);
       return;
@@ -381,7 +421,8 @@ export const useConfigStore = defineStore('config', () => {
   }
 
   return {
-    fill, versions, passPlaceholder, nameLocked, nameNote, msgText, msgCls, saving, guardCfg, lockBanner, drift, guardItems, groupStates, targetText,
+    fill, versions, passPlaceholder, platUkeyPlaceholder, puhuaPassPlaceholder, rsMysqlPassPlaceholder,
+    nameLocked, nameNote, msgText, msgCls, saving, guardCfg, lockBanner, drift, guardItems, groupStates, targetText,
     registerForm, registerLayout, isLoading, loadConfig, gotoConfigGroup, readConfigForm, readServicesForm, sitePortsClashNow,
     saveConfigOnly, saveAndRedeploy, afterSwitch
   };

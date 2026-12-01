@@ -50,6 +50,8 @@ pub struct ConfigSummary {
     pub listen: ListenConfig,
     #[serde(default)]
     pub database: DatabaseConfigSummary,
+    #[serde(default)]
+    pub rs_server: RsServerConfigSummary,
     pub guard: GuardConfig,
     pub init: InitConfig,
     pub backend_config: BackendConfigInfo,
@@ -122,6 +124,29 @@ impl Default for DatabaseConfigSummary {
 
 fn default_database_host() -> String {
     "127.0.0.1".into()
+}
+
+/// `rs-server` 的普华数据中心接口与 MySQL 业务库配置摘要（绝不回传明文密码或令牌）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RsServerConfigSummary {
+    #[serde(default)]
+    pub plat_url: String,
+    #[serde(default)]
+    pub plat_ukey_set: bool,
+    #[serde(default)]
+    pub puhua_database_ip: String,
+    #[serde(default)]
+    pub puhua_database_user: String,
+    #[serde(default)]
+    pub puhua_database_password_set: bool,
+    #[serde(default)]
+    pub mysql_ip: String,
+    #[serde(default)]
+    pub mysql_port: String,
+    #[serde(default)]
+    pub mysql_user: String,
+    #[serde(default)]
+    pub mysql_password_set: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

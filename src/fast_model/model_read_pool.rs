@@ -28,7 +28,7 @@
 //!   本模块只管连接本身。
 //! - 只在持久层是外部那台库（`store_mode = rocksdb`）时开：内嵌 kv-mem 没有第二条连接可言，另开一条连到的是另一只空库。
 //! - 只读：连接建好之后只做 `use` + `signin`，不灌函数、不修数据；借出去的连接只会被传给
-//!   [`model_record_reader`] 的两个读函数，那里只有 `SELECT`。增量批次的写入仍然全部走 `SUL_DB`，不经过这里——
+//!   [`model_record_reader`] 的几个读函数（整根、按窗口，以及让开有回执的根的那两个），那里只有 `SELECT`。增量批次的写入仍然全部走 `SUL_DB`，不经过这里——
 //!   冷读挪走以后，写入也不必再和大读挤同一条连接。
 //! - 出了岔子就退回 `SUL_DB`：开不出来、等连接等太久、在读连接上读失败，都照原来的路再读一遍，
 //!   所以请求拿到的结果不会比没有这个模块时差。连着失败几次就整池收掉，过一会儿再开。
@@ -49,7 +49,7 @@ use super::concurrency::{
     ReadLeaseGate, ReadLeasePermit, configured_read_connections as configured_connections,
 };
 use super::model_memory_store::{ModelMemoryStore, ProjectionScope};
-use super::model_record_reader::{self as reader, ModelRecord, RecordWindow};
+use super::model_record_reader::{self as reader, ModelRecord, RecordWindow, ShadowedRoots};
 
 /// 读连接开几条的环境变量、缺省值、上限与取值规则。定义在 [`concurrency`](super::concurrency)（并发宽度只在那里定），
 /// 这里照原来的名字转出来。
@@ -385,6 +385,11 @@ async fn lease_for(root: RefnoEnum) -> (Option<Lease>, ReadReport) {
             },
         );
     }
+    lease_for_durable().await
+}
+
+/// 给一次必定读库的读备一条连接：能借到读连接就用它，借不到（没开、等太久）用共享连接。
+async fn lease_for_durable() -> (Option<Lease>, ReadReport) {
     let shared = |waited| ReadReport {
         via: ReadVia::Shared,
         waited,
@@ -462,6 +467,69 @@ pub async fn model_records_window(
         }
     }
     let window = reader::model_records_window(&aios_core::SUL_DB, root, skip, limit).await?;
+    Ok((window, report))
+}
+
+/// [`model_record_reader::durable_model_records_outside`] 的取连接版（GitHub #407）：库上 `node` 名下、不在
+/// `shadowed` 这些根名下的行。这一次必定读库（不看 `node` 在不在投影里），取连接与失败后重读的规则同
+/// [`model_records_of_root`]。
+///
+/// [`model_record_reader::durable_model_records_outside`]: super::model_record_reader::durable_model_records_outside
+pub async fn model_records_outside(
+    node: RefnoEnum,
+    shadowed: &ShadowedRoots,
+) -> anyhow::Result<(Vec<ModelRecord>, ReadReport)> {
+    let (lease, mut report) = lease_for_durable().await;
+    if let Some(lease) = lease {
+        match reader::durable_model_records_outside(lease.db(), node, shadowed).await {
+            Ok(records) => {
+                lease.succeeded();
+                return Ok((records, report));
+            }
+            Err(error) => {
+                lease.failed(&error);
+                report.via = ReadVia::Shared;
+            }
+        }
+    }
+    let records =
+        reader::durable_model_records_outside(&aios_core::SUL_DB, node, shadowed).await?;
+    Ok((records, report))
+}
+
+/// [`model_record_reader::durable_model_records_outside_window`] 的取连接版，规则同 [`model_records_outside`]；
+/// 读连接上失败后重读是安全的，理由同 [`model_records_window`]。
+///
+/// [`model_record_reader::durable_model_records_outside_window`]: super::model_record_reader::durable_model_records_outside_window
+pub async fn model_records_outside_window(
+    node: RefnoEnum,
+    shadowed: &ShadowedRoots,
+    skip: usize,
+    limit: usize,
+) -> anyhow::Result<(RecordWindow, ReadReport)> {
+    let (lease, mut report) = lease_for_durable().await;
+    if let Some(lease) = lease {
+        match reader::durable_model_records_outside_window(lease.db(), node, shadowed, skip, limit)
+            .await
+        {
+            Ok(window) => {
+                lease.succeeded();
+                return Ok((window, report));
+            }
+            Err(error) => {
+                lease.failed(&error);
+                report.via = ReadVia::Shared;
+            }
+        }
+    }
+    let window = reader::durable_model_records_outside_window(
+        &aios_core::SUL_DB,
+        node,
+        shadowed,
+        skip,
+        limit,
+    )
+    .await?;
     Ok((window, report))
 }
 

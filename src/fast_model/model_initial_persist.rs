@@ -298,12 +298,17 @@ mod tests {
                     model_target: None,
                     manifest_hash: format!("test-{records}"),
                     geometry_count: records,
+                    published_line_count: 0,
                     published_via: "regen".into(),
                     room: None,
                 },
             )),
             upserts,
             scope: CommitScope::WholeRoot,
+            panel_signature: None,
+            lines: None,
+            line_removals: Vec::new(),
+            line_upserts: Vec::new(),
         }
     }
 

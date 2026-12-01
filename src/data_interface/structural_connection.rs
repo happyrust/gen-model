@@ -766,12 +766,12 @@ mod tests {
             remove: BTreeSet::new(),
             regenerate_derived: BTreeSet::new(),
             derived_stale: BTreeSet::new(),
-            regenerate_marks: Default::default(),
-            remove_marks: Default::default(),
-            foreign_targets: Vec::new(),
-            touched_cable_anchors: Vec::new(),
+            regenerate_marks: BTreeSet::new(),
+            remove_marks: BTreeSet::new(),
             ledger,
             full_rebuild: None,
+            foreign_targets: Vec::new(),
+            touched_cable_anchors: Vec::new(),
             report: IncrementReport::default(),
         };
         let attr_diff = |refno: RefNo, noun: &str, attrs: &[&str]| ElementDiff {
@@ -836,6 +836,13 @@ mod tests {
         // 正例 3：ZONE 20 同时改 ORI 与 DESC（非 placement_only，但触及 ORI）→ 仍展开子孙 21, 22
         let mut ledger = ChangeLedger::default();
         ledger.record(r(20), &attr_diff(r(20), "ZONE", &["ORI", "DESC"]));
+        ledger.dispose(r(20), Disposition::RolledUp);
+        let desc = placement_moved_descendants(&make_plan(ledger), &owners);
+        assert_eq!(desc, vec![r(21), r(22)]);
+
+        // 正例 4：ZONE 20 改 BFORI（DCHC=3 位姿类成员，非 PLACEMENT_ATTRIBUTES 字面量）→ 仍展开子孙 21, 22
+        let mut ledger = ChangeLedger::default();
+        ledger.record(r(20), &attr_diff(r(20), "ZONE", &["BFORI"]));
         ledger.dispose(r(20), Disposition::RolledUp);
         let desc = placement_moved_descendants(&make_plan(ledger), &owners);
         assert_eq!(desc, vec![r(21), r(22)]);
@@ -1684,12 +1691,12 @@ mod tests {
                 remove: BTreeSet::new(),
                 regenerate_derived: BTreeSet::new(),
                 derived_stale: BTreeSet::new(),
-                regenerate_marks: Default::default(),
-                remove_marks: Default::default(),
-                foreign_targets: Vec::new(),
-                touched_cable_anchors: Vec::new(),
+                regenerate_marks: BTreeSet::new(),
+                remove_marks: BTreeSet::new(),
                 ledger,
                 full_rebuild: None,
+                foreign_targets: Vec::new(),
+                touched_cable_anchors: Vec::new(),
                 report: e3d_model::increment::IncrementReport::default(),
             };
             let direct: BTreeSet<RefnoEnum> = root_chain(site, source).into_iter().collect();

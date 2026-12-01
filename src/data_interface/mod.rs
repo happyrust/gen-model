@@ -190,6 +190,7 @@ pub mod refno_route;
 
 /// ADR-053 direct 模式的取数底座：按 dbnum 池化 e3d-io 引擎、钉在各库
 /// `applied_sesno` 上，直接从 db 文件取元素属性，不经 SurrealDB。
+pub mod db_tree;
 pub mod direct_store;
 pub mod direct_tree;
 pub mod model_source;

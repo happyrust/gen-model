@@ -1,0 +1,132 @@
+{
+  "format": "aios-session-fixture-v1",
+  "dbnum": 8000,
+  "baseline_sesno": 1923,
+  "archive": {
+    "path": "db8000-sesno1923-1945.zip",
+    "bytes": 11991044,
+    "sha256": "9a58f45e1fb714ec174f7be65d6720af52518f444dafe67a19cf3aa40588c58d",
+    "compression": "zip-deflate-level-9",
+    "max_bytes": 16777216
+  },
+  "final": {
+    "path": "final/ams8000_0001",
+    "sesno": 1945,
+    "bytes": 88778752,
+    "sha256": "b1a5ca702adf5f4355c0e8ea47cfb1100dbc0899ea0654ad22eae542a9716472"
+  },
+  "session_snapshots": [
+    {
+      "sesno": 1923,
+      "bytes": 87969792,
+      "sha256": "bb17cc93d805668211485fbddf5a65b16c95d82f33ef084c1fd79c4ab4fba676"
+    },
+    {
+      "sesno": 1924,
+      "bytes": 87994368,
+      "sha256": "7cc6d220f181b177f5a9c0cc48aa529b947a63f4447db8b6af07cc87f0431b13"
+    },
+    {
+      "sesno": 1925,
+      "bytes": 88035328,
+      "sha256": "66f1dc262fb4cca1e292e53003fab34fedd30de8677e5771a6cdce6e0a5682e5"
+    },
+    {
+      "sesno": 1929,
+      "bytes": 88182784,
+      "sha256": "434442ca9f6093dfe6f101292a2eb48df1a14f02bd3e7ffb4650837ecd0d9595"
+    },
+    {
+      "sesno": 1932,
+      "bytes": 88291328,
+      "sha256": "a49ce4fd04dcf3569146a3e0908199e7dac02ca50a61d6ff7bf3f426a1d97334"
+    },
+    {
+      "sesno": 1933,
+      "bytes": 88332288,
+      "sha256": "9068d01c67ba7e37947b19191a779cc57bc461e8100b9d61972c28d088eaed23"
+    },
+    {
+      "sesno": 1937,
+      "bytes": 88479744,
+      "sha256": "af961c7a8abe8b36d5e84b60b22e08935443a18855bc1a82d21e6d12d99a22af"
+    },
+    {
+      "sesno": 1940,
+      "bytes": 88588288,
+      "sha256": "fadb575b59c7197a7240814bcf2d4345712497180b5b0399a6ab9f71fd66ff20"
+    },
+    {
+      "sesno": 1941,
+      "bytes": 88629248,
+      "sha256": "bc2385679526f836e7c5113042a7446c2bb71015ab1d779634e8acaf7826ccbe"
+    },
+    {
+      "sesno": 1945,
+      "bytes": 88778752,
+      "sha256": "b1a5ca702adf5f4355c0e8ea47cfb1100dbc0899ea0654ad22eae542a9716472"
+    }
+  ],
+  "cases": [
+    {
+      "id": "G02-pane-move",
+      "apply_sesno": 1925,
+      "restore_sesno": 1929,
+      "refs": {
+        "pane": "24384/103789"
+      },
+      "elements": [
+        {
+          "refno": "24384/103789",
+          "noun": "PANE",
+          "before_apply": true,
+          "after_apply": true,
+          "after_restore": true
+        }
+      ]
+    },
+    {
+      "id": "G03-pave-move",
+      "apply_sesno": 1933,
+      "restore_sesno": 1937,
+      "refs": {
+        "pane": "24384/103789",
+        "v2": "24384/103792",
+        "v3": "24384/103793"
+      },
+      "elements": [
+        {
+          "refno": "24384/103792",
+          "noun": "PAVERT",
+          "before_apply": true,
+          "after_apply": true,
+          "after_restore": true
+        },
+        {
+          "refno": "24384/103793",
+          "noun": "PAVERT",
+          "before_apply": true,
+          "after_apply": true,
+          "after_restore": true
+        }
+      ]
+    },
+    {
+      "id": "G04-frmw-rename",
+      "apply_sesno": 1941,
+      "restore_sesno": 1945,
+      "refs": {
+        "frmw": "24384/103787"
+      },
+      "elements": [
+        {
+          "refno": "24384/103787",
+          "noun": "FRMW",
+          "before_apply": true,
+          "after_apply": true,
+          "after_restore": true
+        }
+      ]
+    }
+  ]
+}

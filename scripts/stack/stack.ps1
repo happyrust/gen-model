@@ -44,7 +44,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:StackVersion = '0.4.0'
+$script:StackVersion = '0.5.1'
 $script:LogFile = $null
 $script:ExitCode = 0
 $script:ListenCache = $null
@@ -370,8 +370,9 @@ function Get-StackConfig([string]$Path) {
 
     # rs-server：可选。有 [rs_server] 这一节就算启用，除非写了 enabled = false。
     $rs = Get-Opt $raw 'rs_server'
-    Assert-KnownKeys $rs 'rs_server' @('enabled', 'exe', 'port', 'template_dir', 'work_dir', 'wait_storage_version', 'public_url', 'plant_ui_config', 'plant_ui_web_root', 'cors_origins', 'env')
+    Assert-KnownKeys $rs 'rs_server' @('enabled', 'exe', 'port', 'template_dir', 'work_dir', 'wait_storage_version', 'public_url', 'plant_ui_config', 'plant_ui_web_root', 'cors_origins', 'plat_url', 'plat_ukey', 'puhua_database_ip', 'puhua_database_user', 'puhua_database_password', 'mysql_ip', 'mysql_port', 'mysql_user', 'mysql_password', 'env')
     foreach ($k in 'enabled', 'wait_storage_version', 'plant_ui_config') { Assert-Type $rs 'rs_server' $k 'bool' }
+    foreach ($k in 'plat_url', 'plat_ukey', 'puhua_database_ip', 'puhua_database_user', 'puhua_database_password', 'mysql_ip', 'mysql_port', 'mysql_user', 'mysql_password') { Assert-Type $rs 'rs_server' $k 'string' }
     $rsEnabled = [bool](Get-Opt $rs 'enabled' ($null -ne $rs))
     if ($rsEnabled) {
         Assert-Required $rs 'rs_server' @('exe', 'port', 'template_dir') '（不想带 rs-server 就写 enabled = false）'
@@ -503,6 +504,15 @@ function Get-StackConfig([string]$Path) {
             PlantUiConfig = [bool](Get-Opt $rs 'plant_ui_config' $true)
             PlantUiWebRoot = $rsPlantUiWebRoot
             CorsOrigins = $rsCors
+            PlatUrl = ([string](Get-Opt $rs 'plat_url' '')).Trim().TrimEnd('/')
+            PlatUkey = [string](Get-Opt $rs 'plat_ukey' '')
+            PuhuaDatabaseIp = ([string](Get-Opt $rs 'puhua_database_ip' '')).Trim()
+            PuhuaDatabaseUser = ([string](Get-Opt $rs 'puhua_database_user' '')).Trim()
+            PuhuaDatabasePassword = [string](Get-Opt $rs 'puhua_database_password' '')
+            MysqlIp = ([string](Get-Opt $rs 'mysql_ip' '')).Trim()
+            MysqlPort = ([string](Get-Opt $rs 'mysql_port' '')).Trim()
+            MysqlUser = ([string](Get-Opt $rs 'mysql_user' '')).Trim()
+            MysqlPassword = [string](Get-Opt $rs 'mysql_password' '')
             Env = ConvertTo-EnvTable (Get-Opt $rs 'env') 'rs_server.env'
         }
         Frontend = @{
@@ -623,12 +633,101 @@ function Get-MachineName {
     try { return ([Environment]::MachineName).ToLowerInvariant() } catch { return 'localhost' }
 }
 
+function Test-VirtualLanAdapter([string]$Name, [string]$Description, [bool]$IsVirtual, [bool]$IsHardware) {
+    if ($IsVirtual -or (-not $IsHardware)) { return $true }
+    $text = "$Name $Description"
+    return ($text -match '(?i)vEthernet|Hyper-V|WSL|Docker|VMware|VirtualBox|Loopback|Tunnel|\bTUN\b|\bTAP\b|WireGuard|Tailscale|ZeroTier|Clash|sing-tun|Mihomo|Wintun|Radmin|Hamachi|VPN')
+}
+
+function Select-PreferredLanIp($Candidates) {
+    $valid = New-Object System.Collections.ArrayList
+    foreach ($c in @($Candidates)) {
+        if ($null -eq $c) { continue }
+        $ip = [string]$c.Ip
+        if (-not $ip -or $ip -eq '0.0.0.0' -or $ip -like '127.*' -or $ip -like '169.254.*') { continue }
+        $isVert = Test-VirtualLanAdapter ([string]$c.Name) ([string]$c.Description) ([bool]$c.IsVirtual) ([bool]$c.IsHardware)
+        if ($isVert) { continue }
+        $isPrivateLan = ($ip -match '^192\.168\.' -or $ip -match '^10\.' -or $ip -match '^172\.(1[6-9]|2[0-9]|3[01])\.')
+        $hasDefault = [bool]$c.HasDefaultRoute
+        $tier = if ($hasDefault) { 0 } elseif ($isPrivateLan) { 1 } else { 2 }
+        [void]$valid.Add([PSCustomObject]@{
+            Ip           = $ip
+            Tier         = $tier
+            IsPrivateLan = $isPrivateLan
+            Metric       = [int]$c.Metric
+        })
+    }
+    if ($valid.Count -eq 0) { return $null }
+    $picked = @($valid | Sort-Object `
+        @{ Expression = { $_.Tier } }, `
+        @{ Expression = { $_.Metric } }, `
+        @{ Expression = { if ($_.IsPrivateLan) { 0 } else { 1 } } }, `
+        @{ Expression = { $_.Ip } }) | Select-Object -First 1
+    return $picked.Ip
+}
+
+function Get-LocalLanIp {
+    try {
+        if (Get-Command Get-NetAdapter -ErrorAction SilentlyContinue) {
+            $adapters = @{}
+            foreach ($ad in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' })) {
+                $adapters[[int]$ad.ifIndex] = $ad
+            }
+            $defaultRoutes = @{}
+            foreach ($rt in @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)) {
+                $idx = [int]$rt.InterfaceIndex
+                $rm = if ($null -ne $rt.RouteMetric) { [int]$rt.RouteMetric } else { 0 }
+                $im = if ($null -ne $rt.InterfaceMetric) { [int]$rt.InterfaceMetric } else { 0 }
+                $totalMetric = $rm + $im
+                if (-not $defaultRoutes.ContainsKey($idx) -or $totalMetric -lt $defaultRoutes[$idx]) {
+                    $defaultRoutes[$idx] = $totalMetric
+                }
+            }
+            $candidates = New-Object System.Collections.ArrayList
+            foreach ($addr in @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue)) {
+                $idx = [int]$addr.InterfaceIndex
+                if (-not $adapters.ContainsKey($idx)) { continue }
+                $ad = $adapters[$idx]
+                $hasDefault = $defaultRoutes.ContainsKey($idx)
+                $metric = if ($hasDefault) { [int]$defaultRoutes[$idx] } else { [int]::MaxValue }
+                [void]$candidates.Add([PSCustomObject]@{
+                    Ip              = [string]$addr.IPAddress
+                    Name            = [string]$ad.Name
+                    Description     = [string]$ad.InterfaceDescription
+                    IsVirtual       = [bool]$ad.Virtual
+                    IsHardware      = [bool]$ad.HardwareInterface
+                    HasDefaultRoute = $hasDefault
+                    Metric          = $metric
+                })
+            }
+            $picked = Select-PreferredLanIp $candidates
+            if ($picked) { return $picked }
+        }
+        foreach ($probe in @('192.168.1.1', '10.0.0.1', '192.0.2.1')) {
+            $udp = New-Object System.Net.Sockets.UdpClient
+            try {
+                $udp.Connect($probe, 80)
+                $ep = [System.Net.IPEndPoint]$udp.Client.LocalEndPoint
+                $ip = $ep.Address.ToString()
+                if ($ip -and $ip -ne '0.0.0.0' -and $ip -notlike '127.*' -and $ip -notlike '169.254.*') { return $ip }
+            } catch { } finally { $udp.Dispose() }
+        }
+        foreach ($address in [System.Net.Dns]::GetHostAddresses([Environment]::MachineName)) {
+            if ($address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { continue }
+            $text = $address.ToString()
+            if ($text -like '127.*' -or $text -like '169.254.*' -or $text -eq '0.0.0.0') { continue }
+            return $text
+        }
+    } catch { }
+    return '127.0.0.1'
+}
+
 # 浏览器访问 rs-server 用的地址（写进 plant-ui 网页版的配置）。配置里给了就用配置的；
-# 只许本机时是回环地址；否则用本机的机器名——同一个网段里别的机器一般也能按名字找到它。
+# 只许本机时是回环地址；否则默认用本机局域网 IP。
 function Get-RsServerPublicUrl($Cfg) {
     if ($Cfg.RsServer.PublicUrl) { return $Cfg.RsServer.PublicUrl }
     if ($Cfg.LoopbackOnly) { return "http://127.0.0.1:$($Cfg.RsServer.Port)" }
-    return "http://$(Get-MachineName):$($Cfg.RsServer.Port)"
+    return "http://$(Get-LocalLanIp):$($Cfg.RsServer.Port)"
 }
 
 # rs-server 的跨域白名单：从后端或前端的页面里调它，浏览器地址栏里可能出现的各种写法都放进去
@@ -1047,6 +1146,16 @@ function Get-Prop($Object, [string]$Name) {
     return $p.Value
 }
 
+# 对象上有没有这一格（值是 null 也算有）。
+function Test-Prop($Object, [string]$Name) {
+    if ($null -eq $Object) { return $false }
+    if ($Object -is [System.Collections.IDictionary]) {
+        foreach ($key in $Object.Keys) { if ($key -ceq $Name) { return $true } }
+        return $false
+    }
+    return ($null -ne $Object.PSObject.Properties[$Name])
+}
+
 # ─────────────────────────── 状态文件 ───────────────────────────
 
 function Read-StackState($Cfg) {
@@ -1454,6 +1563,21 @@ function Initialize-BackendFiles($Cfg) {
             if (-not $same) { Copy-Item -LiteralPath $file.FullName -Destination $dest -Force }
         }
     }
+    # 配置表：后端也按「当前目录\resource」读，PBS 重建要的 ssc_level.xlsx、专业分类.xlsx 缺一张就拒绝重建。
+    # 包里放在 resource\ 根下，和函数脚本一样拷过去（只拷有变化的）。
+    $tables = Join-Path $work 'resource'
+    if ($Cfg.Backend.ResourceDir -ine $tables) {
+        New-Dir $tables
+        foreach ($file in @(Get-ChildItem -LiteralPath $Cfg.Backend.ResourceDir -Filter '*.xlsx' -File -ErrorAction SilentlyContinue)) {
+            $dest = Join-Path $tables $file.Name
+            $same = $false
+            if (Test-Path -LiteralPath $dest) {
+                $existing = Get-Item -LiteralPath $dest
+                $same = ($existing.Length -eq $file.Length -and $existing.LastWriteTimeUtc -eq $file.LastWriteTimeUtc)
+            }
+            if (-not $same) { Copy-Item -LiteralPath $file.FullName -Destination $dest -Force }
+        }
+    }
 
     $configFile = $Cfg.Backend.ConfigFile
     if (-not (Test-Path -LiteralPath $configFile)) {
@@ -1731,12 +1855,30 @@ function Show-RsServerPlantUi($Cfg) {
     return $ui.Kind
 }
 
+# 后端二进制是否启用了 project_hd（启动时会重放内置 hd 版 fn::room_code）。
+function Test-BackendUsesHdRoomCode($Cfg) {
+    if (-not $Cfg.Backend.Exe -or -not (Test-Path -LiteralPath $Cfg.Backend.Exe -PathType Leaf)) { return $false }
+    $latin1 = [System.Text.Encoding]::GetEncoding(28591)
+    $marker = $latin1.GetString([System.Text.Encoding]::UTF8.GetBytes('重放内置 hd 版 fn::room_code'))
+    return (Test-FileHasAscii $Cfg.Backend.Exe $marker)
+}
+
 # rs-server 的运行目录。它的配置、资源、静态目录全按「当前目录」找，而且会把当前目录下的
 # assets\ 和 target\ 整个对外提供——所以给它一个干净的目录，里面只有它要的东西。
 function Initialize-RsServerFiles($Cfg) {
     $work = $Cfg.RsServer.WorkDir
     foreach ($dir in $work, (Join-Path $work 'target'), (Join-Path $work 'assets')) { New-Dir $dir }
     [void](Copy-TreeIfChanged (Join-Path $Cfg.RsServer.TemplateDir 'resource') (Join-Path $work 'resource'))
+    # rs-server 连库时按文件名升序加载 resource\surreal\*.surql，fn_query_room_code_hh.surql 排在后面会覆盖同名函数；
+    # 当后端是 project_hd 构建时，在运行目录放一份排在最后的 zz_room_code_active.surql（内容同 hd 版），消除进程启动先后造成的口径漂移。
+    $rsSurqlDir = Join-Path $work 'resource\surreal'
+    $hdSurql = Join-Path $rsSurqlDir 'fn_query_room_code.surql'
+    $activeSurql = Join-Path $rsSurqlDir 'zz_room_code_active.surql'
+    if ((Test-Path -LiteralPath $hdSurql -PathType Leaf) -and (Test-BackendUsesHdRoomCode $Cfg)) {
+        Copy-Item -LiteralPath $hdSurql -Destination $activeSurql -Force
+    } elseif (Test-Path -LiteralPath $activeSurql -PathType Leaf) {
+        Remove-Item -LiteralPath $activeSurql -Force
+    }
     [void](Copy-TreeIfChanged (Join-Path $Cfg.RsServer.TemplateDir 'assets') (Join-Path $work 'assets'))
     Copy-RsServerPlantUi $Cfg
 
@@ -1766,19 +1908,26 @@ function Initialize-RsServerFiles($Cfg) {
         $keys = [ordered]@{
             server_release_ip = $bind
             aios_database_url = (Get-BackendUrl $Cfg)
-            ip = ''
-            user = ''
-            password = ''
-            puhua_database_ip = ''
-            puhua_database_user = ''
-            puhua_database_password = ''
-            plat_url = ''
+            ip = $Cfg.RsServer.MysqlIp
+            user = $Cfg.RsServer.MysqlUser
+            password = $Cfg.RsServer.MysqlPassword
+            puhua_database_ip = $Cfg.RsServer.PuhuaDatabaseIp
+            puhua_database_user = $Cfg.RsServer.PuhuaDatabaseUser
+            puhua_database_password = $Cfg.RsServer.PuhuaDatabasePassword
+            plat_url = $Cfg.RsServer.PlatUrl
         }
+        if ($Cfg.RsServer.MysqlPort) { $keys['port'] = $Cfg.RsServer.MysqlPort }
+        if ($Cfg.RsServer.PlatUkey) { $keys['plat_ukey'] = $Cfg.RsServer.PlatUkey }
         foreach ($key in $keys.Keys) { Set-TomlTopLevelKey $lines $key $keys[$key] }
         $lines.Insert(0, '# 要用登录、工艺 / 仪控提资查材料、项目地址表：填 ip / port / user / password 和 puhua_database_* 三项（MySQL）。要往数据中心推送：填 plat_url，再加一行 plat_ukey = "平台令牌"。改完 stack down 再 stack up。')
         $lines.Insert(0, "# rs-server 的配置。由 stack.ps1 以后端的配置为底生成（$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))），只生成一次，以后不覆盖。入口另写的键：$(@($keys.Keys) -join '、')。")
         [System.IO.File]::WriteAllText($configFile, ($lines -join $newline), $script:Utf8NoBom)
-        Say "  rs-server 的配置已生成：$configFile（库地址、账号、项目照后端那份；MySQL 和数据中心平台几项留空）"
+        $hasRsExt = ($Cfg.RsServer.PlatUrl -or $Cfg.RsServer.PlatUkey -or $Cfg.RsServer.PuhuaDatabaseIp -or $Cfg.RsServer.PuhuaDatabaseUser -or $Cfg.RsServer.PuhuaDatabasePassword -or $Cfg.RsServer.MysqlIp -or $Cfg.RsServer.MysqlPort -or $Cfg.RsServer.MysqlUser -or $Cfg.RsServer.MysqlPassword)
+        if ($hasRsExt) {
+            Say "  rs-server 的配置已生成：$configFile（库地址、账号、项目照后端那份；已写入 stack.toml 里的普华 / MySQL 接口设置）"
+        } else {
+            Say "  rs-server 的配置已生成：$configFile（库地址、账号、项目照后端那份；MySQL 和数据中心平台几项留空）"
+        }
     }
     # 两边必须连同一个库；监听端口必须和 stack 配置一致。
     foreach ($key in 'v_ip', 'v_port', 'v_user', 'surreal_ns', 'project_name') {
@@ -2357,14 +2506,112 @@ function ConvertTo-RoomCount($Value) {
     return 0
 }
 
+# 回执里的一格数：没有这一格、是 null、不是数，都算「没记」（$null），不当成 0。
+function ConvertTo-RoomNumber($Value) {
+    if ($null -eq $Value -or $Value -is [bool]) { return $null }
+    $n = [long]0
+    if ([long]::TryParse([string]$Value, [ref]$n) -and $n -ge 0) { return $n }
+    return $null
+}
+
+# 带千分位的数：63,632。不跟着系统的区域设置变。
+function Format-RoomNumber($Value) {
+    return ([long]$Value).ToString('N0', [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+# 回执里的用时：「用时 2 分 46 秒」；不到一秒写「用时不到 1 秒」。
+function Format-RoomTook([string]$Prefix, $Ms) {
+    $s = [long][math]::Floor([double]$Ms / 1000)
+    if ($s -lt 1) { return "${Prefix}不到 1 秒" }
+    $days = [long][math]::Floor([double]$s / 86400)
+    $hours = [long][math]::Floor([double]($s % 86400) / 3600)
+    $minutes = [long][math]::Floor([double]($s % 3600) / 60)
+    if ($days -gt 0) { return "$Prefix $days 天 $hours 小时" }
+    if ($hours -gt 0) { return "$Prefix $hours 小时 $minutes 分" }
+    if ($minutes -gt 0) { return "$Prefix $minutes 分 $($s % 60) 秒" }
+    return "$Prefix $s 秒"
+}
+
+# 回执里的时刻当标识用（认「是不是同一趟」）。PowerShell 7 的 ConvertFrom-Json 会把时刻样子的文字自动变成日期
+# （秒的小数在 7 位以内时；后端按当时的纳秒数写 3、6 或 9 位），直接转回文字只剩到秒——两趟只差零点几秒就
+# 分不出来了，所以日期按往返格式写回（到 100 纳秒）。没被变成日期的原样留着。
+function ConvertTo-RoomStamp($Value) {
+    if ($Value -is [datetime]) { return $Value.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture) }
+    return [string]$Value
+}
+
+# 最近一次「重新初始化房间模型」的回执（/api/v1/health 的 room_build.reinit）。没做过、或后端不报（老版本）时是 $null。
+# 只取判成败和给人看要用的几格，口径同部署面板（tools/deploy-dash 的 json.rs、model.rs）：
+#   State       running / succeeded / failed / interrupted / completed_at_startup
+#   Stage       正在做或停在的阶段：clear → source-snapshot → panel-generate → mesh-warm → edge-recompute，做完是 done
+#   Cleared     库里的房间数据清过（这一趟清的，或这一趟接手时就已经是清过没补齐的）
+#   Libraries   逐库重算清单上的库数，清单还没定是 $null；LibrariesFailed 是其中没算成的，FailedLibraries 点名（最多三个）
+#   Completing  后端重启后的补齐正在做：回执还是那一趟的结局，补齐那一节开了张、还没有结果
+function Get-RoomReinitReceipt($Receipt) {
+    $state = [string](Get-Prop $Receipt 'state')
+    if (-not $state) { return $null }
+    $generate = Get-Prop $Receipt 'generate'
+    $recompute = Get-Prop $Receipt 'recompute'
+    $startup = Get-Prop $Receipt 'startup'
+    $out = @{
+        State = $state
+        Stage = [string](Get-Prop $Receipt 'stage')
+        StartedAt = ConvertTo-RoomStamp (Get-Prop $Receipt 'started_at')
+        DurationMs = ConvertTo-RoomNumber (Get-Prop $Receipt 'duration_ms')
+        Error = Limit-Text ([string](Get-Prop $Receipt 'error')) 600
+        Cleared = ((Get-Prop $Receipt 'clear_committed') -eq $true -or (Get-Prop $Receipt 'cleared_before') -eq $true)
+        Rooms = ConvertTo-RoomNumber (Get-Prop $generate 'rooms')
+        Panels = ConvertTo-RoomNumber (Get-Prop $generate 'panels')
+        Funnel = ''
+        Libraries = $null
+        LibrariesFailed = 0
+        FailedLibraries = @()
+        StartupAction = [string](Get-Prop $startup 'action')
+        StartupError = Limit-Text ([string](Get-Prop $startup 'error')) 600
+        StartupDurationMs = ConvertTo-RoomNumber (Get-Prop $startup 'duration_ms')
+        Completing = $false
+    }
+    $funnel = Get-Prop $generate 'funnel'
+    if ($null -ne $funnel) {
+        $cells = New-Object System.Collections.ArrayList
+        foreach ($key in 'candidates', 'keyword_hits', 'compliant') {
+            $v = ConvertTo-RoomNumber (Get-Prop $funnel $key)
+            if ($null -eq $v) { $v = 0 }
+            [void]$cells.Add((Format-RoomNumber $v))
+        }
+        $out.Funnel = "候选节点 $($cells[0]) 个 → 名称含关键字 $($cells[1]) 个 → 房间号合规 $($cells[2]) 个"
+    }
+    $targets = ConvertTo-RoomNumber (Get-Prop $recompute 'targets')
+    if ($null -ne $targets -and $targets -gt 0) { $out.Libraries = $targets }
+    $failed = ConvertTo-RoomNumber (Get-Prop $recompute 'failed')
+    if ($null -ne $failed) { $out.LibrariesFailed = $failed }
+    $names = New-Object System.Collections.ArrayList
+    foreach ($lib in @(Get-Prop $recompute 'libraries')) {
+        if ($null -eq $lib -or (Get-Prop $lib 'stamped') -ne $false) { continue }
+        if ($names.Count -ge 3) { break }
+        $name = [string](Get-Prop $lib 'dbnum')
+        $detail = Limit-Text ([string](Get-Prop $lib 'detail')) 80
+        if ($detail) { $name = "$name（$detail）" }
+        [void]$names.Add($name)
+    }
+    $out.FailedLibraries = @($names.ToArray())
+    $out.Completing = (($state -eq 'interrupted' -or $state -eq 'failed') -and [bool]$out.StartupAction -and -not $out.StartupError -and $null -eq $out.StartupDurationMs)
+    return $out
+}
+
 # 从 /api/v1/health 里抽出房间参照模型现在处于哪一步。
 # 没有 room_build.resident（老的健康检查、测试里的最小假数据）时 Status = unknown，
 # 不当成「正在初始化」或「被挡住」——那两种只有后端明确报了才算。
+# Reinit 是最近一次重新初始化的回执（见 Get-RoomReinitReceipt），没有就是 $null。
+# ReinitKnown：健康接口里有回执这一格（一次都没做过时它是 null）——是会写回执的后端；老后端没有这一格。
+# ProgressPhase 是装载进度里的那一格（resident.progress.phase），重建走到哪一步看它；Phase 的口径不变
+# （启动自检那一格在前，后端启动之后它会一直停在 complete）。
 function Get-RoomInitState($Health) {
     $out = @{
         Status = 'unknown'; Phase = ''; Generation = ''; Rooms = 0; PanelsReady = 0; PanelsTotal = 0
         EdgeRecomputeInFlight = $false; Reason = ''; Problems = @(); OwedDbnums = @(); Present = $false
         ExplicitLoading = $false; ExplicitBlocked = $false; DbnumsDone = 0; DbnumsTotal = 0
+        PanelsGenerated = 0; PanelsToGenerate = 0; ProgressPhase = ''; Reinit = $null; ReinitKnown = $false
     }
     if ($null -eq $Health) { return $out }
     $roomBuild = Get-Prop $Health 'room_build'
@@ -2390,6 +2637,11 @@ function Get-RoomInitState($Health) {
     $out.EdgeRecomputeInFlight = ((Get-Prop $progress 'edge_recompute_in_flight') -eq $true)
     $out.DbnumsDone = ConvertTo-RoomCount (Get-Prop $progress 'dbnums_done')
     $out.DbnumsTotal = ConvertTo-RoomCount (Get-Prop $progress 'dbnums_total')
+    $out.PanelsGenerated = ConvertTo-RoomCount (Get-Prop $progress 'panels_done')
+    $out.PanelsToGenerate = ConvertTo-RoomCount (Get-Prop $progress 'panels_total')
+    $out.ProgressPhase = [string](Get-Prop $progress 'phase')
+    $out.Reinit = Get-RoomReinitReceipt (Get-Prop $roomBuild 'reinit')
+    $out.ReinitKnown = (Test-Prop $roomBuild 'reinit')
     $out.Rooms = ConvertTo-RoomCount (Get-Prop $resident 'rooms')
     $out.PanelsReady = ConvertTo-RoomCount (Get-Prop $resident 'panels_ready')
     $out.PanelsTotal = ConvertTo-RoomCount (Get-Prop $resident 'registered_panels')
@@ -2463,8 +2715,8 @@ function Update-StorageVersionRoomKind($Out) {
 # 把后端健康检查里和库版本有关的几格归成一种情况。这个函数不碰系统（测试直接喂假数据）。
 # $Health 是 /api/v1/health 解析出来的对象（$null = 后端没有应答）。Kind：
 #   ok             库里的版本记录和程序要的一致
-#   starting       还没有版本记录，后端还在做启动（initialization.status = discovering）——全新的库，
-#                  缺省配置下后端做完启动时自己会写上（样例工程十来秒）
+#   starting       还没有版本记录，后端还在做启动（initialization.status = discovering，或 startup_reconcile_pending = true）——
+#                  全新的库，缺省配置下后端做完启动时自己会写上（样例工程十来秒，含房冷启动再多约一两分钟）
 #   awaiting-model 还没有版本记录，后端的启动做完了，但它管的库的模型面还没就绪（initialization.model_ready 不是 true）：
 #                  要么有库正在初始化（做完会写），要么在等库被初始化——配了 watch_dbnums 的新库就停在这里，
 #                  第一次初始化完成才写版本记录
@@ -2483,7 +2735,7 @@ function Update-StorageVersionRoomKind($Out) {
 function Get-StorageVersionKind($Health) {
     $out = @{
         Kind = 'unknown'; Known = $false; CaughtUp = $false; Text = '后端没有应答'; Stored = $null; Expected = $null
-        ModelReady = $false; InitStatus = ''; Watch = @(); Idle = $false; UpgradeDone = 0; UpgradeTotal = 0
+        ModelReady = $false; InitStatus = ''; StartupReconcilePending = $false; Watch = @(); Idle = $false; UpgradeDone = 0; UpgradeTotal = 0
         RoomStatus = 'unknown'; RoomPhase = ''; RoomReason = ''; RoomGeneration = ''; Rooms = 0
         RoomPanelsReady = 0; RoomPanelsTotal = 0; RoomProblems = @(); RoomOwedDbnums = @()
         RoomExplicitLoading = $false; RoomExplicitBlocked = $false; RoomPresent = $false; RoomEdgeInFlight = $false
@@ -2500,6 +2752,7 @@ function Get-StorageVersionKind($Health) {
     $init = Get-Prop $Health 'initialization'
     $out.ModelReady = ((Get-Prop $init 'model_ready') -eq $true)
     $out.InitStatus = [string](Get-Prop $init 'status')
+    $out.StartupReconcilePending = ((Get-Prop $init 'startup_reconcile_pending') -eq $true)
     $out.Watch = @(Get-Prop $Health 'watch_dbnums' | Where-Object { $null -ne $_ })
     $shown = $out.Stored
     if ($null -eq $shown) { $shown = '还没有' }
@@ -2513,7 +2766,7 @@ function Get-StorageVersionKind($Health) {
     elseif ($upgradeState -eq 'failed') { $out.Kind = 'upgrade-failed' }
     elseif ($null -eq $out.Stored) {
         if ($out.ModelReady) { $out.Kind = 'no-record' }
-        elseif ($out.InitStatus -eq '' -or $out.InitStatus -eq 'discovering') { $out.Kind = 'starting' }
+        elseif ($out.InitStatus -eq '' -or $out.InitStatus -eq 'discovering' -or $out.StartupReconcilePending) { $out.Kind = 'starting' }
         else { $out.Kind = 'awaiting-model' }
     }
     elseif ([long]$out.Stored -lt [long]$out.Expected) { $out.Kind = 'old' }
@@ -3880,7 +4133,11 @@ function Show-Urls($Cfg, [bool]$RsServerUp = $true) {
         Say "  plant-ui 网页版  $(Get-BackendUrl $Cfg)/        （后端自带）"
         if ($Cfg.RsServer.Enabled) { Say "  rs-server        $(Get-RsServerUrl $Cfg)/metadata   （元数据网页；接口说明 $(Get-RsServerUrl $Cfg)/api/docs）" }
     }
-    if (-not $Cfg.LoopbackOnly) { Say '  （以上是在这台机器上打开用的地址；从别的机器打开，把 127.0.0.1 换成这台机器的名字或地址）' }
+    if (-not $Cfg.LoopbackOnly) {
+        $lanIp = Get-LocalLanIp
+        if ($lanIp -and $lanIp -ne '127.0.0.1') { Say "  （以上是在这台机器上打开用的地址；同网段别的机器可把 127.0.0.1 换成 ${lanIp} 或本机名字）" }
+        else { Say '  （以上是在这台机器上打开用的地址；从别的机器打开，把 127.0.0.1 换成这台机器的名字或地址）' }
+    }
 }
 
 # 等后端的库版本一致。返回 Get-StorageVersionState 的那个归类，另加 WaitedSec（等了几秒）。
@@ -4634,17 +4891,74 @@ function Invoke-Watch($Cfg, [int]$WatchSeconds) {
     return 0
 }
 
-function Format-RoomStage($Room) {
-    $stage = [string]$Room.Phase
-    if ($Room.EdgeRecomputeInFlight -or $stage -eq 'edge-recompute') {
-        if (-not $stage) { $stage = 'edge-recompute' }
-        return "$stage $($Room.DbnumsDone)/$($Room.DbnumsTotal)"
+# 重建走到哪一步，给人看的一小段。阶段名用健康接口的原词：
+#   clear → source-snapshot → panel-generate → mesh-warm → edge-recompute（头一个和第三个是「先清后建」的后端才有）。
+# 报数的两步带上进度：panel-generate 是面板块数，edge-recompute 是库数。
+# $ReceiptStage 是这一趟的回执说的阶段，给了就按它（最准；做完的 done 不算一步，返回空串）。
+# 没给就按房间状态里读到的。Phase 那一格在后端启动之后会一直停在启动自检的 complete，所以：
+# 模型正在重新装载时看装载进度那一格（ProgressPhase），逐库重算在飞时写 edge-recompute。
+function Format-RoomStage($Room, [string]$ReceiptStage = '') {
+    if ($ReceiptStage -eq 'done') { return '' }
+    $stage = $ReceiptStage
+    if (-not $stage) {
+        $stage = [string]$Room.Phase
+        if ($Room.Status -eq 'loading' -and $Room.ProgressPhase) { $stage = [string]$Room.ProgressPhase }
+        if ($Room.EdgeRecomputeInFlight) { $stage = 'edge-recompute' }
     }
+    if ($stage -eq 'edge-recompute') { return "$stage $($Room.DbnumsDone)/$($Room.DbnumsTotal)" }
+    if ($stage -eq 'panel-generate' -and $Room.PanelsToGenerate -gt 0) { return "$stage 面板 $($Room.PanelsGenerated)/$($Room.PanelsToGenerate)" }
     return $stage
+}
+
+# 接一句话：前一句末尾已经有句号就不再补。
+function Join-RoomSentence([string]$Line, [string]$Next) {
+    if (-not $Next) { return $Line }
+    if ($Line -and -not $Line.EndsWith('。')) { $Line += '。' }
+    return $Line + $Next
+}
+
+# 重新初始化做成之后的一句：「215 间房、230 块面板、重算 29 个库、用时 2 分 46 秒」。回执里读不到的那一项不写。
+function Format-RoomReinitResult($Receipt) {
+    $parts = New-Object System.Collections.ArrayList
+    if ($null -ne $Receipt.Rooms) { [void]$parts.Add("$(Format-RoomNumber $Receipt.Rooms) 间房") }
+    if ($null -ne $Receipt.Panels) { [void]$parts.Add("$(Format-RoomNumber $Receipt.Panels) 块面板") }
+    if ($Receipt.StartupAction -eq 'finish-only') { [void]$parts.Add('逐库重算在中断前已做完') }
+    elseif ($null -ne $Receipt.Libraries) { [void]$parts.Add("重算 $($Receipt.Libraries) 个库") }
+    if ($Receipt.State -eq 'completed_at_startup' -and $null -ne $Receipt.StartupDurationMs) { [void]$parts.Add((Format-RoomTook '重启后补齐用时' $Receipt.StartupDurationMs)) }
+    elseif ($null -ne $Receipt.DurationMs) { [void]$parts.Add((Format-RoomTook '用时' $Receipt.DurationMs)) }
+    return ($parts -join '、')
+}
+
+# 重新初始化没做成（失败、被中断，或做完了但有库的房间关系没算成）时报的那一句：原因、没算成的库、接下来怎么办。
+# 说法同部署面板，只是把按钮名换成了命令名。
+function Format-RoomReinitFailure($Receipt) {
+    $unfinished = ($Receipt.State -eq 'failed' -or $Receipt.State -eq 'interrupted')
+    $line = "房间模型重建没有做全：$($Receipt.LibrariesFailed) 个库的房间关系没算成"
+    if ($Receipt.State -eq 'failed') { $line = '房间模型重建失败' }
+    elseif ($Receipt.State -eq 'interrupted') { $line = '房间模型重建被中断' }
+    if ($unfinished -and $Receipt.Error) { $line += "：$($Receipt.Error)" }
+    $names = @($Receipt.FailedLibraries | Where-Object { $_ })
+    if ($Receipt.LibrariesFailed -gt 0 -and $names.Count -gt 0) {
+        $more = ''
+        if ($Receipt.LibrariesFailed -gt $names.Count) { $more = " 等 $($Receipt.LibrariesFailed) 个" }
+        $line = Join-RoomSentence $line "没算成的库：$($names -join '、')$more"
+    }
+    $hint = '处理好原因后再运行一次 stack rooms-rebuild。'
+    if ($unfinished) {
+        if ($Receipt.StartupError) { $hint = Join-RoomSentence "后端重启后的补齐没做成：$($Receipt.StartupError)" '房间数据还没补齐，请再运行一次 stack rooms-rebuild。' }
+        elseif (-not $Receipt.Cleared) { $hint = '这一次在清掉旧数据之前就停了，原有的房间数据没有动。' }
+        elseif ($Receipt.State -eq 'failed') { $hint = '房间数据已经清掉、没有补齐。处理好原因后再运行一次 stack rooms-rebuild；后端重启时也会自动补齐。' }
+        else { $hint = '房间数据已经清掉、没有补齐。后端启动时会自动补齐；没有补上就再运行一次 stack rooms-rebuild。' }
+    }
+    return (Join-RoomSentence $line $hint)
 }
 
 # 让后端把房间参照模型重算一遍，并等到就绪（或带着缺口就绪）且边重算已经停。
 # 409 updating：已经在跑，接着看进度。409 unsupported：这个后端算不了房间（编译时没带房间特性），直接停。
+# 后端报了这一趟的回执（room_build.reinit，「先清后建」的版本才有）时，成败按回执判：失败、被中断、做完了但有库的
+# 房间关系没算成，都报失败并带原因；回执还没收尾就接着等，哪怕状态看着已经就绪。
+# 会写回执的后端答应了这一趟，就只认这一趟自己的回执：读不到它（后端中途重启、被另一趟顶掉）不当成做完。
+# 健康接口里没有回执这一格的（老后端）按原来的判据。
 function Invoke-RoomsRebuild($Cfg, $State) {
     if ($null -eq $State) { $State = @{} }
     $health = Test-ServiceHealth $Cfg 'backend'
@@ -4656,6 +4970,16 @@ function Invoke-RoomsRebuild($Cfg, $State) {
     if ([string](Get-Prop $health.Json 'mode') -eq 'setup') {
         Stop-Stack '后端在设置模式（配置还不完整），先在向导页里填完，再运行 stack rooms-rebuild' 4
     }
+    # 触发之前读到的回执是上一趟的。后端在答应这一趟之前就给它开了回执，所以之后读到的回执只要开始时刻
+    # 和这一份不同，就是这一趟的。
+    $roomBefore = Get-RoomInitState $health.Json
+    $before = $roomBefore.Reinit
+    $staleStartedAt = ''
+    if ($null -ne $before) { $staleStartedAt = [string]$before.StartedAt }
+    # $expectReceipt：会写回执的后端（健康接口里有回执这一格，哪怕是空的）答应了这一趟——之后只认这一趟自己的回执。
+    $expectReceipt = $false
+    $mineStartedAt = ''
+    $mineLast = $null
     Say '重建房间参照模型'
     $r = Invoke-StackHttp 'POST' ((Get-BackendUrl $Cfg) + '/api/v1/rooms/rebuild') '{}' 60
     $j = ConvertFrom-JsonSafe $r.Body
@@ -4669,12 +4993,19 @@ function Invoke-RoomsRebuild($Cfg, $State) {
         if ($code -eq 'updating') {
             if (-not $msg) { $msg = '已经有一次重建在跑' }
             Say "  房间模型正在重建（后端说已经在跑：$msg），接着看进度。" 'Yellow'
+            # 接着看的正是触发之前就在跑的那一趟（或后端重启后正在给它补齐的那一趟）：认准它，它的回执不算上一趟的
+            if ($null -ne $before -and $staleStartedAt -and ($before.State -eq 'running' -or $before.Completing)) {
+                $mineStartedAt = $staleStartedAt
+                $mineLast = $before
+                $staleStartedAt = ''
+            }
         } else {
             Stop-Stack "后端拒绝重建房间模型（HTTP 409 $code）：$(Limit-Text $r.Body 300)" 4
         }
     } elseif (-not $r.Ok) {
         Stop-Stack "后端没有接受房间重建（$($r.Error)）：$(Limit-Text $r.Body 300)" 4
     } else {
+        $expectReceipt = [bool]$roomBefore.ReinitKnown
         $acceptedPhase = [string](Get-Prop $j 'phase')
         if ($acceptedPhase) { Say "  已请求重建房间模型（阶段 $acceptedPhase）" }
         else { Say '  已请求重建房间模型（后端已接受）' }
@@ -4682,24 +5013,111 @@ function Invoke-RoomsRebuild($Cfg, $State) {
     $started = Get-Date
     $deadline = $started.AddSeconds([int]$Cfg.Timeouts.InitSec)
     $lastStage = ''
+    $stalled = 0
+    $lostLooks = 0
     while ($true) {
         $hr = Invoke-StackHttp 'GET' ((Get-BackendUrl $Cfg) + '/api/v1/health') '' 8
         $room = Get-RoomInitState (ConvertFrom-JsonSafe $hr.Body)
-        $stage = Format-RoomStage $room
+        # 认这一趟的回执：头一回读到「开始时刻和上一趟不同」的那一份就记住它，之后只认它。
+        # $lost：这一趟的回执读不到——见过它、现在读到的不是它了；或者后端会写回执、也答应了这一趟，却一眼都没见到它
+        # （刚答应完就重启了）。同一个后端进程里回执不会自己消失，读不到就是后端重启过，或者被另一趟顶掉了。
+        #   reverted  报回了触发之前的那一份。进行中的回执和库内清理是同一笔提交的，库里还是上一趟的回执，就是清理没有提交。
+        #   missing   干脆不报回执了。多半也是清理没有提交（以前一次都没做过），但后端启动时没读出回执也是这个样子。
+        #   replaced  报的是没见过的另一趟：别处又触发了一次，或重启后读回的是更早的一趟。这一趟的结局说不准。
+        # 这一趟已经做完之后才读不到的不算丢：结局不会再变，照最后读到的那一份算。
+        $receipt = $room.Reinit
+        $lost = ''
+        $at = ''
+        if ($null -ne $receipt) { $at = [string]$receipt.StartedAt }
+        if (-not $mineStartedAt -and $at -and $at -ne $staleStartedAt) { $mineStartedAt = $at }
+        if (-not $at -or $at -ne $mineStartedAt) {
+            $receipt = $null
+            if ($room.Present -and ($mineStartedAt -or $expectReceipt)) {
+                if (-not $at) { $lost = 'missing' }
+                elseif ($at -eq $staleStartedAt) { $lost = 'reverted' }
+                else { $lost = 'replaced' }
+            }
+        }
+        if ($null -ne $receipt) {
+            $mineLast = $receipt
+        } elseif ($lost -and $null -ne $mineLast -and ($mineLast.State -eq 'succeeded' -or $mineLast.State -eq 'completed_at_startup')) {
+            $receipt = $mineLast
+            $lost = ''
+        }
+        $busy = ($room.Status -eq 'loading' -or $room.EdgeRecomputeInFlight)
+        $settled = (($room.Status -eq 'ready' -or $room.Status -eq 'degraded') -and -not $room.EdgeRecomputeInFlight)
+        # 走到哪一步：这一趟在跑（或后端重启后正在补齐它）时，回执里那一格是实时的，按它；否则按房间状态。
+        # 回执已经有结局、模型也不在忙（或者没有回执、模型已经落定）的时候不打：这时状态里那一格是上一回留下的词
+        # （complete、idle），不是重建的一步。
+        $receiptStage = ''
+        if ($null -ne $receipt -and ($receipt.State -eq 'running' -or $receipt.Completing)) { $receiptStage = [string]$receipt.Stage }
+        $stage = ''
+        if ($receiptStage) { $stage = Format-RoomStage $room $receiptStage }
+        elseif ($null -ne $receipt) { if ($busy) { $stage = Format-RoomStage $room } }
+        elseif (-not $settled) { $stage = Format-RoomStage $room }
         if ($stage -and $stage -ne $lastStage) {
             Say "  房间重建：$stage"
             $lastStage = $stage
         }
-        if ($room.ExplicitBlocked -or $room.Status -eq 'blocked') {
+        # 等模型落定再下结论：后端刚起来的那一会儿健康接口还读不全（落库的回执是在装载模型之前读回来的）。
+        # 落定之后连着三眼都读不到才算：多等几秒不碍事，误报一次「被中断」却会让人白跑一趟。
+        # 话按手里的证据说：最后一次读到这一趟时它已经清过库，就不能说「没有动」；只有报回上一趟回执的那种才说得死。
+        if ($lost -and $settled) { $lostLooks++ } else { $lostLooks = 0 }
+        if ($lostLooks -ge 3) {
+            if ($lost -eq 'replaced') {
+                Stop-Stack '房间模型重建的结局没法确认：后端现在报的是另一趟重建的回执，这一趟的读不到了（后端中途重启过，或者别处又触发了一次）。先运行 stack status 看房间模型现在的状态，要重建就再运行一次 stack rooms-rebuild。' 4
+            }
+            if ($null -ne $mineLast -and $mineLast.Cleared) {
+                Stop-Stack '房间模型重建被中断：后端中途重启了。这一趟已经清掉了旧的房间数据、还没有重建完，重启之后后端却报不出它的回执，补没补齐没法确认。请再运行一次 stack rooms-rebuild 把它做完。' 4
+            }
+            if ($lost -eq 'reverted') {
+                Stop-Stack '房间模型重建被中断：后端中途重启了，这一趟停在清掉旧数据之前（重启之后后端报的还是之前那一趟的回执），库里原有的房间数据没有动。要重建就再运行一次 stack rooms-rebuild。' 4
+            }
+            Stop-Stack '房间模型重建被中断：后端中途重启了，重启之后查不到这一趟的回执。回执是和清理旧数据一起写进库的，查不到通常说明清理没有提交、库里原有的房间数据没有动；后端启动时没读出回执也会这样，所以请再运行一次 stack rooms-rebuild 把它做完。' 4
+        }
+        # $open：这一趟的回执还没有结论。状态看着已经就绪（或被挡住）也接着等，等多久由下面的时限管。
+        $open = $false
+        if ($null -ne $receipt) {
+            if ($receipt.State -eq 'succeeded' -or $receipt.State -eq 'completed_at_startup') {
+                # 做完了。逐库重算的旗稍后才放下，等它放下再下结论；没有库没算成就落到下面原来的判断
+                if (-not $busy -and $receipt.LibrariesFailed -gt 0) { Stop-Stack (Format-RoomReinitFailure $receipt) 4 }
+            } elseif ($receipt.State -eq 'failed' -or $receipt.State -eq 'interrupted') {
+                if ($receipt.Completing -or ($receipt.State -eq 'interrupted' -and $room.Status -eq 'loading')) {
+                    # 后端中途重启了：模型装载、启动补齐都算还在做，补齐做完回执会改记成 completed_at_startup
+                    $stalled = 0
+                    $open = $true
+                } elseif ($receipt.State -eq 'interrupted' -and $receipt.Cleared -and -not $receipt.StartupAction -and $stalled -lt 3) {
+                    # 模型刚装好、补齐还没开张的那一下：多看几眼再下结论
+                    $stalled++
+                    $open = $true
+                } else {
+                    Stop-Stack (Format-RoomReinitFailure $receipt) 4
+                }
+            } else {
+                # running（或以后新加的状态）：接着等
+                $open = $true
+            }
+        }
+        if (-not $open -and ($room.ExplicitBlocked -or $room.Status -eq 'blocked')) {
             $why = [string]$room.Reason
             if (-not $why) { $why = '没有给出原因' }
             foreach ($p in @($room.Problems)) { if ($p) { Say "    · $p" 'Red' } }
             Stop-Stack "房间模型重建没有通过：$why" 4
         }
-        if (($room.Status -eq 'ready' -or $room.Status -eq 'degraded') -and -not $room.EdgeRecomputeInFlight) {
+        if ($settled -and -not $open -and -not $lost) {
             $gen = [string]$room.Generation
             if (-not $gen) { $gen = '（没有）' }
             Say "  ✓ 房间模型已就绪（房间数 $($room.Rooms)，面板 $($room.PanelsReady)/$($room.PanelsTotal)，代号 $gen）" 'Green'
+            if ($null -ne $receipt) {
+                $result = Format-RoomReinitResult $receipt
+                if ($result -and $receipt.State -eq 'completed_at_startup') { Say "    这一趟中途被中断，后端重启后已补齐：$result" }
+                elseif ($result) { Say "    这一趟：$result" }
+                if ($null -ne $receipt.Rooms -and $receipt.Rooms -eq 0) {
+                    $funnel = ''
+                    if ($receipt.Funnel) { $funnel = "（$($receipt.Funnel)）" }
+                    Say "  注意：没有符合规则的房间${funnel}。" 'Yellow'
+                }
+            }
             if ($room.Status -eq 'degraded') {
                 $probs = @($room.Problems | Where-Object { $_ }) -join '；'
                 if (-not $probs) { $probs = [string]$room.Reason }
@@ -4710,7 +5128,9 @@ function Invoke-RoomsRebuild($Cfg, $State) {
         if ((Get-Date) -ge $deadline) {
             $logHint = ''
             if ($State.ContainsKey('backend') -and $State['backend'].log) { $logHint = " 日志：$($State['backend'].log)。" }
-            Stop-Stack "等了 $($Cfg.Timeouts.InitSec) 秒，房间模型还没重建完（阶段 $($room.Phase)）。$logHint" 4
+            $stageNote = Format-RoomStage $room $receiptStage
+            if ($stageNote) { $stageNote = "（阶段 $stageNote）" }
+            Stop-Stack "等了 $($Cfg.Timeouts.InitSec) 秒，房间模型还没重建完${stageNote}。$logHint" 4
         }
         Start-Sleep -Seconds 2
     }
@@ -4822,7 +5242,23 @@ function Invoke-ShowConfig($Cfg) {
         Say '    以后端那份配置为底生成一次（库地址、账号、命名空间、项目照抄），以后不覆盖。入口另写的键：'
         Say "      server_release_ip = `"$((Get-BackendBindHost $Cfg) + ':' + $Cfg.RsServer.Port)`"      （它的监听地址）"
         Say "      aios_database_url = `"$(Get-BackendUrl $Cfg)`"      （后端的地址）"
-        Say '      ip、user、password、puhua_database_ip、puhua_database_user、puhua_database_password、plat_url = ""      （MySQL 和数据中心平台，留空）'
+        $hasRsExt = ($Cfg.RsServer.PlatUrl -or $Cfg.RsServer.PlatUkey -or $Cfg.RsServer.PuhuaDatabaseIp -or $Cfg.RsServer.PuhuaDatabaseUser -or $Cfg.RsServer.PuhuaDatabasePassword -or $Cfg.RsServer.MysqlIp -or $Cfg.RsServer.MysqlPort -or $Cfg.RsServer.MysqlUser -or $Cfg.RsServer.MysqlPassword)
+        if ($hasRsExt) {
+            $platUrlText = if ($Cfg.RsServer.PlatUrl) { "`"$($Cfg.RsServer.PlatUrl)`"" } else { '""' }
+            $platUkeyText = if ($Cfg.RsServer.PlatUkey) { '（已配置，不显示）' } else { '（未配置）' }
+            $phIpText = if ($Cfg.RsServer.PuhuaDatabaseIp) { "`"$($Cfg.RsServer.PuhuaDatabaseIp)`"" } else { '""' }
+            $phUserText = if ($Cfg.RsServer.PuhuaDatabaseUser) { "`"$($Cfg.RsServer.PuhuaDatabaseUser)`"" } else { '""' }
+            $phPassText = if ($Cfg.RsServer.PuhuaDatabasePassword) { '（已配置，不显示）' } else { '""' }
+            $myIpText = if ($Cfg.RsServer.MysqlIp) { "`"$($Cfg.RsServer.MysqlIp)`"" } else { '""' }
+            $myPortText = if ($Cfg.RsServer.MysqlPort) { "`"$($Cfg.RsServer.MysqlPort)`"" } else { '（照模板）' }
+            $myUserText = if ($Cfg.RsServer.MysqlUser) { "`"$($Cfg.RsServer.MysqlUser)`"" } else { '""' }
+            $myPassText = if ($Cfg.RsServer.MysqlPassword) { '（已配置，不显示）' } else { '""' }
+            Say "      plat_url = $platUrlText，plat_ukey = $platUkeyText"
+            Say "      puhua_database_ip = $phIpText，puhua_database_user = $phUserText，puhua_database_password = $phPassText"
+            Say "      ip = $myIpText，port = $myPortText，user = $myUserText，password = $myPassText"
+        } else {
+            Say '      ip、user、password、puhua_database_ip、puhua_database_user、puhua_database_password、plat_url = ""      （MySQL 和数据中心平台，留空）'
+        }
         Say "    运行文件从 $($Cfg.RsServer.TemplateDir) 拷进它的运行目录（resource\、assets\）。"
     }
     foreach ($name in (Get-ServiceNames $Cfg)) {
@@ -4884,7 +5320,9 @@ stack $script:StackVersion —— 读一份配置，把数据库、后端、rs-s
             做完之后核对房间归属是不是已经自动盖上。
               -AllowDegradedRooms  同 up：确认缺口无影响后继续
   rooms-rebuild
-            让后端重新计算房间参照模型，并等到就绪或报出失败。
+            重新初始化房间参照模型，并等到做完或报出失败。带「先清后建」的后端会先删掉库里全部房间数据和
+            房间缓存，再从设计文件全部重新生成（比只重算慢；期间不能生成模型），成败按它给的回执判：失败、
+            被中断、有库的房间关系没算成，都报失败并说出原因。更早的后端只重算，成败按房间状态判。
             已经有一次在跑时接着看进度。后端算不了房间（编译时没带房间特性）时说明原因并退出。
   smoke     冒烟，三层：
               第 0 层  各个服务在跑并通过检查；后端健康、读得到工程目录、库版本一致、必备数据已入库；

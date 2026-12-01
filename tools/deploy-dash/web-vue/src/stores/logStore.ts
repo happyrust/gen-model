@@ -6,8 +6,9 @@
 import { defineStore } from 'pinia';
 import { ref, shallowRef } from 'vue';
 import { sleep } from '../domain/core.js';
-import { LOG_ALL_SOURCES, LOG_KEEP, LOG_SRC_NAME, LOG_TAIL, logLv } from '../domain/status.js';
+import { LOG_ALL_SOURCES, LOG_KEEP, LOG_LV_WORD, LOG_SRC_NAME, LOG_TAIL, logLv, logText } from '../domain/status.js';
 import { api, isStale, type ApiError } from '../services/apiClient';
+import { copyText } from '../services/clipboard';
 import { useFleetStore } from './fleetStore';
 import { useStatusStore } from './statusStore';
 import { useUiStore } from './uiStore';
@@ -353,6 +354,29 @@ export const useLogStore = defineStore('log', () => {
     renderLogs(false);
   }
 
+  /** 复制当前筛选/搜索后可见的日志行 */
+  async function copyLogs(): Promise<void> {
+    const visible = rows.value.filter((ln) => !ln.gap);
+    if (!visible.length) {
+      ui.toast('当前没有可复制的日志', 'warn');
+      return;
+    }
+    const text = visible
+      .map((ln) => {
+        const lv = logLv(ln);
+        return [
+          ln.t || '',
+          logSource.value === 'all' ? nameOf(ln.src || '') : '',
+          (LOG_LV_WORD as Record<string, string>)[lv],
+          logText(ln, lv)
+        ].filter(Boolean).join(' ');
+      })
+      .join('\n');
+    const ok = await copyText(text);
+    if (ok) ui.toast(`已复制 ${visible.length} 行日志`, 'ok');
+    else ui.toast('复制不了：浏览器不让写剪贴板，请手动选中复制', 'warn');
+  }
+
   /** 切换目标时：旧目标的日志全部丢掉，页面回到「正在读取」 */
   function resetForTarget(): void {
     resetLogs();
@@ -363,7 +387,7 @@ export const useLogStore = defineStore('log', () => {
     logSource, logLevel, logPaused, logFollow, logUnseen,
     rows, empty, shownQuery, countText, countTip, renderSeq, focusSeq, bottomAsk, jumpShow, jumpLabel,
     bindView, renderLogs, onScroll, jumpBottom, onEnterOverview,
-    startPolling, stopPolling, resetLogs, setLogSource, focusLog, setLogLevel, togglePauseLog, clearLogs,
+    startPolling, stopPolling, resetLogs, setLogSource, focusLog, setLogLevel, togglePauseLog, clearLogs, copyLogs,
     resetForTarget
   };
 });

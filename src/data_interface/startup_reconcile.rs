@@ -417,7 +417,9 @@ async fn reconcile_model_coverage_at_startup_inner() -> StartupCoverage {
     {
         Ok(report) => {
             crate::data_interface::storage_upgrade::observe_startup(&report).await;
-            if !report.is_caught_up() {
+            if !report.is_caught_up()
+                && !crate::data_interface::storage_upgrade::is_fresh_database()
+            {
                 println!(
                     "数据库架构版本不匹配（库里 {} / 期望 {}）：请在运维面板或 POST /api/v1/storage-version/upgrade 升级，升级会清空并重新解析、生成以下库：{:?}",
                     report

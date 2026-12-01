@@ -18,7 +18,7 @@ use e3d_io::write::group::GpsetMember;
 use e3d_io::write::{self as e3d_write, SessionRequest, SpatialPolicy, Transaction};
 
 use super::group_write::{Create, Fill, MemberPosition, Skipped, Slot, Stage};
-use super::refno_route::to_refno;
+use super::refno_route::{refno_dbnum, to_refno};
 
 /// GPWL / GPSET / GPITEM 只在设计库里；模板文件和模板类型都按它取。
 const DESIGN_DB_TYPE: &str = "DESI";
@@ -129,6 +129,42 @@ fn stage_skipped(stage: &Stage, skipped: &[Skipped]) -> Vec<Skipped> {
         .collect()
 }
 
+/// 目标是隐含管段 `TUBI` 时返回它的 noun hash，否则 0。
+///
+/// 同库直接问已经打开的写事务。别的库用只读引擎看记录头，打不开或不是 `TUBI` 就当普通元素，
+/// 不让一次类型查询挡住成员写入。E3D 的 `putAtt` 只在目标 noun 是 `TUBI` 时写 `GPRFTY`。
+fn implied_tube_noun(
+    tx: &mut Transaction,
+    db_file: &impl Fn(u32) -> Option<PathBuf>,
+    stage_dbnum: u32,
+    target: RefU64,
+    target_ref: RefNo,
+) -> u32 {
+    let tubi = db1_hash("TUBI");
+    let noun = if refno_dbnum(target) == Some(stage_dbnum) {
+        tx.noun_of(target_ref).ok()
+    } else {
+        noun_in_other_db(db_file, target, target_ref)
+    };
+    match noun {
+        Some(hash) if hash == tubi => tubi,
+        _ => 0,
+    }
+}
+
+fn noun_in_other_db(
+    db_file: &impl Fn(u32) -> Option<PathBuf>,
+    target: RefU64,
+    target_ref: RefNo,
+) -> Option<u32> {
+    let path = db_file(refno_dbnum(target)?)?;
+    let mut engine = e3d_io::ReadOnlyEngine::open(&path).ok()?;
+    let view = engine.find_element(target_ref).ok()??;
+    e3d_io::record::element::ParsedElement::parse(&view.raw_bytes)
+        .ok()
+        .map(|parsed| parsed.noun_hash)
+}
+
 /// 一个库：跑完 creates，再跑 fills，提交。交回的 refno 已按提交报告的 `reminted` 换成落盘的
 /// 编号——提交时库若已被别的会话推进，新建元素会被改号。
 fn run_stage(
@@ -176,8 +212,10 @@ fn run_stage(
                 at,
             } => {
                 let gpset = container(*gpset, &minted).map_err(|e| fail(Some(*index), e))?;
+                let target_ref = to_refno(*target);
+                let gprfty = implied_tube_noun(&mut tx, db_file, stage.dbnum, *target, target_ref);
                 let member = tx
-                    .insert_gpset_member(gpset, to_refno(*target), position(*at))
+                    .insert_gpset_member_with_gprfty(gpset, target_ref, position(*at), gprfty)
                     .map_err(|e| fail(Some(*index), e.to_string()))?;
                 added.push((*index, member));
             }

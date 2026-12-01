@@ -6,8 +6,8 @@ use aios_core::shape::pdms_shape::PlantMesh;
 use aios_core::{RefnoEnum, get_inst_relate_keys, init_test_surreal};
 use anyhow::anyhow;
 use bevy_transform::prelude::Transform;
+use e3d_model::csg::Manifold;
 use glam::DMat4;
-use manifold_csg::Manifold;
 use nalgebra::Isometry;
 use parry3d::bounding_volume::Aabb;
 use std::collections::HashMap;
@@ -135,7 +135,7 @@ pub async fn apply_cata_neg_boolean_manifold(
                     let pos_manifold = match load_manifold(
                         &dir_clone,
                         &pos.id,
-                        pos.trans.compute_matrix().as_dmat4(),
+                        pos.trans.to_matrix().as_dmat4(),
                         false,
                     ) {
                         Ok(manifold) => manifold,
@@ -179,7 +179,7 @@ pub async fn apply_cata_neg_boolean_manifold(
                             }
                             continue;
                         };
-                        let m = neg_geo.trans.compute_matrix().as_dmat4();
+                        let m = neg_geo.trans.to_matrix().as_dmat4();
                         match load_manifold(&dir_clone, &neg_geo.id, m, true) {
                             Ok(manifold) => neg_manifolds.push(manifold),
                             // 少减一个负实体就是悄悄发一件少切了洞的几何，比整件
@@ -216,7 +216,9 @@ pub async fn apply_cata_neg_boolean_manifold(
                     {
                         let new_id = g.refno.hash_with_another_refno(bg[0]);
                         let final_manifold = subtract_negatives(pos_manifold, &neg_manifolds);
-                        let mesh = manifold_to_plant_mesh(&final_manifold);
+                        let mesh = crate::fast_model::mesh_coplanar_clean::clean_coplanar_mesh_if_enabled(
+                            manifold_to_plant_mesh(&final_manifold),
+                        );
                         // 与设计路径同一条 T025 门：差集为空不落盘、不写 inst_geo，
                         // 标记 bad_bool 出声，禁止空网格顶掉可见几何。
                         if mesh.indices.len() < 3 || mesh.vertices.len() < 3 {
@@ -387,7 +389,7 @@ pub async fn apply_insts_boolean_manifold_single(
                                     match load_manifold(
                                         &dir_clone,
                                         pos_id,
-                                        pos_t.compute_matrix().as_dmat4(),
+                                        pos_t.to_matrix().as_dmat4(),
                                         false,
                                     ) {
                                         Ok(manifold) => pos_manifolds.push(manifold),
@@ -438,7 +440,7 @@ pub async fn apply_insts_boolean_manifold_single(
                                     ));
                                     continue;
                                 };
-                                let inverse_mat = b.wt.compute_matrix().as_dmat4().inverse();
+                                let inverse_mat = b.wt.to_matrix().as_dmat4().inverse();
                                 let pos_manifold = if pos_manifolds.len() == 1 {
                                     pos_manifolds.pop().expect("len==1")
                                 } else {
@@ -478,8 +480,8 @@ pub async fn apply_insts_boolean_manifold_single(
                                             continue;
                                         };
                                         let m = inverse_mat
-                                            * neg_t.compute_matrix().as_dmat4()
-                                            * trans.compute_matrix().as_dmat4();
+                                            * neg_t.to_matrix().as_dmat4()
+                                            * trans.to_matrix().as_dmat4();
                                         let manifold = match load_manifold(&dir_clone, &id, m, true)
                                         {
                                             Ok(manifold) => manifold,
@@ -527,7 +529,9 @@ pub async fn apply_insts_boolean_manifold_single(
                                         subtract_negatives(pos_manifold, &neg_manifolds);
                                     #[cfg(feature = "debug_model")]
                                     dbg!(final_manifold.num_tri());
-                                    let mesh = manifold_to_plant_mesh(&final_manifold);
+                                    let mesh = crate::fast_model::mesh_coplanar_clean::clean_coplanar_mesh_if_enabled(
+                                        manifold_to_plant_mesh(&final_manifold),
+                                    );
                                     // T025 / ADR-029 决策 3：空差集是失败不是结果——不写盘、
                                     // 不覆盖 booled_id，标记 bad_bool 出声，禁止渲染端悄悄少件。
                                     if mesh.indices.len() < 3 || mesh.vertices.len() < 3 {
@@ -743,7 +747,7 @@ fn manifold_io_uses_the_staged_router_and_propagates_worker_failures() {
     );
     assert!(
         design.contains("subtract_negatives"),
-        "设计布尔必须走 manifold-csg 适配层"
+        "设计布尔必须走 `fast_model::manifold_csg` 适配层"
     );
     assert!(
         !design.contains("ManifoldRust") && !catalogue.contains("ManifoldRust"),

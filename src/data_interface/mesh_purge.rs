@@ -103,6 +103,10 @@ pub struct MeshPurgeReport {
     /// 随 L0 一起摘掉的显示用粗网格（`lod1-v1/{键}.mesh`）个数；`.none` 标记一并删但不计数。
     /// 粗网格借 L0 的名字，L0 没了它就是孤儿，不留。
     pub lod1_removed: usize,
+    /// 按引用计数回收掉的无引用 `.lines` 文件个数。
+    pub lines_removed: usize,
+    /// 仍有其他根在引用的共享 `.lines` 文件个数（保留未删）。
+    pub lines_in_use_kept: usize,
 }
 
 impl MeshPurgeReport {
@@ -115,8 +119,14 @@ impl MeshPurgeReport {
         if self.lod1_removed > 0 {
             note.push_str(&format!("、粗网格 {} 个", self.lod1_removed));
         }
+        if self.lines_removed > 0 {
+            note.push_str(&format!("、线框文件 {} 个", self.lines_removed));
+        }
         if self.in_use_kept > 0 {
             note.push_str(&format!("、别处还在用留下 {} 个", self.in_use_kept));
+        }
+        if self.lines_in_use_kept > 0 {
+            note.push_str(&format!("、共享线框留下 {} 个", self.lines_in_use_kept));
         }
         if self.absent > 0 {
             note.push_str(&format!("（另 {} 个本来就不在盘上）", self.absent));
@@ -466,6 +476,117 @@ pub(crate) fn remove_mesh_files_in(dir: &Path, ids: &BTreeSet<String>) -> MeshPu
         }
     }
     report
+}
+
+/// 收集子树范围引用的全部内容寻址 `.lines` 键（在删行/清投影之前调用）。
+pub(crate) async fn scope_line_ids(
+    refno: RefnoEnum,
+    include_durable: bool,
+) -> anyhow::Result<BTreeSet<String>> {
+    let root = crate::data_interface::generation_root::refno_to_e3d(refno);
+    let mut ids: BTreeSet<String> = ModelMemoryStore::global()
+        .lines_of_root(ProjectionScope::Current, root)
+        .into_iter()
+        .map(|line| line.line_id)
+        .filter(|id| crate::fast_model::e3d_mesh_store::is_valid_mesh_key(id))
+        .collect();
+    if include_durable {
+        ids.extend(
+            crate::fast_model::line_rows::durable_scope_line_ids(
+                &crate::data_interface::staging::active_data_db(),
+                root,
+            )
+            .await?,
+        );
+    }
+    Ok(ids)
+}
+
+/// 收集整库范围引用的全部内容寻址 `.lines` 键（在删行/清投影之前调用）。
+pub(crate) async fn dbnum_line_ids(
+    dbnum: u32,
+    include_durable: bool,
+) -> anyhow::Result<BTreeSet<String>> {
+    let mut ids: BTreeSet<String> = ModelMemoryStore::global()
+        .lines_of_dbnum(ProjectionScope::Current, dbnum)
+        .into_iter()
+        .map(|line| line.line_id)
+        .filter(|id| crate::fast_model::e3d_mesh_store::is_valid_mesh_key(id))
+        .collect();
+    if include_durable {
+        ids.extend(
+            crate::fast_model::line_rows::durable_dbnum_line_ids(
+                &crate::data_interface::staging::active_data_db(),
+                dbnum,
+            )
+            .await?,
+        );
+    }
+    Ok(ids)
+}
+
+/// 按引用计数回收不再被任何根引用的 `.lines` 文件：在产物行与投影清理**之后**调用，
+/// 仍被内存投影或持久表 `model_line` 引用的跨根共享 `.lines` 绝不误删。
+pub(crate) async fn purge_line_files(
+    db: &Surreal<Any>,
+    candidates: BTreeSet<String>,
+    include_durable: bool,
+) -> anyhow::Result<(usize, usize)> {
+    if candidates.is_empty() {
+        return Ok((0, 0));
+    }
+    let dir = crate::options::meshes_dir_for(&aios_core::get_db_option());
+    purge_line_files_in(
+        db,
+        &dir,
+        ModelMemoryStore::global(),
+        candidates,
+        include_durable,
+    )
+    .await
+}
+
+pub(crate) async fn purge_line_files_in(
+    db: &Surreal<Any>,
+    dir: &Path,
+    store: &ModelMemoryStore,
+    candidates: BTreeSet<String>,
+    include_durable: bool,
+) -> anyhow::Result<(usize, usize)> {
+    if candidates.is_empty() {
+        return Ok((0, 0));
+    }
+    let mut in_use = store.line_ids_in_use(ProjectionScope::Current, &candidates);
+    if include_durable {
+        let remaining: BTreeSet<String> = candidates.difference(&in_use).cloned().collect();
+        if !remaining.is_empty() {
+            in_use.extend(
+                crate::fast_model::line_rows::durable_line_ids_in_use(db, &remaining).await?,
+            );
+        }
+    }
+    let to_remove: Vec<String> = candidates.difference(&in_use).cloned().collect();
+    let kept = in_use.len();
+    let dir = dir.to_path_buf();
+    let removed = tokio::task::spawn_blocking(move || {
+        let mut count = 0usize;
+        for line_id in to_remove {
+            if !crate::fast_model::e3d_mesh_store::is_valid_mesh_key(&line_id) {
+                continue;
+            }
+            match std::fs::remove_file(dir.join(format!("{line_id}.lines"))) {
+                Ok(()) => count += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    log::warn!("[lines-purge] 清理 {line_id}.lines 失败: {error}");
+                }
+            }
+        }
+        count
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("line purge task failed: {error}"))?;
+    Ok((removed, kept))
 }
 
 #[cfg(test)]

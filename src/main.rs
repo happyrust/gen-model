@@ -36,7 +36,7 @@ use aios_database::data_interface::tidb_manager::AiosDBManager;
 use aios_database::fast_model::cal_model::{update_cal_bran_component, update_cal_equip};
 use aios_database::versioned_db::database::*;
 use aios_database::{run_app, run_cli};
-use bevy_reflect::List;
+use bevy_reflect::list::List;
 use chrono::{Datelike, Local, Timelike};
 use futures::StreamExt;
 use itertools::Itertools;

@@ -76,13 +76,7 @@ pub async fn define_embedded_functions_on(db: &Surreal<Any>) -> anyhow::Result<(
             .await
             .with_context(|| format!("灌入内置 {name} 失败（未送达持久层）"))?;
     }
-    // D11（ADR-010）：目录序里 hh 排在 hd 之后，同名 fn::room_code 被 hh 版覆盖。
-    // project_hd 构建加载完成后重放 hd 版，把覆盖再覆盖回来；project_hh 构建
-    // 无需处理——hh 本就是最后生效的那份。
-    #[cfg(feature = "project_hd")]
-    db.query(HD_ROOM_CODE)
-        .await
-        .context("重放内置 hd 版 fn::room_code 失败（未送达持久层）")?;
+    replay_hd_room_code_on(db).await?;
     println!(
         "已灌入内置 surreal 函数集（{} 个文件，编译期快照，覆盖同名旧版）",
         EMBEDDED_SURQL.len()
@@ -93,6 +87,23 @@ pub async fn define_embedded_functions_on(db: &Surreal<Any>) -> anyhow::Result<(
 /// [`define_embedded_functions_on`] 的进程主库（`SUL_DB`）入口。
 pub async fn define_embedded_functions() -> anyhow::Result<()> {
     define_embedded_functions_on(&aios_core::SUL_DB).await
+}
+
+/// D11（ADR-010）：目录序里 hh 排在 hd 之后，同名 `fn::room_code` 被 hh 版覆盖。
+/// project_hd 构建加载完成后重放 hd 版，把覆盖再覆盖回来；project_hh 构建
+/// 无需处理——hh 本就是最后生效的那份。
+///
+/// rs-server 每次起来也按目录序把它自己那份磁盘脚本整套灌一遍，后起的说了算：入口 stack
+/// 先起后端、再起 rs-server，库里留下的就是 hh 版。拿 `fn::room_code` 拼 id 的调用方
+/// （PBS 构件段）开跑前要自己再重放一次。
+pub async fn replay_hd_room_code_on(db: &Surreal<Any>) -> anyhow::Result<()> {
+    #[cfg(feature = "project_hd")]
+    db.query(HD_ROOM_CODE)
+        .await
+        .context("重放内置 hd 版 fn::room_code 失败（未送达持久层）")?;
+    #[cfg(not(feature = "project_hd"))]
+    let _ = db;
+    Ok(())
 }
 
 /// 内置灌入后核验：返回 [`MARQUEE_FUNCTIONS`] 里仍不存在的那些。空即健康。
@@ -229,6 +240,54 @@ mod tests {
                 "非 hd 构建的 room_code 应是 hh 版，实际: {room_code}"
             );
         }
+    }
+
+    /// rs-server 起来时按目录序把磁盘脚本整套重灌，hh 排在 hd 后面，库里留下 hh 版 `fn::room_code`。
+    /// 重放之后必须回到 hd 版：PBS 构件段按它拼「房间码 + 专业」找父节点，房间段建节点用的是 hd 口径，
+    /// hh 版的房间码不带厂房前缀（`R512` 对 `1RX-R512`），构件会全挂在不存在的父节点上。
+    #[cfg(feature = "project_hd")]
+    #[tokio::test]
+    async fn replaying_hd_room_code_undoes_a_directory_order_reload() {
+        use surrealdb::engine::any::connect;
+
+        let db = connect("mem://").await.expect("mem boots");
+        db.use_ns("test")
+            .use_db("embedded_surql_replay_hd")
+            .await
+            .expect("select fixture db");
+        for (name, text) in EMBEDDED_SURQL {
+            db.query(*text)
+                .await
+                .unwrap_or_else(|error| panic!("{name} 送达库: {error}"));
+        }
+        assert!(
+            room_code_definition_on(&db).await.contains("$uda_room"),
+            "按目录序整套灌完应是 hh 版（$uda_room 是 hh 独有标记）"
+        );
+
+        replay_hd_room_code_on(&db).await.expect("replay reaches db");
+
+        let room_code = room_code_definition_on(&db).await;
+        assert!(
+            room_code.contains("single_room_code") && !room_code.contains("$uda_room"),
+            "重放之后应是 hd 版，实际: {room_code}"
+        );
+    }
+
+    async fn room_code_definition_on(db: &Surreal<Any>) -> String {
+        let mut response = db
+            .query("INFO FOR DB;")
+            .await
+            .expect("info reaches db")
+            .check()
+            .expect("info statement");
+        let info: Option<serde_json::Value> = response.take(0).expect("decode info");
+        info.as_ref()
+            .and_then(|v| v.get("functions"))
+            .and_then(|f| f.get("room_code"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string()
     }
 
     /// hd 版 `fn::room_code` 对挂着 `room_relate` 边的构件必须回出「前缀-房间号」。
