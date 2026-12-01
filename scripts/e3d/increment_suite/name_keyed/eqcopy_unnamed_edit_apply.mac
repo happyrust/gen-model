@@ -1,0 +1,28 @@
+-- 登记: 名称口径用例 7a 第 2 腿（变更类型 CT-A4；方案 §9.1） | 语义: 链 create/equi_copy_apply.mac → 本文件 → create/equi_copy_restore.mac 的中间一腿：
+--   改复制出来的设备 EQ-COPY 下第一个 BOX（COPY 带过来的子件都没有名字）的 XLEN
+-- expected_net: modified | restore 搭档: create/equi_copy_restore.mac（删掉整台 EQ-COPY）
+-- 预期名称口径（本腿前→后）: 只有 /AIOS-SUITE-EQ-COPY 一行修改，摘要指到第几个成员（XLEN）；成员不出行。
+--   第 1 腿（equi_copy_apply 前→后）：/AIOS-SUITE-EQ-COPY 一行新增，成员不出行、计入 skipped.unnamed。
+-- 首跑时看日志里第 1 腿的 `Q MEMB` 与本腿的 `Q NAME`，确认复制出来的成员确实没有名字（方案 §9.1 用例 7a 的前提）。
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-NK-EQCOPY-UNNAMED-EDIT-APPLY-ALIVE
+/AIOS-SUITE-EQ-COPY
+Q REF
+Q NAME
+Q MEMB
+!mm = !!CE.MEMBERS
+!done = 0
+DO !b VALUES !mm
+  !!CE = !b
+  IF (!!CE.TYPE EQ 'BOX' AND !done EQ 0) THEN
+    !done = 1
+    Q REF
+    Q NAME
+    Q XLEN
+    XLEN 1234
+    Q XLEN
+  ENDIF
+ENDDO
+SAVEWORK 'AIOS suite name_keyed/eqcopy_unnamed_edit apply: first unnamed BOX of EQ-COPY XLEN 1234'
+$P SUITE-NK-EQCOPY-UNNAMED-EDIT-APPLY-DONE
+ALPHA LOG END
