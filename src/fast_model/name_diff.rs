@@ -316,6 +316,7 @@ pub struct AncestorReadRule {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ViaRefReadRule {
     pub ref_attr: String,
+    pub source_nouns: Vec<String>,
     pub target_ancestor_noun: Option<String>,
     pub target_attr: String,
 }
@@ -361,6 +362,20 @@ impl PureMetadata {
     /// 并把清单声明的「从上级读」「经引用读」纳入比较。
     pub fn manifest() -> Self {
         let file = datacenter_read_set_file();
+        let nouns_by_attr: HashMap<String, Vec<String>> = file
+            .entries
+            .iter()
+            .map(|entry| {
+                (
+                    normalize_manifest_attr(&entry.attribute),
+                    entry
+                        .nouns
+                        .iter()
+                        .map(|n| n.trim().to_ascii_uppercase())
+                        .collect(),
+                )
+            })
+            .collect();
         let mut ancestor_rules = BTreeSet::new();
         let mut via_ref_rules = BTreeSet::new();
         for entry in &file.entries {
@@ -379,10 +394,17 @@ impl PureMetadata {
                         }
                     }
                     DatacenterReadAccess::ViaRef { ref_attr } => {
-                        // 直接引用目标的 NAME 已由 D23 `describe_target` 比较。
-                        if attr_norm != "NAME" {
+                        let ref_norm = normalize_manifest_attr(ref_attr);
+                        // 标准引用属性的 NAME 在缩小候选时靠反向表跟踪，已在 D23 `describe_target` 比较；
+                        // 自定义 UDA 引用（如 :NphsAsr）无反向表，需保留 NAME 规则供候选回退判定。
+                        if attr_norm != "NAME" || ref_norm.starts_with(':') {
+                            let source_nouns = nouns_by_attr
+                                .get(&ref_norm)
+                                .cloned()
+                                .unwrap_or_default();
                             via_ref_rules.insert(ViaRefReadRule {
-                                ref_attr: normalize_manifest_attr(ref_attr),
+                                ref_attr: ref_norm,
+                                source_nouns,
                                 target_ancestor_noun: None,
                                 target_attr: attr_norm.clone(),
                             });
@@ -392,8 +414,14 @@ impl PureMetadata {
                         ref_attr,
                         ancestor_noun,
                     } => {
+                        let ref_norm = normalize_manifest_attr(ref_attr);
+                        let source_nouns = nouns_by_attr
+                            .get(&ref_norm)
+                            .cloned()
+                            .unwrap_or_default();
                         via_ref_rules.insert(ViaRefReadRule {
-                            ref_attr: normalize_manifest_attr(ref_attr),
+                            ref_attr: ref_norm,
+                            source_nouns,
                             target_ancestor_noun: Some(ancestor_noun.trim().to_ascii_uppercase()),
                             target_attr: attr_norm.clone(),
                         });
@@ -885,7 +913,6 @@ impl Reader<'_, '_> {
     fn record_via_ref_rules(
         &self,
         path: &str,
-        ref_key: &str,
         idx: usize,
         hop: usize,
         cur: Key,
@@ -898,13 +925,16 @@ impl Reader<'_, '_> {
             if hop > 0 && rule.target_ancestor_noun.is_none() {
                 continue;
             }
+            if rule.target_ancestor_noun.is_none() && rule.target_attr.eq_ignore_ascii_case("NAME") {
+                continue;
+            }
             match &rule.target_ancestor_noun {
                 None => {
                     let val = self.read_single_attr_cached(cur, &rule.target_attr, cache)?;
                     out.insert(
                         (
                             path.to_string(),
-                            ref_key.to_string(),
+                            rule.ref_attr.clone(),
                             idx,
                             hop,
                             String::new(),
@@ -931,7 +961,7 @@ impl Reader<'_, '_> {
                     out.insert(
                         (
                             path.to_string(),
-                            ref_key.to_string(),
+                            rule.ref_attr.clone(),
                             idx,
                             hop,
                             anc_noun.clone(),
@@ -1063,7 +1093,7 @@ impl Reader<'_, '_> {
                             );
                         }
                         self.record_via_ref_rules(
-                            path, &ref_key, idx, hop, cur, &cur_label, &rules, cache, out,
+                            path, idx, hop, cur, &cur_label, &rules, cache, out,
                         )?;
                         self.record_href_valves(path, idx, hop, cur, &cur_label, out)?;
                         match self.next_href_target(cur, cache)? {
@@ -1076,7 +1106,7 @@ impl Reader<'_, '_> {
                 } else {
                     let target_label = self.describe_target(target);
                     self.record_via_ref_rules(
-                        path, &ref_key, idx, 0, target, &target_label, &rules, cache, out,
+                        path, idx, 0, target, &target_label, &rules, cache, out,
                     )?;
                 }
             }
@@ -1688,6 +1718,18 @@ fn candidate_may_affect_unindexed_uda_rule(
     candidates: &[Key],
     rule: &ViaRefReadRule,
 ) -> bool {
+    if !rule.source_nouns.is_empty() {
+        let has_source = [a, b].into_iter().any(|ctx| {
+            ctx.side.index.iter().any(|(_, hdr)| {
+                rule.source_nouns
+                    .iter()
+                    .any(|noun| hdr.noun.eq_ignore_ascii_case(noun))
+            })
+        });
+        if !has_source {
+            return false;
+        }
+    }
     for candidate in candidates {
         let old = a.header(*candidate);
         let new = b.header(*candidate);
@@ -1727,6 +1769,16 @@ fn candidate_may_affect_unindexed_uda_rule(
                         (Err(_), _) | (_, Err(_)) => return true,
                         _ => {}
                     }
+                }
+            }
+            None if rule.target_attr.eq_ignore_ascii_case("NAME") => {
+                let target_desc_changed = match (old, new) {
+                    (Some(o), Some(n)) => o.name != n.name || o.owner != n.owner,
+                    (None, None) => false,
+                    _ => true,
+                };
+                if target_desc_changed {
+                    return true;
                 }
             }
             None => {

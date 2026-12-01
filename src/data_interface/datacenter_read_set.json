@@ -1469,6 +1469,21 @@
         {
           "kind": "via_ref_ancestor",
           "ref_attr": "HREF",
+          "ancestor_noun": "BRAN"
+        },
+        {
+          "kind": "via_ref_ancestor",
+          "ref_attr": "TREF",
+          "ancestor_noun": "BRAN"
+        },
+        {
+          "kind": "via_ref_ancestor",
+          "ref_attr": "HREF",
+          "ancestor_noun": "EQUI"
+        },
+        {
+          "kind": "via_ref_ancestor",
+          "ref_attr": "TREF",
           "ancestor_noun": "EQUI"
         },
         {
