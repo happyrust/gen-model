@@ -26,7 +26,7 @@ async function runPreview(): Promise<void> {
 <template>
   <ModalFrame id="mr-import-modal" labelledby="mr-import-title" describedby="mr-import-desc" size="modal-lg" @close="store.closeImport()">
     <div class="modal-head">
-      <h2 id="mr-import-title">{{ store.importKind === 'excel' ? '导入布置密码本 (.xlsx)' : '导入公称直径对照表 (.txt)' }}</h2>
+      <h2 id="mr-import-title">{{ store.importKind === 'excel' ? '导入布置密码本 (.xlsx)' : store.importKind === 'dq' ? '导入电气大宗材料表 (.xls / .xlsx)' : '导入公称直径对照表 (.txt)' }}</h2>
     </div>
     <div class="modal-body">
       <p id="mr-import-desc" class="modal-desc">
@@ -34,8 +34,8 @@ async function runPreview(): Promise<void> {
       </p>
       <div class="mr-form">
         <div class="mr-field mr-bar-grow">
-          <label for="mr-import-file">{{ store.importKind === 'excel' ? '选择 Excel 文件 (.xlsx / .xls)' : '选择文本文件 (.txt)' }}</label>
-          <input id="mr-import-file" type="file" :accept="store.importKind === 'excel' ? '.xlsx,.xls' : '.txt'" @change="onFileChange">
+          <label for="mr-import-file">{{ store.importKind === 'dn' ? '选择文本文件 (.txt)' : store.importKind === 'dq' ? '选择 Excel 文件 (.xls / .xlsx)' : '选择 Excel 文件 (.xlsx)' }}</label>
+          <input id="mr-import-file" type="file" :accept="store.importKind === 'dn' ? '.txt' : store.importKind === 'dq' ? '.xls,.xlsx' : '.xlsx'" @change="onFileChange">
         </div>
         <div class="mr-field">
           <label for="mr-import-strategy">导入策略</label>
@@ -56,6 +56,9 @@ async function runPreview(): Promise<void> {
           <span class="tag-pill">类目：{{ store.importPreview.classCount }}</span>
           <span class="tag-pill">属性：{{ store.importPreview.attrCount }}</span>
           <span class="tag-pill">口径：{{ store.importPreview.dnCount }}</span>
+          <span v-if="(store.importPreview.dqMaterialCount ?? 0) > 0 || store.importKind === 'dq'" class="tag-pill">电气材料：{{ store.importPreview.dqMaterialCount ?? 0 }}</span>
+          <span v-if="(store.importPreview.dqEmptyCodeCount ?? 0) > 0" class="tag-pill">空物项码：{{ store.importPreview.dqEmptyCodeCount }}</span>
+          <span v-if="(store.importPreview.dqExprCountRows ?? 0) > 0" class="tag-pill">表达式数量：{{ store.importPreview.dqExprCountRows }}</span>
           <span class="tag-pill">跳过行：{{ store.importPreview.skippedRows.length }}</span>
           <span class="tag-pill">告警：{{ store.importPreview.warnings.length }}</span>
         </div>

@@ -4,6 +4,7 @@ import AppIcon from '../../components/icons/AppIcon.vue';
 import { useMetaRulesStore } from '../../stores/metaRulesStore';
 import { useUiStore } from '../../stores/uiStore';
 import ClassMappingTable from './ClassMappingTable.vue';
+import DqMaterialTable from './DqMaterialTable.vue';
 import NominalDiameterTable from './NominalDiameterTable.vue';
 import RevisionDrawer from './RevisionDrawer.vue';
 import RuleSetBar from './RuleSetBar.vue';
@@ -20,11 +21,13 @@ const store = useMetaRulesStore();
         <nav class="seg-tabs" aria-label="元数据规则分区">
           <button id="mr-tab-codebook" type="button" class="seg-btn" :class="{ active: store.activeTab === 'codebook' }" @click="store.activeTab = 'codebook'">密码本类目与属性</button>
           <button id="mr-tab-dn" type="button" class="seg-btn" :class="{ active: store.activeTab === 'dn' }" @click="store.activeTab = 'dn'">公称直径对照</button>
+          <button id="mr-tab-dq" type="button" class="seg-btn" :class="{ active: store.activeTab === 'dq' }" @click="store.activeTab = 'dq'">电气大宗材料</button>
         </nav>
       </div>
       <div class="card-tools">
         <button id="btn-mr-import-excel" type="button" class="btn-sm" :disabled="!store.selectedSetId" @click="store.openImport('excel')">导入 Excel…</button>
         <button id="btn-mr-import-dn" type="button" class="btn-sm" :disabled="!store.selectedSetId" @click="store.openImport('dn')">导入公称直径…</button>
+        <button id="btn-mr-import-dq" type="button" class="btn-sm" :disabled="!store.selectedSetId" @click="store.openImport('dq')">导入电气材料…</button>
         <button id="btn-mr-copy-site" type="button" class="btn-sm" @click="store.openCopyFromSite()">从其他站点复制…</button>
         <button id="btn-mr-revisions" type="button" class="btn-sm" :disabled="!store.selectedSetId" @click="store.openRevisions()">版本历史</button>
         <button id="btn-mr-refresh" type="button" class="btn-sm ghost icon-only" aria-label="刷新" data-tip="重新读取当前站点的规则库与绑定状态" @click="store.loadState()"><AppIcon name="restart" cls="sm" /></button>
@@ -39,7 +42,8 @@ const store = useMetaRulesStore();
     <RuleSetBar />
 
     <ClassMappingTable v-if="store.activeTab === 'codebook'" />
-    <NominalDiameterTable v-else />
+    <NominalDiameterTable v-else-if="store.activeTab === 'dn'" />
+    <DqMaterialTable v-else />
 
     <RevisionDrawer />
   </section>

@@ -298,10 +298,17 @@ Check '元数据规则：克隆新建规则库成功' ($mrCreated.s -eq 201 -and
 if ($mrSetId) {
     $mrCls = Call PUT "/v1/meta-rules/sets/$mrSetId/classes/PUMP" '{"internalName":"泵","datacenterCode":"PE_PUMP","datacenterName":"泵","idePreSym":"equals","expectedRevision":1}'
     $mrDn = Call PUT "/v1/meta-rules/sets/$mrSetId/nominal-diameters" '{"dnIn":"6","dnMm":"150","preferReverse":true,"expectedRevision":2}'
+    $mrDqPut = Call PUT "/v1/meta-rules/sets/$mrSetId/dq-materials/dq-wc-1" '{"catrName":"/WC-CATR","code":"C9001","name":"测试螺栓","unit":"套","count":"2","level":"QA2","expectedRevision":3}'
+    $mrDqList = Call GET "/v1/meta-rules/sets/$mrSetId/dq-materials?q=C9001"
+    $mrDqListJ = try { $mrDqList.c | ConvertFrom-Json } catch { $null }
+    $mrDqDel = Call DELETE "/v1/meta-rules/sets/$mrSetId/dq-materials/dq-wc-1?expected_revision=4"
+    $mrDqPrevHeaders = @{ 'X-Client' = 'deploy-dash-tests\webcheck'; 'Authorization' = "Bearer $tok" }
+    $mrDqPrevResp = Invoke-WebRequest -Method PUT -Uri "$base/v1/meta-rules/sets/$mrSetId/import-dq-material?mode=preview" -Headers $mrDqPrevHeaders -Body ([byte[]](0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1)) -ContentType 'application/octet-stream' -UseBasicParsing -TimeoutSec 15 -SkipHttpErrorCheck
+    $mrDqPrevJ = try { $mrDqPrevResp.Content | ConvertFrom-Json } catch { $null }
     $mrClasses = Call GET "/v1/meta-rules/sets/$mrSetId/classes?q=PUMP"
     $mrClassesJ = try { $mrClasses.c | ConvertFrom-Json } catch { $null }
     $mrDel = Call DELETE "/v1/meta-rules/sets/$mrSetId"
-    Check '元数据规则：类目与公称直径增删改查生效' ($mrCls.s -eq 200 -and $mrDn.s -eq 200 -and $mrClasses.s -eq 200 -and @($mrClassesJ.items).Count -eq 1 -and $mrDel.s -eq 200) "cls=$($mrCls.s) dn=$($mrDn.s) del=$($mrDel.s)"
+    Check '元数据规则：类目、公称直径与电气大宗材料增删改查及导入预览生效' ($mrCls.s -eq 200 -and $mrDn.s -eq 200 -and $mrDqPut.s -eq 200 -and $mrDqList.s -eq 200 -and @($mrDqListJ.items).Count -eq 1 -and $mrDqDel.s -eq 200 -and [int]$mrDqPrevResp.StatusCode -eq 200 -and [int]$mrDqPrevJ.report.dqMaterialCount -ge 1 -and $mrClasses.s -eq 200 -and @($mrClassesJ.items).Count -eq 1 -and $mrDel.s -eq 200) "cls=$($mrCls.s) dn=$($mrDn.s) dqPut=$($mrDqPut.s) dqDel=$($mrDqDel.s) dqPrev=$([int]$mrDqPrevResp.StatusCode) del=$($mrDel.s)"
 }
 
 if ($sitePath) {
