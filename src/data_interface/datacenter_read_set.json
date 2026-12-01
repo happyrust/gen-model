@@ -220,15 +220,22 @@
         "HANG",
         "SCTN",
         "STRU",
-        "SUPPO"
+        "SUPPO",
+        "ZONE"
       ],
       "access": [
         {
           "kind": "from_ancestor",
           "ancestor_noun": "ZONE"
+        },
+        {
+          "kind": "via_ref_ancestor",
+          "ref_attr": "HREF",
+          "ancestor_noun": "ZONE"
         }
       ],
       "sources": [
+        "aios_core:src/material/mod.rs",
         "src/datacenter/dq_query.rs"
       ]
     },
@@ -240,6 +247,7 @@
         "GENSEC",
         "HANG",
         "SCTN",
+        "SITE",
         "STRU",
         "SUPPO"
       ],
@@ -247,9 +255,15 @@
         {
           "kind": "from_ancestor",
           "ancestor_noun": "SITE"
+        },
+        {
+          "kind": "via_ref_ancestor",
+          "ref_attr": "HREF",
+          "ancestor_noun": "SITE"
         }
       ],
       "sources": [
+        "aios_core:src/material/mod.rs",
         "src/datacenter/dq_query.rs"
       ]
     },
@@ -545,8 +559,14 @@
           "ancestor_noun": "ZONE"
         },
         {
-          "kind": "via_ref",
-          "ref_attr": "CREF"
+          "kind": "via_ref_ancestor",
+          "ref_attr": ":NphsAsr",
+          "ancestor_noun": "ZONE"
+        },
+        {
+          "kind": "via_ref_ancestor",
+          "ref_attr": "CREF",
+          "ancestor_noun": "ZONE"
         }
       ],
       "sources": [
@@ -1404,6 +1424,10 @@
         },
         {
           "kind": "via_ref",
+          "ref_attr": ":NphsAsr"
+        },
+        {
+          "kind": "via_ref",
           "ref_attr": "CATR"
         },
         {
@@ -1441,6 +1465,26 @@
         {
           "kind": "via_ref",
           "ref_attr": "TSPE"
+        },
+        {
+          "kind": "via_ref_ancestor",
+          "ref_attr": "HREF",
+          "ancestor_noun": "EQUI"
+        },
+        {
+          "kind": "via_ref_ancestor",
+          "ref_attr": "HREF",
+          "ancestor_noun": "PIPE"
+        },
+        {
+          "kind": "via_ref_ancestor",
+          "ref_attr": "HREF",
+          "ancestor_noun": "SITE"
+        },
+        {
+          "kind": "via_ref_ancestor",
+          "ref_attr": "CREF",
+          "ancestor_noun": "ZONE"
         }
       ],
       "sources": [

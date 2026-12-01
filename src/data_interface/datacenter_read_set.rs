@@ -44,8 +44,16 @@ pub struct DatacenterReadEntry {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DatacenterReadAccess {
     Direct,
-    FromAncestor { ancestor_noun: String },
-    ViaRef { ref_attr: String },
+    FromAncestor {
+        ancestor_noun: String,
+    },
+    ViaRef {
+        ref_attr: String,
+    },
+    ViaRefAncestor {
+        ref_attr: String,
+        ancestor_noun: String,
+    },
 }
 
 /// 嵌入的 `datacenter_read_set.json`（来自 rs-server），懒解析一次。
@@ -190,6 +198,23 @@ mod tests {
             "NAME", "SPRE", "LSTU", "HSTU", "ISPE", "TSPE", "CATR", "CREF", "HREF", "TREF",
         ] {
             assert!(!pure.contains(attr), "{attr} must stay substantive");
+        }
+
+        let bzbm = file
+            .entries
+            .iter()
+            .find(|entry| entry.attribute == ":ZD_BZBM")
+            .expect(":ZD_BZBM entry");
+        for expected_ref in ["CREF", ":NphsAsr"] {
+            assert!(
+                bzbm.access.iter().any(|acc| matches!(
+                    acc,
+                    DatacenterReadAccess::ViaRefAncestor { ref_attr, ancestor_noun }
+                    if ref_attr == expected_ref && ancestor_noun == "ZONE"
+                )),
+                ":ZD_BZBM must record via_ref_ancestor({expected_ref}, ZONE): {:?}",
+                bzbm.access
+            );
         }
     }
 }
