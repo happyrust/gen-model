@@ -1,0 +1,28 @@
+-- 登记: 名称口径用例 7b（变更类型 CT-S1；方案 §9.1） | 语义: 在 ZONE 下新建一台不起名的设备（带一个 BOX），用 DESC 标记好找回
+-- expected_net: cancelled（由 restore 删掉） | restore 搭档: name_keyed/equi_unnamed_new_restore.mac
+-- ★ 故意违反套件的命名纪律（setup_8000.mac 文件头）：本用例要的就是没有名字的交付单元。restore 必须跑，否则 RVM 真值比对会撞上它。
+-- 预期名称口径: 结果里完全没有这台设备（没有行、没有单元汇总），只计入 skipped.unnamed_units；rs-server 对它的做法与改动前相同。
+-- 幂等：先删掉上一次没还原留下的同标记设备。
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-NK-EQUI-UNNAMED-NEW-APPLY-ALIVE
+/AIOS-SUITE-8000-Z
+Q REF
+Q NAME
+VAR !left COLLECT ALL EQUIPMENT WITH (DESC EQ 'AIOS name-keyed 7b') FOR CE
+DO !e VALUES !left
+  !!CE = !e.dbref()
+  DELETE EQUI
+ENDDO
+/AIOS-SUITE-8000-Z
+NEW EQUIPMENT
+DESC 'AIOS name-keyed 7b'
+POS E 102000 N 20000 U 0
+Q REF
+Q NAME
+NEW BOX XLEN 500 YLEN 500 ZLEN 500
+Q REF
+Q NAME
+Q OWNE
+SAVEWORK 'AIOS suite name_keyed/equi_unnamed_new apply: unnamed EQUI created'
+$P SUITE-NK-EQUI-UNNAMED-NEW-APPLY-DONE
+ALPHA LOG END

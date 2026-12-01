@@ -1,0 +1,17 @@
+-- 登记: 名称口径用例 6（变更类型 CT-A1；方案 §9.1、#136） | 语义: 只改 EQ-A 的 FUNC（setup 基线没有设过）
+-- expected_net: modified | restore 搭档: name_keyed/eqa_func_restore.mac
+-- 预期名称口径: 提资读取清单到位、且清单里提资不读 FUNC 时，没有任何行变成修改（纯元数据，#136）；清单到位之前只认 CACHID / SPAMAP，EQ-A 判修改（#133）。
+--   对照组：attr/desc_apply.mac 改的是 DESC，任何时候都判修改。
+-- 预期 gen-model（按 refno）: 任务 succeeded、交付单元 0（元数据门 metadata_only）。
+-- 句法：`FUNC '…'` 照 meta/func_purp_apply.mac（T3，macro_ok）。
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-NK-EQA-FUNC-APPLY-ALIVE
+/AIOS-SUITE-EQ-A
+Q REF
+Q NAME
+Q FUNC
+FUNC 'AIOS name-keyed func changed'
+Q FUNC
+SAVEWORK 'AIOS suite name_keyed/eqa_func apply: EQ-A FUNC changed'
+$P SUITE-NK-EQA-FUNC-APPLY-DONE
+ALPHA LOG END
