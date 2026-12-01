@@ -1,0 +1,1944 @@
+{
+  "schema_version": 1,
+  "source_repo": "happyrust/rs-server",
+  "source_path": "data/datacenter_read_set.json",
+  "source_commit": "bea9fdd7a5bfc34ce03e90237590a010469f29dc",
+  "aios_core_rev": "4567fc038de8310413a60d9797a2a039ca71c1c0",
+  "generator": "scripts/gen_datacenter_read_set.py",
+  "scanned_sources": [
+    "resource/surreal/common.surql",
+    "resource/surreal/fn_query_room_code.surql",
+    "resource/surreal/fn_query_room_code_hh.surql",
+    "resource/surreal/fn_query_room_height.surql",
+    "resource/surreal/get_room_nodes.surql",
+    "resource/surreal/gy_common.surql",
+    "resource/surreal/init_status.surql",
+    "resource/surreal/material_common.surql",
+    "src/datacenter/code_book.rs",
+    "src/datacenter/data_center.rs",
+    "src/datacenter/delete_key.rs",
+    "src/datacenter/delete_query.rs",
+    "src/datacenter/dq.rs",
+    "src/datacenter/dq_bran.rs",
+    "src/datacenter/dq_fixing.rs",
+    "src/datacenter/dq_query.rs",
+    "src/datacenter/draft.rs",
+    "src/datacenter/gy.rs",
+    "src/datacenter/gy_excel.rs",
+    "src/datacenter/gy_fixing.rs",
+    "src/datacenter/hhg/equi.rs",
+    "src/datacenter/hhg/excel.rs",
+    "src/datacenter/hhg/gy_excel.rs",
+    "src/datacenter/hhg/mod.rs",
+    "src/datacenter/hhg/yk_hh.rs",
+    "src/datacenter/increment.rs",
+    "src/datacenter/live.rs",
+    "src/datacenter/mod.rs",
+    "src/datacenter/name_keyed.rs",
+    "src/datacenter/nominal_diameter.rs",
+    "src/datacenter/plat_auth.rs",
+    "src/datacenter/preview.rs",
+    "src/datacenter/publish_state.rs",
+    "src/datacenter/query.rs",
+    "src/datacenter/read_excel.rs",
+    "src/datacenter/receipt_migration.rs",
+    "src/datacenter/tf.rs",
+    "src/datacenter/yk.rs",
+    "src/datacenter/yk_fixing.rs",
+    "src/handle_api/heat_dissipation.rs"
+  ],
+  "names": [
+    "AEXCES",
+    "ANGL",
+    "ANSW",
+    "ARRI",
+    "ATTY",
+    "BLRF",
+    "BSPE",
+    "CATR",
+    "CREF",
+    "DESC",
+    "DESP",
+    "DETR",
+    "GTYP",
+    "HBOR",
+    "HEIG",
+    "HPOS",
+    "HREF",
+    "HSTU",
+    "ISPE",
+    "LEAV",
+    "LSTU",
+    "MATX",
+    "MAXA",
+    "NAME",
+    "ORI",
+    "PARA",
+    "POS",
+    "POSE",
+    "POSS",
+    "PSPE",
+    "RADI",
+    "RTEX",
+    "SPRE",
+    "STEX",
+    "TEMP",
+    "TPOS",
+    "TREF",
+    "TSPE",
+    "TYPE",
+    "TYPEX",
+    "WELDTY",
+    "WLDN",
+    "WLDP",
+    "XTEX",
+    "YTEX"
+  ],
+  "udas": [
+    ":3D_SJJD",
+    ":AQDJ",
+    ":BPENCODEID",
+    ":BoltStatis",
+    ":CNPEdivco",
+    ":CNPEspco",
+    ":GuideVane",
+    ":H-FLOWDIRECTION",
+    ":H-Flow-volume",
+    ":H-SECTCODE",
+    ":ItemCode",
+    ":JGOBJBASE",
+    ":KZDJ",
+    ":NT-AcceSpe",
+    ":NT-HvacNO",
+    ":NT-section-steel-bolt",
+    ":NphsAsr",
+    ":QACLASS",
+    ":ROOM",
+    ":ROOM_NO",
+    ":SUPP_ADLONGTH",
+    ":Strengthen",
+    ":ZBDJ",
+    ":ZD_BZBM",
+    ":ZD_GCDH",
+    ":ZD_HFLX",
+    ":ZD_JCXS",
+    ":ZD_JZBH",
+    ":ZD_KZLB",
+    ":ZD_LXBG",
+    ":ZD_NBBM",
+    ":ZD_SJRY",
+    ":ZD_SPCL",
+    ":ZD_TSSM",
+    ":ZD_WJBM",
+    ":ZD_WLDN",
+    ":ZD_YBSB",
+    ":ZD_ZJGN",
+    ":ZD_ZJLX",
+    ":ZD_ZXHM",
+    ":ZD_ZYJC",
+    ":tzdesc"
+  ],
+  "entries": [
+    {
+      "attribute": ":3D_SJJD",
+      "nouns": [
+        "BRAN",
+        "EQUI",
+        "GENSEC",
+        "SCTN",
+        "STRU",
+        "SUPPO"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/dq.rs"
+      ]
+    },
+    {
+      "attribute": ":AQDJ",
+      "nouns": [
+        "INST",
+        "VALV"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/hhg/yk_hh.rs"
+      ]
+    },
+    {
+      "attribute": ":BPENCODEID",
+      "nouns": [
+        "BRAN",
+        "EQUI",
+        "GENSEC",
+        "HANG",
+        "PIPE",
+        "SCTN",
+        "STRU",
+        "SUPPO",
+        "ZONE"
+      ],
+      "access": [
+        {
+          "kind": "from_ancestor",
+          "ancestor_noun": "OWNER"
+        }
+      ],
+      "sources": [
+        "resource/surreal/fn_query_room_code.surql"
+      ]
+    },
+    {
+      "attribute": ":BoltStatis",
+      "nouns": [
+        "BRAN",
+        "FLAN"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/tf.rs"
+      ]
+    },
+    {
+      "attribute": ":CNPEdivco",
+      "nouns": [
+        "BRAN",
+        "EQUI",
+        "GENSEC",
+        "HANG",
+        "SCTN",
+        "STRU",
+        "SUPPO",
+        "ZONE"
+      ],
+      "access": [
+        {
+          "kind": "from_ancestor",
+          "ancestor_noun": "ZONE"
+        },
+        {
+          "kind": "via_ref_ancestor",
+          "ref_attr": "HREF",
+          "ancestor_noun": "ZONE"
+        }
+      ],
+      "sources": [
+        "aios_core:src/material/mod.rs",
+        "src/datacenter/dq_query.rs"
+      ]
+    },
+    {
+      "attribute": ":CNPEspco",
+      "nouns": [
+        "BRAN",
+        "EQUI",
+        "GENSEC",
+        "HANG",
+        "SCTN",
+        "SITE",
+        "STRU",
+        "SUPPO"
+      ],
+      "access": [
+        {
+          "kind": "from_ancestor",
+          "ancestor_noun": "SITE"
+        },
+        {
+          "kind": "via_ref_ancestor",
+          "ref_attr": "HREF",
+          "ancestor_noun": "SITE"
+        }
+      ],
+      "sources": [
+        "aios_core:src/material/mod.rs",
+        "src/datacenter/dq_query.rs"
+      ]
+    },
+    {
+      "attribute": ":GuideVane",
+      "nouns": [
+        "BRAN",
+        "ELBO"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/tf.rs"
+      ]
+    },
+    {
+      "attribute": ":H-FLOWDIRECTION",
+      "nouns": [
+        "BRAN"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/tf.rs"
+      ]
+    },
+    {
+      "attribute": ":H-Flow-volume",
+      "nouns": [
+        "BRAN"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/tf.rs"
+      ]
+    },
+    {
+      "attribute": ":H-SECTCODE",
+      "nouns": [
+        "BRAN"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/tf.rs"
+      ]
+    },
+    {
+      "attribute": ":ItemCode",
+      "nouns": [
+        "ATTA",
+        "BEND",
+        "ELBO",
+        "FLAN",
+        "GASK",
+        "HANG",
+        "OLET",
+        "PANE",
+        "REDU",
+        "SCTN",
+        "TEE",
+        "VALV"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/gy.rs",
+        "src/datacenter/gy_excel.rs",
+        "src/datacenter/gy_fixing.rs"
+      ]
+    },
+    {
+      "attribute": ":JGOBJBASE",
+      "nouns": [
+        "FITT",
+        "FIXING",
+        "NBOX",
+        "NCYL",
+        "NPYR",
+        "NXTR",
+        "PFIT",
+        "SBFI"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "resource/surreal/common.surql"
+      ]
+    },
+    {
+      "attribute": ":KZDJ",
+      "nouns": [
+        "INST",
+        "VALV"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/hhg/yk_hh.rs"
+      ]
+    },
+    {
+      "attribute": ":NT-AcceSpe",
+      "nouns": [
+        "BRAN"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/tf.rs"
+      ]
+    },
+    {
+      "attribute": ":NT-HvacNO",
+      "nouns": [
+        "BRAN"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/tf.rs"
+      ]
+    },
+    {
+      "attribute": ":NT-section-steel-bolt",
+      "nouns": [
+        "BRAN",
+        "FLAN"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/tf.rs"
+      ]
+    },
+    {
+      "attribute": ":NphsAsr",
+      "nouns": [
+        "ATTA"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/yk_fixing.rs"
+      ]
+    },
+    {
+      "attribute": ":QACLASS",
+      "nouns": [
+        "BRAN",
+        "EQUI",
+        "GENSEC",
+        "SCTN",
+        "STRU"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/dq.rs"
+      ]
+    },
+    {
+      "attribute": ":ROOM",
+      "nouns": [
+        "BRAN",
+        "EQUI",
+        "HANG",
+        "SUPPO",
+        "VALV"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "resource/surreal/fn_query_room_code_hh.surql",
+        "src/datacenter/hhg/yk_hh.rs"
+      ]
+    },
+    {
+      "attribute": ":ROOM_NO",
+      "nouns": [
+        "BRAN",
+        "EQUI",
+        "SUPPO"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/tf.rs"
+      ]
+    },
+    {
+      "attribute": ":SUPP_ADLONGTH",
+      "nouns": [
+        "ATTA",
+        "HANG",
+        "STRU",
+        "SUPPO"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/gy.rs"
+      ]
+    },
+    {
+      "attribute": ":Strengthen",
+      "nouns": [
+        "BRAN"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/tf.rs"
+      ]
+    },
+    {
+      "attribute": ":ZBDJ",
+      "nouns": [
+        "INST",
+        "VALV"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/hhg/yk_hh.rs"
+      ]
+    },
+    {
+      "attribute": ":ZD_BZBM",
+      "nouns": [
+        "ATTA",
+        "BRAN",
+        "ZONE"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        },
+        {
+          "kind": "from_ancestor",
+          "ancestor_noun": "ZONE"
+        },
+        {
+          "kind": "via_ref_ancestor",
+          "ref_attr": ":NphsAsr",
+          "ancestor_noun": "ZONE"
+        },
+        {
+          "kind": "via_ref_ancestor",
+          "ref_attr": "CREF",
+          "ancestor_noun": "ZONE"
+        }
+      ],
+      "sources": [
+        "src/datacenter/yk.rs",
+        "src/datacenter/yk_fixing.rs"
+      ]
+    },
+    {
+      "attribute": ":ZD_GCDH",
+      "nouns": [
+        "BRAN",
+        "EQUI",
+        "GENSEC",
+        "SCTN",
+        "STRU",
+        "SUPPO"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/dq.rs"
+      ]
+    },
+    {
+      "attribute": ":ZD_HFLX",
+      "nouns": [
+        "WELD"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/gy_fixing.rs"
+      ]
+    },
+    {
+      "attribute": ":ZD_JCXS",
+      "nouns": [
+        "WELD"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/gy_fixing.rs"
+      ]
+    },
+    {
+      "attribute": ":ZD_JZBH",
+      "nouns": [
+        "BRAN",
+        "EQUI",
+        "GENSEC",
+        "SCTN",
+        "STRU"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/dq.rs"
+      ]
+    },
+    {
+      "attribute": ":ZD_KZLB",
+      "nouns": [
+        "BRAN"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/tf.rs"
+      ]
+    },
+    {
+      "attribute": ":ZD_LXBG",
+      "nouns": [
+        "BRAN"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/yk_fixing.rs"
+      ]
+    },
+    {
+      "attribute": ":ZD_NBBM",
+      "nouns": [
+        "ATTA",
+        "BRAN",
+        "EQUI",
+        "GENSEC",
+        "SCTN",
+        "STRU",
+        "SUPPO"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/dq.rs",
+        "src/datacenter/gy.rs",
+        "src/datacenter/tf.rs"
+      ]
+    },
+    {
+      "attribute": ":ZD_SJRY",
+      "nouns": [
+        "BRAN",
+        "EQUI",
+        "GENSEC",
+        "SCTN",
+        "STRU",
+        "SUPPO",
+        "ZONE"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/dq.rs",
+        "src/datacenter/gy.rs",
+        "src/datacenter/mod.rs",
+        "src/datacenter/yk.rs"
+      ]
+    },
+    {
+      "attribute": ":ZD_SPCL",
+      "nouns": [
+        "STRU",
+        "ZONE"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/gy.rs"
+      ]
+    },
+    {
+      "attribute": ":ZD_TSSM",
+      "nouns": [
+        "BRAN"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/tf.rs"
+      ]
+    },
+    {
+      "attribute": ":ZD_WJBM",
+      "nouns": [
+        "ATTA",
+        "BRAN",
+        "EQUI",
+        "GENSEC",
+        "SCTN",
+        "STRU",
+        "SUPPO",
+        "ZONE"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        },
+        {
+          "kind": "via_ref",
+          "ref_attr": "HREF"
+        },
+        {
+          "kind": "via_ref",
+          "ref_attr": "TREF"
+        }
+      ],
+      "sources": [
+        "src/datacenter/dq.rs",
+        "src/datacenter/gy.rs",
+        "src/datacenter/tf.rs"
+      ]
+    },
+    {
+      "attribute": ":ZD_WLDN",
+      "nouns": [
+        "WELD"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/gy_fixing.rs"
+      ]
+    },
+    {
+      "attribute": ":ZD_YBSB",
+      "nouns": [
+        "BRAN"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/yk.rs"
+      ]
+    },
+    {
+      "attribute": ":ZD_ZJGN",
+      "nouns": [
+        "BRAN"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/yk.rs"
+      ]
+    },
+    {
+      "attribute": ":ZD_ZJLX",
+      "nouns": [
+        "BRAN"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/tf.rs"
+      ]
+    },
+    {
+      "attribute": ":ZD_ZXHM",
+      "nouns": [
+        "BRAN",
+        "EQUI",
+        "GENSEC",
+        "SCTN",
+        "STRU"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/dq.rs",
+        "src/datacenter/tf.rs"
+      ]
+    },
+    {
+      "attribute": ":ZD_ZYJC",
+      "nouns": [
+        "WELD"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/gy_fixing.rs"
+      ]
+    },
+    {
+      "attribute": ":tzdesc",
+      "nouns": [
+        "INST",
+        "VALV"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/hhg/yk_hh.rs"
+      ]
+    },
+    {
+      "attribute": "AEXCES",
+      "nouns": [
+        "ATTA"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/gy.rs"
+      ]
+    },
+    {
+      "attribute": "ANGL",
+      "nouns": [
+        "BEND",
+        "BRAN",
+        "ELBO",
+        "HANG",
+        "SCTN",
+        "TEE"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/dq_bran.rs",
+        "src/datacenter/gy_fixing.rs",
+        "src/datacenter/tf.rs"
+      ]
+    },
+    {
+      "attribute": "ANSW",
+      "nouns": [
+        "SELE"
+      ],
+      "access": [
+        {
+          "kind": "via_ref",
+          "ref_attr": "ISPE"
+        }
+      ],
+      "sources": [
+        "resource/surreal/common.surql",
+        "resource/surreal/material_common.surql"
+      ]
+    },
+    {
+      "attribute": "ARRI",
+      "nouns": [
+        "BEND",
+        "CAP",
+        "COUP",
+        "ELBO",
+        "FLAN",
+        "GASK",
+        "INST",
+        "OLET",
+        "REDU",
+        "TEE",
+        "VALV"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "resource/surreal/gy_common.surql",
+        "src/datacenter/dq_bran.rs",
+        "src/datacenter/query.rs",
+        "src/handle_api/heat_dissipation.rs"
+      ]
+    },
+    {
+      "attribute": "ATTY",
+      "nouns": [
+        "ATTA"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/gy.rs",
+        "src/datacenter/yk_fixing.rs"
+      ]
+    },
+    {
+      "attribute": "BLRF",
+      "nouns": [
+        "CATE",
+        "SCOM"
+      ],
+      "access": [
+        {
+          "kind": "via_ref",
+          "ref_attr": "CATR"
+        }
+      ],
+      "sources": [
+        "resource/surreal/common.surql"
+      ]
+    },
+    {
+      "attribute": "BSPE",
+      "nouns": [
+        "SPEC"
+      ],
+      "access": [
+        {
+          "kind": "via_ref",
+          "ref_attr": "SPRE"
+        }
+      ],
+      "sources": [
+        "resource/surreal/common.surql"
+      ]
+    },
+    {
+      "attribute": "CATR",
+      "nouns": [
+        "BRAN",
+        "ELBO",
+        "FLAN",
+        "GENSEC",
+        "NOZZ",
+        "SCTN",
+        "SELE",
+        "SPCO",
+        "TEE",
+        "VALV"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        },
+        {
+          "kind": "via_ref",
+          "ref_attr": "HSTU"
+        },
+        {
+          "kind": "via_ref",
+          "ref_attr": "LSTU"
+        },
+        {
+          "kind": "via_ref",
+          "ref_attr": "SPRE"
+        }
+      ],
+      "sources": [
+        "resource/surreal/common.surql",
+        "src/datacenter/query.rs",
+        "src/datacenter/read_excel.rs",
+        "src/handle_api/heat_dissipation.rs"
+      ]
+    },
+    {
+      "attribute": "CREF",
+      "nouns": [
+        "ATTA",
+        "NOZZ",
+        "OLET",
+        "TEE"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "resource/surreal/material_common.surql",
+        "src/datacenter/gy.rs"
+      ]
+    },
+    {
+      "attribute": "DESC",
+      "nouns": [
+        "BRAN",
+        "CATE",
+        "GENSEC",
+        "SCOM",
+        "SITE",
+        "SPCO",
+        "STRU"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        },
+        {
+          "kind": "from_ancestor",
+          "ancestor_noun": "SITE"
+        },
+        {
+          "kind": "from_ancestor",
+          "ancestor_noun": "STRU"
+        },
+        {
+          "kind": "via_ref",
+          "ref_attr": "CATR"
+        },
+        {
+          "kind": "via_ref",
+          "ref_attr": "TSPE"
+        }
+      ],
+      "sources": [
+        "src/datacenter/dq.rs",
+        "src/datacenter/dq_fixing.rs",
+        "src/datacenter/query.rs"
+      ]
+    },
+    {
+      "attribute": "DESP",
+      "nouns": [
+        "BRAN",
+        "CATE",
+        "ELBO",
+        "FLAN",
+        "NOZZ",
+        "PANE",
+        "REDU",
+        "SCTN",
+        "TEE",
+        "VALV"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/query.rs",
+        "src/datacenter/read_excel.rs",
+        "src/datacenter/tf.rs"
+      ]
+    },
+    {
+      "attribute": "DETR",
+      "nouns": [
+        "SPCO"
+      ],
+      "access": [
+        {
+          "kind": "via_ref",
+          "ref_attr": "SPRE"
+        }
+      ],
+      "sources": [
+        "resource/surreal/common.surql",
+        "src/datacenter/query.rs",
+        "src/datacenter/read_excel.rs"
+      ]
+    },
+    {
+      "attribute": "GTYP",
+      "nouns": [
+        "EQUI",
+        "GENSEC",
+        "PANE",
+        "SCTN"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/dq.rs",
+        "src/datacenter/dq_fixing.rs"
+      ]
+    },
+    {
+      "attribute": "HBOR",
+      "nouns": [
+        "BRAN"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        },
+        {
+          "kind": "from_ancestor",
+          "ancestor_noun": "BRAN"
+        }
+      ],
+      "sources": [
+        "resource/surreal/common.surql",
+        "resource/surreal/material_common.surql"
+      ]
+    },
+    {
+      "attribute": "HEIG",
+      "nouns": [
+        "PLOO"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "resource/surreal/material_common.surql"
+      ]
+    },
+    {
+      "attribute": "HPOS",
+      "nouns": [
+        "BRAN"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/dq.rs",
+        "src/datacenter/gy.rs"
+      ]
+    },
+    {
+      "attribute": "HREF",
+      "nouns": [
+        "BRAN"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        },
+        {
+          "kind": "from_ancestor",
+          "ancestor_noun": "BRAN"
+        }
+      ],
+      "sources": [
+        "aios_core:src/material/yk.rs",
+        "resource/surreal/common.surql",
+        "src/datacenter/gy.rs",
+        "src/datacenter/tf.rs"
+      ]
+    },
+    {
+      "attribute": "HSTU",
+      "nouns": [
+        "BRAN"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        },
+        {
+          "kind": "from_ancestor",
+          "ancestor_noun": "BRAN"
+        },
+        {
+          "kind": "via_ref",
+          "ref_attr": "HREF"
+        },
+        {
+          "kind": "via_ref",
+          "ref_attr": "TREF"
+        }
+      ],
+      "sources": [
+        "resource/surreal/common.surql",
+        "src/datacenter/gy.rs",
+        "src/datacenter/gy_fixing.rs",
+        "src/datacenter/read_excel.rs",
+        "src/handle_api/heat_dissipation.rs"
+      ]
+    },
+    {
+      "attribute": "ISPE",
+      "nouns": [
+        "ATTA",
+        "BRAN",
+        "ELBO",
+        "FLAN",
+        "GASK",
+        "INST",
+        "OLET",
+        "REDU",
+        "TEE",
+        "VALV"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        },
+        {
+          "kind": "from_ancestor",
+          "ancestor_noun": "BRAN"
+        }
+      ],
+      "sources": [
+        "resource/surreal/common.surql",
+        "resource/surreal/material_common.surql",
+        "src/datacenter/gy.rs",
+        "src/datacenter/query.rs",
+        "src/datacenter/tf.rs"
+      ]
+    },
+    {
+      "attribute": "LEAV",
+      "nouns": [
+        "BEND",
+        "CAP",
+        "COUP",
+        "ELBO",
+        "FLAN",
+        "GASK",
+        "INST",
+        "OLET",
+        "REDU",
+        "TEE",
+        "VALV"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "resource/surreal/gy_common.surql",
+        "src/datacenter/dq_bran.rs",
+        "src/datacenter/query.rs",
+        "src/handle_api/heat_dissipation.rs"
+      ]
+    },
+    {
+      "attribute": "LSTU",
+      "nouns": [
+        "ATTA",
+        "BEND",
+        "CAP",
+        "COUP",
+        "ELBO",
+        "FLAN",
+        "GASK",
+        "INST",
+        "OLET",
+        "REDU",
+        "TEE",
+        "VALV"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        },
+        {
+          "kind": "via_ref",
+          "ref_attr": "HREF"
+        },
+        {
+          "kind": "via_ref",
+          "ref_attr": "TREF"
+        }
+      ],
+      "sources": [
+        "resource/surreal/common.surql",
+        "src/datacenter/gy.rs",
+        "src/datacenter/gy_fixing.rs",
+        "src/datacenter/read_excel.rs",
+        "src/handle_api/heat_dissipation.rs"
+      ]
+    },
+    {
+      "attribute": "MATX",
+      "nouns": [
+        "SPCO"
+      ],
+      "access": [
+        {
+          "kind": "via_ref",
+          "ref_attr": "SPRE"
+        }
+      ],
+      "sources": [
+        "src/datacenter/hhg/yk_hh.rs"
+      ]
+    },
+    {
+      "attribute": "MAXA",
+      "nouns": [
+        "SELE"
+      ],
+      "access": [
+        {
+          "kind": "via_ref",
+          "ref_attr": "ISPE"
+        }
+      ],
+      "sources": [
+        "resource/surreal/common.surql",
+        "resource/surreal/material_common.surql"
+      ]
+    },
+    {
+      "attribute": "NAME",
+      "nouns": [
+        "ATTA",
+        "BEND",
+        "BRAN",
+        "CATE",
+        "EQUI",
+        "FLAN",
+        "GENSEC",
+        "HANG",
+        "INST",
+        "NOZZ",
+        "PIPE",
+        "SCOM",
+        "SCTN",
+        "SITE",
+        "SPCO",
+        "STRU",
+        "SUPPO",
+        "VALV",
+        "ZONE"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        },
+        {
+          "kind": "from_ancestor",
+          "ancestor_noun": "OWNER"
+        },
+        {
+          "kind": "from_ancestor",
+          "ancestor_noun": "PIPE"
+        },
+        {
+          "kind": "from_ancestor",
+          "ancestor_noun": "SITE"
+        },
+        {
+          "kind": "from_ancestor",
+          "ancestor_noun": "ZONE"
+        },
+        {
+          "kind": "via_ref",
+          "ref_attr": ":NphsAsr"
+        },
+        {
+          "kind": "via_ref",
+          "ref_attr": "CATR"
+        },
+        {
+          "kind": "via_ref",
+          "ref_attr": "CREF"
+        },
+        {
+          "kind": "via_ref",
+          "ref_attr": "HREF"
+        },
+        {
+          "kind": "via_ref",
+          "ref_attr": "HSTU"
+        },
+        {
+          "kind": "via_ref",
+          "ref_attr": "ISPE"
+        },
+        {
+          "kind": "via_ref",
+          "ref_attr": "LSTU"
+        },
+        {
+          "kind": "via_ref",
+          "ref_attr": "PSPE"
+        },
+        {
+          "kind": "via_ref",
+          "ref_attr": "SPRE"
+        },
+        {
+          "kind": "via_ref",
+          "ref_attr": "TREF"
+        },
+        {
+          "kind": "via_ref",
+          "ref_attr": "TSPE"
+        },
+        {
+          "kind": "via_ref_ancestor",
+          "ref_attr": "HREF",
+          "ancestor_noun": "BRAN"
+        },
+        {
+          "kind": "via_ref_ancestor",
+          "ref_attr": "TREF",
+          "ancestor_noun": "BRAN"
+        },
+        {
+          "kind": "via_ref_ancestor",
+          "ref_attr": "HREF",
+          "ancestor_noun": "EQUI"
+        },
+        {
+          "kind": "via_ref_ancestor",
+          "ref_attr": "TREF",
+          "ancestor_noun": "EQUI"
+        },
+        {
+          "kind": "via_ref_ancestor",
+          "ref_attr": "HREF",
+          "ancestor_noun": "PIPE"
+        },
+        {
+          "kind": "via_ref_ancestor",
+          "ref_attr": "HREF",
+          "ancestor_noun": "SITE"
+        },
+        {
+          "kind": "via_ref_ancestor",
+          "ref_attr": "CREF",
+          "ancestor_noun": "ZONE"
+        }
+      ],
+      "sources": [
+        "aios_core:src/material/yk.rs",
+        "aios_core:src/rs_surreal/queries/basic.rs",
+        "resource/surreal/common.surql",
+        "resource/surreal/fn_query_room_code.surql",
+        "resource/surreal/material_common.surql",
+        "src/datacenter/dq.rs",
+        "src/datacenter/dq_bran.rs",
+        "src/datacenter/dq_fixing.rs",
+        "src/datacenter/dq_query.rs",
+        "src/datacenter/draft.rs",
+        "src/datacenter/gy.rs",
+        "src/datacenter/gy_fixing.rs",
+        "src/datacenter/hhg/equi.rs",
+        "src/datacenter/query.rs",
+        "src/datacenter/read_excel.rs",
+        "src/datacenter/tf.rs",
+        "src/datacenter/yk.rs",
+        "src/datacenter/yk_fixing.rs",
+        "src/handle_api/heat_dissipation.rs"
+      ]
+    },
+    {
+      "attribute": "ORI",
+      "nouns": [
+        "ATTA",
+        "BRAN",
+        "ELBO",
+        "EQUI",
+        "GENSEC",
+        "HANG",
+        "INST",
+        "NOZZ",
+        "SCTN",
+        "STRU",
+        "SUPPO",
+        "TEE",
+        "VALV"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/dq.rs",
+        "src/datacenter/dq_bran.rs",
+        "src/datacenter/dq_fixing.rs",
+        "src/datacenter/gy.rs"
+      ]
+    },
+    {
+      "attribute": "PARA",
+      "nouns": [
+        "CATE",
+        "SCOM"
+      ],
+      "access": [
+        {
+          "kind": "via_ref",
+          "ref_attr": "CATR"
+        },
+        {
+          "kind": "via_ref",
+          "ref_attr": "HSTU"
+        },
+        {
+          "kind": "via_ref",
+          "ref_attr": "LSTU"
+        },
+        {
+          "kind": "via_ref",
+          "ref_attr": "SPRE"
+        }
+      ],
+      "sources": [
+        "resource/surreal/common.surql",
+        "resource/surreal/material_common.surql",
+        "src/datacenter/dq.rs",
+        "src/datacenter/dq_fixing.rs",
+        "src/datacenter/query.rs",
+        "src/datacenter/read_excel.rs",
+        "src/handle_api/heat_dissipation.rs"
+      ]
+    },
+    {
+      "attribute": "POS",
+      "nouns": [
+        "ATTA",
+        "BRAN",
+        "EQUI",
+        "INST",
+        "NOZZ",
+        "PLOO",
+        "SCTN",
+        "STRU",
+        "VALV"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "resource/surreal/material_common.surql",
+        "src/datacenter/dq_fixing.rs"
+      ]
+    },
+    {
+      "attribute": "POSE",
+      "nouns": [
+        "GENSEC",
+        "SCTN"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/dq.rs",
+        "src/datacenter/dq_query.rs",
+        "src/datacenter/gy.rs"
+      ]
+    },
+    {
+      "attribute": "POSS",
+      "nouns": [
+        "GENSEC",
+        "SCTN"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/dq.rs",
+        "src/datacenter/dq_query.rs",
+        "src/datacenter/gy.rs"
+      ]
+    },
+    {
+      "attribute": "PSPE",
+      "nouns": [
+        "BRAN"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/dq.rs",
+        "src/datacenter/query.rs"
+      ]
+    },
+    {
+      "attribute": "RADI",
+      "nouns": [
+        "ELBO"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/gy_fixing.rs"
+      ]
+    },
+    {
+      "attribute": "RTEX",
+      "nouns": [
+        "DETA"
+      ],
+      "access": [
+        {
+          "kind": "via_ref",
+          "ref_attr": "DETR"
+        }
+      ],
+      "sources": [
+        "resource/surreal/common.surql",
+        "src/datacenter/query.rs"
+      ]
+    },
+    {
+      "attribute": "SPRE",
+      "nouns": [
+        "ATTA",
+        "BEND",
+        "BRAN",
+        "CAP",
+        "COUP",
+        "ELBO",
+        "FLAN",
+        "GASK",
+        "GENSEC",
+        "HANG",
+        "INST",
+        "OLET",
+        "REDU",
+        "SCTN",
+        "SUPPO",
+        "TEE",
+        "VALV"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "aios_core:src/rs_surreal/datacenter_query.rs",
+        "resource/surreal/common.surql",
+        "resource/surreal/material_common.surql",
+        "src/datacenter/dq.rs",
+        "src/datacenter/dq_fixing.rs",
+        "src/datacenter/gy.rs",
+        "src/datacenter/gy_fixing.rs",
+        "src/datacenter/hhg/yk_hh.rs",
+        "src/datacenter/query.rs",
+        "src/datacenter/read_excel.rs",
+        "src/datacenter/yk_fixing.rs"
+      ]
+    },
+    {
+      "attribute": "STEX",
+      "nouns": [
+        "ATTA"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/yk_fixing.rs"
+      ]
+    },
+    {
+      "attribute": "TEMP",
+      "nouns": [
+        "BRAN"
+      ],
+      "access": [
+        {
+          "kind": "from_ancestor",
+          "ancestor_noun": "BRAN"
+        }
+      ],
+      "sources": [
+        "resource/surreal/common.surql",
+        "resource/surreal/material_common.surql"
+      ]
+    },
+    {
+      "attribute": "TPOS",
+      "nouns": [
+        "BRAN"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/dq.rs",
+        "src/datacenter/gy.rs"
+      ]
+    },
+    {
+      "attribute": "TREF",
+      "nouns": [
+        "BRAN"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        },
+        {
+          "kind": "from_ancestor",
+          "ancestor_noun": "BRAN"
+        }
+      ],
+      "sources": [
+        "resource/surreal/common.surql",
+        "src/datacenter/gy.rs",
+        "src/datacenter/tf.rs"
+      ]
+    },
+    {
+      "attribute": "TSPE",
+      "nouns": [
+        "ATTA",
+        "BRAN",
+        "ELBO",
+        "FLAN",
+        "GASK",
+        "INST",
+        "OLET",
+        "REDU",
+        "TEE",
+        "VALV"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/gy_fixing.rs",
+        "src/datacenter/read_excel.rs"
+      ]
+    },
+    {
+      "attribute": "TYPE",
+      "nouns": [
+        "ATTA",
+        "BRAN",
+        "EQUI",
+        "NOZZ",
+        "PIPE",
+        "SELE",
+        "ZONE"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        },
+        {
+          "kind": "via_ref",
+          "ref_attr": "CREF"
+        },
+        {
+          "kind": "via_ref",
+          "ref_attr": "ISPE"
+        }
+      ],
+      "sources": [
+        "resource/surreal/common.surql",
+        "resource/surreal/fn_query_room_code_hh.surql",
+        "resource/surreal/fn_query_room_height.surql",
+        "resource/surreal/material_common.surql",
+        "src/datacenter/draft.rs",
+        "src/datacenter/tf.rs"
+      ]
+    },
+    {
+      "attribute": "TYPEX",
+      "nouns": [
+        "ZONE"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "aios_core:src/rs_surreal/graph.rs",
+        "src/datacenter/draft.rs",
+        "src/datacenter/gy.rs",
+        "src/datacenter/yk.rs"
+      ]
+    },
+    {
+      "attribute": "WELDTY",
+      "nouns": [
+        "WELD"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/gy_fixing.rs"
+      ]
+    },
+    {
+      "attribute": "WLDN",
+      "nouns": [
+        "WELD"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/gy_fixing.rs"
+      ]
+    },
+    {
+      "attribute": "WLDP",
+      "nouns": [
+        "WELD"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/yk_fixing.rs"
+      ]
+    },
+    {
+      "attribute": "XTEX",
+      "nouns": [
+        "MATXT"
+      ],
+      "access": [
+        {
+          "kind": "via_ref",
+          "ref_attr": "MATX"
+        }
+      ],
+      "sources": [
+        "src/datacenter/hhg/yk_hh.rs"
+      ]
+    },
+    {
+      "attribute": "YTEX",
+      "nouns": [
+        "MATXT"
+      ],
+      "access": [
+        {
+          "kind": "via_ref",
+          "ref_attr": "MATX"
+        }
+      ],
+      "sources": [
+        "src/datacenter/hhg/yk_hh.rs"
+      ]
+    }
+  ]
+}
