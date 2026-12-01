@@ -19413,7 +19413,7 @@ var useCollabStore = defineStore("collab", () => {
 		render();
 		let result = null;
 		try {
-			result = await collabRunDeploy(plan, io(epoch));
+			result = plan && plan.mode === "rotate" && Array.isArray(plan.members) && plan.members.length === 1 ? await collabRunSteps(planSteps(plan), plan, io(epoch)) : await collabRunDeploy(plan, io(epoch));
 		} finally {
 			if (epoch === s.epoch) s.busy = false;
 		}
@@ -19421,7 +19421,13 @@ var useCollabStore = defineStore("collab", () => {
 		s.result = result;
 		s.live = "";
 		render();
-		if (result && result.ok && !result.stopped) await waitConverge(plan, epoch);
+		if (result && result.ok && !result.stopped) {
+			if ((plan.members || []).length >= 2) await waitConverge(plan, epoch);
+			else s.converge = {
+				ok: true,
+				reasons: []
+			};
+		}
 		if (epoch === s.epoch) render();
 	}
 	async function confirmDeploy() {
@@ -19750,6 +19756,7 @@ var useCollabStore = defineStore("collab", () => {
 	function goStatus(project) {
 		s.stage = "status";
 		s.groupKey = project.key;
+		s.draft = null;
 		s.doctor = null;
 		s.memberOpen = "";
 		s.topoSel = "";
@@ -19812,9 +19819,9 @@ var useCollabStore = defineStore("collab", () => {
 		s.busy = false;
 		return result;
 	}
-	async function rotate(skipConfirm) {
-		const plan = s.draft && s.draft._plan || statusPlan();
-		if (!plan) return;
+	async function rotate(skipConfirm, overridePlan) {
+		const plan = overridePlan || (s.stage === "status" ? statusPlan() : s.draft && s.draft._plan || statusPlan());
+		if (!plan || !(plan.members && plan.members.length)) return;
 		if (!skipConfirm) {
 			opOpenRotate();
 			return;
@@ -19858,8 +19865,11 @@ var useCollabStore = defineStore("collab", () => {
 		const result = await runOpList(collabRemoveSteps(plan, memberKey), runPlan);
 		if (!result) return;
 		ui.toast(result.ok ? "已移出" : "移出没全部做成", result.ok ? "ok" : "bad");
-		if (result.ok && rotateAfter) {
-			await rotate(true);
+		if (result.ok && rotateAfter && (reduced.members || []).length > 0) {
+			await rotate(true, Object.assign({}, reduced, {
+				groupDoc: doc,
+				plannedRev: doc.rev
+			}));
 			return;
 		}
 		if (result.ok) ui.toast("建议轮换密钥。", "warn", {
@@ -20069,7 +20079,7 @@ var useCollabStore = defineStore("collab", () => {
 		ui.showModal("collab-op-modal", "#collab-op-cancel");
 	}
 	function opOpenRotate() {
-		const plan = s.draft && s.draft._plan || statusPlan();
+		const plan = s.stage === "status" ? statusPlan() : s.draft && s.draft._plan || statusPlan();
 		if (!plan) return;
 		const n = (plan.members || []).length;
 		const who = collabServerNameOf(s.fleet, plan.broker && (plan.broker.origin || plan.broker.server)) || "中继";
@@ -54508,7 +54518,7 @@ function qStatus(r, paused, next) {
 		tip: "后端连不上数据库时不开新批次：排着的行留在队里、不记失败，连上并稳定后按原顺序出队"
 	};
 	if (paused && r.pause_release) {
-		const tip = r.pause_release === "prerequisite" ? "节点带出的库要用到它：增量同步暂停时照样出队" : r.pause_release === "essential" ? "系统库、字典库还没入过库：增量同步暂停时也先把它们放进库里" : r.pause_release === "manual_reinit" ? "在「项目管理」里点的重新初始化必备数据：增量同步暂停时照样执行" : r.pause_release === "startup" ? "启动时把必备数据库追到文件的最新会话：增量同步暂停时也照做" : "有人在模型里点了缺数据的节点：增量同步暂停时照样出队";
+		const tip = r.pause_release === "prerequisite" ? "节点带出的库要用到它：增量同步暂停时照样出队" : r.pause_release === "essential" ? "系统库、字典库还没入过库：增量同步暂停时也先把它们放进库里" : r.pause_release === "manual_reinit" ? "在「项目管理」里点的重新初始化必备数据：增量同步暂停时照样执行" : r.pause_release === "startup" ? "启动时把必备数据库追到文件的最新会话：增量同步暂停时也照做" : r.pause_release === "startup_room" ? "配置了房间：启动时将含房设计库的 pe、属性与三维模型落库，增量同步暂停时也照做" : "有人在模型里点了缺数据的节点：增量同步暂停时照样出队";
 		return {
 			word: "放行",
 			tone: "accent",

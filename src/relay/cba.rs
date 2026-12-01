@@ -94,11 +94,21 @@ impl CompressOptions {
     }
 }
 
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// 压缩；返回源文件的 Blake2b512（台账与消息里的 `file_hashes` 就是它）。
 ///
 /// 放在独立任务里跑：分块流里的 panic 变成这里的错误，不会带倒调用方（中继轮询）。
+/// 外部任务被取消时，Drop 自动 abort 子任务，不遗留孤儿任务。
 pub async fn execute_compress(opts: CompressOptions) -> Result<HashSum> {
-    tokio::spawn(compress(opts))
+    let mut handle = AbortOnDrop(tokio::spawn(compress(opts)));
+    (&mut handle.0)
         .await
         .map_err(|error| anyhow!("压缩任务异常退出: {error}"))?
 }
@@ -444,8 +454,10 @@ impl CloneOptions {
 }
 
 /// 克隆；成功返回 `true`。和压缩一样放在独立任务里跑，不让 dpcsync 里的 panic 带倒收件箱 worker。
+/// 外部任务被取消时，Drop 自动 abort 子任务，不遗留孤儿任务。
 pub async fn execute_clone(opts: CloneOptions) -> Result<bool> {
-    tokio::spawn(clone(opts))
+    let mut handle = AbortOnDrop(tokio::spawn(clone(opts)));
+    (&mut handle.0)
         .await
         .map_err(|error| anyhow!("克隆任务异常退出: {error}"))?
 }

@@ -279,29 +279,7 @@ impl DbIndexStore {
 
     /// 全量导出 db 文件记录。
     pub fn all_db_files(&self) -> Vec<DbFileRecord> {
-        let mut out = Vec::new();
-        let Ok(mut stmt) = self.conn.prepare(
-            "SELECT dbnum, db_type, file_name, file_path, project, latest_sesno, fingerprint
-             FROM db_file_index",
-        ) else {
-            return out;
-        };
-        if let Ok(rows) = stmt.query_map([], |row| {
-            Ok(DbFileRecord {
-                dbnum: row.get(0)?,
-                db_type: row.get(1)?,
-                file_name: row.get(2)?,
-                file_path: row.get(3)?,
-                project: row.get(4)?,
-                latest_sesno: row.get(5)?,
-                fingerprint: row.get(6)?,
-            })
-        }) {
-            for r in rows.flatten() {
-                out.push(r);
-            }
-        }
-        out
+        query_all_db_files(&self.conn).unwrap_or_default()
     }
 
     /// 取某 dbnum 的文件记录。
@@ -651,13 +629,47 @@ fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     lock.write().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn query_all_db_files(conn: &Connection) -> rusqlite::Result<Vec<DbFileRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT dbnum, db_type, file_name, file_path, project, latest_sesno, fingerprint
+         FROM db_file_index",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(DbFileRecord {
+            dbnum: row.get(0)?,
+            db_type: row.get(1)?,
+            file_name: row.get(2)?,
+            file_path: row.get(3)?,
+            project: row.get(4)?,
+            latest_sesno: row.get(5)?,
+            fingerprint: row.get(6)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// 只读读取 `db_file_index`；文件或表不存在时不建库，返回 `None`。
+pub fn read_all_db_files_ro(sqlite_path: &Path) -> Option<Vec<DbFileRecord>> {
+    let conn = super::ledger::open_ro_if_exists(sqlite_path)?;
+    if !super::ledger::table_exists(&conn, "db_file_index") {
+        return None;
+    }
+    query_all_db_files(&conn).ok()
+}
+
+pub async fn load_all_db_files_ro(sqlite_path: PathBuf) -> Option<Vec<DbFileRecord>> {
+    tokio::task::spawn_blocking(move || read_all_db_files_ro(&sqlite_path))
+        .await
+        .ok()
+        .flatten()
+}
+
 /// 读 `paths.sqlite` 里的 `db_file_index`，装进内存索引。文件还不在就给空索引，不另建库。
 pub fn load_file_index(paths: &RelayPaths) -> Result<LocalFileIndex> {
-    if !paths.sqlite.exists() {
+    let Some(records) = read_all_db_files_ro(&paths.sqlite) else {
         return Ok(LocalFileIndex::default());
-    }
-    let store = DbIndexStore::open(&paths.sqlite)?;
-    Ok(LocalFileIndex::from_records(&store.all_db_files()))
+    };
+    Ok(LocalFileIndex::from_records(&records))
 }
 
 /// 按调用方给的工程根刷一遍文件索引，写入 `paths.sqlite`（与台账同一个文件）。

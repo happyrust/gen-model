@@ -260,15 +260,14 @@ pub async fn build(
     roots: &[(String, PathBuf)],
 ) -> anyhow::Result<Manifest> {
     let own_dbs: BTreeSet<u32> = config.location_dbs.iter().copied().collect();
-    let records = if paths.sqlite.is_file() {
-        DbIndexStore::open(&paths.sqlite)?.all_db_files()
-    } else {
-        Vec::new()
-    };
+    let records = db_index::load_all_db_files_ro(paths.sqlite.clone())
+        .await
+        .unwrap_or_default();
     let now_secs = Utc::now().timestamp().max(0) as u64;
     let archives_dir = paths.archives.clone();
     let temp_dir = paths.temp.clone();
-    let watermarks = tokio::task::spawn_blocking(ledger::load_watermarks_blocking).await??;
+    let sqlite_for_wm = paths.sqlite.clone();
+    let watermarks = tokio::task::spawn_blocking(move || ledger::load_watermarks_blocking_at(&sqlite_for_wm)).await??;
 
     let mut owned = Vec::new();
     for record in records.into_iter().filter(|r| own_dbs.contains(&r.dbnum)) {
@@ -284,7 +283,7 @@ pub async fn build(
                 continue;
             }
         };
-        let cached = load_cache(record.dbnum).await;
+        let cached = load_cache_at(paths.sqlite.clone(), record.dbnum).await;
         let (hash, cba_name) = match cached {
             // 缓存里就是已确认那一版（广播 / 上次基线时记的）且 CBA 还在：直接用，不管文件此后有没有前进——
             // 版本 N 的内容在它被广播那一刻就定了，清单描述的就是那份 CBA
@@ -321,7 +320,16 @@ pub async fn build(
                     );
                     continue;
                 }
-                store_cache(record.dbnum, &record.file_name, confirmed, &fingerprint, &hash, &written).await;
+                store_cache_at(
+                    paths.sqlite.clone(),
+                    record.dbnum,
+                    &record.file_name,
+                    confirmed,
+                    &fingerprint,
+                    &hash,
+                    &written,
+                )
+                .await;
                 (hash, written)
             }
         };
@@ -389,9 +397,9 @@ struct SourceCache {
     cba_name: String,
 }
 
-async fn load_cache(dbnum: u32) -> Option<SourceCache> {
+async fn load_cache_at(sqlite_path: PathBuf, dbnum: u32) -> Option<SourceCache> {
     tokio::task::spawn_blocking(move || -> rusqlite::Result<Option<SourceCache>> {
-        let conn = ledger::open_shared()?;
+        let conn = ledger::open_shared_at(&sqlite_path)?;
         conn.query_row(
             "SELECT sesno, hash, cba_name FROM relay_source_cache WHERE dbnum = ?1",
             params![dbnum],
@@ -413,11 +421,19 @@ async fn load_cache(dbnum: u32) -> Option<SourceCache> {
 
 /// 记「dbnum 的 sesno 这一版 = 这个 hash、这个 CBA」；广播成功（`file_sync::publish_source_files`）与清单现压都写它，
 /// 清单组装按它登记已确认的版本。
-pub(crate) async fn store_cache(dbnum: u32, file_name: &str, sesno: u32, fingerprint: &str, hash: &str, cba_name: &str) {
+pub(crate) async fn store_cache_at(
+    sqlite_path: PathBuf,
+    dbnum: u32,
+    file_name: &str,
+    sesno: u32,
+    fingerprint: &str,
+    hash: &str,
+    cba_name: &str,
+) {
     let (file_name, fingerprint, hash, cba_name) =
         (file_name.to_string(), fingerprint.to_string(), hash.to_string(), cba_name.to_string());
     let result = tokio::task::spawn_blocking(move || -> rusqlite::Result<()> {
-        let conn = ledger::open_shared()?;
+        let conn = ledger::open_shared_at(&sqlite_path)?;
         conn.execute(
             "INSERT INTO relay_source_cache (dbnum, file_name, sesno, fingerprint, hash, cba_name, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -472,7 +488,7 @@ pub async fn handle_incoming(context: &RelayContext, topic: &str, payload: &[u8]
     // broker 按主题留最后一条 retained。本站改回不重名的 location 后，旧主题上仍是我们自己
     // 发出的清单；若再当成对端，会改写 relay_peers，并因地址翻转重新记 duplicate_location。
     if self_host && !own_echo && sig_rejected.is_none() {
-        if forget_stored_self(&manifest.location, &our_host).await {
+        if forget_stored_self_at(context.paths.sqlite.clone(), &manifest.location, &our_host).await {
             super::conflicts::clear_dbnums_overlap(&manifest.location);
         }
         super::conflicts::clear_duplicate_location(&manifest.location);
@@ -511,7 +527,7 @@ pub async fn handle_incoming(context: &RelayContext, topic: &str, payload: &[u8]
             super::conflicts::record_dbnums_overlap(&manifest.location, &overlap);
         }
     }
-    store_peer(&manifest, payload, rejected.as_deref()).await;
+    store_peer_at(context.paths.sqlite.clone(), &manifest, payload, rejected.as_deref()).await;
     if let Some(reason) = rejected {
         log::warn!("relay-manifest 来自 {} 的清单被拒收: {reason}", manifest.location);
         return;
@@ -525,11 +541,11 @@ pub async fn handle_incoming(context: &RelayContext, topic: &str, payload: &[u8]
 }
 
 /// 删掉「这个 location 的清单地址就是本站」的那一行。真实对端（地址不同）留着。
-async fn forget_stored_self(location: &str, our_host: &str) -> bool {
+async fn forget_stored_self_at(sqlite_path: PathBuf, location: &str, our_host: &str) -> bool {
     let location = location.to_string();
     let our_host = our_host.to_string();
     tokio::task::spawn_blocking(move || -> rusqlite::Result<bool> {
-        let conn = ledger::open_shared()?;
+        let conn = ledger::open_shared_at(&sqlite_path)?;
         let rows: Vec<(String, String)> = {
             let mut stmt = conn.prepare("SELECT location, manifest FROM relay_peers")?;
             let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
@@ -555,14 +571,14 @@ async fn forget_stored_self(location: &str, our_host: &str) -> bool {
     .unwrap_or(false)
 }
 
-async fn store_peer(manifest: &Manifest, payload: &[u8], rejected: Option<&str>) {
+async fn store_peer_at(sqlite_path: PathBuf, manifest: &Manifest, payload: &[u8], rejected: Option<&str>) {
     let location = manifest.location.clone();
     let text = String::from_utf8_lossy(payload).to_string();
     let outcome = if rejected.is_some() { "rejected" } else { "ok" };
     let detail = rejected.map(str::to_string);
     let incoming_host = manifest.file_server_host.clone();
     let result = tokio::task::spawn_blocking(move || -> rusqlite::Result<()> {
-        let conn = ledger::open_shared()?;
+        let conn = ledger::open_shared_at(&sqlite_path)?;
         let existing: Vec<(String, String)> = {
             let mut stmt = conn.prepare("SELECT location, manifest FROM relay_peers")?;
             let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
@@ -597,6 +613,34 @@ async fn store_peer(manifest: &Manifest, payload: &[u8], rejected: Option<&str>)
     if let Ok(Err(error)) = result {
         log::warn!("relay-manifest 记对端清单失败: {error}");
     }
+}
+
+/// 校验并清理对端清单里的相对路径：只允许 `Normal` 分量，拒绝空串、根路径、盘符/UNC/ADS (`:`) 及 `.`/`..`。
+pub(crate) fn sanitize_rel_path(rel_path: &str) -> Option<PathBuf> {
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+    {
+        return None;
+    }
+    let mut clean = PathBuf::new();
+    let mut count = 0usize;
+    for seg in trimmed.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains(':') {
+            return None;
+        }
+        let mut comps = Path::new(seg).components();
+        match (comps.next(), comps.next()) {
+            (Some(std::path::Component::Normal(c)), None) => {
+                clean.push(c);
+                count += 1;
+            }
+            _ => return None,
+        }
+    }
+    (count > 0).then_some(clean)
 }
 
 /// 本站手里一份副本的现状，给 [`plan_reconcile`] 判「水位够了但文件其实不对」用。
@@ -651,10 +695,10 @@ pub fn plan_reconcile(
                 let Some((_, root)) = roots.iter().find(|(project, _)| *project == entry.project) else {
                     continue;
                 };
-                if entry.rel_path.is_empty() || entry.rel_path.contains("..") {
+                let Some(clean_rel) = sanitize_rel_path(&entry.rel_path) else {
                     continue;
-                }
-                Some(root.join(entry.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR)).to_string_lossy().to_string())
+                };
+                Some(root.join(clean_rel).to_string_lossy().to_string())
             }
         };
         items.push(InboxItem {
@@ -680,7 +724,12 @@ pub async fn reconcile(context: &RelayContext, manifest: &Manifest) -> usize {
         return 0;
     }
     let own_dbs: BTreeSet<u32> = context.config.location_dbs.iter().copied().collect();
-    let watermarks: BTreeMap<u32, u32> = match tokio::task::spawn_blocking(ledger::load_watermarks_blocking).await {
+    let sqlite = context.paths.sqlite.clone();
+    let watermarks: BTreeMap<u32, u32> = match tokio::task::spawn_blocking(move || {
+        ledger::load_watermarks_blocking_at(&sqlite)
+    })
+    .await
+    {
         Ok(Ok(map)) => map.into_iter().map(|(dbnum, w)| (dbnum, w.sesno)).collect(),
         _ => BTreeMap::new(),
     };
@@ -695,7 +744,8 @@ pub async fn reconcile(context: &RelayContext, manifest: &Manifest) -> usize {
             .filter(|entry| watermarks.get(&entry.dbnum).is_some_and(|have| *have >= entry.sesno))
             .filter_map(|entry| indexed.get(&entry.file_name).map(|path| (entry.file_name.clone(), path.clone())))
             .collect();
-        tokio::task::spawn_blocking(move || local_copies_blocking(&probes))
+        let sqlite = context.paths.sqlite.clone();
+        tokio::task::spawn_blocking(move || local_copies_blocking(&sqlite, &probes))
             .await
             .unwrap_or_default()
     };
@@ -717,7 +767,7 @@ pub async fn reconcile(context: &RelayContext, manifest: &Manifest) -> usize {
             );
         }
     }
-    inbox::enqueue(items)
+    inbox::enqueue_at(context.paths.sqlite.clone(), items)
         .await
         .iter()
         .filter(|o| matches!(o, inbox::EnqueueOutcome::Queued { .. } | inbox::EnqueueOutcome::Refreshed { .. }))
@@ -753,12 +803,12 @@ fn protect_current_copies(
     }
 }
 
-/// 盘上副本现状：存在性 + hash（`ledger::cached_copy_hash_blocking`，按指纹缓存）。算不出 hash 的只记存在性。
-fn local_copies_blocking(probes: &[(String, PathBuf)]) -> BTreeMap<String, LocalCopy> {
+/// 盘上副本现状：存在性 + hash（`ledger::cached_copy_hash_blocking_at`，按指纹缓存）。算不出 hash 的只记存在性。
+fn local_copies_blocking(sqlite_path: &Path, probes: &[(String, PathBuf)]) -> BTreeMap<String, LocalCopy> {
     let mut map = BTreeMap::new();
     for (file_name, path) in probes {
         let copy = if path.is_file() {
-            match ledger::cached_copy_hash_blocking(path, file_name) {
+            match ledger::cached_copy_hash_blocking_at(sqlite_path, path, file_name) {
                 Ok(hash) => LocalCopy { present: true, hash: Some(hash) },
                 Err(error) => {
                     log::debug!("relay-manifest 算本地副本 hash 失败 {}: {error}", path.display());
@@ -775,7 +825,7 @@ fn local_copies_blocking(probes: &[(String, PathBuf)]) -> BTreeMap<String, Local
 
 /// `POST relay/pull`：把已收到的全部对端清单重新对账一遍（含 dead 行重新排队）。
 pub async fn pull_all(context: &RelayContext) -> (usize, usize) {
-    let peers = load_peers().await;
+    let peers = load_peers_at(context.paths.sqlite.clone()).await;
     let mut queued = 0;
     let mut considered = 0;
     for peer in peers.into_iter().filter(|peer| peer.outcome == "ok") {
@@ -800,9 +850,14 @@ pub struct StoredPeer {
     pub received_at: String,
 }
 
-pub async fn load_peers() -> Vec<StoredPeer> {
-    tokio::task::spawn_blocking(|| -> rusqlite::Result<Vec<StoredPeer>> {
-        let conn = ledger::open_shared()?;
+pub async fn load_peers_at(sqlite_path: PathBuf) -> Vec<StoredPeer> {
+    tokio::task::spawn_blocking(move || -> rusqlite::Result<Vec<StoredPeer>> {
+        let Some(conn) = ledger::open_ro_if_exists(&sqlite_path) else {
+            return Ok(Vec::new());
+        };
+        if !ledger::table_exists(&conn, "relay_peers") {
+            return Ok(Vec::new());
+        }
         let mut stmt = conn.prepare("SELECT location, manifest, outcome, detail, received_at FROM relay_peers ORDER BY location")?;
         let rows = stmt.query_map([], |row| {
             Ok(StoredPeer {
@@ -822,9 +877,18 @@ pub async fn load_peers() -> Vec<StoredPeer> {
 }
 
 /// `GET /api/remote-sync/peers` 的响应体（纯函数部分 [`peers_view_from`]）。
-pub async fn peers_view(own_group: &str, own_location: &str, own_dbs: &[u32]) -> Value {
-    let peers = load_peers().await;
-    let last_broadcast: BTreeMap<u32, u32> = match tokio::task::spawn_blocking(ledger::load_watermarks_blocking).await {
+pub async fn peers_view_at(
+    sqlite_path: PathBuf,
+    own_group: &str,
+    own_location: &str,
+    own_dbs: &[u32],
+) -> Value {
+    let peers = load_peers_at(sqlite_path.clone()).await;
+    let last_broadcast: BTreeMap<u32, u32> = match tokio::task::spawn_blocking(move || {
+        ledger::load_watermarks_ro_at(&sqlite_path)
+    })
+    .await
+    {
         Ok(Ok(map)) => map.into_iter().map(|(dbnum, w)| (dbnum, w.sesno)).collect(),
         _ => BTreeMap::new(),
     };
@@ -1162,13 +1226,11 @@ mod tests {
     /// location / 自有库改回去之后，旧冲突必须消退；本站留在旧主题上的清单不能再记一次。
     #[tokio::test]
     async fn changed_location_does_not_keep_a_stale_duplicate_warning() {
-        let _guard = crate::relay::paths::test_lock();
+        let _guard = crate::relay::conflicts::test_lock();
         let dir = tempfile::tempdir().unwrap();
         let relay_paths = crate::relay::paths::RelayPaths::under(dir.path().join("relay"));
         relay_paths.ensure_dirs().unwrap();
-        let previous = crate::relay::paths::active();
-        crate::relay::paths::set_active(relay_paths.clone());
-        crate::relay::ledger::ensure_schema_blocking().unwrap();
+        crate::relay::ledger::ensure_schema_blocking_at(&relay_paths.sqlite).unwrap();
 
         let mut config = RelayConfig::for_test("stkgrp", "stkb");
         config.shared_secret.clear();
@@ -1199,7 +1261,7 @@ mod tests {
         assert!(warns("dbnums_overlap", "stkp"));
         handle_incoming(&context, &topic("stkp"), &wire("stkp", &our_host, &[6003, 6002])).await;
         assert!(warns("dbnums_overlap", "stkp"), "真实对端的重叠不能被本站旧清单清掉");
-        let peers = load_peers().await;
+        let peers = load_peers_at(relay_paths.sqlite.clone()).await;
         let stored = peers.iter().find(|peer| peer.location == "stkp").expect("对端清单还在");
         assert!(stored.manifest.contains(peer_host), "不能用本站旧清单覆盖真实对端");
         assert!(!warns("duplicate_location", "stkp"), "本站旧清单不能记成地址翻转");
@@ -1219,14 +1281,45 @@ mod tests {
         assert!(!warns("duplicate_location", "stkold"));
         assert!(!warns("dbnums_overlap", "stkold"));
         assert!(
-            load_peers().await.iter().all(|peer| peer.location != "stkold"),
+            load_peers_at(relay_paths.sqlite.clone()).await.iter().all(|peer| peer.location != "stkold"),
             "本站自己的旧清单行应当删掉"
         );
         assert!(warns("dbnums_overlap", "stkp"), "清旧行时不能波及仍在重叠的对端");
+    }
 
-        match previous {
-            Some(paths) => crate::relay::paths::set_active(paths),
-            None => crate::relay::paths::clear_active(),
+    #[test]
+    fn plan_reconcile_rejects_rooted_drive_unc_and_dot_rel_paths() {
+        let mut m = manifest();
+        let own: BTreeSet<u32> = [7000].into_iter().collect();
+        let watermarks = BTreeMap::new();
+        let indexed = BTreeMap::new();
+        let roots = vec![("SCB".to_string(), PathBuf::from(r"D:\project\SCB"))];
+        let local = BTreeMap::new();
+
+        for bad in [
+            r"C:\Windows\evil.db",
+            "C:/Windows/evil.db",
+            r"\evil\db",
+            "/etc/passwd",
+            r"\\server\share\db",
+            "sub/../escape",
+            ".",
+            "",
+            "   ",
+            "sub/file:stream",
+        ] {
+            m.owned[1].rel_path = bad.into();
+            let items = plan_reconcile(&m, &own, &watermarks, &indexed, &roots, &local);
+            assert!(
+                items.iter().all(|i| i.file_name != "scb6001_0001"),
+                "rel_path={bad:?} 不应当生成落盘条目，实际得到: {items:?}"
+            );
         }
+
+        m.owned[1].rel_path = "sub/scb6001_0001".into();
+        let items = plan_reconcile(&m, &own, &watermarks, &indexed, &roots, &local);
+        let ok_item = items.iter().find(|i| i.file_name == "scb6001_0001").unwrap();
+        let target = PathBuf::from(ok_item.target_path.as_deref().unwrap());
+        assert!(target.starts_with(r"D:\project\SCB"), "{}", target.display());
     }
 }
