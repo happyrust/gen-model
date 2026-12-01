@@ -3303,22 +3303,43 @@ pub fn load_scope_naming_config_from_path(
     }
 }
 
+pub(crate) fn resolve_rule_check_config_path_from(
+    explicit_env: Option<&std::ffi::OsStr>,
+    db_option_file: Option<&std::ffi::OsStr>,
+    cwd: &std::path::Path,
+) -> (std::path::PathBuf, bool) {
+    if let Some(exp) = explicit_env.filter(|v| !v.is_empty()) {
+        return (std::path::PathBuf::from(exp), true);
+    }
+    let mut candidates = Vec::new();
+    if let Some(dir) = db_option_file
+        .filter(|v| !v.is_empty())
+        .and_then(|raw| std::path::Path::new(raw).parent())
+        .filter(|dir| !dir.as_os_str().is_empty())
+    {
+        candidates.push(dir.join("rule_check.toml"));
+    }
+    candidates.push(cwd.join("rule_check.toml"));
+    candidates.push(cwd.join("resource").join("rule_check.toml"));
+    let chosen = candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| cwd.join("rule_check.toml"));
+    (chosen, false)
+}
+
+pub(crate) fn resolve_rule_check_config_path() -> (std::path::PathBuf, bool) {
+    let explicit = std::env::var_os(room_rules::RULE_CHECK_CONFIG_ENV);
+    let db_option = std::env::var_os("DB_OPTION_FILE");
+    resolve_rule_check_config_path_from(
+        explicit.as_deref(),
+        db_option.as_deref(),
+        std::path::Path::new("."),
+    )
+}
+
 pub fn current_scope_naming_config() -> ScopeNamingConfig {
-    let (path, explicit) =
-        if let Some(exp) = std::env::var_os(room_rules::RULE_CHECK_CONFIG_ENV).filter(|v| !v.is_empty()) {
-            (std::path::PathBuf::from(exp), true)
-        } else {
-            let p = std::env::var_os("DB_OPTION_FILE")
-                .filter(|v| !v.is_empty())
-                .and_then(|raw| {
-                    std::path::Path::new(&raw)
-                        .parent()
-                        .filter(|dir| !dir.as_os_str().is_empty())
-                        .map(|dir| dir.join("rule_check.toml"))
-                })
-                .unwrap_or_else(|| std::path::PathBuf::from("rule_check.toml"));
-            (p, false)
-        };
+    let (path, explicit) = resolve_rule_check_config_path();
     let mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
     static CACHE: std::sync::OnceLock<
         std::sync::RwLock<Option<(std::path::PathBuf, Option<std::time::SystemTime>, ScopeNamingConfig)>>,
@@ -4998,6 +5019,10 @@ impl ElementAttributes for MemoizedElementAttributes {
         self.ispe.insert(key, val);
         val
     }
+
+    fn lineage_epoch(&self) -> u64 {
+        self.inner.lineage_epoch()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, std::hash::Hash)]
@@ -5551,7 +5576,7 @@ pub(crate) async fn load_negative_openings(
         "FLOOR", "CFLOOR", "WALL", "GWALL", "CWALL", "STWALL", "PANE", "PFIT", "FIXING", "FITT",
         "SBFI",
     ];
-    let hosts: Vec<(RefU64, Aabb)> = {
+    let mut hosts: Vec<(RefU64, Aabb)> = {
         let tree = GLOBAL_AABB_TREE.read().await;
         if !spatial_state::current_state().is_ready() {
             return Arc::new(Vec::new());
@@ -5568,13 +5593,39 @@ pub(crate) async fn load_negative_openings(
     if hosts.is_empty() {
         return Arc::new(Vec::new());
     }
+    hosts.sort_unstable_by_key(|(r, _)| *r);
+    let epoch = attrs.lineage_epoch();
+    let hosts_hash = if epoch != 0 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for (refno, aabb) in &hosts {
+            refno.hash(&mut hasher);
+            for c in aabb.mins.coords.iter().chain(aabb.maxs.coords.iter()) {
+                c.to_bits().hash(&mut hasher);
+            }
+        }
+        Some(hasher.finish())
+    } else {
+        None
+    };
+    static NEG_MEMO: std::sync::OnceLock<
+        std::sync::RwLock<Vec<(u64, u64, Arc<Vec<(RefU64, String, Aabb)>>)>>,
+    > = std::sync::OnceLock::new();
+    if let Some(h) = hosts_hash {
+        let lock = NEG_MEMO.get_or_init(|| std::sync::RwLock::new(Vec::new()));
+        if let Ok(guard) = lock.read()
+            && let Some((_, _, cached)) = guard.iter().find(|(e, hh, _)| *e == epoch && *hh == h)
+        {
+            return Arc::clone(cached);
+        }
+    }
 
     let Ok(svc) = crate::fast_model::e3d_model_service::E3dModelService::from_current().await
     else {
         return Arc::new(Vec::new());
     };
 
-    let computed = tokio::task::spawn_blocking(move || {
+    let computed = tokio::task::spawn_blocking(move || -> Option<Vec<(RefU64, String, Aabb)>> {
         const NEG_NOUNS: &[&str] = &["NBOX", "NCYL", "NXTR"];
         const SUB_CONTAINERS: &[&str] = &[
             "SBFI", "CMPF", "TMPL", "PFIT", "FIXING", "FITT", "FLOOR", "CFLOOR",
@@ -5597,13 +5648,13 @@ pub(crate) async fn load_negative_openings(
             }
         }
         if neg_targets.is_empty() {
-            return Vec::new();
+            return Some(Vec::new());
         }
         let Some(first_dbnum) = neg_targets.iter().find_map(|(r, _, _)| attrs.dbnum_of(*r)) else {
-            return Vec::new();
+            return Some(Vec::new());
         };
         let Ok(set) = svc.build_set(first_dbnum, None) else {
-            return Vec::new();
+            return None;
         };
         let mut out = Vec::with_capacity(neg_targets.len());
         for (refno, noun, host_aabb) in neg_targets {
@@ -5621,12 +5672,27 @@ pub(crate) async fn load_negative_openings(
                 out.push((refno, noun, clipped));
             }
         }
-        out
+        Some(out)
     })
     .await
-    .unwrap_or_default();
+    .ok()
+    .flatten();
 
-    Arc::new(computed)
+    let Some(computed) = computed else {
+        return Arc::new(Vec::new());
+    };
+    let arc = Arc::new(computed);
+    if let Some(h) = hosts_hash {
+        let lock = NEG_MEMO.get_or_init(|| std::sync::RwLock::new(Vec::new()));
+        if let Ok(mut guard) = lock.write() {
+            guard.retain(|(e, hh, _)| !(*e == epoch && *hh == h));
+            if guard.len() >= 4 {
+                guard.remove(0);
+            }
+            guard.push((epoch, h, Arc::clone(&arc)));
+        }
+    }
+    arc
 }
 
 fn negative_local_bounds(
@@ -8738,5 +8804,46 @@ mod tests {
         assert_eq!(res.violations[0].source.refno, RefU64(200));
         assert_eq!(res.violations[0].target.refno, RefU64(210));
         assert!((res.violations[0].measured_mm - 150.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn resolve_rule_check_config_path_follows_documented_precedence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("cwd");
+        let db_dir = tmp.path().join("db");
+        std::fs::create_dir_all(cwd.join("resource")).unwrap();
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let db_opt = db_dir.join("DbOption.toml");
+        let resource_cfg = cwd.join("resource").join("rule_check.toml");
+        let cwd_cfg = cwd.join("rule_check.toml");
+        let db_cfg = db_dir.join("rule_check.toml");
+
+        std::fs::write(&resource_cfg, "[rooms]\n").unwrap();
+        assert_eq!(
+            resolve_rule_check_config_path_from(None, Some(db_opt.as_os_str()), &cwd),
+            (resource_cfg.clone(), false)
+        );
+
+        std::fs::write(&cwd_cfg, "[rooms]\n").unwrap();
+        assert_eq!(
+            resolve_rule_check_config_path_from(None, Some(db_opt.as_os_str()), &cwd),
+            (cwd_cfg.clone(), false)
+        );
+
+        std::fs::write(&db_cfg, "[rooms]\n").unwrap();
+        assert_eq!(
+            resolve_rule_check_config_path_from(None, Some(db_opt.as_os_str()), &cwd),
+            (db_cfg.clone(), false)
+        );
+
+        let explicit = tmp.path().join("custom.toml");
+        assert_eq!(
+            resolve_rule_check_config_path_from(
+                Some(explicit.as_os_str()),
+                Some(db_opt.as_os_str()),
+                &cwd,
+            ),
+            (explicit, true)
+        );
     }
 }

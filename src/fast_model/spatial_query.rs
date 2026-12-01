@@ -463,6 +463,10 @@ pub trait ElementAttributes: Send + Sync {
     ) -> Option<f32> {
         walk_ispe_spec_tree(self, ispe, temp_c, bore_mm, 0)
     }
+    /// 当前数据源会话代次（生产实现返回 >0；单测桩缺省为 0）。
+    fn lineage_epoch(&self) -> u64 {
+        0
+    }
 }
 
 /// 遍历 E3D `ISPE` 规范树（`SPEC -> SELE* -> SPCO -> CATR(SCOM).PARA[0]`），返回径向保温层厚度 `0.5 * PARA[0]`（mm）。
@@ -689,6 +693,9 @@ impl DirectTreeService {
 }
 
 impl ElementAttributes for DirectTreeService {
+    fn lineage_epoch(&self) -> u64 {
+        DirectTreeService::lineage_epoch(self)
+    }
     fn branch_root_of(&self, refno: RefU64) -> Option<RefU64> {
         self.ancestor_of_noun(refno, "BRAN").map(|(r, _)| r)
     }

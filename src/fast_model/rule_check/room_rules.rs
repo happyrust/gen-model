@@ -207,19 +207,8 @@ pub fn load_room_rule_config_from_path(
 }
 
 fn load_effective_room_rule_config() -> (RoomRuleConfig, Option<String>) {
-    if let Some(explicit) = std::env::var_os(RULE_CHECK_CONFIG_ENV).filter(|v| !v.is_empty()) {
-        return load_room_rule_config_from_path(std::path::Path::new(&explicit), true);
-    }
-    let default_path = std::env::var_os("DB_OPTION_FILE")
-        .filter(|v| !v.is_empty())
-        .and_then(|p| {
-            std::path::Path::new(&p)
-                .parent()
-                .filter(|dir| !dir.as_os_str().is_empty())
-                .map(|dir| dir.join("rule_check.toml"))
-        })
-        .unwrap_or_else(|| std::path::PathBuf::from("rule_check.toml"));
-    load_room_rule_config_from_path(&default_path, false)
+    let (path, explicit) = super::resolve_rule_check_config_path();
+    load_room_rule_config_from_path(&path, explicit)
 }
 
 // ---------------------------------------------------------------------------

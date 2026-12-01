@@ -3737,7 +3737,7 @@ A 时不存在 → `kind: "created"`；B 时不存在 → `"deleted"`；两头�
 
 #### 4.18.4 按项目热加载配置文件 `rule_check.toml`
 
-按 `RULE_CHECK_CONFIG` 环境变量 → `./rule_check.toml` → `./resource/rule_check.toml` 顺序查找，按文件 `mtime` 自动热加载（无需重启服务）；参考模板见 `scripts/templates/rule_check.example.toml`：
+按 `RULE_CHECK_CONFIG` 环境变量 → `dirname($DB_OPTION_FILE)/rule_check.toml`（若 `DB_OPTION_FILE` 含非空父目录且该文件存在）→ `./rule_check.toml` → `./resource/rule_check.toml` 顺序查找，按文件 `mtime` 自动热加载（无需重启服务）；参考模板见 `scripts/templates/rule_check.example.toml`：
 - `[rooms]`：覆盖电气房间号白名单、房间关键字、机柜/蓄电池/变压器后缀与门洞搜索余量。
 - `[scope_naming]`：覆盖仪控/电气 `SITE` 与仪表管/仪控设备/转接盒 `ZONE` 命名关键字。
 

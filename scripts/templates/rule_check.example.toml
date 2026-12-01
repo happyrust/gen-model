@@ -3,8 +3,9 @@
 # =============================================================================
 # 搜索顺序（按文件 mtime 自动热加载，无需重启 aios-database）：
 #   1. 环境变量 RULE_CHECK_CONFIG 指定的绝对或相对路径
-#   2. 服务当前工作目录下的 ./rule_check.toml
-#   3. ./resource/rule_check.toml
+#   2. $DB_OPTION_FILE 所在目录下的 rule_check.toml（当 DB_OPTION_FILE 已设置且该文件存在）
+#   3. 服务当前工作目录下的 ./rule_check.toml
+#   4. ./resource/rule_check.toml
 #
 # 以下所有字段均展示内置缺省值；按项目只需覆盖与缺省不同的键即可。
 

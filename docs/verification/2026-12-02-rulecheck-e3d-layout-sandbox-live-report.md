@@ -24,3 +24,7 @@ Verification ran against a sandbox copy of E3D 3.1 `AvevaPlantSample` (`APS`, da
 3. Excluded same-`EQUI` child primitives in `evaluate_pairs_with_caches` via `is_same_equipment_member`.
 4. Projected unsplit pass-through `ATTA` `pos` onto host straight `TUBI` segments in `BranchChain::from_query`.
 5. Corrected inward `TDIR` directions and inline `WELD` `PTSE` definitions in the APS PML macro suite so E3D and `gen-model` generate matching `TUBI` segments.
+
+## Post-Review Scope Note
+
+Later review commits isolated cross-MDB memoization (`NEG_MEMO`, `ispe_memo`, `UDA_BY_NAME`), aligned `rule_check.toml` search precedence, and updated the verification docs without altering geometry or BRAN evaluation logic. Both `project_hd` and `project_hh` rule-check suites pass (`152 passed`, `0 failed`, `1 ignored`), and the rebuilt release binary (`2026-12-02 04:14:29 +08:00`) passed live `AvevaMarineSample` smoke checks.
