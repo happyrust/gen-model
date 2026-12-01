@@ -4,6 +4,7 @@
 //! 日志在 `<安装根>\logs\broker.log`。口令只在调用 `mosquitto_passwd` 时出现在它的参数里，不进 `broker.json`、
 //! 不进日志、不进审计。进程跟代理不是一路：代理退出不带它走；`desired = running` 时代理起来会再拉起。
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -29,6 +30,52 @@ fn gate() -> &'static Mutex<()> {
 
 fn lock() -> std::sync::MutexGuard<'static, ()> {
     gate().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+static QUIESCED: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+
+fn quiesce_map() -> &'static Mutex<HashMap<PathBuf, usize>> {
+    QUIESCED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn quiesce_key(root: &Path) -> PathBuf {
+    let abs = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+    #[cfg(windows)]
+    return PathBuf::from(abs.to_string_lossy().to_ascii_lowercase());
+    #[cfg(not(windows))]
+    abs
+}
+
+fn enter_quiesce(root: &Path) {
+    let key = quiesce_key(root);
+    let mut g = quiesce_map().lock().unwrap_or_else(|e| e.into_inner());
+    *g.entry(key).or_insert(0) += 1;
+}
+
+fn leave_quiesce(root: &Path) {
+    let key = quiesce_key(root);
+    let mut g = quiesce_map().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(count) = g.get_mut(&key) {
+        if *count <= 1 {
+            g.remove(&key);
+        } else {
+            *count -= 1;
+        }
+    }
+}
+
+fn is_quiesced(root: &Path) -> bool {
+    let key = quiesce_key(root);
+    let g = quiesce_map().lock().unwrap_or_else(|e| e.into_inner());
+    g.get(&key).copied().unwrap_or(0) > 0
+}
+
+struct Unquiesce(PathBuf);
+
+impl Drop for Unquiesce {
+    fn drop(&mut self) {
+        leave_quiesce(&self.0);
+    }
 }
 
 pub fn mosquitto_dir(root: &Path) -> PathBuf {
@@ -179,28 +226,47 @@ impl FileState {
     }
 }
 
-fn load(root: &Path) -> FileState {
+enum LoadState {
+    Missing,
+    Loaded(FileState),
+    Broken(String),
+    IoErr(String),
+}
+
+fn load_state(root: &Path) -> LoadState {
     let path = state_path(root);
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FileState::default(),
-        Err(e) => {
-            let mut s = FileState::default();
-            s.last_error = Some(format!("读不了 broker.json：{e}"));
-            return s;
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LoadState::Missing,
+        Err(e) => return LoadState::IoErr(format!("读不了 broker.json：{e}")),
     };
     match serde_json::from_str::<FileState>(text.trim_start_matches('\u{feff}')) {
         Ok(s) if s.schema > SCHEMA => {
-            let mut bad = FileState::default();
-            bad.last_error = Some(format!("broker.json 的格式版本是 {}，本代理只认 {SCHEMA}", s.schema));
-            bad
+            LoadState::Broken(format!("broker.json 的格式版本是 {}，本代理只认 {SCHEMA}", s.schema))
         }
-        Ok(s) => s.normalize(),
-        Err(e) => {
-            let mut bad = FileState::default();
-            bad.last_error = Some(format!("broker.json 读不懂：{e}"));
-            bad
+        Ok(s) => LoadState::Loaded(s.normalize()),
+        Err(e) => LoadState::Broken(format!("broker.json 读不懂：{e}")),
+    }
+}
+
+fn load_for_status(root: &Path) -> FileState {
+    match load_state(root) {
+        LoadState::Missing => FileState::default(),
+        LoadState::Loaded(s) => s,
+        LoadState::Broken(msg) | LoadState::IoErr(msg) => {
+            let mut s = FileState::default();
+            s.last_error = Some(msg);
+            s
+        }
+    }
+}
+
+fn load_for_mutate(root: &Path) -> Result<FileState, Fail> {
+    match load_state(root) {
+        LoadState::Missing => Ok(FileState::default()),
+        LoadState::Loaded(s) => Ok(s),
+        LoadState::Broken(msg) | LoadState::IoErr(msg) => {
+            Err(Fail::new(500, proto::error_code::INTERNAL, msg))
         }
     }
 }
@@ -211,11 +277,19 @@ fn save(root: &Path, state: &FileState) -> Result<(), String> {
     atomic_write(&path, text.as_bytes())
 }
 
+fn tmp_path_for(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| format!("{}.tmp", n.to_string_lossy()))
+        .unwrap_or_else(|| "broker.tmp".into());
+    path.with_file_name(name)
+}
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("建不了目录 {}：{e}", dir.display()))?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let tmp = tmp_path_for(path);
     let write = || -> std::io::Result<()> {
         let mut f = File::create(&tmp)?;
         f.write_all(bytes)?;
@@ -229,6 +303,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
+#[derive(Debug)]
 struct Fail {
     status: u16,
     code: &'static str,
@@ -433,9 +508,9 @@ fn start_process(root: &Path, state: &mut FileState) -> Result<(), String> {
     if let Some(dir) = log_path(root).parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("建不了日志目录：{e}"))?;
     }
-    write_text(&acl_path(root), &render_acl(&state.accounts))?;
+    atomic_write(&acl_path(root), render_acl(&state.accounts).as_bytes())?;
     let conf = render_conf(&state.bind, state.port, &passwd_path(root), &acl_path(root), &data_dir(root), &log_path(root));
-    write_text(&conf_path(root), &conf)?;
+    atomic_write(&conf_path(root), conf.as_bytes())?;
     let err_file = open_trunc(&err_path(root))?;
     let exe = mosquitto_exe(root);
     let pid = spawn_mosquitto(&exe, &conf_path(root), err_file)?;
@@ -455,15 +530,6 @@ fn start_process(root: &Path, state: &mut FileState) -> Result<(), String> {
     state.started_at = Some(timefmt::now_iso());
     state.last_error = None;
     Ok(())
-}
-
-fn write_text(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("建不了目录 {}：{e}", dir.display()))?;
-    }
-    let mut f = File::create(path).map_err(|e| format!("写不了 {}：{e}", path.display()))?;
-    f.write_all(text.as_bytes()).map_err(|e| format!("写不了 {}：{e}", path.display()))?;
-    f.sync_all().map_err(|e| format!("写不了 {}：{e}", path.display()))
 }
 
 fn open_trunc(path: &Path) -> Result<File, String> {
@@ -502,6 +568,17 @@ fn spawn_mosquitto(exe: &Path, conf: &Path, err_file: File) -> Result<u32, Strin
     Ok(pid)
 }
 
+fn exe_stamp(exe: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(exe).ok()?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), modified))
+}
+
 fn version_of(exe: &Path) -> String {
     if let Some(v) = version_cache(exe) {
         return v;
@@ -514,20 +591,29 @@ fn version_of(exe: &Path) -> String {
 }
 
 fn version_cache(exe: &Path) -> Option<String> {
+    let stamp = exe_stamp(exe);
     let g = VERSIONS.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap_or_else(|e| e.into_inner());
-    g.iter().find(|(p, _)| p == exe).map(|(_, v)| v.clone())
+    g.iter().find(|(p, s, _)| p == exe && *s == stamp).map(|(_, _, v)| v.clone())
 }
 
 fn remember_version(exe: &Path, v: &str) {
+    let stamp = exe_stamp(exe);
     let mut g = VERSIONS.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(slot) = g.iter_mut().find(|(p, _)| p == exe) {
-        slot.1 = v.to_string();
+    if let Some(slot) = g.iter_mut().find(|(p, _, _)| p == exe) {
+        slot.1 = stamp;
+        slot.2 = v.to_string();
     } else {
-        g.push((exe.to_path_buf(), v.to_string()));
+        g.push((exe.to_path_buf(), stamp, v.to_string()));
     }
 }
 
-static VERSIONS: OnceLock<Mutex<Vec<(PathBuf, String)>>> = OnceLock::new();
+fn clear_version_cache(root: &Path) {
+    let key = quiesce_key(root);
+    let mut g = VERSIONS.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|(p, _, _)| !(p.starts_with(root) || quiesce_key(p).starts_with(&key)));
+}
+
+static VERSIONS: OnceLock<Mutex<Vec<(PathBuf, Option<(u64, u128)>, String)>>> = OnceLock::new();
 
 fn probe_version(exe: &Path) -> String {
     let mut cmd = Command::new(exe);
@@ -567,7 +653,14 @@ fn parse_version(text: &str) -> Option<String> {
 /// 代理启动、以及每 60 秒：`desired = running` 且记的进程不在了就拉起。失败写 `last_error`，返回那句原因。
 pub fn ensure_desired(root: &Path) -> Option<String> {
     let _g = lock();
-    let mut state = load(root);
+    if is_quiesced(root) {
+        return None;
+    }
+    let mut state = match load_state(root) {
+        LoadState::Missing => return None,
+        LoadState::Loaded(s) => s,
+        LoadState::Broken(msg) | LoadState::IoErr(msg) => return Some(msg),
+    };
     if state.desired != "running" {
         return None;
     }
@@ -610,16 +703,29 @@ pub fn ensure_desired(root: &Path) -> Option<String> {
 /// 换文件前停进程，不改 `desired`。真停了一个进程才回 `true`。
 pub fn quiesce(root: &Path) -> bool {
     let _g = lock();
-    let mut state = load(root);
+    enter_quiesce(root);
+    let mut state = match load_state(root) {
+        LoadState::Loaded(s) => s,
+        LoadState::Missing | LoadState::Broken(_) | LoadState::IoErr(_) => return false,
+    };
+    let had_pid = state.pid.is_some();
     let stopped = stop_process(&mut state);
-    let _ = save(root, &state);
+    if stopped || (had_pid && state.pid.is_none()) {
+        let _ = save(root, &state);
+    }
     stopped
 }
 
 /// 换完文件：`desired = running` 就再拉起。没这个打算回 `Ok(false)`。
 pub fn resume(root: &Path) -> Result<bool, String> {
     let _g = lock();
-    let mut state = load(root);
+    let _unquiesce = Unquiesce(root.to_path_buf());
+    clear_version_cache(root);
+    let mut state = match load_state(root) {
+        LoadState::Missing => return Ok(false),
+        LoadState::Loaded(s) => s,
+        LoadState::Broken(msg) | LoadState::IoErr(msg) => return Err(msg),
+    };
     if state.desired != "running" {
         return Ok(false);
     }
@@ -656,6 +762,16 @@ fn same_group(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
+fn check_not_busy(sh: &std::sync::Arc<Shared>, root: &Path) -> Option<Response> {
+    if let Some(id) = sh.default_site().active_job_id() {
+        return Some(err_busy(format!("有任务 #{id} 正在跑，暂时不能操作 broker"), Some(id)));
+    }
+    if is_quiesced(root) {
+        return Some(err_busy("正在升级换文件，暂时不能操作 broker", None));
+    }
+    None
+}
+
 /// `GET/POST/PUT/DELETE /v1/broker/*`。调用方已经挡掉了带站点的路径。
 pub(crate) async fn handle(sh: &std::sync::Arc<Shared>, req: &Request) -> Response {
     let segs: Vec<&str> = req.path.trim_end_matches('/').split('/').filter(|s| !s.is_empty()).collect();
@@ -663,11 +779,23 @@ pub(crate) async fn handle(sh: &std::sync::Arc<Shared>, req: &Request) -> Respon
     let root = sh.cfg.root.clone();
     let outcome = match (method, segs.as_slice()) {
         ("GET", ["v1", "broker", "status"]) => status_resp(&root, req).await,
-        ("POST", ["v1", "broker", "start"]) => start_resp(sh, req, &root).await,
-        ("POST", ["v1", "broker", "stop"]) => stop_resp(sh, req, &root).await,
+        ("POST", ["v1", "broker", "start"]) => match check_not_busy(sh, &root) {
+            Some(r) => r,
+            None => start_resp(sh, req, &root).await,
+        },
+        ("POST", ["v1", "broker", "stop"]) => match check_not_busy(sh, &root) {
+            Some(r) => r,
+            None => stop_resp(sh, req, &root).await,
+        },
         ("GET", ["v1", "broker", "accounts"]) => accounts_resp(&root).await,
-        ("PUT", ["v1", "broker", "accounts"]) => put_resp(sh, req, &root).await,
-        ("DELETE", ["v1", "broker", "accounts"]) => delete_resp(sh, req, &root).await,
+        ("PUT", ["v1", "broker", "accounts"]) => match check_not_busy(sh, &root) {
+            Some(r) => r,
+            None => put_resp(sh, req, &root).await,
+        },
+        ("DELETE", ["v1", "broker", "accounts"]) => match check_not_busy(sh, &root) {
+            Some(r) => r,
+            None => delete_resp(sh, req, &root).await,
+        },
         _ => match method_allow(&segs) {
             Some(allow) => err(405, proto::error_code::METHOD_NOT_ALLOWED, format!("这个端点只认 {allow}")).with_header("Allow", allow),
             None => err(404, proto::error_code::NOT_FOUND, "没有这个端点"),
@@ -696,7 +824,7 @@ async fn status_resp(root: &PathBuf, req: &Request) -> Response {
     let root = root.clone();
     let st = tokio::task::spawn_blocking(move || {
         let _g = lock();
-        let state = load(&root);
+        let state = load_for_status(&root);
         status_of(&root, &state, probe)
     })
     .await;
@@ -710,11 +838,12 @@ async fn accounts_resp(root: &PathBuf) -> Response {
     let root = root.clone();
     let rows = tokio::task::spawn_blocking(move || {
         let _g = lock();
-        load(&root).accounts
+        load_for_mutate(&root).map(|s| s.accounts)
     })
     .await;
     match rows {
-        Ok(accounts) => json_ok(&serde_json::json!({ "schema": SCHEMA, "agent_version": AGENT_VERSION, "accounts": accounts })),
+        Ok(Ok(accounts)) => json_ok(&serde_json::json!({ "schema": SCHEMA, "agent_version": AGENT_VERSION, "accounts": accounts })),
+        Ok(Err(f)) => err(f.status, f.code, f.message),
         Err(e) => err(500, proto::error_code::INTERNAL, format!("读 broker 账号异常：{e}")),
     }
 }
@@ -748,8 +877,11 @@ async fn start_resp(sh: &std::sync::Arc<Shared>, req: &Request, root: &Path) -> 
 
 fn do_start(root: &Path, port: Option<u16>, bind: Option<String>) -> Result<proto::BrokerStatus, Fail> {
     let _g = lock();
+    if is_quiesced(root) {
+        return Err(Fail::new(409, proto::error_code::BUSY, "正在升级换文件，暂时不能操作 broker"));
+    }
     require_broker_exe(root)?;
-    let mut state = load(root);
+    let mut state = load_for_mutate(root)?;
     let port = port.unwrap_or(state.port);
     let bind = bind.filter(|s| !s.is_empty()).unwrap_or_else(|| state.bind.clone());
     check_port(port)?;
@@ -757,13 +889,20 @@ fn do_start(root: &Path, port: Option<u16>, bind: Option<String>) -> Result<prot
     if state.accounts.is_empty() {
         return Err(Fail::new(409, proto::error_code::REJECTED, "先建账号"));
     }
-    if process_is_ours(&state) && state.port == port && state.bind == bind {
+    let ours = process_is_ours(&state);
+    if ours && state.port == port && state.bind == bind {
         state.desired = "running".into();
         state.last_error = None;
         save(root, &state).map_err(|e| Fail::new(500, proto::error_code::INTERNAL, e))?;
         return Ok(status_of(root, &state, None));
     }
-    if process_is_ours(&state) {
+    if (!ours || state.port != port)
+        && let Some(owner) = port_taken(port)
+    {
+        let name = if owner.name.is_empty() { "程序名未知".to_string() } else { owner.name.clone() };
+        return Err(Fail::new(409, proto::error_code::BROKER_PORT_TAKEN, format!("端口 {port} 被别的进程占着（pid {}，{name}）", owner.pid)));
+    }
+    if ours {
         let dying = state.pid;
         let old_port = state.port;
         stop_process(&mut state);
@@ -822,7 +961,10 @@ pub fn force_stop(root: &Path) {
 
 fn do_stop(root: &Path) -> Result<proto::BrokerStatus, Fail> {
     let _g = lock();
-    let mut state = load(root);
+    if is_quiesced(root) {
+        return Err(Fail::new(409, proto::error_code::BUSY, "正在升级换文件，暂时不能操作 broker"));
+    }
+    let mut state = load_for_mutate(root)?;
     stop_process(&mut state);
     state.desired = "stopped".into();
     state.last_error = None;
@@ -884,8 +1026,11 @@ struct PutOut {
 
 fn do_put(root: &Path, group_id: &str, password: &str) -> Result<PutOut, Fail> {
     let _g = lock();
+    if is_quiesced(root) {
+        return Err(Fail::new(409, proto::error_code::BUSY, "正在升级换文件，暂时不能操作 broker"));
+    }
     require_installed(root)?;
-    let mut state = load(root);
+    let mut state = load_for_mutate(root)?;
     let username = username_for(group_id);
     let existing = state.accounts.iter().position(|a| same_group(&a.group_id, group_id));
     let created = existing.is_none();
@@ -905,7 +1050,7 @@ fn do_put(root: &Path, group_id: &str, password: &str) -> Result<PutOut, Fail> {
         None => state.accounts.push(proto::BrokerAccount { username: username.clone(), group_id: group_id.to_string(), created_at: now }),
     }
     let acl = render_acl(&state.accounts);
-    write_text(&acl_path(root), &acl).map_err(|e| Fail::new(500, proto::error_code::INTERNAL, e))?;
+    atomic_write(&acl_path(root), acl.as_bytes()).map_err(|e| Fail::new(500, proto::error_code::INTERNAL, e))?;
     let reloaded = match reload(root, &mut state) {
         Ok(v) => v,
         Err(e) => {
@@ -953,7 +1098,10 @@ struct DelOut {
 
 fn do_delete(root: &Path, group_id: &str) -> Result<DelOut, Fail> {
     let _g = lock();
-    let mut state = load(root);
+    if is_quiesced(root) {
+        return Err(Fail::new(409, proto::error_code::BUSY, "正在升级换文件，暂时不能操作 broker"));
+    }
+    let mut state = load_for_mutate(root)?;
     let Some(i) = state.accounts.iter().position(|a| same_group(&a.group_id, group_id)) else {
         return Ok(DelOut { removed: false, reloaded: false });
     };
@@ -962,7 +1110,7 @@ fn do_delete(root: &Path, group_id: &str) -> Result<DelOut, Fail> {
     if passwd_exe(root).is_file() {
         delete_passwd_user(root, &username).map_err(|e| Fail::new(500, proto::error_code::INTERNAL, e))?;
     }
-    write_text(&acl_path(root), &render_acl(&state.accounts)).map_err(|e| Fail::new(500, proto::error_code::INTERNAL, e))?;
+    atomic_write(&acl_path(root), render_acl(&state.accounts).as_bytes()).map_err(|e| Fail::new(500, proto::error_code::INTERNAL, e))?;
     let reloaded = if state.accounts.is_empty() {
         let stopped = process_is_ours(&state);
         if stopped {
@@ -986,6 +1134,10 @@ fn do_delete(root: &Path, group_id: &str) -> Result<DelOut, Fail> {
 
 fn err(status: u16, code: &str, message: impl Into<String>) -> Response {
     json_ok_status(status, &proto::ErrorBody { schema: SCHEMA, agent_version: AGENT_VERSION.into(), error: code.into(), message: message.into(), busy_job_id: None })
+}
+
+fn err_busy(message: impl Into<String>, busy_job_id: Option<u64>) -> Response {
+    json_ok_status(409, &proto::ErrorBody { schema: SCHEMA, agent_version: AGENT_VERSION.into(), error: proto::error_code::BUSY.into(), message: message.into(), busy_job_id })
 }
 
 fn json_ok<T: Serialize>(v: &T) -> Response {
@@ -1316,5 +1468,119 @@ mod tests {
         assert_eq!(owner.pid, std::process::id(), "{owner:?}");
         assert!(!owner.name.is_empty(), "{owner:?}");
         drop(listener);
+    }
+
+    fn seed_dummy_mosquitto(root: &Path) {
+        let dir = mosquitto_dir(root);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(mosquitto_exe(root), b"dummy-mosq").unwrap();
+        std::fs::write(passwd_exe(root), b"dummy-passwd").unwrap();
+    }
+
+    #[test]
+    fn quiesce_blocks_ensure_desired_and_mutators_until_resume() {
+        let root = std::env::temp_dir().join(format!("broker-quiesce-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        seed_dummy_mosquitto(&root);
+        let state = FileState {
+            schema: SCHEMA,
+            port: 1883,
+            bind: DEFAULT_BIND.into(),
+            desired: "running".into(),
+            pid: None,
+            started_at: None,
+            started_ticks: 0,
+            last_error: None,
+            accounts: vec![proto::BrokerAccount {
+                username: "collab-scb-main".into(),
+                group_id: "scb-main".into(),
+                created_at: "2026-11-30T00:00:00Z".into(),
+            }],
+        };
+        save(&root, &state).unwrap();
+        let before = std::fs::read(state_path(&root)).unwrap();
+
+        assert!(!quiesce(&root));
+        assert_eq!(std::fs::read(state_path(&root)).unwrap(), before, "quiesce 不得改写静态配置");
+        assert!(ensure_desired(&root).is_none(), "quiesce 期间 ensure_desired 必须跳过拉起");
+        assert_eq!(std::fs::read(state_path(&root)).unwrap(), before, "ensure_desired 不得改写 broker.json");
+
+        assert_eq!(do_stop(&root).err().map(|e| (e.status, e.code)), Some((409, proto::error_code::BUSY)));
+        assert_eq!(do_start(&root, None, None).err().map(|e| (e.status, e.code)), Some((409, proto::error_code::BUSY)));
+        assert_eq!(do_put(&root, "scb-main", "0123456789abcdef").err().map(|e| (e.status, e.code)), Some((409, proto::error_code::BUSY)));
+        assert_eq!(do_delete(&root, "scb-main").err().map(|e| (e.status, e.code)), Some((409, proto::error_code::BUSY)));
+
+        let _ = resume(&root);
+        let after = do_stop(&root).expect("resume 后即便拉起失败也必须解除静默");
+        assert_eq!(after.desired, "stopped");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_broker_json_is_never_overwritten_and_surfaces_in_status() {
+        let root = std::env::temp_dir().join(format!("broker-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        seed_dummy_mosquitto(&root);
+        std::fs::create_dir_all(broker_dir(&root)).unwrap();
+        let raw = b"{corrupt json";
+        std::fs::write(state_path(&root), raw).unwrap();
+        std::fs::write(acl_path(&root), b"keep-acl").unwrap();
+
+        let status = status_of(&root, &load_for_status(&root), None);
+        assert!(status.last_error.is_some(), "status 应暴露 broker.json 损坏错误: {status:?}");
+
+        assert!(!quiesce(&root));
+        assert_eq!(std::fs::read(state_path(&root)).unwrap(), raw, "quiesce 不得覆盖损坏的 broker.json");
+        assert!(resume(&root).is_err(), "损坏时 resume 应显式失败");
+        assert_eq!(std::fs::read(state_path(&root)).unwrap(), raw, "resume 不得覆盖损坏的 broker.json");
+        assert!(ensure_desired(&root).is_some(), "损坏时 ensure_desired 应返回错误而不是静默忽略");
+        assert_eq!(std::fs::read(state_path(&root)).unwrap(), raw);
+
+        assert_eq!(do_stop(&root).err().map(|e| e.status), Some(500));
+        assert_eq!(do_start(&root, None, None).err().map(|e| e.status), Some(500));
+        assert_eq!(do_put(&root, "scb-main", "0123456789abcdef").err().map(|e| e.status), Some(500));
+        assert_eq!(do_delete(&root, "scb-main").err().map(|e| e.status), Some(500));
+        assert_eq!(std::fs::read(state_path(&root)).unwrap(), raw, "任何操作都不得覆盖损坏的 broker.json");
+        assert_eq!(std::fs::read(acl_path(&root)).unwrap(), b"keep-acl", "失败闭合后不得改写 acl");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quiesce_on_missing_broker_json_does_not_create_file() {
+        let root = std::env::temp_dir().join(format!("broker-missing-quiesce-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(!state_path(&root).exists());
+
+        assert!(!quiesce(&root));
+        assert!(!state_path(&root).exists(), "缺失 broker.json 时 quiesce 不得新建文件");
+        assert_eq!(resume(&root), Ok(false));
+        assert!(!state_path(&root).exists(), "缺失 broker.json 时 resume 不得新建文件");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn version_cache_invalidates_when_binary_changes_or_on_resume() {
+        let root = std::env::temp_dir().join(format!("broker-vcache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(mosquitto_dir(&root)).unwrap();
+        let exe = mosquitto_exe(&root);
+        std::fs::write(&exe, b"v1").unwrap();
+
+        remember_version(&exe, "2.1.2");
+        assert_eq!(version_cache(&exe).as_deref(), Some("2.1.2"));
+
+        std::fs::write(&exe, b"version-2-longer-payload").unwrap();
+        assert_eq!(version_cache(&exe), None, "二进制变更后缓存应失效");
+
+        remember_version(&exe, "2.1.3");
+        assert_eq!(version_cache(&exe).as_deref(), Some("2.1.3"));
+        assert!(!quiesce(&root));
+        assert_eq!(resume(&root), Ok(false));
+        assert_eq!(version_cache(&exe), None, "resume 后该根目录版本缓存应清空");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -962,9 +962,9 @@ async fn serve_with_ready(
     #[cfg(feature = "collab_relay")]
     let app = {
         let ctx = collab::CollabCtx::from_process();
-        crate::relay::paths::set_active(ctx.paths.clone());
         crate::relay::resume::spawn(crate::relay::resume::ResumeHooks {
             paths: ctx.paths.clone(),
+            backend_project_code: ctx.backend_project_code.clone(),
             project_roots: std::sync::Arc::clone(&ctx.project_roots),
         });
         app.merge(collab::router(ctx))

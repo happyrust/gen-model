@@ -433,12 +433,12 @@ pub fn prune_in(conn: &Connection, keep_days: i64, now: DateTime<Utc>) -> rusqli
 // 异步包装（都走 spawn_blocking；失败只 warn）
 // ---------------------------------------------------------------------------
 
-pub async fn enqueue(items: Vec<InboxItem>) -> Vec<EnqueueOutcome> {
+pub async fn enqueue_at(sqlite_path: std::path::PathBuf, items: Vec<InboxItem>) -> Vec<EnqueueOutcome> {
     if items.is_empty() {
         return Vec::new();
     }
     let result = tokio::task::spawn_blocking(move || -> rusqlite::Result<Vec<EnqueueOutcome>> {
-        let mut conn = ledger::open_shared()?;
+        let mut conn = ledger::open_shared_at(&sqlite_path)?;
         let tx = conn.transaction()?;
         let now = Utc::now();
         let mut out = Vec::with_capacity(items.len());
@@ -462,9 +462,14 @@ pub async fn enqueue(items: Vec<InboxItem>) -> Vec<EnqueueOutcome> {
     }
 }
 
-pub async fn counts() -> InboxCounts {
-    match tokio::task::spawn_blocking(|| -> rusqlite::Result<InboxCounts> {
-        let conn = ledger::open_shared()?;
+pub async fn counts_at(sqlite_path: std::path::PathBuf) -> InboxCounts {
+    match tokio::task::spawn_blocking(move || -> rusqlite::Result<InboxCounts> {
+        let Some(conn) = ledger::open_ro_if_exists(&sqlite_path) else {
+            return Ok(InboxCounts::default());
+        };
+        if !ledger::table_exists(&conn, "relay_inbox") {
+            return Ok(InboxCounts::default());
+        }
         counts_in(&conn)
     })
     .await
@@ -478,9 +483,18 @@ pub async fn counts() -> InboxCounts {
     }
 }
 
-pub async fn list(state: Option<InboxState>, limit: usize) -> rusqlite::Result<Vec<InboxRow>> {
+pub async fn list_at(
+    sqlite_path: std::path::PathBuf,
+    state: Option<InboxState>,
+    limit: usize,
+) -> rusqlite::Result<Vec<InboxRow>> {
     tokio::task::spawn_blocking(move || {
-        let conn = ledger::open_shared()?;
+        let Some(conn) = ledger::open_ro_if_exists(&sqlite_path) else {
+            return Ok(Vec::new());
+        };
+        if !ledger::table_exists(&conn, "relay_inbox") {
+            return Ok(Vec::new());
+        }
         list_in(&conn, state, limit)
     })
     .await
@@ -491,9 +505,9 @@ pub async fn list(state: Option<InboxState>, limit: usize) -> rusqlite::Result<V
     })
 }
 
-pub async fn retry(id: String) -> rusqlite::Result<bool> {
+pub async fn retry_at(sqlite_path: std::path::PathBuf, id: String) -> rusqlite::Result<bool> {
     tokio::task::spawn_blocking(move || {
-        let conn = ledger::open_shared()?;
+        let conn = ledger::open_shared_at(&sqlite_path)?;
         retry_in(&conn, &id, Utc::now())
     })
     .await
@@ -505,9 +519,9 @@ pub async fn retry(id: String) -> rusqlite::Result<bool> {
 }
 
 /// 清掉 7 天前的 done / superseded 行，启动时顺手跑一次。
-pub async fn housekeeping() {
-    let _ = tokio::task::spawn_blocking(|| -> rusqlite::Result<()> {
-        let conn = ledger::open_shared()?;
+pub async fn housekeeping_at(sqlite_path: std::path::PathBuf) {
+    let _ = tokio::task::spawn_blocking(move || -> rusqlite::Result<()> {
+        let conn = ledger::open_shared_at(&sqlite_path)?;
         let recovered = recover_running_in(&conn, Utc::now())?;
         if recovered > 0 {
             log::info!("[relay-inbox] 把上次没跑完的 {recovered} 行拨回 pending");
@@ -525,8 +539,26 @@ pub async fn housekeeping() {
 // worker
 // ---------------------------------------------------------------------------
 
-/// 收件箱 worker：常驻，直到被 `relay::stop` abort。`max_attempts` 取配置的 `inbox_max_attempts`。
-pub async fn run_worker(shared: SharedContext, max_attempts: u32, backup_keep: usize) {
+async fn sleep_or_stop(stop_rx: &mut tokio::sync::watch::Receiver<bool>, dur: Duration) -> bool {
+    if *stop_rx.borrow() {
+        return true;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(dur) => *stop_rx.borrow(),
+        changed = stop_rx.changed() => match changed {
+            Ok(()) => *stop_rx.borrow(),
+            Err(_) => true,
+        }
+    }
+}
+
+/// 收件箱 worker：常驻，直到 `stop_rx` 收到停止信号。`max_attempts` 取配置的 `inbox_max_attempts`。
+pub async fn run_worker(
+    shared: SharedContext,
+    max_attempts: u32,
+    backup_keep: usize,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) {
     let max_attempts = max_attempts.max(1);
     log::info!(
         "[relay-inbox] worker 启动：轮询 {POLL_INTERVAL:?}，最多重试 {max_attempts} 次，保留 {backup_keep} 个备份"
@@ -535,8 +567,12 @@ pub async fn run_worker(shared: SharedContext, max_attempts: u32, backup_keep: u
     // 相当于回执；按「队列空」而不是「每个文件」触发，一批文件只发一次。
     let mut landed_since_idle = false;
     loop {
-        let claimed = tokio::task::spawn_blocking(|| -> rusqlite::Result<Option<InboxRow>> {
-            let conn = ledger::open_shared()?;
+        if *stop_rx.borrow() {
+            return;
+        }
+        let sqlite = shared.current().paths.sqlite.clone();
+        let claimed = tokio::task::spawn_blocking(move || -> rusqlite::Result<Option<InboxRow>> {
+            let conn = ledger::open_shared_at(&sqlite)?;
             claim_next_in(&conn, Utc::now())
         })
         .await;
@@ -547,32 +583,40 @@ pub async fn run_worker(shared: SharedContext, max_attempts: u32, backup_keep: u
                     landed_since_idle = false;
                     super::manifest::request_push();
                 }
-                tokio::time::sleep(POLL_INTERVAL).await;
+                if sleep_or_stop(&mut stop_rx, POLL_INTERVAL).await {
+                    return;
+                }
                 continue;
             }
             Ok(Err(error)) => {
                 log::warn!("[relay-inbox] 取队失败，{POLL_INTERVAL:?} 后再试: {error}");
-                tokio::time::sleep(POLL_INTERVAL).await;
+                if sleep_or_stop(&mut stop_rx, POLL_INTERVAL).await {
+                    return;
+                }
                 continue;
             }
             Err(error) => {
                 log::warn!("[relay-inbox] 取队任务异常: {error}");
-                tokio::time::sleep(POLL_INTERVAL).await;
+                if sleep_or_stop(&mut stop_rx, POLL_INTERVAL).await {
+                    return;
+                }
                 continue;
             }
         };
         let context = shared.current();
+        let sqlite = context.paths.sqlite.clone();
         let _guard = super::activity::begin(&row);
         let outcome = super::file_sync::land_inbox_item(&context, &row, backup_keep).await;
         if matches!(outcome, super::file_sync::LandOutcome::Landed { .. }) {
             landed_since_idle = true;
         }
-        settle(row, outcome, max_attempts).await;
+        settle_at(sqlite, row, outcome, max_attempts).await;
     }
 }
 
-/// 把一次落盘结果写回收件箱 + 台账。
-pub(crate) async fn settle(
+/// 把一次落盘结果写回收件箱 + 台账（同库单事务原子提交）。
+pub(crate) async fn settle_at(
+    sqlite_path: std::path::PathBuf,
     row: InboxRow,
     outcome: super::file_sync::LandOutcome,
     max_attempts: u32,
@@ -597,7 +641,20 @@ pub(crate) async fn settle(
         ledger_row
     };
 
-    match outcome {
+    enum InboxUpdate {
+        Complete {
+            status: &'static str,
+        },
+        Fail {
+            attempts: u32,
+            next: DateTime<Utc>,
+            status: &'static str,
+            error: String,
+            dead: bool,
+        },
+    }
+
+    let (ledger_rows, inbox_update) = match outcome {
         LandOutcome::Landed {
             status,
             detail,
@@ -610,19 +667,21 @@ pub(crate) async fn settle(
                 sesno_seen,
                 row.attempts + 1
             );
-            ledger::record(vec![make_row(status, detail, sesno_seen)]).await;
-            mark(row.id.clone(), move |conn, id| {
-                complete_in(conn, id, status.as_str(), now)
-            })
-            .await;
+            (
+                vec![make_row(status, detail, sesno_seen)],
+                InboxUpdate::Complete {
+                    status: status.as_str(),
+                },
+            )
         }
         LandOutcome::Skipped { reason } => {
             log::info!("[relay-inbox] {} 跳过: {reason}", row.file_name);
-            ledger::record(vec![make_row(VerifyStatus::Skipped, Some(reason), None)]).await;
-            mark(row.id.clone(), move |conn, id| {
-                complete_in(conn, id, VerifyStatus::Skipped.as_str(), now)
-            })
-            .await;
+            (
+                vec![make_row(VerifyStatus::Skipped, Some(reason), None)],
+                InboxUpdate::Complete {
+                    status: VerifyStatus::Skipped.as_str(),
+                },
+            )
         }
         LandOutcome::Retry {
             status,
@@ -634,18 +693,18 @@ pub(crate) async fn settle(
             let dead = attempts >= max_attempts;
             let wait = backoff_secs(attempts);
             let next = now + chrono::Duration::seconds(wait as i64);
+            let mut rows = Vec::new();
             if dead {
                 log::error!(
                     "[relay-inbox] {} 第 {attempts} 次失败，达到上限，标 dead: {} {error}",
                     row.file_name,
                     status.as_str()
                 );
-                ledger::record(vec![make_row(
+                rows.push(make_row(
                     status,
                     Some(format!("dead after {attempts} attempts: {error}")),
                     sesno_seen,
-                )])
-                .await;
+                ));
             } else {
                 log::warn!(
                     "[relay-inbox] {} 第 {attempts} 次失败，{wait}s 后重试: {} {error}",
@@ -654,33 +713,109 @@ pub(crate) async fn settle(
                 );
                 if attempts == 1 {
                     // 首次失败落一行问题行（「B 为什么没收到 X」在 /ledger 查得到），之后重试只更新收件箱
-                    ledger::record(vec![make_row(status, Some(error.clone()), sesno_seen)]).await;
+                    rows.push(make_row(status, Some(error.clone()), sesno_seen));
                 }
             }
-            let status_str = status.as_str();
-            mark(row.id.clone(), move |conn, id| {
-                fail_in(conn, id, attempts, next, status_str, &error, dead, now)
-            })
-            .await;
+            (
+                rows,
+                InboxUpdate::Fail {
+                    attempts,
+                    next,
+                    status: status.as_str(),
+                    error,
+                    dead,
+                },
+            )
         }
-    }
-}
+    };
 
-async fn mark<F>(id: String, f: F)
-where
-    F: FnOnce(&Connection, &str) -> rusqlite::Result<()> + Send + 'static,
-{
-    let id_for_log = id.clone();
+    let id_for_log = row.id.clone();
     match tokio::task::spawn_blocking(move || -> rusqlite::Result<()> {
-        let conn = ledger::open_shared()?;
-        f(&conn, &id)
+        let mut conn = ledger::open_shared_at(&sqlite_path)?;
+        let tx = conn.transaction()?;
+        if !ledger_rows.is_empty() {
+            ledger::insert_rows_in_tx(&tx, &ledger_rows)?;
+        }
+        match inbox_update {
+            InboxUpdate::Complete { status } => complete_in(&tx, &row.id, status, now)?,
+            InboxUpdate::Fail {
+                attempts,
+                next,
+                status,
+                error,
+                dead,
+            } => fail_in(&tx, &row.id, attempts, next, status, &error, dead, now)?,
+        }
+        tx.commit()
     })
     .await
     {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => log::warn!("[relay-inbox] 更新 {id_for_log} 失败: {error}"),
-        Err(error) => log::warn!("[relay-inbox] 更新 {id_for_log} 任务异常: {error}"),
+        Ok(Err(error)) => log::warn!("[relay-inbox] settle {id_for_log} 失败: {error}"),
+        Err(error) => log::warn!("[relay-inbox] settle {id_for_log} 任务异常: {error}"),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_get_last_error(sqlite_path: &std::path::Path, id: &str) -> String {
+    let conn = ledger::open_shared_at(sqlite_path).unwrap();
+    conn.query_row(
+        "SELECT last_error FROM relay_inbox WHERE id = ?1",
+        params![id],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_last_error(sqlite_path: &std::path::Path, id: &str, err: &str) {
+    let conn = ledger::open_shared_at(sqlite_path).unwrap();
+    conn.execute(
+        "UPDATE relay_inbox SET last_error = ?1 WHERE id = ?2",
+        params![err, id],
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn test_insert_inbox_activity_row(
+    sqlite_path: &std::path::Path,
+    id: &str,
+    file_name: &str,
+    dbnum: Option<i64>,
+    url: &str,
+    sesno: Option<i64>,
+    state: &str,
+    attempts: i64,
+    last_error: Option<&str>,
+    last_status: Option<&str>,
+    created_at: &str,
+    updated_at: &str,
+) {
+    let conn = ledger::open_shared_at(sqlite_path).unwrap();
+    conn.execute(
+        "INSERT INTO relay_inbox (
+            id, msg_id, location, file_name, dbnum, url, declared_hash, declared_sesno,
+            msg_timestamp, target_path, state, attempts, next_retry_at, last_error,
+            last_status, created_at, updated_at
+        ) VALUES (?1, 'm', 'yi-scb', ?2, ?3, ?4, NULL, ?5, NULL, NULL, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            id,
+            file_name,
+            dbnum,
+            url,
+            sesno,
+            state,
+            attempts,
+            "2026-11-24T09:05:00+00:00",
+            last_error,
+            last_status,
+            created_at,
+            updated_at,
+        ],
+    )
+    .unwrap();
 }
 
 #[cfg(test)]
@@ -978,5 +1113,55 @@ mod tests {
         assert_eq!(row.id, id);
         assert_eq!(row.url, queued.url);
         assert!(row.url.contains("t=secret-token"));
+    }
+
+    #[tokio::test]
+    async fn settle_at_writes_inbox_and_ledger_in_single_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let sqlite = dir.path().join("relay.sqlite");
+        let id = {
+            let conn = ledger::open_shared_at(&sqlite).unwrap();
+            let EnqueueOutcome::Queued { id, .. } =
+                enqueue_in(&conn, &item("m-atomic", "scb6000_0001", Some(11)), ts(0)).unwrap()
+            else {
+                panic!()
+            };
+            claim_next_in(&conn, ts(0)).unwrap().unwrap();
+            id
+        };
+        let row = list_at(sqlite.clone(), Some(InboxState::Running), 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == id)
+            .unwrap();
+        settle_at(
+            sqlite.clone(),
+            row,
+            super::super::file_sync::LandOutcome::Landed {
+                status: ledger::VerifyStatus::Ok,
+                detail: Some("hash=ok".into()),
+                sesno_seen: Some(11),
+            },
+            12,
+        )
+        .await;
+        let conn = ledger::open_ro_if_exists(&sqlite).unwrap();
+        let state: String = conn
+            .query_row(
+                "SELECT state FROM relay_inbox WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let ledger_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM e3d_sync_ledger WHERE msg_id = 'm-atomic'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "done");
+        assert_eq!(ledger_cnt, 1);
     }
 }

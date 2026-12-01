@@ -321,7 +321,8 @@ impl MqttFilePublisher {
             if let (Some(sesno), Some(dbnum)) = (file.sesno, file.dbnum)
                 && let Ok(fingerprint) = super::db_index::file_fingerprint(&file.path)
             {
-                super::manifest::store_cache(
+                super::manifest::store_cache_at(
+                    self.paths.sqlite.clone(),
                     dbnum,
                     file_name,
                     sesno,
@@ -385,7 +386,7 @@ impl MqttFilePublisher {
                 row
             })
             .collect();
-        ledger::record(rows).await;
+        ledger::record_at(self.paths.sqlite.clone(), rows).await;
         Ok(())
     }
 }
@@ -456,8 +457,8 @@ pub async fn enqueue_sync_message(
             target_path: None,
         });
     }
-    ledger::record(skipped_rows).await;
-    let outcomes = inbox::enqueue(items).await;
+    ledger::record_at(context.paths.sqlite.clone(), skipped_rows).await;
+    let outcomes = inbox::enqueue_at(context.paths.sqlite.clone(), items).await;
     let queued = outcomes
         .iter()
         .filter(|outcome| matches!(outcome, inbox::EnqueueOutcome::Queued { .. }))
@@ -520,6 +521,20 @@ pub async fn land_inbox_item(
             };
         }
     };
+    if is_new_file {
+        let has_parent_dir = path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+        let inside_root = context
+            .project_roots
+            .iter()
+            .any(|(_, root)| !root.as_os_str().is_empty() && path.starts_with(root) && path != *root);
+        if has_parent_dir || !inside_root {
+            return LandOutcome::Skipped {
+                reason: "unsafe_target_path: 落盘路径不在工程根内".to_string(),
+            };
+        }
+    }
     if is_new_file
         && let Some(parent) = path.parent()
         && let Err(error) = tokio::fs::create_dir_all(parent).await
@@ -554,12 +569,15 @@ pub async fn land_inbox_item(
             .flatten();
         if let Some(local) = local {
             if local > declared {
+                let sqlite_for_wm = context.paths.sqlite.clone();
                 let watermark = match dbnum {
-                    Some(dbnum) => tokio::task::spawn_blocking(ledger::load_watermarks_blocking)
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .and_then(|map| map.get(&dbnum).map(|w| w.sesno)),
+                    Some(dbnum) => tokio::task::spawn_blocking(move || {
+                        ledger::load_watermarks_blocking_at(&sqlite_for_wm)
+                    })
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .and_then(|map| map.get(&dbnum).map(|w| w.sesno)),
                     None => None,
                 };
                 match decide_local_ahead(local, declared, watermark) {
@@ -604,7 +622,13 @@ pub async fn land_inbox_item(
                 if actual.is_some_and(|actual| actual.eq_ignore_ascii_case(expected.trim())) {
                     // 已经是这一份了：只补水位、补只读，不再下载
                     if let Some(dbnum) = dbnum {
-                        ledger::upsert_watermark(dbnum, row.file_name.clone(), local).await;
+                        ledger::upsert_watermark_at(
+                            context.paths.sqlite.clone(),
+                            dbnum,
+                            row.file_name.clone(),
+                            local,
+                        )
+                        .await;
                         super::manifest::note_held_changed();
                     }
                     if context.config.readonly_copies {
@@ -730,7 +754,13 @@ pub async fn land_inbox_item(
 
     // 盘上是一个能打开的库且没有硬性不一致 → 把水位推到实际 sesno，防止本站中继轮询把刚收到的文件再广播出去。
     if let (Some(dbnum), Some(sesno_seen)) = (dbnum, verdict.sesno_seen) {
-        ledger::upsert_watermark(dbnum, row.file_name.clone(), sesno_seen).await;
+        ledger::upsert_watermark_at(
+            context.paths.sqlite.clone(),
+            dbnum,
+            row.file_name.clone(),
+            sesno_seen,
+        )
+        .await;
         super::manifest::note_held_changed();
     }
     match verdict.verify_status {
@@ -974,12 +1004,35 @@ pub async fn poll_sync_e3d_mqtt_events_with_backoff_and_reporters(
     conn_reporter: Option<super::health::ConnReporter>,
     sub_reporter: Option<super::health::SubReporter>,
 ) {
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    poll_sync_e3d_mqtt_events_with_stop(
+        shared,
+        initial_backoff_ms,
+        max_backoff_ms,
+        conn_reporter,
+        sub_reporter,
+        rx,
+    )
+    .await;
+}
+
+pub async fn poll_sync_e3d_mqtt_events_with_stop(
+    shared: SharedContext,
+    initial_backoff_ms: u64,
+    max_backoff_ms: u64,
+    conn_reporter: Option<super::health::ConnReporter>,
+    sub_reporter: Option<super::health::SubReporter>,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) {
     use super::mqtt_msg::new_mqtt_inst_for;
     use rumqttc::{Event::Incoming, Packet, QoS};
 
     let mut backoff = initial_backoff_ms.max(100);
     let max_backoff = max_backoff_ms.max(backoff);
     loop {
+        if *stop_rx.borrow() {
+            return;
+        }
         // clean session：见 mqtt_msg::new_mqtt_inst_for。订阅端不靠 broker 记会话，
         // 发布端是 retain 的，重连后立刻能拿到最后一条；漏掉的由对账清单（manifest）补。
         let identity = shared.current().identity();
@@ -1000,7 +1053,16 @@ pub async fn poll_sync_e3d_mqtt_events_with_backoff_and_reporters(
         }
 
         loop {
-            match mqtt.el.poll().await {
+            let ev = tokio::select! {
+                ev = mqtt.el.poll() => ev,
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        return;
+                    }
+                    continue;
+                }
+            };
+            match ev {
                 Ok(Incoming(Packet::ConnAck(_))) => {
                     if let Some(reporter) = &conn_reporter {
                         reporter.connack();
@@ -1048,7 +1110,14 @@ pub async fn poll_sync_e3d_mqtt_events_with_backoff_and_reporters(
                 }
             }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(backoff)) => {}
+            changed = stop_rx.changed() => {
+                if changed.is_err() || *stop_rx.borrow() {
+                    return;
+                }
+            }
+        }
         backoff = backoff.saturating_mul(2).min(max_backoff);
     }
 }
@@ -1091,7 +1160,7 @@ pub async fn handle_sync_publish(context: &RelayContext, payload: &[u8]) {
                 row
             })
             .collect();
-        ledger::record(rows).await;
+        ledger::record_at(context.paths.sqlite.clone(), rows).await;
         return;
     }
     if super::config::same_ident(&sync_message.location, &context.config.location) {
@@ -1365,5 +1434,54 @@ mod tests {
         msg.sig = sig;
         let reason = reject_reason(&context, &serde_json::to_vec(&msg).unwrap()).unwrap();
         assert!(reason.contains("group_mismatch"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn land_inbox_item_skips_unindexed_target_outside_project_roots() {
+        use super::super::config::RelayConfig;
+        use super::super::context::RelayContext;
+        use super::super::db_index::LocalFileIndex;
+        use super::super::inbox::{InboxRow, InboxState};
+        use super::super::paths::RelayPaths;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path().join("SCB");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let escape_dir = dir.path().join("escaped_dir");
+        let escape_target = escape_dir.join("evil_0001");
+
+        let config = std::sync::Arc::new(RelayConfig::for_test("scb-main", "site-a"));
+        let context = RelayContext {
+            config,
+            paths: RelayPaths::under(dir.path().join("relay")),
+            project_roots: vec![("SCB".into(), root_dir)],
+            files: std::sync::Arc::new(LocalFileIndex::default()),
+        };
+        let row = InboxRow {
+            id: "id-1".into(),
+            msg_id: "manifest:site-b:t".into(),
+            location: "site-b".into(),
+            file_name: "scb6001_0001".into(),
+            dbnum: Some(6001),
+            url: "http://127.0.0.1:9/x.cba".into(),
+            declared_hash: Some("h".into()),
+            declared_sesno: Some(1),
+            msg_timestamp: Some("2026-11-30T00:00:00Z".into()),
+            target_path: Some(escape_target.to_string_lossy().into_owned()),
+            state: InboxState::Pending,
+            attempts: 0,
+            next_retry_at: "2026-11-30T00:00:00Z".into(),
+            last_error: None,
+            last_status: None,
+            created_at: "2026-11-30T00:00:00Z".into(),
+            updated_at: "2026-11-30T00:00:00Z".into(),
+        };
+
+        let outcome = land_inbox_item(&context, &row, 2).await;
+        assert!(
+            matches!(outcome, LandOutcome::Skipped { ref reason } if reason.contains("unsafe_target_path")),
+            "expected Skipped(unsafe_target_path), got {outcome:?}"
+        );
+        assert!(!escape_dir.exists(), "不应当在工程根外建目录");
     }
 }

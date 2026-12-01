@@ -225,12 +225,19 @@ pub fn clear_dbnums_overlap(location: &str) {
 }
 
 #[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    // 登记簿是进程级的，测试并行跑：各用自己的 location，不 clear()、不数总数
+    // 登记簿是进程级的：凡直接读写登记簿或调用 relay::start/stop (conflicts::clear) 的测试共用 test_lock()
     #[test]
     fn duplicate_location_is_recorded_once_per_location_with_both_hosts() {
+        let _guard = test_lock();
         let loc = "unit-dup-location";
         record_duplicate_location(loc, "http://a:4121/x", "http://b:4123/x", "manifest_on_own_topic");
         record_duplicate_location(loc, "http://a:4121/x", "http://b:4123/x", "peer_host_flip");
@@ -246,6 +253,7 @@ mod tests {
 
     #[test]
     fn resolved_conflict_drops_without_waiting_for_ttl() {
+        let _guard = test_lock();
         let loc = "unit-conflict-cleared";
         record_duplicate_location(loc, "http://a/x", "http://b/x", "manifest_on_own_topic");
         record_dbnums_overlap(loc, &[6003, 6002]);
@@ -259,6 +267,7 @@ mod tests {
 
     #[test]
     fn dbnums_overlap_warning_lists_sorted_dbnums() {
+        let _guard = test_lock();
         let loc = "unit-overlap-location";
         record_dbnums_overlap(loc, &[]);
         record_dbnums_overlap(loc, &[6001, 6000, 6001]);
@@ -271,6 +280,7 @@ mod tests {
 
     #[test]
     fn flapping_keyed_by_role_and_location() {
+        let _guard = test_lock();
         let loc = "unit-flap-location";
         record_mqtt_flapping("publisher", loc, 3, "Connection closed by peer abruptly");
         record_mqtt_flapping("publisher", loc, 4, "Connection closed by peer abruptly");

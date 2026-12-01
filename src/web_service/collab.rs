@@ -17,7 +17,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, head, post, put};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OpenFlags, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -54,8 +53,6 @@ const DOCTOR_IDS: &[&str] = &[
     "peers.signature",
     "peers.stale",
 ];
-
-static WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Clone)]
 pub struct CollabCtx {
@@ -140,10 +137,6 @@ async fn require_loopback(
     } else {
         Err(loopback_only())
     }
-}
-
-fn use_paths(ctx: &CollabCtx) {
-    paths::set_active(ctx.paths.clone());
 }
 
 fn loopback_only() -> ApiError {
@@ -272,7 +265,6 @@ fn same_except_stamp(left: &RelayConfig, right: &RelayConfig) -> bool {
 }
 
 async fn get_config(State(ctx): State<CollabCtx>) -> Json<Value> {
-    use_paths(&ctx);
     let (configured, config, parse_error) = match load_config(&ctx.paths) {
         Loaded::Ready(config) => (true, Some(config_view(&config)), None),
         Loaded::Missing => (false, None, None),
@@ -335,8 +327,7 @@ async fn put_config(
     body: Result<Json<MemberConfigInput>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Json(input) = body.map_err(|error| invalid_body(error.to_string()))?;
-    let _guard = WRITES.lock().await;
-    use_paths(&ctx);
+    let _guard = relay::lock_lifecycle().await;
     // 文件在但还不是一份完整配置（例如只有未知键）时按「还没有秘密」处理，写盘仍走 toml_edit，未知键留着。
     // 语法都坏了的文件留给 write_relay_toml 拒绝，避免悄悄覆盖。
     let previous = match load_config(&ctx.paths) {
@@ -433,10 +424,16 @@ fn write_relay_toml(paths: &RelayPaths, config: &RelayConfig) -> Result<(), ApiE
             format!("创建中继目录失败：{error}"),
         )
     })?;
-    let text = if paths.config.is_file() {
-        std::fs::read_to_string(&paths.config).unwrap_or_default()
-    } else {
-        String::new()
+    let text = match std::fs::read_to_string(&paths.config) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(ApiError::coded(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                format!("读 relay.toml 失败：{error}"),
+            ));
+        }
     };
     let mut document: toml_edit::DocumentMut = text.parse().map_err(|error| {
         invalid_config(&FieldError {
@@ -508,23 +505,33 @@ fn write_relay_toml(paths: &RelayPaths, config: &RelayConfig) -> Result<(), ApiE
         })
 }
 
+fn remove_file_if_present(path: &Path, label: &str) -> Result<(), ApiError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(ApiError::coded(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            format!("删 {label} 失败：{error}"),
+        )),
+    }
+}
+
 async fn delete_config(State(ctx): State<CollabCtx>) -> Result<Json<Value>, ApiError> {
-    let _guard = WRITES.lock().await;
-    use_paths(&ctx);
+    let _guard = relay::lock_lifecycle().await;
     if !ctx.paths.config.is_file() {
         return Err(not_configured());
     }
     let was_active = relay::is_active().await;
     relay::stop().await;
-    let _ = std::fs::remove_file(&ctx.paths.config);
-    let _ = std::fs::remove_file(&ctx.paths.state);
+    remove_file_if_present(&ctx.paths.config, "relay.toml")?;
+    remove_file_if_present(&ctx.paths.state, "state.json")?;
     log::info!("collab: 已退出协同 was_active={was_active}");
     Ok(Json(json!({ "removed": true, "was_active": was_active })))
 }
 
 async fn activate(State(ctx): State<CollabCtx>) -> Result<Json<Value>, ApiError> {
-    let _guard = WRITES.lock().await;
-    use_paths(&ctx);
+    let _guard = relay::lock_lifecycle().await;
     let config = match load_config(&ctx.paths) {
         Loaded::Ready(config) => config,
         Loaded::Missing => return Err(not_configured()),
@@ -557,19 +564,21 @@ async fn activate(State(ctx): State<CollabCtx>) -> Result<Json<Value>, ApiError>
     })))
 }
 
-async fn stop(State(ctx): State<CollabCtx>) -> Json<Value> {
-    let _guard = WRITES.lock().await;
-    use_paths(&ctx);
+async fn stop(State(ctx): State<CollabCtx>) -> Result<Json<Value>, ApiError> {
+    let _guard = relay::lock_lifecycle().await;
     relay::stop().await;
     let stopped_at = now_rfc3339();
-    if let Err(error) = state::store(&ctx.paths.state, Intent::Stopped) {
-        log::warn!("collab: 写 stopped 意图失败：{error}");
-    }
-    Json(json!({ "active": false, "stopped_at": stopped_at }))
+    state::store(&ctx.paths.state, Intent::Stopped).map_err(|error| {
+        ApiError::coded(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            format!("写 stopped 意图失败：{error}"),
+        )
+    })?;
+    Ok(Json(json!({ "active": false, "stopped_at": stopped_at })))
 }
 
 async fn status(State(ctx): State<CollabCtx>) -> Json<Value> {
-    use_paths(&ctx);
     Json(status_body(&ctx).await)
 }
 
@@ -588,7 +597,7 @@ async fn status_body(ctx: &CollabCtx) -> Value {
         _ => None,
     };
     let shown = view.config.as_deref().or(file_config);
-    let inbox_counts = inbox::counts().await;
+    let inbox_counts = inbox::counts_at(ctx.paths.sqlite.clone()).await;
     let resume_snap = resume::snapshot();
     let publish = manifest::publish_snapshot();
     json!({
@@ -651,7 +660,6 @@ fn conn_json(snapshot: &crate::relay::health::ConnSnapshot) -> Value {
 }
 
 async fn peers(State(ctx): State<CollabCtx>) -> Json<Value> {
-    use_paths(&ctx);
     let (location, dbs, group, interval) = match load_config(&ctx.paths) {
         Loaded::Ready(config) => (
             config.location,
@@ -661,7 +669,7 @@ async fn peers(State(ctx): State<CollabCtx>) -> Json<Value> {
         ),
         _ => (String::new(), Vec::new(), String::new(), 300),
     };
-    let mut view = manifest::peers_view(&group, &location, &dbs).await;
+    let mut view = manifest::peers_view_at(ctx.paths.sqlite.clone(), &group, &location, &dbs).await;
     if let Some(object) = view.as_object_mut() {
         object.remove("success");
         object.remove("mode");
@@ -680,7 +688,6 @@ async fn peers(State(ctx): State<CollabCtx>) -> Json<Value> {
 }
 
 async fn doctor(State(ctx): State<CollabCtx>) -> Json<Value> {
-    use_paths(&ctx);
     let started = Instant::now();
     let checks = run_doctor(&ctx).await;
     let mut ok = 0u64;
@@ -779,8 +786,8 @@ async fn run_doctor(ctx: &CollabCtx) -> Vec<Value> {
             None,
         )
     });
-    checks.push(index_check(ctx, ready));
-    checks.push(writable_check(ctx, ready));
+    checks.push(index_check(ctx, ready).await);
+    checks.push(writable_check(ctx, ready).await);
     let probe = match ready {
         Some(config) => Some(
             probe_broker(
@@ -878,7 +885,7 @@ async fn run_doctor(ctx: &CollabCtx) -> Vec<Value> {
         view.active,
         view.subscriber.as_ref(),
     ));
-    let counts = inbox::counts().await;
+    let counts = inbox::counts_at(ctx.paths.sqlite.clone()).await;
     checks.push(if counts.dead > 0 {
         check(
             "inbox.dead",
@@ -891,7 +898,13 @@ async fn run_doctor(ctx: &CollabCtx) -> Vec<Value> {
     });
     let peer_view = match ready {
         Some(config) => {
-            manifest::peers_view(&config.group_id, &config.location, &config.location_dbs).await
+            manifest::peers_view_at(
+                ctx.paths.sqlite.clone(),
+                &config.group_id,
+                &config.location,
+                &config.location_dbs,
+            )
+            .await
         }
         None => json!({ "items": [], "warnings": [] }),
     };
@@ -980,28 +993,13 @@ async fn run_doctor(ctx: &CollabCtx) -> Vec<Value> {
     checks
 }
 
-fn index_check(ctx: &CollabCtx, ready: Option<&RelayConfig>) -> Value {
+async fn index_check(ctx: &CollabCtx, ready: Option<&RelayConfig>) -> Value {
     let Some(config) = ready else {
         return check("project.index", "skip", "没有可用配置", None);
     };
-    if !ctx.paths.sqlite.is_file() {
+    let Some(records) = crate::relay::db_index::load_all_db_files_ro(ctx.paths.sqlite.clone()).await else {
         return check("project.index", "skip", "索引还没建", None);
-    }
-    let table = rusqlite::Connection::open(&ctx.paths.sqlite)
-        .and_then(|conn| {
-            conn.query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='db_file_index'",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-        })
-        .unwrap_or(0);
-    if table == 0 {
-        return check("project.index", "skip", "索引还没建", None);
-    }
-    let records = crate::relay::db_index::DbIndexStore::open(&ctx.paths.sqlite)
-        .map(|store| store.all_db_files())
-        .unwrap_or_default();
+    };
     let have: std::collections::BTreeSet<u32> = records.iter().map(|record| record.dbnum).collect();
     let missing: Vec<u32> = config
         .location_dbs
@@ -1021,23 +1019,27 @@ fn index_check(ctx: &CollabCtx, ready: Option<&RelayConfig>) -> Value {
     }
 }
 
-fn writable_check(ctx: &CollabCtx, ready: Option<&RelayConfig>) -> Value {
+async fn writable_check(ctx: &CollabCtx, ready: Option<&RelayConfig>) -> Value {
     let Some(config) = ready else {
         return check("project.own_writable", "skip", "没有可用配置", None);
     };
     if config.location_dbs.is_empty() || !ctx.paths.sqlite.is_file() {
         return check("project.own_writable", "ok", "没有需要写的自有库文件", None);
     }
-    let Ok(store) = crate::relay::db_index::DbIndexStore::open(&ctx.paths.sqlite) else {
+    let Some(records) = crate::relay::db_index::load_all_db_files_ro(ctx.paths.sqlite.clone()).await else {
         return check("project.own_writable", "skip", "索引还没建", None);
     };
-    let readonly: Vec<String> = store
-        .all_db_files()
-        .into_iter()
-        .filter(|record| config.location_dbs.contains(&record.dbnum))
-        .filter(|record| file_sync::is_readonly(Path::new(&record.file_path)))
-        .map(|record| record.file_name)
-        .collect();
+    let own_dbs = config.location_dbs.clone();
+    let readonly = tokio::task::spawn_blocking(move || {
+        records
+            .into_iter()
+            .filter(|record| own_dbs.contains(&record.dbnum))
+            .filter(|record| file_sync::is_readonly(Path::new(&record.file_path)))
+            .map(|record| record.file_name)
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
     if readonly.is_empty() {
         check("project.own_writable", "ok", "自有库文件可写", None)
     } else {
@@ -1148,7 +1150,6 @@ async fn test_broker(
     body: Result<Json<BrokerProbeInput>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Json(input) = body.map_err(|error| invalid_param("body", error.to_string()))?;
-    use_paths(&ctx);
     let file = match load_config(&ctx.paths) {
         Loaded::Ready(config) => Some(config),
         _ => None,
@@ -1395,7 +1396,6 @@ async fn inbox_list(
     State(ctx): State<CollabCtx>,
     Query(query): Query<InboxQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    use_paths(&ctx);
     let state = match query.state.as_deref() {
         None => None,
         Some("pending") => Some(inbox::InboxState::Pending),
@@ -1414,14 +1414,16 @@ async fn inbox_list(
     if !(1..=500).contains(&limit) {
         return Err(invalid_param("limit", "limit 必须在 1–500"));
     }
-    let items = inbox::list(state, limit as usize).await.map_err(|error| {
-        ApiError::coded(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            error.to_string(),
-        )
-    })?;
-    let counts = inbox::counts().await;
+    let items = inbox::list_at(ctx.paths.sqlite.clone(), state, limit as usize)
+        .await
+        .map_err(|error| {
+            ApiError::coded(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                error.to_string(),
+            )
+        })?;
+    let counts = inbox::counts_at(ctx.paths.sqlite.clone()).await;
     let items: Vec<Value> = items
         .into_iter()
         .map(|row| {
@@ -1461,8 +1463,9 @@ async fn inbox_retry(
     State(ctx): State<CollabCtx>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
-    use_paths(&ctx);
-    let ok = inbox::retry(id.clone()).await.map_err(|error| {
+    let ok = inbox::retry_at(ctx.paths.sqlite.clone(), id.clone())
+        .await
+        .map_err(|error| {
         ApiError::coded(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
@@ -1484,35 +1487,6 @@ struct ActivityQuery {
     recent: Option<u32>,
 }
 
-struct ActivityRead {
-    queued: u64,
-    published: Vec<Value>,
-    landed: Vec<LandedItem>,
-}
-
-struct LandedItem {
-    inbox_id: String,
-    from: String,
-    file_name: String,
-    dbnum: Option<u32>,
-    sesno: Option<u32>,
-    received_at: String,
-    finished_at: String,
-    outcome: &'static str,
-    error: Option<String>,
-    next_retry_at: Option<String>,
-}
-
-impl ActivityRead {
-    fn empty() -> Self {
-        Self {
-            queued: 0,
-            published: Vec::new(),
-            landed: Vec::new(),
-        }
-    }
-}
-
 /// `GET /api/v1/collab/activity`：发布记录、落盘记录，以及正在处理的那一行。库不在时列表为空。
 async fn activity(
     State(ctx): State<CollabCtx>,
@@ -1522,249 +1496,50 @@ async fn activity(
     if !(1..=50).contains(&recent) {
         return Err(invalid_param("recent", "recent 必须在 1–50"));
     }
-    let location = match load_config(&ctx.paths) {
+    let paths_for_cfg = ctx.paths.clone();
+    let location = tokio::task::spawn_blocking(move || match load_config(&paths_for_cfg) {
         Loaded::Ready(config) => Some(config.location),
         Loaded::Missing | Loaded::Invalid(_) => None,
-    };
-    let sqlite = ctx.paths.sqlite.clone();
-    let archives = ctx.paths.archives.clone();
-    let read =
-        tokio::task::spawn_blocking(move || read_activity_tables(&sqlite, &archives, recent))
-            .await
-            .unwrap_or_else(|error| {
-                log::warn!("collab activity 查询任务异常，按空结果返回: {error}");
-                ActivityRead::empty()
-            });
+    })
+    .await
+    .unwrap_or(None);
+    let read = relay::activity::read_recent(ctx.paths.sqlite.clone(), ctx.paths.archives.clone(), recent).await;
     Ok(Json(json!({
         "generated_at": now_rfc3339(),
         "location": location,
         "queued": read.queued,
         "in_flight": relay::activity::current(),
-        "published": read.published,
+        "published": published_values(read.published),
         "landed": landed_values(read.landed),
     })))
 }
 
-fn read_activity_tables(sqlite: &Path, archives: &Path, recent: u32) -> ActivityRead {
-    let Some(conn) = open_activity_db(sqlite) else {
-        return ActivityRead::empty();
-    };
-    let published = match query_published(&conn, archives, recent) {
-        Ok(rows) => rows,
-        Err(error) => {
-            log::warn!("collab activity 读取 published 失败，按空列表返回: {error}");
-            Vec::new()
-        }
-    };
-    let landed = match query_landed(&conn, recent) {
-        Ok(rows) => rows,
-        Err(error) => {
-            log::warn!("collab activity 读取 landed 失败，按空列表返回: {error}");
-            Vec::new()
-        }
-    };
-    let queued = match query_queued(&conn) {
-        Ok(count) => count,
-        Err(error) => {
-            log::warn!("collab activity 读取 queued 失败，按 0 返回: {error}");
-            0
-        }
-    };
-    ActivityRead {
-        queued,
-        published,
-        landed,
-    }
-}
-
-fn open_activity_db(path: &Path) -> Option<Connection> {
-    if !path.is_file() {
-        return None;
-    }
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    conn.busy_timeout(Duration::from_millis(200)).ok()?;
-    Some(conn)
-}
-
-fn query_published(
-    conn: &Connection,
-    archives: &Path,
-    recent: u32,
-) -> rusqlite::Result<Vec<Value>> {
-    let mut stmt = conn.prepare(
-        "SELECT file_name, sesno_from, sesno_to, diff_inserted, diff_deleted, diff_modified, \
-         verify_status, created_at \
-         FROM e3d_sync_ledger WHERE direction = 'outbound' \
-         ORDER BY created_at DESC LIMIT ?1",
-    )?;
-    let rows = stmt
-        .query_map(params![i64::from(recent)], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<i64>>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-                row.get::<_, Option<i64>>(4)?,
-                row.get::<_, Option<i64>>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    // 单次请求内对归档文件名做局部缓存，避免 2 秒高频轮询下对同名 .cba 重复调用 fs::metadata
-    let mut size_cache: std::collections::HashMap<String, Option<u64>> =
-        std::collections::HashMap::new();
-    Ok(rows
+fn published_values(items: Vec<relay::activity::PublishedEntry>) -> Vec<Value> {
+    items
         .into_iter()
-        .map(
-            |(file_name, sesno_from, sesno_to, inserted, deleted, modified, status, at)| {
-                let sesno_to = opt_u32(sesno_to);
-                let cba_name = file_sync::cba_file_name(&file_name, sesno_to);
-                let cba_bytes = *size_cache.entry(cba_name).or_insert_with(|| {
-                    cba_len(archives, &file_name, sesno_to)
-                });
+        .map(|item| {
+            let diff = item.diff.map_or(Value::Null, |d| {
                 json!({
-                    "at": at,
-                    "file_name": file_name,
-                    "dbnum": dbnum_from_file_name(&file_name),
-                    "sesno_from": opt_u32(sesno_from),
-                    "sesno_to": sesno_to,
-                    "cba_bytes": cba_bytes,
-                    "diff": diff_value(inserted, deleted, modified),
-                    "status": status,
+                    "inserted": d.inserted,
+                    "deleted": d.deleted,
+                    "modified": d.modified,
                 })
-            },
-        )
-        .collect())
+            });
+            json!({
+                "at": item.at,
+                "file_name": item.file_name,
+                "dbnum": item.dbnum,
+                "sesno_from": item.sesno_from,
+                "sesno_to": item.sesno_to,
+                "cba_bytes": item.cba_bytes,
+                "diff": diff,
+                "status": item.status,
+            })
+        })
+        .collect()
 }
 
-fn query_landed(conn: &Connection, recent: u32) -> rusqlite::Result<Vec<LandedItem>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, location, file_name, dbnum, declared_sesno, created_at, updated_at, \
-         state, attempts, last_error, last_status, next_retry_at \
-         FROM relay_inbox \
-         WHERE state IN ('done', 'dead') OR (state = 'pending' AND attempts > 0) \
-         ORDER BY updated_at DESC LIMIT ?1",
-    )?;
-    let rows = stmt
-        .query_map(params![i64::from(recent)], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-                row.get::<_, Option<i64>>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
-                row.get::<_, i64>(8)?,
-                row.get::<_, Option<String>>(9)?,
-                row.get::<_, Option<String>>(10)?,
-                row.get::<_, String>(11)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut items = Vec::new();
-    for (
-        id,
-        from,
-        file_name,
-        dbnum,
-        sesno,
-        received_at,
-        finished_at,
-        state,
-        attempts,
-        last_error,
-        last_status,
-        next_retry_at,
-    ) in rows
-    {
-        let Some(outcome) = landing_outcome(&state, attempts, last_status.as_deref()) else {
-            continue;
-        };
-        items.push(LandedItem {
-            dbnum: opt_u32(dbnum).or_else(|| dbnum_from_file_name(&file_name)),
-            sesno: opt_u32(sesno),
-            error: last_error
-                .as_deref()
-                .map(crate::relay::text::redact_url_queries),
-            next_retry_at: (outcome == "retrying").then_some(next_retry_at),
-            inbox_id: id,
-            from,
-            file_name,
-            received_at,
-            finished_at,
-            outcome,
-        });
-    }
-    Ok(items)
-}
-
-fn query_queued(conn: &Connection) -> rusqlite::Result<u64> {
-    let count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM relay_inbox WHERE state = 'pending'",
-        [],
-        |row| row.get(0),
-    )?;
-    Ok(count.max(0) as u64)
-}
-
-fn landing_outcome(state: &str, attempts: i64, last_status: Option<&str>) -> Option<&'static str> {
-    match state {
-        "done" if last_status == Some("skipped") => Some("skipped"),
-        "done" => Some("landed"),
-        "dead" => Some("dead"),
-        "pending" if attempts > 0 => Some("retrying"),
-        _ => None,
-    }
-}
-
-fn dbnum_from_file_name(file_name: &str) -> Option<u32> {
-    let mut digits = String::new();
-    for ch in file_name.chars() {
-        if ch.is_ascii_digit() {
-            digits.push(ch);
-            continue;
-        }
-        if !digits.is_empty() {
-            break;
-        }
-    }
-    if digits.is_empty() {
-        None
-    } else {
-        digits.parse().ok()
-    }
-}
-
-fn opt_u32(value: Option<i64>) -> Option<u32> {
-    value.and_then(|value| u32::try_from(value).ok())
-}
-
-fn cba_len(archives: &Path, file_name: &str, sesno_to: Option<u32>) -> Option<u64> {
-    let name = file_sync::cba_file_name(file_name, sesno_to);
-    std::fs::metadata(archives.join(name))
-        .ok()
-        .map(|meta| meta.len())
-}
-
-fn diff_value(inserted: Option<i64>, deleted: Option<i64>, modified: Option<i64>) -> Value {
-    if inserted.is_none() && deleted.is_none() && modified.is_none() {
-        return Value::Null;
-    }
-    json!({
-        "inserted": inserted.unwrap_or(0).max(0),
-        "deleted": deleted.unwrap_or(0).max(0),
-        "modified": modified.unwrap_or(0).max(0),
-    })
-}
-
-fn landed_values(items: Vec<LandedItem>) -> Vec<Value> {
+fn landed_values(items: Vec<relay::activity::LandedEntry>) -> Vec<Value> {
     let tasks = crate::data_interface::task_registry::TaskRegistry::global().list(
         None,
         Some("data_batch"),
@@ -1892,16 +1667,14 @@ fn increment_label(state: TaskState) -> &'static str {
     }
 }
 
-async fn push(State(ctx): State<CollabCtx>) -> Result<Json<Value>, ApiError> {
-    use_paths(&ctx);
+async fn push(State(_ctx): State<CollabCtx>) -> Result<Json<Value>, ApiError> {
     if !relay::request_push().await {
         return Err(not_active());
     }
     Ok(Json(json!({ "requested": true })))
 }
 
-async fn pull(State(ctx): State<CollabCtx>) -> Result<Json<Value>, ApiError> {
-    use_paths(&ctx);
+async fn pull(State(_ctx): State<CollabCtx>) -> Result<Json<Value>, ApiError> {
     let Some((peers, queued)) = relay::pull_all().await else {
         return Err(not_active());
     };
@@ -2087,9 +1860,19 @@ async fn archives_file(
             "没有这个 CBA",
         ));
     }
-    let secret = match load_config(&ctx.paths) {
-        Loaded::Ready(config) => config.shared_secret_opt().map(str::to_string),
-        _ => None,
+    let secret = if let Some(current) = relay::current_context().await
+        && current.paths == ctx.paths
+    {
+        current.config.shared_secret_opt().map(str::to_string)
+    } else {
+        let paths = ctx.paths.clone();
+        tokio::task::spawn_blocking(move || match load_config(&paths) {
+            Loaded::Ready(config) => config.shared_secret_opt().map(str::to_string),
+            _ => None,
+        })
+        .await
+        .ok()
+        .flatten()
     };
     let Some(secret) = secret.filter(|value| !value.is_empty()) else {
         return Err(not_configured());
@@ -2163,7 +1946,7 @@ mod tests {
     use tower::ServiceExt;
 
     fn lock_tests() -> std::sync::MutexGuard<'static, ()> {
-        crate::relay::paths::test_lock()
+        crate::relay::conflicts::test_lock()
     }
 
     fn ctx_in(dir: &Path) -> CollabCtx {
@@ -2887,8 +2670,8 @@ mod tests {
         let _guard = lock_tests();
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx_in(dir.path());
-        paths::set_active(ctx.paths.clone());
-        let target = dir.path().join("scb7001_0001");
+        let project_roots = (ctx.project_roots)();
+        let target = project_roots[0].1.join("scb7001_0001");
         let token_url =
             "http://127.0.0.1:1/scb7001_0001.cba?e=9999999999&t=SENTINEL_TOKEN".to_string();
         let item = InboxItem {
@@ -2902,11 +2685,11 @@ mod tests {
             msg_timestamp: None,
             target_path: Some(target.display().to_string()),
         };
-        let outcomes = inbox::enqueue(vec![item]).await;
+        let outcomes = inbox::enqueue_at(ctx.paths.sqlite.clone(), vec![item]).await;
         let inbox::EnqueueOutcome::Queued { id, .. } = &outcomes[0] else {
             panic!("{outcomes:?}")
         };
-        let row = inbox::list(None, 10)
+        let row = inbox::list_at(ctx.paths.sqlite.clone(), None, 10)
             .await
             .unwrap()
             .into_iter()
@@ -2915,7 +2698,7 @@ mod tests {
         let relay_ctx = RelayContext {
             config: Arc::new(RelayConfig::for_test("scb-main", "site-a")),
             paths: ctx.paths.clone(),
-            project_roots: Vec::new(),
+            project_roots,
             files: Arc::new(LocalFileIndex::default()),
         };
         let outcome = file_sync::land_inbox_item(&relay_ctx, &row, 2).await;
@@ -2923,7 +2706,7 @@ mod tests {
             panic!("下载应当失败: {outcome:?}")
         };
         assert_no_token("错误文本", error);
-        inbox::settle(row, outcome, 12).await;
+        inbox::settle_at(ctx.paths.sqlite.clone(), row, outcome, 12).await;
 
         let logged = RELAY_LOG_LINES.lock().unwrap().clone();
         let relevant: Vec<&String> = logged
@@ -2948,24 +2731,10 @@ mod tests {
             "日志缓冲区含令牌: {logged:?}"
         );
 
-        let conn = rusqlite::Connection::open(&ctx.paths.sqlite).unwrap();
-        let last_error: String = conn
-            .query_row(
-                "SELECT last_error FROM relay_inbox WHERE id = ?1",
-                [id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let detail: String = conn
-            .query_row(
-                "SELECT verify_detail FROM e3d_sync_ledger WHERE file_name = 'scb7001_0001'",
-                (),
-                |row| row.get(0),
-            )
-            .unwrap();
+        let last_error = crate::relay::inbox::test_get_last_error(&ctx.paths.sqlite, &id);
+        let detail = crate::relay::ledger::test_get_verify_detail(&ctx.paths.sqlite, "scb7001_0001");
         assert_no_token("last_error", &last_error);
         assert_no_token("verify_detail", &detail);
-        drop(conn);
 
         let (status, body) = call(
             app(ctx.clone(), "127.0.0.1:9"),
@@ -2977,16 +2746,11 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_no_token("inbox 应答", &body.to_string());
 
-        let conn = rusqlite::Connection::open(&ctx.paths.sqlite).unwrap();
-        conn.execute(
-            "UPDATE relay_inbox SET last_error = ?1 WHERE id = ?2",
-            (
-                "历史: error sending request for url (http://127.0.0.1:1/scb7001_0001.cba?e=9999999999&t=SENTINEL_TOKEN)",
-                id,
-            ),
-        )
-        .unwrap();
-        drop(conn);
+        crate::relay::inbox::test_set_last_error(
+            &ctx.paths.sqlite,
+            &id,
+            "历史: error sending request for url (http://127.0.0.1:1/scb7001_0001.cba?e=9999999999&t=SENTINEL_TOKEN)",
+        );
         let (status, poisoned) =
             call(app(ctx, "127.0.0.1:9"), "GET", "/api/v1/collab/inbox", "").await;
         assert_eq!(status, StatusCode::OK, "{poisoned}");
@@ -3362,9 +3126,7 @@ mod tests {
         let stamp = |mins: i64| (now - chrono::Duration::minutes(mins)).to_rfc3339();
         let token_url = "http://10.1.2.3/scb.cba?e=9999999999&t=SENTINEL_TOKEN";
         {
-            let conn = rusqlite::Connection::open(&ctx.paths.sqlite).unwrap();
-            conn.execute_batch(crate::relay::ledger::SCHEMA_SQL)
-                .unwrap();
+            let sqlite = &ctx.paths.sqlite;
             let insert_inbox = |id: &str,
                                 file_name: &str,
                                 dbnum: Option<i64>,
@@ -3375,13 +3137,8 @@ mod tests {
                                 last_status: Option<&str>,
                                 created_at: &str,
                                 updated_at: &str| {
-                conn.execute(
-                "INSERT INTO relay_inbox (
-                    id, msg_id, location, file_name, dbnum, url, declared_hash, declared_sesno,
-                    msg_timestamp, target_path, state, attempts, next_retry_at, last_error,
-                    last_status, created_at, updated_at
-                ) VALUES (?1, 'm', 'yi-scb', ?2, ?3, ?4, NULL, ?5, NULL, NULL, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                rusqlite::params![
+                crate::relay::inbox::test_insert_inbox_activity_row(
+                    sqlite,
                     id,
                     file_name,
                     dbnum,
@@ -3389,14 +3146,11 @@ mod tests {
                     sesno,
                     state,
                     attempts,
-                    "2026-11-24T09:05:00+00:00",
                     last_error,
                     last_status,
                     created_at,
                     updated_at,
-                ],
-            )
-            .unwrap();
+                );
             };
             insert_inbox(
                 "in-range",
@@ -3494,31 +3248,45 @@ mod tests {
                 &stamp(2),
                 &stamp(1),
             );
-            conn.execute(
-                "INSERT INTO e3d_sync_ledger (
-                id, msg_id, direction, location, file_name, file_hash,
-                sesno_from, sesno_to, sesno_seen,
-                diff_inserted, diff_deleted, diff_modified, diff_status,
-                verify_status, verify_detail, msg_timestamp, created_at
-            ) VALUES ('pub-new', 'm', 'outbound', 'ding-scb', 'scb6047047_0001', NULL,
-                112, 113, 113, 3, 0, 12, 'ok', 'ok', NULL, NULL, ?1)",
-                rusqlite::params![stamp(10)],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO e3d_sync_ledger (
-                id, msg_id, direction, location, file_name, verify_status, created_at
-            ) VALUES ('pub-old', 'm', 'outbound', 'ding-scb', 'ams7998047_0001', 'ok', ?1)",
-                rusqlite::params![stamp(80)],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO e3d_sync_ledger (
-                id, msg_id, direction, location, file_name, verify_status, created_at
-            ) VALUES ('pub-in', 'm', 'inbound', 'yi-scb', 'inbound_only_9999', 'ok', ?1)",
-                rusqlite::params![now.to_rfc3339()],
-            )
-            .unwrap();
+            crate::relay::ledger::test_insert_ledger_activity_row(
+                sqlite,
+                "pub-new",
+                "outbound",
+                "ding-scb",
+                "scb6047047_0001",
+                Some(112),
+                Some(113),
+                Some(113),
+                Some((3, 0, 12, "ok")),
+                "ok",
+                &stamp(10),
+            );
+            crate::relay::ledger::test_insert_ledger_activity_row(
+                sqlite,
+                "pub-old",
+                "outbound",
+                "ding-scb",
+                "ams7998047_0001",
+                None,
+                None,
+                None,
+                None,
+                "ok",
+                &stamp(80),
+            );
+            crate::relay::ledger::test_insert_ledger_activity_row(
+                sqlite,
+                "pub-in",
+                "inbound",
+                "yi-scb",
+                "inbound_only_9999",
+                None,
+                None,
+                None,
+                None,
+                "ok",
+                &now.to_rfc3339(),
+            );
         }
         let cba_name = crate::relay::file_sync::cba_file_name("scb6047047_0001", Some(113));
         std::fs::write(ctx.paths.archives.join(&cba_name), vec![7u8; 42]).unwrap();
@@ -3669,9 +3437,9 @@ mod tests {
     fn dbnum_reads_the_first_number_and_increment_matching_follows_the_spec() {
         use crate::data_interface::task_registry::{TaskEntry, TaskState};
 
-        assert_eq!(super::dbnum_from_file_name("scb6000_0001"), Some(6000));
-        assert_eq!(super::dbnum_from_file_name("ams7998_0001"), Some(7998));
-        assert_eq!(super::dbnum_from_file_name("plain"), None);
+        assert_eq!(crate::relay::activity::dbnum_from_file_name("scb6000_0001"), Some(6000));
+        assert_eq!(crate::relay::activity::dbnum_from_file_name("ams7998_0001"), Some(7998));
+        assert_eq!(crate::relay::activity::dbnum_from_file_name("plain"), None);
         assert_eq!(super::increment_label(TaskState::Queued), "queued");
         assert_eq!(super::increment_label(TaskState::Yielded), "queued");
         assert_eq!(super::increment_label(TaskState::Running), "running");
@@ -3844,5 +3612,38 @@ mod tests {
         );
         assert_eq!(*pcts.last().unwrap(), 100);
         drop(guard);
+    }
+
+    #[tokio::test]
+    async fn readonly_gets_do_not_create_relay_sqlite() {
+        let _guard = lock_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_in(dir.path());
+        assert!(!ctx.paths.sqlite.exists());
+        for uri in [
+            "/api/v1/collab/status",
+            "/api/v1/collab/peers",
+            "/api/v1/collab/inbox",
+            "/api/v1/collab/doctor",
+        ] {
+            let (status, body) = call(app(ctx.clone(), "127.0.0.1:9"), "GET", uri, "").await;
+            assert_eq!(status, StatusCode::OK, "{uri} -> {body}");
+            assert!(
+                !ctx.paths.sqlite.exists(),
+                "只读接口 {uri} 不应当把 relay.sqlite 建出来"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_propagates_state_store_filesystem_error() {
+        let _guard = lock_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_in(dir.path());
+        ctx.paths.ensure_dirs().unwrap();
+        // 把 state.json 占位成目录，让 state::store 写盘失败
+        std::fs::create_dir_all(&ctx.paths.state).unwrap();
+        let (status, body) = call(app(ctx, "127.0.0.1:9"), "POST", "/api/v1/collab/stop", "{}").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     }
 }

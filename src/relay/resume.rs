@@ -72,6 +72,7 @@ pub fn snapshot() -> ResumeSnapshot {
 /// 工程根由控制面在每次尝试时现算（激活前后目录可能变）。
 pub struct ResumeHooks {
     pub paths: RelayPaths,
+    pub backend_project_code: String,
     pub project_roots: Arc<dyn Fn() -> Vec<(String, std::path::PathBuf)> + Send + Sync>,
 }
 
@@ -100,8 +101,13 @@ fn read_config(paths: &RelayPaths) -> Result<RelayConfig, String> {
 }
 
 /// toml 解析失败且意图不是 active → 跳过；意图是 active 但 toml 不行 → 重试；
-/// 其余交给 [`state::resume_decision`]。
-fn plan(parsed: Result<RelayConfig, String>, intent: Option<Intent>, already_active: bool) -> Plan {
+/// 其余交给 [`state::resume_decision`] 与 `project_matches`。
+fn plan(
+    parsed: Result<RelayConfig, String>,
+    intent: Option<Intent>,
+    already_active: bool,
+    backend_project_code: &str,
+) -> Plan {
     let config = match parsed {
         Ok(config) => config,
         Err(error) => {
@@ -111,10 +117,16 @@ fn plan(parsed: Result<RelayConfig, String>, intent: Option<Intent>, already_act
             return Plan::Retry(error);
         }
     };
-    match state::resume_decision(intent, already_active) {
-        Ok(()) => Plan::Start(config),
-        Err(reason) => Plan::Skip(reason.to_string()),
+    if let Err(reason) = state::resume_decision(intent, already_active) {
+        return Plan::Skip(reason.to_string());
     }
+    if !config.project_matches(backend_project_code) {
+        return Plan::Skip(format!(
+            "project_mismatch: 配置 {} 与后端 {} 不同",
+            config.project_code, backend_project_code
+        ));
+    }
+    Plan::Start(config)
 }
 
 /// 起恢复任务。没在跑也只是自己判定，不写 `state.json`。
@@ -126,26 +138,64 @@ async fn run(hooks: ResumeHooks) {
     let _guard = RUN_LOCK.get_or_init(|| AsyncMutex::new(())).lock().await;
     let mut attempts = 0u32;
     loop {
-        let intent = state::load(&hooks.paths.state).map(|file| file.intent);
-        let parsed = read_config(&hooks.paths);
-        match plan(parsed, intent, crate::relay::is_active().await) {
-            Plan::Skip(reason) => {
-                if attempts == 0 {
-                    log::info!("[relay-resume] 本次启动不自动恢复中继: {reason}");
-                } else {
-                    log::info!("[relay-resume] 停止重试: {reason}");
+        let step_result = {
+            let _lifecycle = crate::relay::lock_lifecycle().await;
+            let intent = state::load(&hooks.paths.state).map(|file| file.intent);
+            let parsed = read_config(&hooks.paths);
+            match plan(
+                parsed,
+                intent,
+                crate::relay::is_active().await,
+                &hooks.backend_project_code,
+            ) {
+                Plan::Skip(reason) => {
+                    if attempts == 0 {
+                        log::info!("[relay-resume] 本次启动不自动恢复中继: {reason}");
+                    } else {
+                        log::info!("[relay-resume] 停止重试: {reason}");
+                    }
+                    set(ResumeSnapshot {
+                        state: ResumeState::Skipped,
+                        attempts,
+                        reason: Some(reason),
+                        last_error: snapshot().last_error,
+                        updated_at: Some(Utc::now()),
+                    });
+                    return;
                 }
+                Plan::Retry(error) => {
+                    attempts += 1;
+                    Err(error)
+                }
+                Plan::Start(config) => {
+                    attempts += 1;
+                    match super::start(super::StartRequest {
+                        config: Arc::new(config),
+                        paths: hooks.paths.clone(),
+                        project_roots: (hooks.project_roots)(),
+                    })
+                    .await
+                    {
+                        Ok(_) => Ok(()),
+                        Err(error) => Err(format!("{error:#}")),
+                    }
+                }
+            }
+        };
+
+        match step_result {
+            Ok(()) => {
+                log::info!("[relay-resume] 进程重启后已按 relay.toml 自动拉起中继（第 {attempts} 次尝试）");
                 set(ResumeSnapshot {
-                    state: ResumeState::Skipped,
+                    state: ResumeState::Done,
                     attempts,
-                    reason: Some(reason),
-                    last_error: snapshot().last_error,
+                    reason: None,
+                    last_error: None,
                     updated_at: Some(Utc::now()),
                 });
                 return;
             }
-            Plan::Retry(error) => {
-                attempts += 1;
+            Err(error) => {
                 let summary = super::text::truncate_summary(&error);
                 log::warn!(
                     "[relay-resume] 自动拉起中继失败（第 {attempts} 次），{}s 后重试: {summary}",
@@ -159,43 +209,6 @@ async fn run(hooks: ResumeHooks) {
                     updated_at: Some(Utc::now()),
                 });
                 tokio::time::sleep(RETRY_INTERVAL).await;
-            }
-            Plan::Start(config) => {
-                attempts += 1;
-                match super::start(super::StartRequest {
-                    config: Arc::new(config),
-                    paths: hooks.paths.clone(),
-                    project_roots: (hooks.project_roots)(),
-                })
-                .await
-                {
-                    Ok(_) => {
-                        log::info!("[relay-resume] 进程重启后已按 relay.toml 自动拉起中继（第 {attempts} 次尝试）");
-                        set(ResumeSnapshot {
-                            state: ResumeState::Done,
-                            attempts,
-                            reason: None,
-                            last_error: None,
-                            updated_at: Some(Utc::now()),
-                        });
-                        return;
-                    }
-                    Err(error) => {
-                        let summary = super::text::truncate_summary(&format!("{error:#}"));
-                        log::warn!(
-                            "[relay-resume] 自动拉起中继失败（第 {attempts} 次），{}s 后重试: {summary}",
-                            RETRY_INTERVAL.as_secs()
-                        );
-                        set(ResumeSnapshot {
-                            state: ResumeState::Retrying,
-                            attempts,
-                            reason: None,
-                            last_error: Some(summary),
-                            updated_at: Some(Utc::now()),
-                        });
-                        tokio::time::sleep(RETRY_INTERVAL).await;
-                    }
-                }
             }
         }
     }
@@ -230,11 +243,11 @@ advertise_base = "http://127.0.0.1:9099"
     #[test]
     fn skip_when_config_is_bad_and_intent_is_not_active() {
         assert!(matches!(
-            plan(Err("config_missing".into()), None, false),
+            plan(Err("config_missing".into()), None, false, "SCB"),
             Plan::Skip(reason) if reason == "config_missing"
         ));
         assert!(matches!(
-            plan(Err("config_invalid".into()), Some(Intent::Stopped), false),
+            plan(Err("config_invalid".into()), Some(Intent::Stopped), false, "SCB"),
             Plan::Skip(reason) if reason == "config_invalid"
         ));
     }
@@ -242,11 +255,11 @@ advertise_base = "http://127.0.0.1:9099"
     #[test]
     fn active_intent_with_bad_toml_retries() {
         assert!(matches!(
-            plan(Err("config_invalid: group_id".into()), Some(Intent::Active), false),
+            plan(Err("config_invalid: group_id".into()), Some(Intent::Active), false, "SCB"),
             Plan::Retry(error) if error.contains("config_invalid")
         ));
         assert!(matches!(
-            plan(Err("config_missing".into()), Some(Intent::Active), true),
+            plan(Err("config_missing".into()), Some(Intent::Active), true, "SCB"),
             Plan::Retry(_)
         ));
     }
@@ -255,19 +268,19 @@ advertise_base = "http://127.0.0.1:9099"
     fn resume_decision_gates_a_parsed_config() {
         let config = RelayConfig::for_test("scb-main", "site-a");
         assert!(matches!(
-            plan(Ok(config.clone()), Some(Intent::Stopped), false),
+            plan(Ok(config.clone()), Some(Intent::Stopped), false, "SCB"),
             Plan::Skip(reason) if reason == "intent_stopped"
         ));
         assert!(matches!(
-            plan(Ok(config.clone()), None, false),
+            plan(Ok(config.clone()), None, false, "SCB"),
             Plan::Skip(reason) if reason == "intent_never"
         ));
         assert!(matches!(
-            plan(Ok(config.clone()), Some(Intent::Active), true),
+            plan(Ok(config.clone()), Some(Intent::Active), true, "SCB"),
             Plan::Skip(reason) if reason == "already_active"
         ));
         assert!(matches!(
-            plan(Ok(config), Some(Intent::Active), false),
+            plan(Ok(config), Some(Intent::Active), false, "SCB"),
             Plan::Start(started) if started.group_id == "scb-main"
         ));
     }
@@ -313,5 +326,28 @@ advertise_base = "http://127.0.0.1:9099"
         assert_eq!(value["attempts"], 2);
         assert_eq!(value["last_error"], "boom");
         assert_eq!(ResumeSnapshot::default().state, ResumeState::Idle);
+    }
+
+    #[tokio::test]
+    async fn project_mismatch_skips_auto_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::relay::paths::RelayPaths::under(dir.path());
+        paths.ensure_dirs().unwrap();
+        let mismatched = sample_toml().replace("project_code = \"SCB\"", "project_code = \"OTHER\"");
+        std::fs::write(&paths.config, mismatched).unwrap();
+        crate::relay::state::store(&paths.state, Intent::Active).unwrap();
+        let hooks = ResumeHooks {
+            paths: paths.clone(),
+            backend_project_code: "SCB".into(),
+            project_roots: Arc::new(Vec::new),
+        };
+        let finished = tokio::time::timeout(Duration::from_millis(200), run(hooks)).await;
+        assert!(finished.is_ok(), "project_mismatch 应当直接 Skip 返回，不应进入重试循环");
+        let snap = snapshot();
+        assert_eq!(snap.state, ResumeState::Skipped);
+        assert!(
+            snap.reason.as_deref().unwrap_or("").contains("project_mismatch"),
+            "{snap:?}"
+        );
     }
 }
