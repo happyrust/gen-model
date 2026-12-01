@@ -152,7 +152,8 @@ fn no_data_batch_running() -> bool {
 }
 
 /// 取子树的本体。`ask_index` 时根先问层级索引（[`subtrees_by_index_into`]），索引答不了的照旧沿 `pe_owner`
-/// 按层走；两条路给出的是同一批元素。查询往哪儿发由 `via` 定，问索引用的是它的那条共享连接。
+/// 按层走。库里的层级自洽时两条路给出的是同一批元素，不自洽的一种情形见 [`subtrees_by_index_into`]。
+/// 查询往哪儿发由 `via` 定，问索引用的是它的那条共享连接。
 async fn collect_pe_subtree_refnos_via(
     via: ReadVia<'_>,
     refnos: &[RefnoEnum],
@@ -190,7 +191,7 @@ pub(crate) async fn collect_pe_subtree_refnos_by_edges_from(
 const INDEX_SUBTREE_ROOTS: usize = 8;
 
 /// 取子树要不要先问层级索引（`tree_idx`，ADR-114）。缺省开；环境变量 `AIOS_TREE_IDX_READ=0` 退回一律沿 `pe_owner` 走。
-/// 两条路给出的是同一批元素（`subtrees_come_from_the_index_when_it_is_usable_and_from_the_edges_otherwise`
+/// 库里的层级自洽时两条路给出的是同一批元素（`subtrees_come_from_the_index_when_it_is_usable_and_from_the_edges_otherwise`
 /// + 真库对拍），开关只为两件事：在同一个二进制上量前后差；出了意外不必重编就能退回。进程启动后读一次。
 fn index_reads() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -211,8 +212,13 @@ fn index_reads_from(raw: Option<&str>) -> bool {
 /// （墓碑行没有）；读的前后索引没动过。都满足时它的子树是一段主键区间：7997 最大的 SITE 75,969 个元素，
 /// 删模型时收子树这一步 0.36–0.38 s，沿边走约 1.8 s（2026-12-02 实测，同一个程序关、开这条路各起两次实例，
 /// 取的是进程里第二遍的数；第一遍沿边走还要加上第一次借写道开连接的时间）。
-/// 索引是按 `pe.owner` 对账出来的，与 `pe_owner` 边是同一个层级，所以取到的元素与沿边走相同；
+/// 索引是按元素行上的 `owner` 列对账出来的，沿边走看的是 `pe_owner` 边表。这两样一致时取到的元素与沿边走相同，
 /// 对拍见 `tree_idx::check_dbnum_on` 与 `tree_index_api`。
+///
+/// 已知的一种不一致：属主已删、自己没删的元素。属主落墓碑时它名下的成员边被拆掉，沿边走到不了这个元素；
+/// 索引仍把它排在属主的祖先名下（`tree_idx::index_rows`：墓碑行不建行，但照样占一段），走索引会多收到它。
+/// 数据窗口按两个会话的索引差分逐条判删，属主删了成员各自也有删除记录，不该留下这样的元素；
+/// 真出现了，对拍接口的 `only_index` 报得出来。
 ///
 /// 读索引出错不让取子树失败：记一条警告，这个根交回沿边走。库真连不上的话，沿边走那一步自己会报。
 async fn subtrees_by_index_into(
@@ -987,6 +993,7 @@ mod tests {
 
     /// 取子树：层级索引能用就走索引，不能用（还没建、有任务在写、根是墓碑行、根太多）就沿 `pe_owner` 走。
     /// 库里故意少建一条边：沿边走到不了 `equi`，走索引到得了，从结果就看得出走的是哪条路。
+    /// 属主已删、自己没删的 `kept` 也是这样：沿边走到不了它，索引把它排在属主的祖先名下。
     #[tokio::test]
     async fn subtrees_come_from_the_index_when_it_is_usable_and_from_the_edges_otherwise() {
         use crate::data_interface::tree_idx::{self, Reconciled};
@@ -997,6 +1004,7 @@ mod tests {
         let at = |ref1: u32| RefU64::from_two_nums(DB | (1 << 13), ref1);
         let (world, site, zone) = (at(0), at(10), at(20));
         let (equi, pipe, gone) = (at(30), at(40), at(50));
+        let kept = at(60);
         let row = |refno: RefU64, owner: Option<RefU64>, noun: &str, deleted: bool| {
             format!(
                 "CREATE {} SET dbnum = {DB}, noun = '{noun}', owner = {}, deleted = {deleted};",
@@ -1026,6 +1034,8 @@ mod tests {
             row(pipe, Some(site), "PIPE", false),
             // 墓碑行：它在属主名下的边入库时已经拆掉，索引里也没有它。
             row(gone, Some(site), "ZONE", true),
+            // 属主删了、自己没删：挂在属主名下的边随属主的墓碑拆掉了，行上的 `owner` 还指着属主。
+            row(kept, Some(gone), "EQUI", false),
             edge(world, 0, site),
             edge(site, 0, zone),
             edge(site, 1, pipe),
@@ -1045,7 +1055,7 @@ mod tests {
         };
         let under_site = [RefnoEnum::from(site)];
         let by_edges = set(&[site, zone, pipe]);
-        let by_index = set(&[site, zone, equi, pipe]);
+        let by_index = set(&[site, zone, equi, pipe, kept]);
 
         // 索引还没建。
         assert_eq!(
