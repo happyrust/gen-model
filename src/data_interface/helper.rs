@@ -12,11 +12,106 @@ use crate::surreal_retry::{execute_model_write, execute_surreal_checked};
 /// 图端点查询只拼 record id；256 个仍远低于 ws 消息上限，同时避免大子树产生数百次往返。
 const SUBTREE_QUERY_BATCH: usize = 256;
 
-/// 互不依赖的只读查询同时在飞几条。库端一条连接默认同时处理 24 条请求，这里只占一小半。
+/// 互不依赖的只读查询在一条连接上同时在飞几条。库端一条连接默认同时处理 24 条请求，这里只占一小半。
 ///
 /// 结果一律按发出的顺序收（`buffered`），所以收上来的集合、下一步的分块都与逐条发时一样，
 /// 只是不再一条等一条：7997 最大的 SITE（75,969 个元素）展开子树串行 5.5 s（2026-12-01 实测）。
 const READ_QUERY_CONCURRENCY: usize = 8;
+
+/// 语句到这个数才借写道。少的时候共享连接上几十毫秒就读完，不值得为它占一组写道——进程里第一次借还要现开连接。
+const LANE_READS_AT: usize = 32;
+
+/// 一批互不依赖的只读语句往哪儿发。
+#[derive(Clone, Copy)]
+pub(crate) enum ReadVia<'a> {
+    /// 只在这条连接上发，[`READ_QUERY_CONCURRENCY`] 句同时在飞（单测的一次性实例、调用方指定的库）。
+    Connection(&'a Surreal<Any>),
+    /// 持久层（`SUL_DB`）。语句多（[`LANE_READS_AT`] 句起）而且有写道（`model_write_lanes`）就分到写道上：
+    /// 库端一条连接只用得上一个核，几句挤在共享连接上省的只是往返，库那一头还是一句一句算。
+    /// 7997 最大的 SITE 先删开头那四步只读查询在共享连接上合计约 10 s（2026-12-01 实测）。
+    Durable,
+}
+
+impl<'a> ReadVia<'a> {
+    /// 一句一句读、或者没借写道时用的那条连接。
+    pub(crate) fn connection(self) -> &'a Surreal<Any> {
+        match self {
+            Self::Connection(db) => db,
+            Self::Durable => &SUL_DB,
+        }
+    }
+}
+
+/// 把 `statements` 发出去，回应按发出的顺序逐个交给 `absorb`，每句恰好一次。
+///
+/// 回应没过 `check()`——语句级的错与连接级的错都原样交给 `absorb`，容不容忍由它定。
+/// 走写道时的规矩见 [`read_in_order_on`]。
+pub(crate) async fn read_in_order(
+    via: ReadVia<'_>,
+    statements: Vec<String>,
+    mut absorb: impl FnMut(usize, Result<surrealdb::Response, surrealdb::Error>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let lanes = match via {
+        ReadVia::Durable if statements.len() >= LANE_READS_AT => {
+            crate::fast_model::model_write_lanes::lanes().await
+        }
+        _ => None,
+    };
+    let lane_error =
+        read_in_order_on(via.connection(), lanes.as_deref(), &statements, &mut absorb).await?;
+    if let (Some(lanes), Some(error)) = (&lanes, lane_error) {
+        crate::fast_model::model_write_lanes::retire(lanes, &error);
+        log::warn!("[只读查询] 写道上没读完，剩下的改在共享连接上读了: {error:#}");
+    }
+    Ok(())
+}
+
+/// [`read_in_order`] 的本体：连接与写道由调用方给（单测对一次性实例跑）。
+///
+/// 有写道就按批读（一批 [`WriteLanes::read_batch_len`] 句，读齐才交给 `absorb`）。哪一批没读成，那一批一句都不交，
+/// 从它起改在 `db` 上读——只读的语句重发没有副作用，所以 `absorb` 看到的与全程在 `db` 上读一样。
+/// 回 `Some(错)` = 写道半路出过错，调用方把这一组写道收掉。
+///
+/// [`WriteLanes::read_batch_len`]: crate::fast_model::model_write_lanes::WriteLanes::read_batch_len
+async fn read_in_order_on(
+    db: &Surreal<Any>,
+    lanes: Option<&crate::fast_model::model_write_lanes::WriteLanes>,
+    statements: &[String],
+    absorb: &mut impl FnMut(usize, Result<surrealdb::Response, surrealdb::Error>) -> anyhow::Result<()>,
+) -> anyhow::Result<Option<anyhow::Error>> {
+    use futures::StreamExt as _;
+
+    let mut done = 0;
+    let mut lane_error = None;
+    if let Some(lanes) = lanes {
+        for batch in statements.chunks(lanes.read_batch_len()) {
+            match lanes.read_batch(batch).await {
+                Ok(responses) => {
+                    for response in responses {
+                        absorb(done, Ok(response))?;
+                        done += 1;
+                    }
+                }
+                Err(error) => {
+                    lane_error = Some(error);
+                    break;
+                }
+            }
+        }
+    }
+    // 每句的 future 先攻进 `Vec` 再交给 `buffered`：惰性的 `map(闭包)` 会让调用方那些要 `Send` 的 future
+    // 过不了编译（rust-lang/rust#100013）。
+    let mut pending = Vec::with_capacity(statements.len() - done);
+    for sql in &statements[done..] {
+        pending.push(async move { db.query(sql.as_str()).await });
+    }
+    let mut answered = futures::stream::iter(pending).buffered(READ_QUERY_CONCURRENCY);
+    while let Some(response) = answered.next().await {
+        absorb(done, response)?;
+        done += 1;
+    }
+    Ok(lane_error)
+}
 
 pub(crate) fn pe_thing_to_refno(value: Thing) -> anyhow::Result<RefnoEnum> {
     let raw = value.to_string();
@@ -35,38 +130,51 @@ pub(crate) async fn collect_pe_subtree_refnos_from(
     db: &Surreal<Any>,
     refnos: &[RefnoEnum],
 ) -> anyhow::Result<HashSet<RefnoEnum>> {
-    use futures::StreamExt as _;
+    collect_pe_subtree_refnos_via(ReadVia::Connection(db), refnos).await
+}
 
+/// [`collect_pe_subtree_refnos`] 的持久层大批量版：一层的块多时分到写道上读（[`ReadVia::Durable`]）。
+/// 页面上对一个范围删模型、生成模型开头展开整棵子树用它。
+pub(crate) async fn collect_pe_subtree_refnos_durable(
+    refnos: &[RefnoEnum],
+) -> anyhow::Result<HashSet<RefnoEnum>> {
+    collect_pe_subtree_refnos_via(ReadVia::Durable, refnos).await
+}
+
+async fn collect_pe_subtree_refnos_via(
+    via: ReadVia<'_>,
+    refnos: &[RefnoEnum],
+) -> anyhow::Result<HashSet<RefnoEnum>> {
     let mut all: HashSet<RefnoEnum> = refnos.iter().copied().collect();
     let mut frontier = refnos.to_vec();
 
     while !frontier.is_empty() {
         let mut next = Vec::new();
-        // 同一层的各块互不依赖：一起发出去，按发出的顺序收（见 `READ_QUERY_CONCURRENCY`）。
-        let mut pending = Vec::with_capacity(frontier.len().div_ceil(SUBTREE_QUERY_BATCH));
-        for chunk in frontier.chunks(SUBTREE_QUERY_BATCH) {
-            let pe_keys = chunk
-                .iter()
-                .map(|r| r.to_pe_key())
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!(
-                "array::distinct(array::flatten(SELECT VALUE <-pe_owner.in FROM [{pe_keys}]));"
-            );
-            pending.push(async move {
-                let mut response = db.query(sql).await?.check()?;
-                Ok::<_, anyhow::Error>(response.take::<Vec<Thing>>(0)?)
-            });
-        }
-        let mut children = futures::stream::iter(pending).buffered(READ_QUERY_CONCURRENCY);
-        while let Some(found) = children.next().await {
-            for value in found? {
+        // 同一层的各块互不依赖：一起发出去，按发出的顺序收（见 `read_in_order`）。
+        let statements = frontier
+            .chunks(SUBTREE_QUERY_BATCH)
+            .map(|chunk| {
+                let pe_keys = chunk
+                    .iter()
+                    .map(|r| r.to_pe_key())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(
+                    "array::distinct(array::flatten(SELECT VALUE <-pe_owner.in FROM [{pe_keys}]));"
+                )
+            })
+            .collect::<Vec<_>>();
+        read_in_order(via, statements, |_, response| {
+            let mut response = response?.check()?;
+            for value in response.take::<Vec<Thing>>(0)? {
                 let refno = pe_thing_to_refno(value)?;
                 if all.insert(refno) {
                     next.push(refno);
                 }
             }
-        }
+            Ok(())
+        })
+        .await?;
         frontier = next;
     }
 
@@ -119,28 +227,30 @@ pub(crate) async fn deleted_geometry_members_under_on(
     db: &Surreal<Any>,
     nodes: &[RefnoEnum],
 ) -> anyhow::Result<Vec<RefnoEnum>> {
-    use futures::StreamExt as _;
+    deleted_geometry_members_under_via(ReadVia::Connection(db), nodes).await
+}
 
+/// [`deleted_geometry_members_under_on`]，查询往哪儿发由 `via` 定：范围删除一次问上千个根，走 [`ReadVia::Durable`]。
+pub(crate) async fn deleted_geometry_members_under_via(
+    via: ReadVia<'_>,
+    nodes: &[RefnoEnum],
+) -> anyhow::Result<Vec<RefnoEnum>> {
     let mut queried = HashSet::new();
-    // 一个节点一条查询，互不依赖：一起发出去，按发出的顺序收（见 `READ_QUERY_CONCURRENCY`）。
-    let mut pending = Vec::new();
-    for &node in nodes {
-        if !queried.insert(node) {
-            continue;
-        }
-        let sql = deleted_geometry_members_sql(node);
-        pending.push(async move {
-            let mut response = db.query(sql).await?.check()?;
-            Ok::<_, anyhow::Error>(response.take::<Vec<Thing>>(1)?)
-        });
-    }
+    // 一个节点一条查询，互不依赖：一起发出去，按发出的顺序收（见 `read_in_order`）。
+    let statements = nodes
+        .iter()
+        .filter(|node| queried.insert(**node))
+        .map(|node| deleted_geometry_members_sql(*node))
+        .collect::<Vec<_>>();
     let mut members = HashSet::new();
-    let mut found = futures::stream::iter(pending).buffered(READ_QUERY_CONCURRENCY);
-    while let Some(things) = found.next().await {
-        for thing in things? {
+    read_in_order(via, statements, |_, response| {
+        let mut response = response?.check()?;
+        for thing in response.take::<Vec<Thing>>(1)? {
             members.insert(pe_thing_to_refno(thing)?);
         }
-    }
+        Ok(())
+    })
+    .await?;
     Ok(members.into_iter().collect())
 }
 
@@ -326,8 +436,9 @@ pub(crate) async fn delete_inst_relate_elements(
         "delete chunk_size must be greater than zero"
     );
     let cascade_probe = crate::bench_probe::stage("relate.cascade");
-    // 问的与删的是同一个库：级联删除（`execute_surreal_checked`）直写 `SUL_DB`。
-    let targets = cascade_delete_targets(&SUL_DB, &elements).await?;
+    // 问的与删的是同一个库：级联删除（`execute_surreal_checked`）直写 `SUL_DB`，构件多时这一问分到写道上，
+    // 写道连的也是它。
+    let targets = cascade_delete_targets(ReadVia::Durable, &elements).await?;
     crate::bench_probe::note(|| {
         format!(
             "delete_inst_relate_elements elements={} cascade_targets={} chunk_size={chunk_size}",
@@ -351,45 +462,39 @@ pub(crate) async fn delete_inst_relate_elements(
 /// `pe:⟨…⟩->tubi_relate`——它看得见哪些边，这里就看得见哪些边（`pe` 行自己在不在都一样）。
 /// 一块 256 个、整块一条 `RETURN [...]`，答案与提问一一对应；条数对不上就报错，不猜。
 async fn cascade_delete_targets(
-    db: &Surreal<Any>,
+    via: ReadVia<'_>,
     refnos: &[RefnoEnum],
 ) -> anyhow::Result<Vec<RefnoEnum>> {
-    use futures::StreamExt as _;
-
-    let mut pending = Vec::with_capacity(refnos.len().div_ceil(SUBTREE_QUERY_BATCH));
-    for chunk in refnos.chunks(SUBTREE_QUERY_BATCH) {
-        let sql = render_cascade_target_probe(chunk);
-        pending.push(async move {
-            let mut response = db
-                .query(sql)
-                .await
-                .map_err(|error| anyhow!("查询待清模型关系失败: {error}"))?
-                .check()
-                .map_err(|error| anyhow!("查询待清模型关系语句失败: {error}"))?;
-            let present = response
-                .take::<Vec<bool>>(0)
-                .map_err(|error| anyhow!("解析待清模型关系失败: {error}"))?;
-            anyhow::ensure!(
-                present.len() == chunk.len(),
-                "待清模型关系的答案条数对不上：问了 {} 个，答了 {} 个",
-                chunk.len(),
-                present.len()
-            );
-            Ok::<_, anyhow::Error>(present)
-        });
-    }
+    let statements = refnos
+        .chunks(SUBTREE_QUERY_BATCH)
+        .map(render_cascade_target_probe)
+        .collect::<Vec<_>>();
     let mut targets = Vec::new();
-    let mut answered = futures::stream::iter(pending).buffered(READ_QUERY_CONCURRENCY);
     let mut chunks = refnos.chunks(SUBTREE_QUERY_BATCH);
-    while let Some(present) = answered.next().await {
+    read_in_order(via, statements, |_, response| {
         let chunk = chunks.next().expect("一块提问对应一块答案");
+        let mut response = response
+            .map_err(|error| anyhow!("查询待清模型关系失败: {error}"))?
+            .check()
+            .map_err(|error| anyhow!("查询待清模型关系语句失败: {error}"))?;
+        let present = response
+            .take::<Vec<bool>>(0)
+            .map_err(|error| anyhow!("解析待清模型关系失败: {error}"))?;
+        anyhow::ensure!(
+            present.len() == chunk.len(),
+            "待清模型关系的答案条数对不上：问了 {} 个，答了 {} 个",
+            chunk.len(),
+            present.len()
+        );
         targets.extend(
             chunk
                 .iter()
-                .zip(present?)
+                .zip(present)
                 .filter_map(|(refno, present)| present.then_some(*refno)),
         );
-    }
+        Ok(())
+    })
+    .await?;
     Ok(targets)
 }
 
@@ -1276,7 +1381,9 @@ mod tests {
             let db = mem_db().await;
             db.query(setup).await.unwrap().check().unwrap();
             let targets = if filtered {
-                let targets = cascade_delete_targets(&db, &elements).await.unwrap();
+                let targets = cascade_delete_targets(ReadVia::Connection(&db), &elements)
+                    .await
+                    .unwrap();
                 assert_eq!(
                     targets,
                     [
@@ -1344,6 +1451,143 @@ mod tests {
         );
     }
 
+    /// 回应按发出的顺序逐个交回、每句恰好一次。写道上按批读：哪一批没读成，那一批一句都不交，从它起改在共享连接上读，
+    /// 并把写道上的错带回去（调用方据此收掉写道）。
+    #[tokio::test]
+    async fn bulk_reads_come_back_in_order_and_fall_back_to_the_shared_connection_mid_way() {
+        use crate::fast_model::model_write_lanes::WriteLanes;
+
+        // 两只互不相通的库：同名函数在「写道」那只回 lane、在「共享」那只回 shared；`only_shared` 只有共享那只认得。
+        let shared = mem_db().await;
+        shared
+            .query(
+                "DEFINE FUNCTION fn::origin() { RETURN 'shared'; };
+                 DEFINE FUNCTION fn::only_shared() { RETURN 'shared-only'; };",
+            )
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let lane_db = mem_db().await;
+        lane_db
+            .query("DEFINE FUNCTION fn::origin() { RETURN 'lane'; };")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let lanes = WriteLanes::from_connections(vec![lane_db.clone(), lane_db]);
+        assert_eq!(lanes.read_batch_len(), 8, "两条写道、一批四轮");
+
+        async fn origins(
+            db: &Surreal<Any>,
+            lanes: Option<&WriteLanes>,
+            statements: &[String],
+        ) -> (Vec<String>, Option<anyhow::Error>) {
+            let mut seen = Vec::new();
+            let mut absorb = |index: usize,
+                              response: Result<surrealdb::Response, surrealdb::Error>|
+             -> anyhow::Result<()> {
+                assert_eq!(index, seen.len(), "按发出的顺序、每句一次");
+                let origin: Option<String> = response?.check()?.take(0)?;
+                seen.push(origin.unwrap_or_default());
+                Ok(())
+            };
+            let lane_error = read_in_order_on(db, lanes, statements, &mut absorb)
+                .await
+                .unwrap();
+            (seen, lane_error)
+        }
+
+        let plain = vec!["RETURN fn::origin();".to_owned(); 20];
+        // 没有写道：全在共享连接上读。
+        let (seen, lane_error) = origins(&shared, None, &plain).await;
+        assert_eq!(seen, vec!["shared"; 20]);
+        assert!(lane_error.is_none());
+        // 有写道：全在写道上读。
+        let (seen, lane_error) = origins(&shared, Some(&lanes), &plain).await;
+        assert_eq!(seen, vec!["lane"; 20]);
+        assert!(lane_error.is_none());
+
+        // 第二批（第 8 到 15 句）里有一句写道那只库答不了：第一批来自写道，第二批起整批在共享连接上重读。
+        let mut mixed = plain.clone();
+        mixed[10] = "RETURN fn::only_shared();".to_owned();
+        let (seen, lane_error) = origins(&shared, Some(&lanes), &mixed).await;
+        let mut expected = vec!["lane"; 8];
+        expected.extend(["shared"; 12]);
+        expected[10] = "shared-only";
+        assert_eq!(seen, expected);
+        let lane_error = lane_error.expect("写道上的错带回给调用方");
+        assert!(
+            format!("{lane_error:#}").contains("only_shared"),
+            "{lane_error:#}"
+        );
+
+        // 共享连接上的错原样交给 absorb：容不容忍由它定。
+        let broken = vec!["RETURN 1;".to_owned(), "THROW 'no such row';".to_owned()];
+        let mut failures = 0;
+        let mut tolerant = |_: usize,
+                            response: Result<surrealdb::Response, surrealdb::Error>|
+         -> anyhow::Result<()> {
+            if response.and_then(surrealdb::Response::check).is_err() {
+                failures += 1;
+            }
+            Ok(())
+        };
+        read_in_order_on(&shared, None, &broken, &mut tolerant)
+            .await
+            .unwrap();
+        assert_eq!(failures, 1);
+    }
+
+    /// 源码钉：借不借写道只看两件事——调用方说这是持久层上的读、语句够多；写道上出过错就收掉这一组。
+    /// 四步大批量只读都从 `read_in_order` 走，不再各自 `buffered`。
+    #[test]
+    fn bulk_reads_borrow_the_lanes_only_for_durable_reads_with_enough_statements() {
+        let source = include_str!("helper.rs")
+            .replace("\r\n", "\n")
+            .split_once("\n#[cfg(test)]")
+            .expect("测试在生产代码之后")
+            .0
+            .to_owned();
+        let entry = source
+            .split_once("pub(crate) async fn read_in_order(")
+            .expect("read_in_order")
+            .1
+            .split_once("\n}\n")
+            .expect("read_in_order ends")
+            .0;
+        let asked = entry
+            .find("ReadVia::Durable if statements.len() >= LANE_READS_AT =>")
+            .expect("持久层、语句够多才问有没有写道");
+        let lanes_at = entry
+            .find("model_write_lanes::lanes().await")
+            .expect("问写道");
+        let retire_at = entry
+            .find("model_write_lanes::retire(lanes, &error)")
+            .expect("写道上出过错就收掉");
+        assert!(asked < lanes_at && lanes_at < retire_at, "{entry}");
+        assert_eq!(LANE_READS_AT, 32);
+        assert_eq!(
+            source.matches(".buffered(").count(),
+            1,
+            "同时在飞几句只在 read_in_order_on 一处定"
+        );
+        for step in [
+            "async fn collect_pe_subtree_refnos_via(",
+            "pub(crate) async fn deleted_geometry_members_under_via(",
+            "async fn cascade_delete_targets(",
+        ] {
+            let body = source
+                .split_once(step)
+                .unwrap_or_else(|| panic!("{step}"))
+                .1
+                .split_once("\n}\n")
+                .expect("函数结束")
+                .0;
+            assert!(body.contains("read_in_order(via, statements, "), "{step}");
+        }
+    }
+
     /// 清理一份已经展开好的名单：先问哪些构件级联删除有东西可删、只对它们发事务；房间归属照旧按整份名单清
     /// ——房间边不随几何行走，没有几何行的构件也可能还挂着边。
     #[test]
@@ -1357,8 +1601,8 @@ mod tests {
             .expect("the target probe follows")
             .0;
         let probe_at = body
-            .find("cascade_delete_targets(&SUL_DB, &elements)")
-            .expect("问的与删的是同一个库");
+            .find("cascade_delete_targets(ReadVia::Durable, &elements)")
+            .expect("问的与删的是同一个库（持久层；构件多时分到写道上问）");
         let cascade_at = body
             .find("delete_inst_relate_cascade(&targets, chunk_size)")
             .expect("级联删除只发给目标");
