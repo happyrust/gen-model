@@ -58,7 +58,7 @@ fn pin(schema: &DirectSchema, file: &Path, sesno: u32) -> Pinned {
 fn diff(a: &Pinned, b: &Pinned, candidates: Option<&[Key]>) -> DiffOutcome {
     let types = resolve_delivery_unit_types(&[]);
     let rules = NameRules::default();
-    let metadata = PureMetadata::default();
+    let metadata = PureMetadata::manifest();
     diff_by_name(&DiffInput {
         dbnum: 8000,
         a: Side {

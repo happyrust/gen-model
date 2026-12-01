@@ -57,6 +57,7 @@ pub mod model_refresh;
 pub mod model_dbnum_ensure;
 
 pub mod model_impact;
+pub mod datacenter_read_set;
 
 pub mod sesno_range;
 

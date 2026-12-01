@@ -64,12 +64,25 @@ export interface NameUnit {
   row_counts?: Partial<Record<NameCategory, number>>;
 }
 
+export interface NameReadManifest {
+  repo?: string;
+  commit?: string;
+  path?: string;
+}
+
+export interface NameRulesEcho {
+  auto_name_prefixes?: string[];
+  pure_metadata?: string;
+  read_manifest?: NameReadManifest | null;
+}
+
 export interface NameReport {
   dbnum: number;
   /** sessions（两个会话比）或 published（以上一次提资为基准） */
   baseline: string;
   a: number | null;
   target_sesno: number;
+  rules?: NameRulesEcho | null;
   counts?: Partial<Record<NameCategory | 'renumbered' | 'never_published', number>>;
   units?: NameUnit[];
   rows?: NameRow[];
@@ -295,6 +308,37 @@ export function nameExtras(r: NameReport | null): { summary: string; duplicates:
     skipped,
     warnings
   };
+}
+
+/** 规则口径：是否启用 rs-server 提资读取清单跳过纯元数据 */
+export function nameRulesText(r: NameReport | null): string {
+  const rules = r && r.rules;
+  if (!rules || !rules.pure_metadata) return '';
+  if (rules.pure_metadata === 'manifest') {
+    const m = rules.read_manifest;
+    const shortCommit = m && m.commit ? String(m.commit).slice(0, 12) : '';
+    const src = [m && m.repo ? String(m.repo) : '', shortCommit].filter(Boolean).join('@');
+    return '规则：按提资读取清单跳过纯元数据' + (src ? `（${src}）` : '');
+  }
+  if (rules.pure_metadata === 'stamps_only') {
+    return '规则：仅跳过时间戳与维护字段（未启用提资读取清单）';
+  }
+  return '规则：纯元数据判定 ' + String(rules.pure_metadata);
+}
+
+/** 当前页本地筛选：支持按「仅换号」与关键字（名称、类型、参考号、所属单元、变化）过滤 */
+export function nameRowMatches(r: NameRow, search: string, renumberedOnly: boolean): boolean {
+  if (renumberedOnly && !r.renumbered) return false;
+  const q = String(search || '').trim().toLowerCase();
+  if (!q) return true;
+  const hay = [
+    r.name || '',
+    r.noun || '',
+    nameRefText(r),
+    nameUnitText(r).text,
+    nameChangeLines(r).join(' ')
+  ].join('\n').toLowerCase();
+  return hay.includes(q);
 }
 
 /** 翻页：只有一页时是 null */
