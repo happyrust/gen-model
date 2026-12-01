@@ -6530,7 +6530,7 @@ pub(crate) fn element_mesh(element: &GeneratedElement) -> anyhow::Result<(PlantM
     match element.primitive_instance.as_ref() {
         Some(instance) => {
             let canonical = canonical_primitive_mesh(instance.key)?;
-            let mesh = crate::fast_model::manifold_csg::manifold_to_plant_mesh(&canonical);
+            let mesh = crate::fast_model::manifold_csg::manifold_to_plant_mesh(&*canonical);
             let mesh_id = canonical_mesh_id(instance.key, &mesh);
             Ok((mesh, mesh_id))
         }
@@ -7915,7 +7915,7 @@ mod tests {
     fn historical_fixture_element(refno: RefNo, translation: glam::DVec3) -> GeneratedElement {
         let world = DMat4::from_translation(translation);
         let parts = vec![
-            manifold_csg::Manifold::cube(20.0, 20.0, 20.0, true)
+            e3d_model::csg::Manifold::cube(20.0, 20.0, 20.0, true)
                 .transform(&dmat4_to_affine4x3(world)),
         ];
         GeneratedElement {
@@ -7926,7 +7926,7 @@ mod tests {
             noun: "VALV".into(),
             is_invalid_tubi: false,
             name: None,
-            solid: manifold_csg::Manifold::compose(&parts),
+            solid: e3d_model::csg::Manifold::compose(&parts),
             parts: Some(parts),
             part_catalogue_nouns: Vec::new(),
             degenerate_parts: Vec::new(),
@@ -8168,7 +8168,7 @@ mod tests {
         };
         let element_at = |seq: u32, center: glam::DVec3| {
             let world = DMat4::from_translation(center) * DMat4::from_rotation_z(0.31);
-            let local = manifold_csg::Manifold::cube(200.0, 200.0, 200.0, true);
+            let local = e3d_model::csg::Manifold::cube(200.0, 200.0, 200.0, true);
             let parts = vec![local.transform(&dmat4_to_affine4x3(world))];
             GeneratedElement {
                 geometry_id: GeometryId::Element {
@@ -8178,7 +8178,7 @@ mod tests {
                 noun: "EQUI".into(),
                 is_invalid_tubi: false,
                 name: None,
-                solid: manifold_csg::Manifold::compose(&parts),
+                solid: e3d_model::csg::Manifold::compose(&parts),
                 parts: Some(parts),
                 part_catalogue_nouns: Vec::new(),
                 degenerate_parts: Vec::new(),
@@ -8548,8 +8548,8 @@ mod tests {
     #[test]
     fn baked_persistence_keeps_independent_parts_in_local_coordinates() {
         let world = DMat4::from_translation(glam::DVec3::new(100.0, 200.0, 300.0));
-        let local_left = manifold_csg::Manifold::cube(20.0, 20.0, 20.0, true);
-        let local_right = manifold_csg::Manifold::cube(20.0, 20.0, 20.0, true).transform(
+        let local_left = e3d_model::csg::Manifold::cube(20.0, 20.0, 20.0, true);
+        let local_right = e3d_model::csg::Manifold::cube(20.0, 20.0, 20.0, true).transform(
             &dmat4_to_affine4x3(DMat4::from_translation(glam::DVec3::new(10.0, 0.0, 0.0))),
         );
         let parts = vec![
@@ -8564,7 +8564,7 @@ mod tests {
             noun: "HELE".into(),
             is_invalid_tubi: false,
             name: None,
-            solid: manifold_csg::Manifold::compose(&parts),
+            solid: e3d_model::csg::Manifold::compose(&parts),
             parts: Some(parts),
             part_catalogue_nouns: Vec::new(),
             degenerate_parts: Vec::new(),
@@ -8599,7 +8599,7 @@ mod tests {
         fn element_at(translation: glam::DVec3) -> GeneratedElement {
             let world =
                 DMat4::from_translation(translation) * DMat4::from_rotation_z(30_f64.to_radians());
-            let local = manifold_csg::Manifold::cube(20.0, 20.0, 20.0, true);
+            let local = e3d_model::csg::Manifold::cube(20.0, 20.0, 20.0, true);
             let parts = vec![local.transform(&dmat4_to_affine4x3(world))];
             GeneratedElement {
                 geometry_id: GeometryId::Element {
@@ -8609,7 +8609,7 @@ mod tests {
                 noun: "VALV".into(),
                 is_invalid_tubi: false,
                 name: None,
-                solid: manifold_csg::Manifold::compose(&parts),
+                solid: e3d_model::csg::Manifold::compose(&parts),
                 parts: Some(parts),
                 part_catalogue_nouns: Vec::new(),
                 degenerate_parts: Vec::new(),
