@@ -1,0 +1,301 @@
+//! 水位行（`dbnum_watermark`）的唯一业务写者与镜像作废凭据（增量架构 W2a，#453）。
+//!
+//! 每个写 `dbnum_watermark` 的渲染函数返回 [`RowWrite`]：里面绑着一条 SQL 语句和一张
+//! [`MirrorDue`] 作废单。调用方照旧把它拼进自己的事务（事务边界不变）；事务确认提交后调
+//! [`MirrorDue::committed`]，未提交或离线工具不需要动进程内镜像时显式调
+//! [`MirrorDue::abandoned`]。
+//!
+//! 漏掉结算由三层挡住：
+//! 1. 编译期：`#[must_use]` 配调用处的 `#[deny(unused_must_use)]`（crate 根带 `#![allow(warnings)]`，
+//!    单靠 `warn` 级不会出声，见第 4 版计划第 2 节第 3 条）。
+//! 2. 运行期：`MirrorDue::drop` 见到未结算的凭据会按范围兜底作废镜像、打一行 `log::error!`，
+//!    不 panic（多作废一次只会多读一次库，不会放出陈旧缓存）。
+//! 3. 观测与测试：[`unsettled_drop_count`] 对未结算丢弃计数，行为测试断言它未增长。
+
+#![deny(
+    unused_must_use,
+    clippy::unwrap_used,
+    clippy::panic_in_result_fn,
+    clippy::fn_params_excessive_bools,
+    clippy::struct_excessive_bools,
+    clippy::await_holding_lock,
+    clippy::let_underscore_lock
+)]
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use aios_core::SUL_DB;
+use surrealdb::{Surreal, engine::any::Any};
+
+use super::dbnum_state::DbnumState;
+
+static UNSETTLED_DROP_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// 提交成功以后要作废的镜像范围。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MirrorScope {
+    Dbnum(u32),
+    WholeTable,
+}
+
+impl MirrorScope {
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Dbnum(a), Self::Dbnum(b)) if a == b => Self::Dbnum(a),
+            _ => Self::WholeTable,
+        }
+    }
+
+    fn invalidate_on(self, db: &Surreal<Any>) {
+        match self {
+            Self::Dbnum(dbnum) => DbnumState::invalidate_mirrored_on(db, dbnum),
+            Self::WholeTable => {
+                if std::ptr::eq(db, &*SUL_DB) {
+                    DbnumState::invalidate_mirror();
+                }
+            }
+        }
+    }
+
+    fn invalidate_unconditionally(self) {
+        match self {
+            Self::Dbnum(dbnum) => DbnumState::invalidate_mirrored(dbnum),
+            Self::WholeTable => DbnumState::invalidate_mirror(),
+        }
+    }
+}
+
+/// 写水位行的一段语句，和它提交以后该作废的镜像范围。
+#[must_use = "语句进了事务以后，要拿 into_parts 取出作废单并结算"]
+#[derive(Debug)]
+pub(crate) struct RowWrite {
+    sql: String,
+    due: MirrorDue,
+}
+
+impl RowWrite {
+    pub(crate) fn new(sql: String, scope: MirrorScope) -> Self {
+        Self {
+            sql,
+            due: MirrorDue::new(scope),
+        }
+    }
+
+    pub(crate) fn sql(&self) -> &str {
+        &self.sql
+    }
+
+    pub(crate) fn into_parts(self) -> (String, MirrorDue) {
+        (self.sql, self.due)
+    }
+}
+
+/// 提交成功以后要作废哪一格镜像。必须显式结算：[`Self::committed`] 或 [`Self::abandoned`]。
+#[must_use = "事务确认成功后调 committed，没提交或离线工具调 abandoned"]
+#[derive(Debug)]
+pub(crate) struct MirrorDue {
+    scope: MirrorScope,
+    settled: bool,
+}
+
+impl MirrorDue {
+    pub(crate) fn new(scope: MirrorScope) -> Self {
+        Self {
+            scope,
+            settled: false,
+        }
+    }
+
+    /// 同一笔事务里拼进多条水位语句时，把它们的作废单合并成一张。
+    pub(crate) fn merge(mut self, mut other: Self) -> Self {
+        self.settled = true;
+        other.settled = true;
+        Self::new(self.scope.merge(other.scope))
+    }
+
+    /// 事务已在 `db` 上确认提交：与 [`DbnumState::invalidate_mirrored_on`] 同一条规矩，
+    /// 仅当 `db` 指向生产全局句柄 `SUL_DB` 时作废对应镜像范围。
+    pub(crate) fn committed(mut self, db: &Surreal<Any>) {
+        self.settled = true;
+        self.scope.invalidate_on(db);
+    }
+
+    /// 多组批处理复用同一条水位语句时，每有一组提交成功即立刻作废镜像并记为已结算，
+    /// 避免后续组还在跑时读侧看到旧镜像。整批若无任何一组成功，退出前仍须调
+    /// [`Self::finish_batch`] 显式放弃。
+    pub(crate) fn note_committed_in_batch(&mut self, db: &Surreal<Any>) {
+        self.settled = true;
+        self.scope.invalidate_on(db);
+    }
+
+    /// 配合 [`Self::note_committed_in_batch`] 收尾：若整批没有任何一组提交过，显式放弃；
+    /// 已在某一组提交时结算过的，直接静默释放。
+    pub(crate) fn finish_batch(mut self) {
+        self.settled = true;
+    }
+
+    /// 事务未提交、只读测试渲染、或离线修复工具不作废进程镜像时显式调用。
+    pub(crate) fn abandoned(mut self) {
+        self.settled = true;
+    }
+}
+
+impl Drop for MirrorDue {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        UNSETTLED_DROP_COUNT.fetch_add(1, Ordering::Relaxed);
+        self.scope.invalidate_unconditionally();
+        log::error!(
+            "[watermark_row] MirrorDue 未经 committed/abandoned 即被丢弃（scope={:?}），已兜底作废镜像",
+            self.scope
+        );
+    }
+}
+
+/// 进程内未经结算就被丢弃的 [`MirrorDue`] 累计次数，供观测与行为测试断言。
+pub(crate) fn unsettled_drop_count() -> u64 {
+    UNSETTLED_DROP_COUNT.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data_interface::dbnum_state::mirror_test_support::MirrorTestScope;
+
+    #[tokio::test]
+    async fn committed_invalidates_only_the_production_handle_and_keeps_other_dbs_untouched() {
+        let mem_db = surrealdb::engine::any::connect("mem://")
+            .await
+            .expect("mem boots");
+        mem_db
+            .use_ns("watermark_row")
+            .use_db("committed")
+            .await
+            .expect("use db");
+
+        let scope = MirrorTestScope::enable("watermark-row-committed");
+        scope.seed(8000, 10, Some("g1"));
+        scope.seed(8001, 20, Some("g1"));
+        let drops_before = unsettled_drop_count();
+
+        // 非生产库（mem://）提交：不得碰生产进程镜像。
+        let write = RowWrite::new(
+            "UPDATE dbnum_watermark:8000 SET applied_sesno = 11;".to_owned(),
+            MirrorScope::Dbnum(8000),
+        );
+        assert_eq!(
+            write.sql(),
+            "UPDATE dbnum_watermark:8000 SET applied_sesno = 11;"
+        );
+        let (_, due) = write.into_parts();
+        due.committed(&mem_db);
+        assert!(scope.is_cached(8000), "mem:// 提交不得作废生产镜像格");
+        assert!(scope.is_cached(8001), "无关库更不能动");
+
+        // 生产全局句柄（SUL_DB）提交：精确作废那一格，不动相邻库。
+        let (_, due) = RowWrite::new(
+            "UPDATE dbnum_watermark:8000 SET applied_sesno = 12;".to_owned(),
+            MirrorScope::Dbnum(8000),
+        )
+        .into_parts();
+        due.committed(&SUL_DB);
+        assert!(!scope.is_cached(8000), "生产库提交必须作废 8000 这一格");
+        assert!(scope.is_cached(8001), "单库作废不得波及 8001");
+
+        // 整表范围在 mem:// 上不动，在 SUL_DB 上清掉全部缓存格。
+        scope.seed(8000, 12, Some("g1"));
+        let (_, due_mem) = RowWrite::new(
+            "UPDATE dbnum_watermark SET model_room_generation = NONE;".to_owned(),
+            MirrorScope::WholeTable,
+        )
+        .into_parts();
+        due_mem.committed(&mem_db);
+        assert!(scope.is_cached(8000) && scope.is_cached(8001));
+
+        let (_, due_prod) = RowWrite::new(
+            "UPDATE dbnum_watermark SET model_room_generation = NONE;".to_owned(),
+            MirrorScope::WholeTable,
+        )
+        .into_parts();
+        due_prod.committed(&SUL_DB);
+        assert!(
+            !scope.is_cached(8000) && !scope.is_cached(8001),
+            "WholeTable 在生产库提交必须整表作废"
+        );
+        assert_eq!(
+            unsettled_drop_count(),
+            drops_before,
+            "全部显式结算不得增加漏结算计数"
+        );
+    }
+
+    #[test]
+    fn abandoned_leaves_mirror_and_drop_counter_untouched() {
+        let scope = MirrorTestScope::enable("watermark-row-abandoned");
+        scope.seed(8002, 5, None);
+        let drops_before = unsettled_drop_count();
+
+        let (_, due) = RowWrite::new(
+            "UPDATE dbnum_watermark:8002 SET applied_sesno = 5;".to_owned(),
+            MirrorScope::Dbnum(8002),
+        )
+        .into_parts();
+        due.abandoned();
+
+        assert!(scope.is_cached(8002), "abandoned 不得作废镜像");
+        assert_eq!(unsettled_drop_count(), drops_before);
+    }
+
+    #[test]
+    fn merge_combines_scopes_without_counting_consumed_dues_as_unsettled() {
+        let scope = MirrorTestScope::enable("watermark-row-merge");
+        scope.seed(8010, 1, None);
+        scope.seed(8011, 1, None);
+        let drops_before = unsettled_drop_count();
+
+        let merged_same = MirrorDue::new(MirrorScope::Dbnum(8010))
+            .merge(MirrorDue::new(MirrorScope::Dbnum(8010)));
+        merged_same.committed(&SUL_DB);
+        assert!(!scope.is_cached(8010));
+        assert!(scope.is_cached(8011), "同 dbnum 合并仍只作废那一格");
+
+        scope.seed(8010, 2, None);
+        let merged_diff = MirrorDue::new(MirrorScope::Dbnum(8010))
+            .merge(MirrorDue::new(MirrorScope::Dbnum(8011)));
+        merged_diff.committed(&SUL_DB);
+        assert!(
+            !scope.is_cached(8010) && !scope.is_cached(8011),
+            "不同 dbnum 合并升格为整表作废"
+        );
+        assert_eq!(unsettled_drop_count(), drops_before);
+    }
+
+    #[test]
+    fn unsettled_drop_invalidates_mirror_as_safety_net_and_increments_counter() {
+        let scope = MirrorTestScope::enable("watermark-row-unsettled-drop");
+        scope.seed(8020, 7, None);
+        scope.seed(8021, 8, None);
+        let drops_before = unsettled_drop_count();
+
+        // 模拟调用方绑到变量上却忘了调 committed / abandoned。
+        let forgotten = RowWrite::new(
+            "UPDATE dbnum_watermark:8020 SET applied_sesno = 9;".to_owned(),
+            MirrorScope::Dbnum(8020),
+        );
+        drop(forgotten);
+
+        assert!(
+            !scope.is_cached(8020),
+            "漏结算丢弃必须兜底作废对应 dbnum 镜像"
+        );
+        assert!(scope.is_cached(8021), "单格漏结算兜底不得误清其它库");
+        assert_eq!(unsettled_drop_count(), drops_before + 1);
+
+        let forgotten_whole = MirrorDue::new(MirrorScope::WholeTable);
+        drop(forgotten_whole);
+        assert!(!scope.is_cached(8021), "整表凭据漏结算丢弃必须兜底整表作废");
+        assert_eq!(unsettled_drop_count(), drops_before + 2);
+    }
+}

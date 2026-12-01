@@ -330,6 +330,9 @@ mod direct_window_replay_parity;
 #[cfg(test)]
 mod projection_removal_contract;
 
+/// 水位行（`dbnum_watermark`）的唯一业务写者与镜像作废凭据（增量架构 W2a，#453）。
+pub(crate) mod watermark_row;
+
 pub mod staging;
 
 /// old-pdms-io 退出护栏（`docs/plans/2026-09-03-old-pdms-io-retirement-inventory.md` §0；

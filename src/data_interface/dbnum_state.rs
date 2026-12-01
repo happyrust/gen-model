@@ -283,6 +283,79 @@ mod mirror {
             .filter(|entry| entry.facts.is_some())
             .count()
     }
+
+    #[cfg(test)]
+    pub(super) fn has_cached_facts(dbnum: u32) -> bool {
+        let state = state();
+        let Some(identity) = state.identity.as_ref() else {
+            return false;
+        };
+        state
+            .entries
+            .get(&(identity.clone(), dbnum))
+            .is_some_and(|entry| entry.facts.is_some())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod mirror_test_support {
+    use std::sync::{Mutex, MutexGuard};
+
+    use super::{StateRow, mirror};
+
+    /// 全进程水位镜像测试互斥锁，供 `dbnum_state` 与 `watermark_row` 等单测共用，避免并发互踩。
+    pub(crate) static MIRROR_TEST_GUARD: Mutex<()> = Mutex::new(());
+
+    /// 持锁并在 Drop 时自动关闭镜像，防止测试异常留下脏全局状态。
+    pub(crate) struct MirrorTestScope {
+        _guard: MutexGuard<'static, ()>,
+    }
+
+    impl MirrorTestScope {
+        pub(crate) fn enable(tag: &str) -> Self {
+            let guard = MIRROR_TEST_GUARD
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            mirror::disable();
+            mirror::enable(mirror::Identity {
+                endpoint: "127.0.0.1:8000".into(),
+                namespace: "test".into(),
+                database: tag.into(),
+                project: tag.into(),
+            });
+            Self { _guard: guard }
+        }
+
+        pub(crate) fn seed(&self, dbnum: u32, applied_sesno: i32, room_generation: Option<&str>) {
+            mirror::forget(dbnum);
+            if let mirror::Acquire::Load(ticket) = mirror::acquire(dbnum) {
+                let published = mirror::publish(
+                    ticket,
+                    mirror::Facts {
+                        row: Some(StateRow {
+                            dbnum: Some(dbnum),
+                            applied_sesno: Some(applied_sesno),
+                            model_room_generation: room_generation.map(ToOwned::to_owned),
+                            ..Default::default()
+                        }),
+                    },
+                );
+                assert!(published, "test mirror seed for dbnum={dbnum} must publish");
+            } else {
+                panic!("test mirror seed for dbnum={dbnum} expected Load");
+            }
+        }
+
+        pub(crate) fn is_cached(&self, dbnum: u32) -> bool {
+            mirror::has_cached_facts(dbnum)
+        }
+    }
+
+    impl Drop for MirrorTestScope {
+        fn drop(&mut self) {
+            mirror::disable();
+        }
+    }
 }
 
 const INCREMENT_STATE_SCHEMA: &str = r#"
@@ -1892,10 +1965,10 @@ fn render_duplicate_identity_block(dbnum: u32) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
 
-    static MIRROR_TEST_GUARD: Mutex<()> = Mutex::new(());
+    use super::mirror_test_support::MIRROR_TEST_GUARD;
 
     fn mirror_identity(database: &str) -> super::mirror::Identity {
         super::mirror::Identity {
