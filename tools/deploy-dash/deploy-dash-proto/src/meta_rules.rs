@@ -45,6 +45,8 @@ pub enum ImportIssueKind {
     NormalizedClassConflict,
     DuplicateReverseDiameter,
     DuplicateAttribute,
+    EmptyMaterialCode,
+    ExpressionCountFallback,
     #[serde(other)]
     Unknown,
 }
@@ -77,6 +79,8 @@ pub struct RuleSetMeta {
     pub updated_by: String,
     #[serde(default)]
     pub updated_at: String,
+    #[serde(default)]
+    pub dq_material_seeded: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +136,33 @@ fn default_true() -> bool {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DqMaterialRule {
+    pub item_id: String,
+    pub catr_name: String,
+    #[serde(default)]
+    pub stander_num: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub desc: Option<String>,
+    #[serde(default)]
+    pub unit: Option<String>,
+    #[serde(default)]
+    pub unit_en: Option<String>,
+    #[serde(default)]
+    pub count: Option<String>,
+    #[serde(default)]
+    pub level: Option<String>,
+    #[serde(default)]
+    pub sort_order: u32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RuleBundle {
     pub meta: RuleSetMeta,
     #[serde(default)]
@@ -140,6 +171,8 @@ pub struct RuleBundle {
     pub attrs: Vec<CodebookAttrRule>,
     #[serde(default)]
     pub nominal_diameters: Vec<NominalDiameterRule>,
+    #[serde(default)]
+    pub dq_materials: Vec<DqMaterialRule>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +191,12 @@ pub struct ImportPreviewReport {
     pub class_count: usize,
     pub attr_count: usize,
     pub dn_count: usize,
+    #[serde(default)]
+    pub dq_material_count: usize,
+    #[serde(default)]
+    pub dq_empty_code_count: usize,
+    #[serde(default)]
+    pub dq_expr_count_rows: usize,
     #[serde(default)]
     pub skipped_rows: Vec<ImportRowIssue>,
     #[serde(default)]
@@ -193,6 +232,8 @@ pub struct RuleSetSummary {
     pub class_count: usize,
     pub attr_count: usize,
     pub dn_count: usize,
+    #[serde(default)]
+    pub dq_material_count: usize,
     pub is_bound: bool,
 }
 
@@ -236,4 +277,16 @@ pub struct NominalDiameterListReply {
     pub revision: u64,
     #[serde(default)]
     pub items: Vec<NominalDiameterRule>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DqMaterialListReply {
+    pub rule_set_id: String,
+    pub revision: u64,
+    pub total: usize,
+    pub page: usize,
+    pub limit: usize,
+    #[serde(default)]
+    pub items: Vec<DqMaterialRule>,
 }
