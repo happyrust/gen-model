@@ -1863,9 +1863,30 @@ function Test-BackendUsesHdRoomCode($Cfg) {
     return (Test-FileHasAscii $Cfg.Backend.Exe $marker)
 }
 
+function Ensure-RsRulesToken($Cfg) {
+    $guiDir = Join-Path $Cfg.RunDir 'gui'
+    New-Dir $guiDir
+    $tokenFile = Join-Path $guiDir 'rs_rules.token'
+    if (Test-Path -LiteralPath $tokenFile -PathType Leaf) {
+        $existing = [System.IO.File]::ReadAllText($tokenFile, [System.Text.Encoding]::UTF8).Trim()
+        if ($existing) { return $existing }
+    }
+    $bytes = New-Object byte[] 32
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $rng.GetBytes($bytes)
+    } finally {
+        $rng.Dispose()
+    }
+    $token = ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+    [System.IO.File]::WriteAllText($tokenFile, $token, $script:Utf8NoBom)
+    return $token
+}
+
 # rs-server 的运行目录。它的配置、资源、静态目录全按「当前目录」找，而且会把当前目录下的
 # assets\ 和 target\ 整个对外提供——所以给它一个干净的目录，里面只有它要的东西。
 function Initialize-RsServerFiles($Cfg) {
+    [void](Ensure-RsRulesToken $Cfg)
     $work = $Cfg.RsServer.WorkDir
     foreach ($dir in $work, (Join-Path $work 'target'), (Join-Path $work 'assets')) { New-Dir $dir }
     [void](Copy-TreeIfChanged (Join-Path $Cfg.RsServer.TemplateDir 'resource') (Join-Path $work 'resource'))
@@ -2255,6 +2276,11 @@ function Get-ServiceSpec($Cfg, [string]$Name, [switch]$WithSecrets) {
         $origins = Get-RsServerCorsOrigins $Cfg
         $set['CORS_ALLOWED_ORIGINS'] = ($origins -join ',')
         $spec.Hidden['CORS_ALLOWED_ORIGINS'] = "允许从这些页面里调它：回环、机器名、本机各个地址 × 后端和前端的端口，共 $($origins.Count) 项；不逐项显示"
+        $spec.SecretNames = @('RS_SERVER_RULES_TOKEN')
+        $spec.Late['RS_SERVER_RULES_TOKEN'] = '元数据规则内部令牌，启动时从 run\gui\rs_rules.token 读取'
+        if ($WithSecrets) {
+            $envTable['RS_SERVER_RULES_TOKEN'] = (Ensure-RsRulesToken $Cfg)
+        }
         foreach ($key in $Cfg.RsServer.Env.Keys) { $set[$key] = $Cfg.RsServer.Env[$key] }
     } elseif ($Name -eq 'frontend' -and $Cfg.Frontend.Kind -eq 'nginx') {
         $spec.Exe = $Cfg.Frontend.Exe

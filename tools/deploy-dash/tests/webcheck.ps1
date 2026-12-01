@@ -1,4 +1,4 @@
-# 网页面板接口检查：页面、令牌、单服务启停（短轮询状态收敛）、CORS、老推程序接口 403、多站点（规范 042）、服务守护（规范 045）。
+﻿# 网页面板接口检查：页面、令牌、单服务启停（短轮询状态收敛）、CORS、老推程序接口 403、多站点（规范 042）、服务守护（规范 045）。
 # 对着一个 mock 代理跑：deploy-dash-agent.exe --root <Root> --listen 127.0.0.1:<Port> --mock
 # mock 根先用 mock-root.ps1 备好，不带 -UpgradeKey：「没开升级时推程序接口 403」那项要升级关着。
 # 多站点那几条每跑一次新建一个站点（名字和工程代号带着时刻，端口用代理建议的），对着同一个代理能反复跑；
@@ -281,6 +281,35 @@ $r = Call POST '/v1/watchdog/resume' '{"service":"nginx"}'
 Check '守护：恢复不认识的服务 400' ($r.s -eq 400 -and (ErrCode $r) -eq 'bad_request') "HTTP $($r.s) $(ErrCode $r)"
 $r = Call POST '/v1/watchdog' '{}'
 Check '守护：方法不对 405，Allow 是 GET, PUT' ($r.s -eq 405 -and $r.h['Allow'] -eq 'GET, PUT') "HTTP $($r.s)，Allow=$($r.h['Allow'])"
+
+# ───────── 元数据规则库（mock 读写、多站点隔离与鉴权）─────────
+$mrUnauth = Call GET '/v1/meta-rules/state' -NoToken
+Check '元数据规则：未带令牌返回 401' ($mrUnauth.s -eq 401) "HTTP $($mrUnauth.s)"
+
+$mrState = Call GET '/v1/meta-rules/state'
+$mrStateJ = try { $mrState.c | ConvertFrom-Json } catch { $null }
+Check '元数据规则：状态接口返回 200 且含默认规则库' ($mrState.s -eq 200 -and $null -ne $mrStateJ.binding -and @($mrStateJ.ruleSets).Count -ge 1) "HTTP $($mrState.s)"
+
+$mrCreated = Call POST '/v1/meta-rules/sets' '{"name":"webcheck-temp-set","description":"temp","cloneFrom":"default-excel-bootstrap"}'
+$mrCreatedJ = try { $mrCreated.c | ConvertFrom-Json } catch { $null }
+$mrSetId = if ($mrCreatedJ) { [string]$mrCreatedJ.id } else { '' }
+Check '元数据规则：克隆新建规则库成功' ($mrCreated.s -eq 201 -and -not [string]::IsNullOrEmpty($mrSetId)) "HTTP $($mrCreated.s) id=$mrSetId"
+
+if ($mrSetId) {
+    $mrCls = Call PUT "/v1/meta-rules/sets/$mrSetId/classes/PUMP" '{"internalName":"泵","datacenterCode":"PE_PUMP","datacenterName":"泵","idePreSym":"equals","expectedRevision":1}'
+    $mrDn = Call PUT "/v1/meta-rules/sets/$mrSetId/nominal-diameters" '{"dnIn":"6","dnMm":"150","preferReverse":true,"expectedRevision":2}'
+    $mrClasses = Call GET "/v1/meta-rules/sets/$mrSetId/classes?q=PUMP"
+    $mrClassesJ = try { $mrClasses.c | ConvertFrom-Json } catch { $null }
+    $mrDel = Call DELETE "/v1/meta-rules/sets/$mrSetId"
+    Check '元数据规则：类目与公称直径增删改查生效' ($mrCls.s -eq 200 -and $mrDn.s -eq 200 -and $mrClasses.s -eq 200 -and @($mrClassesJ.items).Count -eq 1 -and $mrDel.s -eq 200) "cls=$($mrCls.s) dn=$($mrDn.s) del=$($mrDel.s)"
+}
+
+if ($sitePath) {
+    $mrSiteState = Call GET "$sitePath/meta-rules/state"
+    $mrSiteJ = try { $mrSiteState.c | ConvertFrom-Json } catch { $null }
+    $hasLeakedSet = @($mrSiteJ.ruleSets | Where-Object { $_.meta.name -eq 'webcheck-temp-set' }).Count -gt 0
+    Check '元数据规则：带站点前缀状态隔离正常' ($mrSiteState.s -eq 200 -and $null -ne $mrSiteJ.binding -and -not $hasLeakedSet) "HTTP $($mrSiteState.s)"
+}
 
 if ($ok) {
     Write-Output '== 全部通过'

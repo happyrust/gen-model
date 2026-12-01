@@ -252,6 +252,8 @@ pub(crate) struct Site {
     pub(crate) collab_mock: Mutex<crate::collab::MockState>,
     /// 模拟站点的样例库（数据管理页，ADR-109），第一次用到时建。真站点连自己的库，不用这份。
     pub(crate) db_mock: Mutex<Option<crate::db_mock::MockDb>>,
+    /// 模拟站点的元数据规则库状态，第一次用到时建。
+    pub(crate) meta_rules_mock: Mutex<Option<crate::meta_rules::MockMetaRulesState>>,
 }
 
 impl Site {
@@ -278,6 +280,7 @@ impl Site {
             watchdog_save: tokio::sync::Mutex::new(()),
             collab_mock: Mutex::new(crate::collab::MockState::default()),
             db_mock: Mutex::new(None),
+            meta_rules_mock: Mutex::new(None),
             root,
         }
     }
@@ -1566,6 +1569,9 @@ fn allowed(segs: &[&str]) -> Option<&'static str> {
     if let Some(allow) = crate::db_admin::method_allow(segs) {
         return Some(allow);
     }
+    if let Some(allow) = crate::meta_rules::method_allow(segs) {
+        return Some(allow);
+    }
     Some(match segs {
         [] | ["index.html"] | ["dashboard"] => "GET",
         ["v1", "auth", "login"] | ["v1", "auth", "logout"] => "POST",
@@ -1711,6 +1717,8 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         (_, ["v1", "broker", ..]) => crate::broker::handle(sh, &req).await,
         // 数据管理（ADR-109）：每个站点连自己的库
         (_, ["v1", "db", ..]) => crate::db_admin::handle(sh, site, &req).await,
+        // 元数据规则库：每个站点转给自己的 rs-server
+        (_, ["v1", "meta-rules", ..]) => crate::meta_rules::handle(sh, site, &req).await,
         // 自动升级（设计第 4 节）：现状、随机数、会话与清单、传内容、历史
         (_, ["v1", "upgrade", ..]) => {
             let route_res = upgrade::parse_route(m, &segs, |k| req.query(k).map(|s| s.to_string()));
@@ -2606,7 +2614,13 @@ async fn handle_upgrade(sh: &Arc<Shared>, req: &mut Request, r: OwnedUpgradeRout
 /// 免令牌模式下不带令牌就能读到。查询串不算在段里；元素明细带站点的写法（`/v1/sites/{站点}/project/elements`）也认。
 fn token_even_when_open(path: &str) -> bool {
     let segs: Vec<&str> = path.split('?').next().unwrap_or_default().split('/').filter(|s| !s.is_empty()).collect();
-    matches!(segs.as_slice(), ["v1", "fs" | "e3d" | "db", ..] | ["v1", "project", "elements"] | ["v1", "sites", _, "project", "elements"])
+    matches!(
+        segs.as_slice(),
+        ["v1", "fs" | "e3d" | "db" | "meta-rules", ..]
+            | ["v1", "project", "elements"]
+            | ["v1", "sites", _, "project", "elements"]
+            | ["v1", "sites", _, "meta-rules", ..]
+    )
 }
 
 async fn authorized_async(sh: &Arc<Shared>, req: &Request) -> bool {
@@ -2704,7 +2718,7 @@ fn cors_with_origin(sh: &Shared, origin: Option<&str>, resp: Response) -> Respon
     };
     let resp = resp
         .with_header("Access-Control-Allow-Origin", allow)
-        .with_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+        .with_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
         .with_header("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS);
     if allow == "*" { resp } else { resp.with_header("Vary", "Origin") }
 }
@@ -4674,6 +4688,18 @@ mod auth_path_tests {
         }
         for p in ["/v1/project", "/v1/status", "/v1/rooms", "/v1/sites/b/project", "/v1/project/elementsx"] {
             assert!(!token_even_when_open(p), "{p} 不算账户明细");
+        }
+    }
+
+    #[test]
+    fn meta_rules_need_a_token_even_when_reads_are_open() {
+        for p in [
+            "/v1/meta-rules/state",
+            "/v1/meta-rules/sets/default/classes",
+            "//v1//meta-rules/state",
+            "/v1/sites/alpha/meta-rules/state",
+        ] {
+            assert!(token_even_when_open(p), "{p} 要令牌");
         }
     }
 }

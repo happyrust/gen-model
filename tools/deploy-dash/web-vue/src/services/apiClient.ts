@@ -191,3 +191,56 @@ export function rawUpload(url: string, body: Uint8Array, o: { token?: string; he
   if (o.token) headers['Authorization'] = 'Bearer ' + o.token;
   return window.fetch(url, { method: 'PUT', headers, body: body as BodyInit });
 }
+
+/**
+ * 站点作用域的二进制 / 文本上传（如 Excel 密码本、公称直径对照表）：
+ * 复用 api() 的 sitePath、Bearer 令牌、epoch 过期守卫与 401 处理，但不序列化 JSON。
+ */
+export async function apiUpload(path: string, body: Uint8Array, opts: ApiOptions = {}, target: ApiTarget = {}): Promise<ApiData> {
+  const h = needHost();
+  const explicitBase = target.base !== undefined && target.base !== null;
+  let base: string = explicitBase ? normalizeServerBase(target.base) : h.activeBase();
+  if (base === h.origin()) base = '';
+  const tok = target.token !== undefined && target.token !== null ? target.token : h.tokenFor(base);
+  const site = typeof opts.site === 'string' ? opts.site : (base === h.activeBase() ? h.curSite() : '');
+  const headers: Record<string, string> = Object.assign({ 'Content-Type': 'application/octet-stream', 'X-Client': 'web-dashboard' }, opts.headers || {});
+  if (tok) headers['Authorization'] = 'Bearer ' + tok;
+
+  const bound = target.bind !== undefined ? target.bind : !explicitBase;
+  const epoch = h.epoch();
+  const stale = () => bound && h.epoch() !== epoch;
+
+  let resp: Response;
+  try {
+    resp = await window.fetch((base || '') + sitePath(path, site), {
+      method: opts.method || 'PUT',
+      headers,
+      body: body as BodyInit,
+      signal: opts.signal
+    });
+  } catch (e) {
+    if (stale()) throw new StaleResponse();
+    throw e;
+  }
+  if (resp.status === 401) {
+    if (!opts.silentAuth && base === h.activeBase()) h.onAuthRequired(authFailText(!!tok));
+    if (stale()) throw new StaleResponse();
+    const err: ApiError = new Error('需要目标服务器访问令牌 (401)');
+    err.status = 401;
+    err.hadToken = !!tok;
+    throw err;
+  }
+  if (stale()) throw new StaleResponse();
+  const text = await resp.text();
+  if (stale()) throw new StaleResponse();
+  let data: ApiData = {};
+  try { data = text ? JSON.parse(text) : {}; } catch (_) { data = { raw: text }; }
+  if (!resp.ok) {
+    const err: ApiError = new Error(data.message || data.error || ('HTTP ' + resp.status));
+    err.status = resp.status;
+    err.code = data.error || '';
+    err.data = data;
+    throw err;
+  }
+  return data;
+}

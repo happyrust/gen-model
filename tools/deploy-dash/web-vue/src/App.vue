@@ -28,6 +28,9 @@ import ConfigView from './views/config/ConfigView.vue';
 import DataView from './views/data/DataView.vue';
 import DbnumsView from './views/dbnums/DbnumsView.vue';
 import JobsView from './views/jobs/JobsView.vue';
+import CopyFromSiteModal from './views/meta-rules/CopyFromSiteModal.vue';
+import ImportExcelModal from './views/meta-rules/ImportExcelModal.vue';
+import MetaRulesView from './views/meta-rules/MetaRulesView.vue';
 import OverviewView from './views/overview/OverviewView.vue';
 import ProjectView from './views/project/ProjectView.vue';
 import QueueView from './views/queue/QueueView.vue';
@@ -53,6 +56,7 @@ onMounted(bootApp);
         <ProjectView />
         <CollabView />
         <DataView />
+        <MetaRulesView />
         <ConfigView />
         <JobsView />
       </div>
@@ -68,6 +72,8 @@ onMounted(bootApp);
   <CollabOpModal />
   <DbWriteModal />
   <ChangelogModal />
+  <ImportExcelModal />
+  <CopyFromSiteModal />
   <ConfirmModal />
   <AppTooltip />
   <AppPopover />
