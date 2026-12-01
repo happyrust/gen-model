@@ -1642,11 +1642,19 @@ fn return_cache(pool: &CachePool, cache: CatalogueMeshCache) {
 /// 环境变量名：生成可以跑在组装前面多远（[`run_ahead`]）。
 pub const RUN_AHEAD_ELEMENTS_ENV: &str = "AIOS_MODEL_RUN_AHEAD_ELEMENTS";
 
-/// 缺省的领先预算 = 切片元素预算（`model_memory_slice_elements`）的这么多倍。
-///
-/// 等着被取走的是烘焙之后的根（[`BakedSnapshot`]：网格已经在盘上，手里只剩 id、盒和变换，一件几百字节），
-/// 四片的量是几十 MB；`Manifold` 实体只活在正在算的那几根里，那一头由 worker 数管着。
-const RUN_AHEAD_SLICES: usize = 4;
+/// 下游是谁，决定生成可以跑在组装前面多远（[`run_ahead`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunAheadFor {
+    /// 下游是进程内投影（页面上的按需生成、数据批次的模型重生成）：收一片只要几十毫秒，生成不被它拖着。
+    /// 领先按元素预算——缺省一片的量（`model_memory_slice_elements`），`AIOS_MODEL_RUN_AHEAD_ELEMENTS` 可调。
+    Projection,
+    /// 下游直接渲染、写库（整库初始化）：收一片要几秒，生成本来就停下来等它。领先照旧按根数。
+    ///
+    /// 这一档不跟着元素预算走是量出来的（2026-12-01，AMS 7997 / 1112 / 8000 三个库先后初始化，私有内存每秒采一次）：
+    /// 按根数 16 根时峰值 2.4 GB；按元素预算 8,000 时 2.9 GB，32,000 时 3.7 GB——下游收不动的时候，领先得越远，
+    /// 同时在算的根和攒着没取走的根就越多，而初始化并没有因此变快（它卡在写库上）。
+    DirectWrite,
+}
 
 /// How far generation may run ahead of the assembler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1655,30 +1663,52 @@ enum RunAhead {
     /// past the last one the assembler took.  Kept as the rollback
     /// (`AIOS_MODEL_RUN_AHEAD_ELEMENTS=0`).
     Roots(usize),
-    /// Finished roots the assembler has not taken yet may hold at most this
-    /// many generated elements between them.
-    Elements(usize),
+    /// Finished roots the assembler has not taken yet may hold at most
+    /// `budget` generated elements between them — and once that is spent, a
+    /// worker may still start a root within `roots` of the last one the
+    /// assembler took.  The second half is the original window kept as a
+    /// floor: a database of fat roots (thousands of elements each) spends an
+    /// element budget on one or two of them, and must not end up with less
+    /// run-ahead than it had before.
+    Elements { budget: usize, roots: usize },
 }
 
-/// 取值规则：没设、空白、认不出的值 → 切片元素预算的 [`RUN_AHEAD_SLICES`] 倍；`0` → 回到按根数的老窗口
-/// （`roots_window` 根，回退开关）；别的数就是元素预算本身。
-fn run_ahead_from(raw: Option<&str>, slice_elements: usize, roots_window: usize) -> RunAhead {
+/// 取值规则。[`RunAheadFor::DirectWrite`] 一律按根数（`roots_window` 根），不看环境变量。
+/// [`RunAheadFor::Projection`]：没设、空白、认不出的值 → 一片的元素预算（`slice_elements`）；`0` → 回到按根数的
+/// 老窗口（回退开关）；别的数就是元素预算本身。
+///
+/// 缺省取一片而不是更多：等着被取走的是烘焙之后的根（[`BakedSnapshot`]，网格已经在盘上），一片的量是十几 MB，
+/// 而 7997 最大的 SITE 上 8,000 与 32,000 出片一样快（7.4 到 7.5 秒对 6.9 到 7.5 秒）——队头慢的那几根
+/// 拖不了一片那么久。
+fn run_ahead_from(
+    consumer: RunAheadFor,
+    raw: Option<&str>,
+    slice_elements: usize,
+    roots_window: usize,
+) -> RunAhead {
+    let roots = roots_window.max(1);
+    if consumer == RunAheadFor::DirectWrite {
+        return RunAhead::Roots(roots);
+    }
     match raw
         .map(str::trim)
         .filter(|raw| !raw.is_empty())
         .and_then(|raw| raw.parse::<usize>().ok())
     {
-        Some(0) => RunAhead::Roots(roots_window.max(1)),
-        Some(elements) => RunAhead::Elements(elements),
-        None => RunAhead::Elements(slice_elements.max(1).saturating_mul(RUN_AHEAD_SLICES)),
+        Some(0) => RunAhead::Roots(roots),
+        Some(budget) => RunAhead::Elements { budget, roots },
+        None => RunAhead::Elements {
+            budget: slice_elements.max(1),
+            roots,
+        },
     }
 }
 
 /// 这一次生产的领先预算。环境变量进程启动后读一次；切片预算与 cohort 宽度每次现读（配置可以热改）。
-fn run_ahead(slice_elements: usize, roots_window: usize) -> RunAhead {
+fn run_ahead(consumer: RunAheadFor, slice_elements: usize, roots_window: usize) -> RunAhead {
     static RAW: OnceLock<Option<String>> = OnceLock::new();
     let raw = RAW.get_or_init(|| std::env::var(RUN_AHEAD_ELEMENTS_ENV).ok());
-    run_ahead_from(raw.as_deref(), slice_elements, roots_window)
+    run_ahead_from(consumer, raw.as_deref(), slice_elements, roots_window)
 }
 
 /// The roots of one production run, and the run-ahead budget that keeps their
@@ -1698,7 +1728,7 @@ fn run_ahead(slice_elements: usize, roots_window: usize) -> RunAhead {
 /// So the bound is on what the run-ahead actually costs — the elements parked
 /// in finished roots the assembler has not taken yet ([`RunAhead::Elements`]) —
 /// and a slow head only stalls the others once that much has piled up behind
-/// it.
+/// it, with the old window of roots kept as the floor.
 struct RootQueue {
     roots: Vec<RefNo>,
     /// Next index a worker may claim.
@@ -1749,9 +1779,12 @@ impl RootQueue {
             return 0;
         }
         match self.run_ahead {
-            RunAhead::Roots(window) => self.roots.len().min(self.committed.load(Acquire) + window),
-            RunAhead::Elements(budget) if self.parked.load(Acquire) < budget => self.roots.len(),
-            RunAhead::Elements(_) => 0,
+            RunAhead::Elements { budget, .. } if self.parked.load(Acquire) < budget => {
+                self.roots.len()
+            }
+            RunAhead::Roots(window) | RunAhead::Elements { roots: window, .. } => {
+                self.roots.len().min(self.committed.load(Acquire) + window)
+            }
         }
     }
 
@@ -1799,8 +1832,8 @@ impl RootQueue {
     }
 
     /// Take the next root in source order, if its worker has finished.  Taking
-    /// it is also what gives its weight back to the budget (and, under
-    /// [`RunAhead::Roots`], what slides the window forward).
+    /// it is also what gives its weight back to the budget and slides the
+    /// window of roots forward.
     fn take_ready(&self) -> Option<(RefNo, anyhow::Result<BakedSnapshot>)> {
         let committed = self.committed.load(std::sync::atomic::Ordering::Acquire);
         let outcome = {
@@ -2961,8 +2994,10 @@ impl E3dModelService {
     /// Generation runs continuously: `min(quota, claimable)` resident workers
     /// keep claiming roots off a shared queue, and may run ahead of the last
     /// root folded into a slice until the finished roots waiting to be taken
-    /// hold [`run_ahead`] elements between them (four slices' worth unless
-    /// `AIOS_MODEL_RUN_AHEAD_ELEMENTS` says otherwise).  That run-ahead is what
+    /// hold [`run_ahead`] elements between them (one slice's worth unless
+    /// `AIOS_MODEL_RUN_AHEAD_ELEMENTS` says otherwise; a `consumer` that writes
+    /// straight to the database keeps the fixed window of roots, see
+    /// [`RunAheadFor`]).  That run-ahead is what
     /// decouples generation from publication — the workers do not stop at every
     /// cohort boundary waiting for the slowest root in it, nor behind one slow
     /// root at the head of the line — and it is also the memory bound: the peak
@@ -2989,6 +3024,7 @@ impl E3dModelService {
         failure_policy: GeometryFailurePolicy,
         sink: &tokio::sync::mpsc::Sender<GeneratedMemoryBatch>,
         rooms: Option<Arc<crate::fast_model::room_model::MemoryRoomCalculator>>,
+        consumer: RunAheadFor,
     ) -> anyhow::Result<()> {
         let pin = self.pin(dbnum)?;
         let source_sesno = self.source_session(pin)?;
@@ -3007,7 +3043,7 @@ impl E3dModelService {
         let caches = CachePool::default();
         let queue = Arc::new(RootQueue::new(
             roots,
-            run_ahead(element_budget, root_budget),
+            run_ahead(consumer, element_budget, root_budget),
         ));
         let _abandon = AbandonOnDrop(queue.clone());
         let mut workers = futures::stream::FuturesUnordered::new();
@@ -3162,6 +3198,7 @@ impl E3dModelService {
                     GeometryFailurePolicy::BestEffortFallback,
                     &tx,
                     None,
+                    RunAheadFor::DirectWrite,
                 )
                 .await;
             drop(tx);
@@ -3268,7 +3305,14 @@ impl E3dModelService {
         let produce = async move {
             let _probe = crate::bench_probe::span("gen.produce_slices");
             let outcome = self
-                .produce_slices(dbnum, roots, failure_policy, &sender, rooms)
+                .produce_slices(
+                    dbnum,
+                    roots,
+                    failure_policy,
+                    &sender,
+                    rooms,
+                    RunAheadFor::Projection,
+                )
                 .await;
             // Closing the last sender is what ends the consumer's loop.
             drop(sender);
@@ -12611,7 +12655,7 @@ mod tests {
     #[test]
     fn finished_roots_are_assembled_in_source_order_not_completion_order() {
         let roots = (0..4).map(|index| RefNo::new(9, index)).collect::<Vec<_>>();
-        let queue = RootQueue::new(roots.clone(), RunAhead::Elements(100));
+        let queue = RootQueue::new(roots.clone(), by_elements(100, 16));
         for _ in 0..4 {
             queue.claim().expect("窗口容得下全部四根");
         }
@@ -12677,6 +12721,10 @@ mod tests {
         }
     }
 
+    fn by_elements(budget: usize, roots: usize) -> RunAhead {
+        RunAhead::Elements { budget, roots }
+    }
+
     fn queue_of(roots: u32, run_ahead: RunAhead) -> RootQueue {
         RootQueue::new(
             (0..roots).map(|index| RefNo::new(7, index)).collect(),
@@ -12684,28 +12732,44 @@ mod tests {
         )
     }
 
-    /// 领先预算的取值：缺省是切片元素预算的四倍；`0` 回到按根数的老窗口（回退开关）；别的数就是预算本身。
+    /// 领先预算的取值。下游是进程内投影：缺省是一片的元素预算；`0` 回到按根数的老窗口（回退开关）；别的数就是
+    /// 预算本身。下游直接写库（整库初始化）：一律按根数，环境变量写什么都不看。
     #[test]
-    fn run_ahead_defaults_to_four_slices_and_zero_restores_the_root_window() {
+    fn run_ahead_defaults_to_one_slice_for_the_projection_and_stays_by_roots_for_direct_writes() {
+        use RunAheadFor::{DirectWrite, Projection};
         assert_eq!(RUN_AHEAD_ELEMENTS_ENV, "AIOS_MODEL_RUN_AHEAD_ELEMENTS");
         for unset in [None, Some(""), Some("  "), Some("many"), Some("-1")] {
             assert_eq!(
-                run_ahead_from(unset, 8000, 16),
-                RunAhead::Elements(32_000),
+                run_ahead_from(Projection, unset, 8000, 16),
+                by_elements(8000, 16),
                 "{unset:?}"
             );
         }
-        assert_eq!(run_ahead_from(Some("0"), 8000, 16), RunAhead::Roots(16));
-        assert_eq!(run_ahead_from(Some(" 0 "), 8000, 0), RunAhead::Roots(1));
         assert_eq!(
-            run_ahead_from(Some("500"), 8000, 16),
-            RunAhead::Elements(500)
+            run_ahead_from(Projection, Some("0"), 8000, 16),
+            RunAhead::Roots(16)
         );
-        assert_eq!(run_ahead_from(None, 0, 16), RunAhead::Elements(4));
+        assert_eq!(
+            run_ahead_from(Projection, Some(" 0 "), 8000, 0),
+            RunAhead::Roots(1)
+        );
+        assert_eq!(
+            run_ahead_from(Projection, Some("500"), 8000, 16),
+            by_elements(500, 16)
+        );
+        assert_eq!(run_ahead_from(Projection, None, 0, 0), by_elements(1, 1));
+        for raw in [None, Some("0"), Some("500"), Some("32000")] {
+            assert_eq!(
+                run_ahead_from(DirectWrite, raw, 8000, 16),
+                RunAhead::Roots(16),
+                "{raw:?}"
+            );
+        }
     }
 
     /// 队头那一根慢：按根数的老窗口领先满了就一根都不让领；按元素预算，后面的照领，
-    /// 直到算完没取走的攒够预算才停——取走一根、腾出份量，又能领。
+    /// 直到算完没取走的攒够预算才停——取走一根、腾出份量，又能领。（这里把保底的根数设成 1，
+    /// 单看元素预算这一半；保底那一半见下一条。）
     #[test]
     fn a_slow_head_stalls_the_others_only_once_the_element_budget_has_piled_up() {
         let by_roots = queue_of(6, RunAhead::Roots(2));
@@ -12719,7 +12783,7 @@ mod tests {
         );
         assert_eq!(by_roots.claimable(), 0);
 
-        let queue = queue_of(6, RunAhead::Elements(10));
+        let queue = queue_of(6, by_elements(10, 1));
         assert_eq!(queue.claimable(), 6, "预算没花：剩下的根都可以领");
         for slot in 0..3 {
             assert_eq!(queue.claim().map(|(slot, _)| slot), Some(slot));
@@ -12761,10 +12825,32 @@ mod tests {
         assert_eq!(queue.parked.load(std::sync::atomic::Ordering::Acquire), 0);
     }
 
+    /// 元素预算花完之后，按根数的老窗口还在保底：全是大根的库，一两根就把预算占满，领先不能比原来更少。
+    #[test]
+    fn a_spent_element_budget_still_leaves_the_old_window_of_roots() {
+        let queue = queue_of(6, by_elements(10, 3));
+        assert_eq!(queue.claim().map(|(slot, _)| slot), Some(0));
+        assert_eq!(queue.claim().map(|(slot, _)| slot), Some(1));
+        // 1 号是个大根，一落槽就把预算占满了；队头（0）还在算。
+        queue.store(1, Ok(snapshot_with_elements(500)));
+        assert_eq!(
+            queue.claimable(),
+            1,
+            "保底的窗口是 3 根：0、1 领过了，还能领 2"
+        );
+        assert_eq!(queue.claim().map(|(slot, _)| slot), Some(2));
+        assert!(queue.claim().is_none(), "窗口也满了");
+        // 队头落槽、被取走：窗口往前滑一格。
+        queue.store(0, Ok(snapshot_with_elements(1)));
+        assert!(queue.take_ready().is_some());
+        assert_eq!(queue.claim().map(|(slot, _)| slot), Some(3));
+        assert!(queue.claim().is_none());
+    }
+
     /// 空根和算失败的根各算一件：没人取的时候，一串空根也得把预算顶满，不然被丢下的 worker 会一路领到底。
     #[test]
     fn empty_and_failed_roots_still_weigh_one_against_the_budget() {
-        let queue = queue_of(5, RunAhead::Elements(2));
+        let queue = queue_of(5, by_elements(2, 1));
         for slot in 0..2 {
             assert_eq!(queue.claim().map(|(slot, _)| slot), Some(slot));
         }
@@ -12781,7 +12867,7 @@ mod tests {
     /// 组装的那一头走了（提前返回或被丢弃）：worker 下一次来领就领不到，不再往没人取的槽里算。
     #[test]
     fn an_abandoned_queue_hands_out_no_more_roots() {
-        for run_ahead in [RunAhead::Roots(4), RunAhead::Elements(100)] {
+        for run_ahead in [RunAhead::Roots(4), by_elements(100, 4)] {
             let queue = Arc::new(queue_of(8, run_ahead));
             let abandon = AbandonOnDrop(queue.clone());
             assert_eq!(queue.claim().map(|(slot, _)| slot), Some(0));
@@ -12794,7 +12880,7 @@ mod tests {
     /// 每落一根就给组装的那一头留一次叫醒：它当时没在等（正忙着往下游交片）也不丢。
     #[tokio::test]
     async fn every_landing_leaves_a_wake_up_for_the_assembler() {
-        let queue = queue_of(2, RunAhead::Elements(100));
+        let queue = queue_of(2, by_elements(100, 16));
         queue.claim();
         queue.store(0, Ok(snapshot_with_elements(1)));
         tokio::time::timeout(std::time::Duration::from_secs(5), queue.landed.notified())
@@ -12825,8 +12911,30 @@ mod tests {
             "{abandon} {done} {wake} {drain}"
         );
         assert!(
-            producer.contains("run_ahead(element_budget, root_budget)"),
-            "领先预算从切片元素预算与 cohort 宽度派生"
+            producer.contains("run_ahead(consumer, element_budget, root_budget)"),
+            "领先预算从下游是谁、切片元素预算与 cohort 宽度派生"
+        );
+        // 谁按元素预算、谁照旧按根数，钉在三个调用点上：整库初始化的两条路下游直接写库。
+        let persist = source
+            .split_once("pub async fn generate_and_persist_roots(")
+            .expect("generate_and_persist_roots")
+            .1;
+        let persist = &persist[..persist
+            .find("pub(crate) fn project_slice_for_initialization(")
+            .expect("next method")];
+        assert!(persist.contains("RunAheadFor::Projection,"), "{persist}");
+        let frozen = source
+            .split_once("pub async fn generate_frozen_roots(")
+            .expect("generate_frozen_roots")
+            .1;
+        let frozen = &frozen[..frozen
+            .find("pub async fn generate_and_persist_roots(")
+            .expect("next method")];
+        assert!(frozen.contains("RunAheadFor::DirectWrite,"), "{frozen}");
+        let initialize = include_str!("../data_interface/dbnum_initialize.rs");
+        assert!(
+            initialize.contains("crate::fast_model::e3d_model_service::RunAheadFor::DirectWrite,"),
+            "整库初始化的模型半边照旧按根数领先"
         );
     }
 
