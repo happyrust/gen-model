@@ -19,6 +19,14 @@
   - 重新解析 7997：开工 2.4 秒内状态行作废，索引行先于 `pe` 行清空，收尾后 9 秒重建好，对拍无差别。
   - `cargo test --locked --lib` 4039 过 / 0 败 / 177 忽略（换到 `refactor` 的新头 `b91135b8` 之后；换之前在 `b692c531` 上是 3980 过，上面的量测都是换之前做的）。
 
+### 后端升至 0.1.58、部署面板升至 0.1.10：名称口径接入提资读取清单与面板按名称筛选（#135 #136 #501）
+
+- **版本升级**：`aios-database`（及 `python/aios_client.py`）升至 `0.1.58`，`deploy-dash` / `deploy-agent` / `deploy-dash-proto` 升至 `0.1.10`（`web-vue` `0.3.2`）。
+- **内容**：
+  - **`rs-server` 提资读取清单与护栏（#135）**：新增 AST/词法 + SurrealQL 扫描脚本 `scripts/gen_datacenter_read_set.py`、清单 `data/datacenter_read_set.json`（45 个标准属性与 42 个 UDA）与编译期护栏 `datacenter_read_set_guard`。
+  - **`gen-model` 接入提资清单（#136）**：`name_diff` 与 `/api/v1/name-diff` 接入 `PureMetadata::manifest()`，仅改非几何、非提资纯元数据属性（如 `FUNC`）判为 `unchanged`，回显 `rules.pure_metadata` 与 `rules.read_manifest`。
+  - **`deploy-dash` 面板「按名称」筛选配合**：在「增量任务 → 按名称」新增规则口径展示 `#qn-rules`、本页关键字过滤 `#qn-search`、`仅换号` 快捷开关 `#qn-renumbered` 与匹配计数 `#qn-match-count`，并打入新发布包。
+
 ## 2026-12-01
 
 ### 设计布尔与参数化三角化改走 e3d-model 的纯 Rust CSG 内核，本仓与 aios-core 不再带 C++ Manifold（ADR-113）
