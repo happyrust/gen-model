@@ -1,0 +1,75 @@
+{
+  "name": "ams8000-ida-gaps-rvm-chain",
+  "registry": ["INC-T05", "INC-T11"],
+  "_doc": "2026-12-01 在隔离副本上用 E3D 3.1 TTY 实录并导出 5 态窄口径 RVM 真值（tests/fixtures/sessions/ams8000-ida-gaps-rvm-chain）：733 基线（SITE /AIOS-IDA-RVM-CHAIN 下含真实弧墙 WALL->SPINE->POINSP/CURVE + JLDATU/PLDATU/FIXING、面板 PANE /AIOS-IDA-CT7-P1、对照设备 CTRL-EQ）→ 736 仅移 WALL 脊线控制点 POINSP2 BY E 500（钉死 Bug #6 修复：WALL->SPINE->POINSP 拒绝刚体便宜路、走 regen 重建弧墙与 FIXING 并通过 E3D 3.1 RVM L1-L4 表面对拍）→ 737 移回还原 → 739 CT-S7 原地 CHANGETYPE TO GWALL（同 refno 24384/26520 改类型，走 regen 并通过 RVM L1-L4 对拍）→ 742 原地 CHANGETYPE TO PANE 还原。对照设备 CTRL-EQ 与无关根全程未触。",
+  "dbnum": 8000,
+  "db_file": "AvevaMarineSample/ams000/ams8000_0001",
+  "fixture_dir": "tests/fixtures/sessions/ams8000-ida-gaps-rvm-chain",
+  "start": 733,
+  "init": {
+    "to": 733,
+    "records_present": ["24384/26508", "24384/26518", "24384/26526"],
+    "rvm_compare": {
+      "snapshot": "tests/fixtures/sessions/ams8000-ida-gaps-rvm-chain/rvm-truth/733.json",
+      "rvm": "tests/fixtures/sessions/ams8000-ida-gaps-rvm-chain/rvm-truth/733.rvm"
+    }
+  },
+  "steps": [
+    {
+      "to": 736,
+      "task_state": "succeeded",
+      "unit_count": 2,
+      "unit_kinds": {
+        "24384/26508": "regen",
+        "24384/26509": "regen"
+      },
+      "units_absent": ["24384/26518", "24384/26526"],
+      "rvm_compare": {
+        "snapshot": "tests/fixtures/sessions/ams8000-ida-gaps-rvm-chain/rvm-truth/736.json",
+        "rvm": "tests/fixtures/sessions/ams8000-ida-gaps-rvm-chain/rvm-truth/736.rvm"
+      }
+    },
+    {
+      "to": 737,
+      "task_state": "succeeded",
+      "unit_count": 2,
+      "unit_kinds": {
+        "24384/26508": "regen",
+        "24384/26509": "regen"
+      },
+      "units_absent": ["24384/26518", "24384/26526"],
+      "rvm_compare": {
+        "snapshot": "tests/fixtures/sessions/ams8000-ida-gaps-rvm-chain/rvm-truth/737.json",
+        "rvm": "tests/fixtures/sessions/ams8000-ida-gaps-rvm-chain/rvm-truth/737.rvm"
+      }
+    },
+    {
+      "to": 739,
+      "task_state": "succeeded",
+      "unit_count": 2,
+      "unit_kinds": {
+        "24384/26518": "regen",
+        "24384/26519": "regen"
+      },
+      "units_absent": ["24384/26508", "24384/26526"],
+      "rvm_compare": {
+        "snapshot": "tests/fixtures/sessions/ams8000-ida-gaps-rvm-chain/rvm-truth/739.json",
+        "rvm": "tests/fixtures/sessions/ams8000-ida-gaps-rvm-chain/rvm-truth/739.rvm"
+      }
+    },
+    {
+      "to": 742,
+      "task_state": "succeeded",
+      "unit_count": 2,
+      "unit_kinds": {
+        "24384/26518": "regen",
+        "24384/26519": "regen"
+      },
+      "units_absent": ["24384/26508", "24384/26526"],
+      "rvm_compare": {
+        "snapshot": "tests/fixtures/sessions/ams8000-ida-gaps-rvm-chain/rvm-truth/742.json",
+        "rvm": "tests/fixtures/sessions/ams8000-ida-gaps-rvm-chain/rvm-truth/742.rvm"
+      }
+    }
+  ]
+}

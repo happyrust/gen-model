@@ -1,0 +1,267 @@
+{
+  "meta": {
+    "version": 1,
+    "dbnum": 8000,
+    "root_name": "/AIOS-SUITE-RM-R201",
+    "rvm_file": "D:\\work\\plant-code\\old\\wt-incr-cases-ida\\tests\\fixtures\\sessions\\ams8000-room-structure-chain\\rvm-truth\\1925.rvm",
+    "att_files": [
+      "D:\\work\\plant-code\\old\\wt-incr-cases-ida\\output\\rvm-truth\\room-att-headers\\1925.att"
+    ],
+    "imported_at": "2026-12-01 08:39:46",
+    "member_count": 7,
+    "geometry_count": 2,
+    "resolved": 1,
+    "unresolved": 6,
+    "export_scope": "narrow",
+    "geo_type_counts": {
+      "Primitive": 2
+    },
+    "degenerate_bbox_count": 0,
+    "facet_aabb_from_vertices": 2,
+    "subresolution_shell_count": 0
+  },
+  "members": [
+    {
+      "path": "/AMS/AIOS-SUITE-8000",
+      "name": "/AIOS-SUITE-8000",
+      "noun": null,
+      "owner_desc": null,
+      "ordinal": null,
+      "refno": null,
+      "identity_source": "stable_hash",
+      "resolved": false,
+      "stable_id": 10723104251942185359,
+      "parent_stable_id": null,
+      "translation_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "aabb_world_mm": null,
+      "attrs": null,
+      "geometries": []
+    },
+    {
+      "path": "/AMS/AIOS-SUITE-8000/AIOS-SUITE-8000-Z",
+      "name": "/AIOS-SUITE-8000-Z",
+      "noun": null,
+      "owner_desc": null,
+      "ordinal": null,
+      "refno": null,
+      "identity_source": "stable_hash",
+      "resolved": false,
+      "stable_id": 7269540340330177363,
+      "parent_stable_id": 10723104251942185359,
+      "translation_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "aabb_world_mm": null,
+      "attrs": null,
+      "geometries": []
+    },
+    {
+      "path": "/AMS/AIOS-SUITE-8000/AIOS-SUITE-8000-Z/AIOS-SUITE-ROOM-STRU",
+      "name": "/AIOS-SUITE-ROOM-STRU",
+      "noun": null,
+      "owner_desc": null,
+      "ordinal": null,
+      "refno": null,
+      "identity_source": "stable_hash",
+      "resolved": false,
+      "stable_id": 11429413850757803872,
+      "parent_stable_id": 7269540340330177363,
+      "translation_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "aabb_world_mm": null,
+      "attrs": null,
+      "geometries": []
+    },
+    {
+      "path": "/AMS/AIOS-SUITE-8000/AIOS-SUITE-8000-Z/AIOS-SUITE-ROOM-STRU/AIOS-SUITE-RM-R201",
+      "name": "/AIOS-SUITE-RM-R201",
+      "noun": null,
+      "owner_desc": null,
+      "ordinal": null,
+      "refno": "24384/103787",
+      "identity_source": "cli_root",
+      "resolved": true,
+      "stable_id": 10892572352866860622,
+      "parent_stable_id": 11429413850757803872,
+      "translation_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "aabb_world_mm": null,
+      "attrs": null,
+      "geometries": []
+    },
+    {
+      "path": "/AMS/AIOS-SUITE-8000/AIOS-SUITE-8000-Z/AIOS-SUITE-ROOM-STRU/AIOS-SUITE-RM-R201/AIOS-SUITE-RM-R201-W1",
+      "name": "/AIOS-SUITE-RM-R201-W1",
+      "noun": null,
+      "owner_desc": null,
+      "ordinal": null,
+      "refno": null,
+      "identity_source": "stable_hash",
+      "resolved": false,
+      "stable_id": 17542617696909064727,
+      "parent_stable_id": 10892572352866860622,
+      "translation_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "aabb_world_mm": null,
+      "attrs": null,
+      "geometries": []
+    },
+    {
+      "path": "/AMS/AIOS-SUITE-8000/AIOS-SUITE-8000-Z/AIOS-SUITE-ROOM-STRU/AIOS-SUITE-RM-R201/AIOS-SUITE-RM-R201-W1/AIOS-SUITE-RM-R201-P1",
+      "name": "/AIOS-SUITE-RM-R201-P1",
+      "noun": null,
+      "owner_desc": null,
+      "ordinal": null,
+      "refno": null,
+      "identity_source": "stable_hash",
+      "resolved": false,
+      "stable_id": 17014251491222149577,
+      "parent_stable_id": 17542617696909064727,
+      "translation_mm": [
+        8913.0,
+        11077.0,
+        6520.0
+      ],
+      "aabb_world_mm": [
+        8803.296880738344,
+        10956.416062894277,
+        6369.999973801896,
+        9039.752952172421,
+        11179.299420386087,
+        6669.999988051131
+      ],
+      "attrs": null,
+      "geometries": [
+        {
+          "index": 1,
+          "kind": "FacetGroup",
+          "geo_type": "Primitive",
+          "detail": {
+            "polygons": 6,
+            "contours": 6,
+            "vertices": 24
+          },
+          "transform": {
+            "matrix3": [
+              0.000731353706214577,
+              0.0006819983827881515,
+              0.0,
+              0.0,
+              0.0,
+              -0.0010000000474974513,
+              -0.0006819983827881515,
+              0.000731353706214577,
+              0.0
+            ],
+            "translation_mm": [
+              8930.049896240234,
+              11058.7158203125,
+              6519.999980926514
+            ]
+          },
+          "bbox_world_mm": [
+            8803.296880738344,
+            10956.416062894277,
+            6369.999973801896,
+            9039.752952172421,
+            11179.299420386087,
+            6669.999988051131
+          ],
+          "bbox_degenerate": false,
+          "extra": {
+            "color": 0,
+            "color_rgb": 0,
+            "transparency": 0,
+            "sample_start_angle": 0.0
+          }
+        }
+      ]
+    },
+    {
+      "path": "/AMS/AIOS-SUITE-8000/AIOS-SUITE-8000-Z/AIOS-SUITE-ROOM-STRU/AIOS-SUITE-RM-R201/AIOS-SUITE-RM-R201-W1/AIOS-SUITE-RM-R201-P2",
+      "name": "/AIOS-SUITE-RM-R201-P2",
+      "noun": null,
+      "owner_desc": null,
+      "ordinal": null,
+      "refno": null,
+      "identity_source": "stable_hash",
+      "resolved": false,
+      "stable_id": 17014248192687264944,
+      "parent_stable_id": 17542617696909064727,
+      "translation_mm": [
+        8695.0,
+        10871.0,
+        6580.0
+      ],
+      "aabb_world_mm": [
+        8585.29646875104,
+        10750.416688504629,
+        6429.999916581437,
+        8821.752540185116,
+        10973.300045996439,
+        6729.999930830672
+      ],
+      "attrs": null,
+      "geometries": [
+        {
+          "index": 1,
+          "kind": "FacetGroup",
+          "geo_type": "Primitive",
+          "detail": {
+            "polygons": 6,
+            "contours": 6,
+            "vertices": 24
+          },
+          "transform": {
+            "matrix3": [
+              0.000731353706214577,
+              0.0006819983827881515,
+              0.0,
+              0.0,
+              0.0,
+              -0.0010000000474974513,
+              -0.0006819983827881515,
+              0.000731353706214577,
+              0.0
+            ],
+            "translation_mm": [
+              8712.04948425293,
+              10852.716445922852,
+              6579.999923706055
+            ]
+          },
+          "bbox_world_mm": [
+            8585.29646875104,
+            10750.416688504629,
+            6429.999916581437,
+            8821.752540185116,
+            10973.300045996439,
+            6729.999930830672
+          ],
+          "bbox_degenerate": false,
+          "extra": {
+            "color": 0,
+            "color_rgb": 0,
+            "transparency": 0,
+            "sample_start_angle": 0.0
+          }
+        }
+      ]
+    }
+  ]
+}

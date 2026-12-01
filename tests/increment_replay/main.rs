@@ -764,6 +764,7 @@ replay_cases! {
     replay_ams8000_equi_move_chain => "ams8000-equi-move-chain.json",
     replay_ams8000_equi_room_cross => "ams8000-equi-room-cross.json",
     replay_ams8000_equi_rotate_chain => "ams8000-equi-rotate-chain.json",
+    replay_ams8000_ida_gaps_rvm_chain => "ams8000-ida-gaps-rvm-chain.json",
     replay_ams8000_room_structure_chain => "ams8000-room-structure-chain.json",
     replay_ams8000_two_db_park_isolation => "ams8000-two-db-park-isolation.json",
     replay_amssys_sys_batch => "amssys-sys-batch.json",

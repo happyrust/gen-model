@@ -26,8 +26,13 @@ param(
     [string]$MainProject = 'AvevaMarineSample',
     [string]$TargetDir = 'D:\Rust\target',
     [ValidateSet('release', 'debug')][string]$BuildProfile = 'release',
+    [string]$FixtureExe = '',
+    [string]$RvmVerifyExe = '',
     [string]$L3Exe = 'D:\Rust\target\debug\l3_suite.exe',
-    [string]$E3dInstallDir = 'E:\reverse\e3d\shadow_e3d31_gen_model_test'
+    [string]$E3dInstallDir = 'E:\reverse\e3d\shadow_e3d31_gen_model_test',
+    [switch]$KeepRvm,
+    [switch]$NoPosQuery,
+    [switch]$SkipImport
 )
 
 $ErrorActionPreference = 'Stop'
@@ -36,9 +41,25 @@ $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
 
 $projects = Assert-IsolatedProjects $IsolatedProjectsDir $Source
 $spec = Get-ReplayCase $repo $Case
-$fixtureExe = Join-Path $TargetDir "$BuildProfile\db_session_fixture.exe"
-$rvmVerifyExe = Join-Path $TargetDir "$BuildProfile\rvm_verify.exe"
-foreach ($path in @($fixtureExe, $L3Exe)) {
+if (-not $FixtureExe) {
+    $FixtureExe = Join-Path $TargetDir "$BuildProfile\db_session_fixture.exe"
+    if (-not (Test-Path -LiteralPath $FixtureExe)) {
+        $fallback = Join-Path $repo "target\$BuildProfile\db_session_fixture.exe"
+        if (Test-Path -LiteralPath $fallback) { $FixtureExe = $fallback }
+    }
+}
+if (-not $RvmVerifyExe) {
+    $RvmVerifyExe = Join-Path $TargetDir "$BuildProfile\rvm_verify.exe"
+    if (-not (Test-Path -LiteralPath $RvmVerifyExe)) {
+        $fallback = Join-Path $repo "target\$BuildProfile\rvm_verify.exe"
+        if (Test-Path -LiteralPath $fallback) { $RvmVerifyExe = $fallback }
+    }
+}
+if (-not (Test-Path -LiteralPath $L3Exe)) {
+    $fallback = Join-Path $repo "target\$BuildProfile\l3_suite.exe"
+    if (Test-Path -LiteralPath $fallback) { $L3Exe = $fallback }
+}
+foreach ($path in @($FixtureExe, $L3Exe)) {
     if (-not (Test-Path -LiteralPath $path)) { throw "缺少前置：$path" }
 }
 $workFile = Join-Path $projects ($spec.db_file -replace '/', '\')
@@ -55,20 +76,41 @@ $rootRefno = $Element.TrimStart('=')
 foreach ($step in $Steps) {
     $evidence = Join-Path $outRoot "$step"
     New-Item -ItemType Directory -Force -Path $evidence | Out-Null
-    $initOut = & $fixtureExe replay-init @fixtureArgs --to $step --out $workFile
+    $initOut = & $FixtureExe replay-init @fixtureArgs --to $step --out $workFile
     if ($LASTEXITCODE -ne 0) { throw "replay-init --to $step 失败：$($initOut -join "`n")" }
     "replay-init ${step}: $(@($initOut)[-1])"
 
     $rvm = Join-Path $evidence "$step.rvm"
     $log = Join-Path $evidence 'rvm_export.log'
     $macro = Join-Path $evidence 'rvm_export.mac'
-    New-RvmExportMacro -Path $macro -Element $Element -RvmFile $rvm -LogFile $log -Note "linkage truth $Case sesno $step $Element"
+    New-RvmExportMacro -Path $macro -Element $Element -RvmFile $rvm -LogFile $log -Note "linkage truth $Case sesno $step $Element" -NoPosQuery:$NoPosQuery
     Invoke-TtyMacro -Repo $repo -L3Exe $L3Exe -Macro $macro -ProjectsDir $projects -MainProject $MainProject -InstallDir $E3dInstallDir `
         -Evidence (Join-Path $evidence 'driver') -LogFile $log -DoneMarker 'LINKAGE-RVM-EXPORT-DONE'
     if (-not (Test-Path -LiteralPath $rvm) -or (Get-Item -LiteralPath $rvm).Length -le 0) { throw "RVM 没导出来：$rvm" }
 
+    $importRvm = $rvm
+    if ($KeepRvm) {
+        $keptRvm = Join-Path $replaySource.TruthDir "$step.rvm"
+        Copy-Item -LiteralPath $rvm -Destination $keptRvm -Force
+        $importRvm = $keptRvm
+    }
+
+    if ($SkipImport) {
+        "sesno $step -> $importRvm（SkipImport，未执行 rvm_verify import）"
+        continue
+    }
+
     $truth = Join-Path $replaySource.TruthDir "$step.json"
-    $snapshot = Import-RvmSnapshot -Repo $repo -RvmVerifyExe $rvmVerifyExe -RvmFile $rvm -Dbnum ([int]$spec.dbnum) -RootRefno $rootRefno -OutFile $truth
+    $headerAtt = $null
+    $exportedName = $null
+    foreach ($line in Get-Content -LiteralPath $log -Encoding UTF8) {
+        if ($line.Trim() -match '^Name\s+(/\S+)$') { $exportedName = $Matches[1]; break }
+    }
+    if ($exportedName) {
+        $headerAtt = Join-Path $evidence "$step.root-header.att"
+        Write-Utf8NoBom $headerAtt "NEW Header Information`nElement:= $exportedName`nEND`n"
+    }
+    $snapshot = Import-RvmSnapshot -Repo $repo -RvmVerifyExe $RvmVerifyExe -RvmFile $importRvm -Dbnum ([int]$spec.dbnum) -RootRefno $rootRefno -OutFile $truth -AttFile $headerAtt
     "sesno $step -> $truth（成员 $($snapshot.meta.member_count)，几何 $($snapshot.meta.geometry_count)，未解析 $($snapshot.meta.unresolved)）"
 }
 "证据：$outRoot"

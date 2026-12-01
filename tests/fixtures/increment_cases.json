@@ -1837,14 +1837,17 @@
     {
       "id": "INC-T05",
       "group": "T",
-      "layer": "L0",
-      "title": "CT-S7：基于 core.dll sub_5CB8300 与字典 CHANGE 字段（18 组 110 noun）的合法 CHANGETYPE TO 互转契约（PIPE↔HVAC / PANE↔GWALL / GENSEC↔WALL / SCTN↔STWALL / ELBO↔BEND），空属性差亦触发重算与子树级联",
+      "layer": "L2",
+      "title": "CT-S7：基于 core.dll sub_5CB8300 与字典 CHANGE 字段（18 组 110 noun）的合法 CHANGETYPE TO 互转契约，以及实录 E3D 3.1 会话链 ams8000-ida-gaps-rvm-chain（PANE↔GWALL 同 refno 原地改类型、保留父 pe_owner 边、删旧 noun 行并通过 RVM L1-L4 表面对拍）",
       "oracle": [
+        "O2",
         "O3"
       ],
       "status": "has",
       "tests": [
-        "test:increment_ida_gaps_contract"
+        "lib:in_place_type_change_keeps_own_owner_edge_and_deletes_old_noun",
+        "test:increment_ida_gaps_contract",
+        "replay:ams8000-ida-gaps-rvm-chain"
       ],
       "change_types": [
         "CT-S7"
@@ -1935,15 +1938,17 @@
     {
       "id": "INC-T11",
       "group": "T",
-      "layer": "L0",
-      "title": "CT-D7：现算标架（GENSEC/SCTN/WALL）与 e3d-model Wave 3-8 新建体器宿主（CTWALL/RBRAN/SLADDR/FLRCOV/CLNPNG）子件排除刚体、整根宿主放行契约",
+      "layer": "L2",
+      "title": "CT-D7：现算标架（GENSEC/SCTN/WALL）与 e3d-model Wave 3-8 新建体器宿主（CTWALL/RBRAN/SLADDR/FLRCOV/CLNPNG）子件排除刚体、整根宿主放行契约，以及实录 E3D 3.1 会话链 ams8000-ida-gaps-rvm-chain（弧墙 WALL→SPINE→POINSP 位移拒绝刚体便宜路、重建 FIXING 并通过 RVM L1-L4 表面对拍）",
       "oracle": [
+        "O2",
         "O3"
       ],
       "status": "has",
       "tests": [
         "lib:ida_audit_new_implicit_frame_hosts_reject_child_rigid_motion_while_whole_host_passes",
-        "test:increment_ida_gaps_contract"
+        "test:increment_ida_gaps_contract",
+        "replay:ams8000-ida-gaps-rvm-chain"
       ],
       "change_types": [
         "CT-D7"

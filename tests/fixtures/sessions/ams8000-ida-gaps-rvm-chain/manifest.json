@@ -1,0 +1,120 @@
+{
+  "format": "aios-session-fixture-v1",
+  "dbnum": 8000,
+  "baseline_sesno": 733,
+  "archive": {
+    "path": "db8000-sesno733-742.zip",
+    "bytes": 4659669,
+    "sha256": "b0560038f3143552d47c6b1c3469c5762620be6083f97ffc563181174354317b",
+    "compression": "zip-deflate-level-9",
+    "max_bytes": 16777216
+  },
+  "final": {
+    "path": "final/ams8000_final_743",
+    "sesno": 742,
+    "bytes": 37586944,
+    "sha256": "4ff8386875640b73535ff1cff5930262e2a0594e3f285d69289e454541ab98f0"
+  },
+  "session_snapshots": [
+    {
+      "sesno": 733,
+      "bytes": 37240832,
+      "sha256": "7184034c17708e7a917c0609762b7431a22d30f5ec7c62b61df38f1a9efa80b6"
+    },
+    {
+      "sesno": 735,
+      "bytes": 37312512,
+      "sha256": "b6c36d992c3b8687d987e36ffa38435f54f20eeb5706a4438ea9a92a3f2bebf6"
+    },
+    {
+      "sesno": 736,
+      "bytes": 37353472,
+      "sha256": "88b662a72dc96a460549c5770de06cf5185b9c250bdaf578f80db7651f8de7b9"
+    },
+    {
+      "sesno": 737,
+      "bytes": 37382144,
+      "sha256": "0f1985dd5da449c50b695cbcec1953a33c87e78fb0e0915d30fcb51fe6c908d2"
+    },
+    {
+      "sesno": 738,
+      "bytes": 37423104,
+      "sha256": "09ed28e7d592f8feedc5ce727a49497891a515359e6cf4c399c130ecfc47d6b1"
+    },
+    {
+      "sesno": 739,
+      "bytes": 37464064,
+      "sha256": "ec7d88516773432066d3066832540ecf15f8039880d2dcf6150f8e0456ae5c03"
+    },
+    {
+      "sesno": 742,
+      "bytes": 37586944,
+      "sha256": "4ff8386875640b73535ff1cff5930262e2a0594e3f285d69289e454541ab98f0"
+    }
+  ],
+  "cases": [
+    {
+      "id": "wall-spine-poinsp-move",
+      "apply_sesno": 736,
+      "restore_sesno": 737,
+      "refs": {
+        "ctrl_eq": "24384/26526",
+        "poinsp2": "24384/26517",
+        "site": "24384/26506",
+        "spine": "24384/26514",
+        "wall": "24384/26510",
+        "wall_frmw": "24384/26509",
+        "wall_stru": "24384/26508"
+      },
+      "elements": [
+        {
+          "refno": "24384/26510",
+          "noun": "WALL",
+          "before_apply": true,
+          "after_apply": true,
+          "after_restore": true
+        },
+        {
+          "refno": "24384/26514",
+          "noun": "SPINE",
+          "before_apply": true,
+          "after_apply": true,
+          "after_restore": true
+        },
+        {
+          "refno": "24384/26517",
+          "noun": "POINSP",
+          "before_apply": true,
+          "after_apply": true,
+          "after_restore": true
+        },
+        {
+          "refno": "24384/26526",
+          "noun": "EQUI",
+          "before_apply": true,
+          "after_apply": true,
+          "after_restore": true
+        }
+      ]
+    },
+    {
+      "id": "ct-s7-pane-gwall-changetype",
+      "apply_sesno": 739,
+      "restore_sesno": 742,
+      "refs": {
+        "ct7_frmw": "24384/26519",
+        "ct7_pane": "24384/26520",
+        "ct7_stru": "24384/26518"
+      },
+      "elements": [
+        {
+          "refno": "24384/26520",
+          "noun": "PANE",
+          "before_apply": true,
+          "after_apply": true,
+          "after_restore": true
+        }
+      ]
+    }
+  ]
+}
