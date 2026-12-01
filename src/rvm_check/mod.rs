@@ -915,7 +915,7 @@ pub(crate) fn generate_ours_scoped(
         Some(anchor.name_path)
     } else if let Some(root) = opts.root {
         match e3d_model::rvm_export::scope_anchor(&opts, root) {
-            Ok(anchor) => Some(anchor.name_path),
+            Ok(anchor) => Some(header_root_name(&anchor)),
             Err(error) => {
                 eprintln!(
                     "警告：={}：算命名根路径失败，导出头不写 root_path：{}",
@@ -998,6 +998,17 @@ pub(crate) fn generate_ours_scoped(
         element::write_sources(task_dir, &outcome.member_sources)?;
     }
     Ok(())
+}
+
+/// 导出头的命名根。根就是 WORLD 下的导出根时写它自己的 CNTB 名（无名 SITE 是 E3D 的 `SITE n of WORLD /*`，
+/// 不带路径的 `/`）；更深的根（`--unit zone` 的 ZONE）写整条名字路径。有名的导出根两者相同。
+fn header_root_name(anchor: &e3d_model::rvm_export::ScopeAnchor) -> String {
+    let root_alone = format!("/{}", anchor.root_name.trim_start_matches('/'));
+    if !anchor.root_name.is_empty() && anchor.name_path == root_alone {
+        anchor.root_name.clone()
+    } else {
+        anchor.name_path.clone()
+    }
 }
 
 /// `scope_anchor` 的名字路径。去掉空白后还有字才写入 [`RvmExportOptions::root_path`]；
@@ -2415,6 +2426,26 @@ mod tests {
         assert!(artifact_path(Path::new("output"), "rvm-check-1", "../e3d.log").is_none());
     }
 
+    /// 导出头的命名根：WORLD 下的导出根写它自己的 CNTB 名，无名 SITE 不带路径的 `/`；更深的根写整条路径。
+    #[test]
+    fn the_header_names_an_export_root_as_e3d_does() {
+        let anchor = |name_path: &str, root_name: &str| e3d_model::rvm_export::ScopeAnchor {
+            name_path: name_path.to_string(),
+            root_name: root_name.to_string(),
+            ..Default::default()
+        };
+        assert_eq!(header_root_name(&anchor("/1AXIS", "/1AXIS")), "/1AXIS");
+        assert_eq!(
+            header_root_name(&anchor("/SITE 12 of WORLD /*", "SITE 12 of WORLD /*")),
+            "SITE 12 of WORLD /*"
+        );
+        assert_eq!(
+            header_root_name(&anchor("/1AXIS/ZONE 1 of SITE /1AXIS", "/1AXIS")),
+            "/1AXIS/ZONE 1 of SITE /1AXIS"
+        );
+        assert_eq!(header_root_name(&anchor("/OLD", "")), "/OLD");
+    }
+
     /// `--scope` 的落盘与读回：父进程靠这一份重建比对范围（名字路径只能在生成侧算）。
     /// 没有 `scope.json` 的老产物目录必须落回 `All`，与加这个参数之前同一条路。
     #[test]
@@ -2431,6 +2462,7 @@ mod tests {
             noun: "EQUI".to_string(),
             owner: Some("SITE /SITE-1".to_string()),
             ordinal: 3,
+            root_name: "/SITE-1".to_string(),
         };
         write_scope_file(
             &dir,
