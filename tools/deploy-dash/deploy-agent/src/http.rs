@@ -23,6 +23,8 @@ pub const MAX_META_EXCEL_BODY: usize = 16 * 1024 * 1024;
 pub const MAX_META_DN_BODY: usize = 2 * 1024 * 1024;
 /// 元数据规则库规则包导入接口 `POST /v1/meta-rules/sets/import-bundle` 的请求体上限（8 MiB）。
 pub const MAX_META_BUNDLE_BODY: usize = 8 * 1024 * 1024;
+/// 元数据规则库电气大宗材料表导入接口 `PUT /v1/meta-rules/sets/<id>/import-dq-material` 的请求体上限（8 MiB）。
+pub const MAX_META_DQ_EXCEL_BODY: usize = 8 * 1024 * 1024;
 const MAX_HEADERS: usize = 48;
 
 /// 按路径决定请求体上限。
@@ -37,6 +39,7 @@ pub fn body_limit_for(path: &str) -> usize {
         ["v1", "services", "upload"] => MAX_SERVICE_UPLOAD_BODY,
         ["v1", "meta-rules", "sets", _, "import-excel"] | ["v1", "sites", _, "meta-rules", "sets", _, "import-excel"] => MAX_META_EXCEL_BODY,
         ["v1", "meta-rules", "sets", _, "import-dn"] | ["v1", "sites", _, "meta-rules", "sets", _, "import-dn"] => MAX_META_DN_BODY,
+        ["v1", "meta-rules", "sets", _, "import-dq-material"] | ["v1", "sites", _, "meta-rules", "sets", _, "import-dq-material"] => MAX_META_DQ_EXCEL_BODY,
         ["v1", "meta-rules", "sets", "import-bundle"] | ["v1", "sites", _, "meta-rules", "sets", "import-bundle"] => MAX_META_BUNDLE_BODY,
         _ => MAX_BODY,
     }

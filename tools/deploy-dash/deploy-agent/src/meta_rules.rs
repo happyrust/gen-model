@@ -12,9 +12,9 @@ use std::time::Duration;
 
 use deploy_dash_proto as proto;
 use proto::{
-    ClassListReply, ClassWithAttrsItem, CodebookAttrRule, CodebookClassRule, ErrorBody, IdePreSymPolicy, ImportIssueKind, ImportPreviewReport, ImportRowIssue, ImportStrategy,
-    MetaRulesStateReply, NominalDiameterListReply, NominalDiameterRule, RuleBundle, RuleRevisionSummary, RuleSetMeta, RuleSetStatus, RuleSetSummary, RuleSourceKind, SiteRuleBinding,
-    SvcName, error_code as code,
+    ClassListReply, ClassWithAttrsItem, CodebookAttrRule, CodebookClassRule, DqMaterialListReply, DqMaterialRule, ErrorBody, IdePreSymPolicy, ImportIssueKind, ImportPreviewReport,
+    ImportRowIssue, ImportStrategy, MetaRulesStateReply, NominalDiameterListReply, NominalDiameterRule, RuleBundle, RuleRevisionSummary, RuleSetMeta, RuleSetStatus, RuleSetSummary,
+    RuleSourceKind, SiteRuleBinding, SvcName, error_code as code,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -41,8 +41,11 @@ pub fn method_allow(segs: &[&str]) -> Option<&'static str> {
         ["v1", "meta-rules", "sets", _, "classes", _] => "PUT, DELETE",
         ["v1", "meta-rules", "sets", _, "classes", _, "attrs", _] => "PUT, DELETE",
         ["v1", "meta-rules", "sets", _, "nominal-diameters"] => "GET, PUT, DELETE",
+        ["v1", "meta-rules", "sets", _, "dq-materials"] => "GET",
+        ["v1", "meta-rules", "sets", _, "dq-materials", _] => "PUT, DELETE",
         ["v1", "meta-rules", "sets", _, "import-excel"] => "PUT",
         ["v1", "meta-rules", "sets", _, "import-dn"] => "PUT",
+        ["v1", "meta-rules", "sets", _, "import-dq-material"] => "PUT",
         ["v1", "meta-rules", "sets", _, "export-bundle"] => "GET",
         ["v1", "meta-rules", "sets", _, "revisions"] => "GET",
         ["v1", "meta-rules", "sets", _, "rollback"] => "POST",
@@ -66,8 +69,12 @@ enum RouteKind {
     ListDns,
     UpsertDn,
     DeleteDn,
+    ListDqMaterials,
+    UpsertDqMaterial,
+    DeleteDqMaterial,
     ImportExcel,
     ImportDn,
+    ImportDqMaterial,
     ExportBundle,
     ListRevisions,
     Rollback,
@@ -80,38 +87,50 @@ struct MatchedRoute<'a> {
     set_id: Option<&'a str>,
     class_code: Option<&'a str>,
     attr_code: Option<&'a str>,
+    item_id: Option<&'a str>,
 }
 
 fn match_route<'a>(method: &str, segs: &[&'a str]) -> Option<MatchedRoute<'a>> {
     use RouteKind::*;
-    let m = |kind: RouteKind, timeout: Duration, audit_action: Option<&'static str>, set_id: Option<&'a str>, class_code: Option<&'a str>, attr_code: Option<&'a str>| MatchedRoute {
+    let m = |kind: RouteKind,
+             timeout: Duration,
+             audit_action: Option<&'static str>,
+             set_id: Option<&'a str>,
+             class_code: Option<&'a str>,
+             attr_code: Option<&'a str>,
+             item_id: Option<&'a str>| MatchedRoute {
         kind,
         timeout,
         audit_action,
         set_id,
         class_code,
         attr_code,
+        item_id,
     };
     Some(match (method, segs) {
-        ("GET", ["v1", "meta-rules", "state"]) => m(GetState, DEFAULT_TIMEOUT, None, None, None, None),
-        ("POST", ["v1", "meta-rules", "sets"]) => m(CreateSet, DEFAULT_TIMEOUT, Some("meta_rules.set_create"), None, None, None),
-        ("POST", ["v1", "meta-rules", "sets", "import-bundle"]) => m(ImportBundle, IMPORT_TIMEOUT, Some("meta_rules.bundle_import"), None, None, None),
-        ("PATCH", ["v1", "meta-rules", "sets", id]) => m(UpdateSet, DEFAULT_TIMEOUT, Some("meta_rules.set_update"), Some(*id), None, None),
-        ("DELETE", ["v1", "meta-rules", "sets", id]) => m(DeleteSet, DEFAULT_TIMEOUT, Some("meta_rules.set_delete"), Some(*id), None, None),
-        ("PUT", ["v1", "meta-rules", "binding"]) => m(BindSet, DEFAULT_TIMEOUT, Some("meta_rules.bind"), None, None, None),
-        ("GET", ["v1", "meta-rules", "sets", id, "classes"]) => m(ListClasses, DEFAULT_TIMEOUT, None, Some(*id), None, None),
-        ("PUT", ["v1", "meta-rules", "sets", id, "classes", cls]) => m(UpsertClass, DEFAULT_TIMEOUT, Some("meta_rules.class_upsert"), Some(*id), Some(*cls), None),
-        ("DELETE", ["v1", "meta-rules", "sets", id, "classes", cls]) => m(DeleteClass, DEFAULT_TIMEOUT, Some("meta_rules.class_delete"), Some(*id), Some(*cls), None),
-        ("PUT", ["v1", "meta-rules", "sets", id, "classes", cls, "attrs", attr]) => m(UpsertAttr, DEFAULT_TIMEOUT, Some("meta_rules.attr_upsert"), Some(*id), Some(*cls), Some(*attr)),
-        ("DELETE", ["v1", "meta-rules", "sets", id, "classes", cls, "attrs", attr]) => m(DeleteAttr, DEFAULT_TIMEOUT, Some("meta_rules.attr_delete"), Some(*id), Some(*cls), Some(*attr)),
-        ("GET", ["v1", "meta-rules", "sets", id, "nominal-diameters"]) => m(ListDns, DEFAULT_TIMEOUT, None, Some(*id), None, None),
-        ("PUT", ["v1", "meta-rules", "sets", id, "nominal-diameters"]) => m(UpsertDn, DEFAULT_TIMEOUT, Some("meta_rules.dn_upsert"), Some(*id), None, None),
-        ("DELETE", ["v1", "meta-rules", "sets", id, "nominal-diameters"]) => m(DeleteDn, DEFAULT_TIMEOUT, Some("meta_rules.dn_delete"), Some(*id), None, None),
-        ("PUT", ["v1", "meta-rules", "sets", id, "import-excel"]) => m(ImportExcel, IMPORT_TIMEOUT, Some("meta_rules.import_excel"), Some(*id), None, None),
-        ("PUT", ["v1", "meta-rules", "sets", id, "import-dn"]) => m(ImportDn, IMPORT_TIMEOUT, Some("meta_rules.import_dn"), Some(*id), None, None),
-        ("GET", ["v1", "meta-rules", "sets", id, "export-bundle"]) => m(ExportBundle, DEFAULT_TIMEOUT, None, Some(*id), None, None),
-        ("GET", ["v1", "meta-rules", "sets", id, "revisions"]) => m(ListRevisions, DEFAULT_TIMEOUT, None, Some(*id), None, None),
-        ("POST", ["v1", "meta-rules", "sets", id, "rollback"]) => m(Rollback, DEFAULT_TIMEOUT, Some("meta_rules.rollback"), Some(*id), None, None),
+        ("GET", ["v1", "meta-rules", "state"]) => m(GetState, DEFAULT_TIMEOUT, None, None, None, None, None),
+        ("POST", ["v1", "meta-rules", "sets"]) => m(CreateSet, DEFAULT_TIMEOUT, Some("meta_rules.set_create"), None, None, None, None),
+        ("POST", ["v1", "meta-rules", "sets", "import-bundle"]) => m(ImportBundle, IMPORT_TIMEOUT, Some("meta_rules.bundle_import"), None, None, None, None),
+        ("PATCH", ["v1", "meta-rules", "sets", id]) => m(UpdateSet, DEFAULT_TIMEOUT, Some("meta_rules.set_update"), Some(*id), None, None, None),
+        ("DELETE", ["v1", "meta-rules", "sets", id]) => m(DeleteSet, DEFAULT_TIMEOUT, Some("meta_rules.set_delete"), Some(*id), None, None, None),
+        ("PUT", ["v1", "meta-rules", "binding"]) => m(BindSet, DEFAULT_TIMEOUT, Some("meta_rules.bind"), None, None, None, None),
+        ("GET", ["v1", "meta-rules", "sets", id, "classes"]) => m(ListClasses, DEFAULT_TIMEOUT, None, Some(*id), None, None, None),
+        ("PUT", ["v1", "meta-rules", "sets", id, "classes", cls]) => m(UpsertClass, DEFAULT_TIMEOUT, Some("meta_rules.class_upsert"), Some(*id), Some(*cls), None, None),
+        ("DELETE", ["v1", "meta-rules", "sets", id, "classes", cls]) => m(DeleteClass, DEFAULT_TIMEOUT, Some("meta_rules.class_delete"), Some(*id), Some(*cls), None, None),
+        ("PUT", ["v1", "meta-rules", "sets", id, "classes", cls, "attrs", attr]) => m(UpsertAttr, DEFAULT_TIMEOUT, Some("meta_rules.attr_upsert"), Some(*id), Some(*cls), Some(*attr), None),
+        ("DELETE", ["v1", "meta-rules", "sets", id, "classes", cls, "attrs", attr]) => m(DeleteAttr, DEFAULT_TIMEOUT, Some("meta_rules.attr_delete"), Some(*id), Some(*cls), Some(*attr), None),
+        ("GET", ["v1", "meta-rules", "sets", id, "nominal-diameters"]) => m(ListDns, DEFAULT_TIMEOUT, None, Some(*id), None, None, None),
+        ("PUT", ["v1", "meta-rules", "sets", id, "nominal-diameters"]) => m(UpsertDn, DEFAULT_TIMEOUT, Some("meta_rules.dn_upsert"), Some(*id), None, None, None),
+        ("DELETE", ["v1", "meta-rules", "sets", id, "nominal-diameters"]) => m(DeleteDn, DEFAULT_TIMEOUT, Some("meta_rules.dn_delete"), Some(*id), None, None, None),
+        ("GET", ["v1", "meta-rules", "sets", id, "dq-materials"]) => m(ListDqMaterials, DEFAULT_TIMEOUT, None, Some(*id), None, None, None),
+        ("PUT", ["v1", "meta-rules", "sets", id, "dq-materials", item_id]) => m(UpsertDqMaterial, DEFAULT_TIMEOUT, Some("meta_rules.dq_upsert"), Some(*id), None, None, Some(*item_id)),
+        ("DELETE", ["v1", "meta-rules", "sets", id, "dq-materials", item_id]) => m(DeleteDqMaterial, DEFAULT_TIMEOUT, Some("meta_rules.dq_delete"), Some(*id), None, None, Some(*item_id)),
+        ("PUT", ["v1", "meta-rules", "sets", id, "import-excel"]) => m(ImportExcel, IMPORT_TIMEOUT, Some("meta_rules.import_excel"), Some(*id), None, None, None),
+        ("PUT", ["v1", "meta-rules", "sets", id, "import-dn"]) => m(ImportDn, IMPORT_TIMEOUT, Some("meta_rules.import_dn"), Some(*id), None, None, None),
+        ("PUT", ["v1", "meta-rules", "sets", id, "import-dq-material"]) => m(ImportDqMaterial, IMPORT_TIMEOUT, Some("meta_rules.import_dq_material"), Some(*id), None, None, None),
+        ("GET", ["v1", "meta-rules", "sets", id, "export-bundle"]) => m(ExportBundle, DEFAULT_TIMEOUT, None, Some(*id), None, None, None),
+        ("GET", ["v1", "meta-rules", "sets", id, "revisions"]) => m(ListRevisions, DEFAULT_TIMEOUT, None, Some(*id), None, None, None),
+        ("POST", ["v1", "meta-rules", "sets", id, "rollback"]) => m(Rollback, DEFAULT_TIMEOUT, Some("meta_rules.rollback"), Some(*id), None, None, None),
         _ => return None,
     })
 }
@@ -130,7 +149,7 @@ pub(crate) async fn handle(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) ->
         return err(405, code::METHOD_NOT_ALLOWED, "这个端点只认 POST").with_header("Allow", "POST");
     }
 
-    let skip_audit = matches!(route.kind, RouteKind::ImportExcel | RouteKind::ImportDn) && req.query("mode").unwrap_or("preview") == "preview";
+    let skip_audit = matches!(route.kind, RouteKind::ImportExcel | RouteKind::ImportDn | RouteKind::ImportDqMaterial) && req.query("mode").unwrap_or("preview") == "preview";
     let args = audit_args(&route, req);
 
     let resp = if site.mock {
@@ -158,7 +177,10 @@ fn audit_args(route: &MatchedRoute<'_>, req: &Request) -> Value {
     if let Some(attr) = route.attr_code {
         map.insert("attr_code".into(), Value::String(attr.to_string()));
     }
-    if matches!(route.kind, RouteKind::ImportExcel | RouteKind::ImportDn) {
+    if let Some(item_id) = route.item_id {
+        map.insert("item_id".into(), Value::String(item_id.to_string()));
+    }
+    if matches!(route.kind, RouteKind::ImportExcel | RouteKind::ImportDn | RouteKind::ImportDqMaterial) {
         if let Some(s) = req.query("strategy") {
             map.insert("strategy".into(), Value::String(s.to_string()));
         }
@@ -507,12 +529,70 @@ impl MockMetaRulesState {
             NominalDiameterRule { dn_in: "24".into(), dn_mm: "600".into(), prefer_reverse: true, sort_order: 4, enabled: true },
             NominalDiameterRule { dn_in: "28".into(), dn_mm: "600".into(), prefer_reverse: false, sort_order: 5, enabled: true },
         ];
+        let dq_materials = vec![
+            DqMaterialRule {
+                item_id: "dq-00001".into(),
+                catr_name: "/ACP1000-LS-1-2".into(),
+                stander_num: Some("1".into()),
+                code: Some("CFL00005".into()),
+                name: Some("用于桥架600/500/300的小螺栓M12×35".into()),
+                desc: Some("StoveBoltM12×35ForTray600/500/300".into()),
+                unit: Some("套".into()),
+                unit_en: Some("Set".into()),
+                count: Some("2".into()),
+                level: Some("QA2".into()),
+                sort_order: 1,
+                enabled: true,
+            },
+            DqMaterialRule {
+                item_id: "dq-00002".into(),
+                catr_name: "/ACP1000-LED-300".into(),
+                stander_num: Some("2".into()),
+                code: Some("CFL00002".into()),
+                name: Some("用于桥架的加强半圆头方颈螺栓,M8×25".into()),
+                desc: Some("BoltM8×25".into()),
+                unit: Some("套".into()),
+                unit_en: Some("Set".into()),
+                count: Some("8".into()),
+                level: Some("QA2".into()),
+                sort_order: 2,
+                enabled: true,
+            },
+            DqMaterialRule {
+                item_id: "dq-00003".into(),
+                catr_name: "/ACP1000-LED-300".into(),
+                stander_num: Some("2".into()),
+                code: Some("CFL00003".into()),
+                name: Some("用于连接板的螺栓,M10×30".into()),
+                desc: Some("BoltM10×30".into()),
+                unit: Some("套".into()),
+                unit_en: Some("Set".into()),
+                count: Some("RPRO TLEN /450".into()),
+                level: Some("QA2".into()),
+                sort_order: 3,
+                enabled: true,
+            },
+            DqMaterialRule {
+                item_id: "dq-00004".into(),
+                catr_name: "/ACP1000-ELEC-MGB-300X300X10".into(),
+                stander_num: Some("3".into()),
+                code: None,
+                name: Some("锚固板,400×400×10".into()),
+                desc: Some("AnchorPlate".into()),
+                unit: Some("件".into()),
+                unit_en: Some("Piece".into()),
+                count: Some("1".into()),
+                level: Some("QA2".into()),
+                sort_order: 4,
+                enabled: true,
+            },
+        ];
         let set_id = "default-excel-bootstrap".to_string();
         let mut bundle = RuleBundle {
             meta: RuleSetMeta {
                 id: set_id.clone(),
                 name: "默认布置密码本(引导)".into(),
-                description: "Mock seeded codebook and DN table".into(),
+                description: "Mock seeded codebook, DN and DQ material table".into(),
                 status: RuleSetStatus::Active,
                 revision: 1,
                 checksum_sha256: String::new(),
@@ -520,10 +600,12 @@ impl MockMetaRulesState {
                 source_filename: Some("布置密码本-新元数据标准映射.xlsx".into()),
                 updated_by: "bootstrap".into(),
                 updated_at: now.clone(),
+                dq_material_seeded: true,
             },
             classes,
             attrs,
             nominal_diameters,
+            dq_materials,
         };
         bundle.meta.checksum_sha256 = compute_checksum(&bundle);
         let rev = MockRevision {
@@ -593,6 +675,7 @@ impl MockMetaRulesState {
                 class_count: e.bundle.classes.len(),
                 attr_count: e.bundle.attrs.len(),
                 dn_count: e.bundle.nominal_diameters.len(),
+                dq_material_count: e.bundle.dq_materials.len(),
                 is_bound: bound_id == Some(e.bundle.meta.id.as_str()),
             })
             .collect();
@@ -610,6 +693,7 @@ fn compute_checksum(bundle: &RuleBundle) -> String {
         "classes": &bundle.classes,
         "attrs": &bundle.attrs,
         "nominalDiameters": &bundle.nominal_diameters,
+        "dqMaterials": &bundle.dq_materials,
     });
     let bytes = serde_json::to_vec(&payload).unwrap_or_default();
     let digest = Sha256::digest(&bytes);
@@ -711,6 +795,23 @@ struct MockImportBundleInput {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct MockUpsertDqMaterialInput {
+    catr_name: String,
+    stander_num: Option<String>,
+    code: Option<String>,
+    name: Option<String>,
+    desc: Option<String>,
+    unit: Option<String>,
+    unit_en: Option<String>,
+    count: Option<String>,
+    level: Option<String>,
+    sort_order: Option<u32>,
+    enabled: Option<bool>,
+    expected_revision: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct MockRollbackInput {
     target_revision: u64,
     expected_revision: Option<u64>,
@@ -790,11 +891,10 @@ fn finalize_dn_pairs(pairs: Vec<(String, String)>, skipped_rows: Vec<ImportRowIs
     Ok((
         rules,
         ImportPreviewReport {
-            class_count: 0,
-            attr_count: 0,
             dn_count,
             skipped_rows,
             warnings,
+            ..Default::default()
         },
     ))
 }
@@ -872,7 +972,6 @@ fn mock_preview_excel_bytes(bytes: &[u8]) -> Result<ImportPreviewReport, Respons
     Ok(ImportPreviewReport {
         class_count: 4,
         attr_count: 6,
-        dn_count: 0,
         skipped_rows: vec![ImportRowIssue {
             sheet: Some("PARTF".into()),
             row_number: 583,
@@ -885,6 +984,36 @@ fn mock_preview_excel_bytes(bytes: &[u8]) -> Result<ImportPreviewReport, Respons
             kind: ImportIssueKind::NormalizedClassConflict,
             detail: detail_warning,
         }],
+        ..Default::default()
+    })
+}
+
+fn mock_preview_dq_material_bytes(bytes: &[u8]) -> Result<ImportPreviewReport, Response> {
+    if bytes.is_empty() {
+        return Err(err(422, "validation_error", "上传的电气大宗材料文件为空"));
+    }
+    if !bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) && !bytes.starts_with(b"PK") {
+        return Err(err(422, "validation_error", "电气大宗材料文件必须是有效的 .xls 或 .xlsx 格式"));
+    }
+    Ok(ImportPreviewReport {
+        dq_material_count: 4,
+        dq_empty_code_count: 1,
+        dq_expr_count_rows: 1,
+        warnings: vec![
+            ImportRowIssue {
+                sheet: Some("电气专业大宗材料属性对应关系表".into()),
+                row_number: 5,
+                kind: ImportIssueKind::EmptyMaterialCode,
+                detail: "元件等级 '/ACP1000-ELEC-MGB-300X300X10' 物项代码为空".into(),
+            },
+            ImportRowIssue {
+                sheet: Some("电气专业大宗材料属性对应关系表".into()),
+                row_number: 0,
+                kind: ImportIssueKind::ExpressionCountFallback,
+                detail: "共 1 行的数量字段为非纯数字表达式，在线发布按默认数量 1 处理".into(),
+            },
+        ],
+        ..Default::default()
     })
 }
 
@@ -933,7 +1062,7 @@ fn mock_handle_state(state: &mut MockMetaRulesState, operator: &str, req: &Reque
             state.next_seq += 1;
             let id = format!("rule-set-{}", state.next_seq);
             let now = timefmt::now_iso();
-            let (classes, attrs, nominal_diameters, source_kind) = if let Some(src_id) = input.clone_from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let (classes, attrs, nominal_diameters, dq_materials, source_kind) = if let Some(src_id) = input.clone_from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 let Some(src) = state.sets.get(src_id) else {
                     return err(404, code::NOT_FOUND, format!("源规则库不存在: {src_id}"));
                 };
@@ -941,10 +1070,11 @@ fn mock_handle_state(state: &mut MockMetaRulesState, operator: &str, req: &Reque
                     src.bundle.classes.clone(),
                     src.bundle.attrs.clone(),
                     src.bundle.nominal_diameters.clone(),
+                    src.bundle.dq_materials.clone(),
                     RuleSourceKind::Cloned,
                 )
             } else {
-                (Vec::new(), Vec::new(), Vec::new(), RuleSourceKind::Manual)
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), RuleSourceKind::Manual)
             };
             let mut bundle = RuleBundle {
                 meta: RuleSetMeta {
@@ -958,10 +1088,12 @@ fn mock_handle_state(state: &mut MockMetaRulesState, operator: &str, req: &Reque
                     source_filename: None,
                     updated_by: operator.clone(),
                     updated_at: now.clone(),
+                    dq_material_seeded: true,
                 },
                 classes,
                 attrs,
                 nominal_diameters,
+                dq_materials,
             };
             bundle.meta.checksum_sha256 = compute_checksum(&bundle);
             let meta = bundle.meta.clone();
@@ -1000,6 +1132,7 @@ fn mock_handle_state(state: &mut MockMetaRulesState, operator: &str, req: &Reque
             bundle.meta.revision = 1;
             bundle.meta.updated_by = operator.clone();
             bundle.meta.updated_at = now.clone();
+            bundle.meta.dq_material_seeded = true;
             bundle.meta.checksum_sha256 = compute_checksum(&bundle);
             let meta = bundle.meta.clone();
             let rev = MockRevision {
@@ -1365,6 +1498,126 @@ fn mock_handle_state(state: &mut MockMetaRulesState, operator: &str, req: &Reque
             MockMetaRulesState::bump_revision(entry, "delete_dn", &format!("删除公称直径 {dn_in}"), &operator, &mut state.binding, &mut state.active_loaded_at);
             json_ok(200, &entry.bundle.meta)
         }
+        RouteKind::ListDqMaterials => {
+            let id = match find_set_id(route.set_id) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let q = req.query("q").unwrap_or("").trim().to_lowercase();
+            let page = req.query("page").and_then(|s| s.parse::<usize>().ok()).unwrap_or(1).max(1);
+            let limit = req.query("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(50).clamp(1, 500);
+            let entry = &state.sets[&id];
+            let mut filtered: Vec<DqMaterialRule> = entry
+                .bundle
+                .dq_materials
+                .iter()
+                .filter(|r| {
+                    if q.is_empty() {
+                        return true;
+                    }
+                    let hit = |opt: &Option<String>| opt.as_deref().is_some_and(|s| s.to_lowercase().contains(&q));
+                    r.item_id.to_lowercase().contains(&q)
+                        || r.catr_name.to_lowercase().contains(&q)
+                        || hit(&r.code)
+                        || hit(&r.name)
+                        || hit(&r.desc)
+                        || hit(&r.stander_num)
+                        || hit(&r.level)
+                })
+                .cloned()
+                .collect();
+            filtered.sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then_with(|| a.item_id.cmp(&b.item_id)));
+            let total = filtered.len();
+            let start = (page - 1).saturating_mul(limit);
+            let items = if start < total { filtered[start..(start + limit).min(total)].to_vec() } else { Vec::new() };
+            json_ok(
+                200,
+                &DqMaterialListReply {
+                    rule_set_id: id,
+                    revision: entry.bundle.meta.revision,
+                    total,
+                    page,
+                    limit,
+                    items,
+                },
+            )
+        }
+        RouteKind::UpsertDqMaterial => {
+            let id = match find_set_id(route.set_id) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let item_id = match decode_seg(route.item_id.unwrap_or_default()) {
+                Ok(v) => v.trim().to_string(),
+                Err(r) => return r,
+            };
+            let input: MockUpsertDqMaterialInput = match parse_json_body(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let catr_name = input.catr_name.trim().to_string();
+            if item_id.is_empty() || catr_name.is_empty() {
+                return err(422, "validation_error", "电气材料主键与元件等级名称不能为空");
+            }
+            let entry = state.sets.get_mut(&id).unwrap();
+            if let Err(r) = check_expected_rev(entry.bundle.meta.revision, input.expected_revision) {
+                return r;
+            }
+            let clean_opt = |opt: Option<String>| opt.and_then(|s| (!s.trim().is_empty()).then(|| s.trim().to_string()));
+            let existing_pos = entry.bundle.dq_materials.iter().position(|r| r.item_id == item_id);
+            let next_order = input.sort_order.unwrap_or_else(|| {
+                if let Some(pos) = existing_pos {
+                    entry.bundle.dq_materials[pos].sort_order
+                } else {
+                    entry.bundle.dq_materials.iter().map(|r| r.sort_order.saturating_add(1)).max().unwrap_or(1)
+                }
+            });
+            let rule = DqMaterialRule {
+                item_id: item_id.clone(),
+                catr_name: catr_name.clone(),
+                stander_num: clean_opt(input.stander_num),
+                code: clean_opt(input.code),
+                name: clean_opt(input.name),
+                desc: clean_opt(input.desc),
+                unit: clean_opt(input.unit),
+                unit_en: clean_opt(input.unit_en),
+                count: clean_opt(input.count),
+                level: clean_opt(input.level),
+                sort_order: next_order,
+                enabled: input.enabled.unwrap_or(true),
+            };
+            if let Some(pos) = existing_pos {
+                entry.bundle.dq_materials[pos] = rule;
+            } else {
+                entry.bundle.dq_materials.push(rule);
+            }
+            entry.bundle.meta.dq_material_seeded = true;
+            MockMetaRulesState::bump_revision(entry, "upsert_dq_material", &format!("更新电气材料 {item_id}"), &operator, &mut state.binding, &mut state.active_loaded_at);
+            json_ok(200, &entry.bundle.meta)
+        }
+        RouteKind::DeleteDqMaterial => {
+            let id = match find_set_id(route.set_id) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let item_id = match decode_seg(route.item_id.unwrap_or_default()) {
+                Ok(v) => v.trim().to_string(),
+                Err(r) => return r,
+            };
+            let exp = req.query("expected_revision").and_then(|s| s.parse::<u64>().ok());
+            let entry = state.sets.get_mut(&id).unwrap();
+            if let Err(r) = check_expected_rev(entry.bundle.meta.revision, exp) {
+                return r;
+            }
+            let before = entry.bundle.dq_materials.len();
+            entry.bundle.dq_materials.retain(|r| r.item_id != item_id);
+            if entry.bundle.dq_materials.len() == before {
+                return err(404, code::NOT_FOUND, format!("电气大宗材料不存在: {item_id}"));
+            }
+            entry.bundle.meta.dq_material_seeded = true;
+            MockMetaRulesState::bump_revision(entry, "delete_dq_material", &format!("删除电气材料 {item_id}"), &operator, &mut state.binding, &mut state.active_loaded_at);
+            json_ok(200, &entry.bundle.meta)
+        }
         RouteKind::ImportExcel => {
             let id = match find_set_id(route.set_id) {
                 Ok(v) => v,
@@ -1441,6 +1694,39 @@ fn mock_handle_state(state: &mut MockMetaRulesState, operator: &str, req: &Reque
             MockMetaRulesState::bump_revision(entry, "import_dn", "导入公称直径对照表", &operator, &mut state.binding, &mut state.active_loaded_at);
             json_ok(200, &json!({ "mode": "apply", "meta": entry.bundle.meta, "report": report }))
         }
+        RouteKind::ImportDqMaterial => {
+            let id = match find_set_id(route.set_id) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let mode = req.query("mode").unwrap_or("preview");
+            let report = match mock_preview_dq_material_bytes(&req.body) {
+                Ok(r) => r,
+                Err(r) => return r,
+            };
+            if mode == "preview" {
+                return json_ok(200, &json!({ "mode": "preview", "report": report }));
+            }
+            if mode != "apply" {
+                return err(400, "invalid_mode", "mode must be preview or apply");
+            }
+            let exp = req.query("expected_revision").and_then(|s| s.parse::<u64>().ok());
+            let strategy = parse_strategy(req);
+            let filename = req.query("filename").map(str::to_string);
+            let entry = state.sets.get_mut(&id).unwrap();
+            if let Err(r) = check_expected_rev(entry.bundle.meta.revision, exp) {
+                return r;
+            }
+            entry.bundle.meta.dq_material_seeded = true;
+            if let Some(f) = filename {
+                entry.bundle.meta.source_filename = Some(f);
+            }
+            if matches!(strategy, ImportStrategy::Replace) && entry.bundle.dq_materials.is_empty() {
+                entry.bundle.dq_materials = MockMetaRulesState::seeded().sets["default-excel-bootstrap"].bundle.dq_materials.clone();
+            }
+            MockMetaRulesState::bump_revision(entry, "import_dq_material", "Mock 导入电气大宗材料表", &operator, &mut state.binding, &mut state.active_loaded_at);
+            json_ok(200, &json!({ "mode": "apply", "meta": entry.bundle.meta, "report": report }))
+        }
         RouteKind::ExportBundle => {
             let id = match find_set_id(route.set_id) {
                 Ok(v) => v,
@@ -1476,6 +1762,7 @@ fn mock_handle_state(state: &mut MockMetaRulesState, operator: &str, req: &Reque
             entry.bundle.classes = target.bundle.classes;
             entry.bundle.attrs = target.bundle.attrs;
             entry.bundle.nominal_diameters = target.bundle.nominal_diameters;
+            entry.bundle.dq_materials = target.bundle.dq_materials;
             MockMetaRulesState::bump_revision(entry, "rollback", &format!("回滚到 rev {}", input.target_revision), &operator, &mut state.binding, &mut state.active_loaded_at);
             json_ok(200, &entry.bundle.meta)
         }
@@ -1593,6 +1880,59 @@ mod tests {
         assert!(!dn_rules[2].prefer_reverse);
         assert_eq!(dn_rep.warnings.len(), 1);
         assert!(parse_dn_text(b"DNin 1/2 2\nDNmm 15\n").is_err());
+    }
+
+    #[test]
+    fn mock_dq_material_crud_search_import_and_rollback() {
+        assert_eq!(http::body_limit_for("/v1/meta-rules/sets/s1/import-dq-material"), http::MAX_META_DQ_EXCEL_BODY);
+        assert_eq!(http::body_limit_for("/v1/sites/Alpha/meta-rules/sets/s1/import-dq-material"), http::MAX_META_DQ_EXCEL_BODY);
+
+        let mut s = MockMetaRulesState::seeded();
+        assert_eq!(s.state_reply().rule_sets[0].dq_material_count, 4);
+
+        let list_req = mock_req("GET", "/v1/meta-rules/sets/default-excel-bootstrap/dq-materials", vec![("q", "CFL00002")], vec![]);
+        let segs_l: Vec<&str> = list_req.path.trim_end_matches('/').split('/').filter(|x| !x.is_empty()).collect();
+        let resp_l = mock_handle_state(&mut s, "tester", &list_req, &match_route("GET", &segs_l).unwrap());
+        assert_eq!(resp_l.status, 200);
+        let reply: DqMaterialListReply = serde_json::from_slice(&resp_l.body).unwrap();
+        assert_eq!(reply.total, 1);
+        assert_eq!(reply.items[0].item_id, "dq-00002");
+
+        // 新增与乐观锁更新
+        let put_req = mock_req(
+            "PUT",
+            "/v1/meta-rules/sets/default-excel-bootstrap/dq-materials/dq-00001",
+            vec![],
+            serde_json::to_vec(&json!({ "catrName": "/ACP1000-LS-1-2", "code": "CFL-MOCK-NEW", "expectedRevision": 1 })).unwrap(),
+        );
+        let segs_p: Vec<&str> = put_req.path.trim_end_matches('/').split('/').filter(|x| !x.is_empty()).collect();
+        let resp_p = mock_handle_state(&mut s, "tester", &put_req, &match_route("PUT", &segs_p).unwrap());
+        assert_eq!(resp_p.status, 200);
+        assert_eq!(s.sets["default-excel-bootstrap"].bundle.dq_materials[0].code.as_deref(), Some("CFL-MOCK-NEW"));
+
+        let del_req = mock_req("DELETE", "/v1/meta-rules/sets/default-excel-bootstrap/dq-materials/dq-00001", vec![("expected_revision", "2")], vec![]);
+        let segs_d: Vec<&str> = del_req.path.trim_end_matches('/').split('/').filter(|x| !x.is_empty()).collect();
+        assert_eq!(mock_handle_state(&mut s, "tester", &del_req, &match_route("DELETE", &segs_d).unwrap()).status, 200);
+        assert_eq!(s.sets["default-excel-bootstrap"].bundle.dq_materials.len(), 3);
+
+        // 回滚恢复 dq_materials
+        let rb_req = mock_req("POST", "/v1/meta-rules/sets/default-excel-bootstrap/rollback", vec![], br#"{"targetRevision":1,"expectedRevision":3}"#.to_vec());
+        let segs_r: Vec<&str> = rb_req.path.trim_end_matches('/').split('/').filter(|x| !x.is_empty()).collect();
+        assert_eq!(mock_handle_state(&mut s, "tester", &rb_req, &match_route("POST", &segs_r).unwrap()).status, 200);
+        assert_eq!(s.sets["default-excel-bootstrap"].bundle.dq_materials.len(), 4);
+        assert_eq!(s.sets["default-excel-bootstrap"].bundle.dq_materials[0].code.as_deref(), Some("CFL00005"));
+
+        // 导入 .xls/.xlsx 魔数校验与预览
+        let imp_bad = mock_req("PUT", "/v1/meta-rules/sets/default-excel-bootstrap/import-dq-material", vec![("mode", "preview")], b"bad".to_vec());
+        let segs_i: Vec<&str> = imp_bad.path.trim_end_matches('/').split('/').filter(|x| !x.is_empty()).collect();
+        let route_i = match_route("PUT", &segs_i).unwrap();
+        assert_eq!(mock_handle_state(&mut s, "tester", &imp_bad, &route_i).status, 422);
+
+        let imp_ok = mock_req("PUT", "/v1/meta-rules/sets/default-excel-bootstrap/import-dq-material", vec![("mode", "preview")], vec![0xD0, 0xCF, 0x11, 0xE0, 0, 0]);
+        let resp_ok = mock_handle_state(&mut s, "tester", &imp_ok, &route_i);
+        assert_eq!(resp_ok.status, 200);
+        let parsed: Value = serde_json::from_slice(&resp_ok.body).unwrap();
+        assert_eq!(parsed["report"]["dqMaterialCount"], 4);
     }
 
     #[tokio::test]
