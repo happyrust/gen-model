@@ -17,10 +17,12 @@
 //!
 //! 1. 生成输入缓存整份放掉（`e3d_model_service::forget_all_generation_inputs`）。还握着它的调用方照旧用完；
 //!    下一次生成从文件重开（产物逐字不变，与 ADR-084 按库数逐出同一口径）。
-//! 2. overlay 收到 [`IDLE_OVERLAY_ROOTS_ENV`] 根（缺省 `0` = 不动）。只逐已经落库、与回执逐字相符的根
+//! 2. 内核运算复用记着的结果全部放掉（`e3d_model::csg::forget_memo`；它自己的上限是 50 万个三角形，约 100 MB）。
+//!    之后的运算照常现算、现记，产物不变。
+//! 3. overlay 收到 [`IDLE_OVERLAY_ROOTS_ENV`] 根（缺省 `0` = 不动）。只逐已经落库、与回执逐字相符的根
 //!    （`ModelMemoryStore::enforce_root_limit`，与 d-149 那道闸同一个候选集），逐出之后页面读它走库上冷读。
 //!    缺省不动：overlay 是页面看模型快的原因，一根约 14 KB，量级比元素缓存小一个数量级。
-//! 3. 让分配器把空出来的页还给系统（[`return_freed_memory_to_system`]）。
+//! 4. 让分配器把空出来的页还给系统（[`return_freed_memory_to_system`]）。
 //!
 //! # 与 ADR-082 / ADR-084 的关系
 //!
@@ -92,6 +94,9 @@ pub struct IdleRelease {
     /// 这几份的元素缓存里有多少条解析记录、估算多少字节（放之前量的）。
     pub element_cache_entries: usize,
     pub element_cache_bytes: usize,
+    /// 内核运算复用（e3d-model `csg::memo`）放掉了几个记着的结果、合计多少个三角形（放之前量的）。
+    pub csg_memo_results: usize,
+    pub csg_memo_triangles: usize,
     /// overlay 逐出了几根（没让动就是 0）。
     pub overlay_roots_evicted: usize,
     /// 进程私有内存：放之前、放之后（MB；平台读不到时是 0）。
@@ -292,6 +297,8 @@ fn release(idle: Duration, peak_commit: usize, overlay_roots: usize) -> IdleRele
     let started = Instant::now();
     let commit_before = commit_bytes();
     let inputs = crate::fast_model::e3d_model_service::forget_all_generation_inputs();
+    let csg_memo = e3d_model::csg::memo_stats();
+    e3d_model::csg::forget_memo();
     let overlay_roots_evicted = if overlay_roots > 0 && crate::options::store_mode().is_durable() {
         crate::fast_model::model_memory_store::ModelMemoryStore::global()
             .enforce_root_limit(overlay_roots, crate::options::room_membership())
@@ -307,6 +314,8 @@ fn release(idle: Duration, peak_commit: usize, overlay_roots: usize) -> IdleRele
         generation_inputs: inputs.inputs,
         element_cache_entries: inputs.parsed_entries,
         element_cache_bytes: inputs.approx_bytes,
+        csg_memo_results: csg_memo.kept,
+        csg_memo_triangles: csg_memo.kept_triangles,
         overlay_roots_evicted,
         commit_before_mb: (commit_before >> 20) as u64,
         commit_after_mb: (commit_after >> 20) as u64,
@@ -443,8 +452,8 @@ mod tests {
     }
 
     /// 源码钉：每次取生成输入都先记一笔「用到了」（命中缓存也算——保护的正是「最近在生成」这份热度）；
-    /// 释放走的是整份放掉生成输入、按给定根数收 overlay、再让分配器退页这三步，次序不能反
-    /// （先退页再放缓存，等于没退）。
+    /// 释放走的是整份放掉生成输入、放掉内核运算复用记着的结果、按给定根数收 overlay、再让分配器退页这四步，
+    /// 次序不能反（先退页再放缓存，等于没退）。
     #[test]
     fn every_generation_notes_its_use_and_the_release_drops_before_it_compacts() {
         let service = include_str!("e3d_model_service.rs").replace("\r\n", "\n");
@@ -472,11 +481,17 @@ mod tests {
         let forget = release
             .find("forget_all_generation_inputs()")
             .expect("放掉生成输入");
+        let memo = release
+            .find("e3d_model::csg::forget_memo();")
+            .expect("放掉内核运算复用");
         let overlay = release.find(".enforce_root_limit(").expect("收 overlay");
         let compact = release
             .find("return_freed_memory_to_system();")
             .expect("退页");
-        assert!(forget < overlay && overlay < compact, "{release}");
+        assert!(
+            forget < memo && memo < overlay && overlay < compact,
+            "{release}"
+        );
         assert!(
             release.contains("overlay_roots > 0 && crate::options::store_mode().is_durable()"),
             "不让动、或者 overlay 是唯一一份（内嵌库）时不收"
