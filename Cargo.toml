@@ -1,6 +1,6 @@
 [package]
 name = "aios-database"
-version = "0.1.57"
+version = "0.1.58"
 edition = "2024"
 description = "AVEVA E3D incremental parsing and geometry service"
 build = "build.rs"
@@ -168,7 +168,7 @@ parry3d = { git = "https://gitee.com/happydpc/parry.git", package = "parry3d", f
     "rkyv",
 ] }
 parry2d = { git = "https://gitee.com/happydpc/parry.git", package = "parry2d" }
-aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "2a96a2f32c2ef2e1fa8c135127c76bccfa090102", default-features = false }
+aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "d2b63ed74cda48f2065c6a2901249128d7b19db0", default-features = false }
 # Bevy 用 crates.io 的正式版（以前是 gitee.com/happydpc/bevy 的 fork），版本与 aios_core 里的声明一致。
 bevy_transform = { version = "0.20.1" }
 bevy_reflect = { version = "0.20.1" }
