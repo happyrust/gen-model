@@ -129,7 +129,7 @@ pub async fn init_inst_relate_indices() -> anyhow::Result<()> {
 }
 
 /// 实例边表索引的唯一事实来源：生产启动（[`init_inst_relate_indices`]）与
-/// 暂存库建库（`staging::lifecycle::init_staging_schema`）用同一组语句。
+/// 测试建库（`table_parity::init_schema_on`）用同一组语句。
 ///
 /// `anc`（RefU64 打包祖先链，数组列）与 `dbnum` 服务层级查询优化
 /// （`docs/plans/2026-08-07-inst-relate-anc-u64-hierarchy-query-plan.md`）：
@@ -140,7 +140,7 @@ pub async fn init_inst_relate_indices() -> anyhow::Result<()> {
 /// zone_refno 索引的**两个历史名字**——`idx_inst_relate_zone_refno`（本仓
 /// F1 修复后建的）与 `inst_relate_zone_refno_index`（plant-ui rs-core
 /// `define_pe_index` 历史上建的，AMS 实库两者并存实测在案）。旧库有、
-/// 新库/暂存库没有——`IF EXISTS` 各种情况都是安全 no-op，含表尚不存在的
+/// 新库 / 测试 `mem://` 库没有——`IF EXISTS` 各种情况都是安全 no-op，含表尚不存在的
 /// 全新库，2.1.4 双引擎语义由双跑套件钉住。
 ///
 /// 末两行是**交付删除记录**表 `datacenter_delete`（plan

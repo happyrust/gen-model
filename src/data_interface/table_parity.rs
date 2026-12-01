@@ -3,8 +3,8 @@
 //! 从 `staging/parity.rs`（kv-mem 暂存黄金等价 harness）抽出来的那一半**与暂存无关**：
 //! 任何「两个引擎 / 两条路径 / 两次执行的终态是否逐表相等」的对拍都用它——
 //! 直写版崩溃重放对拍（`direct_window_replay_parity`，spec 035 T171）、fork↔mem 一致性
-//! 套件、以及 P3 之后把 `mem://` 当载体的单测。暂存目录随 ADR-056 P3 整体删除时，
-//! 这里一行不动（T171 的「P3 删 parity.rs 时不丢」）。
+//! 套件、以及 P3 之后把 `mem://` 当载体的单测。暂存目录已随 ADR-056 P3 整体删除，
+//! 这里原样保留（T171 的「P3 删 parity.rs 时不丢」）。
 //!
 //! 两条口径纪律：
 //! - **控制面白名单**（[`CONTROL_PLANE_TABLES`]）只用于「中途 diff」——水位、写入标记、
@@ -41,8 +41,8 @@ pub async fn fresh_mem_db(ns: &str, db: &str) -> anyhow::Result<Surreal<Any>> {
 }
 
 /// 在给定实例上装**生产启动序列同一套** DEFINE（`run_cli` 的 schema 段）。
-/// 单一事实来源：fork↔mem 一致性套件排练的就是这个函数，暂存库建库
-/// （`staging::lifecycle::init_staging_schema`）也只是委托到这里。
+/// 单一事实来源：fork↔mem 一致性套件与 `mem://` 单测排练的都是这个函数
+/// （原 `staging::lifecycle::init_staging_schema` 委托已随 `staging/` 目录删除）。
 ///
 /// 继承的既有行为（见 `docs/2026-08-05_fork-surreal-compat-findings.md`）：
 /// `define_common_functions` 静默吞逐语句错误（全新库上 REMOVE 不存在的函数）；

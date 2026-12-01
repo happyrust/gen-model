@@ -1,7 +1,7 @@
 //! 数据面事务切块上限（`docs/plans/2026-09-06-rocksdb-batch-write-and-cata-dependency-plan.md` §3 D3）。
 //!
-//! 此前 `dbnum_stats` 借的是 `staging::executor` 的三个常量（64 KiB / 250 行 / 100 元素）——那是
-//! 暂存期 `mem://` 的口径，而且寄居在 spec 035 P3 要删的目录里。模型侧在同一台 ws + rocksdb 上
+//! 此前 `dbnum_stats` 借的是已随 spec 035 P3 删除的 `staging/executor.rs` 的三个常量
+//! （64 KiB / 250 行 / 100 元素）——那是暂存期 `mem://` 的口径。模型侧在同一台 ws + rocksdb 上
 //! 「渲染 > 2 MiB 劈半、单块 ≤ 8 MiB」已被 7997 真库验证（模型侧后来收成「一根一笔、超上限
 //! 就整根失败」，那套切块退役了，但这个量级的结论照旧成立），
 //! ADR-017 记录的事故是整窗口**单事务**（几十 MiB），不是 2 MiB 级。数据面按同一量级重定：

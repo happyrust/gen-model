@@ -325,7 +325,7 @@ pub mod task_change_list;
 /// 交付单元开工前 / 收尾后的几何快照（单元回执的 `geometry_before` / `geometry_after` / `geometry_diff`，计划 2026-10-24 W4）。
 pub mod unit_geometry_snapshot;
 
-/// 持久层逐表对拍与「mem:// 实例 + 生产 schema」的中性载体（与暂存无关，P3 不删）。
+/// 持久层逐表对拍与「mem:// 实例 + 生产 schema」的中性载体（与暂存无关，`staging/` 已随 P3 删除）。
 pub mod table_parity;
 
 /// 直写版崩溃重放对拍（ADR-056 实施约束 3 / spec 035 T171）：窗口语句批中途中止 →
@@ -336,8 +336,6 @@ mod direct_window_replay_parity;
 /// 删除投影的现行契约：统一删除入口接手前后都要成立。
 #[cfg(test)]
 mod projection_removal_contract;
-
-pub mod staging;
 
 /// 写语句的校验和估行。原来是 `staging/replay_safe.rs`，暂存窗口退役后搬出来。
 pub mod statement_check;

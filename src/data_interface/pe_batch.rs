@@ -7,8 +7,8 @@
 
 use surrealdb::{Surreal, engine::any::Any};
 
-/// 切块上限统一从 `tx_limits` 取（plan 2026-09-06 §3 D3）：此前借的是 `staging::executor`
-/// 的暂存期常量（64 KiB / 250 行 / 100 元素），那是 `mem://` 的口径。
+/// 切块上限统一从 `tx_limits` 取（plan 2026-09-06 §3 D3）：此前借的是已退役
+/// `staging/executor.rs` 的暂存期常量（64 KiB / 250 行 / 100 元素），那是 `mem://` 的口径。
 fn batch_elements() -> usize {
     super::tx_limits::data_tx_limits().elements.max(1)
 }

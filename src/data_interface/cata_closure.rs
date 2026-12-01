@@ -11,12 +11,12 @@
 //!   它今天的生产调用方是 `cata_dependency`（ADR-064 D5：每批 DESI 写回前按目录链属性播种，
 //!   `precise()` 容器白名单，只收 CATA）。
 //!
-//! Phase 3 的惰性兜底 `ensure_cata_refnos_parsed` 只剩 `staging::preload`（spec 035 P3 待拆）引用，
-//! 落库也走 `cata_dependency`（`element_batch` `Fresh`、`pe.dependency = true`）。**2026-09-07 随
-//! ADR-064 Q2 一并退役、已删除**：`cata_ref_rev` 补偿队列、根子树播种 `collect_design_subtree_outbound` /
-//! `run_cata_closure_pass_for_refnos` / `ensure_cata_parsed_for_roots`、resolve 层 `try_lazy_cata_fallback`、
-//! 依赖缓存 `CataDepCache` / `preload_cata_for_roots`、env 开关 `AIOS_CATA_CLOSURE_MODE`、
-//! 开/关几何冒烟 `geo_smoke_digest`（`bin/cata_smoke`）。目录行进库只有 `cata_dependency` 一个出口。
+//! Phase 3 的惰性兜底 `ensure_cata_refnos_parsed` 已随 `staging/` 目录（spec 035 P3）删除。
+//! **2026-09-07 随 ADR-064 Q2 一并退役、已删除**：`cata_ref_rev` 补偿队列、根子树播种
+//! `collect_design_subtree_outbound` / `run_cata_closure_pass_for_refnos` / `ensure_cata_parsed_for_roots`、
+//! resolve 层 `try_lazy_cata_fallback`、依赖缓存 `CataDepCache` / `preload_cata_for_roots`、
+//! env 开关 `AIOS_CATA_CLOSURE_MODE`、开/关几何冒烟 `geo_smoke_digest`（`bin/cata_smoke`）。
+//! 目录行进库只有 `cata_dependency` 一个出口。
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1823,83 +1823,6 @@ pub(crate) fn render_pe_owner_replace(op: &str, children: &[RefU64]) -> anyhow::
     Ok(wrap_in_transaction(&statements).expect("owner 替换至少有一条删除语句"))
 }
 
-/// 惰性兜底全局互斥：并发 miss 串行化，避免重复解析同一批元素（落库 INSERT IGNORE 幂等）。
-static LAZY_CATA_FALLBACK_LOCK: Lazy<TokioMutex<()>> = Lazy::new(|| TokioMutex::new(()));
-
-/// 惰性兜底结果统计。
-#[derive(Debug, Default, Clone)]
-pub struct LazyFallbackOutcome {
-    pub parsed: usize,
-    pub missing: usize,
-}
-
-/// 运行期惰性兜底：对未解析的 CATA refno 跑**小闭包**并即时落库
-/// （`pe` + `<NOUN>` + `ATT_UDA` + `pe_owner`），使随后 `get_named_attmap` 透明命中。
-///
-/// **落库走 `cata_dependency` 那一条路**（ADR-064 Q2，2026-09-07）：同一个闭包配置（`precise()`
-/// 容器白名单、db_type 只收 CATA）、同一个渲染器（`element_batch` `Fresh`，`pe.dependency = true`）、
-/// 同一份目录版本前移刷新（D7：先 `Replace` 再 `Fresh`）与 `cata_dependency_state`。此前这里
-/// 逐元素 `UPSERT … CONTENT`：对拍 oracle 修好 `on_demand_db` 的库类型字之后，这条路在真库上第一次
-/// 真的写进了行——`CONTENT` 会把 P4 落的 `dependency = true` 整行抹掉（P5 前移刷新与 `/dbnums`
-/// 从此认不出这些行），`precise()` 原样跑还会把回指到别的 DESI 库的元素一并写进去。
-///
-/// 同日 `cata_ref_rev` 补偿队列、resolve 层 `try_lazy_cata_fallback`、根子树预解析
-/// `ensure_cata_parsed_for_roots` / `preload_cata_for_roots` 与依赖缓存 `CataDepCache` 一并退役，
-/// 生产路径上没有人再走到这里；留下它只因 `staging::preload`（spec 035 P3 待拆）还引用。
-///
-/// 调用方约定：命中「pe 缺失」再调用（如 `get_named_attmap` 失败路径），成功后重试原查询。
-pub async fn ensure_cata_refnos_parsed(
-    project: &str,
-    seeds: &[RefU64],
-) -> anyhow::Result<LazyFallbackOutcome> {
-    if seeds.is_empty() {
-        return Ok(LazyFallbackOutcome::default());
-    }
-    let _guard = LAZY_CATA_FALLBACK_LOCK.lock().await;
-
-    // 1. 定位器（内存，复用 dbnum_watermark + ref0 缓存）。
-    let locator = InMemoryCataLocator::build_for_project(project).await?;
-
-    // 2. 小闭包 → 行（与三个写入点同一条闭包路，只收 CATA）。
-    let seeds: BTreeSet<RefU64> = seeds.iter().copied().collect();
-    let rows = super::cata_dependency::resolve_catalogue_rows_with(&locator, &seeds).await?;
-    for (dbnum, elements) in &rows.by_dbnum {
-        crate::data_interface::batch_worker::note_dependency_location(
-            "dependency_write",
-            Some(*dbnum),
-            locator
-                .file_of(*dbnum)
-                .map(|(_, path)| path.display().to_string()),
-            elements.len() as u64,
-        );
-    }
-
-    // 3. 落库：目录行只有这一个出口（`Fresh` 命中即零成本；文件前移的先 Replace 刷新）。
-    let report = super::cata_dependency::persist_resolved_rows(project, &rows).await?;
-    crate::data_interface::batch_worker::note_dependency_progress(
-        "dependency_write",
-        None,
-        None,
-        rows.elements() as u64,
-        report.elements as u64,
-        report.missing as u64,
-    );
-
-    log::info!(
-        "[cata_closure] 惰性兜底完成: seeds={} parsed={} missing={} rounds={} 目录库={} 事务={}",
-        seeds.len(),
-        report.elements,
-        rows.manifest.missing,
-        rows.manifest.rounds,
-        report.dbnums.len(),
-        report.transactions
-    );
-    Ok(LazyFallbackOutcome {
-        parsed: report.elements,
-        missing: rows.manifest.missing,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1916,34 +1839,11 @@ mod tests {
         assert!(!should_eager_index_identity(8191, "DICT", &selected_cata));
     }
 
+    /// ADR-064 Q2：`cata_closure.rs` 生产代码不得渲染 `UPSERT`（元素数据行只有 `element_batch` 一个出口；
+    /// 惰性兜底 `ensure_cata_refnos_parsed` 已随 `staging/` 目录删除）。
     #[test]
-    /// ADR-064 Q2：惰性兜底的落库只有 `cata_dependency` 这一条路——闭包配置与三个写入点同源
-    /// （`resolve_catalogue_rows_with`），行经 `persist_resolved_rows`（`element_batch` `Fresh`、
-    /// `pe.dependency = true`、目录前移先刷新）。不再有逐元素 `UPSERT … CONTENT`：它会把 P4 落的
-    /// `dependency = true` 整行抹掉，P5 的前移刷新就再也认不出这些行。
-    #[test]
-    fn lazy_fallback_lands_rows_through_cata_dependency_and_renders_no_upsert() {
+    fn cata_closure_production_renders_no_upsert() {
         let source = include_str!("cata_closure.rs");
-        let body = source
-            .split_once("pub async fn ensure_cata_refnos_parsed(")
-            .expect("lazy fallback exists")
-            .1
-            .split_once("#[cfg(test)]")
-            .expect("lazy fallback boundary")
-            .0;
-        assert!(
-            body.contains("cata_dependency::resolve_catalogue_rows_with("),
-            "闭包要走 cata_dependency 的同一条路: {body}"
-        );
-        assert!(
-            body.contains("cata_dependency::persist_resolved_rows("),
-            "落库要走 cata_dependency 的唯一出口: {body}"
-        );
-        assert!(
-            !body.contains("UPSERT") && !body.contains("execute_model_write"),
-            "惰性兜底不得自己渲染 / 直写: {body}"
-        );
-
         let production = source.split_once("#[cfg(test)]").expect("test boundary").0;
         for line in production.lines() {
             let code = line.split("//").next().unwrap_or("");

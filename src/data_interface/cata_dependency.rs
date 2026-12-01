@@ -23,8 +23,8 @@
 //! **行**经同一个 `element_batch` 渲染（`pe.dependency = true` 标它是按依赖入库的，不代表该 CATA 库整库在场），
 //! 首次 `Fresh`（`INSERT IGNORE`，命中即零成本）；CATA 文件版本前移的 `Replace` 由 `cata_dependency_state:{dbnum}`
 //! 驱动（P5）。三个写入点：数据窗口（排在 DESI 块与水位之前）、基线收尾、模型根发布前的独立事务。
-//! 旧的惰性兜底（`cata_closure::ensure_cata_refnos_parsed`：`cata_ref_rev` 补偿队列与 resolve 层 miss）
-//! 自 2026-09-07 起也经 [`persist_resolved_rows`] 落库（ADR-064 Q2）——目录行进库只有这一个出口。
+//! 旧的惰性兜底（`cata_closure::ensure_cata_refnos_parsed`）已随 `staging/` 目录（spec 035 P3）退役删除，
+//! 目录行进库只有 [`persist_resolved_rows`] 这一个出口。
 //! CATA 库**不进** `dbnum_watermark.applied_sesno`（ADR-001 语义不变）。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -179,9 +179,8 @@ pub async fn resolve_dependency_rows_with<L: CataDbLocator>(
     resolve_rows_with_config(&SUL_DB, locator, closure_config(Some(design_dbnum)), seeds).await
 }
 
-/// 惰性兜底（`cata_closure::ensure_cata_refnos_parsed`）走的**同一条**闭包路：seed 已经是目录侧 refno，
-/// 没有「本批 DESI 库」可排除；db_type 照样只收 CATA——这条路以前拿 `precise()` 原样跑，会把回指到
-/// 别的 DESI 库的元素也解出来写进去，而 DESI 行只能由它自己的数据窗口写（ADR-064 Q2）。
+/// 按已解析的目录侧 refno 种子走同一条闭包路（不排除任何 DESI 库，db_type 照样只收 CATA；
+/// 原先服务已随 `staging/` 退役的惰性兜底，见 ADR-064 Q2）。
 pub async fn resolve_catalogue_rows_with<L: CataDbLocator>(
     locator: &L,
     seeds: &BTreeSet<RefU64>,
@@ -906,7 +905,7 @@ pub async fn persist_cata_dependencies(
 }
 
 /// 已解出的行 → （目录文件前移的先 Replace 刷新，D7）→ `Fresh` 入库 → 状态行。三个写入点
-/// （经 [`persist_cata_dependencies`]）与惰性兜底（`cata_closure::ensure_cata_refnos_parsed`）共用：
+/// （经 [`persist_cata_dependencies`]）共用：
 /// 目录行落库只有这一个出口，`pe.dependency = true` 只在这里打。`report.seeds` / `elapsed_ms` 由调用方填。
 pub async fn persist_resolved_rows(
     project: &str,
