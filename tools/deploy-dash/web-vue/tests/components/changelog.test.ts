@@ -23,17 +23,17 @@ describe('全栈更新日志汇总弹窗 (ChangelogModal)', () => {
 
     const live = extractLiveBadges({
       schema: 1,
-      agent_version: '0.1.9',
+      agent_version: '0.1.10',
       stack: { version: '0.5.1', root: '/opt/plant-stack' },
       services: [
-        { name: 'backend', state: 'ok', version: '0.1.57+gabcdef123456' },
+        { name: 'backend', state: 'ok', version: '0.1.58+gabcdef123456' },
         { name: 'frontend', state: 'ok', version: 'plant3d-web 0.2.13（nginx）' },
         { name: 'rs_server', enabled: false, state: 'disabled', version: '' }
       ]
     });
     const byComp = Object.fromEntries(live.map((b) => [b.comp, `${b.current}:${b.upToDate}`]));
-    expect(byComp['deploy-dash']).toBe('0.1.9:true');
-    expect(byComp.backend).toBe('0.1.57:true');
+    expect(byComp['deploy-dash']).toBe('0.1.10:true');
+    expect(byComp.backend).toBe('0.1.58:true');
     expect(byComp.stack).toBe('0.5.1:true');
     expect(byComp.frontend).toBe('0.2.13:true');
     expect(byComp['rs-server']).toBe('未启用:false');
@@ -44,9 +44,9 @@ describe('全栈更新日志汇总弹窗 (ChangelogModal)', () => {
     expect(onlyStack.length).toBeGreaterThan(0);
     expect(onlyStack.every((r) => r.sections.every((s) => s.comp === 'stack'))).toBe(true);
 
-    const byKeyword = filterChangelogReleases(CHANGELOG_RELEASES, 'all', '0.1.57');
+    const byKeyword = filterChangelogReleases(CHANGELOG_RELEASES, 'all', '0.1.58');
     expect(byKeyword.length).toBe(1);
-    expect(byKeyword[0].tag).toContain('0.1.57');
+    expect(byKeyword[0].tag).toContain('0.1.58');
 
     const none = filterChangelogReleases(CHANGELOG_RELEASES, 'all', '__nonexistent_keyword_xyz__');
     expect(none.length).toBe(0);
@@ -59,9 +59,9 @@ describe('全栈更新日志汇总弹窗 (ChangelogModal)', () => {
     const status = useStatusStore();
     status.lastStatus = {
       schema: 1,
-      agent_version: '0.1.9',
+      agent_version: '0.1.10',
       stack: { version: '0.5.1', root: '/data/stack' },
-      services: [{ name: 'backend', state: 'ok', version: '0.1.57' }]
+      services: [{ name: 'backend', state: 'ok', version: '0.1.58' }]
     };
 
     const Shell = defineComponent({
@@ -74,8 +74,8 @@ describe('全栈更新日志汇总弹窗 (ChangelogModal)', () => {
     await w.find('#btn-changelog').trigger('click');
     await nextTick();
     expect(w.find('#changelog-modal').classes()).not.toContain('hidden');
-    expect(w.find('#changelog-modal').text()).toContain('0.1.57');
-    expect(w.find('#changelog-modal').text()).toContain('0.1.9');
+    expect(w.find('#changelog-modal').text()).toContain('0.1.58');
+    expect(w.find('#changelog-modal').text()).toContain('0.1.10');
 
     await w.find('[data-cl-comp="backend"]').trigger('click');
     await nextTick();
