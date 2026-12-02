@@ -24,9 +24,9 @@ use std::collections::BTreeMap;
 use anyhow::Context;
 use surrealdb::{Surreal, engine::any::Any};
 
-use super::watermark_row::{MirrorDue, render_task_end_watermark_update};
 #[allow(unused_imports)]
 pub(crate) use super::watermark_row::render_catalogue_stamp_merge;
+use super::watermark_row::{MirrorDue, render_task_end_watermark_update};
 
 /// 本任务模型阶段的结果。房间归属开关开启时，`all_roots_ok` 里的「成功」含该根的房间
 /// 归属；开关关闭时模型根不计算房间，几何持久化成功即可参与模型水位收尾。
@@ -139,7 +139,10 @@ fn render_task_end_tail_write(end: &TaskEnd) -> (String, MirrorDue) {
                 data.confirmed_empty,
             )
             .into_parts();
-            (format!("{advance}\n{empty}\n"), Some(advance_due.merge(empty_due)))
+            (
+                format!("{advance}\n{empty}\n"),
+                Some(advance_due.merge(empty_due)),
+            )
         }
         None => (String::new(), None),
     };

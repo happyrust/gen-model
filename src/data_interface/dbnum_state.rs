@@ -360,19 +360,24 @@ pub(crate) mod mirror_test_support {
             match mirror::acquire(dbnum) {
                 mirror::Acquire::Load(ticket) => {
                     let published = mirror::publish(ticket, mirror::Facts { row: row.0 });
-                    assert!(published, "reload into invalidated mirror slot must publish");
+                    assert!(
+                        published,
+                        "reload into invalidated mirror slot must publish"
+                    );
                 }
                 mirror::Acquire::Hit(_) => {
-                    panic!("expected mirror slot for dbnum={dbnum} to be invalidated before reload");
+                    panic!(
+                        "expected mirror slot for dbnum={dbnum} to be invalidated before reload"
+                    );
                 }
                 mirror::Acquire::Wait(_) | mirror::Acquire::Disabled => {
                     panic!("mirror must be enabled and idle during test reload");
                 }
             }
             match mirror::acquire(dbnum) {
-                mirror::Acquire::Hit(facts) => {
-                    facts.row.map(|cached| super::DbnumState::state_of(dbnum, cached))
-                }
+                mirror::Acquire::Hit(facts) => facts
+                    .row
+                    .map(|cached| super::DbnumState::state_of(dbnum, cached)),
                 _ => panic!("mirror slot for dbnum={dbnum} must hit immediately after reload"),
             }
         }
@@ -384,7 +389,9 @@ pub(crate) mod mirror_test_support {
         db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
         dbnum: u32,
     ) -> anyhow::Result<RawStateRowForTest> {
-        Ok(RawStateRowForTest(super::DbnumState::read_row(db, dbnum).await?))
+        Ok(RawStateRowForTest(
+            super::DbnumState::read_row(db, dbnum).await?,
+        ))
     }
 
     impl Drop for MirrorTestScope {

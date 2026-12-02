@@ -254,7 +254,9 @@ pub async fn finalize_attempt(
             render.tail
         ))
         .await
-        .map_err(|error| anyhow::anyhow!("finalize increment attempt dbnum={dbnum} failed: {error}"))
+        .map_err(|error| {
+            anyhow::anyhow!("finalize increment attempt dbnum={dbnum} failed: {error}")
+        })
         .and_then(|response| {
             response.check().map_err(|error| {
                 anyhow::anyhow!(
