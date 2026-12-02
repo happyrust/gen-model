@@ -729,7 +729,14 @@ async fn model_half_inner(
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let produce = async {
         let outcome = service
-            .produce_slices(dbnum, &root_strings, failure_policy, &tx, None)
+            .produce_slices(
+                dbnum,
+                &root_strings,
+                failure_policy,
+                &tx,
+                None,
+                crate::fast_model::e3d_model_service::RunAheadFor::DirectWrite,
+            )
             .await;
         drop(tx);
         outcome
