@@ -6811,22 +6811,22 @@ pub async fn name_diff(
 
 async fn attach_same_name_elsewhere(report: &mut crate::fast_model::name_diff_source::NameDiffReport) {
     use crate::data_interface::name_keyed_ledger::{MAX_NAMES_ELSEWHERE, same_name_elsewhere};
-    let mut names = crate::fast_model::name_diff_source::names_to_check_elsewhere(report);
-    if names.is_empty() {
+    let mut targets = crate::fast_model::name_diff_source::names_to_check_elsewhere(report);
+    if targets.is_empty() {
         return;
     }
-    if names.len() > MAX_NAMES_ELSEWHERE {
+    if targets.len() > MAX_NAMES_ELSEWHERE {
         report.warnings.push(format!(
-            "新增、删除的名称有 {} 个，只查了前 {MAX_NAMES_ELSEWHERE} 个在别的库里有没有同名",
-            names.len()
+            "新增、删除的名称与类型组合有 {} 个，只查了前 {MAX_NAMES_ELSEWHERE} 个在别的库里有没有同名同类型",
+            targets.len()
         ));
-        names.truncate(MAX_NAMES_ELSEWHERE);
+        targets.truncate(MAX_NAMES_ELSEWHERE);
     }
-    match same_name_elsewhere(&aios_core::SUL_DB, report.dbnum, &names).await {
+    match same_name_elsewhere(&aios_core::SUL_DB, report.dbnum, &targets).await {
         Ok(found) => report.same_name_elsewhere = found,
         Err(error) => report
             .warnings
-            .push(format!("查不了别的库里的同名元素，本次不提示: {error:#}")),
+            .push(format!("查不了别的库里的同名同类型元素，本次不提示: {error:#}")),
     }
 }
 

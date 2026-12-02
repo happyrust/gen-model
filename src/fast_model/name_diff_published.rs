@@ -503,7 +503,14 @@ pub fn name_diff_published(
     units.sort_by(|x, y| (x.name.as_str(), x.noun.as_str()).cmp(&(y.name.as_str(), y.noun.as_str())));
 
     let skipped = skipped_in_scope(&index_b, &scope, &rules, &unit_types);
-    duplicates.sort_by(|x, y| (x.name.as_str(), x.side, &x.refnos).cmp(&(y.name.as_str(), y.side, &y.refnos)));
+    duplicates.sort_by(|x, y| {
+        (x.name.as_str(), x.noun.as_str(), x.side, &x.refnos).cmp(&(
+            y.name.as_str(),
+            y.noun.as_str(),
+            y.side,
+            &y.refnos,
+        ))
+    });
     duplicates.dedup();
     let outcome = DiffOutcome {
         rows,
@@ -610,14 +617,14 @@ pub fn select_units(
     unit_types: &[String],
 ) -> UnitSelection {
     let in_scope = |key: Key| scope.is_empty() || index.chain(key).iter().any(|at| scope.contains(at));
-    let mut by_name: BTreeMap<String, Vec<(Key, String)>> = BTreeMap::new();
+    let mut by_key: BTreeMap<(String, String), Vec<Key>> = BTreeMap::new();
     let mut unnamed_units = 0usize;
     for (key, header) in index.iter() {
         if !is_delivery_unit_noun(&header.noun, unit_types) {
             continue;
         }
         match rules.real_name(header.name.as_deref()) {
-            Some(name) => by_name.entry(name).or_default().push((*key, header.noun.clone())),
+            Some(name) => by_key.entry((name, header.noun.clone())).or_default().push(*key),
             None if in_scope(*key) => unnamed_units += 1,
             None => {}
         }
@@ -628,20 +635,21 @@ pub fn select_units(
         unnamed_units,
         duplicates: Vec::new(),
     };
-    for (name, mut keys) in by_name {
+    for ((name, noun), mut keys) in by_key {
         keys.sort();
-        selection.all_keys.extend(keys.iter().map(|(key, _)| *key));
+        selection.all_keys.extend(keys.iter().copied());
         if keys.len() > 1 {
-            if keys.iter().any(|(key, _)| in_scope(*key)) {
+            if keys.iter().any(|key| in_scope(*key)) {
                 selection.duplicates.push(Duplicate {
                     name,
+                    noun,
                     side: "target",
-                    refnos: keys.iter().map(|(key, _)| key_text(*key)).collect(),
+                    refnos: keys.iter().map(|key| key_text(*key)).collect(),
                 });
             }
             continue;
         }
-        let (key, noun) = keys.remove(0);
+        let key = keys.remove(0);
         if in_scope(key) {
             selection.in_scope.push(CurrentUnit { key, noun, name });
         }
@@ -663,7 +671,20 @@ pub fn reconcile(rows: Vec<NameRow>, units: Vec<UnitSummary>) -> (Vec<NameRow>, 
         }
     }
     let mut kept_rows: Vec<NameRow> = by_row.into_values().collect();
-    kept_rows.sort_by(|x, y| (x.name.as_str(), x.category).cmp(&(y.name.as_str(), y.category)));
+    kept_rows.sort_by(|x, y| {
+        (
+            x.name.as_str(),
+            x.category != Category::Deleted,
+            x.category,
+            x.noun.as_str(),
+        )
+            .cmp(&(
+                y.name.as_str(),
+                y.category != Category::Deleted,
+                y.category,
+                y.noun.as_str(),
+            ))
+    });
     let mut by_unit: BTreeMap<(String, String), UnitSummary> = BTreeMap::new();
     for unit in units {
         let key = (unit.name.clone(), unit.noun.clone());

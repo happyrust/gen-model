@@ -27,43 +27,66 @@ struct PeNameRow {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
+    noun: Option<String>,
+    #[serde(default)]
     dbnum: Option<i64>,
 }
 
-/// 别的库（`dbnum` 之外）里现在叫这些名称、没有软删的元素，按名称、库号、参考号排。
+/// 别的库（`dbnum` 之外）里现在叫这些（名称, 类型）、没有软删的元素，按名称、类型、库号、参考号排。
 pub async fn same_name_elsewhere(
     db: &Surreal<Any>,
     dbnum: u32,
-    names: &[String],
+    targets: &[(String, String)],
 ) -> anyhow::Result<Vec<SameNameElsewhere>> {
+    use std::collections::{BTreeSet, HashSet};
+
+    let wanted: HashSet<(&str, &str)> = targets
+        .iter()
+        .map(|(name, noun)| (name.as_str(), noun.as_str()))
+        .collect();
+    let names: Vec<String> = targets
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     let mut out = Vec::new();
     for chunk in names.chunks(NAME_LOOKUP_CHUNK) {
         let rows: Vec<PeNameRow> = db
             .query(
-                "SELECT id, name, dbnum FROM pe WHERE name IN $names AND dbnum != $dbnum \
+                "SELECT id, name, noun, dbnum FROM pe WHERE name IN $names AND dbnum != $dbnum \
                  AND deleted != true;",
             )
             .bind(("names", chunk.to_vec()))
             .bind(("dbnum", i64::from(dbnum)))
             .await
-            .context("查别的库里的同名元素传输失败")?
+            .context("查别的库里的同名同类型元素传输失败")?
             .check()
-            .context("查别的库里的同名元素语句失败")?
+            .context("查别的库里的同名同类型元素语句失败")?
             .take(0)
-            .context("解别的库里的同名元素")?;
+            .context("解别的库里的同名同类型元素")?;
         for row in rows {
-            let (Some(name), Some(other)) = (row.name, row.dbnum) else {
+            let (Some(name), Some(noun), Some(other)) = (row.name, row.noun, row.dbnum) else {
                 continue;
             };
+            if !wanted.contains(&(name.as_str(), noun.as_str())) {
+                continue;
+            }
             out.push(SameNameElsewhere {
                 name,
+                noun,
                 dbnum: u32::try_from(other).unwrap_or_default(),
                 refno: row.id.refno().to_pdms_str(),
             });
         }
     }
     out.sort_by(|x, y| {
-        (x.name.as_str(), x.dbnum, x.refno.as_str()).cmp(&(y.name.as_str(), y.dbnum, y.refno.as_str()))
+        (x.name.as_str(), x.noun.as_str(), x.dbnum, x.refno.as_str()).cmp(&(
+            y.name.as_str(),
+            y.noun.as_str(),
+            y.dbnum,
+            y.refno.as_str(),
+        ))
     });
     Ok(out)
 }
@@ -176,7 +199,8 @@ mod tests {
             "CREATE pe:24384_1 SET noun = 'EQUI', name = '/AIOS-SUITE-EQ-A', dbnum = 8000;\n\
              CREATE pe:24382_7 SET noun = 'EQUI', name = '/AIOS-SUITE-EQ-A', dbnum = 7998;\n\
              CREATE pe:24382_8 SET noun = 'EQUI', name = '/AIOS-SUITE-EQ-B', dbnum = 7998, deleted = true;\n\
-             CREATE pe:24382_9 SET noun = 'BOX', name = \"/X'Q\", dbnum = 7998;",
+             CREATE pe:24382_9 SET noun = 'BOX', name = \"/X'Q\", dbnum = 7998;\n\
+             CREATE pe:24382_10 SET noun = 'BRAN', name = '/SAME-NAME-DIFF-TYPE', dbnum = 7998;",
         )
         .await
         .expect("seed transport")
@@ -186,9 +210,11 @@ mod tests {
             &db,
             8000,
             &[
-                "/AIOS-SUITE-EQ-A".to_string(),
-                "/AIOS-SUITE-EQ-B".to_string(),
-                "/X'Q".to_string(),
+                ("/AIOS-SUITE-EQ-A".to_string(), "EQUI".to_string()),
+                ("/AIOS-SUITE-EQ-B".to_string(), "EQUI".to_string()),
+                ("/X'Q".to_string(), "BOX".to_string()),
+                ("/X'Q".to_string(), "EQUI".to_string()),
+                ("/SAME-NAME-DIFF-TYPE".to_string(), "EQUI".to_string()),
             ],
         )
         .await
@@ -198,11 +224,13 @@ mod tests {
             vec![
                 SameNameElsewhere {
                     name: "/AIOS-SUITE-EQ-A".to_string(),
+                    noun: "EQUI".to_string(),
                     dbnum: 7998,
                     refno: "24382/7".to_string(),
                 },
                 SameNameElsewhere {
                     name: "/X'Q".to_string(),
+                    noun: "BOX".to_string(),
                     dbnum: 7998,
                     refno: "24382/9".to_string(),
                 },
