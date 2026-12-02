@@ -22,6 +22,10 @@ _Avoid_: 重生成根、regen root、目标根
 一个合法 refno 属于哪个 `dbnum`，由它自己的 `word0` **按位解出**：`w0 & 0x1FFF | (w0 >> 13) & 0x3E000`（`vendor/e3d-io` `RefNo::dbno()`，与 core.dll `DB_Element::dbno` / `sub_5B05260` 同式，2.1 / 3.1 一致；证据 `docs/evidence/2026-09-12-ida-core-dabacon-refno-routing.md`）。bits 13..25 是 extent 号，所以同一库每个 extent 一个不同的 `word0`——`word0` 不是 `dbnum`，但也**不需要任何表**来反查。gen-model 里唯一的解法是 `data_interface::refno_route::refno_dbnum()`（`tests/refno_native_guards.rs` 守着，位公式别处不得再写）；解不出（`word1` 为负、dbno 为 0）是 `InvalidRefNo`，与「不在 MDB」分开报。
 _Avoid_: Ref0 库归属、ref0 反查、ref0 → dbnum 表、把 word0 当作 dbnum、逐库试查
 
+**层级索引 (Tree Index, `tree_idx`)**：
+`pe` 之外另存的一份「每个元素在层级里的位置」：`tree_idx:[dbnum, 顶层成员, …, 父, 自己] → { target, noun }`，例如 `[7997, SITE, ZONE, EQUI]`。路径是 `[dbnum]` 加上从顶到自己的属主链，每一级是 refno 的打包值（`fn::refno_u64`），第一段的 `dbnum` 由 refno 按位解出（见「RefNo 库归属」）；库里没有的属主（`pe:0_0`）不占一段，顶上的 WORL 也不占，它自己的键是 `[dbnum]`。查一个节点的整棵子树是一段主键区间 `[P, NONE]..=[P]`（库里的键序是子孙在前、自己在后）；WORL 的那一段 `[dbnum, NONE]..=[dbnum]` 是整个库，里面还有和 WORL 并排的库元数据元素，取 WORL 的子树时按顶层元素的属主把它们剔掉。只给设计库建；行由后台按 `pe` 行对账写（`data_interface::tree_idx`），不随元素事务写；数据窗口落 `pe` 行时顺手把受影响的行改到新水位、尾事务里写回状态行（ADR-114 D9），改不了的窗口留给对账。能不能用看状态行 `tree_idx_state:{dbnum}`：它在、对到的水位等于 `applied_sesno`、此刻没有任务在写这个库，这个库才算对齐；**每个数据已入库的设计库都对齐了**才用，否则沿 `pe_owner` 走（ADR-114 D4：属主可以跨库，只看要读的那一个库会漏掉挂在它底下的别的库的元素）。取子树的入口 `helper::collect_pe_subtree_refnos` 这一组先问索引、答不了再沿边走（ADR-114 D8）。层级的权威仍是 `pe.owner` 与 `pe_owner`，索引只是它们的一份排好序的副本。
+_Avoid_: 不看状态行直接用索引、只看要读的那一个库的状态行、拿索引当层级的权威、路径里用成员槽位、下界写成 `[P]` 的区间、指望区间扫出来是成员序、一句话把整个库的行读回来（连接上一帧上限 16 MiB，要按主键分页）
+
 **dbnum 路由目录 (dbnum Route Directory)**：
 `dbnum → 文件`的那张表（`data_interface::mdb_route_directory::MdbRouteDirectory`），只从当前 MDB 的 SYS/CURD 成员清单与每个成员文件的 60 字节头造（`from_membership`），再并入依赖项目（MDB 闭包里的每个项目，ADR-078）的 CATA / PROP 文件头（`add_dependency_dir`），**不读任何元素**。它回答的是「这个 dbnum 的文件在哪、是什么类型、用哪份模板」（`pin` / `pin_for(preferred_project)`，`sesno: None` = 开库时冻最新），不回答「这个 refno 在哪个库」——那是位解码的事。同号跨项目按 `preferred_project` 选同类型副本并核头，MDB 声明路径胜出，落选的只记 `shadowed`。属性服务、树服务、探针三处的定位器都从它造；解出的 dbnum 不在目录里是 `DbNotInMdb`（声明了没文件是 `NoFileForDbnum`），**不回退扫描**。
 _Avoid_: 定位器（泛指时）、ref0 定位器、`InMemoryCataLocator`（生产路径）、骨架的 `locator_parts()`
@@ -59,7 +63,7 @@ _Avoid_: 交付单元类型、delivery type、内置交付单元
 _Avoid_: 单元根、unit root
 
 **交付删除记录 (Delivery Delete Record)**：
-`datacenter_delete` 是“曾发生过删除或改名”的事件表。主键只取 refno 值：`datacenter_delete:⟨ref0_ref1⟩`，不把 `pe` 记录链接或 `name` 放进 ID；写入用 `INSERT IGNORE`，同一 refno 只保留首次事件，重放与后续再改名均忽略。写前批量点查同 ID 的 `datacenter_version`，只有已经发布到中台的 refno 才记录。字段 `refno / name（首次事件的老位号）/ type（单元 noun）/ zone_refno（沿 owner 链最近的 ZONE，链断为 NONE）/ dbnum / sesno / sesno_time / reason（deleted | renamed）`。两种来源、都只看交付单元**自身**：被删（S 侧墓碑上的位号）、`NAME` 改了（改前的位号）；下属管件的增删改名不记。写者只有增量的随窗语句（`increment_pipeline::render_datacenter_delete_insert_ignore`）；本仓不消费也不删除，后续处理交给第三方。不进 `fast_delete::RANGE_TABLES`：回退 / 重初始化 / 删库都不清。预览回执 `DbnumPreview.datacenter_delete_rows` 只计本窗口实际符合发布存在性门的尝试写入数。对外只有一条**只读**口 `GET /api/v1/datacenter/deletes`（spec §4.14，`datacenter_delete_reader`）：分页、按 ZONE / dbnum / reason / sesno 起点 / 时间范围（`sesno_time`，`[from, to)`）筛，每行附 `published` 和版本状态（新写事件正常恒为已发布），不带 `instance_code`。来源 plant-ui #1，计划 `docs/plans/2026-09-22-datacenter-delete-records-dev-plan.md`。
+`datacenter_delete` 是“曾发生过删除或改名”的事件表。主键只取 refno 值：`datacenter_delete:⟨ref0_ref1⟩`，不把 `pe` 记录链接或 `name` 放进 ID；写入用 `INSERT IGNORE`，同一 refno 只保留首次事件，重放与后续再改名均忽略。写前批量点查同 ID 的 `datacenter_version`，只有已经发布到中台的 refno 才记录。字段 `refno / name（首次事件的老位号）/ type（单元 noun）/ zone_refno（沿 owner 链最近的 ZONE，链断为 NONE）/ dbnum / sesno / sesno_time / reason（deleted | renamed）`。两种来源、都只看交付单元**自身**：被删（S 侧墓碑上的位号）、`NAME` 改了（改前的位号）；下属管件的增删改名不记。写者只有增量的随窗语句（`increment_pipeline::render_datacenter_delete_insert_ignore`）；本仓不消费也不删除，后续处理交给第三方。不进 `fast_delete::RANGE_TABLES`：回退 / 重初始化 / 删库都不清。预览回执 `DbnumPreview.datacenter_delete_rows` 只计本窗口实际符合发布存在性门的尝试写入数。对外只有**只读**口（`datacenter_delete_reader`）：`GET /api/v1/datacenter/deletes`（spec §4.14）分页、按 ZONE / 未归属区域 / dbnum / reason / sesno 起点 / 时间范围（`sesno_time`，`[from, to)`）筛，每行附 `published` 和版本状态（新写事件正常恒为已发布），不带 `instance_code`；`GET /api/v1/datacenter/deletes/tree`（spec §4.14.1，模型中心「待删除节点」页签，#94）按 SITE → ZONE 计数，ZONE / SITE 名从 `pe` 墓碑行也读得到，找不到 ZONE 的行计入「未归属区域」。来源 plant-ui #1，计划 `docs/plans/2026-09-22-datacenter-delete-records-dev-plan.md`。
 _Avoid_: 删除标记、`datacent_delete`（issue 原文的笔误）、把它当 `datacenter_version` 的 Delete 状态（那条照旧并存，消费端按 `instance_code` 去重）
 
 **提资 (Datacenter Submission)**：
@@ -272,15 +276,20 @@ _Avoid_: 监听白名单、dbnum 过滤、增量范围（指 MDB 声明范围时
 （`DbOption.toml` 的 `auto_initialize_new_dbnums`，**默认 false**；环境变量
 `AIOS_AUTO_INITIALIZE_NEW_DBNUMS` 双向可压，`serve --auto-initialize-new-dbnums` 单次打开）。全部自动
 发现路（启动重扫 / 周期对账 / watch 文件事件 / scope-refresh / 共享盘重挂）共用 `discover_batch` 里的
-单点判定 `automatic_discovery_admits`：已初始化 ∨ 开关开 ∨ 已在队列，三者皆否才拦（已入队的行不被
-后续重扫撤下——接受了的手动初始化要活过 Meta → Design 清单刷新）。默认形态下新库不入队：重扫收尾
+单点判定 `automatic_discovery_admits`：已初始化 ∨ 开关开 ∨ 已在队列 ∨ Meta 库，四者皆否才拦（已入队的行不被
+后续重扫撤下——接受了的手动初始化要活过 Meta → Design 清单刷新）。默认形态下新的设计库不入队：重扫收尾
 汇总一句、`/health` 点名最近一轮拦下的库（重扫快照，整面覆写、子集补挂只并入）、`/dbnums` 逐行标
-`awaiting_manual_initialization`（按水位现算），由 plant-ui 手动预览 / 执行（`/update/preview` +
+`awaiting_manual_initialization`（按水位现算，与本门同一个判定），由 plant-ui 手动预览 / 执行（`/update/preview` +
 `/update/execute`，不看本门）或规格工具（`bin/initialize_ams_dbnums`）初始化。开着时是历史行为：重扫
 把新库按首次导入自动入队（`needs_initial_load` → `initialize_dbnum_baseline`）。它门的是**冷初始化
 准入**：不是范围（MDB 声明 / 监听限定域）、不是消费（`startup_autorun` / 增量阶段控制）；已初始化库
-的维护（增量窗口、回退重建 Reinitialize、幽灵水位修复）与按需 ensure 一概不归它管；SYS meta 不豁免
-——全新部署由一次手动全范围执行引导（SYS meta 永远随批）。
+的维护（增量窗口、回退重建 Reinitialize、幽灵水位修复）与按需 ensure 一概不归它管。**Meta 库豁免**
+（SYST / DICT / COMM / MISC / GLB / GLOB，2026-11-26 起，ADR-107；此前不豁免，全新部署要靠一次手动全范围执行把它们
+随批带进来）：它们承载 MDB 声明与 UDA 字典，是设计库初始化的前置，站点每次启动重扫都把从没初始化过的那几个
+按首载排进去；队列暂停时这类首载照样出队（行注记 `pause_release = essential`），初始化过的 Meta 库的增量窗口
+仍听暂停；`startup_autorun = false` 的挂起照旧。人在部署面板「项目管理」页点名的 Meta 库重新解析（`Reinitialize` ∧
+`reinit_requested`，2026-11-26 起，ADR-108）队列暂停时也照样出队（行注记 `pause_release = manual_reinit`）；这不归本门管——
+那些库早就初始化过，放行的是人的显式动作。
 _Avoid_: 新库自动初始化开关（当指这道门时，词条以此为准）、初始化白名单、冷启动开关、把 `startup_autorun` 当它用、把它当范围定义
 
 **模型增量类型限定 (Model Incremental Type Scope)**：
@@ -298,6 +307,10 @@ _Avoid_: 文件事件、变更消息、notify 事件
 **登记文件身份 (Registered File Identity)**：
 系统为一个 `dbnum` 认可的数据库类型与物理文件身份。它只在首次登记或确认唯一、同类型且水位不回退的路径迁移时改变；阻断异常中的候选文件不是新的登记身份。
 _Avoid_: 最近扫描文件、观察到的文件身份
+
+**队列行 (Queue Row)**：
+排进数据批次队列的一条待办：哪个库的哪个文件，按哪种意图，窗口从哪到哪。意图只有三种：开窗（`ApplyWindow`）、重建（`Reinitialize`）、只补模型（`ModelOnly`）。只补模型的行再靠模型起点分成追平（从模型水位起）、整库重排（从 0 起）、只带名单（起点等于右端，活只在名单与目录落款上）。排行的一方只给这种行要的那几样事实，其余字段由按意图的构造函数填（`batch_scheduler::DiscoveredBatch`）。与任务登记表里的任务行一一对应；同一个 `dbnum` 在队列里最多两行，一行运行中、一行排队中。
+_Avoid_: 入队项、批次条目、任务行（那是任务登记表里的一行）
 
 **冻结吸收 (Freeze-time Absorption)**：
 数据批次在执行起点重扫得到更高上界时，将该上界已经覆盖的后继排队区间并入当前运行批次。完全覆盖的后继任务以“已被当前批次吸收”成功终止，部分覆盖的后继区间从冻结上界之后继续。
@@ -685,13 +698,29 @@ _Avoid_: resident generation（指文件 composite 时）、房间版本、房�
 面板自身变化的传播（d-819，ADR-073 2026-09-16 D13）：一个 dbnum 任务在本批根**刷盘之后、收尾之前**，收尾时冻一台计算器（此刻这一代），先枚举本库 `DbSet@T` 的根清单，对**投影里**有回执的根按投影里的**现有几何**、对清单里**不在投影里**的根按**库上读回的几何**（`model_record_reader::durable_records_of_root` → `room_model::durable_room_inputs`，U1 第二半，2026-09-17）重算归属、重写 `room_relate` / `room_panel_relate`（`model_db_adapter::recompute_dbnum_room_edges`，两种来源走同一个 `calculate_for_root` / `render_root_room_edges`），不重生几何、不动模型行、不动空间树，提交全过后把投影里那些根 ACK 的房间代号对齐（回读库的根没有进程内 ACK，就绪由「整库房间对齐代号」作答）。三条触发（`room_recompute::request_for_task` 合成一句）：① 窗口规划器在本窗变更集（e3d-model `ChangeLedger`）里碰到房间定义族 `PANE / FRMW / SBFR / CWALL / CFLOOR` 的任一条目 → 排一条 `ModelWorkAction::RoomOnly` 工作项（`target_refno = dbnum=<n>`，一窗一条，随 `side_actions` 交给任务）；② 开工前对齐换了房间代号；③ **电平型再武装**（2026-09-17）：开工前对齐之后读库上的「整库房间对齐代号」，与此刻常驻代号不等（含没有那一格）= 欠一次整库重算（`room_recompute::durable_alignment_owed`）。①② 是边沿型，原因只活在本任务里——拆窗 / 单元失败 / 刷盘没齐 / 重算写库失败都会把它丢掉，下一窗再探又是 `Unchanged`；③ 按库上的事实判、重启后仍记得，直到某个任务把那一格盖上。只按 noun 判、不解析账本散文——只改元数据的面板改动多触发一次，接受。与逐根路径同一套渲染，所以「整库重算 == 从零初始化」逐边相等。算不出的根按 D2 记失败、任务 `Partial`、`model_sesno` 不盖；刷盘没齐不跑。**覆盖面自证**：投影只装本进程生成过的根（初始化的模型行不进投影，ADR-077 D5；落盘形态冷重启后是空的），不在投影里的根靶着 `DbSet@T` 的根清单回读库补算，重算齐了再拿清单对一遍回执里的 `covered_roots`——都在 = `WholeLibrary`（那一格可盖）；清单枚举不出来 = 覆盖面未知、`PartialCoverage`（只算了投影那一半，水位照盖、那一格不动，③ 在下一个任务再点）。没有进程内去重（此前为「同一代下反复点、每次都覆盖不全」设的 `settle_partial_coverage` 去重表 2026-09-17 随回读库退役）：③ 在每个库上多跑一次就把那一格盖上、自己安静。它是任务内部的一步，不入队、没有 HTTP 口。跨库成员（面板在 A、成员在 B）由 ③ 接住（A 变了 → 常驻换代 → 每个库下一个任务都欠），落盘形态下初始化过的根也在回读那一半里——「整库」不再只到投影。**2026-09-17 晚起整库是兜底、常路是反向传播**（ADR-073 D13 追记 D）：`ResidentRooms::install()` 换代时对着被换下的那一代算面板变化 `PanelDelta`（不在册 / 只改号 / 要反查——拓扑差点到的 ∪ 两边都在册但几何变了的，带新旧盒），随 `RoomReferenceRefresh::Rebuilt { panels, previous_generation }` 交给执行体；`room_recompute::scope_for_task` 准入——本任务真换了代、面板变化非空、库上「整库房间对齐代号」正是上一代（这一次换代就是欠账的全部）才定向，否则整库；定向 = `room_reverse::affected_roots` 拿旧盒 ∪ 新盒查全局空间树（真实元素，门 `ensure_spatial_ready`）+ 投影 / 库上 `tubi_relate` 范围过滤（管身不进树），沿 `anc` 折成本库根清单里的根（跨库命中只数不算，U3 a 档；折不出根的退整库），`recompute_dbnum_room_edges(…, RootScope::Targeted)` 只重算命中的根，不在册清边 / 只改号改列作第一笔事务的 prelude；命中根全算齐 = `RoomRecomputeVerdict::Targeted(代号)`，与 `WholeLibrary` 同样盖「整库房间对齐代号」；树不就绪 / 根清单枚举不出来 / 有命中却折不出根 → 退整库（多算不漏算）。任务日志「定向房间重算完成 … 反查 roots= tree_hits= tube_hits= cross_library=」。**跨库停放**（2026-09-17 晚，ADR-073 D13 追记 U3 b）：反查不分库（管身范围查询不带 `dbnum =`、投影管身扫全 MDB），别的库命中的元素连同祖先链进 `AffectedRoots::foreign`，A 库的任务结论定为 `Targeted` 之后把每一桶连同这一段换代（上一代 → 重算那台的代号）停进那个库的**停放槽**（`room_reverse::park`，进程内、按库、同段并条，`/health.room_build.parked`）；B 库的下一个任务开工时 `parked_for_task` 取槽（库上欠着才取，已同代顺手清），`scope_for_task` 从库上那一代出发沿停放物 `from → to` 逐段接、最后一段可以是自己的换代，接到常驻代号就定向（`RoomRecomputeScope::Targeted { swap, parked }`）；消费 = 停放的元素沿带来的祖先链折成本库的根（`fold_parked`，不回库）与自己反查命中的根并起来只重算它们，成功清槽；链断 / 绕圈 / 槽空（重启后）→ 整库，③ 兜底。任务日志「已为 dbnum=B 停放 N 个元素（g1 → g2）」「定向房间重算完成 … 停放链 N 段 M 个元素 → K 根」。
 _Avoid_: 房间任务、房间阶段、`rooms/rebuild`、RoomRecalcPanel（ADR-010 那种逐面板目标行，已退役）、房间队列、把 `PartialCoverage` 当失败、把回读库的几何当投影记录（它只活在整库重算这一步，不进投影、不发布）、把停放槽当账本（它是进程内的提示，正确性由 ③ 兜）、给管身范围查询加回库过滤
 
+**房间重新初始化 (Room Reinitialize)**：
+部署面板上的「重新初始化房间模型」，对应 `POST /api/v1/rooms/rebuild`（Spec 036，ADR-101）：把房间数据清干净，从设计库文件把全部房间与面板重新生成，再逐库用已有的构件几何重算房间归属。**先清后建**：清三处——库里的 `room_relate` / `room_panel_relate` / `room_panel_anchor` 三张表、各库的「整库房间对齐代号」与房间更新记录（一笔事务），盘上的「房间输入缓存」，进程内的房间缓存；然后按「全部重新生成」装载（`RoomLoadPolicy::Regenerate`：缓存一律不读、只认设计文件，写回照旧；启动与「任务开工前对齐」用 `Reuse`，是同一条装载路上的策略参数，不是第二条路）；最后对五路并集清单里的每个库做一次整库的房间重算，全部库成功才写房间更新记录。**库内清理那笔事务的提交是不可回头点**：之前失败（清单来源读不出来、缓存删不掉、事务没成）就中止，库与旧模型原样；之后失败不回滚、不拿旧数据顶上，如实留着，再触发一次或由下一次启动补齐（启动只在「上一次清过却没成功收尾」时多这一个分支：通常按五路并集逐库重算；库里的证据表明其实已经做完，就只补回执的收尾）。从占门到逐库重算结束是一趟独占：其间再次触发、按需生成（`POST /api/v1/model/generate`）与整库生成的两条异步入口（`POST /api/v1/dbnums/{dbnum}/model/rebuild`、`POST /api/v1/dbnums/{dbnum}/model/ensure`）都回 409 `updating`，对外一直是「初始化中」（ADR-101 D6）。它重新生成的是房间参照模型（房间、面板及其几何）与房间归属边，**不重新生成构件模型**，不动空间树，不改房间的认定规则。做没做成看「重新初始化回执」，202 只表示受理。
+_Avoid_: 房间重建（旧顺序是先建后清、读的是缓存）、房间刷新、把它当「整库房间重算」（那是它最后一步对每个库做的事，也是任务内部的一步）、把它当构件模型的重新生成、第二条装载路、失败后回滚到旧数据
+
+**房间输入缓存 (Room Input Cache)**：
+`<meshes_dir>/room-input-cache` 目录里按文件版本存的房间参照模型输入工件：各设计库的房间分组工件，与面板几何的两种工件（按版本键、按内容签名）。它让启动与「任务开工前对齐」对没变的文件只付重开校验的钱（本机样例全部命中时装载 174 ms）。是缓存不是存储：条目带校验和，坏文件当未命中；但「内容错、校验和却对」的条目，启动与对齐读到的都是它——能纠正它的只有「房间重新初始化」：那一趟先把目录里的条目逐项删掉（目录本身留着，遇到链接只删链接），再不读缓存地全部重新生成并写回，所以做完之后目录里全是这一趟的条目，之后的启动照常命中。进程内另有同一批东西的内存副本（分组缓存留两代、面板网格缓存），重新初始化时一并作废。「清网格」（`mesh_purge`）保留这个目录。它也不是 `<meshes_dir>` 里的 `.mesh` 网格文件：那些按内容命名、房间面板与构件模型共用，重新初始化不删（面板网格重新生成后与盘上同名文件逐位核对，不符才原子重写）。
+_Avoid_: 房间缓存（笼统：分不清是盘上的、进程内的还是库里的边）、把它当房间数据的存储（库是存储）、网格缓存（那是 `.mesh` 文件）、手工删目录代替重新初始化（进程内的副本与库里的边还在）
+
+**重新初始化回执 (Reinitialize Receipt)**：
+「房间重新初始化」每一趟留下的一份结果，存在 `room_build:main.reinit_receipt`（一整段 JSON 文本），进程内另有一份给 `/api/v1/health` 的 `room_build.reinit`；重启后最近一次仍可查，从没跑过是 `null`。占到门的那一刻开张，每做一步记一笔：清理（清之前三张表各多少行、多少个库带着对齐代号、缓存删了多少条目）、生成（扫了多少库、认定漏斗「候选 → 关键字命中 → 合规」、现行规则、面板读缓存 / 重新生成 / 无几何 / 失败各多少并点名）、重算（库内三路清单来源各读到没有、有模型的库几个 / 已重算几个、逐库结果全列、更新记录写没写）、收尾时三张表的实际行数。结局五种：`running`、`succeeded`（清理、生成、锚点回填、每个库的重算、更新记录全部做成）、`failed`、`interrupted`（做到一半进程没了）、`completed_at_startup`（由后来的启动补齐做完）。「没数出来」是 `null`，数出来是零才写 `0`。它与清理同进退：库内清理那笔事务里同时把回执写成「进行中、清理已提交」，所以进程此后没了，重启读回来也说得出「库里的房间数据清过、没做完」——启动补不补齐只看这份回执（`clear_committed` 或 `cleared_before` 为真，且结局是 `interrupted` / `failed`）。部署面板与运维命令行按它判成败，失败不许只进日志。0 间房不算失败，回执带着漏斗的三个数与规则，说得出为什么是 0。逐库那一行的几个数，任务表 `room_rebuild` 行的 `result` 里也带着。字段见 `docs/specs/web-service-api.md` §4.1。
+_Avoid_: 提交回执（那是数据批次的 Commit Receipt）、根回执 / 根 ACK（那是逐根几何与发布的确认）、把 202 当成做成了、把 `recompute.relations`（写入数的累加）当库里的行数（看 `rows_after`）、把 `null` 当 0、只看后端日志判成败
+
 **模型发布策略 (Model Publication Policy)**：
 与“模型从哪里读”正交的判决：这一轮产物的就绪以什么为准、走不走同步的逐根发布事务。`ProjectionOnly` 用于 ingest 库尚未就绪时的内存路由——只以进程内投影为准，不走同步逐根发布、不等落库的 ACK；read-through 的 `mem` 档虽然读取源也是 memory，却是本进程正式的 `ProcessStore{durable:false}`，模型行、可选房间边与数据库根回执仍逐根同事务写入，只是不跨重启保存。不得再把 `scope_memory_only` 解释成“不写任何数据库”，也不得把 `ProjectionOnly` 解释成“库里没有行”：外部持久层（`store_mode = rocksdb`）下每个发布的根照样登记进写后台、随后整根落库（见下一条）。
 _Avoid_: 模型读路由（那只回答读取源）、把 kv-mem process store 叫持久库、memory-only 等于 projection-only、`ProjectionOnly` 等于不落库、「这时数据库有唯一写者」（与现在的代码对不上：写后台登记不看读路由）
 
 **基线未落库的按需产物 (On-demand Rows Before The Baseline)**：
-基线还没落（`applied_sesno <= 0`）的库上，按需生成（`POST /model/generate`、整库即时生成）的结果除了进程内投影，在外部持久层下**也会写进库**：写后台登记不看读路由，每个发布的根随后整根一笔落库（模型行，算得了房间的进程里连同房间边）。2026-11-11 用户定：保留这个行为，文档照实写（此前的文档说「只留投影、不落 rocksdb」）。这些行不盖水位、读者不读（基线没落的库不回读库），`pe` 圈不到——所以有三处专门接它们：初始化入口先清后建（`dbnum_initialize::clear_model_face_before_initial_on`：按残留行自己的 id 圈 Ref0、按位解码核对归属，清的时候又落进来的再清一遍；`Initial` 是 `INSERT IGNORE`，不清旧行会赢）；整库模型清理在这种库上连它们一并清（`DELETE /dbnums/{dbnum}/model`，回执 `database = "residue"`）；整库删除在 `pe` 删光之后补一刀（`DELETE /dbnums/{dbnum}/data`，回执 `model_residue_rows`）。先清后建不丢东西：行是从文件算的，初始化把每一根都重新生成，其间投影照常供数。回执里的 `durable = false` 说的是读者不能指望重启后还读得到，不是库里没有行。
+基线还没落（`applied_sesno <= 0`）的库上，按需生成（`POST /model/generate`、整库即时生成）的结果除了进程内投影，在外部持久层下**也会写进库**：写后台登记不看读路由，每个发布的根随后整根一笔落库（模型行，算得了房间的进程里连同房间边）。2026-11-11 用户定：保留这个行为，文档照实写（此前的文档说「只留投影、不落 rocksdb」）。这些行不盖水位，`pe` 圈不到；读者只在投影里没有那一根的回执时按根回读它们（进程重启后投影是空的，此前生成过的模型靠它们继续显示；见「按根回读」）——所以有三处专门接它们：初始化入口先清后建（`dbnum_initialize::clear_model_face_before_initial_on`：按残留行自己的 id 圈 Ref0、按位解码核对归属，清的时候又落进来的再清一遍；`Initial` 是 `INSERT IGNORE`，不清旧行会赢）；整库模型清理在这种库上连它们一并清（`DELETE /dbnums/{dbnum}/model`，回执 `database = "residue"`）；整库删除在 `pe` 删光之后补一刀（`DELETE /dbnums/{dbnum}/data`，回执 `model_residue_rows`）。先清后建不丢东西：行是从文件算的，初始化把每一根都重新生成，其间投影照常供数。回执里的 `durable = false` 说的是读者不能指望重启后还读得到，不是库里没有行。
 _Avoid_: 把这些行当已发布的模型（没有水位为它们作保）、按 `pe` 圈它们（`pe` 一行都没有）、为了「只写内存」这个名字去拦写后台（用户定了不拦）、初始化时保留它们（`INSERT IGNORE` 下旧行会赢、已不存在的构件的行会一直留着）
+
+**按根回读 (Durable Fallback Per Root)**：
+内存路由上 `/model/records` 对请求的节点的取法：投影里有回执的根读投影，其余的读库上的行，每条记录一遍；一条回执都没有就整个读库。只在库行可信的三档做：模型落后（`model_lagging`）、任务在飞（`initialization_publishing`）、基线未落（`data_watermark_unestablished`）——这三档里库上的行都是一根一笔事务写下的完整的某一版，按根拼起来不会读到半根；读透、水位缺席或倒挂不做。读过库的请求节点在回执的 `durable_fallback_roots` 里点名，`source` 是 `model-memory+rocksdb-fallback`，路由结论仍是 `memory`、`durable = false`。判据在 `model_read_route::ModelReadRoute::allows_durable_fallback`，展开在 `handlers::expand_requested_roots`，库上让开有回执的根的读法在 `model_record_reader::durable_model_records_outside`（GitHub #74、#146、#407；ADR-071 D8 的追记）。
+_Avoid_: 把它理解成「投影里一条回执都没有才回读」（2026-11-27 之前的行为：节点名下只要有一根有回执，没回执的根就整个不见）、按记录回读（单位是根）、在读库路由上谈回读（那里本来就读库）、把回读到的行当成「已发布到最新」（它是那一根上一次落库的那一版）
 
 **节点带出入库 (Node-triggered Library Ingest)**：
 在模型树节点上生成模型时，节点所在的库没入过库（或缺这个节点的 `pe` 行），经人确认后把**整个库**排进数据批次队列入库（Spec 041，ADR-103）。只有一个入口 `POST /api/v1/node/data-ingest`；「缺不缺」只有一份判定，生成预检（`GET /api/v1/node/model-status` 的 `data_ingest` 一块）与它共用，预检只读，报 `would_enqueue` 时前端才问。走人工执行同一份扫描入队（同一套门、系统库先行，结果与按库初始化相同），与人工入口不同的五处：不清失败账、不放开模型重试、已停自动重跑的库不重试、文件回退不清库、按库给结构化回执。排上的行带**节点来源标记**（来源节点、请求时刻，只在内存）：队列暂停时只放行带标记的行与阶段早于它的系统库行，持久化的暂停标志不改；重启后标记没了、不再放行。节点生成本身不判、不排、不等入库。开关 `node_generate_data_ingest`（代码缺省关；一键部署按 `stack.toml` 的 `[init] on_node_generate` 写，安装包缺省开）。

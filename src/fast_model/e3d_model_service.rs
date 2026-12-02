@@ -4,7 +4,7 @@
 //! **本模块不认识数据库**：没有 SurrealDB 句柄，不拼 SQL，不开发布事务。把投影搬进库里
 //! 是另一层适配器的事，它从存储里读结构化记录，不必回头再算一遍几何。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -42,9 +42,10 @@ use crate::data_interface::model_source;
 use crate::data_interface::rigid_motion::{
     RepublishGate, TransformAnchor, bounds_of_points, republish_gate, republish_records,
 };
+use crate::fast_model::e3d_mesh_store::{LineKind, baked_lines_id, ensure_lines_file};
 use crate::fast_model::historical_input::HistoricalInputLru;
 use crate::fast_model::model_memory_store::{
-    CommitScope, ModelMemoryStore, ProjectedGeometry, ProjectedShape, ProjectedTube,
+    CommitScope, ModelMemoryStore, ProjectedGeometry, ProjectedLine, ProjectedShape, ProjectedTube,
     ProjectionCommit, ProjectionScope, RootReceipt, packed_refno,
 };
 
@@ -155,6 +156,10 @@ pub struct UnitDelta {
     pub tube_branch_resets: Vec<RefNo>,
     pub removals: Vec<String>,
     pub upserts: Vec<ProjectedGeometry>,
+    /// 本轮局部增量要删除的 3D 线框 `record_id`。
+    pub line_removals: Vec<String>,
+    /// 本轮局部增量要新增/替换的 3D 线框记录。
+    pub line_upserts: Vec<ProjectedLine>,
     /// 本轮重算出来的不可变目标（D5：不沿用旧回执的）。
     pub model_target: Option<ModelTarget>,
     /// 本次触到的每条路由容器（BRAN）在 T 端**应有**的管段数——生产方按 `route_tubes_of` 另记一账，
@@ -168,7 +173,11 @@ impl UnitDelta {
     /// 一件几何都不动：不插、不删、不整段重写。这样的产出只有一个合法来源——生产方对一根**只被
     /// `no_model` 候选碰到**的根切出空子计划（ADR-080 D10）；发出去就是「只推回执」。
     pub fn is_empty(&self) -> bool {
-        self.upserts.is_empty() && self.removals.is_empty() && self.tube_branch_resets.is_empty()
+        self.upserts.is_empty()
+            && self.removals.is_empty()
+            && self.tube_branch_resets.is_empty()
+            && self.line_upserts.is_empty()
+            && self.line_removals.is_empty()
     }
 }
 
@@ -321,6 +330,8 @@ pub(crate) struct WindowPlanSets {
     pub(crate) remove: BTreeSet<(u32, u32)>,
     pub(crate) regenerate_derived: BTreeSet<(u32, u32)>,
     pub(crate) derived_stale: BTreeSet<GeometryId>,
+    pub(crate) regenerate_marks: BTreeSet<(u32, u32)>,
+    pub(crate) remove_marks: BTreeSet<(u32, u32)>,
     /// 规划器退化成整库重建的原因（ADR-080 Q4）：非空时四个集合全空，一根都不许走局部——
     /// 空产出不是「没变」。
     pub(crate) full_rebuild: Option<String>,
@@ -534,6 +545,8 @@ pub(crate) fn window_plan_sets(
         remove: plan.remove.clone(),
         regenerate_derived: plan.regenerate_derived.clone(),
         derived_stale: plan.derived_stale.clone(),
+        regenerate_marks: plan.regenerate_marks.clone(),
+        remove_marks: plan.remove_marks.clone(),
         full_rebuild: plan.full_rebuild.clone(),
         unreadable: plan.report.unresolved.len() + plan.report.derived_stale_unreadable.len(),
         dispositions: plan.ledger.dispositions().to_vec(),
@@ -1187,6 +1200,23 @@ impl<'a> UnitDeltaProducer<'a> {
             tube_segments.entry(*container).or_insert(0);
         }
         // 单元级局部发布（ADR-078）不带房间边：只算了变了的元素，整根的边由 flush 现算（B/Q5 兜底）。
+        let baked_lines = bake_lines(
+            &outcome.upserts,
+            &outcome.mark_upserts,
+            self.service.mesh_dir.as_path(),
+        )?;
+        let line_upserts = project_baked_lines(
+            root,
+            self.dbnum,
+            self.target_sesno,
+            baked_lines,
+            &self.target.index.owners,
+        )?;
+        let mut line_removals: Vec<String> = outcome
+            .mark_removals
+            .iter()
+            .map(|r| format!("mark_{}_{}", r.word0, r.word1))
+            .collect();
         let baked = bake_elements(outcome.upserts, self.service.mesh_dir.as_path(), None)?;
         let (commit, _) = project_geometry_delta(
             self.dbnum,
@@ -1196,10 +1226,15 @@ impl<'a> UnitDeltaProducer<'a> {
             None,
             &self.target.index.owners,
         )?;
+        for removed_id in &commit.removals {
+            line_removals.push(format!("cl_{removed_id}"));
+        }
         Ok(UnitDelta {
             tube_branch_resets: commit.tube_branch_resets,
             removals: commit.removals,
             upserts: commit.upserts,
+            line_removals,
+            line_upserts,
             model_target: Some(model_target),
             tube_segments,
         })
@@ -1223,6 +1258,10 @@ struct RootSubplan {
     /// （旧键进 `derived_stale` → Remove → 存储对该分支 reset），新管身归它在 T 端的新根去建；
     /// 生产方替它记 0 段的账，管段门按「容器退休的合法整段清空」放行。
     retired_containers: BTreeSet<(u32, u32)>,
+    /// 本根名下需要重算的 3D 线框元素键。
+    regenerate_marks: BTreeSet<(u32, u32)>,
+    /// 本根名下需要删除（或迁出）的 3D 线框元素键。
+    remove_marks: BTreeSet<(u32, u32)>,
 }
 
 impl RootSubplan {
@@ -1233,6 +1272,8 @@ impl RootSubplan {
             && self.regenerate_derived.is_empty()
             && self.derived_stale.is_empty()
             && self.retired_containers.is_empty()
+            && self.regenerate_marks.is_empty()
+            && self.remove_marks.is_empty()
     }
 
     /// 折成 `execute_plan` 吃的 [`UpdatePlan`]，连同 D6 守卫要对的三处来源（[`RootPlanSets`]）。
@@ -1242,8 +1283,12 @@ impl RootSubplan {
             remove: self.remove.clone(),
             regenerate_derived: self.regenerate_derived.clone(),
             derived_stale: self.derived_stale.clone(),
+            regenerate_marks: self.regenerate_marks.clone(),
+            remove_marks: self.remove_marks.clone(),
             ledger: ChangeLedger::new(),
             full_rebuild: None,
+            foreign_targets: Vec::new(),
+            touched_cable_anchors: Vec::new(),
             report: IncrementReport {
                 base_sesno,
                 target_sesno,
@@ -1252,6 +1297,7 @@ impl RootSubplan {
                 derived_to_regenerate: self.regenerate_derived.len(),
                 ..IncrementReport::default()
             },
+            ..UpdatePlan::default()
         };
         (
             plan,
@@ -1323,6 +1369,18 @@ fn restrict_plan_to_root(
             }
         }
     }
+    for mark in &plan.regenerate_marks {
+        if under(*mark, owners_t)? {
+            subplan.regenerate_marks.insert(*mark);
+        } else if under(*mark, owners_s)? {
+            subplan.remove_marks.insert(*mark);
+        }
+    }
+    for mark in &plan.remove_marks {
+        if under(*mark, owners_s)? {
+            subplan.remove_marks.insert(*mark);
+        }
+    }
     Ok(subplan)
 }
 
@@ -1390,11 +1448,22 @@ use crate::fast_model::e3d_mesh_store::{
 pub(crate) struct SourceIndex {
     /// 文件自报的库号（描述符 `db_mark`）——扫的是哪个库由文件说了算，不由调用方转述。
     pub(crate) dbnum: u32,
+    /// 文件自报的库类型（描述符 `db_type_name`）——给按文件重建 `DbSet` 的并行路径选模板。
+    pub(crate) db_type: String,
     pub(crate) roots: Vec<RefNo>,
     /// Shared, never mutated after the scan: one in-memory batch holds as many
     /// `GeneratedSnapshot`s as it has roots, and each used to carry its own copy
     /// of this whole-database table.
     pub(crate) owners: Arc<BTreeMap<(u32, u32), RefNo>>,
+    /// refno → (page_no, offset_words)。E3D 是 append-log：元素一改内容索引就指向新记录，
+    /// 所以位置就是逐元素的版本戳（`e3d-io` 的 `SessionDiff` 正是按索引位置差分的）。
+    /// 面板工件的内容签名用它——跨会话推进时未变的子树位置全同 → 命中，变了的 → 失效。
+    pub(crate) locations: Arc<BTreeMap<(u32, u32), (u32, u32)>>,
+    /// refno → 存储名词的 db1 哈希。房间收组用它挑 FRMW/SBFR 候选——全文件逐元素读
+    /// 行只为按 noun 分组的旧路，换成「候选 + 成员图有界 BFS」后只有候选锥内的元素要读。
+    /// `e3d_attlib::db1_hash(noun)` 可从字符串正算（`elements_with_noun` 同一用法）。
+    /// HashMap 只为「按键取哈希 / 按哈希筛键」服务，候选再排序，比 BTreeMap 省一半建表。
+    pub(crate) noun_hashes: Arc<HashMap<(u32, u32), u32>>,
 }
 
 /// Typed failures of [`E3dModelService::generate_snapshot_source`] that a caller
@@ -1463,6 +1532,8 @@ pub struct GeneratedSnapshot {
     /// 路由成员 / NOZZ 的目录 P 点集，每件一条（`GenerationOutcome::point_sets`）：与几何同一次求值，
     /// 发布时折成 `pe_ptset` 行随根落库（[`crate::fast_model::ptset_rows`]）。
     pub point_sets: Vec<e3d_model::MemberPointSet>,
+    /// 3D 记号线框（`REFGLN`/`REFGAR`/`AID*`/`TRNCUR`/`SNOD`/`RNODE`/`CNODE`/纯 `LINE` 目录件/无规格中心线）。
+    pub marks: Vec<e3d_model::pipeline::MarkLines>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1568,7 +1639,79 @@ fn return_cache(pool: &CachePool, cache: CatalogueMeshCache) {
         .push(cache);
 }
 
-/// The roots of one production run, and the sliding window that keeps their
+/// 环境变量名：生成可以跑在组装前面多远（[`run_ahead`]）。
+pub const RUN_AHEAD_ELEMENTS_ENV: &str = "AIOS_MODEL_RUN_AHEAD_ELEMENTS";
+
+/// 下游是谁，决定生成可以跑在组装前面多远（[`run_ahead`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunAheadFor {
+    /// 下游是进程内投影（页面上的按需生成、数据批次的模型重生成）：收一片只要几十毫秒，生成不被它拖着。
+    /// 领先按元素预算——缺省一片的量（`model_memory_slice_elements`），`AIOS_MODEL_RUN_AHEAD_ELEMENTS` 可调。
+    Projection,
+    /// 下游直接渲染、写库（整库初始化）：收一片要几秒，生成本来就停下来等它。领先照旧按根数。
+    ///
+    /// 这一档不跟着元素预算走是量出来的（2026-12-01，AMS 7997 / 1112 / 8000 三个库先后初始化，私有内存每秒采一次）：
+    /// 按根数 16 根时峰值 2.4 GB；按元素预算 8,000 时 2.9 GB，32,000 时 3.7 GB——下游收不动的时候，领先得越远，
+    /// 同时在算的根和攒着没取走的根就越多，而初始化并没有因此变快（它卡在写库上）。
+    DirectWrite,
+}
+
+/// How far generation may run ahead of the assembler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunAhead {
+    /// The original window: a worker may start a root at most this many roots
+    /// past the last one the assembler took.  Kept as the rollback
+    /// (`AIOS_MODEL_RUN_AHEAD_ELEMENTS=0`).
+    Roots(usize),
+    /// Finished roots the assembler has not taken yet may hold at most
+    /// `budget` generated elements between them — and once that is spent, a
+    /// worker may still start a root within `roots` of the last one the
+    /// assembler took.  The second half is the original window kept as a
+    /// floor: a database of fat roots (thousands of elements each) spends an
+    /// element budget on one or two of them, and must not end up with less
+    /// run-ahead than it had before.
+    Elements { budget: usize, roots: usize },
+}
+
+/// 取值规则。[`RunAheadFor::DirectWrite`] 一律按根数（`roots_window` 根），不看环境变量。
+/// [`RunAheadFor::Projection`]：没设、空白、认不出的值 → 一片的元素预算（`slice_elements`）；`0` → 回到按根数的
+/// 老窗口（回退开关）；别的数就是元素预算本身。
+///
+/// 缺省取一片而不是更多：等着被取走的是烘焙之后的根（[`BakedSnapshot`]，网格已经在盘上），一片的量是十几 MB，
+/// 而 7997 最大的 SITE 上 8,000 与 32,000 出片一样快（7.4 到 7.5 秒对 6.9 到 7.5 秒）——队头慢的那几根
+/// 拖不了一片那么久。
+fn run_ahead_from(
+    consumer: RunAheadFor,
+    raw: Option<&str>,
+    slice_elements: usize,
+    roots_window: usize,
+) -> RunAhead {
+    let roots = roots_window.max(1);
+    if consumer == RunAheadFor::DirectWrite {
+        return RunAhead::Roots(roots);
+    }
+    match raw
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .and_then(|raw| raw.parse::<usize>().ok())
+    {
+        Some(0) => RunAhead::Roots(roots),
+        Some(budget) => RunAhead::Elements { budget, roots },
+        None => RunAhead::Elements {
+            budget: slice_elements.max(1),
+            roots,
+        },
+    }
+}
+
+/// 这一次生产的领先预算。环境变量进程启动后读一次；切片预算与 cohort 宽度每次现读（配置可以热改）。
+fn run_ahead(consumer: RunAheadFor, slice_elements: usize, roots_window: usize) -> RunAhead {
+    static RAW: OnceLock<Option<String>> = OnceLock::new();
+    let raw = RAW.get_or_init(|| std::env::var(RUN_AHEAD_ELEMENTS_ENV).ok());
+    run_ahead_from(consumer, raw.as_deref(), slice_elements, roots_window)
+}
+
+/// The roots of one production run, and the run-ahead budget that keeps their
 /// generated geometry bounded.
 ///
 /// Workers claim by index and write back **into their own slot**; the assembler
@@ -1576,30 +1719,72 @@ fn return_cache(pool: &CachePool, cache: CatalogueMeshCache) {
 /// what makes slice boundaries and the `Required` verdict reproducible, and it
 /// is why `geometry_workers = 1` replays the old sequential run exactly.
 ///
-/// The window is what replaces a per-cohort barrier.  Waiting for a whole
+/// The budget is what replaces a per-cohort barrier.  Waiting for a whole
 /// cohort to finish before starting the next one costs the slowest root of
-/// every cohort, and geometry load is long-tailed; here a worker may run up to
-/// `window` roots ahead of the last one the assembler took, so only the head of
-/// the line can stall anyone.
+/// every cohort, and geometry load is long-tailed.  A fixed window of roots
+/// has the same disease in a milder form: with 16 roots of run-ahead, one slow
+/// root at the head of the line idles every other worker as soon as the 15
+/// behind it are done (7997's largest SITE held 5.6 of 16 permits on average).
+/// So the bound is on what the run-ahead actually costs — the elements parked
+/// in finished roots the assembler has not taken yet ([`RunAhead::Elements`]) —
+/// and a slow head only stalls the others once that much has piled up behind
+/// it, with the old window of roots kept as the floor.
 struct RootQueue {
     roots: Vec<RefNo>,
     /// Next index a worker may claim.
     next: std::sync::atomic::AtomicUsize,
     /// How many roots the assembler has taken off the front.
     committed: std::sync::atomic::AtomicUsize,
-    window: usize,
+    run_ahead: RunAhead,
+    /// Elements held by finished roots the assembler has not taken yet.  Only
+    /// written under the `slots` lock, so a slot and its weight move together.
+    parked: std::sync::atomic::AtomicUsize,
+    /// The assembler is gone ([`AbandonOnDrop`]): nobody will take another root.
+    abandoned: std::sync::atomic::AtomicBool,
     slots: std::sync::Mutex<Vec<Option<anyhow::Result<BakedSnapshot>>>>,
+    /// Wakes the assembler whenever a root lands in its slot, not only when a
+    /// worker runs out of roots to claim: the sooner the head is taken, the
+    /// sooner its slice goes downstream and its weight leaves the budget.
+    landed: tokio::sync::Notify,
 }
 
 impl RootQueue {
-    fn new(roots: Vec<RefNo>, window: usize) -> Self {
+    fn new(roots: Vec<RefNo>, run_ahead: RunAhead) -> Self {
         let slots = std::sync::Mutex::new((0..roots.len()).map(|_| None).collect());
         Self {
             roots,
             next: std::sync::atomic::AtomicUsize::new(0),
             committed: std::sync::atomic::AtomicUsize::new(0),
-            window,
+            run_ahead,
+            parked: std::sync::atomic::AtomicUsize::new(0),
+            abandoned: std::sync::atomic::AtomicBool::new(false),
             slots,
+            landed: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// What a finished root weighs against the run-ahead budget: its generated
+    /// elements, and never less than one — a run of empty or failed roots must
+    /// still fill the budget when nobody is taking them.
+    fn weight(outcome: &anyhow::Result<BakedSnapshot>) -> usize {
+        outcome
+            .as_ref()
+            .map_or(1, |snapshot| snapshot.elements.len().max(1))
+    }
+
+    /// One past the last index a worker may start right now.
+    fn ceiling(&self) -> usize {
+        use std::sync::atomic::Ordering::Acquire;
+        if self.abandoned.load(Acquire) {
+            return 0;
+        }
+        match self.run_ahead {
+            RunAhead::Elements { budget, .. } if self.parked.load(Acquire) < budget => {
+                self.roots.len()
+            }
+            RunAhead::Roots(window) | RunAhead::Elements { roots: window, .. } => {
+                self.roots.len().min(self.committed.load(Acquire) + window)
+            }
         }
     }
 
@@ -1607,25 +1792,17 @@ impl RootQueue {
     /// it to decide how many workers to keep resident.
     fn claimable(&self) -> usize {
         let next = self.next.load(std::sync::atomic::Ordering::Acquire);
-        let ceiling = self
-            .roots
-            .len()
-            .min(self.committed.load(std::sync::atomic::Ordering::Acquire) + self.window);
-        ceiling.saturating_sub(next)
+        self.ceiling().saturating_sub(next)
     }
 
-    /// Claim the next root, or `None` when the run is done or the window is
-    /// full.  Returning `None` is how a worker hands its permit back rather
+    /// Claim the next root, or `None` when the run is done or the budget is
+    /// spent.  Returning `None` is how a worker hands its permit back rather
     /// than waiting on the assembler: a permit holder that waits is exactly the
     /// capacity inversion ADR-052 opens with.
     fn claim(&self) -> Option<(usize, RefNo)> {
         let mut next = self.next.load(std::sync::atomic::Ordering::Acquire);
         loop {
-            let ceiling = self
-                .roots
-                .len()
-                .min(self.committed.load(std::sync::atomic::Ordering::Acquire) + self.window);
-            if next >= ceiling {
+            if next >= self.ceiling() {
                 return None;
             }
             match self.next.compare_exchange_weak(
@@ -1641,33 +1818,59 @@ impl RootQueue {
     }
 
     fn store(&self, slot: usize, outcome: anyhow::Result<BakedSnapshot>) {
-        self.slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)[slot] = Some(outcome);
+        let weight = Self::weight(&outcome);
+        {
+            let mut slots = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slots[slot] = Some(outcome);
+            self.parked
+                .fetch_add(weight, std::sync::atomic::Ordering::Release);
+        }
+        self.landed.notify_one();
     }
 
     /// Take the next root in source order, if its worker has finished.  Taking
-    /// it is also what slides the window forward.
+    /// it is also what gives its weight back to the budget and slides the
+    /// window of roots forward.
     fn take_ready(&self) -> Option<(RefNo, anyhow::Result<BakedSnapshot>)> {
         let committed = self.committed.load(std::sync::atomic::Ordering::Acquire);
-        let outcome = self
-            .slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_mut(committed)?
-            .take()?;
+        let outcome = {
+            let mut slots = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let outcome = slots.get_mut(committed)?.take()?;
+            self.parked
+                .fetch_sub(Self::weight(&outcome), std::sync::atomic::Ordering::Release);
+            outcome
+        };
         self.committed
             .store(committed + 1, std::sync::atomic::Ordering::Release);
         Some((self.roots[committed], outcome))
     }
 }
 
+/// Tells the workers of a run that its assembler is gone — it returned early
+/// (a `Required` failure, a closed consumer) or was dropped mid-await — so they
+/// stop at their next claim instead of generating into slots nobody will take.
+struct AbandonOnDrop(Arc<RootQueue>);
+
+impl Drop for AbandonOnDrop {
+    fn drop(&mut self) {
+        self.0
+            .abandoned
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// One resident worker: one permit, one catalogue cache, and a loop that keeps
-/// claiming until the run is done or the window is full.
+/// claiming until the run is done or the run-ahead budget is spent.
 ///
 /// Dropping the returned future does not cancel the closure — a synchronous CPU
-/// segment cannot be interrupted.  An abandoned worker stops on its own within
-/// at most `window` roots, because nothing is advancing `committed` any more.
+/// segment cannot be interrupted.  An abandoned worker stops at its next claim:
+/// the assembler's [`AbandonOnDrop`] closes the queue on its way out.
 fn spawn_generation_worker(
     set: Arc<DbSet>,
     index: Arc<SourceIndex>,
@@ -1711,6 +1914,8 @@ fn spawn_generation_worker(
                 );
             }
             let lod1_micros = lod1_started.elapsed().as_micros();
+            crate::bench_probe::add("gen.root.evaluate", evaluate_micros);
+            crate::bench_probe::add("gen.root.bake", bake_micros);
             // 一根一行的生成账：整库那一档的墙钟压在哪几根上、是取数+几何还是烘焙，
             // 只有按根记才看得出来——按批记会把长尾摊平（7999 上 25 根里几根就占了 80%）。
             log::info!(
@@ -1873,6 +2078,11 @@ impl<V: Clone> DbnumLru<V> {
         keys.iter()
             .filter_map(|key| self.entries.remove(key).map(|(value, _)| value))
             .collect()
+    }
+
+    /// 全部忘掉（闲下来之后的释放），不计入按上限的逐出数。
+    fn forget_all(&mut self) -> Vec<V> {
+        self.entries.drain().map(|(_, (value, _))| value).collect()
     }
 
     /// 摘掉单条过期缓存（例如它打开的目录依赖库已前移），不计入按上限的逐出数。
@@ -2082,34 +2292,58 @@ pub(crate) fn historical_input_stats() -> crate::fast_model::historical_input::H
     historical_input_cache().stats()
 }
 
+fn lookup_current_cached<V: Clone>(
+    cache: &std::sync::Mutex<DbnumLru<V>>,
+    key: &GenerationInputKey,
+    is_current: impl FnOnce(&V) -> bool,
+) -> Option<V> {
+    // Release the mutex before running `is_current` (which checks file headers) and before
+    // re-locking to evict a stale entry; `if let Some(v) = cache.lock()...` keeps the guard
+    // alive across the entire `if let` body and self-deadlocks when evicting.
+    let cached = {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_touch(key)
+    };
+    let value = cached?;
+    if is_current(&value) {
+        return Some(value);
+    }
+    let stale = {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove_key(key)
+    };
+    drop(stale);
+    drop(value);
+    None
+}
+
 fn generation_input(
     service: &E3dModelService,
     dbnum: u32,
     source_sesno: u32,
 ) -> anyhow::Result<GenerationInput> {
+    // 闲下来之后的释放从这一刻重新算时间（命中缓存也算，`model_idle_release`）。
+    crate::fast_model::model_idle_release::note_generation_use();
     let cache = generation_input_cache();
     let key = (
         dbnum,
         source_sesno,
         generation_input_identity(service, dbnum),
     );
-    if let Some(value) = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get_touch(&key)
-    {
-        if generation_input_still_current(service, &value) {
-            return Ok(value);
+    if let Some(value) = lookup_current_cached(cache, &key, |cached| {
+        let current = generation_input_still_current(service, cached);
+        if !current {
+            log::info!(
+                "dbnum={dbnum} sesno={source_sesno} 生成输入缓存的依赖库或对等库会话已前移，丢弃陈旧 DbSet 重建"
+            );
         }
-        let stale = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove_key(&key);
-        drop(stale);
-        drop(value);
-        log::info!(
-            "dbnum={dbnum} sesno={source_sesno} 生成输入缓存的依赖库或对等库会话已前移，丢弃陈旧 DbSet 重建"
-        );
+        current
+    }) {
+        return Ok(value);
     }
     let input = build_generation_input(service, dbnum, source_sesno)?;
     // 按库数上限（ADR-084，`model_generation_input_max_dbnums`，0 = 不限）：被替 / 被逐的那几份在锁外 drop。
@@ -2237,6 +2471,38 @@ pub(crate) fn forget_generation_input(dbnum: u32) -> usize {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .forget_dbnum(dbnum);
     removed.len()
+}
+
+/// [`forget_all_generation_inputs`] 放掉了什么。体量是放之前量的（`generation_input_cache_footprint`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct GenerationInputsReleased {
+    /// 放掉了几份（一库一份）。
+    pub inputs: usize,
+    /// 这几份的元素缓存里有多少条解析记录。
+    pub parsed_entries: usize,
+    /// 这几份的元素缓存估算多少字节。
+    pub approx_bytes: usize,
+}
+
+/// 生成输入缓存整份放掉（`model_idle_release`：生成闲下来之后）。
+///
+/// 与 [`forget_generation_input`] 同一口径：还握着 `Arc` 的调用方照旧用完，下一次 `generation_input` 从文件重开；
+/// 放掉的值在缓存锁外 drop。历史输入缓存与窗口计划缓存不在这里——它们各有各的容量，窗口计划重算一遍是分钟级的，
+/// 闲下来不该顺手丢掉；三份一起清的是 [`forget_all_cached_db_handles`]（共享盘失联时用，那是另一回事）。
+pub(crate) fn forget_all_generation_inputs() -> GenerationInputsReleased {
+    let Some(cache) = GENERATION_INPUT_CACHE.get() else {
+        return GenerationInputsReleased::default();
+    };
+    let footprint = generation_input_cache_footprint();
+    let removed: Vec<GenerationInput> = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .forget_all();
+    GenerationInputsReleased {
+        inputs: removed.len(),
+        parsed_entries: footprint.iter().map(|db| db.parsed_entries).sum(),
+        approx_bytes: footprint.iter().map(|db| db.approx_bytes).sum(),
+    }
 }
 
 /// 目录库前移后，主动逐出所有在其 `dependency_sessions` 里打开过这些目录库的
@@ -2389,7 +2655,7 @@ fn run_blocking<T>(work: impl FnOnce() -> T) -> T {
 }
 
 pub struct E3dModelService {
-    schema: DirectSchema,
+    schema: Arc<DirectSchema>,
     pins: Vec<DbPin>,
     locator: InMemoryCataLocator,
     project_files: ProjectDbFiles,
@@ -2524,7 +2790,7 @@ impl E3dModelService {
             tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 let (pins, locator, project_files, mdb_dbnums) = current_mdb_source_inventory()?;
                 let uda = current_uda_catalog();
-                let schema = DirectSchema::open_from_env()?;
+                let schema = DirectSchema::shared()?;
                 Ok((pins, locator, project_files, mdb_dbnums, uda, schema))
             })
             .await
@@ -2583,7 +2849,10 @@ impl E3dModelService {
         source: &crate::data_interface::frozen_source::FrozenSource,
         source_token: &str,
         dependencies: &[String],
-        verified_map: &HashMap<String, (crate::data_interface::frozen_source::FrozenSource, String)>,
+        verified_map: &HashMap<
+            String,
+            (crate::data_interface::frozen_source::FrozenSource, String),
+        >,
     ) -> anyhow::Result<Self> {
         let mut files = HashMap::new();
         let mut tokens = vec![source_token.to_string()];
@@ -2784,17 +3053,25 @@ impl E3dModelService {
     /// the atomic publication unit.
     ///
     /// Generation runs continuously: `min(quota, claimable)` resident workers
-    /// keep claiming roots off a shared queue, and may run up to
-    /// `model_regen_execution_group` roots ahead of the last one folded into a
-    /// slice.  That run-ahead is what decouples generation from publication —
-    /// the workers do not stop at every cohort boundary waiting for the slowest
-    /// root in it — and it is also the memory bound: the peak is one window of
-    /// generated roots plus the partial slice.  Under parallel workers the
-    /// element budget can only seal *publication* slices, not cap the in-flight
-    /// set: N workers means N roots being built no matter what the budget says.
-    /// Projects whose roots are unusually fat should lower
-    /// `model_regen_execution_group`, which narrows the window and the cohort
-    /// together.
+    /// keep claiming roots off a shared queue, and may run ahead of the last
+    /// root folded into a slice until the finished roots waiting to be taken
+    /// hold [`run_ahead`] elements between them (one slice's worth unless
+    /// `AIOS_MODEL_RUN_AHEAD_ELEMENTS` says otherwise; a `consumer` that writes
+    /// straight to the database keeps the fixed window of roots, see
+    /// [`RunAheadFor`]).  That run-ahead is what
+    /// decouples generation from publication — the workers do not stop at every
+    /// cohort boundary waiting for the slowest root in it, nor behind one slow
+    /// root at the head of the line — and it is also the memory bound: the peak
+    /// is one run-ahead budget of baked roots, plus the roots being built, plus
+    /// the partial slice.  Under parallel workers neither budget caps the
+    /// in-flight set: N workers means N roots being built no matter what the
+    /// budgets say, and each of them still lands after the budget is spent.
+    /// `AIOS_MODEL_RUN_AHEAD_ELEMENTS=0` restores the fixed window of
+    /// `model_regen_execution_group` roots.
+    ///
+    /// The assembler wakes on every finished root, not only when a worker runs
+    /// out of roots to claim: a slice is sealed and handed downstream as soon
+    /// as its last root lands, while the workers keep going.
     ///
     /// The producer takes no `db_generation_lock`: reading the source file and
     /// evaluating geometry touches neither the projection store nor the root
@@ -2808,6 +3085,7 @@ impl E3dModelService {
         failure_policy: GeometryFailurePolicy,
         sink: &tokio::sync::mpsc::Sender<GeneratedMemoryBatch>,
         rooms: Option<Arc<crate::fast_model::room_model::MemoryRoomCalculator>>,
+        consumer: RunAheadFor,
     ) -> anyhow::Result<()> {
         let pin = self.pin(dbnum)?;
         let source_sesno = self.source_session(pin)?;
@@ -2824,13 +3102,17 @@ impl E3dModelService {
         // evaluating inside that mutex is the convoy ADR-052 opens with — and
         // the pool outlives the waves so the window is the whole run.
         let caches = CachePool::default();
-        let queue = Arc::new(RootQueue::new(roots, root_budget));
+        let queue = Arc::new(RootQueue::new(
+            roots,
+            run_ahead(consumer, element_budget, root_budget),
+        ));
+        let _abandon = AbandonOnDrop(queue.clone());
         let mut workers = futures::stream::FuturesUnordered::new();
         let mut slice = MemorySlice::default();
         loop {
-            // Top the pool back up: a worker that hit the window returned its
-            // permit rather than sit on it, so it has to be re-launched once
-            // the assembler slid the window forward.
+            // Top the pool back up: a worker that found the budget spent
+            // returned its permit rather than sit on it, so it has to be
+            // re-launched once the assembler took roots off the front.
             let wanted = crate::fast_model::concurrency::resident_workers(queue.claimable());
             while workers.len() < wanted {
                 workers.push(spawn_generation_worker(
@@ -2842,10 +3124,24 @@ impl E3dModelService {
                     rooms.clone(),
                 ));
             }
-            let Some(finished) = futures::StreamExt::next(&mut workers).await else {
+            // Nothing left to claim and nobody running: every root has landed
+            // and the drain below took them all on the previous turn.  (A
+            // worker that has finished but was not reaped yet still counts as
+            // running here, so its last root cannot be left behind.)
+            if workers.is_empty() {
                 break;
-            };
-            finished?;
+            }
+            let waiting = crate::bench_probe::span("gen.wait_worker");
+            tokio::select! {
+                biased;
+                finished = futures::StreamExt::next(&mut workers) => {
+                    if let Some(finished) = finished {
+                        finished?;
+                    }
+                }
+                () = queue.landed.notified() => {}
+            }
+            drop(waiting);
             while let Some((root, outcome)) = queue.take_ready() {
                 // A root that cannot be read or evaluated is one dead letter,
                 // not a reason to drop the whole page: a single permanently
@@ -2873,10 +3169,13 @@ impl E3dModelService {
                             .with_context(|| format!("generate root {root}"));
                     }
                 }
-                if slice.is_full(root_budget, element_budget)
-                    && !slice.deliver(dbnum, source_sesno, &input, sink).await
-                {
-                    return Ok(());
+                if slice.is_full(root_budget, element_budget) {
+                    // 下游（投影、渲染、写库）没腾出位置时生产端就停在这一句上；这一格的累计用时
+                    // 就是生成被下游拖住的时间（`bench_probe`）。
+                    let _deliver_probe = crate::bench_probe::span("gen.deliver");
+                    if !slice.deliver(dbnum, source_sesno, &input, sink).await {
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -2891,8 +3190,13 @@ impl E3dModelService {
         mut batch: GeneratedMemoryBatch,
         failure_policy: GeometryFailurePolicy,
     ) -> anyhow::Result<E3dPersistReport> {
+        let lock_probe = crate::bench_probe::span("persist.db_generation_lock_wait");
         let _generation_guard = db_generation_lock(batch.dbnum).lock_owned().await;
+        drop(lock_probe);
+        let older_probe = crate::bench_probe::span("persist.ensure_not_older");
         ensure_not_older_than_persisted(batch.dbnum, batch.source_sesno).await?;
+        drop(older_probe);
+        let _commit_probe = crate::bench_probe::span("persist.commit_slice");
         let chunk_size = crate::options::model_regen_execution_group().max(1);
         let snapshots = std::mem::take(&mut batch.snapshots);
         let mut total = E3dPersistReport::default();
@@ -2955,12 +3259,15 @@ impl E3dModelService {
                     GeometryFailurePolicy::BestEffortFallback,
                     &tx,
                     None,
+                    RunAheadFor::DirectWrite,
                 )
                 .await;
             drop(tx);
             result
         };
         let freeze = async move {
+            // 一库一份的子树签名上下文：所有批共享同一个 index Arc，见到第一批时建一次。
+            let mut signature_index: Option<PanelSignatureIndex> = None;
             while let Some(batch) = rx.recv().await {
                 for (root, error) in batch.failures {
                     sink.send(FrozenGeneration {
@@ -2971,6 +3278,7 @@ impl E3dModelService {
                     .map_err(|_| anyhow::anyhow!("initialization journal receiver closed"))?;
                 }
                 for (root, snapshot) in batch.snapshots {
+                    let signature_index = &mut signature_index;
                     let outcome = (|| -> anyhow::Result<ProjectionCommit> {
                         anyhow::ensure!(
                             snapshot.report.failed.is_empty(),
@@ -2988,7 +3296,7 @@ impl E3dModelService {
                             published: None,
                             projection_complete: false,
                         };
-                        let (projection, _) = project_geometry_delta(
+                        let (mut projection, _) = project_geometry_delta(
                             dbnum,
                             batch.source_sesno,
                             snapshot.elements,
@@ -2996,6 +3304,21 @@ impl E3dModelService {
                             Some(&publication),
                             &batch.index.owners,
                         )?;
+                        // 内容签名：DFS 读到的元素（visited）全落在子树里，才证明「子树位置未变 ⇒
+                        // 输出未变」成立——读面越出子树（跟着参照读了别家）的根不给签名，退回版本键。
+                        // 这里只交子树摘要：依赖身份由 preload 侧按冻结令牌组装进键（`panel_signature_input`），
+                        // 生成侧不重复发明一份依赖哈希。
+                        let ctx = signature_index
+                            .get_or_insert_with(|| PanelSignatureIndex::from_index(&batch.index));
+                        if let Some((subtree, subtree_sig)) = ctx.subtree_with_signature(root) {
+                            if snapshot
+                                .visited
+                                .iter()
+                                .all(|r| subtree.contains(&(r.word0, r.word1)))
+                            {
+                                projection.panel_signature = Some(subtree_sig);
+                            }
+                        }
                         // Mesh files are content addressed. Flush dependencies before
                         // the queue may acknowledge this envelope after a crash.
                         for mesh in projection
@@ -3041,8 +3364,16 @@ impl E3dModelService {
         crate::native_runtime::ensure_geometry_runtime()?;
         let (sender, mut receiver) = tokio::sync::mpsc::channel::<GeneratedMemoryBatch>(1);
         let produce = async move {
+            let _probe = crate::bench_probe::span("gen.produce_slices");
             let outcome = self
-                .produce_slices(dbnum, roots, failure_policy, &sender, rooms)
+                .produce_slices(
+                    dbnum,
+                    roots,
+                    failure_policy,
+                    &sender,
+                    rooms,
+                    RunAheadFor::Projection,
+                )
                 .await;
             // Closing the last sender is what ends the consumer's loop.
             drop(sender);
@@ -3130,6 +3461,7 @@ impl E3dModelService {
                 projection_complete: false,
             };
             let point_sets = snapshot.point_sets;
+            let baked_lines = snapshot.lines;
             let (mut commit, mut report) = project_geometry_delta(
                 dbnum,
                 source_sesno,
@@ -3138,10 +3470,16 @@ impl E3dModelService {
                 Some(&publication),
                 &index.owners,
             )?;
-            // 初始切片与整根重生成同一条规矩：P 点行随根落（ptset 分表计划 W2）。
+            // 初始切片与整根重生成同一条规矩：P 点行与 3D 线框随根落。
             commit.point_sets = Some(crate::fast_model::ptset_rows::project_point_sets(
                 root, point_sets,
             ));
+            let projected_lines =
+                project_baked_lines(root, dbnum, source_sesno, baked_lines, &index.owners)?;
+            if let Some((_, receipt)) = commit.receipt.as_mut() {
+                receipt.published_line_count = projected_lines.len();
+            }
+            commit.lines = Some(projected_lines);
             report.skipped += snapshot.report.skipped.len();
             report.failed += root_failed;
             report.note_lod1(snapshot.lod1);
@@ -3174,7 +3512,9 @@ impl E3dModelService {
             wanted.push(root);
         }
         let images = crate::fast_model::durable_root_hydrate::load_for_republish(&wanted).await;
-        Some(crate::fast_model::durable_root_hydrate::HydrateGuard::arm(images))
+        Some(crate::fast_model::durable_root_hydrate::HydrateGuard::arm(
+            images,
+        ))
     }
 
     /// 刚体前移执行体（ADR-066 B6）的**存储半边**：把「只动摆放」的根从整根重算改成「投影记录左乘
@@ -3203,7 +3543,8 @@ impl E3dModelService {
     ) -> anyhow::Result<RigidMotionReport> {
         let _generation_guard = db_generation_lock(dbnum).lock_owned().await;
         ensure_not_older_than_persisted(dbnum, target_sesno).await?;
-        let _hydrate = Self::arm_durable_hydrate(self.mesh_dir.as_path(), units, target_sesno).await;
+        let _hydrate =
+            Self::arm_durable_hydrate(self.mesh_dir.as_path(), units, target_sesno).await;
         run_blocking(|| {
             self.republish_roots_by_rigid_motion_on(
                 ModelMemoryStore::global(),
@@ -3239,7 +3580,12 @@ impl E3dModelService {
         crate::fast_model::durable_root_hydrate::install_armed(
             store,
             mesh_dir,
-            &republish_specs(units.iter().map(|unit| (unit.root_refno.as_str(), unit.source_start_sesno)), target_sesno),
+            &republish_specs(
+                units
+                    .iter()
+                    .map(|unit| (unit.root_refno.as_str(), unit.source_start_sesno)),
+                target_sesno,
+            ),
         );
         for unit in units {
             let root_refno = &unit.root_refno;
@@ -3302,7 +3648,8 @@ impl E3dModelService {
             let model_target = match (|| -> anyhow::Result<_> {
                 self.hydrate_published_dependencies(&old_receipt, &dependency_sessions)?;
                 if old_receipt.model_target.is_none()
-                    && old_receipt.published_via == crate::fast_model::durable_root_hydrate::HYDRATED_VIA
+                    && old_receipt.published_via
+                        == crate::fast_model::durable_root_hydrate::HYDRATED_VIA
                 {
                     old_receipt.model_target = Some(self.model_target(
                         dbnum,
@@ -3359,6 +3706,7 @@ impl E3dModelService {
                         model_target: Some(model_target),
                         manifest_hash: manifest_digest,
                         geometry_count,
+                        published_line_count: 0,
                         published_via: "transform".into(),
                         room: None,
                     },
@@ -3396,7 +3744,8 @@ impl E3dModelService {
     ) -> anyhow::Result<UnitPublishReport> {
         let _generation_guard = db_generation_lock(dbnum).lock_owned().await;
         ensure_not_older_than_persisted(dbnum, target_sesno).await?;
-        let _hydrate = Self::arm_durable_hydrate(self.mesh_dir.as_path(), units, target_sesno).await;
+        let _hydrate =
+            Self::arm_durable_hydrate(self.mesh_dir.as_path(), units, target_sesno).await;
         run_blocking(|| {
             republish_roots_by_unit_delta_on(
                 ModelMemoryStore::global(),
@@ -3552,11 +3901,23 @@ impl E3dModelService {
         let pin = self.pin(dbnum)?;
         let source_sesno = self.source_session(pin)?;
         let input = generation_input(self, dbnum, source_sesno)?;
-        let mut roots = crate::data_interface::generation_root::enumerate_generation_roots(
+        let unit_types = crate::data_interface::generation_root::configured_delivery_unit_types();
+        let roots = crate::data_interface::generation_root::enumerate_generation_roots(
             &input.set,
             &input.index.roots,
-            &crate::data_interface::generation_root::configured_delivery_unit_types(),
+            &unit_types,
         )?;
+        // init 枚举出的根集顺手写进窗口规划的根集缓存——首个数据窗 `roots_S` 直接命中，
+        // 不再为这个库冷枚举一遍（键：文件+sesno+口径+索引形状，同一份输入才命中）。
+        crate::data_interface::window_root_plan::remember_root_set(
+            dbnum,
+            std::path::Path::new(&pin.file),
+            source_sesno,
+            &unit_types,
+            input.index.as_ref(),
+            std::sync::Arc::new(roots.clone()),
+        );
+        let mut roots = roots;
         // 共享遍历本就唯一；留这道护栏，畸形成员图不至于让任务总数与真正生成的集合对不上。
         let mut seen = std::collections::HashSet::new();
         roots.retain(|root| seen.insert(root.root.to_pdms_str()));
@@ -3682,7 +4043,7 @@ impl E3dModelService {
         mesh_dir: PathBuf,
     ) -> anyhow::Result<Self> {
         Ok(Self {
-            schema: DirectSchema::open_from_env()?,
+            schema: DirectSchema::shared()?,
             pins,
             locator,
             project_files: Arc::new(HashMap::new()),
@@ -3933,6 +4294,7 @@ impl E3dModelService {
                 Some(self.model_target(dbnum, source_sesno, dependency_sessions)?);
             let carried_room = snapshot.room;
             let point_sets = snapshot.point_sets;
+            let baked_lines = snapshot.lines;
             let (mut commit, mut projected) = project_geometry_delta(
                 dbnum,
                 source_sesno,
@@ -3943,14 +4305,17 @@ impl E3dModelService {
             )?;
             // bake 时算好的房间边随这一根的回执走（B/T3）：只有整根重生成这一条路带；清单没变、几何一条不重写的
             // 那种回执也带——边对着同一份构件集，flush 时照样能用。
+            let projected_lines =
+                project_baked_lines(root, dbnum, source_sesno, baked_lines, &index.owners)?;
             if let Some((_, receipt)) = commit.receipt.as_mut() {
                 receipt.room = carried_room;
+                receipt.published_line_count = projected_lines.len();
             }
-            // 路由成员的 P 点集也随整根重生成走（ptset 分表计划 W2）：清单没变的回执照带——几何一样不等于 P 点行已经在
-            // （换 vendor 后第一次重建正是这种），行便宜，写就是了。
+            // 路由成员的 P 点集与 3D 线框均随整根重生成走：清单没变的回执照带。
             commit.point_sets = Some(crate::fast_model::ptset_rows::project_point_sets(
                 root, point_sets,
             ));
+            commit.lines = Some(projected_lines);
             projected.skipped += root_skipped;
             projected.failed += root_failed;
             projected.note_lod1(snapshot.lod1);
@@ -4391,7 +4756,7 @@ impl InitializationTargetPlanner {
             .filter(|pin| !pin.db_type.eq_ignore_ascii_case("CATA"))
             .collect();
         let base_locator = InMemoryCataLocator::from_parts(HashMap::new(), files);
-        let schema = DirectSchema::open_from_env()?;
+        let schema = DirectSchema::shared()?;
         Self::from_parts(
             base_pins,
             base_locator,
@@ -4589,9 +4954,9 @@ impl VerifiedInitializationInventory {
                     .await?
             }
         };
-        let schema = tokio::task::spawn_blocking(DirectSchema::open_from_env)
+        let schema = tokio::task::spawn_blocking(DirectSchema::shared)
             .await
-            .context("DirectSchema::open_from_env task failed")??;
+            .context("DirectSchema::shared task failed")??;
         let mut service = E3dModelService {
             schema,
             pins: self.base_pins.clone(),
@@ -4607,12 +4972,10 @@ impl VerifiedInitializationInventory {
         };
         E3dModelService::apply_frozen_source_pin(&mut service, &verified_source)?;
         let mut verified_map = self.verified_deps.clone();
-        verified_map
-            .entry(source_token.clone())
-            .or_insert_with(|| {
-                let digest = hex::encode(Sha256::digest(source_token.as_bytes()));
-                (verified_source.clone(), digest)
-            });
+        verified_map.entry(source_token.clone()).or_insert_with(|| {
+            let digest = hex::encode(Sha256::digest(source_token.as_bytes()));
+            (verified_source.clone(), digest)
+        });
         E3dModelService::apply_initialization_dependencies(
             service,
             &verified_source,
@@ -4643,7 +5006,7 @@ fn current_uda_catalog() -> Option<Arc<e3d_io::uda_catalog::UdaCatalog>> {
             mdb_membership::resolve(option, &option.project_name, &option.mdb_name).map(Arc::new)
         });
     let catalog = membership.and_then(|membership| {
-        let schema = Arc::new(DirectSchema::open_from_env()?);
+        let schema = DirectSchema::shared()?;
         crate::data_interface::uda_catalog_provider::UdaCatalogProvider::shared(&membership, schema)
             .get()
     });
@@ -4818,7 +5181,10 @@ fn build_base_mdb_sources(
 fn merge_shadowed_project_files(
     project_files: &mut HashMap<(String, u32), ProjectDbFile>,
     membership: &mdb_membership::MdbMembership,
-    shadowed_headers: &HashMap<PathBuf, Option<crate::data_interface::db_file_header::DbFileHeader>>,
+    shadowed_headers: &HashMap<
+        PathBuf,
+        Option<crate::data_interface::db_file_header::DbFileHeader>,
+    >,
     mut project_of: impl FnMut(&Path) -> Option<String>,
 ) {
     for item in membership.model_databases() {
@@ -5071,6 +5437,7 @@ fn generate_snapshot_from_set(
         report: outcome.report,
         visited: outcome.visited,
         point_sets: outcome.point_sets,
+        marks: outcome.marks,
     })
 }
 
@@ -5100,6 +5467,7 @@ fn generate_snapshot_from_set_with_hooks(
         report: outcome.report,
         visited: outcome.visited,
         point_sets: outcome.point_sets,
+        marks: outcome.marks,
     })
 }
 
@@ -5166,6 +5534,20 @@ pub struct BakedElement {
     pub room_edges: Vec<crate::fast_model::room_model::ElementRoomEdge>,
 }
 
+/// 一条已落内容寻址 `.lines` 文件的线框元数据（不含祖先链；发布段按 `owners` 补全为 [`ProjectedLine`]）。
+#[derive(Debug, Clone)]
+pub struct BakedLineEntry {
+    pub record_id: String,
+    pub source_refno: RefNo,
+    pub noun: String,
+    pub name: Option<String>,
+    pub kind: LineKind,
+    pub line_id: String,
+    pub segment_offset: u32,
+    pub segment_count: u32,
+    pub world_bounds: [[f32; 3]; 2],
+}
+
 /// A generated root after baking.  It carries no `owners`: publication reads
 /// the batch's own source index, and the single-root historical path keeps
 /// using [`GeneratedSnapshot`].
@@ -5179,6 +5561,8 @@ pub struct BakedSnapshot {
     pub room: Option<crate::fast_model::model_memory_store::CarriedRoomEdges>,
     /// 随 [`GeneratedSnapshot::point_sets`] 原样带过来；烤制不动 P 点。
     pub point_sets: Vec<e3d_model::MemberPointSet>,
+    /// 这一根经 `.lines` 落盘后的全部 3D 线框元数据（与实体完全隔离）。
+    pub lines: Vec<BakedLineEntry>,
     /// 这一根的显示用粗网格账（`AIOS_MESH_LOD1` 关着时全零）。只进报表，不进身份、投影与回执。
     pub lod1: crate::fast_model::mesh_lod1::Lod1Bake,
 }
@@ -5200,6 +5584,7 @@ fn bake_element(
     mesh_dir: &Path,
     rooms: Option<&crate::fast_model::room_model::MemoryRoomCalculator>,
 ) -> anyhow::Result<BakedElement> {
+    let bounds_probe = crate::bench_probe::span("bake.world_bounds");
     let world_bounds = {
         let world_mesh = element.parts.as_deref().map_or_else(
             || crate::fast_model::manifold_csg::manifold_to_plant_mesh(&element.solid),
@@ -5208,7 +5593,10 @@ fn bake_element(
         let aabb = world_mesh.aabb.context("world PlantMesh missing AABB")?;
         [point3(&aabb.mins), point3(&aabb.maxs)]
     };
+    drop(bounds_probe);
+    let mesh_probe = crate::bench_probe::span("bake.element_mesh");
     let (mesh, mesh_id) = element_mesh(&element)?;
+    drop(mesh_probe);
     // Only a canonical primitive persists a local box.
     let local_bounds = match element.primitive_instance.as_ref() {
         Some(_) => {
@@ -5217,7 +5605,10 @@ fn bake_element(
         }
         None => None,
     };
+    let file_probe = crate::bench_probe::span("bake.ensure_mesh_file");
     let mesh_write = ensure_mesh_file(&mesh_dir.join(format!("{mesh_id}.mesh")), &mesh)?;
+    drop(file_probe);
+    let _rooms_probe = crate::bench_probe::span("bake.room_edges");
     let room_edges = match rooms {
         Some(rooms) => {
             let input = baked_room_input(
@@ -5376,11 +5767,185 @@ fn incomplete_root_policy(published: bool, has_geometry_rows: bool) -> Incomplet
 /// deciding there costs a discarded candidate its triangulation — its meshes
 /// are content-addressed, so a root that published before rewrites nothing —
 /// and it is the only order in which both halves can reach the same verdict.
+/// 提取实体上的目录中心线（`DegenerateCatalogueShape::Line`）与独立 `MarkLines`，
+/// 按 `LineKind` 聚合成最多 5 份内容寻址 `<line_id>.lines` 文件（防止万级轴网写入碎文件）。
+fn bake_lines(
+    elements: &[GeneratedElement],
+    marks: &[e3d_model::pipeline::MarkLines],
+    mesh_dir: &Path,
+) -> anyhow::Result<Vec<BakedLineEntry>> {
+    struct PendingEntry {
+        record_id: String,
+        source_refno: RefNo,
+        noun: String,
+        name: Option<String>,
+        segment_offset: u32,
+        segment_count: u32,
+        world_bounds: [[f32; 3]; 2],
+    }
+
+    let mut by_kind: BTreeMap<LineKind, (Vec<f32>, Vec<PendingEntry>)> = BTreeMap::new();
+
+    let push_segments = |by_kind: &mut BTreeMap<LineKind, (Vec<f32>, Vec<PendingEntry>)>,
+                         kind: LineKind,
+                         record_id: String,
+                         source_refno: RefNo,
+                         noun: String,
+                         name: Option<String>,
+                         segs: &[[glam::DVec3; 2]]| {
+        const FLOATS_PER_SEGMENT: usize = 6;
+        let (buf, entries) = by_kind.entry(kind).or_default();
+        let start_seg = (buf.len() / FLOATS_PER_SEGMENT) as u32;
+        let mut min = [f32::INFINITY; 3];
+        let mut max = [f32::NEG_INFINITY; 3];
+        let mut count = 0u32;
+        for [a, b] in segs {
+            let pts = [
+                a.x as f32, a.y as f32, a.z as f32, b.x as f32, b.y as f32, b.z as f32,
+            ];
+            if !pts.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            buf.extend_from_slice(&pts);
+            for p in [[pts[0], pts[1], pts[2]], [pts[3], pts[4], pts[5]]] {
+                for axis in 0..3 {
+                    min[axis] = min[axis].min(p[axis]);
+                    max[axis] = max[axis].max(p[axis]);
+                }
+            }
+            count = count.saturating_add(1);
+        }
+        if count > 0 {
+            entries.push(PendingEntry {
+                record_id,
+                source_refno,
+                noun,
+                name,
+                segment_offset: start_seg,
+                segment_count: count,
+                world_bounds: [min, max],
+            });
+        }
+    };
+
+    for mark in marks {
+        if mark.lines.is_empty() {
+            continue;
+        }
+        let segs: Vec<[glam::DVec3; 2]> = mark.lines.iter().map(|line| line.ends()).collect();
+        let kind = LineKind::from_noun(&mark.noun);
+        let record_id = format!("mark_{}_{}", mark.refno.word0, mark.refno.word1);
+        push_segments(
+            &mut by_kind,
+            kind,
+            record_id,
+            mark.refno,
+            mark.noun.clone(),
+            mark.name.clone(),
+            &segs,
+        );
+    }
+
+    for element in elements {
+        if element.degenerate_parts.is_empty() {
+            continue;
+        }
+        let mut segs = Vec::new();
+        for part in &element.degenerate_parts {
+            let e3d_model::elmodl::DegenerateCatalogueShape::Line { length_mm } = part.shape
+            else {
+                continue;
+            };
+            if !(length_mm.is_finite() && length_mm > 0.0) {
+                continue;
+            }
+            let world = element.world * part.local_transform;
+            let centre = world.w_axis.truncate();
+            let Some(dir) = world.z_axis.truncate().try_normalize() else {
+                continue;
+            };
+            let half = dir * (length_mm * 0.5);
+            segs.push([centre - half, centre + half]);
+        }
+        if segs.is_empty() {
+            continue;
+        }
+        let source_refno = geometry_source_refno(&element.geometry_id)?;
+        let geom_id = geometry_record_id(&element.geometry_id, source_refno);
+        let record_id = format!("cl_{geom_id}");
+        push_segments(
+            &mut by_kind,
+            LineKind::Centreline,
+            record_id,
+            source_refno,
+            element.noun.clone(),
+            element.name.clone(),
+            &segs,
+        );
+    }
+
+    let mut out = Vec::new();
+    for (kind, (points, entries)) in by_kind {
+        if points.is_empty() || entries.is_empty() {
+            continue;
+        }
+        let line_id = baked_lines_id(kind, &points);
+        let path = mesh_dir.join(format!("{line_id}.lines"));
+        ensure_lines_file(&path, kind, &points)?;
+        for entry in entries {
+            out.push(BakedLineEntry {
+                record_id: entry.record_id,
+                source_refno: entry.source_refno,
+                noun: entry.noun,
+                name: entry.name,
+                kind,
+                line_id: line_id.clone(),
+                segment_offset: entry.segment_offset,
+                segment_count: entry.segment_count,
+                world_bounds: entry.world_bounds,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn project_baked_lines(
+    root: RefNo,
+    dbnum: u32,
+    source_sesno: u32,
+    baked: Vec<BakedLineEntry>,
+    owners: &BTreeMap<(u32, u32), RefNo>,
+) -> anyhow::Result<Vec<ProjectedLine>> {
+    let mut projected = Vec::with_capacity(baked.len());
+    for entry in baked {
+        let ancestors = ancestor_chain(entry.source_refno, owners)?;
+        projected.push(ProjectedLine {
+            record_id: entry.record_id,
+            root,
+            source_refno: entry.source_refno,
+            dbnum,
+            source_sesno,
+            noun: entry.noun,
+            name: entry.name,
+            kind: entry.kind,
+            line_id: entry.line_id,
+            segment_offset: entry.segment_offset,
+            segment_count: entry.segment_count,
+            world_bounds: entry.world_bounds,
+            ancestors,
+        });
+    }
+    Ok(projected)
+}
+
 fn bake_snapshot(
     snapshot: GeneratedSnapshot,
     mesh_dir: &Path,
     rooms: Option<&crate::fast_model::room_model::MemoryRoomCalculator>,
 ) -> anyhow::Result<BakedSnapshot> {
+    let lines_probe = crate::bench_probe::span("bake.lines");
+    let lines = bake_lines(&snapshot.elements, &snapshot.marks, mesh_dir)?;
+    drop(lines_probe);
     let elements = bake_elements(snapshot.elements, mesh_dir, rooms)?;
     // 随根走的那一份边（B/T3）：这一根全部几何的构件（有边没边都在册，flush 时与投影记录比对）+ 各元素的边收拢。
     let room = match rooms {
@@ -5408,6 +5973,7 @@ fn bake_snapshot(
         visited: snapshot.visited,
         room,
         point_sets: snapshot.point_sets,
+        lines,
         lod1: Default::default(),
     })
 }
@@ -5636,6 +6202,7 @@ pub(crate) fn republish_roots_by_unit_delta_on(
                     model_target: delta.model_target,
                     manifest_hash: String::new(),
                     geometry_count: 0,
+                    published_line_count: 0,
                     published_via: "unit".into(),
                     room: None,
                 },
@@ -5643,6 +6210,10 @@ pub(crate) fn republish_roots_by_unit_delta_on(
             scope: CommitScope::Partial,
             // 局部清单不带 P 点：只重建了变了的几件，整根的点集在存储里照旧（`None` = 不动）。
             point_sets: None,
+            panel_signature: None,
+            lines: None,
+            line_removals: delta.line_removals,
+            line_upserts: delta.line_upserts,
         });
         landing.push((root_refno.clone(), receipt_only));
     }
@@ -5698,6 +6269,7 @@ fn cached_root_commit(
                 model_target: publication.model_target.clone(),
                 manifest_hash: published.manifest_hash.clone(),
                 geometry_count: published.geometry_count,
+                published_line_count: published.published_line_count,
                 published_via: "regen".into(),
                 room: None,
             },
@@ -5943,6 +6515,7 @@ fn project_geometry_delta(
                 model_target: publication.model_target.clone(),
                 manifest_hash,
                 geometry_count,
+                published_line_count: 0,
                 published_via: "regen".into(),
                 room: None,
             },
@@ -6018,7 +6591,7 @@ pub(crate) fn element_mesh(element: &GeneratedElement) -> anyhow::Result<(PlantM
     match element.primitive_instance.as_ref() {
         Some(instance) => {
             let canonical = canonical_primitive_mesh(instance.key)?;
-            let mesh = crate::fast_model::manifold_csg::manifold_to_plant_mesh(&canonical);
+            let mesh = crate::fast_model::manifold_csg::manifold_to_plant_mesh(&*canonical);
             let mesh_id = canonical_mesh_id(instance.key, &mesh);
             Ok((mesh, mesh_id))
         }
@@ -6060,7 +6633,7 @@ pub(crate) fn local_generated_mesh(element: &GeneratedElement) -> PlantMesh {
             vertex.z = 0.0;
         }
     }
-    mesh
+    crate::fast_model::mesh_coplanar_clean::clean_coplanar_mesh_if_enabled(mesh)
 }
 
 /// 按路径 + 长度 + mtime + 会话记一个文件的身份。**只给模板** `attlib.dat`（静态文件，换版就是换文件）用；
@@ -6148,10 +6721,20 @@ pub(crate) fn scan_index(path: &Path, sesno: Option<u32>) -> anyhow::Result<Sour
     }?;
     let mut indexed = BTreeSet::new();
     let mut owners = BTreeMap::new();
+    let mut locations = BTreeMap::new();
+    let mut noun_hashes = HashMap::new();
     for element in engine.scan_elements(ScanTier::Header)? {
         let element = element?;
         indexed.insert((element.refno.word0, element.refno.word1));
         owners.insert((element.refno.word0, element.refno.word1), element.owner);
+        locations.insert(
+            (element.refno.word0, element.refno.word1),
+            (element.page_no, element.offset_words),
+        );
+        noun_hashes.insert(
+            (element.refno.word0, element.refno.word1),
+            element.noun_hash,
+        );
     }
     let roots = owners
         .iter()
@@ -6163,9 +6746,186 @@ pub(crate) fn scan_index(path: &Path, sesno: Option<u32>) -> anyhow::Result<Sour
         .collect();
     Ok(SourceIndex {
         dbnum: engine.descriptor().db_mark,
+        db_type: engine.descriptor().db_type_name().unwrap_or_default(),
         roots,
         owners: Arc::new(owners),
+        locations: Arc::new(locations),
+        noun_hashes: Arc::new(noun_hashes),
     })
+}
+
+/// `scan_index` 的进程内缓存：键 = (canonical 路径, 文件戳, sesno)。
+///
+/// E3D 会话不可变（append-log）：给定文件内容与 sesno，索引结果确定。文件有任何写
+/// （追加会话/回写头/原子替换）`(file_id, len, mtime)` 必动其一 → 戳变 → 重扫。同一个
+/// `(file, sesno)` 在一窗里被 plan（index_S/T）、房间拓扑收组、面板签名各扫一遍的旧路，
+/// 命中后只付第一次扫描；跨窗链上上一窗的 index_T 还能当本窗 index_S 复用。
+/// 缓存 6 格（小库不挤兑大库），按份数算、不按字节算。一份索引常驻约 92 字节 / 元素（审核 N7，
+/// 2026-11-25 实测，`live_ams7997_source_index_resident_memory`）：ams7997（17 万元素）15 MiB，
+/// ams7351（335 万元素）292 MiB。样例工程的设计库都在前一个量级；几百万元素的库占满 6 格是 GiB 级，
+/// 到那时要改成按字节封顶。
+pub(crate) fn scan_index_cached(path: &Path, sesno: Option<u32>) -> anyhow::Result<SourceIndex> {
+    use std::sync::Mutex;
+    #[derive(PartialEq)]
+    struct ScanStamp {
+        file_index: u64,
+        volume_serial: u32,
+        len: u64,
+        modified: Option<std::time::SystemTime>,
+    }
+    static CACHE: OnceLock<Mutex<VecDeque<(PathBuf, ScanStamp, Option<u32>, SourceIndex)>>> =
+        OnceLock::new();
+
+    #[cfg(unix)]
+    let stamp = {
+        let metadata =
+            std::fs::metadata(path).with_context(|| format!("盖戳索引扫描 {}", path.display()))?;
+        use std::os::unix::fs::MetadataExt;
+        ScanStamp {
+            file_index: metadata.ino(),
+            volume_serial: metadata.dev() as u32,
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        }
+    };
+    #[cfg(windows)]
+    let stamp = {
+        let metadata =
+            std::fs::metadata(path).with_context(|| format!("盖戳索引扫描 {}", path.display()))?;
+        use std::os::windows::fs::MetadataExt;
+        ScanStamp {
+            file_index: metadata.file_index().unwrap_or_default(),
+            volume_serial: metadata.volume_serial_number().unwrap_or_default(),
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        }
+    };
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, _, _, index)) = guard
+            .iter()
+            .find(|(p, s, n, _)| *p == canonical && *s == stamp && *n == sesno)
+        {
+            return Ok(index.clone());
+        }
+    }
+    let scanned = scan_index(path, sesno)?;
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.retain(|(p, _, n, _)| !(*p == canonical && *n == sesno));
+    guard.push_back((canonical, stamp, sesno, scanned.clone()));
+    while guard.len() > 6 {
+        guard.pop_front();
+    }
+    Ok(scanned)
+}
+
+/// 面板工件的「子树内容签名」上下文：一库一份，owners 求逆出 children 后 DFS 收子树，
+/// 再对子树每个 refno 的 (page_no, offset_words) 定序摘要。位置=E3D 版本戳，见
+/// [`SourceIndex::locations`]。同一次签名在工件写侧（generate_frozen_roots）与读侧
+/// （room_resident::plan_panel_preload_entries）用同一份实现，键才能对得上。
+pub(crate) struct PanelSignatureIndex {
+    locations: Arc<BTreeMap<(u32, u32), (u32, u32)>>,
+    children: HashMap<(u32, u32), Vec<(u32, u32)>>,
+}
+
+/// 子树比这个还大就不是面板量级了——不为它出签名（防一根巨型 SITE 触发全库 DFS）。
+const PANEL_SIGNATURE_MAX_SUBTREE: usize = 8192;
+
+/// 签名方案的版本：算法或覆盖口径一动，所有旧工件键自然对不上、按 miss 退化。
+const PANEL_SIGNATURE_SCHEME: &str = "panelsig-v1";
+
+impl PanelSignatureIndex {
+    pub(crate) fn from_index(index: &SourceIndex) -> Self {
+        // children 只喂 DFS 挂起集——产物是 BTreeSet 与定序摘要，与入栈顺序无关，
+        // 用 HashMap 收 20 万级 owner 反转比 BTreeMap 便宜一个量级。父不在索引里的孤儿
+        // 子项留着也无害：子树遍历从根出发按 children 走，永远查不到它们那一格。
+        let mut children: HashMap<(u32, u32), Vec<(u32, u32)>> =
+            HashMap::with_capacity(index.owners.len());
+        for (&key, &owner) in index.owners.iter() {
+            let parent = (owner.word0, owner.word1);
+            if parent != key && owner.is_valid() {
+                children.entry(parent).or_default().push(key);
+            }
+        }
+        Self {
+            locations: Arc::clone(&index.locations),
+            children,
+        }
+    }
+
+    /// root 的子树集合 + 签名。子树超上限或元素缺位置（索引不该缺，缺了按损坏处理）
+    /// 返回 `None`——调用方退回「没有签名」的 miss 路径，语义与今天全失效一致。
+    pub(crate) fn subtree_with_signature(
+        &self,
+        root: RefNo,
+    ) -> Option<(BTreeSet<(u32, u32)>, String)> {
+        let mut subtree = BTreeSet::new();
+        let mut stack = vec![(root.word0, root.word1)];
+        while let Some(key) = stack.pop() {
+            if !subtree.insert(key) {
+                continue;
+            }
+            if subtree.len() > PANEL_SIGNATURE_MAX_SUBTREE {
+                return None;
+            }
+            if let Some(kids) = self.children.get(&key) {
+                stack.extend(kids.iter().copied());
+            }
+        }
+        let mut digest = Sha256::new();
+        for &key in &subtree {
+            let (page, offset) = *self.locations.get(&key)?;
+            digest.update(key.0.to_le_bytes());
+            digest.update(key.1.to_le_bytes());
+            digest.update(page.to_le_bytes());
+            digest.update(offset.to_le_bytes());
+        }
+        Some((subtree, hex::encode(digest.finalize())))
+    }
+}
+
+/// 工件键里签名那一段的组装：`{版本}:{依赖摘要}:{子树摘要}`。依赖摘要由 preload 侧按
+/// 「除本文件外全部冻结令牌 + DICT 身份」算——文件自己的代际变化由子树位置负责，
+/// 依赖文件变了（含同会话恢复的极端情况，令牌里带文件身份锚）整条键就换。
+pub(crate) fn panel_signature_input(deps_digest: &str, subtree_signature: &str) -> String {
+    format!("{PANEL_SIGNATURE_SCHEME}:{deps_digest}:{subtree_signature}")
+}
+
+/// 依赖摘要：`dep_tokens` 里去掉 `own_dbnum` 那个文件自己的令牌，其余令牌 + DICT 身份
+/// 定序摘要。两侧（preload 的计划与回执）喂同一份字符串，键才配得平。
+pub(crate) fn panel_deps_digest(
+    dep_tokens: &[String],
+    dict_identities: &std::collections::HashMap<u32, String>,
+    own_dbnum: u32,
+) -> String {
+    let mut deps: Vec<&String> = dep_tokens
+        .iter()
+        .filter(|token| {
+            crate::data_interface::frozen_source::FrozenSource::from_commit_token_json(token)
+                .map(|source| source.dbnum() as u32 != own_dbnum)
+                .unwrap_or(true)
+        })
+        .collect();
+    deps.sort();
+    let mut digest = Sha256::new();
+    for token in deps {
+        digest.update(token.as_bytes());
+        digest.update(b"\n");
+    }
+    let mut dict: Vec<_> = dict_identities.iter().collect();
+    dict.sort();
+    for (dbnum, identity) in dict {
+        digest.update(dbnum.to_le_bytes());
+        digest.update(identity.as_bytes());
+        digest.update(b"\n");
+    }
+    hex::encode(digest.finalize())
 }
 
 pub fn parse_refno(value: &str) -> anyhow::Result<RefNo> {
@@ -6258,6 +7018,143 @@ mod tests {
     use crate::fast_model::model_memory_store::packed_refno;
     use std::collections::HashMap;
 
+    /// 审核 N7 的量：一份 `SourceIndex` 常驻多少内存。`scan_index_cached` 留 6 份，大库占满时的常驻量
+    /// 是这个数乘 6。只量不判，数字记在 `scan_index_cached` 的注释里。
+    ///
+    /// 两份索引都拿在手里再量：第一遍的增量里混着扫描留下的缓存和分配器的首次扩张，第二遍的增量才接近
+    /// 一份索引自己。只读文件：`AIOS_PROJAMS_7997_FILE`（默认 ams7997_0001）。
+    #[test]
+    #[ignore = "manual live: needs the real ams7997 DESI file; run with --ignored --nocapture --test-threads=1"]
+    fn live_ams7997_source_index_resident_memory() {
+        let file =
+            std::path::PathBuf::from(std::env::var("AIOS_PROJAMS_7997_FILE").unwrap_or_else(
+                |_| r"D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000\ams7997_0001".into(),
+            ));
+        let rss = || crate::data_interface::model_concurrency::process_rss_bytes().unwrap_or(0);
+        let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+
+        let before = rss();
+        let started = std::time::Instant::now();
+        let first = scan_index(&file, None).expect("first scan");
+        let scan_ms = started.elapsed().as_millis();
+        let after_first = rss();
+        let second = scan_index(&file, None).expect("second scan");
+        let after_second = rss();
+
+        let elements = first.owners.len();
+        assert_eq!(first.locations.len(), elements);
+        assert_eq!(first.noun_hashes.len(), elements);
+        assert_eq!(second.owners.len(), elements);
+        // 表项的净载荷，不含树节点与哈希桶的管理开销：实际常驻量不会比它小。
+        let payload = elements
+            * (std::mem::size_of::<((u32, u32), RefNo)>()
+                + std::mem::size_of::<((u32, u32), (u32, u32))>()
+                + std::mem::size_of::<((u32, u32), u32)>());
+        println!(
+            "{} SourceIndex：elements={elements} roots={} scan={scan_ms}ms \
+             first_delta={:.1}MiB second_delta={:.1}MiB payload_floor={:.1}MiB \
+             noun_hashes_capacity={}",
+            file.file_name().unwrap_or_default().to_string_lossy(),
+            first.roots.len(),
+            mib(after_first.saturating_sub(before)),
+            mib(after_second.saturating_sub(after_first)),
+            mib(payload as u64),
+            first.noun_hashes.capacity(),
+        );
+    }
+
+    fn signature_index_fixture() -> (SourceIndex, RefNo) {
+        // WORL(1,1) → A(1,10) → B(1,11),C(1,12)；另有根外孤儿 (9,9) 挂在库内。
+        let root = RefNo::new(1, 10);
+        let worl = RefNo::new(1, 1);
+        let owners = BTreeMap::from([
+            ((1, 1), worl),
+            ((1, 10), worl),
+            ((1, 11), RefNo::new(1, 10)),
+            ((1, 12), RefNo::new(1, 10)),
+            ((9, 9), worl),
+        ]);
+        let locations = BTreeMap::from([
+            ((1, 1), (100, 4)),
+            ((1, 10), (200, 8)),
+            ((1, 11), (300, 2)),
+            ((1, 12), (400, 6)),
+            ((9, 9), (500, 1)),
+        ]);
+        let index = SourceIndex {
+            dbnum: 7997,
+            db_type: "DESI".to_string(),
+            roots: vec![worl],
+            owners: Arc::new(owners),
+            locations: Arc::new(locations),
+            noun_hashes: Arc::new(HashMap::new()),
+        };
+        (index, root)
+    }
+
+    #[test]
+    fn panel_signature_covers_exactly_the_subtree_and_moves_with_any_location() {
+        let (index, root) = signature_index_fixture();
+        let ctx = PanelSignatureIndex::from_index(&index);
+        let (subtree, sig) = ctx
+            .subtree_with_signature(root)
+            .expect("fixture 子树必须出签名");
+        assert_eq!(
+            subtree,
+            BTreeSet::from([(1, 10), (1, 11), (1, 12)]),
+            "子树 = 根 + 两个成员，根外孤儿不进来"
+        );
+        // 同一份索引再算一次 = 同一签名（确定性是键能对上的前提）。
+        assert_eq!(
+            ctx.subtree_with_signature(root).unwrap().1,
+            sig,
+            "同一索引同一签名"
+        );
+        // 任一成员挪窝 → 签名变；别的元素挪窝 → 签名不变（不扩大失效面）。
+        let mut moved = index.locations.as_ref().clone();
+        *moved.get_mut(&(1, 11)).unwrap() = (999, 0);
+        let ctx2 = PanelSignatureIndex {
+            locations: Arc::new(moved),
+            children: ctx.children.clone(),
+        };
+        assert_ne!(
+            ctx2.subtree_with_signature(root).unwrap().1,
+            sig,
+            "子树元素改位置必须让签名变"
+        );
+        let mut unrelated = index.locations.as_ref().clone();
+        *unrelated.get_mut(&(9, 9)).unwrap() = (999, 0);
+        let ctx3 = PanelSignatureIndex {
+            locations: Arc::new(unrelated),
+            children: ctx.children,
+        };
+        assert_eq!(
+            ctx3.subtree_with_signature(root).unwrap().1,
+            sig,
+            "根外元素改位置不得影响面板签名"
+        );
+    }
+
+    #[test]
+    fn panel_signature_refuses_a_missing_location_and_formats_the_input() {
+        let (index, root) = signature_index_fixture();
+        let mut locations = index.locations.as_ref().clone();
+        locations.remove(&(1, 12));
+        let ctx = PanelSignatureIndex {
+            locations: Arc::new(locations),
+            children: PanelSignatureIndex::from_index(&index).children,
+        };
+        assert!(
+            ctx.subtree_with_signature(root).is_none(),
+            "子树元素缺位置 = 索引损坏口径，不给签名退回全失效"
+        );
+        assert_eq!(
+            panel_signature_input("th", "ss"),
+            "panelsig-v1:th:ss",
+            "键的三段组装固定，写读两侧才配得平"
+        );
+    }
+
     /// GitHub #159：`build_set` 的开库必须跑在专用池里，不占 rayon 全局池。
     ///
     /// 全局池上的 `into_par_iter` 会与生成、模型面其它 rayon 任务抢线程：一次窗口规划
@@ -6275,9 +7172,7 @@ mod tests {
             .split_once("pub(crate) fn build_topology_set(")
             .expect("build_set 之后应当是 build_topology_set")
             .0;
-        let par_iter = body
-            .find("into_par_iter()")
-            .expect("开库仍是并发的");
+        let par_iter = body.find("into_par_iter()").expect("开库仍是并发的");
         let install = body
             .find("shadowed_header_pool().install(")
             .expect("开库必须包在专用池的 install 里");
@@ -6392,6 +7287,17 @@ mod tests {
         let ticks: Vec<(u32, u64)> = cache.iter().map(|(key, _, tick)| (key.0, tick)).collect();
         assert_eq!(ticks.len(), 1);
         assert_eq!(ticks[0].0, 6001);
+
+        // forget_all（闲下来之后的释放）：全部拿走、原样交还、不计逐出；之后照常能进新的。
+        assert!(cache.insert(key(6002, 1), "6002@1", 0).is_empty());
+        let mut released = cache.forget_all();
+        released.sort_unstable();
+        assert_eq!(released, vec!["6001@1", "6002@1"]);
+        assert_eq!(cache.dbnum_count(), 0);
+        assert_eq!(cache.evicted_dbnums, 5);
+        assert!(cache.forget_all().is_empty());
+        assert!(cache.insert(key(6001, 2), "6001@2", 1).is_empty());
+        assert_eq!(cache.get_touch(&key(6001, 2)), Some("6001@2"));
     }
 
     /// f32 印进 SQL 时只许带 f32 有的那几位。`json!` 的 `value as f64` 会把二进制展开的
@@ -7081,7 +7987,7 @@ mod tests {
     fn historical_fixture_element(refno: RefNo, translation: glam::DVec3) -> GeneratedElement {
         let world = DMat4::from_translation(translation);
         let parts = vec![
-            manifold_csg::Manifold::cube(20.0, 20.0, 20.0, true)
+            e3d_model::csg::Manifold::cube(20.0, 20.0, 20.0, true)
                 .transform(&dmat4_to_affine4x3(world)),
         ];
         GeneratedElement {
@@ -7092,7 +7998,7 @@ mod tests {
             noun: "VALV".into(),
             is_invalid_tubi: false,
             name: None,
-            solid: manifold_csg::Manifold::compose(&parts),
+            solid: e3d_model::csg::Manifold::compose(&parts),
             parts: Some(parts),
             part_catalogue_nouns: Vec::new(),
             degenerate_parts: Vec::new(),
@@ -7334,7 +8240,7 @@ mod tests {
         };
         let element_at = |seq: u32, center: glam::DVec3| {
             let world = DMat4::from_translation(center) * DMat4::from_rotation_z(0.31);
-            let local = manifold_csg::Manifold::cube(200.0, 200.0, 200.0, true);
+            let local = e3d_model::csg::Manifold::cube(200.0, 200.0, 200.0, true);
             let parts = vec![local.transform(&dmat4_to_affine4x3(world))];
             GeneratedElement {
                 geometry_id: GeometryId::Element {
@@ -7344,7 +8250,7 @@ mod tests {
                 noun: "EQUI".into(),
                 is_invalid_tubi: false,
                 name: None,
-                solid: manifold_csg::Manifold::compose(&parts),
+                solid: e3d_model::csg::Manifold::compose(&parts),
                 parts: Some(parts),
                 part_catalogue_nouns: Vec::new(),
                 degenerate_parts: Vec::new(),
@@ -7435,6 +8341,7 @@ mod tests {
                 report: Report::default(),
                 visited: Vec::new(),
                 point_sets: Vec::new(),
+                marks: Vec::new(),
             },
             &mesh_dir,
             Some(&rooms),
@@ -7455,6 +8362,7 @@ mod tests {
                     report: Report::default(),
                     visited: Vec::new(),
                     point_sets: Vec::new(),
+                    marks: Vec::new(),
                 },
                 &mesh_dir,
                 None,
@@ -7712,8 +8620,8 @@ mod tests {
     #[test]
     fn baked_persistence_keeps_independent_parts_in_local_coordinates() {
         let world = DMat4::from_translation(glam::DVec3::new(100.0, 200.0, 300.0));
-        let local_left = manifold_csg::Manifold::cube(20.0, 20.0, 20.0, true);
-        let local_right = manifold_csg::Manifold::cube(20.0, 20.0, 20.0, true).transform(
+        let local_left = e3d_model::csg::Manifold::cube(20.0, 20.0, 20.0, true);
+        let local_right = e3d_model::csg::Manifold::cube(20.0, 20.0, 20.0, true).transform(
             &dmat4_to_affine4x3(DMat4::from_translation(glam::DVec3::new(10.0, 0.0, 0.0))),
         );
         let parts = vec![
@@ -7728,7 +8636,7 @@ mod tests {
             noun: "HELE".into(),
             is_invalid_tubi: false,
             name: None,
-            solid: manifold_csg::Manifold::compose(&parts),
+            solid: e3d_model::csg::Manifold::compose(&parts),
             parts: Some(parts),
             part_catalogue_nouns: Vec::new(),
             degenerate_parts: Vec::new(),
@@ -7763,7 +8671,7 @@ mod tests {
         fn element_at(translation: glam::DVec3) -> GeneratedElement {
             let world =
                 DMat4::from_translation(translation) * DMat4::from_rotation_z(30_f64.to_radians());
-            let local = manifold_csg::Manifold::cube(20.0, 20.0, 20.0, true);
+            let local = e3d_model::csg::Manifold::cube(20.0, 20.0, 20.0, true);
             let parts = vec![local.transform(&dmat4_to_affine4x3(world))];
             GeneratedElement {
                 geometry_id: GeometryId::Element {
@@ -7773,7 +8681,7 @@ mod tests {
                 noun: "VALV".into(),
                 is_invalid_tubi: false,
                 name: None,
-                solid: manifold_csg::Manifold::compose(&parts),
+                solid: e3d_model::csg::Manifold::compose(&parts),
                 parts: Some(parts),
                 part_catalogue_nouns: Vec::new(),
                 degenerate_parts: Vec::new(),
@@ -7946,6 +8854,7 @@ mod tests {
                 model_target: None,
                 manifest_hash: manifest,
                 geometry_count,
+                published_line_count: 0,
                 published_via: "regen".into(),
                 room: None,
             },
@@ -7982,6 +8891,7 @@ mod tests {
                         model_target: None,
                         manifest_hash: "counts-do-not-match".into(),
                         geometry_count: 99,
+                        published_line_count: 0,
                         published_via: "regen".into(),
                         room: None,
                     },
@@ -8344,6 +9254,7 @@ mod tests {
                         model_target: None,
                         manifest_hash: empty_hash.clone(),
                         geometry_count: 0,
+                        published_line_count: 0,
                         published_via: "regen".into(),
                         room: None,
                     },
@@ -8582,6 +9493,7 @@ mod tests {
                 model_target: None,
                 manifest_hash: manifest,
                 geometry_count,
+                published_line_count: 0,
                 published_via: "regen".into(),
                 room: None,
             },
@@ -8718,6 +9630,8 @@ mod tests {
             remove: BTreeSet::new(),
             regenerate_derived: BTreeSet::new(),
             derived_stale: BTreeSet::new(),
+            regenerate_marks: BTreeSet::new(),
+            remove_marks: BTreeSet::new(),
             full_rebuild: None,
             unreadable: 0,
             dispositions: Vec::new(),
@@ -8731,6 +9645,8 @@ mod tests {
             remove: BTreeSet::new(),
             regenerate_derived: BTreeSet::new(),
             derived_stale: BTreeSet::new(),
+            regenerate_marks: BTreeSet::new(),
+            remove_marks: BTreeSet::new(),
             full_rebuild: Some("candidates 30000 > max_candidates 20000".into()),
             unreadable: 0,
             dispositions: Vec::new(),
@@ -9086,6 +10002,7 @@ mod tests {
                 )?),
                 manifest_hash: seed_hash,
                 geometry_count: seed_geometry_count,
+                published_line_count: 0,
                 published_via: "regen".into(),
                 room: None,
             },
@@ -9464,6 +10381,7 @@ mod tests {
                     model_target: Some(target_at_s.clone()),
                     manifest_hash: hash,
                     geometry_count: count,
+                    published_line_count: 0,
                     published_via: "regen".into(),
                     room: None,
                 },
@@ -10335,6 +11253,7 @@ mod tests {
                                     )?),
                                     manifest_hash: seed_hash,
                                     geometry_count: seed_count,
+                                    published_line_count: 0,
                                     published_via: "regen".into(),
                                     room: None,
                                 },
@@ -10946,6 +11865,7 @@ mod tests {
                 model_target: None,
                 manifest_hash: hex::encode(Sha256::digest(empty_manifest)),
                 geometry_count: 0,
+                published_line_count: 0,
                 published_via: "regen".into(),
                 room: None,
             }),
@@ -10984,6 +11904,7 @@ mod tests {
                 model_target: None,
                 manifest_hash: hex::encode(Sha256::digest(empty_manifest)),
                 geometry_count: 0,
+                published_line_count: 0,
                 published_via: "regen".into(),
                 room: None,
             }),
@@ -11029,6 +11950,7 @@ mod tests {
                 model_target: Some(target),
                 manifest_hash: "manifest".into(),
                 geometry_count: 3,
+                published_line_count: 0,
                 published_via: "regen".into(),
                 room: None,
             }),
@@ -11065,6 +11987,7 @@ mod tests {
             model_target: None,
             manifest_hash: "manifest".into(),
             geometry_count: 0,
+            published_line_count: 0,
             published_via: "regen".into(),
             room: None,
         });
@@ -11103,6 +12026,7 @@ mod tests {
                 model_target: Some(target.clone()),
                 manifest_hash: "manifest".into(),
                 geometry_count: 9,
+                published_line_count: 0,
                 published_via: "regen".into(),
                 room: None,
             }),
@@ -11300,6 +12224,7 @@ mod tests {
             model_target,
             manifest_hash: "manifest".into(),
             geometry_count: 3,
+            published_line_count: 0,
             published_via: "regen".into(),
             room: None,
         }
@@ -11773,11 +12698,12 @@ mod tests {
 
     /// 窗口是「无栏并行」与「内存有界」之间那根绳子：worker 最多跑在装配端前面
     /// 一个窗口，再多就得先把许可还回去（攥着许可等装配端正是 ADR-052 开篇那个
-    /// 容量倒置）。
+    /// 容量倒置）。这一条钉的是按根数的老窗口（`AIOS_MODEL_RUN_AHEAD_ELEMENTS=0` 的回退档）；
+    /// 缺省的按元素预算那一档见 `a_slow_head_stalls_the_others_only_once_the_element_budget_has_piled_up`。
     #[test]
     fn the_generation_window_bounds_how_far_workers_may_run_ahead() {
         let roots = (0..5).map(|index| RefNo::new(7, index)).collect::<Vec<_>>();
-        let queue = RootQueue::new(roots.clone(), 2);
+        let queue = RootQueue::new(roots.clone(), RunAhead::Roots(2));
 
         assert_eq!(queue.claimable(), 2);
         assert_eq!(queue.claim(), Some((0, roots[0])));
@@ -11801,7 +12727,7 @@ mod tests {
     #[test]
     fn finished_roots_are_assembled_in_source_order_not_completion_order() {
         let roots = (0..4).map(|index| RefNo::new(9, index)).collect::<Vec<_>>();
-        let queue = RootQueue::new(roots.clone(), 4);
+        let queue = RootQueue::new(roots.clone(), by_elements(100, 16));
         for _ in 0..4 {
             queue.claim().expect("窗口容得下全部四根");
         }
@@ -11862,8 +12788,226 @@ mod tests {
             visited: Vec::new(),
             room: None,
             point_sets: Vec::new(),
+            lines: Vec::new(),
             lod1: Default::default(),
         }
+    }
+
+    fn by_elements(budget: usize, roots: usize) -> RunAhead {
+        RunAhead::Elements { budget, roots }
+    }
+
+    fn queue_of(roots: u32, run_ahead: RunAhead) -> RootQueue {
+        RootQueue::new(
+            (0..roots).map(|index| RefNo::new(7, index)).collect(),
+            run_ahead,
+        )
+    }
+
+    /// 领先预算的取值。下游是进程内投影：缺省是一片的元素预算；`0` 回到按根数的老窗口（回退开关）；别的数就是
+    /// 预算本身。下游直接写库（整库初始化）：一律按根数，环境变量写什么都不看。
+    #[test]
+    fn run_ahead_defaults_to_one_slice_for_the_projection_and_stays_by_roots_for_direct_writes() {
+        use RunAheadFor::{DirectWrite, Projection};
+        assert_eq!(RUN_AHEAD_ELEMENTS_ENV, "AIOS_MODEL_RUN_AHEAD_ELEMENTS");
+        for unset in [None, Some(""), Some("  "), Some("many"), Some("-1")] {
+            assert_eq!(
+                run_ahead_from(Projection, unset, 8000, 16),
+                by_elements(8000, 16),
+                "{unset:?}"
+            );
+        }
+        assert_eq!(
+            run_ahead_from(Projection, Some("0"), 8000, 16),
+            RunAhead::Roots(16)
+        );
+        assert_eq!(
+            run_ahead_from(Projection, Some(" 0 "), 8000, 0),
+            RunAhead::Roots(1)
+        );
+        assert_eq!(
+            run_ahead_from(Projection, Some("500"), 8000, 16),
+            by_elements(500, 16)
+        );
+        assert_eq!(run_ahead_from(Projection, None, 0, 0), by_elements(1, 1));
+        for raw in [None, Some("0"), Some("500"), Some("32000")] {
+            assert_eq!(
+                run_ahead_from(DirectWrite, raw, 8000, 16),
+                RunAhead::Roots(16),
+                "{raw:?}"
+            );
+        }
+    }
+
+    /// 队头那一根慢：按根数的老窗口领先满了就一根都不让领；按元素预算，后面的照领，
+    /// 直到算完没取走的攒够预算才停——取走一根、腾出份量，又能领。（这里把保底的根数设成 1，
+    /// 单看元素预算这一半；保底那一半见下一条。）
+    #[test]
+    fn a_slow_head_stalls_the_others_only_once_the_element_budget_has_piled_up() {
+        let by_roots = queue_of(6, RunAhead::Roots(2));
+        assert_eq!(by_roots.claimable(), 2);
+        assert_eq!(by_roots.claim().map(|(slot, _)| slot), Some(0));
+        assert_eq!(by_roots.claim().map(|(slot, _)| slot), Some(1));
+        by_roots.store(1, Ok(snapshot_with_elements(1)));
+        assert!(
+            by_roots.claim().is_none(),
+            "队头没取走，窗口不动：第二根早算完了也白搭"
+        );
+        assert_eq!(by_roots.claimable(), 0);
+
+        let queue = queue_of(6, by_elements(10, 1));
+        assert_eq!(queue.claimable(), 6, "预算没花：剩下的根都可以领");
+        for slot in 0..3 {
+            assert_eq!(queue.claim().map(|(slot, _)| slot), Some(slot));
+        }
+        // 队头（0）还在算；1 和 2 先算完。
+        queue.store(1, Ok(snapshot_with_elements(4)));
+        assert_eq!(
+            queue.claim().map(|(slot, _)| slot),
+            Some(3),
+            "攒了 4 件，没到 10"
+        );
+        queue.store(2, Ok(snapshot_with_elements(6)));
+        assert!(queue.claim().is_none(), "攒够 10 件：不再领");
+        assert_eq!(queue.claimable(), 0);
+        assert!(
+            queue.take_ready().is_none(),
+            "队头没算完，按源顺序一根都取不走"
+        );
+
+        // 队头落槽：它自己也算份量（11 件），取走它（剩 10）还不够，再取走 1 号（剩 6）才又能领。
+        queue.store(0, Ok(snapshot_with_elements(1)));
+        assert_eq!(
+            queue.take_ready().map(|(root, _)| root),
+            Some(RefNo::new(7, 0))
+        );
+        assert!(queue.claim().is_none());
+        assert_eq!(
+            queue.take_ready().map(|(root, _)| root),
+            Some(RefNo::new(7, 1))
+        );
+        assert_eq!(queue.claimable(), 2);
+        assert_eq!(queue.claim().map(|(slot, _)| slot), Some(4));
+        // 按源顺序：2 号在，3 号还没落槽，取到 2 号为止。
+        assert_eq!(
+            queue.take_ready().map(|(root, _)| root),
+            Some(RefNo::new(7, 2))
+        );
+        assert!(queue.take_ready().is_none());
+        assert_eq!(queue.parked.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    /// 元素预算花完之后，按根数的老窗口还在保底：全是大根的库，一两根就把预算占满，领先不能比原来更少。
+    #[test]
+    fn a_spent_element_budget_still_leaves_the_old_window_of_roots() {
+        let queue = queue_of(6, by_elements(10, 3));
+        assert_eq!(queue.claim().map(|(slot, _)| slot), Some(0));
+        assert_eq!(queue.claim().map(|(slot, _)| slot), Some(1));
+        // 1 号是个大根，一落槽就把预算占满了；队头（0）还在算。
+        queue.store(1, Ok(snapshot_with_elements(500)));
+        assert_eq!(
+            queue.claimable(),
+            1,
+            "保底的窗口是 3 根：0、1 领过了，还能领 2"
+        );
+        assert_eq!(queue.claim().map(|(slot, _)| slot), Some(2));
+        assert!(queue.claim().is_none(), "窗口也满了");
+        // 队头落槽、被取走：窗口往前滑一格。
+        queue.store(0, Ok(snapshot_with_elements(1)));
+        assert!(queue.take_ready().is_some());
+        assert_eq!(queue.claim().map(|(slot, _)| slot), Some(3));
+        assert!(queue.claim().is_none());
+    }
+
+    /// 空根和算失败的根各算一件：没人取的时候，一串空根也得把预算顶满，不然被丢下的 worker 会一路领到底。
+    #[test]
+    fn empty_and_failed_roots_still_weigh_one_against_the_budget() {
+        let queue = queue_of(5, by_elements(2, 1));
+        for slot in 0..2 {
+            assert_eq!(queue.claim().map(|(slot, _)| slot), Some(slot));
+        }
+        queue.store(0, Ok(snapshot_with_elements(0)));
+        assert_eq!(queue.claim().map(|(slot, _)| slot), Some(2));
+        queue.store(1, Err(anyhow::anyhow!("boom")));
+        assert!(queue.claim().is_none(), "一个空根加一个失败的根 = 2 件");
+        assert!(queue.take_ready().expect("the empty root").1.is_ok());
+        assert!(queue.take_ready().expect("the failed root").1.is_err());
+        assert_eq!(queue.parked.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert_eq!(queue.claim().map(|(slot, _)| slot), Some(3));
+    }
+
+    /// 组装的那一头走了（提前返回或被丢弃）：worker 下一次来领就领不到，不再往没人取的槽里算。
+    #[test]
+    fn an_abandoned_queue_hands_out_no_more_roots() {
+        for run_ahead in [RunAhead::Roots(4), by_elements(100, 4)] {
+            let queue = Arc::new(queue_of(8, run_ahead));
+            let abandon = AbandonOnDrop(queue.clone());
+            assert_eq!(queue.claim().map(|(slot, _)| slot), Some(0));
+            drop(abandon);
+            assert!(queue.claim().is_none(), "{run_ahead:?}");
+            assert_eq!(queue.claimable(), 0, "{run_ahead:?}");
+        }
+    }
+
+    /// 每落一根就给组装的那一头留一次叫醒：它当时没在等（正忙着往下游交片）也不丢。
+    #[tokio::test]
+    async fn every_landing_leaves_a_wake_up_for_the_assembler() {
+        let queue = queue_of(2, by_elements(100, 16));
+        queue.claim();
+        queue.store(0, Ok(snapshot_with_elements(1)));
+        tokio::time::timeout(std::time::Duration::from_secs(5), queue.landed.notified())
+            .await
+            .expect("落槽在先、等在后，也等得到");
+    }
+
+    /// 源码钉：组装循环每落一根就醒（不是等到有 worker 领不到根退出才醒），醒了先取走按源顺序排在前头的；
+    /// 「没人在算、也没根可领」才收尾；组装的那一头一走，队列就关。
+    #[test]
+    fn the_assembler_wakes_on_every_landing_and_closes_the_queue_on_its_way_out() {
+        let source = service_source();
+        let producer = memory_producer_body(&source);
+        let abandon = producer
+            .find("let _abandon = AbandonOnDrop(queue.clone());")
+            .expect("队列建好就挂上收尾");
+        let done = producer
+            .find("if workers.is_empty() {\n                break;")
+            .expect("没人在算才收尾");
+        let wake = producer
+            .find("() = queue.landed.notified() => {}")
+            .expect("每落一根就醒");
+        let drain = producer
+            .find("while let Some((root, outcome)) = queue.take_ready() {")
+            .expect("醒了就取");
+        assert!(
+            abandon < done && done < wake && wake < drain,
+            "{abandon} {done} {wake} {drain}"
+        );
+        assert!(
+            producer.contains("run_ahead(consumer, element_budget, root_budget)"),
+            "领先预算从下游是谁、切片元素预算与 cohort 宽度派生"
+        );
+        // 谁按元素预算、谁照旧按根数，钉在三个调用点上：整库初始化的两条路下游直接写库。
+        let persist = source
+            .split_once("pub async fn generate_and_persist_roots(")
+            .expect("generate_and_persist_roots")
+            .1;
+        let persist = &persist[..persist
+            .find("pub(crate) fn project_slice_for_initialization(")
+            .expect("next method")];
+        assert!(persist.contains("RunAheadFor::Projection,"), "{persist}");
+        let frozen = source
+            .split_once("pub async fn generate_frozen_roots(")
+            .expect("generate_frozen_roots")
+            .1;
+        let frozen = &frozen[..frozen
+            .find("pub async fn generate_and_persist_roots(")
+            .expect("next method")];
+        assert!(frozen.contains("RunAheadFor::DirectWrite,"), "{frozen}");
+        let initialize = include_str!("../data_interface/dbnum_initialize.rs");
+        assert!(
+            initialize.contains("crate::fast_model::e3d_model_service::RunAheadFor::DirectWrite,"),
+            "整库初始化的模型半边照旧按根数领先"
+        );
     }
 
     /// 一页 100 根就是 100 份同一张 owner 表同时在内存里，而拼记录读的一直是批自己
@@ -12353,6 +13497,8 @@ mod tests {
                 remove: BTreeSet::new(),
                 regenerate_derived: BTreeSet::new(),
                 derived_stale: BTreeSet::new(),
+                regenerate_marks: BTreeSet::new(),
+                remove_marks: BTreeSet::new(),
                 full_rebuild: None,
                 unreadable: 0,
                 dispositions: Vec::new(),
@@ -12429,6 +13575,8 @@ mod tests {
                 remove: BTreeSet::new(),
                 regenerate_derived: BTreeSet::new(),
                 derived_stale: BTreeSet::new(),
+                regenerate_marks: BTreeSet::new(),
+                remove_marks: BTreeSet::new(),
                 full_rebuild: None,
                 unreadable: 0,
                 dispositions: Vec::new(),
@@ -12678,18 +13826,17 @@ mod tests {
     fn initialization_target_planner_matches_service_hash_and_invalidates_on_dependency_change() {
         use crate::data_interface::frozen_source::FrozenSource;
 
-        let pack = e3d_io::schema::SchemaPack::open_version(
-            &e3d_io::bundled_schema_root(),
-            "e3d31",
-        )
-        .expect("bundled e3d31 schema");
+        let pack =
+            e3d_io::schema::SchemaPack::open_version(&e3d_io::bundled_schema_root(), "e3d31")
+                .expect("bundled e3d31 schema");
         let template_dir = pack
             .attlib()
             .expect("bundled attlib")
             .parent()
             .expect("template dir")
             .to_path_buf();
-        let schema = DirectSchema::open(&template_dir).expect("open bundled template dir");
+        let schema =
+            Arc::new(DirectSchema::open(&template_dir).expect("open bundled template dir"));
 
         let desi_source = FrozenSource::synthetic(r"C:\fixture\ams7997_0001", 7997, "DESI", 74);
         let desi_token = desi_source.commit_token_json().unwrap();
@@ -12748,7 +13895,9 @@ mod tests {
             (&cata_token, &cata_source),
             (&dict_token, &dict_source),
         ] {
-            let digest = hex::encode(Sha256::digest(frozen.commit_token_json().unwrap().as_bytes()));
+            let digest = hex::encode(Sha256::digest(
+                frozen.commit_token_json().unwrap().as_bytes(),
+            ));
             verified_map.insert(token.clone(), (frozen.clone(), digest));
         }
         let mut service = E3dModelService {
@@ -12800,7 +13949,9 @@ mod tests {
         )
         .unwrap();
         assert_ne!(
-            planner_cata_v2.target_hash(&desi_source, &desi_token).unwrap(),
+            planner_cata_v2
+                .target_hash(&desi_source, &desi_token)
+                .unwrap(),
             service_hash,
             "CATA dependency change must invalidate initialization_target_hash"
         );
@@ -12814,7 +13965,9 @@ mod tests {
         )
         .unwrap();
         assert_ne!(
-            planner_dict_v2.target_hash(&desi_source, &desi_token).unwrap(),
+            planner_dict_v2
+                .target_hash(&desi_source, &desi_token)
+                .unwrap(),
             service_hash,
             "DICT identity change must invalidate initialization_target_hash"
         );
@@ -12923,6 +14076,41 @@ mod tests {
         assert!(
             lru.get_touch(&key_250102).is_some(),
             "未预开 250132 的 250102 缓存应保留"
+        );
+    }
+
+    #[test]
+    fn lookup_current_cached_evicts_stale_entry_without_holding_lock_or_self_deadlocking() {
+        let cache = std::sync::Mutex::new(DbnumLru::<String>::new());
+        let key = (7997, 517, "ams7997_0001".to_string());
+        cache
+            .lock()
+            .unwrap()
+            .insert(key.clone(), "cached-input".to_string(), 0);
+
+        let kept = lookup_current_cached(&cache, &key, |value| {
+            assert_eq!(value, "cached-input");
+            assert!(
+                cache.try_lock().is_ok(),
+                "freshness check must run without holding GENERATION_INPUT_CACHE mutex"
+            );
+            true
+        });
+        assert_eq!(kept.as_deref(), Some("cached-input"));
+        assert_eq!(cache.lock().unwrap().dbnum_count(), 1);
+
+        let evicted = lookup_current_cached(&cache, &key, |_| {
+            assert!(
+                cache.try_lock().is_ok(),
+                "stale freshness check must not hold cache mutex before eviction"
+            );
+            false
+        });
+        assert!(evicted.is_none());
+        assert_eq!(
+            cache.lock().unwrap().dbnum_count(),
+            0,
+            "stale entry must be evicted without self-deadlocking"
         );
     }
 

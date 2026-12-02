@@ -256,6 +256,7 @@ impl Watcher {
             Command::RestartService(s) => ("重启服务", Some(JobKind::Restart(*s))),
             Command::Init { .. } => ("生成模型", Some(JobKind::Init)),
             Command::RebuildRooms => ("重新初始化房间模型", Some(JobKind::RebuildRooms)),
+            Command::ReinitMeta { .. } => ("重新初始化必备数据", Some(JobKind::ReinitMeta)),
             Command::Doctor => ("自检", Some(JobKind::Doctor)),
             Command::Configure(_) => ("改配置", Some(JobKind::Configure)),
             Command::PreviewUpdate(_) | Command::IncrementalUpdate(_) => ("增量更新", None),
@@ -361,7 +362,7 @@ impl Watcher {
             rs_server: port_of(Svc::RsServer).map(|p| format!("http://127.0.0.1:{p}/")).unwrap_or_default(),
         };
         let disk = disk_info(&self.spec.root);
-        let sys_disk = disk_info(Path::new("C:\\"));
+        let sys_disk = disk_info(Path::new(winsys::SYS_DISK_ROOT));
         let (commit_free_gb, mem_total_gb) = winsys::memory_status_gb();
         let cores = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1);
         self.send(UiEvent::Metrics(Box::new(MetricSample { at: Instant::now(), per_svc, disk, sys_disk, commit_free_gb, mem_total_gb, cores })));
@@ -523,6 +524,7 @@ fn backend_health(j: &Json) -> BackendHealth {
         ..Default::default()
     };
     crate::json::RoomSnap::from_health(j).apply(&mut health);
+    crate::json::EssentialSnap::from_health(j).apply(&mut health);
     health
 }
 
@@ -571,7 +573,7 @@ fn newest_file(dir: &Path, suffix: &str) -> Option<(PathBuf, u64)> {
 }
 
 fn disk_info(path: &Path) -> DiskInfo {
-    let drive = path.display().to_string().chars().take(2).collect::<String>();
+    let drive = winsys::disk_label(path);
     let (free_gb, total_gb) = winsys::disk_free_gb(path).unwrap_or((0.0, 0.0));
     DiskInfo { drive, free_gb, total_gb }
 }

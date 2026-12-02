@@ -1,0 +1,70 @@
+{"step":3,"op":"goto","label":"","method":"GET","origin":"","path":"/v1/info","query":[],"auth":false,"xHeaders":["x-client"],"body":null}
+{"step":3,"op":"goto","label":"","method":"GET","origin":"","path":"/v1/status","query":["summary=1"],"auth":false,"xHeaders":["x-client"],"body":null}
+{"step":3,"op":"goto","label":"","method":"GET","origin":"","path":"/v1/status","query":[],"auth":false,"xHeaders":["x-client"],"body":null}
+{"step":3,"op":"goto","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=0","max=1","source=backend","wait=0"],"auth":false,"xHeaders":["x-client"],"body":null}
+{"step":3,"op":"goto","label":"","method":"GET","origin":"","path":"/v1/info","query":[],"auth":false,"xHeaders":["x-client"],"body":null}
+{"step":3,"op":"goto","label":"","method":"GET","origin":"","path":"/v1/services/versions","query":[],"auth":false,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"POST","origin":"","path":"/v1/auth/login","query":[],"auth":false,"xHeaders":["x-client"],"body":{"username":"admin","password":"sha256:8c6976e5b541"}}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/status","query":["summary=1"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/status","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/info","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/services/versions","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/jobs","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/sites","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=0","max=1","source=backend","wait=0"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=0","max=200","source=backend","wait=0"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/status","query":["since=4"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=11","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=12","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=13","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=14","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=15","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/status","query":["since=5"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=16","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=17","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=18","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=19","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=20","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":6,"op":"key","label":"","method":"GET","origin":"","path":"/v1/status","query":["since=6"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":8,"op":"expect","label":"rs-server 正常：plant-ui 指 rs-server、可点；后端界面在且可点","method":"GET","origin":"","path":"/v1/status","query":[],"auth":true,"xHeaders":[],"body":null}
+{"step":10,"op":"eval","label":"关掉自动重启：这一段要看 rs-server 停着的样子，开着的话守护几秒内就把它起回来了","method":"PUT","origin":"","path":"/v1/watchdog","query":[],"auth":true,"xHeaders":[],"body":{"enabled":false}}
+{"step":11,"op":"eval","label":"注入：rs-server 进程退出","method":"POST","origin":"","path":"/v1/debug/fault","query":[],"auth":true,"xHeaders":[],"body":{"fault":"rs_server_exit"}}
+{"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=21","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/status","query":["since=7"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=22","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/status","query":["since=8"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=23","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=24","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=25","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/status","query":["since=9"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/sites","query":[],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/status","query":["summary=1"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=26","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/status","query":["since=10"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=27","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=28","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=29","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/status","query":["since=11"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=30","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=31","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/status","query":["since=12"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":12,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=32","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":13,"op":"expect","label":"rs-server 退出：plant-ui 置灰并说明原因，后端界面照常可点","method":"GET","origin":"","path":"/v1/status","query":[],"auth":true,"xHeaders":[],"body":null}
+{"step":16,"op":"eval","label":"恢复 running_healthy","method":"POST","origin":"","path":"/v1/debug/fixture","query":[],"auth":true,"xHeaders":[],"body":{"fixture":"running_healthy"}}
+{"step":17,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=33","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/status","query":["since=13"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=34","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=35","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=36","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=37","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=38","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/status","query":["since=14"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=39","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=40","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=41","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=42","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=43","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/status","query":["since=15"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":17,"op":"wait","label":"","method":"GET","origin":"","path":"/v1/logs","query":["after=44","max=200","source=backend","wait=2"],"auth":true,"xHeaders":["x-client"],"body":null}
+{"step":18,"op":"expect","label":"rs-server 回来：plant-ui 恢复可点、指 rs-server","method":"GET","origin":"","path":"/v1/status","query":[],"auth":true,"xHeaders":[],"body":null}
+{"step":20,"op":"eval","label":"自动重启打开回去","method":"PUT","origin":"","path":"/v1/watchdog","query":[],"auth":true,"xHeaders":[],"body":{"enabled":true}}

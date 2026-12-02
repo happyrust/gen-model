@@ -107,18 +107,23 @@ pub(crate) fn render_root(
         ));
     }
     let records = &commit.upserts;
+    let records_probe = crate::bench_probe::span("init.render.records");
     let mut body = if records.is_empty() {
         String::new()
     } else {
         render_records(records, WriteMode::Initial)
             .map_err(|error| format!("render root {root}: {error:#}"))?
     };
+    drop(records_probe);
     // 房间关卡（ADR-073 D1 / D2）：算不出来 = 该根死信，同片其余根照常。
     let room_edges = match rooms {
         Some(calculator) if !records.is_empty() => {
+            let calculate_probe = crate::bench_probe::span("init.render.room_calculate");
             let edges = calculator.calculate_for_root(records).map_err(|error| {
                 format!("room membership of root {root} could not be computed: {error:#}")
             })?;
+            drop(calculate_probe);
+            let _edges_probe = crate::bench_probe::span("init.render.room_edges");
             body.push_str(&calculator.render_root_room_edges(records, &edges));
             edges.len()
         }
@@ -298,12 +303,17 @@ mod tests {
                     model_target: None,
                     manifest_hash: format!("test-{records}"),
                     geometry_count: records,
+                    published_line_count: 0,
                     published_via: "regen".into(),
                     room: None,
                 },
             )),
             upserts,
             scope: CommitScope::WholeRoot,
+            panel_signature: None,
+            lines: None,
+            line_removals: Vec::new(),
+            line_upserts: Vec::new(),
         }
     }
 

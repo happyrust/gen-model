@@ -1138,21 +1138,92 @@ mod win {
 
 #[cfg(not(windows))]
 mod win {
+    use std::collections::HashSet;
+
     pub struct ProcInfo {
         pub ticks: u64,
         pub name: String,
     }
 
-    pub fn query(_pid: u32) -> Option<ProcInfo> {
-        None
+    pub fn query(pid: u32) -> Option<ProcInfo> {
+        if pid == 0 {
+            return None;
+        }
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rest = &stat[stat.rfind(')')? + 1..];
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        let state = *fields.first()?;
+        if state == "Z" || state == "X" {
+            return None;
+        }
+        let ticks = fields.get(19).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let name = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .or_else(|| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok().map(|s| s.trim().to_string()))
+            .unwrap_or_default();
+        Some(ProcInfo { ticks, name })
     }
-    pub fn alive(_pid: u32) -> bool {
-        false
+
+    pub fn alive(pid: u32) -> bool {
+        query(pid).is_some()
     }
-    pub fn kill(_pid: u32) -> bool {
-        false
+
+    pub fn kill(pid: u32) -> bool {
+        let Some(info) = query(pid) else { return false };
+        let base = info.name.strip_suffix(" (deleted)").unwrap_or(info.name.as_str());
+        if !base.eq_ignore_ascii_case("mosquitto") {
+            return false;
+        }
+        let ok = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while std::time::Instant::now() < deadline && alive(pid) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        ok
     }
-    pub fn listener_on(_port: u16) -> Option<crate::proto::PortOwner> {
+
+    pub fn listener_on(port: u16) -> Option<crate::proto::PortOwner> {
+        if port == 0 {
+            return None;
+        }
+        let mut inodes = HashSet::new();
+        for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+            let Ok(text) = std::fs::read_to_string(table) else { continue };
+            for line in text.lines().skip(1) {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                if fields.len() > 9 && fields[3] == "0A" {
+                    let row_port = fields[1]
+                        .rsplit(':')
+                        .next()
+                        .and_then(|hex| u16::from_str_radix(hex, 16).ok());
+                    if row_port == Some(port) && fields[9] != "0" {
+                        inodes.insert(format!("socket:[{}]", fields[9]));
+                    }
+                }
+            }
+        }
+        if inodes.is_empty() {
+            return None;
+        }
+        let Ok(procs) = std::fs::read_dir("/proc") else { return None };
+        for entry in procs.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else { continue };
+            let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else { continue };
+            for fd in fds.flatten() {
+                if let Ok(link) = std::fs::read_link(fd.path()) {
+                    if inodes.contains(link.to_string_lossy().as_ref()) {
+                        let name = query(pid).map(|p| p.name).unwrap_or_default();
+                        return Some(crate::proto::PortOwner { pid, name });
+                    }
+                }
+            }
+        }
         None
     }
 }

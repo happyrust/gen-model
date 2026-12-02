@@ -12,6 +12,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write as _};
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Proc, Stdio};
@@ -20,7 +21,11 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW};
+
+#[cfg(not(windows))]
+use crate::winsys::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CommandExt};
 
 use crate::data::{Command, StackDriver};
 use crate::events::{LogLine, LogSource, NoticeKind, SharedString, UiEvent, guess_level};
@@ -30,6 +35,40 @@ use crate::model::*;
 use crate::data::parse_iso;
 use crate::room_list::{self, RoomsRead};
 use crate::winsys;
+
+/// 入口脚本怎么跑，按系统分：Windows 上是 Windows PowerShell 5.1 跑 `stack.ps1`，别的系统上是 bash 跑 `stack.sh`。
+/// 两个入口的子命令、参数、退出码和输出里的记号是一样的，所以起任务、看结果的代码不分系统。
+#[cfg(windows)]
+mod entry {
+    use std::path::PathBuf;
+
+    pub const SCRIPT: &str = "stack.ps1";
+    pub const RUNNER: &str = "PowerShell";
+    pub const RUNNER_FULL: &str = "PowerShell 5.1";
+    /// 程序后面、脚本路径前面的固定参数。
+    pub const BEFORE_SCRIPT: [&str; 5] = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"];
+    /// 脚本里记版本号的那一行的开头。
+    pub const VERSION_PREFIX: &str = "$script:StackVersion = ";
+
+    pub fn program() -> PathBuf {
+        std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Windows")).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+    }
+}
+
+#[cfg(not(windows))]
+mod entry {
+    use std::path::PathBuf;
+
+    pub const SCRIPT: &str = "stack.sh";
+    pub const RUNNER: &str = "bash";
+    pub const RUNNER_FULL: &str = "bash";
+    pub const BEFORE_SCRIPT: [&str; 0] = [];
+    pub const VERSION_PREFIX: &str = "STACK_VERSION=";
+
+    pub fn program() -> PathBuf {
+        PathBuf::from("bash")
+    }
+}
 
 pub struct StackOptions {
     /// 离线包解开的目录：`stack.ps1`、`stack.toml` 都在这里。
@@ -756,9 +795,9 @@ impl SharedPollState {
     fn new(root: PathBuf, stop: Arc<AtomicBool>, poll_wake: Sender<()>, db_tx: Sender<DbnumsReq>, rooms_tx: Sender<room_list::FetchReq>, jobs_tx: Sender<JobsReq>) -> Self {
         let cfg_path = root.join("stack.toml");
         let cfg = parse_stack_toml(&cfg_path);
-        let stack_version = std::fs::read_to_string(root.join("stack.ps1"))
+        let stack_version = std::fs::read_to_string(root.join(entry::SCRIPT))
             .ok()
-            .and_then(|t| t.lines().find_map(|l| l.trim().strip_prefix("$script:StackVersion = ").map(|v| v.trim_matches('\'').to_string())))
+            .and_then(|t| t.lines().find_map(|l| l.trim().strip_prefix(entry::VERSION_PREFIX).map(|v| v.trim_matches('\'').to_string())))
             .unwrap_or_default();
         let now = Instant::now();
         Self {
@@ -1003,6 +1042,7 @@ impl Worker {
             Command::Doctor => self.run_job(JobKind::Doctor, vec!["doctor".into()], false, false, Vec::new()),
             Command::Init { dbnums, allow_degraded_rooms } => self.begin_init(dbnums, allow_degraded_rooms),
             Command::RebuildRooms => self.begin_rebuild_rooms(),
+            Command::ReinitMeta { dbnums } => self.begin_reinit_meta(dbnums),
             Command::Configure(form) => self.configure(form),
             Command::ListDbnums => {
                 {
@@ -1210,8 +1250,12 @@ try {{
             let data = self.root.join("data").join("surreal");
             !data.exists() || std::fs::read_dir(&data).map(|mut d| d.next().is_none()).unwrap_or(true)
         };
-        let ps = self.wrap_ps_script(&Self::ps_start_block(name));
-        self.run_ps_script_job(JobKind::Start(svc), &format!("start-{name}"), ps, fresh);
+        if cfg!(windows) {
+            let ps = self.wrap_ps_script(&Self::ps_start_block(name));
+            self.run_ps_script_job(JobKind::Start(svc), &format!("start-{name}"), ps, fresh);
+        } else {
+            self.run_service_job(JobKind::Start(svc), "start", name, false, fresh);
+        }
         if fresh && self.job.is_some() {
             self.pending_initial_pause = true;
             self.initial_pause_tries = 0;
@@ -1220,15 +1264,23 @@ try {{
 
     fn begin_stop_service(&mut self, svc: Svc, force: bool) {
         let name = NAMES[svc.index()];
-        let ps = self.wrap_ps_script(&Self::ps_stop_block(name, force));
-        self.run_ps_script_job(JobKind::Stop(svc), &format!("stop-{name}"), ps, false);
+        if cfg!(windows) {
+            let ps = self.wrap_ps_script(&Self::ps_stop_block(name, force));
+            self.run_ps_script_job(JobKind::Stop(svc), &format!("stop-{name}"), ps, false);
+        } else {
+            self.run_service_job(JobKind::Stop(svc), "stop", name, force, false);
+        }
     }
 
     fn begin_restart_service(&mut self, svc: Svc) {
         let name = NAMES[svc.index()];
-        let body = format!("{}\n{}", Self::ps_stop_block(name, true), Self::ps_start_block(name));
-        let ps = self.wrap_ps_script(&body);
-        self.run_ps_script_job(JobKind::Restart(svc), &format!("restart-{name}"), ps, false);
+        if cfg!(windows) {
+            let body = format!("{}\n{}", Self::ps_stop_block(name, true), Self::ps_start_block(name));
+            let ps = self.wrap_ps_script(&body);
+            self.run_ps_script_job(JobKind::Restart(svc), &format!("restart-{name}"), ps, false);
+        } else {
+            self.run_service_job(JobKind::Restart(svc), "restart", name, false, false);
+        }
     }
 
     fn begin_init(&mut self, dbs: Vec<u32>, allow_degraded_rooms: bool) {
@@ -1323,6 +1375,43 @@ try {{
                 self.send(UiEvent::JobFinished { id, kind: JobKind::RebuildRooms, exit_code: 1, message });
             }
         }
+    }
+
+    /// 「重新初始化必备数据」（ADR-108）：交给后端 `POST /api/v1/project/meta/reinitialize`，排进数据队列就算这一趟做完；
+    /// 每个库的进度在「增量任务」页（数据队列）看，不在这里盯。
+    fn begin_reinit_meta(&mut self, dbnums: Option<Vec<u32>>) {
+        if !self.backend_ok {
+            self.fail_job(JobKind::ReinitMeta, "后端没在跑，先一键启动。");
+            return;
+        }
+        if self.job.is_some() {
+            self.notice(NoticeKind::Warning, "另一个任务在跑", "等它结束再重新初始化必备数据。");
+            return;
+        }
+        if let Err(e) = ours_on_port(&self.root, &self.cfg, Svc::Backend) {
+            self.fail_job(JobKind::ReinitMeta, &format!("{e:#}"));
+            return;
+        }
+        let port = self.port(Svc::Backend);
+        let id = self.next_job;
+        self.next_job += 1;
+        self.send(UiEvent::JobStarted { id, kind: JobKind::ReinitMeta });
+        let body = match &dbnums {
+            Some(d) => format!("{{\"dbnums\":[{}]}}", d.iter().map(u32::to_string).collect::<Vec<_>>().join(",")),
+            None => "{}".to_string(),
+        };
+        // 后端入队前要扫一遍工程目录（同人工执行），大工程要十几秒
+        let (exit_code, message) = match http::post(port, "/api/v1/project/meta/reinitialize", &body, Duration::from_secs(60)) {
+            Ok(r) if r.ok() => (0, crate::json::reinit_meta_message(&r.body)),
+            Ok(r) if r.status == 404 && r.body.trim().is_empty() => {
+                (1, "这个版本的后端没有项目管理接口（/api/v1/project/meta/reinitialize），先升级后端".to_string())
+            }
+            Ok(r) => (1, crate::json::conflict_message(&r.body)),
+            Err(e) => (1, format!("POST /api/v1/project/meta/reinitialize 失败：{e:#}")),
+        };
+        self.job_line(message.clone());
+        self.send(UiEvent::JobFinished { id, kind: JobKind::ReinitMeta, exit_code, message });
+        self.wake_poll();
     }
 
     /// 每 1.5 秒看一次健康接口，把阶段写进任务日志，直到这一趟有了结论：成败看这一趟的回执，读不到回执（老后端）
@@ -1458,16 +1547,29 @@ try {{
 
     fn run_job(&mut self, kind: JobKind, args: Vec<String>, repause_after: bool, fresh: bool, dbs: Vec<u32>) {
         let label = format!("stack {}", args.join(" "));
-        let header = format!("stack.ps1 {} -Config {}", args.join(" "), self.cfg_path.display());
+        let header = format!("{} {} -Config {}", entry::SCRIPT, args.join(" "), self.cfg_path.display());
         let tag = args.first().cloned().unwrap_or_else(|| "job".into());
-        let script = self.root.join("stack.ps1");
+        let script = self.root.join(entry::SCRIPT);
         let cfg_path = self.cfg_path.clone();
         self.spawn_ps_job(kind, &tag, &label, &header, repause_after, fresh, dbs, move |c| {
-            c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
-                .arg(&script)
-                .args(&args)
-                .arg("-Config")
-                .arg(&cfg_path);
+            c.args(entry::BEFORE_SCRIPT).arg(&script).args(&args).arg("-Config").arg(&cfg_path);
+        });
+    }
+
+    /// 只动一个服务：跑入口自己的 `start` / `stop` / `restart <服务>`（`stack.sh` 有这三条子命令）。
+    /// Windows 上不走这里：那边是拼一段脚本去调 `stack.ps1` 里的函数（见 `run_ps_script_job`）。
+    fn run_service_job(&mut self, kind: JobKind, verb: &str, name: &str, force: bool, fresh: bool) {
+        let mut args = vec![verb.to_string(), name.to_string()];
+        if force {
+            args.push("-Force".to_string());
+        }
+        let label = kind.label().to_string();
+        let tag = format!("{verb}-{name}");
+        let header = format!("{} {} -Config {}", entry::SCRIPT, args.join(" "), self.cfg_path.display());
+        let script = self.root.join(entry::SCRIPT);
+        let cfg_path = self.cfg_path.clone();
+        self.spawn_ps_job(kind, &tag, &label, &header, false, fresh, Vec::new(), move |c| {
+            c.args(entry::BEFORE_SCRIPT).arg(&script).args(&args).arg("-Config").arg(&cfg_path);
         });
     }
 
@@ -1491,7 +1593,7 @@ try {{
         }
         let id = self.next_job;
         self.next_job += 1;
-        let ps = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Windows")).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+        let ps = entry::program();
         let build = |flags: u32| {
             let mut c = Proc::new(&ps);
             configure(&mut c);
@@ -1510,7 +1612,7 @@ try {{
             Ok(c) => c,
             Err(e) => {
                 self.send(UiEvent::JobStarted { id, kind });
-                self.send(UiEvent::JobFinished { id, kind, exit_code: 1, message: format!("起不了 PowerShell：{e}") });
+                self.send(UiEvent::JobFinished { id, kind, exit_code: 1, message: format!("起不了 {}：{e}", entry::RUNNER) });
                 return;
             }
         };
@@ -1555,7 +1657,7 @@ try {{
             }
             let _ = tx.send(Msg::JobDone(id, code));
         });
-        self.job_line(format!("{label}（进程 PowerShell 5.1，输出也写到 {}）", log_path.display()));
+        self.job_line(format!("{label}（进程 {}，输出也写到 {}）", entry::RUNNER_FULL, log_path.display()));
         self.send(UiEvent::JobStarted { id, kind });
         {
             let mut s = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -2125,6 +2227,8 @@ impl Poller {
                 ..Default::default()
             };
             room.apply(&mut health);
+            // 必备数据（SYST 等）启动入库的结论：老后端没有这一格，三样都是空的。
+            crate::json::EssentialSnap::from_health(j).apply(&mut health);
             health
         });
         self.backend_ok = backend_up;
@@ -2176,13 +2280,15 @@ impl Poller {
 
         let (commit, mem_total) = winsys::memory_status_gb();
         let (free, total) = winsys::disk_free_gb(&self.shared.root).unwrap_or((0.0, 0.0));
-        let (sys_free, sys_total) = winsys::disk_free_gb(Path::new("C:\\")).unwrap_or((0.0, 0.0));
-        let drive = self.shared.root.display().to_string().chars().take(2).collect::<String>();
+        let sys_root = Path::new(winsys::SYS_DISK_ROOT);
+        let (sys_free, sys_total) = winsys::disk_free_gb(sys_root).unwrap_or((0.0, 0.0));
+        let drive = winsys::disk_label(&self.shared.root);
+        let sys_drive = winsys::disk_label(sys_root);
         self.send(UiEvent::Metrics(Box::new(MetricSample {
             at: Instant::now(),
             per_svc,
             disk: DiskInfo { drive, free_gb: free, total_gb: total },
-            sys_disk: DiskInfo { drive: "C:".into(), free_gb: sys_free, total_gb: sys_total },
+            sys_disk: DiskInfo { drive: sys_drive, free_gb: sys_free, total_gb: sys_total },
             commit_free_gb: commit,
             mem_total_gb: mem_total,
             cores,

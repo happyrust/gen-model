@@ -1,0 +1,25 @@
+-- 登记: 名称口径 #113「换号且修改」的 restore | 语义: 删掉抬高过的 EQ-B，按 setup 基线的位置同名重建（又一个新 refno）
+-- expected_net: modified（按名回到基线，按 refno 不等） | apply 搭档: name_keyed/eqb_recreate_moved_apply.mac
+-- 预期名称口径（apply 前 → restore 后）: /AIOS-SUITE-EQ-B「未修改，换号」。相邻两个会话（apply 后 → restore 后）是「修改，换号」，POS 改回。
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-NK-EQB-RECREATE-MOVED-RESTORE-ALIVE
+/AIOS-SUITE-8000-Z
+Q REF
+Q NAME
+VAR !again COLLECT ALL EQUIPMENT WITH (NAME EQ '/AIOS-SUITE-EQ-B') FOR CE
+DO !e VALUES !again
+  !!CE = !e.dbref()
+  Q REF
+  Q NAME
+  Q POS
+  DELETE EQUI
+ENDDO
+/AIOS-SUITE-8000-Z
+NEW EQUIPMENT /AIOS-SUITE-EQ-B
+POS E 43000 N 5000 U 0
+Q REF
+Q NAME
+Q POS
+SAVEWORK 'AIOS suite name_keyed/eqb_recreate_moved restore: EQ-B deleted, recreated at baseline position'
+$P SUITE-NK-EQB-RECREATE-MOVED-RESTORE-DONE
+ALPHA LOG END

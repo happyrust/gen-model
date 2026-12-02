@@ -372,6 +372,15 @@ fn collected_at(
         &[],
     )
     .unwrap();
+    // 夹具的顶层根自己就是 EQUI，没有 WORL。T 端根集照样走增量枚举，debug 下还要和全枚举对得上。
+    assert!(
+        matches!(
+            sources.timings.roots_t_mode,
+            "incremental" | "incremental+parity"
+        ),
+        "roots_T 走了 {}",
+        sources.timings.roots_t_mode
+    );
     (sources, persisted)
 }
 fn regenerate(
@@ -929,6 +938,7 @@ fn synthetic_orientation_source_production_executor_republishes_then_replays() {
                     model_target: Some(target_at_s),
                     manifest_hash: manifest,
                     geometry_count,
+                    published_line_count: 0,
                     published_via: "regen".into(),
                     room: None,
                 },
@@ -1231,6 +1241,8 @@ fn cached_window_inputs_are_reused_only_with_the_planner_dependency_sessions() {
                 remove: BTreeSet::new(),
                 regenerate_derived: BTreeSet::new(),
                 derived_stale: BTreeSet::new(),
+                regenerate_marks: BTreeSet::new(),
+                remove_marks: BTreeSet::new(),
                 full_rebuild: None,
                 unreadable: 0,
                 dispositions: Vec::new(),

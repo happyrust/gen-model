@@ -5,6 +5,7 @@ use crate::data_interface::structs::PlantAxisMap;
 use crate::fast_model;
 use crate::fast_model::{SEND_INST_SIZE, get_generic_type, resolve_desi_comp, shared};
 use aios_core::consts::{CIVIL_TYPES, NGMR_OWN_TYPES};
+use aios_core::TransformExt;
 use aios_core::geometry::*;
 use aios_core::options::DbOption;
 use aios_core::parsed_data::CateGeomsInfo;
@@ -132,7 +133,7 @@ pub fn init_chrome_tracing() -> anyhow::Result<()> {
 #[cfg(test)]
 mod staged_write_routing_tests {
     use super::{TubiInvalidReason, TubiRelationSpec, render_tubi_branch_replace, tubi_spec_from};
-    use crate::data_interface::staging::replay_safe;
+    use crate::data_interface::statement_check;
     use aios_core::RefnoEnum;
     use aios_core::prim_geo::{PdmsTubing, TubiSize};
     use bevy_transform::components::Transform;
@@ -177,7 +178,7 @@ mod staged_write_routing_tests {
 
     #[test]
     fn generated_tubi_relations_are_replay_safe_and_use_the_model_writer() {
-        replay_safe::validate_statement(
+        statement_check::validate_statement(
             "INSERT RELATION INTO tubi_relate [{ \
              id: tubi_relate:[pe:1_2, 0], in: pe:1_2, out: inst_geo:3, \
              leave: pe:1_2, arrive: pe:1_3, aabb: aabb:4, world_trans: trans:5, \
@@ -293,7 +294,7 @@ mod staged_write_routing_tests {
         )
         .expect("render replacement");
 
-        replay_safe::validate_statement(&sql).expect("replacement must be ReplaySafe");
+        statement_check::validate_statement(&sql).expect("replacement must be ReplaySafe");
         assert!(sql.starts_with("BEGIN TRANSACTION;"), "{sql}");
         assert!(sql.contains("DELETE pe:1_2->tubi_relate;"), "{sql}");
         assert!(sql.contains("INSERT IGNORE INTO trans"), "{sql}");
@@ -303,7 +304,7 @@ mod staged_write_routing_tests {
 
         let empty = render_tubi_branch_replace(RefnoEnum::from("1/2"), "[1]", "7997", &[])
             .expect("render empty replacement");
-        replay_safe::validate_statement(&empty).expect("empty replacement must be ReplaySafe");
+        statement_check::validate_statement(&empty).expect("empty replacement must be ReplaySafe");
         assert!(empty.contains("DELETE pe:1_2->tubi_relate;"), "{empty}");
         assert!(!empty.contains("INSERT RELATION"), "{empty}");
     }
@@ -490,7 +491,7 @@ mod staged_write_routing_tests {
         kinked.invalid = Some(TubiInvalidReason::Direction);
         let sql = render_tubi_branch_replace(RefnoEnum::from("1/2"), "[1]", "7997", &[kinked])
             .expect("render diagnostic replacement");
-        replay_safe::validate_statement(&sql).expect("diagnostic rows stay ReplaySafe");
+        statement_check::validate_statement(&sql).expect("diagnostic rows stay ReplaySafe");
         assert!(
             sql.contains("invalid: true, invalid_reason: 'direction'"),
             "{sql}"
@@ -648,7 +649,7 @@ fn render_tubi_branch_replace(
     let mut relations = BTreeMap::new();
 
     for row in rows {
-        let transform_hash = gen_bytes_hash::<_, 64>(&row.transform);
+        let transform_hash = aios_core::gen_transform_hash(&row.transform);
         let transform_json = serde_json::to_string(&row.transform)?;
         transforms.insert(
             transform_hash,

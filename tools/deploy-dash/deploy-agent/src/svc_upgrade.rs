@@ -258,22 +258,20 @@ impl SvcUpgradeManager {
 
     /// 从 stack.toml 读取每个服务的目标相对/绝对路径；读不到则用安装包缺省路径。
     pub fn target_path_for(&self, svc: &str) -> PathBuf {
-        let default_rel = match svc {
-            "database" => "bin/surreal.exe",
-            "backend" => "bin/aios-database.exe",
-            "rs_server" => "bin/rs-server.exe",
-            "frontend" => "www",
-            _ => "",
+        let (win_rel, unix_rel) = match svc {
+            "database" => ("bin/surreal.exe", "bin/surreal"),
+            "backend" => ("bin/aios-database.exe", "bin/aios-database"),
+            "rs_server" => ("bin/rs-server.exe", "bin/rs-server"),
+            "frontend" => ("www", "www"),
+            _ => ("", ""),
         };
-        let toml_path = self.root.join("stack.toml");
-        if let Ok(text) = fs::read_to_string(&toml_path)
-            && let Ok(val) = text.trim_start_matches('\u{feff}').parse::<toml::Value>()
-        {
-            let key = match svc {
-                "frontend" => "root",
-                _ => "exe",
-            };
-            if let Some(raw) = val.get(svc).and_then(|s| s.get(key)).and_then(|v| v.as_str()) {
+        let key = if svc == "frontend" { "root" } else { "exe" };
+        for cfg_name in ["stack.toml", "stack.default.toml"] {
+            let toml_path = self.root.join(cfg_name);
+            if let Ok(text) = fs::read_to_string(&toml_path)
+                && let Ok(val) = text.trim_start_matches('\u{feff}').parse::<toml::Value>()
+                && let Some(raw) = val.get(svc).and_then(|s| s.get(key)).and_then(|v| v.as_str())
+            {
                 let trimmed = raw.trim();
                 if !trimmed.is_empty() {
                     let p = PathBuf::from(trimmed);
@@ -281,6 +279,11 @@ impl SvcUpgradeManager {
                 }
             }
         }
+        let default_rel = if cfg!(windows) || (!win_rel.is_empty() && self.root.join(win_rel).exists()) {
+            win_rel
+        } else {
+            unix_rel
+        };
         self.root.join(default_rel)
     }
 
@@ -566,20 +569,20 @@ impl SvcUpgradeManager {
         let mut search_root = raw_dir.clone();
         let mut orig_name = hint_rel.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
 
-        // 若上传了单个 zip 包（或 hint 是 zip），解压到 extracted/
-        let zip_candidate = if files.len() == 1 && files[0].extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
+        // 若上传了单个 .zip / .tar.gz / .tgz 压缩包，解压到 extracted/
+        let archive_candidate = if files.len() == 1 && is_supported_archive(&files[0]) {
             Some(files[0].clone())
         } else {
             None
         };
-        if let Some(zip_path) = zip_candidate {
-            orig_name = zip_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        if let Some(archive_path) = archive_candidate {
+            orig_name = archive_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             let extracted = stage_dir.join("extracted");
             if extracted.exists() {
                 fs::remove_dir_all(&extracted)?;
             }
             fs::create_dir_all(&extracted)?;
-            extract_zip(&zip_path, &extracted)?;
+            extract_archive(&archive_path, &extracted)?;
             let _ = collect_files_capped(&extracted, MAX_SCAN_FILES)?;
             search_root = extracted;
         }
@@ -749,7 +752,7 @@ impl SvcUpgradeManager {
         let title = service_title(svc);
         on_log(&format!("[升级 {title}] 准备从暂存版本 {} ({}) 更新 {}", meta.info.version, meta.info.short_sha, target.display()));
 
-        let has_stack_ps1 = self.root.join("stack.ps1").is_file() && self.root.join("stack.toml").is_file();
+        let has_stack_ps1 = crate::stack_cli::script_of(&self.root).is_file() && self.root.join("stack.toml").is_file();
         let mut stopped_dependents = Vec::new();
         let was_running = if has_stack_ps1 {
             self.ensure_backend_idle(svc_enum, force, &format!("[升级 {title}] 1/4"), &mut on_log)?;
@@ -777,7 +780,7 @@ impl SvcUpgradeManager {
                 }
             }
         } else {
-            on_log(&format!("[升级 {title}] 1/4 离线目录无 stack.ps1，跳过停服务步骤"));
+            on_log(&format!("[升级 {title}] 1/4 离线目录无 {}，跳过停服务步骤", crate::stack_cli::ENTRY_SCRIPT));
             false
         };
 
@@ -924,7 +927,7 @@ impl SvcUpgradeManager {
         }
         let target = self.checked_target(svc)?;
         let title = service_title(svc);
-        let has_stack_ps1 = self.root.join("stack.ps1").is_file() && self.root.join("stack.toml").is_file();
+        let has_stack_ps1 = crate::stack_cli::script_of(&self.root).is_file() && self.root.join("stack.toml").is_file();
 
         let mut stopped_dependents = Vec::new();
         let was_running = if has_stack_ps1 {
@@ -1182,6 +1185,29 @@ impl SvcUpgradeManager {
     ///
     /// 问法同停后端那一步（[`Self::ps_stop_service`]）：只问本套在跑的后端，没在跑就不用问。那一步自己还会再问一次：
     /// 这里问完到真去停后端，中间要先停前端、rs-server，后端可能又接了活。
+    #[cfg(not(windows))]
+    fn ensure_backend_idle(&self, svc: deploy_dash_proto::SvcName, force: bool, tag: &str, on_log: &mut impl FnMut(&str)) -> anyhow::Result<()> {
+        use deploy_dash_proto::SvcName;
+        if force || (svc != SvcName::Backend && !crate::state::dependents(svc).contains(&SvcName::Backend)) {
+            return Ok(());
+        }
+        on_log(&format!("{tag} 要停后端：先问它忙不忙..."));
+        let busy = query_backend_busy(&self.root).map_err(|e| anyhow::anyhow!("问后端忙不忙没问成，一个服务都没停：{e:#}"))?;
+        if !busy.known {
+            let message = "后端接口没应答，判断不了是否在写东西，一个服务都没停（勾选「若忙则强制停止」再试）".to_string();
+            on_log(&format!("{tag} ✗ {message}"));
+            return Err(BackendBusy { reasons: Vec::new(), message }.into());
+        }
+        if !busy.reasons.is_empty() {
+            let reasons = busy.reasons;
+            let message = format!("后端正在忙，一个服务都没停：{}。等它忙完再试，或者勾选「若忙则强制停止」", reasons.join("；"));
+            on_log(&format!("{tag} ✗ {message}"));
+            return Err(BackendBusy { reasons, message }.into());
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
     fn ensure_backend_idle(&self, svc: deploy_dash_proto::SvcName, force: bool, tag: &str, on_log: &mut impl FnMut(&str)) -> anyhow::Result<()> {
         use deploy_dash_proto::SvcName;
         if force || (svc != SvcName::Backend && !crate::state::dependents(svc).contains(&SvcName::Backend)) {
@@ -1245,6 +1271,48 @@ try {{
         Err(BackendBusy { reasons, message }.into())
     }
 
+    #[cfg(not(windows))]
+    fn ps_stop_service(&self, svc: &str, force: bool, on_log: &mut impl FnMut(&str)) -> anyhow::Result<bool> {
+        let status_run = crate::stack_cli::run(&self.root, &["status", "-Json"], |_| {})?;
+        let raw_json = status_run.lines.join("\n");
+        let was_running = serde_json::from_str::<serde_json::Value>(&raw_json)
+            .ok()
+            .and_then(|v| {
+                v.get("services")?
+                    .as_array()?
+                    .iter()
+                    .find(|s| s.get("name").and_then(|n| n.as_str()) == Some(svc))
+                    .and_then(|s| s.get("state").and_then(|st| st.as_str()))
+                    .map(|st| st != "stopped")
+            })
+            .unwrap_or(false);
+        if !was_running {
+            return Ok(false);
+        }
+        let args: &[&str] = if force { &["stop", svc, "-Force"] } else { &["stop", svc] };
+        let run = crate::stack_cli::run(&self.root, args, &mut *on_log)?;
+        if run.code == 0 {
+            return Ok(true);
+        }
+        if run.code == 6 {
+            let mut reasons = Vec::new();
+            for line in &run.lines {
+                if let Some(r) = line.trim().strip_prefix("· ") {
+                    reasons.push(r.trim().to_string());
+                }
+            }
+            let detail = if reasons.is_empty() {
+                run.lines.last().cloned().unwrap_or_else(|| "后端正在忙".into())
+            } else {
+                format!("后端正在忙：{}", reasons.join("；"))
+            };
+            return Err(BackendBusy { reasons, message: detail }.into());
+        }
+        let reason = run.lines.last().cloned().unwrap_or_else(|| format!("退出码 {}", run.code));
+        anyhow::bail!("停止服务失败：{reason}");
+    }
+
+    #[cfg(windows)]
     fn ps_stop_service(&self, svc: &str, force: bool, on_log: &mut impl FnMut(&str)) -> anyhow::Result<bool> {
         let script = ps_quote(&self.root.join("stack.ps1"));
         let cfg = ps_quote(&self.root.join("stack.toml"));
@@ -1325,6 +1393,17 @@ try {{
         Ok(was_running)
     }
 
+    #[cfg(not(windows))]
+    fn ps_start_service(&self, svc: &str, on_log: &mut impl FnMut(&str)) -> anyhow::Result<()> {
+        let run = crate::stack_cli::run(&self.root, &["start", svc], &mut *on_log)?;
+        if run.code != 0 {
+            let reason = run.lines.last().cloned().unwrap_or_else(|| format!("退出码 {}", run.code));
+            anyhow::bail!("启动服务失败：{reason}");
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
     fn ps_start_service(&self, svc: &str, on_log: &mut impl FnMut(&str)) -> anyhow::Result<()> {
         let script = ps_quote(&self.root.join("stack.ps1"));
         let cfg = ps_quote(&self.root.join("stack.toml"));
@@ -1888,7 +1967,10 @@ fn replace_artifact(svc: &str, staged: &Path, target: &Path) -> anyhow::Result<(
     let mut last_err = None;
     for _ in 0..15 {
         match fs::rename(&tmp_target, target) {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                crate::upgrade_store::sync_executable_permission(svc, Some(staged), target)?;
+                return Ok(());
+            }
             Err(e) => {
                 last_err = Some(e);
                 std::thread::sleep(Duration::from_millis(300));
@@ -1960,23 +2042,32 @@ fn locate_staged_artifact(svc: &str, search_root: &Path) -> anyhow::Result<PathB
         anyhow::bail!("上传的前端包中没有找到 index.html");
     }
 
-    let expected = match svc {
-        "database" => "surreal.exe",
-        "backend" => "aios-database.exe",
-        "rs_server" => "rs-server.exe",
-        _ => "",
+    let (expected_win, expected_unix) = match svc {
+        "database" => ("surreal.exe", "surreal"),
+        "backend" => ("aios-database.exe", "aios-database"),
+        "rs_server" => ("rs-server.exe", "rs-server"),
+        _ => ("", ""),
     };
-    let exes: Vec<PathBuf> = collect_files_capped(search_root, MAX_SCAN_FILES)?
-        .into_iter()
-        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")))
-        .collect();
-    if let Some(exact) = exes.iter().find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(expected))) {
+    let all_files = collect_files_capped(search_root, MAX_SCAN_FILES)?;
+    if let Some(exact) = all_files.iter().find(|p| {
+        p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(expected_win) || n.eq_ignore_ascii_case(expected_unix))
+    }) {
         return Ok(exact.clone());
     }
+    let exes: Vec<PathBuf> = all_files
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")))
+        .cloned()
+        .collect();
     if exes.len() == 1 {
         return Ok(exes[0].clone());
     }
-    anyhow::bail!("上传内容中没有找到 {}（共发现 {} 个 .exe）", expected, exes.len())
+    #[cfg(not(windows))]
+    if all_files.len() == 1 {
+        return Ok(all_files[0].clone());
+    }
+    let want_label = if cfg!(windows) { expected_win } else { expected_unix };
+    anyhow::bail!("上传内容中没有找到 {}（共发现 {} 个候选文件）", want_label, all_files.len())
 }
 
 fn resolve_candidate_in_path(svc: &str, src: &Path) -> Option<PathBuf> {
@@ -1998,21 +2089,73 @@ fn resolve_candidate_in_path(svc: &str, src: &Path) -> Option<PathBuf> {
         }
         return None;
     }
-    let expected = match svc {
-        "database" => "surreal.exe",
-        "backend" => "aios-database.exe",
-        "rs_server" => "rs-server.exe",
+    let candidates: &[&str] = match svc {
+        "database" => &["surreal", "surreal.exe"],
+        "backend" => &["aios-database", "aios-database.exe"],
+        "rs_server" => &["rs-server", "rs-server.exe"],
         _ => return None,
     };
-    for rel in [expected, &format!("bin/{expected}")] {
-        let p = src.join(rel);
-        if p.is_file() {
-            return Some(p);
+    for name in candidates {
+        for rel in [*name, &format!("bin/{name}")] {
+            let p = src.join(rel);
+            if p.is_file() {
+                return Some(p);
+            }
         }
     }
     None
 }
 
+fn is_supported_archive(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    name.ends_with(".zip") || name.ends_with(".tar.gz") || name.ends_with(".tgz")
+}
+
+fn verify_no_symlinks_recursive(dir: &Path) -> anyhow::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            anyhow::bail!("压缩包内不允许包含符号链接：{}", entry.path().display());
+        }
+        if ft.is_dir() {
+            verify_no_symlinks_recursive(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn extract_archive(archive_path: &Path, dst: &Path) -> anyhow::Result<()> {
+    let name = archive_path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+        let tar_bin = if cfg!(windows) {
+            std::env::var_os("SystemRoot")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("C:\\Windows"))
+                .join("System32\\tar.exe")
+        } else {
+            PathBuf::from("tar")
+        };
+        let mut cmd = Command::new(&tar_bin);
+        cmd.arg("-xzf").arg(archive_path);
+        #[cfg(not(windows))]
+        cmd.args(["--no-same-owner", "--no-same-permissions"]);
+        cmd.arg("-C").arg(dst).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let out = cmd.output().map_err(|e| anyhow::anyhow!("启动 tar 解压失败：{e}"))?;
+        if !out.status.success() {
+            let err = crate::token::decode_console(&out.stderr);
+            anyhow::bail!("解压 tar.gz 失败（退出码 {:?}）：{}", out.status.code(), err.trim());
+        }
+        verify_no_symlinks_recursive(dst)?;
+        return Ok(());
+    }
+    extract_zip(archive_path, dst)?;
+    verify_no_symlinks_recursive(dst)
+}
+
+#[cfg(windows)]
 fn extract_zip(zip_path: &Path, dst: &Path) -> anyhow::Result<()> {
     let z = ps_quote(zip_path);
     let d = ps_quote(dst);
@@ -2026,6 +2169,23 @@ fn extract_zip(zip_path: &Path, dst: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(not(windows))]
+fn extract_zip(zip_path: &Path, dst: &Path) -> anyhow::Result<()> {
+    let out = Command::new("unzip")
+        .arg("-q")
+        .arg(zip_path)
+        .arg("-d")
+        .arg(dst)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| anyhow::anyhow!("启动 unzip 解压失败：{e}（Linux 推荐使用 .tar.gz 压缩包）"))?;
+    if !out.status.success() {
+        anyhow::bail!("解压 zip 失败（退出码 {:?}）：{}", out.status.code(), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
 fn wait_file_writable(path: &Path, timeout: Duration) {
     if !path.is_file() {
         return;
@@ -2039,14 +2199,62 @@ fn wait_file_writable(path: &Path, timeout: Duration) {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn ps_quote(p: &Path) -> String {
     p.display().to_string().replace('\'', "''")
+}
+
+#[cfg(not(windows))]
+pub(crate) fn query_backend_busy(root: &Path) -> anyhow::Result<crate::stack_cli::BusyCheck> {
+    let script = root.join("stack.sh");
+    let cfg = root.join("stack.toml");
+    if !script.is_file() || !cfg.is_file() {
+        anyhow::bail!("缺少 stack.sh 或 stack.toml");
+    }
+    let snippet = r#"
+set -e
+source "$1" __lib
+load_config "$2"
+if ! { state_has backend && record_is_ours backend; } && ! adopt_service backend false; then
+    echo "BACKEND_BUSY=not_running"
+    exit 0
+fi
+backend_busy
+if [[ "$BUSY_KNOWN" != true ]]; then
+    echo "BACKEND_BUSY=unknown"
+    exit 0
+fi
+if http_get "$BACKEND_URL/api/v1/health" 5 && is_json "$HTTP_BODY"; then
+    if [[ "$(printf '%s' "$HTTP_BODY" | "$JQ" -r '.storage_version | if type == "object" and .stored == null then "1" else "0" end' 2>/dev/null)" == "1" ]]; then
+        echo "BACKEND_BUSY_NORECORD=1"
+    fi
+fi
+if [[ -n "$BUSY_REASONS" ]]; then
+    while IFS= read -r r; do [[ -n "$r" ]] && echo "BACKEND_BUSY_REASON=$r"; done <<<"$BUSY_REASONS"
+    echo "BACKEND_BUSY=busy"
+else
+    echo "BACKEND_BUSY=idle"
+fi
+"#;
+    let out = Command::new("bash")
+        .args(["-c", snippet, "stack-busy-probe"])
+        .arg(&script)
+        .arg(&cfg)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .output()?;
+    let code = out.status.code().unwrap_or(1);
+    let mut lines = Vec::new();
+    push_trimmed_lines(&mut lines, &String::from_utf8_lossy(&out.stdout));
+    push_trimmed_lines(&mut lines, &String::from_utf8_lossy(&out.stderr));
+    parse_backend_busy_lines(code, &lines)
 }
 
 /// 问一次后端忙不忙，和 `stack down` 停后端之前问的是同一句（包里 `stack.ps1` 的 `Get-BackendBusy`）。
 ///
 /// 问法照 `down`：先把在跑的本套后端认领回来，只问本套在跑的后端。只在这一次运行里当它是本套的：不占运行目录锁、
 /// 不写状态文件，和别的 stack 命令撞上也不会被拒。起不了 PowerShell、脚本报错、没得到回答都是 `Err`。
+#[cfg(windows)]
 pub(crate) fn query_backend_busy(root: &Path) -> anyhow::Result<crate::stack_cli::BusyCheck> {
     let script = ps_quote(&root.join("stack.ps1"));
     let cfg = ps_quote(&root.join("stack.toml"));
@@ -2077,9 +2285,13 @@ try {{
 }}"#
     );
     let (code, lines) = run_powershell_encoded(root, &body)?;
+    parse_backend_busy_lines(code, &lines)
+}
+
+fn parse_backend_busy_lines(code: i32, lines: &[String]) -> anyhow::Result<crate::stack_cli::BusyCheck> {
     let mut answer = None;
     let mut out = crate::stack_cli::BusyCheck::default();
-    for l in &lines {
+    for l in lines {
         if let Some(r) = l.strip_prefix("BACKEND_BUSY_REASON=") {
             out.reasons.push(r.to_string());
         } else if l == "BACKEND_BUSY_NORECORD=1" {
@@ -2101,6 +2313,7 @@ try {{
     Ok(out)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn encode_base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
@@ -2115,6 +2328,7 @@ pub(crate) fn encode_base64(data: &[u8]) -> String {
     out
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn run_powershell_encoded(cwd: &Path, script: &str) -> anyhow::Result<(i32, Vec<String>)> {
     let script = format!("$ProgressPreference = 'SilentlyContinue'\n{script}");
     let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
@@ -2308,6 +2522,7 @@ mod tests {
         let _ = fs::remove_dir_all(&outside);
     }
 
+    #[cfg(windows)]
     #[test]
     fn apply_upgrade_handles_dependents_keeps_stage_on_fail_and_deletes_unbacked_new_target() {
         let root = fresh_dir("deps-fail");
@@ -2394,6 +2609,7 @@ function Stop-Stack($m, $c) { throw $m }
         let _ = fs::remove_dir_all(&root2);
     }
 
+    #[cfg(windows)]
     #[test]
     fn busy_query_gets_the_answer_down_would_get() {
         use crate::stack_cli::BusyCheck;
@@ -2439,6 +2655,7 @@ function Get-BackendBusy($c) {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(windows)]
     #[test]
     fn busy_backend_refuses_before_any_service_is_stopped() {
         let root = fresh_dir("busy-gate");
@@ -2579,6 +2796,7 @@ function Stop-Stack($m, $c) { $ex = New-Object System.Exception -ArgumentList $m
 
     /// 四个服务都在跑、都是本套的假 stack.ps1：真正的停和起记进 seq.log；
     /// 装着的 rs-server.exe 里带 BAD 字样时 rs-server 起不来（当作推了个坏包）。
+    #[cfg(windows)]
     fn write_fake_running_stack(root: &Path) {
         fs::write(root.join("stack.toml"), "[database]\n[backend]\n[rs_server]\n[frontend]\n").unwrap();
         let fake_ps1 = r#"param([string]$Mode = '')
@@ -2680,6 +2898,7 @@ function Stop-Stack($m, $c) { $ex = New-Object System.Exception -ArgumentList $m
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(windows)]
     #[test]
     fn failed_start_leaves_the_backup_as_it_was() {
         let root = fresh_dir("keep-backup-start");
@@ -2735,6 +2954,7 @@ function Stop-Stack($m, $c) { $ex = New-Object System.Exception -ArgumentList $m
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(windows)]
     #[test]
     fn failed_backup_step_starts_what_it_stopped() {
         let root = fresh_dir("backup-step-fail");
@@ -2757,6 +2977,7 @@ function Stop-Stack($m, $c) { $ex = New-Object System.Exception -ArgumentList $m
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(windows)]
     #[test]
     fn frontend_candidate_without_mount_point_is_refused_before_anything_stops() {
         let root = fresh_dir("fe-precheck");
@@ -3135,5 +3356,48 @@ function Stop-Stack($m, $c) { $ex = New-Object System.Exception -ArgumentList $m
         assert!(comp.get("commit").is_none(), "原来没有的键不凭空加空值");
         assert_eq!(mgr.probe_installed("backend").version, "");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tar_gz_single_service_archive_extracts_and_applies_upgrade_and_rollback() {
+        let root = fresh_dir("tar-gz-upg");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let old_bin = b"\x7fELF\x02\x01\x01\x00aios-database 0.1.56 (built 2026-11-29 12:00:00 +08:00)\00.1.56+g1111111.100\0";
+        let target_rel = if cfg!(windows) { "bin/aios-database.exe" } else { "bin/aios-database" };
+        fs::write(root.join(target_rel), old_bin).unwrap();
+
+        let pack_src = fresh_dir("tar-gz-src");
+        fs::create_dir_all(pack_src.join("bin")).unwrap();
+        let new_bin_name = if cfg!(windows) { "aios-database.exe" } else { "aios-database" };
+        let new_bin = b"\x7fELF\x02\x01\x01\x00aios-database 0.1.57 (built 2026-11-30 12:00:00 +08:00)\00.1.57+g2222222.200\0";
+        fs::write(pack_src.join("bin").join(new_bin_name), new_bin).unwrap();
+        let tar_path = pack_src.join("backend-0.1.57.tar.gz");
+        let tar_exe = if cfg!(windows) {
+            std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Windows")).join("System32\\tar.exe")
+        } else {
+            PathBuf::from("tar")
+        };
+        let status = Command::new(tar_exe).args(["-czf"]).arg(&tar_path).arg("-C").arg(&pack_src).arg("bin").status().unwrap();
+        assert!(status.success(), "本地 tar 打包测试夹具应成功");
+        let tar_bytes = fs::read(&tar_path).unwrap();
+
+        let mgr = SvcUpgradeManager::new(root.clone());
+        let staged = mgr
+            .upload_chunk("backend", "backend-0.1.57.tar.gz", 0, Some(tar_bytes.len() as u64), true, true, &tar_bytes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(staged.staged.as_ref().unwrap().version, "0.1.57");
+        let applied = mgr.apply_upgrade("backend", false, false, |_| {}).unwrap();
+        assert_eq!(applied.installed.version, "0.1.57");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(root.join(target_rel)).unwrap().permissions().mode();
+            assert_ne!(mode & 0o111, 0, "升级后的 Linux 二进制必须保留可执行权限: {mode:o}");
+        }
+        let rolled = mgr.rollback("backend", false, |_| {}).unwrap();
+        assert_eq!(rolled.installed.version, "0.1.56");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&pack_src);
     }
 }

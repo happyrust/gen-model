@@ -439,6 +439,7 @@ pub trait ElementAttributes: Send + Sync {
     fn attr_string_of(&self, _refno: RefU64, _key: &str) -> Option<String> {
         None
     }
+
     /// 属主链上首个指定 `noun`（如 `"SITE"` / `"ZONE"` / `"PIPE"`）祖先的 `(refno, name)`；
     /// 用于规则校验识别 `INSTHB` 站点、`ITUB` 仪表管区、`PIPE` 名称安全列后缀等层级谓词。
     fn ancestor_of_noun(&self, _refno: RefU64, _noun: &str) -> Option<(RefU64, String)> {
@@ -509,6 +510,7 @@ impl ElementAttributes for DirectTreeService {
         let map = self.tree_store().named_attmap(refno).ok()?;
         named_attr_to_string(map.get(key)?)
     }
+
 
     fn ancestor_of_noun(&self, refno: RefU64, noun: &str) -> Option<(RefU64, String)> {
         let target = noun.trim().to_ascii_uppercase();

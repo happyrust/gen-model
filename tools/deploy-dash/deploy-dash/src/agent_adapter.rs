@@ -134,6 +134,7 @@ pub fn to_command(cmd: BackendCommand) -> Option<Command> {
         BackendCommand::RestartService(s) => Command::RestartService(svc_of(s)?),
         BackendCommand::Init { dbnums, allow_degraded_rooms } => Command::Init { dbnums, allow_degraded_rooms },
         BackendCommand::RebuildRooms => Command::RebuildRooms,
+        BackendCommand::ReinitMeta { dbnums } => Command::ReinitMeta { dbnums },
         BackendCommand::Doctor => Command::Doctor,
         BackendCommand::Configure(p) => Command::Configure(model::ProjectForm {
             e3d_root: p.e3d_root,
@@ -224,6 +225,7 @@ fn job_kind(k: model::JobKind) -> agent::JobKind {
         model::JobKind::Rollback => agent::JobKind::Rollback,
         model::JobKind::UpgradeAgent => agent::JobKind::UpgradeAgent,
         model::JobKind::RebuildRooms => agent::JobKind::RebuildRooms,
+        model::JobKind::ReinitMeta => agent::JobKind::ReinitMeta,
     }
 }
 
@@ -281,6 +283,9 @@ fn stack_state(s: model::StackSnapshot) -> agent::StackState {
                 startup_duration_ms: r.startup_duration_ms,
                 startup_error: r.startup_error,
             }),
+            essential_verdict: b.essential_verdict,
+            essential_reason: b.essential_reason,
+            essential_counts: b.essential_counts.map(|c| proto::EssentialCounts { total: c.total, reached: c.reached, failed: c.failed, behind: c.behind }),
         }),
         backend_config_generated: s.backend_config_generated,
         drift: s.drift.into_iter().map(|d| proto::DriftItem { key: d.key, want: d.want, have: d.have }).collect(),

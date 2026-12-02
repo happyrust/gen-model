@@ -589,6 +589,39 @@ pub trait TreeStore {
         let _ = (refno, attr);
         Ok(None)
     }
+
+    /// 读一个元素的**显式标量整数**（`GPRFTY` 就是这种），按属性名。没写就 `None`。
+    ///
+    /// 与 [`Self::explicit_int_array`] 分开：`GPRFTY` 是 type `0x0C00` 的一个整数，不是数组。
+    /// 描述符投影对模板里 offset 为 0 的显式属性记 `NonImplicit`、不带值，所以不能走
+    /// `named_attmap`。默认 `Ok(None)`，真实现见下面两个适配。
+    fn explicit_int(
+        &self,
+        refno: RefU64,
+        attr: &str,
+    ) -> Result<Option<i32>, DirectStoreError> {
+        let _ = (refno, attr);
+        Ok(None)
+    }
+}
+
+fn explicit_integer(
+    attributes: &[e3d_io::record::explicit::ExplicitAttribute],
+    refno: RefU64,
+    attr: &str,
+) -> Result<Option<i32>, DirectStoreError> {
+    use e3d_io::record::explicit::ExplicitValue;
+    let hash = e3d_attlib::db1_hash(attr);
+    match attributes.iter().find(|attribute| attribute.hash == hash) {
+        None => Ok(None),
+        Some(attribute) => match &attribute.value {
+            ExplicitValue::Integer(value) => Ok(Some(*value)),
+            other => Err(DirectStoreError::Extract {
+                refno: refno.to_string(),
+                detail: format!("属性 {attr} 存在但不是整数（实际为 {other:?}）"),
+            }),
+        },
+    }
 }
 impl TreeStore for DirectStore {
     fn named_attmap(&self, refno: RefU64) -> Result<aios_core::NamedAttrMap, DirectStoreError> {
@@ -604,6 +637,14 @@ impl TreeStore for DirectStore {
     ) -> Result<Option<Vec<i32>>, DirectStoreError> {
         DirectStore::explicit_int_array(self, refno, attr)
     }
+    fn explicit_int(
+        &self,
+        refno: RefU64,
+        attr: &str,
+    ) -> Result<Option<i32>, DirectStoreError> {
+        let snapshot = DirectStore::element_snapshot(self, refno)?;
+        explicit_integer(&snapshot.explicit_attributes, refno, attr)
+    }
 }
 impl TreeStore for MdbReadStore {
     fn named_attmap(&self, refno: RefU64) -> Result<aios_core::NamedAttrMap, DirectStoreError> {
@@ -618,6 +659,14 @@ impl TreeStore for MdbReadStore {
         attr: &str,
     ) -> Result<Option<Vec<i32>>, DirectStoreError> {
         MdbReadStore::explicit_int_array(self, refno, attr)
+    }
+    fn explicit_int(
+        &self,
+        refno: RefU64,
+        attr: &str,
+    ) -> Result<Option<i32>, DirectStoreError> {
+        let snapshot = MdbReadStore::element_snapshot(self, refno)?;
+        explicit_integer(&snapshot.explicit_attributes, refno, attr)
     }
 }
 
@@ -900,9 +949,11 @@ impl DirectTreeService {
         Ok(ResolvedChildren { nodes, unresolved })
     }
 
-    /// 收录 `refno` 的分组（经哪个 GPITEM）；不在任何分组里回空表。
+    /// 收录 `refno` 的分组。显式收录带 GPITEM（`via`）；开关开着时规则命中也在表里
+    /// （`via` 空、`rule` 真）。不在任何分组里回空表。
     ///
     /// 反查表首次调用时从各库 WORLD 扫一遍分组层级建好，之后与服务同寿命。
+    /// 开关开着时求值域用已经懒建的 [`Self::scosel_scope`]，不在每次调用上重扫。
     pub fn secondary_parents(&self, refno: RefU64) -> anyhow::Result<Vec<SecondaryParent>> {
         Ok(self.group_index()?.parents_of(refno).to_vec())
     }
@@ -964,9 +1015,15 @@ impl DirectTreeService {
             }
             worlds.extend(metadata.worlds.get(&db.dbnum).copied());
         }
-        // `secondary_parents` 当前口径为 GPITEM 显式收录（`GroupIndex` 只记录 `via().is_some()` 的条目），
-        // 不走 `SCOSEL` 全 MDB 索引，避免 `/tree/ancestors` 首次调用时触发约 1.3s 的全库索引冷建。
-        let index = Arc::new(GroupIndex::build(self.store.as_ref(), &worlds)?);
+        // 开关关着时 `resolved_scope` 是 `None`：不建 SCOSEL 索引，反查表只有显式 GPITEM。
+        // 开关开着时复用已经懒建的 `scosel_scope`（与服务同寿命，不是每次 ancestors 重扫），
+        // 规则命中写进同一张表。表本身也只建一次。
+        let scope = self.resolved_scope()?;
+        let index = Arc::new(GroupIndex::build_with_scope(
+            self.store.as_ref(),
+            &worlds,
+            scope_ref(&scope),
+        )?);
         *slot = Some(index.clone());
         Ok(index)
     }
@@ -1066,10 +1123,12 @@ mod lazy_live_tests {
     /// 带 GPITEM 的 GPSET（APS 的 28 个 GPSET 都是存储成员为 0 的 SCOSEL 规则组，归 G3；AMS 没有
     /// 挂在 WORLD 下的 GPWL），GPREF 解引用由 `group_membership` 的单测覆盖。这里钉住真库上分组
     /// 层级走得通：GPWL 能当根取到、GPWL 层解析视图与存储视图同序同元素、GPSET 行的 `children_count`
-    /// 与下一层对得上、反查表在真库上建得成。
+    /// 与下一层对得上、反查表在真库上建得成。进程默认已开（有非空 `SCOSEL` 就求值），这条显式关掉，
+    /// 规则组的解析视图才仍是 0 行，`children_count` 才对得上。
     #[test]
     #[ignore = "requires local APS source files"]
     fn aps_group_worlds_are_navigable_in_the_resolved_view() {
+        let _off = crate::options::GroupScoselOverride::set(false);
         let service = DirectTreeService::open("AvevaPlantSample", "ALL").unwrap();
         let group_worlds = service.roots_of_nouns(&["GPWL"]).unwrap();
         assert!(!group_worlds.is_empty(), "APS 应有 GPWL");
@@ -1257,11 +1316,12 @@ mod lazy_live_tests {
         );
     }
 
-    /// 接线：三个消费者（`read_resolved_children` / `expand_group_on` / `GroupIndex::build`）
-    /// 在开关开时都拿到规则成员。
+    /// 接线：三个消费者（`read_resolved_children` / `expand_group_on` / `secondary_parents`）
+    /// 在开关开时都拿到规则成员。反查行的 `via` 为空、`rule` 为真。
     ///
     /// **进程级开关的并发陷阱**：`GroupScoselOverride` 是进程级静态量。若本测试与要求
-    /// 「规则组解析出 0 行」的既有真库测试（`aps_group_worlds_are_navigable_in_the_resolved_view`）
+    /// 「规则组解析出 0 行」的既有真库测试（`aps_group_worlds_are_navigable_in_the_resolved_view`，
+    /// 它显式 `GroupScoselOverride::set(false)`）
     /// 在同一进程里并发跑，两边都会随机失败。所以这条测试**默认跳过**：只有显式设
     /// `AIOS_RUN_SCOPE_WIRING_LIVE=1` 才真跑（跳过时打印原因，不静默）。
     ///
@@ -1323,14 +1383,16 @@ mod lazy_live_tests {
             "生成 / 记录的范围必须非空（这条路的消费者是 expand_group_with_rules_on）"
         );
 
-        // 反查表那一路（`GroupIndex::build_with_scope`）：规则成员不该凭空多出一条二级收录。
+        // 反查表那一路：规则命中要能指回这个 GPSET，via 为空、rule 为真。
         for row in &layer.nodes {
+            let parents = service
+                .secondary_parents(row.node.refno.refno())
+                .unwrap();
             assert!(
-                service
-                    .secondary_parents(row.node.refno.refno())
-                    .unwrap()
-                    .is_empty(),
-                "规则成员没有经由的 GPITEM，反查表不该给它编一条：{}",
+                parents.iter().any(|parent| {
+                    parent.rule && parent.via.is_none() && parent.group == gpset
+                }),
+                "规则命中应反查到 {gpset}，via 为空：{} {parents:?}",
                 row.node.refno
             );
         }

@@ -1,0 +1,50 @@
+{
+  "format": "aios-session-fixture-v1",
+  "dbnum": 8191,
+  "baseline_sesno": 1455,
+  "archive": {
+    "path": "db8191-sesno1455-1456.zip",
+    "bytes": 7508523,
+    "sha256": "7c0d4f93ec19a7a5ed992c363365a23cc0c37475fbf5f374b86c8cc8c158bf44",
+    "compression": "zip-deflate-level-9",
+    "max_bytes": 16777216
+  },
+  "final": {
+    "path": "final/amssys",
+    "sesno": 1456,
+    "bytes": 65683456,
+    "sha256": "063483bbb8d57b8e98f2ffd0ef4ee838e8335fc5a041eb190632245385fc9188"
+  },
+  "session_snapshots": [
+    {
+      "sesno": 1455,
+      "bytes": 65644544,
+      "sha256": "f81a5fe5eb10ad5c8f2e4299dd44b72c1fd05368b3e1ab01255bd4bf02e2e79a"
+    },
+    {
+      "sesno": 1456,
+      "bytes": 65683456,
+      "sha256": "063483bbb8d57b8e98f2ffd0ef4ee838e8335fc5a041eb190632245385fc9188"
+    }
+  ],
+  "cases": [
+    {
+      "id": "syst-one-session",
+      "apply_sesno": 1456,
+      "elements": [
+        {
+          "refno": "24575/1",
+          "noun": "MDB",
+          "before_apply": true,
+          "after_apply": true
+        },
+        {
+          "refno": "24575/646",
+          "noun": "MDB",
+          "before_apply": true,
+          "after_apply": true
+        }
+      ]
+    }
+  ]
+}

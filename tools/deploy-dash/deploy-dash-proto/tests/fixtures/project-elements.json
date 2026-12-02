@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "agent_version": "0.1.6",
+  "state": "ok",
+  "reason": "",
+  "dbnum": 8191,
+  "db_type": "SYST",
+  "noun": "USER",
+  "q": null,
+  "start": 0,
+  "limit": 2,
+  "total": 4,
+  "items": [
+    { "refno": "8191_11", "name": "/ALICE", "noun": "USER", "sesno": 1500, "owner": "8191_1", "attributes": { "NAME": "/ALICE", "TYPE": "USER", "DESC": "管道设计", "TEAM": ["8191_3"] } },
+    { "refno": "8191_12", "name": "/BOB", "noun": "USER", "sesno": null, "owner": "8191_1", "attributes": { "NAME": "/BOB", "TYPE": "USER", "DESC": "结构设计", "TEAM": ["8191_4"] } }
+  ],
+  "redacted": ["PASEXT", "PASS"],
+  "truncated": []
+}

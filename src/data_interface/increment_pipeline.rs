@@ -167,6 +167,41 @@ pub(crate) fn model_plan_base_sesno(requested_start: i32, model_floor: Option<i3
     }
 }
 
+/// [`model_plan_base_sesno`] 落到文件会话链上之后的基锚：`apply_one` 开窗与任务回执用的是同一个值。
+///
+/// 窗口左端是数据水位之后的第一个留存会话。两者之间隔着被 MERGE CHANGES 并掉的一段时，算术上的
+/// `start - 1` 不在链上，基锚取不晚于它的最近留存会话，与数据半边 `resolve_window_anchors` 同锚。
+/// 取到的就是数据水位所在的会话，这一窗的差分是精确的——前提是水位自己在链上，由执行体在冻结点核
+/// （`manual_update::merged_watermark_wipe_reason`，审核 N1：水位被并掉的库整库重建，到不了开窗）。
+///
+/// 落后的模型水位直接就是基锚。它不在链上时回 `Err`，不往更早的留存会话滑：那样拿到的是留存会话与终点的
+/// 净差分，对不上库里模型水位那一刻的状态，已入库又被抵消的改动会留在库里。
+///
+/// 比最早留存会话还旧的基锚原样返回，由下游开窗报错。
+pub(crate) fn model_plan_base_on_chain(
+    chain_sesnos: &[u32],
+    requested_start: i32,
+    model_floor: Option<i32>,
+) -> Result<u32, String> {
+    let base = model_plan_base_sesno(requested_start, model_floor);
+    if base == 0 || chain_sesnos.contains(&base) {
+        return Ok(base);
+    }
+    let data_floor = requested_start.saturating_sub(1) as u32;
+    if base < data_floor {
+        return Err(format!(
+            "落后的模型水位 {base} 不在文件会话链上（MERGE CHANGES），拒绝滑动开窗；\
+             这个库应当在执行体复核时判整库重建"
+        ));
+    }
+    Ok(chain_sesnos
+        .iter()
+        .copied()
+        .filter(|sesno| *sesno <= base)
+        .max()
+        .unwrap_or(base))
+}
+
 impl IncrResult {
     pub fn all_changed_refnos(&self) -> Vec<RefU64> {
         self.successes
@@ -1131,7 +1166,34 @@ impl IncrementPipeline {
         // Direct DESI uses the same file-pinned S→T root planner as the
         // live e3d-model parity test.  Other modes retain the established
         // CATA temporarily keeps its isolated ref_rev cascade planner.
-        let base_sesno = model_plan_base_sesno(*requested_range.start(), model_floor);
+        let arithmetic_base = model_plan_base_sesno(*requested_range.start(), model_floor);
+        // MERGE CHANGES（CT-W6 / INC-T04）：基锚要落在文件会话链上，规则见 `model_plan_base_on_chain`。
+        // 水位被并掉的库由执行体在冻结点判整库重建（`manual_update::merged_watermark_wipe_reason`，
+        // 审核 N1），到不了这里；到得了这里的缺口只有「水位在链上、窗口左端之前隔着被并掉的一段」
+        // 这一种，基锚取到的就是水位所在的会话。
+        let base_sesno = match collected.frozen.as_ref() {
+            Some(frozen) => {
+                let chain: Vec<u32> = frozen
+                    .session_chain()?
+                    .iter()
+                    .map(|stamp| stamp.sesno)
+                    .collect();
+                let base =
+                    model_plan_base_on_chain(&chain, *requested_range.start(), model_floor)
+                        .map_err(anyhow::Error::msg)?;
+                if base != arithmetic_base {
+                    let note = format!(
+                        "窗口左端 {} 之前的会话已被 MERGE CHANGES 并掉，模型计划基锚取留存会话 {base}\
+                         （与数据窗同锚）",
+                        requested_range.start()
+                    );
+                    println!("  [MERGE] {note}");
+                    warnings.push(note);
+                }
+                base
+            }
+            None => arithmetic_base,
+        };
         let mut model_plan = StageTimings::measure(
             &mut timings.plan,
             crate::data_interface::window_root_plan::build_effective_model_update_plan(
@@ -1359,6 +1421,8 @@ impl IncrementPipeline {
                 end_sesno_time.as_deref(),
                 &model_plan,
                 &[],
+                // 层级索引随这一窗改好了的话，同一笔里把它的状态行写回到新水位（ADR-114 D9）。
+                landing.tree_idx.as_ref().map(|kept| kept.rows),
             ),
         )
         .await?;
@@ -2210,6 +2274,54 @@ mod cache_tests {
         assert_eq!(model_plan_base_sesno(2, Some(0)), 1);
         assert_eq!(model_plan_base_sesno(120, Some(0)), 119);
         assert_eq!(model_plan_base_sesno(726, Some(0)), 725);
+    }
+
+    /// 审核 N1 / N5：模型计划的基锚要落在文件会话链上。链取 ams7741 的真实形状：留存 1、2、76..91，
+    /// 3..75 被 MERGE CHANGES 并进 76。
+    ///
+    /// 第一条是 2026-11-25 回放拓出来的：水位 2 在链上，下一窗的左端是 76，算术上的 `start - 1 = 75`
+    /// 不在链上。把它当成「水位被并掉」报错，会让每一个跨过被并区间的正常窗口失败停跑。
+    #[test]
+    fn the_model_plan_base_lands_on_the_session_chain() {
+        let chain: Vec<u32> = [1, 2].into_iter().chain(76..=91).collect();
+
+        // 水位在链上、窗口左端之前隔着被并掉的一段：基锚取水位所在的留存会话。
+        assert_eq!(model_plan_base_on_chain(&chain, 76, None), Ok(2));
+        // 模型从没盖过章（0 哨兵）按数据窗左端算，同样落到链上。
+        assert_eq!(model_plan_base_on_chain(&chain, 76, Some(0)), Ok(2));
+        // 没有缺口：照旧是 `start - 1`。
+        assert_eq!(model_plan_base_on_chain(&chain, 78, None), Ok(77));
+        assert_eq!(model_plan_base_on_chain(&chain, 78, Some(77)), Ok(77));
+        // 落后的模型水位在链上：从它起算。
+        assert_eq!(model_plan_base_on_chain(&chain, 78, Some(2)), Ok(2));
+        // 落后的模型水位被并掉：不滑，报错。
+        let error = model_plan_base_on_chain(&chain, 78, Some(75)).expect_err("模型水位 75 不在链上");
+        assert!(error.contains("模型水位 75"), "{error}");
+        // 首窗：基锚 0，不查链。
+        assert_eq!(model_plan_base_on_chain(&chain, 1, None), Ok(0));
+        // 比最早留存会话还旧：原样返回，由下游开窗报错。
+        assert_eq!(model_plan_base_on_chain(&[76, 77], 76, None), Ok(75));
+
+        // 接线钉：开窗与回执用的是同一个函数。
+        assert!(
+            apply_one_body().contains("model_plan_base_on_chain(&chain"),
+            "apply_one 的基锚必须过 model_plan_base_on_chain"
+        );
+        // 按空白归一之后再比，缩进和换行怎么排都不影响。
+        let executor = include_str!("manual_update.rs")
+            .split_once("pub(crate) async fn execute_one_dbnum(")
+            .expect("execute_one_dbnum must exist")
+            .1
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            executor.contains(
+                "model_base_sesno: Some( chain_sesnos .as_deref() .and_then(|chain| { \
+                 crate::data_interface::increment_pipeline::model_plan_base_on_chain("
+            ),
+            "回执的模型左端必须从冻结点读到的会话链、过 model_plan_base_on_chain 算"
+        );
     }
 
     /// 失效集必须在「元素 + 属主」之外并入计划层算出的生成根（ADR-010 残余）：
@@ -3301,6 +3413,71 @@ mod fold_tests {
         assert!(plan.units[1].will_generate);
     }
 
+    /// C2-5 / 核对表 R28：排了 `RegenRoot(X)`，同一窗口里 X 消失 → 执行阶段跳过。
+    ///
+    /// 存活复核要同时管住三处：`units`（已由
+    /// [`crash_replay_disables_phantom_generation_units`] 钉住）、`work_items`
+    /// （`RegenRoot` / `Transform` 条目丢掉）、`design_refnos`（生成前的文件
+    /// 补参同样不许再碰它）。`DeleteCleanup` 不受复核——对已经消失的根再跑
+    /// 一遍幂等清理是安全空转，不是错误。
+    #[test]
+    fn regen_root_is_dropped_when_the_target_disappears() {
+        use crate::data_interface::model_update_plan::{ModelWorkAction, ModelWorkItem};
+
+        let dead = refno(1);
+        let alive = refno(2);
+        let removed = refno(3);
+        let item = |action: ModelWorkAction, target: RefU64| ModelWorkItem {
+            dbnum: 7997,
+            db_type: "DESI".into(),
+            source_end_sesno: 42,
+            action,
+            target_refno: RefnoEnum::from(target).to_pdms_str(),
+            noun: String::new(),
+        };
+        let mut plan = crate::data_interface::model_update_plan::ModelUpdatePlan {
+            work_items: vec![
+                item(ModelWorkAction::RegenRoot, dead),
+                item(ModelWorkAction::Transform, alive),
+                item(ModelWorkAction::DeleteCleanup, removed),
+            ],
+            design_refnos: vec![
+                RefnoEnum::from(dead).to_pdms_str(),
+                RefnoEnum::from(alive).to_pdms_str(),
+            ],
+            ..Default::default()
+        };
+        let live = std::collections::HashSet::from([alive]);
+
+        let dropped = reconcile_plan_with_live_set(&mut plan, &live);
+
+        assert_eq!(dropped, 2, "design_refnos 与 RegenRoot 各去一条");
+        let targets: Vec<(ModelWorkAction, String)> = plan
+            .work_items
+            .iter()
+            .map(|item| (item.action, item.target_refno.clone()))
+            .collect();
+        assert_eq!(
+            targets,
+            vec![
+                (
+                    ModelWorkAction::Transform,
+                    RefnoEnum::from(alive).to_pdms_str()
+                ),
+                (
+                    ModelWorkAction::DeleteCleanup,
+                    RefnoEnum::from(removed).to_pdms_str()
+                ),
+            ],
+            "消失目标的 RegenRoot 要被丢掉；DeleteCleanup 是幂等清理，不受存活复核: {targets:?}"
+        );
+        assert_eq!(
+            plan.design_refnos,
+            vec![RefnoEnum::from(alive).to_pdms_str()],
+            "design_refnos 同样只留存活元素"
+        );
+    }
+
     #[test]
     fn unrelated_refnos_keep_their_relative_order() {
         let w = window(vec![
@@ -3723,7 +3900,7 @@ mod datacenter_tests {
     }
 
     /// 改位号：一条 `INSERT IGNORE`，ID 只取 refno 值，原有 Modify 照旧；语句过
-    /// `replay_safe` 白名单（显式 id、无随机 / 时间函数）。
+    /// `statement_check` 白名单（显式 id、无随机 / 时间函数）。
     #[tokio::test(flavor = "multi_thread")]
     async fn renaming_a_delivery_unit_records_the_old_name_for_deletion() {
         let mut chain = pre_window_chain();
@@ -3742,7 +3919,7 @@ mod datacenter_tests {
              name: '/A-OLD', type: 'BRAN', zone_refno: pe:7997_5, dbnum: 7997, sesno: 12, \
              sesno_time: NONE, reason: 'renamed' };"
         );
-        crate::data_interface::staging::replay_safe::validate_statement(delete)
+        crate::data_interface::statement_check::validate_statement(delete)
             .expect("交付删除记录带显式 id，必须过重放安全白名单");
         assert!(
             statements
@@ -3944,7 +4121,7 @@ mod datacenter_tests {
              name: '/SUPP-001', type: 'SUPPO', zone_refno: pe:7997_5, dbnum: 7997, sesno: 30, \
              sesno_time: NONE, reason: 'deleted' };"
         );
-        crate::data_interface::staging::replay_safe::validate_statement(&statements[1])
+        crate::data_interface::statement_check::validate_statement(&statements[1])
             .expect("带显式 id 的 INSERT IGNORE 过白名单");
     }
 
@@ -3991,7 +4168,7 @@ mod datacenter_tests {
             delete.contains("zone_refno: NONE") && delete.contains("'/E\\'Q\\\\1'"),
             "{delete}"
         );
-        crate::data_interface::staging::replay_safe::validate_statement(delete)
+        crate::data_interface::statement_check::validate_statement(delete)
             .expect("转义后的位号仍是带显式 id 的 INSERT IGNORE");
     }
 

@@ -7,7 +7,7 @@
 //!   不是属性哈希）、`100015` filter 段、`100008`=MEMBERS、`100017`=ITEMS、`100036`=JUST、
 //!   `100001`=`<id-expr>`；
 //! - 表达式层是 **100% 纯后缀栈机**：每个 `106`（`DBE_Attribute`）整体作为一个操作数入栈，
-//!   `118`（文本字面量，载荷为 Unicode 标量码点）入栈，二元算子（`402` / `1307` / `301` / `302`）
+//!   `118`（文本字面量，载荷为 Unicode 标量码点）入栈，二元算子（`402` / `1306` / `1307` / `301` / `302`）
 //!   弹两个、压回一个，段末栈深恰好 1。
 //!
 //! 四道结构自检兜住边界，绝不静默跳过不认识的字：
@@ -27,12 +27,12 @@
 //! | `100007,<noun_hash>` | 规则组（`ALL <NOUN>`），载荷为 NOUN hash | 与紧随其后的 `100015` 配对 |
 //! | `100015,<len>,1,<expr>×(<len>-2)` | `len` **含自身** | 表达式后缀栈 |
 //! | `100011` / `100012` | 段边界，无操作数 | 容器段分隔 |
-//! | `100001` | 显式成员组（`<id-expr>`）：布局未实测，遇到即报 [`ScoselError::Undecoded`] | 不猜长度 |
+//! | `100001` | `100009` 内的 id-expr，可选 MEMBERS / ITEMS：长度口径不完整，段内或段外遇到即报 [`ScoselError::Undecoded`] | 不猜长度、不当成 class id |
 //! | `106,<type>,<hash>,<start>,<end>,<qual>,<of>,<wrt>` | 单个 `DBE_Attribute` 节点，**入栈一个操作数** | `type=4` 是 Text，`end=120` 是 DESC 最大长度 |
 //! | `1601` \| `1602,<len>,<words[len-1]>` | `DBE_Attribute` 的 OF 段：`1601`=无 OF，`1602`=有 OF（`len` 含自身，不含 `1602` 与 `1701`） | 样本 `[4, 2, 640493, 6]` |
 //! | `1701` \| `1702,<len>,<words[len-1]>` \| `1703,<noun>,<idx>` | `DBE_Attribute` 的 WRT / `\NOUN` 段：`1701`=无，`1702`=WRT，`1703`=`\<NOUN>[idx]` | 样本 `1701` |
 //! | `118,N,<codepoint>×N` | 文本字面量，一字一个 Unicode 码点，**入栈一个操作数** | 非法码点报 `Malformed` |
-//! | `402` / `1307` / `301` / `302` | 纯栈二元算子：StrEq（区分大小写、不裁剪尾空格、全串相等）/ Before / Or / And | `1306` 是 after |
+//! | `402` / `1306` / `1307` / `301` / `302` | 纯栈二元算子，各 1 字，弹 2 压 1：StrEq（区分大小写、不裁剪尾空格、全串相等）/ After / Before / Or / And | `1306` 取 b 之后，`1307` 取 b 之前 |
 
 use std::fmt;
 
@@ -48,7 +48,7 @@ pub const OP_MEMBERS: i32 = 100_008;
 pub const OP_ITEMS: i32 = 100_017;
 /// `JUST` 容器 opcode（暂未解码）。
 pub const OP_JUST: i32 = 100_036;
-/// 显式成员组（`<id-expr>`）：布局未查清，遇到即报 [`ScoselError::Undecoded`]。
+/// `100009` 内的 `<id-expr> [MEMBERS|ITEMS]`：后续长度口径不完整，遇到即报 [`ScoselError::Undecoded`]。
 pub const OP_EXPLICIT_GROUP: i32 = 100_001;
 /// filter 表达式段：`100015,<len>,1,<expr>×(<len>-2)`。
 pub const OP_FILTER: i32 = 100_015;
@@ -74,7 +74,9 @@ pub const OP_ATTR_PREFIX_2200: i32 = 2200;
 pub const OP_TEXT: i32 = 118;
 /// 字符串相等（`LicFeatureCheckOut_StrEq`：区分大小写、不裁剪尾空格、全串相等）。
 pub const OP_STR_EQ: i32 = 402;
-/// before（`1306` 才是 after）。
+/// after（`DBE_After`：取 b 之后的子串）。与 `402` 一样是 1 字二元栈算子。
+pub const OP_AFTER: i32 = 1306;
+/// before（`DBE_Before`：取 b 之前的子串）。与 `1306` 一样是 1 字二元栈算子。
 pub const OP_BEFORE: i32 = 1307;
 /// OR（并集）。
 pub const OP_OR: i32 = 301;
@@ -148,7 +150,9 @@ pub enum ScoselExpr {
     },
     /// `118`：文本字面量（Unicode 标量码点序列）。
     Text(String),
-    /// `1307`：before（`1306` 才是 after）。
+    /// `1306`：after（取右侧文本在左侧文本里第一次出现之后的子串）。
+    After(Box<ScoselExpr>, Box<ScoselExpr>),
+    /// `1307`：before（取右侧文本在左侧文本里第一次出现之前的子串）。
     Before(Box<ScoselExpr>, Box<ScoselExpr>),
     /// `402`：字符串相等（区分大小写、不裁剪尾空格、全串相等）。
     StrEq(Box<ScoselExpr>, Box<ScoselExpr>),
@@ -232,6 +236,15 @@ pub fn decode(words: &[i32]) -> Result<Scosel, ScoselError> {
                 let body = slice(words, at, at + 2, segment - 1, len)?;
                 let mut cursor = 0;
                 while cursor < body.len() {
+                    if body[cursor] == OP_EXPLICIT_GROUP {
+                        // IDA：`100001` 在 `100009` 内，后面是一段表达式加可选
+                        // `100008`/`100017`。长度口径不完整，停在 opcode 上，
+                        // 不把它当成 class id，也不猜要吞掉后面几个字。
+                        return Err(ScoselError::Undecoded {
+                            opcode: OP_EXPLICIT_GROUP,
+                            index: at + 2 + cursor,
+                        });
+                    }
                     if body[cursor] == OP_RULE_GROUP {
                         let noun_word = *body.get(cursor + 1).ok_or_else(|| {
                             malformed(at + 2 + cursor, "100009 段里的 100007 后面缺 NOUN hash")
@@ -332,12 +345,13 @@ fn decode_expr(words: &[i32], start: usize, end: usize) -> Result<ScoselExpr, Sc
                 stack.push(ScoselExpr::Text(text));
                 at += 2 + count;
             }
-            OP_BEFORE | OP_STR_EQ | OP_OR | OP_AND => {
+            OP_AFTER | OP_BEFORE | OP_STR_EQ | OP_OR | OP_AND => {
                 let (Some(rhs), Some(lhs)) = (stack.pop(), stack.pop()) else {
                     return Err(malformed(at, "算子弹栈不足两个操作数"));
                 };
                 let (lhs, rhs) = (Box::new(lhs), Box::new(rhs));
                 stack.push(match opcode {
+                    OP_AFTER => ScoselExpr::After(lhs, rhs),
                     OP_BEFORE => ScoselExpr::Before(lhs, rhs),
                     OP_STR_EQ => ScoselExpr::StrEq(lhs, rhs),
                     OP_OR => ScoselExpr::Or(lhs, rhs),
@@ -567,6 +581,7 @@ fn encode_expr(expr: &ScoselExpr, words: &mut Vec<i32>) {
             words.extend_from_slice(&[OP_TEXT, count_word(text.chars().count())]);
             words.extend(text.chars().map(|c| c as i32));
         }
+        ScoselExpr::After(lhs, rhs) => encode_operator(OP_AFTER, lhs, rhs, words),
         ScoselExpr::Before(lhs, rhs) => encode_operator(OP_BEFORE, lhs, rhs, words),
         ScoselExpr::StrEq(lhs, rhs) => encode_operator(OP_STR_EQ, lhs, rhs, words),
         ScoselExpr::Or(lhs, rhs) => encode_operator(OP_OR, lhs, rhs, words),
@@ -856,16 +871,33 @@ mod tests {
     }
 
     #[test]
-    fn opcode_1306_is_after_and_is_not_read_as_before() {
-        let after = [name(), text("/AREA01_PIPE"), vec![1306]].concat();
-        let words = scosel(&[class(&[]), rule(&after)].concat());
+    fn opcode_1306_after_round_trips_as_a_binary_string_cut() {
+        let expr = [text("AREA01-PIPE"), text("-"), vec![OP_AFTER]].concat();
+        let words = scosel(&[class(&[]), rule(&expr)].concat());
+        let decoded = decode(&words).unwrap();
         assert_eq!(
-            decode(&words),
-            Err(ScoselError::Unsupported {
-                opcode: 1306,
-                index: at(&words, 1306)
-            })
+            decoded.rules[0].filter,
+            ScoselExpr::After(text_node("AREA01-PIPE"), text_node("-"))
         );
+        // 输入把 `100007` 放在 `N=1` 的 class 段外面；编码会收进段内，`N` 含自身变成 3。
+        // 往返钉的是编码结果再解再编，不是手写的松散布局。
+        let encoded = encode(&decoded);
+        assert_eq!(decode(&encoded).unwrap().rules, decoded.rules);
+        assert_eq!(encode(&decode(&encoded).unwrap()), encoded);
+    }
+
+    #[test]
+    fn opcode_1307_before_round_trips_as_a_binary_string_cut() {
+        let expr = [text("AREA01-PIPE"), text("-"), vec![OP_BEFORE]].concat();
+        let words = scosel(&[class(&[]), rule(&expr)].concat());
+        let decoded = decode(&words).unwrap();
+        assert_eq!(
+            decoded.rules[0].filter,
+            ScoselExpr::Before(text_node("AREA01-PIPE"), text_node("-"))
+        );
+        let encoded = encode(&decoded);
+        assert_eq!(decode(&encoded).unwrap().rules, decoded.rules);
+        assert_eq!(encode(&decode(&encoded).unwrap()), encoded);
     }
 
     #[test]
@@ -882,6 +914,16 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "SCOSEL opcode 100001 已识别但布局未查清（下标 5）"
+        );
+
+        // 落在 `100009` 段内时也不能当成 class id 吞掉，后面的字一个都不猜。
+        let words = scosel(&class(&[OP_EXPLICIT_GROUP, 3, 7]));
+        assert_eq!(
+            decode(&words),
+            Err(ScoselError::Undecoded {
+                opcode: OP_EXPLICIT_GROUP,
+                index: 5
+            })
         );
     }
 

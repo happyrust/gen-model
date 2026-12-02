@@ -1,6 +1,6 @@
 [package]
 name = "aios-database"
-version = "0.1.53"
+version = "0.1.58"
 edition = "2024"
 description = "AVEVA E3D incremental parsing and geometry service"
 build = "build.rs"
@@ -34,7 +34,9 @@ debug_expr = ["aios_core/debug_expr"]
 collab_relay = ["dep:rusqlite", "dep:hmac", "dep:uuid"]
 viewer = []                                                           #是否开启视图
 gen_model = ["aios_core/gen_model"]
-manifold = ["dep:manifold-csg"]
+# 参数化三角化与设计布尔（`fast_model::manifold_tessellate` / `manifold_csg`）的开关。内核是 e3d-model 的 `e3d_model::csg`
+# （纯 Rust 的 manifold-rust，ADR-113），不再带依赖；名字留着，CI 与脚本里的 feature 清单不用改。
+manifold = []
 # `sql`（MySQL 落库路）2026-09-07 整条退役：它从来没被任何默认集 / CI / 脚本打开过，
 # 而门后的代码早已编不过（`AiosDBMgr::get_global_pool` / `get_project_pools` 不在 aios_core 里）。
 # 持久层只有 SurrealDB 一个（宪法 I）。`sqlx` 依赖随之删除。
@@ -153,20 +155,23 @@ derive_more = { version = "1.0.0", features = ["deref", "deref_mut"] }
 bitflags = "2.4.0"
 bitvec = "1.0.0"
 chrono = "0.4.22"
-nalgebra = { git = "https://gitee.com/happydpc/nalgebra.git", features = [
+# nalgebra 0.33 的 fork，`glam-0.33` 分支（补了 glam 0.33 的互转特性）。2026-11-29 起用 GitHub 上的那一份并钉到提交，
+# 与 aios_core 里的声明一致；parry 那边还指着 gitee 的，由文件中部的 [patch] 并到同一个提交。
+nalgebra = { git = "https://github.com/happyrust/nalgebra", rev = "b1ac7e0f4c0bd4ed347f03d18bf8a731c3b34518", features = [
     "serde",
     "rkyv",
-    "glam029",
-    "convert-glam029",
+    "glam033",
+    "convert-glam033",
 ] }
 parry3d = { git = "https://gitee.com/happydpc/parry.git", package = "parry3d", features = [
     "serde-serialize",
     "rkyv",
 ] }
 parry2d = { git = "https://gitee.com/happydpc/parry.git", package = "parry2d" }
-aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "3a3df626a8a32dee303b181e54592559047741b4", default-features = false }
-bevy_transform = { git = "https://gitee.com/happydpc/bevy.git", package = "bevy_transform" }
-bevy_reflect = { git = "https://gitee.com/happydpc/bevy.git", package = "bevy_reflect" }
+aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "d2b63ed74cda48f2065c6a2901249128d7b19db0", default-features = false }
+# Bevy 用 crates.io 的正式版（以前是 gitee.com/happydpc/bevy 的 fork），版本与 aios_core 里的声明一致。
+bevy_transform = { version = "0.20.1" }
+bevy_reflect = { version = "0.20.1" }
 # old-pdms-io（`pdms_io`）不再是依赖——连 optional 都不是。`cargo tree --workspace -i pdms_io`
 # 必须匹配不到任何包（`scripts/Check-LegacyPdmsIo.ps1`）。
 # `.cba` 归档与按块 clone。旧 `data_interface::file_sync` 已随 mqtt 特性退役；
@@ -199,7 +204,9 @@ tokio = { version = "1.37.0", features = ["full", "test-util"] }
 serde = { version = "1.0.137", features = ["derive"] }
 sysinfo = "0.33.1"
 id_tree = { version = "1.8.0", features = ["serde_support"] }
-glam = { version = "0.29.3", features = ["serde", "rkyv"] }
+# 跟 Bevy 0.20 钉的 glam 0.33 走。glam 0.30 起的 `rkyv` feature 对应 rkyv 0.8，不开：本仓的 rkyv 0.7 归档字节
+# （trans: / aabb: 记录 id、.mesh 文件）由 aios_core 的 `rkyv_glam` 按原布局包装，`tests/rkyv_layout_golden.rs` 钉住。
+glam = { version = "0.33", features = ["serde"] }
 cached = "0.55.1"
 rkyv = { version = "0.7.45", features = ["hashbrown"] }
 
@@ -210,8 +217,6 @@ cavalier_contours = { git = "https://gitee.com/happydpc/cavalier_contours" }
 # 扫掠体端面：结构截面是凹的（L/C/I），端盖需要带孔的多边形三角剖分。
 earcutr = "0.4.3"
 
-# ADR-029：设计布尔走本地 manifold-csg（不经 aios-core 的旧 manifold-sys）。
-manifold-csg = { git = "https://github.com/zmerlynn/manifold-csg", rev = "2233c5a1162eba981e3f43efcd39a6bc25581335", optional = true }
 serde_with = { version = "3.9.0", features = ["macros"] }
 rayon = "1.10.0"
 # 几何并发闸默认额度 = 物理核数（specs/023 / ADR-041 第 3 条）；
@@ -279,7 +284,7 @@ rmcp = { version = "=3.1.1", features = ["server", "transport-io"] }
 #
 # 前提：下面这个 vendor 目录必须存在，且停在与上面 rev 对应的提交上。
 #
-#   ../vendor/old-aios-core      codex/libgm-snout-caliber = 3a3df62
+#   ../vendor/old-aios-core      upgrade/bevy-0.20 = 2a96a2f
 #
 # old-pdms-io 与 old-parse-pdms-db 的那两条分别在 2026-09-04 随 `pdms_io` / `parse_pdms_db`
 # 依赖一起摘掉了（不再是任何 crate 的依赖，留着 patch 只会得到 cargo 的
@@ -295,6 +300,13 @@ rmcp = { version = "=3.1.1", features = ["server", "transport-io"] }
 [patch."https://github.com/happyrust/old-aios-core.git"]
 aios_core = { path = "../vendor/old-aios-core" }
 # LOCAL-DEPS PATCH END
+#
+# ── nalgebra：依赖图里只留一份 ──────────────────────────────────────────────────────────────────
+# 本仓与 aios_core 的 nalgebra 都指 GitHub 上 fork 的 `glam-0.33` 分支（钉了提交，带 glam 0.33 的互转特性）。
+# parry（gitee 上的 fork）自己的清单里 nalgebra 还指着 gitee.com/happydpc/nalgebra；这一段把那个地址并到同一个提交上，
+# 否则依赖图里会有两份 nalgebra，类型对不上。parry 换成不再指 gitee 的版本之后可以删。
+[patch."https://gitee.com/happydpc/nalgebra"]
+nalgebra = { git = "https://github.com/happyrust/nalgebra", rev = "b1ac7e0f4c0bd4ed347f03d18bf8a731c3b34518" }
 #
 # 曾经还有第四路：parse_pdms_db → pdmsdb_engine_v2（git = pdms-io.git）。它是
 # old-pdms-io 那个仓留在依赖图里的最后一条尾巴，2026-09-04 随 parse_pdms_db 一起断了，
@@ -328,6 +340,14 @@ proptest = "1"
 [build-dependencies]
 cc = { version = "1.0", features = ["parallel"] }
 winresource = "0.1.31"
+
+# CSG 内核（e3d-model 带来的 manifold-rust，本仓的设计布尔与三角化也用它）在 debug 构建里也开优化：依赖里写的
+# profile 不生效，得在这里写；旧内核是编好的 C++ 静态库，debug 测试也跑在优化过的内核上。
+[profile.dev.package.manifold-rust]
+opt-level = 3
+
+[profile.dev.package.clipper2-rust]
+opt-level = 3
 
 
 #[profile.release]

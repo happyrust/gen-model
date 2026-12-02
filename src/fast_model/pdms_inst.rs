@@ -655,7 +655,7 @@ impl ResolvedInstMeta {
 pub(crate) async fn resolve_inst_meta(
     refnos: &[RefnoEnum],
 ) -> anyhow::Result<HashMap<RefU64, ResolvedInstMeta>> {
-    let db = crate::data_interface::staging::active_data_db();
+    let db = aios_core::SUL_DB.clone();
     resolve_inst_meta_on(&db, refnos).await
 }
 
@@ -990,7 +990,7 @@ fn build_canonical_save_plan(
                     .into());
                 }
                 let transform_json = serde_json::to_string(&inst.transform)?;
-                let transform_hash = gen_bytes_hash::<_, 64>(&inst.transform);
+                let transform_hash = aios_core::gen_transform_hash(&inst.transform);
                 insert_unique_record(
                     &mut transforms,
                     "transform",
@@ -1078,7 +1078,7 @@ fn build_canonical_save_plan(
             )?;
 
             let transform_json = serde_json::to_string(&info.world_transform)?;
-            let transform_hash = gen_bytes_hash::<_, 64>(&info.world_transform);
+            let transform_hash = aios_core::gen_transform_hash(&info.world_transform);
             insert_unique_record(
                 &mut transforms,
                 "transform",
@@ -1132,7 +1132,7 @@ fn build_canonical_save_plan(
                 format!("{{'id':aabb:⟨{aabb_hash}⟩, 'd':{aabb_json}}}"),
             )?;
             let transform_json = serde_json::to_string(&info.world_transform)?;
-            let transform_hash = gen_bytes_hash::<_, 64>(&info.world_transform);
+            let transform_hash = aios_core::gen_transform_hash(&info.world_transform);
             insert_unique_record(
                 &mut transforms,
                 "transform",
@@ -1377,46 +1377,36 @@ pub(crate) async fn execute_save_plan(plan: SavePlan) -> anyhow::Result<SaveOutc
         delete_inst_relate_cascade(&plan.delete_refnos, SQL_PACKET_ROWS).await?;
     }
 
-    if crate::data_interface::staging::active_staging_writes().is_some() {
-        for packet in &plan.packets {
-            execute_packet(packet).await?;
-        }
-    } else {
-        // 阶段之间严格有序；只在同一阶段内部放最多四个 packet 并发。
-        for phase in [
-            SavePhase::SharedContent,
-            SavePhase::Relations,
-            SavePhase::InstanceRelations,
-        ] {
-            let phase_packets = plan
-                .packets
-                .iter()
-                .filter(|packet| packet.phase == phase)
-                .collect::<Vec<_>>();
-            for packet_group in phase_packets.chunks(DIRECT_MAX_IN_FLIGHT) {
-                let mut handles = Vec::with_capacity(packet_group.len());
-                for packet in packet_group {
-                    let packet = (*packet).clone();
-                    handles.push(
-                        crate::data_interface::staging::write_context::spawn_with_staged_io(
-                            async move { execute_packet(&packet).await },
-                        ),
-                    );
+    // 阶段之间严格有序；只在同一阶段内部放最多四个 packet 并发。
+    for phase in [
+        SavePhase::SharedContent,
+        SavePhase::Relations,
+        SavePhase::InstanceRelations,
+    ] {
+        let phase_packets = plan
+            .packets
+            .iter()
+            .filter(|packet| packet.phase == phase)
+            .collect::<Vec<_>>();
+        for packet_group in phase_packets.chunks(DIRECT_MAX_IN_FLIGHT) {
+            let mut handles = Vec::with_capacity(packet_group.len());
+            for packet in packet_group {
+                let packet = (*packet).clone();
+                handles.push(tokio::spawn(async move { execute_packet(&packet).await }));
+            }
+            let mut first_error = None;
+            for handle in handles {
+                let error = match handle.await {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(error)) => error,
+                    Err(error) => anyhow::anyhow!("instance write task failed: {error}"),
+                };
+                if first_error.is_none() {
+                    first_error = Some(error);
                 }
-                let mut first_error = None;
-                for handle in handles {
-                    let error = match handle.await {
-                        Ok(Ok(())) => continue,
-                        Ok(Err(error)) => error,
-                        Err(error) => anyhow::anyhow!("instance write task failed: {error}"),
-                    };
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                }
-                if let Some(error) = first_error {
-                    return Err(error);
-                }
+            }
+            if let Some(error) = first_error {
+                return Err(error);
             }
         }
     }
@@ -3200,11 +3190,9 @@ mod tests {
     #[tokio::test]
     async fn failed_instance_write_reaches_the_caller() {
         let mut tasks = FuturesUnordered::new();
-        tasks.push(
-            crate::data_interface::staging::write_context::spawn_with_staged_io(async {
-                Err::<(), anyhow::Error>(anyhow::anyhow!("forced instance write failure"))
-            }),
-        );
+        tasks.push(tokio::spawn(async {
+            Err::<(), anyhow::Error>(anyhow::anyhow!("forced instance write failure"))
+        }));
 
         let error = finish_db_writes(tasks)
             .await
@@ -3221,18 +3209,14 @@ mod tests {
         let completed = Arc::new(AtomicBool::new(false));
         let delayed_completed = completed.clone();
         let mut tasks = FuturesUnordered::new();
-        tasks.push(
-            crate::data_interface::staging::write_context::spawn_with_staged_io(async {
-                Err::<(), anyhow::Error>(anyhow::anyhow!("first write failed"))
-            }),
-        );
-        tasks.push(
-            crate::data_interface::staging::write_context::spawn_with_staged_io(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                delayed_completed.store(true, Ordering::SeqCst);
-                Ok(())
-            }),
-        );
+        tasks.push(tokio::spawn(async {
+            Err::<(), anyhow::Error>(anyhow::anyhow!("first write failed"))
+        }));
+        tasks.push(tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            delayed_completed.store(true, Ordering::SeqCst);
+            Ok(())
+        }));
 
         finish_db_writes(tasks)
             .await

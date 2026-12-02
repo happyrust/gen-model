@@ -31,8 +31,8 @@ use e3d_model::discretise::{CHORD_TOL_MM, circle_segments_uncapped, with_min_cho
 use e3d_model::elmodl::{GeneratedElement, GeometryId};
 use e3d_model::pipeline::generate_subtree_with_cache;
 use e3d_model::primitive_instance::PrimitiveMeshKey;
+use e3d_model::csg::Manifold;
 use e3d_model::solid::MAX_SEGMENTS;
-use manifold_csg::Manifold;
 
 use crate::fast_model::e3d_mesh_store::{MeshWrite, canonical_mesh_id, ensure_mesh_file};
 use crate::fast_model::e3d_model_service::{BakedElement, element_mesh, local_generated_mesh};
@@ -710,7 +710,7 @@ mod tests {
     fn the_uncached_unit_cylinder_has_the_same_content_id_as_the_canonical_one() {
         for segments in [68, 72, 100, 1000] {
             let key = PrimitiveMeshKey::CylinderV3 { segments };
-            let cached = manifold_to_plant_mesh(&canonical_primitive_mesh(key).expect("canonical"));
+            let cached = manifold_to_plant_mesh(&*canonical_primitive_mesh(key).expect("canonical"));
             let ours = unit_cylinder_mesh(segments).expect("unit cylinder");
             assert_eq!(
                 canonical_mesh_id(key, &ours),

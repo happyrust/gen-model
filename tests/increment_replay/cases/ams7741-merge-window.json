@@ -1,0 +1,61 @@
+{
+  "name": "ams7741-merge-window",
+  "registry": [
+    "INC-T04"
+  ],
+  "_doc": "INC-T04（CT-W6，MERGE CHANGES）：真 E3D 并过会话的文件 ams7741_0001，链 {1,2,76..91}——3..75 被并进 76（会话 91 注释带真 suite 活动）。init@2。步 1 推到 76，水位 2 在链上、窗口跨过被并区间：窗口左端是 76，算术上的基锚 75 不在链上，数据窗与模型计划都取留存会话 2（increment_pipeline::model_plan_base_on_chain），是一窗精确的普通增量（added=18 modified=2）。步 2 seed 把三水位回拨成 75（=下游记住了被并前的保存点）再推文件到 77：数据水位 75 不在会话链上，执行体在冻结点判整库重建（2026-11-25 审核 N1，manual_update::merged_watermark_wipe_reason）——清库后按首次导入重新解析。此前（2026-11-17 起）这里是把基锚滑到留存会话 2 重报被并区间；水位落在被并区间里时，滑动拿到的是会话 2 与终点的净差分，库里若真应用过被并区间里后来又被抵消的改动就对不上，所以收回。先推到 76 再回拨，还因为「水位 75、文件最新会话 2」这个组合只要被一轮发现扫到就判文件回退（F6），走的是回退重建那条路，测不到这里要钉的判据（2026-11-25 回放撞上过一次）；文件在 76 及以后就不会。步 2 的断言只看日志，最后一句是重建那条任务的完成行（succeeded、窗口从 0 起）：发现轮若插在 seed 与推文件之间，重建会落在右端 76 的那条任务上，右端 77 的任务是一窗普通增量；另外 harness 按右端取任务终态时不等，水位刚到就取会撞上任务还在收尾（重建之后的房间参照要三四百毫秒），所以步 1 也先等完成行再比任务。步 3 停机前 seed model_sesno=75 再推 91：重启后数据批次 78..=91 在冻结点看到落后的模型水位 75 也不在链上，同样整库重建到 91；启动时排的那条 ModelOnly 恢复随后照旧开窗 Exact(75) 失败 → fell_back → degraded 记录 + 全根重排（20 记录小库，0 个根）。步 3 只断言 ModelOnly 那一句：模型恢复若在停机前就跑完，重启后的数据批次就是普通增量。",
+  "dbnum": 7741,
+  "db_file": "AvevaMarineSample/ams000/ams7741_0001",
+  "fixture_dir": "tests/fixtures/sessions/ams7741-merge-chain",
+  "start": 2,
+  "init": {
+    "to": 2
+  },
+  "steps": [
+    {
+      "to": 76,
+      "log_must_contain": [
+        "模型计划基锚取留存会话 2",
+        "会话区间=76..=76 新增=18 修改=2 删除=0 合计=20"
+      ],
+      "warnings_contain": [
+        "基会话=2",
+        "模型计划基锚取留存会话 2"
+      ],
+      "plan_totals": {
+        "candidates": 20,
+        "added": 18,
+        "modified": 2,
+        "deleted": 0
+      },
+      "task_state": "succeeded",
+      "timeout_secs": 300
+    },
+    {
+      "to": 77,
+      "seed": [
+        "UPSERT dbnum_watermark:7741 SET applied_sesno = 75, model_sesno = 75, file_latest_sesno = 75;"
+      ],
+      "log_must_contain": [
+        "数据水位 75 已被 MERGE CHANGES 并掉",
+        "已整库清空",
+        "dbnum=7741 状态=succeeded 保存时间=未解析 会话区间=0..=7"
+      ],
+      "timeout_secs": 300
+    },
+    {
+      "to": 91,
+      "seed": [
+        "UPDATE dbnum_watermark:7741 SET model_sesno = 75;"
+      ],
+      "push_while_down": true,
+      "log_must_contain": [
+        "模型水位 75 已被 MERGE CHANGES 并掉",
+        "已整库清空",
+        "会话区间=0..=91"
+      ],
+      "task_state": "succeeded",
+      "timeout_secs": 300
+    }
+  ]
+}

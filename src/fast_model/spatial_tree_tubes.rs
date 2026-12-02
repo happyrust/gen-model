@@ -291,6 +291,7 @@ mod tests {
             model_target: None,
             manifest_hash: "m".into(),
             geometry_count: 3,
+            published_line_count: 0,
             published_via: "regen".into(),
             room: None,
         };

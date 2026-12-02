@@ -21,7 +21,7 @@
   bin\        surreal.exe  aios-database.exe  rs-server.exe  VC++ 运行时的 DLL   nginx\nginx.exe  nginx\conf\mime.types
               mosquitto\   （可选）异地协同的 broker：mosquitto.exe、mosquitto_passwd.exe、配套 DLL 和许可证
   config\     DbOption.factory.toml（后端配置的模板）
-  resource\   后端的 resource     schema\   E3D 库结构定义     web\   plant-ui 网页版     www\   plant3d-web 的构建产物
+  resource\   后端的 resource（surreal\*.surql 与 PBS 的两张配置表）     schema\   E3D 库结构定义     web\   plant-ui 网页版     www\   plant3d-web 的构建产物
   rs-server\  resource\  assets\（rs-server 的运行文件；入口起它之前拷进它的运行目录）
               web\pkg\  web\virtual-hole\（它在根路径上提供的 plant-ui 网页包；rs_server_plant_ui: false 时不带）
   redist\     VC++ 运行时的安装程序（备用）
@@ -325,6 +325,16 @@ $n = 0
 foreach ($file in @(Get-ChildItem -LiteralPath $surrealSource -Filter '*.surql' -File -ErrorAction SilentlyContinue)) { Copy-One $file.FullName "resource\surreal\$($file.Name)"; $n += 1 }
 if ($n -eq 0) { Fail "sources.backend_resource 下面没有 surreal\*.surql：$surrealSource" }
 Step "  resource\surreal\：$n 个文件"
+# 配置表：后端也按「当前目录\resource」读，PBS 重建要的 ssc_level.xlsx、专业分类.xlsx 缺一张就拒绝重建。
+# 缺省带这两张，放在 resource\ 根下（入口起后端之前拷进后端的工作目录）；说明文件里的 backend_resource_files 可以换名单（写成空数组 = 一张不带）。
+$resourceFiles = @(Opt $s 'backend_resource_files' @('ssc_level.xlsx', '专业分类.xlsx'))
+foreach ($fileName in $resourceFiles) {
+    if ("$fileName" -notmatch '^[^\\/:*?"<>|]+$') { Fail "backend_resource_files 里只能写 resource 根下的文件名，现在有一个「$fileName」" }
+    $from = Join-Path (Get-Source 'backend_resource') $fileName
+    if (-not (Test-Path -LiteralPath $from -PathType Leaf)) { Fail "sources.backend_resource 下面没有 $fileName（后端按「当前目录\resource」读它；确实不带，就把它从说明文件的 backend_resource_files 里去掉）：$from" }
+    Copy-One $from "resource\$fileName"
+}
+if ($resourceFiles.Count -gt 0) { Step "  resource\：$($resourceFiles -join '、')" }
 # 库结构定义：缺省整个带；说明文件里的 e3d_schema_exclude 可以点名不带的（比如里面的 README.md）。
 $n = Copy-Tree (Get-Source 'e3d_schema') 'schema' @(Opt $s 'e3d_schema_exclude' @())
 Step "  schema\：$n 个文件"
@@ -360,9 +370,24 @@ if ($null -ne $fv) {
 $surqlCheck = $null
 $plantUiCheck = $null
 if ($rsExe) {
-    $rsExclude = @(Opt $s 'rs_server_resource_exclude' @('HOLE_RECORD\*.json', 'metadata_archive\*', 'threed_blueprint\*'))
+    $rsExclude = @(Opt $s 'rs_server_resource_exclude' @(
+        'HOLE_RECORD\*.json',
+        'metadata_archive\*',
+        'threed_blueprint\*',
+        '【元数据】计划安排*.xlsx',
+        '20220614-SSC房间下组织结构.pdf',
+        '化工元数据导入测试.xlsx'
+    ))
     $n = Copy-Tree (Get-Source 'rs_server_resource') 'rs-server\resource' $rsExclude
     Step "  rs-server\resource\：$n 个文件"
+    $rsRequiredFiles = @(Opt $s 'rs_server_resource_required' @('布置密码本-新元数据标准映射.xlsx', '公称直径对照表.txt'))
+    foreach ($reqFile in $rsRequiredFiles) {
+        if ("$reqFile" -notmatch '^[^\\/:*?"<>|]+$') { Fail "rs_server_resource_required 里只能写 rs-server\\resource 根下的文件名，现在有一个「$reqFile」" }
+        $reqPath = Join-Path (Join-Path $stage 'rs-server\resource') $reqFile
+        if (-not (Test-Path -LiteralPath $reqPath -PathType Leaf)) {
+            Fail "rs-server 的 resource 下缺少必需运行文件 $reqFile（缺它会导致元数据映射或公称直径转换失效；确实不要可在说明文件里设 rs_server_resource_required）：$reqPath"
+        }
+    }
     $rsAssets = Get-Source 'rs_server_assets' -Optional
     if ($rsAssets) { $n = Copy-Tree $rsAssets 'rs-server\assets'; Step "  rs-server\assets\：$n 个文件" }
     if (@(Get-ChildItem -LiteralPath (Join-Path $stage 'rs-server\resource\surreal') -Filter '*.surql' -ErrorAction SilentlyContinue).Count -eq 0) { Fail 'rs-server 的 resource\surreal\ 里没有 .surql，它起不来' }

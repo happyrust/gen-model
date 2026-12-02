@@ -2,11 +2,13 @@
 //!
 //! 合并 / 冻结 / FIFO 的**判定**只有一份，在 [`batch_queue`]；本模块负责把那份
 //! 纯逻辑接到进程状态上：队列行与 [`TaskRegistry`] 任务行一一对应、入队唤醒
-//! 消费者、暂停只挡出队、库连接没落定时一条不出（派发门，Spec 043）。手动触发与
-//! `async_watch` 自动发现两条路径都只调 [`BatchScheduler::enqueue`]，除此再无第二个入口。
+//! 消费者、暂停只挡出队、库连接没落定时一条不出（派发门，Spec 043）。排行只有
+//! [`BatchScheduler::enqueue`] 一个入口：人工执行、自动发现、启动与运行期的各种核对、worker
+//! 自己的续跑都走它。要排的行由 [`DiscoveredBatch`] 上按意图的构造函数造，十七个字段怎么填
+//! 只写在那里。
 //!
-//! 队列不持久（ADR-011 §4）：durable 语义在水位与 `model_update_pending` 表上，
-//! 重启后由 `init_watcher` 重扫水位把队列重建出来。
+//! 队列不持久（ADR-011 §4）：durable 语义在水位行上（`model_update_pending` 表已随 ADR-065、
+//! ADR-071 退役），重启后由 `init_watcher` 重扫水位把队列重建出来。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -20,6 +22,7 @@ use tokio::sync::Notify;
 use crate::data_interface::batch_queue::{self, BatchIntent, BatchState, DataBatch, Enqueued};
 use crate::data_interface::initialization_phase::{DataPhase, InitializationCoordinator};
 use crate::data_interface::task_registry::{TaskRegistry, TaskState};
+use crate::data_interface::write_state::{self, WriteState};
 use crate::sul_db_link::{LinkHandle, LinkWait};
 
 /// Serializes queue claiming with manifest/epoch activation. Lock order is
@@ -33,46 +36,46 @@ pub(crate) fn epoch_activation_guard() -> MutexGuard<'static, ()> {
 }
 
 /// 一次发现（文件会话号超过水位）携带的全部入队信息。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredBatch {
-    pub project: String,
-    pub dbnum: u32,
-    pub db_type: String,
-    pub phase: DataPhase,
-    pub epoch_id: u64,
-    pub intent: BatchIntent,
-    pub model_start_sesno: Option<i32>,
-    pub path: PathBuf,
+    project: String,
+    dbnum: u32,
+    db_type: String,
+    phase: DataPhase,
+    epoch_id: u64,
+    intent: BatchIntent,
+    model_start_sesno: Option<i32>,
+    path: PathBuf,
     /// 完整文件名（含扩展名，由 `discover_batch` 从 path 现取；仅作展示与
     /// 冻结重扫失败时的 fallback，执行一律以 `path` 为准）。
-    pub file_name: String,
+    file_name: String,
     /// 当前水位（入队时定左端用；执行时 worker 会重新读）。
-    pub applied_sesno: i32,
-    pub file_latest_sesno: i32,
+    applied_sesno: i32,
+    file_latest_sesno: i32,
     /// `merged_sesnos` 的基线：本次触发**登记观察之前**的上一次扫描观察值，
     /// 由发现方从裁决（`ScanVerdict::previous_file_latest_sesno`）里取、在
     /// `record_observation` 覆盖它之前冻结。执行侧不得再现读（见
     /// [`batch_queue::DataBatch::previous_observed_sesno`]）。
-    pub previous_observed_sesno: i32,
+    previous_observed_sesno: i32,
     /// 第一条待应用保存（`applied_sesno + 1`）的 E3D 写入时刻（RFC3339）。
     /// 队列「保存窗口」列的左端（plant-ui ADR-0019）；读不到就是 `None`，那一格留空。
-    pub first_pending_sesno_time: Option<String>,
+    first_pending_sesno_time: Option<String>,
     /// `file_latest_sesno` 那条保存的 E3D 写入时刻，窗口右端。
-    pub file_latest_sesno_time: Option<String>,
+    file_latest_sesno_time: Option<String>,
     /// 人工「重新解析」（2026-09-10 重新计算契约 C2）：随 `Reinitialize` 意图一路带到冻结点，
     /// 见 [`batch_queue::DataBatch::reinit_requested`]。自动发现与回退检测恒 `false`。
-    pub reinit_requested: bool,
+    reinit_requested: bool,
     /// **明确要重算的根**（ADR-071 S4，2026-09-10）：目录级联反查命中、落款仍在旧目录上的根。
     /// 空 = 由规划器按凭证定（绝大多数入队）。它随队列行走（并入已排队行时取并集）、随冻结进
     /// [`FrozenBatch::regen_roots`]，任务体把它并进本任务的工作单——此前这份名单是写成
     /// `model_update_pending` 行等 drain 领的，那张队列表随 ADR-071 退役。
-    pub regen_roots: Vec<RegenRoot>,
+    regen_roots: Vec<RegenRoot>,
     /// **这条任务成了就盖的库级目录落款**（ADR-079）：`CATA dbnum → 会话`。目录级联排的任务带着它
     /// ——反查命中的根全部重算成了，「这个库的整份模型与该目录到这一版一致」就成立，收尾那一笔
     /// 随 `model_sesno` 合并写进 `dbnum_watermark.model_catalogue_sessions`；下一次目录版本核对
     /// 才不会把同一批根再排一遍。空 = 本任务没资格说这句话（绝大多数入队）。并入已排队行时取并集，
     /// 同一目录库取**较新**的会话。
-    pub catalogue_stamps: BTreeMap<u32, u32>,
+    catalogue_stamps: BTreeMap<u32, u32>,
 }
 
 /// 一个明确要重算的生成根（`a/b` 拼法 + noun）。
@@ -80,6 +83,309 @@ pub struct DiscoveredBatch {
 pub struct RegenRoot {
     pub refno: String,
     pub noun: String,
+}
+
+/// 队列行说的是哪个库的哪个文件。每种意图都要调用方给这五样。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchFile {
+    pub project: String,
+    pub dbnum: u32,
+    pub db_type: String,
+    pub path: PathBuf,
+    /// 见 [`DiscoveredBatch::file_name`]。
+    pub file_name: String,
+}
+
+/// 队列行上的三个会话号与两端保存的写入时刻，含义见 [`DiscoveredBatch`] 的同名字段。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchWindow {
+    pub applied_sesno: i32,
+    pub file_latest_sesno: i32,
+    pub previous_observed_sesno: i32,
+    pub first_pending_sesno_time: Option<String>,
+    pub file_latest_sesno_time: Option<String>,
+}
+
+impl BatchWindow {
+    /// 不是一次观察：三个会话号钉在同一个会话上，只有右端带时刻。
+    ///
+    /// 只补模型的行大多这样排：数据面已经到了 `sesno`，没有待应用的保存，也没有新并入的会话。
+    pub(crate) fn pinned(sesno: i32, sesno_time: Option<String>) -> Self {
+        Self {
+            applied_sesno: sesno,
+            file_latest_sesno: sesno,
+            previous_observed_sesno: sesno,
+            first_pending_sesno_time: None,
+            file_latest_sesno_time: sesno_time,
+        }
+    }
+}
+
+/// 重建是谁要的。只有人工「重新解析」会把标记带到冻结点。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReinitTrigger {
+    /// 检出来的：文件回退、冻结源被替换。
+    Detected,
+    /// 人工「重新解析」。
+    RequestedByUser,
+}
+
+/// 按意图造队列行。调用方只给这种意图要的那几样；意图、模型起点、阶段、章（epoch）、人工标记、
+/// 名单与落款怎么填，只写在这里。
+impl DiscoveredBatch {
+    /// 十七个字段只在这里填一次。章是 0：发现方排行时还没有 epoch，装清单时再盖。
+    fn row(
+        file: BatchFile,
+        window: BatchWindow,
+        intent: BatchIntent,
+        model_start_sesno: Option<i32>,
+        phase: DataPhase,
+    ) -> Self {
+        Self {
+            project: file.project,
+            dbnum: file.dbnum,
+            db_type: file.db_type,
+            phase,
+            epoch_id: 0,
+            intent,
+            model_start_sesno,
+            path: file.path,
+            file_name: file.file_name,
+            applied_sesno: window.applied_sesno,
+            file_latest_sesno: window.file_latest_sesno,
+            previous_observed_sesno: window.previous_observed_sesno,
+            first_pending_sesno_time: window.first_pending_sesno_time,
+            file_latest_sesno_time: window.file_latest_sesno_time,
+            reinit_requested: false,
+            regen_roots: Vec::new(),
+            catalogue_stamps: BTreeMap::new(),
+        }
+    }
+
+    /// 开窗：把 `applied_sesno + 1 ..= file_latest_sesno` 应用进库。阶段按库类型定。
+    pub(crate) fn apply_window(file: BatchFile, window: BatchWindow) -> Self {
+        let phase = DataPhase::of_db_type(&file.db_type);
+        Self::row(file, window, BatchIntent::ApplyWindow, None, phase)
+    }
+
+    /// 重建：把整个文件当作待应用窗口重新解析，模型从 0 起。清库归 worker 的冻结点。
+    ///
+    /// 重建的左端按 0 排，`window.applied_sesno` 由调用方给 0。
+    pub(crate) fn reinitialize(
+        file: BatchFile,
+        window: BatchWindow,
+        trigger: ReinitTrigger,
+    ) -> Self {
+        let phase = DataPhase::of_db_type(&file.db_type);
+        Self {
+            reinit_requested: trigger == ReinitTrigger::RequestedByUser,
+            ..Self::row(file, window, BatchIntent::Reinitialize, Some(0), phase)
+        }
+    }
+
+    /// 写到一半的任务（`writing` 标记）恢复成整库重建（ADR-073 D3）。
+    ///
+    /// 填法和 [`Self::reinitialize`] 不同：这里没有观察过文件。水位照登记行的应用水位，右端取标记
+    /// 的目标与水位里较大的一个，并入基线就是水位，两端不带时刻，也不带模型起点。意图由
+    /// [`write_state::recovery_batch_intent`] 定。
+    pub(crate) fn recover_interrupted_write(
+        file: BatchFile,
+        applied_sesno: i32,
+        marker: &WriteState,
+    ) -> Self {
+        let phase = DataPhase::of_db_type(&file.db_type);
+        Self::row(
+            file,
+            BatchWindow {
+                applied_sesno,
+                file_latest_sesno: marker.end_sesno.max(applied_sesno),
+                previous_observed_sesno: applied_sesno,
+                first_pending_sesno_time: None,
+                file_latest_sesno_time: None,
+            },
+            write_state::recovery_batch_intent(marker.intent),
+            None,
+            phase,
+        )
+    }
+
+    /// 续跑：截断窗口的余量（ADR-017 拆窗）。
+    ///
+    /// 身份、意图、模型起点、章与阶段、名单与落款全部沿用冻结批次，左端取刚提交的水位。余量
+    /// 不是一次新的观察：并入基线沿用本批冻结的那份，两端不带时刻。
+    pub(crate) fn remainder_of(
+        job: &FrozenBatch,
+        committed_end_sesno: i32,
+        file_latest_sesno: i32,
+    ) -> Self {
+        Self {
+            epoch_id: job.epoch_id,
+            // 余量是同一条重建的续跑：人说过要清库的话跟着走（清库本身在首段已经做完，
+            // 续跑的冻结点若仍判无异常也不会再清——applied 已非 0，走的是增量分支）。
+            reinit_requested: job.reinit_requested,
+            regen_roots: job.regen_roots.clone(),
+            catalogue_stamps: job.catalogue_stamps.clone(),
+            ..Self::row(
+                BatchFile {
+                    project: job.project.clone(),
+                    dbnum: job.dbnum,
+                    db_type: job.db_type.clone(),
+                    path: job.path.clone(),
+                    file_name: job.file_name.clone(),
+                },
+                BatchWindow {
+                    applied_sesno: committed_end_sesno,
+                    file_latest_sesno,
+                    previous_observed_sesno: job.previous_observed_sesno,
+                    first_pending_sesno_time: None,
+                    file_latest_sesno_time: None,
+                },
+                job.intent,
+                job.model_start_sesno,
+                job.phase,
+            )
+        }
+    }
+
+    /// 追平：只补模型，从模型水位 `model_start_sesno` 追到窗口右端。
+    pub(crate) fn model_catch_up(
+        file: BatchFile,
+        model_start_sesno: i32,
+        window: BatchWindow,
+    ) -> Self {
+        Self::row(
+            file,
+            window,
+            BatchIntent::ModelOnly,
+            Some(model_start_sesno),
+            DataPhase::Design,
+        )
+    }
+
+    /// 整库重排：只补模型，起点 0，`DbSet@T` 上的每一个根都重算（ADR-079）。
+    ///
+    /// 三个会话号钉在 `at_sesno` 上（[`BatchWindow::pinned`]）。钉在哪个会话由调用方定：运行期的
+    /// 生成器核对给应用水位，人工整库重建给文件最新会话。冻结以后用
+    /// [`FrozenBatch::is_whole_library_rebuild`] 认回来。
+    pub(crate) fn whole_library_rebuild(
+        file: BatchFile,
+        at_sesno: i32,
+        at_sesno_time: Option<String>,
+    ) -> Self {
+        Self::row(
+            file,
+            BatchWindow::pinned(at_sesno, at_sesno_time),
+            BatchIntent::ModelOnly,
+            Some(0),
+            DataPhase::Design,
+        )
+    }
+
+    /// 只带名单：只补模型，起点等于右端。规划器不开窗，进工作单的只有名单与账本里还欠着的根。
+    ///
+    /// `catalogue_stamps` 是这条任务成了就盖的库级目录落款（ADR-079），没有就给空表。区间上这条行
+    /// 什么都不用做；名单或落款非空时 [`BatchScheduler::enqueue`] 照样给它排一条行。
+    pub(crate) fn roots_only(
+        file: BatchFile,
+        at_sesno: i32,
+        at_sesno_time: Option<String>,
+        regen_roots: Vec<RegenRoot>,
+        catalogue_stamps: BTreeMap<u32, u32>,
+    ) -> Self {
+        Self {
+            regen_roots,
+            catalogue_stamps,
+            ..Self::row(
+                file,
+                BatchWindow::pinned(at_sesno, at_sesno_time),
+                BatchIntent::ModelOnly,
+                Some(at_sesno),
+                DataPhase::Design,
+            )
+        }
+    }
+
+    /// 点名排在 `phase` 这个阶段，不按库类型定。
+    pub(crate) fn in_phase(mut self, phase: DataPhase) -> Self {
+        self.phase = phase;
+        self
+    }
+
+    /// 接在正在跑的 `job` 后面，和它同一轮：章（epoch）与阶段跟它走。
+    pub(crate) fn behind(mut self, job: &FrozenBatch) -> Self {
+        self.epoch_id = job.epoch_id;
+        self.phase = job.phase;
+        self
+    }
+
+    /// 盖上章（epoch）。构造时章是 0，发现方装完清单、临入队前调。
+    pub(crate) fn in_epoch(mut self, epoch_id: u64) -> Self {
+        self.epoch_id = epoch_id;
+        self
+    }
+}
+
+/// 只读访问。排好的行在模块外只能读：要改章走 [`DiscoveredBatch::in_epoch`]，其余在构造时定死。
+impl DiscoveredBatch {
+    pub(crate) fn project(&self) -> &str {
+        &self.project
+    }
+
+    pub(crate) fn dbnum(&self) -> u32 {
+        self.dbnum
+    }
+
+    pub(crate) fn db_type(&self) -> &str {
+        &self.db_type
+    }
+
+    pub(crate) fn phase(&self) -> DataPhase {
+        self.phase
+    }
+
+    pub(crate) fn epoch_id(&self) -> u64 {
+        self.epoch_id
+    }
+
+    pub(crate) fn intent(&self) -> BatchIntent {
+        self.intent
+    }
+
+    pub(crate) fn model_start_sesno(&self) -> Option<i32> {
+        self.model_start_sesno
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    pub(crate) fn file_name(&self) -> &str {
+        &self.file_name
+    }
+
+    pub(crate) fn applied_sesno(&self) -> i32 {
+        self.applied_sesno
+    }
+
+    pub(crate) fn file_latest_sesno(&self) -> i32 {
+        self.file_latest_sesno
+    }
+
+    pub(crate) fn previous_observed_sesno(&self) -> i32 {
+        self.previous_observed_sesno
+    }
+
+    pub(crate) fn reinit_requested(&self) -> bool {
+        self.reinit_requested
+    }
+
+    pub(crate) fn regen_roots(&self) -> &[RegenRoot] {
+        &self.regen_roots
+    }
+
+    pub(crate) fn catalogue_stamps(&self) -> &BTreeMap<u32, u32> {
+        &self.catalogue_stamps
+    }
 }
 
 /// 库级目录落款并入：同一目录库取较新的会话（两次核对先后排的都要盖到，盖到更新的那一版
@@ -176,11 +482,15 @@ fn batch_detail(
 }
 
 /// 队列暂停时可以出队的行（Spec 041）：带节点来源标记的排队行，以及阶段早于某条带标记排队行的行
-/// （它的前置库要先跑完，设计库行才过得了阶段闸）。
+/// （它的前置库要先跑完，设计库行才过得了阶段闸）；另有 Meta 库的首载（ADR-107，
+/// [`batch_queue::is_essential_first_load`]）、人工点名的 Meta 重新解析（ADR-108，
+/// [`batch_queue::is_manual_meta_reinit`]）与带「启动必做」标记的 Meta 行（ADR-110，
+/// [`batch_queue::DataBatch::startup_essential`]），暂停与否都照跑。
 #[derive(Debug, Default)]
 struct PauseExemptions {
     tagged: BTreeSet<u32>,
     latest_tagged_phase: Option<DataPhase>,
+    meta_released: bool,
 }
 
 impl PauseExemptions {
@@ -197,17 +507,35 @@ impl PauseExemptions {
             .filter(|b| b.state == BatchState::Queued && tagged.contains(&b.dbnum))
             .map(|b| b.phase)
             .max();
+        let meta_released = state.queue.iter().any(|b| {
+            b.state == BatchState::Queued
+                && !b.held
+                && (b.startup_essential
+                    || batch_queue::is_startup_room(b)
+                    || batch_queue::is_essential_first_load(b)
+                    || batch_queue::is_manual_meta_reinit(b))
+        });
         Self {
             tagged,
             latest_tagged_phase,
+            meta_released,
         }
     }
 
     fn admits(&self, batch: &DataBatch) -> bool {
         self.tagged.contains(&batch.dbnum)
+            || batch.startup_essential
+            || batch_queue::is_startup_room(batch)
+            || batch_queue::is_essential_first_load(batch)
+            || batch_queue::is_manual_meta_reinit(batch)
             || self
                 .latest_tagged_phase
                 .is_some_and(|phase| batch.phase < phase)
+    }
+
+    /// 暂停中有没有排队行照样放行：派发门据此决定要不要往下看。
+    fn releases_any(&self) -> bool {
+        !self.tagged.is_empty() || self.meta_released
     }
 }
 
@@ -261,6 +589,17 @@ pub struct FrozenBatch {
     pub regen_roots: Vec<RegenRoot>,
     /// 本任务成了就盖的库级目录落款（见 [`DiscoveredBatch::catalogue_stamps`]）。
     pub catalogue_stamps: BTreeMap<u32, u32>,
+}
+
+impl FrozenBatch {
+    /// 「整库重排的 ModelOnly」：模型起点为 0 / 缺席，`DbSet@T` 上的每一个根都在本任务重算。
+    ///
+    /// 和 [`DiscoveredBatch::whole_library_rebuild`] 是一对：那边把起点填成 0，这边把它认回来。
+    /// 这句判据只写在这里。
+    pub(crate) fn is_whole_library_rebuild(&self) -> bool {
+        self.intent == BatchIntent::ModelOnly
+            && self.model_start_sesno.is_none_or(|floor| floor <= 0)
+    }
 }
 
 /// `Reinitialize` 行是谁排的：`manual`（人工重新解析）/ `rollback`（回退检出）；
@@ -537,7 +876,7 @@ impl BatchScheduler {
 
     /// 取队列锁，并从中毒中恢复。
     ///
-    /// 队列不持久（ADR-011 §4），durable 语义在水位与 `model_update_pending` 表上，
+    /// 队列不持久（ADR-011 §4），durable 语义在水位行上，
     /// 所以中毒状态最坏是某一行元数据没更新完。而让每一次后续加锁都跟着 panic，
     /// 会把「一个批次挂了」放大成看门狗入队、队列面板、worker 全线连坐——偏偏
     /// `/health` 读的是 `AtomicBool`、不碰这把锁，外面还一直报 ok。
@@ -613,6 +952,8 @@ impl BatchScheduler {
                     state: BatchState::Queued,
                     held: hold,
                     reinit_requested: false,
+                    startup_essential: false,
+                    startup_room: false,
                 });
                 outcome = Enqueued::New;
             }
@@ -848,6 +1189,47 @@ impl BatchScheduler {
         outcome
     }
 
+    /// 把这个库排队中的那一行标成「启动必做」（ADR-110）：挂起的放行，队列暂停时照样出队。只认 Meta 相的排队行，
+    /// 规则在 [`batch_queue::mark_startup_essential`]；返回有没有标上。
+    ///
+    /// **不给进程上弦**（对比 [`Self::enqueue`] 的 `hold = false`）：上弦说的是「有人动了数据，积压可以开始收了」，
+    /// 启动必做只管必备数据这几行——`startup_autorun = false` 的站点启动时入 Meta 库，设计库的积压照旧等自己的触发。
+    pub(crate) fn mark_startup_essential(&self, dbnum: u32) -> bool {
+        let marked = batch_queue::mark_startup_essential(&mut self.queue().queue, dbnum);
+        if marked {
+            self.notify.notify_one();
+        }
+        marked
+    }
+
+    /// 把这个库排队中的那一行标成「启动房间落库」：放行挂起，队列暂停时照样出队（只认 `Design` 相排队行）。
+    pub(crate) fn mark_startup_room(&self, dbnum: u32) -> bool {
+        let marked = batch_queue::mark_startup_room(&mut self.queue().queue, dbnum);
+        if marked {
+            self.notify.notify_one();
+        }
+        marked
+    }
+
+    pub(crate) fn has_queued_startup_room(&self) -> bool {
+        self.queue()
+            .queue
+            .iter()
+            .any(|b| b.state == BatchState::Queued && batch_queue::is_startup_room(b))
+    }
+
+    pub(crate) fn is_queued_startup_room(&self, dbnum: u32) -> bool {
+        self.queue()
+            .queue
+            .iter()
+            .any(|b| b.dbnum == dbnum && b.state == BatchState::Queued && batch_queue::is_startup_room(b))
+    }
+
+    /// 唤醒等待队列调度的 worker（如常驻房间门释放后重新评估当前排队行）。
+    pub(crate) fn notify_worker(&self) {
+        self.notify.notify_one();
+    }
+
     /// FIFO 出队并冻结（暂停时恒 None）。注册表行随之转 running。
     pub fn freeze_next(&self, registry: &TaskRegistry) -> Option<FrozenBatch> {
         match self.next_dispatch(registry, true, |_| false) {
@@ -877,7 +1259,7 @@ impl BatchScheduler {
             PauseExemptions::default()
         };
         // 门关着时行留在队里、不进失败账；worker 在 `wait_for_work` 里等库连接落定。
-        match dispatch_gate(paused, !exemptions.tagged.is_empty(), self.link.wait_reason()) {
+        match dispatch_gate(paused, exemptions.releases_any(), self.link.wait_reason()) {
             DispatchGate::Link(wait) => {
                 self.note_link_gate(Some(wait), &state.queue);
                 return DispatchOutcome::Idle;
@@ -1434,16 +1816,46 @@ impl BatchScheduler {
             } else {
                 Vec::new()
             };
-            let pause_release = exemptions
-                .as_ref()
-                .filter(|exemptions| !running && exemptions.admits(b))
-                .map(|exemptions| {
-                    if exemptions.tagged.contains(&b.dbnum) {
+            let pause_release = exemptions.as_ref().and_then(|exemptions| {
+                if running {
+                    if meta.node_origin.is_some() {
+                        Some("node_generate")
+                    } else if b.startup_essential {
+                        Some("startup")
+                    } else if batch_queue::is_startup_room(b) {
+                        Some("startup_room")
+                    } else if batch_queue::is_essential_first_load(b) {
+                        Some("essential")
+                    } else if batch_queue::is_manual_meta_reinit(b) {
+                        Some("manual_reinit")
+                    } else if exemptions
+                        .latest_tagged_phase
+                        .is_some_and(|phase| b.phase < phase)
+                    {
+                        Some("prerequisite")
+                    } else {
+                        None
+                    }
+                } else if exemptions.admits(b) {
+                    Some(if exemptions.tagged.contains(&b.dbnum) {
                         "node_generate"
+                    } else if b.startup_essential {
+                        // 启动那一轮排出来的 Meta 行一律写「启动必做」，首载也不例外：它们出队靠的是同一条规矩。
+                        // 没带标记的（启动那一步出了结论以后才排的）照原来的说法。
+                        "startup"
+                    } else if batch_queue::is_startup_room(b) {
+                        "startup_room"
+                    } else if batch_queue::is_essential_first_load(b) {
+                        "essential"
+                    } else if batch_queue::is_manual_meta_reinit(b) {
+                        "manual_reinit"
                     } else {
                         "prerequisite"
-                    }
-                });
+                    })
+                } else {
+                    None
+                }
+            });
             let waiting_on_link = if running || b.held {
                 None
             } else {
@@ -1457,6 +1869,8 @@ impl BatchScheduler {
                 RowNotes {
                     source: row_source(meta, b),
                     origin_refno: meta.node_origin.as_ref().map(|origin| origin.refno.clone()),
+                    startup_essential: b.startup_essential,
+                    startup_room: b.startup_room,
                     pause_release,
                     waiting_on,
                     waiting_on_link,
@@ -1474,8 +1888,16 @@ struct RowNotes {
     source: &'static str,
     /// 带出这一库的节点（行上有 [`NodeOrigin`] 时）。
     origin_refno: Option<String>,
-    /// 队列暂停时这一排队行照样出队的缘由：`node_generate`（自己带着节点来源）/ `prerequisite`（阶段早于某条
-    /// 带标记的行）。没暂停、在跑的行都没有。
+    /// 这一行带着「启动必做」标记（ADR-110）。没暂停时也写：`startup_autorun = false` 的站点上，它解释了
+    /// 为什么这一行没有像别的重扫行那样挂起。
+    startup_essential: bool,
+    /// 这一行带着「启动房间落库」标记：配置了房间时把含房设计库（`pe`/属性/模型）落库。
+    startup_room: bool,
+    /// 队列暂停时这一行照样出队的缘由：`node_generate`（自己带着节点来源）/ `essential`（Meta 库首载，
+    /// ADR-107）/ `manual_reinit`（人工点名的 Meta 重新解析，ADR-108）/ `startup`（带「启动必做」标记的 Meta 行，
+    /// 首载、增量窗口、回退重建都算，ADR-110）/ `startup_room`（含房设计库启动落库）/ `prerequisite`（阶段早于某条
+    /// 带标记的排队行）。没暂停时都没有。暂停时在跑的行按同一判据标：出队时队列是否处于暂停没有
+    /// 记下来，所以暂停前就在跑的行分不出来，也会被标上。
     pause_release: Option<&'static str>,
     /// 被阶段闸挡着时在等的库号（[`waiting_on`]）；没被挡是空。
     waiting_on: Vec<u32>,
@@ -1551,6 +1973,12 @@ fn panel_row(
         if let Some(refno) = &notes.origin_refno {
             value["origin"] = serde_json::json!("node_generate");
             value["origin_refno"] = serde_json::json!(refno);
+        }
+        if notes.startup_essential {
+            value["startup_essential"] = serde_json::json!(true);
+        }
+        if notes.startup_room {
+            value["startup_room"] = serde_json::json!(true);
         }
         if let Some(release) = notes.pause_release {
             value["pause_release"] = serde_json::json!(release);
@@ -2620,6 +3048,216 @@ mod tests {
         assert_eq!(panel_row_of(&rows, 1112)["pause_release"], "prerequisite");
         assert_eq!(panel_row_of(&rows, 7997)["pause_release"], "node_generate");
         assert!(panel_row_of(&rows, 8000).get("pause_release").is_none());
+
+        // 暂停中放行出队并正在跑的行也照样标出缘由，面板「正在跑」卡片才能显示「暂停中放行」。
+        let cat_job = scheduler.freeze_next(&registry).expect("prerequisite pops under pause");
+        assert_eq!(cat_job.dbnum, 1112);
+        let rows = scheduler.panel_rows(&registry);
+        assert_eq!(panel_row_of(&rows, 1112)["state"], "running");
+        assert_eq!(panel_row_of(&rows, 1112)["pause_release"], "prerequisite");
+        scheduler.finish(1112);
+
+        let node_job = scheduler.freeze_next(&registry).expect("node_generate pops under pause");
+        assert_eq!(node_job.dbnum, 7997);
+        let rows = scheduler.panel_rows(&registry);
+        assert_eq!(panel_row_of(&rows, 7997)["state"], "running");
+        assert_eq!(panel_row_of(&rows, 7997)["pause_release"], "node_generate");
+        assert!(panel_row_of(&rows, 8000).get("pause_release").is_none());
+    }
+
+    /// ADR-107：暂停中 Meta 库的首载照样出队并写明 `essential`；同为 Meta 的增量窗口与设计库行照旧听暂停，
+    /// 暂停标志不动。
+    #[test]
+    fn under_pause_meta_first_loads_still_go() {
+        let (scheduler, registry) = fresh();
+        let meta = |dbnum: u32, db_type: &str, applied: i32, latest: i32| DiscoveredBatch {
+            db_type: db_type.into(),
+            phase: DataPhase::Meta,
+            ..found(dbnum, applied, latest)
+        };
+        scheduler.enqueue_live(&registry, &found(8000, 0, 40));
+        scheduler.enqueue_live(&registry, &meta(8190, "COMM", 30, 31));
+        scheduler.enqueue_live(&registry, &meta(8191, "SYST", 0, 1512));
+        scheduler.pause();
+
+        let rows = scheduler.panel_rows(&registry);
+        assert_eq!(panel_row_of(&rows, 8191)["pause_release"], "essential");
+        assert!(panel_row_of(&rows, 8190).get("pause_release").is_none());
+        assert!(panel_row_of(&rows, 8000).get("pause_release").is_none());
+
+        let job = scheduler
+            .freeze_next(&registry)
+            .expect("暂停中 Meta 首载照样出队");
+        assert_eq!(job.dbnum, 8191);
+        assert!(
+            scheduler.freeze_next(&registry).is_none(),
+            "Meta 的增量窗口与设计库行照旧听暂停"
+        );
+        assert!(scheduler.is_paused(), "暂停标志不动");
+    }
+
+    /// ADR-108：暂停中人工点名的 Meta 重新解析照样出队并写明 `manual_reinit`；回退检测排出来的 Meta 重建、
+    /// 设计库的人工重新解析与 Meta 增量窗口照旧听暂停，暂停标志不动。
+    #[test]
+    fn under_pause_a_manual_meta_reinitialize_still_goes() {
+        let (scheduler, registry) = fresh();
+        let meta = |db_type: &str, batch: DiscoveredBatch| DiscoveredBatch {
+            db_type: db_type.into(),
+            phase: DataPhase::Meta,
+            ..batch
+        };
+        let manual = |batch: DiscoveredBatch| DiscoveredBatch {
+            reinit_requested: true,
+            ..batch
+        };
+        scheduler.enqueue_live(&registry, &manual(reinit_found(7997, 0, 50)));
+        scheduler.enqueue_live(&registry, &meta("COMM", found(8190, 30, 31)));
+        scheduler.enqueue_live(&registry, &meta("DICT", reinit_found(8001, 0, 30)));
+        scheduler.enqueue_live(&registry, &meta("SYST", manual(reinit_found(8191, 0, 1512))));
+        scheduler.pause();
+
+        let rows = scheduler.panel_rows(&registry);
+        assert_eq!(panel_row_of(&rows, 8191)["pause_release"], "manual_reinit");
+        for dbnum in [7997, 8190, 8001] {
+            assert!(
+                panel_row_of(&rows, dbnum).get("pause_release").is_none(),
+                "{dbnum}"
+            );
+        }
+
+        let job = scheduler
+            .freeze_next(&registry)
+            .expect("暂停中人工 Meta 重新解析照样出队");
+        assert_eq!(job.dbnum, 8191);
+        assert!(
+            scheduler.freeze_next(&registry).is_none(),
+            "设计库人工重新解析、Meta 回退重建与增量窗口照旧听暂停"
+        );
+        assert!(scheduler.is_paused(), "暂停标志不动");
+    }
+
+    /// ADR-110：启动那一轮重扫排出来的 Meta 行标成「启动必做」——挂起的放行，队列暂停时增量窗口也照样出队，都写明
+    /// `startup`（带标记的首载也写它）。设计库的行不认这个标记，挂起与暂停照旧；进程不因此上弦；后来的重扫
+    /// 并进来，标记与放行都还在。
+    #[test]
+    fn startup_essential_meta_rows_are_released_without_arming_the_process() {
+        let (scheduler, registry) = fresh();
+        scheduler.auto_work_armed.store(false, Ordering::SeqCst);
+        let meta = |dbnum: u32, db_type: &str, applied: i32, latest: i32| DiscoveredBatch {
+            db_type: db_type.into(),
+            phase: DataPhase::Meta,
+            ..found(dbnum, applied, latest)
+        };
+        // 重扫排出来的（hold = true）：一条 Meta 增量窗口、一条 Meta 首载、一条设计库。
+        scheduler.enqueue(&registry, &meta(8191, "SYST", 1456, 1512), true);
+        scheduler.enqueue(&registry, &meta(8190, "COMM", 0, 1), true);
+        scheduler.enqueue(&registry, &found(8000, 0, 40), true);
+        assert!(scheduler.freeze_next(&registry).is_none(), "没标之前三行都挂着");
+
+        assert!(scheduler.mark_startup_essential(8191));
+        assert!(scheduler.mark_startup_essential(8190));
+        assert!(!scheduler.mark_startup_essential(8000), "设计库的行不认");
+        assert!(!scheduler.mark_startup_essential(9999), "队里没有的库");
+        assert!(!scheduler.is_auto_work_armed(), "启动必做不给进程上弦");
+
+        let rows = scheduler.panel_rows(&registry);
+        assert_eq!(panel_row_of(&rows, 8191)["state"], "queued");
+        assert_eq!(panel_row_of(&rows, 8191)["startup_essential"], true);
+        assert_eq!(panel_row_of(&rows, 8190)["startup_essential"], true);
+        assert_eq!(panel_row_of(&rows, 8000)["state"], "held");
+        assert!(panel_row_of(&rows, 8000).get("startup_essential").is_none());
+        assert!(
+            rows.iter().all(|row| row.get("pause_release").is_none()),
+            "没暂停就没有放行一说"
+        );
+
+        // 后来的重扫又看到 SYST 长了一个会话：并进同一行，标记与放行都还在。
+        scheduler.enqueue(&registry, &meta(8191, "SYST", 1456, 1513), true);
+        let rows = scheduler.panel_rows(&registry);
+        assert_eq!(panel_row_of(&rows, 8191)["state"], "queued");
+        assert_eq!(panel_row_of(&rows, 8191)["end_sesno"], 1513);
+        assert_eq!(panel_row_of(&rows, 8191)["startup_essential"], true);
+
+        scheduler.pause();
+        let rows = scheduler.panel_rows(&registry);
+        assert_eq!(panel_row_of(&rows, 8191)["pause_release"], "startup");
+        assert_eq!(
+            panel_row_of(&rows, 8190)["pause_release"],
+            "startup",
+            "带标记的首载也写 startup：出队靠的是同一条规矩"
+        );
+        assert!(panel_row_of(&rows, 8000).get("pause_release").is_none());
+
+        let first = scheduler
+            .freeze_next(&registry)
+            .expect("暂停中带「启动必做」的增量窗口照样出队");
+        assert_eq!((first.dbnum, first.start_sesno, first.end_sesno), (8191, 1457, 1513));
+        scheduler.finish(8191);
+        let second = scheduler.freeze_next(&registry).expect("Meta 首载照样出队");
+        assert_eq!(second.dbnum, 8190);
+        scheduler.finish(8190);
+        assert!(
+            scheduler.freeze_next(&registry).is_none(),
+            "设计库的行挂着，暂停也挡着"
+        );
+        assert!(scheduler.is_paused(), "暂停标志不动");
+        assert!(!scheduler.is_auto_work_armed(), "跑完也没有上弦");
+    }
+
+    /// ADR-110：没带标记的 Meta 增量窗口（启动那一步出了结论以后才排的）照旧听暂停、听挂起，与这一轮之前一样。
+    #[test]
+    fn unmarked_meta_increments_still_obey_pause_and_hold() {
+        let (scheduler, registry) = fresh();
+        let comm = DiscoveredBatch {
+            db_type: "COMM".into(),
+            phase: DataPhase::Meta,
+            ..found(8190, 30, 31)
+        };
+        scheduler.enqueue(&registry, &comm, true);
+        assert_eq!(scheduler.snapshot()[0].state, "held");
+        assert!(scheduler.freeze_next(&registry).is_none(), "挂起的增量窗口不出队");
+
+        scheduler.enqueue_live(&registry, &comm);
+        scheduler.pause();
+        let rows = scheduler.panel_rows(&registry);
+        assert!(panel_row_of(&rows, 8190).get("pause_release").is_none());
+        assert!(panel_row_of(&rows, 8190).get("startup_essential").is_none());
+        assert!(scheduler.freeze_next(&registry).is_none(), "暂停挡着");
+        scheduler.resume();
+        assert_eq!(
+            scheduler.freeze_next(&registry).map(|job| job.dbnum),
+            Some(8190),
+            "恢复之后照常出队"
+        );
+    }
+
+    #[test]
+    fn startup_room_bypasses_pause_and_hold_for_design_only() {
+        let (scheduler, registry) = fresh();
+        scheduler.auto_work_armed.store(false, Ordering::SeqCst);
+        scheduler.enqueue(&registry, &found(7997, 0, 50), true);
+        scheduler.enqueue(&registry, &found(8000, 0, 40), true);
+        assert!(scheduler.freeze_next(&registry).is_none());
+
+        assert!(scheduler.mark_startup_room(7997));
+        assert!(scheduler.has_queued_startup_room());
+        assert!(scheduler.is_queued_startup_room(7997));
+        assert!(!scheduler.is_queued_startup_room(8000));
+        assert!(!scheduler.is_auto_work_armed());
+
+        scheduler.pause();
+        let rows = scheduler.panel_rows(&registry);
+        assert_eq!(panel_row_of(&rows, 7997)["startup_room"], true);
+        assert_eq!(panel_row_of(&rows, 7997)["pause_release"], "startup_room");
+        assert!(panel_row_of(&rows, 8000).get("startup_room").is_none());
+
+        let first = scheduler
+            .freeze_next(&registry)
+            .expect("暂停与 hold 下标记为 startup_room 的含房设计库照常出队");
+        assert_eq!(first.dbnum, 7997);
+        scheduler.finish(7997);
+        assert!(!scheduler.has_queued_startup_room());
+        assert!(scheduler.freeze_next(&registry).is_none(), "非含房设计库 8000 仍挂着");
     }
 
     /// Spec 041 §6：被阶段闸挡着的行在等谁——队里阶段更早、会自己往前走的行，加上协调器记着的更早阶段的
@@ -2640,6 +3278,8 @@ mod tests {
             state: BatchState::Queued,
             held,
             reinit_requested: false,
+            startup_essential: false,
+            startup_room: false,
         };
         let queue = vec![
             batch(8191, DataPhase::Meta, false),
@@ -2708,11 +3348,290 @@ mod tests {
             "total_units",
             "units_failed",
             "origin",
+            "startup_essential",
+            "startup_room",
             "pause_release",
             "waiting_on",
             "waiting_on_link",
         ] {
             assert!(queued.get(absent).is_none(), "{absent}: {queued}");
         }
+    }
+
+    fn file_of(dbnum: u32) -> BatchFile {
+        BatchFile {
+            project: "P".into(),
+            dbnum,
+            db_type: "DESI".into(),
+            path: PathBuf::from(format!("D:/proj/db{dbnum}")),
+            file_name: format!("db{dbnum}"),
+        }
+    }
+
+    /// 与 [`found`] 同一约定的窗口：基线拿水位顶替，时刻按会话号编。
+    fn window_of(applied: i32, latest: i32) -> BatchWindow {
+        let at = |sesno: i32| Some(format!("2026-08-07T10:{:02}:00+08:00", sesno % 60));
+        BatchWindow {
+            applied_sesno: applied,
+            file_latest_sesno: latest,
+            previous_observed_sesno: applied,
+            first_pending_sesno_time: at(applied + 1),
+            file_latest_sesno_time: at(latest),
+        }
+    }
+
+    fn frozen_job() -> FrozenBatch {
+        FrozenBatch {
+            task_id: "task-1".into(),
+            project: "P".into(),
+            dbnum: 8000,
+            db_type: "DESI".into(),
+            phase: DataPhase::Design,
+            epoch_id: 7,
+            intent: BatchIntent::ApplyWindow,
+            model_start_sesno: None,
+            path: PathBuf::from("D:/proj/db8000"),
+            file_name: "db8000".into(),
+            start_sesno: 40,
+            end_sesno: 90,
+            previous_observed_sesno: 39,
+            frozen_source_token: Some("round-token".into()),
+            reinit_requested: false,
+            regen_roots: Vec::new(),
+            catalogue_stamps: BTreeMap::new(),
+        }
+    }
+
+    /// 队列行按意图造：每种意图造出来的行，十七个字段逐个对上（[`found`] 是一份写全了的行）。
+    /// 开窗：调用方给的身份与窗口原样落位，没有模型起点，章是 0，阶段按库类型定。
+    #[test]
+    fn an_apply_window_row_is_the_observed_window_in_the_phase_of_its_db_type() {
+        assert_eq!(
+            DiscoveredBatch::apply_window(file_of(8000), window_of(40, 43)),
+            found(8000, 40, 43)
+        );
+        let phase_of = |db_type: &str| {
+            let file = BatchFile {
+                db_type: db_type.into(),
+                ..file_of(8191)
+            };
+            DiscoveredBatch::apply_window(file, window_of(0, 5)).phase
+        };
+        assert_eq!(phase_of("SYST"), DataPhase::Meta);
+        assert_eq!(phase_of("CATA"), DataPhase::Catalogue);
+        assert_eq!(phase_of("DESI"), DataPhase::Design);
+    }
+
+    /// 重建：模型从 0 起，带着是谁要求的；窗口照调用方给的排。
+    #[test]
+    fn a_reinitialize_row_starts_the_model_at_zero_and_says_who_asked() {
+        let expected = |requested_by_user: bool| DiscoveredBatch {
+            intent: BatchIntent::Reinitialize,
+            model_start_sesno: Some(0),
+            reinit_requested: requested_by_user,
+            ..found(8000, 0, 43)
+        };
+        assert_eq!(
+            DiscoveredBatch::reinitialize(
+                file_of(8000),
+                window_of(0, 43),
+                ReinitTrigger::RequestedByUser,
+            ),
+            expected(true),
+            "人工重新解析"
+        );
+        assert_eq!(
+            DiscoveredBatch::reinitialize(file_of(8000), window_of(0, 43), ReinitTrigger::Detected),
+            expected(false),
+            "回退检出、冻结源被替换"
+        );
+    }
+
+    /// 写到一半的任务恢复成整库重建：水位照登记行，右端取标记的目标与水位里较大的一个，并入基线
+    /// 就是水位，两端不带时刻，也不带模型起点。
+    #[test]
+    fn an_interrupted_write_recovery_row_keeps_the_watermark_and_has_no_model_start() {
+        let marker = |end_sesno: i32| WriteState {
+            dbnum: 8000,
+            status: write_state::STATUS_WRITING.into(),
+            start_sesno: 40,
+            end_sesno,
+            intent: write_state::WriteIntent::ApplyWindow,
+            started_at: None,
+            finished_at: None,
+        };
+        let expected = |latest: i32| DiscoveredBatch {
+            intent: BatchIntent::Reinitialize,
+            first_pending_sesno_time: None,
+            file_latest_sesno_time: None,
+            ..found(8000, 40, latest)
+        };
+        assert_eq!(
+            DiscoveredBatch::recover_interrupted_write(file_of(8000), 40, &marker(43)),
+            expected(43)
+        );
+        assert_eq!(
+            DiscoveredBatch::recover_interrupted_write(file_of(8000), 40, &marker(12)),
+            expected(40),
+            "标记的目标比水位还低时，右端取水位"
+        );
+    }
+
+    /// 续跑：身份、意图、模型起点、章与阶段、人工标记、名单与落款都沿用冻结批次；左端是刚提交的
+    /// 水位，并入基线沿用冻结那份，两端不带时刻。
+    #[test]
+    fn a_remainder_row_continues_the_frozen_batch_from_the_committed_watermark() {
+        let job = FrozenBatch {
+            db_type: "SYST".into(),
+            phase: DataPhase::Meta,
+            intent: BatchIntent::Reinitialize,
+            model_start_sesno: Some(0),
+            reinit_requested: true,
+            regen_roots: vec![regen("24384/5", "EQUI")],
+            catalogue_stamps: BTreeMap::from([(7000, 13)]),
+            ..frozen_job()
+        };
+        assert_eq!(
+            DiscoveredBatch::remainder_of(&job, 60, 90),
+            DiscoveredBatch {
+                project: "P".into(),
+                dbnum: 8000,
+                db_type: "SYST".into(),
+                phase: DataPhase::Meta,
+                epoch_id: 7,
+                intent: BatchIntent::Reinitialize,
+                model_start_sesno: Some(0),
+                path: PathBuf::from("D:/proj/db8000"),
+                file_name: "db8000".into(),
+                applied_sesno: 60,
+                file_latest_sesno: 90,
+                previous_observed_sesno: 39,
+                first_pending_sesno_time: None,
+                file_latest_sesno_time: None,
+                reinit_requested: true,
+                regen_roots: vec![regen("24384/5", "EQUI")],
+                catalogue_stamps: BTreeMap::from([(7000, 13)]),
+            }
+        );
+    }
+
+    /// 只补模型的三种行都排在 Design 阶段，靠模型起点区分：追平从模型水位起，整库重排从 0 起，
+    /// 只带名单的起点等于右端。
+    #[test]
+    fn model_only_rows_differ_only_in_where_the_model_starts() {
+        let time = || Some("2026-08-07T10:40:00+08:00".to_string());
+        let pinned = |model_start_sesno: i32| DiscoveredBatch {
+            intent: BatchIntent::ModelOnly,
+            model_start_sesno: Some(model_start_sesno),
+            first_pending_sesno_time: None,
+            file_latest_sesno_time: time(),
+            ..found(8000, 40, 40)
+        };
+        assert_eq!(
+            DiscoveredBatch::model_catch_up(file_of(8000), 30, BatchWindow::pinned(40, time())),
+            pinned(30),
+            "追平"
+        );
+        assert_eq!(
+            DiscoveredBatch::whole_library_rebuild(file_of(8000), 40, time()),
+            pinned(0),
+            "整库重排"
+        );
+        let roots = vec![regen("24384/26229", "BRAN")];
+        let stamps = BTreeMap::from([(7000, 13)]);
+        assert_eq!(
+            DiscoveredBatch::roots_only(file_of(8000), 40, time(), roots.clone(), stamps.clone()),
+            DiscoveredBatch {
+                regen_roots: roots,
+                catalogue_stamps: stamps,
+                ..pinned(40)
+            },
+            "只带名单"
+        );
+
+        // 库类型不是设计库也照排 Design：只补模型的活都在这个阶段。
+        let cata = BatchFile {
+            db_type: "CATA".into(),
+            ..file_of(7000)
+        };
+        assert_eq!(
+            DiscoveredBatch::whole_library_rebuild(cata, 40, time()).phase,
+            DataPhase::Design
+        );
+
+        // 启动时含房设计库的追平带着真实观察到的窗口，三个会话号不钉在一处。
+        assert_eq!(
+            DiscoveredBatch::model_catch_up(file_of(8000), 30, window_of(40, 43)),
+            DiscoveredBatch {
+                intent: BatchIntent::ModelOnly,
+                model_start_sesno: Some(30),
+                ..found(8000, 40, 43)
+            }
+        );
+    }
+
+    /// 两个改口：点名阶段只动阶段；接在运行中的任务后面只动章与阶段。
+    #[test]
+    fn in_phase_and_behind_change_nothing_but_the_phase_and_the_epoch() {
+        let syst = BatchFile {
+            db_type: "SYST".into(),
+            ..file_of(8191)
+        };
+        let plain = DiscoveredBatch::apply_window(syst, window_of(0, 5));
+        assert_eq!(plain.phase, DataPhase::Meta);
+        assert_eq!(
+            plain.clone().in_phase(DataPhase::Design),
+            DiscoveredBatch {
+                phase: DataPhase::Design,
+                ..plain.clone()
+            }
+        );
+        let job = FrozenBatch {
+            phase: DataPhase::Catalogue,
+            ..frozen_job()
+        };
+        assert_eq!(
+            plain.clone().behind(&job),
+            DiscoveredBatch {
+                phase: DataPhase::Catalogue,
+                epoch_id: 7,
+                ..plain
+            }
+        );
+    }
+
+    /// 整库重排冻结以后要认得回来：起点为 0 / 缺席的 ModelOnly 才是；别的意图起点是 0 也不算。
+    #[test]
+    fn a_whole_library_rebuild_is_recognized_after_freezing() {
+        let (scheduler, registry) = fresh();
+        let time = Some("2026-08-07T10:40:00+08:00".to_string());
+        let row = DiscoveredBatch::whole_library_rebuild(file_of(8000), 40, time);
+        assert_eq!(
+            scheduler.enqueue_live(&registry, &row).outcome,
+            Enqueued::New
+        );
+        let frozen = scheduler.freeze_next(&registry).expect("整库重排排上了");
+        assert!(frozen.is_whole_library_rebuild());
+
+        let model_only = |model_start_sesno: Option<i32>| FrozenBatch {
+            intent: BatchIntent::ModelOnly,
+            model_start_sesno,
+            ..frozen_job()
+        };
+        assert!(model_only(Some(0)).is_whole_library_rebuild());
+        assert!(
+            model_only(None).is_whole_library_rebuild(),
+            "起点缺席按从没追平过算"
+        );
+        assert!(!model_only(Some(30)).is_whole_library_rebuild(), "追平");
+        let reinit = FrozenBatch {
+            intent: BatchIntent::Reinitialize,
+            model_start_sesno: Some(0),
+            ..frozen_job()
+        };
+        assert!(
+            !reinit.is_whole_library_rebuild(),
+            "重建的起点也是 0，但它不是只补模型"
+        );
     }
 }

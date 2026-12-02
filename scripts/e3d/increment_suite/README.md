@@ -1,5 +1,11 @@
 # PML 增量更新测试套件
 
+> **当前资产规模**（按主清单、清单片段与宏文件实时口径，可用 `Get-SuiteManifest.ps1 -Mode check` 或 `pml_increment_contract` 复核）：
+> - **套件用例**：共 **177 个**（主清单 `suite-manifest.json` **48 个** + 清单片段 `manifest.d/*.json` **20 份 / 129 个**，片段状态：`verified` 19、`macro_ok` 109、`draft` 1；另含 `replay_windows` **54 个**窗）
+> - **PML 宏文件**：共 **434 个** `.mac`（分布在 **22 个**子目录，另有 3 个探针、1 条强制链记录在主清单）
+> - **页面验收**：`web/web-cases.json` **17 条**（K16–K32）
+> - **原地宏对清单**：`ams-inplace-manifest.json` **120 条**（含第三轮 P79–P85）
+
 ## 2026-11-12 起的跑法：只在私有副本上跑
 
 现在用这一节。再往下的「AMS 原地运行入口」（`Run-AmsIncrementInPlace.ps1`）会通过 E3D TTY **写正式工程**，是 10-29 的做法，
@@ -101,8 +107,9 @@ pwsh -NoProfile -File scripts/e3d/increment_suite/Export-AmsIncrementCaseRvm.ps1
 针对 gen-model 的**元件级增量更新**（创建 / 修改 / 删除元件）的 PML 宏套件。设计依据见
 `docs/specs/incr-gen-audit-aux/pml-increment-suite-design.md`（七部分，含覆盖矩阵、自审、FAIL 修正、**TTY 真机实测**）。
 
-**状态：2026-10-28 已在 E3D TTY 真机跑通 34/34 个用例腿**（隔离副本 db8000 / db7998；以 `suite-manifest.json` 的 `tty_test_status` 为准）。
-每腿稳定 +2 会话。原先卡在 7998 库锚点上的 3 腿已跑通。
+**当前规模**：套件共 **177 个用例**（主清单 `suite-manifest.json` 48 例 + 清单片段 `manifest.d/` 20 份 129 例，片段状态：`verified` 19 / `macro_ok` 109 / `draft` 1；另含 `replay_windows` 54 窗）、**434 个 `.mac` 宏**（22 个子目录），另有页面验收 `web/web-cases.json` **17 条**（K16–K32）与原地宏对 `ams-inplace-manifest.json` **120 条**。
+
+> **历史实测里程碑（2026-10-28 首轮主清单）**：已在 E3D TTY 真机跑通首轮 34/34 个用例腿（隔离副本 db8000 / db7998；以 `suite-manifest.json` 的 `tty_test_status` 为准）。每腿稳定 +2 会话，原先卡在 7998 库锚点上的 3 腿已跑通。此后陆续扩充至当前主清单 48 例 + 清单片段 129 例。
 
 2026-11-04 又跑了七对（`output/increment-suite-rvm-truth/20261104-112724`，先 setup 再写腿，14 条对拍都是 pass）。前四对的基线在 `common/setup_8000.mac` 末尾；负体位移和圆柱改径用的是原有 NBOX-N1、CYLI-1。setup 里把负体缺省原点写成显式 `POS E 0`。这七对不并进上面的 34。旧套件随后也在这份 setup 上重跑过，见本节末。
 
@@ -165,24 +172,49 @@ db8000 的身份常量：
 
 ```
 increment_suite/
-  suite-manifest.json      机器可读清单：34 个 case + 3 个探针 + 1 条强制链 + TTY 实测状态
-  common/    3 个           db8000 基线（setup/teardown）+ 1 个只读探针
-  create/   10 个           建元件：BOX / 子树 / 整台复制 / 支管复制 / 跨库复制
-  delete/    8 个           删元件：单体 / 删容器留子件 / 同名重建 / 先子后父
-  attr/      6 个           元数据：改名 / 描述 / 换属主
-  xform/    12 个           变换：平移 / 三轴旋转 / 复合 / NOZZ 单移
-  geom/      6 个           几何：BOX 尺寸 / NBOX 尺寸 / NBOX 增删
-  connect/   9 个           连接：管道增删成员 / 改挂 / NOZZ 移动 / REORDER 反例探针
-  pipe/      4 个           管道级：整管平移 / 支管头点
-  room/      8 个           房间：成员移入 / PANE 移动 / PAVE 顶点 / FRMW 改名
-  compound/  4 个           复合动作：改名+移动+增子件 / 两棵树同窗改
-  h03/       5 个           H03 双库：7998 探针 / 基线 / 前进腿
+  suite-manifest.json      机器可读主清单：48 个 case + 3 个探针 + 1 条强制链 + TTY 实测状态
+  manifest.d/   20 份      清单片段：129 个 case（verified 19 / macro_ok 109 / draft 1）+ 54 个 replay_windows
+  web/                     页面验收轨道：web-cases.json（17 条，K16–K32）与静态/回归脚本
+  ams-inplace-manifest.json 原地宏对清单：120 条（含第三轮 P79–P85）
+  common/       15 个      db8000 基线（setup/teardown）与只读探针 / 根采集宏
+  create/       10 个      建元件：BOX / 子树 / 整台复制 / 支管复制 / 跨库复制
+  delete/        8 个      删元件：单体 / 删容器留子件 / 同名重建 / 先子后父
+  attr/         10 个      元数据：改名 / 描述 / 换属主 / 同值写回
+  xform/        20 个      变换：平移 / 三轴旋转 / 复合 / NOZZ 单移 / ZONE 移转 / 同值写回
+  geom/         14 个      几何：BOX/CYLI 尺寸 / NBOX 尺寸增删位移 / BOX 位移 / 同值写回
+  connect/       9 个      连接：管道增删成员 / 改挂 / NOZZ 移动 / REORDER 反例探针
+  pipe/          8 个      管道级：整管平移 / 支管头点 / SPRE 换件与同值写回
+  room/         13 个      房间：成员移入 / PANE 移动 / PAVE 顶点 / FRMW 改名 / 兄弟删件
+  compound/      4 个      复合动作：改名+移动+增子件 / 两棵树同窗改
+  h03/           5 个      H03 双库：7998 探针 / 基线 / 前进腿
+  cable/         5 个      电缆专题（T1-cable 片段）
+  ida_gaps/     81 个      IDA 核对缺口补全专题（T5-ida-gaps* / T5-cata-c1 片段）
+  ident/        59 个      身份 / 换序 / 匿名件专题（T3-ident* / T3-unnamed 片段）
+  joint/        57 个      节点 / PJOI 专题（T2-joint2 / T2-pjoi* 片段）
+  meta/         16 个      元数据 / UDA 专题（T3-meta 片段）
+  name_keyed/   17 个      名称口径（ADR-098，#139）验收用例 4–8：重建改尺寸 / 重建换名 / 只改 FUNC / 改复制件的无名成员 /
+                           无名设备 / Copy-of 成员与设备；另加一对整台设备同名重建换位置（eqb_recreate_moved_*，#113 的「整个单元换号且修改」）。
+                           登记在片段 manifest.d/T6-name-keyed.json（2026-11-27 已在 E3D TTY 真机跑通，status 都是 verified；
+                           会话链、结论和 V3 / V7 / V9、rs-server 端到端的运行记录记在片段的 verified_run 里）。另有一份只试跑的探测宏
+                           v9_cross_db_same_name_probe.mac（跨库重名 E3D 接不接受；不存盘，入口带 -AllowErrorLines）和两个只读的核对脚本：
+                           Test-NameKeyedCases.ps1（按会话链记录逐条核对显式入口的结果）、Test-NameKeyedGeometry.ps1
+                           （同名单元两个会话下的几何去掉参考号后逐行比），都只调后端的读接口
+  pipeconn/      9 个      管件连接专题（T1-pipeconn 片段）
+  pipeline/     20 个      管线级联专题（T4-pipeline 片段）
+  refs/          8 个      引用属性专题（T3-refs 片段）
+  round3/       16 个      第三轮原地宏对（P79–P85）
+  support/      38 个      支吊架专题（T1-support 片段）
+  window/        9 个      窗口形状 / 不存盘退出专题（T3-window* 片段）
   rvm-truth.json           RVM 验证模型：每条写腿应有的几何变化（见下「RVM 真值」节）
   Export-SuiteRvmTruth.ps1 每腿之后只读导出 RVM → rvm-truth/<sesno>.json，并对拍
   Compare-SuiteRvmTruth.ps1 两份快照按名对拍 + 按模型判定
 ```
 
-共 **75 个 `.mac`**，全部通过 `Record-Db8000SessionChain.ps1:70-94` 的录制纪律检查。
+共 **434 个 `.mac`**（分布在 22 个子目录），由独立契约测试 `pml_increment_contract` 持续校验宏文件可达性、日志/哨兵配对与探针/存盘分界。
+
+`name_keyed/` 的宏在 2026-11-25 按同套录制规则（恰好一个 `SAVEWORK`、不带 `QUIT` / `FINISH` / `MERGE` / `PURGE` / `COMPACT`、`ALPHA LOG` 成对、有 `Q REF` 与 `Q NAME`）静态检查过；其中 `name_keyed/eqa_func_restore.mac` 的 `FUNC UNSET` 2026-11-27 在 TTY 上试过，接受。同一天加的 `name_keyed/eqb_recreate_moved_apply.mac` / `_restore.mac` 符合同一套规则，先经入口 `-DryRun` 试跑再实跑。
+
+名称口径的方案用例 1–3 用的是已有的宏（`attr/rename_apply.mac`、`connect/bran_del_member_apply.mac` + `connect/bran_del_member_restore.mac`、`delete/recreate_same_name_apply.mac`），它们在名称口径下的期望写在主清单对应用例的 `name_keyed` 键与片段的 `baseline_cases` 里。
 
 ## 占位符
 
