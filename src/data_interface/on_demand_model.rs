@@ -1598,7 +1598,7 @@ async fn line_count_with_durable_fallback(
     for parsed in cold {
         let _probe = crate::bench_probe::span("counts.durable_line_count_per_root");
         durable_total += crate::fast_model::line_rows::durable_scope_line_count(
-            &crate::data_interface::staging::active_data_db(),
+            &aios_core::SUL_DB.clone(),
             parsed,
         )
         .await?;
