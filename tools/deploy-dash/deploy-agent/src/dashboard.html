@@ -16283,13 +16283,14 @@ function collabMemberName(members, index) {
 function validateCollabPlan(plan) {
 	const errors = [];
 	const members = plan && Array.isArray(plan.members) ? plan.members : [];
+	const rotating = !!(plan && plan.mode === "rotate");
 	if (!collabIdOk(String(plan && plan.group_id || "").trim())) errors.push({
 		rule: "group_id",
 		message: "组标识要以字母或数字开头，最长 32 个字符，只能含字母、数字、下划线和连字符"
 	});
-	if (members.length < 2) errors.push({
+	if (members.length < (rotating ? 1 : 2)) errors.push({
 		rule: "member_count",
-		message: "至少勾选 2 个成员"
+		message: rotating ? "至少需要 1 个成员" : "至少勾选 2 个成员"
 	});
 	const seenLoc = /* @__PURE__ */ new Map();
 	for (let i = 0; i < members.length; i++) {
@@ -16357,7 +16358,7 @@ function validateCollabPlan(plan) {
 			});
 		}
 	}
-	if (members.length && !members.some((m) => collabDbList(m && m.location_dbs).length > 0)) errors.push({
+	if (!rotating && members.length && !members.some((m) => collabDbList(m && m.location_dbs).length > 0)) errors.push({
 		rule: "no_owned",
 		message: "至少一个成员要有自有库，不能全组只收不发"
 	});
@@ -18956,6 +18957,7 @@ var useCollabStore = defineStore("collab", () => {
 		op: emptyOp()
 	});
 	let secrets = null;
+	let lastDeployPlan = null;
 	let replayTimers = [];
 	/** 重画的次数：视图读状态时依赖它 */
 	const paint = /* @__PURE__ */ ref(0);
@@ -19420,6 +19422,7 @@ var useCollabStore = defineStore("collab", () => {
 		s.result = null;
 		s.converge = null;
 		s.live = "正在下发…";
+		lastDeployPlan = plan;
 		if (s.draft) s.draft._plan = plan;
 		render();
 		let result = null;
@@ -19447,7 +19450,7 @@ var useCollabStore = defineStore("collab", () => {
 		await startDeploy(planFromDraft());
 	}
 	function retryFrom(act, memberKey) {
-		const plan = s.draft && s.draft._plan;
+		const plan = s.draft && s.draft._plan || lastDeployPlan;
 		if (!plan || !s.result || !secrets) {
 			rotate();
 			return;
@@ -19823,8 +19826,8 @@ var useCollabStore = defineStore("collab", () => {
 		s.busy = false;
 		return result;
 	}
-	async function rotate(skipConfirm) {
-		const plan = s.draft && s.draft._plan || statusPlan();
+	async function rotate(skipConfirm, explicitPlan) {
+		const plan = explicitPlan || s.draft && s.draft._plan || statusPlan();
 		if (!plan) return;
 		if (!skipConfirm) {
 			opOpenRotate();
@@ -19869,17 +19872,27 @@ var useCollabStore = defineStore("collab", () => {
 		const result = await runOpList(collabRemoveSteps(plan, memberKey), runPlan);
 		if (!result) return;
 		ui.toast(result.ok ? "已移出" : "移出没全部做成", result.ok ? "ok" : "bad");
-		if (result.ok && rotateAfter) {
-			await rotate(true);
-			return;
+		if (result.ok) {
+			s.draft = null;
+			lastDeployPlan = null;
+			if (rotateAfter) {
+				const rotatePlan = Object.assign({}, reduced, {
+					groupDoc: doc,
+					plannedRev: doc.rev
+				});
+				s.epoch += 1;
+				await refreshFleet();
+				await rotate(true, rotatePlan);
+				return;
+			}
+			ui.toast("建议轮换密钥。", "warn", {
+				actionLabel: "轮换密钥",
+				onAction: function() {
+					rotate();
+				},
+				sticky: true
+			});
 		}
-		if (result.ok) ui.toast("建议轮换密钥。", "warn", {
-			actionLabel: "轮换密钥",
-			onAction: function() {
-				rotate();
-			},
-			sticky: true
-		});
 		s.epoch += 1;
 		await refreshFleet();
 		if (s.stage === "status") refreshStatus();
@@ -19896,6 +19909,7 @@ var useCollabStore = defineStore("collab", () => {
 		if (!result) return;
 		ui.toast(result.ok ? "组已解散" : "解散没全部做成", result.ok ? "ok" : "bad");
 		secrets = null;
+		lastDeployPlan = null;
 		s.stage = "list";
 		s.memberOpen = "";
 		s.topoSel = "";
@@ -20149,6 +20163,7 @@ var useCollabStore = defineStore("collab", () => {
 			s.stage = "list";
 			s.draft = null;
 			secrets = null;
+			lastDeployPlan = null;
 			s.memberOpen = "";
 			s.topoSel = "";
 			render();

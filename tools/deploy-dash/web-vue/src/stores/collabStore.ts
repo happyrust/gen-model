@@ -152,6 +152,7 @@ export const useCollabStore = defineStore('collab', () => {
     brokerMsg: '', membersMetaSeq: 0, op: emptyOp()
   });
   let secrets: Loose = null;
+  let lastDeployPlan: Loose = null;
   let replayTimers: ReturnType<typeof setTimeout>[] = [];
   /** 重画的次数：视图读状态时依赖它 */
   const paint = ref(0);
@@ -530,6 +531,7 @@ export const useCollabStore = defineStore('collab', () => {
     s.result = null;
     s.converge = null;
     s.live = '正在下发…';
+    lastDeployPlan = plan;
     if (s.draft) s.draft._plan = plan;
     render();
     let result: Loose = null;
@@ -560,7 +562,7 @@ export const useCollabStore = defineStore('collab', () => {
   }
   // 旧的 collabRetryFrom(act, memberKey)
   function retryFrom(act: string, memberKey: string): void {
-    const plan = s.draft && s.draft._plan;
+    const plan = (s.draft && s.draft._plan) || lastDeployPlan;
     if (!plan || !s.result || !secrets) { rotate(); return; }
     const nextPlan = act === 'retry-broker' ? collabRetryPlan(plan, s.result) : collabRetryPlan(plan, s.result, memberKey);
     if (!nextPlan) { ui.toast('没有可以单独重试的那一步', 'warn'); return; }
@@ -849,8 +851,8 @@ export const useCollabStore = defineStore('collab', () => {
     return result;
   }
   // 旧的 collabRotate(skipConfirm)
-  async function rotate(skipConfirm?: boolean): Promise<void> {
-    const plan = (s.draft && s.draft._plan) || statusPlan();
+  async function rotate(skipConfirm?: boolean, explicitPlan?: Loose): Promise<void> {
+    const plan = explicitPlan || (s.draft && s.draft._plan) || statusPlan();
     if (!plan) return;
     if (!skipConfirm) { opOpenRotate(); return; }
     secrets = collabGenerateSecrets();
@@ -882,8 +884,18 @@ export const useCollabStore = defineStore('collab', () => {
     const result = await runOpList(collabRemoveSteps(plan, memberKey), runPlan);
     if (!result) return;
     ui.toast(result.ok ? '已移出' : '移出没全部做成', result.ok ? 'ok' : 'bad');
-    if (result.ok && rotateAfter) { await rotate(true); return; }
-    if (result.ok) ui.toast('建议轮换密钥。', 'warn', { actionLabel: '轮换密钥', onAction: function () { rotate(); }, sticky: true });
+    if (result.ok) {
+      s.draft = null;
+      lastDeployPlan = null;
+      if (rotateAfter) {
+        const rotatePlan = Object.assign({}, reduced, { groupDoc: doc, plannedRev: doc.rev });
+        s.epoch += 1;
+        await refreshFleet();
+        await rotate(true, rotatePlan);
+        return;
+      }
+      ui.toast('建议轮换密钥。', 'warn', { actionLabel: '轮换密钥', onAction: function () { rotate(); }, sticky: true });
+    }
     s.epoch += 1;
     await refreshFleet();
     if (s.stage === 'status') refreshStatus();
@@ -901,6 +913,7 @@ export const useCollabStore = defineStore('collab', () => {
     if (!result) return;
     ui.toast(result.ok ? '组已解散' : '解散没全部做成', result.ok ? 'ok' : 'bad');
     secrets = null;
+    lastDeployPlan = null;
     s.stage = 'list';
     s.memberOpen = '';
     s.topoSel = '';
@@ -1144,6 +1157,7 @@ export const useCollabStore = defineStore('collab', () => {
       s.stage = 'list';
       s.draft = null;
       secrets = null;
+      lastDeployPlan = null;
       s.memberOpen = '';
       s.topoSel = '';
       render();
