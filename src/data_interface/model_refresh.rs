@@ -343,6 +343,22 @@ impl ModelRefreshPolicy {
             "model.geometry.begin",
             format!("dbnum={dbnum} roots={roots:?}"),
         );
+        // 没带房间计算器来的调用方（页面按需生成、路由轮询、手工重生成）在持久档下这里冻一台交给生成 worker：
+        // 逐元素的归属在烘焙时并行算好、随回执带到写后台，写后台三道闸过了就只渲染（`room_carried`）。不冻的话
+        // 写后台落库时要一根一根回读网格重算（`room_recomputed`），而且是串行的——2026-12-01 实测最大的 SITE
+        // 每次重新生成这一段 3.4 到 4 s。冻不出来（常驻模型在建 / 房间关着）就是 `None`，照旧由写后台那一头处置；
+        // 写后台冻的那台代号与这一台不同时，它自己现算，结果不变。非持久档不在这里冻：那条路在下面按组冻
+        // （`TaskOrGroupRooms::Group`），同步发布时用。
+        let task_rooms = match task_rooms {
+            Some(rooms) => Some(rooms),
+            None if crate::options::store_mode().is_durable() => {
+                let _probe = crate::bench_probe::span("gen.freeze_rooms");
+                crate::fast_model::model_db_adapter::TaskRoomCalculator::freeze()
+                    .frozen()
+                    .cloned()
+            }
+            None => None,
+        };
         let generate_probe = crate::bench_probe::span("gen.generate_and_persist_roots");
         let persisted = service
             .generate_and_persist_roots(
@@ -978,6 +994,36 @@ mod tests {
         assert!(
             body.contains("crate::options::data_face().is_read_through()"),
             "写透只在读透形态下发生，判据必须是 data_face()"
+        );
+    }
+
+    /// 持久档下，没带房间计算器来的调用方（页面按需生成等）在生成之前冻一台交给生成 worker：归属在烘焙时并行算、
+    /// 随回执带到写后台。不冻的话写后台落库时逐根回读网格重算，而且是串行的。带了计算器来的（dbnum 任务）原样用它。
+    #[test]
+    fn callers_without_a_task_calculator_still_bake_room_edges_on_the_durable_store() {
+        let source = include_str!("model_refresh.rs").replace("\r\n", "\n");
+        let body = generate_roots_report_body(&source);
+        let generate = body
+            .find(".generate_and_persist_roots(")
+            .expect("generate_roots_report 调生成");
+        let before = &body[..generate];
+        let freeze = before
+            .find("TaskRoomCalculator::freeze()")
+            .expect("生成之前冻一台计算器");
+        let arms = &before[before[..freeze]
+            .rfind("let task_rooms = match task_rooms {")
+            .expect("只在调用方没带计算器时才冻")..];
+        assert!(
+            arms.contains("Some(rooms) => Some(rooms),"),
+            "任务带来的那台原样用（一任务一台）: {arms}"
+        );
+        assert!(
+            arms.contains("None if crate::options::store_mode().is_durable() =>"),
+            "只在持久档冻：非持久档由下面按组冻的那台管同步发布: {arms}"
+        );
+        assert!(
+            body[generate..].contains("task_rooms.clone(),"),
+            "冻好的那台交给生成"
         );
     }
 
