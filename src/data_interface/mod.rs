@@ -337,6 +337,9 @@ mod direct_window_replay_parity;
 #[cfg(test)]
 mod projection_removal_contract;
 
+/// 水位行（`dbnum_watermark`）的唯一业务写者与镜像作废凭据（增量架构 W2a，#453）。
+pub(crate) mod watermark_row;
+
 pub mod staging;
 
 /// 写语句的校验和估行。原来是 `staging/replay_safe.rs`，暂存窗口退役后搬出来。

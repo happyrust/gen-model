@@ -1248,6 +1248,13 @@ impl ModelMemoryStore {
         state.stamped_room_generations.clear();
     }
 
+    #[cfg(test)]
+    pub(crate) fn stamped_room_generation_for_test(&self, dbnum: u32) -> Option<String> {
+        self.read()
+            .get(&ScopeKey::Current)
+            .and_then(|state| state.stamped_room_generations.get(&dbnum).cloned())
+    }
+
     /// 本进程这一世写进 `dbnum` 那一格的代号（字典序）。重启 / 本库 ACK 整体作废之后为空。
     pub(crate) fn stray_generations_written(&self, dbnum: u32) -> Vec<String> {
         self.read()

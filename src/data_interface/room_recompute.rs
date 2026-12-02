@@ -1977,21 +1977,36 @@ async fn recompute_dbnum_room_edges_untracked(dbnum: u32) -> LibraryRoomRecomput
 /// 盖章（`Aligned`）并清空「按别代写过」的杂记，同时同步两层进程镜像（`DbnumState` 与逐出镜像）。
 /// 整库重算与欠账清扫定向重算共用这一个落库入口。
 async fn stamp_dbnum_room_generation(dbnum: u32, generation: &str, scope_label: &str) -> bool {
-    match aios_core::SUL_DB
-        .query(format!(
-            "UPSERT dbnum_watermark:{dbnum} SET dbnum = {dbnum}, model_room_generation = '{}', model_room_stray_generations = [];",
-            crate::data_interface::dbnum_state::escape_surql_str(generation)
-        ))
-        .await
-        .and_then(|response| response.check())
-    {
+    stamp_dbnum_room_generation_on(
+        &aios_core::SUL_DB,
+        crate::fast_model::model_memory_store::ModelMemoryStore::global(),
+        dbnum,
+        generation,
+        scope_label,
+    )
+    .await
+}
+
+/// [`stamp_dbnum_room_generation`] 的显式句柄版：语句渲染与镜像作废统一走 `watermark_row`。
+#[deny(unused_must_use)]
+pub(crate) async fn stamp_dbnum_room_generation_on(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    store: &crate::fast_model::model_memory_store::ModelMemoryStore,
+    dbnum: u32,
+    generation: &str,
+    scope_label: &str,
+) -> bool {
+    let (sql, due) =
+        crate::data_interface::watermark_row::render_room_generation_stamp(dbnum, generation)
+            .into_parts();
+    match db.query(sql).await.and_then(|response| response.check()) {
         Ok(_) => {
-            crate::data_interface::dbnum_state::DbnumState::invalidate_mirrored(dbnum);
-            crate::fast_model::model_memory_store::ModelMemoryStore::global()
-                .note_room_generation_stamped(dbnum, Some(generation));
+            due.committed(db);
+            store.note_room_generation_stamped(dbnum, Some(generation));
             true
         }
         Err(error) => {
+            due.abandoned();
             eprintln!(
                 "dbnum={dbnum} 房间边已{scope_label}重算，但对齐代号没盖上（下个任务会再欠一次）: {error:#}"
             );

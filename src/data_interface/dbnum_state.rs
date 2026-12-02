@@ -283,6 +283,122 @@ mod mirror {
             .filter(|entry| entry.facts.is_some())
             .count()
     }
+
+    #[cfg(test)]
+    pub(super) fn has_cached_facts(dbnum: u32) -> bool {
+        let state = state();
+        let Some(identity) = state.identity.as_ref() else {
+            return false;
+        };
+        state
+            .entries
+            .get(&(identity.clone(), dbnum))
+            .is_some_and(|entry| entry.facts.is_some())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod mirror_test_support {
+    use std::sync::{Mutex, MutexGuard};
+
+    use super::{StateRow, mirror};
+
+    /// 全进程水位镜像测试互斥锁，供 `dbnum_state` 与 `watermark_row` 等单测共用，避免并发互踩。
+    pub(crate) static MIRROR_TEST_GUARD: Mutex<()> = Mutex::new(());
+
+    /// 持锁并在 Drop 时自动关闭镜像，防止测试异常留下脏全局状态。
+    pub(crate) struct MirrorTestScope {
+        _guard: MutexGuard<'static, ()>,
+    }
+
+    impl MirrorTestScope {
+        pub(crate) fn enable(tag: &str) -> Self {
+            let guard = MIRROR_TEST_GUARD
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            mirror::disable();
+            mirror::enable(mirror::Identity {
+                endpoint: "127.0.0.1:8000".into(),
+                namespace: "test".into(),
+                database: tag.into(),
+                project: tag.into(),
+            });
+            Self { _guard: guard }
+        }
+
+        pub(crate) fn seed(&self, dbnum: u32, applied_sesno: i32, room_generation: Option<&str>) {
+            mirror::forget(dbnum);
+            if let mirror::Acquire::Load(ticket) = mirror::acquire(dbnum) {
+                let published = mirror::publish(
+                    ticket,
+                    mirror::Facts {
+                        row: Some(StateRow {
+                            dbnum: Some(dbnum),
+                            applied_sesno: Some(applied_sesno),
+                            model_room_generation: room_generation.map(ToOwned::to_owned),
+                            ..Default::default()
+                        }),
+                    },
+                );
+                assert!(published, "test mirror seed for dbnum={dbnum} must publish");
+            } else {
+                panic!("test mirror seed for dbnum={dbnum} expected Load");
+            }
+        }
+
+        pub(crate) fn is_cached(&self, dbnum: u32) -> bool {
+            mirror::has_cached_facts(dbnum)
+        }
+
+        /// 将刚从库里读回来的行装入镜像，并立刻按镜像命中路径读回 `DbnumState`，
+        /// 用于验证「写库 → 凭据作废旧镜像 → 回填后库行与镜像逐字段一致」。
+        pub(crate) fn reload_from_db_row_and_read(
+            &self,
+            dbnum: u32,
+            row: RawStateRowForTest,
+        ) -> Option<super::DbnumState> {
+            match mirror::acquire(dbnum) {
+                mirror::Acquire::Load(ticket) => {
+                    let published = mirror::publish(ticket, mirror::Facts { row: row.0 });
+                    assert!(
+                        published,
+                        "reload into invalidated mirror slot must publish"
+                    );
+                }
+                mirror::Acquire::Hit(_) => {
+                    panic!(
+                        "expected mirror slot for dbnum={dbnum} to be invalidated before reload"
+                    );
+                }
+                mirror::Acquire::Wait(_) | mirror::Acquire::Disabled => {
+                    panic!("mirror must be enabled and idle during test reload");
+                }
+            }
+            match mirror::acquire(dbnum) {
+                mirror::Acquire::Hit(facts) => facts
+                    .row
+                    .map(|cached| super::DbnumState::state_of(dbnum, cached)),
+                _ => panic!("mirror slot for dbnum={dbnum} must hit immediately after reload"),
+            }
+        }
+    }
+
+    pub(crate) struct RawStateRowForTest(Option<super::StateRow>);
+
+    pub(crate) async fn read_raw_row_on(
+        db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+        dbnum: u32,
+    ) -> anyhow::Result<RawStateRowForTest> {
+        Ok(RawStateRowForTest(
+            super::DbnumState::read_row(db, dbnum).await?,
+        ))
+    }
+
+    impl Drop for MirrorTestScope {
+        fn drop(&mut self) {
+            mirror::disable();
+        }
+    }
 }
 
 const INCREMENT_STATE_SCHEMA: &str = r#"
@@ -1872,24 +1988,37 @@ impl DbnumState {
     /// `increment_tail::render_watermark_advance`，那句注释写着「只渲染一处，
     /// 窗口与基线事务不可能漂移」——这个函数曾经是同一条 SQL 的第二份拷贝，
     /// 那句话在两者之间早就不成立了。现在它只是那一处的独立调用外壳。
+    #[deny(unused_must_use)]
     pub async fn advance_applied(
         dbnum: u32,
         end_sesno: i32,
         end_sesno_time: Option<&str>,
     ) -> anyhow::Result<()> {
-        let sql = crate::data_interface::increment_tail::render_watermark_advance(
+        let (sql, due) = crate::data_interface::watermark_row::render_watermark_advance(
             dbnum,
             end_sesno,
             end_sesno_time,
-        );
-        SUL_DB
+        )
+        .into_parts();
+        let outcome = SUL_DB
             .query(sql)
             .await
-            .map_err(|e| anyhow::anyhow!("推进应用水位失败 dbnum={}: {}", dbnum, e))?
-            .check()
-            .map_err(|e| anyhow::anyhow!("推进应用水位语句失败 dbnum={}: {}", dbnum, e))?;
-        Self::invalidate_mirrored(dbnum);
-        Ok(())
+            .map_err(|e| anyhow::anyhow!("推进应用水位失败 dbnum={}: {}", dbnum, e))
+            .and_then(|response| {
+                response
+                    .check()
+                    .map_err(|e| anyhow::anyhow!("推进应用水位语句失败 dbnum={}: {}", dbnum, e))
+            });
+        match outcome {
+            Ok(_) => {
+                due.committed(&SUL_DB);
+                Ok(())
+            }
+            Err(error) => {
+                due.abandoned();
+                Err(error)
+            }
+        }
     }
 }
 
@@ -1902,10 +2031,10 @@ fn render_duplicate_identity_block(dbnum: u32) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
 
-    static MIRROR_TEST_GUARD: Mutex<()> = Mutex::new(());
+    use super::mirror_test_support::MIRROR_TEST_GUARD;
 
     fn mirror_identity(database: &str) -> super::mirror::Identity {
         super::mirror::Identity {
