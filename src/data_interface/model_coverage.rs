@@ -921,8 +921,22 @@ async fn reconcile_published_root_stamps() -> CatalogueReconcile {
     .await
     {
         Ok(Ok(choice)) => Arc::new(choice),
-        Ok(Err(error)) => return unknown(format!("{error:#}")),
-        Err(error) => return unknown(format!("blocking task failed: {error}")),
+        Ok(Err(error)) => {
+            tracing::error!(
+                recorded_catalogues = ?recorded.keys().collect::<Vec<_>>(),
+                error = %format!("{error:#}"),
+                "目录版本核对失败：读不到当前 MDB 的目录文件选法"
+            );
+            return unknown(format!("{error:#}"));
+        }
+        Err(error) => {
+            tracing::error!(
+                recorded_catalogues = ?recorded.keys().collect::<Vec<_>>(),
+                error = %error,
+                "目录版本核对失败：读取目录文件选法的阻塞任务异常中止"
+            );
+            return unknown(format!("blocking task failed: {error}"));
+        }
     };
     let groups = group_libraries_by_catalogue_files(
         &libraries,
@@ -934,19 +948,108 @@ async fn reconcile_published_root_stamps() -> CatalogueReconcile {
         let part = reconcile_catalogue_group(choice.clone(), overrides, members).await;
         merged.absorb(part);
     }
-    merged.behind_out_of_scope = libraries_behind_outside_scope(&choice, &outside).await;
+    let (behind_out_of_scope, outside_unreadable) =
+        libraries_behind_outside_scope(&choice, &outside).await;
+    merged.behind_out_of_scope = behind_out_of_scope;
+    if !outside_unreadable.is_empty() {
+        merged.unreadable_dbnums.extend(outside_unreadable);
+        merged.unreadable = merged.unreadable_dbnums.len();
+    }
     merged
+}
+
+/// 归约域外设计库目录落后检查的阻塞任务结果：失败时打 `tracing::error!` 并将涉及的目录库
+/// 计入 `unreadable` 集合，不静默吞错也不假报域外库落后。
+fn resolve_outside_scope_join<E: std::fmt::Display>(
+    outside: &BTreeMap<u32, BTreeMap<u32, u32>>,
+    result: Result<Vec<u32>, E>,
+) -> (Vec<u32>, BTreeSet<u32>) {
+    match result {
+        Ok(behind) => (behind, BTreeSet::new()),
+        Err(error) => {
+            let outside_libraries: Vec<u32> = outside.keys().copied().collect();
+            let unreadable_catalogues: BTreeSet<u32> = outside
+                .values()
+                .flat_map(|stamps| stamps.keys().copied())
+                .collect();
+            tracing::error!(
+                outside_libraries = ?outside_libraries,
+                catalogues = ?unreadable_catalogues,
+                error = %error,
+                "目录版本核对：检查域外设计库目录落后的阻塞任务失败"
+            );
+            (Vec::new(), unreadable_catalogues)
+        }
+    }
+}
+
+/// 归约读取目录最新会话的阻塞任务结果：失败时打 `tracing::error!`，返回空最新表使全部
+/// `recorded` 目录库计入 `unreadable`，同时返回显式错误原因供回执上报。
+fn resolve_catalogue_latest_join<E: std::fmt::Display>(
+    recorded: &BTreeMap<u32, u32>,
+    result: Result<BTreeMap<u32, Option<u32>>, E>,
+) -> (BTreeMap<u32, Option<u32>>, Option<String>) {
+    match result {
+        Ok(latest) => (latest, None),
+        Err(error) => {
+            let catalogues: Vec<u32> = recorded.keys().copied().collect();
+            tracing::error!(
+                catalogues = ?catalogues,
+                error = %error,
+                "目录版本核对：读取目录库最新会话的阻塞任务失败，本组目录库全部记为 unreadable"
+            );
+            (
+                BTreeMap::new(),
+                Some(format!(
+                    "read latest catalogue versions blocking task failed: {error}"
+                )),
+            )
+        }
+    }
+}
+
+/// 归约收集过期目录窗口的阻塞任务结果：失败时打 `tracing::error!`，并为每个过期目录库
+/// 构造 `CatalogueWindowReport::failed`（`window: None`），确保下游 `cascade_stale_catalogue_windows`
+/// 将这些库按退化兜底排工而不是静默返回空列表漏排工。
+fn resolve_stale_windows_join<E: std::fmt::Display>(
+    span_meta: &[(u32, u32, u32)],
+    result: Result<Vec<StaleCatalogueWindow>, E>,
+) -> Vec<StaleCatalogueWindow> {
+    match result {
+        Ok(collected) => collected,
+        Err(error) => {
+            let catalogues: Vec<u32> = span_meta.iter().map(|&(dbnum, _, _)| dbnum).collect();
+            tracing::error!(
+                catalogues = ?catalogues,
+                error = %error,
+                "目录版本核对：收集过期目录窗口的阻塞任务失败，过期目录库将按退化兜底排工"
+            );
+            let reason = format!("collect stale catalogue windows blocking task failed: {error}");
+            span_meta
+                .iter()
+                .map(|&(dbnum, base, target)| StaleCatalogueWindow {
+                    report: crate::data_interface::cata_cascade_window::CatalogueWindowReport::failed(
+                        dbnum,
+                        base,
+                        target,
+                        reason.clone(),
+                    ),
+                    window: None,
+                })
+                .collect()
+        }
+    }
 }
 
 /// 域外（`watch_dbnums` 之外）的设计库里落款落在旧目录上的那些（GitHub #67）：只读它们生成真读的那几份
 /// 目录文件的头（GitHub #47 的选法，同一份文件只读一次），不收窗、不反查、不排工。读不到最新的目录库是未知，
-/// 不算落后。文件 I/O，阻塞任务里做。
+/// 不算落后。文件 I/O，阻塞任务里做；阻塞任务异常时返回涉及的目录库集合记入 `unreadable`。
 async fn libraries_behind_outside_scope(
     choice: &Arc<crate::fast_model::e3d_model_service::CatalogueFileChoice>,
     outside: &BTreeMap<u32, BTreeMap<u32, u32>>,
-) -> Vec<u32> {
+) -> (Vec<u32>, BTreeSet<u32>) {
     if outside.is_empty() {
-        return Vec::new();
+        return (Vec::new(), BTreeSet::new());
     }
     let files: BTreeMap<(u32, u32), PathBuf> = outside
         .iter()
@@ -960,8 +1063,8 @@ async fn libraries_behind_outside_scope(
             })
         })
         .collect();
-    let outside = outside.clone();
-    tokio::task::spawn_blocking(move || {
+    let outside_for_task = outside.clone();
+    let join_result = tokio::task::spawn_blocking(move || {
         use rayon::prelude::*;
 
         let unique_files: BTreeSet<(u32, PathBuf)> = files
@@ -979,13 +1082,13 @@ async fn libraries_behind_outside_scope(
                 ((catalogue, file), sesno)
             })
             .collect();
-        libraries_behind_any_catalogue(&outside, |library, catalogue| {
+        libraries_behind_any_catalogue(&outside_for_task, |library, catalogue| {
             let file = files.get(&(library, catalogue))?;
             latest_by_file.get(&(catalogue, file.clone())).copied().flatten()
         })
     })
-    .await
-    .unwrap_or_default()
+    .await;
+    resolve_outside_scope_join(outside, join_result)
 }
 
 /// 一组目录文件宇宙相同的设计库走一遍点名 → 收窗 → 反查排工（GitHub #47 之前这就是整个核对）。
@@ -1009,9 +1112,9 @@ async fn reconcile_catalogue_group(
             (dbnum, file)
         })
         .collect();
-    let latest = {
+    let (latest, latest_join_error) = {
         let files = files.clone();
-        tokio::task::spawn_blocking(move || {
+        let join_result = tokio::task::spawn_blocking(move || {
             use rayon::prelude::*;
             files
                 .into_par_iter()
@@ -1027,8 +1130,8 @@ async fn reconcile_catalogue_group(
                 })
                 .collect::<BTreeMap<u32, Option<u32>>>()
         })
-        .await
-        .unwrap_or_default()
+        .await;
+        resolve_catalogue_latest_join(&recorded, join_result)
     };
     let (stale, unreadable) =
         stale_catalogue_dbnums(&recorded, |dbnum| latest.get(&dbnum).copied().flatten());
@@ -1069,11 +1172,21 @@ async fn reconcile_catalogue_group(
             Some((dbnum, base, target, files.get(&dbnum).cloned().flatten()))
         })
         .collect();
-    let collected = tokio::task::spawn_blocking(move || collect_stale_catalogue_windows(&spans))
-        .await
-        .unwrap_or_default();
+    let span_meta: Vec<(u32, u32, u32)> = spans
+        .iter()
+        .map(|&(dbnum, base, target, _)| (dbnum, base, target))
+        .collect();
+    let collected = resolve_stale_windows_join(
+        &span_meta,
+        tokio::task::spawn_blocking(move || collect_stale_catalogue_windows(&spans)).await,
+    );
     // P3：反查 + 排工。窗口本体在这里用掉，回执留给 `/health`。
-    let cascade = cascade_stale_catalogue_windows(&collected, &overrides, &members).await;
+    let cascade = match latest_join_error {
+        Some(error) => Some(
+            crate::data_interface::reverse_reference::CatalogueCascadeReport::failed(error),
+        ),
+        None => cascade_stale_catalogue_windows(&collected, &overrides, &members).await,
+    };
     let windows = collected.into_iter().map(|item| item.report).collect();
     CatalogueReconcile {
         stale,
@@ -1890,6 +2003,10 @@ async fn cascade_stale_catalogue_windows(
             return Some(CatalogueCascadeReport::failed(format!("{error:#}")));
         }
         Err(error) => {
+            tracing::error!(
+                error = %error,
+                "目录版本核对：目录反向级联阻塞任务失败"
+            );
             return Some(CatalogueCascadeReport::failed(format!(
                 "reverse cascade task failed: {error}"
             )));
@@ -2162,12 +2279,31 @@ async fn latest_design_version(
     dbnum: u32,
 ) -> anyhow::Result<crate::data_interface::model_source::SourceVersion> {
     if !versions.contains_key(&dbnum) {
-        let version = tokio::task::spawn_blocking(move || {
+        let version = match tokio::task::spawn_blocking(move || {
             crate::data_interface::model_source::latest_source_version(dbnum)
         })
         .await
-        .ok()
-        .and_then(Result::ok);
+        {
+            Ok(Ok(version)) => Some(version),
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    dbnum,
+                    error = %format!("{error:#}"),
+                    "目录级联排工：读取设计库最新会话失败"
+                );
+                None
+            }
+            Err(join_error) => {
+                tracing::error!(
+                    dbnum,
+                    error = %join_error,
+                    "目录级联排工：读取设计库最新会话的阻塞任务失败"
+                );
+                return Err(anyhow::anyhow!(
+                    "read latest session blocking task failed for dbnum {dbnum}: {join_error}"
+                ));
+            }
+        };
         versions.insert(dbnum, version);
     }
     versions[&dbnum]
@@ -3194,5 +3330,118 @@ mod tests {
                 "{query} must use {expected_index} without table scan, got plan: {plan_text}"
             );
         }
+    }
+
+    /// 阻塞任务 JoinError 不得再用 `.unwrap_or_default()` 静默吞成空集合。
+    #[test]
+    fn no_spawn_blocking_silently_swallows_join_error_with_unwrap_or_default() {
+        let source = include_str!("model_coverage.rs").replace("\r\n", "\n");
+        let prod = source
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .expect("production half")
+            .0;
+        assert!(
+            !prod.contains(".await\n    .unwrap_or_default()")
+                && !prod.contains(".await\n        .unwrap_or_default()"),
+            "生产代码里仍有 spawn_blocking().await.unwrap_or_default() 静默吞掉 JoinError"
+        );
+    }
+
+    /// 读取目录最新会话的阻塞任务发生 JoinError 时，不得静默吞错：
+    /// 全部 recorded 目录库计入 unreadable，且返回显式错误原因供回执上报。
+    #[tokio::test]
+    async fn catalogue_latest_join_error_marks_all_recorded_unreadable_and_surfaces_error() {
+        let recorded = BTreeMap::from([(7351, 10), (7355, 20)]);
+
+        // 正常路径：无错误、正常检出过期库
+        let ok_res: Result<BTreeMap<u32, Option<u32>>, &str> =
+            Ok(BTreeMap::from([(7351, Some(12)), (7355, Some(20))]));
+        let (latest_ok, err_ok) = resolve_catalogue_latest_join(&recorded, ok_res);
+        assert_eq!(err_ok, None);
+        let (stale_ok, unreadable_ok) =
+            stale_catalogue_dbnums(&recorded, |db| latest_ok.get(&db).copied().flatten());
+        assert_eq!(stale_ok, vec![7351]);
+        assert_eq!(unreadable_ok, 0);
+
+        // 真实 JoinError（阻塞任务 panic）
+        let join_err = tokio::task::spawn_blocking(|| -> BTreeMap<u32, Option<u32>> {
+            panic!("simulated latest cata panic");
+        })
+        .await;
+        assert!(join_err.is_err());
+        let (latest_fail, err_fail) = resolve_catalogue_latest_join(&recorded, join_err);
+        assert!(latest_fail.is_empty());
+        let reason = err_fail.expect("JoinError 必须返回显式错误原因");
+        assert!(
+            reason.contains("read latest catalogue versions blocking task failed"),
+            "{reason}"
+        );
+        let (stale_fail, unreadable_fail) =
+            stale_catalogue_dbnums(&recorded, |db| latest_fail.get(&db).copied().flatten());
+        assert!(stale_fail.is_empty());
+        assert_eq!(unreadable_fail, 2, "全部 recorded 目录库都应记入 unreadable");
+    }
+
+    /// 收集过期目录窗口的阻塞任务发生 JoinError 时，不得静默返回空 Vec 导致漏排工：
+    /// 必须为每个过期库生成 failed 窗口报告（window=None），并经 split_catalogue_seeds 全部进入退化集合。
+    #[tokio::test]
+    async fn stale_windows_join_error_emits_failed_reports_and_degrades_every_stale_catalogue() {
+        let spans = vec![(7351, 10, 12), (7355, 20, 25)];
+        let join_err = tokio::task::spawn_blocking(|| -> Vec<StaleCatalogueWindow> {
+            panic!("simulated window collect panic");
+        })
+        .await;
+        assert!(join_err.is_err());
+
+        let collected = resolve_stale_windows_join(&spans, join_err);
+        assert_eq!(collected.len(), 2, "每个过期目录库都必须保留一条失败窗口");
+        for (item, &(dbnum, base, target)) in collected.iter().zip(&spans) {
+            assert!(item.window.is_none());
+            assert_eq!(item.report.dbnum, dbnum);
+            assert_eq!(item.report.base_sesno, base);
+            assert_eq!(item.report.target_sesno, target);
+            assert!(
+                item.report
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("collect stale catalogue windows blocking task failed")),
+                "{:?}",
+                item.report.error
+            );
+        }
+        let (seeds, degraded) = split_catalogue_seeds(&collected);
+        assert!(seeds.is_empty());
+        assert_eq!(
+            degraded.keys().copied().collect::<Vec<_>>(),
+            vec![7351, 7355],
+            "阻塞任务失败后，全部过期目录库必须走退化兜底排工而非静默丢失"
+        );
+    }
+
+    /// 域外设计库检查的阻塞任务发生 JoinError 时，不假报域外库落后，而是将涉及目录库记入 unreadable。
+    #[tokio::test]
+    async fn outside_scope_join_error_marks_catalogues_unreadable_instead_of_swallowing() {
+        let outside = BTreeMap::from([
+            (8001, BTreeMap::from([(7351, 10), (7355, 20)])),
+            (8002, BTreeMap::from([(7355, 18)])),
+        ]);
+
+        let ok_res: Result<Vec<u32>, &str> = Ok(vec![8001]);
+        let (behind_ok, unreadable_ok) = resolve_outside_scope_join(&outside, ok_res);
+        assert_eq!(behind_ok, vec![8001]);
+        assert!(unreadable_ok.is_empty());
+
+        let join_err = tokio::task::spawn_blocking(|| -> Vec<u32> {
+            panic!("simulated outside scope panic");
+        })
+        .await;
+        assert!(join_err.is_err());
+        let (behind_fail, unreadable_fail) = resolve_outside_scope_join(&outside, join_err);
+        assert!(behind_fail.is_empty(), "失败时不假报域外设计库落后");
+        assert_eq!(
+            unreadable_fail,
+            BTreeSet::from([7351, 7355]),
+            "涉及的目录库必须记入 unreadable 集合"
+        );
     }
 }

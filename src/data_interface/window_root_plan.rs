@@ -104,8 +104,9 @@ pub struct WindowImpact {
     pub touched: BTreeSet<RefnoEnum>,
     /// [`AffectedClosure::is_complete`]：有一条 owner 链读挂就是 `false`。
     pub closure_complete: bool,
-    /// 设计侧反查（P4）判不了的原因：`Some` = 这一窗的引用者集合**未知**，不是空
-    /// （`DesignReferenceCascade::degraded`）。开关关着时永远是 `None`。
+    /// 任一开启的级联（P4 设计引用 / C2 结构连接 / C8 电缆端点）判不完整的原因：
+    /// `Some` = 本窗对应级联的受影响集合**未知**，不是空（合并后带来源前缀并用 `"; "` 连接）。
+    /// 开关关着或全部正常时为 `None`。
     pub cascade_degraded: Option<String>,
     /// `plan_update` 连分类都做不了的候选数（`IncrementReport::unresolved`）。
     pub unresolved: usize,
@@ -136,9 +137,16 @@ impl WindowImpact {
             reasons.push(format!("unresolved={}", self.unresolved));
         }
         if let Some(reason) = &self.cascade_degraded {
-            reasons.push(format!(
-                "design-reference cascade could not answer: {reason}"
-            ));
+            if reason.contains("design-reference:")
+                || reason.contains("structural-connection:")
+                || reason.contains("cable-endpoint:")
+            {
+                reasons.push(format!("cascade could not answer: {reason}"));
+            } else {
+                reasons.push(format!(
+                    "design-reference cascade could not answer: {reason}"
+                ));
+            }
         }
         let limit = CREDENTIAL_ADVANCE_CANDIDATE_RATIO * self.index_keys as f64;
         let net_candidates = self.net_candidates();
@@ -158,6 +166,11 @@ impl WindowImpact {
             ));
         }
         (!reasons.is_empty()).then(|| reasons.join("; "))
+    }
+
+    /// 本窗闭包与已开启的级联是否完整可信、允许对未触及的持久根前移凭证。
+    pub fn can_advance_credential(&self) -> bool {
+        self.degraded_reason().is_none()
     }
 
     /// 比例护栏的分子：索引差分候选数减去只有戳跳了的候选数（[`Self::cache_stamp`]）。
@@ -828,6 +841,38 @@ fn lap(tick: &mut Instant) -> Duration {
     let elapsed = now.duration_since(*tick);
     *tick = now;
     elapsed
+}
+
+/// 提取 `std::thread::JoinHandle::join` 的 panic 载荷消息，避免 `.expect(...)` 掩盖原始 panic 信息。
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    match payload.downcast::<String>() {
+        Ok(msg) => *msg,
+        Err(payload) => match payload.downcast::<&'static str>() {
+            Ok(msg) => (*msg).to_string(),
+            Err(_) => "non-string panic payload".to_string(),
+        },
+    }
+}
+
+/// 将并行级联工作线程的 `join` 结果归约为 `(cascade, elapsed)`；若子线程 panic，则记录
+/// `tracing::error!` 并转化为带原因的退化态，避免整窗规划线程崩溃或丢失原始 panic 信息。
+fn resolve_cascade_thread_join<T>(
+    cascade_name: &str,
+    result: std::thread::Result<(T, Duration)>,
+    on_panic: impl FnOnce(String) -> T,
+) -> (T, Duration) {
+    match result {
+        Ok(pair) => pair,
+        Err(payload) => {
+            let msg = panic_payload_message(payload);
+            tracing::error!(
+                cascade = cascade_name,
+                error = %msg,
+                "级联计算线程 panic，本窗转为保守退化"
+            );
+            (on_panic(format!("worker panicked: {msg}")), Duration::ZERO)
+        }
+    }
 }
 
 /// 文件侧输入：只读两端 `DbSet`，不碰 SurrealDB。生产由
@@ -2031,9 +2076,13 @@ impl WindowRootSources {
                     (cascade, started.elapsed())
                 })
             });
-            // 开关关 = 对应 handle 为 None，直接 off()，不占线程。
+            // 开关关 = 对应 handle 为 None，直接 off()，不占线程；子线程 panic 安全转为退化态。
             let (structural_connection, structural_ms) = match structural {
-                Some(handle) => handle.join().expect("结构连接级联线程 panic"),
+                Some(handle) => resolve_cascade_thread_join(
+                    "structural-connection",
+                    handle.join(),
+                    crate::data_interface::structural_connection::StructuralConnectionCascade::degraded,
+                ),
                 None => (
                     crate::data_interface::structural_connection::StructuralConnectionCascade::off(
                     ),
@@ -2041,14 +2090,26 @@ impl WindowRootSources {
                 ),
             };
             let (cable_endpoint, cable_ms) = match cable {
-                Some(handle) => handle.join().expect("电缆端点级联线程 panic"),
+                Some(handle) => resolve_cascade_thread_join(
+                    "cable-endpoint",
+                    handle.join(),
+                    crate::data_interface::cable_endpoint::CableEndpointCascade::degraded,
+                ),
                 None => (
                     crate::data_interface::cable_endpoint::CableEndpointCascade::off(),
                     Duration::ZERO,
                 ),
             };
             let (design_reference, design_ref_ms) = match design {
-                Some(handle) => handle.join().expect("设计引用级联线程 panic"),
+                Some(handle) => resolve_cascade_thread_join(
+                    "design-reference",
+                    handle.join(),
+                    |reason| crate::data_interface::reverse_reference::DesignReferenceCascade {
+                        enabled: true,
+                        degraded: Some(reason),
+                        ..Default::default()
+                    },
+                ),
                 None => (
                     crate::data_interface::reverse_reference::DesignReferenceCascade::off(),
                     Duration::ZERO,
@@ -2101,11 +2162,21 @@ impl WindowRootSources {
         // 这两格与 `cascade_degraded` 是两件事：那一位说「整窗退化了」，这两格说
         // 「退化是因为几个成员读不动」。
         {
-            let unresolved_members = design_dbs.iter().filter(|db| db.sesno.is_none()).count();
-            timings.unreadable_members = unresolved_members
+            let mut unreadable_member_dbs: BTreeSet<u32> = design_dbs
+                .iter()
+                .filter(|db| db.sesno.is_none())
+                .map(|db| db.dbnum)
+                .collect();
+            unreadable_member_dbs.extend(cable_endpoint.foreign.unreadable_members.keys().copied());
+            timings.unreadable_members = unreadable_member_dbs.len()
                 + structural_connection.unreadable_sources
-                + cable_endpoint.query_failures;
-            timings.unreadable_dbs = design_reference.unreadable_dbs.len();
+                + cable_endpoint.query_failures
+                + cable_endpoint.foreign.query_failures
+                + usize::from(cable_endpoint.engine_unavailable);
+            let mut unreadable_dbs: BTreeSet<u32> =
+                design_reference.unreadable_dbs.keys().copied().collect();
+            unreadable_dbs.extend(cable_endpoint.foreign.unreadable_members.keys().copied());
+            timings.unreadable_dbs = unreadable_dbs.len();
         }
         timings.cascades = lap(&mut tick);
         // 覆盖账（计划 D3）：被删单元的 S 端属主链在这里取——两端 `DbSet` 都在手，之后只剩纯比对。
@@ -2316,6 +2387,30 @@ impl WindowRootSources {
         )
     }
 
+    /// 合并三条开启的级联（P4 设计引用 / C2 结构连接 / C8 电缆端点）的退化/不可读原因（GitHub #159）。
+    ///
+    /// 任一开启的级联发生源不可读、开库失败、查询失败或工作线程 panic，都会以明确来源前缀
+    /// （`design-reference: ...` / `structural-connection: ...` / `cable-endpoint: ...`）拼接返回，
+    /// 使 [`WindowImpact::can_advance_credential`] 返回 `false` 并触发整窗保守退化；
+    /// 开关关闭或全部正常时返回 `None`（无假阳性）。
+    pub(crate) fn cascade_degraded(&self) -> Option<String> {
+        let mut reasons = Vec::new();
+        if self.design_reference.enabled {
+            if let Some(reason) = &self.design_reference.degraded {
+                if !reason.is_empty() {
+                    reasons.push(format!("design-reference: {reason}"));
+                }
+            }
+        }
+        if let Some(reason) = self.structural_connection.degraded_reason() {
+            reasons.push(format!("structural-connection: {reason}"));
+        }
+        if let Some(reason) = self.cable_endpoint.degraded_reason() {
+            reasons.push(format!("cable-endpoint: {reason}"));
+        }
+        (!reasons.is_empty()).then(|| reasons.join("; "))
+    }
+
     /// `roots_S ∪ roots_T` 里哪些根被这一窗波及（`UpdatePlan::touches_roots` 的判据），
     /// 连同护栏要看的三个数。
     pub fn impact(&self, roots_s: &[PersistedRoot]) -> WindowImpact {
@@ -2330,7 +2425,7 @@ impl WindowRootSources {
         WindowImpact {
             touched,
             closure_complete: self.closure.is_complete(),
-            cascade_degraded: self.design_reference.degraded.clone(),
+            cascade_degraded: self.cascade_degraded(),
             unresolved: self.plan.report.unresolved.len(),
             candidates: self.plan.report.candidates,
             cache_stamp: self.plan.report.cache_stamp,
@@ -2637,10 +2732,17 @@ pub(crate) async fn build_model_update_plan_from_window(
         let (base, target) = std::thread::scope(|scope| {
             let base_handle = scope.spawn(|| service.build_set(dbnum, Some(base_sesno)));
             let target_handle = scope.spawn(|| service.build_set(dbnum, Some(target_sesno)));
-            (
-                base_handle.join().expect("base DbSet 构建线程 panic"),
-                target_handle.join().expect("target DbSet 构建线程 panic"),
-            )
+            let base = base_handle.join().unwrap_or_else(|payload| {
+                let msg = panic_payload_message(payload);
+                tracing::error!(dbnum, base_sesno, error = %msg, "base DbSet 构建线程 panic");
+                Err(anyhow::anyhow!("base DbSet 构建线程 panic: {msg}"))
+            });
+            let target = target_handle.join().unwrap_or_else(|payload| {
+                let msg = panic_payload_message(payload);
+                tracing::error!(dbnum, target_sesno, error = %msg, "target DbSet 构建线程 panic");
+                Err(anyhow::anyhow!("target DbSet 构建线程 panic: {msg}"))
+            });
+            (base, target)
         });
         let base = base?;
         let target = target?;
@@ -4701,6 +4803,208 @@ mod tests {
         ] {
             assert!(planner.contains(producer), "{producer}");
         }
+    }
+
+    /// GitHub #159 残留：结构连接（C2）与电缆端点（C8）开启后发生源不可读、开库失败或查询失败时，
+    /// 必须统一合并进 `WindowImpact.cascade_degraded` 并带清晰来源前缀，阻断凭证前移并触发整窗保守退化；
+    /// 正常无失败、仅存在悬空引用/无表等非错误计数、或开关关闭时不得产生假阳性退化。
+    #[test]
+    fn cascade_failures_propagate_to_window_impact_without_false_positives() {
+        let roots_s = vec![persisted(10, "EQUI"), persisted(20, "FRMW")];
+        let roots_t = vec![
+            root(10, "EQUI", GenerationRootKind::DeliveryUnit),
+            root(20, "FRMW", GenerationRootKind::Normal),
+        ];
+        let make_sources = || WindowRootSources {
+            base_sesno: 1,
+            target_sesno: 2,
+            roots_s: roots_s.clone(),
+            roots_t: roots_t.clone(),
+            plan: UpdatePlan {
+                regenerate: BTreeSet::new(),
+                remove: BTreeSet::new(),
+                regenerate_derived: BTreeSet::new(),
+                derived_stale: BTreeSet::new(),
+                regenerate_marks: BTreeSet::new(),
+                remove_marks: BTreeSet::new(),
+                ledger: ChangeLedger::new(),
+                full_rebuild: None,
+                foreign_targets: Vec::new(),
+                touched_cable_anchors: Vec::new(),
+                report: Default::default(),
+            },
+            closure: AffectedClosure {
+                refnos: BTreeSet::from([(24384, 10)]),
+                unreadable: Vec::new(),
+            },
+            index_keys: 100,
+            xgeometry_observed: 0,
+            xgeometry_unreadable: 0,
+            nested_roots: 0,
+            duplicate_coverage_elements: 0,
+            structural_connection: Default::default(),
+            cable_endpoint: Default::default(),
+            design_reference: Default::default(),
+            changes: Default::default(),
+            timings: Default::default(),
+            rigid: Default::default(),
+            removed_units: Vec::new(),
+        };
+
+        // 1. 开关关闭时即使计数器非零也不产生假阳性
+        let mut all_off = make_sources();
+        all_off.structural_connection.enabled = false;
+        all_off.structural_connection.unreadable_sources = 3;
+        all_off.cable_endpoint.enabled = false;
+        all_off.cable_endpoint.query_failures = 2;
+        all_off.cable_endpoint.engine_unavailable = true;
+        all_off
+            .cable_endpoint
+            .foreign
+            .unreadable_members
+            .insert(250164, "locked".into());
+        all_off.design_reference.enabled = false;
+        all_off.design_reference.degraded = Some("ignored when off".into());
+        let off_impact = all_off.impact(&roots_s);
+        assert_eq!(off_impact.cascade_degraded, None);
+        assert_eq!(off_impact.degraded_reason(), None);
+        assert!(off_impact.can_advance_credential());
+
+        // 2. 三条级联全开但无真正读/查失败（含正常悬空对端、无表、无根引用者）→ 不得假阳性退化
+        let mut clean = make_sources();
+        clean.structural_connection.enabled = true;
+        clean.structural_connection.sources_read = 5;
+        clean.structural_connection.backref_unreadable = 2;
+        clean.structural_connection.backref_mismatch = 1;
+        clean.structural_connection.far_end_without_root = 1;
+        clean.cable_endpoint.enabled = true;
+        clean.cable_endpoint.tables_present = 0;
+        clean.cable_endpoint.referrer_without_root = 3;
+        clean.design_reference.enabled = true;
+        let clean_impact = clean.impact(&roots_s);
+        assert_eq!(clean_impact.cascade_degraded, None);
+        assert_eq!(clean_impact.degraded_reason(), None);
+        assert!(clean_impact.can_advance_credential());
+        let clean_plan = plan_window_roots(&roots_t, &roots_s, &clean_impact);
+        assert_eq!(clean_plan.advance, vec![r(20)]);
+
+        // 3. 结构连接开启且 unreadable_sources > 0 → 退化且阻断凭证前移
+        let mut c2_fail = make_sources();
+        c2_fail.structural_connection.enabled = true;
+        c2_fail.structural_connection.unreadable_sources = 2;
+        let c2_impact = c2_fail.impact(&roots_s);
+        let c2_reason = c2_impact
+            .cascade_degraded
+            .as_deref()
+            .expect("结构连接读源失败必须传播到 cascade_degraded");
+        assert!(
+            c2_reason.contains("structural-connection:") && c2_reason.contains("2"),
+            "{c2_reason}"
+        );
+        assert!(c2_impact.degraded_reason().is_some());
+        assert!(!c2_impact.can_advance_credential());
+        let c2_plan = plan_window_roots(&roots_t, &roots_s, &c2_impact);
+        assert!(c2_plan.advance.is_empty(), "退化窗不得前移凭证");
+        assert_eq!(c2_plan.regen.len(), 2, "退化窗全部持久根必须重算");
+
+        // 4. 电缆端点开启且同库 query_failures > 0 → 退化
+        let mut c8_query_fail = make_sources();
+        c8_query_fail.cable_endpoint.enabled = true;
+        c8_query_fail.cable_endpoint.query_failures = 1;
+        let c8_q_impact = c8_query_fail.impact(&roots_s);
+        let c8_q_reason = c8_q_impact
+            .cascade_degraded
+            .as_deref()
+            .expect("电缆端点查询失败必须传播到 cascade_degraded");
+        assert!(
+            c8_q_reason.contains("cable-endpoint:") && c8_q_reason.contains("1"),
+            "{c8_q_reason}"
+        );
+        assert!(c8_q_impact.degraded_reason().is_some());
+        assert!(!c8_q_impact.can_advance_credential());
+
+        // 5. 电缆端点开启且 engine_unavailable / 跨库 query_failures / 跨库 unreadable_members → 退化
+        let mut c8_open_fail = make_sources();
+        c8_open_fail.cable_endpoint.enabled = true;
+        c8_open_fail.cable_endpoint.engine_unavailable = true;
+        let c8_open_impact = c8_open_fail.impact(&roots_s);
+        assert!(
+            c8_open_impact
+                .cascade_degraded
+                .as_deref()
+                .is_some_and(|s| s.contains("cable-endpoint:"))
+        );
+        assert!(!c8_open_impact.can_advance_credential());
+
+        let mut c8_foreign_fail = make_sources();
+        c8_foreign_fail.cable_endpoint.enabled = true;
+        c8_foreign_fail.cable_endpoint.foreign.query_failures = 2;
+        c8_foreign_fail
+            .cable_endpoint
+            .foreign
+            .unreadable_members
+            .insert(250164, "locked".into());
+        let c8_f_impact = c8_foreign_fail.impact(&roots_s);
+        let c8_f_reason = c8_f_impact
+            .cascade_degraded
+            .as_deref()
+            .expect("跨库电缆成员不可读或点查失败必须传播到 cascade_degraded");
+        assert!(
+            c8_f_reason.contains("cable-endpoint:") && c8_f_reason.contains("250164"),
+            "{c8_f_reason}"
+        );
+        assert!(c8_f_impact.degraded_reason().is_some());
+        assert!(!c8_f_impact.can_advance_credential());
+
+        // 6. 三条级联同时失败 → 带清晰前缀并以 `; ` 连接
+        let mut all_fail = make_sources();
+        all_fail.design_reference.enabled = true;
+        all_fail.design_reference.degraded = Some("MDB 设计成员 [7205] 打不开".into());
+        all_fail.structural_connection.enabled = true;
+        all_fail.structural_connection.unreadable_sources = 1;
+        all_fail.cable_endpoint.enabled = true;
+        all_fail.cable_endpoint.query_failures = 3;
+        let all_fail_impact = all_fail.impact(&roots_s);
+        assert!(!all_fail_impact.can_advance_credential());
+        let combined = all_fail_impact
+            .cascade_degraded
+            .expect("三条级联失败必须合并");
+        assert!(
+            combined.contains("design-reference: MDB 设计成员 [7205] 打不开")
+                && combined.contains("structural-connection:")
+                && combined.contains("cable-endpoint:")
+                && combined.contains("; "),
+            "{combined}"
+        );
+    }
+
+    /// 级联工作线程 panic 时不向外传播崩溃，而是保留原始 panic 文案并转化为退化态。
+    #[test]
+    fn cascade_thread_panic_converts_to_degraded_without_panicking() {
+        let (structural, elapsed) = std::thread::scope(|scope| {
+            let handle = scope.spawn(
+                || -> (
+                    crate::data_interface::structural_connection::StructuralConnectionCascade,
+                    Duration,
+                ) {
+                    panic!("simulated structural boom");
+                },
+            );
+            resolve_cascade_thread_join(
+                "structural-connection",
+                handle.join(),
+                crate::data_interface::structural_connection::StructuralConnectionCascade::degraded,
+            )
+        });
+        assert_eq!(elapsed, Duration::ZERO);
+        assert!(structural.enabled);
+        let reason = structural
+            .degraded_reason()
+            .expect("panic 必须转为退化原因");
+        assert!(
+            reason.contains("worker panicked: simulated structural boom"),
+            "{reason}"
+        );
     }
 
     /// ADR-080 实施约束 9 的守卫：`model_unit_level_publish` 关着时行为必须**逐位**等于今天——计划上没有基线、
