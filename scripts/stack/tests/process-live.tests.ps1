@@ -88,18 +88,33 @@ enabled = false
         $childPid = [int]$kids[0].ProcessId
         $ticks = Get-ProcTicks $kids[0]
 
-        $r = Send-ConsoleCtrl $liveCfg $childPid $ticks @($childPid)
+        # #467：先热身缓存当前 PowerShell 版本的 C# 辅助程序集，避免首次 csc.exe 编译叠加查杀占掉 40 秒超时预算。
+        $warmDir = if ($liveCfg.PrivateTemp) { $liveCfg.TmpDir } else { [System.IO.Path]::GetTempPath() }
+        New-Dir $warmDir
+        [void](Ensure-StackCtrlAssembly $warmDir)
+
+        function Invoke-CtrlRetry($CfgArg, [int]$PidArg, [string]$TicksArg, [int[]]$AllowedArg) {
+            $res = $null
+            for ($attempt = 0; $attempt -lt 3; $attempt++) {
+                $res = Send-ConsoleCtrl $CfgArg $PidArg $TicksArg $AllowedArg
+                if ($res.Why -notmatch '发信号的小进程 40 秒没有结束') { return $res }
+                Write-Host "    [process-live retry $($attempt + 1)] $($res.Why)"
+            }
+            return $res
+        }
+
+        $r = Invoke-CtrlRetry $liveCfg $childPid $ticks @($childPid)
         Assert-True (-not $r.Sent) '名单里没有它上面的 cmd：不发'
         Assert-Match $r.Why "还有别的进程（进程号 $($parent.Id)）" '说出控制台上还有谁'
         Start-Sleep -Milliseconds 500
         Assert-True ($null -ne (Get-ProcInfo $childPid)) 'ping 还在'
 
-        $r = Send-ConsoleCtrl $liveCfg $childPid '630000000000000000' @($childPid, $parent.Id)
+        $r = Invoke-CtrlRetry $liveCfg $childPid '630000000000000000' @($childPid, $parent.Id)
         Assert-True (-not $r.Sent) '启动时间对不上：不发'
         Assert-Match $r.Why '已经不在了，或者这个进程号换了主人' '说的是进程换了主人'
         Assert-True ($null -ne (Get-ProcInfo $childPid)) 'ping 还在'
 
-        $r = Send-ConsoleCtrl $liveCfg $childPid $ticks @($childPid, $parent.Id)
+        $r = Invoke-CtrlRetry $liveCfg $childPid $ticks @($childPid, $parent.Id)
         Assert-True $r.Sent "名单全了：发出去了（$($r.Why)）"
         $deadline = (Get-Date).AddSeconds(15)
         while ($null -ne (Get-ProcInfo $childPid) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
@@ -107,7 +122,7 @@ enabled = false
         [void]$parent.WaitForExit(5000)
         Assert-True $parent.HasExited '它上面的 cmd 也退了'
 
-        $r = Send-ConsoleCtrl $liveCfg $childPid $ticks @($childPid, $parent.Id)
+        $r = Invoke-CtrlRetry $liveCfg $childPid $ticks @($childPid, $parent.Id)
         Assert-True (-not $r.Sent) '进程已经不在：不发'
     } finally {
         if ($childPid -gt 0) {
