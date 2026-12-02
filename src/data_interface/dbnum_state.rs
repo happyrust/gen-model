@@ -771,6 +771,14 @@ fn resolve_initializing_applied(
     }
 }
 
+pub(crate) fn effective_applied_sesno(
+    dbnum: u32,
+    applied_sesno: Option<i32>,
+    sesno: Option<i32>,
+) -> i32 {
+    resolve_dbnum_applied(dbnum, Some((applied_sesno, sesno))).unwrap_or_default()
+}
+
 fn resolve_dbnum_applied(dbnum: u32, dedicated: Option<(Option<i32>, Option<i32>)>) -> Option<i32> {
     // 「这个库正在被写」的来源是任务注册表（ADR-071 S5，d-300），不再是发布 run：任务在跑时
     // 只认专用行的 `applied_sesno`，不拿旧 `sesno` 列里半截基线的值当应用水位。

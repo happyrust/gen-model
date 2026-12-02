@@ -1586,8 +1586,25 @@ fn t4_whole_library_retry_limit_step_726_updates_fail_roots_atomically_while_dow
         .expect("steps 中找不到 to=726");
     assert_eq!(step_726["clear_fail_injection"].as_bool(), Some(true));
     assert_eq!(step_726["push_while_down"].as_bool(), Some(true));
+    assert_ne!(step_726.get("hold_primary").and_then(Value::as_bool), Some(true));
 
     let source = include_str!("main.rs");
+    let defer_guard = source
+        .split_once("let defer_fail_roots =")
+        .and_then(|(_, rest)| rest.split_once("for sql in &step.seed"))
+        .expect("defer_fail_roots 守卫段还在")
+        .0;
+    let guard_at = defer_guard
+        .find("if !defer_fail_roots")
+        .expect("!defer_fail_roots 条件");
+    let restart_at = defer_guard
+        .find("service.restart_with_fail_roots(")
+        .expect("restart_with_fail_roots 调用");
+    assert!(
+        guard_at < restart_at,
+        "push_while_down 必须由 !defer_fail_roots 挡住预重启:\n{defer_guard}"
+    );
+
     let branch = source
         .split_once("if step.push_while_down {")
         .and_then(|(_, rest)| rest.split_once("} else {"))
