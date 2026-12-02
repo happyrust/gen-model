@@ -458,7 +458,9 @@ mod tests {
         let noted = lookup
             .find("crate::fast_model::model_idle_release::note_generation_use();")
             .expect("取生成输入先记一笔");
-        let cached = lookup.find(".get_touch(&key)").expect("查缓存");
+        let cached = lookup
+            .find("lookup_current_cached(cache, &key,")
+            .expect("查缓存");
         assert!(noted < cached, "{lookup}");
 
         let this = include_str!("model_idle_release.rs").replace("\r\n", "\n");
