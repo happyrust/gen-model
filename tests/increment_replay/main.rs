@@ -23,6 +23,7 @@
 mod assertions;
 mod case;
 mod harness;
+mod seed_cache;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -42,9 +43,10 @@ use crate::case::{
     known_red_allowed, load_cases, unknown_keys, watch_list,
 };
 use crate::harness::{
-    Env, RoomRow, RoomTables, Service, data_batch_still_closing_from_tasks, derive_config,
-    environment, free_port, is_meta_db_type, record_step_applied, repo, run_fixture_tool,
-    source_args,
+    Env, RoomRow, RoomTables, Service, data_batch_still_closing_from_tasks,
+    default_poll_env_enabled, derive_config, effective_service_env, environment,
+    fast_poll_allowed_for_case, free_port, is_meta_db_type, record_step_applied, repo,
+    run_fixture_tool, source_args,
 };
 
 /// `rooms_equal_fresh_init` 的一笔待办：哪一步之后记下的（主库的会话、各伙伴库当时所在的会话），和当时的三张房间表。
@@ -112,6 +114,8 @@ fn run_case(env: &Env, case: &Case) {
     ]);
     let report = run_fixture_tool(&env.fixture_exe, &init);
     eprintln!("  replay-init → {report}");
+    let mut companion_paths: Vec<(u32, String, u32, bool, PathBuf)> =
+        Vec::with_capacity(case.companions.len());
     for companion in &case.companions {
         let path = clear_for_replay_init(&env.project_root, &companion.db_file);
         let mut args = vec!["replay-init".to_string()];
@@ -124,14 +128,22 @@ fn run_case(env: &Env, case: &Case) {
         ]);
         let report = run_fixture_tool(&env.fixture_exe, &args);
         eprintln!("  replay-init 伙伴库 {} → {report}", companion.dbnum);
+        companion_paths.push((
+            companion.dbnum,
+            companion.db_file.clone(),
+            companion.start,
+            companion.non_desi,
+            path,
+        ));
     }
 
-    // 2. 起服务，等初始化到 S。
+    // 2. 起服务，等初始化到 S（命中起点快照时跳过冷初始化）。
     let port = free_port();
     let surreal_port = free_port();
+    let derived_config_path = run_dir.join("DbOption.toml");
     derive_config(
         &env.base_config,
-        &run_dir.join("DbOption.toml"),
+        &derived_config_path,
         &env.project_root,
         port,
         surreal_port,
@@ -145,17 +157,72 @@ fn run_case(env: &Env, case: &Case) {
             case.name, case.config_overrides
         );
     }
-    let mut service = Service::start(env, &run_dir, port, surreal_port, &case.service_env);
-    let started = Instant::now();
-    while service.get("health").is_none() {
-        service.assert_alive("startup");
-        assert!(
-            started.elapsed() < Duration::from_secs(180),
-            "180 s 内 /health 没有起来；日志 {}",
-            service.stdout_path.display()
-        );
-        std::thread::sleep(Duration::from_millis(1000));
+
+    let poll_requested = default_poll_env_enabled();
+    let poll_allowed = fast_poll_allowed_for_case(case);
+    let fast_poll_effective = poll_requested && poll_allowed;
+    let startup_cal_equip = seed_cache::startup_cal_equip_enabled();
+    let service_env = effective_service_env(case, poll_requested, startup_cal_equip);
+    eprintln!(
+        "  [replay-opts] seed_cache={} (env={}, case={}) fast_poll={} (env={}, case_allowed={}) startup_cal_equip={}",
+        seed_cache::enabled() && seed_cache::is_case_structurally_cacheable(case),
+        seed_cache::enabled(),
+        seed_cache::is_case_structurally_cacheable(case),
+        fast_poll_effective,
+        poll_requested,
+        poll_allowed,
+        startup_cal_equip,
+    );
+
+    let cache_dir = seed_cache::cache_root(&repo());
+    let mut seed_key: Option<String> = None;
+    let mut seed_hit = false;
+    if seed_cache::is_case_cacheable(case) {
+        match fs::read_to_string(&derived_config_path) {
+            Ok(derived_text) => {
+                let mut work_files: Vec<(u32, &str, u32, bool, &Path)> =
+                    Vec::with_capacity(1 + companion_paths.len());
+                work_files.push((
+                    case.dbnum,
+                    case.db_file.as_str(),
+                    case.start,
+                    false,
+                    work.as_path(),
+                ));
+                for (dbnum, db_file, start, non_desi, path) in &companion_paths {
+                    work_files.push((*dbnum, db_file.as_str(), *start, *non_desi, path.as_path()));
+                }
+                match seed_cache::compute_seed_key(
+                    case,
+                    &env.project_root,
+                    &work_files,
+                    &derived_text,
+                    &repo().join("resource/surreal"),
+                    &env.server_exe,
+                    &env.surreal_exe,
+                ) {
+                    Ok(key) => {
+                        seed_hit = seed_cache::restore_seed(&cache_dir, &key, &run_dir);
+                        if seed_hit {
+                            eprintln!("  [seed-cache] 命中起点快照 key={key}");
+                        }
+                        seed_key = Some(key);
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "  [seed-cache] 计算起点指纹失败（跳过缓存直接冷启动）：{err}"
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("  [seed-cache] 读取派生配置失败（跳过缓存直接冷启动）：{err}");
+            }
+        }
     }
+
+    let mut service = Service::start(env, &run_dir, port, surreal_port, &service_env);
+    service.wait_for_health("startup", "180 s 内 /health 没有起来");
     service.wait_in_sync(case.dbnum, case.start, Duration::from_secs(600), "init");
     for companion in &case.companions {
         if companion.non_desi {
@@ -171,6 +238,20 @@ fn run_case(env: &Env, case: &Case) {
             Duration::from_secs(600),
             &format!("init 伙伴库 {}", companion.dbnum),
         );
+    }
+    if let Some(key) = &seed_key
+        && !seed_hit
+    {
+        service.wait_startup_settled(Duration::from_secs(600), "seed-cache");
+        service.shutdown_for_snapshot();
+        match seed_cache::save_seed(&cache_dir, key, &run_dir) {
+            Ok(()) => eprintln!("  [seed-cache] 已保存起点快照 key={key}"),
+            Err(err) => eprintln!("  [seed-cache] 保存起点快照失败（跳过缓存继续）：{err}"),
+        }
+        service.resume_after_snapshot("seed-cache");
+        service.wait_startup_settled(Duration::from_secs(180), "seed-cache-resume");
+    } else if seed_hit {
+        service.wait_startup_settled(Duration::from_secs(180), "seed-cache-hit");
     }
     // 前置状态（`seed`）：只在这里造得了的东西——库级目录落款只有真跑过整库生成才会写，
     // 而「落后」要一个钉在旧会话上的落款。写在 init 断言之前，断言块就在同一拍里等对账。
@@ -585,17 +666,13 @@ fn assert_rooms_equal_fresh_init(env: &Env, case: &Case, run_dir: &Path, check: 
         case.project.as_ref(),
         &case.config_overrides,
     );
-    let mut service = Service::start(env, &fresh_dir, port, surreal_port, &case.service_env);
-    let started = Instant::now();
-    while service.get("health").is_none() {
-        service.assert_alive(&what);
-        assert!(
-            started.elapsed() < Duration::from_secs(180),
-            "[{what}] 180 s 内 /health 没有起来；日志 {}",
-            service.stdout_path.display()
-        );
-        std::thread::sleep(Duration::from_millis(1000));
-    }
+    let service_env = effective_service_env(
+        case,
+        default_poll_env_enabled(),
+        seed_cache::startup_cal_equip_enabled(),
+    );
+    let mut service = Service::start(env, &fresh_dir, port, surreal_port, &service_env);
+    service.wait_for_health(&what, "180 s 内 /health 没有起来");
     service.wait_in_sync(case.dbnum, check.to, Duration::from_secs(600), &what);
     for companion in &case.companions {
         service.wait_in_sync(

@@ -241,7 +241,8 @@ try {
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.UseShellExecute = $false
-    foreach ($name in @($psi.Environment.Keys | Where-Object { $_ -like 'AIOS_REPLAY_*' })) { [void]$psi.Environment.Remove($name) }
+    $keepReplayVars = @('AIOS_REPLAY_SEED_CACHE', 'AIOS_REPLAY_SEED_DIR', 'AIOS_REPLAY_SEED_MAX_ENTRIES', 'AIOS_REPLAY_DEFAULT_POLL', 'AIOS_REPLAY_WATCH_POLL_SECS', 'AIOS_REPLAY_STARTUP_CAL_EQUIP')
+    foreach ($name in @($psi.Environment.Keys | Where-Object { $_ -like 'AIOS_REPLAY_*' -and $_ -notin $keepReplayVars })) { [void]$psi.Environment.Remove($name) }
     $psi.Environment['AIOS_REPLAY_PROJECT_ROOT'] = $shadow
     if ($CasesDir -ine (Resolve-Path -LiteralPath $defaultCases).Path) { $psi.Environment['AIOS_REPLAY_CASES_DIR'] = $CasesDir }
     if ($Case) { $psi.Environment['AIOS_REPLAY_CASE'] = $Case }

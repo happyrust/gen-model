@@ -20,7 +20,7 @@
 
     【判绿三条，缺一不可】
     1. 退出码 0；
-    2. 整档墙钟 > -MinWallClockSec（默认 1000 s；整档实测 1476 s；单例传 0，给了 -Case 又没显式传时自动取 0）；
+    2. 整档墙钟 > -MinWallClockSec（默认 30 s；配合 release 后端与起点快照缓存；单例传 0，给了 -Case 又没显式传时自动取 0）；
     3. 日志里没有 "skip increment_replay:" —— 有就是前置不齐被整档跳过的假绿（1 s 报 ok），典型原因是跨 worktree
        复用 target：二进制里嵌的 CARGO_MANIFEST_DIR 指向别的检出，仓根 DbOption.toml / bin\surreal.exe 找不到。
 
@@ -46,10 +46,20 @@ param(
     [string]$Case = '',
     # 放行 known_red 用例 → AIOS_REPLAY_INCLUDE_KNOWN_RED=1
     [switch]$IncludeKnownRed,
-    # 判绿的墙钟下限（秒）。单例请传 0；给了 -Case 又没显式传时自动取 0。
-    [int]$MinWallClockSec = 1000,
+    # 判绿的墙钟下限（秒）。提速（默认 1s 轮询 + 起点快照 + release 后端）后整档通常 1–3 分钟，假绿由 skip/0 passed/ignored 与 30s 下限共同拦截；单例请传 0，给了 -Case 又没显式传时自动取 0。
+    [int]$MinWallClockSec = 30,
     # 独立 CARGO_TARGET_DIR，只能填实测可用的目录（见顶部说明）。
     [string]$TargetDir = 'D:\Rust\target-l2-m1cwd',
+    # 被测后端可执行文件（透传给 AIOS_REPLAY_SERVER_EXE；留空默认随测试一起编出来的 debug 版）。
+    [string]$ServerExe = '',
+    # 使用仓根 target\release\aios-database.exe 作为被测后端（-ServerExe 优先）。
+    [switch]$ReleaseServer,
+    # 允许 -ReleaseServer 在源码比二进制更新时继续运行（默认拒绝陈旧 release 产物）。
+    [switch]$AllowStaleRelease,
+    # 禁用起点 RocksDB 快照缓存（设 AIOS_REPLAY_SEED_CACHE=0）。
+    [switch]$NoSeedCache,
+    # 按产品缺省行为运行（设 AIOS_REPLAY_SEED_CACHE=0、AIOS_REPLAY_DEFAULT_POLL=0、AIOS_REPLAY_STARTUP_CAL_EQUIP=1）。
+    [switch]$ProductDefault,
     # 影子工程根（AIOS_REPLAY_PROJECT_ROOT）。缺省取已设的环境变量，再缺省 _runs\l2-<Owner>\shadowroot；不存在就自动造。
     [string]$ShadowRoot = '',
     # 运行产物归属，决定 _runs\l2-<Owner>\ 的目录名。
@@ -104,6 +114,53 @@ $cargoArgs = if ($caseStem) {
 }
 $caseText = if ($caseStem) { $caseStem } else { '<全档>' }
 $knownRedText = if ($IncludeKnownRed) { '1' } else { '<未设>' }
+$resolvedServerExe = ''
+if ($ServerExe) {
+    $resolvedServerExe = Resolve-FullPath $ServerExe
+    if (-not (Test-Path -LiteralPath $resolvedServerExe -PathType Leaf)) {
+        Write-Host "拒绝：-ServerExe 指向的程序不在：$resolvedServerExe" -ForegroundColor Red
+        exit 3
+    }
+} elseif ($ReleaseServer) {
+    $resolvedServerExe = Join-Path $repo 'target\release\aios-database.exe'
+    if (-not (Test-Path -LiteralPath $resolvedServerExe -PathType Leaf)) {
+        Write-Host "拒绝：-ReleaseServer 需要 $resolvedServerExe，请先编译 release 版或用 -ServerExe 指定。" -ForegroundColor Red
+        exit 3
+    }
+    $exeTime = (Get-Item -LiteralPath $resolvedServerExe).LastWriteTimeUtc
+    $sourceFiles = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
+    foreach ($manifestName in @('Cargo.toml', 'Cargo.lock')) {
+        $manifestPath = Join-Path $repo $manifestName
+        if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+            $sourceFiles.Add((Get-Item -LiteralPath $manifestPath))
+        }
+    }
+    $srcDir = Join-Path $repo 'src'
+    if (Test-Path -LiteralPath $srcDir -PathType Container) {
+        foreach ($srcFile in (Get-ChildItem -LiteralPath $srcDir -Recurse -Filter '*.rs' -File)) {
+            $sourceFiles.Add($srcFile)
+        }
+    }
+    $latestSrc = $sourceFiles | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+    if ($latestSrc -and $latestSrc.LastWriteTimeUtc -gt $exeTime -and -not $AllowStaleRelease) {
+        Write-Host ("拒绝：-ReleaseServer 指向的 {0} (UTC {1:yyyy-MM-dd HH:mm:ss}) 早于源码 {2} (UTC {3:yyyy-MM-dd HH:mm:ss})。请先执行 cargo build --release --locked --features `"$Features`"，或加 -AllowStaleRelease 显式放行。" -f $resolvedServerExe, $exeTime, $latestSrc.FullName, $latestSrc.LastWriteTimeUtc) -ForegroundColor Red
+        exit 3
+    }
+} elseif ($env:AIOS_REPLAY_SERVER_EXE) {
+    $resolvedServerExe = Resolve-FullPath $env:AIOS_REPLAY_SERVER_EXE
+    if (-not (Test-Path -LiteralPath $resolvedServerExe -PathType Leaf)) {
+        Write-Host "拒绝：环境变量 AIOS_REPLAY_SERVER_EXE 指向的程序不在：$resolvedServerExe" -ForegroundColor Red
+        exit 3
+    }
+}
+$serverExeText = if ($resolvedServerExe) { $resolvedServerExe } else { '<随测试编译 debug>' }
+$seedCacheOverride = if ($ProductDefault -or $NoSeedCache) { '0' } else { $null }
+$defaultPollOverride = if ($ProductDefault) { '0' } else { $null }
+$startupCalEquipOverride = if ($ProductDefault) { '1' } else { $null }
+
+$seedCacheText = if ($seedCacheOverride) { $seedCacheOverride } elseif ($env:AIOS_REPLAY_SEED_CACHE) { $env:AIOS_REPLAY_SEED_CACHE } else { '1(默认)' }
+$defaultPollText = if ($defaultPollOverride) { $defaultPollOverride } elseif ($env:AIOS_REPLAY_DEFAULT_POLL) { $env:AIOS_REPLAY_DEFAULT_POLL } else { '1(默认)' }
+$startupCalEquipText = if ($startupCalEquipOverride) { $startupCalEquipOverride } elseif ($env:AIOS_REPLAY_STARTUP_CAL_EQUIP) { $env:AIOS_REPLAY_STARTUP_CAL_EQUIP } else { '0(默认)' }
 
 Write-Host '===== L2 replay =====' -ForegroundColor Cyan
 Write-Host "  repo                          = $repo"
@@ -111,6 +168,10 @@ Write-Host "  CARGO_TARGET_DIR              = $targetFull"
 Write-Host "  AIOS_REPLAY_PROJECT_ROOT      = $ShadowRoot"
 Write-Host "  AIOS_REPLAY_CASE              = $caseText"
 Write-Host "  AIOS_REPLAY_INCLUDE_KNOWN_RED = $knownRedText"
+Write-Host "  AIOS_REPLAY_SERVER_EXE        = $serverExeText"
+Write-Host "  AIOS_REPLAY_SEED_CACHE        = $seedCacheText"
+Write-Host "  AIOS_REPLAY_DEFAULT_POLL      = $defaultPollText"
+Write-Host "  AIOS_REPLAY_STARTUP_CAL_EQUIP = $startupCalEquipText"
 Write-Host "  墙钟下限                      = $MinWallClockSec s"
 Write-Host "  命令                          = cargo $($cargoArgs -join ' ')"
 Write-Host "  日志                          = $logPath"
@@ -174,7 +235,16 @@ if (-not $shadowReady) {
 }
 
 # ---------------------------------------------------------------- 4. 跑
-$envKeys = @('CARGO_TARGET_DIR', 'AIOS_REPLAY_PROJECT_ROOT', 'AIOS_REPLAY_CASE', 'AIOS_REPLAY_INCLUDE_KNOWN_RED')
+$envKeys = @(
+    'CARGO_TARGET_DIR',
+    'AIOS_REPLAY_PROJECT_ROOT',
+    'AIOS_REPLAY_CASE',
+    'AIOS_REPLAY_INCLUDE_KNOWN_RED',
+    'AIOS_REPLAY_SERVER_EXE',
+    'AIOS_REPLAY_SEED_CACHE',
+    'AIOS_REPLAY_DEFAULT_POLL',
+    'AIOS_REPLAY_STARTUP_CAL_EQUIP'
+)
 $savedEnv = @{}
 foreach ($k in $envKeys) { $savedEnv[$k] = [Environment]::GetEnvironmentVariable($k, 'Process') }
 $prevOutputEncoding = [Console]::OutputEncoding
@@ -186,6 +256,10 @@ $header.Add("# CARGO_TARGET_DIR=$targetFull")
 $header.Add("# AIOS_REPLAY_PROJECT_ROOT=$ShadowRoot")
 $header.Add("# AIOS_REPLAY_CASE=$caseText")
 $header.Add("# AIOS_REPLAY_INCLUDE_KNOWN_RED=$knownRedText")
+$header.Add("# AIOS_REPLAY_SERVER_EXE=$serverExeText")
+$header.Add("# AIOS_REPLAY_SEED_CACHE=$seedCacheText")
+$header.Add("# AIOS_REPLAY_DEFAULT_POLL=$defaultPollText")
+$header.Add("# AIOS_REPLAY_STARTUP_CAL_EQUIP=$startupCalEquipText")
 $header.Add("# features=$Features")
 $header.Add("# cmd=cargo $($cargoArgs -join ' ')")
 $header.Add("# 跑前既有进程（只记录，不 kill）：$($procLines.Count) 个")
@@ -204,6 +278,10 @@ try {
     $env:AIOS_REPLAY_PROJECT_ROOT = $ShadowRoot
     if ($caseStem) { $env:AIOS_REPLAY_CASE = $caseStem } else { Remove-Item Env:\AIOS_REPLAY_CASE -ErrorAction SilentlyContinue }
     if ($IncludeKnownRed) { $env:AIOS_REPLAY_INCLUDE_KNOWN_RED = '1' } else { Remove-Item Env:\AIOS_REPLAY_INCLUDE_KNOWN_RED -ErrorAction SilentlyContinue }
+    if ($resolvedServerExe) { $env:AIOS_REPLAY_SERVER_EXE = $resolvedServerExe } else { Remove-Item Env:\AIOS_REPLAY_SERVER_EXE -ErrorAction SilentlyContinue }
+    if ($seedCacheOverride) { $env:AIOS_REPLAY_SEED_CACHE = $seedCacheOverride }
+    if ($defaultPollOverride) { $env:AIOS_REPLAY_DEFAULT_POLL = $defaultPollOverride }
+    if ($startupCalEquipOverride) { $env:AIOS_REPLAY_STARTUP_CAL_EQUIP = $startupCalEquipOverride }
 
     & cargo @cargoArgs 2>&1 | ForEach-Object {
         $outLine = "$_"
@@ -273,7 +351,7 @@ if ($osError5) {
         $scriptExit = 2
     }
     if ($cargoExit -eq 0 -and $MinWallClockSec -gt 0 -and $wall -lt $MinWallClockSec) {
-        $findings.Add("【假绿】整档墙钟 $wall s 低于下限 $MinWallClockSec s（整档实测 1476 s），没真跑。")
+        $findings.Add("【假绿】整档墙钟 $wall s 低于下限 $MinWallClockSec s，没真跑。")
         if (-not $verdict) { $verdict = 'fake-green-wallclock' }
         $scriptExit = 2
     }
@@ -301,6 +379,8 @@ $summary = @(
     "owner=$ownerSafe",
     "case=$(if ($caseStem) { $caseStem } else { '<all>' })",
     "include_known_red=$(if ($IncludeKnownRed) { 1 } else { 0 })",
+    "server_exe=$serverExeText",
+    "seed_cache=$seedCacheText",
     "target_dir=$targetFull",
     "shadow_root=$ShadowRoot",
     "features=$Features",
