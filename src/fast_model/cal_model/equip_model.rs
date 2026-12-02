@@ -665,7 +665,7 @@ async fn collect_live_targets(roots: &[RefnoEnum]) -> anyhow::Result<EquipScan> 
             &SUL_DB,
             roots,
             EQUIP_EXPAND_DEPTH,
-            8,
+            100,
         )
         .await
         {

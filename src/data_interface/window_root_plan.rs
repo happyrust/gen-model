@@ -583,13 +583,51 @@ fn top_level_member(
     current
 }
 
+enum TopRootKind {
+    World(Vec<RefnoEnum>),
+    IgnoreMeta,
+    Other,
+}
+
+fn classify_top_roots(
+    set: &Arc<DbSet>,
+    roots: &[RefNo],
+) -> anyhow::Result<(
+    Vec<(RefNo, TopRootKind)>,
+    BTreeSet<(u32, u32)>,
+    BTreeSet<(u32, u32)>,
+)> {
+    let mut classified = Vec::with_capacity(roots.len());
+    let mut worlds = BTreeSet::new();
+    let mut ignored_meta = BTreeSet::new();
+    for &root in roots {
+        let el = subtree_element_from_set(set, refno_from_e3d(root))?;
+        let key = refno_key(root);
+        let kind = match normalized_noun(&el.noun).as_str() {
+            "WORL" => {
+                worlds.insert(key);
+                TopRootKind::World(el.members)
+            }
+            "DBMETA" | "DBMDAT" => {
+                ignored_meta.insert(key);
+                TopRootKind::IgnoreMeta
+            }
+            _ => TopRootKind::Other,
+        };
+        classified.push((root, kind));
+    }
+    Ok((classified, worlds, ignored_meta))
+}
+
 /// GitHub #68 第 2 步：T 端只按账本触到的顶层子树重枚举，其余顶层子树沿用 S 端根集。
 ///
 /// 一个根在不在根集里、noun / name / 种类是什么，只取决于它自己的 TYPE / NAME 和祖先是否交付单元；
 /// 这些只会通过账本里的候选（增 / 删 / 改 / 改挂 / 改名）变，所以候选两端属主链顶上的那个 WORL 直接成员
-/// 之外的子树，T 端根集与 S 端逐位相同。结果顺序仍是「WORL 序 × 成员存储序 × 子树前序」。
-/// 认不准就 `None`（调用方回全枚举）：账本退化 / 有读挂、WORL 自身在账上、账上候选的顶层成员对不上
-/// T 端的 WORL 成员表、T 端多出不在账上的顶层成员、S 端有根的顶层子树在 T 端还在却没被遍历到。
+/// （以及顶层非 `WORL` 非 `DBMETA`/`DBMDAT` 根，例如 `MNUM`）之外的子树，T 端根集与 S 端逐位相同。
+/// 真实 E3D 库的顶层总带有 `DBMETA`（及其下的 `DBMDAT`）与 `MNUM`，这里与全枚举同样跳过 `DBMETA`/`DBMDAT`。
+/// 结果顺序仍是「`index.roots` 序 × `WORL` 成员存储序 × 子树前序」。
+/// 认不准就 `None`（调用方回全枚举）：账本退化 / 有读挂、`WORL` 自身在账上、账上候选的顶层成员对不上
+/// T 端的顶层归属、T 端多出不在账上的顶层成员、S 端有根的顶层子树在 T 端还在却没被遍历到。
 fn incremental_target_roots(
     base: &Arc<DbSet>,
     base_index: &SourceIndex,
@@ -597,13 +635,13 @@ fn incremental_target_roots(
     target: &Arc<DbSet>,
     index: &SourceIndex,
     plan: &UpdatePlan,
-    unit_types: &[String],
+    mut enumerate_subtree: impl FnMut(RefnoEnum) -> anyhow::Result<Vec<GenerationRoot>>,
 ) -> anyhow::Result<Option<Vec<GenerationRoot>>> {
     if plan.full_rebuild.is_some() || !plan.report.unresolved.is_empty() {
         return Ok(None);
     }
-    let worl_t: BTreeSet<(u32, u32)> = worl_keys(index).into_iter().collect();
-    let worl_s: BTreeSet<(u32, u32)> = worl_keys(base_index).into_iter().collect();
+    let (roots_t_classified, worl_t, ignored_meta_t) = classify_top_roots(target, &index.roots)?;
+    let (_, worl_s, ignored_meta_s) = classify_top_roots(base, &base_index.roots)?;
     let mut touched: BTreeSet<(u32, u32)> = BTreeSet::new();
     for entry in plan.ledger.entries() {
         let refno = entry.refno;
@@ -611,11 +649,10 @@ fn incremental_target_roots(
             return Ok(None);
         }
         if index.owners.contains_key(&refno_key(refno)) {
-            touched.insert(refno_key(top_level_member(
-                index.owners.as_ref(),
-                &worl_t,
-                refno,
-            )));
+            let top = refno_key(top_level_member(index.owners.as_ref(), &worl_t, refno));
+            if !ignored_meta_t.contains(&top) {
+                touched.insert(top);
+            }
         }
         let exists_s = base
             .element(refno)
@@ -632,7 +669,10 @@ fn incremental_target_roots(
                 }
                 top = ancestor;
             }
-            touched.insert(refno_key(top));
+            let top_key = refno_key(top);
+            if !ignored_meta_s.contains(&top_key) {
+                touched.insert(top_key);
+            }
         }
     }
     let mut groups: HashMap<(u32, u32), Vec<GenerationRoot>> = HashMap::new();
@@ -642,39 +682,52 @@ fn incremental_target_roots(
     }
     let mut out = Vec::with_capacity(roots_s.len());
     let mut seen_members: BTreeSet<(u32, u32)> = BTreeSet::new();
-    for worl in &index.roots {
-        let worl_el = subtree_element_from_set(target, refno_from_e3d(*worl))?;
-        if normalized_noun(&worl_el.noun) != "WORL" {
-            // 顶层索引根不是 WORL 容器（例如根自身即 SITE/EQUI 的夹具或非常规库）：回全枚举，不按 WORL.members 切子树。
-            return Ok(None);
-        }
-        let members = worl_el.members;
-        for member in members {
-            let member_refno = refno_to_e3d(member);
-            if !seen_members.insert(refno_key(member_refno)) {
-                continue;
+    for (top_root, kind) in roots_t_classified {
+        match kind {
+            TopRootKind::IgnoreMeta => continue,
+            TopRootKind::World(members) => {
+                for member in members {
+                    let member_refno = refno_to_e3d(member);
+                    let member_key = refno_key(member_refno);
+                    if !seen_members.insert(member_key) {
+                        continue;
+                    }
+                    if touched.contains(&member_key) {
+                        out.extend(enumerate_subtree(member)?);
+                    } else if let Some(group) = groups.remove(&member_key) {
+                        out.extend(group);
+                    } else if !base
+                        .element(member_refno)
+                        .exists()
+                        .map_err(|error| anyhow::anyhow!("{member_refno}: {error}"))?
+                    {
+                        // T 端多出一个不在账上的顶层成员：账本不全，不冒这个险。
+                        return Ok(None);
+                    }
+                }
             }
-            if touched.contains(&refno_key(member_refno)) {
-                out.extend(enumerate_generation_roots_in_subtree(
-                    member,
-                    unit_types,
-                    |refno| subtree_element_from_set(target, refno),
-                )?);
-            } else if let Some(group) = groups.remove(&refno_key(member_refno)) {
-                out.extend(group);
-            } else if !base
-                .element(member_refno)
-                .exists()
-                .map_err(|error| anyhow::anyhow!("{member_refno}: {error}"))?
-            {
-                // T 端多出一个不在账上的顶层成员：账本不全，不冒这个险。
-                return Ok(None);
+            TopRootKind::Other => {
+                let root_key = refno_key(top_root);
+                if !seen_members.insert(root_key) {
+                    continue;
+                }
+                if touched.contains(&root_key) {
+                    out.extend(enumerate_subtree(refno_from_e3d(top_root))?);
+                } else if let Some(group) = groups.remove(&root_key) {
+                    out.extend(group);
+                } else if !base
+                    .element(top_root)
+                    .exists()
+                    .map_err(|error| anyhow::anyhow!("{top_root}: {error}"))?
+                {
+                    return Ok(None);
+                }
             }
         }
     }
     for member in &touched {
         if index.owners.contains_key(member) && !seen_members.contains(member) {
-            // 账上候选的顶层成员在 T 端存在却不是 WORL 的直接成员：形状对不上。
+            // 账上候选的顶层成员在 T 端存在却不是 WORL 直接成员或独立顶层根：形状对不上。
             return Ok(None);
         }
     }
@@ -1831,7 +1884,21 @@ impl WindowRootSources {
                 target,
                 &index,
                 &plan,
-                unit_types,
+                |member| {
+                    enumerate_generation_roots_parallel(
+                        file,
+                        target_sesno,
+                        &index.db_type,
+                        &[refno_to_e3d(member)],
+                        unit_types,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "enumerate generation roots of {} ({member}) at {target_sesno}",
+                            file.display()
+                        )
+                    })
+                },
             )?
         } else {
             None
@@ -12561,5 +12628,287 @@ mod tests {
             index.roots.len(),
             serial.len()
         );
+    }
+
+    #[test]
+    fn incremental_target_roots_skips_dbmeta_and_dbmdat_and_handles_mnum() {
+        use e3d_attlib::db1_hash;
+        use e3d_io::db_element::{DbFilePin, DbSet, template_file_for};
+        use e3d_io::record::descriptor::DescriptorValue;
+        use e3d_io::record::template::TemplateProvider;
+        use e3d_io::record::text::TextFormat;
+        use e3d_io::write::record::pack_offset;
+        use e3d_io::write::{ElementWrite, RecordDraft, SessionRequest, write_element_session};
+
+        const SOURCE_DB: u32 = 8000;
+        const PAGE_WORDS: usize = 1024;
+        const PAGE_BYTES: usize = PAGE_WORDS * 4;
+        let rref = |n: u32| RefNo::new(SOURCE_DB | (1 << 13), n);
+        let put = |page: &mut [u8], offset: usize, value: u32| {
+            page[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+        };
+        let binaries = e3d_io::bundled_schema_root().join("e3d31/binaries");
+        assert!(
+            binaries.join("attlib.dat").is_file() && binaries.join("desvir.dat").is_file(),
+            "缺少随仓 schema 二进制：{}",
+            binaries.display()
+        );
+        let mut provider =
+            TemplateProvider::open(binaries.join("desvir.dat"), Some(db1_hash("DESI")))
+                .expect("DESI template");
+
+        let make_draft = |provider: &mut TemplateProvider,
+                          n: u32,
+                          noun: &str,
+                          owner: RefNo,
+                          members: &[u32]| {
+            let template = provider.template_for(db1_hash(noun)).unwrap().unwrap();
+            let mut draft = RecordDraft::from_template(rref(n), owner, template).unwrap();
+            for &m in members {
+                draft.push_member(rref(m));
+            }
+            if noun == "EQUI" {
+                draft
+                    .set_attribute(
+                        template,
+                        db1_hash("POS"),
+                        &DescriptorValue::RealArray(vec![10.0, 20.0, 30.0]),
+                        TextFormat::Detect,
+                    )
+                    .unwrap();
+            }
+            draft
+        };
+
+        let drafts = vec![
+            make_draft(&mut provider, 1, "WORL", RefNo::new(0, 0), &[10, 20]),
+            make_draft(&mut provider, 2, "DBMETA", RefNo::new(0, 0), &[3]),
+            make_draft(&mut provider, 3, "DBMDAT", rref(2), &[]),
+            make_draft(&mut provider, 4, "MNUM", RefNo::new(0, 0), &[]),
+            make_draft(&mut provider, 10, "SITE", rref(1), &[11]),
+            make_draft(&mut provider, 11, "EQUI", rref(10), &[]),
+            make_draft(&mut provider, 20, "SITE", rref(1), &[21]),
+            make_draft(&mut provider, 21, "EQUI", rref(20), &[]),
+        ];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_file = dir.path().join("ams8000_0001");
+        let count = drafts.len();
+        let mut pages = vec![vec![0u8; PAGE_BYTES]; 3 + count];
+        for (offset, value) in [
+            (0x08, SOURCE_DB),
+            (0x20, db1_hash("DESI")),
+            (0x28, 1),
+            (0x2c, 1),
+            (0x30, 1),
+            (0x34, PAGE_WORDS as u32),
+            (0x38, rref(1).word0),
+            (0x3c, rref(1).word1),
+            (0x154, 1),
+        ] {
+            put(&mut pages[0], offset, value);
+        }
+        for (offset, value) in [
+            (0, 3),
+            (4, u32::MAX),
+            (0x0c, 1),
+            (0x10, u32::MAX),
+            (0x14, (pages.len() - 1) as u32),
+            (0x18, 1),
+            (0x1c, 2),
+            (0x20, 1),
+        ] {
+            put(&mut pages[1], offset, value);
+        }
+        let free = PAGE_WORDS - 7 - count * 4;
+        for (i, value) in [5, 13_387_743, 0, 2, 2, 0, free as u32]
+            .into_iter()
+            .enumerate()
+        {
+            put(&mut pages[2], i * 4, value);
+        }
+        for (i, draft) in drafts.into_iter().enumerate() {
+            let page = 3 + i;
+            put(&mut pages[page], 0, 7);
+            let placed = draft.encode(page as u32, 10, 1);
+            pages[page][40..40 + placed.bytes.len()].copy_from_slice(&placed.bytes);
+            for (j, value) in [
+                placed.refno.word0,
+                placed.refno.word1,
+                page as u32,
+                pack_offset(10, 1),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                put(&mut pages[2], (7 + i * 4 + j) * 4, value);
+            }
+        }
+        std::fs::write(&db_file, pages.concat()).expect("write session 1");
+
+        // 会话 2: 只改动 DBMDAT（与 E3D 登录/保存一致）。
+        {
+            let mut engine = e3d_io::ReadOnlyEngine::open(&db_file).expect("open session 1");
+            let el = engine.find_element(rref(3)).unwrap().unwrap();
+            let draft = RecordDraft::from_record_bytes(&el.raw_bytes).expect("decode DBMDAT");
+            drop(engine);
+            write_element_session(
+                &db_file,
+                &SessionRequest {
+                    user: "TEST",
+                    comment: "dbmdat-only",
+                    clock: None,
+                },
+                &[ElementWrite::Update(draft)],
+                &[],
+            )
+            .expect("write session 2");
+        }
+
+        // 会话 3: 修改 SITE 1 下的 EQUI 11（SITE 2 与 DBMETA/MNUM 保持不变）。
+        {
+            let mut engine = e3d_io::ReadOnlyEngine::open(&db_file).expect("open session 2");
+            let el = engine.find_element(rref(11)).unwrap().unwrap();
+            let mut draft = RecordDraft::from_record_bytes(&el.raw_bytes).expect("decode EQUI");
+            let template = provider.template_for(db1_hash("EQUI")).unwrap().unwrap();
+            draft
+                .set_attribute(
+                    template,
+                    db1_hash("POS"),
+                    &DescriptorValue::RealArray(vec![110.0, 20.0, 30.0]),
+                    TextFormat::Detect,
+                )
+                .unwrap();
+            drop(engine);
+            write_element_session(
+                &db_file,
+                &SessionRequest {
+                    user: "TEST",
+                    comment: "equi-move",
+                    clock: None,
+                },
+                &[ElementWrite::Update(draft)],
+                &[],
+            )
+            .expect("write session 3");
+        }
+
+        // 会话 4: 修改 WORL 自身，应保底退回 full 枚举。
+        {
+            let mut engine = e3d_io::ReadOnlyEngine::open(&db_file).expect("open session 3");
+            let el = engine.find_element(rref(1)).unwrap().unwrap();
+            let mut draft = RecordDraft::from_record_bytes(&el.raw_bytes).expect("decode WORL");
+            let template = provider.template_for(db1_hash("WORL")).unwrap().unwrap();
+            draft
+                .set_attribute(
+                    template,
+                    db1_hash("NAME"),
+                    &DescriptorValue::Text("/W1".to_string()),
+                    TextFormat::Detect,
+                )
+                .unwrap();
+            drop(engine);
+            write_element_session(
+                &db_file,
+                &SessionRequest {
+                    user: "TEST",
+                    comment: "worl-touch",
+                    clock: None,
+                },
+                &[ElementWrite::Update(draft)],
+                &[],
+            )
+            .expect("write session 4");
+        }
+
+        let open_set = |sesno: u32| -> Arc<DbSet> {
+            let set =
+                Arc::new(DbSet::with_attlib_file(binaries.join("attlib.dat")).expect("attlib"));
+            set.add_db(DbFilePin {
+                file: db_file.clone(),
+                template: template_file_for(&binaries, "DESI").expect("DESI template"),
+                db_type: Some("DESI".into()),
+                sesno: Some(sesno),
+            })
+            .expect("pin DESI");
+            set
+        };
+        let unit_types = vec!["EQUI".to_string()];
+        let idx1 = scan_index(&db_file, Some(1)).expect("idx1");
+        let idx2 = scan_index(&db_file, Some(2)).expect("idx2");
+        let idx3 = scan_index(&db_file, Some(3)).expect("idx3");
+        let idx4 = scan_index(&db_file, Some(4)).expect("idx4");
+        let set1 = open_set(1);
+        let set2 = open_set(2);
+        let set3 = open_set(3);
+        let set4 = open_set(4);
+        let roots_s = enumerate_generation_roots(&set1, &idx1.roots, &unit_types).expect("roots 1");
+
+        // 1 -> 2 (仅 DBMDAT 变化): 应命中增量路径且重枚举子树数为 0。
+        let sources_1_2 =
+            WindowRootSources::collect(&db_file, 1, 2, &set1, &set2, &unit_types, &[])
+                .expect("collect 1->2");
+        assert!(sources_1_2.timings.roots_t_mode.starts_with("incremental"));
+        let mut reenumerated = Vec::new();
+        let inc_1_2 = incremental_target_roots(
+            &set1,
+            &idx1,
+            &roots_s,
+            &set2,
+            &idx2,
+            &sources_1_2.plan,
+            |node| {
+                reenumerated.push(node);
+                enumerate_generation_roots_in_subtree(node, &unit_types, |r| {
+                    subtree_element_from_set(&set2, r)
+                })
+            },
+        )
+        .expect("inc 1->2")
+        .expect("should succeed with DBMETA + MNUM");
+        assert!(reenumerated.is_empty(), "DBMDAT-only 不得重扫任何设计子树");
+        assert_eq!(inc_1_2, roots_s);
+
+        // 2 -> 3 (只改 EQUI 11): 应只重枚举 SITE 10，且与全枚举完全一致。
+        let sources_2_3 =
+            WindowRootSources::collect(&db_file, 2, 3, &set2, &set3, &unit_types, &[])
+                .expect("collect 2->3");
+        assert!(sources_2_3.timings.roots_t_mode.starts_with("incremental"));
+        let mut reenumerated_2_3 = Vec::new();
+        let inc_2_3 = incremental_target_roots(
+            &set2,
+            &idx2,
+            &inc_1_2,
+            &set3,
+            &idx3,
+            &sources_2_3.plan,
+            |node| {
+                reenumerated_2_3.push(node);
+                enumerate_generation_roots_in_subtree(node, &unit_types, |r| {
+                    subtree_element_from_set(&set3, r)
+                })
+            },
+        )
+        .expect("inc 2->3")
+        .expect("should enumerate touched SITE only");
+        assert_eq!(reenumerated_2_3, vec![refno_from_e3d(rref(10))]);
+        let full_3 = enumerate_generation_roots(&set3, &idx3.roots, &unit_types).expect("full 3");
+        assert_eq!(inc_2_3, full_3);
+
+        // WORL 本身进账本时必须保守回退 Ok(None)。
+        let sources_3_4 =
+            WindowRootSources::collect(&db_file, 3, 4, &set3, &set4, &unit_types, &[])
+                .expect("collect 3->4");
+        assert_eq!(sources_3_4.timings.roots_t_mode, "full");
+        let fallback = incremental_target_roots(
+            &set3,
+            &idx3,
+            &inc_2_3,
+            &set4,
+            &idx4,
+            &sources_3_4.plan,
+            |_| unreachable!("WORL fallback should return None before enumeration"),
+        )
+        .expect("worl fallback");
+        assert!(fallback.is_none());
     }
 }
