@@ -463,7 +463,8 @@ pub struct RootRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_dir_mismatch: Option<super::ProjectDirMismatch>,
     /// 基准的 E3D 版本与项目数据不一致时的那一笔（GitHub #169）。一致、或基准没有版本标记时没有这一格，
-    /// `run.json` 与改动前逐字节相同。生成即比对在基准就位、比对开始前算一次；读文件比对在比对时算。
+    /// `run.json` 与改动前逐字节相同。整批开工前算一次（[`batch_baseline_version`]），盖到每个比出结论的作业上，
+    /// 生成即比对与读文件比对两条路一样。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_version: Option<super::baseline::BaselineVersionMismatch>,
 }
@@ -1213,6 +1214,15 @@ pub fn run(opts: &BatchOptions) -> Result<BatchOutcome> {
         baseline_source,
         out_root.display()
     );
+    let (baseline_version, version_notes) = batch_baseline_version(
+        &out_root,
+        opts.baseline_dir.as_deref(),
+        opts.stage.exports() && opts.baseline_dir.is_none(),
+        &super::baseline::project_e3d_version(),
+    );
+    for note in &version_notes {
+        eprintln!("{note}");
+    }
     // 比对内存台账：每根预算 × 并发根数（`--jobs`）= 总量。预算 0 时没有上限可乘，
     // 只说清当前行为（预算只映射到 vendor 的核对窗口，按预算切批与超预算拒收还没实现）。
     if opts.compare_memory_mb == 0 {
@@ -1340,6 +1350,7 @@ pub fn run(opts: &BatchOptions) -> Result<BatchOutcome> {
             let in_process_gate = &in_process_gate;
             let store = store.as_ref();
             let batch_id = &batch_id;
+            let baseline_version = &baseline_version;
             scope.spawn(move || {
                 loop {
                     let slot = next.fetch_add(1, Ordering::SeqCst);
@@ -1367,6 +1378,7 @@ pub fn run(opts: &BatchOptions) -> Result<BatchOutcome> {
                     });
                     // 这一次是不是在两处目录不一致的情形下跑的，随每根的记录走（`run.json`、入库的运行行）。
                     record.project_dir_mismatch = spec.project_dir_mismatch.clone();
+                    stamp_baseline_version(&mut record, baseline_version.as_ref());
                     // 内存分项统一在这里拼：产物都已落盘，字节数才是这一轮的真实值。
                     record.memory = Some(MemoryBreakdown::collect(&record));
                     if let Err(error) = write_json(&job.dir.join("run.json"), &record) {
@@ -1882,6 +1894,50 @@ fn batch_id_of_export(tag: &str) -> String {
     format!("{}-{tag}", chrono::Local::now().format("%Y%m%d"))
 }
 
+/// 一个库导出之后写在产物目录根的版本标记；项目数据的版本未知时不写（写一个猜的版本，下一次
+/// `--stage compare` 就会拿它得出错误的结论）。
+fn export_marker(
+    spec: &RunSpec,
+    tag: &str,
+    project_version: &std::result::Result<String, String>,
+) -> Option<super::baseline::BaselineProvenance> {
+    Some(super::baseline::BaselineProvenance {
+        e3d_version: project_version.as_ref().ok()?.clone(),
+        project: Some(spec.project_name.clone()),
+        mdb: Some(spec.e3d_mdb.clone()),
+        exported_at: Some(chrono::Local::now().to_rfc3339()),
+        batch: Some(batch_id_of_export(tag)),
+        read_from: None,
+    })
+}
+
+/// 整批一次的基准版本校验（GitHub #169）：返回不一致那一笔（盖到每个比出结论的作业上），和要对人说的话。
+///
+/// 这一批自己从 E3D 导基准（`exports_fresh`）时不校验：基准是拿当前项目数据当场导的，版本必然一致。
+/// 否则（`--baseline-dir`，或 `--stage compare` 复用旧产物）在开工前看一次——基准目录给了看它，没给看产物目录根。
+fn batch_baseline_version(
+    out_root: &Path,
+    baseline_dir: Option<&Path>,
+    exports_fresh: bool,
+    project_version: &std::result::Result<String, String>,
+) -> (Option<super::baseline::BaselineVersionMismatch>, Vec<String>) {
+    if exports_fresh {
+        return (None, Vec::new());
+    }
+    let check = super::baseline::check(out_root, baseline_dir, project_version);
+    (check.mismatch(), check.notes())
+}
+
+/// 把整批那一笔盖到比出结论的作业上；没比出结论的（缺基准、生成或比对失败）不盖。
+fn stamp_baseline_version(
+    record: &mut RootRecord,
+    mismatch: Option<&super::baseline::BaselineVersionMismatch>,
+) {
+    if status::is_compared(&record.status) {
+        record.baseline_version = mismatch.cloned();
+    }
+}
+
 /// 单独补导成功时，把 `refno` / `name` 写到运行记录上（GitHub #162）。
 ///
 /// 以前这一次是按名字导的，只写在阶段记录的 `exit` 里。`run.json` 与入库运行行要能直接看见。
@@ -1919,6 +1975,13 @@ fn export_all(
     }
     let mut session_spec = spec.clone();
     session_spec.tools.timeout = e3d_timeout;
+    let project_version = super::baseline::project_e3d_version();
+    if let Err(reason) = &project_version {
+        eprintln!(
+            "警告：项目数据的 E3D 版本未知（{reason}），这一批导出的基准不写版本标记——\
+             以后拿它们 --stage compare 时无法校验版本"
+        );
+    }
     for dbno in order {
         let indices = by_db.remove(&dbno).unwrap_or_default();
         let tag = jobs[indices[0]].tag.clone();
@@ -1986,17 +2049,8 @@ fn export_all(
         // `--stage compare` 复用旧产物时，`baseline::check` 在根上找它。
         // 会话没起来就不写：那时盘上的文件可能是上一轮留下的，标一个本轮版本等于撒谎。
         if session.is_ok()
-            && let Err(error) = super::baseline::write_marker(
-                out_root,
-                &super::baseline::BaselineProvenance {
-                    e3d_version: super::baseline::project_e3d_version(),
-                    project: Some(spec.project_name.clone()),
-                    mdb: Some(spec.e3d_mdb.clone()),
-                    exported_at: Some(chrono::Local::now().to_rfc3339()),
-                    batch: Some(batch_id_of_export(&tag)),
-                    read_from: None,
-                },
-            )
+            && let Some(marker) = export_marker(spec, &tag, &project_version)
+            && let Err(error) = super::baseline::write_marker(out_root, &marker)
         {
             eprintln!(
                 "警告：写基准版本标记 {} 失败（这一次的基准没有版本记录，比对时无法校验版本）：{error}",
@@ -2110,17 +2164,6 @@ fn process_root(
                         record.compare = Some(StageRecord::new(1, Instant::now(), problem));
                         return record;
                     }
-                    // 生成即比对这条路的版本校验（GitHub #169）：以前只有读文件比对那条路
-                    // 出声，导出→生成→比对一口气跑完的批量从不校验——而那正是批量默认走的路。
-                    // 基准就位、比对还没开始时算一次，不一致就盖进记录（`run.json`、运行行、
-                    // `summary.json` 都读它），不只印一行 stderr。
-                    let project_version = super::baseline::project_e3d_version();
-                    record.baseline_version = super::baseline::check(
-                        out_root,
-                        spec.baseline_dir.as_deref(),
-                        &project_version,
-                    )
-                    .mismatch();
                     Some(fused)
                 }
                 Err(message) => {
@@ -2270,7 +2313,7 @@ fn process_root(
             Err(problem)
         } else {
             match super::read_scope_file(&job.dir) {
-                Ok(scope) => compare_files(job, spec, tree, &scope, out_root),
+                Ok(scope) => compare_files(job, spec, tree, &scope),
                 Err(message) => Err(message),
             }
         }
@@ -2279,17 +2322,6 @@ fn process_root(
         Ok((judgement, elements)) => {
             record.element_checks = elements.as_ref().map(Vec::len);
             record.elements = elements;
-            // 读文件比对那条路：比对刚跑完，基准就在作业目录里，版本校验现在算（GitHub #169）。
-            // 生成即比对已经在 `process_root` 早段算过，这里不覆盖它。
-            if record.baseline_version.is_none() {
-                let project_version = super::baseline::project_e3d_version();
-                record.baseline_version = super::baseline::check(
-                    out_root,
-                    spec.baseline_dir.as_deref(),
-                    &project_version,
-                )
-                .mismatch();
-            }
             let verdict = judgement.verdict;
             record.message = verdict_message_with_root(
                 verdict,
@@ -2352,7 +2384,6 @@ fn compare_files(
     spec: &RunSpec,
     tree: &DirectTreeService,
     scope: &e3d_model::rvm_compare::CompareScope,
-    out_root: &Path,
 ) -> std::result::Result<
     (
         super::report::Judgement,
@@ -2373,10 +2404,7 @@ fn compare_files(
             return super::compare_rvms_scoped(&job.dir, scope).map(|judgement| (judgement, None));
         }
     };
-    // 第三项是基准版本那一笔：`process_root` 在判定落地之后统一算一次（两条比对路都盖得到），
-    // 这里不用它，免得同一批算两遍、两处口径。
-    let (judgement, checks, _version_mismatch) =
-        super::compare_rvms_with_elements(&job.dir, out_root, scope, &spec, &node)?;
+    let (judgement, checks) = super::compare_rvms_with_elements(&job.dir, scope, &spec, &node)?;
     if let Err(message) = super::element::write_checks(&job.dir, &checks) {
         eprintln!(
             "警告：{} {} 的构件级结果没有落盘（续跑补入库时补不了构件行）：{message}",
@@ -3366,68 +3394,111 @@ mod tests {
         assert_eq!(run.baseline_version, Some(mismatch));
     }
 
-    /// GitHub #169：`note_baseline_version` 看的是**产物目录根**，不是单个作业目录——
-    /// 导出基准时写下的标记落在根上，`--stage compare` 复用旧产物时也在根上找它。
+    /// GitHub #169：版本校验整批只算一次、话只说一次，看的是**产物目录根**（不是单个作业目录）；
+    /// `--baseline-dir` 给了就看它。这一批自己从 E3D 导基准时不校验也不提示：基准是用当前项目数据
+    /// 当场导的，版本必然一致，「没有版本标记」那句话只会误导人。
     #[test]
-    fn the_version_note_looks_at_the_out_root_not_the_job_dir() {
+    fn the_batch_checks_the_baseline_version_once_at_the_out_root() {
         let out_root = std::env::temp_dir().join(format!(
-            "rvm-check-version-note-{}",
+            "rvm-check-version-once-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&out_root);
         std::fs::create_dir_all(&out_root).unwrap();
-        super::super::baseline::write_marker(
-            &out_root,
-            &super::super::baseline::BaselineProvenance {
-                e3d_version: "e3d210".to_string(),
-                project: Some("AvevaMarineSample".to_string()),
-                mdb: Some("/ALL".to_string()),
-                exported_at: None,
-                batch: Some("20261108-e3d21-full".to_string()),
-                read_from: None,
-            },
-        )
-        .unwrap();
-
-        // 作业目录是根下面的一层；根上有标记、作业目录里没有。
+        let marker = |dir: &Path| {
+            super::super::baseline::write_marker(
+                dir,
+                &super::super::baseline::BaselineProvenance {
+                    e3d_version: "e3d210".to_string(),
+                    project: Some("AvevaMarineSample".to_string()),
+                    mdb: Some("/ALL".to_string()),
+                    exported_at: None,
+                    batch: Some("20261108-e3d21-full".to_string()),
+                    read_from: None,
+                },
+            )
+            .unwrap();
+        };
+        marker(&out_root);
         let job_dir = out_root.join("ams7999").join("1_2");
         std::fs::create_dir_all(&job_dir).unwrap();
-        let mut spec = run_spec();
-        spec.refno = "1/2".to_string();
-        spec.project_name = "AvevaMarineSample".to_string();
+        let project = Ok("e3d31".to_string());
 
-        let seen = super::super::note_baseline_version(&out_root, &spec)
-            .expect("根上的标记必须被看到——看作业目录就什么都看不到");
+        // `--stage compare` 复用旧产物：根上的标记被看到，一批只有一笔、一句话。
+        let (seen, notes) = batch_baseline_version(&out_root, None, false, &project);
+        let seen = seen.expect("根上的标记必须被看到");
         assert_eq!(seen.baseline_version, "e3d210");
+        assert_eq!(seen.project_version, "e3d31");
         assert_eq!(seen.marker, super::super::baseline::MARKER_FILE);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("警告：基准的 E3D 版本 e3d210"), "{notes:?}");
 
-        // 同一个作业目录当根看：那里没有标记，返回 None。
-        assert!(
-            super::super::note_baseline_version(&job_dir, &spec).is_none(),
-            "标记不在作业目录里"
-        );
+        // 作业目录里没有标记：拿它当根就是「没有标记」，一句提示。
+        let (seen, notes) = batch_baseline_version(&job_dir, None, false, &project);
+        assert_eq!(seen, None);
+        assert!(notes.len() == 1 && notes[0].starts_with("提示：基准没有 E3D 版本标记"), "{notes:?}");
 
         // `--baseline-dir` 给了就看它，根上的标记不再参与。
         let elsewhere = out_root.join("elsewhere");
-        std::fs::create_dir_all(&elsewhere).unwrap();
-        super::super::baseline::write_marker(
-            &elsewhere,
-            &super::super::baseline::BaselineProvenance {
-                e3d_version: "e3d210".to_string(),
-                project: None,
-                mdb: None,
-                exported_at: None,
-                batch: None,
-                read_from: None,
-            },
-        )
-        .unwrap();
-        let mut with_dir = spec.clone();
-        with_dir.baseline_dir = Some(elsewhere.clone());
-        let seen = super::super::note_baseline_version(&job_dir, &with_dir).expect("看 baseline_dir");
-        assert_eq!(seen.baseline_version, "e3d210");
+        marker(&elsewhere);
+        let (seen, _) = batch_baseline_version(&job_dir, Some(&elsewhere), false, &project);
+        assert_eq!(seen.expect("看 baseline_dir").baseline_version, "e3d210");
+
+        // 这一批当场从 E3D 导基准：不校验、不提示（即使根上留着上一轮的旧标记）。
+        assert_eq!(
+            batch_baseline_version(&out_root, None, true, &project),
+            (None, Vec::new())
+        );
+        assert_eq!(
+            batch_baseline_version(&job_dir, None, true, &project),
+            (None, Vec::new())
+        );
 
         let _ = std::fs::remove_dir_all(&out_root);
+    }
+
+    /// GitHub #169：整批那一笔盖到每个比出结论的作业上——生成即比对（子进程落 `judgement.json`）与
+    /// 读文件比对两条路一样盖；没比出结论的作业（缺基准、生成失败）不盖，它们的差异里没有版本错配可言。
+    #[test]
+    fn the_batch_version_mismatch_is_stamped_on_every_compared_root() {
+        let mismatch = super::super::baseline::BaselineVersionMismatch {
+            baseline_version: "e3d210".to_string(),
+            project_version: "e3d31".to_string(),
+            marker: super::super::baseline::MARKER_FILE.to_string(),
+            project: None,
+            batch: None,
+        };
+        for compared in [status::PASS, status::EMPTY, status::KIND_DIFFER, status::FAIL] {
+            let mut record = RootRecord::new(&root_job(7999, "1/2"));
+            record.status = compared.to_string();
+            stamp_baseline_version(&mut record, Some(&mismatch));
+            assert_eq!(record.baseline_version.as_ref(), Some(&mismatch), "{compared}");
+        }
+        for not_compared in [status::NO_BASELINE, status::GEN_FAILED, status::COMPARE_FAILED] {
+            let mut record = RootRecord::new(&root_job(7999, "1/2"));
+            record.status = not_compared.to_string();
+            stamp_baseline_version(&mut record, Some(&mismatch));
+            assert_eq!(record.baseline_version, None, "{not_compared}");
+        }
+        let mut consistent = RootRecord::new(&root_job(7999, "1/2"));
+        consistent.status = status::PASS.to_string();
+        stamp_baseline_version(&mut consistent, None);
+        assert_eq!(consistent.baseline_version, None);
+    }
+
+    /// GitHub #169：导出基准时写在产物目录根的标记，版本取项目数据的版本；项目侧版本未知时不写——
+    /// 写一个猜出来的版本，下一次 `--stage compare` 就会拿它得出错误的「一致」或「不一致」。
+    #[test]
+    fn the_export_marker_carries_the_project_version_or_is_not_written() {
+        let spec = run_spec();
+        let marker = export_marker(&spec, "ams7999", &Ok("e3d31".to_string()))
+            .expect("项目版本已知时要写标记");
+        assert_eq!(marker.e3d_version, "e3d31");
+        assert_eq!(marker.project.as_deref(), Some("AvevaMarineSample"));
+        assert_eq!(marker.mdb.as_deref(), Some("/ALL"));
+        assert!(marker.batch.as_deref().is_some_and(|batch| batch.ends_with("-ams7999")));
+        assert_eq!(marker.read_from, None);
+        assert_eq!(export_marker(&spec, "ams7999", &Err("读不出".to_string())), None);
     }
 
     #[test]
