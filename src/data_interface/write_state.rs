@@ -163,7 +163,7 @@ impl From<WriteStateRow> for WriteState {
 /// 读的人不许再用索引，直到索引重新对上。任务失败回退时水位不前进，而回退不删 `pe` 行
 /// （`fast_delete::render_rollback`），所以不能只靠「水位变没变」来判断索引还对不对。
 ///
-/// 数据窗口（`ApplyWindow`）在作废之前先把状态行此刻对到的水位抄到标记行上（`tree_idx_sesno`）：窗口落 `pe` 行时
+/// 数据窗口（`ApplyWindow`）在作废之前先把状态行此刻对到的水位和行数抄到标记行上（`tree_idx_sesno`、`tree_idx_rows`）：窗口落 `pe` 行时
 /// 凭它知道「开工时索引是对齐的」，可以随手把索引改到新水位（`tree_idx::begin_window_on`），不用等任务收尾后整库对账。
 /// 别的任务把这一格清掉。两句的先后不能换：先抄，后作废。
 pub fn render_mark_writing(
@@ -336,11 +336,13 @@ mod tests {
         );
     }
 
-    /// 数据窗口开工时先把层级索引对到的水位抄到标记行上，再作废索引的状态行（先后不能换，抄的就是那一行）；
-    /// 整库初始化只作废、不抄；只写模型、只写房间的任务不作废、也不抄。不抄的都把那一格清掉，不留上一次任务的值。
+    /// 数据窗口开工时先把层级索引对到的水位和行数抄到标记行上，再作废索引的状态行（先后不能换，抄的就是那一行）；
+    /// 整库初始化只作废、不抄；只写模型、只写房间的任务不作废、也不抄。不抄的都把那两格清掉，不留上一次任务的值。
     #[test]
     fn the_opening_statement_notes_where_the_tree_index_stood_before_retiring_it() {
         let copy = "tree_idx_sesno = (SELECT VALUE sesno FROM ONLY tree_idx_state:7997 \
+                    WHERE layout = 2 AND dangling = 0), \
+                    tree_idx_rows = (SELECT VALUE rows FROM ONLY tree_idx_state:7997 \
                     WHERE layout = 2 AND dangling = 0)";
         let retire = "DELETE tree_idx_state:7997;";
 
@@ -351,12 +353,18 @@ mod tests {
 
         for intent in [WriteIntent::Initialize, WriteIntent::Reinitialize] {
             let sql = render_mark_writing(7997, 0, 43, intent);
-            assert!(sql.contains("tree_idx_sesno = NONE"), "{sql}");
+            assert!(
+                sql.contains("tree_idx_sesno = NONE, tree_idx_rows = NONE"),
+                "{sql}"
+            );
             assert!(sql.contains(retire), "{sql}");
         }
         for intent in [WriteIntent::ModelOnly, WriteIntent::RoomOnly] {
             let sql = render_mark_writing(7997, 41, 41, intent);
-            assert!(sql.contains("tree_idx_sesno = NONE"), "{sql}");
+            assert!(
+                sql.contains("tree_idx_sesno = NONE, tree_idx_rows = NONE"),
+                "{sql}"
+            );
             assert!(!sql.contains("tree_idx_state"), "{sql}");
         }
     }
