@@ -46,6 +46,7 @@ pub struct TreeMetadata {
     ref0s: HashMap<u32, Vec<u32>>,
     file_sizes: HashMap<u32, u64>,
     problems: Vec<String>,
+    epoch: u64,
 }
 
 fn tree_metadata_pool() -> &'static rayon::ThreadPool {
@@ -74,6 +75,7 @@ impl TreeMetadata {
             ref0s: HashMap::new(),
             file_sizes: HashMap::new(),
             problems: membership.problems().to_vec(),
+            epoch: 0,
         };
         let targets: Vec<u32> = membership
             .element_databases()
@@ -107,7 +109,18 @@ impl TreeMetadata {
                 sesno: metadata.source.sesno,
             });
         }
+        result.epoch = result.compute_epoch();
         Ok(result)
+    }
+    fn compute_epoch(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        for db in &self.databases {
+            db.dbnum.hash(&mut hash);
+            db.file.hash(&mut hash);
+            db.sesno.hash(&mut hash);
+        }
+        hash.finish()
     }
     pub fn databases(&self) -> &[TreeDatabase] {
         &self.databases
@@ -132,12 +145,11 @@ impl TreeMetadata {
             .collect()
     }
     pub fn epoch(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        self.session_fingerprint().hash(&mut hash);
-        hash.finish()
+        self.epoch
     }
 }
+
+type UdaBucket = HashMap<String, Vec<e3d_io::uda_catalog::UdaDefinition>>;
 
 /// One process-local, immutable view of the current MDB model tree.
 ///
@@ -164,6 +176,8 @@ pub struct DirectTreeService {
     scosel_scope: std::sync::Mutex<Option<Arc<MdbScoselScope>>>,
     /// 当前冻结会话内按 `(ispe, temp, bore)` 记忆的保温层厚度；随服务实例一同释放。
     ispe_memo: std::sync::Mutex<HashMap<(RefU64, i32, i32), Option<f32>>>,
+    /// 当前服务实例上按短 TTL 缓存的 UDA 大写名称索引桶，避免逐属性调用重扫 DICT 文件。
+    uda_bucket: std::sync::Mutex<Option<(std::time::Instant, Arc<UdaBucket>)>>,
 }
 
 impl DirectTreeService {
@@ -186,6 +200,7 @@ impl DirectTreeService {
             group_index: std::sync::Mutex::new(None),
             scosel_scope: std::sync::Mutex::new(None),
             ispe_memo: std::sync::Mutex::new(HashMap::new()),
+            uda_bucket: std::sync::Mutex::new(None),
         })
     }
 
@@ -477,40 +492,38 @@ impl DirectTreeService {
     }
 
     /// 解析 Dictionary 注册的 `:UDA` 属性（不走逐元素全量 `materialize`）：
-    /// 按 `UdaCatalogProvider::snapshot()` 的 `(epoch, Arc<UdaCatalog>)` 身份缓存大写名称索引表，
-    /// 先查字典再按需读元素显式流。
+    /// 在本服务实例内按 10 秒短 TTL 缓存 `Arc<UdaBucket>`，避免逐元素查询反复锁全局表并 `stat` 字典文件，
+    /// 仅在缓存未命中或过期时通过 `UdaCatalogProvider::snapshot()` 刷新。
     pub(crate) fn uda_attr_value(
         &self,
         refno: RefU64,
         bare_uda_name: &str,
     ) -> Option<aios_core::types::NamedAttrValue> {
-        type Bucket = HashMap<String, Vec<e3d_io::uda_catalog::UdaDefinition>>;
-        type BucketEntry = (u64, Arc<e3d_io::uda_catalog::UdaCatalog>, Arc<Bucket>);
-        static UDA_BY_NAME: std::sync::OnceLock<std::sync::Mutex<Vec<BucketEntry>>> =
-            std::sync::OnceLock::new();
+        const UDA_BUCKET_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 
         let target = bare_uda_name.trim().to_ascii_uppercase();
         if target.is_empty() {
             return None;
         }
 
-        let (cat_epoch, catalog) = super::uda_catalog_provider::UdaCatalogProvider::shared(
-            &self.membership,
-            self.reader.schema.clone(),
-        )
-        .snapshot()
-        .ok()?;
+        let cached_bucket = {
+            let guard = self.uda_bucket.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .filter(|(checked_at, _)| checked_at.elapsed() < UDA_BUCKET_TTL)
+                .map(|(_, bucket)| Arc::clone(bucket))
+        };
 
-        let bucket = {
-            let cache = UDA_BY_NAME.get_or_init(|| std::sync::Mutex::new(Vec::new()));
-            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(hit) = guard
-                .iter()
-                .find(|(ep, cat, _)| *ep == cat_epoch && Arc::ptr_eq(cat, &catalog))
-            {
-                Arc::clone(&hit.2)
-            } else {
-                let mut by_name: Bucket = HashMap::new();
+        let bucket = match cached_bucket {
+            Some(bucket) => bucket,
+            None => {
+                let (_, catalog) = super::uda_catalog_provider::UdaCatalogProvider::shared(
+                    &self.membership,
+                    self.reader.schema.clone(),
+                )
+                .snapshot()
+                .ok()?;
+                let mut by_name: UdaBucket = HashMap::new();
                 for def in catalog.definitions() {
                     if def.name.is_empty() {
                         continue;
@@ -521,10 +534,8 @@ impl DirectTreeService {
                         .push(def.clone());
                 }
                 let built = Arc::new(by_name);
-                if guard.len() >= 8 {
-                    guard.remove(0);
-                }
-                guard.push((cat_epoch, Arc::clone(&catalog), Arc::clone(&built)));
+                let mut guard = self.uda_bucket.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some((std::time::Instant::now(), Arc::clone(&built)));
                 built
             }
         };
@@ -1684,6 +1695,7 @@ mod lazy_live_tests {
             children_memo: std::sync::Mutex::new(HashMap::new()),
             resolved_memo: std::sync::Mutex::new(HashMap::new()),
             ispe_memo: std::sync::Mutex::new(HashMap::new()),
+            uda_bucket: std::sync::Mutex::new(None),
             group_index: std::sync::Mutex::new(None),
             scosel_scope: std::sync::Mutex::new(None),
         });
@@ -1717,6 +1729,7 @@ mod lazy_live_tests {
             children_memo: std::sync::Mutex::new(HashMap::new()),
             resolved_memo: std::sync::Mutex::new(HashMap::new()),
             ispe_memo: std::sync::Mutex::new(HashMap::new()),
+            uda_bucket: std::sync::Mutex::new(None),
             group_index: std::sync::Mutex::new(None),
             scosel_scope: std::sync::Mutex::new(None),
         });

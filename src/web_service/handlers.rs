@@ -3666,13 +3666,22 @@ pub async fn rule_check_bran_run_all(
         }
     }
     let service = super::mbd::service().await?;
+    let (scope_cfg, scope_cfg_warning) = rule_check::load_scope_naming_config_with_warning();
+    let mut scope_warnings = scope_warnings;
+    if let Some(warn) = scope_cfg_warning {
+        scope_warnings.push(warn);
+    }
     let mut per_branch = Vec::new();
     let mut brans_skipped = 0usize;
     let mut brans_missing_db = 0usize;
+    let mut group_failed_brans = 0usize;
+    let mut group_failure_msgs = 0usize;
     for (dbno, group) in by_db {
+        let group_len = group.len();
         let service = service.clone();
         let attrs = attrs.clone();
         let ids = ids.clone();
+        let scope_cfg = scope_cfg.clone();
         let outcome = tokio::task::spawn_blocking(move || {
             let set = service.build_set(dbno, None)?;
             let config = rule_check::bran_rules::BranRuleConfig::default();
@@ -3721,7 +3730,12 @@ pub async fn rule_check_bran_run_all(
                         ids.as_deref(),
                         &config,
                         rule_check::bran_rules::BranScope {
-                            instrument_tubing: rule_check::is_instrument_tubing_bran(branch, attrs),
+                            instrument_tubing: rule_check::is_instrument_tubing_refno_with_config(
+                                branch,
+                                Some(branch),
+                                attrs,
+                                &scope_cfg,
+                            ),
                             respect_scope,
                         },
                     ),
@@ -3741,14 +3755,21 @@ pub async fn rule_check_bran_run_all(
             Ok(Err(error)) => {
                 let msg = format!("{error:#}");
                 if msg.contains("没注册进这个 DbSet") {
-                    brans_missing_db += 1;
+                    brans_missing_db += group_len;
                 } else {
+                    group_failed_brans += group_len;
+                    group_failure_msgs += 1;
                     failures.push(format!("库 {dbno} 打不开: {msg}"));
                 }
             }
-            Err(join) => failures.push(format!("库 {dbno} 的评测任务异常结束: {join}")),
+            Err(join) => {
+                group_failed_brans += group_len;
+                group_failure_msgs += 1;
+                failures.push(format!("库 {dbno} 的评测任务异常结束: {join}"));
+            }
         }
     }
+    let branch_failed_count = failures.len().saturating_sub(group_failure_msgs);
     let mut aggregated = rule_check::bran_rules::aggregate_run_all(
         per_branch,
         ids.as_deref(),
@@ -3756,6 +3777,7 @@ pub async fn rule_check_bran_run_all(
         failures,
         started.elapsed().as_millis(),
     );
+    aggregated.brans_failed = branch_failed_count + group_failed_brans;
     aggregated.brans_skipped = brans_skipped;
     aggregated.brans_missing_db = brans_missing_db;
     if brans_missing_db > 0 {

@@ -3338,23 +3338,48 @@ pub(crate) fn resolve_rule_check_config_path() -> (std::path::PathBuf, bool) {
     )
 }
 
-pub fn current_scope_naming_config() -> ScopeNamingConfig {
+pub fn load_scope_naming_config_with_warning() -> (ScopeNamingConfig, Option<String>) {
     let (path, explicit) = resolve_rule_check_config_path();
     let mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
     static CACHE: std::sync::OnceLock<
-        std::sync::RwLock<Option<(std::path::PathBuf, Option<std::time::SystemTime>, ScopeNamingConfig)>>,
+        std::sync::RwLock<
+            Option<(
+                std::path::PathBuf,
+                Option<std::time::SystemTime>,
+                ScopeNamingConfig,
+                Option<String>,
+            )>,
+        >,
     > = std::sync::OnceLock::new();
     let lock = CACHE.get_or_init(|| std::sync::RwLock::new(None));
     if let Ok(guard) = lock.read()
-        && let Some((cached_path, cached_mtime, cached_cfg)) = guard.as_ref()
+        && let Some((cached_path, cached_mtime, cached_cfg, cached_warn)) = guard.as_ref()
         && *cached_path == path
         && *cached_mtime == mtime
     {
-        return cached_cfg.clone();
+        return (cached_cfg.clone(), cached_warn.clone());
     }
-    let (cfg, _) = load_scope_naming_config_from_path(&path, explicit);
+    let (cfg, warn) = load_scope_naming_config_from_path(&path, explicit);
     if let Ok(mut guard) = lock.write() {
-        *guard = Some((path, mtime, cfg.clone()));
+        *guard = Some((path, mtime, cfg.clone(), warn.clone()));
+    }
+    (cfg, warn)
+}
+
+pub fn current_scope_naming_config() -> ScopeNamingConfig {
+    static FAST_CACHE: std::sync::OnceLock<
+        std::sync::RwLock<Option<(std::time::Instant, ScopeNamingConfig)>>,
+    > = std::sync::OnceLock::new();
+    let lock = FAST_CACHE.get_or_init(|| std::sync::RwLock::new(None));
+    if let Ok(guard) = lock.read()
+        && let Some((checked_at, cfg)) = guard.as_ref()
+        && checked_at.elapsed() < std::time::Duration::from_secs(2)
+    {
+        return cfg.clone();
+    }
+    let (cfg, _) = load_scope_naming_config_with_warning();
+    if let Ok(mut guard) = lock.write() {
+        *guard = Some((std::time::Instant::now(), cfg.clone()));
     }
     cfg
 }
@@ -3372,8 +3397,11 @@ fn name_matches_any_keyword(name: &str, keywords: &[String]) -> bool {
 }
 
 /// 仪控仪表本体判定（#202 / #425）：仪控 `SITE` 下 `INST`，或仪控设备 `ZONE` 下 `INST`/`EQUI/EQUIP`。
-fn is_instrument_device(item: &Item, attrs: &dyn ElementAttributes) -> bool {
-    let cfg = current_scope_naming_config();
+fn is_instrument_device_with_config(
+    item: &Item,
+    attrs: &dyn ElementAttributes,
+    cfg: &ScopeNamingConfig,
+) -> bool {
     let bran = bran_of(item, attrs);
     let site_opt = ancestor_name_with_bran_fallback(item.refno, bran, "SITE", attrs);
     let site_is_inst = site_opt
@@ -3433,25 +3461,19 @@ pub(crate) fn is_inst_or_small_box_item(
 
 /// 仪表管 `ITUB` 判定（#204/#205/#207–#210/#212/#221 / #425）：
 /// 按 `ScopeNamingConfig` 匹配仪表管 `ZONE`（缺省含 `ITUB` / `YK-TUBE`）且所属 `SITE`（若有）匹配仪控站点。
-fn is_instrument_tubing(item: &Item, attrs: &dyn ElementAttributes) -> bool {
-    let cfg = current_scope_naming_config();
-    is_instrument_tubing_refno_with_config(item.refno, bran_of(item, attrs), attrs, &cfg)
+fn is_instrument_tubing_with_config(
+    item: &Item,
+    attrs: &dyn ElementAttributes,
+    cfg: &ScopeNamingConfig,
+) -> bool {
+    is_instrument_tubing_refno_with_config(item.refno, bran_of(item, attrs), attrs, cfg)
 }
 
-/// BRAN 是否在仪表管线区里（口径同 [`is_instrument_tubing`]）。BRAN 拓扑规则里仪表管专用的几条按它
+/// BRAN 是否在仪表管线区里（口径同 [`is_instrument_tubing_with_config`]）。BRAN 拓扑规则里仪表管专用的几条按它
 /// 圈定适用范围（[`bran_rules::BranScope`]）。
 pub fn is_instrument_tubing_bran(bran: RefU64, attrs: &dyn ElementAttributes) -> bool {
     let cfg = current_scope_naming_config();
     is_instrument_tubing_refno_with_config(bran, Some(bran), attrs, &cfg)
-}
-
-pub(crate) fn is_instrument_tubing_refno(
-    refno: RefU64,
-    bran: Option<RefU64>,
-    attrs: &dyn ElementAttributes,
-) -> bool {
-    let cfg = current_scope_naming_config();
-    is_instrument_tubing_refno_with_config(refno, bran, attrs, &cfg)
 }
 
 pub fn is_instrument_tubing_refno_with_config(
@@ -3475,8 +3497,12 @@ pub fn is_instrument_tubing_refno_with_config(
 }
 
 /// 高能管道判定（#202/#205）：非仪表管，`DN > 25 mm` 且（`press > 2 MPa` 或 `TEMP > 100℃`）。
-fn is_high_energy_pipe(item: &Item, attrs: &dyn ElementAttributes) -> bool {
-    if is_instrument_tubing(item, attrs) {
+fn is_high_energy_pipe_with_config(
+    item: &Item,
+    attrs: &dyn ElementAttributes,
+    cfg: &ScopeNamingConfig,
+) -> bool {
+    if is_instrument_tubing_with_config(item, attrs, cfg) {
         return false;
     }
     let bran = bran_of(item, attrs);
@@ -3588,7 +3614,7 @@ fn is_wall_penetrating(
     crosses_thin && overlaps_long && overlaps_z
 }
 
-/// 解析仪控位号标记（优先 `:YKSX`/`YKSX`，其次标准字典 `SPLN` 或 `SPSP`/`:MDSComment` 中的 `YKSX=` 键值）。
+/// 解析仪控位号标记（优先 `:YKSX`/`YKSX`，其次 `SPSP`/`:MDSComment` 中的 `YKSX=` 键值）。
 pub(crate) fn resolve_yksx_tag(
     refno: RefU64,
     bran: Option<RefU64>,
@@ -3600,11 +3626,6 @@ pub(crate) fn resolve_yksx_tag(
         {
             return Some(v.trim().to_string());
         }
-    }
-    if let Some(v) = attrs.attr_string_of(refno, "SPLN")
-        && !v.trim().is_empty()
-    {
-        return Some(v.trim().to_string());
     }
     for owner in std::iter::once(refno).chain(bran) {
         for key in ["SPSP", ":MDSComment"] {
@@ -4147,6 +4168,7 @@ fn matches_name_predicate(
     item: &Item,
     predicate: NamePredicate,
     attrs: &dyn ElementAttributes,
+    cfg: &ScopeNamingConfig,
 ) -> bool {
     let refno = item.refno;
     match predicate {
@@ -4228,10 +4250,10 @@ fn matches_name_predicate(
         NamePredicate::ExcludeSpecValues(excluded) => {
             !excluded.contains(&attrs.spec_value_of(refno))
         }
-        NamePredicate::InstrumentDevice => is_instrument_device(item, attrs),
-        NamePredicate::InstrumentTubing => is_instrument_tubing(item, attrs),
-        NamePredicate::NonInstrumentTubing => !is_instrument_tubing(item, attrs),
-        NamePredicate::HighEnergyPipe => is_high_energy_pipe(item, attrs),
+        NamePredicate::InstrumentDevice => is_instrument_device_with_config(item, attrs, cfg),
+        NamePredicate::InstrumentTubing => is_instrument_tubing_with_config(item, attrs, cfg),
+        NamePredicate::NonInstrumentTubing => !is_instrument_tubing_with_config(item, attrs, cfg),
+        NamePredicate::HighEnergyPipe => is_high_energy_pipe_with_config(item, attrs, cfg),
         NamePredicate::LiquidRootValve => is_liquid_root_valve(item, attrs),
         NamePredicate::ElecOrInstCabinetZone => is_elec_or_inst_cabinet_zone(item, attrs),
         NamePredicate::WallMountedCaseBox => is_wall_mounted_case_box(item, attrs),
@@ -4376,13 +4398,14 @@ fn collect_set_items(
     tubes: &HashMap<RefU64, Aabb>,
     equipment: &HashMap<RefU64, Aabb>,
     attrs: &dyn ElementAttributes,
+    scope_cfg: &ScopeNamingConfig,
 ) -> Vec<Item> {
     let items: Vec<Item> = entries
         .iter()
         .filter(|i| spec.nouns.contains(&i.noun.as_str()))
         .cloned()
         .collect();
-    finalize_collected_set_items(spec, items, tubes, equipment, attrs)
+    finalize_collected_set_items(spec, items, tubes, equipment, attrs, scope_cfg)
 }
 
 fn finalize_collected_set_items(
@@ -4391,6 +4414,7 @@ fn finalize_collected_set_items(
     tubes: &HashMap<RefU64, Aabb>,
     equipment: &HashMap<RefU64, Aabb>,
     attrs: &dyn ElementAttributes,
+    scope_cfg: &ScopeNamingConfig,
 ) -> Vec<Item> {
     if spec.include_tube_union {
         items.extend(tubes.iter().map(|(&refno, &aabb)| Item {
@@ -4424,7 +4448,7 @@ fn finalize_collected_set_items(
     }
     let mut filtered = Vec::with_capacity(items.len());
     for mut item in items {
-        if !matches_name_predicate(&item, spec.name_predicate, attrs) {
+        if !matches_name_predicate(&item, spec.name_predicate, attrs, scope_cfg) {
             continue;
         }
         if let Some((key, min_val)) = spec.min_attr_f64 {
@@ -4566,6 +4590,8 @@ fn evaluate_raw(
     evaluate_raw_scoped(rule, entries, tubes, equipment, attrs, precise_mode, None)
 }
 
+const NEGATIVE_OPENING_NOUNS: &[&str] = &["NBOX", "NCYL", "NXTR"];
+
 fn evaluate_raw_scoped(
     rule: &'static RuleSpec,
     entries: &[Item],
@@ -4575,12 +4601,19 @@ fn evaluate_raw_scoped(
     precise_mode: bool,
     scope: Option<&SiteZoneScope>,
 ) -> RawRuleResult {
-    let all_source = collect_set_items(&rule.source, entries, tubes, equipment, attrs);
+    let scope_cfg = current_scope_naming_config();
+    let all_source = collect_set_items(&rule.source, entries, tubes, equipment, attrs, &scope_cfg);
     let target_items = match &rule.target {
-        TargetSpec::Set(spec) => collect_set_items(spec, entries, tubes, equipment, attrs),
+        TargetSpec::Set(spec) => {
+            collect_set_items(spec, entries, tubes, equipment, attrs, &scope_cfg)
+        }
         TargetSpec::SameAsSource => all_source.clone(),
         TargetSpec::AnyOther => {
-            let mut all = entries.to_vec();
+            let mut all: Vec<Item> = entries
+                .iter()
+                .filter(|i| !NEGATIVE_OPENING_NOUNS.contains(&i.noun.as_str()))
+                .cloned()
+                .collect();
             all.extend(tubes.iter().map(|(&refno, &aabb)| Item {
                 refno,
                 noun: "TUBI".to_string(),
@@ -4592,7 +4625,10 @@ fn evaluate_raw_scoped(
         TargetSpec::AnyOtherExcept(excluded) => {
             let mut all: Vec<Item> = entries
                 .iter()
-                .filter(|i| !excluded.contains(&i.noun.as_str()))
+                .filter(|i| {
+                    !NEGATIVE_OPENING_NOUNS.contains(&i.noun.as_str())
+                        && !excluded.contains(&i.noun.as_str())
+                })
                 .cloned()
                 .collect();
             if !excluded.contains(&"TUBI") {
@@ -5093,6 +5129,7 @@ struct BatchEvalCache<'a> {
     equipment: &'a HashMap<RefU64, Aabb>,
     attrs: &'a dyn ElementAttributes,
     scope: Option<&'a SiteZoneScope>,
+    scope_cfg: &'a ScopeNamingConfig,
     scope_memo: HashMap<RefU64, bool>,
     scoped_partition: Option<ScopedPartition>,
     full_sets: HashMap<SetSpecKey, CachedSet>,
@@ -5110,6 +5147,7 @@ impl<'a> BatchEvalCache<'a> {
         equipment: &'a HashMap<RefU64, Aabb>,
         attrs: &'a dyn ElementAttributes,
         scope: Option<&'a SiteZoneScope>,
+        scope_cfg: &'a ScopeNamingConfig,
     ) -> Self {
         let mut by_noun: HashMap<&'a str, Vec<usize>> = HashMap::new();
         for (idx, item) in entries.iter().enumerate() {
@@ -5122,6 +5160,7 @@ impl<'a> BatchEvalCache<'a> {
             equipment,
             attrs,
             scope,
+            scope_cfg,
             scope_memo: HashMap::new(),
             scoped_partition: None,
             full_sets: HashMap::new(),
@@ -5180,7 +5219,14 @@ impl<'a> BatchEvalCache<'a> {
 
     fn collect_from_full_buckets(&self, spec: &SetSpec) -> Vec<Item> {
         let base_items = select_items_by_nouns(self.entries, &self.by_noun, spec.nouns);
-        finalize_collected_set_items(spec, base_items, self.tubes, self.equipment, self.attrs)
+        finalize_collected_set_items(
+            spec,
+            base_items,
+            self.tubes,
+            self.equipment,
+            self.attrs,
+            self.scope_cfg,
+        )
     }
 
     fn ensure_full_set(&mut self, spec: &SetSpec) -> SetSpecKey {
@@ -5220,6 +5266,7 @@ impl<'a> BatchEvalCache<'a> {
                 &part.tubes,
                 &part.equipment,
                 self.attrs,
+                self.scope_cfg,
             )
         };
         let arc = Arc::new(scoped_vec);
@@ -5243,7 +5290,12 @@ impl<'a> BatchEvalCache<'a> {
             }
             TargetSpec::AnyOther => {
                 if self.any_other.is_none() {
-                    let mut all = self.entries.to_vec();
+                    let mut all: Vec<Item> = self
+                        .entries
+                        .iter()
+                        .filter(|i| !NEGATIVE_OPENING_NOUNS.contains(&i.noun.as_str()))
+                        .cloned()
+                        .collect();
                     all.extend(self.tubes.iter().map(|(&refno, &aabb)| Item {
                         refno,
                         noun: "TUBI".to_string(),
@@ -5261,7 +5313,10 @@ impl<'a> BatchEvalCache<'a> {
                     let mut all: Vec<Item> = self
                         .entries
                         .iter()
-                        .filter(|i| !excluded.contains(&i.noun.as_str()))
+                        .filter(|i| {
+                            !NEGATIVE_OPENING_NOUNS.contains(&i.noun.as_str())
+                                && !excluded.contains(&i.noun.as_str())
+                        })
                         .cloned()
                         .collect();
                     if !excluded.contains(&"TUBI") {
@@ -5824,6 +5879,10 @@ pub async fn run_with(
             .collect();
         (rules, warnings)
     };
+    let (scope_cfg, scope_cfg_warn) = load_scope_naming_config_with_warning();
+    if let Some(warn) = scope_cfg_warn {
+        warnings.push(warn);
+    }
 
     // 批内统一挂上属性记忆包装，避免 82 条规则对同一物项/父 BRAN 反复读取 Dabacon。
     let attrs: Arc<dyn ElementAttributes> = Arc::new(MemoizedElementAttributes::new(attrs));
@@ -5901,6 +5960,7 @@ pub async fn run_with(
             &equipment,
             attrs.as_ref(),
             resolved_scope.as_ref(),
+            &scope_cfg,
         );
         let raws: Vec<RawRuleResult> = rules
             .iter()
@@ -8588,10 +8648,17 @@ mod tests {
         };
 
         let memo = MemoizedElementAttributes::new(Arc::new(st) as Arc<dyn ElementAttributes>);
+        let scope_cfg = ScopeNamingConfig::default();
         for scope_opt in [None, Some(&scope)] {
             for precise_mode in [false, true] {
-                let mut batch =
-                    BatchEvalCache::new(&entries, &tubes, &equipment, &memo, scope_opt);
+                let mut batch = BatchEvalCache::new(
+                    &entries,
+                    &tubes,
+                    &equipment,
+                    &memo,
+                    scope_opt,
+                    &scope_cfg,
+                );
                 for &rule in &all_rules {
                     let expected = finalize(
                         evaluate_raw_scoped(
@@ -8668,10 +8735,10 @@ mod tests {
     }
 
     #[test]
-    fn olet_directed_clearance_resolves_pdms_ori_euler_ori_and_spsp_spln_tags() {
+    fn olet_directed_clearance_resolves_pdms_ori_euler_ori_and_spsp_yksx_tags() {
         let mut st = attrs();
-        // OLET 1: lateral +Y via PDMS ORI string, tag via SPLN (no :YKSX UDA)
-        st.attrs.insert((RefU64(1), "SPLN"), "1RCP021ST".into());
+        // OLET 1: lateral +Y via PDMS ORI string, tag via :YKSX (SPLN must no longer be treated as YKSX)
+        st.attrs.insert((RefU64(1), ":YKSX"), "1RCP021ST".into());
         st.attrs.insert((RefU64(1), "ORI"), "Y IS E AND Z IS N WRT /*".into());
         // OLET 2: lateral +Y via owner-chain Dabacon Euler angles:
         // owner Rz(90) * item Ry(90) * [0,0,1] = Rz(90) * [1,0,0] = [0,1,0] (+Y)
@@ -8844,6 +8911,44 @@ mod tests {
                 &cwd,
             ),
             (explicit, true)
+        );
+    }
+
+    #[test]
+    fn resolve_yksx_tag_ignores_spln_spool_name() {
+        let mut st = attrs();
+        st.attrs.insert((RefU64(1), "SPLN"), "1RCP021ST".into());
+        assert_eq!(resolve_yksx_tag(RefU64(1), None, &st), None);
+
+        st.attrs.insert((RefU64(2), ":YKSX"), "1RCP021ST".into());
+        assert_eq!(resolve_yksx_tag(RefU64(2), None, &st).as_deref(), Some("1RCP021ST"));
+    }
+
+    #[test]
+    fn negative_openings_excluded_from_any_other_targets() {
+        let st = attrs();
+        let entries = entries_of(&[
+            bbox(1, "EQUI", [0.0, 0.0, 0.0], [500.0, 500.0, 500.0]),
+            bbox(2, "NBOX", [520.0, 0.0, 0.0], [800.0, 500.0, 500.0]),
+            bbox(3, "NCYL", [520.0, 0.0, 0.0], [800.0, 500.0, 500.0]),
+            bbox(4, "NXTR", [520.0, 0.0, 0.0], [800.0, 500.0, 500.0]),
+        ]);
+        // layout-019 uses TargetSpec::AnyOtherExcept(DOOR/FLOOR/WALL) and BatchEvalCache uses AnyOtherExcept
+        let rule19 = select_rules(Some(&["layout-019".to_string()])).0[0];
+        let res = evaluate(rule19, &entries, &HashMap::new(), &st);
+        assert!(
+            res.violations.is_empty(),
+            "negative openings NBOX/NCYL/NXTR must not trigger AnyOtherExcept violations: {:?}",
+            res.violations
+        );
+        let scope_cfg = ScopeNamingConfig::default();
+        let tubes = HashMap::new();
+        let equipment = HashMap::new();
+        let mut batch = BatchEvalCache::new(&entries, &tubes, &equipment, &st, None, &scope_cfg);
+        let batch_raw = batch.evaluate_rule(rule19, false);
+        assert!(
+            batch_raw.findings.is_empty(),
+            "BatchEvalCache AnyOtherExcept must also ignore negative openings"
         );
     }
 }

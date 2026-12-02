@@ -1,6 +1,6 @@
 //! 属性 / 命名 / 人员通道 / 桥架分层序列 / 火灾分区校验规则（S4 / S5 / S6 / S8 族，GitHub #174）。
 //!
-//! 落地 **13 条** 表驱动与外置可配置规则：
+//! 落地 **21 条** 表驱动与外置可配置规则：
 //!
 //! - **人员通道包络（3 条）**：`layout-020`（#191 通道净空障碍）、`layout-027`（#196 PATH 通道宽 ≥600 mm）、
 //!   `layout-028`（#197 PATH 通道高 ≥2200 mm）；
@@ -906,8 +906,8 @@ fn effective_insulation_mm(refno: RefU64, attrs: &dyn ElementAttributes) -> f32 
     resolve_effective_insulation_mm(refno, None, attrs)
 }
 
-fn is_itub_item(refno: RefU64, attrs: &dyn ElementAttributes) -> bool {
-    super::is_instrument_tubing_refno(refno, attrs.branch_root_of(refno), attrs)
+fn is_itub_item(refno: RefU64, attrs: &dyn ElementAttributes, cfg: &super::ScopeNamingConfig) -> bool {
+    super::is_instrument_tubing_refno_with_config(refno, attrs.branch_root_of(refno), attrs, cfg)
 }
 
 fn is_room_volume_pane(cand: &RoomItem, attrs: &dyn ElementAttributes) -> bool {
@@ -1333,7 +1333,11 @@ pub fn evaluate_attrs(
     let scope_set: Option<HashSet<RefU64>> = scope_order.map(|s| s.iter().copied().collect());
     let scope = scope_set.as_ref();
     let (rules, unknown) = select_attr_rules(ids);
+    let (scope_naming_cfg, scope_naming_warn) = super::load_scope_naming_config_with_warning();
     let mut warnings = semantics.warnings.clone();
+    if let Some(warn) = scope_naming_warn {
+        warnings.push(warn);
+    }
     for id in unknown {
         warnings.push(format!("未知属性规则 id: {id}"));
     }
@@ -1405,6 +1409,10 @@ pub fn evaluate_attrs(
                             || box_ids.contains(&cand.refno)
                             || equi_owner.is_some_and(|e| e == cand.refno)
                             || is_room_volume_pane(cand, attrs)
+                            || matches!(
+                                cand.noun.as_str(),
+                                "NBOX" | "NCYL" | "NXTR" | "HOLE" | "OPEN" | "SLH"
+                            )
                         {
                             continue;
                         }
@@ -1647,7 +1655,8 @@ pub fn evaluate_attrs(
             AttrRuleKind::ItubInsulationConsistency => {
                 let mut seen_brans: HashSet<RefU64> = HashSet::new();
                 for item in entries.iter().filter(|e| {
-                    PIPE_NOUNS.contains(&e.noun.as_str()) && is_itub_item(e.refno, attrs)
+                    PIPE_NOUNS.contains(&e.noun.as_str())
+                        && is_itub_item(e.refno, attrs, &scope_naming_cfg)
                 }) {
                     let bran = attrs.branch_root_of(item.refno).unwrap_or(item.refno);
                     if !seen_brans.insert(bran) {
@@ -1689,7 +1698,8 @@ pub fn evaluate_attrs(
             AttrRuleKind::ItubInsulationThickness40 => {
                 let mut seen_brans: HashSet<RefU64> = HashSet::new();
                 for item in entries.iter().filter(|e| {
-                    PIPE_NOUNS.contains(&e.noun.as_str()) && is_itub_item(e.refno, attrs)
+                    PIPE_NOUNS.contains(&e.noun.as_str())
+                        && is_itub_item(e.refno, attrs, &scope_naming_cfg)
                 }) {
                     let bran = attrs.branch_root_of(item.refno).unwrap_or(item.refno);
                     if !seen_brans.insert(bran) {
@@ -2833,15 +2843,26 @@ pub async fn run(
     if !ready {
         extra_warnings.push(format!("空间树未就绪（{tree_state}），属性规则结果为空"));
     } else {
-        let existing: HashSet<RefU64> = entries.iter().map(|e| e.refno).collect();
-        let neg_openings = super::load_negative_openings(Arc::clone(&attrs)).await;
-        for (refno, noun, aabb) in neg_openings.iter() {
-            if !existing.contains(refno) {
-                entries.push(RoomItem {
-                    refno: *refno,
-                    noun: noun.clone(),
-                    aabb: *aabb,
-                });
+        let (selected_rules, _) = select_attr_rules(ids.as_deref());
+        let needs_neg_openings = selected_rules.iter().any(|r| {
+            matches!(
+                r.kind,
+                AttrRuleKind::SupportEmbeddedPlateMargins
+                    | AttrRuleKind::EmptyVvOpeningHeightAboveFloor
+                    | AttrRuleKind::EmptyVvOpeningRequiresMesh
+            )
+        });
+        if needs_neg_openings {
+            let existing: HashSet<RefU64> = entries.iter().map(|e| e.refno).collect();
+            let neg_openings = super::load_negative_openings(Arc::clone(&attrs)).await;
+            for (refno, noun, aabb) in neg_openings.iter() {
+                if !existing.contains(refno) {
+                    entries.push(RoomItem {
+                        refno: *refno,
+                        noun: noun.clone(),
+                        aabb: *aabb,
+                    });
+                }
             }
         }
     }
@@ -3880,5 +3901,33 @@ instrument_tubing_zone_keywords = ["CUSTOM-TUB"]
         let r33 = resp.results.iter().find(|r| r.id == "layout-033").unwrap();
         assert_eq!(r33.violation_total, 1, "only SOCKOLET fails layout-033, standard TEE passes: {:?}", r33.violations);
         assert_eq!(r33.violations[0].source_refno, RefU64(3).to_pdms_str());
+    }
+
+    #[test]
+    fn walkway_clearance_ignores_negative_opening_volumes() {
+        let mut st = stub();
+        st.ancestors
+            .insert((RefU64(1), "SITE"), (RefU64(100), "/PATH-SITE".into()));
+
+        let entries = vec![
+            item(1, "BOX", [0.0, 0.0, 0.0], [800.0, 2000.0, 2400.0]),
+            item(2, "NBOX", [100.0, 200.0, 0.0], [700.0, 1200.0, 2200.0]),
+            item(3, "HOLE", [100.0, 1300.0, 0.0], [700.0, 1800.0, 2200.0]),
+        ];
+
+        let resp = evaluate_attrs(
+            &RoomSemantics::default(),
+            &entries,
+            Some(&["layout-020".into()]),
+            None,
+            &st,
+            &AttrRuleConfig::default(),
+        );
+        let r20 = resp.results.iter().find(|r| r.id == "layout-020").unwrap();
+        assert_eq!(
+            r20.violation_total, 0,
+            "doorway holes / negative openings must not flag walkway obstructions: {:?}",
+            r20.violations
+        );
     }
 }
