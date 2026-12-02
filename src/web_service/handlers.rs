@@ -3581,9 +3581,17 @@ pub async fn rule_check_bran_run(
     let config = rule_check::bran_rules::BranRuleConfig::default();
     // 读不到属性面就不知道是不是仪表管线：照旧全跑，不按范围跳过。
     let scope = match state.direct_tree.get().await {
-        Ok(service) => tokio::task::spawn_blocking(move || rule_check::bran_rules::BranScope {
-            instrument_tubing: rule_check::is_instrument_tubing_bran(branch, service.as_ref()),
-            respect_scope,
+        Ok(service) => tokio::task::spawn_blocking(move || {
+            let (scope_cfg, _) = rule_check::load_scope_naming_config_with_warning();
+            rule_check::bran_rules::BranScope {
+                instrument_tubing: rule_check::is_instrument_tubing_refno_with_config(
+                    branch,
+                    Some(branch),
+                    service.as_ref(),
+                    &scope_cfg,
+                ),
+                respect_scope,
+            }
         })
         .await
         .ok(),

@@ -6,12 +6,17 @@
 //!   `layout-028`（#197 PATH 通道高 ≥2200 mm）；
 //! - **工艺管道属性与接头限制（2 条）**：`layout-030`（#199 氢气管道禁短半径弯头与 SW 承插焊）、
 //!   `layout-033`（#200 CL6000 支管限用 VM 管座 `CP04E4001-036`）；
-//! - **仪控保温属性（2 条）**：`inst-031`（#229 工艺管不保温则引出仪表管不保温）、
-//!   `inst-032`（#230 保温仪表管厚度 =40 mm）；
-//! - **电气命名与桥架分层/互斥（3 条）**：`elec-026`（#269 命名规定可配置表）、
-//!   `elec-035`（#276 多层桥架从上到下 `MV→LV→C→M`）、`elec-036`（#277 同支吊架桥架序列互斥可配置表）；
+//! - **仪控检修空间与保温属性（3 条）**：`inst-020`（#220 仪表/小三箱检修最小操作空间）、
+//!   `inst-031`（#229 工艺管不保温则引出仪表管不保温）、`inst-032`（#230 保温仪表管厚度 =40 mm）；
+//! - **电气命名、支吊架与竖梯/预埋件净距（6 条）**：`elec-012`（#242 竖梯圆板中心距孔洞或墙体边缘）、
+//!   `elec-013`（#243 S2 型支吊架方钢端距托臂圆板）、`elec-026`（#269 命名规定可配置表）、
+//!   `elec-035`（#276 多层桥架从上到下 `MV→LV→C→M`）、`elec-036`（#277 同支吊架桥架序列互斥可配置表）、
+//!   `elec-038`（#278 支吊架预埋件距孔洞或墙体边缘）；
 //! - **火灾分区判定与序列一致（3 条）**：`elec-042`（#282 扩散性火灾分区红色高亮）、
-//!   `elec-043`（#283 局部性火灾分区黄色高亮）、`elec-044`（#284 桥架序列与房间 `:Firezone` 序列一致）。
+//!   `elec-043`（#283 局部性火灾分区黄色高亮）、`elec-044`（#284 桥架序列与房间 `:Firezone` 序列一致）；
+//! - **通风支吊架、孔洞与阀门支架（4 条）**：`hvac-006`（#292 支吊架手动按序间距）、
+//!   `hvac-008`（#294 空 VV 孔洞距地面高度）、`hvac-022`（#305 空 VV 孔洞 MESH 风口）、
+//!   `hvac-028`（#306 防火/隔离/止回阀单独支架）。
 //!
 //! 入口：`GET /api/v1/rule-check/attrs/rules` 与 `GET /api/v1/rule-check/attrs/run[?rules=...&refno=...]`。
 
@@ -2112,13 +2117,12 @@ pub fn evaluate_attrs(
             }
             AttrRuleKind::InstOperatorMaintenanceSpace => {
                 // 仪控#20（#220 / #425）：仪表或小三箱前向（P80/操作面）1.5×1.0 m、高 2.0 m 检修操作空间内不得有障碍物
-                let scope_naming = super::current_scope_naming_config();
                 for item in entries {
                     if !super::is_inst_or_small_box_item(
                         item.refno,
                         &item.noun,
                         attrs,
-                        &scope_naming,
+                        &scope_naming_cfg,
                     ) {
                         continue;
                     }
@@ -2844,14 +2848,9 @@ pub async fn run(
         extra_warnings.push(format!("空间树未就绪（{tree_state}），属性规则结果为空"));
     } else {
         let (selected_rules, _) = select_attr_rules(ids.as_deref());
-        let needs_neg_openings = selected_rules.iter().any(|r| {
-            matches!(
-                r.kind,
-                AttrRuleKind::SupportEmbeddedPlateMargins
-                    | AttrRuleKind::EmptyVvOpeningHeightAboveFloor
-                    | AttrRuleKind::EmptyVvOpeningRequiresMesh
-            )
-        });
+        let needs_neg_openings = selected_rules
+            .iter()
+            .any(|r| rule_needs_negative_openings(r.kind));
         if needs_neg_openings {
             let existing: HashSet<RefU64> = entries.iter().map(|e| e.refno).collect();
             let neg_openings = super::load_negative_openings(Arc::clone(&attrs)).await;
@@ -3930,4 +3929,43 @@ instrument_tubing_zone_keywords = ["CUSTOM-TUB"]
             r20.violations
         );
     }
+
+    #[test]
+    fn elec_012_requires_negative_openings_and_detects_nbox_hole_clearance() {
+        assert!(rule_needs_negative_openings(
+            AttrRuleKind::VerticalLadderDiscClearance
+        ));
+        assert!(!rule_needs_negative_openings(AttrRuleKind::WalkwayClearance));
+
+        let mut st = stub();
+        st.names.insert(RefU64(1), "/EL-RISER-R2".into());
+        st.attrs.insert((RefU64(1), "P5"), "0,0,100".into());
+
+        let entries = vec![
+            item(1, "CTRAY", [-50.0, -50.0, 0.0], [50.0, 50.0, 200.0]),
+            item(2, "NBOX", [50.0, -50.0, 0.0], [200.0, 50.0, 200.0]),
+        ];
+
+        let resp = evaluate_attrs(
+            &RoomSemantics::default(),
+            &entries,
+            Some(&["elec-012".into()]),
+            None,
+            &st,
+            &AttrRuleConfig::default(),
+        );
+        let r12 = resp.results.iter().find(|r| r.id == "elec-012").unwrap();
+        assert_eq!(r12.violation_total, 1, "elec-012 must flag nearby NBOX hole: {:?}", r12.violations);
+        assert!((r12.violations[0].measured_mm.unwrap() - 50.0).abs() < 0.1);
+    }
+}
+
+fn rule_needs_negative_openings(kind: AttrRuleKind) -> bool {
+    matches!(
+        kind,
+        AttrRuleKind::SupportEmbeddedPlateMargins
+            | AttrRuleKind::EmptyVvOpeningHeightAboveFloor
+            | AttrRuleKind::EmptyVvOpeningRequiresMesh
+            | AttrRuleKind::VerticalLadderDiscClearance
+    )
 }

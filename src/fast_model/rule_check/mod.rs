@@ -4587,10 +4587,27 @@ fn evaluate_raw(
     attrs: &dyn ElementAttributes,
     precise_mode: bool,
 ) -> RawRuleResult {
-    evaluate_raw_scoped(rule, entries, tubes, equipment, attrs, precise_mode, None)
+    evaluate_raw_scoped(
+        rule,
+        entries,
+        tubes,
+        equipment,
+        attrs,
+        precise_mode,
+        None,
+        &ScopeNamingConfig::default(),
+    )
 }
 
 const NEGATIVE_OPENING_NOUNS: &[&str] = &["NBOX", "NCYL", "NXTR"];
+
+fn rules_need_negative_openings(rules: &[&'static RuleSpec]) -> bool {
+    let contains_neg = |nouns: &[&str]| nouns.iter().any(|n| NEGATIVE_OPENING_NOUNS.contains(n));
+    rules.iter().any(|rule| {
+        contains_neg(rule.source.nouns)
+            || matches!(rule.target, TargetSpec::Set(spec) if contains_neg(spec.nouns))
+    })
+}
 
 fn evaluate_raw_scoped(
     rule: &'static RuleSpec,
@@ -4600,12 +4617,12 @@ fn evaluate_raw_scoped(
     attrs: &dyn ElementAttributes,
     precise_mode: bool,
     scope: Option<&SiteZoneScope>,
+    scope_cfg: &ScopeNamingConfig,
 ) -> RawRuleResult {
-    let scope_cfg = current_scope_naming_config();
-    let all_source = collect_set_items(&rule.source, entries, tubes, equipment, attrs, &scope_cfg);
+    let all_source = collect_set_items(&rule.source, entries, tubes, equipment, attrs, scope_cfg);
     let target_items = match &rule.target {
         TargetSpec::Set(spec) => {
-            collect_set_items(spec, entries, tubes, equipment, attrs, &scope_cfg)
+            collect_set_items(spec, entries, tubes, equipment, attrs, scope_cfg)
         }
         TargetSpec::SameAsSource => all_source.clone(),
         TargetSpec::AnyOther => {
@@ -5901,9 +5918,7 @@ pub async fn run_with(
     };
     if !ready {
         warnings.push(format!("空间树未就绪（{tree_state}），结果为空"));
-    } else if wanted_nouns.as_ref().is_none_or(|set| {
-        set.contains("NBOX") || set.contains("NCYL") || set.contains("NXTR")
-    }) {
+    } else if rules_need_negative_openings(&rules) {
         let existing: HashSet<RefU64> = entries.iter().map(|e| e.refno).collect();
         let neg_openings = load_negative_openings(Arc::clone(&attrs)).await;
         for (refno, noun, aabb) in neg_openings.iter() {
@@ -8179,6 +8194,7 @@ mod tests {
             &stub,
             false,
             Some(&scope),
+            &ScopeNamingConfig::default(),
         );
         let wall_res = finalize(raw_wall, None);
         assert_eq!(wall_res.source_items, 1);
@@ -8195,6 +8211,7 @@ mod tests {
             &stub,
             false,
             Some(&scope),
+            &ScopeNamingConfig::default(),
         );
         let pipe_res = finalize(raw_pipe, None);
         assert_eq!(pipe_res.source_items, 1);
@@ -8669,6 +8686,7 @@ mod tests {
                             &memo,
                             precise_mode,
                             scope_opt,
+                            &scope_cfg,
                         ),
                         None,
                     );
@@ -8925,30 +8943,57 @@ mod tests {
     }
 
     #[test]
-    fn negative_openings_excluded_from_any_other_targets() {
-        let st = attrs();
-        let entries = entries_of(&[
-            bbox(1, "EQUI", [0.0, 0.0, 0.0], [500.0, 500.0, 500.0]),
-            bbox(2, "NBOX", [520.0, 0.0, 0.0], [800.0, 500.0, 500.0]),
-            bbox(3, "NCYL", [520.0, 0.0, 0.0], [800.0, 500.0, 500.0]),
-            bbox(4, "NXTR", [520.0, 0.0, 0.0], [800.0, 500.0, 500.0]),
+    fn negative_openings_excluded_from_any_other_and_except_targets() {
+        let mut st = attrs();
+        st.names.insert(RefU64(100), "/ACT-YC".into());
+        st.ancestors
+            .insert((RefU64(1), "EQUI"), (RefU64(100), "/ACT-YC".into()));
+        st.names.insert(RefU64(200), "/1ZZZL001".into());
+        st.ancestors
+            .insert((RefU64(10), "EQUI"), (RefU64(200), "/1ZZZL001".into()));
+
+        // Case 1: layout-019 uses TargetSpec::AnyOther (200mm threshold)
+        let entries_any = entries_of(&[
+            bbox(1, "BOX", [0.0, 0.0, 0.0], [500.0, 500.0, 500.0]),
+            bbox(2, "NBOX", [510.0, 0.0, 0.0], [600.0, 500.0, 500.0]),
+            bbox(3, "NCYL", [510.0, 0.0, 0.0], [600.0, 500.0, 500.0]),
+            bbox(4, "NXTR", [510.0, 0.0, 0.0], [600.0, 500.0, 500.0]),
+            bbox(5, "SCTN", [650.0, 0.0, 0.0], [800.0, 500.0, 500.0]),
         ]);
-        // layout-019 uses TargetSpec::AnyOtherExcept(DOOR/FLOOR/WALL) and BatchEvalCache uses AnyOtherExcept
-        let rule19 = select_rules(Some(&["layout-019".to_string()])).0[0];
-        let res = evaluate(rule19, &entries, &HashMap::new(), &st);
-        assert!(
-            res.violations.is_empty(),
-            "negative openings NBOX/NCYL/NXTR must not trigger AnyOtherExcept violations: {:?}",
-            res.violations
-        );
+        let rule19 = rule_by_id("layout-019");
+        let res19 = evaluate(rule19, &entries_any, &HashMap::new(), &st);
+        assert_eq!(res19.violations.len(), 1, "layout-019 must flag SCTN only: {:?}", res19.violations);
+        assert_eq!(res19.violations[0].target.refno, RefU64(5));
+
         let scope_cfg = ScopeNamingConfig::default();
         let tubes = HashMap::new();
-        let equipment = HashMap::new();
-        let mut batch = BatchEvalCache::new(&entries, &tubes, &equipment, &st, None, &scope_cfg);
-        let batch_raw = batch.evaluate_rule(rule19, false);
-        assert!(
-            batch_raw.findings.is_empty(),
-            "BatchEvalCache AnyOtherExcept must also ignore negative openings"
-        );
+        let eq_any = equipment_unions(&entries_any, &st);
+        let mut batch_any = BatchEvalCache::new(&entries_any, &tubes, &eq_any, &st, None, &scope_cfg);
+        let batch_any_res = finalize(batch_any.evaluate_rule(rule19, false), None);
+        assert_eq!(batch_any_res.violations.len(), 1);
+        assert_eq!(batch_any_res.violations[0].target.refno, RefU64(5));
+
+        // Case 2: elec-039 uses TargetSpec::AnyOtherExcept(WALL_NOUNS) (800mm threshold)
+        let entries_except = entries_of(&[
+            bbox(10, "BOX", [2000.0, 0.0, 0.0], [2500.0, 500.0, 500.0]),
+            bbox(11, "WALL", [2510.0, 0.0, 0.0], [2600.0, 500.0, 500.0]),
+            bbox(12, "NBOX", [2510.0, 0.0, 0.0], [2600.0, 500.0, 500.0]),
+            bbox(13, "NCYL", [2510.0, 0.0, 0.0], [2600.0, 500.0, 500.0]),
+            bbox(14, "NXTR", [2510.0, 0.0, 0.0], [2600.0, 500.0, 500.0]),
+            bbox(15, "SCTN", [2700.0, 0.0, 0.0], [2900.0, 500.0, 500.0]),
+        ]);
+        let rule39 = rule_by_id("elec-039");
+        let res39 = evaluate(rule39, &entries_except, &HashMap::new(), &st);
+        assert_eq!(res39.violations.len(), 1, "elec-039 must flag SCTN only: {:?}", res39.violations);
+        assert_eq!(res39.violations[0].target.refno, RefU64(15));
+
+        let eq_exc = equipment_unions(&entries_except, &st);
+        let mut batch_exc = BatchEvalCache::new(&entries_except, &tubes, &eq_exc, &st, None, &scope_cfg);
+        let batch_exc_res = finalize(batch_exc.evaluate_rule(rule39, false), None);
+        assert_eq!(batch_exc_res.violations.len(), 1);
+        assert_eq!(batch_exc_res.violations[0].target.refno, RefU64(15));
+
+        assert!(!rules_need_negative_openings(&[rule19, rule39]));
+        assert!(rules_need_negative_openings(&[rule_by_id("hvac-009")]));
     }
 }
