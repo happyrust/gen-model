@@ -448,6 +448,8 @@ pub struct StructuralConnectionCascade {
     pub far_end_cross_db: Vec<CrossDbFarEnd>,
     /// 要并进 `touched` 的对端根（都在 `roots_T` 里）。
     pub far_end_roots: BTreeSet<RefnoEnum>,
+    /// 外部故障原因（例如并行级联工作线程 panic）。正常执行时为 `None`。
+    pub degraded: Option<String>,
 }
 
 /// 一条会级联、但对端在别的库的结构连接边（[`StructuralConnectionCascade::far_end_cross_db`] 的一行）。
@@ -477,6 +479,37 @@ impl StructuralConnectionCascade {
     /// 开关关：零 I/O、零改动。
     pub fn off() -> Self {
         Self::default()
+    }
+
+    /// 级联工作线程异常中止等外部故障时的保守退化态（开关视为已开启）。
+    pub fn degraded(reason: impl Into<String>) -> Self {
+        Self {
+            enabled: true,
+            degraded: Some(reason.into()),
+            ..Self::default()
+        }
+    }
+
+    /// 本条级联判不完整、需要保守退化的原因（GitHub #159）。
+    ///
+    /// - 开关关着（`!self.enabled`）永远返回 `None`；
+    /// - 仅在真正读源失败（`unreadable_sources > 0`）或外部故障（`self.degraded`）时返回 `Some`；
+    /// - 对端不存在/悬空引用（`backref_unreadable`）、回指不匹配（`backref_mismatch`）、
+    ///   `STRU` 门拦截（`gated_by_stru`）或无根/跨库均属正常业务状态，不触发假阳性退化。
+    pub fn degraded_reason(&self) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        let mut reasons = Vec::new();
+        if self.unreadable_sources > 0 {
+            reasons.push(format!("{} unreadable source(s)", self.unreadable_sources));
+        }
+        if let Some(reason) = &self.degraded {
+            if !reason.is_empty() {
+                reasons.push(reason.clone());
+            }
+        }
+        (!reasons.is_empty()).then(|| reasons.join("; "))
     }
 
     /// 纯函数：从读出的边折出对端根集。`root_chain(对端)` 给对端 owner 链上的根
@@ -1026,6 +1059,36 @@ mod tests {
                 && line.contains("far_end_roots=1")
                 && !line.contains("cross-db far ends"),
             "{line}"
+        );
+    }
+
+    #[test]
+    fn degraded_reason_triggers_only_on_real_source_read_or_worker_failure() {
+        // 开关关着永不退化
+        let mut off = StructuralConnectionCascade::off();
+        off.unreadable_sources = 4;
+        assert_eq!(off.degraded_reason(), None);
+
+        // 悬空对端（backref_unreadable）与无根对端是正常业务现象，不得触发假阳性退化
+        let dangling = StructuralConnectionCascade::from_edges(&edge(None, Some(true)), chain);
+        assert_eq!(dangling.backref_unreadable, 1);
+        assert_eq!(dangling.degraded_reason(), None);
+
+        // 真正读源失败（unreadable_sources > 0）必须返回退化原因
+        let mut unreadable = edge(Some(true), Some(true));
+        unreadable.unreadable_sources = 2;
+        let cascade = StructuralConnectionCascade::from_edges(&unreadable, chain);
+        let reason = cascade
+            .degraded_reason()
+            .expect("unreadable_sources > 0 必须触发退化");
+        assert!(reason.contains("2 unreadable source(s)"), "{reason}");
+
+        // 外部工作线程故障同样触发退化
+        let panicked = StructuralConnectionCascade::degraded("worker panicked: boom");
+        assert!(panicked.enabled);
+        assert_eq!(
+            panicked.degraded_reason().as_deref(),
+            Some("worker panicked: boom")
         );
     }
 

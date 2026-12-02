@@ -35,7 +35,8 @@
 //! 成员名单也是同一份（`E3dModelService::design_sources()`）。命中的引用者（`CABLE` / 它的 `EXTGEO` 段）在那个库里，
 //! 本窗的根集装不下：记进 [`CableEndpointCascade::foreign`]，计划带着交给跨库交接
 //! （[`crate::data_interface::cross_db_handoff`]），落地之后在那个库的文件最新会话上折根、排一条只带名单的 `ModelOnly`。
-//! 打不开的成员库点名、**不判退化**：电缆几何落地前几何上不显，为它整窗重算全部根不值；几何落地翻默认时再收紧。
+//! 打不开的成员库与表点查失败均通过 [`CableEndpointCascade::degraded_reason`] 上报至 `WindowImpact.cascade_degraded`
+//! 触发整窗保守退化（GitHub #159）；本库与非设计成员在 `read_foreign_referrers` 中提前跳过，不产生假阳性。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -585,6 +586,8 @@ pub struct CableEndpointCascade {
     pub referrer_roots: BTreeSet<RefnoEnum>,
     /// 跨库版（GitHub #35）：MDB 其余设计成员表里的引用者。本窗不上卷，随计划交给跨库交接。
     pub foreign: ForeignReferrers,
+    /// 外部故障原因（例如并行级联工作线程 panic）。正常执行时为 `None`。
+    pub degraded: Option<String>,
 }
 
 impl CableEndpointCascade {
@@ -652,6 +655,12 @@ impl CableEndpointCascade {
                 .or_default()
                 .extend(referrers);
         }
+        self.degraded = match (self.degraded.take(), other.degraded) {
+            (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => Some(format!("{a}; {b}")),
+            (Some(a), _) if !a.is_empty() => Some(a),
+            (_, Some(b)) if !b.is_empty() => Some(b),
+            _ => None,
+        };
     }
 
     /// 跨库引用者（跨库交接的输入，[`crate::data_interface::cross_db_handoff::elements_by_dbnum`]）。
@@ -665,6 +674,54 @@ impl CableEndpointCascade {
     /// 开关关：零 I/O、零改动。
     pub fn off() -> Self {
         Self::default()
+    }
+
+    /// 级联工作线程异常中止等外部故障时的保守退化态（开关视为已开启）。
+    pub fn degraded(reason: impl Into<String>) -> Self {
+        Self {
+            enabled: true,
+            degraded: Some(reason.into()),
+            ..Self::default()
+        }
+    }
+
+    /// 本条级联判不完整、需要保守退化的原因（GitHub #159）。
+    ///
+    /// - 开关关着（`!self.enabled`）永远返回 `None`；
+    /// - 仅在 T 端引擎打不开（`engine_unavailable`）、同库/跨库表点查失败（`query_failures > 0`）、
+    ///   跨库设计成员打不开（`!foreign.unreadable_members.is_empty()`，本库与非 DESI 已提前跳过）
+    ///   或外部故障（`self.degraded`）时返回 `Some`；
+    /// - 无反向表（`tables_present == 0`）或悬空表项（`referrer_without_root > 0`）属正常业务状态，
+    ///   不触发假阳性退化。
+    pub fn degraded_reason(&self) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        let mut reasons = Vec::new();
+        if self.engine_unavailable {
+            reasons.push("target db engine unavailable".to_string());
+        }
+        if self.query_failures > 0 {
+            reasons.push(format!("{} same-db query failure(s)", self.query_failures));
+        }
+        if self.foreign.query_failures > 0 {
+            reasons.push(format!(
+                "{} cross-db query failure(s)",
+                self.foreign.query_failures
+            ));
+        }
+        if !self.foreign.unreadable_members.is_empty() {
+            reasons.push(format!(
+                "unreadable cross-db design member(s) {:?}",
+                self.foreign.unreadable_members.keys().collect::<Vec<_>>()
+            ));
+        }
+        if let Some(reason) = &self.degraded {
+            if !reason.is_empty() {
+                reasons.push(reason.clone());
+            }
+        }
+        (!reasons.is_empty()).then(|| reasons.join("; "))
     }
 
     /// 纯函数：从点查出的边折出引用者根集。`root_chain(引用者)` 给它 owner 链上的根
@@ -1383,6 +1440,64 @@ mod tests {
         assert_eq!(primary.referrer_roots, set(&[10, 20]));
         assert_eq!(primary.foreign.referrer_count(), 1);
         assert_eq!(primary.foreign.queries, 3);
+    }
+
+    #[test]
+    fn degraded_reason_tracks_open_and_query_failures_without_false_positives() {
+        // 开关关着即使带失败计数也不得假阳性退化
+        let mut off = CableEndpointCascade::off();
+        off.engine_unavailable = true;
+        off.query_failures = 2;
+        off.foreign.query_failures = 1;
+        off.foreign
+            .unreadable_members
+            .insert(250164, "locked".into());
+        assert_eq!(off.degraded_reason(), None);
+
+        // 无表 / 悬空表项（无根）均属正常业务状态，不得假阳性退化
+        let mut no_tables = endpoint_edges(&[41]);
+        no_tables.tables_present.clear();
+        let clean = CableEndpointCascade::from_edges(&[equi(1)], &no_tables, chain);
+        assert_eq!(clean.tables_present, 0);
+        assert_eq!(clean.referrer_without_root, 1);
+        assert_eq!(clean.degraded_reason(), None);
+
+        // 同库查询失败
+        let mut qfail = endpoint_edges(&[]);
+        qfail.query_failures = 2;
+        let same_db = CableEndpointCascade::from_edges(&[equi(1)], &qfail, chain);
+        let reason = same_db.degraded_reason().expect("同库查询失败必须退化");
+        assert!(reason.contains("2 same-db query failure(s)"), "{reason}");
+
+        // T 端打不开
+        let mut unavail = CableEndpointCascade {
+            enabled: true,
+            engine_unavailable: true,
+            ..Default::default()
+        };
+        assert!(
+            unavail
+                .degraded_reason()
+                .as_deref()
+                .is_some_and(|s| s.contains("target db engine unavailable"))
+        );
+
+        // 跨库成员不可读与跨库查询失败，并验证 absorb 合并 degraded
+        let mut secondary = CableEndpointCascade::degraded("worker panicked: cable");
+        secondary.foreign.query_failures = 1;
+        secondary
+            .foreign
+            .unreadable_members
+            .insert(250164, "locked".into());
+        unavail.absorb(secondary);
+        let merged = unavail.degraded_reason().expect("合并后必须保留全部退化原因");
+        assert!(
+            merged.contains("target db engine unavailable")
+                && merged.contains("1 cross-db query failure(s)")
+                && merged.contains("250164")
+                && merged.contains("worker panicked: cable"),
+            "{merged}"
+        );
     }
 
     // ---- 真库（手动）：zdj7200 的六根电缆 + 现有窗口两态逐字相同 ----
