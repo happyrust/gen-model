@@ -53,6 +53,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
+use tower_http::compression::CompressionLayer;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::ServeDir;
 use tower_http::trace::TraceLayer;
@@ -961,6 +962,7 @@ async fn serve_with_ready(
         // API 路由都在 fallback 之前注册，不会被静态处理吞掉。
         .route("/", get(handlers::plant_ui_web))
         .fallback(get(handlers::plant_ui_web))
+        .layer(CompressionLayer::new())
         .layer(build_cors(cors_origins))
         .layer(TraceLayer::new_for_http())
         .with_state(state);

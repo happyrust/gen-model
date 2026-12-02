@@ -2100,6 +2100,7 @@ http {
             proxy_set_header Connection $connection_upgrade;
             proxy_read_timeout 300s;
             proxy_buffering off;
+            client_body_buffer_size 128k;
             client_max_body_size 50m;
         }
 
@@ -2117,7 +2118,7 @@ http {
         gzip_vary on;
         gzip_proxied any;
         gzip_comp_level 6;
-        gzip_types text/plain text/css application/json application/javascript text/xml application/xml application/xml+rss text/javascript application/wasm;
+        gzip_types text/plain text/css application/json application/javascript text/xml application/xml application/xml+rss text/javascript application/wasm application/octet-stream;
         gzip_min_length 1000;
     }
 }
