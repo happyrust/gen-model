@@ -29,6 +29,19 @@
 //!   别的错不再领新的、等在飞的回来、上抛第一个错。调用方收到错就把这一批在共享连接上原样重做——所以结果不会比
 //!   没有这个模块时差。出过错的那一组写道收掉，过一会儿再开（[`retire`]）。
 //!
+//! # 写道也读（2026-12-01）
+//!
+//! 一次大范围的删除或范围生成，开头有几步**只读**的大批量查询：沿 `pe_owner` 展开子树、整块预读 `pe`、找已删成员、
+//! 筛出级联删除有东西可删的构件。它们原来 8 句同时在飞地挤在共享连接上——省的是往返，库那一头还是一句一句算：
+//! 7997 最大的 SITE（75,969 个元素）这四步合计约 10 秒。语句多的时候把它们分到写道上（[`WriteLanes::read_batch`]，
+//! 由 `data_interface::helper::read_in_order` 调），一条写道一句。
+//!
+//! - 不借读连接（[`model_read_pool`](super::model_read_pool)）：那几条是留给页面冷读的，一次大删除不该把它们占住。
+//!   写道在这几步里本来就闲着——同一次删除要到后面落墓碑、清房间归属时才用它。
+//! - 一批最多 [`READ_ROUNDS_PER_BATCH`] 轮（一轮 = 每条写道一句），读齐才交回、才放开写道。批不能大：别的删除落墓碑时
+//!   攥着空间串行锁在等这一组写道。
+//! - 只读的语句重发没有副作用。写道上哪一批没读成，调用方收掉写道（[`retire`]），从那一批起在共享连接上读。
+//!
 //! [`open_connection`]: super::model_read_pool::open_connection
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -53,7 +66,7 @@ pub(crate) struct WriteLanes {
 }
 
 impl WriteLanes {
-    fn from_connections(connections: Vec<Surreal<Any>>) -> Arc<Self> {
+    pub(crate) fn from_connections(connections: Vec<Surreal<Any>>) -> Arc<Self> {
         Arc::new(Self {
             connections,
             batch: tokio::sync::Mutex::new(()),
@@ -84,6 +97,53 @@ impl WriteLanes {
         let _batch = self.batch.lock().await;
         run_on(&self.connections, statements, context).await
     }
+
+    /// 一批只读语句最多几句（[`READ_ROUNDS_PER_BATCH`] 轮，一轮每条写道一句）。
+    pub(crate) fn read_batch_len(&self) -> usize {
+        self.width().max(1) * READ_ROUNDS_PER_BATCH
+    }
+
+    /// 把一小批互不依赖的**只读**语句分到各条写道上发，回应按语句的顺序交回。整批独占全部写道；
+    /// 一批不超过 [`Self::read_batch_len`] 句，多的由调用方分批来。任何一句没读成，整批算没读成。
+    pub(crate) async fn read_batch(
+        &self,
+        statements: &[String],
+    ) -> anyhow::Result<Vec<surrealdb::Response>> {
+        let _batch = self.batch.lock().await;
+        read_on(&self.connections, statements).await
+    }
+}
+
+/// 写道上读一批最多读几轮。每句几毫秒，四轮约几十毫秒——与落墓碑的一片同一量级；回应先收齐再交回，
+/// 四轮也就是三十来句的量，不会把一整步的回应都攥在手里。
+const READ_ROUNDS_PER_BATCH: usize = 4;
+
+/// [`WriteLanes::read_batch`] 的本体，连接由调用方给（单测对一次性实例跑）。
+///
+/// 第 i 句发到第 `i % 连接数` 条连接，同时在飞「连接数」句：在飞的那几句下标相邻，所以正好一条连接一句。
+/// 每句的回应都过 `check()`：语句级的错也算这一批没读成，由调用方在共享连接上重读。
+pub(crate) async fn read_on(
+    connections: &[Surreal<Any>],
+    statements: &[String],
+) -> anyhow::Result<Vec<surrealdb::Response>> {
+    use futures::{StreamExt as _, TryStreamExt as _};
+
+    if statements.is_empty() {
+        return Ok(Vec::new());
+    }
+    anyhow::ensure!(!connections.is_empty(), "没有写道可读");
+    let width = connections.len();
+    // 每句的 future 先攒进 `Vec` 再交给 `buffered`：惰性的 `map(闭包)` 会让调用方那些要 `Send` 的 future
+    // 过不了编译（rust-lang/rust#100013）。
+    let mut pending = Vec::with_capacity(statements.len());
+    for (index, sql) in statements.iter().enumerate() {
+        let db = &connections[index % width];
+        pending.push(async move { db.query(sql.as_str()).await?.check() });
+    }
+    Ok(futures::stream::iter(pending)
+        .buffered(width)
+        .try_collect()
+        .await?)
 }
 
 /// [`WriteLanes::run_all`] 的本体，连接由调用方给（单测对一次性实例跑）。
@@ -214,7 +274,7 @@ pub(crate) fn retire(lanes: &Arc<WriteLanes>, error: &anyhow::Error) {
         .is_ok_and(|mut gate| gate.retire(lanes, Instant::now()));
     if retired {
         eprintln!(
-            "[model-write-lanes] 写道上的删除失败，收掉这 {} 条写连接；{} 秒内模型面的删除走共享连接，之后重开: {error:#}",
+            "[model-write-lanes] 写道上这一批没做完，收掉这 {} 条写连接；{} 秒内模型面的删除与大批量只读走共享连接，之后重开: {error:#}",
             lanes.width(),
             REOPEN_AFTER.as_secs()
         );
@@ -334,6 +394,45 @@ mod tests {
             .expect_err("第二句失败");
         assert!(format!("{error:#}").contains("lane boom"), "{error:#}");
         assert_eq!(ids(&db).await, vec![1], "失败之后的语句没有发");
+    }
+
+    /// 一批只读语句分到几条写道上：回应按语句的顺序交回，语句比写道少也读得完，空批不碰库；
+    /// 有一句没读成，整批算没读成。
+    #[tokio::test]
+    async fn a_read_batch_answers_in_statement_order_and_fails_as_a_whole() {
+        let db = mem_db().await;
+        let lanes = [db.clone(), db.clone(), db.clone()];
+        let statements = (0..10).map(|n| format!("RETURN {n};")).collect::<Vec<_>>();
+        let responses = read_on(&lanes, &statements).await.unwrap();
+        let answers = responses
+            .into_iter()
+            .map(|mut response| response.take::<Option<i64>>(0).unwrap().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(answers, (0..10).collect::<Vec<_>>(), "按语句的顺序");
+
+        let one = read_on(&lanes, &["RETURN 7;".to_owned()]).await.unwrap();
+        assert_eq!(one.len(), 1, "语句比写道少");
+        assert!(read_on(&[], &[]).await.unwrap().is_empty(), "空批不碰库");
+        assert!(
+            read_on(&[], &["RETURN 1;".to_owned()]).await.is_err(),
+            "有语句却没有写道是错"
+        );
+
+        let broken = vec![
+            "RETURN 1;".to_owned(),
+            "THROW 'read boom';".to_owned(),
+            "RETURN 3;".to_owned(),
+        ];
+        let error = read_on(&lanes, &broken)
+            .await
+            .expect_err("语句级的错也算这一批没读成");
+        assert!(format!("{error:#}").contains("read boom"), "{error:#}");
+
+        // 一批最多读四轮：三条写道就是十二句。
+        let lanes = WriteLanes::from_connections(lanes.to_vec());
+        assert_eq!(lanes.read_batch_len(), 12);
+        let batch = lanes.read_batch(&statements).await.unwrap();
+        assert_eq!(batch.len(), statements.len());
     }
 
     /// 开关与介质：要了 0 条不开；内嵌库不开。

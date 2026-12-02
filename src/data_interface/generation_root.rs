@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
+use crate::data_interface::helper::ReadVia;
 use crate::data_interface::model_impact::is_loop_container_noun;
 
 /// Guard malformed owner cycles and unexpectedly deep hierarchies.
@@ -506,9 +507,34 @@ pub async fn resolve_generation_roots_with_targets_on(
     refnos: &[RefnoEnum],
     unit_types: &[String],
 ) -> anyhow::Result<Vec<(RefnoEnum, GenerationRoot)>> {
+    resolve_generation_roots_with_targets_via(ReadVia::Connection(db), refnos, unit_types).await
+}
+
+/// [`resolve_generation_roots_on`] 的持久层大批量版：整块预读 `pe` 那一步在块多时分到写道上读
+/// （[`ReadVia::Durable`]），逐条补读照旧在共享连接上。页面上对一个范围删模型、生成模型开头解生成根用它
+/// ——一个 SITE 几万个元素，这一步原来全挤在共享连接上。
+pub(crate) async fn resolve_generation_roots_durable(
+    refnos: &[RefnoEnum],
+    unit_types: &[String],
+) -> anyhow::Result<Vec<GenerationRoot>> {
+    Ok(
+        resolve_generation_roots_with_targets_via(ReadVia::Durable, refnos, unit_types)
+            .await?
+            .into_iter()
+            .map(|(_, root)| root)
+            .collect(),
+    )
+}
+
+async fn resolve_generation_roots_with_targets_via(
+    via: ReadVia<'_>,
+    refnos: &[RefnoEnum],
+    unit_types: &[String],
+) -> anyhow::Result<Vec<(RefnoEnum, GenerationRoot)>> {
+    let db = via.connection();
     let mut nodes: HashMap<RefnoEnum, Option<GenerationNode>> = HashMap::new();
     if refnos.len() >= PRELOAD_NODES_AT {
-        preload_nodes(db, refnos, &mut nodes).await;
+        preload_nodes(via, refnos, &mut nodes).await;
     }
     let mut roots = Vec::new();
     for &refno in refnos {
@@ -525,52 +551,51 @@ pub async fn resolve_generation_roots_with_targets_on(
 
 /// 一次要解析的元素到这个数才整块预读：少的时候逐条读，多半只读得到几个祖先。
 const PRELOAD_NODES_AT: usize = 64;
-/// 整块预读一块读多少个 `pe`、同时在飞几块（库端一条连接默认同时处理 24 条请求）。
+/// 整块预读一块读多少个 `pe`。同时在飞几块、块多时分到哪几条连接上，由 `helper::read_in_order` 定。
 const PRELOAD_NODES_BATCH: usize = 256;
-const PRELOAD_NODES_CONCURRENCY: usize = 8;
 
 /// 把 `refnos` 自己的 `pe` 行整块读进 `nodes`，省掉 [`load_chain_into`] 里逐个元素的那一次往返。
 ///
 /// 一棵大子树的元素互为祖先，逐个读就是「每个元素一次往返」：7997 最大的 SITE 有 75,969 个元素，
-/// 光这一步 12.5 s（2026-12-01 实测）。整块读一块 256 个、8 块同时在飞。
+/// 光这一步 12.5 s（2026-12-01 实测）。整块读一块 256 个，各块一起发出去、按发出的顺序收。
 ///
 /// **只是预热，不改判定**：读回来的是与 [`aios_core::get_pe_on`] 同一份投影（`* OMIT id`）、同一个
 /// `SPdmsElement`。一行只有在「id 列与行上的 `refno` 对得上」时才进缓存；哪一块读不动、条数对不上、
 /// 或者哪一行对不上，就当没预读过，那些元素照旧由 [`load_chain_into`] 逐个读、逐个报错。
 /// 库里没有的元素不进缓存（不在这里记「缺行」），同样留给逐个读去认。
 async fn preload_nodes(
-    db: &Surreal<Any>,
+    via: ReadVia<'_>,
     refnos: &[RefnoEnum],
     nodes: &mut HashMap<RefnoEnum, Option<GenerationNode>>,
 ) {
-    use futures::StreamExt as _;
-
-    let mut pending = Vec::with_capacity(refnos.len().div_ceil(PRELOAD_NODES_BATCH));
-    for chunk in refnos.chunks(PRELOAD_NODES_BATCH) {
-        let keys = chunk
-            .iter()
-            .map(RefnoEnum::to_pe_key)
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!("SELECT VALUE id FROM [{keys}]; SELECT * OMIT id FROM [{keys}];");
-        pending.push(async move {
-            let mut response = db.query(sql).await?;
-            let ids = response.take::<Vec<surrealdb::sql::Thing>>(0)?;
-            let rows = response.take::<Vec<aios_core::pe::SPdmsElement>>(1)?;
-            Ok::<_, anyhow::Error>((ids, rows))
-        });
-    }
-    let mut loaded = futures::stream::iter(pending).buffered(PRELOAD_NODES_CONCURRENCY);
-    while let Some(chunk) = loaded.next().await {
-        let (ids, rows) = match chunk {
+    let statements = refnos
+        .chunks(PRELOAD_NODES_BATCH)
+        .map(|chunk| {
+            let keys = chunk
+                .iter()
+                .map(RefnoEnum::to_pe_key)
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("SELECT VALUE id FROM [{keys}]; SELECT * OMIT id FROM [{keys}];")
+        })
+        .collect::<Vec<_>>();
+    let read = crate::data_interface::helper::read_in_order(via, statements, |_, response| {
+        let loaded = response
+            .map_err(anyhow::Error::from)
+            .and_then(|mut response| {
+                let ids = response.take::<Vec<surrealdb::sql::Thing>>(0)?;
+                let rows = response.take::<Vec<aios_core::pe::SPdmsElement>>(1)?;
+                Ok((ids, rows))
+            });
+        let (ids, rows) = match loaded {
             Ok(chunk) => chunk,
             Err(error) => {
                 log::debug!("[生成根] 整块预读 pe 失败，这一块退回逐个读: {error:#}");
-                continue;
+                return Ok(());
             }
         };
         if ids.len() != rows.len() {
-            continue;
+            return Ok(());
         }
         for (id, pe) in ids.into_iter().zip(rows) {
             let refno = RefnoEnum::from(id);
@@ -585,6 +610,11 @@ async fn preload_nodes(
                 })
             });
         }
+        Ok(())
+    })
+    .await;
+    if let Err(error) = read {
+        log::debug!("[生成根] 整块预读 pe 没读完，没读到的退回逐个读: {error:#}");
     }
 }
 
@@ -2595,7 +2625,7 @@ mod tests {
             load_chain_into(&db, refno, &mut one_by_one).await.unwrap();
         }
         let mut warm = HashMap::new();
-        preload_nodes(&db, &refnos, &mut warm).await;
+        preload_nodes(ReadVia::Connection(&db), &refnos, &mut warm).await;
         assert!(
             !warm.contains_key(&crooked) && !warm.contains_key(&missing),
             "对不上的行与缺行都留给逐个读"
