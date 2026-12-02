@@ -2106,12 +2106,18 @@ async fn rule_check_overview_serves_mock_get_and_rejects_bad_methods_or_paths() 
     let h = start_mock(&root, FixtureName::RunningHealthy).await;
     let addr = h.local_addr();
 
+    let info: proto::AgentInfo = get(addr, "/v1/info").await.json();
+    assert!(info.caps.iter().any(|c| c == proto::CAP_RULE_CHECK), "{:?}", info.caps);
+
     let r = get(addr, proto::paths::RULE_CHECK_OVERVIEW).await;
     assert_eq!(r.status, 200, "{}", r.body);
     let reply: proto::RuleCheckOverviewReply = r.json();
-    assert_eq!((reply.ready_engines, reply.total_engines), (4, 4));
+    assert_eq!((reply.ready_engines, reply.total_engines, reply.total_rules), (4, 4, 8));
     assert!(!reply.rules.is_empty());
     assert_eq!(reply.config.state, proto::RuleCheckConfigState::Loaded);
+
+    let r_site = get(addr, "/v1/sites/AvevaMarineSample/rule-check/overview").await;
+    assert_eq!(r_site.status, 200, "{}", r_site.body);
 
     let r405 = post(addr, proto::paths::RULE_CHECK_OVERVIEW, "{}").await;
     assert_eq!((r405.status, r405.header("Allow")), (405, Some("GET")));

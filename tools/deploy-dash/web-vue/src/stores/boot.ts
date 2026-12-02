@@ -110,7 +110,7 @@ export function bootApp(): void {
       void fleet.loadAgentInfo();
       void config.loadConfig();
       void upgrade.loadServiceVersions(true);
-      ruleCheck.enter();
+      if (fleet.agentInfo !== null && ruleCheck.supported) ruleCheck.refresh();
     }
   });
 
@@ -154,10 +154,14 @@ export function bootApp(): void {
   status.histLoad();
   void fleet.probeAll();
   startLoops();
-  if (!status.needsToken) ruleCheck.enter();
   watch(
-    () => Boolean(status.lastStatus),
-    (hasStatus) => {
+    () => [fleet.agentInfo, Boolean(status.lastStatus)] as const,
+    ([info, hasStatus]) => {
+      if (!info) return;
+      if (!ruleCheck.supported) {
+        ruleCheck.resetForTarget();
+        return;
+      }
       if (hasStatus && !ruleCheck.overview && !ruleCheck.loading && !ruleCheck.err && (ui.curView === 'overview' || ui.curView === 'rule-check')) {
         ruleCheck.enter();
       }

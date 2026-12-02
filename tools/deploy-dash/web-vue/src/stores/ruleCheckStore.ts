@@ -49,11 +49,11 @@ export interface RuleCheckCandidatePath {
 }
 
 export interface RuleCheckRoomsConfigSummary {
-  electrical_room_numbers: string[];
-  electrical_room_keywords: string[];
-  cabinet_name_suffixes: string[];
-  battery_name_keywords: string[];
-  transformer_name_suffixes: string[];
+  electrical_room_numbers: string[] | null;
+  electrical_room_keywords: string[] | null;
+  cabinet_name_suffixes: string[] | null;
+  battery_name_keywords: string[] | null;
+  transformer_name_suffixes: string[] | null;
   cabinet_row_gap_max_mm?: number | null;
   exit_min_spacing_mm?: number | null;
   exit_2_room_len_mm?: number | null;
@@ -61,11 +61,11 @@ export interface RuleCheckRoomsConfigSummary {
 }
 
 export interface RuleCheckScopeNamingSummary {
-  instrument_site_keywords: string[];
-  instrument_tubing_zone_keywords: string[];
-  instrument_device_zone_keywords: string[];
-  electrical_site_keywords: string[];
-  small_box_zone_keywords: string[];
+  instrument_site_keywords: string[] | null;
+  instrument_tubing_zone_keywords: string[] | null;
+  instrument_device_zone_keywords: string[] | null;
+  electrical_site_keywords: string[] | null;
+  small_box_zone_keywords: string[] | null;
 }
 
 export interface RuleCheckConfigSummary {
@@ -94,6 +94,20 @@ export interface RuleCheckOverviewReply {
   engines: RuleCheckEngineStatus[];
   rules: RuleCheckCatalogRow[];
   config: RuleCheckConfigSummary;
+}
+
+export const RULE_CHECK_AGENT_OLD = '当前代理版本不支持规范校验目录接口，请升级 deploy-agent';
+export const CACHE_TTL_MS = 30_000;
+
+export function isValidOverviewReply(v: unknown): v is RuleCheckOverviewReply {
+  if (!v || typeof v !== 'object') return false;
+  const o = v as Record<string, unknown>;
+  return (
+    o.schema === 1 &&
+    Array.isArray(o.engines) &&
+    Array.isArray(o.rules) &&
+    Boolean(o.config && typeof o.config === 'object')
+  );
 }
 
 export const ENGINE_LABELS: Record<RuleCheckEngineKind, string> = {
@@ -137,6 +151,13 @@ export const useRuleCheckStore = defineStore('ruleCheck', () => {
   const keyword = ref('');
   const onlyPrecise = ref(false);
   let reads = 0;
+  let lastLoadedAt = 0;
+  let lastLoadedKey = '';
+
+  const supported = computed<boolean>(() => {
+    const info = fleet.agentInfo;
+    return !(info && Array.isArray(info.caps) && !info.caps.includes('rule_check'));
+  });
 
   const engines = computed(() => overview.value?.engines ?? []);
   const rules = computed(() => overview.value?.rules ?? []);
@@ -169,6 +190,9 @@ export const useRuleCheckStore = defineStore('ruleCheck', () => {
   });
 
   const readiness = computed<{ tone: string; badge: string; headline: string }>(() => {
+    if (!supported.value) {
+      return { tone: 'warn', badge: '代理较旧', headline: RULE_CHECK_AGENT_OLD };
+    }
     if (err.value && !overview.value) {
       return { tone: 'bad', badge: '读取失败', headline: err.value };
     }
@@ -179,7 +203,7 @@ export const useRuleCheckStore = defineStore('ruleCheck', () => {
         : { tone: 'off', badge: '未读取', headline: '尚未获取规范校验状态' };
     }
     if (!ov.backend_enabled) {
-      return { tone: 'dis', badge: '已禁用', headline: '后端服务未启用，规则目录不可用' };
+      return { tone: 'dis', badge: '未配置或已禁用', headline: '后端服务未配置或已禁用，规则目录不可用' };
     }
     if (!ov.backend_reachable) {
       const portText = ov.backend_port ? `:${ov.backend_port}` : '';
@@ -199,7 +223,20 @@ export const useRuleCheckStore = defineStore('ruleCheck', () => {
     };
   });
 
-  async function loadOverview(): Promise<void> {
+  async function loadOverview(force = false): Promise<void> {
+    if (!supported.value) {
+      reads++;
+      overview.value = null;
+      err.value = '';
+      loading.value = false;
+      lastLoadedAt = 0;
+      lastLoadedKey = '';
+      return;
+    }
+    const targetKey = `${fleet.activeBase}\0${fleet.curSite}`;
+    if (!force && !err.value && overview.value && lastLoadedKey === targetKey && Date.now() - lastLoadedAt < CACHE_TTL_MS) {
+      return;
+    }
     const mine = ++reads;
     loading.value = true;
     let res: ApiData = null;
@@ -219,15 +256,25 @@ export const useRuleCheckStore = defineStore('ruleCheck', () => {
         : errWhy(fail, fleet.activeBase, fleet.pageHost);
       return;
     }
-    overview.value = res as RuleCheckOverviewReply;
+    if (!isValidOverviewReply(res)) {
+      err.value = '代理返回的规范校验数据结构无效（需要 schema=1）';
+      return;
+    }
+    overview.value = res;
     err.value = '';
+    lastLoadedAt = Date.now();
+    lastLoadedKey = targetKey;
     if (selectedDiscipline.value !== 'all' && !disciplines.value.includes(selectedDiscipline.value)) {
       selectedDiscipline.value = 'all';
     }
   }
 
   function enter(): void {
-    void guarded(() => loadOverview(), keepAsIs);
+    void guarded(() => loadOverview(false), keepAsIs);
+  }
+
+  function refresh(): void {
+    void guarded(() => loadOverview(true), keepAsIs);
   }
 
   function resetFilters(): void {
@@ -239,6 +286,8 @@ export const useRuleCheckStore = defineStore('ruleCheck', () => {
 
   function resetForTarget(): void {
     reads++;
+    lastLoadedAt = 0;
+    lastLoadedKey = '';
     overview.value = null;
     loading.value = false;
     err.value = '';
@@ -246,8 +295,8 @@ export const useRuleCheckStore = defineStore('ruleCheck', () => {
   }
 
   function afterSwitch(): void {
-    if (ui.curView === 'rule-check' || ui.curView === 'overview') {
-      void guarded(() => loadOverview(), keepAsIs);
+    if (fleet.agentInfo !== null && (ui.curView === 'rule-check' || ui.curView === 'overview')) {
+      enter();
     }
   }
 
@@ -255,6 +304,7 @@ export const useRuleCheckStore = defineStore('ruleCheck', () => {
     overview,
     loading,
     err,
+    supported,
     engines,
     rules,
     config,
@@ -267,6 +317,7 @@ export const useRuleCheckStore = defineStore('ruleCheck', () => {
     readiness,
     loadOverview,
     enter,
+    refresh,
     resetFilters,
     resetForTarget,
     afterSwitch

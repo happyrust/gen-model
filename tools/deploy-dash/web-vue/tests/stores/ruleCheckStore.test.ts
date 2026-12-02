@@ -177,7 +177,69 @@ describe('useRuleCheckStore', () => {
     expect(rc.readiness.badge).toBe('后端离线');
 
     vi.stubGlobal('fetch', async () => okJson({ error: 'not_found', message: 'missing' }, 404));
-    await rc.loadOverview();
+    await rc.loadOverview(true);
     expect(rc.err).toContain('/v1/rule-check/overview');
+  });
+
+  it('代理 caps 缺少 rule_check 时不发请求并显示代理较旧，且校对 schema=1、TTL 缓存与 Option 空数组语义', async () => {
+    setActivePinia(createPinia());
+    const fleet = useFleetStore();
+    const rc = useRuleCheckStore();
+    fleet.agentInfo = { schema: 1, caps: ['rooms', 'db'] };
+
+    await rc.loadOverview();
+    expect(sent).toHaveLength(0);
+    expect(rc.supported).toBe(false);
+    expect(rc.readiness.tone).toBe('warn');
+    expect(rc.readiness.badge).toBe('代理较旧');
+
+    let fetches = 0;
+    fleet.agentInfo = { schema: 1, caps: ['rooms', 'rule_check'] };
+    vi.stubGlobal('fetch', async () => {
+      fetches++;
+      return fetches === 1
+        ? okJson({ schema: 2, engines: [], rules: [], config: {} })
+        : okJson(sampleOverview({
+          config: {
+            state: 'loaded',
+            explicit: false,
+            active_path: 'work/backend/rule_check.toml',
+            candidates: [],
+            sections: ['rooms'],
+            warning: null,
+            rooms_configured: true,
+            rooms_summary: {
+              electrical_room_numbers: [],
+              electrical_room_keywords: null,
+              cabinet_name_suffixes: ['RD'],
+              battery_name_keywords: null,
+              transformer_name_suffixes: null,
+              cabinet_row_gap_max_mm: 5500,
+              exit_min_spacing_mm: null,
+              exit_2_room_len_mm: null,
+              exit_3_room_len_mm: null
+            },
+            scope_naming_configured: false,
+            scope_naming_summary: null
+          }
+        }));
+    });
+
+    await rc.loadOverview();
+    expect(fetches).toBe(1);
+    expect(rc.overview).toBeNull();
+    expect(rc.err).toContain('schema=1');
+
+    await rc.loadOverview();
+    expect(fetches).toBe(2);
+    expect(rc.err).toBe('');
+    expect(rc.config?.rooms_summary?.electrical_room_numbers).toEqual([]);
+    expect(rc.config?.rooms_summary?.electrical_room_keywords).toBeNull();
+
+    // TTL 30s 内再次 enter()/loadOverview() 命中缓存不发请求，refresh() / force=true 强制刷新
+    await rc.loadOverview();
+    expect(fetches).toBe(2);
+    await rc.loadOverview(true);
+    expect(fetches).toBe(3);
   });
 });

@@ -21,8 +21,13 @@ function formatThreshold(r: RuleCheckCatalogRow): string {
   return r.unit ? `${r.threshold_mm} ${r.unit}` : String(r.threshold_mm);
 }
 
-function joinList(items?: string[]): string {
-  return items && items.length ? items.join('、') : '（默认/空）';
+function joinList(items?: string[] | null): string {
+  if (items == null) return '（默认）';
+  return items.length ? items.join('、') : '（已显式清空）';
+}
+
+function formatMm(v?: number | null): string {
+  return v == null ? '（默认）' : `${v} mm`;
 }
 </script>
 
@@ -35,12 +40,18 @@ function joinList(items?: string[]): string {
         <span id="rc-view-headline" class="card-note">{{ rc.readiness.headline }}</span>
       </div>
       <div class="card-tools">
-        <button id="btn-rc-refresh" type="button" class="btn-sm ghost icon-only" aria-label="刷新" data-tip="重新拉取后端规则目录与 rule_check.toml" @click="rc.loadOverview()"><AppIcon name="restart" cls="sm" /></button>
+        <button id="btn-rc-refresh" type="button" class="btn-sm ghost icon-only" aria-label="刷新" data-tip="重新拉取后端规则目录与 rule_check.toml" @click="rc.refresh()"><AppIcon name="restart" cls="sm" /></button>
       </div>
     </div>
 
     <div v-if="rc.err" id="rc-err-banner" class="db-banner bad" role="status">{{ rc.err }}</div>
-    <div v-else-if="rc.overview && !rc.overview.backend_reachable && rc.overview.backend_enabled" id="rc-offline-banner" class="db-banner warn" role="status">
+    <div v-else-if="!rc.supported" id="rc-unsupported-banner" class="db-banner warn" role="status">
+      <AppIcon name="alert" cls="sm" />当前代理版本暂不支持规范校验目录接口，请升级 <code>deploy-agent</code> 后刷新查看。
+    </div>
+    <div v-else-if="rc.overview && !rc.overview.backend_enabled" id="rc-disabled-banner" class="db-banner warn" role="status">
+      <AppIcon name="alert" cls="sm" />当前站点后端服务未配置或已禁用，规则目录不可用；<code>rule_check.toml</code> 本地配置检测结果如下。
+    </div>
+    <div v-else-if="rc.overview && !rc.overview.backend_reachable" id="rc-offline-banner" class="db-banner warn" role="status">
       <AppIcon name="alert" cls="sm" />当前站点后端未运行或不可达，规则目录暂不可用；<code>rule_check.toml</code> 本地配置检测结果如下。
     </div>
 
@@ -83,6 +94,10 @@ function joinList(items?: string[]): string {
             <dt>机柜后缀</dt><dd>{{ joinList(rc.config.rooms_summary.cabinet_name_suffixes) }}</dd>
             <dt>蓄电池关键字</dt><dd>{{ joinList(rc.config.rooms_summary.battery_name_keywords) }}</dd>
             <dt>变压器后缀</dt><dd>{{ joinList(rc.config.rooms_summary.transformer_name_suffixes) }}</dd>
+            <dt>柜排最大间距</dt><dd class="cell-mono">{{ formatMm(rc.config.rooms_summary.cabinet_row_gap_max_mm) }}</dd>
+            <dt>双出口最小间距</dt><dd class="cell-mono">{{ formatMm(rc.config.rooms_summary.exit_min_spacing_mm) }}</dd>
+            <dt>双出口房间长度阈值</dt><dd class="cell-mono">{{ formatMm(rc.config.rooms_summary.exit_2_room_len_mm) }}</dd>
+            <dt>三出口房间长度阈值</dt><dd class="cell-mono">{{ formatMm(rc.config.rooms_summary.exit_3_room_len_mm) }}</dd>
           </dl>
           <div v-else class="cell-muted">{{ rc.config.rooms_configured ? '解析失败' : '未单独覆盖，沿用内置默认参数' }}</div>
         </div>
@@ -101,9 +116,9 @@ function joinList(items?: string[]): string {
     </section>
 
     <div class="rc-filters">
-      <div class="seg-tabs" role="tablist" aria-label="按引擎筛选">
-        <button id="rc-filter-all" type="button" class="seg-btn" :class="{ active: rc.selectedEngine === 'all' }" @click="rc.selectedEngine = 'all'">全部 ({{ rc.rules.length }})</button>
-        <button v-for="eng in rc.engines" :key="eng.engine" :id="`rc-filter-${eng.engine}`" type="button" class="seg-btn" :class="{ active: rc.selectedEngine === eng.engine }" @click="rc.selectedEngine = eng.engine">{{ eng.label }} ({{ eng.rule_count }})</button>
+      <div class="seg-tabs" role="group" aria-label="按引擎筛选">
+        <button id="rc-filter-all" type="button" class="seg-btn" :class="{ active: rc.selectedEngine === 'all' }" :aria-pressed="rc.selectedEngine === 'all'" @click="rc.selectedEngine = 'all'">全部 ({{ rc.rules.length }})</button>
+        <button v-for="eng in rc.engines" :key="eng.engine" :id="`rc-filter-${eng.engine}`" type="button" class="seg-btn" :class="{ active: rc.selectedEngine === eng.engine }" :aria-pressed="rc.selectedEngine === eng.engine" @click="rc.selectedEngine = eng.engine">{{ eng.label }} ({{ eng.rule_count }})</button>
       </div>
       <select id="rc-discipline-select" aria-label="按专业筛选" :value="rc.selectedDiscipline" @change="rc.selectedDiscipline = valueOf($event)">
         <option value="all">全部专业</option>

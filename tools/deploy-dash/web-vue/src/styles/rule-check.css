@@ -21,6 +21,8 @@
 .rc-kv dd{margin:0;word-break:break-word}
 .rc-filters{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:12px 16px 0}
 .rc-search{min-width:220px;flex:1 1 240px}
+.rc-search input{width:100%}
+#rc-config-warning.db-banner{margin:0 0 8px}
 .rc-toggle{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--ink2);cursor:pointer}
 .rc-table-wrap{margin:10px 16px 16px}
 .rc-tags{display:flex;flex-wrap:wrap;gap:4px}

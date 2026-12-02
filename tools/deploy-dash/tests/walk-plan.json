@@ -218,6 +218,22 @@
         "collab/c05-assign.png": "顶栏多了两个页签：不同的 14713 个像素里 14607 个在顶上那一行页签里（y 8–39），另外 106 个是拓扑图里换了端口的地址（18691 → 18694、18692 → 18695）",
         "collab/c16-add-assign.png": "顶栏多了两个页签：不同的 14726 个像素里 14607 个在顶上那一行页签里（y 8–39），另外 119 个是拓扑图里换了端口的地址"
       }
+    },
+    "M6-rule-check": {
+      "rounds": ["shell", "overview", "plantui", "watchdog", "main", "settings", "servers", "collab"],
+      "paths": "^/v1/(?!(sites/[^/]+/)?rule-check/)",
+      "net": true,
+      "storage": true,
+      "shots": {
+        "shell/s02-topbar.png": "顶栏新增只读「规范规则」页签（[data-view=rule-check]，宽 80 px），排在「数据管理」与「设置」之间；1448x900 实测 .topbar=1448x48（单行不折行，scrollWidth=1448）、.brand=252 px、.top-right=336 px；1366x768 实测 .topbar=1366x48、.brand=217 px、.top-right=289 px",
+        "shell/s02a-brand.png": "顶栏新增「规范规则」页签后，1448 宽时左侧服务器 / 站点标签区域收窄至 252 px（站点标签截断省略）",
+        "shell/s02b-top-right.png": "顶栏新增「规范规则」页签后，1448 宽时右侧区域收窄至 336 px",
+        "shell/s05-topbar-dark.png": "深色主题下顶栏含「规范规则」页签（同 s02-topbar）",
+        "shell/s11-topbar-two-sites.png": "多站点时顶栏含「规范规则」页签（同 s02-topbar）",
+        "main/w03-overview.png": "概览页新增只读「规范校验规则」卡片（#rule-check-card），显示 4 引擎就绪度与 rule_check.toml 加载状态（模拟运行态下为 4/4 就绪、8 条规则）",
+        "main/w14-dark.png": "深色主题概览与顶栏含「规范规则」卡片及页签",
+        "main/w15-phone.png": "390x844 实测顶栏 10 枚页签单行横向撑开（docScrollWidth=574、clientWidth=390，延续 M6-project 既有的 L1 横向延伸）"
+      }
     }
   }
 }

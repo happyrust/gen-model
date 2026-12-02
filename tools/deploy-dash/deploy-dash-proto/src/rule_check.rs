@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+/// `/v1/info` 的 `caps[]` 标识：代理支持 `GET /v1/rule-check/overview`。
+pub const CAP_RULE_CHECK: &str = "rule_check";
+
 /// 规范校验引擎标识（对应 gen-model 4 条目录接口）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -113,30 +116,30 @@ pub struct RuleCheckCandidatePath {
     pub active: bool,
 }
 
-/// `[rooms]` 白名单只读配置摘要。
+/// `[rooms]` 白名单只读配置摘要。列表字段保持 `Option` 以区分「未配置（沿用内置默认）」与「显式置空 `[]`」。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuleCheckRoomsConfigSummary {
-    pub electrical_room_numbers: Vec<String>,
-    pub electrical_room_keywords: Vec<String>,
-    pub cabinet_name_suffixes: Vec<String>,
-    pub battery_name_keywords: Vec<String>,
-    pub transformer_name_suffixes: Vec<String>,
+    pub electrical_room_numbers: Option<Vec<String>>,
+    pub electrical_room_keywords: Option<Vec<String>>,
+    pub cabinet_name_suffixes: Option<Vec<String>>,
+    pub battery_name_keywords: Option<Vec<String>>,
+    pub transformer_name_suffixes: Option<Vec<String>>,
     pub cabinet_row_gap_max_mm: Option<f64>,
     pub exit_min_spacing_mm: Option<f64>,
     pub exit_2_room_len_mm: Option<f64>,
     pub exit_3_room_len_mm: Option<f64>,
 }
 
-/// `[scope_naming]` 白名单只读配置摘要。
+/// `[scope_naming]` 白名单只读配置摘要。列表字段保持 `Option` 以区分「未配置」与「显式置空 `[]`」。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuleCheckScopeNamingSummary {
-    pub instrument_site_keywords: Vec<String>,
-    pub instrument_tubing_zone_keywords: Vec<String>,
-    pub instrument_device_zone_keywords: Vec<String>,
-    pub electrical_site_keywords: Vec<String>,
-    pub small_box_zone_keywords: Vec<String>,
+    pub instrument_site_keywords: Option<Vec<String>>,
+    pub instrument_tubing_zone_keywords: Option<Vec<String>>,
+    pub instrument_device_zone_keywords: Option<Vec<String>>,
+    pub electrical_site_keywords: Option<Vec<String>>,
+    pub small_box_zone_keywords: Option<Vec<String>>,
 }
 
 /// `rule_check.toml` 发现与解析状态摘要（不含环境变量秘密）。

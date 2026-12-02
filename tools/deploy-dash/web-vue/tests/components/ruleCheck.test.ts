@@ -69,10 +69,14 @@ function fixtureOverview(overrides: Partial<RuleCheckOverviewReply> = {}): RuleC
       rooms_configured: true,
       rooms_summary: {
         electrical_room_numbers: ['R512'],
-        electrical_room_keywords: ['配电室'],
+        electrical_room_keywords: [],
         cabinet_name_suffixes: ['RD'],
-        battery_name_keywords: ['BT'],
-        transformer_name_suffixes: ['TR']
+        battery_name_keywords: null,
+        transformer_name_suffixes: ['TR'],
+        cabinet_row_gap_max_mm: 5500,
+        exit_min_spacing_mm: 6000,
+        exit_2_room_len_mm: null,
+        exit_3_room_len_mm: null
       },
       scope_naming_configured: true,
       scope_naming_summary: {
@@ -135,10 +139,16 @@ describe('规范规则概览卡与只读目录页', () => {
     expect(view.findAll('#rc-engines-strip .rc-engine-card')).toHaveLength(4);
     expect(view.findAll('#rc-candidates-list li')).toHaveLength(2);
     expect(view.find('#rc-config-panel').text()).toContain('R512');
+    expect(view.find('#rc-config-panel').text()).toContain('（已显式清空）');
+    expect(view.find('#rc-config-panel').text()).toContain('（默认）');
+    expect(view.find('#rc-config-panel').text()).toContain('5500 mm');
     expect(view.find('#rc-config-panel').text()).toContain('INSTHB');
+    expect(view.find('.seg-tabs').attributes('role')).toBe('group');
+    expect(view.find('#rc-filter-all').attributes('aria-pressed')).toBe('true');
     expect(view.findAll('#rc-rules-tbody tr')).toHaveLength(2);
 
     await view.find('#rc-filter-bran').trigger('click');
+    expect(view.find('#rc-filter-bran').attributes('aria-pressed')).toBe('true');
     expect(view.findAll('#rc-rules-tbody tr')).toHaveLength(1);
     expect(view.find('#rc-rules-tbody').text()).toContain('inst-024');
 
@@ -185,5 +195,37 @@ describe('规范规则概览卡与只读目录页', () => {
     expect(view.find('#rc-offline-banner').exists()).toBe(true);
     expect(view.find('#rc-config-warning').text()).toContain('TOML 语法错误');
     expect(view.find('#rc-rules-tbody').text()).toContain('暂无可显示的规则目录');
+  });
+
+  it('概览卡片在刷新失败时保留已有数据并展示 #rc-overview-err 与简洁引擎状态', async () => {
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const rc = useRuleCheckStore();
+    vi.stubGlobal('fetch', async () => okJson(fixtureOverview({
+      backend_reachable: false,
+      ready_engines: 0,
+      engines: [
+        { engine: 'spatial', label: '空间净距', endpoint: '/api/v1/rule-check/rules', state: 'offline', rule_count: 0, http_status: null, error: 'very-long-connection-refused-detail' },
+        { engine: 'bran', label: 'BRAN 拓扑', endpoint: '/api/v1/rule-check/bran/rules', state: 'disabled', rule_count: 0, http_status: null, error: null },
+        { engine: 'rooms', label: '房间语义', endpoint: '/api/v1/rule-check/rooms/rules', state: 'unsupported', rule_count: 0, http_status: 404, error: 'HTTP 404' },
+        { engine: 'attrs', label: '属性与火灾分区', endpoint: '/api/v1/rule-check/attrs/rules', state: 'ok', rule_count: 2, http_status: 200, error: null }
+      ]
+    })));
+    await rc.loadOverview();
+
+    vi.stubGlobal('fetch', async () => okJson({ error: 'internal', message: 'boom' }, 500));
+    await rc.loadOverview(true);
+
+    const card = mount(RuleCheckSummaryCard, { global: { plugins: [pinia] } });
+    mounted.push(card);
+    await nextTick();
+
+    expect(card.find('#rc-overview-err').exists()).toBe(true);
+    expect(card.find('#rc-overview-at').text()).toContain('2026-12-02T10:00:00Z');
+    const summaryText = card.find('#rc-overview-engines').text();
+    expect(summaryText).toContain('离线');
+    expect(summaryText).toContain('已禁用');
+    expect(summaryText).toContain('未开放');
+    expect(summaryText).not.toContain('very-long-connection-refused-detail');
   });
 });

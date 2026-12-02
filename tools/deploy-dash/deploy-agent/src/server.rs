@@ -2850,6 +2850,8 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         "project",
         // 有这一项 = 代理有 `GET /v1/name-diff`（名称口径，gen-model ADR-098）；后端给不给得出看答复里的 `state`。
         "name_diff",
+        // 有这一项 = 代理有 `GET /v1/rule-check/overview`（只读规范校验目录与 rule_check.toml 状态）。
+        proto::CAP_RULE_CHECK,
         "config",
         "config.project",
         "config.services",
@@ -4679,6 +4681,12 @@ mod auth_path_tests {
         }
         for p in ["/v1/project", "/v1/status", "/v1/rooms", "/v1/sites/b/project", "/v1/project/elementsx"] {
             assert!(!token_even_when_open(p), "{p} 不算账户明细");
+        }
+    }
+    #[test]
+    fn rule_check_follows_normal_get_no_auth_policy() {
+        for p in ["/v1/rule-check/overview", "/v1/sites/b/rule-check/overview", "//v1//rule-check//overview/"] {
+            assert!(!token_even_when_open(p), "{p} 免令牌模式下与 /v1/config 同口径放行 GET");
         }
     }
 }

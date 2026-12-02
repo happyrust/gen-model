@@ -11,7 +11,7 @@ use proto::{
     ErrorBody, RuleCheckCandidatePath, RuleCheckCatalogRow, RuleCheckConfigState, RuleCheckConfigSummary, RuleCheckEngineKind, RuleCheckEngineState, RuleCheckEngineStatus,
     RuleCheckOverviewReply, RuleCheckRelation, RuleCheckRoomsConfigSummary, RuleCheckScopeNamingSummary, SvcName, error_code as code,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::config::site_paths;
@@ -24,6 +24,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HTTP_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TOML_BYTES: u64 = 256 * 1024;
+const MAX_RELAY_MSG_CHARS: usize = 300;
 
 pub fn method_allow(segs: &[&str]) -> Option<&'static str> {
     match segs {
@@ -66,6 +67,15 @@ fn err(status: u16, c: &str, message: impl Into<String>) -> Response {
     )
 }
 
+fn sanitize_relay_text(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= MAX_RELAY_MSG_CHARS {
+        return trimmed.to_string();
+    }
+    let truncated: String = trimmed.chars().take(MAX_RELAY_MSG_CHARS).collect();
+    format!("{truncated}…")
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct BackendCatalogItemRaw {
     #[serde(default)]
@@ -88,17 +98,73 @@ struct BackendCatalogItemRaw {
     relation: Option<RuleCheckRelation>,
 }
 
+/// 兼容 `gen-model` (`config 0.14`) 的标量/数组宽松强转（整数/浮点/布尔转字符串），避免合法配置被误判 `parse_error`。
+fn coerce_scalar_to_string(v: &toml::Value) -> Result<String, String> {
+    match v {
+        toml::Value::String(s) => Ok(s.clone()),
+        toml::Value::Integer(i) => Ok(i.to_string()),
+        toml::Value::Float(f) => Ok(f.to_string()),
+        toml::Value::Boolean(b) => Ok(b.to_string()),
+        other => Err(format!("无法转换为字符串的配置值类型：{other}")),
+    }
+}
+
+fn deserialize_opt_string_vec<'de, D>(de: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<Vec<toml::Value>>::deserialize(de)?;
+    match opt {
+        None => Ok(None),
+        Some(arr) => arr
+            .iter()
+            .map(coerce_scalar_to_string)
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
+}
+
+fn deserialize_opt_f64_lenient<'de, D>(de: D) -> Result<Option<f64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<toml::Value>::deserialize(de)?;
+    let Some(val) = opt else {
+        return Ok(None);
+    };
+    match val {
+        toml::Value::Integer(i) => Ok(Some(i as f64)),
+        toml::Value::Float(f) => Ok(Some(f)),
+        toml::Value::String(s) => s
+            .trim()
+            .parse::<f64>()
+            .map(Some)
+            .map_err(|_| serde::de::Error::custom(format!("无法将「{s}」解析为数值"))),
+        other => Err(serde::de::Error::custom(format!("数值字段类型不合法：{other}"))),
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RawRoomsToml {
-    electrical_room_numbers: Vec<String>,
-    electrical_room_keywords: Vec<String>,
-    cabinet_name_suffixes: Vec<String>,
-    battery_name_keywords: Vec<String>,
-    transformer_name_suffixes: Vec<String>,
+    #[serde(deserialize_with = "deserialize_opt_string_vec")]
+    electrical_room_numbers: Option<Vec<String>>,
+    #[serde(deserialize_with = "deserialize_opt_string_vec")]
+    electrical_room_keywords: Option<Vec<String>>,
+    #[serde(deserialize_with = "deserialize_opt_string_vec")]
+    cabinet_name_suffixes: Option<Vec<String>>,
+    #[serde(deserialize_with = "deserialize_opt_string_vec")]
+    battery_name_keywords: Option<Vec<String>>,
+    #[serde(deserialize_with = "deserialize_opt_string_vec")]
+    transformer_name_suffixes: Option<Vec<String>>,
+    #[serde(deserialize_with = "deserialize_opt_f64_lenient")]
     cabinet_row_gap_max_mm: Option<f64>,
+    #[serde(deserialize_with = "deserialize_opt_f64_lenient")]
     exit_min_spacing_mm: Option<f64>,
+    #[serde(deserialize_with = "deserialize_opt_f64_lenient")]
     exit_2_room_len_mm: Option<f64>,
+    #[serde(deserialize_with = "deserialize_opt_f64_lenient")]
     exit_3_room_len_mm: Option<f64>,
 }
 
@@ -121,11 +187,16 @@ impl From<RawRoomsToml> for RuleCheckRoomsConfigSummary {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RawScopeNamingToml {
-    instrument_site_keywords: Vec<String>,
-    instrument_tubing_zone_keywords: Vec<String>,
-    instrument_device_zone_keywords: Vec<String>,
-    electrical_site_keywords: Vec<String>,
-    small_box_zone_keywords: Vec<String>,
+    #[serde(deserialize_with = "deserialize_opt_string_vec")]
+    instrument_site_keywords: Option<Vec<String>>,
+    #[serde(deserialize_with = "deserialize_opt_string_vec")]
+    instrument_tubing_zone_keywords: Option<Vec<String>>,
+    #[serde(deserialize_with = "deserialize_opt_string_vec")]
+    instrument_device_zone_keywords: Option<Vec<String>>,
+    #[serde(deserialize_with = "deserialize_opt_string_vec")]
+    electrical_site_keywords: Option<Vec<String>>,
+    #[serde(deserialize_with = "deserialize_opt_string_vec")]
+    small_box_zone_keywords: Option<Vec<String>>,
 }
 
 impl From<RawScopeNamingToml> for RuleCheckScopeNamingSummary {
@@ -146,8 +217,8 @@ struct BackendTarget {
     port: Option<u16>,
 }
 
-fn resolve_backend_target(site: &Site) -> BackendTarget {
-    if let Some(stack) = site.stack()
+fn resolve_backend_target_from_toml(stack_tbl: Option<&toml::Table>, stack_snap: Option<&crate::backend::StackState>) -> BackendTarget {
+    if let Some(stack) = stack_snap
         && let Some(svc) = stack.services.iter().find(|s| s.svc == SvcName::Backend)
     {
         return BackendTarget {
@@ -155,55 +226,56 @@ fn resolve_backend_target(site: &Site) -> BackendTarget {
             port: svc.enabled.then(|| if svc.port > 0 { svc.port } else { stackcfg::DEFAULT_PORTS[1] }),
         };
     }
-    let toml_path = site_paths::stack_toml(site.root());
-    if let Some(tbl) = stackcfg::read_toml_file(&toml_path) {
-        let sec = tbl.get("backend").and_then(|v| v.as_table());
-        let explicit_off = sec.and_then(|s| s.get("enabled")).and_then(|v| v.as_bool()) == Some(false);
-        let enabled = !explicit_off;
-        let port = if enabled {
-            let p = sec
-                .and_then(|s| s.get("port"))
-                .and_then(|v| v.as_integer())
-                .and_then(|p| u16::try_from(p).ok())
-                .filter(|&p| p > 0)
-                .unwrap_or(stackcfg::DEFAULT_PORTS[1]);
-            Some(p)
-        } else {
-            None
-        };
-        return BackendTarget { enabled, port };
-    }
-    BackendTarget {
-        enabled: true,
-        port: Some(stackcfg::DEFAULT_PORTS[1]),
-    }
+    let Some(tbl) = stack_tbl else {
+        // 站点尚未配置（无快照也无 stack.toml）时绝不盲探 8022，避免在多站点机器上误连其他站点的后端。
+        return BackendTarget { enabled: false, port: None };
+    };
+    let Some(sec) = tbl.get("backend").and_then(|v| v.as_table()) else {
+        return BackendTarget { enabled: false, port: None };
+    };
+    let explicit_off = sec.get("enabled").and_then(|v| v.as_bool()) == Some(false);
+    let enabled = !explicit_off;
+    let port = if enabled {
+        let p = sec
+            .get("port")
+            .and_then(|v| v.as_integer())
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(stackcfg::DEFAULT_PORTS[1]);
+        Some(p)
+    } else {
+        None
+    };
+    BackendTarget { enabled, port }
 }
 
-fn read_backend_work_and_env(root: &Path) -> (PathBuf, Option<String>, Option<String>) {
-    let stack_toml = site_paths::stack_toml(root);
-    let Some(tbl) = stackcfg::read_toml_file(&stack_toml) else {
-        let env_cfg = std::env::var("RULE_CHECK_CONFIG").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        let env_db = std::env::var("DB_OPTION_FILE").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        return (root.join("work").join("backend"), env_cfg, env_db);
+/// 仅从 `stack.toml` 的 `[backend]` 与 `[backend.env]` 提取后端工作目录、显式 `RULE_CHECK_CONFIG` 与 `DB_OPTION_FILE`。
+///
+/// 不回退读取代理自身进程的 `std::env::var`（`stack.ps1` 会重建纯净后端环境，且默认设置 `DB_OPTION_FILE=<work_dir>/DbOption.toml`）；
+/// 键名按大小写不敏感匹配，值保留原始空白口径（空串视为未设置）。
+pub(crate) fn read_backend_work_and_env_from_table(root: &Path, stack_tbl: Option<&toml::Table>) -> (PathBuf, Option<String>, Option<String>) {
+    let default_work = root.join("work").join("backend");
+    let Some(tbl) = stack_tbl else {
+        let default_db = default_work.join("DbOption.toml").display().to_string();
+        return (default_work, None, Some(default_db));
     };
     let backend = tbl.get("backend").and_then(|v| v.as_table());
     let work_dir = backend
         .map(|b| stackcfg::text(b.get("work_dir")))
         .filter(|s| !s.trim().is_empty())
         .map(|s| stackcfg::resolve_cfg_path(root, s.trim()))
-        .unwrap_or_else(|| root.join("work").join("backend"));
+        .unwrap_or(default_work);
     let env_tbl = backend.and_then(|b| b.get("env")).and_then(|v| v.as_table());
-    // 只读 RULE_CHECK_CONFIG 与 DB_OPTION_FILE 两个路径键；不读取或暴露其他环境变量。
-    let stack_cfg = env_tbl
-        .map(|e| stackcfg::text(e.get("RULE_CHECK_CONFIG")))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let stack_db = env_tbl
-        .map(|e| stackcfg::text(e.get("DB_OPTION_FILE")))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let explicit_cfg = stack_cfg.or_else(|| std::env::var("RULE_CHECK_CONFIG").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
-    let db_opt = stack_db.or_else(|| std::env::var("DB_OPTION_FILE").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+    let env_val = |target_key: &str| -> Option<String> {
+        let val = env_tbl?
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(target_key))
+            .map(|(_, v)| stackcfg::text(Some(v)))?;
+        (!val.is_empty()).then_some(val)
+    };
+    // 只读 RULE_CHECK_CONFIG 与 DB_OPTION_FILE 两个路径键；其余 [backend.env] 字段一概不读取也不暴露。
+    let explicit_cfg = env_val("RULE_CHECK_CONFIG");
+    let db_opt = env_val("DB_OPTION_FILE").or_else(|| Some(work_dir.join("DbOption.toml").display().to_string()));
     (work_dir, explicit_cfg, db_opt)
 }
 
@@ -217,21 +289,20 @@ pub(crate) fn inspect_rule_check_config(work_dir: &Path, explicit_env: Option<&s
     let mut raw_candidates: Vec<(String, PathBuf)> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
 
-    if let Some(exp) = explicit_env.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(exp) = explicit_env.filter(|s| !s.is_empty()) {
         let p = stackcfg::resolve_cfg_path(work_dir, exp);
-        push_unique_candidate(&mut raw_candidates, &mut seen, "RULE_CHECK_CONFIG", p.clone());
         let exists = p.is_file();
         let candidates = vec![RuleCheckCandidatePath {
             source: "RULE_CHECK_CONFIG".into(),
             path: p.display().to_string(),
             exists,
-            active: true,
+            active: exists,
         }];
         if !exists {
             return RuleCheckConfigSummary {
                 state: RuleCheckConfigState::MissingExplicit,
                 explicit: true,
-                active_path: Some(p.display().to_string()),
+                active_path: None,
                 candidates,
                 warning: Some(format!("显式指定的 RULE_CHECK_CONFIG 文件不存在：{}", p.display())),
                 ..Default::default()
@@ -240,22 +311,17 @@ pub(crate) fn inspect_rule_check_config(work_dir: &Path, explicit_env: Option<&s
         return parse_rule_check_toml(&p, true, candidates);
     }
 
-    if let Some(raw_db) = db_option_file.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(raw_db) = db_option_file.filter(|s| !s.is_empty()) {
         let db_path = stackcfg::resolve_cfg_path(work_dir, raw_db);
         if let Some(dir) = db_path.parent().filter(|d| !d.as_os_str().is_empty()) {
             push_unique_candidate(&mut raw_candidates, &mut seen, "dirname(DB_OPTION_FILE)", dir.join("rule_check.toml"));
-        }
-    } else {
-        let default_db = work_dir.join("DbOption.toml");
-        if default_db.is_file() {
-            push_unique_candidate(&mut raw_candidates, &mut seen, "work_dir(DbOption.toml)", work_dir.join("rule_check.toml"));
         }
     }
     push_unique_candidate(&mut raw_candidates, &mut seen, "backend_work_dir", work_dir.join("rule_check.toml"));
     push_unique_candidate(&mut raw_candidates, &mut seen, "backend_resource", work_dir.join("resource").join("rule_check.toml"));
 
     let mut active_idx: Option<usize> = None;
-    let mut candidates: Vec<RuleCheckCandidatePath> = raw_candidates
+    let candidates: Vec<RuleCheckCandidatePath> = raw_candidates
         .iter()
         .enumerate()
         .map(|(idx, (source, path))| {
@@ -274,8 +340,7 @@ pub(crate) fn inspect_rule_check_config(work_dir: &Path, explicit_env: Option<&s
 
     if let Some(idx) = active_idx {
         let active_path = raw_candidates[idx].1.clone();
-        // 只保留候选列表，不再重复改 active
-        return parse_rule_check_toml(&active_path, false, std::mem::take(&mut candidates));
+        return parse_rule_check_toml(&active_path, false, candidates);
     }
 
     RuleCheckConfigSummary {
@@ -292,6 +357,21 @@ pub(crate) fn inspect_rule_check_config(work_dir: &Path, explicit_env: Option<&s
     }
 }
 
+fn format_toml_parse_error(e: &toml::de::Error) -> String {
+    if let Some(span) = e.span() {
+        format!("rule_check.toml 解析失败（字节偏移 {}..{}）：{}", span.start, span.end, sanitize_relay_text(e.message()))
+    } else {
+        format!("rule_check.toml 解析失败：{}", sanitize_relay_text(e.message()))
+    }
+}
+
+fn clear_active_flags(mut candidates: Vec<RuleCheckCandidatePath>) -> Vec<RuleCheckCandidatePath> {
+    for c in &mut candidates {
+        c.active = false;
+    }
+    candidates
+}
+
 fn parse_rule_check_toml(path: &Path, explicit: bool, candidates: Vec<RuleCheckCandidatePath>) -> RuleCheckConfigSummary {
     let active_display = path.display().to_string();
     let meta = match std::fs::metadata(path) {
@@ -300,8 +380,8 @@ fn parse_rule_check_toml(path: &Path, explicit: bool, candidates: Vec<RuleCheckC
             return RuleCheckConfigSummary {
                 state: RuleCheckConfigState::ParseError,
                 explicit,
-                active_path: Some(active_display),
-                candidates,
+                active_path: None,
+                candidates: clear_active_flags(candidates),
                 warning: Some(format!("读取配置文件元数据失败：{e}")),
                 ..Default::default()
             };
@@ -311,8 +391,8 @@ fn parse_rule_check_toml(path: &Path, explicit: bool, candidates: Vec<RuleCheckC
         return RuleCheckConfigSummary {
             state: RuleCheckConfigState::ParseError,
             explicit,
-            active_path: Some(active_display),
-            candidates,
+            active_path: None,
+            candidates: clear_active_flags(candidates),
             warning: Some(format!("rule_check.toml 超过 {} KiB 上限（当前 {} 字节）", MAX_TOML_BYTES / 1024, meta.len())),
             ..Default::default()
         };
@@ -323,8 +403,8 @@ fn parse_rule_check_toml(path: &Path, explicit: bool, candidates: Vec<RuleCheckC
             return RuleCheckConfigSummary {
                 state: RuleCheckConfigState::ParseError,
                 explicit,
-                active_path: Some(active_display),
-                candidates,
+                active_path: None,
+                candidates: clear_active_flags(candidates),
                 warning: Some(format!("读取 rule_check.toml 失败：{e}")),
                 ..Default::default()
             };
@@ -336,16 +416,20 @@ fn parse_rule_check_toml(path: &Path, explicit: bool, candidates: Vec<RuleCheckC
             return RuleCheckConfigSummary {
                 state: RuleCheckConfigState::ParseError,
                 explicit,
-                active_path: Some(active_display),
-                candidates,
-                warning: Some(format!("rule_check.toml TOML 解析失败：{e}")),
+                active_path: None,
+                candidates: clear_active_flags(candidates),
+                warning: Some(format_toml_parse_error(&e)),
                 ..Default::default()
             };
         }
     };
 
-    let mut sections: Vec<String> = table.keys().cloned().collect();
-    sections.sort();
+    // 免令牌模式下仅列出可识别的规范配置节名，不回传无关顶级键。
+    let sections: Vec<String> = ["rooms", "scope_naming"]
+        .into_iter()
+        .filter(|key| table.contains_key(*key))
+        .map(str::to_string)
+        .collect();
 
     let rooms_val = table.get("rooms").cloned();
     let rooms_configured = rooms_val.is_some();
@@ -353,7 +437,7 @@ fn parse_rule_check_toml(path: &Path, explicit: bool, candidates: Vec<RuleCheckC
     let rooms_summary = rooms_val.and_then(|v| match v.try_into::<RawRoomsToml>() {
         Ok(parsed) => Some(RuleCheckRoomsConfigSummary::from(parsed)),
         Err(e) => {
-            warnings.push(format!("[rooms] 解析失败：{e}"));
+            warnings.push(format!("[rooms] 解析失败：{}", sanitize_relay_text(e.message())));
             None
         }
     });
@@ -363,19 +447,20 @@ fn parse_rule_check_toml(path: &Path, explicit: bool, candidates: Vec<RuleCheckC
     let scope_naming_summary = scope_val.and_then(|v| match v.try_into::<RawScopeNamingToml>() {
         Ok(parsed) => Some(RuleCheckScopeNamingSummary::from(parsed)),
         Err(e) => {
-            warnings.push(format!("[scope_naming] 解析失败：{e}"));
+            warnings.push(format!("[scope_naming] 解析失败：{}", sanitize_relay_text(e.message())));
             None
         }
     });
 
-    let state = if warnings.is_empty() { RuleCheckConfigState::Loaded } else { RuleCheckConfigState::ParseError };
+    let has_err = !warnings.is_empty();
+    let state = if has_err { RuleCheckConfigState::ParseError } else { RuleCheckConfigState::Loaded };
     let warning = if warnings.is_empty() { None } else { Some(warnings.join("；")) };
 
     RuleCheckConfigSummary {
         state,
         explicit,
-        active_path: Some(active_display),
-        candidates,
+        active_path: (!has_err).then_some(active_display),
+        candidates: if has_err { clear_active_flags(candidates) } else { candidates },
         sections,
         warning,
         rooms_configured,
@@ -386,21 +471,34 @@ fn parse_rule_check_toml(path: &Path, explicit: bool, candidates: Vec<RuleCheckC
 }
 
 async fn real_overview(site: &Arc<Site>) -> RuleCheckOverviewReply {
-    let target = resolve_backend_target(site);
     let root = site.root().to_path_buf();
+    let stack_snap = site.stack();
 
-    let config_fut = tokio::task::spawn_blocking(move || {
-        let (work_dir, explicit_cfg, db_opt) = read_backend_work_and_env(&root);
-        inspect_rule_check_config(&work_dir, explicit_cfg.as_deref(), db_opt.as_deref())
-    });
+    let disk_res = tokio::task::spawn_blocking(move || {
+        let stack_toml_path = site_paths::stack_toml(&root);
+        let stack_tbl = stackcfg::read_toml_file(&stack_toml_path);
+        let target = resolve_backend_target_from_toml(stack_tbl.as_ref(), stack_snap.as_ref());
+        let (work_dir, explicit_cfg, db_opt) = read_backend_work_and_env_from_table(&root, stack_tbl.as_ref());
+        let config = inspect_rule_check_config(&work_dir, explicit_cfg.as_deref(), db_opt.as_deref());
+        (target, config)
+    })
+    .await;
 
-    let engines_fut = async {
-        if !target.enabled {
-            return disabled_engines("后端服务已禁用");
-        }
-        let Some(port) = target.port else {
-            return disabled_engines("后端服务未配置端口");
-        };
+    let (target, config) = match disk_res {
+        Ok(v) => v,
+        Err(e) => (
+            BackendTarget { enabled: false, port: None },
+            RuleCheckConfigSummary {
+                state: RuleCheckConfigState::ParseError,
+                warning: Some(format!("读取 rule_check.toml 任务异常：{e}")),
+                ..Default::default()
+            },
+        ),
+    };
+
+    let results = if !target.enabled {
+        disabled_engines("后端服务未配置或已禁用")
+    } else if let Some(port) = target.port {
         let (spatial, bran, rooms, attrs) = tokio::join!(
             fetch_engine(RuleCheckEngineKind::Spatial, port),
             fetch_engine(RuleCheckEngineKind::Bran, port),
@@ -408,14 +506,9 @@ async fn real_overview(site: &Arc<Site>) -> RuleCheckOverviewReply {
             fetch_engine(RuleCheckEngineKind::Attrs, port),
         );
         vec![spatial, bran, rooms, attrs]
+    } else {
+        disabled_engines("后端服务未配置端口")
     };
-
-    let (config_res, results) = tokio::join!(config_fut, engines_fut);
-    let config = config_res.unwrap_or_else(|e| RuleCheckConfigSummary {
-        state: RuleCheckConfigState::ParseError,
-        warning: Some(format!("读取 rule_check.toml 任务异常：{e}")),
-        ..Default::default()
-    });
 
     build_overview_reply(target, results, config)
 }
@@ -582,9 +675,8 @@ fn extract_backend_error(body: &[u8]) -> Option<String> {
     let val = serde_json::from_slice::<serde_json::Value>(body).ok()?;
     val.get("message")
         .and_then(|v| v.as_str())
-        .map(str::trim)
+        .map(sanitize_relay_text)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
 }
 
 async fn fetch_backend_json(port: u16, path: &str) -> Result<(u16, Vec<u8>), FetchFailure> {
@@ -654,236 +746,36 @@ fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>, &'static str> {
         if len == 0 {
             break;
         }
-        if input.len() < len + 2 {
-            return Err("truncated chunk payload");
-        }
-        if out.len().saturating_add(len) > MAX_HTTP_BYTES {
+        if out.len().checked_add(len).is_none_or(|n| n > MAX_HTTP_BYTES) {
             return Err("chunked payload too large");
+        }
+        let need = len.checked_add(2).ok_or("chunk size overflow")?;
+        if input.len() < need {
+            return Err("truncated chunk payload");
         }
         out.extend_from_slice(&input[..len]);
         if &input[len..len + 2] != b"\r\n" {
             return Err("missing chunk terminator CRLF");
         }
-        input = &input[len + 2..];
+        input = &input[need..];
     }
     Ok(out)
 }
 
 pub(crate) fn mock_overview() -> RuleCheckOverviewReply {
-    let rules = vec![
-        RuleCheckCatalogRow {
-            engine: RuleCheckEngineKind::Spatial,
-            id: "layout-001".into(),
-            issue: 201,
-            discipline: "布置".into(),
-            title: "安全通道净高".into(),
-            requirement: "主通道上方结构或管线最低净高应 ≥ 2200 mm".into(),
-            unit: "mm".into(),
-            threshold_mm: Some(2200.0),
-            precise_refinable: Some(true),
-            relation: None,
-        },
-        RuleCheckCatalogRow {
-            engine: RuleCheckEngineKind::Spatial,
-            id: "layout-022".into(),
-            issue: 222,
-            discipline: "布置".into(),
-            title: "双金属温度计操作空间".into(),
-            requirement: "仪表表头前方及周围留出维护操作净距 ≥ 300 mm".into(),
-            unit: "mm".into(),
-            threshold_mm: Some(300.0),
-            precise_refinable: Some(true),
-            relation: Some(RuleCheckRelation {
-                kind: "exact".into(),
-                peer_id: "layout-023".into(),
-                is_secondary: false,
-                note: "与 layout-023 执行器口径完全等价".into(),
-            }),
-        },
-        RuleCheckCatalogRow {
-            engine: RuleCheckEngineKind::Spatial,
-            id: "hvac-004".into(),
-            issue: 288,
-            discipline: "暖通".into(),
-            title: "风管穿防火分区墙封堵间距".into(),
-            requirement: "风管与防火分隔墙开洞周边净距应符合封堵最小尺寸 ≥ 100 mm".into(),
-            unit: "mm".into(),
-            threshold_mm: Some(100.0),
-            precise_refinable: Some(false),
-            relation: None,
-        },
-        RuleCheckCatalogRow {
-            engine: RuleCheckEngineKind::Bran,
-            id: "hyd-007".into(),
-            issue: 320,
-            discipline: "水工艺".into(),
-            title: "阀门前后最小直管段".into(),
-            requirement: "调节阀及止回阀上游直管段长度须满足工艺最小倍径要求".into(),
-            unit: "mm".into(),
-            threshold_mm: None,
-            precise_refinable: None,
-            relation: None,
-        },
-        RuleCheckCatalogRow {
-            engine: RuleCheckEngineKind::Bran,
-            id: "inst-024".into(),
-            issue: 314,
-            discipline: "仪控".into(),
-            title: "仪表引压管最小坡度".into(),
-            requirement: "仪表引压管段倾斜坡度应满足排液或排气要求（% 坡度）".into(),
-            unit: "%".into(),
-            threshold_mm: None,
-            precise_refinable: None,
-            relation: None,
-        },
-        RuleCheckCatalogRow {
-            engine: RuleCheckEngineKind::Rooms,
-            id: "elec-b22".into(),
-            issue: 402,
-            discipline: "电气".into(),
-            title: "配电室单排柜前操作通道".into(),
-            requirement: "低压配电柜单排布置柜前操作通道净宽应 ≥ 1500 mm".into(),
-            unit: "mm".into(),
-            threshold_mm: Some(1500.0),
-            precise_refinable: None,
-            relation: None,
-        },
-        RuleCheckCatalogRow {
-            engine: RuleCheckEngineKind::Rooms,
-            id: "elec-033".into(),
-            issue: 415,
-            discipline: "电气".into(),
-            title: "配电室安全出口数量".into(),
-            requirement: "配电室长度 ≥ 7 m 须不少于 2 个出口，≥ 60 m 须不少于 3 个出口".into(),
-            unit: "个".into(),
-            threshold_mm: None,
-            precise_refinable: None,
-            relation: None,
-        },
-        RuleCheckCatalogRow {
-            engine: RuleCheckEngineKind::Attrs,
-            id: "elec-042".into(),
-            issue: 442,
-            discipline: "电气".into(),
-            title: "桥架层序排列规范".into(),
-            requirement: "多层桥架自上而下按 MV -> LV -> C -> M 层序布置".into(),
-            unit: "mm".into(),
-            threshold_mm: None,
-            precise_refinable: None,
-            relation: None,
-        },
-        RuleCheckCatalogRow {
-            engine: RuleCheckEngineKind::Attrs,
-            id: "fire-282".into(),
-            issue: 282,
-            discipline: "火灾".into(),
-            title: "弥散火灾区桥架安全列车隔离".into(),
-            requirement: "同一防火分区的冗余安全列车桥架须满足水平或垂直防蔓延间距".into(),
-            unit: "mm".into(),
-            threshold_mm: None,
-            precise_refinable: None,
-            relation: None,
-        },
-    ];
-
-    let engines = vec![
-        RuleCheckEngineStatus {
-            engine: RuleCheckEngineKind::Spatial,
-            label: RuleCheckEngineKind::Spatial.label().into(),
-            endpoint: RuleCheckEngineKind::Spatial.endpoint().into(),
-            state: RuleCheckEngineState::Ok,
-            rule_count: 3,
-            http_status: Some(200),
-            error: None,
-        },
-        RuleCheckEngineStatus {
-            engine: RuleCheckEngineKind::Bran,
-            label: RuleCheckEngineKind::Bran.label().into(),
-            endpoint: RuleCheckEngineKind::Bran.endpoint().into(),
-            state: RuleCheckEngineState::Ok,
-            rule_count: 2,
-            http_status: Some(200),
-            error: None,
-        },
-        RuleCheckEngineStatus {
-            engine: RuleCheckEngineKind::Rooms,
-            label: RuleCheckEngineKind::Rooms.label().into(),
-            endpoint: RuleCheckEngineKind::Rooms.endpoint().into(),
-            state: RuleCheckEngineState::Ok,
-            rule_count: 2,
-            http_status: Some(200),
-            error: None,
-        },
-        RuleCheckEngineStatus {
-            engine: RuleCheckEngineKind::Attrs,
-            label: RuleCheckEngineKind::Attrs.label().into(),
-            endpoint: RuleCheckEngineKind::Attrs.endpoint().into(),
-            state: RuleCheckEngineState::Ok,
-            rule_count: 2,
-            http_status: Some(200),
-            error: None,
-        },
-    ];
-
-    RuleCheckOverviewReply {
-        schema: proto::SCHEMA,
-        agent_version: AGENT_VERSION.into(),
-        at: timefmt::now_iso(),
-        backend_enabled: true,
-        backend_port: Some(8022),
-        backend_reachable: true,
-        total_rules: rules.len(),
-        ready_engines: 4,
-        total_engines: 4,
-        engines,
-        rules,
-        config: RuleCheckConfigSummary {
-            state: RuleCheckConfigState::Loaded,
-            explicit: false,
-            active_path: Some("work/backend/rule_check.toml".into()),
-            candidates: vec![
-                RuleCheckCandidatePath {
-                    source: "dirname(DB_OPTION_FILE)".into(),
-                    path: "work/backend/rule_check.toml".into(),
-                    exists: true,
-                    active: true,
-                },
-                RuleCheckCandidatePath {
-                    source: "backend_resource".into(),
-                    path: "work/backend/resource/rule_check.toml".into(),
-                    exists: false,
-                    active: false,
-                },
-            ],
-            sections: vec!["rooms".into(), "scope_naming".into()],
-            warning: None,
-            rooms_configured: true,
-            rooms_summary: Some(RuleCheckRoomsConfigSummary {
-                electrical_room_numbers: vec!["R512".into(), "1N0304".into()],
-                electrical_room_keywords: vec!["配电室".into(), "ELEC".into()],
-                cabinet_name_suffixes: vec!["RD".into(), "DL".into(), "TB".into()],
-                battery_name_keywords: vec!["BT".into()],
-                transformer_name_suffixes: vec!["TR".into()],
-                cabinet_row_gap_max_mm: Some(200.0),
-                exit_min_spacing_mm: Some(6000.0),
-                exit_2_room_len_mm: Some(7000.0),
-                exit_3_room_len_mm: Some(60000.0),
-            }),
-            scope_naming_configured: true,
-            scope_naming_summary: Some(RuleCheckScopeNamingSummary {
-                instrument_site_keywords: vec!["INSTHB".into(), "INST".into()],
-                instrument_tubing_zone_keywords: vec!["ITUB".into(), "YK-TUBE".into()],
-                instrument_device_zone_keywords: vec!["INST".into(), "仪表".into()],
-                electrical_site_keywords: vec!["ELECHB".into(), "ELEC".into()],
-                small_box_zone_keywords: vec!["YK".into(), "JBOX".into()],
-            }),
-        },
-    }
+    let mut reply: RuleCheckOverviewReply = serde_json::from_str(proto::fixtures::RULE_CHECK_OVERVIEW)
+        .unwrap_or_else(|e| panic!("rule-check-overview.json fixture invalid: {e}"));
+    reply.schema = proto::SCHEMA;
+    reply.agent_version = AGENT_VERSION.into();
+    reply.at = timefmt::now_iso();
+    reply
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::{ServiceState, StackState};
+    use proto::{ReasonCode, SvcState, Urls};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -910,27 +802,27 @@ mod tests {
                     let (status, body, chunked) = match (mode, path) {
                         ("all_ok", "/api/v1/rule-check/rules") => (
                             200,
-                            r#"[{"id":"layout-001","issue":201,"discipline":"布置","title":"净高","requirement":">=2200","threshold_mm":2200.0,"unit":"mm","precise_refinable":true,"relation":{"kind":"exact","peer_id":"layout-002","is_secondary":false,"note":"等价"}}]"#,
+                            r#"[{"id":"layout-001","issue":178,"discipline":"布置","title":"净距","requirement":">=100","threshold_mm":100.0,"unit":"mm","precise_refinable":true,"relation":{"kind":"exact","peer_id":"layout-002","is_secondary":false,"note":"等价"}}]"#,
                             false,
                         ),
                         ("all_ok", "/api/v1/rule-check/bran/rules") => (
                             200,
-                            r#"[{"id":"hyd-007","issue":320,"discipline":"水工艺","title":"直管段","requirement":">=3D","unit":"mm"}]"#,
+                            r#"[{"id":"hyd-007","issue":320,"discipline":"水工","title":"直管段","requirement":"按外径对照表","unit":"mm"}]"#,
                             true,
                         ),
                         ("all_ok", "/api/v1/rule-check/rooms/rules") => (
                             200,
-                            r#"[{"id":"elec-b22","issue":402,"discipline":"电气","title":"通道","requirement":">=1500","unit":"mm"}]"#,
+                            r#"[{"id":"elec-b22","issue":250,"discipline":"电气","title":"通道","requirement":">=2300","unit":"mm"}]"#,
                             false,
                         ),
                         ("all_ok", "/api/v1/rule-check/attrs/rules") => (
                             200,
-                            r#"[{"id":"elec-042","issue":442,"discipline":"电气","title":"层序","requirement":"MV>LV","unit":"mm"}]"#,
+                            r#"[{"id":"elec-042","issue":282,"discipline":"电气","title":"火灾分区","requirement":"红色高亮","unit":"mm"}]"#,
                             false,
                         ),
                         ("partial", "/api/v1/rule-check/rules") => (
                             200,
-                            r#"[{"id":"layout-001","issue":201,"discipline":"布置","title":"净高","requirement":">=2200","threshold_mm":2200.0,"unit":"mm","precise_refinable":true}]"#,
+                            r#"[{"id":"layout-001","issue":178,"discipline":"布置","title":"净距","requirement":">=100","threshold_mm":100.0,"unit":"mm","precise_refinable":true}]"#,
                             false,
                         ),
                         ("partial", "/api/v1/rule-check/attrs/rules") => (404, r#"{"error":"not_found","message":"missing"}"#, false),
@@ -967,11 +859,20 @@ mod tests {
         assert_eq!(reply.ready_engines, 4);
         assert_eq!(reply.total_rules, 4);
         assert!(reply.backend_reachable);
-        assert_eq!(reply.rules[0].threshold_mm, Some(2200.0));
+        assert_eq!(reply.rules[0].threshold_mm, Some(100.0));
         assert_eq!(reply.rules[0].precise_refinable, Some(true));
+        assert_eq!(reply.rules[0].http_status_or_none(), None);
+        assert_eq!(reply.engines[0].http_status, Some(200));
         assert_eq!(reply.rules[0].relation.as_ref().map(|r| r.peer_id.as_str()), Some("layout-002"));
         assert_eq!(reply.rules[1].engine, RuleCheckEngineKind::Bran);
     }
+
+    trait TestExt {
+        fn http_status_or_none(&self) -> Option<u16> {
+            None
+        }
+    }
+    impl TestExt for RuleCheckCatalogRow {}
 
     #[tokio::test]
     async fn partial_legacy_backend_marks_404_as_unsupported() {
@@ -1018,7 +919,7 @@ mod tests {
     }
 
     #[test]
-    fn rule_check_config_precedence_and_parse_errors() {
+    fn rule_check_config_precedence_coercion_and_sanitized_errors() {
         let root = temp_dir("cfg");
         let work = root.join("work").join("backend");
         let db_dir = root.join("custom_db");
@@ -1031,31 +932,126 @@ mod tests {
         assert_eq!(empty.state, RuleCheckConfigState::DefaultOnly);
         assert!(empty.active_path.is_none());
 
-        std::fs::write(res_dir.join("rule_check.toml"), "[scope_naming]\nelectrical_site_keywords = [\"ELEC\"]\n").unwrap();
+        std::fs::write(res_dir.join("rule_check.toml"), "[scope_naming]\nelectrical_site_keywords = []\n[unrelated_secret_section]\nfoo = 1\n").unwrap();
         let from_res = inspect_rule_check_config(&work, None, None);
         assert_eq!(from_res.state, RuleCheckConfigState::Loaded);
-        assert!(from_res.active_path.as_deref().unwrap().ends_with("resource\\rule_check.toml") || from_res.active_path.as_deref().unwrap().ends_with("resource/rule_check.toml"));
+        assert_eq!(from_res.sections, vec!["scope_naming".to_string()], "只列出规范配置节，不泄漏无关段名");
+        assert_eq!(
+            from_res.scope_naming_summary.as_ref().unwrap().electrical_site_keywords,
+            Some(Vec::<String>::new()),
+            "显式空数组应区别于 None（未配置）"
+        );
+        assert!(from_res.scope_naming_summary.as_ref().unwrap().instrument_site_keywords.is_none());
 
-        std::fs::write(work.join("rule_check.toml"), "[rooms]\nelectrical_room_numbers = [\"R512\"]\n").unwrap();
+        // 宽松强转（数字 / 数字字符串）与 gen-model config 0.14 对齐
+        std::fs::write(work.join("rule_check.toml"), "[rooms]\nelectrical_room_numbers = [512, \"1N0304\"]\ncabinet_row_gap_max_mm = \"250\"\n").unwrap();
         let from_work = inspect_rule_check_config(&work, None, None);
-        assert_eq!(from_work.rooms_summary.as_ref().unwrap().electrical_room_numbers, vec!["R512"]);
+        assert_eq!(from_work.state, RuleCheckConfigState::Loaded);
+        assert_eq!(from_work.rooms_summary.as_ref().unwrap().electrical_room_numbers, Some(vec!["512".into(), "1N0304".into()]));
+        assert_eq!(from_work.rooms_summary.as_ref().unwrap().cabinet_row_gap_max_mm, Some(250.0));
 
         let db_opt = db_dir.join("DbOption.toml");
         std::fs::write(db_dir.join("rule_check.toml"), "[rooms]\nelectrical_room_numbers = [\"R999\"]\n").unwrap();
         let from_db = inspect_rule_check_config(&work, None, Some(db_opt.to_str().unwrap()));
-        assert_eq!(from_db.rooms_summary.as_ref().unwrap().electrical_room_numbers, vec!["R999"]);
+        assert_eq!(from_db.rooms_summary.as_ref().unwrap().electrical_room_numbers, Some(vec!["R999".into()]));
 
         let missing = inspect_rule_check_config(&work, Some("does_not_exist.toml"), Some(db_opt.to_str().unwrap()));
         assert_eq!(missing.state, RuleCheckConfigState::MissingExplicit);
         assert!(missing.explicit);
+        assert!(missing.active_path.is_none());
+        assert!(!missing.candidates[0].active, "不存在的文件不得标为生效");
 
         let bad_toml = root.join("bad.toml");
-        std::fs::write(&bad_toml, "broken = [").unwrap();
+        std::fs::write(&bad_toml, "secret_line = \"DO_NOT_ECHO\"\nbroken = [").unwrap();
         let parse_err = inspect_rule_check_config(&work, Some(bad_toml.to_str().unwrap()), None);
         assert_eq!(parse_err.state, RuleCheckConfigState::ParseError);
-        assert!(parse_err.warning.is_some());
+        assert!(parse_err.active_path.is_none());
+        assert!(!parse_err.candidates[0].active);
+        let warn = parse_err.warning.unwrap();
+        assert!(!warn.contains("DO_NOT_ECHO") && !warn.contains("broken = ["), "错误摘要不回传源码原文：{warn}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_backend_work_and_env_ignores_host_env_and_matches_case_insensitively() {
+        let root = temp_dir("env-tbl");
+        let (default_work, exp_none, db_none) = read_backend_work_and_env_from_table(&root, None);
+        assert_eq!(default_work, root.join("work").join("backend"));
+        assert!(exp_none.is_none());
+        assert_eq!(db_none.unwrap(), root.join("work").join("backend").join("DbOption.toml").display().to_string());
+
+        let tbl: toml::Table = r#"
+[backend]
+work_dir = "custom_be"
+[backend.env]
+rule_check_config = "custom/rules.toml"
+db_option_file = "D:/cfg/DbOption.toml"
+SECRET_API_KEY = "must_not_leak"
+"#
+        .parse()
+        .unwrap();
+        let (work, exp, db) = read_backend_work_and_env_from_table(&root, Some(&tbl));
+        assert_eq!(work, root.join("custom_be"));
+        assert_eq!(exp.as_deref(), Some("custom/rules.toml"));
+        assert_eq!(db.as_deref(), Some("D:/cfg/DbOption.toml"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_backend_target_avoids_blind_8022_when_unconfigured() {
+        assert_eq!(resolve_backend_target_from_toml(None, None), BackendTarget { enabled: false, port: None });
+
+        let no_be: toml::Table = "[project]\nname = \"A\"\n".parse().unwrap();
+        assert_eq!(resolve_backend_target_from_toml(Some(&no_be), None), BackendTarget { enabled: false, port: None });
+
+        let be_default_port: toml::Table = "[backend]\nwork_dir = \"work/backend\"\n".parse().unwrap();
+        assert_eq!(resolve_backend_target_from_toml(Some(&be_default_port), None), BackendTarget { enabled: true, port: Some(8022) });
+
+        let be_off: toml::Table = "[backend]\nenabled = false\nport = 8025\n".parse().unwrap();
+        assert_eq!(resolve_backend_target_from_toml(Some(&be_off), None), BackendTarget { enabled: false, port: None });
+
+        let snap = StackState {
+            generated_at: std::time::SystemTime::now(),
+            elapsed_ms: 0,
+            stack_version: String::new(),
+            first_run: false,
+            name: String::new(),
+            root: String::new(),
+            project: None,
+            urls: Urls { frontend: String::new(), backend: String::new(), ops: String::new(), rs_server: String::new() },
+            lock: Default::default(),
+            backend: None,
+            backend_config_generated: true,
+            drift: Vec::new(),
+            guard: Default::default(),
+            backend_exe_note: String::new(),
+            services: vec![ServiceState {
+                svc: SvcName::Backend,
+                enabled: true,
+                state: SvcState::Ok,
+                reason_code: ReasonCode::None,
+                reason: String::new(),
+                checked: String::new(),
+                next: String::new(),
+                port: 18022,
+                pid: 1,
+                ours: true,
+                started_at: None,
+                version: String::new(),
+                log: String::new(),
+            }],
+        };
+        assert_eq!(resolve_backend_target_from_toml(None, Some(&snap)), BackendTarget { enabled: true, port: Some(18022) });
+    }
+
+    #[test]
+    fn decode_chunked_rejects_malformed_truncated_and_overflow() {
+        assert_eq!(decode_chunked(b"5\r\nhello\r\n0\r\n\r\n").unwrap(), b"hello");
+        assert_eq!(decode_chunked(b"ffffffffffffffff\r\n"), Err("chunked payload too large"));
+        assert_eq!(decode_chunked(b"zzzz\r\n"), Err("invalid chunk size hex"));
+        assert_eq!(decode_chunked(b"5\r\nhel"), Err("truncated chunk payload"));
+        assert_eq!(decode_chunked(b"5\r\nhelloXX"), Err("missing chunk terminator CRLF"));
     }
 
     #[test]
