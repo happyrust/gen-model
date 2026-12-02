@@ -8,9 +8,9 @@
   "db_file": "AvevaMarineSample/ams000/ams8000_0001",
   "fixture_dir": "tests/fixtures/sessions/ams8000-equi-rotate-chain",
   "start": 735,
-  "init": { "to": 735, "records_present": ["24384/24776"], "generate_prime": ["24384/24776"] },
+  "init": { "to": 735, "records_present": ["24384/24776"], "generate_prime": ["24384/24776"], "rvm_compare": { "snapshot": "tests/fixtures/sessions/ams8000-equi-rotate-chain/rvm-truth/735.json", "rvm": "tests/fixtures/sessions/ams8000-equi-rotate-chain/rvm-truth/735.rvm" } },
   "steps": [
-    { "to": 736, "task_state": "succeeded", "unit_count": 1, "unit_kinds": { "24384/24776": "transform" }, "geometry_moved": { "24384/24776": 1 }, "records_present": ["24384/24776"], "generate_already_available": ["24384/24776"] },
+    { "to": 736, "task_state": "succeeded", "unit_count": 1, "unit_kinds": { "24384/24776": "transform" }, "geometry_moved": { "24384/24776": 1 }, "records_present": ["24384/24776"], "generate_already_available": ["24384/24776"], "rvm_compare": { "snapshot": "tests/fixtures/sessions/ams8000-equi-rotate-chain/rvm-truth/736.json", "rvm": "tests/fixtures/sessions/ams8000-equi-rotate-chain/rvm-truth/736.rvm" } },
     { "to": 737, "task_state": "succeeded", "unit_count": 0, "generate_already_available": ["24384/24776"], "generate_budget_ms": 250, "log_must_not_contain": ["[模型目标核对]"] }
   ]
 }

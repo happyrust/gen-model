@@ -14,7 +14,11 @@
   "records_present": [
    "24384/103789",
    "24384/103787"
-  ]
+  ],
+  "rvm_compare": {
+   "snapshot": "tests/fixtures/sessions/ams8000-room-structure-chain/rvm-truth/1923.json",
+   "rvm": "tests/fixtures/sessions/ams8000-room-structure-chain/rvm-truth/1923.rvm"
+  }
  },
  "steps": [
   {
@@ -45,6 +49,10 @@
     "24384/103787": [
      "24384_103789"
     ]
+   },
+   "rvm_compare": {
+    "snapshot": "tests/fixtures/sessions/ams8000-room-structure-chain/rvm-truth/1925.json",
+    "rvm": "tests/fixtures/sessions/ams8000-room-structure-chain/rvm-truth/1925.rvm"
    }
   },
   {
@@ -74,6 +82,10 @@
     "24384/103787": [
      "24384_103789"
     ]
+   },
+   "rvm_compare": {
+    "snapshot": "tests/fixtures/sessions/ams8000-room-structure-chain/rvm-truth/1929.json",
+    "rvm": "tests/fixtures/sessions/ams8000-room-structure-chain/rvm-truth/1929.rvm"
    }
   },
   {
@@ -105,6 +117,10 @@
     "24384/103787": [
      "24384_103789"
     ]
+   },
+   "rvm_compare": {
+    "snapshot": "tests/fixtures/sessions/ams8000-room-structure-chain/rvm-truth/1933.json",
+    "rvm": "tests/fixtures/sessions/ams8000-room-structure-chain/rvm-truth/1933.rvm"
    }
   },
   {
@@ -135,6 +151,10 @@
     "24384/103787": [
      "24384_103789"
     ]
+   },
+   "rvm_compare": {
+    "snapshot": "tests/fixtures/sessions/ams8000-room-structure-chain/rvm-truth/1937.json",
+    "rvm": "tests/fixtures/sessions/ams8000-room-structure-chain/rvm-truth/1937.rvm"
    }
   },
   {
@@ -148,7 +168,11 @@
     "metadata_only": 1,
     "regen": 0
    },
-   "rooms_equal_fresh_init": true
+   "rooms_equal_fresh_init": true,
+   "rvm_compare": {
+    "snapshot": "tests/fixtures/sessions/ams8000-room-structure-chain/rvm-truth/1941.json",
+    "rvm": "tests/fixtures/sessions/ams8000-room-structure-chain/rvm-truth/1941.rvm"
+   }
   },
   {
    "to": 1945,
@@ -160,6 +184,10 @@
     "no_model": 2,
     "metadata_only": 1,
     "regen": 0
+   },
+   "rvm_compare": {
+    "snapshot": "tests/fixtures/sessions/ams8000-room-structure-chain/rvm-truth/1945.json",
+    "rvm": "tests/fixtures/sessions/ams8000-room-structure-chain/rvm-truth/1945.rvm"
    }
   }
  ]

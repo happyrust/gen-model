@@ -1013,6 +1013,52 @@ mod tests {
         );
     }
 
+    /// CT-S7 同属主原地改类型（如 PANE CHANGETYPE TO GWALL）：父属主不在本窗内，
+    /// 按 Modified + RetiredTypeRow 落库时不得发 `DELETE pe:<id>->pe_owner;` 断掉父子边，
+    /// 同时必须删除旧 noun 表行并写入新 noun 行与更新 pe.noun。
+    #[test]
+    fn in_place_type_change_keeps_own_owner_edge_and_deletes_old_noun() {
+        let pane_to_gwall = change(
+            refu(20),
+            739,
+            PersistElementState::Modified(element(
+                refu(20),
+                refu(19),
+                "GWALL",
+                "/AIOS-IDA-CT7-P1",
+                &[refu(21)],
+            )),
+        );
+        let retired = vec![RetiredTypeRow {
+            refno: refu(20),
+            old_noun: "PANE".into(),
+            new_noun: "GWALL".into(),
+        }];
+        let items = items_from_changes(&[pane_to_gwall], &retired, DBNUM, &UdaKeyMap::empty());
+        let preamble = render_preamble(&items, WriteMode::Replace);
+        assert!(
+            !preamble.contains("DELETE pe:24384_20->pe_owner;"),
+            "同属主原地改类型不得删断父属主 pe_owner 边: {preamble}"
+        );
+        let rendered = render_items(&items, DBNUM, WriteMode::Replace);
+        assert!(
+            rendered.sql.contains("type::thing('PANE', '24384_20')"),
+            "必须删除旧 noun 表 PANE 行: {}",
+            rendered.sql
+        );
+        assert!(
+            rendered.sql.contains("INSERT IGNORE INTO GWALL"),
+            "必须插入新 noun 表 GWALL 行: {}",
+            rendered.sql
+        );
+        assert!(
+            rendered.sql.contains("ON DUPLICATE KEY UPDATE")
+                && rendered.sql.contains("noun = $input.noun"),
+            "必须原地更新 pe.noun: {}",
+            rendered.sql
+        );
+    }
+
     #[test]
     fn a_tombstone_without_base_degrades_to_the_minimal_row_and_is_counted() {
         let changes = vec![change(

@@ -1210,20 +1210,33 @@ impl Service {
     /// 直查自己起的那台 surreal 的 `/sql`，把**全部**语句结果摊平成一行一条（`LET` 那类非数组结果跳过）。
     /// 只给库上半边的断言用（O2）；读的是服务正在写的那一库，不是另开连接。
     /// 拿 E3D 导出的快照（`rvm_verify import` 的产物）对本次运行库里的生成结果：`rvm_verify compare`，连的是
-    /// 本次运行自己的 surreal（不给 `--url` 它会去连缺省地址，所以这里总是显式给）。程序路径取环境变量
-    /// `AIOS_RVM_VERIFY_EXE`。输出整份落在运行目录 `rvm-compare-<tag>.log`；不过时回原因（带输出的尾巴）。
+    /// 本次运行自己的 surreal（不给 `--url` 它会去连缺省地址，所以这里总是显式给）。程序路径优先取环境变量
+    /// `AIOS_RVM_VERIFY_EXE`，未设时回退查找与 `server_exe` 同目录的 `rvm_verify.exe`。
+    /// 输出整份落在运行目录 `rvm-compare-<tag>.log`（报告落在 `rvm-compare-<tag>.report.json`）；不过时回原因（带输出的尾巴）。
     pub fn rvm_compare(
         &self,
         snapshot: &Path,
         rvm: Option<&Path>,
         tag: &str,
     ) -> Result<(), String> {
-        let exe = std::env::var_os("AIOS_RVM_VERIFY_EXE")
-            .map(PathBuf::from)
-            .ok_or("AIOS_RVM_VERIFY_EXE 未设（rvm_verify.exe 的路径）")?;
+        let exe = match std::env::var_os("AIOS_RVM_VERIFY_EXE") {
+            Some(path) if !path.is_empty() => PathBuf::from(path),
+            _ => {
+                let sibling = self.server_exe.with_file_name("rvm_verify.exe");
+                if sibling.is_file() {
+                    sibling
+                } else {
+                    return Err(format!(
+                        "AIOS_RVM_VERIFY_EXE 未设，且 {} 旁未找到 rvm_verify.exe（请先编 --features rvm_verify --bin rvm_verify 或设置 AIOS_RVM_VERIFY_EXE）",
+                        self.server_exe.display()
+                    ));
+                }
+            }
+        };
         if !snapshot.is_file() {
             return Err(format!("快照不在：{}", snapshot.display()));
         }
+        let report_path = self.run_dir.join(format!("rvm-compare-{tag}.report.json"));
         let mut command = Command::new(&exe);
         command
             .arg("compare")
@@ -1238,7 +1251,9 @@ impl Service {
             .arg("--user")
             .arg("root")
             .arg("--password")
-            .arg("root");
+            .arg("root")
+            .arg("--report")
+            .arg(&report_path);
         if let Some(rvm) = rvm {
             command.arg("--rvm").arg(rvm);
         }

@@ -1,0 +1,728 @@
+{
+  "meta": {
+    "version": 1,
+    "dbnum": 8000,
+    "root_name": "/AIOS-IDA-RVM-CHAIN",
+    "rvm_file": "D:\\work\\plant-code\\old\\wt-incr-cases-ida\\output\\rvm-truth\\ida-gaps-rvm-chain\\04-ct7-gwall-to-pane.rvm\\742.rvm",
+    "att_files": [
+      "D:\\work\\plant-code\\old\\wt-incr-cases-ida\\output\\rvm-truth\\ida-gaps-rvm-chain\\04-ct7-gwall-to-pane.rvm\\742.header.att"
+    ],
+    "imported_at": "2026-12-01 09:00:38",
+    "member_count": 14,
+    "geometry_count": 9,
+    "resolved": 1,
+    "unresolved": 13,
+    "export_scope": "narrow",
+    "geo_type_counts": {
+      "Primitive": 9
+    },
+    "degenerate_bbox_count": 0,
+    "facet_aabb_from_vertices": 2,
+    "subresolution_shell_count": 0
+  },
+  "members": [
+    {
+      "path": "/AMS/AIOS-IDA-RVM-CHAIN",
+      "name": "/AIOS-IDA-RVM-CHAIN",
+      "noun": null,
+      "owner_desc": null,
+      "ordinal": null,
+      "refno": "24384/26506",
+      "identity_source": "cli_root",
+      "resolved": true,
+      "stable_id": 10524698270456857374,
+      "parent_stable_id": null,
+      "translation_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "aabb_world_mm": null,
+      "attrs": null,
+      "geometries": []
+    },
+    {
+      "path": "/AMS/AIOS-IDA-RVM-CHAIN/AIOS-IDA-RVM-Z",
+      "name": "/AIOS-IDA-RVM-Z",
+      "noun": null,
+      "owner_desc": null,
+      "ordinal": null,
+      "refno": null,
+      "identity_source": "stable_hash",
+      "resolved": false,
+      "stable_id": 4851679992686148927,
+      "parent_stable_id": 10524698270456857374,
+      "translation_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "aabb_world_mm": null,
+      "attrs": null,
+      "geometries": []
+    },
+    {
+      "path": "/AMS/AIOS-IDA-RVM-CHAIN/AIOS-IDA-RVM-Z/AIOS-IDA-CTRL-EQ",
+      "name": "/AIOS-IDA-CTRL-EQ",
+      "noun": null,
+      "owner_desc": null,
+      "ordinal": null,
+      "refno": null,
+      "identity_source": "stable_hash",
+      "resolved": false,
+      "stable_id": 9570714577151185066,
+      "parent_stable_id": 4851679992686148927,
+      "translation_mm": [
+        172000.0,
+        50000.0,
+        0.0
+      ],
+      "aabb_world_mm": null,
+      "attrs": null,
+      "geometries": []
+    },
+    {
+      "path": "/AMS/AIOS-IDA-RVM-CHAIN/AIOS-IDA-RVM-Z/AIOS-IDA-CTRL-EQ/AIOS-IDA-CTRL-BOX",
+      "name": "/AIOS-IDA-CTRL-BOX",
+      "noun": null,
+      "owner_desc": null,
+      "ordinal": null,
+      "refno": null,
+      "identity_source": "stable_hash",
+      "resolved": false,
+      "stable_id": 7327808645164029012,
+      "parent_stable_id": 9570714577151185066,
+      "translation_mm": [
+        172000.0,
+        50000.0,
+        0.0
+      ],
+      "aabb_world_mm": [
+        171500.0,
+        49500.0,
+        -500.0,
+        172500.0,
+        50500.0,
+        500.0
+      ],
+      "attrs": null,
+      "geometries": [
+        {
+          "index": 1,
+          "kind": "Box",
+          "geo_type": "Primitive",
+          "detail": {
+            "lengths": [
+              1000.0,
+              1000.0,
+              1000.0
+            ]
+          },
+          "transform": {
+            "matrix3": [
+              0.0010000000474974513,
+              0.0,
+              0.0,
+              0.0,
+              0.0010000000474974513,
+              0.0,
+              0.0,
+              0.0,
+              0.0010000000474974513
+            ],
+            "translation_mm": [
+              172000.0,
+              50000.0,
+              0.0
+            ]
+          },
+          "bbox_world_mm": [
+            171500.0,
+            49500.0,
+            -500.0,
+            172500.0,
+            50500.0,
+            500.0
+          ],
+          "bbox_degenerate": false,
+          "extra": {
+            "color": 0,
+            "color_rgb": 0,
+            "transparency": 0,
+            "sample_start_angle": 0.0
+          }
+        }
+      ]
+    },
+    {
+      "path": "/AMS/AIOS-IDA-RVM-CHAIN/AIOS-IDA-RVM-Z/AIOS-IDA-CT7-STRU",
+      "name": "/AIOS-IDA-CT7-STRU",
+      "noun": null,
+      "owner_desc": null,
+      "ordinal": null,
+      "refno": null,
+      "identity_source": "stable_hash",
+      "resolved": false,
+      "stable_id": 11511344474562445389,
+      "parent_stable_id": 4851679992686148927,
+      "translation_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "aabb_world_mm": null,
+      "attrs": null,
+      "geometries": []
+    },
+    {
+      "path": "/AMS/AIOS-IDA-RVM-CHAIN/AIOS-IDA-RVM-Z/AIOS-IDA-CT7-STRU/AIOS-IDA-CT7-FRMW",
+      "name": "/AIOS-IDA-CT7-FRMW",
+      "noun": null,
+      "owner_desc": null,
+      "ordinal": null,
+      "refno": null,
+      "identity_source": "stable_hash",
+      "resolved": false,
+      "stable_id": 819689554603547489,
+      "parent_stable_id": 11511344474562445389,
+      "translation_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "aabb_world_mm": null,
+      "attrs": null,
+      "geometries": []
+    },
+    {
+      "path": "/AMS/AIOS-IDA-RVM-CHAIN/AIOS-IDA-RVM-Z/AIOS-IDA-CT7-STRU/AIOS-IDA-CT7-FRMW/AIOS-IDA-CT7-P1",
+      "name": "/AIOS-IDA-CT7-P1",
+      "noun": null,
+      "owner_desc": null,
+      "ordinal": null,
+      "refno": null,
+      "identity_source": "stable_hash",
+      "resolved": false,
+      "stable_id": 16962326968011689478,
+      "parent_stable_id": 819689554603547489,
+      "translation_mm": [
+        166000.0,
+        50000.0,
+        0.0
+      ],
+      "aabb_world_mm": [
+        166000.0,
+        50000.0,
+        0.0,
+        168000.0000949949,
+        51500.00007124618,
+        200.00000949949026
+      ],
+      "attrs": null,
+      "geometries": [
+        {
+          "index": 1,
+          "kind": "FacetGroup",
+          "geo_type": "Primitive",
+          "detail": {
+            "polygons": 6,
+            "contours": 6,
+            "vertices": 24
+          },
+          "transform": {
+            "matrix3": [
+              0.0010000000474974513,
+              0.0,
+              0.0,
+              0.0,
+              0.0010000000474974513,
+              0.0,
+              0.0,
+              0.0,
+              0.0010000000474974513
+            ],
+            "translation_mm": [
+              166000.0,
+              50000.0,
+              0.0
+            ]
+          },
+          "bbox_world_mm": [
+            166000.0,
+            50000.0,
+            0.0,
+            168000.0000949949,
+            51500.00007124618,
+            200.00000949949026
+          ],
+          "bbox_degenerate": false,
+          "extra": {
+            "color": 0,
+            "color_rgb": 0,
+            "transparency": 0,
+            "sample_start_angle": 0.0
+          }
+        }
+      ]
+    },
+    {
+      "path": "/AMS/AIOS-IDA-RVM-CHAIN/AIOS-IDA-RVM-Z/AIOS-IDA-WALL-STRU",
+      "name": "/AIOS-IDA-WALL-STRU",
+      "noun": null,
+      "owner_desc": null,
+      "ordinal": null,
+      "refno": null,
+      "identity_source": "stable_hash",
+      "resolved": false,
+      "stable_id": 6822490042360076257,
+      "parent_stable_id": 4851679992686148927,
+      "translation_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "aabb_world_mm": null,
+      "attrs": null,
+      "geometries": []
+    },
+    {
+      "path": "/AMS/AIOS-IDA-RVM-CHAIN/AIOS-IDA-RVM-Z/AIOS-IDA-WALL-STRU/AIOS-IDA-WALL-FRMW",
+      "name": "/AIOS-IDA-WALL-FRMW",
+      "noun": null,
+      "owner_desc": null,
+      "ordinal": null,
+      "refno": null,
+      "identity_source": "stable_hash",
+      "resolved": false,
+      "stable_id": 13288517575967384857,
+      "parent_stable_id": 6822490042360076257,
+      "translation_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "aabb_world_mm": null,
+      "attrs": null,
+      "geometries": []
+    },
+    {
+      "path": "/AMS/AIOS-IDA-RVM-CHAIN/AIOS-IDA-RVM-Z/AIOS-IDA-WALL-STRU/AIOS-IDA-WALL-FRMW/AIOS-IDA-WALL-1",
+      "name": "/AIOS-IDA-WALL-1",
+      "noun": null,
+      "owner_desc": null,
+      "ordinal": null,
+      "refno": null,
+      "identity_source": "stable_hash",
+      "resolved": false,
+      "stable_id": 12883301767308478980,
+      "parent_stable_id": 13288517575967384857,
+      "translation_mm": [
+        0.0,
+        0.0,
+        -400.0
+      ],
+      "aabb_world_mm": null,
+      "attrs": null,
+      "geometries": []
+    },
+    {
+      "path": "/AMS/AIOS-IDA-RVM-CHAIN/AIOS-IDA-RVM-Z/AIOS-IDA-WALL-STRU/AIOS-IDA-WALL-FRMW/AIOS-IDA-WALL-1/JLDATUM 1 of WALL /AIOS-IDA-WALL-1",
+      "name": "JLDATUM 1 of WALL /AIOS-IDA-WALL-1",
+      "noun": "JLDA",
+      "owner_desc": "WALL /AIOS-IDA-WALL-1",
+      "ordinal": 1,
+      "refno": null,
+      "identity_source": "stable_hash",
+      "resolved": false,
+      "stable_id": 18167226635138030643,
+      "parent_stable_id": 12883301767308478980,
+      "translation_mm": [
+        -14322.0205,
+        9881.282,
+        -400.0
+      ],
+      "aabb_world_mm": [
+        -14333.090782165527,
+        9870.211601257324,
+        -409.9999964237213,
+        -14310.95027923584,
+        9892.352104187012,
+        -390.00001549720764
+      ],
+      "attrs": null,
+      "geometries": [
+        {
+          "index": 1,
+          "kind": "Line",
+          "geo_type": "Primitive",
+          "detail": {
+            "start_radius": 5.0,
+            "end_radius": 20.0
+          },
+          "transform": {
+            "matrix3": [
+              -0.0005678897723555565,
+              -0.0008231045794673264,
+              0.0,
+              0.0,
+              0.0,
+              -0.0010000000474974513,
+              0.0008231045794673264,
+              -0.0005678897723555565,
+              0.0
+            ],
+            "translation_mm": [
+              -14322.020530700684,
+              9881.281852722168,
+              -400.0000059604645
+            ]
+          },
+          "bbox_world_mm": [
+            -14333.090782165527,
+            9871.487617492676,
+            -405.0000011920929,
+            -14310.95027923584,
+            9891.07608795166,
+            -395.00001072883606
+          ],
+          "bbox_degenerate": false,
+          "extra": {
+            "color": 0,
+            "color_rgb": 0,
+            "transparency": 0,
+            "sample_start_angle": 0.0
+          }
+        },
+        {
+          "index": 2,
+          "kind": "Line",
+          "geo_type": "Primitive",
+          "detail": {
+            "start_radius": 5.0,
+            "end_radius": 20.0
+          },
+          "transform": {
+            "matrix3": [
+              0.0010000000474974513,
+              0.0,
+              0.0,
+              0.0,
+              0.0010000000474974513,
+              0.0,
+              0.0,
+              0.0,
+              0.0010000000474974513
+            ],
+            "translation_mm": [
+              -14322.020530700684,
+              9881.281852722168,
+              -400.0000059604645
+            ]
+          },
+          "bbox_world_mm": [
+            -14327.020645141602,
+            9876.28173828125,
+            -409.9999964237213,
+            -14317.020416259766,
+            9886.281967163086,
+            -390.00001549720764
+          ],
+          "bbox_degenerate": false,
+          "extra": {
+            "color": 0,
+            "color_rgb": 0,
+            "transparency": 0,
+            "sample_start_angle": 0.0
+          }
+        },
+        {
+          "index": 3,
+          "kind": "Line",
+          "geo_type": "Primitive",
+          "detail": {
+            "start_radius": 5.0,
+            "end_radius": 20.0
+          },
+          "transform": {
+            "matrix3": [
+              -0.0008231045794673264,
+              0.0005678897723555565,
+              0.0,
+              0.0,
+              0.0,
+              -0.0010000000474974513,
+              -0.0005678897723555565,
+              -0.0008231045794673264,
+              0.0
+            ],
+            "translation_mm": [
+              -14322.020530700684,
+              9881.281852722168,
+              -400.0000059604645
+            ]
+          },
+          "bbox_world_mm": [
+            -14331.814765930176,
+            9870.211601257324,
+            -405.0000011920929,
+            -14312.226295471191,
+            9892.352104187012,
+            -395.00001072883606
+          ],
+          "bbox_degenerate": false,
+          "extra": {
+            "color": 0,
+            "color_rgb": 0,
+            "transparency": 0,
+            "sample_start_angle": 0.0
+          }
+        }
+      ]
+    },
+    {
+      "path": "/AMS/AIOS-IDA-RVM-CHAIN/AIOS-IDA-RVM-Z/AIOS-IDA-WALL-STRU/AIOS-IDA-WALL-FRMW/AIOS-IDA-WALL-1/JLDATUM 1 of WALL /AIOS-IDA-WALL-1/PLDATUM 1 of JLDATUM 1 of WALL /AIOS-IDA-WALL-1",
+      "name": "PLDATUM 1 of JLDATUM 1 of WALL /AIOS-IDA-WALL-1",
+      "noun": "PLDA",
+      "owner_desc": "JLDATUM 1 of WALL /AIOS-IDA-WALL-1",
+      "ordinal": 1,
+      "refno": null,
+      "identity_source": "stable_hash",
+      "resolved": false,
+      "stable_id": 7998679505384894877,
+      "parent_stable_id": 18167226635138030643,
+      "translation_mm": [
+        -14322.0205,
+        9881.282,
+        -400.0
+      ],
+      "aabb_world_mm": [
+        -14333.090782165527,
+        9870.211601257324,
+        -409.9999964237213,
+        -14310.95027923584,
+        9892.352104187012,
+        -390.00001549720764
+      ],
+      "attrs": null,
+      "geometries": [
+        {
+          "index": 1,
+          "kind": "Line",
+          "geo_type": "Primitive",
+          "detail": {
+            "start_radius": 5.0,
+            "end_radius": 20.0
+          },
+          "transform": {
+            "matrix3": [
+              0.0010000000474974513,
+              0.0,
+              0.0,
+              0.0,
+              0.0010000000474974513,
+              0.0,
+              0.0,
+              0.0,
+              0.0010000000474974513
+            ],
+            "translation_mm": [
+              -14322.020530700684,
+              9881.281852722168,
+              -400.0000059604645
+            ]
+          },
+          "bbox_world_mm": [
+            -14327.020645141602,
+            9876.28173828125,
+            -409.9999964237213,
+            -14317.020416259766,
+            9886.281967163086,
+            -390.00001549720764
+          ],
+          "bbox_degenerate": false,
+          "extra": {
+            "color": 0,
+            "color_rgb": 0,
+            "transparency": 0,
+            "sample_start_angle": 0.0
+          }
+        },
+        {
+          "index": 2,
+          "kind": "Line",
+          "geo_type": "Primitive",
+          "detail": {
+            "start_radius": 5.0,
+            "end_radius": 20.0
+          },
+          "transform": {
+            "matrix3": [
+              -0.0008231045794673264,
+              0.0005678897723555565,
+              0.0,
+              0.0,
+              0.0,
+              -0.0010000000474974513,
+              -0.0005678897723555565,
+              -0.0008231045794673264,
+              0.0
+            ],
+            "translation_mm": [
+              -14322.020530700684,
+              9881.281852722168,
+              -400.0000059604645
+            ]
+          },
+          "bbox_world_mm": [
+            -14331.814765930176,
+            9870.211601257324,
+            -405.0000011920929,
+            -14312.226295471191,
+            9892.352104187012,
+            -395.00001072883606
+          ],
+          "bbox_degenerate": false,
+          "extra": {
+            "color": 0,
+            "color_rgb": 0,
+            "transparency": 0,
+            "sample_start_angle": 0.0
+          }
+        },
+        {
+          "index": 3,
+          "kind": "Line",
+          "geo_type": "Primitive",
+          "detail": {
+            "start_radius": 5.0,
+            "end_radius": 20.0
+          },
+          "transform": {
+            "matrix3": [
+              -0.0005678897723555565,
+              -0.0008231045794673264,
+              0.0,
+              0.0,
+              0.0,
+              -0.0010000000474974513,
+              0.0008231045794673264,
+              -0.0005678897723555565,
+              0.0
+            ],
+            "translation_mm": [
+              -14322.020530700684,
+              9881.281852722168,
+              -400.0000059604645
+            ]
+          },
+          "bbox_world_mm": [
+            -14333.090782165527,
+            9871.487617492676,
+            -405.0000011920929,
+            -14310.95027923584,
+            9891.07608795166,
+            -395.00001072883606
+          ],
+          "bbox_degenerate": false,
+          "extra": {
+            "color": 0,
+            "color_rgb": 0,
+            "transparency": 0,
+            "sample_start_angle": 0.0
+          }
+        }
+      ]
+    },
+    {
+      "path": "/AMS/AIOS-IDA-RVM-CHAIN/AIOS-IDA-RVM-Z/AIOS-IDA-WALL-STRU/AIOS-IDA-WALL-FRMW/AIOS-IDA-WALL-1/JLDATUM 1 of WALL /AIOS-IDA-WALL-1/PLDATUM 1 of JLDATUM 1 of WALL /AIOS-IDA-WALL-1/FIXING 1 of PLDATUM 1 of JLDATUM 1 of WALL /AIOS-IDA-WALL-1",
+      "name": "FIXING 1 of PLDATUM 1 of JLDATUM 1 of WALL /AIOS-IDA-WALL-1",
+      "noun": "FIXI",
+      "owner_desc": "PLDATUM 1 of JLDATUM 1 of WALL /AIOS-IDA-WALL-1",
+      "ordinal": 1,
+      "refno": null,
+      "identity_source": "stable_hash",
+      "resolved": false,
+      "stable_id": 8107446785533969236,
+      "parent_stable_id": 7998679505384894877,
+      "translation_mm": [
+        -25685.152,
+        4242.0947,
+        -2950.0
+      ],
+      "aabb_world_mm": [
+        -25746.05516088195,
+        2609.675670595607,
+        -3012.000050628558,
+        -25315.251079533482,
+        4253.705822542543,
+        -2888.000044738874
+      ],
+      "attrs": null,
+      "geometries": [
+        {
+          "index": 1,
+          "kind": "FacetGroup",
+          "geo_type": "Primitive",
+          "detail": {
+            "polygons": 34,
+            "contours": 36,
+            "vertices": 160
+          },
+          "transform": {
+            "matrix3": [
+              0.0009823081782087684,
+              0.00018727143469732255,
+              0.0,
+              0.0,
+              0.0,
+              -0.0010000000474974513,
+              -0.00018727143469732255,
+              0.0009823081782087684,
+              0.0
+            ],
+            "translation_mm": [
+              -25685.152053833008,
+              4242.094993591309,
+              -2950.000047683716
+            ]
+          },
+          "bbox_world_mm": [
+            -25746.05516088195,
+            2609.675670595607,
+            -3012.000050628558,
+            -25315.251079533482,
+            4253.705822542543,
+            -2888.000044738874
+          ],
+          "bbox_degenerate": false,
+          "extra": {
+            "color": 0,
+            "color_rgb": 0,
+            "transparency": 0,
+            "sample_start_angle": 0.0
+          }
+        }
+      ]
+    },
+    {
+      "path": "/AMS/AIOS-IDA-RVM-CHAIN/AIOS-IDA-RVM-Z/AIOS-IDA-WALL-STRU/AIOS-IDA-WALL-FRMW/AIOS-IDA-WALL-1/AIOS-IDA-WALL-SPINE",
+      "name": "/AIOS-IDA-WALL-SPINE",
+      "noun": null,
+      "owner_desc": null,
+      "ordinal": null,
+      "refno": null,
+      "identity_source": "stable_hash",
+      "resolved": false,
+      "stable_id": 16439160696768498169,
+      "parent_stable_id": 12883301767308478980,
+      "translation_mm": [
+        0.0,
+        0.0,
+        -400.0
+      ],
+      "aabb_world_mm": null,
+      "attrs": null,
+      "geometries": []
+    }
+  ]
+}

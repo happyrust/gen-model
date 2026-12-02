@@ -11,7 +11,7 @@
     "entry": "sesno-026-parent-deleted/ams8000_0001"
   },
   "start": 24,
-  "init": { "to": 24, "records_present": ["24384/24778"] },
+  "init": { "to": 24, "records_present": ["24384/24778"], "rvm_compare": { "snapshot": "tests/fixtures/issues/issue-019-cross-session-parent-child-delete/rvm-truth/24.json", "rvm": "tests/fixtures/issues/issue-019-cross-session-parent-child-delete/rvm-truth/24.rvm" } },
   "steps": [
     { "to": 25, "unit_kinds": { "24384/24778": "regen" }, "task_state": "succeeded", "records_absent": ["24384/24778"] },
     { "to": 26, "task_state": "succeeded", "records_absent": ["24384/24778"], "log_must_not_contain": ["[模型目标核对]"] }
