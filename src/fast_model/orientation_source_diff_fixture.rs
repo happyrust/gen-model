@@ -372,6 +372,15 @@ fn collected_at(
         &[],
     )
     .unwrap();
+    // 夹具的顶层根自己就是 EQUI，没有 WORL。T 端根集照样走增量枚举，debug 下还要和全枚举对得上。
+    assert!(
+        matches!(
+            sources.timings.roots_t_mode,
+            "incremental" | "incremental+parity"
+        ),
+        "roots_T 走了 {}",
+        sources.timings.roots_t_mode
+    );
     (sources, persisted)
 }
 fn regenerate(

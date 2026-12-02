@@ -655,7 +655,7 @@ impl ResolvedInstMeta {
 pub(crate) async fn resolve_inst_meta(
     refnos: &[RefnoEnum],
 ) -> anyhow::Result<HashMap<RefU64, ResolvedInstMeta>> {
-    let db = crate::data_interface::staging::active_data_db();
+    let db = aios_core::SUL_DB.clone();
     resolve_inst_meta_on(&db, refnos).await
 }
 
@@ -1377,42 +1377,36 @@ pub(crate) async fn execute_save_plan(plan: SavePlan) -> anyhow::Result<SaveOutc
         delete_inst_relate_cascade(&plan.delete_refnos, SQL_PACKET_ROWS).await?;
     }
 
-    if crate::data_interface::staging::active_staging_writes().is_some() {
-        for packet in &plan.packets {
-            execute_packet(packet).await?;
-        }
-    } else {
-        // 阶段之间严格有序；只在同一阶段内部放最多四个 packet 并发。
-        for phase in [
-            SavePhase::SharedContent,
-            SavePhase::Relations,
-            SavePhase::InstanceRelations,
-        ] {
-            let phase_packets = plan
-                .packets
-                .iter()
-                .filter(|packet| packet.phase == phase)
-                .collect::<Vec<_>>();
-            for packet_group in phase_packets.chunks(DIRECT_MAX_IN_FLIGHT) {
-                let mut handles = Vec::with_capacity(packet_group.len());
-                for packet in packet_group {
-                    let packet = (*packet).clone();
-                    handles.push(tokio::spawn(async move { execute_packet(&packet).await }));
+    // 阶段之间严格有序；只在同一阶段内部放最多四个 packet 并发。
+    for phase in [
+        SavePhase::SharedContent,
+        SavePhase::Relations,
+        SavePhase::InstanceRelations,
+    ] {
+        let phase_packets = plan
+            .packets
+            .iter()
+            .filter(|packet| packet.phase == phase)
+            .collect::<Vec<_>>();
+        for packet_group in phase_packets.chunks(DIRECT_MAX_IN_FLIGHT) {
+            let mut handles = Vec::with_capacity(packet_group.len());
+            for packet in packet_group {
+                let packet = (*packet).clone();
+                handles.push(tokio::spawn(async move { execute_packet(&packet).await }));
+            }
+            let mut first_error = None;
+            for handle in handles {
+                let error = match handle.await {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(error)) => error,
+                    Err(error) => anyhow::anyhow!("instance write task failed: {error}"),
+                };
+                if first_error.is_none() {
+                    first_error = Some(error);
                 }
-                let mut first_error = None;
-                for handle in handles {
-                    let error = match handle.await {
-                        Ok(Ok(())) => continue,
-                        Ok(Err(error)) => error,
-                        Err(error) => anyhow::anyhow!("instance write task failed: {error}"),
-                    };
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                }
-                if let Some(error) = first_error {
-                    return Err(error);
-                }
+            }
+            if let Some(error) = first_error {
+                return Err(error);
             }
         }
     }

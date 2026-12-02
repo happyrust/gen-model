@@ -199,7 +199,8 @@ pub async fn existing_geometric_aabb_changes(
             continue;
         }
         let keys = get_inst_relate_keys(chunk);
-        let mut response = crate::data_interface::staging::active_data_db()
+        let mut response = aios_core::SUL_DB
+            .clone()
             .query(format!(
                 "SELECT in AS refno, in.noun AS noun FROM {keys} WHERE aabb.d != NONE;"
             ))
@@ -365,7 +366,7 @@ async fn update_inst_relate_aabbs_by_refnos_mode(
         // 幂等，调用方把整批当一个任务结算、重放收敛。此前这里是 `.unwrap()` + 反序列化
         // 失败静默 continue——传输抖动直接 panic（同款 panic 在生产日志有实证，os error
         // 10054），坏一块就无声丢掉 100 个元素的包围盒与房间触发。
-        let db = crate::data_interface::staging::active_data_db();
+        let db = aios_core::SUL_DB.clone();
         let mut response = db
             .query(sql)
             .await
