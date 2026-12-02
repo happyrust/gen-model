@@ -79,6 +79,39 @@ fn source_tree_hash(src_dir: &Path, manifest: &str) -> u64 {
     hash
 }
 
+fn resolve_git_dir(repo_dir: &Path) -> Option<PathBuf> {
+    let dot_git = repo_dir.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    if dot_git.is_file() {
+        let content = fs::read_to_string(&dot_git).ok()?;
+        let gitdir = content
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+            .trim();
+        let target = PathBuf::from(gitdir);
+        return Some(if target.is_absolute() {
+            target
+        } else {
+            repo_dir.join(target)
+        });
+    }
+    None
+}
+
+fn emit_git_rerun_hints(repo_dir: &Path) {
+    let Some(git_dir) = resolve_git_dir(repo_dir) else {
+        return;
+    };
+    for marker in ["HEAD", "index"] {
+        let path = git_dir.join(marker);
+        if path.exists() {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+}
+
 /// 一个 vendor 仓（`Cargo.toml` 里的 path 依赖，默认 `../vendor/<name>`，可用 `env_var` 指到别处）的构建身份
 /// （GitHub #73）：`<crate 版本>@g<提交号>`，工作树脏或没有 git 时补源码内容哈希。e3d-model 与它读库、读目录 PML
 /// 所经的 e3d-io、e3d-attlib 三家的身份都进模型回执的 `generator_fingerprint` 与水位行的库级落款——只换 vendor
@@ -104,12 +137,7 @@ fn vendor_identity(name: &str, env_var: &str) -> (String, String) {
     if src_dir.is_dir() {
         println!("cargo:rerun-if-changed={}", src_dir.display());
     }
-    for marker in [".git/HEAD", ".git/index"] {
-        let path = vendor_dir.join(marker);
-        if path.exists() {
-            println!("cargo:rerun-if-changed={}", path.display());
-        }
-    }
+    emit_git_rerun_hints(&vendor_dir);
     let version = package_version(&manifest).unwrap_or_else(|| "unknown".into());
     let vendor = vendor_dir.to_string_lossy().into_owned();
     let commit = command_stdout("git", &["-C", &vendor, "rev-parse", "--short=12", "HEAD"]);
@@ -137,10 +165,11 @@ fn vendor_identity(name: &str, env_var: &str) -> (String, String) {
 }
 
 fn main() {
+    let manifest_dir =
+        PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"));
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=src");
-    println!("cargo:rerun-if-changed=.git/HEAD");
-    println!("cargo:rerun-if-changed=.git/index");
+    emit_git_rerun_hints(&manifest_dir);
     println!("cargo:rerun-if-env-changed=AIOS_BUILD_ID");
     println!("cargo:rerun-if-env-changed=AIOS_BUILD_EPOCH");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");

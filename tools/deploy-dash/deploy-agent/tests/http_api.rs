@@ -1352,6 +1352,36 @@ async fn reinit_meta_is_a_confirmed_job_and_project_elements_need_a_token() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// 名称口径（`GET /v1/name-diff`，gen-model ADR-098）：`caps` 里有 `name_diff`；模拟站点给协议样例；
+/// 参数不对回 400（不去问后端）；只认 GET。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn name_diff_is_a_read_only_forward_that_validates_its_query() {
+    let root = temp_root("name-diff");
+    let h = start_mock(&root, FixtureName::RunningHealthy).await;
+    let addr = h.local_addr();
+
+    let info: proto::AgentInfo = get(addr, "/v1/info").await.json();
+    assert!(info.caps.iter().any(|c| c == "name_diff"), "{:?}", info.caps);
+
+    for path in ["/v1/name-diff?dbnum=8000&from=788&b=788", "/v1/name-diff?dbnum=8000&a=787&b=788&category=modified", "/v1/name-diff?dbnum=8000"] {
+        let r = get(addr, path).await;
+        assert_eq!(r.status, 200, "{path}：{}", r.body);
+        let view: proto::NameDiffView = r.json();
+        assert_eq!(view.state, proto::project_state::OK, "{path}");
+        let report = view.report.expect("模拟站点带样例");
+        assert_eq!(report["dbnum"], 8000);
+        assert!(report["rows"].as_array().is_some_and(|rows| !rows.is_empty()), "{path}");
+    }
+    for bad in ["/v1/name-diff", "/v1/name-diff?dbnum=0", "/v1/name-diff?dbnum=8000&a=1", "/v1/name-diff?dbnum=8000&from=1", "/v1/name-diff?dbnum=8000&a=1&from=2&b=3"] {
+        let r = get(addr, bad).await;
+        assert_eq!((r.status, r.error()), (400, "bad_request".to_string()), "{bad}：{}", r.body);
+    }
+    assert_eq!(post(addr, "/v1/name-diff?dbnum=8000", "{}").await.status, 405, "只认 GET");
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// 1. 未授权的大请求体在读完请求头后立刻回 401（不等对方发完 8 MiB 体）；
 /// 2. 免令牌模式下 `/v1/fs/probe` 仍要求令牌，且配置了 `browse_roots` 时越界路径回 403；
 /// 3. 单服务热升级/回滚纳入全局 `JobTable` 互斥，另一个任务在跑时回 409 `busy`。

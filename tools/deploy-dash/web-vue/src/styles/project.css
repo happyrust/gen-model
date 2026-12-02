@@ -9,3 +9,31 @@
 .chip.ok{background:var(--ok-bg);color:var(--ok-ink)}
 /* 属性展开那一块的标题行（旧页面写在元素的 style 属性里） */
 #view-project .proj-detail-head{display:flex;justify-content:space-between;align-items:center;gap:8px}
+/* 全栈更新日志汇总弹窗 */
+.foot-end{display:inline-flex;align-items:center;gap:10px}
+.foot-cl-btn{font-size:12px}
+#changelog-modal .cl-body{max-height:72vh;overflow-y:auto;display:flex;flex-direction:column;gap:12px}
+#changelog-modal .cl-live-box{padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg-sub)}
+#changelog-modal .cl-live-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;font-size:12px}
+#changelog-modal .cl-live-title{font-weight:600}
+#changelog-modal .cl-live-sub{color:var(--muted)}
+#changelog-modal .cl-live-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(175px,1fr));gap:6px}
+#changelog-modal .cl-live-chip{display:flex;justify-content:space-between;align-items:center;gap:6px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--panel);font-size:12px}
+#changelog-modal .cl-live-chip.is-match{border-color:var(--ok-ink)}
+#changelog-modal .cl-chip-name{color:var(--muted);white-space:nowrap}
+#changelog-modal .cl-chip-ver{display:flex;flex-direction:column;align-items:flex-end;line-height:1.25}
+#changelog-modal .cl-chip-target{font-size:11px;color:var(--muted)}
+#changelog-modal .cl-toolbar{display:flex;flex-direction:column;gap:8px}
+#changelog-modal .cl-tabs{display:flex;flex-wrap:wrap;gap:6px}
+#changelog-modal .cl-search-row{display:flex;align-items:center;gap:10px}
+#changelog-modal .cl-search-row input{flex:1}
+#changelog-modal .cl-count{font-size:12px;color:var(--muted);white-space:nowrap}
+#changelog-modal .cl-list{display:flex;flex-direction:column;gap:12px}
+#changelog-modal .cl-release-card{padding:12px 14px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
+#changelog-modal .cl-release-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;padding-bottom:8px;border-bottom:1px solid var(--line)}
+#changelog-modal .cl-release-title{font-weight:600;font-size:14px}
+#changelog-modal .cl-release-meta{font-size:12px;color:var(--muted);margin-top:2px}
+#changelog-modal .cl-comp-group{margin-top:10px}
+#changelog-modal .cl-comp-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px}
+#changelog-modal .cl-comp-name{font-weight:600;font-size:13px}
+#changelog-modal .cl-items{margin:0;padding-left:18px;display:flex;flex-direction:column;gap:4px;font-size:13px;line-height:1.55}

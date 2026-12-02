@@ -15,9 +15,9 @@ use anyhow::{Context, bail};
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
-use super::replay_safe;
 use super::resources::{ResourceBand, ResourceGauge};
 use crate::data_interface::increment_pipeline::wrap_in_transaction;
+use crate::data_interface::statement_check;
 use crate::surreal_retry::execute_surreal_checked_on;
 
 /// 写回分块上限。不能只按 journal 条数切：一条语句可能写几百行，现场 8000/239
@@ -121,7 +121,7 @@ impl StagedExecutor {
     pub async fn execute(&mut self, sql: impl Into<String>, mode: ExecMode) -> anyhow::Result<()> {
         let sql = sql.into();
         if matches!(mode, ExecMode::Both | ExecMode::CommitOnly) {
-            replay_safe::validate_statement(&sql)?;
+            statement_check::validate_statement(&sql)?;
         }
         self.execute_validated(sql, mode).await
     }
@@ -131,12 +131,12 @@ impl StagedExecutor {
         sql: impl Into<String>,
     ) -> anyhow::Result<()> {
         let sql = sql.into();
-        replay_safe::validate_scoped_delete_transaction(&sql)?;
+        statement_check::validate_scoped_delete_transaction(&sql)?;
         self.execute_validated(sql, ExecMode::Both).await
     }
 
     async fn execute_validated(&mut self, sql: String, mode: ExecMode) -> anyhow::Result<()> {
-        let estimated_rows = replay_safe::estimate_write_rows(&sql)?;
+        let estimated_rows = statement_check::estimate_write_rows(&sql)?;
         if let Some(gauge) = &self.gauge {
             let additional_bytes = match mode {
                 ExecMode::Both => (sql.len() as u64).saturating_mul(2),
@@ -242,7 +242,7 @@ impl StagedExecutor {
             );
         }
         if let Some(tail) = tail_transaction {
-            if replay_safe::is_explicit_transaction(tail) {
+            if statement_check::is_explicit_transaction(tail) {
                 bail!(
                     "[{}] tail must contain bare statements so receipt and watermark share one outer transaction; fingerprint={:016x}",
                     self.label,
@@ -343,8 +343,8 @@ impl StagedExecutor {
 }
 
 fn validate_commit_query_limits(sql: &str, context: &str) -> anyhow::Result<u64> {
-    let rows =
-        replay_safe::estimate_write_rows(sql).with_context(|| format!("{context} 资源估算失败"))?;
+    let rows = statement_check::estimate_write_rows(sql)
+        .with_context(|| format!("{context} 资源估算失败"))?;
     if sql.len() > TX_MAX_BYTES || rows > TX_MAX_WRITE_ROWS {
         bail!(
             "{context} exceeds hard commit limit: bytes={} rows={} byte_limit={} row_limit={} fingerprint={:016x}",
@@ -396,7 +396,7 @@ fn plan_replay_batches(
     };
 
     for entry in journal {
-        if replay_safe::is_explicit_transaction(&entry.sql) {
+        if statement_check::is_explicit_transaction(&entry.sql) {
             flush_plain(&mut plain, &mut plain_bytes, &mut plain_rows, &mut batches)?;
             anyhow::ensure!(
                 entry.sql.len() <= max_bytes.max(1) && entry.estimated_rows <= max_rows.max(1),
