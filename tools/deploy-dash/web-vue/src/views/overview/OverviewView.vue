@@ -4,6 +4,7 @@ import { useUiStore } from '../../stores/uiStore';
 import KpiCardsGrid from './KpiCardsGrid.vue';
 import LogCard from './LogCard.vue';
 import RoomSummaryCard from './RoomSummaryCard.vue';
+import RuleCheckSummaryCard from './RuleCheckSummaryCard.vue';
 import ServicesCard from './ServicesCard.vue';
 
 const ui = useUiStore();
@@ -14,6 +15,7 @@ const ui = useUiStore();
     <KpiCardsGrid />
     <ServicesCard />
     <RoomSummaryCard />
+    <RuleCheckSummaryCard />
     <LogCard />
   </div>
 </template>

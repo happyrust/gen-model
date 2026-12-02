@@ -32,6 +32,7 @@ import OverviewView from './views/overview/OverviewView.vue';
 import ProjectView from './views/project/ProjectView.vue';
 import QueueView from './views/queue/QueueView.vue';
 import RoomsView from './views/rooms/RoomsView.vue';
+import RuleCheckView from './views/rule-check/RuleCheckView.vue';
 
 const status = useStatusStore();
 onMounted(bootApp);
@@ -53,6 +54,7 @@ onMounted(bootApp);
         <ProjectView />
         <CollabView />
         <DataView />
+        <RuleCheckView />
         <ConfigView />
         <JobsView />
       </div>
