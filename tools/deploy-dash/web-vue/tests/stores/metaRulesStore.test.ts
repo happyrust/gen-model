@@ -185,25 +185,84 @@ describe('metaRulesStore', () => {
     expect(ui.toasts.length).toBe(0);
   });
 
-  it('电气大宗材料：加载分页、增删改 409 冲突重试、切站点重置与两步 xls 导入', async () => {
+  it('电气大宗材料：切页签按需加载、404 兼容老版本、504 超时、保页码、乱序保护与两步 xls 导入', async () => {
     const fleet = useFleetStore();
     const ui = useUiStore();
     const store = useMetaRulesStore();
     await store.loadState();
+    expect(sent.some((s) => s.url.includes('/dq-materials'))).toBe(false);
+
+    store.selectTab('dq');
+    await settle();
+    expect(store.dqSupported).toBe(true);
     expect(store.dqTotal).toBe(1);
     expect(store.dqMaterials[0].itemId).toBe('dq-00001');
 
-    // 单行修改遇到 409 触发警告并刷新状态
+    // 单行修改遇到 409 触发警告并刷新状态，且保持当前页码
+    store.dqPage = 2;
     answer = (url) => {
       if (url.includes('/dq-materials/dq-00001')) return json({ error: 'revision_conflict', message: '版本冲突' }, 409);
+      if (url.includes('/dq-materials') && url.includes('page=2')) {
+        return json({ ruleSetId: 'default-excel-bootstrap', revision: 1, total: 55, page: 2, limit: 50, items: [] });
+      }
       return defaultAnswer(url);
     };
-    const conflictOk = await store.upsertDqMaterial('dq-00001', { catrName: '/ACP1000-LS-1-2', code: 'NEW' });
+    const conflictOk = await store.upsertDqMaterial('dq-00001', { catrName: '/ACP1000-LS-1-2', code: 'NEW', sortOrder: 1 });
     await settle();
     expect(conflictOk).toBe(false);
     expect(ui.toasts.some((t) => t.kind === 'warn' && t.text.includes('冲突'))).toBe(true);
+    expect(sent.some((s) => s.url.includes('/dq-materials') && s.url.includes('page=2'))).toBe(true);
+
+    // 504 rs_server_timeout 触发警告并刷新，不标记离线；且读接口自身 504 不会无限重入刷新
+    let stateTimeoutCount = 0;
+    answer = (url) => {
+      if (url.includes('import-dq-material')) return json({ error: 'rs_server_timeout', message: 'rs-server 超时' }, 504);
+      if (url.includes('/meta-rules/state')) {
+        stateTimeoutCount++;
+        return json({ error: 'rs_server_timeout', message: '状态超时' }, 504);
+      }
+      return defaultAnswer(url);
+    };
+    store.importKind = 'dq';
+    store.importFile = { name: 'dq.xls', bytes: new Uint8Array([0xd0, 0xcf]) };
+    const timeoutOk = await store.applyImport();
+    await settle();
+    expect(timeoutOk).toBe(false);
+    expect(stateTimeoutCount).toBe(1);
+    expect(store.offlineReason).toBe('');
+    expect(ui.toasts.some((t) => t.kind === 'warn' && t.text.includes('超时'))).toBe(true);
+
+    // 乱序响应丢弃 + 翻页只使用已提交的 dqAppliedQuery
+    let resolveSlow!: (v: unknown) => void;
+    let resolveFast!: (v: unknown) => void;
+    answer = (url) => {
+      if (url.includes('page=1')) return new Promise((r) => { resolveSlow = r; });
+      if (url.includes('page=3')) return new Promise((r) => { resolveFast = r; });
+      return defaultAnswer(url);
+    };
+    store.dqQuery = 'UNCOMMITTED_TYPING';
+    const pSlow = store.loadDqMaterials(1);
+    const pFast = store.loadDqMaterials(3);
+    resolveFast(json({ ruleSetId: 'default-excel-bootstrap', revision: 1, total: 150, page: 3, limit: 50, items: [{ itemId: 'fast-item', catrName: '/FAST', sortOrder: 1, enabled: true }] }));
+    await pFast;
+    resolveSlow(json({ ruleSetId: 'default-excel-bootstrap', revision: 1, total: 150, page: 1, limit: 50, items: [{ itemId: 'slow-item', catrName: '/SLOW', sortOrder: 1, enabled: true }] }));
+    await pSlow;
+    expect(store.dqMaterials[0].itemId).toBe('fast-item');
+    expect(sent.filter((s) => s.url.includes('page=3')).every((s) => !s.url.includes('UNCOMMITTED_TYPING'))).toBe(true);
+
+    // 404 不报错弹窗，只禁用电气大宗材料支持
+    const errToastsBefore = ui.toasts.filter((t) => t.kind === 'bad').length;
+    answer = (url) => {
+      if (url.includes('/dq-materials')) return json({ error: 'not_found', message: 'not found' }, 404);
+      return defaultAnswer(url);
+    };
+    await store.loadDqMaterials(1);
+    expect(store.dqSupported).toBe(false);
+    expect(store.error).toBe('');
+    expect(ui.toasts.filter((t) => t.kind === 'bad').length).toBe(errToastsBefore);
 
     // 两步 import-dq-material 走二进制 PUT
+    store.dqSupported = true;
     store.importKind = 'dq';
     answer = (url) => {
       if (url.includes('import-dq-material') && url.includes('mode=preview')) {
@@ -225,5 +284,7 @@ describe('metaRulesStore', () => {
     expect(store.dqMaterials.length).toBe(0);
     expect(store.dqTotal).toBe(0);
     expect(store.dqQuery).toBe('');
+    expect(store.dqAppliedQuery).toBe('');
+    expect(store.dqSupported).toBe(true);
   });
 });

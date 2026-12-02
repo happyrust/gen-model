@@ -368,7 +368,7 @@ THE SOFTWARE.
 <title>AIOS 部署面板 · Web Dashboard</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23171717'/%3E%3Cpath d='M16 8 7 12.5l9 4.5 9-4.5L16 8ZM7 19.5l9 4.5 9-4.5M7 16l9 4.5 9-4.5' fill='none' stroke='%23fafafa' stroke-width='2' stroke-linejoin='round' stroke-linecap='round'/%3E%3C/svg%3E">
 <script>try{if(localStorage.getItem('aios_dash_theme')==='dark')document.documentElement.classList.add('dark');}catch(_){}</script>
-  <script type="module" crossorigin>// tools/deploy-dash/web-vue/node_modules/@vue/shared/dist/shared.esm-bundler.js
+  <script type="module" crossorigin>// node_modules/@vue/shared/dist/shared.esm-bundler.js
 /**
 * @vue/shared v3.5.46
 * (c) 2018-present Yuxi (Evan) You and Vue contributors
@@ -598,7 +598,7 @@ var stringifySymbol = (v, i = "") => {
 	var _a;
 	return isSymbol(v) ? `Symbol(${(_a = v.description) != null ? _a : i})` : v;
 };
-// tools/deploy-dash/web-vue/node_modules/@vue/reactivity/dist/reactivity.esm-bundler.js
+// node_modules/@vue/reactivity/dist/reactivity.esm-bundler.js
 /**
 * @vue/reactivity v3.5.46
 * (c) 2018-present Yuxi (Evan) You and Vue contributors
@@ -1974,7 +1974,7 @@ function traverse(value, depth = Infinity, seen) {
 	}
 	return value;
 }
-// tools/deploy-dash/web-vue/node_modules/@vue/runtime-core/dist/runtime-core.esm-bundler.js
+// node_modules/@vue/runtime-core/dist/runtime-core.esm-bundler.js
 /**
 * @vue/runtime-core v3.5.46
 * (c) 2018-present Yuxi (Evan) You and Vue contributors
@@ -4378,7 +4378,7 @@ function isMemoSame(cached, memo) {
 	return true;
 }
 var version$1 = "3.5.46";
-// tools/deploy-dash/web-vue/node_modules/@vue/runtime-dom/dist/runtime-dom.esm-bundler.js
+// node_modules/@vue/runtime-dom/dist/runtime-dom.esm-bundler.js
 /**
 * @vue/runtime-dom v3.5.46
 * (c) 2018-present Yuxi (Evan) You and Vue contributors
@@ -4915,7 +4915,7 @@ function normalizeContainer(container) {
 	if (isString(container)) return document.querySelector(container);
 	return container;
 }
-// tools/deploy-dash/web-vue/node_modules/pinia/dist/pinia.js
+// node_modules/pinia/dist/pinia.js
 /*!
 * pinia v4.1.0
 * (c) 2026 Eduardo San Martin Morote
@@ -5358,7 +5358,7 @@ function defineStore(id, setup, setupOptions) {
 	useStore.$id = id;
 	return useStore;
 }
-// tools/deploy-dash/web-vue/src/domain/core.js
+// src/domain/core.js
 function sleep$1(ms) {
 	return new Promise((r) => setTimeout(r, ms));
 }
@@ -5475,7 +5475,7 @@ function safeUrl(raw, origin) {
 function srvNow(clockOffset) {
 	return Date.now() - clockOffset;
 }
-// tools/deploy-dash/web-vue/src/stores/storageKeys.ts
+// src/stores/storageKeys.ts
 /** 本页所在那台服务器的访问令牌 */
 var TOKEN_KEY = "aios_agent_token";
 /** 上次登录本页所在那台服务器用的账号名 */
@@ -5501,7 +5501,7 @@ var COLLAB_VIEW_KEY = "aios_collab_status_view";
 * { tabs, activeTab, history, favorites, pinned, limit }。新页面才有，旧页面不读。
 */
 var DATA_PAGE_KEY_PREFIX = "aios_dash_data:";
-// tools/deploy-dash/web-vue/src/stores/uiStore.ts
+// src/stores/uiStore.ts
 var VIEWS = [
 	"overview",
 	"queue",
@@ -5972,9 +5972,9 @@ var useUiStore = defineStore("ui", () => {
 		installGlobalListeners
 	};
 });
-// tools/deploy-dash/web-vue/src/components/common/AppPopover.vue?vue&type=script&setup=true&lang.ts
+// src/components/common/AppPopover.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$85 = ["role"];
-// tools/deploy-dash/web-vue/src/components/common/AppPopover.vue
+// src/components/common/AppPopover.vue
 var AppPopover_default = /* @__PURE__ */ defineComponent({
 	__name: "AppPopover",
 	setup(__props) {
@@ -5992,9 +5992,9 @@ var AppPopover_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/components/icons/AppIcon.vue?vue&type=script&setup=true&lang.ts
+// src/components/icons/AppIcon.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$84 = ["href"];
-// tools/deploy-dash/web-vue/src/components/icons/AppIcon.vue
+// src/components/icons/AppIcon.vue
 var AppIcon_default = /* @__PURE__ */ defineComponent({
 	__name: "AppIcon",
 	props: {
@@ -6010,7 +6010,7 @@ var AppIcon_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/components/common/AppToast.vue?vue&type=script&setup=true&lang.ts
+// src/components/common/AppToast.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$83 = {
 	id: "toasts",
 	class: "toasts",
@@ -6020,7 +6020,7 @@ var _hoisted_2$79 = ["role"];
 var _hoisted_3$77 = { class: "toast-text" };
 var _hoisted_4$73 = ["onClick"];
 var _hoisted_5$64 = ["onClick"];
-// tools/deploy-dash/web-vue/src/components/common/AppToast.vue
+// src/components/common/AppToast.vue
 var AppToast_default = /* @__PURE__ */ defineComponent({
 	__name: "AppToast",
 	setup(__props) {
@@ -6057,7 +6057,7 @@ var AppToast_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/components/common/AppTooltip.vue
+// src/components/common/AppTooltip.vue
 var AppTooltip_default = /* @__PURE__ */ defineComponent({
 	__name: "AppTooltip",
 	setup(__props) {
@@ -6075,14 +6075,14 @@ var AppTooltip_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/components/common/ModalFrame.vue?vue&type=script&setup=true&lang.ts
+// src/components/common/ModalFrame.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$82 = [
 	"id",
 	"role",
 	"aria-labelledby",
 	"aria-describedby"
 ];
-// tools/deploy-dash/web-vue/src/components/common/ModalFrame.vue
+// src/components/common/ModalFrame.vue
 var ModalFrame_default = /* @__PURE__ */ defineComponent({
 	__name: "ModalFrame",
 	props: {
@@ -6111,12 +6111,12 @@ var ModalFrame_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/components/common/ConfirmModal.vue?vue&type=script&setup=true&lang.ts
+// src/components/common/ConfirmModal.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$81 = { class: "modal-head" };
 var _hoisted_2$78 = { id: "confirm-title" };
 var _hoisted_3$76 = { class: "modal-body" };
 var _hoisted_4$72 = { class: "modal-foot" };
-// tools/deploy-dash/web-vue/src/components/common/ConfirmModal.vue
+// src/components/common/ConfirmModal.vue
 var ConfirmModal_default = /* @__PURE__ */ defineComponent({
 	__name: "ConfirmModal",
 	setup(__props) {
@@ -6155,7 +6155,7 @@ var _plugin_vue_export_helper_default = (sfc, props) => {
 	for (const [key, val] of props) target[key] = val;
 	return target;
 };
-// tools/deploy-dash/web-vue/src/components/icons/SvgSprite.vue
+// src/components/icons/SvgSprite.vue
 var _sfc_main = {};
 var _hoisted_1$80 = {
 	xmlns: "http://www.w3.org/2000/svg",
@@ -6169,7 +6169,7 @@ function _sfc_render(_ctx, _cache) {
 	return openBlock(), createElementBlock("svg", _hoisted_1$80, [..._cache[0] || (_cache[0] = [createStaticVNode("<symbol id=\"i-check\" viewBox=\"0 0 24 24\"><path d=\"M20 6 9 17l-5-5\"></path></symbol><symbol id=\"i-x\" viewBox=\"0 0 24 24\"><path d=\"M18 6 6 18M6 6l12 12\"></path></symbol><symbol id=\"i-alert\" viewBox=\"0 0 24 24\"><path d=\"m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3M12 9v4M12 17h.01\"></path></symbol><symbol id=\"i-square\" viewBox=\"0 0 24 24\"><rect x=\"5\" y=\"5\" width=\"14\" height=\"14\" rx=\"2\"></rect></symbol><symbol id=\"i-play\" viewBox=\"0 0 24 24\"><path d=\"M7 4v16l13-8z\"></path></symbol><symbol id=\"i-restart\" viewBox=\"0 0 24 24\"><path d=\"M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8M21 3v5h-5\"></path></symbol><symbol id=\"i-ext\" viewBox=\"0 0 24 24\"><path d=\"M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6\"></path></symbol><symbol id=\"i-moon\" viewBox=\"0 0 24 24\"><path d=\"M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z\"></path></symbol><symbol id=\"i-sun\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"4\"></circle><path d=\"M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41\"></path></symbol><symbol id=\"i-key\" viewBox=\"0 0 24 24\"><circle cx=\"7.5\" cy=\"15.5\" r=\"5.5\"></circle><path d=\"m21 2-9.6 9.6M15.5 7.5l3 3L22 7l-3-3\"></path></symbol><symbol id=\"i-plus\" viewBox=\"0 0 24 24\"><path d=\"M5 12h14M12 5v14\"></path></symbol><symbol id=\"i-folder\" viewBox=\"0 0 24 24\"><path d=\"M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z\"></path></symbol><symbol id=\"i-upload\" viewBox=\"0 0 24 24\"><path d=\"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12\"></path></symbol><symbol id=\"i-upgrade\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"9\"></circle><path d=\"m16 12-4-4-4 4M12 16V8\"></path></symbol><symbol id=\"i-more\" viewBox=\"0 0 24 24\"><circle cx=\"5\" cy=\"12\" r=\"1.4\" fill=\"currentColor\" stroke=\"none\"></circle><circle cx=\"12\" cy=\"12\" r=\"1.4\" fill=\"currentColor\" stroke=\"none\"></circle><circle cx=\"19\" cy=\"12\" r=\"1.4\" fill=\"currentColor\" stroke=\"none\"></circle></symbol><symbol id=\"i-search\" viewBox=\"0 0 24 24\"><circle cx=\"11\" cy=\"11\" r=\"7\"></circle><path d=\"m21 21-4.3-4.3\"></path></symbol><symbol id=\"i-clock\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"9\"></circle><path d=\"M12 7v5l3 2\"></path></symbol><symbol id=\"i-dashed\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"8\" stroke-dasharray=\"3.2 3.2\"></circle></symbol><symbol id=\"i-layers\" viewBox=\"0 0 24 24\"><path d=\"M12 2 2 7l10 5 10-5-10-5ZM2 17l10 5 10-5M2 12l10 5 10-5\"></path></symbol><symbol id=\"i-info\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"9\"></circle><path d=\"M12 16v-4M12 8h.01\"></path></symbol><symbol id=\"i-down\" viewBox=\"0 0 24 24\"><path d=\"M12 5v14M19 12l-7 7-7-7\"></path></symbol><symbol id=\"i-undo\" viewBox=\"0 0 24 24\"><path d=\"M3 7v6h6M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13\"></path></symbol><symbol id=\"i-sidebar\" viewBox=\"0 0 24 24\"><rect x=\"3\" y=\"4\" width=\"18\" height=\"16\" rx=\"2\"></rect><path d=\"M9 4v16M15 10l-2 2 2 2\"></path></symbol><symbol id=\"i-file\" viewBox=\"0 0 24 24\"><path d=\"M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7ZM14 2v4a2 2 0 0 0 2 2h4M16 13H8M16 17H8M10 9H8\"></path></symbol><symbol id=\"i-edit\" viewBox=\"0 0 24 24\"><path d=\"M12 20h9M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z\"></path></symbol><symbol id=\"i-share\" viewBox=\"0 0 24 24\"><circle cx=\"18\" cy=\"5\" r=\"3\"></circle><circle cx=\"6\" cy=\"12\" r=\"3\"></circle><circle cx=\"18\" cy=\"19\" r=\"3\"></circle><path d=\"m8.59 13.51 6.83 3.98M15.41 6.51l-6.82 3.98\"></path></symbol><symbol id=\"i-copy\" viewBox=\"0 0 24 24\"><rect x=\"9\" y=\"9\" width=\"13\" height=\"13\" rx=\"2\"></rect><path d=\"M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1\"></path></symbol><symbol id=\"i-link\" viewBox=\"0 0 24 24\"><path d=\"M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71\"></path><path d=\"M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71\"></path></symbol><symbol id=\"i-gear\" viewBox=\"0 0 24 24\"><path d=\"M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2Z\"></path><circle cx=\"12\" cy=\"12\" r=\"3\"></circle></symbol>", 29)])]);
 }
 var SvgSprite_default = /*#__PURE__*/ _plugin_vue_export_helper_default(_sfc_main, [["render", _sfc_render]]);
-// tools/deploy-dash/web-vue/src/domain/servers.js
+// src/domain/servers.js
 function normalizeServerBase(raw) {
 	const s = String(raw || "").trim().replace(/\/+$/, "");
 	if (!s || s === "local" || s === "current") return "";
@@ -6659,7 +6659,7 @@ function defaultHostIp(base, agentInfo, pageHostname) {
 	if (pageHostname && !isLoopbackOriginOrHost(pageHostname)) return pageHostname;
 	return "127.0.0.1";
 }
-// tools/deploy-dash/web-vue/src/domain/sha256.js
+// src/domain/sha256.js
 var Sha256 = class Sha256 {
 	constructor() {
 		this.h = new Uint32Array([
@@ -7139,7 +7139,7 @@ function fmtBytesMB(b) {
 	if (b >= 1024) return (b / 1024).toFixed(1) + " KB";
 	return b + " B";
 }
-// tools/deploy-dash/web-vue/src/domain/status.js
+// src/domain/status.js
 function newConn() {
 	return {
 		since: Date.now(),
@@ -8335,7 +8335,7 @@ function hlParts(text, q) {
 	});
 	return out;
 }
-// tools/deploy-dash/web-vue/src/services/apiClient.ts
+// src/services/apiClient.ts
 /** 目标（服务器或站点）已经换了，这份答复作废。它不是出错，不提示；store 的异步动作用 guarded() 收掉它。 */
 var StaleResponse = class extends Error {
 	constructor() {
@@ -8541,7 +8541,7 @@ async function apiUpload(path, body, opts = {}, target = {}) {
 	}
 	return data;
 }
-// tools/deploy-dash/web-vue/src/services/clipboard.ts
+// src/services/clipboard.ts
 /** 复制成了返回 true。空字符串不复制，返回 false */
 async function copyText(text) {
 	const val = String(text || "");
@@ -8566,7 +8566,7 @@ async function copyText(text) {
 		return false;
 	}
 }
-// tools/deploy-dash/web-vue/src/stores/guarded.ts
+// src/stores/guarded.ts
 /**
 * 跑一个异步动作。
 * - 目标已经切换、答复作废：静静结束，返回 undefined。这不是出错。
@@ -8584,7 +8584,7 @@ async function guarded(run, onError) {
 }
 /** 用在 guarded 的 onError 上：这个动作读不到就保持原样，不提示（和旧实现一致的地方才用） */
 var keepAsIs = () => void 0;
-// tools/deploy-dash/web-vue/src/stores/fleetStore.ts
+// src/stores/fleetStore.ts
 var useFleetStore = defineStore("fleet", () => {
 	const ui = useUiStore();
 	const origin = location.origin;
@@ -9595,7 +9595,7 @@ var useFleetStore = defineStore("fleet", () => {
 		confirmImportSites
 	};
 });
-// tools/deploy-dash/web-vue/src/domain/upgrade.js
+// src/domain/upgrade.js
 function artifactBuildText(a) {
 	return a && (a.build_id || a.commit) || "--";
 }
@@ -9676,7 +9676,7 @@ function resolveEffectivePeerServer(activeBaseVal, prefVal, savedList, origin) {
 	};
 	return null;
 }
-// tools/deploy-dash/web-vue/src/stores/upgradeStore.ts
+// src/stores/upgradeStore.ts
 var NO_PEER = {
 	base: null,
 	host: "",
@@ -11372,7 +11372,7 @@ var useUpgradeStore = defineStore("upgrade", () => {
 		rollbackServiceVersion
 	};
 });
-// tools/deploy-dash/web-vue/src/stores/jobsStore.ts
+// src/stores/jobsStore.ts
 var NO_OUT = {
 	phase: "none",
 	id: "",
@@ -11738,7 +11738,7 @@ var useJobsStore = defineStore("jobs", () => {
 		afterSwitch
 	};
 });
-// tools/deploy-dash/web-vue/src/stores/logStore.ts
+// src/stores/logStore.ts
 var nameOf = (src) => LOG_SRC_NAME[src] || src;
 var useLogStore = defineStore("log", () => {
 	const ui = useUiStore();
@@ -12128,7 +12128,7 @@ var useLogStore = defineStore("log", () => {
 		resetForTarget
 	};
 });
-// tools/deploy-dash/web-vue/src/domain/config.js
+// src/domain/config.js
 function isLocalServiceRunning(s) {
 	return !!(s && (s.pid > 0 || s.name !== "database" && s.state === "ok"));
 }
@@ -12778,7 +12778,7 @@ function roomsTake(s, last, list) {
 		s.libs.clear();
 	}
 }
-// tools/deploy-dash/web-vue/src/stores/roomsStore.ts
+// src/stores/roomsStore.ts
 var ROOMS_COUNTS_OFF = "这个版本的后端不提供构件数";
 /** 两个快捷预设（旧分片 f2-config.js 的 ROOM_RULE_PRESETS） */
 var ROOM_RULE_PRESETS = {
@@ -13305,7 +13305,7 @@ var useRoomsStore = defineStore("rooms", () => {
 		saveAndReinit
 	};
 });
-// tools/deploy-dash/web-vue/src/stores/statusStore.ts
+// src/stores/statusStore.ts
 var useStatusStore = defineStore("status", () => {
 	const ui = useUiStore();
 	const fleet = useFleetStore();
@@ -13839,7 +13839,7 @@ var useStatusStore = defineStore("status", () => {
 		}
 	};
 });
-// tools/deploy-dash/web-vue/src/components/layout/FleetSidebar.vue?vue&type=script&setup=true&lang.ts
+// src/components/layout/FleetSidebar.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$79 = { class: "sidebar-head" };
 var _hoisted_2$77 = { class: "sidebar-head-acts" };
 var _hoisted_3$75 = ["aria-expanded", "data-tip"];
@@ -13891,7 +13891,7 @@ var _hoisted_16$30 = {
 	class: "site-kid-tag"
 };
 var _hoisted_17$28 = { class: "sidebar-foot" };
-// tools/deploy-dash/web-vue/src/components/layout/FleetSidebar.vue
+// src/components/layout/FleetSidebar.vue
 var FleetSidebar_default = /* @__PURE__ */ defineComponent({
 	__name: "FleetSidebar",
 	setup(__props) {
@@ -14085,11 +14085,11 @@ var FleetSidebar_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/components/layout/FooterBar.vue?vue&type=script&setup=true&lang.ts
+// src/components/layout/FooterBar.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$78 = { class: "footer-bar" };
 var _hoisted_2$76 = { id: "foot-left" };
 var _hoisted_3$74 = { id: "foot-right" };
-// tools/deploy-dash/web-vue/src/components/layout/FooterBar.vue
+// src/components/layout/FooterBar.vue
 var FooterBar_default = /* @__PURE__ */ defineComponent({
 	__name: "FooterBar",
 	setup(__props) {
@@ -14114,7 +14114,7 @@ var FooterBar_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/domain/siteGate.js
+// src/domain/siteGate.js
 function siteCreateGate(st, info) {
 	const stack = st && st.stack;
 	if (!stack || typeof stack !== "object") return {
@@ -14164,7 +14164,7 @@ function siteFwCommand(site, ports) {
 	].join(",");
 	return `netsh advfirewall firewall add rule name="${siteFwRuleName(site, ports)}" dir=in action=allow protocol=TCP localport=${list}`;
 }
-// tools/deploy-dash/web-vue/src/stores/configStore.ts
+// src/stores/configStore.ts
 /** 设置页的分组：general 是对整套生效的通用项，其余与服务名一一对应 */
 var CFG_GROUPS = [
 	"general",
@@ -14625,7 +14625,7 @@ var useConfigStore = defineStore("config", () => {
 		afterSwitch
 	};
 });
-// tools/deploy-dash/web-vue/src/stores/siteStore.ts
+// src/stores/siteStore.ts
 /** 「E3D 版本」下拉框里原有的两项；那台服务器报了别的就追加（旧的 setSelectValueWithFallback） */
 var SITE_VERSIONS = ["e3d31", "e3d210"];
 var SITE_JOB_NOTE = "关掉这个窗口不影响新建，任务在那台服务器上接着做；再点「创建站点」可以回来看进度。";
@@ -15656,11 +15656,11 @@ var useSiteStore = defineStore("site", () => {
 		copySiteFwCommand
 	};
 });
-// tools/deploy-dash/web-vue/src/components/pops/DriftListPop.vue?vue&type=script&setup=true&lang.ts
+// src/components/pops/DriftListPop.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$77 = { class: "pop-title" };
 var _hoisted_2$75 = { class: "pop-row-text" };
 var _hoisted_3$73 = { class: "pop-row-sub" };
-// tools/deploy-dash/web-vue/src/components/pops/DriftListPop.vue
+// src/components/pops/DriftListPop.vue
 var DriftListPop_default = /* @__PURE__ */ defineComponent({
 	__name: "DriftListPop",
 	props: { drift: {} },
@@ -15690,7 +15690,7 @@ var DriftListPop_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/components/pops/NoticeListPop.vue?vue&type=script&setup=true&lang.ts
+// src/components/pops/NoticeListPop.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$76 = { class: "pop-title" };
 var _hoisted_2$74 = { class: "pop-row-text" };
 var _hoisted_3$72 = {
@@ -15701,7 +15701,7 @@ var _hoisted_4$70 = {
 	key: 0,
 	class: "pop-row"
 };
-// tools/deploy-dash/web-vue/src/components/pops/NoticeListPop.vue
+// src/components/pops/NoticeListPop.vue
 var NoticeListPop_default = /* @__PURE__ */ defineComponent({
 	__name: "NoticeListPop",
 	props: { notices: {} },
@@ -15729,7 +15729,7 @@ var NoticeListPop_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/components/pops/ProblemListPop.vue?vue&type=script&setup=true&lang.ts
+// src/components/pops/ProblemListPop.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$75 = { class: "pop-title" };
 var _hoisted_2$73 = { class: "pop-row-text" };
 var _hoisted_3$71 = {
@@ -15737,7 +15737,7 @@ var _hoisted_3$71 = {
 	class: "pop-row-sub"
 };
 var _hoisted_4$69 = ["data-idx", "onClick"];
-// tools/deploy-dash/web-vue/src/components/pops/ProblemListPop.vue
+// src/components/pops/ProblemListPop.vue
 var ProblemListPop_default = /* @__PURE__ */ defineComponent({
 	__name: "ProblemListPop",
 	props: { problems: {} },
@@ -15776,7 +15776,7 @@ var ProblemListPop_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/components/layout/HeroStatusRow.vue?vue&type=script&setup=true&lang.ts
+// src/components/layout/HeroStatusRow.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$74 = { class: "hero-row" };
 var _hoisted_2$72 = { class: "hero-state" };
 var _hoisted_3$70 = {
@@ -15838,7 +15838,7 @@ var _hoisted_27$14 = [
 	"tabindex",
 	"data-tip"
 ];
-// tools/deploy-dash/web-vue/src/components/layout/HeroStatusRow.vue
+// src/components/layout/HeroStatusRow.vue
 var HeroStatusRow_default = /* @__PURE__ */ defineComponent({
 	__name: "HeroStatusRow",
 	setup(__props) {
@@ -16283,7 +16283,7 @@ var HeroStatusRow_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/components/layout/JobBanner.vue?vue&type=script&setup=true&lang.ts
+// src/components/layout/JobBanner.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$73 = ["data-tip"];
 var _hoisted_2$71 = { id: "job-title" };
 var _hoisted_3$69 = {
@@ -16294,7 +16294,7 @@ var _hoisted_4$67 = {
 	id: "job-elapsed",
 	class: "banner-time"
 };
-// tools/deploy-dash/web-vue/src/components/layout/JobBanner.vue
+// src/components/layout/JobBanner.vue
 var JobBanner_default = /* @__PURE__ */ defineComponent({
 	__name: "JobBanner",
 	setup(__props) {
@@ -16341,7 +16341,7 @@ var JobBanner_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/components/common/selectValue.ts
+// src/components/common/selectValue.ts
 function apply(el, value) {
 	if (el.value !== value) el.value = value;
 }
@@ -16349,7 +16349,7 @@ var vSelectValue = {
 	mounted: (el, binding) => apply(el, binding.value),
 	updated: (el, binding) => apply(el, binding.value)
 };
-// tools/deploy-dash/web-vue/src/domain/collabPlan.js
+// src/domain/collabPlan.js
 function collabIdOk(raw) {
 	return /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(String(raw == null ? "" : raw).trim());
 }
@@ -18007,7 +18007,7 @@ function collabSelectedEdge({ collabTopoSel, collabTopoCache }) {
 	for (let i = 0; i < edges.length; i++) if (edges[i].key === key) return edges[i];
 	return null;
 }
-// tools/deploy-dash/web-vue/src/domain/collabLive.js
+// src/domain/collabLive.js
 function livePollMs(opts, viewArg, pausedArg) {
 	let hidden = false;
 	let viewMode = "list";
@@ -19061,7 +19061,7 @@ function collabGuideModel(fleet, projects, activeStep) {
 		current: steps[idx]
 	};
 }
-// tools/deploy-dash/web-vue/src/stores/collabStore.ts
+// src/stores/collabStore.ts
 var emptyOp = () => ({
 	heading: "",
 	dissolveLabel: "",
@@ -20630,7 +20630,7 @@ var useCollabStore = defineStore("collab", () => {
 		probe: { scheduleSyntheticReplay }
 	};
 });
-// tools/deploy-dash/web-vue/src/components/layout/TopHeader.vue?vue&type=script&setup=true&lang.ts
+// src/components/layout/TopHeader.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$72 = { class: "topbar" };
 var _hoisted_2$70 = { class: "brand" };
 var _hoisted_3$68 = ["data-tip"];
@@ -20662,7 +20662,7 @@ var _hoisted_23$17 = {
 	"aria-hidden": "true"
 };
 var _hoisted_24$16 = ["href"];
-// tools/deploy-dash/web-vue/src/components/layout/TopHeader.vue
+// src/components/layout/TopHeader.vue
 var TopHeader_default = /* @__PURE__ */ defineComponent({
 	__name: "TopHeader",
 	setup(__props) {
@@ -20878,7 +20878,7 @@ var TopHeader_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/modals/CollabOpModal.vue?vue&type=script&setup=true&lang.ts
+// src/modals/CollabOpModal.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$71 = { class: "modal-head" };
 var _hoisted_2$69 = { id: "collab-op-title" };
 var _hoisted_3$67 = {
@@ -20904,7 +20904,7 @@ var _hoisted_8$51 = {
 };
 var _hoisted_9$45 = { class: "modal-foot" };
 var _hoisted_10$42 = ["disabled", "aria-disabled"];
-// tools/deploy-dash/web-vue/src/modals/CollabOpModal.vue
+// src/modals/CollabOpModal.vue
 var CollabOpModal_default = /* @__PURE__ */ defineComponent({
 	__name: "CollabOpModal",
 	setup(__props) {
@@ -20991,12 +20991,12 @@ var CollabOpModal_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/components/common/checkedAttr.ts
+// src/components/common/checkedAttr.ts
 var vCheckedAttr = { mounted(el, binding) {
 	if (binding.value) el.setAttribute("checked", "");
 	else el.removeAttribute("checked");
 } };
-// tools/deploy-dash/web-vue/src/modals/CreateSiteModal.vue?vue&type=script&setup=true&lang.ts
+// src/modals/CreateSiteModal.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$70 = { class: "modal-head" };
 var _hoisted_2$68 = { id: "site-modal-title" };
 var _hoisted_3$66 = { class: "modal-body" };
@@ -21043,13 +21043,13 @@ var _hoisted_29$12 = {
 var _hoisted_30$11 = { id: "site-done-title" };
 var _hoisted_31$11 = { id: "site-done-ports" };
 var _hoisted_32$10 = { class: "modal-foot" };
-var _hoisted_33$9 = ["aria-disabled", "data-tip"];
-var _hoisted_34$8 = [
+var _hoisted_33$10 = ["aria-disabled", "data-tip"];
+var _hoisted_34$9 = [
 	"disabled",
 	"aria-disabled",
 	"data-tip"
 ];
-// tools/deploy-dash/web-vue/src/modals/CreateSiteModal.vue
+// src/modals/CreateSiteModal.vue
 var CreateSiteModal_default = /* @__PURE__ */ defineComponent({
 	__name: "CreateSiteModal",
 	setup(__props) {
@@ -21442,7 +21442,7 @@ var CreateSiteModal_default = /* @__PURE__ */ defineComponent({
 							"aria-disabled": unref(v).cancelOff ? "true" : void 0,
 							"data-tip": unref(v).cancelTip || void 0,
 							onClick: _cache[14] || (_cache[14] = ($event) => unref(site).cancelSiteCreate())
-						}, "取消新建", 10, _hoisted_33$9),
+						}, "取消新建", 10, _hoisted_33$10),
 						createBaseVNode("button", {
 							id: "btn-close-site",
 							class: normalizeClass({ hidden: unref(v).closeHidden }),
@@ -21455,7 +21455,7 @@ var CreateSiteModal_default = /* @__PURE__ */ defineComponent({
 							"aria-disabled": unref(v).createOff ? "true" : void 0,
 							"data-tip": unref(v).createTip || void 0,
 							onClick: _cache[16] || (_cache[16] = ($event) => unref(site).createAndStartSite())
-						}, toDisplayString(unref(v).createText), 11, _hoisted_34$8),
+						}, toDisplayString(unref(v).createText), 11, _hoisted_34$9),
 						createBaseVNode("button", {
 							id: "btn-site-done",
 							ref_key: "doneBtn",
@@ -21783,7 +21783,7 @@ function groupTables(tables, query, pinned) {
 	}
 	return out;
 }
-// tools/deploy-dash/web-vue/src/stores/dataStore.ts
+// src/stores/dataStore.ts
 /** 写模式闲置多久自动退出 */
 var WRITE_IDLE_MS = 9e5;
 var PAGE_SIZES = [
@@ -22449,7 +22449,7 @@ var useDataStore = defineStore("data", () => {
 		copy
 	};
 });
-// tools/deploy-dash/web-vue/src/modals/DbWriteModal.vue?vue&type=script&setup=true&lang.ts
+// src/modals/DbWriteModal.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$69 = { class: "modal-head" };
 var _hoisted_2$67 = { id: "db-write-title" };
 var _hoisted_3$65 = { class: "modal-body" };
@@ -22465,7 +22465,7 @@ var _hoisted_6$49 = { class: "card-note" };
 var _hoisted_7$49 = { class: "db-ask-list" };
 var _hoisted_8$49 = { class: "db-code" };
 var _hoisted_9$43 = { class: "modal-foot" };
-// tools/deploy-dash/web-vue/src/modals/DbWriteModal.vue
+// src/modals/DbWriteModal.vue
 var DbWriteModal_default = /* @__PURE__ */ defineComponent({
 	__name: "DbWriteModal",
 	setup(__props) {
@@ -22507,7 +22507,7 @@ var DbWriteModal_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/modals/ImportSitesModal.vue?vue&type=script&setup=true&lang.ts
+// src/modals/ImportSitesModal.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$68 = { class: "modal-head" };
 var _hoisted_2$66 = { class: "modal-head-tools" };
 var _hoisted_3$64 = { class: "modal-body" };
@@ -22522,7 +22522,7 @@ var _hoisted_11$38 = { class: "modal-foot" };
 var _hoisted_12$37 = { class: "grow" };
 var _hoisted_13$33 = { class: "check" };
 var _hoisted_14$31 = ["disabled"];
-// tools/deploy-dash/web-vue/src/modals/ImportSitesModal.vue
+// src/modals/ImportSitesModal.vue
 var ImportSitesModal_default = /* @__PURE__ */ defineComponent({
 	__name: "ImportSitesModal",
 	setup(__props) {
@@ -22646,7 +22646,7 @@ var ImportSitesModal_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/modals/ServerConnectModal.vue?vue&type=script&setup=true&lang.ts
+// src/modals/ServerConnectModal.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$67 = { class: "modal-head" };
 var _hoisted_2$65 = { id: "server-modal-title" };
 var _hoisted_3$63 = { class: "modal-head-tools" };
@@ -22661,7 +22661,7 @@ var _hoisted_7$47 = { class: "modal-foot" };
 var _hoisted_8$47 = { class: "grow" };
 var _hoisted_9$41 = ["disabled"];
 var _hoisted_10$39 = ["disabled"];
-// tools/deploy-dash/web-vue/src/modals/ServerConnectModal.vue
+// src/modals/ServerConnectModal.vue
 var ServerConnectModal_default = /* @__PURE__ */ defineComponent({
 	__name: "ServerConnectModal",
 	setup(__props) {
@@ -22791,7 +22791,7 @@ var ServerConnectModal_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/modals/ShareSitesModal.vue?vue&type=script&setup=true&lang.ts
+// src/modals/ShareSitesModal.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$66 = { class: "modal-head" };
 var _hoisted_2$64 = { class: "modal-body" };
 var _hoisted_3$62 = { class: "share-sel-bar" };
@@ -22813,7 +22813,7 @@ var _hoisted_15$27 = ["value"];
 var _hoisted_16$26 = { class: "modal-foot" };
 var _hoisted_17$24 = ["disabled"];
 var _hoisted_18$23 = ["disabled"];
-// tools/deploy-dash/web-vue/src/modals/ShareSitesModal.vue
+// src/modals/ShareSitesModal.vue
 var ShareSitesModal_default = /* @__PURE__ */ defineComponent({
 	__name: "ShareSitesModal",
 	setup(__props) {
@@ -23004,7 +23004,7 @@ var ShareSitesModal_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/domain/dbnums.js
+// src/domain/dbnums.js
 function dbnumModelRank(d) {
 	return d && d.initialized ? Number(d.pieces) || 0 : -1;
 }
@@ -23032,7 +23032,7 @@ function roomGateText(b, allow) {
 	if (status === "degraded" && !allow) return "房间参照模型存在缺口，请先重新初始化房间模型或勾选确认忽略缺口继续";
 	return "";
 }
-// tools/deploy-dash/web-vue/src/stores/dbnumsStore.ts
+// src/stores/dbnumsStore.ts
 /** 单次初始化或生成最多带多少个库（和代理那边的上限一样） */
 var MAX_DBNUMS = 2e3;
 var useDbnumsStore = defineStore("dbnums", () => {
@@ -23255,19 +23255,24 @@ var useDbnumsStore = defineStore("dbnums", () => {
 		afterSwitch
 	};
 });
-// tools/deploy-dash/web-vue/src/stores/metaRulesStore.ts
+// src/stores/metaRulesStore.ts
 var enc = encodeURIComponent;
 var errText = (e) => e instanceof Error ? e.message : String(e);
 var useMetaRulesStore = defineStore("metaRules", () => {
 	const ui = useUiStore();
 	const fleet = useFleetStore();
 	let targetGen = 0;
+	let classReqSeq = 0;
+	let dnReqSeq = 0;
+	let dqReqSeq = 0;
 	const state = /* @__PURE__ */ ref(null);
 	const selectedSetId = /* @__PURE__ */ ref("");
 	const activeTab = /* @__PURE__ */ ref("codebook");
 	const loading = /* @__PURE__ */ ref(false);
 	const offlineReason = /* @__PURE__ */ ref("");
 	const error = /* @__PURE__ */ ref("");
+	const dqSupported = /* @__PURE__ */ ref(true);
+	const dqUnsupportedReason = /* @__PURE__ */ ref("");
 	const classQuery = /* @__PURE__ */ ref("");
 	const classPage = /* @__PURE__ */ ref(1);
 	const classLimit = /* @__PURE__ */ ref(50);
@@ -23277,6 +23282,7 @@ var useMetaRulesStore = defineStore("metaRules", () => {
 	const dnQuery = /* @__PURE__ */ ref("");
 	const nominalDiameters = /* @__PURE__ */ ref([]);
 	const dqQuery = /* @__PURE__ */ ref("");
+	const dqAppliedQuery = /* @__PURE__ */ ref("");
 	const dqPage = /* @__PURE__ */ ref(1);
 	const dqLimit = /* @__PURE__ */ ref(50);
 	const dqTotal = /* @__PURE__ */ ref(0);
@@ -23300,16 +23306,27 @@ var useMetaRulesStore = defineStore("metaRules", () => {
 		if (!q) return nominalDiameters.value;
 		return nominalDiameters.value.filter((d) => d.dnIn.toLowerCase().includes(q) || d.dnMm.toLowerCase().includes(q));
 	});
-	function handleError(e, fallbackPrefix) {
+	function handleError(e, fallbackPrefix, allowRefresh = true) {
 		const ae = e;
 		if (ae && (ae.status === 503 || ae.code === "rs_server_offline")) {
 			offlineReason.value = ae.message || "当前站点 rs-server 未运行或无法连接";
 			error.value = "";
 			return;
 		}
+		if (ae && (ae.status === 504 || ae.code === "rs_server_timeout")) {
+			const msg = ae.message || "等待 rs-server 响应超时，请稍后刷新确认";
+			if (allowRefresh) {
+				ui.toast(msg, "warn");
+				loadState();
+			} else {
+				error.value = `${fallbackPrefix}：${msg}`;
+				ui.toast(error.value, "warn");
+			}
+			return;
+		}
 		if (ae && ae.code === "revision_conflict") {
 			ui.toast("规则库版本已变更（冲突），已重新加载最新规则库", "warn");
-			loadState();
+			if (allowRefresh) loadState();
 			return;
 		}
 		const msg = errText(e);
@@ -23323,6 +23340,10 @@ var useMetaRulesStore = defineStore("metaRules", () => {
 			classTotal.value = 0;
 			return;
 		}
+		const seq = ++classReqSeq;
+		const gen = targetGen;
+		offlineReason.value = "";
+		error.value = "";
 		await guarded(async () => {
 			const qs = new URLSearchParams({
 				q: classQuery.value.trim(),
@@ -23330,13 +23351,11 @@ var useMetaRulesStore = defineStore("metaRules", () => {
 				limit: String(classLimit.value)
 			});
 			const reply = await api$1(`/v1/meta-rules/sets/${enc(id)}/classes?${qs.toString()}`);
-			if (selectedSetId.value !== id) return;
+			if (seq !== classReqSeq || gen !== targetGen || selectedSetId.value !== id) return;
 			classes.value = reply.items || [];
 			classTotal.value = reply.total || 0;
 			classPage.value = reply.page || 1;
-			offlineReason.value = "";
-			error.value = "";
-		}, (e) => handleError(e, "读取类目映射失败"));
+		}, (e) => handleError(e, "读取类目映射失败", false));
 	}
 	async function loadNominalDiameters() {
 		const id = selectedSetId.value;
@@ -23344,13 +23363,15 @@ var useMetaRulesStore = defineStore("metaRules", () => {
 			nominalDiameters.value = [];
 			return;
 		}
+		const seq = ++dnReqSeq;
+		const gen = targetGen;
+		offlineReason.value = "";
+		error.value = "";
 		await guarded(async () => {
 			const reply = await api$1(`/v1/meta-rules/sets/${enc(id)}/nominal-diameters`);
-			if (selectedSetId.value !== id) return;
+			if (seq !== dnReqSeq || gen !== targetGen || selectedSetId.value !== id) return;
 			nominalDiameters.value = reply.items || [];
-			offlineReason.value = "";
-			error.value = "";
-		}, (e) => handleError(e, "读取公称直径失败"));
+		}, (e) => handleError(e, "读取公称直径失败", false));
 	}
 	async function loadDqMaterials(page = dqPage.value) {
 		const id = selectedSetId.value;
@@ -23359,40 +23380,93 @@ var useMetaRulesStore = defineStore("metaRules", () => {
 			dqTotal.value = 0;
 			return;
 		}
+		const seq = ++dqReqSeq;
+		const gen = targetGen;
+		offlineReason.value = "";
+		error.value = "";
 		await guarded(async () => {
 			const qs = new URLSearchParams({
-				q: dqQuery.value.trim(),
+				q: dqAppliedQuery.value.trim(),
 				page: String(Math.max(1, page)),
 				limit: String(dqLimit.value)
 			});
 			const reply = await api$1(`/v1/meta-rules/sets/${enc(id)}/dq-materials?${qs.toString()}`);
-			if (selectedSetId.value !== id) return;
-			dqMaterials.value = reply.items || [];
-			dqTotal.value = reply.total || 0;
-			dqPage.value = reply.page || 1;
+			if (seq !== dqReqSeq || gen !== targetGen || selectedSetId.value !== id) return;
+			dqSupported.value = true;
+			dqUnsupportedReason.value = "";
+			const items = reply.items || [];
+			const total = reply.total || 0;
+			const curPage = reply.page || 1;
+			const lastPage = Math.max(1, Math.ceil(total / dqLimit.value));
+			if (items.length === 0 && curPage > 1 && total > 0 && lastPage < curPage) {
+				await loadDqMaterials(lastPage);
+				return;
+			}
+			dqMaterials.value = items;
+			dqTotal.value = total;
+			dqPage.value = curPage;
+		}, (e) => {
+			if (seq !== dqReqSeq || gen !== targetGen) return;
+			const ae = e;
+			if (ae && ae.status === 404) {
+				dqSupported.value = false;
+				dqUnsupportedReason.value = "当前站点 rs-server 尚未升级，暂不支持电气大宗材料规则管理";
+				dqMaterials.value = [];
+				dqTotal.value = 0;
+				dqPage.value = 1;
+				return;
+			}
+			handleError(e, "读取电气大宗材料失败", false);
+		});
+	}
+	async function searchDqMaterials() {
+		if (!dqSupported.value) return;
+		dqAppliedQuery.value = dqQuery.value.trim();
+		await loadDqMaterials(1);
+	}
+	function selectTab(tab) {
+		activeTab.value = tab;
+		if (tab === "dq" && selectedSetId.value && dqSupported.value) {
 			offlineReason.value = "";
 			error.value = "";
-		}, (e) => handleError(e, "读取电气大宗材料失败"));
+			loadDqMaterials(dqPage.value);
+		}
 	}
-	async function loadSelectedData() {
-		await Promise.all([
-			loadClasses(1),
-			loadNominalDiameters(),
-			loadDqMaterials(1)
-		]);
+	async function loadSelectedData(opts = {}) {
+		offlineReason.value = "";
+		error.value = "";
+		const resetPage = opts.resetPage !== false;
+		const tasks = [loadClasses(resetPage ? 1 : classPage.value), loadNominalDiameters()];
+		if (activeTab.value === "dq" && dqSupported.value) tasks.push(loadDqMaterials(resetPage ? 1 : dqPage.value));
+		await Promise.all(tasks);
 	}
 	async function loadState(preferSetId) {
 		const gen = targetGen;
+		const prevSetId = selectedSetId.value;
+		if (!preferSetId) {
+			dqSupported.value = true;
+			dqUnsupportedReason.value = "";
+		}
 		loading.value = true;
 		await guarded(async () => {
 			const s = await api$1("/v1/meta-rules/state");
+			if (gen !== targetGen) return;
 			state.value = s;
 			offlineReason.value = "";
 			error.value = "";
 			const ids = new Set((s.ruleSets || []).map((r) => r.meta.id));
 			const candidate = preferSetId && ids.has(preferSetId) ? preferSetId : selectedSetId.value && ids.has(selectedSetId.value) ? selectedSetId.value : s.binding?.ruleSetId || s.ruleSets?.[0]?.meta.id || "";
+			const switchedSet = candidate !== prevSetId;
 			selectedSetId.value = candidate;
-			if (candidate) await loadSelectedData();
+			if (switchedSet) {
+				classPage.value = 1;
+				dqQuery.value = "";
+				dqAppliedQuery.value = "";
+				dqPage.value = 1;
+				dqMaterials.value = [];
+				dqTotal.value = 0;
+			}
+			if (candidate) await loadSelectedData({ resetPage: switchedSet });
 			else {
 				classes.value = [];
 				classTotal.value = 0;
@@ -23400,13 +23474,17 @@ var useMetaRulesStore = defineStore("metaRules", () => {
 				dqMaterials.value = [];
 				dqTotal.value = 0;
 			}
-		}, (e) => handleError(e, "读取元数据规则状态失败"));
+		}, (e) => handleError(e, "读取元数据规则状态失败", false));
 		if (gen === targetGen) loading.value = false;
 	}
 	async function selectRuleSet(id) {
 		selectedSetId.value = id;
 		expandedClass.value = "";
-		await loadSelectedData();
+		classPage.value = 1;
+		dqQuery.value = "";
+		dqAppliedQuery.value = "";
+		dqPage.value = 1;
+		await loadSelectedData({ resetPage: true });
 	}
 	async function createRuleSet(name, description, cloneFrom) {
 		let created = null;
@@ -23761,6 +23839,9 @@ var useMetaRulesStore = defineStore("metaRules", () => {
 	}
 	function resetForTarget() {
 		targetGen++;
+		classReqSeq++;
+		dnReqSeq++;
+		dqReqSeq++;
 		ui.hideModal("mr-import-modal");
 		ui.hideModal("mr-copy-site-modal");
 		loading.value = false;
@@ -23770,6 +23851,8 @@ var useMetaRulesStore = defineStore("metaRules", () => {
 		selectedSetId.value = "";
 		offlineReason.value = "";
 		error.value = "";
+		dqSupported.value = true;
+		dqUnsupportedReason.value = "";
 		classQuery.value = "";
 		classPage.value = 1;
 		classTotal.value = 0;
@@ -23778,6 +23861,7 @@ var useMetaRulesStore = defineStore("metaRules", () => {
 		dnQuery.value = "";
 		nominalDiameters.value = [];
 		dqQuery.value = "";
+		dqAppliedQuery.value = "";
 		dqPage.value = 1;
 		dqTotal.value = 0;
 		dqMaterials.value = [];
@@ -23796,6 +23880,8 @@ var useMetaRulesStore = defineStore("metaRules", () => {
 		loading,
 		offlineReason,
 		error,
+		dqSupported,
+		dqUnsupportedReason,
 		classQuery,
 		classPage,
 		classLimit,
@@ -23805,6 +23891,7 @@ var useMetaRulesStore = defineStore("metaRules", () => {
 		dnQuery,
 		nominalDiameters,
 		dqQuery,
+		dqAppliedQuery,
 		dqPage,
 		dqLimit,
 		dqTotal,
@@ -23823,11 +23910,13 @@ var useMetaRulesStore = defineStore("metaRules", () => {
 		currentRevision,
 		filteredDns,
 		enter,
+		selectTab,
 		loadState,
 		selectRuleSet,
 		loadClasses,
 		loadNominalDiameters,
 		loadDqMaterials,
+		searchDqMaterials,
 		loadRevisions,
 		createRuleSet,
 		renameRuleSet,
@@ -23987,7 +24076,7 @@ function projTime(t) {
 	const p2 = (n) => String(n).padStart(2, "0");
 	return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
 }
-// tools/deploy-dash/web-vue/src/stores/projectStore.ts
+// src/stores/projectStore.ts
 var PROJECT_AGENT_OLD = "面板服务版本较旧，没有项目管理接口：先升级面板服务";
 var useProjectStore = defineStore("project", () => {
 	const ui = useUiStore();
@@ -24304,7 +24393,7 @@ var useProjectStore = defineStore("project", () => {
 		afterSwitch
 	};
 });
-// tools/deploy-dash/web-vue/src/stores/boot.ts
+// src/stores/boot.ts
 var booted = false;
 var loopsStarted = false;
 var probeTicks = 0;
@@ -24450,7 +24539,7 @@ async function signIn(username, password) {
 	fleet.probeAll();
 	startLoops();
 }
-// tools/deploy-dash/web-vue/src/modals/TokenLoginModal.vue?vue&type=script&setup=true&lang.ts
+// src/modals/TokenLoginModal.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$65 = { class: "modal-head" };
 var _hoisted_2$63 = { class: "modal-body" };
 var _hoisted_3$61 = { class: "form-grid" };
@@ -24460,7 +24549,7 @@ var _hoisted_4$59 = {
 	role: "alert"
 };
 var _hoisted_5$54 = { class: "modal-foot" };
-// tools/deploy-dash/web-vue/src/modals/TokenLoginModal.vue
+// src/modals/TokenLoginModal.vue
 var TokenLoginModal_default = /* @__PURE__ */ defineComponent({
 	__name: "TokenLoginModal",
 	setup(__props) {
@@ -24544,7 +24633,7 @@ var TokenLoginModal_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/modals/UpgradeModal.vue?vue&type=script&setup=true&lang.ts
+// src/modals/UpgradeModal.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$64 = { class: "modal-head" };
 var _hoisted_2$62 = { class: "modal-head-tools" };
 var _hoisted_3$60 = {
@@ -24627,13 +24716,13 @@ var _hoisted_32$9 = {
 	id: "up-new-time",
 	class: "v"
 };
-var _hoisted_33$8 = { class: "up-source" };
-var _hoisted_34$7 = {
+var _hoisted_33$9 = { class: "up-source" };
+var _hoisted_34$8 = {
 	id: "up-source-title",
 	class: "up-source-title"
 };
-var _hoisted_35$6 = { class: "up-row" };
-var _hoisted_36$6 = {
+var _hoisted_35$7 = { class: "up-row" };
+var _hoisted_36$7 = {
 	id: "up-local-pick-note",
 	class: "field-msg"
 };
@@ -24661,7 +24750,7 @@ var _hoisted_51$1 = { class: "check" };
 var _hoisted_52$1 = { class: "check" };
 var _hoisted_53$1 = ["disabled"];
 var _hoisted_54$1 = ["disabled"];
-// tools/deploy-dash/web-vue/src/modals/UpgradeModal.vue
+// src/modals/UpgradeModal.vue
 var UpgradeModal_default = /* @__PURE__ */ defineComponent({
 	__name: "UpgradeModal",
 	setup(__props) {
@@ -24857,9 +24946,9 @@ var UpgradeModal_default = /* @__PURE__ */ defineComponent({
 								class: normalizeClass(tone(unref(v).newSha.tone))
 							}, toDisplayString(unref(v).newSha.text), 3)
 						])])]),
-						createBaseVNode("div", _hoisted_33$8, [
-							createBaseVNode("div", _hoisted_34$7, toDisplayString(unref(v).sourceTitle), 1),
-							createBaseVNode("div", _hoisted_35$6, [
+						createBaseVNode("div", _hoisted_33$9, [
+							createBaseVNode("div", _hoisted_34$8, toDisplayString(unref(v).sourceTitle), 1),
+							createBaseVNode("div", _hoisted_35$7, [
 								createBaseVNode("input", {
 									id: "up-file-single",
 									ref_key: "fileSingleEl",
@@ -24914,7 +25003,7 @@ var UpgradeModal_default = /* @__PURE__ */ defineComponent({
 									onClick: _cache[9] || (_cache[9] = ($event) => unref(up).clearServiceStage())
 								}, "清除暂存", 2)
 							]),
-							createBaseVNode("div", _hoisted_36$6, toDisplayString(unref(v).pickNote), 1),
+							createBaseVNode("div", _hoisted_36$7, toDisplayString(unref(v).pickNote), 1),
 							createBaseVNode("div", {
 								id: "up-server-path-row",
 								class: normalizeClass(["up-row", { hidden: unref(v).pathRowHidden }])
@@ -25045,13 +25134,13 @@ var UpgradeModal_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/collab/CollabBtn.vue?vue&type=script&setup=true&lang.ts
+// src/views/collab/CollabBtn.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$63 = [
 	"data-collab-act",
 	"aria-disabled",
 	"data-tip"
 ];
-// tools/deploy-dash/web-vue/src/views/collab/CollabBtn.vue
+// src/views/collab/CollabBtn.vue
 var CollabBtn_default = /* @__PURE__ */ defineComponent({
 	__name: "CollabBtn",
 	props: {
@@ -25073,7 +25162,7 @@ var CollabBtn_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/collab/CollabPill.vue
+// src/views/collab/CollabPill.vue
 var CollabPill_default = /* @__PURE__ */ defineComponent({
 	__name: "CollabPill",
 	props: {
@@ -25086,7 +25175,7 @@ var CollabPill_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/collab/CollabGuideCard.vue?vue&type=script&setup=true&lang.ts
+// src/views/collab/CollabGuideCard.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$62 = {
 	key: 0,
 	class: "ct-card ct-guide-card",
@@ -25119,7 +25208,7 @@ var _hoisted_15$25 = ["data-collab-act", "data-collab-project"];
 var _hoisted_16$24 = { class: "ct-guide-right" };
 var _hoisted_17$22 = { class: "ct-card-head" };
 var _hoisted_18$21 = { class: "ct-card-title" };
-// tools/deploy-dash/web-vue/src/views/collab/CollabGuideCard.vue
+// src/views/collab/CollabGuideCard.vue
 var CollabGuideCard_default = /* @__PURE__ */ defineComponent({
 	__name: "CollabGuideCard",
 	setup(__props) {
@@ -25192,7 +25281,7 @@ var CollabGuideCard_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/collab/CollabKpi.vue?vue&type=script&setup=true&lang.ts
+// src/views/collab/CollabKpi.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$61 = { class: "ct-kpi-label" };
 var _hoisted_2$60 = { class: "ct-kpi-val" };
 var _hoisted_3$58 = {
@@ -25200,7 +25289,7 @@ var _hoisted_3$58 = {
 	class: "ct-kpi-unit"
 };
 var _hoisted_4$56 = { class: "ct-kpi-foot" };
-// tools/deploy-dash/web-vue/src/views/collab/CollabKpi.vue
+// src/views/collab/CollabKpi.vue
 var CollabKpi_default = /* @__PURE__ */ defineComponent({
 	__name: "CollabKpi",
 	props: {
@@ -25222,7 +25311,7 @@ var CollabKpi_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/collab/CollabOverview.vue?vue&type=script&setup=true&lang.ts
+// src/views/collab/CollabOverview.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$60 = {
 	key: 0,
 	class: "empty-cell"
@@ -25270,7 +25359,7 @@ var _hoisted_27$11 = {
 };
 var _hoisted_28$10 = { class: "collab-fw" };
 var _hoisted_29$10 = ["textContent"];
-// tools/deploy-dash/web-vue/src/views/collab/CollabOverview.vue
+// src/views/collab/CollabOverview.vue
 var CollabOverview_default = /* @__PURE__ */ defineComponent({
 	__name: "CollabOverview",
 	setup(__props) {
@@ -25547,7 +25636,7 @@ var CollabOverview_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/domain/collabTopo.js
+// src/domain/collabTopo.js
 function topoLayout(group, opts) {
 	function normOrigin(raw) {
 		const s = String(raw == null ? "" : raw).trim();
@@ -25985,13 +26074,13 @@ function topoArrowPoints(points) {
 	const p2y = b[1] - uy * 8 - ux * 4;
 	return b[0] + "," + b[1] + " " + p1x + "," + p1y + " " + p2x + "," + p2y;
 }
-// tools/deploy-dash/web-vue/src/views/collab/CollabDefine.vue?vue&type=script&setup=true&lang.ts
+// src/views/collab/CollabDefine.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$59 = { class: "ct-card-head" };
 var _hoisted_2$58 = { class: "card-note" };
 var _hoisted_3$56 = { class: "ct-define-row" };
 var _hoisted_4$54 = { class: "ct-define-row" };
 var _hoisted_5$50 = { class: "ct-define-row" };
-// tools/deploy-dash/web-vue/src/views/collab/CollabDefine.vue
+// src/views/collab/CollabDefine.vue
 var CollabDefine_default = /* @__PURE__ */ defineComponent({
 	__name: "CollabDefine",
 	props: { open: {} },
@@ -26055,7 +26144,7 @@ var CollabDefine_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/collab/CollabLiveBar.vue?vue&type=script&setup=true&lang.ts
+// src/views/collab/CollabLiveBar.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$58 = { class: "ct-live-bar" };
 var _hoisted_2$57 = { class: "ct-live-top" };
 var _hoisted_3$55 = { class: "ct-live-metrics" };
@@ -26067,7 +26156,7 @@ var _hoisted_8$42 = {
 	key: 0,
 	class: "ct-live-degraded"
 };
-// tools/deploy-dash/web-vue/src/views/collab/CollabLiveBar.vue
+// src/views/collab/CollabLiveBar.vue
 var CollabLiveBar_default = /* @__PURE__ */ defineComponent({
 	__name: "CollabLiveBar",
 	props: { live: {} },
@@ -26116,7 +26205,7 @@ var CollabLiveBar_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/collab/CollabLiveSide.vue?vue&type=script&setup=true&lang.ts
+// src/views/collab/CollabLiveSide.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$57 = { class: "ct-card-head" };
 var _hoisted_2$56 = ["aria-pressed"];
 var _hoisted_3$54 = {
@@ -26139,7 +26228,7 @@ var _hoisted_12$32 = {
 	class: "ct-prog"
 };
 var _hoisted_13$28 = { class: "card-note ct-foot-note" };
-// tools/deploy-dash/web-vue/src/views/collab/CollabLiveSide.vue
+// src/views/collab/CollabLiveSide.vue
 var CollabLiveSide_default = /* @__PURE__ */ defineComponent({
 	__name: "CollabLiveSide",
 	props: {
@@ -26262,7 +26351,7 @@ var CollabLiveSide_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/collab/CollabRecent.vue?vue&type=script&setup=true&lang.ts
+// src/views/collab/CollabRecent.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$56 = {
 	key: 0,
 	class: "empty-cell"
@@ -26277,7 +26366,7 @@ var _hoisted_5$47 = { class: "card-note" };
 var _hoisted_6$40 = { class: "ct-recent-meta" };
 var _hoisted_7$40 = ["data-member", "data-inbox-id"];
 var _hoisted_8$40 = { class: "card-note ct-foot-note" };
-// tools/deploy-dash/web-vue/src/views/collab/CollabRecent.vue
+// src/views/collab/CollabRecent.vue
 var CollabRecent_default = /* @__PURE__ */ defineComponent({
 	__name: "CollabRecent",
 	props: { entries: {} },
@@ -26345,7 +26434,7 @@ var CollabRecent_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/collab/CollabDoctor.vue?vue&type=script&setup=true&lang.ts
+// src/views/collab/CollabDoctor.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$55 = {
 	key: 0,
 	class: "card-note"
@@ -26366,7 +26455,7 @@ var _hoisted_5$46 = {
 	key: 4,
 	class: "collab-check"
 };
-// tools/deploy-dash/web-vue/src/views/collab/CollabDoctor.vue
+// src/views/collab/CollabDoctor.vue
 var CollabDoctor_default = /* @__PURE__ */ defineComponent({
 	__name: "CollabDoctor",
 	setup(__props) {
@@ -26404,7 +26493,7 @@ var CollabDoctor_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/collab/CollabExpand.vue?vue&type=script&setup=true&lang.ts
+// src/views/collab/CollabExpand.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$54 = {
 	key: 0,
 	class: "ct-dead"
@@ -26419,7 +26508,7 @@ var _hoisted_5$45 = { class: "ct-detail-acts" };
 var _hoisted_6$39 = ["data-member", "aria-disabled"];
 var _hoisted_7$39 = ["data-member"];
 var _hoisted_8$39 = ["data-member"];
-// tools/deploy-dash/web-vue/src/views/collab/CollabExpand.vue
+// src/views/collab/CollabExpand.vue
 var CollabExpand_default = /* @__PURE__ */ defineComponent({
 	__name: "CollabExpand",
 	props: { entry: {} },
@@ -26491,7 +26580,7 @@ var CollabExpand_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/collab/statusModel.ts
+// src/views/collab/statusModel.ts
 function collabPreviewWord(collabDoctor, entry) {
 	if (collabDoctor && collabDoctor.key === entry.key && !collabDoctor.loading) {
 		if (collabDoctor.error) return {
@@ -26585,7 +26674,7 @@ function collabTopoFaces({ collabLiveState, collabFleet }, entries) {
 	}
 	return faces;
 }
-// tools/deploy-dash/web-vue/src/views/collab/CollabStatusList.vue?vue&type=script&setup=true&lang.ts
+// src/views/collab/CollabStatusList.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$53 = {
 	key: 0,
 	class: "empty-cell"
@@ -26601,7 +26690,7 @@ var _hoisted_9$35 = { class: "num" };
 var _hoisted_10$33 = ["data-member", "aria-label"];
 var _hoisted_11$32 = ["data-member"];
 var _hoisted_12$31 = { colspan: "7" };
-// tools/deploy-dash/web-vue/src/views/collab/CollabStatusList.vue
+// src/views/collab/CollabStatusList.vue
 var CollabStatusList_default = /* @__PURE__ */ defineComponent({
 	__name: "CollabStatusList",
 	props: { entries: {} },
@@ -26679,7 +26768,7 @@ var CollabStatusList_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/collab/topoMount.ts
+// src/views/collab/topoMount.ts
 var SVG_NS = "http://www.w3.org/2000/svg";
 function div(cls, attrs, text) {
 	const el = document.createElement("div");
@@ -26909,7 +26998,7 @@ function topoMount(host, model) {
 	}
 	topoDropMissing(svg, "data-edge-key", keepE);
 }
-// tools/deploy-dash/web-vue/src/views/collab/CollabTopoCanvas.vue
+// src/views/collab/CollabTopoCanvas.vue
 var CollabTopoCanvas_default = /* @__PURE__ */ defineComponent({
 	__name: "CollabTopoCanvas",
 	props: { model: {} },
@@ -26958,7 +27047,7 @@ var CollabTopoCanvas_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/collab/CollabTopoDetail.vue?vue&type=script&setup=true&lang.ts
+// src/views/collab/CollabTopoDetail.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$52 = {
 	key: 0,
 	class: "ct-detail-text"
@@ -26974,7 +27063,7 @@ var _hoisted_4$47 = [
 	"data-member",
 	"aria-disabled"
 ];
-// tools/deploy-dash/web-vue/src/views/collab/CollabTopoDetail.vue
+// src/views/collab/CollabTopoDetail.vue
 var CollabTopoDetail_default = /* @__PURE__ */ defineComponent({
 	__name: "CollabTopoDetail",
 	props: {
@@ -27152,7 +27241,7 @@ var CollabTopoDetail_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/collab/CollabStatus.vue?vue&type=script&setup=true&lang.ts
+// src/views/collab/CollabStatus.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$51 = { class: "ct-page" };
 var _hoisted_2$50 = { "data-collab-status-top": "" };
 var _hoisted_3$48 = {
@@ -27207,15 +27296,15 @@ var _hoisted_30$9 = {
 };
 var _hoisted_31$9 = { "data-collab-topo-live": "" };
 var _hoisted_32$8 = { class: "ct-side" };
-var _hoisted_33$7 = {
+var _hoisted_33$8 = {
 	class: "ct-card",
 	"data-collab-recent": ""
 };
-var _hoisted_34$6 = {
+var _hoisted_34$7 = {
 	class: "ct-card",
 	"data-collab-define": ""
 };
-// tools/deploy-dash/web-vue/src/views/collab/CollabStatus.vue
+// src/views/collab/CollabStatus.vue
 var CollabStatus_default = /* @__PURE__ */ defineComponent({
 	__name: "CollabStatus",
 	setup(__props) {
@@ -27491,14 +27580,14 @@ var CollabStatus_default = /* @__PURE__ */ defineComponent({
 							live: v.value.live
 						}, null, 8, ["live"])) : createCommentVNode("", true)])
 					], 2)
-				]), createBaseVNode("div", _hoisted_32$8, [createBaseVNode("section", _hoisted_33$7, [v.value.open ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [v.value.live ? (openBlock(), createBlock(CollabLiveSide_default, {
+				]), createBaseVNode("div", _hoisted_32$8, [createBaseVNode("section", _hoisted_33$8, [v.value.open ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [v.value.live ? (openBlock(), createBlock(CollabLiveSide_default, {
 					key: 0,
 					entries: v.value.entries,
 					live: v.value.live
 				}, null, 8, ["entries", "live"])) : (openBlock(), createBlock(CollabRecent_default, {
 					key: 1,
 					entries: v.value.entries
-				}, null, 8, ["entries"]))], 64)) : createCommentVNode("", true)]), createBaseVNode("section", _hoisted_34$6, [v.value.open ? (openBlock(), createBlock(CollabDefine_default, {
+				}, null, 8, ["entries"]))], 64)) : createCommentVNode("", true)]), createBaseVNode("section", _hoisted_34$7, [v.value.open ? (openBlock(), createBlock(CollabDefine_default, {
 					key: 0,
 					open: v.value.open
 				}, null, 8, ["open"])) : createCommentVNode("", true)])])])
@@ -27506,7 +27595,7 @@ var CollabStatus_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/collab/CollabTools.vue
+// src/views/collab/CollabTools.vue
 var CollabTools_default = /* @__PURE__ */ defineComponent({
 	__name: "CollabTools",
 	setup(__props) {
@@ -27589,14 +27678,14 @@ var CollabTools_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/components/common/valueAttr.ts
+// src/components/common/valueAttr.ts
 var vValueAttr = { mounted(el, binding) {
 	el.setAttribute("value", String(binding.value ?? ""));
 } };
-// tools/deploy-dash/web-vue/src/views/collab/CollabCheckBox.vue?vue&type=script&setup=true&lang.ts
+// src/views/collab/CollabCheckBox.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$50 = { class: "ct-card-head" };
 var _hoisted_2$49 = { class: "collab-check" };
-// tools/deploy-dash/web-vue/src/views/collab/CollabCheckBox.vue
+// src/views/collab/CollabCheckBox.vue
 var CollabCheckBox_default = /* @__PURE__ */ defineComponent({
 	__name: "CollabCheckBox",
 	props: { frozen: { type: Boolean } },
@@ -27679,7 +27768,7 @@ var CollabCheckBox_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/collab/CollabDbs.vue?vue&type=script&setup=true&lang.ts
+// src/views/collab/CollabDbs.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$49 = {
 	key: 0,
 	class: "card-note"
@@ -27695,7 +27784,7 @@ var _hoisted_5$42 = [
 	"data-member",
 	"value"
 ];
-// tools/deploy-dash/web-vue/src/views/collab/CollabDbs.vue
+// src/views/collab/CollabDbs.vue
 var CollabDbs_default = /* @__PURE__ */ defineComponent({
 	__name: "CollabDbs",
 	props: { memberKey: {} },
@@ -27742,14 +27831,14 @@ var CollabDbs_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/collab/CollabSteps.vue?vue&type=script&setup=true&lang.ts
+// src/views/collab/CollabSteps.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$48 = { class: "collab-steps" };
 var _hoisted_2$47 = {
 	key: 0,
 	class: "collab-banner ct-step-tip"
 };
 var _hoisted_3$46 = ["data-step"];
-// tools/deploy-dash/web-vue/src/views/collab/CollabSteps.vue
+// src/views/collab/CollabSteps.vue
 var CollabSteps_default = /* @__PURE__ */ defineComponent({
 	__name: "CollabSteps",
 	props: { stage: {} },
@@ -27807,7 +27896,7 @@ var CollabSteps_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/collab/CollabAssign.vue?vue&type=script&setup=true&lang.ts
+// src/views/collab/CollabAssign.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$47 = { class: "ct-page" };
 var _hoisted_2$46 = { class: "ct-main" };
 var _hoisted_3$45 = { class: "collab-stack" };
@@ -27836,7 +27925,7 @@ var _hoisted_20$15 = {
 };
 var _hoisted_21$15 = { class: "ct-card" };
 var _hoisted_22$13 = { class: "ct-topo" };
-// tools/deploy-dash/web-vue/src/views/collab/CollabAssign.vue
+// src/views/collab/CollabAssign.vue
 var CollabAssign_default = /* @__PURE__ */ defineComponent({
 	__name: "CollabAssign",
 	setup(__props) {
@@ -27964,7 +28053,7 @@ var CollabAssign_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/collab/CollabBrokerCard.vue?vue&type=script&setup=true&lang.ts
+// src/views/collab/CollabBrokerCard.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$46 = { class: "collab-stack" };
 var _hoisted_2$45 = { class: "ct-radio-list" };
 var _hoisted_3$44 = ["value", "disabled"];
@@ -27988,7 +28077,7 @@ var _hoisted_10$30 = {
 };
 var _hoisted_11$29 = { class: "ct-fw-head" };
 var _hoisted_12$28 = ["textContent"];
-// tools/deploy-dash/web-vue/src/views/collab/CollabBrokerCard.vue
+// src/views/collab/CollabBrokerCard.vue
 var CollabBrokerCard_default = /* @__PURE__ */ defineComponent({
 	__name: "CollabBrokerCard",
 	setup(__props) {
@@ -28075,7 +28164,7 @@ var CollabBrokerCard_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/collab/CollabMembers.vue?vue&type=script&setup=true&lang.ts
+// src/views/collab/CollabMembers.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$45 = { class: "ct-page" };
 var _hoisted_2$44 = { class: "ct-main" };
 var _hoisted_3$43 = { class: "collab-stack" };
@@ -28102,7 +28191,7 @@ var _hoisted_13$25 = {
 var _hoisted_14$24 = { class: "ct-side" };
 var _hoisted_15$21 = { class: "ct-card" };
 var _hoisted_16$20 = { class: "ct-pad" };
-// tools/deploy-dash/web-vue/src/views/collab/CollabMembers.vue
+// src/views/collab/CollabMembers.vue
 var CollabMembers_default = /* @__PURE__ */ defineComponent({
 	__name: "CollabMembers",
 	setup(__props) {
@@ -28189,7 +28278,7 @@ var CollabMembers_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/collab/CollabPrecheck.vue?vue&type=script&setup=true&lang.ts
+// src/views/collab/CollabPrecheck.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$44 = { class: "ct-page" };
 var _hoisted_2$43 = {
 	key: 0,
@@ -28222,7 +28311,7 @@ var _hoisted_20$14 = { class: "ct-card-head" };
 var _hoisted_21$14 = { class: "ct-pad" };
 var _hoisted_22$12 = { class: "collab-fw" };
 var _hoisted_23$12 = ["textContent"];
-// tools/deploy-dash/web-vue/src/views/collab/CollabPrecheck.vue
+// src/views/collab/CollabPrecheck.vue
 var CollabPrecheck_default = /* @__PURE__ */ defineComponent({
 	__name: "CollabPrecheck",
 	setup(__props) {
@@ -28307,7 +28396,7 @@ var CollabPrecheck_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/collab/CollabProgress.vue?vue&type=script&setup=true&lang.ts
+// src/views/collab/CollabProgress.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$43 = { class: "empty-cell" };
 var _hoisted_2$42 = {
 	key: 1,
@@ -28335,7 +28424,7 @@ var _hoisted_15$19 = {
 	key: 1,
 	class: "card-note ct-foot-note"
 };
-// tools/deploy-dash/web-vue/src/views/collab/CollabProgress.vue
+// src/views/collab/CollabProgress.vue
 var CollabProgress_default = /* @__PURE__ */ defineComponent({
 	__name: "CollabProgress",
 	setup(__props) {
@@ -28539,7 +28628,7 @@ var CollabProgress_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/collab/CollabWizard.vue?vue&type=script&setup=true&lang.ts
+// src/views/collab/CollabWizard.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$42 = {
 	key: 1,
 	class: "ct-page"
@@ -28557,7 +28646,7 @@ var _hoisted_5$36 = {
 	key: 5,
 	"data-collab-slot": ""
 };
-// tools/deploy-dash/web-vue/src/views/collab/CollabWizard.vue
+// src/views/collab/CollabWizard.vue
 var CollabWizard_default = /* @__PURE__ */ defineComponent({
 	__name: "CollabWizard",
 	setup(__props) {
@@ -28567,7 +28656,7 @@ var CollabWizard_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/collab/CollabView.vue?vue&type=script&setup=true&lang.ts
+// src/views/collab/CollabView.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$41 = { class: "card-head" };
 var _hoisted_2$40 = { class: "card-head-left" };
 var _hoisted_3$39 = {
@@ -28579,7 +28668,7 @@ var _hoisted_4$38 = {
 	class: "card-tools"
 };
 var _hoisted_5$35 = ["data-key"];
-// tools/deploy-dash/web-vue/src/views/collab/CollabView.vue
+// src/views/collab/CollabView.vue
 var CollabView_default = /* @__PURE__ */ defineComponent({
 	__name: "CollabView",
 	setup(__props) {
@@ -28726,7 +28815,7 @@ var CollabView_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/components/icons/SvcIcon.vue?vue&type=script&setup=true&lang.ts
+// src/components/icons/SvcIcon.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$40 = {
 	key: 0,
 	class: "ico",
@@ -28757,7 +28846,7 @@ var _hoisted_5$34 = {
 	viewBox: "0 0 24 24",
 	"aria-hidden": "true"
 };
-// tools/deploy-dash/web-vue/src/components/icons/SvcIcon.vue
+// src/components/icons/SvcIcon.vue
 var SvcIcon_default = /* @__PURE__ */ defineComponent({
 	__name: "SvcIcon",
 	props: { name: {} },
@@ -28823,7 +28912,7 @@ var SvcIcon_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/rooms/RoomRulePanel.vue?vue&type=script&setup=true&lang.ts
+// src/views/rooms/RoomRulePanel.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$39 = {
 	class: "cfg-section-title",
 	"^style": "display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"
@@ -28883,16 +28972,16 @@ var _hoisted_29$8 = ["disabled"];
 var _hoisted_30$8 = ["disabled"];
 var _hoisted_31$8 = ["disabled"];
 var _hoisted_32$7 = ["disabled"];
-var _hoisted_33$6 = ["disabled"];
-var _hoisted_34$5 = {
+var _hoisted_33$7 = ["disabled"];
+var _hoisted_34$6 = {
 	id: "cfg-room-note",
 	class: "field-msg"
 };
-var _hoisted_35$5 = {
+var _hoisted_35$6 = {
 	class: "form-actions",
 	"^style": "margin-top:8px"
 };
-var _hoisted_36$5 = ["disabled"];
+var _hoisted_36$6 = ["disabled"];
 var _hoisted_37$4 = ["disabled"];
 var _hoisted_38$4 = ["disabled"];
 var _hoisted_39$4 = {
@@ -28912,7 +29001,7 @@ var _hoisted_46$2 = ["onClick"];
 var _hoisted_47$2 = { key: 2 };
 var _hoisted_48$1 = { class: "num" };
 var _hoisted_49$1 = { key: 0 };
-// tools/deploy-dash/web-vue/src/views/rooms/RoomRulePanel.vue
+// src/views/rooms/RoomRulePanel.vue
 var RoomRulePanel_default = /* @__PURE__ */ defineComponent({
 	__name: "RoomRulePanel",
 	props: { prefix: {} },
@@ -29184,16 +29273,16 @@ var RoomRulePanel_default = /* @__PURE__ */ defineComponent({
 						type: "text",
 						placeholder: "如 ^[A-Z]\\d{3}$ 或 ^[A-Z0-9]+·\\d+$；留空表示不校验房间号",
 						disabled: off.value
-					}, null, 8, _hoisted_33$6),
-					createBaseVNode("div", _hoisted_34$5, toDisplayString(p.value.note), 1)
+					}, null, 8, _hoisted_33$7),
+					createBaseVNode("div", _hoisted_34$6, toDisplayString(p.value.note), 1)
 				]),
-				createBaseVNode("div", _hoisted_35$5, [
+				createBaseVNode("div", _hoisted_35$6, [
 					createBaseVNode("button", {
 						id: "btn-room-preview",
 						type: "button",
 						disabled: off.value || p.value.previewing,
 						onClick: _cache[10] || (_cache[10] = ($event) => unref(rooms).previewRules("cfg"))
-					}, "预览房间号", 8, _hoisted_36$5),
+					}, "预览房间号", 8, _hoisted_36$6),
 					createBaseVNode("button", {
 						id: "btn-room-save",
 						type: "button",
@@ -29247,7 +29336,7 @@ var RoomRulePanel_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/config/ConfigView.vue?vue&type=script&setup=true&lang.ts
+// src/views/config/ConfigView.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$38 = { class: "card-head" };
 var _hoisted_2$37 = { class: "card-head-left" };
 var _hoisted_3$36 = {
@@ -29311,17 +29400,17 @@ var _hoisted_29$7 = { id: "cfg-drift-body" };
 var _hoisted_30$7 = { class: "cell-mono" };
 var _hoisted_31$7 = { class: "cell-mono" };
 var _hoisted_32$6 = { class: "cell-mono" };
-var _hoisted_33$5 = { class: "cfg-group-head" };
-var _hoisted_34$4 = {
+var _hoisted_33$6 = { class: "cfg-group-head" };
+var _hoisted_34$5 = {
 	class: "svc-ico",
 	"data-cfg-ico": "rs_server",
 	"aria-hidden": "true"
 };
-var _hoisted_35$4 = {
+var _hoisted_35$5 = {
 	id: "cfg-state-rs_server",
 	class: "cfg-group-state"
 };
-var _hoisted_36$4 = { class: "form-grid" };
+var _hoisted_36$5 = { class: "form-grid" };
 var _hoisted_37$3 = ["placeholder"];
 var _hoisted_38$3 = ["placeholder"];
 var _hoisted_39$3 = { class: "form-grid" };
@@ -29340,7 +29429,7 @@ var _hoisted_44$3 = { class: "form-actions" };
 var _hoisted_45$3 = ["disabled"];
 var WS_OPT = "\n              ";
 var WS_END = "\n            ";
-// tools/deploy-dash/web-vue/src/views/config/ConfigView.vue
+// src/views/config/ConfigView.vue
 var ConfigView_default = /* @__PURE__ */ defineComponent({
 	__name: "ConfigView",
 	setup(__props) {
@@ -29654,10 +29743,10 @@ var ConfigView_default = /* @__PURE__ */ defineComponent({
 						"data-cfg-grp": "rs_server",
 						"aria-labelledby": "cfg-grp-rs_server-t"
 					}, [
-						createBaseVNode("header", _hoisted_33$5, [
-							createBaseVNode("span", _hoisted_34$4, [createVNode(SvcIcon_default, { name: "rs_server" })]),
+						createBaseVNode("header", _hoisted_33$6, [
+							createBaseVNode("span", _hoisted_34$5, [createVNode(SvcIcon_default, { name: "rs_server" })]),
 							_cache[26] || (_cache[26] = createBaseVNode("div", { class: "cfg-group-ttl" }, [createBaseVNode("h3", { id: "cfg-grp-rs_server-t" }, "rs-server"), createBaseVNode("span", { class: "cfg-group-sub" }, "rs-plant 服务（含 plant-ui 网页）端口及普华 / MySQL 接口，会写进 work/rs-server/DbOption.toml")], -1)),
-							createBaseVNode("span", _hoisted_35$4, [unref(cfg).groupStates.rs_server ? (openBlock(), createElementBlock("span", {
+							createBaseVNode("span", _hoisted_35$5, [unref(cfg).groupStates.rs_server ? (openBlock(), createElementBlock("span", {
 								key: 0,
 								class: normalizeClass(["st-pill", unref(cfg).groupStates.rs_server.cls])
 							}, [unref(cfg).groupStates.rs_server.icon ? (openBlock(), createBlock(AppIcon_default, {
@@ -29673,7 +29762,7 @@ var ConfigView_default = /* @__PURE__ */ defineComponent({
 							placeholder: "如 9098"
 						})], -1)),
 						_cache[33] || (_cache[33] = createBaseVNode("div", { class: "cfg-sub-title" }, "普华接口与材料库", -1)),
-						createBaseVNode("div", _hoisted_36$4, [
+						createBaseVNode("div", _hoisted_36$5, [
 							_cache[27] || (_cache[27] = createBaseVNode("label", { for: "cfg-rs-plat-url" }, "普华平台地址", -1)),
 							_cache[28] || (_cache[28] = createBaseVNode("input", {
 								id: "cfg-rs-plat-url",
@@ -29749,7 +29838,7 @@ var ConfigView_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/data/DbTable.vue?vue&type=script&setup=true&lang.ts
+// src/views/data/DbTable.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$37 = { class: "table-scroll db-table-scroll" };
 var _hoisted_2$36 = { class: "data-table db-table" };
 var _hoisted_3$35 = {
@@ -29774,7 +29863,7 @@ var _hoisted_11$23 = [
 ];
 var _hoisted_12$22 = ["data-tip"];
 var _hoisted_13$20 = ["onClick"];
-// tools/deploy-dash/web-vue/src/views/data/DbTable.vue
+// src/views/data/DbTable.vue
 var DbTable_default = /* @__PURE__ */ defineComponent({
 	__name: "DbTable",
 	props: {
@@ -29864,7 +29953,7 @@ var DbTable_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/data/DbResultPane.vue?vue&type=script&setup=true&lang.ts
+// src/views/data/DbResultPane.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$36 = {
 	class: "db-results",
 	"aria-live": "polite"
@@ -29916,7 +30005,7 @@ var _hoisted_21$11 = {
 	key: 3,
 	class: "card-note"
 };
-// tools/deploy-dash/web-vue/src/views/data/DbResultPane.vue
+// src/views/data/DbResultPane.vue
 var DbResultPane_default = /* @__PURE__ */ defineComponent({
 	__name: "DbResultPane",
 	setup(__props) {
@@ -30029,7 +30118,7 @@ var DbResultPane_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/node_modules/@marijn/find-cluster-break/src/index.js
+// node_modules/@marijn/find-cluster-break/src/index.js
 var rangeFrom = [];
 var rangeTo = [];
 (() => {
@@ -30099,7 +30188,7 @@ function surrogateHigh$1(ch) {
 function codePointSize$1(code) {
 	return code < 65536 ? 1 : 2;
 }
-// tools/deploy-dash/web-vue/node_modules/@codemirror/state/dist/index.js
+// node_modules/@codemirror/state/dist/index.js
 /**
 The data structure for documents. @nonabstract
 */
@@ -33512,7 +33601,7 @@ function findColumn(string, col, tabSize, strict) {
 	}
 	return strict === true ? -1 : string.length;
 }
-// tools/deploy-dash/web-vue/node_modules/style-mod/src/style-mod.js
+// node_modules/style-mod/src/style-mod.js
 var C = "ͼ";
 var COUNT = typeof Symbol == "undefined" ? "__ͼ" : Symbol.for(C);
 var SET = typeof Symbol == "undefined" ? "__styleSet" + Math.floor(Math.random() * 1e8) : Symbol("styleSet");
@@ -33629,7 +33718,7 @@ var StyleSet = class {
 		if (this.styleTag && this.styleTag.getAttribute("nonce") != nonce) this.styleTag.setAttribute("nonce", nonce);
 	}
 };
-// tools/deploy-dash/web-vue/node_modules/w3c-keyname/index.js
+// node_modules/w3c-keyname/index.js
 var base = {
 	8: "Backspace",
 	9: "Tab",
@@ -33729,7 +33818,7 @@ function keyName(event) {
 	if (name == "Down") name = "ArrowDown";
 	return name;
 }
-// tools/deploy-dash/web-vue/node_modules/crelt/index.js
+// node_modules/crelt/index.js
 function crelt() {
 	var elt = arguments[0];
 	if (typeof elt == "string") elt = document.createElement(elt);
@@ -33751,7 +33840,7 @@ function add$1(elt, child) {
 	else if (Array.isArray(child)) for (var i = 0; i < child.length; i++) add$1(elt, child[i]);
 	else throw new RangeError("Unsupported child node: " + child);
 }
-// tools/deploy-dash/web-vue/node_modules/@codemirror/view/dist/index.js
+// node_modules/@codemirror/view/dist/index.js
 var nav = typeof navigator != "undefined" ? navigator : {
 	userAgent: "",
 	vendor: "",
@@ -43025,7 +43114,7 @@ line](https://codemirror.net/6/docs/ref/#view.highlightActiveLine).
 function highlightActiveLineGutter() {
 	return activeLineGutterHighlighter;
 }
-// tools/deploy-dash/web-vue/node_modules/@lezer/common/dist/index.js
+// node_modules/@lezer/common/dist/index.js
 /**
 The default maximum length of a `TreeBuffer` node.
 */
@@ -44559,7 +44648,7 @@ var StringInput = class {
 	}
 };
 new NodeProp({ perNode: true });
-// tools/deploy-dash/web-vue/node_modules/@lezer/highlight/dist/index.js
+// node_modules/@lezer/highlight/dist/index.js
 var nextTagID = 0;
 /**
 Highlighting tags are markers that denote a highlighting category.
@@ -45431,7 +45520,7 @@ tagHighlighter([
 		class: "tok-punctuation"
 	}
 ]);
-// tools/deploy-dash/web-vue/node_modules/@codemirror/language/dist/index.js
+// node_modules/@codemirror/language/dist/index.js
 var _a;
 /**
 Node prop stored in a parser's top syntax node to provide the
@@ -46658,7 +46747,7 @@ function createTokenType(extra, tagStr) {
 	return type.id;
 }
 Direction.RTL, Direction.LTR;
-// tools/deploy-dash/web-vue/node_modules/@codemirror/autocomplete/dist/index.js
+// node_modules/@codemirror/autocomplete/dist/index.js
 /**
 An instance of this is passed to completion source functions.
 */
@@ -48136,7 +48225,7 @@ var completionKeymap = [
 	}
 ];
 var completionKeymapExt = /*@__PURE__*/ Prec.highest(/*@__PURE__*/ keymap.computeN([completionConfig], (state) => state.facet(completionConfig).defaultKeymap ? [completionKeymap] : []));
-// tools/deploy-dash/web-vue/node_modules/@codemirror/commands/dist/index.js
+// node_modules/@codemirror/commands/dist/index.js
 /**
 Comment or uncomment the current selection. Will use line comments
 if available, otherwise falling back to block comments.
@@ -49859,7 +49948,7 @@ var indentWithTab = {
 	run: indentMore,
 	shift: indentLess
 };
-// tools/deploy-dash/web-vue/node_modules/@codemirror/search/dist/index.js
+// node_modules/@codemirror/search/dist/index.js
 var basicNormalize = typeof String.prototype.normalize == "function" ? (x) => x.normalize("NFKD") : (x) => x;
 /**
 A search cursor provides an iterator over text matches in a
@@ -51007,7 +51096,7 @@ var searchExtensions = [
 	/*@__PURE__*/ Prec.low(searchHighlighter),
 	baseTheme
 ];
-// tools/deploy-dash/web-vue/node_modules/@lezer/lr/dist/index.js
+// node_modules/@lezer/lr/dist/index.js
 /**
 A parse stack. These are used internally by the parser to track
 parsing progress. They also provide some properties and methods
@@ -52484,7 +52573,7 @@ function getSpecializer(spec) {
 	}
 	return spec.get;
 }
-// tools/deploy-dash/web-vue/node_modules/@surrealdb/lezer/dist/index.js
+// node_modules/@surrealdb/lezer/dist/index.js
 var objectOpen = 1;
 var Version = 2;
 var rangeOp = 3;
@@ -53480,7 +53569,7 @@ var parser = LRParser.deserialize({
 	}],
 	tokenPrec: 33678
 });
-// tools/deploy-dash/web-vue/src/views/data/sqlEditor.ts
+// src/views/data/sqlEditor.ts
 var KEYWORDS = [
 	"SELECT",
 	"FROM",
@@ -53778,9 +53867,9 @@ function createSqlEditor(parent, opts) {
 		destroy: () => view.destroy()
 	};
 }
-// tools/deploy-dash/web-vue/src/views/data/SqlEditor.vue?vue&type=script&setup=true&lang.ts
+// src/views/data/SqlEditor.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$35 = ["aria-label"];
-// tools/deploy-dash/web-vue/src/views/data/SqlEditor.vue
+// src/views/data/SqlEditor.vue
 var SqlEditor_default = /* @__PURE__ */ defineComponent({
 	__name: "SqlEditor",
 	props: {
@@ -53835,7 +53924,7 @@ var SqlEditor_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/data/DbQueryPane.vue?vue&type=script&setup=true&lang.ts
+// src/views/data/DbQueryPane.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$34 = { class: "db-query" };
 var _hoisted_2$34 = {
 	class: "db-qtabs",
@@ -53870,7 +53959,7 @@ var _hoisted_17$14 = {
 };
 var _hoisted_18$13 = ["data-tip", "onClick"];
 var _hoisted_19$12 = ["aria-label", "onClick"];
-// tools/deploy-dash/web-vue/src/views/data/DbQueryPane.vue
+// src/views/data/DbQueryPane.vue
 var DbQueryPane_default = /* @__PURE__ */ defineComponent({
 	__name: "DbQueryPane",
 	setup(__props) {
@@ -54049,7 +54138,7 @@ var DbQueryPane_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/data/DbRecordDrawer.vue?vue&type=script&setup=true&lang.ts
+// src/views/data/DbRecordDrawer.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$33 = { class: "db-drawer-head" };
 var _hoisted_2$33 = {
 	id: "db-drawer-title",
@@ -54083,7 +54172,7 @@ var _hoisted_11$20 = ["disabled"];
 var _hoisted_12$19 = ["disabled"];
 var _hoisted_13$17 = ["disabled"];
 var _hoisted_14$17 = ["disabled"];
-// tools/deploy-dash/web-vue/src/views/data/DbRecordDrawer.vue
+// src/views/data/DbRecordDrawer.vue
 var DbRecordDrawer_default = /* @__PURE__ */ defineComponent({
 	__name: "DbRecordDrawer",
 	setup(__props) {
@@ -54193,7 +54282,7 @@ var DbRecordDrawer_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/data/DbRecordsPane.vue?vue&type=script&setup=true&lang.ts
+// src/views/data/DbRecordsPane.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$32 = { class: "db-records" };
 var _hoisted_2$32 = {
 	key: 0,
@@ -54228,7 +54317,7 @@ var _hoisted_16$14 = {
 	key: 2,
 	class: "card-note db-note"
 };
-// tools/deploy-dash/web-vue/src/views/data/DbRecordsPane.vue
+// src/views/data/DbRecordsPane.vue
 var DbRecordsPane_default = /* @__PURE__ */ defineComponent({
 	__name: "DbRecordsPane",
 	setup(__props) {
@@ -54331,7 +54420,7 @@ var DbRecordsPane_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/data/DbTablesPane.vue?vue&type=script&setup=true&lang.ts
+// src/views/data/DbTablesPane.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$31 = {
 	class: "db-tables",
 	"aria-label": "表"
@@ -54368,7 +54457,7 @@ var _hoisted_12$17 = [
 	"data-tip",
 	"onClick"
 ];
-// tools/deploy-dash/web-vue/src/views/data/DbTablesPane.vue
+// src/views/data/DbTablesPane.vue
 var DbTablesPane_default = /* @__PURE__ */ defineComponent({
 	__name: "DbTablesPane",
 	setup(__props) {
@@ -54414,7 +54503,7 @@ var DbTablesPane_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/data/DataView.vue?vue&type=script&setup=true&lang.ts
+// src/views/data/DataView.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$30 = { class: "card-head" };
 var _hoisted_2$30 = { class: "card-head-left" };
 var _hoisted_3$29 = {
@@ -54439,7 +54528,7 @@ var _hoisted_8$23 = {
 	class: "db-banner warn",
 	role: "status"
 };
-// tools/deploy-dash/web-vue/src/views/data/DataView.vue
+// src/views/data/DataView.vue
 var DataView_default = /* @__PURE__ */ defineComponent({
 	__name: "DataView",
 	setup(__props) {
@@ -54511,7 +54600,7 @@ var DataView_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/dbnums/DbnumsView.vue?vue&type=script&setup=true&lang.ts
+// src/views/dbnums/DbnumsView.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$29 = { class: "card-head" };
 var _hoisted_2$29 = { class: "card-head-left" };
 var _hoisted_3$28 = { class: "search-wrap" };
@@ -54558,7 +54647,7 @@ var _hoisted_26$9 = {
 	colspan: "6",
 	class: "empty-cell"
 };
-// tools/deploy-dash/web-vue/src/views/dbnums/DbnumsView.vue
+// src/views/dbnums/DbnumsView.vue
 var DbnumsView_default = /* @__PURE__ */ defineComponent({
 	__name: "DbnumsView",
 	setup(__props) {
@@ -54724,7 +54813,7 @@ var DbnumsView_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/jobs/DoctorReport.vue?vue&type=script&setup=true&lang.ts
+// src/views/jobs/DoctorReport.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$28 = { class: "doc" };
 var _hoisted_2$28 = { class: "doc-what" };
 var _hoisted_3$27 = {
@@ -54736,7 +54825,7 @@ var _hoisted_5$23 = {
 	key: 0,
 	class: "doc-notes"
 };
-// tools/deploy-dash/web-vue/src/views/jobs/DoctorReport.vue
+// src/views/jobs/DoctorReport.vue
 var DoctorReport_default = /* @__PURE__ */ defineComponent({
 	__name: "DoctorReport",
 	props: { doctor: {} },
@@ -54789,7 +54878,7 @@ var DoctorReport_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/jobs/JobStateCell.vue?vue&type=script&setup=true&lang.ts
+// src/views/jobs/JobStateCell.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$27 = {
 	key: 0,
 	class: "st"
@@ -54807,7 +54896,7 @@ var _hoisted_5$22 = {
 	key: 0,
 	class: "st-why"
 };
-// tools/deploy-dash/web-vue/src/views/jobs/JobStateCell.vue
+// src/views/jobs/JobStateCell.vue
 var JobStateCell_default = /* @__PURE__ */ defineComponent({
 	__name: "JobStateCell",
 	props: { job: {} },
@@ -54852,7 +54941,7 @@ var JobStateCell_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/jobs/UpgradeReport.vue?vue&type=script&setup=true&lang.ts
+// src/views/jobs/UpgradeReport.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$26 = { class: "doc" };
 var _hoisted_2$26 = {
 	key: 0,
@@ -54860,7 +54949,7 @@ var _hoisted_2$26 = {
 };
 var _hoisted_3$25 = { class: "doc-kv" };
 var _hoisted_4$24 = { class: "k" };
-// tools/deploy-dash/web-vue/src/views/jobs/UpgradeReport.vue
+// src/views/jobs/UpgradeReport.vue
 var UpgradeReport_default = /* @__PURE__ */ defineComponent({
 	__name: "UpgradeReport",
 	props: { upgrade: {} },
@@ -54915,7 +55004,7 @@ var UpgradeReport_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/jobs/JobsView.vue?vue&type=script&setup=true&lang.ts
+// src/views/jobs/JobsView.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$25 = { class: "card-head" };
 var _hoisted_2$25 = { class: "card-tools" };
 var _hoisted_3$24 = { class: "table-scroll short" };
@@ -54966,7 +55055,7 @@ var _hoisted_26$8 = {
 	key: 6,
 	class: "job-none"
 };
-// tools/deploy-dash/web-vue/src/views/jobs/JobsView.vue
+// src/views/jobs/JobsView.vue
 var JobsView_default = /* @__PURE__ */ defineComponent({
 	__name: "JobsView",
 	setup(__props) {
@@ -55056,7 +55145,7 @@ var JobsView_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/meta-rules/CopyFromSiteModal.vue?vue&type=script&setup=true&lang.ts
+// src/views/meta-rules/CopyFromSiteModal.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$24 = { class: "modal-body" };
 var _hoisted_2$24 = {
 	key: 0,
@@ -55085,7 +55174,7 @@ var _hoisted_12$14 = {
 };
 var _hoisted_13$13 = { class: "modal-foot" };
 var _hoisted_14$13 = ["disabled"];
-// tools/deploy-dash/web-vue/src/views/meta-rules/CopyFromSiteModal.vue
+// src/views/meta-rules/CopyFromSiteModal.vue
 var CopyFromSiteModal_default = /* @__PURE__ */ defineComponent({
 	__name: "CopyFromSiteModal",
 	setup(__props) {
@@ -55176,7 +55265,7 @@ var CopyFromSiteModal_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/meta-rules/ImportExcelModal.vue?vue&type=script&setup=true&lang.ts
+// src/views/meta-rules/ImportExcelModal.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$23 = { class: "modal-head" };
 var _hoisted_2$23 = { id: "mr-import-title" };
 var _hoisted_3$22 = { class: "modal-body" };
@@ -55225,7 +55314,7 @@ var _hoisted_24$7 = {
 var _hoisted_25$7 = { class: "mr-issues" };
 var _hoisted_26$7 = { class: "modal-foot" };
 var _hoisted_27$7 = ["disabled"];
-// tools/deploy-dash/web-vue/src/views/meta-rules/ImportExcelModal.vue
+// src/views/meta-rules/ImportExcelModal.vue
 var ImportExcelModal_default = /* @__PURE__ */ defineComponent({
 	__name: "ImportExcelModal",
 	setup(__props) {
@@ -55266,10 +55355,10 @@ var ImportExcelModal_default = /* @__PURE__ */ defineComponent({
 							_cache[5] || (_cache[5] = createTextVNode("（先执行「预览解析」确认统计与告警，再点「确认导入」写入并热更新）。 ", -1))
 						]),
 						createBaseVNode("div", _hoisted_5$19, [
-							createBaseVNode("div", _hoisted_6$19, [createBaseVNode("label", _hoisted_7$19, toDisplayString(unref(store).importKind === "dn" ? "选择文本文件 (.txt)" : unref(store).importKind === "dq" ? "选择 Excel 文件 (.xls / .xlsx)" : "选择 Excel 文件 (.xlsx)"), 1), createBaseVNode("input", {
+							createBaseVNode("div", _hoisted_6$19, [createBaseVNode("label", _hoisted_7$19, toDisplayString(unref(store).importKind === "dn" ? "选择文本文件 (.txt)" : "选择 Excel 文件 (.xlsx / .xls)"), 1), createBaseVNode("input", {
 								id: "mr-import-file",
 								type: "file",
-								accept: unref(store).importKind === "dn" ? ".txt" : unref(store).importKind === "dq" ? ".xls,.xlsx" : ".xlsx",
+								accept: unref(store).importKind === "dn" ? ".txt" : ".xlsx,.xls",
 								onChange: onFileChange
 							}, null, 40, _hoisted_8$19)]),
 							createBaseVNode("div", _hoisted_9$17, [_cache[7] || (_cache[7] = createBaseVNode("label", { for: "mr-import-strategy" }, "导入策略", -1)), createBaseVNode("div", _hoisted_10$15, [withDirectives(createBaseVNode("select", {
@@ -55320,7 +55409,7 @@ var ImportExcelModal_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/meta-rules/ClassMappingTable.vue?vue&type=script&setup=true&lang.ts
+// src/views/meta-rules/ClassMappingTable.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$22 = { class: "mr-toolbar" };
 var _hoisted_2$22 = { class: "mr-search" };
 var _hoisted_3$21 = { class: "card-note" };
@@ -55356,10 +55445,10 @@ var _hoisted_29$6 = { class: "mr-field" };
 var _hoisted_30$6 = { class: "mr-field" };
 var _hoisted_31$6 = { class: "mr-field" };
 var _hoisted_32$5 = { class: "mr-field" };
-var _hoisted_33$4 = { class: "data-table" };
-var _hoisted_34$3 = { class: "cell-mono" };
-var _hoisted_35$3 = { class: "cell-mono" };
-var _hoisted_36$3 = { class: "cell-muted" };
+var _hoisted_33$5 = { class: "data-table" };
+var _hoisted_34$4 = { class: "cell-mono" };
+var _hoisted_35$4 = { class: "cell-mono" };
+var _hoisted_36$4 = { class: "cell-muted" };
 var _hoisted_37$2 = { class: "col-act" };
 var _hoisted_38$2 = { class: "mr-actions" };
 var _hoisted_39$2 = ["onClick"];
@@ -55374,7 +55463,7 @@ var _hoisted_44$2 = { class: "mr-pager" };
 var _hoisted_45$2 = { class: "card-note" };
 var _hoisted_46$1 = ["disabled"];
 var _hoisted_47$1 = ["disabled"];
-// tools/deploy-dash/web-vue/src/views/meta-rules/ClassMappingTable.vue
+// src/views/meta-rules/ClassMappingTable.vue
 var ClassMappingTable_default = /* @__PURE__ */ defineComponent({
 	__name: "ClassMappingTable",
 	setup(__props) {
@@ -55620,7 +55709,7 @@ var ClassMappingTable_default = /* @__PURE__ */ defineComponent({
 								onClick: _cache[13] || (_cache[13] = ($event) => editingAttrFor.value = "")
 							}, "取消")
 						], 32)) : createCommentVNode("", true),
-						createBaseVNode("table", _hoisted_33$4, [_cache[30] || (_cache[30] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+						createBaseVNode("table", _hoisted_33$5, [_cache[30] || (_cache[30] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
 							createBaseVNode("th", null, "内部属性"),
 							createBaseVNode("th", null, "内部中文名"),
 							createBaseVNode("th", null, "数据中心属性"),
@@ -55629,11 +55718,11 @@ var ClassMappingTable_default = /* @__PURE__ */ defineComponent({
 							createBaseVNode("th")
 						])], -1)), createBaseVNode("tbody", null, [(openBlock(true), createElementBlock(Fragment, null, renderList(item.attributes, (a) => {
 							return openBlock(), createElementBlock("tr", { key: a.internalAttrCode }, [
-								createBaseVNode("td", _hoisted_34$3, toDisplayString(a.internalAttrCode), 1),
+								createBaseVNode("td", _hoisted_34$4, toDisplayString(a.internalAttrCode), 1),
 								createBaseVNode("td", null, toDisplayString(a.internalAttrName || "—"), 1),
-								createBaseVNode("td", _hoisted_35$3, toDisplayString(a.datacenterAttrCode), 1),
+								createBaseVNode("td", _hoisted_35$4, toDisplayString(a.datacenterAttrCode), 1),
 								createBaseVNode("td", null, toDisplayString(a.datacenterAttrName || "—"), 1),
-								createBaseVNode("td", _hoisted_36$3, toDisplayString(a.sheetName || "—"), 1),
+								createBaseVNode("td", _hoisted_36$4, toDisplayString(a.sheetName || "—"), 1),
 								createBaseVNode("td", _hoisted_37$2, [createBaseVNode("span", _hoisted_38$2, [createBaseVNode("button", {
 									type: "button",
 									class: "btn-sm ghost",
@@ -55671,48 +55760,58 @@ var ClassMappingTable_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/meta-rules/DqMaterialTable.vue?vue&type=script&setup=true&lang.ts
-var _hoisted_1$21 = { class: "mr-toolbar" };
-var _hoisted_2$21 = { class: "mr-search" };
-var _hoisted_3$20 = { class: "card-note" };
+// src/views/meta-rules/DqMaterialTable.vue?vue&type=script&setup=true&lang.ts
+var _hoisted_1$21 = {
+	key: 0,
+	class: "db-banner warn",
+	role: "status"
+};
+var _hoisted_2$21 = { class: "mr-toolbar" };
+var _hoisted_3$20 = { class: "mr-search" };
 var _hoisted_4$19 = ["disabled"];
-var _hoisted_5$17 = { class: "mr-field" };
-var _hoisted_6$17 = { class: "mr-field mr-bar-grow" };
-var _hoisted_7$17 = { class: "mr-field" };
-var _hoisted_8$17 = { class: "mr-field mr-bar-grow" };
-var _hoisted_9$15 = { class: "mr-field" };
-var _hoisted_10$13 = { class: "mr-field" };
+var _hoisted_5$17 = ["disabled"];
+var _hoisted_6$17 = { class: "card-note" };
+var _hoisted_7$17 = ["disabled"];
+var _hoisted_8$17 = { class: "mr-field" };
+var _hoisted_9$15 = ["readonly"];
+var _hoisted_10$13 = { class: "mr-field mr-bar-grow" };
 var _hoisted_11$12 = { class: "mr-field" };
 var _hoisted_12$11 = { class: "mr-field mr-bar-grow" };
 var _hoisted_13$10 = { class: "mr-field" };
-var _hoisted_14$10 = { class: "mr-field mr-bar-grow" };
-var _hoisted_15$9 = {
+var _hoisted_14$10 = { class: "mr-field" };
+var _hoisted_15$9 = { class: "mr-field" };
+var _hoisted_16$9 = { class: "mr-field mr-bar-grow" };
+var _hoisted_17$9 = { class: "mr-field" };
+var _hoisted_18$8 = { class: "mr-field mr-bar-grow" };
+var _hoisted_19$7 = {
 	class: "mr-inline-check",
 	for: "mr-dq-enabled"
 };
-var _hoisted_16$9 = { class: "table-scroll" };
-var _hoisted_17$9 = { class: "data-table" };
-var _hoisted_18$8 = { id: "mr-dq-tbody" };
-var _hoisted_19$7 = ["data-item"];
-var _hoisted_20$6 = { class: "cell-mono" };
-var _hoisted_21$6 = { class: "cell-mono" };
-var _hoisted_22$5 = { class: "cell-mono" };
-var _hoisted_23$5 = { class: "cell-mono" };
-var _hoisted_24$5 = { class: "col-act" };
-var _hoisted_25$5 = { class: "mr-actions" };
-var _hoisted_26$5 = ["onClick"];
-var _hoisted_27$5 = ["onClick"];
-var _hoisted_28$5 = { key: 0 };
-var _hoisted_29$5 = { class: "mr-pager" };
-var _hoisted_30$5 = { class: "card-note" };
-var _hoisted_31$5 = ["disabled"];
-var _hoisted_32$4 = ["disabled"];
-// tools/deploy-dash/web-vue/src/views/meta-rules/DqMaterialTable.vue
+var _hoisted_20$6 = { class: "table-scroll" };
+var _hoisted_21$6 = { class: "data-table" };
+var _hoisted_22$5 = { id: "mr-dq-tbody" };
+var _hoisted_23$5 = ["data-item"];
+var _hoisted_24$5 = { class: "cell-mono" };
+var _hoisted_25$5 = { class: "cell-mono" };
+var _hoisted_26$5 = { class: "cell-mono" };
+var _hoisted_27$5 = { class: "cell-mono" };
+var _hoisted_28$5 = { class: "col-act" };
+var _hoisted_29$5 = { class: "mr-actions" };
+var _hoisted_30$5 = ["onClick"];
+var _hoisted_31$5 = ["onClick"];
+var _hoisted_32$4 = { key: 0 };
+var _hoisted_33$4 = { class: "mr-pager" };
+var _hoisted_34$3 = { class: "card-note" };
+var _hoisted_35$3 = ["disabled"];
+var _hoisted_36$3 = ["disabled"];
+// src/views/meta-rules/DqMaterialTable.vue
 var DqMaterialTable_default = /* @__PURE__ */ defineComponent({
 	__name: "DqMaterialTable",
 	setup(__props) {
+		const ui = useUiStore();
 		const store = useMetaRulesStore();
 		const editing = /* @__PURE__ */ ref(false);
+		const editMode = /* @__PURE__ */ ref("add");
 		watch(() => store.selectedSetId, () => {
 			editing.value = false;
 		});
@@ -55727,11 +55826,13 @@ var DqMaterialTable_default = /* @__PURE__ */ defineComponent({
 			unitEn: "",
 			count: "",
 			level: "",
+			sortOrder: void 0,
 			enabled: true
 		});
 		const totalPages = computed$2(() => Math.max(1, Math.ceil((store.dqTotal || 0) / store.dqLimit)));
 		function openAdd() {
 			editing.value = true;
+			editMode.value = "add";
 			dqForm.itemId = `dq-m-${Date.now().toString(36)}`;
 			dqForm.catrName = "";
 			dqForm.standerNum = "";
@@ -55742,10 +55843,12 @@ var DqMaterialTable_default = /* @__PURE__ */ defineComponent({
 			dqForm.unitEn = "";
 			dqForm.count = "";
 			dqForm.level = "QA2";
+			dqForm.sortOrder = void 0;
 			dqForm.enabled = true;
 		}
 		function openEdit(r) {
 			editing.value = true;
+			editMode.value = "edit";
 			dqForm.itemId = r.itemId;
 			dqForm.catrName = r.catrName;
 			dqForm.standerNum = r.standerNum || "";
@@ -55756,12 +55859,17 @@ var DqMaterialTable_default = /* @__PURE__ */ defineComponent({
 			dqForm.unitEn = r.unitEn || "";
 			dqForm.count = r.count || "";
 			dqForm.level = r.level || "";
+			dqForm.sortOrder = r.sortOrder;
 			dqForm.enabled = r.enabled;
 		}
 		async function saveDq() {
 			const itemId = dqForm.itemId.trim();
 			const catrName = dqForm.catrName.trim();
 			if (!itemId || !catrName) return;
+			if (editMode.value === "add" && store.dqMaterials.some((r) => r.itemId === itemId)) {
+				ui.toast(`条目 ID「${itemId}」已存在，请更换 ID 或编辑原条目`, "warn");
+				return;
+			}
 			if (await store.upsertDqMaterial(itemId, {
 				catrName,
 				standerNum: dqForm.standerNum.trim() || null,
@@ -55772,100 +55880,105 @@ var DqMaterialTable_default = /* @__PURE__ */ defineComponent({
 				unitEn: dqForm.unitEn.trim() || null,
 				count: dqForm.count.trim() || null,
 				level: dqForm.level.trim() || null,
+				...dqForm.sortOrder !== void 0 ? { sortOrder: dqForm.sortOrder } : {},
 				enabled: dqForm.enabled
 			})) editing.value = false;
 		}
 		return (_ctx, _cache) => {
 			return openBlock(), createElementBlock("div", null, [
-				createBaseVNode("div", _hoisted_1$21, [
-					createBaseVNode("div", _hoisted_2$21, [withDirectives(createBaseVNode("input", {
+				!unref(store).dqSupported ? (openBlock(), createElementBlock("div", _hoisted_1$21, toDisplayString(unref(store).dqUnsupportedReason || "当前站点 rs-server 尚未升级，暂不支持电气大宗材料规则管理"), 1)) : createCommentVNode("", true),
+				createBaseVNode("div", _hoisted_2$21, [
+					createBaseVNode("div", _hoisted_3$20, [withDirectives(createBaseVNode("input", {
 						id: "mr-dq-search",
 						"onUpdate:modelValue": _cache[0] || (_cache[0] = ($event) => unref(store).dqQuery = $event),
 						type: "search",
+						disabled: !unref(store).dqSupported,
 						placeholder: "搜索元件等级 / 物项码 / 名称 / 质保等级…",
-						onKeyup: _cache[1] || (_cache[1] = withKeys(($event) => unref(store).loadDqMaterials(1), ["enter"]))
-					}, null, 544), [[vModelText, unref(store).dqQuery]])]),
+						onKeyup: _cache[1] || (_cache[1] = withKeys(($event) => unref(store).searchDqMaterials(), ["enter"]))
+					}, null, 40, _hoisted_4$19), [[vModelText, unref(store).dqQuery]])]),
 					createBaseVNode("button", {
 						id: "btn-mr-dq-search",
 						type: "button",
 						class: "btn-sm",
-						onClick: _cache[2] || (_cache[2] = ($event) => unref(store).loadDqMaterials(1))
-					}, "查询"),
-					createBaseVNode("span", _hoisted_3$20, "共 " + toDisplayString(unref(store).dqTotal) + " 条", 1),
+						disabled: !unref(store).dqSupported,
+						onClick: _cache[2] || (_cache[2] = ($event) => unref(store).searchDqMaterials())
+					}, "查询", 8, _hoisted_5$17),
+					createBaseVNode("span", _hoisted_6$17, "共 " + toDisplayString(unref(store).dqTotal) + " 条", 1),
 					_cache[17] || (_cache[17] = createBaseVNode("div", { class: "db-spacer" }, null, -1)),
 					createBaseVNode("button", {
 						id: "btn-mr-add-dq",
 						type: "button",
 						class: "btn-sm primary",
-						disabled: !unref(store).selectedSetId,
+						disabled: !unref(store).selectedSetId || !unref(store).dqSupported,
 						onClick: openAdd
-					}, "+ 新增电气材料", 8, _hoisted_4$19)
+					}, "+ 新增电气材料", 8, _hoisted_7$17)
 				]),
 				editing.value ? (openBlock(), createElementBlock("form", {
-					key: 0,
+					key: 1,
 					id: "mr-dq-form",
 					class: "mr-form",
 					onSubmit: withModifiers(saveDq, ["prevent"])
 				}, [
-					createBaseVNode("div", _hoisted_5$17, [_cache[18] || (_cache[18] = createBaseVNode("label", { for: "mr-dq-item-id" }, "条目 ID", -1)), withDirectives(createBaseVNode("input", {
+					createBaseVNode("div", _hoisted_8$17, [_cache[18] || (_cache[18] = createBaseVNode("label", { for: "mr-dq-item-id" }, "条目 ID", -1)), withDirectives(createBaseVNode("input", {
 						id: "mr-dq-item-id",
 						"onUpdate:modelValue": _cache[3] || (_cache[3] = ($event) => dqForm.itemId = $event),
 						type: "text",
+						readonly: editMode.value === "edit",
 						required: ""
-					}, null, 512), [[vModelText, dqForm.itemId]])]),
-					createBaseVNode("div", _hoisted_6$17, [_cache[19] || (_cache[19] = createBaseVNode("label", { for: "mr-dq-catr" }, "元件等级名称 (CATR/SPRE)", -1)), withDirectives(createBaseVNode("input", {
+					}, null, 8, _hoisted_9$15), [[vModelText, dqForm.itemId]])]),
+					createBaseVNode("div", _hoisted_10$13, [_cache[19] || (_cache[19] = createBaseVNode("label", { for: "mr-dq-catr" }, "元件等级名称 (CATR/SPRE)", -1)), withDirectives(createBaseVNode("input", {
 						id: "mr-dq-catr",
 						"onUpdate:modelValue": _cache[4] || (_cache[4] = ($event) => dqForm.catrName = $event),
 						type: "text",
 						placeholder: "/ACP1000-LS-1-2",
 						required: ""
 					}, null, 512), [[vModelText, dqForm.catrName]])]),
-					createBaseVNode("div", _hoisted_7$17, [_cache[20] || (_cache[20] = createBaseVNode("label", { for: "mr-dq-code" }, "物项代码", -1)), withDirectives(createBaseVNode("input", {
+					createBaseVNode("div", _hoisted_11$12, [_cache[20] || (_cache[20] = createBaseVNode("label", { for: "mr-dq-code" }, "物项代码", -1)), withDirectives(createBaseVNode("input", {
 						id: "mr-dq-code",
 						"onUpdate:modelValue": _cache[5] || (_cache[5] = ($event) => dqForm.code = $event),
 						type: "text",
 						placeholder: "CFL00005"
 					}, null, 512), [[vModelText, dqForm.code]])]),
-					createBaseVNode("div", _hoisted_8$17, [_cache[21] || (_cache[21] = createBaseVNode("label", { for: "mr-dq-name" }, "名称", -1)), withDirectives(createBaseVNode("input", {
+					createBaseVNode("div", _hoisted_12$11, [_cache[21] || (_cache[21] = createBaseVNode("label", { for: "mr-dq-name" }, "名称", -1)), withDirectives(createBaseVNode("input", {
 						id: "mr-dq-name",
 						"onUpdate:modelValue": _cache[6] || (_cache[6] = ($event) => dqForm.name = $event),
 						type: "text"
 					}, null, 512), [[vModelText, dqForm.name]])]),
-					createBaseVNode("div", _hoisted_9$15, [_cache[22] || (_cache[22] = createBaseVNode("label", { for: "mr-dq-std" }, "标准号", -1)), withDirectives(createBaseVNode("input", {
+					createBaseVNode("div", _hoisted_13$10, [_cache[22] || (_cache[22] = createBaseVNode("label", { for: "mr-dq-std" }, "标准号", -1)), withDirectives(createBaseVNode("input", {
 						id: "mr-dq-std",
 						"onUpdate:modelValue": _cache[7] || (_cache[7] = ($event) => dqForm.standerNum = $event),
 						type: "text"
 					}, null, 512), [[vModelText, dqForm.standerNum]])]),
-					createBaseVNode("div", _hoisted_10$13, [_cache[23] || (_cache[23] = createBaseVNode("label", { for: "mr-dq-unit" }, "单位 / UNIT", -1)), withDirectives(createBaseVNode("input", {
+					createBaseVNode("div", _hoisted_14$10, [_cache[23] || (_cache[23] = createBaseVNode("label", { for: "mr-dq-unit" }, "单位 / UNIT", -1)), withDirectives(createBaseVNode("input", {
 						id: "mr-dq-unit",
 						"onUpdate:modelValue": _cache[8] || (_cache[8] = ($event) => dqForm.unit = $event),
 						type: "text",
 						placeholder: "套"
 					}, null, 512), [[vModelText, dqForm.unit]])]),
-					createBaseVNode("div", _hoisted_11$12, [_cache[24] || (_cache[24] = createBaseVNode("label", { for: "mr-dq-unit-en" }, "UNIT(英)", -1)), withDirectives(createBaseVNode("input", {
+					createBaseVNode("div", _hoisted_15$9, [_cache[24] || (_cache[24] = createBaseVNode("label", { for: "mr-dq-unit-en" }, "UNIT(英)", -1)), withDirectives(createBaseVNode("input", {
 						id: "mr-dq-unit-en",
 						"onUpdate:modelValue": _cache[9] || (_cache[9] = ($event) => dqForm.unitEn = $event),
 						type: "text",
 						placeholder: "Set"
 					}, null, 512), [[vModelText, dqForm.unitEn]])]),
-					createBaseVNode("div", _hoisted_12$11, [_cache[25] || (_cache[25] = createBaseVNode("label", { for: "mr-dq-count" }, "数量 / 表达式", -1)), withDirectives(createBaseVNode("input", {
+					createBaseVNode("div", _hoisted_16$9, [_cache[25] || (_cache[25] = createBaseVNode("label", { for: "mr-dq-count" }, "数量 / 表达式", -1)), withDirectives(createBaseVNode("input", {
 						id: "mr-dq-count",
 						"onUpdate:modelValue": _cache[10] || (_cache[10] = ($event) => dqForm.count = $event),
 						type: "text",
 						placeholder: "2 或 RPRO TLEN /450"
 					}, null, 512), [[vModelText, dqForm.count]])]),
-					createBaseVNode("div", _hoisted_13$10, [_cache[26] || (_cache[26] = createBaseVNode("label", { for: "mr-dq-level" }, "质保等级", -1)), withDirectives(createBaseVNode("input", {
+					createBaseVNode("div", _hoisted_17$9, [_cache[26] || (_cache[26] = createBaseVNode("label", { for: "mr-dq-level" }, "质保等级", -1)), withDirectives(createBaseVNode("input", {
 						id: "mr-dq-level",
 						"onUpdate:modelValue": _cache[11] || (_cache[11] = ($event) => dqForm.level = $event),
 						type: "text",
 						placeholder: "QA2"
 					}, null, 512), [[vModelText, dqForm.level]])]),
-					createBaseVNode("div", _hoisted_14$10, [_cache[27] || (_cache[27] = createBaseVNode("label", { for: "mr-dq-desc" }, "DESIGNATION", -1)), withDirectives(createBaseVNode("input", {
+					createBaseVNode("div", _hoisted_18$8, [_cache[27] || (_cache[27] = createBaseVNode("label", { for: "mr-dq-desc" }, "DESIGNATION", -1)), withDirectives(createBaseVNode("input", {
 						id: "mr-dq-desc",
 						"onUpdate:modelValue": _cache[12] || (_cache[12] = ($event) => dqForm.desc = $event),
 						type: "text"
 					}, null, 512), [[vModelText, dqForm.desc]])]),
-					createBaseVNode("label", _hoisted_15$9, [withDirectives(createBaseVNode("input", {
+					createBaseVNode("label", _hoisted_19$7, [withDirectives(createBaseVNode("input", {
 						id: "mr-dq-enabled",
 						"onUpdate:modelValue": _cache[13] || (_cache[13] = ($event) => dqForm.enabled = $event),
 						type: "checkbox"
@@ -55882,7 +55995,7 @@ var DqMaterialTable_default = /* @__PURE__ */ defineComponent({
 						onClick: _cache[14] || (_cache[14] = ($event) => editing.value = false)
 					}, "取消")
 				], 32)) : createCommentVNode("", true),
-				createBaseVNode("div", _hoisted_16$9, [createBaseVNode("table", _hoisted_17$9, [_cache[31] || (_cache[31] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+				createBaseVNode("div", _hoisted_20$6, [createBaseVNode("table", _hoisted_21$6, [_cache[31] || (_cache[31] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
 					createBaseVNode("th", null, "ID"),
 					createBaseVNode("th", null, "元件等级名称"),
 					createBaseVNode("th", null, "物项代码"),
@@ -55891,54 +56004,54 @@ var DqMaterialTable_default = /* @__PURE__ */ defineComponent({
 					createBaseVNode("th", null, "单位"),
 					createBaseVNode("th", null, "质保"),
 					createBaseVNode("th")
-				])], -1)), createBaseVNode("tbody", _hoisted_18$8, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(store).dqMaterials, (r) => {
+				])], -1)), createBaseVNode("tbody", _hoisted_22$5, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(store).dqMaterials, (r) => {
 					return openBlock(), createElementBlock("tr", {
 						key: r.itemId,
 						"data-item": r.itemId
 					}, [
-						createBaseVNode("td", _hoisted_20$6, toDisplayString(r.itemId), 1),
-						createBaseVNode("td", _hoisted_21$6, toDisplayString(r.catrName), 1),
-						createBaseVNode("td", _hoisted_22$5, toDisplayString(r.code || "（空）"), 1),
+						createBaseVNode("td", _hoisted_24$5, toDisplayString(r.itemId), 1),
+						createBaseVNode("td", _hoisted_25$5, toDisplayString(r.catrName), 1),
+						createBaseVNode("td", _hoisted_26$5, toDisplayString(r.code || "（空）"), 1),
 						createBaseVNode("td", null, toDisplayString(r.name || r.desc || "-"), 1),
-						createBaseVNode("td", _hoisted_23$5, toDisplayString(r.count || "-"), 1),
+						createBaseVNode("td", _hoisted_27$5, toDisplayString(r.count || "-"), 1),
 						createBaseVNode("td", null, toDisplayString(r.unit || r.unitEn || "-"), 1),
-						createBaseVNode("td", null, [createBaseVNode("span", { class: normalizeClass(["chip", { ok: r.enabled }]) }, toDisplayString(r.level || (r.enabled ? "启用" : "停用")), 3)]),
-						createBaseVNode("td", _hoisted_24$5, [createBaseVNode("span", _hoisted_25$5, [createBaseVNode("button", {
+						createBaseVNode("td", null, [createBaseVNode("span", { class: normalizeClass(["chip", { ok: r.enabled }]) }, toDisplayString(r.level ? r.enabled ? r.level : `${r.level} · 停用` : r.enabled ? "启用" : "停用"), 3)]),
+						createBaseVNode("td", _hoisted_28$5, [createBaseVNode("span", _hoisted_29$5, [createBaseVNode("button", {
 							type: "button",
 							class: "btn-sm ghost",
 							onClick: ($event) => openEdit(r)
-						}, "编辑", 8, _hoisted_26$5), createBaseVNode("button", {
+						}, "编辑", 8, _hoisted_30$5), createBaseVNode("button", {
 							type: "button",
 							class: "btn-sm danger",
 							onClick: ($event) => unref(store).deleteDqMaterial(r.itemId)
-						}, "删除", 8, _hoisted_27$5)])])
-					], 8, _hoisted_19$7);
-				}), 128)), !unref(store).dqMaterials.length ? (openBlock(), createElementBlock("tr", _hoisted_28$5, [..._cache[30] || (_cache[30] = [createBaseVNode("td", {
+						}, "删除", 8, _hoisted_31$5)])])
+					], 8, _hoisted_23$5);
+				}), 128)), !unref(store).dqMaterials.length ? (openBlock(), createElementBlock("tr", _hoisted_32$4, [..._cache[30] || (_cache[30] = [createBaseVNode("td", {
 					colspan: "8",
 					class: "empty-cell"
 				}, "暂无电气大宗材料规则", -1)])])) : createCommentVNode("", true)])])]),
-				createBaseVNode("div", _hoisted_29$5, [
-					createBaseVNode("span", _hoisted_30$5, "第 " + toDisplayString(unref(store).dqPage) + " / " + toDisplayString(totalPages.value) + " 页", 1),
+				createBaseVNode("div", _hoisted_33$4, [
+					createBaseVNode("span", _hoisted_34$3, "第 " + toDisplayString(unref(store).dqPage) + " / " + toDisplayString(totalPages.value) + " 页", 1),
 					createBaseVNode("button", {
 						id: "btn-mr-dq-prev",
 						type: "button",
 						class: "btn-sm",
 						disabled: unref(store).dqPage <= 1,
 						onClick: _cache[15] || (_cache[15] = ($event) => unref(store).loadDqMaterials(unref(store).dqPage - 1))
-					}, "上一页", 8, _hoisted_31$5),
+					}, "上一页", 8, _hoisted_35$3),
 					createBaseVNode("button", {
 						id: "btn-mr-dq-next",
 						type: "button",
 						class: "btn-sm",
 						disabled: unref(store).dqPage >= totalPages.value,
 						onClick: _cache[16] || (_cache[16] = ($event) => unref(store).loadDqMaterials(unref(store).dqPage + 1))
-					}, "下一页", 8, _hoisted_32$4)
+					}, "下一页", 8, _hoisted_36$3)
 				])
 			]);
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/meta-rules/NominalDiameterTable.vue?vue&type=script&setup=true&lang.ts
+// src/views/meta-rules/NominalDiameterTable.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$20 = { class: "mr-toolbar" };
 var _hoisted_2$20 = { class: "mr-search" };
 var _hoisted_3$19 = { class: "card-note" };
@@ -55959,7 +56072,7 @@ var _hoisted_14$9 = { class: "mr-actions" };
 var _hoisted_15$8 = ["onClick"];
 var _hoisted_16$8 = ["onClick"];
 var _hoisted_17$8 = { key: 0 };
-// tools/deploy-dash/web-vue/src/views/meta-rules/NominalDiameterTable.vue
+// src/views/meta-rules/NominalDiameterTable.vue
 var NominalDiameterTable_default = /* @__PURE__ */ defineComponent({
 	__name: "NominalDiameterTable",
 	setup(__props) {
@@ -56076,7 +56189,7 @@ var NominalDiameterTable_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/meta-rules/RevisionDrawer.vue?vue&type=script&setup=true&lang.ts
+// src/views/meta-rules/RevisionDrawer.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$19 = {
 	key: 0,
 	id: "mr-revisions-drawer",
@@ -56094,7 +56207,7 @@ var _hoisted_9$13 = { class: "cell-muted" };
 var _hoisted_10$11 = { class: "col-act" };
 var _hoisted_11$10 = ["disabled", "onClick"];
 var _hoisted_12$9 = { key: 0 };
-// tools/deploy-dash/web-vue/src/views/meta-rules/RevisionDrawer.vue
+// src/views/meta-rules/RevisionDrawer.vue
 var RevisionDrawer_default = /* @__PURE__ */ defineComponent({
 	__name: "RevisionDrawer",
 	setup(__props) {
@@ -56133,7 +56246,7 @@ var RevisionDrawer_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/meta-rules/RuleSetBar.vue?vue&type=script&setup=true&lang.ts
+// src/views/meta-rules/RuleSetBar.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$18 = { class: "mr-bar" };
 var _hoisted_2$18 = { class: "mr-field mr-bar-grow" };
 var _hoisted_3$17 = { class: "select-wrap" };
@@ -56151,7 +56264,7 @@ var _hoisted_11$9 = { class: "mr-field mr-bar-grow" };
 var _hoisted_12$8 = { class: "mr-field" };
 var _hoisted_13$8 = { class: "select-wrap" };
 var _hoisted_14$8 = ["value"];
-// tools/deploy-dash/web-vue/src/views/meta-rules/RuleSetBar.vue
+// src/views/meta-rules/RuleSetBar.vue
 var RuleSetBar_default = /* @__PURE__ */ defineComponent({
 	__name: "RuleSetBar",
 	setup(__props) {
@@ -56257,7 +56370,7 @@ var RuleSetBar_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/meta-rules/MetaRulesView.vue?vue&type=script&setup=true&lang.ts
+// src/views/meta-rules/MetaRulesView.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$17 = { class: "card-head" };
 var _hoisted_2$17 = { class: "card-head-left" };
 var _hoisted_3$16 = {
@@ -56281,7 +56394,7 @@ var _hoisted_10$9 = {
 	class: "db-banner bad",
 	role: "status"
 };
-// tools/deploy-dash/web-vue/src/views/meta-rules/MetaRulesView.vue
+// src/views/meta-rules/MetaRulesView.vue
 var MetaRulesView_default = /* @__PURE__ */ defineComponent({
 	__name: "MetaRulesView",
 	setup(__props) {
@@ -56298,19 +56411,19 @@ var MetaRulesView_default = /* @__PURE__ */ defineComponent({
 						id: "mr-tab-codebook",
 						type: "button",
 						class: normalizeClass(["seg-btn", { active: unref(store).activeTab === "codebook" }]),
-						onClick: _cache[0] || (_cache[0] = ($event) => unref(store).activeTab = "codebook")
+						onClick: _cache[0] || (_cache[0] = ($event) => unref(store).selectTab("codebook"))
 					}, "密码本类目与属性", 2),
 					createBaseVNode("button", {
 						id: "mr-tab-dn",
 						type: "button",
 						class: normalizeClass(["seg-btn", { active: unref(store).activeTab === "dn" }]),
-						onClick: _cache[1] || (_cache[1] = ($event) => unref(store).activeTab = "dn")
+						onClick: _cache[1] || (_cache[1] = ($event) => unref(store).selectTab("dn"))
 					}, "公称直径对照", 2),
 					createBaseVNode("button", {
 						id: "mr-tab-dq",
 						type: "button",
 						class: normalizeClass(["seg-btn", { active: unref(store).activeTab === "dq" }]),
-						onClick: _cache[2] || (_cache[2] = ($event) => unref(store).activeTab = "dq")
+						onClick: _cache[2] || (_cache[2] = ($event) => unref(store).selectTab("dq"))
 					}, "电气大宗材料", 2)
 				])]), createBaseVNode("div", _hoisted_4$15, [
 					createBaseVNode("button", {
@@ -56331,7 +56444,7 @@ var MetaRulesView_default = /* @__PURE__ */ defineComponent({
 						id: "btn-mr-import-dq",
 						type: "button",
 						class: "btn-sm",
-						disabled: !unref(store).selectedSetId,
+						disabled: !unref(store).selectedSetId || !unref(store).dqSupported,
 						onClick: _cache[5] || (_cache[5] = ($event) => unref(store).openImport("dq"))
 					}, "导入电气材料…", 8, _hoisted_7$13),
 					createBaseVNode("button", {
@@ -56371,7 +56484,7 @@ var MetaRulesView_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/domain/queue.js
+// src/domain/queue.js
 function qPct(done, total) {
 	if (!(typeof total === "number" && total > 0) || !(typeof done === "number" && done >= 0)) return null;
 	return Math.min(100, Math.floor(done * 100 / total));
@@ -56674,7 +56787,7 @@ function qTookLabel(ms) {
 	if (!(typeof ms === "number" && isFinite(ms) && ms >= 0)) return "";
 	return ms < 6e4 ? (ms / 1e3).toFixed(1) + " s" : qClock(ms);
 }
-// tools/deploy-dash/web-vue/src/components/common/FlagText.vue
+// src/components/common/FlagText.vue
 var FlagText_default = /* @__PURE__ */ defineComponent({
 	__name: "FlagText",
 	props: {
@@ -56693,11 +56806,11 @@ var FlagText_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/components/common/SparkLine.vue?vue&type=script&setup=true&lang.ts
+// src/components/common/SparkLine.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$16 = ["viewBox"];
 var _hoisted_2$16 = ["d"];
 var _hoisted_3$15 = ["d"];
-// tools/deploy-dash/web-vue/src/components/common/SparkLine.vue
+// src/components/common/SparkLine.vue
 var SparkLine_default = /* @__PURE__ */ defineComponent({
 	__name: "SparkLine",
 	props: {
@@ -56732,7 +56845,7 @@ var SparkLine_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/components/common/TickCells.vue
+// src/components/common/TickCells.vue
 var TickCells_default = /* @__PURE__ */ defineComponent({
 	__name: "TickCells",
 	props: { pick: { type: Function } },
@@ -56751,7 +56864,7 @@ var TickCells_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/components/pops/FailListPop.vue?vue&type=script&setup=true&lang.ts
+// src/components/pops/FailListPop.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$15 = { class: "pop-title" };
 var _hoisted_2$15 = { class: "pop-row-text" };
 var _hoisted_3$14 = { class: "pop-row-sub" };
@@ -56759,7 +56872,7 @@ var _hoisted_4$14 = {
 	key: 0,
 	class: "pop-sep"
 };
-// tools/deploy-dash/web-vue/src/components/pops/FailListPop.vue
+// src/components/pops/FailListPop.vue
 var FailListPop_default = /* @__PURE__ */ defineComponent({
 	__name: "FailListPop",
 	setup(__props) {
@@ -56810,7 +56923,7 @@ var FailListPop_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/overview/KpiCardsGrid.vue?vue&type=script&setup=true&lang.ts
+// src/views/overview/KpiCardsGrid.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$14 = {
 	id: "kpi-grid",
 	class: "kpi-grid"
@@ -56859,7 +56972,7 @@ var _hoisted_33$3 = ["data-tip"];
 var _hoisted_34$2 = { class: "kpi-foot" };
 var _hoisted_35$2 = { id: "kpi-mem-f1" };
 var _hoisted_36$2 = { id: "kpi-mem-f2" };
-// tools/deploy-dash/web-vue/src/views/overview/KpiCardsGrid.vue
+// src/views/overview/KpiCardsGrid.vue
 var KpiCardsGrid_default = /* @__PURE__ */ defineComponent({
 	__name: "KpiCardsGrid",
 	setup(__props) {
@@ -57271,7 +57384,7 @@ var KpiCardsGrid_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/overview/LogCard.vue?vue&type=script&setup=true&lang.ts
+// src/views/overview/LogCard.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$13 = { class: "card-head" };
 var _hoisted_2$13 = { class: "log-left" };
 var _hoisted_3$12 = {
@@ -57312,7 +57425,7 @@ var _hoisted_16$6 = {
 var _hoisted_17$6 = { class: "lv" };
 var _hoisted_18$6 = { class: "x" };
 var _hoisted_19$5 = { key: 0 };
-// tools/deploy-dash/web-vue/src/views/overview/LogCard.vue
+// src/views/overview/LogCard.vue
 var LogCard_default = /* @__PURE__ */ defineComponent({
 	__name: "LogCard",
 	setup(__props) {
@@ -57470,7 +57583,7 @@ var LogCard_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/overview/RoomSummaryCard.vue?vue&type=script&setup=true&lang.ts
+// src/views/overview/RoomSummaryCard.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$12 = {
 	id: "room-card",
 	class: "panel-card",
@@ -57490,7 +57603,7 @@ var _hoisted_9$8 = {
 	id: "room-phase",
 	class: "room-sub"
 };
-// tools/deploy-dash/web-vue/src/views/overview/RoomSummaryCard.vue
+// src/views/overview/RoomSummaryCard.vue
 var RoomSummaryCard_default = /* @__PURE__ */ defineComponent({
 	__name: "RoomSummaryCard",
 	setup(__props) {
@@ -57578,7 +57691,7 @@ var RoomSummaryCard_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/components/pops/ServiceRowMenu.vue?vue&type=script&setup=true&lang.ts
+// src/components/pops/ServiceRowMenu.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$11 = ["data-svc"];
 var _hoisted_2$11 = [
 	"aria-disabled",
@@ -57611,7 +57724,7 @@ var _hoisted_8$9 = [
 	"data-tip",
 	"data-svc"
 ];
-// tools/deploy-dash/web-vue/src/components/pops/ServiceRowMenu.vue
+// src/components/pops/ServiceRowMenu.vue
 var ServiceRowMenu_default = /* @__PURE__ */ defineComponent({
 	__name: "ServiceRowMenu",
 	props: { name: {} },
@@ -57757,7 +57870,7 @@ var ServiceRowMenu_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/overview/ServiceVersionCell.vue?vue&type=script&setup=true&lang.ts
+// src/views/overview/ServiceVersionCell.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$10 = { class: "ver" };
 var _hoisted_2$10 = { class: "ver-line" };
 var _hoisted_3$9 = ["tabindex", "data-tip"];
@@ -57786,7 +57899,7 @@ var _hoisted_8$8 = {
 	key: 1,
 	class: "ver-sub"
 };
-// tools/deploy-dash/web-vue/src/views/overview/ServiceVersionCell.vue
+// src/views/overview/ServiceVersionCell.vue
 var ServiceVersionCell_default = /* @__PURE__ */ defineComponent({
 	__name: "ServiceVersionCell",
 	props: { s: {} },
@@ -57947,7 +58060,7 @@ var ServiceVersionCell_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/overview/ServiceRow.vue?vue&type=script&setup=true&lang.ts
+// src/views/overview/ServiceRow.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$9 = ["data-svc"];
 var _hoisted_2$9 = { class: "col-svc" };
 var _hoisted_3$8 = { class: "svc-name" };
@@ -58035,7 +58148,7 @@ var _hoisted_44$1 = [
 	"data-tip"
 ];
 var _hoisted_45$1 = ["data-svc", "aria-label"];
-// tools/deploy-dash/web-vue/src/views/overview/ServiceRow.vue
+// src/views/overview/ServiceRow.vue
 var ServiceRow_default = /* @__PURE__ */ defineComponent({
 	__name: "ServiceRow",
 	props: {
@@ -58300,7 +58413,7 @@ var ServiceRow_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/overview/ServicesCard.vue?vue&type=script&setup=true&lang.ts
+// src/views/overview/ServicesCard.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$8 = {
 	id: "services-card",
 	class: "panel-card",
@@ -58333,7 +58446,7 @@ var _hoisted_15$4 = { class: "svc-table" };
 var _hoisted_16$4 = { id: "services-tbody" };
 var _hoisted_17$4 = { key: 1 };
 var _hoisted_18$4 = { key: 1 };
-// tools/deploy-dash/web-vue/src/views/overview/ServicesCard.vue
+// src/views/overview/ServicesCard.vue
 var ServicesCard_default = /* @__PURE__ */ defineComponent({
 	__name: "ServicesCard",
 	setup(__props) {
@@ -58473,7 +58586,7 @@ var ServicesCard_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/overview/OverviewView.vue
+// src/views/overview/OverviewView.vue
 var OverviewView_default = /* @__PURE__ */ defineComponent({
 	__name: "OverviewView",
 	setup(__props) {
@@ -58491,7 +58604,7 @@ var OverviewView_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/project/ProjectBrowse.vue?vue&type=script&setup=true&lang.ts
+// src/views/project/ProjectBrowse.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$7 = { class: "card-head" };
 var _hoisted_2$7 = { class: "card-head-left" };
 var _hoisted_3$6 = {
@@ -58548,7 +58661,7 @@ var _hoisted_28$2 = { class: "table-scroll short" };
 var _hoisted_29$2 = { class: "data-table proj-attrs" };
 var _hoisted_30$2 = { class: "cell-mono" };
 var _hoisted_31$2 = { key: 0 };
-// tools/deploy-dash/web-vue/src/views/project/ProjectBrowse.vue
+// src/views/project/ProjectBrowse.vue
 var ProjectBrowse_default = /* @__PURE__ */ defineComponent({
 	__name: "ProjectBrowse",
 	setup(__props) {
@@ -58653,7 +58766,7 @@ var ProjectBrowse_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/project/ProjectView.vue?vue&type=script&setup=true&lang.ts
+// src/views/project/ProjectView.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$6 = { class: "card-head" };
 var _hoisted_2$6 = { class: "card-head-left" };
 var _hoisted_3$5 = {
@@ -58690,7 +58803,7 @@ var _hoisted_21$2 = {
 	colspan: "9",
 	class: "empty-cell"
 };
-// tools/deploy-dash/web-vue/src/views/project/ProjectView.vue
+// src/views/project/ProjectView.vue
 var ProjectView_default = /* @__PURE__ */ defineComponent({
 	__name: "ProjectView",
 	setup(__props) {
@@ -58783,7 +58896,7 @@ var ProjectView_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/queue/QueueRecentList.vue?vue&type=script&setup=true&lang.ts
+// src/views/queue/QueueRecentList.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$5 = {
 	key: 0,
 	class: "q-empty"
@@ -58808,7 +58921,7 @@ var _hoisted_9$3 = {
 	key: 1,
 	class: "q-recent-bar"
 };
-// tools/deploy-dash/web-vue/src/views/queue/QueueRecentList.vue
+// src/views/queue/QueueRecentList.vue
 var QueueRecentList_default = /* @__PURE__ */ defineComponent({
 	__name: "QueueRecentList",
 	props: {
@@ -58889,7 +59002,7 @@ var QueueRecentList_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/queue/QueueRunningCard.vue?vue&type=script&setup=true&lang.ts
+// src/views/queue/QueueRunningCard.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$4 = { class: "q-run-head" };
 var _hoisted_2$4 = { class: "q-run-title" };
 var _hoisted_3$3 = {
@@ -58913,7 +59026,7 @@ var _hoisted_10$2 = {
 	class: "q-steps"
 };
 var _hoisted_11$2 = { class: "q-run-foot" };
-// tools/deploy-dash/web-vue/src/views/queue/QueueRunningCard.vue
+// src/views/queue/QueueRunningCard.vue
 var QueueRunningCard_default = /* @__PURE__ */ defineComponent({
 	__name: "QueueRunningCard",
 	props: {
@@ -59020,7 +59133,7 @@ var QueueRunningCard_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/views/queue/QueueView.vue?vue&type=script&setup=true&lang.ts
+// src/views/queue/QueueView.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$3 = ["aria-disabled", "data-tip"];
 var _hoisted_2$3 = { class: "kpi-grid" };
 var _hoisted_3$2 = {
@@ -59134,7 +59247,7 @@ var _hoisted_54 = {
 	key: 1,
 	class: "q-empty"
 };
-// tools/deploy-dash/web-vue/src/views/queue/QueueView.vue
+// src/views/queue/QueueView.vue
 var QueueView_default = /* @__PURE__ */ defineComponent({
 	__name: "QueueView",
 	setup(__props) {
@@ -59351,7 +59464,7 @@ var QueueView_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/components/pops/RoomsLibsPop.vue?vue&type=script&setup=true&lang.ts
+// src/components/pops/RoomsLibsPop.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$2 = [
 	"aria-checked",
 	"data-lib",
@@ -59363,7 +59476,7 @@ var _hoisted_2$2 = {
 };
 var _hoisted_3$1 = { class: "rooms-lib-name" };
 var _hoisted_4$1 = { class: "rooms-lib-n" };
-// tools/deploy-dash/web-vue/src/components/pops/RoomsLibsPop.vue
+// src/components/pops/RoomsLibsPop.vue
 var RoomsLibsPop_default = /* @__PURE__ */ defineComponent({
 	__name: "RoomsLibsPop",
 	setup(__props) {
@@ -59399,7 +59512,7 @@ var RoomsLibsPop_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/composables/useChunkedList.ts
+// src/composables/useChunkedList.ts
 var sameRows = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
 /** rows：这一次要画的全部行；cond：筛选和排序条件拼成的一个字符串。返回眼下画到第几行（shown） */
 function useChunkedList(rows, cond, opts) {
@@ -59440,7 +59553,7 @@ function useChunkedList(rows, cond, opts) {
 		repaint
 	};
 }
-// tools/deploy-dash/web-vue/src/views/rooms/RoomsView.vue?vue&type=script&setup=true&lang.ts
+// src/views/rooms/RoomsView.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$1 = { class: "card-head" };
 var _hoisted_2$1 = { class: "card-head-left" };
 var _hoisted_3 = {
@@ -59515,7 +59628,7 @@ var _hoisted_32 = {
 	class: "num"
 };
 var _hoisted_33 = { key: 0 };
-// tools/deploy-dash/web-vue/src/views/rooms/RoomsView.vue
+// src/views/rooms/RoomsView.vue
 var RoomsView_default = /* @__PURE__ */ defineComponent({
 	__name: "RoomsView",
 	setup(__props) {
@@ -59736,13 +59849,13 @@ var RoomsView_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/App.vue?vue&type=script&setup=true&lang.ts
+// src/App.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1 = { class: "app-shell" };
 var _hoisted_2 = {
 	id: "main-col",
 	class: "main-col"
 };
-// tools/deploy-dash/web-vue/src/App.vue
+// src/App.vue
 var App_default = /* @__PURE__ */ defineComponent({
 	__name: "App",
 	setup(__props) {
@@ -59791,7 +59904,7 @@ var App_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// tools/deploy-dash/web-vue/src/compat/walkBridge.ts
+// src/compat/walkBridge.ts
 function installWalkBridge() {
 	const ui = useUiStore();
 	const fleet = useFleetStore();
@@ -59822,7 +59935,7 @@ function installWalkBridge() {
 	live("curView", () => ui.curView);
 	live("siteMode", () => site.siteMode);
 }
-// tools/deploy-dash/web-vue/src/main.ts
+// src/main.ts
 var app = createApp(App_default);
 app.use(createPinia());
 installWalkBridge();
