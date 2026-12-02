@@ -794,12 +794,14 @@ pub async fn gen_geos_data(
         //TODO 检查两个类型是否有可能在一个层级树里，如果不需要可以跳过
         {
             //查找到子节点的所有PLOO类型
-            let target_ploo_refnos = aios_core::query_multi_deep_versioned_children_filter_inst(
-                target_refnos,
-                &["PLOO"],
-                skip_exist,
-            )
-            .await?;
+            let target_ploo_refnos =
+                crate::data_interface::tree_idx::deep_children_by_noun_filter_inst_on(
+                    &aios_core::SUL_DB,
+                    target_refnos,
+                    &["PLOO"],
+                    skip_exist,
+                )
+                .await?;
             #[cfg(debug_assertions)]
             if !target_ploo_refnos.is_empty() {
                 println!("target_ploo_refnos: {:?}", target_ploo_refnos.len());
@@ -822,7 +824,8 @@ pub async fn gen_geos_data(
         //Step 2、按类目先逐个分好类的参考号集合
         //2.1 管道或者支吊架的分类
         let target_bran_hanger_refnos: Vec<RefnoEnum> =
-            aios_core::query_multi_deep_versioned_children_filter_inst(
+            crate::data_interface::tree_idx::deep_children_by_noun_filter_inst_on(
+                &aios_core::SUL_DB,
                 target_refnos,
                 &["BRAN", "HANG"],
                 skip_exist,
@@ -854,8 +857,12 @@ pub async fn gen_geos_data(
                 .filter(|x| !target_bran_hanger_refnos.contains(x))
                 .map(|x| *x)
                 .collect::<Vec<_>>();
-            use_cata_refnos =
-                aios_core::query_multi_deep_children_filter_spre(single_refnos, skip_exist).await?;
+            use_cata_refnos = crate::data_interface::tree_idx::deep_children_filter_spre_on(
+                &aios_core::SUL_DB,
+                &single_refnos,
+                skip_exist,
+            )
+            .await?;
             // dbg!(&use_cata_refnos);
             use_cata_refnos.extend(bran_children_refnos);
             aios_core::query_group_by_cata_hash(&use_cata_refnos).await?
@@ -930,7 +937,8 @@ pub async fn gen_geos_data(
         }
 
         let target_loop_owner_refnos: Vec<RefnoEnum> =
-            aios_core::query_multi_deep_versioned_children_filter_inst(
+            crate::data_interface::tree_idx::deep_children_by_noun_filter_inst_on(
+                &aios_core::SUL_DB,
                 target_refnos,
                 &GNERAL_LOOP_OWNER_NOUN_NAMES,
                 skip_exist,
@@ -958,7 +966,8 @@ pub async fn gen_geos_data(
         }
 
         let target_prim_refnos: Vec<RefnoEnum> = exclude_loop_owned_primitives(
-            aios_core::query_multi_deep_versioned_children_filter_inst(
+            crate::data_interface::tree_idx::deep_children_by_noun_filter_inst_on(
+                &aios_core::SUL_DB,
                 target_refnos,
                 &GNERAL_PRIM_NOUN_NAMES,
                 skip_exist,
