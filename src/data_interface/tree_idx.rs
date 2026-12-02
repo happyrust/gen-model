@@ -828,7 +828,10 @@ const SEAT_QUERY_NODES: usize = 256;
 /// 属主链最多往上走几层。真实的层级十层上下；走到这里还没到顶当链坏了。
 const CHAIN_MAX_DEPTH: usize = 64;
 /// 数据窗口开工时正好有对账在跑，最多等它这么久。等不到，这一窗就不随手维护。
-const SERIAL_WAIT: Duration = Duration::from_secs(2);
+///
+/// 单测里每条测试各有一个库，却共用进程里这一把锁（[`RECONCILE_SERIAL`]）。整套单测一起跑时排队等锁会超过两秒，
+/// 等不到就成了「这一窗没有随手维护」，测试时过时不过。所以单测里放长。
+const SERIAL_WAIT: Duration = Duration::from_secs(if cfg!(test) { 600 } else { 2 });
 
 /// 数据窗口要不要随手维护索引（[`begin_window_on`]）。缺省开；环境变量 `AIOS_TREE_IDX_UPKEEP=0` 关掉，每个数据窗口之后
 /// 照第一步的做法由后台整库对账。用途两个：在同一个程序上量前后差；出了意外不重编就能退回。进程启动后读一次。
@@ -2880,7 +2883,17 @@ mod tests {
             write_state::render_mark_writing(DB, from, to, WriteIntent::ApplyWindow),
         )
         .await;
-        let upkeep = begin_window_on(db, DB, changed.iter().copied()).await;
+        let upkeep = match try_begin_window_on(db, DB, changed.iter().copied(), SERIAL_WAIT)
+            .await
+            .unwrap()
+        {
+            Ok(upkeep) => Some(upkeep),
+            Err(reason) => {
+                // 测试失败时这一行会和断言一起打出来。
+                println!("这一窗开工时不随手维护：{reason}");
+                None
+            }
+        };
         if !pe_changes.is_empty() {
             seed(db, pe_changes).await;
         }
