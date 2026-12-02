@@ -606,7 +606,8 @@ struct FootingWatermarkRow {
 #[derive(Deserialize)]
 struct FootingWriteRow {
     dbnum: u32,
-    status: String,
+    #[serde(default)]
+    status: Option<String>,
     #[serde(default)]
     started_at: Option<String>,
 }
@@ -659,7 +660,8 @@ impl Footing {
             let standing = Standing {
                 applied_sesno,
                 db_type: watermark.db_type.unwrap_or_default(),
-                writing: marker.is_some_and(|m| m.status == super::write_state::STATUS_WRITING),
+                writing: marker
+                    .is_some_and(|m| m.status.as_deref() == Some(super::write_state::STATUS_WRITING)),
                 task_started_at: marker.and_then(|m| m.started_at.clone()),
             };
             // 不是设计库、数据还没入库：库里没有它的层级，不在这张图里。
@@ -5599,7 +5601,12 @@ mod tests {
         assert!(fallback.is_empty());
         assert_eq!(hits, vec![(leaf_22, "EQUI".to_owned())]);
 
-        // Footing::read_on 单往返与水位/写入标记/状态表对齐一致性。
+        // Footing::read_on 单往返、缺少 status 的写入标记行默认不阻断，writing 行必须阻断。
+        seed(
+            &db,
+            format!("UPSERT {}:{} SET dbnum = {DB};", write_state::WRITE_STATE_TABLE, DB),
+        )
+        .await;
         let footing = Footing::read_on(&db).await.unwrap().expect("footing ready");
         assert!(footing.covers(DB));
         seed(

@@ -635,8 +635,13 @@ fn incremental_target_roots(
     target: &Arc<DbSet>,
     index: &SourceIndex,
     plan: &UpdatePlan,
-    mut enumerate_subtree: impl FnMut(RefnoEnum) -> anyhow::Result<Vec<GenerationRoot>>,
+    enumerate_subtrees: impl FnOnce(&[RefnoEnum]) -> anyhow::Result<Vec<Vec<GenerationRoot>>>,
 ) -> anyhow::Result<Option<Vec<GenerationRoot>>> {
+    enum TopMemberSlot {
+        Reuse(Vec<GenerationRoot>),
+        Enumerate(usize),
+    }
+
     if plan.full_rebuild.is_some() || !plan.report.unresolved.is_empty() {
         return Ok(None);
     }
@@ -680,7 +685,8 @@ fn incremental_target_roots(
         let top = top_level_member(base_index.owners.as_ref(), &worl_s, refno_to_e3d(root.root));
         groups.entry(refno_key(top)).or_default().push(root.clone());
     }
-    let mut out = Vec::with_capacity(roots_s.len());
+    let mut slots: Vec<TopMemberSlot> = Vec::new();
+    let mut to_enumerate: Vec<RefnoEnum> = Vec::new();
     let mut seen_members: BTreeSet<(u32, u32)> = BTreeSet::new();
     for (top_root, kind) in roots_t_classified {
         match kind {
@@ -690,12 +696,15 @@ fn incremental_target_roots(
                     let member_refno = refno_to_e3d(member);
                     let member_key = refno_key(member_refno);
                     if !seen_members.insert(member_key) {
-                        continue;
+                        // 损坏 DAG 使同一顶层成员重复出现时与全枚举存在重复发射差异，直接回退全枚举。
+                        return Ok(None);
                     }
                     if touched.contains(&member_key) {
-                        out.extend(enumerate_subtree(member)?);
+                        let idx = to_enumerate.len();
+                        to_enumerate.push(member);
+                        slots.push(TopMemberSlot::Enumerate(idx));
                     } else if let Some(group) = groups.remove(&member_key) {
-                        out.extend(group);
+                        slots.push(TopMemberSlot::Reuse(group));
                     } else if !base
                         .element(member_refno)
                         .exists()
@@ -709,12 +718,14 @@ fn incremental_target_roots(
             TopRootKind::Other => {
                 let root_key = refno_key(top_root);
                 if !seen_members.insert(root_key) {
-                    continue;
+                    return Ok(None);
                 }
                 if touched.contains(&root_key) {
-                    out.extend(enumerate_subtree(refno_from_e3d(top_root))?);
+                    let idx = to_enumerate.len();
+                    to_enumerate.push(refno_from_e3d(top_root));
+                    slots.push(TopMemberSlot::Enumerate(idx));
                 } else if let Some(group) = groups.remove(&root_key) {
-                    out.extend(group);
+                    slots.push(TopMemberSlot::Reuse(group));
                 } else if !base
                     .element(top_root)
                     .exists()
@@ -742,6 +753,24 @@ fn incremental_target_roots(
         {
             // S 端有根的顶层子树在 T 端还在、却既没被遍历到也不在账上。
             return Ok(None);
+        }
+    }
+    let mut enumerated = if to_enumerate.is_empty() {
+        Vec::new()
+    } else {
+        enumerate_subtrees(&to_enumerate)?
+    };
+    anyhow::ensure!(
+        enumerated.len() == to_enumerate.len(),
+        "incremental_target_roots expected {} subtree results, got {}",
+        to_enumerate.len(),
+        enumerated.len()
+    );
+    let mut out = Vec::with_capacity(roots_s.len());
+    for slot in slots {
+        match slot {
+            TopMemberSlot::Reuse(group) => out.extend(group),
+            TopMemberSlot::Enumerate(idx) => out.extend(std::mem::take(&mut enumerated[idx])),
         }
     }
     Ok(Some(out))
@@ -1496,19 +1525,57 @@ fn enumerate_generation_roots_parallel(
     roots: &[RefNo],
     unit_types: &[String],
 ) -> anyhow::Result<Vec<GenerationRoot>> {
+    enumerate_generation_roots_parallel_with_bootstrap(None, file, sesno, db_type, roots, unit_types)
+}
+
+fn enumerate_generation_roots_parallel_with_bootstrap(
+    bootstrap: Option<&Arc<DbSet>>,
+    file: &Path,
+    sesno: u32,
+    db_type: &str,
+    roots: &[RefNo],
+    unit_types: &[String],
+) -> anyhow::Result<Vec<GenerationRoot>> {
+    let per_root = enumerate_generation_roots_parallel_per_root(
+        bootstrap, file, sesno, db_type, roots, unit_types,
+    )?;
+    Ok(per_root.into_iter().flatten().collect())
+}
+
+fn enumerate_generation_roots_parallel_per_root(
+    bootstrap: Option<&Arc<DbSet>>,
+    file: &Path,
+    sesno: u32,
+    db_type: &str,
+    roots: &[RefNo],
+    unit_types: &[String],
+) -> anyhow::Result<Vec<Vec<GenerationRoot>>> {
     use rayon::prelude::*;
 
     const PARALLEL_TARGET_UNITS: usize = 64;
 
-    let schema = crate::data_interface::direct_store::DirectSchema::shared()?;
-    let db_type = db_type.to_string();
-    let file = file.to_path_buf();
-    let build_local = move || -> anyhow::Result<Arc<DbSet>> {
-        open_pinned_set(&schema, &file, &db_type, sesno).context("pin db for root enumeration")
+    if roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cached_schema = None;
+    let owned_bootstrap = match bootstrap {
+        Some(_) => None,
+        None => {
+            let schema = crate::data_interface::direct_store::DirectSchema::shared()?;
+            let set = open_pinned_set(&schema, file, db_type, sesno)
+                .context("pin db for root enumeration")?;
+            cached_schema = Some(schema);
+            Some(set)
+        }
     };
-    let bootstrap = build_local()?;
-    let mut out = Vec::new();
-    for &root in roots {
+    let bootstrap_ref = bootstrap
+        .or(owned_bootstrap.as_ref())
+        .expect("bootstrap DbSet present");
+
+    let mut per_root_out = vec![Vec::new(); roots.len()];
+    let mut per_root_claimed = Vec::with_capacity(roots.len());
+    let mut all_frontier: Vec<(usize, RefnoEnum, bool)> = Vec::new();
+    for (root_idx, &root) in roots.iter().enumerate() {
         let mut claimed = HashSet::new();
         let mut frontier: Vec<(RefnoEnum, bool)> = vec![(refno_from_e3d(root), false)];
         // 前沿 = DFS 挂起栈按弹出序展开。每次取队首：claim → 读元素 → 发射判据
@@ -1518,7 +1585,7 @@ fn enumerate_generation_roots_parallel(
             let members = if !claimed.insert(current) {
                 Vec::new()
             } else {
-                let element = subtree_element_from_set(&bootstrap, current)?;
+                let element = subtree_element_from_set(bootstrap_ref, current)?;
                 let noun = normalized_noun(&element.noun);
                 if matches!(noun.as_str(), "DBMETA" | "DBMDAT") {
                     Vec::new()
@@ -1529,7 +1596,7 @@ fn enumerate_generation_roots_parallel(
                             && !is_coarse_hierarchy_noun(&noun)
                             && noun_is_significant(&noun))
                     {
-                        out.push(GenerationRoot {
+                        per_root_out[root_idx].push(GenerationRoot {
                             root: current,
                             noun: noun.clone(),
                             name: element.name.trim().to_string(),
@@ -1550,34 +1617,50 @@ fn enumerate_generation_roots_parallel(
             };
             frontier.splice(0..1, members);
         }
-        if frontier.is_empty() {
-            continue;
-        }
-        // 循环退出时前沿要么走尽、要么够宽；走尽的上面已经 continue，到这里一定够宽。
-        let claimed = std::sync::Mutex::new(claimed);
-        let units = frontier
-            .par_iter()
-            .map_init(&build_local, |local, &(node, inside)| {
-                // 这一段开库失败：把原因带回去，整次枚举按错误收场。
-                let local = local
-                    .as_ref()
-                    .map_err(|error| anyhow::anyhow!("{error:#}"))?;
-                let claim = |refno| {
-                    claimed
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(refno)
-                };
-                enumerate_from_seeds([(node, inside)], unit_types, claim, |refno| {
-                    subtree_element_from_set(local, refno)
-                })
-            })
-            .collect::<anyhow::Result<Vec<Vec<GenerationRoot>>>>()?;
-        for unit in units {
-            out.extend(unit);
-        }
+        per_root_claimed.push(std::sync::Mutex::new(claimed));
+        all_frontier.extend(
+            frontier
+                .into_iter()
+                .map(|(node, inside)| (root_idx, node, inside)),
+        );
     }
-    Ok(out)
+    if all_frontier.is_empty() {
+        return Ok(per_root_out);
+    }
+    // 至少有一条子树凑足并行宽度：同一批只在并行前取一次 schema，各 rayon worker 复用本地 DbSet。
+    let schema = match cached_schema {
+        Some(schema) => schema,
+        None => crate::data_interface::direct_store::DirectSchema::shared()?,
+    };
+    let db_type = db_type.to_string();
+    let file = file.to_path_buf();
+    let build_local = move || -> anyhow::Result<Arc<DbSet>> {
+        open_pinned_set(&schema, &file, &db_type, sesno).context("pin db for root enumeration")
+    };
+    let units = all_frontier
+        .par_iter()
+        .map_init(&build_local, |local, &(root_idx, node, inside)| {
+            // 这一段开库失败：把原因带回去，整次枚举按错误收场。
+            let local = local
+                .as_ref()
+                .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+            let claimed = &per_root_claimed[root_idx];
+            let claim = |refno| {
+                claimed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(refno)
+            };
+            let unit = enumerate_from_seeds([(node, inside)], unit_types, claim, |refno| {
+                subtree_element_from_set(local, refno)
+            })?;
+            Ok((root_idx, unit))
+        })
+        .collect::<anyhow::Result<Vec<(usize, Vec<GenerationRoot>)>>>()?;
+    for (root_idx, unit) in units {
+        per_root_out[root_idx].extend(unit);
+    }
+    Ok(per_root_out)
 }
 
 fn nested_root_observation(
@@ -1837,7 +1920,8 @@ impl WindowRootSources {
                 None => {
                     timings.roots_s_mode = "full";
                     Arc::new(
-                        enumerate_generation_roots_parallel(
+                        enumerate_generation_roots_parallel_with_bootstrap(
+                            Some(base),
                             file,
                             base_sesno,
                             &base_index.db_type,
@@ -1862,7 +1946,8 @@ impl WindowRootSources {
         // GitHub #68 第 2 步：T 端只重枚举账本触到的顶层子树，其余沿用 S 端根集；debug 构建 / 开了对拍时同时跑
         // 一遍全枚举比对，对不上以全枚举为准并出声。
         let full_target_roots = || {
-            enumerate_generation_roots_parallel(
+            enumerate_generation_roots_parallel_with_bootstrap(
+                Some(target),
                 file,
                 target_sesno,
                 &index.db_type,
@@ -1884,18 +1969,21 @@ impl WindowRootSources {
                 target,
                 &index,
                 &plan,
-                |member| {
-                    enumerate_generation_roots_parallel(
+                |members| {
+                    let e3d_roots: Vec<RefNo> = members.iter().copied().map(refno_to_e3d).collect();
+                    enumerate_generation_roots_parallel_per_root(
+                        Some(target),
                         file,
                         target_sesno,
                         &index.db_type,
-                        &[refno_to_e3d(member)],
+                        &e3d_roots,
                         unit_types,
                     )
                     .with_context(|| {
                         format!(
-                            "enumerate generation roots of {} ({member}) at {target_sesno}",
-                            file.display()
+                            "enumerate generation roots of {} ({} touched subtrees) at {target_sesno}",
+                            file.display(),
+                            e3d_roots.len()
                         )
                     })
                 },
@@ -12856,17 +12944,37 @@ mod tests {
             &set2,
             &idx2,
             &sources_1_2.plan,
-            |node| {
-                reenumerated.push(node);
-                enumerate_generation_roots_in_subtree(node, &unit_types, |r| {
-                    subtree_element_from_set(&set2, r)
-                })
+            |members| {
+                reenumerated.extend_from_slice(members);
+                members
+                    .iter()
+                    .map(|&node| {
+                        enumerate_generation_roots_in_subtree(node, &unit_types, |r| {
+                            subtree_element_from_set(&set2, r)
+                        })
+                    })
+                    .collect()
             },
         )
         .expect("inc 1->2")
         .expect("should succeed with DBMETA + MNUM");
         assert!(reenumerated.is_empty(), "DBMDAT-only 不得重扫任何设计子树");
         assert_eq!(inc_1_2, roots_s);
+
+        // 损坏 DAG 使同一顶层成员重复出现在 WORL 与 index.roots 时必须保守回退 Ok(None)。
+        let mut dup_idx = idx2.clone();
+        dup_idx.roots.push(rref(10));
+        let dup_fallback = incremental_target_roots(
+            &set1,
+            &idx1,
+            &roots_s,
+            &set2,
+            &dup_idx,
+            &sources_1_2.plan,
+            |_| unreachable!("duplicate top-level member should fall back before enumeration"),
+        )
+        .expect("dup top-level fallback");
+        assert!(dup_fallback.is_none());
 
         // 2 -> 3 (只改 EQUI 11): 应只重枚举 SITE 10，且与全枚举完全一致。
         let sources_2_3 =
@@ -12881,11 +12989,16 @@ mod tests {
             &set3,
             &idx3,
             &sources_2_3.plan,
-            |node| {
-                reenumerated_2_3.push(node);
-                enumerate_generation_roots_in_subtree(node, &unit_types, |r| {
-                    subtree_element_from_set(&set3, r)
-                })
+            |members| {
+                reenumerated_2_3.extend_from_slice(members);
+                members
+                    .iter()
+                    .map(|&node| {
+                        enumerate_generation_roots_in_subtree(node, &unit_types, |r| {
+                            subtree_element_from_set(&set3, r)
+                        })
+                    })
+                    .collect()
             },
         )
         .expect("inc 2->3")
@@ -12893,6 +13006,24 @@ mod tests {
         assert_eq!(reenumerated_2_3, vec![refno_from_e3d(rref(10))]);
         let full_3 = enumerate_generation_roots(&set3, &idx3.roots, &unit_types).expect("full 3");
         assert_eq!(inc_2_3, full_3);
+
+        // 小子树批量并行入口复用已打开的 bootstrap DbSet 时不得再次开库。
+        let per_root = enumerate_generation_roots_parallel_per_root(
+            Some(&set3),
+            Path::new("__bootstrap_only_no_reopen__"),
+            3,
+            "DESI",
+            &[rref(10), rref(20)],
+            &unit_types,
+        )
+        .expect("bootstrap reuse should skip reopening file");
+        assert_eq!(
+            per_root,
+            vec![
+                enumerate_generation_roots(&set3, &[rref(10)], &unit_types).expect("site 10"),
+                enumerate_generation_roots(&set3, &[rref(20)], &unit_types).expect("site 20"),
+            ]
+        );
 
         // WORL 本身进账本时必须保守回退 Ok(None)。
         let sources_3_4 =
