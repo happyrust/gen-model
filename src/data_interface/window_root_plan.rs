@@ -588,8 +588,9 @@ fn top_level_member(
 /// 一个根在不在根集里、noun / name / 种类是什么，只取决于它自己的 TYPE / NAME 和祖先是否交付单元；
 /// 这些只会通过账本里的候选（增 / 删 / 改 / 改挂 / 改名）变，所以候选两端属主链顶上的那个 WORL 直接成员
 /// 之外的子树，T 端根集与 S 端逐位相同。结果顺序仍是「WORL 序 × 成员存储序 × 子树前序」。
-/// 认不准就 `None`（调用方回全枚举）：账本退化 / 有读挂、WORL 自身在账上、账上候选的顶层成员对不上
-/// T 端的 WORL 成员表、T 端多出不在账上的顶层成员、S 端有根的顶层子树在 T 端还在却没被遍历到。
+/// 认不准就回 `Err(原因)`，调用方回全枚举，原因进 `[窗口规划]` 行的 `roots_T=…[full:原因]`：账本退化 / 有读挂、
+/// WORL 自身在账上、顶层索引根不是 WORL、账上候选的顶层成员对不上 T 端的 WORL 成员表、T 端多出不在账上的
+/// 顶层成员、S 端有根的顶层子树在 T 端还在却没被遍历到。
 fn incremental_target_roots(
     base: &Arc<DbSet>,
     base_index: &SourceIndex,
@@ -598,9 +599,12 @@ fn incremental_target_roots(
     index: &SourceIndex,
     plan: &UpdatePlan,
     unit_types: &[String],
-) -> anyhow::Result<Option<Vec<GenerationRoot>>> {
-    if plan.full_rebuild.is_some() || !plan.report.unresolved.is_empty() {
-        return Ok(None);
+) -> anyhow::Result<Result<Vec<GenerationRoot>, &'static str>> {
+    if plan.full_rebuild.is_some() {
+        return Ok(Err("full:full-rebuild"));
+    }
+    if !plan.report.unresolved.is_empty() {
+        return Ok(Err("full:unresolved"));
     }
     let worl_t: BTreeSet<(u32, u32)> = worl_keys(index).into_iter().collect();
     let worl_s: BTreeSet<(u32, u32)> = worl_keys(base_index).into_iter().collect();
@@ -608,7 +612,7 @@ fn incremental_target_roots(
     for entry in plan.ledger.entries() {
         let refno = entry.refno;
         if worl_t.contains(&refno_key(refno)) || worl_s.contains(&refno_key(refno)) {
-            return Ok(None);
+            return Ok(Err("full:worl-in-ledger"));
         }
         if index.owners.contains_key(&refno_key(refno)) {
             touched.insert(refno_key(top_level_member(
@@ -646,7 +650,7 @@ fn incremental_target_roots(
         let worl_el = subtree_element_from_set(target, refno_from_e3d(*worl))?;
         if normalized_noun(&worl_el.noun) != "WORL" {
             // 顶层索引根不是 WORL 容器（例如根自身即 SITE/EQUI 的夹具或非常规库）：回全枚举，不按 WORL.members 切子树。
-            return Ok(None);
+            return Ok(Err("full:root-not-worl"));
         }
         let members = worl_el.members;
         for member in members {
@@ -668,14 +672,14 @@ fn incremental_target_roots(
                 .map_err(|error| anyhow::anyhow!("{member_refno}: {error}"))?
             {
                 // T 端多出一个不在账上的顶层成员：账本不全，不冒这个险。
-                return Ok(None);
+                return Ok(Err("full:unledgered-member"));
             }
         }
     }
     for member in &touched {
         if index.owners.contains_key(member) && !seen_members.contains(member) {
             // 账上候选的顶层成员在 T 端存在却不是 WORL 的直接成员：形状对不上。
-            return Ok(None);
+            return Ok(Err("full:touched-not-member"));
         }
     }
     for (top, group) in groups {
@@ -688,10 +692,10 @@ fn incremental_target_roots(
                 .map_err(|error| anyhow::anyhow!("{top_refno}: {error}"))?
         {
             // S 端有根的顶层子树在 T 端还在、却既没被遍历到也不在账上。
-            return Ok(None);
+            return Ok(Err("full:untraversed-group"));
         }
     }
-    Ok(Some(out))
+    Ok(Ok(out))
 }
 
 /// 窗口规划各段的墙钟（GitHub #68 第 3 条路：`IncrementPipeline 阶段耗时` 里 `plan=` 只有一个总数，
@@ -717,7 +721,8 @@ pub(crate) struct WindowSourceTimings {
     pub removed: Duration,
     pub cache: Duration,
     /// `roots_S` 怎么来的（`cached` / `full`）、`roots_T` 怎么来的（`incremental` / `incremental+parity` /
-    /// `parity-mismatch` / `full`），GitHub #68 的两步修法各自走没走到。
+    /// `parity-mismatch` / `full:原因`），GitHub #68 的两步修法各自走没走到。`full:` 后面是增量枚举没走成的
+    /// 原因，取值见 [`incremental_target_roots`]；开关关掉时是 `full:reuse-off`。
     pub roots_s_mode: &'static str,
     pub roots_t_mode: &'static str,
     /// 对拍用的那一遍全枚举（只在 `incremental+parity` / `parity-mismatch` 时非零），已计在 `roots_t` 里；减掉它就是增量枚举本身的费用。
@@ -1834,10 +1839,10 @@ impl WindowRootSources {
                 unit_types,
             )?
         } else {
-            None
+            Err("full:reuse-off")
         };
         let roots_t = match incremental {
-            Some(incremental) if root_enumeration_parity_enabled() => {
+            Ok(incremental) if root_enumeration_parity_enabled() => {
                 let parity_started = Instant::now();
                 let full = full_target_roots()?;
                 timings.parity = parity_started.elapsed();
@@ -1856,12 +1861,12 @@ impl WindowRootSources {
                     full
                 }
             }
-            Some(incremental) => {
+            Ok(incremental) => {
                 timings.roots_t_mode = "incremental";
                 incremental
             }
-            None => {
-                timings.roots_t_mode = "full";
+            Err(why) => {
+                timings.roots_t_mode = why;
                 full_target_roots()?
             }
         };
