@@ -21,6 +21,11 @@ on:
         required: false
         default: 'master'
         type: string
+      rs_server_ref:
+        description: 'rs-server 使用的分支或提交'
+        required: false
+        default: 'ci/ubuntu-stack-r16'
+        type: string
 
 permissions:
   contents: read
@@ -34,6 +39,7 @@ env:
   CARGO_INCREMENTAL: "0"
   VENDOR_REF: ${{ inputs.vendor_ref || 'main' }}
   PLANT_UI_REF: ${{ inputs.plant_ui_ref || 'master' }}
+  RS_SERVER_REF: ${{ inputs.rs_server_ref || 'ci/ubuntu-stack-r16' }}
 
 jobs:
   linux-binaries:
@@ -65,7 +71,7 @@ jobs:
               "https://x-access-token:${GH_PAT}@github.com/happyrust/${repo}.git" "vendor/${repo}"
             echo "${repo} -> $(git -C "vendor/${repo}" rev-parse --short=12 HEAD)"
           done
-          git clone --quiet --depth 1 --branch develop \
+          git clone --quiet --depth 1 --branch "${RS_SERVER_REF}" \
             "https://x-access-token:${GH_PAT}@github.com/happyrust/rs-server.git" rs-server
           echo "rs-server -> $(git -C rs-server rev-parse --short=12 HEAD)"
           mkdir -p gen-model/vendor
