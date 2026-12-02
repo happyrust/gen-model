@@ -60,6 +60,7 @@ function fixtureOverview(overrides: Partial<RuleCheckOverviewReply> = {}): RuleC
       state: 'loaded',
       explicit: false,
       active_path: 'work/backend/rule_check.toml',
+      backend_supports_config: true,
       candidates: [
         { source: 'backend_work_dir', path: 'work/backend/rule_check.toml', exists: true, active: true },
         { source: 'backend_resource', path: 'work/backend/resource/rule_check.toml', exists: false, active: false }
@@ -74,9 +75,11 @@ function fixtureOverview(overrides: Partial<RuleCheckOverviewReply> = {}): RuleC
         battery_name_keywords: null,
         transformer_name_suffixes: ['TR'],
         cabinet_row_gap_max_mm: 5500,
+        cabinet_row_depth_tol_mm: 400,
         exit_min_spacing_mm: 6000,
         exit_2_room_len_mm: null,
-        exit_3_room_len_mm: null
+        exit_3_room_len_mm: null,
+        door_search_margin_mm: 500
       },
       scope_naming_configured: true,
       scope_naming_summary: {
@@ -142,6 +145,8 @@ describe('规范规则概览卡与只读目录页', () => {
     expect(view.find('#rc-config-panel').text()).toContain('（已显式清空）');
     expect(view.find('#rc-config-panel').text()).toContain('（默认）');
     expect(view.find('#rc-config-panel').text()).toContain('5500 mm');
+    expect(view.find('#rc-config-panel').text()).toContain('400 mm');
+    expect(view.find('#rc-config-panel').text()).toContain('500 mm');
     expect(view.find('#rc-config-panel').text()).toContain('INSTHB');
     expect(view.find('.seg-tabs').attributes('role')).toBe('group');
     expect(view.find('#rc-filter-all').attributes('aria-pressed')).toBe('true');
@@ -170,10 +175,11 @@ describe('规范规则概览卡与只读目录页', () => {
       config: {
         state: 'parse_error',
         explicit: true,
-        active_path: 'bad.toml',
-        candidates: [{ source: 'RULE_CHECK_CONFIG', path: 'bad.toml', exists: true, active: true }],
+        active_path: null,
+        backend_supports_config: null,
+        candidates: [{ source: 'RULE_CHECK_CONFIG', path: 'bad.toml', exists: true, active: false }],
         sections: [],
-        warning: 'TOML 语法错误',
+        warning: 'bad.toml 解析失败',
         rooms_configured: false,
         rooms_summary: null,
         scope_naming_configured: false,
@@ -188,13 +194,52 @@ describe('规范规则概览卡与只读目录页', () => {
     const rc = useRuleCheckStore();
     await rc.loadOverview();
 
+    const card = mount(RuleCheckSummaryCard, { global: { plugins: [pinia] } });
+    mounted.push(card);
+    expect(card.find('#rc-overview-config').text()).not.toContain('未发现 rule_check.toml');
+    expect(card.find('#rc-overview-config').text()).toContain('解析失败');
+
     const view = mount(RuleCheckView, { global: { plugins: [pinia] } });
     mounted.push(view);
     await nextTick();
 
     expect(view.find('#rc-offline-banner').exists()).toBe(true);
-    expect(view.find('#rc-config-warning').text()).toContain('TOML 语法错误');
+    expect(view.find('#rc-config-warning').text()).toContain('bad.toml 解析失败');
+    expect(view.find('#rc-config-active-path').text()).toContain('解析失败');
     expect(view.find('#rc-rules-tbody').text()).toContain('暂无可显示的规则目录');
+  });
+
+  it('老版本后端不支持读取 rule_check.toml 时不得误标已生效并显示提示横幅', async () => {
+    vi.stubGlobal('fetch', async () => okJson(fixtureOverview({
+      config: {
+        state: 'loaded',
+        explicit: false,
+        active_path: 'work/backend/rule_check.toml',
+        backend_supports_config: false,
+        candidates: [{ source: 'backend_work_dir', path: 'work/backend/rule_check.toml', exists: true, active: true }],
+        sections: ['rooms'],
+        warning: null,
+        rooms_configured: true,
+        rooms_summary: null,
+        scope_naming_configured: false,
+        scope_naming_summary: null
+      }
+    })));
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const ui = useUiStore();
+    ui.curView = 'rule-check';
+    const rc = useRuleCheckStore();
+    await rc.loadOverview();
+
+    const card = mount(RuleCheckSummaryCard, { global: { plugins: [pinia] } });
+    const view = mount(RuleCheckView, { global: { plugins: [pinia] } });
+    mounted.push(card, view);
+    await nextTick();
+
+    expect(card.find('#rc-overview-config').text()).toContain('后端版本不支持读取');
+    expect(view.find('#rc-config-legacy-banner').exists()).toBe(true);
+    expect(view.find('#rc-candidates-list').text()).toContain('存在（后端不读取）');
   });
 
   it('概览卡片在刷新失败时保留已有数据并展示 #rc-overview-err 与简洁引擎状态', async () => {

@@ -69,6 +69,7 @@ function sampleOverview(overrides: Partial<RuleCheckOverviewReply> = {}): RuleCh
       state: 'loaded',
       explicit: false,
       active_path: 'work/backend/rule_check.toml',
+      backend_supports_config: true,
       candidates: [{ source: 'backend_work_dir', path: 'work/backend/rule_check.toml', exists: true, active: true }],
       sections: ['rooms'],
       warning: null,
@@ -78,7 +79,13 @@ function sampleOverview(overrides: Partial<RuleCheckOverviewReply> = {}): RuleCh
         electrical_room_keywords: ['配电室'],
         cabinet_name_suffixes: ['RD'],
         battery_name_keywords: ['BT'],
-        transformer_name_suffixes: ['TR']
+        transformer_name_suffixes: ['TR'],
+        cabinet_row_gap_max_mm: 200,
+        cabinet_row_depth_tol_mm: 400,
+        exit_min_spacing_mm: 6000,
+        exit_2_room_len_mm: 7000,
+        exit_3_room_len_mm: 60000,
+        door_search_margin_mm: 500
       },
       scope_naming_configured: false,
       scope_naming_summary: null
@@ -178,7 +185,25 @@ describe('useRuleCheckStore', () => {
 
     vi.stubGlobal('fetch', async () => okJson({ error: 'not_found', message: 'missing' }, 404));
     await rc.loadOverview(true);
-    expect(rc.err).toContain('/v1/rule-check/overview');
+    expect(rc.err).toContain('deploy-agent');
+
+    // 4 个引擎全部 unsupported/error 时不得误报「部分就绪」
+    vi.stubGlobal('fetch', async () => okJson(sampleOverview({
+      backend_reachable: true,
+      ready_engines: 0,
+      total_engines: 4,
+      total_rules: 0,
+      rules: [],
+      engines: [
+        { engine: 'spatial', label: '空间净距', endpoint: '/api/v1/rule-check/rules', state: 'unsupported', rule_count: 0, http_status: 404, error: 'HTTP 404' },
+        { engine: 'bran', label: 'BRAN 拓扑', endpoint: '/api/v1/rule-check/bran/rules', state: 'unsupported', rule_count: 0, http_status: 404, error: 'HTTP 404' },
+        { engine: 'rooms', label: '房间语义', endpoint: '/api/v1/rule-check/rooms/rules', state: 'unsupported', rule_count: 0, http_status: 404, error: 'HTTP 404' },
+        { engine: 'attrs', label: '属性与火灾分区', endpoint: '/api/v1/rule-check/attrs/rules', state: 'unsupported', rule_count: 0, http_status: 404, error: 'HTTP 404' }
+      ]
+    })));
+    await rc.loadOverview(true);
+    expect(rc.readiness.tone).toBe('bad');
+    expect(rc.readiness.badge).toBe('目录不可用');
   });
 
   it('代理 caps 缺少 rule_check 时不发请求并显示代理较旧，且校对 schema=1、TTL 缓存与 Option 空数组语义', async () => {

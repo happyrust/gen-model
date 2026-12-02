@@ -95,7 +95,6 @@ export function bootApp(): void {
   fleet.onTargetSwitch({ afterSwitch: project.afterSwitch });
   fleet.onTargetSwitch({ afterSwitch: jobs.afterSwitch });
   fleet.onTargetSwitch({ afterSwitch: data.afterSwitch });
-  fleet.onTargetSwitch({ afterSwitch: ruleCheck.afterSwitch });
   // 从列表里移除一台服务器：它的升级密钥、升级状态和历史丢掉，版本对比选的正是它就清掉，再重新对比
   fleet.onServerRemoved({ forget: upgrade.forgetServer, afterListChange: () => { void upgrade.loadPeerServerVersions(true); } });
   // 连接、导入服务器以后：对比服务器存好了就改选它；编辑时改了地址，升级密钥跟着挪过去；导入了就重新对比（读不到要说）；
@@ -155,7 +154,7 @@ export function bootApp(): void {
   void fleet.probeAll();
   startLoops();
   watch(
-    () => [fleet.agentInfo, Boolean(status.lastStatus)] as const,
+    [() => fleet.agentInfo, () => Boolean(status.lastStatus)],
     ([info, hasStatus]) => {
       if (!info) return;
       if (!ruleCheck.supported) {
@@ -164,6 +163,20 @@ export function bootApp(): void {
       }
       if (hasStatus && !ruleCheck.overview && !ruleCheck.loading && !ruleCheck.err && (ui.curView === 'overview' || ui.curView === 'rule-check')) {
         ruleCheck.enter();
+      }
+    }
+  );
+  watch(
+    () => {
+      const snap = status.lastStatus;
+      if (!snap || !Array.isArray(snap.services)) return '';
+      const be = (snap.services as Array<{ svc?: string; state?: string; enabled?: boolean }>).find((s) => s.svc === 'backend');
+      return be ? `${Boolean(snap.first_run)}:${be.enabled !== false}:${be.state ?? ''}` : '';
+    },
+    (nextState, prevState) => {
+      if (!prevState || !nextState || nextState === prevState) return;
+      if (fleet.agentInfo !== null && ruleCheck.supported && (ui.curView === 'overview' || ui.curView === 'rule-check')) {
+        ruleCheck.refresh();
       }
     }
   );

@@ -55,9 +55,11 @@ export interface RuleCheckRoomsConfigSummary {
   battery_name_keywords: string[] | null;
   transformer_name_suffixes: string[] | null;
   cabinet_row_gap_max_mm?: number | null;
+  cabinet_row_depth_tol_mm?: number | null;
   exit_min_spacing_mm?: number | null;
   exit_2_room_len_mm?: number | null;
   exit_3_room_len_mm?: number | null;
+  door_search_margin_mm?: number | null;
 }
 
 export interface RuleCheckScopeNamingSummary {
@@ -72,6 +74,7 @@ export interface RuleCheckConfigSummary {
   state: RuleCheckConfigState;
   explicit: boolean;
   active_path?: string | null;
+  backend_supports_config?: boolean | null;
   candidates: RuleCheckCandidatePath[];
   sections: string[];
   warning?: string | null;
@@ -129,7 +132,13 @@ export function engineStateBadge(state: RuleCheckEngineState): { tone: string; l
   }
 }
 
-export function configStateBadge(state: RuleCheckConfigState): { tone: string; label: string } {
+export function configStateBadge(
+  state: RuleCheckConfigState,
+  backendSupportsConfig?: boolean | null
+): { tone: string; label: string } {
+  if (backendSupportsConfig === false && state !== 'default_only') {
+    return { tone: 'warn', label: '后端版本不支持读取' };
+  }
   switch (state) {
     case 'loaded': return { tone: 'ok', label: '已加载配置' };
     case 'default_only': return { tone: 'off', label: '默认内置配置' };
@@ -216,6 +225,13 @@ export const useRuleCheckStore = defineStore('ruleCheck', () => {
         headline: `已加载 ${ov.total_rules} 条内置规范规则（${ov.ready_engines} / ${ov.total_engines} 引擎）`
       };
     }
+    if (ov.ready_engines === 0 && ov.total_engines > 0) {
+      return {
+        tone: 'bad',
+        badge: '目录不可用',
+        headline: '后端已运行，但 4 个规则目录接口均未开放或异常'
+      };
+    }
     return {
       tone: 'warn',
       badge: '部分就绪',
@@ -252,7 +268,7 @@ export const useRuleCheckStore = defineStore('ruleCheck', () => {
     if (fail && fail.status === 401) return;
     if (fail) {
       err.value = fail.status === 404
-        ? '当前代理版本暂未开放 /v1/rule-check/overview 接口'
+        ? RULE_CHECK_AGENT_OLD
         : errWhy(fail, fleet.activeBase, fleet.pageHost);
       return;
     }
@@ -294,12 +310,6 @@ export const useRuleCheckStore = defineStore('ruleCheck', () => {
     resetFilters();
   }
 
-  function afterSwitch(): void {
-    if (fleet.agentInfo !== null && (ui.curView === 'rule-check' || ui.curView === 'overview')) {
-      enter();
-    }
-  }
-
   return {
     overview,
     loading,
@@ -319,7 +329,6 @@ export const useRuleCheckStore = defineStore('ruleCheck', () => {
     enter,
     refresh,
     resetFilters,
-    resetForTarget,
-    afterSwitch
+    resetForTarget
   };
 });

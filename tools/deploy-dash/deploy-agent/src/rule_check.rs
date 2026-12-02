@@ -38,7 +38,7 @@ pub(crate) async fn handle(_sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -
     match (req.method.as_str(), segs.as_slice()) {
         ("GET", ["v1", "rule-check", "overview"]) => {
             if site.mock {
-                json(200, &mock_overview())
+                json(200, &mock_overview(site))
             } else {
                 json(200, &real_overview(site).await)
             }
@@ -137,7 +137,6 @@ where
         toml::Value::Integer(i) => Ok(Some(i as f64)),
         toml::Value::Float(f) => Ok(Some(f)),
         toml::Value::String(s) => s
-            .trim()
             .parse::<f64>()
             .map(Some)
             .map_err(|_| serde::de::Error::custom(format!("无法将「{s}」解析为数值"))),
@@ -161,11 +160,15 @@ struct RawRoomsToml {
     #[serde(deserialize_with = "deserialize_opt_f64_lenient")]
     cabinet_row_gap_max_mm: Option<f64>,
     #[serde(deserialize_with = "deserialize_opt_f64_lenient")]
+    cabinet_row_depth_tol_mm: Option<f64>,
+    #[serde(deserialize_with = "deserialize_opt_f64_lenient")]
     exit_min_spacing_mm: Option<f64>,
     #[serde(deserialize_with = "deserialize_opt_f64_lenient")]
     exit_2_room_len_mm: Option<f64>,
     #[serde(deserialize_with = "deserialize_opt_f64_lenient")]
     exit_3_room_len_mm: Option<f64>,
+    #[serde(deserialize_with = "deserialize_opt_f64_lenient")]
+    door_search_margin_mm: Option<f64>,
 }
 
 impl From<RawRoomsToml> for RuleCheckRoomsConfigSummary {
@@ -177,9 +180,11 @@ impl From<RawRoomsToml> for RuleCheckRoomsConfigSummary {
             battery_name_keywords: r.battery_name_keywords,
             transformer_name_suffixes: r.transformer_name_suffixes,
             cabinet_row_gap_max_mm: r.cabinet_row_gap_max_mm,
+            cabinet_row_depth_tol_mm: r.cabinet_row_depth_tol_mm,
             exit_min_spacing_mm: r.exit_min_spacing_mm,
             exit_2_room_len_mm: r.exit_2_room_len_mm,
             exit_3_room_len_mm: r.exit_3_room_len_mm,
+            door_search_margin_mm: r.door_search_margin_mm,
         }
     }
 }
@@ -212,47 +217,72 @@ impl From<RawScopeNamingToml> for RuleCheckScopeNamingSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct BackendTarget {
-    enabled: bool,
-    port: Option<u16>,
+enum BackendProbeTarget {
+    Disabled { reason: String },
+    Offline { port: Option<u16>, reason: String },
+    Ready { port: u16 },
 }
 
-fn resolve_backend_target_from_toml(stack_tbl: Option<&toml::Table>, stack_snap: Option<&crate::backend::StackState>) -> BackendTarget {
-    if let Some(stack) = stack_snap
-        && let Some(svc) = stack.services.iter().find(|s| s.svc == SvcName::Backend)
-    {
-        return BackendTarget {
-            enabled: svc.enabled,
-            port: svc.enabled.then(|| if svc.port > 0 { svc.port } else { stackcfg::DEFAULT_PORTS[1] }),
-        };
+impl BackendProbeTarget {
+    fn enabled(&self) -> bool {
+        !matches!(self, Self::Disabled { .. })
     }
+
+    fn port(&self) -> Option<u16> {
+        match self {
+            Self::Disabled { .. } => None,
+            Self::Offline { port, .. } => *port,
+            Self::Ready { port } => Some(*port),
+        }
+    }
+}
+
+fn resolve_backend_target_from_toml(stack_tbl: Option<&toml::Table>, stack_snap: Option<&crate::backend::StackState>) -> BackendProbeTarget {
     let Some(tbl) = stack_tbl else {
-        // 站点尚未配置（无快照也无 stack.toml）时绝不盲探 8022，避免在多站点机器上误连其他站点的后端。
-        return BackendTarget { enabled: false, port: None };
+        // 未写入 stack.toml 的未配置站点绝不盲探 8022。
+        return BackendProbeTarget::Disabled { reason: "站点尚未配置，规则目录不可用".into() };
     };
+    if stack_snap.is_some_and(|s| s.first_run) {
+        // 真实驱动在 first_run=true 时也会填充默认服务行，此时视为未配置。
+        return BackendProbeTarget::Disabled { reason: "站点尚未配置，规则目录不可用".into() };
+    }
     let Some(sec) = tbl.get("backend").and_then(|v| v.as_table()) else {
-        return BackendTarget { enabled: false, port: None };
+        return BackendProbeTarget::Disabled { reason: "后端服务未配置，规则目录不可用".into() };
     };
+    let snap_svc = stack_snap.and_then(|s| s.services.iter().find(|svc| svc.svc == SvcName::Backend));
     let explicit_off = sec.get("enabled").and_then(|v| v.as_bool()) == Some(false);
-    let enabled = !explicit_off;
-    let port = if enabled {
-        let p = sec
-            .get("port")
-            .and_then(|v| v.as_integer())
-            .and_then(|p| u16::try_from(p).ok())
-            .filter(|&p| p > 0)
-            .unwrap_or(stackcfg::DEFAULT_PORTS[1]);
-        Some(p)
-    } else {
-        None
+    if explicit_off || snap_svc.is_some_and(|svc| !svc.enabled) {
+        return BackendProbeTarget::Disabled { reason: "后端服务已禁用，规则目录不可用".into() };
+    }
+    let toml_port = sec
+        .get("port")
+        .and_then(|v| v.as_integer())
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(stackcfg::DEFAULT_PORTS[1]);
+    let port = snap_svc.map(|s| s.port).filter(|&p| p > 0).unwrap_or(toml_port);
+
+    let Some(snap) = stack_snap else {
+        return BackendProbeTarget::Offline {
+            port: Some(port),
+            reason: "正在等待首个状态快照".into(),
+        };
     };
-    BackendTarget { enabled, port }
+    if snap.backend_ok() {
+        BackendProbeTarget::Ready { port }
+    } else {
+        let reason = snap_svc
+            .map(|s| sanitize_relay_text(&s.reason))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "后端未运行或未就绪".into());
+        BackendProbeTarget::Offline { port: Some(port), reason }
+    }
 }
 
 /// 仅从 `stack.toml` 的 `[backend]` 与 `[backend.env]` 提取后端工作目录、显式 `RULE_CHECK_CONFIG` 与 `DB_OPTION_FILE`。
 ///
-/// 不回退读取代理自身进程的 `std::env::var`（`stack.ps1` 会重建纯净后端环境，且默认设置 `DB_OPTION_FILE=<work_dir>/DbOption.toml`）；
-/// 键名按大小写不敏感匹配，值保留原始空白口径（空串视为未设置）。
+/// 不回退读取代理自身进程的 `std::env::var`（`stack.ps1` / `stack.sh` 均使用隔离环境并设置 `DB_OPTION_FILE=<work_dir>/DbOption.toml`）；
+/// Windows 下键名大小写不敏感、非 Windows 精确匹配，值保留原始空白口径（空串视为未设置）。
 pub(crate) fn read_backend_work_and_env_from_table(root: &Path, stack_tbl: Option<&toml::Table>) -> (PathBuf, Option<String>, Option<String>) {
     let default_work = root.join("work").join("backend");
     let Some(tbl) = stack_tbl else {
@@ -269,7 +299,7 @@ pub(crate) fn read_backend_work_and_env_from_table(root: &Path, stack_tbl: Optio
     let env_val = |target_key: &str| -> Option<String> {
         let val = env_tbl?
             .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(target_key))
+            .find(|(k, _)| if cfg!(windows) { k.eq_ignore_ascii_case(target_key) } else { k.as_str() == target_key })
             .map(|(_, v)| stackcfg::text(Some(v)))?;
         (!val.is_empty()).then_some(val)
     };
@@ -347,6 +377,7 @@ pub(crate) fn inspect_rule_check_config(work_dir: &Path, explicit_env: Option<&s
         state: RuleCheckConfigState::DefaultOnly,
         explicit: false,
         active_path: None,
+        backend_supports_config: None,
         candidates,
         sections: Vec::new(),
         warning: None,
@@ -357,11 +388,11 @@ pub(crate) fn inspect_rule_check_config(work_dir: &Path, explicit_env: Option<&s
     }
 }
 
-fn format_toml_parse_error(e: &toml::de::Error) -> String {
+fn format_toml_parse_error(path: &str, e: &toml::de::Error) -> String {
     if let Some(span) = e.span() {
-        format!("rule_check.toml 解析失败（字节偏移 {}..{}）：{}", span.start, span.end, sanitize_relay_text(e.message()))
+        format!("{} 解析失败（字节偏移 {}..{}）：{}", path, span.start, span.end, sanitize_relay_text(e.message()))
     } else {
-        format!("rule_check.toml 解析失败：{}", sanitize_relay_text(e.message()))
+        format!("{} 解析失败：{}", path, sanitize_relay_text(e.message()))
     }
 }
 
@@ -382,7 +413,7 @@ fn parse_rule_check_toml(path: &Path, explicit: bool, candidates: Vec<RuleCheckC
                 explicit,
                 active_path: None,
                 candidates: clear_active_flags(candidates),
-                warning: Some(format!("读取配置文件元数据失败：{e}")),
+                warning: Some(format!("读取 {active_display} 元数据失败：{}", sanitize_relay_text(&e.to_string()))),
                 ..Default::default()
             };
         }
@@ -393,7 +424,7 @@ fn parse_rule_check_toml(path: &Path, explicit: bool, candidates: Vec<RuleCheckC
             explicit,
             active_path: None,
             candidates: clear_active_flags(candidates),
-            warning: Some(format!("rule_check.toml 超过 {} KiB 上限（当前 {} 字节）", MAX_TOML_BYTES / 1024, meta.len())),
+            warning: Some(format!("{active_display} 超过 {} KiB 上限（当前 {} 字节）", MAX_TOML_BYTES / 1024, meta.len())),
             ..Default::default()
         };
     }
@@ -405,7 +436,7 @@ fn parse_rule_check_toml(path: &Path, explicit: bool, candidates: Vec<RuleCheckC
                 explicit,
                 active_path: None,
                 candidates: clear_active_flags(candidates),
-                warning: Some(format!("读取 rule_check.toml 失败：{e}")),
+                warning: Some(format!("读取 {active_display} 失败：{}", sanitize_relay_text(&e.to_string()))),
                 ..Default::default()
             };
         }
@@ -418,7 +449,7 @@ fn parse_rule_check_toml(path: &Path, explicit: bool, candidates: Vec<RuleCheckC
                 explicit,
                 active_path: None,
                 candidates: clear_active_flags(candidates),
-                warning: Some(format_toml_parse_error(&e)),
+                warning: Some(format_toml_parse_error(&active_display, &e)),
                 ..Default::default()
             };
         }
@@ -437,7 +468,7 @@ fn parse_rule_check_toml(path: &Path, explicit: bool, candidates: Vec<RuleCheckC
     let rooms_summary = rooms_val.and_then(|v| match v.try_into::<RawRoomsToml>() {
         Ok(parsed) => Some(RuleCheckRoomsConfigSummary::from(parsed)),
         Err(e) => {
-            warnings.push(format!("[rooms] 解析失败：{}", sanitize_relay_text(e.message())));
+            warnings.push(format!("{active_display} [rooms] 解析失败：{}", sanitize_relay_text(e.message())));
             None
         }
     });
@@ -447,7 +478,7 @@ fn parse_rule_check_toml(path: &Path, explicit: bool, candidates: Vec<RuleCheckC
     let scope_naming_summary = scope_val.and_then(|v| match v.try_into::<RawScopeNamingToml>() {
         Ok(parsed) => Some(RuleCheckScopeNamingSummary::from(parsed)),
         Err(e) => {
-            warnings.push(format!("[scope_naming] 解析失败：{}", sanitize_relay_text(e.message())));
+            warnings.push(format!("{active_display} [scope_naming] 解析失败：{}", sanitize_relay_text(e.message())));
             None
         }
     });
@@ -460,6 +491,7 @@ fn parse_rule_check_toml(path: &Path, explicit: bool, candidates: Vec<RuleCheckC
         state,
         explicit,
         active_path: (!has_err).then_some(active_display),
+        backend_supports_config: None,
         candidates: if has_err { clear_active_flags(candidates) } else { candidates },
         sections,
         warning,
@@ -473,47 +505,56 @@ fn parse_rule_check_toml(path: &Path, explicit: bool, candidates: Vec<RuleCheckC
 async fn real_overview(site: &Arc<Site>) -> RuleCheckOverviewReply {
     let root = site.root().to_path_buf();
     let stack_snap = site.stack();
+    let snap_for_block = stack_snap.clone();
 
-    let disk_res = tokio::task::spawn_blocking(move || {
+    let disk_fut = tokio::task::spawn_blocking(move || {
         let stack_toml_path = site_paths::stack_toml(&root);
         let stack_tbl = stackcfg::read_toml_file(&stack_toml_path);
-        let target = resolve_backend_target_from_toml(stack_tbl.as_ref(), stack_snap.as_ref());
+        let target = resolve_backend_target_from_toml(stack_tbl.as_ref(), snap_for_block.as_ref());
         let (work_dir, explicit_cfg, db_opt) = read_backend_work_and_env_from_table(&root, stack_tbl.as_ref());
         let config = inspect_rule_check_config(&work_dir, explicit_cfg.as_deref(), db_opt.as_deref());
         (target, config)
-    })
-    .await;
+    });
 
-    let (target, config) = match disk_res {
-        Ok(v) => v,
-        Err(e) => (
-            BackendTarget { enabled: false, port: None },
+    let (target, config) = match tokio::time::timeout(Duration::from_secs(3), disk_fut).await {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => (
+            BackendProbeTarget::Disabled { reason: "读取站点配置任务失败".into() },
             RuleCheckConfigSummary {
                 state: RuleCheckConfigState::ParseError,
-                warning: Some(format!("读取 rule_check.toml 任务异常：{e}")),
+                warning: Some(format!("读取 rule_check.toml 任务异常：{}", sanitize_relay_text(&e.to_string()))),
+                ..Default::default()
+            },
+        ),
+        Err(_) => (
+            resolve_backend_target_from_toml(None, stack_snap.as_ref()),
+            RuleCheckConfigSummary {
+                state: RuleCheckConfigState::ParseError,
+                warning: Some("读取 rule_check.toml 超时（路径可能不可达）".into()),
                 ..Default::default()
             },
         ),
     };
 
-    let results = if !target.enabled {
-        disabled_engines("后端服务未配置或已禁用")
-    } else if let Some(port) = target.port {
-        let (spatial, bran, rooms, attrs) = tokio::join!(
-            fetch_engine(RuleCheckEngineKind::Spatial, port),
-            fetch_engine(RuleCheckEngineKind::Bran, port),
-            fetch_engine(RuleCheckEngineKind::Rooms, port),
-            fetch_engine(RuleCheckEngineKind::Attrs, port),
-        );
-        vec![spatial, bran, rooms, attrs]
-    } else {
-        disabled_engines("后端服务未配置端口")
+    let results = match &target {
+        BackendProbeTarget::Disabled { reason } => synth_engines(RuleCheckEngineState::Disabled, reason),
+        BackendProbeTarget::Offline { reason, .. } => synth_engines(RuleCheckEngineState::Offline, reason),
+        BackendProbeTarget::Ready { port } => {
+            let p = *port;
+            let (spatial, bran, rooms, attrs) = tokio::join!(
+                fetch_engine(RuleCheckEngineKind::Spatial, p),
+                fetch_engine(RuleCheckEngineKind::Bran, p),
+                fetch_engine(RuleCheckEngineKind::Rooms, p),
+                fetch_engine(RuleCheckEngineKind::Attrs, p),
+            );
+            vec![spatial, bran, rooms, attrs]
+        }
     };
 
-    build_overview_reply(target, results, config)
+    build_overview_reply(&target, results, config)
 }
 
-fn disabled_engines(reason: &str) -> Vec<(RuleCheckEngineStatus, Vec<RuleCheckCatalogRow>)> {
+fn synth_engines(state: RuleCheckEngineState, reason: &str) -> Vec<(RuleCheckEngineStatus, Vec<RuleCheckCatalogRow>)> {
     RuleCheckEngineKind::ALL
         .into_iter()
         .map(|engine| {
@@ -522,7 +563,7 @@ fn disabled_engines(reason: &str) -> Vec<(RuleCheckEngineStatus, Vec<RuleCheckCa
                     engine,
                     label: engine.label().into(),
                     endpoint: engine.endpoint().into(),
-                    state: RuleCheckEngineState::Disabled,
+                    state,
                     rule_count: 0,
                     http_status: None,
                     error: Some(reason.into()),
@@ -534,9 +575,9 @@ fn disabled_engines(reason: &str) -> Vec<(RuleCheckEngineStatus, Vec<RuleCheckCa
 }
 
 fn build_overview_reply(
-    target: BackendTarget,
+    target: &BackendProbeTarget,
     results: Vec<(RuleCheckEngineStatus, Vec<RuleCheckCatalogRow>)>,
-    config: RuleCheckConfigSummary,
+    mut config: RuleCheckConfigSummary,
 ) -> RuleCheckOverviewReply {
     let mut engines = Vec::with_capacity(results.len());
     let mut rules = Vec::new();
@@ -548,12 +589,28 @@ fn build_overview_reply(
     let backend_reachable = engines
         .iter()
         .any(|e| matches!(e.state, RuleCheckEngineState::Ok | RuleCheckEngineState::Unsupported | RuleCheckEngineState::Error));
+    let spatial_ok = engines
+        .iter()
+        .find(|e| e.engine == RuleCheckEngineKind::Spatial)
+        .is_some_and(|e| e.state == RuleCheckEngineState::Ok);
+    let mut saw_spatial = false;
+    let mut supports_cfg = false;
+    for r in &rules {
+        if r.engine == RuleCheckEngineKind::Spatial {
+            saw_spatial = true;
+            if r.precise_refinable.is_some() || r.relation.is_some() {
+                supports_cfg = true;
+                break;
+            }
+        }
+    }
+    config.backend_supports_config = (spatial_ok && saw_spatial).then_some(supports_cfg);
     RuleCheckOverviewReply {
         schema: proto::SCHEMA,
         agent_version: AGENT_VERSION.into(),
         at: timefmt::now_iso(),
-        backend_enabled: target.enabled,
-        backend_port: target.port,
+        backend_enabled: target.enabled(),
+        backend_port: target.port(),
         backend_reachable,
         total_rules: rules.len(),
         ready_engines,
@@ -612,7 +669,7 @@ async fn fetch_engine(engine: RuleCheckEngineKind, port: u16) -> (RuleCheckEngin
                     state: RuleCheckEngineState::Error,
                     rule_count: 0,
                     http_status: Some(status),
-                    error: Some(format!("规则目录 JSON 解析失败：{e}")),
+                    error: Some(format!("规则目录 JSON 解析失败：{}", sanitize_relay_text(&e.to_string()))),
                 },
                 Vec::new(),
             ),
@@ -684,19 +741,19 @@ async fn fetch_backend_json(port: u16, path: &str) -> Result<(u16, Vec<u8>), Fet
     let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(&addr))
         .await
         .map_err(|_| FetchFailure::Offline(format!("连接后端 {addr} 超时")))?
-        .map_err(|e| FetchFailure::Offline(format!("后端未运行或无法连接 ({addr})：{e}")))?;
+        .map_err(|e| FetchFailure::Offline(format!("后端未运行或无法连接 ({addr})：{}", sanitize_relay_text(&e.to_string()))))?;
 
     let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n");
     tokio::time::timeout(WRITE_TIMEOUT, stream.write_all(req.as_bytes()))
         .await
         .map_err(|_| FetchFailure::Error { status: None, message: "向后端发送请求超时".into() })?
-        .map_err(|e| FetchFailure::Error { status: None, message: format!("向后端发送请求失败：{e}") })?;
+        .map_err(|e| FetchFailure::Error { status: None, message: format!("向后端发送请求失败：{}", sanitize_relay_text(&e.to_string())) })?;
 
     let mut raw = Vec::with_capacity(4096);
     tokio::time::timeout(READ_TIMEOUT, (&mut stream).take((MAX_HTTP_BYTES + 1) as u64).read_to_end(&mut raw))
         .await
         .map_err(|_| FetchFailure::Error { status: None, message: "等待后端规则目录响应超时".into() })?
-        .map_err(|e| FetchFailure::Error { status: None, message: format!("读取后端响应失败：{e}") })?;
+        .map_err(|e| FetchFailure::Error { status: None, message: format!("读取后端响应失败：{}", sanitize_relay_text(&e.to_string())) })?;
 
     if raw.len() > MAX_HTTP_BYTES {
         return Err(FetchFailure::Error {
@@ -762,9 +819,36 @@ fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>, &'static str> {
     Ok(out)
 }
 
-pub(crate) fn mock_overview() -> RuleCheckOverviewReply {
-    let mut reply: RuleCheckOverviewReply = serde_json::from_str(proto::fixtures::RULE_CHECK_OVERVIEW)
-        .unwrap_or_else(|e| panic!("rule-check-overview.json fixture invalid: {e}"));
+pub(crate) fn mock_overview(site: &Site) -> RuleCheckOverviewReply {
+    if let Some(snap) = site.stack() {
+        if snap.first_run {
+            let target = BackendProbeTarget::Disabled { reason: "站点尚未配置，规则目录不可用".into() };
+            return build_overview_reply(
+                &target,
+                synth_engines(RuleCheckEngineState::Disabled, "站点尚未配置，规则目录不可用"),
+                RuleCheckConfigSummary::default(),
+            );
+        }
+        let svc = snap.services.iter().find(|s| s.svc == SvcName::Backend);
+        if svc.is_some_and(|s| !s.enabled) {
+            let target = BackendProbeTarget::Disabled { reason: "后端服务已禁用，规则目录不可用".into() };
+            return build_overview_reply(
+                &target,
+                synth_engines(RuleCheckEngineState::Disabled, "后端服务已禁用，规则目录不可用"),
+                RuleCheckConfigSummary::default(),
+            );
+        }
+        if !snap.backend_ok() {
+            let port = svc.map(|s| s.port).filter(|&p| p > 0).or(Some(stackcfg::DEFAULT_PORTS[1]));
+            let reason = svc
+                .map(|s| sanitize_relay_text(&s.reason))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "后端未运行".into());
+            let target = BackendProbeTarget::Offline { port, reason: reason.clone() };
+            return build_overview_reply(&target, synth_engines(RuleCheckEngineState::Offline, &reason), RuleCheckConfigSummary::default());
+        }
+    }
+    let mut reply: RuleCheckOverviewReply = serde_json::from_str(proto::fixtures::RULE_CHECK_OVERVIEW).unwrap_or_default();
     reply.schema = proto::SCHEMA;
     reply.agent_version = AGENT_VERSION.into();
     reply.at = timefmt::now_iso();
@@ -846,52 +930,71 @@ mod tests {
     #[tokio::test]
     async fn fetch_all_four_engines_and_normalize_fields() {
         let (port, handle) = spawn_mock_backend("all_ok").await;
-        let target = BackendTarget { enabled: true, port: Some(port) };
+        let target = BackendProbeTarget::Ready { port };
         let results = vec![
             fetch_engine(RuleCheckEngineKind::Spatial, port).await,
             fetch_engine(RuleCheckEngineKind::Bran, port).await,
             fetch_engine(RuleCheckEngineKind::Rooms, port).await,
             fetch_engine(RuleCheckEngineKind::Attrs, port).await,
         ];
-        let reply = build_overview_reply(target, results, RuleCheckConfigSummary::default());
+        let reply = build_overview_reply(&target, results, RuleCheckConfigSummary::default());
         handle.abort();
 
         assert_eq!(reply.ready_engines, 4);
         assert_eq!(reply.total_rules, 4);
         assert!(reply.backend_reachable);
+        assert_eq!(reply.config.backend_supports_config, Some(true));
         assert_eq!(reply.rules[0].threshold_mm, Some(100.0));
         assert_eq!(reply.rules[0].precise_refinable, Some(true));
-        assert_eq!(reply.rules[0].http_status_or_none(), None);
         assert_eq!(reply.engines[0].http_status, Some(200));
         assert_eq!(reply.rules[0].relation.as_ref().map(|r| r.peer_id.as_str()), Some("layout-002"));
         assert_eq!(reply.rules[1].engine, RuleCheckEngineKind::Bran);
     }
 
-    trait TestExt {
-        fn http_status_or_none(&self) -> Option<u16> {
-            None
-        }
-    }
-    impl TestExt for RuleCheckCatalogRow {}
-
     #[tokio::test]
-    async fn partial_legacy_backend_marks_404_as_unsupported() {
+    async fn partial_legacy_backend_marks_404_as_unsupported_and_detects_missing_config_support() {
         let (port, handle) = spawn_mock_backend("partial").await;
-        let target = BackendTarget { enabled: true, port: Some(port) };
+        let target = BackendProbeTarget::Ready { port };
         let results = vec![
             fetch_engine(RuleCheckEngineKind::Spatial, port).await,
             fetch_engine(RuleCheckEngineKind::Bran, port).await,
             fetch_engine(RuleCheckEngineKind::Rooms, port).await,
             fetch_engine(RuleCheckEngineKind::Attrs, port).await,
         ];
-        let reply = build_overview_reply(target, results, RuleCheckConfigSummary::default());
+        let reply = build_overview_reply(&target, results, RuleCheckConfigSummary::default());
         handle.abort();
 
         assert_eq!(reply.ready_engines, 3);
         assert_eq!(reply.total_rules, 1);
         assert!(reply.backend_reachable);
+        assert_eq!(reply.config.backend_supports_config, Some(true));
         assert_eq!(reply.engines[3].state, RuleCheckEngineState::Unsupported);
         assert_eq!(reply.engines[3].http_status, Some(404));
+
+        // 模拟老版 gen-model（无 precise_refinable 与 relation 字段）
+        let legacy_rows = vec![RuleCheckCatalogRow {
+            engine: RuleCheckEngineKind::Spatial,
+            id: "layout-001".into(),
+            issue: 178,
+            discipline: "布置".into(),
+            title: "净距".into(),
+            requirement: ">=100".into(),
+            unit: "mm".into(),
+            threshold_mm: Some(100.0),
+            precise_refinable: None,
+            relation: None,
+        }];
+        let legacy_status = RuleCheckEngineStatus {
+            engine: RuleCheckEngineKind::Spatial,
+            label: "空间净距".into(),
+            endpoint: "/api/v1/rule-check/rules".into(),
+            state: RuleCheckEngineState::Ok,
+            rule_count: 1,
+            http_status: Some(200),
+            error: None,
+        };
+        let legacy_reply = build_overview_reply(&target, vec![(legacy_status, legacy_rows)], RuleCheckConfigSummary::default());
+        assert_eq!(legacy_reply.config.backend_supports_config, Some(false));
     }
 
     #[tokio::test]
@@ -900,7 +1003,10 @@ mod tests {
         let unused_port = listener.local_addr().unwrap().port();
         drop(listener);
 
-        let target = BackendTarget { enabled: true, port: Some(unused_port) };
+        let target = BackendProbeTarget::Offline {
+            port: Some(unused_port),
+            reason: "未连接".into(),
+        };
         let cfg = RuleCheckConfigSummary {
             state: RuleCheckConfigState::DefaultOnly,
             ..Default::default()
@@ -911,9 +1017,10 @@ mod tests {
             fetch_engine(RuleCheckEngineKind::Rooms, unused_port).await,
             fetch_engine(RuleCheckEngineKind::Attrs, unused_port).await,
         ];
-        let reply = build_overview_reply(target, results, cfg);
+        let reply = build_overview_reply(&target, results, cfg);
         assert_eq!(reply.ready_engines, 0);
         assert!(!reply.backend_reachable);
+        assert!(reply.config.backend_supports_config.is_none());
         assert!(reply.engines.iter().all(|e| e.state == RuleCheckEngineState::Offline));
         assert_eq!(reply.config.state, RuleCheckConfigState::DefaultOnly);
     }
@@ -943,12 +1050,52 @@ mod tests {
         );
         assert!(from_res.scope_naming_summary.as_ref().unwrap().instrument_site_keywords.is_none());
 
-        // 宽松强转（数字 / 数字字符串）与 gen-model config 0.14 对齐
-        std::fs::write(work.join("rule_check.toml"), "[rooms]\nelectrical_room_numbers = [512, \"1N0304\"]\ncabinet_row_gap_max_mm = \"250\"\n").unwrap();
+        // 宽松强转（数字 / 数字字符串）与全部 11 个 [rooms] + 5 个 [scope_naming] 键覆盖校验
+        std::fs::write(
+            work.join("rule_check.toml"),
+            r#"
+[rooms]
+cabinet_row_gap_max_mm = "250"
+cabinet_row_depth_tol_mm = 420
+electrical_room_numbers = [512, "1N0304"]
+electrical_room_keywords = ["配电室"]
+cabinet_name_suffixes = ["RD"]
+battery_name_keywords = ["BT"]
+transformer_name_suffixes = ["TR"]
+exit_min_spacing_mm = 6500
+exit_2_room_len_mm = 7500
+exit_3_room_len_mm = 65000
+door_search_margin_mm = "550"
+
+[scope_naming]
+instrument_site_keywords = ["INSTHB"]
+instrument_tubing_zone_keywords = ["ITUB"]
+instrument_device_zone_keywords = ["INST"]
+electrical_site_keywords = ["ELECHB"]
+small_box_zone_keywords = ["YK"]
+"#,
+        )
+        .unwrap();
         let from_work = inspect_rule_check_config(&work, None, None);
         assert_eq!(from_work.state, RuleCheckConfigState::Loaded);
-        assert_eq!(from_work.rooms_summary.as_ref().unwrap().electrical_room_numbers, Some(vec!["512".into(), "1N0304".into()]));
-        assert_eq!(from_work.rooms_summary.as_ref().unwrap().cabinet_row_gap_max_mm, Some(250.0));
+        let rs = from_work.rooms_summary.as_ref().unwrap();
+        assert_eq!(rs.electrical_room_numbers, Some(vec!["512".into(), "1N0304".into()]));
+        assert_eq!(rs.cabinet_row_gap_max_mm, Some(250.0));
+        assert_eq!(rs.cabinet_row_depth_tol_mm, Some(420.0));
+        assert_eq!(rs.exit_min_spacing_mm, Some(6500.0));
+        assert_eq!(rs.exit_2_room_len_mm, Some(7500.0));
+        assert_eq!(rs.exit_3_room_len_mm, Some(65000.0));
+        assert_eq!(rs.door_search_margin_mm, Some(550.0));
+        let rs_val = serde_json::to_value(rs).unwrap();
+        for (k, v) in rs_val.as_object().unwrap() {
+            assert!(!v.is_null(), "[rooms].{k} 应全量解析非空");
+        }
+        let sn = from_work.scope_naming_summary.as_ref().unwrap();
+        assert_eq!(sn.small_box_zone_keywords, Some(vec!["YK".into()]));
+        let sn_val = serde_json::to_value(sn).unwrap();
+        for (k, v) in sn_val.as_object().unwrap() {
+            assert!(!v.is_null(), "[scope_naming].{k} 应全量解析非空");
+        }
 
         let db_opt = db_dir.join("DbOption.toml");
         std::fs::write(db_dir.join("rule_check.toml"), "[rooms]\nelectrical_room_numbers = [\"R999\"]\n").unwrap();
@@ -968,13 +1115,14 @@ mod tests {
         assert!(parse_err.active_path.is_none());
         assert!(!parse_err.candidates[0].active);
         let warn = parse_err.warning.unwrap();
+        assert!(warn.contains("bad.toml"), "失败告警应指明出错文件路径：{warn}");
         assert!(!warn.contains("DO_NOT_ECHO") && !warn.contains("broken = ["), "错误摘要不回传源码原文：{warn}");
 
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn read_backend_work_and_env_ignores_host_env_and_matches_case_insensitively() {
+    fn read_backend_work_and_env_ignores_host_env_and_respects_platform_case_policy() {
         let root = temp_dir("env-tbl");
         let (default_work, exp_none, db_none) = read_backend_work_and_env_from_table(&root, None);
         assert_eq!(default_work, root.join("work").join("backend"));
@@ -985,8 +1133,8 @@ mod tests {
 [backend]
 work_dir = "custom_be"
 [backend.env]
-rule_check_config = "custom/rules.toml"
-db_option_file = "D:/cfg/DbOption.toml"
+RULE_CHECK_CONFIG = "custom/rules.toml"
+DB_OPTION_FILE = "D:/cfg/DbOption.toml"
 SECRET_API_KEY = "must_not_leak"
 "#
         .parse()
@@ -995,54 +1143,94 @@ SECRET_API_KEY = "must_not_leak"
         assert_eq!(work, root.join("custom_be"));
         assert_eq!(exp.as_deref(), Some("custom/rules.toml"));
         assert_eq!(db.as_deref(), Some("D:/cfg/DbOption.toml"));
+
+        let lower_tbl: toml::Table = r#"
+[backend]
+[backend.env]
+rule_check_config = "lower/rules.toml"
+"#
+        .parse()
+        .unwrap();
+        let (_, lower_exp, _) = read_backend_work_and_env_from_table(&root, Some(&lower_tbl));
+        if cfg!(windows) {
+            assert_eq!(lower_exp.as_deref(), Some("lower/rules.toml"));
+        } else {
+            assert!(lower_exp.is_none());
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn resolve_backend_target_avoids_blind_8022_when_unconfigured() {
-        assert_eq!(resolve_backend_target_from_toml(None, None), BackendTarget { enabled: false, port: None });
+    fn resolve_backend_target_avoids_blind_8022_and_foreign_listeners() {
+        assert!(matches!(resolve_backend_target_from_toml(None, None), BackendProbeTarget::Disabled { .. }));
 
         let no_be: toml::Table = "[project]\nname = \"A\"\n".parse().unwrap();
-        assert_eq!(resolve_backend_target_from_toml(Some(&no_be), None), BackendTarget { enabled: false, port: None });
+        assert!(matches!(resolve_backend_target_from_toml(Some(&no_be), None), BackendProbeTarget::Disabled { .. }));
 
         let be_default_port: toml::Table = "[backend]\nwork_dir = \"work/backend\"\n".parse().unwrap();
-        assert_eq!(resolve_backend_target_from_toml(Some(&be_default_port), None), BackendTarget { enabled: true, port: Some(8022) });
+        assert!(matches!(
+            resolve_backend_target_from_toml(Some(&be_default_port), None),
+            BackendProbeTarget::Offline { port: Some(8022), .. }
+        ));
 
         let be_off: toml::Table = "[backend]\nenabled = false\nport = 8025\n".parse().unwrap();
-        assert_eq!(resolve_backend_target_from_toml(Some(&be_off), None), BackendTarget { enabled: false, port: None });
+        assert!(matches!(resolve_backend_target_from_toml(Some(&be_off), None), BackendProbeTarget::Disabled { .. }));
 
-        let snap = StackState {
+        let make_snap = |first_run: bool, enabled: bool, state: SvcState, port: u16, ours: bool| StackState {
             generated_at: std::time::SystemTime::now(),
             elapsed_ms: 0,
             stack_version: String::new(),
-            first_run: false,
+            first_run,
             name: String::new(),
             root: String::new(),
             project: None,
             urls: Urls { frontend: String::new(), backend: String::new(), ops: String::new(), rs_server: String::new() },
             lock: Default::default(),
             backend: None,
-            backend_config_generated: true,
+            backend_config_generated: !first_run,
             drift: Vec::new(),
             guard: Default::default(),
             backend_exe_note: String::new(),
             services: vec![ServiceState {
                 svc: SvcName::Backend,
-                enabled: true,
-                state: SvcState::Ok,
+                enabled,
+                state,
                 reason_code: ReasonCode::None,
-                reason: String::new(),
+                reason: if state == SvcState::Ok { String::new() } else { "未启动或被占用".into() },
                 checked: String::new(),
                 next: String::new(),
-                port: 18022,
-                pid: 1,
-                ours: true,
+                port,
+                pid: if state == SvcState::Ok { 1 } else { 0 },
+                ours,
                 started_at: None,
                 version: String::new(),
                 log: String::new(),
             }],
         };
-        assert_eq!(resolve_backend_target_from_toml(None, Some(&snap)), BackendTarget { enabled: true, port: Some(18022) });
+
+        // 关键 P2-1：真实驱动即使在 first_run=true 时也会塞入 port=8022 / enabled=true 的后端服务行，此时必须按未配置 Disabled 处理。
+        let first_run_snap = make_snap(true, true, SvcState::Stopped, 8022, false);
+        assert!(matches!(
+            resolve_backend_target_from_toml(None, Some(&first_run_snap)),
+            BackendProbeTarget::Disabled { .. }
+        ));
+        assert!(matches!(
+            resolve_backend_target_from_toml(Some(&be_default_port), Some(&first_run_snap)),
+            BackendProbeTarget::Disabled { .. }
+        ));
+
+        // 端口被外部程序占用（PortTaken / Stopped）：不探测端口，直接 Offline
+        let port_taken_snap = make_snap(false, true, SvcState::Bad, 18022, false);
+        assert!(matches!(
+            resolve_backend_target_from_toml(Some(&be_default_port), Some(&port_taken_snap)),
+            BackendProbeTarget::Offline { port: Some(18022), .. }
+        ));
+
+        let ok_snap = make_snap(false, true, SvcState::Ok, 18022, true);
+        assert_eq!(
+            resolve_backend_target_from_toml(Some(&be_default_port), Some(&ok_snap)),
+            BackendProbeTarget::Ready { port: 18022 }
+        );
     }
 
     #[test]

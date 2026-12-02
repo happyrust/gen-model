@@ -13716,11 +13716,11 @@ var _hoisted_14$33 = [
 	"onClick"
 ];
 var _hoisted_15$31 = { class: "site-kid-name" };
-var _hoisted_16$29 = {
+var _hoisted_16$30 = {
 	key: 0,
 	class: "site-kid-tag"
 };
-var _hoisted_17$27 = { class: "sidebar-foot" };
+var _hoisted_17$28 = { class: "sidebar-foot" };
 // src/components/layout/FleetSidebar.vue
 var FleetSidebar_default = /* @__PURE__ */ defineComponent({
 	__name: "FleetSidebar",
@@ -13897,12 +13897,12 @@ var FleetSidebar_default = /* @__PURE__ */ defineComponent({
 						}, [
 							createBaseVNode("span", { class: normalizeClass(["site-mark", k.tone]) }, [createVNode(SiteMark, { health: k.health }, null, 8, ["health"])], 2),
 							createBaseVNode("span", _hoisted_15$31, toDisplayString(k.title), 1),
-							k.tag ? (openBlock(), createElementBlock("span", _hoisted_16$29, "默认")) : createCommentVNode("", true),
+							k.tag ? (openBlock(), createElementBlock("span", _hoisted_16$30, "默认")) : createCommentVNode("", true),
 							createBaseVNode("span", { class: normalizeClass(["site-word", k.wordCls]) }, toDisplayString(k.word), 3)
 						], 10, _hoisted_14$33);
 					}), 128))])) : createCommentVNode("", true)], 64);
 				}), 128))]),
-				createBaseVNode("div", _hoisted_17$27, [createBaseVNode("button", {
+				createBaseVNode("div", _hoisted_17$28, [createBaseVNode("button", {
 					class: "sidebar-add-btn",
 					"aria-label": "连接或导入站点",
 					"data-tip": "粘贴分享链接快速导入站点，或手动填 IP 连接",
@@ -15636,11 +15636,11 @@ var _hoisted_12$37 = ["aria-disabled", "data-tip"];
 var _hoisted_13$34 = ["aria-disabled", "data-tip"];
 var _hoisted_14$32 = ["aria-disabled", "data-tip"];
 var _hoisted_15$30 = ["aria-disabled", "data-tip"];
-var _hoisted_16$28 = {
+var _hoisted_16$29 = {
 	id: "page-alert-text",
 	class: "pa-text"
 };
-var _hoisted_17$26 = { class: "sub-row" };
+var _hoisted_17$27 = { class: "sub-row" };
 var _hoisted_18$26 = { class: "sub-left" };
 var _hoisted_19$23 = [
 	"aria-checked",
@@ -16004,14 +16004,14 @@ var HeroStatusRow_default = /* @__PURE__ */ defineComponent({
 					role: "alert"
 				}, [
 					createVNode(AppIcon_default, { name: "alert" }),
-					createBaseVNode("span", _hoisted_16$28, toDisplayString(unref(status).connView.alertText), 1),
+					createBaseVNode("span", _hoisted_16$29, toDisplayString(unref(status).connView.alertText), 1),
 					createBaseVNode("button", {
 						id: "page-alert-btn",
 						class: "btn-sm",
 						onClick: _cache[5] || (_cache[5] = ($event) => unref(status).retryNow())
 					}, toDisplayString(unref(status).connView.alertBtn), 1)
 				], 2),
-				createBaseVNode("div", _hoisted_17$26, [createBaseVNode("div", _hoisted_18$26, [
+				createBaseVNode("div", _hoisted_17$27, [createBaseVNode("div", _hoisted_18$26, [
 					createBaseVNode("button", {
 						id: "queue-toggle",
 						type: "button",
@@ -20478,8 +20478,8 @@ var _hoisted_12$36 = ["aria-current"];
 var _hoisted_13$33 = ["aria-current"];
 var _hoisted_14$31 = ["aria-current"];
 var _hoisted_15$29 = ["aria-current"];
-var _hoisted_16$27 = { class: "top-right" };
-var _hoisted_17$25 = ["data-tip"];
+var _hoisted_16$28 = { class: "top-right" };
+var _hoisted_17$26 = ["data-tip"];
 var _hoisted_18$25 = { value: "" };
 var _hoisted_19$22 = ["value"];
 var _hoisted_20$20 = ["data-tip"];
@@ -20640,7 +20640,7 @@ var TopHeader_default = /* @__PURE__ */ defineComponent({
 						onClick: _cache[9] || (_cache[9] = ($event) => unref(ui).switchView("jobs"))
 					}, "任务记录", 10, _hoisted_15$29)
 				]),
-				createBaseVNode("div", _hoisted_16$27, [
+				createBaseVNode("div", _hoisted_16$28, [
 					createBaseVNode("div", {
 						class: "select-wrap",
 						"data-tip": serverTip.value
@@ -20658,7 +20658,7 @@ var TopHeader_default = /* @__PURE__ */ defineComponent({
 						}), 128)),
 						_cache[17] || (_cache[17] = createBaseVNode("option", { value: "__add__" }, "+ 指定服务器 IP…", -1)),
 						_cache[18] || (_cache[18] = createBaseVNode("option", { value: "__import__" }, "+ 粘贴分享链接导入…", -1))
-					], 32)), [[unref(vSelectValue), unref(fleet).activeBase]])], 8, _hoisted_17$25),
+					], 32)), [[unref(vSelectValue), unref(fleet).activeBase]])], 8, _hoisted_17$26),
 					createBaseVNode("div", {
 						id: "site-select-wrap",
 						class: normalizeClass(["select-wrap site-select-wrap", { hidden: !siteSelectOn.value }]),
@@ -21124,12 +21124,12 @@ var _hoisted_15$28 = {
 	id: "changelog-empty",
 	class: "empty-hint"
 };
-var _hoisted_16$26 = {
+var _hoisted_16$27 = {
 	key: 1,
 	id: "changelog-list",
 	class: "cl-list"
 };
-var _hoisted_17$24 = { class: "cl-release-head" };
+var _hoisted_17$25 = { class: "cl-release-head" };
 var _hoisted_18$24 = { class: "cl-release-title" };
 var _hoisted_19$21 = { class: "cl-release-meta" };
 var _hoisted_20$19 = { class: "tag-pill" };
@@ -21191,11 +21191,11 @@ var ChangelogModal_default = /* @__PURE__ */ defineComponent({
 							placeholder: "搜索版本号、特性、ADR 或问题编号（如 0.1.57、Ubuntu、校审、#403）…",
 							"aria-label": "搜索更新日志"
 						}, null, 512), [[vModelText, keyword.value]]), createBaseVNode("span", _hoisted_14$30, toDisplayString(filtered.value.length) + " 个版本批次 · " + toDisplayString(totalItems.value) + " 条记录", 1)])]),
-						filtered.value.length === 0 ? (openBlock(), createElementBlock("div", _hoisted_15$28, " 没有匹配的更新记录，请尝试清空搜索词或切换「全部组件」。 ")) : (openBlock(), createElementBlock("div", _hoisted_16$26, [(openBlock(true), createElementBlock(Fragment, null, renderList(filtered.value, (rel) => {
+						filtered.value.length === 0 ? (openBlock(), createElementBlock("div", _hoisted_15$28, " 没有匹配的更新记录，请尝试清空搜索词或切换「全部组件」。 ")) : (openBlock(), createElementBlock("div", _hoisted_16$27, [(openBlock(true), createElementBlock(Fragment, null, renderList(filtered.value, (rel) => {
 							return openBlock(), createElementBlock("section", {
 								key: rel.id,
 								class: "cl-release-card"
-							}, [createBaseVNode("div", _hoisted_17$24, [createBaseVNode("div", null, [createBaseVNode("div", _hoisted_18$24, toDisplayString(rel.headline), 1), createBaseVNode("div", _hoisted_19$21, toDisplayString(rel.date), 1)]), createBaseVNode("span", _hoisted_20$19, toDisplayString(rel.tag), 1)]), (openBlock(true), createElementBlock(Fragment, null, renderList(rel.sections, (sec) => {
+							}, [createBaseVNode("div", _hoisted_17$25, [createBaseVNode("div", null, [createBaseVNode("div", _hoisted_18$24, toDisplayString(rel.headline), 1), createBaseVNode("div", _hoisted_19$21, toDisplayString(rel.date), 1)]), createBaseVNode("span", _hoisted_20$19, toDisplayString(rel.tag), 1)]), (openBlock(true), createElementBlock(Fragment, null, renderList(rel.sections, (sec) => {
 								return openBlock(), createElementBlock("div", {
 									key: rel.id + ":" + sec.comp,
 									class: "cl-comp-group"
@@ -21239,8 +21239,8 @@ var _hoisted_12$34 = ["value"];
 var _hoisted_13$31 = { class: "field-row" };
 var _hoisted_14$29 = ["value"];
 var _hoisted_15$27 = { class: "select-wrap" };
-var _hoisted_16$25 = ["placeholder"];
-var _hoisted_17$23 = ["placeholder"];
+var _hoisted_16$26 = ["placeholder"];
+var _hoisted_17$24 = ["placeholder"];
 var _hoisted_18$23 = ["placeholder"];
 var _hoisted_19$20 = {
 	class: "port-grid",
@@ -21517,7 +21517,7 @@ var CreateSiteModal_default = /* @__PURE__ */ defineComponent({
 								ref: dbHostEl,
 								type: "text",
 								placeholder: unref(v).placeholders.dbHost
-							}, null, 8, _hoisted_16$25),
+							}, null, 8, _hoisted_16$26),
 							_cache[31] || (_cache[31] = createBaseVNode("label", { for: "site-db-user" }, "数据库用户名", -1)),
 							createBaseVNode("input", {
 								id: "site-db-user",
@@ -21525,7 +21525,7 @@ var CreateSiteModal_default = /* @__PURE__ */ defineComponent({
 								ref: dbUserEl,
 								type: "text",
 								placeholder: unref(v).placeholders.dbUser
-							}, null, 8, _hoisted_17$23),
+							}, null, 8, _hoisted_17$24),
 							_cache[32] || (_cache[32] = createBaseVNode("label", { for: "site-db-pass" }, "数据库密码", -1)),
 							createBaseVNode("input", {
 								id: "site-db-pass",
@@ -23034,8 +23034,8 @@ var _hoisted_12$32 = { class: "check" };
 var _hoisted_13$29 = { class: "form-grid" };
 var _hoisted_14$27 = { class: "share-out-row" };
 var _hoisted_15$26 = ["value"];
-var _hoisted_16$24 = { class: "modal-foot" };
-var _hoisted_17$22 = ["disabled"];
+var _hoisted_16$25 = { class: "modal-foot" };
+var _hoisted_17$23 = ["disabled"];
 var _hoisted_18$22 = ["disabled"];
 // src/modals/ShareSitesModal.vue
 var ShareSitesModal_default = /* @__PURE__ */ defineComponent({
@@ -23197,7 +23197,7 @@ var ShareSitesModal_default = /* @__PURE__ */ defineComponent({
 							role: "status"
 						}, toDisplayString(unref(s).msgText), 3)
 					]),
-					createBaseVNode("div", _hoisted_16$24, [
+					createBaseVNode("div", _hoisted_16$25, [
 						createBaseVNode("button", {
 							type: "button",
 							onClick: _cache[6] || (_cache[6] = ($event) => unref(fleet).closeShareSitesModal())
@@ -23210,7 +23210,7 @@ var ShareSitesModal_default = /* @__PURE__ */ defineComponent({
 						}, [createVNode(AppIcon_default, {
 							name: "copy",
 							cls: "sm"
-						}), _cache[21] || (_cache[21] = createTextVNode("复制通用口令", -1))], 8, _hoisted_17$22),
+						}), _cache[21] || (_cache[21] = createTextVNode("复制通用口令", -1))], 8, _hoisted_17$23),
 						createBaseVNode("button", {
 							id: "btn-copy-share-link",
 							type: "button",
@@ -24552,7 +24552,11 @@ function engineStateBadge(state) {
 		};
 	}
 }
-function configStateBadge(state) {
+function configStateBadge(state, backendSupportsConfig) {
+	if (backendSupportsConfig === false && state !== "default_only") return {
+		tone: "warn",
+		label: "后端版本不支持读取"
+	};
 	switch (state) {
 		case "loaded": return {
 			tone: "ok",
@@ -24577,7 +24581,7 @@ function configStateBadge(state) {
 	}
 }
 var useRuleCheckStore = defineStore("ruleCheck", () => {
-	const ui = useUiStore();
+	useUiStore();
 	const fleet = useFleetStore();
 	const overview = /* @__PURE__ */ shallowRef(null);
 	const loading = /* @__PURE__ */ ref(false);
@@ -24648,6 +24652,11 @@ var useRuleCheckStore = defineStore("ruleCheck", () => {
 			badge: "全部就绪",
 			headline: `已加载 ${ov.total_rules} 条内置规范规则（${ov.ready_engines} / ${ov.total_engines} 引擎）`
 		};
+		if (ov.ready_engines === 0 && ov.total_engines > 0) return {
+			tone: "bad",
+			badge: "目录不可用",
+			headline: "后端已运行，但 4 个规则目录接口均未开放或异常"
+		};
 		return {
 			tone: "warn",
 			badge: "部分就绪",
@@ -24680,7 +24689,7 @@ var useRuleCheckStore = defineStore("ruleCheck", () => {
 		loading.value = false;
 		if (fail && fail.status === 401) return;
 		if (fail) {
-			err.value = fail.status === 404 ? "当前代理版本暂未开放 /v1/rule-check/overview 接口" : errWhy(fail, fleet.activeBase, fleet.pageHost);
+			err.value = fail.status === 404 ? RULE_CHECK_AGENT_OLD : errWhy(fail, fleet.activeBase, fleet.pageHost);
 			return;
 		}
 		if (!isValidOverviewReply(res)) {
@@ -24714,9 +24723,6 @@ var useRuleCheckStore = defineStore("ruleCheck", () => {
 		err.value = "";
 		resetFilters();
 	}
-	function afterSwitch() {
-		if (fleet.agentInfo !== null && (ui.curView === "rule-check" || ui.curView === "overview")) enter();
-	}
 	return {
 		overview,
 		loading,
@@ -24736,8 +24742,7 @@ var useRuleCheckStore = defineStore("ruleCheck", () => {
 		enter,
 		refresh,
 		resetFilters,
-		resetForTarget,
-		afterSwitch
+		resetForTarget
 	};
 });
 // src/stores/boot.ts
@@ -24813,7 +24818,6 @@ function bootApp() {
 	fleet.onTargetSwitch({ afterSwitch: project.afterSwitch });
 	fleet.onTargetSwitch({ afterSwitch: jobs.afterSwitch });
 	fleet.onTargetSwitch({ afterSwitch: data.afterSwitch });
-	fleet.onTargetSwitch({ afterSwitch: ruleCheck.afterSwitch });
 	fleet.onServerRemoved({
 		forget: upgrade.forgetServer,
 		afterListChange: () => {
@@ -24872,13 +24876,22 @@ function bootApp() {
 	status.histLoad();
 	fleet.probeAll();
 	startLoops();
-	watch(() => [fleet.agentInfo, Boolean(status.lastStatus)], ([info, hasStatus]) => {
+	watch([() => fleet.agentInfo, () => Boolean(status.lastStatus)], ([info, hasStatus]) => {
 		if (!info) return;
 		if (!ruleCheck.supported) {
 			ruleCheck.resetForTarget();
 			return;
 		}
 		if (hasStatus && !ruleCheck.overview && !ruleCheck.loading && !ruleCheck.err && (ui.curView === "overview" || ui.curView === "rule-check")) ruleCheck.enter();
+	});
+	watch(() => {
+		const snap = status.lastStatus;
+		if (!snap || !Array.isArray(snap.services)) return "";
+		const be = snap.services.find((s) => s.svc === "backend");
+		return be ? `${Boolean(snap.first_run)}:${be.enabled !== false}:${be.state ?? ""}` : "";
+	}, (nextState, prevState) => {
+		if (!prevState || !nextState || nextState === prevState) return;
+		if (fleet.agentInfo !== null && ruleCheck.supported && (ui.curView === "overview" || ui.curView === "rule-check")) ruleCheck.refresh();
 	});
 	openPendingImport();
 }
@@ -25030,8 +25043,8 @@ var _hoisted_14$26 = {
 	class: "up-key-box"
 };
 var _hoisted_15$25 = { class: "up-key-row" };
-var _hoisted_16$23 = { class: "cmp-grid" };
-var _hoisted_17$21 = { class: "cmp-card" };
+var _hoisted_16$24 = { class: "cmp-grid" };
+var _hoisted_17$22 = { class: "cmp-card" };
 var _hoisted_18$21 = { id: "up-cur-title" };
 var _hoisted_19$19 = {
 	id: "up-cur-tag",
@@ -25268,7 +25281,7 @@ var UpgradeModal_default = /* @__PURE__ */ defineComponent({
 							class: normalizeClass(unref(v).keyCls),
 							role: "status"
 						}, toDisplayString(unref(v).keyText), 3)]),
-						createBaseVNode("div", _hoisted_16$23, [createBaseVNode("div", _hoisted_17$21, [createBaseVNode("h4", null, [createBaseVNode("span", _hoisted_18$21, toDisplayString(unref(v).curTitle), 1), createBaseVNode("span", _hoisted_19$19, toDisplayString(unref(v).curTag), 1)]), createBaseVNode("div", _hoisted_20$17, [
+						createBaseVNode("div", _hoisted_16$24, [createBaseVNode("div", _hoisted_17$22, [createBaseVNode("h4", null, [createBaseVNode("span", _hoisted_18$21, toDisplayString(unref(v).curTitle), 1), createBaseVNode("span", _hoisted_19$19, toDisplayString(unref(v).curTag), 1)]), createBaseVNode("div", _hoisted_20$17, [
 							_cache[23] || (_cache[23] = createBaseVNode("span", { class: "k" }, "版本号", -1)),
 							createBaseVNode("span", _hoisted_21$17, toDisplayString(unref(v).curVer), 1),
 							_cache[24] || (_cache[24] = createBaseVNode("span", { class: "k" }, "构建 / Commit", -1)),
@@ -25565,8 +25578,8 @@ var _hoisted_14$25 = {
 	"data-collab-act": "guide-next"
 };
 var _hoisted_15$24 = ["data-collab-act", "data-collab-project"];
-var _hoisted_16$22 = { class: "ct-guide-right" };
-var _hoisted_17$20 = { class: "ct-card-head" };
+var _hoisted_16$23 = { class: "ct-guide-right" };
+var _hoisted_17$21 = { class: "ct-card-head" };
 var _hoisted_18$20 = { class: "ct-card-title" };
 // src/views/collab/CollabGuideCard.vue
 var CollabGuideCard_default = /* @__PURE__ */ defineComponent({
@@ -25631,7 +25644,7 @@ var CollabGuideCard_default = /* @__PURE__ */ defineComponent({
 							"data-collab-project": g.value.cur.targetKey
 						}, toDisplayString(g.value.cur.actLabel), 9, _hoisted_15$24)) : createCommentVNode("", true)
 					])
-				]), createBaseVNode("div", _hoisted_16$22, [createBaseVNode("div", _hoisted_17$20, [createBaseVNode("h3", _hoisted_18$20, toDisplayString(g.value.cur.exampleTitle), 1)]), (openBlock(true), createElementBlock(Fragment, null, renderList(g.value.cur.exampleRows, (r, i) => {
+				]), createBaseVNode("div", _hoisted_16$23, [createBaseVNode("div", _hoisted_17$21, [createBaseVNode("h3", _hoisted_18$20, toDisplayString(g.value.cur.exampleTitle), 1)]), (openBlock(true), createElementBlock(Fragment, null, renderList(g.value.cur.exampleRows, (r, i) => {
 					return openBlock(), createElementBlock("div", {
 						key: i,
 						class: "ct-define-row"
@@ -25699,8 +25712,8 @@ var _hoisted_12$29 = { class: "ct-gid" };
 var _hoisted_13$26 = { class: "tag-pill" };
 var _hoisted_14$24 = { class: "tag-pill" };
 var _hoisted_15$23 = { class: "collab-acts" };
-var _hoisted_16$21 = { class: "ct-chip-row" };
-var _hoisted_17$19 = { class: "ct-card" };
+var _hoisted_16$22 = { class: "ct-chip-row" };
+var _hoisted_17$20 = { class: "ct-card" };
 var _hoisted_18$19 = { class: "table-scroll" };
 var _hoisted_19$18 = { class: "data-table" };
 var _hoisted_20$16 = ["data-collab-project"];
@@ -25935,13 +25948,13 @@ var CollabOverview_default = /* @__PURE__ */ defineComponent({
 								kind: "btn-sm"
 							})
 						])
-					]), createBaseVNode("div", _hoisted_16$21, [(openBlock(true), createElementBlock(Fragment, null, renderList(g.chips, (c, i) => {
+					]), createBaseVNode("div", _hoisted_16$22, [(openBlock(true), createElementBlock(Fragment, null, renderList(g.chips, (c, i) => {
 						return openBlock(), createElementBlock("span", {
 							key: i,
 							class: "ct-member-chip"
 						}, [createBaseVNode("b", null, toDisplayString(c.name), 1), createTextVNode(" · " + toDisplayString(c.dbs) + toDisplayString(c.onBroker ? " · broker 在这台" : ""), 1)]);
 					}), 128))])], 8, _hoisted_10$30);
-				}), 128))])])) : createCommentVNode("", true), createBaseVNode("section", _hoisted_17$19, [_cache[2] || (_cache[2] = createBaseVNode("div", { class: "ct-card-head" }, [createBaseVNode("h3", { class: "ct-card-title" }, "可组网的工程")], -1)), createBaseVNode("div", _hoisted_18$19, [createBaseVNode("table", _hoisted_19$18, [_cache[1] || (_cache[1] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+				}), 128))])])) : createCommentVNode("", true), createBaseVNode("section", _hoisted_17$20, [_cache[2] || (_cache[2] = createBaseVNode("div", { class: "ct-card-head" }, [createBaseVNode("h3", { class: "ct-card-title" }, "可组网的工程")], -1)), createBaseVNode("div", _hoisted_18$19, [createBaseVNode("table", _hoisted_19$18, [_cache[1] || (_cache[1] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
 					createBaseVNode("th", null, "工程代号"),
 					createBaseVNode("th", null, "站点"),
 					createBaseVNode("th", null, "组"),
@@ -27623,8 +27636,8 @@ var _hoisted_12$26 = ["aria-disabled"];
 var _hoisted_13$24 = ["aria-disabled"];
 var _hoisted_14$23 = ["aria-disabled"];
 var _hoisted_15$22 = ["aria-disabled"];
-var _hoisted_16$20 = ["aria-disabled"];
-var _hoisted_17$18 = ["aria-disabled"];
+var _hoisted_16$21 = ["aria-disabled"];
+var _hoisted_17$19 = ["aria-disabled"];
 var _hoisted_18$18 = ["aria-disabled"];
 var _hoisted_19$17 = { "data-collab-status-banner": "" };
 var _hoisted_20$15 = {
@@ -27866,13 +27879,13 @@ var CollabStatus_default = /* @__PURE__ */ defineComponent({
 						class: "btn-sm",
 						"data-collab-act": "edit",
 						"aria-disabled": v.value.top.dis ? "true" : void 0
-					}, "改分库 / 地址…", 8, _hoisted_16$20),
+					}, "改分库 / 地址…", 8, _hoisted_16$21),
 					createBaseVNode("button", {
 						type: "button",
 						class: "btn-sm",
 						"data-collab-act": "rotate",
 						"aria-disabled": v.value.top.dis ? "true" : void 0
-					}, [createVNode(AppIcon_default, { name: "key" }), _cache[6] || (_cache[6] = createTextVNode("轮换密钥…", -1))], 8, _hoisted_17$18),
+					}, [createVNode(AppIcon_default, { name: "key" }), _cache[6] || (_cache[6] = createTextVNode("轮换密钥…", -1))], 8, _hoisted_17$19),
 					createBaseVNode("button", {
 						type: "button",
 						class: "danger btn-sm",
@@ -28275,8 +28288,8 @@ var _hoisted_12$25 = ["data-member"];
 var _hoisted_13$23 = { class: "ct-field" };
 var _hoisted_14$22 = ["data-member"];
 var _hoisted_15$21 = { class: "ct-field" };
-var _hoisted_16$19 = ["data-member"];
-var _hoisted_17$17 = ["data-collab-dbs", "data-stamp"];
+var _hoisted_16$20 = ["data-member"];
+var _hoisted_17$18 = ["data-collab-dbs", "data-stamp"];
 var _hoisted_18$17 = ["data-collab-member-err"];
 var _hoisted_19$16 = { class: "ct-side" };
 var _hoisted_20$14 = {
@@ -28386,7 +28399,7 @@ var CollabAssign_default = /* @__PURE__ */ defineComponent({
 							type: "text",
 							"data-collab-field": "advertise",
 							"data-member": c.key
-						}, null, 8, _hoisted_16$19), [[unref(vValueAttr), c.advertise]])])
+						}, null, 8, _hoisted_16$20), [[unref(vValueAttr), c.advertise]])])
 					]),
 					createBaseVNode("div", {
 						"data-collab-dbs": c.key,
@@ -28394,7 +28407,7 @@ var CollabAssign_default = /* @__PURE__ */ defineComponent({
 					}, [(openBlock(), createBlock(CollabDbs_default, {
 						key: live.value.stamps[c.key],
 						"member-key": c.key
-					}, null, 8, ["member-key"]))], 8, _hoisted_17$17),
+					}, null, 8, ["member-key"]))], 8, _hoisted_17$18),
 					createBaseVNode("p", {
 						class: normalizeClass(["field-msg", { err: !!live.value.issues[c.key] }]),
 						"data-collab-member-err": c.key
@@ -28550,7 +28563,7 @@ var _hoisted_13$22 = {
 };
 var _hoisted_14$21 = { class: "ct-side" };
 var _hoisted_15$20 = { class: "ct-card" };
-var _hoisted_16$18 = { class: "ct-pad" };
+var _hoisted_16$19 = { class: "ct-pad" };
 // src/views/collab/CollabMembers.vue
 var CollabMembers_default = /* @__PURE__ */ defineComponent({
 	__name: "CollabMembers",
@@ -28634,7 +28647,7 @@ var CollabMembers_default = /* @__PURE__ */ defineComponent({
 					createBaseVNode("b", null, toDisplayString(live.value.bName), 1),
 					_cache[3] || (_cache[3] = createTextVNode(" · 下一步配置各站分库号与地址", -1))
 				])
-			])]), createBaseVNode("div", _hoisted_14$21, [createBaseVNode("section", _hoisted_15$20, [_cache[4] || (_cache[4] = createBaseVNode("div", { class: "ct-card-head" }, [createBaseVNode("h3", { class: "ct-card-title" }, "broker 主机与组标识")], -1)), createBaseVNode("div", _hoisted_16$18, [createVNode(CollabBrokerCard_default)])])])])]);
+			])]), createBaseVNode("div", _hoisted_14$21, [createBaseVNode("section", _hoisted_15$20, [_cache[4] || (_cache[4] = createBaseVNode("div", { class: "ct-card-head" }, [createBaseVNode("h3", { class: "ct-card-title" }, "broker 主机与组标识")], -1)), createBaseVNode("div", _hoisted_16$19, [createVNode(CollabBrokerCard_default)])])])])]);
 		};
 	}
 });
@@ -28660,8 +28673,8 @@ var _hoisted_12$22 = { class: "ct-card-head" };
 var _hoisted_13$21 = { class: "table-scroll" };
 var _hoisted_14$20 = { class: "data-table" };
 var _hoisted_15$19 = { class: "ct-side" };
-var _hoisted_16$17 = { class: "ct-card" };
-var _hoisted_17$16 = { class: "ct-pad" };
+var _hoisted_16$18 = { class: "ct-card" };
+var _hoisted_17$17 = { class: "ct-pad" };
 var _hoisted_18$16 = { class: "ct-op-steps" };
 var _hoisted_19$15 = {
 	key: 0,
@@ -28740,7 +28753,7 @@ var CollabPrecheck_default = /* @__PURE__ */ defineComponent({
 					}, null, 8, ["tone", "text"])]),
 					createBaseVNode("td", null, toDisplayString(r.message), 1)
 				]);
-			}), 128))])])])])]), createBaseVNode("div", _hoisted_15$19, [createBaseVNode("section", _hoisted_16$17, [_cache[13] || (_cache[13] = createBaseVNode("div", { class: "ct-card-head" }, [createBaseVNode("h3", { class: "ct-card-title" }, "下发步骤")], -1)), createBaseVNode("div", _hoisted_17$16, [createBaseVNode("ol", _hoisted_18$16, [
+			}), 128))])])])])]), createBaseVNode("div", _hoisted_15$19, [createBaseVNode("section", _hoisted_16$18, [_cache[13] || (_cache[13] = createBaseVNode("div", { class: "ct-card-head" }, [createBaseVNode("h3", { class: "ct-card-title" }, "下发步骤")], -1)), createBaseVNode("div", _hoisted_17$17, [createBaseVNode("ol", _hoisted_18$16, [
 				createBaseVNode("li", null, "在 broker 创建或更新账号 " + toDisplayString(v.value.user) + " 并启动", 1),
 				_cache[11] || (_cache[11] = createBaseVNode("li", null, "并发向各成员写配置、写组定义、测 broker、激活", -1)),
 				_cache[12] || (_cache[12] = createBaseVNode("li", null, "轮询等待全组连通与对端收敛（最多 120 秒）", -1))
@@ -29309,8 +29322,8 @@ var _hoisted_15$17 = {
 	class: "cfg-section-title",
 	"^style": "display:flex;justify-content:space-between;align-items:center;gap:8px"
 };
-var _hoisted_16$16 = { id: "rm-room-preview-summary" };
-var _hoisted_17$15 = {
+var _hoisted_16$17 = { id: "rm-room-preview-summary" };
+var _hoisted_17$16 = {
 	class: "table-scroll short",
 	"^style": "max-height:260px"
 };
@@ -29530,11 +29543,11 @@ var RoomRulePanel_default = /* @__PURE__ */ defineComponent({
 					id: "rm-room-preview",
 					class: normalizeClass(["cfg-section-box", { hidden: !p.value.preview.shown }]),
 					"^style": "margin-top:10px"
-				}, [createBaseVNode("div", _hoisted_15$17, [createBaseVNode("span", _hoisted_16$16, toDisplayString(p.value.preview.summary), 1), createBaseVNode("button", {
+				}, [createBaseVNode("div", _hoisted_15$17, [createBaseVNode("span", _hoisted_16$17, toDisplayString(p.value.preview.summary), 1), createBaseVNode("button", {
 					type: "button",
 					class: "btn-sm ghost",
 					onClick: _cache[7] || (_cache[7] = ($event) => unref(rooms).hidePreview("rm"))
-				}, "收起")]), createBaseVNode("div", _hoisted_17$15, [createBaseVNode("table", _hoisted_18$15, [_cache[24] || (_cache[24] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+				}, "收起")]), createBaseVNode("div", _hoisted_17$16, [createBaseVNode("table", _hoisted_18$15, [_cache[24] || (_cache[24] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
 					createBaseVNode("th", null, "节点名称"),
 					createBaseVNode("th", null, "提取的房间号"),
 					createBaseVNode("th", { class: "num" }, "面板数"),
@@ -29730,11 +29743,11 @@ var _hoisted_15$16 = {
 	"data-cfg-ico": "database",
 	"aria-hidden": "true"
 };
-var _hoisted_16$15 = {
+var _hoisted_16$16 = {
 	id: "cfg-state-database",
 	class: "cfg-group-state"
 };
-var _hoisted_17$14 = { class: "form-grid" };
+var _hoisted_17$15 = { class: "form-grid" };
 var _hoisted_18$14 = ["placeholder"];
 var _hoisted_19$13 = { class: "cfg-group-head" };
 var _hoisted_20$11 = {
@@ -30004,14 +30017,14 @@ var ConfigView_default = /* @__PURE__ */ defineComponent({
 					}, [createBaseVNode("header", _hoisted_14$17, [
 						createBaseVNode("span", _hoisted_15$16, [createVNode(SvcIcon_default, { name: "database" })]),
 						_cache[11] || (_cache[11] = createBaseVNode("div", { class: "cfg-group-ttl" }, [createBaseVNode("h3", { id: "cfg-grp-database-t" }, "数据库"), createBaseVNode("span", { class: "cfg-group-sub" }, "SurrealDB 的地址、端口与登录账号；后端和 rs-server 都连它")], -1)),
-						createBaseVNode("span", _hoisted_16$15, [unref(cfg).groupStates.database ? (openBlock(), createElementBlock("span", {
+						createBaseVNode("span", _hoisted_16$16, [unref(cfg).groupStates.database ? (openBlock(), createElementBlock("span", {
 							key: 0,
 							class: normalizeClass(["st-pill", unref(cfg).groupStates.database.cls])
 						}, [unref(cfg).groupStates.database.icon ? (openBlock(), createBlock(AppIcon_default, {
 							key: 0,
 							name: unref(cfg).groupStates.database.icon
 						}, null, 8, ["name"])) : createCommentVNode("", true), createTextVNode(toDisplayString(unref(cfg).groupStates.database.text), 1)], 2)) : createCommentVNode("", true)])
-					]), createBaseVNode("div", _hoisted_17$14, [_cache[12] || (_cache[12] = createStaticVNode("<label for=\"cfg-db-host\">数据库 IP</label><input id=\"cfg-db-host\" type=\"text\" placeholder=\"默认本机 IP\"><label for=\"cfg-port-db\">数据库端口</label><input id=\"cfg-port-db\" type=\"number\" min=\"1\" max=\"65535\" placeholder=\"如 8009\"><label for=\"cfg-db-user\">数据库用户名</label><input id=\"cfg-db-user\" type=\"text\" placeholder=\"如 root\"><label for=\"cfg-db-pass\">数据库密码</label>", 7)), createBaseVNode("input", {
+					]), createBaseVNode("div", _hoisted_17$15, [_cache[12] || (_cache[12] = createStaticVNode("<label for=\"cfg-db-host\">数据库 IP</label><input id=\"cfg-db-host\" type=\"text\" placeholder=\"默认本机 IP\"><label for=\"cfg-port-db\">数据库端口</label><input id=\"cfg-port-db\" type=\"number\" min=\"1\" max=\"65535\" placeholder=\"如 8009\"><label for=\"cfg-db-user\">数据库用户名</label><input id=\"cfg-db-user\" type=\"text\" placeholder=\"如 root\"><label for=\"cfg-db-pass\">数据库密码</label>", 7)), createBaseVNode("input", {
 						id: "cfg-db-pass",
 						type: "password",
 						autocomplete: "new-password",
@@ -30350,8 +30363,8 @@ var _hoisted_13$16 = {
 };
 var _hoisted_14$16 = ["onClick"];
 var _hoisted_15$15 = ["onClick"];
-var _hoisted_16$14 = ["onClick"];
-var _hoisted_17$13 = ["onClick"];
+var _hoisted_16$15 = ["onClick"];
+var _hoisted_17$14 = ["onClick"];
 var _hoisted_18$13 = ["onClick"];
 var _hoisted_19$12 = {
 	key: 0,
@@ -30449,12 +30462,12 @@ var DbResultPane_default = /* @__PURE__ */ defineComponent({
 								createBaseVNode("button", {
 									class: normalizeClass(["seg-btn", { active: viewOf(i, s) === "json" }]),
 									onClick: ($event) => views[i] = "json"
-								}, "JSON", 10, _hoisted_16$14)
+								}, "JSON", 10, _hoisted_16$15)
 							]),
 							createBaseVNode("button", {
 								class: "btn-sm ghost",
 								onClick: ($event) => unref(data).copy(textOf(s, viewOf(i, s) === "json" ? "json" : "surql"), "结果")
-							}, "复制", 8, _hoisted_17$13),
+							}, "复制", 8, _hoisted_17$14),
 							tableRows(s) ? (openBlock(), createElementBlock("button", {
 								key: 0,
 								class: "btn-sm ghost",
@@ -54312,8 +54325,8 @@ var _hoisted_12$16 = ["disabled"];
 var _hoisted_13$15 = { value: "" };
 var _hoisted_14$15 = ["value"];
 var _hoisted_15$14 = ["value"];
-var _hoisted_16$13 = ["disabled"];
-var _hoisted_17$12 = {
+var _hoisted_16$14 = ["disabled"];
+var _hoisted_17$13 = {
 	key: 0,
 	class: "db-favs"
 };
@@ -54470,11 +54483,11 @@ var DbQueryPane_default = /* @__PURE__ */ defineComponent({
 						class: "btn-sm ghost",
 						disabled: !unref(data).currentTab.sql.trim(),
 						onClick: _cache[7] || (_cache[7] = ($event) => saveFavorite())
-					}, "收藏当前语句", 8, _hoisted_16$13),
+					}, "收藏当前语句", 8, _hoisted_16$14),
 					_cache[9] || (_cache[9] = createBaseVNode("span", { class: "db-spacer" }, null, -1)),
 					createBaseVNode("span", { class: normalizeClass(["card-note", { "db-note-bad": unref(data).writeMode }]) }, toDisplayString(unref(data).writeMode ? "写模式：用 root 执行，执行前会列出全部语句让你确认" : "只读：写语句不会生效，要改数据请进写模式"), 3)
 				]),
-				unref(data).favorites.length ? (openBlock(), createElementBlock("div", _hoisted_17$12, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(data).favorites, (f) => {
+				unref(data).favorites.length ? (openBlock(), createElementBlock("div", _hoisted_17$13, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(data).favorites, (f) => {
 					return openBlock(), createElementBlock("span", {
 						key: f.name,
 						class: "tag-pill db-fav"
@@ -54673,7 +54686,7 @@ var _hoisted_15$13 = {
 	key: 1,
 	class: "card-note db-note"
 };
-var _hoisted_16$12 = {
+var _hoisted_16$13 = {
 	key: 2,
 	class: "card-note db-note"
 };
@@ -54751,7 +54764,7 @@ var DbRecordsPane_default = /* @__PURE__ */ defineComponent({
 				]),
 				unref(data).pageErr ? (openBlock(), createElementBlock("p", _hoisted_14$13, toDisplayString(unref(data).pageErr), 1)) : createCommentVNode("", true),
 				fellBack.value ? (openBlock(), createElementBlock("p", _hoisted_15$13, "按「" + toDisplayString(unref(data).sort ? unref(data).sort.col : "") + "」排序取不到行，已退回不排序（照 Surrealist）", 1)) : createCommentVNode("", true),
-				unref(data).page && unref(data).page.reason && !unref(data).pageErr ? (openBlock(), createElementBlock("p", _hoisted_16$12, toDisplayString(unref(data).page.reason), 1)) : createCommentVNode("", true),
+				unref(data).page && unref(data).page.reason && !unref(data).pageErr ? (openBlock(), createElementBlock("p", _hoisted_16$13, toDisplayString(unref(data).page.reason), 1)) : createCommentVNode("", true),
 				createVNode(DbTable_default, {
 					rows: rows.value,
 					columns: columns.value,
@@ -54987,8 +55000,8 @@ var _hoisted_15$12 = [
 	"data-dir",
 	"onClick"
 ];
-var _hoisted_16$11 = { key: 0 };
-var _hoisted_17$11 = {
+var _hoisted_16$12 = { key: 0 };
+var _hoisted_17$12 = {
 	colspan: "6",
 	class: "empty-cell bad"
 };
@@ -55148,7 +55161,7 @@ var DbnumsView_default = /* @__PURE__ */ defineComponent({
 					id: "dbnums-body",
 					onClick: onBodyClick,
 					onChange: onBodyChange
-				}, [unref(db).err && !unref(db).list.length ? (openBlock(), createElementBlock("tr", _hoisted_16$11, [createBaseVNode("td", _hoisted_17$11, "读不到设计库列表：" + toDisplayString(unref(db).err), 1)])) : !unref(db).loaded ? (openBlock(), createElementBlock("tr", _hoisted_18$11, [..._cache[9] || (_cache[9] = [createBaseVNode("td", {
+				}, [unref(db).err && !unref(db).list.length ? (openBlock(), createElementBlock("tr", _hoisted_16$12, [createBaseVNode("td", _hoisted_17$12, "读不到设计库列表：" + toDisplayString(unref(db).err), 1)])) : !unref(db).loaded ? (openBlock(), createElementBlock("tr", _hoisted_18$11, [..._cache[9] || (_cache[9] = [createBaseVNode("td", {
 					colspan: "6",
 					class: "empty-cell"
 				}, "正在读取…", -1)])])) : unref(db).rows.length ? (openBlock(true), createElementBlock(Fragment, { key: 2 }, renderList(unref(db).rows, (d) => {
@@ -55383,8 +55396,8 @@ var _hoisted_12$11 = ["data-job"];
 var _hoisted_13$11 = ["data-tip"];
 var _hoisted_14$11 = { class: "num" };
 var _hoisted_15$11 = { class: "cell-wrap" };
-var _hoisted_16$10 = { class: "job-out" };
-var _hoisted_17$10 = { class: "job-out-head" };
+var _hoisted_16$11 = { class: "job-out" };
+var _hoisted_17$11 = { class: "job-out-head" };
 var _hoisted_18$10 = { id: "job-out-title" };
 var _hoisted_19$9 = {
 	key: 1,
@@ -55480,7 +55493,7 @@ var JobsView_default = /* @__PURE__ */ defineComponent({
 						createBaseVNode("td", _hoisted_15$11, toDisplayString(r.msg), 1)
 					], 10, _hoisted_10$12);
 				}), 128))])])]),
-				createBaseVNode("div", _hoisted_16$10, [createBaseVNode("div", _hoisted_17$10, [createBaseVNode("span", _hoisted_18$10, toDisplayString(unref(jobs).jobOut.title), 1)]), createBaseVNode("div", {
+				createBaseVNode("div", _hoisted_16$11, [createBaseVNode("div", _hoisted_17$11, [createBaseVNode("span", _hoisted_18$10, toDisplayString(unref(jobs).jobOut.title), 1)]), createBaseVNode("div", {
 					id: "job-out-view",
 					ref_key: "outEl",
 					ref: outEl,
@@ -55969,8 +55982,8 @@ var _hoisted_15$10 = {
 	key: 0,
 	class: "kpi-bars"
 };
-var _hoisted_16$9 = { class: "q-bar" };
-var _hoisted_17$9 = { class: "kpi-foot" };
+var _hoisted_16$10 = { class: "q-bar" };
+var _hoisted_17$10 = { class: "kpi-foot" };
 var _hoisted_18$9 = { id: "kpi-job-f1" };
 var _hoisted_19$8 = { id: "kpi-job-f2" };
 var _hoisted_20$7 = { class: "kpi-top" };
@@ -56301,7 +56314,7 @@ var KpiCardsGrid_default = /* @__PURE__ */ defineComponent({
 							class: "kpi-bar"
 						}, [
 							createTextVNode(toDisplayString(b.label), 1),
-							createBaseVNode("span", _hoisted_16$9, [createBaseVNode("span", {
+							createBaseVNode("span", _hoisted_16$10, [createBaseVNode("span", {
 								class: normalizeClass(["q-bar-fill", [b.cls, { vague: b.vague }]]),
 								style: normalizeStyle({ width: b.fill + "%" })
 							}, null, 6)]),
@@ -56312,7 +56325,7 @@ var KpiCardsGrid_default = /* @__PURE__ */ defineComponent({
 						points: jobSpark.value,
 						floor: 3
 					}, null, 8, ["points"])) : createCommentVNode("", true)], 8, _hoisted_14$10),
-					createBaseVNode("div", _hoisted_17$9, [createBaseVNode("span", _hoisted_18$9, toDisplayString(job.value ? job.value.f1 : ""), 1), createBaseVNode("span", _hoisted_19$8, [job.value && job.value.failKind === "list" ? (openBlock(), createElementBlock("button", {
+					createBaseVNode("div", _hoisted_17$10, [createBaseVNode("span", _hoisted_18$9, toDisplayString(job.value ? job.value.f1 : ""), 1), createBaseVNode("span", _hoisted_19$8, [job.value && job.value.failKind === "list" ? (openBlock(), createElementBlock("button", {
 						key: "list" + job.value.failN,
 						type: "button",
 						class: "flag bad",
@@ -56439,11 +56452,11 @@ var _hoisted_12$9 = { class: "log-body" };
 var _hoisted_13$9 = ["data-i"];
 var _hoisted_14$9 = ["data-i"];
 var _hoisted_15$9 = { class: "t" };
-var _hoisted_16$8 = {
+var _hoisted_16$9 = {
 	key: 0,
 	class: "src"
 };
-var _hoisted_17$8 = { class: "lv" };
+var _hoisted_17$9 = { class: "lv" };
 var _hoisted_18$8 = { class: "x" };
 var _hoisted_19$7 = { key: 0 };
 // src/views/overview/LogCard.vue
@@ -56587,8 +56600,8 @@ var LogCard_default = /* @__PURE__ */ defineComponent({
 					"data-i": ln.i
 				}, [
 					createBaseVNode("span", _hoisted_15$9, toDisplayString((ln.t || "") + " "), 1),
-					unref(log).logSource === "all" ? (openBlock(), createElementBlock("span", _hoisted_16$8, toDisplayString(srcName(ln)), 1)) : createCommentVNode("", true),
-					createBaseVNode("span", _hoisted_17$8, toDisplayString(lvWord(ln)), 1),
+					unref(log).logSource === "all" ? (openBlock(), createElementBlock("span", _hoisted_16$9, toDisplayString(srcName(ln)), 1)) : createCommentVNode("", true),
+					createBaseVNode("span", _hoisted_17$9, toDisplayString(lvWord(ln)), 1),
 					createBaseVNode("span", _hoisted_18$8, [(openBlock(true), createElementBlock(Fragment, null, renderList(parts(ln), (p, k) => {
 						return openBlock(), createElementBlock(Fragment, { key: k }, [p.hit ? (openBlock(), createElementBlock("mark", _hoisted_19$7, toDisplayString(p.t), 1)) : (openBlock(), createElementBlock(Fragment, { key: 1 }, [createTextVNode(toDisplayString(p.t), 1)], 64))], 64);
 					}), 128))])
@@ -56721,49 +56734,65 @@ var _hoisted_1$14 = {
 var _hoisted_2$14 = { class: "card-head" };
 var _hoisted_3$13 = { class: "card-head-left" };
 var _hoisted_4$13 = { class: "card-tools" };
-var _hoisted_5$12 = { class: "room-body" };
-var _hoisted_6$12 = { class: "room-meta" };
-var _hoisted_7$12 = {
+var _hoisted_5$12 = ["disabled"];
+var _hoisted_6$12 = { class: "room-body" };
+var _hoisted_7$12 = { class: "room-meta" };
+var _hoisted_8$12 = {
 	id: "rc-overview-line",
 	class: "room-line"
 };
-var _hoisted_8$12 = {
+var _hoisted_9$10 = {
 	key: 0,
 	id: "rc-overview-config",
 	class: "room-sub"
 };
-var _hoisted_9$10 = {
+var _hoisted_10$9 = {
 	key: 0,
 	id: "rc-overview-at",
 	class: "cell-mono"
 };
-var _hoisted_10$9 = {
+var _hoisted_11$9 = {
+	key: 1,
+	id: "rc-overview-refreshing"
+};
+var _hoisted_12$8 = {
 	key: 1,
 	id: "rc-overview-err",
 	class: "room-err"
 };
-var _hoisted_11$9 = {
+var _hoisted_13$8 = {
 	key: 2,
 	id: "rc-overview-warn",
 	class: "room-err"
 };
-var _hoisted_12$8 = {
+var _hoisted_14$8 = {
 	key: 0,
 	id: "rc-overview-engines",
 	class: "rc-summary-grid"
 };
-var _hoisted_13$8 = ["data-tip"];
-var _hoisted_14$8 = { class: "cell-muted" };
-var _hoisted_15$8 = { class: "rc-summary-val" };
+var _hoisted_15$8 = ["data-tip"];
+var _hoisted_16$8 = { class: "cell-muted" };
+var _hoisted_17$8 = { class: "rc-summary-val" };
 // src/views/overview/RuleCheckSummaryCard.vue
 var RuleCheckSummaryCard_default = /* @__PURE__ */ defineComponent({
 	__name: "RuleCheckSummaryCard",
 	setup(__props) {
 		const ui = useUiStore();
 		const rc = useRuleCheckStore();
-		const cfgBadge = computed$2(() => rc.config ? configStateBadge(rc.config.state) : {
+		const cfgBadge = computed$2(() => rc.config ? configStateBadge(rc.config.state, rc.config.backend_supports_config) : {
 			tone: "off",
 			label: "未检测"
+		});
+		const cfgLine = computed$2(() => {
+			const cfg = rc.config;
+			if (!cfg) return "";
+			if (cfg.backend_supports_config === false && cfg.state !== "default_only") return cfg.active_path ? ` 检测到 ${cfg.active_path}，但当前后端版本不读取该文件` : " 检测到 rule_check.toml，但当前后端版本不读取该文件";
+			switch (cfg.state) {
+				case "loaded": return cfg.backend_supports_config === true ? ` 生效路径：${cfg.active_path || ""}` : ` 本地配置：${cfg.active_path || ""}（后端未运行，尚未核验读取）`;
+				case "parse_error": return " rule_check.toml 解析失败，请查看详情告警";
+				case "missing_explicit": return " 显式指定的 rule_check.toml 不存在，沿用默认参数";
+				default: return " 未发现 rule_check.toml，按默认内置参数运行";
+			}
 		});
 		return (_ctx, _cache) => {
 			return openBlock(), createElementBlock("section", _hoisted_1$14, [
@@ -56777,32 +56806,34 @@ var RuleCheckSummaryCard_default = /* @__PURE__ */ defineComponent({
 					id: "btn-rc-overview-refresh",
 					type: "button",
 					class: "btn-sm ghost icon-only",
+					disabled: unref(rc).loading,
 					"aria-label": "刷新规范校验状态",
 					"data-tip": "刷新规范校验目录与 rule_check.toml 状态",
 					onClick: _cache[1] || (_cache[1] = ($event) => unref(rc).refresh())
 				}, [createVNode(AppIcon_default, {
 					name: "restart",
 					cls: "sm"
-				})])])]),
-				createBaseVNode("div", _hoisted_5$12, [createBaseVNode("span", {
+				})], 8, _hoisted_5$12)])]),
+				createBaseVNode("div", _hoisted_6$12, [createBaseVNode("span", {
 					id: "rc-overview-badge",
 					class: normalizeClass(["st-pill", unref(rc).readiness.tone])
-				}, toDisplayString(unref(rc).readiness.badge), 3), createBaseVNode("div", _hoisted_6$12, [
-					createBaseVNode("div", _hoisted_7$12, toDisplayString(unref(rc).readiness.headline), 1),
-					unref(rc).overview && unref(rc).supported ? (openBlock(), createElementBlock("div", _hoisted_8$12, [
+				}, toDisplayString(unref(rc).readiness.badge), 3), createBaseVNode("div", _hoisted_7$12, [
+					createBaseVNode("div", _hoisted_8$12, toDisplayString(unref(rc).readiness.headline), 1),
+					unref(rc).overview && unref(rc).supported ? (openBlock(), createElementBlock("div", _hoisted_9$10, [
 						createBaseVNode("span", { class: normalizeClass(["st-pill", cfgBadge.value.tone]) }, toDisplayString(cfgBadge.value.label), 3),
-						createTextVNode(" " + toDisplayString(unref(rc).config?.active_path ? ` 生效路径：${unref(rc).config.active_path}` : " 未发现 rule_check.toml，按默认内置参数运行"), 1),
-						unref(rc).overview.at ? (openBlock(), createElementBlock("span", _hoisted_9$10, " · " + toDisplayString(unref(rc).overview.at), 1)) : createCommentVNode("", true)
+						createTextVNode(toDisplayString(cfgLine.value), 1),
+						unref(rc).overview.at ? (openBlock(), createElementBlock("span", _hoisted_10$9, " · " + toDisplayString(unref(rc).overview.at), 1)) : createCommentVNode("", true),
+						unref(rc).loading ? (openBlock(), createElementBlock("span", _hoisted_11$9, " · 刷新中…")) : createCommentVNode("", true)
 					])) : createCommentVNode("", true),
-					unref(rc).err && unref(rc).overview ? (openBlock(), createElementBlock("div", _hoisted_10$9, toDisplayString(unref(rc).err), 1)) : createCommentVNode("", true),
-					unref(rc).config?.warning ? (openBlock(), createElementBlock("div", _hoisted_11$9, toDisplayString(unref(rc).config.warning), 1)) : createCommentVNode("", true)
+					unref(rc).err && unref(rc).overview ? (openBlock(), createElementBlock("div", _hoisted_12$8, toDisplayString(unref(rc).err), 1)) : createCommentVNode("", true),
+					unref(rc).config?.warning ? (openBlock(), createElementBlock("div", _hoisted_13$8, toDisplayString(unref(rc).config.warning), 1)) : createCommentVNode("", true)
 				])]),
-				unref(rc).engines.length ? (openBlock(), createElementBlock("div", _hoisted_12$8, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(rc).engines, (e) => {
+				unref(rc).engines.length ? (openBlock(), createElementBlock("div", _hoisted_14$8, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(rc).engines, (e) => {
 					return openBlock(), createElementBlock("div", {
 						key: e.engine,
 						class: "rc-summary-item",
 						"data-tip": e.error || e.endpoint
-					}, [createBaseVNode("div", _hoisted_14$8, toDisplayString(e.label), 1), createBaseVNode("div", _hoisted_15$8, toDisplayString(e.state === "ok" ? `${e.rule_count} 条` : unref(engineStateBadge)(e.state).label), 1)], 8, _hoisted_13$8);
+					}, [createBaseVNode("div", _hoisted_16$8, toDisplayString(e.label), 1), createBaseVNode("div", _hoisted_17$8, toDisplayString(e.state === "ok" ? `${e.rule_count} 条` : unref(engineStateBadge)(e.state).label), 1)], 8, _hoisted_15$8);
 				}), 128))])) : createCommentVNode("", true)
 			]);
 		};
@@ -58725,11 +58756,11 @@ var _hoisted_55$1 = {
 	id: "q-recent-n",
 	class: "q-note"
 };
-var _hoisted_56 = {
+var _hoisted_56$1 = {
 	id: "q-recent",
 	class: "q-recent"
 };
-var _hoisted_57 = {
+var _hoisted_57$1 = {
 	key: 1,
 	class: "q-empty"
 };
@@ -58958,11 +58989,11 @@ var QueueView_default = /* @__PURE__ */ defineComponent({
 						], 2);
 					}), 128))])])]),
 					createBaseVNode("div", _hoisted_49$1, [createBaseVNode("span", _hoisted_50$1, toDisplayString(q.value.footL), 1), createBaseVNode("span", _hoisted_51$1, toDisplayString(q.value.footR), 1)])
-				])]), createBaseVNode("div", _hoisted_52$1, [createBaseVNode("section", _hoisted_53$1, [createBaseVNode("div", _hoisted_54$1, [_cache[17] || (_cache[17] = createBaseVNode("h3", { class: "card-title" }, "最近完成", -1)), createBaseVNode("span", _hoisted_55$1, toDisplayString(q.value.recentN), 1)]), createBaseVNode("div", _hoisted_56, [q.value.js ? (openBlock(), createBlock(QueueRecentList_default, {
+				])]), createBaseVNode("div", _hoisted_52$1, [createBaseVNode("section", _hoisted_53$1, [createBaseVNode("div", _hoisted_54$1, [_cache[17] || (_cache[17] = createBaseVNode("h3", { class: "card-title" }, "最近完成", -1)), createBaseVNode("span", _hoisted_55$1, toDisplayString(q.value.recentN), 1)]), createBaseVNode("div", _hoisted_56$1, [q.value.js ? (openBlock(), createBlock(QueueRecentList_default, {
 					key: 0,
 					list: q.value.recent,
 					counted: q.value.counted
-				}, null, 8, ["list", "counted"])) : (openBlock(), createElementBlock("div", _hoisted_57, "—"))])]), _cache[18] || (_cache[18] = createStaticVNode("<section class=\"panel-card\" aria-label=\"怎么读\"><div class=\"card-head\"><h3 class=\"card-title\">怎么读</h3></div><dl class=\"q-dl\"><dt>增量</dt><dd>只解析新保存的会话，再重算变了的模型</dd><dt>首次导入</dt><dd>库里还没有数据，从头解析整个库</dd><dt>整库重建</dt><dd>清掉这个库重来；上次写库中途断了时会自动排</dd><dt>只生成模型</dt><dd>数据不动，只把模型重新生成一遍</dd><dt>节点带出</dt><dd>有人在模型里点了缺数据的节点；增量同步暂停时只有它照样跑</dd><dt>挂起</dt><dd>巡检发现的变更，等这个库来一次真实变更、或者后端空闲时再跑</dd><dt>等系统库</dt><dd>设计库用到的系统库还在队里，等它跑完自动放行</dd></dl></section>", 1))])], 2),
+				}, null, 8, ["list", "counted"])) : (openBlock(), createElementBlock("div", _hoisted_57$1, "—"))])]), _cache[18] || (_cache[18] = createStaticVNode("<section class=\"panel-card\" aria-label=\"怎么读\"><div class=\"card-head\"><h3 class=\"card-title\">怎么读</h3></div><dl class=\"q-dl\"><dt>增量</dt><dd>只解析新保存的会话，再重算变了的模型</dd><dt>首次导入</dt><dd>库里还没有数据，从头解析整个库</dd><dt>整库重建</dt><dd>清掉这个库重来；上次写库中途断了时会自动排</dd><dt>只生成模型</dt><dd>数据不动，只把模型重新生成一遍</dd><dt>节点带出</dt><dd>有人在模型里点了缺数据的节点；增量同步暂停时只有它照样跑</dd><dt>挂起</dt><dd>巡检发现的变更，等这个库来一次真实变更、或者后端空闲时再跑</dd><dt>等系统库</dt><dd>设计库用到的系统库还在队里，等它跑完自动放行</dd></dl></section>", 1))])], 2),
 				createVNode(QueueNamesView_default)
 			], 2);
 		};
@@ -59360,136 +59391,181 @@ var _hoisted_3 = {
 	id: "rc-view-headline",
 	class: "card-note"
 };
-var _hoisted_4 = { class: "card-tools" };
+var _hoisted_4 = {
+	key: 0,
+	id: "rc-view-at",
+	class: "card-note cell-mono"
+};
 var _hoisted_5 = {
+	key: 1,
+	id: "rc-view-refreshing",
+	class: "card-note"
+};
+var _hoisted_6 = { class: "card-tools" };
+var _hoisted_7 = ["disabled"];
+var _hoisted_8 = {
 	key: 0,
 	id: "rc-err-banner",
 	class: "db-banner bad",
 	role: "status"
 };
-var _hoisted_6 = {
+var _hoisted_9 = {
 	key: 1,
 	id: "rc-unsupported-banner",
 	class: "db-banner warn",
 	role: "status"
 };
-var _hoisted_7 = {
+var _hoisted_10 = {
 	key: 2,
 	id: "rc-disabled-banner",
 	class: "db-banner warn",
 	role: "status"
 };
-var _hoisted_8 = {
+var _hoisted_11 = {
 	key: 3,
 	id: "rc-offline-banner",
 	class: "db-banner warn",
 	role: "status"
 };
-var _hoisted_9 = {
+var _hoisted_12 = {
 	key: 4,
 	id: "rc-engines-strip",
 	class: "rc-engines"
 };
-var _hoisted_10 = ["data-engine"];
-var _hoisted_11 = { class: "rc-engine-top" };
-var _hoisted_12 = { class: "rc-engine-name" };
-var _hoisted_13 = { class: "rc-engine-num" };
-var _hoisted_14 = ["data-tip"];
-var _hoisted_15 = {
+var _hoisted_13 = ["data-engine"];
+var _hoisted_14 = { class: "rc-engine-top" };
+var _hoisted_15 = { class: "rc-engine-name" };
+var _hoisted_16 = { class: "rc-engine-num" };
+var _hoisted_17 = ["data-tip"];
+var _hoisted_18 = {
 	key: 5,
 	id: "rc-config-panel",
 	class: "rc-config",
 	"aria-label": "外置规则配置 rule_check.toml"
 };
-var _hoisted_16 = { class: "rc-config-head" };
-var _hoisted_17 = {
+var _hoisted_19 = { class: "rc-config-head" };
+var _hoisted_20 = {
 	id: "rc-config-active-path",
 	class: "cell-mono card-note"
 };
-var _hoisted_18 = {
+var _hoisted_21 = {
 	key: 0,
+	id: "rc-config-legacy-banner",
+	class: "db-banner warn"
+};
+var _hoisted_22 = {
+	key: 1,
 	id: "rc-config-warning",
 	class: "db-banner warn"
 };
-var _hoisted_19 = { class: "rc-config-grid" };
-var _hoisted_20 = { class: "rc-config-box" };
-var _hoisted_21 = {
+var _hoisted_23 = { class: "rc-config-grid" };
+var _hoisted_24 = { class: "rc-config-box" };
+var _hoisted_25 = {
 	id: "rc-candidates-list",
 	class: "rc-cand-list"
 };
-var _hoisted_22 = { class: "rc-config-box" };
-var _hoisted_23 = {
+var _hoisted_26 = { class: "rc-config-box" };
+var _hoisted_27 = {
 	key: 0,
 	class: "rc-kv"
 };
-var _hoisted_24 = { class: "cell-mono" };
-var _hoisted_25 = { class: "cell-mono" };
-var _hoisted_26 = { class: "cell-mono" };
-var _hoisted_27 = { class: "cell-mono" };
-var _hoisted_28 = {
+var _hoisted_28 = { class: "cell-mono" };
+var _hoisted_29 = { class: "cell-mono" };
+var _hoisted_30 = { class: "cell-mono" };
+var _hoisted_31 = { class: "cell-mono" };
+var _hoisted_32 = { class: "cell-mono" };
+var _hoisted_33 = { class: "cell-mono" };
+var _hoisted_34 = {
 	key: 1,
 	class: "cell-muted"
 };
-var _hoisted_29 = { class: "rc-config-box" };
-var _hoisted_30 = {
+var _hoisted_35 = { class: "rc-config-box" };
+var _hoisted_36 = {
 	key: 0,
 	class: "rc-kv"
 };
-var _hoisted_31 = {
+var _hoisted_37 = {
 	key: 1,
 	class: "cell-muted"
 };
-var _hoisted_32 = { class: "rc-filters" };
-var _hoisted_33 = {
+var _hoisted_38 = { class: "rc-filters" };
+var _hoisted_39 = {
 	class: "seg-tabs",
 	role: "group",
 	"aria-label": "按引擎筛选"
 };
-var _hoisted_34 = ["aria-pressed"];
-var _hoisted_35 = [
+var _hoisted_40 = ["aria-pressed"];
+var _hoisted_41 = [
 	"id",
 	"aria-pressed",
 	"onClick"
 ];
-var _hoisted_36 = ["value"];
-var _hoisted_37 = ["value"];
-var _hoisted_38 = { class: "search-wrap rc-search" };
-var _hoisted_39 = ["value"];
-var _hoisted_40 = { class: "rc-toggle" };
-var _hoisted_41 = ["checked"];
-var _hoisted_42 = {
+var _hoisted_42 = ["value"];
+var _hoisted_43 = ["value"];
+var _hoisted_44 = { class: "search-wrap rc-search" };
+var _hoisted_45 = ["value"];
+var _hoisted_46 = { class: "rc-toggle" };
+var _hoisted_47 = ["checked"];
+var _hoisted_48 = {
 	id: "rc-count-text",
 	class: "card-note"
 };
-var _hoisted_43 = { class: "table-scroll tall rc-table-wrap" };
-var _hoisted_44 = { class: "data-table" };
-var _hoisted_45 = { id: "rc-rules-tbody" };
-var _hoisted_46 = { key: 0 };
-var _hoisted_47 = { key: 1 };
-var _hoisted_48 = {
+var _hoisted_49 = { class: "table-scroll tall rc-table-wrap" };
+var _hoisted_50 = { class: "data-table" };
+var _hoisted_51 = { id: "rc-rules-tbody" };
+var _hoisted_52 = { key: 0 };
+var _hoisted_53 = { key: 1 };
+var _hoisted_54 = {
 	colspan: "8",
 	class: "empty-cell"
 };
-var _hoisted_49 = { class: "st-pill off" };
-var _hoisted_50 = { class: "cell-mono" };
-var _hoisted_51 = { class: "cell-mono" };
-var _hoisted_52 = { class: "cell-mono" };
-var _hoisted_53 = { class: "rc-tags" };
-var _hoisted_54 = {
+var _hoisted_55 = { class: "st-pill off" };
+var _hoisted_56 = { class: "cell-mono" };
+var _hoisted_57 = { class: "cell-mono" };
+var _hoisted_58 = { class: "cell-mono" };
+var _hoisted_59 = { class: "rc-tags" };
+var _hoisted_60 = {
 	key: 0,
 	class: "st-pill ok"
 };
-var _hoisted_55 = ["data-tip"];
+var _hoisted_61 = ["data-tip"];
 // src/views/rule-check/RuleCheckView.vue
 var RuleCheckView_default = /* @__PURE__ */ defineComponent({
 	__name: "RuleCheckView",
 	setup(__props) {
 		const ui = useUiStore();
 		const rc = useRuleCheckStore();
-		const cfgBadge = computed$2(() => rc.config ? configStateBadge(rc.config.state) : {
+		const cfgBadge = computed$2(() => rc.config ? configStateBadge(rc.config.state, rc.config.backend_supports_config) : {
 			tone: "off",
 			label: "未检测"
 		});
+		const cfgPathText = computed$2(() => {
+			const cfg = rc.config;
+			if (!cfg) return "使用内置默认配置";
+			if (cfg.state === "loaded") {
+				if (cfg.backend_supports_config === false) return `检测到文件（后端不读取）：${cfg.active_path || ""}`;
+				return cfg.active_path || "使用内置默认配置";
+			}
+			if (cfg.state === "parse_error") return "配置解析失败（已退回默认参数）";
+			if (cfg.state === "missing_explicit") return "显式配置路径缺失（已退回默认参数）";
+			return "使用内置默认配置";
+		});
+		const candBadge = (c) => {
+			if (c.active) return rc.config?.backend_supports_config === false ? {
+				tone: "warn",
+				label: "存在（后端不读取）"
+			} : {
+				tone: "ok",
+				label: "生效"
+			};
+			return c.exists ? {
+				tone: "off",
+				label: "存在"
+			} : {
+				tone: "off",
+				label: "缺失"
+			};
+		};
 		const valueOf = (e) => e.target.value;
 		const checkedOf = (e) => e.target.checked;
 		const engineLabel = (k) => ENGINE_LABELS[k] || k;
@@ -59516,19 +59592,22 @@ var RuleCheckView_default = /* @__PURE__ */ defineComponent({
 						id: "rc-view-badge",
 						class: normalizeClass(["st-pill", unref(rc).readiness.tone])
 					}, toDisplayString(unref(rc).readiness.badge), 3),
-					createBaseVNode("span", _hoisted_3, toDisplayString(unref(rc).readiness.headline), 1)
-				]), createBaseVNode("div", _hoisted_4, [createBaseVNode("button", {
+					createBaseVNode("span", _hoisted_3, toDisplayString(unref(rc).readiness.headline), 1),
+					unref(rc).overview?.at ? (openBlock(), createElementBlock("span", _hoisted_4, toDisplayString(unref(rc).overview.at), 1)) : createCommentVNode("", true),
+					unref(rc).loading && unref(rc).overview ? (openBlock(), createElementBlock("span", _hoisted_5, "刷新中…")) : createCommentVNode("", true)
+				]), createBaseVNode("div", _hoisted_6, [createBaseVNode("button", {
 					id: "btn-rc-refresh",
 					type: "button",
 					class: "btn-sm ghost icon-only",
+					disabled: unref(rc).loading,
 					"aria-label": "刷新",
 					"data-tip": "重新拉取后端规则目录与 rule_check.toml",
 					onClick: _cache[0] || (_cache[0] = ($event) => unref(rc).refresh())
 				}, [createVNode(AppIcon_default, {
 					name: "restart",
 					cls: "sm"
-				})])])]),
-				unref(rc).err ? (openBlock(), createElementBlock("div", _hoisted_5, toDisplayString(unref(rc).err), 1)) : !unref(rc).supported ? (openBlock(), createElementBlock("div", _hoisted_6, [
+				})], 8, _hoisted_7)])]),
+				unref(rc).err ? (openBlock(), createElementBlock("div", _hoisted_8, toDisplayString(unref(rc).err), 1)) : !unref(rc).supported ? (openBlock(), createElementBlock("div", _hoisted_9, [
 					createVNode(AppIcon_default, {
 						name: "alert",
 						cls: "sm"
@@ -59536,7 +59615,7 @@ var RuleCheckView_default = /* @__PURE__ */ defineComponent({
 					_cache[6] || (_cache[6] = createTextVNode("当前代理版本暂不支持规范校验目录接口，请升级 ", -1)),
 					_cache[7] || (_cache[7] = createBaseVNode("code", null, "deploy-agent", -1)),
 					_cache[8] || (_cache[8] = createTextVNode(" 后刷新查看。 ", -1))
-				])) : unref(rc).overview && !unref(rc).overview.backend_enabled ? (openBlock(), createElementBlock("div", _hoisted_7, [
+				])) : unref(rc).overview && !unref(rc).overview.backend_enabled ? (openBlock(), createElementBlock("div", _hoisted_10, [
 					createVNode(AppIcon_default, {
 						name: "alert",
 						cls: "sm"
@@ -59544,7 +59623,7 @@ var RuleCheckView_default = /* @__PURE__ */ defineComponent({
 					_cache[9] || (_cache[9] = createTextVNode("当前站点后端服务未配置或已禁用，规则目录不可用；", -1)),
 					_cache[10] || (_cache[10] = createBaseVNode("code", null, "rule_check.toml", -1)),
 					_cache[11] || (_cache[11] = createTextVNode(" 本地配置检测结果如下。 ", -1))
-				])) : unref(rc).overview && !unref(rc).overview.backend_reachable ? (openBlock(), createElementBlock("div", _hoisted_8, [
+				])) : unref(rc).overview && !unref(rc).overview.backend_reachable ? (openBlock(), createElementBlock("div", _hoisted_11, [
 					createVNode(AppIcon_default, {
 						name: "alert",
 						cls: "sm"
@@ -59553,35 +59632,36 @@ var RuleCheckView_default = /* @__PURE__ */ defineComponent({
 					_cache[13] || (_cache[13] = createBaseVNode("code", null, "rule_check.toml", -1)),
 					_cache[14] || (_cache[14] = createTextVNode(" 本地配置检测结果如下。 ", -1))
 				])) : createCommentVNode("", true),
-				unref(rc).engines.length ? (openBlock(), createElementBlock("div", _hoisted_9, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(rc).engines, (eng) => {
+				unref(rc).engines.length ? (openBlock(), createElementBlock("div", _hoisted_12, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(rc).engines, (eng) => {
 					return openBlock(), createElementBlock("article", {
 						key: eng.engine,
 						class: "rc-engine-card",
 						"data-engine": eng.engine
 					}, [
-						createBaseVNode("div", _hoisted_11, [createBaseVNode("span", _hoisted_12, toDisplayString(eng.label), 1), createBaseVNode("span", { class: normalizeClass(["st-pill", unref(engineStateBadge)(eng.state).tone]) }, toDisplayString(unref(engineStateBadge)(eng.state).label), 3)]),
-						createBaseVNode("div", _hoisted_13, toDisplayString(eng.state === "ok" ? `${eng.rule_count} 条` : "—"), 1),
+						createBaseVNode("div", _hoisted_14, [createBaseVNode("span", _hoisted_15, toDisplayString(eng.label), 1), createBaseVNode("span", { class: normalizeClass(["st-pill", unref(engineStateBadge)(eng.state).tone]) }, toDisplayString(unref(engineStateBadge)(eng.state).label), 3)]),
+						createBaseVNode("div", _hoisted_16, toDisplayString(eng.state === "ok" ? `${eng.rule_count} 条` : "—"), 1),
 						createBaseVNode("div", {
 							class: "rc-engine-sub",
 							"data-tip": eng.error || eng.endpoint
-						}, toDisplayString(eng.error || eng.endpoint), 9, _hoisted_14)
-					], 8, _hoisted_10);
+						}, toDisplayString(eng.error || eng.endpoint), 9, _hoisted_17)
+					], 8, _hoisted_13);
 				}), 128))])) : createCommentVNode("", true),
-				unref(rc).config ? (openBlock(), createElementBlock("section", _hoisted_15, [
-					createBaseVNode("div", _hoisted_16, [createBaseVNode("div", null, [_cache[15] || (_cache[15] = createBaseVNode("span", { class: "rc-config-title" }, "外置规则配置（rule_check.toml）", -1)), createBaseVNode("span", { class: normalizeClass(["st-pill", cfgBadge.value.tone]) }, toDisplayString(cfgBadge.value.label), 3)]), createBaseVNode("span", _hoisted_17, toDisplayString(unref(rc).config.active_path || "使用内置默认配置"), 1)]),
-					unref(rc).config.warning ? (openBlock(), createElementBlock("div", _hoisted_18, toDisplayString(unref(rc).config.warning), 1)) : createCommentVNode("", true),
-					createBaseVNode("div", _hoisted_19, [
-						createBaseVNode("div", _hoisted_20, [_cache[16] || (_cache[16] = createBaseVNode("h4", null, "配置查找优先级链", -1)), createBaseVNode("ul", _hoisted_21, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(rc).config.candidates, (c) => {
+				unref(rc).config ? (openBlock(), createElementBlock("section", _hoisted_18, [
+					createBaseVNode("div", _hoisted_19, [createBaseVNode("div", null, [_cache[15] || (_cache[15] = createBaseVNode("span", { class: "rc-config-title" }, "外置规则配置（rule_check.toml）", -1)), createBaseVNode("span", { class: normalizeClass(["st-pill", cfgBadge.value.tone]) }, toDisplayString(cfgBadge.value.label), 3)]), createBaseVNode("span", _hoisted_20, toDisplayString(cfgPathText.value), 1)]),
+					unref(rc).config.backend_supports_config === false && unref(rc).config.state !== "default_only" ? (openBlock(), createElementBlock("div", _hoisted_21, "当前运行的后端版本不支持读取 rule_check.toml，以下检测到的外置配置不会生效，后端仍按内置默认参数运行。")) : createCommentVNode("", true),
+					unref(rc).config.warning ? (openBlock(), createElementBlock("div", _hoisted_22, toDisplayString(unref(rc).config.warning), 1)) : createCommentVNode("", true),
+					createBaseVNode("div", _hoisted_23, [
+						createBaseVNode("div", _hoisted_24, [_cache[16] || (_cache[16] = createBaseVNode("h4", null, "配置查找优先级链", -1)), createBaseVNode("ul", _hoisted_25, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(rc).config.candidates, (c) => {
 							return openBlock(), createElementBlock("li", {
 								key: `${c.source}:${c.path}`,
 								class: "rc-cand-item"
 							}, [
-								createBaseVNode("span", { class: normalizeClass(["st-pill", c.active ? "ok" : c.exists ? "warn" : "off"]) }, toDisplayString(c.active ? "生效" : c.exists ? "存在" : "缺失"), 3),
+								createBaseVNode("span", { class: normalizeClass(["st-pill", candBadge(c).tone]) }, toDisplayString(candBadge(c).label), 3),
 								createBaseVNode("span", null, "[" + toDisplayString(c.source) + "]", 1),
 								createBaseVNode("span", null, toDisplayString(c.path), 1)
 							]);
 						}), 128))])]),
-						createBaseVNode("div", _hoisted_22, [_cache[26] || (_cache[26] = createBaseVNode("h4", null, "[rooms] 房间语义配置", -1)), unref(rc).config.rooms_summary ? (openBlock(), createElementBlock("dl", _hoisted_23, [
+						createBaseVNode("div", _hoisted_26, [_cache[28] || (_cache[28] = createBaseVNode("h4", null, "[rooms] 房间语义配置", -1)), unref(rc).config.rooms_summary ? (openBlock(), createElementBlock("dl", _hoisted_27, [
 							_cache[17] || (_cache[17] = createBaseVNode("dt", null, "指定电气房间号", -1)),
 							createBaseVNode("dd", null, toDisplayString(joinList(unref(rc).config.rooms_summary.electrical_room_numbers)), 1),
 							_cache[18] || (_cache[18] = createBaseVNode("dt", null, "电气房间关键字", -1)),
@@ -59593,36 +59673,40 @@ var RuleCheckView_default = /* @__PURE__ */ defineComponent({
 							_cache[21] || (_cache[21] = createBaseVNode("dt", null, "变压器后缀", -1)),
 							createBaseVNode("dd", null, toDisplayString(joinList(unref(rc).config.rooms_summary.transformer_name_suffixes)), 1),
 							_cache[22] || (_cache[22] = createBaseVNode("dt", null, "柜排最大间距", -1)),
-							createBaseVNode("dd", _hoisted_24, toDisplayString(formatMm(unref(rc).config.rooms_summary.cabinet_row_gap_max_mm)), 1),
-							_cache[23] || (_cache[23] = createBaseVNode("dt", null, "双出口最小间距", -1)),
-							createBaseVNode("dd", _hoisted_25, toDisplayString(formatMm(unref(rc).config.rooms_summary.exit_min_spacing_mm)), 1),
-							_cache[24] || (_cache[24] = createBaseVNode("dt", null, "双出口房间长度阈值", -1)),
-							createBaseVNode("dd", _hoisted_26, toDisplayString(formatMm(unref(rc).config.rooms_summary.exit_2_room_len_mm)), 1),
-							_cache[25] || (_cache[25] = createBaseVNode("dt", null, "三出口房间长度阈值", -1)),
-							createBaseVNode("dd", _hoisted_27, toDisplayString(formatMm(unref(rc).config.rooms_summary.exit_3_room_len_mm)), 1)
-						])) : (openBlock(), createElementBlock("div", _hoisted_28, toDisplayString(unref(rc).config.rooms_configured ? "解析失败" : "未单独覆盖，沿用内置默认参数"), 1))]),
-						createBaseVNode("div", _hoisted_29, [_cache[32] || (_cache[32] = createBaseVNode("h4", null, "[scope_naming] 专业区域命名", -1)), unref(rc).config.scope_naming_summary ? (openBlock(), createElementBlock("dl", _hoisted_30, [
-							_cache[27] || (_cache[27] = createBaseVNode("dt", null, "仪控 SITE 关键字", -1)),
+							createBaseVNode("dd", _hoisted_28, toDisplayString(formatMm(unref(rc).config.rooms_summary.cabinet_row_gap_max_mm)), 1),
+							_cache[23] || (_cache[23] = createBaseVNode("dt", null, "柜排进深容差", -1)),
+							createBaseVNode("dd", _hoisted_29, toDisplayString(formatMm(unref(rc).config.rooms_summary.cabinet_row_depth_tol_mm)), 1),
+							_cache[24] || (_cache[24] = createBaseVNode("dt", null, "双出口最小间距", -1)),
+							createBaseVNode("dd", _hoisted_30, toDisplayString(formatMm(unref(rc).config.rooms_summary.exit_min_spacing_mm)), 1),
+							_cache[25] || (_cache[25] = createBaseVNode("dt", null, "双出口房间长度阈值", -1)),
+							createBaseVNode("dd", _hoisted_31, toDisplayString(formatMm(unref(rc).config.rooms_summary.exit_2_room_len_mm)), 1),
+							_cache[26] || (_cache[26] = createBaseVNode("dt", null, "三出口房间长度阈值", -1)),
+							createBaseVNode("dd", _hoisted_32, toDisplayString(formatMm(unref(rc).config.rooms_summary.exit_3_room_len_mm)), 1),
+							_cache[27] || (_cache[27] = createBaseVNode("dt", null, "门洞外扩余量", -1)),
+							createBaseVNode("dd", _hoisted_33, toDisplayString(formatMm(unref(rc).config.rooms_summary.door_search_margin_mm)), 1)
+						])) : (openBlock(), createElementBlock("div", _hoisted_34, toDisplayString(unref(rc).config.rooms_configured ? "解析失败" : "未单独覆盖，沿用内置默认参数"), 1))]),
+						createBaseVNode("div", _hoisted_35, [_cache[34] || (_cache[34] = createBaseVNode("h4", null, "[scope_naming] 专业区域命名", -1)), unref(rc).config.scope_naming_summary ? (openBlock(), createElementBlock("dl", _hoisted_36, [
+							_cache[29] || (_cache[29] = createBaseVNode("dt", null, "仪控 SITE 关键字", -1)),
 							createBaseVNode("dd", null, toDisplayString(joinList(unref(rc).config.scope_naming_summary.instrument_site_keywords)), 1),
-							_cache[28] || (_cache[28] = createBaseVNode("dt", null, "仪表管线 ZONE", -1)),
+							_cache[30] || (_cache[30] = createBaseVNode("dt", null, "仪表管线 ZONE", -1)),
 							createBaseVNode("dd", null, toDisplayString(joinList(unref(rc).config.scope_naming_summary.instrument_tubing_zone_keywords)), 1),
-							_cache[29] || (_cache[29] = createBaseVNode("dt", null, "仪控设备 ZONE", -1)),
+							_cache[31] || (_cache[31] = createBaseVNode("dt", null, "仪控设备 ZONE", -1)),
 							createBaseVNode("dd", null, toDisplayString(joinList(unref(rc).config.scope_naming_summary.instrument_device_zone_keywords)), 1),
-							_cache[30] || (_cache[30] = createBaseVNode("dt", null, "电气 SITE 关键字", -1)),
+							_cache[32] || (_cache[32] = createBaseVNode("dt", null, "电气 SITE 关键字", -1)),
 							createBaseVNode("dd", null, toDisplayString(joinList(unref(rc).config.scope_naming_summary.electrical_site_keywords)), 1),
-							_cache[31] || (_cache[31] = createBaseVNode("dt", null, "小三箱 ZONE", -1)),
+							_cache[33] || (_cache[33] = createBaseVNode("dt", null, "小三箱 ZONE", -1)),
 							createBaseVNode("dd", null, toDisplayString(joinList(unref(rc).config.scope_naming_summary.small_box_zone_keywords)), 1)
-						])) : (openBlock(), createElementBlock("div", _hoisted_31, toDisplayString(unref(rc).config.scope_naming_configured ? "解析失败" : "未单独覆盖，沿用内置默认参数"), 1))])
+						])) : (openBlock(), createElementBlock("div", _hoisted_37, toDisplayString(unref(rc).config.scope_naming_configured ? "解析失败" : "未单独覆盖，沿用内置默认参数"), 1))])
 					])
 				])) : createCommentVNode("", true),
-				createBaseVNode("div", _hoisted_32, [
-					createBaseVNode("div", _hoisted_33, [createBaseVNode("button", {
+				createBaseVNode("div", _hoisted_38, [
+					createBaseVNode("div", _hoisted_39, [createBaseVNode("button", {
 						id: "rc-filter-all",
 						type: "button",
 						class: normalizeClass(["seg-btn", { active: unref(rc).selectedEngine === "all" }]),
 						"aria-pressed": unref(rc).selectedEngine === "all",
 						onClick: _cache[1] || (_cache[1] = ($event) => unref(rc).selectedEngine = "all")
-					}, "全部 (" + toDisplayString(unref(rc).rules.length) + ")", 11, _hoisted_34), (openBlock(true), createElementBlock(Fragment, null, renderList(unref(rc).engines, (eng) => {
+					}, "全部 (" + toDisplayString(unref(rc).rules.length) + ")", 11, _hoisted_40), (openBlock(true), createElementBlock(Fragment, null, renderList(unref(rc).engines, (eng) => {
 						return openBlock(), createElementBlock("button", {
 							key: eng.engine,
 							id: `rc-filter-${eng.engine}`,
@@ -59630,36 +59714,36 @@ var RuleCheckView_default = /* @__PURE__ */ defineComponent({
 							class: normalizeClass(["seg-btn", { active: unref(rc).selectedEngine === eng.engine }]),
 							"aria-pressed": unref(rc).selectedEngine === eng.engine,
 							onClick: ($event) => unref(rc).selectedEngine = eng.engine
-						}, toDisplayString(eng.label) + " (" + toDisplayString(eng.rule_count) + ")", 11, _hoisted_35);
+						}, toDisplayString(eng.label) + " (" + toDisplayString(eng.rule_count) + ")", 11, _hoisted_41);
 					}), 128))]),
 					createBaseVNode("select", {
 						id: "rc-discipline-select",
 						"aria-label": "按专业筛选",
 						value: unref(rc).selectedDiscipline,
 						onChange: _cache[2] || (_cache[2] = ($event) => unref(rc).selectedDiscipline = valueOf($event))
-					}, [_cache[33] || (_cache[33] = createBaseVNode("option", { value: "all" }, "全部专业", -1)), (openBlock(true), createElementBlock(Fragment, null, renderList(unref(rc).disciplines, (d) => {
+					}, [_cache[35] || (_cache[35] = createBaseVNode("option", { value: "all" }, "全部专业", -1)), (openBlock(true), createElementBlock(Fragment, null, renderList(unref(rc).disciplines, (d) => {
 						return openBlock(), createElementBlock("option", {
 							key: d,
 							value: d
-						}, toDisplayString(d), 9, _hoisted_37);
-					}), 128))], 40, _hoisted_36),
-					createBaseVNode("div", _hoisted_38, [createVNode(AppIcon_default, { name: "search" }), createBaseVNode("input", {
+						}, toDisplayString(d), 9, _hoisted_43);
+					}), 128))], 40, _hoisted_42),
+					createBaseVNode("div", _hoisted_44, [createVNode(AppIcon_default, { name: "search" }), createBaseVNode("input", {
 						id: "rc-keyword-input",
 						type: "search",
 						value: unref(rc).keyword,
 						placeholder: "搜索规则 ID / #issue / 标题 / 规范要求",
 						"aria-label": "搜索规则",
 						onInput: _cache[3] || (_cache[3] = ($event) => unref(rc).keyword = valueOf($event))
-					}, null, 40, _hoisted_39)]),
-					createBaseVNode("label", _hoisted_40, [createBaseVNode("input", {
+					}, null, 40, _hoisted_45)]),
+					createBaseVNode("label", _hoisted_46, [createBaseVNode("input", {
 						id: "rc-precise-only",
 						type: "checkbox",
 						checked: unref(rc).onlyPrecise,
 						onChange: _cache[4] || (_cache[4] = ($event) => unref(rc).onlyPrecise = checkedOf($event))
-					}, null, 40, _hoisted_41), _cache[34] || (_cache[34] = createTextVNode("仅看精确复核规则", -1))]),
-					createBaseVNode("span", _hoisted_42, "显示 " + toDisplayString(unref(rc).filteredRules.length) + " / " + toDisplayString(unref(rc).rules.length) + " 条", 1)
+					}, null, 40, _hoisted_47), _cache[36] || (_cache[36] = createTextVNode("仅看精确复核规则", -1))]),
+					createBaseVNode("span", _hoisted_48, "显示 " + toDisplayString(unref(rc).filteredRules.length) + " / " + toDisplayString(unref(rc).rules.length) + " 条", 1)
 				]),
-				createBaseVNode("div", _hoisted_43, [createBaseVNode("table", _hoisted_44, [_cache[36] || (_cache[36] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+				createBaseVNode("div", _hoisted_49, [createBaseVNode("table", _hoisted_50, [_cache[38] || (_cache[38] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
 					createBaseVNode("th", null, "引擎"),
 					createBaseVNode("th", null, "规则 ID"),
 					createBaseVNode("th", null, "#Issue"),
@@ -59668,23 +59752,23 @@ var RuleCheckView_default = /* @__PURE__ */ defineComponent({
 					createBaseVNode("th", null, "规范要求"),
 					createBaseVNode("th", null, "阈值 / 单位"),
 					createBaseVNode("th", null, "特性")
-				])], -1)), createBaseVNode("tbody", _hoisted_45, [unref(rc).loading && !unref(rc).overview ? (openBlock(), createElementBlock("tr", _hoisted_46, [..._cache[35] || (_cache[35] = [createBaseVNode("td", {
+				])], -1)), createBaseVNode("tbody", _hoisted_51, [unref(rc).loading && !unref(rc).overview ? (openBlock(), createElementBlock("tr", _hoisted_52, [..._cache[37] || (_cache[37] = [createBaseVNode("td", {
 					colspan: "8",
 					class: "empty-cell"
-				}, "正在读取规则目录…", -1)])])) : unref(rc).filteredRules.length === 0 ? (openBlock(), createElementBlock("tr", _hoisted_47, [createBaseVNode("td", _hoisted_48, toDisplayString(unref(rc).rules.length ? "没有符合当前筛选条件的规则" : "暂无可显示的规则目录"), 1)])) : createCommentVNode("", true), (openBlock(true), createElementBlock(Fragment, null, renderList(unref(rc).filteredRules, (r) => {
+				}, "正在读取规则目录…", -1)])])) : unref(rc).filteredRules.length === 0 ? (openBlock(), createElementBlock("tr", _hoisted_53, [createBaseVNode("td", _hoisted_54, toDisplayString(unref(rc).rules.length ? "没有符合当前筛选条件的规则" : "暂无可显示的规则目录"), 1)])) : createCommentVNode("", true), (openBlock(true), createElementBlock(Fragment, null, renderList(unref(rc).filteredRules, (r) => {
 					return openBlock(), createElementBlock("tr", { key: `${r.engine}:${r.id}` }, [
-						createBaseVNode("td", null, [createBaseVNode("span", _hoisted_49, toDisplayString(engineLabel(r.engine)), 1)]),
-						createBaseVNode("td", _hoisted_50, toDisplayString(r.id), 1),
-						createBaseVNode("td", _hoisted_51, "#" + toDisplayString(r.issue), 1),
+						createBaseVNode("td", null, [createBaseVNode("span", _hoisted_55, toDisplayString(engineLabel(r.engine)), 1)]),
+						createBaseVNode("td", _hoisted_56, toDisplayString(r.id), 1),
+						createBaseVNode("td", _hoisted_57, "#" + toDisplayString(r.issue), 1),
 						createBaseVNode("td", null, toDisplayString(r.discipline || "—"), 1),
 						createBaseVNode("td", null, toDisplayString(r.title), 1),
 						createBaseVNode("td", null, toDisplayString(r.requirement), 1),
-						createBaseVNode("td", _hoisted_52, toDisplayString(formatThreshold(r)), 1),
-						createBaseVNode("td", null, [createBaseVNode("div", _hoisted_53, [r.precise_refinable ? (openBlock(), createElementBlock("span", _hoisted_54, "精确复核")) : createCommentVNode("", true), r.relation ? (openBlock(), createElementBlock("span", {
+						createBaseVNode("td", _hoisted_58, toDisplayString(formatThreshold(r)), 1),
+						createBaseVNode("td", null, [createBaseVNode("div", _hoisted_59, [r.precise_refinable ? (openBlock(), createElementBlock("span", _hoisted_60, "精确复核")) : createCommentVNode("", true), r.relation ? (openBlock(), createElementBlock("span", {
 							key: 1,
 							class: "st-pill warn",
 							"data-tip": r.relation.note || void 0
-						}, toDisplayString(r.relation.kind === "exact" ? `等价 ${r.relation.peer_id}` : `关联 ${r.relation.peer_id}`), 9, _hoisted_55)) : createCommentVNode("", true)])])
+						}, toDisplayString(r.relation.kind === "exact" ? `等价 ${r.relation.peer_id}` : `关联 ${r.relation.peer_id}`), 9, _hoisted_61)) : createCommentVNode("", true)])])
 					]);
 				}), 128))])])])
 			], 2);

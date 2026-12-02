@@ -126,9 +126,11 @@ pub struct RuleCheckRoomsConfigSummary {
     pub battery_name_keywords: Option<Vec<String>>,
     pub transformer_name_suffixes: Option<Vec<String>>,
     pub cabinet_row_gap_max_mm: Option<f64>,
+    pub cabinet_row_depth_tol_mm: Option<f64>,
     pub exit_min_spacing_mm: Option<f64>,
     pub exit_2_room_len_mm: Option<f64>,
     pub exit_3_room_len_mm: Option<f64>,
+    pub door_search_margin_mm: Option<f64>,
 }
 
 /// `[scope_naming]` 白名单只读配置摘要。列表字段保持 `Option` 以区分「未配置」与「显式置空 `[]`」。
@@ -149,6 +151,7 @@ pub struct RuleCheckConfigSummary {
     pub state: RuleCheckConfigState,
     pub explicit: bool,
     pub active_path: Option<String>,
+    pub backend_supports_config: Option<bool>,
     pub candidates: Vec<RuleCheckCandidatePath>,
     pub sections: Vec<String>,
     pub warning: Option<String>,

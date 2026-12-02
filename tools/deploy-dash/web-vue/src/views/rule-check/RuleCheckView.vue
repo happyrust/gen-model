@@ -11,7 +11,26 @@ import { useUiStore } from '../../stores/uiStore';
 const ui = useUiStore();
 const rc = useRuleCheckStore();
 
-const cfgBadge = computed(() => (rc.config ? configStateBadge(rc.config.state) : { tone: 'off', label: '未检测' }));
+const cfgBadge = computed(() => (rc.config ? configStateBadge(rc.config.state, rc.config.backend_supports_config) : { tone: 'off', label: '未检测' }));
+const cfgPathText = computed(() => {
+  const cfg = rc.config;
+  if (!cfg) return '使用内置默认配置';
+  if (cfg.state === 'loaded') {
+    if (cfg.backend_supports_config === false) return `检测到文件（后端不读取）：${cfg.active_path || ''}`;
+    return cfg.active_path || '使用内置默认配置';
+  }
+  if (cfg.state === 'parse_error') return '配置解析失败（已退回默认参数）';
+  if (cfg.state === 'missing_explicit') return '显式配置路径缺失（已退回默认参数）';
+  return '使用内置默认配置';
+});
+const candBadge = (c: { active: boolean; exists: boolean }): { tone: string; label: string } => {
+  if (c.active) {
+    return rc.config?.backend_supports_config === false
+      ? { tone: 'warn', label: '存在（后端不读取）' }
+      : { tone: 'ok', label: '生效' };
+  }
+  return c.exists ? { tone: 'off', label: '存在' } : { tone: 'off', label: '缺失' };
+};
 const valueOf = (e: Event): string => (e.target as HTMLInputElement).value;
 const checkedOf = (e: Event): boolean => (e.target as HTMLInputElement).checked;
 const engineLabel = (k: RuleCheckEngineKind): string => ENGINE_LABELS[k] || k;
@@ -38,9 +57,11 @@ function formatMm(v?: number | null): string {
         <h2 class="card-title">规范校验规则</h2>
         <span id="rc-view-badge" class="st-pill" :class="rc.readiness.tone">{{ rc.readiness.badge }}</span>
         <span id="rc-view-headline" class="card-note">{{ rc.readiness.headline }}</span>
+        <span v-if="rc.overview?.at" id="rc-view-at" class="card-note cell-mono">{{ rc.overview.at }}</span>
+        <span v-if="rc.loading && rc.overview" id="rc-view-refreshing" class="card-note">刷新中…</span>
       </div>
       <div class="card-tools">
-        <button id="btn-rc-refresh" type="button" class="btn-sm ghost icon-only" aria-label="刷新" data-tip="重新拉取后端规则目录与 rule_check.toml" @click="rc.refresh()"><AppIcon name="restart" cls="sm" /></button>
+        <button id="btn-rc-refresh" type="button" class="btn-sm ghost icon-only" :disabled="rc.loading" aria-label="刷新" data-tip="重新拉取后端规则目录与 rule_check.toml" @click="rc.refresh()"><AppIcon name="restart" cls="sm" /></button>
       </div>
     </div>
 
@@ -72,15 +93,16 @@ function formatMm(v?: number | null): string {
           <span class="rc-config-title">外置规则配置（rule_check.toml）</span>
           <span class="st-pill" :class="cfgBadge.tone">{{ cfgBadge.label }}</span>
         </div>
-        <span id="rc-config-active-path" class="cell-mono card-note">{{ rc.config.active_path || '使用内置默认配置' }}</span>
+        <span id="rc-config-active-path" class="cell-mono card-note">{{ cfgPathText }}</span>
       </div>
+      <div v-if="rc.config.backend_supports_config === false && rc.config.state !== 'default_only'" id="rc-config-legacy-banner" class="db-banner warn">当前运行的后端版本不支持读取 rule_check.toml，以下检测到的外置配置不会生效，后端仍按内置默认参数运行。</div>
       <div v-if="rc.config.warning" id="rc-config-warning" class="db-banner warn">{{ rc.config.warning }}</div>
       <div class="rc-config-grid">
         <div class="rc-config-box">
           <h4>配置查找优先级链</h4>
           <ul id="rc-candidates-list" class="rc-cand-list">
             <li v-for="c in rc.config.candidates" :key="`${c.source}:${c.path}`" class="rc-cand-item">
-              <span class="st-pill" :class="c.active ? 'ok' : c.exists ? 'warn' : 'off'">{{ c.active ? '生效' : c.exists ? '存在' : '缺失' }}</span>
+              <span class="st-pill" :class="candBadge(c).tone">{{ candBadge(c).label }}</span>
               <span>[{{ c.source }}]</span>
               <span>{{ c.path }}</span>
             </li>
@@ -95,9 +117,11 @@ function formatMm(v?: number | null): string {
             <dt>蓄电池关键字</dt><dd>{{ joinList(rc.config.rooms_summary.battery_name_keywords) }}</dd>
             <dt>变压器后缀</dt><dd>{{ joinList(rc.config.rooms_summary.transformer_name_suffixes) }}</dd>
             <dt>柜排最大间距</dt><dd class="cell-mono">{{ formatMm(rc.config.rooms_summary.cabinet_row_gap_max_mm) }}</dd>
+            <dt>柜排进深容差</dt><dd class="cell-mono">{{ formatMm(rc.config.rooms_summary.cabinet_row_depth_tol_mm) }}</dd>
             <dt>双出口最小间距</dt><dd class="cell-mono">{{ formatMm(rc.config.rooms_summary.exit_min_spacing_mm) }}</dd>
             <dt>双出口房间长度阈值</dt><dd class="cell-mono">{{ formatMm(rc.config.rooms_summary.exit_2_room_len_mm) }}</dd>
             <dt>三出口房间长度阈值</dt><dd class="cell-mono">{{ formatMm(rc.config.rooms_summary.exit_3_room_len_mm) }}</dd>
+            <dt>门洞外扩余量</dt><dd class="cell-mono">{{ formatMm(rc.config.rooms_summary.door_search_margin_mm) }}</dd>
           </dl>
           <div v-else class="cell-muted">{{ rc.config.rooms_configured ? '解析失败' : '未单独覆盖，沿用内置默认参数' }}</div>
         </div>

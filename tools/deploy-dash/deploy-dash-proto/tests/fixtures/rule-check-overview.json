@@ -61,7 +61,7 @@
         "kind": "related",
         "peer_id": "hyd-001-2",
         "is_secondary": false,
-        "note": "对应布置 layout-001（水工计入隔热层外扩且按 >100 mm 严判；布置项按裸管 ≥100 mm 判）"
+        "note": "对应水工 hyd-001-2（水工项另计隔热层外扩且按 >100 mm 严判；本条按 ≥100 mm 判）"
       }
     },
     {
@@ -69,10 +69,10 @@
       "id": "layout-022",
       "issue": 192,
       "discipline": "布置",
-      "title": "双金属温度计操作空间",
-      "requirement": "表头前方操作空间净距 ≥ 300 mm",
+      "title": "双金属温度计（编号 LT）管座上方最小安装空间",
+      "requirement": "≥插入深度L1+67mm+表头(按100mm) mm",
       "unit": "mm",
-      "threshold_mm": 300.0,
+      "threshold_mm": null,
       "precise_refinable": true,
       "relation": {
         "kind": "exact",
@@ -125,7 +125,7 @@
       "title": "同房间机柜面对面布置：柜前操作通道",
       "requirement": "≥2300 mm（有柱 ≥2100 mm）",
       "unit": "mm",
-      "threshold_mm": 2300.0,
+      "threshold_mm": null,
       "precise_refinable": null,
       "relation": null
     },
@@ -158,6 +158,7 @@
     "state": "loaded",
     "explicit": false,
     "active_path": "work/backend/rule_check.toml",
+    "backend_supports_config": true,
     "candidates": [
       {
         "source": "dirname(DB_OPTION_FILE)",
@@ -182,9 +183,11 @@
       "battery_name_keywords": ["BT"],
       "transformer_name_suffixes": ["TR"],
       "cabinet_row_gap_max_mm": 200.0,
+      "cabinet_row_depth_tol_mm": 400.0,
       "exit_min_spacing_mm": 6000.0,
       "exit_2_room_len_mm": 7000.0,
-      "exit_3_room_len_mm": 60000.0
+      "exit_3_room_len_mm": 60000.0,
+      "door_search_margin_mm": 500.0
     },
     "scope_naming_configured": true,
     "scope_naming_summary": {

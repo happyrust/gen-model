@@ -859,11 +859,15 @@ ADR-109。网页的「数据管理」页照 Surrealist 浏览站点库里的表�
 只读汇聚当前站点后端（`gen-model`）4 条规则目录端点（`spatial`：`/api/v1/rule-check/rules`、`bran`：`/api/v1/rule-check/bran/rules`、`rooms`：`/api/v1/rule-check/rooms/rules`、`attrs`：`/api/v1/rule-check/attrs/rules`）与 `rule_check.toml` 外置配置的发现和解析结果，用于部署面板概览就绪度卡与「规范规则」只读页；不缓存、不写磁盘、不触发校验执行。模拟站点直接返回夹具 `rule-check-overview.json`。
 
 - **应答** `RuleCheckOverviewReply { schema, agent_version, at, backend_enabled, backend_port, backend_reachable, total_rules, ready_engines, total_engines, engines[], rules[], config }`：
-  - `engines[]`：`RuleCheckEngineStatus { engine, label, endpoint, state, rule_count, http_status, error }`；`state` 为 `ok`、`unsupported`（后端返回 404/405/501）、`offline`、`disabled`、`error`、`unknown`。
+  - `engines[]`：`RuleCheckEngineStatus { engine, label, endpoint, state, rule_count, http_status, error }`；`state` 为 `ok`、`unsupported`（后端返回 404/405/501）、`offline`、`disabled`、`error`、`unknown`。仅当状态快照确认站点已配置（`!first_run`）且后端进程健康（`SvcState::Ok`）时才向后端发起目录请求；未配置或非 `Ok` 状态直接生成 `disabled` / `offline` 摘要，不盲探端口。
   - `rules[]`：`RuleCheckCatalogRow { engine, id, issue, discipline, title, requirement, unit, threshold_mm, precise_refinable, relation }`。
-  - `config`：`RuleCheckConfigSummary { state, explicit, active_path, candidates[], sections[], warning, rooms_configured, rooms_summary, scope_naming_configured, scope_naming_summary }`。查找仅读取 `[backend]` 的 `work_dir` 与 `[backend.env]` 中 `RULE_CHECK_CONFIG`、`DB_OPTION_FILE` 两个路径键（大小写不敏感，其余 `[backend.env]` 绝不读取也不回传）；`sections` 仅列出 `rooms` / `scope_naming` 已出现项；解析错误仅报行列与错误说明，不回传源码行内容；白名单字段列表保持 `Option<Vec<String>>` 以区分未配置与显式 `[]`。
+  - `config`：`RuleCheckConfigSummary { state, explicit, active_path, backend_supports_config, candidates[], sections[], warning, rooms_configured, rooms_summary, scope_naming_configured, scope_naming_summary }`：
+    - `state`：`loaded`、`default_only`、`missing_explicit`、`parse_error`、`unknown`；`candidates[]` 为 `{ source, path, exists, active }`，`source` 依次可为 `RULE_CHECK_CONFIG`、`dirname(DB_OPTION_FILE)`、`backend_work_dir`、`backend_resource`。
+    - `backend_supports_config`：`true` 表示已确认后端支持读取 `rule_check.toml`（目录返回 `precise_refinable` / `relation`）；`false` 表示旧版本后端（仍沿用内置默认参数）；`null` 表示后端未就绪或未知。
+    - 查找仅读取 `[backend]` 的 `work_dir` 与 `[backend.env]` 中 `RULE_CHECK_CONFIG`、`DB_OPTION_FILE` 两个路径键（Windows 大小写不敏感、Linux 区分大小写，其余 `[backend.env]` 绝不读取也不回传）；`sections` 仅列出 `rooms` / `scope_naming` 已出现项；解析错误仅报字节偏移范围与脱敏错误说明，不回传源码行内容。
+    - `[rooms]` 白名单含全部 11 项（5 个字符串列表 + `cabinet_row_gap_max_mm`、`cabinet_row_depth_tol_mm`、`exit_min_spacing_mm`、`exit_2_room_len_mm`、`exit_3_room_len_mm`、`door_search_margin_mm`），`[scope_naming]` 含全部 5 个字符串列表；列表保持 `Option<Vec<String>>` 以区分未配置（`null`）与显式置空（`[]`）。
 - **状态码**：只要代理路由合法均返回 HTTP `200`（单引擎离线或老后端 404 记入对应 `engines[].state`），其余 HTTP 方法返回 `405` 并带 `Allow: GET`。
-- **鉴权与新旧混用**：与 `GET /v1/config` / `GET /v1/rooms` 同口径（令牌模式需 Bearer，免令牌模式 `--no-auth` 下对 `GET` 放行，支持 `/v1/sites/<名字>/rule-check/overview`）。老代理没有该端点（404）且 `/v1/info` 的 `caps` 不含 `rule_check`，新版网页据此跳过请求并提示代理版本较旧；老后端未开放个别目录接口时对应引擎记 `unsupported`。
+- **鉴权与新旧混用**：与 `GET /v1/config` / `GET /v1/rooms` 同口径（令牌模式需 Bearer，免令牌模式 `--no-auth` 下对 `GET` 放行，支持 `/v1/sites/<名字>/rule-check/overview`）。老代理没有该端点（404）且 `/v1/info` 的 `caps` 不含 `rule_check`，新版网页据此跳过请求并提示代理版本较旧；老后端未开放个别目录接口时对应引擎记 `unsupported`，若后端尚不支持读取 `rule_check.toml`（`backend_supports_config = false`）界面不得误标本地配置「已生效」。
 
 ---
 
