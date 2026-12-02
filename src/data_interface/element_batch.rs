@@ -1142,8 +1142,7 @@ mod tests {
 
     fn assert_within(txs: &[String], limits: DataTxLimits) {
         for (index, tx) in txs.iter().enumerate() {
-            let rows =
-                crate::data_interface::staging::replay_safe::estimate_write_rows(tx).unwrap();
+            let rows = crate::data_interface::statement_check::estimate_write_rows(tx).unwrap();
             assert!(
                 tx.len() <= limits.max_bytes && rows <= limits.max_write_rows,
                 "第 {index} 笔事务 {} 字节 / {rows} 行，超过上限 {limits:?}",

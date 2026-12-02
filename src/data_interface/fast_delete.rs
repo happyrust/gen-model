@@ -129,7 +129,7 @@ pub(crate) fn range_of(table: &str, ref0: &str) -> String {
 /// 空扫：所有权链不跨库，而本 dbnum 解析出的每个 Ref0 都会各出一条本语句，
 /// 同库跨 Ref0 的边由 owner 自己那条兜住。
 ///
-/// 这个**跨 owner** 的区间形状恰是 `staging::replay_safe::is_owner_scoped_range`
+/// 这个**跨 owner** 的区间形状恰是 `statement_check::is_owner_scoped_range`
 /// 明令拒绝的写法。那道闸门守的是重放路径上「圈到别人头上还不报错」；这里两端
 /// Ref0 同源、由权威 Ref0 集合导出，整段区间本来就要全删，所以安全——**仅限**
 /// 整库清理。而 ADR-073 D3 / D5 之后库上也只剩整库清理这一种删法：按水位的部分裁剪
@@ -2044,7 +2044,7 @@ mod tests {
     }
 
     /// 上界漏写与跨 Ref0 是这条语句仅有的两个致命写法：前者一路删到表尾，后者圈到
-    /// 别人头上，两者执行时都不报错。`staging::replay_safe::is_owner_scoped_range`
+    /// 别人头上，两者执行时都不报错。`statement_check::is_owner_scoped_range`
     /// 拦下过的正是这两发（其一 2026-08-07 真漏进过工作区），但快删不走 staging、
     /// 没有那道闸门，断言只能留在这里。
     #[test]

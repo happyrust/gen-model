@@ -526,19 +526,6 @@ pub fn resource_snapshots() -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// 同一份快照按 dbnum 收窄——失败记录落盘时带走的那一份（ISSUE-025 §四 4a 的
-/// 记录一半）。与 [`resource_snapshots`] 共用同一个成形函数，不许出现第二种形状：
-/// 面板上那张卡与失败记录里那一格说的必须是同一句话。
-pub fn resource_snapshots_for(dbnum: u32) -> Vec<serde_json::Value> {
-    REGISTRY
-        .lock()
-        .expect("registry lock")
-        .values()
-        .filter(|entry| entry.meta.dbnum == dbnum)
-        .map(window_snapshot)
-        .collect()
-}
-
 fn window_snapshot(entry: &RegisteredWindow) -> serde_json::Value {
     let snapshot = entry.gauge.snapshot();
     serde_json::json!({
