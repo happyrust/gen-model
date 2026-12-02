@@ -36,14 +36,27 @@ pub fn refno_dbnum_of(refno: RefNo) -> Option<u32> {
     refno.is_valid().then(|| refno.dbno())
 }
 
+/// 一个库最多有多少个 extent（`word0` 的 bits 13..25）。
+pub const EXTENTS: u32 = 1 << 13;
+
+/// [`refno_dbnum`] 的逆：dbnum 的第 `extent` 个 extent 的 `word0`。低 13 位原位，高 5 位段左移 13 落到 bits 26..30，
+/// 中间 bits 13..25 是 extent 序号。按主键区间圈一个库的行时用：一个 extent 一段。
+///
+/// 它只回答「这个库的这个 extent 长什么样」，不回答「这个库有哪些 extent」，后者要问数据。
+#[inline]
+pub fn word0_of(dbnum: u32, extent: u32) -> u32 {
+    (dbnum & 0x1FFF) | ((dbnum & 0x3E000) << 13) | ((extent % EXTENTS) << 13)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// `RefNo::dbno` 的逆（与 `reverse_reference::tests::encode_dbno` 同式）：低 13 位原位，
-    /// 高 5 位段左移 13 落到 bits 26..30，中间 bits 13..25 留给 extent。
+    /// 高 5 位段左移 13 落到 bits 26..30，中间 bits 13..25 留给 extent。走正式的 [`word0_of`]，
+    /// 下面的往返测试顺带铆住它。
     fn word0_for(dbno: u32, extent: u32) -> u32 {
-        (dbno & 0x1FFF) | ((dbno & 0x3E000) << 13) | (extent << 13)
+        word0_of(dbno, extent)
     }
 
     /// JEU `jeuglb` 现场样本：`24572/115` 是 dbnum 8188 的第 2 个 extent。

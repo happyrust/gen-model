@@ -13,6 +13,7 @@ import HeroStatusRow from './components/layout/HeroStatusRow.vue';
 import JobBanner from './components/layout/JobBanner.vue';
 import TopHeader from './components/layout/TopHeader.vue';
 import CollabOpModal from './modals/CollabOpModal.vue';
+import ChangelogModal from './modals/ChangelogModal.vue';
 import CreateSiteModal from './modals/CreateSiteModal.vue';
 import DbWriteModal from './modals/DbWriteModal.vue';
 import ImportSitesModal from './modals/ImportSitesModal.vue';
@@ -72,6 +73,7 @@ onMounted(bootApp);
   <DbWriteModal />
   <ImportExcelModal />
   <CopyFromSiteModal />
+  <ChangelogModal />
   <ConfirmModal />
   <AppTooltip />
   <AppPopover />

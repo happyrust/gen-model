@@ -401,8 +401,7 @@ impl ActiveStagedWindow {
         self.spatial.lock().await.clone()
     }
 
-    /// 在本窗口的读写上下文中运行生成调用树；子任务用 `spawn_with_staged_io`
-    /// 继续继承两种上下文。
+    /// 在本窗口的读写上下文中运行一段调用树。`tokio::spawn` 出去的子任务不继承这两种上下文。
     pub(crate) async fn scope<F>(&self, future: F) -> F::Output
     where
         F: std::future::Future,
@@ -523,19 +522,6 @@ pub fn resource_snapshots() -> Vec<serde_json::Value> {
         .lock()
         .expect("registry lock")
         .values()
-        .map(window_snapshot)
-        .collect()
-}
-
-/// 同一份快照按 dbnum 收窄——失败记录落盘时带走的那一份（ISSUE-025 §四 4a 的
-/// 记录一半）。与 [`resource_snapshots`] 共用同一个成形函数，不许出现第二种形状：
-/// 面板上那张卡与失败记录里那一格说的必须是同一句话。
-pub fn resource_snapshots_for(dbnum: u32) -> Vec<serde_json::Value> {
-    REGISTRY
-        .lock()
-        .expect("registry lock")
-        .values()
-        .filter(|entry| entry.meta.dbnum == dbnum)
         .map(window_snapshot)
         .collect()
 }

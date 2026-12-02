@@ -25,6 +25,7 @@ pub mod jobs;
 pub mod meta_rules;
 pub mod mock;
 pub mod mock_rooms;
+pub mod name_diff;
 pub mod project_meta;
 pub mod ring;
 pub mod room_list;

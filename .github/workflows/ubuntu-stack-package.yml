@@ -123,10 +123,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y cmake clang libclang-dev pkg-config libssl-dev unzip nginx
-          libclang_dir="$(dirname "$(find /usr/lib/llvm-* -name 'libclang.so*' -print -quit)")"
-          echo "LIBCLANG_PATH=${libclang_dir}" >> "$GITHUB_ENV"
-          echo "libclang=${libclang_dir}"
+          sudo apt-get install -y pkg-config libssl-dev unzip nginx
           /usr/sbin/nginx -v
 
       - name: Install protoc and static jq

@@ -8,6 +8,7 @@ import { useFleetStore, type ParsedShare } from './fleetStore';
 import { useJobsStore } from './jobsStore';
 import { useLogStore } from './logStore';
 import { useMetaRulesStore } from './metaRulesStore';
+import { useNameDiffStore } from './nameDiffStore';
 import { useProjectStore } from './projectStore';
 import { useRoomsStore } from './roomsStore';
 import { useStatusStore } from './statusStore';
@@ -70,6 +71,7 @@ export function bootApp(): void {
   const data = useDataStore();
   const metaRules = useMetaRulesStore();
   const project = useProjectStore();
+  const names = useNameDiffStore();
 
   // 切换目标时各 store 要做的事，顺序照旧实现的 switchTargetServer()：
   // 先存好旧目标的历史；清状态、日志、版本、「自己下的任务」和任务盯守；然后重起状态轮询、让代理马上检查一遍，
@@ -81,6 +83,7 @@ export function bootApp(): void {
   fleet.onTargetSwitch({ resetForTarget: dbnums.resetForTarget });
   fleet.onTargetSwitch({ resetForTarget: rooms.resetForTarget });
   fleet.onTargetSwitch({ resetForTarget: project.resetForTarget });
+  fleet.onTargetSwitch({ resetForTarget: names.resetForTarget });
   fleet.onTargetSwitch({ resetForTarget: data.resetForTarget });
   fleet.onTargetSwitch({ resetForTarget: metaRules.resetForTarget });
   fleet.onTargetSwitch({ afterSwitch: () => { void fleet.loadAgentInfo(); } });

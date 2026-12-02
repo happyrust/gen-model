@@ -588,6 +588,8 @@ async fn prepare_room_resident_at_startup(db_option: &DbOption) {
 }
 
 pub mod api;
+/// 基准用的计时探针（`AIOS_BENCH_TIMING=1` 才出声）。
+pub mod bench_probe;
 pub mod build_info;
 pub mod cata;
 pub mod consts;
@@ -1128,6 +1130,11 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
         stage,
         &format!("dbnums={}", hydrated_states.len()),
     );
+    // 层级索引的后台对账（`tree_idx`）：启动时已有水位的库先排一遍，之后水位行每被写一次看一眼。
+    // 读透形态的库只是缓存，`pe` 行不全，不建。
+    if !crate::options::data_face().is_read_through() {
+        crate::data_interface::tree_idx::start(hydrated_states.iter().map(|state| state.dbnum));
+    }
     crate::data_interface::storage_upgrade::probe_fresh_database_before_startup_writes().await;
     let stage = startup_step_begin("retired-tables", "确认退役表与函数不存在（一次性幂等迁移）");
     retire_publish_run_tables().await;
@@ -1766,7 +1773,7 @@ fn startup_data_wait_is_stalled(
 }
 
 async fn wait_for_room_dbnums_settled(
-    targets: &[(u32, i32)],
+    targets: &[crate::data_interface::manual_update::StartupRoomQueued],
     started: std::time::Instant,
     cap: std::time::Duration,
 ) -> bool {
@@ -1775,7 +1782,7 @@ async fn wait_for_room_dbnums_settled(
         return true;
     }
     let scheduler = crate::data_interface::batch_scheduler::BatchScheduler::global();
-    let target_set: BTreeSet<u32> = targets.iter().map(|(dbnum, _)| *dbnum).collect();
+    let target_set: BTreeSet<u32> = targets.iter().map(|item| item.dbnum).collect();
     let mut last_said: Option<std::time::Instant> = None;
     loop {
         let pending: Vec<u32> = scheduler
@@ -1809,7 +1816,8 @@ async fn wait_for_room_dbnums_settled(
 }
 
 /// 启动房间库数据与模型持久化（`room-dbnums`）：在 SYST 等必备数据入库与常驻房间模型就绪之后，
-/// 把含房设计库（`model.room_dbnums()`）的 `pe`、属性及三维模型全部写入数据库并对齐水位与房间更新记录。
+/// 把监听与调试范围内的含房设计库（`model.room_dbnums()` ∩ `watch_scope` ∩ `debug_scope`）的 `pe`、
+/// 属性及三维模型全部写入数据库并对齐水位与房间更新记录；域外含房库按 `unchecked` 保留原记录。
 async fn initialize_startup_room_dbnums(mgr: &Arc<AiosDBManager>) -> String {
     let model = match crate::fast_model::room_resident::current_for_calculation() {
         Ok(model) => model,
@@ -1825,6 +1833,18 @@ async fn initialize_startup_room_dbnums(mgr: &Arc<AiosDBManager>) -> String {
         return "room_dbnums=0 outcome=up_to_date".to_string();
     }
 
+    let mut in_scope: Vec<u32> = Vec::new();
+    let mut unchecked = std::collections::BTreeSet::new();
+    for dbnum in room_dbnums {
+        if crate::data_interface::watch_scope::admits(dbnum)
+            && crate::data_interface::debug_scope::admits(dbnum)
+        {
+            in_scope.push(dbnum);
+        } else {
+            unchecked.insert(dbnum);
+        }
+    }
+
     let cap_secs: u64 = std::env::var("AIOS_STARTUP_ROOM_DBNUMS_WAIT_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -1832,38 +1852,49 @@ async fn initialize_startup_room_dbnums(mgr: &Arc<AiosDBManager>) -> String {
     let cap = std::time::Duration::from_secs(cap_secs);
     let started = std::time::Instant::now();
 
-    let pass1 = match mgr.enqueue_startup_room_dbnums(&model).await {
-        Ok(targets) => targets,
-        Err(error) => {
-            let msg = format!("[room-dbnums] 含房设计库扫描入队失败: {error:#}");
-            log::error!("{msg}");
-            eprintln!("{msg}");
-            return "outcome=enqueue_failed".to_string();
-        }
-    };
-    let mut settled = wait_for_room_dbnums_settled(&pass1, started, cap).await;
+    let mut settled = true;
+    if !in_scope.is_empty() {
+        let pass1 = match mgr.enqueue_startup_room_dbnums(&model, None).await {
+            Ok(targets) => targets,
+            Err(error) => {
+                let msg = format!("[room-dbnums] 含房设计库扫描入队失败: {error:#}");
+                log::error!("{msg}");
+                eprintln!("{msg}");
+                return "outcome=enqueue_failed".to_string();
+            }
+        };
+        settled = wait_for_room_dbnums_settled(&pass1, started, cap).await;
 
-    // 若增量应用后模型水位仍落后于数据/文件水位，补一轮 ModelOnly 把模型补齐。
-    if settled {
-        if let Ok(pass2) = mgr.enqueue_startup_room_dbnums(&model).await {
-            if !pass2.is_empty() {
+        // 仅对第一轮做了数据应用（ApplyWindow）的库检查模型水位是否仍落后，补一轮 ModelOnly；
+        // 第一轮本来就走 ModelOnly 且失败的库不在这里无退避立刻重排。
+        if settled {
+            let data_applied: std::collections::BTreeSet<u32> = pass1
+                .iter()
+                .filter(|item| item.applied_data)
+                .map(|item| item.dbnum)
+                .collect();
+            if !data_applied.is_empty()
+                && let Ok(pass2) = mgr
+                    .enqueue_startup_room_dbnums(&model, Some(&data_applied))
+                    .await
+                && !pass2.is_empty()
+            {
                 settled = wait_for_room_dbnums_settled(&pass2, started, cap).await;
             }
         }
     }
 
     crate::fast_model::room_anchor_sync::sync_room_anchors_best_effort(&model).await;
-    let empty_unchecked = std::collections::BTreeSet::new();
     let _ = crate::data_interface::room_recompute::refresh_room_update_record_with_model(
         &model,
-        &empty_unchecked,
+        &unchecked,
         None,
     )
     .await;
 
     let mut ok_count = 0usize;
     let mut lag_list = Vec::new();
-    for dbnum in &room_dbnums {
+    for dbnum in &in_scope {
         match crate::data_interface::dbnum_state::DbnumState::read(*dbnum).await {
             Ok(Some(state))
                 if state.initialized
@@ -1884,8 +1915,9 @@ async fn initialize_startup_room_dbnums(mgr: &Arc<AiosDBManager>) -> String {
         }
     }
     let summary = format!(
-        "total={} settled={} ok={} lag={:?}",
-        room_dbnums.len(),
+        "total={} skipped_out_of_scope={} settled={} ok={} lag={:?}",
+        in_scope.len(),
+        unchecked.len(),
         settled,
         ok_count,
         lag_list

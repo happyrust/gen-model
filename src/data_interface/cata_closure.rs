@@ -2196,7 +2196,7 @@ mod tests {
             sql.starts_with("BEGIN TRANSACTION;") && sql.ends_with("COMMIT TRANSACTION;"),
             "删除与重插必须共用一个显式事务: {sql}"
         );
-        crate::data_interface::staging::replay_safe::validate_statement(&sql)
+        crate::data_interface::statement_check::validate_statement(&sql)
             .expect("owner 替换事务必须满足 ReplaySafe");
     }
 
