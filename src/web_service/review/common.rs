@@ -900,6 +900,7 @@ pub(super) fn normalize_optional_string(value: Option<String>) -> Option<String>
 #[derive(Debug, Clone)]
 pub(super) struct TaskRecordContext {
     pub(super) form_id: String,
+    pub(super) status: String,
     pub(super) current_node: String,
     pub(super) requester_id: String,
     pub(super) checker_id: String,
@@ -913,6 +914,7 @@ pub(super) async fn lookup_task_record_context(
     #[derive(Debug, Deserialize)]
     struct TaskContextRow {
         form_id: Option<String>,
+        status: Option<String>,
         current_node: Option<String>,
         requester_id: Option<String>,
         checker_id: Option<String>,
@@ -924,7 +926,7 @@ pub(super) async fn lookup_task_record_context(
     let mut resp = await_review_query(
         "review.tasks.context",
         db.query(
-            "SELECT form_id, current_node, requester_id, checker_id, reviewer_id, approver_id FROM review_tasks WHERE record::id(id) = $id AND (deleted IS NONE OR deleted = false) LIMIT 1",
+            "SELECT form_id, status, current_node, requester_id, checker_id, reviewer_id, approver_id FROM review_tasks WHERE record::id(id) = $id AND (deleted IS NONE OR deleted = false) LIMIT 1",
         )
         .bind(("id", id.to_string())),
     )
@@ -938,6 +940,7 @@ pub(super) async fn lookup_task_record_context(
         normalize_optional_string(row.current_node).unwrap_or_else(default_current_node);
     Ok(Some(TaskRecordContext {
         form_id,
+        status: normalize_optional_string(row.status).unwrap_or_else(default_status),
         current_node,
         requester_id: normalize_optional_string(row.requester_id).unwrap_or_default(),
         checker_id: normalize_optional_string(row.checker_id).unwrap_or_default(),

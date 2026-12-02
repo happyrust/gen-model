@@ -26,6 +26,7 @@ pub use node_model_status::node_model_status_for_manager;
 pub(crate) mod pbs;
 /// 部署面板「项目管理」页（`/api/v1/project/meta*`，ADR-108）：Meta 库状态、元素一页、批量人工重新解析。
 pub(crate) mod project_meta;
+mod tree_index_api;
 /// 型材 PLINE 线端点（`POST /api/v1/element/plines`），plant3d-web 测量拾取层 Pline 过滤器的来源。
 pub mod plines;
 /// 构件目录 P 点集端点（`POST /api/v1/element/ptset`），plant3d-web 测量捕捉的 P-Point 来源。
@@ -715,6 +716,8 @@ async fn serve_with_ready(
             "/api/v1/node/diff-summary",
             get(handlers::node_diff_summary),
         )
+        // 名称口径（ADR-098）：同一个库里按 NAME 配对构件、不看参考号。只读、按需算、不落库。
+        .route("/api/v1/name-diff", get(handlers::name_diff))
         // 任意节点按对比范围折叠的版本表（同一节 ADR 0066 的第三条）：容器「所有子节点」下的时间线只有它能列，
         // 每版附「动了几个最小交付单元」。同样按需算、只活在进程内。
         .route("/api/v1/node/versions", get(handlers::node_versions))
@@ -878,6 +881,11 @@ async fn serve_with_ready(
             "/api/v1/datacenter/deletes",
             get(handlers::datacenter_deletes),
         )
+        // 同一张表按 SITE → ZONE 计数（模型中心「待删除节点」页签，spec §4.14.1）；单元一级仍走上一条。
+        .route(
+            "/api/v1/datacenter/deletes/tree",
+            get(handlers::datacenter_delete_tree),
+        )
         .route("/api/v1/dbnums", get(handlers::dbnums))
         .route(
             "/api/v1/dbnums/{dbnum}/data",
@@ -898,6 +906,15 @@ async fn serve_with_ready(
         .route(
             "/api/v1/dbnums/{dbnum}/data/above/{watermark}",
             get(handlers::dbnum_prune_above_preview),
+        )
+        // 层级索引表 `tree_idx`（ADR-114）：一条只读对拍，一条现在就对一遍账。都不碰 `pe`、`pe_owner` 和水位。
+        .route(
+            "/api/v1/dbnums/{dbnum}/tree-index",
+            get(tree_index_api::dbnum_tree_index_check),
+        )
+        .route(
+            "/api/v1/dbnums/{dbnum}/tree-index/reconcile",
+            post(tree_index_api::dbnum_tree_index_reconcile),
         )
         // 部署面板「项目管理」页（ADR-108）：两条只读、一条批量人工重新解析（与上面单库那条同一条路）。
         .route("/api/v1/project/meta", get(project_meta::project_meta))

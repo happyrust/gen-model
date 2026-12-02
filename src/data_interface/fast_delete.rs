@@ -11,7 +11,7 @@ use aios_core::SUL_DB;
 
 use crate::data_interface::mesh_purge::{self, ClearGeometry, MeshPurgeReport};
 
-const RANGE_END: &str = "9999999999";
+pub(crate) const RANGE_END: &str = "9999999999";
 const RANGE_TABLES: &[&str] = &[
     "pe",
     "inst_relate",
@@ -112,7 +112,7 @@ fn valid_table_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
-fn range_of(table: &str, ref0: &str) -> String {
+pub(crate) fn range_of(table: &str, ref0: &str) -> String {
     format!("{table}:{ref0}_0..{ref0}_{RANGE_END}")
 }
 
@@ -129,7 +129,7 @@ fn range_of(table: &str, ref0: &str) -> String {
 /// 空扫：所有权链不跨库，而本 dbnum 解析出的每个 Ref0 都会各出一条本语句，
 /// 同库跨 Ref0 的边由 owner 自己那条兜住。
 ///
-/// 这个**跨 owner** 的区间形状恰是 `staging::replay_safe::is_owner_scoped_range`
+/// 这个**跨 owner** 的区间形状恰是 `statement_check::is_owner_scoped_range`
 /// 明令拒绝的写法。那道闸门守的是重放路径上「圈到别人头上还不报错」；这里两端
 /// Ref0 同源、由权威 Ref0 集合导出，整段区间本来就要全删，所以安全——**仅限**
 /// 整库清理。而 ADR-073 D3 / D5 之后库上也只剩整库清理这一种删法：按水位的部分裁剪
@@ -1853,6 +1853,14 @@ pub(crate) async fn wipe_dbnum_rows_on(
     } else {
         render_model_face_wipe(dbnum, &ref0s).composite_deletes
     };
+    // 层级索引先退（`tree_idx` 模块文档）：状态行在任何一行 `pe` 被删之前作废，读的人从这一刻起不再用这个库的索引；
+    // 索引行随后整段删掉，重新初始化之后由对账按新的 `pe` 行重建。三种水位处置都删 `pe`，所以都发。
+    execute_phase(
+        db,
+        "retire tree index",
+        &crate::data_interface::tree_idx::render_wipe(dbnum),
+    )
+    .await?;
     execute_phase(db, "delete composite-keyed model edges", &composite).await?;
     execute_phase(db, "delete owner relations", &relations).await?;
     execute_phase(db, "delete Ref0 ranges", &ranges).await?;
@@ -2036,7 +2044,7 @@ mod tests {
     }
 
     /// 上界漏写与跨 Ref0 是这条语句仅有的两个致命写法：前者一路删到表尾，后者圈到
-    /// 别人头上，两者执行时都不报错。`staging::replay_safe::is_owner_scoped_range`
+    /// 别人头上，两者执行时都不报错。`statement_check::is_owner_scoped_range`
     /// 拦下过的正是这两发（其一 2026-08-07 真漏进过工作区），但快删不走 staging、
     /// 没有那道闸门，断言只能留在这里。
     #[test]

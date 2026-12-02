@@ -234,6 +234,11 @@ try {
 
     # ── 起 SurrealDB ──────────────────────────────────────────────────────
     Write-Step '起 SurrealDB'
+    # 关掉 WebSocket 响应的定时缓冲（显式已有值优先）。不关的话每次问库多等一个定时器周期，
+    # Windows 上约 15.6 ms，量出来的时间不代表产品（docs/model-publish-queue.md「数据库响应延迟」）。
+    if ([string]::IsNullOrEmpty($env:SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE)) {
+        $env:SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE = '0'
+    }
     $surreal = Start-Tracked -FilePath $SurrealExe `
         -ArgumentList @('start', '--user', 'root', '--pass', 'root', '--bind', "127.0.0.1:$DbPort", "rocksdb:$dataDir") `
         -WorkingDirectory $script:WorkDir `

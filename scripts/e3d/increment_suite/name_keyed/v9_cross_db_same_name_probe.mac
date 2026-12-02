@@ -1,0 +1,32 @@
+-- 登记: 名称口径 V9（gen-model #133；方案 §9.1 之外的核对项） | 语义: 语法探针（不存盘）——在 db7998 的 WORLD 下临时建 SITE / ZONE，
+--   再建一台名叫 /AIOS-SUITE-EQ-A 的设备（这个名字 db8000 里已经有），看 E3D 在同一个 MDB 里接不接受跨库重名。
+-- 没有 SAVEWORK：会话收尾 QUIT，改动全部丢弃。带 ONERROR CONTINUE：拒绝重名的那句报错不会让会话崩掉，报错行留在日志里
+--   （入口要带 -AllowErrorLines，否则这一步会因为日志里有报错行被判不过）。
+-- 怎么读日志: SUITE-NK-V9-AFTER-NEW 之前的 `Q REF` / `Q NAME` 是新建的那台设备。E3D 拒绝重名时这里有一行报错，新设备没有名字；
+--   接受时 `Q NAME` 回 /AIOS-SUITE-EQ-A、`Q REF` 的前缀是 24382（7998 的元素）。AFTER-NEW 之后按名导航 /AIOS-SUITE-EQ-A 再 `Q REF`：
+--   看名字现在指向哪个库的元素。
+-- ★ 2026-11-27 TTY 实测（E3D 3.1）：拒绝。报 `(41,12) Name /AIOS-SUITE-EQ-A already used.`，新设备没有名字（Ref =24382/…），
+--   名字仍指向 db8000 的 =24384/26722。同一个 MDB 里名称跨库唯一。
+-- 7998 的 WORLD 是 =16190/0（suite-manifest.json world_anchor.db7998，2026-10-28 TTY 实测）。
+ONERROR CONTINUE
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-NK-V9-PROBE-ALIVE
+/AIOS-SUITE-EQ-A
+Q REF
+Q NAME
+=16190/0
+Q REF
+NEW SITE /AIOS-NK-V9-SITE
+Q REF
+NEW ZONE /AIOS-NK-V9-ZONE
+Q REF
+NEW EQUIPMENT /AIOS-SUITE-EQ-A
+Q REF
+Q NAME
+Q OWNE
+$P SUITE-NK-V9-AFTER-NEW
+/AIOS-SUITE-EQ-A
+Q REF
+Q OWNE
+$P SUITE-NK-V9-PROBE-DONE
+ALPHA LOG END

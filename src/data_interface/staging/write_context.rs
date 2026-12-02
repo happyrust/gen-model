@@ -159,8 +159,7 @@ impl StagingWriteContext {
     /// 整段在 `root_locks` 里做完——**登记与到手必须是同一步**。拆成「先登记、放开、
     /// 再去拿」的话，集合里有这个根只说明有人开始拿、而不是拿到了：并发的第二个调用者
     /// 看见它就直接返回，于是在锁还没到手时就认为锁在手，照样去改这个根的模型产物。
-    /// 今天三个调用点都是顺序 for 循环、碰不到这个交错，但窗口本来就备着
-    /// `spawn_with_staged_io` 这种并发子任务机制，这条不变量不该靠调用点的写法来保证。
+    /// 今天三个调用点都是顺序 for 循环、碰不到这个交错，但这条不变量不该靠调用点的写法来保证。
     ///
     /// 跨 await 攥着 `root_locks` 不会自锁：它只有这一个使用者，而第二个调用者在这里
     /// 排队正是想要的语义。
@@ -260,21 +259,6 @@ pub(crate) async fn hold_staged_generation_root(root_refno: &str) -> bool {
     };
     context.hold_generation_root(root_refno).await;
     true
-}
-
-/// 同时继承 rs-core 的读上下文与本仓的写上下文。
-pub(crate) fn spawn_with_staged_io<F>(future: F) -> tokio::task::JoinHandle<F::Output>
-where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
-{
-    let writes = active_staging_writes();
-    aios_core::staging::spawn_with_staging_reads(async move {
-        match writes {
-            Some(context) => with_staging_writes(context, future).await,
-            None => future.await,
-        }
-    })
 }
 
 #[cfg(test)]

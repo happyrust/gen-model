@@ -1613,7 +1613,9 @@ async fn persist_roots_batched_unacked_impl(
         out.groups += 1;
         // 房间关卡在写库之前、按根（ADR-073 D1 / D2）：算不出来的根就地记失败，
         // 剩下的根才进本组的事务。
+        let room_probe = crate::bench_probe::span("wb.room_stage");
         let (live, room_failed) = room_stage(group, rooms);
+        drop(room_probe);
         for (root, error) in room_failed {
             out.push_failure(root, PersistFailureKind::Blocked, error);
         }
@@ -1942,6 +1944,7 @@ async fn persist_group(
     let mut tube_slots = BTreeMap::<(u32, u32), usize>::new();
     // 本组随模型行同事务写的 `pe_ptset` 行数（观测用）。
     let mut ptset_rows = 0usize;
+    let render_probe = crate::bench_probe::span("wb.render_group");
     for live in group {
         // 整片删已经把这一根名下的行清干净了，`Incremental` 那组按 id 的删除就是纯重复——
         // 而它不便宜：一根两千多件时那是四个各两千多项的 `type::thing()` 数组，AMS 8000
@@ -1997,12 +2000,14 @@ async fn persist_group(
         }
         pieces.extend(rendered);
     }
+    drop(render_probe);
 
     // 本地载荷到这里已经全部过关，才轮到碰库。整片删之前库里有过的来源：行不靠它删
     // （谓词删，见 [`render_slice_delete`]），它只喂房间清边与空间树摘条目。
     let slice_read_started = std::time::Instant::now();
     let slice_sources = slice_sources_on(db, &sliced_roots).await?;
     let slice_read_elapsed = slice_read_started.elapsed();
+    crate::bench_probe::add("wb.slice_sources", slice_read_elapsed.as_micros());
     let cleared_room_edges = room_edges_to_clear(
         records.iter().map(|record| {
             (
@@ -2089,6 +2094,7 @@ async fn persist_group(
         let commit_started = std::time::Instant::now();
         let committed =
             commit_publication_transaction(db, statements, "model publication group").await;
+        crate::bench_probe::add("wb.commit", commit_started.elapsed().as_micros());
         // 一笔一行的落库账：验收第二条（「读与单笔事务耗时都不随已落库量增长」）就靠连续
         // 落 N 组之后比这几列的头尾。读与提交分开计时——整片删的谓词收不收敛，看的是 `read`
         // 那一列随 `n` 平不平；`read` 只在第一笔算数，后面几笔是同一次读摊下来的。
@@ -2608,6 +2614,35 @@ pub fn render_spooled_scope_deletion(
     affected_roots: &[RefNo],
     tube_branches: &[RefNo],
 ) -> String {
+    let mut statements = render_scope_deletion_statements(root, affected_roots, tube_branches);
+    statements.push_str(&crate::fast_model::aabb_tree::render_spatial_epoch_bump());
+    statements.push('\n');
+    publication_transaction(&statements)
+}
+
+/// 同一份墓碑、**不带**空间版本号递增，给摄入形态并发直写库用（`projection_removal` 的写库墓碑）。
+///
+/// 每笔都带递增的话，几笔同时在飞就必然撞在 `spatial_epoch:current` 那一行上（乐观事务「read or write
+/// conflict」），并发等于没有。递增改由调用方在**同一段空间串行锁内**前后各提交一次（ADR-110）；
+/// 进 spool 的那一份回放时一笔一笔独立执行，照旧自带递增（[`render_spooled_scope_deletion`]）。
+pub(crate) fn render_bracketed_scope_deletion(
+    root: RefNo,
+    affected_roots: &[RefNo],
+    tube_branches: &[RefNo],
+) -> String {
+    publication_transaction(&render_scope_deletion_statements(
+        root,
+        affected_roots,
+        tube_branches,
+    ))
+}
+
+/// 一根的墓碑正文：整片删 + 管身分支重置 + 点集与线行，不含事务头尾，也不含空间版本号递增。
+fn render_scope_deletion_statements(
+    root: RefNo,
+    affected_roots: &[RefNo],
+    tube_branches: &[RefNo],
+) -> String {
     let mut statements = render_spooled_scope_cleanup(root);
     statements.push_str(&render_tube_branch_resets(tube_branches));
     // 根没了，它名下的 `pe_ptset` 与 `model_line` 行也跟着墓碑走。
@@ -2616,9 +2651,7 @@ pub fn render_spooled_scope_deletion(
     // 被波及的根不再有库里的凭证行要删（`gen_root` 退役，ADR-079）：它们在进程内账本上的那一条
     // 由调用方 `model_root_ledger::forget_root` 摘掉。
     let _ = affected_roots;
-    statements.push_str(&crate::fast_model::aabb_tree::render_spatial_epoch_bump());
-    statements.push('\n');
-    publication_transaction(&statements)
+    statements
 }
 
 /// 镜像 spool / 墓碑那一路的整片删：一根名下模型面的全部行。
@@ -4710,6 +4743,23 @@ mod tests {
         }
         assert_eq!(count(&db, "inst_relate").await, 0);
         assert!(!tombstone.contains("gen_root"), "{tombstone}");
+    }
+
+    /// 并发直写库的那一份墓碑（ADR-110）与进 spool 的那一份只差一句空间版本号递增：正文同一份，
+    /// 递增由写库的那一头在同一段空间串行锁内前后各提交一次。
+    #[test]
+    fn the_bracketed_tombstone_is_the_spooled_one_without_the_epoch_bump() {
+        let root = RefNo::new(24383, 1);
+        let branch = RefNo::new(24383, 2);
+        let spooled = render_spooled_scope_deletion(root, &[root], &[branch]);
+        let bracketed = render_bracketed_scope_deletion(root, &[root], &[branch]);
+        let bump = format!(
+            "{}\n",
+            crate::fast_model::aabb_tree::render_spatial_epoch_bump()
+        );
+        assert_eq!(spooled.matches(&bump).count(), 1, "{spooled}");
+        assert!(!bracketed.contains("spatial_epoch"), "{bracketed}");
+        assert_eq!(spooled.replace(&bump, ""), bracketed);
     }
 
     #[tokio::test]

@@ -4,7 +4,7 @@
 //! E3D `mth::mthArcFillet` 的口径，与 `manifold_tessellate` 的挤出截面同一份实现。
 //! 本模块只负责两件事：把带 bulge 的闭合环离散成折线，以及把折线成体。
 //!
-//! manifold-csg 不参与成体，布尔另走 `manifold_bool.rs`。
+//! CSG 内核不参与成体，布尔另走 `manifold_bool.rs`。
 
 use crate::fast_model::libgm_discretise;
 use aios_core::parsed_data::{CateProfileParam, SProfileData, SannData};

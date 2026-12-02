@@ -28,7 +28,7 @@ use parry3d::shape::{TriMesh, TriMeshFlags};
 /// E3D world 与生成侧都是毫米。与 [`super::import`] 的 `M_TO_MM` 同一口径。
 const M_TO_MM: f32 = 1000.0;
 
-/// 与 [`crate::data_interface::staging::query_valid_insts`] 同一口径：
+/// 与 [`crate::data_interface::helper::query_valid_insts`] 同一口径：
 /// `inst_relate.booled_id` 在则只渲染布尔后的那份网格（NXTR/NBOX 已切掉，
 /// 实例变换已烘进 `{booled_id}.mesh`）。`NONE` / 空串视为没有。
 pub fn resolve_booled_mesh_id(booled_id: Option<&str>) -> Option<&str> {

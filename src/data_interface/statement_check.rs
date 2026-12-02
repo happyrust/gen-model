@@ -1,3 +1,7 @@
+//! 写语句的校验和估行。原来是 `staging/replay_safe.rs`，暂存窗口退役后搬到这里，内容没改。
+//! 生产代码里还在用它的：`pe_batch` 用 [`estimate_write_rows`] 估行，`manifold_bool` 用
+//! [`validate_statement`] 校验。下面是它在暂存时期的原说明。
+//!
 //! ReplaySafe 语句规范 + journal validator（ADR-017 §4 / 开发方案 T0.5）。
 //!
 //! 语句日志不是 redo log：写回是把**语句文本**按原序对持久层重放，且写回失败后
@@ -19,6 +23,15 @@
 //! 与 F2（`docs/2026-08-05_fork-surreal-compat-findings.md`）呼应：本仓历史上
 //! `define_common_functions` 静默吞语句错误，validator 与执行器不得继承——凡进
 //! 暂存或进日志的语句必须 `check()`。
+
+#![deny(
+    clippy::unwrap_used,
+    clippy::panic_in_result_fn,
+    clippy::fn_params_excessive_bools,
+    clippy::struct_excessive_bools,
+    clippy::await_holding_lock,
+    clippy::let_underscore_lock
+)]
 
 use std::ops::Bound;
 
@@ -361,7 +374,7 @@ mod tests {
             "{}",
             format!(
                 "{:#}",
-                validate_statement("CREATE pe SET x = 1").unwrap_err()
+                validate_statement("CREATE pe SET x = 1").expect_err("裸表 CREATE 必须被拒")
             )
         );
         assert!(

@@ -588,6 +588,8 @@ async fn prepare_room_resident_at_startup(db_option: &DbOption) {
 }
 
 pub mod api;
+/// 基准用的计时探针（`AIOS_BENCH_TIMING=1` 才出声）。
+pub mod bench_probe;
 pub mod build_info;
 pub mod cata;
 pub mod consts;
@@ -1128,6 +1130,11 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
         stage,
         &format!("dbnums={}", hydrated_states.len()),
     );
+    // 层级索引的后台对账（`tree_idx`）：启动时已有水位的库先排一遍，之后水位行每被写一次看一眼。
+    // 读透形态的库只是缓存，`pe` 行不全，不建。
+    if !crate::options::data_face().is_read_through() {
+        crate::data_interface::tree_idx::start(hydrated_states.iter().map(|state| state.dbnum));
+    }
     crate::data_interface::storage_upgrade::probe_fresh_database_before_startup_writes().await;
     let stage = startup_step_begin("retired-tables", "确认退役表与函数不存在（一次性幂等迁移）");
     retire_publish_run_tables().await;
