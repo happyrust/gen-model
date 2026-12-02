@@ -640,6 +640,8 @@ impl AiosDBManager {
         roots: Vec<crate::data_interface::generation_root::GenerationRoot>,
         force: bool,
     ) -> anyhow::Result<OnDemandModelResult> {
+        // 从进门到出门都算「在用生成输入」：先删要二十多秒，中途不让闲时释放把上一次用过的输入放掉。
+        let _generating = crate::fast_model::model_idle_release::hold();
         if force {
             // 先删后生成（见 `clear_model_scope`）。放在解根之后、逐根加锁之前：清理自己拿
             // 根锁 / 库级锁，范围内有根正在生成就按「正在后台生成」回，不与它抢。
