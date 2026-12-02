@@ -830,6 +830,55 @@ pub(crate) fn batch_failure_backoff(dbnum: u32, file_latest_sesno: i32) -> Optio
     batch_failure_ledger().backoff(dbnum, file_latest_sesno, Instant::now())
 }
 
+const STALE_APPLY_WINDOW_GRACE: Duration = Duration::from_secs(30);
+
+fn completed_apply_windows()
+-> &'static std::sync::Mutex<std::collections::HashMap<u32, (i32, i32, Instant)>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<u32, (i32, i32, Instant)>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 记录刚收口的一笔 `ApplyWindow` 水位跃迁（`applied_before -> applied_after`），供
+/// `enqueue_discovered` 过滤掉在本次执行期间按旧水位扫出来的过期 `ApplyWindow`，避免
+/// 紧接着再排一笔 0 变更空任务覆盖真实 `partial` 回执。
+pub(crate) fn note_completed_apply_window(dbnum: u32, applied_before: i32, applied_after: i32) {
+    if applied_after <= applied_before {
+        return;
+    }
+    let mut guard = completed_apply_windows()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.insert(dbnum, (applied_before, applied_after, Instant::now()));
+}
+
+pub(crate) fn clear_completed_apply_window(dbnum: u32) {
+    let mut guard = completed_apply_windows()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.remove(&dbnum);
+}
+
+pub(crate) fn apply_window_already_completed(
+    dbnum: u32,
+    applied_before: i32,
+    file_latest_sesno: i32,
+) -> Option<i32> {
+    let guard = completed_apply_windows()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let &(recorded_before, recorded_after, at) = guard.get(&dbnum)?;
+    if at.elapsed() <= STALE_APPLY_WINDOW_GRACE
+        && recorded_before == applied_before
+        && file_latest_sesno <= recorded_after
+    {
+        Some(recorded_after)
+    } else {
+        None
+    }
+}
+
 /// 失败账上一个库的那一页，只读地看（[`peek_batch_failure`]）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BatchFailurePeek {
@@ -2038,6 +2087,22 @@ async fn run_one_batch(
             // 必备数据的账（ADR-110）：这个库应用到了哪个会话。不在账上的库（设计库）是空操作。
             crate::data_interface::essential_data::note_applied(job.dbnum, observed_end_sesno);
         }
+    }
+    if job.intent == crate::data_interface::batch_queue::BatchIntent::ApplyWindow
+        && result
+            .batch
+            .as_ref()
+            .is_some_and(|batch| batch.status == BatchStatus::Applied)
+        && job.start_sesno > 0
+        && observed_end_sesno >= job.start_sesno
+    {
+        note_completed_apply_window(
+            job.dbnum,
+            job.start_sesno.saturating_sub(1),
+            observed_end_sesno,
+        );
+    } else if job.intent == crate::data_interface::batch_queue::BatchIntent::Reinitialize {
+        clear_completed_apply_window(job.dbnum);
     }
     let result_json = serde_json::to_value(&result).unwrap_or_default();
     // 测试钩（只在设了 `AIOS_TEST_DELAY_BEFORE_REGISTRY_FINISH` 时生效）：收尾那一笔已落、注册表仍 Running 的窗口
@@ -10702,5 +10767,32 @@ mod tests {
             fallback.contains("eq_ignore_ascii_case(\"DESI\") && !marker_left_writing"),
             "有意留 writing 的不读判决: {fallback}"
         );
+    }
+
+    #[test]
+    fn completed_apply_window_filters_only_stale_matching_scans() {
+        let dbnum = 996_841;
+        clear_completed_apply_window(dbnum);
+        assert_eq!(apply_window_already_completed(dbnum, 725, 726), None);
+
+        note_completed_apply_window(dbnum, 725, 726);
+        assert_eq!(
+            apply_window_already_completed(dbnum, 725, 726),
+            Some(726),
+            "扫描期间刚从 725 推到 726 的过期 ApplyWindow 应当跳过"
+        );
+        assert_eq!(
+            apply_window_already_completed(dbnum, 725, 727),
+            None,
+            "文件已前移到 727 不得跳过"
+        );
+        assert_eq!(
+            apply_window_already_completed(dbnum, 0, 726),
+            None,
+            "幽灵水位等从 0 起算的重载窗口不得误判为过期"
+        );
+
+        clear_completed_apply_window(dbnum);
+        assert_eq!(apply_window_already_completed(dbnum, 725, 726), None);
     }
 }
