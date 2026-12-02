@@ -263,6 +263,23 @@ pub(crate) async fn preload_generation_root_closure(
     }
     let mut refnos = load_root_refnos(&SUL_DB, roots).await?;
     for root in roots {
+        if crate::data_interface::tree_idx::index_reads_enabled()
+            && aios_core::rs_surreal::direct::active_direct_reads().is_none()
+            && root.is_valid()
+            && root.is_latest()
+        {
+            match crate::data_interface::tree_idx::subtree_on(&SUL_DB, root.refno()).await {
+                Ok(Some(hits)) => {
+                    refnos.extend(hits.into_iter().map(RefnoEnum::from));
+                    refnos.push(*root);
+                    continue;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    log::warn!("[tree_idx] preload 查询 {root} 子树失败，改走 old query: {error:#}");
+                }
+            }
+        }
         refnos.extend(aios_core::query_deep_children_refnos(*root).await?);
         refnos.push(*root);
     }
@@ -467,7 +484,30 @@ async fn load_root_refnos(
         .join(", ");
     let probe = HOP.repeat(SUBTREE_CLOSURE_DEPTH + 1);
     let mut refnos = Vec::new();
-    for roots in roots.chunks(100) {
+    let fallback_roots: Vec<RefnoEnum> =
+        if crate::data_interface::tree_idx::index_reads_enabled() && roots.len() <= 8 {
+            let mut rest = Vec::new();
+            for &root in roots {
+                if !(root.is_valid() && root.is_latest()) {
+                    rest.push(root);
+                    continue;
+                }
+                match crate::data_interface::tree_idx::subtree_on(source, root.refno()).await {
+                    Ok(Some(hits)) => refnos.extend(hits.into_iter().map(RefnoEnum::from)),
+                    Ok(None) => rest.push(root),
+                    Err(error) => {
+                        log::warn!(
+                            "[tree_idx] load_root_refnos 查询 {root} 失败，改走 pe_owner: {error:#}"
+                        );
+                        rest.push(root);
+                    }
+                }
+            }
+            rest
+        } else {
+            roots.to_vec()
+        };
+    for roots in fallback_roots.chunks(100) {
         let keys = roots
             .iter()
             .map(RefnoEnum::to_pe_key)

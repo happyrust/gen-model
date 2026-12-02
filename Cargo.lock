@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "aios-database"
-version = "0.1.56"
+version = "0.1.58"
 dependencies = [
  "aios_core",
  "anyhow",
@@ -129,7 +129,6 @@ dependencies = [
  "jsonxf",
  "lazy_static",
  "log",
- "manifold-csg",
  "memchr",
  "nalgebra",
  "nom 7.1.3",
@@ -2032,15 +2031,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c7c3c3fe8e9bfa8c206b418cfd99bb0e47ae6125b7370a0efeb6958514dd82e2"
 dependencies = [
  "num-traits",
-]
-
-[[package]]
-name = "cmake"
-version = "0.1.54"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7caa3f9de89ddbe2c607f4101924c5abec803763ae9534e4f4d7d8f84aa81f0"
-dependencies = [
- "cc",
 ]
 
 [[package]]
@@ -5263,24 +5253,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "62bb907fe88d54d8d9ce32a3cceab4218ed2f6b7d35617cafe9adf84e43919cb"
 dependencies = [
  "libc",
-]
-
-[[package]]
-name = "manifold-csg"
-version = "0.4.0"
-source = "git+https://github.com/zmerlynn/manifold-csg?rev=2233c5a1162eba981e3f43efcd39a6bc25581335#2233c5a1162eba981e3f43efcd39a6bc25581335"
-dependencies = [
- "log",
- "manifold-csg-sys",
- "thiserror 2.0.19",
-]
-
-[[package]]
-name = "manifold-csg-sys"
-version = "3.5.104"
-source = "git+https://github.com/zmerlynn/manifold-csg?rev=2233c5a1162eba981e3f43efcd39a6bc25581335#2233c5a1162eba981e3f43efcd39a6bc25581335"
-dependencies = [
- "cmake",
 ]
 
 [[package]]

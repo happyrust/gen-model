@@ -366,6 +366,11 @@ fn dchc_change_classes() -> &'static HashMap<String, i32> {
     })
 }
 
+/// 暴露 E3D 属性字典 DCHC 快照，供 `datacenter_read_set` 计算名称口径纯元数据名单。
+pub(crate) fn dchc_change_classes_snapshot() -> &'static HashMap<String, i32> {
+    dchc_change_classes()
+}
+
 /// E3D 字典 `PLCF` 字段（652066）的快照：`change/IDCHNG`（Core3D `0x1022E302`）在读 DCHC 之后
 /// **再**读它，`== 1` 才置 INTUBE 旗标 `dword_10E98500`，`UPDATD` 收尾时据此调 `PLCDEL` 让隐含
 /// 管段的放置缓存失效（2026-09-15 取证文档 §3.2；0906 把这一下写成「DCHC == 1 时置」，已改正）。
@@ -2891,8 +2896,7 @@ mod tests {
         // 摆放属性，源码里不再写 `BFORI` / `ORI` / `POS`；`POS` / `ORI` 仍由 `e3d_model` 一半带着，`BFORI` 出了
         // 并集——三者字典 DCHC=3，元数据门第一票就不放行，第二票对它们不起作用。并集 211 → 251。新进的 DCHC=0
         // 有六个：`CLGREF`、`NBORE` / `PDAREF` / `WTHREF`、`SWING` 与宽收的 `RESTRI`，上面那一列从 20 个变成 26 个。
-        // 2026-11-29：e3d-model 接入舱壁全族（+`VANGLE`/`VDISTA`/`SDISTA`/`EDISTA`）与结构焊缝 `STWELD`（+`WLDRND`，全为 DCHC=4），
-        // `e3d_model` 一半 250 → 255，并集 251 → 256。
+        // 2026-11-30：e3d-model `7740a7b4`（CTWALL）读 `EDISTA` / `SDISTA` / `VANGLE` / `VDISTA` / `WLDRND`（均为 DCHC=4），`e3d_model` 一半 250 → 255，并集 251 → 256。
         assert_eq!(generation_read_set().len(), 256, "读取集合条数漂移");
     }
 

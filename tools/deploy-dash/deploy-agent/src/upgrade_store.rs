@@ -509,6 +509,38 @@ pub fn installed_manifest(root: &Path) -> Option<proto::UpgradeManifest> {
     })
 }
 
+/// Unix 上把可执行程序与入口脚本的目标权限设为 `0755`（属主可写，后续升级仍可覆盖）；Windows 上无需处理。
+pub fn sync_executable_permission(rel: &str, src: Option<&Path>, dst: &Path) -> std::io::Result<()> {
+    #[cfg(not(unix))]
+    {
+        let _ = (rel, src, dst);
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        let src_exec = src
+            .and_then(|p| std::fs::metadata(p).ok())
+            .is_some_and(|m| (m.permissions().mode() & 0o111) != 0);
+        let rel_norm = rel.trim_start_matches("./").replace('\\', "/");
+        let name_exec = rel_norm == "stack.sh" || rel_norm.ends_with(".sh") || rel_norm == "deploy-dash-agent";
+        let magic_exec = if src_exec || name_exec {
+            false
+        } else if let Ok(mut f) = std::fs::File::open(dst) {
+            let mut head = [0u8; 4];
+            let n = f.read(&mut head).unwrap_or(0);
+            (n >= 4 && &head == b"\x7fELF") || (n >= 2 && &head[..2] == b"#!")
+        } else {
+            false
+        };
+        if src_exec || name_exec || magic_exec {
+            std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(())
+    }
+}
+
 /// 已装清单里每个路径在磁盘上的实际 sha256（`None` = 文件不在）。
 ///
 /// 按「路径、大小、改动时间」缓存：整套约 600 MB，第一次要十几秒，之后只重算变了的。

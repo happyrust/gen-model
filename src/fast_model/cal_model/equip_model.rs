@@ -660,7 +660,45 @@ async fn fetch_nodes(sql: String) -> anyhow::Result<Vec<(RefnoEnum, Option<Strin
 
 async fn collect_live_targets(roots: &[RefnoEnum]) -> anyhow::Result<EquipScan> {
     let mut scan = EquipScan::default();
-    let mut nodes = fetch_nodes_chunked(roots, |keys| {
+    let fallback_roots: Vec<RefnoEnum> =
+        if crate::data_interface::tree_idx::index_reads_enabled() && roots.len() <= 8 {
+            let mut rest = Vec::new();
+            for &root in roots {
+                if !(root.is_valid() && root.is_latest()) {
+                    rest.push(root);
+                    continue;
+                }
+                match crate::data_interface::tree_idx::equip_targets_on(
+                    &SUL_DB,
+                    root.refno(),
+                    EQUIP_EXPAND_DEPTH,
+                )
+                .await
+                {
+                    Ok(Some(hits)) => {
+                        let _ = scan.absorb(
+                            hits.into_iter()
+                                .map(|(r, noun)| (RefnoEnum::from(r), Some(noun), false))
+                                .collect(),
+                        );
+                    }
+                    Ok(None) => rest.push(root),
+                    Err(error) => {
+                        log::warn!(
+                            "[tree_idx] equip_targets_on 查询 {root} 失败，改走 pe_owner: {error:#}"
+                        );
+                        rest.push(root);
+                    }
+                }
+            }
+            rest
+        } else {
+            roots.to_vec()
+        };
+    if fallback_roots.is_empty() {
+        return Ok(scan);
+    }
+    let mut nodes = fetch_nodes_chunked(&fallback_roots, |keys| {
         format!("SELECT id, noun, deleted FROM [{keys}];")
     })
     .await?;
