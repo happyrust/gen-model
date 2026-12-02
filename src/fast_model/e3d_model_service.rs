@@ -2965,8 +2965,13 @@ impl E3dModelService {
         mut batch: GeneratedMemoryBatch,
         failure_policy: GeometryFailurePolicy,
     ) -> anyhow::Result<E3dPersistReport> {
+        let lock_probe = crate::bench_probe::span("persist.db_generation_lock_wait");
         let _generation_guard = db_generation_lock(batch.dbnum).lock_owned().await;
+        drop(lock_probe);
+        let older_probe = crate::bench_probe::span("persist.ensure_not_older");
         ensure_not_older_than_persisted(batch.dbnum, batch.source_sesno).await?;
+        drop(older_probe);
+        let _commit_probe = crate::bench_probe::span("persist.commit_slice");
         let chunk_size = crate::options::model_regen_execution_group().max(1);
         let snapshots = std::mem::take(&mut batch.snapshots);
         let mut total = E3dPersistReport::default();
@@ -3133,6 +3138,7 @@ impl E3dModelService {
         crate::native_runtime::ensure_geometry_runtime()?;
         let (sender, mut receiver) = tokio::sync::mpsc::channel::<GeneratedMemoryBatch>(1);
         let produce = async move {
+            let _probe = crate::bench_probe::span("gen.produce_slices");
             let outcome = self
                 .produce_slices(dbnum, roots, failure_policy, &sender, rooms)
                 .await;
