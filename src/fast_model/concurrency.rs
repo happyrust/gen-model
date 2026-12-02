@@ -21,7 +21,7 @@
 //!   死锁写法在类型层就不成立（ADR-052 第 1 条）；
 //! - fan-out 宽度用 [`resident_workers`]（`min(额度, 件数)` 个常驻 worker 从共享
 //!   队列动态领取），不是静态均分，也不是「每件一个 task 挤信号量」；
-//! - 编排层继续用 `spawn_with_staged_io`，不碰闸;
+//! - 编排层用 `tokio::spawn`，不碰闸;
 //! - 顺序循环里的分批（SQL 写回攒批这种不并发的 chunk）只用 [`GeometryGate::chunk_size`]
 //!   派生批宽，**不拿许可**；
 //! - [`spawn_gated_leaf`] 已退役，只剩 specs/033 T011～T018 待迁的七处调用点。
@@ -359,7 +359,7 @@ where
     F: std::future::Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    crate::data_interface::staging::write_context::spawn_with_staged_io(async move {
+    tokio::spawn(async move {
         let _permit = geometry_gate().acquire().await;
         future.await
     })
@@ -664,7 +664,6 @@ mod tests {
 
             let spawns = source.contains("spawn_gated_leaf(")
                 || source.contains("run_gated_cpu(")
-                || source.contains("spawn_with_staged_io(")
                 || source.contains("tokio::spawn(");
             if !spawns {
                 continue;

@@ -2292,6 +2292,35 @@ pub(crate) fn historical_input_stats() -> crate::fast_model::historical_input::H
     historical_input_cache().stats()
 }
 
+fn lookup_current_cached<V: Clone>(
+    cache: &std::sync::Mutex<DbnumLru<V>>,
+    key: &GenerationInputKey,
+    is_current: impl FnOnce(&V) -> bool,
+) -> Option<V> {
+    // Release the mutex before running `is_current` (which checks file headers) and before
+    // re-locking to evict a stale entry; `if let Some(v) = cache.lock()...` keeps the guard
+    // alive across the entire `if let` body and self-deadlocks when evicting.
+    let cached = {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_touch(key)
+    };
+    let value = cached?;
+    if is_current(&value) {
+        return Some(value);
+    }
+    let stale = {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove_key(key)
+    };
+    drop(stale);
+    drop(value);
+    None
+}
+
 fn generation_input(
     service: &E3dModelService,
     dbnum: u32,
@@ -2305,23 +2334,16 @@ fn generation_input(
         source_sesno,
         generation_input_identity(service, dbnum),
     );
-    if let Some(value) = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get_touch(&key)
-    {
-        if generation_input_still_current(service, &value) {
-            return Ok(value);
+    if let Some(value) = lookup_current_cached(cache, &key, |cached| {
+        let current = generation_input_still_current(service, cached);
+        if !current {
+            log::info!(
+                "dbnum={dbnum} sesno={source_sesno} 生成输入缓存的依赖库或对等库会话已前移，丢弃陈旧 DbSet 重建"
+            );
         }
-        let stale = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove_key(&key);
-        drop(stale);
-        drop(value);
-        log::info!(
-            "dbnum={dbnum} sesno={source_sesno} 生成输入缓存的依赖库或对等库会话已前移，丢弃陈旧 DbSet 重建"
-        );
+        current
+    }) {
+        return Ok(value);
     }
     let input = build_generation_input(service, dbnum, source_sesno)?;
     // 按库数上限（ADR-084，`model_generation_input_max_dbnums`，0 = 不限）：被替 / 被逐的那几份在锁外 drop。
@@ -14054,6 +14076,41 @@ mod tests {
         assert!(
             lru.get_touch(&key_250102).is_some(),
             "未预开 250132 的 250102 缓存应保留"
+        );
+    }
+
+    #[test]
+    fn lookup_current_cached_evicts_stale_entry_without_holding_lock_or_self_deadlocking() {
+        let cache = std::sync::Mutex::new(DbnumLru::<String>::new());
+        let key = (7997, 517, "ams7997_0001".to_string());
+        cache
+            .lock()
+            .unwrap()
+            .insert(key.clone(), "cached-input".to_string(), 0);
+
+        let kept = lookup_current_cached(&cache, &key, |value| {
+            assert_eq!(value, "cached-input");
+            assert!(
+                cache.try_lock().is_ok(),
+                "freshness check must run without holding GENERATION_INPUT_CACHE mutex"
+            );
+            true
+        });
+        assert_eq!(kept.as_deref(), Some("cached-input"));
+        assert_eq!(cache.lock().unwrap().dbnum_count(), 1);
+
+        let evicted = lookup_current_cached(&cache, &key, |_| {
+            assert!(
+                cache.try_lock().is_ok(),
+                "stale freshness check must not hold cache mutex before eviction"
+            );
+            false
+        });
+        assert!(evicted.is_none());
+        assert_eq!(
+            cache.lock().unwrap().dbnum_count(),
+            0,
+            "stale entry must be evicted without self-deadlocking"
         );
     }
 
