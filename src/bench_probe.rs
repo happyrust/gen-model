@@ -91,6 +91,13 @@ pub fn stage(step: &'static str) -> Span {
     }
 }
 
+/// 把一段在别处量好的用时记进账本（探针关着时不记）。给已经自己掐了表的地方用，不必再套一层守卫。
+pub fn add(step: &'static str, micros: u128) {
+    if enabled() {
+        record(step, micros);
+    }
+}
+
 /// 随手打一行说明（数量、进度）。闭包只在探针开着时才求值。
 pub fn note(text: impl FnOnce() -> String) {
     if enabled() {

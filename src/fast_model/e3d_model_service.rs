@@ -1782,6 +1782,8 @@ fn spawn_generation_worker(
                 );
             }
             let lod1_micros = lod1_started.elapsed().as_micros();
+            crate::bench_probe::add("gen.root.evaluate", evaluate_micros);
+            crate::bench_probe::add("gen.root.bake", bake_micros);
             // 一根一行的生成账：整库那一档的墙钟压在哪几根上、是取数+几何还是烘焙，
             // 只有按根记才看得出来——按批记会把长尾摊平（7999 上 25 根里几根就占了 80%）。
             log::info!(
@@ -2916,9 +2918,11 @@ impl E3dModelService {
                     rooms.clone(),
                 ));
             }
+            let waiting = crate::bench_probe::span("gen.wait_worker");
             let Some(finished) = futures::StreamExt::next(&mut workers).await else {
                 break;
             };
+            drop(waiting);
             finished?;
             while let Some((root, outcome)) = queue.take_ready() {
                 // A root that cannot be read or evaluated is one dead letter,
@@ -2947,10 +2951,13 @@ impl E3dModelService {
                             .with_context(|| format!("generate root {root}"));
                     }
                 }
-                if slice.is_full(root_budget, element_budget)
-                    && !slice.deliver(dbnum, source_sesno, &input, sink).await
-                {
-                    return Ok(());
+                if slice.is_full(root_budget, element_budget) {
+                    // 下游（投影、渲染、写库）没腾出位置时生产端就停在这一句上；这一格的累计用时
+                    // 就是生成被下游拖住的时间（`bench_probe`）。
+                    let _deliver_probe = crate::bench_probe::span("gen.deliver");
+                    if !slice.deliver(dbnum, source_sesno, &input, sink).await {
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -5351,6 +5358,7 @@ fn bake_element(
     mesh_dir: &Path,
     rooms: Option<&crate::fast_model::room_model::MemoryRoomCalculator>,
 ) -> anyhow::Result<BakedElement> {
+    let bounds_probe = crate::bench_probe::span("bake.world_bounds");
     let world_bounds = {
         let world_mesh = element.parts.as_deref().map_or_else(
             || crate::fast_model::manifold_csg::manifold_to_plant_mesh(&element.solid),
@@ -5359,7 +5367,10 @@ fn bake_element(
         let aabb = world_mesh.aabb.context("world PlantMesh missing AABB")?;
         [point3(&aabb.mins), point3(&aabb.maxs)]
     };
+    drop(bounds_probe);
+    let mesh_probe = crate::bench_probe::span("bake.element_mesh");
     let (mesh, mesh_id) = element_mesh(&element)?;
+    drop(mesh_probe);
     // Only a canonical primitive persists a local box.
     let local_bounds = match element.primitive_instance.as_ref() {
         Some(_) => {
@@ -5368,7 +5379,10 @@ fn bake_element(
         }
         None => None,
     };
+    let file_probe = crate::bench_probe::span("bake.ensure_mesh_file");
     let mesh_write = ensure_mesh_file(&mesh_dir.join(format!("{mesh_id}.mesh")), &mesh)?;
+    drop(file_probe);
+    let _rooms_probe = crate::bench_probe::span("bake.room_edges");
     let room_edges = match rooms {
         Some(rooms) => {
             let input = baked_room_input(
@@ -5703,7 +5717,9 @@ fn bake_snapshot(
     mesh_dir: &Path,
     rooms: Option<&crate::fast_model::room_model::MemoryRoomCalculator>,
 ) -> anyhow::Result<BakedSnapshot> {
+    let lines_probe = crate::bench_probe::span("bake.lines");
     let lines = bake_lines(&snapshot.elements, &snapshot.marks, mesh_dir)?;
+    drop(lines_probe);
     let elements = bake_elements(snapshot.elements, mesh_dir, rooms)?;
     // 随根走的那一份边（B/T3）：这一根全部几何的构件（有边没边都在册，flush 时与投影记录比对）+ 各元素的边收拢。
     let room = match rooms {
