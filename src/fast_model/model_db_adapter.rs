@@ -1613,7 +1613,9 @@ async fn persist_roots_batched_unacked_impl(
         out.groups += 1;
         // 房间关卡在写库之前、按根（ADR-073 D1 / D2）：算不出来的根就地记失败，
         // 剩下的根才进本组的事务。
+        let room_probe = crate::bench_probe::span("wb.room_stage");
         let (live, room_failed) = room_stage(group, rooms);
+        drop(room_probe);
         for (root, error) in room_failed {
             out.push_failure(root, PersistFailureKind::Blocked, error);
         }
@@ -1942,6 +1944,7 @@ async fn persist_group(
     let mut tube_slots = BTreeMap::<(u32, u32), usize>::new();
     // 本组随模型行同事务写的 `pe_ptset` 行数（观测用）。
     let mut ptset_rows = 0usize;
+    let render_probe = crate::bench_probe::span("wb.render_group");
     for live in group {
         // 整片删已经把这一根名下的行清干净了，`Incremental` 那组按 id 的删除就是纯重复——
         // 而它不便宜：一根两千多件时那是四个各两千多项的 `type::thing()` 数组，AMS 8000
@@ -1997,12 +2000,14 @@ async fn persist_group(
         }
         pieces.extend(rendered);
     }
+    drop(render_probe);
 
     // 本地载荷到这里已经全部过关，才轮到碰库。整片删之前库里有过的来源：行不靠它删
     // （谓词删，见 [`render_slice_delete`]），它只喂房间清边与空间树摘条目。
     let slice_read_started = std::time::Instant::now();
     let slice_sources = slice_sources_on(db, &sliced_roots).await?;
     let slice_read_elapsed = slice_read_started.elapsed();
+    crate::bench_probe::add("wb.slice_sources", slice_read_elapsed.as_micros());
     let cleared_room_edges = room_edges_to_clear(
         records.iter().map(|record| {
             (
@@ -2089,6 +2094,7 @@ async fn persist_group(
         let commit_started = std::time::Instant::now();
         let committed =
             commit_publication_transaction(db, statements, "model publication group").await;
+        crate::bench_probe::add("wb.commit", commit_started.elapsed().as_micros());
         // 一笔一行的落库账：验收第二条（「读与单笔事务耗时都不随已落库量增长」）就靠连续
         // 落 N 组之后比这几列的头尾。读与提交分开计时——整片删的谓词收不收敛，看的是 `read`
         // 那一列随 `n` 平不平；`read` 只在第一笔算数，后面几笔是同一次读摊下来的。

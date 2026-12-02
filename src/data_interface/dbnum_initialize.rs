@@ -410,6 +410,8 @@ pub(crate) async fn initialize(
             .unwrap_or_else(|| "未盖".to_owned()),
     );
 
+    crate::bench_probe::dump(&format!("initialize dbnum={dbnum}"));
+
     if request.db_type.eq_ignore_ascii_case("DESI") {
         crate::data_interface::room_recompute::trigger_immediate_debt_sweep();
     }
@@ -734,8 +736,16 @@ async fn model_half_inner(
     };
     let consume = async {
         let mut report = ModelHalfReport::default();
-        while let Some(batch) = rx.recv().await {
+        loop {
+            // 等生成交出下一片的时间：这一格大，说明慢在生成；小而下面几格大，说明慢在渲染或写库。
+            let waiting = crate::bench_probe::span("init.model.recv_wait");
+            let Some(batch) = rx.recv().await else {
+                break;
+            };
+            drop(waiting);
+            let project_probe = crate::bench_probe::span("init.model.project_slice");
             let projection = service.project_slice_for_initialization(batch, failure_policy)?;
+            drop(project_probe);
             let commits = projection
                 .commits
                 .into_iter()
@@ -759,12 +769,14 @@ async fn model_half_inner(
                     }
                 }
             }
+            let render_probe = crate::bench_probe::span("init.model.render_slice");
             let rendered = crate::fast_model::model_initial_persist::render_slice(
                 dbnum,
                 &commits,
                 rooms.as_ref(),
                 cap,
             );
+            drop(render_probe);
             for transaction in rendered.transactions {
                 let label = transaction.label();
                 for root in &transaction.roots {
@@ -776,6 +788,8 @@ async fn model_half_inner(
                 report.room_edges += transaction.room_edges;
                 report.tree_boxes.extend(transaction.tree_boxes);
                 report.refreshed.extend(transaction.refreshed);
+                // 模型 lane 只有两格深：队列满了这里就等写者，这一格的累计用时是渲染被库拖住的时间。
+                let _send_probe = crate::bench_probe::span("init.model.lane_send");
                 sender
                     .send_async(WriteJob::new(transaction.sql, label).with_units(roots))
                     .await
