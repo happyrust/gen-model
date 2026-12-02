@@ -149,7 +149,15 @@ pub(crate) async fn handle(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) ->
         return err(405, code::METHOD_NOT_ALLOWED, "这个端点只认 POST").with_header("Allow", "POST");
     }
 
-    let skip_audit = matches!(route.kind, RouteKind::ImportExcel | RouteKind::ImportDn | RouteKind::ImportDqMaterial) && req.query("mode").unwrap_or("preview") == "preview";
+    let skip_audit = if matches!(route.kind, RouteKind::ImportExcel | RouteKind::ImportDn | RouteKind::ImportDqMaterial) {
+        let mode = match validated_import_mode(req) {
+            Ok(m) => m,
+            Err(r) => return r,
+        };
+        mode == "preview"
+    } else {
+        false
+    };
     let args = audit_args(&route, req);
 
     let resp = if site.mock {
@@ -166,19 +174,41 @@ pub(crate) async fn handle(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) ->
     resp
 }
 
+fn validated_import_mode(req: &Request) -> Result<&'static str, Response> {
+    let modes: Vec<&str> = req.query.iter().filter(|(k, _)| k == "mode").map(|(_, v)| v.as_str()).collect();
+    if modes.len() > 1 {
+        return Err(err(400, "invalid_mode", "mode 参数不能重复"));
+    }
+    match modes.first().copied().unwrap_or("preview") {
+        "preview" => Ok("preview"),
+        "apply" => Ok("apply"),
+        _ => Err(err(400, "invalid_mode", "mode 只能是 preview 或 apply")),
+    }
+}
+
+fn parse_expected_rev_query(req: &Request) -> Result<Option<u64>, Response> {
+    let Some(raw) = req.query("expected_revision").map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    raw.parse::<u64>()
+        .map(Some)
+        .map_err(|_| err(400, code::BAD_REQUEST, "expected_revision 必须是非负整数"))
+}
+
 fn audit_args(route: &MatchedRoute<'_>, req: &Request) -> Value {
+    let decode_or_raw = |raw: &str| decode_seg(raw).unwrap_or_else(|_| raw.to_string());
     let mut map = serde_json::Map::new();
     if let Some(id) = route.set_id {
-        map.insert("rule_set_id".into(), Value::String(id.to_string()));
+        map.insert("rule_set_id".into(), Value::String(decode_or_raw(id)));
     }
     if let Some(cls) = route.class_code {
-        map.insert("internal_code".into(), Value::String(cls.to_string()));
+        map.insert("internal_code".into(), Value::String(decode_or_raw(cls)));
     }
     if let Some(attr) = route.attr_code {
-        map.insert("attr_code".into(), Value::String(attr.to_string()));
+        map.insert("attr_code".into(), Value::String(decode_or_raw(attr)));
     }
     if let Some(item_id) = route.item_id {
-        map.insert("item_id".into(), Value::String(item_id.to_string()));
+        map.insert("item_id".into(), Value::String(decode_or_raw(item_id)));
     }
     if matches!(route.kind, RouteKind::ImportExcel | RouteKind::ImportDn | RouteKind::ImportDqMaterial) {
         if let Some(s) = req.query("strategy") {
@@ -347,7 +377,7 @@ pub(crate) async fn send_rs_server_raw(
     match tokio::time::timeout(read_timeout, stream.read_to_end(&mut raw_resp)).await {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => return err(502, code::INTERNAL, format!("读取 rs-server 响应失败：{e}")),
-        Err(_) => return rs_offline(port, "等待 rs-server 响应超时"),
+        Err(_) => return err(504, "rs_server_timeout", format!("等待 rs-server 响应超时 (127.0.0.1:{port})，操作结果未知，请刷新确认")),
     }
 
     let mut headers = [httparse::EMPTY_HEADER; 48];
@@ -1338,7 +1368,10 @@ fn mock_handle_state(state: &mut MockMetaRulesState, operator: &str, req: &Reque
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            let exp = req.query("expected_revision").and_then(|s| s.parse::<u64>().ok());
+            let exp = match parse_expected_rev_query(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
             let entry = state.sets.get_mut(&id).unwrap();
             if let Err(r) = check_expected_rev(entry.bundle.meta.revision, exp) {
                 return r;
@@ -1415,7 +1448,10 @@ fn mock_handle_state(state: &mut MockMetaRulesState, operator: &str, req: &Reque
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            let exp = req.query("expected_revision").and_then(|s| s.parse::<u64>().ok());
+            let exp = match parse_expected_rev_query(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
             let entry = state.sets.get_mut(&id).unwrap();
             if let Err(r) = check_expected_rev(entry.bundle.meta.revision, exp) {
                 return r;
@@ -1485,7 +1521,10 @@ fn mock_handle_state(state: &mut MockMetaRulesState, operator: &str, req: &Reque
             if dn_in.is_empty() {
                 return err(400, code::BAD_REQUEST, "缺少查询参数 dn_in");
             }
-            let exp = req.query("expected_revision").and_then(|s| s.parse::<u64>().ok());
+            let exp = match parse_expected_rev_query(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
             let entry = state.sets.get_mut(&id).unwrap();
             if let Err(r) = check_expected_rev(entry.bundle.meta.revision, exp) {
                 return r;
@@ -1604,7 +1643,10 @@ fn mock_handle_state(state: &mut MockMetaRulesState, operator: &str, req: &Reque
                 Ok(v) => v.trim().to_string(),
                 Err(r) => return r,
             };
-            let exp = req.query("expected_revision").and_then(|s| s.parse::<u64>().ok());
+            let exp = match parse_expected_rev_query(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
             let entry = state.sets.get_mut(&id).unwrap();
             if let Err(r) = check_expected_rev(entry.bundle.meta.revision, exp) {
                 return r;
@@ -1638,7 +1680,10 @@ fn mock_handle_state(state: &mut MockMetaRulesState, operator: &str, req: &Reque
                 Ok(r) => r,
                 Err(r) => return r,
             };
-            let exp = req.query("expected_revision").and_then(|s| s.parse::<u64>().ok());
+            let exp = match parse_expected_rev_query(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
             let strategy = parse_strategy(req);
             let filename = req.query("filename").map(str::to_string);
             let entry = state.sets.get_mut(&id).unwrap();
@@ -1672,7 +1717,10 @@ fn mock_handle_state(state: &mut MockMetaRulesState, operator: &str, req: &Reque
             if mode != "apply" {
                 return err(400, "invalid_mode", "mode must be preview or apply");
             }
-            let exp = req.query("expected_revision").and_then(|s| s.parse::<u64>().ok());
+            let exp = match parse_expected_rev_query(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
             let strategy = parse_strategy(req);
             let entry = state.sets.get_mut(&id).unwrap();
             if let Err(r) = check_expected_rev(entry.bundle.meta.revision, exp) {
@@ -1710,7 +1758,10 @@ fn mock_handle_state(state: &mut MockMetaRulesState, operator: &str, req: &Reque
             if mode != "apply" {
                 return err(400, "invalid_mode", "mode must be preview or apply");
             }
-            let exp = req.query("expected_revision").and_then(|s| s.parse::<u64>().ok());
+            let exp = match parse_expected_rev_query(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
             let strategy = parse_strategy(req);
             let filename = req.query("filename").map(str::to_string);
             let entry = state.sets.get_mut(&id).unwrap();
@@ -2001,5 +2052,46 @@ mod tests {
         assert_eq!(offline.status, 503);
         let off_json: Value = serde_json::from_slice(&offline.body).unwrap();
         assert_eq!(off_json["error"], "rs_server_offline");
+    }
+
+    #[test]
+    fn validated_import_mode_audit_decode_and_expected_rev_checks() {
+        let ok_default = mock_req("PUT", "/v1/meta-rules/sets/s1/import-dq-material", vec![], vec![]);
+        assert_eq!(validated_import_mode(&ok_default).unwrap(), "preview");
+
+        let ok_apply = mock_req("PUT", "/v1/meta-rules/sets/s1/import-dq-material", vec![("mode", "apply")], vec![]);
+        assert_eq!(validated_import_mode(&ok_apply).unwrap(), "apply");
+
+        let dup_mode = mock_req("PUT", "/v1/meta-rules/sets/s1/import-dq-material", vec![("mode", "preview"), ("mode", "apply")], vec![]);
+        assert_eq!(validated_import_mode(&dup_mode).unwrap_err().status, 400);
+
+        let bad_mode = mock_req("PUT", "/v1/meta-rules/sets/s1/import-dq-material", vec![("mode", "force")], vec![]);
+        assert_eq!(validated_import_mode(&bad_mode).unwrap_err().status, 400);
+
+        let enc_req = mock_req("DELETE", "/v1/meta-rules/sets/s1/dq-materials/dq%2D001", vec![("expected_revision", "abc")], vec![]);
+        let segs: Vec<&str> = enc_req.path.trim_end_matches('/').split('/').filter(|x| !x.is_empty()).collect();
+        let route = match_route("DELETE", &segs).unwrap();
+        let args = audit_args(&route, &enc_req);
+        assert_eq!(args["item_id"], "dq-001");
+
+        let mut s = MockMetaRulesState::seeded();
+        let bad_rev_del = mock_req("DELETE", "/v1/meta-rules/sets/default-excel-bootstrap/dq-materials/dq-00001", vec![("expected_revision", "abc")], vec![]);
+        let segs_del: Vec<&str> = bad_rev_del.path.trim_end_matches('/').split('/').filter(|x| !x.is_empty()).collect();
+        assert_eq!(mock_handle_state(&mut s, "tester", &bad_rev_del, &match_route("DELETE", &segs_del).unwrap()).status, 400);
+    }
+
+    #[tokio::test]
+    async fn real_proxy_returns_504_timeout_instead_of_offline() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _srv = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            drop(sock);
+        });
+        let resp = send_rs_server_raw("PUT", port, "/api/v1/meta-rules/sets/s1/import-dq-material?mode=apply", "application/octet-stream", b"x", None, "sys", Duration::from_millis(80)).await;
+        assert_eq!(resp.status, 504);
+        let parsed: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(parsed["error"], "rs_server_timeout");
     }
 }

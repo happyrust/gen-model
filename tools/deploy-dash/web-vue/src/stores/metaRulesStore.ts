@@ -163,6 +163,9 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
   const ui = useUiStore();
   const fleet = useFleetStore();
   let targetGen = 0;
+  let classReqSeq = 0;
+  let dnReqSeq = 0;
+  let dqReqSeq = 0;
 
   const state = ref<MetaRulesStateReply | null>(null);
   const selectedSetId = ref('');
@@ -170,6 +173,8 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
   const loading = ref(false);
   const offlineReason = ref('');
   const error = ref('');
+  const dqSupported = ref(true);
+  const dqUnsupportedReason = ref('');
 
   const classQuery = ref('');
   const classPage = ref(1);
@@ -182,6 +187,7 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
   const nominalDiameters = ref<NominalDiameterRule[]>([]);
 
   const dqQuery = ref('');
+  const dqAppliedQuery = ref('');
   const dqPage = ref(1);
   const dqLimit = ref(50);
   const dqTotal = ref(0);
@@ -212,16 +218,29 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
     return nominalDiameters.value.filter((d) => d.dnIn.toLowerCase().includes(q) || d.dnMm.toLowerCase().includes(q));
   });
 
-  function handleError(e: unknown, fallbackPrefix: string): void {
+  function handleError(e: unknown, fallbackPrefix: string, allowRefresh = true): void {
     const ae = e as ApiError;
     if (ae && (ae.status === 503 || ae.code === 'rs_server_offline')) {
       offlineReason.value = ae.message || '当前站点 rs-server 未运行或无法连接';
       error.value = '';
       return;
     }
+    if (ae && (ae.status === 504 || ae.code === 'rs_server_timeout')) {
+      const msg = ae.message || '等待 rs-server 响应超时，请稍后刷新确认';
+      if (allowRefresh) {
+        ui.toast(msg, 'warn');
+        void loadState();
+      } else {
+        error.value = `${fallbackPrefix}：${msg}`;
+        ui.toast(error.value, 'warn');
+      }
+      return;
+    }
     if (ae && ae.code === 'revision_conflict') {
       ui.toast('规则库版本已变更（冲突），已重新加载最新规则库', 'warn');
-      void loadState();
+      if (allowRefresh) {
+        void loadState();
+      }
       return;
     }
     const msg = errText(e);
@@ -236,6 +255,10 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
       classTotal.value = 0;
       return;
     }
+    const seq = ++classReqSeq;
+    const gen = targetGen;
+    offlineReason.value = '';
+    error.value = '';
     await guarded(async () => {
       const qs = new URLSearchParams({
         q: classQuery.value.trim(),
@@ -243,13 +266,11 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
         limit: String(classLimit.value)
       });
       const reply = (await api(`/v1/meta-rules/sets/${enc(id)}/classes?${qs.toString()}`)) as ClassListReply;
-      if (selectedSetId.value !== id) return;
+      if (seq !== classReqSeq || gen !== targetGen || selectedSetId.value !== id) return;
       classes.value = reply.items || [];
       classTotal.value = reply.total || 0;
       classPage.value = reply.page || 1;
-      offlineReason.value = '';
-      error.value = '';
-    }, (e) => handleError(e, '读取类目映射失败'));
+    }, (e) => handleError(e, '读取类目映射失败', false));
   }
 
   async function loadNominalDiameters(): Promise<void> {
@@ -258,13 +279,15 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
       nominalDiameters.value = [];
       return;
     }
+    const seq = ++dnReqSeq;
+    const gen = targetGen;
+    offlineReason.value = '';
+    error.value = '';
     await guarded(async () => {
       const reply = (await api(`/v1/meta-rules/sets/${enc(id)}/nominal-diameters`)) as NominalDiameterListReply;
-      if (selectedSetId.value !== id) return;
+      if (seq !== dnReqSeq || gen !== targetGen || selectedSetId.value !== id) return;
       nominalDiameters.value = reply.items || [];
-      offlineReason.value = '';
-      error.value = '';
-    }, (e) => handleError(e, '读取公称直径失败'));
+    }, (e) => handleError(e, '读取公称直径失败', false));
   }
 
   async function loadDqMaterials(page = dqPage.value): Promise<void> {
@@ -274,31 +297,86 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
       dqTotal.value = 0;
       return;
     }
+    const seq = ++dqReqSeq;
+    const gen = targetGen;
+    offlineReason.value = '';
+    error.value = '';
     await guarded(async () => {
       const qs = new URLSearchParams({
-        q: dqQuery.value.trim(),
+        q: dqAppliedQuery.value.trim(),
         page: String(Math.max(1, page)),
         limit: String(dqLimit.value)
       });
       const reply = (await api(`/v1/meta-rules/sets/${enc(id)}/dq-materials?${qs.toString()}`)) as DqMaterialListReply;
-      if (selectedSetId.value !== id) return;
-      dqMaterials.value = reply.items || [];
-      dqTotal.value = reply.total || 0;
-      dqPage.value = reply.page || 1;
-      offlineReason.value = '';
-      error.value = '';
-    }, (e) => handleError(e, '读取电气大宗材料失败'));
+      if (seq !== dqReqSeq || gen !== targetGen || selectedSetId.value !== id) return;
+      dqSupported.value = true;
+      dqUnsupportedReason.value = '';
+      const items = reply.items || [];
+      const total = reply.total || 0;
+      const curPage = reply.page || 1;
+      const lastPage = Math.max(1, Math.ceil(total / dqLimit.value));
+      if (items.length === 0 && curPage > 1 && total > 0 && lastPage < curPage) {
+        await loadDqMaterials(lastPage);
+        return;
+      }
+      dqMaterials.value = items;
+      dqTotal.value = total;
+      dqPage.value = curPage;
+    }, (e) => {
+      if (seq !== dqReqSeq || gen !== targetGen) return;
+      const ae = e as ApiError;
+      if (ae && ae.status === 404) {
+        dqSupported.value = false;
+        dqUnsupportedReason.value = '当前站点 rs-server 尚未升级，暂不支持电气大宗材料规则管理';
+        dqMaterials.value = [];
+        dqTotal.value = 0;
+        dqPage.value = 1;
+        return;
+      }
+      handleError(e, '读取电气大宗材料失败', false);
+    });
   }
 
-  async function loadSelectedData(): Promise<void> {
-    await Promise.all([loadClasses(1), loadNominalDiameters(), loadDqMaterials(1)]);
+  async function searchDqMaterials(): Promise<void> {
+    if (!dqSupported.value) return;
+    dqAppliedQuery.value = dqQuery.value.trim();
+    await loadDqMaterials(1);
+  }
+
+  function selectTab(tab: 'codebook' | 'dn' | 'dq'): void {
+    activeTab.value = tab;
+    if (tab === 'dq' && selectedSetId.value && dqSupported.value) {
+      offlineReason.value = '';
+      error.value = '';
+      void loadDqMaterials(dqPage.value);
+    }
+  }
+
+  async function loadSelectedData(opts: { resetPage?: boolean } = {}): Promise<void> {
+    offlineReason.value = '';
+    error.value = '';
+    const resetPage = opts.resetPage !== false;
+    const tasks: Promise<void>[] = [
+      loadClasses(resetPage ? 1 : classPage.value),
+      loadNominalDiameters()
+    ];
+    if (activeTab.value === 'dq' && dqSupported.value) {
+      tasks.push(loadDqMaterials(resetPage ? 1 : dqPage.value));
+    }
+    await Promise.all(tasks);
   }
 
   async function loadState(preferSetId?: string): Promise<void> {
     const gen = targetGen;
+    const prevSetId = selectedSetId.value;
+    if (!preferSetId) {
+      dqSupported.value = true;
+      dqUnsupportedReason.value = '';
+    }
     loading.value = true;
     await guarded(async () => {
       const s = (await api('/v1/meta-rules/state')) as MetaRulesStateReply;
+      if (gen !== targetGen) return;
       state.value = s;
       offlineReason.value = '';
       error.value = '';
@@ -308,9 +386,18 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
         : (selectedSetId.value && ids.has(selectedSetId.value)
           ? selectedSetId.value
           : (s.binding?.ruleSetId || s.ruleSets?.[0]?.meta.id || ''));
+      const switchedSet = candidate !== prevSetId;
       selectedSetId.value = candidate;
+      if (switchedSet) {
+        classPage.value = 1;
+        dqQuery.value = '';
+        dqAppliedQuery.value = '';
+        dqPage.value = 1;
+        dqMaterials.value = [];
+        dqTotal.value = 0;
+      }
       if (candidate) {
-        await loadSelectedData();
+        await loadSelectedData({ resetPage: switchedSet });
       } else {
         classes.value = [];
         classTotal.value = 0;
@@ -318,14 +405,18 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
         dqMaterials.value = [];
         dqTotal.value = 0;
       }
-    }, (e) => handleError(e, '读取元数据规则状态失败'));
+    }, (e) => handleError(e, '读取元数据规则状态失败', false));
     if (gen === targetGen) loading.value = false;
   }
 
   async function selectRuleSet(id: string): Promise<void> {
     selectedSetId.value = id;
     expandedClass.value = '';
-    await loadSelectedData();
+    classPage.value = 1;
+    dqQuery.value = '';
+    dqAppliedQuery.value = '';
+    dqPage.value = 1;
+    await loadSelectedData({ resetPage: true });
   }
 
   async function createRuleSet(name: string, description: string, cloneFrom?: string): Promise<RuleSetMeta | null> {
@@ -504,6 +595,7 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
       unitEn?: string | null;
       count?: string | null;
       level?: string | null;
+      sortOrder?: number;
       enabled?: boolean;
     }
   ): Promise<boolean> {
@@ -688,6 +780,9 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
 
   function resetForTarget(): void {
     targetGen++;
+    classReqSeq++;
+    dnReqSeq++;
+    dqReqSeq++;
     ui.hideModal('mr-import-modal');
     ui.hideModal('mr-copy-site-modal');
     loading.value = false;
@@ -697,6 +792,8 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
     selectedSetId.value = '';
     offlineReason.value = '';
     error.value = '';
+    dqSupported.value = true;
+    dqUnsupportedReason.value = '';
     classQuery.value = '';
     classPage.value = 1;
     classTotal.value = 0;
@@ -705,6 +802,7 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
     dnQuery.value = '';
     nominalDiameters.value = [];
     dqQuery.value = '';
+    dqAppliedQuery.value = '';
     dqPage.value = 1;
     dqTotal.value = 0;
     dqMaterials.value = [];
@@ -725,6 +823,8 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
     loading,
     offlineReason,
     error,
+    dqSupported,
+    dqUnsupportedReason,
     classQuery,
     classPage,
     classLimit,
@@ -734,6 +834,7 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
     dnQuery,
     nominalDiameters,
     dqQuery,
+    dqAppliedQuery,
     dqPage,
     dqLimit,
     dqTotal,
@@ -752,11 +853,13 @@ export const useMetaRulesStore = defineStore('metaRules', () => {
     currentRevision,
     filteredDns,
     enter,
+    selectTab,
     loadState,
     selectRuleSet,
     loadClasses,
     loadNominalDiameters,
     loadDqMaterials,
+    searchDqMaterials,
     loadRevisions,
     createRuleSet,
     renameRuleSet,
