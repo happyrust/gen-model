@@ -556,6 +556,13 @@ impl Service {
     /// 换一次钩子再冷重启（失败注入 / 清钩子）：只改 `extra_env` 里的 `AIOS_TEST_FAIL_ROOTS`，配置、surreal 与库里
     /// 的水位都不动；复用 [`Self::restart`]，所以同样等 `/health` 起来才返回。`roots` 为 `None` 就是清掉变量。
     pub fn restart_with_fail_roots(&mut self, roots: Option<String>, what: &str) {
+        self.set_fail_roots(roots);
+        self.restart(what);
+    }
+
+    /// 只改下一次启动用的 `AIOS_TEST_FAIL_ROOTS`（不立刻重启）。配合 [`Step::push_while_down`] 用，
+    /// 让「停机 → 改环境变量 → 推文件 → 拉起」一次完成，避免服务先按旧文件冷启动抢跑。
+    pub fn set_fail_roots(&mut self, roots: Option<String>) {
         match roots {
             Some(roots) => {
                 self.extra_env
@@ -565,7 +572,6 @@ impl Service {
                 self.extra_env.remove("AIOS_TEST_FAIL_ROOTS");
             }
         }
-        self.restart(what);
     }
 
     /// 冷重启：杀掉服务进程（surreal 不动，库是持久的），同一份配置重新拉起，等 `/health`。进程内投影 / 回执 / 常驻根全没了，
