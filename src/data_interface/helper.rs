@@ -194,16 +194,7 @@ const INDEX_SUBTREE_ROOTS: usize = 8;
 /// 库里的层级自洽时两条路给出的是同一批元素（`subtrees_come_from_the_index_when_it_is_usable_and_from_the_edges_otherwise`
 /// + 真库对拍），开关只为两件事：在同一个二进制上量前后差；出了意外不必重编就能退回。进程启动后读一次。
 fn index_reads() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| index_reads_from(std::env::var("AIOS_TREE_IDX_READ").ok().as_deref()))
-}
-
-/// 开关的取值规则：只有明写 `0` / `false` / `off` / `no` 才关，没设、空白、认不出的值都按开。
-fn index_reads_from(raw: Option<&str>) -> bool {
-    !matches!(
-        raw.map(|raw| raw.trim().to_ascii_lowercase()).as_deref(),
-        Some("0" | "false" | "off" | "no")
-    )
+    super::tree_idx::index_reads_enabled()
 }
 
 /// 能走层级索引的根，把它的整棵子树并进 `all`；回剩下要沿 `pe_owner` 走的根。
@@ -693,9 +684,18 @@ pub async fn prune_roots_stale_model_rows(
 ) -> anyhow::Result<usize> {
     let mut candidates: HashSet<RefnoEnum> = HashSet::new();
     for &root in roots {
-        let subtree = aios_core::query_deep_visible_inst_refnos(root)
-            .await
-            .map_err(|error| anyhow!("生成根 {root} 的子树查询失败: {error}"))?;
+        let subtree = match super::tree_idx::visible_inst_refnos_on(&SUL_DB, root).await {
+            Ok(Some(items)) => items,
+            Ok(None) => aios_core::query_deep_visible_inst_refnos(root)
+                .await
+                .map_err(|error| anyhow!("生成根 {root} 的子树查询失败: {error}"))?,
+            Err(error) => {
+                log::warn!("[tree_idx] prune_roots_stale_model_rows 按索引查询 {root} 失败，改走 pe_owner: {error:#}");
+                aios_core::query_deep_visible_inst_refnos(root)
+                    .await
+                    .map_err(|error| anyhow!("生成根 {root} 的子树查询失败: {error}"))?
+            }
+        };
         candidates.extend(
             subtree
                 .into_iter()
@@ -1156,10 +1156,16 @@ mod tests {
             Some("on"),
             Some("yes"),
         ] {
-            assert!(index_reads_from(raw), "{raw:?}");
+            assert!(
+                crate::data_interface::tree_idx::index_reads_enabled_from(raw),
+                "{raw:?}"
+            );
         }
         for raw in ["0", "false", "OFF", " no "] {
-            assert!(!index_reads_from(Some(raw)), "{raw:?}");
+            assert!(
+                !crate::data_interface::tree_idx::index_reads_enabled_from(Some(raw)),
+                "{raw:?}"
+            );
         }
     }
 
