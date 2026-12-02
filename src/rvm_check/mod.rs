@@ -24,6 +24,7 @@ use crate::e3d_query::{
 
 pub mod baseline;
 pub mod batch;
+mod chunk;
 mod config;
 pub mod element;
 #[path = "macro.rs"]
@@ -309,8 +310,6 @@ pub struct ExecuteOutcome {
     pub task_dir: PathBuf,
     /// 构件级结果（落 `rvm_check_element`）；比对没出结果时为 `None`。
     pub elements: Option<store::ElementFacts>,
-    /// 基准版本与项目数据不一致时的那一笔（GitHub #169）：一并进 `report.warnings` 与运行行。
-    pub baseline_version: Option<baseline::BaselineVersionMismatch>,
 }
 
 impl ExecuteOutcome {
@@ -321,7 +320,6 @@ impl ExecuteOutcome {
             mismatches: Vec::new(),
             task_dir,
             elements: None,
-            baseline_version: None,
         }
     }
 
@@ -379,8 +377,8 @@ impl ExecuteOutcome {
             finished_at: chrono::Local::now(),
             elements: self.elements.clone(),
             project_dir_mismatch: spec.project_dir_mismatch.clone(),
-            // 页面这条路每次都是这一轮自己比出来的（`execute_steps` 里算），取自己的。
-            baseline_version: self.baseline_version.clone(),
+            // 页面每次当场从 E3D 导基准，与项目数据必然同一个版本（GitHub #169）。
+            baseline_version: None,
         }
     }
 }
@@ -567,18 +565,13 @@ fn execute_steps(
     let compare_started = Instant::now();
     let mut mismatches_all = Vec::new();
     let mut elements = None;
-    // 基准版本那一笔（GitHub #169）：比对时算出来，随 `ExecuteOutcome` 交出去，
-    // 由调用方盖进 `report.warnings` 与运行行。
-    let mut version_mismatch_of_report = None;
     match compare_rvms_with_elements(
-        &task_dir,
-        // 页面单根没有 `--out` 的概念：任务目录自己就是产物目录根，版本标记也写在它上面。
         &task_dir,
         &e3d_model::rvm_compare::CompareScope::All,
         spec,
         &resolved,
     ) {
-        Ok((judgement, checks, version_mismatch)) => {
+        Ok((judgement, checks)) => {
             let (page_mismatches, truncated) = judgement.page_mismatches();
             report.verdict = judgement.verdict.as_str().to_string();
             report.message = verdict_message_with_root(
@@ -593,7 +586,6 @@ fn execute_steps(
             report.centreline_only_baseline = judgement.centreline_only_baseline;
             mismatches_all = judgement.mismatches;
             elements = Some(page_element_facts(tree, &spec.refno, checks));
-            version_mismatch_of_report = version_mismatch;
         }
         Err(message) => {
             report.stage = STAGE_COMPARE.to_string();
@@ -602,15 +594,11 @@ fn execute_steps(
     }
     report.timings_ms.compare = elapsed_ms(compare_started);
     report.files = existing_files(&task_dir);
-    if let Some(mismatch) = &version_mismatch_of_report {
-        report.warnings.push(mismatch.warning());
-    }
     ExecuteOutcome {
         report,
         mismatches: mismatches_all,
         task_dir,
         elements,
-        baseline_version: version_mismatch_of_report,
     }
 }
 
@@ -1225,23 +1213,13 @@ pub(crate) fn compare_rvms_scoped(
 /// 生成时落下的 `ours/member-sources.json` 按成员路径接；那份文件不在（加它之前生成的产物目录）时
 /// 生成侧的构件都记成没解出 refno。
 ///
-/// `out_root` 是产物目录**根**（页面的任务目录、批量的 `--out`），不是单个作业目录：
-/// 导出基准时写下的版本标记落在根上，`--stage compare` 复用旧产物时也在根上找它
-/// （GitHub #169）。`task_dir` 仍是这一个作业自己的产物目录。
+/// 基准版本校验不在这里做（GitHub #169）：批量整批开工前算一次，页面每次当场导基准、不必校验。
 pub(crate) fn compare_rvms_with_elements(
     task_dir: &Path,
-    out_root: &Path,
     scope: &e3d_model::rvm_compare::CompareScope,
     spec: &RunSpec,
     node: &ResolvedNode,
-) -> Result<
-    (
-        Judgement,
-        Vec<element::ElementCheck>,
-        Option<baseline::BaselineVersionMismatch>,
-    ),
-    String,
-> {
+) -> Result<(Judgement, Vec<element::ElementCheck>), String> {
     let mut report = compare_rvm_report(task_dir, scope)?;
     let sources = element::read_sources(task_dir).unwrap_or_else(|message| {
         eprintln!(
@@ -1260,39 +1238,8 @@ pub(crate) fn compare_rvms_with_elements(
     if let Err(message) = write_compare_report(task_dir, &report) {
         eprintln!("警告：={}：{message}（盘上没有 compare.json）", spec.refno);
     }
-    // 基准与项目数据的 E3D 版本不一致时说出来（GitHub #126）：版本错配的差异会冒充模型差异。
-    // 这里只出声、不改判档——版本对不对是人的判断，工具不该替人判模型。
-    // 那一笔同时交给调用方留痕（GitHub #169）：只印在 stderr 上的警告滚过去就没了。
-    let version_mismatch = note_baseline_version(out_root, spec);
     let checks = element_checks_of(&report, &sources, spec, node);
-    Ok((judge_report_full(&report), checks, version_mismatch))
-}
-
-/// 基准版本校验（GitHub #126）：不一致就打一条警告，没有标记也打一条提示。
-///
-/// 只出声、不动判档：版本错配时该不该采信这一批结论，是人的决定。工具能做的是**不让人在不知情时采信**。
-///
-/// `out_root` 是产物目录**根**：`spec.baseline_dir` 给了就看它，没给就看根上
-/// （`--stage compare` 复用旧产物时，上一轮导出留下的标记在那里）。返回不一致那一笔，
-/// 调用方把它盖进记录（`run.json` / `summary.json` / 运行行）——只印在 stderr 上的
-/// 警告滚过去就没了（GitHub #169）。
-fn note_baseline_version(
-    out_root: &Path,
-    spec: &RunSpec,
-) -> Option<baseline::BaselineVersionMismatch> {
-    let project_version = baseline::project_e3d_version();
-    let check = baseline::check(out_root, spec.baseline_dir.as_deref(), &project_version);
-    if let Some(mismatch) = check.mismatch() {
-        eprintln!(
-            "警告：={}：基准是 {} 的导出，项目数据是 {}——这一次的差异里可能混进版本错配的假差异（标记：{}）",
-            spec.refno, mismatch.baseline_version, mismatch.project_version, mismatch.marker
-        );
-        return Some(mismatch);
-    }
-    if let Some(note) = check.unmarked_note() {
-        eprintln!("提示：={}：{note}", spec.refno);
-    }
-    None
+    Ok((judge_report_full(&report), checks))
 }
 
 /// 对配对成功且判档不是 `off` 的构件再比体积（GitHub #127 / #171），实现见 [`volume::apply_to_report`]。
@@ -1686,7 +1633,6 @@ mod tests {
             mismatches: Vec::new(),
             task_dir: PathBuf::from("task"),
             elements: None,
-            baseline_version: None,
         };
         outcome.report.e3d_export_by = Some("name".to_string());
         let facts = outcome.run_facts("task-1", "AvevaMarineSample", &spec, None);
@@ -1713,7 +1659,6 @@ mod tests {
                     refno: "1/40".to_string(),
                 }),
             }),
-            baseline_version: None,
         };
         let facts = partial.run_facts("task-1", "AvevaMarineSample", &spec, None);
         assert_eq!(
@@ -1743,7 +1688,6 @@ mod tests {
                 root_refno: Some("1/2".to_string()),
                 scope: None,
             }),
-            baseline_version: None,
         };
         let facts = whole.run_facts("task-2", "AvevaMarineSample", &spec, None);
         assert_eq!(facts.scope, None, "比的就是整个单元，运行行不标局部");

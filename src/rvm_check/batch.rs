@@ -165,6 +165,8 @@ pub struct BatchOptions {
     pub min_commit_free_gb: f64,
     pub gen_timeout: Duration,
     pub e3d_timeout: Duration,
+    /// 导基准时每块几个单元一次 E3D 会话（GitHub #125）；0 = 整库一次会话。
+    pub export_chunk: usize,
     /// 生成即比对：子进程把成员流直喂 `StreamingCompare`，compare 不再等
     /// `generated.rvm` 落盘。基准要先于生成在盘上，所以每个根先等交接板上它那一格
     /// （`--baseline-dir` 放好，或 E3D 导出完）再开工；缺基准就不生成。只在 `--stage full` 成立。
@@ -463,7 +465,8 @@ pub struct RootRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_dir_mismatch: Option<super::ProjectDirMismatch>,
     /// 基准的 E3D 版本与项目数据不一致时的那一笔（GitHub #169）。一致、或基准没有版本标记时没有这一格，
-    /// `run.json` 与改动前逐字节相同。生成即比对在基准就位、比对开始前算一次；读文件比对在比对时算。
+    /// `run.json` 与改动前逐字节相同。整批开工前算一次（[`batch_baseline_version`]），盖到每个比出结论的作业上，
+    /// 生成即比对与读文件比对两条路一样。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_version: Option<super::baseline::BaselineVersionMismatch>,
 }
@@ -625,7 +628,7 @@ fn round3(value: f64) -> f64 {
 ///
 /// 先前是均摊后四舍五入到 0.1 秒、各记各的：ams7333 的 1062 个单元共用一次 191.1 秒的会话，每份
 /// 0.18 秒记成了 0.2 秒，`summary.json` 与库里把它们加起来就成了 212.4 秒。
-fn session_shares(session: Duration, count: usize) -> Vec<f64> {
+pub(super) fn session_shares(session: Duration, count: usize) -> Vec<f64> {
     let total = u64::try_from(session.as_millis()).unwrap_or(u64::MAX);
     let units = count.max(1) as u64;
     let (base, extra) = (total / units, (total % units) as usize);
@@ -1213,6 +1216,15 @@ pub fn run(opts: &BatchOptions) -> Result<BatchOutcome> {
         baseline_source,
         out_root.display()
     );
+    let (baseline_version, version_notes) = batch_baseline_version(
+        &out_root,
+        opts.baseline_dir.as_deref(),
+        opts.stage.exports() && opts.baseline_dir.is_none(),
+        &super::baseline::project_e3d_version(),
+    );
+    for note in &version_notes {
+        eprintln!("{note}");
+    }
     // 比对内存台账：每根预算 × 并发根数（`--jobs`）= 总量。预算 0 时没有上限可乘，
     // 只说清当前行为（预算只映射到 vendor 的核对窗口，按预算切批与超预算拒收还没实现）。
     if opts.compare_memory_mb == 0 {
@@ -1290,7 +1302,7 @@ pub fn run(opts: &BatchOptions) -> Result<BatchOutcome> {
             let pending = &pending;
             scope.spawn(move || {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    export_all(jobs, pending, spec, out_root, opts.e3d_timeout, board)
+                    export_all(jobs, pending, spec, out_root, opts, board)
                 }));
                 match outcome {
                     Ok(Ok(())) => {}
@@ -1340,6 +1352,7 @@ pub fn run(opts: &BatchOptions) -> Result<BatchOutcome> {
             let in_process_gate = &in_process_gate;
             let store = store.as_ref();
             let batch_id = &batch_id;
+            let baseline_version = &baseline_version;
             scope.spawn(move || {
                 loop {
                     let slot = next.fetch_add(1, Ordering::SeqCst);
@@ -1367,6 +1380,7 @@ pub fn run(opts: &BatchOptions) -> Result<BatchOutcome> {
                     });
                     // 这一次是不是在两处目录不一致的情形下跑的，随每根的记录走（`run.json`、入库的运行行）。
                     record.project_dir_mismatch = spec.project_dir_mismatch.clone();
+                    stamp_baseline_version(&mut record, baseline_version.as_ref());
                     // 内存分项统一在这里拼：产物都已落盘，字节数才是这一轮的真实值。
                     record.memory = Some(MemoryBreakdown::collect(&record));
                     if let Err(error) = write_json(&job.dir.join("run.json"), &record) {
@@ -1882,6 +1896,50 @@ fn batch_id_of_export(tag: &str) -> String {
     format!("{}-{tag}", chrono::Local::now().format("%Y%m%d"))
 }
 
+/// 一个库导出之后写在产物目录根的版本标记；项目数据的版本未知时不写（写一个猜的版本，下一次
+/// `--stage compare` 就会拿它得出错误的结论）。
+fn export_marker(
+    spec: &RunSpec,
+    tag: &str,
+    project_version: &std::result::Result<String, String>,
+) -> Option<super::baseline::BaselineProvenance> {
+    Some(super::baseline::BaselineProvenance {
+        e3d_version: project_version.as_ref().ok()?.clone(),
+        project: Some(spec.project_name.clone()),
+        mdb: Some(spec.e3d_mdb.clone()),
+        exported_at: Some(chrono::Local::now().to_rfc3339()),
+        batch: Some(batch_id_of_export(tag)),
+        read_from: None,
+    })
+}
+
+/// 整批一次的基准版本校验（GitHub #169）：返回不一致那一笔（盖到每个比出结论的作业上），和要对人说的话。
+///
+/// 这一批自己从 E3D 导基准（`exports_fresh`）时不校验：基准是拿当前项目数据当场导的，版本必然一致。
+/// 否则（`--baseline-dir`，或 `--stage compare` 复用旧产物）在开工前看一次——基准目录给了看它，没给看产物目录根。
+fn batch_baseline_version(
+    out_root: &Path,
+    baseline_dir: Option<&Path>,
+    exports_fresh: bool,
+    project_version: &std::result::Result<String, String>,
+) -> (Option<super::baseline::BaselineVersionMismatch>, Vec<String>) {
+    if exports_fresh {
+        return (None, Vec::new());
+    }
+    let check = super::baseline::check(out_root, baseline_dir, project_version);
+    (check.mismatch(), check.notes())
+}
+
+/// 把整批那一笔盖到比出结论的作业上；没比出结论的（缺基准、生成或比对失败）不盖。
+fn stamp_baseline_version(
+    record: &mut RootRecord,
+    mismatch: Option<&super::baseline::BaselineVersionMismatch>,
+) {
+    if status::is_compared(&record.status) {
+        record.baseline_version = mismatch.cloned();
+    }
+}
+
 /// 单独补导成功时，把 `refno` / `name` 写到运行记录上（GitHub #162）。
 ///
 /// 以前这一次是按名字导的，只写在阶段记录的 `exit` 里。`run.json` 与入库运行行要能直接看见。
@@ -1898,57 +1956,84 @@ fn stamp_export_method(record: &mut RootRecord) {
     record.e3d_export_by = Some(method.to_string());
 }
 
-/// 导出线程：每个库一次 TTY 会话导全部根；没落出来的根再单独补导。
-fn export_all(
-    jobs: &[RootJob],
-    pending: &[usize],
-    spec: &RunSpec,
-    out_root: &Path,
-    e3d_timeout: Duration,
-    board: &ExportBoard,
-) -> Result<()> {
-    // 按根在队列里首次出现的库序导出：工人按同一顺序生成，先生成的根先等到基准，流水线才不空转。
-    let mut order: Vec<u32> = Vec::new();
-    let mut by_db: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    for &index in pending {
-        let dbno = jobs[index].dbno;
-        if !order.contains(&dbno) {
-            order.push(dbno);
-        }
-        by_db.entry(dbno).or_default().push(index);
+/// 某块会话（或单独补导）确认导完的单元留的标记：续跑凭它复用，不凭文件大小——会话崩在写文件中途时，
+/// 留下的半截文件也可能不小。
+const EXPORT_DONE_FILE: &str = "e3d.rvm.done";
+
+/// 这个作业目录里的基准是某块会话或单独补导确认导完的。
+fn baseline_complete(dir: &Path) -> bool {
+    dir.join(EXPORT_DONE_FILE).is_file()
+        && std::fs::metadata(dir.join("e3d.rvm")).is_ok_and(|meta| meta.len() > 32)
+}
+
+fn mark_baseline_complete(dir: &Path) {
+    let _ = std::fs::write(
+        dir.join(EXPORT_DONE_FILE),
+        chrono::Local::now().to_rfc3339(),
+    );
+}
+
+/// 一个库的 E3D 导出手段（[`super::chunk::ChunkExporter`]）：一块一次 TTY 会话，单个补导走页面那条
+/// refno → 名称的退路。
+struct E3dChunks<'a> {
+    jobs: &'a [RootJob],
+    /// 带导出超时的连接（每块会话各自计时）。
+    spec: &'a RunSpec,
+    out_root: &'a Path,
+    tag: &'a str,
+    word: &'static str,
+    /// 续跑：盘上已确认导完的单元直接复用。
+    resume: bool,
+    /// 有一块会话登录成功过：这个库这一轮确实导过基准，版本标记才写。
+    logged_in: bool,
+}
+
+impl super::chunk::ChunkExporter for E3dChunks<'_> {
+    fn complete_on_disk(&self, unit: usize) -> bool {
+        self.resume && baseline_complete(&self.jobs[unit].dir)
     }
-    let mut session_spec = spec.clone();
-    session_spec.tools.timeout = e3d_timeout;
-    for dbno in order {
-        let indices = by_db.remove(&dbno).unwrap_or_default();
-        let tag = jobs[indices[0]].tag.clone();
-        let word = if jobs[indices[0]].unit_kind == UnitKind::Root {
-            "根"
-        } else {
-            "单元"
-        };
+
+    fn export_chunk(
+        &mut self,
+        chunk: usize,
+        chunks: usize,
+        units: &[usize],
+    ) -> super::chunk::ChunkSession {
         let started = Instant::now();
-        let mut items = Vec::with_capacity(indices.len());
-        for &index in &indices {
-            let job = &jobs[index];
-            std::fs::create_dir_all(&job.dir)?;
+        let (tag, word) = (self.tag, self.word);
+        let mut items = Vec::with_capacity(units.len());
+        for &index in units {
+            let job = &self.jobs[index];
             let rvm = job.dir.join("e3d.rvm");
+            let _ = std::fs::remove_file(job.dir.join(EXPORT_DONE_FILE));
             let _ = std::fs::remove_file(&rvm);
             items.push((job.refno.clone(), rvm));
         }
-        println!("E3D 导出 {tag}：{} 个{word}，一次会话 …", indices.len());
-        let body = export_macro::export_batch_body(&items)?;
+        println!(
+            "E3D 导出 {tag} 第 {}/{chunks} 块：{} 个{word}，一次会话 …",
+            chunk + 1,
+            units.len()
+        );
+        let body = match export_macro::export_batch_body(&items) {
+            Ok(body) => body,
+            Err(error) => {
+                return super::chunk::ChunkSession {
+                    error: Some(format!("导出宏无法生成：{error:#}")),
+                    elapsed: started.elapsed(),
+                    ..Default::default()
+                };
+            }
+        };
         // 导出文件在 L3-DONE 之前就写完了，QUIT 后只等 E3D 收尾 15 秒（环境变量仍可压过）。
         let done_grace = if std::env::var_os("E3D_MCP_DONE_GRACE_SECS").is_some() {
             crate::e3d_query::done_grace_from_env()
         } else {
             Duration::from_secs(15)
         };
-        let driver = driver_with_grace(&session_spec, done_grace);
-        let label = format!("rvm-check-export-{tag}");
-        let session = driver.run_source_evidence(out_root, &label, &body);
-        let session_elapsed = started.elapsed();
-        let session_seconds = session_elapsed.as_secs_f64();
+        let driver = driver_with_grace(self.spec, done_grace);
+        let label = format!("rvm-check-export-{tag}-{}", chunk + 1);
+        let session = driver.run_source_evidence(self.out_root, &label, &body);
+        let elapsed = started.elapsed();
         let (log, note) = match &session {
             Ok(evidence) => (
                 evidence_text(evidence),
@@ -1962,7 +2047,7 @@ fn export_all(
             ),
             Err(error) => (String::new(), format!("会话没有启动：{error:#}")),
         };
-        let export_log = out_root.join(&tag).join("e3d-export.log");
+        let export_log = self.out_root.join(tag).join("e3d-export.log");
         if let Some(parent) = export_log.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -1973,84 +2058,185 @@ fn export_all(
         {
             let _ = writeln!(
                 file,
-                "=== {} {tag} {} 个{word} {:.1}s {note}\n{}",
+                "=== {} {tag} 第 {}/{chunks} 块 {} 个{word} {:.1}s {note}\n{}",
                 chrono::Local::now().to_rfc3339(),
-                indices.len(),
-                session_seconds,
-                redact(&log, &spec.password)
+                chunk + 1,
+                units.len(),
+                elapsed.as_secs_f64(),
+                redact(&log, &self.spec.password)
             );
         }
-        println!("E3D 导出 {tag}：会话 {:.1}s（{note}）", session_seconds);
-        // 每个库的会话成功后写一份版本标记到产物目录根（GitHub #169）：基准是这一次
-        // 导出的，它属于哪个 E3D 版本只有导出这一侧知道。写在根上而不是库目录里——
-        // `--stage compare` 复用旧产物时，`baseline::check` 在根上找它。
-        // 会话没起来就不写：那时盘上的文件可能是上一轮留下的，标一个本轮版本等于撒谎。
-        if session.is_ok()
-            && let Err(error) = super::baseline::write_marker(
-                out_root,
-                &super::baseline::BaselineProvenance {
-                    e3d_version: super::baseline::project_e3d_version(),
-                    project: Some(spec.project_name.clone()),
-                    mdb: Some(spec.e3d_mdb.clone()),
-                    exported_at: Some(chrono::Local::now().to_rfc3339()),
-                    batch: Some(batch_id_of_export(&tag)),
-                    read_from: None,
-                },
-            )
+        println!(
+            "E3D 导出 {tag} 第 {}/{chunks} 块：会话 {:.1}s（{note}）",
+            chunk + 1,
+            elapsed.as_secs_f64()
+        );
+        let evidence = match session {
+            Ok(evidence) => evidence,
+            Err(error) => {
+                return super::chunk::ChunkSession {
+                    error: Some(redact(&format!("{error:#}"), &self.spec.password)),
+                    elapsed,
+                    ..Default::default()
+                };
+            }
+        };
+        self.logged_in |= evidence.alive_seen;
+        let done = units
+            .iter()
+            .map(|&index| {
+                let job = &self.jobs[index];
+                let landed = export_macro::export_done_for(&log, &job.refno)
+                    && std::fs::metadata(job.dir.join("e3d.rvm")).is_ok_and(|meta| meta.len() > 32);
+                if landed {
+                    mark_baseline_complete(&job.dir);
+                }
+                landed
+            })
+            .collect();
+        super::chunk::ChunkSession {
+            error: None,
+            logged_in: evidence.alive_seen,
+            timed_out: evidence.timed_out,
+            done,
+            elapsed,
+        }
+    }
+
+    fn export_one(&mut self, unit: usize) -> std::result::Result<String, String> {
+        let job = &self.jobs[unit];
+        let mut root_spec = self.spec.clone();
+        root_spec.refno = job.refno.clone();
+        let outcome = export_e3d(&root_spec, &job.dir).map_err(|message| redact(&message, &self.spec.password));
+        if outcome.is_ok() {
+            mark_baseline_complete(&job.dir);
+        }
+        println!(
+            "E3D 补导 {} {}：{}",
+            job.tag,
+            job.display_ref(),
+            match &outcome {
+                Ok(by) => format!("成功（{by}）"),
+                Err(message) => format!("失败：{}", tail(message, 200)),
+            }
+        );
+        outcome
+    }
+}
+
+/// 分块导出的单元结论 → 交接板上的一格。
+fn export_outcome(outcome: super::chunk::UnitExport) -> ExportOutcome {
+    use super::chunk::UnitExport;
+    let stage = |exit: &str, message: &str, seconds: f64| {
+        let mut record = StageRecord::new(exit, Instant::now(), message);
+        record.seconds = round3(seconds);
+        record
+    };
+    match outcome {
+        UnitExport::Reused => ExportOutcome::Ready(stage("reuse", "续跑复用上一轮已导完的基准", 0.0)),
+        UnitExport::Exported { seconds } => ExportOutcome::Ready(stage("batch", "", seconds)),
+        UnitExport::Retried { by, seconds } => ExportOutcome::Ready(stage(
+            &by,
+            "批量会话里没落出文件，单独补导成功",
+            seconds,
+        )),
+        UnitExport::Missing { reason, seconds } => {
+            ExportOutcome::Missing(stage("missing", &reason, seconds))
+        }
+    }
+}
+
+/// 导出线程：每个库按块导出（GitHub #125），一块若干个单元一次 TTY 会话，每块会话结束就把这一块交给生成；
+/// 一块失败只影响这一块，连续失败就熔断，见 [`super::chunk`]。
+fn export_all(
+    jobs: &[RootJob],
+    pending: &[usize],
+    spec: &RunSpec,
+    out_root: &Path,
+    opts: &BatchOptions,
+    board: &ExportBoard,
+) -> Result<()> {
+    // 按根在队列里首次出现的库序导出：工人按同一顺序生成，先生成的根先等到基准，流水线才不空转。
+    let mut order: Vec<u32> = Vec::new();
+    let mut by_db: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for &index in pending {
+        let dbno = jobs[index].dbno;
+        if !order.contains(&dbno) {
+            order.push(dbno);
+        }
+        by_db.entry(dbno).or_default().push(index);
+    }
+    let mut session_spec = spec.clone();
+    session_spec.tools.timeout = opts.e3d_timeout;
+    let project_version = super::baseline::project_e3d_version();
+    if let Err(reason) = &project_version {
+        eprintln!(
+            "警告：项目数据的 E3D 版本未知（{reason}），这一批导出的基准不写版本标记——\
+             以后拿它们 --stage compare 时无法校验版本"
+        );
+    }
+    for dbno in order {
+        let indices = by_db.remove(&dbno).unwrap_or_default();
+        let tag = jobs[indices[0]].tag.clone();
+        let word = if jobs[indices[0]].unit_kind == UnitKind::Root {
+            "根"
+        } else {
+            "单元"
+        };
+        for &index in &indices {
+            std::fs::create_dir_all(&jobs[index].dir)?;
+        }
+        let started = Instant::now();
+        let mut exporter = E3dChunks {
+            jobs,
+            spec: &session_spec,
+            out_root,
+            tag: &tag,
+            word,
+            resume: opts.resume,
+            logged_in: false,
+        };
+        let stats = super::chunk::export_in_chunks(
+            &indices,
+            opts.export_chunk,
+            &mut exporter,
+            |index, outcome| board.set(index, export_outcome(outcome)),
+        );
+        println!(
+            "E3D 导出 {tag}：{} 个{word}分 {} 块（每块至多 {}），会话 {} 次、失败 {} 块、熔断未导 {} 块、\
+             单独补导 {} 个、续跑复用 {} 个，合计 {:.1}s；每块 {}",
+            indices.len(),
+            stats.chunks,
+            if opts.export_chunk == 0 {
+                "不限".to_string()
+            } else {
+                opts.export_chunk.to_string()
+            },
+            stats.sessions,
+            stats.failed_chunks,
+            stats.skipped_chunks,
+            stats.retries,
+            stats.reused,
+            started.elapsed().as_secs_f64(),
+            stats
+                .chunk_seconds
+                .iter()
+                .map(|seconds| format!("{seconds:.1}s"))
+                .collect::<Vec<_>>()
+                .join(" / ")
+        );
+        // 每个库有会话登录成功过才写版本标记到产物目录根（GitHub #169）：基准是这一次导出的，
+        // 它属于哪个 E3D 版本只有导出这一侧知道。写在根上而不是库目录里——`--stage compare`
+        // 复用旧产物时，`baseline::check` 在根上找它。一次都没登录成功就不写：那时盘上的文件
+        // 可能是上一轮留下的，标一个本轮版本等于撒谎。
+        if exporter.logged_in
+            && let Some(marker) = export_marker(spec, &tag, &project_version)
+            && let Err(error) = super::baseline::write_marker(out_root, &marker)
         {
             eprintln!(
                 "警告：写基准版本标记 {} 失败（这一次的基准没有版本记录，比对时无法校验版本）：{error}",
                 out_root.join(super::baseline::MARKER_FILE).display()
             );
-        }
-        // 会话耗时摊给它导出的每个单元：各份之和就是会话耗时，汇总出来的导出秒数才与上面这一行对得上。
-        let shares = session_shares(session_elapsed, indices.len());
-        for (&index, per_root_seconds) in indices.iter().zip(shares) {
-            let job = &jobs[index];
-            let rvm = job.dir.join("e3d.rvm");
-            let size = std::fs::metadata(&rvm).map(|meta| meta.len()).unwrap_or(0);
-            if export_macro::export_done_for(&log, &job.refno) && size > 32 {
-                let mut record = StageRecord::new("batch", started, "");
-                record.seconds = per_root_seconds;
-                board.set(index, ExportOutcome::Ready(record));
-                continue;
-            }
-            // 单独补导：页面那条 refno → 名称的退路。
-            let retry_started = Instant::now();
-            let mut root_spec = session_spec.clone();
-            root_spec.refno = job.refno.clone();
-            let _ = std::fs::remove_file(&rvm);
-            let outcome = match export_e3d(&root_spec, &job.dir) {
-                Ok(by) => {
-                    let mut record = StageRecord::new(
-                        by.as_str(),
-                        retry_started,
-                        "批量会话里没落出文件，单独补导成功",
-                    );
-                    record.seconds = round3(record.seconds + per_root_seconds);
-                    ExportOutcome::Ready(record)
-                }
-                Err(message) => {
-                    let mut record = StageRecord::new(
-                        "missing",
-                        retry_started,
-                        redact(&message, &spec.password),
-                    );
-                    record.seconds = round3(record.seconds + per_root_seconds);
-                    ExportOutcome::Missing(record)
-                }
-            };
-            println!(
-                "E3D 补导 {} {}：{}",
-                job.tag,
-                job.display_ref(),
-                match &outcome {
-                    ExportOutcome::Ready(record) => format!("成功（{}）", record.exit),
-                    ExportOutcome::Missing(record) =>
-                        format!("失败：{}", tail(&record.message, 200)),
-                }
-            );
-            board.set(index, outcome);
         }
     }
     Ok(())
@@ -2110,17 +2296,6 @@ fn process_root(
                         record.compare = Some(StageRecord::new(1, Instant::now(), problem));
                         return record;
                     }
-                    // 生成即比对这条路的版本校验（GitHub #169）：以前只有读文件比对那条路
-                    // 出声，导出→生成→比对一口气跑完的批量从不校验——而那正是批量默认走的路。
-                    // 基准就位、比对还没开始时算一次，不一致就盖进记录（`run.json`、运行行、
-                    // `summary.json` 都读它），不只印一行 stderr。
-                    let project_version = super::baseline::project_e3d_version();
-                    record.baseline_version = super::baseline::check(
-                        out_root,
-                        spec.baseline_dir.as_deref(),
-                        &project_version,
-                    )
-                    .mismatch();
                     Some(fused)
                 }
                 Err(message) => {
@@ -2270,7 +2445,7 @@ fn process_root(
             Err(problem)
         } else {
             match super::read_scope_file(&job.dir) {
-                Ok(scope) => compare_files(job, spec, tree, &scope, out_root),
+                Ok(scope) => compare_files(job, spec, tree, &scope),
                 Err(message) => Err(message),
             }
         }
@@ -2279,17 +2454,6 @@ fn process_root(
         Ok((judgement, elements)) => {
             record.element_checks = elements.as_ref().map(Vec::len);
             record.elements = elements;
-            // 读文件比对那条路：比对刚跑完，基准就在作业目录里，版本校验现在算（GitHub #169）。
-            // 生成即比对已经在 `process_root` 早段算过，这里不覆盖它。
-            if record.baseline_version.is_none() {
-                let project_version = super::baseline::project_e3d_version();
-                record.baseline_version = super::baseline::check(
-                    out_root,
-                    spec.baseline_dir.as_deref(),
-                    &project_version,
-                )
-                .mismatch();
-            }
             let verdict = judgement.verdict;
             record.message = verdict_message_with_root(
                 verdict,
@@ -2352,7 +2516,6 @@ fn compare_files(
     spec: &RunSpec,
     tree: &DirectTreeService,
     scope: &e3d_model::rvm_compare::CompareScope,
-    out_root: &Path,
 ) -> std::result::Result<
     (
         super::report::Judgement,
@@ -2373,10 +2536,7 @@ fn compare_files(
             return super::compare_rvms_scoped(&job.dir, scope).map(|judgement| (judgement, None));
         }
     };
-    // 第三项是基准版本那一笔：`process_root` 在判定落地之后统一算一次（两条比对路都盖得到），
-    // 这里不用它，免得同一批算两遍、两处口径。
-    let (judgement, checks, _version_mismatch) =
-        super::compare_rvms_with_elements(&job.dir, out_root, scope, &spec, &node)?;
+    let (judgement, checks) = super::compare_rvms_with_elements(&job.dir, scope, &spec, &node)?;
     if let Err(message) = super::element::write_checks(&job.dir, &checks) {
         eprintln!(
             "警告：{} {} 的构件级结果没有落盘（续跑补入库时补不了构件行）：{message}",
@@ -3188,6 +3348,7 @@ mod tests {
             min_commit_free_gb: 1.5,
             gen_timeout: Duration::from_secs(1),
             e3d_timeout: Duration::from_secs(1),
+            export_chunk: 200,
             fused_compare: false,
             emit_rvm: true,
             store: false,
@@ -3366,68 +3527,149 @@ mod tests {
         assert_eq!(run.baseline_version, Some(mismatch));
     }
 
-    /// GitHub #169：`note_baseline_version` 看的是**产物目录根**，不是单个作业目录——
-    /// 导出基准时写下的标记落在根上，`--stage compare` 复用旧产物时也在根上找它。
+    /// GitHub #169：版本校验整批只算一次、话只说一次，看的是**产物目录根**（不是单个作业目录）；
+    /// `--baseline-dir` 给了就看它。这一批自己从 E3D 导基准时不校验也不提示：基准是用当前项目数据
+    /// 当场导的，版本必然一致，「没有版本标记」那句话只会误导人。
     #[test]
-    fn the_version_note_looks_at_the_out_root_not_the_job_dir() {
+    fn the_batch_checks_the_baseline_version_once_at_the_out_root() {
         let out_root = std::env::temp_dir().join(format!(
-            "rvm-check-version-note-{}",
+            "rvm-check-version-once-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&out_root);
         std::fs::create_dir_all(&out_root).unwrap();
-        super::super::baseline::write_marker(
-            &out_root,
-            &super::super::baseline::BaselineProvenance {
-                e3d_version: "e3d210".to_string(),
-                project: Some("AvevaMarineSample".to_string()),
-                mdb: Some("/ALL".to_string()),
-                exported_at: None,
-                batch: Some("20261108-e3d21-full".to_string()),
-                read_from: None,
-            },
-        )
-        .unwrap();
-
-        // 作业目录是根下面的一层；根上有标记、作业目录里没有。
+        let marker = |dir: &Path| {
+            super::super::baseline::write_marker(
+                dir,
+                &super::super::baseline::BaselineProvenance {
+                    e3d_version: "e3d210".to_string(),
+                    project: Some("AvevaMarineSample".to_string()),
+                    mdb: Some("/ALL".to_string()),
+                    exported_at: None,
+                    batch: Some("20261108-e3d21-full".to_string()),
+                    read_from: None,
+                },
+            )
+            .unwrap();
+        };
+        marker(&out_root);
         let job_dir = out_root.join("ams7999").join("1_2");
         std::fs::create_dir_all(&job_dir).unwrap();
-        let mut spec = run_spec();
-        spec.refno = "1/2".to_string();
-        spec.project_name = "AvevaMarineSample".to_string();
+        let project = Ok("e3d31".to_string());
 
-        let seen = super::super::note_baseline_version(&out_root, &spec)
-            .expect("根上的标记必须被看到——看作业目录就什么都看不到");
+        // `--stage compare` 复用旧产物：根上的标记被看到，一批只有一笔、一句话。
+        let (seen, notes) = batch_baseline_version(&out_root, None, false, &project);
+        let seen = seen.expect("根上的标记必须被看到");
         assert_eq!(seen.baseline_version, "e3d210");
+        assert_eq!(seen.project_version, "e3d31");
         assert_eq!(seen.marker, super::super::baseline::MARKER_FILE);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("警告：基准的 E3D 版本 e3d210"), "{notes:?}");
 
-        // 同一个作业目录当根看：那里没有标记，返回 None。
-        assert!(
-            super::super::note_baseline_version(&job_dir, &spec).is_none(),
-            "标记不在作业目录里"
-        );
+        // 作业目录里没有标记：拿它当根就是「没有标记」，一句提示。
+        let (seen, notes) = batch_baseline_version(&job_dir, None, false, &project);
+        assert_eq!(seen, None);
+        assert!(notes.len() == 1 && notes[0].starts_with("提示：基准没有 E3D 版本标记"), "{notes:?}");
 
         // `--baseline-dir` 给了就看它，根上的标记不再参与。
         let elsewhere = out_root.join("elsewhere");
-        std::fs::create_dir_all(&elsewhere).unwrap();
-        super::super::baseline::write_marker(
-            &elsewhere,
-            &super::super::baseline::BaselineProvenance {
-                e3d_version: "e3d210".to_string(),
-                project: None,
-                mdb: None,
-                exported_at: None,
-                batch: None,
-                read_from: None,
-            },
-        )
-        .unwrap();
-        let mut with_dir = spec.clone();
-        with_dir.baseline_dir = Some(elsewhere.clone());
-        let seen = super::super::note_baseline_version(&job_dir, &with_dir).expect("看 baseline_dir");
-        assert_eq!(seen.baseline_version, "e3d210");
+        marker(&elsewhere);
+        let (seen, _) = batch_baseline_version(&job_dir, Some(&elsewhere), false, &project);
+        assert_eq!(seen.expect("看 baseline_dir").baseline_version, "e3d210");
+
+        // 这一批当场从 E3D 导基准：不校验、不提示（即使根上留着上一轮的旧标记）。
+        assert_eq!(
+            batch_baseline_version(&out_root, None, true, &project),
+            (None, Vec::new())
+        );
+        assert_eq!(
+            batch_baseline_version(&job_dir, None, true, &project),
+            (None, Vec::new())
+        );
 
         let _ = std::fs::remove_dir_all(&out_root);
+    }
+
+    /// GitHub #169：整批那一笔盖到每个比出结论的作业上——生成即比对（子进程落 `judgement.json`）与
+    /// 读文件比对两条路一样盖；没比出结论的作业（缺基准、生成失败）不盖，它们的差异里没有版本错配可言。
+    #[test]
+    fn the_batch_version_mismatch_is_stamped_on_every_compared_root() {
+        let mismatch = super::super::baseline::BaselineVersionMismatch {
+            baseline_version: "e3d210".to_string(),
+            project_version: "e3d31".to_string(),
+            marker: super::super::baseline::MARKER_FILE.to_string(),
+            project: None,
+            batch: None,
+        };
+        for compared in [status::PASS, status::EMPTY, status::KIND_DIFFER, status::FAIL] {
+            let mut record = RootRecord::new(&root_job(7999, "1/2"));
+            record.status = compared.to_string();
+            stamp_baseline_version(&mut record, Some(&mismatch));
+            assert_eq!(record.baseline_version.as_ref(), Some(&mismatch), "{compared}");
+        }
+        for not_compared in [status::NO_BASELINE, status::GEN_FAILED, status::COMPARE_FAILED] {
+            let mut record = RootRecord::new(&root_job(7999, "1/2"));
+            record.status = not_compared.to_string();
+            stamp_baseline_version(&mut record, Some(&mismatch));
+            assert_eq!(record.baseline_version, None, "{not_compared}");
+        }
+        let mut consistent = RootRecord::new(&root_job(7999, "1/2"));
+        consistent.status = status::PASS.to_string();
+        stamp_baseline_version(&mut consistent, None);
+        assert_eq!(consistent.baseline_version, None);
+    }
+
+    /// GitHub #169：导出基准时写在产物目录根的标记，版本取项目数据的版本；项目侧版本未知时不写——
+    /// 写一个猜出来的版本，下一次 `--stage compare` 就会拿它得出错误的「一致」或「不一致」。
+    #[test]
+    fn the_export_marker_carries_the_project_version_or_is_not_written() {
+        let spec = run_spec();
+        let marker = export_marker(&spec, "ams7999", &Ok("e3d31".to_string()))
+            .expect("项目版本已知时要写标记");
+        assert_eq!(marker.e3d_version, "e3d31");
+        assert_eq!(marker.project.as_deref(), Some("AvevaMarineSample"));
+        assert_eq!(marker.mdb.as_deref(), Some("/ALL"));
+        assert!(marker.batch.as_deref().is_some_and(|batch| batch.ends_with("-ams7999")));
+        assert_eq!(marker.read_from, None);
+        assert_eq!(export_marker(&spec, "ams7999", &Err("读不出".to_string())), None);
+    }
+
+    /// GitHub #125：续跑凭「某块会话或补导确认导完」的标记复用基准，不凭文件大小——会话崩在写文件中途时，
+    /// 半截文件也可能不小。分块导出的结论原样进交接板：缺基准的写明原因，复用的记 `reuse`。
+    #[test]
+    fn a_resumed_export_reuses_only_baselines_confirmed_complete() {
+        let dir = std::env::temp_dir().join(format!("rvm-check-export-done-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("e3d.rvm"), vec![0u8; 64]).unwrap();
+        assert!(!baseline_complete(&dir), "没有完成标记的文件可能是会话崩在中途留下的");
+        mark_baseline_complete(&dir);
+        assert!(baseline_complete(&dir));
+        std::fs::write(dir.join("e3d.rvm"), b"x").unwrap();
+        assert!(!baseline_complete(&dir), "文件太小不算导完");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        use super::super::chunk::UnitExport;
+        let ExportOutcome::Missing(missing) = export_outcome(UnitExport::Missing {
+            reason: "第 1/3 块导出失败（会话没有登录成功），整块记为没有基准，不逐个补导".to_string(),
+            seconds: 0.5,
+        }) else {
+            panic!("缺基准要进 Missing");
+        };
+        assert_eq!(missing.exit, "missing");
+        assert!(missing.message.contains("第 1/3 块导出失败"), "{}", missing.message);
+        assert_eq!(missing.seconds, 0.5);
+        let ExportOutcome::Ready(reused) = export_outcome(UnitExport::Reused) else {
+            panic!("复用要进 Ready");
+        };
+        assert_eq!(reused.exit, "reuse");
+        let ExportOutcome::Ready(retried) = export_outcome(UnitExport::Retried {
+            by: "name".to_string(),
+            seconds: 3.25,
+        }) else {
+            panic!("补导成功要进 Ready");
+        };
+        assert_eq!((retried.exit.as_str(), retried.seconds), (Some("name"), 3.25));
     }
 
     #[test]
