@@ -220,22 +220,16 @@ async fn subtrees_by_index_into(
     if !index_reads() || refnos.len() > INDEX_SUBTREE_ROOTS {
         return refnos.to_vec();
     }
-    let mut by_edges = Vec::new();
-    for root in refnos {
-        if !(root.is_valid() && root.is_latest()) {
-            by_edges.push(*root);
-            continue;
+    match super::tree_idx::subtrees_on(db, refnos, INDEX_SUBTREE_ROOTS).await {
+        Ok((hits, by_edges)) => {
+            all.extend(hits.into_iter().map(RefnoEnum::from));
+            by_edges
         }
-        match super::tree_idx::subtree_on(db, root.refno()).await {
-            Ok(Some(subtree)) => all.extend(subtree.into_iter().map(RefnoEnum::from)),
-            Ok(None) => by_edges.push(*root),
-            Err(error) => {
-                log::warn!("[tree_idx] 按索引取 {root} 的子树出错，改沿 pe_owner 走: {error:#}");
-                by_edges.push(*root);
-            }
+        Err(error) => {
+            log::warn!("[tree_idx] 批量按索引取子树出错，改沿 pe_owner 走: {error:#}");
+            refnos.to_vec()
         }
     }
-    by_edges
 }
 
 /// 从 `frontier` 起沿 `pe_owner` 按层往下走，走到的都并进 `all`；已经在 `all` 里的不再往下展开。

@@ -239,12 +239,50 @@ impl AiosDBManager {
     /// 后只清投影、进 spool 墓碑）。HTTP 入口 `DELETE /model/subtree` 不直接调这里，走
     /// [`Self::clear_model_scope`]（带骨架解出的根与读路由作用域）；这里剩下的直接调用方是增量窗口的
     /// `DeleteCleanup` 与 CLI，都是摄入形态语义。
-    pub async fn delete_model_subtree(&self, requested_refno: RefnoEnum) -> anyhow::Result<()> {
-        use crate::data_interface::projection_removal::{self, RemovalRequest, TombstoneSink};
-        crate::data_interface::initialization_phase::require_model_generation()?;
-
-        if crate::options::data_face().is_read_through() {
-            return self.clear_projected_scope(requested_refno, &[], true).await;
+    async fn collect_subtree_and_root_refnos_for_delete(
+        requested_refno: RefnoEnum,
+        unit_types: &[String],
+    ) -> anyhow::Result<(Vec<RefnoEnum>, Vec<RefnoEnum>)> {
+        let can_use_index = !crate::data_interface::task_registry::TaskRegistry::global()
+            .has_running_data_batch()
+            && requested_refno.is_valid()
+            && requested_refno.is_latest();
+        if can_use_index {
+            let subtree_probe = crate::bench_probe::stage("delete.collect_pe_subtree");
+            match crate::data_interface::tree_idx::subtree_with_generation_context_on(
+                &SUL_DB,
+                requested_refno.refno(),
+            )
+            .await
+            {
+                Ok(Some(ctx)) => {
+                    drop(subtree_probe);
+                    crate::bench_probe::note(|| {
+                        "collect_pe_subtree roots=1 by_index=1 by_edges=0 ask_index=true"
+                            .to_owned()
+                    });
+                    let mut subtree: Vec<RefnoEnum> =
+                        ctx.subtree.into_iter().map(RefnoEnum::from).collect();
+                    subtree.sort_by_cached_key(RefnoEnum::to_string);
+                    let resolve_probe =
+                        crate::bench_probe::stage("delete.resolve_generation_roots");
+                    let roots =
+                        crate::data_interface::generation_root::resolve_generation_root_refnos_from_nodes(
+                            &subtree,
+                            &ctx.nodes,
+                            unit_types,
+                        );
+                    drop(resolve_probe);
+                    return Ok((subtree, roots));
+                }
+                Ok(None) => {
+                    drop(subtree_probe);
+                }
+                Err(error) => {
+                    drop(subtree_probe);
+                    log::warn!("[tree_idx] 删模型合并取子树与解根失败，改走分步路: {error:#}");
+                }
+            }
         }
 
         // 这几步只读查询在一个 SITE 上是几百到上千句：走持久层的大批量版，语句多时分到写道上读。
@@ -257,11 +295,10 @@ impl AiosDBManager {
         drop(subtree_probe);
         subtree.sort_by_cached_key(RefnoEnum::to_string);
 
-        let unit_types = configured_delivery_unit_types();
         let resolve_probe = crate::bench_probe::stage("delete.resolve_generation_roots");
         let mut roots = crate::data_interface::generation_root::resolve_generation_roots_durable(
             &subtree,
-            &unit_types,
+            unit_types,
         )
         .await?
         .into_iter()
@@ -272,6 +309,20 @@ impl AiosDBManager {
         let mut distinct = std::collections::HashSet::with_capacity(roots.len());
         roots.retain(|root| distinct.insert(*root));
         drop(resolve_probe);
+        Ok((subtree, roots))
+    }
+
+    pub async fn delete_model_subtree(&self, requested_refno: RefnoEnum) -> anyhow::Result<()> {
+        use crate::data_interface::projection_removal::{self, RemovalRequest, TombstoneSink};
+        crate::data_interface::initialization_phase::require_model_generation()?;
+
+        if crate::options::data_face().is_read_through() {
+            return self.clear_projected_scope(requested_refno, &[], true).await;
+        }
+
+        let unit_types = configured_delivery_unit_types();
+        let (subtree, mut roots) =
+            Self::collect_subtree_and_root_refnos_for_delete(requested_refno, &unit_types).await?;
         crate::bench_probe::note(|| {
             format!(
                 "delete_model_subtree subtree_elements={} generation_roots={}",
@@ -569,6 +620,46 @@ impl AiosDBManager {
         requested_refno: RefnoEnum,
         force: bool,
     ) -> anyhow::Result<OnDemandModelResult> {
+        let can_use_index = !crate::data_interface::task_registry::TaskRegistry::global()
+            .has_running_data_batch()
+            && requested_refno.is_valid()
+            && requested_refno.is_latest();
+        if can_use_index {
+            match crate::data_interface::tree_idx::subtree_with_generation_context_on(
+                &SUL_DB,
+                requested_refno.refno(),
+            )
+            .await
+            {
+                Ok(Some(ctx)) => {
+                    let mut subtree: Vec<RefnoEnum> =
+                        ctx.subtree.into_iter().map(RefnoEnum::from).collect();
+                    subtree.sort_by_key(RefnoEnum::to_string);
+                    if subtree.is_empty() {
+                        return self.ensure_model_generated(requested_refno, force).await;
+                    }
+                    let unit_types = configured_delivery_unit_types();
+                    let roots =
+                        crate::data_interface::generation_root::resolve_generation_roots_from_nodes(
+                            crate::data_interface::helper::ReadVia::Durable,
+                            &subtree,
+                            &ctx.nodes,
+                            &unit_types,
+                        )
+                        .await?
+                        .into_iter()
+                        .map(|(_, root)| root)
+                        .collect();
+                    return self
+                        .ensure_model_scope_generated_from_roots(requested_refno, roots, force)
+                        .await;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    log::warn!("[tree_idx] 范围生成合并取子树与解根失败，改走分步路: {error:#}");
+                }
+            }
+        }
         let subtree =
             crate::data_interface::helper::collect_pe_subtree_refnos_durable(&[requested_refno])
                 .await?
@@ -1810,6 +1901,34 @@ mod tests {
     #[test]
     fn subtree_delete_locks_covered_generation_roots_but_deletes_the_requested_scope() {
         let source = include_str!("on_demand_model.rs");
+        let discover = source
+            .split_once("async fn collect_subtree_and_root_refnos_for_delete(")
+            .expect("delete scope discovery helper must exist")
+            .1
+            .split_once("pub async fn delete_model_subtree(")
+            .expect("delete model subtree service must follow discovery helper")
+            .0;
+        let fused_at = discover
+            .find("subtree_with_generation_context_on(")
+            .expect("delete must try fused tree_idx context first");
+        let collect_at = discover
+            .find("collect_pe_subtree_refnos_durable(&[requested_refno])")
+            .expect("delete fallback must inspect the exact requested subtree for lock coverage");
+        let resolve_at = discover
+            .find("resolve_generation_roots_durable(")
+            .expect("delete fallback must resolve every covered generation root");
+        assert!(
+            fused_at < collect_at && collect_at < resolve_at,
+            "fused tree_idx path must precede fallback subtree/root steps: {discover}"
+        );
+        assert_eq!(
+            discover
+                .matches("collect_pe_subtree_refnos_durable(&[requested_refno])")
+                .count(),
+            1,
+            "the requested subtree is walked once and reused by the cleanup: {discover}"
+        );
+
         let body = source
             .split_once("pub async fn delete_model_subtree(")
             .expect("delete model subtree service must exist")
@@ -1818,12 +1937,9 @@ mod tests {
             .expect("ensure service must follow delete service")
             .0;
 
-        let collect_at = body
-            .find("collect_pe_subtree_refnos_durable(&[requested_refno])")
-            .expect("delete must inspect the exact requested subtree for lock coverage");
-        let resolve_at = body
-            .find("resolve_generation_roots_durable(")
-            .expect("delete must resolve every covered generation root");
+        let discover_at = body
+            .find("collect_subtree_and_root_refnos_for_delete(")
+            .expect("delete must discover subtree and covered roots first");
         let members_at = body.find("deleted_geometry_members_under_via(").expect(
             "children deleted with the request have no pe_owner edge; only anc still finds them",
         );
@@ -1845,19 +1961,11 @@ mod tests {
             .expect("deleted roots leave the process ledger");
 
         assert!(
-            collect_at < resolve_at
-                && resolve_at < members_at
+            discover_at < members_at
                 && members_at < lock_at
                 && lock_at < delete_at
                 && delete_at < forget_at,
             "scope discovery, root locking, and exact deletion must stay ordered; the tombstone drops the anc rows: {body}"
-        );
-        // 请求节点的子树只收一遍（解根之前那一次），清理时接着用；已删成员名下的另外展开再并进来。
-        assert_eq!(
-            body.matches("collect_pe_subtree_refnos_durable(&[requested_refno])")
-                .count(),
-            1,
-            "the requested subtree is walked once and reused by the cleanup: {body}"
         );
         assert!(
             body.contains("let mut cleanup = subtree.clone();")

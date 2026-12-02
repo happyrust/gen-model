@@ -118,6 +118,15 @@ pub(crate) fn normalized_noun(noun: &str) -> String {
     noun.trim().to_ascii_uppercase()
 }
 
+fn normalize_noun_cow(noun: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = noun.trim();
+    if trimmed.bytes().all(|b| !b.is_ascii_lowercase()) {
+        std::borrow::Cow::Borrowed(trimmed)
+    } else {
+        std::borrow::Cow::Owned(trimmed.to_ascii_uppercase())
+    }
+}
+
 /// 快照里登记的 `significant` 原值；`None` 表示这个 noun 不在快照里。
 ///
 /// 与 [`noun_is_significant`] 是两件事：这里的 `Some(false)` 是「core 说不显著」，
@@ -125,7 +134,7 @@ pub(crate) fn normalized_noun(noun: &str) -> String {
 pub fn core_significant_bit(noun: &str) -> Option<bool> {
     core_noun_granularity()
         .significant
-        .get(&normalized_noun(noun))
+        .get(normalize_noun_cow(noun).as_ref())
         .copied()
 }
 
@@ -207,21 +216,21 @@ pub struct GenerationRoot {
 }
 
 pub fn is_coarse_hierarchy_noun(noun: &str) -> bool {
-    let noun = noun.trim().to_ascii_uppercase();
-    COARSE_HIERARCHY_NOUNS.contains(&noun.as_str())
+    let noun = normalize_noun_cow(noun);
+    COARSE_HIERARCHY_NOUNS.contains(&noun.as_ref())
 }
 
 pub fn is_delivery_unit_noun(noun: &str, unit_types: &[String]) -> bool {
-    let noun = noun.trim().to_ascii_uppercase();
-    if NON_DELIVERY_UNIT_NOUNS.contains(&noun.as_str()) {
+    let noun = normalize_noun_cow(noun);
+    if NON_DELIVERY_UNIT_NOUNS.contains(&noun.as_ref()) {
         return false;
     }
-    unit_types.iter().any(|candidate| candidate == &noun)
+    unit_types.iter().any(|candidate| candidate == noun.as_ref())
 }
 
 fn is_component_only_noun(noun: &str) -> bool {
-    let noun = noun.trim().to_ascii_uppercase();
-    NON_DELIVERY_UNIT_NOUNS.contains(&noun.as_str())
+    let noun = normalize_noun_cow(noun);
+    NON_DELIVERY_UNIT_NOUNS.contains(&noun.as_ref())
 }
 
 /// Append trimmed, upper-cased, de-duplicated nouns to `out`.
@@ -556,34 +565,122 @@ async fn resolve_generation_roots_with_targets_via(
     Ok(roots)
 }
 
-async fn resolve_generation_roots_from_tree_idx(
+fn resolve_element_generation_root_from_nodes<'a>(
+    start: RefU64,
+    nodes: &'a HashMap<RefU64, (Option<RefU64>, String)>,
+    unit_types: &[String],
+    chain: &mut Vec<(RefU64, &'a str)>,
+) -> Option<(RefU64, &'a str, GenerationRootKind)> {
+    chain.clear();
+    let mut current = start;
+    for _ in 0..MAX_ANCESTOR_DEPTH {
+        if chain.iter().any(|(visited, _)| *visited == current) {
+            return None;
+        }
+        let Some((owner, noun)) = nodes.get(&current) else {
+            break;
+        };
+        let owner = owner.filter(|&o| o != current);
+        let stop = owner.is_none() || is_coarse_hierarchy_noun(noun);
+        chain.push((current, noun.as_str()));
+        if stop {
+            break;
+        }
+        current = owner.expect("checked above");
+    }
+
+    if let Some(&(root, noun)) = chain
+        .iter()
+        .find(|(_, noun)| is_delivery_unit_noun(noun, unit_types))
+    {
+        return Some((root, noun, GenerationRootKind::DeliveryUnit));
+    }
+
+    let &(self_refno, self_noun) = chain.first()?;
+    if significant_point_container_is_its_own_root(self_noun, core_significant_bit) {
+        return Some((self_refno, self_noun, GenerationRootKind::Normal));
+    }
+    if is_coarse_hierarchy_noun(self_noun) {
+        return None;
+    }
+
+    for &(owner_refno, owner_noun) in chain.iter().skip(1) {
+        if is_loop_container_noun(owner_noun) || is_component_only_noun(owner_noun) {
+            continue;
+        }
+        if is_coarse_hierarchy_noun(owner_noun) {
+            return (!is_loop_container_noun(self_noun)).then_some((
+                self_refno,
+                self_noun,
+                GenerationRootKind::Normal,
+            ));
+        }
+        return Some((owner_refno, owner_noun, GenerationRootKind::Normal));
+    }
+
+    (!is_loop_container_noun(self_noun)).then_some((
+        self_refno,
+        self_noun,
+        GenerationRootKind::Normal,
+    ))
+}
+
+/// 仅解出覆盖 `refnos` 的去重后生成根 `RefnoEnum`（保首次出现序），不回读 `pe.name`。
+pub(crate) fn resolve_generation_root_refnos_from_nodes(
+    refnos: &[RefnoEnum],
+    nodes: &HashMap<RefU64, (Option<RefU64>, String)>,
+    unit_types: &[String],
+) -> Vec<RefnoEnum> {
+    let mut chain = Vec::with_capacity(MAX_ANCESTOR_DEPTH);
+    let mut seen = HashSet::new();
+    let mut roots = Vec::new();
+    for &refno in refnos {
+        if let Some((root, _, _)) = resolve_element_generation_root_from_nodes(
+            refno.refno(),
+            nodes,
+            unit_types,
+            &mut chain,
+        ) {
+            if seen.insert(root) {
+                roots.push(RefnoEnum::from(root));
+            }
+        }
+    }
+    roots
+}
+
+/// 用已构造好的 `(owner, noun)` 图批量解生成根并仅对唯一根回读 `pe.name`。
+pub(crate) async fn resolve_generation_roots_from_nodes(
     via: ReadVia<'_>,
     refnos: &[RefnoEnum],
+    nodes: &HashMap<RefU64, (Option<RefU64>, String)>,
     unit_types: &[String],
-) -> anyhow::Result<Option<Vec<(RefnoEnum, GenerationRoot)>>> {
-    let Some(index_nodes) =
-        super::tree_idx::resolve_nodes_for_generation_roots_on(via.connection(), refnos).await?
-    else {
-        return Ok(None);
-    };
+) -> anyhow::Result<Vec<(RefnoEnum, GenerationRoot)>> {
+    let mut chain = Vec::with_capacity(MAX_ANCESTOR_DEPTH);
     let mut resolved = Vec::with_capacity(refnos.len());
     let mut root_keys_set = HashSet::new();
     for &refno in refnos {
-        if let Some(root) = resolve_element_generation_root(refno, unit_types, |candidate| {
-            index_nodes
-                .get(&candidate.refno())
-                .map(|(owner, noun)| GenerationNode {
-                    owner: owner.map(RefnoEnum::from),
-                    noun: noun.clone(),
+        if let Some((root_u64, noun, kind)) = resolve_element_generation_root_from_nodes(
+            refno.refno(),
+            nodes,
+            unit_types,
+            &mut chain,
+        ) {
+            let root = RefnoEnum::from(root_u64);
+            root_keys_set.insert(root);
+            resolved.push((
+                refno,
+                GenerationRoot {
+                    root,
+                    noun: normalized_noun(noun),
                     name: String::new(),
-                })
-        }) {
-            root_keys_set.insert(root.root);
-            resolved.push((refno, root));
+                    kind,
+                },
+            ));
         }
     }
     if resolved.is_empty() {
-        return Ok(Some(resolved));
+        return Ok(resolved);
     }
 
     let mut unique_roots: Vec<RefnoEnum> = root_keys_set.into_iter().collect();
@@ -617,6 +714,20 @@ async fn resolve_generation_roots_from_tree_idx(
             root.name = name.clone();
         }
     }
+    Ok(resolved)
+}
+
+async fn resolve_generation_roots_from_tree_idx(
+    via: ReadVia<'_>,
+    refnos: &[RefnoEnum],
+    unit_types: &[String],
+) -> anyhow::Result<Option<Vec<(RefnoEnum, GenerationRoot)>>> {
+    let Some(index_nodes) =
+        super::tree_idx::resolve_nodes_for_generation_roots_on(via.connection(), refnos).await?
+    else {
+        return Ok(None);
+    };
+    let resolved = resolve_generation_roots_from_nodes(via, refnos, &index_nodes, unit_types).await?;
     Ok(Some(resolved))
 }
 
@@ -2796,5 +2907,102 @@ mod tests {
                 .iter()
                 .any(|(target, root)| *target == r(2001) && root.root == r(2000) && root.name == "/EQ-0")
         );
+    }
+
+    #[tokio::test]
+    async fn zero_clone_nodes_resolver_matches_pe_walk_across_mdu_loop_component_and_coarse() {
+        let db = mem_db().await;
+        let world = r(0);
+        let site = r(1);
+        let zone = r(2);
+        let equi = r(10);
+        let eq_box = r(11);
+        let bran = r(20);
+        let ftub = r(21);
+        let gensec = r(30);
+        let spine = r(31);
+        let point_node = r(32);
+        let frmw = r(40);
+        let pane = r(41);
+        let ploo = r(42);
+        let pave = r(43);
+
+        let sql = [
+            pe_row(world, RefnoEnum::default(), "WORL", "/W"),
+            pe_row(site, world, "SITE", "/S"),
+            pe_row(zone, site, "ZONE", "/Z"),
+            pe_row(equi, zone, "EQUI", "/EQ"),
+            pe_row(eq_box, equi, "BOX", "/B"),
+            pe_row(bran, zone, "BRAN", "/BR"),
+            pe_row(ftub, bran, "FTUB", "/FT"),
+            pe_row(gensec, zone, "GENSEC", "/GS"),
+            pe_row(spine, gensec, "SPINE", "/SP"),
+            pe_row(point_node, spine, "POINSP", "/PT"),
+            pe_row(frmw, zone, "FRMW", "/FW"),
+            pe_row(pane, frmw, "PANE", "/PN"),
+            pe_row(ploo, pane, "PLOO", "/PL"),
+            pe_row(pave, ploo, "PAVE", "/PV"),
+        ]
+        .join("");
+        db.query(sql).await.unwrap().check().unwrap();
+        db.query(
+            "UPSERT dbnum_watermark:7997 SET dbnum = 7997, db_type = 'DESI', applied_sesno = 5, sesno = 5;",
+        )
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+        assert!(matches!(
+            crate::data_interface::tree_idx::reconcile_dbnum_on(&db, 7997)
+                .await
+                .unwrap(),
+            crate::data_interface::tree_idx::Reconciled::Done(_)
+        ));
+
+        let ctx = crate::data_interface::tree_idx::subtree_with_generation_context_on(&db, site.refno())
+            .await
+            .unwrap()
+            .expect("site tree_idx context");
+        let mut refnos: Vec<RefnoEnum> = ctx.subtree.iter().copied().map(RefnoEnum::from).collect();
+        refnos.sort_by_cached_key(RefnoEnum::to_string);
+
+        let unit_types = owned(DEFAULT_DELIVERY_UNIT_TYPES);
+        let mut expected_roots = Vec::new();
+        let mut expected_seen = HashSet::new();
+        for &refno in &refnos {
+            if let Some(root) = resolve_element_generation_root(refno, &unit_types, |candidate| {
+                ctx.nodes
+                    .get(&candidate.refno())
+                    .map(|(owner, noun)| GenerationNode {
+                        owner: owner.map(RefnoEnum::from),
+                        noun: noun.clone(),
+                        name: String::new(),
+                    })
+            }) {
+                if expected_seen.insert(root.root) {
+                    expected_roots.push(root.root);
+                }
+            }
+        }
+
+        let fast_roots = resolve_generation_root_refnos_from_nodes(&refnos, &ctx.nodes, &unit_types);
+        assert_eq!(fast_roots, expected_roots);
+
+        let with_names = resolve_generation_roots_from_nodes(
+            ReadVia::Connection(&db),
+            &refnos,
+            &ctx.nodes,
+            &unit_types,
+        )
+        .await
+        .unwrap();
+        let mut with_names_dedup = Vec::new();
+        let mut seen = HashSet::new();
+        for (_, root) in with_names {
+            if seen.insert(root.root) {
+                with_names_dedup.push(root.root);
+            }
+        }
+        assert_eq!(with_names_dedup, expected_roots);
     }
 }

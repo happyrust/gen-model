@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     L2 回放（tests/increment_replay）的唯一跑法入口：独立 CARGO_TARGET_DIR、单线程、日志落盘、四类异常判定。
 
@@ -215,7 +215,7 @@ Write-Host "  跑前既有 aios-database / surreal 进程：$($procLines.Count) 
 foreach ($line in $procLines) { Write-Host $line -ForegroundColor DarkGray }
 
 # ---------------------------------------------------------------- 3. 影子根
-$shadowReady = Test-Path -LiteralPath (Join-Path $ShadowRoot 'AvevaMarineSample') -PathType Container
+$shadowReady = (Test-Path -LiteralPath (Join-Path $ShadowRoot 'AvevaMarineSample') -PathType Container) -and (Test-Path -LiteralPath (Join-Path $ShadowRoot 'AvevaMarineSample\ams000\amssys') -PathType Leaf)
 if (-not $shadowReady) {
     Write-Host "  影子根不存在或不完整，将先造：$ShadowRoot（New-ShadowProjectRoot.ps1，幂等；Target 须与 D:\AVEVA\Projects\E3D3.1 同卷）" -ForegroundColor Yellow
 }
@@ -226,12 +226,10 @@ if ($DryRun) {
 }
 
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-if (-not $shadowReady) {
-    & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'New-ShadowProjectRoot.ps1') -Target $ShadowRoot
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "造影子根失败（exit=$LASTEXITCODE）：$ShadowRoot" -ForegroundColor Red
-        exit 3
-    }
+& pwsh -NoProfile -File (Join-Path $PSScriptRoot 'New-ShadowProjectRoot.ps1') -Target $ShadowRoot
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "造影子根失败（exit=$LASTEXITCODE）：$ShadowRoot" -ForegroundColor Red
+    exit 3
 }
 
 # ---------------------------------------------------------------- 4. 跑
