@@ -33,9 +33,10 @@
 //!
 //! 第一步不让索引行跟着元素事务写。一个库的水位行每被写一次（[`note_watermark_written`]），后台对账任务就看它一眼：
 //! 索引没对到当前的数据水位 `applied_sesno`，就按这个库的 `pe` 行重算一遍、只落差异（[`reconcile_dbnum_on`]），
-//! 再把「对到哪个水位」记进 `tree_idx_state:{dbnum}`。读的人先问 [`ready_on`]：
+//! 再把「对到哪个水位」记进 `tree_idx_state:{dbnum}`。一个库对齐了（`aligned_on`）=
+//! 状态行在、它的 `sesno` 等于库上的 `applied_sesno`、这个库此刻没有任务在写。读的人先问 [`ready_on`]：
 //!
-//! - 状态行在、它的 `sesno` 等于库上的 `applied_sesno`、这个库此刻没有任务在写，才用索引；
+//! - **全部设计库**都对齐了，才用索引（下一节说为什么不能只看要读的那一个库）；
 //! - 否则照旧沿 `pe_owner` 走。结果不会错，只是慢。
 //!
 //! 状态行在四处作废：写数据面的任务开工时（`write_state::render_mark_writing`，第一笔写库之前）、整库清除时
@@ -46,7 +47,25 @@
 //! 状态行还记着键是按哪一版规则算的（[`LAYOUT`]）。版本不是现在这一版的状态行当它不在：索引行是旧规则写的，
 //! 后台对账会按现在的规则重对一遍。
 //!
+//! 读的人守同一条纪律（[`subtree_on`]）：读之前、读之后各拍一张全部设计库的状态（`Footing`），两张一样才算数。
+//! 大子树是分几句读回来的，中间有任务开工清了索引行、或者对账重写过，读到的就是半截，这样的一遍交回老路。
+//!
 //! 只给设计库（`DESI`）建：目录库的元素会被别的库的依赖闭包带进来、版本前移，不经过它自己的水位，口径要另定。
+//!
+//! # 为什么要全部设计库一起看
+//!
+//! 属主可以跨库：库 B 的元素挂在库 A 的节点底下（`mdb_memory_store` 的骨架就按这个形态设计：`/ALL` 的 SITE 在设计库、
+//! WORL 在另一个库）。
+//! 键的第一段是元素自己的库号，B 的这些元素落不到 A 那个节点的前缀底下，所以 B 整库不建索引（`IndexRows::foreign_owners`）。
+//! 可只停 B 不够：A 自己的索引是好的，按前缀取 A 那个节点的子树却会漏掉 B 的元素，沿 `pe_owner` 走不会漏。
+//! 用索引取出来的子树是拿去删模型的，少一个节点就留下一批旧行。
+//!
+//! 所以读的人不只看要读的那个库：只要有一个设计库没对齐（在写、还没对到水位、或者像 B 这样建不了），
+//! 全部设计库的索引都不用。全部对齐说明没有一个设计库的元素挂在别的库底下，每棵子树都在自己库的前缀里。
+//! 代价：一个设计库的数据窗口到它对完账之间，别的设计库也走老路；有跨库属主的工程索引一直用不上，
+//! 要用上得让键跟着属主链跨库，那是以后的事。
+//!
+//! 这条只管设计库之间。不是设计库的库不扫，它的元素要是挂在设计库的节点底下，这里发现不了。
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
@@ -139,7 +158,8 @@ pub(crate) struct Element {
 pub(crate) struct IndexRows {
     pub rows: HashMap<Vec<i64>, IndexRow>,
     /// 属主在别的库里的元素，记它们的属主。有它们的库不建索引：别的库的节点底下挂着这个库的元素，
-    /// 按键的前缀取那个节点的子树会漏掉它们。
+    /// 按键的前缀取那个节点的子树会漏掉它们。这个库没有状态行，读的人就连别的设计库的索引也不用
+    /// （模块文档「为什么要全部设计库一起看」）。
     pub foreign_owners: Vec<RefU64>,
     /// 没删的顶层 WORL 不止一个时，除 refno 最小的那个以外的几个。它们的键都是 `[dbnum]`，只有最小的那个有行。
     /// 有它们的库不建索引。
@@ -506,6 +526,11 @@ impl Standing {
         }))
     }
 
+    /// 数据已入库的设计库：库里有它的层级，索引该有。
+    fn is_design_with_data(&self) -> bool {
+        self.db_type.eq_ignore_ascii_case("DESI") && self.applied_sesno > 0
+    }
+
     /// 不建索引的理由；`None` = 该建。
     fn not_indexable(&self) -> Option<&'static str> {
         if !self.db_type.eq_ignore_ascii_case("DESI") {
@@ -520,8 +545,9 @@ impl Standing {
     }
 }
 
-/// 这个库的索引现在能不能用（模块文档「索引什么时候能用」）。
-pub(crate) async fn ready_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<bool> {
+/// 这个库自己的索引对齐了没有：状态行在、对到的水位等于库上的数据水位、此刻没有任务在写这个库。
+/// 后台对账拿它决定要不要重对。读的人不能只凭它用索引，要问 [`ready_on`]。
+async fn aligned_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<bool> {
     let Some(state) = state_on(db, dbnum).await? else {
         return Ok(false);
     };
@@ -529,6 +555,93 @@ pub(crate) async fn ready_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<bo
         return Ok(false);
     };
     Ok(standing.not_indexable().is_none() && state.sesno == standing.applied_sesno)
+}
+
+/// 全部设计库的索引此刻的样子，读索引的人前后各拍一张（模块文档「索引什么时候能用」）。
+///
+/// 拍得出来 = 每个数据已入库的设计库都对齐了。两张相等 = 中间没有任务在任何一个设计库上开过工，
+/// 也没有哪个库的索引被重新对过：任务开工会改写入标记的开工时刻，对账写回状态行会改 `built_at`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Footing {
+    /// 每个设计库一格，按 dbnum 升序：库号、写入情况、状态行写回的时刻。
+    libraries: Vec<(u32, Standing, String)>,
+}
+
+#[derive(Deserialize)]
+struct StampedState {
+    dbnum: u32,
+    sesno: i32,
+    #[serde(default)]
+    built_at: Option<String>,
+}
+
+impl Footing {
+    /// 有一个设计库没对齐就回 `None`。三句读完（水位表、写入标记表、状态表），不逐库点读。
+    async fn read_on(db: &Surreal<Any>) -> anyhow::Result<Option<Self>> {
+        let watermarks = DbnumState::list_registered_on(db).await?;
+        let markers = super::write_state::load_all_on(db)
+            .await?
+            .into_iter()
+            .map(|marker| (marker.dbnum, marker))
+            .collect::<HashMap<_, _>>();
+        // `type::string(NONE)` 在这个 fork 上直接报错，逐格判（`write_state::TIME_COLUMNS` 同理）。
+        let states = db
+            .query(format!(
+                "SELECT dbnum, sesno, IF built_at = NONE THEN NONE ELSE type::string(built_at) END \
+                 AS built_at FROM {STATE_TABLE} WHERE layout = {LAYOUT};"
+            ))
+            .await
+            .context("读全部索引状态没送达")?
+            .check()
+            .context("读全部索引状态失败")?
+            .take::<Vec<StampedState>>(0)
+            .context("解全部索引状态失败")?
+            .into_iter()
+            .map(|state| (state.dbnum, state))
+            .collect::<HashMap<_, _>>();
+        let mut libraries = Vec::new();
+        for watermark in watermarks {
+            let marker = markers.get(&watermark.dbnum);
+            let standing = Standing {
+                applied_sesno: watermark.applied_sesno,
+                db_type: watermark.db_type,
+                writing: marker.is_some_and(|marker| marker.is_writing()),
+                task_started_at: marker.and_then(|marker| marker.started_at.clone()),
+            };
+            // 不是设计库、数据还没入库：库里没有它的层级，不在这张图里。
+            if !standing.is_design_with_data() {
+                continue;
+            }
+            if standing.writing {
+                return Ok(None);
+            }
+            let Some(state) = states.get(&watermark.dbnum) else {
+                return Ok(None);
+            };
+            if state.sesno != standing.applied_sesno {
+                return Ok(None);
+            }
+            libraries.push((
+                watermark.dbnum,
+                standing,
+                state.built_at.clone().unwrap_or_default(),
+            ));
+        }
+        libraries.sort_by_key(|(dbnum, ..)| *dbnum);
+        Ok(Some(Self { libraries }))
+    }
+
+    fn covers(&self, dbnum: u32) -> bool {
+        self.libraries.iter().any(|(known, ..)| *known == dbnum)
+    }
+}
+
+/// 这个库的索引现在能不能用（模块文档「索引什么时候能用」「为什么要全部设计库一起看」）：
+/// 全部设计库都对齐了，而且这个库是其中之一。
+pub(crate) async fn ready_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<bool> {
+    Ok(Footing::read_on(db)
+        .await?
+        .is_some_and(|footing| footing.covers(dbnum)))
 }
 
 /// 一次对账做了什么。
@@ -586,7 +699,8 @@ pub(crate) async fn reconcile_dbnum_on(
     let Some(elements) = elements_on(db, dbnum).await? else {
         run(db, render_retire_state(dbnum), "作废索引状态").await?;
         log::warn!(
-            "[tree_idx] dbnum={dbnum} 有 pe 行的 dbnum 列与它的 id 对不上，按主键圈不全，这个库不建索引"
+            "[tree_idx] dbnum={dbnum} 有 pe 行的 dbnum 列与它的 id 对不上，按主键圈不全，这个库不建索引；\
+             别的设计库的索引也因此不用，取子树照旧沿 pe_owner 走"
         );
         return Ok(Reconciled::Skipped("有 pe 行的 dbnum 列与它的 id 对不上"));
     };
@@ -595,7 +709,8 @@ pub(crate) async fn reconcile_dbnum_on(
     if let Some(owner) = desired.foreign_owners.first() {
         run(db, render_retire_state(dbnum), "作废索引状态").await?;
         log::warn!(
-            "[tree_idx] dbnum={dbnum} 有 {} 个元素的属主在别的库里（例如 {owner}），这个库不建索引",
+            "[tree_idx] dbnum={dbnum} 有 {} 个元素的属主在别的库里（例如 {owner}），这个库不建索引；\
+             别的设计库的索引也因此不用，取子树照旧沿 pe_owner 走",
             desired.foreign_owners.len()
         );
         return Ok(Reconciled::Skipped("这个库有元素的属主在别的库里"));
@@ -603,7 +718,8 @@ pub(crate) async fn reconcile_dbnum_on(
     if let Some(world) = desired.extra_worlds.first() {
         run(db, render_retire_state(dbnum), "作废索引状态").await?;
         log::warn!(
-            "[tree_idx] dbnum={dbnum} 有不止一个 WORL（多出来的例如 {world}），它们的键都是 [{dbnum}]，这个库不建索引"
+            "[tree_idx] dbnum={dbnum} 有不止一个 WORL（多出来的例如 {world}），它们的键都是 [{dbnum}]，这个库不建索引；\
+             别的设计库的索引也因此不用，取子树照旧沿 pe_owner 走"
         );
         return Ok(Reconciled::Skipped("这个库有不止一个 WORL"));
     }
@@ -736,8 +852,8 @@ pub(crate) async fn path_on(db: &Surreal<Any>, refno: RefU64) -> anyhow::Result<
     Ok(Some(path))
 }
 
-/// `root` 连同它的全部子孙，走索引。这个库的索引现在不能用、或者索引里没有 `root` 这一行，回 `None`，
-/// 调用方照旧沿 `pe_owner` 走。顺序是库的键序，不是成员序。
+/// `root` 连同它的全部子孙，走索引。索引现在不能用（[`ready_on`]）、读的中途索引动过、或者索引里没有 `root`
+/// 这一行，回 `None`，调用方照旧沿 `pe_owner` 走。顺序是库的键序，不是成员序。
 ///
 /// `root` 是这个库的 WORL 时它的键是 `[dbnum]`，那一段区间是整个库，要把不在它底下的元素剔掉
 /// （[`world_targets_paged_on`]）。
@@ -748,9 +864,12 @@ pub(crate) async fn subtree_on(
     let Some(dbnum) = super::refno_route::refno_dbnum(root) else {
         return Ok(None);
     };
-    if !ready_on(db, dbnum).await? {
+    let Some(before) = Footing::read_on(db)
+        .await?
+        .filter(|footing| footing.covers(dbnum))
+    else {
         return Ok(None);
-    }
+    };
     let Some(path) = path_on(db, root).await? else {
         return Ok(None);
     };
@@ -764,6 +883,10 @@ pub(crate) async fn subtree_on(
         .into_iter()
         .filter_map(latest_refno)
         .collect::<Vec<_>>();
+    // 读完再拍一张：和读之前不一样，就是中途有任务开过工或者对过账，读到的可能是半截。
+    if Footing::read_on(db).await?.as_ref() != Some(&before) {
+        return Ok(None);
+    }
     // 索引里连 `root` 自己都没有：它是墓碑行，或者键算得与建索引时不一样。不猜，交回老路。
     Ok(subtree.contains(&root).then_some(subtree))
 }
@@ -1001,7 +1124,8 @@ async fn reconcile_if_stale(dbnum: u32) {
         if !watermark.db_type.eq_ignore_ascii_case("DESI") || watermark.applied_sesno <= 0 {
             return Ok(None);
         }
-        if ready_on(&SUL_DB, dbnum).await? {
+        // 只看这个库自己：别的库没对齐不是重对这个库的理由。
+        if aligned_on(&SUL_DB, dbnum).await? {
             return Ok(None);
         }
         reconcile_dbnum_on(&SUL_DB, dbnum).await.map(Some)
@@ -1062,6 +1186,14 @@ mod tests {
     /// dbnum 7997 第 `extent` 个 extent 上的元素（`CONTEXT.md`「RefNo 库归属」：库号在 `word0` 的低 13 位）。
     fn at(extent: u32, ref1: u32) -> RefU64 {
         RefU64::from_two_nums(DB | (extent << 13), ref1)
+    }
+
+    /// 另一个设计库。
+    const OTHER: u32 = 7000;
+
+    /// dbnum 7000 第一个 extent 上的元素。
+    fn other(ref1: u32) -> RefU64 {
+        RefU64::from_two_nums(OTHER | (1 << 13), ref1)
     }
 
     fn element(refno: RefU64, owner: Option<RefU64>, noun: &str) -> Element {
@@ -1239,8 +1371,12 @@ mod tests {
     }
 
     fn pe_row(refno: RefU64, owner: Option<RefU64>, noun: &str) -> String {
+        pe_row_in(DB, refno, owner, noun)
+    }
+
+    fn pe_row_in(dbnum: u32, refno: RefU64, owner: Option<RefU64>, noun: &str) -> String {
         format!(
-            "CREATE {} SET dbnum = {DB}, noun = '{noun}', owner = {}, deleted = false;",
+            "CREATE {} SET dbnum = {dbnum}, noun = '{noun}', owner = {}, deleted = false;",
             refno.to_pe_key(),
             owner.map_or_else(|| "NONE".to_owned(), |owner| owner.to_pe_key()),
         )
@@ -1255,10 +1391,14 @@ mod tests {
     }
 
     async fn watermark(db: &Surreal<Any>, db_type: &str, sesno: i32) {
+        watermark_of(db, DB, db_type, sesno).await;
+    }
+
+    async fn watermark_of(db: &Surreal<Any>, dbnum: u32, db_type: &str, sesno: i32) {
         seed(
             db,
             format!(
-                "UPSERT dbnum_watermark:{DB} SET dbnum = {DB}, db_type = '{db_type}', \
+                "UPSERT dbnum_watermark:{dbnum} SET dbnum = {dbnum}, db_type = '{db_type}', \
                  applied_sesno = {sesno}, sesno = {sesno};"
             ),
         )
@@ -1266,9 +1406,13 @@ mod tests {
     }
 
     async fn done(db: &Surreal<Any>) -> ReconcileReport {
-        match reconcile_dbnum_on(db, DB).await.unwrap() {
+        done_of(db, DB).await
+    }
+
+    async fn done_of(db: &Surreal<Any>, dbnum: u32) -> ReconcileReport {
+        match reconcile_dbnum_on(db, dbnum).await.unwrap() {
             Reconciled::Done(report) => report,
-            Reconciled::Skipped(reason) => panic!("没对账：{reason}"),
+            Reconciled::Skipped(reason) => panic!("dbnum={dbnum} 没对账：{reason}"),
         }
     }
 
@@ -1620,6 +1764,148 @@ mod tests {
         assert!(!ready_on(&db, DB).await.unwrap());
     }
 
+    /// 只要有一个设计库没对齐，全部设计库的索引都不用：刚入库还没对账的、有任务在写的（哪怕只写模型）、
+    /// 有元素挂在别的库的节点底下因而建不了的。最后一种是这条规矩的来由：被挂的那个库自己的索引是对齐的，
+    /// 按前缀取那个节点的子树却漏了挂在底下的元素。不是设计库的不算数。
+    #[tokio::test]
+    async fn one_design_library_out_of_step_takes_every_index_out_of_use() {
+        let db = database().await;
+        let (world, site) = (at(1, 0), at(2, 10));
+        let (other_world, other_site, hanging) = (other(0), other(10), other(20));
+        seed(
+            &db,
+            [
+                pe_row(world, None, "WORL"),
+                pe_row(site, Some(world), "SITE"),
+                pe_row_in(OTHER, other_world, None, "WORL"),
+                pe_row_in(OTHER, other_site, Some(other_world), "SITE"),
+            ]
+            .join("\n"),
+        )
+        .await;
+        watermark(&db, "DESI", 5).await;
+        done(&db).await;
+        assert!(ready_on(&db, DB).await.unwrap(), "有数据的设计库只有这一个");
+
+        // 第二个设计库的数据入库了，还没对账。
+        watermark_of(&db, OTHER, "DESI", 3).await;
+        assert!(!ready_on(&db, DB).await.unwrap());
+        assert_eq!(subtree(&db, site).await, None);
+        assert!(
+            aligned_on(&db, DB).await.unwrap(),
+            "这个库自己是对齐的，后台不为它重对"
+        );
+        done_of(&db, OTHER).await;
+        assert!(ready_on(&db, DB).await.unwrap());
+        assert!(ready_on(&db, OTHER).await.unwrap());
+        assert_eq!(subtree(&db, site).await, set([site]));
+        assert_eq!(
+            subtree(&db, other_world).await,
+            set([other_world, other_site])
+        );
+
+        // 第二个库有任务在写。
+        seed(
+            &db,
+            write_state::render_mark_writing(OTHER, 3, 3, WriteIntent::ModelOnly),
+        )
+        .await;
+        assert!(!ready_on(&db, DB).await.unwrap());
+        assert_eq!(subtree(&db, site).await, None);
+        seed(&db, write_state::render_mark_finished(OTHER)).await;
+        assert!(ready_on(&db, DB).await.unwrap());
+
+        // 第二个库多了一个元素，挂在这个库的 SITE 底下。
+        seed(&db, pe_row_in(OTHER, hanging, Some(site), "ZONE")).await;
+        watermark_of(&db, OTHER, "DESI", 4).await;
+        assert_eq!(
+            reconcile_dbnum_on(&db, OTHER).await.unwrap(),
+            Reconciled::Skipped("这个库有元素的属主在别的库里")
+        );
+        assert!(aligned_on(&db, DB).await.unwrap());
+        assert_eq!(
+            existing_on(&db, DB).await.unwrap().len(),
+            2,
+            "这个库的索引行一行没变，里面没有挂在 SITE 底下的那个元素"
+        );
+        assert!(!ready_on(&db, DB).await.unwrap());
+        assert_eq!(subtree(&db, site).await, None, "交回老路，沿边走不会漏");
+
+        // 那个元素没了，第二个库重新对上：恢复。
+        seed(&db, format!("DELETE {};", hanging.to_pe_key())).await;
+        done_of(&db, OTHER).await;
+        assert!(ready_on(&db, DB).await.unwrap());
+
+        // 目录库有数据、没有索引：不碍事，它自己也不算能用。
+        watermark_of(&db, 5052, "CATA", 9).await;
+        assert!(ready_on(&db, DB).await.unwrap());
+        assert!(!ready_on(&db, 5052).await.unwrap());
+        assert_eq!(subtree(&db, site).await, set([site]));
+    }
+
+    /// 读的人前后各拍一张全部设计库的状态。中间有任务开过工、或者索引被重新对过，两张就不一样，
+    /// 哪怕水位和行数都和原来相同。
+    #[tokio::test]
+    async fn the_footing_changes_whenever_a_task_starts_or_the_index_is_rebuilt() {
+        let db = database().await;
+        let (world, site) = (at(1, 0), at(2, 10));
+        seed(
+            &db,
+            [
+                pe_row(world, None, "WORL"),
+                pe_row(site, Some(world), "SITE"),
+            ]
+            .join("\n"),
+        )
+        .await;
+        assert_eq!(
+            Footing::read_on(&db).await.unwrap(),
+            Some(Footing {
+                libraries: Vec::new()
+            }),
+            "一个有数据的设计库都没有：拍得出来，但哪个库都不在里面"
+        );
+        assert!(!ready_on(&db, DB).await.unwrap());
+
+        watermark(&db, "DESI", 5).await;
+        assert_eq!(Footing::read_on(&db).await.unwrap(), None, "还没对账");
+        done(&db).await;
+        let first = Footing::read_on(&db).await.unwrap().expect("对齐了");
+        assert!(first.covers(DB) && !first.covers(OTHER));
+        assert_eq!(
+            Footing::read_on(&db).await.unwrap().as_ref(),
+            Some(&first),
+            "什么都没发生，两张一样"
+        );
+
+        // 只写模型的任务开工又收尾：水位和状态行都没动，开工时刻变了。
+        seed(
+            &db,
+            write_state::render_mark_writing(DB, 5, 5, WriteIntent::ModelOnly),
+        )
+        .await;
+        assert_eq!(Footing::read_on(&db).await.unwrap(), None);
+        seed(&db, write_state::render_mark_finished(DB)).await;
+        let second = Footing::read_on(&db).await.unwrap().expect("收尾后又对齐");
+        assert_ne!(second, first);
+
+        // 写数据面的任务开工、没推进水位就收尾、重新对账：水位和行数都和原来一样，状态行是新写的。
+        seed(
+            &db,
+            write_state::render_mark_writing(DB, 5, 6, WriteIntent::ApplyWindow),
+        )
+        .await;
+        seed(&db, write_state::render_mark_finished(DB)).await;
+        assert_eq!(Footing::read_on(&db).await.unwrap(), None);
+        done(&db).await;
+        let third = Footing::read_on(&db).await.unwrap().expect("重新对过");
+        assert_ne!(third, second);
+        assert_eq!(
+            state_on(&db, DB).await.unwrap(),
+            Some(IndexState { sesno: 5, rows: 2 })
+        );
+    }
+
     fn owner_edge(owner: RefU64, slot: usize, child: RefU64) -> String {
         format!(
             "INSERT RELATION INTO pe_owner [{{ id: pe_owner:[{owner}, {slot}], in: {child}, out: {owner} }}];",
@@ -1761,6 +2047,23 @@ mod tests {
         .await;
         assert!(!sql_ready(&db).await);
         assert!(!ready_on(&db, DB).await.unwrap());
+        seed(&db, write_state::render_mark_finished(DB)).await;
+        assert!(sql_ready(&db).await);
+        assert!(ready_on(&db, DB).await.unwrap());
+
+        // 别的设计库没对齐：两边都说不能用，库函数退回沿 pe_owner 走（上面拆掉了 equi 的边，所以走不到它）。
+        watermark_of(&db, OTHER, "DESI", 3).await;
+        assert!(!sql_ready(&db).await);
+        assert!(!ready_on(&db, DB).await.unwrap());
+        assert_eq!(
+            sql_subtree(&db, site).await,
+            [site, zone, pipe].into_iter().collect::<HashSet<_>>()
+        );
+        // 目录库有数据不算数。
+        watermark_of(&db, OTHER, "CATA", 3).await;
+        assert!(sql_ready(&db).await);
+        assert!(ready_on(&db, DB).await.unwrap());
+        assert_eq!(sql_subtree(&db, site).await, under_site);
     }
 
     /// WORL 的键是 `[dbnum]`，那一段是整个库。取它的子树时，和它并排的元素（库的元数据元素和它们底下的、属主那一行
