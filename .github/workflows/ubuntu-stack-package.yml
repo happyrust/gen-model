@@ -1,7 +1,8 @@
 name: Ubuntu Stack Package
 
-# 在 Ubuntu 24.04 runner 上完整构建并打包「Ubuntu 监控部署离线包」：
+# 在 Ubuntu 24.04 runner 上完整构建并打包「Ubuntu 四件套监控部署离线包」：
 #   - 后端 bin/aios-database（含最新几何/增量/z-fighting #369/#407 修复）
+#   - 元数据与提资服务 bin/rs-server + rs-server/{resource,assets,web}
 #   - 监控面板代理 deploy-dash-agent（含内嵌 Vue 监控面板与 Linux stack.sh / flock / winsys_unix 适配）
 #   - 前端 www/（plant3d-web main 最新构建）与 web/（plant-ui web/public）
 #   - SurrealDB 2.1.4 自研 fork（取自 surreal-linux-x64-fork 制品）、nginx、jq 1.8.2、stack.sh
@@ -14,6 +15,11 @@ on:
         description: '五个 vendor 仓统一使用的分支或提交'
         required: false
         default: 'main'
+        type: string
+      rs_server_ref:
+        description: 'rs-server 分支或提交'
+        required: false
+        default: 'develop'
         type: string
       plant_ui_ref:
         description: 'plant-ui 分支或提交'
@@ -51,6 +57,7 @@ env:
   JQ_SHA256: b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f
   SURREAL_RUN_ID: "35314911199"
   VENDOR_REF: ${{ inputs.vendor_ref || 'main' }}
+  RS_SERVER_REF: ${{ inputs.rs_server_ref || 'develop' }}
   PLANT_UI_REF: ${{ inputs.plant_ui_ref || 'master' }}
   PLANT3D_WEB_REF: ${{ inputs.plant3d_web_ref || 'main' }}
 
@@ -66,21 +73,27 @@ jobs:
         with:
           path: gen-model
 
-      - name: Checkout vendor path dependencies
+      - name: Checkout vendor path dependencies and rs-server
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
         run: |
           set -euo pipefail
           if [ -z "${GH_PAT}" ]; then
-            echo "secret GH_PAT 未设置：无法克隆私有 vendor 仓" >&2
+            echo "secret GH_PAT 未设置：无法克隆私有 vendor / rs-server 仓" >&2
             exit 1
           fi
+          git config --global url."https://x-access-token:${GH_PAT}@github.com/happyrust/".insteadOf "https://github.com/happyrust/"
           mkdir -p vendor
           for repo in e3d-model e3d-io e3d-attlib plant-mbd old-aios-core; do
             git clone --quiet --depth 1 --branch "${VENDOR_REF}" \
               "https://x-access-token:${GH_PAT}@github.com/happyrust/${repo}.git" "vendor/${repo}"
             echo "${repo} -> $(git -C "vendor/${repo}" rev-parse --short HEAD)"
           done
+          git clone --quiet --depth 1 --branch "${RS_SERVER_REF}" \
+            "https://x-access-token:${GH_PAT}@github.com/happyrust/rs-server.git" rs-server
+          RS_SHA="$(git -C rs-server rev-parse HEAD)"
+          echo "RS_SERVER_COMMIT=${RS_SHA}" >> "$GITHUB_ENV"
+          echo "rs-server (${RS_SERVER_REF}) -> ${RS_SHA:0:12}"
           mkdir -p gen-model/vendor
           ln -sfn "${GITHUB_WORKSPACE}/vendor" gen-model/vendor/shared
 
@@ -114,7 +127,7 @@ jobs:
           git clone --quiet --depth 1 --branch "${PLANT3D_WEB_REF}" \
             "https://x-access-token:${GH_PAT}@github.com/happyrust/plant3d-web.git" plant3d-web
           P3W_SHA="$(git -C plant3d-web rev-parse --short HEAD)"
-          P3W_VER="$(node -p "require('./plant3d-web/package.json').version" 2>/dev/null || echo '0.2.12')"
+          P3W_VER="$(node -p "require('./plant3d-web/package.json').version" 2>/dev/null || echo '0.2.13')"
           echo "PLANT3D_WEB_COMMIT=${P3W_SHA}" >> "$GITHUB_ENV"
           echo "PLANT3D_WEB_VERSION=${P3W_VER}" >> "$GITHUB_ENV"
           echo "plant3d-web -> ${P3W_VER} @ ${P3W_SHA}"
@@ -140,12 +153,14 @@ jobs:
           chmod +x /tmp/jq-linux-amd64
           /tmp/jq-linux-amd64 --version
 
-      - name: Setup Node.js and build plant3d-web
+      - name: Setup Node.js 22 (for plant3d-web and rs-server metadata web)
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: npm
-          cache-dependency-path: plant3d-web/package-lock.json
+          cache-dependency-path: |
+            plant3d-web/package-lock.json
+            rs-server/web/metadata/package-lock.json
 
       - name: Build plant3d-web frontend (www)
         working-directory: plant3d-web
@@ -158,7 +173,16 @@ jobs:
           test -f dist/index.html
           du -sh dist
 
-      - name: Install Rust toolchains (stable for deploy-dash-agent, nightly for aios-database)
+      - name: Build rs-server metadata web frontend (rs-server/assets/metadata)
+        working-directory: rs-server/web/metadata
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build
+          test -f ../../assets/metadata/index.html
+          du -sh ../../assets/metadata
+
+      - name: Install Rust toolchains (stable for deploy-dash-agent, nightly for aios-database and rs-server)
         run: |
           set -euo pipefail
           rustup toolchain install stable --profile minimal
@@ -250,6 +274,42 @@ jobs:
             gen-model/target
           key: cargo-linux-ubuntu-pkg-${{ hashFiles('gen-model/Cargo.lock') }}
 
+      - name: Restore rs-server cargo cache
+        id: rs-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rs-server/target
+          key: cargo-linux-rs-server-${{ hashFiles('rs-server/Cargo.lock') }}
+          restore-keys: |
+            cargo-linux-rs-server-
+
+      - name: Build Linux rs-server (release)
+        working-directory: rs-server
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.RUST_NIGHTLY }}
+          CARGO_BUILD_JOBS: "4"
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+          RUSTFLAGS: "-Z threads=4 --cfg rustix_use_libc"
+          RS_SERVER_COMMIT: ${{ env.RS_SERVER_COMMIT }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked
+          test -x target/release/rs-server
+          ls -lh target/release/rs-server
+
+      - name: Save rs-server cargo cache
+        if: always() && steps.rs-cache.outcome == 'success' && steps.rs-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rs-server/target
+          key: cargo-linux-rs-server-${{ hashFiles('rs-server/Cargo.lock') }}
+
       - name: Download SurrealDB 2.1.4 fork (Linux x86_64)
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
@@ -264,13 +324,13 @@ jobs:
           "$SURREAL_BIN" version
           echo "SURREAL_BIN=${SURREAL_BIN}" >> "$GITHUB_ENV"
 
-      - name: Run stack.sh unit tests (90 assertions)
+      - name: Run stack.sh and pack-from-ci.sh unit tests
         working-directory: gen-model
         run: |
           set -euo pipefail
           JQ=/tmp/jq-linux-amd64 bash scripts/stack/linux/tests/run.sh
 
-      - name: Assemble Ubuntu monitoring deployment package
+      - name: Assemble 4-service Ubuntu monitoring deployment package
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -285,6 +345,11 @@ jobs:
             --nginx /usr/sbin/nginx \
             --mime /etc/nginx/mime.types \
             --jq /tmp/jq-linux-amd64 \
+            --rs-server "${GITHUB_WORKSPACE}/rs-server/target/release/rs-server" \
+            --rs-server-resource "${GITHUB_WORKSPACE}/rs-server/resource" \
+            --rs-server-assets "${GITHUB_WORKSPACE}/rs-server/assets" \
+            --rs-server-branch "${RS_SERVER_REF}" \
+            --sync-surql \
             --agent "${GITHUB_WORKSPACE}/target-deploy-dash/release/deploy-dash-agent" \
             --dboption gen-model/DbOption.toml \
             --resource-dir gen-model/resource \
@@ -302,7 +367,7 @@ jobs:
             "${LABEL_ARG[@]}"
           ls -lh dist/
 
-      - name: Smoke-verify extracted Ubuntu monitoring deployment package
+      - name: Smoke-verify extracted 4-service Ubuntu monitoring deployment package
         run: |
           set -euo pipefail
           mkdir -p /tmp/pkg-verify
@@ -319,8 +384,17 @@ jobs:
             ./bin/surreal version
             ./bin/nginx/nginx -v
             ./bin/jq --version
+            test -x ./bin/rs-server
+            test -f ./rs-server/assets/metadata/index.html
+            test -f ./rs-server/resource/surreal/common.surql
+            test -f ./rs-server/web/pkg/rs-plant_bg.wasm
+            grep -q '^exe = "bin/rs-server"$' ./stack.default.toml
+            RS_META="$(./bin/jq -r '.components[] | select(.id == "rs-server") | "\(.version)|\(.commit)"' release.json)"
+            echo "rs-server manifest -> ${RS_META}"
+            [[ "$RS_META" == 0.2.0\|?* ]]
             ./deploy-dash-agent --help >/dev/null
-            echo "✓ 压缩包校验值、全部二进制可执行性与 deploy-dash-agent 验收通过"
+            ./stack.sh --help >/dev/null
+            echo "✓ 四件套压缩包校验值、全部二进制可执行性、rs-server 资源/清单与 deploy-dash-agent 验收通过"
           )
 
       - name: Upload Ubuntu monitoring deployment package artifact

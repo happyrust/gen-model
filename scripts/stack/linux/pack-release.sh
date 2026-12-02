@@ -244,10 +244,12 @@ say "  jq      $JQ_LINE"
 
 RS_VERSION=''; RS_COMMIT=''
 if [[ -n "$RS_SERVER" ]]; then
-    RS_VERSION=$(grep -aoE 'RS_SERVER_VERSION:[0-9]+\.[0-9]+(\.[0-9]+)?' "$STAGE/bin/rs-server" | head -n 1 | cut -d: -f2 || true)
+    RS_VERSION=$(grep -aoE 'rs-server-version=[0-9]+\.[0-9]+(\.[0-9]+)?' "$STAGE/bin/rs-server" | head -n 1 | cut -d= -f2 || true)
+    [[ -n "$RS_VERSION" ]] || RS_VERSION=$(grep -aoE 'RS_SERVER_VERSION:[0-9]+\.[0-9]+(\.[0-9]+)?' "$STAGE/bin/rs-server" | head -n 1 | cut -d: -f2 || true)
     [[ -n "$RS_VERSION" ]] || RS_VERSION=$(win '.components[] | select(.id == "rs-server") | .version')
     [[ -n "$RS_VERSION" ]] || RS_VERSION='0.2.0'
-    RS_COMMIT=$(grep -aoE 'RS_SERVER_COMMIT:[0-9a-f]{7,40}' "$STAGE/bin/rs-server" | head -n 1 | cut -d: -f2 || true)
+    RS_COMMIT=$(grep -aoE 'rs-server-commit=[0-9a-f]{7,40}(-dirty)?' "$STAGE/bin/rs-server" | head -n 1 | cut -d= -f2 || true)
+    [[ -n "$RS_COMMIT" ]] || RS_COMMIT=$(grep -aoE 'RS_SERVER_COMMIT:[0-9a-f]{7,40}(-dirty)?' "$STAGE/bin/rs-server" | head -n 1 | cut -d: -f2 || true)
     say "  rs-server $RS_VERSION${RS_COMMIT:+ @ ${RS_COMMIT:0:8}}"
 fi
 
