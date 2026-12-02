@@ -557,69 +557,76 @@ pub(crate) async fn delete_inst_relate_elements(
     delete_room_membership(&elements, chunk_size).await
 }
 
+/// 级联目标批量探测单批构件数：7.6 万节点约 149 批（>= LANE_READS_AT=32），可走 8 路写道并发。
+const CASCADE_PROBE_BATCH: usize = 512;
+
 /// `refnos` 里 [`render_cascade_delete`] **有东西可删**的那些，保持传入的顺序。
 ///
 /// 那笔事务只动两样东西：这个构件自己的 `inst_relate` 行（连带按引用计数回收 `inst_info`），和它名下的
-/// `tubi_relate` 出边。两样都没有，事务从头到尾是空操作——所以先问一遍「行在不在、出边有没有」，
-/// 只对答「有」的发事务，结果与逐个都发完全一样。
-///
-/// 问法与删法用同一套寻址：行按 record id 点名（`record::exists`），出边用的是删的那句的同一个目标
-/// `pe:⟨…⟩->tubi_relate`——它看得见哪些边，这里就看得见哪些边（`pe` 行自己在不在都一样）。
-/// 一块 256 个、整块一条 `RETURN [...]`，答案与提问一一对应；条数对不上就报错，不猜。
+/// `tubi_relate` 出边。两样都没有，事务从头到尾是空操作——所以按 `CASCADE_PROBE_BATCH` 批量发
+/// 两条查询（`inst_relate` 主键点名存在性 + `tubi_relate` 走 `idx_tubi_relate_in`），只对命中的发事务，
+/// 结果与逐个都发完全一样，同时省掉 7.6 万次逐个 `->tubi_relate` 子查询。
 async fn cascade_delete_targets(
     via: ReadVia<'_>,
     refnos: &[RefnoEnum],
 ) -> anyhow::Result<Vec<RefnoEnum>> {
+    if refnos.is_empty() {
+        return Ok(Vec::new());
+    }
     let statements = refnos
-        .chunks(SUBTREE_QUERY_BATCH)
+        .chunks(CASCADE_PROBE_BATCH)
         .map(render_cascade_target_probe)
         .collect::<Vec<_>>();
     let mut targets = Vec::new();
-    let mut chunks = refnos.chunks(SUBTREE_QUERY_BATCH);
+    let mut chunks = refnos.chunks(CASCADE_PROBE_BATCH);
     read_in_order(via, statements, |_, response| {
         let chunk = chunks.next().expect("一块提问对应一块答案");
         let mut response = response
             .map_err(|error| anyhow!("查询待清模型关系失败: {error}"))?
             .check()
             .map_err(|error| anyhow!("查询待清模型关系语句失败: {error}"))?;
-        let present = response
-            .take::<Vec<bool>>(0)
-            .map_err(|error| anyhow!("解析待清模型关系失败: {error}"))?;
-        anyhow::ensure!(
-            present.len() == chunk.len(),
-            "待清模型关系的答案条数对不上：问了 {} 个，答了 {} 个",
-            chunk.len(),
-            present.len()
-        );
-        targets.extend(
-            chunk
-                .iter()
-                .zip(present)
-                .filter_map(|(refno, present)| present.then_some(*refno)),
-        );
+        let inst_hits: Vec<Thing> = response
+            .take(0)
+            .map_err(|error| anyhow!("解析待清 inst_relate 关系失败: {error}"))?;
+        let tube_hits: Vec<Thing> = response
+            .take(1)
+            .map_err(|error| anyhow!("解析待清 tubi_relate 关系失败: {error}"))?;
+        if inst_hits.is_empty() && tube_hits.is_empty() {
+            return Ok(());
+        }
+        let mut present = HashSet::with_capacity(inst_hits.len() + tube_hits.len());
+        for inst_id in inst_hits {
+            present.insert(pe_thing_to_refno(Thing::from(("pe", inst_id.id)))?);
+        }
+        for pe_id in tube_hits {
+            present.insert(pe_thing_to_refno(pe_id)?);
+        }
+        targets.extend(chunk.iter().copied().filter(|refno| present.contains(refno)));
         Ok(())
     })
     .await?;
     Ok(targets)
 }
 
-/// 一块构件各问一句「级联删除有没有东西可删」，答案是与 `refnos` 等长、同序的布尔数组。
-///
-/// 出边要包成子查询：`pe:⟨…⟩->tubi_relate` 单独出现在表达式里是一个「边目标」而不是数组，
-/// 只有放在 `FROM` / `DELETE` 后面才展开（`array::len(pe:⟨…⟩->tubi_relate)` 报参数类型错）。
+/// 批量探测一批构件的 `inst_relate`（主表点名多读）与 `tubi_relate`（`idx_tubi_relate_in` 索引）。
 fn render_cascade_target_probe(refnos: &[RefnoEnum]) -> String {
-    let probes = refnos
+    if refnos.is_empty() {
+        return "RETURN []; RETURN [];".to_owned();
+    }
+    let inst_keys = refnos
         .iter()
-        .map(|refno| {
-            format!(
-                "record::exists({}) OR array::len((SELECT VALUE id FROM {}->tubi_relate LIMIT 1)) > 0",
-                refno.to_inst_relate_key(),
-                refno.to_pe_key()
-            )
-        })
+        .map(RefnoEnum::to_inst_relate_key)
         .collect::<Vec<_>>()
-        .join(", ");
-    format!("RETURN [{probes}];")
+        .join(",");
+    let pe_keys = refnos
+        .iter()
+        .map(RefnoEnum::to_pe_key)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "SELECT VALUE id FROM [{inst_keys}] WHERE record::exists(id);\n\
+         SELECT VALUE in FROM tubi_relate WHERE in IN [{pe_keys}];"
+    )
 }
 
 /// 这些 refno 里，当前**确实还有** `inst_relate` 行的那些。
@@ -2066,20 +2073,64 @@ mod tests {
 
         let probe =
             render_cascade_target_probe(&[RefnoEnum::from("7997/1"), RefnoEnum::from("7997/2")]);
-        for key in ["7997_1", "7997_2"] {
+        for key in ["7997/1", "7997/2"] {
+            let refno = RefnoEnum::from(key);
             assert!(
-                probe.contains(&format!(
-                    "record::exists({}) OR array::len((SELECT VALUE id FROM {}->tubi_relate LIMIT 1)) > 0",
-                    RefnoEnum::from(key.replace('_', "/").as_str()).to_inst_relate_key(),
-                    RefnoEnum::from(key.replace('_', "/").as_str()).to_pe_key()
-                )),
-                "问法与删法同一套寻址（行按 id 点名、出边用删除那句的同一个目标）: {probe}"
+                probe.contains(&refno.to_inst_relate_key()) && probe.contains(&refno.to_pe_key()),
+                "问法与删法同一套寻址: {probe}"
             );
         }
         assert!(
-            probe.starts_with("RETURN [") && probe.ends_with("];"),
+            probe.contains("WHERE record::exists(id);")
+                && probe.contains("SELECT VALUE in FROM tubi_relate WHERE in IN ["),
             "{probe}"
         );
+    }
+
+    #[tokio::test]
+    async fn cascade_target_probe_plans_through_tubi_relate_in_index() {
+        let db = mem_db().await;
+        db.query(
+            "DEFINE TABLE tubi_relate SCHEMALESS;\n\
+             DEFINE INDEX idx_tubi_relate_in ON TABLE tubi_relate COLUMNS in;\n\
+             INSERT RELATION INTO tubi_relate [\
+               { id: tubi_relate:[pe:24383_81000, 0], in: pe:24383_81000, out: inst_info:zz_tube_a }\
+             ] RETURN NONE;",
+        )
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+
+        let sql =
+            render_cascade_target_probe(&[RefnoEnum::from("24383/81000"), RefnoEnum::from("24383/81001")]);
+        let tubi_stmt = sql
+            .lines()
+            .nth(1)
+            .expect("second statement queries tubi_relate")
+            .trim_end_matches(';');
+        let mut response = db
+            .query(format!("{tubi_stmt} EXPLAIN FULL;"))
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let plan = response
+            .take::<surrealdb::Value>(0)
+            .unwrap()
+            .to_string();
+        assert!(
+            !plan.contains("Iterate Table") && plan.contains("idx_tubi_relate_in"),
+            "tubi_relate cascade probe must use idx_tubi_relate_in without table scan: {plan}"
+        );
+
+        let hits = cascade_delete_targets(
+            ReadVia::Connection(&db),
+            &[RefnoEnum::from("24383/81000"), RefnoEnum::from("24383/81001")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits, vec![RefnoEnum::from("24383/81000")]);
     }
 
     #[tokio::test]

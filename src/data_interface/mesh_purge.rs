@@ -393,12 +393,59 @@ pub(crate) async fn delete_inst_geo_rows(
         .filter(|key| crate::fast_model::e3d_mesh_store::is_valid_mesh_key(key.as_str()))
         .filter(|key| !is_shared_unit_key(key.as_str()))
         .collect::<Vec<_>>();
+    if keys.len() > INST_GEO_DELETE_BATCH
+        && std::ptr::eq(db, &*aios_core::SUL_DB)
+        && let Some(lanes) = crate::fast_model::model_write_lanes::lanes().await
+    {
+        match delete_inst_geo_rows_on_lanes(&keys, &lanes).await {
+            Ok(purge) => return Ok(purge),
+            Err(error) => {
+                crate::fast_model::model_write_lanes::retire(&lanes, &error);
+                log::warn!("[mesh-purge] 写道删 inst_geo 未完成，退回共享连接串行补完: {error:#}");
+            }
+        }
+    }
     let mut purge = InstGeoRowsPurge::default();
     for chunk in keys.chunks(INST_GEO_DELETE_BATCH) {
-        let mut response = db.query(render_inst_geo_delete(chunk)).await?.check()?;
+        let mut response = crate::surreal_retry::execute_surreal_checked_returning_on(
+            db,
+            &render_inst_geo_delete(chunk),
+            "delete inst_geo rows",
+        )
+        .await?;
         let kept: Vec<String> = response.take(INST_GEO_DELETE_SURVIVORS)?;
         purge.removed += chunk.len().saturating_sub(kept.len());
         purge.in_use.extend(kept);
+    }
+    Ok(purge)
+}
+
+/// 写道删 `inst_geo` 时每片每条写道最多领几批，片与片之间释放 `batch` 互斥锁，避免整库清理长期堵住并发空间操作。
+const INST_GEO_LANES_ROUNDS_PER_SLICE: usize = 2;
+
+async fn delete_inst_geo_rows_on_lanes(
+    keys: &[&String],
+    lanes: &crate::fast_model::model_write_lanes::WriteLanes,
+) -> anyhow::Result<InstGeoRowsPurge> {
+    let chunks: Vec<&[&String]> = keys.chunks(INST_GEO_DELETE_BATCH).collect();
+    let slice_chunks = lanes
+        .width()
+        .max(1)
+        .saturating_mul(INST_GEO_LANES_ROUNDS_PER_SLICE);
+    let mut purge = InstGeoRowsPurge::default();
+    for slice in chunks.chunks(slice_chunks) {
+        let statements = slice
+            .iter()
+            .map(|chunk| render_inst_geo_delete(chunk))
+            .collect::<Vec<_>>();
+        let responses = lanes
+            .run_all_returning(statements, "delete inst_geo rows")
+            .await?;
+        for (chunk, mut response) in slice.iter().zip(responses) {
+            let kept: Vec<String> = response.take(INST_GEO_DELETE_SURVIVORS)?;
+            purge.removed += chunk.len().saturating_sub(kept.len());
+            purge.in_use.extend(kept);
+        }
     }
     Ok(purge)
 }
@@ -434,6 +481,9 @@ fn render_inst_geo_delete(keys: &[&String]) -> String {
 /// 会把别的范围挂在同一行几何上的 `geo_relate` / `tubi_relate` 行一起删掉。
 pub(crate) const KEEPS_SHARED: bool = true;
 
+const MESH_FILE_REMOVE_PARALLEL_AT: usize = 128;
+const MESH_FILE_REMOVE_WORKERS: usize = 8;
+
 /// 删掉这些键对应的 `.mesh`（显式目录版：测试对一次性临时目录执行时用，与写侧的
 /// `meshes_dir_for(option)` 同一个理由）。
 ///
@@ -441,8 +491,44 @@ pub(crate) const KEEPS_SHARED: bool = true;
 /// 那是唯一一道目录穿越的门，与 `/api/v1/meshes/{geo_hash}` 同一道。单位几何跳过（进
 /// `shared_unit_skipped`）。文件不在算删过（进 `absent`）：重复清理不该报错。
 pub(crate) fn remove_mesh_files_in(dir: &Path, ids: &BTreeSet<String>) -> MeshPurgeReport {
+    let has_lod1_dir = crate::fast_model::mesh_lod1::lod1_dir(dir).is_dir();
+    if ids.len() < MESH_FILE_REMOVE_PARALLEL_AT {
+        let slice: Vec<&String> = ids.iter().collect();
+        return remove_mesh_files_slice(dir, &slice, has_lod1_dir);
+    }
+    let all: Vec<&String> = ids.iter().collect();
+    let workers = MESH_FILE_REMOVE_WORKERS
+        .min((all.len() + 63) / 64)
+        .max(1);
+    let chunk_len = all.len().div_ceil(workers);
+    let parts = std::thread::scope(|scope| {
+        let handles = all
+            .chunks(chunk_len)
+            .map(|chunk| scope.spawn(move || remove_mesh_files_slice(dir, chunk, has_lod1_dir)))
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| panic!("mesh removal worker panicked"))
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut merged = MeshPurgeReport::default();
+    for part in parts {
+        merged.removed += part.removed;
+        merged.absent += part.absent;
+        merged.shared_unit_skipped += part.shared_unit_skipped;
+        merged.lod1_removed += part.lod1_removed;
+        merged.failed.extend(part.failed);
+    }
+    merged
+}
+
+fn remove_mesh_files_slice(dir: &Path, ids: &[&String], has_lod1_dir: bool) -> MeshPurgeReport {
     let mut report = MeshPurgeReport::default();
-    for mesh_id in ids {
+    for &mesh_id in ids {
         if !crate::fast_model::e3d_mesh_store::is_valid_mesh_key(mesh_id) {
             report
                 .failed
@@ -458,20 +544,21 @@ pub(crate) fn remove_mesh_files_in(dir: &Path, ids: &BTreeSet<String>) -> MeshPu
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => report.absent += 1,
             Err(error) => report.failed.push((mesh_id.clone(), error.to_string())),
         }
-        // 粗网格与它的「不值得」标记随 L0 走（ADR-096）：文件名借的是 L0 的键，L0 没了就是孤儿。
-        // 不在盘上不算事；删失败只记日志——它是显示增强，不该让清理回执为它报红。
-        for path in [
-            crate::fast_model::mesh_lod1::lod1_mesh_path(dir, mesh_id),
-            crate::fast_model::mesh_lod1::lod1_marker_path(dir, mesh_id),
-        ] {
-            match std::fs::remove_file(&path) {
-                Ok(()) => {
-                    if path.extension().is_some_and(|ext| ext == "mesh") {
-                        report.lod1_removed += 1;
+        // 粗网格与它的「不值得」标记随 L0 走（ADR-096）：目录不在时整批跳过额外两个 syscall。
+        if has_lod1_dir {
+            for path in [
+                crate::fast_model::mesh_lod1::lod1_mesh_path(dir, mesh_id),
+                crate::fast_model::mesh_lod1::lod1_marker_path(dir, mesh_id),
+            ] {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {
+                        if path.extension().is_some_and(|ext| ext == "mesh") {
+                            report.lod1_removed += 1;
+                        }
                     }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => log::warn!("[mesh-lod1] 清理 {} 失败: {error}", path.display()),
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => log::warn!("[mesh-lod1] 清理 {} 失败: {error}", path.display()),
             }
         }
     }
@@ -1363,5 +1450,113 @@ mod tests {
             "管身单位几何不进键集：{ids:?}"
         );
         assert!(!ids.contains(""), "空值不得进键集：{ids:?}");
+    }
+
+    #[tokio::test]
+    async fn delete_inst_geo_rows_on_lanes_matches_serial_and_preserves_in_use_keys() {
+        let db = surrealdb::engine::any::connect("mem://")
+            .await
+            .expect("mem engine");
+        db.use_ns("mesh_purge").use_db("lanes_geo").await.unwrap();
+
+        let total_free = INST_GEO_DELETE_BATCH * 2 + 40;
+        let mut ids = BTreeSet::new();
+        let mut creates = Vec::with_capacity(total_free + 3);
+        for i in 0..total_free {
+            let key = format!("free_{i}");
+            creates.push(format!("CREATE inst_geo:⟨{key}⟩ SET n = {i};"));
+            ids.insert(key);
+        }
+        creates.push("CREATE inst_geo:⟨used_by_geo⟩ SET n = 1;".to_owned());
+        creates.push(
+            "INSERT RELATION INTO geo_relate [{ id: geo_relate:g_keep, in: inst_info:i1, out: inst_geo:⟨used_by_geo⟩ }] RETURN NONE;"
+                .to_owned(),
+        );
+        creates.push("CREATE inst_geo:⟨used_by_tubi⟩ SET n = 2;".to_owned());
+        creates.push(
+            "INSERT RELATION INTO tubi_relate [{ id: tubi_relate:[pe:1_1, 0], in: pe:1_1, out: inst_geo:⟨used_by_tubi⟩ }] RETURN NONE;"
+                .to_owned(),
+        );
+        ids.insert("used_by_geo".to_owned());
+        ids.insert("used_by_tubi".to_owned());
+        db.query(creates.join("\n")).await.unwrap().check().unwrap();
+
+        let keys: Vec<&String> = ids.iter().collect();
+        // 单写道每片最多 2 批，3 批会跨越两片，顺带覆盖分段切片逻辑。
+        let lanes =
+            crate::fast_model::model_write_lanes::WriteLanes::from_connections(vec![db.clone()]);
+        let purge = delete_inst_geo_rows_on_lanes(&keys, &lanes).await.unwrap();
+        assert_eq!(purge.removed, total_free);
+        assert_eq!(
+            purge.in_use,
+            BTreeSet::from(["used_by_geo".to_owned(), "used_by_tubi".to_owned()])
+        );
+
+        let mut resp = db
+            .query("SELECT VALUE record::id(id) FROM inst_geo;")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let mut remaining: Vec<String> = resp.take(0).unwrap();
+        remaining.sort();
+        assert_eq!(remaining, vec!["used_by_geo", "used_by_tubi"]);
+    }
+
+    #[test]
+    fn remove_mesh_files_in_parallel_matches_serial_with_and_without_lod1_dir() {
+        let dir_no_lod = tempfile::tempdir().unwrap();
+        let mut ids = BTreeSet::new();
+        for i in 0..190 {
+            let key = format!("k_{i:04}");
+            std::fs::write(dir_no_lod.path().join(format!("{key}.mesh")), b"m").unwrap();
+            ids.insert(key);
+        }
+        for i in 0..20 {
+            ids.insert(format!("missing_{i:04}"));
+        }
+        ids.insert("1".to_owned());
+        ids.insert("bad/../key_1".to_owned());
+        ids.insert("bad/../key_2".to_owned());
+
+        let rep1 = remove_mesh_files_in(dir_no_lod.path(), &ids);
+        assert_eq!(rep1.removed, 190);
+        assert_eq!(rep1.absent, 20);
+        assert_eq!(rep1.shared_unit_skipped, 1);
+        assert_eq!(rep1.lod1_removed, 0);
+        assert_eq!(
+            rep1.failed
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .collect::<Vec<_>>(),
+            vec!["bad/../key_1", "bad/../key_2"]
+        );
+
+        let dir_with_lod = tempfile::tempdir().unwrap();
+        let lod_sub = crate::fast_model::mesh_lod1::lod1_dir(dir_with_lod.path());
+        std::fs::create_dir_all(&lod_sub).unwrap();
+        let mut ids_lod = BTreeSet::new();
+        for i in 0..180 {
+            let key = format!("m_{i:04}");
+            std::fs::write(dir_with_lod.path().join(format!("{key}.mesh")), b"m").unwrap();
+            if i % 2 == 0 {
+                std::fs::write(
+                    crate::fast_model::mesh_lod1::lod1_mesh_path(dir_with_lod.path(), &key),
+                    b"l1",
+                )
+                .unwrap();
+            } else {
+                std::fs::write(
+                    crate::fast_model::mesh_lod1::lod1_marker_path(dir_with_lod.path(), &key),
+                    b"",
+                )
+                .unwrap();
+            }
+            ids_lod.insert(key);
+        }
+        let rep2 = remove_mesh_files_in(dir_with_lod.path(), &ids_lod);
+        assert_eq!(rep2.removed, 180);
+        assert_eq!(rep2.lod1_removed, 90);
+        assert_eq!(std::fs::read_dir(&lod_sub).unwrap().count(), 0);
     }
 }
