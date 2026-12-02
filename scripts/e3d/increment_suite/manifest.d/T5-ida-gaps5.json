@@ -137,11 +137,11 @@
                                                        "/AIOS-SUITE-T5-P5-EQ2"
                                                    ],
                                      "geometry":  "预期与 A13-gpset-gpitem-secondary 同口径：SITEM 与 GPREF 写入同一隐式槽，不改变任何目标设备主 OWNER 与几何（全 21 成员 0.00 mm 差异，DESI 零重建）。",
-                                     "why":  "固化 2026-11-23 APS 副本实测（output/gp-group-audit/_cases/T4-sitem-vs-gpref-write.mac）与 IDA 结论（Core3D.dll DB_PseudoGroupSITEM::getAtt/putAtt）：证明 E3D 命令行 SITEM 与底层隐式属性 GPREF（word_offset=11）完全等价，为 e3d-io set_implicit_refno 写侧路径提供可重复的回归验证。"
+                                     "why":  "固化 2026-11-23 APS 副本实测（output/gp-group-audit/_cases/T4-sitem-vs-gpref-write.mac）与 IDA 结论（Core3D.dll DB_PseudoGroupSITEM::getAtt/putAtt）：证明 E3D 命令行 SITEM 与底层隐式属性 GPREF（word_offset=11）完全等价，为 e3d-io set_implicit_refno 写侧路径提供可重复的回归验证。2026-11-24 离线核对：apply/restore 宏已在 ida_gaps/；gen-model 里 SITEM 与 GPREF 都只表现为 GPITEM 的 GPREF（没有单独的 SITEM 属性），具名变更走元数据门、不进刚体便宜路，未解码则落 opaque 并保守不跳过（tests/increment_longtail_ct_contracts.rs）。AMS db8000 上这条套件宏的 TTY / RVM / L3 还没有跑过，不补造会话号，status 保持 draft。"
                                  },
                       "status":  "draft",
                       "known_gap":  null,
-                      "evidence":  "output/gp-group-audit/_cases/T4-sitem-vs-gpref-write.mac（APS 副本 TTY 实测通过；AMS db8000 套件宏对已就绪待跑）"
+                      "evidence":  "output/gp-group-audit/_cases/T4-sitem-vs-gpref-write.mac（APS 副本 TTY，不是本套件的 AMS 跑次）；宏 ida_gaps/gpitem_gpref_vs_sitem_apply.mac 与 restore 已在。AMS 的 TTY / RVM / L3 未跑，故仍为 draft。gen-model 离线契约见 tests/increment_longtail_ct_contracts.rs。"
                   },
                   {
                       "id":  "D2-flrcov-move",

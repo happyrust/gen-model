@@ -105,6 +105,9 @@ pub fn import_rvm(options: &ImportOptions) -> Result<RvmSnapshot> {
         }
     }
 
+    // 根的参考号钉上之后再编号：隐式管段的逐件键要能指到属主。
+    super::snapshot::assign_web_compare_keys(&mut builder.members);
+
     let meta = SnapshotMeta {
         version: SNAPSHOT_VERSION,
         dbnum: options.dbnum,
@@ -268,6 +271,7 @@ impl Builder {
                         .filter(|v| !v.is_null())
                         .or_else(|| group_attrs(store, group)),
                     geometries,
+                    compare_key: None,
                 });
 
                 self.walk_children(store, node, path, Some(id))?;

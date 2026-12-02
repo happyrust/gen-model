@@ -131,6 +131,16 @@ pub struct RvmMember {
     /// ATT 属性（若提供了 .att 文件）。
     pub attrs: Option<serde_json::Value>,
     pub geometries: Vec<RvmGeometry>,
+    /// 网页验收逐件键。有参考号时就是参考号（`24384/22404`，与页面 `refnoKey` 对得上）；
+    /// 没有参考号的隐式管段是 `tube:<属主参考号>#<序号>`，属主也没有参考号时退回 `path:<路径>#<序号>`。
+    ///
+    /// **不要写进 `refno`。** `rvm_verify compare` 看到 `refno` 就把它当成站点库里的真实元素，
+    /// 隐式管段会去查 `inst_relate` 而不是 `tubi_relate`。
+    ///
+    /// 旧快照没有这一格，反序列化后是 `None`。页面一侧现在的 judge 不读它（见
+    /// `assign_web_compare_keys` 的注释），活路径仍用 `count-union`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -218,5 +228,163 @@ impl RvmSnapshot {
             m.facet_aabb_from_vertices, m.geometry_count
         );
         println!("  亚容差壳(不定 AABB): {}", m.subresolution_shell_count);
+    }
+}
+
+/// 给每个成员写上 [`RvmMember::compare_key`]。
+///
+/// 有参考号的成员键就是参考号本身（斜杠形式）。没有参考号、名字又是隐式管段
+/// （`FTUB` / `TUBE` / `TUBI`，或默认名以 `FTUBE` / `TUBE ` 开头）时，键是
+/// `tube:<属主参考号>#<序号>`。属主用 `parent_stable_id` 找，不按路径最后一个 `/` 切：
+/// 默认名 `FTUBE n of BRANCH /X` 自己就带斜杠。属主也没有参考号时退回 `path:<完整路径>#<序号>`。
+/// 同一份快照里键必须唯一，撞了就在后面加上 `~<下标>`。
+///
+/// 页面 judge（`plant3d-web/e2e/increment-pml`）今天不读这个字段：
+/// - `lib/judge.mjs` 的 `judgeW4` 只认 `per-item` 与 `count-union`，别的比法直接 `TypeError`；
+/// - `lib/rvm.mjs` 的 `truthBoxes` 只按 `refno` 建键，没有参考号的进 `anonymous`；
+/// - `lib/case-runner.mjs` 的 `truthGroups` 在 `per-item` 下把 `anonymous` 列进 `unplaced`，W4 判不过。
+/// 所以管道用例的活路径仍写 `count-union`。等页面把 `compare_key` 接进 `truthBoxes`，
+/// 并且场景侧对匿名管段用同一把键（不要再并进属主 BRAN 的参考号）之后，才能改用例表。
+pub fn assign_web_compare_keys(members: &mut [RvmMember]) {
+    use std::collections::{HashMap, HashSet};
+
+    let refno_by_stable: HashMap<u64, String> = members
+        .iter()
+        .filter_map(|member| {
+            member
+                .refno
+                .as_deref()
+                .map(|refno| (member.stable_id, canonical_refno(refno)))
+        })
+        .collect();
+    let mut seen = HashSet::new();
+    for (index, member) in members.iter_mut().enumerate() {
+        let base = if let Some(refno) = member.refno.as_deref() {
+            canonical_refno(refno)
+        } else if is_implicit_tube(member) {
+            match member
+                .parent_stable_id
+                .and_then(|id| refno_by_stable.get(&id))
+            {
+                Some(owner) => format!("tube:{owner}#{}", member.ordinal.unwrap_or(0)),
+                None => format!("path:{}#{}", member.path, member.ordinal.unwrap_or(0)),
+            }
+        } else {
+            format!("path:{}#{}", member.path, member.ordinal.unwrap_or(0))
+        };
+        let key = if seen.insert(base.clone()) {
+            base
+        } else {
+            format!("{base}~{index}")
+        };
+        member.compare_key = Some(key);
+    }
+}
+
+fn canonical_refno(value: &str) -> String {
+    let trimmed = value.trim().trim_start_matches('=');
+    if trimmed.contains('/') {
+        trimmed.to_string()
+    } else {
+        trimmed.replace('_', "/")
+    }
+}
+
+fn is_implicit_tube(member: &RvmMember) -> bool {
+    let noun = member
+        .noun
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    if matches!(noun.as_str(), "FTUB" | "TUBI" | "TUBE" | "FTUBE") {
+        return true;
+    }
+    let name = member.name.trim().to_ascii_uppercase();
+    name.starts_with("FTUBE ") || name.starts_with("TUBE ") || name.starts_with("TUBI ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn member(
+        path: &str,
+        name: &str,
+        noun: Option<&str>,
+        refno: Option<&str>,
+        ordinal: Option<usize>,
+        stable: u64,
+        parent: Option<u64>,
+    ) -> RvmMember {
+        RvmMember {
+            path: path.to_string(),
+            name: name.to_string(),
+            noun: noun.map(str::to_string),
+            owner_desc: None,
+            ordinal,
+            refno: refno.map(str::to_string),
+            identity_source: "test".to_string(),
+            resolved: refno.is_some(),
+            stable_id: stable,
+            parent_stable_id: parent,
+            translation_mm: [0.0; 3],
+            aabb_world_mm: Some([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
+            attrs: None,
+            geometries: Vec::new(),
+            compare_key: None,
+        }
+    }
+
+    #[test]
+    fn compare_keys_use_refno_and_keep_anonymous_tubes_off_the_refno_field() {
+        let mut members = vec![
+            member("/P/BRAN", "/AIOS-SUITE-BRAN-S", Some("BRAN"), Some("24384_9"), None, 1, None),
+            member(
+                "/P/BRAN/FTUBE 2 of BRANCH /AIOS-SUITE-BRAN-S",
+                "FTUBE 2 of BRANCH /AIOS-SUITE-BRAN-S",
+                Some("FTUB"),
+                None,
+                Some(2),
+                2,
+                Some(1),
+            ),
+            member("/P/BRAN/ELBO", "/AIOS-SUITE-ELBO", Some("ELBO"), Some("24384/10"), None, 3, Some(1)),
+        ];
+        let tube_refno_before = members[1].refno.clone();
+        assign_web_compare_keys(&mut members);
+        assert_eq!(members[0].compare_key.as_deref(), Some("24384/9"));
+        assert_eq!(members[1].compare_key.as_deref(), Some("tube:24384/9#2"));
+        assert_eq!(members[1].refno, tube_refno_before, "隐式管段不能写进 refno");
+        assert_eq!(members[2].compare_key.as_deref(), Some("24384/10"));
+    }
+
+    #[test]
+    fn an_anonymous_tube_without_an_owner_refno_falls_back_to_its_path() {
+        let mut members = vec![member(
+            "/P/FTUBE 1 of BRANCH /X",
+            "FTUBE 1 of BRANCH /X",
+            Some("TUBE"),
+            None,
+            Some(1),
+            7,
+            None,
+        )];
+        assign_web_compare_keys(&mut members);
+        assert_eq!(
+            members[0].compare_key.as_deref(),
+            Some("path:/P/FTUBE 1 of BRANCH /X#1")
+        );
+    }
+
+    #[test]
+    fn a_snapshot_saved_before_compare_key_still_loads() {
+        let mut member = member("/A", "/A", Some("BOX"), Some("1/2"), None, 1, None);
+        assign_web_compare_keys(std::slice::from_mut(&mut member));
+        let mut value = serde_json::to_value(&member).unwrap();
+        value.as_object_mut().unwrap().remove("compare_key");
+        let loaded: RvmMember = serde_json::from_value(value).unwrap();
+        assert!(loaded.compare_key.is_none());
+        assert_eq!(loaded.refno.as_deref(), Some("1/2"));
     }
 }

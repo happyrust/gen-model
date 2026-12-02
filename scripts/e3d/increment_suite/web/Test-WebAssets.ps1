@@ -17,6 +17,8 @@
 
     -SelfTest：不查文件，拿用例表在内存里改坏几处（引用不存在的套件用例、少一个必填项、写一个 setup 不会建的名字……），
     逐个看是不是判红、红在该红的那一条上；没改过的表要一条问题都没有。
+    再用假模型树把表编译成页面 runner 的运行配置：写了 zero_signal 且 w5 为 strict 的用例必须带上 zero_signal 和 disallowGaps: ["KG3"]，
+    其余用例不带这两项。把 K16 编译结果里的这两项拿掉，自测必须判红。
 
     退出码：0 干净；1 有违反（逐条列出 文件:行号 [规则] 原文；用例表的问题列成 [case-table/代号]），或 -SelfTest 有一项没过；2 参数不对。
 
@@ -80,6 +82,12 @@ if ($SelfTest) {
         @{ name = '加装的节点没写比法'; expect = 'truth-no-mode'; change = { param($d) (& $withThenLoad $d).PSObject.Properties.Remove('truth_compare') } }
         @{ name = '加装一个 setup 不会建的名字'; expect = 'name-not-in-setup'; change = { param($d) (& $withThenLoad $d).apply.then_load = @('/AIOS-SUITE-NO-SUCH-NODE') } }
         @{ name = '套件用例的宏文件不在'; expect = 'macro-missing'; fake = $true; change = { param($d) $d.cases[0].suite_case = 'SELFTEST-NO-MACRO' } }
+        @{ name = '拿掉同库零信号专例'; expect = 'zero-signal-missing'; change = { param($d) @($d.cases | Where-Object { $_.id -eq 'K16' })[0].PSObject.Properties.Remove('zero_signal') } }
+        @{ name = '零信号专例把 W5 放回 KG3'; expect = 'zero-signal-strict'; change = { param($d) @($d.cases | Where-Object { $_.id -eq 'K16' })[0].zero_signal.w5 = 'kg3' } }
+        @{ name = '零信号的对照节点也写进重载'; expect = 'zero-signal-control'; change = { param($d) @($d.cases | Where-Object { $_.id -eq 'K16' })[0].apply.reload = @('/AIOS-SUITE-EQ-A', '/AIOS-SUITE-EQ-NBX') } }
+        @{ name = '零信号的对照节点不在同一个库'; expect = 'zero-signal-library'; change = { param($d) @($d.cases | Where-Object { $_.id -eq 'K16' })[0].zero_signal.control = '/AIOS-SUITE-7998-EQ' } }
+        @{ name = '管道用例拿掉逐件契约'; expect = 'pipe-per-item-missing'; change = { param($d) @($d.cases | Where-Object { $_.id -eq 'K26' })[0].PSObject.Properties.Remove('w4_per_item') } }
+        @{ name = '管道活路径改成 per-item'; expect = 'pipe-live-mode'; change = { param($d) @($d.cases | Where-Object { $_.id -eq 'K26' })[0].truth_compare.PSObject.Properties['/AIOS-SUITE-PIPE-P'].Value = 'per-item' } }
     )
     $failed = 0
     foreach ($t in $tests) {
@@ -94,7 +102,123 @@ if ($SelfTest) {
         Write-Host ("  [{0}] {1}：{2}；{3}" -f $(if ($ok) { '过' } else { '没过' }), $t.name, $saw, $want)
         if (-not $ok -and -not $Quiet) { foreach ($p in $found) { Write-Host "        [$($p.code)] $($p.where)：$($p.text)" } }
     }
-    Write-Host "用例表检查的自测：$($tests.Count) 项，没过 $failed 项"
+    $holeBefore = @(
+        [pscustomobject]@{ key = 'elbow'; box = @(0, 0, 0, 100, 10, 10) }
+        [pscustomobject]@{ key = 'tube'; box = @(10, 0, 0, 20, 5, 5) }
+    )
+    $holeAfter = @(
+        [pscustomobject]@{ key = 'elbow'; box = @(0, 0, 0, 100, 10, 10) }
+        [pscustomobject]@{ key = 'tube-other'; box = @(10, 0, 0, 20, 5, 5) }
+    )
+    $hole = Compare-WebTruthItems $holeBefore $holeAfter
+    $holeOk = ($hole.count_union_same -eq $true) -and (@($hole.per_item).Count -gt 0)
+    if (-not $holeOk) { $failed++ }
+    Write-Host ("  [{0}] 件数和总包围盒不变、逐件键变了：count-union 相同={1}，逐件问题 {2} 条；该是 count-union 放行、逐件判红" -f $(if ($holeOk) { '过' } else { '没过' }), $hole.count_union_same, $hole.per_item.Count)
+    $inside = Compare-WebTruthItems $holeBefore @(
+        [pscustomobject]@{ key = 'elbow'; box = @(0, 0, 0, 100, 10, 10) }
+        [pscustomobject]@{ key = 'tube'; box = @(40, 0, 0, 50, 5, 5) }
+    )
+    $insideOk = $inside.count_union_same -and @($inside.per_item | Where-Object { $_ -eq 'box:tube' }).Count -eq 1
+    if (-not $insideOk) { $failed++ }
+    Write-Host ("  [{0}] 一件在总包围盒里挪了位置：count-union 相同={1}，逐件 {2}；该是 count-union 放行、逐件点出 box:tube" -f $(if ($insideOk) { '过' } else { '没过' }), $inside.count_union_same, ($inside.per_item -join '、'))
+    $kg3 = Test-WebW5StrictControl ([pscustomobject]@{ added = 0; removed = 0; total = 4 })
+    $quiet = Test-WebW5StrictControl $null
+    $grew = Test-WebW5StrictControl ([pscustomobject]@{ added = 1; removed = 0; total = 2 })
+    $w5Ok = $kg3 -and -not $quiet -and $grew
+    if (-not $w5Ok) { $failed++ }
+    Write-Host ("  [{0}] W5 严格门控：KG3 形状（新增 0 撤下 0）判红={1}，没重载放过={2}，构件有增减判红={3}" -f $(if ($w5Ok) { '过' } else { '没过' }), [bool]$kg3, (-not $quiet), [bool]$grew)
+    $keyed = Get-WebMemberCompareKey ([pscustomobject]@{ compare_key = 'tube:24384/9#2'; refno = $null; resolved = $false; path = '/P/T'; ordinal = 2 })
+    $byRef = Get-WebMemberCompareKey ([pscustomobject]@{ refno = '24384_10'; resolved = $true })
+    $keyOk = $keyed -ceq 'tube:24384/9#2' -and $byRef -ceq '24384/10'
+    if (-not $keyOk) { $failed++ }
+    Write-Host ("  [{0}] 逐件键：匿名管段 {1}，有参考号 {2}" -f $(if ($keyOk) { '过' } else { '没过' }), $keyed, $byRef)
+
+    # 运行配置透传：假树不连后端。正例看编译结果；反例把编译结果改坏，同一套检查必须判红。
+    $startTruth = [ordered]@{}
+    foreach ($p in $read.doc.defaults.truth_export.PSObject.Properties) {
+        $startTruth["$([int]$p.Name)"] = [pscustomobject]@{ file = "stub-$($p.Name).snapshot.json"; element = [string]$p.Value }
+    }
+    $caseIds = @($read.doc.cases | ForEach-Object { [string]$_.id })
+    $made = New-WebRunConfig -Doc $read.doc -CaseIds $caseIds -Suite $suite -Tree (New-WebCaseStubTree -Doc $read.doc -Suite $suite) -StartTruth $startTruth `
+        -PageOrigin 'http://127.0.0.1:18765' -BackendOrigin 'http://127.0.0.1:18766' -Project 'stub' `
+        -LegScript (Join-Path $PSScriptRoot 'Invoke-WebLeg.ps1') -Copy 'ams' -LocalConfig (Join-Path $PSScriptRoot 'stub-local.json') -What 'offline'
+    $compileOk = (-not $made.problems.Count) -and (@($made.config.cases).Count -eq $caseIds.Count)
+    if (-not $compileOk) { $failed++ }
+    $compileSaw = if ($made.problems.Count) { "编译有 $($made.problems.Count) 条问题" } else { "编译出 $(@($made.config.cases).Count) 条" }
+    Write-Host ("  [{0}] 假树编译运行配置：{1}；该一条问题都没有" -f $(if ($compileOk) { '过' } else { '没过' }), $compileSaw)
+    if (-not $compileOk -and -not $Quiet) { foreach ($p in @($made.problems)) { Write-Host "        $p" } }
+
+    $round = $null
+    $signalOk = $false
+    $signalText = '编译没过，运行配置对不上'
+    if ($compileOk) {
+        $round = (($made.config | ConvertTo-Json -Depth 14) | ConvertFrom-Json)
+        $signal = @(Test-WebRunZeroSignal -Config $round -Doc $read.doc)
+        $k16 = @($round.cases | Where-Object { [string]$_.id -ceq 'K16' })[0]
+        $jsonOk = $false
+        $leakJson = $false
+        $others = @($round.cases | Where-Object { [string]$_.id -cne 'K16' })
+        if ($k16) {
+            $k16Json = $k16 | ConvertTo-Json -Depth 8
+            $jsonOk = $k16Json -match '"zero_signal"' -and $k16Json -match '"w5"\s*:\s*"strict"' -and $k16Json -match '"changed"\s*:\s*"/AIOS-SUITE-EQ-A"' -and $k16Json -match '"control"\s*:\s*"/AIOS-SUITE-EQ-NBX"' -and $k16Json -match '"disallowGaps"\s*:\s*\[\s*"KG3"\s*\]'
+            foreach ($other in $others) {
+                $text = $other | ConvertTo-Json -Depth 8
+                if ($text -match '"zero_signal"' -or $text -match '"disallowGaps"') { $leakJson = $true; break }
+            }
+            $banShown = $k16.PSObject.Properties['disallowGaps'].Value
+            $signalText = "K16 zero_signal.w5=$($k16.zero_signal.w5) changed=$($k16.zero_signal.changed) control=$($k16.zero_signal.control) disallowGaps=[$($banShown -join ',')]；其余 $($others.Count) 条不含这两项；检查问题 $($signal.Count) 条"
+        }
+        else { $signalText = '编译结果里没有 K16' }
+        $signalOk = (-not $signal.Count) -and $jsonOk -and -not $leakJson -and $others.Count -eq ($caseIds.Count - 1)
+        if (-not $jsonOk) { $signalText += '；K16 的 JSON 对不上字段' }
+        if ($leakJson) { $signalText += '；有别的用例带上了这两项' }
+    }
+    if (-not $signalOk) { $failed++ }
+    Write-Host ("  [{0}] 运行配置透传：{1}；该是 K16 含 zero_signal 与 disallowGaps [KG3]，其余用例没有" -f $(if ($signalOk) { '过' } else { '没过' }), $signalText)
+    if (-not $signalOk -and -not $Quiet -and $round) { foreach ($p in @($signal)) { Write-Host "        [$($p.code)] $($p.where)：$($p.text)" } }
+
+    $cloneConfig = {
+        param($config)
+        return (($config | ConvertTo-Json -Depth 30) | ConvertFrom-Json)
+    }
+    $k16Of = { param($config) @($config.cases | Where-Object { [string]$_.id -ceq 'K16' })[0] }
+    $dropProp = {
+        param($obj, [string]$name)
+        if ($obj -and $obj.PSObject.Properties[$name]) { $obj.PSObject.Properties.Remove($name) }
+    }
+    if ($round) {
+        $stripped = & $cloneConfig $round
+        $row = & $k16Of $stripped
+        & $dropProp $row 'zero_signal'
+        & $dropProp $row 'disallowGaps'
+        $strippedCodes = @(@(Test-WebRunZeroSignal -Config $stripped -Doc $read.doc) | ForEach-Object { $_.code } | Select-Object -Unique)
+        $stripOk = ($strippedCodes -ccontains 'run-zero-missing') -and ($strippedCodes -ccontains 'run-disallow-missing')
+        if (-not $stripOk) { $failed++ }
+        Write-Host ("  [{0}] 缺透传必红：拿掉 K16 的 zero_signal 和 disallowGaps 后判红（{1}）；该红在 run-zero-missing、run-disallow-missing" -f $(if ($stripOk) { '过' } else { '没过' }), $(if ($strippedCodes) { $strippedCodes -join '、' } else { '一条问题都没有' }))
+
+        $noBan = & $cloneConfig $round
+        $banRow = & $k16Of $noBan
+        & $dropProp $banRow 'disallowGaps'
+        $banCodes = @(@(Test-WebRunZeroSignal -Config $noBan -Doc $read.doc) | ForEach-Object { $_.code } | Select-Object -Unique)
+        $banOk = ($banCodes -ccontains 'run-disallow-missing') -and ($banCodes -cnotcontains 'run-zero-missing') -and ($banCodes -cnotcontains 'run-zero-leak')
+        if (-not $banOk) { $failed++ }
+        Write-Host ("  [{0}] 只缺 disallowGaps 必红：{1}；该红在 run-disallow-missing，且 zero_signal 仍算抄到了" -f $(if ($banOk) { '过' } else { '没过' }), $(if ($banCodes) { $banCodes -join '、' } else { '一条问题都没有' }))
+
+        $leaked = & $cloneConfig $round
+        $k17 = @($leaked.cases | Where-Object { [string]$_.id -ceq 'K17' })[0]
+        $k17 | Add-Member -NotePropertyName disallowGaps -NotePropertyValue @('KG3') -Force
+        $leakCodes = @(@(Test-WebRunZeroSignal -Config $leaked -Doc $read.doc) | ForEach-Object { $_.code } | Select-Object -Unique)
+        $leakOk = ($leakCodes.Count -eq 1) -and ($leakCodes -ccontains 'run-zero-leak')
+        if (-not $leakOk) { $failed++ }
+        Write-Host ("  [{0}] 其余用例被写上 disallowGaps 必红：K17 判红（{1}）；该红在 run-zero-leak" -f $(if ($leakOk) { '过' } else { '没过' }), $(if ($leakCodes) { $leakCodes -join '、' } else { '一条问题都没有' }))
+    }
+    else {
+        $failed += 3
+        Write-Host '  [没过] 缺透传必红：编译没过，反例没跑'
+        Write-Host '  [没过] 只缺 disallowGaps 必红：编译没过，反例没跑'
+        Write-Host '  [没过] 其余用例被写上 disallowGaps 必红：编译没过，反例没跑'
+    }
+    Write-Host "用例表检查的自测：$($tests.Count) 项加 4 项离线反例、1 项编译、1 项透传正例和 3 项透传反例，没过 $failed 项"
     exit $(if ($failed) { 1 } else { 0 })
 }
 
