@@ -125,30 +125,22 @@ async fn enqueue_full_rebuild(
     })
     .await
     .map_err(|error| anyhow::anyhow!("读文件最新会话的阻塞任务异常: {error}"))??;
-    let found = crate::data_interface::batch_scheduler::DiscoveredBatch {
-        project: state.owner_project.clone(),
-        dbnum,
-        db_type: state.db_type.clone(),
-        phase: crate::data_interface::initialization_phase::DataPhase::Design,
-        epoch_id: 0,
-        intent: crate::data_interface::batch_queue::BatchIntent::ModelOnly,
-        // 起点 0 = 整库重排（ADR-079）：任务按「从没追平过」那一档把 `DbSet@T` 上的每个根都重算。
-        model_start_sesno: Some(0),
-        path: source.file.clone(),
-        file_name: source
-            .file
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| state.file_name.clone()),
-        applied_sesno: state.applied_sesno,
-        file_latest_sesno: state.applied_sesno,
-        previous_observed_sesno: state.applied_sesno,
-        first_pending_sesno_time: None,
-        file_latest_sesno_time: state.applied_sesno_time.clone(),
-        reinit_requested: false,
-        regen_roots: Vec::new(),
-        catalogue_stamps: BTreeMap::new(),
-    };
+    // 钉在应用水位上：右端由任务自己取文件最新。
+    let found = crate::data_interface::batch_scheduler::DiscoveredBatch::whole_library_rebuild(
+        crate::data_interface::batch_scheduler::BatchFile {
+            project: state.owner_project.clone(),
+            dbnum,
+            db_type: state.db_type.clone(),
+            path: source.file.clone(),
+            file_name: source
+                .file
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| state.file_name.clone()),
+        },
+        state.applied_sesno,
+        state.applied_sesno_time.clone(),
+    );
     let outcome = crate::data_interface::batch_scheduler::BatchScheduler::global().enqueue(
         crate::data_interface::task_registry::TaskRegistry::global(),
         &found,
@@ -294,8 +286,8 @@ mod tests {
     fn the_reconcile_only_enqueues_model_only_tasks_and_never_mutates_the_database() {
         let source = include_str!("generator_reconcile.rs");
         let production = source.split_once("#[cfg(test)]").expect("test boundary").0;
-        assert!(production.contains("BatchIntent::ModelOnly"));
-        assert!(production.contains("model_start_sesno: Some(0)"));
+        // 排的是整库重排：ModelOnly、起点 0，由构造函数定（`batch_scheduler` 的用例钉着）。
+        assert!(production.contains("DiscoveredBatch::whole_library_rebuild("));
         assert!(production.contains("BatchScheduler::global().enqueue("));
         for forbidden in ["UPDATE dbnum_watermark", "DELETE", "wipe_dbnum", "REMOVE"] {
             assert!(!production.contains(forbidden), "{forbidden}");
