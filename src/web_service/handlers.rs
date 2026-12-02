@@ -6446,6 +6446,12 @@ pub struct DatacenterDeletesReq {
     /// `true` 只要已被接替的行、`false` 只要没被接替的（名称口径，#138）；缺省不筛。
     #[serde(default)]
     pub superseded: Option<bool>,
+    /// 类型过滤（如 `BRAN` 或逗号分隔 `BRAN,EQUI`，大小写不敏感）；兼容别名 `type`。
+    #[serde(default, alias = "type")]
+    pub noun: Option<String>,
+    /// 位号 / 类型 / 参考号关键字（子串匹配，大小写不敏感）。
+    #[serde(default)]
+    pub q: Option<String>,
 }
 
 /// `from` / `to` 的两种写法：RFC3339 带时区，或纯日期 `YYYY-MM-DD`（按北京时间零点）。
@@ -6472,6 +6478,28 @@ fn datacenter_deletes_time_bound(
                  或纯日期 YYYY-MM-DD，收到 {raw}"
             ))
         })
+}
+
+fn datacenter_deletes_nouns(raw: Option<&str>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for part in raw.unwrap_or_default().split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        if seen.insert(upper.clone()) {
+            out.push(upper);
+        }
+    }
+    out
+}
+
+fn datacenter_deletes_query(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
 }
 
 /// `reason` 查询参数：缺省 / 空串 = 两种都要，别的字串 → 400 `bad_request`。
@@ -6538,6 +6566,8 @@ pub(super) fn datacenter_deletes_filter(
         from,
         to,
         superseded: req.superseded,
+        nouns: datacenter_deletes_nouns(req.noun.as_deref()),
+        query: datacenter_deletes_query(req.q.as_deref()),
         start: req.start.unwrap_or(0),
         limit: req.limit.unwrap_or(0),
     })
@@ -6565,7 +6595,7 @@ pub async fn datacenter_deletes(
     Ok(Json(page))
 }
 
-/// `GET /api/v1/datacenter/deletes/tree` 的查询串（spec §4.14.1）：只收库与原因，时间 / 会话起点不进聚合。
+/// `GET /api/v1/datacenter/deletes/tree` 的查询串（spec §4.14.1）：收库、原因、`noun` 与 `q`。
 #[derive(Debug, Default, Deserialize)]
 pub struct DatacenterDeleteTreeReq {
     #[serde(flatten)]
@@ -6575,6 +6605,12 @@ pub struct DatacenterDeleteTreeReq {
     /// `deleted` | `renamed`（大小写不敏感）。缺省两种都要。
     #[serde(default)]
     pub reason: Option<String>,
+    /// 类型过滤（如 `BRAN` 或逗号分隔 `BRAN,EQUI`，大小写不敏感）；兼容别名 `type`。
+    #[serde(default, alias = "type")]
+    pub noun: Option<String>,
+    /// 位号 / 类型 / 参考号关键字（子串匹配，大小写不敏感）。
+    #[serde(default)]
+    pub q: Option<String>,
 }
 
 pub(super) fn datacenter_delete_tree_filter(
@@ -6584,6 +6620,8 @@ pub(super) fn datacenter_delete_tree_filter(
         crate::data_interface::datacenter_delete_reader::DeleteRecordFilter {
             dbnum: req.dbnum,
             reason: datacenter_deletes_reason(req.reason.as_deref())?,
+            nouns: datacenter_deletes_nouns(req.noun.as_deref()),
+            query: datacenter_deletes_query(req.q.as_deref()),
             ..Default::default()
         },
     )
@@ -8516,6 +8554,8 @@ mod tests {
                 from: None,
                 to: None,
                 superseded: None,
+                nouns: Vec::new(),
+                query: None,
                 start: 40,
                 limit: 20,
             }
@@ -8682,7 +8722,7 @@ mod tests {
         );
         assert_eq!(page.identity.project.as_deref(), Some("P"));
         let Query(tree) = Query::<DatacenterDeleteTreeReq>::try_from_uri(
-            &"http://local/api/v1/datacenter/deletes/tree?dbnum=7997&reason=renamed"
+            &"http://local/api/v1/datacenter/deletes/tree?dbnum=7997&reason=renamed&noun=bran,equi,bran&q=%20%2FC-CO%20"
                 .parse()
                 .expect("uri"),
         )
@@ -8691,6 +8731,19 @@ mod tests {
             (tree.dbnum, tree.reason.as_deref()),
             (Some(7997), Some("renamed"))
         );
+        let parsed_tree_filter = datacenter_delete_tree_filter(&tree).expect("tree filter ok");
+        assert_eq!(parsed_tree_filter.nouns, vec!["BRAN", "EQUI"]);
+        assert_eq!(parsed_tree_filter.query.as_deref(), Some("/c-co"));
+
+        let Query(page_q) = Query::<DatacenterDeletesReq>::try_from_uri(
+            &"http://local/api/v1/datacenter/deletes?type=equi&q=7997_13"
+                .parse()
+                .expect("uri"),
+        )
+        .expect("deletes q+type query parses");
+        let parsed_page_filter = datacenter_deletes_filter(&page_q).expect("page filter ok");
+        assert_eq!(parsed_page_filter.nouns, vec!["EQUI"]);
+        assert_eq!(parsed_page_filter.query.as_deref(), Some("7997_13"));
     }
 
     /// `GET /api/v1/name-diff` 的查询串（spec §4.17）：`refno` 可重复也可逗号分隔、两种写法都收；`a` / `b`

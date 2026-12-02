@@ -89,6 +89,10 @@ pub struct DeleteRecordFilter {
     pub to: Option<DateTime<Utc>>,
     /// 只要已被接替（`true`）/ 没被接替（`false`）的行；`None` 不筛。现算的标记进不了 WHERE，给了它就整表读出再筛、再分页。
     pub superseded: Option<bool>,
+    /// 只要指定类型（`BRAN` / `EQUI` / …，大写）；空 = 全部类型。
+    pub nouns: Vec<String>,
+    /// 关键字过滤（小写），命中位号 `name`、类型 `type` 或 `refno`（`a/b` 或 `a_b`）之一即保留。
+    pub query: Option<String>,
     /// 跳过前几条（`START`）。
     pub start: usize,
     /// 一页几条；`0` 按 [`DEFAULT_LIMIT`]，超过 [`MAX_LIMIT`] 夹到上限。
@@ -96,6 +100,45 @@ pub struct DeleteRecordFilter {
 }
 
 impl DeleteRecordFilter {
+    /// 是否带有需要读出后再在内存中过滤的条件（`noun` / `query`）。
+    pub fn has_post_sql_filter(&self) -> bool {
+        !self.nouns.is_empty() || self.query.is_some()
+    }
+
+    /// 是否需要整表按 WHERE 读出后再在内存中计算或过滤，而不是直接走 SQL 分页。
+    pub fn needs_full_scan(&self) -> bool {
+        self.superseded.is_some() || self.has_post_sql_filter()
+    }
+
+    fn matches_raw_row(&self, row: &RawRow) -> bool {
+        if !self.nouns.is_empty() {
+            let matched_noun = row
+                .noun
+                .as_deref()
+                .map(|raw| raw.trim().to_ascii_uppercase())
+                .is_some_and(|noun| self.nouns.iter().any(|want| want == &noun));
+            if !matched_noun {
+                return false;
+            }
+        }
+        if let Some(q) = self.query.as_deref() {
+            let refno_u64 = row.refno.refno();
+            let pdms = refno_u64.to_pdms_str().to_ascii_lowercase();
+            let underscore = pdms.replace('/', "_");
+            let name_hit = row
+                .name
+                .as_deref()
+                .is_some_and(|name| name.to_ascii_lowercase().contains(q));
+            let noun_hit = row
+                .noun
+                .as_deref()
+                .is_some_and(|noun| noun.to_ascii_lowercase().contains(q));
+            if !name_hit && !noun_hit && !pdms.contains(q) && !underscore.contains(q) {
+                return false;
+            }
+        }
+        true
+    }
     /// 实际生效的页大小。
     pub fn effective_limit(&self) -> usize {
         if self.limit == 0 {
@@ -380,8 +423,8 @@ pub async fn list_delete_records_with(
     rules: &NameRules,
 ) -> anyhow::Result<DeleteRecordsPage> {
     let limit = filter.effective_limit();
-    let (rows, mut total) = if filter.superseded.is_some() {
-        let rows: Vec<RawRow> = db
+    let (mut rows, mut total) = if filter.needs_full_scan() {
+        let mut rows: Vec<RawRow> = db
             .query(filter.all_sql())
             .await
             .context("读 datacenter_delete 传输失败")?
@@ -389,6 +432,9 @@ pub async fn list_delete_records_with(
             .context("读 datacenter_delete 语句失败")?
             .take(0)
             .context("解 datacenter_delete 行")?;
+        if filter.has_post_sql_filter() {
+            rows.retain(|row| filter.matches_raw_row(row));
+        }
         let total = rows.len();
         (rows, total)
     } else {
@@ -415,6 +461,8 @@ pub async fn list_delete_records_with(
     if let Some(want) = filter.superseded {
         rows.retain(|(_, _, successor)| successor.is_some() == want);
         total = rows.len();
+    }
+    if filter.needs_full_scan() {
         rows = rows.into_iter().skip(filter.start).take(limit).collect();
     }
 
@@ -497,6 +545,9 @@ pub struct DeleteRecordTree {
     pub unassigned_superseded: usize,
     /// 按 `site_name` 排、没名字的在后、同名按 refno；认不出 SITE 的那一组（`site_refno = null`）垫底。
     pub sites: Vec<DeleteTreeSite>,
+    /// 本库当前待删除表内可选类型（大写升序；在 `noun` / `q` 过滤前采集，便于 UI 类型下拉保持完整）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nouns: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -571,24 +622,7 @@ pub async fn delete_record_tree_with(
     filter: &DeleteRecordFilter,
     rules: &NameRules,
 ) -> anyhow::Result<DeleteRecordTree> {
-    let counts: Vec<ZoneCountRow> = db
-        .query(filter.zone_count_sql())
-        .await
-        .context("按 ZONE 计数 datacenter_delete 传输失败")?
-        .check()
-        .context("按 ZONE 计数 datacenter_delete 语句失败")?
-        .take(0)
-        .context("解 datacenter_delete 按 ZONE 的计数")?;
-    let mut unassigned = 0;
-    let mut zone_counts = Vec::new();
-    for row in counts {
-        match row.zone_refno {
-            Some(zone) => zone_counts.push((zone.refno(), row.n)),
-            None => unassigned += row.n,
-        }
-    }
-    let zones = zone_rows_of(db, zone_counts.iter().map(|(zone, _)| *zone)).await?;
-    let rows: Vec<RawRow> = db
+    let mut rows: Vec<RawRow> = db
         .query(filter.all_sql())
         .await
         .context("读 datacenter_delete 传输失败")?
@@ -596,6 +630,31 @@ pub async fn delete_record_tree_with(
         .context("读 datacenter_delete 语句失败")?
         .take(0)
         .context("解 datacenter_delete 行")?;
+    let available_nouns: Vec<String> = rows
+        .iter()
+        .filter_map(|row| {
+            row.noun
+                .as_deref()
+                .map(|raw| raw.trim().to_ascii_uppercase())
+                .filter(|noun| !noun.is_empty())
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if filter.has_post_sql_filter() {
+        rows.retain(|row| filter.matches_raw_row(row));
+    }
+
+    let mut unassigned = 0;
+    let mut zone_map: std::collections::BTreeMap<RefU64, usize> = std::collections::BTreeMap::new();
+    for row in &rows {
+        match row.zone_refno.as_ref() {
+            Some(zone) => *zone_map.entry(zone.refno()).or_default() += 1,
+            None => unassigned += 1,
+        }
+    }
+    let zone_counts: Vec<(RefU64, usize)> = zone_map.into_iter().collect();
+    let zones = zone_rows_of(db, zone_counts.iter().map(|(zone, _)| *zone)).await?;
     let successors = superseded_by_of(db, rows.iter().map(RawRow::identity), rules).await?;
     let mut superseded: HashMap<Option<RefU64>, usize> = HashMap::new();
     for row in &rows {
@@ -605,7 +664,9 @@ pub async fn delete_record_tree_with(
                 .or_default() += 1;
         }
     }
-    Ok(assemble_tree(zone_counts, unassigned, &zones, &superseded))
+    let mut tree = assemble_tree(zone_counts, unassigned, &zones, &superseded);
+    tree.nouns = available_nouns;
+    Ok(tree)
 }
 
 /// ZONE 的 `pe` 行（显式 record id 点查，软删行照样在场）；`pe` 里没有的 ZONE 不在结果里。
@@ -716,6 +777,7 @@ fn assemble_tree(
         superseded: superseded.values().sum(),
         unassigned_superseded: superseded.get(&None).copied().unwrap_or(0),
         sites,
+        nouns: Vec::new(),
     }
 }
 
@@ -1233,6 +1295,7 @@ mod tests {
                 "unassigned": 2,
                 "superseded": 0,
                 "unassigned_superseded": 0,
+                "nouns": ["BRAN", "EQUI", "HANG", "SUPPO"],
                 "sites": [
                     { "site_refno": "7997/10", "site_name": "/0AUX", "site_deleted": true, "count": 1, "superseded_count": 0,
                       "zones": [{ "zone_refno": "7997/11", "zone_name": "/0AUX-Z1", "zone_deleted": true, "count": 1, "superseded_count": 0 }] },
@@ -1341,6 +1404,7 @@ mod tests {
                 superseded: 0,
                 unassigned_superseded: 0,
                 sites: Vec::new(),
+                nouns: Vec::new(),
             },
             "表还不存在的新库稳定回空树"
         );
@@ -1472,5 +1536,113 @@ mod tests {
             .take(0)
             .expect("count rows");
         assert_eq!(still[0].n, 7, "标记不落库");
+    }
+
+    /// 按位号关键字 `query` 与类型 `nouns` 过滤树与分页，并与 `superseded` 组合分页一致；
+    /// `tree.nouns` 在按类型收窄时仍保留全库可选类型，便于 UI 下拉保持完整。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn filters_tree_and_pages_by_query_and_noun() {
+        let db = connect("mem://").await.expect("mem boots");
+        db.use_ns("dc_delete")
+            .use_db("q_noun")
+            .await
+            .expect("use db");
+        db.query(crate::fast_model::pdms_inst::INST_RELATE_INDEX_SQL)
+            .await
+            .expect("schema transport")
+            .check()
+            .expect("schema");
+        let pe = format!(
+            "CREATE {s2} SET noun = 'SITE', name = '/1PTU-PIPE';\n\
+             CREATE {z5} SET noun = 'ZONE', name = '/Z-PIPE', owner = {s2};\n\
+             CREATE {z6} SET noun = 'ZONE', name = '/Z-EQUIP', owner = {s2};\n\
+             CREATE pe:7997_100 SET noun = 'BRAN', name = '/C-CO-1R341-B', dbnum = 7997;",
+            s2 = refu(2).to_pe_key(),
+            z5 = refu(5).to_pe_key(),
+            z6 = refu(6).to_pe_key(),
+        );
+        db.query(pe).await.expect("pe").check().expect("pe check");
+        let rows = [
+            (11u64, "/C-CO-1R341-B", "BRAN", Some(5u64), "deleted"),
+            (12, "/C-CO-1R341-B", "EQUI", Some(6), "deleted"),
+            (13, "/PUMP-02", "EQUI", Some(6), "renamed"),
+            (14, "/SUPP-01", "SUPPO", None, "deleted"),
+        ];
+        for (n, name, noun, zone, reason) in rows {
+            db.query(render_datacenter_delete_insert_ignore(
+                &DatacenterDeleteRecord {
+                    refno: refu(n),
+                    name,
+                    noun,
+                    zone: zone.map(refu),
+                    dbnum: 7997,
+                    sesno: n as u32,
+                    sesno_time: None,
+                    reason,
+                },
+            ))
+            .await
+            .expect("insert")
+            .check()
+            .expect("insert check");
+        }
+
+        // 1) 同名关键字 `1r341` 同时命中 BRAN 和 EQUI，跨越两个 ZONE。
+        let tree_q = delete_record_tree(
+            &db,
+            &DeleteRecordFilter {
+                query: Some("1r341".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("tree q");
+        assert_eq!((tree_q.total, tree_q.unassigned, tree_q.superseded), (2, 0, 1));
+        assert_eq!(tree_q.nouns, vec!["BRAN", "EQUI", "SUPPO"]);
+
+        // 2) 只筛 `EQUI`，tree.nouns 依然保留 `BRAN`, `EQUI`, `SUPPO`；`unassigned`（只有 SUPPO）不再统计。
+        let tree_equi = delete_record_tree(
+            &db,
+            &DeleteRecordFilter {
+                nouns: vec!["EQUI".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("tree equi");
+        assert_eq!((tree_equi.total, tree_equi.unassigned, tree_equi.superseded), (2, 0, 0));
+        assert_eq!(tree_equi.nouns, vec!["BRAN", "EQUI", "SUPPO"]);
+        assert_eq!(tree_equi.sites[0].zones.len(), 1);
+        assert_eq!(tree_equi.sites[0].zones[0].zone_refno, "7997/6");
+
+        // 3) 分页口按 `refno`（斜杠或下划线）及逗号多类型过滤，并与 superseded 组合。
+        let by_ref = list_delete_records(
+            &db,
+            &DeleteRecordFilter {
+                query: Some("7997_13".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("list refno");
+        assert_eq!(by_ref.total, 1);
+        assert_eq!(by_ref.items[0].name, "/PUMP-02");
+
+        let combo = list_delete_records(
+            &db,
+            &DeleteRecordFilter {
+                nouns: vec!["BRAN".into(), "EQUI".into()],
+                query: Some("1r341".into()),
+                superseded: Some(false),
+                start: 0,
+                limit: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("list combo");
+        assert_eq!(combo.total, 1);
+        assert!(!combo.has_more);
+        assert_eq!(combo.items[0].noun, "EQUI");
     }
 }
