@@ -1639,7 +1639,79 @@ fn return_cache(pool: &CachePool, cache: CatalogueMeshCache) {
         .push(cache);
 }
 
-/// The roots of one production run, and the sliding window that keeps their
+/// 环境变量名：生成可以跑在组装前面多远（[`run_ahead`]）。
+pub const RUN_AHEAD_ELEMENTS_ENV: &str = "AIOS_MODEL_RUN_AHEAD_ELEMENTS";
+
+/// 下游是谁，决定生成可以跑在组装前面多远（[`run_ahead`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunAheadFor {
+    /// 下游是进程内投影（页面上的按需生成、数据批次的模型重生成）：收一片只要几十毫秒，生成不被它拖着。
+    /// 领先按元素预算——缺省一片的量（`model_memory_slice_elements`），`AIOS_MODEL_RUN_AHEAD_ELEMENTS` 可调。
+    Projection,
+    /// 下游直接渲染、写库（整库初始化）：收一片要几秒，生成本来就停下来等它。领先照旧按根数。
+    ///
+    /// 这一档不跟着元素预算走是量出来的（2026-12-01，AMS 7997 / 1112 / 8000 三个库先后初始化，私有内存每秒采一次）：
+    /// 按根数 16 根时峰值 2.4 GB；按元素预算 8,000 时 2.9 GB，32,000 时 3.7 GB——下游收不动的时候，领先得越远，
+    /// 同时在算的根和攒着没取走的根就越多，而初始化并没有因此变快（它卡在写库上）。
+    DirectWrite,
+}
+
+/// How far generation may run ahead of the assembler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunAhead {
+    /// The original window: a worker may start a root at most this many roots
+    /// past the last one the assembler took.  Kept as the rollback
+    /// (`AIOS_MODEL_RUN_AHEAD_ELEMENTS=0`).
+    Roots(usize),
+    /// Finished roots the assembler has not taken yet may hold at most
+    /// `budget` generated elements between them — and once that is spent, a
+    /// worker may still start a root within `roots` of the last one the
+    /// assembler took.  The second half is the original window kept as a
+    /// floor: a database of fat roots (thousands of elements each) spends an
+    /// element budget on one or two of them, and must not end up with less
+    /// run-ahead than it had before.
+    Elements { budget: usize, roots: usize },
+}
+
+/// 取值规则。[`RunAheadFor::DirectWrite`] 一律按根数（`roots_window` 根），不看环境变量。
+/// [`RunAheadFor::Projection`]：没设、空白、认不出的值 → 一片的元素预算（`slice_elements`）；`0` → 回到按根数的
+/// 老窗口（回退开关）；别的数就是元素预算本身。
+///
+/// 缺省取一片而不是更多：等着被取走的是烘焙之后的根（[`BakedSnapshot`]，网格已经在盘上），一片的量是十几 MB，
+/// 而 7997 最大的 SITE 上 8,000 与 32,000 出片一样快（7.4 到 7.5 秒对 6.9 到 7.5 秒）——队头慢的那几根
+/// 拖不了一片那么久。
+fn run_ahead_from(
+    consumer: RunAheadFor,
+    raw: Option<&str>,
+    slice_elements: usize,
+    roots_window: usize,
+) -> RunAhead {
+    let roots = roots_window.max(1);
+    if consumer == RunAheadFor::DirectWrite {
+        return RunAhead::Roots(roots);
+    }
+    match raw
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .and_then(|raw| raw.parse::<usize>().ok())
+    {
+        Some(0) => RunAhead::Roots(roots),
+        Some(budget) => RunAhead::Elements { budget, roots },
+        None => RunAhead::Elements {
+            budget: slice_elements.max(1),
+            roots,
+        },
+    }
+}
+
+/// 这一次生产的领先预算。环境变量进程启动后读一次；切片预算与 cohort 宽度每次现读（配置可以热改）。
+fn run_ahead(consumer: RunAheadFor, slice_elements: usize, roots_window: usize) -> RunAhead {
+    static RAW: OnceLock<Option<String>> = OnceLock::new();
+    let raw = RAW.get_or_init(|| std::env::var(RUN_AHEAD_ELEMENTS_ENV).ok());
+    run_ahead_from(consumer, raw.as_deref(), slice_elements, roots_window)
+}
+
+/// The roots of one production run, and the run-ahead budget that keeps their
 /// generated geometry bounded.
 ///
 /// Workers claim by index and write back **into their own slot**; the assembler
@@ -1647,30 +1719,72 @@ fn return_cache(pool: &CachePool, cache: CatalogueMeshCache) {
 /// what makes slice boundaries and the `Required` verdict reproducible, and it
 /// is why `geometry_workers = 1` replays the old sequential run exactly.
 ///
-/// The window is what replaces a per-cohort barrier.  Waiting for a whole
+/// The budget is what replaces a per-cohort barrier.  Waiting for a whole
 /// cohort to finish before starting the next one costs the slowest root of
-/// every cohort, and geometry load is long-tailed; here a worker may run up to
-/// `window` roots ahead of the last one the assembler took, so only the head of
-/// the line can stall anyone.
+/// every cohort, and geometry load is long-tailed.  A fixed window of roots
+/// has the same disease in a milder form: with 16 roots of run-ahead, one slow
+/// root at the head of the line idles every other worker as soon as the 15
+/// behind it are done (7997's largest SITE held 5.6 of 16 permits on average).
+/// So the bound is on what the run-ahead actually costs — the elements parked
+/// in finished roots the assembler has not taken yet ([`RunAhead::Elements`]) —
+/// and a slow head only stalls the others once that much has piled up behind
+/// it, with the old window of roots kept as the floor.
 struct RootQueue {
     roots: Vec<RefNo>,
     /// Next index a worker may claim.
     next: std::sync::atomic::AtomicUsize,
     /// How many roots the assembler has taken off the front.
     committed: std::sync::atomic::AtomicUsize,
-    window: usize,
+    run_ahead: RunAhead,
+    /// Elements held by finished roots the assembler has not taken yet.  Only
+    /// written under the `slots` lock, so a slot and its weight move together.
+    parked: std::sync::atomic::AtomicUsize,
+    /// The assembler is gone ([`AbandonOnDrop`]): nobody will take another root.
+    abandoned: std::sync::atomic::AtomicBool,
     slots: std::sync::Mutex<Vec<Option<anyhow::Result<BakedSnapshot>>>>,
+    /// Wakes the assembler whenever a root lands in its slot, not only when a
+    /// worker runs out of roots to claim: the sooner the head is taken, the
+    /// sooner its slice goes downstream and its weight leaves the budget.
+    landed: tokio::sync::Notify,
 }
 
 impl RootQueue {
-    fn new(roots: Vec<RefNo>, window: usize) -> Self {
+    fn new(roots: Vec<RefNo>, run_ahead: RunAhead) -> Self {
         let slots = std::sync::Mutex::new((0..roots.len()).map(|_| None).collect());
         Self {
             roots,
             next: std::sync::atomic::AtomicUsize::new(0),
             committed: std::sync::atomic::AtomicUsize::new(0),
-            window,
+            run_ahead,
+            parked: std::sync::atomic::AtomicUsize::new(0),
+            abandoned: std::sync::atomic::AtomicBool::new(false),
             slots,
+            landed: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// What a finished root weighs against the run-ahead budget: its generated
+    /// elements, and never less than one — a run of empty or failed roots must
+    /// still fill the budget when nobody is taking them.
+    fn weight(outcome: &anyhow::Result<BakedSnapshot>) -> usize {
+        outcome
+            .as_ref()
+            .map_or(1, |snapshot| snapshot.elements.len().max(1))
+    }
+
+    /// One past the last index a worker may start right now.
+    fn ceiling(&self) -> usize {
+        use std::sync::atomic::Ordering::Acquire;
+        if self.abandoned.load(Acquire) {
+            return 0;
+        }
+        match self.run_ahead {
+            RunAhead::Elements { budget, .. } if self.parked.load(Acquire) < budget => {
+                self.roots.len()
+            }
+            RunAhead::Roots(window) | RunAhead::Elements { roots: window, .. } => {
+                self.roots.len().min(self.committed.load(Acquire) + window)
+            }
         }
     }
 
@@ -1678,25 +1792,17 @@ impl RootQueue {
     /// it to decide how many workers to keep resident.
     fn claimable(&self) -> usize {
         let next = self.next.load(std::sync::atomic::Ordering::Acquire);
-        let ceiling = self
-            .roots
-            .len()
-            .min(self.committed.load(std::sync::atomic::Ordering::Acquire) + self.window);
-        ceiling.saturating_sub(next)
+        self.ceiling().saturating_sub(next)
     }
 
-    /// Claim the next root, or `None` when the run is done or the window is
-    /// full.  Returning `None` is how a worker hands its permit back rather
+    /// Claim the next root, or `None` when the run is done or the budget is
+    /// spent.  Returning `None` is how a worker hands its permit back rather
     /// than waiting on the assembler: a permit holder that waits is exactly the
     /// capacity inversion ADR-052 opens with.
     fn claim(&self) -> Option<(usize, RefNo)> {
         let mut next = self.next.load(std::sync::atomic::Ordering::Acquire);
         loop {
-            let ceiling = self
-                .roots
-                .len()
-                .min(self.committed.load(std::sync::atomic::Ordering::Acquire) + self.window);
-            if next >= ceiling {
+            if next >= self.ceiling() {
                 return None;
             }
             match self.next.compare_exchange_weak(
@@ -1712,33 +1818,59 @@ impl RootQueue {
     }
 
     fn store(&self, slot: usize, outcome: anyhow::Result<BakedSnapshot>) {
-        self.slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)[slot] = Some(outcome);
+        let weight = Self::weight(&outcome);
+        {
+            let mut slots = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slots[slot] = Some(outcome);
+            self.parked
+                .fetch_add(weight, std::sync::atomic::Ordering::Release);
+        }
+        self.landed.notify_one();
     }
 
     /// Take the next root in source order, if its worker has finished.  Taking
-    /// it is also what slides the window forward.
+    /// it is also what gives its weight back to the budget and slides the
+    /// window of roots forward.
     fn take_ready(&self) -> Option<(RefNo, anyhow::Result<BakedSnapshot>)> {
         let committed = self.committed.load(std::sync::atomic::Ordering::Acquire);
-        let outcome = self
-            .slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_mut(committed)?
-            .take()?;
+        let outcome = {
+            let mut slots = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let outcome = slots.get_mut(committed)?.take()?;
+            self.parked
+                .fetch_sub(Self::weight(&outcome), std::sync::atomic::Ordering::Release);
+            outcome
+        };
         self.committed
             .store(committed + 1, std::sync::atomic::Ordering::Release);
         Some((self.roots[committed], outcome))
     }
 }
 
+/// Tells the workers of a run that its assembler is gone — it returned early
+/// (a `Required` failure, a closed consumer) or was dropped mid-await — so they
+/// stop at their next claim instead of generating into slots nobody will take.
+struct AbandonOnDrop(Arc<RootQueue>);
+
+impl Drop for AbandonOnDrop {
+    fn drop(&mut self) {
+        self.0
+            .abandoned
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// One resident worker: one permit, one catalogue cache, and a loop that keeps
-/// claiming until the run is done or the window is full.
+/// claiming until the run is done or the run-ahead budget is spent.
 ///
 /// Dropping the returned future does not cancel the closure — a synchronous CPU
-/// segment cannot be interrupted.  An abandoned worker stops on its own within
-/// at most `window` roots, because nothing is advancing `committed` any more.
+/// segment cannot be interrupted.  An abandoned worker stops at its next claim:
+/// the assembler's [`AbandonOnDrop`] closes the queue on its way out.
 fn spawn_generation_worker(
     set: Arc<DbSet>,
     index: Arc<SourceIndex>,
@@ -1782,6 +1914,8 @@ fn spawn_generation_worker(
                 );
             }
             let lod1_micros = lod1_started.elapsed().as_micros();
+            crate::bench_probe::add("gen.root.evaluate", evaluate_micros);
+            crate::bench_probe::add("gen.root.bake", bake_micros);
             // 一根一行的生成账：整库那一档的墙钟压在哪几根上、是取数+几何还是烘焙，
             // 只有按根记才看得出来——按批记会把长尾摊平（7999 上 25 根里几根就占了 80%）。
             log::info!(
@@ -1944,6 +2078,11 @@ impl<V: Clone> DbnumLru<V> {
         keys.iter()
             .filter_map(|key| self.entries.remove(key).map(|(value, _)| value))
             .collect()
+    }
+
+    /// 全部忘掉（闲下来之后的释放），不计入按上限的逐出数。
+    fn forget_all(&mut self) -> Vec<V> {
+        self.entries.drain().map(|(_, (value, _))| value).collect()
     }
 
     /// 摘掉单条过期缓存（例如它打开的目录依赖库已前移），不计入按上限的逐出数。
@@ -2153,34 +2292,58 @@ pub(crate) fn historical_input_stats() -> crate::fast_model::historical_input::H
     historical_input_cache().stats()
 }
 
+fn lookup_current_cached<V: Clone>(
+    cache: &std::sync::Mutex<DbnumLru<V>>,
+    key: &GenerationInputKey,
+    is_current: impl FnOnce(&V) -> bool,
+) -> Option<V> {
+    // Release the mutex before running `is_current` (which checks file headers) and before
+    // re-locking to evict a stale entry; `if let Some(v) = cache.lock()...` keeps the guard
+    // alive across the entire `if let` body and self-deadlocks when evicting.
+    let cached = {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_touch(key)
+    };
+    let value = cached?;
+    if is_current(&value) {
+        return Some(value);
+    }
+    let stale = {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove_key(key)
+    };
+    drop(stale);
+    drop(value);
+    None
+}
+
 fn generation_input(
     service: &E3dModelService,
     dbnum: u32,
     source_sesno: u32,
 ) -> anyhow::Result<GenerationInput> {
+    // 闲下来之后的释放从这一刻重新算时间（命中缓存也算，`model_idle_release`）。
+    crate::fast_model::model_idle_release::note_generation_use();
     let cache = generation_input_cache();
     let key = (
         dbnum,
         source_sesno,
         generation_input_identity(service, dbnum),
     );
-    if let Some(value) = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get_touch(&key)
-    {
-        if generation_input_still_current(service, &value) {
-            return Ok(value);
+    if let Some(value) = lookup_current_cached(cache, &key, |cached| {
+        let current = generation_input_still_current(service, cached);
+        if !current {
+            log::info!(
+                "dbnum={dbnum} sesno={source_sesno} 生成输入缓存的依赖库或对等库会话已前移，丢弃陈旧 DbSet 重建"
+            );
         }
-        let stale = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove_key(&key);
-        drop(stale);
-        drop(value);
-        log::info!(
-            "dbnum={dbnum} sesno={source_sesno} 生成输入缓存的依赖库或对等库会话已前移，丢弃陈旧 DbSet 重建"
-        );
+        current
+    }) {
+        return Ok(value);
     }
     let input = build_generation_input(service, dbnum, source_sesno)?;
     // 按库数上限（ADR-084，`model_generation_input_max_dbnums`，0 = 不限）：被替 / 被逐的那几份在锁外 drop。
@@ -2308,6 +2471,38 @@ pub(crate) fn forget_generation_input(dbnum: u32) -> usize {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .forget_dbnum(dbnum);
     removed.len()
+}
+
+/// [`forget_all_generation_inputs`] 放掉了什么。体量是放之前量的（`generation_input_cache_footprint`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct GenerationInputsReleased {
+    /// 放掉了几份（一库一份）。
+    pub inputs: usize,
+    /// 这几份的元素缓存里有多少条解析记录。
+    pub parsed_entries: usize,
+    /// 这几份的元素缓存估算多少字节。
+    pub approx_bytes: usize,
+}
+
+/// 生成输入缓存整份放掉（`model_idle_release`：生成闲下来之后）。
+///
+/// 与 [`forget_generation_input`] 同一口径：还握着 `Arc` 的调用方照旧用完，下一次 `generation_input` 从文件重开；
+/// 放掉的值在缓存锁外 drop。历史输入缓存与窗口计划缓存不在这里——它们各有各的容量，窗口计划重算一遍是分钟级的，
+/// 闲下来不该顺手丢掉；三份一起清的是 [`forget_all_cached_db_handles`]（共享盘失联时用，那是另一回事）。
+pub(crate) fn forget_all_generation_inputs() -> GenerationInputsReleased {
+    let Some(cache) = GENERATION_INPUT_CACHE.get() else {
+        return GenerationInputsReleased::default();
+    };
+    let footprint = generation_input_cache_footprint();
+    let removed: Vec<GenerationInput> = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .forget_all();
+    GenerationInputsReleased {
+        inputs: removed.len(),
+        parsed_entries: footprint.iter().map(|db| db.parsed_entries).sum(),
+        approx_bytes: footprint.iter().map(|db| db.approx_bytes).sum(),
+    }
 }
 
 /// 目录库前移后，主动逐出所有在其 `dependency_sessions` 里打开过这些目录库的
@@ -2858,17 +3053,25 @@ impl E3dModelService {
     /// the atomic publication unit.
     ///
     /// Generation runs continuously: `min(quota, claimable)` resident workers
-    /// keep claiming roots off a shared queue, and may run up to
-    /// `model_regen_execution_group` roots ahead of the last one folded into a
-    /// slice.  That run-ahead is what decouples generation from publication —
-    /// the workers do not stop at every cohort boundary waiting for the slowest
-    /// root in it — and it is also the memory bound: the peak is one window of
-    /// generated roots plus the partial slice.  Under parallel workers the
-    /// element budget can only seal *publication* slices, not cap the in-flight
-    /// set: N workers means N roots being built no matter what the budget says.
-    /// Projects whose roots are unusually fat should lower
-    /// `model_regen_execution_group`, which narrows the window and the cohort
-    /// together.
+    /// keep claiming roots off a shared queue, and may run ahead of the last
+    /// root folded into a slice until the finished roots waiting to be taken
+    /// hold [`run_ahead`] elements between them (one slice's worth unless
+    /// `AIOS_MODEL_RUN_AHEAD_ELEMENTS` says otherwise; a `consumer` that writes
+    /// straight to the database keeps the fixed window of roots, see
+    /// [`RunAheadFor`]).  That run-ahead is what
+    /// decouples generation from publication — the workers do not stop at every
+    /// cohort boundary waiting for the slowest root in it, nor behind one slow
+    /// root at the head of the line — and it is also the memory bound: the peak
+    /// is one run-ahead budget of baked roots, plus the roots being built, plus
+    /// the partial slice.  Under parallel workers neither budget caps the
+    /// in-flight set: N workers means N roots being built no matter what the
+    /// budgets say, and each of them still lands after the budget is spent.
+    /// `AIOS_MODEL_RUN_AHEAD_ELEMENTS=0` restores the fixed window of
+    /// `model_regen_execution_group` roots.
+    ///
+    /// The assembler wakes on every finished root, not only when a worker runs
+    /// out of roots to claim: a slice is sealed and handed downstream as soon
+    /// as its last root lands, while the workers keep going.
     ///
     /// The producer takes no `db_generation_lock`: reading the source file and
     /// evaluating geometry touches neither the projection store nor the root
@@ -2882,6 +3085,7 @@ impl E3dModelService {
         failure_policy: GeometryFailurePolicy,
         sink: &tokio::sync::mpsc::Sender<GeneratedMemoryBatch>,
         rooms: Option<Arc<crate::fast_model::room_model::MemoryRoomCalculator>>,
+        consumer: RunAheadFor,
     ) -> anyhow::Result<()> {
         let pin = self.pin(dbnum)?;
         let source_sesno = self.source_session(pin)?;
@@ -2898,13 +3102,17 @@ impl E3dModelService {
         // evaluating inside that mutex is the convoy ADR-052 opens with — and
         // the pool outlives the waves so the window is the whole run.
         let caches = CachePool::default();
-        let queue = Arc::new(RootQueue::new(roots, root_budget));
+        let queue = Arc::new(RootQueue::new(
+            roots,
+            run_ahead(consumer, element_budget, root_budget),
+        ));
+        let _abandon = AbandonOnDrop(queue.clone());
         let mut workers = futures::stream::FuturesUnordered::new();
         let mut slice = MemorySlice::default();
         loop {
-            // Top the pool back up: a worker that hit the window returned its
-            // permit rather than sit on it, so it has to be re-launched once
-            // the assembler slid the window forward.
+            // Top the pool back up: a worker that found the budget spent
+            // returned its permit rather than sit on it, so it has to be
+            // re-launched once the assembler took roots off the front.
             let wanted = crate::fast_model::concurrency::resident_workers(queue.claimable());
             while workers.len() < wanted {
                 workers.push(spawn_generation_worker(
@@ -2916,10 +3124,24 @@ impl E3dModelService {
                     rooms.clone(),
                 ));
             }
-            let Some(finished) = futures::StreamExt::next(&mut workers).await else {
+            // Nothing left to claim and nobody running: every root has landed
+            // and the drain below took them all on the previous turn.  (A
+            // worker that has finished but was not reaped yet still counts as
+            // running here, so its last root cannot be left behind.)
+            if workers.is_empty() {
                 break;
-            };
-            finished?;
+            }
+            let waiting = crate::bench_probe::span("gen.wait_worker");
+            tokio::select! {
+                biased;
+                finished = futures::StreamExt::next(&mut workers) => {
+                    if let Some(finished) = finished {
+                        finished?;
+                    }
+                }
+                () = queue.landed.notified() => {}
+            }
+            drop(waiting);
             while let Some((root, outcome)) = queue.take_ready() {
                 // A root that cannot be read or evaluated is one dead letter,
                 // not a reason to drop the whole page: a single permanently
@@ -2947,10 +3169,13 @@ impl E3dModelService {
                             .with_context(|| format!("generate root {root}"));
                     }
                 }
-                if slice.is_full(root_budget, element_budget)
-                    && !slice.deliver(dbnum, source_sesno, &input, sink).await
-                {
-                    return Ok(());
+                if slice.is_full(root_budget, element_budget) {
+                    // 下游（投影、渲染、写库）没腾出位置时生产端就停在这一句上；这一格的累计用时
+                    // 就是生成被下游拖住的时间（`bench_probe`）。
+                    let _deliver_probe = crate::bench_probe::span("gen.deliver");
+                    if !slice.deliver(dbnum, source_sesno, &input, sink).await {
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -2965,8 +3190,13 @@ impl E3dModelService {
         mut batch: GeneratedMemoryBatch,
         failure_policy: GeometryFailurePolicy,
     ) -> anyhow::Result<E3dPersistReport> {
+        let lock_probe = crate::bench_probe::span("persist.db_generation_lock_wait");
         let _generation_guard = db_generation_lock(batch.dbnum).lock_owned().await;
+        drop(lock_probe);
+        let older_probe = crate::bench_probe::span("persist.ensure_not_older");
         ensure_not_older_than_persisted(batch.dbnum, batch.source_sesno).await?;
+        drop(older_probe);
+        let _commit_probe = crate::bench_probe::span("persist.commit_slice");
         let chunk_size = crate::options::model_regen_execution_group().max(1);
         let snapshots = std::mem::take(&mut batch.snapshots);
         let mut total = E3dPersistReport::default();
@@ -3029,6 +3259,7 @@ impl E3dModelService {
                     GeometryFailurePolicy::BestEffortFallback,
                     &tx,
                     None,
+                    RunAheadFor::DirectWrite,
                 )
                 .await;
             drop(tx);
@@ -3133,8 +3364,16 @@ impl E3dModelService {
         crate::native_runtime::ensure_geometry_runtime()?;
         let (sender, mut receiver) = tokio::sync::mpsc::channel::<GeneratedMemoryBatch>(1);
         let produce = async move {
+            let _probe = crate::bench_probe::span("gen.produce_slices");
             let outcome = self
-                .produce_slices(dbnum, roots, failure_policy, &sender, rooms)
+                .produce_slices(
+                    dbnum,
+                    roots,
+                    failure_policy,
+                    &sender,
+                    rooms,
+                    RunAheadFor::Projection,
+                )
                 .await;
             // Closing the last sender is what ends the consumer's loop.
             drop(sender);
@@ -5345,6 +5584,7 @@ fn bake_element(
     mesh_dir: &Path,
     rooms: Option<&crate::fast_model::room_model::MemoryRoomCalculator>,
 ) -> anyhow::Result<BakedElement> {
+    let bounds_probe = crate::bench_probe::span("bake.world_bounds");
     let world_bounds = {
         let world_mesh = element.parts.as_deref().map_or_else(
             || crate::fast_model::manifold_csg::manifold_to_plant_mesh(&element.solid),
@@ -5353,7 +5593,10 @@ fn bake_element(
         let aabb = world_mesh.aabb.context("world PlantMesh missing AABB")?;
         [point3(&aabb.mins), point3(&aabb.maxs)]
     };
+    drop(bounds_probe);
+    let mesh_probe = crate::bench_probe::span("bake.element_mesh");
     let (mesh, mesh_id) = element_mesh(&element)?;
+    drop(mesh_probe);
     // Only a canonical primitive persists a local box.
     let local_bounds = match element.primitive_instance.as_ref() {
         Some(_) => {
@@ -5362,7 +5605,10 @@ fn bake_element(
         }
         None => None,
     };
+    let file_probe = crate::bench_probe::span("bake.ensure_mesh_file");
     let mesh_write = ensure_mesh_file(&mesh_dir.join(format!("{mesh_id}.mesh")), &mesh)?;
+    drop(file_probe);
+    let _rooms_probe = crate::bench_probe::span("bake.room_edges");
     let room_edges = match rooms {
         Some(rooms) => {
             let input = baked_room_input(
@@ -5697,7 +5943,9 @@ fn bake_snapshot(
     mesh_dir: &Path,
     rooms: Option<&crate::fast_model::room_model::MemoryRoomCalculator>,
 ) -> anyhow::Result<BakedSnapshot> {
+    let lines_probe = crate::bench_probe::span("bake.lines");
     let lines = bake_lines(&snapshot.elements, &snapshot.marks, mesh_dir)?;
+    drop(lines_probe);
     let elements = bake_elements(snapshot.elements, mesh_dir, rooms)?;
     // 随根走的那一份边（B/T3）：这一根全部几何的构件（有边没边都在册，flush 时与投影记录比对）+ 各元素的边收拢。
     let room = match rooms {
@@ -6343,7 +6591,7 @@ pub(crate) fn element_mesh(element: &GeneratedElement) -> anyhow::Result<(PlantM
     match element.primitive_instance.as_ref() {
         Some(instance) => {
             let canonical = canonical_primitive_mesh(instance.key)?;
-            let mesh = crate::fast_model::manifold_csg::manifold_to_plant_mesh(&canonical);
+            let mesh = crate::fast_model::manifold_csg::manifold_to_plant_mesh(&*canonical);
             let mesh_id = canonical_mesh_id(instance.key, &mesh);
             Ok((mesh, mesh_id))
         }
@@ -7039,6 +7287,17 @@ mod tests {
         let ticks: Vec<(u32, u64)> = cache.iter().map(|(key, _, tick)| (key.0, tick)).collect();
         assert_eq!(ticks.len(), 1);
         assert_eq!(ticks[0].0, 6001);
+
+        // forget_all（闲下来之后的释放）：全部拿走、原样交还、不计逐出；之后照常能进新的。
+        assert!(cache.insert(key(6002, 1), "6002@1", 0).is_empty());
+        let mut released = cache.forget_all();
+        released.sort_unstable();
+        assert_eq!(released, vec!["6001@1", "6002@1"]);
+        assert_eq!(cache.dbnum_count(), 0);
+        assert_eq!(cache.evicted_dbnums, 5);
+        assert!(cache.forget_all().is_empty());
+        assert!(cache.insert(key(6001, 2), "6001@2", 1).is_empty());
+        assert_eq!(cache.get_touch(&key(6001, 2)), Some("6001@2"));
     }
 
     /// f32 印进 SQL 时只许带 f32 有的那几位。`json!` 的 `value as f64` 会把二进制展开的
@@ -7728,7 +7987,7 @@ mod tests {
     fn historical_fixture_element(refno: RefNo, translation: glam::DVec3) -> GeneratedElement {
         let world = DMat4::from_translation(translation);
         let parts = vec![
-            manifold_csg::Manifold::cube(20.0, 20.0, 20.0, true)
+            e3d_model::csg::Manifold::cube(20.0, 20.0, 20.0, true)
                 .transform(&dmat4_to_affine4x3(world)),
         ];
         GeneratedElement {
@@ -7739,7 +7998,7 @@ mod tests {
             noun: "VALV".into(),
             is_invalid_tubi: false,
             name: None,
-            solid: manifold_csg::Manifold::compose(&parts),
+            solid: e3d_model::csg::Manifold::compose(&parts),
             parts: Some(parts),
             part_catalogue_nouns: Vec::new(),
             degenerate_parts: Vec::new(),
@@ -7981,7 +8240,7 @@ mod tests {
         };
         let element_at = |seq: u32, center: glam::DVec3| {
             let world = DMat4::from_translation(center) * DMat4::from_rotation_z(0.31);
-            let local = manifold_csg::Manifold::cube(200.0, 200.0, 200.0, true);
+            let local = e3d_model::csg::Manifold::cube(200.0, 200.0, 200.0, true);
             let parts = vec![local.transform(&dmat4_to_affine4x3(world))];
             GeneratedElement {
                 geometry_id: GeometryId::Element {
@@ -7991,7 +8250,7 @@ mod tests {
                 noun: "EQUI".into(),
                 is_invalid_tubi: false,
                 name: None,
-                solid: manifold_csg::Manifold::compose(&parts),
+                solid: e3d_model::csg::Manifold::compose(&parts),
                 parts: Some(parts),
                 part_catalogue_nouns: Vec::new(),
                 degenerate_parts: Vec::new(),
@@ -8361,8 +8620,8 @@ mod tests {
     #[test]
     fn baked_persistence_keeps_independent_parts_in_local_coordinates() {
         let world = DMat4::from_translation(glam::DVec3::new(100.0, 200.0, 300.0));
-        let local_left = manifold_csg::Manifold::cube(20.0, 20.0, 20.0, true);
-        let local_right = manifold_csg::Manifold::cube(20.0, 20.0, 20.0, true).transform(
+        let local_left = e3d_model::csg::Manifold::cube(20.0, 20.0, 20.0, true);
+        let local_right = e3d_model::csg::Manifold::cube(20.0, 20.0, 20.0, true).transform(
             &dmat4_to_affine4x3(DMat4::from_translation(glam::DVec3::new(10.0, 0.0, 0.0))),
         );
         let parts = vec![
@@ -8377,7 +8636,7 @@ mod tests {
             noun: "HELE".into(),
             is_invalid_tubi: false,
             name: None,
-            solid: manifold_csg::Manifold::compose(&parts),
+            solid: e3d_model::csg::Manifold::compose(&parts),
             parts: Some(parts),
             part_catalogue_nouns: Vec::new(),
             degenerate_parts: Vec::new(),
@@ -8412,7 +8671,7 @@ mod tests {
         fn element_at(translation: glam::DVec3) -> GeneratedElement {
             let world =
                 DMat4::from_translation(translation) * DMat4::from_rotation_z(30_f64.to_radians());
-            let local = manifold_csg::Manifold::cube(20.0, 20.0, 20.0, true);
+            let local = e3d_model::csg::Manifold::cube(20.0, 20.0, 20.0, true);
             let parts = vec![local.transform(&dmat4_to_affine4x3(world))];
             GeneratedElement {
                 geometry_id: GeometryId::Element {
@@ -8422,7 +8681,7 @@ mod tests {
                 noun: "VALV".into(),
                 is_invalid_tubi: false,
                 name: None,
-                solid: manifold_csg::Manifold::compose(&parts),
+                solid: e3d_model::csg::Manifold::compose(&parts),
                 parts: Some(parts),
                 part_catalogue_nouns: Vec::new(),
                 degenerate_parts: Vec::new(),
@@ -12439,11 +12698,12 @@ mod tests {
 
     /// 窗口是「无栏并行」与「内存有界」之间那根绳子：worker 最多跑在装配端前面
     /// 一个窗口，再多就得先把许可还回去（攥着许可等装配端正是 ADR-052 开篇那个
-    /// 容量倒置）。
+    /// 容量倒置）。这一条钉的是按根数的老窗口（`AIOS_MODEL_RUN_AHEAD_ELEMENTS=0` 的回退档）；
+    /// 缺省的按元素预算那一档见 `a_slow_head_stalls_the_others_only_once_the_element_budget_has_piled_up`。
     #[test]
     fn the_generation_window_bounds_how_far_workers_may_run_ahead() {
         let roots = (0..5).map(|index| RefNo::new(7, index)).collect::<Vec<_>>();
-        let queue = RootQueue::new(roots.clone(), 2);
+        let queue = RootQueue::new(roots.clone(), RunAhead::Roots(2));
 
         assert_eq!(queue.claimable(), 2);
         assert_eq!(queue.claim(), Some((0, roots[0])));
@@ -12467,7 +12727,7 @@ mod tests {
     #[test]
     fn finished_roots_are_assembled_in_source_order_not_completion_order() {
         let roots = (0..4).map(|index| RefNo::new(9, index)).collect::<Vec<_>>();
-        let queue = RootQueue::new(roots.clone(), 4);
+        let queue = RootQueue::new(roots.clone(), by_elements(100, 16));
         for _ in 0..4 {
             queue.claim().expect("窗口容得下全部四根");
         }
@@ -12531,6 +12791,223 @@ mod tests {
             lines: Vec::new(),
             lod1: Default::default(),
         }
+    }
+
+    fn by_elements(budget: usize, roots: usize) -> RunAhead {
+        RunAhead::Elements { budget, roots }
+    }
+
+    fn queue_of(roots: u32, run_ahead: RunAhead) -> RootQueue {
+        RootQueue::new(
+            (0..roots).map(|index| RefNo::new(7, index)).collect(),
+            run_ahead,
+        )
+    }
+
+    /// 领先预算的取值。下游是进程内投影：缺省是一片的元素预算；`0` 回到按根数的老窗口（回退开关）；别的数就是
+    /// 预算本身。下游直接写库（整库初始化）：一律按根数，环境变量写什么都不看。
+    #[test]
+    fn run_ahead_defaults_to_one_slice_for_the_projection_and_stays_by_roots_for_direct_writes() {
+        use RunAheadFor::{DirectWrite, Projection};
+        assert_eq!(RUN_AHEAD_ELEMENTS_ENV, "AIOS_MODEL_RUN_AHEAD_ELEMENTS");
+        for unset in [None, Some(""), Some("  "), Some("many"), Some("-1")] {
+            assert_eq!(
+                run_ahead_from(Projection, unset, 8000, 16),
+                by_elements(8000, 16),
+                "{unset:?}"
+            );
+        }
+        assert_eq!(
+            run_ahead_from(Projection, Some("0"), 8000, 16),
+            RunAhead::Roots(16)
+        );
+        assert_eq!(
+            run_ahead_from(Projection, Some(" 0 "), 8000, 0),
+            RunAhead::Roots(1)
+        );
+        assert_eq!(
+            run_ahead_from(Projection, Some("500"), 8000, 16),
+            by_elements(500, 16)
+        );
+        assert_eq!(run_ahead_from(Projection, None, 0, 0), by_elements(1, 1));
+        for raw in [None, Some("0"), Some("500"), Some("32000")] {
+            assert_eq!(
+                run_ahead_from(DirectWrite, raw, 8000, 16),
+                RunAhead::Roots(16),
+                "{raw:?}"
+            );
+        }
+    }
+
+    /// 队头那一根慢：按根数的老窗口领先满了就一根都不让领；按元素预算，后面的照领，
+    /// 直到算完没取走的攒够预算才停——取走一根、腾出份量，又能领。（这里把保底的根数设成 1，
+    /// 单看元素预算这一半；保底那一半见下一条。）
+    #[test]
+    fn a_slow_head_stalls_the_others_only_once_the_element_budget_has_piled_up() {
+        let by_roots = queue_of(6, RunAhead::Roots(2));
+        assert_eq!(by_roots.claimable(), 2);
+        assert_eq!(by_roots.claim().map(|(slot, _)| slot), Some(0));
+        assert_eq!(by_roots.claim().map(|(slot, _)| slot), Some(1));
+        by_roots.store(1, Ok(snapshot_with_elements(1)));
+        assert!(
+            by_roots.claim().is_none(),
+            "队头没取走，窗口不动：第二根早算完了也白搭"
+        );
+        assert_eq!(by_roots.claimable(), 0);
+
+        let queue = queue_of(6, by_elements(10, 1));
+        assert_eq!(queue.claimable(), 6, "预算没花：剩下的根都可以领");
+        for slot in 0..3 {
+            assert_eq!(queue.claim().map(|(slot, _)| slot), Some(slot));
+        }
+        // 队头（0）还在算；1 和 2 先算完。
+        queue.store(1, Ok(snapshot_with_elements(4)));
+        assert_eq!(
+            queue.claim().map(|(slot, _)| slot),
+            Some(3),
+            "攒了 4 件，没到 10"
+        );
+        queue.store(2, Ok(snapshot_with_elements(6)));
+        assert!(queue.claim().is_none(), "攒够 10 件：不再领");
+        assert_eq!(queue.claimable(), 0);
+        assert!(
+            queue.take_ready().is_none(),
+            "队头没算完，按源顺序一根都取不走"
+        );
+
+        // 队头落槽：它自己也算份量（11 件），取走它（剩 10）还不够，再取走 1 号（剩 6）才又能领。
+        queue.store(0, Ok(snapshot_with_elements(1)));
+        assert_eq!(
+            queue.take_ready().map(|(root, _)| root),
+            Some(RefNo::new(7, 0))
+        );
+        assert!(queue.claim().is_none());
+        assert_eq!(
+            queue.take_ready().map(|(root, _)| root),
+            Some(RefNo::new(7, 1))
+        );
+        assert_eq!(queue.claimable(), 2);
+        assert_eq!(queue.claim().map(|(slot, _)| slot), Some(4));
+        // 按源顺序：2 号在，3 号还没落槽，取到 2 号为止。
+        assert_eq!(
+            queue.take_ready().map(|(root, _)| root),
+            Some(RefNo::new(7, 2))
+        );
+        assert!(queue.take_ready().is_none());
+        assert_eq!(queue.parked.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    /// 元素预算花完之后，按根数的老窗口还在保底：全是大根的库，一两根就把预算占满，领先不能比原来更少。
+    #[test]
+    fn a_spent_element_budget_still_leaves_the_old_window_of_roots() {
+        let queue = queue_of(6, by_elements(10, 3));
+        assert_eq!(queue.claim().map(|(slot, _)| slot), Some(0));
+        assert_eq!(queue.claim().map(|(slot, _)| slot), Some(1));
+        // 1 号是个大根，一落槽就把预算占满了；队头（0）还在算。
+        queue.store(1, Ok(snapshot_with_elements(500)));
+        assert_eq!(
+            queue.claimable(),
+            1,
+            "保底的窗口是 3 根：0、1 领过了，还能领 2"
+        );
+        assert_eq!(queue.claim().map(|(slot, _)| slot), Some(2));
+        assert!(queue.claim().is_none(), "窗口也满了");
+        // 队头落槽、被取走：窗口往前滑一格。
+        queue.store(0, Ok(snapshot_with_elements(1)));
+        assert!(queue.take_ready().is_some());
+        assert_eq!(queue.claim().map(|(slot, _)| slot), Some(3));
+        assert!(queue.claim().is_none());
+    }
+
+    /// 空根和算失败的根各算一件：没人取的时候，一串空根也得把预算顶满，不然被丢下的 worker 会一路领到底。
+    #[test]
+    fn empty_and_failed_roots_still_weigh_one_against_the_budget() {
+        let queue = queue_of(5, by_elements(2, 1));
+        for slot in 0..2 {
+            assert_eq!(queue.claim().map(|(slot, _)| slot), Some(slot));
+        }
+        queue.store(0, Ok(snapshot_with_elements(0)));
+        assert_eq!(queue.claim().map(|(slot, _)| slot), Some(2));
+        queue.store(1, Err(anyhow::anyhow!("boom")));
+        assert!(queue.claim().is_none(), "一个空根加一个失败的根 = 2 件");
+        assert!(queue.take_ready().expect("the empty root").1.is_ok());
+        assert!(queue.take_ready().expect("the failed root").1.is_err());
+        assert_eq!(queue.parked.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert_eq!(queue.claim().map(|(slot, _)| slot), Some(3));
+    }
+
+    /// 组装的那一头走了（提前返回或被丢弃）：worker 下一次来领就领不到，不再往没人取的槽里算。
+    #[test]
+    fn an_abandoned_queue_hands_out_no_more_roots() {
+        for run_ahead in [RunAhead::Roots(4), by_elements(100, 4)] {
+            let queue = Arc::new(queue_of(8, run_ahead));
+            let abandon = AbandonOnDrop(queue.clone());
+            assert_eq!(queue.claim().map(|(slot, _)| slot), Some(0));
+            drop(abandon);
+            assert!(queue.claim().is_none(), "{run_ahead:?}");
+            assert_eq!(queue.claimable(), 0, "{run_ahead:?}");
+        }
+    }
+
+    /// 每落一根就给组装的那一头留一次叫醒：它当时没在等（正忙着往下游交片）也不丢。
+    #[tokio::test]
+    async fn every_landing_leaves_a_wake_up_for_the_assembler() {
+        let queue = queue_of(2, by_elements(100, 16));
+        queue.claim();
+        queue.store(0, Ok(snapshot_with_elements(1)));
+        tokio::time::timeout(std::time::Duration::from_secs(5), queue.landed.notified())
+            .await
+            .expect("落槽在先、等在后，也等得到");
+    }
+
+    /// 源码钉：组装循环每落一根就醒（不是等到有 worker 领不到根退出才醒），醒了先取走按源顺序排在前头的；
+    /// 「没人在算、也没根可领」才收尾；组装的那一头一走，队列就关。
+    #[test]
+    fn the_assembler_wakes_on_every_landing_and_closes_the_queue_on_its_way_out() {
+        let source = service_source();
+        let producer = memory_producer_body(&source);
+        let abandon = producer
+            .find("let _abandon = AbandonOnDrop(queue.clone());")
+            .expect("队列建好就挂上收尾");
+        let done = producer
+            .find("if workers.is_empty() {\n                break;")
+            .expect("没人在算才收尾");
+        let wake = producer
+            .find("() = queue.landed.notified() => {}")
+            .expect("每落一根就醒");
+        let drain = producer
+            .find("while let Some((root, outcome)) = queue.take_ready() {")
+            .expect("醒了就取");
+        assert!(
+            abandon < done && done < wake && wake < drain,
+            "{abandon} {done} {wake} {drain}"
+        );
+        assert!(
+            producer.contains("run_ahead(consumer, element_budget, root_budget)"),
+            "领先预算从下游是谁、切片元素预算与 cohort 宽度派生"
+        );
+        // 谁按元素预算、谁照旧按根数，钉在三个调用点上：整库初始化的两条路下游直接写库。
+        let persist = source
+            .split_once("pub async fn generate_and_persist_roots(")
+            .expect("generate_and_persist_roots")
+            .1;
+        let persist = &persist[..persist
+            .find("pub(crate) fn project_slice_for_initialization(")
+            .expect("next method")];
+        assert!(persist.contains("RunAheadFor::Projection,"), "{persist}");
+        let frozen = source
+            .split_once("pub async fn generate_frozen_roots(")
+            .expect("generate_frozen_roots")
+            .1;
+        let frozen = &frozen[..frozen
+            .find("pub async fn generate_and_persist_roots(")
+            .expect("next method")];
+        assert!(frozen.contains("RunAheadFor::DirectWrite,"), "{frozen}");
+        let initialize = include_str!("../data_interface/dbnum_initialize.rs");
+        assert!(
+            initialize.contains("crate::fast_model::e3d_model_service::RunAheadFor::DirectWrite,"),
+            "整库初始化的模型半边照旧按根数领先"
+        );
     }
 
     /// 一页 100 根就是 100 份同一张 owner 表同时在内存里，而拼记录读的一直是批自己
@@ -13599,6 +14076,41 @@ mod tests {
         assert!(
             lru.get_touch(&key_250102).is_some(),
             "未预开 250132 的 250102 缓存应保留"
+        );
+    }
+
+    #[test]
+    fn lookup_current_cached_evicts_stale_entry_without_holding_lock_or_self_deadlocking() {
+        let cache = std::sync::Mutex::new(DbnumLru::<String>::new());
+        let key = (7997, 517, "ams7997_0001".to_string());
+        cache
+            .lock()
+            .unwrap()
+            .insert(key.clone(), "cached-input".to_string(), 0);
+
+        let kept = lookup_current_cached(&cache, &key, |value| {
+            assert_eq!(value, "cached-input");
+            assert!(
+                cache.try_lock().is_ok(),
+                "freshness check must run without holding GENERATION_INPUT_CACHE mutex"
+            );
+            true
+        });
+        assert_eq!(kept.as_deref(), Some("cached-input"));
+        assert_eq!(cache.lock().unwrap().dbnum_count(), 1);
+
+        let evicted = lookup_current_cached(&cache, &key, |_| {
+            assert!(
+                cache.try_lock().is_ok(),
+                "stale freshness check must not hold cache mutex before eviction"
+            );
+            false
+        });
+        assert!(evicted.is_none());
+        assert_eq!(
+            cache.lock().unwrap().dbnum_count(),
+            0,
+            "stale entry must be evicted without self-deadlocking"
         );
     }
 

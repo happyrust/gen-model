@@ -130,16 +130,27 @@ impl AiosDBManager {
         // 几何键在删行之前收：行一删掉，库与投影都再也说不出这片范围引用过哪些网格。
         // 收不动就整趟中止（一行不删）——半成品比不删更难收拾。
         let keys = if geometry.purges() {
+            let _probe = crate::bench_probe::stage("clear.scope_mesh_ids");
             Some(mesh_purge::scope_mesh_ids(requested_refno, durable).await?)
         } else {
             None
         };
         let line_keys = if geometry.purges() {
+            let _probe = crate::bench_probe::stage("clear.scope_line_ids");
             Some(mesh_purge::scope_line_ids(requested_refno, durable).await?)
         } else {
             None
         };
+        crate::bench_probe::note(|| {
+            format!(
+                "clear_model_scope roots={} mesh_keys={} line_keys={} memory_only={memory_only} read_through={read_through} durable={durable}",
+                roots.len(),
+                keys.as_ref().map_or(0, |keys| keys.len()),
+                line_keys.as_ref().map_or(0, |keys| keys.len()),
+            )
+        });
         if memory_only || read_through {
+            let _probe = crate::bench_probe::stage("clear.projected_scope");
             self.clear_projected_scope(requested_refno, roots, read_through)
                 .await?;
             if unbaselined_durable {
@@ -173,13 +184,17 @@ impl AiosDBManager {
                 }
             }
         } else {
+            let _probe = crate::bench_probe::stage("clear.delete_model_subtree");
             self.delete_model_subtree(requested_refno).await?;
         }
         // 几何排在产物行之后：反过来会先把模型还要用的几何删掉、而产物还在。
         match keys {
             Some(keys) => {
+                let purge_probe = crate::bench_probe::stage("clear.purge_geometry");
                 let mut report = mesh_purge::purge_geometry(&SUL_DB, keys, durable).await?;
+                drop(purge_probe);
                 if let Some(line_keys) = line_keys {
+                    let _probe = crate::bench_probe::stage("clear.purge_line_files");
                     let (removed, kept) =
                         mesh_purge::purge_line_files(&SUL_DB, line_keys, durable).await?;
                     report.lines_removed = removed;
@@ -232,16 +247,19 @@ impl AiosDBManager {
             return self.clear_projected_scope(requested_refno, &[], true).await;
         }
 
+        // 这几步只读查询在一个 SITE 上是几百到上千句：走持久层的大批量版，语句多时分到写道上读。
+        let subtree_probe = crate::bench_probe::stage("delete.collect_pe_subtree");
         let mut subtree =
-            crate::data_interface::helper::collect_pe_subtree_refnos(&[requested_refno])
+            crate::data_interface::helper::collect_pe_subtree_refnos_durable(&[requested_refno])
                 .await?
                 .into_iter()
                 .collect::<Vec<_>>();
-        subtree.sort_by_key(RefnoEnum::to_string);
+        drop(subtree_probe);
+        subtree.sort_by_cached_key(RefnoEnum::to_string);
 
         let unit_types = configured_delivery_unit_types();
-        let mut roots = crate::data_interface::generation_root::resolve_generation_roots_on(
-            &SUL_DB,
+        let resolve_probe = crate::bench_probe::stage("delete.resolve_generation_roots");
+        let mut roots = crate::data_interface::generation_root::resolve_generation_roots_durable(
             &subtree,
             &unit_types,
         )
@@ -249,6 +267,18 @@ impl AiosDBManager {
         .into_iter()
         .map(|root| root.root)
         .collect::<Vec<_>>();
+        // 解出来的是「每个元素一个根」，同一个根重复几十次：先去重（保持首次出现的顺序），
+        // 后面的成员查找、根锁、墓碑、账本都按根走一遍就够。
+        let mut distinct = std::collections::HashSet::with_capacity(roots.len());
+        roots.retain(|root| distinct.insert(*root));
+        drop(resolve_probe);
+        crate::bench_probe::note(|| {
+            format!(
+                "delete_model_subtree subtree_elements={} generation_roots={}",
+                subtree.len(),
+                roots.len()
+            )
+        });
         if roots.is_empty() {
             roots.push(requested_refno);
         }
@@ -256,22 +286,51 @@ impl AiosDBManager {
 
         // 墓碑按根、按同一个 `anc` 删几何行，删完就认不出这些已删构件了。
         let member_scope = [roots.as_slice(), &[requested_refno]].concat();
-        let deleted_members = crate::data_interface::helper::deleted_geometry_members_under_on(
-            &SUL_DB,
+        let members_probe = crate::bench_probe::stage("delete.deleted_members");
+        let deleted_members = crate::data_interface::helper::deleted_geometry_members_under_via(
+            crate::data_interface::helper::ReadVia::Durable,
             &member_scope,
         )
         .await
         .map_err(|e| e.context(format!("collect deleted members under {requested_refno}")))?;
+        drop(members_probe);
+        crate::bench_probe::note(|| {
+            format!(
+                "delete_model_subtree member_scope={} deleted_members={}",
+                member_scope.len(),
+                deleted_members.len()
+            )
+        });
 
+        let removal_probe = crate::bench_probe::stage("delete.remove_subtree");
         let _removal = projection_removal::remove_subtree(RemovalRequest {
             subtrees: roots,
             lock_roots: lock_roots.clone(),
             tombstone: TombstoneSink::Database,
         })
         .await?;
-        let mut cleanup = vec![requested_refno];
-        cleanup.extend(deleted_members);
-        crate::data_interface::helper::delete_inst_relate_subtree(&cleanup, 300).await?;
+        drop(removal_probe);
+        // 清理范围 = 请求节点的 pe 子树 ∪ 已删成员各自的 pe 子树。请求节点那一棵解根之前已经收过
+        // （墓碑不动 `pe` / `pe_owner`），不再沿边重收一遍；只有已删成员名下的还要现展开。
+        let relate_probe = crate::bench_probe::stage("delete.inst_relate_subtree");
+        let mut cleanup = subtree.clone();
+        if !deleted_members.is_empty() {
+            let mut covered = subtree
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>();
+            let mut under_members =
+                crate::data_interface::helper::collect_pe_subtree_refnos_durable(&deleted_members)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("collect deleted PE subtree failed: {e}"))?
+                    .into_iter()
+                    .filter(|refno| covered.insert(*refno))
+                    .collect::<Vec<_>>();
+            under_members.sort_by_cached_key(RefnoEnum::to_string);
+            cleanup.extend(under_members);
+        }
+        crate::data_interface::helper::delete_inst_relate_elements(cleanup, 300).await?;
+        drop(relate_probe);
 
         // 库里没有逐根凭证行可删（`gen_root` 退役，ADR-079）：这些根在进程内账本上的那一条摘掉，
         // 别让「上一版成了」的记录把刚删掉的几何当成还在。
@@ -329,7 +388,9 @@ impl AiosDBManager {
         static FLIGHTS: std::sync::OnceLock<
             super::generation_flight::Flights<OnDemandModelResult>,
         > = std::sync::OnceLock::new();
+        let identity_probe = crate::bench_probe::span("root.source_identity_before");
         let version = generation_source_identity(root).await?;
+        drop(identity_probe);
         let memory_scope = super::model_read_route::memory_only_scope();
         let key = format!(
             "{}|{}|{}|{}|{}|{:?}",
@@ -350,11 +411,14 @@ impl AiosDBManager {
                 None => work.await,
             }
         });
+        let flight_probe = crate::bench_probe::span("root.flight");
         let mut result = tokio::time::timeout(std::time::Duration::from_secs(110), future)
             .await
             .map_err(|_| ModelGenerationInProgress {
                 root_refno: root.to_pdms_str(),
             })??;
+        drop(flight_probe);
+        let _after_probe = crate::bench_probe::span("root.post_checks");
         // 两道后验失败都不是「正在后台生成」：生成已经完成，只是世界变了（源文件在生成期间前移）
         // 或判据说这根不算新。报成 `ModelGenerationInProgress` 会把这两种都藏在同一句 409 里
         // （2026-09-19 字典库会话位 0 那一桩就是这么被盖了一天）。
@@ -391,9 +455,12 @@ impl AiosDBManager {
         force: bool,
         align_rooms: bool,
     ) -> anyhow::Result<OnDemandModelResult> {
+        let rebuild_probe = crate::bench_probe::span("root.inner.reject_during_rebuild");
         crate::data_interface::model_rebuild::reject_ensure_during_rebuild(root).await?;
+        drop(rebuild_probe);
         let root_refno = root.to_pdms_str();
         let _guard = try_generation_root(&root_refno)?;
+        let cache_probe = crate::bench_probe::span("root.inner.cache_current");
 
         // 「只写内存」作用域（plan 2026-09-06 §8 R2）：这个库在 rocksdb 里还没准备好，模型面的
         // 状态只在进程内投影里——判「已可用」、数 renderable、都只问投影；durable pending 与
@@ -436,7 +503,9 @@ impl AiosDBManager {
                 && (durable_cache_allowed
                     || memory_root_current(root, SessionRule::NotBehind).await?)
         };
+        drop(cache_probe);
         if !force && cache_current {
+            let _probe = crate::bench_probe::span("root.inner.cached_counts");
             let counts = counts_with_durable_fallback(&[root], durable_cache_allowed).await?;
             let line_count = line_count_with_durable_fallback(&[root], durable_cache_allowed).await?;
             let status = if counts.renderable == 0 && line_count > 0 {
@@ -466,9 +535,12 @@ impl AiosDBManager {
         // `/model/generate` 都付一遍文件版本探针。范围请求会先对齐一次再把
         // `align_rooms` 传 false，同一请求不重复探针。
         if align_rooms {
+            let _probe = crate::bench_probe::span("root.inner.align_rooms");
             align_room_reference_before_generate(root).await;
         }
+        let generate_probe = crate::bench_probe::span("root.inner.generate_unit_model");
         generate_unit_model(self, &root_refno).await?;
+        drop(generate_probe);
 
         let counts = memory_counts(&[root]);
         let line_count = memory_line_count(&[root]);
@@ -495,10 +567,11 @@ impl AiosDBManager {
         requested_refno: RefnoEnum,
         force: bool,
     ) -> anyhow::Result<OnDemandModelResult> {
-        let subtree = crate::data_interface::helper::collect_pe_subtree_refnos(&[requested_refno])
-            .await?
-            .into_iter()
-            .collect::<Vec<_>>();
+        let subtree =
+            crate::data_interface::helper::collect_pe_subtree_refnos_durable(&[requested_refno])
+                .await?
+                .into_iter()
+                .collect::<Vec<_>>();
         self.ensure_model_scope_generated_from_refnos(requested_refno, subtree, force)
             .await
     }
@@ -518,8 +591,7 @@ impl AiosDBManager {
         }
 
         let unit_types = configured_delivery_unit_types();
-        let mut roots = crate::data_interface::generation_root::resolve_generation_roots_on(
-            &SUL_DB,
+        let mut roots = crate::data_interface::generation_root::resolve_generation_roots_durable(
             &subtree,
             &unit_types,
         )
@@ -566,17 +638,27 @@ impl AiosDBManager {
         roots: Vec<crate::data_interface::generation_root::GenerationRoot>,
         force: bool,
     ) -> anyhow::Result<OnDemandModelResult> {
+        // 从进门到出门都算「在用生成输入」：先删要二十多秒，中途不让闲时释放把上一次用过的输入放掉。
+        let _generating = crate::fast_model::model_idle_release::hold();
         if force {
             // 先删后生成（见 `clear_model_scope`）。放在解根之后、逐根加锁之前：清理自己拿
             // 根锁 / 库级锁，范围内有根正在生成就按「正在后台生成」回，不与它抢。
             // 连几何一起清（2026-10-22）：马上就重新生成，这片范围还在用的 `inst_geo` 行与 `.mesh`
             // 会被写回，旧键不留着占盘；单位几何与共享键的取舍见 `mesh_purge`。
+            let _probe = crate::bench_probe::stage("scope.clear");
             self.clear_model_scope(requested_refno, &roots, ClearGeometry::Purge)
                 .await?;
         }
         if roots.is_empty() {
             return self.ensure_model_generated(requested_refno, force).await;
         }
+        crate::bench_probe::note(|| {
+            format!(
+                "regenerate_scope refno={} roots={} force={force}",
+                requested_refno.to_pdms_str(),
+                roots.len()
+            )
+        });
 
         let root_count = roots.len();
         let root_refnos = roots.iter().map(|root| root.root).collect::<Vec<_>>();
@@ -595,6 +677,7 @@ impl AiosDBManager {
         let memory_only = crate::data_interface::model_read_route::memory_only_scope().is_some();
         let read_through = crate::options::data_face().is_read_through();
         let durable_cache_allowed = !read_through && crate::options::store_mode().is_durable();
+        let current_probe = crate::bench_probe::stage("scope.current_roots");
         let current_roots = if force {
             std::collections::HashSet::new()
         } else if memory_only || read_through {
@@ -638,6 +721,11 @@ impl AiosDBManager {
             )
             .await?
         };
+        drop(current_probe);
+        let loop_probe = crate::bench_probe::stage("scope.root_loop");
+        // 没命中的根攒起来一次交齐（见 `generate_scope_group`）；宽度写 0 就回到一根一根排队的老路。
+        let batch_width = scope_batch_roots();
+        let mut misses = Vec::new();
         for root in roots {
             // A scope can contain hundreds of delivery roots. Calling
             // `ensure_model_generated` for every cache hit would recount each
@@ -667,8 +755,13 @@ impl AiosDBManager {
                 continue;
             }
             if !rooms_aligned {
+                let _probe = crate::bench_probe::stage("scope.align_rooms");
                 align_room_reference_before_generate(root.root).await;
                 rooms_aligned = true;
+            }
+            if batch_width > 0 {
+                misses.push(root);
+                continue;
             }
             match self
                 .ensure_exact_generation_root(root.root, root.root, &root.noun, force, false)
@@ -678,12 +771,48 @@ impl AiosDBManager {
                 Err(error) => tally.failed(requested_refno, &root, error, force),
             }
         }
+        // 批量入口一次只收一个库的根；范围里的根已按 refno 排好，同库的本来就挨着。
+        let mut start = 0;
+        while start < misses.len() {
+            let dbnum =
+                crate::data_interface::generation_root::refno_to_e3d(misses[start].root).dbno();
+            let mut end = start + 1;
+            while end < misses.len()
+                && end - start < batch_width
+                && crate::data_interface::generation_root::refno_to_e3d(misses[end].root).dbno()
+                    == dbnum
+            {
+                end += 1;
+            }
+            self.generate_scope_group(
+                requested_refno,
+                &misses[start..end],
+                force,
+                durable_cache_allowed,
+                &mut tally,
+            )
+            .await;
+            start = end;
+        }
+        drop(loop_probe);
         let (cached_root_count, generated_root_count, generated_root_refnos, failed_roots) =
             tally.into_counts(requested_refno, root_count)?;
 
+        let counts_probe = crate::bench_probe::stage("scope.counts");
         let counts = counts_with_durable_fallback(&root_refnos, durable_cache_allowed).await?;
+        drop(counts_probe);
+        let lines_probe = crate::bench_probe::stage("scope.line_count");
         let line_count =
             line_count_with_durable_fallback(&root_refnos, durable_cache_allowed).await?;
+        drop(lines_probe);
+        crate::bench_probe::note(|| {
+            format!(
+                "regenerate_scope done cached={cached_root_count} generated={generated_root_count} failed={} records={} lines={line_count}",
+                failed_roots.len(),
+                counts.renderable
+            )
+        });
+        crate::bench_probe::dump("regenerate_scope");
         let has_renderable = counts.renderable > 0 || line_count > 0;
         let status = if !has_renderable {
             OnDemandModelStatus::NoRenderableGeometry
@@ -716,6 +845,168 @@ impl AiosDBManager {
             failed_root_count: failed_roots.len(),
             failed_roots,
         })
+    }
+
+    /// 范围里没命中的一组根（同一个库）一次交给批量入口 `generate_roots_report`，不再一根一根排队。
+    ///
+    /// 逐根排队时每一根都单独建一个生成服务、把自己当成一批交出去、再开一次设计文件办目录依赖：
+    /// 批量入口里的常驻 worker 每次只领得到一根，并发用不上。7997 最大的 SITE（1541 根）实测这一段 102 s，
+    /// 同一批根一次交齐只要几秒。
+    ///
+    /// 逐根的结局与 [`Self::ensure_exact_generation_root`] 同一口径：
+    /// - 根锁逐个 try-lock，被占的那几根点名成「正在后台生成」，不排队，其余照常；
+    /// - 生成入口整个报错（初始化门、源文件读不开……）是全组同一个错，逐根点名、类型留给第一根；
+    /// - 入口点名失败的根只记它自己，不拦同组别的根；
+    /// - 生成期间源文件前移、或回执核对不过，按「刚生成完就被判成不是最新」报。
+    ///
+    /// 根锁攥到这一组结完账为止。
+    async fn generate_scope_group(
+        &self,
+        requested_refno: RefnoEnum,
+        group: &[crate::data_interface::generation_root::GenerationRoot],
+        force: bool,
+        durable_cache_allowed: bool,
+        tally: &mut ScopeRootTally,
+    ) {
+        let _probe = crate::bench_probe::span("scope.group");
+        let mut owned = Vec::with_capacity(group.len());
+        let mut guards = Vec::with_capacity(group.len());
+        for root in group {
+            if let Err(error) =
+                crate::data_interface::model_rebuild::reject_ensure_during_rebuild(root.root).await
+            {
+                tally.failed(requested_refno, root, error, force);
+                continue;
+            }
+            match try_generation_root(&root.root.to_pdms_str()) {
+                Ok(guard) => {
+                    owned.push(root);
+                    guards.push(guard);
+                }
+                Err(busy) => tally.failed(requested_refno, root, busy.into(), force),
+            }
+        }
+        let Some(first) = owned.first().map(|root| root.root) else {
+            return;
+        };
+        // 一组根在同一个库、同一份源文件里，身份问一次。
+        let version = match generation_source_identity(first).await {
+            Ok(version) => version,
+            Err(error) => {
+                tally.group_failed(requested_refno, &owned, error, force);
+                return;
+            }
+        };
+        let root_refnos = owned
+            .iter()
+            .map(|root| root.root.to_pdms_str())
+            .collect::<Vec<_>>();
+        let generate_probe = crate::bench_probe::span("scope.group.generate");
+        let report =
+            crate::data_interface::model_refresh::ModelRefreshPolicy::generate_roots_report(
+                self,
+                &root_refnos,
+                None,
+            )
+            .await;
+        drop(generate_probe);
+        let report = match report {
+            Ok(report) => report,
+            Err(error) => {
+                tally.group_failed(requested_refno, &owned, error, force);
+                return;
+            }
+        };
+        let _settle_probe = crate::bench_probe::span("scope.group.settle");
+        // 两道后验与逐根那条路相同，都不是「正在后台生成」：生成已经完成，只是世界变了。
+        match generation_source_identity(first).await {
+            Ok(now) if now == version => {}
+            Ok(_) => {
+                for root in &owned {
+                    tally.failed(
+                        requested_refno,
+                        root,
+                        ModelStaleAfterGeneration {
+                            root_refno: root.root.to_pdms_str(),
+                            reason: "源文件版本在生成期间前移",
+                        }
+                        .into(),
+                        force,
+                    );
+                }
+                return;
+            }
+            Err(error) => {
+                tally.group_failed(requested_refno, &owned, error, force);
+                return;
+            }
+        }
+        let failures = report
+            .failures
+            .into_iter()
+            .map(|failure| (failure.root, failure.error))
+            .collect::<std::collections::HashMap<_, _>>();
+        // 回执核对要做文件 stat：整组只借一次阻塞线程。
+        let pinned = pinned_data_window();
+        let candidates = owned.iter().map(|root| root.root).collect::<Vec<_>>();
+        let receipts_current = match tokio::task::spawn_blocking(move || {
+            candidates
+                .into_iter()
+                .filter(|root| memory_root_current_on_thread(*root, pinned, SessionRule::NotBehind))
+                .collect::<std::collections::HashSet<_>>()
+        })
+        .await
+        {
+            Ok(current) => current,
+            Err(error) => {
+                tally.group_failed(requested_refno, &owned, error.into(), force);
+                return;
+            }
+        };
+        for (root, root_refno) in owned.iter().zip(&root_refnos) {
+            if let Some(error) = failures.get(root_refno) {
+                tally.failed(
+                    requested_refno,
+                    root,
+                    anyhow::anyhow!(
+                        "e3d-model generation failed for 1 root(s): {root_refno}: {error}"
+                    ),
+                    force,
+                );
+                continue;
+            }
+            let counts = memory_counts(&[root.root]);
+            let line_count = memory_line_count(&[root.root]);
+            let status = if counts.renderable == 0 && line_count > 0 {
+                OnDemandModelStatus::Generated
+            } else {
+                post_generation_status(counts)
+            };
+            let receipt_ok = match status {
+                OnDemandModelStatus::Generated => receipts_current.contains(&root.root),
+                _ if durable_cache_allowed => true,
+                _ => receipts_current.contains(&root.root),
+            };
+            if !receipt_ok {
+                tally.failed(
+                    requested_refno,
+                    root,
+                    ModelStaleAfterGeneration {
+                        root_refno: root_refno.clone(),
+                        reason: "投影回执的模型目标核对不过，原因见日志 [模型目标核对]",
+                    }
+                    .into(),
+                    force,
+                );
+                continue;
+            }
+            let mut result = describe(root.root, root.root, &root.noun, status, counts, true);
+            if line_count > 0 {
+                result.model_available = true;
+            }
+            tally.settled(&result);
+        }
+        drop(guards);
     }
 }
 
@@ -763,6 +1054,29 @@ pub(super) fn try_generation_root(
         })
 }
 
+/// 环境变量名：范围按需生成一次交给批量入口的根数上限（[`scope_batch_roots`]）。
+pub const SCOPE_BATCH_ROOTS_ENV: &str = "AIOS_ON_DEMAND_SCOPE_BATCH_ROOTS";
+
+/// 缺省一组最多 2048 根。7997 最大的 SITE（1541 根）整个装进一组，生成中内存峰值 1.3 GB（工具形态实测）；
+/// 再大的范围按这个宽度切成几组，一组结完账才交下一组，在算的东西不随范围无限长大。
+const DEFAULT_SCOPE_BATCH_ROOTS: usize = 2048;
+
+/// 取值规则：没设、空白、认不出的值 → 缺省；`0` → 不攒批，回到一根一根排队（回退开关）。
+fn scope_batch_roots_from(raw: Option<&str>) -> usize {
+    raw.map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .and_then(|raw| raw.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_SCOPE_BATCH_ROOTS)
+}
+
+/// 范围按需生成（[`AiosDBManager::generate_scope_group`]）一组交多少根。进程启动后读一次。
+fn scope_batch_roots() -> usize {
+    static WIDTH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *WIDTH.get_or_init(|| {
+        scope_batch_roots_from(std::env::var(SCOPE_BATCH_ROOTS_ENV).ok().as_deref())
+    })
+}
+
 /// 范围生成的逐根结局（2026-10-20 不全修复）：一根失败只点名进 `failed`、不中止整片——`force` 已先把
 /// 范围清成空，首错上抛会把「已删未重生」的半截状态留给用户。`first_failure` 留住首错的 anyhow 链：
 /// 全灭时原样抛回，`ensure_error` 照样分型。
@@ -801,6 +1115,23 @@ impl ScopeRootTally {
     ) {
         let rendered = format!("{error:#}");
         let retryable = root_failure_is_retryable(&error);
+        self.failed_as(requested_refno, root, rendered, retryable, forced);
+        if self.first_failure.is_none() {
+            self.first_failure = Some(error);
+        }
+    }
+
+    /// [`Self::failed`] 的记账那一半，错误已经渲成文字、可否重试已经判好。一组根被同一个错误拦下时用
+    /// （[`Self::group_failed`]）：`anyhow::Error` 不能克隆，各根只带它的文字和同一个判决进来，
+    /// 带类型的那一个由调用方留作首错。
+    fn failed_as(
+        &mut self,
+        requested_refno: RefnoEnum,
+        root: &crate::data_interface::generation_root::GenerationRoot,
+        rendered: String,
+        retryable: bool,
+        forced: bool,
+    ) {
         log::error!(
             "[按需生成] 范围 {} 内生成根 {} 失败（retryable={}），继续其余根: {}",
             requested_refno.to_pdms_str(),
@@ -819,6 +1150,25 @@ impl ScopeRootTally {
             error: rendered,
             retryable,
         });
+    }
+
+    /// 同一个错误拦下了整组根：逐根点名，记同一句话、同一个判决；带类型的错误本身留作首错
+    /// （全灭时上抛的就是它，HTTP 面还分得出类型）。
+    fn group_failed(
+        &mut self,
+        requested_refno: RefnoEnum,
+        roots: &[&crate::data_interface::generation_root::GenerationRoot],
+        error: anyhow::Error,
+        forced: bool,
+    ) {
+        if roots.is_empty() {
+            return;
+        }
+        let rendered = format!("{error:#}");
+        let retryable = root_failure_is_retryable(&error);
+        for root in roots {
+            self.failed_as(requested_refno, root, rendered.clone(), retryable, forced);
+        }
         if self.first_failure.is_none() {
             self.first_failure = Some(error);
         }
@@ -1165,7 +1515,15 @@ async fn counts_with_durable_fallback(
         }
     }
     let mut durable_total = 0usize;
+    crate::bench_probe::note(|| {
+        format!(
+            "counts_with_durable_fallback roots={} cold_roots={}",
+            roots.len(),
+            cold_roots.len()
+        )
+    });
     for root in cold_roots {
+        let _probe = crate::bench_probe::span("counts.durable_count_per_root");
         durable_total += cached_durable_renderable_count(root).await?;
     }
     let total = ids.len() + durable_total;
@@ -1226,7 +1584,15 @@ async fn line_count_with_durable_fallback(
         }
     }
     let mut durable_total = 0usize;
+    crate::bench_probe::note(|| {
+        format!(
+            "line_count_with_durable_fallback roots={} cold_roots={}",
+            roots.len(),
+            cold.len()
+        )
+    });
     for parsed in cold {
+        let _probe = crate::bench_probe::span("counts.durable_line_count_per_root");
         durable_total += crate::fast_model::line_rows::durable_scope_line_count(
             &crate::data_interface::staging::active_data_db(),
             parsed,
@@ -1449,13 +1815,18 @@ mod tests {
             .0;
 
         let collect_at = body
-            .find("collect_pe_subtree_refnos(&[requested_refno])")
+            .find("collect_pe_subtree_refnos_durable(&[requested_refno])")
             .expect("delete must inspect the exact requested subtree for lock coverage");
         let resolve_at = body
-            .find("resolve_generation_roots_on(")
+            .find("resolve_generation_roots_durable(")
             .expect("delete must resolve every covered generation root");
-        let members_at = body.find("deleted_geometry_members_under_on(").expect(
+        let members_at = body.find("deleted_geometry_members_under_via(").expect(
             "children deleted with the request have no pe_owner edge; only anc still finds them",
+        );
+        // 这三步都读持久层，语句多时分到写道上（`helper::ReadVia::Durable`）：一个 SITE 是几百到上千句。
+        assert!(
+            body.contains("crate::data_interface::helper::ReadVia::Durable,"),
+            "找已删成员也走持久层的大批量读: {body}"
         );
         let lock_at = body
             .find("let _removal = projection_removal::remove_subtree(")
@@ -1463,8 +1834,8 @@ mod tests {
                 "the removal entry rejects roots with active generation and its locks stay held",
             );
         let delete_at = body
-            .find("delete_inst_relate_subtree(&cleanup, 300)")
-            .expect("cleanup must cover the requested refno and its deleted members");
+            .find("delete_inst_relate_elements(cleanup, 300)")
+            .expect("cleanup must cover the requested subtree and its deleted members");
         let forget_at = body
             .find("model_root_ledger::forget_root(")
             .expect("deleted roots leave the process ledger");
@@ -1477,10 +1848,18 @@ mod tests {
                 && delete_at < forget_at,
             "scope discovery, root locking, and exact deletion must stay ordered; the tombstone drops the anc rows: {body}"
         );
+        // 请求节点的子树只收一遍（解根之前那一次），清理时接着用；已删成员名下的另外展开再并进来。
+        assert_eq!(
+            body.matches("collect_pe_subtree_refnos_durable(&[requested_refno])")
+                .count(),
+            1,
+            "the requested subtree is walked once and reused by the cleanup: {body}"
+        );
         assert!(
-            body.contains("let mut cleanup = vec![requested_refno];")
-                && body.contains("cleanup.extend(deleted_members);"),
-            "the cleanup scope is the requested refno plus the deleted members found under it and its roots: {body}"
+            body.contains("let mut cleanup = subtree.clone();")
+                && body.contains("collect_pe_subtree_refnos_durable(&deleted_members)")
+                && body.contains("cleanup.extend(under_members);"),
+            "the cleanup scope is the requested subtree plus the subtrees of the deleted members found under it and its roots: {body}"
         );
         assert!(
             body.contains("let member_scope = [roots.as_slice(), &[requested_refno]].concat();")
@@ -1905,6 +2284,142 @@ mod tests {
         assert_eq!(
             ScopeRootTally::default().into_counts(requested, 0).unwrap(),
             (0, 0, vec![], vec![])
+        );
+    }
+
+    /// 一组根被同一个错误拦下（批量入口整个报错）：逐根点名、判决相同、次序不变；全灭时上抛的仍是
+    /// 那个带类型的错误，HTTP 面照旧靠 `downcast_ref` 分得出 409。
+    #[test]
+    fn a_group_stopped_by_one_error_names_every_root_and_keeps_the_typed_error() {
+        let requested = RefnoEnum::from("6911/3");
+        let roots = [
+            scope_root(31, "BRAN"),
+            scope_root(32, "EQUI"),
+            scope_root(33, "BRAN"),
+        ];
+        let group = roots.iter().collect::<Vec<_>>();
+
+        let mut all_failed = ScopeRootTally::default();
+        all_failed.group_failed(requested, &group, in_progress("6911/31"), false);
+        let error = all_failed
+            .into_counts(requested, 3)
+            .expect_err("全部失败 = 请求失败");
+        assert_eq!(
+            error
+                .downcast_ref::<ModelGenerationInProgress>()
+                .map(|busy| busy.root_refno.as_str()),
+            Some("6911/31")
+        );
+
+        let mut partial = ScopeRootTally::default();
+        partial.settled(&sample_result(
+            "6911/30",
+            OnDemandModelStatus::Generated,
+            true,
+        ));
+        partial.group_failed(requested, &group, in_progress("6911/31"), false);
+        let (_, generated, _, failed) = partial
+            .into_counts(requested, 4)
+            .expect("部分失败仍回成功回执");
+        assert_eq!(generated, 1);
+        assert_eq!(
+            failed
+                .iter()
+                .map(|failure| (failure.generation_root.as_str(), failure.retryable))
+                .collect::<Vec<_>>(),
+            vec![("6911/31", true), ("6911/32", true), ("6911/33", true)]
+        );
+        assert!(
+            failed
+                .iter()
+                .all(|failure| failure.error == failed[0].error),
+            "同一个错误拦下的根记同一句话: {failed:?}"
+        );
+
+        let mut nothing = ScopeRootTally::default();
+        nothing.group_failed(requested, &[], anyhow::anyhow!("没有根"), false);
+        assert_eq!(
+            nothing.into_counts(requested, 0).unwrap(),
+            (0, 0, vec![], vec![])
+        );
+    }
+
+    /// 一组交多少根：没设、空白、认不出的值按缺省；`0` 是回退开关（回到一根一根排队）。
+    #[test]
+    fn the_scope_batch_width_defaults_and_zero_turns_batching_off() {
+        assert_eq!(scope_batch_roots_from(None), DEFAULT_SCOPE_BATCH_ROOTS);
+        assert_eq!(
+            scope_batch_roots_from(Some("  ")),
+            DEFAULT_SCOPE_BATCH_ROOTS
+        );
+        assert_eq!(
+            scope_batch_roots_from(Some("abc")),
+            DEFAULT_SCOPE_BATCH_ROOTS
+        );
+        assert_eq!(scope_batch_roots_from(Some("0")), 0);
+        assert_eq!(scope_batch_roots_from(Some(" 64 ")), 64);
+    }
+
+    /// 范围里没命中的根攒成组、一组一次交给批量入口，不再一根一根排队（2026-12-01 方案 A1）：
+    /// 逐根排队时批量入口的常驻 worker 每次只领得到一根，1541 根的 SITE 实测 102 s，一次交齐只要几秒。
+    /// 根锁必须在交出去之前拿齐（被占的点名、不排队），两道后验排在生成之后；宽度写 0 的老路留着当回退。
+    #[test]
+    fn scope_misses_are_handed_to_the_batch_entry_one_group_at_a_time() {
+        let source = include_str!("on_demand_model.rs");
+        let production = source.split_once("#[cfg(test)]").expect("tests follow").0;
+        let scope = production
+            .split_once("async fn regenerate_scope(")
+            .expect("regenerate_scope exists")
+            .1
+            .split_once("async fn generate_scope_group(")
+            .expect("generate_scope_group follows regenerate_scope")
+            .0;
+        let collect = scope
+            .find("misses.push(root);")
+            .expect("misses are collected");
+        let legacy = scope
+            .find("ensure_exact_generation_root(")
+            .expect("the one-by-one path stays as the fallback");
+        let hand_off = scope
+            .find("self.generate_scope_group(")
+            .expect("groups are handed off");
+        assert!(
+            scope.contains("if batch_width > 0 {") && collect < legacy && legacy < hand_off,
+            "没命中的根先攒、宽度 0 才走逐根、循环之后按组交: {scope}"
+        );
+
+        let group = production
+            .split_once("async fn generate_scope_group(")
+            .expect("generate_scope_group exists")
+            .1
+            .split_once("pub struct ModelGenerationInProgress")
+            .expect("generate_scope_group end exists")
+            .0;
+        let lock = group.find("try_generation_root(").expect("root locks");
+        let generate = group
+            .find("ModelRefreshPolicy::generate_roots_report(")
+            .expect("batch entry");
+        let moved = group
+            .find("源文件版本在生成期间前移")
+            .expect("source identity post-check");
+        let receipt = group
+            .find("投影回执的模型目标核对不过")
+            .expect("receipt post-check");
+        assert!(
+            lock < generate && generate < moved && moved < receipt,
+            "根锁 → 批量入口 → 两道后验: {group}"
+        );
+        assert_eq!(
+            group
+                .matches("ModelRefreshPolicy::generate_roots_report(")
+                .count(),
+            1,
+            "一组只交一次"
+        );
+        assert!(
+            !group.contains("ensure_exact_generation_root(")
+                && !group.contains("generate_unit_model("),
+            "组里不得再绕回逐根入口: {group}"
         );
     }
 

@@ -52,7 +52,7 @@ fn write_rows(sql: &str) -> anyhow::Result<u64> {
             })
             .sum()
     }
-    let mut count = super::staging::replay_safe::estimate_write_rows(sql)?;
+    let mut count = super::statement_check::estimate_write_rows(sql)?;
     // Inspect blocks directly: this fork's AST Display is not round-trip safe
     // for quoted strings (e.g. the WORL name '/*').
     for statement in surrealdb::sql::parse(sql)?.iter() {

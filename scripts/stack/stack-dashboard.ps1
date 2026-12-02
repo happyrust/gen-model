@@ -40,8 +40,76 @@ function Get-ProbeBindAddress([string]$h) {
     return [System.Net.IPAddress]::Loopback
 }
 
+function Test-VirtualLanAdapter([string]$Name, [string]$Description, [bool]$IsVirtual, [bool]$IsHardware) {
+    if ($IsVirtual -or (-not $IsHardware)) { return $true }
+    $text = "$Name $Description"
+    return ($text -match '(?i)vEthernet|Hyper-V|WSL|Docker|VMware|VirtualBox|Loopback|Tunnel|\bTUN\b|\bTAP\b|WireGuard|Tailscale|ZeroTier|Clash|sing-tun|Mihomo|Wintun|Radmin|Hamachi|VPN')
+}
+
+function Select-PreferredLanIp($Candidates) {
+    $valid = New-Object System.Collections.ArrayList
+    foreach ($c in @($Candidates)) {
+        if ($null -eq $c) { continue }
+        $ip = [string]$c.Ip
+        if (-not $ip -or $ip -eq '0.0.0.0' -or $ip -like '127.*' -or $ip -like '169.254.*') { continue }
+        $isVert = Test-VirtualLanAdapter ([string]$c.Name) ([string]$c.Description) ([bool]$c.IsVirtual) ([bool]$c.IsHardware)
+        if ($isVert) { continue }
+        $isPrivateLan = ($ip -match '^192\.168\.' -or $ip -match '^10\.' -or $ip -match '^172\.(1[6-9]|2[0-9]|3[01])\.')
+        $hasDefault = [bool]$c.HasDefaultRoute
+        $tier = if ($hasDefault) { 0 } elseif ($isPrivateLan) { 1 } else { 2 }
+        [void]$valid.Add([PSCustomObject]@{
+            Ip           = $ip
+            Tier         = $tier
+            IsPrivateLan = $isPrivateLan
+            Metric       = [int]$c.Metric
+        })
+    }
+    if ($valid.Count -eq 0) { return $null }
+    $picked = @($valid | Sort-Object `
+        @{ Expression = { $_.Tier } }, `
+        @{ Expression = { $_.Metric } }, `
+        @{ Expression = { if ($_.IsPrivateLan) { 0 } else { 1 } } }, `
+        @{ Expression = { $_.Ip } }) | Select-Object -First 1
+    return $picked.Ip
+}
+
 function Get-LocalLanIp {
     try {
+        if (Get-Command Get-NetAdapter -ErrorAction SilentlyContinue) {
+            $adapters = @{}
+            foreach ($ad in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' })) {
+                $adapters[[int]$ad.ifIndex] = $ad
+            }
+            $defaultRoutes = @{}
+            foreach ($rt in @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)) {
+                $idx = [int]$rt.InterfaceIndex
+                $rm = if ($null -ne $rt.RouteMetric) { [int]$rt.RouteMetric } else { 0 }
+                $im = if ($null -ne $rt.InterfaceMetric) { [int]$rt.InterfaceMetric } else { 0 }
+                $totalMetric = $rm + $im
+                if (-not $defaultRoutes.ContainsKey($idx) -or $totalMetric -lt $defaultRoutes[$idx]) {
+                    $defaultRoutes[$idx] = $totalMetric
+                }
+            }
+            $candidates = New-Object System.Collections.ArrayList
+            foreach ($addr in @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue)) {
+                $idx = [int]$addr.InterfaceIndex
+                if (-not $adapters.ContainsKey($idx)) { continue }
+                $ad = $adapters[$idx]
+                $hasDefault = $defaultRoutes.ContainsKey($idx)
+                $metric = if ($hasDefault) { [int]$defaultRoutes[$idx] } else { [int]::MaxValue }
+                [void]$candidates.Add([PSCustomObject]@{
+                    Ip              = [string]$addr.IPAddress
+                    Name            = [string]$ad.Name
+                    Description     = [string]$ad.InterfaceDescription
+                    IsVirtual       = [bool]$ad.Virtual
+                    IsHardware      = [bool]$ad.HardwareInterface
+                    HasDefaultRoute = $hasDefault
+                    Metric          = $metric
+                })
+            }
+            $picked = Select-PreferredLanIp $candidates
+            if ($picked) { return $picked }
+        }
         foreach ($probe in @('192.168.1.1', '10.0.0.1', '192.0.2.1')) {
             $udp = New-Object System.Net.Sockets.UdpClient
             try {

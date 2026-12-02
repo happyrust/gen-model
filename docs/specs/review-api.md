@@ -127,9 +127,11 @@ requester / checker / approver / reviewer **全部为空**（PMS 外部驱动、
 
 全部压 `review_auth_middleware`。以 `(form_id, current_node, operator_id)` 槽位**幂等落盘**确认快照；写入时同步刷新 §5.3 批注状态表。
 
+保存、删除和清空只允许当前节点负责人；`approved` / `cancelled` 任务确认记录只读（409，「当前校审任务已结束，确认记录只读」）。单条删除仅匹配当前任务、单据、节点及本人，其他节点/任务记录拒绝（403），不存在记录为 404。清空仅删除当前节点本人槽位，保留其他节点确认历史。任务状态、节点、负责人及记录变更在同一事务中检查/写入，流程抢先变化时回 409。保存支持整条快照 CAS：请求携带 `recordBaseRevision`，每次成功（含无内容变化刷新）返回新的 UUID `recordRevision`；省略基线仅适用于新建或首次迁移无修订标识旧记录；旧标识、删除后旧标识及并发失配均返回 409（「确认记录已更新或删除，请刷新后核对本地修改再保存」）。
+
 | 方法 · 路径 | 请求 | 响应 |
 | --- | --- | --- |
-| `POST /api/review/records` | `ConfirmedRecordData`（`camelCase`）：`taskId, formId?, type, annotations[], cloudAnnotations[], rectAnnotations[], obbAnnotations[], measurements[], dimensionDocument?, dimensionDocumentBaseVersion, note, modelContext?, clearanceSnapshot?` | `ConfirmedRecordResponse = {success, record?, records?, error_message?}`；`dimensionDocument` 版本 CAS 失败 → 409 `{success:false, error_message:…}` |
+| `POST /api/review/records` | `ConfirmedRecordData`（`camelCase`）：`taskId, formId?, recordBaseRevision?, type, annotations[], cloudAnnotations[], rectAnnotations[], obbAnnotations[], measurements[], dimensionDocument?, dimensionDocumentBaseVersion, note, modelContext?, clearanceSnapshot?` | `ConfirmedRecordResponse = {success, record?, records?, error_message?}`；终态只读、流程变更、整条快照修订 CAS 或 `dimensionDocument` 版本 CAS 失败 → 409 `{success:false, error_message:…}` |
 | `GET /api/review/records/by-task/{task_id}` | — | `{success, records:[ConfirmedRecordWithMeta]}` |
 | `DELETE /api/review/records/item/{record_id}` | — | `{success, error_message?}` |
 | `DELETE /api/review/records/clear-task/{task_id}` | — | `{success, error_message?}` |

@@ -148,6 +148,8 @@ SELECT action, attempts < 5 AS retryable, count() AS count FROM model_update_pen
 
     Write-Step "在 memory://127.0.0.1:$ValidationPort 导入验证"
     $stdout = Join-Path $evidence 'validation-surreal.stdout.log'; $stderr = Join-Path $evidence 'validation-surreal.stderr.log'
+    # 关掉 WebSocket 响应的定时缓冲（显式已有值优先），理由见 docs/model-publish-queue.md「数据库响应延迟」。
+    if ([string]::IsNullOrEmpty($env:SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE)) { $env:SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE = '0' }
     $validation = Start-Process -FilePath $surreal -ArgumentList @('start','--user',$user,'--pass',$password,'--bind',"127.0.0.1:$ValidationPort",'memory') -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
     try {
         $ready = $false

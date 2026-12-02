@@ -324,6 +324,11 @@ pub struct SyncWorkflowData {
 
 #[derive(Debug, Serialize)]
 pub struct WorkflowRecord {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record_revision: Option<String>,
+    pub form_id: String,
+    pub current_node: String,
+    pub operator_id: String,
     pub id: String,
     pub task_id: String,
     pub r#type: String,

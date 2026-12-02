@@ -343,7 +343,9 @@ where
         let started = Instant::now();
         let mut last_write_done: Option<Duration> = None;
         let mut outcome = WriterOutcome::default();
+        let (probe_idle, probe_execute) = lane_probe_steps(context);
         loop {
+            let idle = crate::bench_probe::span(probe_idle);
             let job = tokio::select! {
                 biased;
                 () = link.until_down() => {
@@ -356,9 +358,11 @@ where
                     Err(_) => break,
                 },
             };
+            drop(idle);
             if outcome.errors > 0 && on_error == OnWriteError::StopWriting {
                 continue;
             }
+            let _busy = crate::bench_probe::span(probe_execute);
             match execute_job(&send, &job, context, &link, &mut outcome).await {
                 Ok(()) => {
                     outcome.transactions += 1;
@@ -382,6 +386,16 @@ where
             .as_millis() as u64;
         outcome
     })
+}
+
+/// 这条 lane 在计时探针（`bench_probe`）里的两个步骤名：等下一笔、写一笔。两者之和就是写者的墙钟，
+/// 「写一笔」占多少说明库那一头是不是这条 lane 的瓶颈。
+fn lane_probe_steps(context: &'static str) -> (&'static str, &'static str) {
+    match context {
+        "model slice" => ("lane.model.idle", "lane.model.execute"),
+        "element batch" => ("lane.attr.idle", "lane.attr.execute"),
+        _ => ("lane.other.idle", "lane.other.execute"),
+    }
 }
 
 /// 库连接断了：记一笔失败、记下这次断开，队里已有的非阻塞取出计入 `abandoned`。调用方随即结束写者，

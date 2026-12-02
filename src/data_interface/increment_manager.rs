@@ -7905,7 +7905,9 @@ impl AiosDBManager {
             project: project.to_string(),
             db_type: db_type.to_string(),
             file_name: file_name.to_string(),
-            file_path: path.display().to_string(),
+            file_path: crate::data_interface::dbnum_state::normalize_stored_file_path(
+                &path.display().to_string(),
+            ),
             file_size,
             file_latest_sesno,
             file_modified_at: None,
@@ -10426,6 +10428,25 @@ impl AiosDBManager {
                 None => true,
             },
         );
+        // 过期窗口复判：扫描期间运行中批次可能刚把该库水位从 `found.applied_sesno` 推到 `>= found.file_latest_sesno`，
+        // 此刻再把扫描时拍到的旧 ApplyWindow 入队只会跑出一笔 0 变更空任务覆盖前序任务的真实回执（如 partial）。
+        params.retain(|_path, found| {
+            if found.intent == crate::data_interface::batch_queue::BatchIntent::ApplyWindow
+                && let Some(applied_after) =
+                    crate::data_interface::batch_worker::apply_window_already_completed(
+                        found.dbnum,
+                        found.applied_sesno,
+                        found.file_latest_sesno,
+                    )
+            {
+                println!(
+                    "[{origin}] dbnum={} 扫描期间已有批次将水位从 {} 推至 {applied_after}，跳过过期 ApplyWindow（右端 {}）",
+                    found.dbnum, found.applied_sesno, found.file_latest_sesno
+                );
+                return false;
+            }
+            true
+        });
         if let Some(running) = running_queue_row(&active_rows) {
             // T-O-2（2026-10-27）：有行在跑时不换 epoch、不换 CATA 依赖清单——换 epoch 会让运行中任务的
             // `job.epoch_id` 与当前 epoch 不等，它的 `mark_failed` 从此被静默忽略；换清单会改变它读到的闭包。
