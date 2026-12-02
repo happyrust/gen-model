@@ -1,17 +1,22 @@
 //! 属性 / 命名 / 人员通道 / 桥架分层序列 / 火灾分区校验规则（S4 / S5 / S6 / S8 族，GitHub #174）。
 //!
-//! 落地 **13 条** 表驱动与外置可配置规则：
+//! 落地 **21 条** 表驱动与外置可配置规则：
 //!
 //! - **人员通道包络（3 条）**：`layout-020`（#191 通道净空障碍）、`layout-027`（#196 PATH 通道宽 ≥600 mm）、
 //!   `layout-028`（#197 PATH 通道高 ≥2200 mm）；
 //! - **工艺管道属性与接头限制（2 条）**：`layout-030`（#199 氢气管道禁短半径弯头与 SW 承插焊）、
 //!   `layout-033`（#200 CL6000 支管限用 VM 管座 `CP04E4001-036`）；
-//! - **仪控保温属性（2 条）**：`inst-031`（#229 工艺管不保温则引出仪表管不保温）、
-//!   `inst-032`（#230 保温仪表管厚度 =40 mm）；
-//! - **电气命名与桥架分层/互斥（3 条）**：`elec-026`（#269 命名规定可配置表）、
-//!   `elec-035`（#276 多层桥架从上到下 `MV→LV→C→M`）、`elec-036`（#277 同支吊架桥架序列互斥可配置表）；
+//! - **仪控检修空间与保温属性（3 条）**：`inst-020`（#220 仪表/小三箱检修最小操作空间）、
+//!   `inst-031`（#229 工艺管不保温则引出仪表管不保温）、`inst-032`（#230 保温仪表管厚度 =40 mm）；
+//! - **电气命名、支吊架与竖梯/预埋件净距（6 条）**：`elec-012`（#242 竖梯圆板中心距孔洞或墙体边缘）、
+//!   `elec-013`（#243 S2 型支吊架方钢端距托臂圆板）、`elec-026`（#269 命名规定可配置表）、
+//!   `elec-035`（#276 多层桥架从上到下 `MV→LV→C→M`）、`elec-036`（#277 同支吊架桥架序列互斥可配置表）、
+//!   `elec-038`（#278 支吊架预埋件距孔洞或墙体边缘）；
 //! - **火灾分区判定与序列一致（3 条）**：`elec-042`（#282 扩散性火灾分区红色高亮）、
-//!   `elec-043`（#283 局部性火灾分区黄色高亮）、`elec-044`（#284 桥架序列与房间 `:Firezone` 序列一致）。
+//!   `elec-043`（#283 局部性火灾分区黄色高亮）、`elec-044`（#284 桥架序列与房间 `:Firezone` 序列一致）；
+//! - **通风支吊架、孔洞与阀门支架（4 条）**：`hvac-006`（#292 支吊架手动按序间距）、
+//!   `hvac-008`（#294 空 VV 孔洞距地面高度）、`hvac-022`（#305 空 VV 孔洞 MESH 风口）、
+//!   `hvac-028`（#306 防火/隔离/止回阀单独支架）。
 //!
 //! 入口：`GET /api/v1/rule-check/attrs/rules` 与 `GET /api/v1/rule-check/attrs/run[?rules=...&refno=...]`。
 
@@ -21,13 +26,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use aios_core::RefU64;
+use aios_core::accel_tree::acceleration_tree::{AccelerationTree, RStarBoundingBox};
 use aios_core::room::room::GLOBAL_AABB_TREE;
 use parry3d::bounding_volume::{Aabb, BoundingVolume};
 use parry3d::math::Point;
 use serde::{Deserialize, Serialize};
 
 use super::room::{self, Item as RoomItem, RoomSemantics};
-use super::{MAX_VIOLATIONS_PER_RULE, UNIT, parse_insulation_mm};
+use super::{MAX_VIOLATIONS_PER_RULE, UNIT, resolve_effective_insulation_mm};
 use crate::fast_model::spatial_query::{self, ElementAttributes};
 use crate::fast_model::spatial_state;
 
@@ -50,6 +56,17 @@ const SPEC_VALUE_ELEC: i64 = 2;
 // 外置可配置表（不写死在执行器里）
 // ---------------------------------------------------------------------------
 
+/// 命名规定校验的对象层级（#414）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NamingCheckLevel {
+    /// 逐物项查其自身的 `NAME`（缺省，兼容既有外部规定表）。
+    #[default]
+    Item,
+    /// 有 `BRAN` 属主时上移按所属 `BRAN` 的 `NAME` 校验并按 `BRAN` 去重；无 `BRAN` 属主时照查自身。
+    OwnerBran,
+}
+
 /// 电气命名规定单条配置（#269，可由外部 CNPE 命名规定文件整表覆盖）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NamingRuleSpec {
@@ -58,6 +75,9 @@ pub struct NamingRuleSpec {
     /// 若为 `true`，仅校验所属专业为电气（`spec_value == 2`）的对象。
     #[serde(default)]
     pub require_elec_spec: bool,
+    /// 校验层级：缺省按物项自身，`owner_bran` 按所属 `BRAN` 校验并去重（#414）。
+    #[serde(default)]
+    pub check_at: NamingCheckLevel,
     #[serde(default)]
     pub required_prefix: Option<String>,
     #[serde(default)]
@@ -316,6 +336,7 @@ fn default_naming_rules() -> Vec<NamingRuleSpec> {
             label: "电气设备命名".into(),
             nouns: EQUI_NOUNS.iter().map(|s| (*s).to_string()).collect(),
             require_elec_spec: true,
+            check_at: NamingCheckLevel::Item,
             required_prefix: Some("/".into()),
             required_separator: None,
             min_len: 4,
@@ -326,6 +347,7 @@ fn default_naming_rules() -> Vec<NamingRuleSpec> {
             label: "电缆桥架命名".into(),
             nouns: CABLE_TRAY_NOUNS.iter().map(|s| (*s).to_string()).collect(),
             require_elec_spec: false,
+            check_at: NamingCheckLevel::OwnerBran,
             required_prefix: Some("/".into()),
             required_separator: Some("-".into()),
             min_len: 4,
@@ -336,6 +358,7 @@ fn default_naming_rules() -> Vec<NamingRuleSpec> {
             label: "电气支吊架命名".into(),
             nouns: SUPPORT_NOUNS.iter().map(|s| (*s).to_string()).collect(),
             require_elec_spec: true,
+            check_at: NamingCheckLevel::Item,
             required_prefix: Some("/".into()),
             required_separator: None,
             min_len: 4,
@@ -667,6 +690,177 @@ pub struct AttrRuleCheckResponse {
 // 通用辅助函数
 // ---------------------------------------------------------------------------
 
+fn jgobjbase_of(refno: RefU64, attrs: &dyn ElementAttributes) -> Option<String> {
+    attrs
+        .attr_string_of(refno, ":JGOBJBASE")
+        .or_else(|| attrs.attr_string_of(refno, "JGOBJBASE"))
+}
+
+fn is_solid_opening_entry(entry: &RoomItem, attrs: &dyn ElementAttributes) -> bool {
+    const DIRECT_OPENING_NOUNS: &[&str] = &["HOLE", "OPEN", "SLH", "NBOX", "NCYL", "NXTR"];
+    const SOLID_FITTING_NOUNS: &[&str] = &["PFIT", "FIXING", "FIXI", "FITT", "SBFI"];
+    if DIRECT_OPENING_NOUNS.contains(&entry.noun.as_str()) {
+        return true;
+    }
+    if !SOLID_FITTING_NOUNS.contains(&entry.noun.as_str()) {
+        return false;
+    }
+    let text = [
+        attrs.name_of(entry.refno),
+        jgobjbase_of(entry.refno, attrs),
+        attrs.attr_string_of(entry.refno, "DESC"),
+        attrs.attr_string_of(entry.refno, "STEXT"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" ");
+    let u = text.to_ascii_uppercase();
+    text.contains("孔洞")
+        || text.contains("门洞")
+        || text.contains("套管")
+        || u.contains("HOLE")
+        || u.contains("OPEN")
+        || u.contains("SLEEVE")
+}
+
+fn resolve_embedded_plate_type(
+    item: &RoomItem,
+    jgobjbase: Option<&str>,
+    desc: Option<&str>,
+    attrs: &dyn ElementAttributes,
+) -> Option<String> {
+    if let Some(pt) = attrs
+        .attr_string_of(item.refno, "PLATE_TYPE")
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(pt);
+    }
+    // CNPE 2016 项目埋件 UDA 格式：`标准埋件（P）|A|矩形|600*600*25` / `非标埋件（N）|Y2|矩形|700*500*25`
+    if let Some(jg) = jgobjbase
+        && jg.contains("埋件")
+        && let Some(code) = jg.split('|').nth(1).map(str::trim)
+        && !code.is_empty()
+    {
+        return Some(code.to_ascii_uppercase());
+    }
+    if let Some(d) = desc.map(str::trim)
+        && !d.is_empty()
+        && d.len() <= 4
+        && d.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Some(d.to_ascii_uppercase());
+    }
+    attrs
+        .attr_string_of(item.refno, "TYPE")
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty() && s != item.noun.as_str())
+}
+
+/// 若预埋件 `plate` 贴附/嵌入于竖向宿主墙 `wall`（非地面水平埋件且与墙表面接触 ≤5 mm），
+/// 返回预埋件四边到该宿主墙上下标高边与水平端边的最小面内边距（mm）；不属于该墙宿主面时返回 `None`。
+fn host_wall_edge_margin_mm(plate: &Aabb, wall: &RoomItem) -> Option<f64> {
+    const HOST_CONTACT_TOL_MM: f32 = 5.0;
+    const MAX_FLAT_WALL_THICK_MM: f32 = 1500.0;
+
+    if spatial_query::aabb_min_distance(plate, &wall.aabb) > HOST_CONTACT_TOL_MM {
+        return None;
+    }
+    let p_dx = (plate.maxs.x - plate.mins.x).max(0.0);
+    let p_dy = (plate.maxs.y - plate.mins.y).max(0.0);
+    let p_dz = (plate.maxs.z - plate.mins.z).max(0.0);
+    // 水平楼板埋件（Z 向仅为板厚，如 700×500×25）嵌在楼板内，不属于竖墙面埋件
+    if p_dz < p_dx.min(p_dy) * 0.4 {
+        return None;
+    }
+
+    let w = &wall.aabb;
+    let w_dx = (w.maxs.x - w.mins.x).max(0.0);
+    let w_dy = (w.maxs.y - w.mins.y).max(0.0);
+    let w_dz = (w.maxs.z - w.mins.z).max(0.0);
+    if w_dz <= 100.0
+        || plate.mins.z < w.mins.z - HOST_CONTACT_TOL_MM
+        || plate.maxs.z > w.maxs.z + HOST_CONTACT_TOL_MM
+    {
+        return None;
+    }
+
+    let z_margin = ((plate.mins.z - w.mins.z).max(0.0)).min((w.maxs.z - plate.maxs.z).max(0.0)) as f64;
+
+    let min_xy = w_dx.min(w_dy);
+    let max_xy = w_dx.max(w_dy);
+    if min_xy <= MAX_FLAT_WALL_THICK_MM && max_xy > min_xy * 1.5 {
+        let horiz_margin = if w_dx >= w_dy {
+            ((plate.mins.x - w.mins.x).max(0.0)).min((w.maxs.x - plate.maxs.x).max(0.0)) as f64
+        } else {
+            ((plate.mins.y - w.mins.y).max(0.0)).min((w.maxs.y - plate.maxs.y).max(0.0)) as f64
+        };
+        Some(z_margin.min(horiz_margin))
+    } else if wall.noun == "STWALL" {
+        let dx_end = ((plate.mins.x - w.mins.x).max(0.0)).min((w.maxs.x - plate.maxs.x).max(0.0)) as f64;
+        let dy_end = ((plate.mins.y - w.mins.y).max(0.0)).min((w.maxs.y - plate.maxs.y).max(0.0)) as f64;
+        Some(z_margin.min(dx_end.hypot(dy_end)))
+    } else {
+        Some(z_margin)
+    }
+}
+
+fn is_mds_support_container(
+    container_ref: RefU64,
+    container_name: &str,
+    attrs: &dyn ElementAttributes,
+    cache: &mut HashMap<RefU64, bool>,
+) -> bool {
+    if let Some(&cached) = cache.get(&container_ref) {
+        return cached;
+    }
+    let uname = container_name.trim().to_ascii_uppercase();
+    let is_supp = uname.contains("SUPP")
+        || uname.starts_with("/MDS/")
+        || attrs
+            .attr_string_of(container_ref, "PURP")
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("SUPP"));
+    cache.insert(container_ref, is_supp);
+    is_supp
+}
+
+fn is_hvac_support_entry(
+    entry: &RoomItem,
+    attrs: &dyn ElementAttributes,
+    container_cache: &mut HashMap<RefU64, bool>,
+    item_cache: &mut HashMap<RefU64, bool>,
+) -> bool {
+    const DIRECT_SUPPORT_NOUNS: &[&str] = &[
+        "SUPP", "HANG", "HANGER", "ANCI", "REST", "SUPPO", "SUPC", "SNUB", "PCLA",
+    ];
+    const MDS_MEMBER_NOUNS: &[&str] = &[
+        "SCTN", "GENSEC", "PANE", "BOX", "CYLI", "EXTR", "SUBS", "FIXI", "FIXING", "FITT",
+    ];
+    if let Some(&cached) = item_cache.get(&entry.refno) {
+        return cached;
+    }
+    let matched = if DIRECT_SUPPORT_NOUNS.contains(&entry.noun.as_str()) {
+        true
+    } else if entry.noun == "ATTA" {
+        attrs
+            .name_of(entry.refno)
+            .is_some_and(|n| n.to_ascii_uppercase().contains("SUPP"))
+    } else if MDS_MEMBER_NOUNS.contains(&entry.noun.as_str()) {
+        ["STRU", "ZONE", "SITE"].iter().any(|anc_noun| {
+            attrs
+                .ancestor_of_noun(entry.refno, anc_noun)
+                .is_some_and(|(anc_ref, anc_name)| {
+                    is_mds_support_container(anc_ref, &anc_name, attrs, container_cache)
+                })
+        })
+    } else {
+        false
+    };
+    item_cache.insert(entry.refno, matched);
+    matched
+}
+
 fn has_delimited_code(text_upper: &str, code: &str) -> bool {
     let bytes = text_upper.as_bytes();
     let code_bytes = code.as_bytes();
@@ -714,39 +908,63 @@ fn attr_with_bran_fallback(
 }
 
 fn effective_insulation_mm(refno: RefU64, attrs: &dyn ElementAttributes) -> f32 {
-    if let Some(raw) = attrs.attr_string_of(refno, "INSU")
-        && let Some(mm) = parse_insulation_mm(&raw)
-    {
-        return mm;
-    }
-    if let Some(bran) = attrs.branch_root_of(refno)
-        && bran != refno
-        && let Some(raw) = attrs.attr_string_of(bran, "INSU")
-        && let Some(mm) = parse_insulation_mm(&raw)
-    {
-        return mm;
-    }
-    0.0
+    resolve_effective_insulation_mm(refno, None, attrs)
 }
 
-fn is_itub_item(refno: RefU64, attrs: &dyn ElementAttributes) -> bool {
-    let bran = attrs.branch_root_of(refno);
-    let zone = attrs
-        .ancestor_of_noun(refno, "ZONE")
-        .or_else(|| bran.and_then(|b| attrs.ancestor_of_noun(b, "ZONE")));
-    let Some((_, zname)) = zone else {
-        return false;
+fn is_itub_item(refno: RefU64, attrs: &dyn ElementAttributes, cfg: &super::ScopeNamingConfig) -> bool {
+    super::is_instrument_tubing_refno_with_config(refno, attrs.branch_root_of(refno), attrs, cfg)
+}
+
+fn is_room_volume_pane(cand: &RoomItem, attrs: &dyn ElementAttributes) -> bool {
+    cand.noun == "PANE"
+        && attrs
+            .ancestor_of_noun(cand.refno, "SBFR")
+            .is_some_and(|(_, n)| n.to_ascii_uppercase().contains("VOLU"))
+}
+
+fn positive_attr_f64(refno: RefU64, keys: &[&str], attrs: &dyn ElementAttributes) -> Option<f64> {
+    keys.iter().find_map(|k| {
+        attrs
+            .attr_string_of(refno, k)
+            .and_then(|raw| raw.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+    })
+}
+
+fn walkway_local_width_height_mm(wb: &RoomItem, attrs: &dyn ElementAttributes) -> (f64, f64) {
+    let ext = wb.aabb.extents();
+    let width = match (
+        positive_attr_f64(wb.refno, &["XLEN", "XLENGTH"], attrs),
+        positive_attr_f64(wb.refno, &["YLEN", "YLENGTH"], attrs),
+    ) {
+        (Some(x), Some(y)) => x.min(y),
+        _ => (ext.x.min(ext.y)) as f64,
     };
-    if !zname.trim().to_ascii_uppercase().ends_with("ITUB") {
-        return false;
-    }
-    let site = attrs
-        .ancestor_of_noun(refno, "SITE")
-        .or_else(|| bran.and_then(|b| attrs.ancestor_of_noun(b, "SITE")));
-    match site {
-        Some((_, sname)) => sname.trim().to_ascii_uppercase().ends_with("INSTHB"),
-        None => true,
-    }
+    let height = positive_attr_f64(wb.refno, &["ZLEN", "ZLENGTH"], attrs).unwrap_or(ext.z as f64);
+    (width, height)
+}
+
+fn has_socket_weld_marker(item_refno: RefU64, attrs: &dyn ElementAttributes) -> bool {
+    let conn_text = [
+        attrs.attr_string_of(item_refno, "ACONN"),
+        attrs.attr_string_of(item_refno, "LCONN"),
+        attrs.attr_string_of(item_refno, "P3_CONN"),
+        attrs.attr_string_of(item_refno, "CONN"),
+        attrs.attr_string_of(item_refno, "SPREF"),
+        attrs.attr_string_of(item_refno, "SPSP"),
+        attrs.attr_string_of(item_refno, ":MDSComment"),
+        attrs.attr_string_of(item_refno, "STEXT"),
+        attrs.attr_string_of(item_refno, "DESC"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" ")
+    .to_ascii_uppercase();
+    has_delimited_code(&conn_text, "SW")
+        || conn_text.contains("SWF")
+        || conn_text.contains("SWM")
+        || conn_text.contains("SOCK")
 }
 
 fn is_walkway_box(
@@ -777,13 +995,47 @@ fn is_walkway_box(
         .is_some_and(|(_, name)| name.to_ascii_uppercase().contains("PATH"))
 }
 
+fn tray_owner_bran(refno: RefU64, attrs: &dyn ElementAttributes) -> Option<RefU64> {
+    attrs
+        .branch_root_of(refno)
+        .or_else(|| attrs.ancestor_of_noun(refno, "BRAN").map(|(r, _)| r))
+}
+
 fn tray_effective_name(refno: RefU64, attrs: &dyn ElementAttributes) -> String {
     let own = attrs.name_of(refno).unwrap_or_default();
-    let bran_name = attrs
-        .branch_root_of(refno)
+    let bran_name = tray_owner_bran(refno, attrs)
         .and_then(|b| attrs.name_of(b))
         .unwrap_or_default();
     format!("{own} {bran_name}")
+}
+
+fn check_naming_spec(name: &str, spec: &NamingRuleSpec) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Some("缺少 NAME".into());
+    }
+    if trimmed.len() < spec.min_len || trimmed.len() > spec.max_len {
+        return Some(format!(
+            "长度 {} 超出允许范围 [{}..={}]",
+            trimmed.len(),
+            spec.min_len,
+            spec.max_len
+        ));
+    }
+    if spec.forbid_whitespace && trimmed.chars().any(char::is_whitespace) {
+        return Some("包含空白字符".into());
+    }
+    if let Some(prefix) = &spec.required_prefix
+        && !trimmed.starts_with(prefix.as_str())
+    {
+        return Some(format!("未以规定前缀 `{prefix}` 开头"));
+    }
+    if let Some(sep) = &spec.required_separator
+        && !trimmed.contains(sep.as_str())
+    {
+        return Some(format!("缺少规定分隔符 `{sep}`"));
+    }
+    None
 }
 
 fn resolve_tray_layer_rank(name: &str, order: &[String]) -> Option<(usize, String)> {
@@ -1086,10 +1338,61 @@ pub fn evaluate_attrs(
     let scope_set: Option<HashSet<RefU64>> = scope_order.map(|s| s.iter().copied().collect());
     let scope = scope_set.as_ref();
     let (rules, unknown) = select_attr_rules(ids);
+    let (scope_naming_cfg, scope_naming_warn) = super::load_scope_naming_config_with_warning();
     let mut warnings = semantics.warnings.clone();
+    if let Some(warn) = scope_naming_warn {
+        warnings.push(warn);
+    }
     for id in unknown {
         warnings.push(format!("未知属性规则 id: {id}"));
     }
+
+    let mut merged_entries: Option<Vec<RoomItem>> = None;
+    if rules.iter().any(|r| {
+        matches!(
+            r.kind,
+            AttrRuleKind::ElectricalNamingConvention | AttrRuleKind::InstOperatorMaintenanceSpace
+        )
+    }) {
+        let mut buf = entries.to_vec();
+        super::room_rules::append_equipment_items(&mut buf, attrs);
+        merged_entries = Some(buf);
+    }
+    let entries: &[RoomItem] = merged_entries.as_deref().unwrap_or(entries);
+    let entries_tree: std::sync::OnceLock<AccelerationTree> = std::sync::OnceLock::new();
+    let get_intersecting_in_order = |probe: &Aabb| -> Vec<&RoomItem> {
+        let tree = entries_tree.get_or_init(|| {
+            AccelerationTree::load(
+                entries
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, e)| RStarBoundingBox {
+                        aabb: e.aabb,
+                        refno: RefU64(idx as u64),
+                        noun: String::new(),
+                    })
+                    .collect(),
+            )
+        });
+        let mut idxs: Vec<usize> = tree
+            .locate_intersecting_bounds(probe)
+            .map(|b| b.refno.0 as usize)
+            .collect();
+        idxs.sort_unstable();
+        idxs.into_iter().map(|idx| &entries[idx]).collect()
+    };
+    let solid_openings_cache: std::sync::OnceLock<(Vec<&RoomItem>, HashSet<RefU64>)> =
+        std::sync::OnceLock::new();
+    let get_solid_openings = || -> &(Vec<&RoomItem>, HashSet<RefU64>) {
+        solid_openings_cache.get_or_init(|| {
+            let list: Vec<&RoomItem> = entries
+                .iter()
+                .filter(|e| is_solid_opening_entry(e, attrs))
+                .collect();
+            let set: HashSet<RefU64> = list.iter().map(|e| e.refno).collect();
+            (list, set)
+        })
+    };
 
     let mut results = Vec::with_capacity(rules.len());
     for rule in rules {
@@ -1105,11 +1408,26 @@ pub fn evaluate_attrs(
                 let box_ids: HashSet<RefU64> = boxes.iter().map(|b| b.refno).collect();
                 for wb in &boxes {
                     checked_items += 1;
-                    for cand in entries {
-                        if cand.refno == wb.refno || box_ids.contains(&cand.refno) {
+                    let equi_owner = attrs.ancestor_of_noun(wb.refno, "EQUI").map(|(r, _)| r);
+                    for cand in get_intersecting_in_order(&wb.aabb) {
+                        if cand.refno == wb.refno
+                            || box_ids.contains(&cand.refno)
+                            || equi_owner.is_some_and(|e| e == cand.refno)
+                            || is_room_volume_pane(cand, attrs)
+                            || matches!(
+                                cand.noun.as_str(),
+                                "NBOX" | "NCYL" | "NXTR" | "HOLE" | "OPEN" | "SLH"
+                            )
+                        {
                             continue;
                         }
-                        if wb.aabb.intersects(&cand.aabb) {
+                        let ox = wb.aabb.maxs.x.min(cand.aabb.maxs.x)
+                            - wb.aabb.mins.x.max(cand.aabb.mins.x);
+                        let oy = wb.aabb.maxs.y.min(cand.aabb.maxs.y)
+                            - wb.aabb.mins.y.max(cand.aabb.mins.y);
+                        let oz = wb.aabb.maxs.z.min(cand.aabb.maxs.z)
+                            - wb.aabb.mins.z.max(cand.aabb.mins.z);
+                        if ox > 1.0 && oy > 1.0 && oz > 1.0 {
                             violations.push(AttrViolationJson {
                                 source_refno: wb.refno.to_pdms_str(),
                                 source_noun: wb.noun.clone(),
@@ -1136,8 +1454,7 @@ pub fn evaluate_attrs(
             AttrRuleKind::WalkwayMinWidth => {
                 for wb in entries.iter().filter(|e| is_walkway_box(e, scope, attrs)) {
                     checked_items += 1;
-                    let ext = wb.aabb.extents();
-                    let width = (ext.x.min(ext.y)) as f64;
+                    let (width, _) = walkway_local_width_height_mm(wb, attrs);
                     if width + MEASURE_EPS_MM < config.walkway_min_width_mm {
                         violations.push(AttrViolationJson {
                             source_refno: wb.refno.to_pdms_str(),
@@ -1161,7 +1478,7 @@ pub fn evaluate_attrs(
             AttrRuleKind::WalkwayMinHeight => {
                 for wb in entries.iter().filter(|e| is_walkway_box(e, scope, attrs)) {
                     checked_items += 1;
-                    let height = wb.aabb.extents().z as f64;
+                    let (_, height) = walkway_local_width_height_mm(wb, attrs);
                     if height + MEASURE_EPS_MM < config.walkway_min_height_mm {
                         violations.push(AttrViolationJson {
                             source_refno: wb.refno.to_pdms_str(),
@@ -1187,16 +1504,18 @@ pub fn evaluate_attrs(
                     .iter()
                     .filter(|e| PIPE_NOUNS.contains(&e.noun.as_str()))
                 {
-                    let Some(fluid) = attr_with_bran_fallback(
-                        item.refno,
-                        &[":ZD_FLUID", "ZD_FLUID", "FLUID"],
-                        attrs,
-                    ) else {
+                    let bran = attrs.branch_root_of(item.refno);
+                    let Some(fluid) = super::resolve_fluid_medium(item.refno, bran, attrs) else {
                         continue;
                     };
                     let fu = fluid.to_ascii_uppercase();
                     let is_h2 = config.hydrogen_fluid_keywords.iter().any(|k| {
-                        fluid.contains(k.as_str()) || fu.contains(&k.to_ascii_uppercase())
+                        let ku = k.to_ascii_uppercase();
+                        if k.is_ascii() && k.chars().all(|c| c.is_ascii_alphanumeric()) {
+                            super::has_token_code(&fu, &ku)
+                        } else {
+                            fluid.contains(k.as_str()) || fu.contains(&ku)
+                        }
                     });
                     if !is_h2 {
                         continue;
@@ -1209,6 +1528,8 @@ pub fn evaluate_attrs(
                         attrs.attr_string_of(item.refno, "STEXT"),
                         attrs.attr_string_of(item.refno, "DESC"),
                         attrs.attr_string_of(item.refno, "DESPARAM"),
+                        attrs.attr_string_of(item.refno, "SPSP"),
+                        attrs.attr_string_of(item.refno, ":MDSComment"),
                     ]
                     .into_iter()
                     .flatten()
@@ -1239,23 +1560,7 @@ pub fn evaluate_attrs(
                         }
                     }
 
-                    let conn_text = [
-                        attrs.attr_string_of(item.refno, "ACONN"),
-                        attrs.attr_string_of(item.refno, "LCONN"),
-                        attrs.attr_string_of(item.refno, "P3_CONN"),
-                        attrs.attr_string_of(item.refno, "CONN"),
-                        attrs.attr_string_of(item.refno, "SPREF"),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .to_ascii_uppercase();
-                    if has_delimited_code(&conn_text, "SW")
-                        || conn_text.contains("SWF")
-                        || conn_text.contains("SWM")
-                        || conn_text.contains("SOCK")
-                    {
+                    if has_socket_weld_marker(item.refno, attrs) {
                         violations.push(AttrViolationJson {
                             source_refno: item.refno.to_pdms_str(),
                             source_noun: item.noun.clone(),
@@ -1280,9 +1585,23 @@ pub fn evaluate_attrs(
                     .filter(|e| BRANCH_FITTING_NOUNS.contains(&e.noun.as_str()))
                 {
                     let bran = attrs.branch_root_of(item.refno);
+                    let pipe = bran
+                        .and_then(|b| attrs.ancestor_of_noun(b, "PIPE"))
+                        .or_else(|| attrs.ancestor_of_noun(item.refno, "PIPE"))
+                        .map(|(r, _)| r);
                     let mut class_parts = Vec::new();
-                    for refno in std::iter::once(item.refno).chain(bran) {
-                        for key in ["RTEXT", "rtext", "RTEX", "SPREF"] {
+                    for refno in std::iter::once(item.refno).chain(bran).chain(pipe) {
+                        for key in [
+                            "RTEXT",
+                            "rtext",
+                            "RTEX",
+                            "SPREF",
+                            "PSPE",
+                            "FUNC",
+                            "DESC",
+                            ":MDSComment",
+                            "SPSP",
+                        ] {
                             if let Some(v) = attrs.attr_string_of(refno, key) {
                                 class_parts.push(v);
                             }
@@ -1297,12 +1616,17 @@ pub fn evaluate_attrs(
                         continue;
                     }
                     checked_items += 1;
+                    if item.noun == "TEE" && !has_socket_weld_marker(item.refno, attrs) {
+                        continue;
+                    }
                     let item_text = [
                         attrs.name_of(item.refno),
                         attrs.attr_string_of(item.refno, "SPREF"),
                         attrs.attr_string_of(item.refno, "STEXT"),
                         attrs.attr_string_of(item.refno, "DESC"),
                         attrs.attr_string_of(item.refno, "RTEXT"),
+                        attrs.attr_string_of(item.refno, "SPSP"),
+                        attrs.attr_string_of(item.refno, ":MDSComment"),
                     ]
                     .into_iter()
                     .flatten()
@@ -1336,7 +1660,8 @@ pub fn evaluate_attrs(
             AttrRuleKind::ItubInsulationConsistency => {
                 let mut seen_brans: HashSet<RefU64> = HashSet::new();
                 for item in entries.iter().filter(|e| {
-                    PIPE_NOUNS.contains(&e.noun.as_str()) && is_itub_item(e.refno, attrs)
+                    PIPE_NOUNS.contains(&e.noun.as_str())
+                        && is_itub_item(e.refno, attrs, &scope_naming_cfg)
                 }) {
                     let bran = attrs.branch_root_of(item.refno).unwrap_or(item.refno);
                     if !seen_brans.insert(bran) {
@@ -1378,7 +1703,8 @@ pub fn evaluate_attrs(
             AttrRuleKind::ItubInsulationThickness40 => {
                 let mut seen_brans: HashSet<RefU64> = HashSet::new();
                 for item in entries.iter().filter(|e| {
-                    PIPE_NOUNS.contains(&e.noun.as_str()) && is_itub_item(e.refno, attrs)
+                    PIPE_NOUNS.contains(&e.noun.as_str())
+                        && is_itub_item(e.refno, attrs, &scope_naming_cfg)
                 }) {
                     let bran = attrs.branch_root_of(item.refno).unwrap_or(item.refno);
                     if !seen_brans.insert(bran) {
@@ -1412,39 +1738,32 @@ pub fn evaluate_attrs(
                 }
             }
             AttrRuleKind::ElectricalNamingConvention => {
+                // `OwnerBran` 层级按 (spec_idx, bran_refno) 聚合子件后只校验一次 BRAN 名称（#414）。
+                let mut bran_groups: std::collections::BTreeMap<(usize, RefU64), Vec<RefU64>> =
+                    std::collections::BTreeMap::new();
                 for item in entries {
-                    let Some(spec) = config.naming_rules.iter().find(|r| {
-                        r.nouns.iter().any(|n| n.eq_ignore_ascii_case(&item.noun))
-                            && (!r.require_elec_spec
-                                || attrs.spec_value_of(item.refno) == SPEC_VALUE_ELEC)
-                    }) else {
+                    let Some((spec_idx, spec)) =
+                        config.naming_rules.iter().enumerate().find(|(_, r)| {
+                            r.nouns.iter().any(|n| n.eq_ignore_ascii_case(&item.noun))
+                                && (!r.require_elec_spec
+                                    || attrs.spec_value_of(item.refno) == SPEC_VALUE_ELEC)
+                        })
+                    else {
                         continue;
                     };
+                    if spec.check_at == NamingCheckLevel::OwnerBran
+                        && let Some(bran) = tray_owner_bran(item.refno, attrs)
+                    {
+                        bran_groups
+                            .entry((spec_idx, bran))
+                            .or_default()
+                            .push(item.refno);
+                        continue;
+                    }
                     checked_items += 1;
                     let name = attrs.name_of(item.refno).unwrap_or_default();
                     let trimmed = name.trim();
-                    let mut bad_reason: Option<String> = None;
-                    if trimmed.is_empty() {
-                        bad_reason = Some("缺少 NAME".into());
-                    } else if trimmed.len() < spec.min_len || trimmed.len() > spec.max_len {
-                        bad_reason = Some(format!(
-                            "长度 {} 超出允许范围 [{}..={}]",
-                            trimmed.len(),
-                            spec.min_len,
-                            spec.max_len
-                        ));
-                    } else if spec.forbid_whitespace && trimmed.chars().any(char::is_whitespace) {
-                        bad_reason = Some("包含空白字符".into());
-                    } else if let Some(prefix) = &spec.required_prefix
-                        && !trimmed.starts_with(prefix.as_str())
-                    {
-                        bad_reason = Some(format!("未以规定前缀 `{prefix}` 开头"));
-                    } else if let Some(sep) = &spec.required_separator
-                        && !trimmed.contains(sep.as_str())
-                    {
-                        bad_reason = Some(format!("缺少规定分隔符 `{sep}`"));
-                    }
-                    if let Some(reason) = bad_reason {
+                    if let Some(reason) = check_naming_spec(trimmed, spec) {
                         violations.push(AttrViolationJson {
                             source_refno: item.refno.to_pdms_str(),
                             source_noun: item.noun.clone(),
@@ -1459,6 +1778,39 @@ pub fn evaluate_attrs(
                                 item.refno.to_pdms_str(),
                                 item.noun,
                                 trimmed,
+                                spec.label,
+                                reason
+                            ),
+                        });
+                    }
+                }
+                for ((spec_idx, bran), members) in bran_groups {
+                    let spec = &config.naming_rules[spec_idx];
+                    checked_items += 1;
+                    let name = attrs.name_of(bran).unwrap_or_default();
+                    let trimmed = name.trim();
+                    if let Some(reason) = check_naming_spec(trimmed, spec) {
+                        let mut highlight_refnos = vec![bran.to_pdms_str()];
+                        for m in members.iter().take(8) {
+                            let s = m.to_pdms_str();
+                            if !highlight_refnos.contains(&s) {
+                                highlight_refnos.push(s);
+                            }
+                        }
+                        violations.push(AttrViolationJson {
+                            source_refno: bran.to_pdms_str(),
+                            source_noun: "BRAN".into(),
+                            target_refno: None,
+                            room_num: None,
+                            measured_mm: None,
+                            threshold_mm: None,
+                            highlight_color: None,
+                            highlight_refnos,
+                            detail: format!(
+                                "{}（BRAN `{}`，含 {} 个子件）违反{}：{}",
+                                bran.to_pdms_str(),
+                                trimmed,
+                                members.len(),
                                 spec.label,
                                 reason
                             ),
@@ -1764,31 +2116,14 @@ pub fn evaluate_attrs(
                 }
             }
             AttrRuleKind::InstOperatorMaintenanceSpace => {
-                // 仪控#20（#220）：仪表（INSTHB SITE INST / INST ZONE EQUI）或小三箱（ELECHB SITE + YK ZONE EQUI）
-                // 前向（P80/操作面）1.5×1.0 m、高 2.0 m 检修操作空间内不得有障碍物
+                // 仪控#20（#220 / #425）：仪表或小三箱前向（P80/操作面）1.5×1.0 m、高 2.0 m 检修操作空间内不得有障碍物
                 for item in entries {
-                    let is_inst = if item.noun == "INST" {
-                        attrs
-                            .ancestor_of_noun(item.refno, "SITE")
-                            .is_some_and(|(_, n)| n.to_ascii_uppercase().ends_with("INSTHB"))
-                            || attrs
-                                .ancestor_of_noun(item.refno, "ZONE")
-                                .is_some_and(|(_, n)| n.to_ascii_uppercase().contains("INST"))
-                    } else if EQUI_NOUNS.contains(&item.noun.as_str()) {
-                        let inst_zone = attrs
-                            .ancestor_of_noun(item.refno, "ZONE")
-                            .is_some_and(|(_, n)| n.to_ascii_uppercase().contains("INST"));
-                        let small_box = attrs
-                            .ancestor_of_noun(item.refno, "SITE")
-                            .is_some_and(|(_, n)| n.to_ascii_uppercase().contains("ELECHB"))
-                            && attrs
-                                .ancestor_of_noun(item.refno, "ZONE")
-                                .is_some_and(|(_, n)| n.to_ascii_uppercase().contains("YK"));
-                        inst_zone || small_box
-                    } else {
-                        false
-                    };
-                    if !is_inst {
+                    if !super::is_inst_or_small_box_item(
+                        item.refno,
+                        &item.noun,
+                        attrs,
+                        &scope_naming_cfg,
+                    ) {
                         continue;
                     }
                     checked_items += 1;
@@ -1797,7 +2132,13 @@ pub fn evaluate_attrs(
                         .find_map(|k| {
                             attrs
                                 .attr_string_of(item.refno, k)
-                                .and_then(|s| super::parse_dir_vec3(&s))
+                                .and_then(|s| {
+                                    if k.eq_ignore_ascii_case("ORI") {
+                                        super::parse_cardinal_or_pdms_z_dir(&s)
+                                    } else {
+                                        super::parse_dir_vec3(&s)
+                                    }
+                                })
                                 .and_then(|v| {
                                     let h = v[0].hypot(v[1]);
                                     (h > 1.0e-4).then_some([v[0] / h, v[1] / h])
@@ -1852,35 +2193,47 @@ pub fn evaluate_attrs(
                         Point::new(max_x, max_y, base_z + height),
                     );
                     let src_bran = attrs.branch_root_of(item.refno);
-                    for cand in entries {
-                        if cand.refno == item.refno {
+                    for cand in get_intersecting_in_order(&op_box) {
+                        if cand.refno == item.refno || !op_box.intersects(&cand.aabb) {
+                            continue;
+                        }
+                        if matches!(cand.noun.as_str(), "NBOX" | "NCYL" | "NXTR" | "HOLE" | "OPEN" | "SLH") {
+                            continue;
+                        }
+                        // 房间正体积 PANE（SBFR 名含 -VOLU 或 ZONE PURP=NI 的房间包络体）不是实体障碍物
+                        if is_room_volume_pane(cand, attrs) {
                             continue;
                         }
                         if src_bran.is_some() && attrs.branch_root_of(cand.refno) == src_bran {
                             continue;
                         }
-                        if op_box.intersects(&cand.aabb) {
-                            violations.push(AttrViolationJson {
-                                source_refno: item.refno.to_pdms_str(),
-                                source_noun: item.noun.clone(),
-                                target_refno: Some(cand.refno.to_pdms_str()),
-                                room_num: None,
-                                measured_mm: Some(0.0),
-                                threshold_mm: Some(1500.0),
-                                highlight_color: None,
-                                highlight_refnos: vec![
-                                    item.refno.to_pdms_str(),
-                                    cand.refno.to_pdms_str(),
-                                ],
-                                detail: format!(
-                                    "仪表/小三箱 {} 前方 1.5×1.0×2.0 m 检修操作空间被 {}（{}）侵入",
-                                    item.refno.to_pdms_str(),
-                                    cand.refno.to_pdms_str(),
-                                    cand.noun
-                                ),
-                            });
-                            break;
+                        if EQUI_NOUNS.contains(&item.noun.as_str())
+                            && attrs
+                                .ancestor_of_noun(cand.refno, "EQUI")
+                                .is_some_and(|(eq, _)| eq == item.refno)
+                        {
+                            continue;
                         }
+                        violations.push(AttrViolationJson {
+                            source_refno: item.refno.to_pdms_str(),
+                            source_noun: item.noun.clone(),
+                            target_refno: Some(cand.refno.to_pdms_str()),
+                            room_num: None,
+                            measured_mm: Some(0.0),
+                            threshold_mm: Some(1500.0),
+                            highlight_color: None,
+                            highlight_refnos: vec![
+                                item.refno.to_pdms_str(),
+                                cand.refno.to_pdms_str(),
+                            ],
+                            detail: format!(
+                                "仪表/小三箱 {} 前方 1.5×1.0×2.0 m 检修操作空间被 {}（{}）侵入",
+                                item.refno.to_pdms_str(),
+                                cand.refno.to_pdms_str(),
+                                cand.noun
+                            ),
+                        });
+                        break;
                     }
                 }
             }
@@ -1900,6 +2253,28 @@ pub fn evaluate_attrs(
                     (dx * dx + dy * dy + dz * dz).sqrt()
                 };
                 for item in entries {
+                    if matches!(
+                        item.noun.as_str(),
+                        "TUBE"
+                            | "TUBI"
+                            | "WELD"
+                            | "GASK"
+                            | "BOLT"
+                            | "WALL"
+                            | "GWALL"
+                            | "CWALL"
+                            | "STWALL"
+                            | "FLOOR"
+                            | "CFLOOR"
+                            | "NBOX"
+                            | "NCYL"
+                            | "NXTR"
+                            | "HOLE"
+                            | "OPEN"
+                            | "SLH"
+                    ) {
+                        continue;
+                    }
                     let text = [
                         attrs.name_of(item.refno),
                         attrs.attr_string_of(item.refno, "SPREF"),
@@ -2004,31 +2379,34 @@ pub fn evaluate_attrs(
                 }
             }
             AttrRuleKind::S2SupportBoxBeamEndDistance => {
-                // 电气#13（#243）：S2 型支吊架（STRU.DESC “—”/“-” 前为 S2），
-                // 方钢（SCTN & GTYPE=BOX）底/顶与最下/最上托臂圆板（SCTN & GTYPE=BEAM）距离 ≤ 100 mm
+                // 电气#13（#243 / #427）：S2 型支吊架（STRU.DESC “—”/“-” 前为 S2），
+                // 方钢（SCTN & GTYPE/GTYP=BOX）自由端（POSSTART/POSS）与最外侧托臂根部（SCTN & GTYPE/GTYP=BEAM 的 POSSTART/POSS）距离 ≤ 100 mm
                 let mut s2_groups: HashMap<RefU64, (Vec<&RoomItem>, Vec<&RoomItem>)> =
                     HashMap::new();
+                let mut stru_is_s2: HashMap<RefU64, bool> = HashMap::new();
                 for item in entries.iter().filter(|e| e.noun == "SCTN") {
                     let Some((stru_ref, _)) = attrs.ancestor_of_noun(item.refno, "STRU") else {
                         continue;
                     };
-                    let desc = attrs
-                        .attr_string_of(stru_ref, "DESC")
-                        .or_else(|| attrs.name_of(stru_ref))
-                        .unwrap_or_default();
-                    let prefix = desc
-                        .trim()
-                        .trim_start_matches('/')
-                        .split(['—', '-'])
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_ascii_uppercase();
-                    if prefix != "S2" {
+                    let is_s2 = *stru_is_s2.entry(stru_ref).or_insert_with(|| {
+                        let desc = attrs
+                            .attr_string_of(stru_ref, "DESC")
+                            .or_else(|| attrs.name_of(stru_ref))
+                            .unwrap_or_default();
+                        desc.trim()
+                            .trim_start_matches('/')
+                            .split(['—', '-'])
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .eq_ignore_ascii_case("S2")
+                    });
+                    if !is_s2 {
                         continue;
                     }
                     let gtype = attrs
                         .attr_string_of(item.refno, "GTYPE")
+                        .or_else(|| attrs.attr_string_of(item.refno, "GTYP"))
                         .unwrap_or_default()
                         .trim()
                         .to_ascii_uppercase();
@@ -2044,83 +2422,105 @@ pub fn evaluate_attrs(
                         continue;
                     }
                     checked_items += 1;
-                    let box_min_z = boxes
-                        .iter()
-                        .map(|b| {
-                            attrs
-                                .attr_string_of(b.refno, "POSSTART")
-                                .and_then(|s| super::parse_point_vec3(&s))
-                                .map(|p| p[2] as f64)
-                                .unwrap_or(b.aabb.mins.z as f64)
-                        })
-                        .fold(f64::INFINITY, f64::min);
-                    let box_max_z = boxes
-                        .iter()
-                        .map(|b| {
-                            attrs
-                                .attr_string_of(b.refno, "POSEND")
-                                .and_then(|s| super::parse_point_vec3(&s))
-                                .map(|p| p[2] as f64)
-                                .unwrap_or(b.aabb.maxs.z as f64)
-                        })
-                        .fold(f64::NEG_INFINITY, f64::max);
-                    let beam_zs: Vec<f64> = beams
-                        .iter()
-                        .map(|b| {
-                            attrs
-                                .attr_string_of(b.refno, "POSSTART")
-                                .and_then(|s| super::parse_point_vec3(&s))
-                                .map(|p| p[2] as f64)
-                                .unwrap_or(b.aabb.center().z as f64)
-                        })
-                        .collect();
-                    let min_beam_z = beam_zs.iter().copied().fold(f64::INFINITY, f64::min);
-                    let max_beam_z = beam_zs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    let bot_gap = (min_beam_z - box_min_z).abs();
-                    let top_gap = (box_max_z - max_beam_z).abs();
-                    let worst_gap = bot_gap.max(top_gap);
-                    if worst_gap - MEASURE_EPS_MM > 100.0 {
+                    let read_pt = |r: RefU64, k1: &str, k2: &str| -> Option<[f64; 3]> {
+                        attrs
+                            .attr_string_of(r, k1)
+                            .or_else(|| attrs.attr_string_of(r, k2))
+                            .and_then(|s| super::parse_point_vec3(&s))
+                            .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
+                    };
+
+                    let mut worst_free_end_gap = 0.0f64;
+                    let mut worst_box_ref = boxes[0].refno;
+                    for b in &boxes {
+                        let gap = if let Some(p_start) = read_pt(b.refno, "POSSTART", "POSS") {
+                            let axis = read_pt(b.refno, "POSEND", "POSE")
+                                .and_then(|p_end| {
+                                    let dx = p_end[0] - p_start[0];
+                                    let dy = p_end[1] - p_start[1];
+                                    let dz = p_end[2] - p_start[2];
+                                    let len = (dx * dx + dy * dy + dz * dz).sqrt();
+                                    (len > 1e-3).then_some([dx / len, dy / len, dz / len])
+                                })
+                                .unwrap_or([0.0, 0.0, 1.0]);
+                            beams
+                                .iter()
+                                .map(|bm| {
+                                    let bp = read_pt(bm.refno, "POSSTART", "POSS").unwrap_or([
+                                        bm.aabb.center().x as f64,
+                                        bm.aabb.center().y as f64,
+                                        bm.aabb.center().z as f64,
+                                    ]);
+                                    ((bp[0] - p_start[0]) * axis[0]
+                                        + (bp[1] - p_start[1]) * axis[1]
+                                        + (bp[2] - p_start[2]) * axis[2])
+                                        .abs()
+                                })
+                                .fold(f64::INFINITY, f64::min)
+                        } else {
+                            let box_min_z = b.aabb.mins.z as f64;
+                            beams
+                                .iter()
+                                .map(|bm| ((bm.aabb.center().z as f64) - box_min_z).abs())
+                                .fold(f64::INFINITY, f64::min)
+                        };
+                        if gap.is_finite() && gap > worst_free_end_gap {
+                            worst_free_end_gap = gap;
+                            worst_box_ref = b.refno;
+                        }
+                    }
+
+                    if worst_free_end_gap - MEASURE_EPS_MM > 100.0 {
                         let mut hl = vec![stru_ref.to_pdms_str()];
                         hl.extend(boxes.iter().map(|b| b.refno.to_pdms_str()));
                         violations.push(AttrViolationJson {
                             source_refno: stru_ref.to_pdms_str(),
                             source_noun: "STRU".into(),
-                            target_refno: Some(boxes[0].refno.to_pdms_str()),
+                            target_refno: Some(worst_box_ref.to_pdms_str()),
                             room_num: None,
-                            measured_mm: Some(worst_gap),
+                            measured_mm: Some(worst_free_end_gap),
                             threshold_mm: Some(100.0),
                             highlight_color: None,
                             highlight_refnos: hl,
                             detail: format!(
-                                "S2 支吊架 {} 方钢端距最端托臂超限（底端 {:.1} mm / 顶端 {:.1} mm，要求 ≤100 mm）",
+                                "S2 支吊架 {} 方钢自由端距最外侧托臂根部 {:.1} mm > 规范最大 100 mm",
                                 stru_ref.to_pdms_str(),
-                                bot_gap,
-                                top_gap
+                                worst_free_end_gap
                             ),
                         });
                     }
                 }
             }
             AttrRuleKind::SupportEmbeddedPlateMargins => {
-                // 电气#38（#278）：支吊架预埋件距孔洞或墙体边缘最小距离（按埋件类型配置表）
+                // 电气#38（#278 / #418）：支吊架预埋件距孔洞或宿主墙体边缘最小距离（按埋件类型配置表）
                 const PLATE_NOUNS: &[&str] =
-                    &["PANE", "BOX", "FIXI", "FITT", "EQUI", "SCOM", "SUBE"];
-                const WALL_OPEN_NOUNS: &[&str] = &[
-                    "WALL", "GWALL", "CWALL", "STWALL", "HOLE", "OPEN", "SLH", "NBOX", "NCYL",
-                ];
-                let targets: Vec<&RoomItem> = entries
+                    &["PANE", "BOX", "FIXI", "FIXING", "FITT", "EQUI", "SCOM", "SUBE"];
+                const HOST_WALL_NOUNS: &[&str] = &["WALL", "GWALL", "CWALL", "STWALL"];
+
+                let openings: &[&RoomItem] = &get_solid_openings().0;
+                let candidate_walls: Vec<&RoomItem> = entries
                     .iter()
-                    .filter(|e| WALL_OPEN_NOUNS.contains(&e.noun.as_str()))
+                    .filter(|e| {
+                        HOST_WALL_NOUNS.contains(&e.noun.as_str())
+                            && e.noun != "CWALL"
+                            && !attrs
+                                .attr_string_of(e.refno, "FUNC")
+                                .is_some_and(|f| f.trim().eq_ignore_ascii_case("RING"))
+                    })
                     .collect();
+
                 for item in entries
                     .iter()
                     .filter(|e| PLATE_NOUNS.contains(&e.noun.as_str()))
                 {
+                    let jgobjbase = jgobjbase_of(item.refno, attrs);
+                    let desc = attrs.attr_string_of(item.refno, "DESC");
                     let text = [
                         attrs.name_of(item.refno),
                         attrs.attr_string_of(item.refno, "SPREF"),
                         attrs.attr_string_of(item.refno, "STEXT"),
-                        attrs.attr_string_of(item.refno, "DESC"),
+                        desc.clone(),
+                        jgobjbase.clone(),
                     ]
                     .into_iter()
                     .flatten()
@@ -2137,10 +2537,8 @@ pub fn evaluate_attrs(
                         continue;
                     }
                     checked_items += 1;
-                    let plate_type = attrs
-                        .attr_string_of(item.refno, "PLATE_TYPE")
-                        .or_else(|| attrs.attr_string_of(item.refno, "TYPE"))
-                        .map(|s| s.trim().to_ascii_uppercase());
+                    let plate_type =
+                        resolve_embedded_plate_type(item, jgobjbase.as_deref(), desc.as_deref(), attrs);
                     let threshold = config
                         .embedded_plate_margins
                         .iter()
@@ -2151,17 +2549,41 @@ pub fn evaluate_attrs(
                         })
                         .map(|e| e.min_margin_mm)
                         .unwrap_or(config.embedded_plate_default_margin_mm);
-                    let nearest = targets
+
+                    let nearest_opening = openings
                         .iter()
                         .filter(|t| t.refno != item.refno)
                         .map(|t| {
                             (
                                 spatial_query::aabb_min_distance(&item.aabb, &t.aabb) as f64,
                                 t.refno,
+                                "孔洞",
                             )
                         })
                         .min_by(|a, b| a.0.total_cmp(&b.0));
-                    if let Some((dist, tgt_ref)) = nearest
+
+                    let nearest_wall_edge = candidate_walls
+                        .iter()
+                        .filter(|w| w.refno != item.refno)
+                        .filter_map(|w| {
+                            host_wall_edge_margin_mm(&item.aabb, w).map(|d| (d, w.refno, "墙体边缘"))
+                        })
+                        .min_by(|a, b| a.0.total_cmp(&b.0));
+
+                    let nearest = match (nearest_opening, nearest_wall_edge) {
+                        (Some(a), Some(b)) => {
+                            if a.0 <= b.0 {
+                                Some(a)
+                            } else {
+                                Some(b)
+                            }
+                        }
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+
+                    if let Some((dist, tgt_ref, kind_label)) = nearest
                         && dist + MEASURE_EPS_MM < threshold
                     {
                         violations.push(AttrViolationJson {
@@ -2174,8 +2596,9 @@ pub fn evaluate_attrs(
                             highlight_color: None,
                             highlight_refnos: vec![item.refno.to_pdms_str(), tgt_ref.to_pdms_str()],
                             detail: format!(
-                                "支吊架预埋件 {} 距墙/孔洞 {} 仅 {:.1} mm < 类型表最小 {:.0} mm",
+                                "支吊架预埋件 {} 距{} {} 仅 {:.1} mm < 类型表最小 {:.0} mm",
                                 item.refno.to_pdms_str(),
+                                kind_label,
                                 tgt_ref.to_pdms_str(),
                                 dist,
                                 threshold
@@ -2186,16 +2609,20 @@ pub fn evaluate_attrs(
             }
             AttrRuleKind::EmptyVvOpeningHeightAboveFloor
             | AttrRuleKind::EmptyVvOpeningRequiresMesh => {
-                // 通风#8（#294）与 通风#22（#305）：编号 VV 且孔洞内无物项的结构孔洞
-                const OPEN_NOUNS: &[&str] =
-                    &["HOLE", "OPEN", "SLH", "FITT", "FIXI", "NBOX", "NCYL"];
+                // 通风#8（#294）与 通风#22（#305）/ #428：编号 VV 且孔洞内无物项的结构孔洞（含墙板负几何 NBOX/NCYL/NXTR 与实体套管 PFIT）
                 const STRUCT_IGNORE: &[&str] = &[
-                    "WALL", "GWALL", "CWALL", "STWALL", "FLOOR", "PANE", "HOLE", "OPEN", "SLH",
-                    "NBOX", "NCYL",
+                    "WALL", "GWALL", "CWALL", "STWALL", "FLOOR", "CFLOOR", "PANE", "HOLE", "OPEN",
+                    "SLH", "NBOX", "NCYL", "NXTR",
                 ];
                 let floors: Vec<&RoomItem> = entries
                     .iter()
-                    .filter(|e| matches!(e.noun.as_str(), "FLOOR" | "PANE"))
+                    .filter(|e| {
+                        matches!(e.noun.as_str(), "FLOOR" | "CFLOOR")
+                            || (e.noun == "PANE"
+                                && (e.aabb.maxs.x - e.aabb.mins.x) >= 1000.0
+                                && (e.aabb.maxs.y - e.aabb.mins.y) >= 1000.0
+                                && (e.aabb.maxs.z - e.aabb.mins.z) <= 1500.0)
+                    })
                     .collect();
                 // 预计算含 MESH 元件的 BRAN 集合（#305：51 mm 内有含 MESH 的 BRAN）
                 let mesh_brans: HashSet<RefU64> = entries
@@ -2204,14 +2631,14 @@ pub fn evaluate_attrs(
                     .filter_map(|e| attrs.branch_root_of(e.refno))
                     .collect();
 
-                for open in entries
-                    .iter()
-                    .filter(|e| OPEN_NOUNS.contains(&e.noun.as_str()))
-                {
+                let (solid_openings, solid_opening_set) = get_solid_openings();
+                for &open in solid_openings {
+                    let jgobjbase = jgobjbase_of(open.refno, attrs);
                     let text = [
                         attrs.name_of(open.refno),
                         attrs.attr_string_of(open.refno, "SPREF"),
                         attrs.attr_string_of(open.refno, "DESC"),
+                        jgobjbase.clone(),
                     ]
                     .into_iter()
                     .flatten()
@@ -2221,11 +2648,15 @@ pub fn evaluate_attrs(
                     if !has_delimited_code(&text, "VV") && !text.contains("VV") {
                         continue;
                     }
-                    // 孔洞内无物项判定
-                    let occupied = entries.iter().any(|c| {
+                    // 孔洞内无物项判定（兼认 CNPE 2016 JGOBJBASE「有物项」标记与三维实体相交）
+                    if jgobjbase.as_deref().is_some_and(|jg| jg.contains("有物项")) {
+                        continue;
+                    }
+                    let occupied = get_intersecting_in_order(&open.aabb).into_iter().any(|c| {
                         c.refno != open.refno
                             && !STRUCT_IGNORE.contains(&c.noun.as_str())
                             && open.aabb.intersects(&c.aabb)
+                            && !solid_opening_set.contains(&c.refno)
                     });
                     if occupied {
                         continue;
@@ -2266,7 +2697,7 @@ pub fn evaluate_attrs(
                             open.aabb.mins - parry3d::math::Vector::repeat(51.0),
                             open.aabb.maxs + parry3d::math::Vector::repeat(51.0),
                         );
-                        let has_mesh = entries.iter().any(|c| {
+                        let has_mesh = get_intersecting_in_order(&probe).into_iter().any(|c| {
                             c.refno != open.refno
                                 && probe.intersects(&c.aabb)
                                 && (c.noun == "MESH"
@@ -2294,17 +2725,9 @@ pub fn evaluate_attrs(
                 }
             }
             AttrRuleKind::HvacValveDedicatedSupport => {
-                // 通风#28（#306）：防火阀 VAF、隔离阀 VAI、止回阀 VAN 包围盒外扩 10 mm 内须有支架
-                let supports: Vec<&RoomItem> = entries
-                    .iter()
-                    .filter(|e| {
-                        SUPPORT_NOUNS.contains(&e.noun.as_str())
-                            || (e.noun == "ATTA"
-                                && attrs
-                                    .name_of(e.refno)
-                                    .is_some_and(|n| n.to_ascii_uppercase().contains("SUPP")))
-                    })
-                    .collect();
+                // 通风#28（#306 / #418）：防火阀 VAF、隔离阀 VAI、止回阀 VAN 包围盒外扩 10 mm 内须有支架
+                let mut supp_container_cache: HashMap<RefU64, bool> = HashMap::new();
+                let mut supp_item_cache: HashMap<RefU64, bool> = HashMap::new();
                 for valve in entries
                     .iter()
                     .filter(|e| matches!(e.noun.as_str(), "DAMP" | "VALV"))
@@ -2328,7 +2751,16 @@ pub fn evaluate_attrs(
                         valve.aabb.mins - parry3d::math::Vector::repeat(10.0),
                         valve.aabb.maxs + parry3d::math::Vector::repeat(10.0),
                     );
-                    let supported = supports.iter().any(|s| probe.intersects(&s.aabb));
+                    let supported = get_intersecting_in_order(&probe).into_iter().any(|cand| {
+                        cand.refno != valve.refno
+                            && probe.intersects(&cand.aabb)
+                            && is_hvac_support_entry(
+                                cand,
+                                attrs,
+                                &mut supp_container_cache,
+                                &mut supp_item_cache,
+                            )
+                    });
                     if !supported {
                         violations.push(AttrViolationJson {
                             source_refno: valve.refno.to_pdms_str(),
@@ -2381,6 +2813,8 @@ pub async fn run(
     attrs: Arc<dyn ElementAttributes>,
 ) -> AttrRuleCheckResponse {
     let t0 = Instant::now();
+    let attrs: Arc<dyn ElementAttributes> =
+        Arc::new(super::MemoizedElementAttributes::new(attrs));
     let (semantics, mut extra_warnings) = match room::load().await {
         Ok(sem) => (sem, Vec::new()),
         Err(err) => (
@@ -2390,10 +2824,10 @@ pub async fn run(
             )],
         ),
     };
-    let (entries, tree_state, ready) = {
+    let (mut entries, tree_state, ready) = {
         let tree = GLOBAL_AABB_TREE.read().await;
         let state = spatial_state::current_state();
-        let entries = if state.is_ready() {
+        let entries: Vec<RoomItem> = if state.is_ready() {
             let probe = Aabb::new(
                 Point::new(-WORLD_EXTENT, -WORLD_EXTENT, -WORLD_EXTENT),
                 Point::new(WORLD_EXTENT, WORLD_EXTENT, WORLD_EXTENT),
@@ -2412,6 +2846,24 @@ pub async fn run(
     };
     if !ready {
         extra_warnings.push(format!("空间树未就绪（{tree_state}），属性规则结果为空"));
+    } else {
+        let (selected_rules, _) = select_attr_rules(ids.as_deref());
+        let needs_neg_openings = selected_rules
+            .iter()
+            .any(|r| rule_needs_negative_openings(r.kind));
+        if needs_neg_openings {
+            let existing: HashSet<RefU64> = entries.iter().map(|e| e.refno).collect();
+            let neg_openings = super::load_negative_openings(Arc::clone(&attrs)).await;
+            for (refno, noun, aabb) in neg_openings.iter() {
+                if !existing.contains(refno) {
+                    entries.push(RoomItem {
+                        refno: *refno,
+                        noun: noun.clone(),
+                        aabb: *aabb,
+                    });
+                }
+            }
+        }
     }
     let config = AttrRuleConfig::default();
     let mut response = tokio::task::spawn_blocking(move || {
@@ -2454,6 +2906,7 @@ mod tests {
         attrs: HashMap<(RefU64, &'static str), String>,
         specs: HashMap<RefU64, i64>,
         ancestors: HashMap<(RefU64, &'static str), (RefU64, String)>,
+        children: HashMap<RefU64, Vec<(RefU64, String)>>,
     }
 
     impl ElementAttributes for StubAttrs {
@@ -2479,6 +2932,9 @@ mod tests {
                 (*r == refno && n.eq_ignore_ascii_case(noun)).then(|| v.clone())
             })
         }
+        fn children_of(&self, parent: RefU64) -> Vec<(RefU64, String)> {
+            self.children.get(&parent).cloned().unwrap_or_default()
+        }
     }
 
     fn stub() -> StubAttrs {
@@ -2488,6 +2944,7 @@ mod tests {
             attrs: HashMap::new(),
             specs: HashMap::new(),
             ancestors: HashMap::new(),
+            children: HashMap::new(),
         }
     }
 
@@ -2651,9 +3108,9 @@ mod tests {
             item(4, "CTRAY", [3000.0, 0.0, 1500.0], [4000.0, 300.0, 1600.0]), // 中层 LV(I)
             item(5, "CTRAY", [3000.0, 0.0, 1000.0], [4000.0, 300.0, 1100.0]), // 下层 C(PAMS1)
         ];
-        // 补给 1 含 '-' 后的独立用例留给命名验证：这里 1 名为 "/MVCO001"（无 '-' → 026 违规；且 MV/CO 仍可设在 BRAN 名或直接换用 "/MV-CO001"）
+        // 桥架 1 所属 BRAN 9901 名为 "/MV_CO_BRAN"（MV/CO 代码存在供 035/036 识别，但缺 '-' 触发 026）
         st.brans.insert(RefU64(1), RefU64(9901));
-        st.names.insert(RefU64(9901), "/MV-CO-BRAN".into());
+        st.names.insert(RefU64(9901), "/MV_CO_BRAN".into());
 
         let res = evaluate_attrs(
             &RoomSemantics::default(),
@@ -2866,4 +3323,649 @@ mod tests {
         assert_eq!(res.results[1].violation_total, 1);
         assert_eq!(res.results[2].violation_total, 1);
     }
+
+    #[test]
+    fn elec_026_tray_checks_owner_bran_once_and_falls_back_for_orphan_items() {
+        let mut st = stub();
+        // BRAN 9001 命名合规（"/MV-CO-001"），下辖 2 个无名 FTUB → 0 违规
+        st.names.insert(RefU64(9001), "/MV-CO-001".into());
+        st.brans.insert(RefU64(1), RefU64(9001));
+        st.brans.insert(RefU64(2), RefU64(9001));
+
+        // BRAN 9002 无名，下辖 3 个无名 FTUB → 只报 1 条（在 BRAN 9002 上）
+        st.brans.insert(RefU64(3), RefU64(9002));
+        st.brans.insert(RefU64(4), RefU64(9002));
+        st.brans.insert(RefU64(5), RefU64(9002));
+
+        // 独立无 BRAN 属主的 CTRAY 6 缺名 → 照报 1 条（在物项 6 上）
+        let entries = vec![
+            item(1, "FTUB", [0.0, 0.0, 0.0], [100.0, 100.0, 50.0]),
+            item(2, "FTUB", [100.0, 0.0, 0.0], [200.0, 100.0, 50.0]),
+            item(3, "FTUB", [300.0, 0.0, 0.0], [400.0, 100.0, 50.0]),
+            item(4, "FTUB", [400.0, 0.0, 0.0], [500.0, 100.0, 50.0]),
+            item(5, "FTUB", [500.0, 0.0, 0.0], [600.0, 100.0, 50.0]),
+            item(6, "CTRAY", [800.0, 0.0, 0.0], [900.0, 100.0, 50.0]),
+        ];
+
+        let res = evaluate_attrs(
+            &RoomSemantics::default(),
+            &entries,
+            Some(&["elec-026".into()]),
+            None,
+            &st,
+            &AttrRuleConfig::default(),
+        );
+        let r = &res.results[0];
+        assert_eq!(r.checked_items, 3, "2 根 BRAN + 1 个无属主 CTRAY = 3 个被检对象");
+        assert_eq!(r.violation_total, 2);
+        let sources: Vec<(&str, &str)> = r
+            .violations
+            .iter()
+            .map(|v| (v.source_noun.as_str(), v.source_refno.as_str()))
+            .collect();
+        assert!(sources.contains(&("CTRAY", &RefU64(6).to_pdms_str())));
+        assert!(sources.contains(&("BRAN", &RefU64(9002).to_pdms_str())));
+        let bran_v = r
+            .violations
+            .iter()
+            .find(|v| v.source_noun == "BRAN")
+            .unwrap();
+        assert!(bran_v.detail.contains("含 3 个子件"));
+
+        // 外部规定表省略 check_at 时反序列化缺省仍为 Item
+        let custom: NamingRuleSpec = serde_json::from_value(serde_json::json!({
+            "label": "自定义桥架",
+            "nouns": ["FTUB"]
+        }))
+        .unwrap();
+        assert_eq!(custom.check_at, NamingCheckLevel::Item);
+    }
+
+    #[test]
+    fn attr_rules_merge_equipment_primitives_without_self_obstacle() {
+        let mut st = stub();
+        // 设备 100（电气设备，名字缺 '/' 违规）与设备 200（小三箱 ELECHB + YK，前方无外部障碍物），
+        // 空间树里只有它们名下的 BOX/CYLI 基本体。
+        st.specs.insert(RefU64(100), SPEC_VALUE_ELEC);
+        st.names.insert(RefU64(100), "BADNAME".into());
+        st.ancestors
+            .insert((RefU64(10), "EQUI"), (RefU64(100), "BADNAME".into()));
+        st.ancestors
+            .insert((RefU64(11), "EQUI"), (RefU64(100), "BADNAME".into()));
+
+        st.names.insert(RefU64(200), "/1YK-BOX-01".into());
+        st.ancestors
+            .insert((RefU64(20), "EQUI"), (RefU64(200), "/1YK-BOX-01".into()));
+        st.ancestors
+            .insert((RefU64(200), "SITE"), (RefU64(700), "/1ELECHB".into()));
+        st.ancestors
+            .insert((RefU64(200), "ZONE"), (RefU64(701), "/1YK-ZONE".into()));
+        st.attrs.insert((RefU64(200), "FRONT_DIR"), "0 -1 0".into());
+
+        let mut entries = vec![
+            item(10, "BOX", [0.0, 0.0, 1000.0], [200.0, 200.0, 1500.0]),
+            item(11, "CYLI", [200.0, 0.0, 1000.0], [400.0, 200.0, 1500.0]),
+            item(20, "BOX", [5000.0, 5000.0, 1200.0], [5400.0, 5400.0, 1800.0]),
+        ];
+        let res = evaluate_attrs(
+            &RoomSemantics::default(),
+            &entries,
+            Some(&["elec-026".into(), "inst-020".into()]),
+            None,
+            &st,
+            &AttrRuleConfig::default(),
+        );
+        assert_eq!(res.results[0].checked_items, 1);
+        assert_eq!(res.results[0].violation_total, 1);
+        assert_eq!(res.results[0].violations[0].source_refno, RefU64(100).to_pdms_str());
+
+        assert_eq!(res.results[1].checked_items, 1, "小三箱 EQUI 200 被合并检出");
+        assert_eq!(
+            res.results[1].violation_total, 0,
+            "名下 BOX 20 不得被误判为侵入自身前方检修空间的障碍物"
+        );
+
+        // 在 EQUI 200 正前方 y=4500..4900 放一面墙 → 正确检出侵入违规
+        entries.push(item(30, "WALL", [4800.0, 4500.0, 0.0], [5600.0, 4900.0, 3000.0]));
+        let res_blocked = evaluate_attrs(
+            &RoomSemantics::default(),
+            &entries,
+            Some(&["inst-020".into()]),
+            None,
+            &st,
+            &AttrRuleConfig::default(),
+        );
+        assert_eq!(res_blocked.results[0].violation_total, 1);
+        assert_eq!(
+            res_blocked.results[0].violations[0].target_refno.as_deref(),
+            Some(RefU64(30).to_pdms_str().as_str())
+        );
+    }
+
+    #[test]
+    fn elec_038_measures_host_wall_edge_margin_and_ignores_ring_wall_aabb_and_parses_jgobjbase() {
+        let mut st = stub();
+        // 1) 贴装在平直墙中部的非标埋件（距墙四边均 ≥ 500 mm）→ 不应因贴墙接触报 0 mm 假违规
+        st.names.insert(RefU64(1), "/1LR05SS0106N".into());
+        st.attrs.insert((RefU64(1), "DESC"), "非标埋件（N）".into());
+        st.attrs.insert((RefU64(1), "TYPE"), "PANE".into());
+
+        // 2) 贴装在平直墙边角（距墙左端仅 30 mm < 默认 150 mm）→ 报真实墙体边缘违规 30 mm
+        st.names.insert(RefU64(2), "/1LR05SS0199N".into());
+        st.attrs.insert((RefU64(2), "DESC"), "非标埋件（N）".into());
+
+        // 3) 地面水平埋件位于环形墙（FUNC=RING）包围盒下方 20 mm → 不得误报 20 mm
+        st.names.insert(RefU64(3), "/1RS03JJ0016N".into());
+        st.attrs
+            .insert((RefU64(3), "JGOBJBASE"), "非标埋件（N）|Y2|矩形|700*500*25".into());
+        st.attrs.insert((RefU64(20), "FUNC"), "RING".into());
+
+        // 4) CNPE 2016 标准埋件（A 类阈值 50 mm）距实体套管 PFIT 40 mm → 报孔洞违规 40 mm
+        st.names.insert(RefU64(4), "/1RS03VV0200P-2".into());
+        st.attrs
+            .insert((RefU64(4), "JGOBJBASE"), "标准埋件（P）|A|矩形|300*300*25".into());
+        st.names.insert(RefU64(30), "/1RS03TT0073T".into());
+        st.attrs
+            .insert((RefU64(30), "JGOBJBASE"), "套管（T）|Φ150|圆形|186*186*1780".into());
+        // 普通钢结构连接板 FITT（非孔洞）距埋件 4 仅 10 mm，不得误认作孔洞
+        st.names.insert(RefU64(31), "/-RX-CCV-S2008-V1/F1".into());
+
+        let entries = vec![
+            // 平直墙 10：X 向长 5000，Y 向厚 300，Z 高 3000
+            item(10, "STWALL", [0.0, 0.0, 0.0], [5000.0, 300.0, 3000.0]),
+            item(1, "PANE", [2000.0, 275.0, 1000.0], [2300.0, 300.0, 1300.0]),
+            item(2, "PANE", [30.0, 275.0, 1000.0], [330.0, 300.0, 1300.0]),
+            // 环形墙 20：28m×28m 大包围盒，Z=0..3600；地面埋件 3 位于 Z=-45..-20
+            item(20, "WALL", [-28000.0, -28000.0, 0.0], [0.0, 0.0, 3600.0]),
+            item(3, "PANE", [-22824.0, -2399.0, -45.0], [-22124.0, -1899.0, -20.0]),
+            // 标准埋件 4 与套管 PFIT 30（间距 40 mm < A 类 50 mm）及普通 FITT 31
+            item(4, "PANE", [8000.0, 0.0, 0.0], [8300.0, 300.0, 25.0]),
+            item(30, "PFIT", [8340.0, 0.0, -500.0], [8526.0, 186.0, 500.0]),
+            item(31, "FITT", [8000.0, 310.0, 0.0], [8100.0, 410.0, 25.0]),
+        ];
+
+        let res = evaluate_attrs(
+            &RoomSemantics::default(),
+            &entries,
+            Some(&["elec-038".into()]),
+            None,
+            &st,
+            &AttrRuleConfig::default(),
+        );
+        let r = &res.results[0];
+        assert_eq!(r.checked_items, 4);
+        assert_eq!(r.violation_total, 2, "仅墙边过近埋件 2 与距套管过近埋件 4 违规: {:?}", r.violations);
+
+        let v2 = r
+            .violations
+            .iter()
+            .find(|v| v.source_refno == RefU64(2).to_pdms_str())
+            .unwrap();
+        assert!((v2.measured_mm.unwrap() - 30.0).abs() < 1e-3);
+        assert!(v2.detail.contains("距墙体边缘"));
+
+        let v4 = r
+            .violations
+            .iter()
+            .find(|v| v.source_refno == RefU64(4).to_pdms_str())
+            .unwrap();
+        assert!((v4.measured_mm.unwrap() - 40.0).abs() < 1e-3);
+        assert!((v4.threshold_mm.unwrap() - 50.0).abs() < 1e-3);
+        assert!(v4.detail.contains("距孔洞"));
+    }
+
+    #[test]
+    fn hvac_028_recognizes_mds_structural_supports_without_room_volume_false_pass() {
+        let mut st = stub();
+        st.names.insert(RefU64(1), "/1CAM067VAF".into());
+        st.names.insert(RefU64(2), "/1VES525VAF".into());
+
+        // 支架型钢 11 位于 PURP=SUPP 的暖通支吊架 ZONE 下（距风阀 1 为 5 mm ≤ 10 mm）→ 风阀 1 通过
+        st.names.insert(RefU64(11), "/-KX-CAM-S4005-BAR-1".into());
+        st.ancestors.insert(
+            (RefU64(11), "ZONE"),
+            (RefU64(500), "/-KX-CAM-4-HVAC-SUPP".into()),
+        );
+        st.attrs.insert((RefU64(500), "PURP"), "SUPP".into());
+
+        // 房间正体积 PANE 12 虽与风阀 2 相交（0 mm），但属房间 ZONE（PURP=NI）→ 不得误认作支架，风阀 2 仍报缺支架
+        st.ancestors
+            .insert((RefU64(12), "ZONE"), (RefU64(600), "/1RX-RM".into()));
+        st.attrs.insert((RefU64(600), "PURP"), "NI".into());
+
+        let entries = vec![
+            item(1, "DAMP", [0.0, 0.0, 1000.0], [300.0, 800.0, 1900.0]),
+            item(11, "SCTN", [0.0, -60.0, 1000.0], [300.0, -5.0, 1900.0]),
+            item(2, "DAMP", [5000.0, 0.0, 1000.0], [5300.0, 800.0, 1900.0]),
+            item(12, "PANE", [4000.0, -1000.0, 0.0], [7000.0, 2000.0, 3000.0]),
+        ];
+
+        let res = evaluate_attrs(
+            &RoomSemantics::default(),
+            &entries,
+            Some(&["hvac-028".into()]),
+            None,
+            &st,
+            &AttrRuleConfig::default(),
+        );
+        let r = &res.results[0];
+        assert_eq!(r.checked_items, 2);
+        assert_eq!(r.violation_total, 1);
+        assert_eq!(r.violations[0].source_refno, RefU64(2).to_pdms_str());
+    }
+
+    #[test]
+    fn elec_013_supports_dabacon_gtyp_and_poss_pose_free_end_projection() {
+        let mut st = stub();
+        // STRU 800（真实 AMS 样本 24383/80213 口径）：BOX POSS=[365,0,-140], POSE=[365,0,788]（顶埋件端），
+        // 下托臂 POSS=[285,0,-40] 距自由端 100 mm → 通过（不得把顶埋件端 788-160=628 mm 误判违规）
+        st.attrs.insert(
+            (RefU64(800), "DESC"),
+            "S2-82-550-HSS160X160X20-YMJ750X750X50".into(),
+        );
+        st.ancestors
+            .insert((RefU64(1), "STRU"), (RefU64(800), String::new()));
+        st.ancestors
+            .insert((RefU64(2), "STRU"), (RefU64(800), String::new()));
+        st.ancestors
+            .insert((RefU64(3), "STRU"), (RefU64(800), String::new()));
+        st.attrs.insert((RefU64(1), "GTYP"), "BOX".into());
+        st.attrs.insert((RefU64(1), "POSS"), "365,0,-140".into());
+        st.attrs.insert((RefU64(1), "POSE"), "365,0,788".into());
+        st.attrs.insert((RefU64(2), "GTYP"), "BEAM".into());
+        st.attrs.insert((RefU64(2), "POSS"), "285,0,-40".into());
+        st.attrs.insert((RefU64(3), "GTYP"), "BEAM".into());
+        st.attrs.insert((RefU64(3), "POSS"), "285,0,160".into());
+
+        // STRU 801：最外侧托臂距 BOX 自由端 135 mm > 100 mm → 报违规 135 mm
+        st.attrs
+            .insert((RefU64(801), "DESC"), "S2-82-550-HSS160X160X20".into());
+        st.ancestors
+            .insert((RefU64(11), "STRU"), (RefU64(801), String::new()));
+        st.ancestors
+            .insert((RefU64(12), "STRU"), (RefU64(801), String::new()));
+        st.attrs.insert((RefU64(11), "GTYP"), "BOX".into());
+        st.attrs.insert((RefU64(11), "POSS"), "365,0,-140".into());
+        st.attrs.insert((RefU64(11), "POSE"), "365,0,788".into());
+        st.attrs.insert((RefU64(12), "GTYP"), "BEAM".into());
+        st.attrs.insert((RefU64(12), "POSS"), "285,0,-5".into());
+
+        let entries = vec![
+            item(1, "SCTN", [0.0, 0.0, 0.0], [100.0, 100.0, 900.0]),
+            item(2, "SCTN", [0.0, 0.0, 100.0], [600.0, 100.0, 150.0]),
+            item(3, "SCTN", [0.0, 0.0, 300.0], [600.0, 100.0, 350.0]),
+            item(11, "SCTN", [1000.0, 0.0, 0.0], [1100.0, 100.0, 900.0]),
+            item(12, "SCTN", [1000.0, 0.0, 135.0], [1600.0, 100.0, 185.0]),
+        ];
+
+        let res = evaluate_attrs(
+            &RoomSemantics::default(),
+            &entries,
+            Some(&["elec-013".into()]),
+            None,
+            &st,
+            &AttrRuleConfig::default(),
+        );
+        let r = &res.results[0];
+        assert_eq!(r.checked_items, 2);
+        assert_eq!(r.violation_total, 1);
+        assert_eq!(r.violations[0].source_refno, RefU64(801).to_pdms_str());
+        assert!((r.violations[0].measured_mm.unwrap() - 135.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn hvac_008_022_recognizes_nbox_and_pfit_openings_and_skips_jgobjbase_occupied_and_room_volu() {
+        let mut st = stub();
+        // NBOX 1：JGOBJBASE 标注「有物项」→ 即使无显式管道相交也跳过（不误判为空孔洞）
+        st.names.insert(RefU64(1), "/1RS03VV0045K".into());
+        st.attrs.insert(
+            (RefU64(1), "JGOBJBASE"),
+            "专业孔洞（有物项）（K）||矩形|600*600*1780".into(),
+        );
+
+        // NBOX 2：空 VV 结构孔洞，距下方真实 FLOOR 10 仅 1400 mm < 2000 mm（即使存在高 3600 mm 的房间正体积 PANE 11）
+        st.names.insert(RefU64(2), "/1RS03VV0001K".into());
+        st.attrs.insert(
+            (RefU64(2), "JGOBJBASE"),
+            "专业孔洞（无物项）（K）||矩形|600*600*300".into(),
+        );
+
+        // PFIT 3：VV 实体套管，距地面 2500 mm（hvac-008 通过），但 51 mm 内无含 MESH 的 BRAN（hvac-022 违规）
+        st.names.insert(RefU64(3), "/1RS03VV0004T".into());
+        st.attrs
+            .insert((RefU64(3), "JGOBJBASE"), "套管（T）|Φ300|圆形".into());
+
+        // 普通通风预埋件 PANE 4（虽名含 VV，但不是孔洞）→ 不纳入 hvac-008/022
+        st.names.insert(RefU64(4), "/1RS03VV0359P".into());
+        st.attrs
+            .insert((RefU64(4), "JGOBJBASE"), "标准埋件（P）|X|矩形|300*300*25".into());
+
+        let entries = vec![
+            item(10, "FLOOR", [-1000.0, -1000.0, -200.0], [6000.0, 6000.0, 0.0]),
+            // 高 3600 mm 的房间正体积 PANE 11 不得当成楼板
+            item(11, "PANE", [-1000.0, -1000.0, 0.0], [6000.0, 6000.0, 3600.0]),
+            item(1, "NBOX", [0.0, 0.0, 1200.0], [600.0, 300.0, 1800.0]),
+            item(2, "NBOX", [1500.0, 0.0, 1400.0], [2100.0, 300.0, 1700.0]),
+            item(3, "PFIT", [3000.0, 0.0, 2500.0], [3300.0, 300.0, 2800.0]),
+            item(4, "PANE", [4500.0, 0.0, 1000.0], [4800.0, 25.0, 1300.0]),
+        ];
+
+        let res = evaluate_attrs(
+            &RoomSemantics::default(),
+            &entries,
+            Some(&["hvac-008".into(), "hvac-022".into()]),
+            None,
+            &st,
+            &AttrRuleConfig::default(),
+        );
+        assert_eq!(res.results[0].checked_items, 2);
+        assert_eq!(res.results[0].violation_total, 1);
+        assert_eq!(res.results[0].violations[0].source_refno, RefU64(2).to_pdms_str());
+
+        assert_eq!(res.results[1].checked_items, 2);
+        assert_eq!(res.results[1].violation_total, 2);
+    }
+
+    #[test]
+    fn ispe_spec_tree_resolves_radial_insulation_for_spatial_and_attr_rules() {
+        let mut st = stub();
+        // 构造真实 E3D ISPE 选型树：SPEC(500, QUES=TYPE) -> SELE(501, TANS=INSU, QUES=TEMP)
+        // -> SELE(502, ANSW=60, MAXA=120, QUES=PBOR)
+        // -> SPCO(503, ANSW=10, MAXA=50, CATR=600[PARA=80 => 径向 40mm])
+        // -> SPCO(504, ANSW=100, MAXA=300, CATR=601[PARA=100 => 径向 50mm])
+        st.attrs.insert((RefU64(500), "QUES"), "TYPE".into());
+        st.children
+            .insert(RefU64(500), vec![(RefU64(501), "SELE".into())]);
+        st.attrs.insert((RefU64(501), "TANS"), "INSU".into());
+        st.attrs.insert((RefU64(501), "QUES"), "TEMP".into());
+        st.children
+            .insert(RefU64(501), vec![(RefU64(502), "SELE".into())]);
+        st.attrs.insert((RefU64(502), "ANSW"), "60".into());
+        st.attrs.insert((RefU64(502), "MAXA"), "120".into());
+        st.attrs.insert((RefU64(502), "QUES"), "PBOR".into());
+        st.children.insert(
+            RefU64(502),
+            vec![(RefU64(503), "SPCO".into()), (RefU64(504), "SPCO".into())],
+        );
+        st.attrs.insert((RefU64(503), "ANSW"), "10".into());
+        st.attrs.insert((RefU64(503), "MAXA"), "50".into());
+        st.attrs
+            .insert((RefU64(503), "CATR"), RefU64(600).to_pdms_str());
+        st.attrs.insert((RefU64(600), "PARA"), "80".into());
+
+        st.attrs.insert((RefU64(504), "ANSW"), "100".into());
+        st.attrs.insert((RefU64(504), "MAXA"), "300".into());
+        st.attrs
+            .insert((RefU64(504), "CATR"), RefU64(601).to_pdms_str());
+        st.attrs.insert((RefU64(601), "PARA"), "100".into());
+
+        // BRAN 901（HBOR=20 => 40mm）通过 inst-032；BRAN 902（HBOR=150 => 50mm ≠ 40mm）触发 inst-032 违规
+        for (item_id, bran_id, hbor) in [(1u64, 901u64, "20"), (2u64, 902u64, "150")] {
+            st.brans.insert(RefU64(item_id), RefU64(bran_id));
+            st.attrs
+                .insert((RefU64(bran_id), "ISPE"), RefU64(500).to_pdms_str());
+            st.attrs.insert((RefU64(bran_id), "TEMP"), "80".into());
+            st.attrs.insert((RefU64(bran_id), "HBOR"), hbor.into());
+            st.ancestors
+                .insert((RefU64(bran_id), "SITE"), (RefU64(700), "/1INSTHB".into()));
+            st.ancestors
+                .insert((RefU64(bran_id), "ZONE"), (RefU64(701), "/1RCP-ITUB".into()));
+        }
+
+        assert!((effective_insulation_mm(RefU64(1), &st) - 40.0).abs() < 1e-3);
+        assert!((effective_insulation_mm(RefU64(2), &st) - 50.0).abs() < 1e-3);
+
+        let entries = vec![
+            item(1, "TUBE", [0.0, 0.0, 0.0], [100.0, 20.0, 20.0]),
+            item(2, "TUBE", [200.0, 0.0, 0.0], [300.0, 20.0, 20.0]),
+        ];
+        let res = evaluate_attrs(
+            &RoomSemantics::default(),
+            &entries,
+            Some(&["inst-032".into()]),
+            None,
+            &st,
+            &AttrRuleConfig::default(),
+        );
+        assert_eq!(res.results[0].checked_items, 2);
+        assert_eq!(res.results[0].violation_total, 1);
+        assert_eq!(res.results[0].violations[0].source_refno, RefU64(902).to_pdms_str());
+    }
+
+    #[test]
+    fn scope_naming_config_supports_cnpe_ams_naming_and_toml_override() {
+        let mut st = stub();
+        // 1) AMS 真实仪表管命名：/1PTU-INST23 + /Copy-of-1RX1-YK-TUBE 与 /仪控ISO测试 + /6ZBR-ITUB-NH 均命中；
+        //    同 SITE 下的工艺管 ZONE /1RND-LX-PIPE 不命中。
+        st.ancestors
+            .insert((RefU64(901), "SITE"), (RefU64(701), "/1PTU-INST23".into()));
+        st.ancestors.insert(
+            (RefU64(901), "ZONE"),
+            (RefU64(702), "/Copy-of-1RX1-YK-TUBE".into()),
+        );
+        st.ancestors
+            .insert((RefU64(902), "SITE"), (RefU64(703), "/仪控ISO测试".into()));
+        st.ancestors
+            .insert((RefU64(902), "ZONE"), (RefU64(704), "/6ZBR-ITUB-NH".into()));
+        st.ancestors
+            .insert((RefU64(903), "SITE"), (RefU64(701), "/1PTU-INST23".into()));
+        st.ancestors
+            .insert((RefU64(903), "ZONE"), (RefU64(705), "/1RND-LX-PIPE".into()));
+
+        assert!(super::super::is_instrument_tubing_bran(RefU64(901), &st));
+        assert!(super::super::is_instrument_tubing_bran(RefU64(902), &st));
+        assert!(!super::super::is_instrument_tubing_bran(RefU64(903), &st));
+
+        // 2) AMS 仪控设备与转接盒：NPIC-EM9-EQUI 与 LBB转接盒 均纳入 inst-020，工艺 ZONE 下 EQUI 不纳入
+        let def_cfg = super::super::ScopeNamingConfig::default();
+        st.ancestors
+            .insert((RefU64(11), "SITE"), (RefU64(701), "/1PTU-INST23".into()));
+        st.ancestors.insert(
+            (RefU64(11), "ZONE"),
+            (RefU64(711), "/Copy-(2)-of-NPIC-EM9-EQUI".into()),
+        );
+        st.ancestors
+            .insert((RefU64(12), "SITE"), (RefU64(701), "/1PTU-INST23".into()));
+        st.ancestors.insert(
+            (RefU64(12), "ZONE"),
+            (RefU64(712), "/Copy-of-NPIC-EM9-LBB转接盒".into()),
+        );
+        st.ancestors
+            .insert((RefU64(13), "SITE"), (RefU64(720), "/1RX03-EQUI".into()));
+        st.ancestors.insert(
+            (RefU64(13), "ZONE"),
+            (RefU64(721), "/Copy-of-1RCS-EQUI-1RX".into()),
+        );
+
+        assert!(super::super::is_inst_or_small_box_item(
+            RefU64(11),
+            "EQUI",
+            &st,
+            &def_cfg,
+        ));
+        assert!(super::super::is_inst_or_small_box_item(
+            RefU64(12),
+            "EQUI",
+            &st,
+            &def_cfg,
+        ));
+        assert!(!super::super::is_inst_or_small_box_item(
+            RefU64(13),
+            "EQUI",
+            &st,
+            &def_cfg,
+        ));
+
+        // 3) rule_check.toml 的 [scope_naming] 自定义覆盖
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("rule_check.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+[scope_naming]
+instrument_site_keywords = ["CUSTOM-IC"]
+instrument_tubing_zone_keywords = ["CUSTOM-TUB"]
+"#,
+        )
+        .unwrap();
+        let (loaded, warn) = super::super::load_scope_naming_config_from_path(&cfg_path, true);
+        assert!(warn.is_none());
+        st.ancestors
+            .insert((RefU64(904), "SITE"), (RefU64(730), "/1-CUSTOM-IC".into()));
+        st.ancestors
+            .insert((RefU64(904), "ZONE"), (RefU64(731), "/Z-CUSTOM-TUB".into()));
+        assert!(super::super::is_instrument_tubing_refno_with_config(
+            RefU64(904),
+            Some(RefU64(904)),
+            &st,
+            &loaded,
+        ));
+    }
+
+    #[test]
+    fn walkway_clearance_ignores_flush_floor_wall_and_rotated_width_uses_local_xlen_ylen() {
+        let mut st = stub();
+        st.ancestors
+            .insert((RefU64(1), "SITE"), (RefU64(900), "/RC-LAYOUT-D-PATH".into()));
+        st.attrs.insert((RefU64(1), "XLEN"), "800".into());
+        st.attrs.insert((RefU64(1), "YLEN"), "3000".into());
+        st.attrs.insert((RefU64(1), "ZLEN"), "2400".into());
+
+        // 45-degree rotated narrow walkway: world AABB is 2475x2475, local XLEN=500 < 600
+        st.ancestors
+            .insert((RefU64(2), "SITE"), (RefU64(900), "/RC-LAYOUT-D-PATH".into()));
+        st.attrs.insert((RefU64(2), "XLEN"), "500".into());
+        st.attrs.insert((RefU64(2), "YLEN"), "3000".into());
+        st.attrs.insert((RefU64(2), "ZLEN"), "2400".into());
+
+        let entries = vec![
+            item(1, "BOX", [605100.0, 40200.0, 0.0], [605900.0, 43200.0, 2400.0]),
+            item(2, "BOX", [623762.0, 43762.0, 10.0], [626237.0, 46237.0, 2410.0]),
+            // Flush floor (top Z=0) and flush wall (north face Y=40200) touching BOX 1
+            item(10, "FLOOR", [600000.0, 40000.0, -200.0], [614000.0, 50000.0, 0.0]),
+            item(11, "STWALL", [600000.0, 40000.0, 0.0], [610000.0, 40200.0, 3500.0]),
+        ];
+
+        let resp = evaluate_attrs(
+            &RoomSemantics::default(),
+            &entries,
+            Some(&["layout-020".into(), "layout-027".into()]),
+            None,
+            &st,
+            &AttrRuleConfig::default(),
+        );
+        let r20 = resp.results.iter().find(|r| r.id == "layout-020").unwrap();
+        assert_eq!(r20.violation_total, 0, "flush floor/wall touch must not trigger layout-020: {:?}", r20.violations);
+        let r27 = resp.results.iter().find(|r| r.id == "layout-027").unwrap();
+        assert_eq!(r27.violation_total, 1, "rotated narrow BOX (XLEN=500) must trigger layout-027");
+        assert_eq!(r27.violations[0].source_refno, RefU64(2).to_pdms_str());
+    }
+
+    #[test]
+    fn h2o_is_ignored_by_hydrogen_rule_and_cl6000_allows_buttweld_tee() {
+        let mut st = stub();
+        // PIPE 1: H2O water line with SR elbow must NOT trigger layout-030
+        st.brans.insert(RefU64(1), RefU64(10));
+        st.attrs.insert((RefU64(1), "SPREF"), "/SPEC/ELBO-SR-90-100".into());
+        st.attrs.insert((RefU64(10), "FUNC"), "H2O".into());
+        st.attrs.insert((RefU64(10), ":MDSComment"), "ZD_FLUID=H2O".into());
+
+        // PIPE 2: CL6000 via PIPE PSPE/FUNC ancestor, with standard butt-weld TEE (pass) & SOCKOLET (fail)
+        st.brans.insert(RefU64(2), RefU64(20));
+        st.brans.insert(RefU64(3), RefU64(20));
+        st.ancestors.insert((RefU64(20), "PIPE"), (RefU64(200), "/RC-D-PIPE-CL6000".into()));
+        st.attrs.insert((RefU64(200), "PSPE"), "/RC-CL6000-SPEC".into());
+        st.attrs.insert((RefU64(200), "FUNC"), "CL6000".into());
+        st.attrs.insert((RefU64(2), "SPREF"), "/RC-CL6000-SPEC/TEE-STD-100".into());
+        st.attrs.insert((RefU64(2), "SPSP"), "RTEXT=CL6000;STD-TEE".into());
+        st.attrs.insert((RefU64(3), "SPREF"), "/RC-CL6000-SPEC/SOCKOLET-SW-100".into());
+        st.attrs.insert((RefU64(3), "SPSP"), "RTEXT=CL6000;SOCKOLET-SW".into());
+
+        let entries = vec![
+            item(1, "ELBO", [0.0, 0.0, 0.0], [100.0, 100.0, 100.0]),
+            item(2, "TEE", [1000.0, 0.0, 0.0], [1100.0, 100.0, 100.0]),
+            item(3, "OLET", [2000.0, 0.0, 0.0], [2100.0, 100.0, 100.0]),
+        ];
+
+        let resp = evaluate_attrs(
+            &RoomSemantics::default(),
+            &entries,
+            Some(&["layout-030".into(), "layout-033".into()]),
+            None,
+            &st,
+            &AttrRuleConfig::default(),
+        );
+        let r30 = resp.results.iter().find(|r| r.id == "layout-030").unwrap();
+        assert_eq!(r30.violation_total, 0, "H2O line must not trigger layout-030");
+        let r33 = resp.results.iter().find(|r| r.id == "layout-033").unwrap();
+        assert_eq!(r33.violation_total, 1, "only SOCKOLET fails layout-033, standard TEE passes: {:?}", r33.violations);
+        assert_eq!(r33.violations[0].source_refno, RefU64(3).to_pdms_str());
+    }
+
+    #[test]
+    fn walkway_clearance_ignores_negative_opening_volumes() {
+        let mut st = stub();
+        st.ancestors
+            .insert((RefU64(1), "SITE"), (RefU64(100), "/PATH-SITE".into()));
+
+        let entries = vec![
+            item(1, "BOX", [0.0, 0.0, 0.0], [800.0, 2000.0, 2400.0]),
+            item(2, "NBOX", [100.0, 200.0, 0.0], [700.0, 1200.0, 2200.0]),
+            item(3, "HOLE", [100.0, 1300.0, 0.0], [700.0, 1800.0, 2200.0]),
+        ];
+
+        let resp = evaluate_attrs(
+            &RoomSemantics::default(),
+            &entries,
+            Some(&["layout-020".into()]),
+            None,
+            &st,
+            &AttrRuleConfig::default(),
+        );
+        let r20 = resp.results.iter().find(|r| r.id == "layout-020").unwrap();
+        assert_eq!(
+            r20.violation_total, 0,
+            "doorway holes / negative openings must not flag walkway obstructions: {:?}",
+            r20.violations
+        );
+    }
+
+    #[test]
+    fn elec_012_requires_negative_openings_and_detects_nbox_hole_clearance() {
+        assert!(rule_needs_negative_openings(
+            AttrRuleKind::VerticalLadderDiscClearance
+        ));
+        assert!(!rule_needs_negative_openings(AttrRuleKind::WalkwayClearance));
+
+        let mut st = stub();
+        st.names.insert(RefU64(1), "/EL-RISER-R2".into());
+        st.attrs.insert((RefU64(1), "P5"), "0,0,100".into());
+
+        let entries = vec![
+            item(1, "CTRAY", [-50.0, -50.0, 0.0], [50.0, 50.0, 200.0]),
+            item(2, "NBOX", [50.0, -50.0, 0.0], [200.0, 50.0, 200.0]),
+        ];
+
+        let resp = evaluate_attrs(
+            &RoomSemantics::default(),
+            &entries,
+            Some(&["elec-012".into()]),
+            None,
+            &st,
+            &AttrRuleConfig::default(),
+        );
+        let r12 = resp.results.iter().find(|r| r.id == "elec-012").unwrap();
+        assert_eq!(r12.violation_total, 1, "elec-012 must flag nearby NBOX hole: {:?}", r12.violations);
+        assert!((r12.violations[0].measured_mm.unwrap() - 50.0).abs() < 0.1);
+    }
+}
+
+fn rule_needs_negative_openings(kind: AttrRuleKind) -> bool {
+    matches!(
+        kind,
+        AttrRuleKind::SupportEmbeddedPlateMargins
+            | AttrRuleKind::EmptyVvOpeningHeightAboveFloor
+            | AttrRuleKind::EmptyVvOpeningRequiresMesh
+            | AttrRuleKind::VerticalLadderDiscClearance
+    )
 }

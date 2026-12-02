@@ -850,6 +850,10 @@ async fn serve_with_ready(
             "/api/v1/rule-check/bran/run",
             get(handlers::rule_check_bran_run),
         )
+        .route(
+            "/api/v1/rule-check/bran/run-all",
+            get(handlers::rule_check_bran_run_all),
+        )
         // 房间语义自检（GitHub #177）与房间语义规则评测（GitHub #250–#273）。
         .route("/api/v1/rule-check/rooms", get(handlers::rule_check_rooms))
         .route(
