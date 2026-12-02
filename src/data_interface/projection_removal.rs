@@ -20,7 +20,8 @@ use crate::fast_model::model_memory_store::{
     ModelMemoryStore, ProjectedGeometry, ProjectionCommit, ProjectionScope, packed_refno,
 };
 
-/// 删掉的投影要不要、往哪里留墓碑。留的都是同一份渲染（`render_spooled_scope_deletion`，每个子树根一笔事务）。
+/// 删掉的投影要不要、往哪里留墓碑。留的都是同一份正文（`render_spooled_scope_deletion`，每个子树根一笔事务）；
+/// 直接写库那一路走写道时事务里不带空间版本号递增，由 [`write_tombstones_bracketed`] 每片前后各提交一次（ADR-111）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TombstoneSink {
     /// 进 mirror spool，由 durable 镜像那条线落到库里（读透形态的持久面）。
@@ -253,12 +254,31 @@ fn persist_spooled_tombstone(
     Ok(())
 }
 
-/// 摄入形态的墓碑：与 spool 同一份渲染，逐个子树根直接写进权威库。整个入口只有这里碰权威库。
+/// 摄入形态的墓碑：与 spool 同一份正文，一个子树根一笔事务，直接写进权威库。整个入口只有这里碰权威库。
+///
+/// 根多（[`TOMBSTONE_LANES_AT`] 个起）而且有写道（`model_write_lanes`，ADR-111）就一片一片并发落
+/// （[`write_tombstones_bracketed`]）。根少、没开写道、或者写道上没落完，就在共享连接上逐根写，每笔自带
+/// 空间版本号递增，与原来一样。墓碑幂等：写道上做到一半再从头逐根写一遍，已经落下的那些根只是再删一遍空集。
 async fn write_database_tombstone(
     nodes: &[RefNo],
     records: &[ProjectedGeometry],
     affected_roots: &[RefNo],
 ) -> anyhow::Result<()> {
+    if nodes.len() >= TOMBSTONE_LANES_AT
+        && let Some(lanes) = crate::fast_model::model_write_lanes::lanes().await
+    {
+        let landed = write_tombstones_bracketed(nodes, records, affected_roots, |statements| {
+            lanes.run_all(statements, "model tombstone")
+        })
+        .await;
+        match landed {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                crate::fast_model::model_write_lanes::retire(&lanes, &error);
+                log::warn!("[模型墓碑] 写道上没落完，改在共享连接上逐根写: {error:#}");
+            }
+        }
+    }
     let started = std::time::Instant::now();
     for (done, node) in nodes.iter().enumerate() {
         let render_probe = crate::bench_probe::span("remove.tombstone.render");
@@ -282,6 +302,80 @@ async fn write_database_tombstone(
                 )
             });
         }
+    }
+    Ok(())
+}
+
+/// 一次要落的墓碑到这个数才走写道。增量窗口的删除清理一次只有一两个根，照旧逐根写：那条路不值得为省几毫秒
+/// 换一种提交次序。
+const TOMBSTONE_LANES_AT: usize = 8;
+
+/// 写道上落墓碑时一片几个根。一片在空间串行锁下一口气做完，片不能大：锁上还排着快照落盘、房间重算与
+/// 模型落库后的树收敛。64 根一片、8 条写道实测约 0.2 s。
+const TOMBSTONE_SLICE_ROOTS: usize = 64;
+
+/// 一片一片并发落墓碑（ADR-111）：片内每个根一笔事务，由 `run_slice` 分到各条写道上同时跑。
+///
+/// 根与根之间的行按 `anc` 不相交，一笔墓碑的时间约四分之三是库在逐条删行，一笔一笔排队就是白等
+/// （实测见 `model_write_lanes` 的模块文档）。并发有两个前提，一个是多条连接，另一个在这里：
+/// **事务里不带空间版本号递增**。每笔都带，几笔同时在飞就必然撞在 `spatial_epoch:current` 那一行上
+/// （实测：带着递增 4 条连接同时发，冲突重试用尽也没跑完；`persist_writers` 文档里 2026-09-14
+/// 「多写者更慢」量到的就是这个撞点）。递增改成每片前后各提交一次，整片攥着空间串行锁：
+///
+/// - **先递增**：片内任何一笔提交之前库侧版本号已经变了。进程死在片中间，重启时版本号与此前落盘的任何快照
+///   都对不上，照样判「快照之后还有过空间提交」。快照落盘要拿同一把锁，进不到片中间来。
+/// - **后递增**：指针重建在锁外读指针、拿到锁之后比对读前读后的版本号。它读前那一下若落在片中间（先递增之后），
+///   没有后递增就会比对通过、把读到一半的结果当真；有了它，读前读后必然不等、整轮重来。所以片里的墓碑成没成，
+///   后递增都要补上。
+///
+/// 两头合起来，「任何一笔墓碑的提交」对这两个读者的可见性与每笔自带递增时相同。
+///
+/// 两次递增也交给 `run_slice`（走写道），不走共享连接：共享连接上此刻可能正排着写后台的大事务，
+/// 递增排在它后面，整片就攥着锁干等。
+///
+/// 片内出错：整片结完（后递增补上）才上抛，调用方改在共享连接上从头逐根写。
+async fn write_tombstones_bracketed<F, Fut>(
+    nodes: &[RefNo],
+    records: &[ProjectedGeometry],
+    affected_roots: &[RefNo],
+    run_slice: F,
+) -> anyhow::Result<()>
+where
+    F: Fn(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    let bump = crate::fast_model::aabb_tree::render_spatial_epoch_bump();
+    let started = std::time::Instant::now();
+    let mut done = 0;
+    for slice in nodes.chunks(TOMBSTONE_SLICE_ROOTS) {
+        // 锁序：根锁 → 库级生成锁（`remove_subtree` 里已经拿了）→ 空间串行锁，
+        // 与随后清房间归属（`helper::delete_room_membership`）取这把锁的位置同序。
+        let _serial = crate::fast_model::spatial_state::lock_spatial_serial().await;
+        let _probe = crate::bench_probe::span("remove.tombstone.slice");
+        run_slice(vec![bump.clone()]).await?;
+        let tombstones = slice
+            .iter()
+            .map(|node| {
+                crate::fast_model::model_db_adapter::render_bracketed_scope_deletion(
+                    *node,
+                    affected_roots,
+                    &tube_branches(records_under(records, *node)),
+                )
+            })
+            .collect::<Vec<_>>();
+        let landed = run_slice(tombstones).await;
+        let closed = run_slice(vec![bump.clone()]).await;
+        landed?;
+        closed?;
+        done += slice.len();
+        // 每片报一次进度：卡住时看得出跑到第几个根。
+        crate::bench_probe::note(|| {
+            format!(
+                "tombstone progress {done}/{} elapsed_ms={}",
+                nodes.len(),
+                started.elapsed().as_millis()
+            )
+        });
     }
     Ok(())
 }
@@ -350,4 +444,196 @@ fn spool_dbnum_tombstones(store: &ModelMemoryStore, dbnum: u32) -> anyhow::Resul
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn mem_db() -> surrealdb::Surreal<surrealdb::engine::any::Any> {
+        let db = surrealdb::engine::any::connect("mem://")
+            .await
+            .expect("mem:// 需要 kv-mem feature");
+        db.use_ns("projection_removal")
+            .use_db("tombstone")
+            .await
+            .unwrap();
+        db
+    }
+
+    /// 一片一片并发落墓碑（ADR-111）：点到名的根名下的行都没了、邻根的不动；事务里不带空间版本号递增，
+    /// 由每片前后各提交一次——两片就是四次。少了前一次，进程死在片中间时重启认不出快照之后还有过空间提交；
+    /// 少了后一次，指针重建读前那一下落在片中间时会把读到一半的结果当真。
+    #[tokio::test]
+    async fn bracketed_tombstones_delete_every_named_root_and_bump_the_epoch_around_each_slice() {
+        let db = mem_db().await;
+        let roots = (1..=TOMBSTONE_SLICE_ROOTS as u32 + 3)
+            .map(|index| RefNo::new(7997, index * 10))
+            .collect::<Vec<_>>();
+        let neighbour = RefNo::new(7997, 5);
+        let mut setup = String::new();
+        for root in roots.iter().chain([&neighbour]) {
+            let packed = packed_refno(*root);
+            for part in 1..=2 {
+                let key = format!("r{}_{}_{part}", root.word0, root.word1);
+                setup.push_str(&format!(
+                    "CREATE inst_info:{key} SET model_sesno = 5;\n\
+                     CREATE aabb:{key} SET d = 1;\n\
+                     CREATE trans:{key} SET d = 1;\n\
+                     CREATE inst_relate:{key} SET in = pe:{key}, out = inst_info:{key}, \
+                     anc = [{packed}], aabb = aabb:{key}, world_trans = trans:{key}, model_sesno = 5;\n"
+                ));
+            }
+        }
+        db.query(setup).await.unwrap().check().unwrap();
+
+        let lanes = [db.clone(), db.clone(), db.clone()];
+        let slices = std::sync::atomic::AtomicUsize::new(0);
+        write_tombstones_bracketed(&roots, &[], &roots, |statements| {
+            if statements[0].starts_with("BEGIN TRANSACTION;") {
+                slices.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                assert!(
+                    statements.iter().all(|sql| !sql.contains("spatial_epoch")),
+                    "片内的事务不带递增，否则几笔同时在飞必然互撞"
+                );
+            } else {
+                assert_eq!(statements.len(), 1, "递增单独一句");
+                assert!(statements[0].contains("spatial_epoch:current"));
+            }
+            crate::fast_model::model_write_lanes::run_on(&lanes, statements, "tombstone test")
+        })
+        .await
+        .unwrap();
+        assert_eq!(slices.into_inner(), 2, "67 个根，64 根一片");
+
+        let mut response = db
+            .query(
+                "RETURN array::len((SELECT VALUE id FROM inst_relate));\n\
+                 RETURN array::len((SELECT VALUE id FROM inst_info));\n\
+                 RETURN array::len((SELECT VALUE id FROM aabb));\n\
+                 RETURN array::len((SELECT VALUE id FROM trans));\n\
+                 SELECT VALUE record::id(id) FROM inst_relate;\n\
+                 SELECT VALUE `value` FROM ONLY spatial_epoch:current;",
+            )
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        for index in 0..4 {
+            assert_eq!(
+                response.take::<Option<i64>>(index).unwrap(),
+                Some(2),
+                "只剩邻根的两条（第 {index} 张表）"
+            );
+        }
+        let mut left = response.take::<Vec<String>>(4).unwrap();
+        left.sort();
+        assert_eq!(left, vec!["r7997_5_1".to_owned(), "r7997_5_2".to_owned()]);
+        assert_eq!(
+            response.take::<Option<i64>>(5).unwrap(),
+            Some(4),
+            "两片，每片前后各递增一次"
+        );
+    }
+
+    /// 片内出错：后递增照样补上，然后才上抛——调用方据此改在共享连接上从头逐根写。
+    #[tokio::test]
+    async fn a_failed_slice_still_closes_its_bracket_before_the_error_surfaces() {
+        let db = mem_db().await;
+        let roots = [RefNo::new(7997, 10), RefNo::new(7997, 20)];
+        let lanes = [db.clone()];
+        let error = write_tombstones_bracketed(&roots, &[], &roots, |statements| {
+            let lanes = &lanes;
+            async move {
+                if statements[0].starts_with("BEGIN TRANSACTION;") {
+                    anyhow::bail!("lane down");
+                }
+                crate::fast_model::model_write_lanes::run_on(lanes, statements, "tombstone test")
+                    .await
+            }
+        })
+        .await
+        .expect_err("片内失败要上抛");
+        assert!(format!("{error:#}").contains("lane down"), "{error:#}");
+        let mut response = db
+            .query("SELECT VALUE `value` FROM ONLY spatial_epoch:current;")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        assert_eq!(
+            response.take::<Option<i64>>(0).unwrap(),
+            Some(2),
+            "先递增与后递增都提交了"
+        );
+    }
+
+    /// 写库墓碑的次序（ADR-111）：空间串行锁 → 先递增 → 片内并发落墓碑 → 后递增 → 才看片内成没成。
+    /// 一片只拿一次锁、攥到后递增提交完。写道用不上时退回共享连接上逐根写，那一路每笔自带递增。
+    #[test]
+    fn database_tombstones_are_bracketed_by_epoch_bumps_under_the_spatial_serial_lock() {
+        let source = include_str!("projection_removal.rs");
+        let body = source
+            .split_once("async fn write_tombstones_bracketed<")
+            .expect("write_tombstones_bracketed exists")
+            .1
+            .split_once("\n}")
+            .expect("write_tombstones_bracketed ends")
+            .0;
+        let lock_at = body
+            .find("lock_spatial_serial().await")
+            .expect("整片在空间串行锁下");
+        let before_at = body
+            .find("run_slice(vec![bump.clone()]).await?;")
+            .expect("先递增，提交不了就不开这一片");
+        let render_at = body
+            .find("render_bracketed_scope_deletion(")
+            .expect("片内的事务不带递增");
+        let lanes_at = body.find("run_slice(tombstones).await").expect("片内并发");
+        let after_at = body
+            .find("let closed = run_slice(vec![bump.clone()]).await;")
+            .expect("后递增");
+        let landed_at = body.find("landed?;").expect("片内失败在后递增之后上抛");
+        assert!(
+            lock_at < before_at
+                && before_at < render_at
+                && render_at < lanes_at
+                && lanes_at < after_at
+                && after_at < landed_at,
+            "{body}"
+        );
+        assert_eq!(
+            body.matches("lock_spatial_serial().await").count(),
+            1,
+            "{body}"
+        );
+        assert!(
+            !body.contains("render_spooled_scope_deletion("),
+            "自带递增的那一份不进写道: {body}"
+        );
+
+        let entry = source
+            .split_once("async fn write_database_tombstone(")
+            .expect("write_database_tombstone exists")
+            .1
+            .split_once("\n}")
+            .expect("write_database_tombstone ends")
+            .0;
+        let few_at = entry
+            .find("nodes.len() >= TOMBSTONE_LANES_AT")
+            .expect("根少不走写道");
+        let lanes_at = entry
+            .find("model_write_lanes::lanes().await")
+            .expect("再问有没有写道");
+        let retire_at = entry
+            .find("model_write_lanes::retire(&lanes, &error)")
+            .expect("写道上出错就收掉");
+        let fallback_at = entry
+            .find("render_spooled_scope_deletion(")
+            .expect("退回共享连接逐根写，每笔自带递增");
+        assert!(
+            few_at < lanes_at && lanes_at < retire_at && retire_at < fallback_at,
+            "{entry}"
+        );
+    }
 }
