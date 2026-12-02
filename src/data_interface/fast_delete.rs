@@ -11,7 +11,7 @@ use aios_core::SUL_DB;
 
 use crate::data_interface::mesh_purge::{self, ClearGeometry, MeshPurgeReport};
 
-const RANGE_END: &str = "9999999999";
+pub(crate) const RANGE_END: &str = "9999999999";
 const RANGE_TABLES: &[&str] = &[
     "pe",
     "inst_relate",
@@ -112,7 +112,7 @@ fn valid_table_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
-fn range_of(table: &str, ref0: &str) -> String {
+pub(crate) fn range_of(table: &str, ref0: &str) -> String {
     format!("{table}:{ref0}_0..{ref0}_{RANGE_END}")
 }
 
@@ -1853,6 +1853,14 @@ pub(crate) async fn wipe_dbnum_rows_on(
     } else {
         render_model_face_wipe(dbnum, &ref0s).composite_deletes
     };
+    // 层级索引先退（`tree_idx` 模块文档）：状态行在任何一行 `pe` 被删之前作废，读的人从这一刻起不再用这个库的索引；
+    // 索引行随后整段删掉，重新初始化之后由对账按新的 `pe` 行重建。三种水位处置都删 `pe`，所以都发。
+    execute_phase(
+        db,
+        "retire tree index",
+        &crate::data_interface::tree_idx::render_wipe(dbnum),
+    )
+    .await?;
     execute_phase(db, "delete composite-keyed model edges", &composite).await?;
     execute_phase(db, "delete owner relations", &relations).await?;
     execute_phase(db, "delete Ref0 ranges", &ranges).await?;

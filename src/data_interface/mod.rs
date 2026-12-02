@@ -90,6 +90,10 @@ pub mod frozen_source;
 /// （ADR-071 D3）。
 pub mod task_end;
 
+/// 层级索引表 `tree_idx`：主键是从顶到自己的整型路径，查一个节点的整棵子树走主键区间
+/// （`docs/plans/2026-12-01-tree-idx-subtree-index-plan.md`）。索引行由后台按 `pe` 行对账写，不随元素事务写。
+pub mod tree_idx;
+
 /// 一个 dbnum 任务这一版攒下的副作用集合（空间刷新 / 删除、房间清边）——内存里的那本，
 /// 替掉「文件轮次」那一行的写进去又读回来（ADR-071 D1）。
 pub(crate) mod task_effects;

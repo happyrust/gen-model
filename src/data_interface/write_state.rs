@@ -75,6 +75,15 @@ impl WriteIntent {
         matches!(self, Self::Initialize | Self::Reinitialize)
     }
 
+    /// 这一种任务会写数据面（`pe` / `pe_owner` 等）。与 `fast_delete::render_rollback` 退哪几面的分法一致：
+    /// `ModelOnly` / `RoomOnly` 没写过数据面。
+    pub const fn writes_data_face(self) -> bool {
+        matches!(
+            self,
+            Self::Initialize | Self::ApplyWindow | Self::Reinitialize
+        )
+    }
+
     /// 这一种意图落进队列时用哪个 `BatchIntent`（回退之后排 S→T 重跑）。
     pub const fn batch_intent(self) -> super::batch_queue::BatchIntent {
         match self {
@@ -149,16 +158,25 @@ impl From<WriteStateRow> for WriteState {
 
 /// 开工那一句：第一笔写库**之前**落，`finished_at` 一并清空（同一个 dbnum 的上一次任务
 /// 留下的收尾时刻不许跟着这一次走）。
+///
+/// 会写数据面的任务同时把这个库的层级索引状态行作废（[`super::tree_idx`]）：从这一句起层级可能在变，
+/// 读的人不许再用索引，直到任务收尾后重新对过。任务失败回退时水位不前进，而回退不删 `pe` 行
+/// （`fast_delete::render_rollback`），所以不能只靠「水位变没变」来判断索引还对不对。
 pub fn render_mark_writing(
     dbnum: u32,
     start_sesno: i32,
     end_sesno: i32,
     intent: WriteIntent,
 ) -> String {
+    let retire_index = if intent.writes_data_face() {
+        format!("\n{}", super::tree_idx::render_retire_state(dbnum))
+    } else {
+        String::new()
+    };
     format!(
         "UPSERT {WRITE_STATE_TABLE}:{dbnum} SET dbnum = {dbnum}, status = '{STATUS_WRITING}', \
          start_sesno = {start_sesno}, end_sesno = {end_sesno}, intent = '{}', \
-         started_at = time::now(), finished_at = NONE, updated_at = time::now();",
+         started_at = time::now(), finished_at = NONE, updated_at = time::now();{retire_index}",
         intent.as_str()
     )
 }
