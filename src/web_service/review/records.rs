@@ -177,31 +177,34 @@ pub(super) struct DimensionDocumentVersionConflict {
     latest_version: u64,
 }
 
+/// 尺寸文档是单据级的：前端按单据号生成 documentId，取按任务读回的记录里版本最高的一份作基线。
+/// 所以基线和单据上最新的版本（`form_latest_version`）比，而不是只和本节点本人槽位里的那份（`existing_version`）比。
+/// Update 的 `base_version` 仍是本槽位的版本，供写语句核对这一行在预检查之后没有被改。
 pub(super) fn plan_dimension_document_version(
     record_exists: bool,
     existing_version: Option<u64>,
+    form_latest_version: u64,
     has_dimension_document: bool,
     base_version: u64,
 ) -> Result<DimensionDocumentVersionPlan, DimensionDocumentVersionConflict> {
-    let latest_version = existing_version.unwrap_or(0);
+    let slot_version = existing_version.unwrap_or(0);
     if !has_dimension_document {
         return Ok(DimensionDocumentVersionPlan::Preserve {
-            version: latest_version,
+            version: slot_version,
         });
     }
-    if !record_exists {
-        return if base_version == 0 {
-            Ok(DimensionDocumentVersionPlan::Create { next_version: 1 })
-        } else {
-            Err(DimensionDocumentVersionConflict { latest_version: 0 })
-        };
-    }
+    let latest_version = form_latest_version.max(slot_version);
     if base_version != latest_version {
         return Err(DimensionDocumentVersionConflict { latest_version });
     }
+    if !record_exists {
+        return Ok(DimensionDocumentVersionPlan::Create {
+            next_version: latest_version + 1,
+        });
+    }
     Ok(DimensionDocumentVersionPlan::Update {
-        base_version,
-        next_version: base_version + 1,
+        base_version: slot_version,
+        next_version: latest_version + 1,
     })
 }
 
@@ -213,6 +216,8 @@ pub(super) fn plan_dimension_document_version(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfirmedRecordData {
+    #[serde(default)]
+    pub record_base_revision: Option<String>,
     pub task_id: String,
     #[serde(default)]
     pub form_id: Option<String>,
@@ -361,6 +366,118 @@ pub(super) fn confirmed_record_with_meta_from_row(row: ReviewRecordRow) -> Confi
     }
 }
 
+/// 所有确认记录变更均服从终态只读与当前节点负责人规则。
+fn authorize_record_mutation(
+    context: &TaskRecordContext,
+    actor: &str,
+) -> Result<(), (StatusCode, String)> {
+    if matches!(
+        context.status.trim().to_lowercase().as_str(),
+        "approved" | "cancelled"
+    ) {
+        return Err((
+            StatusCode::CONFLICT,
+            "当前校审任务已结束，确认记录只读".into(),
+        ));
+    }
+    let (owner, _) = current_node_owner_for_task_context(context, &context.current_node);
+    if actor.trim().is_empty() || owner.is_empty() || owner != actor.trim() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "仅当前节点负责人可变更本节点确认记录".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// 与流程变更写同一任务行，避免预检查后节点/负责人/修订号变化仍落盘。
+/// guard 与记录变更在同一事务内执行；失败时连 record_write_revision 一并回滚。索引 3 是记录语句结果。
+/// 带尺寸文档的写入（`$check_dimension_version`）在同一事务里再核对单据最新版本仍等于基线，
+/// 两个节点同时保存时不会拿到同一个新版本号。
+fn guarded_record_mutation_sql(body: &str) -> String {
+    format!(
+        r#"
+        BEGIN TRANSACTION;
+        LET $editable_task = UPDATE review_tasks SET
+            record_write_revision = (record_write_revision ?? 0) + 1
+        WHERE record::id(id) = $task_id
+            AND (form_id ?? '') = $form_id
+            AND (deleted IS NONE OR deleted = false)
+            AND (status ?? 'draft') = $expected_status
+            AND string::lowercase(string::trim(status ?? 'draft')) NOT IN ['approved', 'cancelled']
+            AND (current_node ?? 'sj') = $current_node
+            AND (
+                ($current_node = 'sj' AND string::trim(requester_id ?? '') = $operator_id)
+                OR ($current_node = 'jd' AND (
+                    (string::trim(checker_id ?? '') != '' AND string::trim(checker_id) = $operator_id)
+                    OR (string::trim(checker_id ?? '') = '' AND string::trim(reviewer_id ?? '') = $operator_id)
+                ))
+                OR ($current_node IN ['sh', 'pz'] AND string::trim(approver_id ?? '') = $operator_id)
+            );
+        IF array::len($editable_task) != 1 {{ THROW 'REVIEW_RECORD_STATE_CHANGED'; }};
+        IF $check_record_revision = true AND
+            string::trim((SELECT VALUE record_revision FROM type::thing('review_records', $id))[0] ?? '')
+                != string::trim($record_base_revision ?? '')
+        {{ THROW 'REVIEW_RECORD_REVISION_CONFLICT'; }}
+        ELSE IF $check_dimension_version = true AND
+            (math::max((SELECT VALUE dimension_document_version FROM review_records
+                WHERE task_id = $task_id AND dimension_document_version != NONE)) ?? 0)
+                != $dimension_document_base_version
+        {{ THROW 'REVIEW_DIMENSION_VERSION_CONFLICT'; }};
+        {};
+        COMMIT TRANSACTION;
+    "#,
+        body.trim().trim_end_matches(';')
+    )
+}
+
+/// 回滚时多条语句都有错误；优先保留实际业务错误，不能被通用 TransactionFailed 遮掉。
+fn check_record_response(
+    mut response: surrealdb::Response,
+) -> Result<surrealdb::Response, surrealdb::Error> {
+    let mut errors = response.take_errors().into_values().collect::<Vec<_>>();
+    if errors.is_empty() {
+        return Ok(response);
+    }
+    let meaningful = errors
+        .iter()
+        .position(|error| {
+            let text = error.to_string();
+            text.contains("REVIEW_RECORD_STATE_CHANGED")
+                || text.contains("REVIEW_RECORD_REVISION_CONFLICT")
+                || text.contains("REVIEW_DIMENSION_VERSION_CONFLICT")
+        })
+        .or_else(|| {
+            errors.iter().position(|error| {
+                !error
+                    .to_string()
+                    .contains("not executed due to a failed transaction")
+            })
+        })
+        .unwrap_or(0);
+    Err(errors.swap_remove(meaningful))
+}
+
+/// 按任务读回的记录里尺寸文档版本最高的一条，版本相同时取确认时间较晚的（与前端 `newestRecordWithDocument` 同一取法）。
+async fn load_latest_dimension_record(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    task_id: &str,
+) -> Result<Option<ReviewRecordRow>, String> {
+    let mut response = await_review_query(
+        "review.records.latest_dimension",
+        db.query(
+            "SELECT * FROM review_records \
+             WHERE task_id = $task_id AND dimension_document_version != NONE \
+             ORDER BY dimension_document_version DESC, confirmed_at DESC LIMIT 1",
+        )
+        .bind(("task_id", task_id.to_string())),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let rows: Vec<ReviewRecordRow> = response.take(0).map_err(|e| e.to_string())?;
+    Ok(rows.into_iter().next())
+}
+
 /// POST /api/review/records - 保存确认记录
 pub(super) async fn create_record(
     Extension(claims): Extension<TokenClaims>,
@@ -421,40 +538,18 @@ pub(super) async fn create_record(
     }
 
     let current_node = task_context.current_node.clone();
-    let (owner_id, owner_source) =
-        current_node_owner_for_task_context(&task_context, &current_node);
-    if owner_id.is_empty() {
+    if let Err((status, message)) = authorize_record_mutation(&task_context, &operator_id) {
         return (
-            StatusCode::FORBIDDEN,
+            status,
             Json(ConfirmedRecordResponse {
                 success: false,
                 record: None,
                 records: None,
-                error_message: Some(format!(
-                    "保存记录失败：当前「{}」节点未配置负责人",
-                    get_node_display_name(&current_node)
-                )),
+                error_message: Some(message),
             }),
         );
     }
-    // NOTE: owner match is intentionally NOT relaxed for external workflow mode.
-    // Review records represent confirmed model-level data (annotations, measurements),
-    // and their authorship must match the node owner for audit trail integrity.
-    // External workflow relaxation only applies to workflow/sync flow transitions.
-    if owner_id != operator_id {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(ConfirmedRecordResponse {
-                success: false,
-                record: None,
-                records: None,
-                error_message: Some(format!(
-                    "保存记录失败：当前用户 {} 不是 {} 节点负责人 {}",
-                    operator_id, owner_source, owner_id
-                )),
-            }),
-        );
-    }
+    let expected_status = task_context.status.clone();
     let form_id = task_context.form_id;
     let operator_name = preferred_name(Some(claims.user_name.as_str()), claims.user_id.as_str());
     let record_type = if request.r#type.trim().is_empty() {
@@ -511,13 +606,73 @@ pub(super) async fn create_record(
     };
 
     let record_existed = existing_row.is_some();
+    if request
+        .record_base_revision
+        .as_ref()
+        .is_some_and(|revision| revision.trim().is_empty())
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ConfirmedRecordResponse {
+                success: false,
+                record: None,
+                records: None,
+                error_message: Some("确认记录修订标识无效".into()),
+            }),
+        );
+    }
+    let requested_base_revision = request
+        .record_base_revision
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_string);
+    let existing_revision = existing_row
+        .as_ref()
+        .and_then(|row| row.record_revision.as_deref())
+        .map(str::trim)
+        .filter(|revision| !revision.is_empty())
+        .map(str::to_string);
+    if existing_revision != requested_base_revision {
+        return (
+            StatusCode::CONFLICT,
+            Json(ConfirmedRecordResponse {
+                success: false,
+                record: existing_row.map(confirmed_record_with_meta_from_row),
+                records: None,
+                error_message: Some("确认记录已更新或删除，请刷新后核对本地修改再保存".into()),
+            }),
+        );
+    }
     // 每次写入换一个修订号。前端收到空的 recordRevision 会把 HTTP 200 当成确认失败。
     let record_revision = uuid::Uuid::new_v4().to_string();
+    let latest_dimension_row = if request.dimension_document.is_some() {
+        match load_latest_dimension_record(&db, &request.task_id).await {
+            Ok(row) => row,
+            Err(e) => {
+                warn!("Failed to query latest dimension document record: {}", e);
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ConfirmedRecordResponse {
+                        success: false,
+                        record: None,
+                        records: None,
+                        error_message: Some(format!("查询尺寸文档最新版本失败: {}", e)),
+                    }),
+                );
+            }
+        }
+    } else {
+        None
+    };
     let dimension_version_plan = match plan_dimension_document_version(
         record_existed,
         existing_row
             .as_ref()
             .and_then(|row| row.dimension_document_version),
+        latest_dimension_row
+            .as_ref()
+            .and_then(|row| row.dimension_document_version)
+            .unwrap_or(0),
         request.dimension_document.is_some(),
         request.dimension_document_base_version,
     ) {
@@ -527,7 +682,9 @@ pub(super) async fn create_record(
                 StatusCode::CONFLICT,
                 Json(ConfirmedRecordResponse {
                     success: false,
-                    record: existing_row.map(confirmed_record_with_meta_from_row),
+                    record: latest_dimension_row
+                        .or(existing_row)
+                        .map(confirmed_record_with_meta_from_row),
                     records: None,
                     error_message: Some(format!(
                         "尺寸文档版本冲突：当前版本为 {}，请刷新后确认是否重放本地修改",
@@ -562,7 +719,7 @@ pub(super) async fn create_record(
             );
             match await_review_query(
                 "review.records.refresh_noop",
-                db.query(
+                db.query(guarded_record_mutation_sql(
                     r#"
                     UPDATE type::thing('review_records', $id) MERGE {
                         task_id: $task_id,
@@ -582,9 +739,12 @@ pub(super) async fn create_record(
                         record_revision: $record_revision,
                         model_context: $model_context,
                         clearance_snapshot: $clearance_snapshot
-                    } RETURN AFTER
+                    } WHERE string::trim(record_revision ?? '') = string::trim($record_base_revision ?? '') RETURN AFTER
                     "#,
-                )
+                ))
+                .bind(("expected_status", expected_status.clone()))
+                .bind(("check_record_revision", true))
+                .bind(("record_base_revision", requested_base_revision.clone()))
                 .bind(("id", record_id.clone()))
                 .bind(("task_id", request.task_id.clone()))
                 .bind(("form_id", form_id.clone()))
@@ -612,9 +772,50 @@ pub(super) async fn create_record(
             )
             .await
             {
-                Ok(mut response) => {
-                    let rows: Vec<ReviewRecordRow> = response.take(0).unwrap_or_default();
-                    let row = rows.into_iter().next().unwrap_or(existing_row);
+                Ok(response) => {
+                    let rows = check_record_response(response)
+                        .and_then(|mut response| response.take::<Vec<ReviewRecordRow>>(3));
+                    let rows = match rows {
+                        Ok(rows) => rows,
+                        Err(error) => {
+                            let err_text = error.to_string();
+                            let state_changed = err_text.contains("REVIEW_RECORD_STATE_CHANGED");
+                            let record_conflict = err_text.contains("REVIEW_RECORD_REVISION_CONFLICT")
+                                || crate::surreal_retry::is_retryable_surreal_write_error(&err_text);
+                            return (
+                                if state_changed || record_conflict {
+                                    StatusCode::CONFLICT
+                                } else {
+                                    StatusCode::INTERNAL_SERVER_ERROR
+                                },
+                                Json(ConfirmedRecordResponse {
+                                    success: false,
+                                    record: None,
+                                    records: None,
+                                    error_message: Some(if record_conflict {
+                                        "确认记录已更新或删除，请刷新后核对本地修改再保存".into()
+                                    } else if state_changed {
+                                        "流程状态或负责人已变化，请重新打开任务后保存".into()
+                                    } else {
+                                        format!("更新已确认记录上下文失败: {}", error)
+                                    }),
+                                }),
+                            );
+                        }
+                    };
+                    let Some(row) = rows.into_iter().next() else {
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(ConfirmedRecordResponse {
+                                success: false,
+                                record: None,
+                                records: None,
+                                error_message: Some(
+                                    "确认记录已更新或删除，请刷新后核对本地修改再保存".into(),
+                                ),
+                            }),
+                        );
+                    };
                     return (
                         StatusCode::OK,
                         Json(ConfirmedRecordResponse {
@@ -666,7 +867,7 @@ pub(super) async fn create_record(
                 clearance_snapshot: $clearance_snapshot,
                 confirmed_at: time::now()
             }
-            WHERE (
+            WHERE string::trim(record_revision ?? '') = string::trim($record_base_revision ?? '') AND (
                 dimension_document_version = $base_dimension_document_version
                 OR (
                     dimension_document_version = NONE
@@ -697,7 +898,7 @@ pub(super) async fn create_record(
                 model_context: $model_context,
                 clearance_snapshot: $clearance_snapshot,
                 confirmed_at: time::now()
-            } RETURN AFTER
+            } WHERE string::trim(record_revision ?? '') = string::trim($record_base_revision ?? '') RETURN AFTER
             "#
         }
         DimensionDocumentVersionPlan::Create { .. }
@@ -728,6 +929,11 @@ pub(super) async fn create_record(
             "#
         }
     };
+    let write_sql = guarded_record_mutation_sql(write_sql);
+    let check_dimension_version = !matches!(
+        dimension_version_plan,
+        DimensionDocumentVersionPlan::Preserve { .. }
+    );
     let (base_dimension_document_version, next_dimension_document_version) =
         match dimension_version_plan {
             DimensionDocumentVersionPlan::Preserve { version } => (version, version),
@@ -762,12 +968,23 @@ pub(super) async fn create_record(
             let slot_key = slot_key.clone();
             let snapshot_hash = snapshot_hash.clone();
             let record_revision = record_revision.clone();
+            let write_sql = write_sql.clone();
+            let expected_status = expected_status.clone();
+            let requested_base_revision = requested_base_revision.clone();
             let model_context = encode_review_passthrough_field(&request.model_context);
             let clearance_snapshot = encode_review_passthrough_field(&request.clearance_snapshot);
             async move {
                 await_review_query(
                     "review.records.write",
                     db.query(write_sql)
+                        .bind(("expected_status", expected_status))
+                        .bind(("check_record_revision", true))
+                        .bind(("check_dimension_version", check_dimension_version))
+                        .bind((
+                            "dimension_document_base_version",
+                            request.dimension_document_base_version,
+                        ))
+                        .bind(("record_base_revision", requested_base_revision))
                         .bind(("id", record_id))
                         .bind(("task_id", request.task_id.clone()))
                         .bind(("form_id", form_id))
@@ -797,9 +1014,10 @@ pub(super) async fn create_record(
                         .bind(("clearance_snapshot", clearance_snapshot)),
                 )
                 .await
-                .and_then(|mut response| {
+                .and_then(|response| {
+                    let mut response = check_record_response(response)?;
                     response
-                        .take::<Vec<ReviewRecordRow>>(0)
+                        .take::<Vec<ReviewRecordRow>>(3)
                         .map_err(anyhow::Error::from)
                 })
             }
@@ -837,6 +1055,32 @@ pub(super) async fn create_record(
                     "Confirmed record write returned empty result: task_id={}, record_id={}",
                     request.task_id, record_id
                 );
+                if record_existed {
+                    let latest = await_review_query(
+                        "review.records.reload_revision_conflict",
+                        db.query("SELECT * FROM review_records WHERE record::id(id) = $id LIMIT 1")
+                            .bind(("id", record_id.clone())),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|mut response| {
+                        response
+                            .take::<Vec<ReviewRecordRow>>(0)
+                            .ok()
+                            .and_then(|rows| rows.into_iter().next())
+                    });
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(ConfirmedRecordResponse {
+                            success: false,
+                            record: latest.map(confirmed_record_with_meta_from_row),
+                            records: None,
+                            error_message: Some(
+                                "确认记录已更新或删除，请刷新后核对本地修改再保存".into(),
+                            ),
+                        }),
+                    );
+                }
                 if matches!(
                     dimension_version_plan,
                     DimensionDocumentVersionPlan::Update { .. }
@@ -880,6 +1124,60 @@ pub(super) async fn create_record(
         }
         Err(e) => {
             warn!("Failed to write record: {}", e);
+            if e.to_string().contains("REVIEW_RECORD_REVISION_CONFLICT") {
+                let latest = await_review_query(
+                    "review.records.revision_conflict",
+                    db.query("SELECT * FROM review_records WHERE record::id(id) = $id LIMIT 1")
+                        .bind(("id", record_id.clone())),
+                )
+                .await
+                .ok()
+                .and_then(|mut response| {
+                    response
+                        .take::<Vec<ReviewRecordRow>>(0)
+                        .ok()
+                        .and_then(|rows| rows.into_iter().next())
+                });
+                return (
+                    StatusCode::CONFLICT,
+                    Json(ConfirmedRecordResponse {
+                        success: false,
+                        record: latest.map(confirmed_record_with_meta_from_row),
+                        records: None,
+                        error_message: Some(
+                            "确认记录已更新或删除，请刷新后核对本地修改再保存".into(),
+                        ),
+                    }),
+                );
+            }
+            if e.to_string().contains("REVIEW_DIMENSION_VERSION_CONFLICT") {
+                let latest = load_latest_dimension_record(&db, &request.task_id)
+                    .await
+                    .ok()
+                    .flatten();
+                return (
+                    StatusCode::CONFLICT,
+                    Json(ConfirmedRecordResponse {
+                        success: false,
+                        record: latest.map(confirmed_record_with_meta_from_row),
+                        records: None,
+                        error_message: Some(
+                            "尺寸文档版本冲突，请刷新后确认是否重放本地修改".to_string(),
+                        ),
+                    }),
+                );
+            }
+            if e.to_string().contains("REVIEW_RECORD_STATE_CHANGED") {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(ConfirmedRecordResponse {
+                        success: false,
+                        record: None,
+                        records: None,
+                        error_message: Some("流程状态或负责人已变化，请重新打开任务后保存".into()),
+                    }),
+                );
+            }
             if matches!(
                 dimension_version_plan,
                 DimensionDocumentVersionPlan::Create { .. }
@@ -992,186 +1290,173 @@ pub(super) async fn get_records_by_task(Path(task_id): Path<String>) -> impl Int
 /// `type::record('review_records', $id)` 会把表名当值、把 id 当表，运行时报
 /// ``ConvertTo { from: Strand("review_records"), into: "record<`rec-a`>" }``。
 /// 用 `type::thing(表, id)` 才是这一档的正解。见本域的 `type_thing_is_the_only_record_constructor` 护栏。
-const DELETE_RECORD_SQL: &str = "DELETE type::thing('review_records', $id)";
+const DELETE_RECORD_SQL: &str = r#"
+    DELETE type::thing('review_records', $id)
+    WHERE task_id = $task_id AND (form_id ?? '') = $form_id
+      AND current_node = $current_node AND operator_id = $operator_id
+    RETURN BEFORE
+"#;
 
-/// `clear_records_by_task` 的语句（两端逐字相同，2.1.4 fork 解析与执行都过）。
+/// 只清当前节点本人槽位，其他节点确认历史必须保留（#446）。
 const CLEAR_TASK_RECORDS_SQL: &str = r#"
-        LET $ids = SELECT VALUE id FROM review_records WHERE task_id = $task_id;
-        DELETE $ids;
-    "#;
+    DELETE review_records WHERE task_id = $task_id AND (form_id ?? '') = $form_id
+      AND current_node = $current_node AND operator_id = $operator_id
+    RETURN BEFORE
+"#;
 
-/// DELETE /api/review/records/:record_id - 删除记录
+fn record_action_response(
+    status: StatusCode,
+    message: String,
+) -> (StatusCode, Json<ActionResponse>) {
+    (
+        status,
+        Json(ActionResponse {
+            success: status == StatusCode::OK,
+            message: (status == StatusCode::OK).then(|| message.clone()),
+            error_message: (status != StatusCode::OK).then_some(message),
+        }),
+    )
+}
+
+/// 删除仅限自己的当前节点槽位；清空保留其他节点的确认历史，终态任务一律 409 只读。
+async fn remove_records_for_actor(
+    claims: TokenClaims,
+    task_id: Option<String>,
+    record_id: Option<String>,
+) -> (StatusCode, Json<ActionResponse>) {
+    let db = match fresh_review_db().await {
+        Ok(db) => db,
+        Err(error) => {
+            return record_action_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                format!("连接校审数据库失败: {}", error),
+            );
+        }
+    };
+    let task_id = if let Some(task_id) = task_id {
+        task_id
+    } else {
+        let result = await_review_query(
+            "review.records.delete_context",
+            db.query("SELECT * FROM type::thing('review_records', $id)")
+                .bind(("id", record_id.clone().unwrap_or_default())),
+        )
+        .await
+        .and_then(|mut response| {
+            response
+                .take::<Vec<ReviewRecordRow>>(0)
+                .map_err(anyhow::Error::from)
+        });
+        match result {
+            Ok(rows) => match rows.into_iter().next().and_then(|row| row.task_id) {
+                Some(id) => id,
+                None => {
+                    return record_action_response(StatusCode::NOT_FOUND, "确认记录不存在".into());
+                }
+            },
+            Err(error) => {
+                return record_action_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("读取确认记录失败: {}", error),
+                );
+            }
+        }
+    };
+    let context = match lookup_task_record_context(&task_id).await {
+        Ok(Some(context)) => context,
+        Ok(None) => {
+            return record_action_response(StatusCode::NOT_FOUND, "校审任务不存在或已删除".into());
+        }
+        Err(error) => {
+            return record_action_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                format!("读取校审任务失败: {}", error),
+            );
+        }
+    };
+    if let Err((status, message)) = authorize_record_mutation(&context, &claims.user_id) {
+        return record_action_response(status, message);
+    }
+    let single = record_id.is_some();
+    let sql = guarded_record_mutation_sql(if single {
+        DELETE_RECORD_SQL
+    } else {
+        CLEAR_TASK_RECORDS_SQL
+    });
+    let outcome =
+        crate::surreal_retry::retry_surreal_write_operation("review.records.remove", || {
+            let db = &db;
+            let sql = sql.clone();
+            let task_id = task_id.clone();
+            let context = context.clone();
+            let operator_id = claims.user_id.trim().to_string();
+            let record_id = record_id.clone();
+            async move {
+                await_review_query(
+                    "review.records.remove",
+                    db.query(sql)
+                        .bind(("task_id", task_id))
+                        .bind(("id", record_id.unwrap_or_default()))
+                        .bind(("form_id", context.form_id))
+                        .bind(("expected_status", context.status))
+                        .bind(("current_node", context.current_node))
+                        .bind(("operator_id", operator_id))
+                        .bind(("check_record_revision", false))
+                        .bind(("record_base_revision", Option::<String>::None)),
+                )
+                .await
+                .and_then(|response| {
+                    let mut response = check_record_response(response)?;
+                    response
+                        .take::<Vec<ReviewRecordRow>>(3)
+                        .map_err(anyhow::Error::from)
+                })
+            }
+        })
+        .await;
+    match outcome {
+        Ok(rows) if single && rows.is_empty() => record_action_response(
+            StatusCode::FORBIDDEN,
+            "仅可删除自己在当前节点的确认记录；其他节点历史保留".into(),
+        ),
+        Ok(_) => record_action_response(
+            StatusCode::OK,
+            if single {
+                "记录已删除"
+            } else {
+                "当前节点本人的确认记录已清空，其他节点历史保留"
+            }
+            .into(),
+        ),
+        Err(error) if error.to_string().contains("REVIEW_RECORD_STATE_CHANGED") => {
+            record_action_response(
+                StatusCode::CONFLICT,
+                "流程状态或负责人已变化，请重新打开任务".into(),
+            )
+        }
+        Err(error) => record_action_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("删除确认记录失败: {}", error),
+        ),
+    }
+}
+
+/// DELETE /api/review/records/item/:record_id - 删除记录
 pub(super) async fn delete_record(
     Extension(claims): Extension<TokenClaims>,
     Path(record_id): Path<String>,
 ) -> impl IntoResponse {
     info!("Deleting record: {}", record_id);
-
-    let sql = DELETE_RECORD_SQL;
-
-    let db = match fresh_review_db().await {
-        Ok(db) => db,
-        Err(e) => {
-            return (
-                StatusCode::GATEWAY_TIMEOUT,
-                Json(ActionResponse {
-                    success: false,
-                    message: None,
-                    error_message: Some(format!("连接校审数据库超时: {}", e)),
-                }),
-            );
-        }
-    };
-
-    #[derive(Debug, Deserialize)]
-    struct RecordAuthRow {
-        task_id: Option<String>,
-        operator_id: Option<String>,
-    }
-
-    let is_admin = claims
-        .role
-        .as_deref()
-        .map(|r| r.eq_ignore_ascii_case("admin"))
-        .unwrap_or(false);
-    if !is_admin {
-        let lookup_sql = "SELECT task_id, operator_id FROM type::thing(review_records, $id)";
-        if let Ok(mut resp) = await_review_query(
-            "review.records.delete_lookup",
-            db.query(lookup_sql).bind(("id", record_id.clone())),
-        )
-        .await
-        {
-            let rows: Vec<RecordAuthRow> = resp.take(0).unwrap_or_default();
-            if let Some(row) = rows.into_iter().next() {
-                let actor = claims.user_id.trim();
-                let is_operator = row
-                    .operator_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_some_and(|op| op.eq_ignore_ascii_case(actor));
-                if !is_operator {
-                    if let Some(tid) = row
-                        .task_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        if let Err((status, message)) = authorize_task_write(tid, &claims).await {
-                            if status != StatusCode::NOT_FOUND {
-                                return (
-                                    status,
-                                    Json(ActionResponse {
-                                        success: false,
-                                        message: None,
-                                        error_message: Some(message),
-                                    }),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    match await_review_query(
-        "review.records.delete",
-        db.query(sql).bind(("id", record_id)),
-    )
-    .await
-    {
-        Ok(_) => (
-            StatusCode::OK,
-            Json(ActionResponse {
-                success: true,
-                message: Some("记录已删除".to_string()),
-                error_message: None,
-            }),
-        ),
-        Err(e) => {
-            warn!("Failed to delete record: {}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ActionResponse {
-                    success: false,
-                    message: None,
-                    error_message: Some(format!("删除记录失败: {}", e)),
-                }),
-            )
-        }
-    }
+    remove_records_for_actor(claims, None, Some(record_id)).await
 }
 
-/// DELETE /api/review/records/task/:task_id - 清空任务的所有记录
+/// DELETE /api/review/records/clear-task/:task_id - 清空当前节点本人的确认记录
 pub(super) async fn clear_records_by_task(
     Extension(claims): Extension<TokenClaims>,
     Path(task_id): Path<String>,
 ) -> impl IntoResponse {
     info!("Clearing records for task: {}", task_id);
-
-    let is_admin = claims
-        .role
-        .as_deref()
-        .map(|r| r.eq_ignore_ascii_case("admin"))
-        .unwrap_or(false);
-    if !is_admin {
-        if let Err((status, message)) = authorize_task_write(&task_id, &claims).await {
-            if status != StatusCode::NOT_FOUND {
-                return (
-                    status,
-                    Json(ActionResponse {
-                        success: false,
-                        message: None,
-                        error_message: Some(message),
-                    }),
-                );
-            }
-        }
-    }
-
-    let sql = CLEAR_TASK_RECORDS_SQL;
-
-    let db = match fresh_review_db().await {
-        Ok(db) => db,
-        Err(e) => {
-            return (
-                StatusCode::GATEWAY_TIMEOUT,
-                Json(ActionResponse {
-                    success: false,
-                    message: None,
-                    error_message: Some(format!("连接校审数据库超时: {}", e)),
-                }),
-            );
-        }
-    };
-    match await_review_query(
-        "review.records.clear_task",
-        db.query(sql).bind(("task_id", task_id)),
-    )
-    .await
-    {
-        Ok(_) => (
-            StatusCode::OK,
-            Json(ActionResponse {
-                success: true,
-                message: Some("记录已清空".to_string()),
-                error_message: None,
-            }),
-        ),
-        Err(e) => {
-            warn!("Failed to clear records: {}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ActionResponse {
-                    success: false,
-                    message: None,
-                    error_message: Some(format!("清空记录失败: {}", e)),
-                }),
-            )
-        }
-    }
+    remove_records_for_actor(claims, Some(task_id), None).await
 }
 
 // ============================================================================
@@ -1261,37 +1546,378 @@ mod tests {
         );
     }
 
-    /// `DELETE /api/review/records/item/{record_id}` 的语句在本仓 2.1.4 fork 下必须能解析
-    /// 并**只**删那一行（旧端 `DELETE [type::record(...)]` 数组目标在这里整条报解析错、
-    /// 前端删一条记录得到 500）。用嵌入式 `mem://` 实跑。
+    async fn guarded_probe(
+        db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+        body: &str,
+        id: &str,
+        task: &str,
+        node: &str,
+        actor: &str,
+        status: &str,
+    ) -> Result<Vec<ReviewRecordRow>, surrealdb::Error> {
+        let response = db
+            .query(guarded_record_mutation_sql(body))
+            .bind(("id", id.to_string()))
+            .bind(("task_id", task.to_string()))
+            .bind(("form_id", "F-1"))
+            .bind(("current_node", node.to_string()))
+            .bind(("operator_id", actor.to_string()))
+            .bind(("expected_status", status.to_string()))
+            .bind(("check_record_revision", false))
+            .bind(("record_base_revision", Option::<String>::None))
+            .await?;
+        let mut response = check_record_response(response)?;
+        response.take(3)
+    }
+
+    async fn seed_guarded_records(db: &surrealdb::Surreal<surrealdb::engine::any::Any>) {
+        db.query(r#"
+            CREATE review_tasks:t1 SET form_id='F-1', status='submitted', current_node='jd',
+                requester_id='SJ', checker_id='JH', reviewer_id='SH', approver_id='PZ';
+            CREATE review_records:rec_a SET task_id='t1', form_id='F-1', current_node='jd', operator_id='JH';
+            CREATE review_records:rec_b SET task_id='t1', form_id='F-1', current_node='sj', operator_id='SJ';
+            CREATE review_records:rec_c SET task_id='t2', form_id='F-1', current_node='jd', operator_id='JH';
+        "#).await.expect("seed").check().expect("seed ok");
+    }
+
     #[tokio::test]
     async fn delete_record_sql_removes_exactly_that_row() {
         let db = probe_db("records_delete").await;
+        seed_guarded_records(&db).await;
+        // 当前负责人也不能删上个节点历史，或另一个任务的记录。
+        for id in ["rec_b", "rec_c", "missing"] {
+            assert!(
+                guarded_probe(&db, DELETE_RECORD_SQL, id, "t1", "jd", "JH", "submitted")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert_eq!(record_ids(&db).await.len(), 3);
+        let removed = guarded_probe(
+            &db,
+            DELETE_RECORD_SQL,
+            "rec_a",
+            "t1",
+            "jd",
+            "JH",
+            "submitted",
+        )
+        .await
+        .unwrap();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(record_ids(&db).await, vec!["rec_b", "rec_c"]);
+    }
+
+    /// 真正执行事务：预检查后终态/节点/负责人变化均拒绝，且 guard 的任务写也回滚。
+    #[tokio::test]
+    async fn record_mutation_guard_rejects_terminal_changed_node_and_owner() {
+        let db = probe_db("records_guard").await;
+        seed_guarded_records(&db).await;
+
+        // 负责人不匹配：拒绝且记录不动。
+        let err = guarded_probe(
+            &db,
+            DELETE_RECORD_SQL,
+            "rec_a",
+            "t1",
+            "jd",
+            "SJ",
+            "submitted",
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("REVIEW_RECORD_STATE_CHANGED"), "{err}");
+
+        // 流程节点已切走：拒绝且记录不动。
+        let err = guarded_probe(
+            &db,
+            DELETE_RECORD_SQL,
+            "rec_a",
+            "t1",
+            "sh",
+            "PZ",
+            "submitted",
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("REVIEW_RECORD_STATE_CHANGED"), "{err}");
+
+        // 终态任务 approved / cancelled：即使预期 status 相同也必须拒绝。
+        for terminal in ["approved", "cancelled"] {
+            db.query("UPDATE review_tasks:t1 SET status = $status, current_node = 'pz'")
+                .bind(("status", terminal))
+                .await
+                .unwrap()
+                .check()
+                .unwrap();
+            let err = guarded_probe(
+                &db,
+                DELETE_RECORD_SQL,
+                "rec_a",
+                "t1",
+                "pz",
+                "PZ",
+                terminal,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("REVIEW_RECORD_STATE_CHANGED"), "{terminal}: {err}");
+        }
+        assert_eq!(record_ids(&db).await, vec!["rec_a", "rec_b", "rec_c"]);
+    }
+
+    /// #454：预检查之后别的节点先存了一版尺寸文档，事务里的版本核对要拒绝，记录和任务写一并回滚。
+    #[tokio::test]
+    async fn record_mutation_guard_rejects_stale_form_dimension_version() {
+        let db = probe_db("records_dimension_guard").await;
         db.query(
-            "CREATE type::thing('review_records', 'rec-a') SET task_id = 't1'; \
-             CREATE type::thing('review_records', 'rec-b') SET task_id = 't1';",
+            r#"
+            CREATE review_tasks:t1 SET form_id='F-1', status='submitted', current_node='sh',
+                requester_id='SJ', checker_id='JH', reviewer_id='JH', approver_id='SH';
+            CREATE review_records:rec_jd SET task_id='t1', form_id='F-1', current_node='jd',
+                operator_id='JH', dimension_document_version=1;
+            CREATE review_records:rec_pz SET task_id='t1', form_id='F-1', current_node='pz',
+                operator_id='SH', dimension_document_version=2;
+        "#,
         )
         .await
         .expect("seed")
         .check()
         .expect("seed ok");
+        let create = r#"
+            CREATE ONLY type::thing('review_records', $id) CONTENT {
+                task_id: $task_id, form_id: $form_id, current_node: $current_node,
+                operator_id: $operator_id, dimension_document_version: $dimension_document_base_version + 1
+            } RETURN AFTER
+        "#;
+        let attempt = |base: u64| {
+            let db = db.clone();
+            async move {
+                let response = db
+                    .query(guarded_record_mutation_sql(create))
+                    .bind(("id", "rec_sh"))
+                    .bind(("task_id", "t1"))
+                    .bind(("form_id", "F-1"))
+                    .bind(("current_node", "sh"))
+                    .bind(("operator_id", "SH"))
+                    .bind(("expected_status", "submitted"))
+                    .bind(("check_record_revision", true))
+                    .bind(("record_base_revision", Option::<String>::None))
+                    .bind(("check_dimension_version", true))
+                    .bind(("dimension_document_base_version", base))
+                    .await?;
+                let mut response = check_record_response(response)?;
+                response.take::<Vec<ReviewRecordRow>>(3)
+            }
+        };
 
-        db.query(DELETE_RECORD_SQL)
-            .bind(("id", "rec-a"))
+        let err = attempt(1).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("REVIEW_DIMENSION_VERSION_CONFLICT"),
+            "{err}"
+        );
+        assert_eq!(record_ids(&db).await, vec!["rec_jd", "rec_pz"]);
+        let mut response = db
+            .query("SELECT VALUE record_write_revision FROM review_tasks:t1")
             .await
-            .expect("删除语句必须能被本仓解析器接受")
-            .check()
-            .expect("删除语句必须执行成功");
-        assert_eq!(record_ids(&db).await, vec!["rec-b".to_string()]);
+            .unwrap();
+        let write_revision: Vec<Option<u64>> = response.take(0).unwrap();
+        assert_eq!(write_revision, vec![None], "任务的写入计数也要回滚");
 
-        // 删不存在的 id 也是 Ok（handler 对此回 200「记录已删除」，与旧端一致）。
-        db.query(DELETE_RECORD_SQL)
-            .bind(("id", "rec-nope"))
+        let rows = attempt(2).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].dimension_document_version, Some(3));
+    }
+
+    /// #446：整条快照修订 CAS 与持久化 RocksDB 并发保存验证。
+    /// 并发验收设置 `AIOS_REVIEW_CAS_ENDPOINT=ws://127.0.0.1:18249` 连向独立 RocksDB SurrealDB 实例。
+    #[tokio::test]
+    async fn record_revision_cas_protects_stale_clients_and_delete_recreate() {
+        let external = std::env::var("AIOS_REVIEW_CAS_ENDPOINT").ok();
+        let test_db_name = format!("probe_{}", uuid::Uuid::new_v4().simple());
+        let db = if let Some(endpoint) = external.as_ref() {
+            assert_eq!(
+                endpoint, "ws://127.0.0.1:18249",
+                "只允许隔离验证端点，禁止使用业务库"
+            );
+            let db = surrealdb::engine::any::connect(endpoint).await.unwrap();
+            db.use_ns("review_revision_probe")
+                .use_db(test_db_name.clone())
+                .await
+                .unwrap();
+            db
+        } else {
+            probe_db("record_revision_cas").await
+        };
+        let second_client = if let Some(endpoint) = external.as_ref() {
+            let client = surrealdb::engine::any::connect(endpoint).await.unwrap();
+            client
+                .use_ns("review_revision_probe")
+                .use_db(test_db_name)
+                .await
+                .unwrap();
+            Some(client)
+        } else {
+            None
+        };
+        seed_guarded_records(&db).await;
+        async fn save(
+            db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+            baseline: Option<&str>,
+            revision: &str,
+            create: bool,
+        ) -> Result<Vec<ReviewRecordRow>, surrealdb::Error> {
+            let body = if create {
+                "CREATE ONLY review_records:rec_a CONTENT {task_id:'t1', form_id:'F-1', current_node:'jd', operator_id:'JH', record_revision:$record_revision} RETURN AFTER"
+            } else {
+                "UPDATE review_records:rec_a MERGE {record_revision:$record_revision, note:$record_revision} WHERE string::trim(record_revision ?? '') = string::trim($record_base_revision ?? '') RETURN AFTER"
+            };
+            let response = db
+                .query(guarded_record_mutation_sql(body))
+                .bind(("id", "rec_a"))
+                .bind(("task_id", "t1"))
+                .bind(("form_id", "F-1"))
+                .bind(("current_node", "jd"))
+                .bind(("operator_id", "JH"))
+                .bind(("expected_status", "submitted"))
+                .bind(("check_record_revision", true))
+                .bind(("record_base_revision", baseline.map(str::to_string)))
+                .bind(("record_revision", revision.to_string()))
+                .await?;
+            check_record_response(response)?.take(3)
+        }
+        // 旧记录无修订标识时允许一次迁移；随后省略基线的旧客户端也不能覆盖它。
+        let saved = save(&db, None, "revision-1", false).await.unwrap();
+        let wire = serde_json::to_value(confirmed_record_with_meta_from_row(
+            saved.into_iter().next().unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(wire["recordRevision"], "revision-1");
+        assert_eq!(wire["currentNode"], "jd");
+        assert_eq!(wire["operatorId"], "JH");
+        assert!(
+            save(&db, None, "stale-client", false)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("REVIEW_RECORD_REVISION_CONFLICT")
+        );
+        save(&db, Some("revision-1"), "revision-2", false)
             .await
-            .expect("执行")
-            .check()
-            .expect("删不存在的记录不报错");
-        assert_eq!(record_ids(&db).await, vec!["rec-b".to_string()]);
+            .unwrap();
+        assert!(
+            save(&db, Some("revision-1"), "old-tab", false)
+                .await
+                .is_err()
+        );
+        guarded_probe(
+            &db,
+            DELETE_RECORD_SQL,
+            "rec_a",
+            "t1",
+            "jd",
+            "JH",
+            "submitted",
+        )
+        .await
+        .unwrap();
+        assert!(
+            save(&db, Some("revision-2"), "resurrect", true)
+                .await
+                .is_err()
+        );
+        save(&db, None, "revision-3", true).await.unwrap();
+        assert!(
+            save(&db, Some("revision-2"), "aba-overwrite", false)
+                .await
+                .is_err()
+        );
+        // 两客户端读取相同基线同时保存：最多一笔提交。
+        let (a, b) = if external.is_some() {
+            tokio::join!(
+                save(&db, Some("revision-3"), "winner-a", false),
+                save(
+                    second_client.as_ref().unwrap(),
+                    Some("revision-3"),
+                    "winner-b",
+                    false
+                )
+            )
+        } else {
+            (
+                save(&db, Some("revision-3"), "winner-a", false).await,
+                save(&db, Some("revision-3"), "winner-b", false).await,
+            )
+        };
+        assert_eq!(
+            usize::from(a.as_ref().is_ok_and(|rows| rows.len() == 1))
+                + usize::from(b.as_ref().is_ok_and(|rows| rows.len() == 1)),
+            1,
+            "a={a:?} b={b:?}"
+        );
+        let mut response = db
+            .query("SELECT * FROM review_records:rec_a")
+            .await
+            .unwrap();
+        let rows: Vec<ReviewRecordRow> = response.take(0).unwrap();
+        let committed_revision = a
+            .as_ref()
+            .ok()
+            .and_then(|rows| rows.first())
+            .and_then(|row| row.record_revision.as_ref())
+            .or_else(|| {
+                b.as_ref()
+                    .ok()
+                    .and_then(|rows| rows.first())
+                    .and_then(|row| row.record_revision.as_ref())
+            });
+        assert_eq!(rows[0].record_revision.as_ref(), committed_revision);
+        assert!([Some("winner-a"), Some("winner-b")].contains(&rows[0].record_revision.as_deref()));
+        assert_eq!(record_ids(&db).await.len(), 3);
+        if external.is_some() {
+            let mut baseline = rows[0].record_revision.clone().unwrap();
+            for round in 0..20 {
+                let next_a = format!("round-{round}-a");
+                let next_b = format!("round-{round}-b");
+                let (a, b) = tokio::join!(
+                    save(&db, Some(&baseline), &next_a, false),
+                    save(
+                        second_client.as_ref().unwrap(),
+                        Some(&baseline),
+                        &next_b,
+                        false
+                    )
+                );
+                assert_eq!(
+                    usize::from(a.as_ref().is_ok_and(|rows| rows.len() == 1))
+                        + usize::from(b.as_ref().is_ok_and(|rows| rows.len() == 1)),
+                    1,
+                    "round={round} a={a:?} b={b:?}"
+                );
+                let mut result = db
+                    .query("SELECT * FROM review_records:rec_a")
+                    .await
+                    .unwrap();
+                let latest: Vec<ReviewRecordRow> = result.take(0).unwrap();
+                baseline = latest[0].record_revision.clone().unwrap();
+                let committed_revision = a
+                    .as_ref()
+                    .ok()
+                    .and_then(|rows| rows.first())
+                    .and_then(|row| row.record_revision.as_ref())
+                    .or_else(|| {
+                        b.as_ref()
+                            .ok()
+                            .and_then(|rows| rows.first())
+                            .and_then(|row| row.record_revision.as_ref())
+                    })
+                    .unwrap();
+                assert_eq!(&baseline, committed_revision);
+                assert!([next_a, next_b].contains(&baseline));
+            }
+        }
     }
 
     /// 保存确认记录走 `CREATE ONLY … RETURN AFTER`，handler 用
@@ -1322,28 +1948,25 @@ mod tests {
         assert_eq!(rows[0].dimension_document_version, Some(1));
     }
 
-    /// `DELETE /api/review/records/clear-task/{task_id}`：`LET $ids = SELECT VALUE id …; DELETE $ids`
-    /// 两端逐字相同，这里钉住它在 2.1.4 fork 下只清该任务的记录。
+    /// `DELETE /api/review/records/clear-task/{task_id}`：只清当前节点本人的记录，保留其他节点和其他任务历史。
     #[tokio::test]
     async fn clear_task_records_sql_only_touches_that_task() {
         let db = probe_db("records_clear").await;
-        db.query(
-            "CREATE type::thing('review_records', 'rec-a') SET task_id = 't1'; \
-             CREATE type::thing('review_records', 'rec-b') SET task_id = 't1'; \
-             CREATE type::thing('review_records', 'rec-c') SET task_id = 't2';",
+        seed_guarded_records(&db).await;
+
+        let removed = guarded_probe(
+            &db,
+            CLEAR_TASK_RECORDS_SQL,
+            "",
+            "t1",
+            "jd",
+            "JH",
+            "submitted",
         )
         .await
-        .expect("seed")
-        .check()
-        .expect("seed ok");
-
-        db.query(CLEAR_TASK_RECORDS_SQL)
-            .bind(("task_id", "t1"))
-            .await
-            .expect("清空语句必须能被本仓解析器接受")
-            .check()
-            .expect("清空语句必须执行成功");
-        assert_eq!(record_ids(&db).await, vec!["rec-c".to_string()]);
+        .expect("清空语句必须能执行成功");
+        assert_eq!(removed.len(), 1);
+        assert_eq!(record_ids(&db).await, vec!["rec_b".to_string(), "rec_c".to_string()]);
     }
 
     #[test]
@@ -1397,30 +2020,54 @@ mod tests {
     #[test]
     fn test_dimension_document_version_plan_covers_create_update_stale_and_legacy_preserve() {
         assert_eq!(
-            plan_dimension_document_version(false, None, true, 0),
+            plan_dimension_document_version(false, None, 0, true, 0),
             Ok(DimensionDocumentVersionPlan::Create { next_version: 1 })
         );
         assert_eq!(
-            plan_dimension_document_version(true, Some(1), true, 1),
+            plan_dimension_document_version(true, Some(1), 1, true, 1),
             Ok(DimensionDocumentVersionPlan::Update {
                 base_version: 1,
                 next_version: 2,
             })
         );
         assert_eq!(
-            plan_dimension_document_version(true, Some(2), true, 1),
+            plan_dimension_document_version(true, Some(2), 2, true, 1),
             Err(DimensionDocumentVersionConflict { latest_version: 2 })
         );
         assert_eq!(
-            plan_dimension_document_version(true, None, true, 0),
+            plan_dimension_document_version(true, None, 0, true, 0),
             Ok(DimensionDocumentVersionPlan::Update {
                 base_version: 0,
                 next_version: 1,
             })
         );
         assert_eq!(
-            plan_dimension_document_version(true, Some(7), false, 0),
+            plan_dimension_document_version(true, Some(7), 9, false, 0),
             Ok(DimensionDocumentVersionPlan::Preserve { version: 7 })
+        );
+    }
+
+    /// #454：下一节点槽位还没有记录时，基线等于单据最新版本就新建；槽位落后于单据时按单据版本判。
+    #[test]
+    fn test_dimension_document_version_plan_follows_form_latest_version() {
+        assert_eq!(
+            plan_dimension_document_version(false, None, 1, true, 1),
+            Ok(DimensionDocumentVersionPlan::Create { next_version: 2 })
+        );
+        assert_eq!(
+            plan_dimension_document_version(false, None, 2, true, 1),
+            Err(DimensionDocumentVersionConflict { latest_version: 2 })
+        );
+        assert_eq!(
+            plan_dimension_document_version(true, Some(1), 3, true, 3),
+            Ok(DimensionDocumentVersionPlan::Update {
+                base_version: 1,
+                next_version: 4,
+            })
+        );
+        assert_eq!(
+            plan_dimension_document_version(true, Some(1), 3, true, 1),
+            Err(DimensionDocumentVersionConflict { latest_version: 3 })
         );
     }
 

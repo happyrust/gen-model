@@ -6,6 +6,10 @@ $statePath = Join-Path $run 'processes.json'
 $surreal = Join-Path $repo 'bin/surreal.exe'
 $service = 'D:/Rust/target/debug/aios-database.exe'
 function Start-Db {
+    # Turn off the server's timed WebSocket response buffer unless the caller set it explicitly.
+    # With it on, every round trip waits one timer tick (about 15.6 ms on Windows).
+    # See docs/model-publish-queue.md.
+    if ([string]::IsNullOrEmpty($env:SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE)) { $env:SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE = '0' }
     $p = Start-Process -FilePath $surreal -ArgumentList @('start','--user','root','--pass','root','--bind','127.0.0.1:18049',('rocksdb:' + ($run -replace '\\','/') + '/store')) -WorkingDirectory $run -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $run 'db.stdout.log') -RedirectStandardError (Join-Path $run 'db.stderr.log')
     return $p.Id
 }

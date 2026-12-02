@@ -38,6 +38,13 @@ pub const DOWN_AFTER: u32 = 3;
 pub const SETTLE: Duration = Duration::from_secs(180);
 /// `/health` 上留最近这么多次回了的探活耗时（每 [`PROBE_EVERY`] 一次，约一小时）。
 const PROBE_TIMES_KEPT: usize = 720;
+/// 回了的探活攒够这么多次（约一分钟）才判库往返慢不慢。
+const SLOW_ROUND_TRIP_AFTER: usize = 12;
+/// 留着的探活里**最快的一次**也到了这么久，就算库往返慢。看最快的一次而不看中位数：库忙的时候
+/// 探活会排在大事务后面，中位数跟着抬高，那不是这里要报的事；而库进程没关 WebSocket 响应缓冲时，
+/// 每一次往返都要多等一个定时器周期（Windows 上约 15.6 ms，Linux 上约 4.5 ms），再闲也快不下来。
+/// 同机的库空查询往返在 0.2 ms 以内（`docs/model-publish-queue.md`「数据库响应延迟」）。
+const SLOW_ROUND_TRIP: Duration = Duration::from_millis(2);
 
 /// 一个时刻。判定与落定只看单调时钟，墙上时钟只给人看。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -377,12 +384,27 @@ fn report_transition(prev: &LinkStatus, next: &LinkStatus, settle: Duration) {
     }
 }
 
+/// 库往返慢，喊一声并说出最常见的原因。只是提醒，不进连接状态的判定。
+fn report_slow_round_trip(fastest: Duration) {
+    let message = format!(
+        "*** 库往返慢：常驻探活攒了约一分钟，最快的一次往返也要 {:.1} ms（同机的库应在 1 ms 以内）。\
+         多半是库进程没关 WebSocket 响应缓冲，每次问库都多等一个定时器周期：给库进程的启动环境加 \
+         SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE=0 再重启库（docs/model-publish-queue.md「数据库响应延迟」）。\
+         库在别的机器上、网络往返本来就这么久的话不用理 ***",
+        fastest.as_secs_f64() * 1000.0
+    );
+    log::warn!("{message}");
+    println!("{message}");
+}
+
 /// 常驻探活的耗时：回了的留最近 [`PROBE_TIMES_KEPT`] 次，没回的只计数。只给人看、不进判定，
 /// 拿它核对 [`PROBE_TIMEOUT`] 与 [`DOWN_AFTER`] 留的余量。
 #[derive(Debug, Default)]
 struct ProbeTimes {
     answered: VecDeque<Duration>,
     missed: u64,
+    /// 「库往返慢」已经喊过了：只喊一次，之后看 `/health` 的 `probe_ms.slow`。
+    slow_reported: bool,
 }
 
 impl ProbeTimes {
@@ -398,7 +420,31 @@ impl ProbeTimes {
         }
     }
 
+    /// 库往返慢不慢：留着的够 [`SLOW_ROUND_TRIP_AFTER`] 次、其中最快的一次也到了 [`SLOW_ROUND_TRIP`]，
+    /// 给出那最快的一次；否则 `None`。
+    fn slow_round_trip(&self) -> Option<Duration> {
+        if self.answered.len() < SLOW_ROUND_TRIP_AFTER {
+            return None;
+        }
+        self.answered
+            .iter()
+            .copied()
+            .min()
+            .filter(|fastest| *fastest >= SLOW_ROUND_TRIP)
+    }
+
+    /// 第一次判成「库往返慢」时给出最快的那一次，之后不再给：日志里只喊一声。
+    fn take_slow_report(&mut self) -> Option<Duration> {
+        if self.slow_reported {
+            return None;
+        }
+        let fastest = self.slow_round_trip()?;
+        self.slow_reported = true;
+        Some(fastest)
+    }
+
     /// 毫秒、一位小数：留着的几次的中位、p99、最大与最近一次；`missed` 从进程起来算。
+    /// `slow` 是「库往返慢」（[`Self::slow_round_trip`]）。
     fn view(&self) -> serde_json::Value {
         let ms = |took: Duration| (took.as_secs_f64() * 10_000.0).round() / 10.0;
         let mut sorted: Vec<Duration> = self.answered.iter().copied().collect();
@@ -414,6 +460,7 @@ impl ProbeTimes {
             "max": sorted.last().copied().map(ms),
             "last": self.answered.back().copied().map(ms),
             "missed": self.missed,
+            "slow": self.slow_round_trip().is_some(),
         })
     }
 }
@@ -424,10 +471,14 @@ async fn run_probe(tx: watch::Sender<LinkStatus>, times: Arc<Mutex<ProbeTimes>>)
     loop {
         ticker.tick().await;
         let probe = probe_once(&SUL_DB, PROBE_TIMEOUT).await;
-        times
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .record(&probe);
+        let slow = {
+            let mut times = times.lock().unwrap_or_else(PoisonError::into_inner);
+            times.record(&probe);
+            times.take_slow_report()
+        };
+        if let Some(fastest) = slow {
+            report_slow_round_trip(fastest);
+        }
         let prev = tx.borrow().clone();
         let next = judge(&prev, &probe, Stamp::now(), DOWN_AFTER);
         report_transition(&prev, &next, SETTLE);
@@ -1015,6 +1066,42 @@ mod tests {
         let view = times.view();
         assert_eq!(view["count"], PROBE_TIMES_KEPT);
         assert_eq!(view["max"], 7.0, "早先那几次已被挤出去");
+    }
+
+    /// 库往返慢看的是留着的探活里最快的一次：库进程没关响应缓冲时每次都多等一个定时器周期，
+    /// 再闲也到不了 2 ms 以内；库只是忙的时候总有几次是快的，不报。攒够次数才判，只喊一次。
+    #[test]
+    fn a_floor_of_two_milliseconds_is_reported_once_as_a_slow_round_trip() {
+        let mut buffered = ProbeTimes::default();
+        for _ in 0..SLOW_ROUND_TRIP_AFTER - 1 {
+            buffered.record(&Ok(Duration::from_micros(15_600)));
+        }
+        assert_eq!(buffered.take_slow_report(), None, "次数不够不判");
+        assert_eq!(buffered.view()["slow"], false);
+        buffered.record(&miss());
+        assert_eq!(buffered.take_slow_report(), None, "没回的不算次数");
+        buffered.record(&Ok(Duration::from_micros(15_400)));
+        assert_eq!(
+            buffered.take_slow_report(),
+            Some(Duration::from_micros(15_400)),
+            "给出的是最快的那一次"
+        );
+        assert_eq!(buffered.take_slow_report(), None, "只喊一次");
+        assert_eq!(buffered.view()["slow"], true);
+        buffered.record(&Ok(Duration::from_micros(120)));
+        assert_eq!(buffered.view()["slow"], false, "有一次快的就不是每次都慢");
+
+        let mut busy = ProbeTimes::default();
+        for round in 0..SLOW_ROUND_TRIP_AFTER * 2 {
+            let took = if round % 4 == 0 { 180 } else { 900_000 };
+            busy.record(&Ok(Duration::from_micros(took)));
+        }
+        assert_eq!(
+            busy.take_slow_report(),
+            None,
+            "库忙时中位数高、最快的一次不高"
+        );
+        assert_eq!(busy.view()["slow"], false);
     }
 
     #[tokio::test(start_paused = true)]

@@ -101,7 +101,12 @@
       "apply": "create/equi_copy_apply.mac",
       "restore": "create/equi_copy_restore.mac",
       "expected_net": "cancelled",
-      "registration": "A02"
+      "registration": "A02",
+      "name_keyed": {
+        "plan_case": "7a 第 1 步",
+        "explicit": "apply 前 → apply 后",
+        "rows": "added 的只有 /AIOS-SUITE-EQ-COPY；复制出来的成员没有名字、不出行，计入 skipped.unnamed；/AIOS-SUITE-8000-Z 那一行 modified（多了一个有名成员）"
+      }
     },
     {
       "id": "A01-bran-copy",
@@ -137,8 +142,15 @@
       "id": "A01-recreate-same",
       "apply": "delete/recreate_same_name_apply.mac",
       "restore": null,
-      "expected_net": "deleted",
-      "registration": "A02"
+      "expected_net": "modified",
+      "registration": "A02",
+      "name_keyed": {
+        "plan_case": 3,
+        "explicit": "apply 前 → apply 后",
+        "rows": "/AIOS-SUITE-BOX-A1 unchanged、renumbered（带旧、新参考号）；/AIOS-SUITE-EQ-A unchanged、不换号",
+        "units": "/AIOS-SUITE-EQ-A unchanged",
+        "delivery": "skip"
+      }
     },
     {
       "id": "A01-child-parent",
@@ -157,14 +169,26 @@
       "apply": "attr/rename_apply.mac",
       "restore": "attr/rename_restore.mac",
       "expected_net": "modified",
-      "registration": "A07"
+      "registration": "A07",
+      "name_keyed": {
+        "plan_case": 1,
+        "explicit": "apply 前 → apply 后",
+        "rows": "/AIOS-SUITE-EQ-B deleted（renamed_to /AIOS-SUITE-EQ-B-RENAMED）、/AIOS-SUITE-EQ-B-RENAMED added（renamed_from /AIOS-SUITE-EQ-B），两行参考号相同",
+        "restore_window": "apply 前 → restore 后：/AIOS-SUITE-EQ-B unchanged、不换号",
+        "delivery": "rename：旧位号删除、新位号新增"
+      }
     },
     {
       "id": "A07-desc",
       "apply": "attr/desc_apply.mac",
       "restore": "attr/desc_restore.mac",
       "expected_net": "modified",
-      "registration": "A07"
+      "registration": "A07",
+      "name_keyed": {
+        "plan_case": "6 的对照组",
+        "explicit": "apply 前 → apply 后",
+        "rows": "改了 DESC 的那一行 modified（DESC 任何时候都算实质，#136）"
+      }
     },
     {
       "id": "A07-owner",

@@ -12,6 +12,107 @@ use crate::surreal_retry::{execute_model_write, execute_surreal_checked};
 /// 图端点查询只拼 record id；256 个仍远低于 ws 消息上限，同时避免大子树产生数百次往返。
 const SUBTREE_QUERY_BATCH: usize = 256;
 
+/// 互不依赖的只读查询在一条连接上同时在飞几条。库端一条连接默认同时处理 24 条请求，这里只占一小半。
+///
+/// 结果一律按发出的顺序收（`buffered`），所以收上来的集合、下一步的分块都与逐条发时一样，
+/// 只是不再一条等一条：7997 最大的 SITE（75,969 个元素）展开子树串行 5.5 s（2026-12-01 实测）。
+const READ_QUERY_CONCURRENCY: usize = 8;
+
+/// 语句到这个数才借写道。少的时候共享连接上几十毫秒就读完，不值得为它占一组写道——进程里第一次借还要现开连接。
+const LANE_READS_AT: usize = 32;
+
+/// 一批互不依赖的只读语句往哪儿发。
+#[derive(Clone, Copy)]
+pub(crate) enum ReadVia<'a> {
+    /// 只在这条连接上发，[`READ_QUERY_CONCURRENCY`] 句同时在飞（单测的一次性实例、调用方指定的库）。
+    Connection(&'a Surreal<Any>),
+    /// 持久层（`SUL_DB`）。语句多（[`LANE_READS_AT`] 句起）而且有写道（`model_write_lanes`）就分到写道上：
+    /// 库端一条连接只用得上一个核，几句挤在共享连接上省的只是往返，库那一头还是一句一句算。
+    /// 7997 最大的 SITE 先删开头那四步只读查询在共享连接上合计约 10 s（2026-12-01 实测）。
+    Durable,
+}
+
+impl<'a> ReadVia<'a> {
+    /// 一句一句读、或者没借写道时用的那条连接。
+    pub(crate) fn connection(self) -> &'a Surreal<Any> {
+        match self {
+            Self::Connection(db) => db,
+            Self::Durable => &SUL_DB,
+        }
+    }
+}
+
+/// 把 `statements` 发出去，回应按发出的顺序逐个交给 `absorb`，每句恰好一次。
+///
+/// 回应没过 `check()`——语句级的错与连接级的错都原样交给 `absorb`，容不容忍由它定。
+/// 走写道时的规矩见 [`read_in_order_on`]。
+pub(crate) async fn read_in_order(
+    via: ReadVia<'_>,
+    statements: Vec<String>,
+    mut absorb: impl FnMut(usize, Result<surrealdb::Response, surrealdb::Error>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let lanes = match via {
+        ReadVia::Durable if statements.len() >= LANE_READS_AT => {
+            crate::fast_model::model_write_lanes::lanes().await
+        }
+        _ => None,
+    };
+    let lane_error =
+        read_in_order_on(via.connection(), lanes.as_deref(), &statements, &mut absorb).await?;
+    if let (Some(lanes), Some(error)) = (&lanes, lane_error) {
+        crate::fast_model::model_write_lanes::retire(lanes, &error);
+        log::warn!("[只读查询] 写道上没读完，剩下的改在共享连接上读了: {error:#}");
+    }
+    Ok(())
+}
+
+/// [`read_in_order`] 的本体：连接与写道由调用方给（单测对一次性实例跑）。
+///
+/// 有写道就按批读（一批 [`WriteLanes::read_batch_len`] 句，读齐才交给 `absorb`）。哪一批没读成，那一批一句都不交，
+/// 从它起改在 `db` 上读——只读的语句重发没有副作用，所以 `absorb` 看到的与全程在 `db` 上读一样。
+/// 回 `Some(错)` = 写道半路出过错，调用方把这一组写道收掉。
+///
+/// [`WriteLanes::read_batch_len`]: crate::fast_model::model_write_lanes::WriteLanes::read_batch_len
+async fn read_in_order_on(
+    db: &Surreal<Any>,
+    lanes: Option<&crate::fast_model::model_write_lanes::WriteLanes>,
+    statements: &[String],
+    absorb: &mut impl FnMut(usize, Result<surrealdb::Response, surrealdb::Error>) -> anyhow::Result<()>,
+) -> anyhow::Result<Option<anyhow::Error>> {
+    use futures::StreamExt as _;
+
+    let mut done = 0;
+    let mut lane_error = None;
+    if let Some(lanes) = lanes {
+        for batch in statements.chunks(lanes.read_batch_len()) {
+            match lanes.read_batch(batch).await {
+                Ok(responses) => {
+                    for response in responses {
+                        absorb(done, Ok(response))?;
+                        done += 1;
+                    }
+                }
+                Err(error) => {
+                    lane_error = Some(error);
+                    break;
+                }
+            }
+        }
+    }
+    // 每句的 future 先攒进 `Vec` 再交给 `buffered`：惰性的 `map(闭包)` 会让调用方那些要 `Send` 的 future
+    // 过不了编译（rust-lang/rust#100013）。
+    let mut pending = Vec::with_capacity(statements.len() - done);
+    for sql in &statements[done..] {
+        pending.push(async move { db.query(sql.as_str()).await });
+    }
+    let mut answered = futures::stream::iter(pending).buffered(READ_QUERY_CONCURRENCY);
+    while let Some(response) = answered.next().await {
+        absorb(done, response)?;
+        done += 1;
+    }
+    Ok(lane_error)
+}
+
 pub(crate) fn pe_thing_to_refno(value: Thing) -> anyhow::Result<RefnoEnum> {
     let raw = value.to_string();
     let refno = RefnoEnum::from(value);
@@ -19,42 +120,170 @@ pub(crate) fn pe_thing_to_refno(value: Thing) -> anyhow::Result<RefnoEnum> {
     Ok(refno)
 }
 
+/// `refnos` 各自的整棵 `pe` 子树（含自己）的并集，在当前读库上取。
 pub(crate) async fn collect_pe_subtree_refnos(
     refnos: &[RefnoEnum],
 ) -> anyhow::Result<HashSet<RefnoEnum>> {
-    collect_pe_subtree_refnos_from(&aios_core::SUL_DB.clone(), refnos).await
+    let db = aios_core::SUL_DB.clone();
+    collect_pe_subtree_refnos_via(ReadVia::Connection(&db), refnos, no_data_batch_running()).await
 }
 
+/// [`collect_pe_subtree_refnos`]，读的是 `db`。
 pub(crate) async fn collect_pe_subtree_refnos_from(
     db: &Surreal<Any>,
     refnos: &[RefnoEnum],
 ) -> anyhow::Result<HashSet<RefnoEnum>> {
-    let mut all: HashSet<RefnoEnum> = refnos.iter().copied().collect();
-    let mut frontier = refnos.to_vec();
+    collect_pe_subtree_refnos_via(ReadVia::Connection(db), refnos, true).await
+}
 
+/// [`collect_pe_subtree_refnos`] 的持久层大批量版：一层的块多时分到写道上读（[`ReadVia::Durable`]）。
+/// 页面上对一个范围删模型、生成模型开头展开整棵子树用它。
+pub(crate) async fn collect_pe_subtree_refnos_durable(
+    refnos: &[RefnoEnum],
+) -> anyhow::Result<HashSet<RefnoEnum>> {
+    collect_pe_subtree_refnos_via(ReadVia::Durable, refnos, no_data_batch_running()).await
+}
+
+/// 本进程此刻没有数据批次任务在跑。有的话它一落写入标记，层级索引就不能用了（`tree_idx::ready_on`）；一个窗口里的
+/// 清理要取成百上千次子树，不为每一次去库里问一趟这个答案。任务起跑到落标记之间索引其实还能用，这一小段也照
+/// 沿边走算，只是少走几次快路。这里只是省事：索引用得对不对由 `ready_on` 管，不靠这一句。
+fn no_data_batch_running() -> bool {
+    !crate::data_interface::task_registry::TaskRegistry::global().has_running_data_batch()
+}
+
+/// 取子树的本体。`ask_index` 时根先问层级索引（[`subtrees_by_index_into`]），索引答不了的照旧沿 `pe_owner`
+/// 按层走。库里的层级自洽时两条路给出的是同一批元素，不自洽的一种情形见 [`subtrees_by_index_into`]。
+/// 查询往哪儿发由 `via` 定，问索引用的是它的那条共享连接。
+async fn collect_pe_subtree_refnos_via(
+    via: ReadVia<'_>,
+    refnos: &[RefnoEnum],
+    ask_index: bool,
+) -> anyhow::Result<HashSet<RefnoEnum>> {
+    let mut all: HashSet<RefnoEnum> = refnos.iter().copied().collect();
+    let by_edges = if ask_index {
+        subtrees_by_index_into(via.connection(), refnos, &mut all).await
+    } else {
+        refnos.to_vec()
+    };
+    crate::bench_probe::note(|| {
+        format!(
+            "collect_pe_subtree roots={} by_index={} by_edges={} ask_index={ask_index}",
+            refnos.len(),
+            refnos.len() - by_edges.len(),
+            by_edges.len()
+        )
+    });
+    walk_pe_owner_edges_via(via, by_edges, &mut all).await?;
+    Ok(all)
+}
+
+/// [`collect_pe_subtree_refnos_from`] 只沿 `pe_owner` 按层走、不问层级索引的那一版。给索引对拍用
+/// （`/api/v1/dbnums/{dbnum}/tree-index?root=`：拿它和索引取到的比），别的调用方不要用它。
+pub(crate) async fn collect_pe_subtree_refnos_by_edges_from(
+    db: &Surreal<Any>,
+    refnos: &[RefnoEnum],
+) -> anyhow::Result<HashSet<RefnoEnum>> {
+    collect_pe_subtree_refnos_via(ReadVia::Connection(db), refnos, false).await
+}
+
+/// 一次调用里最多替几个根问层级索引。问一个根要读一遍索引状态、沿属主链读几行算出它的键、再读一段主键区间；
+/// 根成百上千时（范围删除里的已删成员，它们是墓碑行，索引里本来就没有）不如直接沿边走。
+const INDEX_SUBTREE_ROOTS: usize = 8;
+
+/// 取子树要不要先问层级索引（`tree_idx`，ADR-114）。缺省开；环境变量 `AIOS_TREE_IDX_READ=0` 退回一律沿 `pe_owner` 走。
+/// 库里的层级自洽时两条路给出的是同一批元素（`subtrees_come_from_the_index_when_it_is_usable_and_from_the_edges_otherwise`
+/// + 真库对拍），开关只为两件事：在同一个二进制上量前后差；出了意外不必重编就能退回。进程启动后读一次。
+fn index_reads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| index_reads_from(std::env::var("AIOS_TREE_IDX_READ").ok().as_deref()))
+}
+
+/// 开关的取值规则：只有明写 `0` / `false` / `off` / `no` 才关，没设、空白、认不出的值都按开。
+fn index_reads_from(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|raw| raw.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+/// 能走层级索引的根，把它的整棵子树并进 `all`；回剩下要沿 `pe_owner` 走的根。
+///
+/// 一个根走索引的条件：它是当前版本的 refno；全部设计库的索引都对齐了（`tree_idx::ready_on`）；索引里有它
+/// （墓碑行没有）；读的前后索引没动过。都满足时它的子树是一段主键区间：7997 最大的 SITE 75,969 个元素，
+/// 删模型时收子树这一步 0.36–0.38 s，沿边走约 1.8 s（2026-12-02 实测，同一个程序关、开这条路各起两次实例，
+/// 取的是进程里第二遍的数；第一遍沿边走还要加上第一次借写道开连接的时间）。
+/// 索引是按元素行上的 `owner` 列对账出来的，沿边走看的是 `pe_owner` 边表。这两样一致时取到的元素与沿边走相同，
+/// 对拍见 `tree_idx::check_dbnum_on` 与 `tree_index_api`。
+///
+/// 已知的一种不一致：属主已删、自己没删的元素。属主落墓碑时它名下的成员边被拆掉，沿边走到不了这个元素；
+/// 索引仍把它排在属主的祖先名下（`tree_idx::index_rows`：墓碑行不建行，但照样占一段），走索引会多收到它。
+/// 数据窗口按两个会话的索引差分逐条判删，属主删了成员各自也有删除记录，不该留下这样的元素；
+/// 真出现了，对拍接口的 `only_index` 报得出来。
+///
+/// 读索引出错不让取子树失败：记一条警告，这个根交回沿边走。库真连不上的话，沿边走那一步自己会报。
+async fn subtrees_by_index_into(
+    db: &Surreal<Any>,
+    refnos: &[RefnoEnum],
+    all: &mut HashSet<RefnoEnum>,
+) -> Vec<RefnoEnum> {
+    if !index_reads() || refnos.len() > INDEX_SUBTREE_ROOTS {
+        return refnos.to_vec();
+    }
+    let mut by_edges = Vec::new();
+    for root in refnos {
+        if !(root.is_valid() && root.is_latest()) {
+            by_edges.push(*root);
+            continue;
+        }
+        match super::tree_idx::subtree_on(db, root.refno()).await {
+            Ok(Some(subtree)) => all.extend(subtree.into_iter().map(RefnoEnum::from)),
+            Ok(None) => by_edges.push(*root),
+            Err(error) => {
+                log::warn!("[tree_idx] 按索引取 {root} 的子树出错，改沿 pe_owner 走: {error:#}");
+                by_edges.push(*root);
+            }
+        }
+    }
+    by_edges
+}
+
+/// 从 `frontier` 起沿 `pe_owner` 按层往下走，走到的都并进 `all`；已经在 `all` 里的不再往下展开。
+async fn walk_pe_owner_edges_via(
+    via: ReadVia<'_>,
+    mut frontier: Vec<RefnoEnum>,
+    all: &mut HashSet<RefnoEnum>,
+) -> anyhow::Result<()> {
     while !frontier.is_empty() {
         let mut next = Vec::new();
-        for chunk in frontier.chunks(SUBTREE_QUERY_BATCH) {
-            let pe_keys = chunk
-                .iter()
-                .map(|r| r.to_pe_key())
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!(
-                "array::distinct(array::flatten(SELECT VALUE <-pe_owner.in FROM [{pe_keys}]));"
-            );
-            let mut response = db.query(&sql).await?.check()?;
+        // 同一层的各块互不依赖：一起发出去，按发出的顺序收（见 `read_in_order`）。
+        let statements = frontier
+            .chunks(SUBTREE_QUERY_BATCH)
+            .map(|chunk| {
+                let pe_keys = chunk
+                    .iter()
+                    .map(|r| r.to_pe_key())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(
+                    "array::distinct(array::flatten(SELECT VALUE <-pe_owner.in FROM [{pe_keys}]));"
+                )
+            })
+            .collect::<Vec<_>>();
+        read_in_order(via, statements, |_, response| {
+            let mut response = response?.check()?;
             for value in response.take::<Vec<Thing>>(0)? {
                 let refno = pe_thing_to_refno(value)?;
                 if all.insert(refno) {
                     next.push(refno);
                 }
             }
-        }
+            Ok(())
+        })
+        .await?;
         frontier = next;
     }
 
-    Ok(all)
+    Ok(())
 }
 
 pub(crate) async fn collect_pe_ancestor_refnos_from(
@@ -103,29 +332,54 @@ pub(crate) async fn deleted_geometry_members_under_on(
     db: &Surreal<Any>,
     nodes: &[RefnoEnum],
 ) -> anyhow::Result<Vec<RefnoEnum>> {
+    deleted_geometry_members_under_via(ReadVia::Connection(db), nodes).await
+}
+
+/// [`deleted_geometry_members_under_on`]，查询往哪儿发由 `via` 定：范围删除一次问上千个根，走 [`ReadVia::Durable`]。
+pub(crate) async fn deleted_geometry_members_under_via(
+    via: ReadVia<'_>,
+    nodes: &[RefnoEnum],
+) -> anyhow::Result<Vec<RefnoEnum>> {
     let mut queried = HashSet::new();
+    let distinct = nodes
+        .iter()
+        .copied()
+        .filter(|node| queried.insert(*node))
+        .collect::<Vec<_>>();
+    // 一条查询问一组节点，各条互不依赖：一起发出去，按发出的顺序收（见 `read_in_order`）。
+    let statements = distinct
+        .chunks(DELETED_MEMBERS_QUERY_NODES)
+        .map(deleted_geometry_members_sql)
+        .collect::<Vec<_>>();
     let mut members = HashSet::new();
-    for &node in nodes {
-        if !queried.insert(node) {
-            continue;
-        }
-        let mut response = db
-            .query(deleted_geometry_members_sql(node))
-            .await?
-            .check()?;
+    read_in_order(via, statements, |_, response| {
+        let mut response = response?.check()?;
         for thing in response.take::<Vec<Thing>>(1)? {
             members.insert(pe_thing_to_refno(thing)?);
         }
-    }
+        Ok(())
+    })
+    .await?;
     Ok(members.into_iter().collect())
 }
 
-fn deleted_geometry_members_sql(node: RefnoEnum) -> String {
-    let packed = node.refno().0;
+/// 找已删成员一条查询问几个节点。一个范围删除要问上千个根，一根一条就是上千次往返：7997 最大的 SITE
+/// 1850 个节点 1.5 s（2026-12-01 实测，已经分到写道上）。
+const DELETED_MEMBERS_QUERY_NODES: usize = 32;
+
+/// 一组节点名下几何行的来源里已经删掉的那些。`anc CONTAINSANY […]` 选出来的是逐个 `anc CONTAINS` 的并集
+/// （同样走 `idx_*_anc`，与整片删、`increment_pipeline` 的搬家维护同一种写法）；调用方本来就把各个节点的
+/// 答案并在一起，所以几个节点合成一条问，收上来的集合不变。
+fn deleted_geometry_members_sql(nodes: &[RefnoEnum]) -> String {
+    let packed = nodes
+        .iter()
+        .map(|node| node.refno().0.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
         "LET $members = array::union(\
-         (SELECT VALUE in FROM inst_relate WHERE anc CONTAINS {packed}), \
-         (SELECT VALUE in FROM tubi_relate WHERE anc CONTAINS {packed}));\n\
+         (SELECT VALUE in FROM inst_relate WHERE anc CONTAINSANY [{packed}]), \
+         (SELECT VALUE in FROM tubi_relate WHERE anc CONTAINSANY [{packed}]));\n\
          SELECT VALUE id FROM $members WHERE deleted = true;"
     )
 }
@@ -208,7 +462,9 @@ pub async fn delete_inst_relate_cascade(
         "delete chunk_size must be greater than zero"
     );
 
-    for chunk in refnos.chunks(chunk_size) {
+    let started = std::time::Instant::now();
+    let total_chunks = refnos.len().div_ceil(chunk_size);
+    for (done, chunk) in refnos.chunks(chunk_size).enumerate() {
         let mut delete_sql_vec = vec![];
 
         for refno in chunk {
@@ -218,7 +474,19 @@ pub async fn delete_inst_relate_cascade(
             ));
         }
         if !delete_sql_vec.is_empty() {
+            let _probe = crate::bench_probe::span("relate.cascade.batch");
             execute_surreal_checked(&delete_sql_vec.join("\n"), "delete model relations").await?;
+        }
+        // 每 10 批报一次进度。
+        if (done + 1) % 10 == 0 {
+            crate::bench_probe::note(|| {
+                format!(
+                    "cascade progress {}/{} batches elapsed_ms={}",
+                    done + 1,
+                    total_chunks,
+                    started.elapsed().as_millis()
+                )
+            });
         }
     }
 
@@ -250,13 +518,123 @@ pub async fn delete_inst_relate_subtree(
 
     // 自身 + 全部后代（沿 pe_owner 向下），刻意不加 `!in.deleted`：
     // 我们要清理的正是已软删节点。
+    let collect_probe = crate::bench_probe::stage("relate.collect_pe_subtree");
     let all = collect_pe_subtree_refnos(refnos)
         .await
         .map_err(|e| anyhow!("collect deleted PE subtree failed: {e}"))?;
+    drop(collect_probe);
 
-    let all_vec: Vec<RefnoEnum> = all.into_iter().collect();
-    delete_inst_relate_cascade(&all_vec, chunk_size).await?;
-    delete_room_membership(&all_vec, chunk_size).await
+    crate::bench_probe::note(|| {
+        format!(
+            "delete_inst_relate_subtree seeds={} elements={} chunk_size={chunk_size}",
+            refnos.len(),
+            all.len()
+        )
+    });
+    delete_inst_relate_elements(all.into_iter().collect(), chunk_size).await
+}
+
+/// [`delete_inst_relate_subtree`] 的后一半：`elements` 是**已经展开好**的构件名单（自身 + 后代），
+/// 级联删它们的几何行，再清房间归属与空间树。
+///
+/// 调用方手里已经有这份名单时直接进这里，不再沿 `pe_owner` 重收一遍：`AiosDBManager::delete_model_subtree`
+/// 解生成根之前就把请求节点的子树收过了，7997 最大的 SITE 重收一遍是 5.6 s（2026-12-01 实测）。
+///
+/// 级联删除只发给**有东西可删**的构件（[`cascade_delete_targets`]）：按整根删几何的墓碑先走过一遍之后，
+/// 名单里绝大多数构件既没有 `inst_relate` 行也没有管身出边，对它们发那笔事务是空操作，一样要付一笔事务的钱
+/// （同一个 SITE：75,969 笔空事务 10.8 s）。房间归属照旧按整份名单清——房间边不随几何行走，
+/// 没有几何行的构件也可能还挂着边。
+pub(crate) async fn delete_inst_relate_elements(
+    elements: Vec<RefnoEnum>,
+    chunk_size: usize,
+) -> anyhow::Result<()> {
+    if elements.is_empty() {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        chunk_size > 0,
+        "delete chunk_size must be greater than zero"
+    );
+    let cascade_probe = crate::bench_probe::stage("relate.cascade");
+    // 问的与删的是同一个库：级联删除（`execute_surreal_checked`）直写 `SUL_DB`，构件多时这一问分到写道上，
+    // 写道连的也是它。
+    let targets = cascade_delete_targets(ReadVia::Durable, &elements).await?;
+    crate::bench_probe::note(|| {
+        format!(
+            "delete_inst_relate_elements elements={} cascade_targets={} chunk_size={chunk_size}",
+            elements.len(),
+            targets.len()
+        )
+    });
+    delete_inst_relate_cascade(&targets, chunk_size).await?;
+    drop(cascade_probe);
+    let _room_probe = crate::bench_probe::stage("relate.room_membership");
+    delete_room_membership(&elements, chunk_size).await
+}
+
+/// `refnos` 里 [`render_cascade_delete`] **有东西可删**的那些，保持传入的顺序。
+///
+/// 那笔事务只动两样东西：这个构件自己的 `inst_relate` 行（连带按引用计数回收 `inst_info`），和它名下的
+/// `tubi_relate` 出边。两样都没有，事务从头到尾是空操作——所以先问一遍「行在不在、出边有没有」，
+/// 只对答「有」的发事务，结果与逐个都发完全一样。
+///
+/// 问法与删法用同一套寻址：行按 record id 点名（`record::exists`），出边用的是删的那句的同一个目标
+/// `pe:⟨…⟩->tubi_relate`——它看得见哪些边，这里就看得见哪些边（`pe` 行自己在不在都一样）。
+/// 一块 256 个、整块一条 `RETURN [...]`，答案与提问一一对应；条数对不上就报错，不猜。
+async fn cascade_delete_targets(
+    via: ReadVia<'_>,
+    refnos: &[RefnoEnum],
+) -> anyhow::Result<Vec<RefnoEnum>> {
+    let statements = refnos
+        .chunks(SUBTREE_QUERY_BATCH)
+        .map(render_cascade_target_probe)
+        .collect::<Vec<_>>();
+    let mut targets = Vec::new();
+    let mut chunks = refnos.chunks(SUBTREE_QUERY_BATCH);
+    read_in_order(via, statements, |_, response| {
+        let chunk = chunks.next().expect("一块提问对应一块答案");
+        let mut response = response
+            .map_err(|error| anyhow!("查询待清模型关系失败: {error}"))?
+            .check()
+            .map_err(|error| anyhow!("查询待清模型关系语句失败: {error}"))?;
+        let present = response
+            .take::<Vec<bool>>(0)
+            .map_err(|error| anyhow!("解析待清模型关系失败: {error}"))?;
+        anyhow::ensure!(
+            present.len() == chunk.len(),
+            "待清模型关系的答案条数对不上：问了 {} 个，答了 {} 个",
+            chunk.len(),
+            present.len()
+        );
+        targets.extend(
+            chunk
+                .iter()
+                .zip(present)
+                .filter_map(|(refno, present)| present.then_some(*refno)),
+        );
+        Ok(())
+    })
+    .await?;
+    Ok(targets)
+}
+
+/// 一块构件各问一句「级联删除有没有东西可删」，答案是与 `refnos` 等长、同序的布尔数组。
+///
+/// 出边要包成子查询：`pe:⟨…⟩->tubi_relate` 单独出现在表达式里是一个「边目标」而不是数组，
+/// 只有放在 `FROM` / `DELETE` 后面才展开（`array::len(pe:⟨…⟩->tubi_relate)` 报参数类型错）。
+fn render_cascade_target_probe(refnos: &[RefnoEnum]) -> String {
+    let probes = refnos
+        .iter()
+        .map(|refno| {
+            format!(
+                "record::exists({}) OR array::len((SELECT VALUE id FROM {}->tubi_relate LIMIT 1)) > 0",
+                refno.to_inst_relate_key(),
+                refno.to_pe_key()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("RETURN [{probes}];")
 }
 
 /// 这些 refno 里，当前**确实还有** `inst_relate` 行的那些。
@@ -411,10 +789,104 @@ fn render_room_membership_delete_transaction(pe_keys: &[String]) -> String {
 /// 「先删旧几何再写新几何」，而那条路径上元素还活着，房间边不该被动。两段各自幂等，
 /// 中间崩了 `DeleteCleanup` 任务会重试，从头再走一遍即可收敛。
 ///
-/// 窗口外分支按块走「锁下探测 → 边删除与 epoch bump 同事务 → 摘树 → 标脏」
+/// 构件多（不止一块）而且有写道（`model_write_lanes`，ADR-111）就按片并发删边
+/// （[`delete_room_membership_on_lanes`]）。只有一块、没开写道、或者写道上没删完，就在共享连接上按块删
+/// （[`delete_room_membership_in_transactions`]），与原来一样——增量窗口的删除清理、重生成收尾一次只有几个构件，
+/// 走的都是这条。两条路都幂等：写道上做到一半再按块从头走一遍，已经删掉的边只是再删一遍空集。
+async fn delete_room_membership(refnos: &[RefnoEnum], chunk_size: usize) -> anyhow::Result<()> {
+    if refnos.len() > chunk_size
+        && let Some(lanes) = crate::fast_model::model_write_lanes::lanes().await
+    {
+        match delete_room_membership_on_lanes(refnos, chunk_size, &lanes).await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                crate::fast_model::model_write_lanes::retire(&lanes, &error);
+                log::warn!("[房间归属] 写道上没删完，改在共享连接上按块删: {error:#}");
+            }
+        }
+    }
+    delete_room_membership_in_transactions(refnos, chunk_size).await
+}
+
+/// 按片并发删房间边（ADR-111）：一片是「写道数 × `chunk_size`」个构件，片内每块一句、分到各条写道上同时跑。
+/// 次序是「锁下探测 → epoch bump 先提交 → 片内各块并发删边 → 摘树 → 标脏」。
+///
+/// 现在的删法对每个构件做 4 次图端点扫描（两张边表、两个方向），一块 300 个就是 1200 次，放在一笔事务里
+/// 只能一条一条来：7997 最大的 SITE（75,969 个构件，其中 29,725 个带边、共 75,604 条）254 块串行 15.1 s
+/// （2026-12-01 实测）。块与块之间的构件不重叠，分到几条连接上各删各的就不用排队。
+///
+/// **bump 先于边删除提交，不与它们同一个事务。** 要守住的是「树被摘过、而库侧版本号没动」这一种错位
+/// （见 [`render_room_membership_delete_transaction`] 的说明：少 bump 一次，「摘完树、落盘前崩溃」的重启会按
+/// 指纹相等复用一棵还留着被删构件的树），所以 bump 必须先于摘树提交；它与边删除是否同一笔并不要紧——
+/// bump 提交了而边没删完（库报错、进程死），至多让下次启动多做一次指针重建，清理任务重试时再走一遍。
+/// 整片攥着空间串行锁与树写锁，快照落盘进不到「bump 之后、摘树之前」来。同一笔的代价是并发不了。
+///
+/// 一片的持锁时长与原来一块一把锁同一量级（8 条写道、每块 300 个构件，一片约 0.1 s）。
+async fn delete_room_membership_on_lanes(
+    refnos: &[RefnoEnum],
+    chunk_size: usize,
+    lanes: &crate::fast_model::model_write_lanes::WriteLanes,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        chunk_size > 0,
+        "delete chunk_size must be greater than zero"
+    );
+    for slice in refnos.chunks(chunk_size.saturating_mul(lanes.width().max(1))) {
+        let stale: HashSet<aios_core::RefU64> = slice.iter().map(RefnoEnum::refno).collect();
+
+        // 锁序与探测的纪律同按块那条路：SPATIAL_STATE_SERIAL → GLOBAL_AABB_TREE，写锁跨「探测 → 提交 → 摘除」。
+        let lock_probe = crate::bench_probe::span("relate.room.lock_wait");
+        let _serial = crate::fast_model::spatial_state::lock_spatial_serial().await;
+        let mut tree = GLOBAL_AABB_TREE.write().await;
+        drop(lock_probe);
+        let scan_probe = crate::bench_probe::span("relate.room.tree_scan");
+        let present = tree.iter().any(|bbox| stale.contains(&bbox.refno));
+        drop(scan_probe);
+        if present {
+            // 树上本来就没有这些条目时不 bump：删边不改变「树应有内容」，不作废别人的树文件。
+            // bump 也走写道：共享连接上此刻可能正排着写后台的大事务，排在它后面就是攥着两把锁干等。
+            let _probe = crate::bench_probe::span("relate.room.epoch_bump");
+            lanes
+                .run_all(
+                    vec![crate::fast_model::aabb_tree::render_spatial_epoch_bump()],
+                    "bump spatial epoch before deleting room membership",
+                )
+                .await?;
+        }
+        let query_probe = crate::bench_probe::span("relate.room.edge_delete");
+        let statements = slice
+            .chunks(chunk_size)
+            .map(|chunk| {
+                let pe_keys = chunk.iter().map(RefnoEnum::to_pe_key).collect::<Vec<_>>();
+                render_room_membership_delete(&pe_keys)
+            })
+            .collect::<Vec<_>>();
+        lanes.run_all(statements, "delete room membership").await?;
+        drop(query_probe);
+        if present {
+            // 崩溃窗口 ①（direct 删除侧，一致性闭环方案 §8）：库侧都已提交
+            // （epoch 已 bump）、树未摘除——重启判据必然认出失配并重建。
+            crate::fast_model::spatial_state::failpoint("spatial_direct_after_db_commit");
+        }
+        let _remove_probe = crate::bench_probe::span("relate.room.tree_remove");
+        if tree.remove_by_refnos(&stale) > 0 {
+            // 摘除同样是「内存树相对项目树文件的未持久化变更」：不标脏的话，
+            // 重启读回旧文件，被删构件会重新以候选身份出现在房间重算里。
+            crate::fast_model::aabb_tree::mark_aabb_tree_dirty();
+        }
+    }
+    Ok(())
+}
+
+/// 在共享连接上按块删房间边：没开写道时的路，也是写道上出错之后的退路。
+///
+/// 按块走「锁下探测 → 边删除与 epoch bump 同事务 → 摘树 → 标脏」
 /// （见 [`render_room_membership_delete_transaction`]）：直写路径的变更必须在库里留下
 /// 痕迹，崩溃后启动判据才认得出「树文件之后还有过空间提交」。
-async fn delete_room_membership(refnos: &[RefnoEnum], chunk_size: usize) -> anyhow::Result<()> {
+async fn delete_room_membership_in_transactions(
+    refnos: &[RefnoEnum],
+    chunk_size: usize,
+) -> anyhow::Result<()> {
     // 树上留着已删元素的包围盒，`locate_intersecting_bounds` 会继续把它当候选返回，
     // 于是重算时一个已经不存在的构件仍会被算进某间房（缺陷 D4）。
     // ADR-056 P1：暂存窗口退役，「窗口内不动树、摘除意图寄存到尾事务」那一臂随之消失，
@@ -428,9 +900,18 @@ async fn delete_room_membership(refnos: &[RefnoEnum], chunk_size: usize) -> anyh
         // 写锁跨「探测 → 提交 → 摘除」：探测放在锁下，「要不要 bump」与「树到底动
         // 没动」才由同一个快照裁决，不会出现 bump 了却无人落盘追平（白白触发下次
         // 重建）、或动了树却没 bump（回到静默漂移）的错位。
+        let lock_probe = crate::bench_probe::span("relate.room.lock_wait");
         let _serial = crate::fast_model::spatial_state::lock_spatial_serial().await;
         let mut tree = GLOBAL_AABB_TREE.write().await;
+        drop(lock_probe);
+        let scan_probe = crate::bench_probe::span("relate.room.tree_scan");
         let present = tree.iter().any(|bbox| stale.contains(&bbox.refno));
+        drop(scan_probe);
+        let query_probe = crate::bench_probe::span(if present {
+            "relate.room.query_with_epoch"
+        } else {
+            "relate.room.query_plain"
+        });
         if present {
             execute_surreal_checked(
                 &render_room_membership_delete_transaction(&pe_keys),
@@ -448,6 +929,8 @@ async fn delete_room_membership(refnos: &[RefnoEnum], chunk_size: usize) -> anyh
             )
             .await?;
         }
+        drop(query_probe);
+        let _remove_probe = crate::bench_probe::span("relate.room.tree_remove");
         if tree.remove_by_refnos(&stale) > 0 {
             // 摘除同样是「内存树相对项目树文件的未持久化变更」：不标脏的话，
             // 重启读回旧文件，被删构件会重新以候选身份出现在房间重算里。
@@ -490,6 +973,153 @@ mod tests {
             .expect("mem:// 需要 kv-mem feature");
         db.use_ns("helper").use_db("delete").await.unwrap();
         db
+    }
+
+    #[test]
+    fn index_reads_are_on_unless_switched_off_in_so_many_words() {
+        for raw in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("1"),
+            Some("on"),
+            Some("yes"),
+        ] {
+            assert!(index_reads_from(raw), "{raw:?}");
+        }
+        for raw in ["0", "false", "OFF", " no "] {
+            assert!(!index_reads_from(Some(raw)), "{raw:?}");
+        }
+    }
+
+    /// 取子树：层级索引能用就走索引，不能用（还没建、有任务在写、根是墓碑行、根太多）就沿 `pe_owner` 走。
+    /// 库里故意少建一条边：沿边走到不了 `equi`，走索引到得了，从结果就看得出走的是哪条路。
+    /// 属主已删、自己没删的 `kept` 也是这样：沿边走到不了它，索引把它排在属主的祖先名下。
+    #[tokio::test]
+    async fn subtrees_come_from_the_index_when_it_is_usable_and_from_the_edges_otherwise() {
+        use crate::data_interface::tree_idx::{self, Reconciled};
+        use crate::data_interface::write_state::{self, WriteIntent};
+        use aios_core::RefU64;
+
+        const DB: u32 = 7997;
+        let at = |ref1: u32| RefU64::from_two_nums(DB | (1 << 13), ref1);
+        let (world, site, zone) = (at(0), at(10), at(20));
+        let (equi, pipe, gone) = (at(30), at(40), at(50));
+        let kept = at(60);
+        let row = |refno: RefU64, owner: Option<RefU64>, noun: &str, deleted: bool| {
+            format!(
+                "CREATE {} SET dbnum = {DB}, noun = '{noun}', owner = {}, deleted = {deleted};",
+                refno.to_pe_key(),
+                owner.map_or_else(|| "NONE".to_owned(), |owner| owner.to_pe_key()),
+            )
+        };
+        let edge = |owner: RefU64, slot: usize, child: RefU64| {
+            format!(
+                "INSERT RELATION INTO pe_owner [{{ id: pe_owner:[{owner}, {slot}], in: {child}, out: {owner} }}];",
+                owner = owner.to_pe_key(),
+                child = child.to_pe_key(),
+            )
+        };
+        let db = mem_db().await;
+        let run = |sql: String| {
+            let db = db.clone();
+            async move {
+                db.query(sql).await.unwrap().check().unwrap();
+            }
+        };
+        run([
+            row(world, None, "WORL", false),
+            row(site, Some(world), "SITE", false),
+            row(zone, Some(site), "ZONE", false),
+            row(equi, Some(zone), "EQUI", false),
+            row(pipe, Some(site), "PIPE", false),
+            // 墓碑行：它在属主名下的边入库时已经拆掉，索引里也没有它。
+            row(gone, Some(site), "ZONE", true),
+            // 属主删了、自己没删：挂在属主名下的边随属主的墓碑拆掉了，行上的 `owner` 还指着属主。
+            row(kept, Some(gone), "EQUI", false),
+            edge(world, 0, site),
+            edge(site, 0, zone),
+            edge(site, 1, pipe),
+            format!(
+                "UPSERT dbnum_watermark:{DB} SET dbnum = {DB}, db_type = 'DESI', \
+                 applied_sesno = 5, sesno = 5;"
+            ),
+        ]
+        .join("\n"))
+        .await;
+        let set = |refnos: &[RefU64]| {
+            refnos
+                .iter()
+                .copied()
+                .map(RefnoEnum::from)
+                .collect::<HashSet<_>>()
+        };
+        let under_site = [RefnoEnum::from(site)];
+        let by_edges = set(&[site, zone, pipe]);
+        let by_index = set(&[site, zone, equi, pipe, kept]);
+
+        // 索引还没建。
+        assert_eq!(
+            collect_pe_subtree_refnos_from(&db, &under_site)
+                .await
+                .unwrap(),
+            by_edges
+        );
+
+        // 建好之后走索引；给对拍用的那一版照旧只沿边走。
+        assert!(matches!(
+            tree_idx::reconcile_dbnum_on(&db, DB).await.unwrap(),
+            Reconciled::Done(_)
+        ));
+        assert_eq!(
+            collect_pe_subtree_refnos_from(&db, &under_site)
+                .await
+                .unwrap(),
+            by_index
+        );
+        assert_eq!(
+            collect_pe_subtree_refnos_by_edges_from(&db, &under_site)
+                .await
+                .unwrap(),
+            by_edges
+        );
+
+        // 两个根各走各的：一个在索引里；一个是墓碑行，索引里没有，沿边走只有它自己。
+        assert_eq!(
+            collect_pe_subtree_refnos_from(&db, &[RefnoEnum::from(zone), RefnoEnum::from(gone)])
+                .await
+                .unwrap(),
+            set(&[zone, equi, gone])
+        );
+
+        // 根多过上限：一个都不问索引。
+        let many = vec![RefnoEnum::from(site); INDEX_SUBTREE_ROOTS + 1];
+        assert_eq!(
+            collect_pe_subtree_refnos_from(&db, &many).await.unwrap(),
+            by_edges
+        );
+
+        // 有任务在写这个库：沿边走。写完又走索引。
+        run(write_state::render_mark_writing(
+            DB,
+            5,
+            5,
+            WriteIntent::ModelOnly,
+        ))
+        .await;
+        assert_eq!(
+            collect_pe_subtree_refnos_from(&db, &under_site)
+                .await
+                .unwrap(),
+            by_edges
+        );
+        run(write_state::render_mark_finished(DB)).await;
+        assert_eq!(
+            collect_pe_subtree_refnos_from(&db, &under_site)
+                .await
+                .unwrap(),
+            by_index
+        );
     }
 
     /// 父件连同子件一起删之后的落库形态：子件的 `pe_owner` 边已被墓碑拆掉，几何行和
@@ -591,10 +1221,10 @@ mod tests {
             sorted(vec![RefnoEnum::from(moved), RefnoEnum::from(elsewhere)])
         );
 
-        let sql = deleted_geometry_members_sql(node);
+        let sql = deleted_geometry_members_sql(&[node]);
         for table in ["inst_relate", "tubi_relate"] {
             let select = format!(
-                "SELECT VALUE in FROM {table} WHERE anc CONTAINS {}",
+                "SELECT VALUE in FROM {table} WHERE anc CONTAINSANY [{}]",
                 node.refno().0
             );
             assert!(sql.contains(&format!("({select})")), "{sql}");
@@ -679,6 +1309,20 @@ mod tests {
             sorted(vec![RefnoEnum::from(pane_a), RefnoEnum::from(pane_b)])
         );
 
+        // 一条查询问一组节点：节点多到要分几条问时，答案还是各个节点的并集，与根排在第几条里无关。
+        let mut many = (0..DELETED_MEMBERS_QUERY_NODES as u32 * 2 + 5)
+            .map(|n| RefnoEnum::from(format!("24383/{}", 90_000 + n).as_str()))
+            .collect::<Vec<_>>();
+        many.push(root);
+        many.insert(1, first);
+        let spread = deleted_geometry_members_under_on(&db, &many).await.unwrap();
+        assert_eq!(sorted(spread), sorted(found.clone()));
+        assert_eq!(
+            many.chunks(DELETED_MEMBERS_QUERY_NODES).count(),
+            3,
+            "这一组要分三条问"
+        );
+
         let keys = std::iter::once(first)
             .chain(found)
             .map(|refno| refno.to_pe_key())
@@ -739,8 +1383,8 @@ mod tests {
     fn direct_delete_bumps_under_the_tree_lock_before_it_evicts() {
         let source = include_str!("helper.rs");
         let body = source
-            .split_once("async fn delete_room_membership(")
-            .expect("delete_room_membership must exist")
+            .split_once("async fn delete_room_membership_in_transactions(")
+            .expect("delete_room_membership_in_transactions must exist")
             .1
             .split_once("\n#[cfg(test)]")
             .map(|(body, _)| body)
@@ -779,6 +1423,93 @@ mod tests {
             "bump 必须先于摘树，否则崩溃即静默漂移: {body}"
         );
         assert!(evict_at < dirty_at, "标脏在摘树之后: {body}");
+    }
+
+    /// 写道上删房间边的次序纪律（ADR-111）：写锁 → 锁下探测 → epoch bump 先提交 → 片内各块删边 → 摘树 → 标脏。
+    ///
+    /// 与按块那条路守的是同一件事：bump 必须先于 `remove_by_refnos` 提交，崩溃时才只会多做一次指针重建而不是
+    /// 静默漂移；探测在锁下，树上本来没有就不 bump。不同的只有一处：bump 不与边删除同一笔事务（同一笔就只能
+    /// 一条一条删），它先提交，边在同一把锁下分到各条写道上删。两把锁一片只拿一次、攥到摘完树：中途放锁，
+    /// 快照落盘就能插进「bump 之后、摘树之前」。写道用不上时退回按块那条路。回退即红。
+    #[test]
+    fn lane_delete_bumps_first_under_the_tree_lock_then_deletes_edges_and_evicts() {
+        let source = include_str!("helper.rs");
+        let body = source
+            .split_once("async fn delete_room_membership_on_lanes(")
+            .expect("delete_room_membership_on_lanes must exist")
+            .1
+            .split_once("async fn delete_room_membership_in_transactions(")
+            .expect("the per-chunk path follows")
+            .0;
+        let serial_at = body
+            .find("lock_spatial_serial().await")
+            .expect("先取空间串行锁（锁序 D6）");
+        let lock_at = body
+            .find("GLOBAL_AABB_TREE.write().await")
+            .expect("必须持树写锁");
+        let probe_at = body
+            .find("tree.iter().any(")
+            .expect("present 探测必须在锁下进行");
+        let gate_at = body.find("if present {").expect("树上确有条目才 bump");
+        let bump_at = body
+            .find("render_spatial_epoch_bump()")
+            .expect("确有条目时必须先提交 epoch bump");
+        let edges_at = body
+            .find("lanes.run_all(statements, \"delete room membership\").await?")
+            .expect("边分到各条写道上删");
+        let evict_at = body.find("remove_by_refnos").expect("摘树缺失");
+        let dirty_at = body.find("mark_aabb_tree_dirty").expect("标脏缺失");
+        assert!(
+            serial_at < lock_at && lock_at < probe_at,
+            "锁序 SPATIAL_STATE_SERIAL → GLOBAL_AABB_TREE，探测在锁下: {body}"
+        );
+        assert!(
+            probe_at < gate_at && gate_at < bump_at,
+            "bump 与否由锁下那一个快照裁决: {body}"
+        );
+        assert!(
+            bump_at < edges_at && edges_at < evict_at && evict_at < dirty_at,
+            "bump 先提交，再删边，然后摘树、标脏: {body}"
+        );
+        assert_eq!(
+            body.matches("lock_spatial_serial().await").count(),
+            1,
+            "{body}"
+        );
+        assert_eq!(
+            body.matches("GLOBAL_AABB_TREE.write().await").count(),
+            1,
+            "{body}"
+        );
+        assert!(
+            body.contains("render_room_membership_delete(&pe_keys)")
+                && !body.contains("render_room_membership_delete_transaction(&"),
+            "写道上发的是不带 bump 的那一份: {body}"
+        );
+
+        let entry = source
+            .split_once("async fn delete_room_membership(")
+            .expect("delete_room_membership must exist")
+            .1
+            .split_once("async fn delete_room_membership_on_lanes(")
+            .expect("the lane path follows")
+            .0;
+        let few_at = entry
+            .find("refnos.len() > chunk_size")
+            .expect("只有一块不走写道");
+        let lanes_at = entry
+            .find("model_write_lanes::lanes().await")
+            .expect("再问有没有写道");
+        let retire_at = entry
+            .find("model_write_lanes::retire(&lanes, &error)")
+            .expect("写道上出错就收掉");
+        let fallback_at = entry
+            .find("delete_room_membership_in_transactions(refnos, chunk_size).await")
+            .expect("退回共享连接按块删");
+        assert!(
+            few_at < lanes_at && lanes_at < retire_at && retire_at < fallback_at,
+            "{entry}"
+        );
     }
 
     #[test]
@@ -882,6 +1613,302 @@ mod tests {
         // 否则 staged 模式下每一次删除清理都失败、窗口零落盘，外面只看到「没反应」。
         crate::data_interface::staging::replay_safe::validate_statement(&sql)
             .unwrap_or_else(|error| panic!("房间归属清理必须能进 journal：{error}\n{sql}"));
+    }
+
+    /// 级联删除只发给有东西可删的构件（2026-12-01 方案 A2）：还留着 `inst_relate` 行的，或者名下还有管身
+    /// 出边的——哪怕它自己的 `pe` 行不在。两样都没有的构件那笔事务是空操作；筛掉它们之后库里剩下的东西
+    /// 必须与逐个都发时一模一样，两个构件共用一条 `inst_info` 的引用计数回收也不许走样。
+    #[tokio::test]
+    async fn cascade_targets_are_exactly_the_elements_the_cascade_would_change() {
+        let setup = "CREATE pe:24383_81000 SET deleted = false;
+            CREATE pe:24383_81001 SET deleted = false;
+            CREATE pe:24383_81002 SET deleted = false;
+            CREATE pe:24383_81003 SET deleted = false;
+            CREATE pe:24383_81004 SET deleted = true;
+            CREATE pe:24383_81099 SET deleted = false;
+            CREATE inst_info:zz_shared SET n = 1;
+            CREATE inst_info:zz_own4 SET n = 1;
+            CREATE inst_info:zz_other SET n = 1;
+            INSERT RELATION INTO inst_relate [
+                { id: inst_relate:24383_81001, in: pe:24383_81001, out: inst_info:zz_shared },
+                { id: inst_relate:24383_81002, in: pe:24383_81002, out: inst_info:zz_shared },
+                { id: inst_relate:24383_81004, in: pe:24383_81004, out: inst_info:zz_own4 },
+                { id: inst_relate:24383_81099, in: pe:24383_81099, out: inst_info:zz_other }
+            ] RETURN NONE;
+            INSERT RELATION INTO geo_relate [
+                { id: geo_relate:zz_shared_0, in: inst_info:zz_shared, out: inst_geo:zz_g1 },
+                { id: geo_relate:zz_own4_0, in: inst_info:zz_own4, out: inst_geo:zz_g1 },
+                { id: geo_relate:zz_other_0, in: inst_info:zz_other, out: inst_geo:zz_g1 }
+            ] RETURN NONE;
+            INSERT RELATION INTO tubi_relate [
+                { id: tubi_relate:zz_81000_0, in: pe:24383_81000, out: inst_info:zz_tube_a },
+                { id: tubi_relate:zz_81006_0, in: pe:24383_81006, out: inst_info:zz_tube_b },
+                { id: tubi_relate:zz_81099_0, in: pe:24383_81099, out: inst_info:zz_tube_c }
+            ] RETURN NONE;";
+        let elements = [
+            "24383/81000",
+            "24383/81001",
+            "24383/81002",
+            "24383/81003",
+            "24383/81004",
+            "24383/81005",
+            "24383/81006",
+        ]
+        .map(RefnoEnum::from);
+        let dump = "SELECT * FROM inst_relate ORDER BY id; SELECT * FROM tubi_relate ORDER BY id; \
+                    SELECT * FROM inst_info ORDER BY id; SELECT * FROM geo_relate ORDER BY id;";
+
+        let mut left = Vec::new();
+        for filtered in [false, true] {
+            let db = mem_db().await;
+            db.query(setup).await.unwrap().check().unwrap();
+            let targets = if filtered {
+                let targets = cascade_delete_targets(ReadVia::Connection(&db), &elements)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    targets,
+                    [
+                        "24383/81000",
+                        "24383/81001",
+                        "24383/81002",
+                        "24383/81004",
+                        "24383/81006"
+                    ]
+                    .map(RefnoEnum::from)
+                    .to_vec(),
+                    "有行或有管身出边的才是目标，顺序与传入一致"
+                );
+                targets
+            } else {
+                elements.to_vec()
+            };
+            for refno in targets {
+                db.query(render_cascade_delete(
+                    &refno.to_inst_relate_key(),
+                    &refno.to_pe_key(),
+                ))
+                .await
+                .unwrap()
+                .check()
+                .unwrap();
+            }
+            let mut response = db.query(dump).await.unwrap().check().unwrap();
+            left.push(
+                (0..4)
+                    .map(|index| {
+                        response
+                            .take::<surrealdb::Value>(index)
+                            .unwrap()
+                            .to_string()
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(left[0], left[1], "筛过与逐个都发，库里剩下的必须一样");
+        let [relates, tubes, infos, geos] = left[1].as_slice() else {
+            panic!("四张表各一份");
+        };
+        assert!(
+            relates.contains("24383_81099") && !relates.contains("24383_8100"),
+            "名单里的行都删了，名单外的那一行还在: {relates}"
+        );
+        assert!(
+            tubes.contains("zz_81099_0")
+                && !tubes.contains("zz_81000_0")
+                && !tubes.contains("zz_81006_0"),
+            "名单里的管身出边都删了（含 pe 行不在的那一个）: {tubes}"
+        );
+        assert!(
+            infos.contains("zz_other")
+                && !infos.contains("zz_shared")
+                && !infos.contains("zz_own4"),
+            "两个构件共用的 inst_info 在第二个也删掉之后回收: {infos}"
+        );
+        assert!(
+            geos.contains("zz_other_0")
+                && !geos.contains("zz_shared_0")
+                && !geos.contains("zz_own4_0"),
+            "{geos}"
+        );
+    }
+
+    /// 回应按发出的顺序逐个交回、每句恰好一次。写道上按批读：哪一批没读成，那一批一句都不交，从它起改在共享连接上读，
+    /// 并把写道上的错带回去（调用方据此收掉写道）。
+    #[tokio::test]
+    async fn bulk_reads_come_back_in_order_and_fall_back_to_the_shared_connection_mid_way() {
+        use crate::fast_model::model_write_lanes::WriteLanes;
+
+        // 两只互不相通的库：同名函数在「写道」那只回 lane、在「共享」那只回 shared；`only_shared` 只有共享那只认得。
+        let shared = mem_db().await;
+        shared
+            .query(
+                "DEFINE FUNCTION fn::origin() { RETURN 'shared'; };
+                 DEFINE FUNCTION fn::only_shared() { RETURN 'shared-only'; };",
+            )
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let lane_db = mem_db().await;
+        lane_db
+            .query("DEFINE FUNCTION fn::origin() { RETURN 'lane'; };")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let lanes = WriteLanes::from_connections(vec![lane_db.clone(), lane_db]);
+        assert_eq!(lanes.read_batch_len(), 8, "两条写道、一批四轮");
+
+        async fn origins(
+            db: &Surreal<Any>,
+            lanes: Option<&WriteLanes>,
+            statements: &[String],
+        ) -> (Vec<String>, Option<anyhow::Error>) {
+            let mut seen = Vec::new();
+            let mut absorb = |index: usize,
+                              response: Result<surrealdb::Response, surrealdb::Error>|
+             -> anyhow::Result<()> {
+                assert_eq!(index, seen.len(), "按发出的顺序、每句一次");
+                let origin: Option<String> = response?.check()?.take(0)?;
+                seen.push(origin.unwrap_or_default());
+                Ok(())
+            };
+            let lane_error = read_in_order_on(db, lanes, statements, &mut absorb)
+                .await
+                .unwrap();
+            (seen, lane_error)
+        }
+
+        let plain = vec!["RETURN fn::origin();".to_owned(); 20];
+        // 没有写道：全在共享连接上读。
+        let (seen, lane_error) = origins(&shared, None, &plain).await;
+        assert_eq!(seen, vec!["shared"; 20]);
+        assert!(lane_error.is_none());
+        // 有写道：全在写道上读。
+        let (seen, lane_error) = origins(&shared, Some(&lanes), &plain).await;
+        assert_eq!(seen, vec!["lane"; 20]);
+        assert!(lane_error.is_none());
+
+        // 第二批（第 8 到 15 句）里有一句写道那只库答不了：第一批来自写道，第二批起整批在共享连接上重读。
+        let mut mixed = plain.clone();
+        mixed[10] = "RETURN fn::only_shared();".to_owned();
+        let (seen, lane_error) = origins(&shared, Some(&lanes), &mixed).await;
+        let mut expected = vec!["lane"; 8];
+        expected.extend(["shared"; 12]);
+        expected[10] = "shared-only";
+        assert_eq!(seen, expected);
+        let lane_error = lane_error.expect("写道上的错带回给调用方");
+        assert!(
+            format!("{lane_error:#}").contains("only_shared"),
+            "{lane_error:#}"
+        );
+
+        // 共享连接上的错原样交给 absorb：容不容忍由它定。
+        let broken = vec!["RETURN 1;".to_owned(), "THROW 'no such row';".to_owned()];
+        let mut failures = 0;
+        let mut tolerant = |_: usize,
+                            response: Result<surrealdb::Response, surrealdb::Error>|
+         -> anyhow::Result<()> {
+            if response.and_then(surrealdb::Response::check).is_err() {
+                failures += 1;
+            }
+            Ok(())
+        };
+        read_in_order_on(&shared, None, &broken, &mut tolerant)
+            .await
+            .unwrap();
+        assert_eq!(failures, 1);
+    }
+
+    /// 源码钉：借不借写道只看两件事——调用方说这是持久层上的读、语句够多；写道上出过错就收掉这一组。
+    /// 四步大批量只读都从 `read_in_order` 走，不再各自 `buffered`。
+    #[test]
+    fn bulk_reads_borrow_the_lanes_only_for_durable_reads_with_enough_statements() {
+        let source = include_str!("helper.rs")
+            .replace("\r\n", "\n")
+            .split_once("\n#[cfg(test)]")
+            .expect("测试在生产代码之后")
+            .0
+            .to_owned();
+        let entry = source
+            .split_once("pub(crate) async fn read_in_order(")
+            .expect("read_in_order")
+            .1
+            .split_once("\n}\n")
+            .expect("read_in_order ends")
+            .0;
+        let asked = entry
+            .find("ReadVia::Durable if statements.len() >= LANE_READS_AT =>")
+            .expect("持久层、语句够多才问有没有写道");
+        let lanes_at = entry
+            .find("model_write_lanes::lanes().await")
+            .expect("问写道");
+        let retire_at = entry
+            .find("model_write_lanes::retire(lanes, &error)")
+            .expect("写道上出过错就收掉");
+        assert!(asked < lanes_at && lanes_at < retire_at, "{entry}");
+        assert_eq!(LANE_READS_AT, 32);
+        assert_eq!(
+            source.matches(".buffered(").count(),
+            1,
+            "同时在飞几句只在 read_in_order_on 一处定"
+        );
+        for step in [
+            "async fn walk_pe_owner_edges_via(",
+            "pub(crate) async fn deleted_geometry_members_under_via(",
+            "async fn cascade_delete_targets(",
+        ] {
+            let body = source
+                .split_once(step)
+                .unwrap_or_else(|| panic!("{step}"))
+                .1
+                .split_once("\n}\n")
+                .expect("函数结束")
+                .0;
+            assert!(body.contains("read_in_order(via, statements, "), "{step}");
+        }
+    }
+
+    /// 清理一份已经展开好的名单：先问哪些构件级联删除有东西可删、只对它们发事务；房间归属照旧按整份名单清
+    /// ——房间边不随几何行走，没有几何行的构件也可能还挂着边。
+    #[test]
+    fn expanded_cleanup_filters_the_cascade_but_not_the_room_membership() {
+        let source = include_str!("helper.rs");
+        let body = source
+            .split_once("pub(crate) async fn delete_inst_relate_elements(")
+            .expect("delete_inst_relate_elements exists")
+            .1
+            .split_once("async fn cascade_delete_targets(")
+            .expect("the target probe follows")
+            .0;
+        let probe_at = body
+            .find("cascade_delete_targets(ReadVia::Durable, &elements)")
+            .expect("问的与删的是同一个库（持久层；构件多时分到写道上问）");
+        let cascade_at = body
+            .find("delete_inst_relate_cascade(&targets, chunk_size)")
+            .expect("级联删除只发给目标");
+        let room_at = body
+            .find("delete_room_membership(&elements, chunk_size)")
+            .expect("房间归属按整份名单清");
+        assert!(probe_at < cascade_at && cascade_at < room_at, "{body}");
+
+        let probe =
+            render_cascade_target_probe(&[RefnoEnum::from("7997/1"), RefnoEnum::from("7997/2")]);
+        for key in ["7997_1", "7997_2"] {
+            assert!(
+                probe.contains(&format!(
+                    "record::exists({}) OR array::len((SELECT VALUE id FROM {}->tubi_relate LIMIT 1)) > 0",
+                    RefnoEnum::from(key.replace('_', "/").as_str()).to_inst_relate_key(),
+                    RefnoEnum::from(key.replace('_', "/").as_str()).to_pe_key()
+                )),
+                "问法与删法同一套寻址（行按 id 点名、出边用删除那句的同一个目标）: {probe}"
+            );
+        }
+        assert!(
+            probe.starts_with("RETURN [") && probe.ends_with("];"),
+            "{probe}"
+        );
     }
 
     #[tokio::test]

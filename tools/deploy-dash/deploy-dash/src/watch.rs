@@ -362,7 +362,7 @@ impl Watcher {
             rs_server: port_of(Svc::RsServer).map(|p| format!("http://127.0.0.1:{p}/")).unwrap_or_default(),
         };
         let disk = disk_info(&self.spec.root);
-        let sys_disk = disk_info(Path::new("C:\\"));
+        let sys_disk = disk_info(Path::new(winsys::SYS_DISK_ROOT));
         let (commit_free_gb, mem_total_gb) = winsys::memory_status_gb();
         let cores = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1);
         self.send(UiEvent::Metrics(Box::new(MetricSample { at: Instant::now(), per_svc, disk, sys_disk, commit_free_gb, mem_total_gb, cores })));
@@ -573,7 +573,7 @@ fn newest_file(dir: &Path, suffix: &str) -> Option<(PathBuf, u64)> {
 }
 
 fn disk_info(path: &Path) -> DiskInfo {
-    let drive = path.display().to_string().chars().take(2).collect::<String>();
+    let drive = winsys::disk_label(path);
     let (free_gb, total_gb) = winsys::disk_free_gb(path).unwrap_or((0.0, 0.0));
     DiskInfo { drive, free_gb, total_gb }
 }

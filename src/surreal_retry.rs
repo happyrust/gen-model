@@ -221,7 +221,10 @@ pub async fn execute_surreal_checked_on(
                 if attempt < MAX_ATTEMPTS
                     && is_retryable_surreal_write_error(&error.to_string()) =>
             {
-                tokio::time::sleep(conflict_retry_backoff(attempt)).await;
+                let backoff = conflict_retry_backoff(attempt);
+                // 计时探针里的一格：写冲突退避重发了几次、一共等了多久。
+                crate::bench_probe::add("db.conflict_retry", backoff.as_micros());
+                tokio::time::sleep(backoff).await;
             }
             Err(error) => return Err(error),
         }

@@ -277,7 +277,9 @@ impl ModelRefreshPolicy {
         } else {
             generate_roots.as_slice()
         };
+        let dbnum_probe = crate::bench_probe::span("gen.dbnum_for_roots");
         let dbnum = E3dModelService::dbnum_for_roots(roots).await?;
+        drop(dbnum_probe);
         // memory 读源作用域（plan 2026-09-06 §8 R2）不等 ingest 初始化写者，也不把库当权威；发布目标另判：
         // ingest fallback 不走同步的逐根发布、就绪只看投影（`ProjectionOnly`），read-through 的 kv-mem
         // 是本进程正式 process store，仍走逐根模型行 + 房间边 + 回执事务。
@@ -314,6 +316,7 @@ impl ModelRefreshPolicy {
                 explicit_source.is_some()
             ),
         );
+        let service_probe = crate::bench_probe::span("gen.service_open");
         let service = match explicit_source {
             Some(source) => {
                 anyhow::ensure!(
@@ -335,10 +338,28 @@ impl ModelRefreshPolicy {
                 None => E3dModelService::from_current().await?,
             },
         };
+        drop(service_probe);
         diagnostic.stage(
             "model.geometry.begin",
             format!("dbnum={dbnum} roots={roots:?}"),
         );
+        // 没带房间计算器来的调用方（页面按需生成、路由轮询、手工重生成）在持久档下这里冻一台交给生成 worker：
+        // 逐元素的归属在烘焙时并行算好、随回执带到写后台，写后台三道闸过了就只渲染（`room_carried`）。不冻的话
+        // 写后台落库时要一根一根回读网格重算（`room_recomputed`），而且是串行的——2026-12-01 实测最大的 SITE
+        // 每次重新生成这一段 3.4 到 4 s。冻不出来（常驻模型在建 / 房间关着）就是 `None`，照旧由写后台那一头处置；
+        // 写后台冻的那台代号与这一台不同时，它自己现算，结果不变。非持久档不在这里冻：那条路在下面按组冻
+        // （`TaskOrGroupRooms::Group`），同步发布时用。
+        let task_rooms = match task_rooms {
+            Some(rooms) => Some(rooms),
+            None if crate::options::store_mode().is_durable() => {
+                let _probe = crate::bench_probe::span("gen.freeze_rooms");
+                crate::fast_model::model_db_adapter::TaskRoomCalculator::freeze()
+                    .frozen()
+                    .cloned()
+            }
+            None => None,
+        };
+        let generate_probe = crate::bench_probe::span("gen.generate_and_persist_roots");
         let persisted = service
             .generate_and_persist_roots(
                 dbnum,
@@ -351,6 +372,7 @@ impl ModelRefreshPolicy {
                 diagnostic.finish(format!("geometry_failed dbnum={dbnum}: {error:#}"));
                 error
             })?;
+        drop(generate_probe);
         // `failed=0 failures=[]` 是这一行的常态，而「按设计不画」的那几根管就消失在这份
         // 常态里（2026-09-18 的 HBOR 探针：E3D 与本引擎同样不画，但只有 E3D 那边报得出来）。
         // 点名账非空时就挂在同一行上——查的人本来就在看它。
@@ -425,6 +447,7 @@ impl ModelRefreshPolicy {
             // 走按需 ensure 时属性面板也有目录属性可读。独立于模型发布事务，失败只 warning、不拦发布
             // （ADR-056 D1 的对偶：依赖块也不拦模型）。memory 路由不摄入属性/目录依赖；
             // read-through process store 只接模型行、房间边与根回执。
+            let dependency_probe = crate::bench_probe::span("gen.open_dependency_source");
             let dependency_source = if !memory_only
                 && !crate::options::data_face().is_read_through()
                 && crate::options::store_mode().is_durable()
@@ -443,6 +466,7 @@ impl ModelRefreshPolicy {
             } else {
                 None
             };
+            drop(dependency_probe);
             // 生成通过 ModelWriteBehind::publish 原子写内存并登记根。持久档到这里时只报告
             // memory=ready；后台再跨根合块写 RocksDB。非持久档仍在这里同步调用适配器。
             //
@@ -479,16 +503,58 @@ impl ModelRefreshPolicy {
             let mut commits = 0usize;
             let mut max_transaction_bytes = 0usize;
             let mut publishable: Vec<(String, e3d_io::refno::RefNo)> = Vec::new();
+            // 一次交来好几根时，目录依赖合起来只办一次（seed 取并集、闭包解一遍）。没有数据窗口的调用方
+            // （页面上对一个范围按需生成）逐根办会把同一个闭包重解几千遍。合办失败就退回下面的逐根，
+            // 那条路照旧一根坏了只点它的名。
+            let mut dependencies_persisted = false;
+            if let Some(set) = dependency_source.as_ref()
+                && roots.len() > 1
+            {
+                let mut visited_lists = Vec::with_capacity(roots.len());
+                for root in roots {
+                    if generation_failed_roots.contains(root) {
+                        continue;
+                    }
+                    let refno = crate::fast_model::e3d_model_service::parse_refno(root)?;
+                    if let Some(visited) = persisted.visited_by_root.get(&refno) {
+                        visited_lists.push(visited.as_slice());
+                    }
+                }
+                let project = aios_core::get_db_option().project_name.clone();
+                let _probe = crate::bench_probe::span("gen.cata_dependency_batch");
+                match crate::data_interface::cata_dependency::persist_for_design_subtrees(
+                    &project,
+                    dbnum,
+                    set,
+                    &visited_lists,
+                )
+                .await
+                {
+                    Ok(report) => {
+                        if let Some(warning) = report.warning(dbnum) {
+                            log::warn!("dbnum {dbnum} 本批 {} 根: {warning}", roots.len());
+                        }
+                        dependencies_persisted = true;
+                    }
+                    Err(error) => log::warn!(
+                        "cata_dependency_degraded: dbnum {dbnum} 本批 {} 根的目录依赖合办失败，退回逐根（不拦发布）：{error:#}",
+                        roots.len()
+                    ),
+                }
+            }
             for root in roots {
                 if generation_failed_roots.contains(root) {
                     continue;
                 }
                 let refno = crate::fast_model::e3d_model_service::parse_refno(root)?;
-                if let (Some(set), Some(visited)) = (
-                    dependency_source.as_ref(),
-                    persisted.visited_by_root.get(&refno),
-                ) {
+                if !dependencies_persisted
+                    && let (Some(set), Some(visited)) = (
+                        dependency_source.as_ref(),
+                        persisted.visited_by_root.get(&refno),
+                    )
+                {
                     let project = aios_core::get_db_option().project_name.clone();
+                    let _probe = crate::bench_probe::span("gen.cata_dependency_per_root");
                     match crate::data_interface::cata_dependency::persist_for_design_subtree(
                         &project, dbnum, set, visited,
                     )
@@ -928,6 +994,36 @@ mod tests {
         assert!(
             body.contains("crate::options::data_face().is_read_through()"),
             "写透只在读透形态下发生，判据必须是 data_face()"
+        );
+    }
+
+    /// 持久档下，没带房间计算器来的调用方（页面按需生成等）在生成之前冻一台交给生成 worker：归属在烘焙时并行算、
+    /// 随回执带到写后台。不冻的话写后台落库时逐根回读网格重算，而且是串行的。带了计算器来的（dbnum 任务）原样用它。
+    #[test]
+    fn callers_without_a_task_calculator_still_bake_room_edges_on_the_durable_store() {
+        let source = include_str!("model_refresh.rs").replace("\r\n", "\n");
+        let body = generate_roots_report_body(&source);
+        let generate = body
+            .find(".generate_and_persist_roots(")
+            .expect("generate_roots_report 调生成");
+        let before = &body[..generate];
+        let freeze = before
+            .find("TaskRoomCalculator::freeze()")
+            .expect("生成之前冻一台计算器");
+        let arms = &before[before[..freeze]
+            .rfind("let task_rooms = match task_rooms {")
+            .expect("只在调用方没带计算器时才冻")..];
+        assert!(
+            arms.contains("Some(rooms) => Some(rooms),"),
+            "任务带来的那台原样用（一任务一台）: {arms}"
+        );
+        assert!(
+            arms.contains("None if crate::options::store_mode().is_durable() =>"),
+            "只在持久档冻：非持久档由下面按组冻的那台管同步发布: {arms}"
+        );
+        assert!(
+            body[generate..].contains("task_rooms.clone(),"),
+            "冻好的那台交给生成"
         );
     }
 

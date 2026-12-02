@@ -949,8 +949,8 @@ mod tests {
     #[test]
     fn touching_manifold_cubes_cancel_internal_interface_faces() {
         use crate::fast_model::manifold_csg::{dmat4_to_affine4x3, manifolds_to_plant_mesh};
+        use e3d_model::csg::Manifold;
         use glam::DMat4;
-        use manifold_csg::Manifold;
 
         // 两个 20×20×20 立方体在 x=10 处端面紧贴（反向共面完全重合）。
         let left = Manifold::cube(20.0, 20.0, 20.0, true);
@@ -973,8 +973,8 @@ mod tests {
     #[test]
     fn partially_overlapping_cubes_stay_24_triangles() {
         use crate::fast_model::manifold_csg::{dmat4_to_affine4x3, manifolds_to_plant_mesh};
+        use e3d_model::csg::Manifold;
         use glam::DMat4;
-        use manifold_csg::Manifold;
 
         // 与 `independent_parts_are_concatenated_without_boolean_union` 完全同形。
         let left = Manifold::cube(20.0, 20.0, 20.0, true);
@@ -993,8 +993,8 @@ mod tests {
         use crate::fast_model::manifold_csg::{
             dmat4_to_affine4x3, manifolds_to_plant_mesh, plant_mesh_to_manifold,
         };
+        use e3d_model::csg::Manifold;
         use glam::DMat4;
-        use manifold_csg::Manifold;
 
         let body = Manifold::cube(100.0, 100.0, 100.0, true);
         let debris_a = Manifold::cube(0.02, 0.02, 0.02, true).transform(&dmat4_to_affine4x3(
@@ -1024,8 +1024,8 @@ mod tests {
             dmat4_to_affine4x3, manifold_to_plant_mesh, manifolds_to_plant_mesh,
             plant_mesh_to_manifold, subtract_negatives,
         };
+        use e3d_model::csg::Manifold;
         use glam::DMat4;
-        use manifold_csg::Manifold;
 
         let radius = 23400.0_f64;
         // 与 RM13 穹顶同源：球体减下半盒并贴壁圆柱差集（赤道相切）。

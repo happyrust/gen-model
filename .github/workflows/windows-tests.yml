@@ -61,8 +61,6 @@ env:
   CARGO_BUILD_JOBS: "2"
   RUSTFLAGS: -Z threads=2 -C link-arg=/DEBUG:NONE
   RUST_TOOLCHAIN: nightly-2026-08-02
-  LIBCLANG_PATH: C:\Program Files\LLVM\bin
-  CXXFLAGS: /std:c++17
   PROTOC_ARCHIVE_URL: https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-win64.zip
   PROTOC_ARCHIVE_SHA256: 5d3ff218d7d91eea95f7569bcb5a98f3030f8996d44151279d9772edcff76082
   # 离线夹具档（db8000 会话链、基线流、读透对拍）要 E3D 模板与 attlib：
