@@ -11,7 +11,7 @@ import { useLogStore } from './logStore';
 import { useNameDiffStore } from './nameDiffStore';
 import { useProjectStore } from './projectStore';
 import { useRoomsStore } from './roomsStore';
-import { useRuleCheckStore } from './ruleCheckStore';
+import { backendRuleCheckRefreshKey, useRuleCheckStore } from './ruleCheckStore';
 import { useStatusStore } from './statusStore';
 import { useUiStore } from './uiStore';
 import { useUpgradeStore } from './upgradeStore';
@@ -153,7 +153,17 @@ export function bootApp(): void {
   status.histLoad();
   void fleet.probeAll();
   startLoops();
-  watch(
+  bindRuleCheckWatchers();
+  openPendingImport();
+}
+
+/** 绑定规范校验概览的首次加载与后端状态变化自动刷新监听，返回卸载清理函数。 */
+export function bindRuleCheckWatchers(): () => void {
+  const ui = useUiStore();
+  const fleet = useFleetStore();
+  const status = useStatusStore();
+  const ruleCheck = useRuleCheckStore();
+  const stopInitial = watch(
     [() => fleet.agentInfo, () => Boolean(status.lastStatus)],
     ([info, hasStatus]) => {
       if (!info) return;
@@ -166,13 +176,8 @@ export function bootApp(): void {
       }
     }
   );
-  watch(
-    () => {
-      const snap = status.lastStatus;
-      if (!snap || !Array.isArray(snap.services)) return '';
-      const be = (snap.services as Array<{ svc?: string; state?: string; enabled?: boolean }>).find((s) => s.svc === 'backend');
-      return be ? `${Boolean(snap.first_run)}:${be.enabled !== false}:${be.state ?? ''}` : '';
-    },
+  const stopTransition = watch(
+    () => backendRuleCheckRefreshKey(status.lastStatus),
     (nextState, prevState) => {
       if (!prevState || !nextState || nextState === prevState) return;
       if (fleet.agentInfo !== null && ruleCheck.supported && (ui.curView === 'overview' || ui.curView === 'rule-check')) {
@@ -180,7 +185,10 @@ export function bootApp(): void {
       }
     }
   );
-  openPendingImport();
+  return () => {
+    stopInitial();
+    stopTransition();
+  };
 }
 
 // 地址栏带着 #import= 打开：分享内容已经取走并从地址栏擦掉，这里打开导入弹窗让人核对

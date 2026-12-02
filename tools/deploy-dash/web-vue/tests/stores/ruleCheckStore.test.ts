@@ -1,7 +1,12 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { createPinia, setActivePinia } from 'pinia';
+import { nextTick } from 'vue';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { bindRuleCheckWatchers } from '../../src/stores/boot';
 import { useFleetStore } from '../../src/stores/fleetStore';
-import { useRuleCheckStore, type RuleCheckOverviewReply } from '../../src/stores/ruleCheckStore';
+import { backendRuleCheckRefreshKey, useRuleCheckStore, type RuleCheckOverviewReply } from '../../src/stores/ruleCheckStore';
+import { useStatusStore } from '../../src/stores/statusStore';
 import { useUiStore } from '../../src/stores/uiStore';
 
 const okJson = (body: unknown, status = 200) => ({
@@ -266,5 +271,66 @@ describe('useRuleCheckStore', () => {
     expect(fetches).toBe(2);
     await rc.loadOverview(true);
     expect(fetches).toBe(3);
+  });
+
+  it('backendRuleCheckRefreshKey 按 status.json 的 services[].name 与 stack.first_run 生成状态键并驱动自动刷新', async () => {
+    const rawStatus = JSON.parse(
+      fs.readFileSync(path.join(__dirname, '..', '..', '..', 'deploy-dash-proto', 'tests', 'fixtures', 'status.json'), 'utf8')
+    ) as {
+      stack: { first_run: boolean };
+      services: Array<{ name: string; enabled: boolean; state: string }>;
+    };
+    expect(backendRuleCheckRefreshKey(rawStatus)).toBe('false:true:ok');
+
+    const cloneWith = (firstRun: boolean, backendPatch: Partial<{ name: string; enabled: boolean; state: string }> | null) => ({
+      stack: { first_run: firstRun },
+      services: rawStatus.services
+        .filter((s) => s.name !== 'backend' || backendPatch !== null)
+        .map((s) => (s.name === 'backend' && backendPatch ? { ...s, ...backendPatch } : s))
+    });
+    expect(backendRuleCheckRefreshKey(cloneWith(false, { state: 'stopped' }))).toBe('false:true:stopped');
+    expect(backendRuleCheckRefreshKey(cloneWith(true, { state: 'ok' }))).toBe('true:true:ok');
+    expect(backendRuleCheckRefreshKey(cloneWith(false, { enabled: false, state: 'stopped' }))).toBe('false:false:stopped');
+    expect(backendRuleCheckRefreshKey(cloneWith(false, null))).toBe('');
+
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    let fetches = 0;
+    vi.stubGlobal('fetch', async () => {
+      fetches++;
+      return okJson(sampleOverview());
+    });
+    const fleet = useFleetStore();
+    const ui = useUiStore();
+    const status = useStatusStore();
+    ui.curView = 'overview';
+    fleet.agentInfo = { schema: 1, caps: ['rooms', 'rule_check'] };
+
+    const stopWatchers = bindRuleCheckWatchers();
+    try {
+      status.lastStatus = cloneWith(false, { state: 'stopped' });
+      await nextTick();
+      await vi.waitFor(() => expect(fetches).toBe(1));
+
+      // 相同状态轮询不重复刷新
+      status.lastStatus = cloneWith(false, { state: 'stopped' });
+      await nextTick();
+      expect(fetches).toBe(1);
+
+      // stopped -> ok 状态变化触发 refresh()
+      status.lastStatus = cloneWith(false, { state: 'ok' });
+      await nextTick();
+      await vi.waitFor(() => expect(fetches).toBe(2));
+
+      // first_run: true -> false 状态变化触发 refresh()
+      status.lastStatus = cloneWith(true, { state: 'stopped' });
+      await nextTick();
+      await vi.waitFor(() => expect(fetches).toBe(3));
+      status.lastStatus = cloneWith(false, { state: 'stopped' });
+      await nextTick();
+      await vi.waitFor(() => expect(fetches).toBe(4));
+    } finally {
+      stopWatchers();
+    }
   });
 });

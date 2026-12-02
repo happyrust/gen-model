@@ -72,7 +72,7 @@
       "title": "双金属温度计（编号 LT）管座上方最小安装空间",
       "requirement": "≥插入深度L1+67mm+表头(按100mm) mm",
       "unit": "mm",
-      "threshold_mm": null,
+      "threshold_mm": 167.0,
       "precise_refinable": true,
       "relation": {
         "kind": "exact",
@@ -90,7 +90,7 @@
       "requirement": "≥100 mm",
       "unit": "mm",
       "threshold_mm": 100.0,
-      "precise_refinable": false,
+      "precise_refinable": true,
       "relation": null
     },
     {
@@ -136,7 +136,7 @@
       "discipline": "电气",
       "title": "配电室内不应有与其无关的管道和线路通过",
       "requirement": "零通过（非电非通风全报；HAVC 无 TR*/VES-HAVC 无 VAF 判无关）",
-      "unit": "个",
+      "unit": "mm",
       "threshold_mm": null,
       "precise_refinable": null,
       "relation": null

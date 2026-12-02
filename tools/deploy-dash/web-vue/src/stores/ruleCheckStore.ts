@@ -332,3 +332,14 @@ export const useRuleCheckStore = defineStore('ruleCheck', () => {
     resetForTarget
   };
 });
+
+/** 生成用于触发规范校验概览自动刷新的后端快照状态键，仅关心 `first_run` 与后端服务启停状态。 */
+export function backendRuleCheckRefreshKey(snap: unknown): string {
+  if (!snap || typeof snap !== 'object') return '';
+  const s = snap as { stack?: { first_run?: boolean } | null; services?: unknown };
+  if (!Array.isArray(s.services)) return '';
+  const be = (s.services as Array<{ name?: string; state?: string; enabled?: boolean }>).find(
+    (row) => Boolean(row) && row.name === 'backend'
+  );
+  return be ? `${Boolean(s.stack?.first_run)}:${be.enabled !== false}:${be.state ?? ''}` : '';
+}

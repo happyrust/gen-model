@@ -279,6 +279,20 @@ fn resolve_backend_target_from_toml(stack_tbl: Option<&toml::Table>, stack_snap:
     }
 }
 
+fn resolve_backend_target_from_snapshot(stack_snap: Option<&crate::backend::StackState>, fallback_reason: &str) -> BackendProbeTarget {
+    if stack_snap.is_some_and(|s| s.first_run) {
+        return BackendProbeTarget::Disabled { reason: "站点尚未配置，规则目录不可用".into() };
+    }
+    let snap_svc = stack_snap.and_then(|s| s.services.iter().find(|svc| svc.svc == SvcName::Backend));
+    if snap_svc.is_some_and(|svc| !svc.enabled) {
+        return BackendProbeTarget::Disabled { reason: "后端服务已禁用，规则目录不可用".into() };
+    }
+    BackendProbeTarget::Offline {
+        port: snap_svc.map(|s| s.port).filter(|&p| p > 0),
+        reason: fallback_reason.into(),
+    }
+}
+
 /// 仅从 `stack.toml` 的 `[backend]` 与 `[backend.env]` 提取后端工作目录、显式 `RULE_CHECK_CONFIG` 与 `DB_OPTION_FILE`。
 ///
 /// 不回退读取代理自身进程的 `std::env::var`（`stack.ps1` / `stack.sh` 均使用隔离环境并设置 `DB_OPTION_FILE=<work_dir>/DbOption.toml`）；
@@ -519,7 +533,7 @@ async fn real_overview(site: &Arc<Site>) -> RuleCheckOverviewReply {
     let (target, config) = match tokio::time::timeout(Duration::from_secs(3), disk_fut).await {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => (
-            BackendProbeTarget::Disabled { reason: "读取站点配置任务失败".into() },
+            resolve_backend_target_from_snapshot(stack_snap.as_ref(), "读取站点配置任务异常"),
             RuleCheckConfigSummary {
                 state: RuleCheckConfigState::ParseError,
                 warning: Some(format!("读取 rule_check.toml 任务异常：{}", sanitize_relay_text(&e.to_string()))),
@@ -527,7 +541,7 @@ async fn real_overview(site: &Arc<Site>) -> RuleCheckOverviewReply {
             },
         ),
         Err(_) => (
-            resolve_backend_target_from_toml(None, stack_snap.as_ref()),
+            resolve_backend_target_from_snapshot(stack_snap.as_ref(), "读取站点配置超时（路径可能不可达）"),
             RuleCheckConfigSummary {
                 state: RuleCheckConfigState::ParseError,
                 warning: Some("读取 rule_check.toml 超时（路径可能不可达）".into()),
@@ -589,10 +603,9 @@ fn build_overview_reply(
     let backend_reachable = engines
         .iter()
         .any(|e| matches!(e.state, RuleCheckEngineState::Ok | RuleCheckEngineState::Unsupported | RuleCheckEngineState::Error));
-    let spatial_ok = engines
-        .iter()
-        .find(|e| e.engine == RuleCheckEngineKind::Spatial)
-        .is_some_and(|e| e.state == RuleCheckEngineState::Ok);
+    let spatial_status = engines.iter().find(|e| e.engine == RuleCheckEngineKind::Spatial);
+    let spatial_ok = spatial_status.is_some_and(|e| e.state == RuleCheckEngineState::Ok);
+    let spatial_unsupported = spatial_status.is_some_and(|e| e.state == RuleCheckEngineState::Unsupported);
     let mut saw_spatial = false;
     let mut supports_cfg = false;
     for r in &rules {
@@ -604,7 +617,13 @@ fn build_overview_reply(
             }
         }
     }
-    config.backend_supports_config = (spatial_ok && saw_spatial).then_some(supports_cfg);
+    config.backend_supports_config = if spatial_unsupported {
+        Some(false)
+    } else if spatial_ok && saw_spatial {
+        Some(supports_cfg)
+    } else {
+        None
+    };
     RuleCheckOverviewReply {
         schema: proto::SCHEMA,
         agent_version: AGENT_VERSION.into(),
@@ -1246,5 +1265,92 @@ rule_check_config = "lower/rules.toml"
     fn route_method_allow_checks() {
         assert_eq!(method_allow(&["v1", "rule-check", "overview"]), Some("GET"));
         assert_eq!(method_allow(&["v1", "rule-check", "other"]), None);
+    }
+
+    #[test]
+    fn resolve_backend_target_from_snapshot_preserves_port_on_timeout_unless_disabled() {
+        let make_snap = |first_run: bool, enabled: bool, state: SvcState, port: u16| StackState {
+            generated_at: std::time::SystemTime::now(),
+            elapsed_ms: 0,
+            stack_version: String::new(),
+            first_run,
+            name: String::new(),
+            root: String::new(),
+            project: None,
+            urls: Urls { frontend: String::new(), backend: String::new(), ops: String::new(), rs_server: String::new() },
+            lock: Default::default(),
+            backend: None,
+            backend_config_generated: !first_run,
+            drift: Vec::new(),
+            guard: Default::default(),
+            backend_exe_note: String::new(),
+            services: vec![ServiceState {
+                svc: SvcName::Backend,
+                enabled,
+                state,
+                reason_code: ReasonCode::None,
+                reason: String::new(),
+                checked: String::new(),
+                next: String::new(),
+                port,
+                pid: 1,
+                ours: true,
+                started_at: None,
+                version: String::new(),
+                log: String::new(),
+            }],
+        };
+
+        let ok_snap = make_snap(false, true, SvcState::Ok, 18022);
+        assert_eq!(
+            resolve_backend_target_from_snapshot(Some(&ok_snap), "读取站点配置超时（路径可能不可达）"),
+            BackendProbeTarget::Offline {
+                port: Some(18022),
+                reason: "读取站点配置超时（路径可能不可达）".into(),
+            }
+        );
+        let first_run_snap = make_snap(true, true, SvcState::Ok, 8022);
+        assert!(matches!(
+            resolve_backend_target_from_snapshot(Some(&first_run_snap), "timeout"),
+            BackendProbeTarget::Disabled { .. }
+        ));
+        let disabled_snap = make_snap(false, false, SvcState::Stopped, 8022);
+        assert!(matches!(
+            resolve_backend_target_from_snapshot(Some(&disabled_snap), "timeout"),
+            BackendProbeTarget::Disabled { .. }
+        ));
+    }
+
+    #[test]
+    fn build_overview_reply_marks_unsupported_spatial_as_legacy_backend() {
+        let target = BackendProbeTarget::Ready { port: 8022 };
+        let results = vec![
+            (
+                RuleCheckEngineStatus {
+                    engine: RuleCheckEngineKind::Spatial,
+                    label: "空间净距".into(),
+                    endpoint: "/api/v1/rule-check/rules".into(),
+                    state: RuleCheckEngineState::Unsupported,
+                    rule_count: 0,
+                    http_status: Some(404),
+                    error: Some("HTTP 404".into()),
+                },
+                Vec::new(),
+            ),
+            (
+                RuleCheckEngineStatus {
+                    engine: RuleCheckEngineKind::Bran,
+                    label: "BRAN 拓扑".into(),
+                    endpoint: "/api/v1/rule-check/bran/rules".into(),
+                    state: RuleCheckEngineState::Ok,
+                    rule_count: 0,
+                    http_status: Some(200),
+                    error: None,
+                },
+                Vec::new(),
+            ),
+        ];
+        let reply = build_overview_reply(&target, results, RuleCheckConfigSummary::default());
+        assert_eq!(reply.config.backend_supports_config, Some(false));
     }
 }

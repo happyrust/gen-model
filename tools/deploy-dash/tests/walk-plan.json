@@ -285,14 +285,14 @@
         }
       },
       "shots": {
-        "shell/s02-topbar.png": "顶栏新增只读「规范规则」页签（80 px，21.607%）；1448x900 .topbar=1448x48 单行，.brand=252 px、.top-right=336 px；1366x768 .topbar=1366x48、.brand=217 px、.top-right=289 px",
+        "shell/s02-topbar.png": "顶栏新增只读「规范规则」页签（80 px，21.607%）；1448x900 .topbar=1448x48 单行，.brand=257 px、.top-right=339 px；1366x768 .topbar=1366x48、.brand=217 px、.top-right=289 px",
         "shell/s02a-brand.png": "顶栏多出项目管理/数据管理/规范规则后，1448 宽下左侧品牌区收窄至 257×32（基线 378×32）",
         "shell/s02b-top-right.png": "顶栏多出 3 枚页签后，1448 宽下右侧区为 339×40（基线 390×40）",
         "shell/s04-footer.png": "隔离走查运行根 Temp\\rc-walk-root 与当前版本文本导致页脚不同 5448 像素（8.958%）",
         "shell/s05-topbar-dark.png": "深色主题顶栏含「规范规则」页签（24.540%）",
         "shell/s11-topbar-two-sites.png": "双站点顶栏含「规范规则」页签（20.756%）",
         "shell/s12-toast-lost-site.png": "隔离走查端口 18697 替换基线 18691 使失联提示条不同 4327 像素（16.879%）",
-        "overview/o03-services.png": "上游 origin/refactor 已合并 ADR-108 在后端行内追加「必备数据已入库（9 个库）」，不同 18222 像素（5.262%）",
+        "overview/o03-services.png": "上游 origin/refactor 已合并 ADR-108 在后端行内追加「必备数据已入库（9 个库）」，不同 18222 像素（5.262%）；walk-overview 47 项基线中因此差异略过该行 1 条文本断言（其余 46 项全过）",
         "overview/o05-log-search.png": "Temp\\rc-walk-root 运行路径与新增 #rule-check-card 后重绘，不同 9423 像素（3.093%）",
         "overview/o06-log-all.png": "Temp\\rc-walk-root 运行路径出现在首条代理日志里，不同 3854 像素（5.407%）",
         "overview/o07-row-menu.png": "上游 ADR-108 「必备数据已入库（9 个库）」行高变化，不同 18273 像素（3.848%）",

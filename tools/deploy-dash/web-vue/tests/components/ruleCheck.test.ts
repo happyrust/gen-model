@@ -273,4 +273,57 @@ describe('规范规则概览卡与只读目录页', () => {
     expect(summaryText).toContain('未开放');
     expect(summaryText).not.toContain('very-long-connection-refused-detail');
   });
+
+  it('区分后端可达但目录不可用（null）与显式配置缺失且后端不支持的场景', async () => {
+    vi.stubGlobal('fetch', async () => okJson(fixtureOverview({
+      backend_reachable: true,
+      config: {
+        state: 'loaded',
+        explicit: false,
+        active_path: 'work/backend/rule_check.toml',
+        backend_supports_config: null,
+        candidates: [{ source: 'backend_work_dir', path: 'work/backend/rule_check.toml', exists: true, active: true }],
+        sections: ['rooms'],
+        warning: null,
+        rooms_configured: true,
+        rooms_summary: null,
+        scope_naming_configured: false,
+        scope_naming_summary: null
+      }
+    })));
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const ui = useUiStore();
+    ui.curView = 'rule-check';
+    const rc = useRuleCheckStore();
+    await rc.loadOverview();
+
+    const card = mount(RuleCheckSummaryCard, { global: { plugins: [pinia] } });
+    const view = mount(RuleCheckView, { global: { plugins: [pinia] } });
+    mounted.push(card, view);
+    await nextTick();
+
+    expect(card.find('#rc-overview-config').text()).toContain('后端目录接口不可用，尚未核验读取');
+    expect(view.find('#rc-candidates-list').text()).toContain('存在（未核验）');
+
+    vi.stubGlobal('fetch', async () => okJson(fixtureOverview({
+      config: {
+        state: 'missing_explicit',
+        explicit: true,
+        active_path: null,
+        backend_supports_config: false,
+        candidates: [{ source: 'RULE_CHECK_CONFIG', path: 'missing.toml', exists: false, active: false }],
+        sections: [],
+        warning: null,
+        rooms_configured: false,
+        rooms_summary: null,
+        scope_naming_configured: false,
+        scope_naming_summary: null
+      }
+    })));
+    await rc.loadOverview(true);
+    await nextTick();
+
+    expect(card.find('#rc-overview-config').text()).toContain('显式指定的 rule_check.toml 缺失，且当前后端版本不读取该文件');
+  });
 });

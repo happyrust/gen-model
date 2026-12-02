@@ -24745,6 +24745,14 @@ var useRuleCheckStore = defineStore("ruleCheck", () => {
 		resetForTarget
 	};
 });
+/** 生成用于触发规范校验概览自动刷新的后端快照状态键，仅关心 `first_run` 与后端服务启停状态。 */
+function backendRuleCheckRefreshKey(snap) {
+	if (!snap || typeof snap !== "object") return "";
+	const s = snap;
+	if (!Array.isArray(s.services)) return "";
+	const be = s.services.find((row) => Boolean(row) && row.name === "backend");
+	return be ? `${Boolean(s.stack?.first_run)}:${be.enabled !== false}:${be.state ?? ""}` : "";
+}
 // src/stores/boot.ts
 var booted = false;
 var loopsStarted = false;
@@ -24876,7 +24884,16 @@ function bootApp() {
 	status.histLoad();
 	fleet.probeAll();
 	startLoops();
-	watch([() => fleet.agentInfo, () => Boolean(status.lastStatus)], ([info, hasStatus]) => {
+	bindRuleCheckWatchers();
+	openPendingImport();
+}
+/** 绑定规范校验概览的首次加载与后端状态变化自动刷新监听，返回卸载清理函数。 */
+function bindRuleCheckWatchers() {
+	const ui = useUiStore();
+	const fleet = useFleetStore();
+	const status = useStatusStore();
+	const ruleCheck = useRuleCheckStore();
+	const stopInitial = watch([() => fleet.agentInfo, () => Boolean(status.lastStatus)], ([info, hasStatus]) => {
 		if (!info) return;
 		if (!ruleCheck.supported) {
 			ruleCheck.resetForTarget();
@@ -24884,16 +24901,14 @@ function bootApp() {
 		}
 		if (hasStatus && !ruleCheck.overview && !ruleCheck.loading && !ruleCheck.err && (ui.curView === "overview" || ui.curView === "rule-check")) ruleCheck.enter();
 	});
-	watch(() => {
-		const snap = status.lastStatus;
-		if (!snap || !Array.isArray(snap.services)) return "";
-		const be = snap.services.find((s) => s.svc === "backend");
-		return be ? `${Boolean(snap.first_run)}:${be.enabled !== false}:${be.state ?? ""}` : "";
-	}, (nextState, prevState) => {
+	const stopTransition = watch(() => backendRuleCheckRefreshKey(status.lastStatus), (nextState, prevState) => {
 		if (!prevState || !nextState || nextState === prevState) return;
 		if (fleet.agentInfo !== null && ruleCheck.supported && (ui.curView === "overview" || ui.curView === "rule-check")) ruleCheck.refresh();
 	});
-	openPendingImport();
+	return () => {
+		stopInitial();
+		stopTransition();
+	};
 }
 function openPendingImport() {
 	const fleet = useFleetStore();
@@ -56786,9 +56801,15 @@ var RuleCheckSummaryCard_default = /* @__PURE__ */ defineComponent({
 		const cfgLine = computed$2(() => {
 			const cfg = rc.config;
 			if (!cfg) return "";
-			if (cfg.backend_supports_config === false && cfg.state !== "default_only") return cfg.active_path ? ` 检测到 ${cfg.active_path}，但当前后端版本不读取该文件` : " 检测到 rule_check.toml，但当前后端版本不读取该文件";
+			if (cfg.backend_supports_config === false && cfg.state !== "default_only" && cfg.state !== "unknown") {
+				if (cfg.state === "parse_error") return " rule_check.toml 解析失败，且当前后端版本不读取该文件";
+				if (cfg.state === "missing_explicit") return " 显式指定的 rule_check.toml 缺失，且当前后端版本不读取该文件";
+				return cfg.active_path ? ` 检测到 ${cfg.active_path}，但当前后端版本不读取该文件` : " 检测到 rule_check.toml，但当前后端版本不读取该文件";
+			}
 			switch (cfg.state) {
-				case "loaded": return cfg.backend_supports_config === true ? ` 生效路径：${cfg.active_path || ""}` : ` 本地配置：${cfg.active_path || ""}（后端未运行，尚未核验读取）`;
+				case "loaded":
+					if (cfg.backend_supports_config === true) return ` 生效路径：${cfg.active_path || ""}`;
+					return rc.overview?.backend_reachable ? ` 本地配置：${cfg.active_path || ""}（后端目录接口不可用，尚未核验读取）` : ` 本地配置：${cfg.active_path || ""}（后端未运行，尚未核验读取）`;
 				case "parse_error": return " rule_check.toml 解析失败，请查看详情告警";
 				case "missing_explicit": return " 显式指定的 rule_check.toml 不存在，沿用默认参数";
 				default: return " 未发现 rule_check.toml，按默认内置参数运行";
@@ -59551,13 +59572,20 @@ var RuleCheckView_default = /* @__PURE__ */ defineComponent({
 			return "使用内置默认配置";
 		});
 		const candBadge = (c) => {
-			if (c.active) return rc.config?.backend_supports_config === false ? {
-				tone: "warn",
-				label: "存在（后端不读取）"
-			} : {
-				tone: "ok",
-				label: "生效"
-			};
+			if (c.active) {
+				if (rc.config?.backend_supports_config === false) return {
+					tone: "warn",
+					label: "存在（后端不读取）"
+				};
+				if (rc.config?.backend_supports_config === true) return {
+					tone: "ok",
+					label: "生效"
+				};
+				return {
+					tone: "off",
+					label: "存在（未核验）"
+				};
+			}
 			return c.exists ? {
 				tone: "off",
 				label: "存在"

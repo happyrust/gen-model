@@ -25,9 +25,9 @@ const cfgPathText = computed(() => {
 });
 const candBadge = (c: { active: boolean; exists: boolean }): { tone: string; label: string } => {
   if (c.active) {
-    return rc.config?.backend_supports_config === false
-      ? { tone: 'warn', label: '存在（后端不读取）' }
-      : { tone: 'ok', label: '生效' };
+    if (rc.config?.backend_supports_config === false) return { tone: 'warn', label: '存在（后端不读取）' };
+    if (rc.config?.backend_supports_config === true) return { tone: 'ok', label: '生效' };
+    return { tone: 'off', label: '存在（未核验）' };
   }
   return c.exists ? { tone: 'off', label: '存在' } : { tone: 'off', label: '缺失' };
 };

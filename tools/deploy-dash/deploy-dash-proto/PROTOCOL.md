@@ -856,7 +856,7 @@ ADR-109。网页的「数据管理」页照 Surrealist 浏览站点库里的表�
 
 ### 6.18 规范校验目录与配置：`GET /v1/rule-check/overview`〔新增〕
 
-只读汇聚当前站点后端（`gen-model`）4 条规则目录端点（`spatial`：`/api/v1/rule-check/rules`、`bran`：`/api/v1/rule-check/bran/rules`、`rooms`：`/api/v1/rule-check/rooms/rules`、`attrs`：`/api/v1/rule-check/attrs/rules`）与 `rule_check.toml` 外置配置的发现和解析结果，用于部署面板概览就绪度卡与「规范规则」只读页；不缓存、不写磁盘、不触发校验执行。模拟站点直接返回夹具 `rule-check-overview.json`。
+只读汇聚当前站点后端（`gen-model`）4 条规则目录端点（`spatial`：`/api/v1/rule-check/rules`、`bran`：`/api/v1/rule-check/bran/rules`、`rooms`：`/api/v1/rule-check/rooms/rules`、`attrs`：`/api/v1/rule-check/attrs/rules`）与 `rule_check.toml` 外置配置的发现和解析结果，用于部署面板概览就绪度卡与「规范规则」只读页；不缓存、不写磁盘、不触发校验执行。模拟站点按当前快照状态返回对应禁用/离线摘要，后端就绪时返回夹具 `rule-check-overview.json`。
 
 - **应答** `RuleCheckOverviewReply { schema, agent_version, at, backend_enabled, backend_port, backend_reachable, total_rules, ready_engines, total_engines, engines[], rules[], config }`：
   - `engines[]`：`RuleCheckEngineStatus { engine, label, endpoint, state, rule_count, http_status, error }`；`state` 为 `ok`、`unsupported`（后端返回 404/405/501）、`offline`、`disabled`、`error`、`unknown`。仅当状态快照确认站点已配置（`!first_run`）且后端进程健康（`SvcState::Ok`）时才向后端发起目录请求；未配置或非 `Ok` 状态直接生成 `disabled` / `offline` 摘要，不盲探端口。

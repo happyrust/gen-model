@@ -12,13 +12,16 @@ const cfgBadge = computed(() => (rc.config ? configStateBadge(rc.config.state, r
 const cfgLine = computed(() => {
   const cfg = rc.config;
   if (!cfg) return '';
-  if (cfg.backend_supports_config === false && cfg.state !== 'default_only') {
+  if (cfg.backend_supports_config === false && cfg.state !== 'default_only' && cfg.state !== 'unknown') {
+    if (cfg.state === 'parse_error') return ' rule_check.toml 解析失败，且当前后端版本不读取该文件';
+    if (cfg.state === 'missing_explicit') return ' 显式指定的 rule_check.toml 缺失，且当前后端版本不读取该文件';
     return cfg.active_path ? ` 检测到 ${cfg.active_path}，但当前后端版本不读取该文件` : ' 检测到 rule_check.toml，但当前后端版本不读取该文件';
   }
   switch (cfg.state) {
     case 'loaded':
-      return cfg.backend_supports_config === true
-        ? ` 生效路径：${cfg.active_path || ''}`
+      if (cfg.backend_supports_config === true) return ` 生效路径：${cfg.active_path || ''}`;
+      return rc.overview?.backend_reachable
+        ? ` 本地配置：${cfg.active_path || ''}（后端目录接口不可用，尚未核验读取）`
         : ` 本地配置：${cfg.active_path || ''}（后端未运行，尚未核验读取）`;
     case 'parse_error':
       return ' rule_check.toml 解析失败，请查看详情告警';
