@@ -381,8 +381,17 @@ async fn put_config(
     }
     let saved = !input.check_only;
     if saved {
+        let secret_rotated = previous
+            .as_ref()
+            .is_some_and(|prev| prev.shared_secret != candidate.shared_secret);
         candidate.updated_at = Some(now_rfc3339());
         write_relay_toml(&ctx.paths, &candidate)?;
+        if secret_rotated {
+            manifest::clear_peers().await;
+            conflicts::clear();
+        } else {
+            manifest::purge_foreign_group_peers(&candidate.group_id).await;
+        }
         log::info!(
             "collab: 已写入成员配置 group={} location={}",
             candidate.group_id,
@@ -518,7 +527,8 @@ async fn delete_config(State(ctx): State<CollabCtx>) -> Result<Json<Value>, ApiE
     relay::stop().await;
     let _ = std::fs::remove_file(&ctx.paths.config);
     let _ = std::fs::remove_file(&ctx.paths.state);
-    log::info!("collab: 已退出协同 was_active={was_active}");
+    let cleared_peers = manifest::clear_peers().await;
+    log::info!("collab: 已退出协同 was_active={was_active} cleared_peers={cleared_peers}");
     Ok(Json(json!({ "removed": true, "was_active": was_active })))
 }
 
@@ -3844,5 +3854,196 @@ mod tests {
         );
         assert_eq!(*pcts.last().unwrap(), 100);
         drop(guard);
+    }
+
+    /// #448：解散并换组重建后，旧组成员残留的对端行不得计入对端数、warnings 与 doctor；
+    /// 退出协同后 GET /collab/peers 为空，但台账历史保留；同组密钥错时 peers.signature 仍报 fail。
+    #[tokio::test]
+    async fn regroup_and_delete_config_drop_stale_foreign_peers_while_keeping_ledger() {
+        let _guard = lock_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_in(dir.path());
+        ctx.paths.ensure_dirs().unwrap();
+        use_paths(&ctx);
+        crate::relay::ledger::ensure_schema_blocking().unwrap();
+        crate::relay::conflicts::clear();
+
+        let secret = "0123456789abcdef0123456789abcdef";
+        // 1. 先配置旧组 1516，在 relay_peers 写入旧对端、在 relay_ledger 写入一条历史同步记录。
+        let old_cfg = json!({
+            "group_id": "1516",
+            "project_code": "SCB",
+            "location": "site-c",
+            "location_dbs": [],
+            "broker": {"host": "127.0.0.1", "port": 1, "username": "collab-1516", "password": "pw"},
+            "shared_secret": secret,
+            "advertise_base": "http://10.8.8.12:9",
+        })
+        .to_string();
+        let (st, body) = call(app(ctx.clone(), "127.0.0.1:9"), "PUT", "/api/v1/collab/config", &old_cfg).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+
+        let old_peer_manifest = json!({
+            "version": 2,
+            "group_id": "1516",
+            "location": "site-a",
+            "project_code": "SCB",
+            "location_dbs": [1112],
+            "file_server_host": "http://10.8.8.10:9/api/v1/collab/archives",
+            "relay_version": "0.1",
+            "generated_at": "2026-11-29T12:54:30Z",
+            "owned": [],
+            "held": [],
+            "sig": ""
+        })
+        .to_string();
+        {
+            let conn = rusqlite::Connection::open(&ctx.paths.sqlite).unwrap();
+            conn.execute(
+                "INSERT INTO relay_peers (location, manifest, outcome, detail, received_at) VALUES (?1, ?2, 'ok', NULL, '2026-11-29T12:54:30Z')",
+                rusqlite::params!["site-a", old_peer_manifest],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO e3d_sync_ledger (id, msg_id, direction, location, file_name, sesno_to, verify_status, created_at)
+                 VALUES ('led-old-1', 'hist-old-1', 'inbound', 'site-a', 'ams1112_0001', 5, 'ok', '2026-11-29T12:50:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO relay_inbox (id, msg_id, location, file_name, dbnum, url, state, attempts, next_retry_at, created_at, updated_at)
+                 VALUES ('inb-old-1', 'hist-old-1', 'site-a', 'ams1112_0001', 1112, 'http://10.8.8.10:9/a.cba', 'done', 1, '2026-11-29T12:50:00Z', '2026-11-29T12:50:00Z', '2026-11-29T12:50:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+
+        // 2. 调 DELETE /api/v1/collab/config 退出协同：peers.items 必须为空，台账和收件箱历史必须保留。
+        let (st, deleted) = call(app(ctx.clone(), "127.0.0.1:9"), "DELETE", "/api/v1/collab/config", "").await;
+        assert_eq!(st, StatusCode::OK, "{deleted}");
+        assert_eq!(deleted["removed"], true);
+
+        let (st, peers_after_del) = call(app(ctx.clone(), "127.0.0.1:9"), "GET", "/api/v1/collab/peers", "").await;
+        assert_eq!(st, StatusCode::OK, "{peers_after_del}");
+        assert_eq!(peers_after_del["total"], 0, "{peers_after_del}");
+        assert!(peers_after_del["items"].as_array().unwrap().is_empty());
+        assert!(peers_after_del["warnings"].as_array().unwrap().is_empty());
+
+        let conn = rusqlite::Connection::open(&ctx.paths.sqlite).unwrap();
+        let ledger_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM e3d_sync_ledger WHERE id = 'led-old-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ledger_count, 1, "退出协同不得删除台账历史记录");
+        let inbox_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM relay_inbox WHERE id = 'inb-old-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(inbox_count, 1, "退出协同不得删除收件箱历史记录");
+        drop(conn);
+
+        // 3. 切新组 ams-1516（site-c 拥有 1112）；同时模拟升级前磁盘已残留旧组 1516 的 site-a 行 + 新组健康的 site-b 行。
+        let new_cfg = json!({
+            "group_id": "ams-1516",
+            "project_code": "SCB",
+            "location": "site-c",
+            "location_dbs": [1112],
+            "broker": {"host": "127.0.0.1", "port": 1, "username": "collab-ams-1516", "password": "pw"},
+            "shared_secret": secret,
+            "advertise_base": "http://10.8.8.12:9",
+        })
+        .to_string();
+        let (st, body) = call(app(ctx.clone(), "127.0.0.1:9"), "PUT", "/api/v1/collab/config", &new_cfg).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+
+        let fresh_ts = chrono::Utc::now().to_rfc3339();
+        let new_peer_manifest = json!({
+            "version": 2,
+            "group_id": "ams-1516",
+            "location": "site-b",
+            "project_code": "SCB",
+            "location_dbs": [],
+            "file_server_host": "http://10.8.8.11:9/api/v1/collab/archives",
+            "relay_version": "0.1",
+            "generated_at": fresh_ts,
+            "owned": [],
+            "held": [],
+            "sig": ""
+        })
+        .to_string();
+        {
+            let conn = rusqlite::Connection::open(&ctx.paths.sqlite).unwrap();
+            conn.execute(
+                "INSERT INTO relay_peers (location, manifest, outcome, detail, received_at) VALUES (?1, ?2, 'ok', NULL, '2026-11-29T12:54:30Z')",
+                rusqlite::params!["site-a", old_peer_manifest],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO relay_peers (location, manifest, outcome, detail, received_at) VALUES (?1, ?2, 'ok', NULL, ?3)",
+                rusqlite::params!["site-b", new_peer_manifest, fresh_ts],
+            )
+            .unwrap();
+        }
+
+        let (st, peers_new) = call(app(ctx.clone(), "127.0.0.1:9"), "GET", "/api/v1/collab/peers", "").await;
+        assert_eq!(st, StatusCode::OK, "{peers_new}");
+        assert_eq!(peers_new["total"], 1, "只应计入同组 site-b：{peers_new}");
+        assert_eq!(peers_new["items"][0]["location"], "site-b");
+        assert!(
+            peers_new["warnings"].as_array().unwrap().is_empty(),
+            "旧组 site-a 不得触发 dbnums_overlap：{peers_new}"
+        );
+
+        let (st, doc) = call(app(ctx.clone(), "127.0.0.1:9"), "GET", "/api/v1/collab/doctor", "").await;
+        assert_eq!(st, StatusCode::OK, "{doc}");
+        let find_check = |doc: &Value, id: &str| {
+            doc["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["id"] == id)
+                .unwrap()["status"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(find_check(&doc, "peers.conflicts"), "ok", "{doc}");
+        assert_eq!(find_check(&doc, "peers.signature"), "ok", "{doc}");
+        assert_eq!(find_check(&doc, "peers.stale"), "ok", "{doc}");
+
+        // 4. 同组内共享密钥不一致时，peers.signature 仍必须报 fail。
+        {
+            let conn = rusqlite::Connection::open(&ctx.paths.sqlite).unwrap();
+            conn.execute(
+                "UPDATE relay_peers SET outcome = 'rejected', detail = 'rejected: 清单签名校验不通过' WHERE location = 'site-b'",
+                [],
+            )
+            .unwrap();
+        }
+        let (st, doc_bad_sig) = call(app(ctx.clone(), "127.0.0.1:9"), "GET", "/api/v1/collab/doctor", "").await;
+        assert_eq!(st, StatusCode::OK, "{doc_bad_sig}");
+        assert_eq!(find_check(&doc_bad_sig, "peers.signature"), "fail", "{doc_bad_sig}");
+
+        // 5. 同组轮换 shared_secret（如移出成员后轮换全组密钥 #447）后，清空旧密钥时期的 relay_peers（含被移出的同组成员），保留台账与收件箱。
+        let rotated_cfg = json!({
+            "group_id": "ams-1516",
+            "project_code": "SCB",
+            "location": "site-c",
+            "location_dbs": [],
+            "broker": { "host": "127.0.0.1", "port": 1884, "username": "u", "password": "p" },
+            "shared_secret": "b".repeat(64),
+            "advertise_base": "http://10.8.8.12:9",
+        })
+        .to_string();
+        let (st, body) = call(app(ctx.clone(), "127.0.0.1:9"), "PUT", "/api/v1/collab/config", &rotated_cfg).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let (st, peers_rotated) = call(app(ctx.clone(), "127.0.0.1:9"), "GET", "/api/v1/collab/peers", "").await;
+        assert_eq!(st, StatusCode::OK, "{peers_rotated}");
+        assert_eq!(peers_rotated["total"], 0, "轮换密钥后同组旧对端行应清空：{peers_rotated}");
+        {
+            let conn = rusqlite::Connection::open(&ctx.paths.sqlite).unwrap();
+            let ledger_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM e3d_sync_ledger", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ledger_count, 1, "轮换密钥不得清空历史同步台账");
+        }
     }
 }

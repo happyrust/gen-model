@@ -216,6 +216,7 @@ pub async fn start(request: StartRequest) -> anyhow::Result<StartOutcome> {
 
     // 重新激活先清空。订阅端若再收到仍冲突的清单会重新登记；不再冲突的旧记录不会粘住。
     conflicts::clear();
+    manifest::purge_foreign_group_peers(&config.group_id).await;
     let publisher_health = ConnCellHandle::new_not_running_labeled("publisher", &config.location);
     publisher_health.reset_for_activation(activated_at);
     let publisher_reporter = publisher_health.reporter(Arc::clone(&clock));
