@@ -3803,7 +3803,7 @@ mod tests {
     /// journal（其余四条的 ReplaySafe 由 [`room_writes_are_journal_admissible`] 管）。
     #[test]
     fn every_room_edge_delete_walks_the_graph_instead_of_scanning_the_edge_table() {
-        use crate::data_interface::staging::replay_safe::validate_statement;
+        use crate::data_interface::statement_check::validate_statement;
 
         let element = RefnoEnum::from("4000000001_20");
         let room = RefnoEnum::from("4000000001_1");
@@ -3876,17 +3876,17 @@ mod tests {
     /// 窗口内任何非空归属写入都会失败并落 pending（2026-08-06 审核 H1）。
     #[test]
     fn room_writes_are_journal_admissible() {
-        use crate::data_interface::staging::replay_safe;
+        use crate::data_interface::statement_check;
 
         let panel_sql = render_room_relate_write(
             panel(),
             &members([member(20, 8, 12.5), member(24, 4, 450.0)]),
             "K100",
         );
-        replay_safe::validate_statement(&panel_sql)
+        statement_check::validate_statement(&panel_sql)
             .unwrap_or_else(|error| panic!("整间分支必须可进 journal：{error}\n{panel_sql}"));
         assert!(
-            replay_safe::is_explicit_transaction(&panel_sql),
+            statement_check::is_explicit_transaction(&panel_sql),
             "整间写入必须保持显式事务（写回时独占一块原子重放）:\n{panel_sql}"
         );
 
@@ -3900,10 +3900,10 @@ mod tests {
             }],
             &[],
         );
-        replay_safe::validate_statement(&element_sql)
+        statement_check::validate_statement(&element_sql)
             .unwrap_or_else(|error| panic!("元素分支必须可进 journal：{error}\n{element_sql}"));
         assert!(
-            replay_safe::is_explicit_transaction(&element_sql),
+            statement_check::is_explicit_transaction(&element_sql),
             "元素写入必须保持显式事务（写回时独占一块原子重放）:\n{element_sql}"
         );
     }
@@ -4418,7 +4418,7 @@ mod tests {
     /// 只断言文本长什么样。
     #[test]
     fn both_room_panel_writes_are_admitted_into_the_window_journal() {
-        use crate::data_interface::staging::replay_safe::validate_statement;
+        use crate::data_interface::statement_check::validate_statement;
 
         let room = RoomPanels {
             room: RefnoEnum::from("4000000001_1"),

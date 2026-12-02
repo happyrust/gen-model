@@ -12,10 +12,7 @@ use aios_core::parsed_data::geo_params_data::PdmsGeoParam;
 use aios_core::room::room::GLOBAL_AABB_TREE;
 use aios_core::shape::pdms_shape::{PlantMesh, RsVec3};
 use aios_core::tool::float_tool::{dvec4_round_3, f64_round};
-use aios_core::{
-    RefU64, RefnoEnum, gen_bytes_hash, get_inst_relate_keys, query_deep_neg_inst_refnos,
-    query_deep_visible_inst_refnos,
-};
+use aios_core::{RefU64, RefnoEnum, gen_bytes_hash, get_inst_relate_keys};
 use aios_core::{get_db_option, init_test_surreal};
 use anyhow::anyhow;
 use dashmap::DashMap;
@@ -407,6 +404,33 @@ pub(crate) async fn process_meshes_update_db_deep_report(
         );
     }
     report
+}
+
+async fn query_deep_visible_inst_refnos(refno: RefnoEnum) -> anyhow::Result<Vec<RefnoEnum>> {
+    match crate::data_interface::tree_idx::visible_inst_refnos_on(&aios_core::SUL_DB, refno).await
+    {
+        Ok(Some(items)) => Ok(items),
+        Ok(None) => aios_core::query_deep_visible_inst_refnos(refno).await,
+        Err(error) => {
+            log::warn!(
+                "[tree_idx] query_deep_visible_inst_refnos 查询 {refno} 失败，改走 pe_owner: {error:#}"
+            );
+            aios_core::query_deep_visible_inst_refnos(refno).await
+        }
+    }
+}
+
+async fn query_deep_neg_inst_refnos(refno: RefnoEnum) -> anyhow::Result<Vec<RefnoEnum>> {
+    match crate::data_interface::tree_idx::neg_inst_refnos_on(&aios_core::SUL_DB, refno).await {
+        Ok(Some(items)) => Ok(items),
+        Ok(None) => aios_core::query_deep_neg_inst_refnos(refno).await,
+        Err(error) => {
+            log::warn!(
+                "[tree_idx] query_deep_neg_inst_refnos 查询 {refno} 失败，改走 pe_owner: {error:#}"
+            );
+            aios_core::query_deep_neg_inst_refnos(refno).await
+        }
+    }
 }
 
 async fn process_one_model_root(
