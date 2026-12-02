@@ -233,6 +233,7 @@ pub struct Step {
     #[serde(default)]
     pub fail_roots: Vec<String>,
     /// 清钩子重启（与 `fail_roots` 反向）：去掉 `AIOS_TEST_FAIL_ROOTS` 再冷重启，证明「库健康后下一任务再试」真的会重跑（INC-H05）。
+    /// 若同一步还设了 `push_while_down: true`（且非 `hold_primary`），则在同一次停机期间先清钩子并推文件后再冷重启，避免旧文件先在启动期抢跑。
     #[serde(default)]
     pub clear_fail_injection: bool,
     /// 这一窗**预期失败**：设了就**不等 `wait_in_sync`**（三水位本就不该追上来），改为等任务落终态，再判
@@ -336,7 +337,7 @@ pub struct Step {
     #[serde(default)]
     pub log_must_contain: Vec<String>,
     /// 后端停着的时候推文件：先停服务，推这一步的文件，再用同一套环境变量拉起来，然后照常等水位、跑断言。
-    /// 「停机期间有人保存，启动之后自己补」就是这个形状。
+    /// 「停机期间有人保存，启动之后自己补」就是这个形状；若同一步设了 `fail_roots` / `clear_fail_injection`，会在停机期间一并更新环境变量再推文件拉起。
     #[serde(default)]
     pub push_while_down: bool,
     /// 一窗做到一半杀掉后端再起：推文件 → 等这一步开始之后的日志里出现这一句 → 杀进程 → 拉起 → 照常等水位、跑断言。
