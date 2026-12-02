@@ -854,18 +854,24 @@ fn switch_is_on(raw: Option<&str>) -> bool {
 /// 数据窗口维护索引时读它、读完就清（[`begin_window_on`]）。
 const MARKER_BASE: &str = "tree_idx_sesno";
 
-/// 开工那一句里给写入标记行抄的那一格的右边：状态行此刻对到的水位。状态行的键规则版本不对、
-/// 或者库里有属主行缺失的元素（`dangling` 不是 0）时是 NONE。要排在作废状态行的那一句之前。
+/// 写入标记行上跟着 [`MARKER_BASE`] 一起抄的另一格：那时这个库的索引有多少行。窗口改完索引行之后的行数从它加减得出，
+/// 不去数整库的索引行（数一遍的开销跟着库的大小走）。
+const MARKER_ROWS: &str = "tree_idx_rows";
+
+/// 开工那一句里给写入标记行抄的那两格：状态行此刻对到的水位和行数。状态行的键规则版本不对、
+/// 或者库里有属主行缺失的元素（`dangling` 不是 0）时都是 NONE。要排在作废状态行的那一句之前。
 pub(crate) fn render_base_for_marker(dbnum: u32) -> String {
+    let aligned =
+        format!("FROM ONLY {STATE_TABLE}:{dbnum} WHERE layout = {LAYOUT} AND dangling = 0");
     format!(
-        "{MARKER_BASE} = (SELECT VALUE sesno FROM ONLY {STATE_TABLE}:{dbnum} \
-         WHERE layout = {LAYOUT} AND dangling = 0)"
+        "{MARKER_BASE} = (SELECT VALUE sesno {aligned}), \
+         {MARKER_ROWS} = (SELECT VALUE rows {aligned})"
     )
 }
 
-/// 不随数据窗口维护的任务（只写模型、只写房间、整库初始化）开工时把那一格清掉，不让上一次任务的值留着。
+/// 不随数据窗口维护的任务（只写模型、只写房间、整库初始化）开工时把那两格清掉，不让上一次任务的值留着。
 pub(crate) fn render_no_base_for_marker() -> String {
-    format!("{MARKER_BASE} = NONE")
+    format!("{MARKER_BASE} = NONE, {MARKER_ROWS} = NONE")
 }
 
 /// 推进数据水位的那一笔事务里写回状态行（排在推进水位的那一句之后）：索引已经随窗口改到了新水位。
@@ -1015,9 +1021,9 @@ pub struct UpkeepReport {
     pub removed: usize,
     /// 键变了的变更元素数（搬家的、祖先搬了家的）：它们名下没变的子孙跟着换前缀。
     pub moved: usize,
-    /// 维护之后这个库的索引行数。
+    /// 维护之后这个库的索引行数：开工时抄下的行数，加上这一窗新建的行，减去删掉的行。
     pub rows: u64,
-    /// 索引这一步自己用了多久：读变更元素的行、算键、改索引行、数行数。不含中间落 `pe` 行的时间。
+    /// 索引这一步自己用了多久：读变更元素的行、算键、改索引行。不含中间落 `pe` 行的时间。
     pub elapsed_ms: u64,
 }
 
@@ -1028,6 +1034,8 @@ pub(crate) struct WindowUpkeep {
     dbnum: u32,
     changed: Vec<RefU64>,
     before: HashMap<RefU64, Seat>,
+    /// 任务开工时这个库的索引行数（写入标记行上抄的那一格）。
+    base_rows: u64,
     /// 读换了位置的元素窗口前那一段区间时，一页几行。
     page: usize,
     /// 开工这一步（读标记、读变更元素窗口前的行）用了多久。
@@ -1084,20 +1092,25 @@ async fn try_begin_window_on(
     wait: Duration,
 ) -> anyhow::Result<Result<WindowUpkeep, &'static str>> {
     let started = Instant::now();
-    // 读出开工时抄下的那一格，同时清掉它。
-    let base: Option<i32> = db
+    // 读出开工时抄下的那两格，同时清掉它们。
+    let mut noted = db
         .query(format!(
             "RETURN {marker}:{dbnum}.{MARKER_BASE};\n\
-             UPDATE {marker}:{dbnum} SET {MARKER_BASE} = NONE RETURN NONE;",
+             RETURN {marker}:{dbnum}.{MARKER_ROWS};\n\
+             UPDATE {marker}:{dbnum} SET {MARKER_BASE} = NONE, {MARKER_ROWS} = NONE RETURN NONE;",
             marker = super::write_state::WRITE_STATE_TABLE
         ))
         .await
         .with_context(|| format!("读 dbnum={dbnum} 开工时索引对到的水位没送达"))?
         .check()
-        .with_context(|| format!("读 dbnum={dbnum} 开工时索引对到的水位失败"))?
+        .with_context(|| format!("读 dbnum={dbnum} 开工时索引对到的水位失败"))?;
+    let base: Option<i32> = noted
         .take(0)
         .with_context(|| format!("解 dbnum={dbnum} 开工时索引对到的水位失败"))?;
-    let Some(base) = base else {
+    let base_rows: Option<u64> = noted
+        .take(1)
+        .with_context(|| format!("解 dbnum={dbnum} 开工时索引的行数失败"))?;
+    let (Some(base), Some(base_rows)) = (base, base_rows) else {
         return Ok(Err("任务开工时索引没有对齐"));
     };
     let Some(watermark) = DbnumState::read_on(db, dbnum).await? else {
@@ -1129,6 +1142,7 @@ async fn try_begin_window_on(
         dbnum,
         changed,
         before,
+        base_rows,
         page: READ_ROWS,
         spent: started.elapsed(),
         _serial: serial,
@@ -1246,6 +1260,8 @@ impl WindowUpkeep {
         let mut removals = BTreeSet::new();
         let mut writes = HashMap::new();
         let mut moves = Vec::new();
+        // 写在原有的键上、不新建行的：键没变只换了类型的。
+        let mut rewritten = 0usize;
         for refno in &self.changed {
             let before = self.before.get(refno);
             let now = &after[refno];
@@ -1265,6 +1281,7 @@ impl WindowUpkeep {
                     && seat.noun != now.noun
                 {
                     writes.insert(key.clone(), row);
+                    rewritten += 1;
                 }
             } else {
                 // 顶上的 WORL 的键是 `[dbnum]`，那一段是整个库。动到它（新增、删除、挪走）的窗口不在这里猜。
@@ -1339,10 +1356,23 @@ impl WindowUpkeep {
         }
 
         // 先删后写。一个键既要删又要写的（不该有，键以元素自己收尾）以写为准。
+        let wanted_gone = removals.len();
         let removals = removals
             .into_iter()
             .filter(|key| !writes.contains_key(key))
             .collect::<Vec<_>>();
+        // 行数不去数整库：开工时抄下的行数，加上这一窗新建的行（写的行里去掉写在原有的键上的），减去删掉的行。
+        // 减不动说明抄下的行数和索引对不上，不猜，交回整库对账。这时索引行一行都还没动。
+        let on_existing_keys = rewritten + (wanted_gone - removals.len());
+        let rows = writes
+            .len()
+            .checked_sub(on_existing_keys)
+            .and_then(|created| {
+                (self.base_rows + created as u64).checked_sub(removals.len() as u64)
+            });
+        let Some(rows) = rows else {
+            return Ok(Err("开工时抄下的索引行数和这一窗的改动对不上"));
+        };
         for chunk in removals.chunks(DELETE_KEYS) {
             let keys = chunk
                 .iter()
@@ -1369,26 +1399,13 @@ impl WindowUpkeep {
             )
             .await?;
         }
-        let rows = db
-            .query(format!(
-                "SELECT count() AS count FROM {} GROUP ALL;",
-                library_range(dbnum)
-            ))
-            .await
-            .with_context(|| format!("数 dbnum={dbnum} 的索引行没送达"))?
-            .check()
-            .with_context(|| format!("数 dbnum={dbnum} 的索引行失败"))?
-            .take::<Vec<CountRow>>(0)
-            .with_context(|| format!("解 dbnum={dbnum} 的索引行数失败"))?
-            .first()
-            .map_or(0, |row| row.count);
         Ok(Ok(UpkeepReport {
             dbnum,
             changed: self.changed.len(),
             written: writes.len(),
             removed: removals.len(),
             moved: moves.len(),
-            rows: rows as u64,
+            rows,
             elapsed_ms: (self.spent + started.elapsed()).as_millis() as u64,
         }))
     }
@@ -3141,7 +3158,7 @@ mod tests {
 
     /// 随手维护管不了的窗口不硬来：状态行不写回，任务收尾后整库对账，索引照样是对的。
     /// 管不了的情形：开工时索引没对齐；窗口中途失败过（抄下来的那一格只用一次）；有元素的属主那一行不在库里；
-    /// 属主在别的库里；属主成环；动到 WORL 自己；变更元素不属于这个库；正好有对账在跑。
+    /// 属主在别的库里；属主成环；动到 WORL 自己；变更元素不属于这个库；正好有对账在跑；抄下来的行数对不上。
     #[tokio::test]
     async fn windows_the_upkeep_cannot_follow_are_left_to_the_full_reconcile() {
         let db = database().await;
@@ -3292,6 +3309,13 @@ mod tests {
         );
         drop(reconciling);
         seed(&db, write_state::render_mark_finished(DB)).await;
+        done(&db).await;
+        assert_in_step(&db, "有对账在跑的那一窗之后").await;
+
+        // 状态行上的行数被改小了：这一窗要删的行比它还多，新的行数算不出来。不猜，一行索引都不动，交回整库对账。
+        seed(&db, format!("UPDATE {STATE_TABLE}:{DB} SET rows = 0;")).await;
+        assert_eq!(window(&db, 20, &[equi], gone(equi)).await, None);
+        assert!(!ready_on(&db, DB).await.unwrap(), "状态行没有写回");
         done(&db).await;
         assert_in_step(&db, "最后").await;
     }
