@@ -22,6 +22,7 @@
 - 2026-11-26 只加（`schema` 仍是 1，ADR-108）：新端点 `GET /v1/project`、`GET /v1/project/elements`（6.16）；任务种类 `reinit_meta`（5.1）；`caps` 多 `project`（3.2）；队列行的 `pause_release` 多一个取值 `manual_reinit`（人工点名的必备数据重新初始化，增量同步暂停时照样执行）；夹具多两份 `project-meta.json`、`project-elements.json`。
 - 2026-11-27 只加（`schema` 仍是 1）：新端点 `GET /v1/name-diff`（6.17，名称口径：同一个库里名称相同就是同一个构件，网页「增量任务」页的「按名称」一档用）；`caps` 多 `name_diff`（3.2）；夹具多一份 `name-diff.json`。
 - 2026-11-26 只加（`schema` 仍是 1，ADR-110）：状态的 `backend` 多三格可缺省的 `essential_verdict`、`essential_reason`、`essential_counts`（必备数据启动入库的结论，3.3）；队列行的 `pause_release` 多一个取值 `startup`（后端启动那一轮把必备数据库追到文件的最新会话，增量同步暂停时照样出队）。自动升级（6.8）换完文件、起服务以后的检查在 `essential_verdict = loading` 时接着等、`failed` 时不算通过。
+- 2026-12-02 只加（`schema` 仍是 1）：新端点 `GET /v1/rule-check/overview`（6.18，只读汇总后端 4 条规则目录端点与站点 `rule_check.toml` 外置配置状态）；`caps` 多 `rule_check`（3.2）；夹具多一份 `rule-check-overview.json`。
 - 文中主机一律写 `<服务器地址>`，没有真实地址、口令、令牌。
 
 ---
@@ -117,6 +118,7 @@
 | `GET /v1/project` | 必备数据库的状态表（按需读，不进状态轮询）〔新增〕 | `ProjectMeta` | `project-meta.json` |
 | `GET /v1/project/elements?dbnum=&noun=&q=&start=&limit=` | 必备数据库在库里的元素一页（免令牌模式也要令牌）〔新增〕 | `MetaElementPage` | `project-elements.json` |
 | `GET /v1/name-diff?dbnum=&a=&b=&from=&refno=&category=&unchanged=&rows=&limit=&cursor=` | 名称口径的结果：一批增量、两个会话之间、或以上一次提资为基准（按需读，不进状态轮询）〔新增〕 | `NameDiffView` | `name-diff.json` |
+| `GET /v1/rule-check/overview` | 规范校验只读概览：4 引擎规则目录与 `rule_check.toml` 查找/解析状态（6.18）〔新增〕 | `RuleCheckOverviewReply` | `rule-check-overview.json` |
 | `GET /v1/config` | 配置摘要（白名单字段） | `ConfigSummary` | `config.json` |
 | `PUT /v1/config/project` | 改 `[project]`，然后自动 `doctor` | 202 `JobAccepted` | `configure-request.json`（请求） |
 | `PUT /v1/config/services` | 改服务端口与 `loopback_only` / `stack.name` / 房间开关与关键字，同步 `work\*\DbOption.toml` | 200 `OkResponse` | — |
@@ -179,7 +181,7 @@
 
 `AgentInfo`：`agent`、`instance`（这次运行的标识，`<启动时刻>-<进程号>`；变了 = 代理重启过）、`name`、`root`、`stack_version`、`agent_started_at`、`listen`（实际在听的地址）、`caps`、`backend`（「真实服务（stack）」/「模拟数据」，同 `StackDriver::source_label`）、`mock`。
 
-`caps` 现有：`status.long_poll`、`status.summary`、`logs`、`logs.wait`、`notices`、`jobs`、`jobs.output`、`jobs.cancel`、`queue`、`dbnums`、`rooms`（有 `GET /v1/rooms`；给不给得出清单看那个端点答复里的 `state`，见 6.11）、`project`（有 `GET /v1/project`、`GET /v1/project/elements` 与任务 `reinit_meta`；后端给不给得出看答复里的 `state`，见 6.16）、`name_diff`（有 `GET /v1/name-diff`；后端给不给得出看答复里的 `state`，见 6.17）、`config`、`config.project`、`config.services`、`services.versions`、`services.push`、`fs.probe`、`refresh`、`upgrade.v1`、`upgrade.skip_installed`（收升级清单时只要这次要换、盘上又没有的内容，现状里多给 `installed_sha256`、`release_json_sha256`，见 `docs/UPGRADE-DESIGN.md` 4.1、4.4）；当后端支持单服务停起时含 `jobs.stop_single`；mock 身份另有 `debug.fault`、`debug.fixture`；管得了多个站点的代理另有 `sites.v1`（6.12）；有服务守护的代理另有 `watchdog.v1`（6.13，每个站点都报）；有异地协同转发的代理另有 `collab.v1`（6.14，每个站点都报）；有协同实况转发的代理另有 `collab.activity.v1`（6.14，每个站点都报，不进只对默认站点开放的那一组）；托管 mosquitto 的代理另有 `broker.v1`（6.14，只在默认站点的 `/v1/info` 报，带着别的站点来问时拿掉）；有数据管理的代理另有 `db.v1`（6.15，每个站点都报），开着写模式的另有 `db.write.v1`（6.15，`agent.toml` 的 `db_write = false` 时不报）。老面板据此知道新代理多了什么。
+`caps` 现有：`status.long_poll`、`status.summary`、`logs`、`logs.wait`、`notices`、`jobs`、`jobs.output`、`jobs.cancel`、`queue`、`dbnums`、`rooms`（有 `GET /v1/rooms`；给不给得出清单看那个端点答复里的 `state`，见 6.11）、`project`（有 `GET /v1/project`、`GET /v1/project/elements` 与任务 `reinit_meta`；后端给不给得出看答复里的 `state`，见 6.16）、`name_diff`（有 `GET /v1/name-diff`；后端给不给得出看答复里的 `state`，见 6.17）、`rule_check`（有 `GET /v1/rule-check/overview`，见 6.18）、`config`、`config.project`、`config.services`、`services.versions`、`services.push`、`fs.probe`、`refresh`、`upgrade.v1`、`upgrade.skip_installed`（收升级清单时只要这次要换、盘上又没有的内容，现状里多给 `installed_sha256`、`release_json_sha256`，见 `docs/UPGRADE-DESIGN.md` 4.1、4.4）；当后端支持单服务停起时含 `jobs.stop_single`；mock 身份另有 `debug.fault`、`debug.fixture`；管得了多个站点的代理另有 `sites.v1`（6.12）；有服务守护的代理另有 `watchdog.v1`（6.13，每个站点都报）；有异地协同转发的代理另有 `collab.v1`（6.14，每个站点都报）；有协同实况转发的代理另有 `collab.activity.v1`（6.14，每个站点都报，不进只对默认站点开放的那一组）；托管 mosquitto 的代理另有 `broker.v1`（6.14，只在默认站点的 `/v1/info` 报，带着别的站点来问时拿掉）；有数据管理的代理另有 `db.v1`（6.15，每个站点都报），开着写模式的另有 `db.write.v1`（6.15，`agent.toml` 的 `db_write = false` 时不报）。老面板据此知道新代理多了什么。
 
 ### 3.3 `GET /v1/status?since=<seq>&summary=0|1`
 
@@ -851,6 +853,21 @@ ADR-109。网页的「数据管理」页照 Surrealist 浏览站点库里的表�
 - **鉴权**与其余只读接口一样，带站点的写法同样。只认 `GET`，其余方法 405 并带 `Allow: GET`。
 - **新旧混用**：老代理没有这个端点（404），`caps` 里也没有 `name_diff`，客户端据此写「面板服务版本较旧」；老后端没有
   `/api/v1/name-diff`，`state` 是 `backend_too_old`；老后端不认 `from`（按缺省入口处理或回 400），那句话照实放在 `reason`。
+
+### 6.18 规范校验目录与配置：`GET /v1/rule-check/overview`〔新增〕
+
+只读汇聚当前站点后端（`gen-model`）4 条规则目录端点（`spatial`：`/api/v1/rule-check/rules`、`bran`：`/api/v1/rule-check/bran/rules`、`rooms`：`/api/v1/rule-check/rooms/rules`、`attrs`：`/api/v1/rule-check/attrs/rules`）与 `rule_check.toml` 外置配置的发现和解析结果，用于部署面板概览就绪度卡与「规范规则」只读页；不缓存、不写磁盘、不触发校验执行。模拟站点按当前快照状态返回对应禁用/离线摘要，后端就绪时返回夹具 `rule-check-overview.json`。
+
+- **应答** `RuleCheckOverviewReply { schema, agent_version, at, backend_enabled, backend_port, backend_reachable, total_rules, ready_engines, total_engines, engines[], rules[], config }`：
+  - `engines[]`：`RuleCheckEngineStatus { engine, label, endpoint, state, rule_count, http_status, error }`；`state` 为 `ok`、`unsupported`（后端返回 404/405/501）、`offline`、`disabled`、`error`、`unknown`。仅当状态快照确认站点已配置（`!first_run`）且后端进程健康（`SvcState::Ok`）时才向后端发起目录请求；未配置或非 `Ok` 状态直接生成 `disabled` / `offline` 摘要，不盲探端口。
+  - `rules[]`：`RuleCheckCatalogRow { engine, id, issue, discipline, title, requirement, unit, threshold_mm, precise_refinable, relation }`。
+  - `config`：`RuleCheckConfigSummary { state, explicit, active_path, backend_supports_config, candidates[], sections[], warning, rooms_configured, rooms_summary, scope_naming_configured, scope_naming_summary }`：
+    - `state`：`loaded`、`default_only`、`missing_explicit`、`parse_error`、`unknown`；`candidates[]` 为 `{ source, path, exists, active }`，`source` 依次可为 `RULE_CHECK_CONFIG`、`dirname(DB_OPTION_FILE)`、`backend_work_dir`、`backend_resource`。
+    - `backend_supports_config`：`true` 表示已确认后端支持读取 `rule_check.toml`（目录返回 `precise_refinable` / `relation`）；`false` 表示旧版本后端（仍沿用内置默认参数）；`null` 表示后端未就绪或未知。
+    - 查找仅读取 `[backend]` 的 `work_dir` 与 `[backend.env]` 中 `RULE_CHECK_CONFIG`、`DB_OPTION_FILE` 两个路径键（Windows 大小写不敏感、Linux 区分大小写，其余 `[backend.env]` 绝不读取也不回传）；`sections` 仅列出 `rooms` / `scope_naming` 已出现项；解析错误仅报字节偏移范围与脱敏错误说明，不回传源码行内容。
+    - `[rooms]` 白名单含全部 11 项（5 个字符串列表 + `cabinet_row_gap_max_mm`、`cabinet_row_depth_tol_mm`、`exit_min_spacing_mm`、`exit_2_room_len_mm`、`exit_3_room_len_mm`、`door_search_margin_mm`），`[scope_naming]` 含全部 5 个字符串列表；列表保持 `Option<Vec<String>>` 以区分未配置（`null`）与显式置空（`[]`）。
+- **状态码**：只要代理路由合法均返回 HTTP `200`（单引擎离线或老后端 404 记入对应 `engines[].state`），其余 HTTP 方法返回 `405` 并带 `Allow: GET`。
+- **鉴权与新旧混用**：与 `GET /v1/config` / `GET /v1/rooms` 同口径（令牌模式需 Bearer，免令牌模式 `--no-auth` 下对 `GET` 放行，支持 `/v1/sites/<名字>/rule-check/overview`）。老代理没有该端点（404）且 `/v1/info` 的 `caps` 不含 `rule_check`，新版网页据此跳过请求并提示代理版本较旧；老后端未开放个别目录接口时对应引擎记 `unsupported`，若后端尚不支持读取 `rule_check.toml`（`backend_supports_config = false`）界面不得误标本地配置「已生效」。
 
 ---
 

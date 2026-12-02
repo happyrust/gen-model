@@ -1,0 +1,316 @@
+-- ============================================================================
+-- 01_setup_stru.mac
+-- Module: Design
+-- Target DB: 250132 (anchored via /SITE-PIPING-AREA01 -> WORLD)
+-- Purpose: Create structural baseline environment (/RC-LAYOUT-STRU) in clean
+--          coordinates (East 500000..630000, North 0..60000, Up -200..3700):
+--   * Lower ground FLOOR (top Z=0) & Upper ceiling FLOOR (bottom Z=3500)
+--   * North reference STWALL (Y: 0..200, Z: 0..3500) & Path boundary STWALL
+--   * Dedicated columns (SCTN) and overhead/lateral beams (SCTN) for Groups A, B, D
+-- ============================================================================
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P RC-LAYOUT-01-SETUP-STRU-ALIVE
+
+/SITE-PIPING-AREA01
+OWNER
+!world = !!CE
+Q REF
+Q DBNUM
+
+-- Idempotent cleanup of /RC-LAYOUT-STRU
+VAR !oldSites COLLECT ALL SITE WITH (NAME EQ '/RC-LAYOUT-STRU') FOR CE
+DO !s VALUES !oldSites
+  !!CE = !s.dbref()
+  DELETE SITE
+ENDDO
+
+!!CE = !world
+NEW SITE /RC-LAYOUT-STRU
+Q REF
+Q NAME
+NEW ZONE /RC-LAYOUT-STRU-Z
+Q REF
+Q NAME
+NEW STRU /RC-LAYOUT-STRU-MAIN
+!stru = !!CE
+Q REF
+Q NAME
+
+-- 1. Floor slabs (Ground top Z=0; Ceiling bottom Z=3500; Path ground top Z=0)
+!!CE = !stru
+NEW FRMW /RC-STRU-SLABS
+!frmwSlabs = !!CE
+Q REF
+Q NAME
+
+-- Ground slab covering Groups A & B: X 500000..570000, Y 0..30000, Z -200..0
+NEW FLOOR /RC-FLOOR-GROUND
+POS E 0 N 0 U -200 WRT /*
+Q REF
+Q NAME
+NEW PLOO
+HEIG 200
+NEW PAVE
+POS E 500000 N 0 U 0
+NEW PAVE
+POS E 570000 N 0 U 0
+NEW PAVE
+POS E 570000 N 30000 U 0
+NEW PAVE
+POS E 500000 N 30000 U 0
+
+-- Upper ceiling slab for A-01 & A-03: X 500000..514000, Y 0..30000, Z 3500..3700 (leaves A-05 riser at X=515000 open)
+!!CE = !frmwSlabs
+NEW FLOOR /RC-FLOOR-CEILING
+POS E 0 N 0 U 3500 WRT /*
+Q REF
+Q NAME
+NEW PLOO
+HEIG 200
+NEW PAVE
+POS E 500000 N 0 U 0
+NEW PAVE
+POS E 514000 N 0 U 0
+NEW PAVE
+POS E 514000 N 30000 U 0
+NEW PAVE
+POS E 500000 N 30000 U 0
+
+-- Localized ceiling slab directly above only the low horizontal leg of A-05 (X 516500..519000, Y 4000..6000, Z 3500..3700)
+!!CE = !frmwSlabs
+NEW FLOOR /RC-FLOOR-CEIL-A05-TRAP
+POS E 0 N 0 U 3500 WRT /*
+Q REF
+Q NAME
+NEW PLOO
+HEIG 200
+NEW PAVE
+POS E 516500 N 4000 U 0
+NEW PAVE
+POS E 519000 N 4000 U 0
+NEW PAVE
+POS E 519000 N 6000 U 0
+NEW PAVE
+POS E 516500 N 6000 U 0
+
+-- Ground slab for Group D walkway touch-trap test: X 600000..614000, Y 40000..50000, Z -200..0
+!!CE = !frmwSlabs
+NEW FLOOR /RC-FLOOR-PATH-GROUND
+POS E 0 N 0 U -200 WRT /*
+Q REF
+Q NAME
+NEW PLOO
+HEIG 200
+NEW PAVE
+POS E 600000 N 40000 U 0
+NEW PAVE
+POS E 614000 N 40000 U 0
+NEW PAVE
+POS E 614000 N 50000 U 0
+NEW PAVE
+POS E 600000 N 50000 U 0
+
+-- 2. Walls (STWALL under CWALL; thickness=200mm, height=3500mm)
+!!CE = !stru
+NEW FRMW /RC-STRU-WALLS
+Q REF
+Q NAME
+NEW CWALL /RC-CWALL-MAIN
+!cwall = !!CE
+Q REF
+Q NAME
+
+-- North wall for Group A pipe/valve clearance: X 500000..530000, Y 0..200, Z 0..3500
+!!CE = !cwall
+NEW STWALL /RC-WALL-NORTH
+SPRE /SINGLE-SPCO
+DESP 200 3500
+JLIN NA
+JUSL NA
+POSS E 500000 N 0 U 0 WRT /*
+POSE E 530000 N 0 U 0 WRT /*
+Q REF
+Q NAME
+
+-- Boundary wall for Group D walkway touch-trap: X 600000..610000, Y 40000..40200, Z 0..3500
+!!CE = !cwall
+NEW STWALL /RC-WALL-PATH
+SPRE /SINGLE-SPCO
+DESP 200 3500
+JLIN NA
+JUSL NA
+POSS E 600000 N 40000 U 0 WRT /*
+POSE E 610000 N 40000 U 0 WRT /*
+Q REF
+Q NAME
+
+-- 3. Columns & Beams (SCTN /CH-HW100x100x16.9 -> exact +/-50mm half-extents)
+!!CE = !stru
+NEW FRMW /RC-STRU-STEEL
+!frmwSteel = !!CE
+Q REF
+Q NAME
+NEW SBFR /RC-SBFR-COLS
+!sbCols = !!CE
+Q REF
+Q NAME
+
+-- Column for A-04 U-shaped branch union-box trap: WVOL [511950..512050, 4950..5050, 0..3500]
+!!CE = !sbCols
+NEW SCTN /RC-COL-A01-TRAP
+SPRE /CH-HW100x100x16.9
+JUSL NA
+POSS E 512000 N 5000 U 0 WRT /*
+POSE E 512000 N 5000 U 3500 WRT /*
+Q REF
+Q NAME
+
+-- Column for A-06 flange-to-column fail (30mm < 50mm): WVOL [520950..521050, 4950..5050, 0..3500]
+!!CE = !sbCols
+NEW SCTN /RC-COL-A02-FLAN-FAIL
+SPRE /CH-HW100x100x16.9
+JUSL NA
+POSS E 521000 N 5000 U 0 WRT /*
+POSE E 521000 N 5000 U 3500 WRT /*
+Q REF
+Q NAME
+
+-- Column for A-07 flange-to-column pass (90mm >= 50mm): WVOL [523950..524050, 4950..5050, 0..3500]
+!!CE = !sbCols
+NEW SCTN /RC-COL-A02-FLAN-PASS
+SPRE /CH-HW100x100x16.9
+JUSL NA
+POSS E 524000 N 5000 U 0 WRT /*
+POSE E 524000 N 5000 U 3500 WRT /*
+Q REF
+Q NAME
+
+-- Columns for A-18 remote actuator -YC clearance (150mm fail, 300mm pass, 150mm non-YC control)
+!!CE = !sbCols
+NEW SCTN /RC-COL-A19-YC-FAIL
+SPRE /CH-HW100x100x16.9
+JUSL NA
+POSS E 556000 N 14000 U 0 WRT /*
+POSE E 556000 N 14000 U 3500 WRT /*
+Q REF
+Q NAME
+
+!!CE = !sbCols
+NEW SCTN /RC-COL-A19-YC-PASS
+SPRE /CH-HW100x100x16.9
+JUSL NA
+POSS E 559000 N 14000 U 0 WRT /*
+POSE E 559000 N 14000 U 3500 WRT /*
+Q REF
+Q NAME
+
+!!CE = !sbCols
+NEW SCTN /RC-COL-A19-NOYC-CTRL
+SPRE /CH-HW100x100x16.9
+JUSL NA
+POSS E 562000 N 14000 U 0 WRT /*
+POSE E 562000 N 14000 U 3500 WRT /*
+Q REF
+Q NAME
+
+-- Beams for valve handwheel top clearance (layout-007) and OLET installation clearance (layout-022..025)
+!!CE = !frmwSteel
+NEW SBFR /RC-SBFR-BEAMS
+!sbBeams = !!CE
+Q REF
+Q NAME
+
+-- A-15a: Beam 60mm above valve top (/A3B/VG100 top Z=1200+611=1811 -> beam bottom Z=1871 -> center Z=1921)
+!!CE = !sbBeams
+NEW SCTN /RC-BEAM-A07-VALV-FAIL
+SPRE /CH-HW100x100x16.9
+JUSL NA
+POSS E 540500 N 5000 U 1921 WRT /*
+POSE E 541500 N 5000 U 1921 WRT /*
+Q REF
+Q NAME
+
+-- A-15b: Beam 250mm above valve top (valve top Z=2105 -> beam bottom Z=2355 -> center Z=2405)
+!!CE = !sbBeams
+NEW SCTN /RC-BEAM-A07-VALV-PASS
+SPRE /CH-HW100x100x16.9
+JUSL NA
+POSS E 543500 N 5000 U 2405 WRT /*
+POSE E 544500 N 5000 U 2405 WRT /*
+Q REF
+Q NAME
+
+-- Group B OLET obstacle beams (OLET top Z=1608 for upright; North face Y=24108 for +Y lateral):
+-- B-06 LT upright fail: 150mm above OLET top (beam bottom Z=1758 -> center Z=1808)
+!!CE = !sbBeams
+NEW SCTN /RC-BEAM-B-LT-UP-FAIL
+SPRE /CH-HW100x100x16.9
+JUSL NA
+POSS E 520500 N 24000 U 1808 WRT /*
+POSE E 521500 N 24000 U 1808 WRT /*
+Q REF
+Q NAME
+
+-- B-07 LT upright pass: 450mm above OLET top (beam bottom Z=2058 -> center Z=2108)
+!!CE = !sbBeams
+NEW SCTN /RC-BEAM-B-LT-UP-PASS
+SPRE /CH-HW100x100x16.9
+JUSL NA
+POSS E 523500 N 24000 U 2108 WRT /*
+POSE E 524500 N 24000 U 2108 WRT /*
+Q REF
+Q NAME
+
+-- B-08 ST upright fail: 160mm above OLET top (beam bottom Z=1768 -> center Z=1818)
+!!CE = !sbBeams
+NEW SCTN /RC-BEAM-B-ST-UP-FAIL
+SPRE /CH-HW100x100x16.9
+JUSL NA
+POSS E 526500 N 24000 U 1818 WRT /*
+POSE E 527500 N 24000 U 1818 WRT /*
+Q REF
+Q NAME
+
+-- B-09 ST lateral (+Y) fail/trap: 150mm north of OLET north face Y=24108 (beam south Y=24258 -> center Y=24308)
+!!CE = !sbBeams
+NEW SCTN /RC-BEAM-B-ST-SIDE-FAIL
+SPRE /CH-HW100x100x16.9
+JUSL NA
+POSS E 529500 N 24308 U 1500 WRT /*
+POSE E 530500 N 24308 U 1500 WRT /*
+Q REF
+Q NAME
+
+-- B-10 ST lateral (+Y) pass: 450mm north of OLET north face Y=24108 (beam south Y=24558 -> center Y=24608)
+!!CE = !sbBeams
+NEW SCTN /RC-BEAM-B-ST-SIDE-PASS
+SPRE /CH-HW100x100x16.9
+JUSL NA
+POSS E 532500 N 24608 U 1500 WRT /*
+POSE E 533500 N 24608 U 1500 WRT /*
+Q REF
+Q NAME
+
+-- B-11 YT upright fail: 250mm above OLET top (250 < 126+277=403 -> beam bottom Z=1858 -> center Z=1908)
+!!CE = !sbBeams
+NEW SCTN /RC-BEAM-B-YT-UP-FAIL
+SPRE /CH-HW100x100x16.9
+JUSL NA
+POSS E 535500 N 24000 U 1908 WRT /*
+POSE E 536500 N 24000 U 1908 WRT /*
+Q REF
+Q NAME
+
+-- B-12 YT upright pass: 520mm above OLET top (520 >= 403 -> beam bottom Z=2128 -> center Z=2178)
+!!CE = !sbBeams
+NEW SCTN /RC-BEAM-B-YT-UP-PASS
+SPRE /CH-HW100x100x16.9
+JUSL NA
+POSS E 538500 N 24000 U 2178 WRT /*
+POSE E 539500 N 24000 U 2178 WRT /*
+Q REF
+Q NAME
+
+SAVEWORK 'RC layout suite 01_setup_stru: structural baseline in db 250132'
+$P RC-LAYOUT-01-SETUP-STRU-DONE
+ALPHA LOG END

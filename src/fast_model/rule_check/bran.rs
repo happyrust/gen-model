@@ -219,6 +219,67 @@ fn extract_atta_pad_dims(member: &plant_mbd::BranchMember) -> (Option<f64>, Opti
     (width, height, has_srto)
 }
 
+/// 将未打断直管段的非焊缝零长穿过件（如 `!SPKBRK` `ATTA`）按自身 `pos` 投影回所在子段直管，
+/// 修正其 `along_start_mm` / `along_end_mm`（真实库成员序常为 `站点 -> ATTA -> 未切分 TUBI`）。
+fn project_passthrough_along_straight_runs(elems: &mut [ChainElem]) {
+    let is_subrun_elem = |e: &ChainElem| {
+        e.is_straight() || (!e.implicit && e.is_pass_through() && !e.is_weld())
+    };
+    let mut start = 0usize;
+    while start < elems.len() {
+        if !is_subrun_elem(&elems[start]) {
+            start += 1;
+            continue;
+        }
+        let mut end = start + 1;
+        while end < elems.len() && is_subrun_elem(&elems[end]) {
+            end += 1;
+        }
+        let straight_indices: Vec<usize> = (start..end)
+            .filter(|&i| elems[i].is_straight() && elems[i].length_mm > ZERO_LEN_MM)
+            .collect();
+        if !straight_indices.is_empty() {
+            for idx in start..end {
+                if elems[idx].implicit || !elems[idx].is_pass_through() || elems[idx].is_weld() {
+                    continue;
+                }
+                let Some(pos) = elems[idx].pos.filter(|p| p.is_finite()) else {
+                    continue;
+                };
+                let mut best: Option<(f64, f64)> = None;
+                for &s_idx in &straight_indices {
+                    let s = &elems[s_idx];
+                    let seg = s.end - s.start;
+                    let seg_len = seg.length() as f64;
+                    if !seg.is_finite() || seg_len <= ZERO_LEN_MM {
+                        continue;
+                    }
+                    let dir = seg / (seg_len as f32);
+                    let delta = pos - s.start;
+                    let t = delta.dot(dir) as f64;
+                    if t < -1.0 || t > seg_len + 1.0 {
+                        continue;
+                    }
+                    let t_clamped = t.clamp(0.0, seg_len);
+                    let perp = (delta - dir * (t_clamped as f32)).length() as f64;
+                    let max_rad = s.outside_diameter_mm.unwrap_or(200.0).max(200.0);
+                    if perp > max_rad {
+                        continue;
+                    }
+                    if best.is_none_or(|(best_perp, _)| perp < best_perp) {
+                        best = Some((perp, s.along_start_mm + t_clamped));
+                    }
+                }
+                if let Some((_, projected)) = best {
+                    elems[idx].along_start_mm = projected;
+                    elems[idx].along_end_mm = projected;
+                }
+            }
+        }
+        start = end;
+    }
+}
+
 impl BranchChain {
     /// 从 `branch_query` 结果建链：成员按 `order` 排序，累计沿轴距。
     /// 成员表为空 → `Err`（整条 BRAN 没有成员）。
@@ -289,6 +350,7 @@ impl BranchChain {
             elems.push(elem);
             along += length;
         }
+        project_passthrough_along_straight_runs(&mut elems);
         Ok(Self {
             branch_refno,
             elems,

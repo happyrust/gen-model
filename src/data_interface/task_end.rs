@@ -24,7 +24,9 @@ use std::collections::BTreeMap;
 use anyhow::Context;
 use surrealdb::{Surreal, engine::any::Any};
 
-use super::dbnum_state::{DbnumState, WATERMARK_TABLE, escape_surql_str};
+#[allow(unused_imports)]
+pub(crate) use super::watermark_row::render_catalogue_stamp_merge;
+use super::watermark_row::{MirrorDue, render_task_end_watermark_update};
 
 /// 本任务模型阶段的结果。房间归属开关开启时，`all_roots_ok` 里的「成功」含该根的房间
 /// 归属；开关关闭时模型根不计算房间，几何持久化成功即可参与模型水位收尾。
@@ -95,7 +97,7 @@ pub(crate) struct TaskEnd {
 
 impl TaskEnd {
     /// 模型阶段完成；房间归属开启时含各根房间边，关闭时只承诺模型几何。
-    fn model_stamps(&self) -> bool {
+    pub(crate) fn model_stamps(&self) -> bool {
         self.model.as_ref().is_some_and(|model| model.all_roots_ok)
     }
 }
@@ -119,138 +121,40 @@ fn max_tail_bytes() -> usize {
     super::tx_limits::data_tx_limits().max_bytes
 }
 
-/// 水位那一句。模型水位不用盖时只剩 `state_revision` 前进，不带数据水位闸。
-fn render_watermark_update(end: &TaskEnd) -> String {
-    let TaskEnd {
-        dbnum,
-        target_sesno,
-        ..
-    } = *end;
-    let mut sets: Vec<String> = Vec::new();
-    let mut stamps = false;
-
-    if let Some(model) = &end.model {
-        if end.model_stamps() {
-            stamps = true;
-            // ADR-092 D1/D2 连续性闸：本任务模型左端越过库上当前模型水位时拒盖
-            // （`model_base_sesno <= (model_sesno ?: 0)`，NONE 视为 0）。≤0 与没带
-            // 左端的旧路径恒真，渲染出的 SQL 与从前逐位相同。判据落在 SET 表达式里
-            // ——同一笔事务内读判改写，不是「读后写两笔」。
-            let base = end.model_base_sesno.unwrap_or(0).max(0);
-            let gate = |field: &str, expr: String| -> String {
-                if base > 0 {
-                    format!(
-                        "{field} = IF {base} <= (model_sesno ?: 0) THEN {expr} ELSE {field} END"
-                    )
-                } else {
-                    format!("{field} = {expr}")
-                }
-            };
-            if let Some(time) = end.target_time.as_deref() {
-                sets.push(gate(
-                    "model_sesno_time",
-                    format!(
-                        "IF {target_sesno} >= (model_sesno ?: 0) \
-                         THEN '{}' ELSE model_sesno_time END",
-                        escape_surql_str(time)
-                    ),
-                ));
-            }
-            sets.push(gate(
-                "model_sesno",
-                format!("math::max([model_sesno ?: 0, {target_sesno}])"),
-            ));
-            sets.push(gate("model_settled_at", "time::now()".to_owned()));
-            // GitHub #73：库级生成器落款随 `model_sesno` 同一笔盖——「这个库的几何是哪一版 e3d-model 算的」。
-            // 启动 / `update/execute` 拿它与本进程的指纹比，不一致整库重排（`generator_reconcile`）。
-            sets.push(gate(
-                "model_generator",
-                format!(
-                    "'{}'",
-                    escape_surql_str(
-                        crate::fast_model::generator_identity::generator_fingerprint()
-                    )
-                ),
-            ));
-            // 数据库架构版本（`storage_version:current`）**不在这里写**：它是整库一条记录，
-            // 只在全新空库初始化完成或全部库升级完成时由 `storage_upgrade` 写。
-            // 单库水位盖章不代表整个数据库已经换成新架构。
-            if let Some(stamps) = model
-                .catalogue_sessions
-                .as_ref()
-                .filter(|stamps| !stamps.is_empty())
-            {
-                sets.push(gate(
-                    "model_catalogue_sessions",
-                    catalogue_stamp_merge_expr(stamps),
-                ));
-            }
-            // 盖章（`Aligned`）/ 清空（`Cleared`）都把「盖章之后按另一代写过根」那一格一并清掉（ADR-073 F3 落库）：
-            // 整库 / 定向盖到这一代 = 库上每条边都与这一代一致，此前记的另几代已被覆盖；关着开关这一格也没有意义。
-            // `Untouched` 两格都不碰。
-            match &model.room_generation {
-                RoomGenerationStamp::Untouched => {}
-                RoomGenerationStamp::Cleared => {
-                    sets.push(gate("model_room_generation", "NONE".to_owned()));
-                    sets.push(gate("model_room_stray_generations", "[]".to_owned()));
-                }
-                RoomGenerationStamp::Aligned(generation) => {
-                    sets.push(gate(
-                        "model_room_generation",
-                        format!("'{}'", escape_surql_str(generation)),
-                    ));
-                    sets.push(gate("model_room_stray_generations", "[]".to_owned()));
-                }
-            }
+#[deny(unused_must_use)]
+fn render_task_end_tail_write(end: &TaskEnd) -> (String, MirrorDue) {
+    // 数据水位（初始化并进来的那一半，ADR-077 D7）排最前：它是 `UPSERT`，建行；后面的模型水位
+    // 那句是 `UPDATE … WHERE applied_sesno >= T`，同一笔里读到的就是刚推上去的值。
+    let (data, data_due) = match end.data.as_ref() {
+        Some(data) => {
+            let (advance, advance_due) = super::watermark_row::render_watermark_advance(
+                end.dbnum,
+                end.target_sesno,
+                end.target_time.as_deref(),
+            )
+            .into_parts();
+            let (empty, empty_due) = super::watermark_row::render_confirmed_empty_baseline(
+                end.dbnum,
+                end.target_sesno,
+                data.confirmed_empty,
+            )
+            .into_parts();
+            (
+                format!("{advance}\n{empty}\n"),
+                Some(advance_due.merge(empty_due)),
+            )
         }
-        // 根观测是现场记录，不是承诺：失败的那一版也要留下痕迹。
-        sets.push(format!("model_dead_roots = {}", model.dead_roots));
-        sets.push(format!("model_roots_observed_at = {target_sesno}"));
-    }
-
-    sets.push("state_revision = (state_revision ?? 0) + 1".to_owned());
-    sets.push("updated_at = time::now()".to_owned());
-
-    // `UPDATE` 而不是 `UPSERT`：没有数据水位行就谈不上「与数据一致到哪一版」，
-    // 凭空造一行出来只会造出一个没有对手的水位。
-    let guard = if stamps {
-        format!(" WHERE (applied_sesno ?: 0) >= {target_sesno}")
-    } else {
-        String::new()
+        None => (String::new(), None),
     };
-    format!(
-        "UPDATE {WATERMARK_TABLE}:{dbnum} SET {}{guard} RETURN id, model_sesno;",
-        sets.join(", ")
-    )
-}
-
-/// `model_catalogue_sessions` 的合并表达式（不含 `field = ` 前缀）：连续性闸（ADR-092 D2）
-/// 把它包进 `IF` 时需要右值本身，[`render_catalogue_stamp_merge`] 则是整句。
-fn catalogue_stamp_merge_expr(stamps: &BTreeMap<u32, u32>) -> String {
-    let dbnums = stamps
-        .keys()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    let entries = stamps
-        .iter()
-        .map(|(dbnum, session)| format!("{{ dbnum: {dbnum}, session: {session} }}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!(
-        "array::concat(\
-         (model_catalogue_sessions ?? []).filter(|$stamp| $stamp.dbnum NOT IN [{dbnums}]), \
-         [{entries}])"
-    )
-}
-
-/// 库级目录落款那一句（ADR-079）：`model_catalogue_sessions` 是 `[{ dbnum, session }, …]`，
-/// 合并写——先把点名的目录从旧数组里摘掉，再把新落款并进去；没点名的目录原样保留。
-/// 行上没有这一列（旧行）时从空数组起。
-pub(crate) fn render_catalogue_stamp_merge(stamps: &BTreeMap<u32, u32>) -> String {
-    format!(
-        "model_catalogue_sessions = {}",
-        catalogue_stamp_merge_expr(stamps)
+    let finished = super::write_state::render_mark_finished(end.dbnum);
+    let (watermark_sql, watermark_due) = render_task_end_watermark_update(end).into_parts();
+    let due = match data_due {
+        Some(data_due) => data_due.merge(watermark_due),
+        None => watermark_due,
+    };
+    (
+        format!("BEGIN TRANSACTION;\n{data}{finished}\n{watermark_sql}\nCOMMIT TRANSACTION;"),
+        due,
     )
 }
 
@@ -260,41 +164,21 @@ pub(crate) fn render_catalogue_stamp_merge(stamps: &BTreeMap<u32, u32>) -> Strin
 /// ——闸挡下水位说的是「这一版没盖成」，而本任务的写库确实结束了。位置也有讲究：
 /// [`commit_task_end_on`] 按 `num_statements() - 1` 取水位那一条的回执，水位必须是最后一句。
 pub(crate) fn render_task_end_tail(end: &TaskEnd) -> String {
-    // 数据水位（初始化并进来的那一半，ADR-077 D7）排最前：它是 `UPSERT`，建行；后面的模型水位
-    // 那句是 `UPDATE … WHERE applied_sesno >= T`，同一笔里读到的就是刚推上去的值。
-    let data = end
-        .data
-        .as_ref()
-        .map(|data| {
-            let advance = super::increment_tail::render_watermark_advance(
-                end.dbnum,
-                end.target_sesno,
-                end.target_time.as_deref(),
-            );
-            let empty = super::increment_tail::render_confirmed_empty_baseline(
-                end.dbnum,
-                end.target_sesno,
-                data.confirmed_empty,
-            );
-            format!("{advance}\n{empty}\n")
-        })
-        .unwrap_or_default();
-    let finished = super::write_state::render_mark_finished(end.dbnum);
-    format!(
-        "BEGIN TRANSACTION;\n{data}{finished}\n{}\nCOMMIT TRANSACTION;",
-        render_watermark_update(end)
-    )
+    let (sql, due) = render_task_end_tail_write(end);
+    due.abandoned();
+    sql
 }
 
 /// 落一笔收尾事务，成功后作废这个 dbnum 的镜像格（一致性普查读进程内账本，没有缓存要作废，ADR-079）。
+#[deny(unused_must_use)]
 pub(crate) async fn commit_task_end_on(
     db: &Surreal<Any>,
     end: &TaskEnd,
 ) -> anyhow::Result<TaskEndReceipt> {
-    let touched_model_sesno =
+    let (touched_model_sesno, due) =
         commit_task_end_via(end, |sql| async move { db.query(sql).await }).await?;
 
-    DbnumState::invalidate_mirrored_on(db, end.dbnum);
+    due.committed(db);
 
     let stamped = touched_model_sesno.is_some();
     let wanted_stamp = end.model_stamps();
@@ -333,19 +217,25 @@ pub(crate) async fn commit_task_end_on(
 /// 与 write-behind 刷盘的 stray epilogue 同写水位行，两台引擎（surrealkv / rocksdb）都是**谁后提交谁输**、
 /// 输的那一笔整笔零提交；这里的语句都是绝对值的 UPSERT / UPDATE，重发安全。只有「read or write conflict」
 /// 那句才重试（16 次、25 ms 起指数退避），`THROW` / 语法错照旧第一次就报。
-async fn commit_task_end_via<F, Fut>(end: &TaskEnd, mut run: F) -> anyhow::Result<Option<i32>>
+#[deny(unused_must_use)]
+async fn commit_task_end_via<F, Fut>(
+    end: &TaskEnd,
+    mut run: F,
+) -> anyhow::Result<(Option<i32>, MirrorDue)>
 where
     F: FnMut(String) -> Fut,
     Fut: std::future::Future<Output = surrealdb::Result<surrealdb::Response>>,
 {
-    let sql = render_task_end_tail(end);
-    anyhow::ensure!(
-        sql.len() <= max_tail_bytes(),
-        "任务收尾事务超出字节上限（dbnum={}）：{} > {}",
-        end.dbnum,
-        sql.len(),
-        max_tail_bytes()
-    );
+    let (sql, due) = render_task_end_tail_write(end);
+    if sql.len() > max_tail_bytes() {
+        due.abandoned();
+        anyhow::bail!(
+            "任务收尾事务超出字节上限（dbnum={}）：{} > {}",
+            end.dbnum,
+            sql.len(),
+            max_tail_bytes()
+        );
+    }
     #[derive(serde::Deserialize)]
     struct Touched {
         #[allow(dead_code)]
@@ -353,7 +243,7 @@ where
         model_sesno: Option<i32>,
     }
     let dbnum = end.dbnum;
-    crate::surreal_retry::retry_surreal_write_operation(
+    let outcome = crate::surreal_retry::retry_surreal_write_operation(
         &format!("commit task end of dbnum {dbnum}"),
         || {
             // 每次尝试重发同一段 SQL（输的那一笔什么都没提交）。
@@ -388,12 +278,20 @@ where
             }
         },
     )
-    .await
+    .await;
+    match outcome {
+        Ok(touched) => Ok((touched, due)),
+        Err(error) => {
+            due.abandoned();
+            Err(error)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data_interface::dbnum_state::WATERMARK_TABLE;
 
     fn end() -> TaskEnd {
         TaskEnd {
@@ -958,7 +856,7 @@ mod tests {
         });
 
         let attempts = AtomicUsize::new(0);
-        let stamped = commit_task_end_via(&aligned, |sql| {
+        let (stamped, due) = commit_task_end_via(&aligned, |sql| {
             let attempt = attempts.fetch_add(1, SeqCst);
             let db = db.clone();
             async move {
@@ -979,6 +877,7 @@ mod tests {
         })
         .await
         .expect("the tail must retry past the conflict instead of failing the task");
+        due.committed(&db);
         assert_eq!(stamped, Some(26), "重发那一笔碰到了水位行并读回盖上的水位");
         assert_eq!(attempts.load(SeqCst), 2, "输一次、重发一次");
 

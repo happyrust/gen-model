@@ -87,6 +87,7 @@ function onSiteChange(e: Event): void {
       <button class="seg-btn" :class="{ active: ui.curView === 'project' }" data-view="project" :aria-current="ui.curView === 'project' ? 'page' : undefined" @click="ui.switchView('project')">项目管理</button>
       <button id="tab-collab" class="seg-btn" :class="{ hidden: !collab.tabVisible, active: ui.curView === 'collab' }" data-view="collab" :aria-current="ui.curView === 'collab' ? 'page' : undefined" @click="ui.switchView('collab')">异地协同</button>
       <button id="tab-data" class="seg-btn" :class="{ active: ui.curView === 'data' }" data-view="data" :aria-current="ui.curView === 'data' ? 'page' : undefined" @click="ui.switchView('data')">数据管理</button>
+      <button id="tab-rule-check" class="seg-btn" :class="{ active: ui.curView === 'rule-check' }" data-view="rule-check" :aria-current="ui.curView === 'rule-check' ? 'page' : undefined" @click="ui.switchView('rule-check')">规范规则</button>
       <button class="seg-btn" :class="{ active: ui.curView === 'config' }" data-view="config" :aria-current="ui.curView === 'config' ? 'page' : undefined" @click="ui.switchView('config')">设置</button>
       <button class="seg-btn" :class="{ active: ui.curView === 'jobs' }" data-view="jobs" :aria-current="ui.curView === 'jobs' ? 'page' : undefined" @click="ui.switchView('jobs')">任务记录</button>
     </nav>

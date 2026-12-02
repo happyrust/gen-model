@@ -1478,17 +1478,19 @@ async fn run_step(db: &Surreal<Any>, step: &Step) {
         }
         Step::DataTail { baseline: false } => finalize(db).await,
         Step::DataTail { baseline: true } => {
+            let (advance_sql, due) = crate::data_interface::watermark_row::render_watermark_advance(
+                DBNUM, END_SESNO, None,
+            )
+            .into_parts();
             apply_all(
                 db,
                 &[format!(
-                    "BEGIN TRANSACTION;\n{}\nCOMMIT TRANSACTION;",
-                    crate::data_interface::increment_tail::render_watermark_advance(
-                        DBNUM, END_SESNO, None
-                    )
+                    "BEGIN TRANSACTION;\n{advance_sql}\nCOMMIT TRANSACTION;"
                 )],
             )
             .await
             .expect("baseline tail");
+            due.committed(db);
         }
         Step::TaskEnd => {
             let receipt = crate::data_interface::task_end::commit_task_end_on(

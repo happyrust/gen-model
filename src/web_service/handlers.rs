@@ -1511,6 +1511,7 @@ pub async fn rooms_rebuild(
 // 房间数据清掉之后它不再对应任何东西；回执标记 `running_receipt`——「进行中、清理已提交」的那份回执
 // （`room_reinit::ReinitRun::clear_marker`）。标记与清理同进退：提交了，进程此后没了，重启读回的回执也说得出
 // 「库里的房间数据清过、没做完」；回滚了，库里还是上一次的回执。
+#[deny(unused_must_use)]
 pub(crate) async fn clear_room_rebuild_edges_on(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     running_receipt: &str,
@@ -1519,7 +1520,9 @@ pub(crate) async fn clear_room_rebuild_edges_on(
     // roll back both edge deletes, otherwise old credentials can certify empty edges.
     // 清理之前各有多少，在同一笔事务里先数后删（Spec 036 FR-041）：数与删之间没有别的写者插得进来，
     // 回执里的「清掉多少」就是这一笔删掉的。
-    let mut response = db
+    let (clear_watermark_sql, clear_due) =
+        crate::data_interface::watermark_row::render_clear_all_room_generations().into_parts();
+    let mut response = match db
         .query(format!(
             "BEGIN TRANSACTION; \
              LET $room_relate = (SELECT count() FROM room_relate GROUP ALL)[0].count ?? 0; \
@@ -1527,14 +1530,24 @@ pub(crate) async fn clear_room_rebuild_edges_on(
              LET $room_panel_anchor = (SELECT count() FROM room_panel_anchor GROUP ALL)[0].count ?? 0; \
              LET $alignment_rows = (SELECT count() FROM dbnum_watermark WHERE model_room_generation != NONE GROUP ALL)[0].count ?? 0; \
              DELETE room_relate; DELETE room_panel_relate; DELETE room_panel_anchor; \
-             UPDATE dbnum_watermark SET model_room_generation = NONE, model_room_stray_generations = []; \
+             {clear_watermark_sql} \
              UPSERT room_build:main SET room_update_record = NONE, room_updated_at = NONE, resident_reference = NONE, {receipt}; \
              RETURN {{ room_relate: $room_relate, room_panel_relate: $room_panel_relate, room_panel_anchor: $room_panel_anchor, alignment_rows: $alignment_rows }}; \
              COMMIT TRANSACTION;",
             receipt = crate::fast_model::room_reinit::receipt_assignment(running_receipt),
         ))
         .await
-        .and_then(|response| response.check())?;
+        .and_then(|response| response.check())
+    {
+        Ok(response) => {
+            clear_due.committed(db);
+            response
+        }
+        Err(error) => {
+            clear_due.abandoned();
+            return Err(error);
+        }
+    };
     if std::ptr::eq(db, &*aios_core::SUL_DB) {
         crate::fast_model::room_anchor_sync::invalidate_synced_generation();
     }
@@ -1652,9 +1665,7 @@ async fn run_rooms_rebuild(
     receipt.note_cleared(cleared);
 
     // S4：库里的房间数据清掉了，进程里照着它们记的东西一并作废。
-    // 水位已整表改写：进程内镜像整表作废，免得 `DbnumState::read`
-    // 还拿旧代号冒充已对齐（整表清理正是 `invalidate_mirror` 的用途）。
-    crate::data_interface::dbnum_state::DbnumState::invalidate_mirror();
+    // 水位镜像的整表作废已由 `clear_room_rebuild_edges_on` 随 `watermark_row` 整表凭据在提交确认后完成。
     // 逐出候选看的另一层镜像也整表清：库上那一格现在是 `NONE`，留着旧代号就等于替库里说
     // 「已经是那一代了」——那一代的 ACK 会被放行逐出，而它是「那几根的边是另一代算的」的
     // 唯一凭据（ADR-073 F3，2026-10-15）。
@@ -3107,6 +3118,33 @@ pub(crate) async fn query_branch(
     Ok((result, dbnum))
 }
 
+/// 规则校验专用的单根 BRAN 建链读取（允许属主为 `HVAC` 的风管 BRAN，#416）。
+async fn query_branch_for_rule_check(
+    branch: RefU64,
+) -> Result<
+    (
+        crate::mbd::branch_query::BranchQueryWithDiameters,
+        Option<u32>,
+    ),
+    SpatialApiError,
+> {
+    let text = RefnoEnum::from(branch).to_pdms_str();
+    let refno = crate::fast_model::e3d_model_service::parse_refno(&text)
+        .map_err(|error| ApiError::bad_request(format!("refno `{text}` 无法解析：{error:#}")))?;
+    let dbnum = u32::try_from(refno.dbno()).ok();
+    let set = super::mbd::service()
+        .await?
+        .build_set(refno.dbno(), None)
+        .map_err(ApiError::from_domain)?;
+    let result = tokio::task::spawn_blocking(move || {
+        crate::mbd::branch_query_for_rule_check(&set, refno)
+    })
+    .await
+    .map_err(|join| ApiError::from_domain(anyhow::anyhow!("rule-check bran task aborted: {join}")))?
+    .map_err(super::mbd::api_error)?;
+    Ok((result, dbnum))
+}
+
 /// `GET /api/v1/spatial/centerline` 的 query 串：身份三格 + `refno`。
 #[derive(Debug, Default, Deserialize)]
 pub struct SpatialCenterlineReq {
@@ -3423,6 +3461,15 @@ pub struct RuleCheckReq {
     /// `bran/chain` / `rooms` 子接口用：元素 refno（`a_b` / `a/b`）。
     #[serde(default)]
     pub refno: Option<String>,
+    /// `run` 用：`1` / `true` 时净距类规则再按真实网格做精确外表面距复核（缺省关，AABB 口径）。
+    #[serde(default)]
+    pub precise: Option<String>,
+    /// `bran/run` 与 `bran/run-all` 用：`1` / `true` 时显式点名的规则同样遵守仪表管适用范围。
+    #[serde(default)]
+    pub respect_scope: Option<String>,
+    /// `run` 与 `bran/run-all` 共用：逗号分隔的 `SITE` / `ZONE` refno 列表，收窄评测范围（#415、#420）。
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 /// GET /api/v1/rule-check/rules — 规则校验目录（GitHub #175）：表驱动规则清单本身，
@@ -3435,13 +3482,18 @@ pub async fn rule_check_rules(
     Ok(Json(rule_check::rules_catalog()))
 }
 
-/// GET /api/v1/rule-check/run — 全量跑规则：默认全部内置规则，`rules=id1,id2` 指定子集。
+/// GET /api/v1/rule-check/run — 全量跑规则：默认全部内置规则，`rules=id1,id2` 指定子集；
+/// `precise=1` 时净距类规则再按真实网格做精确外表面距复核（读库 + 读盘，耗时随候选数增长）。
 /// 空间树未就绪时结果为空（`tree_state`/`warnings` 说明），由调用方决定重试。
 pub async fn rule_check_run(
     State(state): State<AppState>,
     Query(request): Query<RuleCheckReq>,
 ) -> Result<Json<rule_check::RuleCheckResponse>, ApiError> {
     resolve_identity(&state, &request.identity)?;
+    let precise = spatial_query::parse_flag("precise", request.precise.as_deref(), false)
+        .map_err(ApiError::bad_request)?;
+    let scope = rule_check::parse_scope_refnos(request.scope.as_deref())
+        .map_err(ApiError::bad_request)?;
     let ids: Option<Vec<String>> = request.rules.as_deref().map(|raw| {
         raw.split(',')
             .map(str::trim)
@@ -3455,7 +3507,9 @@ pub async fn rule_check_run(
         .await
         .map_err(ApiError::from_domain)?;
     let attrs: std::sync::Arc<dyn spatial_query::ElementAttributes> = service;
-    Ok(Json(rule_check::run(ids, attrs).await))
+    Ok(Json(
+        rule_check::run_with(ids, attrs, rule_check::RunOptions { precise, scope }).await,
+    ))
 }
 
 /// GET /api/v1/rule-check/bran/chain?refno=<bran> — BRAN 拓扑链自检视图（GitHub #176）：
@@ -3484,7 +3538,7 @@ pub async fn rule_check_bran_chain(
                 "refno 格式非法（应为 a/b 或 a_b）: {raw}"
             )))
         })?;
-    let (query, _dbnum) = query_branch(branch).await?;
+    let (query, _dbnum) = query_branch_for_rule_check(branch).await?;
     let chain = rule_check::bran::BranchChain::from_query(branch, &query.result)
         .map_err(|message| SpatialApiError::from(ApiError::precondition(message)))?;
     Ok(Json(chain.to_json()))
@@ -3501,6 +3555,7 @@ pub async fn rule_check_bran_rules(
 
 /// GET /api/v1/rule-check/bran/run?refno=<bran>[&rules=hyd-007,hyd-002-3] —
 /// 对单条 BRAN 拓扑链执行表驱动规则校验并输出违规清单与高亮定位 refno。
+/// 不点名规则时，仪表管专用的几条（仪控#24–#30）只在仪表管线（INSTHB / ITUB 区）上跑。
 pub async fn rule_check_bran_run(
     State(state): State<AppState>,
     Query(request): Query<RuleCheckReq>,
@@ -3531,15 +3586,244 @@ pub async fn rule_check_bran_run(
             .map(str::to_string)
             .collect()
     });
-    let (query, _dbnum) = query_branch(branch).await?;
+    let respect_scope = spatial_query::parse_flag(
+        "respect_scope",
+        request.respect_scope.as_deref(),
+        false,
+    )
+    .map_err(|msg| SpatialApiError::from(ApiError::bad_request(msg)))?;
+    let (query, _dbnum) = query_branch_for_rule_check(branch).await?;
     let chain = rule_check::bran::BranchChain::from_query(branch, &query.result)
         .map_err(|message| SpatialApiError::from(ApiError::precondition(message)))?;
     let config = rule_check::bran_rules::BranRuleConfig::default();
-    Ok(Json(rule_check::bran_rules::evaluate_chain(
-        &chain,
+    // 读不到属性面就不知道是不是仪表管线：照旧全跑，不按范围跳过。
+    let scope = match state.direct_tree.get().await {
+        Ok(service) => tokio::task::spawn_blocking(move || {
+            let (scope_cfg, _) = rule_check::load_scope_naming_config_with_warning();
+            rule_check::bran_rules::BranScope {
+                instrument_tubing: rule_check::is_instrument_tubing_refno_with_config(
+                    branch,
+                    Some(branch),
+                    service.as_ref(),
+                    &scope_cfg,
+                ),
+                respect_scope,
+            }
+        })
+        .await
+        .ok(),
+        Err(_) => None,
+    };
+    Ok(Json(match scope {
+        Some(scope) => rule_check::bran_rules::evaluate_chain_in_scope(
+            &chain,
+            ids.as_deref(),
+            &config,
+            scope,
+        ),
+        None => rule_check::bran_rules::evaluate_chain(&chain, ids.as_deref(), &config),
+    }))
+}
+
+/// GET /api/v1/rule-check/bran/run-all[?rules=hyd-007,...] — 对全部有隐式管身的 BRAN 执行 BRAN 拓扑规则并
+/// 按规则汇总。适用范围同单根接口；同库的 BRAN 共用一份 DbSet，逐库顺序跑。单根建链失败计入
+/// `brans_failed`，不中断整批。
+pub async fn rule_check_bran_run_all(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<rule_check::bran_rules::BranRunAllResponse>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let started = std::time::Instant::now();
+    let respect_scope = spatial_query::parse_flag(
+        "respect_scope",
+        request.respect_scope.as_deref(),
+        false,
+    )
+    .map_err(ApiError::bad_request)?;
+    let requested_scope = rule_check::parse_scope_refnos(request.scope.as_deref())
+        .map_err(ApiError::bad_request)?;
+    let ids: Option<Vec<String>> = request.rules.as_deref().map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    });
+    let brans = crate::fast_model::spatial_tube_index::read_from(&aios_core::SUL_DB)
+        .await
+        .map_err(ApiError::from_domain)?;
+    let attrs = match (requested_scope.is_some(), state.direct_tree.get().await) {
+        (_, Ok(service)) => Some(service),
+        // 带了范围参数却读不到属性面时显式报错，不静默退回全项目（#415）。
+        (true, Err(err)) => return Err(ApiError::from_domain(err)),
+        (false, Err(_)) => None,
+    };
+    let mut all_branches: Vec<RefU64> = brans.keys().copied().collect();
+    let (filtered_branches, scope_applied, scope_warnings) = match (&requested_scope, &attrs) {
+        (Some(req_scope), Some(service)) => {
+            let req_scope = req_scope.clone();
+            let service = service.clone();
+            tokio::task::spawn_blocking(move || {
+                let resolved = rule_check::resolve_site_zone_scope(&req_scope, service.as_ref());
+                let kept: Vec<RefU64> = all_branches
+                    .into_iter()
+                    .filter(|&b| rule_check::in_site_zone_scope(b, &resolved, service.as_ref()))
+                    .collect();
+                (kept, Some(resolved.applied), resolved.warnings)
+            })
+            .await
+            .map_err(|join| ApiError::from_domain(anyhow::anyhow!("范围过滤任务异常结束: {join}")))?
+        }
+        _ => {
+            all_branches.shrink_to_fit();
+            (all_branches, None, Vec::new())
+        }
+    };
+    let brans_total = filtered_branches.len();
+    let mut failures: Vec<String> = Vec::new();
+    let mut by_db: std::collections::BTreeMap<u32, Vec<(RefU64, _)>> =
+        std::collections::BTreeMap::new();
+    for branch in filtered_branches {
+        let text = RefnoEnum::from(branch).to_pdms_str();
+        match crate::fast_model::e3d_model_service::parse_refno(&text) {
+            Ok(refno) => by_db.entry(refno.dbno()).or_default().push((branch, refno)),
+            Err(error) => failures.push(format!("{text}: {error:#}")),
+        }
+    }
+    let service = super::mbd::service().await?;
+    let (scope_cfg, scope_cfg_warning) = rule_check::load_scope_naming_config_with_warning();
+    let mut scope_warnings = scope_warnings;
+    if let Some(warn) = scope_cfg_warning {
+        scope_warnings.push(warn);
+    }
+    let mut per_branch = Vec::new();
+    let mut brans_skipped = 0usize;
+    let mut brans_missing_db = 0usize;
+    let mut group_failed_brans = 0usize;
+    let mut group_failure_msgs = 0usize;
+    for (dbno, group) in by_db {
+        let group_len = group.len();
+        let service = service.clone();
+        let attrs = attrs.clone();
+        let ids = ids.clone();
+        let scope_cfg = scope_cfg.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let set = service.build_set(dbno, None)?;
+            let config = rule_check::bran_rules::BranRuleConfig::default();
+            let mut done = Vec::with_capacity(group.len());
+            let mut skipped = 0usize;
+            let mut missing_db = 0usize;
+            let mut failed = Vec::new();
+            for (branch, refno) in group {
+                let query = match crate::mbd::branch_query_for_rule_check(&set, refno) {
+                    Ok(q) => q,
+                    Err(crate::mbd::BranchQueryError::Db(
+                        e3d_io::db_element::DbElementError::DbNotRegistered { .. },
+                    )) => {
+                        missing_db += 1;
+                        continue;
+                    }
+                    Err(
+                        crate::mbd::BranchQueryError::NotRouteContainer { .. }
+                        | crate::mbd::BranchQueryError::NotPipeRoute { .. },
+                    ) => {
+                        skipped += 1;
+                        continue;
+                    }
+                    Err(error) => {
+                        let msg = error.to_string();
+                        if msg.contains("没注册进这个 DbSet") {
+                            missing_db += 1;
+                        } else if msg.contains("branch has no members") {
+                            skipped += 1;
+                        } else {
+                            failed.push(format!("{}: {msg}", branch.to_pdms_str()));
+                        }
+                        continue;
+                    }
+                };
+                let chain = match rule_check::bran::BranchChain::from_query(branch, &query.result) {
+                    Ok(chain) => chain,
+                    Err(message) => {
+                        failed.push(format!("{}: {message}", branch.to_pdms_str()));
+                        continue;
+                    }
+                };
+                done.push(match attrs.as_deref() {
+                    Some(attrs) => rule_check::bran_rules::evaluate_chain_in_scope(
+                        &chain,
+                        ids.as_deref(),
+                        &config,
+                        rule_check::bran_rules::BranScope {
+                            instrument_tubing: rule_check::is_instrument_tubing_refno_with_config(
+                                branch,
+                                Some(branch),
+                                attrs,
+                                &scope_cfg,
+                            ),
+                            respect_scope,
+                        },
+                    ),
+                    None => rule_check::bran_rules::evaluate_chain(&chain, ids.as_deref(), &config),
+                });
+            }
+            anyhow::Ok((done, skipped, missing_db, failed))
+        })
+        .await;
+        match outcome {
+            Ok(Ok((done, skipped, missing_db, failed))) => {
+                per_branch.extend(done);
+                brans_skipped += skipped;
+                brans_missing_db += missing_db;
+                failures.extend(failed);
+            }
+            Ok(Err(error)) => {
+                let msg = format!("{error:#}");
+                if msg.contains("没注册进这个 DbSet") {
+                    brans_missing_db += group_len;
+                } else {
+                    group_failed_brans += group_len;
+                    group_failure_msgs += 1;
+                    failures.push(format!("库 {dbno} 打不开: {msg}"));
+                }
+            }
+            Err(join) => {
+                group_failed_brans += group_len;
+                group_failure_msgs += 1;
+                failures.push(format!("库 {dbno} 的评测任务异常结束: {join}"));
+            }
+        }
+    }
+    let branch_failed_count = failures.len().saturating_sub(group_failure_msgs);
+    let mut aggregated = rule_check::bran_rules::aggregate_run_all(
+        per_branch,
         ids.as_deref(),
-        &config,
-    )))
+        brans_total,
+        failures,
+        started.elapsed().as_millis(),
+    );
+    aggregated.brans_failed = branch_failed_count + group_failed_brans;
+    aggregated.brans_skipped = brans_skipped;
+    aggregated.brans_missing_db = brans_missing_db;
+    if brans_missing_db > 0 {
+        aggregated.warnings.insert(
+            0,
+            format!("有 {brans_missing_db} 根 BRAN 因依赖库不在当前 MDB 而跳过"),
+        );
+    }
+    if brans_skipped > 0 {
+        aggregated.warnings.insert(
+            0,
+            format!("有 {brans_skipped} 根 BRAN 因非路由容器或空支管跳过"),
+        );
+    }
+    aggregated.scope_applied = scope_applied;
+    if !scope_warnings.is_empty() {
+        let mut combined = scope_warnings;
+        combined.extend(aggregated.warnings);
+        aggregated.warnings = combined;
+    }
+    Ok(Json(aggregated))
 }
 
 /// GET /api/v1/rule-check/rooms — 房间语义自检（GitHub #177）：
