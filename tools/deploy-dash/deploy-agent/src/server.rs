@@ -1566,6 +1566,9 @@ fn allowed(segs: &[&str]) -> Option<&'static str> {
     if let Some(allow) = crate::db_admin::method_allow(segs) {
         return Some(allow);
     }
+    if let Some(allow) = crate::rule_check::method_allow(segs) {
+        return Some(allow);
+    }
     Some(match segs {
         [] | ["index.html"] | ["dashboard"] => "GET",
         ["v1", "auth", "login"] | ["v1", "auth", "logout"] => "POST",
@@ -1711,6 +1714,8 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         (_, ["v1", "broker", ..]) => crate::broker::handle(sh, &req).await,
         // 数据管理（ADR-109）：每个站点连自己的库
         (_, ["v1", "db", ..]) => crate::db_admin::handle(sh, site, &req).await,
+        // 规范校验目录与 rule_check.toml 只读监控
+        (_, ["v1", "rule-check", ..]) => crate::rule_check::handle(sh, site, &req).await,
         // 自动升级（设计第 4 节）：现状、随机数、会话与清单、传内容、历史
         (_, ["v1", "upgrade", ..]) => {
             let route_res = upgrade::parse_route(m, &segs, |k| req.query(k).map(|s| s.to_string()));

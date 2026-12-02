@@ -1,5 +1,6 @@
 // 启动顺序与全页循环，接替旧分片 i-init.js 的 startLoops() 和文件末尾那几行启动语句，以及 c1-core.js saveToken() 里登录成功以后的那一段。
 // 地址栏里的 #token= 和 #import= 不在这里取：fleetStore 一创建就取走了，排在第一个请求之前。
+import { watch } from 'vue';
 import { useCollabStore } from './collabStore';
 import { useConfigStore } from './configStore';
 import { useDataStore } from './dataStore';
@@ -10,6 +11,7 @@ import { useLogStore } from './logStore';
 import { useNameDiffStore } from './nameDiffStore';
 import { useProjectStore } from './projectStore';
 import { useRoomsStore } from './roomsStore';
+import { useRuleCheckStore } from './ruleCheckStore';
 import { useStatusStore } from './statusStore';
 import { useUiStore } from './uiStore';
 import { useUpgradeStore } from './upgradeStore';
@@ -70,6 +72,7 @@ export function bootApp(): void {
   const data = useDataStore();
   const project = useProjectStore();
   const names = useNameDiffStore();
+  const ruleCheck = useRuleCheckStore();
 
   // 切换目标时各 store 要做的事，顺序照旧实现的 switchTargetServer()：
   // 先存好旧目标的历史；清状态、日志、版本、「自己下的任务」和任务盯守；然后重起状态轮询、让代理马上检查一遍，
@@ -83,6 +86,7 @@ export function bootApp(): void {
   fleet.onTargetSwitch({ resetForTarget: project.resetForTarget });
   fleet.onTargetSwitch({ resetForTarget: names.resetForTarget });
   fleet.onTargetSwitch({ resetForTarget: data.resetForTarget });
+  fleet.onTargetSwitch({ resetForTarget: ruleCheck.resetForTarget });
   fleet.onTargetSwitch({ afterSwitch: () => { void fleet.loadAgentInfo(); } });
   fleet.onTargetSwitch({ afterSwitch: config.afterSwitch });
   fleet.onTargetSwitch({ afterSwitch: upgrade.afterSwitch });
@@ -91,6 +95,7 @@ export function bootApp(): void {
   fleet.onTargetSwitch({ afterSwitch: project.afterSwitch });
   fleet.onTargetSwitch({ afterSwitch: jobs.afterSwitch });
   fleet.onTargetSwitch({ afterSwitch: data.afterSwitch });
+  fleet.onTargetSwitch({ afterSwitch: ruleCheck.afterSwitch });
   // 从列表里移除一台服务器：它的升级密钥、升级状态和历史丢掉，版本对比选的正是它就清掉，再重新对比
   fleet.onServerRemoved({ forget: upgrade.forgetServer, afterListChange: () => { void upgrade.loadPeerServerVersions(true); } });
   // 连接、导入服务器以后：对比服务器存好了就改选它；编辑时改了地址，升级密钥跟着挪过去；导入了就重新对比（读不到要说）；
@@ -105,6 +110,7 @@ export function bootApp(): void {
       void fleet.loadAgentInfo();
       void config.loadConfig();
       void upgrade.loadServiceVersions(true);
+      ruleCheck.enter();
     }
   });
 
@@ -115,8 +121,12 @@ export function bootApp(): void {
   ui.onEnterView('project', project.enter);
   ui.onEnterView('config', () => { void config.loadConfig(); });
   ui.onEnterView('data', data.enter);
+  ui.onEnterView('rule-check', ruleCheck.enter);
   ui.onGotoConfigGroup(config.gotoConfigGroup);
-  ui.onEnterView('overview', log.onEnterOverview);
+  ui.onEnterView('overview', () => {
+    log.onEnterOverview();
+    ruleCheck.enter();
+  });
 
   ui.installGlobalListeners();
 
@@ -144,6 +154,15 @@ export function bootApp(): void {
   status.histLoad();
   void fleet.probeAll();
   startLoops();
+  if (!status.needsToken) ruleCheck.enter();
+  watch(
+    () => Boolean(status.lastStatus),
+    (hasStatus) => {
+      if (hasStatus && !ruleCheck.overview && !ruleCheck.loading && !ruleCheck.err && (ui.curView === 'overview' || ui.curView === 'rule-check')) {
+        ruleCheck.enter();
+      }
+    }
+  );
   openPendingImport();
 }
 

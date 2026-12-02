@@ -2099,3 +2099,26 @@ async fn db_endpoints_on_a_real_site_say_not_configured_and_db_down() {
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rule_check_overview_serves_mock_get_and_rejects_bad_methods_or_paths() {
+    let root = temp_root("rule-check-http");
+    let h = start_mock(&root, FixtureName::RunningHealthy).await;
+    let addr = h.local_addr();
+
+    let r = get(addr, proto::paths::RULE_CHECK_OVERVIEW).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let reply: proto::RuleCheckOverviewReply = r.json();
+    assert_eq!((reply.ready_engines, reply.total_engines), (4, 4));
+    assert!(!reply.rules.is_empty());
+    assert_eq!(reply.config.state, proto::RuleCheckConfigState::Loaded);
+
+    let r405 = post(addr, proto::paths::RULE_CHECK_OVERVIEW, "{}").await;
+    assert_eq!((r405.status, r405.header("Allow")), (405, Some("GET")));
+
+    let r404 = get(addr, "/v1/rule-check/unknown").await;
+    assert_eq!(r404.status, 404);
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}

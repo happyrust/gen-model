@@ -21,6 +21,7 @@ mod level;
 mod logs;
 mod misc;
 mod release_order;
+mod rule_check;
 mod sites;
 mod status;
 mod upgrade;
@@ -33,6 +34,7 @@ pub use jobs::*;
 pub use logs::*;
 pub use misc::*;
 pub use release_order::*;
+pub use rule_check::*;
 pub use sites::*;
 pub use status::*;
 pub use upgrade::*;
@@ -84,7 +86,10 @@ pub mod paths {
     /// `?dbnum=<库号>&noun=&q=&start=&limit=`；免令牌模式也要令牌。
     pub const PROJECT_ELEMENTS: &str = "/v1/project/elements";
     /// `?dbnum=<库号>&a=&b=&from=&refno=&category=&unchanged=&rows=&limit=&cursor=`：名称口径（gen-model ADR-098）。
+    /// `GET`：按名称口径查询增删改查明细（ADR-098）。
     pub const NAME_DIFF: &str = "/v1/name-diff";
+    /// `GET`：只读查看当前站点规范校验规则目录、`rule_check.toml` 与就绪状态。
+    pub const RULE_CHECK_OVERVIEW: &str = "/v1/rule-check/overview";
     pub const CONFIG: &str = "/v1/config";
     pub const CONFIG_PROJECT: &str = "/v1/config/project";
     /// `?path=<路径>`

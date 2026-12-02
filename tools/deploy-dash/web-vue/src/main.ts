@@ -10,6 +10,7 @@ import './styles/collab.css';
 import './styles/data.css';
 import './styles/project.css';
 import './styles/names.css';
+import './styles/rule-check.css';
 
 const app = createApp(App);
 app.use(createPinia());
