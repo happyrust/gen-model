@@ -534,6 +534,13 @@ async fn resolve_generation_roots_with_targets_via(
     let db = via.connection();
     let mut nodes: HashMap<RefnoEnum, Option<GenerationNode>> = HashMap::new();
     if refnos.len() >= PRELOAD_NODES_AT {
+        match resolve_generation_roots_from_tree_idx(via, refnos, unit_types).await {
+            Ok(Some(resolved)) => return Ok(resolved),
+            Ok(None) => {}
+            Err(error) => {
+                log::warn!("[tree_idx] 批量解生成根出错，改走 pe 预读: {error:#}");
+            }
+        }
         preload_nodes(via, refnos, &mut nodes).await;
     }
     let mut roots = Vec::new();
@@ -547,6 +554,70 @@ async fn resolve_generation_roots_with_targets_via(
         }
     }
     Ok(roots)
+}
+
+async fn resolve_generation_roots_from_tree_idx(
+    via: ReadVia<'_>,
+    refnos: &[RefnoEnum],
+    unit_types: &[String],
+) -> anyhow::Result<Option<Vec<(RefnoEnum, GenerationRoot)>>> {
+    let Some(index_nodes) =
+        super::tree_idx::resolve_nodes_for_generation_roots_on(via.connection(), refnos).await?
+    else {
+        return Ok(None);
+    };
+    let mut resolved = Vec::with_capacity(refnos.len());
+    let mut root_keys_set = HashSet::new();
+    for &refno in refnos {
+        if let Some(root) = resolve_element_generation_root(refno, unit_types, |candidate| {
+            index_nodes
+                .get(&candidate.refno())
+                .map(|(owner, noun)| GenerationNode {
+                    owner: owner.map(RefnoEnum::from),
+                    noun: noun.clone(),
+                    name: String::new(),
+                })
+        }) {
+            root_keys_set.insert(root.root);
+            resolved.push((refno, root));
+        }
+    }
+    if resolved.is_empty() {
+        return Ok(Some(resolved));
+    }
+
+    let mut unique_roots: Vec<RefnoEnum> = root_keys_set.into_iter().collect();
+    unique_roots.sort_by_key(|r| r.refno().0);
+    let statements = unique_roots
+        .chunks(PRELOAD_NODES_BATCH)
+        .map(|chunk| {
+            let keys = chunk
+                .iter()
+                .map(RefnoEnum::to_pe_key)
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("SELECT VALUE [id, name ?? ''] FROM [{keys}];")
+        })
+        .collect::<Vec<_>>();
+    let mut names: HashMap<RefnoEnum, String> = HashMap::with_capacity(unique_roots.len());
+    crate::data_interface::helper::read_in_order(via, statements, |_, response| {
+        let mut resp = response?.check()?;
+        for (id, name) in resp.take::<Vec<(surrealdb::sql::Thing, String)>>(0)? {
+            let refno = RefnoEnum::from(id);
+            if refno.is_valid() {
+                names.insert(refno, name);
+            }
+        }
+        Ok(())
+    })
+    .await?;
+
+    for (_, root) in &mut resolved {
+        if let Some(name) = names.get(&root.root) {
+            root.name = name.clone();
+        }
+    }
+    Ok(Some(resolved))
 }
 
 /// 一次要解析的元素到这个数才整块预读：少的时候逐条读，多半只读得到几个祖先。
@@ -2657,6 +2728,73 @@ mod tests {
                 .count()
                 >= 140,
             "EQUI 与它名下的成员都解到 EQUI: {resolved:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tree_idx_generation_root_resolution_matches_pe_walk_including_names() {
+        let db = mem_db().await;
+        let world = r(0);
+        let site = r(1);
+        let zone = r(2);
+        let mut sql = pe_row(world, RefnoEnum::default(), "WORL", "/WORL");
+        sql += &pe_row(site, world, "SITE", "/SITE");
+        sql += &pe_row(zone, site, "ZONE", "/ZONE");
+        let mut refnos = vec![site, zone];
+        for index in 0..40u32 {
+            let equi = r(2000 + index * 2);
+            let part = r(2001 + index * 2);
+            sql += &pe_row(equi, zone, "EQUI", &format!("/EQ-{index}"));
+            sql += &pe_row(part, equi, "BOX", &format!("/BOX-{index}"));
+            refnos.extend([equi, part]);
+        }
+        let standalone_box = r(3001);
+        sql += &pe_row(standalone_box, zone, "BOX", "/STANDALONE-BOX");
+        refnos.push(standalone_box);
+        db.query(sql).await.unwrap().check().unwrap();
+        assert!(refnos.len() >= PRELOAD_NODES_AT);
+
+        let unit_types = owned(DEFAULT_DELIVERY_UNIT_TYPES);
+        // 没有 tree_idx 时走 pe 链
+        let baseline = resolve_generation_roots_with_targets_on(&db, &refnos, &unit_types)
+            .await
+            .unwrap();
+
+        // 灌入水位并按 pe 对账生成 tree_idx
+        db.query(
+            "UPSERT dbnum_watermark:7997 SET dbnum = 7997, db_type = 'DESI', applied_sesno = 5, sesno = 5;",
+        )
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+        assert!(matches!(
+            crate::data_interface::tree_idx::reconcile_dbnum_on(&db, 7997)
+                .await
+                .unwrap(),
+            crate::data_interface::tree_idx::Reconciled::Done(_)
+        ));
+        assert!(crate::data_interface::tree_idx::ready_on(&db, 7997).await.unwrap());
+        assert!(
+            crate::data_interface::tree_idx::resolve_nodes_for_generation_roots_on(&db, &refnos)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let indexed = resolve_generation_roots_with_targets_on(&db, &refnos, &unit_types)
+            .await
+            .unwrap();
+        assert_eq!(indexed, baseline, "tree_idx 解根必须与 pe 链路（含名称）逐条一致");
+        assert!(
+            indexed.iter().any(|(target, root)| *target == standalone_box
+                && root.root == standalone_box
+                && root.name == "/STANDALONE-BOX")
+        );
+        assert!(
+            indexed
+                .iter()
+                .any(|(target, root)| *target == r(2001) && root.root == r(2000) && root.name == "/EQ-0")
         );
     }
 }
