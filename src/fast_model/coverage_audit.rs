@@ -71,7 +71,8 @@ pub async fn audit_segment(target_refnos: &[RefnoEnum], skip_exist: bool) {
         return;
     }
     let noun_refs: Vec<&str> = nouns.iter().map(|s| s.as_str()).collect();
-    let hits = match aios_core::query_multi_deep_versioned_children_filter_inst(
+    let hits = match crate::data_interface::tree_idx::deep_children_by_noun_filter_inst_on(
+        &aios_core::SUL_DB,
         target_refnos,
         &noun_refs,
         skip_exist,
