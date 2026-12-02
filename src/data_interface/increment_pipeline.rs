@@ -1421,6 +1421,8 @@ impl IncrementPipeline {
                 end_sesno_time.as_deref(),
                 &model_plan,
                 &[],
+                // 层级索引随这一窗改好了的话，同一笔里把它的状态行写回到新水位（ADR-114 D9）。
+                landing.tree_idx.as_ref().map(|kept| kept.rows),
             ),
         )
         .await?;
