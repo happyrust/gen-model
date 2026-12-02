@@ -165,10 +165,7 @@ pub(crate) async fn scope_mesh_ids(
 ) -> anyhow::Result<BTreeSet<String>> {
     let mut ids = projected_scope_mesh_ids(refno);
     if include_durable {
-        ids.extend(
-            durable_scope_mesh_ids(&crate::data_interface::staging::active_data_db(), refno)
-                .await?,
-        );
+        ids.extend(durable_scope_mesh_ids(&aios_core::SUL_DB.clone(), refno).await?);
     }
     Ok(ids)
 }
@@ -224,10 +221,7 @@ pub(crate) async fn dbnum_mesh_ids(
 ) -> anyhow::Result<BTreeSet<String>> {
     let mut ids = projected_dbnum_mesh_ids(dbnum);
     if include_durable {
-        ids.extend(
-            durable_dbnum_mesh_ids(&crate::data_interface::staging::active_data_db(), dbnum)
-                .await?,
-        );
+        ids.extend(durable_dbnum_mesh_ids(&aios_core::SUL_DB.clone(), dbnum).await?);
     }
     Ok(ids)
 }
@@ -492,11 +486,8 @@ pub(crate) async fn scope_line_ids(
         .collect();
     if include_durable {
         ids.extend(
-            crate::fast_model::line_rows::durable_scope_line_ids(
-                &crate::data_interface::staging::active_data_db(),
-                root,
-            )
-            .await?,
+            crate::fast_model::line_rows::durable_scope_line_ids(&aios_core::SUL_DB.clone(), root)
+                .await?,
         );
     }
     Ok(ids)
@@ -515,11 +506,8 @@ pub(crate) async fn dbnum_line_ids(
         .collect();
     if include_durable {
         ids.extend(
-            crate::fast_model::line_rows::durable_dbnum_line_ids(
-                &crate::data_interface::staging::active_data_db(),
-                dbnum,
-            )
-            .await?,
+            crate::fast_model::line_rows::durable_dbnum_line_ids(&aios_core::SUL_DB.clone(), dbnum)
+                .await?,
         );
     }
     Ok(ids)

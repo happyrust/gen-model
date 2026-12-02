@@ -342,10 +342,7 @@ pub async fn load_room_panel_map_from_pe(db_option: &DbOption) -> anyhow::Result
              array::flatten([id<-pe_owner<-pe])[?noun='PANE']] \
              FROM pe WHERE noun='SBFR' AND ({filter})"
         );
-        let mut response = crate::data_interface::staging::active_data_db()
-            .query(sql)
-            .await?
-            .check()?;
+        let mut response = aios_core::SUL_DB.clone().query(sql).await?.check()?;
         let groups: Vec<(RefnoEnum, String, Vec<RefnoEnum>)> = response.take(0)?;
         Ok(room_panel_map_from_groups(
             groups,
@@ -789,7 +786,8 @@ fn merge_member(acc: &mut HashMap<RefnoEnum, RoomMember>, member: RoomMember) {
 /// 正反两个方向都从这里取点，取法不同就等于判定口径不同（ADR-010 §3）。
 async fn query_geom_pts(refnos: &[RefnoEnum]) -> anyhow::Result<Vec<GeomPtsQuery>> {
     let pes = refnos.iter().map(RefnoEnum::to_pe_key).join(",");
-    let mut response = crate::data_interface::staging::active_data_db()
+    let mut response = aios_core::SUL_DB
+        .clone()
         .query(format!(
             r#"select
                  in as refno, world_trans.d as world_trans, aabb.d as world_aabb,
@@ -838,7 +836,8 @@ async fn query_baked_geom_pts(
     }
     let pes = refnos.iter().map(RefnoEnum::to_pe_key).join(",");
     let valid_booled = crate::fast_model::pdms_inst::VALID_BOOLED;
-    let mut response = crate::data_interface::staging::active_data_db()
+    let mut response = aios_core::SUL_DB
+        .clone()
         .query(format!(
             r#"select
                  in as refno, world_trans.d as world_trans, aabb.d as world_aabb,
@@ -1613,7 +1612,8 @@ impl ElementRoomHistory {
             #[serde(default)]
             room_num: Option<String>,
         }
-        let mut response = crate::data_interface::staging::active_data_db()
+        let mut response = aios_core::SUL_DB
+            .clone()
             .query(render_element_room_history(elements))
             .await
             .map_err(|error| {
@@ -3504,7 +3504,8 @@ fn record_panel_membership_delta(entered: usize, left: usize) {
 pub(crate) async fn existing_members_of_panel(
     panel: RefnoEnum,
 ) -> anyhow::Result<HashSet<RefnoEnum>> {
-    let mut response = crate::data_interface::staging::active_data_db()
+    let mut response = aios_core::SUL_DB
+        .clone()
         .query(format!(
             "SELECT VALUE out FROM {}->room_relate;",
             panel.to_pe_key()
@@ -4584,10 +4585,7 @@ mod tests {
 
         let failed = window
             .scope(async {
-                match crate::data_interface::staging::active_data_db()
-                    .query(injected)
-                    .await
-                {
+                match aios_core::SUL_DB.clone().query(injected).await {
                     Ok(response) => response.check().is_err(),
                     Err(_) => true,
                 }

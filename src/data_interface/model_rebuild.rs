@@ -111,31 +111,24 @@ pub async fn start(mgr: &AiosDBManager, dbnum: u32) -> anyhow::Result<ModelRebui
     let roots =
         crate::data_interface::window_root_plan::enumerate_target_roots(dbnum, version.sesno)
             .await?;
-    let found = crate::data_interface::batch_scheduler::DiscoveredBatch {
-        project: mgr.db_option.project_name.clone(),
-        dbnum,
-        db_type: version.db_type.clone(),
-        phase: crate::data_interface::initialization_phase::DataPhase::Design,
-        epoch_id: 0,
-        intent: crate::data_interface::batch_queue::BatchIntent::ModelOnly,
-        // 起点 0 = 整库重排（ADR-079）：任务按「从没追平过」那一档把 `DbSet@T` 上的每个根都重算，
-        // 收尾时把这一版照的目录版本盖成库级目录落款（`batch_worker::task_catalogue_stamps`）。
-        model_start_sesno: Some(0),
-        file_name: version
-            .file
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        path: version.file.clone(),
-        applied_sesno: latest,
-        file_latest_sesno: latest,
-        previous_observed_sesno: latest,
-        first_pending_sesno_time: None,
-        file_latest_sesno_time: version.session_time.clone(),
-        reinit_requested: false,
-        regen_roots: Vec::new(),
-        catalogue_stamps: std::collections::BTreeMap::new(),
-    };
+    // 起点 0 = 整库重排（ADR-079）：任务按「从没追平过」那一档把 `DbSet@T` 上的每个根都重算，
+    // 收尾时把这一版照的目录版本盖成库级目录落款（`batch_worker::task_catalogue_stamps`）。
+    // 这里钉在文件最新会话上。
+    let found = crate::data_interface::batch_scheduler::DiscoveredBatch::whole_library_rebuild(
+        crate::data_interface::batch_scheduler::BatchFile {
+            project: mgr.db_option.project_name.clone(),
+            dbnum,
+            db_type: version.db_type.clone(),
+            file_name: version
+                .file
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            path: version.file.clone(),
+        },
+        latest,
+        version.session_time.clone(),
+    );
     let outcome = crate::data_interface::batch_scheduler::BatchScheduler::global().enqueue(
         crate::data_interface::task_registry::TaskRegistry::global(),
         &found,
@@ -173,7 +166,7 @@ mod tests {
             .split_once("#[cfg(test)]")
             .expect("tests follow")
             .0;
-        assert!(start.contains("BatchIntent::ModelOnly"));
+        assert!(start.contains("DiscoveredBatch::whole_library_rebuild("));
         assert!(start.contains("enumerate_target_roots("));
         assert!(start.contains("BatchScheduler::global().enqueue("));
         for forbidden in [

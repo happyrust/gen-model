@@ -50,7 +50,9 @@
       ],
       "push_while_down": true,
       "log_must_contain": [
-        "startup window 75"
+        "模型水位 75 已被 MERGE CHANGES 并掉",
+        "已整库清空",
+        "会话区间=0..=91"
       ],
       "task_state": "succeeded",
       "timeout_secs": 300

@@ -2115,28 +2115,22 @@ async fn enqueue_catalogue_cascade(
     let project = aios_core::get_db_option().project_name.clone();
     for (dbnum, (version, roots)) in planned {
         let latest = version.sesno as i32;
-        let found = crate::data_interface::batch_scheduler::DiscoveredBatch {
-            project: project.clone(),
-            dbnum,
-            db_type: version.db_type.clone(),
-            phase: crate::data_interface::initialization_phase::DataPhase::Design,
-            epoch_id: 0,
-            intent: crate::data_interface::batch_queue::BatchIntent::ModelOnly,
+        let found = crate::data_interface::batch_scheduler::DiscoveredBatch::roots_only(
+            crate::data_interface::batch_scheduler::BatchFile {
+                project: project.clone(),
+                dbnum,
+                db_type: version.db_type.clone(),
+                file_name: version
+                    .file
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                path: version.file.clone(),
+            },
             // 下限 = 目标：规划器不开窗（模型水位等于右端即追平），进工作单的只有名单与账本里还欠着的根。
-            model_start_sesno: Some(latest),
-            file_name: version
-                .file
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            path: version.file.clone(),
-            applied_sesno: latest,
-            file_latest_sesno: latest,
-            previous_observed_sesno: latest,
-            first_pending_sesno_time: None,
-            file_latest_sesno_time: version.session_time.clone(),
-            reinit_requested: false,
-            regen_roots: roots
+            latest,
+            version.session_time.clone(),
+            roots
                 .into_iter()
                 .map(
                     |(refno, noun)| crate::data_interface::batch_scheduler::RegenRoot {
@@ -2145,8 +2139,8 @@ async fn enqueue_catalogue_cascade(
                     },
                 )
                 .collect(),
-            catalogue_stamps: behind.get(&dbnum).cloned().unwrap_or_default(),
-        };
+            behind.get(&dbnum).cloned().unwrap_or_default(),
+        );
         let outcome = crate::data_interface::batch_scheduler::BatchScheduler::global().enqueue(
             crate::data_interface::task_registry::TaskRegistry::global(),
             &found,
@@ -2154,8 +2148,8 @@ async fn enqueue_catalogue_cascade(
         );
         println!(
             "目录级联已排 ModelOnly 任务 dbnum={dbnum} roots={} stamps={:?} target={latest} outcome={:?} task={}",
-            found.regen_roots.len(),
-            found.catalogue_stamps,
+            found.regen_roots().len(),
+            found.catalogue_stamps(),
             outcome.outcome,
             outcome.info.task_id
         );
