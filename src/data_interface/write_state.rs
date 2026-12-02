@@ -160,14 +160,23 @@ impl From<WriteStateRow> for WriteState {
 /// 留下的收尾时刻不许跟着这一次走）。
 ///
 /// 会写数据面的任务同时把这个库的层级索引状态行作废（[`super::tree_idx`]）：从这一句起层级可能在变，
-/// 读的人不许再用索引，直到任务收尾后重新对过。任务失败回退时水位不前进，而回退不删 `pe` 行
+/// 读的人不许再用索引，直到索引重新对上。任务失败回退时水位不前进，而回退不删 `pe` 行
 /// （`fast_delete::render_rollback`），所以不能只靠「水位变没变」来判断索引还对不对。
+///
+/// 数据窗口（`ApplyWindow`）在作废之前先把状态行此刻对到的水位抄到标记行上（`tree_idx_sesno`）：窗口落 `pe` 行时
+/// 凭它知道「开工时索引是对齐的」，可以随手把索引改到新水位（`tree_idx::begin_window_on`），不用等任务收尾后整库对账。
+/// 别的任务把这一格清掉。两句的先后不能换：先抄，后作废。
 pub fn render_mark_writing(
     dbnum: u32,
     start_sesno: i32,
     end_sesno: i32,
     intent: WriteIntent,
 ) -> String {
+    let index_base = if intent == WriteIntent::ApplyWindow {
+        super::tree_idx::render_base_for_marker(dbnum)
+    } else {
+        super::tree_idx::render_no_base_for_marker()
+    };
     let retire_index = if intent.writes_data_face() {
         format!("\n{}", super::tree_idx::render_retire_state(dbnum))
     } else {
@@ -175,7 +184,7 @@ pub fn render_mark_writing(
     };
     format!(
         "UPSERT {WRITE_STATE_TABLE}:{dbnum} SET dbnum = {dbnum}, status = '{STATUS_WRITING}', \
-         start_sesno = {start_sesno}, end_sesno = {end_sesno}, intent = '{}', \
+         start_sesno = {start_sesno}, end_sesno = {end_sesno}, intent = '{}', {index_base}, \
          started_at = time::now(), finished_at = NONE, updated_at = time::now();{retire_index}",
         intent.as_str()
     )
@@ -325,6 +334,31 @@ mod tests {
             sql.contains("finished_at = NONE"),
             "上一次的收尾时刻不许跟着这一次走: {sql}"
         );
+    }
+
+    /// 数据窗口开工时先把层级索引对到的水位抄到标记行上，再作废索引的状态行（先后不能换，抄的就是那一行）；
+    /// 整库初始化只作废、不抄；只写模型、只写房间的任务不作废、也不抄。不抄的都把那一格清掉，不留上一次任务的值。
+    #[test]
+    fn the_opening_statement_notes_where_the_tree_index_stood_before_retiring_it() {
+        let copy = "tree_idx_sesno = (SELECT VALUE sesno FROM ONLY tree_idx_state:7997 \
+                    WHERE layout = 2 AND dangling = 0)";
+        let retire = "DELETE tree_idx_state:7997;";
+
+        let window = render_mark_writing(7997, 41, 43, WriteIntent::ApplyWindow);
+        let copied = window.find(copy).unwrap_or_else(|| panic!("{window}"));
+        let retired = window.find(retire).unwrap_or_else(|| panic!("{window}"));
+        assert!(copied < retired, "先抄后作废: {window}");
+
+        for intent in [WriteIntent::Initialize, WriteIntent::Reinitialize] {
+            let sql = render_mark_writing(7997, 0, 43, intent);
+            assert!(sql.contains("tree_idx_sesno = NONE"), "{sql}");
+            assert!(sql.contains(retire), "{sql}");
+        }
+        for intent in [WriteIntent::ModelOnly, WriteIntent::RoomOnly] {
+            let sql = render_mark_writing(7997, 41, 41, intent);
+            assert!(sql.contains("tree_idx_sesno = NONE"), "{sql}");
+            assert!(!sql.contains("tree_idx_state"), "{sql}");
+        }
     }
 
     /// W2：`finished` 只有一句，而且是 `UPDATE`——没有开工行就不该凭空造一个收尾。

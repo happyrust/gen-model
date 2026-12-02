@@ -67,7 +67,7 @@
 //!
 //! 这条只管设计库之间。不是设计库的库不扫，它的元素要是挂在设计库的节点底下，这里发现不了。
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -164,6 +164,10 @@ pub(crate) struct IndexRows {
     /// 没删的顶层 WORL 不止一个时，除 refno 最小的那个以外的几个。它们的键都是 `[dbnum]`，只有最小的那个有行。
     /// 有它们的库不建索引。
     pub extra_worlds: Vec<RefU64>,
+    /// 属主指着这个库里一行并不存在的元素（空哨兵 `pe:0_0` 不算），这样的元素有几个，墓碑行也算。它们照样有索引行
+    /// （从自己起算），但有它们的库不随数据窗口维护索引（[`begin_window_on`]）：那个属主哪天入了库，它们的键要跟着变，
+    /// 而它们自己不在窗口的变更名单里。
+    pub dangling: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,6 +185,7 @@ pub(crate) struct IndexRow {
 /// - 已删的元素（墓碑行）不建行；它还在别人的属主链上时照样占一段（顶上的 WORL 删没删都不占）。
 /// - 属主在别的库里（库号由属主的 refno 解出）的元素照旧从顶起算，属主记进 `foreign_owners`。
 /// - 没删的顶层 WORL 不止一个时只有 refno 最小的那个有行，其余记进 `extra_worlds`。
+/// - 属主那一行不在库里的（同一个库的 refno，或者解不出库号）数进 `dangling`。
 /// - 属主成环时在环上断开。元素按 refno 排过序再算，结果与传入的顺序无关。
 pub(crate) fn index_rows(dbnum: u32, elements: &[Element]) -> IndexRows {
     let mut ordered = elements.iter().collect::<Vec<_>>();
@@ -199,6 +204,14 @@ pub(crate) fn index_rows(dbnum: u32, elements: &[Element]) -> IndexRows {
                 && super::refno_route::refno_dbnum(*owner).is_some_and(|other| other != dbnum)
         })
         .collect::<Vec<_>>();
+    let dangling = ordered
+        .iter()
+        .filter_map(|element| element.owner)
+        .filter(|owner| {
+            !by_refno.contains_key(owner)
+                && super::refno_route::refno_dbnum(*owner).is_none_or(|other| other == dbnum)
+        })
+        .count();
 
     let mut paths = HashMap::<RefU64, Vec<i64>>::with_capacity(ordered.len());
     for element in &ordered {
@@ -260,6 +273,7 @@ pub(crate) fn index_rows(dbnum: u32, elements: &[Element]) -> IndexRows {
         rows,
         foreign_owners,
         extra_worlds,
+        dangling,
     }
 }
 
@@ -658,6 +672,8 @@ pub struct ReconcileReport {
     pub written: usize,
     /// 这一次删掉的过期行数。
     pub removed: usize,
+    /// 属主那一行不在库里的元素数（[`IndexRows::dangling`]）。不是 0 的库不随数据窗口维护索引，每一窗都整库对账。
+    pub dangling: usize,
     /// 读 `pe` 行、读现有索引行、落差异各用了多久。
     pub read_pe_ms: u64,
     pub read_index_ms: u64,
@@ -788,6 +804,7 @@ pub(crate) async fn reconcile_dbnum_on(
         rows: desired.rows.len(),
         written: missing.len(),
         removed: stale.len(),
+        dangling: desired.dangling,
         read_pe_ms,
         read_index_ms,
         write_ms,
@@ -797,13 +814,614 @@ pub(crate) async fn reconcile_dbnum_on(
         db,
         format!(
             "UPSERT {STATE_TABLE}:{dbnum} SET dbnum = {dbnum}, sesno = {}, rows = {}, layout = {LAYOUT}, \
-             built_at = time::now();",
-            report.sesno, report.rows
+             dangling = {}, built_at = time::now();",
+            report.sesno, report.rows, report.dangling
         ),
         "写索引状态",
     )
     .await?;
     Ok(Reconciled::Done(report))
+}
+
+/// 一句读几个元素的行。
+const SEAT_QUERY_NODES: usize = 256;
+/// 属主链最多往上走几层。真实的层级十层上下；走到这里还没到顶当链坏了。
+const CHAIN_MAX_DEPTH: usize = 64;
+/// 数据窗口开工时正好有对账在跑，最多等它这么久。等不到，这一窗就不随手维护。
+const SERIAL_WAIT: Duration = Duration::from_secs(2);
+
+/// 数据窗口要不要随手维护索引（[`begin_window_on`]）。缺省开；环境变量 `AIOS_TREE_IDX_UPKEEP=0` 关掉，每个数据窗口之后
+/// 照第一步的做法由后台整库对账。用途两个：在同一个程序上量前后差；出了意外不重编就能退回。进程启动后读一次。
+fn window_upkeep() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch_is_on(std::env::var("AIOS_TREE_IDX_UPKEEP").ok().as_deref()))
+}
+
+/// 开关的取值规则：只有明写 `0` / `false` / `off` / `no` 才关，没设、空白、认不出的值都按开
+/// （与取子树那一个开关 `AIOS_TREE_IDX_READ` 相同）。
+fn switch_is_on(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|raw| raw.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+/// 写入标记行上的一格：这个任务开工时，这个库的索引对到的数据水位。索引那时没对齐、不是按现在这一版规则建的、
+/// 或者库里有属主行缺失的元素，这一格是 NONE。由 `write_state::render_mark_writing` 在作废状态行之前抄下来，
+/// 数据窗口维护索引时读它、读完就清（[`begin_window_on`]）。
+const MARKER_BASE: &str = "tree_idx_sesno";
+
+/// 开工那一句里给写入标记行抄的那一格的右边：状态行此刻对到的水位。状态行的键规则版本不对、
+/// 或者库里有属主行缺失的元素（`dangling` 不是 0）时是 NONE。要排在作废状态行的那一句之前。
+pub(crate) fn render_base_for_marker(dbnum: u32) -> String {
+    format!(
+        "{MARKER_BASE} = (SELECT VALUE sesno FROM ONLY {STATE_TABLE}:{dbnum} \
+         WHERE layout = {LAYOUT} AND dangling = 0)"
+    )
+}
+
+/// 不随数据窗口维护的任务（只写模型、只写房间、整库初始化）开工时把那一格清掉，不让上一次任务的值留着。
+pub(crate) fn render_no_base_for_marker() -> String {
+    format!("{MARKER_BASE} = NONE")
+}
+
+/// 推进数据水位的那一笔事务里写回状态行（排在推进水位的那一句之后）：索引已经随窗口改到了新水位。
+/// 对到的水位直接取水位行上刚写的值，两者同一笔提交。
+pub(crate) fn render_restore_state(dbnum: u32, rows: u64) -> String {
+    format!(
+        "UPSERT {STATE_TABLE}:{dbnum} SET dbnum = {dbnum}, \
+         sesno = dbnum_watermark:{dbnum}.applied_sesno, rows = {rows}, layout = {LAYOUT}, \
+         dangling = 0, built_at = time::now();"
+    )
+}
+
+/// 一个元素在层级里的位置：属主、类型、删没删。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Seat {
+    owner: Option<RefU64>,
+    noun: String,
+    deleted: bool,
+    /// 行上的 `dbnum` 列是这个库。
+    in_library: bool,
+}
+
+/// 读一批元素的行。库里没有的元素不在结果里。
+async fn seats_on(
+    db: &Surreal<Any>,
+    dbnum: u32,
+    refnos: &[RefU64],
+) -> anyhow::Result<HashMap<RefU64, Seat>> {
+    let mut seats = HashMap::with_capacity(refnos.len());
+    for chunk in refnos.chunks(SEAT_QUERY_NODES) {
+        let nodes = chunk
+            .iter()
+            .map(|refno| refno.to_pe_key())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let rows: Vec<PeRow> = db
+            .query(format!(
+                "SELECT id, owner, noun, deleted, dbnum FROM [{nodes}];"
+            ))
+            .await
+            .with_context(|| format!("读 dbnum={dbnum} 的一批 pe 行没送达"))?
+            .check()
+            .with_context(|| format!("读 dbnum={dbnum} 的一批 pe 行失败"))?
+            .take(0)
+            .with_context(|| format!("解 dbnum={dbnum} 的一批 pe 行失败"))?;
+        for row in rows {
+            let Some(refno) = latest_refno(row.id) else {
+                continue;
+            };
+            seats.insert(
+                refno,
+                Seat {
+                    owner: row.owner.and_then(latest_refno),
+                    noun: row.noun.unwrap_or_default(),
+                    deleted: row.deleted.unwrap_or(false),
+                    in_library: row.dbnum == Some(i64::from(dbnum)),
+                },
+            );
+        }
+    }
+    Ok(seats)
+}
+
+/// 沿属主链往上算一个元素的键时的一步结果。
+enum Climb {
+    Path(Vec<i64>),
+    /// 元素自己在库里没有行。
+    NotThere,
+    /// 链上有一个没变的元素还没读进来，读了再算。
+    Unread(RefU64),
+    /// 这条链不是随窗口维护能管的样子，说明为什么。
+    Broken(&'static str),
+}
+
+/// 窗口的一侧（窗口前或窗口后）的层级：变更元素用这一侧读到的行，别的元素用没变的那一份。
+struct Side<'a> {
+    dbnum: u32,
+    /// 这一窗的变更元素。
+    changed: &'a HashSet<RefU64>,
+    /// 变更元素在这一侧的行；在名单里却没有行 = 这一侧库里没有它。
+    seats: &'a HashMap<RefU64, Seat>,
+    /// 没变的元素的行（两侧相同），用到了才读。
+    others: &'a HashMap<RefU64, Seat>,
+    /// 读过、库里没有的。
+    absent: &'a HashSet<RefU64>,
+}
+
+impl Side<'_> {
+    /// `refno` 在这一侧的键，规则与 [`index_rows`] 相同；[`index_rows`] 能含糊过去的几种（属主那一行不在库里、
+    /// 属主成环、属主在别的库里）在这里一律算坏链，交回整库对账。
+    fn path(&self, refno: RefU64) -> Climb {
+        let mut chain = Vec::new();
+        let mut current = refno;
+        let mut world_on_top = false;
+        loop {
+            let seat = if self.changed.contains(&current) {
+                self.seats.get(&current)
+            } else if let Some(seat) = self.others.get(&current) {
+                Some(seat)
+            } else if self.absent.contains(&current) {
+                None
+            } else {
+                return Climb::Unread(current);
+            };
+            let Some(seat) = seat else {
+                return if chain.is_empty() {
+                    Climb::NotThere
+                } else {
+                    Climb::Broken("有元素的属主那一行不在库里")
+                };
+            };
+            if chain.len() >= CHAIN_MAX_DEPTH {
+                return Climb::Broken("属主链太深");
+            }
+            chain.push(packed(current));
+            world_on_top = seat.noun == WORLD;
+            match seat.owner {
+                None => break,
+                Some(owner) if chain.contains(&packed(owner)) => {
+                    return Climb::Broken("属主成环");
+                }
+                Some(owner) if super::refno_route::refno_dbnum(owner) != Some(self.dbnum) => {
+                    return Climb::Broken("有元素的属主在别的库里");
+                }
+                Some(owner) => current = owner,
+            }
+        }
+        // 顶上的 WORL 不占一段。
+        if world_on_top {
+            chain.pop();
+        }
+        let mut path = vec![i64::from(self.dbnum)];
+        path.extend(chain.into_iter().rev());
+        Climb::Path(path)
+    }
+}
+
+/// 一个数据窗口随手维护索引做了什么。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct UpkeepReport {
+    pub dbnum: u32,
+    /// 这一窗变更的元素数。
+    pub changed: usize,
+    /// 新写或改写的索引行数。
+    pub written: usize,
+    /// 删掉的索引行数。
+    pub removed: usize,
+    /// 键变了的变更元素数（搬家的、祖先搬了家的）：它们名下没变的子孙跟着换前缀。
+    pub moved: usize,
+    /// 维护之后这个库的索引行数。
+    pub rows: u64,
+    /// 索引这一步自己用了多久：读变更元素的行、算键、改索引行、数行数。不含中间落 `pe` 行的时间。
+    pub elapsed_ms: u64,
+}
+
+/// 一个数据窗口对索引的维护：开工时记下变更元素窗口前的行，`pe` 行落完之后按前后的差别只改受影响的索引行。
+///
+/// 持有它期间后台对账进不来（同一把 [`RECONCILE_SERIAL`]）：对账和窗口同时动索引行会互相踩。
+pub(crate) struct WindowUpkeep {
+    dbnum: u32,
+    changed: Vec<RefU64>,
+    before: HashMap<RefU64, Seat>,
+    /// 读换了位置的元素窗口前那一段区间时，一页几行。
+    page: usize,
+    /// 开工这一步（读标记、读变更元素窗口前的行）用了多久。
+    spent: Duration,
+    _serial: tokio::sync::MutexGuard<'static, ()>,
+}
+
+/// 数据窗口动 `pe` 行之前调，`changed` 是这一窗要写的元素。这一窗能随手把索引改对，就回一个 [`WindowUpkeep`]；
+/// 不能就回 `None`，索引留给任务收尾后的后台对账（状态行开工时已经作废，读的人不会用到半截的索引）。
+///
+/// 能随手改对的条件：任务开工时这个库的索引是对齐的（写入标记行上抄着那时对到的水位，等于现在的数据水位），
+/// 库里没有属主行缺失的元素，没有对账正在跑（最多等 [`SERIAL_WAIT`]），变更元素的 refno 都属于这个库。
+/// 抄下来的那一格读完就清：同一个任务里只用一次，窗口中途失败之后重来的那一次读不到它，走整库对账。
+/// 环境变量 `AIOS_TREE_IDX_UPKEEP=0` 时一律回 `None`。
+///
+/// 出错也回 `None`：索引只是加速用的，不让它拦住数据窗口。
+pub(crate) async fn begin_window_on(
+    db: &Surreal<Any>,
+    dbnum: u32,
+    changed: impl IntoIterator<Item = RefU64>,
+) -> Option<WindowUpkeep> {
+    if !window_upkeep() {
+        return None;
+    }
+    begin_window_within_on(db, dbnum, changed, SERIAL_WAIT).await
+}
+
+/// [`begin_window_on`] 的本体，`wait` 是等对账让出来最多等多久。
+async fn begin_window_within_on(
+    db: &Surreal<Any>,
+    dbnum: u32,
+    changed: impl IntoIterator<Item = RefU64>,
+    wait: Duration,
+) -> Option<WindowUpkeep> {
+    match try_begin_window_on(db, dbnum, changed, wait).await {
+        Ok(Ok(upkeep)) => Some(upkeep),
+        Ok(Err(reason)) => {
+            log::info!("[tree_idx] dbnum={dbnum} 这一窗不随手维护索引：{reason}");
+            None
+        }
+        Err(error) => {
+            log::warn!(
+                "[tree_idx] dbnum={dbnum} 数据窗口开工时读索引的底出错，这一窗不随手维护: {error:#}"
+            );
+            None
+        }
+    }
+}
+
+async fn try_begin_window_on(
+    db: &Surreal<Any>,
+    dbnum: u32,
+    changed: impl IntoIterator<Item = RefU64>,
+    wait: Duration,
+) -> anyhow::Result<Result<WindowUpkeep, &'static str>> {
+    let started = Instant::now();
+    // 读出开工时抄下的那一格，同时清掉它。
+    let base: Option<i32> = db
+        .query(format!(
+            "RETURN {marker}:{dbnum}.{MARKER_BASE};\n\
+             UPDATE {marker}:{dbnum} SET {MARKER_BASE} = NONE RETURN NONE;",
+            marker = super::write_state::WRITE_STATE_TABLE
+        ))
+        .await
+        .with_context(|| format!("读 dbnum={dbnum} 开工时索引对到的水位没送达"))?
+        .check()
+        .with_context(|| format!("读 dbnum={dbnum} 开工时索引对到的水位失败"))?
+        .take(0)
+        .with_context(|| format!("解 dbnum={dbnum} 开工时索引对到的水位失败"))?;
+    let Some(base) = base else {
+        return Ok(Err("任务开工时索引没有对齐"));
+    };
+    let Some(watermark) = DbnumState::read_on(db, dbnum).await? else {
+        return Ok(Err("没有水位行"));
+    };
+    if !watermark.db_type.eq_ignore_ascii_case("DESI") {
+        return Ok(Err("不是设计库"));
+    }
+    if watermark.applied_sesno != base {
+        return Ok(Err("任务开工时索引对到的不是现在的数据水位"));
+    }
+    let changed = changed
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    if changed
+        .iter()
+        .any(|refno| super::refno_route::refno_dbnum(*refno) != Some(dbnum))
+    {
+        return Ok(Err("变更元素里有 refno 不属于这个库的"));
+    }
+    // 从读窗口前的行起到索引行改完，对账不许进来。正好有一遍在跑就等它一会儿。
+    let Ok(serial) = tokio::time::timeout(wait, RECONCILE_SERIAL.lock()).await else {
+        return Ok(Err("有对账在跑"));
+    };
+    let before = seats_on(db, dbnum, &changed).await?;
+    Ok(Ok(WindowUpkeep {
+        dbnum,
+        changed,
+        before,
+        page: READ_ROWS,
+        spent: started.elapsed(),
+        _serial: serial,
+    }))
+}
+
+impl WindowUpkeep {
+    /// 这一窗的 `pe` 行都落了之后调。回 `Some` = 索引已经和窗口之后的 `pe` 行对上，调用方在推进数据水位的那一笔里
+    /// 用 [`render_restore_state`] 写回状态行。回 `None` = 这一窗没法随手改对（为什么记在日志里），状态行不写回，
+    /// 任务收尾后由后台整库对账；索引行可能改了一半，没有状态行读的人不会用。
+    pub(crate) async fn finish_on(self, db: &Surreal<Any>) -> Option<UpkeepReport> {
+        let dbnum = self.dbnum;
+        match self.try_finish_on(db).await {
+            Ok(Ok(report)) => {
+                println!(
+                    "[tree_idx] dbnum={dbnum} 索引随数据窗口维护：变更 {} 个元素，写 {} 行，删 {} 行，\
+                     {} 个元素换了位置，现有 {} 行，用时 {} ms",
+                    report.changed,
+                    report.written,
+                    report.removed,
+                    report.moved,
+                    report.rows,
+                    report.elapsed_ms
+                );
+                remember(LastReconcile {
+                    dbnum,
+                    outcome: "window",
+                    report: None,
+                    note: Some(format!(
+                        "随数据窗口维护：变更 {}，写 {}，删 {}，换位置 {}，现有 {} 行，{} ms",
+                        report.changed,
+                        report.written,
+                        report.removed,
+                        report.moved,
+                        report.rows,
+                        report.elapsed_ms
+                    )),
+                });
+                Some(report)
+            }
+            Ok(Err(reason)) => {
+                log::warn!(
+                    "[tree_idx] dbnum={dbnum} 这一窗的索引没法随手维护（{reason}），任务收尾后整库对账"
+                );
+                None
+            }
+            Err(error) => {
+                log::warn!(
+                    "[tree_idx] dbnum={dbnum} 随数据窗口维护索引出错，任务收尾后整库对账: {error:#}"
+                );
+                None
+            }
+        }
+    }
+
+    async fn try_finish_on(
+        self,
+        db: &Surreal<Any>,
+    ) -> anyhow::Result<Result<UpkeepReport, &'static str>> {
+        let dbnum = self.dbnum;
+        let started = Instant::now();
+        let after = seats_on(db, dbnum, &self.changed).await?;
+        if after.len() != self.changed.len() {
+            return Ok(Err("有变更元素落库之后没有行"));
+        }
+        if after.values().any(|seat| !seat.in_library) {
+            return Ok(Err("有变更元素的 dbnum 列不是这个库"));
+        }
+        let changed = self.changed.iter().copied().collect::<HashSet<_>>();
+
+        // 两侧的键。链上没变的祖先用到了才读，一轮读一层，读到没有缺的为止。
+        let mut others = HashMap::new();
+        let mut absent = HashSet::new();
+        let (old_paths, new_paths) = loop {
+            let mut unread = BTreeSet::new();
+            let mut broken = None;
+            let mut old_paths = HashMap::with_capacity(self.before.len());
+            let mut new_paths = HashMap::with_capacity(self.changed.len());
+            for (seats, paths) in [(&self.before, &mut old_paths), (&after, &mut new_paths)] {
+                let side = Side {
+                    dbnum,
+                    changed: &changed,
+                    seats,
+                    others: &others,
+                    absent: &absent,
+                };
+                for refno in &self.changed {
+                    match side.path(*refno) {
+                        Climb::Path(path) => {
+                            paths.insert(*refno, path);
+                        }
+                        Climb::NotThere => {}
+                        Climb::Unread(ancestor) => {
+                            unread.insert(ancestor);
+                        }
+                        Climb::Broken(reason) => broken = Some(reason),
+                    }
+                }
+            }
+            if let Some(reason) = broken {
+                return Ok(Err(reason));
+            }
+            if unread.is_empty() {
+                break (old_paths, new_paths);
+            }
+            let unread = unread.into_iter().collect::<Vec<_>>();
+            let read = seats_on(db, dbnum, &unread).await?;
+            absent.extend(unread.iter().filter(|refno| !read.contains_key(*refno)));
+            others.extend(read);
+        };
+
+        // 变更元素自己的行；键变了的记下新旧前缀，它名下没变的子孙要跟着换。
+        // 顶上的 WORL 的键只有 `[dbnum]` 一段。
+        let is_world_key = |path: &Vec<i64>| path.len() == 1;
+        let mut removals = BTreeSet::new();
+        let mut writes = HashMap::new();
+        let mut moves = Vec::new();
+        for refno in &self.changed {
+            let before = self.before.get(refno);
+            let now = &after[refno];
+            let old_path = old_paths.get(refno);
+            let Some(new_path) = new_paths.get(refno) else {
+                return Ok(Err("有变更元素落库之后没有行"));
+            };
+            let row = IndexRow {
+                target: *refno,
+                noun: now.noun.clone(),
+            };
+            let old_key = old_path.filter(|_| before.is_some_and(|seat| !seat.deleted));
+            let new_key = (!now.deleted).then_some(new_path);
+            if old_key == new_key {
+                // 键没变：只有类型变了才要写。
+                if let (Some(key), Some(seat)) = (new_key, before)
+                    && seat.noun != now.noun
+                {
+                    writes.insert(key.clone(), row);
+                }
+            } else {
+                // 顶上的 WORL 的键是 `[dbnum]`，那一段是整个库。动到它（新增、删除、挪走）的窗口不在这里猜。
+                if old_key.is_some_and(is_world_key) || new_key.is_some_and(is_world_key) {
+                    return Ok(Err("这一窗动到了 WORL 自己"));
+                }
+                if let Some(key) = old_key {
+                    removals.insert(key.clone());
+                }
+                if let Some(key) = new_key {
+                    writes.insert(key.clone(), row);
+                }
+            }
+            if let Some(old_path) = old_path
+                && old_path != new_path
+            {
+                if is_world_key(old_path) || is_world_key(new_path) {
+                    return Ok(Err("这一窗动到了 WORL 自己"));
+                }
+                moves.push((old_path.clone(), new_path.clone()));
+            }
+        }
+
+        // 换了位置的元素：它窗口前的那一段区间里，没变的子孙连键带行换到新位置。一个没变的子孙的新键 =
+        // 它头上最近的那个变更元素的新键 + 从那个元素往下到它自己的这一截（中间都没变，这一截不动）。
+        // 套在另一个换了位置的元素里面的不用单独读：外面那一段区间已经把它名下的行都读到了。
+        let moved_from = moves
+            .iter()
+            .map(|(old_path, _)| old_path.as_slice())
+            .collect::<HashSet<_>>();
+        let new_path_of = new_paths
+            .iter()
+            .map(|(refno, path)| (packed(*refno), path))
+            .collect::<HashMap<_, _>>();
+        for (old_prefix, _) in &moves {
+            let nested = (2..old_prefix.len()).any(|len| moved_from.contains(&old_prefix[..len]));
+            if nested {
+                continue;
+            }
+            for (key, target, noun) in keyed_rows_paged_on(db, old_prefix, self.page).await? {
+                let Some(refno) = latest_refno(target) else {
+                    continue;
+                };
+                if key.last() != Some(&packed(refno)) {
+                    return Ok(Err("索引里有一行的键不是以它的目标收尾"));
+                }
+                // 变更元素自己的行上面已经处理了。
+                if changed.contains(&refno) {
+                    continue;
+                }
+                // 键里第一段是 dbnum，最后一段是它自己；中间从下往上找第一个变更元素。
+                let Some(anchor) = (1..key.len() - 1)
+                    .rev()
+                    .find(|at| new_path_of.contains_key(&key[*at]))
+                else {
+                    return Ok(Err("换了位置的一段区间里有一行不在任何变更元素名下"));
+                };
+                let mut moved = new_path_of[&key[anchor]].clone();
+                moved.extend_from_slice(&key[anchor + 1..]);
+                if moved == key {
+                    continue;
+                }
+                writes.insert(
+                    moved,
+                    IndexRow {
+                        target: refno,
+                        noun,
+                    },
+                );
+                removals.insert(key);
+            }
+        }
+
+        // 先删后写。一个键既要删又要写的（不该有，键以元素自己收尾）以写为准。
+        let removals = removals
+            .into_iter()
+            .filter(|key| !writes.contains_key(key))
+            .collect::<Vec<_>>();
+        for chunk in removals.chunks(DELETE_KEYS) {
+            let keys = chunk
+                .iter()
+                .map(|path| record(path))
+                .collect::<Vec<_>>()
+                .join(", ");
+            run(db, format!("DELETE {keys} RETURN NONE;"), "随窗口删索引行").await?;
+        }
+        let mut writes = writes.into_iter().collect::<Vec<_>>();
+        writes.sort_by(|left, right| left.0.cmp(&right.0));
+        for chunk in writes.chunks(WRITE_ROWS) {
+            let rows = chunk
+                .iter()
+                .map(|(path, row)| render_row(path, row))
+                .collect::<Vec<_>>()
+                .join(", ");
+            run(
+                db,
+                format!(
+                    "INSERT INTO {TABLE} [{rows}] ON DUPLICATE KEY UPDATE \
+                     target = $input.target, noun = $input.noun RETURN NONE;"
+                ),
+                "随窗口写索引行",
+            )
+            .await?;
+        }
+        let rows = db
+            .query(format!(
+                "SELECT count() AS count FROM {} GROUP ALL;",
+                library_range(dbnum)
+            ))
+            .await
+            .with_context(|| format!("数 dbnum={dbnum} 的索引行没送达"))?
+            .check()
+            .with_context(|| format!("数 dbnum={dbnum} 的索引行失败"))?
+            .take::<Vec<CountRow>>(0)
+            .with_context(|| format!("解 dbnum={dbnum} 的索引行数失败"))?
+            .first()
+            .map_or(0, |row| row.count);
+        Ok(Ok(UpkeepReport {
+            dbnum,
+            changed: self.changed.len(),
+            written: writes.len(),
+            removed: removals.len(),
+            moved: moves.len(),
+            rows: rows as u64,
+            elapsed_ms: (self.spent + started.elapsed()).as_millis() as u64,
+        }))
+    }
+}
+
+/// `path` 这棵子树的全部行：键、目标、类型。一页 `page` 行，下一页从上一页最后一个键接着读。
+async fn keyed_rows_paged_on(
+    db: &Surreal<Any>,
+    path: &[i64],
+    page: usize,
+) -> anyhow::Result<Vec<(Vec<i64>, Thing, String)>> {
+    let mut keyed = Vec::new();
+    let mut after: Option<Vec<i64>> = None;
+    loop {
+        let from = match &after {
+            None => subtree_range(path),
+            Some(last) => rest_of_subtree(path, last),
+        };
+        let rows: Vec<(Vec<i64>, Thing, String)> = db
+            .query(format!(
+                "SELECT VALUE [record::id(id), target, noun ?? ''] FROM {from} LIMIT {page};"
+            ))
+            .await
+            .context("读一段索引行没送达")?
+            .check()
+            .context("读一段索引行失败")?
+            .take(0)
+            .context("解一段索引行失败")?;
+        let more = is_full(rows.len(), page);
+        after = rows.last().map(|(key, ..)| key.clone());
+        keyed.extend(rows);
+        if !more {
+            break;
+        }
+    }
+    Ok(keyed)
 }
 
 /// 一个节点在索引里的键：沿 `pe.owner` 往上读到顶，规则与 [`index_rows`] 相同。库里没有这个节点回 `None`。
@@ -1058,7 +1676,7 @@ pub(crate) async fn check_dbnum_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Res
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LastReconcile {
     pub dbnum: u32,
-    /// `done` / `skipped` / `failed`。
+    /// `done` / `skipped` / `failed`：后台对账的三种结果。`window`：随数据窗口维护了一次（[`WindowUpkeep`]）。
     pub outcome: &'static str,
     pub report: Option<ReconcileReport>,
     pub note: Option<String>,
@@ -1126,6 +1744,14 @@ async fn reconcile_if_stale(dbnum: u32) {
         }
         // 只看这个库自己：别的库没对齐不是重对这个库的理由。
         if aligned_on(&SUL_DB, dbnum).await? {
+            return Ok(None);
+        }
+        // 状态行对着现在的数据水位、只是此刻有任务在写：数据窗口刚随手维护好而任务还没收尾，或者在跑的是只写模型的任务。
+        // 索引是对的，不用重对，也不拿一条「有任务正在写这个库」去盖掉健康接口里上一次的结果。
+        if state_on(&SUL_DB, dbnum)
+            .await?
+            .is_some_and(|state| state.sesno == watermark.applied_sesno)
+        {
             return Ok(None);
         }
         reconcile_dbnum_on(&SUL_DB, dbnum).await.map(Some)
@@ -2208,5 +2834,582 @@ mod tests {
         let again = done(&db).await;
         assert_eq!((again.written, again.removed), (0, 0));
         assert!(ready_on(&db, DB).await.unwrap());
+    }
+
+    #[test]
+    fn the_upkeep_switch_is_on_unless_switched_off_in_so_many_words() {
+        for raw in [None, Some(""), Some("  "), Some("1"), Some("on")] {
+            assert!(switch_is_on(raw), "{raw:?}");
+        }
+        for raw in ["0", "false", "OFF", " no "] {
+            assert!(!switch_is_on(Some(raw)), "{raw:?}");
+        }
+    }
+
+    fn moved(refno: RefU64, owner: RefU64) -> String {
+        format!(
+            "UPDATE {} SET owner = {};",
+            refno.to_pe_key(),
+            owner.to_pe_key()
+        )
+    }
+
+    fn gone(refno: RefU64) -> String {
+        format!("UPDATE {} SET deleted = true;", refno.to_pe_key())
+    }
+
+    fn retyped(refno: RefU64, noun: &str) -> String {
+        format!("UPDATE {} SET noun = '{noun}';", refno.to_pe_key())
+    }
+
+    /// 一个数据窗口照生产的次序走一遍：开工（先把索引对到的水位抄到标记行上，再作废状态行）→ 记下变更元素窗口前的行 →
+    /// 改 `pe` 行 → 随手维护索引 → 推进水位的那一笔里写回状态行 → 任务收尾。回维护的结果；`None` = 这一窗没有随手维护。
+    async fn window(
+        db: &Surreal<Any>,
+        to: i32,
+        changed: &[RefU64],
+        pe_changes: String,
+    ) -> Option<UpkeepReport> {
+        let from = DbnumState::read_on(db, DB)
+            .await
+            .unwrap()
+            .expect("水位行")
+            .applied_sesno;
+        seed(
+            db,
+            write_state::render_mark_writing(DB, from, to, WriteIntent::ApplyWindow),
+        )
+        .await;
+        let upkeep = begin_window_on(db, DB, changed.iter().copied()).await;
+        if !pe_changes.is_empty() {
+            seed(db, pe_changes).await;
+        }
+        let kept = match upkeep {
+            Some(upkeep) => upkeep.finish_on(db).await,
+            None => None,
+        };
+        let restore = kept
+            .as_ref()
+            .map_or_else(String::new, |kept| render_restore_state(DB, kept.rows));
+        seed(
+            db,
+            format!(
+                "BEGIN TRANSACTION;\n\
+                 UPSERT dbnum_watermark:{DB} SET applied_sesno = {to}, sesno = {to};\n\
+                 {restore}\n\
+                 COMMIT TRANSACTION;"
+            ),
+        )
+        .await;
+        seed(db, write_state::render_mark_finished(DB)).await;
+        kept
+    }
+
+    /// 索引和按 `pe` 行整库重算的逐行相同，状态行上的行数对，而且现在就能用。
+    async fn assert_in_step(db: &Surreal<Any>, what: &str) {
+        let parity = check_dbnum_on(db, DB).await.unwrap();
+        assert_eq!(
+            (parity.missing, parity.extra),
+            (0, 0),
+            "{what}：缺 {:?}，多 {:?}",
+            parity.missing_sample,
+            parity.extra_sample
+        );
+        assert!(parity.ready, "{what}：索引现在就能用");
+        assert_eq!(
+            parity.state.map(|state| state.rows as usize),
+            Some(parity.index_rows),
+            "{what}：状态行上的行数"
+        );
+    }
+
+    /// 数据窗口随手维护索引：新增的插、删除的删、换类型的改、搬家的连同名下没变的子孙换前缀，嵌套着搬也对。
+    /// 每一窗写的行数只跟这一窗动到的元素有关；任务一收尾索引就能用，后台不用再整库对账。
+    #[tokio::test]
+    async fn a_data_window_changes_only_the_index_rows_it_touched() {
+        let db = database().await;
+        let (world, site, yard, shed) = (at(1, 0), at(2, 10), at(2, 20), at(2, 21));
+        let (equi, sube, pipe, bran) = (at(2, 30), at(2, 31), at(2, 40), at(3, 41));
+        let meta = at(1, 1);
+        seed(
+            &db,
+            [
+                meta_row(meta, "MNUM"),
+                pe_row(world, None, "WORL"),
+                pe_row(site, Some(world), "SITE"),
+                pe_row(yard, Some(site), "ZONE"),
+                pe_row(shed, Some(site), "ZONE"),
+                pe_row(equi, Some(yard), "EQUI"),
+                pe_row(sube, Some(equi), "SUBE"),
+                pe_row(pipe, Some(yard), "PIPE"),
+                pe_row(bran, Some(pipe), "BRAN"),
+            ]
+            .join("\n"),
+        )
+        .await;
+        watermark(&db, "DESI", 5).await;
+        let built = done(&db).await;
+        assert_eq!((built.rows, built.dangling), (9, 0));
+
+        // 窗口一：equi 底下新增一个 box，equi 自己只改了属性，pipe 换了类型，sube 删了。
+        let new_box = at(3, 50);
+        let kept = window(
+            &db,
+            6,
+            &[new_box, equi, pipe, sube],
+            [
+                pe_row(new_box, Some(equi), "BOX"),
+                retyped(pipe, "HVAC"),
+                gone(sube),
+            ]
+            .join("\n"),
+        )
+        .await
+        .expect("开工时索引对齐着，随手维护");
+        assert_eq!(
+            (
+                kept.changed,
+                kept.written,
+                kept.removed,
+                kept.moved,
+                kept.rows
+            ),
+            (4, 2, 1, 0, 9),
+            "写的是新增的 box 和换了类型的 pipe，删的是 sube"
+        );
+        assert_in_step(&db, "窗口一").await;
+        assert_eq!(
+            state_on(&db, DB).await.unwrap(),
+            Some(IndexState { sesno: 6, rows: 9 })
+        );
+        assert!(
+            aligned_on(&db, DB).await.unwrap(),
+            "后台看一眼：对齐着，不用对账"
+        );
+        assert_eq!(
+            subtree(&db, yard).await,
+            set([yard, equi, new_box, pipe, bran])
+        );
+
+        // 窗口二：yard 连同底下的整棵子树从 site 挪到 shed 底下。变更名单里只有 yard 和成员表变了的两个属主。
+        let kept = window(&db, 7, &[yard, site, shed], moved(yard, shed))
+            .await
+            .expect("随手维护");
+        assert_eq!(
+            (kept.moved, kept.written, kept.removed, kept.rows),
+            (1, 5, 5, 9),
+            "yard 和它名下四个没变的子孙换了前缀"
+        );
+        assert_in_step(&db, "窗口二").await;
+        assert_eq!(
+            path_on(&db, bran).await.unwrap(),
+            Some(key(&[site, shed, yard, pipe, bran]))
+        );
+        assert_eq!(
+            subtree(&db, shed).await,
+            set([shed, yard, equi, new_box, pipe, bran])
+        );
+
+        // 窗口三：嵌套着来。pipe 从 yard 底下挪到 site 底下，yard 自己又挪回 site 底下，equi 连同底下的 box 删了，
+        // bran 底下新增一个。
+        let tube = at(3, 60);
+        let kept = window(
+            &db,
+            8,
+            &[pipe, yard, equi, new_box, tube, site, shed, bran],
+            [
+                moved(pipe, site),
+                moved(yard, site),
+                gone(equi),
+                gone(new_box),
+                pe_row(tube, Some(bran), "TUBI"),
+            ]
+            .join("\n"),
+        )
+        .await
+        .expect("随手维护");
+        assert_eq!(
+            (kept.written, kept.removed, kept.moved, kept.rows),
+            (4, 5, 5, 8)
+        );
+        assert_in_step(&db, "窗口三").await;
+        assert_eq!(
+            path_on(&db, tube).await.unwrap(),
+            Some(key(&[site, pipe, bran, tube]))
+        );
+        assert_eq!(
+            subtree(&db, site).await,
+            set([site, yard, shed, pipe, bran, tube])
+        );
+        assert_eq!(subtree(&db, world).await.map(|all| all.len()), Some(7));
+
+        // 窗口四：什么元素都没变，只推进水位。
+        let kept = window(&db, 9, &[], String::new()).await.expect("随手维护");
+        assert_eq!(
+            (kept.changed, kept.written, kept.removed, kept.rows),
+            (0, 0, 0, 8)
+        );
+        assert_in_step(&db, "窗口四").await;
+        assert_eq!(
+            state_on(&db, DB).await.unwrap(),
+            Some(IndexState { sesno: 9, rows: 8 })
+        );
+    }
+
+    /// 搬一棵大子树：它窗口前的那一段区间分几页读，删和写分几句发。页故意压到 100 行；
+    /// 1201 行过了一句写的上限（[`WRITE_ROWS`]）和两句删的上限（[`DELETE_KEYS`]）。
+    #[tokio::test]
+    async fn a_moved_subtree_bigger_than_a_page_goes_over_page_by_page() {
+        const PAIRS: u32 = 600;
+        const MOVED_ROWS: usize = 1 + 2 * PAIRS as usize;
+        const PAGE: usize = 100;
+        const _: () = assert!(
+            MOVED_ROWS > WRITE_ROWS && MOVED_ROWS > 2 * DELETE_KEYS && MOVED_ROWS > 12 * PAGE
+        );
+
+        let db = database().await;
+        let (world, near, far, zone) = (at(1, 0), at(2, 1), at(2, 2), at(2, 3));
+        // zone 底下 600 个 EQUI，每个 EQUI 底下一个 BOX。
+        let mut rows = vec![
+            pe_row(world, None, "WORL"),
+            pe_row(near, Some(world), "SITE"),
+            pe_row(far, Some(world), "SITE"),
+            pe_row(zone, Some(near), "ZONE"),
+        ];
+        let mut under_zone = HashSet::from([zone]);
+        for index in 0..PAIRS {
+            let (equi, boxe) = (at(3, 2 * index), at(3, 2 * index + 1));
+            rows.push(pe_row(equi, Some(zone), "EQUI"));
+            rows.push(pe_row(boxe, Some(equi), "BOX"));
+            under_zone.extend([equi, boxe]);
+        }
+        seed(&db, rows.join("\n")).await;
+        watermark(&db, "DESI", 5).await;
+        let built = done(&db).await;
+        assert_eq!((built.rows, built.dangling), (3 + MOVED_ROWS, 0));
+
+        // 照 `window` 的次序走一遍，只是把读区间的页压小：zone 连同底下没变的 1200 个元素从 near 挪到 far 底下。
+        seed(
+            &db,
+            write_state::render_mark_writing(DB, 5, 6, WriteIntent::ApplyWindow),
+        )
+        .await;
+        let mut upkeep = begin_window_on(&db, DB, [zone, near, far])
+            .await
+            .expect("开工时索引对齐着，随手维护");
+        upkeep.page = PAGE;
+        seed(&db, moved(zone, far)).await;
+        let kept = upkeep.finish_on(&db).await.expect("随手维护");
+        assert_eq!(
+            (kept.moved, kept.written, kept.removed, kept.rows),
+            (1, MOVED_ROWS, MOVED_ROWS, (3 + MOVED_ROWS) as u64),
+            "zone 和它名下的每一行都换了前缀"
+        );
+        seed(
+            &db,
+            format!(
+                "BEGIN TRANSACTION;\n\
+                 UPSERT dbnum_watermark:{DB} SET applied_sesno = 6, sesno = 6;\n\
+                 {}\n\
+                 COMMIT TRANSACTION;",
+                render_restore_state(DB, kept.rows)
+            ),
+        )
+        .await;
+        seed(&db, write_state::render_mark_finished(DB)).await;
+        assert_in_step(&db, "搬完大子树").await;
+
+        assert_eq!(subtree(&db, near).await, set([near]));
+        let mut under_far = under_zone.clone();
+        under_far.insert(far);
+        assert_eq!(subtree(&db, far).await, Some(under_far));
+        assert_eq!(subtree(&db, zone).await, Some(under_zone));
+    }
+
+    /// 随手维护管不了的窗口不硬来：状态行不写回，任务收尾后整库对账，索引照样是对的。
+    /// 管不了的情形：开工时索引没对齐；窗口中途失败过（抄下来的那一格只用一次）；有元素的属主那一行不在库里；
+    /// 属主在别的库里；属主成环；动到 WORL 自己；变更元素不属于这个库；正好有对账在跑。
+    #[tokio::test]
+    async fn windows_the_upkeep_cannot_follow_are_left_to_the_full_reconcile() {
+        let db = database().await;
+        let (world, site, zone, equi) = (at(1, 0), at(2, 10), at(2, 20), at(2, 30));
+        seed(
+            &db,
+            [
+                pe_row(world, None, "WORL"),
+                pe_row(site, Some(world), "SITE"),
+                pe_row(zone, Some(site), "ZONE"),
+                pe_row(equi, Some(zone), "EQUI"),
+            ]
+            .join("\n"),
+        )
+        .await;
+        watermark(&db, "DESI", 5).await;
+
+        // 开工时索引还没建。
+        let first = at(2, 31);
+        assert_eq!(
+            window(&db, 6, &[first], pe_row(first, Some(zone), "EQUI")).await,
+            None
+        );
+        assert!(!ready_on(&db, DB).await.unwrap(), "状态行没有写回");
+        assert_eq!(done(&db).await.dangling, 0);
+        assert_in_step(&db, "整库对过").await;
+
+        // 只写模型的任务不作废状态行、也不抄那一格；它后面的数据窗口照样随手维护。
+        seed(
+            &db,
+            write_state::render_mark_writing(DB, 6, 6, WriteIntent::ModelOnly),
+        )
+        .await;
+        seed(&db, write_state::render_mark_finished(DB)).await;
+        let second = at(2, 32);
+        assert!(
+            window(&db, 7, &[second], pe_row(second, Some(zone), "EQUI"))
+                .await
+                .is_some()
+        );
+        assert_in_step(&db, "模型任务之后的数据窗口").await;
+
+        // 窗口中途失败：开了工、动了 `pe` 行，没走到尾事务。重来的那一次读不到抄下来的那一格，不随手维护。
+        let third = at(2, 33);
+        seed(
+            &db,
+            write_state::render_mark_writing(DB, 7, 8, WriteIntent::ApplyWindow),
+        )
+        .await;
+        let abandoned = begin_window_on(&db, DB, [third]).await;
+        assert!(abandoned.is_some());
+        seed(&db, pe_row(third, Some(zone), "EQUI")).await;
+        drop(abandoned);
+        seed(&db, write_state::render_mark_finished(DB)).await;
+        assert!(!ready_on(&db, DB).await.unwrap());
+        assert_eq!(window(&db, 8, &[third], retyped(third, "BOX")).await, None);
+        done(&db).await;
+        assert_in_step(&db, "失败之后重来再整库对过").await;
+
+        // 新元素的属主那一行不在库里：这一窗不管。对账记下库里有这样的元素，之后每一窗都整库对账，
+        // 直到那个属主入了库再对一遍。
+        let stray = at(2, 40);
+        assert_eq!(
+            window(&db, 9, &[stray], pe_row(stray, Some(at(2, 999)), "ZONE")).await,
+            None
+        );
+        assert_eq!(done(&db).await.dangling, 1);
+        assert_in_step(&db, "有属主行缺失的元素").await;
+        let fourth = at(2, 34);
+        assert_eq!(
+            window(&db, 10, &[fourth], pe_row(fourth, Some(zone), "EQUI")).await,
+            None,
+            "库里有属主行缺失的元素，不随手维护"
+        );
+        seed(&db, pe_row(at(2, 999), Some(site), "ZONE")).await;
+        let report = done(&db).await;
+        assert_eq!(report.dangling, 0);
+        assert_eq!(
+            (report.written, report.removed),
+            (3, 1),
+            "新入库的属主、上一窗新增的、换到属主名下的 stray"
+        );
+        assert_in_step(&db, "属主入库之后").await;
+
+        // 属主在别的库里。
+        let abroad = at(2, 41);
+        assert_eq!(
+            window(&db, 11, &[abroad], pe_row(abroad, Some(other(5)), "ZONE")).await,
+            None
+        );
+        assert_eq!(
+            reconcile_dbnum_on(&db, DB).await.unwrap(),
+            Reconciled::Skipped("这个库有元素的属主在别的库里")
+        );
+        seed(&db, moved(abroad, zone)).await;
+        done(&db).await;
+        assert_in_step(&db, "跨库的属主改回来之后").await;
+
+        // 属主成环：zone 挪到自己名下的 equi 底下。
+        assert_eq!(window(&db, 12, &[zone], moved(zone, equi)).await, None);
+        done(&db).await;
+        seed(&db, moved(zone, site)).await;
+        watermark(&db, "DESI", 13).await;
+        done(&db).await;
+        assert_in_step(&db, "环解开之后").await;
+
+        // 动到 WORL 自己：多出一个 WORL、WORL 删了。
+        let second_world = at(4, 0);
+        assert_eq!(
+            window(&db, 14, &[second_world], pe_row(second_world, None, "WORL")).await,
+            None
+        );
+        assert_eq!(
+            reconcile_dbnum_on(&db, DB).await.unwrap(),
+            Reconciled::Skipped("这个库有不止一个 WORL")
+        );
+        seed(&db, gone(second_world)).await;
+        done(&db).await;
+        assert_eq!(window(&db, 15, &[world], gone(world)).await, None);
+        done(&db).await;
+        assert_in_step(&db, "WORL 删了之后").await;
+        // WORL 只改了属性的窗口照常维护。
+        seed(
+            &db,
+            format!("UPDATE {} SET deleted = false;", world.to_pe_key()),
+        )
+        .await;
+        watermark(&db, "DESI", 16).await;
+        done(&db).await;
+        assert!(window(&db, 17, &[world], String::new()).await.is_some());
+        assert_in_step(&db, "WORL 只改了属性").await;
+
+        // 变更元素的 refno 不属于这个库。
+        assert_eq!(window(&db, 18, &[other(7)], String::new()).await, None);
+        done(&db).await;
+
+        // 正好有对账在跑：等不到就不维护。
+        seed(
+            &db,
+            write_state::render_mark_writing(DB, 18, 19, WriteIntent::ApplyWindow),
+        )
+        .await;
+        let reconciling = RECONCILE_SERIAL.lock().await;
+        assert!(
+            begin_window_within_on(&db, DB, [equi], Duration::ZERO)
+                .await
+                .is_none()
+        );
+        drop(reconciling);
+        seed(&db, write_state::render_mark_finished(DB)).await;
+        done(&db).await;
+        assert_in_step(&db, "最后").await;
+    }
+
+    /// 随机造窗口：每一窗里新增、删除（整枝删或者只删自己）、换类型、搬家（可以搬到已删的元素底下）、删掉的重新加回来
+    /// 混着来，同一个元素一窗里可以动几次。每一窗之后索引都和按 `pe` 行整库重算的逐行相同，全程没有整库对账。
+    #[tokio::test]
+    async fn random_windows_leave_the_index_as_a_full_rebuild_would() {
+        struct Dice(u64);
+        impl Dice {
+            fn roll(&mut self, sides: usize) -> usize {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                (self.0 % sides as u64) as usize
+            }
+        }
+        struct Node {
+            owner: Option<RefU64>,
+            deleted: bool,
+        }
+        // `refno` 在不在 `ancestor` 名下（含自己）。
+        fn is_under(
+            nodes: &std::collections::BTreeMap<RefU64, Node>,
+            refno: RefU64,
+            ancestor: RefU64,
+        ) -> bool {
+            let mut current = Some(refno);
+            while let Some(node) = current {
+                if node == ancestor {
+                    return true;
+                }
+                current = nodes[&node].owner;
+            }
+            false
+        }
+
+        for start in [0x9E37_79B9_7F4A_7C15_u64, 0x2545_F491_4F6C_DD1D, 20_261_202] {
+            let db = database().await;
+            let mut dice = Dice(start);
+            let world = at(1, 0);
+            let mut nodes = std::collections::BTreeMap::new();
+            nodes.insert(
+                world,
+                Node {
+                    owner: None,
+                    deleted: false,
+                },
+            );
+            let mut serial = 0u32;
+            let mut rows = vec![pe_row(world, None, "WORL")];
+            for _ in 0..40 {
+                let owners = nodes.keys().copied().collect::<Vec<_>>();
+                let owner = owners[dice.roll(owners.len())];
+                serial += 1;
+                let refno = at(2, serial);
+                nodes.insert(
+                    refno,
+                    Node {
+                        owner: Some(owner),
+                        deleted: false,
+                    },
+                );
+                rows.push(pe_row(refno, Some(owner), "ZONE"));
+            }
+            seed(&db, rows.join("\n")).await;
+            watermark(&db, "DESI", 5).await;
+            done(&db).await;
+
+            for round in 0..25 {
+                let mut changed = BTreeSet::new();
+                let mut sql = Vec::new();
+                for _ in 0..1 + dice.roll(6) {
+                    let all = nodes.keys().copied().collect::<Vec<_>>();
+                    let pick = all[dice.roll(all.len())];
+                    match dice.roll(6) {
+                        // 新增，挂在随便哪个元素底下（已删的也行）。
+                        0 | 1 => {
+                            serial += 1;
+                            let refno = at(3, serial);
+                            nodes.insert(
+                                refno,
+                                Node {
+                                    owner: Some(pick),
+                                    deleted: false,
+                                },
+                            );
+                            sql.push(pe_row(refno, Some(pick), "EQUI"));
+                            changed.extend([refno, pick]);
+                        }
+                        // 删除：一半整枝删，一半只删自己（名下的留着，属主是墓碑）。
+                        2 if pick != world => {
+                            let whole_branch = dice.roll(2) == 0;
+                            for refno in all {
+                                if refno == pick || (whole_branch && is_under(&nodes, refno, pick))
+                                {
+                                    nodes.get_mut(&refno).unwrap().deleted = true;
+                                    sql.push(gone(refno));
+                                    changed.insert(refno);
+                                }
+                            }
+                        }
+                        // 换类型。
+                        3 if pick != world => {
+                            sql.push(retyped(pick, &format!("N{round}")));
+                            changed.insert(pick);
+                        }
+                        // 搬家：不搬到自己名下。
+                        4 if pick != world => {
+                            let owner = all[dice.roll(all.len())];
+                            if !is_under(&nodes, owner, pick) {
+                                nodes.get_mut(&pick).unwrap().owner = Some(owner);
+                                sql.push(moved(pick, owner));
+                                changed.extend([pick, owner]);
+                            }
+                        }
+                        // 删掉的重新加回来。
+                        5 if nodes[&pick].deleted => {
+                            nodes.get_mut(&pick).unwrap().deleted = false;
+                            sql.push(format!("UPDATE {} SET deleted = false;", pick.to_pe_key()));
+                            changed.insert(pick);
+                        }
+                        _ => {}
+                    }
+                }
+                let what = format!("种子 {start:#x} 第 {round} 窗");
+                let changed = changed.into_iter().collect::<Vec<_>>();
+                let kept = window(&db, 6 + round, &changed, sql.join("\n")).await;
+                assert!(kept.is_some(), "{what}：没有随手维护");
+                assert_in_step(&db, &what).await;
+            }
+        }
     }
 }
