@@ -328,6 +328,66 @@ fn sys_basic_info_message(
     )
 }
 
+/// SYS 文件头与版本证据拼成的「基本信息」行。读不出只记 stderr、给 `None`：声明读不读得出以 e3d-io 为准，
+/// 这一行只是诊断。
+fn sys_basic_info_line(sys: &Path, selected_schema: &str) -> Option<String> {
+    let header = match crate::data_interface::db_file_header::DbFileHeader::read(sys) {
+        Ok(header) => header,
+        Err(error) => {
+            report_sys_error(&format!(
+                "[SYS 解析] 基本信息读取失败（仅诊断，不影响解析）: file={} reason={error:#}",
+                sys.display()
+            ));
+            return None;
+        }
+    };
+    let version_evidence = match e3d_io::database_version_evidence(sys) {
+        Ok(evidence) => sys_version_evidence_summary(&evidence),
+        Err(error) => {
+            report_sys_error(&format!(
+                "[SYS 解析] 二进制版本证据读取失败（仅诊断，不影响解析）: file={} reason={error}",
+                sys.display()
+            ));
+            "unavailable".to_string()
+        }
+    };
+    Some(sys_basic_info_message(
+        sys,
+        &header,
+        selected_schema,
+        &version_evidence,
+    ))
+}
+
+fn sys_metadata_index_message(sys: &Path, files: &[e3d_io::mdb::MetadataFile]) -> String {
+    let inventory = files
+        .iter()
+        .map(|file| format!("{}:{}@{}", file.dbno, file.db_type, file.file.display()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "[SYS 解析] 同目录元数据库索引: source={} entries={} files=[{inventory}]",
+        sys.display(),
+        files.len()
+    )
+}
+
+fn mdb_lookup_message(sys: &Path, mdb: &str, named_matches: usize) -> String {
+    format!(
+        "[SYS 解析] MDB 查找完成: file={} mdb={mdb} named_matches={named_matches}",
+        sys.display()
+    )
+}
+
+fn mdb_candidate_message(sys: &Path, mdb: &str, root: RefU64, curd_entries: usize) -> String {
+    format!(
+        "[SYS 解析] MDB 候选读取成功: file={} mdb={mdb} root={}/{} curd_entries={curd_entries}",
+        sys.display(),
+        root.get_0(),
+        root.get_1()
+    )
+}
+
 fn mdb_parse_summary_message(
     sys: &Path,
     mdb: &str,
@@ -877,17 +937,49 @@ fn read_declaration(
 ) -> anyhow::Result<Option<ReadDeclaration>> {
     let schema = crate::data_interface::direct_store::DirectSchema::shared()
         .with_context(|| format!("为 SYS {} 加载 schema", sys.display()))?;
-    let templates = e3d_io::mdb::TemplateDir(schema.template_dir().to_path_buf());
-    let Some(declaration) = e3d_io::mdb::MdbDeclaration::read(&templates, sys, wanted)
-        .with_context(|| {
-            format!(
-                "读 SYS {} 里 MDB {wanted} 的声明（项目 {project}）",
-                sys.display()
-            )
-        })?
-    else {
-        return Ok(None);
+    let selected_schema = schema
+        .version()
+        .map(|version| version.id)
+        .unwrap_or("explicit-directory");
+    let basic_info = sys_basic_info_line(sys, selected_schema);
+    let report_basic_info = || {
+        if let Some(line) = &basic_info {
+            report_sys_info(line);
+        }
     };
+    let templates = e3d_io::mdb::TemplateDir(schema.template_dir().to_path_buf());
+    let read = e3d_io::mdb::MdbDeclaration::read(&templates, sys, wanted).with_context(|| {
+        format!(
+            "读 SYS {} 里 MDB {wanted} 的声明（项目 {project}）",
+            sys.display()
+        )
+    });
+    // 读不出声明也打基本信息：现场靠它看读到的是哪一版 SYS。
+    let declaration = match read {
+        Ok(Some(declaration)) => declaration,
+        Ok(None) => {
+            report_basic_info();
+            report_sys_info(&mdb_lookup_message(sys, wanted, 0));
+            return Ok(None);
+        }
+        Err(error) => {
+            report_basic_info();
+            return Err(error);
+        }
+    };
+    let root = RefU64::from_two_nums(declaration.root.word0, declaration.root.word1);
+    report_sys_info(&sys_metadata_index_message(
+        sys,
+        &declaration.metadata_files,
+    ));
+    report_basic_info();
+    report_sys_info(&mdb_lookup_message(sys, wanted, declaration.named_matches));
+    report_sys_info(&mdb_candidate_message(
+        sys,
+        wanted,
+        root,
+        declaration.curd_entries,
+    ));
     let problems: Vec<String> = declaration
         .problems
         .iter()
@@ -931,7 +1023,7 @@ fn read_declaration(
     report_sys_info(&mdb_parse_summary_message(
         sys,
         wanted,
-        RefU64::from_two_nums(declaration.root.word0, declaration.root.word1),
+        root,
         declaration.curd_entries,
         databases.len(),
         declaration.undecoded,
@@ -1267,6 +1359,52 @@ mod tests {
             "styp={1: 29, 8: 6}",
         ] {
             assert!(line.contains(required), "解析摘要缺 {required}: {line}");
+        }
+    }
+
+    #[test]
+    fn sys_parse_detail_lines_keep_their_format() {
+        let sys = Path::new(r"D:\project\JEU000\jeusys");
+        let files = [
+            e3d_io::mdb::MetadataFile {
+                dbno: 8189,
+                db_type: "MISC".to_string(),
+                file: PathBuf::from(r"D:\project\JEU000\jeumis"),
+            },
+            e3d_io::mdb::MetadataFile {
+                dbno: 8191,
+                db_type: "SYST".to_string(),
+                file: sys.to_path_buf(),
+            },
+        ];
+        assert_eq!(
+            sys_metadata_index_message(sys, &files),
+            r"[SYS 解析] 同目录元数据库索引: source=D:\project\JEU000\jeusys entries=2 files=[8189:MISC@D:\project\JEU000\jeumis, 8191:SYST@D:\project\JEU000\jeusys]"
+        );
+        assert_eq!(
+            mdb_lookup_message(sys, "/ALL", 2),
+            r"[SYS 解析] MDB 查找完成: file=D:\project\JEU000\jeusys mdb=/ALL named_matches=2"
+        );
+        assert_eq!(
+            mdb_candidate_message(sys, "/ALL", RefU64::from_two_nums(24575, 1308), 71),
+            r"[SYS 解析] MDB 候选读取成功: file=D:\project\JEU000\jeusys mdb=/ALL root=24575/1308 curd_entries=71"
+        );
+
+        // P4（#493）把 SYS 读取搬进 e3d-io 时，这几行跟旧代码一起没了：读声明要照旧打出来。
+        let source = include_str!("mdb_membership.rs");
+        let start = source
+            .find("\nfn read_declaration(")
+            .expect("read_declaration");
+        let body = &source[start..];
+        let body = &body[..body.find("\n}\n").expect("end of read_declaration")];
+        for call in [
+            "sys_metadata_index_message(",
+            "sys_basic_info_line(",
+            "mdb_lookup_message(",
+            "mdb_candidate_message(",
+            "mdb_parse_summary_message(",
+        ] {
+            assert!(body.contains(call), "read_declaration 不再调 {call}");
         }
     }
 
