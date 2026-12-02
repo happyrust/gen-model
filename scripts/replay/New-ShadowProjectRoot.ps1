@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     给 L2 回放夹具造一个影子工程根（docs/plans/2026-10-25-incremental-update-automated-test-suite-plan.md §3.1 第 6 条）。
 
@@ -79,7 +79,7 @@ function Get-HardLinkCount([string]$Path) {
     return $lines.Count
 }
 
-$summary = [ordered]@{ junctions = 0; hardlinks = 0; relinked = 0; copied = 0; left_for_replay = @() }
+$summary = [ordered]@{ junctions = 0; hardlinks = 0; relinked = 0; copied = 0; sys_kept_linked = @(); left_for_replay = @() }
 
 # 1. 根下的文件（custom_evars.bat 等）真拷；其他项目目录 junction。
 Get-ChildItem -LiteralPath $Source -File | ForEach-Object {
@@ -108,14 +108,18 @@ $dbDst = Join-Path $mainDst $DbDir
 New-Item -ItemType Directory -Force -Path $dbDst | Out-Null
 Get-ChildItem -LiteralPath $dbSrc -File | ForEach-Object {
     $dest = Join-Path $dbDst $_.Name
-    if ($replayedFull -contains $_.FullName) {
+    $isSysFile = $_.Name -imatch '^[a-z0-9]+sys$'
+    if (($replayedFull -contains $_.FullName) -and -not $isSysFile) {
         $summary.left_for_replay += $dest
         if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Force }
         return
     }
+    if (($replayedFull -contains $_.FullName) -and $isSysFile) {
+        $summary.sys_kept_linked += $dest
+    }
     if (Test-Path -LiteralPath $dest) {
         if ((Get-HardLinkCount $dest) -gt 1) { return }
-        # 上一次用别的 -Replayed 跑出来的独立文件：陈旧库，删掉换成链接（删的是影子根里的独立文件，原件不受影响）。
+        # 上一次用别的 -Replayed 或 SYS 用例跑出来的独立文件：陈旧库，删掉换成链接（删的是影子根里的独立文件，原件不受影响）。
         Remove-Item -LiteralPath $dest -Force
         $summary.relinked++
     }
@@ -148,5 +152,6 @@ if ($notLinked.Count -gt 0) {
     copied = $summary.copied
     replayed_from = $replayedFrom
     replayed = $Replayed
+    sys_kept_linked = $summary.sys_kept_linked
     left_for_replay = $summary.left_for_replay
 } | ConvertTo-Json -Compress
