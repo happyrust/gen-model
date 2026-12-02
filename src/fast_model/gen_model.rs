@@ -77,50 +77,37 @@ impl DbModelInstRefnos {
         let bran_hanger_refnos = self.bran_hanger_refnos.clone();
 
         let db_option = db_option_arc.clone();
-        handles.push(
-            crate::data_interface::staging::write_context::spawn_with_staged_io(async move {
-                gen_meshes_in_db(db_option, &prim_refnos)
-                    .await
-                    .map_err(|error| anyhow::anyhow!("generate prim meshes failed: {error:#}"))
-            }),
-        );
+        handles.push(tokio::spawn(async move {
+            gen_meshes_in_db(db_option, &prim_refnos)
+                .await
+                .map_err(|error| anyhow::anyhow!("generate prim meshes failed: {error:#}"))
+        }));
         let db_option = db_option_arc.clone();
-        handles.push(
-            crate::data_interface::staging::write_context::spawn_with_staged_io(async move {
-                gen_meshes_in_db(db_option.clone(), &loop_owner_refnos)
-                    .await
-                    .map_err(|error| anyhow::anyhow!("generate loop meshes failed: {error:#}"))
-            }),
-        );
+        handles.push(tokio::spawn(async move {
+            gen_meshes_in_db(db_option.clone(), &loop_owner_refnos)
+                .await
+                .map_err(|error| anyhow::anyhow!("generate loop meshes failed: {error:#}"))
+        }));
         let db_option = db_option_arc.clone();
-        handles.push(
-            crate::data_interface::staging::write_context::spawn_with_staged_io(async move {
-                gen_meshes_in_db(db_option, &use_cate_refnos)
-                    .await
-                    .map_err(|error| anyhow::anyhow!("generate use-cata meshes failed: {error:#}"))
-            }),
-        );
+        handles.push(tokio::spawn(async move {
+            gen_meshes_in_db(db_option, &use_cate_refnos)
+                .await
+                .map_err(|error| anyhow::anyhow!("generate use-cata meshes failed: {error:#}"))
+        }));
         let db_option = db_option_arc.clone();
-        handles.push(
-            crate::data_interface::staging::write_context::spawn_with_staged_io(async move {
-                for bran_refnos in bran_hanger_refnos.chunks(20) {
-                    let db_option_clone = db_option.clone();
-                    // let refnos_str = bran_refnos.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(",");
-                    let target_refnos =
-                        query_multi_children_refnos(&bran_refnos)
-                            .await
-                            .map_err(|error| {
-                                anyhow::anyhow!("query BRAN/HANG mesh children failed: {error:#}")
-                            })?;
-                    gen_meshes_in_db(db_option_clone, &target_refnos)
+        handles.push(tokio::spawn(async move {
+            for bran_refnos in bran_hanger_refnos.chunks(20) {
+                let db_option_clone = db_option.clone();
+                // let refnos_str = bran_refnos.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(",");
+                let target_refnos =
+                    query_multi_children_refnos(&bran_refnos)
                         .await
                         .map_err(|error| {
                             anyhow::anyhow!("generate BRAN/HANG meshes failed: {error:#}")
                         })?;
-                }
-                Ok(())
-            }),
-        );
+            }
+            Ok(())
+        }));
         wait_for_generation_workers(&mut handles).await
     }
 
@@ -136,47 +123,38 @@ impl DbModelInstRefnos {
         let use_cate_refnos = self.use_cate_refnos.clone();
         let bran_hanger_refnos = self.bran_hanger_refnos.clone();
         let db_option = db_option_arc.clone();
-        handles.push(
-            crate::data_interface::staging::write_context::spawn_with_staged_io(async move {
-                booleans_meshes_in_db(db_option, &prim_refnos, failure_policy)
-                    .await
-                    .map_err(|error| anyhow::anyhow!("boolean prim meshes failed: {error:#}"))
-            }),
-        );
+        handles.push(tokio::spawn(async move {
+            booleans_meshes_in_db(db_option, &prim_refnos, failure_policy)
+                .await
+                .map_err(|error| anyhow::anyhow!("boolean prim meshes failed: {error:#}"))
+        }));
         let db_option = db_option_arc.clone();
-        handles.push(
-            crate::data_interface::staging::write_context::spawn_with_staged_io(async move {
-                booleans_meshes_in_db(db_option, &loop_owner_refnos, failure_policy)
-                    .await
-                    .map_err(|error| anyhow::anyhow!("boolean loop meshes failed: {error:#}"))
-            }),
-        );
+        handles.push(tokio::spawn(async move {
+            booleans_meshes_in_db(db_option, &loop_owner_refnos, failure_policy)
+                .await
+                .map_err(|error| anyhow::anyhow!("boolean loop meshes failed: {error:#}"))
+        }));
         let db_option = db_option_arc.clone();
-        handles.push(
-            crate::data_interface::staging::write_context::spawn_with_staged_io(async move {
-                booleans_meshes_in_db(db_option, &use_cate_refnos, failure_policy)
-                    .await
-                    .map_err(|error| anyhow::anyhow!("boolean use-cata meshes failed: {error:#}"))
-            }),
-        );
+        handles.push(tokio::spawn(async move {
+            booleans_meshes_in_db(db_option, &use_cate_refnos, failure_policy)
+                .await
+                .map_err(|error| anyhow::anyhow!("boolean use-cata meshes failed: {error:#}"))
+        }));
         let db_option = db_option_arc.clone();
-        handles.push(
-            crate::data_interface::staging::write_context::spawn_with_staged_io(async move {
-                for chunk in bran_hanger_refnos.chunks(20) {
-                    let db_option_clone = db_option.clone();
-                    let target_refnos =
-                        query_multi_children_refnos(&chunk).await.map_err(|error| {
-                            anyhow::anyhow!("query BRAN/HANG boolean children failed: {error:#}")
-                        })?;
-                    booleans_meshes_in_db(db_option_clone, &target_refnos, failure_policy)
-                        .await
-                        .map_err(|error| {
-                            anyhow::anyhow!("boolean BRAN/HANG meshes failed: {error:#}")
-                        })?;
-                }
-                Ok(())
-            }),
-        );
+        handles.push(tokio::spawn(async move {
+            for chunk in bran_hanger_refnos.chunks(20) {
+                let db_option_clone = db_option.clone();
+                let target_refnos = query_multi_children_refnos(&chunk).await.map_err(|error| {
+                    anyhow::anyhow!("query BRAN/HANG boolean children failed: {error:#}")
+                })?;
+                booleans_meshes_in_db(db_option_clone, &target_refnos, failure_policy)
+                    .await
+                    .map_err(|error| {
+                        anyhow::anyhow!("boolean BRAN/HANG meshes failed: {error:#}")
+                    })?;
+            }
+            Ok(())
+        }));
         wait_for_generation_workers(&mut handles).await
     }
 }
@@ -316,11 +294,10 @@ pub(crate) async fn gen_targeted_geos_data_with_policy(
     let spatial_before = crate::fast_model::spatial_state::spatial_serial_snapshot();
     let (sender, receiver) = flume::bounded(CHUNK_SIZE);
     let receiver: flume::Receiver<ShapeInstancesData> = receiver.clone();
-    let insert_task =
-        crate::data_interface::staging::write_context::spawn_with_staged_io(async move {
-            let outcome = run_shape_save_receiver(receiver, SaveMode::TargetedReplace).await?;
-            anyhow::Ok(outcome)
-        });
+    let insert_task = tokio::spawn(async move {
+        let outcome = run_shape_save_receiver(receiver, SaveMode::TargetedReplace).await?;
+        anyhow::Ok(outcome)
+    });
     let generation_result =
         capture_generation(gen_geos_data(None, vec![], db_option, sender.clone())).await;
     let (target_root_refnos, shape_outcome) =
@@ -552,8 +529,7 @@ pub async fn gen_geos_data_by_dbnum(
 
     // 类目生成任务集（审计 F2：恢复被注释掉的历史并发设计）。判定查询保持顺序执行，
     // 生成阶段 spawn 并发——单 Shape writer 从有界 flume 通道消费，天然承接多生产者
-    // 并提供背压；`spawn_with_staged_io` 传播暂存读写上下文（无上下文时等价普通
-    // spawn）。收口在函数尾：join 完全部任务再上抛第一个失败，不留 detached 任务
+    // 并提供背压。收口在函数尾：join 完全部任务再上抛第一个失败，不留 detached 任务
     // 往通道里继续发。
     let mut generation_tasks: Vec<(String, tokio::task::JoinHandle<anyhow::Result<()>>)> = vec![];
 
@@ -606,7 +582,7 @@ pub async fn gen_geos_data_by_dbnum(
             let sender = sender.clone();
             generation_tasks.push((
                 "BRAN/HANG 元件库".to_string(),
-                crate::data_interface::staging::write_context::spawn_with_staged_io(async move {
+                tokio::spawn(async move {
                     let start_time = Instant::now();
                     cata_model::gen_cata_geos(
                         db_option,
@@ -652,7 +628,7 @@ pub async fn gen_geos_data_by_dbnum(
             let sender = sender.clone();
             generation_tasks.push((
                 format!("单用元件库 {cate_names:?}"),
-                crate::data_interface::staging::write_context::spawn_with_staged_io(async move {
+                tokio::spawn(async move {
                     let start_time = Instant::now();
                     cata_model::gen_cata_geos(
                         db_option,
@@ -685,7 +661,7 @@ pub async fn gen_geos_data_by_dbnum(
         let target_loop_owner_refnos_arc = target_loop_owner_refnos.clone();
         generation_tasks.push((
             "LOOP".to_string(),
-            crate::data_interface::staging::write_context::spawn_with_staged_io(async move {
+            tokio::spawn(async move {
                 loop_model::gen_loop_geos(
                     db_option,
                     &target_loop_owner_refnos_arc,
@@ -714,7 +690,7 @@ pub async fn gen_geos_data_by_dbnum(
         let target_prim_refnos_arc = target_prim_refnos.clone();
         generation_tasks.push((
             "基本体".to_string(),
-            crate::data_interface::staging::write_context::spawn_with_staged_io(async move {
+            tokio::spawn(async move {
                 prim_model::gen_prim_geos(db_option, target_prim_refnos_arc.as_slice(), sender)
                     .await?;
                 Ok(())
@@ -968,17 +944,16 @@ pub async fn gen_geos_data(
             let sjus_map_clone = loop_sjus_map_arc.clone();
             let sender = sender.clone();
             let db_option = db_option_arc.clone();
-            let handle =
-                crate::data_interface::staging::write_context::spawn_with_staged_io(async move {
-                    loop_model::gen_loop_geos(
-                        db_option,
-                        &target_loop_owner_refnos,
-                        sjus_map_clone,
-                        sender,
-                    )
-                    .await?;
-                    anyhow::Ok(())
-                });
+            let handle = tokio::spawn(async move {
+                loop_model::gen_loop_geos(
+                    db_option,
+                    &target_loop_owner_refnos,
+                    sjus_map_clone,
+                    sender,
+                )
+                .await?;
+                anyhow::Ok(())
+            });
             all_handles.push(handle);
         }
 
@@ -1000,12 +975,10 @@ pub async fn gen_geos_data(
             //基本体模型的生成
             let db_option = db_option_arc.clone();
             let sender = sender.clone();
-            let handle =
-                crate::data_interface::staging::write_context::spawn_with_staged_io(async move {
-                    prim_model::gen_prim_geos(db_option, target_prim_refnos.as_slice(), sender)
-                        .await?;
-                    anyhow::Ok(())
-                });
+            let handle = tokio::spawn(async move {
+                prim_model::gen_prim_geos(db_option, target_prim_refnos.as_slice(), sender).await?;
+                anyhow::Ok(())
+            });
             all_handles.push(handle);
         }
 
@@ -1152,11 +1125,7 @@ mod tests {
     #[tokio::test]
     async fn generation_worker_error_is_returned() {
         let mut handles = FuturesUnordered::new();
-        handles.push(
-            crate::data_interface::staging::write_context::spawn_with_staged_io(async {
-                anyhow::bail!("worker failed")
-            }),
-        );
+        handles.push(tokio::spawn(async { anyhow::bail!("worker failed") }));
 
         let error = wait_for_generation_workers(&mut handles)
             .await
@@ -1168,11 +1137,7 @@ mod tests {
     #[tokio::test]
     async fn generation_worker_panic_is_returned() {
         let mut handles = FuturesUnordered::new();
-        handles.push(
-            crate::data_interface::staging::write_context::spawn_with_staged_io(async {
-                panic!("worker panic")
-            }),
-        );
+        handles.push(tokio::spawn(async { panic!("worker panic") }));
 
         let error = wait_for_generation_workers(&mut handles)
             .await
@@ -1186,18 +1151,12 @@ mod tests {
         let completed = Arc::new(AtomicBool::new(false));
         let completed_by_worker = completed.clone();
         let mut handles = FuturesUnordered::new();
-        handles.push(
-            crate::data_interface::staging::write_context::spawn_with_staged_io(async {
-                anyhow::bail!("first worker failed")
-            }),
-        );
-        handles.push(
-            crate::data_interface::staging::write_context::spawn_with_staged_io(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                completed_by_worker.store(true, Ordering::SeqCst);
-                anyhow::Ok(())
-            }),
-        );
+        handles.push(tokio::spawn(async { anyhow::bail!("first worker failed") }));
+        handles.push(tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            completed_by_worker.store(true, Ordering::SeqCst);
+            anyhow::Ok(())
+        }));
 
         wait_for_generation_workers(&mut handles)
             .await
@@ -1214,12 +1173,11 @@ mod tests {
         let writer_completed = Arc::new(AtomicBool::new(false));
         let writer_completed_by_task = writer_completed.clone();
         let (sender, receiver) = flume::bounded(1);
-        let writer =
-            crate::data_interface::staging::write_context::spawn_with_staged_io(async move {
-                while receiver.recv_async().await.is_ok() {}
-                writer_completed_by_task.store(true, Ordering::SeqCst);
-                anyhow::Ok(())
-            });
+        let writer = tokio::spawn(async move {
+            while receiver.recv_async().await.is_ok() {}
+            writer_completed_by_task.store(true, Ordering::SeqCst);
+            anyhow::Ok(())
+        });
 
         let generation_result = capture_generation(async {
             panic!("generator panic");

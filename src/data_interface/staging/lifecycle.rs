@@ -401,8 +401,7 @@ impl ActiveStagedWindow {
         self.spatial.lock().await.clone()
     }
 
-    /// 在本窗口的读写上下文中运行生成调用树；子任务用 `spawn_with_staged_io`
-    /// 继续继承两种上下文。
+    /// 在本窗口的读写上下文中运行一段调用树。`tokio::spawn` 出去的子任务不继承这两种上下文。
     pub(crate) async fn scope<F>(&self, future: F) -> F::Output
     where
         F: std::future::Future,
