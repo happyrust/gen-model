@@ -3900,7 +3900,7 @@ mod datacenter_tests {
     }
 
     /// 改位号：一条 `INSERT IGNORE`，ID 只取 refno 值，原有 Modify 照旧；语句过
-    /// `replay_safe` 白名单（显式 id、无随机 / 时间函数）。
+    /// `statement_check` 白名单（显式 id、无随机 / 时间函数）。
     #[tokio::test(flavor = "multi_thread")]
     async fn renaming_a_delivery_unit_records_the_old_name_for_deletion() {
         let mut chain = pre_window_chain();
@@ -3919,7 +3919,7 @@ mod datacenter_tests {
              name: '/A-OLD', type: 'BRAN', zone_refno: pe:7997_5, dbnum: 7997, sesno: 12, \
              sesno_time: NONE, reason: 'renamed' };"
         );
-        crate::data_interface::staging::replay_safe::validate_statement(delete)
+        crate::data_interface::statement_check::validate_statement(delete)
             .expect("交付删除记录带显式 id，必须过重放安全白名单");
         assert!(
             statements
@@ -4121,7 +4121,7 @@ mod datacenter_tests {
              name: '/SUPP-001', type: 'SUPPO', zone_refno: pe:7997_5, dbnum: 7997, sesno: 30, \
              sesno_time: NONE, reason: 'deleted' };"
         );
-        crate::data_interface::staging::replay_safe::validate_statement(&statements[1])
+        crate::data_interface::statement_check::validate_statement(&statements[1])
             .expect("带显式 id 的 INSERT IGNORE 过白名单");
     }
 
@@ -4168,7 +4168,7 @@ mod datacenter_tests {
             delete.contains("zone_refno: NONE") && delete.contains("'/E\\'Q\\\\1'"),
             "{delete}"
         );
-        crate::data_interface::staging::replay_safe::validate_statement(delete)
+        crate::data_interface::statement_check::validate_statement(delete)
             .expect("转义后的位号仍是带显式 id 的 INSERT IGNORE");
     }
 

@@ -2181,10 +2181,6 @@ async fn run_one_batch(
         let (steps, steps_dropped) = entry
             .map(|entry| (entry.steps, entry.steps_dropped))
             .unwrap_or_default();
-        // 落记录这一刻该库名下还挂着的暂存窗口（ISSUE-025 §四 4a 的记录一半）。
-        // 面板那张「暂存窗口」卡活在进程内、重启即清空，这一份才是异机与重启后
-        // 能看到的：空 = 回滚干净或这一批走直写；非空 = 残留，重跑多半撞同一堵墙。
-        let staging = crate::data_interface::staging::lifecycle::resource_snapshots_for(job.dbnum);
         crate::data_interface::batch_failure_log::record(
             &crate::data_interface::batch_failure_log::BatchFailure {
                 task_id: &task_id,
@@ -2209,7 +2205,8 @@ async fn run_one_batch(
                 park_cause: failure_streak.map(|_| park_cause.as_str()),
                 whole_library_run: whole_library_run.map(|run| (run.failed_runs, run.limit)),
                 elapsed_ms: started.elapsed().as_millis(),
-                staging: &staging,
+                // 暂存窗口退役（ADR-056 P1）以后没有窗口可挂，这一格恒为空。字段留着，记录的 JSON 形状不变。
+                staging: &[],
                 steps: &steps,
                 steps_dropped,
             },
