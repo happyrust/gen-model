@@ -112,7 +112,7 @@
         "geometry_e3d": "E3D 实测（整个支撑区 234 个带图元的组前后对拍）：正好两只变了——/PS-01-00194.1 与 /PS-01-00195.1，各自那一个面片组的下沿上抬 25.40 mm、上沿上抬 34.70 mm（高度 144.13 → 153.42），不是纯平移：除了整件跟着管底走，件自己的形状也随外径变。其余 232 个组（含指着三通的 196.1、197.1）逐件相同。管道 /300-A-42：头段管身每侧缩 25.40（外径 323.85 → 273.05），三通与尾段不变。restore 之后全部回到改之前。",
         "geometry_history": "写在实跑之前的期望是「支撑件各沿自己的 z 挪 (外径差 / 2)」，照的是设计文档和代码注释里的说法（reverse_reference.rs 里 DESIGN_CASCADE_TARGET_READS 的注释：「外径决定支撑件整件沿 z 的平移」）。2026-11-12 E3D 实测不是整件平移；同日用 gen_ams 全量生成核过，生成结果与 E3D 逐件相同——生成程序没有问题，是那句话不准。期望改成照实测写。"
       },
-      "status": "macro_ok",
+      "status": "verified",
       "known_gap": null,
       "evidence": "T1/20261112-035329-compre-hstu-xdb",
       "layers": {
@@ -965,7 +965,7 @@
         "geometry_e3d": "E3D 实测：支撑区正好一只变了——/PS-01-00194.1 下沿 +11.92、上沿 +16.29；其余 233 个组逐件相同。宏日志里 Q COMPRE 显示 Unknown Ref (=2013286676/4145)。",
         "why": "被引用件的 HSTU 从有到没有，也是「窗口两端取值不同」（reverse_reference.rs DESIGN_CASCADE_TARGET_READS）；引用者在别的库 → 跨库交接。删除这一支设计文档没有单独写，照「该有的行为」写：E3D 里支撑件确实变了。"
       },
-      "status": "macro_ok",
+      "status": "verified",
       "known_gap": null,
       "evidence": "T1/20261112-053002-support2-target",
       "layers": {
@@ -1023,7 +1023,7 @@
         "geometry_e3d": "E3D 实测：支撑区 234 个组与上一步逐件相同；Q COMPRE 仍是 Unknown Ref (=2013286676/4145)。",
         "why": "引用按 refno 记，不按名字；同名重建不唤醒悬空引用。"
       },
-      "status": "macro_ok",
+      "status": "verified",
       "known_gap": null,
       "evidence": "T1/20261112-053002-support2-target",
       "layers": {
@@ -1075,7 +1075,7 @@
         "geometry_e3d": "E3D 实测：支撑区正好一只变了——/PS-01-00194.1 下沿 +11.92、上沿 +16.29；写回之后回到原样。",
         "why": "#132：COMPRE 自己变了就得重算。空引用这一档以前没有样本（样例工程 234 只带 COMPRE 的支撑件没有一只是空的）。"
       },
-      "status": "macro_ok",
+      "status": "verified",
       "known_gap": null,
       "evidence": "T1/20261112-054310-support2-null",
       "layers": {
@@ -1129,7 +1129,7 @@
         "geometry_e3d": "E3D 实测：/PS-01-00194.1 与「只清空」那一步逐点相同。这一步的用处是排除「E3D 的 300 取自上一级 SUPC 的口径」。",
         "why": "给草稿票定位用：E3D 的兜底值不是 SUPC 的 HBOR / TBOR。"
       },
-      "status": "macro_ok",
+      "status": "verified",
       "known_gap": null,
       "evidence": "T1/20261112-054627-support2-bore",
       "layers": {
@@ -1180,7 +1180,7 @@
         "geometry_e3d": "E3D 实测：支撑区正好一只变了——/PS-01-00217.4；写回之后回到原样。",
         "why": "同 A2-anci-compre-null；换一档口径、换一种型号，给草稿票多一个数据点（50 = 100 / 2）。"
       },
-      "status": "macro_ok",
+      "status": "verified",
       "known_gap": null,
       "evidence": "T1/20261112-054821-support2-dn100",
       "layers": {
@@ -1312,8 +1312,8 @@
     "what": "全量生成层：链上每个有 E3D 导出的时刻，在那一时刻的库文件上把同一个根全量生成，与 E3D 的导出逐件对拍。不开 E3D、不起后端、不连库、不编译。",
     "plan": "agents/T1/geom/plan.json",
     "tool": "agents/T1/tools/geom_check_all.py（接在 Run-T1Checks.ps1 里）",
-    "program": "e3d-model 的 gen_ams + rvm_compare，2026-11-12 04:30 编出的一份（e3d-model 6ac8a12 加 2 个未提交文件；改动都在关节 / 标架上，支撑件建体代码没动）",
-    "result": "59 项全过：第一批 30 个时刻加 3 个交叉核对，第二批 26 个时刻（其中 5 个是已知缺口，照缺口的样子红着：COMPRE 为空 / 悬空）",
+    "program": "e3d-model 的 gen_ams + rvm_compare（2026-11-12 初跑基线 6ac8a12；2026-11-21 含 e3d-io@f4da465 修复 #332 后复测 5 条 COMPRE 为空/悬空用例全部转绿）",
+    "result": "59 项全过（0 已知缺口）：第一批 30 个时刻加 3 个交叉核对、第二批 26 个时刻全部通过；原 5 个 COMPRE 为空 / 悬空缺口（#332）已由 e3d-io@f4da465 修复并在 2026-11-21 复测中 E3D 3.1 RVM L1–L4 对拍全绿清零",
     "answers": "生成程序照这份库文件全量算，算出来的和 E3D 一样不一样。答不了的：这一窗该不该重算、重算了谁——那是回放层和隔离后端的事。"
   },
   "plan_143": {
@@ -1324,9 +1324,11 @@
     "cases_dir": "agents/T1/replay/cases-aps",
     "done": [
       "t1-compre-hstu-xdb-solo（本地主线 / r6 过，r5 按期望红）",
-      "t1-compre-250132-chain（r6 过，八窗）"
+      "t1-compre-250132-chain（r6 过，八窗）",
+      "t5-332-aps-xdb-handoff-verify（2026-11-21 双库 250132+250104 实测过：C3-compre-hstu-xdb / D11-compre-target-deleted / S4-compre-target-recreated 均 RVM L1–L4 PASS，#155 + #332 + #337）",
+      "t5-332-aps-null-verify（2026-11-21 支撑库 250104 实测过：A2-anci-compre-null / A2-anci-compre-null-bore / A2-anci-compre-null-dn100 均 RVM L1–L4 PASS，#155 + #332）"
     ],
-    "blocked": "起不来：支撑库 250104 在回放的后端上基线失败（CATA 依赖闭包：单个目录元素 15512_5547 超出数据事务上限），requests/T1-05",
+    "blocked": "原 250104 基线事务上限阻塞（requests/T1-05）已由 #155 解除，上述 6 条已升 verified；其余同库/双库支撑用例待后续批次补录回放验证",
     "evidence": [
       "T1/replay-20261112-065158-hstu-solo-main2",
       "T1/replay-20261112-065926-hstu-solo-r6",
