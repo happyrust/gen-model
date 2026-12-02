@@ -924,7 +924,8 @@ impl ElementAttributeProvider {
     }
 
     pub async fn get(&self) -> anyhow::Result<Arc<ElementAttributeService>> {
-        if let Some(service) = self.service.read().await.clone() {
+        let cached = self.service.read().await.clone();
+        if let Some(service) = cached {
             let probe = service.clone();
             if tokio::task::spawn_blocking(move || probe.is_current())
                 .await
@@ -934,7 +935,8 @@ impl ElementAttributeProvider {
             }
         }
         let _reload = self.reload.lock().await;
-        if let Some(service) = self.service.read().await.clone() {
+        let cached = self.service.read().await.clone();
+        if let Some(service) = cached {
             let probe = service.clone();
             if tokio::task::spawn_blocking(move || probe.is_current())
                 .await

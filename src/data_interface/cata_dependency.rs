@@ -2819,7 +2819,7 @@ mod tests {
             by_size.sort_by_key(|sql| std::cmp::Reverse(sql.len()));
             for sql in by_size.iter().take(3) {
                 let rows_in_tx =
-                    crate::data_interface::staging::replay_safe::estimate_write_rows(sql).unwrap();
+                    crate::data_interface::statement_check::estimate_write_rows(sql).unwrap();
                 assert!(
                     rows_in_tx <= limits.max_write_rows,
                     "一笔事务 {rows_in_tx} 行，超过上限"

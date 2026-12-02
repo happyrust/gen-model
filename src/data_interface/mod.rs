@@ -342,6 +342,9 @@ pub(crate) mod watermark_row;
 
 pub mod staging;
 
+/// 写语句的校验和估行。原来是 `staging/replay_safe.rs`，暂存窗口退役后搬出来。
+pub mod statement_check;
+
 /// old-pdms-io 退出护栏（`docs/plans/2026-09-03-old-pdms-io-retirement-inventory.md` §0；
 /// 2026-09-04 从「只许在 legacy 门后」收紧为「一处都不许有」）：
 ///
