@@ -263,9 +263,23 @@ pub fn check_increment_budget(service: &mut Service, run_dir: &Path, case_name: 
 /// 非设计库不受勾选名单约束，回执里可能有它们的入队；这里不判 `enqueued` 为空。
 /// `catalogue_reconcile` 是另起的任务，不等它落定，只要求这一格在。
 pub fn assert_operator_surface(service: &Service, case: &Case) {
-    let health = service
+    // 多库用例（例如同时拉起 8000 与 6,772 根的 7997）下，步骤本身追平后启动主线的 `cal-equip` /
+    // `model-coverage` 可能仍在收尾；最多等 180s 至 `startup_reconcile_pending` 落 false 再判 INC-J02。
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut health = service
         .get("health")
         .unwrap_or_else(|| panic!("GET /health 没有 JSON"));
+    while health
+        .pointer("/initialization/startup_reconcile_pending")
+        .and_then(Value::as_bool)
+        == Some(true)
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(500));
+        if let Some(next) = service.get("health") {
+            health = next;
+        }
+    }
     let watched_nums: Vec<u64> = health
         .get("watch_dbnums")
         .and_then(Value::as_array)

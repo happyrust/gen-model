@@ -627,10 +627,7 @@ pub async fn gen_inst_meshes(
         };
         //out.aabb.d == none and
         // println!("sql is {}", &sql);
-        let mut response = crate::data_interface::staging::active_data_db()
-            .query(sql)
-            .await?
-            .check()?;
+        let mut response = aios_core::SUL_DB.clone().query(sql).await?.check()?;
         let mut inst_geo_ids: Vec<(Option<Thing>, bool)> = response.take(0)?;
         // 已生成的排除分两道：`!replace_exist` 那条 SQL 谓词挡住库里已落章的，这一道挡
         // 本进程刚生成、库读还没追上的那批——`EXIST_MESH_GEO_HASHES` 只装本进程这一轮的
@@ -677,10 +674,7 @@ pub async fn gen_inst_meshes(
                     ids
                 );
                 // println!("sql is {}", &sql);
-                match crate::data_interface::staging::active_data_db()
-                    .query(&sql)
-                    .await
-                {
+                match aios_core::SUL_DB.clone().query(&sql).await {
                     Ok(response) => {
                         let mut response = response.check().map_err(|error| {
                             anyhow!("query mesh parameters statement failed: {error}")

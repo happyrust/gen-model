@@ -70,6 +70,10 @@ use crate::fast_model::e3d_model_service::{SourceIndex, scan_index, scan_index_c
 #[path = "window_root_plan_matrix_tests.rs"]
 mod recorded_matrix_tests;
 
+#[cfg(test)]
+#[path = "window_root_plan_root_reuse_tests.rs"]
+mod root_reuse_tests;
+
 /// 候选数占索引键数的比例超过它就不信闭包、全部持久根按过期重排（ADR-056 实施约束 5、审核 P1-1）。
 pub const CREDENTIAL_ADVANCE_CANDIDATE_RATIO: f64 = 0.30;
 
@@ -583,13 +587,47 @@ fn top_level_member(
     current
 }
 
-/// GitHub #68 第 2 步：T 端只按账本触到的顶层子树重枚举，其余顶层子树沿用 S 端根集。
+/// 索引顶层根里 noun 是 WORL 的那些。真库的顶层根不只有 WORL，还有 MNUM、DBMETA 这类簿记根。
+fn worl_root_keys(index: &SourceIndex) -> BTreeSet<(u32, u32)> {
+    let worl = e3d_attlib::db1_hash("WORL");
+    index
+        .roots
+        .iter()
+        .map(|refno| refno_key(*refno))
+        .filter(|key| index.noun_hashes.get(key) == Some(&worl))
+        .collect()
+}
+
+/// 一个元素归到哪个顶层单元。顶层根是 WORL 时，单元是 WORL 的那个直接成员；顶层根不是 WORL 时，
+/// 单元是这个根自己。`tops` 是索引的全部顶层根，`worl` 是其中的 WORL。
+fn top_level_unit(
+    owners: &BTreeMap<(u32, u32), RefNo>,
+    tops: &BTreeSet<(u32, u32)>,
+    worl: &BTreeSet<(u32, u32)>,
+    refno: RefNo,
+) -> RefNo {
+    let member = top_level_member(owners, tops, refno);
+    match owners.get(&refno_key(member)) {
+        Some(&owner)
+            if owner != member
+                && tops.contains(&refno_key(owner))
+                && !worl.contains(&refno_key(owner)) =>
+        {
+            owner
+        }
+        _ => member,
+    }
+}
+
+/// GitHub #68 第 2 步：T 端只按账本触到的顶层单元重枚举，其余顶层单元沿用 S 端根集。
 ///
+/// 顶层单元见 [`top_level_unit`]：WORL 的每个直接成员各算一个，不是 WORL 的顶层索引根自己算一个。
 /// 一个根在不在根集里、noun / name / 种类是什么，只取决于它自己的 TYPE / NAME 和祖先是否交付单元；
-/// 这些只会通过账本里的候选（增 / 删 / 改 / 改挂 / 改名）变，所以候选两端属主链顶上的那个 WORL 直接成员
-/// 之外的子树，T 端根集与 S 端逐位相同。结果顺序仍是「WORL 序 × 成员存储序 × 子树前序」。
-/// 认不准就 `None`（调用方回全枚举）：账本退化 / 有读挂、WORL 自身在账上、账上候选的顶层成员对不上
-/// T 端的 WORL 成员表、T 端多出不在账上的顶层成员、S 端有根的顶层子树在 T 端还在却没被遍历到。
+/// 这些只会通过账本里的候选（增 / 删 / 改 / 改挂 / 改名）变，所以候选两端所在的那个顶层单元
+/// 之外的子树，T 端根集与 S 端逐位相同。结果顺序仍是「顶层根序 × 成员存储序 × 子树前序」。
+/// 认不准就回 `Err(原因)`，调用方回全枚举，原因进 `[窗口规划]` 行的 `roots_T=…[full:原因]`：账本退化 / 有读挂、
+/// WORL 自身在账上、账上候选的顶层单元在 T 端还在却没被遍历到、T 端多出不在账上的顶层单元、
+/// S 端有根的顶层单元在 T 端还在却没被遍历到。
 fn incremental_target_roots(
     base: &Arc<DbSet>,
     base_index: &SourceIndex,
@@ -598,24 +636,35 @@ fn incremental_target_roots(
     index: &SourceIndex,
     plan: &UpdatePlan,
     unit_types: &[String],
-) -> anyhow::Result<Option<Vec<GenerationRoot>>> {
-    if plan.full_rebuild.is_some() || !plan.report.unresolved.is_empty() {
-        return Ok(None);
+) -> anyhow::Result<Result<Vec<GenerationRoot>, &'static str>> {
+    if plan.full_rebuild.is_some() {
+        return Ok(Err("full:full-rebuild"));
     }
-    let worl_t: BTreeSet<(u32, u32)> = worl_keys(index).into_iter().collect();
-    let worl_s: BTreeSet<(u32, u32)> = worl_keys(base_index).into_iter().collect();
+    if !plan.report.unresolved.is_empty() {
+        return Ok(Err("full:unresolved"));
+    }
+    let tops_t: BTreeSet<(u32, u32)> = worl_keys(index).into_iter().collect();
+    let tops_s: BTreeSet<(u32, u32)> = worl_keys(base_index).into_iter().collect();
+    let worl_t = worl_root_keys(index);
+    let worl_s = worl_root_keys(base_index);
     let mut touched: BTreeSet<(u32, u32)> = BTreeSet::new();
     for entry in plan.ledger.entries() {
         let refno = entry.refno;
         if worl_t.contains(&refno_key(refno)) || worl_s.contains(&refno_key(refno)) {
-            return Ok(None);
+            return Ok(Err("full:worl-in-ledger"));
         }
         if index.owners.contains_key(&refno_key(refno)) {
-            touched.insert(refno_key(top_level_member(
+            touched.insert(refno_key(top_level_unit(
                 index.owners.as_ref(),
+                &tops_t,
                 &worl_t,
                 refno,
             )));
+        }
+        if tops_s.contains(&refno_key(refno)) {
+            // S 端它自己就是顶层根（WORL 在上面已经回了）：单元是它自己，不用读链。
+            touched.insert(refno_key(refno));
+            continue;
         }
         let exists_s = base
             .element(refno)
@@ -627,55 +676,65 @@ fn incremental_target_roots(
                 .into_iter()
                 .map(refno_to_e3d)
             {
-                if worl_s.contains(&refno_key(ancestor)) {
+                let key = refno_key(ancestor);
+                if worl_s.contains(&key) {
                     break;
                 }
                 top = ancestor;
+                if tops_s.contains(&key) {
+                    // 链顶是不是 WORL 的顶层根：单元就是它。
+                    break;
+                }
             }
             touched.insert(refno_key(top));
         }
     }
     let mut groups: HashMap<(u32, u32), Vec<GenerationRoot>> = HashMap::new();
     for root in roots_s {
-        let top = top_level_member(base_index.owners.as_ref(), &worl_s, refno_to_e3d(root.root));
+        let top = top_level_unit(
+            base_index.owners.as_ref(),
+            &tops_s,
+            &worl_s,
+            refno_to_e3d(root.root),
+        );
         groups.entry(refno_key(top)).or_default().push(root.clone());
     }
     let mut out = Vec::with_capacity(roots_s.len());
-    let mut seen_members: BTreeSet<(u32, u32)> = BTreeSet::new();
-    for worl in &index.roots {
-        let worl_el = subtree_element_from_set(target, refno_from_e3d(*worl))?;
-        if normalized_noun(&worl_el.noun) != "WORL" {
-            // 顶层索引根不是 WORL 容器（例如根自身即 SITE/EQUI 的夹具或非常规库）：回全枚举，不按 WORL.members 切子树。
-            return Ok(None);
-        }
-        let members = worl_el.members;
-        for member in members {
-            let member_refno = refno_to_e3d(member);
-            if !seen_members.insert(refno_key(member_refno)) {
+    let mut seen_units: BTreeSet<(u32, u32)> = BTreeSet::new();
+    for top in &index.roots {
+        // WORL 按直接成员切单元。别的顶层根自己是一个单元：真库的 MNUM、DBMETA，夹具里自己就是 EQUI 的根。
+        let units = if worl_t.contains(&refno_key(*top)) {
+            subtree_element_from_set(target, refno_from_e3d(*top))?.members
+        } else {
+            vec![refno_from_e3d(*top)]
+        };
+        for unit in units {
+            let unit_refno = refno_to_e3d(unit);
+            if !seen_units.insert(refno_key(unit_refno)) {
                 continue;
             }
-            if touched.contains(&refno_key(member_refno)) {
+            if touched.contains(&refno_key(unit_refno)) {
                 out.extend(enumerate_generation_roots_in_subtree(
-                    member,
+                    unit,
                     unit_types,
                     |refno| subtree_element_from_set(target, refno),
                 )?);
-            } else if let Some(group) = groups.remove(&refno_key(member_refno)) {
+            } else if let Some(group) = groups.remove(&refno_key(unit_refno)) {
                 out.extend(group);
             } else if !base
-                .element(member_refno)
+                .element(unit_refno)
                 .exists()
-                .map_err(|error| anyhow::anyhow!("{member_refno}: {error}"))?
+                .map_err(|error| anyhow::anyhow!("{unit_refno}: {error}"))?
             {
-                // T 端多出一个不在账上的顶层成员：账本不全，不冒这个险。
-                return Ok(None);
+                // T 端多出一个不在账上的顶层单元：账本不全，不冒这个险。
+                return Ok(Err("full:unledgered-member"));
             }
         }
     }
-    for member in &touched {
-        if index.owners.contains_key(member) && !seen_members.contains(member) {
-            // 账上候选的顶层成员在 T 端存在却不是 WORL 的直接成员：形状对不上。
-            return Ok(None);
+    for unit in &touched {
+        if index.owners.contains_key(unit) && !seen_units.contains(unit) {
+            // 账上候选的顶层单元在 T 端存在却没被遍历到：形状对不上。
+            return Ok(Err("full:touched-not-member"));
         }
     }
     for (top, group) in groups {
@@ -688,10 +747,10 @@ fn incremental_target_roots(
                 .map_err(|error| anyhow::anyhow!("{top_refno}: {error}"))?
         {
             // S 端有根的顶层子树在 T 端还在、却既没被遍历到也不在账上。
-            return Ok(None);
+            return Ok(Err("full:untraversed-group"));
         }
     }
-    Ok(Some(out))
+    Ok(Ok(out))
 }
 
 /// 窗口规划各段的墙钟（GitHub #68 第 3 条路：`IncrementPipeline 阶段耗时` 里 `plan=` 只有一个总数，
@@ -717,7 +776,8 @@ pub(crate) struct WindowSourceTimings {
     pub removed: Duration,
     pub cache: Duration,
     /// `roots_S` 怎么来的（`cached` / `full`）、`roots_T` 怎么来的（`incremental` / `incremental+parity` /
-    /// `parity-mismatch` / `full`），GitHub #68 的两步修法各自走没走到。
+    /// `parity-mismatch` / `full:原因`），GitHub #68 的两步修法各自走没走到。`full:` 后面是增量枚举没走成的
+    /// 原因，取值见 [`incremental_target_roots`]；开关关掉时是 `full:reuse-off`。
     pub roots_s_mode: &'static str,
     pub roots_t_mode: &'static str,
     /// 对拍用的那一遍全枚举（只在 `incremental+parity` / `parity-mismatch` 时非零），已计在 `roots_t` 里；减掉它就是增量枚举本身的费用。
@@ -1834,10 +1894,10 @@ impl WindowRootSources {
                 unit_types,
             )?
         } else {
-            None
+            Err("full:reuse-off")
         };
         let roots_t = match incremental {
-            Some(incremental) if root_enumeration_parity_enabled() => {
+            Ok(incremental) if root_enumeration_parity_enabled() => {
                 let parity_started = Instant::now();
                 let full = full_target_roots()?;
                 timings.parity = parity_started.elapsed();
@@ -1856,12 +1916,12 @@ impl WindowRootSources {
                     full
                 }
             }
-            Some(incremental) => {
+            Ok(incremental) => {
                 timings.roots_t_mode = "incremental";
                 incremental
             }
-            None => {
-                timings.roots_t_mode = "full";
+            Err(why) => {
+                timings.roots_t_mode = why;
                 full_target_roots()?
             }
         };

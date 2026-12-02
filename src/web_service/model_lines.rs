@@ -411,7 +411,7 @@ pub async fn model_lines(
             per_root_summary.push((raw_root.clone(), entries, segs));
         } else {
             let rows = crate::fast_model::line_rows::query_durable_batches_for_scope(
-                &crate::data_interface::staging::active_data_db(),
+                &aios_core::SUL_DB.clone(),
                 parsed,
             )
             .await
