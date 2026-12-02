@@ -83,12 +83,14 @@ pub async fn gen_loop_geos(
                         .unwrap_or_default();
                     if !cmpf_refnos.is_empty() {
                         //查询cmpf里面的元素
-                        let cmpf_neg_refnos = aios_core::query_multi_filter_deep_children(
-                            &cmpf_refnos,
-                            &negative_nouns,
-                        )
-                        .await
-                        .unwrap_or_default();
+                        let cmpf_neg_refnos =
+                            crate::data_interface::tree_idx::multi_filter_deep_children_on(
+                                &aios_core::SUL_DB,
+                                &cmpf_refnos,
+                                &negative_nouns,
+                            )
+                            .await
+                            .unwrap_or_default();
                         // dbg!(&cmpf_neg_refnos);
                         shape_insts_data.insert_negs(
                             target_refno,
