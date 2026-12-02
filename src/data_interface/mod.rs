@@ -57,6 +57,7 @@ pub mod model_refresh;
 pub mod model_dbnum_ensure;
 
 pub mod model_impact;
+pub mod datacenter_read_set;
 
 pub mod sesno_range;
 
@@ -88,6 +89,10 @@ pub mod frozen_source;
 /// dbnum 任务收尾的一笔控制面事务：数据 / 模型 / 房间水位 + 写入标记，事实全来自任务内存
 /// （ADR-071 D3）。
 pub mod task_end;
+
+/// 层级索引表 `tree_idx`：主键是从顶到自己的整型路径，查一个节点的整棵子树走主键区间
+/// （`docs/plans/2026-12-01-tree-idx-subtree-index-plan.md`）。索引行由后台按 `pe` 行对账写，不随元素事务写。
+pub mod tree_idx;
 
 /// 一个 dbnum 任务这一版攒下的副作用集合（空间刷新 / 删除、房间清边）——内存里的那本，
 /// 替掉「文件轮次」那一行的写进去又读回来（ADR-071 D1）。
@@ -124,8 +129,10 @@ pub mod data_face_signature;
 /// 机器级写者锁：按端点 + namespace + database 一台库只许一个写者（2026-09-10 数据窗口计划 §2）。
 pub mod database_writer_lock;
 
-/// 交付删除记录（`datacenter_delete`）的只读读者：`GET /api/v1/datacenter/deletes` 的数据面（spec §4.14）。
+/// 交付删除记录（`datacenter_delete`）的只读读者：`GET /api/v1/datacenter/deletes{,/tree}` 的数据面
+/// （spec §4.14 / §4.14.1）。
 pub mod datacenter_delete_reader;
+pub mod name_keyed_ledger;
 pub mod fast_delete;
 
 pub mod manual_update;

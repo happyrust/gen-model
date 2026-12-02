@@ -303,6 +303,8 @@ fn model_cache_health(store_reachable: bool) -> Value {
         },
     });
     health["write_behind"] = json!(crate::fast_model::model_write_behind::snapshot());
+    // 算完就释放（方案 2026-12-01 的 D2 / D3）：闲多久放、最近一次放掉了多少、这一段的私有内存峰值。
+    health["idle_release"] = json!(crate::fast_model::model_idle_release::snapshot());
     // 实时历史几何（spec `model-version-timeline-scrub`）：结果缓存、并发闸与历史输入缓存三项。
     // 只报读数，不参与任何 health gate；`in_flight` 是真正还在占 CPU 的计算数（permit 随闭包
     // 进阻塞线程，计算停下才归还）。实时路径不碰 `HistoricalModelStore`，上面 `historical`
@@ -1951,6 +1953,8 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
                 "endpoint": sul_db.get("endpoint").cloned().unwrap_or(Value::Null),
                 "watermark_mirror_enabled": crate::data_interface::dbnum_state::DbnumState::watermark_mirror_enabled(),
                 "watermark_mirrored_dbnums": crate::data_interface::dbnum_state::DbnumState::mirrored_dbnums(),
+                // 层级索引（`tree_idx`）后台对账最近一次对各库的结果：进程内的记录，不问库。
+                "tree_idx": crate::data_interface::tree_idx::last_reconciles(),
                 "spool_depth": read_through.spool_depth,
                 "spool_bytes": read_through.spool_bytes,
                 "spool_oldest_age_ms": read_through.spool_oldest_age_ms,
@@ -2132,6 +2136,8 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
             "endpoint": sul_db.get("endpoint").cloned().unwrap_or(Value::Null),
             "watermark_mirror_enabled": crate::data_interface::dbnum_state::DbnumState::watermark_mirror_enabled(),
             "watermark_mirrored_dbnums": crate::data_interface::dbnum_state::DbnumState::mirrored_dbnums(),
+            // 层级索引（`tree_idx`）后台对账最近一次对各库的结果：进程内的记录，不问库。
+            "tree_idx": crate::data_interface::tree_idx::last_reconciles(),
             "spool_depth": read_through.spool_depth,
             "spool_bytes": read_through.spool_bytes,
             "spool_oldest_age_ms": read_through.spool_oldest_age_ms,
@@ -6421,6 +6427,10 @@ pub struct DatacenterDeletesReq {
     /// 逗号分隔的 ZONE refno（`a/b` / `a_b`）：只要 `zone_refno` 在其中的行。缺省不按 ZONE 筛。
     #[serde(default)]
     pub zone_refno: Option<String>,
+    /// `true` = 只要 `zone_refno` 为空（找不到所属 ZONE）的行，即 `deletes/tree` 的「未归属区域」。
+    /// 不能与 `zone_refno` 同用。
+    #[serde(default)]
+    pub unassigned: Option<bool>,
     #[serde(default)]
     pub dbnum: Option<u32>,
     /// `deleted` | `renamed`（大小写不敏感）。缺省两种都要。
@@ -6444,6 +6454,9 @@ pub struct DatacenterDeletesReq {
     /// 跳过前几条。
     #[serde(default)]
     pub start: Option<usize>,
+    /// `true` 只要已被接替的行、`false` 只要没被接替的（名称口径，#138）；缺省不筛。
+    #[serde(default)]
+    pub superseded: Option<bool>,
 }
 
 /// `from` / `to` 的两种写法：RFC3339 带时区，或纯日期 `YYYY-MM-DD`（按北京时间零点）。
@@ -6472,12 +6485,25 @@ fn datacenter_deletes_time_bound(
         })
 }
 
-/// 查询串 → 校验过的过滤条件。refno 解不出 / `reason` 不是两个枚举之一 / `since_sesno` 没带
-/// `dbnum` / `from`、`to` 解不出或 `from >= to` → 400 `bad_request`。
+/// `reason` 查询参数：缺省 / 空串 = 两种都要，别的字串 → 400 `bad_request`。
+fn datacenter_deletes_reason(
+    raw: Option<&str>,
+) -> Result<Option<crate::data_interface::datacenter_delete_reader::DeleteReason>, ApiError> {
+    use crate::data_interface::datacenter_delete_reader::DeleteReason;
+    match raw.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(raw) => DeleteReason::parse(raw).map(Some).ok_or_else(|| {
+            ApiError::bad_request(format!("reason 只认 deleted / renamed，收到 {raw}"))
+        }),
+    }
+}
+
+/// 查询串 → 校验过的过滤条件。refno 解不出 / `unassigned` 与 `zone_refno` 同给 / `reason` 不是两个
+/// 枚举之一 / `since_sesno` 没带 `dbnum` / `from`、`to` 解不出或 `from >= to` → 400 `bad_request`。
 pub(super) fn datacenter_deletes_filter(
     req: &DatacenterDeletesReq,
 ) -> Result<crate::data_interface::datacenter_delete_reader::DeleteRecordFilter, ApiError> {
-    use crate::data_interface::datacenter_delete_reader::{DeleteReason, DeleteRecordFilter};
+    use crate::data_interface::datacenter_delete_reader::DeleteRecordFilter;
     let mut zone_refnos = Vec::new();
     for raw in req
         .zone_refno
@@ -6493,12 +6519,13 @@ pub(super) fn datacenter_deletes_filter(
             .ok_or_else(|| ApiError::bad_request(format!("zone_refno 不是合法的 refno: {raw}")))?;
         zone_refnos.push(refno);
     }
-    let reason = match req.reason.as_deref().map(str::trim) {
-        None | Some("") => None,
-        Some(raw) => Some(DeleteReason::parse(raw).ok_or_else(|| {
-            ApiError::bad_request(format!("reason 只认 deleted / renamed，收到 {raw}"))
-        })?),
-    };
+    let zone_unassigned = req.unassigned.unwrap_or(false);
+    if zone_unassigned && !zone_refnos.is_empty() {
+        return Err(ApiError::bad_request(
+            "unassigned=true 取的是找不到所属 ZONE 的行，不能再带 zone_refno",
+        ));
+    }
+    let reason = datacenter_deletes_reason(req.reason.as_deref())?;
     if req.since_sesno.is_some() && req.dbnum.is_none() {
         return Err(ApiError::bad_request(
             "since_sesno 须与 dbnum 同用：sesno 是各库自己的会话号",
@@ -6515,11 +6542,13 @@ pub(super) fn datacenter_deletes_filter(
     }
     Ok(DeleteRecordFilter {
         zone_refnos,
+        zone_unassigned,
         dbnum: req.dbnum,
         reason,
         since_sesno: req.since_sesno,
         from,
         to,
+        superseded: req.superseded,
         start: req.start.unwrap_or(0),
         limit: req.limit.unwrap_or(0),
     })
@@ -6537,13 +6566,279 @@ pub async fn datacenter_deletes(
 ) -> Result<Json<crate::data_interface::datacenter_delete_reader::DeleteRecordsPage>, ApiError> {
     resolve_identity(&state, &req.identity)?;
     let filter = datacenter_deletes_filter(&req)?;
-    let page = crate::data_interface::datacenter_delete_reader::list_delete_records(
+    let page = crate::data_interface::datacenter_delete_reader::list_delete_records_with(
         &aios_core::SUL_DB,
         &filter,
+        &crate::fast_model::name_diff_source::configured_name_rules(),
     )
     .await
     .map_err(ApiError::from_domain)?;
     Ok(Json(page))
+}
+
+/// `GET /api/v1/datacenter/deletes/tree` 的查询串（spec §4.14.1）：只收库与原因，时间 / 会话起点不进聚合。
+#[derive(Debug, Default, Deserialize)]
+pub struct DatacenterDeleteTreeReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    #[serde(default)]
+    pub dbnum: Option<u32>,
+    /// `deleted` | `renamed`（大小写不敏感）。缺省两种都要。
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+pub(super) fn datacenter_delete_tree_filter(
+    req: &DatacenterDeleteTreeReq,
+) -> Result<crate::data_interface::datacenter_delete_reader::DeleteRecordFilter, ApiError> {
+    Ok(
+        crate::data_interface::datacenter_delete_reader::DeleteRecordFilter {
+            dbnum: req.dbnum,
+            reason: datacenter_deletes_reason(req.reason.as_deref())?,
+            ..Default::default()
+        },
+    )
+}
+
+/// GET /api/v1/datacenter/deletes/tree — 交付删除记录按 SITE → ZONE 计数（spec §4.14.1；模型中心
+/// 「待删除节点」页签，gen-model #94）。
+///
+/// 只读。单元一级不在这里：展开 ZONE 走 `datacenter/deletes?zone_refno=`，展开「未归属区域」走
+/// `datacenter/deletes?unassigned=true`，同带本次的 `dbnum` / `reason`，各级计数与展开出来的行同一个口径。
+pub async fn datacenter_delete_tree(
+    State(state): State<AppState>,
+    Query(req): Query<DatacenterDeleteTreeReq>,
+) -> Result<Json<crate::data_interface::datacenter_delete_reader::DeleteRecordTree>, ApiError> {
+    resolve_identity(&state, &req.identity)?;
+    let filter = datacenter_delete_tree_filter(&req)?;
+    let tree = crate::data_interface::datacenter_delete_reader::delete_record_tree_with(
+        &aios_core::SUL_DB,
+        &filter,
+        &crate::fast_model::name_diff_source::configured_name_rules(),
+    )
+    .await
+    .map_err(ApiError::from_domain)?;
+    Ok(Json(tree))
+}
+
+/// `GET /api/v1/name-diff` 的查询串（spec §4.17）。范围节点 `refno` 可重复、也可逗号分隔，从原始查询串里收。
+#[derive(Debug, Default, Deserialize)]
+pub struct NameDiffReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    #[serde(default)]
+    pub dbnum: Option<u32>,
+    /// 基准会话号；与 `b` 同给 = 显式两会话入口，同不给 = 缺省入口。
+    #[serde(default)]
+    pub a: Option<u32>,
+    #[serde(default)]
+    pub b: Option<u32>,
+    /// 批次窗口的起点会话号：与 `b` 同给 = 窗口入口（一批增量入库的会话区间 `from..=b`），基准取会话链上
+    /// `from` 之前最近的那个会话。不与 `a` 同给。
+    #[serde(default)]
+    pub from: Option<u32>,
+    /// 逗号分隔：`added` / `deleted` / `modified` / `unchanged`。
+    #[serde(default)]
+    pub category: Option<String>,
+    /// `renumbered`（缺省）/ `all` / `none`。
+    #[serde(default)]
+    pub unchanged: Option<String>,
+    /// `1`（缺省）出元素行；`0` 只出单元汇总。
+    #[serde(default)]
+    pub rows: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+/// 校验过的 `name-diff` 请求。
+#[derive(Debug, Clone)]
+pub(super) struct NameDiffRequest {
+    pub dbnum: u32,
+    /// `Some((a, b))` = 显式两会话入口。
+    pub sessions: Option<(u32, u32)>,
+    /// `Some((from, b))` = 批次窗口入口。
+    pub window: Option<(u32, u32)>,
+    pub scope: Vec<e3d_io::refno::RefNo>,
+    pub query: crate::fast_model::name_diff_source::NameDiffQuery,
+}
+
+/// 查询串 → 校验过的请求。缺 `dbnum`、`a` / `b` 只给一个、`a` 与 `from` 同给、`from` 没带 `b`、`category` / `unchanged` / `rows` / `cursor` 写错
+/// → 400 `bad_request`；`refno` 解不出 → 400 `INVALID_REFNO`。
+pub(super) fn name_diff_request(
+    req: &NameDiffReq,
+    raw_query: Option<&str>,
+) -> Result<NameDiffRequest, ApiError> {
+    use crate::fast_model::name_diff::Category;
+    use crate::fast_model::name_diff_source::{NameDiffQuery, UnchangedRows};
+    let dbnum = req
+        .dbnum
+        .ok_or_else(|| ApiError::bad_request("缺 dbnum"))?;
+    let (sessions, window) = match (req.a, req.from, req.b) {
+        (Some(a), None, Some(b)) => (Some((a, b)), None),
+        (None, Some(from), Some(b)) => (None, Some((from, b))),
+        (None, None, None) => (None, None),
+        (Some(_), Some(_), _) => {
+            return Err(ApiError::bad_request("a 与 from 只能给一个"));
+        }
+        _ => {
+            return Err(ApiError::bad_request(
+                "a、b 要么都给（显式两会话），要么都不给（以上一次提资为基准）；批次窗口给 from 和 b",
+            ));
+        }
+    };
+    let mut scope = Vec::new();
+    for (key, value) in url::form_urlencoded::parse(raw_query.unwrap_or_default().as_bytes()) {
+        if key != "refno" {
+            continue;
+        }
+        for raw in value.split(',').map(str::trim).filter(|raw| !raw.is_empty()) {
+            let refno = crate::fast_model::e3d_model_service::parse_refno(raw).map_err(|error| {
+                ApiError::coded(StatusCode::BAD_REQUEST, "INVALID_REFNO", format!("{error:#}"))
+            })?;
+            scope.push(refno);
+        }
+    }
+    let mut categories = std::collections::BTreeSet::new();
+    for raw in req
+        .category
+        .as_deref()
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+    {
+        categories.insert(Category::parse(raw).ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "category 只认 added / deleted / modified / unchanged，收到 {raw}"
+            ))
+        })?);
+    }
+    let unchanged = match req.unchanged.as_deref().map(str::trim) {
+        None | Some("") => UnchangedRows::default(),
+        Some(raw) => UnchangedRows::parse(raw).ok_or_else(|| {
+            ApiError::bad_request(format!("unchanged 只认 renumbered / all / none，收到 {raw}"))
+        })?,
+    };
+    let rows = match req.rows.as_deref().map(str::trim) {
+        None | Some("") | Some("1") | Some("true") => true,
+        Some("0") | Some("false") => false,
+        Some(raw) => return Err(ApiError::bad_request(format!("rows 只认 1 / 0，收到 {raw}"))),
+    };
+    let cursor = match req.cursor.as_deref().map(str::trim) {
+        None | Some("") => 0,
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| ApiError::bad_request(format!("cursor 不认识：{raw}")))?,
+    };
+    Ok(NameDiffRequest {
+        dbnum,
+        sessions,
+        window,
+        scope,
+        query: NameDiffQuery {
+            categories,
+            unchanged,
+            rows,
+            limit: req.limit,
+            cursor,
+        },
+    })
+}
+
+/// GET /api/v1/name-diff — 名称口径（ADR-098）：同一个库里按 `NAME` 配对构件、不看参考号，给每个有名构件
+/// 一行（新增 / 删除 / 修改 / 未修改，另标换号）、每个有真实名字的单元一条汇总。
+///
+/// 给了 `a`、`b` 是显式两会话入口；给 `from`、`b` 是批次窗口入口（基准取会话链上 `from` 之前最近的会话，部署面板用）；
+/// 都不给是缺省入口（#137）：目标取这个库的应用水位（还没入库回 409
+/// `DB_NOT_INGESTED`），基准逐个单元读提资版本记录与交付删除记录。
+/// 只读、不落库：两侧各钉一个会话读库文件，名称表进进程内缓存。别的库里的同名元素只提示（读 `pe`），
+/// 查不了记一条告警。重 I/O，放 `spawn_blocking`。
+pub async fn name_diff(
+    State(state): State<AppState>,
+    Query(req): Query<NameDiffReq>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+) -> Result<Json<crate::fast_model::name_diff_source::NameDiffReport>, ApiError> {
+    resolve_identity(&state, &req.identity)?;
+    let NameDiffRequest {
+        dbnum,
+        sessions,
+        window,
+        scope,
+        query,
+    } = name_diff_request(&req, raw_query.as_deref())?;
+    let published = match sessions.or(window) {
+        Some(_) => None,
+        None => {
+            let applied = crate::data_interface::dbnum_state::DbnumState::applied_sesno_on(
+                &aios_core::SUL_DB,
+                dbnum,
+            )
+            .await
+            .map_err(ApiError::from_domain)?;
+            let target = u32::try_from(applied).ok().filter(|sesno| *sesno > 0).ok_or_else(|| {
+                ApiError::coded(
+                    StatusCode::CONFLICT,
+                    "DB_NOT_INGESTED",
+                    format!("dbnum {dbnum} 还没有入库（应用水位为 0）：缺省入口没有目标会话"),
+                )
+            })?;
+            let ledger = crate::data_interface::name_keyed_ledger::read_published_ledger(
+                &aios_core::SUL_DB,
+                dbnum,
+            )
+            .await
+            .map_err(ApiError::from_domain)?;
+            Some((target, ledger))
+        }
+    };
+    let mut report = tokio::task::spawn_blocking(move || match (sessions, window, published) {
+        (Some((a, b)), _, _) => {
+            crate::fast_model::name_diff_source::name_diff_sessions(dbnum, a, b, &scope, &query)
+        }
+        (None, Some((from, b)), _) => {
+            crate::fast_model::name_diff_source::name_diff_window(dbnum, from, b, &scope, &query)
+        }
+        (None, None, Some((target, ledger))) => {
+            crate::fast_model::name_diff_published::name_diff_published(
+                dbnum, target, &scope, &query, &ledger,
+            )
+        }
+        (None, None, None) => unreachable!("缺省入口一定先读了应用水位与台账"),
+    })
+    .await
+    .map_err(|error| {
+        ApiError::coded(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            format!("名称口径计算线程异常退出: {error}"),
+        )
+    })?
+    .map_err(unit_versions_error)?;
+    attach_same_name_elsewhere(&mut report).await;
+    Ok(Json(report))
+}
+
+async fn attach_same_name_elsewhere(report: &mut crate::fast_model::name_diff_source::NameDiffReport) {
+    use crate::data_interface::name_keyed_ledger::{MAX_NAMES_ELSEWHERE, same_name_elsewhere};
+    let mut names = crate::fast_model::name_diff_source::names_to_check_elsewhere(report);
+    if names.is_empty() {
+        return;
+    }
+    if names.len() > MAX_NAMES_ELSEWHERE {
+        report.warnings.push(format!(
+            "新增、删除的名称有 {} 个，只查了前 {MAX_NAMES_ELSEWHERE} 个在别的库里有没有同名",
+            names.len()
+        ));
+        names.truncate(MAX_NAMES_ELSEWHERE);
+    }
+    match same_name_elsewhere(&aios_core::SUL_DB, report.dbnum, &names).await {
+        Ok(found) => report.same_name_elsewhere = found,
+        Err(error) => report
+            .warnings
+            .push(format!("查不了别的库里的同名元素，本次不提示: {error:#}")),
+    }
 }
 
 /// GET /api/v1/dbnums — 映射 `dbnum_statuses`（spec §4.7）。
@@ -8225,11 +8520,13 @@ mod tests {
             full,
             DeleteRecordFilter {
                 zone_refnos: vec![RefU64((7997u64 << 32) | 5), RefU64((7997u64 << 32) | 6)],
+                zone_unassigned: false,
                 dbnum: Some(7997),
                 reason: Some(DeleteReason::Renamed),
                 since_sesno: Some(12),
                 from: None,
                 to: None,
+                superseded: None,
                 start: 40,
                 limit: 20,
             }
@@ -8314,6 +8611,206 @@ mod tests {
             "{}",
             empty_interval.message
         );
+    }
+
+    /// 「待删除节点」页签的两处查询串（spec §4.14 / §4.14.1，#94）：`unassigned=true` 落到
+    /// `zone_unassigned`、与 `zone_refno` 同给 → 400；树只收 `dbnum` / `reason`，`reason` 同一道校验。
+    #[test]
+    fn datacenter_delete_tree_and_unassigned_filters() {
+        use crate::data_interface::datacenter_delete_reader::{DeleteReason, DeleteRecordFilter};
+
+        let unassigned = datacenter_deletes_filter(&DatacenterDeletesReq {
+            unassigned: Some(true),
+            dbnum: Some(7997),
+            ..Default::default()
+        })
+        .expect("unassigned ok");
+        assert_eq!(
+            unassigned,
+            DeleteRecordFilter {
+                zone_unassigned: true,
+                dbnum: Some(7997),
+                ..Default::default()
+            }
+        );
+        let not_unassigned = datacenter_deletes_filter(&DatacenterDeletesReq {
+            unassigned: Some(false),
+            zone_refno: Some("7997/5".into()),
+            ..Default::default()
+        })
+        .expect("unassigned=false is the default");
+        assert!(!not_unassigned.zone_unassigned);
+
+        let both = datacenter_deletes_filter(&DatacenterDeletesReq {
+            unassigned: Some(true),
+            zone_refno: Some("7997/5".into()),
+            ..Default::default()
+        })
+        .expect_err("unassigned with zone_refno rejected");
+        assert_eq!(both.status, StatusCode::BAD_REQUEST);
+        assert!(both.message.contains("zone_refno"), "{}", both.message);
+
+        let tree = datacenter_delete_tree_filter(&DatacenterDeleteTreeReq {
+            dbnum: Some(7997),
+            reason: Some(" Deleted ".into()),
+            ..Default::default()
+        })
+        .expect("tree ok");
+        assert_eq!(
+            tree,
+            DeleteRecordFilter {
+                dbnum: Some(7997),
+                reason: Some(DeleteReason::Deleted),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            datacenter_delete_tree_filter(&DatacenterDeleteTreeReq::default()).expect("empty ok"),
+            DeleteRecordFilter::default()
+        );
+        let bad_reason = datacenter_delete_tree_filter(&DatacenterDeleteTreeReq {
+            reason: Some("dropped".into()),
+            ..Default::default()
+        })
+        .expect_err("bad reason rejected");
+        assert_eq!(bad_reason.code, "bad_request");
+
+        // 真的查询串走一遍 axum 提取器：身份三格 flatten 在旁边，布尔 / 整数格照样解得出。
+        let Query(page) = Query::<DatacenterDeletesReq>::try_from_uri(
+            &"http://local/api/v1/datacenter/deletes?project=P&unassigned=true&dbnum=7997&limit=200&superseded=false"
+                .parse()
+                .expect("uri"),
+        )
+        .expect("deletes query parses");
+        assert_eq!(
+            (page.unassigned, page.dbnum, page.limit, page.superseded),
+            (Some(true), Some(7997), Some(200), Some(false))
+        );
+        assert_eq!(
+            datacenter_deletes_filter(&page).expect("filter").superseded,
+            Some(false),
+            "superseded 原样进过滤条件（#138）"
+        );
+        assert_eq!(page.identity.project.as_deref(), Some("P"));
+        let Query(tree) = Query::<DatacenterDeleteTreeReq>::try_from_uri(
+            &"http://local/api/v1/datacenter/deletes/tree?dbnum=7997&reason=renamed"
+                .parse()
+                .expect("uri"),
+        )
+        .expect("tree query parses");
+        assert_eq!(
+            (tree.dbnum, tree.reason.as_deref()),
+            (Some(7997), Some("renamed"))
+        );
+    }
+
+    /// `GET /api/v1/name-diff` 的查询串（spec §4.17）：`refno` 可重复也可逗号分隔、两种写法都收；`a` / `b`
+    /// 只给一个、类别写错、缺 `dbnum` → 400；`rows=0` 只出单元汇总。
+    #[test]
+    fn name_diff_request_validates_the_query_string() {
+        use crate::fast_model::name_diff::Category;
+        use crate::fast_model::name_diff_source::UnchangedRows;
+
+        let uri = "http://local/api/v1/name-diff?project=P&dbnum=8000&a=787&b=788\
+                   &refno=24384/26600&refno=24384_26601,24384/26602&category=added,Modified\
+                   &unchanged=all&rows=0&limit=20&cursor=40";
+        let Query(req) =
+            Query::<NameDiffReq>::try_from_uri(&uri.parse().expect("uri")).expect("query parses");
+        let raw = uri.split_once('?').map(|(_, query)| query);
+        let request = name_diff_request(&req, raw).expect("valid request");
+        assert_eq!(request.dbnum, 8000);
+        assert_eq!(request.sessions, Some((787, 788)));
+        assert_eq!(
+            request
+                .scope
+                .iter()
+                .map(|refno| (refno.word0, refno.word1))
+                .collect::<Vec<_>>(),
+            vec![(24384, 26600), (24384, 26601), (24384, 26602)]
+        );
+        assert_eq!(
+            request.query.categories.iter().copied().collect::<Vec<_>>(),
+            vec![Category::Added, Category::Modified]
+        );
+        assert_eq!(request.query.unchanged, UnchangedRows::All);
+        assert!(!request.query.rows);
+        assert_eq!((request.query.limit, request.query.cursor), (Some(20), 40));
+
+        let default_entry = name_diff_request(
+            &NameDiffReq {
+                dbnum: Some(8000),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("no sessions = default entry");
+        assert_eq!((default_entry.sessions, default_entry.window), (None, None));
+        assert!(default_entry.query.rows);
+        assert_eq!(default_entry.query.unchanged, UnchangedRows::Renumbered);
+
+        let window = name_diff_request(
+            &NameDiffReq {
+                dbnum: Some(8000),
+                from: Some(788),
+                b: Some(790),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("from + b = batch window");
+        assert_eq!((window.sessions, window.window), (None, Some((788, 790))));
+        for bad in [
+            NameDiffReq {
+                dbnum: Some(8000),
+                a: Some(787),
+                from: Some(788),
+                b: Some(790),
+                ..Default::default()
+            },
+            NameDiffReq {
+                dbnum: Some(8000),
+                from: Some(788),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                name_diff_request(&bad, None).expect_err("a 与 from 同给、from 没带 b 都拒绝").status,
+                StatusCode::BAD_REQUEST
+            );
+        }
+
+        let reject = |req: NameDiffReq, raw: Option<&str>| {
+            name_diff_request(&req, raw).expect_err("rejected")
+        };
+        let missing_db = reject(NameDiffReq::default(), None);
+        assert_eq!(missing_db.status, StatusCode::BAD_REQUEST);
+        assert_eq!(missing_db.code, "bad_request");
+        let half_pair = reject(
+            NameDiffReq {
+                dbnum: Some(8000),
+                a: Some(1),
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(half_pair.status, StatusCode::BAD_REQUEST);
+        let bad_category = reject(
+            NameDiffReq {
+                dbnum: Some(8000),
+                category: Some("renamed".into()),
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(bad_category.message.contains("category"), "{}", bad_category.message);
+        let bad_refno = reject(
+            NameDiffReq {
+                dbnum: Some(8000),
+                ..Default::default()
+            },
+            Some("dbnum=8000&refno=nope"),
+        );
+        assert_eq!(bad_refno.code, "INVALID_REFNO");
     }
 
     fn roots(names: &[&str]) -> Vec<String> {

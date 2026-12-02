@@ -82,6 +82,7 @@ fn render_finalize_tail_write(
     end_sesno_time: Option<&str>,
     plan: &ModelUpdatePlan,
     window_statements: &[String],
+    tree_index_rows: Option<u64>,
 ) -> (FinalizeRender, MirrorDue) {
     let mut statements: Vec<String> = Vec::new();
     let (advance_sql, advance_due) =
@@ -95,6 +96,11 @@ fn render_finalize_tail_write(
         advance_due
     };
     statements.push(advance_sql);
+    if let Some(rows) = tree_index_rows {
+        statements.push(crate::data_interface::tree_idx::render_restore_state(
+            dbnum, rows,
+        ));
+    }
     (
         FinalizeRender {
             window_batches: render_window_statement_batches(window_statements),
@@ -111,8 +117,35 @@ pub(crate) fn render_finalize_tail(
     plan: &ModelUpdatePlan,
     window_statements: &[String],
 ) -> FinalizeRender {
-    let (render, due) =
-        render_finalize_tail_write(dbnum, end_sesno, end_sesno_time, plan, window_statements);
+    render_finalize_tail_with_index(
+        dbnum,
+        end_sesno,
+        end_sesno_time,
+        plan,
+        window_statements,
+        None,
+    )
+}
+
+/// 同 [`render_finalize_tail`]。`tree_index_rows` 是 `Some` 时（这一窗的层级索引已经随 `pe` 行改好，值是现有的
+/// 索引行数），尾事务在推进水位的那一句之后把索引的状态行写回到新水位（ADR-114 D9）：水位与「索引对到这个水位」
+/// 同一笔提交，任务一收尾读的人就能用索引。`None` 时不动状态行，它在任务开工时已经作废，由后台对账写回。
+pub(crate) fn render_finalize_tail_with_index(
+    dbnum: u32,
+    end_sesno: i32,
+    end_sesno_time: Option<&str>,
+    plan: &ModelUpdatePlan,
+    window_statements: &[String],
+    tree_index_rows: Option<u64>,
+) -> FinalizeRender {
+    let (render, due) = render_finalize_tail_write(
+        dbnum,
+        end_sesno,
+        end_sesno_time,
+        plan,
+        window_statements,
+        tree_index_rows,
+    );
     due.abandoned();
     render
 }
@@ -172,6 +205,9 @@ pub(crate) fn render_baseline_finalize(
 /// `plan.credential_advance`（ADR-056 P2-2 的未触根名单）在这里**不再有动作**（ADR-079）：
 /// 那些根到 T 仍有效，由任务收尾盖到 T 的 `model_sesno` 一并承诺；名单只进回执
 /// （`CredentialAdvanceReceipt::from_plan`）。
+///
+/// `tree_index_rows`：这一窗的层级索引已经随 `pe` 行改好时给现有的索引行数，尾事务一并写回索引的状态行
+/// （[`render_finalize_tail_with_index`]）；没有随手维护的窗口给 `None`。
 #[deny(unused_must_use)]
 pub async fn finalize_attempt(
     db: &Surreal<Any>,
@@ -180,9 +216,16 @@ pub async fn finalize_attempt(
     end_sesno_time: Option<&str>,
     plan: &ModelUpdatePlan,
     window_statements: &[String],
+    tree_index_rows: Option<u64>,
 ) -> anyhow::Result<()> {
-    let (render, due) =
-        render_finalize_tail_write(dbnum, end_sesno, end_sesno_time, plan, window_statements);
+    let (render, due) = render_finalize_tail_write(
+        dbnum,
+        end_sesno,
+        end_sesno_time,
+        plan,
+        window_statements,
+        tree_index_rows,
+    );
     for (index, batch) in render.window_batches.iter().enumerate() {
         let batch_result = db
             .query(batch)
@@ -327,6 +370,7 @@ mod tests {
             Some("2026-11-07T10:00:00+08:00"),
             &ModelUpdatePlan::default(),
             &window,
+            None,
         )
         .await
         .expect("finalize on the given library");

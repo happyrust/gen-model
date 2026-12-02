@@ -132,6 +132,7 @@ pub fn geometry_record_id(geometry_id: &GeometryId, source_refno: RefNo) -> Stri
 
 pub fn ensure_mesh_file(path: &Path, mesh: &PlantMesh) -> anyhow::Result<MeshWrite> {
     if path.exists() {
+        let _probe = crate::bench_probe::span("mesh.verify_existing");
         return match verify_mesh_file(path, mesh) {
             Ok(()) => Ok(MeshWrite::Reused),
             Err(mismatch) => repair_mesh_file(path, mesh, &mismatch),
@@ -141,13 +142,12 @@ pub fn ensure_mesh_file(path: &Path, mesh: &PlantMesh) -> anyhow::Result<MeshWri
     let parent = path.parent().context("mesh 路径没有父目录")?;
     std::fs::create_dir_all(parent)?;
     let temp = stage_mesh_file(parent, path, mesh)?;
-    // `rename` overwrites an existing destination on Windows, so it is not a
-    // create-if-absent primitive there. A same-directory hard-link publishes
-    // the fully closed inode atomically without replacing a concurrent winner;
-    // removing the private temp name leaves exactly the requested final file.
-    match std::fs::hard_link(&temp, path) {
-        Ok(()) => {
-            std::fs::remove_file(&temp)?;
+    let _publish_probe = crate::bench_probe::span("mesh.publish");
+    match publish_staged_file(&temp, path) {
+        Ok(published) => {
+            if published == Published::Linked {
+                std::fs::remove_file(&temp)?;
+            }
             // POSIX 下文件 fsync 不带上它的目录项：不刷目录，掉电后可能只剩一个
             // 「有内容但没有名字」的 inode。Windows 没有这一层。
             #[cfg(unix)]
@@ -172,6 +172,73 @@ pub fn ensure_mesh_file(path: &Path, mesh: &PlantMesh) -> anyhow::Result<MeshWri
     }
 }
 
+/// 把一个写好、刷过盘的临时文件发布成**同目录下**的正式名。目标已经存在就失败，不顶掉并发的胜者；
+/// 失败时临时文件原样留着，由调用方收。成功时回它是怎么挂上去的（[`Published`]）。
+///
+/// 要的是「不存在才建」：名字就是内容摘要，两个线程同时烘焙同一份网格是常事，后到的那个必须认先到的。
+/// 标准库的 `rename` 在 Windows 上会覆盖已有目标，所以这里不用它。
+///
+/// - **Windows：不覆盖的改名**（[`rename_without_replacing`]）。此前是同目录硬链接再删临时名，语义相同，但 NTFS
+///   上往同一个目录建硬链接是一个一个来的，16 条生成线程一起写时等于串行（2026-12-01 实测，16 线程各写 8 KB 的
+///   文件、每个都刷盘：硬链接每个文件 0.93 ms，与单线程一样快；不覆盖的改名 0.39 ms。AMS 7997 整库初始化里
+///   硬链接这一步累计 193 s，占生成线程总时间的三分之二）。改名被拒、而目标又确实不存在时（别的文件系统、
+///   临时文件被别的进程占着），退回硬链接那条老路，结果不会比原来差。
+/// - **其它平台：硬链接**，与原来相同；临时名由调用方接着删（[`Published::Linked`]）。
+fn publish_staged_file(temp: &Path, path: &Path) -> std::io::Result<Published> {
+    #[cfg(windows)]
+    match rename_without_replacing(temp, path) {
+        Ok(()) => return Ok(Published::Renamed),
+        Err(error) if path.exists() => return Err(error),
+        Err(error) => log::debug!(
+            "[mesh] 不覆盖的改名没成，退回硬链接发布 {}: {error}",
+            path.display()
+        ),
+    }
+    // 同目录硬链接把一个已经关闭、内容完整的文件原子地挂到正式名上，不替换已有目标；
+    // 调用方再删掉临时名，剩下的正好是要的那一个文件。
+    std::fs::hard_link(temp, path)?;
+    Ok(Published::Linked)
+}
+
+/// [`publish_staged_file`] 是用哪种办法把临时文件挂到正式名上的。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Published {
+    /// 改名：临时名已经不在了。
+    Renamed,
+    /// 硬链接：临时名还在，调用方接着删。
+    Linked,
+}
+
+/// 不覆盖的改名：`MoveFileExW` 不带 `MOVEFILE_REPLACE_EXISTING`，目标已存在时以 `ERROR_ALREADY_EXISTS` 失败。
+/// 同一个卷内的改名是原子的。
+#[cfg(windows)]
+fn rename_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+    /// 原生调用不像标准库那样替长路径补 `\\?\` 前缀，接近 `MAX_PATH` 的要自己补。
+    fn wide(path: &Path) -> std::io::Result<Vec<u16>> {
+        let absolute = std::path::absolute(path)?;
+        let text = absolute.as_os_str();
+        let mut wide = Vec::with_capacity(text.len() + 8);
+        if text.len() >= 240 && !text.to_string_lossy().starts_with(r"\\") {
+            wide.extend(r"\\?\".encode_utf16());
+        }
+        wide.extend(text.encode_wide());
+        wide.push(0);
+        Ok(wide)
+    }
+    let (from, to) = (wide(from)?, wide(to)?);
+    // SAFETY: 两个指针各指向一段以 NUL 结尾、在这次调用期间一直活着的 UTF-16 缓冲区；flags = 0。
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// 在目标同目录写一份校验过、刷过盘的临时文件，返回它的路径。
 fn stage_mesh_file(
     parent: &Path,
@@ -186,13 +253,19 @@ fn stage_mesh_file(
         std::process::id(),
         TEMP_MESH_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ));
-    let staged = mesh
-        .ser_to_file(&temp)
-        .and_then(|()| verify_mesh_file(&temp, mesh))
+    let write_probe = crate::bench_probe::span("mesh.stage_write");
+    let written = mesh.ser_to_file(&temp);
+    drop(write_probe);
+    let staged = written
+        .and_then(|()| {
+            let _probe = crate::bench_probe::span("mesh.stage_verify");
+            verify_mesh_file(&temp, mesh)
+        })
         // 校验过的是页缓存里的字节，不落盘等于没写：发布队列的 Result 帧 fsync 过、引用着
         // 这个 mesh id，掉电后帧还在而文件缺了半截，那条结果就只能作废重生成。所以先把临时
         // 文件本身刷下去，再发布到目标名上。
         .and_then(|()| {
+            let _probe = crate::bench_probe::span("mesh.stage_sync");
             std::fs::OpenOptions::new()
                 .write(true)
                 .open(&temp)?
@@ -520,9 +593,11 @@ pub fn ensure_lines_file(
     let parent = path.parent().context("lines 路径没有父目录")?;
     std::fs::create_dir_all(parent)?;
     let temp = stage_lines_file(parent, path, &expected_bytes)?;
-    match std::fs::hard_link(&temp, path) {
-        Ok(()) => {
-            std::fs::remove_file(&temp)?;
+    match publish_staged_file(&temp, path) {
+        Ok(published) => {
+            if published == Published::Linked {
+                std::fs::remove_file(&temp)?;
+            }
             #[cfg(unix)]
             std::fs::File::open(parent)?.sync_all()?;
             Ok(MeshWrite::Written)
@@ -773,6 +848,95 @@ mod tests {
                 .to_string_lossy()
                 .ends_with(".tmp")
         }));
+    }
+
+    /// 发布是「不存在才建」：目标已经在了就失败、不动它，临时文件留给调用方收；目标不在时临时名变成正式名。
+    /// Windows 上走不覆盖的改名，其它平台走硬链接，两条路同一个约定。
+    #[test]
+    fn publishing_a_staged_file_never_replaces_an_existing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("winner.mesh");
+        let temp = dir.path().join(".winner.mesh.1.0.tmp");
+
+        std::fs::write(&temp, b"first").unwrap();
+        let published = publish_staged_file(&temp, &target).unwrap();
+        // Windows 上是改名，临时名随之消失；别的平台是硬链接，临时名留给调用方删。
+        assert_eq!(
+            published,
+            if cfg!(windows) {
+                Published::Renamed
+            } else {
+                Published::Linked
+            }
+        );
+        assert_eq!(temp.exists(), published == Published::Linked);
+        assert_eq!(std::fs::read(&target).unwrap(), b"first");
+
+        let late = dir.path().join(".winner.mesh.1.1.tmp");
+        std::fs::write(&late, b"second").unwrap();
+        publish_staged_file(&late, &target).expect_err("目标已存在，发布必须失败");
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"first",
+            "先到的那一份原样留着"
+        );
+        assert_eq!(
+            std::fs::read(&late).unwrap(),
+            b"second",
+            "后到的临时文件没被动过，留给调用方删"
+        );
+    }
+
+    /// 许多线程同时烘焙：不同的网格各写各的、同一份网格只写一次，谁也不失败，目录里不留临时文件。
+    /// 这是生成线程的真实形状（一个库几千到上万个网格文件，十几条线程一起往同一个目录写）。
+    #[test]
+    fn many_threads_publishing_distinct_and_shared_meshes_all_succeed() {
+        const THREADS: usize = 16;
+        const DISTINCT: usize = 24;
+        let dir = tempfile::tempdir().unwrap();
+        let meshes = (0..DISTINCT)
+            .map(|index| {
+                let mut mesh = box_mesh();
+                mesh.vertices[0].x += index as f32;
+                mesh
+            })
+            .collect::<Vec<_>>();
+        let meshes = std::sync::Arc::new(meshes);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let handles = (0..THREADS)
+            .map(|_| {
+                let (barrier, meshes) = (barrier.clone(), meshes.clone());
+                let dir = dir.path().to_path_buf();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    meshes
+                        .iter()
+                        .map(|mesh| {
+                            let path = dir.join(format!("{}.mesh", baked_mesh_id(mesh)));
+                            ensure_mesh_file(&path, mesh).unwrap()
+                        })
+                        .filter(|outcome| *outcome == MeshWrite::Written)
+                        .count()
+                })
+            })
+            .collect::<Vec<_>>();
+        let written = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .sum::<usize>();
+        assert_eq!(written, DISTINCT, "每份网格恰好被写一次");
+        let mut names = dir
+            .path()
+            .read_dir()
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names.len(), DISTINCT, "目录里只有正式文件: {names:?}");
+        for mesh in meshes.iter() {
+            let path = dir.path().join(format!("{}.mesh", baked_mesh_id(mesh)));
+            verify_content_addressed_mesh(&path, &baked_mesh_id(mesh)).unwrap();
+        }
     }
 
     /// 名字就是内容：同名文件读不出、被截断、或换成了另一份合法网格，都原样重写回这一份，

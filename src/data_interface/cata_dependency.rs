@@ -1134,6 +1134,46 @@ pub async fn persist_for_design_subtree(
     Ok(report)
 }
 
+/// 同一批根合起来只办一次：各根子树名单上的 seed 取并集，闭包只解一遍、定位器只建一个、库只落一回。
+///
+/// 给一次交来好几根的调用方用（范围按需生成、任务的批量重生成）。没有数据窗口的那条路上
+/// [`persist_for_design_subtree`] 一个 seed 都不记，同一批里几千根指着的是同一套规格和元件，
+/// 逐根调就是把同一个闭包重解几千遍——7997 最大的 SITE 1541 根实测 45.6 s，占逐根生成那一段的四成半。
+/// 窗口记忆照旧认：本窗已经落过的 seed 不进这一次。写成功之后才记，失败由调用方退回逐根。
+pub async fn persist_for_design_subtrees(
+    project: &str,
+    design_dbnum: u32,
+    set: &std::sync::Arc<e3d_io::db_element::DbSet>,
+    visited_by_root: &[&[e3d_io::refno::RefNo]],
+) -> anyhow::Result<CataDependencyReport> {
+    let mut seeds = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    for visited in visited_by_root {
+        for refno in visited.iter() {
+            let refno = RefU64::from_two_nums(refno.word0, refno.word1);
+            // 相邻的根会走到同一批元素（共用的祖先、被引用的件），读过的不再读第二遍。
+            if !seen.insert(refno) {
+                continue;
+            }
+            if let Some(element) = crate::data_interface::e3d_collector::read_ele_data(set, refno)?
+            {
+                seeds.extend(seeds_from_attmap(element.att_map()));
+            }
+        }
+    }
+    let window = crate::data_interface::batch_worker::active_data_window();
+    let batch_fresh = unseen_seeds(window, &seeds);
+    if batch_fresh.is_empty() {
+        return Ok(CataDependencyReport {
+            seeds: seeds.len(),
+            ..Default::default()
+        });
+    }
+    let report = persist_cata_dependencies(project, design_dbnum, &batch_fresh).await?;
+    remember_seeds(window, &batch_fresh);
+    Ok(report)
+}
+
 /// 一个 CATA 库已入库的依赖行数（`/health` / 回执用）。
 pub async fn dependency_rows_of(dbnum: u32) -> anyhow::Result<Option<(u32, u64)>> {
     dependency_rows_of_on(&SUL_DB, dbnum).await

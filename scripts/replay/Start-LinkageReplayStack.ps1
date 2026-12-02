@@ -165,6 +165,11 @@ Write-Utf8NoBom (Join-Path $runDir 'DbOption.toml') (($derived -join "`n") + "`n
 
 # 一次性 rocksdb surreal：库目录在运行目录里，跑完就是废纸。
 $store = Join-Path $runDir 'store'
+# 关掉 WebSocket 响应的定时缓冲（显式已有值优先）。不关的话每次问库多等一个定时器周期，
+# Windows 上约 15.6 ms（docs/model-publish-queue.md「数据库响应延迟」）。
+if ([string]::IsNullOrEmpty($env:SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE)) {
+    $env:SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE = '0'
+}
 $surreal = Start-Process -FilePath $surrealExe -PassThru -WindowStyle Hidden `
     -ArgumentList @('start', '--user', 'root', '--pass', 'root', '--bind', "127.0.0.1:$SurrealPort", (Quote-Arg "rocksdb:$store")) `
     -RedirectStandardOutput (Join-Path $runDir 'surreal.log') -RedirectStandardError (Join-Path $runDir 'surreal.err')

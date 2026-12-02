@@ -1441,6 +1441,8 @@ impl DbnumState {
         Self::list_registered_on(&SUL_DB).await
     }
 
+    /// 同 [`Self::list_registered`]，读的是 `db`。层级索引的读侧一次要看全部设计库的水位
+    /// （[`super::tree_idx`]「为什么要全部设计库一起看」），逐库点读太碎。
     pub(crate) async fn list_registered_on(
         db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     ) -> anyhow::Result<Vec<DbnumState>> {
@@ -1624,8 +1626,12 @@ impl DbnumState {
     }
 
     /// 写者落库之后调：作废这一格，下一次读回填。对任何目标库都安全（见模块说明）。
+    ///
+    /// 同一个时刻也告诉层级索引的后台对账（[`super::tree_idx`]）：水位行被写过的库，索引可能要重新对。
+    /// 所有写水位行的人都经过这里，不用逐个写者去挂。
     pub fn invalidate_mirrored(dbnum: u32) {
         mirror::forget(dbnum);
+        super::tree_idx::note_watermark_written(dbnum);
     }
 
     /// `_on(db)` 写者共用的回填出口：测试/暂存连接不影响主库镜像，生产 `SUL_DB` 写成功

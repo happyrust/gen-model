@@ -64,7 +64,28 @@
 //!   另一个里面——借着读连接的读不派过闸的子任务，CPU 段里不读库——对库的压力是相加：几何那一侧的读写仍走
 //!   共享连接，冷读最多再添「读连接数」句。
 //!
-//! 再添第三个域之前先想清楚它为什么不能归进这两个；添了要在上面那条测试里记名。
+//! 再添一个域之前先想清楚它为什么不能归进已有的；添了要在上面那条测试里记名。
+//!
+//! # 第三个域：模型面删除的写道（2026-12-01，ADR-111）
+//!
+//! 一次大范围的删除（强制重新生成的先删、`DELETE /model/subtree`）要让库逐条删掉几十万行。库把同一条连接上的
+//! 请求放在一个任务里轮着跑，所以挤在共享连接上发，库那一头只用得上一个核：7997 最大的 SITE，1541 个根的墓碑
+//! 在共享连接上一笔一笔发 21 s，8 条连接各发各的 4.5 s（实测，删完各表剩下的行数相同）。
+//! [`configured_write_lanes`]（环境变量 [`WRITE_LANES_ENV`]）定另开几条写连接，`model_write_lanes` 只管连接本身。
+//!
+//! 它不归进前两个域：
+//!
+//! - 不是几何额度：一条写道罩的是「一笔删除事务从发出到提交」这段等库的时间，本进程这一侧不占核。
+//! - 不是读连接：读连接只读，借出去的读失败了可以退回共享连接重读，页面的冷读随时要用；写道上跑的是删除，
+//!   一批要占满全部写道几百毫秒到几秒，混在一起就是大删除把页面的读挤掉。两池各开各的连接。
+//! - 不与另两个相乘：写道上的语句不派过闸的子任务，也不借读连接；一次删除在库那一头最多同时占「写道数」个核。
+//!
+//! 写道没有借出额度（信号量）：一批语句由 `model_write_lanes` 一把互斥锁整批独占，一条写道同一时刻只发一句。
+//!
+//! 写道也读（2026-12-01）：模型面的删除与范围生成，开头有几步大批量的只读查询（展开 `pe` 子树、整块预读 `pe`、
+//! 找已删成员、筛级联删除的目标）。语句多的时候它们也分到写道上（`data_interface::helper::read_in_order`），
+//! 不借读连接——那几条留给页面的冷读，一次大删除不该把它们占住；写道在这几步里本来闲着。宽度还是写道数，
+//! 一批读几轮就放开，没有添新的域。
 
 use serde::Serialize;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -479,6 +500,35 @@ pub(crate) struct ReadLeasePermit {
     _permit: OwnedSemaphorePermit,
 }
 
+// ---- 第三个域：模型面删除的写道（模块文档末节） ----
+
+/// 模型面删除另开几条写连接。`0` = 不开（照旧在共享连接上一笔一笔发）。
+pub const WRITE_LANES_ENV: &str = "AIOS_MODEL_WRITE_LANES";
+
+/// 缺省的写道数。实测 1541 个根的墓碑：共享连接 21 s，4 条写道 6.5 s，8 条 4.5 s。删除进行时生成那一侧
+/// 在等它（先删后生成），库那一头的核是空着的，所以取 8。
+pub const DEFAULT_WRITE_LANES: usize = 8;
+
+/// 写道数的上限：认到这里为止，写得再大也按它开。
+pub const MAX_WRITE_LANES: usize = 16;
+
+/// 写道数的取值规则，与读连接数同一套：没设、空白、认不出的值 → 缺省；`0` → 不开；超过上限按上限。
+pub fn write_lanes_from(raw: Option<&str>) -> usize {
+    match raw.map(str::trim).filter(|raw| !raw.is_empty()) {
+        None => DEFAULT_WRITE_LANES,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(wanted) => wanted.min(MAX_WRITE_LANES),
+            Err(_) => DEFAULT_WRITE_LANES,
+        },
+    }
+}
+
+/// 本进程要开几条写道。进程启动后读一次。
+pub(crate) fn configured_write_lanes() -> usize {
+    static WANTED: OnceLock<usize> = OnceLock::new();
+    *WANTED.get_or_init(|| write_lanes_from(std::env::var(WRITE_LANES_ENV).ok().as_deref()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -648,10 +698,11 @@ mod tests {
         assert!(scanned >= 20, "扫描面塌了：只看到 {scanned} 个文件");
     }
 
-    /// 上面那条护栏只认得出「别的文件里有信号量 / 探测核数」。这一条补另一半：本模块里的并发域是**点名的两个**
-    /// ——几何额度（[`GeometryGate`]）与读连接的借出额度（[`ReadLeaseGate`]）——再添一个要在这里记名、在模块文档里
-    /// 说清它为什么不能归进已有的域，不然「宽度只在本模块定」就成了「信号量都堆到本模块来」。
-    /// 读连接池那一侧：额度与宽度都从本模块拿，它自己不读环境变量定宽度。
+    /// 上面那条护栏只认得出「别的文件里有信号量 / 探测核数」。这一条补另一半：本模块里的并发域是**点名的三个**
+    /// ——几何额度（[`GeometryGate`]）、读连接的借出额度（[`ReadLeaseGate`]）、模型面删除的写道数
+    /// （[`configured_write_lanes`]，没有信号量）——再添一个要在这里记名、在模块文档里说清它为什么不能归进已有的域，
+    /// 不然「宽度只在本模块定」就成了「信号量都堆到本模块来」。
+    /// 读连接池与写道那两侧：额度与宽度都从本模块拿，它们自己不读环境变量定宽度。
     #[test]
     fn the_width_domains_in_this_module_are_named() {
         let production = |source: &'static str| {
@@ -664,16 +715,17 @@ mod tests {
         assert_eq!(
             source.matches("Semaphore::new(").count(),
             2,
-            "本模块的并发域只有点名的两个"
+            "本模块带信号量的并发域只有点名的两个（写道没有信号量）"
         );
         assert!(source.contains("Semaphore::new(quota)"), "几何额度");
         assert!(source.contains("Semaphore::new(width)"), "读连接的借出额度");
         assert_eq!(
             source.matches("std::env::var(").count(),
-            1,
-            "本模块只直接读一个环境变量：读连接数（几何额度走 options）"
+            2,
+            "本模块只直接读两个环境变量：读连接数与写道数（几何额度走 options）"
         );
         assert!(source.contains("std::env::var(READ_CONNECTIONS_ENV)"));
+        assert!(source.contains("std::env::var(WRITE_LANES_ENV)"));
 
         let pool = production(include_str!("model_read_pool.rs"));
         assert!(
@@ -685,6 +737,34 @@ mod tests {
             !pool.contains("std::env::var("),
             "读连接池不自己读环境变量定宽度"
         );
+
+        let lanes = production(include_str!("model_write_lanes.rs"));
+        assert!(lanes.contains("configured_write_lanes"), "写道数从本模块拿");
+        assert!(
+            !lanes.contains("std::env::var(") && !lanes.contains("Semaphore::new("),
+            "写道不自己读环境变量定宽度，也不自己建信号量"
+        );
+    }
+
+    /// 写道数的取值规则（第三个域的宽度），与读连接数同一套。
+    #[test]
+    fn the_write_lane_count_defaults_to_eight_and_zero_switches_the_lanes_off() {
+        assert_eq!(write_lanes_from(None), DEFAULT_WRITE_LANES);
+        assert_eq!(write_lanes_from(Some("  ")), DEFAULT_WRITE_LANES);
+        assert_eq!(
+            write_lanes_from(Some("0")),
+            0,
+            "0 = 不开，照旧在共享连接上一笔一笔发"
+        );
+        assert_eq!(write_lanes_from(Some(" 4 ")), 4);
+        assert_eq!(
+            write_lanes_from(Some("999")),
+            MAX_WRITE_LANES,
+            "写得再大也只开到上限"
+        );
+        // 认不出的值不当成 0：写错了就悄悄关掉提速，比按缺省开更难发现。
+        assert_eq!(write_lanes_from(Some("eight")), DEFAULT_WRITE_LANES);
+        assert_eq!(DEFAULT_WRITE_LANES, 8);
     }
 
     /// 读连接数的取值规则（第二个域的宽度）。

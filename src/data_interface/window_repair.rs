@@ -234,6 +234,14 @@ pub async fn repair_committed_window(
     if let Some(warning) = report.warning(dbnum) {
         println!("{warning}");
     }
+    // 这里改 `pe` 行而水位不动，层级索引（`tree_idx`）靠水位看不出库变过：第一笔写之前先作废它的状态行，
+    // 读的人从此不用这个库的索引，服务下次起来时按 `pe` 行重对。
+    crate::surreal_retry::execute_surreal_checked(
+        &super::tree_idx::render_retire_state(dbnum),
+        "纠正窗口作废层级索引状态",
+    )
+    .await
+    .context("纠正窗口作废层级索引状态失败")?;
     for sql in &batches {
         super::pe_batch::execute_on(&aios_core::SUL_DB, sql).await?;
     }
