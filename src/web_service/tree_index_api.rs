@@ -60,7 +60,8 @@ async fn compare_subtree(root: RefU64) -> anyhow::Result<Value> {
     let by_index = tree_idx::subtree_on(&SUL_DB, root).await?;
     let index_ms = started.elapsed().as_millis() as u64;
     let started = Instant::now();
-    let by_edges = crate::data_interface::helper::collect_pe_subtree_refnos_from(
+    // 对拍的另一边必须是纯沿边走的那一版：平常取子树的入口自己会先问索引，拿它来比等于索引比索引。
+    let by_edges = crate::data_interface::helper::collect_pe_subtree_refnos_by_edges_from(
         &SUL_DB,
         &[RefnoEnum::from(root)],
     )
