@@ -7,7 +7,9 @@
 //   S4 切换时各 store 清掉属于旧目标的数据，在 onTargetSwitch() 登记的几个钩子里做，登记顺序在 boot.ts 里写明。
 import { defineStore } from 'pinia';
 import { computed, reactive, ref, shallowRef } from 'vue';
+import { collabUnwrap } from '../domain/collabPlan.js';
 import { hostOf } from '../domain/core.js';
+import { collabKeyOf } from '../domain/fleetTree.js';
 import {
   encodeSiteSharePayload, hasSitesCap, isLoopbackOriginOrHost, isSiteName, maskTokenPreview, normalizeServerBase, parseCurSites,
   parseSavedServers, parseSiteShareInput, planSiteShareMerge, rememberedSiteIn, sanitizeStrictShareOrigin, shownSites,
@@ -47,6 +49,17 @@ export interface SiteRow {
   ports?: { database: number; backend: number; rs_server: number; frontend: number } | null;
   version?: string;
   services?: { enabled: number; ok: number } | null;
+  /** 工程代号（原样，不改大小写）；读不到或没填是空串 */
+  code?: string;
+}
+
+/** GET /v1/collab/status 里侧栏关心的几项：有没有组网、组标识、同步是不是开着 */
+export interface SiteCollabState {
+  configured: boolean;
+  active: boolean;
+  group_id: string;
+  project_code: string;
+  location: string;
 }
 
 /** GET /v1/info 的答复，只列出页面用到的字段 */
@@ -202,10 +215,15 @@ export const useFleetStore = defineStore('fleet', () => {
   const agentInfo = shallowRef<AgentInfo | null>(null);
   /** 各台服务器探测到的状况，键是服务器地址（本页所在的那台是空串） */
   const fleetCache = ref<Record<string, SiteHealth>>({});
+  /** 各台服务器上的站点清单。本页所在的那台通常以 siteRows 为准，这里只放巡检顺带读到的 */
+  const sitesByBase = ref<Record<string, SiteRow[]>>({});
+  /** 各站点有没有组网，键是 collabKeyOf(服务器地址, 站点取值) */
+  const siteCollab = ref<Record<string, SiteCollabState>>({});
   /** 已保存的服务器，画下拉框和侧栏用；由 refreshSaved() 跟上浏览器里存的那份 */
   const savedServers = shallowRef<SavedServer[]>(loadSavedServers());
   let savedRaw = localStorage.getItem(SERVERS_KEY);
   let sitesSeq = 0;
+  let treeSeq = 0;
   let probing = false;
 
   function refreshSaved(): void {
@@ -391,9 +409,7 @@ export const useFleetStore = defineStore('fleet', () => {
     });
     if (!ok) return;
     localStorage.setItem(SERVERS_KEY, JSON.stringify(loadSavedServers().filter((x) => x.base !== base)));
-    const cache = { ...fleetCache.value };
-    delete cache[base];
-    fleetCache.value = cache;
+    forgetProbe(base);
     rememberSite(base, '');
     for (const h of removedHooks) if (h.forget) h.forget(base);
     if (activeBase.value === base) switchTarget('');
@@ -414,6 +430,61 @@ export const useFleetStore = defineStore('fleet', () => {
   function noteProbe(base: string, info: SiteHealth): void {
     fleetCache.value = { ...fleetCache.value, [base]: info };
   }
+
+  /** 跨服务器探测用的超时：读不到就按上一轮的结果画，不能把巡检拖住 */
+  function treeSignal(): AbortSignal | undefined {
+    const T = (globalThis as { AbortSignal?: { timeout?: (ms: number) => AbortSignal } }).AbortSignal;
+    return T && typeof T.timeout === 'function' ? T.timeout(4000) : undefined;
+  }
+
+  /**
+   * 侧栏的跨服务器站点清单和组网状态。本页所在的那台用已经读到的 siteRows；其余每台问一次 /v1/sites，
+   * 再给每个站点问一次 /v1/collab/status。读不到就留着上一轮的结果，由状态轮询那边把服务器画成离线。
+   */
+  async function probeFleetTree(): Promise<void> {
+    const seq = ++treeSeq;
+    const targets = [{ base: '', tok: localStorage.getItem(TOKEN_KEY) || '' }].concat(
+      loadSavedServers().filter((x) => x.base && x.base !== origin).map((x) => ({ base: x.base, tok: x.token || '' }))
+    );
+    const nextSites = { ...sitesByBase.value };
+    const nextCollab = { ...siteCollab.value };
+    await Promise.all(targets.map(async (t) => {
+      let rows: SiteRow[] | null = null;
+      if (!t.base) {
+        rows = siteRows.value;
+      } else {
+        try {
+          const res = await api('/v1/sites', { silentAuth: true, signal: treeSignal() }, { base: t.base, token: t.tok });
+          if (res && res.schema === 1 && Array.isArray(res.sites)) rows = res.sites as SiteRow[];
+        } catch (_) { /* 老代理没有站点清单，或者这台连不上：下面只问默认站点 */ }
+      }
+      if (seq !== treeSeq) return;
+      if (rows) nextSites[t.base] = rows;
+      const cached = fleetCache.value[t.base] || {};
+      const list: SiteRow[] = rows && rows.length ? rows : [{ name: cached.name || '', is_default: true, state: 'configured', dir: '', ports: null, version: '', services: null, code: '' }];
+      await Promise.all(list.map(async (row) => {
+        const key = row.is_default ? '' : String(row.name || '');
+        if (!row.is_default && !key) return;
+        if (row.state === 'missing') return;
+        try {
+          const res = await api('/v1/collab/status', { site: key, silentAuth: true, signal: treeSignal() }, { base: t.base, token: t.tok });
+          const data = collabUnwrap(res);
+          if (seq !== treeSeq) return;
+          nextCollab[collabKeyOf(t.base, key)] = {
+            configured: !!(data && data.configured),
+            active: !!(data && data.active),
+            group_id: String((data && data.group_id) || ''),
+            project_code: String((data && data.project_code) || ''),
+            location: String((data && data.location) || '')
+          };
+        } catch (_) { /* 没有协同配置、后端没起、或者这台连不上：留着上一轮的结果 */ }
+      }));
+    }));
+    if (seq !== treeSeq) return;
+    sitesByBase.value = nextSites;
+    siteCollab.value = nextCollab;
+  }
+
   async function probeAll(): Promise<void> {
     if (probing) return;
     probing = true;
@@ -445,6 +516,8 @@ export const useFleetStore = defineStore('fleet', () => {
           noteProbe(t.base, { name: keep, health: 'bad', word: '离线', full: '连不上' });
         }
       }));
+      // 站点清单和组网状态排在状态摘要后面：状态摘要先画出来，跨服务器的几次请求慢慢补
+      try { await probeFleetTree(); } catch (_) { /* 侧栏多出来的信息读不到不影响状态巡检 */ }
     } finally {
       probing = false;
     }
@@ -659,6 +732,14 @@ export const useFleetStore = defineStore('fleet', () => {
     const cache = { ...fleetCache.value };
     delete cache[base];
     fleetCache.value = cache;
+    const sites = { ...sitesByBase.value };
+    delete sites[base];
+    sitesByBase.value = sites;
+    const collab: Record<string, SiteCollabState> = {};
+    for (const [key, value] of Object.entries(siteCollab.value)) {
+      if (!key.startsWith(base + '\u0000')) collab[key] = value;
+    }
+    siteCollab.value = collab;
   }
   /** 连接框标题栏的「粘贴分享链接导入…」 */
   function switchManualToImport(): void {
@@ -1067,7 +1148,7 @@ export const useFleetStore = defineStore('fleet', () => {
 
   return {
     origin, pageHost,
-    token, activeBase, curSite, siteRows, epoch, agentInfo, fleetCache, savedServers,
+    token, activeBase, curSite, siteRows, epoch, agentInfo, fleetCache, sitesByBase, siteCollab, savedServers,
     sites, serverChoices, serverRows,
     loadSavedServers, refreshSaved, rememberedSite, rememberSite,
     getTokenForBase, getActiveToken, saveServerEntry, loginNameHint, signIn, takeTokenFromHash, takePendingImport,
