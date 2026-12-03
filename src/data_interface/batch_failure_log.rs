@@ -303,6 +303,9 @@ fn to_record(failure: &BatchFailure<'_>, now: DateTime<Local>) -> Value {
     // （上限 1）；必备数据库（Meta 相）的数据批次上限 3（ADR-110）。模型侧停下来的两种原因记到这里时就是停。
     let max_attempts = park_after_of(failure.phase, failure.park_cause);
     let parked = failure.streak.is_some_and(|streak| streak >= max_attempts);
+    let hex_context = failure.file_path.and_then(|fp| {
+        crate::web_service::db_hex::capture_failure_hex_context(fp, failure.reason)
+    });
     json!({
         "event": "batch_failure",
         "at": now.to_rfc3339(),
@@ -335,6 +338,7 @@ fn to_record(failure: &BatchFailure<'_>, now: DateTime<Local>) -> Value {
         "staging": failure.staging,
         "steps": failure.steps,
         "steps_dropped": failure.steps_dropped,
+        "hex_context": hex_context,
     })
 }
 
@@ -1048,5 +1052,78 @@ mod tests {
                 .any(|source| source.contains("queue-stalls-")),
             "{read}"
         );
+    }
+
+    #[test]
+    fn to_record_attaches_hex_context_when_file_is_readable() {
+        let dir = fixture("hex-ctx");
+        let db_file = dir.join("ams5100_0001");
+        let mut raw = vec![0u8; 4 * 2048];
+        raw[0x34..0x38].copy_from_slice(&512u32.to_be_bytes());
+        for b in &mut raw[2 * 2048..2 * 2048 + 16] {
+            *b = 0xFF;
+        }
+        fs::write(&db_file, &raw).expect("write db fixture");
+        let fp = db_file.to_string_lossy().into_owned();
+
+        let rec = to_record(
+            &BatchFailure {
+                task_id: "db-hex-1",
+                project: "AvevaMarineSample",
+                dbnum: 5100,
+                db_type: "DICT",
+                phase: "meta",
+                epoch_id: 1,
+                state: "failed",
+                window: (0, 27),
+                save_time: None,
+                file_path: Some(&fp),
+                died_at: Some("task_end"),
+                reason: "extent 1 page 2 is page type 4294967295, not a session page (type 3)",
+                reason_from: "result.batch.message",
+                warnings: &[],
+                streak: Some(1),
+                park_cause: None,
+                whole_library_run: None,
+                elapsed_ms: 10,
+                staging: &[],
+                steps: &[],
+                steps_dropped: 0,
+            },
+            Local::now(),
+        );
+        assert_eq!(rec["hex_context"]["page"], 2);
+        assert_eq!(rec["hex_context"]["offset_hex"], "0x00001000");
+        assert_eq!(rec["hex_context"]["page_type_hex"], "0xffffffff");
+
+        let no_file = to_record(
+            &BatchFailure {
+                task_id: "db-hex-2",
+                project: "AvevaMarineSample",
+                dbnum: 5100,
+                db_type: "DICT",
+                phase: "meta",
+                epoch_id: 1,
+                state: "failed",
+                window: (0, 27),
+                save_time: None,
+                file_path: None,
+                died_at: None,
+                reason: "boom",
+                reason_from: "result.batch.message",
+                warnings: &[],
+                streak: Some(1),
+                park_cause: None,
+                whole_library_run: None,
+                elapsed_ms: 10,
+                staging: &[],
+                steps: &[],
+                steps_dropped: 0,
+            },
+            Local::now(),
+        );
+        assert!(no_file["hex_context"].is_null());
+
+        fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

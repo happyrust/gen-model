@@ -321,9 +321,17 @@ async fn write_database_tombstone(
 /// 换一种提交次序。
 const TOMBSTONE_LANES_AT: usize = 8;
 
-/// 写道上落墓碑时一片几个根。一片在空间串行锁下一口气做完，片不能大：锁上还排着快照落盘、房间重算与
-/// 模型落库后的树收敛。64 根一片、8 条写道实测约 0.2 s。
-const TOMBSTONE_SLICE_ROOTS: usize = 64;
+/// 写道上落墓碑时一片最多多少个根。同层合并小根后每笔事务约 8–16 个根，128 根约 8–16 笔（1–2 轮），
+/// 单片攥空间串行锁仍约 0.1–0.2 s，同时把同步片栅栏数砍半。
+const TOMBSTONE_SLICE_ROOTS: usize = 128;
+
+/// 热路径（投影里能看到每个根下的记录数）：单个小根事务最多合几个根、最多覆盖多少条投影记录。
+const TOMBSTONE_TX_ROOTS: usize = 16;
+/// 冷启动（投影里尚无记录）：保守合批上限，避免把未知大根挤进同一笔大事务。
+const TOMBSTONE_COLD_TX_ROOTS: usize = 8;
+/// 超过该记录数的重根单独成笔并发，避免拖累同批小根或形成长尾。
+const TOMBSTONE_BIG_ROOT_RECORDS: usize = 150;
+const TOMBSTONE_TX_MAX_RECORDS: usize = 200;
 
 /// 一片一片并发落墓碑（ADR-111）：片内每个根一笔事务，由 `run_slice` 分到各条写道上同时跑。
 ///
@@ -360,7 +368,7 @@ where
 {
     // 分层的依据有两份：投影里这批记录的祖先链，和库里读来的节点自己的祖先链（`node_chains`）。
     // 进程刚起来时投影里还没有这片范围的记录，只有后一份。
-    let levels = tombstone_levels(
+    let mut levels = tombstone_levels(
         nodes,
         records
             .iter()
@@ -374,14 +382,93 @@ where
             .filter(|record| record.tube.is_some())
             .map(|record| (record.ancestors.as_slice(), record.source_refno)),
     );
-    write_tombstone_levels(&levels, &tubes, affected_roots, run_slice).await
+    let has_projection_counts = !records.is_empty();
+    let record_counts = if has_projection_counts {
+        let node_set: std::collections::HashSet<i64> =
+            nodes.iter().map(|node| packed_refno(*node)).collect();
+        let mut counts = std::collections::HashMap::<i64, usize>::with_capacity(nodes.len());
+        for record in records {
+            for &anc in &record.ancestors {
+                if node_set.contains(&anc) {
+                    *counts.entry(anc).or_default() += 1;
+                }
+            }
+        }
+        // LPT：同层按投影记录数降序排，避免多个重根扎堆在末尾切片拖长尾。
+        for level in &mut levels {
+            level.sort_by(|a, b| {
+                let ca = counts.get(&packed_refno(*a)).copied().unwrap_or(0);
+                let cb = counts.get(&packed_refno(*b)).copied().unwrap_or(0);
+                cb.cmp(&ca)
+            });
+        }
+        counts
+    } else {
+        std::collections::HashMap::new()
+    };
+    write_tombstone_levels(
+        &levels,
+        &tubes,
+        &record_counts,
+        has_projection_counts,
+        affected_roots,
+        run_slice,
+    )
+    .await
+}
+
+/// 按片内根大小打包成写事务批次：冷启动均分小批；有投影记录数时 LPT 降序、重根独跑、小根装箱合批。
+fn pack_tombstone_tx_batches(
+    slice: &[RefNo],
+    record_counts: &std::collections::HashMap<i64, usize>,
+    has_projection_counts: bool,
+) -> Vec<Vec<RefNo>> {
+    if slice.is_empty() {
+        return Vec::new();
+    }
+    if !has_projection_counts {
+        return slice
+            .chunks(TOMBSTONE_COLD_TX_ROOTS)
+            .map(|chunk| chunk.to_vec())
+            .collect();
+    }
+    let mut ordered = slice.to_vec();
+    ordered.sort_by(|a, b| {
+        let ca = record_counts.get(&packed_refno(*a)).copied().unwrap_or(0);
+        let cb = record_counts.get(&packed_refno(*b)).copied().unwrap_or(0);
+        cb.cmp(&ca)
+    });
+    let mut batches = Vec::new();
+    let mut cur = Vec::with_capacity(TOMBSTONE_TX_ROOTS);
+    let mut cur_records = 0usize;
+    for node in ordered {
+        let count = record_counts.get(&packed_refno(node)).copied().unwrap_or(0);
+        if count >= TOMBSTONE_BIG_ROOT_RECORDS {
+            batches.push(vec![node]);
+            continue;
+        }
+        if !cur.is_empty()
+            && (cur.len() >= TOMBSTONE_TX_ROOTS || cur_records + count > TOMBSTONE_TX_MAX_RECORDS)
+        {
+            batches.push(std::mem::take(&mut cur));
+            cur_records = 0;
+        }
+        cur.push(node);
+        cur_records += count;
+    }
+    if !cur.is_empty() {
+        batches.push(cur);
+    }
+    batches
 }
 
 /// [`write_tombstones_bracketed`] 的本体：一层一层落，层内 [`TOMBSTONE_SLICE_ROOTS`] 个节点一片，片不跨层。
-/// `tubes` 是每个节点（按打包编号）底下隐式管身所在的分支。
+/// 同片同层小根由 [`pack_tombstone_tx_batches`] 合并成多根事务后并发投递。
 async fn write_tombstone_levels<F, Fut>(
     levels: &[Vec<RefNo>],
     tubes: &std::collections::HashMap<i64, Vec<RefNo>>,
+    record_counts: &std::collections::HashMap<i64, usize>,
+    has_projection_counts: bool,
     affected_roots: &[RefNo],
     run_slice: F,
 ) -> anyhow::Result<()>
@@ -392,7 +479,6 @@ where
     let bump = crate::fast_model::aabb_tree::render_spatial_epoch_bump();
     let started = std::time::Instant::now();
     let total = levels.iter().map(Vec::len).sum::<usize>();
-    let no_tubes = Vec::new();
     let mut done = 0;
     for level in levels {
         for slice in level.chunks(TOMBSTONE_SLICE_ROOTS) {
@@ -401,13 +487,25 @@ where
             let _serial = crate::fast_model::spatial_state::lock_spatial_serial().await;
             let _probe = crate::bench_probe::span("remove.tombstone.slice");
             run_slice(vec![bump.clone()]).await?;
-            let tombstones = slice
-                .iter()
-                .map(|node| {
-                    crate::fast_model::model_db_adapter::render_bracketed_scope_deletion(
-                        *node,
+            let tx_batches = pack_tombstone_tx_batches(slice, record_counts, has_projection_counts);
+            let tombstones = tx_batches
+                .into_iter()
+                .map(|batch_roots| {
+                    let mut batch_tubes = Vec::new();
+                    let mut seen_tubes = std::collections::HashSet::new();
+                    for node in &batch_roots {
+                        if let Some(list) = tubes.get(&packed_refno(*node)) {
+                            for &branch in list {
+                                if seen_tubes.insert(branch) {
+                                    batch_tubes.push(branch);
+                                }
+                            }
+                        }
+                    }
+                    crate::fast_model::model_db_adapter::render_bracketed_roots_deletion(
+                        &batch_roots,
                         affected_roots,
-                        tubes.get(&packed_refno(*node)).unwrap_or(&no_tubes),
+                        &batch_tubes,
                     )
                 })
                 .collect::<Vec<_>>();
@@ -859,7 +957,8 @@ mod tests {
         assert_eq!(branches[&packed(20)], vec![node(71), node(74)]);
     }
 
-    /// 一层落完再落下一层，片不跨层：先落的一层 2 个节点、后落的一层 66 个，一共三片（2 / 64 / 2），每片前后各递增一次。
+    /// 一层落完再落下一层，片不跨层：先落的一层 2 个节点、后落的一层 `TOMBSTONE_SLICE_ROOTS + 2` 个，
+    /// 一共三片，同片小根按上限合批成多根事务，每片前后各递增一次。
     #[tokio::test]
     async fn tombstone_slices_follow_the_levels_and_never_span_two() {
         let db = mem_db().await;
@@ -872,6 +971,8 @@ mod tests {
         write_tombstone_levels(
             &[outer.clone(), inner.clone()],
             &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            false,
             &[],
             |statements| {
                 if statements[0].starts_with("BEGIN TRANSACTION;") {
@@ -885,18 +986,19 @@ mod tests {
         let batches = batches.into_inner().unwrap();
         assert_eq!(
             batches.iter().map(Vec::len).collect::<Vec<_>>(),
-            vec![2, TOMBSTONE_SLICE_ROOTS, 2]
+            vec![
+                1,
+                TOMBSTONE_SLICE_ROOTS.div_ceil(TOMBSTONE_COLD_TX_ROOTS),
+                1
+            ]
         );
         let owner = |node: &RefNo| format!("'{}_{}'", node.word0, node.word1);
         assert!(
-            outer
-                .iter()
-                .zip(&batches[0])
-                .all(|(node, sql)| sql.contains(&owner(node))),
-            "第一片是先落的那一层的两个节点"
+            outer.iter().all(|node| batches[0][0].contains(&owner(node))),
+            "第一片合并了外层两个节点"
         );
         assert!(batches[1][0].contains(&owner(&inner[0])));
-        assert!(batches[2][1].contains(&owner(inner.last().unwrap())));
+        assert!(batches[2][0].contains(&owner(inner.last().unwrap())));
         let mut response = db
             .query("SELECT VALUE `value` FROM ONLY spatial_epoch:current;")
             .await
@@ -908,6 +1010,31 @@ mod tests {
             Some(6),
             "三片，每片前后各递增一次"
         );
+    }
+
+    #[test]
+    fn pack_tombstone_tx_batches_isolates_large_roots_orders_lpt_and_packs_small_roots() {
+        let n = |id: u32| RefNo::new(7997, id);
+        let cold: Vec<RefNo> = (1..=10).map(n).collect();
+        let cold_batches = pack_tombstone_tx_batches(&cold, &std::collections::HashMap::new(), false);
+        assert_eq!(
+            cold_batches.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![TOMBSTONE_COLD_TX_ROOTS, 2]
+        );
+
+        let r_small_a = n(1);
+        let r_mid = n(2);
+        let r_big = n(3);
+        let r_small_b = n(4);
+        let mut counts = std::collections::HashMap::new();
+        counts.insert(packed_refno(r_small_a), 20);
+        counts.insert(packed_refno(r_mid), 110);
+        counts.insert(packed_refno(r_big), TOMBSTONE_BIG_ROOT_RECORDS + 50);
+        counts.insert(packed_refno(r_small_b), 100);
+        let warm = pack_tombstone_tx_batches(&[r_small_a, r_mid, r_big, r_small_b], &counts, true);
+        assert_eq!(warm[0], vec![r_big], "重根须排最前并独跑");
+        assert_eq!(warm[1], vec![r_mid], "110 + 100 超过软上限 200 时拆开");
+        assert_eq!(warm[2], vec![r_small_b, r_small_a], "降序装箱合并小根");
     }
 
     /// 片内出错：后递增照样补上，然后才上抛——调用方据此改在共享连接上从头逐根写。
@@ -956,10 +1083,10 @@ mod tests {
             .expect("write_tombstones_bracketed ends")
             .0;
         let levels_at = bracketed
-            .find("let levels = tombstone_levels(")
+            .find("let mut levels = tombstone_levels(")
             .expect("先分层");
         let write_at = bracketed
-            .find("write_tombstone_levels(&levels, &tubes, affected_roots, run_slice).await")
+            .find("write_tombstone_levels(")
             .expect("再一层一层落");
         assert!(levels_at < write_at, "{bracketed}");
         let body = source
@@ -981,7 +1108,7 @@ mod tests {
             .find("run_slice(vec![bump.clone()]).await?;")
             .expect("先递增，提交不了就不开这一片");
         let render_at = body
-            .find("render_bracketed_scope_deletion(")
+            .find("render_bracketed_roots_deletion(")
             .expect("片内的事务不带递增");
         let lanes_at = body.find("run_slice(tombstones).await").expect("片内并发");
         let after_at = body

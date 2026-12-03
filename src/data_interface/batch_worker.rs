@@ -1234,18 +1234,18 @@ async fn note_batch_failure(
             crate::data_interface::essential_data::note_failed(dbnum, streak);
             format!(
                 "dbnum={dbnum} 数据批次失败已记入失败日志（同右端第 {streak} 次，右端 {end_sesno} 未前进，上限 {park_after}）：\
-                 必备数据库，{}还会自动重试 {} 次；账本见 /health 的 batch_failures",
+                 必备数据库，{}还会自动重试 {} 次；原因：{reason}；账本见 /health 的 batch_failures 或 logs/batch-failures-*.jsonl",
                 wait.map_or(String::new(), |wait| format!("{} 秒后自动重试，", wait.as_secs())),
                 park_after - streak
             )
         }
         ParkCause::DataBatch => format!(
             "dbnum={dbnum} 数据批次失败已记入失败日志（同右端第 {streak} 次，右端 {end_sesno} 未前进，上限 {park_after}），\
-             重扫不再自动重跑该库；保存新会话或人工执行即恢复，账本见 /health 的 batch_failures"
+             重扫不再自动重跑该库；保存新会话或人工执行即恢复；原因：{reason}；账本见 /health 的 batch_failures 或 logs/batch-failures-*.jsonl"
         ),
         ParkCause::ModelOnly | ParkCause::WholeLibraryRetryLimit => format!(
             "dbnum={dbnum} 模型任务失败已记入失败日志（原因 {}，同右端第 {streak} 次，右端 {end_sesno} 未前进），\
-             重扫不再自动重跑该库；解除：{}；账本见 /health 的 batch_failures",
+             重扫不再自动重跑该库；原因：{reason}；解除：{}；账本见 /health 的 batch_failures",
             cause.as_str(),
             cause.unblock().join("；")
         ),
@@ -1253,6 +1253,35 @@ async fn note_batch_failure(
     log::error!("{message}");
     eprintln!("{message}");
     streak
+}
+
+/// 必备数据（Meta 相）达到停跑上限后只跳过并记录日志，不挂阶段阻断（不卡住后续 Design、库版本记录与部署）；
+/// 仍在自动重试期内的 Meta 库或非 Meta 库照常挂 `mark_failed`。
+fn record_failure_barrier(
+    epoch_id: u64,
+    park_cause: ParkCause,
+    streak: u32,
+    blocker: crate::data_interface::initialization_phase::PhaseBlocker,
+) {
+    let coordinator = crate::data_interface::initialization_phase::InitializationCoordinator::global();
+    if blocker.phase == crate::data_interface::initialization_phase::DataPhase::Meta
+        && park_cause == ParkCause::DataBatch
+        && streak >= data_batch_park_after(crate::data_interface::initialization_phase::DataPhase::Meta)
+    {
+        if let Some(dbnum) = blocker.dbnum {
+            coordinator.lift_scoped_blockers(epoch_id, dbnum);
+        }
+        let skip_msg = format!(
+            "dbnum={} 必备数据批次已连续失败 {streak} 次，已跳过并记录日志（不阻断后续阶段与部署）；\
+             原因：{}（完整记录见 logs/batch-failures-*.jsonl 与 /api/v1/batch-failures）",
+            blocker.dbnum.unwrap_or(0),
+            blocker.message
+        );
+        log::error!("{skip_msg}");
+        eprintln!("{skip_msg}");
+    } else {
+        coordinator.mark_failed(epoch_id, blocker);
+    }
 }
 
 struct WorkerLiveGuard;
@@ -1685,15 +1714,13 @@ async fn run_one_batch_isolated(
     // `reason_ref` 留空：`batch_failure_log::record` 在 `run_one_batch` 的尾巴上，
     // panic 展开时它没跑到，`logs/batch-failures-*.jsonl` 里没有这个 task。指向
     // 一条不存在的记录，比不给更费人时间——原因就在 message 里。
-    crate::data_interface::initialization_phase::InitializationCoordinator::global().mark_failed(
-        epoch_id,
-        data_batch_failure_blocker(phase, dbnum, &project, &task_id, message.clone()),
-    );
+    let blocker = data_batch_failure_blocker(phase, dbnum, &project, &task_id, message.clone());
     // panic = 数据窗口没收口，与普通 Failed 记同一本连败账（park 判定见
     // `BatchFailureLedger`）。右端用入队快照——冻结重扫后的真值这里已经拿不到，
     // 偏小只会让「新会话解 park」更容易成立，方向保守。原因按任务种类记（`ModelOnly` 的解除路与数据批次不同）。
     let (_, park_cause) = capped_booking(DataFailureBooking::Record, intent, None);
-    note_batch_failure(dbnum, end_sesno, &message, park_cause, phase).await;
+    let streak = note_batch_failure(dbnum, end_sesno, &message, park_cause, phase).await;
+    record_failure_barrier(epoch_id, park_cause, streak, blocker);
     scheduler.finish(dbnum);
     registry.finish(
         &task_id,
@@ -2026,28 +2053,24 @@ async fn run_one_batch(
             };
             // `reason_ref` 指向本函数尾巴上那条 `batch_failure` 记录——两者同一个
             // task_id，且这个分支的条件是 `record` 那个分支的子集，不会指空。
-            crate::data_interface::initialization_phase::InitializationCoordinator::global()
-                .mark_failed(
-                    job.epoch_id,
-                    data_batch_failure_blocker(
-                        job.phase,
-                        job.dbnum,
-                        &job.project,
-                        &task_id,
-                        message.clone(),
-                    )
-                    .with_failure_record(task_id.clone()),
-                );
-            failure_streak = Some(
-                note_batch_failure(
-                    job.dbnum,
-                    observed_end_sesno,
-                    &message,
-                    park_cause,
-                    job.phase,
-                )
-                .await,
-            );
+            let blocker = data_batch_failure_blocker(
+                job.phase,
+                job.dbnum,
+                &job.project,
+                &task_id,
+                message.clone(),
+            )
+            .with_failure_record(task_id.clone());
+            let streak = note_batch_failure(
+                job.dbnum,
+                observed_end_sesno,
+                &message,
+                park_cause,
+                job.phase,
+            )
+            .await;
+            record_failure_barrier(job.epoch_id, park_cause, streak, blocker);
+            failure_streak = Some(streak);
         }
         DataFailureBooking::Untouched => {
             // `ModelOnly` 败在还会重试的根上（GitHub #72 / ADR-090 D1）：数据批次连败账原样不动，退避到期由

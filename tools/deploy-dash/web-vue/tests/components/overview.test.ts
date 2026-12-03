@@ -11,6 +11,8 @@ import AppPopover from '../../src/components/common/AppPopover.vue';
 import HeroStatusRow from '../../src/components/layout/HeroStatusRow.vue';
 import JobBanner from '../../src/components/layout/JobBanner.vue';
 import FailListPop from '../../src/components/pops/FailListPop.vue';
+import EssentialDetailPop from '../../src/components/pops/EssentialDetailPop.vue';
+import BinaryHexModal from '../../src/modals/BinaryHexModal.vue';
 import ServiceRowMenu from '../../src/components/pops/ServiceRowMenu.vue';
 import { upgradeOffWhy } from '../../src/domain/servers.js';
 import { useFleetStore } from '../../src/stores/fleetStore';
@@ -854,15 +856,33 @@ describe('结论栏', () => {
     expect([loading.html.includes('class="spin"'), loading.text, loading.text.includes('正常')].join(' | ')).toBe('true | 必备数据入库中 3/17 | false');
 
     const longWhy = 'DICT 5100：连着 3 次读不出：文件头读不出（文件被占用、截断或损坏）；另有 16 个库排着入不了库';
-    const failed = stateOf({ status: 'degraded', essential_verdict: 'failed', essential_reason: longWhy, essential_counts: { total: 17, reached: 0, failed: 1, behind: 0 } });
+    const wFailed = show(ServicesCard, (s) => seed(s.status, { services: svcs(), backend: { status: 'degraded', essential_verdict: 'failed', essential_reason: longWhy, essential_counts: { total: 17, reached: 0, failed: 1, behind: 0 } } })).w;
+    const failedCell = wFailed.find('tr[data-svc="backend"] td.col-state .st');
+    const failed = {
+      html: failedCell.html(),
+      text: failedCell.text(),
+      tip: failedCell.attributes('data-tip') || '',
+      dbText: wFailed.find('tr[data-svc="database"] td.col-state .st').text()
+    };
     expect([
-      failed.html.includes('st-pill bad'),
-      failed.text.includes('必备数据没入库'),
+      failed.html.includes('st-pill warn'),
+      failed.text.includes('必备数据部分跳过'),
       failed.text.includes(longWhy.slice(0, 36) + '…'),
       failed.tip.includes(longWhy) && failed.tip.includes('重新初始化'),
       failed.text.includes('正常'),
       failed.dbText
     ].join(' | ')).toBe('true | true | true | true | false | 正常');
+
+    // 点击「查看详情」打开 EssentialDetailPop，展示未被截断的完整错误信息与日志路径
+    await wFailed.find('tr[data-svc="backend"] button[data-act="essential-detail"]').trigger('click');
+    const detailPop = show(EssentialDetailPop, (s) => seed(s.status, {
+      services: svcs(),
+      backend: { status: 'ok', essential_verdict: 'failed', essential_reason: longWhy, essential_counts: { total: 17, reached: 16, failed: 1, behind: 0 } },
+      jobs_summary: { failures_24h: [{ at: '2026-12-03T11:25:57+08:00', dbnum: 6891, message: '详细解析报错：file truncated at byte 1024' }] }
+    })).w;
+    expect(detailPop.find('.ess-detail-msg').text()).toBe(longWhy);
+    expect(detailPop.text()).toContain('logs/batch-failures-*.jsonl');
+    expect(detailPop.text()).toContain('详细解析报错：file truncated at byte 1024');
 
     const legacy = stateOf({ status: 'ok' });
     const offMode = stateOf({ status: 'ok', essential_verdict: 'off' });
@@ -881,6 +901,111 @@ describe('结论栏', () => {
     });
     const banner = [w.find('#hero-title').text(), cls(w, '#hero-problem'), w.find('#hero-problem').text(), w.find('#hero-fix-btn').text(), hidden(w, '#hero-more')].join(' | ');
     await w.find('#hero-fix-btn').trigger('click');
-    expect(banner + ' # ' + ui.curView).toBe('部分异常 | hero-problem bad | 必备数据没有全部入库 · DICT 5100：文件被占用 | 去项目管理 | true # project');
+    expect(banner + ' # ' + ui.curView).toBe('部分异常 | hero-problem warn | 必备数据部分入库失败（已跳过） · DICT 5100：文件被占用 | 去项目管理 | true # project');
+  });
+
+  it('binary hex modal: open from EssentialDetailPop, jump header, photo mode, copy report, and 401 prompt', async () => {
+    const flush = async () => {
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+      await nextTick();
+    };
+    const requests: string[] = [];
+    const mockDump = (page: number) => ({
+      schema: 1,
+      agent_version: '0.5.1',
+      state: 'ok',
+      reason: '',
+      dbnum: 5100,
+      file_name: 'ams5100_0001',
+      file_path: 'd:/e3d/ams5100_0001',
+      file_size: 172032,
+      extent: 1,
+      page,
+      page_count: 84,
+      page_size_words: 512,
+      page_size_bytes: 2048,
+      page_size_assumed: false,
+      offset: page * 2048,
+      offset_hex: '0x' + (page * 2048).toString(16).padStart(8, '0'),
+      requested_length: 512,
+      actual_length: 512,
+      truncated: true,
+      page_type_be: page === 47 ? 0xffffffff : 1,
+      page_type_hex: page === 47 ? '0xffffffff' : '0x00000001',
+      first_words_be: ['0xffffffff', '0xffffffff', '0xffffffff', '0xffffffff'],
+      slice_sha256: 'abc123',
+      auto_located_from: 'extent 1 page 47',
+      error_reason: 'extent 1 page 47 is page type 4294967295',
+      lines: [
+        {
+          offset: page * 2048,
+          offset_hex: (page * 2048).toString(16).padStart(8, '0'),
+          hex: page === 47 ? 'ff ff ff ff  ff ff ff ff  ff ff ff ff  ff ff ff ff' : '00 00 00 01  00 00 00 02  00 00 00 03  00 00 00 04',
+          ascii: '................',
+        },
+      ],
+      text: `=== E3D Binary Hex Diagnostic ===\npage=${page}`,
+    });
+    let nextStatus = 200;
+    vi.stubGlobal('fetch', async (url: string) => {
+      requests.push(url);
+      if (nextStatus === 401) {
+        return new Response(JSON.stringify({ error: 'unauthorized', message: '需要登录' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      const pMatch = /[?&]page=(\d+)/.exec(url);
+      const page = pMatch ? Number(pMatch[1]) : 47;
+      return new Response(JSON.stringify(mockDump(page)), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const ui = useUiStore();
+    const status = useStatusStore();
+    seed(status, {
+      services: [{ name: 'backend', title: '后端', enabled: true, state: 'ok', port: 3002, pid: 1 }],
+      backend: { status: 'ok', essential_verdict: 'failed', essential_reason: 'DICT 5100：入库失败 3 次' },
+      jobs_summary: { failures_24h: [{ at: '2026-12-03T13:09:14+08:00', dbnum: 5100, message: 'extent 1 page 47 is page type 4294967295' }] }
+    });
+
+    const popW = mount(EssentialDetailPop, { global: { plugins: [pinia] } });
+    const modalW = mount(BinaryHexModal, { global: { plugins: [pinia] } });
+    mounted.push(popW, modalW);
+
+    await popW.find('button[data-act="open-essential-hex"]').trigger('click');
+    await flush();
+
+    expect(ui.isModalOpen('binary-hex-modal')).toBe(true);
+    expect(requests.some((u) => u.includes('/v1/db-hex?dbnum=5100'))).toBe(true);
+    expect(modalW.find('.hex-pre').text()).toContain('00017800  ff ff ff ff');
+
+    // Toggle photo mode
+    await modalW.find('button[data-act="hex-photo-mode"]').trigger('click');
+    expect(modalW.find('#hex-capture-card').classes()).toContain('is-photo');
+
+    // Jump to Page 0 header
+    await modalW.find('button[data-act="hex-jump-header"]').trigger('click');
+    await flush();
+    expect(requests.some((u) => u.includes('page=0'))).toBe(true);
+    expect(modalW.find('.hex-pre').text()).toContain('00000000  00 00 00 01');
+
+    // Copy full report
+    await modalW.find('button[data-act="hex-copy-report"]').trigger('click');
+    await flush();
+    expect(writeText).toHaveBeenCalledWith('=== E3D Binary Hex Diagnostic ===\npage=0');
+
+    // 401 shows inline login prompt
+    nextStatus = 401;
+    await modalW.find('button[data-act="hex-jump-auto"]').trigger('click');
+    await flush();
+    expect(modalW.find('button[data-act="hex-login"]').exists()).toBe(true);
   });
 });

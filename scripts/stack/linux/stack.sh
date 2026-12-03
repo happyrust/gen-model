@@ -645,6 +645,13 @@ http {
     sendfile        on;
     keepalive_timeout  65;
 
+    gzip on;
+    gzip_vary on;
+    gzip_proxied any;
+    gzip_comp_level 5;
+    gzip_min_length 1000;
+    gzip_types text/plain text/css application/json application/javascript text/xml application/xml application/xml+rss text/javascript application/wasm application/octet-stream;
+
     # 后端（aios-database）：和前端在同一台机器上
     upstream stack_backend {
         server 127.0.0.1:{{BACKEND_PORT}};
@@ -701,6 +708,7 @@ http {
             proxy_read_timeout 600s;
             proxy_send_timeout 600s;
             proxy_buffering off;
+            client_body_buffer_size 128k;
             client_max_body_size 200m;
         }
 

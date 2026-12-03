@@ -156,6 +156,22 @@ pub fn render_root_clear(root: RefNo) -> String {
     )
 }
 
+/// 批量清掉多根名下的 `pe_ptset` 旧行：单根与无根保持原有渲染，多根合并为一次 `WHERE root IN [...]`。
+pub fn render_roots_clear(roots: &[RefNo]) -> String {
+    match roots {
+        [] => String::new(),
+        [root] => render_root_clear(*root),
+        many => {
+            let root_keys = many
+                .iter()
+                .map(|root| format!("pe:⟨{}⟩", refno_key(*root)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("DELETE (SELECT VALUE id FROM {TABLE} WHERE root IN [{root_keys}]);\n")
+        }
+    }
+}
+
 /// 一根的全部行，每件一条 `UPSERT`（幂等：同一根重发、spool 重放都是同一份内容覆盖）。空表渲成空串。
 pub fn render_rows(sesno: u32, sets: &[ProjectedPointSet]) -> String {
     let mut out = String::new();
@@ -377,6 +393,16 @@ mod tests {
             "DELETE (SELECT VALUE id FROM pe_ptset WHERE root = pe:⟨24384_2860⟩);\n"
         );
         assert!(!sql.starts_with("DELETE pe_ptset WHERE"));
+        assert!(render_roots_clear(&[]).is_empty());
+        assert_eq!(
+            render_roots_clear(&[RefNo::new(24384, 2860)]),
+            sql,
+            "单根须保持完全一致"
+        );
+        assert_eq!(
+            render_roots_clear(&[RefNo::new(24384, 2860), RefNo::new(24384, 2861)]),
+            "DELETE (SELECT VALUE id FROM pe_ptset WHERE root IN [pe:⟨24384_2860⟩, pe:⟨24384_2861⟩]);\n"
+        );
     }
 
     /// 文本一律走 `sql_string`：带引号的 reason 不会把语句截断。

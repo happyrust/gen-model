@@ -1734,8 +1734,8 @@ async fn wait_for_essential_data() -> &'static str {
                     );
                 } else {
                     let msg = format!(
-                        "必备数据库没有全部入库（等了 {} 秒）：{reason}。启动继续；/health 的 blocking_conditions 记 \
-                         essential_data、status 为 degraded。修好原因后在部署面板「项目管理」页点重新初始化，或重启后端",
+                        "必备数据库没有全部入库（等了 {} 秒）：{reason}。已跳过失败项并记录日志，不阻断后续阶段与部署；\
+                         完整错误见 /api/v1/batch-failures 与 logs/batch-failures-*.jsonl，修好原因后可在部署面板「项目管理」页点重新初始化",
                         waited.as_secs()
                     );
                     log::error!("{msg}");

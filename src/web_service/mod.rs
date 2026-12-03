@@ -7,6 +7,8 @@
 //! - 任务进度经 WebSocket 广播，任务记录仅内存保留（durable 语义由水位 + pending 表承担）。
 
 pub mod events;
+/// 失败或异常数据库的原始二进制 Hex 诊断端点（`/api/v1/db-hex`）。
+pub mod db_hex;
 /// 分组写侧（GPWL / GPSET / GPITEM）：`/api/v1/group/write`。
 mod group_write;
 pub(crate) mod handlers;
@@ -53,6 +55,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
+use tower_http::compression::CompressionLayer;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::ServeDir;
 use tower_http::trace::TraceLayer;
@@ -931,6 +934,7 @@ async fn serve_with_ready(
         // 面板靠它们回答「上一次为什么失败」。分界就是名字：`batch-failures`
         // 只给同名那一族（失败 + park），`error-log` 把队列停滞也并进同一条线。
         .route("/api/v1/batch-failures", get(handlers::batch_failures))
+        .route("/api/v1/db-hex", get(db_hex::db_hex))
         .route("/api/v1/error-log", get(handlers::error_log))
         .route("/api/v1/queue", get(handlers::queue_snapshot))
         .route("/api/v1/queue/pause", post(handlers::queue_pause))
@@ -961,6 +965,7 @@ async fn serve_with_ready(
         // API 路由都在 fallback 之前注册，不会被静态处理吞掉。
         .route("/", get(handlers::plant_ui_web))
         .fallback(get(handlers::plant_ui_web))
+        .layer(CompressionLayer::new())
         .layer(build_cors(cors_origins))
         .layer(TraceLayer::new_for_http())
         .with_state(state);
