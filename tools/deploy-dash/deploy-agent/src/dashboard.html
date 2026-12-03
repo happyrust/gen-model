@@ -368,7 +368,7 @@ THE SOFTWARE.
 <title>AIOS 部署面板 · Web Dashboard</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23171717'/%3E%3Cpath d='M16 8 7 12.5l9 4.5 9-4.5L16 8ZM7 19.5l9 4.5 9-4.5M7 16l9 4.5 9-4.5' fill='none' stroke='%23fafafa' stroke-width='2' stroke-linejoin='round' stroke-linecap='round'/%3E%3C/svg%3E">
 <script>try{if(localStorage.getItem('aios_dash_theme')==='dark')document.documentElement.classList.add('dark');}catch(_){}</script>
-  <script type="module" crossorigin>// node_modules/@vue/shared/dist/shared.esm-bundler.js
+  <script type="module" crossorigin>// ../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@vue/shared/dist/shared.esm-bundler.js
 /**
 * @vue/shared v3.5.46
 * (c) 2018-present Yuxi (Evan) You and Vue contributors
@@ -595,7 +595,7 @@ var stringifySymbol = (v, i = "") => {
 	var _a;
 	return isSymbol(v) ? `Symbol(${(_a = v.description) != null ? _a : i})` : v;
 };
-// node_modules/@vue/reactivity/dist/reactivity.esm-bundler.js
+// ../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@vue/reactivity/dist/reactivity.esm-bundler.js
 /**
 * @vue/reactivity v3.5.46
 * (c) 2018-present Yuxi (Evan) You and Vue contributors
@@ -1971,7 +1971,7 @@ function traverse(value, depth = Infinity, seen) {
 	}
 	return value;
 }
-// node_modules/@vue/runtime-core/dist/runtime-core.esm-bundler.js
+// ../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@vue/runtime-core/dist/runtime-core.esm-bundler.js
 /**
 * @vue/runtime-core v3.5.46
 * (c) 2018-present Yuxi (Evan) You and Vue contributors
@@ -4375,7 +4375,7 @@ function isMemoSame(cached, memo) {
 	return true;
 }
 var version$1 = "3.5.46";
-// node_modules/@vue/runtime-dom/dist/runtime-dom.esm-bundler.js
+// ../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@vue/runtime-dom/dist/runtime-dom.esm-bundler.js
 /**
 * @vue/runtime-dom v3.5.46
 * (c) 2018-present Yuxi (Evan) You and Vue contributors
@@ -4800,7 +4800,7 @@ function normalizeContainer(container) {
 	if (isString(container)) return document.querySelector(container);
 	return container;
 }
-// node_modules/pinia/dist/pinia.js
+// ../../../../gen-model/tools/deploy-dash/web-vue/node_modules/pinia/dist/pinia.js
 /*!
 * pinia v4.1.0
 * (c) 2026 Eduardo San Martin Morote
@@ -6545,6 +6545,1834 @@ function defaultHostIp(base, agentInfo, pageHostname) {
 	if (ips.length) return ips[0];
 	if (pageHostname && !isLoopbackOriginOrHost(pageHostname)) return pageHostname;
 	return "127.0.0.1";
+}
+// src/domain/fleetTree.js
+/** 组网状态的键：服务器地址（本页所在的那台是空串）加站点取值（默认站点是空串） */
+function collabKeyOf(base, key) {
+	return (base || "") + "\0" + (key || "");
+}
+/** 一个站点按哪个工程归并：有工程代号用代号，没有用工程名；都没有返回空串（不归并） */
+function projectKeyOf(row) {
+	const code = String(row && row.code || "").trim().toLowerCase();
+	if (code) return "code:" + code;
+	const name = String(row && row.name || "").trim().toLowerCase();
+	return name ? "name:" + name : "";
+}
+function defaultRow(cached) {
+	return {
+		name: String(cached && cached.name || ""),
+		is_default: true,
+		state: "configured",
+		dir: "",
+		ports: null,
+		version: "",
+		services: null,
+		code: ""
+	};
+}
+function sitePorts(row) {
+	const p = row && row.ports;
+	if (!p) return "";
+	return `端口：数据库 ${p.database} · 后端 ${p.backend} · rs-server ${p.rs_server} · 前端 ${p.frontend}`;
+}
+function netOf(collab) {
+	if (!collab || !collab.configured) return {
+		tone: "off",
+		tip: "未组网"
+	};
+	const id = String(collab.group_id || "").trim();
+	const tail = collab.active ? "实时同步中" : "已配置，未启动";
+	return {
+		tone: collab.active ? "ok" : "warn",
+		tip: "已组网" + (id ? " " + id : "") + " · " + tail
+	};
+}
+function makeNode(server, row, ctx) {
+	const base = server.base || "";
+	const key = siteKey(row);
+	const gone = row.state === "missing";
+	const isCurrentServer = !!server.isCurrent;
+	const info = siteRowInfo(row, {
+		curSite: base === ctx.currentBase ? ctx.curSite : "\0",
+		activeSiteInfo: base === ctx.currentBase ? ctx.activeSiteInfo : null,
+		fleetCache: ctx.fleetCache,
+		activeBase: base
+	});
+	const health = info.health || "idle";
+	const word = info.word || "—";
+	const addr = isCurrentServer ? ctx.pageHost : hostOf(base);
+	const serverLabel = isCurrentServer ? "本机" : String(server.name || "").trim() || addr;
+	const title = String(row.name || "").trim() || (isCurrentServer ? "当前站点" : serverLabel);
+	const collab = ctx.siteCollab[collabKeyOf(base, key)] || null;
+	const net = netOf(collab);
+	const defaultTag = ctx.siteCount > 1 && !!row.is_default;
+	const tip = [
+		"站点 " + title + (defaultTag ? "（默认站点，装在安装目录里）" : ""),
+		"服务器 " + serverLabel + (addr ? " · " + addr : ""),
+		sitePorts(row),
+		row.version ? "程序版本 " + row.version : "",
+		info.full || info.word || "",
+		collab && collab.configured ? "组网 " + (collab.group_id || "") : "未组网",
+		gone ? "把它的文件夹放回原处，再重启代理" : ""
+	].filter(Boolean).join("\n");
+	return {
+		kind: "site",
+		base,
+		isCurrentServer,
+		siteKey: key,
+		isActive: base === ctx.currentBase && key === ctx.curSite,
+		gone,
+		title,
+		serverLabel,
+		addr,
+		health,
+		word,
+		full: info.full || word,
+		defaultTag,
+		code: String(row.code || "").trim(),
+		collabConfigured: !!(collab && collab.configured),
+		collabActive: !!(collab && collab.active),
+		groupId: collab && collab.group_id ? String(collab.group_id) : "",
+		netTone: net.tone,
+		netTip: net.tip,
+		tip
+	};
+}
+function makeGroup(key, nodes) {
+	const title = nodes.map((n) => n.title).find((t) => t && t !== "当前站点") || key;
+	const code = nodes.map((n) => n.code).find(Boolean) || "";
+	const on = nodes.filter((n) => n.collabConfigured);
+	const tone = on.length === 0 ? "off" : on.length === nodes.length ? "ok" : "warn";
+	const ids = [];
+	for (const n of on) if (n.groupId && ids.indexOf(n.groupId) < 0) ids.push(n.groupId);
+	const tip = on.length ? `已组网 ${on.length}/${nodes.length} 个站点` + (ids.length ? " · " + ids.join("、") : "") + (on.every((n) => n.collabActive) ? " · 实时同步中" : "") : "未组网";
+	for (const n of nodes) {
+		n.tag = n.defaultTag ? "默认" : n.title && n.title !== title ? n.title : "";
+		n.inProject = true;
+	}
+	return {
+		kind: "project",
+		key,
+		title,
+		code,
+		sites: nodes,
+		netTone: tone,
+		netTip: tip,
+		current: nodes.some((n) => n.isCurrentServer || n.isActive)
+	};
+}
+/**
+* 由服务器行、各台的站点清单和组网状态算出侧栏要画的东西。
+* 返回 `groups`（两台及以上服务器共有的工程）和 `ungrouped`（其余站点，顺序跟着服务器）。
+*/
+function buildFleetTree(input) {
+	const servers = Array.isArray(input && input.servers) ? input.servers : [];
+	const currentBase = input && input.currentBase || "";
+	const currentSites = input && Array.isArray(input.currentSites) ? input.currentSites : null;
+	const sitesByBase = input && input.sitesByBase || {};
+	const fleetCache = input && input.fleetCache || {};
+	const ctx = {
+		currentBase,
+		curSite: input && input.curSite || "",
+		activeSiteInfo: input && input.activeSiteInfo || null,
+		fleetCache,
+		siteCollab: input && input.siteCollab || {},
+		pageHost: input && input.pageHost || "",
+		siteCount: 1
+	};
+	const ungrouped = [];
+	const buckets = /* @__PURE__ */ new Map();
+	let sequence = 0;
+	servers.forEach((server) => {
+		const base = server.base || "";
+		let rows = base === currentBase ? currentSites : Array.isArray(sitesByBase[base]) ? sitesByBase[base] : null;
+		if (!rows || !rows.length) rows = [defaultRow(fleetCache[base])];
+		ctx.siteCount = rows.length;
+		rows.forEach((row, index) => {
+			const node = makeNode(server, row, ctx);
+			node.order = sequence++;
+			node.siteOrder = index;
+			const key = projectKeyOf(row);
+			if (!key) {
+				ungrouped.push(node);
+				return;
+			}
+			if (!buckets.has(key)) buckets.set(key, []);
+			buckets.get(key).push(node);
+		});
+	});
+	const groups = [];
+	buckets.forEach((nodes, key) => {
+		if (nodes.length < 2) {
+			ungrouped.push(...nodes);
+			return;
+		}
+		groups.push(makeGroup(key, nodes));
+	});
+	groups.sort((a, b) => a.current === b.current ? a.title < b.title ? -1 : a.title > b.title ? 1 : 0 : a.current ? -1 : 1);
+	ungrouped.sort((a, b) => a.order - b.order);
+	return {
+		groups,
+		ungrouped
+	};
+}
+// src/domain/collabPlan.js
+function collabIdOk(raw) {
+	return /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(String(raw == null ? "" : raw).trim());
+}
+function collabFitId(raw) {
+	let s = String(raw == null ? "" : raw).replace(/[^A-Za-z0-9_-]/g, "-").replace(/^[^A-Za-z0-9]+/, "");
+	if (!s) s = "m";
+	if (s.length > 32) s = s.slice(0, 32);
+	return collabIdOk(s) ? s : "m";
+}
+function collabCodeKey(raw) {
+	return String(raw == null ? "" : raw).trim().toLowerCase();
+}
+function collabHost(raw) {
+	const s = String(raw == null ? "" : raw).trim();
+	if (!s) return "";
+	try {
+		return new URL(/^https?:\/\//i.test(s) ? s : "http://" + s).hostname || "";
+	} catch (_) {
+		return "";
+	}
+}
+function collabServerId(node) {
+	if (!node) return "";
+	if (typeof node === "string") return node;
+	return String(node.origin || node.server || "");
+}
+function collabMemberKey(m) {
+	const origin = collabCodeKey(collabServerId(m));
+	const site = collabCodeKey(m && (m.site || m.name));
+	return origin + "|" + site;
+}
+function collabSiteArg(m) {
+	if (!m) return "";
+	if (m.siteKey != null) return String(m.siteKey);
+	if (m.isDefault || m.is_default) return "";
+	return String(m.site || m.name || "");
+}
+function collabApiBase(node) {
+	if (!node || node.base == null) return "";
+	return node.base;
+}
+function defaultLocation(server, site) {
+	let id = "";
+	if (server && typeof server === "object") id = String(server.name || "").trim() || collabHost(server.origin || server.base) || "local";
+	else id = String(server || "").trim() || "local";
+	const siteName = String(site || "").trim() || "site";
+	return collabFitId(id + "-" + siteName);
+}
+function brokerHostFor(member, broker) {
+	const a = collabCodeKey(collabServerId(member));
+	const b = collabCodeKey(collabServerId(broker));
+	if (a && a === b) return "127.0.0.1";
+	return collabHost(broker && (broker.host || broker.origin || broker.base));
+}
+function collabAdvertiseFor(member) {
+	const host = collabHost(member && (member.origin || member.base));
+	const port = member && Number(member.backendPort);
+	if (!host || !port) return "";
+	return "http://" + (host.indexOf(":") >= 0 ? "[" + host + "]" : host) + ":" + port;
+}
+function collabAdvertiseOk(raw) {
+	try {
+		const u = new URL(String(raw || ""));
+		if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+		if (!u.hostname || !u.port) return false;
+		if (u.username || u.password || u.search || u.hash) return false;
+		if (u.pathname && u.pathname !== "/") return false;
+		return true;
+	} catch (_) {
+		return false;
+	}
+}
+function collabBrokerHostOk(raw) {
+	const s = String(raw == null ? "" : raw).trim();
+	if (!s || /:\/\/|[/\s]/.test(s)) return false;
+	return true;
+}
+function collabDbList(list) {
+	const out = [];
+	const arr = Array.isArray(list) ? list : [];
+	for (let i = 0; i < arr.length; i++) {
+		if (arr[i] === "" || arr[i] == null) continue;
+		const v = Number(arr[i]);
+		if (Number.isInteger(v)) out.push(v);
+	}
+	return out;
+}
+function collabMemberName(members, index) {
+	const m = members && members[index];
+	if (!m) return "成员" + (Number(index) + 1);
+	return m.location || m.site || m.name || "成员" + (Number(index) + 1);
+}
+function validateCollabPlan(plan) {
+	const errors = [];
+	const members = plan && Array.isArray(plan.members) ? plan.members : [];
+	if (!collabIdOk(String(plan && plan.group_id || "").trim())) errors.push({
+		rule: "group_id",
+		message: "组标识要以字母或数字开头，最长 32 个字符，只能含字母、数字、下划线和连字符"
+	});
+	if (members.length < 2) errors.push({
+		rule: "member_count",
+		message: "至少勾选 2 个成员"
+	});
+	const seenLoc = /* @__PURE__ */ new Map();
+	for (let i = 0; i < members.length; i++) {
+		const m = members[i] || {};
+		const loc = String(m.location || "").trim();
+		if (!collabIdOk(loc)) errors.push({
+			rule: "location",
+			index: i,
+			location: loc,
+			message: "「" + collabMemberName(members, i) + "」的 location 不合格式"
+		});
+		const lk = loc.toLowerCase();
+		if (lk && seenLoc.has(lk)) errors.push({
+			rule: "location_dup",
+			a: seenLoc.get(lk),
+			b: i,
+			location: loc,
+			message: "「" + collabMemberName(members, seenLoc.get(lk)) + "」和「" + collabMemberName(members, i) + "」的 location 相同（不分大小写）"
+		});
+		else if (lk) seenLoc.set(lk, i);
+		const dbs = collabDbList(m.location_dbs);
+		if ((Array.isArray(m.location_dbs) ? m.location_dbs : []).length !== dbs.length) errors.push({
+			rule: "db_range",
+			index: i,
+			message: "「" + collabMemberName(members, i) + "」有库号不是整数"
+		});
+		const seenDb = /* @__PURE__ */ new Set();
+		for (let d = 0; d < dbs.length; d++) {
+			const n = dbs[d];
+			if (n < 1 || n > 2147483647) errors.push({
+				rule: "db_range",
+				index: i,
+				dbnum: n,
+				message: "「" + collabMemberName(members, i) + "」的库号 " + n + " 不在 1 到 2147483647"
+			});
+			if (seenDb.has(n)) errors.push({
+				rule: "db_dup",
+				index: i,
+				dbnum: n,
+				message: "「" + collabMemberName(members, i) + "」的自有库号 " + n + " 重复了"
+			});
+			seenDb.add(n);
+		}
+		if (!collabBrokerHostOk(m.broker_host)) errors.push({
+			rule: "broker_host",
+			index: i,
+			message: "「" + collabMemberName(members, i) + "」连接中继的主机名空着，或写成了带协议、斜杠的地址"
+		});
+		if (!collabAdvertiseOk(m.advertise_base)) errors.push({
+			rule: "advertise_bad",
+			index: i,
+			message: "「" + collabMemberName(members, i) + "」的对外地址要写成 http://主机:端口，不能带路径"
+		});
+	}
+	for (let i = 0; i < members.length; i++) {
+		const left = new Set(collabDbList((members[i] || {}).location_dbs));
+		for (let j = i + 1; j < members.length; j++) {
+			const overlap = collabDbList((members[j] || {}).location_dbs).filter((n) => left.has(n));
+			if (overlap.length) errors.push({
+				rule: "db_overlap",
+				a: i,
+				b: j,
+				dbnums: overlap,
+				message: "「" + collabMemberName(members, i) + "」和「" + collabMemberName(members, j) + "」的自有库重叠：" + overlap.join("、")
+			});
+		}
+	}
+	if (members.length && !members.some((m) => collabDbList(m && m.location_dbs).length > 0)) errors.push({
+		rule: "no_owned",
+		message: "至少一个成员要有自有库，不能全组只收不发"
+	});
+	if (members.length) {
+		const want = collabCodeKey(plan && plan.project_code);
+		let first = "";
+		let bad = false;
+		for (let i = 0; i < members.length; i++) {
+			const c = collabCodeKey(members[i] && members[i].code);
+			if (!c) bad = true;
+			else if (!first) first = c;
+			else if (c !== first) bad = true;
+			if (want && c !== want) bad = true;
+		}
+		if (bad) errors.push({
+			rule: "code_mismatch",
+			message: "成员的工程代号不一致"
+		});
+	}
+	const byServer = /* @__PURE__ */ new Map();
+	for (let i = 0; i < members.length; i++) {
+		const sid = collabCodeKey(collabServerId(members[i])) || "#" + i;
+		if (!byServer.has(sid)) byServer.set(sid, []);
+		byServer.get(sid).push(i);
+	}
+	byServer.forEach((indexes) => {
+		const seen = /* @__PURE__ */ new Map();
+		for (let k = 0; k < indexes.length; k++) {
+			const i = indexes[k];
+			const adv = String(members[i] && members[i].advertise_base || "").trim().toLowerCase();
+			if (!adv) continue;
+			if (seen.has(adv)) errors.push({
+				rule: "advertise_dup",
+				a: seen.get(adv),
+				b: i,
+				message: "「" + collabMemberName(members, seen.get(adv)) + "」和「" + collabMemberName(members, i) + "」在同一台服务器上，对外地址却相同"
+			});
+			else seen.set(adv, i);
+		}
+	});
+	return {
+		ok: errors.length === 0,
+		errors
+	};
+}
+function collabEntryVisible(servers) {
+	return (servers || []).some((s) => s && Array.isArray(s.caps) && s.caps.indexOf("collab.v1") >= 0);
+}
+function collabCandidateSite(server, site, code) {
+	const origin = collabServerId(server);
+	const isDefault = !!(site && (site.is_default || site.isDefault));
+	const siteName = String(site && (site.site || site.name) || "");
+	const siteKey = site && site.siteKey != null ? String(site.siteKey) : isDefault ? "" : siteName;
+	const ports = site && site.ports || {};
+	const backendPort = Number(site && site.backendPort || ports.backend) || 0;
+	const group = site && site.group && site.group.group_id ? site.group : null;
+	const configGroupId = String(site && (site.configGroupId || site.config && site.config.group_id) || "");
+	return {
+		origin,
+		base: server && server.base != null ? server.base : "",
+		serverName: String(server && (server.name || server.serverName) || "") || collabHost(origin) || "当前面板",
+		site: siteName,
+		siteKey,
+		isDefault,
+		code: String(code || "").trim(),
+		state: site && site.state || "",
+		backend: site && site.backend || "unknown",
+		backendPort,
+		configGroupId,
+		group,
+		groupRev: group && group.rev != null ? Number(group.rev) : null,
+		parseError: !!(site && site.parseError),
+		dbnums: site && site.dbnums || null
+	};
+}
+function collabCandidates(servers) {
+	const list = Array.isArray(servers) ? servers : [];
+	const visible = collabEntryVisible(list);
+	const acc = /* @__PURE__ */ new Map();
+	let skipped = 0;
+	for (let i = 0; i < list.length; i++) {
+		const server = list[i];
+		if (!collabEntryVisible([server])) {
+			skipped += 1;
+			continue;
+		}
+		const sites = server && server.sites || [];
+		for (let j = 0; j < sites.length; j++) {
+			const code = String(sites[j] && sites[j].code || "").trim();
+			const key = collabCodeKey(code);
+			if (!key) continue;
+			if (!acc.has(key)) acc.set(key, {
+				code,
+				key,
+				sites: []
+			});
+			const bucket = acc.get(key);
+			if (bucket.code !== code && code && bucket.code.toLowerCase() === code.toLowerCase() && code !== code.toLowerCase()) bucket.code = code;
+			bucket.sites.push(collabCandidateSite(server, sites[j], code));
+		}
+	}
+	const projects = [];
+	acc.forEach((p) => {
+		const merged = mergeGroups(p.sites.map((s) => s.group).filter(Boolean));
+		p.group = merged.buckets.length ? merged : null;
+		p.inconsistent = !!merged.inconsistent;
+		projects.push(p);
+	});
+	projects.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+	return {
+		visible,
+		skipped,
+		projects
+	};
+}
+function collabGroupSig(g) {
+	const members = (g && g.members || []).map((m) => [
+		collabCodeKey(m.server),
+		m.site,
+		m.location,
+		collabDbList(m.location_dbs).join(","),
+		m.broker_host,
+		m.advertise_base
+	].join("|")).sort().join(";");
+	const b = g && g.broker || {};
+	return [
+		collabCodeKey(g && g.group_id),
+		collabCodeKey(g && g.project_code),
+		b.server,
+		b.host,
+		b.port,
+		b.username,
+		members
+	].join("#");
+}
+function mergeGroups(groups) {
+	const list = (Array.isArray(groups) ? groups : []).filter((g) => g && String(g.group_id || "").trim());
+	const buckets = /* @__PURE__ */ new Map();
+	for (let i = 0; i < list.length; i++) {
+		const g = list[i];
+		const key = collabCodeKey(g.group_id);
+		if (!buckets.has(key)) buckets.set(key, []);
+		buckets.get(key).push({
+			index: i,
+			group: g,
+			rev: Number(g.rev) || 0,
+			at: Date.parse(g.updated_at) || 0
+		});
+	}
+	const out = [];
+	buckets.forEach((rows) => {
+		let max = -1;
+		for (let i = 0; i < rows.length; i++) if (rows[i].rev > max) max = rows[i].rev;
+		const tops = rows.filter((r) => r.rev === max);
+		tops.sort((a, b) => b.at - a.at);
+		const latest = tops[0];
+		const sig = collabGroupSig(latest.group);
+		const behind = rows.filter((r) => r !== latest && (r.rev !== max || collabGroupSig(r.group) !== sig));
+		out.push({
+			group_id: latest.group.group_id,
+			key: collabCodeKey(latest.group.group_id),
+			latest: latest.group,
+			maxRev: max,
+			inconsistent: behind.length > 0,
+			behind: behind.map((r) => ({
+				index: r.index,
+				rev: r.rev,
+				group: r.group
+			}))
+		});
+	});
+	return {
+		buckets: out,
+		inconsistent: out.some((b) => b.inconsistent) || out.length > 1,
+		latest: out.length ? out[0].latest : null
+	};
+}
+function collabDefaultGroupId(code) {
+	return collabFitId(collabCodeKey(code) || "group");
+}
+function collabBrokerReady(status) {
+	if (!status || status.installed !== true) return {
+		ok: false,
+		message: "没装中继程序"
+	};
+	const owner = status.port_owner;
+	if (owner && !(status.running && /mosquitto/i.test(String(owner.name || "")))) return {
+		ok: false,
+		message: "端口被占用（" + (owner.name || "其它进程") + " pid " + (owner.pid == null ? "?" : owner.pid) + "）"
+	};
+	return {
+		ok: true,
+		message: "中继可用"
+	};
+}
+function collabBrokerChoices(servers) {
+	const out = [];
+	const list = servers || [];
+	for (let i = 0; i < list.length; i++) {
+		const s = list[i];
+		if (!s || !Array.isArray(s.caps) || s.caps.indexOf("broker.v1") < 0) continue;
+		const b = s.broker || {};
+		let reason = "";
+		if (b.installed === false) reason = "没装中继程序";
+		else if (b.installed !== true) reason = "还没读到中继状态";
+		out.push({
+			server: s,
+			selectable: !reason,
+			reason
+		});
+	}
+	return out;
+}
+function collabMemberBlock(site, groupId) {
+	const backend = site && site.backend;
+	if (backend === "down") return "后端没在跑";
+	if (backend === "unsupported") return "后端版本不支持异地协同";
+	if (backend === "unknown") return "没读到后端是否支持";
+	const have = String(site && site.configGroupId || "").trim();
+	const want = String(groupId || "").trim();
+	if (have && collabCodeKey(have) !== collabCodeKey(want)) return "已经属于别的组（" + have + "）";
+	return "";
+}
+function collabGroupIdConflict(groupId, projectCode, groups) {
+	const g = collabCodeKey(groupId);
+	const p = collabCodeKey(projectCode);
+	const list = groups || [];
+	for (let i = 0; i < list.length; i++) {
+		const row = list[i];
+		if (!row || !g || collabCodeKey(row.group_id) !== g) continue;
+		const pc = collabCodeKey(row.project_code);
+		if (pc && p && pc !== p) return {
+			conflict: true,
+			group_id: row.group_id,
+			project_code: row.project_code
+		};
+	}
+	return { conflict: false };
+}
+function collabPlanRev(members) {
+	let max = 0;
+	let any = false;
+	const list = members || [];
+	for (let i = 0; i < list.length; i++) {
+		const m = list[i];
+		if (m && m.groupRev != null && m.groupRev !== "") {
+			any = true;
+			const n = Number(m.groupRev) || 0;
+			if (n > max) max = n;
+		}
+	}
+	return any ? max + 1 : 1;
+}
+function collabUsername(groupId) {
+	return "collab-" + String(groupId || "").trim();
+}
+function collabBuildGroup(plan, revInfo, now) {
+	const p = plan || {};
+	const broker = p.broker || {};
+	const stamp = now || "";
+	const rev = revInfo && revInfo.rev != null ? Number(revInfo.rev) : 1;
+	return {
+		schema: 1,
+		group_id: String(p.group_id || "").trim(),
+		project_code: String(p.project_code || "").trim(),
+		rev,
+		updated_at: stamp,
+		updated_by: "web-dashboard",
+		broker: {
+			server: collabServerId(broker),
+			host: broker.host || collabHost(broker.origin || broker.base) || "",
+			port: Number(broker.port) || 1883,
+			username: collabUsername(p.group_id)
+		},
+		members: (p.members || []).map((m) => ({
+			server: collabServerId(m),
+			agent_url: m.agent_url || m.origin || "",
+			site: m.site || m.name || "",
+			location: m.location,
+			location_dbs: collabDbList(m.location_dbs),
+			broker_host: m.broker_host,
+			advertise_base: m.advertise_base,
+			joined_at: m.joined_at || stamp
+		}))
+	};
+}
+function collabStripSecrets(value) {
+	if (Array.isArray(value)) return value.map(collabStripSecrets);
+	if (!value || typeof value !== "object") return value;
+	const out = {};
+	const keys = Object.keys(value);
+	for (let i = 0; i < keys.length; i++) {
+		if (keys[i] === "password" || keys[i] === "shared_secret" || keys[i] === "token") continue;
+		out[keys[i]] = collabStripSecrets(value[keys[i]]);
+	}
+	return out;
+}
+function collabMemberBody(plan, member, secrets, checkOnly) {
+	const p = plan || {};
+	const m = member || {};
+	const s = secrets || {};
+	const body = {
+		group_id: String(p.group_id || "").trim(),
+		project_code: String(m.code || p.project_code || "").trim(),
+		location: m.location,
+		location_dbs: collabDbList(m.location_dbs),
+		broker: {
+			host: m.broker_host,
+			port: Number(p.broker && p.broker.port || 1883),
+			username: collabUsername(p.group_id)
+		},
+		advertise_base: m.advertise_base,
+		check_only: !!checkOnly
+	};
+	if (s.broker_password != null) body.broker.password = s.broker_password;
+	if (s.shared_secret != null) body.shared_secret = s.shared_secret;
+	return body;
+}
+function collabHex(n, fill) {
+	const buf = new Uint8Array(n);
+	fill(buf);
+	let s = "";
+	for (let i = 0; i < buf.length; i++) {
+		const h = buf[i].toString(16);
+		s += h.length < 2 ? "0" + h : h;
+	}
+	return s;
+}
+function collabGenerateSecrets(fill) {
+	const rng = fill || function(buf) {
+		crypto.getRandomValues(buf);
+	};
+	return {
+		shared_secret: collabHex(32, rng),
+		broker_password: collabHex(24, rng)
+	};
+}
+function collabMemberByKey(plan, key) {
+	const list = plan && plan.members || [];
+	for (let i = 0; i < list.length; i++) if (collabMemberKey(list[i]) === key) return list[i];
+	return null;
+}
+function planSteps(plan) {
+	const p = plan || {};
+	const mode = p.mode || "create";
+	const members = Array.isArray(p.members) ? p.members : [];
+	const steps = [];
+	const pushBroker = (ops) => {
+		for (let i = 0; i < ops.length; i++) steps.push({
+			phase: "broker",
+			op: ops[i],
+			wave: 0,
+			seq: i,
+			member: ""
+		});
+	};
+	const pushOps = (m, ops) => {
+		const key = collabMemberKey(m);
+		for (let i = 0; i < ops.length; i++) steps.push({
+			phase: "member",
+			op: ops[i],
+			wave: 1,
+			seq: i,
+			member: key
+		});
+	};
+	const full = [
+		"config",
+		"group",
+		"test-broker",
+		"activate"
+	];
+	if (mode === "rotate") {
+		pushBroker(["broker.account"]);
+		members.forEach((m) => pushOps(m, ["config", "activate"]));
+	} else if (mode === "retry") {
+		const fail = p.failure || {};
+		if (fail.phase === "broker") {
+			const ops = ["broker.account", "broker.start"];
+			const from = fail.op === "broker.start" ? 1 : 0;
+			pushBroker(ops.slice(from));
+			if (p.continueMembers !== false) members.forEach((m) => pushOps(m, full));
+		} else {
+			const from = full.indexOf(fail.op);
+			const slice = full.slice(from < 0 ? 0 : from);
+			members.filter((m) => collabMemberKey(m) === fail.member).forEach((m) => pushOps(m, slice));
+		}
+	} else if (mode === "edit") {
+		if (!p.secrets || p.forceRotate) pushBroker(["broker.account"]);
+		members.forEach((m) => pushOps(m, [
+			"config",
+			"group",
+			"activate"
+		]));
+	} else if (mode === "add") {
+		const rewrite = !p.secrets || p.forceRotate;
+		if (rewrite) pushBroker(["broker.account"]);
+		members.forEach((m) => {
+			if (rewrite) pushOps(m, m.existing ? [
+				"config",
+				"group",
+				"activate"
+			] : full);
+			else pushOps(m, m.existing ? ["group"] : full);
+		});
+	} else {
+		pushBroker(["broker.account", "broker.start"]);
+		members.forEach((m) => pushOps(m, full));
+	}
+	steps.push({
+		phase: "converge",
+		op: "converge",
+		wave: 2,
+		seq: 0,
+		member: ""
+	});
+	return steps.map((s, n) => Object.assign({ n }, s));
+}
+function collabRetryPlan(plan, result, onlyMember) {
+	const prev = {};
+	const at = result && result.activated_at || {};
+	Object.keys(at).forEach((k) => {
+		prev[k] = at[k];
+	});
+	const next = {
+		mode: "retry",
+		revSame: true,
+		plannedRev: plan && plan.plannedRev,
+		activated_at: prev,
+		continueMembers: false,
+		failure: null,
+		secrets: plan && plan.secrets
+	};
+	if (result && result.brokerError && !onlyMember) {
+		next.failure = {
+			phase: "broker",
+			op: result.brokerError.op
+		};
+		next.continueMembers = true;
+		return Object.assign({}, plan, next);
+	}
+	const members = result && result.members || {};
+	let key = onlyMember || "";
+	if (!key) {
+		const failed = Object.keys(members).filter((k) => members[k] && members[k].ok === false);
+		if (failed.length !== 1) return null;
+		key = failed[0];
+	}
+	if (!members[key] || members[key].ok !== false) return null;
+	next.failure = {
+		phase: "member",
+		member: key,
+		op: members[key].failedOp
+	};
+	const prevSteps = result && result.steps || [];
+	const prevMembers = result && result.members || {};
+	next.priorSteps = prevSteps.filter((s) => s && s.member && s.member !== key && s.ok !== false);
+	next.priorMembers = {};
+	Object.keys(prevMembers).forEach((k) => {
+		if (k !== key) next.priorMembers[k] = prevMembers[k];
+	});
+	return Object.assign({}, plan, next);
+}
+function collabRemoveSteps(plan, memberKey) {
+	const steps = [];
+	if (!collabMemberByKey(plan, memberKey)) return steps;
+	[
+		"stop",
+		"delete-config",
+		"delete-group"
+	].forEach((op, seq) => {
+		steps.push({
+			phase: "member",
+			op,
+			member: memberKey,
+			wave: 0,
+			seq
+		});
+	});
+	(plan.members || []).forEach((m) => {
+		const key = collabMemberKey(m);
+		if (key === memberKey) return;
+		steps.push({
+			phase: "member",
+			op: "group",
+			member: key,
+			wave: 1,
+			seq: 0
+		});
+	});
+	return steps;
+}
+function collabDissolveSteps(plan) {
+	const steps = [];
+	(plan.members || []).forEach((m) => {
+		const key = collabMemberKey(m);
+		[
+			"stop",
+			"delete-config",
+			"delete-group"
+		].forEach((op, seq) => {
+			steps.push({
+				phase: "member",
+				op,
+				member: key,
+				wave: 0,
+				seq
+			});
+		});
+	});
+	steps.push({
+		phase: "broker",
+		op: "broker.delete-account",
+		wave: 1,
+		seq: 0,
+		member: ""
+	});
+	return steps;
+}
+function collabBroadcastSteps(plan, op) {
+	return (plan.members || []).map((m) => ({
+		phase: "member",
+		op,
+		member: collabMemberKey(m),
+		wave: 0,
+		seq: 0
+	}));
+}
+function collabWithoutMember(plan, memberKey) {
+	const members = (plan.members || []).filter((m) => collabMemberKey(m) !== memberKey);
+	return Object.assign({}, plan, {
+		members,
+		plannedRev: collabPlanRev(members)
+	});
+}
+function convergence(statuses, peers, n) {
+	const want = Number(n) || 0;
+	const st = Array.isArray(statuses) ? statuses : [];
+	const ps = Array.isArray(peers) ? peers : [];
+	const reasons = [];
+	if (st.length < want || ps.length < want) reasons.push("成员状态没齐");
+	for (let i = 0; i < want; i++) {
+		const s = st[i];
+		const who = s && s.location || "成员" + (i + 1);
+		if (!s) {
+			reasons.push(who + " 没有状态");
+			continue;
+		}
+		const pub = s.publisher && s.publisher.state;
+		const sub = s.subscriber && s.subscriber.state;
+		if (pub !== "connected" || sub !== "connected") reasons.push(who + " 还没连上");
+		const peer = ps[i];
+		if (!peer) {
+			reasons.push(who + " 没有对端清单");
+			continue;
+		}
+		if (Number(peer.total) !== want - 1) reasons.push(who + " 的对端数不是 " + (want - 1));
+		if (!Array.isArray(peer.warnings) || peer.warnings.length) reasons.push(who + " 还有冲突警告");
+	}
+	return {
+		ok: reasons.length === 0,
+		reasons
+	};
+}
+function collabRelayWord(status) {
+	if (!status || !status.configured) return {
+		cls: "dis",
+		text: "未配置"
+	};
+	if (status.active && status.intent === "active") return {
+		cls: "ok",
+		text: "在跑"
+	};
+	if (!status.active && status.intent === "active") return {
+		cls: "bad",
+		text: "未在跑"
+	};
+	if (status.intent === "stopped") return {
+		cls: "off",
+		text: "已停止"
+	};
+	if (status.intent === "never") return {
+		cls: "dis",
+		text: "未激活"
+	};
+	return {
+		cls: "off",
+		text: "未知"
+	};
+}
+function collabConnWord(side) {
+	if (!side) return {
+		cls: "dis",
+		text: "—"
+	};
+	if (side.state === "connected") return {
+		cls: "ok",
+		text: "已连接"
+	};
+	if (side.state === "disconnected") return {
+		cls: "bad",
+		text: "断开"
+	};
+	return {
+		cls: "off",
+		text: "未运行"
+	};
+}
+function collabLagSummary(peers) {
+	const items = peers && peers.items || [];
+	let behind = 0;
+	let maxLag = null;
+	let numeric = false;
+	let lagRows = 0;
+	for (let i = 0; i < items.length; i++) {
+		behind += Number(items[i].behind_count) || 0;
+		const lags = items[i].lag || [];
+		for (let j = 0; j < lags.length; j++) {
+			lagRows += 1;
+			const raw = lags[j] && lags[j].lag;
+			if (raw == null) continue;
+			const n = Number(raw);
+			if (!Number.isFinite(n)) continue;
+			numeric = true;
+			if (maxLag == null || n > maxLag) maxLag = n;
+		}
+	}
+	if (!numeric) maxLag = behind > 0 || lagRows > 0 ? null : 0;
+	return {
+		behind,
+		maxLag
+	};
+}
+function collabLagText(peers) {
+	const lag = collabLagSummary(peers);
+	const max = lag.maxLag == null ? "—" : String(lag.maxLag);
+	return String(lag.behind) + " / " + max;
+}
+function collabAccountNeedsStart(res) {
+	const st = collabUnwrap(res);
+	return !!(st && (st.reloaded === false || st.running === false));
+}
+function collabApplyPrior(result, plan) {
+	if (!result) return result;
+	const priorSteps = plan && plan.priorSteps || [];
+	const priorMembers = plan && plan.priorMembers || {};
+	if (!priorSteps.length && !Object.keys(priorMembers).length) return result;
+	const touched = {};
+	(result.steps || []).forEach((s) => {
+		if (s && s.member) touched[s.member] = true;
+	});
+	const kept = [];
+	for (let i = 0; i < priorSteps.length; i++) {
+		const s = priorSteps[i];
+		if (s && s.member && !touched[s.member] && s.ok !== false) kept.push(s);
+	}
+	result.steps = kept.concat(result.steps || []);
+	result.members = result.members || {};
+	Object.keys(priorMembers).forEach((k) => {
+		if (!touched[k] && priorMembers[k]) result.members[k] = priorMembers[k];
+	});
+	return result;
+}
+function collabUnwrap(res) {
+	if (!res || typeof res !== "object") return {};
+	if (res.data && typeof res.data === "object" && !Array.isArray(res.data)) return res.data;
+	return res;
+}
+function collabGroupOf(res) {
+	if (!res || typeof res !== "object") return null;
+	if (res.group && typeof res.group === "object") return res.group;
+	if (res.data && res.data.group && typeof res.data.group === "object") return res.data.group;
+	return null;
+}
+function collabErrMessage(e) {
+	if (!e) return "失败";
+	if (e.status === 401) return "需要这台服务器的访问令牌";
+	const msg = String(e.message || "");
+	if (msg && !/^HTTP \d+$/.test(msg)) return msg;
+	if (e.status) return "服务器返回 HTTP " + e.status;
+	return "连不上";
+}
+function collabClassifyBackend(err) {
+	if (!err) return "up";
+	if (err.status === 501 || err.code === "collab_unsupported") return "unsupported";
+	if (err.code === "backend_down") return "down";
+	return "unknown";
+}
+function collabActivateUncertain(e) {
+	if (!e) return false;
+	if (e.timeout) return true;
+	if (e.status === 502) return true;
+	return /超时|timeout/i.test(String(e.message || ""));
+}
+function collabOpLabel(op) {
+	return {
+		"broker.account": "写中继账号",
+		"broker.start": "启动中继",
+		"broker.delete-account": "删除中继账号",
+		"broker.status": "看中继状态",
+		config: "下发成员配置",
+		group: "写入组定义",
+		"test-broker": "探测中继",
+		activate: "激活",
+		stop: "停止",
+		push: "推送",
+		pull: "拉齐",
+		"delete-config": "删除成员配置",
+		"delete-group": "删除组定义",
+		converge: "等待收敛",
+		"group-get": "读取组定义"
+	}[op] || op;
+}
+function collabPollDue(hidden, tick) {
+	if (!hidden) return true;
+	return Number(tick) % 6 === 0;
+}
+function collabDissolveMatch(typed, groupId) {
+	return String(typed == null ? "" : typed).trim() === String(groupId == null ? "" : groupId).trim();
+}
+function collabSameMember(site, member) {
+	if (!site || !member) return false;
+	const ss = collabCodeKey(site.origin || site.server);
+	const ms = collabCodeKey(member.server || member.origin);
+	if (!ss || !ms || ss !== ms) return false;
+	return collabCodeKey(site.site || site.name) === collabCodeKey(member.site);
+}
+function collabStepRequest(step, plan, secrets) {
+	const op = step.op;
+	const p = plan || {};
+	if (op === "broker.account") return {
+		op,
+		method: "PUT",
+		path: "/v1/broker/accounts",
+		site: "",
+		base: collabApiBase(p.broker),
+		body: {
+			group_id: p.group_id,
+			password: secrets && secrets.broker_password
+		}
+	};
+	if (op === "broker.start") return {
+		op,
+		method: "POST",
+		path: "/v1/broker/start",
+		site: "",
+		base: collabApiBase(p.broker),
+		body: {
+			port: Number(p.broker && p.broker.port || 1883),
+			bind: "0.0.0.0"
+		}
+	};
+	if (op === "broker.delete-account") return {
+		op,
+		method: "DELETE",
+		path: "/v1/broker/accounts",
+		site: "",
+		base: collabApiBase(p.broker),
+		body: { group_id: p.group_id }
+	};
+	if (op === "broker.status") {
+		const port = Number(p.broker && p.broker.port || 1883);
+		return {
+			op,
+			method: "GET",
+			path: "/v1/broker/status?port=" + encodeURIComponent(String(port)),
+			site: "",
+			base: collabApiBase(p.broker)
+		};
+	}
+	const m = collabMemberByKey(p, step.member) || {};
+	const common = {
+		op,
+		site: collabSiteArg(m),
+		base: collabApiBase(m),
+		member: step.member
+	};
+	if (op === "config") return Object.assign(common, {
+		method: "PUT",
+		path: "/v1/collab/config",
+		body: collabMemberBody(p, m, secrets, false)
+	});
+	if (op === "group") {
+		const rev = p.plannedRev != null ? p.plannedRev : collabPlanRev(p.members);
+		const group = collabStripSecrets(p.groupDoc || collabBuildGroup(p, { rev }, p.updated_at || ""));
+		const expect = m.groupRev == null || m.groupRev === "" ? null : Number(m.groupRev);
+		return Object.assign(common, {
+			method: "PUT",
+			path: "/v1/collab/group",
+			body: {
+				group,
+				expect_rev: expect
+			}
+		});
+	}
+	if (op === "test-broker") return Object.assign(common, {
+		method: "POST",
+		path: "/v1/collab/test-broker",
+		body: {
+			host: m.broker_host,
+			port: Number(p.broker && p.broker.port || 1883),
+			username: collabUsername(p.group_id),
+			password: secrets && secrets.broker_password,
+			group_id: p.group_id
+		}
+	});
+	if (op === "activate" || op === "stop" || op === "push" || op === "pull") return Object.assign(common, {
+		method: "POST",
+		path: op === "activate" ? "/v1/collab/activate" : op === "stop" ? "/v1/collab/stop" : op === "push" ? "/v1/collab/push" : "/v1/collab/pull",
+		body: {}
+	});
+	if (op === "delete-config") return Object.assign(common, {
+		method: "DELETE",
+		path: "/v1/collab/config"
+	});
+	if (op === "delete-group") return Object.assign(common, {
+		method: "DELETE",
+		path: "/v1/collab/group"
+	});
+	if (op === "status" || op === "peers" || op === "doctor") return Object.assign(common, {
+		method: "GET",
+		path: op === "status" ? "/v1/collab/status" : op === "peers" ? "/v1/collab/peers" : "/v1/collab/doctor"
+	});
+	return Object.assign(common, {
+		method: "GET",
+		path: "/v1/collab/status"
+	});
+}
+function collabCoverRequest(site, latest) {
+	const expect = site && site.group && site.group.rev != null && !site.parseError ? Number(site.group.rev) : null;
+	return {
+		op: "group",
+		method: "PUT",
+		path: "/v1/collab/group",
+		site: collabSiteArg(site),
+		base: collabApiBase(site),
+		member: collabMemberKey(site),
+		body: {
+			group: collabStripSecrets(latest),
+			expect_rev: expect
+		}
+	};
+}
+async function collabPollActivate(step, plan, secrets, call, io) {
+	const limit = io && io.activateWaitMs != null ? io.activateWaitMs : 12e4;
+	const gap = io && io.activateGapMs != null ? io.activateGapMs : 5e3;
+	const t0 = Date.now();
+	const statusReq = collabStepRequest({
+		op: "status",
+		phase: "member",
+		member: step.member
+	}, plan, secrets);
+	for (;;) {
+		const data = collabUnwrap(await call(statusReq));
+		if (data && data.active) return {
+			data: {
+				activated_at: data.activated_at || "",
+				active: true
+			},
+			polled: true
+		};
+		if (Date.now() - t0 >= limit) return null;
+		if (io && io.sleep) await io.sleep(gap);
+		else await sleep$1(gap);
+	}
+}
+async function collabExecStep(step, plan, secrets, call, io) {
+	if (!step || step.op === "converge") return {};
+	if (io && io.alive && io.alive() === false) {
+		const err = /* @__PURE__ */ new Error("已离开这一页");
+		err.aborted = true;
+		throw err;
+	}
+	const req = collabStepRequest(step, plan, secrets);
+	if (step.op === "group" && plan && plan.mode === "retry") {
+		const got = await call({
+			op: "group-get",
+			method: "GET",
+			path: "/v1/collab/group",
+			site: req.site,
+			base: req.base,
+			member: req.member
+		});
+		const g = collabGroupOf(got);
+		if (g && Number(g.rev) === Number(plan.plannedRev)) return got;
+		if (req.body) req.body.expect_rev = g && g.rev != null ? Number(g.rev) : null;
+	}
+	try {
+		const res = await call(req);
+		if (step.op === "broker.start") {
+			const st = collabUnwrap(res);
+			if (st && st.running === false) throw new Error(st.last_error || "中继没启动");
+		}
+		if (step.op === "test-broker") {
+			const data = collabUnwrap(res);
+			if (!data.reachable || data.subscribe_ok === false) throw new Error(data.message || "中继探测没通过");
+		}
+		return res;
+	} catch (e) {
+		if (e && e.aborted) throw e;
+		if ((step.op === "delete-config" || step.op === "delete-group" || step.op === "broker.delete-account") && e && e.status === 404) return { removed: false };
+		if (step.op === "activate" && collabActivateUncertain(e)) {
+			const polled = await collabPollActivate(step, plan, secrets, call, io);
+			if (polled) return polled;
+		}
+		throw e;
+	}
+}
+async function collabRunSteps(steps, plan, io) {
+	const call = io && io.call;
+	const secrets = plan && plan.secrets || {};
+	const result = {
+		ok: true,
+		stopped: false,
+		aborted: false,
+		steps: [],
+		members: {},
+		activated_at: {},
+		brokerError: null
+	};
+	const prevAt = plan && plan.activated_at || {};
+	Object.keys(prevAt).forEach((k) => {
+		result.activated_at[k] = prevAt[k];
+	});
+	(plan && plan.members || []).forEach((m) => {
+		result.members[collabMemberKey(m)] = {
+			ok: true,
+			failedOp: "",
+			message: ""
+		};
+	});
+	const waves = [];
+	(steps || []).forEach((step) => {
+		if (!step || step.op === "converge") return;
+		const w = step.wave || 0;
+		while (waves.length <= w) waves.push([]);
+		waves[w].push(step);
+	});
+	for (let w = 0; w < waves.length; w++) {
+		const list = waves[w];
+		if (!list || !list.length) continue;
+		const grouped = /* @__PURE__ */ new Map();
+		const order = [];
+		for (let i = 0; i < list.length; i++) {
+			const step = list[i];
+			const key = step.phase === "broker" ? "\0broker" : step.member;
+			if (!grouped.has(key)) {
+				grouped.set(key, []);
+				order.push(key);
+			}
+			grouped.get(key).push(step);
+		}
+		await Promise.all(order.map(async (key) => {
+			const seq = grouped.get(key);
+			for (let i = 0; i < seq.length; i++) {
+				if (result.aborted || key === "\0broker" && result.stopped) return;
+				const step = seq[i];
+				try {
+					const res = await collabExecStep(step, plan, secrets, call, io);
+					result.steps.push({
+						op: step.op,
+						phase: step.phase,
+						member: step.member || "",
+						ok: true
+					});
+					if (step.op === "activate") {
+						const data = collabUnwrap(res);
+						if (data && data.activated_at) result.activated_at[key] = data.activated_at;
+					}
+					if (step.op === "broker.account" && plan && plan.mode === "rotate" && collabAccountNeedsStart(res)) try {
+						await collabExecStep({
+							op: "broker.start",
+							phase: "broker",
+							member: ""
+						}, plan, secrets, call, io);
+						result.steps.push({
+							op: "broker.start",
+							phase: "broker",
+							member: "",
+							ok: true
+						});
+					} catch (e2) {
+						if (e2 && e2.aborted) {
+							result.aborted = true;
+							result.ok = false;
+							return;
+						}
+						result.ok = false;
+						result.steps.push({
+							op: "broker.start",
+							phase: "broker",
+							member: "",
+							ok: false,
+							message: collabErrMessage(e2)
+						});
+						result.stopped = true;
+						result.brokerError = {
+							op: "broker.start",
+							message: collabErrMessage(e2)
+						};
+						return;
+					}
+				} catch (e) {
+					if (e && e.aborted) {
+						result.aborted = true;
+						result.ok = false;
+						return;
+					}
+					result.ok = false;
+					result.steps.push({
+						op: step.op,
+						phase: step.phase,
+						member: step.member || "",
+						ok: false,
+						message: collabErrMessage(e)
+					});
+					if (key === "\0broker") {
+						result.stopped = true;
+						result.brokerError = {
+							op: step.op,
+							message: collabErrMessage(e)
+						};
+						return;
+					}
+					if (result.members[key]) result.members[key] = {
+						ok: false,
+						failedOp: step.op,
+						message: collabErrMessage(e)
+					};
+					return;
+				}
+			}
+		}));
+		if (result.stopped || result.aborted || !result.ok) return collabApplyPrior(result, plan);
+	}
+	return collabApplyPrior(result, plan);
+}
+async function collabRunDeploy(plan, io) {
+	if ((plan && plan.mode) !== "retry") {
+		const check = validateCollabPlan(plan);
+		if (!check.ok) return {
+			ok: false,
+			stopped: true,
+			aborted: false,
+			steps: [],
+			members: {},
+			activated_at: Object.assign({}, plan && plan.activated_at || {}),
+			brokerError: {
+				op: "validate",
+				message: check.errors[0] && check.errors[0].message || "校验没过"
+			}
+		};
+	}
+	return collabRunSteps(planSteps(plan), plan, io);
+}
+async function collabPrecheck(plan, secrets, call) {
+	const rows = [];
+	let brokerOk = false;
+	let brokerMsg = "";
+	try {
+		const ready = collabBrokerReady(collabUnwrap(await call(collabStepRequest({
+			op: "broker.status",
+			phase: "broker",
+			member: ""
+		}, plan, secrets))));
+		brokerOk = ready.ok;
+		brokerMsg = ready.message;
+	} catch (e) {
+		brokerMsg = collabErrMessage(e);
+	}
+	rows.push({
+		kind: "broker",
+		ok: brokerOk,
+		message: brokerMsg
+	});
+	const memberRows = await Promise.all((plan && plan.members || []).map(async (m) => {
+		const key = collabMemberKey(m);
+		const req = collabStepRequest({
+			op: "config",
+			member: key,
+			phase: "member"
+		}, plan, secrets);
+		req.body = collabMemberBody(plan, m, secrets, true);
+		try {
+			await call(req);
+			return {
+				kind: "member",
+				member: key,
+				ok: true,
+				message: "预检通过"
+			};
+		} catch (e) {
+			return {
+				kind: "member",
+				member: key,
+				ok: false,
+				message: collabErrMessage(e)
+			};
+		}
+	}));
+	return {
+		ok: brokerOk && memberRows.every((r) => r.ok),
+		rows: rows.concat(memberRows)
+	};
+}
+function collabMemberIssueText(memberIdx, check) {
+	const errs = check && check.errors || [];
+	const msgs = [];
+	for (let i = 0; i < errs.length; i++) {
+		const e = errs[i];
+		if (e.index === memberIdx || e.a === memberIdx || e.b === memberIdx) msgs.push(e.message);
+	}
+	return msgs.join("；");
+}
+function collabLinkUp(snap) {
+	const st = snap && snap.status;
+	if (!st) return false;
+	return st.publisher && st.publisher.state === "connected" && st.subscriber && st.subscriber.state === "connected";
+}
+function collabAllQuiet(entries) {
+	let known = 0;
+	for (let i = 0; i < entries.length; i++) {
+		const st = entries[i].snap && entries[i].snap.status;
+		if (!st) continue;
+		known += 1;
+		if (st.active || st.intent === "active") return false;
+	}
+	return known > 0;
+}
+function collabDeadItems(snap) {
+	const box = snap && snap.inbox;
+	const items = !box ? [] : Array.isArray(box) ? box : box.items || [];
+	const out = [];
+	for (let i = 0; i < items.length; i++) if (items[i] && items[i].state === "dead") out.push(items[i]);
+	return out;
+}
+function collabDeadCount(entry) {
+	const box = entry.snap && entry.snap.status && entry.snap.status.inbox;
+	if (box && box.dead != null) return Number(box.dead) || 0;
+	return collabDeadItems(entry.snap).length;
+}
+function collabInboxTotals(entries) {
+	let pending = 0;
+	let dead = 0;
+	let done = 0;
+	for (let i = 0; i < entries.length; i++) {
+		const box = entries[i].snap && entries[i].snap.status && entries[i].snap.status.inbox;
+		if (!box) continue;
+		pending += (Number(box.pending) || 0) + (Number(box.running) || 0) + (Number(box.retrying) || 0);
+		dead += Number(box.dead) || 0;
+		done += Number(box.done) || 0;
+	}
+	return {
+		pending,
+		dead,
+		done
+	};
+}
+function collabLagTotals(entries) {
+	let behind = 0;
+	let maxLag = null;
+	let numeric = false;
+	for (let i = 0; i < entries.length; i++) {
+		const sum = collabLagSummary(entries[i].snap && entries[i].snap.peers);
+		behind += sum.behind;
+		if (sum.maxLag != null) {
+			numeric = true;
+			if (maxLag == null || sum.maxLag > maxLag) maxLag = sum.maxLag;
+		}
+	}
+	return {
+		behind,
+		maxLag: numeric ? maxLag : behind > 0 ? null : 0
+	};
+}
+function collabClock(s) {
+	const t = parseTs(s);
+	if (isNaN(t)) return "—";
+	return fmtClock(t);
+}
+function collabInboxWord(it) {
+	const state = it && it.state;
+	if (state === "dead") return {
+		cls: "bad",
+		text: "死信"
+	};
+	if (state === "done" && it.last_status === "skipped") return {
+		cls: "off",
+		text: "已跳过"
+	};
+	if (state === "done") return {
+		cls: "ok",
+		text: "已落盘"
+	};
+	if (state === "running") return {
+		cls: "warn",
+		text: "传输中"
+	};
+	if (state === "pending") return {
+		cls: "warn",
+		text: "待处理"
+	};
+	if (state === "superseded") return {
+		cls: "off",
+		text: "已取代"
+	};
+	return {
+		cls: "off",
+		text: state || "未知"
+	};
+}
+function collabRecentItems(entries) {
+	const out = [];
+	for (let i = 0; i < entries.length; i++) {
+		const entry = entries[i];
+		const box = entry.snap && entry.snap.inbox;
+		const items = !box ? [] : Array.isArray(box) ? box : box.items || [];
+		for (let j = 0; j < items.length; j++) {
+			const it = items[j];
+			if (!it) continue;
+			out.push({
+				item: it,
+				entry,
+				at: Date.parse(it.updated_at || it.created_at || it.msg_timestamp || "") || 0
+			});
+		}
+	}
+	out.sort(function(a, b) {
+		return b.at - a.at;
+	});
+	return out.slice(0, 15);
+}
+function collabProjectByKey(collabProjects, key) {
+	for (let i = 0; i < collabProjects.length; i++) if (collabProjects[i].key === key) return collabProjects[i];
+	return null;
+}
+function collabDraftMember(collabDraft, key) {
+	const list = collabDraft && collabDraft.members || [];
+	for (let i = 0; i < list.length; i++) if (collabMemberKey(list[i]) === key) return list[i];
+	return null;
+}
+function collabOpenBucket(collabProjects, collabGroupKey) {
+	const project = collabProjectByKey(collabProjects, collabGroupKey);
+	if (!project || !project.group || !project.group.buckets.length) return null;
+	return {
+		project,
+		bucket: project.group.buckets[0]
+	};
+}
+function collabAllGroups(collabProjects) {
+	const out = [];
+	for (let i = 0; i < collabProjects.length; i++) {
+		const sites = collabProjects[i].sites || [];
+		for (let j = 0; j < sites.length; j++) if (sites[j].group && sites[j].group.group_id) out.push(sites[j].group);
+	}
+	return out;
+}
+function collabDraftBroker(collabDraft, collabFleet) {
+	const origin = collabDraft && collabDraft.brokerOrigin || "";
+	let found = null;
+	const fleet = collabFleet || [];
+	for (let i = 0; i < fleet.length; i++) if (fleet[i] && fleet[i].origin === origin) found = fleet[i];
+	return {
+		origin,
+		base: found ? found.base : "",
+		host: collabHost(origin),
+		port: Number(collabDraft && collabDraft.brokerPort || 1883),
+		name: found ? found.name || "" : ""
+	};
+}
+function collabIntendGroupId(collabDraft) {
+	if (!collabDraft) return "";
+	if (collabDraft.group_id) return String(collabDraft.group_id).trim();
+	return collabDefaultGroupId(collabDraft.project_code);
+}
+function collabShellKey({ collabStage, collabDraft, collabGroupKey }) {
+	const d = collabDraft;
+	return [
+		collabStage,
+		d && d.project_code || "",
+		d && d.mode || "",
+		collabGroupKey
+	].join("|");
+}
+function collabSummaryText({ collabStage, collabSecrets, collabBusy, collabLive, collabResult, collabFleet }) {
+	if (collabStage === "members" || collabStage === "broker") return "勾选要进组的站点（至少两个），并选一台装了中继程序的服务器作为 broker。";
+	if (collabStage === "assign" || collabStage === "check") return "给每个成员定 location 并勾自有库，右栏实时做前置校验与组网拓扑预览。";
+	if (collabStage === "precheck") return collabSecrets ? "密钥已在本页生成，只留在内存里，这里不显示。刷新或关掉页面后要轮换。" : "还没有生成本次下发的密钥。";
+	if (collabStage === "progress") return collabBusy ? collabLive || "正在下发…" : collabResult && collabResult.ok ? "下发做完了" : "下发停在失败的那一步";
+	if (collabStage === "status") return "";
+	if (collabFleet == null) return "正在读取各台服务器上的同工程站点…";
+	return "按工程把各台服务器上的同工程站点编成一组，经一台中继互相收发模型库。";
+}
+function collabServerNameOf(collabFleet, origin) {
+	const fleet = collabFleet || [];
+	const key = collabCodeKey(origin);
+	for (let i = 0; i < fleet.length; i++) if (fleet[i] && key && collabCodeKey(fleet[i].origin) === key) return fleet[i].name || collabHost(origin);
+	return collabHost(origin);
+}
+function collabStatusEntries(collabSnap, open) {
+	if (!open) return [];
+	const latest = open.bucket.latest || {};
+	const sites = open.project && open.project.sites || [];
+	const rows = collabSnap && collabSnap.rows || [];
+	return (latest.members || []).map((member) => {
+		const site = sites.find((s) => collabSameMember(s, member));
+		const key = site ? collabMemberKey(site) : collabMemberKey({
+			origin: member.server,
+			site: member.site
+		});
+		let snap = null;
+		for (let i = 0; i < rows.length; i++) if (rows[i].key === key || rows[i].location === member.location) {
+			snap = rows[i];
+			break;
+		}
+		return {
+			member,
+			site: site || null,
+			key,
+			snap: snap || {}
+		};
+	});
+}
+function collabPlanFromDraft({ collabDraft, collabFleet, collabSecrets }) {
+	const draft = collabDraft || {};
+	const now = (/* @__PURE__ */ new Date()).toISOString();
+	const broker = collabDraftBroker(collabDraft, collabFleet);
+	const members = (draft.members || []).filter((m) => m.picked).map((m) => ({
+		origin: m.origin,
+		base: m.base,
+		serverName: m.serverName,
+		site: m.site,
+		siteKey: m.siteKey,
+		isDefault: m.isDefault,
+		code: m.code,
+		location: String(m.location || "").trim(),
+		location_dbs: collabDbList(m.location_dbs),
+		broker_host: String(m.broker_host || "").trim(),
+		advertise_base: String(m.advertise_base || "").trim(),
+		groupRev: m.groupRev,
+		existing: !!m.locked,
+		joined_at: m.joined_at || now,
+		backendPort: m.backendPort,
+		agent_url: m.origin || ""
+	}));
+	return {
+		mode: draft.mode || "create",
+		group_id: String(draft.group_id || "").trim(),
+		project_code: draft.project_code,
+		broker,
+		members,
+		plannedRev: draft.plannedRev != null ? draft.plannedRev : collabPlanRev(members),
+		updated_at: now,
+		secrets: collabSecrets,
+		forceRotate: !!draft.forceRotate,
+		revSame: !!draft.revSame,
+		failure: draft.failure || null,
+		activated_at: draft.activated_at || {},
+		continueMembers: draft.continueMembers !== false
+	};
+}
+function collabFillHosts(collabDraft, collabFleet) {
+	const broker = collabDraftBroker(collabDraft, collabFleet);
+	(collabDraft.members || []).forEach((m) => {
+		if (!m.picked) return;
+		if (!m.broker_host_edited) m.broker_host = brokerHostFor(m, broker);
+		if (!m.advertise_edited) m.advertise_base = collabAdvertiseFor(m) || m.advertise_base;
+	});
+}
+function collabMakeDraft(project, mode, collabSecrets) {
+	const bucket = project.group && project.group.buckets[0];
+	const keepExisting = (mode === "add" || mode === "edit") && !!bucket;
+	const gid = keepExisting ? bucket.group_id : collabDefaultGroupId(project.code);
+	const members = project.sites.map((s) => {
+		const prev = bucket && (bucket.latest.members || []).find((m) => collabSameMember(s, m));
+		const inGroup = !!(prev || bucket && collabCodeKey(s.configGroupId) === collabCodeKey(gid));
+		const block = collabMemberBlock(s, gid);
+		return {
+			origin: s.origin,
+			base: s.base,
+			serverName: s.serverName,
+			site: s.site,
+			siteKey: s.siteKey,
+			isDefault: s.isDefault,
+			code: s.code,
+			backend: s.backend,
+			backendPort: s.backendPort,
+			configGroupId: s.configGroupId,
+			groupRev: s.groupRev,
+			location: prev && prev.location || defaultLocation({
+				name: s.serverName,
+				origin: s.origin
+			}, s.site || "site"),
+			location_dbs: prev && prev.location_dbs ? prev.location_dbs.slice() : [],
+			broker_host: prev && prev.broker_host || "",
+			broker_host_edited: !!(prev && prev.broker_host),
+			advertise_base: prev && prev.advertise_base || collabAdvertiseFor(s),
+			advertise_edited: !!(prev && prev.advertise_base),
+			picked: keepExisting && inGroup && !block,
+			locked: keepExisting && inGroup && !block,
+			dbnums: null,
+			dbnumsErr: "",
+			joined_at: prev && prev.joined_at || ""
+		};
+	});
+	const keepSecrets = keepExisting ? collabSecrets : null;
+	return {
+		draft: {
+			mode,
+			project_code: project.code,
+			projectKey: project.key,
+			group_id: gid,
+			brokerOrigin: keepExisting && bucket.latest.broker && bucket.latest.broker.server || "",
+			brokerPort: keepExisting && bucket.latest.broker && bucket.latest.broker.port || 1883,
+			members,
+			plannedRev: null,
+			forceRotate: false
+		},
+		secrets: keepSecrets
+	};
+}
+function collabServerCapsOf({ collabFleet, agentInfo }, member) {
+	const origin = collabCodeKey(collabServerId(member));
+	const fleet = collabFleet || [];
+	for (let i = 0; i < fleet.length; i++) if (fleet[i] && origin && collabCodeKey(fleet[i].origin) === origin && Array.isArray(fleet[i].caps)) return fleet[i].caps;
+	if (!origin && typeof agentInfo !== "undefined" && agentInfo && Array.isArray(agentInfo.caps)) return agentInfo.caps;
+	return null;
+}
+function collabBrokerBase({ collabFleet, location }, group) {
+	const origin = group && group.broker && group.broker.server;
+	const fleet = collabFleet || [];
+	for (let i = 0; i < fleet.length; i++) if (fleet[i] && fleet[i].origin === origin) return fleet[i].base;
+	if (origin && typeof location !== "undefined" && origin === location.origin) return "";
+	return origin || "";
+}
+function collabStatusPlan({ collabProjects, collabGroupKey, collabFleet, collabSecrets, location }) {
+	const open = collabOpenBucket(collabProjects, collabGroupKey);
+	if (!open) return null;
+	const latest = open.bucket.latest;
+	const members = (latest.members || []).map((member) => {
+		const site = (open.project.sites || []).find((s) => collabSameMember(s, member));
+		return {
+			origin: site && site.origin || member.server,
+			base: site ? site.base : "",
+			site: member.site,
+			siteKey: site ? site.siteKey : "",
+			location: member.location,
+			location_dbs: member.location_dbs || [],
+			broker_host: member.broker_host,
+			advertise_base: member.advertise_base,
+			code: latest.project_code,
+			groupRev: site && site.groupRev != null ? site.groupRev : latest.rev,
+			serverName: site ? site.serverName : collabHost(member.server)
+		};
+	});
+	return {
+		mode: "create",
+		group_id: latest.group_id,
+		project_code: latest.project_code,
+		broker: {
+			origin: latest.broker && latest.broker.server || "",
+			base: collabBrokerBase({
+				collabFleet,
+				location
+			}, latest),
+			host: latest.broker && latest.broker.host,
+			port: latest.broker && latest.broker.port
+		},
+		members,
+		plannedRev: latest.rev,
+		secrets: collabSecrets,
+		updated_at: (/* @__PURE__ */ new Date()).toISOString()
+	};
+}
+function collabFirewallText(collabDraft, collabFleet) {
+	const origin = collabDraft && collabDraft.brokerOrigin;
+	const fleet = collabFleet || [];
+	for (let i = 0; i < fleet.length; i++) if (fleet[i] && (!origin || fleet[i].origin === origin) && fleet[i].broker && fleet[i].broker.firewall) return String(fleet[i].broker.firewall.command || "");
+	return "";
+}
+function collabSelectedEdge({ collabTopoSel, collabTopoCache }) {
+	if (!collabTopoSel || collabTopoSel.indexOf("edge:") !== 0) return null;
+	const key = collabTopoSel.slice(5);
+	const edges = collabTopoCache && collabTopoCache.edges || [];
+	for (let i = 0; i < edges.length; i++) if (edges[i].key === key) return edges[i];
+	return null;
 }
 // src/domain/sha256.js
 var Sha256 = class Sha256 {
@@ -8451,10 +10279,15 @@ var useFleetStore = defineStore("fleet", () => {
 	const agentInfo = /* @__PURE__ */ shallowRef(null);
 	/** 各台服务器探测到的状况，键是服务器地址（本页所在的那台是空串） */
 	const fleetCache = /* @__PURE__ */ ref({});
+	/** 各台服务器上的站点清单。本页所在的那台通常以 siteRows 为准，这里只放巡检顺带读到的 */
+	const sitesByBase = /* @__PURE__ */ ref({});
+	/** 各站点有没有组网，键是 collabKeyOf(服务器地址, 站点取值) */
+	const siteCollab = /* @__PURE__ */ ref({});
 	/** 已保存的服务器，画下拉框和侧栏用；由 refreshSaved() 跟上浏览器里存的那份 */
 	const savedServers = /* @__PURE__ */ shallowRef(loadSavedServers());
 	let savedRaw = localStorage.getItem(SERVERS_KEY);
 	let sitesSeq = 0;
+	let treeSeq = 0;
 	let probing = false;
 	function refreshSaved() {
 		const raw = localStorage.getItem(SERVERS_KEY);
@@ -8611,9 +10444,7 @@ var useFleetStore = defineStore("fleet", () => {
 			okLabel: "移除"
 		})) return;
 		localStorage.setItem(SERVERS_KEY, JSON.stringify(loadSavedServers().filter((x) => x.base !== base)));
-		const cache = { ...fleetCache.value };
-		delete cache[base];
-		fleetCache.value = cache;
+		forgetProbe(base);
 		rememberSite(base, "");
 		for (const h of removedHooks) if (h.forget) h.forget(base);
 		if (activeBase.value === base) switchTarget("");
@@ -8632,6 +10463,80 @@ var useFleetStore = defineStore("fleet", () => {
 			...fleetCache.value,
 			[base]: info
 		};
+	}
+	/** 跨服务器探测用的超时：读不到就按上一轮的结果画，不能把巡检拖住 */
+	function treeSignal() {
+		const T = globalThis.AbortSignal;
+		return T && typeof T.timeout === "function" ? T.timeout(4e3) : void 0;
+	}
+	/**
+	* 侧栏的跨服务器站点清单和组网状态。本页所在的那台用已经读到的 siteRows；其余每台问一次 /v1/sites，
+	* 再给每个站点问一次 /v1/collab/status。读不到就留着上一轮的结果，由状态轮询那边把服务器画成离线。
+	*/
+	async function probeFleetTree() {
+		const seq = ++treeSeq;
+		const targets = [{
+			base: "",
+			tok: localStorage.getItem("aios_agent_token") || ""
+		}].concat(loadSavedServers().filter((x) => x.base && x.base !== origin).map((x) => ({
+			base: x.base,
+			tok: x.token || ""
+		})));
+		const nextSites = { ...sitesByBase.value };
+		const nextCollab = { ...siteCollab.value };
+		await Promise.all(targets.map(async (t) => {
+			let rows = null;
+			if (!t.base) rows = siteRows.value;
+			else try {
+				const res = await api$1("/v1/sites", {
+					silentAuth: true,
+					signal: treeSignal()
+				}, {
+					base: t.base,
+					token: t.tok
+				});
+				if (res && res.schema === 1 && Array.isArray(res.sites)) rows = res.sites;
+			} catch (_) {}
+			if (seq !== treeSeq) return;
+			if (rows) nextSites[t.base] = rows;
+			const cached = fleetCache.value[t.base] || {};
+			const list = rows && rows.length ? rows : [{
+				name: cached.name || "",
+				is_default: true,
+				state: "configured",
+				dir: "",
+				ports: null,
+				version: "",
+				services: null,
+				code: ""
+			}];
+			await Promise.all(list.map(async (row) => {
+				const key = row.is_default ? "" : String(row.name || "");
+				if (!row.is_default && !key) return;
+				if (row.state === "missing") return;
+				try {
+					const data = collabUnwrap(await api$1("/v1/collab/status", {
+						site: key,
+						silentAuth: true,
+						signal: treeSignal()
+					}, {
+						base: t.base,
+						token: t.tok
+					}));
+					if (seq !== treeSeq) return;
+					nextCollab[collabKeyOf(t.base, key)] = {
+						configured: !!(data && data.configured),
+						active: !!(data && data.active),
+						group_id: String(data && data.group_id || ""),
+						project_code: String(data && data.project_code || ""),
+						location: String(data && data.location || "")
+					};
+				} catch (_) {}
+			}));
+		}));
+		if (seq !== treeSeq) return;
+		sitesByBase.value = nextSites;
+		siteCollab.value = nextCollab;
 	}
 	async function probeAll() {
 		if (probing) return;
@@ -8681,6 +10586,9 @@ var useFleetStore = defineStore("fleet", () => {
 					});
 				}
 			}));
+			try {
+				await probeFleetTree();
+			} catch (_) {}
 		} finally {
 			probing = false;
 		}
@@ -8909,6 +10817,12 @@ var useFleetStore = defineStore("fleet", () => {
 		const cache = { ...fleetCache.value };
 		delete cache[base];
 		fleetCache.value = cache;
+		const sites = { ...sitesByBase.value };
+		delete sites[base];
+		sitesByBase.value = sites;
+		const collab = {};
+		for (const [key, value] of Object.entries(siteCollab.value)) if (!key.startsWith(base + "\0")) collab[key] = value;
+		siteCollab.value = collab;
 	}
 	/** 连接框标题栏的「粘贴分享链接导入…」 */
 	function switchManualToImport() {
@@ -9368,6 +11282,8 @@ var useFleetStore = defineStore("fleet", () => {
 		epoch,
 		agentInfo,
 		fleetCache,
+		sitesByBase,
+		siteCollab,
 		savedServers,
 		sites,
 		serverChoices,
@@ -13677,50 +15593,123 @@ var _hoisted_4$68 = {
 	id: "fleet-rows",
 	class: "sidebar-rows"
 };
-var _hoisted_5$59 = [
-	"data-base",
-	"aria-current",
-	"data-tip",
-	"onClick"
-];
-var _hoisted_6$50 = { class: "site-text" };
-var _hoisted_7$50 = { class: "site-line" };
-var _hoisted_8$50 = { class: "site-name" };
-var _hoisted_9$44 = { class: "site-sub" };
-var _hoisted_10$41 = [
-	"data-share",
-	"aria-label",
-	"onClick"
-];
-var _hoisted_11$39 = [
-	"data-edit",
-	"aria-label",
-	"onClick"
-];
-var _hoisted_12$38 = [
-	"data-del",
-	"aria-label",
-	"onClick"
-];
-var _hoisted_13$35 = {
+var _hoisted_5$59 = ["data-project"];
+var _hoisted_6$50 = ["data-tip"];
+var _hoisted_7$50 = ["aria-label"];
+var _hoisted_8$50 = { class: "project-name" };
+var _hoisted_9$44 = {
 	key: 0,
-	class: "site-kids",
-	role: "group",
-	"aria-label": "这台服务器上的站点"
+	class: "project-code"
 };
-var _hoisted_14$33 = [
+var _hoisted_10$41 = { class: "project-count" };
+var _hoisted_11$39 = ["aria-label"];
+var _hoisted_12$38 = [
+	"data-base",
 	"data-site",
 	"aria-current",
 	"aria-disabled",
 	"data-tip",
 	"onClick"
 ];
-var _hoisted_15$31 = { class: "site-kid-name" };
-var _hoisted_16$30 = {
+var _hoisted_13$35 = { class: "site-kid-name" };
+var _hoisted_14$33 = {
 	key: 0,
 	class: "site-kid-tag"
 };
-var _hoisted_17$28 = { class: "sidebar-foot" };
+var _hoisted_15$31 = ["aria-label", "data-tip"];
+var _hoisted_16$30 = [
+	"data-share",
+	"aria-label",
+	"onClick"
+];
+var _hoisted_17$28 = [
+	"data-edit",
+	"aria-label",
+	"onClick"
+];
+var _hoisted_18$27 = [
+	"data-del",
+	"aria-label",
+	"onClick"
+];
+var _hoisted_19$24 = [
+	"data-base",
+	"data-site",
+	"aria-current",
+	"aria-disabled",
+	"data-tip",
+	"onClick"
+];
+var _hoisted_20$22 = { class: "site-text" };
+var _hoisted_21$22 = { class: "site-line" };
+var _hoisted_22$20 = { class: "site-name" };
+var _hoisted_23$19 = {
+	key: 0,
+	class: "site-kid-tag"
+};
+var _hoisted_24$18 = ["aria-label", "data-tip"];
+var _hoisted_25$17 = { class: "site-sub" };
+var _hoisted_26$16 = [
+	"data-share",
+	"aria-label",
+	"onClick"
+];
+var _hoisted_27$14 = [
+	"data-edit",
+	"aria-label",
+	"onClick"
+];
+var _hoisted_28$13 = [
+	"data-del",
+	"aria-label",
+	"onClick"
+];
+var _hoisted_29$13 = [
+	"data-base",
+	"aria-current",
+	"data-tip",
+	"onClick"
+];
+var _hoisted_30$12 = { class: "site-text" };
+var _hoisted_31$12 = { class: "site-line" };
+var _hoisted_32$11 = { class: "site-name" };
+var _hoisted_33$11 = ["aria-label", "data-tip"];
+var _hoisted_34$10 = { class: "site-sub" };
+var _hoisted_35$8 = [
+	"data-share",
+	"aria-label",
+	"onClick"
+];
+var _hoisted_36$8 = [
+	"data-edit",
+	"aria-label",
+	"onClick"
+];
+var _hoisted_37$7 = [
+	"data-del",
+	"aria-label",
+	"onClick"
+];
+var _hoisted_38$7 = {
+	key: 0,
+	class: "site-kids",
+	role: "group",
+	"aria-label": "这台服务器上的站点"
+};
+var _hoisted_39$7 = [
+	"data-site",
+	"aria-current",
+	"aria-disabled",
+	"data-tip",
+	"onClick"
+];
+var _hoisted_40$7 = { class: "site-kid-name" };
+var _hoisted_41$7 = {
+	key: 0,
+	class: "site-kid-tag"
+};
+var _hoisted_42$7 = ["aria-label", "data-tip"];
+var _hoisted_43$7 = { class: "sidebar-foot" };
 // src/components/layout/FleetSidebar.vue
 var FleetSidebar_default = /* @__PURE__ */ defineComponent({
 	__name: "FleetSidebar",
@@ -13738,9 +15727,51 @@ var FleetSidebar_default = /* @__PURE__ */ defineComponent({
 			cls: "sm"
 		});
 		SiteMark.props = ["health"];
+		const NetIcon = () => h("svg", {
+			class: "ico",
+			viewBox: "0 0 24 24",
+			"aria-hidden": "true"
+		}, [
+			h("circle", {
+				cx: "12",
+				cy: "5",
+				r: "2.5"
+			}),
+			h("circle", {
+				cx: "5",
+				cy: "19",
+				r: "2.5"
+			}),
+			h("circle", {
+				cx: "19",
+				cy: "19",
+				r: "2.5"
+			}),
+			h("path", { d: "M12 7.5v4M10.2 12.8 6.5 16.8M13.8 12.8l3.7 4" })
+		]);
 		const toneOf = (hl) => hl === "ok" || hl === "bad" || hl === "warn" ? hl : "";
 		const wordClsOf = (hl) => hl === "bad" ? "w-bad" : hl === "warn" ? "w-warn" : "";
-		const rows = computed$2(() => fleet.serverRows.map((item) => {
+		const netOf = (c) => c && c.configured ? {
+			tone: c.active ? "ok" : "warn",
+			tip: "已组网" + (c.group_id ? " " + c.group_id : "") + " · " + (c.active ? "实时同步中" : "已配置，未启动")
+		} : {
+			tone: "off",
+			tip: "未组网"
+		};
+		const tree = computed$2(() => buildFleetTree({
+			servers: fleet.serverRows,
+			currentBase: fleet.activeBase || "",
+			currentSites: fleet.sites,
+			curSite: fleet.curSite,
+			sitesByBase: fleet.sitesByBase,
+			siteCollab: fleet.siteCollab,
+			fleetCache: fleet.fleetCache,
+			activeSiteInfo: status.activeSiteInfo,
+			pageHost: fleet.pageHost
+		}));
+		const groupedBases = computed$2(() => new Set(tree.value.groups.flatMap((g) => g.sites.map((s) => s.base))));
+		const flatNodes = computed$2(() => tree.value.ungrouped.filter((n) => groupedBases.value.has(n.base)));
+		const rows = computed$2(() => fleet.serverRows.filter((item) => !groupedBases.value.has(item.base)).map((item) => {
 			const isSel = (fleet.activeBase || "") === item.base;
 			let info = fleet.fleetCache[item.base];
 			if (isSel && status.activeSiteInfo && !fleet.curSite) info = status.activeSiteInfo;
@@ -13749,6 +15780,7 @@ var FleetSidebar_default = /* @__PURE__ */ defineComponent({
 			const word = i.word || "连接中";
 			const addr = item.isCurrent ? fleet.pageHost : hostOf(item.base);
 			const title = item.name || i.name || (item.isCurrent ? "当前站点" : addr);
+			const net = netOf(fleet.siteCollab[collabKeyOf(item.base, "")]);
 			return {
 				base: item.base,
 				isCurrent: item.isCurrent,
@@ -13759,11 +15791,14 @@ var FleetSidebar_default = /* @__PURE__ */ defineComponent({
 				title,
 				tone: toneOf(health),
 				wordCls: wordClsOf(health),
-				tip: `${title}\n${addr}\n${i.full || word}`
+				tip: `${title}\n${addr}\n${i.full || word}`,
+				netTone: net.tone,
+				netTip: net.tip
 			};
 		}));
 		const kids = computed$2(() => {
-			const list = fleet.sites;
+			const grouped = tree.value.groups.flatMap((g) => g.sites.filter((s) => s.base === (fleet.activeBase || "")).map((s) => s.siteKey));
+			const list = fleet.sites.filter((row) => grouped.indexOf(siteKey(row)) < 0);
 			const many = list.length > 1;
 			const ctx = {
 				curSite: fleet.curSite,
@@ -13785,6 +15820,7 @@ var FleetSidebar_default = /* @__PURE__ */ defineComponent({
 					info.full || info.word || "",
 					gone ? "把它的文件夹放回原处，再重启代理" : ""
 				].filter(Boolean).join("\n");
+				const net = netOf(fleet.siteCollab[collabKeyOf(fleet.activeBase || "", key)]);
 				return {
 					key,
 					isCur: key === fleet.curSite,
@@ -13795,12 +15831,20 @@ var FleetSidebar_default = /* @__PURE__ */ defineComponent({
 					word: info.word || "",
 					tone: toneOf(health),
 					wordCls: wordClsOf(health),
-					tip
+					tip,
+					netTone: net.tone,
+					netTip: net.tip
 				};
 			});
 		});
 		function pickServer(base) {
 			if (base !== (fleet.activeBase || "")) fleet.switchTarget(base);
+		}
+		/** 点一个站点：同一台服务器上换站点，另一台就换服务器并落到那个站点 */
+		function pickSite(base, key, gone) {
+			if (gone) return;
+			if (base === (fleet.activeBase || "")) fleet.switchSite(key);
+			else fleet.switchTarget(base, void 0, key);
 		}
 		return (_ctx, _cache) => {
 			return openBlock(), createElementBlock("aside", {
@@ -13808,13 +15852,13 @@ var FleetSidebar_default = /* @__PURE__ */ defineComponent({
 				class: normalizeClass(["sidebar", { collapsed: unref(ui).sidebarCollapsed }]),
 				"aria-label": "站点列表"
 			}, [
-				createBaseVNode("div", _hoisted_1$75, [_cache[6] || (_cache[6] = createBaseVNode("span", { class: "sidebar-title" }, "站点", -1)), createBaseVNode("div", _hoisted_2$73, [createBaseVNode("button", {
+				createBaseVNode("div", _hoisted_1$75, [_cache[8] || (_cache[8] = createBaseVNode("span", { class: "sidebar-title" }, "站点", -1)), createBaseVNode("div", _hoisted_2$73, [createBaseVNode("button", {
 					id: "btn-sidebar-share",
 					class: "icon-btn sm",
 					"aria-label": "分享站点配置",
 					"data-tip": "生成站点分享链接",
 					onClick: _cache[0] || (_cache[0] = ($event) => unref(fleet).openShareSitesModal())
-				}, [..._cache[4] || (_cache[4] = [createBaseVNode("svg", {
+				}, [..._cache[6] || (_cache[6] = [createBaseVNode("svg", {
 					class: "ico",
 					"aria-hidden": "true"
 				}, [createBaseVNode("use", { href: "#i-share" })], -1)])]), createBaseVNode("button", {
@@ -13824,90 +15868,273 @@ var FleetSidebar_default = /* @__PURE__ */ defineComponent({
 					"aria-expanded": unref(ui).sidebarCollapsed ? "false" : "true",
 					"data-tip": (unref(ui).sidebarCollapsed ? "展开站点列表" : "收起站点列表") + "（Ctrl+B）",
 					onClick: _cache[1] || (_cache[1] = ($event) => unref(ui).toggleSidebar())
-				}, [..._cache[5] || (_cache[5] = [createBaseVNode("svg", {
+				}, [..._cache[7] || (_cache[7] = [createBaseVNode("svg", {
 					class: "ico",
 					"aria-hidden": "true"
 				}, [createBaseVNode("use", { href: "#i-sidebar" })], -1)])], 8, _hoisted_3$71)])]),
-				createBaseVNode("div", _hoisted_4$68, [(openBlock(true), createElementBlock(Fragment, null, renderList(rows.value, (item) => {
-					return openBlock(), createElementBlock(Fragment, { key: item.base }, [createBaseVNode("div", { class: normalizeClass(["site-row", { active: item.isSel }]) }, [createBaseVNode("button", {
-						type: "button",
-						class: "site-main",
-						"data-base": item.base,
-						"aria-current": item.isSel ? "true" : void 0,
-						"data-tip": item.tip,
-						onClick: ($event) => pickServer(item.base)
-					}, [createBaseVNode("span", { class: normalizeClass(["site-mark", item.tone]) }, [createVNode(SiteMark, { health: item.health }, null, 8, ["health"])], 2), createBaseVNode("span", _hoisted_6$50, [createBaseVNode("span", _hoisted_7$50, [createBaseVNode("span", _hoisted_8$50, toDisplayString(item.title), 1), createBaseVNode("span", { class: normalizeClass(["site-word", item.wordCls]) }, toDisplayString(item.word), 3)]), createBaseVNode("span", _hoisted_9$44, toDisplayString(item.addr), 1)])], 8, _hoisted_5$59), item.isCurrent ? (openBlock(), createElementBlock("button", {
-						key: 0,
-						type: "button",
-						class: "site-share only",
-						"data-share": "",
-						"aria-label": "分享当前站点",
-						"data-tip": "分享此站点链接",
-						onClick: _cache[2] || (_cache[2] = ($event) => unref(fleet).openShareSitesModal(""))
-					}, [createVNode(AppIcon_default, {
-						name: "share",
-						cls: "sm"
-					})])) : (openBlock(), createElementBlock(Fragment, { key: 1 }, [
-						createBaseVNode("button", {
+				createBaseVNode("div", _hoisted_4$68, [
+					(openBlock(true), createElementBlock(Fragment, null, renderList(tree.value.groups, (g) => {
+						return openBlock(), createElementBlock("div", {
+							key: "project:" + g.key,
+							class: "project-group",
+							"data-project": g.key
+						}, [createBaseVNode("div", {
+							class: "project-head",
+							"data-tip": g.netTip
+						}, [
+							createBaseVNode("span", {
+								class: normalizeClass(["project-mark", g.netTone]),
+								role: "img",
+								"aria-label": g.netTip
+							}, [createVNode(NetIcon)], 10, _hoisted_7$50),
+							createBaseVNode("span", _hoisted_8$50, toDisplayString(g.title), 1),
+							g.code ? (openBlock(), createElementBlock("span", _hoisted_9$44, toDisplayString(g.code), 1)) : createCommentVNode("", true),
+							createBaseVNode("span", _hoisted_10$41, toDisplayString(g.sites.length), 1)
+						], 8, _hoisted_6$50), createBaseVNode("div", {
+							class: "site-kids",
+							role: "group",
+							"aria-label": g.title + " 的站点"
+						}, [(openBlock(true), createElementBlock(Fragment, null, renderList(g.sites, (k) => {
+							return openBlock(), createElementBlock("div", {
+								key: k.base + ":" + k.siteKey,
+								class: "site-kid-row"
+							}, [createBaseVNode("button", {
+								type: "button",
+								class: normalizeClass(["site-kid", {
+									active: k.isActive,
+									gone: k.gone
+								}]),
+								"data-base": k.base,
+								"data-site": k.siteKey,
+								"aria-current": k.isActive ? "true" : void 0,
+								"aria-disabled": k.gone ? "true" : void 0,
+								"data-tip": k.tip,
+								onClick: ($event) => pickSite(k.base, k.siteKey, k.gone)
+							}, [
+								createBaseVNode("span", { class: normalizeClass(["site-mark", toneOf(k.health)]) }, [createVNode(SiteMark, { health: k.health }, null, 8, ["health"])], 2),
+								createBaseVNode("span", _hoisted_13$35, toDisplayString(k.serverLabel), 1),
+								k.tag ? (openBlock(), createElementBlock("span", _hoisted_14$33, toDisplayString(k.tag), 1)) : createCommentVNode("", true),
+								createBaseVNode("span", { class: normalizeClass(["site-word", wordClsOf(k.health)]) }, toDisplayString(k.word), 3),
+								createBaseVNode("span", {
+									class: normalizeClass(["site-net", k.netTone]),
+									role: "img",
+									"aria-label": k.netTip,
+									"data-tip": k.netTip
+								}, [createVNode(NetIcon)], 10, _hoisted_15$31)
+							], 10, _hoisted_12$38), k.isCurrentServer ? (openBlock(), createElementBlock("button", {
+								key: 0,
+								type: "button",
+								class: "site-share only",
+								"data-share": "",
+								"aria-label": "分享当前站点",
+								"data-tip": "分享此站点链接",
+								onClick: _cache[2] || (_cache[2] = ($event) => unref(fleet).openShareSitesModal(""))
+							}, [createVNode(AppIcon_default, {
+								name: "share",
+								cls: "sm"
+							})])) : (openBlock(), createElementBlock(Fragment, { key: 1 }, [
+								createBaseVNode("button", {
+									type: "button",
+									class: "site-share",
+									"data-share": k.base,
+									"aria-label": "分享 " + k.addr,
+									"data-tip": "分享此站点链接",
+									onClick: ($event) => unref(fleet).openShareSitesModal(k.base)
+								}, [createVNode(AppIcon_default, {
+									name: "share",
+									cls: "sm"
+								})], 8, _hoisted_16$30),
+								createBaseVNode("button", {
+									type: "button",
+									class: "site-edit",
+									"data-edit": k.base,
+									"aria-label": "编辑 " + k.addr,
+									"data-tip": "编辑服务器",
+									onClick: ($event) => unref(fleet).openEditServerModal(k.base)
+								}, [createVNode(AppIcon_default, {
+									name: "edit",
+									cls: "sm"
+								})], 8, _hoisted_17$28),
+								createBaseVNode("button", {
+									type: "button",
+									class: "site-del",
+									"data-del": k.base,
+									"aria-label": "从列表移除 " + k.addr,
+									"data-tip": "从列表移除",
+									onClick: ($event) => unref(fleet).removeSavedServer(k.base)
+								}, [createVNode(AppIcon_default, {
+									name: "x",
+									cls: "sm"
+								})], 8, _hoisted_18$27)
+							], 64))]);
+						}), 128))], 8, _hoisted_11$39)], 8, _hoisted_5$59);
+					}), 128)),
+					(openBlock(true), createElementBlock(Fragment, null, renderList(flatNodes.value, (n) => {
+						return openBlock(), createElementBlock("div", {
+							key: "site:" + n.base + ":" + n.siteKey,
+							class: normalizeClass(["site-row", { active: n.isActive }])
+						}, [createBaseVNode("button", {
 							type: "button",
-							class: "site-share",
-							"data-share": item.base,
-							"aria-label": "分享 " + item.addr,
+							class: "site-main",
+							"data-base": n.base,
+							"data-site": n.siteKey,
+							"aria-current": n.isActive ? "true" : void 0,
+							"aria-disabled": n.gone ? "true" : void 0,
+							"data-tip": n.tip,
+							onClick: ($event) => pickSite(n.base, n.siteKey, n.gone)
+						}, [createBaseVNode("span", { class: normalizeClass(["site-mark", toneOf(n.health)]) }, [createVNode(SiteMark, { health: n.health }, null, 8, ["health"])], 2), createBaseVNode("span", _hoisted_20$22, [createBaseVNode("span", _hoisted_21$22, [
+							createBaseVNode("span", _hoisted_22$20, toDisplayString(n.title), 1),
+							n.defaultTag ? (openBlock(), createElementBlock("span", _hoisted_23$19, "默认")) : createCommentVNode("", true),
+							createBaseVNode("span", { class: normalizeClass(["site-word", wordClsOf(n.health)]) }, toDisplayString(n.word), 3),
+							createBaseVNode("span", {
+								class: normalizeClass(["site-net", n.netTone]),
+								role: "img",
+								"aria-label": n.netTip,
+								"data-tip": n.netTip
+							}, [createVNode(NetIcon)], 10, _hoisted_24$18)
+						]), createBaseVNode("span", _hoisted_25$17, toDisplayString(n.serverLabel === n.addr ? n.addr : n.serverLabel + " · " + n.addr), 1)])], 8, _hoisted_19$24), n.isCurrentServer ? (openBlock(), createElementBlock("button", {
+							key: 0,
+							type: "button",
+							class: "site-share only",
+							"data-share": "",
+							"aria-label": "分享当前站点",
 							"data-tip": "分享此站点链接",
-							onClick: ($event) => unref(fleet).openShareSitesModal(item.base)
+							onClick: _cache[3] || (_cache[3] = ($event) => unref(fleet).openShareSitesModal(""))
 						}, [createVNode(AppIcon_default, {
 							name: "share",
 							cls: "sm"
-						})], 8, _hoisted_10$41),
-						createBaseVNode("button", {
+						})])) : (openBlock(), createElementBlock(Fragment, { key: 1 }, [
+							createBaseVNode("button", {
+								type: "button",
+								class: "site-share",
+								"data-share": n.base,
+								"aria-label": "分享 " + n.addr,
+								"data-tip": "分享此站点链接",
+								onClick: ($event) => unref(fleet).openShareSitesModal(n.base)
+							}, [createVNode(AppIcon_default, {
+								name: "share",
+								cls: "sm"
+							})], 8, _hoisted_26$16),
+							createBaseVNode("button", {
+								type: "button",
+								class: "site-edit",
+								"data-edit": n.base,
+								"aria-label": "编辑 " + n.addr,
+								"data-tip": "编辑服务器",
+								onClick: ($event) => unref(fleet).openEditServerModal(n.base)
+							}, [createVNode(AppIcon_default, {
+								name: "edit",
+								cls: "sm"
+							})], 8, _hoisted_27$14),
+							createBaseVNode("button", {
+								type: "button",
+								class: "site-del",
+								"data-del": n.base,
+								"aria-label": "从列表移除 " + n.addr,
+								"data-tip": "从列表移除",
+								onClick: ($event) => unref(fleet).removeSavedServer(n.base)
+							}, [createVNode(AppIcon_default, {
+								name: "x",
+								cls: "sm"
+							})], 8, _hoisted_28$13)
+						], 64))], 2);
+					}), 128)),
+					(openBlock(true), createElementBlock(Fragment, null, renderList(rows.value, (item) => {
+						return openBlock(), createElementBlock(Fragment, { key: item.base }, [createBaseVNode("div", { class: normalizeClass(["site-row", { active: item.isSel }]) }, [createBaseVNode("button", {
 							type: "button",
-							class: "site-edit",
-							"data-edit": item.base,
-							"aria-label": "编辑 " + item.addr,
-							"data-tip": "编辑服务器",
-							onClick: ($event) => unref(fleet).openEditServerModal(item.base)
+							class: "site-main",
+							"data-base": item.base,
+							"aria-current": item.isSel ? "true" : void 0,
+							"data-tip": item.tip,
+							onClick: ($event) => pickServer(item.base)
+						}, [createBaseVNode("span", { class: normalizeClass(["site-mark", item.tone]) }, [createVNode(SiteMark, { health: item.health }, null, 8, ["health"])], 2), createBaseVNode("span", _hoisted_30$12, [createBaseVNode("span", _hoisted_31$12, [
+							createBaseVNode("span", _hoisted_32$11, toDisplayString(item.title), 1),
+							createBaseVNode("span", { class: normalizeClass(["site-word", item.wordCls]) }, toDisplayString(item.word), 3),
+							createBaseVNode("span", {
+								class: normalizeClass(["site-net", item.netTone]),
+								role: "img",
+								"aria-label": item.netTip,
+								"data-tip": item.netTip
+							}, [createVNode(NetIcon)], 10, _hoisted_33$11)
+						]), createBaseVNode("span", _hoisted_34$10, toDisplayString(item.addr), 1)])], 8, _hoisted_29$13), item.isCurrent ? (openBlock(), createElementBlock("button", {
+							key: 0,
+							type: "button",
+							class: "site-share only",
+							"data-share": "",
+							"aria-label": "分享当前站点",
+							"data-tip": "分享此站点链接",
+							onClick: _cache[4] || (_cache[4] = ($event) => unref(fleet).openShareSitesModal(""))
 						}, [createVNode(AppIcon_default, {
-							name: "edit",
+							name: "share",
 							cls: "sm"
-						})], 8, _hoisted_11$39),
-						createBaseVNode("button", {
-							type: "button",
-							class: "site-del",
-							"data-del": item.base,
-							"aria-label": "从列表移除 " + item.addr,
-							"data-tip": "从列表移除",
-							onClick: ($event) => unref(fleet).removeSavedServer(item.base)
-						}, [createVNode(AppIcon_default, {
-							name: "x",
-							cls: "sm"
-						})], 8, _hoisted_12$38)
-					], 64))], 2), item.isSel && kids.value.length ? (openBlock(), createElementBlock("div", _hoisted_13$35, [(openBlock(true), createElementBlock(Fragment, null, renderList(kids.value, (k) => {
-						return openBlock(), createElementBlock("button", {
-							key: k.key,
-							type: "button",
-							class: normalizeClass(["site-kid", {
-								active: k.isCur,
-								gone: k.gone
-							}]),
-							"data-site": k.key,
-							"aria-current": k.isCur ? "true" : void 0,
-							"aria-disabled": k.gone ? "true" : void 0,
-							"data-tip": k.tip,
-							onClick: ($event) => unref(fleet).switchSite(k.key)
-						}, [
-							createBaseVNode("span", { class: normalizeClass(["site-mark", k.tone]) }, [createVNode(SiteMark, { health: k.health }, null, 8, ["health"])], 2),
-							createBaseVNode("span", _hoisted_15$31, toDisplayString(k.title), 1),
-							k.tag ? (openBlock(), createElementBlock("span", _hoisted_16$30, "默认")) : createCommentVNode("", true),
-							createBaseVNode("span", { class: normalizeClass(["site-word", k.wordCls]) }, toDisplayString(k.word), 3)
-						], 10, _hoisted_14$33);
-					}), 128))])) : createCommentVNode("", true)], 64);
-				}), 128))]),
-				createBaseVNode("div", _hoisted_17$28, [createBaseVNode("button", {
+						})])) : (openBlock(), createElementBlock(Fragment, { key: 1 }, [
+							createBaseVNode("button", {
+								type: "button",
+								class: "site-share",
+								"data-share": item.base,
+								"aria-label": "分享 " + item.addr,
+								"data-tip": "分享此站点链接",
+								onClick: ($event) => unref(fleet).openShareSitesModal(item.base)
+							}, [createVNode(AppIcon_default, {
+								name: "share",
+								cls: "sm"
+							})], 8, _hoisted_35$8),
+							createBaseVNode("button", {
+								type: "button",
+								class: "site-edit",
+								"data-edit": item.base,
+								"aria-label": "编辑 " + item.addr,
+								"data-tip": "编辑服务器",
+								onClick: ($event) => unref(fleet).openEditServerModal(item.base)
+							}, [createVNode(AppIcon_default, {
+								name: "edit",
+								cls: "sm"
+							})], 8, _hoisted_36$8),
+							createBaseVNode("button", {
+								type: "button",
+								class: "site-del",
+								"data-del": item.base,
+								"aria-label": "从列表移除 " + item.addr,
+								"data-tip": "从列表移除",
+								onClick: ($event) => unref(fleet).removeSavedServer(item.base)
+							}, [createVNode(AppIcon_default, {
+								name: "x",
+								cls: "sm"
+							})], 8, _hoisted_37$7)
+						], 64))], 2), item.isSel && kids.value.length ? (openBlock(), createElementBlock("div", _hoisted_38$7, [(openBlock(true), createElementBlock(Fragment, null, renderList(kids.value, (k) => {
+							return openBlock(), createElementBlock("button", {
+								key: k.key,
+								type: "button",
+								class: normalizeClass(["site-kid", {
+									active: k.isCur,
+									gone: k.gone
+								}]),
+								"data-site": k.key,
+								"aria-current": k.isCur ? "true" : void 0,
+								"aria-disabled": k.gone ? "true" : void 0,
+								"data-tip": k.tip,
+								onClick: ($event) => unref(fleet).switchSite(k.key)
+							}, [
+								createBaseVNode("span", { class: normalizeClass(["site-mark", k.tone]) }, [createVNode(SiteMark, { health: k.health }, null, 8, ["health"])], 2),
+								createBaseVNode("span", _hoisted_40$7, toDisplayString(k.title), 1),
+								k.tag ? (openBlock(), createElementBlock("span", _hoisted_41$7, "默认")) : createCommentVNode("", true),
+								createBaseVNode("span", { class: normalizeClass(["site-word", k.wordCls]) }, toDisplayString(k.word), 3),
+								createBaseVNode("span", {
+									class: normalizeClass(["site-net", k.netTone]),
+									role: "img",
+									"aria-label": k.netTip,
+									"data-tip": k.netTip
+								}, [createVNode(NetIcon)], 10, _hoisted_42$7)
+							], 10, _hoisted_39$7);
+						}), 128))])) : createCommentVNode("", true)], 64);
+					}), 128))
+				]),
+				createBaseVNode("div", _hoisted_43$7, [createBaseVNode("button", {
 					class: "sidebar-add-btn",
 					"aria-label": "连接或导入站点",
 					"data-tip": "粘贴分享链接快速导入站点，或手动填 IP 连接",
-					onClick: _cache[3] || (_cache[3] = ($event) => unref(fleet).openImportSitesModal())
-				}, [..._cache[7] || (_cache[7] = [createBaseVNode("svg", {
+					onClick: _cache[5] || (_cache[5] = ($event) => unref(fleet).openImportSitesModal())
+				}, [..._cache[9] || (_cache[9] = [createBaseVNode("svg", {
 					class: "ico",
 					"aria-hidden": "true"
 				}, [createBaseVNode("use", { href: "#i-link" })], -1), createBaseVNode("span", { class: "lbl" }, "连接 / 导入站点…", -1)])])])
@@ -16187,1664 +18414,6 @@ var vSelectValue = {
 	mounted: (el, binding) => apply(el, binding.value),
 	updated: (el, binding) => apply(el, binding.value)
 };
-// src/domain/collabPlan.js
-function collabIdOk(raw) {
-	return /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(String(raw == null ? "" : raw).trim());
-}
-function collabFitId(raw) {
-	let s = String(raw == null ? "" : raw).replace(/[^A-Za-z0-9_-]/g, "-").replace(/^[^A-Za-z0-9]+/, "");
-	if (!s) s = "m";
-	if (s.length > 32) s = s.slice(0, 32);
-	return collabIdOk(s) ? s : "m";
-}
-function collabCodeKey(raw) {
-	return String(raw == null ? "" : raw).trim().toLowerCase();
-}
-function collabHost(raw) {
-	const s = String(raw == null ? "" : raw).trim();
-	if (!s) return "";
-	try {
-		return new URL(/^https?:\/\//i.test(s) ? s : "http://" + s).hostname || "";
-	} catch (_) {
-		return "";
-	}
-}
-function collabServerId(node) {
-	if (!node) return "";
-	if (typeof node === "string") return node;
-	return String(node.origin || node.server || "");
-}
-function collabMemberKey(m) {
-	const origin = collabCodeKey(collabServerId(m));
-	const site = collabCodeKey(m && (m.site || m.name));
-	return origin + "|" + site;
-}
-function collabSiteArg(m) {
-	if (!m) return "";
-	if (m.siteKey != null) return String(m.siteKey);
-	if (m.isDefault || m.is_default) return "";
-	return String(m.site || m.name || "");
-}
-function collabApiBase(node) {
-	if (!node || node.base == null) return "";
-	return node.base;
-}
-function defaultLocation(server, site) {
-	let id = "";
-	if (server && typeof server === "object") id = String(server.name || "").trim() || collabHost(server.origin || server.base) || "local";
-	else id = String(server || "").trim() || "local";
-	const siteName = String(site || "").trim() || "site";
-	return collabFitId(id + "-" + siteName);
-}
-function brokerHostFor(member, broker) {
-	const a = collabCodeKey(collabServerId(member));
-	const b = collabCodeKey(collabServerId(broker));
-	if (a && a === b) return "127.0.0.1";
-	return collabHost(broker && (broker.host || broker.origin || broker.base));
-}
-function collabAdvertiseFor(member) {
-	const host = collabHost(member && (member.origin || member.base));
-	const port = member && Number(member.backendPort);
-	if (!host || !port) return "";
-	return "http://" + (host.indexOf(":") >= 0 ? "[" + host + "]" : host) + ":" + port;
-}
-function collabAdvertiseOk(raw) {
-	try {
-		const u = new URL(String(raw || ""));
-		if (u.protocol !== "http:" && u.protocol !== "https:") return false;
-		if (!u.hostname || !u.port) return false;
-		if (u.username || u.password || u.search || u.hash) return false;
-		if (u.pathname && u.pathname !== "/") return false;
-		return true;
-	} catch (_) {
-		return false;
-	}
-}
-function collabBrokerHostOk(raw) {
-	const s = String(raw == null ? "" : raw).trim();
-	if (!s || /:\/\/|[/\s]/.test(s)) return false;
-	return true;
-}
-function collabDbList(list) {
-	const out = [];
-	const arr = Array.isArray(list) ? list : [];
-	for (let i = 0; i < arr.length; i++) {
-		if (arr[i] === "" || arr[i] == null) continue;
-		const v = Number(arr[i]);
-		if (Number.isInteger(v)) out.push(v);
-	}
-	return out;
-}
-function collabMemberName(members, index) {
-	const m = members && members[index];
-	if (!m) return "成员" + (Number(index) + 1);
-	return m.location || m.site || m.name || "成员" + (Number(index) + 1);
-}
-function validateCollabPlan(plan) {
-	const errors = [];
-	const members = plan && Array.isArray(plan.members) ? plan.members : [];
-	if (!collabIdOk(String(plan && plan.group_id || "").trim())) errors.push({
-		rule: "group_id",
-		message: "组标识要以字母或数字开头，最长 32 个字符，只能含字母、数字、下划线和连字符"
-	});
-	if (members.length < 2) errors.push({
-		rule: "member_count",
-		message: "至少勾选 2 个成员"
-	});
-	const seenLoc = /* @__PURE__ */ new Map();
-	for (let i = 0; i < members.length; i++) {
-		const m = members[i] || {};
-		const loc = String(m.location || "").trim();
-		if (!collabIdOk(loc)) errors.push({
-			rule: "location",
-			index: i,
-			location: loc,
-			message: "「" + collabMemberName(members, i) + "」的 location 不合格式"
-		});
-		const lk = loc.toLowerCase();
-		if (lk && seenLoc.has(lk)) errors.push({
-			rule: "location_dup",
-			a: seenLoc.get(lk),
-			b: i,
-			location: loc,
-			message: "「" + collabMemberName(members, seenLoc.get(lk)) + "」和「" + collabMemberName(members, i) + "」的 location 相同（不分大小写）"
-		});
-		else if (lk) seenLoc.set(lk, i);
-		const dbs = collabDbList(m.location_dbs);
-		if ((Array.isArray(m.location_dbs) ? m.location_dbs : []).length !== dbs.length) errors.push({
-			rule: "db_range",
-			index: i,
-			message: "「" + collabMemberName(members, i) + "」有库号不是整数"
-		});
-		const seenDb = /* @__PURE__ */ new Set();
-		for (let d = 0; d < dbs.length; d++) {
-			const n = dbs[d];
-			if (n < 1 || n > 2147483647) errors.push({
-				rule: "db_range",
-				index: i,
-				dbnum: n,
-				message: "「" + collabMemberName(members, i) + "」的库号 " + n + " 不在 1 到 2147483647"
-			});
-			if (seenDb.has(n)) errors.push({
-				rule: "db_dup",
-				index: i,
-				dbnum: n,
-				message: "「" + collabMemberName(members, i) + "」的自有库号 " + n + " 重复了"
-			});
-			seenDb.add(n);
-		}
-		if (!collabBrokerHostOk(m.broker_host)) errors.push({
-			rule: "broker_host",
-			index: i,
-			message: "「" + collabMemberName(members, i) + "」连接中继的主机名空着，或写成了带协议、斜杠的地址"
-		});
-		if (!collabAdvertiseOk(m.advertise_base)) errors.push({
-			rule: "advertise_bad",
-			index: i,
-			message: "「" + collabMemberName(members, i) + "」的对外地址要写成 http://主机:端口，不能带路径"
-		});
-	}
-	for (let i = 0; i < members.length; i++) {
-		const left = new Set(collabDbList((members[i] || {}).location_dbs));
-		for (let j = i + 1; j < members.length; j++) {
-			const overlap = collabDbList((members[j] || {}).location_dbs).filter((n) => left.has(n));
-			if (overlap.length) errors.push({
-				rule: "db_overlap",
-				a: i,
-				b: j,
-				dbnums: overlap,
-				message: "「" + collabMemberName(members, i) + "」和「" + collabMemberName(members, j) + "」的自有库重叠：" + overlap.join("、")
-			});
-		}
-	}
-	if (members.length && !members.some((m) => collabDbList(m && m.location_dbs).length > 0)) errors.push({
-		rule: "no_owned",
-		message: "至少一个成员要有自有库，不能全组只收不发"
-	});
-	if (members.length) {
-		const want = collabCodeKey(plan && plan.project_code);
-		let first = "";
-		let bad = false;
-		for (let i = 0; i < members.length; i++) {
-			const c = collabCodeKey(members[i] && members[i].code);
-			if (!c) bad = true;
-			else if (!first) first = c;
-			else if (c !== first) bad = true;
-			if (want && c !== want) bad = true;
-		}
-		if (bad) errors.push({
-			rule: "code_mismatch",
-			message: "成员的工程代号不一致"
-		});
-	}
-	const byServer = /* @__PURE__ */ new Map();
-	for (let i = 0; i < members.length; i++) {
-		const sid = collabCodeKey(collabServerId(members[i])) || "#" + i;
-		if (!byServer.has(sid)) byServer.set(sid, []);
-		byServer.get(sid).push(i);
-	}
-	byServer.forEach((indexes) => {
-		const seen = /* @__PURE__ */ new Map();
-		for (let k = 0; k < indexes.length; k++) {
-			const i = indexes[k];
-			const adv = String(members[i] && members[i].advertise_base || "").trim().toLowerCase();
-			if (!adv) continue;
-			if (seen.has(adv)) errors.push({
-				rule: "advertise_dup",
-				a: seen.get(adv),
-				b: i,
-				message: "「" + collabMemberName(members, seen.get(adv)) + "」和「" + collabMemberName(members, i) + "」在同一台服务器上，对外地址却相同"
-			});
-			else seen.set(adv, i);
-		}
-	});
-	return {
-		ok: errors.length === 0,
-		errors
-	};
-}
-function collabEntryVisible(servers) {
-	return (servers || []).some((s) => s && Array.isArray(s.caps) && s.caps.indexOf("collab.v1") >= 0);
-}
-function collabCandidateSite(server, site, code) {
-	const origin = collabServerId(server);
-	const isDefault = !!(site && (site.is_default || site.isDefault));
-	const siteName = String(site && (site.site || site.name) || "");
-	const siteKey = site && site.siteKey != null ? String(site.siteKey) : isDefault ? "" : siteName;
-	const ports = site && site.ports || {};
-	const backendPort = Number(site && site.backendPort || ports.backend) || 0;
-	const group = site && site.group && site.group.group_id ? site.group : null;
-	const configGroupId = String(site && (site.configGroupId || site.config && site.config.group_id) || "");
-	return {
-		origin,
-		base: server && server.base != null ? server.base : "",
-		serverName: String(server && (server.name || server.serverName) || "") || collabHost(origin) || "当前面板",
-		site: siteName,
-		siteKey,
-		isDefault,
-		code: String(code || "").trim(),
-		state: site && site.state || "",
-		backend: site && site.backend || "unknown",
-		backendPort,
-		configGroupId,
-		group,
-		groupRev: group && group.rev != null ? Number(group.rev) : null,
-		parseError: !!(site && site.parseError),
-		dbnums: site && site.dbnums || null
-	};
-}
-function collabCandidates(servers) {
-	const list = Array.isArray(servers) ? servers : [];
-	const visible = collabEntryVisible(list);
-	const acc = /* @__PURE__ */ new Map();
-	let skipped = 0;
-	for (let i = 0; i < list.length; i++) {
-		const server = list[i];
-		if (!collabEntryVisible([server])) {
-			skipped += 1;
-			continue;
-		}
-		const sites = server && server.sites || [];
-		for (let j = 0; j < sites.length; j++) {
-			const code = String(sites[j] && sites[j].code || "").trim();
-			const key = collabCodeKey(code);
-			if (!key) continue;
-			if (!acc.has(key)) acc.set(key, {
-				code,
-				key,
-				sites: []
-			});
-			const bucket = acc.get(key);
-			if (bucket.code !== code && code && bucket.code.toLowerCase() === code.toLowerCase() && code !== code.toLowerCase()) bucket.code = code;
-			bucket.sites.push(collabCandidateSite(server, sites[j], code));
-		}
-	}
-	const projects = [];
-	acc.forEach((p) => {
-		const merged = mergeGroups(p.sites.map((s) => s.group).filter(Boolean));
-		p.group = merged.buckets.length ? merged : null;
-		p.inconsistent = !!merged.inconsistent;
-		projects.push(p);
-	});
-	projects.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
-	return {
-		visible,
-		skipped,
-		projects
-	};
-}
-function collabGroupSig(g) {
-	const members = (g && g.members || []).map((m) => [
-		collabCodeKey(m.server),
-		m.site,
-		m.location,
-		collabDbList(m.location_dbs).join(","),
-		m.broker_host,
-		m.advertise_base
-	].join("|")).sort().join(";");
-	const b = g && g.broker || {};
-	return [
-		collabCodeKey(g && g.group_id),
-		collabCodeKey(g && g.project_code),
-		b.server,
-		b.host,
-		b.port,
-		b.username,
-		members
-	].join("#");
-}
-function mergeGroups(groups) {
-	const list = (Array.isArray(groups) ? groups : []).filter((g) => g && String(g.group_id || "").trim());
-	const buckets = /* @__PURE__ */ new Map();
-	for (let i = 0; i < list.length; i++) {
-		const g = list[i];
-		const key = collabCodeKey(g.group_id);
-		if (!buckets.has(key)) buckets.set(key, []);
-		buckets.get(key).push({
-			index: i,
-			group: g,
-			rev: Number(g.rev) || 0,
-			at: Date.parse(g.updated_at) || 0
-		});
-	}
-	const out = [];
-	buckets.forEach((rows) => {
-		let max = -1;
-		for (let i = 0; i < rows.length; i++) if (rows[i].rev > max) max = rows[i].rev;
-		const tops = rows.filter((r) => r.rev === max);
-		tops.sort((a, b) => b.at - a.at);
-		const latest = tops[0];
-		const sig = collabGroupSig(latest.group);
-		const behind = rows.filter((r) => r !== latest && (r.rev !== max || collabGroupSig(r.group) !== sig));
-		out.push({
-			group_id: latest.group.group_id,
-			key: collabCodeKey(latest.group.group_id),
-			latest: latest.group,
-			maxRev: max,
-			inconsistent: behind.length > 0,
-			behind: behind.map((r) => ({
-				index: r.index,
-				rev: r.rev,
-				group: r.group
-			}))
-		});
-	});
-	return {
-		buckets: out,
-		inconsistent: out.some((b) => b.inconsistent) || out.length > 1,
-		latest: out.length ? out[0].latest : null
-	};
-}
-function collabDefaultGroupId(code) {
-	return collabFitId(collabCodeKey(code) || "group");
-}
-function collabBrokerReady(status) {
-	if (!status || status.installed !== true) return {
-		ok: false,
-		message: "没装中继程序"
-	};
-	const owner = status.port_owner;
-	if (owner && !(status.running && /mosquitto/i.test(String(owner.name || "")))) return {
-		ok: false,
-		message: "端口被占用（" + (owner.name || "其它进程") + " pid " + (owner.pid == null ? "?" : owner.pid) + "）"
-	};
-	return {
-		ok: true,
-		message: "中继可用"
-	};
-}
-function collabBrokerChoices(servers) {
-	const out = [];
-	const list = servers || [];
-	for (let i = 0; i < list.length; i++) {
-		const s = list[i];
-		if (!s || !Array.isArray(s.caps) || s.caps.indexOf("broker.v1") < 0) continue;
-		const b = s.broker || {};
-		let reason = "";
-		if (b.installed === false) reason = "没装中继程序";
-		else if (b.installed !== true) reason = "还没读到中继状态";
-		out.push({
-			server: s,
-			selectable: !reason,
-			reason
-		});
-	}
-	return out;
-}
-function collabMemberBlock(site, groupId) {
-	const backend = site && site.backend;
-	if (backend === "down") return "后端没在跑";
-	if (backend === "unsupported") return "后端版本不支持异地协同";
-	if (backend === "unknown") return "没读到后端是否支持";
-	const have = String(site && site.configGroupId || "").trim();
-	const want = String(groupId || "").trim();
-	if (have && collabCodeKey(have) !== collabCodeKey(want)) return "已经属于别的组（" + have + "）";
-	return "";
-}
-function collabGroupIdConflict(groupId, projectCode, groups) {
-	const g = collabCodeKey(groupId);
-	const p = collabCodeKey(projectCode);
-	const list = groups || [];
-	for (let i = 0; i < list.length; i++) {
-		const row = list[i];
-		if (!row || !g || collabCodeKey(row.group_id) !== g) continue;
-		const pc = collabCodeKey(row.project_code);
-		if (pc && p && pc !== p) return {
-			conflict: true,
-			group_id: row.group_id,
-			project_code: row.project_code
-		};
-	}
-	return { conflict: false };
-}
-function collabPlanRev(members) {
-	let max = 0;
-	let any = false;
-	const list = members || [];
-	for (let i = 0; i < list.length; i++) {
-		const m = list[i];
-		if (m && m.groupRev != null && m.groupRev !== "") {
-			any = true;
-			const n = Number(m.groupRev) || 0;
-			if (n > max) max = n;
-		}
-	}
-	return any ? max + 1 : 1;
-}
-function collabUsername(groupId) {
-	return "collab-" + String(groupId || "").trim();
-}
-function collabBuildGroup(plan, revInfo, now) {
-	const p = plan || {};
-	const broker = p.broker || {};
-	const stamp = now || "";
-	const rev = revInfo && revInfo.rev != null ? Number(revInfo.rev) : 1;
-	return {
-		schema: 1,
-		group_id: String(p.group_id || "").trim(),
-		project_code: String(p.project_code || "").trim(),
-		rev,
-		updated_at: stamp,
-		updated_by: "web-dashboard",
-		broker: {
-			server: collabServerId(broker),
-			host: broker.host || collabHost(broker.origin || broker.base) || "",
-			port: Number(broker.port) || 1883,
-			username: collabUsername(p.group_id)
-		},
-		members: (p.members || []).map((m) => ({
-			server: collabServerId(m),
-			agent_url: m.agent_url || m.origin || "",
-			site: m.site || m.name || "",
-			location: m.location,
-			location_dbs: collabDbList(m.location_dbs),
-			broker_host: m.broker_host,
-			advertise_base: m.advertise_base,
-			joined_at: m.joined_at || stamp
-		}))
-	};
-}
-function collabStripSecrets(value) {
-	if (Array.isArray(value)) return value.map(collabStripSecrets);
-	if (!value || typeof value !== "object") return value;
-	const out = {};
-	const keys = Object.keys(value);
-	for (let i = 0; i < keys.length; i++) {
-		if (keys[i] === "password" || keys[i] === "shared_secret" || keys[i] === "token") continue;
-		out[keys[i]] = collabStripSecrets(value[keys[i]]);
-	}
-	return out;
-}
-function collabMemberBody(plan, member, secrets, checkOnly) {
-	const p = plan || {};
-	const m = member || {};
-	const s = secrets || {};
-	const body = {
-		group_id: String(p.group_id || "").trim(),
-		project_code: String(m.code || p.project_code || "").trim(),
-		location: m.location,
-		location_dbs: collabDbList(m.location_dbs),
-		broker: {
-			host: m.broker_host,
-			port: Number(p.broker && p.broker.port || 1883),
-			username: collabUsername(p.group_id)
-		},
-		advertise_base: m.advertise_base,
-		check_only: !!checkOnly
-	};
-	if (s.broker_password != null) body.broker.password = s.broker_password;
-	if (s.shared_secret != null) body.shared_secret = s.shared_secret;
-	return body;
-}
-function collabHex(n, fill) {
-	const buf = new Uint8Array(n);
-	fill(buf);
-	let s = "";
-	for (let i = 0; i < buf.length; i++) {
-		const h = buf[i].toString(16);
-		s += h.length < 2 ? "0" + h : h;
-	}
-	return s;
-}
-function collabGenerateSecrets(fill) {
-	const rng = fill || function(buf) {
-		crypto.getRandomValues(buf);
-	};
-	return {
-		shared_secret: collabHex(32, rng),
-		broker_password: collabHex(24, rng)
-	};
-}
-function collabMemberByKey(plan, key) {
-	const list = plan && plan.members || [];
-	for (let i = 0; i < list.length; i++) if (collabMemberKey(list[i]) === key) return list[i];
-	return null;
-}
-function planSteps(plan) {
-	const p = plan || {};
-	const mode = p.mode || "create";
-	const members = Array.isArray(p.members) ? p.members : [];
-	const steps = [];
-	const pushBroker = (ops) => {
-		for (let i = 0; i < ops.length; i++) steps.push({
-			phase: "broker",
-			op: ops[i],
-			wave: 0,
-			seq: i,
-			member: ""
-		});
-	};
-	const pushOps = (m, ops) => {
-		const key = collabMemberKey(m);
-		for (let i = 0; i < ops.length; i++) steps.push({
-			phase: "member",
-			op: ops[i],
-			wave: 1,
-			seq: i,
-			member: key
-		});
-	};
-	const full = [
-		"config",
-		"group",
-		"test-broker",
-		"activate"
-	];
-	if (mode === "rotate") {
-		pushBroker(["broker.account"]);
-		members.forEach((m) => pushOps(m, ["config", "activate"]));
-	} else if (mode === "retry") {
-		const fail = p.failure || {};
-		if (fail.phase === "broker") {
-			const ops = ["broker.account", "broker.start"];
-			const from = fail.op === "broker.start" ? 1 : 0;
-			pushBroker(ops.slice(from));
-			if (p.continueMembers !== false) members.forEach((m) => pushOps(m, full));
-		} else {
-			const from = full.indexOf(fail.op);
-			const slice = full.slice(from < 0 ? 0 : from);
-			members.filter((m) => collabMemberKey(m) === fail.member).forEach((m) => pushOps(m, slice));
-		}
-	} else if (mode === "edit") {
-		if (!p.secrets || p.forceRotate) pushBroker(["broker.account"]);
-		members.forEach((m) => pushOps(m, [
-			"config",
-			"group",
-			"activate"
-		]));
-	} else if (mode === "add") {
-		const rewrite = !p.secrets || p.forceRotate;
-		if (rewrite) pushBroker(["broker.account"]);
-		members.forEach((m) => {
-			if (rewrite) pushOps(m, m.existing ? [
-				"config",
-				"group",
-				"activate"
-			] : full);
-			else pushOps(m, m.existing ? ["group"] : full);
-		});
-	} else {
-		pushBroker(["broker.account", "broker.start"]);
-		members.forEach((m) => pushOps(m, full));
-	}
-	steps.push({
-		phase: "converge",
-		op: "converge",
-		wave: 2,
-		seq: 0,
-		member: ""
-	});
-	return steps.map((s, n) => Object.assign({ n }, s));
-}
-function collabRetryPlan(plan, result, onlyMember) {
-	const prev = {};
-	const at = result && result.activated_at || {};
-	Object.keys(at).forEach((k) => {
-		prev[k] = at[k];
-	});
-	const next = {
-		mode: "retry",
-		revSame: true,
-		plannedRev: plan && plan.plannedRev,
-		activated_at: prev,
-		continueMembers: false,
-		failure: null,
-		secrets: plan && plan.secrets
-	};
-	if (result && result.brokerError && !onlyMember) {
-		next.failure = {
-			phase: "broker",
-			op: result.brokerError.op
-		};
-		next.continueMembers = true;
-		return Object.assign({}, plan, next);
-	}
-	const members = result && result.members || {};
-	let key = onlyMember || "";
-	if (!key) {
-		const failed = Object.keys(members).filter((k) => members[k] && members[k].ok === false);
-		if (failed.length !== 1) return null;
-		key = failed[0];
-	}
-	if (!members[key] || members[key].ok !== false) return null;
-	next.failure = {
-		phase: "member",
-		member: key,
-		op: members[key].failedOp
-	};
-	const prevSteps = result && result.steps || [];
-	const prevMembers = result && result.members || {};
-	next.priorSteps = prevSteps.filter((s) => s && s.member && s.member !== key && s.ok !== false);
-	next.priorMembers = {};
-	Object.keys(prevMembers).forEach((k) => {
-		if (k !== key) next.priorMembers[k] = prevMembers[k];
-	});
-	return Object.assign({}, plan, next);
-}
-function collabRemoveSteps(plan, memberKey) {
-	const steps = [];
-	if (!collabMemberByKey(plan, memberKey)) return steps;
-	[
-		"stop",
-		"delete-config",
-		"delete-group"
-	].forEach((op, seq) => {
-		steps.push({
-			phase: "member",
-			op,
-			member: memberKey,
-			wave: 0,
-			seq
-		});
-	});
-	(plan.members || []).forEach((m) => {
-		const key = collabMemberKey(m);
-		if (key === memberKey) return;
-		steps.push({
-			phase: "member",
-			op: "group",
-			member: key,
-			wave: 1,
-			seq: 0
-		});
-	});
-	return steps;
-}
-function collabDissolveSteps(plan) {
-	const steps = [];
-	(plan.members || []).forEach((m) => {
-		const key = collabMemberKey(m);
-		[
-			"stop",
-			"delete-config",
-			"delete-group"
-		].forEach((op, seq) => {
-			steps.push({
-				phase: "member",
-				op,
-				member: key,
-				wave: 0,
-				seq
-			});
-		});
-	});
-	steps.push({
-		phase: "broker",
-		op: "broker.delete-account",
-		wave: 1,
-		seq: 0,
-		member: ""
-	});
-	return steps;
-}
-function collabBroadcastSteps(plan, op) {
-	return (plan.members || []).map((m) => ({
-		phase: "member",
-		op,
-		member: collabMemberKey(m),
-		wave: 0,
-		seq: 0
-	}));
-}
-function collabWithoutMember(plan, memberKey) {
-	const members = (plan.members || []).filter((m) => collabMemberKey(m) !== memberKey);
-	return Object.assign({}, plan, {
-		members,
-		plannedRev: collabPlanRev(members)
-	});
-}
-function convergence(statuses, peers, n) {
-	const want = Number(n) || 0;
-	const st = Array.isArray(statuses) ? statuses : [];
-	const ps = Array.isArray(peers) ? peers : [];
-	const reasons = [];
-	if (st.length < want || ps.length < want) reasons.push("成员状态没齐");
-	for (let i = 0; i < want; i++) {
-		const s = st[i];
-		const who = s && s.location || "成员" + (i + 1);
-		if (!s) {
-			reasons.push(who + " 没有状态");
-			continue;
-		}
-		const pub = s.publisher && s.publisher.state;
-		const sub = s.subscriber && s.subscriber.state;
-		if (pub !== "connected" || sub !== "connected") reasons.push(who + " 还没连上");
-		const peer = ps[i];
-		if (!peer) {
-			reasons.push(who + " 没有对端清单");
-			continue;
-		}
-		if (Number(peer.total) !== want - 1) reasons.push(who + " 的对端数不是 " + (want - 1));
-		if (!Array.isArray(peer.warnings) || peer.warnings.length) reasons.push(who + " 还有冲突警告");
-	}
-	return {
-		ok: reasons.length === 0,
-		reasons
-	};
-}
-function collabRelayWord(status) {
-	if (!status || !status.configured) return {
-		cls: "dis",
-		text: "未配置"
-	};
-	if (status.active && status.intent === "active") return {
-		cls: "ok",
-		text: "在跑"
-	};
-	if (!status.active && status.intent === "active") return {
-		cls: "bad",
-		text: "未在跑"
-	};
-	if (status.intent === "stopped") return {
-		cls: "off",
-		text: "已停止"
-	};
-	if (status.intent === "never") return {
-		cls: "dis",
-		text: "未激活"
-	};
-	return {
-		cls: "off",
-		text: "未知"
-	};
-}
-function collabConnWord(side) {
-	if (!side) return {
-		cls: "dis",
-		text: "—"
-	};
-	if (side.state === "connected") return {
-		cls: "ok",
-		text: "已连接"
-	};
-	if (side.state === "disconnected") return {
-		cls: "bad",
-		text: "断开"
-	};
-	return {
-		cls: "off",
-		text: "未运行"
-	};
-}
-function collabLagSummary(peers) {
-	const items = peers && peers.items || [];
-	let behind = 0;
-	let maxLag = null;
-	let numeric = false;
-	let lagRows = 0;
-	for (let i = 0; i < items.length; i++) {
-		behind += Number(items[i].behind_count) || 0;
-		const lags = items[i].lag || [];
-		for (let j = 0; j < lags.length; j++) {
-			lagRows += 1;
-			const raw = lags[j] && lags[j].lag;
-			if (raw == null) continue;
-			const n = Number(raw);
-			if (!Number.isFinite(n)) continue;
-			numeric = true;
-			if (maxLag == null || n > maxLag) maxLag = n;
-		}
-	}
-	if (!numeric) maxLag = behind > 0 || lagRows > 0 ? null : 0;
-	return {
-		behind,
-		maxLag
-	};
-}
-function collabLagText(peers) {
-	const lag = collabLagSummary(peers);
-	const max = lag.maxLag == null ? "—" : String(lag.maxLag);
-	return String(lag.behind) + " / " + max;
-}
-function collabAccountNeedsStart(res) {
-	const st = collabUnwrap(res);
-	return !!(st && (st.reloaded === false || st.running === false));
-}
-function collabApplyPrior(result, plan) {
-	if (!result) return result;
-	const priorSteps = plan && plan.priorSteps || [];
-	const priorMembers = plan && plan.priorMembers || {};
-	if (!priorSteps.length && !Object.keys(priorMembers).length) return result;
-	const touched = {};
-	(result.steps || []).forEach((s) => {
-		if (s && s.member) touched[s.member] = true;
-	});
-	const kept = [];
-	for (let i = 0; i < priorSteps.length; i++) {
-		const s = priorSteps[i];
-		if (s && s.member && !touched[s.member] && s.ok !== false) kept.push(s);
-	}
-	result.steps = kept.concat(result.steps || []);
-	result.members = result.members || {};
-	Object.keys(priorMembers).forEach((k) => {
-		if (!touched[k] && priorMembers[k]) result.members[k] = priorMembers[k];
-	});
-	return result;
-}
-function collabUnwrap(res) {
-	if (!res || typeof res !== "object") return {};
-	if (res.data && typeof res.data === "object" && !Array.isArray(res.data)) return res.data;
-	return res;
-}
-function collabGroupOf(res) {
-	if (!res || typeof res !== "object") return null;
-	if (res.group && typeof res.group === "object") return res.group;
-	if (res.data && res.data.group && typeof res.data.group === "object") return res.data.group;
-	return null;
-}
-function collabErrMessage(e) {
-	if (!e) return "失败";
-	if (e.status === 401) return "需要这台服务器的访问令牌";
-	const msg = String(e.message || "");
-	if (msg && !/^HTTP \d+$/.test(msg)) return msg;
-	if (e.status) return "服务器返回 HTTP " + e.status;
-	return "连不上";
-}
-function collabClassifyBackend(err) {
-	if (!err) return "up";
-	if (err.status === 501 || err.code === "collab_unsupported") return "unsupported";
-	if (err.code === "backend_down") return "down";
-	return "unknown";
-}
-function collabActivateUncertain(e) {
-	if (!e) return false;
-	if (e.timeout) return true;
-	if (e.status === 502) return true;
-	return /超时|timeout/i.test(String(e.message || ""));
-}
-function collabOpLabel(op) {
-	return {
-		"broker.account": "写中继账号",
-		"broker.start": "启动中继",
-		"broker.delete-account": "删除中继账号",
-		"broker.status": "看中继状态",
-		config: "下发成员配置",
-		group: "写入组定义",
-		"test-broker": "探测中继",
-		activate: "激活",
-		stop: "停止",
-		push: "推送",
-		pull: "拉齐",
-		"delete-config": "删除成员配置",
-		"delete-group": "删除组定义",
-		converge: "等待收敛",
-		"group-get": "读取组定义"
-	}[op] || op;
-}
-function collabPollDue(hidden, tick) {
-	if (!hidden) return true;
-	return Number(tick) % 6 === 0;
-}
-function collabDissolveMatch(typed, groupId) {
-	return String(typed == null ? "" : typed).trim() === String(groupId == null ? "" : groupId).trim();
-}
-function collabSameMember(site, member) {
-	if (!site || !member) return false;
-	const ss = collabCodeKey(site.origin || site.server);
-	const ms = collabCodeKey(member.server || member.origin);
-	if (!ss || !ms || ss !== ms) return false;
-	return collabCodeKey(site.site || site.name) === collabCodeKey(member.site);
-}
-function collabStepRequest(step, plan, secrets) {
-	const op = step.op;
-	const p = plan || {};
-	if (op === "broker.account") return {
-		op,
-		method: "PUT",
-		path: "/v1/broker/accounts",
-		site: "",
-		base: collabApiBase(p.broker),
-		body: {
-			group_id: p.group_id,
-			password: secrets && secrets.broker_password
-		}
-	};
-	if (op === "broker.start") return {
-		op,
-		method: "POST",
-		path: "/v1/broker/start",
-		site: "",
-		base: collabApiBase(p.broker),
-		body: {
-			port: Number(p.broker && p.broker.port || 1883),
-			bind: "0.0.0.0"
-		}
-	};
-	if (op === "broker.delete-account") return {
-		op,
-		method: "DELETE",
-		path: "/v1/broker/accounts",
-		site: "",
-		base: collabApiBase(p.broker),
-		body: { group_id: p.group_id }
-	};
-	if (op === "broker.status") {
-		const port = Number(p.broker && p.broker.port || 1883);
-		return {
-			op,
-			method: "GET",
-			path: "/v1/broker/status?port=" + encodeURIComponent(String(port)),
-			site: "",
-			base: collabApiBase(p.broker)
-		};
-	}
-	const m = collabMemberByKey(p, step.member) || {};
-	const common = {
-		op,
-		site: collabSiteArg(m),
-		base: collabApiBase(m),
-		member: step.member
-	};
-	if (op === "config") return Object.assign(common, {
-		method: "PUT",
-		path: "/v1/collab/config",
-		body: collabMemberBody(p, m, secrets, false)
-	});
-	if (op === "group") {
-		const rev = p.plannedRev != null ? p.plannedRev : collabPlanRev(p.members);
-		const group = collabStripSecrets(p.groupDoc || collabBuildGroup(p, { rev }, p.updated_at || ""));
-		const expect = m.groupRev == null || m.groupRev === "" ? null : Number(m.groupRev);
-		return Object.assign(common, {
-			method: "PUT",
-			path: "/v1/collab/group",
-			body: {
-				group,
-				expect_rev: expect
-			}
-		});
-	}
-	if (op === "test-broker") return Object.assign(common, {
-		method: "POST",
-		path: "/v1/collab/test-broker",
-		body: {
-			host: m.broker_host,
-			port: Number(p.broker && p.broker.port || 1883),
-			username: collabUsername(p.group_id),
-			password: secrets && secrets.broker_password,
-			group_id: p.group_id
-		}
-	});
-	if (op === "activate" || op === "stop" || op === "push" || op === "pull") return Object.assign(common, {
-		method: "POST",
-		path: op === "activate" ? "/v1/collab/activate" : op === "stop" ? "/v1/collab/stop" : op === "push" ? "/v1/collab/push" : "/v1/collab/pull",
-		body: {}
-	});
-	if (op === "delete-config") return Object.assign(common, {
-		method: "DELETE",
-		path: "/v1/collab/config"
-	});
-	if (op === "delete-group") return Object.assign(common, {
-		method: "DELETE",
-		path: "/v1/collab/group"
-	});
-	if (op === "status" || op === "peers" || op === "doctor") return Object.assign(common, {
-		method: "GET",
-		path: op === "status" ? "/v1/collab/status" : op === "peers" ? "/v1/collab/peers" : "/v1/collab/doctor"
-	});
-	return Object.assign(common, {
-		method: "GET",
-		path: "/v1/collab/status"
-	});
-}
-function collabCoverRequest(site, latest) {
-	const expect = site && site.group && site.group.rev != null && !site.parseError ? Number(site.group.rev) : null;
-	return {
-		op: "group",
-		method: "PUT",
-		path: "/v1/collab/group",
-		site: collabSiteArg(site),
-		base: collabApiBase(site),
-		member: collabMemberKey(site),
-		body: {
-			group: collabStripSecrets(latest),
-			expect_rev: expect
-		}
-	};
-}
-async function collabPollActivate(step, plan, secrets, call, io) {
-	const limit = io && io.activateWaitMs != null ? io.activateWaitMs : 12e4;
-	const gap = io && io.activateGapMs != null ? io.activateGapMs : 5e3;
-	const t0 = Date.now();
-	const statusReq = collabStepRequest({
-		op: "status",
-		phase: "member",
-		member: step.member
-	}, plan, secrets);
-	for (;;) {
-		const data = collabUnwrap(await call(statusReq));
-		if (data && data.active) return {
-			data: {
-				activated_at: data.activated_at || "",
-				active: true
-			},
-			polled: true
-		};
-		if (Date.now() - t0 >= limit) return null;
-		if (io && io.sleep) await io.sleep(gap);
-		else await sleep$1(gap);
-	}
-}
-async function collabExecStep(step, plan, secrets, call, io) {
-	if (!step || step.op === "converge") return {};
-	if (io && io.alive && io.alive() === false) {
-		const err = /* @__PURE__ */ new Error("已离开这一页");
-		err.aborted = true;
-		throw err;
-	}
-	const req = collabStepRequest(step, plan, secrets);
-	if (step.op === "group" && plan && plan.mode === "retry") {
-		const got = await call({
-			op: "group-get",
-			method: "GET",
-			path: "/v1/collab/group",
-			site: req.site,
-			base: req.base,
-			member: req.member
-		});
-		const g = collabGroupOf(got);
-		if (g && Number(g.rev) === Number(plan.plannedRev)) return got;
-		if (req.body) req.body.expect_rev = g && g.rev != null ? Number(g.rev) : null;
-	}
-	try {
-		const res = await call(req);
-		if (step.op === "broker.start") {
-			const st = collabUnwrap(res);
-			if (st && st.running === false) throw new Error(st.last_error || "中继没启动");
-		}
-		if (step.op === "test-broker") {
-			const data = collabUnwrap(res);
-			if (!data.reachable || data.subscribe_ok === false) throw new Error(data.message || "中继探测没通过");
-		}
-		return res;
-	} catch (e) {
-		if (e && e.aborted) throw e;
-		if ((step.op === "delete-config" || step.op === "delete-group" || step.op === "broker.delete-account") && e && e.status === 404) return { removed: false };
-		if (step.op === "activate" && collabActivateUncertain(e)) {
-			const polled = await collabPollActivate(step, plan, secrets, call, io);
-			if (polled) return polled;
-		}
-		throw e;
-	}
-}
-async function collabRunSteps(steps, plan, io) {
-	const call = io && io.call;
-	const secrets = plan && plan.secrets || {};
-	const result = {
-		ok: true,
-		stopped: false,
-		aborted: false,
-		steps: [],
-		members: {},
-		activated_at: {},
-		brokerError: null
-	};
-	const prevAt = plan && plan.activated_at || {};
-	Object.keys(prevAt).forEach((k) => {
-		result.activated_at[k] = prevAt[k];
-	});
-	(plan && plan.members || []).forEach((m) => {
-		result.members[collabMemberKey(m)] = {
-			ok: true,
-			failedOp: "",
-			message: ""
-		};
-	});
-	const waves = [];
-	(steps || []).forEach((step) => {
-		if (!step || step.op === "converge") return;
-		const w = step.wave || 0;
-		while (waves.length <= w) waves.push([]);
-		waves[w].push(step);
-	});
-	for (let w = 0; w < waves.length; w++) {
-		const list = waves[w];
-		if (!list || !list.length) continue;
-		const grouped = /* @__PURE__ */ new Map();
-		const order = [];
-		for (let i = 0; i < list.length; i++) {
-			const step = list[i];
-			const key = step.phase === "broker" ? "\0broker" : step.member;
-			if (!grouped.has(key)) {
-				grouped.set(key, []);
-				order.push(key);
-			}
-			grouped.get(key).push(step);
-		}
-		await Promise.all(order.map(async (key) => {
-			const seq = grouped.get(key);
-			for (let i = 0; i < seq.length; i++) {
-				if (result.aborted || key === "\0broker" && result.stopped) return;
-				const step = seq[i];
-				try {
-					const res = await collabExecStep(step, plan, secrets, call, io);
-					result.steps.push({
-						op: step.op,
-						phase: step.phase,
-						member: step.member || "",
-						ok: true
-					});
-					if (step.op === "activate") {
-						const data = collabUnwrap(res);
-						if (data && data.activated_at) result.activated_at[key] = data.activated_at;
-					}
-					if (step.op === "broker.account" && plan && plan.mode === "rotate" && collabAccountNeedsStart(res)) try {
-						await collabExecStep({
-							op: "broker.start",
-							phase: "broker",
-							member: ""
-						}, plan, secrets, call, io);
-						result.steps.push({
-							op: "broker.start",
-							phase: "broker",
-							member: "",
-							ok: true
-						});
-					} catch (e2) {
-						if (e2 && e2.aborted) {
-							result.aborted = true;
-							result.ok = false;
-							return;
-						}
-						result.ok = false;
-						result.steps.push({
-							op: "broker.start",
-							phase: "broker",
-							member: "",
-							ok: false,
-							message: collabErrMessage(e2)
-						});
-						result.stopped = true;
-						result.brokerError = {
-							op: "broker.start",
-							message: collabErrMessage(e2)
-						};
-						return;
-					}
-				} catch (e) {
-					if (e && e.aborted) {
-						result.aborted = true;
-						result.ok = false;
-						return;
-					}
-					result.ok = false;
-					result.steps.push({
-						op: step.op,
-						phase: step.phase,
-						member: step.member || "",
-						ok: false,
-						message: collabErrMessage(e)
-					});
-					if (key === "\0broker") {
-						result.stopped = true;
-						result.brokerError = {
-							op: step.op,
-							message: collabErrMessage(e)
-						};
-						return;
-					}
-					if (result.members[key]) result.members[key] = {
-						ok: false,
-						failedOp: step.op,
-						message: collabErrMessage(e)
-					};
-					return;
-				}
-			}
-		}));
-		if (result.stopped || result.aborted || !result.ok) return collabApplyPrior(result, plan);
-	}
-	return collabApplyPrior(result, plan);
-}
-async function collabRunDeploy(plan, io) {
-	if ((plan && plan.mode) !== "retry") {
-		const check = validateCollabPlan(plan);
-		if (!check.ok) return {
-			ok: false,
-			stopped: true,
-			aborted: false,
-			steps: [],
-			members: {},
-			activated_at: Object.assign({}, plan && plan.activated_at || {}),
-			brokerError: {
-				op: "validate",
-				message: check.errors[0] && check.errors[0].message || "校验没过"
-			}
-		};
-	}
-	return collabRunSteps(planSteps(plan), plan, io);
-}
-async function collabPrecheck(plan, secrets, call) {
-	const rows = [];
-	let brokerOk = false;
-	let brokerMsg = "";
-	try {
-		const ready = collabBrokerReady(collabUnwrap(await call(collabStepRequest({
-			op: "broker.status",
-			phase: "broker",
-			member: ""
-		}, plan, secrets))));
-		brokerOk = ready.ok;
-		brokerMsg = ready.message;
-	} catch (e) {
-		brokerMsg = collabErrMessage(e);
-	}
-	rows.push({
-		kind: "broker",
-		ok: brokerOk,
-		message: brokerMsg
-	});
-	const memberRows = await Promise.all((plan && plan.members || []).map(async (m) => {
-		const key = collabMemberKey(m);
-		const req = collabStepRequest({
-			op: "config",
-			member: key,
-			phase: "member"
-		}, plan, secrets);
-		req.body = collabMemberBody(plan, m, secrets, true);
-		try {
-			await call(req);
-			return {
-				kind: "member",
-				member: key,
-				ok: true,
-				message: "预检通过"
-			};
-		} catch (e) {
-			return {
-				kind: "member",
-				member: key,
-				ok: false,
-				message: collabErrMessage(e)
-			};
-		}
-	}));
-	return {
-		ok: brokerOk && memberRows.every((r) => r.ok),
-		rows: rows.concat(memberRows)
-	};
-}
-function collabMemberIssueText(memberIdx, check) {
-	const errs = check && check.errors || [];
-	const msgs = [];
-	for (let i = 0; i < errs.length; i++) {
-		const e = errs[i];
-		if (e.index === memberIdx || e.a === memberIdx || e.b === memberIdx) msgs.push(e.message);
-	}
-	return msgs.join("；");
-}
-function collabLinkUp(snap) {
-	const st = snap && snap.status;
-	if (!st) return false;
-	return st.publisher && st.publisher.state === "connected" && st.subscriber && st.subscriber.state === "connected";
-}
-function collabAllQuiet(entries) {
-	let known = 0;
-	for (let i = 0; i < entries.length; i++) {
-		const st = entries[i].snap && entries[i].snap.status;
-		if (!st) continue;
-		known += 1;
-		if (st.active || st.intent === "active") return false;
-	}
-	return known > 0;
-}
-function collabDeadItems(snap) {
-	const box = snap && snap.inbox;
-	const items = !box ? [] : Array.isArray(box) ? box : box.items || [];
-	const out = [];
-	for (let i = 0; i < items.length; i++) if (items[i] && items[i].state === "dead") out.push(items[i]);
-	return out;
-}
-function collabDeadCount(entry) {
-	const box = entry.snap && entry.snap.status && entry.snap.status.inbox;
-	if (box && box.dead != null) return Number(box.dead) || 0;
-	return collabDeadItems(entry.snap).length;
-}
-function collabInboxTotals(entries) {
-	let pending = 0;
-	let dead = 0;
-	let done = 0;
-	for (let i = 0; i < entries.length; i++) {
-		const box = entries[i].snap && entries[i].snap.status && entries[i].snap.status.inbox;
-		if (!box) continue;
-		pending += (Number(box.pending) || 0) + (Number(box.running) || 0) + (Number(box.retrying) || 0);
-		dead += Number(box.dead) || 0;
-		done += Number(box.done) || 0;
-	}
-	return {
-		pending,
-		dead,
-		done
-	};
-}
-function collabLagTotals(entries) {
-	let behind = 0;
-	let maxLag = null;
-	let numeric = false;
-	for (let i = 0; i < entries.length; i++) {
-		const sum = collabLagSummary(entries[i].snap && entries[i].snap.peers);
-		behind += sum.behind;
-		if (sum.maxLag != null) {
-			numeric = true;
-			if (maxLag == null || sum.maxLag > maxLag) maxLag = sum.maxLag;
-		}
-	}
-	return {
-		behind,
-		maxLag: numeric ? maxLag : behind > 0 ? null : 0
-	};
-}
-function collabClock(s) {
-	const t = parseTs(s);
-	if (isNaN(t)) return "—";
-	return fmtClock(t);
-}
-function collabInboxWord(it) {
-	const state = it && it.state;
-	if (state === "dead") return {
-		cls: "bad",
-		text: "死信"
-	};
-	if (state === "done" && it.last_status === "skipped") return {
-		cls: "off",
-		text: "已跳过"
-	};
-	if (state === "done") return {
-		cls: "ok",
-		text: "已落盘"
-	};
-	if (state === "running") return {
-		cls: "warn",
-		text: "传输中"
-	};
-	if (state === "pending") return {
-		cls: "warn",
-		text: "待处理"
-	};
-	if (state === "superseded") return {
-		cls: "off",
-		text: "已取代"
-	};
-	return {
-		cls: "off",
-		text: state || "未知"
-	};
-}
-function collabRecentItems(entries) {
-	const out = [];
-	for (let i = 0; i < entries.length; i++) {
-		const entry = entries[i];
-		const box = entry.snap && entry.snap.inbox;
-		const items = !box ? [] : Array.isArray(box) ? box : box.items || [];
-		for (let j = 0; j < items.length; j++) {
-			const it = items[j];
-			if (!it) continue;
-			out.push({
-				item: it,
-				entry,
-				at: Date.parse(it.updated_at || it.created_at || it.msg_timestamp || "") || 0
-			});
-		}
-	}
-	out.sort(function(a, b) {
-		return b.at - a.at;
-	});
-	return out.slice(0, 15);
-}
-function collabProjectByKey(collabProjects, key) {
-	for (let i = 0; i < collabProjects.length; i++) if (collabProjects[i].key === key) return collabProjects[i];
-	return null;
-}
-function collabDraftMember(collabDraft, key) {
-	const list = collabDraft && collabDraft.members || [];
-	for (let i = 0; i < list.length; i++) if (collabMemberKey(list[i]) === key) return list[i];
-	return null;
-}
-function collabOpenBucket(collabProjects, collabGroupKey) {
-	const project = collabProjectByKey(collabProjects, collabGroupKey);
-	if (!project || !project.group || !project.group.buckets.length) return null;
-	return {
-		project,
-		bucket: project.group.buckets[0]
-	};
-}
-function collabAllGroups(collabProjects) {
-	const out = [];
-	for (let i = 0; i < collabProjects.length; i++) {
-		const sites = collabProjects[i].sites || [];
-		for (let j = 0; j < sites.length; j++) if (sites[j].group && sites[j].group.group_id) out.push(sites[j].group);
-	}
-	return out;
-}
-function collabDraftBroker(collabDraft, collabFleet) {
-	const origin = collabDraft && collabDraft.brokerOrigin || "";
-	let found = null;
-	const fleet = collabFleet || [];
-	for (let i = 0; i < fleet.length; i++) if (fleet[i] && fleet[i].origin === origin) found = fleet[i];
-	return {
-		origin,
-		base: found ? found.base : "",
-		host: collabHost(origin),
-		port: Number(collabDraft && collabDraft.brokerPort || 1883),
-		name: found ? found.name || "" : ""
-	};
-}
-function collabIntendGroupId(collabDraft) {
-	if (!collabDraft) return "";
-	if (collabDraft.group_id) return String(collabDraft.group_id).trim();
-	return collabDefaultGroupId(collabDraft.project_code);
-}
-function collabShellKey({ collabStage, collabDraft, collabGroupKey }) {
-	const d = collabDraft;
-	return [
-		collabStage,
-		d && d.project_code || "",
-		d && d.mode || "",
-		collabGroupKey
-	].join("|");
-}
-function collabSummaryText({ collabStage, collabSecrets, collabBusy, collabLive, collabResult, collabFleet }) {
-	if (collabStage === "members" || collabStage === "broker") return "勾选要进组的站点（至少两个），并选一台装了中继程序的服务器作为 broker。";
-	if (collabStage === "assign" || collabStage === "check") return "给每个成员定 location 并勾自有库，右栏实时做前置校验与组网拓扑预览。";
-	if (collabStage === "precheck") return collabSecrets ? "密钥已在本页生成，只留在内存里，这里不显示。刷新或关掉页面后要轮换。" : "还没有生成本次下发的密钥。";
-	if (collabStage === "progress") return collabBusy ? collabLive || "正在下发…" : collabResult && collabResult.ok ? "下发做完了" : "下发停在失败的那一步";
-	if (collabStage === "status") return "";
-	if (collabFleet == null) return "正在读取各台服务器上的同工程站点…";
-	return "按工程把各台服务器上的同工程站点编成一组，经一台中继互相收发模型库。";
-}
-function collabServerNameOf(collabFleet, origin) {
-	const fleet = collabFleet || [];
-	const key = collabCodeKey(origin);
-	for (let i = 0; i < fleet.length; i++) if (fleet[i] && key && collabCodeKey(fleet[i].origin) === key) return fleet[i].name || collabHost(origin);
-	return collabHost(origin);
-}
-function collabStatusEntries(collabSnap, open) {
-	if (!open) return [];
-	const latest = open.bucket.latest || {};
-	const sites = open.project && open.project.sites || [];
-	const rows = collabSnap && collabSnap.rows || [];
-	return (latest.members || []).map((member) => {
-		const site = sites.find((s) => collabSameMember(s, member));
-		const key = site ? collabMemberKey(site) : collabMemberKey({
-			origin: member.server,
-			site: member.site
-		});
-		let snap = null;
-		for (let i = 0; i < rows.length; i++) if (rows[i].key === key || rows[i].location === member.location) {
-			snap = rows[i];
-			break;
-		}
-		return {
-			member,
-			site: site || null,
-			key,
-			snap: snap || {}
-		};
-	});
-}
-function collabPlanFromDraft({ collabDraft, collabFleet, collabSecrets }) {
-	const draft = collabDraft || {};
-	const now = (/* @__PURE__ */ new Date()).toISOString();
-	const broker = collabDraftBroker(collabDraft, collabFleet);
-	const members = (draft.members || []).filter((m) => m.picked).map((m) => ({
-		origin: m.origin,
-		base: m.base,
-		serverName: m.serverName,
-		site: m.site,
-		siteKey: m.siteKey,
-		isDefault: m.isDefault,
-		code: m.code,
-		location: String(m.location || "").trim(),
-		location_dbs: collabDbList(m.location_dbs),
-		broker_host: String(m.broker_host || "").trim(),
-		advertise_base: String(m.advertise_base || "").trim(),
-		groupRev: m.groupRev,
-		existing: !!m.locked,
-		joined_at: m.joined_at || now,
-		backendPort: m.backendPort,
-		agent_url: m.origin || ""
-	}));
-	return {
-		mode: draft.mode || "create",
-		group_id: String(draft.group_id || "").trim(),
-		project_code: draft.project_code,
-		broker,
-		members,
-		plannedRev: draft.plannedRev != null ? draft.plannedRev : collabPlanRev(members),
-		updated_at: now,
-		secrets: collabSecrets,
-		forceRotate: !!draft.forceRotate,
-		revSame: !!draft.revSame,
-		failure: draft.failure || null,
-		activated_at: draft.activated_at || {},
-		continueMembers: draft.continueMembers !== false
-	};
-}
-function collabFillHosts(collabDraft, collabFleet) {
-	const broker = collabDraftBroker(collabDraft, collabFleet);
-	(collabDraft.members || []).forEach((m) => {
-		if (!m.picked) return;
-		if (!m.broker_host_edited) m.broker_host = brokerHostFor(m, broker);
-		if (!m.advertise_edited) m.advertise_base = collabAdvertiseFor(m) || m.advertise_base;
-	});
-}
-function collabMakeDraft(project, mode, collabSecrets) {
-	const bucket = project.group && project.group.buckets[0];
-	const keepExisting = (mode === "add" || mode === "edit") && !!bucket;
-	const gid = keepExisting ? bucket.group_id : collabDefaultGroupId(project.code);
-	const members = project.sites.map((s) => {
-		const prev = bucket && (bucket.latest.members || []).find((m) => collabSameMember(s, m));
-		const inGroup = !!(prev || bucket && collabCodeKey(s.configGroupId) === collabCodeKey(gid));
-		const block = collabMemberBlock(s, gid);
-		return {
-			origin: s.origin,
-			base: s.base,
-			serverName: s.serverName,
-			site: s.site,
-			siteKey: s.siteKey,
-			isDefault: s.isDefault,
-			code: s.code,
-			backend: s.backend,
-			backendPort: s.backendPort,
-			configGroupId: s.configGroupId,
-			groupRev: s.groupRev,
-			location: prev && prev.location || defaultLocation({
-				name: s.serverName,
-				origin: s.origin
-			}, s.site || "site"),
-			location_dbs: prev && prev.location_dbs ? prev.location_dbs.slice() : [],
-			broker_host: prev && prev.broker_host || "",
-			broker_host_edited: !!(prev && prev.broker_host),
-			advertise_base: prev && prev.advertise_base || collabAdvertiseFor(s),
-			advertise_edited: !!(prev && prev.advertise_base),
-			picked: keepExisting && inGroup && !block,
-			locked: keepExisting && inGroup && !block,
-			dbnums: null,
-			dbnumsErr: "",
-			joined_at: prev && prev.joined_at || ""
-		};
-	});
-	const keepSecrets = keepExisting ? collabSecrets : null;
-	return {
-		draft: {
-			mode,
-			project_code: project.code,
-			projectKey: project.key,
-			group_id: gid,
-			brokerOrigin: keepExisting && bucket.latest.broker && bucket.latest.broker.server || "",
-			brokerPort: keepExisting && bucket.latest.broker && bucket.latest.broker.port || 1883,
-			members,
-			plannedRev: null,
-			forceRotate: false
-		},
-		secrets: keepSecrets
-	};
-}
-function collabServerCapsOf({ collabFleet, agentInfo }, member) {
-	const origin = collabCodeKey(collabServerId(member));
-	const fleet = collabFleet || [];
-	for (let i = 0; i < fleet.length; i++) if (fleet[i] && origin && collabCodeKey(fleet[i].origin) === origin && Array.isArray(fleet[i].caps)) return fleet[i].caps;
-	if (!origin && typeof agentInfo !== "undefined" && agentInfo && Array.isArray(agentInfo.caps)) return agentInfo.caps;
-	return null;
-}
-function collabBrokerBase({ collabFleet, location }, group) {
-	const origin = group && group.broker && group.broker.server;
-	const fleet = collabFleet || [];
-	for (let i = 0; i < fleet.length; i++) if (fleet[i] && fleet[i].origin === origin) return fleet[i].base;
-	if (origin && typeof location !== "undefined" && origin === location.origin) return "";
-	return origin || "";
-}
-function collabStatusPlan({ collabProjects, collabGroupKey, collabFleet, collabSecrets, location }) {
-	const open = collabOpenBucket(collabProjects, collabGroupKey);
-	if (!open) return null;
-	const latest = open.bucket.latest;
-	const members = (latest.members || []).map((member) => {
-		const site = (open.project.sites || []).find((s) => collabSameMember(s, member));
-		return {
-			origin: site && site.origin || member.server,
-			base: site ? site.base : "",
-			site: member.site,
-			siteKey: site ? site.siteKey : "",
-			location: member.location,
-			location_dbs: member.location_dbs || [],
-			broker_host: member.broker_host,
-			advertise_base: member.advertise_base,
-			code: latest.project_code,
-			groupRev: site && site.groupRev != null ? site.groupRev : latest.rev,
-			serverName: site ? site.serverName : collabHost(member.server)
-		};
-	});
-	return {
-		mode: "create",
-		group_id: latest.group_id,
-		project_code: latest.project_code,
-		broker: {
-			origin: latest.broker && latest.broker.server || "",
-			base: collabBrokerBase({
-				collabFleet,
-				location
-			}, latest),
-			host: latest.broker && latest.broker.host,
-			port: latest.broker && latest.broker.port
-		},
-		members,
-		plannedRev: latest.rev,
-		secrets: collabSecrets,
-		updated_at: (/* @__PURE__ */ new Date()).toISOString()
-	};
-}
-function collabFirewallText(collabDraft, collabFleet) {
-	const origin = collabDraft && collabDraft.brokerOrigin;
-	const fleet = collabFleet || [];
-	for (let i = 0; i < fleet.length; i++) if (fleet[i] && (!origin || fleet[i].origin === origin) && fleet[i].broker && fleet[i].broker.firewall) return String(fleet[i].broker.firewall.command || "");
-	return "";
-}
-function collabSelectedEdge({ collabTopoSel, collabTopoCache }) {
-	if (!collabTopoSel || collabTopoSel.indexOf("edge:") !== 0) return null;
-	const key = collabTopoSel.slice(5);
-	const edges = collabTopoCache && collabTopoCache.edges || [];
-	for (let i = 0; i < edges.length; i++) if (edges[i].key === key) return edges[i];
-	return null;
-}
 // src/domain/collabLive.js
 function livePollMs(opts, viewArg, pausedArg) {
 	let hidden = false;
@@ -30506,7 +31075,7 @@ var DbResultPane_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// node_modules/@marijn/find-cluster-break/src/index.js
+// ../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@marijn/find-cluster-break/src/index.js
 var rangeFrom = [];
 var rangeTo = [];
 (() => {
@@ -30576,7 +31145,7 @@ function surrogateHigh$1(ch) {
 function codePointSize$1(code) {
 	return code < 65536 ? 1 : 2;
 }
-// node_modules/@codemirror/state/dist/index.js
+// ../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@codemirror/state/dist/index.js
 /**
 The data structure for documents. @nonabstract
 */
@@ -33989,7 +34558,7 @@ function findColumn(string, col, tabSize, strict) {
 	}
 	return strict === true ? -1 : string.length;
 }
-// node_modules/style-mod/src/style-mod.js
+// ../../../../gen-model/tools/deploy-dash/web-vue/node_modules/style-mod/src/style-mod.js
 var C = "ͼ";
 var COUNT = typeof Symbol == "undefined" ? "__ͼ" : Symbol.for(C);
 var SET = typeof Symbol == "undefined" ? "__styleSet" + Math.floor(Math.random() * 1e8) : Symbol("styleSet");
@@ -34106,7 +34675,7 @@ var StyleSet = class {
 		if (this.styleTag && this.styleTag.getAttribute("nonce") != nonce) this.styleTag.setAttribute("nonce", nonce);
 	}
 };
-// node_modules/w3c-keyname/index.js
+// ../../../../gen-model/tools/deploy-dash/web-vue/node_modules/w3c-keyname/index.js
 var base = {
 	8: "Backspace",
 	9: "Tab",
@@ -34206,7 +34775,7 @@ function keyName(event) {
 	if (name == "Down") name = "ArrowDown";
 	return name;
 }
-// node_modules/crelt/index.js
+// ../../../../gen-model/tools/deploy-dash/web-vue/node_modules/crelt/index.js
 function crelt() {
 	var elt = arguments[0];
 	if (typeof elt == "string") elt = document.createElement(elt);
@@ -34228,7 +34797,7 @@ function add$1(elt, child) {
 	else if (Array.isArray(child)) for (var i = 0; i < child.length; i++) add$1(elt, child[i]);
 	else throw new RangeError("Unsupported child node: " + child);
 }
-// node_modules/@codemirror/view/dist/index.js
+// ../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@codemirror/view/dist/index.js
 var nav = typeof navigator != "undefined" ? navigator : {
 	userAgent: "",
 	vendor: "",
@@ -43502,7 +44071,7 @@ line](https://codemirror.net/6/docs/ref/#view.highlightActiveLine).
 function highlightActiveLineGutter() {
 	return activeLineGutterHighlighter;
 }
-// node_modules/@lezer/common/dist/index.js
+// ../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@lezer/common/dist/index.js
 /**
 The default maximum length of a `TreeBuffer` node.
 */
@@ -45036,7 +45605,7 @@ var StringInput = class {
 	}
 };
 new NodeProp({ perNode: true });
-// node_modules/@lezer/highlight/dist/index.js
+// ../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@lezer/highlight/dist/index.js
 var nextTagID = 0;
 /**
 Highlighting tags are markers that denote a highlighting category.
@@ -45908,7 +46477,7 @@ tagHighlighter([
 		class: "tok-punctuation"
 	}
 ]);
-// node_modules/@codemirror/language/dist/index.js
+// ../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@codemirror/language/dist/index.js
 var _a;
 /**
 Node prop stored in a parser's top syntax node to provide the
@@ -47135,7 +47704,7 @@ function createTokenType(extra, tagStr) {
 	return type.id;
 }
 Direction.RTL, Direction.LTR;
-// node_modules/@codemirror/autocomplete/dist/index.js
+// ../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@codemirror/autocomplete/dist/index.js
 /**
 An instance of this is passed to completion source functions.
 */
@@ -48613,7 +49182,7 @@ var completionKeymap = [
 	}
 ];
 var completionKeymapExt = /*@__PURE__*/ Prec.highest(/*@__PURE__*/ keymap.computeN([completionConfig], (state) => state.facet(completionConfig).defaultKeymap ? [completionKeymap] : []));
-// node_modules/@codemirror/commands/dist/index.js
+// ../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@codemirror/commands/dist/index.js
 /**
 Comment or uncomment the current selection. Will use line comments
 if available, otherwise falling back to block comments.
@@ -50336,7 +50905,7 @@ var indentWithTab = {
 	run: indentMore,
 	shift: indentLess
 };
-// node_modules/@codemirror/search/dist/index.js
+// ../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@codemirror/search/dist/index.js
 var basicNormalize = typeof String.prototype.normalize == "function" ? (x) => x.normalize("NFKD") : (x) => x;
 /**
 A search cursor provides an iterator over text matches in a
@@ -51484,7 +52053,7 @@ var searchExtensions = [
 	/*@__PURE__*/ Prec.low(searchHighlighter),
 	baseTheme
 ];
-// node_modules/@lezer/lr/dist/index.js
+// ../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@lezer/lr/dist/index.js
 /**
 A parse stack. These are used internally by the parser to track
 parsing progress. They also provide some properties and methods
@@ -52961,7 +53530,7 @@ function getSpecializer(spec) {
 	}
 	return spec.get;
 }
-// node_modules/@surrealdb/lezer/dist/index.js
+// ../../../../gen-model/tools/deploy-dash/web-vue/node_modules/@surrealdb/lezer/dist/index.js
 var objectOpen = 1;
 var Version = 2;
 var rangeOp = 3;
@@ -61099,6 +61668,41 @@ html.dark{--db-kw:#c4b5fd;--db-str:#86efac;--db-num:#fcd34d;--db-rec:#7dd3fc;--d
 .rc-summary-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;padding:0 16px 12px}
 .rc-summary-item{padding:8px 10px;border:1px solid var(--line);border-radius:var(--radius);background:var(--soft);font-size:12px}
 .rc-summary-val{margin-top:2px;font-weight:600}
+/* 侧栏站点树：跨服务器按工程归并出来的项目组，以及每行右侧的组网图标。
+   新页面自己的样式，手写，不从旧分片生成；scripts/gate.mjs 把它和照搬的几份一起核对。类名一律 project- / site-net 开头。 */
+.project-group{display:flex;flex-direction:column;gap:1px}
+.project-head{display:flex;align-items:center;gap:6px;min-height:32px;padding:4px 8px;border-radius:var(--radius);color:var(--ink2);font-size:12px}
+.project-head:hover{background:var(--soft)}
+.project-mark{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;flex:none;color:var(--muted);opacity:.45}
+.project-mark.ok{color:var(--ok-text);opacity:1}
+.project-mark.warn{color:var(--warn-text);opacity:1}
+.project-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;font-weight:600;color:var(--ink)}
+.project-code{flex:none;padding:0 5px;border-radius:4px;background:var(--soft);color:var(--muted);font-family:var(--mono);font-size:11px;line-height:16px}
+.project-count{flex:none;min-width:16px;text-align:center;color:var(--muted);font-size:11px;font-variant-numeric:tabular-nums}
+.project-group .site-kids{margin:0 0 4px 8px;padding-left:8px;border-left:1px solid var(--line)}
+.site-kid-row{position:relative;display:flex;border-radius:var(--radius)}
+.site-kid-row .site-kid{width:auto;flex:1;min-width:0;height:28px;padding:0 8px 0 6px;border:0;background:transparent;justify-content:flex-start;gap:8px;text-align:left;font-size:12px;color:var(--ink2);border-radius:var(--radius)}
+.site-kid-row .site-kid:hover{background:var(--soft);color:var(--ink)}
+.site-kid-row .site-kid.active{background:var(--accent-bg);color:var(--ink);font-weight:600}
+.site-kid-row .site-kid.gone{opacity:.55;cursor:not-allowed}
+.site-kid-row .site-kid.gone:hover{background:transparent;color:var(--ink2)}
+.site-kid-row .site-share,.site-kid-row .site-edit,.site-kid-row .site-del{position:absolute;top:50%;transform:translateY(-50%);width:24px;height:24px;padding:0;border:0;border-radius:4px;background:var(--side);color:var(--muted);opacity:0}
+.site-kid-row .site-share{right:56px}
+.site-kid-row .site-del{right:4px}
+.site-kid-row .site-edit{right:30px}
+.site-kid-row .site-share.only{right:4px}
+.site-kid-row .site-share:hover,.site-kid-row .site-edit:hover,.site-kid-row .site-del:hover{background:var(--soft-hover);color:var(--ink)}
+.site-kid-row:hover .site-share,.site-kid-row:hover .site-edit,.site-kid-row:hover .site-del,.site-kid-row .site-share:focus-visible,.site-kid-row .site-edit:focus-visible,.site-kid-row .site-del:focus-visible{opacity:1}
+.site-net{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;flex:none;color:var(--muted);opacity:.45}
+.site-net.ok{color:var(--ok-text);opacity:1}
+.site-net.warn{color:var(--warn-text);opacity:1}
+.sidebar.collapsed .project-head{justify-content:center;padding:0}
+.sidebar.collapsed .project-name,.sidebar.collapsed .project-code,.sidebar.collapsed .project-count{display:none}
+.sidebar.collapsed .project-group .site-kids{margin:0;padding:0;border-left:0}
+.sidebar.collapsed .site-kid-row{justify-content:center}
+.sidebar.collapsed .site-kid-row .site-kid{justify-content:center;padding:0}
+.sidebar.collapsed .site-kid-row .site-kid-name,.sidebar.collapsed .site-kid-row .site-kid-tag,.sidebar.collapsed .site-kid-row .site-word,.sidebar.collapsed .site-kid-row .site-net{display:none}
+.sidebar.collapsed .site-kid-row .site-share,.sidebar.collapsed .site-kid-row .site-edit,.sidebar.collapsed .site-kid-row .site-del{display:none}
 /*$vite$:1*/</style>
 </head>
 <body>

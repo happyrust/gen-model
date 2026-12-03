@@ -1,0 +1,35 @@
+/* 侧栏站点树：跨服务器按工程归并出来的项目组，以及每行右侧的组网图标。
+   新页面自己的样式，手写，不从旧分片生成；scripts/gate.mjs 把它和照搬的几份一起核对。类名一律 project- / site-net 开头。 */
+.project-group{display:flex;flex-direction:column;gap:1px}
+.project-head{display:flex;align-items:center;gap:6px;min-height:32px;padding:4px 8px;border-radius:var(--radius);color:var(--ink2);font-size:12px}
+.project-head:hover{background:var(--soft)}
+.project-mark{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;flex:none;color:var(--muted);opacity:.45}
+.project-mark.ok{color:var(--ok-text);opacity:1}
+.project-mark.warn{color:var(--warn-text);opacity:1}
+.project-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;font-weight:600;color:var(--ink)}
+.project-code{flex:none;padding:0 5px;border-radius:4px;background:var(--soft);color:var(--muted);font-family:var(--mono);font-size:11px;line-height:16px}
+.project-count{flex:none;min-width:16px;text-align:center;color:var(--muted);font-size:11px;font-variant-numeric:tabular-nums}
+.project-group .site-kids{margin:0 0 4px 8px;padding-left:8px;border-left:1px solid var(--line)}
+.site-kid-row{position:relative;display:flex;border-radius:var(--radius)}
+.site-kid-row .site-kid{width:auto;flex:1;min-width:0;height:28px;padding:0 8px 0 6px;border:0;background:transparent;justify-content:flex-start;gap:8px;text-align:left;font-size:12px;color:var(--ink2);border-radius:var(--radius)}
+.site-kid-row .site-kid:hover{background:var(--soft);color:var(--ink)}
+.site-kid-row .site-kid.active{background:var(--accent-bg);color:var(--ink);font-weight:600}
+.site-kid-row .site-kid.gone{opacity:.55;cursor:not-allowed}
+.site-kid-row .site-kid.gone:hover{background:transparent;color:var(--ink2)}
+.site-kid-row .site-share,.site-kid-row .site-edit,.site-kid-row .site-del{position:absolute;top:50%;transform:translateY(-50%);width:24px;height:24px;padding:0;border:0;border-radius:4px;background:var(--side);color:var(--muted);opacity:0}
+.site-kid-row .site-share{right:56px}
+.site-kid-row .site-del{right:4px}
+.site-kid-row .site-edit{right:30px}
+.site-kid-row .site-share.only{right:4px}
+.site-kid-row .site-share:hover,.site-kid-row .site-edit:hover,.site-kid-row .site-del:hover{background:var(--soft-hover);color:var(--ink)}
+.site-kid-row:hover .site-share,.site-kid-row:hover .site-edit,.site-kid-row:hover .site-del,.site-kid-row .site-share:focus-visible,.site-kid-row .site-edit:focus-visible,.site-kid-row .site-del:focus-visible{opacity:1}
+.site-net{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;flex:none;color:var(--muted);opacity:.45}
+.site-net.ok{color:var(--ok-text);opacity:1}
+.site-net.warn{color:var(--warn-text);opacity:1}
+.sidebar.collapsed .project-head{justify-content:center;padding:0}
+.sidebar.collapsed .project-name,.sidebar.collapsed .project-code,.sidebar.collapsed .project-count{display:none}
+.sidebar.collapsed .project-group .site-kids{margin:0;padding:0;border-left:0}
+.sidebar.collapsed .site-kid-row{justify-content:center}
+.sidebar.collapsed .site-kid-row .site-kid{justify-content:center;padding:0}
+.sidebar.collapsed .site-kid-row .site-kid-name,.sidebar.collapsed .site-kid-row .site-kid-tag,.sidebar.collapsed .site-kid-row .site-word,.sidebar.collapsed .site-kid-row .site-net{display:none}
+.sidebar.collapsed .site-kid-row .site-share,.sidebar.collapsed .site-kid-row .site-edit,.sidebar.collapsed .site-kid-row .site-del{display:none}

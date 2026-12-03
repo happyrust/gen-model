@@ -100,6 +100,80 @@ describe('侧栏：当前服务器下面的站点清单', () => {
   });
 });
 
+describe('侧栏：跨服务器按工程归并', () => {
+  const PROJECT = 'AvevaMarineSample';
+  const LOCAL: SiteRow = { ...A, name: PROJECT, code: 'AMS' };
+  const REMOTE: SiteRow = { ...A, name: PROJECT, code: 'AMS', dir: PROJECT };
+  const OTHER_PLANT: SiteRow = { ...B, name: 'OtherPlant', code: 'OTH' };
+  const saved = () => localStorage.setItem('aios_dash_servers', JSON.stringify([{ base: OTHER, token: 't', name: '腾讯云' }]));
+  const net = (configured: boolean, active: boolean, group = 'ams') => ({ configured, active, group_id: configured ? group : '', project_code: 'AMS', location: '' });
+  const collabKey = (base: string, key = '') => base + '\u0000' + key;
+
+  it('两台服务器上同名同代号：收成一个项目组，两个站点各一行', () => {
+    saved();
+    const { w } = show(FleetSidebar, (s) => {
+      s.fleet.siteRows = [LOCAL];
+      s.fleet.sitesByBase = { [OTHER]: [REMOTE] };
+      s.fleet.siteCollab = { [collabKey('')]: net(true, true), [collabKey(OTHER)]: net(true, true) };
+    });
+    const kids = w.findAll('.project-group .site-kid');
+    expect([
+      w.findAll('.project-group').length,
+      w.find('.project-name').text(),
+      w.find('.project-code').text(),
+      kids.length,
+      w.findAll('.site-row').length,
+      kids.map((k) => k.attributes('data-base') + ':' + k.find('.site-kid-name').text()).join(',')
+    ].join('|')).toBe('1|' + PROJECT + '|AMS|2|0|:本机,' + OTHER + ':腾讯云');
+    expect([w.find('.project-mark').classes().join(' '), w.findAll('.project-group .site-net').map((n) => n.classes().join(' ')).join(',')].join('|'))
+      .toBe('project-mark ok|site-net ok,site-net ok');
+  });
+
+  it('组网状态不一样：项目组图标用提醒色，提示里写几个站点组了网', () => {
+    saved();
+    const { w } = show(FleetSidebar, (s) => {
+      s.fleet.siteRows = [LOCAL];
+      s.fleet.sitesByBase = { [OTHER]: [REMOTE] };
+      s.fleet.siteCollab = { [collabKey('')]: net(true, false) };
+    });
+    expect([w.find('.project-mark').classes().join(' '), w.find('.project-head').attributes('data-tip')].join('|'))
+      .toBe('project-mark warn|已组网 1/2 个站点 · ams');
+  });
+
+  it('点项目组里的远程站点：切到那台服务器并落到那个站点', async () => {
+    saved();
+    const { w, fleet } = show(FleetSidebar, (s) => {
+      s.fleet.siteRows = [LOCAL];
+      s.fleet.sitesByBase = { [OTHER]: [REMOTE] };
+    });
+    await w.findAll('.project-group .site-kid')[1].trigger('click');
+    expect([fleet.activeBase, fleet.curSite].join('|')).toBe(OTHER + '|');
+  });
+
+  it('一台服务器上还有别的站点：进组的那条从服务器行里拿走，别的站点单独成行', () => {
+    saved();
+    const { w } = show(FleetSidebar, (s) => {
+      s.fleet.siteRows = [LOCAL, OTHER_PLANT];
+      s.fleet.sitesByBase = { [OTHER]: [REMOTE] };
+    });
+    expect([
+      w.findAll('.project-group').length,
+      w.findAll('.project-group .site-kid').length,
+      w.findAll('.site-row').length,
+      w.find('.site-row .site-name').text()
+    ].join('|')).toBe('1|2|1|OtherPlant');
+  });
+
+  it('没有同名工程：还是原来的服务器行和站点缩进，不多画项目组', () => {
+    saved();
+    const { w } = show(FleetSidebar, (s) => {
+      s.fleet.siteRows = [A, B];
+      s.fleet.sitesByBase = { [OTHER]: [{ ...B, name: 'RemoteOnly', code: 'RMT' }] };
+    });
+    expect([w.findAll('.project-group').length, w.findAll('.site-row').length, w.findAll('.site-kid').length].join('|')).toBe('0|2|2');
+  });
+});
+
 describe('侧栏：服务器行', () => {
   const twoServers = () => localStorage.setItem('aios_dash_servers', JSON.stringify([{ base: OTHER, token: 't', name: '二号机' }]));
 

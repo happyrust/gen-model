@@ -11,6 +11,8 @@ import './styles/data.css';
 import './styles/project.css';
 import './styles/names.css';
 import './styles/rule-check.css';
+// 侧栏站点树（跨服务器按工程归并、组网图标）：手写，同样排在照搬的分片后面
+import './styles/fleet.css';
 
 const app = createApp(App);
 app.use(createPinia());
