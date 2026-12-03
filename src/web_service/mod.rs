@@ -49,6 +49,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
@@ -872,6 +873,10 @@ async fn serve_with_ready(
         .route(
             "/api/v1/rule-check/attrs/run",
             get(handlers::rule_check_attr_run),
+        )
+        .route(
+            "/api/v1/rule-check/diff",
+            post(handlers::rule_check_diff).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
         // 单位网格的 GLB 形态。与下面 `/assets` 的 ServeDir 是同一份 `.mesh` 的两种口径：
         // 那条给 plant-ui（原生读 rkyv），这条给浏览器（只认 glTF）。

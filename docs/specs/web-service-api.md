@@ -3709,7 +3709,7 @@ A 时不存在 → `kind: "created"`；B 时不存在 → `"deleted"`；两头�
 
 ### 4.18 `/api/v1/rule-check/*` — 三维模型规范校验（#174）
 
-面向五专业（布置 / 水工 / 仪控 / 通风 / 电气）共 **143 条**内置规则的四引擎只读校验接口。所有端点接受可选身份参数（`project` / `mdb` / `namespace`），refno 入参兼容 `a/b` 与 `a_b` 两种写法，违规明细默认按严重度（最差裕量 / 最小实测距）升序排列，单条规则默认最多返回前 `MAX_VIOLATIONS_PER_RULE = 500` 条（超出置 `truncated: true`，`violation_total` 恒为未截断真实总数）。
+面向五专业（布置 / 水工 / 仪控 / 通风 / 电气）共 **143 条**内置规则的四引擎只读校验接口。规则查询与执行端点接受可选身份参数（`project` / `mdb` / `namespace`；无状态的 `POST /api/v1/rule-check/diff` 除外），refno 入参兼容 `a/b` 与 `a_b` 两种写法，违规明细默认按严重度（最差裕量 / 最小实测距）升序排列，单条规则默认最多返回前 `MAX_VIOLATIONS_PER_RULE = 500` 条（超出置 `truncated: true`，`violation_total` 恒为未截断真实总数）。
 
 #### 4.18.1 空间净距引擎（82 条）
 
@@ -3740,6 +3740,11 @@ A 时不存在 → `kind: "created"`；B 时不存在 → `"deleted"`；两头�
 按 `RULE_CHECK_CONFIG` 环境变量 → `dirname($DB_OPTION_FILE)/rule_check.toml`（若 `DB_OPTION_FILE` 含非空父目录且该文件存在）→ `./rule_check.toml` → `./resource/rule_check.toml` 顺序查找，按文件 `mtime` 自动热加载（无需重启服务）；参考模板见 `scripts/templates/rule_check.example.toml`：
 - `[rooms]`：覆盖电气房间号白名单、房间关键字、机柜/蓄电池/变压器后缀与门洞搜索余量。
 - `[scope_naming]`：覆盖仪控/电气 `SITE` 与仪表管/仪控设备/转接盒 `ZONE` 命名关键字。
+
+#### 4.18.5 违规确定性指纹与无状态基线差分（M2-1，#513）
+
+- 四套引擎每条违规均返回 `fingerprint`（格式 `v1:<24 hex>`），基于规则 ID 与规范化静态涉事主体标识（refno 统一 `a_b`、房间号、`highlight_color`、焊口顺序等，其中 `elec-013` 不把最差 `box` 的 argmax 写入底座散列）生成，在截断前打标且不把 `measured_mm` / `margin_mm` / `detail` 纳入散列或碰撞平手键。同一 `(engine, rule_id)` 批内完全同键碰撞按确定性静态平手键与顺序序号二次加盐消解。
+- `POST /api/v1/rule-check/diff`（无状态、无需身份参数，请求体上限 `32 MB` / 超限返回 `413 Payload Too Large`）：请求体 `{ baseline: [{ fingerprint, engine?, rule_id?, label? }], current: [...] }`（单侧条目上限 `500_000`，单条 `fingerprint` 须非空且 `<= 128` 字节，越界返回 `400 bad_request`），返回 `{ baseline_total, current_total, added_count, unchanged_count, resolved_count, added, unchanged, resolved }`。
 
 ## 5. WebSocket 协议（`GET /api/v1/ws`）
 

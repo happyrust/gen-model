@@ -737,6 +737,8 @@ impl BranElemRefJson {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BranViolationJson {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub fingerprint: String,
     pub source: BranElemRefJson,
     pub target: BranElemRefJson,
     pub measured_mm: f64,
@@ -866,6 +868,7 @@ fn evaluate_adjacent_bend_straight_run(
         push_real_refno(&mut highlight_refnos, elem_b);
         let margin_mm = straight_mm - threshold_mm;
         violations.push(BranViolationJson {
+            fingerprint: String::new(),
             source: BranElemRefJson::from_elem(elem_a),
             target: BranElemRefJson::from_elem(elem_b),
             measured_mm: straight_mm,
@@ -923,6 +926,7 @@ fn evaluate_adjacent_weld_gap(
             .as_deref()
             .unwrap_or(weld_b.refno.as_str());
         violations.push(BranViolationJson {
+            fingerprint: String::new(),
             source: BranElemRefJson::from_elem(elem_a),
             target: BranElemRefJson::from_elem(elem_b),
             measured_mm: gap.gap_mm,
@@ -1050,6 +1054,7 @@ fn evaluate_atta_surface_weld_pairs(
             let op_text = if strict_gt { "≤" } else { "<" };
             let cmp_req = if strict_gt { "＞" } else { "≥" };
             violations.push(BranViolationJson {
+                fingerprint: String::new(),
                 source: BranElemRefJson::from_elem(anchor_elem),
                 target: BranElemRefJson::from_elem(atta),
                 measured_mm,
@@ -1252,6 +1257,7 @@ fn evaluate_flow_meter_straight_run(
             push_real_refno(&mut highlight_refnos, elem);
             push_real_refno(&mut highlight_refnos, target_elem);
             violations.push(BranViolationJson {
+                fingerprint: String::new(),
                 source: BranElemRefJson::from_elem(elem),
                 target: BranElemRefJson::from_elem(target_elem),
                 measured_mm: up_len,
@@ -1274,6 +1280,7 @@ fn evaluate_flow_meter_straight_run(
             push_real_refno(&mut highlight_refnos, elem);
             push_real_refno(&mut highlight_refnos, target_elem);
             violations.push(BranViolationJson {
+                fingerprint: String::new(),
                 source: BranElemRefJson::from_elem(elem),
                 target: BranElemRefJson::from_elem(target_elem),
                 measured_mm: dn_len,
@@ -1317,6 +1324,7 @@ fn evaluate_flow_meter_no_downward_vertical(
             let mut highlight_refnos = Vec::new();
             push_real_refno(&mut highlight_refnos, elem);
             violations.push(BranViolationJson {
+                fingerprint: String::new(),
                 source: BranElemRefJson::from_elem(elem),
                 target: BranElemRefJson::from_elem(elem),
                 measured_mm: angle,
@@ -1358,6 +1366,7 @@ fn evaluate_vertical_pipe_valve_reminder(
             let mut highlight_refnos = Vec::new();
             push_real_refno(&mut highlight_refnos, elem);
             violations.push(BranViolationJson {
+                fingerprint: String::new(),
                 source: BranElemRefJson::from_elem(elem),
                 target: BranElemRefJson::from_elem(elem),
                 measured_mm: angle,
@@ -1491,6 +1500,7 @@ fn evaluate_instrument_tube_min_slope(
             highlight_refnos.push(chain.branch_refno.to_string());
         }
         violations.push(BranViolationJson {
+            fingerprint: String::new(),
             source: BranElemRefJson::from_elem(src_elem),
             target: BranElemRefJson::from_elem(tgt_elem),
             measured_mm: slope_pct,
@@ -1569,6 +1579,7 @@ fn evaluate_bend_flanking_supports(
                     push_real_refno(&mut highlight_refnos, bend);
                     push_real_refno(&mut highlight_refnos, supp);
                     violations.push(BranViolationJson {
+                        fingerprint: String::new(),
                         source: BranElemRefJson::from_elem(bend),
                         target: BranElemRefJson::from_elem(supp),
                         measured_mm: bad_d,
@@ -1594,6 +1605,7 @@ fn evaluate_bend_flanking_supports(
                     push_real_refno(&mut highlight_refnos, bend);
                     push_real_refno(&mut highlight_refnos, supp);
                     violations.push(BranViolationJson {
+                        fingerprint: String::new(),
                         source: BranElemRefJson::from_elem(bend),
                         target: BranElemRefJson::from_elem(supp),
                         measured_mm: near_d,
@@ -1619,6 +1631,7 @@ fn evaluate_bend_flanking_supports(
                 let mut highlight_refnos = Vec::new();
                 push_real_refno(&mut highlight_refnos, bend);
                 violations.push(BranViolationJson {
+                    fingerprint: String::new(),
                     source: BranElemRefJson::from_elem(bend),
                     target: BranElemRefJson::from_elem(bend),
                     measured_mm: 0.0,
@@ -1684,6 +1697,7 @@ fn evaluate_anchor_to_first_support_range(
         push_real_refno(&mut highlight_refnos, anchor);
         push_real_refno(&mut highlight_refnos, supp);
         violations.push(BranViolationJson {
+            fingerprint: String::new(),
             source: BranElemRefJson::from_elem(anchor),
             target: BranElemRefJson::from_elem(supp),
             measured_mm: dist,
@@ -1746,6 +1760,7 @@ fn evaluate_straight_run_support_max_span(
             push_real_refno(&mut highlight_refnos, sa);
             push_real_refno(&mut highlight_refnos, sb);
             violations.push(BranViolationJson {
+                fingerprint: String::new(),
                 source: BranElemRefJson::from_elem(sa),
                 target: BranElemRefJson::from_elem(sb),
                 measured_mm: gap,
@@ -1819,6 +1834,7 @@ fn evaluate_double_bend_support_principle(
                 let extra = &chain.elems[c_supps[0]];
                 push_real_refno(&mut highlight_refnos, extra);
                 violations.push(BranViolationJson {
+                    fingerprint: String::new(),
                     source: BranElemRefJson::from_elem(bend_a),
                     target: BranElemRefJson::from_elem(extra),
                     measured_mm: total,
@@ -1835,6 +1851,7 @@ fn evaluate_double_bend_support_principle(
             } else if a_len <= min_ab + MEASURE_EPS_MM || b_len <= min_ab + MEASURE_EPS_MM {
                 let bad = a_len.min(b_len);
                 violations.push(BranViolationJson {
+                    fingerprint: String::new(),
                     source: BranElemRefJson::from_elem(bend_a),
                     target: BranElemRefJson::from_elem(bend_b),
                     measured_mm: bad,
@@ -1851,6 +1868,7 @@ fn evaluate_double_bend_support_principle(
             }
         } else if c_gl_count != 1 {
             violations.push(BranViolationJson {
+                fingerprint: String::new(),
                 source: BranElemRefJson::from_elem(bend_a),
                 target: BranElemRefJson::from_elem(bend_b),
                 measured_mm: total,
@@ -1913,6 +1931,7 @@ fn evaluate_hvac_duct_joint_consistency(
             push_real_refno(&mut highlight_refnos, a);
             push_real_refno(&mut highlight_refnos, b);
             violations.push(BranViolationJson {
+                fingerprint: String::new(),
                 source: BranElemRefJson::from_elem(a),
                 target: BranElemRefJson::from_elem(b),
                 measured_mm: pos_gap,
@@ -1973,6 +1992,7 @@ fn evaluate_hvac_duct_joint_consistency(
             push_real_refno(&mut highlight_refnos, a);
             push_real_refno(&mut highlight_refnos, b);
             violations.push(BranViolationJson {
+                fingerprint: String::new(),
                 source: BranElemRefJson::from_elem(a),
                 target: BranElemRefJson::from_elem(b),
                 measured_mm: diff,
@@ -2011,6 +2031,7 @@ fn evaluate_hvac_duct_tail_cap_or_mesh(
         let mut highlight_refnos = Vec::new();
         push_real_refno(&mut highlight_refnos, last);
         violations.push(BranViolationJson {
+            fingerprint: String::new(),
             source: BranElemRefJson::from_elem(last),
             target: BranElemRefJson::from_elem(last),
             measured_mm: 0.0,
@@ -2046,6 +2067,7 @@ fn evaluate_hvac_brco_chamfer_100(
         push_real_refno(&mut highlight_refnos, elem);
         if text.contains("RSBRCO") {
             violations.push(BranViolationJson {
+                fingerprint: String::new(),
                 source: BranElemRefJson::from_elem(elem),
                 target: BranElemRefJson::from_elem(elem),
                 measured_mm: 0.0,
@@ -2061,6 +2083,7 @@ fn evaluate_hvac_brco_chamfer_100(
         let chamfer = elem.desp.get(6).copied().unwrap_or(0.0);
         if chamfer + MEASURE_EPS_MM < 100.0 {
             violations.push(BranViolationJson {
+                fingerprint: String::new(),
                 source: BranElemRefJson::from_elem(elem),
                 target: BranElemRefJson::from_elem(elem),
                 measured_mm: chamfer,
@@ -2110,6 +2133,7 @@ fn evaluate_hvac_bend_inner_radius(
                 "矩形风管弯头"
             };
             violations.push(BranViolationJson {
+                fingerprint: String::new(),
                 source: BranElemRefJson::from_elem(elem),
                 target: BranElemRefJson::from_elem(elem),
                 measured_mm: d9,
@@ -2206,6 +2230,7 @@ fn evaluate_temp_bend_supports(
             push_real_refno(&mut highlight_refnos, bend);
             push_real_refno(&mut highlight_refnos, supp);
             violations.push(BranViolationJson {
+                fingerprint: String::new(),
                 source: BranElemRefJson::from_elem(bend),
                 target: BranElemRefJson::from_elem(supp),
                 measured_mm: dist,
@@ -2230,10 +2255,17 @@ fn finalize_result(
     mut violations: Vec<BranViolationJson>,
     warnings: Vec<String>,
 ) -> BranRuleResultJson {
-    violations.sort_by(|a, b| a.margin_mm.total_cmp(&b.margin_mm));
+    // 先仅按静态标识确定性排序，留给 `evaluate_chain` 打标后再按实测裕量重排与截断。
+    violations.sort_by(|a, b| {
+        a.source
+            .refno
+            .cmp(&b.source.refno)
+            .then_with(|| a.source.order.cmp(&b.source.order))
+            .then_with(|| a.target.refno.cmp(&b.target.refno))
+            .then_with(|| a.target.order.cmp(&b.target.order))
+    });
     let violation_total = violations.len();
     let truncated = violation_total > MAX_VIOLATIONS_PER_RULE;
-    violations.truncate(MAX_VIOLATIONS_PER_RULE);
     BranRuleResultJson {
         id: rule.id,
         issue: rule.issue,
@@ -2360,11 +2392,26 @@ pub fn aggregate_run_all(
     };
     for slot in &mut results {
         slot.violations.sort_by(|a, b| {
+            a.branch_refno
+                .cmp(&b.branch_refno)
+                .then_with(|| a.violation.source.refno.cmp(&b.violation.source.refno))
+                .then_with(|| a.violation.source.order.cmp(&b.violation.source.order))
+                .then_with(|| a.violation.target.refno.cmp(&b.violation.target.refno))
+                .then_with(|| a.violation.target.order.cmp(&b.violation.target.order))
+        });
+    }
+    super::fingerprint::stamp_bran_run_all_results(&mut results);
+    for slot in &mut results {
+        slot.violations.sort_by(|a, b| {
             severity_rank(a.violation.severity)
                 .cmp(&severity_rank(b.violation.severity))
                 .then_with(|| a.violation.margin_mm.total_cmp(&b.violation.margin_mm))
                 .then_with(|| a.violation.measured_mm.total_cmp(&b.violation.measured_mm))
                 .then_with(|| a.branch_refno.cmp(&b.branch_refno))
+                .then_with(|| a.violation.source.refno.cmp(&b.violation.source.refno))
+                .then_with(|| a.violation.source.order.cmp(&b.violation.source.order))
+                .then_with(|| a.violation.target.refno.cmp(&b.violation.target.refno))
+                .then_with(|| a.violation.target.order.cmp(&b.violation.target.order))
         });
         if slot.violations.len() > MAX_VIOLATIONS_PER_RULE {
             slot.truncated = true;
@@ -2484,7 +2531,7 @@ pub fn evaluate_chain(
         warnings.push(format!("未知 BRAN 规则 id: {id}"));
     }
 
-    let results: Vec<BranRuleResultJson> = rules
+    let mut results: Vec<BranRuleResultJson> = rules
         .iter()
         .map(|rule| match rule.kind {
             BranRuleKind::AdjacentBendStraightRun => {
@@ -2550,6 +2597,23 @@ pub fn evaluate_chain(
             BranRuleKind::HvacBendInnerRadius => evaluate_hvac_bend_inner_radius(rule, chain),
         })
         .collect();
+
+    super::fingerprint::stamp_bran_results(&chain.branch_refno.to_pdms_str(), &mut results);
+    for result in &mut results {
+        result.violations.sort_by(|a, b| {
+            a.margin_mm
+                .total_cmp(&b.margin_mm)
+                .then_with(|| a.measured_mm.total_cmp(&b.measured_mm))
+                .then_with(|| a.source.refno.cmp(&b.source.refno))
+                .then_with(|| a.source.order.cmp(&b.source.order))
+                .then_with(|| a.target.refno.cmp(&b.target.refno))
+                .then_with(|| a.target.order.cmp(&b.target.order))
+        });
+        if result.violations.len() > MAX_VIOLATIONS_PER_RULE {
+            result.truncated = true;
+            result.violations.truncate(MAX_VIOLATIONS_PER_RULE);
+        }
+    }
 
     BranRuleCheckResponse {
         branch_refno: chain.branch_refno.to_pdms_str(),

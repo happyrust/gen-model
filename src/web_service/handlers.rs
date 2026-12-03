@@ -3976,6 +3976,16 @@ pub async fn rule_check_attr_run(
     Ok(Json(rule_check::attr_rules::run(ids, scope, attrs).await))
 }
 
+/// POST /api/v1/rule-check/diff — 无状态基线差分（M2-1，#513）：
+/// 对比两份已收集的违规指纹集，返回 `added` / `unchanged` / `resolved`。
+pub async fn rule_check_diff(
+    Json(request): Json<rule_check::fingerprint::BaselineDiffRequest>,
+) -> Result<Json<rule_check::fingerprint::BaselineDiffResponse>, ApiError> {
+    rule_check::fingerprint::diff_fingerprints(request)
+        .map(Json)
+        .map_err(ApiError::bad_request)
+}
+
 /// `GET /api/v1/spatial/surface-clearance` 的 query 串：身份三格 + 参数原文。
 #[derive(Debug, Default, Deserialize)]
 pub struct SpatialSurfaceClearanceReq {

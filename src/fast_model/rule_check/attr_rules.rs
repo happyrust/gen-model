@@ -647,6 +647,8 @@ pub fn select_attr_rules(ids: Option<&[String]>) -> (Vec<&'static AttrRuleSpec>,
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AttrViolationJson {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub fingerprint: String,
     pub source_refno: String,
     pub source_noun: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1356,6 +1358,11 @@ pub fn evaluate_attrs(
     }) {
         let mut buf = entries.to_vec();
         super::room_rules::append_equipment_items(&mut buf, attrs);
+        super::room_rules::sort_room_items(&mut buf);
+        merged_entries = Some(buf);
+    } else if !super::room_rules::is_sorted_room_items(entries) {
+        let mut buf = entries.to_vec();
+        super::room_rules::sort_room_items(&mut buf);
         merged_entries = Some(buf);
     }
     let entries: &[RoomItem] = merged_entries.as_deref().unwrap_or(entries);
@@ -1429,6 +1436,7 @@ pub fn evaluate_attrs(
                             - wb.aabb.mins.z.max(cand.aabb.mins.z);
                         if ox > 1.0 && oy > 1.0 && oz > 1.0 {
                             violations.push(AttrViolationJson {
+                                fingerprint: String::new(),
                                 source_refno: wb.refno.to_pdms_str(),
                                 source_noun: wb.noun.clone(),
                                 target_refno: Some(cand.refno.to_pdms_str()),
@@ -1457,6 +1465,7 @@ pub fn evaluate_attrs(
                     let (width, _) = walkway_local_width_height_mm(wb, attrs);
                     if width + MEASURE_EPS_MM < config.walkway_min_width_mm {
                         violations.push(AttrViolationJson {
+                            fingerprint: String::new(),
                             source_refno: wb.refno.to_pdms_str(),
                             source_noun: wb.noun.clone(),
                             target_refno: None,
@@ -1481,6 +1490,7 @@ pub fn evaluate_attrs(
                     let (_, height) = walkway_local_width_height_mm(wb, attrs);
                     if height + MEASURE_EPS_MM < config.walkway_min_height_mm {
                         violations.push(AttrViolationJson {
+                            fingerprint: String::new(),
                             source_refno: wb.refno.to_pdms_str(),
                             source_noun: wb.noun.clone(),
                             target_refno: None,
@@ -1544,6 +1554,7 @@ pub fn evaluate_attrs(
                         });
                         if is_short {
                             violations.push(AttrViolationJson {
+                                fingerprint: String::new(),
                                 source_refno: item.refno.to_pdms_str(),
                                 source_noun: item.noun.clone(),
                                 target_refno: None,
@@ -1562,6 +1573,7 @@ pub fn evaluate_attrs(
 
                     if has_socket_weld_marker(item.refno, attrs) {
                         violations.push(AttrViolationJson {
+                            fingerprint: String::new(),
                             source_refno: item.refno.to_pdms_str(),
                             source_noun: item.noun.clone(),
                             target_refno: None,
@@ -1639,6 +1651,7 @@ pub fn evaluate_attrs(
                         .any(|code| item_text.contains(&code.to_ascii_uppercase()));
                     if !allowed {
                         violations.push(AttrViolationJson {
+                            fingerprint: String::new(),
                             source_refno: item.refno.to_pdms_str(),
                             source_noun: item.noun.clone(),
                             target_refno: None,
@@ -1682,6 +1695,7 @@ pub fn evaluate_attrs(
                     let self_insu = effective_insulation_mm(bran, attrs);
                     if up_insu <= 0.0 && self_insu > 0.0 {
                         violations.push(AttrViolationJson {
+                            fingerprint: String::new(),
                             source_refno: bran.to_pdms_str(),
                             source_noun: "BRAN".into(),
                             target_refno: Some(up_ref.to_pdms_str()),
@@ -1719,6 +1733,7 @@ pub fn evaluate_attrs(
                         > config.itub_insulation_tol_mm
                     {
                         violations.push(AttrViolationJson {
+                            fingerprint: String::new(),
                             source_refno: bran.to_pdms_str(),
                             source_noun: "BRAN".into(),
                             target_refno: None,
@@ -1765,6 +1780,7 @@ pub fn evaluate_attrs(
                     let trimmed = name.trim();
                     if let Some(reason) = check_naming_spec(trimmed, spec) {
                         violations.push(AttrViolationJson {
+                            fingerprint: String::new(),
                             source_refno: item.refno.to_pdms_str(),
                             source_noun: item.noun.clone(),
                             target_refno: None,
@@ -1798,6 +1814,7 @@ pub fn evaluate_attrs(
                             }
                         }
                         violations.push(AttrViolationJson {
+                            fingerprint: String::new(),
                             source_refno: bran.to_pdms_str(),
                             source_noun: "BRAN".into(),
                             target_refno: None,
@@ -1860,6 +1877,7 @@ pub fn evaluate_attrs(
                                 continue;
                             }
                             violations.push(AttrViolationJson {
+                                fingerprint: String::new(),
                                 source_refno: upper.refno.to_pdms_str(),
                                 source_noun: upper.noun.clone(),
                                 target_refno: Some(lower.refno.to_pdms_str()),
@@ -1912,32 +1930,34 @@ pub fn evaluate_attrs(
                         }
                         checked_items += 1;
                         if config.tray_sequence.is_mutually_exclusive(ga, gb) {
-                            let pair = if a.refno < b.refno {
-                                (a.refno, b.refno)
+                            let ((lo, glo), (hi, ghi)) = if a.refno <= b.refno {
+                                ((a, ga), (b, gb))
                             } else {
-                                (b.refno, a.refno)
+                                ((b, gb), (a, ga))
                             };
+                            let pair = (lo.refno, hi.refno);
                             if !seen.insert(pair) {
                                 continue;
                             }
                             violations.push(AttrViolationJson {
-                                source_refno: a.refno.to_pdms_str(),
-                                source_noun: a.noun.clone(),
-                                target_refno: Some(b.refno.to_pdms_str()),
+                                fingerprint: String::new(),
+                                source_refno: lo.refno.to_pdms_str(),
+                                source_noun: lo.noun.clone(),
+                                target_refno: Some(hi.refno.to_pdms_str()),
                                 room_num: None,
                                 measured_mm: None,
                                 threshold_mm: None,
                                 highlight_color: None,
                                 highlight_refnos: vec![
-                                    a.refno.to_pdms_str(),
-                                    b.refno.to_pdms_str(),
+                                    lo.refno.to_pdms_str(),
+                                    hi.refno.to_pdms_str(),
                                 ],
                                 detail: format!(
                                     "同支吊架桥架序列互斥：{}（{}）与 {}（{}）禁止同架",
-                                    a.refno.to_pdms_str(),
-                                    ga,
-                                    b.refno.to_pdms_str(),
-                                    gb
+                                    lo.refno.to_pdms_str(),
+                                    glo,
+                                    hi.refno.to_pdms_str(),
+                                    ghi
                                 ),
                             });
                         }
@@ -1976,6 +1996,7 @@ pub fn evaluate_attrs(
                         evaluate_room_firezone(&room_aabb, &room_trays, &room_walls, cfg)
                     {
                         violations.push(AttrViolationJson {
+                            fingerprint: String::new(),
                             source_refno: block.room.refno().to_pdms_str(),
                             source_noun: "ROOM".into(),
                             target_refno: None,
@@ -2029,6 +2050,7 @@ pub fn evaluate_attrs(
                         checked_items += 1;
                         if tray_train != *room_train {
                             violations.push(AttrViolationJson {
+                                fingerprint: String::new(),
                                 source_refno: tray.refno.to_pdms_str(),
                                 source_noun: tray.noun.clone(),
                                 target_refno: Some(block.room.refno().to_pdms_str()),
@@ -2092,6 +2114,7 @@ pub fn evaluate_attrs(
                                 tags.push("【方向不一致】".into());
                             }
                             violations.push(AttrViolationJson {
+                                fingerprint: String::new(),
                                 source_refno: a.refno.to_pdms_str(),
                                 source_noun: a.noun.clone(),
                                 target_refno: Some(b.refno.to_pdms_str()),
@@ -2215,6 +2238,7 @@ pub fn evaluate_attrs(
                             continue;
                         }
                         violations.push(AttrViolationJson {
+                            fingerprint: String::new(),
                             source_refno: item.refno.to_pdms_str(),
                             source_noun: item.noun.clone(),
                             target_refno: Some(cand.refno.to_pdms_str()),
@@ -2351,7 +2375,11 @@ pub fn evaluate_attrs(
                                 continue;
                             }
                             let d = point_to_aabb(*pt, &tgt.aabb);
-                            if worst.is_none_or(|(cur, _)| d < cur) {
+                            if worst.is_none_or(|(cur, cur_ref)| {
+                                d.total_cmp(&cur)
+                                    .then_with(|| tgt.refno.0.cmp(&cur_ref.0))
+                                    .is_lt()
+                            }) {
                                 worst = Some((d, tgt.refno));
                             }
                         }
@@ -2360,6 +2388,7 @@ pub fn evaluate_attrs(
                         && dist + MEASURE_EPS_MM < 200.0
                     {
                         violations.push(AttrViolationJson {
+                            fingerprint: String::new(),
                             source_refno: item.refno.to_pdms_str(),
                             source_noun: item.noun.clone(),
                             target_refno: Some(tgt_ref.to_pdms_str()),
@@ -2381,8 +2410,8 @@ pub fn evaluate_attrs(
             AttrRuleKind::S2SupportBoxBeamEndDistance => {
                 // 电气#13（#243 / #427）：S2 型支吊架（STRU.DESC “—”/“-” 前为 S2），
                 // 方钢（SCTN & GTYPE/GTYP=BOX）自由端（POSSTART/POSS）与最外侧托臂根部（SCTN & GTYPE/GTYP=BEAM 的 POSSTART/POSS）距离 ≤ 100 mm
-                let mut s2_groups: HashMap<RefU64, (Vec<&RoomItem>, Vec<&RoomItem>)> =
-                    HashMap::new();
+                let mut s2_groups: std::collections::BTreeMap<RefU64, (Vec<&RoomItem>, Vec<&RoomItem>)> =
+                    std::collections::BTreeMap::new();
                 let mut stru_is_s2: HashMap<RefU64, bool> = HashMap::new();
                 for item in entries.iter().filter(|e| e.noun == "SCTN") {
                     let Some((stru_ref, _)) = attrs.ancestor_of_noun(item.refno, "STRU") else {
@@ -2474,6 +2503,7 @@ pub fn evaluate_attrs(
                         let mut hl = vec![stru_ref.to_pdms_str()];
                         hl.extend(boxes.iter().map(|b| b.refno.to_pdms_str()));
                         violations.push(AttrViolationJson {
+                            fingerprint: String::new(),
                             source_refno: stru_ref.to_pdms_str(),
                             source_noun: "STRU".into(),
                             target_refno: Some(worst_box_ref.to_pdms_str()),
@@ -2560,7 +2590,7 @@ pub fn evaluate_attrs(
                                 "孔洞",
                             )
                         })
-                        .min_by(|a, b| a.0.total_cmp(&b.0));
+                        .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.0.cmp(&b.1.0)));
 
                     let nearest_wall_edge = candidate_walls
                         .iter()
@@ -2568,11 +2598,11 @@ pub fn evaluate_attrs(
                         .filter_map(|w| {
                             host_wall_edge_margin_mm(&item.aabb, w).map(|d| (d, w.refno, "墙体边缘"))
                         })
-                        .min_by(|a, b| a.0.total_cmp(&b.0));
+                        .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.0.cmp(&b.1.0)));
 
                     let nearest = match (nearest_opening, nearest_wall_edge) {
                         (Some(a), Some(b)) => {
-                            if a.0 <= b.0 {
+                            if a.0.total_cmp(&b.0).is_le() {
                                 Some(a)
                             } else {
                                 Some(b)
@@ -2587,6 +2617,7 @@ pub fn evaluate_attrs(
                         && dist + MEASURE_EPS_MM < threshold
                     {
                         violations.push(AttrViolationJson {
+                            fingerprint: String::new(),
                             source_refno: item.refno.to_pdms_str(),
                             source_noun: item.noun.clone(),
                             target_refno: Some(tgt_ref.to_pdms_str()),
@@ -2669,11 +2700,12 @@ pub fn evaluate_attrs(
                                 xy_overlaps(&open.aabb, &f.aabb) && f.aabb.mins.z < open.aabb.mins.z
                             })
                             .map(|f| ((open.aabb.mins.z - f.aabb.maxs.z).max(0.0) as f64, f.refno))
-                            .min_by(|a, b| a.0.total_cmp(&b.0));
+                            .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.0.cmp(&b.1.0)));
                         if let Some((h, floor_ref)) = floor_gap
                             && h + MEASURE_EPS_MM < 2000.0
                         {
                             violations.push(AttrViolationJson {
+                                fingerprint: String::new(),
                                 source_refno: open.refno.to_pdms_str(),
                                 source_noun: open.noun.clone(),
                                 target_refno: Some(floor_ref.to_pdms_str()),
@@ -2707,6 +2739,7 @@ pub fn evaluate_attrs(
                         });
                         if !has_mesh {
                             violations.push(AttrViolationJson {
+                                fingerprint: String::new(),
                                 source_refno: open.refno.to_pdms_str(),
                                 source_noun: open.noun.clone(),
                                 target_refno: None,
@@ -2763,6 +2796,7 @@ pub fn evaluate_attrs(
                     });
                     if !supported {
                         violations.push(AttrViolationJson {
+                            fingerprint: String::new(),
                             source_refno: valve.refno.to_pdms_str(),
                             source_noun: valve.noun.clone(),
                             target_refno: None,
@@ -2781,6 +2815,15 @@ pub fn evaluate_attrs(
             }
         }
 
+        violations.sort_by(|a, b| {
+            a.source_refno
+                .cmp(&b.source_refno)
+                .then_with(|| a.target_refno.cmp(&b.target_refno))
+                .then_with(|| a.room_num.cmp(&b.room_num))
+                .then_with(|| a.highlight_color.cmp(&b.highlight_color))
+                .then_with(|| a.source_noun.cmp(&b.source_noun))
+        });
+        super::fingerprint::stamp_attr_violations(rule.id, &mut violations);
         let violation_total = violations.len();
         let truncated = violation_total > MAX_VIOLATIONS_PER_RULE;
         violations.truncate(MAX_VIOLATIONS_PER_RULE);
@@ -2864,6 +2907,7 @@ pub async fn run(
                 }
             }
         }
+        super::room_rules::sort_room_items(&mut entries);
     }
     let config = AttrRuleConfig::default();
     let mut response = tokio::task::spawn_blocking(move || {
@@ -3957,6 +4001,43 @@ instrument_tubing_zone_keywords = ["CUSTOM-TUB"]
         let r12 = resp.results.iter().find(|r| r.id == "elec-012").unwrap();
         assert_eq!(r12.violation_total, 1, "elec-012 must flag nearby NBOX hole: {:?}", r12.violations);
         assert!((r12.violations[0].measured_mm.unwrap() - 50.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn equal_distance_and_entry_order_are_deterministic() {
+        let mut st = stub();
+        st.names.insert(RefU64(1), "/EL-RISER-R2".into());
+        st.attrs.insert((RefU64(1), "P5"), "0,0,100".into());
+
+        let entries_a = vec![
+            item(1, "CTRAY", [-50.0, -50.0, 0.0], [50.0, 50.0, 200.0]),
+            item(20, "NBOX", [50.0, -50.0, 0.0], [200.0, 50.0, 200.0]),
+            item(10, "NBOX", [50.0, -50.0, 0.0], [200.0, 50.0, 200.0]),
+        ];
+        let mut entries_b = entries_a.clone();
+        entries_b.reverse();
+
+        let resp_a = evaluate_attrs(
+            &RoomSemantics::default(),
+            &entries_a,
+            Some(&["elec-012".into()]),
+            None,
+            &st,
+            &AttrRuleConfig::default(),
+        );
+        let resp_b = evaluate_attrs(
+            &RoomSemantics::default(),
+            &entries_b,
+            Some(&["elec-012".into()]),
+            None,
+            &st,
+            &AttrRuleConfig::default(),
+        );
+        let v_a = &resp_a.results[0].violations[0];
+        let v_b = &resp_b.results[0].violations[0];
+        assert_eq!(v_a.target_refno.as_deref(), Some(RefU64(10).to_pdms_str().as_str()));
+        assert_eq!(v_a.target_refno, v_b.target_refno);
+        assert_eq!(v_a.fingerprint, v_b.fingerprint);
     }
 }
 
