@@ -47,16 +47,64 @@ export interface LiveCompBadge {
 }
 
 export const CHANGELOG_TABS: readonly ChangelogCompTab[] = [
-  { id: 'all', label: '全部组件', latestVersion: '20261202-r15' },
-  { id: 'deploy-dash', label: '部署面板', latestVersion: '0.1.10' },
-  { id: 'backend', label: '后端 aios-database', latestVersion: '0.1.58' },
-  { id: 'stack', label: '部署入口 stack', latestVersion: '0.5.1' },
-  { id: 'frontend', label: '前端 plant3d-web', latestVersion: '0.2.13' },
+  { id: 'all', label: '全部组件', latestVersion: '20261203-r17' },
+  { id: 'deploy-dash', label: '部署面板', latestVersion: '0.1.11' },
+  { id: 'backend', label: '后端 aios-database', latestVersion: '0.1.59' },
+  { id: 'stack', label: '部署入口 stack', latestVersion: '0.5.2' },
+  { id: 'frontend', label: '前端 plant3d-web', latestVersion: '0.2.14' },
   { id: 'plant-ui', label: '三维端 plant-ui', latestVersion: '0.1.20' },
   { id: 'rs-server', label: '中台 rs-server', latestVersion: '0.2.1' }
 ];
 
 export const CHANGELOG_RELEASES: readonly ChangelogRelease[] = [
+  {
+    id: '2026-12-03-r17',
+    date: '2026-12-03',
+    headline: '全栈开启 gzip 压缩与模型/房间批量加载提速（r17）',
+    tag: '20261203-0.1.59-r17',
+    sections: [
+      {
+        comp: 'backend',
+        compLabel: '后端 (aios-database / gen-model)',
+        version: '0.1.59',
+        items: [
+          '接入 tower-http CompressionLayer，默认对 WASM（122.54 MB 降至 25.89 MB）及 JSON 接口开启 gzip 压缩。'
+        ]
+      },
+      {
+        comp: 'stack',
+        compLabel: '部署入口 (stack.ps1 / stack.sh)',
+        version: '0.5.2',
+        items: [
+          'nginx 配置模板开启 gzip（含 application/wasm 与 application/octet-stream）并设置 client_body_buffer_size 128k，消除 meshes/batch 临时文件缓冲告警。'
+        ]
+      },
+      {
+        comp: 'frontend',
+        compLabel: '前端 (plant3d-web)',
+        version: '0.2.14',
+        items: [
+          '新增树查询生成周期缓存、房间/多根批量预热（prewarmAncestors）与 ?lod=1 404 熔断，房间 R224 远端加载从 85 s+ 降至 5.84 s。'
+        ]
+      },
+      {
+        comp: 'plant-ui',
+        compLabel: '三维端 (plant-ui)',
+        version: '0.1.20',
+        items: [
+          '支持多非 SITE 根跳过冷启动爬坡直接并发走 generation_roots 批量查询，并保留确定性输出顺序。'
+        ]
+      },
+      {
+        comp: 'deploy-dash',
+        compLabel: '部署面板与代理 (deploy-dash / web-vue)',
+        version: '0.1.11 (Web 0.3.3)',
+        items: [
+          '同步各子系统目标基线版本号至 20261203-r17（aios-database 0.1.59、stack 0.5.2、plant3d-web 0.2.14、plant-ui 0.1.20）。'
+        ]
+      }
+    ]
+  },
   {
     id: '2026-12-02-r15',
     date: '2026-12-02',
@@ -241,10 +289,10 @@ export function extractLiveBadges(st: StatusSnapshotLike | null | undefined): Li
   const stackVer = cleanVer(st?.stack?.version);
 
   const rows: Array<{ comp: Exclude<ChangelogCompId, 'all'>; label: string; current: string; latest: string }> = [
-    { comp: 'deploy-dash', label: '面板代理', current: agentVer, latest: '0.1.10' },
-    { comp: 'backend', label: '后端', current: beVer, latest: '0.1.58' },
-    { comp: 'stack', label: 'stack 入口', current: stackVer, latest: '0.5.1' },
-    { comp: 'frontend', label: '前端', current: feVer, latest: '0.2.13' },
+    { comp: 'deploy-dash', label: '面板代理', current: agentVer, latest: '0.1.11' },
+    { comp: 'backend', label: '后端', current: beVer, latest: '0.1.59' },
+    { comp: 'stack', label: 'stack 入口', current: stackVer, latest: '0.5.2' },
+    { comp: 'frontend', label: '前端', current: feVer, latest: '0.2.14' },
     { comp: 'plant-ui', label: 'plant-ui', current: st ? '随包内嵌' : '', latest: '0.1.20' },
     { comp: 'rs-server', label: 'rs-server', current: rsVer, latest: '0.2.1' }
   ];

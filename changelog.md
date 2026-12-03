@@ -1,3 +1,13 @@
+## 2026-12-03
+
+### 后端升至 0.1.59、部署面板升至 0.1.11、stack 升至 0.5.2：全栈 gzip 压缩与模型/房间批量加载提速（r17）
+
+- **版本升级**：`aios-database`（及 `python/aios_client.py`）升至 `0.1.59`，`deploy-dash` / `deploy-agent` / `deploy-dash-proto` 升至 `0.1.11`（`web-vue` `0.3.3`），`stack.ps1` / `stack.sh` 升至 `0.5.2`，联动前端 `plant3d-web` `0.2.14` 与 `plant-ui` `0.1.20`。
+- **内容**：
+  - **`aios-database`（`src/web_service/mod.rs`、`Cargo.toml`）**：开启 `tower-http` `compression-gzip` 中间件，对静态 WASM（`122.54 MB` -> `25.89 MB`）及 JSON 接口启用 `gzip` 压缩。
+  - **`stack.sh` / `stack.ps1` nginx 模板**：开启 `gzip`（含 `application/wasm` 与 `application/octet-stream`）并设置 `client_body_buffer_size 128k`，消除 `POST /api/v1/meshes/batch` 请求体落临时文件告警。
+  - **跨端实测性能**：Ubuntu `r16` SSH 隧道验收中，`plant3d-web` `ROOM R224` 加载由 `85 s+` 降至 `5.84 s`，`tasks` 接口中位数由 `2.30 s` 降至 `0.22 s`，`model/records` 16 根批量较串行快 `12.8x`。
+
 ## 2026-12-02
 
 ### 层级索引 tree_idx 随数据窗口维护（ADR-114 D9，方案第二步）
