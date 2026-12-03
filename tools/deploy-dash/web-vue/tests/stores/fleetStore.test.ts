@@ -337,7 +337,7 @@ describe('巡检：每台服务器问一遍状态摘要', () => {
     expect([
       calls.map((c) => c.url + ' ' + c.o.headers.Authorization).join(' , '),
       JSON.stringify(fleet.fleetCache[''])
-    ].join(' | ')).toBe('/v1/status?summary=1 Bearer tok-here , ' + OTHER + '/v1/status?summary=1 Bearer tok-other , /v1/collab/status Bearer tok-here , ' + OTHER + '/v1/sites Bearer tok-other , ' + OTHER + '/v1/collab/status Bearer tok-other | {"health":"ok","word":"2/2","full":"全部正常 2/2","name":"PLANT-A"}');
+    ].join(' | ')).toBe('/v1/status?summary=1 Bearer tok-here , ' + OTHER + '/v1/status?summary=1 Bearer tok-other , /v1/sites Bearer tok-here , ' + OTHER + '/v1/sites Bearer tok-other , /v1/collab/status Bearer tok-here , ' + OTHER + '/v1/collab/status Bearer tok-other | {"health":"ok","word":"2/2","full":"全部正常 2/2","name":"PLANT-A"}');
   });
   it('读不到：没授权、别的状态码、版本不符、内容异常、连不上，各有各的说法；上次记下的站点名留着', async () => {
     const { fleet } = open();
@@ -365,6 +365,57 @@ describe('巡检：每台服务器问一遍状态摘要', () => {
     release();
     await first;
     expect(during).toBe(1);
+  });
+  it('看着远程服务器时：本机问自己的 /v1/sites，不用远程的 siteRows 覆盖本机；跳过 401/离线服务器', async () => {
+    localStorage.setItem('aios_dash_servers', JSON.stringify([{ base: OTHER, token: 'tok-other', name: '二号机' }]));
+    const { fleet } = open();
+    fleet.switchTarget(OTHER);
+    fleet.siteRows = [{ name: 'RemoteProj', code: 'RMT', is_default: true, state: 'configured' }];
+    answer = (url) => {
+      if (url.startsWith(OTHER) && url.includes('/v1/status')) return json({}, 401);
+      if (url === '/v1/status?summary=1') return json(healthy);
+      if (url === '/v1/sites') return json({ schema: 1, sites: [{ name: 'LocalProj', code: 'LOC', is_default: true, state: 'configured' }, { name: 'Blank', code: '', is_default: false, state: 'unconfigured' }] });
+      if (url === '/v1/collab/status') return json({ configured: true, active: true, group_id: 'loc', publisher: { state: 'disconnected' }, subscriber: { state: 'connected' }, conflicts: [] });
+      return json({});
+    };
+    await fleet.probeAll();
+    expect([
+      fleet.sitesByBase[''].map((s) => s.name).join(','),
+      OTHER in fleet.sitesByBase,
+      calls.some((c) => c.url.startsWith(OTHER + '/v1/sites')),
+      calls.some((c) => c.url.includes('/v1/sites/Blank')),
+      fleet.siteCollab['\u0000'] && fleet.siteCollab['\u0000'].degraded
+    ].join('|')).toBe('LocalProj,Blank|false|false|false|true');
+  });
+  it('409 backend_down 时把组网状态标记为未启动；移除服务器时作废在途探测；已删站点清理孤立组网键', async () => {
+    localStorage.setItem('aios_dash_servers', JSON.stringify([{ base: OTHER, token: 'tok-other', name: '二号机' }]));
+    const { fleet, ui } = open();
+    fleet.siteCollab = {
+      [OTHER + '\u0000']: { configured: true, active: true, group_id: 'g1', project_code: 'P1', location: 'l1' },
+      [OTHER + '\u0000removed']: { configured: true, active: true, group_id: 'g1', project_code: 'P1', location: 'l2' }
+    };
+    answer = (url) => {
+      if (url.startsWith(OTHER + '/v1/status')) return json(healthy);
+      if (url === '/v1/status?summary=1') return json(healthy);
+      if (url === '/v1/sites') return json({ schema: 1, sites: [A] });
+      if (url === OTHER + '/v1/sites') return json({ schema: 1, sites: [{ ...A, name: 'RemoteProj' }] });
+      if (url === OTHER + '/v1/collab/status') return json({ error: 'backend_down' }, 409);
+      return json({});
+    };
+    await fleet.probeAll();
+    const after409 = [fleet.siteCollab[OTHER + '\u0000'].active, (OTHER + '\u0000removed') in fleet.siteCollab].join('|');
+    let release!: () => void;
+    answer = (url) => {
+      if (url.includes('/v1/sites')) return new Promise((r) => { release = () => r(json({ schema: 1, sites: [A] })); });
+      return json(healthy);
+    };
+    const inFlight = fleet.probeFleetTree([{ base: OTHER, tok: 'tok-other' }]);
+    const rm = fleet.removeSavedServer(OTHER);
+    ui.settleConfirm(true);
+    await rm;
+    release();
+    await inFlight;
+    expect([after409, OTHER in fleet.sitesByBase, (OTHER + '\u0000') in fleet.siteCollab].join(' / ')).toBe('false|false / false / false');
   });
 });
 

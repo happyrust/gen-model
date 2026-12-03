@@ -11,7 +11,7 @@
 .hex-inp.lg { width: 108px; }
 .hex-notice { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--soft); font-size: 13px; }
 .hex-notice.warn { border-color: var(--warn-line); background: var(--warn-bg); color: var(--warn-ink); }
-.hex-notice.bad { border-color: var(--bad-line); background: var(--bad-bg); color: var(--bad-ink); }
+.hex-notice.bad { border-color: var(--bad-border); background: var(--bad-bg); color: var(--bad-ink); }
 .hex-card { display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--page); }
 .hex-err-banner { padding: 8px 10px; border-radius: var(--radius); background: var(--warn-bg); border: 1px solid var(--warn-line); color: var(--warn-ink); font-size: 12px; word-break: break-word; user-select: text; }
 .hex-meta-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 14px; font-size: 12px; }

@@ -16,7 +16,7 @@ import {
   takeHashImport, takeHashToken, upsertServerEntry, withRememberedSite
 } from '../domain/servers.js';
 import { siteGone, siteGoneWhy, summarizeSiteHealth } from '../domain/status.js';
-import { api, bindApiHost, loginWithPassword, probeSummary, rawRequest } from '../services/apiClient';
+import { api, bindApiHost, loginWithPassword, probeSummary, rawRequest, type ApiError } from '../services/apiClient';
 import { copyText } from '../services/clipboard';
 import { guarded, keepAsIs } from './guarded';
 import { ACTIVE_SERVER_KEY, CUR_SITES_KEY, SERVERS_KEY, TOKEN_KEY, USERNAME_KEY } from './storageKeys';
@@ -53,10 +53,11 @@ export interface SiteRow {
   code?: string;
 }
 
-/** GET /v1/collab/status 里侧栏关心的几项：有没有组网、组标识、同步是不是开着 */
+/** GET /v1/collab/status 里侧栏关心的几项：有没有组网、组标识、同步是不是开着、收发是否异常 */
 export interface SiteCollabState {
   configured: boolean;
   active: boolean;
+  degraded?: boolean;
   group_id: string;
   project_code: string;
   location: string;
@@ -225,6 +226,8 @@ export const useFleetStore = defineStore('fleet', () => {
   let sitesSeq = 0;
   let treeSeq = 0;
   let probing = false;
+  const noSitesBases = new Set<string>();
+  const noCollabBases = new Set<string>();
 
   function refreshSaved(): void {
     const raw = localStorage.getItem(SERVERS_KEY);
@@ -249,11 +252,15 @@ export const useFleetStore = defineStore('fleet', () => {
     const b: string = normalizeServerBase(base);
     if (!b || b === origin) {
       if (tok !== undefined) {
+        noSitesBases.delete('');
+        noCollabBases.delete('');
         token.value = tok;
         localStorage.setItem(TOKEN_KEY, tok);
       }
       return '';
     }
+    noSitesBases.delete(b);
+    noCollabBases.delete(b);
     localStorage.setItem(SERVERS_KEY, JSON.stringify(upsertServerEntry(loadSavedServers(), b, tok, meta)));
     refreshSaved();
     return b;
@@ -306,6 +313,8 @@ export const useFleetStore = defineStore('fleet', () => {
       if (seq !== sitesSeq) return;
       if (!res || res.schema !== 1 || !Array.isArray(res.sites)) return;
       siteRows.value = res.sites;
+      const curBase = activeBase.value || '';
+      sitesByBase.value = { ...sitesByBase.value, [curBase]: res.sites as SiteRow[] };
       settleCurSite();
     }, keepAsIs);
   }
@@ -437,52 +446,141 @@ export const useFleetStore = defineStore('fleet', () => {
     return T && typeof T.timeout === 'function' ? T.timeout(4000) : undefined;
   }
 
-  /**
-   * 侧栏的跨服务器站点清单和组网状态。本页所在的那台用已经读到的 siteRows；其余每台问一次 /v1/sites，
-   * 再给每个站点问一次 /v1/collab/status。读不到就留着上一轮的结果，由状态轮询那边把服务器画成离线。
-   */
-  async function probeFleetTree(): Promise<void> {
-    const seq = ++treeSeq;
-    const targets = [{ base: '', tok: localStorage.getItem(TOKEN_KEY) || '' }].concat(
-      loadSavedServers().filter((x) => x.base && x.base !== origin).map((x) => ({ base: x.base, tok: x.token || '' }))
-    );
-    const nextSites = { ...sitesByBase.value };
+  function collabStateFromStatus(data: Record<string, unknown> | null | undefined, fallbackGroupId = ''): SiteCollabState {
+    const d = data || {};
+    const configured = !!d.configured;
+    const active = !!d.active;
+    const pub = typeof d.publisher === 'object' && d.publisher ? String((d.publisher as { state?: unknown }).state || '') : '';
+    const sub = typeof d.subscriber === 'object' && d.subscriber ? String((d.subscriber as { state?: unknown }).state || '') : '';
+    const conflicts = Array.isArray(d.conflicts) ? d.conflicts.length : 0;
+    const degraded = active && ((!!pub && pub !== 'connected') || (!!sub && sub !== 'connected') || conflicts > 0);
+    return {
+      configured,
+      active,
+      degraded,
+      group_id: String(d.group_id || fallbackGroupId || ''),
+      project_code: String(d.project_code || ''),
+      location: String(d.location || '')
+    };
+  }
+
+  /** 由异地协同页的探测或状态轮询同步侧栏的组网状态，不再多发一次网络请求 */
+  function syncCollabFromFleet(probedServers: Array<{ base?: string; sites?: Array<{ is_default?: boolean; siteKey?: string; name?: string; site?: string; code?: string; configGroupId?: string; status?: Record<string, unknown> | null }> }> | null): void {
+    if (!Array.isArray(probedServers)) return;
     const nextCollab = { ...siteCollab.value };
+    for (const srv of probedServers) {
+      if (!srv) continue;
+      const base = srv.base || '';
+      const sitesList = Array.isArray(srv.sites) ? srv.sites : [];
+      for (const s of sitesList) {
+        const key = s && s.siteKey != null ? String(s.siteKey) : (s && s.is_default ? '' : String((s && (s.site || s.name)) || ''));
+        if (!key && s && !s.is_default) continue;
+        const ck = collabKeyOf(base, key);
+        if (s && s.status) {
+          nextCollab[ck] = collabStateFromStatus(s.status, String(s.configGroupId || ''));
+        } else if (s && s.configGroupId) {
+          nextCollab[ck] = { configured: true, active: false, degraded: false, group_id: String(s.configGroupId), project_code: String(s.code || ''), location: '' };
+        } else if (s) {
+          nextCollab[ck] = { configured: false, active: false, degraded: false, group_id: '', project_code: String(s.code || ''), location: '' };
+        }
+      }
+    }
+    siteCollab.value = nextCollab;
+  }
+
+  function syncCollabStatusRows(entries: Array<{ base?: string; siteKey?: string; status?: Record<string, unknown> | null; group_id?: string }>): void {
+    if (!Array.isArray(entries) || !entries.length) return;
+    const nextCollab = { ...siteCollab.value };
+    for (const item of entries) {
+      if (!item) continue;
+      const ck = collabKeyOf(item.base || '', item.siteKey || '');
+      if (item.status) nextCollab[ck] = collabStateFromStatus(item.status, item.group_id || '');
+    }
+    siteCollab.value = nextCollab;
+  }
+
+  function isServerFailureCache(cached: SiteHealth | undefined): boolean {
+    if (!cached || cached.health !== 'bad') return false;
+    const w = String(cached.word || '');
+    return w === '离线' || w === '未授权' || w === '版本不符' || w === '内容异常' || w.startsWith('HTTP ');
+  }
+
+  /**
+   * 侧栏的跨服务器站点清单和组网状态。只复用与当前选中服务器一致的 siteRows，
+   * 其余每台在未缓存能力缺失时问一次 /v1/sites，再给已配置的站点问 /v1/collab/status。
+   */
+  async function probeFleetTree(okTargets?: Array<{ base: string; tok: string }>): Promise<void> {
+    const seq = ++treeSeq;
+    const targets = okTargets || [{ base: '', tok: localStorage.getItem(TOKEN_KEY) || '' }].concat(
+      loadSavedServers().filter((x) => x.base && x.base !== origin).map((x) => ({ base: x.base, tok: x.token || '' }))
+    ).filter((t) => !isServerFailureCache(fleetCache.value[t.base]));
+    if (!targets.length) return;
+    const fetchedSites: Record<string, SiteRow[]> = {};
+    const collabPatches: Record<string, SiteCollabState> = {};
+    const collabDeletes = new Set<string>();
+    const curBase = activeBase.value || '';
     await Promise.all(targets.map(async (t) => {
       let rows: SiteRow[] | null = null;
-      if (!t.base) {
+      if (t.base === curBase && Array.isArray(siteRows.value)) {
         rows = siteRows.value;
-      } else {
+      } else if (!noSitesBases.has(t.base)) {
         try {
           const res = await api('/v1/sites', { silentAuth: true, signal: treeSignal() }, { base: t.base, token: t.tok });
-          if (res && res.schema === 1 && Array.isArray(res.sites)) rows = res.sites as SiteRow[];
-        } catch (_) { /* 老代理没有站点清单，或者这台连不上：下面只问默认站点 */ }
+          if (res && res.schema === 1 && Array.isArray(res.sites)) {
+            rows = res.sites as SiteRow[];
+            fetchedSites[t.base] = rows;
+          }
+        } catch (e) {
+          const st = (e as ApiError | undefined)?.status;
+          if (st === 404 || st === 501) noSitesBases.add(t.base);
+        }
       }
       if (seq !== treeSeq) return;
-      if (rows) nextSites[t.base] = rows;
+      if (rows) {
+        const validKeys = new Set(rows.filter((r) => r.state !== 'missing').map((r) => r.is_default ? '' : String(r.name || '')));
+        const prefix = t.base + '\u0000';
+        for (const existing of Object.keys(siteCollab.value)) {
+          if (existing.startsWith(prefix) && !validKeys.has(existing.slice(prefix.length))) {
+            collabDeletes.add(existing);
+          }
+        }
+      }
+      if (noCollabBases.has(t.base)) return;
       const cached = fleetCache.value[t.base] || {};
-      const list: SiteRow[] = rows && rows.length ? rows : [{ name: cached.name || '', is_default: true, state: 'configured', dir: '', ports: null, version: '', services: null, code: '' }];
+      const priorSites = sitesByBase.value[t.base];
+      const list: SiteRow[] = rows && rows.length ? rows : (Array.isArray(priorSites) && priorSites.length ? priorSites : [{ name: cached.name || '', is_default: true, state: 'configured', dir: '', ports: null, version: '', services: null, code: '' }]);
       await Promise.all(list.map(async (row) => {
         const key = row.is_default ? '' : String(row.name || '');
         if (!row.is_default && !key) return;
-        if (row.state === 'missing') return;
+        if (row.state === 'missing' || row.state === 'unconfigured') return;
+        const ck = collabKeyOf(t.base, key);
         try {
           const res = await api('/v1/collab/status', { site: key, silentAuth: true, signal: treeSignal() }, { base: t.base, token: t.tok });
-          const data = collabUnwrap(res);
+          const data = collabUnwrap(res) as Record<string, unknown> | null;
           if (seq !== treeSeq) return;
-          nextCollab[collabKeyOf(t.base, key)] = {
-            configured: !!(data && data.configured),
-            active: !!(data && data.active),
-            group_id: String((data && data.group_id) || ''),
-            project_code: String((data && data.project_code) || ''),
-            location: String((data && data.location) || '')
-          };
-        } catch (_) { /* 没有协同配置、后端没起、或者这台连不上：留着上一轮的结果 */ }
+          collabPatches[ck] = collabStateFromStatus(data);
+        } catch (e) {
+          if (seq !== treeSeq) return;
+          const st = (e as ApiError | undefined)?.status;
+          if (st === 404 || st === 501) {
+            noCollabBases.add(t.base);
+          } else if (st === 409) {
+            const prev = collabPatches[ck] || siteCollab.value[ck];
+            if (prev && prev.configured) collabPatches[ck] = { ...prev, active: false, degraded: false };
+          }
+        }
       }));
     }));
     if (seq !== treeSeq) return;
-    sitesByBase.value = nextSites;
-    siteCollab.value = nextCollab;
+    if (Object.keys(fetchedSites).length) sitesByBase.value = { ...sitesByBase.value, ...fetchedSites };
+    if (Object.keys(collabPatches).length || collabDeletes.size) {
+      const mergedCollab: Record<string, SiteCollabState> = {};
+      for (const [k, v] of Object.entries(siteCollab.value)) {
+        if (!collabDeletes.has(k)) mergedCollab[k] = v;
+      }
+      Object.assign(mergedCollab, collabPatches);
+      siteCollab.value = mergedCollab;
+    }
   }
 
   async function probeAll(): Promise<void> {
@@ -495,6 +593,7 @@ export const useFleetStore = defineStore('fleet', () => {
       const targets = [{ base: '', tok: localStorage.getItem(TOKEN_KEY) || '' }].concat(
         loadSavedServers().filter((x) => x.base && x.base !== origin).map((x) => ({ base: x.base, tok: x.token || '' }))
       );
+      const okTargets: Array<{ base: string; tok: string }> = [];
       await Promise.all(targets.map(async (t) => {
         const keep = (fleetCache.value[t.base] || {}).name || '';
         try {
@@ -511,13 +610,16 @@ export const useFleetStore = defineStore('fleet', () => {
             return;
           }
           noteProbe(t.base, summarizeSiteHealth(res, agentInfo.value));
+          okTargets.push(t);
         } catch (_) {
           // 连不上、超时、答复不是 JSON：这台按离线画
           noteProbe(t.base, { name: keep, health: 'bad', word: '离线', full: '连不上' });
         }
       }));
-      // 站点清单和组网状态排在状态摘要后面：状态摘要先画出来，跨服务器的几次请求慢慢补
-      try { await probeFleetTree(); } catch (_) { /* 侧栏多出来的信息读不到不影响状态巡检 */ }
+      // 站点清单和组网状态排在状态摘要后面：只探测本轮摘要正常应答的服务器
+      if (okTargets.length) {
+        try { await probeFleetTree(okTargets); } catch (_) { /* 侧栏多出来的信息读不到不影响状态巡检 */ }
+      }
     } finally {
       probing = false;
     }
@@ -729,6 +831,9 @@ export const useFleetStore = defineStore('fleet', () => {
     switchTarget(b);
   }
   function forgetProbe(base: string): void {
+    treeSeq++;
+    noSitesBases.delete(base);
+    noCollabBases.delete(base);
     const cache = { ...fleetCache.value };
     delete cache[base];
     fleetCache.value = cache;
@@ -1153,7 +1258,7 @@ export const useFleetStore = defineStore('fleet', () => {
     loadSavedServers, refreshSaved, rememberedSite, rememberSite,
     getTokenForBase, getActiveToken, saveServerEntry, loginNameHint, signIn, takeTokenFromHash, takePendingImport,
     loadSites, settleCurSite, leaveLostSite, switchSite, loadAgentInfo,
-    onTargetSwitch, switchTarget, removeSavedServer, onServerRemoved, probeAll, onAuthRequired, requireAuth,
+    onTargetSwitch, switchTarget, removeSavedServer, onServerRemoved, probeAll, probeFleetTree, syncCollabFromFleet, syncCollabStatusRows, onAuthRequired, requireAuth,
     onServerEdit, bindActiveSiteInfo,
     serverForm, promptAddServer, promptAddCompareServer, openEditServerModal, closeServerModal, testServerForm, submitServerForm,
     switchManualToImport, switchImportToManual,

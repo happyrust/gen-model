@@ -129,7 +129,7 @@ describe('侧栏：跨服务器按工程归并', () => {
       .toBe('project-mark ok|site-net ok,site-net ok');
   });
 
-  it('组网状态不一样：项目组图标用提醒色，提示里写几个站点组了网', () => {
+  it('组网状态不一样：项目组图标用提醒色，提示里写工程名和几个站点组了网', () => {
     saved();
     const { w } = show(FleetSidebar, (s) => {
       s.fleet.siteRows = [LOCAL];
@@ -137,7 +137,7 @@ describe('侧栏：跨服务器按工程归并', () => {
       s.fleet.siteCollab = { [collabKey('')]: net(true, false) };
     });
     expect([w.find('.project-mark').classes().join(' '), w.find('.project-head').attributes('data-tip')].join('|'))
-      .toBe('project-mark warn|已组网 1/2 个站点 · ams');
+      .toBe('project-mark warn|AvevaMarineSample (AMS)\n已组网 1/2 个站点 · ams · 已配置，未启动');
   });
 
   it('点项目组里的远程站点：切到那台服务器并落到那个站点', async () => {
@@ -171,6 +171,22 @@ describe('侧栏：跨服务器按工程归并', () => {
       s.fleet.sitesByBase = { [OTHER]: [{ ...B, name: 'RemoteOnly', code: 'RMT' }] };
     });
     expect([w.findAll('.project-group').length, w.findAll('.site-row').length, w.findAll('.site-kid').length].join('|')).toBe('0|2|2');
+  });
+
+  it('单行中missing站点保留 gone 类；syncCollabFromFleet 立即更新侧栏组网图标', async () => {
+    saved();
+    const { w, fleet } = show(FleetSidebar, (s) => {
+      s.fleet.siteRows = [LOCAL, { ...GONE, code: 'GONE' }];
+      s.fleet.sitesByBase = { [OTHER]: [REMOTE] };
+    });
+    expect([w.find('.site-row .site-main').classes().includes('gone'), w.find('.project-mark').classes().join(' ')].join('|'))
+      .toBe('true|project-mark off');
+    fleet.syncCollabFromFleet([
+      { base: '', sites: [{ is_default: true, siteKey: '', status: { configured: true, active: true, group_id: 'ams', publisher: { state: 'connected' }, subscriber: { state: 'connected' }, conflicts: [] } }] },
+      { base: OTHER, sites: [{ is_default: true, siteKey: '', status: { configured: true, active: true, group_id: 'ams', publisher: { state: 'connected' }, subscriber: { state: 'connected' }, conflicts: [] } }] }
+    ]);
+    await nextTick();
+    expect(w.find('.project-mark').classes().join(' ')).toBe('project-mark ok');
   });
 });
 

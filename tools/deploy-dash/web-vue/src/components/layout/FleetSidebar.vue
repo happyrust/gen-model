@@ -3,9 +3,9 @@
 // 接替旧的 renderFleetSidebar、siteKidsHtml、siteMarkHtml、applySidebarState，和 bindUi 里 #fleet-rows 上的那组点击。
 import { computed, h, type FunctionalComponent } from 'vue';
 import { hostOf } from '../../domain/core.js';
-import { buildFleetTree, collabKeyOf } from '../../domain/fleetTree.js';
+import { buildFleetTree, collabKeyOf, netOf } from '../../domain/fleetTree.js';
 import { siteKey, siteRowInfo, siteTitle } from '../../domain/servers.js';
-import { useFleetStore, type SiteCollabState, type SiteHealth } from '../../stores/fleetStore';
+import { useFleetStore, type SiteHealth } from '../../stores/fleetStore';
 import { useStatusStore } from '../../stores/statusStore';
 import { useUiStore } from '../../stores/uiStore';
 import AppIcon from '../icons/AppIcon.vue';
@@ -33,9 +33,6 @@ const NetIcon: FunctionalComponent = () =>
 
 const toneOf = (hl: string) => (hl === 'ok' || hl === 'bad' || hl === 'warn' ? hl : '');
 const wordClsOf = (hl: string) => (hl === 'bad' ? 'w-bad' : hl === 'warn' ? 'w-warn' : '');
-const netOf = (c: SiteCollabState | undefined) => c && c.configured
-  ? { tone: c.active ? 'ok' : 'warn', tip: '已组网' + (c.group_id ? ' ' + c.group_id : '') + ' · ' + (c.active ? '实时同步中' : '已配置，未启动') }
-  : { tone: 'off', tip: '未组网' };
 
 // 跨服务器的工程归并：只有两台及以上服务器上都有同一个工程时才收成项目组
 const tree = computed(() => buildFleetTree({
@@ -70,11 +67,8 @@ const rows = computed(() =>
 );
 
 // 当前服务器下面那几行：这台机器上的站点，点一下切过去。文件夹不在了的列出来但不能选。
-// 已经收进项目组的站点不在这一层重复列出。
 const kids = computed(() => {
-  const grouped = tree.value.groups.flatMap((g: { sites: { base: string; siteKey: string }[] }) =>
-    g.sites.filter((s: { base: string }) => s.base === (fleet.activeBase || '')).map((s: { siteKey: string }) => s.siteKey));
-  const list = fleet.sites.filter((row) => grouped.indexOf(siteKey(row)) < 0);
+  const list = fleet.sites;
   const many = list.length > 1;
   const ctx = { curSite: fleet.curSite, activeSiteInfo: status.activeSiteInfo, fleetCache: fleet.fleetCache, activeBase: fleet.activeBase };
   return list.map((row) => {
@@ -119,7 +113,7 @@ function pickSite(base: string, key: string, gone: boolean): void {
     </div>
     <div id="fleet-rows" class="sidebar-rows">
       <div v-for="g in tree.groups" :key="'project:' + g.key" class="project-group" :data-project="g.key">
-        <div class="project-head" :data-tip="g.netTip">
+        <div class="project-head" :data-tip="g.title + (g.code ? ' (' + g.code + ')' : '') + '\n' + g.netTip">
           <span class="project-mark" :class="g.netTone" role="img" :aria-label="g.netTip"><NetIcon /></span>
           <span class="project-name">{{ g.title }}</span>
           <span v-if="g.code" class="project-code">{{ g.code }}</span>
@@ -145,7 +139,7 @@ function pickSite(base: string, key: string, gone: boolean): void {
       </div>
 
       <div v-for="n in flatNodes" :key="'site:' + n.base + ':' + n.siteKey" class="site-row" :class="{ active: n.isActive }">
-        <button type="button" class="site-main" :data-base="n.base" :data-site="n.siteKey" :aria-current="n.isActive ? 'true' : undefined" :aria-disabled="n.gone ? 'true' : undefined" :data-tip="n.tip" @click="pickSite(n.base, n.siteKey, n.gone)">
+        <button type="button" class="site-main" :class="{ gone: n.gone }" :data-base="n.base" :data-site="n.siteKey" :aria-current="n.isActive ? 'true' : undefined" :aria-disabled="n.gone ? 'true' : undefined" :data-tip="n.tip" @click="pickSite(n.base, n.siteKey, n.gone)">
           <span class="site-mark" :class="toneOf(n.health)"><SiteMark :health="n.health" /></span>
           <span class="site-text">
             <span class="site-line">

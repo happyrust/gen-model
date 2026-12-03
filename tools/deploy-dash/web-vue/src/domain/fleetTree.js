@@ -38,11 +38,19 @@ function sitePorts(row) {
   return `端口：数据库 ${p.database} · 后端 ${p.backend} · rs-server ${p.rs_server} · 前端 ${p.frontend}`;
 }
 
-function netOf(collab) {
+export function netOf(collab) {
   if (!collab || !collab.configured) return { tone: 'off', tip: '未组网' };
   const id = String(collab.group_id || '').trim();
-  const tail = collab.active ? '实时同步中' : '已配置，未启动';
-  return { tone: collab.active ? 'ok' : 'warn', tip: '已组网' + (id ? ' ' + id : '') + ' · ' + tail };
+  const prefix = '已组网' + (id ? ' ' + id : '');
+  if (collab.active && collab.degraded) return { tone: 'warn', tip: prefix + ' · 连接异常' };
+  if (collab.active) return { tone: 'ok', tip: prefix + ' · 实时同步中' };
+  return { tone: 'warn', tip: prefix + ' · 已配置，未启动' };
+}
+
+function isServerFailure(cached) {
+  if (!cached || cached.health !== 'bad') return false;
+  const word = String(cached.word || '');
+  return word === '离线' || word === '未授权' || word === '版本不符' || word === '内容异常' || word.startsWith('HTTP ');
 }
 
 function makeNode(server, row, ctx) {
@@ -50,12 +58,16 @@ function makeNode(server, row, ctx) {
   const key = siteKey(row);
   const gone = row.state === 'missing';
   const isCurrentServer = !!server.isCurrent;
-  const info = siteRowInfo(row, {
-    curSite: base === ctx.currentBase ? ctx.curSite : '\u0000',
-    activeSiteInfo: base === ctx.currentBase ? ctx.activeSiteInfo : null,
-    fleetCache: ctx.fleetCache,
-    activeBase: base
-  });
+  const isActiveSite = base === ctx.currentBase && key === ctx.curSite && !!ctx.activeSiteInfo;
+  const serverFail = !row.is_default && !isActiveSite && isServerFailure(ctx.fleetCache[base]);
+  const info = serverFail
+    ? ctx.fleetCache[base]
+    : siteRowInfo(row, {
+        curSite: base === ctx.currentBase ? ctx.curSite : '\u0000',
+        activeSiteInfo: base === ctx.currentBase ? ctx.activeSiteInfo : null,
+        fleetCache: ctx.fleetCache,
+        activeBase: base
+      });
   const health = info.health || 'idle';
   const word = info.word || '—';
   const addr = isCurrentServer ? ctx.pageHost : hostOf(base);
@@ -71,7 +83,7 @@ function makeNode(server, row, ctx) {
     sitePorts(row),
     row.version ? '程序版本 ' + row.version : '',
     info.full || info.word || '',
-    collab && collab.configured ? '组网 ' + (collab.group_id || '') : '未组网',
+    net.tip,
     gone ? '把它的文件夹放回原处，再重启代理' : ''
   ].filter(Boolean).join('\n');
   return {
@@ -91,6 +103,7 @@ function makeNode(server, row, ctx) {
     code: String(row.code || '').trim(),
     collabConfigured: !!(collab && collab.configured),
     collabActive: !!(collab && collab.active),
+    collabDegraded: !!(collab && collab.configured && collab.active && collab.degraded),
     groupId: collab && collab.group_id ? String(collab.group_id) : '',
     netTone: net.tone,
     netTip: net.tip,
@@ -102,12 +115,24 @@ function makeGroup(key, nodes) {
   const title = nodes.map((n) => n.title).find((t) => t && t !== '当前站点') || key;
   const code = nodes.map((n) => n.code).find(Boolean) || '';
   const on = nodes.filter((n) => n.collabConfigured);
-  const tone = on.length === 0 ? 'off' : on.length === nodes.length ? 'ok' : 'warn';
+  const activeOk = on.filter((n) => n.collabActive && !n.collabDegraded);
   const ids = [];
   for (const n of on) if (n.groupId && ids.indexOf(n.groupId) < 0) ids.push(n.groupId);
-  const tip = on.length
-    ? `已组网 ${on.length}/${nodes.length} 个站点` + (ids.length ? ' · ' + ids.join('、') : '') + (on.every((n) => n.collabActive) ? ' · 实时同步中' : '')
-    : '未组网';
+  const allGood = on.length === nodes.length && activeOk.length === nodes.length && ids.length <= 1;
+  const tone = on.length === 0 ? 'off' : allGood ? 'ok' : 'warn';
+  let tip = '未组网';
+  if (on.length) {
+    const suffix = ids.length > 1
+      ? ' · 组标识不一致'
+      : allGood
+        ? ' · 实时同步中'
+        : on.some((n) => n.collabDegraded)
+          ? ' · 连接异常'
+          : activeOk.length === 0
+            ? ' · 已配置，未启动'
+            : ' · 部分未启动';
+    tip = `已组网 ${on.length}/${nodes.length} 个站点` + (ids.length ? ' · ' + ids.join('、') : '') + suffix;
+  }
   for (const n of nodes) {
     n.tag = n.defaultTag ? '默认' : (n.title && n.title !== title ? n.title : '');
     n.inProject = true;
@@ -148,7 +173,10 @@ export function buildFleetTree(input) {
   let sequence = 0;
   servers.forEach((server) => {
     const base = server.base || '';
-    let rows = base === currentBase ? currentSites : (Array.isArray(sitesByBase[base]) ? sitesByBase[base] : null);
+    const cachedRows = Array.isArray(sitesByBase[base]) && sitesByBase[base].length ? sitesByBase[base] : null;
+    let rows = base === currentBase
+      ? (currentSites && currentSites.length ? currentSites : cachedRows)
+      : cachedRows;
     if (!rows || !rows.length) rows = [defaultRow(fleetCache[base])];
     ctx.siteCount = rows.length;
     rows.forEach((row, index) => {
@@ -166,7 +194,7 @@ export function buildFleetTree(input) {
   });
   const groups = [];
   buckets.forEach((nodes, key) => {
-    if (nodes.length < 2) { ungrouped.push(...nodes); return; }
+    if (new Set(nodes.map((n) => n.base)).size < 2) { ungrouped.push(...nodes); return; }
     groups.push(makeGroup(key, nodes));
   });
   groups.sort((a, b) => (a.current === b.current ? (a.title < b.title ? -1 : a.title > b.title ? 1 : 0) : (a.current ? -1 : 1)));

@@ -6734,18 +6734,32 @@ function netOf(collab) {
 		tip: "未组网"
 	};
 	const id = String(collab.group_id || "").trim();
-	const tail = collab.active ? "实时同步中" : "已配置，未启动";
-	return {
-		tone: collab.active ? "ok" : "warn",
-		tip: "已组网" + (id ? " " + id : "") + " · " + tail
+	const prefix = "已组网" + (id ? " " + id : "");
+	if (collab.active && collab.degraded) return {
+		tone: "warn",
+		tip: prefix + " · 连接异常"
 	};
+	if (collab.active) return {
+		tone: "ok",
+		tip: prefix + " · 实时同步中"
+	};
+	return {
+		tone: "warn",
+		tip: prefix + " · 已配置，未启动"
+	};
+}
+function isServerFailure(cached) {
+	if (!cached || cached.health !== "bad") return false;
+	const word = String(cached.word || "");
+	return word === "离线" || word === "未授权" || word === "版本不符" || word === "内容异常" || word.startsWith("HTTP ");
 }
 function makeNode(server, row, ctx) {
 	const base = server.base || "";
 	const key = siteKey(row);
 	const gone = row.state === "missing";
 	const isCurrentServer = !!server.isCurrent;
-	const info = siteRowInfo(row, {
+	const isActiveSite = base === ctx.currentBase && key === ctx.curSite && !!ctx.activeSiteInfo;
+	const info = !row.is_default && !isActiveSite && isServerFailure(ctx.fleetCache[base]) ? ctx.fleetCache[base] : siteRowInfo(row, {
 		curSite: base === ctx.currentBase ? ctx.curSite : "\0",
 		activeSiteInfo: base === ctx.currentBase ? ctx.activeSiteInfo : null,
 		fleetCache: ctx.fleetCache,
@@ -6765,7 +6779,7 @@ function makeNode(server, row, ctx) {
 		sitePorts(row),
 		row.version ? "程序版本 " + row.version : "",
 		info.full || info.word || "",
-		collab && collab.configured ? "组网 " + (collab.group_id || "") : "未组网",
+		net.tip,
 		gone ? "把它的文件夹放回原处，再重启代理" : ""
 	].filter(Boolean).join("\n");
 	return {
@@ -6785,6 +6799,7 @@ function makeNode(server, row, ctx) {
 		code: String(row.code || "").trim(),
 		collabConfigured: !!(collab && collab.configured),
 		collabActive: !!(collab && collab.active),
+		collabDegraded: !!(collab && collab.configured && collab.active && collab.degraded),
 		groupId: collab && collab.group_id ? String(collab.group_id) : "",
 		netTone: net.tone,
 		netTip: net.tip,
@@ -6795,10 +6810,16 @@ function makeGroup(key, nodes) {
 	const title = nodes.map((n) => n.title).find((t) => t && t !== "当前站点") || key;
 	const code = nodes.map((n) => n.code).find(Boolean) || "";
 	const on = nodes.filter((n) => n.collabConfigured);
-	const tone = on.length === 0 ? "off" : on.length === nodes.length ? "ok" : "warn";
+	const activeOk = on.filter((n) => n.collabActive && !n.collabDegraded);
 	const ids = [];
 	for (const n of on) if (n.groupId && ids.indexOf(n.groupId) < 0) ids.push(n.groupId);
-	const tip = on.length ? `已组网 ${on.length}/${nodes.length} 个站点` + (ids.length ? " · " + ids.join("、") : "") + (on.every((n) => n.collabActive) ? " · 实时同步中" : "") : "未组网";
+	const allGood = on.length === nodes.length && activeOk.length === nodes.length && ids.length <= 1;
+	const tone = on.length === 0 ? "off" : allGood ? "ok" : "warn";
+	let tip = "未组网";
+	if (on.length) {
+		const suffix = ids.length > 1 ? " · 组标识不一致" : allGood ? " · 实时同步中" : on.some((n) => n.collabDegraded) ? " · 连接异常" : activeOk.length === 0 ? " · 已配置，未启动" : " · 部分未启动";
+		tip = `已组网 ${on.length}/${nodes.length} 个站点` + (ids.length ? " · " + ids.join("、") : "") + suffix;
+	}
 	for (const n of nodes) {
 		n.tag = n.defaultTag ? "默认" : n.title && n.title !== title ? n.title : "";
 		n.inProject = true;
@@ -6838,7 +6859,8 @@ function buildFleetTree(input) {
 	let sequence = 0;
 	servers.forEach((server) => {
 		const base = server.base || "";
-		let rows = base === currentBase ? currentSites : Array.isArray(sitesByBase[base]) ? sitesByBase[base] : null;
+		const cachedRows = Array.isArray(sitesByBase[base]) && sitesByBase[base].length ? sitesByBase[base] : null;
+		let rows = base === currentBase ? currentSites && currentSites.length ? currentSites : cachedRows : cachedRows;
 		if (!rows || !rows.length) rows = [defaultRow(fleetCache[base])];
 		ctx.siteCount = rows.length;
 		rows.forEach((row, index) => {
@@ -6856,7 +6878,7 @@ function buildFleetTree(input) {
 	});
 	const groups = [];
 	buckets.forEach((nodes, key) => {
-		if (nodes.length < 2) {
+		if (new Set(nodes.map((n) => n.base)).size < 2) {
 			ungrouped.push(...nodes);
 			return;
 		}
@@ -10474,6 +10496,8 @@ var useFleetStore = defineStore("fleet", () => {
 	let sitesSeq = 0;
 	let treeSeq = 0;
 	let probing = false;
+	const noSitesBases = /* @__PURE__ */ new Set();
+	const noCollabBases = /* @__PURE__ */ new Set();
 	function refreshSaved() {
 		const raw = localStorage.getItem(SERVERS_KEY);
 		if (raw === savedRaw) return;
@@ -10493,11 +10517,15 @@ var useFleetStore = defineStore("fleet", () => {
 		const b = normalizeServerBase(base);
 		if (!b || b === origin) {
 			if (tok !== void 0) {
+				noSitesBases.delete("");
+				noCollabBases.delete("");
 				token.value = tok;
 				localStorage.setItem(TOKEN_KEY, tok);
 			}
 			return "";
 		}
+		noSitesBases.delete(b);
+		noCollabBases.delete(b);
 		localStorage.setItem(SERVERS_KEY, JSON.stringify(upsertServerEntry(loadSavedServers(), b, tok, meta)));
 		refreshSaved();
 		return b;
@@ -10543,6 +10571,11 @@ var useFleetStore = defineStore("fleet", () => {
 			if (seq !== sitesSeq) return;
 			if (!res || res.schema !== 1 || !Array.isArray(res.sites)) return;
 			siteRows.value = res.sites;
+			const curBase = activeBase.value || "";
+			sitesByBase.value = {
+				...sitesByBase.value,
+				[curBase]: res.sites
+			};
 			settleCurSite();
 		}, keepAsIs);
 	}
@@ -10654,25 +10687,92 @@ var useFleetStore = defineStore("fleet", () => {
 		const T = globalThis.AbortSignal;
 		return T && typeof T.timeout === "function" ? T.timeout(4e3) : void 0;
 	}
+	function collabStateFromStatus(data, fallbackGroupId = "") {
+		const d = data || {};
+		const configured = !!d.configured;
+		const active = !!d.active;
+		const pub = typeof d.publisher === "object" && d.publisher ? String(d.publisher.state || "") : "";
+		const sub = typeof d.subscriber === "object" && d.subscriber ? String(d.subscriber.state || "") : "";
+		const conflicts = Array.isArray(d.conflicts) ? d.conflicts.length : 0;
+		return {
+			configured,
+			active,
+			degraded: active && (!!pub && pub !== "connected" || !!sub && sub !== "connected" || conflicts > 0),
+			group_id: String(d.group_id || fallbackGroupId || ""),
+			project_code: String(d.project_code || ""),
+			location: String(d.location || "")
+		};
+	}
+	/** 由异地协同页的探测或状态轮询同步侧栏的组网状态，不再多发一次网络请求 */
+	function syncCollabFromFleet(probedServers) {
+		if (!Array.isArray(probedServers)) return;
+		const nextCollab = { ...siteCollab.value };
+		for (const srv of probedServers) {
+			if (!srv) continue;
+			const base = srv.base || "";
+			const sitesList = Array.isArray(srv.sites) ? srv.sites : [];
+			for (const s of sitesList) {
+				const key = s && s.siteKey != null ? String(s.siteKey) : s && s.is_default ? "" : String(s && (s.site || s.name) || "");
+				if (!key && s && !s.is_default) continue;
+				const ck = collabKeyOf(base, key);
+				if (s && s.status) nextCollab[ck] = collabStateFromStatus(s.status, String(s.configGroupId || ""));
+				else if (s && s.configGroupId) nextCollab[ck] = {
+					configured: true,
+					active: false,
+					degraded: false,
+					group_id: String(s.configGroupId),
+					project_code: String(s.code || ""),
+					location: ""
+				};
+				else if (s) nextCollab[ck] = {
+					configured: false,
+					active: false,
+					degraded: false,
+					group_id: "",
+					project_code: String(s.code || ""),
+					location: ""
+				};
+			}
+		}
+		siteCollab.value = nextCollab;
+	}
+	function syncCollabStatusRows(entries) {
+		if (!Array.isArray(entries) || !entries.length) return;
+		const nextCollab = { ...siteCollab.value };
+		for (const item of entries) {
+			if (!item) continue;
+			const ck = collabKeyOf(item.base || "", item.siteKey || "");
+			if (item.status) nextCollab[ck] = collabStateFromStatus(item.status, item.group_id || "");
+		}
+		siteCollab.value = nextCollab;
+	}
+	function isServerFailureCache(cached) {
+		if (!cached || cached.health !== "bad") return false;
+		const w = String(cached.word || "");
+		return w === "离线" || w === "未授权" || w === "版本不符" || w === "内容异常" || w.startsWith("HTTP ");
+	}
 	/**
-	* 侧栏的跨服务器站点清单和组网状态。本页所在的那台用已经读到的 siteRows；其余每台问一次 /v1/sites，
-	* 再给每个站点问一次 /v1/collab/status。读不到就留着上一轮的结果，由状态轮询那边把服务器画成离线。
+	* 侧栏的跨服务器站点清单和组网状态。只复用与当前选中服务器一致的 siteRows，
+	* 其余每台在未缓存能力缺失时问一次 /v1/sites，再给已配置的站点问 /v1/collab/status。
 	*/
-	async function probeFleetTree() {
+	async function probeFleetTree(okTargets) {
 		const seq = ++treeSeq;
-		const targets = [{
+		const targets = okTargets || [{
 			base: "",
 			tok: localStorage.getItem("aios_agent_token") || ""
 		}].concat(loadSavedServers().filter((x) => x.base && x.base !== origin).map((x) => ({
 			base: x.base,
 			tok: x.token || ""
-		})));
-		const nextSites = { ...sitesByBase.value };
-		const nextCollab = { ...siteCollab.value };
+		}))).filter((t) => !isServerFailureCache(fleetCache.value[t.base]));
+		if (!targets.length) return;
+		const fetchedSites = {};
+		const collabPatches = {};
+		const collabDeletes = /* @__PURE__ */ new Set();
+		const curBase = activeBase.value || "";
 		await Promise.all(targets.map(async (t) => {
 			let rows = null;
-			if (!t.base) rows = siteRows.value;
-			else try {
+			if (t.base === curBase && Array.isArray(siteRows.value)) rows = siteRows.value;
+			else if (!noSitesBases.has(t.base)) try {
 				const res = await api$1("/v1/sites", {
 					silentAuth: true,
 					signal: treeSignal()
@@ -10680,12 +10780,24 @@ var useFleetStore = defineStore("fleet", () => {
 					base: t.base,
 					token: t.tok
 				});
-				if (res && res.schema === 1 && Array.isArray(res.sites)) rows = res.sites;
-			} catch (_) {}
+				if (res && res.schema === 1 && Array.isArray(res.sites)) {
+					rows = res.sites;
+					fetchedSites[t.base] = rows;
+				}
+			} catch (e) {
+				const st = e?.status;
+				if (st === 404 || st === 501) noSitesBases.add(t.base);
+			}
 			if (seq !== treeSeq) return;
-			if (rows) nextSites[t.base] = rows;
+			if (rows) {
+				const validKeys = new Set(rows.filter((r) => r.state !== "missing").map((r) => r.is_default ? "" : String(r.name || "")));
+				const prefix = t.base + "\0";
+				for (const existing of Object.keys(siteCollab.value)) if (existing.startsWith(prefix) && !validKeys.has(existing.slice(prefix.length))) collabDeletes.add(existing);
+			}
+			if (noCollabBases.has(t.base)) return;
 			const cached = fleetCache.value[t.base] || {};
-			const list = rows && rows.length ? rows : [{
+			const priorSites = sitesByBase.value[t.base];
+			const list = rows && rows.length ? rows : Array.isArray(priorSites) && priorSites.length ? priorSites : [{
 				name: cached.name || "",
 				is_default: true,
 				state: "configured",
@@ -10698,7 +10810,8 @@ var useFleetStore = defineStore("fleet", () => {
 			await Promise.all(list.map(async (row) => {
 				const key = row.is_default ? "" : String(row.name || "");
 				if (!row.is_default && !key) return;
-				if (row.state === "missing") return;
+				if (row.state === "missing" || row.state === "unconfigured") return;
+				const ck = collabKeyOf(t.base, key);
 				try {
 					const data = collabUnwrap(await api$1("/v1/collab/status", {
 						site: key,
@@ -10709,19 +10822,33 @@ var useFleetStore = defineStore("fleet", () => {
 						token: t.tok
 					}));
 					if (seq !== treeSeq) return;
-					nextCollab[collabKeyOf(t.base, key)] = {
-						configured: !!(data && data.configured),
-						active: !!(data && data.active),
-						group_id: String(data && data.group_id || ""),
-						project_code: String(data && data.project_code || ""),
-						location: String(data && data.location || "")
-					};
-				} catch (_) {}
+					collabPatches[ck] = collabStateFromStatus(data);
+				} catch (e) {
+					if (seq !== treeSeq) return;
+					const st = e?.status;
+					if (st === 404 || st === 501) noCollabBases.add(t.base);
+					else if (st === 409) {
+						const prev = collabPatches[ck] || siteCollab.value[ck];
+						if (prev && prev.configured) collabPatches[ck] = {
+							...prev,
+							active: false,
+							degraded: false
+						};
+					}
+				}
 			}));
 		}));
 		if (seq !== treeSeq) return;
-		sitesByBase.value = nextSites;
-		siteCollab.value = nextCollab;
+		if (Object.keys(fetchedSites).length) sitesByBase.value = {
+			...sitesByBase.value,
+			...fetchedSites
+		};
+		if (Object.keys(collabPatches).length || collabDeletes.size) {
+			const mergedCollab = {};
+			for (const [k, v] of Object.entries(siteCollab.value)) if (!collabDeletes.has(k)) mergedCollab[k] = v;
+			Object.assign(mergedCollab, collabPatches);
+			siteCollab.value = mergedCollab;
+		}
 	}
 	async function probeAll() {
 		if (probing) return;
@@ -10736,6 +10863,7 @@ var useFleetStore = defineStore("fleet", () => {
 				base: x.base,
 				tok: x.token || ""
 			})));
+			const okTargets = [];
 			await Promise.all(targets.map(async (t) => {
 				const keep = (fleetCache.value[t.base] || {}).name || "";
 				try {
@@ -10762,6 +10890,7 @@ var useFleetStore = defineStore("fleet", () => {
 						return;
 					}
 					noteProbe(t.base, summarizeSiteHealth(res, agentInfo.value));
+					okTargets.push(t);
 				} catch (_) {
 					noteProbe(t.base, {
 						name: keep,
@@ -10771,8 +10900,8 @@ var useFleetStore = defineStore("fleet", () => {
 					});
 				}
 			}));
-			try {
-				await probeFleetTree();
+			if (okTargets.length) try {
+				await probeFleetTree(okTargets);
 			} catch (_) {}
 		} finally {
 			probing = false;
@@ -10999,6 +11128,9 @@ var useFleetStore = defineStore("fleet", () => {
 		switchTarget(b);
 	}
 	function forgetProbe(base) {
+		treeSeq++;
+		noSitesBases.delete(base);
+		noCollabBases.delete(base);
 		const cache = { ...fleetCache.value };
 		delete cache[base];
 		fleetCache.value = cache;
@@ -11494,6 +11626,9 @@ var useFleetStore = defineStore("fleet", () => {
 		removeSavedServer,
 		onServerRemoved,
 		probeAll,
+		probeFleetTree,
+		syncCollabFromFleet,
+		syncCollabStatusRows,
 		onAuthRequired,
 		requireAuth,
 		onServerEdit,
@@ -16182,13 +16317,6 @@ var FleetSidebar_default = /* @__PURE__ */ defineComponent({
 		]);
 		const toneOf = (hl) => hl === "ok" || hl === "bad" || hl === "warn" ? hl : "";
 		const wordClsOf = (hl) => hl === "bad" ? "w-bad" : hl === "warn" ? "w-warn" : "";
-		const netOf = (c) => c && c.configured ? {
-			tone: c.active ? "ok" : "warn",
-			tip: "已组网" + (c.group_id ? " " + c.group_id : "") + " · " + (c.active ? "实时同步中" : "已配置，未启动")
-		} : {
-			tone: "off",
-			tip: "未组网"
-		};
 		const tree = computed$2(() => buildFleetTree({
 			servers: fleet.serverRows,
 			currentBase: fleet.activeBase || "",
@@ -16228,8 +16356,7 @@ var FleetSidebar_default = /* @__PURE__ */ defineComponent({
 			};
 		}));
 		const kids = computed$2(() => {
-			const grouped = tree.value.groups.flatMap((g) => g.sites.filter((s) => s.base === (fleet.activeBase || "")).map((s) => s.siteKey));
-			const list = fleet.sites.filter((row) => grouped.indexOf(siteKey(row)) < 0);
+			const list = fleet.sites;
 			const many = list.length > 1;
 			const ctx = {
 				curSite: fleet.curSite,
@@ -16311,7 +16438,7 @@ var FleetSidebar_default = /* @__PURE__ */ defineComponent({
 							"data-project": g.key
 						}, [createBaseVNode("div", {
 							class: "project-head",
-							"data-tip": g.netTip
+							"data-tip": g.title + (g.code ? " (" + g.code + ")" : "") + "\n" + g.netTip
 						}, [
 							createBaseVNode("span", {
 								class: normalizeClass(["project-mark", g.netTone]),
@@ -16406,7 +16533,7 @@ var FleetSidebar_default = /* @__PURE__ */ defineComponent({
 							class: normalizeClass(["site-row", { active: n.isActive }])
 						}, [createBaseVNode("button", {
 							type: "button",
-							class: "site-main",
+							class: normalizeClass(["site-main", { gone: n.gone }]),
 							"data-base": n.base,
 							"data-site": n.siteKey,
 							"aria-current": n.isActive ? "true" : void 0,
@@ -16423,7 +16550,7 @@ var FleetSidebar_default = /* @__PURE__ */ defineComponent({
 								"aria-label": n.netTip,
 								"data-tip": n.netTip
 							}, [createVNode(NetIcon)], 10, _hoisted_24$22)
-						]), createBaseVNode("span", _hoisted_25$22, toDisplayString(n.serverLabel === n.addr ? n.addr : n.serverLabel + " · " + n.addr), 1)])], 8, _hoisted_19$28), n.isCurrentServer ? (openBlock(), createElementBlock("button", {
+						]), createBaseVNode("span", _hoisted_25$22, toDisplayString(n.serverLabel === n.addr ? n.addr : n.serverLabel + " · " + n.addr), 1)])], 10, _hoisted_19$28), n.isCurrentServer ? (openBlock(), createElementBlock("button", {
 							key: 0,
 							type: "button",
 							class: "site-share only",
@@ -20387,6 +20514,7 @@ var useCollabStore = defineStore("collab", () => {
 			const probed = await Promise.all(servers.map((sv) => probeServer(sv, () => epoch !== s.epoch)));
 			if (epoch !== s.epoch) return;
 			s.fleet = probed.filter(Boolean);
+			fleet.syncCollabFromFleet(s.fleet);
 			const found = collabCandidates(s.fleet);
 			s.projects = found.projects;
 			tabVisible.value = !!found.visible;
@@ -20595,6 +20723,12 @@ var useCollabStore = defineStore("collab", () => {
 				rows,
 				doctors: []
 			};
+			fleet.syncCollabStatusRows((plan.members || []).map((m, i) => ({
+				base: collabApiBase(m),
+				siteKey: collabSiteArg(m),
+				status: rows[i] && rows[i].status,
+				group_id: String(plan && plan.group_id || "")
+			})));
 			const got = convergence(rows.map((r) => r.status), rows.map((r) => r.peers), rows.length);
 			s.converge = got;
 			render();
@@ -20716,17 +20850,24 @@ var useCollabStore = defineStore("collab", () => {
 		const members = membersOf(open, latest);
 		try {
 			const pair = await Promise.all([readSnap({ members }, epoch), readBroker(latest)]);
-			if (!pair[0] || epoch !== s.epoch || seq !== s.refreshSeq || s.stage !== "status") return;
+			const snapRows = pair[0];
+			if (!snapRows || epoch !== s.epoch || seq !== s.refreshSeq || s.stage !== "status") return;
 			const now = Date.now();
 			s.snap = {
-				rows: pair[0],
+				rows: snapRows,
 				doctors: s.snap && s.snap.doctors || [],
 				broker: pair[1],
 				at: now
 			};
-			s.liveEvents = liveEvents(s.liveState, { rows: pair[0] }, now);
-			s.liveState = liveMerge(latest, pair[0], now, s.liveState);
-			scheduleSyntheticReplay(s.liveEvents, latest, pair[0], now);
+			fleet.syncCollabStatusRows(members.map((m, i) => ({
+				base: collabApiBase(m),
+				siteKey: collabSiteArg(m),
+				status: snapRows[i] && snapRows[i].status,
+				group_id: String(latest && latest.group_id || "")
+			})));
+			s.liveEvents = liveEvents(s.liveState, { rows: snapRows }, now);
+			s.liveState = liveMerge(latest, snapRows, now, s.liveState);
+			scheduleSyntheticReplay(s.liveEvents, latest, snapRows, now);
 			render();
 		} finally {
 			if (seq === s.refreshSeq) s.statusInFlight = false;
@@ -20994,6 +21135,20 @@ var useCollabStore = defineStore("collab", () => {
 		});
 		const result = await runOpList(collabRemoveSteps(plan, memberKey), runPlan);
 		if (!result) return;
+		if (result.ok) {
+			const removed = collabMemberByKey(plan, memberKey);
+			if (removed) fleet.syncCollabStatusRows([{
+				base: collabApiBase(removed),
+				siteKey: collabSiteArg(removed),
+				status: {
+					configured: false,
+					active: false,
+					group_id: "",
+					project_code: "",
+					location: ""
+				}
+			}]);
+		}
 		ui.toast(result.ok ? "已移出" : "移出没全部做成", result.ok ? "ok" : "bad");
 		if (result.ok && rotateAfter && (reduced.members || []).length > 0) {
 			await rotate(true, Object.assign({}, reduced, {
@@ -64927,12 +65082,14 @@ html.dark{--db-kw:#c4b5fd;--db-str:#86efac;--db-num:#fcd34d;--db-rec:#7dd3fc;--d
 .site-net{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;flex:none;color:var(--muted);opacity:.45}
 .site-net.ok{color:var(--ok-text);opacity:1}
 .site-net.warn{color:var(--warn-text);opacity:1}
+.site-main.gone{opacity:.55;cursor:not-allowed}
+.site-main.gone:hover{background:transparent}
 .sidebar.collapsed .project-head{justify-content:center;padding:0}
 .sidebar.collapsed .project-name,.sidebar.collapsed .project-code,.sidebar.collapsed .project-count{display:none}
 .sidebar.collapsed .project-group .site-kids{margin:0;padding:0;border-left:0}
 .sidebar.collapsed .site-kid-row{justify-content:center}
 .sidebar.collapsed .site-kid-row .site-kid{justify-content:center;padding:0}
-.sidebar.collapsed .site-kid-row .site-kid-name,.sidebar.collapsed .site-kid-row .site-kid-tag,.sidebar.collapsed .site-kid-row .site-word,.sidebar.collapsed .site-kid-row .site-net{display:none}
+.sidebar.collapsed .site-kid-row .site-kid-name,.sidebar.collapsed .site-kid-row .site-kid-tag,.sidebar.collapsed .site-kid-row .site-word,.sidebar.collapsed .site-kid-row .site-net,.sidebar.collapsed .site-kid .site-net{display:none}
 .sidebar.collapsed .site-kid-row .site-share,.sidebar.collapsed .site-kid-row .site-edit,.sidebar.collapsed .site-kid-row .site-del{display:none}
 /* 二进制 Hex 诊断弹窗（ADR 新增）：新页面手写样式，不从旧分片生成；scripts/gate.mjs 把它和照搬的分片一起核对。类名一律 hex- 开头。 */
 .hex-head-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -64947,7 +65104,7 @@ html.dark{--db-kw:#c4b5fd;--db-str:#86efac;--db-num:#fcd34d;--db-rec:#7dd3fc;--d
 .hex-inp.lg { width: 108px; }
 .hex-notice { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--soft); font-size: 13px; }
 .hex-notice.warn { border-color: var(--warn-line); background: var(--warn-bg); color: var(--warn-ink); }
-.hex-notice.bad { border-color: var(--bad-line); background: var(--bad-bg); color: var(--bad-ink); }
+.hex-notice.bad { border-color: var(--bad-border); background: var(--bad-bg); color: var(--bad-ink); }
 .hex-card { display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--page); }
 .hex-err-banner { padding: 8px 10px; border-radius: var(--radius); background: var(--warn-bg); border: 1px solid var(--warn-line); color: var(--warn-ink); font-size: 12px; word-break: break-word; user-select: text; }
 .hex-meta-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 14px; font-size: 12px; }

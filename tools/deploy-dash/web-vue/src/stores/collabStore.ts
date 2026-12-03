@@ -398,6 +398,7 @@ export const useCollabStore = defineStore('collab', () => {
       const probed = await Promise.all(servers.map((sv) => probeServer(sv, () => epoch !== s.epoch)));
       if (epoch !== s.epoch) return;
       s.fleet = probed.filter(Boolean);
+      fleet.syncCollabFromFleet(s.fleet);
       const found = collabCandidates(s.fleet);
       s.projects = found.projects;
       tabVisible.value = !!found.visible;
@@ -579,6 +580,12 @@ export const useCollabStore = defineStore('collab', () => {
       const rows = await readSnap(plan, epoch);
       if (!rows || epoch !== s.epoch) return;
       s.snap = { rows: rows, doctors: [] };
+      fleet.syncCollabStatusRows((plan.members || []).map((m: Loose, i: number) => ({
+        base: collabApiBase(m),
+        siteKey: collabSiteArg(m),
+        status: rows[i] && rows[i].status,
+        group_id: String((plan && plan.group_id) || '')
+      })));
       const got = convergence(rows.map((r: Loose) => r.status), rows.map((r: Loose) => r.peers), rows.length);
       s.converge = got;
       render();
@@ -667,12 +674,19 @@ export const useCollabStore = defineStore('collab', () => {
     const members = membersOf(open, latest);
     try {
       const pair = await Promise.all([readSnap({ members: members }, epoch), readBroker(latest)]);
-      if (!pair[0] || epoch !== s.epoch || seq !== s.refreshSeq || s.stage !== 'status') return;
+      const snapRows = pair[0];
+      if (!snapRows || epoch !== s.epoch || seq !== s.refreshSeq || s.stage !== 'status') return;
       const now = Date.now();
-      s.snap = { rows: pair[0], doctors: (s.snap && s.snap.doctors) || [], broker: pair[1], at: now };
-      s.liveEvents = liveEvents(s.liveState, { rows: pair[0] }, now);
-      s.liveState = liveMerge(latest, pair[0], now, s.liveState);
-      scheduleSyntheticReplay(s.liveEvents, latest, pair[0], now);
+      s.snap = { rows: snapRows, doctors: (s.snap && s.snap.doctors) || [], broker: pair[1], at: now };
+      fleet.syncCollabStatusRows(members.map((m: Loose, i: number) => ({
+        base: collabApiBase(m),
+        siteKey: collabSiteArg(m),
+        status: snapRows[i] && snapRows[i].status,
+        group_id: String((latest && latest.group_id) || '')
+      })));
+      s.liveEvents = liveEvents(s.liveState, { rows: snapRows }, now);
+      s.liveState = liveMerge(latest, snapRows, now, s.liveState);
+      scheduleSyntheticReplay(s.liveEvents, latest, snapRows, now);
       render();
     } finally {
       if (seq === s.refreshSeq) s.statusInFlight = false;
@@ -886,6 +900,16 @@ export const useCollabStore = defineStore('collab', () => {
     const runPlan = Object.assign({}, plan, { groupDoc: doc, plannedRev: doc.rev, secrets: secrets });
     const result = await runOpList(collabRemoveSteps(plan, memberKey), runPlan);
     if (!result) return;
+    if (result.ok) {
+      const removed = collabMemberByKey(plan, memberKey);
+      if (removed) {
+        fleet.syncCollabStatusRows([{
+          base: collabApiBase(removed),
+          siteKey: collabSiteArg(removed),
+          status: { configured: false, active: false, group_id: '', project_code: '', location: '' }
+        }]);
+      }
+    }
     ui.toast(result.ok ? '已移出' : '移出没全部做成', result.ok ? 'ok' : 'bad');
     if (result.ok && rotateAfter && (reduced.members || []).length > 0) {
       await rotate(true, Object.assign({}, reduced, { groupDoc: doc, plannedRev: doc.rev }));
