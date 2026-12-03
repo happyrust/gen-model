@@ -1883,10 +1883,12 @@ pub async fn run(
             })
         }
         None => {
-            warnings.push(format!(
-                "beyond_max_distance: {} mm 内两侧网格没有靠近到一起",
-                params.max_distance_mm
-            ));
+            if !warnings.iter().any(|w| w.starts_with("beyond_max_distance:")) {
+                warnings.push(format!(
+                    "beyond_max_distance: {} mm 内两侧网格没有靠近到一起",
+                    params.max_distance_mm
+                ));
+            }
             None
         }
     };
