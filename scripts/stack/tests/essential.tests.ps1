@@ -150,17 +150,18 @@ Test '说法：全部入库是一行，写几个库和 SYST 的水位；不适�
     Assert-NotMatch $text '✗' '老后端不打叉'
 }
 
-Test '说法：没有全部入库点名是哪个库、为什么、下一步；到点还在入库说怎么多等；不劝人删数据库' {
+Test '说法：部分必备数据入库失败跳过并记录日志、点名哪个库与日志路径；到点还在入库说怎么多等；不劝人删数据库' {
     $text = Show-Ed $script:EdFailed 52
-    Assert-Match $text '✗ 必备数据（SYST 等）没有全部入库' '打叉并说清是什么没过'
+    Assert-Match $text '⚠ 必备数据（SYST 等）有部分库入库失败，已跳过并记录日志，不阻断后续部署' '告警并说清已跳过不阻断'
     Assert-Match $text 'http://127\.0\.0\.1:51022/api/v1/health 的 essential_data' '说了查的是什么'
     Assert-Match $text 'SYST 8191（amssys）：入库失败，库里到会话 1456，要到 1512，试过 3 次' '点名是哪个库、卡在哪'
     Assert-Match $text '文件被占用' '原样带出后端给的原因'
+    Assert-Match $text 'logs/batch-failures-\*\.jsonl' '指明完整错误日志位置'
     Assert-Match $text '下一步' '有下一步'
     Assert-Match $text '「项目管理」页' '下一步：面板里在哪一页'
     Assert-Match $text '重新初始化' '下一步：点什么'
     Assert-Match $text 'stack down 再 stack up' '下一步：或者重起'
-    Assert-Match $text '其余服务照常开着' '说了其余服务不受影响'
+    Assert-Match $text '其余服务与后续部署照常进行' '说了其余服务和后续部署不受影响'
     Assert-NotMatch $text 'COMM 8190' '已经入好的库不列'
     Assert-NotMatch $text '删掉文件夹|删除文件夹|删掉 data|删掉整个' '没有劝人删数据库目录'
 
@@ -304,16 +305,14 @@ Test 'stack up：全部入库说一句、退出码 0；没入成、到点还在�
     Assert-True ($r.Said.IndexOf('必备数据已入库') -lt $r.Said.IndexOf($frontendLine)) '等必备数据排在后端之后、下一个服务之前'
 
     $r = Invoke-EdUp $script:EdFailed
-    Assert-Equal 4 $r.Code '没入成：退出码 4'
-    Assert-Match $r.Said '✗ 必备数据（SYST 等）没有全部入库' '没入成：说清是什么没过'
+    Assert-Equal 0 $r.Code '部分必备数据失败：跳过并记录日志，不阻断部署（退出码 0）'
+    Assert-Match $r.Said '⚠ 必备数据（SYST 等）有部分库入库失败' '没入成：说清跳过并记录日志'
     Assert-Match $r.Said 'SYST 8191（amssys）：入库失败' '没入成：点名是哪个库'
     Assert-Match $r.Said '文件被占用' '没入成：原因'
-    Assert-True ($r.Said.IndexOf('✗ 必备数据') -lt $r.Said.IndexOf($frontendLine)) '没入成：话说在起下一个服务之前'
+    Assert-True ($r.Said.IndexOf('⚠ 必备数据') -lt $r.Said.IndexOf($frontendLine)) '没入成：话说在起下一个服务之前'
     Assert-True ($r.Said.IndexOf($frontendLine) -gt 0) '没入成：后面的服务照起，没有在这里停下'
-    Assert-Match $r.Said '服务都照常开着' '没入成：收尾再说一次，并说服务还开着'
-    Assert-Match $r.Said '退出码是 4' '没入成：说了退出码'
-    Assert-Match $r.Said 'not everything is running' '没入成：解释了窗口最后那句英文'
-    Assert-NotMatch $r.Said '全部起好' '没入成：不说「全部起好」'
+    Assert-Match $r.Said '已跳过并记录日志，不阻断后续部署' '没入成：收尾再说一次不阻断'
+    Assert-Match $r.Said '全部起好' '没入成：跳过后照常收尾'
 
     $r = Invoke-EdUp $script:EdLoading
     Assert-Equal 4 $r.Code '到点还在入库：退出码 4'

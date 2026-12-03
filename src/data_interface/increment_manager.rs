@@ -127,16 +127,67 @@ fn running_queue_row(
 /// 命中时的处置与扫描循环那一段同口径：控制台一句、首次命中落盘 `record_park`、返回一条带库号的 blocker；
 /// 入不入队由调用方决定（都不入）。库号用 HEAD 已有的 `with_dbnum` 带，不依赖未提交的 `scoped_to`，所以这条
 /// blocker 挡的是整相而不是只挡本库——为的是本修复能作为独立补丁落到 HEAD（f7ee75b6）。
+fn log_and_record_parked(
+    origin: &str,
+    db_no: u32,
+    db_type: &str,
+    project: &str,
+    phase: crate::data_interface::initialization_phase::DataPhase,
+    file_path: Option<&str>,
+    parked: &crate::data_interface::batch_worker::ParkedVerdict,
+) {
+    let msg = if phase == crate::data_interface::initialization_phase::DataPhase::Meta {
+        format!(
+            "[{origin}] dbnum={db_no} 必备数据批次已失败（同右端第 {} 次）且右端未前进，已跳过并记录日志（不阻断后续阶段与部署，保存新会话或人工执行恢复）；原因：{}",
+            parked.streak, parked.last_reason
+        )
+    } else {
+        format!(
+            "[{origin}] dbnum={db_no} 数据批次已失败（同右端第 {} 次）且右端未前进，本轮不自动重跑（保存新会话或人工执行恢复）；原因：{}",
+            parked.streak, parked.last_reason
+        )
+    };
+    log::error!("{msg}");
+    eprintln!("{msg}");
+    if parked.first_notice {
+        crate::data_interface::batch_failure_log::record_park(
+            &crate::data_interface::batch_failure_log::BatchPark {
+                dbnum: db_no,
+                db_type,
+                project,
+                phase: phase.as_str(),
+                streak: parked.streak,
+                max_attempts: parked.park_after,
+                cause: parked.cause,
+                end_sesno: parked.end_sesno,
+                file_path,
+                last_reason: &parked.last_reason,
+                first_at: &parked.first_at,
+                last_at: &parked.last_at,
+            },
+        );
+    }
+}
+
 fn park_blocker_before_enqueue(
     origin: &str,
     found: &crate::data_interface::batch_scheduler::DiscoveredBatch,
     parked: &crate::data_interface::batch_worker::ParkedVerdict,
 ) -> crate::data_interface::initialization_phase::PhaseBlocker {
-    println!(
-        "[{origin}] dbnum={} 数据批次已失败（同右端第 {} 次）且右端未前进，入队前复判命中，\
-         本轮不自动重跑（保存新会话或人工执行恢复）",
-        found.dbnum, parked.streak
-    );
+    let msg = if found.phase == crate::data_interface::initialization_phase::DataPhase::Meta {
+        format!(
+            "[{origin}] dbnum={} 必备数据批次已失败（同右端第 {} 次）且右端未前进，入队前复判命中，已跳过并记录日志（不阻断后续阶段与部署，保存新会话或人工执行恢复）；原因：{}",
+            found.dbnum, parked.streak, parked.last_reason
+        )
+    } else {
+        format!(
+            "[{origin}] dbnum={} 数据批次已失败（同右端第 {} 次）且右端未前进，入队前复判命中，\
+             本轮不自动重跑（保存新会话或人工执行恢复）；原因：{}",
+            found.dbnum, parked.streak, parked.last_reason
+        )
+    };
+    log::error!("{msg}");
+    eprintln!("{msg}");
     if parked.first_notice {
         crate::data_interface::batch_failure_log::record_park(
             &crate::data_interface::batch_failure_log::BatchPark {
@@ -6929,11 +6980,19 @@ fn catalogue_manifest_from_facts_with(
         let project = owning_project_of(db_option, &dir.watch_dir);
         for cand in &dir.candidates {
             let Some(info) = &cand.info else {
-                // 头读不出来就没有库号可挂：这条阻断只认得出文件，认不出库。
-                blockers.push(PhaseBlocker::new(
+                // 已知必备数据库认得出库号，只挡它自己；未知身份的才退成无库号阻断。
+                let blocker = PhaseBlocker::new(
                     DataPhase::Meta,
                     format!("候选数据库头不可读: {}", cand.path.display()),
-                ));
+                );
+                let blocker = if let Some(known) =
+                    crate::data_interface::essential_data::known_at(&cand.path)
+                {
+                    blocker.scoped_to(known.dbnum).with_project(project.clone())
+                } else {
+                    blocker
+                };
+                blockers.push(blocker);
                 continue;
             };
             dependency_identities.push((
@@ -8307,6 +8366,7 @@ impl AiosDBManager {
         // 只记账，不改下面任何一道门的裁决。
         let mut essential_seen: Vec<crate::data_interface::essential_data::Observation> = Vec::new();
         let mut essential_unidentified: Vec<String> = Vec::new();
+        let mut skip_lift_meta_dbnums: Vec<u32> = Vec::new();
         log::debug!("[{origin}] 监控目录: {watch_dirs:?}");
 
         // 最新会话号预取：主循环三个读头点（遮蔽 CATA、选中 CATA、入围设计库）
@@ -8376,10 +8436,11 @@ impl AiosDBManager {
                 }) = cand.info.clone()
                 else {
                     let project = self.owning_project(path);
+                    let known_essential = crate::data_interface::essential_data::known_at(path);
                     // 文件头读不出就不知道库号和类型。必备数据的账靠两条路认它，不让它被当成无关文件跳过（ADR-110）：
                     // 上一次运行登记过的库按路径认，记成读不出；主项目的系统库文件（sys / com / mis 结尾）认不出库号，
                     // 按文件名报。全新的库上字典库（DICT）的文件头读不出仍然认不出——它的文件名和设计库一个样子。
-                    if let Some(known) = crate::data_interface::essential_data::known_at(path) {
+                    if let Some(known) = known_essential.as_ref() {
                         crate::data_interface::essential_data::sighted(
                             &mut essential_seen,
                             &known.db_type,
@@ -8420,13 +8481,20 @@ impl AiosDBManager {
                         );
                         log::error!("{msg}");
                         eprintln!("{msg}");
-                        phase_blockers.push(
+                        phase_blockers.push(if let Some(known) = known_essential {
                             crate::data_interface::initialization_phase::PhaseBlocker::new(
                                 crate::data_interface::initialization_phase::DataPhase::Meta,
                                 format!("SYS 文件解析失败: {}；原因: {reason}", path.display()),
                             )
-                            .with_project(project),
-                        );
+                            .scoped_to(known.dbnum)
+                            .with_project(project)
+                        } else {
+                            crate::data_interface::initialization_phase::PhaseBlocker::new(
+                                crate::data_interface::initialization_phase::DataPhase::Meta,
+                                format!("SYS 文件解析失败: {}；原因: {reason}", path.display()),
+                            )
+                            .with_project(project)
+                        });
                     } else {
                         println!("跳过无法读取 E3D 数据库头的文件: {}", path.display());
                     }
@@ -8639,22 +8707,35 @@ impl AiosDBManager {
                 let file_latest_sesno = match prefetched_or_live_sesno(path, &prefetched_sesnos).await {
                     Ok(sesno) => sesno,
                     Err(error) => {
+                        let phase =
+                            crate::data_interface::initialization_phase::DataPhase::of_db_type(
+                                &db_type,
+                            );
                         let msg = format!(
-                            "[{origin}] 无法读取最新会话的数据库文件 {}（本轮不入队，\
-                                 该阶段保持未就绪）: {error}",
+                            "[{origin}] 无法读取最新会话的数据库文件 {}（本轮不入队，该阶段保持未就绪）: {error}",
                             path.display()
                         );
                         log::warn!("{msg}");
                         eprintln!("{msg}");
+                        let blocker_msg =
+                            format!("dbnum={db_no} 最新会话号读取失败: {}", path.display());
                         phase_blockers.push(
-                            crate::data_interface::initialization_phase::PhaseBlocker::new(
-                                crate::data_interface::initialization_phase::DataPhase::of_db_type(
-                                    &db_type,
-                                ),
-                                format!("dbnum={db_no} 最新会话号读取失败: {}", path.display()),
-                            )
-                            .with_dbnum(db_no)
-                            .with_project(project.clone()),
+                            if phase == crate::data_interface::initialization_phase::DataPhase::Meta
+                            {
+                                crate::data_interface::initialization_phase::PhaseBlocker::new(
+                                    phase,
+                                    blocker_msg,
+                                )
+                                .scoped_to(db_no)
+                                .with_project(project.clone())
+                            } else {
+                                crate::data_interface::initialization_phase::PhaseBlocker::new(
+                                    phase,
+                                    blocker_msg,
+                                )
+                                .with_dbnum(db_no)
+                                .with_project(project.clone())
+                            },
                         );
                         crate::data_interface::essential_data::sighted(
                             &mut essential_seen,
@@ -8779,6 +8860,8 @@ impl AiosDBManager {
                     db_no,
                     file_latest_sesno as i32,
                 ) {
+                    let phase =
+                        crate::data_interface::initialization_phase::DataPhase::of_db_type(&db_type);
                     crate::data_interface::essential_data::sighted(
                         &mut essential_seen,
                         &db_type,
@@ -8789,50 +8872,31 @@ impl AiosDBManager {
                         None,
                         crate::data_interface::essential_data::Sighting::Parked,
                     );
-                    println!(
-                        "[{origin}] dbnum={db_no} 数据批次已失败（同右端第 {} 次）且右端未前进，\
-                         本轮不自动重跑（保存新会话或人工执行恢复）",
-                        parked.streak
+                    log_and_record_parked(
+                        origin,
+                        db_no,
+                        &db_type,
+                        &project,
+                        phase,
+                        path.to_str(),
+                        &parked,
                     );
-                    // 落盘一次。「从此不再自动重跑」是整条链路上唯一必须人介入的
-                    // 状态，而它此前只活在这行控制台输出和进程内账本里——两样都
-                    // 撑不过一次重启，于是事后看只剩「这个库怎么不动了」。
-                    if parked.first_notice {
-                        crate::data_interface::batch_failure_log::record_park(
-                            &crate::data_interface::batch_failure_log::BatchPark {
-                                dbnum: db_no,
-                                db_type: &db_type,
-                                project: &project,
-                                phase:
-                                    crate::data_interface::initialization_phase::DataPhase::of_db_type(
-                                        &db_type,
-                                    )
-                                    .as_str(),
-                                streak: parked.streak,
-                                max_attempts: parked.park_after,
-                                cause: parked.cause,
-                                end_sesno: parked.end_sesno,
-                                file_path: path.to_str(),
-                                last_reason: &parked.last_reason,
-                                first_at: &parked.first_at,
-                                last_at: &parked.last_at,
-                            },
+                    if phase == crate::data_interface::initialization_phase::DataPhase::Meta {
+                        skip_lift_meta_dbnums.push(db_no);
+                    } else {
+                        phase_blockers.push(
+                            crate::data_interface::initialization_phase::PhaseBlocker::new(
+                                phase,
+                                format!(
+                                    "dbnum={db_no} 数据批次已失败（同右端第 {} 次），已暂停自动重试\
+                                     （新会话或人工执行恢复）",
+                                    parked.streak
+                                ),
+                            )
+                            .scoped_to(db_no)
+                            .with_project(project.clone()),
                         );
                     }
-                    phase_blockers.push(
-                        crate::data_interface::initialization_phase::PhaseBlocker::new(
-                            crate::data_interface::initialization_phase::DataPhase::of_db_type(
-                                &db_type,
-                            ),
-                            format!(
-                                "dbnum={db_no} 数据批次已失败（同右端第 {} 次），已暂停自动重试\
-                                 （新会话或人工执行恢复）",
-                                parked.streak
-                            ),
-                        )
-                        .scoped_to(db_no)
-                        .with_project(project.clone()),
-                    );
                     continue;
                 }
 
@@ -8897,6 +8961,12 @@ impl AiosDBManager {
                         awaiting_manual_init.push(db_no);
                     }
                     Ok(DiscoveryOutcome::UpToDate) => {
+                        if crate::data_interface::initialization_phase::DataPhase::of_db_type(
+                            &db_type,
+                        ) == crate::data_interface::initialization_phase::DataPhase::Meta
+                        {
+                            skip_lift_meta_dbnums.push(db_no);
+                        }
                         crate::data_interface::essential_data::sighted(
                             &mut essential_seen,
                             &db_type,
@@ -9128,12 +9198,33 @@ impl AiosDBManager {
             })
             .map(|blocker| blocker.message.clone())
             .collect::<Vec<_>>();
-        crate::data_interface::essential_data::record_sweep(
+        let unblocked_meta = crate::data_interface::essential_data::record_sweep(
             surface == SweepSurface::Full,
             essential_seen,
             essential_unidentified,
             essential_blocked,
         );
+        if !unblocked_meta.is_empty() {
+            phase_blockers.retain(|blocker| {
+                let drop_blocker = blocker.phase
+                    == crate::data_interface::initialization_phase::DataPhase::Meta
+                    && blocker.dbnum_scoped
+                    && blocker
+                        .dbnum
+                        .is_some_and(|db| unblocked_meta.contains(&db));
+                if drop_blocker {
+                    let msg = format!(
+                        "[{origin}] dbnum={} 必备数据文件读取失败已达上限或已就绪，已跳过阻断并记录日志（不阻断后续阶段与部署）: {}",
+                        blocker.dbnum.unwrap_or_default(),
+                        blocker.message
+                    );
+                    log::error!("{msg}");
+                    eprintln!("{msg}");
+                }
+                !drop_blocker
+            });
+            skip_lift_meta_dbnums.extend(unblocked_meta);
+        }
         self.enqueue_discovered(
             origin,
             Self::sweep_holds_rows(),
@@ -9148,6 +9239,7 @@ impl AiosDBManager {
             dependency_identities,
             precomputed_fingerprints,
             false,
+            skip_lift_meta_dbnums,
         );
 
         sweep_log::finish(origin, time.elapsed());
@@ -9824,6 +9916,7 @@ impl AiosDBManager {
                 .await;
         }
 
+        let mut skip_lift_meta_dbnums: Vec<u32> = Vec::new();
         for ReadyChangedFile {
             path,
             file_name,
@@ -9871,41 +9964,32 @@ impl AiosDBManager {
                 db_no,
                 file_latest_sesno as i32,
             ) {
-                println!(
-                    "[{origin}] dbnum={db_no} 数据批次已失败（同右端第 {} 次）且右端未前进，\
-                     本轮不自动重跑（保存新会话或人工执行恢复）",
-                    parked.streak
+                let phase = DataPhase::of_db_type(&db_type);
+                log_and_record_parked(
+                    origin,
+                    db_no,
+                    &db_type,
+                    &project,
+                    phase,
+                    path.to_str(),
+                    &parked,
                 );
-                if parked.first_notice {
-                    crate::data_interface::batch_failure_log::record_park(
-                        &crate::data_interface::batch_failure_log::BatchPark {
-                            dbnum: db_no,
-                            db_type: &db_type,
-                            project: &project,
-                            phase: DataPhase::of_db_type(&db_type).as_str(),
-                            streak: parked.streak,
-                            max_attempts: parked.park_after,
-                            cause: parked.cause,
-                            end_sesno: parked.end_sesno,
-                            file_path: path.to_str(),
-                            last_reason: &parked.last_reason,
-                            first_at: &parked.first_at,
-                            last_at: &parked.last_at,
-                        },
+                if phase == DataPhase::Meta {
+                    skip_lift_meta_dbnums.push(db_no);
+                } else {
+                    phase_blockers.push(
+                        PhaseBlocker::new(
+                            phase,
+                            format!(
+                                "dbnum={db_no} 数据批次已失败（同右端第 {} 次），已暂停自动重试\
+                                    （新会话或人工执行恢复）",
+                                parked.streak
+                            ),
+                        )
+                        .scoped_to(db_no)
+                        .with_project(project.clone()),
                     );
                 }
-                phase_blockers.push(
-                    PhaseBlocker::new(
-                        DataPhase::of_db_type(&db_type),
-                        format!(
-                            "dbnum={db_no} 数据批次已失败（同右端第 {} 次），已暂停自动重试\
-                                （新会话或人工执行恢复）",
-                            parked.streak
-                        ),
-                    )
-                    .scoped_to(db_no)
-                    .with_project(project.clone()),
-                );
                 continue;
             }
 
@@ -9955,7 +10039,11 @@ impl AiosDBManager {
                 Ok(DiscoveryOutcome::AwaitingManualInitialization) => {
                     awaiting_manual_init.push(db_no);
                 }
-                Ok(DiscoveryOutcome::UpToDate) => {}
+                Ok(DiscoveryOutcome::UpToDate) => {
+                    if DataPhase::of_db_type(&db_type) == DataPhase::Meta {
+                        skip_lift_meta_dbnums.push(db_no);
+                    }
+                }
                 Err(error) => phase_blockers.push(
                     PhaseBlocker::new(
                         DataPhase::of_db_type(&db_type),
@@ -10111,6 +10199,7 @@ impl AiosDBManager {
                 // 快道只核对本轮变了的那几份文件，它的 blockers / shadowed 是**局部清单**：
                 // 拿去整份替换会把别的库的账抹掉（GitHub #167），所以并入活动 epoch。
                 true,
+                skip_lift_meta_dbnums,
             );
         } else if !shadowed.is_empty() {
             // 仅观察到被代表/被遮蔽文件时也要把遮蔽记录并入活动 epoch，
@@ -10321,6 +10410,7 @@ impl AiosDBManager {
         dependency_identities: Vec<(String, u32, String, PathBuf)>,
         precomputed_fingerprints: HashMap<PathBuf, String>,
         merge_into_active: bool,
+        mut skip_lift_meta_dbnums: Vec<u32>,
     ) {
         use crate::data_interface::batch_queue::Enqueued;
         use crate::data_interface::batch_scheduler::BatchScheduler;
@@ -10408,7 +10498,12 @@ impl AiosDBManager {
                 found.file_latest_sesno,
             ) {
                 Some(parked) => {
-                    phase_blockers.push(park_blocker_before_enqueue(origin, found, &parked));
+                    let blocker = park_blocker_before_enqueue(origin, found, &parked);
+                    if found.phase == crate::data_interface::initialization_phase::DataPhase::Meta {
+                        skip_lift_meta_dbnums.push(found.dbnum);
+                    } else {
+                        phase_blockers.push(blocker);
+                    }
                     false
                 }
                 None => true,
@@ -10447,6 +10542,18 @@ impl AiosDBManager {
             }
             true
         });
+        skip_lift_meta_dbnums.sort_unstable();
+        skip_lift_meta_dbnums.dedup();
+        let lift_skipped_meta_blockers = |epoch: u64| {
+            for &dbnum in &skip_lift_meta_dbnums {
+                let lifted = coordinator.lift_scoped_blockers(epoch, dbnum);
+                if lifted > 0 {
+                    sweep_log::note(format!(
+                        "[{origin}] dbnum={dbnum} 已跳过、恢复最新或 park，从活动 epoch={epoch} 摘除 {lifted} 条滞留 Meta 阻断"
+                    ));
+                }
+            }
+        };
         if let Some(running) = running_queue_row(&active_rows) {
             // T-O-2（2026-10-27）：有行在跑时不换 epoch、不换 CATA 依赖清单——换 epoch 会让运行中任务的
             // `job.epoch_id` 与当前 epoch 不等，它的 `mark_failed` 从此被静默忽略；换清单会改变它读到的闭包。
@@ -10516,6 +10623,7 @@ impl AiosDBManager {
                     ));
                 }
             }
+            lift_skipped_meta_blockers(active_epoch);
             // 有行标成了「启动必做」：清单要是整份挂着（startup_autorun = false），拨到运行，Meta 相才过得了阶段闸。
             if startup_marked || scheduler.has_queued_startup_room() {
                 coordinator.arm();
@@ -10558,6 +10666,7 @@ impl AiosDBManager {
                      {added_shadowed} 条遮蔽（别的库的账不动）"
                 ));
             }
+            lift_skipped_meta_blockers(active_epoch);
             active_epoch
         } else {
             let epoch_id = coordinator.begin_discovery();

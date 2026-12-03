@@ -291,13 +291,13 @@ describe('必备数据（ADR-110）：纯函数判定与问题条口径', () => 
     });
     expect(ep.map((p) =>
       [p.key, p.sev, p.text, p.sub, p.act?.label || '', p.act?.kind || '', p.act?.view || ''].join('|')).join(' ## '))
-      .toBe('essential|bad|必备数据没有全部入库 · DICT 5100：入库失败 3 次，已停止自动重试：文件被占用|17 个库里到了 16 个。修好原因后到「项目管理」页点重新初始化，或重启后端|去项目管理|view|project');
+      .toBe('essential|warn|必备数据部分入库失败（已跳过） · DICT 5100：入库失败 3 次，已停止自动重试：文件被占用|17 个库里到了 16 个。已记录到后端日志（logs/batch-failures-*.jsonl），不影响后续部署。修好原因后到「项目管理」页点重新初始化，或重启后端|去项目管理|view|project');
   });
 
   it('问题条 必备数据没入库又另有降级项：两条都列，红的在前；后端没给原因就照实说', () => {
     const ep = essProblems({ status: 'degraded', degraded_sections: ['dbnum_consistency'], essential_verdict: 'failed', essential_reason: '' });
     expect(ep.map((p) => `${p.key}:${p.text}:${p.sub}`).join(' ## '))
-      .toBe('essential:必备数据没有全部入库 · 后端没有给出原因:修好原因后到「项目管理」页点重新初始化，或重启后端 ## degraded:后端降级 · dbnum_consistency:降级项：dbnum_consistency');
+      .toBe('essential:必备数据部分入库失败（已跳过） · 后端没有给出原因:已记录到后端日志（logs/batch-failures-*.jsonl），不影响后续部署。修好原因后到「项目管理」页点重新初始化，或重启后端 ## degraded:后端降级 · dbnum_consistency:降级项：dbnum_consistency');
   });
 
   it('问题条 必备数据还在入库、已入库、老后端不报、不入库的形态：都不列', () => {
@@ -321,6 +321,6 @@ describe('必备数据（ADR-110）：纯函数判定与问题条口径', () => 
       essLine({ essential_verdict: '' }),
       essLine({ essential_verdict: 'off' }),
       essLine(null)
-    ].join(' | ')).toBe('ok:必备数据已入库（17 个库） | busy:必备数据入库中 3/17 | bad:必备数据没入库（17 个库里到了 16 个） | ok:必备数据已入库 | busy:必备数据入库中 | bad:必备数据没入库 | null | null | null | null');
+    ].join(' | ')).toBe('ok:必备数据已入库（17 个库） | busy:必备数据入库中 3/17 | warn:部分必备数据已跳过（17 个库里到了 16 个） | ok:必备数据已入库 | busy:必备数据入库中 | warn:部分必备数据已跳过 | null | null | null | null');
   });
 });

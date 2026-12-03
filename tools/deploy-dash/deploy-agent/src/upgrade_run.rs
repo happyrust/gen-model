@@ -779,15 +779,27 @@ fn check_services(p: &Plan, env: &dyn Env, expect_running: bool) -> Check {
     let deadline = Instant::now() + Duration::from_secs(p.check_secs.max(1) as u64);
     let mut last_why = String::new();
     let mut stable = 0;
+    let mut logged_essential_skip = false;
     loop {
         if let Some(s) = env.snapshot() {
             let bad: Vec<String> = s.services.iter().filter(|sv| sv.enabled && sv.state != proto::SvcState::Ok).map(|sv| format!("{}（{:?}）", sv.svc.title(), sv.state)).collect();
             let backend = s.backend.as_ref();
-            let backend_ok = backend.map(|b| b.status == "ok").unwrap_or(false);
-            let storage_ok = backend.map(|b| b.storage_caught_up).unwrap_or(true);
             let essential_loading = backend.is_some_and(|b| b.essential_loading());
             let essential_failed = backend.is_some_and(|b| b.essential_failed());
-            if bad.is_empty() && backend_ok && storage_ok && !essential_loading && !essential_failed {
+            let only_essential_degraded = essential_failed
+                && backend.is_some_and(|b| {
+                    b.status == "degraded"
+                        && b.degraded_sections.is_empty()
+                        && (b.mdb_closure_status.is_empty() || b.mdb_closure_status == "ok")
+                });
+            let backend_ok = backend.is_some_and(|b| b.status == "ok" || only_essential_degraded);
+            let storage_ok = backend.map(|b| b.storage_caught_up).unwrap_or(true);
+            if essential_failed && !logged_essential_skip {
+                let reason = backend.map(|b| b.essential_reason.as_str()).filter(|r| !r.is_empty()).unwrap_or("后端没有给出原因");
+                env.line(&format!("⚠ 必备数据部分入库失败（已跳过并记录日志，不阻断部署）：{reason}"));
+                logged_essential_skip = true;
+            }
+            if bad.is_empty() && backend_ok && storage_ok && !essential_loading {
                 stable += 1;
                 if stable >= 2 {
                     return Check::Ok;
@@ -796,9 +808,6 @@ fn check_services(p: &Plan, env: &dyn Env, expect_running: bool) -> Check {
                 stable = 0;
                 last_why = if !bad.is_empty() {
                     format!("{} 没起来", bad.join("、"))
-                } else if essential_failed {
-                    let reason = backend.map(|b| b.essential_reason.as_str()).filter(|r| !r.is_empty()).unwrap_or("后端没有给出原因");
-                    format!("必备数据（SYST 等）没有全部入库：{reason}")
                 } else if essential_loading {
                     "必备数据（SYST 等）还在入库，没等到结论".into()
                 } else if !backend_ok {
@@ -1629,16 +1638,16 @@ mod tests {
         }
         assert!(*env.asked.borrow() > 2, "是等到时限的，不是一问就回");
 
-        // 没有全部入库：不算过，原因用后端给的那一句（比「后端自报健康是 degraded」有用）。
+        // 没有全部入库：跳过并记录日志，不阻断部署（即便老后端因此标成 degraded 也不回退）；如果另有别的降级项仍不放过。
         let failed = essential(snap(healthy(), "degraded", true, 5), "failed", "DICT 5100：入库失败 3 次，已停止自动重试：文件被占用");
-        match check_services(&p, &SeqEnv::new(vec![failed]), true) {
-            Check::Unhealthy(why) => assert!(why.contains("没有全部入库") && why.contains("DICT 5100") && !why.contains("degraded"), "{why}"),
-            other => panic!("没入库不该算过: {other:?}"),
-        }
-        // 健康状态写着 ok 也一样：结论是没入库就不算过；后端没给原因时如实说没给。
-        match check_services(&p, &SeqEnv::new(vec![essential(ok(), "failed", "")]), true) {
-            Check::Unhealthy(why) => assert!(why.contains("没有全部入库") && why.contains("后端没有给出原因"), "{why}"),
-            other => panic!("没入库不该算过: {other:?}"),
+        assert_eq!(check_services(&p, &SeqEnv::new(vec![failed]), true), Check::Ok);
+        assert_eq!(check_services(&p, &SeqEnv::new(vec![essential(ok(), "failed", "")]), true), Check::Ok);
+
+        let mut other_degraded = essential(snap(healthy(), "degraded", true, 5), "failed", "DICT 5100：文件被占用");
+        other_degraded.backend.as_mut().unwrap().degraded_sections.push("dbnum_consistency".into());
+        match check_services(&p, &SeqEnv::new(vec![other_degraded]), true) {
+            Check::Unhealthy(why) => assert!(why.contains("degraded"), "{why}"),
+            other => panic!("另有别的降级项时仍不应通过: {other:?}"),
         }
 
         // 老后端不报这一格、读透形态报 off：照原来的判，两份 ok 就过。

@@ -794,7 +794,21 @@ impl InitializationCoordinator {
             .retain(|blocker| !(blocker.dbnum_scoped && blocker.dbnum == Some(dbnum)));
         let lifted = before - state.blockers.len();
         if lifted > 0 {
-            Self::recompute_barrier(&mut state);
+            let current_is_blocked = Self::recompute_barrier(&mut state);
+            if current_is_blocked {
+                state.status = InitializationStatus::Blocked;
+            } else if state.data_ready {
+                if matches!(
+                    state.status,
+                    InitializationStatus::Running
+                        | InitializationStatus::AwaitingTrigger
+                        | InitializationStatus::Blocked
+                ) {
+                    state.status = InitializationStatus::DataReady;
+                }
+            } else if state.status == InitializationStatus::Blocked {
+                state.status = InitializationStatus::Running;
+            }
         }
         lifted
     }
@@ -2421,5 +2435,50 @@ mod tests {
                 "CATA:7002:AvevaCatalogue:C:/x/acp7002_0001".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn lifting_a_parked_meta_blocker_allows_design_and_data_ready_to_proceed() {
+        let coordinator = coordinator();
+        let epoch = coordinator.begin_discovery();
+        coordinator.install_manifest(
+            epoch,
+            [DataPhase::Design],
+            false,
+            [PhaseBlocker::new(DataPhase::Meta, "dbnum=6891 上一次入库失败，等自动重试").scoped_to(6891)],
+        );
+        assert!(
+            !coordinator.allows_dbnum(DataPhase::Design, epoch, Some(8000)),
+            "Meta 退避阻断还在时 Design 不能出队"
+        );
+        assert!(!coordinator.data_ready());
+
+        assert_eq!(coordinator.lift_scoped_blockers(epoch, 6891), 1);
+        assert!(
+            coordinator.allows_dbnum(DataPhase::Design, epoch, Some(8000)),
+            "摘掉停跑 Meta 阻断后 Design 照常出队"
+        );
+
+        coordinator.reconcile_pending(epoch, std::iter::empty());
+        assert!(coordinator.data_ready(), "所有排期行完成后 data_ready 应为 true");
+    }
+
+    #[test]
+    fn lifting_last_meta_blocker_transitions_status_to_data_ready() {
+        let coordinator = coordinator();
+        let epoch = coordinator.begin_discovery();
+        coordinator.install_manifest(
+            epoch,
+            std::iter::empty(),
+            false,
+            [PhaseBlocker::new(DataPhase::Meta, "dbnum=5100 必备数据读取失败").scoped_to(5100)],
+        );
+        assert!(!coordinator.data_ready());
+        assert_eq!(coordinator.snapshot().status, "running");
+
+        assert_eq!(coordinator.lift_scoped_blockers(epoch, 5100), 1);
+        let snap = coordinator.snapshot();
+        assert!(snap.data_ready, "摘除最后一个 Meta 阻断且无排队任务时 data_ready 应为 true");
+        assert_eq!(snap.status, "data_ready", "无待办行时应推进到 data_ready 状态");
     }
 }

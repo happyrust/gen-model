@@ -38,6 +38,22 @@ pub fn render_root_clear(root: RefNo) -> String {
     )
 }
 
+/// 批量清掉多根名下的 `model_line` 旧行：单根与无根保持原有渲染，多根合并为一次 `WHERE root IN [...]`。
+pub fn render_roots_clear(roots: &[RefNo]) -> String {
+    match roots {
+        [] => String::new(),
+        [root] => render_root_clear(*root),
+        many => {
+            let root_keys = many
+                .iter()
+                .map(|root| format!("pe:⟨{}⟩", refno_key(*root)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("DELETE (SELECT VALUE id FROM {TABLE} WHERE root IN [{root_keys}]);\n")
+        }
+    }
+}
+
 /// 清掉整个库名下的 `model_line` 行。
 pub fn render_dbnum_clear(dbnum: u32) -> String {
     format!("DELETE (SELECT VALUE id FROM {TABLE} WHERE dbnum = {dbnum});\n")

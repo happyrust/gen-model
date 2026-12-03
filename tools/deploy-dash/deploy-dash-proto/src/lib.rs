@@ -87,6 +87,8 @@ pub mod paths {
     pub const PROJECT: &str = "/v1/project";
     /// `?dbnum=<库号>&noun=&q=&start=&limit=`；免令牌模式也要令牌。
     pub const PROJECT_ELEMENTS: &str = "/v1/project/elements";
+    /// `?dbnum=<库号>&extent=&page=&offset=&length=&reason=`：失败/异常数据库二进制 Hex 诊断（免令牌模式也要令牌）。
+    pub const DB_HEX: &str = "/v1/db-hex";
     /// `?dbnum=<库号>&a=&b=&from=&refno=&category=&unchanged=&rows=&limit=&cursor=`：名称口径（gen-model ADR-098）。
     pub const NAME_DIFF: &str = "/v1/name-diff";
     pub const CONFIG: &str = "/v1/config";

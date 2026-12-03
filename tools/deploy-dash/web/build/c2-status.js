@@ -299,9 +299,9 @@ function deriveProblems(st, trend, live) {
   }
   if (essFailed) {
     const c = bh.essential_counts;
-    out.push({ rank: 4, sev: 'bad', key: 'essential', svc: 'backend', why: bh.essential_reason || '后端没有给出原因',
-      text: `必备数据没有全部入库 · ${bh.essential_reason || '后端没有给出原因'}`,
-      sub: (c && c.total > 0 ? `${c.total} 个库里到了 ${c.reached} 个。` : '') + '修好原因后到「项目管理」页点重新初始化，或重启后端',
+    out.push({ rank: 4, sev: 'warn', key: 'essential', svc: 'backend', why: bh.essential_reason || '后端没有给出原因',
+      text: `必备数据部分入库失败（已跳过） · ${bh.essential_reason || '后端没有给出原因'}`,
+      sub: (c && c.total > 0 ? `${c.total} 个库里到了 ${c.reached} 个。` : '') + '已记录到后端日志（logs/batch-failures-*.jsonl），不影响后续部署。修好原因后到「项目管理」页点重新初始化，或重启后端',
       act: { label: '去项目管理', run: () => switchView('project') } });
   }
   if (be && be.state === 'ok' && bh && bh.room_status === 'blocked') {
@@ -350,7 +350,7 @@ function deriveOverall(st, problems) {
   if ((job && ['down', 'stop'].includes(job.kind)) || /(^|\W)down(\W|$)/.test(lockCmd)) return { key: 'stopping', word: '停止中', icon: '', tone: 'busy', count };
   if (!en.some(hasProc)) return { key: 'stopped', word: '已停止', icon: 'square', tone: 'off', count };
   const red = problems.some(p => p.sev === 'bad');
-  const degraded = problems.some(p => p.key === 'degraded' || p.key === 'room-degraded');
+  const degraded = problems.some(p => p.key === 'degraded' || p.key === 'room-degraded' || p.key === 'essential');
   if (en.length && okN === en.length && !degraded && !red) return { key: 'ok', word: '全部正常', icon: 'check', tone: 'ok', count };
   return { key: 'partial', word: '部分异常', icon: red ? 'x' : 'alert', tone: red ? 'bad' : 'warn', count };
 }
@@ -1091,7 +1091,7 @@ function essentialLine(bh) {
   const c = bh.essential_counts, n = !!(c && c.total > 0);
   if (v === 'ready') return { tone: 'ok', text: n ? `必备数据已入库（${c.total} 个库）` : '必备数据已入库' };
   if (v === 'loading') return { tone: 'busy', text: n ? `必备数据入库中 ${c.reached}/${c.total}` : '必备数据入库中' };
-  if (v === 'failed') return { tone: 'bad', text: n ? `必备数据没入库（${c.total} 个库里到了 ${c.reached} 个）` : '必备数据没入库' };
+  if (v === 'failed') return { tone: 'warn', text: n ? `部分必备数据已跳过（${c.total} 个库里到了 ${c.reached} 个）` : '部分必备数据已跳过' };
   return null;
 }
 function svcStateCell(s, ctx, busyWord) {
@@ -1107,9 +1107,9 @@ function svcStateCell(s, ctx, busyWord) {
   else if (busyWord) inner = `<span class="spin"></span>${busyWord}`;
   else if (s.enabled === false || s.state === 'disabled') inner = '<span class="st-pill dis">未启用</span>';
   else if (s.state === 'ok' && essBad) {
-    // 没全部入库：标红，原因写在旁边（太长只留开头，全文在悬停提示里）。
+    // 没全部入库（已跳过）：标黄警告，原因写在旁边（太长只留开头，全文在悬停提示里）。
     const why = String(essBad.why || '');
-    inner = `<span class="st-pill bad">${icon('x')}必备数据没入库</span><span class="st-why">${esc(why.length > 36 ? why.slice(0, 36) + '…' : why)}</span>`;
+    inner = `<span class="st-pill warn">${icon('alert')}必备数据部分跳过</span><span class="st-why">${esc(why.length > 36 ? why.slice(0, 36) + '…' : why)}</span>`;
     tipParts.push(essBad.text);
     if (essBad.sub) tipParts.push(essBad.sub);
   }

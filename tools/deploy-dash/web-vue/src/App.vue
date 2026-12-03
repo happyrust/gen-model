@@ -21,6 +21,7 @@ import ServerConnectModal from './modals/ServerConnectModal.vue';
 import ShareSitesModal from './modals/ShareSitesModal.vue';
 import TokenLoginModal from './modals/TokenLoginModal.vue';
 import UpgradeModal from './modals/UpgradeModal.vue';
+import BinaryHexModal from './modals/BinaryHexModal.vue';
 import { bootApp } from './stores/boot';
 import { useStatusStore } from './stores/statusStore';
 import CollabView from './views/collab/CollabView.vue';
@@ -74,6 +75,7 @@ onMounted(bootApp);
   <ImportExcelModal />
   <CopyFromSiteModal />
   <ChangelogModal />
+  <BinaryHexModal />
   <ConfirmModal />
   <AppTooltip />
   <AppPopover />

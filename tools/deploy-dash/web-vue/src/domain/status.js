@@ -81,7 +81,7 @@ export function deriveOverall(st, problems) {
   if ((job && ['down', 'stop'].includes(job.kind)) || /(^|\W)down(\W|$)/.test(lockCmd)) return { key: 'stopping', word: '停止中', icon: '', tone: 'busy', count };
   if (!en.some(hasProc)) return { key: 'stopped', word: '已停止', icon: 'square', tone: 'off', count };
   const red = problems.some(p => p.sev === 'bad');
-  const degraded = problems.some(p => p.key === 'degraded' || p.key === 'room-degraded');
+  const degraded = problems.some(p => p.key === 'degraded' || p.key === 'room-degraded' || p.key === 'essential');
   if (en.length && okN === en.length && !degraded && !red) return { key: 'ok', word: '全部正常', icon: 'check', tone: 'ok', count };
   return { key: 'partial', word: '部分异常', icon: red ? 'x' : 'alert', tone: red ? 'bad' : 'warn', count };
 }
@@ -319,7 +319,7 @@ export function essentialLine(bh) {
   const c = bh.essential_counts, n = !!(c && c.total > 0);
   if (v === 'ready') return { tone: 'ok', text: n ? `必备数据已入库（${c.total} 个库）` : '必备数据已入库' };
   if (v === 'loading') return { tone: 'busy', text: n ? `必备数据入库中 ${c.reached}/${c.total}` : '必备数据入库中' };
-  if (v === 'failed') return { tone: 'bad', text: n ? `必备数据没入库（${c.total} 个库里到了 ${c.reached} 个）` : '必备数据没入库' };
+  if (v === 'failed') return { tone: 'warn', text: n ? `部分必备数据已跳过（${c.total} 个库里到了 ${c.reached} 个）` : '部分必备数据已跳过' };
   return null;
 }
 
@@ -730,9 +730,9 @@ export function deriveProblems(st, trend, live, ctx) {
   }
   if (essFailed) {
     const cnt = bh.essential_counts;
-    out.push({ rank: 4, sev: 'bad', key: 'essential', svc: 'backend', why: bh.essential_reason || '后端没有给出原因',
-      text: `必备数据没有全部入库 · ${bh.essential_reason || '后端没有给出原因'}`,
-      sub: (cnt && cnt.total > 0 ? `${cnt.total} 个库里到了 ${cnt.reached} 个。` : '') + '修好原因后到「项目管理」页点重新初始化，或重启后端',
+    out.push({ rank: 4, sev: 'warn', key: 'essential', svc: 'backend', why: bh.essential_reason || '后端没有给出原因',
+      text: `必备数据部分入库失败（已跳过） · ${bh.essential_reason || '后端没有给出原因'}`,
+      sub: (cnt && cnt.total > 0 ? `${cnt.total} 个库里到了 ${cnt.reached} 个。` : '') + '已记录到后端日志（logs/batch-failures-*.jsonl），不影响后续部署。修好原因后到「项目管理」页点重新初始化，或重启后端',
       act: { label: '去项目管理', kind: 'view', view: 'project' } });
   }
   if (be && be.state === 'ok' && bh && bh.room_status === 'blocked') {
