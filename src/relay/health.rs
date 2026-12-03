@@ -401,6 +401,7 @@ mod tests {
     /// relay-sim-regions R6：ConnAck 后几秒内就断、连续三次 → 冲突簿记 mqtt_flapping；隔很久才断的不算。
     #[test]
     fn repeated_connect_then_drop_is_reported_as_flapping() {
+        let _guard = super::super::conflicts::test_lock();
         let clock = clock_at(5_000);
         let handle = ConnCellHandle::new_not_running_labeled("publisher", "unit-health-flap");
         handle.reset_for_activation(clock.now_utc());

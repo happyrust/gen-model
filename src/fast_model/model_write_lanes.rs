@@ -98,6 +98,17 @@ impl WriteLanes {
         run_on(&self.connections, statements, context).await
     }
 
+    /// [`Self::run_all`] 的带回包版：按语句输入下标保序交回最后一次重试成功后的 [`surrealdb::Response`]。
+    /// 写冲突重发时可能只保留最终状态的回包，调用方须只从回包读取状态派生结果，勿依赖 `RETURN BEFORE` 增量。
+    pub(crate) async fn run_all_returning(
+        &self,
+        statements: Vec<String>,
+        context: &'static str,
+    ) -> anyhow::Result<Vec<surrealdb::Response>> {
+        let _batch = self.batch.lock().await;
+        run_on_returning(&self.connections, statements, context).await
+    }
+
     /// 一批只读语句最多几句（[`READ_ROUNDS_PER_BATCH`] 轮，一轮每条写道一句）。
     pub(crate) fn read_batch_len(&self) -> usize {
         self.width().max(1) * READ_ROUNDS_PER_BATCH
@@ -188,6 +199,69 @@ pub(crate) async fn run_on(
         }
     }
     first.map_or(Ok(()), Err)
+}
+
+/// [`WriteLanes::run_all_returning`] 的本体：按输入语句顺序返回最后一次重试成功后的 [`surrealdb::Response`]（要求状态派生读法）。
+pub(crate) async fn run_on_returning(
+    connections: &[Surreal<Any>],
+    statements: Vec<String>,
+    context: &'static str,
+) -> anyhow::Result<Vec<surrealdb::Response>> {
+    if statements.is_empty() {
+        return Ok(Vec::new());
+    }
+    anyhow::ensure!(!connections.is_empty(), "{context}: 没有写道可用");
+    let count = statements.len();
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let results: StdMutex<Vec<Option<surrealdb::Response>>> =
+        StdMutex::new((0..count).map(|_| None).collect());
+    let mut lanes = Vec::with_capacity(connections.len().min(count));
+    for db in connections.iter().take(count) {
+        let (next, failed, statements, results) = (&next, &failed, &statements, &results);
+        lanes.push(async move {
+            while !failed.load(Ordering::Relaxed) {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                let Some(sql) = statements.get(idx) else {
+                    break;
+                };
+                match crate::surreal_retry::execute_surreal_checked_returning_on(db, sql, context)
+                    .await
+                {
+                    Ok(response) => {
+                        let mut guard = results
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard[idx] = Some(response);
+                    }
+                    Err(error) => {
+                        failed.store(true, Ordering::Relaxed);
+                        return Err(error);
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+    let mut first = None;
+    for result in futures::future::join_all(lanes).await {
+        if let Err(error) = result {
+            first.get_or_insert(error);
+        }
+    }
+    if let Some(error) = first {
+        return Err(error);
+    }
+    let slots = results
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    slots
+        .into_iter()
+        .enumerate()
+        .map(|(idx, slot)| {
+            slot.ok_or_else(|| anyhow::anyhow!("{context}: 语句 #{idx} 未产出回应"))
+        })
+        .collect()
 }
 
 /// 持久层是不是外部那台库。进程启动后读一次（介质在运行中不会变）。
@@ -394,6 +468,39 @@ mod tests {
             .expect_err("第二句失败");
         assert!(format!("{error:#}").contains("lane boom"), "{error:#}");
         assert_eq!(ids(&db).await, vec![1], "失败之后的语句没有发");
+    }
+
+    #[tokio::test]
+    async fn run_on_returning_preserves_statement_order_and_stops_on_error() {
+        let db = mem_db().await;
+        let lanes = [db.clone(), db.clone(), db.clone()];
+        let statements = (0..12)
+            .map(|n| format!("CREATE lane_row SET n = {n}; RETURN {n};"))
+            .collect::<Vec<_>>();
+        let responses = run_on_returning(&lanes, statements, "lanes returning test")
+            .await
+            .unwrap();
+        let values = responses
+            .into_iter()
+            .map(|mut resp| resp.take::<Option<i64>>(1).unwrap().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(values, (0..12).collect::<Vec<_>>());
+        assert_eq!(ids(&db).await, (0..12).collect::<Vec<_>>());
+
+        assert!(
+            run_on_returning(&[], Vec::new(), "lanes returning test")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let error = run_on_returning(
+            std::slice::from_ref(&db),
+            vec!["RETURN 1;".to_owned(), "THROW 'ret boom';".to_owned()],
+            "lanes returning test",
+        )
+        .await
+        .expect_err("第二句失败");
+        assert!(format!("{error:#}").contains("ret boom"), "{error:#}");
     }
 
     /// 一批只读语句分到几条写道上：回应按语句的顺序交回，语句比写道少也读得完，空批不碰库；

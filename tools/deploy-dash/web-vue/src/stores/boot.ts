@@ -8,6 +8,7 @@ import { useDbnumsStore } from './dbnumsStore';
 import { useFleetStore, type ParsedShare } from './fleetStore';
 import { useJobsStore } from './jobsStore';
 import { useLogStore } from './logStore';
+import { useMetaRulesStore } from './metaRulesStore';
 import { useNameDiffStore } from './nameDiffStore';
 import { useProjectStore } from './projectStore';
 import { useRoomsStore } from './roomsStore';
@@ -70,6 +71,7 @@ export function bootApp(): void {
   const rooms = useRoomsStore();
   const config = useConfigStore();
   const data = useDataStore();
+  const metaRules = useMetaRulesStore();
   const project = useProjectStore();
   const names = useNameDiffStore();
   const ruleCheck = useRuleCheckStore();
@@ -86,6 +88,7 @@ export function bootApp(): void {
   fleet.onTargetSwitch({ resetForTarget: project.resetForTarget });
   fleet.onTargetSwitch({ resetForTarget: names.resetForTarget });
   fleet.onTargetSwitch({ resetForTarget: data.resetForTarget });
+  fleet.onTargetSwitch({ resetForTarget: metaRules.resetForTarget });
   fleet.onTargetSwitch({ resetForTarget: ruleCheck.resetForTarget });
   fleet.onTargetSwitch({ afterSwitch: () => { void fleet.loadAgentInfo(); } });
   fleet.onTargetSwitch({ afterSwitch: config.afterSwitch });
@@ -95,6 +98,7 @@ export function bootApp(): void {
   fleet.onTargetSwitch({ afterSwitch: project.afterSwitch });
   fleet.onTargetSwitch({ afterSwitch: jobs.afterSwitch });
   fleet.onTargetSwitch({ afterSwitch: data.afterSwitch });
+  fleet.onTargetSwitch({ afterSwitch: metaRules.afterSwitch });
   // 从列表里移除一台服务器：它的升级密钥、升级状态和历史丢掉，版本对比选的正是它就清掉，再重新对比
   fleet.onServerRemoved({ forget: upgrade.forgetServer, afterListChange: () => { void upgrade.loadPeerServerVersions(true); } });
   // 连接、导入服务器以后：对比服务器存好了就改选它；编辑时改了地址，升级密钥跟着挪过去；导入了就重新对比（读不到要说）；
@@ -120,6 +124,7 @@ export function bootApp(): void {
   ui.onEnterView('project', project.enter);
   ui.onEnterView('config', () => { void config.loadConfig(); });
   ui.onEnterView('data', data.enter);
+  ui.onEnterView('meta-rules', metaRules.enter);
   ui.onEnterView('rule-check', ruleCheck.enter);
   ui.onGotoConfigGroup(config.gotoConfigGroup);
   ui.onEnterView('overview', () => {

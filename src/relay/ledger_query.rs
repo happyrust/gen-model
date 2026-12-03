@@ -356,11 +356,6 @@ fn budget_busy_handler(_count: i32) -> bool {
     elapsed <= budget
 }
 
-/// 按 [`ledger::resolve_db_path`] 打开（与写侧、文件索引同一个 `relay.sqlite`）。
-pub fn open_default() -> Result<LedgerDb, QueryError> {
-    open(&ledger::resolve_db_path())
-}
-
 /// 只读打开遇到库锁时的等待策略（R1.5、R1.11）。
 #[derive(Debug, Clone, Copy)]
 pub enum BusyPolicy {

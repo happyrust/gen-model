@@ -121,6 +121,9 @@ pub(crate) struct ServerSlot {
     pub(crate) gen_checked: bool,
     pub(crate) generating: Vec<u32>,
     pub(crate) preview: Option<Vec<(u32, u32)>>,
+    pub(crate) rs_users: RsForwardUsersRead,
+    pub(crate) rs_users_loaded: bool,
+    pub(crate) rs_last_state: Option<SvcState>,
 }
 
 /// 服务器抽屉里表单那一半的状态（行来自 `FleetState::drawer_rows`）。
@@ -186,6 +189,12 @@ pub struct DashApp {
     /// 正在生成的库（最近一次「生成」点名的）。
     pub(crate) generating: Vec<u32>,
     pub(crate) preview: Option<Vec<(u32, u32)>>,
+    pub(crate) rs_users: RsForwardUsersRead,
+    pub(crate) rs_users_loaded: bool,
+    pub(crate) rs_last_state: Option<SvcState>,
+    pub(crate) rs_forward_user: String,
+    pub(crate) rs_forward_major: String,
+    pub(crate) rs_forward_role: String,
     pub(crate) sheet: Option<SheetKind>,
     pub(crate) dark: bool,
     pub(crate) dropped: Arc<AtomicU64>,
@@ -417,6 +426,9 @@ impl DashApp {
         if dark {
             Theme::change(ThemeMode::Dark, Some(window), cx);
         }
+        let rs_forward_user = panel.value.rs_forward_user.clone().unwrap_or_default();
+        let rs_forward_major = panel.value.rs_forward_major.clone().filter(|m| RS_FORWARD_MAJORS.iter().any(|(code, _)| code == m)).unwrap_or_else(|| "GY".to_string());
+        let rs_forward_role = panel.value.rs_forward_role.clone().filter(|r| RS_FORWARD_ROLES.iter().any(|(code, _)| code == r)).unwrap_or_else(|| "设计".to_string());
         let app = Self {
             opts,
             driver: slot.driver,
@@ -439,6 +451,12 @@ impl DashApp {
             allow_degraded_rooms: false,
             generating: slot.generating,
             preview: slot.preview,
+            rs_users: slot.rs_users,
+            rs_users_loaded: slot.rs_users_loaded,
+            rs_last_state: slot.rs_last_state,
+            rs_forward_user,
+            rs_forward_major,
+            rs_forward_role,
             sheet: None,
             dark,
             dropped,
@@ -769,7 +787,24 @@ impl DashApp {
                 UiEvent::Dbnums(rows) => self.dbnums = rows,
                 // 房间清单只在网页的「房间」页显示，桌面窗口版不读也不显示
                 UiEvent::Rooms(_) => {}
+                UiEvent::RsForwardUsers(read) => {
+                    self.rs_users_loaded = true;
+                    self.rs_users = read;
+                }
                 UiEvent::UpdatePreview(rows) => self.preview = Some(rows),
+            }
+        }
+        let rs_svc = self.st.snapshot.as_ref().and_then(|s| s.svc(Svc::RsServer));
+        if let Some(svc) = rs_svc {
+            if svc.enabled && svc.state != SvcState::Disabled {
+                let became_ok = svc.state == SvcState::Ok && self.rs_last_state != Some(SvcState::Ok);
+                self.rs_last_state = Some(svc.state);
+                if svc.state == SvcState::Ok && (became_ok || !self.rs_users_loaded) {
+                    self.rs_users_loaded = true;
+                    self.cmd(Command::ListRsForwardUsers);
+                }
+            } else {
+                self.rs_last_state = None;
             }
         }
         let rs_server = self.st.snapshot.as_ref().and_then(|s| s.svc(Svc::RsServer).map(|x| (x.state, s.urls.rs_server.as_str())));
@@ -786,13 +821,52 @@ impl DashApp {
     fn apply_plant_ui_verdict(&mut self, verdict: PlantUiVerdict, window: &mut Window, cx: &mut Context<Self>) {
         match verdict {
             PlantUiVerdict::Open(url) => {
-                tracing::info!(target: "app", "rs-server 起好了，在浏览器里打开 plant-ui：{url}");
-                cx.open_url(&url);
+                let target = self.rs_server_open_url(&url);
+                tracing::info!(target: "app", "rs-server 起好了，在浏览器里打开 plant-ui：{target}");
+                cx.open_url(&target);
             }
             PlantUiVerdict::Skip(why) => {
                 self.push_notice(NoticeKind::Info, "plant-ui 没有自动打开".into(), why.into(), window, cx);
             }
         }
+    }
+
+    pub(crate) fn selected_rs_forward_user(&self) -> Option<&RsForwardUser> {
+        if self.rs_forward_user.is_empty() {
+            return None;
+        }
+        self.rs_users.users.iter().find(|u| u.code == self.rs_forward_user)
+    }
+
+    pub(crate) fn rs_server_open_url(&self, base_url: &str) -> String {
+        build_rs_forward_url(base_url, self.selected_rs_forward_user(), &self.rs_forward_major, &self.rs_forward_role)
+    }
+
+    pub(crate) fn set_rs_forward_user(&mut self, code: String, cx: &mut Context<Self>) {
+        self.rs_forward_user = code.clone();
+        self.panel.rs_forward_user = if code.is_empty() { None } else { Some(code) };
+        self.save_panel();
+        cx.notify();
+    }
+
+    pub(crate) fn set_rs_forward_major(&mut self, major: String, cx: &mut Context<Self>) {
+        self.rs_forward_major = major.clone();
+        self.panel.rs_forward_major = Some(major);
+        self.save_panel();
+        cx.notify();
+    }
+
+    pub(crate) fn set_rs_forward_role(&mut self, role: String, cx: &mut Context<Self>) {
+        self.rs_forward_role = role.clone();
+        self.panel.rs_forward_role = Some(role);
+        self.save_panel();
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_rs_forward_users(&mut self, cx: &mut Context<Self>) {
+        self.rs_users_loaded = true;
+        self.cmd(Command::ListRsForwardUsers);
+        cx.notify();
     }
 
     fn on_job_finished(&mut self, kind: JobKind, code: i32, message: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1172,6 +1246,9 @@ impl DashApp {
             gen_checked: std::mem::replace(&mut self.gen_checked, slot.gen_checked),
             generating: std::mem::replace(&mut self.generating, slot.generating),
             preview: std::mem::replace(&mut self.preview, slot.preview),
+            rs_users: std::mem::replace(&mut self.rs_users, slot.rs_users),
+            rs_users_loaded: std::mem::replace(&mut self.rs_users_loaded, slot.rs_users_loaded),
+            rs_last_state: std::mem::replace(&mut self.rs_last_state, slot.rs_last_state),
         };
         let from = std::mem::replace(&mut self.current, to);
         if from != ServerId::MAX {
@@ -2129,6 +2206,9 @@ fn empty_slot(driver: Box<dyn StackDriver>) -> ServerSlot {
         gen_checked: false,
         generating: Vec::new(),
         preview: None,
+        rs_users: RsForwardUsersRead::default(),
+        rs_users_loaded: false,
+        rs_last_state: None,
     }
 }
 
@@ -2189,6 +2269,10 @@ fn feed_background(slot: &mut ServerSlot, batch: Vec<UiEvent>, now: Instant) {
                 st.doctor = Some(report);
             }
             UiEvent::Dbnums(rows) => slot.dbnums = rows,
+            UiEvent::RsForwardUsers(read) => {
+                slot.rs_users_loaded = true;
+                slot.rs_users = read;
+            }
             UiEvent::UpdatePreview(rows) => slot.preview = Some(rows),
             _ => {}
         }

@@ -474,11 +474,42 @@ describe('组上的操作和操作弹窗', () => {
     expect(page.op.removeRotate + '|' + c.opOkOn()).toBe('true|true');
     await c.opOk();
     await flush();
-    expect(writesOf(OTHER).slice(0, 3)).toEqual(['POST /v1/sites/PLANT-B/collab/stop', 'DELETE /v1/sites/PLANT-B/collab/config', 'DELETE /v1/sites/PLANT-B/collab/group']);
-    expect(writesOf('本机').slice(0, 2)).toEqual(['PUT /v1/collab/group', 'PUT /v1/broker/accounts']);
+    expect(writesOf(OTHER)).toEqual(['POST /v1/sites/PLANT-B/collab/stop', 'DELETE /v1/sites/PLANT-B/collab/config', 'DELETE /v1/sites/PLANT-B/collab/group']);
+    expect(writesOf('本机')).toEqual(['PUT /v1/collab/group', 'PUT /v1/broker/accounts', 'PUT /v1/collab/config', 'POST /v1/collab/activate']);
     const doc = JSON.parse(seen.find((x) => x.who === '本机' && x.path === '/v1/collab/group')!.body);
     expect(doc.group.rev + '|' + doc.group.members.map((m: { location: string }) => m.location).join(',') + '|' + doc.expect_rev).toBe('3|site-a|2');
     expect(toasts[0]).toBe('ok:已移出');
+  });
+  it('移出后轮换密钥绝不把新密钥发给刚移出的成员，也不读取向导残留的草稿计划', async () => {
+    grouped = true;
+    const { c } = setup();
+    const page = fakeDom();
+    await c.refreshFleet();
+    c.bindCollabDom(page.dom);
+    // 先在向导阶段留下一个包含两个成员的旧草稿计划，再进组状态执行移出+轮换
+    await c.onAct('open-wizard', { project: 'scb' });
+    page.st.picks = [KEY_A, KEY_B];
+    page.st.port = '1883';
+    c.onField({ field: 'broker', value: LOCAL });
+    c.next();
+    await flush();
+    await c.onAct('open-status', { project: 'scb' });
+    await flush();
+    seen = [];
+    await c.onAct('remove', { member: KEY_B });
+    await c.opOk();
+    await flush();
+    expect(writesOf(OTHER)).toEqual([
+      'POST /v1/sites/PLANT-B/collab/stop',
+      'DELETE /v1/sites/PLANT-B/collab/config',
+      'DELETE /v1/sites/PLANT-B/collab/group',
+    ]);
+    expect(writesOf('本机')).toEqual([
+      'PUT /v1/collab/group',
+      'PUT /v1/broker/accounts',
+      'PUT /v1/collab/config',
+      'POST /v1/collab/activate',
+    ]);
   });
   it('移出时不勾「移出后轮换」：移完弹一条常驻提示建议轮换，重读列表', async () => {
     const { c, toasts, page } = await toStatus();

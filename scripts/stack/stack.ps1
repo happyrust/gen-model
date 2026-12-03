@@ -39,6 +39,7 @@ param(
     [int]$Level = 2,
     [string]$Node = '',
     [switch]$Force,
+    [switch]$AllSites,
     # 命令后面不带名字的参数（`stack init 7997 8000` 里的库号）和不认识的开关都落在这里。
     [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest
 )
@@ -1863,9 +1864,30 @@ function Test-BackendUsesHdRoomCode($Cfg) {
     return (Test-FileHasAscii $Cfg.Backend.Exe $marker)
 }
 
+function Ensure-RsRulesToken($Cfg) {
+    $guiDir = Join-Path $Cfg.RunDir 'gui'
+    New-Dir $guiDir
+    $tokenFile = Join-Path $guiDir 'rs_rules.token'
+    if (Test-Path -LiteralPath $tokenFile -PathType Leaf) {
+        $existing = [System.IO.File]::ReadAllText($tokenFile, [System.Text.Encoding]::UTF8).Trim()
+        if ($existing) { return $existing }
+    }
+    $bytes = New-Object byte[] 32
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $rng.GetBytes($bytes)
+    } finally {
+        $rng.Dispose()
+    }
+    $token = ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+    [System.IO.File]::WriteAllText($tokenFile, $token, $script:Utf8NoBom)
+    return $token
+}
+
 # rs-server 的运行目录。它的配置、资源、静态目录全按「当前目录」找，而且会把当前目录下的
 # assets\ 和 target\ 整个对外提供——所以给它一个干净的目录，里面只有它要的东西。
 function Initialize-RsServerFiles($Cfg) {
+    [void](Ensure-RsRulesToken $Cfg)
     $work = $Cfg.RsServer.WorkDir
     foreach ($dir in $work, (Join-Path $work 'target'), (Join-Path $work 'assets')) { New-Dir $dir }
     [void](Copy-TreeIfChanged (Join-Path $Cfg.RsServer.TemplateDir 'resource') (Join-Path $work 'resource'))
@@ -2079,6 +2101,7 @@ http {
             proxy_set_header Connection $connection_upgrade;
             proxy_read_timeout 300s;
             proxy_buffering off;
+            client_body_buffer_size 128k;
             client_max_body_size 50m;
         }
 
@@ -2096,7 +2119,7 @@ http {
         gzip_vary on;
         gzip_proxied any;
         gzip_comp_level 6;
-        gzip_types text/plain text/css application/json application/javascript text/xml application/xml application/xml+rss text/javascript application/wasm;
+        gzip_types text/plain text/css application/json application/javascript text/xml application/xml application/xml+rss text/javascript application/wasm application/octet-stream;
         gzip_min_length 1000;
     }
 }
@@ -2255,6 +2278,11 @@ function Get-ServiceSpec($Cfg, [string]$Name, [switch]$WithSecrets) {
         $origins = Get-RsServerCorsOrigins $Cfg
         $set['CORS_ALLOWED_ORIGINS'] = ($origins -join ',')
         $spec.Hidden['CORS_ALLOWED_ORIGINS'] = "允许从这些页面里调它：回环、机器名、本机各个地址 × 后端和前端的端口，共 $($origins.Count) 项；不逐项显示"
+        $spec.SecretNames = @('RS_SERVER_RULES_TOKEN')
+        $spec.Late['RS_SERVER_RULES_TOKEN'] = '元数据规则内部令牌，启动时从 run\gui\rs_rules.token 读取'
+        if ($WithSecrets) {
+            $envTable['RS_SERVER_RULES_TOKEN'] = (Ensure-RsRulesToken $Cfg)
+        }
         foreach ($key in $Cfg.RsServer.Env.Keys) { $set[$key] = $Cfg.RsServer.Env[$key] }
     } elseif ($Name -eq 'frontend' -and $Cfg.Frontend.Kind -eq 'nginx') {
         $spec.Exe = $Cfg.Frontend.Exe
@@ -3037,7 +3065,7 @@ function Show-EssentialData($Cfg, $Ed) {
     if ($Ed.Kind -eq 'absent') { Say "  必备数据：$($Ed.Text)，入口没法核对，跳过这一步。" 'Yellow'; return }
     if ($Ed.Kind -eq 'setup') { Say "  必备数据：$($Ed.Text)，这时候还没有数据可入。"; return }
     Say ''
-    if ($Ed.Kind -eq 'failed') { Say '✗ 必备数据（SYST 等）没有全部入库。' 'Red' }
+    if ($Ed.Kind -eq 'failed') { Say '⚠ 必备数据（SYST 等）有部分库入库失败，已跳过并记录日志，不阻断后续部署。' 'Yellow' }
     elseif ($Ed.Kind -eq 'loading') { Say "✗ 必备数据（SYST 等）还在入库，等了 $($Ed.WaitedSec) 秒没有等到结论。" 'Red' }
     else { Say '✗ 必备数据（SYST 等）有没有入库，问不到。' 'Red' }
     Say "  查的是：GET $(Get-BackendUrl $Cfg)/api/v1/health 的 essential_data 一格（后端每次启动都要把这些库入到文件的最新会话）"
@@ -3047,8 +3075,8 @@ function Show-EssentialData($Cfg, $Ed) {
     foreach ($lib in @($open | Select-Object -First 12)) { Say "    · $(Format-EssentialLibrary $lib)" }
     if ($open.Count -gt 12) { Say "    · ……还有 $($open.Count - 12) 个，全部见 stack status -Json 的 essential 一节" }
     if ($Ed.Kind -eq 'failed') {
-        Say '  下一步：照上面的原因修好（库文件被别的程序占着就先放开，文件坏了就换回好的），然后在部署面板的「项目管理」页点' 'Yellow'
-        Say '          「重新初始化」，或者 stack down 再 stack up。其余服务照常开着；要读这些库的功能在入库之前可能不全。' 'Yellow'
+        Say '  完整错误：查看后端日志 logs/batch-failures-*.jsonl 或接口 GET /api/v1/batch-failures。' 'Yellow'
+        Say '  下一步：其余服务与后续部署照常进行；修好原因后可在部署面板的「项目管理」页点「重新初始化」，或者 stack down 再 stack up。' 'Yellow'
     } elseif ($Ed.Kind -eq 'loading') {
         Say '  下一步：它还在入库，没有被打断。过一会儿运行 stack status 或 stack smoke 再看。' 'Yellow'
         Say '          每次都等不到：在 stack.toml 里加一节 [timeouts]，写 essential_sec = 900，让入口多等一会儿。' 'Yellow'
@@ -3060,8 +3088,7 @@ function Show-EssentialData($Cfg, $Ed) {
 # status 的表下面那一行（后端报了这一格才有）。
 function Show-EssentialStatusLine($Ed) {
     $color = 'Green'
-    if ($Ed.Kind -eq 'loading') { $color = 'Yellow' }
-    elseif ($Ed.Kind -eq 'failed') { $color = 'Red' }
+    if ($Ed.Kind -eq 'loading' -or $Ed.Kind -eq 'failed') { $color = 'Yellow' }
     elseif ($Ed.Kind -eq 'off') { $color = 'DarkGray' }
     Say "  必备数据（SYST 等）：$($Ed.Text)" $color
     if ($Ed.Kind -ne 'failed' -and $Ed.Kind -ne 'loading') { return }
@@ -3069,7 +3096,7 @@ function Show-EssentialStatusLine($Ed) {
     $open = @($Ed.Open)
     foreach ($lib in @($open | Select-Object -First 12)) { Say "    · $(Format-EssentialLibrary $lib)" $color }
     if ($open.Count -gt 12) { Say "    · ……还有 $($open.Count - 12) 个，全部见 stack status -Json 的 essential 一节" $color }
-    if ($Ed.Kind -eq 'failed') { Say '    下一步：修好原因后在部署面板的「项目管理」页点「重新初始化」，或者 stack down 再 stack up。' 'Yellow' }
+    if ($Ed.Kind -eq 'failed') { Say '    下一步：完整错误见 logs/batch-failures-*.jsonl（已跳过，不阻断部署）；修好原因后在部署面板「项目管理」页点「重新初始化」，或者 stack down 再 stack up。' 'Yellow' }
 }
 
 # 这些占着端口的进程里，有没有本套记下的那个进程或它真正的子进程（nginx 的监听可能挂在子进程名下）。
@@ -4102,7 +4129,11 @@ function Invoke-Up($Cfg) {
     Show-Urls $Cfg ($pending -notcontains (Get-ServiceTitle 'rs_server'))
     $essentialBad = -not (Test-EssentialDataOk $essential)
     if ($essentialBad) {
-        Say "必备数据（SYST 等）没有全部入库：$($essential.Text)（是哪个库、原因和下一步见上面「必备数据」那一段）。服务都照常开着。" 'Yellow'
+        if ($essential.Kind -eq 'failed') {
+            Say "⚠ 必备数据（SYST 等）有部分库入库失败，已跳过并记录日志，不阻断后续部署：$($essential.Text)（详情见 logs/batch-failures-*.jsonl 与上方「必备数据」一段）。" 'Yellow'
+        } else {
+            Say "必备数据（SYST 等）没有全部入库：$($essential.Text)（是哪个库、原因和下一步见上面「必备数据」那一段）。服务都照常开着。" 'Yellow'
+        }
     }
     if ($pending.Count -gt 0) {
         Say "还没起的：$($pending -join '、')（原因和下一步见上面「先不起」那一段）。其余已经起好，可以照常用。" 'Yellow'
@@ -4115,7 +4146,7 @@ function Invoke-Up($Cfg) {
         Say '下一步：核对库号，或者把它们从 [init] dbnums 里去掉。（因为点名的库没有全部初始化，这次的退出码是 4。）' 'Yellow'
         Stop-Stack "点名的库没有全部初始化：$($skipped -join '、')" 4 -Quiet
     }
-    if ($essentialBad) {
+    if ($essentialBad -and $essential.Kind -ne 'failed') {
         Say '（因为必备数据没有全部入库，这次的退出码是 4；双击「开始」的窗口最后一行会用英文说 not everything is running，指的就是这件事。）' 'Yellow'
         Stop-Stack "必备数据没有全部入库：$($essential.Text)" 4 -Quiet
     }
@@ -4352,6 +4383,203 @@ function Invoke-Down($Cfg, [bool]$OnlyTell, [bool]$ForceBusy = $false) {
     }
     Say "停了 $stopped 个。"
     if ($failed -gt 0) { return 1 }
+    return 0
+}
+
+# 读 <安装根>\sites\sites.toml，返回已登记站点列表（dir、name、root）。
+# 文件不存在返回空数组；格式错、版本不对或 dir 越界 / 重复直接报错（退出码 2）。
+function Read-SitesRegistry([string]$InstallRoot) {
+    $regPath = Join-Path (Join-Path $InstallRoot 'sites') 'sites.toml'
+    if (-not (Test-Path -LiteralPath $regPath -PathType Leaf)) { return @() }
+    $version = $null
+    $entries = New-Object System.Collections.ArrayList
+    $current = $null
+    $inTop = $true
+    $lineNo = 0
+    foreach ($raw in [System.IO.File]::ReadAllLines($regPath, [System.Text.Encoding]::UTF8)) {
+        $lineNo += 1
+        $line = $raw
+        if ($lineNo -eq 1 -and $line.Length -gt 0 -and [int]$line[0] -eq 0xFEFF) { $line = $line.Substring(1) }
+        $line = $line.Trim()
+        if ($line.Length -eq 0 -or $line.StartsWith('#')) { continue }
+        if ($line.StartsWith('[[')) {
+            $m = [regex]::Match($line, '^\[\[\s*([A-Za-z0-9_\-]+)\s*\]\]\s*(#.*)?$')
+            if (-not $m.Success) { Stop-Stack "站点登记表 $regPath 第 $lineNo 行：表数组写法不对「$line」" 2 }
+            $inTop = $false
+            if ($m.Groups[1].Value -eq 'site') {
+                $current = [ordered]@{ Name = ''; Dir = ''; Line = $lineNo }
+                [void]$entries.Add($current)
+            } else {
+                $current = $null
+            }
+            continue
+        }
+        if ($line.StartsWith('[')) {
+            $m = [regex]::Match($line, '^\[\s*([A-Za-z0-9_\-\.]+)\s*\]\s*(#.*)?$')
+            if (-not $m.Success) { Stop-Stack "站点登记表 $regPath 第 $lineNo 行：表头写法不对「$line」" 2 }
+            $inTop = $false
+            $current = $null
+            continue
+        }
+        $m = [regex]::Match($line, '^([A-Za-z0-9_\-]+)\s*=(.*)$')
+        if (-not $m.Success) {
+            Stop-Stack "站点登记表 $regPath 第 $lineNo 行：看不懂「$(Limit-Text $line 60)」" 2
+        }
+        $key = $m.Groups[1].Value
+        $parsed = Read-TomlValue $m.Groups[2].Value $lineNo
+        $rest = $parsed.Rest.Trim()
+        if ($rest.Length -gt 0 -and -not $rest.StartsWith('#')) {
+            Stop-Stack "站点登记表 $regPath 第 $lineNo 行：值后面多出了「$(Limit-Text $rest 60)」" 2
+        }
+        if ($inTop -and $key -eq 'version') {
+            if (-not ($parsed.Value -is [int] -or $parsed.Value -is [long])) {
+                Stop-Stack "站点登记表 $regPath 第 $lineNo 行：version 要写整数" 2
+            }
+            $version = [int]$parsed.Value
+        } elseif ($null -ne $current) {
+            if ($key -eq 'name') {
+                if (-not ($parsed.Value -is [string])) { Stop-Stack "站点登记表 $regPath 第 $lineNo 行：name 要写字符串" 2 }
+                $current.Name = [string]$parsed.Value
+            } elseif ($key -eq 'dir') {
+                if (-not ($parsed.Value -is [string])) { Stop-Stack "站点登记表 $regPath 第 $lineNo 行：dir 要写字符串" 2 }
+                $current.Dir = [string]$parsed.Value
+            }
+        }
+    }
+    if ($null -ne $version -and $version -ne 1) {
+        Stop-Stack "站点登记表 $regPath 格式版本是 $version，本入口只认 version = 1" 2
+    }
+    $sitesBase = [System.IO.Path]::GetFullPath((Join-Path $InstallRoot 'sites'))
+    $seenDirs = @{}
+    $out = New-Object System.Collections.ArrayList
+    foreach ($entry in $entries) {
+        $d = $entry.Dir.Trim()
+        if (-not $d -or $d -eq '.' -or $d -eq '..' -or $d -match '[\\/:\x00-\x1f]') {
+            Stop-Stack "站点登记表 $regPath 第 $($entry.Line) 行：站点目录 dir 不合法「$($entry.Dir)」" 2
+        }
+        $siteDir = [System.IO.Path]::GetFullPath((Join-Path $sitesBase $d))
+        if (-not (Test-UnderPath $siteDir $sitesBase) -or $siteDir.TrimEnd('\') -ieq $sitesBase.TrimEnd('\')) {
+            Stop-Stack "站点登记表 $regPath 第 $($entry.Line) 行：站点目录 dir 超出了 sites 目录「$($entry.Dir)」" 2
+        }
+        $dirKey = $d.ToLowerInvariant()
+        if ($seenDirs.ContainsKey($dirKey)) {
+            Stop-Stack "站点登记表 $regPath 第 $($entry.Line) 行：站点目录 dir 重复「$d」" 2
+        }
+        $seenDirs[$dirKey] = $true
+        $displayName = $entry.Name.Trim()
+        if (-not $displayName) { $displayName = $d }
+        [void]$out.Add([pscustomobject]@{ Name = $displayName; Dir = $d; Root = $siteDir })
+    }
+    return $out.ToArray()
+}
+
+function Get-LocalStopTargets([string]$InstallRoot) {
+    $rootFull = [System.IO.Path]::GetFullPath($InstallRoot)
+    if ($rootFull.Length -gt 3) { $rootFull = $rootFull.TrimEnd('\') }
+    $rootScript = Join-Path $rootFull 'stack.ps1'
+    $targets = New-Object System.Collections.ArrayList
+    $skipped = New-Object System.Collections.ArrayList
+    $registered = @(Read-SitesRegistry $rootFull)
+    $defaultCfg = Join-Path $rootFull 'stack.toml'
+    if (Test-Path -LiteralPath $defaultCfg -PathType Leaf) {
+        [void]$targets.Add([pscustomobject]@{ Name = '默认站点'; Root = $rootFull; Config = $defaultCfg; Script = $rootScript; IsDefault = $true })
+    } elseif ($registered.Count -gt 0) {
+        [void]$skipped.Add("默认站点（$rootFull）：还没有 stack.toml，跳过")
+    }
+    foreach ($site in $registered) {
+        if (-not (Test-Path -LiteralPath $site.Root -PathType Container)) {
+            [void]$skipped.Add("站点「$($site.Name)」（sites\$($site.Dir)）：文件夹不在了，跳过")
+            continue
+        }
+        $siteCfg = Join-Path $site.Root 'stack.toml'
+        if (-not (Test-Path -LiteralPath $siteCfg -PathType Leaf)) {
+            [void]$skipped.Add("站点「$($site.Name)」（sites\$($site.Dir)）：还没有 stack.toml，跳过")
+            continue
+        }
+        $siteScript = Join-Path $site.Root 'stack.ps1'
+        if (-not (Test-Path -LiteralPath $siteScript -PathType Leaf)) { $siteScript = $rootScript }
+        [void]$targets.Add([pscustomobject]@{ Name = $site.Name; Root = $site.Root; Config = $siteCfg; Script = $siteScript; IsDefault = $false })
+    }
+    return @{ Targets = @($targets.ToArray()); Skipped = @($skipped.ToArray()) }
+}
+
+function Invoke-SiteDownProcess($Target, [bool]$OnlyTell, [bool]$ForceBusy) {
+    if (-not (Test-Path -LiteralPath $Target.Script -PathType Leaf)) {
+        Say "  ✗ $($Target.Name)：找不到入口脚本 $($Target.Script)" 'Red'
+        return 1
+    }
+    $hostExe = (Get-Process -Id $PID).Path
+    $parts = @(
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        (Format-CmdArg $Target.Script),
+        'down',
+        '-Config',
+        (Format-CmdArg $Target.Config)
+    )
+    if ($OnlyTell) { $parts += '-WhatIf' }
+    if ($ForceBusy) { $parts += '-Force' }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $hostExe
+    $psi.Arguments = ($parts -join ' ')
+    $psi.WorkingDirectory = $Target.Root
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $false
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $proc.WaitForExit()
+    return [int]$proc.ExitCode
+}
+
+function Invoke-DownAllSites([string]$InstallRoot, [bool]$OnlyTell, [bool]$ForceBusy = $false) {
+    $plan = Get-LocalStopTargets $InstallRoot
+    $targets = @($plan.Targets)
+    $skipped = @($plan.Skipped)
+    foreach ($note in $skipped) { Say "  $note" 'Yellow' }
+    if ($targets.Count -eq 0) {
+        Say '这里还没有已配置的站点（没有 stack.toml，也没有可停的登记站点），没有需要停止的服务。' 'Yellow'
+        return 0
+    }
+    $total = $targets.Count
+    $busySites = New-Object System.Collections.ArrayList
+    $failedSites = New-Object System.Collections.ArrayList
+    $okCount = 0
+    for ($i = 0; $i -lt $total; $i++) {
+        $t = $targets[$i]
+        Say ''
+        Say "──── [$($i + 1)/$total] $($t.Name)（$($t.Root)）────"
+        $rc = [int](Invoke-SiteDownProcess $t $OnlyTell $ForceBusy)
+        if ($rc -eq 0) {
+            $okCount += 1
+        } elseif ($rc -eq 6) {
+            [void]$busySites.Add($t.Name)
+        } else {
+            [void]$failedSites.Add("$($t.Name)（退出码 $rc）")
+        }
+    }
+    Say ''
+    if ($OnlyTell) {
+        if ($failedSites.Count -gt 0) {
+            Say "stack down -AllSites -WhatIf：以下站点检查失败：$($failedSites -join '；')。" 'Red'
+            return 1
+        }
+        Say "stack down -AllSites -WhatIf：已列出 $total 个站点。"
+        return 0
+    }
+    if ($failedSites.Count -gt 0) {
+        Say "以下站点停止时遇到问题：$($failedSites -join '；')。" 'Red'
+    }
+    if ($busySites.Count -gt 0) {
+        Say "以下站点后端正在忙（或接口未应答），暂未停止：$($busySites -join '、')。已停 $okCount 个。" 'Yellow'
+        return 6
+    }
+    if ($failedSites.Count -gt 0) {
+        Say "其余已停 $okCount 个。"
+        return 1
+    }
+    Say "全部本地站点已停止（共 $okCount 个）。" 'Green'
     return 0
 }
 
@@ -5310,6 +5538,7 @@ stack $script:StackVersion —— 读一份配置，把数据库、后端、rs-s
             库在升级、生成好的模型还没写完）或者问不到它忙不忙的时候，down 什么都不停，说明原因后退出（退出码 6）。
               -Force       后端正在忙也照停（它手上的活会停在半截，下次起来重做）
               -WhatIf      只列出会停哪些进程、怎么停，不真停（也可以写 -DryRun）
+              -AllSites    停掉安装根目录默认站点与 sites\sites.toml 登记的全部本地站点
   status    一张表：每个服务的状态、端口、进程号、起的时间、内存、版本；不正常的说出原因和下一步。
             后端在跑、并且报了房间参照模型时，表下面多一行房间状态；报了必备数据时再多一行（没全部入库时逐库列出）。
               -Json        同一份结果写成 JSON（原有字段都在，另加 rooms 和 essential；后端没报的那一节为 null）
@@ -5427,8 +5656,9 @@ try {
         } else { $extra += "$a" }
     }
     if ($commandName -ne '__spawn' -and $Service) { $extra += "-Service $Service" }
+    if ($AllSites -and $commandName -ne 'down') { $extra += '-AllSites' }
     if ($extra.Count -gt 0) {
-        Write-Host "不认识的参数：$($extra -join ' ')。认识的有 -Config、-WhatIf（-DryRun）、-NoInit、-AllowDegradedRooms、-Json、-Level、-Node、-Force、-Seconds；init 后面跟库号。用法见 stack help。" -ForegroundColor Red
+        Write-Host "不认识的参数：$($extra -join ' ')。认识的有 -Config、-WhatIf（-DryRun）、-NoInit、-AllowDegradedRooms、-Json、-Level、-Node、-Force、-AllSites、-Seconds；init 后面跟库号。用法见 stack help。" -ForegroundColor Red
         exit 2
     }
     if ($commandName -eq 'init' -and $initDbnums.Count -eq 0) {
@@ -5437,59 +5667,65 @@ try {
     }
     $configFile = $Config
     if (-not $configFile) { $configFile = Join-Path (Get-Location).Path 'stack.toml' }
-    # 安装包里带的是 stack.default.toml（缺省配置）；stack.toml 是用户自己的那一份，包里没有——
-    # 这样换新一版时，解压覆盖不会把用户改过的配置盖掉。
-    # 第一次：stack.toml 不在、旁边有 stack.default.toml，就照它拷一份出来，然后停下，请人先把 [project] 改好。
-    $configFull = [System.IO.Path]::GetFullPath($configFile)
-    if (-not (Test-Path -LiteralPath $configFull -PathType Leaf) -and (Split-Path -Leaf $configFull) -ieq 'stack.toml') {
-        $defaultFile = Join-Path (Split-Path -Parent $configFull) 'stack.default.toml'
-        if (Test-Path -LiteralPath $defaultFile -PathType Leaf) {
-            if ('up', 'doctor', 'config', 'prepare' -contains $commandName) {
-                Copy-Item -LiteralPath $defaultFile -Destination $configFull
-                Write-Host "第一次运行：这里还没有 stack.toml，已经照 stack.default.toml 生成了一份：$configFull" -ForegroundColor Yellow
-                Write-Host '请先用记事本打开它，把最上面 [project] 一节改成你的工程（E3D 工程根目录、项目名、项目编码、E3D 版本、MDB），保存；' -ForegroundColor Yellow
-                Write-Host '然后再运行一次（双击「开始」）。这一次什么都没有起。' -ForegroundColor Yellow
-                Write-Host '这份 stack.toml 是你自己的，不在安装包里：以后换新一版，解压不会动它。' -ForegroundColor Yellow
+    $onlyTell = [bool]($WhatIf -or $DryRun)
+    if ($commandName -eq 'down' -and $AllSites) {
+        $installRoot = Split-Path -Parent ([System.IO.Path]::GetFullPath($configFile))
+        $outcome = Invoke-DownAllSites $installRoot $onlyTell ([bool]$Force)
+        $script:ExitCode = [int](@($outcome) | Select-Object -Last 1)
+    } else {
+        # 安装包里带的是 stack.default.toml（缺省配置）；stack.toml 是用户自己的那一份，包里没有——
+        # 这样换新一版时，解压覆盖不会把用户改过的配置盖掉。
+        # 第一次：stack.toml 不在、旁边有 stack.default.toml，就照它拷一份出来，然后停下，请人先把 [project] 改好。
+        $configFull = [System.IO.Path]::GetFullPath($configFile)
+        if (-not (Test-Path -LiteralPath $configFull -PathType Leaf) -and (Split-Path -Leaf $configFull) -ieq 'stack.toml') {
+            $defaultFile = Join-Path (Split-Path -Parent $configFull) 'stack.default.toml'
+            if (Test-Path -LiteralPath $defaultFile -PathType Leaf) {
+                if ('up', 'doctor', 'config', 'prepare' -contains $commandName) {
+                    Copy-Item -LiteralPath $defaultFile -Destination $configFull
+                    Write-Host "第一次运行：这里还没有 stack.toml，已经照 stack.default.toml 生成了一份：$configFull" -ForegroundColor Yellow
+                    Write-Host '请先用记事本打开它，把最上面 [project] 一节改成你的工程（E3D 工程根目录、项目名、项目编码、E3D 版本、MDB），保存；' -ForegroundColor Yellow
+                    Write-Host '然后再运行一次（双击「开始」）。这一次什么都没有起。' -ForegroundColor Yellow
+                    Write-Host '这份 stack.toml 是你自己的，不在安装包里：以后换新一版，解压不会动它。' -ForegroundColor Yellow
+                    exit 2
+                }
+                Write-Host "这里还没有 stack.toml（$configFull）。先运行 stack up（双击「开始」）：它会照 stack.default.toml 生成一份，请你改好 [project] 再运行。" -ForegroundColor Red
                 exit 2
             }
-            Write-Host "这里还没有 stack.toml（$configFull）。先运行 stack up（双击「开始」）：它会照 stack.default.toml 生成一份，请你改好 [project] 再运行。" -ForegroundColor Red
-            exit 2
         }
+        $cfg = Get-StackConfig $configFile
+
+        if ($commandName -eq '__spawn') {
+            New-Dir $cfg.RunDir
+            Invoke-Spawn $cfg $Service
+            exit 0
+        }
+
+        # 入口自己的日志：up 会把运行目录建出来；其余命令只在运行目录已经存在时才记，不为了记日志去建目录。
+        if ($commandName -eq 'up' -or $commandName -eq 'prepare') { foreach ($dir in $cfg.Root, $cfg.RunDir, $cfg.LogsDir) { New-Dir $dir } }
+        if ((Test-Path -LiteralPath $cfg.Root -PathType Container) -and $commandName -ne 'config') {
+            $stackLogDir = Join-Path $cfg.LogsDir 'stack'
+            New-Dir $stackLogDir
+            $script:LogFile = Join-Path $stackLogDir ('stack-' + (Get-Date).ToString('yyyyMMdd') + '.log')
+            Write-StackLog "──── stack $commandName（PowerShell $($PSVersionTable.PSVersion)，进程 $PID）────"
+        }
+
+        $takesLock = ($commandName -eq 'up' -or $commandName -eq 'prepare' -or ($commandName -eq 'down' -and -not $onlyTell))
+        if ($takesLock -and (Test-Path -LiteralPath $cfg.Root -PathType Container)) { Enter-StackLock $cfg }
+
+        $outcome = 0
+        if ($commandName -eq 'up') { Invoke-Up $cfg | Out-Null }
+        elseif ($commandName -eq 'down') { $outcome = Invoke-Down $cfg $onlyTell ([bool]$Force) }
+        elseif ($commandName -eq 'status') { $outcome = Invoke-Status $cfg }
+        elseif ($commandName -eq 'doctor') { $outcome = Invoke-Doctor $cfg }
+        elseif ($commandName -eq 'init') { $outcome = Invoke-InitCommand $cfg $initDbnums }
+        elseif ($commandName -eq 'rooms-rebuild') { $outcome = Invoke-RoomsRebuild $cfg (Read-StackState $cfg) }
+        elseif ($commandName -eq 'smoke') { $outcome = Invoke-Smoke $cfg $Level $Node ([bool]$Force) }
+        elseif ($commandName -eq 'watch') { $outcome = Invoke-Watch $cfg $Seconds }
+        elseif ($commandName -eq 'config') { $outcome = Invoke-ShowConfig $cfg }
+        elseif ($commandName -eq 'prepare') { $outcome = Invoke-Prepare $cfg }
+        # 函数里万一有东西漏进了输出流，这里只认最后那个数。
+        $script:ExitCode = [int](@($outcome) | Select-Object -Last 1)
     }
-    $cfg = Get-StackConfig $configFile
-
-    if ($commandName -eq '__spawn') {
-        New-Dir $cfg.RunDir
-        Invoke-Spawn $cfg $Service
-        exit 0
-    }
-
-    # 入口自己的日志：up 会把运行目录建出来；其余命令只在运行目录已经存在时才记，不为了记日志去建目录。
-    if ($commandName -eq 'up' -or $commandName -eq 'prepare') { foreach ($dir in $cfg.Root, $cfg.RunDir, $cfg.LogsDir) { New-Dir $dir } }
-    if ((Test-Path -LiteralPath $cfg.Root -PathType Container) -and $commandName -ne 'config') {
-        $stackLogDir = Join-Path $cfg.LogsDir 'stack'
-        New-Dir $stackLogDir
-        $script:LogFile = Join-Path $stackLogDir ('stack-' + (Get-Date).ToString('yyyyMMdd') + '.log')
-        Write-StackLog "──── stack $commandName（PowerShell $($PSVersionTable.PSVersion)，进程 $PID）────"
-    }
-
-    $onlyTell = [bool]($WhatIf -or $DryRun)
-    $takesLock = ($commandName -eq 'up' -or $commandName -eq 'prepare' -or ($commandName -eq 'down' -and -not $onlyTell))
-    if ($takesLock -and (Test-Path -LiteralPath $cfg.Root -PathType Container)) { Enter-StackLock $cfg }
-
-    $outcome = 0
-    if ($commandName -eq 'up') { Invoke-Up $cfg | Out-Null }
-    elseif ($commandName -eq 'down') { $outcome = Invoke-Down $cfg $onlyTell ([bool]$Force) }
-    elseif ($commandName -eq 'status') { $outcome = Invoke-Status $cfg }
-    elseif ($commandName -eq 'doctor') { $outcome = Invoke-Doctor $cfg }
-    elseif ($commandName -eq 'init') { $outcome = Invoke-InitCommand $cfg $initDbnums }
-    elseif ($commandName -eq 'rooms-rebuild') { $outcome = Invoke-RoomsRebuild $cfg (Read-StackState $cfg) }
-    elseif ($commandName -eq 'smoke') { $outcome = Invoke-Smoke $cfg $Level $Node ([bool]$Force) }
-    elseif ($commandName -eq 'watch') { $outcome = Invoke-Watch $cfg $Seconds }
-    elseif ($commandName -eq 'config') { $outcome = Invoke-ShowConfig $cfg }
-    elseif ($commandName -eq 'prepare') { $outcome = Invoke-Prepare $cfg }
-    # 函数里万一有东西漏进了输出流，这里只认最后那个数。
-    $script:ExitCode = [int](@($outcome) | Select-Object -Last 1)
 } catch {
     $code = 1
     $ex = $_.Exception

@@ -40,8 +40,8 @@ use crate::events::{LogLevel, LogLine, LogSource, NoticeKind, UiEvent, guess_lev
 use crate::http;
 use crate::model::{
     BackendHealth, BackendJobs, DbnumRow, DiskInfo, DoctorProblem, DoctorReport, DriftItem, FailureRow, Guard, HistorySeed, JobKind,
-    LockInfo, MetricSample, ProcMetric, ProjectForm, ProjectInfo, QueueRow, QueueState, ReasonCode, ServiceSnap, StackSnapshot, Svc,
-    SvcState, SvcWatch, Urls, WatchRestart, WatchResult, WatchState, Watchdog,
+    LockInfo, MetricSample, ProcMetric, ProjectForm, ProjectInfo, QueueRow, QueueState, ReasonCode, RsForwardUser, RsForwardUsersRead,
+    ServiceSnap, StackSnapshot, Svc, SvcState, SvcWatch, Urls, WatchRestart, WatchResult, WatchState, Watchdog,
 };
 
 /// 缺省退避（秒，设计 3.4）：第 1 次、第 2 次失败之后，以后都按最后一格。
@@ -1016,6 +1016,30 @@ impl Out {
         Some(list.seq)
     }
 
+    /// 取 `rs-server` `/forward` 测试人员清单。
+    fn fetch_rs_forward_users(&self) {
+        let read = match self.link.fetch::<proto::RsForwardUsersReply>(proto::paths::RS_SERVER_USERS, SHORT) {
+            Ok(reply) => RsForwardUsersRead::ok(
+                reply.source,
+                reply
+                    .users
+                    .into_iter()
+                    .map(|u| RsForwardUser { code: u.code, name: u.name, forward_key: u.forward_key })
+                    .collect(),
+                reply.fallback_reason.unwrap_or_default(),
+            ),
+            Err(Reply::Refused(r)) if r.status == 404 || r.status == 501 => RsForwardUsersRead::unavailable(
+                "unsupported",
+                if r.message.is_empty() { "当前站点代理或 rs-server 尚未升级，暂不支持测试人员清单".into() } else { r.message },
+            ),
+            Err(Reply::Refused(r)) => RsForwardUsersRead::unavailable("error", if r.message.is_empty() { format!("代理回 {}", r.text()) } else { r.message }),
+            Err(Reply::Denied) => RsForwardUsersRead::unavailable("error", format!("{} 拒绝了令牌", self.link.name)),
+            Err(Reply::Down(why)) => RsForwardUsersRead::unavailable("error", format!("连不上 {}：{why}", self.link.name)),
+            Err(Reply::Ok(_)) => RsForwardUsersRead::unavailable("error", "/v1/rs-server/users 的应答认不出来"),
+        };
+        self.send(UiEvent::RsForwardUsers(read));
+    }
+
     /// 按快照里每个来源的最新行号补日志；第一次选中、或者从后台切回来落下太多时只要最后 800 行
     /// （从哪一行起按 `fleet_state::backfill_after`，全项目一份）。`Poller` 与 `Commander::full_status` 共用。
     fn pull_logs(&self, snap: &proto::StatusSnapshot) {
@@ -1413,6 +1437,7 @@ impl Commander {
                 let read = crate::room_list::RoomsRead::unavailable(crate::room_list::state::NOT_PROVIDED, "远程连接不提供房间清单");
                 self.out.send(UiEvent::Rooms(Box::new(read)));
             }
+            Command::ListRsForwardUsers => self.out.fetch_rs_forward_users(),
             Command::SetIncrements(on) => self.queue(on),
             Command::SetWatchdog(on) => self.watchdog_set(on),
             Command::ResumeWatchdog(svc) => self.watchdog_resume(svc),
@@ -3253,5 +3278,34 @@ mod tests {
         assert_eq!((read.state.as_str(), read.counts.as_str(), read.rooms.len()), ("not_provided", "unknown", 0));
         assert!(!read.reason.is_empty());
         assert_eq!(agent.count("/v1/rooms"), 0);
+    }
+
+    #[test]
+    fn list_rs_forward_users_fetches_and_maps_reply() {
+        let agent = FakeAgent::start(|req| match req.route() {
+            "/v1/ping" => ping_ok(),
+            "/v1/info" => info(false),
+            "/v1/rs-server/users" => (
+                200,
+                proto::encode(&proto::RsForwardUsersReply {
+                    schema: proto::SCHEMA,
+                    source: "puhua".into(),
+                    users: vec![proto::RsForwardUser {
+                        code: "KANGWP".into(),
+                        name: "康文平".into(),
+                        forward_key: "87825147060BDAA6E940623D3EDFA2ED".into(),
+                    }],
+                    fallback_reason: None,
+                }),
+            ),
+            _ => not_modified(),
+        });
+        let (c, rx) = client(agent.port);
+        c.send(Command::ListRsForwardUsers);
+        let got = collect(&rx, 5.0, |e| matches!(e, UiEvent::RsForwardUsers(_)));
+        let Some(UiEvent::RsForwardUsers(read)) = got.last() else { panic!("没有收到测试人员列表") };
+        assert_eq!(read.state, "ok");
+        assert_eq!(read.users.len(), 1);
+        assert_eq!(read.users[0].code, "KANGWP");
     }
 }

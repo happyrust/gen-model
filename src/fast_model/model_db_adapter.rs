@@ -2638,6 +2638,27 @@ pub(crate) fn render_bracketed_scope_deletion(
     ))
 }
 
+/// [`render_bracketed_scope_deletion`] 的多根合批版：同层多个小生成根共用同一笔事务、各自独立的索引查询
+/// （`CONTAINSANY` + `in IN` 分路，无 `OR`），并通过 `IF array::len(...) > 0` 跳过空表 `DELETE`。
+pub(crate) fn render_bracketed_roots_deletion(
+    roots: &[RefNo],
+    affected_roots: &[RefNo],
+    tube_branches: &[RefNo],
+) -> String {
+    match roots {
+        [] => String::new(),
+        [root] => render_bracketed_scope_deletion(*root, affected_roots, tube_branches),
+        many => {
+            let mut statements = render_spooled_roots_cleanup(many);
+            statements.push_str(&render_tube_branch_resets(tube_branches));
+            statements.push_str(&crate::fast_model::ptset_rows::render_roots_clear(many));
+            statements.push_str(&crate::fast_model::line_rows::render_roots_clear(many));
+            let _ = affected_roots;
+            publication_transaction(&statements)
+        }
+    }
+}
+
 /// 一根的墓碑正文：整片删 + 管身分支重置 + 点集与线行，不含事务头尾，也不含空间版本号递增。
 fn render_scope_deletion_statements(
     root: RefNo,
@@ -2701,6 +2722,58 @@ fn render_spooled_scope_cleanup(root: RefNo) -> String {
          DELETE $mirror_tubes.map(|$row| $row.aabb);\n\
          DELETE $mirror_keys.map(|$key| type::thing('trans', $key));\n\
          DELETE $mirror_tubes.map(|$row| $row.world_trans);\n"
+    )
+}
+
+/// [`render_spooled_scope_cleanup`] 的多根合批版：按 `anc CONTAINSANY [...]` 与 `in IN $mirror_owners`
+/// 四路（`inst_relate` 含老行两路 + `tubi_relate`）分开查索引，再用 `IF array::len(...) > 0` 跳过空删。
+fn render_spooled_roots_cleanup(roots: &[RefNo]) -> String {
+    if roots.is_empty() {
+        return String::new();
+    }
+    if roots.len() == 1 {
+        return render_spooled_scope_cleanup(roots[0]);
+    }
+    let packed = roots
+        .iter()
+        .map(|root| packed_refno(*root).to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let owners = roots
+        .iter()
+        .map(|root| format!("type::thing('pe',{})", sql_string(&refno_key(*root))))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "LET $mirror_owners = [{owners}];\n\
+         LET $mirror_keys_by_anc = SELECT VALUE record::id(id) FROM inst_relate \
+         WHERE anc CONTAINSANY [{packed}] AND model_sesno != NONE;\n\
+         LET $mirror_keys_by_owner = SELECT VALUE record::id(id) FROM inst_relate \
+         WHERE in IN $mirror_owners AND model_sesno != NONE;\n\
+         LET $mirror_legacy_by_anc = SELECT VALUE record::id(id) FROM inst_relate \
+         WHERE anc CONTAINSANY [{packed}] AND model_sesno = NONE AND aabb != NONE AND world_trans != NONE;\n\
+         LET $mirror_legacy_by_owner = SELECT VALUE record::id(id) FROM inst_relate \
+         WHERE in IN $mirror_owners AND model_sesno = NONE AND aabb != NONE AND world_trans != NONE;\n\
+         LET $mirror_keys = array::union(array::union($mirror_keys_by_anc, $mirror_keys_by_owner), \
+         array::union($mirror_legacy_by_anc, $mirror_legacy_by_owner));\n\
+         LET $mirror_tubes_by_anc = SELECT id, aabb, world_trans FROM tubi_relate \
+         WHERE anc CONTAINSANY [{packed}] AND model_sesno != NONE;\n\
+         LET $mirror_tubes_by_owner = SELECT id, aabb, world_trans FROM tubi_relate \
+         WHERE in IN $mirror_owners AND model_sesno != NONE;\n\
+         LET $mirror_tubes = array::union($mirror_tubes_by_anc, $mirror_tubes_by_owner);\n\
+         IF array::len($mirror_keys) > 0 {{\n\
+             LET $mirror_infos = $mirror_keys.map(|$key| type::thing('inst_info', $key));\n\
+             DELETE (SELECT VALUE id FROM geo_relate WHERE in IN $mirror_infos);\n\
+             DELETE $mirror_infos;\n\
+             DELETE $mirror_keys.map(|$key| type::thing('inst_relate', $key));\n\
+             DELETE $mirror_keys.map(|$key| type::thing('aabb', $key));\n\
+             DELETE $mirror_keys.map(|$key| type::thing('trans', $key));\n\
+         }};\n\
+         IF array::len($mirror_tubes) > 0 {{\n\
+             DELETE $mirror_tubes.map(|$row| $row.id);\n\
+             DELETE $mirror_tubes.map(|$row| $row.aabb);\n\
+             DELETE $mirror_tubes.map(|$row| $row.world_trans);\n\
+         }};\n"
     )
 }
 
@@ -9871,5 +9944,132 @@ mod tests {
             inst_geo_before,
             "最后一个引用者被删也不许顺走共享图元行"
         );
+    }
+
+    #[tokio::test]
+    async fn bracketed_roots_cleanup_predicates_are_planned_through_indexes() {
+        let db = surreal_mem().await;
+        db.query(crate::fast_model::pdms_inst::INST_RELATE_INDEX_SQL)
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+
+        let sql = render_spooled_roots_cleanup(&[
+            RefNo::new(7997, 1),
+            RefNo::new(7997, 2),
+            RefNo::new(7997, 3),
+        ]);
+        assert!(
+            !sql.contains(" OR "),
+            "多根作用域同样不许用 OR 退回全表扫: {sql}"
+        );
+        let top_selects = sql
+            .lines()
+            .map(str::trim)
+            .filter_map(|line| {
+                let line = line.trim_end_matches(';');
+                if let Some((_, select)) = line.split_once(" = SELECT ") {
+                    Some(format!("SELECT {select}"))
+                } else {
+                    line.strip_prefix("DELETE (")
+                        .and_then(|rest| rest.strip_suffix(')'))
+                        .map(str::to_owned)
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(top_selects.len(), 7, "{top_selects:?}");
+        for select in &top_selects {
+            let owners = "[type::thing('pe','7997_1'), type::thing('pe','7997_2'), type::thing('pe','7997_3')]";
+            let full_sql = if select.contains("$mirror_owners") {
+                format!("LET $mirror_owners = {owners};\n{select} EXPLAIN FULL;")
+            } else if select.contains("$mirror_infos") {
+                format!("LET $mirror_infos = [inst_info:a, inst_info:b];\n{select} EXPLAIN FULL;")
+            } else {
+                format!("{select} EXPLAIN FULL;")
+            };
+            let take_idx = usize::from(select.contains("$mirror_owners") || select.contains("$mirror_infos"));
+            let mut resp = db.query(full_sql).await.unwrap().check().unwrap();
+            let plan = resp.take::<surrealdb::Value>(take_idx).unwrap().to_string();
+            assert!(
+                !plan.contains("Iterate Table")
+                    && (plan.contains("idx_inst_relate_anc")
+                        || plan.contains("idx_inst_relate_in")
+                        || plan.contains("idx_tubi_relate_anc")
+                        || plan.contains("idx_tubi_relate_in")
+                        || plan.contains("idx_geo_relate_in")),
+                "multi-root cleanup query must use index without table scan: {select} -> {plan}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bracketed_roots_deletion_matches_per_root_deletion_across_all_tables() {
+        let (r1, r2, r3, keep) = (
+            RefNo::new(7997, 10),
+            RefNo::new(7997, 20),
+            RefNo::new(7997, 30),
+            RefNo::new(7997, 99),
+        );
+        let setup = format!(
+            "INSERT RELATION INTO inst_relate [\
+               {{ id: inst_relate:r1_k, in: pe:7997_11, out: inst_info:r1_k, anc: [100, {p1}], model_sesno: 5, aabb: aabb:r1_k, world_trans: trans:r1_k }},\
+               {{ id: inst_relate:r2_leg, in: pe:7997_20, out: inst_info:r2_leg, anc: [{p2}], aabb: aabb:r2_leg, world_trans: trans:r2_leg }},\
+               {{ id: inst_relate:keep_k, in: pe:7997_99, out: inst_info:keep_k, anc: [{pk}], model_sesno: 5, aabb: aabb:keep_k, world_trans: trans:keep_k }}\
+             ] RETURN NONE;\n\
+             CREATE inst_info:r1_k SET n = 1; CREATE inst_info:r2_leg SET n = 2; CREATE inst_info:keep_k SET n = 9;\n\
+             INSERT RELATION INTO geo_relate [\
+               {{ id: geo_relate:g1, in: inst_info:r1_k, out: inst_geo:g }},\
+               {{ id: geo_relate:g2, in: inst_info:r2_leg, out: inst_geo:g }},\
+               {{ id: geo_relate:gk, in: inst_info:keep_k, out: inst_geo:g }}\
+             ] RETURN NONE;\n\
+             CREATE aabb:r1_k SET n = 1; CREATE aabb:r2_leg SET n = 2; CREATE aabb:r1_t SET n = 3; CREATE aabb:keep_k SET n = 9;\n\
+             CREATE trans:r1_k SET n = 1; CREATE trans:r2_leg SET n = 2; CREATE trans:r1_t SET n = 3; CREATE trans:keep_k SET n = 9;\n\
+             INSERT RELATION INTO tubi_relate [\
+               {{ id: tubi_relate:[pe:7997_10, 0], in: pe:7997_10, out: inst_geo:t, anc: [{p1}], model_sesno: 5, aabb: aabb:r1_t, world_trans: trans:r1_t }},\
+               {{ id: tubi_relate:[pe:7997_99, 0], in: pe:7997_99, out: inst_geo:t, anc: [{pk}], model_sesno: 5, aabb: aabb:keep_k, world_trans: trans:keep_k }}\
+             ] RETURN NONE;\n\
+             CREATE pe_ptset:7997_11 SET root = pe:7997_10;\n\
+             CREATE pe_ptset:7997_99 SET root = pe:7997_99;\n\
+             CREATE model_line:7997_10 SET root = pe:7997_10, line_id = 'l1';\n\
+             CREATE model_line:7997_99 SET root = pe:7997_99, line_id = 'lk';",
+            p1 = packed_refno(r1),
+            p2 = packed_refno(r2),
+            pk = packed_refno(keep),
+        );
+
+        let dump_sql = "SELECT * FROM inst_relate ORDER BY id;\n\
+                        SELECT * FROM inst_info ORDER BY id;\n\
+                        SELECT * FROM geo_relate ORDER BY id;\n\
+                        SELECT * FROM tubi_relate ORDER BY id;\n\
+                        SELECT * FROM aabb ORDER BY id;\n\
+                        SELECT * FROM trans ORDER BY id;\n\
+                        SELECT * FROM pe_ptset ORDER BY id;\n\
+                        SELECT * FROM model_line ORDER BY id;";
+
+        let db_batched = surreal_mem().await;
+        db_batched.query(&setup).await.unwrap().check().unwrap();
+        let batch_sql = render_bracketed_roots_deletion(&[r1, r2, r3], &[r1, r2, r3], &[r1]);
+        db_batched.query(batch_sql).await.unwrap().check().unwrap();
+        let mut resp_a = db_batched.query(dump_sql).await.unwrap().check().unwrap();
+        let dump_a = (0..8)
+            .map(|i| resp_a.take::<surrealdb::Value>(i).unwrap().to_string())
+            .collect::<Vec<_>>();
+
+        let db_serial = surreal_mem().await;
+        db_serial.query(&setup).await.unwrap().check().unwrap();
+        for (root, tubes) in [(r1, vec![r1]), (r2, vec![]), (r3, vec![])] {
+            let one_sql = render_bracketed_scope_deletion(root, &[r1, r2, r3], &tubes);
+            db_serial.query(one_sql).await.unwrap().check().unwrap();
+        }
+        let mut resp_b = db_serial.query(dump_sql).await.unwrap().check().unwrap();
+        let dump_b = (0..8)
+            .map(|i| resp_b.take::<surrealdb::Value>(i).unwrap().to_string())
+            .collect::<Vec<_>>();
+
+        assert_eq!(dump_a, dump_b, "合批墓碑与逐根墓碑后的 8 张表状态必须逐行相同");
+        assert!(dump_a[0].contains("keep_k") && !dump_a[0].contains("r1_k") && !dump_a[0].contains("r2_leg"));
+        assert!(dump_a[6].contains("7997_99") && !dump_a[6].contains("7997_11"));
+        assert!(dump_a[7].contains("7997_99") && !dump_a[7].contains("7997_10"));
     }
 }

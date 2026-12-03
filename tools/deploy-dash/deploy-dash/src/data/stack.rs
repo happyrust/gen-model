@@ -1057,6 +1057,7 @@ impl Worker {
                     self.send(UiEvent::Rooms(Box::new(read)));
                 }
             }
+            Command::ListRsForwardUsers => self.list_rs_forward_users(),
             Command::SetIncrements(on) => self.set_increments(on),
             Command::PreviewUpdate(_) | Command::IncrementalUpdate(_) => {
                 self.notice(NoticeKind::Info, "增量更新", "真实模式下用「增量同步」开关：开 = 后端处理文件变化，关 = 先攒着不处理。");
@@ -1524,6 +1525,53 @@ try {{
             }
             Err(e) => self.notice(NoticeKind::Error, "增量同步没切换", format!("{e:#}")),
         }
+    }
+
+    fn list_rs_forward_users(&self) {
+        if !self.cfg.enabled[Svc::RsServer.index()] {
+            self.send(UiEvent::RsForwardUsers(RsForwardUsersRead::unavailable("unsupported", "rs-server 未启用")));
+            return;
+        }
+        let port = self.port(Svc::RsServer);
+        let tok_path = self.root.join("run").join("gui").join("rs_rules.token");
+        let token = std::fs::read_to_string(tok_path)
+            .ok()
+            .map(|s| s.chars().filter(|c| !c.is_control()).take(256).collect::<String>().trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut headers: Vec<(&str, String)> = Vec::new();
+        if let Some(tok) = token {
+            headers.push(("X-Internal-Rules-Token", tok));
+        }
+        let read = match http::request_with("GET", port, "/api/v1/forward/users", None, &headers, Duration::from_secs(5)) {
+            Ok(resp) if resp.ok() => match resp.json() {
+                Some(j) => {
+                    let source = j.get("source").text();
+                    let reason = j.get("fallbackReason").text();
+                    let users = j
+                        .get("users")
+                        .arr()
+                        .iter()
+                        .filter_map(|item| {
+                            let code = item.get("code").text();
+                            let forward_key = item.get("forwardKey").text();
+                            if code.is_empty() || forward_key.is_empty() {
+                                None
+                            } else {
+                                Some(RsForwardUser { code, name: item.get("name").text(), forward_key })
+                            }
+                        })
+                        .collect();
+                    RsForwardUsersRead::ok(source, users, reason)
+                }
+                None => RsForwardUsersRead::unavailable("error", "rs-server 返回的人员清单 JSON 格式无效"),
+            },
+            Ok(resp) if resp.status == 404 => {
+                RsForwardUsersRead::unavailable("unsupported", "当前 rs-server 尚未升级，暂不支持查询人员列表")
+            }
+            Ok(resp) => RsForwardUsersRead::unavailable("error", format!("rs-server 返回 HTTP {}", resp.status)),
+            Err(e) => RsForwardUsersRead::unavailable("error", format!("连接 rs-server 失败：{e:#}")),
+        };
+        self.send(UiEvent::RsForwardUsers(read));
     }
 
     fn queue_switch(&mut self, on: bool) -> anyhow::Result<()> {

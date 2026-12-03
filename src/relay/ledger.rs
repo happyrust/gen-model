@@ -1,13 +1,13 @@
 //! MQTT 源文件同步台账（SQLite）。
 //!
 //! 取代原先发布端 / 订阅端两处 `INSERT INTO e3d_sync`（SurrealDB）的写入。台账表与
-//! `db_index` 的表落在同一个 `relay.sqlite`（[`super::paths::sqlite_path`]），表名不同，
+//! `db_index` 的表落在同一个 `relay.sqlite`（`RelayPaths::sqlite`），表名不同，
 //! 不另建库文件。中继站点没有 SurrealDB 时也能记账、可查。
 //!
 //! 约定：
 //! - 本模块所有写入 **只 `warn!` 不上抛**——台账丢一行不该让文件同步失败。
 //! - DDL 幂等（`CREATE TABLE IF NOT EXISTS`）。每个 sqlite 路径首次写入前自动建表；换路径再跑一遍。
-//!   `relay::start`（激活）成功后也会经 [`ensure_schema_now`] 预建一次，保证激活过、还没收发过消息的站点也能直接查表。
+//!   `relay::start`（激活）成功后也会经 [`ensure_schema_now_at`] 预建一次，保证激活过、还没收发过消息的站点也能直接查表。
 //! - 本模块只写；读侧（`/api/remote-sync/ledger/*`）在 [`super::ledger_query`]，只读连接、不建表。
 //!
 //! 表：
@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use blake2::{Blake2b512, Digest};
 use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 
 use super::mqtt_msg::SyncE3dFileMsg;
 
@@ -170,11 +170,6 @@ fn connection_db_file(conn: &Connection) -> Option<String> {
     if file.is_empty() { None } else { Some(file) }
 }
 
-/// 台账所在 SQLite 路径。与文件索引共用 [`super::paths::sqlite_path`]（`relay.sqlite`）。
-pub fn resolve_db_path() -> String {
-    super::paths::sqlite_path()
-}
-
 /// 幂等建表，并把这条连接对应的文件路径记为已建表。换一个路径打开时会再执行。
 pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(SCHEMA_SQL)?;
@@ -184,48 +179,65 @@ pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// 读写打开（必要时建目录 / 建文件），不管表。
-fn open_rw(path: &str) -> rusqlite::Result<Connection> {
-    if let Some(parent) = Path::new(path).parent()
+/// 读写打开指定路径（必要时建目录 / 建文件），统一设 WAL 与 `synchronous=NORMAL`，并在新建或未建表时建表。
+pub(crate) fn open_rw_at(sqlite_path: &Path) -> rusqlite::Result<Connection> {
+    let existed = sqlite_path.is_file();
+    if let Some(parent) = sqlite_path.parent()
         && !parent.as_os_str().is_empty()
     {
         let _ = std::fs::create_dir_all(parent);
     }
-    let conn = Connection::open(path)?;
+    let conn = Connection::open(sqlite_path)?;
     conn.busy_timeout(Duration::from_secs(5))?;
-    Ok(conn)
-}
-
-fn open() -> rusqlite::Result<Connection> {
-    let path = resolve_db_path();
-    let conn = open_rw(&path)?;
-    if !schema_ready(&path) {
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+    let key = connection_db_file(&conn)
+        .unwrap_or_else(|| sqlite_path.to_string_lossy().into_owned());
+    if !existed || !schema_ready(&key) || !table_exists(&conn, "relay_sync_watermark") {
         ensure_schema(&conn)?;
-        mark_schema_ready(&path);
+        mark_schema_ready(&key);
     }
     Ok(conn)
 }
 
-/// 同库的读写连接（首次自动建表），给 [`super::inbox`] 这类与台账同库的写侧模块用；
-/// 路径仍按 [`resolve_db_path`]。
-pub(crate) fn open_shared() -> rusqlite::Result<Connection> {
-    open()
+/// 仅当 `sqlite_path` 已存在时以只读打开；不存在时不建库不建表。
+pub(crate) fn open_ro_if_exists(sqlite_path: &Path) -> Option<Connection> {
+    if !sqlite_path.is_file() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(
+        sqlite_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    conn.busy_timeout(Duration::from_millis(500)).ok()?;
+    Some(conn)
 }
 
-/// 打开（必要时创建）台账库并跑一遍幂等 DDL；返回库路径。不看 [`SCHEMA_READY`]——
-/// 这是显式的「现在就把表建出来」，跑完把这个路径记为已建表。
-pub fn ensure_schema_blocking() -> rusqlite::Result<String> {
-    let path = resolve_db_path();
-    let conn = open_rw(&path)?;
+pub(crate) fn table_exists(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![table],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|count| count > 0)
+    .unwrap_or(false)
+}
+
+/// 同库的读写连接（首次自动建表），给 [`super::inbox`] 等同库写侧模块用。
+pub(crate) fn open_shared_at(sqlite_path: &Path) -> rusqlite::Result<Connection> {
+    open_rw_at(sqlite_path)
+}
+
+/// 打开（必要时创建）台账库并跑一遍幂等 DDL；返回库路径。
+pub fn ensure_schema_blocking_at(sqlite_path: &Path) -> rusqlite::Result<String> {
+    let conn = open_rw_at(sqlite_path)?;
     ensure_schema(&conn)?;
-    mark_schema_ready(&path);
-    Ok(path)
+    Ok(sqlite_path.to_string_lossy().into_owned())
 }
 
-/// 激活成功后预建表（读侧方案 §7 第 7 条）：让刚激活、还没收发过消息的站点也能直接查台账，
-/// 而不是等首次写入。失败只 warn——建不了表不该让激活失败，首次写入时还会再试一次。
-pub async fn ensure_schema_now() {
-    match tokio::task::spawn_blocking(ensure_schema_blocking).await {
+/// 激活成功后预建表：让刚激活、还没收发过消息的站点也能直接查台账。
+pub async fn ensure_schema_now_at(sqlite_path: PathBuf) {
+    match tokio::task::spawn_blocking(move || ensure_schema_blocking_at(&sqlite_path)).await {
         Ok(Ok(path)) => log::info!("[sync-ledger] 台账表就绪: {path}"),
         Ok(Err(error)) => {
             log::warn!("[sync-ledger] 激活时预建台账表失败（首次写入时会再试）: {error}")
@@ -381,12 +393,12 @@ impl LedgerRow {
 // ---------------------------------------------------------------------------
 
 /// 写一批台账行（通常是同一条消息里的全部文件）。失败只 warn，永不上抛。
-pub async fn record(rows: Vec<LedgerRow>) {
+pub async fn record_at(sqlite_path: PathBuf, rows: Vec<LedgerRow>) {
     if rows.is_empty() {
         return;
     }
     let count = rows.len();
-    match tokio::task::spawn_blocking(move || record_blocking(&rows)).await {
+    match tokio::task::spawn_blocking(move || record_blocking_at(&sqlite_path, &rows)).await {
         Ok(Ok(())) => log::debug!("[sync-ledger] 已写入 {count} 行"),
         Ok(Err(error)) => log::warn!("[sync-ledger] 写台账失败（{count} 行丢弃，不影响同步）: {error}"),
         Err(error) => log::warn!("[sync-ledger] 写台账任务异常: {error}"),
@@ -394,13 +406,21 @@ pub async fn record(rows: Vec<LedgerRow>) {
 }
 
 /// 同步版本：一个事务写完所有行。
-pub fn record_blocking(rows: &[LedgerRow]) -> rusqlite::Result<()> {
-    let mut conn = open()?;
+pub fn record_blocking_at(sqlite_path: &Path, rows: &[LedgerRow]) -> rusqlite::Result<()> {
+    let mut conn = open_rw_at(sqlite_path)?;
     let tx = conn.transaction()?;
-    for row in rows {
-        insert_row(&tx, row)?;
-    }
+    insert_rows_in_tx(&tx, rows)?;
     tx.commit()
+}
+
+pub(crate) fn insert_rows_in_tx(
+    tx: &Transaction<'_>,
+    rows: &[LedgerRow],
+) -> rusqlite::Result<()> {
+    for row in rows {
+        insert_row(tx, row)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn insert_row(conn: &Connection, row: &LedgerRow) -> rusqlite::Result<()> {
@@ -461,9 +481,11 @@ pub(crate) fn insert_row(conn: &Connection, row: &LedgerRow) -> rusqlite::Result
 
 /// 把某 dbnum 的中继水位设为 `sesno`（收包端校验通过后调用，防止本站点中继轮询把刚收到的文件再广播）。
 /// 文件刚被改写，旧指纹已失效，一并清空。失败只 warn。
-pub async fn upsert_watermark(dbnum: u32, file_name: String, sesno: u32) {
-    match tokio::task::spawn_blocking(move || upsert_watermark_blocking(dbnum, &file_name, sesno))
-        .await
+pub async fn upsert_watermark_at(sqlite_path: PathBuf, dbnum: u32, file_name: String, sesno: u32) {
+    match tokio::task::spawn_blocking(move || {
+        upsert_watermark_blocking_at(&sqlite_path, dbnum, &file_name, sesno)
+    })
+    .await
     {
         Ok(Ok(())) => log::debug!("[sync-ledger] relay_sync_watermark dbnum={dbnum} -> sesno {sesno}"),
         Ok(Err(error)) => {
@@ -474,8 +496,13 @@ pub async fn upsert_watermark(dbnum: u32, file_name: String, sesno: u32) {
 }
 
 /// 同步版本。
-pub fn upsert_watermark_blocking(dbnum: u32, file_name: &str, sesno: u32) -> rusqlite::Result<()> {
-    let conn = open()?;
+pub fn upsert_watermark_blocking_at(
+    sqlite_path: &Path,
+    dbnum: u32,
+    file_name: &str,
+    sesno: u32,
+) -> rusqlite::Result<()> {
+    let conn = open_rw_at(sqlite_path)?;
     set_watermark_in(&conn, dbnum, file_name, sesno, None)
 }
 
@@ -495,8 +522,23 @@ pub struct Watermark {
 }
 
 /// 读出全部中继水位（中继轮询每轮一次）。
-pub fn load_watermarks_blocking() -> rusqlite::Result<std::collections::BTreeMap<u32, Watermark>> {
-    let conn = open()?;
+pub fn load_watermarks_blocking_at(
+    sqlite_path: &Path,
+) -> rusqlite::Result<std::collections::BTreeMap<u32, Watermark>> {
+    let conn = open_rw_at(sqlite_path)?;
+    load_watermarks_in(&conn)
+}
+
+/// 只读加载全部中继水位；库或表不存在时不建库，返回空映射。
+pub fn load_watermarks_ro_at(
+    sqlite_path: &Path,
+) -> rusqlite::Result<std::collections::BTreeMap<u32, Watermark>> {
+    let Some(conn) = open_ro_if_exists(sqlite_path) else {
+        return Ok(std::collections::BTreeMap::new());
+    };
+    if !table_exists(&conn, "relay_sync_watermark") {
+        return Ok(std::collections::BTreeMap::new());
+    }
     load_watermarks_in(&conn)
 }
 
@@ -523,13 +565,14 @@ pub fn load_watermarks_in(
 }
 
 /// 写 / 推进某 dbnum 的中继水位，并记下本轮指纹（基线、空 diff、广播成功三处都走这里）。
-pub fn set_watermark_blocking(
+pub fn set_watermark_blocking_at(
+    sqlite_path: &Path,
     dbnum: u32,
     file_name: &str,
     sesno: u32,
     fingerprint: Option<&str>,
 ) -> rusqlite::Result<()> {
-    let conn = open()?;
+    let conn = open_rw_at(sqlite_path)?;
     set_watermark_in(&conn, dbnum, file_name, sesno, fingerprint)
 }
 
@@ -554,8 +597,12 @@ pub fn set_watermark_in(
 }
 
 /// 只更新去抖指纹，水位不动（文件在两轮之间还在变，等它停下来）。没有该 dbnum 的行时什么都不做。
-pub fn touch_watermark_fingerprint_blocking(dbnum: u32, fingerprint: &str) -> rusqlite::Result<()> {
-    let conn = open()?;
+pub fn touch_watermark_fingerprint_blocking_at(
+    sqlite_path: &Path,
+    dbnum: u32,
+    fingerprint: &str,
+) -> rusqlite::Result<()> {
+    let conn = open_rw_at(sqlite_path)?;
     touch_watermark_fingerprint_in(&conn, dbnum, fingerprint)
 }
 
@@ -600,7 +647,11 @@ pub fn blake2b512_file_hex(path: &Path) -> std::io::Result<String> {
 
 /// 接收端本地副本的 Blake2b512，按 `mtime:size` 指纹缓存在 `relay_copy_hash_cache`（对账清单每收一份都要比
 /// 一次，不能每次重算几百 MB）。文件不存在 → `Err(NotFound)`。
-pub fn cached_copy_hash_blocking(path: &Path, file_name: &str) -> std::io::Result<String> {
+pub fn cached_copy_hash_blocking_at(
+    sqlite_path: &Path,
+    path: &Path,
+    file_name: &str,
+) -> std::io::Result<String> {
     // 指纹只是 metadata(mtime, size)；文件不存在就在这里 NotFound
     let metadata = std::fs::metadata(path)?;
     let mtime = metadata
@@ -610,7 +661,7 @@ pub fn cached_copy_hash_blocking(path: &Path, file_name: &str) -> std::io::Resul
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let fingerprint = format!("{mtime}:{}", metadata.len());
-    if let Ok(conn) = open()
+    if let Ok(conn) = open_rw_at(sqlite_path)
         && let Ok(Some(hash)) = conn
             .query_row(
                 "SELECT hash FROM relay_copy_hash_cache WHERE file_name = ?1 AND fingerprint = ?2",
@@ -622,7 +673,7 @@ pub fn cached_copy_hash_blocking(path: &Path, file_name: &str) -> std::io::Resul
         return Ok(hash);
     }
     let hash = blake2b512_file_hex(path)?;
-    if let Ok(conn) = open() {
+    if let Ok(conn) = open_rw_at(sqlite_path) {
         let _ = conn.execute(
             "INSERT INTO relay_copy_hash_cache (file_name, path, fingerprint, hash, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(file_name) DO UPDATE SET path = excluded.path, fingerprint = excluded.fingerprint,
@@ -635,8 +686,13 @@ pub fn cached_copy_hash_blocking(path: &Path, file_name: &str) -> std::io::Resul
 
 /// `PUT /api/remote-sync/envs/{id}/config` 落到中继真正读的控制面表（`watch.rs::detect_interval_blocking`）。
 /// `detect_interval` 为 None / 非正数时写 NULL（轮询退回缺省 30 s）。
-pub fn upsert_env_config_blocking(env_id: &str, detect_interval: Option<i64>, config_json: &str) -> rusqlite::Result<()> {
-    let conn = open()?;
+pub fn upsert_env_config_blocking_at(
+    sqlite_path: &Path,
+    env_id: &str,
+    detect_interval: Option<i64>,
+    config_json: &str,
+) -> rusqlite::Result<()> {
+    let conn = open_rw_at(sqlite_path)?;
     let interval = detect_interval.filter(|secs| *secs > 0);
     conn.execute(
         "INSERT INTO remote_sync_env_config (env_id, detect_interval, config, updated_at) VALUES (?1, ?2, ?3, ?4)
@@ -849,6 +905,63 @@ pub async fn verify_cloned_file(
 }
 
 #[cfg(test)]
+pub(crate) fn test_get_verify_detail(sqlite_path: &Path, file_name: &str) -> String {
+    let conn = open_rw_at(sqlite_path).unwrap();
+    conn.query_row(
+        "SELECT verify_detail FROM e3d_sync_ledger WHERE file_name = ?1",
+        params![file_name],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn test_insert_ledger_activity_row(
+    sqlite_path: &Path,
+    id: &str,
+    direction: &str,
+    location: &str,
+    file_name: &str,
+    sesno_from: Option<i64>,
+    sesno_to: Option<i64>,
+    sesno_seen: Option<i64>,
+    diff: Option<(i64, i64, i64, &str)>,
+    verify_status: &str,
+    created_at: &str,
+) {
+    let conn = open_rw_at(sqlite_path).unwrap();
+    let (di, dd, dm, ds) = match diff {
+        Some((i, d, m, s)) => (Some(i), Some(d), Some(m), Some(s)),
+        None => (None, None, None, None),
+    };
+    conn.execute(
+        "INSERT INTO e3d_sync_ledger (
+            id, msg_id, direction, location, file_name, file_hash,
+            sesno_from, sesno_to, sesno_seen,
+            diff_inserted, diff_deleted, diff_modified, diff_status,
+            verify_status, verify_detail, msg_timestamp, created_at
+        ) VALUES (?1, 'm', ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, ?13)",
+        params![
+            id,
+            direction,
+            location,
+            file_name,
+            sesno_from,
+            sesno_to,
+            sesno_seen,
+            di,
+            dd,
+            dm,
+            ds,
+            verify_status,
+            created_at,
+        ],
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1021,27 +1134,23 @@ mod tests {
         let paths_a = crate::relay::paths::RelayPaths::under(dir_a.path());
         let paths_b = crate::relay::paths::RelayPaths::under(dir_b.path());
 
-        crate::relay::paths::with_active(paths_a.clone(), || {
-            let path = ensure_schema_blocking().unwrap();
-            assert_eq!(path, resolve_db_path());
-            assert_eq!(path, crate::relay::paths::sqlite_path());
-        });
-        crate::relay::paths::with_active(paths_b.clone(), || {
-            let conn = open().unwrap();
-            let inbox: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'relay_inbox'",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(inbox, 1, "后打开的另一个库也要建表");
-            let again = open().unwrap();
-            let rows: i64 = again
-                .query_row("SELECT COUNT(*) FROM relay_inbox", [], |row| row.get(0))
-                .unwrap();
-            assert_eq!(rows, 0);
-        });
+        let path_a = ensure_schema_blocking_at(&paths_a.sqlite).unwrap();
+        assert_eq!(path_a, paths_a.sqlite.to_string_lossy());
+
+        let conn = open_rw_at(&paths_b.sqlite).unwrap();
+        let inbox: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'relay_inbox'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(inbox, 1, "后打开的另一个库也要建表");
+        let again = open_rw_at(&paths_b.sqlite).unwrap();
+        let rows: i64 = again
+            .query_row("SELECT COUNT(*) FROM relay_inbox", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
 
         let conn = Connection::open(&paths_a.sqlite).unwrap();
         let ledger: i64 = conn
@@ -1052,5 +1161,43 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ledger, 1);
+    }
+
+    #[test]
+    fn open_recreates_schema_after_sqlite_deleted_and_enables_wal_normal() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::relay::paths::RelayPaths::under(dir.path());
+        let conn = open_rw_at(&paths.sqlite).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        let sync_mode: i64 = conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        assert_eq!(sync_mode, 1);
+        drop(conn);
+
+        std::fs::remove_file(&paths.sqlite).unwrap();
+        let reopened = open_rw_at(&paths.sqlite).unwrap();
+        let cnt: i64 = reopened
+            .query_row("SELECT COUNT(*) FROM e3d_sync_ledger", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 0);
+        drop(reopened);
+
+        // 若删库后被 db_index 等同库写侧抢先重建文件，open_rw_at 仍须补齐台账表。
+        std::fs::remove_file(&paths.sqlite).unwrap();
+        {
+            let partial = Connection::open(&paths.sqlite).unwrap();
+            partial
+                .execute_batch("CREATE TABLE db_file_index (id INTEGER);")
+                .unwrap();
+        }
+        let repaired = open_rw_at(&paths.sqlite).unwrap();
+        let wm_cnt: i64 = repaired
+            .query_row("SELECT COUNT(*) FROM relay_sync_watermark", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(wm_cnt, 0);
     }
 }

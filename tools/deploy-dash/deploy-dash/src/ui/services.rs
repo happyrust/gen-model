@@ -474,7 +474,7 @@ impl DashApp {
         let url = self.st.snapshot.as_ref().map(|s| match svc {
             Svc::Frontend => s.urls.frontend.clone(),
             Svc::Backend => s.urls.backend.clone(),
-            Svc::RsServer => s.urls.rs_server.clone(),
+            Svc::RsServer => self.rs_server_open_url(&s.urls.rs_server),
             _ => String::new(),
         });
         let log_dir = self

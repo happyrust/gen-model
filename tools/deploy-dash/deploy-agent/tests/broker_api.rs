@@ -238,3 +238,44 @@ async fn a_real_mosquitto_starts_and_stops_on_a_random_port() {
     drop(_stop);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quiesced_broker_rejects_mutations_with_409_busy_while_reads_succeed() {
+    let root = temp_root("quiesced-http");
+    let h = start(&root).await;
+    let addr = h.local_addr();
+
+    assert!(!deploy_agent::broker::quiesce(&root));
+
+    let st = call(addr, "GET", "/v1/broker/status", None).await;
+    assert_eq!(st.status, 200, "{}", st.body);
+    let accts = call(addr, "GET", "/v1/broker/accounts", None).await;
+    assert_eq!(accts.status, 200, "{}", accts.body);
+
+    for (method, path, body) in [
+        ("POST", "/v1/broker/start", Some("{}")),
+        ("POST", "/v1/broker/stop", None),
+        ("PUT", "/v1/broker/accounts", Some(r#"{"group_id":"scb-main","password":"0123456789abcdef"}"#)),
+        ("DELETE", "/v1/broker/accounts", Some(r#"{"group_id":"scb-main"}"#)),
+    ] {
+        let resp = call(addr, method, path, body).await;
+        assert_eq!(
+            (resp.status, resp.error().as_str()),
+            (409, proto::error_code::BUSY),
+            "{method} {path} -> {}",
+            resp.body
+        );
+    }
+
+    assert_eq!(deploy_agent::broker::resume(&root), Ok(false));
+    let after = call(addr, "POST", "/v1/broker/start", Some("{}")).await;
+    assert_eq!(
+        (after.status, after.error().as_str()),
+        (409, proto::error_code::BROKER_NOT_INSTALLED),
+        "{}",
+        after.body
+    );
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}

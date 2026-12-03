@@ -46,7 +46,9 @@ impl AgentBackend for AgentAdapter {
             .name("agent-adapter".into())
             .spawn(move || {
                 while let Ok(ev) = rx.recv_blocking() {
-                    if !sink.send(to_backend(ev)) {
+                    if let Some(be) = to_backend(ev)
+                        && !sink.send(be)
+                    {
                         return;
                     }
                 }
@@ -104,9 +106,9 @@ pub fn backend_factory(mock: bool) -> agent::BackendFactory {
     })
 }
 
-/// `UiEvent` → `BackendEvent`（同名同序，一一对应）。
-pub fn to_backend(ev: UiEvent) -> BackendEvent {
-    match ev {
+/// `UiEvent` → `BackendEvent`（同名同序，一一对应；桌面端专用事件返回 `None`）。
+pub fn to_backend(ev: UiEvent) -> Option<BackendEvent> {
+    Some(match ev {
         UiEvent::Snapshot(s) => BackendEvent::Snapshot(Box::new(stack_state(*s))),
         UiEvent::SnapshotFailed { reason } => BackendEvent::SnapshotFailed { reason },
         UiEvent::Metrics(m) => BackendEvent::Metrics(Box::new(metrics(&m))),
@@ -119,9 +121,10 @@ pub fn to_backend(ev: UiEvent) -> BackendEvent {
         UiEvent::DownBusy { reasons } => BackendEvent::DownBusy { reasons },
         UiEvent::Dbnums(rows) => BackendEvent::Dbnums(rows.into_iter().map(dbnum).collect()),
         UiEvent::Rooms(read) => BackendEvent::Rooms(Box::new(rooms_read(*read))),
+        UiEvent::RsForwardUsers(_) => return None,
         UiEvent::UpdatePreview(rows) => BackendEvent::UpdatePreview(rows),
         UiEvent::HistorySeed(seed) => BackendEvent::HistorySeed(Box::new(history(&seed))),
-    }
+    })
 }
 
 /// `BackendCommand` → `Command`。线上来的 `unknown`（新面板发给老代理的服务名、故障名）认不出就丢掉。
@@ -679,10 +682,10 @@ mod tests {
     #[test]
     fn events_keep_every_field() {
         let line = LogLine { time: "15:32:07.120".into(), source: LogSource::Panel, level: LogLevel::Warn, text: "面板自己的一行".into() };
-        let BackendEvent::LogLines(lines) = to_backend(UiEvent::LogLines(vec![line])) else { panic!() };
+        let BackendEvent::LogLines(lines) = to_backend(UiEvent::LogLines(vec![line])).unwrap() else { panic!() };
         assert_eq!(lines, [agent::LogLine { time: "15:32:07.120".into(), source: proto::LogSourceName::Agent, level: proto::LogLevel::Warn, text: "面板自己的一行".into() }]);
 
-        let ev = to_backend(UiEvent::JobFinished { id: 9, kind: model::JobKind::Stop(model::Svc::Frontend), exit_code: 6, message: "后端正在忙".into() });
+        let ev = to_backend(UiEvent::JobFinished { id: 9, kind: model::JobKind::Stop(model::Svc::Frontend), exit_code: 6, message: "后端正在忙".into() }).unwrap();
         assert!(matches!(ev, BackendEvent::JobFinished { id: 9, kind: agent::JobKind::Stop(proto::SvcName::Frontend), exit_code: 6, ref message } if message == "后端正在忙"));
 
         let seed = model::HistorySeed {
@@ -693,14 +696,14 @@ mod tests {
             commit: Vec::new(),
             queue: vec![3.0],
         };
-        let BackendEvent::HistorySeed(h) = to_backend(UiEvent::HistorySeed(Box::new(seed))) else { panic!() };
+        let BackendEvent::HistorySeed(h) = to_backend(UiEvent::HistorySeed(Box::new(seed))).unwrap() else { panic!() };
         assert_eq!((h.step_secs, h.states.len(), h.cpu.len()), (5, 4, 4));
         assert_eq!((h.states[0][0].ago_secs, h.states[0][0].state), (90.0, proto::SvcState::Bad));
         assert_eq!(h.cpu[0], [Some(1.5), None]);
         assert_eq!(h.disk, [15.0, 12.0]);
 
         let rows = vec![model::DbnumRow { dbnum: 7997, initialized: true, db_type: "DESI".into(), name: "/1RX-ARCHHB".into(), file_size: 23_330_816, pieces: None }];
-        let BackendEvent::Dbnums(d) = to_backend(UiEvent::Dbnums(rows)) else { panic!() };
+        let BackendEvent::Dbnums(d) = to_backend(UiEvent::Dbnums(rows)).unwrap() else { panic!() };
         assert_eq!((d[0].dbnum, d[0].pieces, d[0].db_type.as_str()), (7997, None, "DESI"), "数不出来的件数仍是 null，不是 0");
     }
 
@@ -722,7 +725,7 @@ mod tests {
                 RoomRow { refno: "24381_230".into(), room_num: "R102".into(), name: "/1RX-RM01-R102".into(), dbnum: Some(7997), panel_count: 2, member_count: Some(0) },
             ],
         };
-        let BackendEvent::Rooms(got) = to_backend(UiEvent::Rooms(Box::new(read))) else { panic!() };
+        let BackendEvent::Rooms(got) = to_backend(UiEvent::Rooms(Box::new(read))).unwrap() else { panic!() };
         let want = proto::RoomsRead {
             state: "ok".into(),
             reason: "有 1 个库还欠着重算".into(),
@@ -740,7 +743,7 @@ mod tests {
 
         // 读不到清单的结果：两边造出来的一样（不带行、构件数「不知道」、欠账的库「不知道」）
         let down = RoomsRead::unavailable(room_list::state::BACKEND_DOWN, "后端没在运行");
-        let BackendEvent::Rooms(got) = to_backend(UiEvent::Rooms(Box::new(down))) else { panic!() };
+        let BackendEvent::Rooms(got) = to_backend(UiEvent::Rooms(Box::new(down))).unwrap() else { panic!() };
         assert_eq!(*got, proto::RoomsRead::unavailable(proto::rooms_state::BACKEND_DOWN, "后端没在运行"));
         assert_eq!((got.owed_dbnums.clone(), got.rooms.len(), got.counts.as_str()), (None, 0, "unknown"));
 
@@ -776,12 +779,12 @@ mod tests {
             services: Vec::new(),
             watchdog: None,
         };
-        let BackendEvent::Snapshot(st) = to_backend(UiEvent::Snapshot(Box::new(snapshot("g7")))) else { panic!() };
+        let BackendEvent::Snapshot(st) = to_backend(UiEvent::Snapshot(Box::new(snapshot("g7")))).unwrap() else { panic!() };
         let b = st.backend.as_ref().unwrap();
         assert_eq!((b.room_status.as_str(), b.room_generation.as_str()), ("ready", "g7"));
         assert!(proto::encode(b).contains(r#""room_generation":"g7""#));
 
-        let BackendEvent::Snapshot(st) = to_backend(UiEvent::Snapshot(Box::new(snapshot("")))) else { panic!() };
+        let BackendEvent::Snapshot(st) = to_backend(UiEvent::Snapshot(Box::new(snapshot("")))).unwrap() else { panic!() };
         let b = st.backend.as_ref().unwrap();
         assert_eq!(b.room_generation, "");
         assert!(!proto::encode(b).contains("room_generation"), "没有代号就不发这一格");

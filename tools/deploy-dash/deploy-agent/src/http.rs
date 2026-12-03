@@ -17,18 +17,30 @@ pub const MAX_BODY: usize = 1024 * 1024;
 pub const MAX_BLOB_BODY: usize = 8 * 1024 * 1024;
 /// 网页面板老的推程序接口 `PUT /v1/services/upload` 的上限：网页按 2 MiB 一块传，留一倍余量。
 pub const MAX_SERVICE_UPLOAD_BODY: usize = 4 * 1024 * 1024;
+/// 元数据规则库 Excel 导入接口 `PUT /v1/meta-rules/sets/<id>/import-excel` 的请求体上限（16 MiB）。
+pub const MAX_META_EXCEL_BODY: usize = 16 * 1024 * 1024;
+/// 元数据规则库公称直径对照文本导入接口 `PUT /v1/meta-rules/sets/<id>/import-dn` 的请求体上限（2 MiB）。
+pub const MAX_META_DN_BODY: usize = 2 * 1024 * 1024;
+/// 元数据规则库规则包导入接口 `POST /v1/meta-rules/sets/import-bundle` 的请求体上限（8 MiB）。
+pub const MAX_META_BUNDLE_BODY: usize = 8 * 1024 * 1024;
+/// 元数据规则库电气大宗材料表导入接口 `PUT /v1/meta-rules/sets/<id>/import-dq-material` 的请求体上限（8 MiB）。
+pub const MAX_META_DQ_EXCEL_BODY: usize = 8 * 1024 * 1024;
 const MAX_HEADERS: usize = 48;
 
 /// 按路径决定请求体上限。
 ///
 /// 设计 4.5 只给 `PUT /v1/upgrade/sessions/<id>/blobs/<sha256>` 这一条路由放宽到 8 MiB；
-/// `PUT /v1/services/upload` 在下线之前单给 4 MiB；别的路由仍是 1 MiB（不然谁都能拿 8 MiB 打过来）。
+/// `PUT /v1/services/upload` 在下线之前单给 4 MiB；元数据规则导入给 16 MiB / 8 MiB / 2 MiB；别的路由仍是 1 MiB（不然谁都能拿大请求体打过来）。
 /// 判定必须在**读完头之后、读体之前**做，所以这里是独立函数而不是常量。
 pub fn body_limit_for(path: &str) -> usize {
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     match parts.as_slice() {
         ["v1", "upgrade", "sessions", _, "blobs", _] => MAX_BLOB_BODY,
         ["v1", "services", "upload"] => MAX_SERVICE_UPLOAD_BODY,
+        ["v1", "meta-rules", "sets", _, "import-excel"] | ["v1", "sites", _, "meta-rules", "sets", _, "import-excel"] => MAX_META_EXCEL_BODY,
+        ["v1", "meta-rules", "sets", _, "import-dn"] | ["v1", "sites", _, "meta-rules", "sets", _, "import-dn"] => MAX_META_DN_BODY,
+        ["v1", "meta-rules", "sets", _, "import-dq-material"] | ["v1", "sites", _, "meta-rules", "sets", _, "import-dq-material"] => MAX_META_DQ_EXCEL_BODY,
+        ["v1", "meta-rules", "sets", "import-bundle"] | ["v1", "sites", _, "meta-rules", "sets", "import-bundle"] => MAX_META_BUNDLE_BODY,
         _ => MAX_BODY,
     }
 }
@@ -458,6 +470,15 @@ mod tests {
         assert_eq!(body_limit_for("/v1/services/upgrade"), MAX_BODY);
         assert_eq!(body_limit_for("/v1/services/upload/x"), MAX_BODY);
         assert_eq!(MAX_SERVICE_UPLOAD_BODY, 4 * 1024 * 1024, "网页一块 2 MiB，留一倍余量");
+
+        assert_eq!(body_limit_for("/v1/meta-rules/sets/s1/import-excel"), MAX_META_EXCEL_BODY);
+        assert_eq!(body_limit_for("/v1/sites/alpha/meta-rules/sets/s1/import-excel"), MAX_META_EXCEL_BODY);
+        assert_eq!(body_limit_for("/v1/meta-rules/sets/s1/import-dn"), MAX_META_DN_BODY);
+        assert_eq!(body_limit_for("/v1/sites/alpha/meta-rules/sets/s1/import-dn"), MAX_META_DN_BODY);
+        assert_eq!(body_limit_for("/v1/meta-rules/sets/import-bundle"), MAX_META_BUNDLE_BODY);
+        assert_eq!(body_limit_for("/v1/sites/alpha/meta-rules/sets/import-bundle"), MAX_META_BUNDLE_BODY);
+        assert_eq!(body_limit_for("/v1/meta-rules/state"), MAX_BODY);
+        assert_eq!(body_limit_for("/v1/meta-rules/sets/s1/classes"), MAX_BODY);
     }
 
     #[test]

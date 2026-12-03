@@ -1,7 +1,6 @@
-//! 中继目录布局（规范 8.1.1）：全部路径从这里来，不看进程当前目录。
+//! 中继目录布局（规范 8.1.1）：全部路径从这里来，显式传给中继各模块。
 
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelayPaths {
@@ -32,51 +31,6 @@ impl RelayPaths {
         std::fs::create_dir_all(&self.temp)?;
         Ok(())
     }
-}
-
-static ACTIVE: RwLock<Option<RelayPaths>> = RwLock::new(None);
-
-pub fn set_active(paths: RelayPaths) {
-    *ACTIVE.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(paths);
-}
-
-pub fn clear_active() {
-    *ACTIVE.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-}
-
-pub fn active() -> Option<RelayPaths> {
-    ACTIVE
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
-}
-
-/// 台账 / 文件索引共用的 sqlite。没人 `set_active` 时给一个相对名，调用方应在激活时先设好。
-pub fn sqlite_path() -> String {
-    active()
-        .map(|paths| paths.sqlite.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "relay.sqlite".to_string())
-}
-
-/// 测试共用这一把锁：`set_active` 是进程全局，并行的 `cargo test` 会互相改掉路径。
-#[cfg(test)]
-pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// 测试里临时换路径，结束时还原。
-pub fn with_active<T>(paths: RelayPaths, body: impl FnOnce() -> T) -> T {
-    #[cfg(test)]
-    let _guard = test_lock();
-    let previous = active();
-    set_active(paths);
-    let result = body();
-    match previous {
-        Some(paths) => set_active(paths),
-        None => clear_active(),
-    }
-    result
 }
 
 /// `<DbOption.toml 所在目录>/relay`。

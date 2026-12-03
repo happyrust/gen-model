@@ -12,11 +12,14 @@ import SparkLine from '../../components/common/SparkLine.vue';
 import TickCells from '../../components/common/TickCells.vue';
 import AppIcon from '../../components/icons/AppIcon.vue';
 import SvcIcon from '../../components/icons/SvcIcon.vue';
+import EssentialDetailPop from '../../components/pops/EssentialDetailPop.vue';
 import ServiceRowMenu from '../../components/pops/ServiceRowMenu.vue';
 import { useFleetStore } from '../../stores/fleetStore';
 import { useLogStore } from '../../stores/logStore';
+import { useRsForwardStore } from '../../stores/rsForwardStore';
 import { useStatusStore, type HistPoint, type StatusCtx } from '../../stores/statusStore';
 import { useUiStore } from '../../stores/uiStore';
+import { formatRsForwardUserLabel } from '../../domain/rsForward';
 import ServiceVersionCell from './ServiceVersionCell.vue';
 
 // 代理答复里的一项：字段按接口约定取，这一层不逐个定类型
@@ -28,6 +31,7 @@ const ui = useUiStore();
 const fleet = useFleetStore();
 const status = useStatusStore();
 const log = useLogStore();
+const rsForward = useRsForwardStore();
 
 const r = computed(() => {
   const s = props.s, c = props.ctx, st = status.lastStatus;
@@ -40,9 +44,14 @@ const r = computed(() => {
   // 名字下面的一行小字：端口和进程号
   const port = s.port ? '端口 ' + s.port : '';
   const pid = enabled ? (proc ? 'PID ' + s.pid : 'PID —') : '';
-  const rsOpenUrl: string = name === 'rs_server' && enabled && s.state === 'ok' ? serviceWebUrl(s, st, fleet.activeBase, fleet.origin) : '';
+  const rawRsOpenUrl: string = name === 'rs_server' && enabled && s.state === 'ok' ? serviceWebUrl(s, st, fleet.activeBase, fleet.origin) : '';
+  const rsOpenUrl: string = rawRsOpenUrl ? rsForward.resolveRsUrl(rawRsOpenUrl) : '';
   const ttlTip = name === 'rs_server'
-    ? (rsOpenUrl ? `打开 rs-plant（${rsOpenUrl}）` : (enabled ? `${rsServerDownReason(s)}，点击看日志` : `看 ${title} 的日志`))
+    ? (rsOpenUrl
+      ? (rsForward.selectedUser
+        ? `打开 rs-plant（${formatRsForwardUserLabel(rsForward.selectedUser)} · ${rsForward.major} · ${rsForward.role}）`
+        : `打开 rs-plant（${rsOpenUrl}）`)
+      : (enabled ? `${rsServerDownReason(s)}，点击看日志` : `看 ${title} 的日志`))
     : `看 ${title} 的日志`;
 
   // 状态一格。kind 决定画法，why 是状态词后面跟的简短原因
@@ -137,12 +146,15 @@ function onRow(e: MouseEvent): void {
 function openMenu(e: MouseEvent): void {
   ui.popOpen(e.currentTarget as HTMLElement, ServiceRowMenu, { name: props.s.name }, { align: 'end', role: 'menu' });
 }
+function openEssentialDetail(e: MouseEvent): void {
+  ui.popOpen(e.currentTarget as HTMLElement, EssentialDetailPop, {});
+}
 </script>
 
 <template>
   <tr class="svc-row" :class="r.cls" :data-svc="r.name" @click="onRow">
     <td class="col-svc"><div class="svc-name"><span class="svc-ico"><SvcIcon :name="r.name" /></span><span class="svc-text"><button type="button" class="svc-ttl" :data-open-svc="r.name === 'rs_server' ? r.name : undefined" :data-log="r.name === 'rs_server' ? undefined : r.name" :data-tip="r.ttlTip" @click="onTitle">{{ r.title }}<AppIcon v-if="r.rsOpenUrl" name="ext" cls="sm" /></button><span class="svc-sub" :data-tip="r.subTip || undefined"><template v-if="r.subDash">—</template><template v-else>{{ r.port }}<span v-if="r.pid" class="svc-pid">{{ r.pidSep }}{{ r.pid }}</span></template></span></span></div></td>
-    <td class="col-state"><span class="st" :tabindex="r.tip ? '0' : undefined" :data-tip="r.tip || undefined"><span v-if="r.kind === 'queued'" class="st-why">排队</span><template v-else-if="r.kind === 'busy'"><span class="spin"></span>{{ r.busyWord }}</template><span v-else-if="r.kind === 'disabled'" class="st-pill dis">未启用</span><template v-else-if="r.kind === 'essbad'"><span class="st-pill bad"><AppIcon name="x" />必备数据没入库</span><span class="st-why">{{ r.why }}</span></template><template v-else-if="r.kind === 'degraded'"><span class="st-pill warn"><AppIcon name="alert" />降级</span><span class="st-why">{{ r.why }}</span></template><template v-else-if="r.kind === 'essbusy'"><span class="spin"></span>{{ r.why }}</template><template v-else-if="r.kind === 'ok'"><span class="dot ok"></span>正常<span v-if="r.why" class="st-why">{{ r.why }}</span></template><template v-else-if="r.kind === 'bad'"><span class="st-pill bad"><AppIcon name="x" />异常</span><span class="st-why">{{ r.why }}</span></template><template v-else-if="r.kind === 'waitlong'"><span class="st-pill warn"><AppIcon name="alert" />等待</span><span class="st-why">{{ r.why }}</span></template><template v-else-if="r.kind === 'waiting'"><AppIcon name="clock" />等待<span class="st-dur">{{ r.dur }}</span></template><span v-else-if="r.kind === 'stopped'" class="st-pill off"><AppIcon name="square" />已停止</span><template v-else><span class="st-pill off">{{ r.stateWord }}</span><span class="st-why">{{ r.why }}</span></template></span><span v-if="r.wdLine" class="wd-line" :class="r.wdLine.tone" :data-tip="r.wdLine.tip || undefined">{{ r.wdLine.text }}</span></td>
+    <td class="col-state"><span class="st" :tabindex="r.tip ? '0' : undefined" :data-tip="r.tip || undefined"><span v-if="r.kind === 'queued'" class="st-why">排队</span><template v-else-if="r.kind === 'busy'"><span class="spin"></span>{{ r.busyWord }}</template><span v-else-if="r.kind === 'disabled'" class="st-pill dis">未启用</span><template v-else-if="r.kind === 'essbad'"><span class="st-pill warn"><AppIcon name="alert" />必备数据部分跳过</span><span class="st-why">{{ r.why }}</span><button type="button" class="link-btn" data-act="essential-detail" @click.stop="openEssentialDetail">查看详情</button></template><template v-else-if="r.kind === 'degraded'"><span class="st-pill warn"><AppIcon name="alert" />降级</span><span class="st-why">{{ r.why }}</span></template><template v-else-if="r.kind === 'essbusy'"><span class="spin"></span>{{ r.why }}</template><template v-else-if="r.kind === 'ok'"><span class="dot ok"></span>正常<span v-if="r.why" class="st-why">{{ r.why }}</span></template><template v-else-if="r.kind === 'bad'"><span class="st-pill bad"><AppIcon name="x" />异常</span><span v-if="r.why" class="st-why">{{ r.why }}</span></template><template v-else-if="r.kind === 'waitlong'"><span class="st-pill warn"><AppIcon name="alert" />等待</span><span class="st-why">{{ r.why }}</span></template><template v-else-if="r.kind === 'waiting'"><AppIcon name="clock" />等待<span class="st-dur">{{ r.dur }}</span></template><span v-else-if="r.kind === 'stopped'" class="st-pill off"><AppIcon name="square" />已停止</span><template v-else><span class="st-pill off">{{ r.stateWord }}</span><span class="st-why">{{ r.why }}</span></template></span><span v-if="r.wdLine" class="wd-line" :class="r.wdLine.tone" :data-tip="r.wdLine.tip || undefined">{{ r.wdLine.text }}</span></td>
     <td class="col-hist"><div v-if="r.enabled" class="ticks mini" :data-tip="TICK_TIP"><TickCells :pick="pickState" /></div><span v-else class="dash">—</span></td>
     <td class="col-cpu num"><span v-if="r.cpu" class="metric"><SparkLine :points="cpuPoints" :floor="10" /><span class="metric-val">{{ r.cpu }}</span></span><span v-else class="dash">—</span></td>
     <td class="col-mem num"><span v-if="r.mem" class="metric" :data-tip="r.overTip || undefined"><SparkLine :points="memPoints" :floor="0.1" /><span class="metric-val" :class="{ bad: r.over }">{{ r.mem }}</span></span><span v-else class="dash">—</span></td>

@@ -19,7 +19,7 @@ import {
   collabOpLabel, collabOpenBucket, collabPlanFromDraft, collabPollDue, collabPrecheck, collabProjectByKey, collabRemoveSteps,
   collabRetryPlan, collabRunDeploy, collabRunSteps, collabSameMember, collabSelectedEdge, collabServerCapsOf,
   collabServerNameOf, collabSiteArg, collabStatusEntries, collabStatusPlan, collabSummaryText, collabUnwrap, collabUsername,
-  collabWithoutMember, convergence, validateCollabPlan
+  collabWithoutMember, convergence, planSteps, validateCollabPlan
 } from '../domain/collabPlan.js';
 import { liveEvents, liveMerge, livePollMs } from '../domain/collabLive.js';
 import { api, type ApiData, type ApiOptions } from '../services/apiClient';
@@ -534,7 +534,8 @@ export const useCollabStore = defineStore('collab', () => {
     render();
     let result: Loose = null;
     try {
-      result = await collabRunDeploy(plan, io(epoch));
+      const singleRotate = plan && plan.mode === 'rotate' && Array.isArray(plan.members) && plan.members.length === 1;
+      result = singleRotate ? await collabRunSteps(planSteps(plan), plan, io(epoch)) : await collabRunDeploy(plan, io(epoch));
     } finally {
       if (epoch === s.epoch) s.busy = false;
     }
@@ -542,7 +543,10 @@ export const useCollabStore = defineStore('collab', () => {
     s.result = result;
     s.live = '';
     render();
-    if (result && result.ok && !result.stopped) await waitConverge(plan, epoch);
+    if (result && result.ok && !result.stopped) {
+      if ((plan.members || []).length >= 2) await waitConverge(plan, epoch);
+      else s.converge = { ok: true, reasons: [] };
+    }
     if (epoch === s.epoch) render();
   }
   // 旧的 collabConfirmDeploy()
@@ -800,6 +804,7 @@ export const useCollabStore = defineStore('collab', () => {
   function goStatus(project: Loose): void {
     s.stage = 'status';
     s.groupKey = project.key;
+    s.draft = null;
     s.doctor = null;
     s.memberOpen = '';
     s.topoSel = '';
@@ -849,9 +854,9 @@ export const useCollabStore = defineStore('collab', () => {
     return result;
   }
   // 旧的 collabRotate(skipConfirm)
-  async function rotate(skipConfirm?: boolean): Promise<void> {
-    const plan = (s.draft && s.draft._plan) || statusPlan();
-    if (!plan) return;
+  async function rotate(skipConfirm?: boolean, overridePlan?: Loose): Promise<void> {
+    const plan = overridePlan || (s.stage === 'status' ? statusPlan() : ((s.draft && s.draft._plan) || statusPlan()));
+    if (!plan || !(plan.members && plan.members.length)) return;
     if (!skipConfirm) { opOpenRotate(); return; }
     secrets = collabGenerateSecrets();
     const nextPlan = Object.assign({}, plan, { mode: 'rotate', secrets: secrets, revSame: true });
@@ -882,7 +887,10 @@ export const useCollabStore = defineStore('collab', () => {
     const result = await runOpList(collabRemoveSteps(plan, memberKey), runPlan);
     if (!result) return;
     ui.toast(result.ok ? '已移出' : '移出没全部做成', result.ok ? 'ok' : 'bad');
-    if (result.ok && rotateAfter) { await rotate(true); return; }
+    if (result.ok && rotateAfter && (reduced.members || []).length > 0) {
+      await rotate(true, Object.assign({}, reduced, { groupDoc: doc, plannedRev: doc.rev }));
+      return;
+    }
     if (result.ok) ui.toast('建议轮换密钥。', 'warn', { actionLabel: '轮换密钥', onAction: function () { rotate(); }, sticky: true });
     s.epoch += 1;
     await refreshFleet();
@@ -1080,7 +1088,7 @@ export const useCollabStore = defineStore('collab', () => {
   }
   // 旧的 collabOpOpenRotate()
   function opOpenRotate(): void {
-    const plan = (s.draft && s.draft._plan) || statusPlan();
+    const plan = s.stage === 'status' ? statusPlan() : ((s.draft && s.draft._plan) || statusPlan());
     if (!plan) return;
     const n = (plan.members || []).length;
     const who = collabServerNameOf(s.fleet, plan.broker && (plan.broker.origin || plan.broker.server)) || '中继';

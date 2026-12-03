@@ -28,3 +28,8 @@ export const QUEUE_MODE_KEY = 'aios_dash_queue_mode';
  * { tabs, activeTab, history, favorites, pinned, limit }。新页面才有，旧页面不读。
  */
 export const DATA_PAGE_KEY_PREFIX = 'aios_dash_data:';
+/**
+ * rs-server `/forward` 测试人员选择记忆，键前缀后接「服务器|站点」。
+ * 值是 JSON：{ code, major, role }。
+ */
+export const RS_FORWARD_KEY_PREFIX = 'aios_dash_rs_forward:';

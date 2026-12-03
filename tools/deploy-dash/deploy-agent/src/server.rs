@@ -252,6 +252,8 @@ pub(crate) struct Site {
     pub(crate) collab_mock: Mutex<crate::collab::MockState>,
     /// 模拟站点的样例库（数据管理页，ADR-109），第一次用到时建。真站点连自己的库，不用这份。
     pub(crate) db_mock: Mutex<Option<crate::db_mock::MockDb>>,
+    /// 模拟站点的元数据规则库状态，第一次用到时建。
+    pub(crate) meta_rules_mock: Mutex<Option<crate::meta_rules::MockMetaRulesState>>,
 }
 
 impl Site {
@@ -278,6 +280,7 @@ impl Site {
             watchdog_save: tokio::sync::Mutex::new(()),
             collab_mock: Mutex::new(crate::collab::MockState::default()),
             db_mock: Mutex::new(None),
+            meta_rules_mock: Mutex::new(None),
             root,
         }
     }
@@ -1566,6 +1569,12 @@ fn allowed(segs: &[&str]) -> Option<&'static str> {
     if let Some(allow) = crate::db_admin::method_allow(segs) {
         return Some(allow);
     }
+    if let Some(allow) = crate::meta_rules::method_allow(segs) {
+        return Some(allow);
+    }
+    if let Some(allow) = crate::rs_forward::method_allow(segs) {
+        return Some(allow);
+    }
     if let Some(allow) = crate::rule_check::method_allow(segs) {
         return Some(allow);
     }
@@ -1671,6 +1680,7 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         ("GET", ["v1", "rooms"]) => h_rooms(sh, site, &req).await,
         ("GET", ["v1", "project"]) => h_project(site).await,
         ("GET", ["v1", "project", "elements"]) => h_project_elements(site, &req).await,
+        ("GET", ["v1", "db-hex"]) => h_db_hex(site, &req).await,
         ("GET", ["v1", "name-diff"]) => h_name_diff(site, &req).await,
         ("GET", ["v1", "config"]) => h_config(sh, site).await,
         ("PUT", ["v1", "config", "project"]) => match parse_body::<ConfigureRequest>(&req) {
@@ -1714,6 +1724,10 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         (_, ["v1", "broker", ..]) => crate::broker::handle(sh, &req).await,
         // 数据管理（ADR-109）：每个站点连自己的库
         (_, ["v1", "db", ..]) => crate::db_admin::handle(sh, site, &req).await,
+        // 元数据规则库：每个站点转给自己的 rs-server
+        (_, ["v1", "meta-rules", ..]) => crate::meta_rules::handle(sh, site, &req).await,
+        // rs-server 测试人员列表：每个站点转给自己的 rs-server
+        (_, ["v1", "rs-server", ..]) => crate::rs_forward::handle(sh, site, &req).await,
         // 规范校验目录与 rule_check.toml 只读监控
         (_, ["v1", "rule-check", ..]) => crate::rule_check::handle(sh, site, &req).await,
         // 自动升级（设计第 4 节）：现状、随机数、会话与清单、传内容、历史
@@ -2611,7 +2625,15 @@ async fn handle_upgrade(sh: &Arc<Shared>, req: &mut Request, r: OwnedUpgradeRout
 /// 免令牌模式下不带令牌就能读到。查询串不算在段里；元素明细带站点的写法（`/v1/sites/{站点}/project/elements`）也认。
 fn token_even_when_open(path: &str) -> bool {
     let segs: Vec<&str> = path.split('?').next().unwrap_or_default().split('/').filter(|s| !s.is_empty()).collect();
-    matches!(segs.as_slice(), ["v1", "fs" | "e3d" | "db", ..] | ["v1", "project", "elements"] | ["v1", "sites", _, "project", "elements"])
+    matches!(
+        segs.as_slice(),
+        ["v1", "fs" | "e3d" | "db" | "meta-rules" | "rs-server", ..]
+            | ["v1", "db-hex"]
+            | ["v1", "project", "elements"]
+            | ["v1", "sites", _, "db-hex"]
+            | ["v1", "sites", _, "project", "elements"]
+            | ["v1", "sites", _, "meta-rules" | "rs-server", ..]
+    )
 }
 
 async fn authorized_async(sh: &Arc<Shared>, req: &Request) -> bool {
@@ -2709,7 +2731,7 @@ fn cors_with_origin(sh: &Shared, origin: Option<&str>, resp: Response) -> Respon
     };
     let resp = resp
         .with_header("Access-Control-Allow-Origin", allow)
-        .with_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+        .with_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
         .with_header("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS);
     if allow == "*" { resp } else { resp.with_header("Vary", "Origin") }
 }
@@ -2848,6 +2870,8 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         // 有这一项 = 代理有 `GET /v1/project`、`GET /v1/project/elements` 与 `reinit_meta` 任务（ADR-108）；
         // 后端给不给得出看答复里的 `state`。
         "project",
+        // 有这一项 = 代理有 `GET /v1/db-hex` 二进制排查入口（免令牌模式下照旧要令牌）。
+        "db_hex",
         // 有这一项 = 代理有 `GET /v1/name-diff`（名称口径，gen-model ADR-098）；后端给不给得出看答复里的 `state`。
         "name_diff",
         // 有这一项 = 代理有 `GET /v1/rule-check/overview`（只读规范校验目录与 rule_check.toml 状态）。
@@ -3820,6 +3844,148 @@ async fn h_project_elements(site: &Site, req: &Request) -> Response {
     }
 }
 
+/// `GET /v1/db-hex?dbnum=&extent=&page=&offset=&length=&reason=`：失败/异常数据库二进制 Hex 排查。
+/// 免令牌模式下照旧要令牌（[`token_even_when_open`]）；HTTP 正常包返回 200，读不到看 `state` 与 `reason`。
+async fn h_db_hex(site: &Site, req: &Request) -> Response {
+    let dbnum = match req.query("dbnum").map(str::trim).filter(|v| !v.is_empty()).map(str::parse::<u32>) {
+        Some(Ok(dbnum)) if dbnum > 0 => dbnum,
+        _ => return err(400, code::BAD_REQUEST, "要给 dbnum（正整数）"),
+    };
+    let extent = match parse_u64(req, "extent") {
+        Ok(Some(ext)) if ext >= 1 && ext <= u64::from(u16::MAX) => Some(ext as u16),
+        Ok(Some(_)) => return err(400, code::BAD_REQUEST, "extent 必须是 1..=65535 的正整数"),
+        Ok(None) => None,
+        Err(r) => return r,
+    };
+    let page = match parse_u64(req, "page") {
+        Ok(Some(p)) if p <= u64::from(u32::MAX) => Some(p as u32),
+        Ok(Some(_)) => return err(400, code::BAD_REQUEST, "page 超出 u32 范围"),
+        Ok(None) => None,
+        Err(r) => return r,
+    };
+    let offset = req.query("offset").map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+    if let Some(ref raw_off) = offset {
+        let valid = if let Some(hex) = raw_off.strip_prefix("0x").or_else(|| raw_off.strip_prefix("0X")) {
+            !hex.is_empty() && u64::from_str_radix(hex, 16).is_ok()
+        } else {
+            raw_off.parse::<u64>().is_ok()
+        };
+        if !valid {
+            return err(400, code::BAD_REQUEST, "offset 格式非法（支持十进制或 0x 十六进制）");
+        }
+    }
+    let length = match parse_u64(req, "length") {
+        Ok(Some(l)) => Some(l.clamp(16, 4096)),
+        Ok(None) => None,
+        Err(r) => return r,
+    };
+    let reason: Option<String> = req
+        .query("reason")
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|s| s.chars().take(512).collect());
+
+    if site.mock {
+        let p = page.unwrap_or(47);
+        let off = u64::from(p) * 2048;
+        let off_hex = format!("0x{off:08x}");
+        let mut lines = Vec::new();
+        for row in 0..8u64 {
+            let line_off = off + row * 16;
+            lines.push(serde_json::json!({
+                "offset": line_off,
+                "offset_hex": format!("{line_off:08x}"),
+                "hex": if row == 0 { "ff ff ff ff  ff ff ff ff  ff ff ff ff  ff ff ff ff" } else { "00 00 00 00  00 00 00 00  00 00 00 00  00 00 00 00" },
+                "ascii": "................",
+            }));
+        }
+        return json(200, &serde_json::json!({
+            "schema": proto::SCHEMA,
+            "agent_version": AGENT_VERSION,
+            "state": project_state::OK,
+            "reason": "",
+            "dbnum": dbnum,
+            "file_name": format!("ams{dbnum}_0001"),
+            "file_path": format!("mock://ams{dbnum}_0001"),
+            "file_size": 172032u64,
+            "extent": extent.unwrap_or(1),
+            "page": p,
+            "page_count": 84u64,
+            "page_size_words": 512u32,
+            "page_size_bytes": 2048u32,
+            "page_size_assumed": false,
+            "offset": off,
+            "offset_hex": off_hex,
+            "requested_length": length.unwrap_or(512),
+            "actual_length": 128usize,
+            "truncated": true,
+            "page_type_be": 0xffffffffu32,
+            "page_type_hex": "0xffffffff",
+            "first_words_be": ["0xffffffff", "0xffffffff", "0xffffffff", "0xffffffff"],
+            "slice_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "auto_located_from": format!("extent {} page {p}", extent.unwrap_or(1)),
+            "error_reason": reason.clone().unwrap_or_else(|| format!("extent {} page {p} is page type 4294967295", extent.unwrap_or(1))),
+            "lines": lines,
+            "text": format!("=== E3D Binary Hex Diagnostic (mock) ===\ndbnum: {dbnum} | extent: {} | page: {p}\n{off_hex}  ff ff ff ff  ...", extent.unwrap_or(1)),
+        }));
+    }
+
+    let unavailable = |state_str: &str, msg: String| {
+        serde_json::json!({
+            "schema": proto::SCHEMA,
+            "agent_version": AGENT_VERSION,
+            "state": state_str,
+            "reason": msg,
+            "dbnum": dbnum,
+        })
+    };
+    if site.read_only {
+        return json(200, &unavailable(project_state::NOT_PROVIDED, "这套是只看的部署，不提供二进制排查".into()));
+    }
+    let stack = site.stack();
+    if !stack.as_ref().is_some_and(|s| s.backend_ok()) {
+        return json(200, &unavailable(project_state::BACKEND_DOWN, "后端没在跑：先一键启动".into()));
+    }
+
+    let mut pairs = vec![format!("dbnum={dbnum}")];
+    if let Some(ext) = extent {
+        pairs.push(format!("extent={ext}"));
+    }
+    if let Some(p) = page {
+        pairs.push(format!("page={p}"));
+    }
+    if let Some(ref off) = offset {
+        pairs.push(format!("offset={}", project_meta::encode_query_value(off)));
+    }
+    if let Some(l) = length {
+        pairs.push(format!("length={l}"));
+    }
+    if let Some(ref r) = reason {
+        pairs.push(format!("reason={}", project_meta::encode_query_value(r)));
+    }
+    let path = format!("/api/v1/db-hex?{}", pairs.join("&"));
+    match send_backend_json("GET", backend_port_of(stack.as_ref()), &path, "", Duration::from_secs(15)).await {
+        Ok((status, body)) if (200..300).contains(&status) => match serde_json::from_str::<serde_json::Value>(&body) {
+            Ok(serde_json::Value::Object(mut obj)) => {
+                obj.insert("schema".into(), serde_json::json!(proto::SCHEMA));
+                obj.insert("agent_version".into(), serde_json::json!(AGENT_VERSION));
+                obj.insert("state".into(), serde_json::json!(project_state::OK));
+                obj.insert("reason".into(), serde_json::json!(""));
+                json(200, &serde_json::Value::Object(obj))
+            }
+            _ => json(200, &unavailable(project_state::ERROR, "后端返回的二进制排查结果格式无法解析".into())),
+        },
+        Ok((404, body)) if project_meta::backend_message(&body).is_none() => {
+            json(200, &unavailable(project_state::BACKEND_TOO_OLD, "这个版本的后端没有二进制 Hex 排查接口（/api/v1/db-hex），先升级后端".into()))
+        }
+        Ok((status, body)) => json(
+            200,
+            &unavailable(project_state::ERROR, project_meta::backend_message(&body).unwrap_or_else(|| format!("后端回了 HTTP {status}"))),
+        ),
+        Err(e) => json(200, &unavailable(project_state::ERROR, format!("问后端失败：{e}"))),
+    }
+}
+
 /// `GET /v1/name-diff?dbnum=&a=&b=&from=&refno=&category=&unchanged=&rows=&limit=&cursor=`：名称口径的结果
 /// （gen-model ADR-098，网页「增量任务」页的「按名称」一档）。只读、进页才读：查询串校验后转给后端
 /// `GET /api/v1/name-diff`，应答原样放进 `report`，不缓存、不进状态轮询。参数不对回 400；其余 HTTP 一律 200，
@@ -4688,6 +4854,43 @@ mod auth_path_tests {
         for p in ["/v1/rule-check/overview", "/v1/sites/b/rule-check/overview", "//v1//rule-check//overview/"] {
             assert!(!token_even_when_open(p), "{p} 免令牌模式下与 /v1/config 同口径放行 GET");
         }
+    }
+
+    #[test]
+    fn meta_rules_need_a_token_even_when_reads_are_open() {
+        for p in [
+            "/v1/meta-rules/state",
+            "/v1/meta-rules/sets/default/classes",
+            "//v1//meta-rules/state",
+            "/v1/sites/alpha/meta-rules/state",
+            "/v1/rs-server/users",
+            "//v1//rs-server/users",
+            "/v1/sites/alpha/rs-server/users",
+            "/v1/db-hex",
+            "/v1/db-hex?dbnum=5100",
+            "//v1//db-hex",
+            "/v1/sites/alpha/db-hex",
+        ] {
+            assert!(token_even_when_open(p), "{p} 要令牌");
+        }
+    }
+
+    #[tokio::test]
+    async fn db_hex_mock_returns_formatted_hex_and_validates_params() {
+        let mut site = Site::new(false);
+        site.mock = true;
+        let bad_req = Request { method: "GET".into(), path: "/v1/db-hex".into(), headers: vec![], body: vec![] };
+        let bad_resp = h_db_hex(&site, &bad_req).await;
+        assert_eq!(bad_resp.status, 400);
+
+        let ok_req = Request { method: "GET".into(), path: "/v1/db-hex?dbnum=5100&page=47".into(), headers: vec![], body: vec![] };
+        let ok_resp = h_db_hex(&site, &ok_req).await;
+        assert_eq!(ok_resp.status, 200);
+        let parsed: serde_json::Value = serde_json::from_slice(&ok_resp.body).expect("json");
+        assert_eq!(parsed["state"], "ok");
+        assert_eq!(parsed["dbnum"], 5100);
+        assert_eq!(parsed["offset_hex"], "0x00017800");
+        assert!(parsed["lines"][0]["hex"].as_str().unwrap_or("").starts_with("ff ff ff ff"));
     }
 }
 

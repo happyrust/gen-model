@@ -40,7 +40,14 @@ use context::{MqttIdentity, RelayContext, SharedContext};
 use health::{ConnCellHandle, SubHandle, WatchHandle};
 use paths::RelayPaths;
 
+static LIFECYCLE_LOCK: Mutex<()> = Mutex::const_new(());
 static RUNTIME: Mutex<Option<RelayRuntime>> = Mutex::const_new(None);
+
+/// 串行化启停与配置/恢复，防止 `relay::resume` 与控制面 `activate` / `stop` / `delete_config` 竞态。
+/// 锁序约定：永远先拿 `LIFECYCLE_LOCK`，再拿 `RUNTIME`。
+pub async fn lock_lifecycle() -> tokio::sync::MutexGuard<'static, ()> {
+    LIFECYCLE_LOCK.lock().await
+}
 
 struct RelayRuntime {
     identity: MqttIdentity,
@@ -52,6 +59,8 @@ struct RelayRuntime {
     watch_handle: JoinHandle<()>,
     subscribe_handle: JoinHandle<()>,
     inbox_handle: JoinHandle<()>,
+    worker_stop_tx: tokio::sync::watch::Sender<bool>,
+    sub_stop_tx: tokio::sync::watch::Sender<bool>,
     publisher_health: ConnCellHandle,
     subscriber_health: ConnCellHandle,
     watch_health: WatchHandle,
@@ -140,6 +149,16 @@ pub struct StartOutcome {
     pub reused_subscriber: bool,
 }
 
+async fn shutdown_task(mut handle: JoinHandle<()>) {
+    if tokio::time::timeout(std::time::Duration::from_secs(3), &mut handle)
+        .await
+        .is_err()
+    {
+        handle.abort();
+        let _ = handle.await;
+    }
+}
+
 /// 建索引、起轮询 / 订阅 / 收件箱。连接六个字段没变就沿用订阅。
 ///
 /// 失败时调用方不要改 `state.json`。成功后调用方写 `intent = active`。
@@ -149,14 +168,16 @@ pub async fn start(request: StartRequest) -> anyhow::Result<StartOutcome> {
         paths,
         project_roots,
     } = request;
-    paths.ensure_dirs()?;
-    paths::set_active(paths.clone());
-
     if project_roots.is_empty() {
         anyhow::bail!("工程根不可用");
     }
+    paths.ensure_dirs()?;
+
     let scan = db_index::rebuild_file_index(&paths, &project_roots, false).await?;
-    let files = Arc::new(db_index::load_file_index(&paths)?);
+    let index_paths = paths.clone();
+    let files = Arc::new(
+        tokio::task::spawn_blocking(move || db_index::load_file_index(&index_paths)).await??,
+    );
     log::info!(
         "relay: 文件索引就绪，{} 个 db 文件（本次新扫 {}、读不了 {}）；group={} location={} dbs={:?} 签名={}",
         files.len(),
@@ -171,6 +192,9 @@ pub async fn start(request: StartRequest) -> anyhow::Result<StartOutcome> {
             "关"
         }
     );
+    ledger::ensure_schema_now_at(paths.sqlite.clone()).await;
+    inbox::housekeeping_at(paths.sqlite.clone()).await;
+
     let context = Arc::new(RelayContext {
         config: Arc::clone(&config),
         paths: paths.clone(),
@@ -183,11 +207,14 @@ pub async fn start(request: StartRequest) -> anyhow::Result<StartOutcome> {
 
     let mut guard = RUNTIME.lock().await;
     let previous = guard.take();
-    let (shared, subscribe_handle, subscriber_health, sub_health, reused_subscriber) =
+    let (shared, subscribe_handle, sub_stop_tx, subscriber_health, sub_health, reused_subscriber) =
         match previous {
             Some(previous) => {
-                previous.watch_handle.abort();
-                previous.inbox_handle.abort();
+                let _ = previous.worker_stop_tx.send(true);
+                tokio::join!(
+                    shutdown_task(previous.watch_handle),
+                    shutdown_task(previous.inbox_handle),
+                );
                 let alive = !previous.subscribe_handle.is_finished();
                 if alive && previous.identity == identity {
                     previous.shared.replace(Arc::clone(&context));
@@ -195,22 +222,24 @@ pub async fn start(request: StartRequest) -> anyhow::Result<StartOutcome> {
                     (
                         previous.shared,
                         previous.subscribe_handle,
+                        previous.sub_stop_tx,
                         previous.subscriber_health,
                         previous.sub_health,
                         true,
                     )
                 } else {
-                    previous.subscribe_handle.abort();
+                    let _ = previous.sub_stop_tx.send(true);
+                    shutdown_task(previous.subscribe_handle).await;
                     log::info!("relay: 重新激活，重建订阅（{identity}）");
-                    let (shared, handle, health, sub) =
+                    let (shared, handle, stop_tx, health, sub) =
                         spawn_subscriber(Arc::clone(&context), activated_at, Arc::clone(&clock));
-                    (shared, handle, health, sub, false)
+                    (shared, handle, stop_tx, health, sub, false)
                 }
             }
             None => {
-                let (shared, handle, health, sub) =
+                let (shared, handle, stop_tx, health, sub) =
                     spawn_subscriber(Arc::clone(&context), activated_at, Arc::clone(&clock));
-                (shared, handle, health, sub, false)
+                (shared, handle, stop_tx, health, sub, false)
             }
         };
 
@@ -223,10 +252,12 @@ pub async fn start(request: StartRequest) -> anyhow::Result<StartOutcome> {
     watch_health.mark_running();
     let watch_reporter = watch_health.reporter(clock);
 
+    let (worker_stop_tx, worker_stop_rx) = tokio::sync::watch::channel(false);
     let watch_config = Arc::clone(&config);
     let watch_paths = paths.clone();
     let watch_roots = project_roots.clone();
     let watch_files = Arc::clone(&files);
+    let watch_stop_rx = worker_stop_rx.clone();
     let watch_handle = tokio::spawn(async move {
         if let Err(error) = watch::run_relay_watch(watch::RelaySyncOptions {
             config: watch_config,
@@ -236,6 +267,7 @@ pub async fn start(request: StartRequest) -> anyhow::Result<StartOutcome> {
             once: false,
             publisher: Some(publisher_reporter),
             watch: Some(watch_reporter),
+            stop_rx: Some(watch_stop_rx),
         })
         .await
         {
@@ -243,11 +275,14 @@ pub async fn start(request: StartRequest) -> anyhow::Result<StartOutcome> {
         }
     });
 
-    ledger::ensure_schema_now().await;
-    inbox::housekeeping().await;
     let inbox_max = config.inbox_max_attempts;
     let backup_keep = config.backup_keep;
-    let inbox_handle = tokio::spawn(inbox::run_worker(shared.clone(), inbox_max, backup_keep));
+    let inbox_handle = tokio::spawn(inbox::run_worker(
+        shared.clone(),
+        inbox_max,
+        backup_keep,
+        worker_stop_rx,
+    ));
 
     *guard = Some(RelayRuntime {
         identity,
@@ -259,6 +294,8 @@ pub async fn start(request: StartRequest) -> anyhow::Result<StartOutcome> {
         watch_handle,
         subscribe_handle,
         inbox_handle,
+        worker_stop_tx,
+        sub_stop_tx,
         publisher_health,
         subscriber_health,
         watch_health,
@@ -276,7 +313,13 @@ fn spawn_subscriber(
     context: Arc<RelayContext>,
     activated_at: DateTime<Utc>,
     clock: Arc<dyn Clock>,
-) -> (SharedContext, JoinHandle<()>, ConnCellHandle, SubHandle) {
+) -> (
+    SharedContext,
+    JoinHandle<()>,
+    tokio::sync::watch::Sender<bool>,
+    ConnCellHandle,
+    SubHandle,
+) {
     let subscriber_health =
         ConnCellHandle::new_not_running_labeled("subscriber", &context.config.location);
     subscriber_health.reset_for_activation(activated_at);
@@ -284,16 +327,16 @@ fn spawn_subscriber(
     let sub_health = SubHandle::new();
     let sub_reporter = sub_health.reporter(clock);
     let shared = SharedContext::new(context);
-    let handle = tokio::spawn(
-        file_sync::poll_sync_e3d_mqtt_events_with_backoff_and_reporters(
-            shared.clone(),
-            1_000,
-            30_000,
-            Some(conn_reporter),
-            Some(sub_reporter),
-        ),
-    );
-    (shared, handle, subscriber_health, sub_health)
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let handle = tokio::spawn(file_sync::poll_sync_e3d_mqtt_events_with_stop(
+        shared.clone(),
+        1_000,
+        30_000,
+        Some(conn_reporter),
+        Some(sub_reporter),
+        stop_rx,
+    ));
+    (shared, handle, stop_tx, subscriber_health, sub_health)
 }
 
 pub async fn current_context() -> Option<Arc<RelayContext>> {
@@ -310,15 +353,20 @@ pub async fn is_active() -> bool {
 
 /// 停轮询、订阅、收件箱。没在跑也成功。不写 `state.json`（调用方写 `stopped`）。
 pub async fn stop() {
-    if let Some(runtime) = RUNTIME.lock().await.take() {
+    let runtime = RUNTIME.lock().await.take();
+    if let Some(runtime) = runtime {
         log::info!(
             "relay: 停止 group={} location={}",
             runtime.config.group_id,
             runtime.config.location
         );
-        runtime.watch_handle.abort();
-        runtime.subscribe_handle.abort();
-        runtime.inbox_handle.abort();
+        let _ = runtime.worker_stop_tx.send(true);
+        let _ = runtime.sub_stop_tx.send(true);
+        tokio::join!(
+            shutdown_task(runtime.watch_handle),
+            shutdown_task(runtime.subscribe_handle),
+            shutdown_task(runtime.inbox_handle),
+        );
         let now = Utc::now();
         runtime.publisher_health.mark_stopped(now);
         runtime.subscriber_health.mark_stopped(now);

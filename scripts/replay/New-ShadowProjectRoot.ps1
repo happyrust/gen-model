@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     给 L2 回放夹具造一个影子工程根（docs/plans/2026-10-25-incremental-update-automated-test-suite-plan.md §3.1 第 6 条）。
 
@@ -79,7 +79,7 @@ function Get-HardLinkCount([string]$Path) {
     return $lines.Count
 }
 
-$summary = [ordered]@{ junctions = 0; hardlinks = 0; relinked = 0; copied = 0; left_for_replay = @(); copied_for_replay = @() }
+$summary = [ordered]@{ junctions = 0; hardlinks = 0; relinked = 0; copied = 0; sys_kept_linked = @(); left_for_replay = @() }
 
 # 1. 根下的文件（custom_evars.bat 等）真拷；其他项目目录 junction。
 Get-ChildItem -LiteralPath $Source -File | ForEach-Object {
@@ -108,19 +108,18 @@ $dbDst = Join-Path $mainDst $DbDir
 New-Item -ItemType Directory -Force -Path $dbDst | Out-Null
 Get-ChildItem -LiteralPath $dbSrc -File | ForEach-Object {
     $dest = Join-Path $dbDst $_.Name
-    if ($replayedFull -contains $_.FullName) {
-        # 被回放的库文件（如 amssys / ams7997_0001 / ams8000_0001 / ams7741_0001）不能留空：
-        # 其它单库用例启动时仍依赖同目录的 SYS（解析 MDB /ALL）与含房兄弟库（如 7997 的房间模型）。
-        # 统一做独立物理副本（硬链接数 = 1），既保 TH-1 绝不写穿原件，又保任意单跑/全跑均具备完整 MDB 视图。
+    $isSysFile = $_.Name -imatch '^[a-z0-9]+sys$'
+    if (($replayedFull -contains $_.FullName) -and -not $isSysFile) {
+        $summary.left_for_replay += $dest
         if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Force }
-        Copy-Item -LiteralPath $_.FullName -Destination $dest
-        $summary.copied++
-        $summary.copied_for_replay += $dest
         return
+    }
+    if (($replayedFull -contains $_.FullName) -and $isSysFile) {
+        $summary.sys_kept_linked += $dest
     }
     if (Test-Path -LiteralPath $dest) {
         if ((Get-HardLinkCount $dest) -gt 1) { return }
-        # 上一次用别的 -Replayed 跑出来的独立文件：陈旧库，删掉换成链接（删的是影子根里的独立文件，原件不受影响）。
+        # 上一次用别的 -Replayed 或 SYS 用例跑出来的独立文件：陈旧库，删掉换成链接（删的是影子根里的独立文件，原件不受影响）。
         Remove-Item -LiteralPath $dest -Force
         $summary.relinked++
     }
@@ -131,21 +130,14 @@ Get-ChildItem -LiteralPath $dbSrc -Directory | ForEach-Object {
     if ((New-JunctionIfMissing (Join-Path $dbDst $_.Name) $_.FullName) -eq 'junction') { $summary.junctions++ }
 }
 
-# 4. 自检：被回放的独立副本必须存在且硬链接数为 1（绝不写穿原件）；
-# 其它每个文件必须是硬链接（链接数 > 1）。
+# 4. 自检：被回放的路径必须不存在；其它每个文件必须是硬链接（链接数 > 1）。
 $leftSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($dest in $summary.left_for_replay) {
     [void]$leftSet.Add($dest)
     if (Test-Path -LiteralPath $dest) { throw "自检失败：被回放的 $dest 仍存在" }
 }
-$copiedReplaySet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($dest in $summary.copied_for_replay) {
-    [void]$copiedReplaySet.Add($dest)
-    if (-not (Test-Path -LiteralPath $dest)) { throw "自检失败：独立回放副本 $dest 缺失" }
-    if ((Get-HardLinkCount $dest) -ne 1) { throw "自检失败：独立回放副本 $dest 是硬链接，会写穿原件" }
-}
 $notLinked = @(Get-ChildItem -LiteralPath $dbDst -File |
-    Where-Object { -not $leftSet.Contains($_.FullName) -and -not $copiedReplaySet.Contains($_.FullName) -and (Get-HardLinkCount $_.FullName) -le 1 } |
+    Where-Object { -not $leftSet.Contains($_.FullName) -and (Get-HardLinkCount $_.FullName) -le 1 } |
     ForEach-Object { $_.FullName })
 if ($notLinked.Count -gt 0) {
     throw "自检失败：这些文件不是到原件的硬链接（服务会读到陈旧库；原件里已没有的文件请手工处置）：$($notLinked -join '; ')"
@@ -160,6 +152,6 @@ if ($notLinked.Count -gt 0) {
     copied = $summary.copied
     replayed_from = $replayedFrom
     replayed = $Replayed
+    sys_kept_linked = $summary.sys_kept_linked
     left_for_replay = $summary.left_for_replay
-    copied_for_replay = $summary.copied_for_replay
 } | ConvertTo-Json -Compress

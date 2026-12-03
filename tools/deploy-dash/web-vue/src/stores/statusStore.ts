@@ -18,6 +18,7 @@ import { guarded, keepAsIs } from './guarded';
 import { useJobsStore } from './jobsStore';
 import { useLogStore } from './logStore';
 import { useRoomsStore } from './roomsStore';
+import { useRsForwardStore } from './rsForwardStore';
 import { HIST_KEY_PREFIX } from './storageKeys';
 import { useUiStore } from './uiStore';
 import { useUpgradeStore } from './upgradeStore';
@@ -311,6 +312,8 @@ export const useStatusStore = defineStore('status', () => {
     useRoomsStore().syncRoomsView();
     // 升级弹窗开着：这个服务的运行状态变了就重画（回滚刚做完那一拍服务可能还没起来）
     useUpgradeStore().syncUpgradeModalRunState();
+    // rs-server 就绪时自动拉取 /forward 测试人员清单
+    useRsForwardStore().syncFromStatus(st);
   }
 
   // =========================================================================
@@ -401,6 +404,7 @@ export const useStatusStore = defineStore('status', () => {
     noticeReady = false;
     needsToken.value = false;
     conn.value = newConn();
+    useRsForwardStore().resetLoadState();
   }
 
   // =========================================================================
@@ -558,7 +562,8 @@ export const useStatusStore = defineStore('status', () => {
       ui.toast(`${why}，起好后才能打开`, 'warn');
       return;
     }
-    const url: string = serviceWebUrl(s, st, fleet.activeBase, fleet.origin);
+    const rawUrl: string = serviceWebUrl(s, st, fleet.activeBase, fleet.origin);
+    const url: string = svc === 'rs_server' ? useRsForwardStore().resolveRsUrl(rawUrl) : rawUrl;
     if (!url) {
       ui.toast('页面地址无效或不安全', 'bad');
       return;

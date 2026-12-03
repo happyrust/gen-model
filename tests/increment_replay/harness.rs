@@ -344,6 +344,7 @@ pub struct Service {
     runtime: tokio::runtime::Runtime,
     /// 重启用：同一份派生配置、同一个运行目录、同一套额外环境变量。
     server_exe: PathBuf,
+    surreal_exe: PathBuf,
     run_dir: PathBuf,
     extra_env: BTreeMap<String, String>,
     restarts: u32,
@@ -394,6 +395,78 @@ fn stage_surreal_scripts(repo: &Path, run_dir: &Path) {
     );
 }
 
+fn spawn_surreal(surreal_exe: &Path, run_dir: &Path, surreal_port: u16, tag: &str) -> Child {
+    let store = run_dir.join("store");
+    let mut surreal = Command::new(surreal_exe)
+        .args(["start", "--user", "root", "--pass", "root", "--bind"])
+        .arg(format!("127.0.0.1:{surreal_port}"))
+        .arg(format!("rocksdb:{}", store.display()))
+        .stdout(Stdio::from(
+            fs::File::create(run_dir.join(format!("{tag}.log"))).expect("surreal log"),
+        ))
+        .stderr(Stdio::from(
+            fs::File::create(run_dir.join(format!("{tag}.err"))).expect("surreal err"),
+        ))
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn {}: {e}", surreal_exe.display()));
+    let started = Instant::now();
+    while std::net::TcpStream::connect(("127.0.0.1", surreal_port)).is_err() {
+        if let Some(status) = surreal.try_wait().expect("poll surreal") {
+            panic!("surreal 进程在端口 {surreal_port} 就绪前已退出：{status}");
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "60 s 内 surreal {surreal_port} 没有起来"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if let Some(status) = surreal.try_wait().expect("poll surreal after connect") {
+        panic!("端口 {surreal_port} 已被外部进程占用，本用例的 surreal 已退出：{status}");
+    }
+    surreal
+}
+
+/// 仅对非 race、非预算门、且未显式定制 delay/watch 环境变量的常规用例允许默认 1s 快速轮询。
+pub fn fast_poll_allowed_for_case(case: &Case) -> bool {
+    !case.budget_gate
+        && !case.steps.iter().any(|s| s.race.is_some())
+        && !case
+            .service_env
+            .keys()
+            .any(|k| k.starts_with("AIOS_TEST_DELAY_") || k.starts_with("AIOS_WATCH_"))
+}
+
+pub fn default_poll_env_enabled() -> bool {
+    std::env::var("AIOS_REPLAY_DEFAULT_POLL")
+        .map(|val| !matches!(val.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+        .unwrap_or(true)
+}
+
+/// 为被测服务构造最终环境变量：先按开关写入回放加速默认项，再由 `case.service_env` 显式覆盖。
+pub fn effective_service_env(
+    case: &Case,
+    fast_poll_enabled: bool,
+    startup_cal_equip: bool,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    if fast_poll_enabled && fast_poll_allowed_for_case(case) {
+        let poll_secs = std::env::var("AIOS_REPLAY_WATCH_POLL_SECS")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "1".to_string());
+        env.insert("AIOS_WATCH_POLL_SECS".to_string(), poll_secs);
+        env.insert("AIOS_WATCH_MIN_SWEEP_GAP_SECS".to_string(), "1".to_string());
+        env.insert("AIOS_WATCH_SETTLE_MS".to_string(), "100".to_string());
+    }
+    if !startup_cal_equip {
+        env.insert("AIOS_STARTUP_CAL_EQUIP".to_string(), "0".to_string());
+    }
+    for (k, v) in &case.service_env {
+        env.insert(k.clone(), v.clone());
+    }
+    env
+}
+
 /// 起服务进程（不含 surreal）：stdout / stderr 落到运行目录里的 `<tag>.log` / `<tag>.err`。
 ///
 /// CWD 是运行目录，不是仓根：服务按进程 CWD 取单实例锁（`.gen-model.instance.lock`，Windows 上 deny-share 打开），
@@ -411,8 +484,8 @@ fn spawn_server(
     let config = run_dir.join("DbOption.toml");
     let assets = run_dir.join("assets");
     fs::create_dir_all(&assets).expect("assets dir");
-    let child = Command::new(server_exe)
-        .current_dir(run_dir)
+    let mut cmd = Command::new(server_exe);
+    cmd.current_dir(run_dir)
         .env("DB_OPTION_FILE", config.with_extension(""))
         .env("AIOS_STORE_MODE", "rocksdb")
         .env("AIOS_DATA_FACE", "ingest")
@@ -423,7 +496,8 @@ fn spawn_server(
         // debug 下本来就开，这里显式带上是让 `cargo test --release` 跑回放时钩子也不丢。只是放行，
         // 真正注入仍靠用例 `service_env` / `restart_with_fail_roots` 给的那个变量。
         .env("AIOS_ALLOW_TEST_HOOKS", "1")
-        .env("RUST_MIN_STACK", "134217728")
+        .env("RUST_MIN_STACK", "134217728");
+    let child = cmd
         .envs(extra_env)
         .stdout(Stdio::from(
             fs::File::create(&stdout_path).expect("stdout log"),
@@ -445,27 +519,7 @@ impl Service {
         extra_env: &BTreeMap<String, String>,
     ) -> Self {
         // 一次性 rocksdb surreal：库目录在运行目录里，跑完就是废纸。
-        let store = run_dir.join("store");
-        let surreal = Command::new(&env.surreal_exe)
-            .args(["start", "--user", "root", "--pass", "root", "--bind"])
-            .arg(format!("127.0.0.1:{surreal_port}"))
-            .arg(format!("rocksdb:{}", store.display()))
-            .stdout(Stdio::from(
-                fs::File::create(run_dir.join("surreal.log")).expect("surreal log"),
-            ))
-            .stderr(Stdio::from(
-                fs::File::create(run_dir.join("surreal.err")).expect("surreal err"),
-            ))
-            .spawn()
-            .unwrap_or_else(|e| panic!("spawn {}: {e}", env.surreal_exe.display()));
-        let started = Instant::now();
-        while std::net::TcpStream::connect(("127.0.0.1", surreal_port)).is_err() {
-            assert!(
-                started.elapsed() < Duration::from_secs(60),
-                "60 s 内 surreal {surreal_port} 没有起来"
-            );
-            std::thread::sleep(Duration::from_millis(500));
-        }
+        let surreal = spawn_surreal(&env.surreal_exe, run_dir, surreal_port, "surreal");
 
         // 服务以运行目录为 CWD，连库时按 CWD 找 `resource/surreal`：脚本得在 spawn 之前就位。
         stage_surreal_scripts(&repo(), run_dir);
@@ -491,6 +545,7 @@ impl Service {
             client: reqwest::Client::new(),
             runtime: tokio::runtime::Runtime::new().expect("tokio runtime"),
             server_exe: env.server_exe.clone(),
+            surreal_exe: env.surreal_exe.clone(),
             run_dir: run_dir.to_path_buf(),
             extra_env: extra_env.clone(),
             restarts: 0,
@@ -500,8 +555,13 @@ impl Service {
 
     /// 换一次钩子再冷重启（失败注入 / 清钩子）：只改 `extra_env` 里的 `AIOS_TEST_FAIL_ROOTS`，配置、surreal 与库里
     /// 的水位都不动；复用 [`Self::restart`]，所以同样等 `/health` 起来才返回。`roots` 为 `None` 就是清掉变量。
-    /// 只更新下一次拉起用的 `AIOS_TEST_FAIL_ROOTS` 环境变量，不立刻重启（配 `push_while_down` 用，
-    /// 避免在旧文件上多起一次服务与启动恢复竞态）。
+    pub fn restart_with_fail_roots(&mut self, roots: Option<String>, what: &str) {
+        self.set_fail_roots(roots);
+        self.restart(what);
+    }
+
+    /// 只改下一次启动用的 `AIOS_TEST_FAIL_ROOTS`（不立刻重启）。配合 [`Step::push_while_down`] 用，
+    /// 让「停机 → 改环境变量 → 推文件 → 拉起」一次完成，避免服务先按旧文件冷启动抢跑。
     pub fn set_fail_roots(&mut self, roots: Option<String>) {
         match roots {
             Some(roots) => {
@@ -512,11 +572,6 @@ impl Service {
                 self.extra_env.remove("AIOS_TEST_FAIL_ROOTS");
             }
         }
-    }
-
-    pub fn restart_with_fail_roots(&mut self, roots: Option<String>, what: &str) {
-        self.set_fail_roots(roots);
-        self.restart(what);
     }
 
     /// 冷重启：杀掉服务进程（surreal 不动，库是持久的），同一份配置重新拉起，等 `/health`。进程内投影 / 回执 / 常驻根全没了，
@@ -573,19 +628,130 @@ impl Service {
         self.child = child;
         self.stdout_path = stdout_path;
         self.log_mark = 0;
+        let elapsed = self.wait_for_health(what, "重启后 180 s 内 /health 没有起来");
+        eprintln!(
+            "  [{what}] 服务已冷重启（{:.1}s 到 /health），日志 {}",
+            elapsed.as_secs_f64(),
+            self.stdout_path.display()
+        );
+    }
+
+    pub fn wait_for_health(&mut self, what: &str, err_prefix: &str) -> Duration {
         let started = Instant::now();
         while self.get("health").is_none() {
             self.assert_alive(what);
             assert!(
                 started.elapsed() < Duration::from_secs(180),
-                "[{what}] 重启后 180 s 内 /health 没有起来；日志 {}",
+                "[{what}] {err_prefix}；日志 {}",
                 self.stdout_path.display()
             );
-            std::thread::sleep(Duration::from_millis(1000));
+            std::thread::sleep(Duration::from_millis(200));
         }
+        started.elapsed()
+    }
+
+    /// 停掉后端与 SurrealDB，释放 `store/` 全部文件锁以便落盘起点快照。
+    pub fn shutdown_for_snapshot(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = self.surreal.kill();
+        let _ = self.surreal.wait();
+    }
+
+    /// 在同一份 `run_dir` 与 `surreal_port` 上重新拉起 SurrealDB 与后端，等 `/health`。
+    pub fn resume_after_snapshot(&mut self, what: &str) {
+        self.restarts += 1;
+        let surreal_tag = format!("surreal-restart{}", self.restarts);
+        self.surreal = spawn_surreal(&self.surreal_exe, &self.run_dir, self.surreal_port, &surreal_tag);
+        let server_tag = format!("stdout-restart{}", self.restarts);
+        let (child, stdout_path) =
+            spawn_server(&self.server_exe, &self.run_dir, &self.extra_env, &server_tag);
+        self.child = child;
+        self.stdout_path = stdout_path;
+        self.log_mark = 0;
+        let elapsed = self.wait_for_health(what, "快照后重启 180 s 内 /health 没有起来");
         eprintln!(
-            "  [{what}] 服务已冷重启（{:.1}s 到 /health），日志 {}",
-            started.elapsed().as_secs_f64(),
+            "  [{what}] 快照保存后已重拉（{:.1}s 到 /health），日志 {}",
+            elapsed.as_secs_f64(),
+            self.stdout_path.display()
+        );
+    }
+
+    /// 等启动期全量/后台任务彻底收敛（`model_ready`、`storage_version` 与全部任务终态）。
+    pub fn wait_startup_settled(&mut self, timeout: Duration, what: &str) {
+        let started = Instant::now();
+        let mut last_summary = String::from("health 未响应");
+        while started.elapsed() < timeout {
+            self.assert_alive(what);
+            if let Some(health) = self.get("health") {
+                let init = health.get("initialization");
+                if let Some(degraded) = init
+                    .and_then(|obj| obj.get("startup_data_wait_degraded"))
+                    .filter(|v| !v.is_null())
+                {
+                    let blockers = init.and_then(|obj| obj.get("blockers"));
+                    panic!(
+                        "[{what}] 启动期数据等待已降级（startup_data_wait_degraded={degraded}, blockers={blockers:?}）；日志 {}",
+                        self.stdout_path.display()
+                    );
+                }
+
+                let flag = |key: &str| {
+                    init.and_then(|obj| obj.get(key))
+                        .and_then(Value::as_bool)
+                };
+                let flag_or_false = |key: &str| match init {
+                    None => false,
+                    Some(_) => flag(key).unwrap_or(false),
+                };
+                let data_ready = flag("data_ready");
+                let model_ready = flag("model_ready");
+                let reconcile_pending = flag_or_false("startup_reconcile_pending");
+                let rooms_pending = flag_or_false("startup_rooms_pending");
+                let model_in_flight = flag_or_false("model_in_flight");
+                let model_incremental = health
+                    .get("model_incremental")
+                    .and_then(Value::as_bool)
+                    != Some(false);
+
+                let storage_caught_up = if !model_incremental {
+                    Some(true)
+                } else {
+                    match health.get("storage_version") {
+                        None => Some(false),
+                        Some(sv) if sv.is_null() => Some(false),
+                        Some(sv) => sv.get("caught_up").and_then(Value::as_bool),
+                    }
+                };
+                let unfinished = self.has_any_unfinished_task();
+
+                last_summary = format!(
+                    "data_ready={data_ready:?} model_ready={model_ready:?} \
+                     model_incremental={model_incremental} reconcile_pending={reconcile_pending} \
+                     rooms_pending={rooms_pending} model_in_flight={model_in_flight} \
+                     storage_caught_up={storage_caught_up:?} unfinished_tasks={unfinished}"
+                );
+
+                let model_ok = !model_incremental || model_ready == Some(true);
+                if data_ready == Some(true)
+                    && model_ok
+                    && !reconcile_pending
+                    && !rooms_pending
+                    && !model_in_flight
+                    && storage_caught_up == Some(true)
+                    && !unfinished
+                {
+                    eprintln!(
+                        "  [{what}] 启动已完全收敛（{:.1}s）",
+                        started.elapsed().as_secs_f64()
+                    );
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        panic!(
+            "[{what}] {timeout:?} 内启动未完全收敛（最近：{last_summary}）；日志 {}",
             self.stdout_path.display()
         );
     }
@@ -671,7 +837,7 @@ impl Service {
                 && started.elapsed() < Duration::from_secs(120)
             {
                 waited_409 = true;
-                std::thread::sleep(Duration::from_millis(1000));
+                std::thread::sleep(Duration::from_millis(250));
                 continue;
             }
             assert!(status.is_success(), "POST {url} → {status}: {text}");
@@ -837,7 +1003,7 @@ impl Service {
                     );
                 }
             }
-            std::thread::sleep(Duration::from_millis(1500));
+            std::thread::sleep(Duration::from_millis(250));
         }
         panic!(
             "[{what}] {timeout:?} 内 dbnum {dbnum} 没有到 sesno {sesno}，最后看到 (applied, file_latest, model) = {last:?}；日志 {}",
@@ -892,11 +1058,7 @@ impl Service {
             .unwrap_or_default()
     }
 
-    /// 这个库上有没有还没落终态的任务（排着的、在跑的，哪一类都算）。
-    ///
-    /// 终态照 `TaskState::is_terminal` 列的四个认；别的状态一律当没做完——以后多出新状态时宁可多等，
-    /// 不能把「还在干活」看成「闲着」。任务清单取不到时也当没做完。
-    pub fn has_unfinished_task(&self, dbnum: u32) -> bool {
+    fn has_unfinished_task_matching(&self, dbnum: Option<u32>) -> bool {
         let Some(list) = self.get("tasks?limit=160") else {
             return true;
         };
@@ -904,13 +1066,30 @@ impl Service {
             .and_then(Value::as_array)
             .is_some_and(|tasks| {
                 tasks.iter().any(|task| {
-                    task.get("dbnum").and_then(Value::as_u64) == Some(dbnum as u64)
+                    let matches_dbnum = match dbnum {
+                        Some(target) => task.get("dbnum").and_then(Value::as_u64) == Some(target as u64),
+                        None => true,
+                    };
+                    matches_dbnum
                         && !matches!(
                             task.get("state").and_then(Value::as_str),
                             Some("succeeded" | "partial" | "yielded" | "failed")
                         )
                 })
             })
+    }
+
+    /// 这个库上有没有还没落终态的任务（排着的、在跑的，哪一类都算）。
+    ///
+    /// 终态照 `TaskState::is_terminal` 列的四个认；别的状态一律当没做完——以后多出新状态时宁可多等，
+    /// 不能把「还在干活」看成「闲着」。任务清单取不到时也当没做完。
+    pub fn has_unfinished_task(&self, dbnum: u32) -> bool {
+        self.has_unfinished_task_matching(Some(dbnum))
+    }
+
+    /// 全进程任务表里有没有还没落终态的任务（用于启动期全量收敛判断）。
+    pub fn has_any_unfinished_task(&self) -> bool {
+        self.has_unfinished_task_matching(None)
     }
 
     /// `dbnum` 上不在 `before` 里的任务（完整的任务 JSON），按任务号排——任务号带时刻和序号，新的在后。
@@ -1570,4 +1749,77 @@ pub(crate) fn data_batch_still_closing_from_tasks(
         }
     }
     has_queued && !has_terminal
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_case() -> Case {
+        serde_json::from_value(serde_json::json!({
+            "name": "plain",
+            "dbnum": 8000,
+            "db_file": "AvevaMarineSample/ams000/ams8000_0001",
+            "start": 725,
+            "steps": []
+        }))
+        .expect("minimal case")
+    }
+
+    #[test]
+    fn fast_poll_skips_race_budget_delay_and_watch_cases() {
+        let plain = minimal_case();
+        assert!(fast_poll_allowed_for_case(&plain));
+
+        let mut budget_case = minimal_case();
+        budget_case.budget_gate = true;
+        assert!(!fast_poll_allowed_for_case(&budget_case));
+
+        let race_case: Case = serde_json::from_value(serde_json::json!({
+            "name": "race",
+            "dbnum": 8000,
+            "db_file": "AvevaMarineSample/ams000/ams8000_0001",
+            "start": 725,
+            "steps": [
+                { "to": 727, "race": { "next": 728, "message_contains": "anchor" } }
+            ]
+        }))
+        .expect("race case");
+        assert!(!fast_poll_allowed_for_case(&race_case));
+
+        let mut delay_case = minimal_case();
+        delay_case
+            .service_env
+            .insert("AIOS_TEST_DELAY_BEFORE_FROZEN_VERIFY".into(), "727:20000".into());
+        assert!(!fast_poll_allowed_for_case(&delay_case));
+
+        let mut watch_case = minimal_case();
+        watch_case
+            .service_env
+            .insert("AIOS_WATCH_POLL_SECS".into(), "5".into());
+        assert!(!fast_poll_allowed_for_case(&watch_case));
+    }
+
+    #[test]
+    fn effective_service_env_respects_flags_and_case_overrides() {
+        let mut c = minimal_case();
+        c.service_env
+            .insert("AIOS_STARTUP_CAL_EQUIP".into(), "1".into());
+        let injected = effective_service_env(&c, true, false);
+        assert_eq!(
+            injected.get("AIOS_WATCH_MIN_SWEEP_GAP_SECS").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            injected.get("AIOS_STARTUP_CAL_EQUIP").map(String::as_str),
+            Some("1"),
+            "用例显式 service_env 应覆盖默认注入"
+        );
+
+        let mut race_or_budget = minimal_case();
+        race_or_budget.budget_gate = true;
+        let product = effective_service_env(&race_or_budget, true, true);
+        assert!(!product.contains_key("AIOS_WATCH_POLL_SECS"));
+        assert!(!product.contains_key("AIOS_STARTUP_CAL_EQUIP"));
+    }
 }

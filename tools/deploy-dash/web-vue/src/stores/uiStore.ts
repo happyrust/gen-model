@@ -4,9 +4,10 @@
 import { defineStore } from 'pinia';
 import { markRaw, nextTick, reactive, ref, shallowRef, type Component } from 'vue';
 import { focusables } from '../domain/core.js';
+import { copyText } from '../services/clipboard';
 import { SIDEBAR_KEY, THEME_KEY } from './storageKeys';
 
-export const VIEWS = ['overview', 'queue', 'dbnums', 'rooms', 'project', 'collab', 'data', 'rule-check', 'config', 'jobs'] as const;
+export const VIEWS = ['overview', 'queue', 'dbnums', 'rooms', 'project', 'collab', 'data', 'meta-rules', 'rule-check', 'config', 'jobs'] as const;
 export type ViewName = (typeof VIEWS)[number];
 
 export type ToastKind = 'info' | 'ok' | 'warn' | 'bad';
@@ -120,6 +121,12 @@ export const useUiStore = defineStore('ui', () => {
   /** 这个入口对应的功能要到后面的里程碑才做。M6 切换之前源码里不能再有对它的调用 */
   function notYet(milestone: string, what: string): void {
     toast(`「${what}」在新页面里还没做（${milestone}）`, 'info');
+  }
+  async function copy(text: unknown, okMsg = '已复制到剪贴板'): Promise<boolean> {
+    const ok = await copyText(text);
+    if (ok) toast(okMsg, 'ok');
+    else toast('复制不了：浏览器不让写剪贴板，请手动选中复制', 'warn');
+    return ok;
   }
 
   // =========================================================================
@@ -453,7 +460,7 @@ export const useUiStore = defineStore('ui', () => {
     dark, toggleTheme,
     sidebarCollapsed, toggleSidebar,
     now, tick,
-    toasts, toast, removeToast, notYet,
+    toasts, toast, removeToast, notYet, copy,
     tip, tipHide, tipNow, tipSync,
     pop, popView, popOpen, popClose, popIsOpen, popSync,
     modalStack, isModalOpen, registerModal, unregisterModal, showModal, hideModal,

@@ -1,0 +1,29 @@
+/* 二进制 Hex 诊断弹窗（ADR 新增）：新页面手写样式，不从旧分片生成；scripts/gate.mjs 把它和照搬的分片一起核对。类名一律 hex- 开头。 */
+.hex-head-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.hex-loc-badge { font-size: 12px; color: var(--accent-text); background: var(--accent-bg); padding: 2px 8px; border-radius: 999px; border: 1px solid var(--accent-line); }
+.hex-body { gap: 10px; }
+.hex-toolbar { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--soft); }
+.hex-toolbar-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.hex-lbl { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }
+.hex-inp { height: 26px; padding: 2px 6px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--page); color: var(--ink); font-family: var(--mono); font-size: 12px; }
+.hex-inp.sm { width: 54px; }
+.hex-inp.md { width: 76px; }
+.hex-inp.lg { width: 108px; }
+.hex-notice { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--soft); font-size: 13px; }
+.hex-notice.warn { border-color: var(--warn-line); background: var(--warn-bg); color: var(--warn-ink); }
+.hex-notice.bad { border-color: var(--bad-line); background: var(--bad-bg); color: var(--bad-ink); }
+.hex-card { display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--page); }
+.hex-err-banner { padding: 8px 10px; border-radius: var(--radius); background: var(--warn-bg); border: 1px solid var(--warn-line); color: var(--warn-ink); font-size: 12px; word-break: break-word; user-select: text; }
+.hex-meta-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 14px; font-size: 12px; }
+.hex-kv { display: grid; grid-template-columns: 78px minmax(0, 1fr); gap: 6px; min-width: 0; }
+.hex-kv-wide { grid-column: 1 / -1; }
+.hex-kv .k { color: var(--muted); }
+.hex-kv .v { font-family: var(--mono); word-break: break-all; user-select: text; }
+.hex-assumed { color: var(--warn-text); font-weight: 600; }
+.hex-pre { margin: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--soft); font-family: var(--mono); font-size: 12.5px; line-height: 1.48; overflow-x: auto; white-space: pre; user-select: text; color: var(--ink); }
+.hex-card.is-photo { background: #ffffff; color: #000000; border: 2px solid #000000; padding: 14px 16px; }
+.hex-card.is-photo .hex-err-banner { background: #fff8e1; color: #000000; border: 1.5px solid #000000; font-size: 13px; }
+.hex-card.is-photo .hex-kv .k { color: #222222; font-weight: 600; }
+.hex-card.is-photo .hex-kv .v { color: #000000; font-size: 13px; font-weight: 600; }
+.hex-card.is-photo .hex-pre { background: #ffffff; color: #000000; border: 1.5px solid #000000; font-size: 14.5px; font-weight: 600; line-height: 1.55; }
+.hex-foot-tip { font-size: 12px; color: var(--muted); }

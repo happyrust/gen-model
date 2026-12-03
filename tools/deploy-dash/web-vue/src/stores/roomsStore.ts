@@ -15,6 +15,7 @@ import { errWhy } from '../domain/status.js';
 import { api, isStale, type ApiData, type ApiError } from '../services/apiClient';
 import { useFleetStore } from './fleetStore';
 import { guarded, keepAsIs } from './guarded';
+import { useRsForwardStore } from './rsForwardStore';
 import { useStatusStore } from './statusStore';
 import { useUiStore } from './uiStore';
 
@@ -271,11 +272,15 @@ export const useRoomsStore = defineStore('rooms', () => {
 
   /** 在 plant-ui 房间树里打开（refno 空着就是打开房间树） */
   function openPlantUiRoom(refno: string): void {
-    const url: string = plantUiRoomUrl(refno, status.lastStatus, fleet.origin);
-    if (!url) {
+    const rawUrl: string = plantUiRoomUrl(refno, status.lastStatus, fleet.origin);
+    if (!rawUrl) {
       ui.toast('plant-ui 服务未就绪，请先启动 rs-server 或后端', 'bad');
       return;
     }
+    const st = status.lastStatus;
+    const rs = ((st && st.services) || []).find((s: ApiData) => s.name === 'rs_server');
+    const viaRs = !!(rs && rs.enabled !== false && rs.state === 'ok' && st && st.urls && st.urls.rs_server);
+    const url: string = viaRs ? useRsForwardStore().resolveRsUrl(rawUrl) : rawUrl;
     window.open(url, '_blank', 'noopener,noreferrer');
   }
 

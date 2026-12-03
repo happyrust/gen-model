@@ -341,6 +341,7 @@ mod tests {
     #[test]
     fn the_opening_statement_notes_where_the_tree_index_stood_before_retiring_it() {
         let copy = "tree_idx_sesno = (SELECT VALUE sesno FROM ONLY tree_idx_state:7997 \
+                    WHERE layout = 2 AND dangling = 0), tree_idx_rows = (SELECT VALUE rows FROM ONLY tree_idx_state:7997 \
                     WHERE layout = 2 AND dangling = 0)";
         let retire = "DELETE tree_idx_state:7997;";
 
@@ -351,12 +352,18 @@ mod tests {
 
         for intent in [WriteIntent::Initialize, WriteIntent::Reinitialize] {
             let sql = render_mark_writing(7997, 0, 43, intent);
-            assert!(sql.contains("tree_idx_sesno = NONE"), "{sql}");
+            assert!(
+                sql.contains("tree_idx_sesno = NONE, tree_idx_rows = NONE"),
+                "{sql}"
+            );
             assert!(sql.contains(retire), "{sql}");
         }
         for intent in [WriteIntent::ModelOnly, WriteIntent::RoomOnly] {
             let sql = render_mark_writing(7997, 41, 41, intent);
-            assert!(sql.contains("tree_idx_sesno = NONE"), "{sql}");
+            assert!(
+                sql.contains("tree_idx_sesno = NONE, tree_idx_rows = NONE"),
+                "{sql}"
+            );
             assert!(!sql.contains("tree_idx_state"), "{sql}");
         }
     }

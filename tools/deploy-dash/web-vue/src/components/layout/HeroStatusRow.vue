@@ -4,13 +4,20 @@
 // 以及 renderEmpty 里这三排的那一段（还没拿到过状态时的样子）。
 import { computed } from 'vue';
 import { safeUrl } from '../../domain/core.js';
+import {
+  RS_FORWARD_MAJORS,
+  RS_FORWARD_ROLES,
+  formatRsForwardUserLabel
+} from '../../domain/rsForward';
 import { backendNoDb, backendUnresponsive, enabledSvcs, hasProc, plantUiLinks } from '../../domain/status.js';
 import { useFleetStore } from '../../stores/fleetStore';
 import { useJobsStore } from '../../stores/jobsStore';
+import { useRsForwardStore } from '../../stores/rsForwardStore';
 import { useSiteStore } from '../../stores/siteStore';
 import { useStatusStore, type ProblemAct } from '../../stores/statusStore';
 import { useUiStore } from '../../stores/uiStore';
 import AppIcon from '../icons/AppIcon.vue';
+import { vSelectValue } from '../common/selectValue';
 import DriftListPop from '../pops/DriftListPop.vue';
 import NoticeListPop from '../pops/NoticeListPop.vue';
 import ProblemListPop from '../pops/ProblemListPop.vue';
@@ -19,6 +26,7 @@ const ui = useUiStore();
 const fleet = useFleetStore();
 const status = useStatusStore();
 const jobs = useJobsStore();
+const rsForward = useRsForwardStore();
 
 interface Off {
   off: boolean;
@@ -152,8 +160,49 @@ const links = computed(() => {
   const st = status.lastStatus;
   if (!status.ctx || !st) return { web: linkView(''), api: linkView(''), be: linkView(''), beOn: false };
   const pui = plantUiLinks(st, fleet.origin);
-  return { web: linkView(st.urls && st.urls.frontend), api: linkView(pui.plantUi, pui.why), be: linkView(pui.backend), beOn: !!pui.backend };
+  const rs = ((st.services) || []).find((s: { name: string }) => s.name === 'rs_server');
+  const viaRs = !!(rs && rs.enabled !== false && rs.state !== 'disabled' && safeUrl(st.urls && st.urls.rs_server, fleet.origin));
+  const apiUrl = viaRs && pui.plantUi ? rsForward.resolveRsUrl(pui.plantUi) : pui.plantUi;
+  const apiView = linkView(apiUrl, pui.why);
+  if (viaRs && pui.plantUi && rsForward.selectedUser) {
+    const uLabel = formatRsForwardUserLabel(rsForward.selectedUser);
+    const mLabel = RS_FORWARD_MAJORS.find((m) => m.value === rsForward.major)?.label || rsForward.major;
+    apiView.tip = `${apiUrl}\n带入测试人员：${uLabel} · ${mLabel} · ${rsForward.role}`;
+  }
+  return { web: linkView(st.urls && st.urls.frontend), api: apiView, be: linkView(pui.backend), beOn: !!pui.backend };
 });
+
+const rsForwardBar = computed(() => {
+  const st = status.lastStatus;
+  if (!status.ctx || !st) return { show: false, rsOk: false, userTip: '', hasUser: false };
+  const rs = ((st.services) || []).find((s: { name: string }) => s.name === 'rs_server');
+  const show = !!(rs && rs.enabled !== false && rs.state !== 'disabled' && safeUrl(st.urls && st.urls.rs_server, fleet.origin));
+  if (!show) return { show: false, rsOk: false, userTip: '', hasUser: false };
+  const rsOk = rs.state === 'ok';
+  const hasUser = !!rsForward.selectedUser;
+  const parts: string[] = [];
+  if (rsForward.error) parts.push(rsForward.error);
+  else if (rsForward.fallbackReason) parts.push(rsForward.fallbackReason);
+  else if (rsForward.source) parts.push(`来源：${rsForward.source === 'puhua' ? '普华人员库' : 'PDMS USER'}（共 ${rsForward.users.length} 人）`);
+  else if (rsForward.loading) parts.push('正在加载测试人员…');
+  else if (!rsOk) parts.push('rs-server 未就绪，起好后自动拉取人员列表');
+  if (rsForward.selectedUser) {
+    parts.push(`跳转携带：${formatRsForwardUserLabel(rsForward.selectedUser)} · ${rsForward.major} · ${rsForward.role}`);
+  } else {
+    parts.push('选择人员后，点击 plant-ui 或 rs-server 将通过 /forward 带入人员信息');
+  }
+  return { show, rsOk, userTip: parts.join('\n'), hasUser };
+});
+
+function onForwardUserChange(e: Event): void {
+  rsForward.setSelectedCode((e.target as HTMLSelectElement).value);
+}
+function onForwardMajorChange(e: Event): void {
+  rsForward.setMajor((e.target as HTMLSelectElement).value);
+}
+function onForwardRoleChange(e: Event): void {
+  rsForward.setRole((e.target as HTMLSelectElement).value);
+}
 </script>
 
 <template>
@@ -192,6 +241,25 @@ const links = computed(() => {
       <span id="hero-chips" class="chips"><button v-if="chips.drift" :key="chips.sig + '/drift'" type="button" class="chip warn" data-chip="drift" aria-haspopup="true" aria-expanded="false" @click="openDrift"><AppIcon name="alert" cls="sm" />配置不一致 {{ chips.drift }}</button><button v-if="chips.doctor" :key="chips.sig + '/doctor'" type="button" class="chip warn" data-chip="doctor" :data-job="chips.doctor.job" @click="jobs.showJob(chips.doctor.job)"><AppIcon name="alert" cls="sm" />自检 {{ chips.doctor.n }} 项</button><button v-if="chips.notices" :key="chips.sig + '/notices'" type="button" class="chip" data-chip="notices" aria-haspopup="true" aria-expanded="false" @click="openNotices"><AppIcon name="info" cls="sm" />通知 {{ chips.notices }}</button><span v-if="chips.lock" :key="chips.sig + '/lock'" class="chip" tabindex="0" :data-tip="chips.lock.tip"><AppIcon name="clock" cls="sm" />另一个 {{ chips.lock.cmd }} 在跑</span></span>
     </div>
     <div class="sub-right">
+      <div v-if="rsForwardBar.show" id="rs-forward-bar" class="rs-forward-bar">
+        <div class="select-wrap rs-forward-user-wrap" :data-tip="rsForwardBar.userTip || undefined">
+          <select id="rs-forward-user" v-select-value="rsForward.selectedUser ? rsForward.selectedCode : ''" aria-label="rs-server 测试人员" :disabled="rsForward.loading && !rsForward.users.length" @change="onForwardUserChange">
+            <option value="">不带人员</option>
+            <option v-for="u in rsForward.users" :key="u.code" :value="u.code">{{ formatRsForwardUserLabel(u) }}</option>
+          </select>
+        </div>
+        <div class="select-wrap rs-forward-opt-wrap" data-tip="rs-server 跳转专业">
+          <select id="rs-forward-major" v-select-value="rsForward.major" aria-label="rs-server 测试专业" :disabled="!rsForwardBar.hasUser" @change="onForwardMajorChange">
+            <option v-for="m in RS_FORWARD_MAJORS" :key="m.value" :value="m.value">{{ m.label }}</option>
+          </select>
+        </div>
+        <div class="select-wrap rs-forward-opt-wrap" data-tip="rs-server 跳转角色">
+          <select id="rs-forward-role" v-select-value="rsForward.role" aria-label="rs-server 测试角色" :disabled="!rsForwardBar.hasUser" @change="onForwardRoleChange">
+            <option v-for="r in RS_FORWARD_ROLES" :key="r.value" :value="r.value">{{ r.label }}</option>
+          </select>
+        </div>
+        <button id="rs-forward-refresh" type="button" class="btn-sm ghost icon-only" aria-label="刷新 rs-server 测试人员" :disabled="rsForward.loading || !rsForwardBar.rsOk" :data-tip="rsForwardBar.rsOk ? '刷新 rs-server 测试人员' : 'rs-server 起好后可刷新人员列表'" @click="rsForward.loadUsers(true)"><AppIcon name="restart" cls="sm" /></button>
+      </div>
       <a id="link-web" class="ext-link" :class="links.web.cls" :href="links.web.href" target="_blank" rel="noopener" :aria-disabled="links.web.off" :tabindex="links.web.tabindex" :data-tip="links.web.tip">plant3d-web<AppIcon name="ext" cls="sm" /></a>
       <a id="link-api" class="ext-link" :class="links.api.cls" :href="links.api.href" target="_blank" rel="noopener" :aria-disabled="links.api.off" :tabindex="links.api.tabindex" :data-tip="links.api.tip">plant-ui<AppIcon name="ext" cls="sm" /></a>
       <a id="link-be" class="ext-link" :class="[links.be.cls, { hidden: !links.beOn }]" :href="links.be.href" target="_blank" rel="noopener" :aria-disabled="links.be.off" :tabindex="links.be.tabindex" :data-tip="links.be.tip">后端界面<AppIcon name="ext" cls="sm" /></a>

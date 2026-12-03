@@ -6766,15 +6766,59 @@ pub(crate) fn scan_index(path: &Path, sesno: Option<u32>) -> anyhow::Result<Sour
 /// 到那时要改成按字节封顶。
 pub(crate) fn scan_index_cached(path: &Path, sesno: Option<u32>) -> anyhow::Result<SourceIndex> {
     use std::sync::Mutex;
-    #[derive(PartialEq)]
+
+    #[derive(Clone, PartialEq)]
     struct ScanStamp {
         file_index: u64,
         volume_serial: u32,
         len: u64,
         modified: Option<std::time::SystemTime>,
     }
-    static CACHE: OnceLock<Mutex<VecDeque<(PathBuf, ScanStamp, Option<u32>, SourceIndex)>>> =
-        OnceLock::new();
+
+    #[derive(Clone, PartialEq, Eq)]
+    struct PinnedIndexAnchor {
+        session_page: (u16, u32),
+        index_root: (u16, u32),
+        session_page_sha256: [u8; 32],
+        index_root_sha256: [u8; 32],
+    }
+
+    struct CachedScan {
+        path: PathBuf,
+        stamp: ScanStamp,
+        sesno: Option<u32>,
+        anchor: Option<PinnedIndexAnchor>,
+        index: SourceIndex,
+    }
+
+    fn pinned_index_anchor(path: &Path, sesno: u32) -> anyhow::Result<PinnedIndexAnchor> {
+        let mut view = DbView::open_at(path, e3d_io::session::SessionSelector::Exact(sesno))
+            .with_context(|| format!("读取 {} 会话 {sesno} 索引锚点失败", path.display()))?;
+        let session_page = view.session().page;
+        let index_root = view.session().index_root;
+        let session_sha: [u8; 32] = {
+            let bytes = view
+                .pages_mut()
+                .get(session_page)
+                .with_context(|| format!("读取 {} 会话 {sesno} 会话页失败", path.display()))?;
+            Sha256::digest(bytes).into()
+        };
+        let index_sha: [u8; 32] = {
+            let bytes = view
+                .pages_mut()
+                .get(index_root)
+                .with_context(|| format!("读取 {} 会话 {sesno} 索引根页失败", path.display()))?;
+            Sha256::digest(bytes).into()
+        };
+        Ok(PinnedIndexAnchor {
+            session_page: (session_page.ext, session_page.page),
+            index_root: (index_root.ext, index_root.page),
+            session_page_sha256: session_sha,
+            index_root_sha256: index_sha,
+        })
+    }
+
+    static CACHE: OnceLock<Mutex<VecDeque<CachedScan>>> = OnceLock::new();
 
     #[cfg(unix)]
     let stamp = {
@@ -6802,23 +6846,64 @@ pub(crate) fn scan_index_cached(path: &Path, sesno: Option<u32>) -> anyhow::Resu
     };
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
-    {
+    let append_candidate: Option<(PinnedIndexAnchor, SourceIndex)> = {
         let guard = cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((_, _, _, index)) = guard
+        if let Some(hit) = guard
             .iter()
-            .find(|(p, s, n, _)| *p == canonical && *s == stamp && *n == sesno)
+            .find(|entry| entry.path == canonical && entry.stamp == stamp && entry.sesno == sesno)
         {
-            return Ok(index.clone());
+            return Ok(hit.index.clone());
         }
+        // E3D 追加新会话只增长文件长度；固定历史会话 `Some(s)` 若文件同 ID 且变长、且其会话页与索引根页未变，直接复用。
+        sesno.and(
+            guard
+                .iter()
+                .find(|entry| {
+                    entry.path == canonical
+                        && entry.sesno == sesno
+                        && entry.stamp.file_index == stamp.file_index
+                        && entry.stamp.volume_serial == stamp.volume_serial
+                        && stamp.len > entry.stamp.len
+                        && entry.anchor.is_some()
+                })
+                .and_then(|entry| {
+                    entry
+                        .anchor
+                        .as_ref()
+                        .map(|anchor| (anchor.clone(), entry.index.clone()))
+                }),
+        )
+    };
+    if let (Some(pinned_sesno), Some((expected_anchor, cached_index))) = (sesno, append_candidate)
+        && pinned_index_anchor(path, pinned_sesno).ok().as_ref() == Some(&expected_anchor)
+    {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.iter_mut().find(|entry| {
+            entry.path == canonical
+                && entry.sesno == sesno
+                && entry.anchor.as_ref() == Some(&expected_anchor)
+        }) {
+            entry.stamp = stamp;
+        }
+        return Ok(cached_index);
     }
     let scanned = scan_index(path, sesno)?;
+    let anchor = sesno.and_then(|s| pinned_index_anchor(path, s).ok());
     let mut guard = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.retain(|(p, _, n, _)| !(*p == canonical && *n == sesno));
-    guard.push_back((canonical, stamp, sesno, scanned.clone()));
+    guard.retain(|entry| !(entry.path == canonical && entry.sesno == sesno));
+    guard.push_back(CachedScan {
+        path: canonical,
+        stamp,
+        sesno,
+        anchor,
+        index: scanned.clone(),
+    });
     while guard.len() > 6 {
         guard.pop_front();
     }
@@ -14122,5 +14207,125 @@ mod tests {
             body.contains("publication.projection_complete = memory_snapshots.is_none()"),
             "persist_memory_batch 交付的现算 memory_snapshots 不得因同会话 ModelTarget 相等而被 cached 分支静默丢弃"
         );
+    }
+
+    #[test]
+    fn scan_index_cached_reuses_pinned_session_after_append_and_invalidates_on_replace() {
+        use e3d_attlib::db1_hash;
+        use e3d_io::record::descriptor::DescriptorValue;
+        use e3d_io::record::template::TemplateProvider;
+        use e3d_io::record::text::TextFormat;
+        use e3d_io::write::record::pack_offset;
+        use e3d_io::write::{ElementWrite, RecordDraft, SessionRequest, write_element_session};
+
+        const SOURCE_DB: u32 = 8000;
+        const PAGE_WORDS: usize = 1024;
+        const PAGE_BYTES: usize = PAGE_WORDS * 4;
+        let rref = |n: u32| RefNo::new(SOURCE_DB | (1 << 13), n);
+        let put = |page: &mut [u8], offset: usize, value: u32| {
+            page[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+        };
+        let binaries = e3d_io::bundled_schema_root().join("e3d31/binaries");
+        let mut provider =
+            TemplateProvider::open(binaries.join("desvir.dat"), Some(db1_hash("DESI")))
+                .expect("DESI template");
+
+        let seed_draft = |provider: &mut TemplateProvider, n: u32, pos_x: f64| {
+            let template = provider.template_for(db1_hash("EQUI")).unwrap().unwrap();
+            let mut draft = RecordDraft::from_template(rref(n), RefNo::new(0, 0), template).unwrap();
+            draft
+                .set_attribute(
+                    template,
+                    db1_hash("POS"),
+                    &DescriptorValue::RealArray(vec![pos_x, 0.0, 0.0]),
+                    TextFormat::Detect,
+                )
+                .unwrap();
+            draft
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_file = dir.path().join("ams8000_0001");
+        let draft = seed_draft(&mut provider, 10, 100.0);
+        let mut pages = vec![vec![0u8; PAGE_BYTES]; 4];
+        for (offset, value) in [
+            (0x08, SOURCE_DB),
+            (0x20, db1_hash("DESI")),
+            (0x28, 1),
+            (0x2c, 1),
+            (0x30, 1),
+            (0x34, PAGE_WORDS as u32),
+            (0x38, rref(10).word0),
+            (0x3c, rref(10).word1),
+            (0x154, 1),
+        ] {
+            put(&mut pages[0], offset, value);
+        }
+        for (offset, value) in [
+            (0, 3),
+            (4, u32::MAX),
+            (0x0c, 1),
+            (0x10, u32::MAX),
+            (0x14, 3),
+            (0x18, 1),
+            (0x1c, 2),
+            (0x20, 1),
+        ] {
+            put(&mut pages[1], offset, value);
+        }
+        let free = PAGE_WORDS - 7 - 4;
+        for (i, value) in [5, 13_387_743, 0, 2, 2, 0, free as u32]
+            .into_iter()
+            .enumerate()
+        {
+            put(&mut pages[2], i * 4, value);
+        }
+        put(&mut pages[3], 0, 7);
+        let placed = draft.encode(3, 10, 1);
+        pages[3][40..40 + placed.bytes.len()].copy_from_slice(&placed.bytes);
+        for (j, value) in [placed.refno.word0, placed.refno.word1, 3, pack_offset(10, 1)]
+            .into_iter()
+            .enumerate()
+        {
+            put(&mut pages[2], (7 + j) * 4, value);
+        }
+        let session1_bytes = pages.concat();
+        std::fs::write(&db_file, &session1_bytes).expect("write session 1");
+
+        // 首扫 Some(1)。
+        let idx1_initial = scan_index_cached(&db_file, Some(1)).expect("scan sesno 1");
+        assert!(idx1_initial.owners.contains_key(&(rref(10).word0, rref(10).word1)));
+
+        // 追加会话 2（新增 EQUI 11）后再次请求 Some(1)：必须复用锚点一致的缓存，不能触发 scan_elements。
+        let draft2 = seed_draft(&mut provider, 11, 200.0);
+        write_element_session(
+            &db_file,
+            &SessionRequest {
+                user: "TEST",
+                comment: "append-s2",
+                clock: None,
+            },
+            &[ElementWrite::Insert(draft2)],
+            &[],
+        )
+        .expect("write session 2");
+
+        let idx1_after_append = scan_index_cached(&db_file, Some(1)).expect("cached sesno 1");
+        assert!(
+            Arc::ptr_eq(&idx1_after_append.owners, &idx1_initial.owners),
+            "追加会话 2 后查询固定历史会话 1 应直接复用缓存的 SourceIndex Arc"
+        );
+        assert_eq!(idx1_after_append.owners, idx1_initial.owners);
+
+        // 文件被截断恢复到会话 1（长度回退，且通过重写替换）：不能错误命中 append 快路。
+        let replacement = dir.path().join("ams8000_0001.tmp");
+        std::fs::write(&replacement, &session1_bytes).expect("write replacement");
+        std::fs::rename(&replacement, &db_file).expect("replace file");
+        let idx1_after_replace = scan_index_cached(&db_file, Some(1)).expect("rescan after replace");
+        assert!(
+            !Arc::ptr_eq(&idx1_after_replace.owners, &idx1_initial.owners),
+            "文件被截断或替换后查询固定会话必须失效重扫"
+        );
+        assert_eq!(idx1_after_replace.owners, idx1_initial.owners);
     }
 }

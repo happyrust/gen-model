@@ -22,6 +22,7 @@
 - 2026-11-26 只加（`schema` 仍是 1，ADR-108）：新端点 `GET /v1/project`、`GET /v1/project/elements`（6.16）；任务种类 `reinit_meta`（5.1）；`caps` 多 `project`（3.2）；队列行的 `pause_release` 多一个取值 `manual_reinit`（人工点名的必备数据重新初始化，增量同步暂停时照样执行）；夹具多两份 `project-meta.json`、`project-elements.json`。
 - 2026-11-27 只加（`schema` 仍是 1）：新端点 `GET /v1/name-diff`（6.17，名称口径：同一个库里名称相同就是同一个构件，网页「增量任务」页的「按名称」一档用）；`caps` 多 `name_diff`（3.2）；夹具多一份 `name-diff.json`。
 - 2026-11-26 只加（`schema` 仍是 1，ADR-110）：状态的 `backend` 多三格可缺省的 `essential_verdict`、`essential_reason`、`essential_counts`（必备数据启动入库的结论，3.3）；队列行的 `pause_release` 多一个取值 `startup`（后端启动那一轮把必备数据库追到文件的最新会话，增量同步暂停时照样出队）。自动升级（6.8）换完文件、起服务以后的检查在 `essential_verdict = loading` 时接着等、`failed` 时不算通过。
+- 2026-12-01 只加（`schema` 仍是 1，元数据规则库迁移）：新增站点作用域端点组 `/v1/meta-rules/*`（及 `/v1/sites/<名字>/meta-rules/*`），代理转发至对应站点 `rs-server` 的 `/api/v1/meta-rules/*`（附带 `X-Internal-Rules-Token` 与 `X-Operator`）；其中 `PUT /v1/meta-rules/sets/<id>/import-excel` 请求体上限 16 MiB、`PUT /v1/meta-rules/sets/<id>/import-dn` 请求体上限 2 MiB、`PUT /v1/meta-rules/sets/<id>/import-dq-material` 请求体上限 8 MiB，免令牌模式下所有 `/v1/meta-rules/*` 均须令牌；第二阶段新增 `GET /v1/meta-rules/sets/<id>/dq-materials`、`PUT`/`DELETE /v1/meta-rules/sets/<id>/dq-materials/<item_id>` 与 `PUT /v1/meta-rules/sets/<id>/import-dq-material`。
 - 2026-12-02 只加（`schema` 仍是 1）：新端点 `GET /v1/rule-check/overview`（6.18，只读汇总后端 4 条规则目录端点与站点 `rule_check.toml` 外置配置状态）；`caps` 多 `rule_check`（3.2）；夹具多一份 `rule-check-overview.json`。
 - 文中主机一律写 `<服务器地址>`，没有真实地址、口令、令牌。
 

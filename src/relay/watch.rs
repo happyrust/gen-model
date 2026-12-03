@@ -46,6 +46,7 @@ pub struct RelaySyncOptions {
     pub once: bool,
     pub publisher: Option<super::health::ConnReporter>,
     pub watch: Option<super::health::WatchReporter>,
+    pub stop_rx: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 /// 一轮的统计（日志用）。
@@ -117,6 +118,7 @@ pub async fn run_relay_watch(options: RelaySyncOptions) -> anyhow::Result<()> {
         once,
         publisher: conn_reporter,
         watch: watch_reporter,
+        mut stop_rx,
     } = options;
     let identity = MqttIdentity::from_config(&config);
     let publisher = MqttFilePublisher::start_with_reporter(
@@ -138,6 +140,9 @@ pub async fn run_relay_watch(options: RelaySyncOptions) -> anyhow::Result<()> {
 
     let mut push_requested = false;
     loop {
+        if stop_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return Ok(());
+        }
         let interval = config.detect_interval_secs.max(1);
         if let Some(reporter) = &watch_reporter {
             reporter.interval(interval);
@@ -180,11 +185,27 @@ pub async fn run_relay_watch(options: RelaySyncOptions) -> anyhow::Result<()> {
         if once {
             return outcome.map(|_| ());
         }
+        let stop_wait = async {
+            match &mut stop_rx {
+                Some(rx) => loop {
+                    if *rx.borrow() {
+                        return;
+                    }
+                    if rx.changed().await.is_err() {
+                        return;
+                    }
+                },
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(interval)) => {}
             _ = super::manifest::wait_push_request() => {
                 log::info!("relay-sync 收到 relay/push，提前进入下一轮并重发清单");
                 push_requested = true;
+            }
+            _ = stop_wait => {
+                return Ok(());
             }
         }
     }
@@ -211,9 +232,14 @@ async fn run_cycle(
         scan.db_files
     );
 
-    let records = DbIndexStore::open(&paths.sqlite)?.all_db_files();
+    let sqlite = paths.sqlite.clone();
+    let records = tokio::task::spawn_blocking(move || {
+        Ok::<_, anyhow::Error>(DbIndexStore::open(&sqlite)?.all_db_files())
+    })
+    .await??;
     files.merge_records(&records);
-    let watermarks = tokio::task::spawn_blocking(ledger::load_watermarks_blocking).await??;
+    let sqlite_for_wm = paths.sqlite.clone();
+    let watermarks = tokio::task::spawn_blocking(move || ledger::load_watermarks_blocking_at(&sqlite_for_wm)).await??;
     // 自有库：只广播 `location_dbs` 里的库。空 = 本站没有自有库 = 什么都不广播。
     let own_dbs = &config.location_dbs;
     let mut report = CycleReport::default();
@@ -236,6 +262,7 @@ async fn run_cycle(
             &record,
             watermarks.get(&record.dbnum),
             config,
+            paths,
             publisher,
             state,
             &mut report,
@@ -249,6 +276,7 @@ async fn process_record(
     record: &DbFileRecord,
     watermark: Option<&Watermark>,
     config: &RelayConfig,
+    paths: &RelayPaths,
     publisher: &MqttFilePublisher,
     state: &mut RelayState,
     report: &mut CycleReport,
@@ -261,7 +289,7 @@ async fn process_record(
 
     let watermark_sesno = match decide(latest, fingerprint, watermark) {
         Step::Baseline => {
-            set_watermark(dbnum, file_name, latest, Some(fingerprint)).await;
+            set_watermark(&paths.sqlite, dbnum, file_name, latest, Some(fingerprint)).await;
             log::info!(
                 "relay-sync 基线 dbnum={dbnum} {file_name}: sesno={latest}（首次见到，只记水位不广播）"
             );
@@ -278,7 +306,7 @@ async fn process_record(
             log::info!(
                 "relay-sync 去抖 dbnum={dbnum} {file_name}: sesno {previous} -> {latest}，指纹刚变，等下一轮"
             );
-            touch_fingerprint(dbnum, fingerprint).await;
+            touch_fingerprint(&paths.sqlite, dbnum, fingerprint).await;
             report.debounced += 1;
             return;
         }
@@ -311,7 +339,7 @@ async fn process_record(
             row.verify_status = VerifyStatus::OpenFailed;
             row.verify_detail = Some(detail);
             report.problems += 1;
-            record_problem(state, dbnum, format!("open_failed:{latest}"), row).await;
+            record_problem(&paths.sqlite, state, dbnum, format!("open_failed:{latest}"), row).await;
         }
         Inspected::ChangedSinceScan { seen } => {
             log::info!(
@@ -320,7 +348,7 @@ async fn process_record(
             report.debounced += 1;
         }
         Inspected::Ready(inspection) if inspection.diff_status == DiffStatus::Empty => {
-            set_watermark(dbnum, file_name, inspection.seen, Some(fingerprint)).await;
+            set_watermark(&paths.sqlite, dbnum, file_name, inspection.seen, Some(fingerprint)).await;
             row.sesno_seen = Some(inspection.seen);
             row.diff = inspection.tally;
             row.diff_status = Some(DiffStatus::Empty);
@@ -337,7 +365,7 @@ async fn process_record(
             );
             report.empty_diff += 1;
             state.last_problem.remove(&dbnum);
-            ledger::record(vec![row]).await;
+            ledger::record_at(paths.sqlite.clone(), vec![row]).await;
         }
         Inspected::Ready(inspection) => {
             let file = PublishSourceFile {
@@ -357,7 +385,7 @@ async fn process_record(
                 .await
             {
                 Ok(()) => {
-                    set_watermark(dbnum, file_name, inspection.seen, Some(fingerprint)).await;
+                    set_watermark(&paths.sqlite, dbnum, file_name, inspection.seen, Some(fingerprint)).await;
                     log::info!(
                         "relay-sync 已广播 dbnum={dbnum} {file_name}: sesno {watermark_sesno} -> {} diff={} (+{} -{} ~{}) changes={}",
                         inspection.seen,
@@ -383,6 +411,7 @@ async fn process_record(
                     ));
                     report.problems += 1;
                     record_problem(
+                        &paths.sqlite,
                         state,
                         dbnum,
                         format!("publish_failed:{latest}"),
@@ -396,7 +425,13 @@ async fn process_record(
 }
 
 /// 同一 dbnum 连续几轮同一个问题只落一行台账；签名变了（如 sesno 又前进）才再记。
-async fn record_problem(state: &mut RelayState, dbnum: u32, signature: String, row: LedgerRow) {
+async fn record_problem(
+    sqlite_path: &Path,
+    state: &mut RelayState,
+    dbnum: u32,
+    signature: String,
+    row: LedgerRow,
+) {
     let detail = row.verify_detail.clone().unwrap_or_default();
     if state.last_problem.get(&dbnum) == Some(&signature) {
         log::debug!(
@@ -412,14 +447,21 @@ async fn record_problem(state: &mut RelayState, dbnum: u32, signature: String, r
         row.verify_status.as_str()
     );
     state.last_problem.insert(dbnum, signature);
-    ledger::record(vec![row]).await;
+    ledger::record_at(sqlite_path.to_path_buf(), vec![row]).await;
 }
 
-async fn set_watermark(dbnum: u32, file_name: &str, sesno: u32, fingerprint: Option<&str>) {
+async fn set_watermark(
+    sqlite_path: &Path,
+    dbnum: u32,
+    file_name: &str,
+    sesno: u32,
+    fingerprint: Option<&str>,
+) {
+    let sqlite_path = sqlite_path.to_path_buf();
     let file_name = file_name.to_string();
     let fingerprint = fingerprint.map(str::to_string);
     let result = tokio::task::spawn_blocking(move || {
-        ledger::set_watermark_blocking(dbnum, &file_name, sesno, fingerprint.as_deref())
+        ledger::set_watermark_blocking_at(&sqlite_path, dbnum, &file_name, sesno, fingerprint.as_deref())
     })
     .await;
     match result {
@@ -429,10 +471,11 @@ async fn set_watermark(dbnum: u32, file_name: &str, sesno: u32, fingerprint: Opt
     }
 }
 
-async fn touch_fingerprint(dbnum: u32, fingerprint: &str) {
+async fn touch_fingerprint(sqlite_path: &Path, dbnum: u32, fingerprint: &str) {
+    let sqlite_path = sqlite_path.to_path_buf();
     let fingerprint = fingerprint.to_string();
     let result = tokio::task::spawn_blocking(move || {
-        ledger::touch_watermark_fingerprint_blocking(dbnum, &fingerprint)
+        ledger::touch_watermark_fingerprint_blocking_at(&sqlite_path, dbnum, &fingerprint)
     })
     .await;
     match result {

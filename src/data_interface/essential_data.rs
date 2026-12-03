@@ -450,7 +450,7 @@ impl Book {
         observations: Vec<Observation>,
         unidentified: Vec<String>,
         now: Instant,
-    ) {
+    ) -> Vec<u32> {
         if full {
             self.unidentified = unidentified;
             if self.unidentified.is_empty() {
@@ -514,8 +514,11 @@ impl Book {
             }
             library.problem = match seen.sighting {
                 Sighting::Unreadable(reason) => {
-                    // 只有整面重扫算（子集补扫不是「又试了一遍」），而且要过够了上一次之后的退避。
-                    if full && library.unreadable_next_at.is_none_or(|at| now >= at) {
+                    // 只有整面重扫算（子集补扫不是「又试了一遍」），而且要过够了上一次之后的退避；上限 `PARK_AFTER` 封顶不再涨。
+                    if full
+                        && library.unreadable_streak < PARK_AFTER
+                        && library.unreadable_next_at.is_none_or(|at| now >= at)
+                    {
                         library.unreadable_streak += 1;
                         library.unreadable_next_at =
                             retry_backoff(library.unreadable_streak).map(|wait| now + wait);
@@ -535,7 +538,7 @@ impl Book {
             }
         }
         if !full {
-            return;
+            return self.unblocked_unreadable_dbnums();
         }
         if reported {
             self.seeded = true;
@@ -549,7 +552,9 @@ impl Book {
             {
                 continue;
             }
-            if library.unreadable_next_at.is_some_and(|at| now >= at) {
+            if library.unreadable_streak < PARK_AFTER
+                && library.unreadable_next_at.is_some_and(|at| now >= at)
+            {
                 library.unreadable_streak += 1;
                 library.unreadable_next_at =
                     retry_backoff(library.unreadable_streak).map(|wait| now + wait);
@@ -560,6 +565,18 @@ impl Book {
         // worker 记失败时按库另约（[`Self::note_failed`]），不在这里动。
         self.retry_in_flight = false;
         self.unreadable_due = self.transient_retry_at();
+        self.unblocked_unreadable_dbnums()
+    }
+
+    fn unblocked_unreadable_dbnums(&self) -> Vec<u32> {
+        self.libraries
+            .values()
+            .filter(|library| {
+                matches!(library.problem, Some(Problem::Unreadable(_)))
+                    && (library.reached || library.unreadable_streak >= PARK_AFTER)
+            })
+            .map(|library| library.dbnum)
+            .collect()
     }
 
     fn note_applied(&mut self, dbnum: u32, applied_sesno: i32) {
@@ -886,16 +903,17 @@ pub(crate) fn is_startup_must(pending: bool, phase: DataPhase) -> bool {
 ///
 /// `blocked` = 这一轮结束时挡着 Meta 相的整相阻断（原话）：有候选文件连头都读不出、目录清单读不出、同号多文件……挡着的时候
 /// 这一相的行一条都出不了队，所以也按 10 秒、30 秒各重扫一次；仍然挡着，启动那一步就出结论，不干等到上限。
+/// 返回本轮已耗尽自动重试（或已达标）的读不出必备库号：调用方据此摘除它们的 Meta 阶段阻断，避免拖死后续阶段与部署。
 pub(crate) fn record_sweep(
     full: bool,
     observations: Vec<Observation>,
     unidentified: Vec<String>,
     blocked: Vec<String>,
-) {
+) -> Vec<u32> {
     let now = Instant::now();
     let mut book = book();
     book.note_blocked(full, blocked, now);
-    book.record_sweep(full, observations, unidentified, now);
+    book.record_sweep(full, observations, unidentified, now)
 }
 
 /// 一轮重扫没扫成（解不出执行范围、目录枚举失败）。交给它的那次重试就此作罢，读不出的那一拨也不再约：扫不成的
@@ -1174,10 +1192,11 @@ fn health_of(
     })
 }
 
-/// `/health` 要不要把这一格记进 `blocking_conditions`：只有 `failed`。`loading` 不算——启动头几十秒
-/// 不该让面板报红。
-pub(crate) fn blocks_health(health: &serde_json::Value) -> bool {
-    health["verdict"] == Verdict::Failed.as_str()
+/// `/health` 要不要把这一格记进 `blocking_conditions`：已改为永不阻断（`false`）。
+/// 失败的必备库仍会完整呈现在 `/health.essential_data`（`verdict: "failed"` 与完整 `reason`）并落盘
+/// `logs/batch-failures-*.jsonl`，但只跳过并记录日志，不把 `/health.status` 拉成 `degraded`、不阻断后续部署。
+pub(crate) fn blocks_health(_health: &serde_json::Value) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -1592,7 +1611,7 @@ mod tests {
         assert_eq!(failed["libraries"][0]["state"], "failed");
         assert_eq!(failed["libraries"][0]["attempts"], 3);
         assert!(failed["libraries"][0].get("reached").is_none(), "内部的格子不出接口");
-        assert!(blocks_health(&failed));
+        assert!(!blocks_health(&failed));
 
         book.note_applied(8190, 30);
         let rows = book.rows(&Sights::default());
@@ -2121,5 +2140,59 @@ mod tests {
         assert!(read < gate && gate < push);
         assert_eq!(health.matches("blocking_conditions.push(").count(), 1);
         assert!(health.contains("\"essential_data\": essential_data,"));
+    }
+
+    #[test]
+    fn record_sweep_returns_unblocked_meta_dbnums_after_exhaustion_or_reached() {
+        let mut book = opened();
+        let start = Instant::now();
+        let obs = || Observation {
+            file_sesno: None,
+            ..seen(5100, "DICT", 0, Sighting::Unreadable("最新会话号读取失败".to_string()))
+        };
+
+        // 第 1 次读不出（streak=1, next=start+10s）：仍在自动重试窗口内，不摘阻断
+        assert!(book.record_sweep(true, vec![obs()], Vec::new(), start).is_empty());
+
+        // 第 2 次读不出（streak=2, next=t2+30s）：仍不摘阻断；子集补扫（full=false）不推进计数也不提前摘
+        let t2 = start + Duration::from_secs(10);
+        assert!(book.record_sweep(true, vec![obs()], Vec::new(), t2).is_empty());
+        assert!(
+            book.record_sweep(false, vec![obs()], Vec::new(), t2 + Duration::from_secs(30))
+                .is_empty()
+        );
+
+        // 第 3 次整面重扫（streak=3 == PARK_AFTER）：返回 5100 以摘除阻断，且后续重扫不再膨胀 streak
+        let t3 = t2 + Duration::from_secs(30);
+        assert_eq!(book.record_sweep(true, vec![obs()], Vec::new(), t3), vec![5100]);
+        assert_eq!(
+            book.record_sweep(true, vec![obs()], Vec::new(), t3 + Duration::from_secs(60)),
+            vec![5100]
+        );
+        assert_eq!(book.libraries[&5100].unreadable_streak, PARK_AFTER);
+        assert_eq!(
+            book.record_sweep(false, vec![obs()], Vec::new(), t3 + Duration::from_secs(65)),
+            vec![5100]
+        );
+
+        // 文件恢复可读后清零 streak，不再返回摘阻断
+        assert!(
+            book.record_sweep(
+                true,
+                vec![seen(5100, "DICT", 27, Sighting::Queued)],
+                Vec::new(),
+                t3 + Duration::from_secs(70)
+            )
+            .is_empty()
+        );
+        assert_eq!(book.libraries[&5100].unreadable_streak, 0);
+
+        // 已达标（reached=true）的库运行期偶发读不出：不走 10s/30s 补重扫，直接返回摘阻断避免 Design 久等对账
+        book.note_applied(5100, 27);
+        assert!(book.libraries[&5100].reached);
+        assert_eq!(
+            book.record_sweep(true, vec![obs()], Vec::new(), t3 + Duration::from_secs(80)),
+            vec![5100]
+        );
     }
 }

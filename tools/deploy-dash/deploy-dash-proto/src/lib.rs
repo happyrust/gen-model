@@ -19,8 +19,10 @@ mod db;
 mod jobs;
 mod level;
 mod logs;
+mod meta_rules;
 mod misc;
 mod release_order;
+mod rs_forward;
 mod rule_check;
 mod sites;
 mod status;
@@ -32,8 +34,10 @@ pub use common::*;
 pub use db::*;
 pub use jobs::*;
 pub use logs::*;
+pub use meta_rules::*;
 pub use misc::*;
 pub use release_order::*;
+pub use rs_forward::*;
 pub use rule_check::*;
 pub use sites::*;
 pub use status::*;
@@ -85,6 +89,8 @@ pub mod paths {
     pub const PROJECT: &str = "/v1/project";
     /// `?dbnum=<库号>&noun=&q=&start=&limit=`；免令牌模式也要令牌。
     pub const PROJECT_ELEMENTS: &str = "/v1/project/elements";
+    /// `?dbnum=<库号>&extent=&page=&offset=&length=&reason=`：失败/异常数据库二进制 Hex 诊断（免令牌模式也要令牌）。
+    pub const DB_HEX: &str = "/v1/db-hex";
     /// `?dbnum=<库号>&a=&b=&from=&refno=&category=&unchanged=&rows=&limit=&cursor=`：名称口径（gen-model ADR-098）。
     pub const NAME_DIFF: &str = "/v1/name-diff";
     /// `GET`：只读查看当前站点规范校验规则目录、`rule_check.toml` 与就绪状态。
@@ -157,6 +163,12 @@ pub mod paths {
     pub const DB_QUERY: &str = "/v1/db/query";
     /// `POST`：root 执行，要 `confirm: true`。
     pub const DB_WRITE: &str = "/v1/db/write";
+    /// 元数据规则库管理（站点作用域 `/v1/meta-rules/...` 或 `/v1/sites/<名字>/meta-rules/...`）；免令牌模式下也要令牌。
+    pub const META_RULES_STATE: &str = "/v1/meta-rules/state";
+    pub const META_RULES_SETS: &str = "/v1/meta-rules/sets";
+    pub const META_RULES_BINDING: &str = "/v1/meta-rules/binding";
+    /// `rs-server` `/forward` 测试人员清单（站点作用域 `/v1/rs-server/users` 或 `/v1/sites/<名字>/rs-server/users`）；免令牌模式下也要令牌。
+    pub const RS_SERVER_USERS: &str = "/v1/rs-server/users";
 }
 
 /// 每个端点的样例 JSON（`tests\fixtures\*.json` 的原文）。两端的单测引用这些常量，不写相对路径。

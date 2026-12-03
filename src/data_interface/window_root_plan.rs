@@ -70,10 +70,6 @@ use crate::fast_model::e3d_model_service::{SourceIndex, scan_index, scan_index_c
 #[path = "window_root_plan_matrix_tests.rs"]
 mod recorded_matrix_tests;
 
-#[cfg(test)]
-#[path = "window_root_plan_root_reuse_tests.rs"]
-mod root_reuse_tests;
-
 /// 候选数占索引键数的比例超过它就不信闭包、全部持久根按过期重排（ADR-056 实施约束 5、审核 P1-1）。
 pub const CREDENTIAL_ADVANCE_CANDIDATE_RATIO: f64 = 0.30;
 
@@ -104,9 +100,8 @@ pub struct WindowImpact {
     pub touched: BTreeSet<RefnoEnum>,
     /// [`AffectedClosure::is_complete`]：有一条 owner 链读挂就是 `false`。
     pub closure_complete: bool,
-    /// 任一开启的级联（P4 设计引用 / C2 结构连接 / C8 电缆端点）判不完整的原因：
-    /// `Some` = 本窗对应级联的受影响集合**未知**，不是空（合并后带来源前缀并用 `"; "` 连接）。
-    /// 开关关着或全部正常时为 `None`。
+    /// 设计侧反查（P4）判不了的原因：`Some` = 这一窗的引用者集合**未知**，不是空
+    /// （`DesignReferenceCascade::degraded`）。开关关着时永远是 `None`。
     pub cascade_degraded: Option<String>,
     /// `plan_update` 连分类都做不了的候选数（`IncrementReport::unresolved`）。
     pub unresolved: usize,
@@ -137,16 +132,9 @@ impl WindowImpact {
             reasons.push(format!("unresolved={}", self.unresolved));
         }
         if let Some(reason) = &self.cascade_degraded {
-            if reason.contains("design-reference:")
-                || reason.contains("structural-connection:")
-                || reason.contains("cable-endpoint:")
-            {
-                reasons.push(format!("cascade could not answer: {reason}"));
-            } else {
-                reasons.push(format!(
-                    "design-reference cascade could not answer: {reason}"
-                ));
-            }
+            reasons.push(format!(
+                "design-reference cascade could not answer: {reason}"
+            ));
         }
         let limit = CREDENTIAL_ADVANCE_CANDIDATE_RATIO * self.index_keys as f64;
         let net_candidates = self.net_candidates();
@@ -166,11 +154,6 @@ impl WindowImpact {
             ));
         }
         (!reasons.is_empty()).then(|| reasons.join("; "))
-    }
-
-    /// 本窗闭包与已开启的级联是否完整可信、允许对未触及的持久根前移凭证。
-    pub fn can_advance_credential(&self) -> bool {
-        self.degraded_reason().is_none()
     }
 
     /// 比例护栏的分子：索引差分候选数减去只有戳跳了的候选数（[`Self::cache_stamp`]）。
@@ -600,47 +583,51 @@ fn top_level_member(
     current
 }
 
-/// 索引顶层根里 noun 是 WORL 的那些。真库的顶层根不只有 WORL，还有 MNUM、DBMETA 这类簿记根。
-fn worl_root_keys(index: &SourceIndex) -> BTreeSet<(u32, u32)> {
-    let worl = e3d_attlib::db1_hash("WORL");
-    index
-        .roots
-        .iter()
-        .map(|refno| refno_key(*refno))
-        .filter(|key| index.noun_hashes.get(key) == Some(&worl))
-        .collect()
+enum TopRootKind {
+    World(Vec<RefnoEnum>),
+    IgnoreMeta,
+    Other,
 }
 
-/// 一个元素归到哪个顶层单元。顶层根是 WORL 时，单元是 WORL 的那个直接成员；顶层根不是 WORL 时，
-/// 单元是这个根自己。`tops` 是索引的全部顶层根，`worl` 是其中的 WORL。
-fn top_level_unit(
-    owners: &BTreeMap<(u32, u32), RefNo>,
-    tops: &BTreeSet<(u32, u32)>,
-    worl: &BTreeSet<(u32, u32)>,
-    refno: RefNo,
-) -> RefNo {
-    let member = top_level_member(owners, tops, refno);
-    match owners.get(&refno_key(member)) {
-        Some(&owner)
-            if owner != member
-                && tops.contains(&refno_key(owner))
-                && !worl.contains(&refno_key(owner)) =>
-        {
-            owner
-        }
-        _ => member,
+fn classify_top_roots(
+    set: &Arc<DbSet>,
+    roots: &[RefNo],
+) -> anyhow::Result<(
+    Vec<(RefNo, TopRootKind)>,
+    BTreeSet<(u32, u32)>,
+    BTreeSet<(u32, u32)>,
+)> {
+    let mut classified = Vec::with_capacity(roots.len());
+    let mut worlds = BTreeSet::new();
+    let mut ignored_meta = BTreeSet::new();
+    for &root in roots {
+        let el = subtree_element_from_set(set, refno_from_e3d(root))?;
+        let key = refno_key(root);
+        let kind = match normalized_noun(&el.noun).as_str() {
+            "WORL" => {
+                worlds.insert(key);
+                TopRootKind::World(el.members)
+            }
+            "DBMETA" | "DBMDAT" => {
+                ignored_meta.insert(key);
+                TopRootKind::IgnoreMeta
+            }
+            _ => TopRootKind::Other,
+        };
+        classified.push((root, kind));
     }
+    Ok((classified, worlds, ignored_meta))
 }
 
-/// GitHub #68 第 2 步：T 端只按账本触到的顶层单元重枚举，其余顶层单元沿用 S 端根集。
+/// GitHub #68 第 2 步：T 端只按账本触到的顶层子树重枚举，其余顶层子树沿用 S 端根集。
 ///
-/// 顶层单元见 [`top_level_unit`]：WORL 的每个直接成员各算一个，不是 WORL 的顶层索引根自己算一个。
 /// 一个根在不在根集里、noun / name / 种类是什么，只取决于它自己的 TYPE / NAME 和祖先是否交付单元；
-/// 这些只会通过账本里的候选（增 / 删 / 改 / 改挂 / 改名）变，所以候选两端所在的那个顶层单元
-/// 之外的子树，T 端根集与 S 端逐位相同。结果顺序仍是「顶层根序 × 成员存储序 × 子树前序」。
-/// 认不准就回 `Err(原因)`，调用方回全枚举，原因进 `[窗口规划]` 行的 `roots_T=…[full:原因]`：账本退化 / 有读挂、
-/// WORL 自身在账上、账上候选的顶层单元在 T 端还在却没被遍历到、T 端多出不在账上的顶层单元、
-/// S 端有根的顶层单元在 T 端还在却没被遍历到。
+/// 这些只会通过账本里的候选（增 / 删 / 改 / 改挂 / 改名）变，所以候选两端属主链顶上的那个 WORL 直接成员
+/// （以及顶层非 `WORL` 非 `DBMETA`/`DBMDAT` 根，例如 `MNUM`）之外的子树，T 端根集与 S 端逐位相同。
+/// 真实 E3D 库的顶层总带有 `DBMETA`（及其下的 `DBMDAT`）与 `MNUM`，这里与全枚举同样跳过 `DBMETA`/`DBMDAT`。
+/// 结果顺序仍是「`index.roots` 序 × `WORL` 成员存储序 × 子树前序」。
+/// 认不准就 `None`（调用方回全枚举）：账本退化 / 有读挂、`WORL` 自身在账上、账上候选的顶层成员对不上
+/// T 端的顶层归属、T 端多出不在账上的顶层成员、S 端有根的顶层子树在 T 端还在却没被遍历到。
 fn incremental_target_roots(
     base: &Arc<DbSet>,
     base_index: &SourceIndex,
@@ -648,36 +635,29 @@ fn incremental_target_roots(
     target: &Arc<DbSet>,
     index: &SourceIndex,
     plan: &UpdatePlan,
-    unit_types: &[String],
-) -> anyhow::Result<Result<Vec<GenerationRoot>, &'static str>> {
-    if plan.full_rebuild.is_some() {
-        return Ok(Err("full:full-rebuild"));
+    enumerate_subtrees: impl FnOnce(&[RefnoEnum]) -> anyhow::Result<Vec<Vec<GenerationRoot>>>,
+) -> anyhow::Result<Option<Vec<GenerationRoot>>> {
+    enum TopMemberSlot {
+        Reuse(Vec<GenerationRoot>),
+        Enumerate(usize),
     }
-    if !plan.report.unresolved.is_empty() {
-        return Ok(Err("full:unresolved"));
+
+    if plan.full_rebuild.is_some() || !plan.report.unresolved.is_empty() {
+        return Ok(None);
     }
-    let tops_t: BTreeSet<(u32, u32)> = worl_keys(index).into_iter().collect();
-    let tops_s: BTreeSet<(u32, u32)> = worl_keys(base_index).into_iter().collect();
-    let worl_t = worl_root_keys(index);
-    let worl_s = worl_root_keys(base_index);
+    let (roots_t_classified, worl_t, ignored_meta_t) = classify_top_roots(target, &index.roots)?;
+    let (_, worl_s, ignored_meta_s) = classify_top_roots(base, &base_index.roots)?;
     let mut touched: BTreeSet<(u32, u32)> = BTreeSet::new();
     for entry in plan.ledger.entries() {
         let refno = entry.refno;
         if worl_t.contains(&refno_key(refno)) || worl_s.contains(&refno_key(refno)) {
-            return Ok(Err("full:worl-in-ledger"));
+            return Ok(None);
         }
         if index.owners.contains_key(&refno_key(refno)) {
-            touched.insert(refno_key(top_level_unit(
-                index.owners.as_ref(),
-                &tops_t,
-                &worl_t,
-                refno,
-            )));
-        }
-        if tops_s.contains(&refno_key(refno)) {
-            // S 端它自己就是顶层根（WORL 在上面已经回了）：单元是它自己，不用读链。
-            touched.insert(refno_key(refno));
-            continue;
+            let top = refno_key(top_level_member(index.owners.as_ref(), &worl_t, refno));
+            if !ignored_meta_t.contains(&top) {
+                touched.insert(top);
+            }
         }
         let exists_s = base
             .element(refno)
@@ -689,65 +669,77 @@ fn incremental_target_roots(
                 .into_iter()
                 .map(refno_to_e3d)
             {
-                let key = refno_key(ancestor);
-                if worl_s.contains(&key) {
+                if worl_s.contains(&refno_key(ancestor)) {
                     break;
                 }
                 top = ancestor;
-                if tops_s.contains(&key) {
-                    // 链顶是不是 WORL 的顶层根：单元就是它。
-                    break;
-                }
             }
-            touched.insert(refno_key(top));
+            let top_key = refno_key(top);
+            if !ignored_meta_s.contains(&top_key) {
+                touched.insert(top_key);
+            }
         }
     }
     let mut groups: HashMap<(u32, u32), Vec<GenerationRoot>> = HashMap::new();
     for root in roots_s {
-        let top = top_level_unit(
-            base_index.owners.as_ref(),
-            &tops_s,
-            &worl_s,
-            refno_to_e3d(root.root),
-        );
+        let top = top_level_member(base_index.owners.as_ref(), &worl_s, refno_to_e3d(root.root));
         groups.entry(refno_key(top)).or_default().push(root.clone());
     }
-    let mut out = Vec::with_capacity(roots_s.len());
-    let mut seen_units: BTreeSet<(u32, u32)> = BTreeSet::new();
-    for top in &index.roots {
-        // WORL 按直接成员切单元。别的顶层根自己是一个单元：真库的 MNUM、DBMETA，夹具里自己就是 EQUI 的根。
-        let units = if worl_t.contains(&refno_key(*top)) {
-            subtree_element_from_set(target, refno_from_e3d(*top))?.members
-        } else {
-            vec![refno_from_e3d(*top)]
-        };
-        for unit in units {
-            let unit_refno = refno_to_e3d(unit);
-            if !seen_units.insert(refno_key(unit_refno)) {
-                continue;
+    let mut slots: Vec<TopMemberSlot> = Vec::new();
+    let mut to_enumerate: Vec<RefnoEnum> = Vec::new();
+    let mut seen_members: BTreeSet<(u32, u32)> = BTreeSet::new();
+    for (top_root, kind) in roots_t_classified {
+        match kind {
+            TopRootKind::IgnoreMeta => continue,
+            TopRootKind::World(members) => {
+                for member in members {
+                    let member_refno = refno_to_e3d(member);
+                    let member_key = refno_key(member_refno);
+                    if !seen_members.insert(member_key) {
+                        // 损坏 DAG 使同一顶层成员重复出现时与全枚举存在重复发射差异，直接回退全枚举。
+                        return Ok(None);
+                    }
+                    if touched.contains(&member_key) {
+                        let idx = to_enumerate.len();
+                        to_enumerate.push(member);
+                        slots.push(TopMemberSlot::Enumerate(idx));
+                    } else if let Some(group) = groups.remove(&member_key) {
+                        slots.push(TopMemberSlot::Reuse(group));
+                    } else if !base
+                        .element(member_refno)
+                        .exists()
+                        .map_err(|error| anyhow::anyhow!("{member_refno}: {error}"))?
+                    {
+                        // T 端多出一个不在账上的顶层成员：账本不全，不冒这个险。
+                        return Ok(None);
+                    }
+                }
             }
-            if touched.contains(&refno_key(unit_refno)) {
-                out.extend(enumerate_generation_roots_in_subtree(
-                    unit,
-                    unit_types,
-                    |refno| subtree_element_from_set(target, refno),
-                )?);
-            } else if let Some(group) = groups.remove(&refno_key(unit_refno)) {
-                out.extend(group);
-            } else if !base
-                .element(unit_refno)
-                .exists()
-                .map_err(|error| anyhow::anyhow!("{unit_refno}: {error}"))?
-            {
-                // T 端多出一个不在账上的顶层单元：账本不全，不冒这个险。
-                return Ok(Err("full:unledgered-member"));
+            TopRootKind::Other => {
+                let root_key = refno_key(top_root);
+                if !seen_members.insert(root_key) {
+                    return Ok(None);
+                }
+                if touched.contains(&root_key) {
+                    let idx = to_enumerate.len();
+                    to_enumerate.push(refno_from_e3d(top_root));
+                    slots.push(TopMemberSlot::Enumerate(idx));
+                } else if let Some(group) = groups.remove(&root_key) {
+                    slots.push(TopMemberSlot::Reuse(group));
+                } else if !base
+                    .element(top_root)
+                    .exists()
+                    .map_err(|error| anyhow::anyhow!("{top_root}: {error}"))?
+                {
+                    return Ok(None);
+                }
             }
         }
     }
-    for unit in &touched {
-        if index.owners.contains_key(unit) && !seen_units.contains(unit) {
-            // 账上候选的顶层单元在 T 端存在却没被遍历到：形状对不上。
-            return Ok(Err("full:touched-not-member"));
+    for member in &touched {
+        if index.owners.contains_key(member) && !seen_members.contains(member) {
+            // 账上候选的顶层成员在 T 端存在却不是 WORL 直接成员或独立顶层根：形状对不上。
+            return Ok(None);
         }
     }
     for (top, group) in groups {
@@ -760,10 +752,28 @@ fn incremental_target_roots(
                 .map_err(|error| anyhow::anyhow!("{top_refno}: {error}"))?
         {
             // S 端有根的顶层子树在 T 端还在、却既没被遍历到也不在账上。
-            return Ok(Err("full:untraversed-group"));
+            return Ok(None);
         }
     }
-    Ok(Ok(out))
+    let mut enumerated = if to_enumerate.is_empty() {
+        Vec::new()
+    } else {
+        enumerate_subtrees(&to_enumerate)?
+    };
+    anyhow::ensure!(
+        enumerated.len() == to_enumerate.len(),
+        "incremental_target_roots expected {} subtree results, got {}",
+        to_enumerate.len(),
+        enumerated.len()
+    );
+    let mut out = Vec::with_capacity(roots_s.len());
+    for slot in slots {
+        match slot {
+            TopMemberSlot::Reuse(group) => out.extend(group),
+            TopMemberSlot::Enumerate(idx) => out.extend(std::mem::take(&mut enumerated[idx])),
+        }
+    }
+    Ok(Some(out))
 }
 
 /// 窗口规划各段的墙钟（GitHub #68 第 3 条路：`IncrementPipeline 阶段耗时` 里 `plan=` 只有一个总数，
@@ -789,8 +799,7 @@ pub(crate) struct WindowSourceTimings {
     pub removed: Duration,
     pub cache: Duration,
     /// `roots_S` 怎么来的（`cached` / `full`）、`roots_T` 怎么来的（`incremental` / `incremental+parity` /
-    /// `parity-mismatch` / `full:原因`），GitHub #68 的两步修法各自走没走到。`full:` 后面是增量枚举没走成的
-    /// 原因，取值见 [`incremental_target_roots`]；开关关掉时是 `full:reuse-off`。
+    /// `parity-mismatch` / `full`），GitHub #68 的两步修法各自走没走到。
     pub roots_s_mode: &'static str,
     pub roots_t_mode: &'static str,
     /// 对拍用的那一遍全枚举（只在 `incremental+parity` / `parity-mismatch` 时非零），已计在 `roots_t` 里；减掉它就是增量枚举本身的费用。
@@ -841,38 +850,6 @@ fn lap(tick: &mut Instant) -> Duration {
     let elapsed = now.duration_since(*tick);
     *tick = now;
     elapsed
-}
-
-/// 提取 `std::thread::JoinHandle::join` 的 panic 载荷消息，避免 `.expect(...)` 掩盖原始 panic 信息。
-fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
-    match payload.downcast::<String>() {
-        Ok(msg) => *msg,
-        Err(payload) => match payload.downcast::<&'static str>() {
-            Ok(msg) => (*msg).to_string(),
-            Err(_) => "non-string panic payload".to_string(),
-        },
-    }
-}
-
-/// 将并行级联工作线程的 `join` 结果归约为 `(cascade, elapsed)`；若子线程 panic，则记录
-/// `tracing::error!` 并转化为带原因的退化态，避免整窗规划线程崩溃或丢失原始 panic 信息。
-fn resolve_cascade_thread_join<T>(
-    cascade_name: &str,
-    result: std::thread::Result<(T, Duration)>,
-    on_panic: impl FnOnce(String) -> T,
-) -> (T, Duration) {
-    match result {
-        Ok(pair) => pair,
-        Err(payload) => {
-            let msg = panic_payload_message(payload);
-            tracing::error!(
-                cascade = cascade_name,
-                error = %msg,
-                "级联计算线程 panic，本窗转为保守退化"
-            );
-            (on_panic(format!("worker panicked: {msg}")), Duration::ZERO)
-        }
-    }
 }
 
 /// 文件侧输入：只读两端 `DbSet`，不碰 SurrealDB。生产由
@@ -1548,19 +1525,57 @@ fn enumerate_generation_roots_parallel(
     roots: &[RefNo],
     unit_types: &[String],
 ) -> anyhow::Result<Vec<GenerationRoot>> {
+    enumerate_generation_roots_parallel_with_bootstrap(None, file, sesno, db_type, roots, unit_types)
+}
+
+fn enumerate_generation_roots_parallel_with_bootstrap(
+    bootstrap: Option<&Arc<DbSet>>,
+    file: &Path,
+    sesno: u32,
+    db_type: &str,
+    roots: &[RefNo],
+    unit_types: &[String],
+) -> anyhow::Result<Vec<GenerationRoot>> {
+    let per_root = enumerate_generation_roots_parallel_per_root(
+        bootstrap, file, sesno, db_type, roots, unit_types,
+    )?;
+    Ok(per_root.into_iter().flatten().collect())
+}
+
+fn enumerate_generation_roots_parallel_per_root(
+    bootstrap: Option<&Arc<DbSet>>,
+    file: &Path,
+    sesno: u32,
+    db_type: &str,
+    roots: &[RefNo],
+    unit_types: &[String],
+) -> anyhow::Result<Vec<Vec<GenerationRoot>>> {
     use rayon::prelude::*;
 
     const PARALLEL_TARGET_UNITS: usize = 64;
 
-    let schema = crate::data_interface::direct_store::DirectSchema::shared()?;
-    let db_type = db_type.to_string();
-    let file = file.to_path_buf();
-    let build_local = move || -> anyhow::Result<Arc<DbSet>> {
-        open_pinned_set(&schema, &file, &db_type, sesno).context("pin db for root enumeration")
+    if roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cached_schema = None;
+    let owned_bootstrap = match bootstrap {
+        Some(_) => None,
+        None => {
+            let schema = crate::data_interface::direct_store::DirectSchema::shared()?;
+            let set = open_pinned_set(&schema, file, db_type, sesno)
+                .context("pin db for root enumeration")?;
+            cached_schema = Some(schema);
+            Some(set)
+        }
     };
-    let bootstrap = build_local()?;
-    let mut out = Vec::new();
-    for &root in roots {
+    let bootstrap_ref = bootstrap
+        .or(owned_bootstrap.as_ref())
+        .expect("bootstrap DbSet present");
+
+    let mut per_root_out = vec![Vec::new(); roots.len()];
+    let mut per_root_claimed = Vec::with_capacity(roots.len());
+    let mut all_frontier: Vec<(usize, RefnoEnum, bool)> = Vec::new();
+    for (root_idx, &root) in roots.iter().enumerate() {
         let mut claimed = HashSet::new();
         let mut frontier: Vec<(RefnoEnum, bool)> = vec![(refno_from_e3d(root), false)];
         // 前沿 = DFS 挂起栈按弹出序展开。每次取队首：claim → 读元素 → 发射判据
@@ -1570,7 +1585,7 @@ fn enumerate_generation_roots_parallel(
             let members = if !claimed.insert(current) {
                 Vec::new()
             } else {
-                let element = subtree_element_from_set(&bootstrap, current)?;
+                let element = subtree_element_from_set(bootstrap_ref, current)?;
                 let noun = normalized_noun(&element.noun);
                 if matches!(noun.as_str(), "DBMETA" | "DBMDAT") {
                     Vec::new()
@@ -1581,7 +1596,7 @@ fn enumerate_generation_roots_parallel(
                             && !is_coarse_hierarchy_noun(&noun)
                             && noun_is_significant(&noun))
                     {
-                        out.push(GenerationRoot {
+                        per_root_out[root_idx].push(GenerationRoot {
                             root: current,
                             noun: noun.clone(),
                             name: element.name.trim().to_string(),
@@ -1602,34 +1617,50 @@ fn enumerate_generation_roots_parallel(
             };
             frontier.splice(0..1, members);
         }
-        if frontier.is_empty() {
-            continue;
-        }
-        // 循环退出时前沿要么走尽、要么够宽；走尽的上面已经 continue，到这里一定够宽。
-        let claimed = std::sync::Mutex::new(claimed);
-        let units = frontier
-            .par_iter()
-            .map_init(&build_local, |local, &(node, inside)| {
-                // 这一段开库失败：把原因带回去，整次枚举按错误收场。
-                let local = local
-                    .as_ref()
-                    .map_err(|error| anyhow::anyhow!("{error:#}"))?;
-                let claim = |refno| {
-                    claimed
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(refno)
-                };
-                enumerate_from_seeds([(node, inside)], unit_types, claim, |refno| {
-                    subtree_element_from_set(local, refno)
-                })
-            })
-            .collect::<anyhow::Result<Vec<Vec<GenerationRoot>>>>()?;
-        for unit in units {
-            out.extend(unit);
-        }
+        per_root_claimed.push(std::sync::Mutex::new(claimed));
+        all_frontier.extend(
+            frontier
+                .into_iter()
+                .map(|(node, inside)| (root_idx, node, inside)),
+        );
     }
-    Ok(out)
+    if all_frontier.is_empty() {
+        return Ok(per_root_out);
+    }
+    // 至少有一条子树凑足并行宽度：同一批只在并行前取一次 schema，各 rayon worker 复用本地 DbSet。
+    let schema = match cached_schema {
+        Some(schema) => schema,
+        None => crate::data_interface::direct_store::DirectSchema::shared()?,
+    };
+    let db_type = db_type.to_string();
+    let file = file.to_path_buf();
+    let build_local = move || -> anyhow::Result<Arc<DbSet>> {
+        open_pinned_set(&schema, &file, &db_type, sesno).context("pin db for root enumeration")
+    };
+    let units = all_frontier
+        .par_iter()
+        .map_init(&build_local, |local, &(root_idx, node, inside)| {
+            // 这一段开库失败：把原因带回去，整次枚举按错误收场。
+            let local = local
+                .as_ref()
+                .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+            let claimed = &per_root_claimed[root_idx];
+            let claim = |refno| {
+                claimed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(refno)
+            };
+            let unit = enumerate_from_seeds([(node, inside)], unit_types, claim, |refno| {
+                subtree_element_from_set(local, refno)
+            })?;
+            Ok((root_idx, unit))
+        })
+        .collect::<anyhow::Result<Vec<(usize, Vec<GenerationRoot>)>>>()?;
+    for (root_idx, unit) in units {
+        per_root_out[root_idx].extend(unit);
+    }
+    Ok(per_root_out)
 }
 
 fn nested_root_observation(
@@ -1889,7 +1920,8 @@ impl WindowRootSources {
                 None => {
                     timings.roots_s_mode = "full";
                     Arc::new(
-                        enumerate_generation_roots_parallel(
+                        enumerate_generation_roots_parallel_with_bootstrap(
+                            Some(base),
                             file,
                             base_sesno,
                             &base_index.db_type,
@@ -1914,7 +1946,8 @@ impl WindowRootSources {
         // GitHub #68 第 2 步：T 端只重枚举账本触到的顶层子树，其余沿用 S 端根集；debug 构建 / 开了对拍时同时跑
         // 一遍全枚举比对，对不上以全枚举为准并出声。
         let full_target_roots = || {
-            enumerate_generation_roots_parallel(
+            enumerate_generation_roots_parallel_with_bootstrap(
+                Some(target),
                 file,
                 target_sesno,
                 &index.db_type,
@@ -1936,13 +1969,30 @@ impl WindowRootSources {
                 target,
                 &index,
                 &plan,
-                unit_types,
+                |members| {
+                    let e3d_roots: Vec<RefNo> = members.iter().copied().map(refno_to_e3d).collect();
+                    enumerate_generation_roots_parallel_per_root(
+                        Some(target),
+                        file,
+                        target_sesno,
+                        &index.db_type,
+                        &e3d_roots,
+                        unit_types,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "enumerate generation roots of {} ({} touched subtrees) at {target_sesno}",
+                            file.display(),
+                            e3d_roots.len()
+                        )
+                    })
+                },
             )?
         } else {
-            Err("full:reuse-off")
+            None
         };
         let roots_t = match incremental {
-            Ok(incremental) if root_enumeration_parity_enabled() => {
+            Some(incremental) if root_enumeration_parity_enabled() => {
                 let parity_started = Instant::now();
                 let full = full_target_roots()?;
                 timings.parity = parity_started.elapsed();
@@ -1961,12 +2011,12 @@ impl WindowRootSources {
                     full
                 }
             }
-            Ok(incremental) => {
+            Some(incremental) => {
                 timings.roots_t_mode = "incremental";
                 incremental
             }
-            Err(why) => {
-                timings.roots_t_mode = why;
+            None => {
+                timings.roots_t_mode = "full";
                 full_target_roots()?
             }
         };
@@ -2076,13 +2126,9 @@ impl WindowRootSources {
                     (cascade, started.elapsed())
                 })
             });
-            // 开关关 = 对应 handle 为 None，直接 off()，不占线程；子线程 panic 安全转为退化态。
+            // 开关关 = 对应 handle 为 None，直接 off()，不占线程。
             let (structural_connection, structural_ms) = match structural {
-                Some(handle) => resolve_cascade_thread_join(
-                    "structural-connection",
-                    handle.join(),
-                    crate::data_interface::structural_connection::StructuralConnectionCascade::degraded,
-                ),
+                Some(handle) => handle.join().expect("结构连接级联线程 panic"),
                 None => (
                     crate::data_interface::structural_connection::StructuralConnectionCascade::off(
                     ),
@@ -2090,26 +2136,14 @@ impl WindowRootSources {
                 ),
             };
             let (cable_endpoint, cable_ms) = match cable {
-                Some(handle) => resolve_cascade_thread_join(
-                    "cable-endpoint",
-                    handle.join(),
-                    crate::data_interface::cable_endpoint::CableEndpointCascade::degraded,
-                ),
+                Some(handle) => handle.join().expect("电缆端点级联线程 panic"),
                 None => (
                     crate::data_interface::cable_endpoint::CableEndpointCascade::off(),
                     Duration::ZERO,
                 ),
             };
             let (design_reference, design_ref_ms) = match design {
-                Some(handle) => resolve_cascade_thread_join(
-                    "design-reference",
-                    handle.join(),
-                    |reason| crate::data_interface::reverse_reference::DesignReferenceCascade {
-                        enabled: true,
-                        degraded: Some(reason),
-                        ..Default::default()
-                    },
-                ),
+                Some(handle) => handle.join().expect("设计引用级联线程 panic"),
                 None => (
                     crate::data_interface::reverse_reference::DesignReferenceCascade::off(),
                     Duration::ZERO,
@@ -2162,21 +2196,11 @@ impl WindowRootSources {
         // 这两格与 `cascade_degraded` 是两件事：那一位说「整窗退化了」，这两格说
         // 「退化是因为几个成员读不动」。
         {
-            let mut unreadable_member_dbs: BTreeSet<u32> = design_dbs
-                .iter()
-                .filter(|db| db.sesno.is_none())
-                .map(|db| db.dbnum)
-                .collect();
-            unreadable_member_dbs.extend(cable_endpoint.foreign.unreadable_members.keys().copied());
-            timings.unreadable_members = unreadable_member_dbs.len()
+            let unresolved_members = design_dbs.iter().filter(|db| db.sesno.is_none()).count();
+            timings.unreadable_members = unresolved_members
                 + structural_connection.unreadable_sources
-                + cable_endpoint.query_failures
-                + cable_endpoint.foreign.query_failures
-                + usize::from(cable_endpoint.engine_unavailable);
-            let mut unreadable_dbs: BTreeSet<u32> =
-                design_reference.unreadable_dbs.keys().copied().collect();
-            unreadable_dbs.extend(cable_endpoint.foreign.unreadable_members.keys().copied());
-            timings.unreadable_dbs = unreadable_dbs.len();
+                + cable_endpoint.query_failures;
+            timings.unreadable_dbs = design_reference.unreadable_dbs.len();
         }
         timings.cascades = lap(&mut tick);
         // 覆盖账（计划 D3）：被删单元的 S 端属主链在这里取——两端 `DbSet` 都在手，之后只剩纯比对。
@@ -2387,30 +2411,6 @@ impl WindowRootSources {
         )
     }
 
-    /// 合并三条开启的级联（P4 设计引用 / C2 结构连接 / C8 电缆端点）的退化/不可读原因（GitHub #159）。
-    ///
-    /// 任一开启的级联发生源不可读、开库失败、查询失败或工作线程 panic，都会以明确来源前缀
-    /// （`design-reference: ...` / `structural-connection: ...` / `cable-endpoint: ...`）拼接返回，
-    /// 使 [`WindowImpact::can_advance_credential`] 返回 `false` 并触发整窗保守退化；
-    /// 开关关闭或全部正常时返回 `None`（无假阳性）。
-    pub(crate) fn cascade_degraded(&self) -> Option<String> {
-        let mut reasons = Vec::new();
-        if self.design_reference.enabled {
-            if let Some(reason) = &self.design_reference.degraded {
-                if !reason.is_empty() {
-                    reasons.push(format!("design-reference: {reason}"));
-                }
-            }
-        }
-        if let Some(reason) = self.structural_connection.degraded_reason() {
-            reasons.push(format!("structural-connection: {reason}"));
-        }
-        if let Some(reason) = self.cable_endpoint.degraded_reason() {
-            reasons.push(format!("cable-endpoint: {reason}"));
-        }
-        (!reasons.is_empty()).then(|| reasons.join("; "))
-    }
-
     /// `roots_S ∪ roots_T` 里哪些根被这一窗波及（`UpdatePlan::touches_roots` 的判据），
     /// 连同护栏要看的三个数。
     pub fn impact(&self, roots_s: &[PersistedRoot]) -> WindowImpact {
@@ -2425,7 +2425,7 @@ impl WindowRootSources {
         WindowImpact {
             touched,
             closure_complete: self.closure.is_complete(),
-            cascade_degraded: self.cascade_degraded(),
+            cascade_degraded: self.design_reference.degraded.clone(),
             unresolved: self.plan.report.unresolved.len(),
             candidates: self.plan.report.candidates,
             cache_stamp: self.plan.report.cache_stamp,
@@ -2732,17 +2732,10 @@ pub(crate) async fn build_model_update_plan_from_window(
         let (base, target) = std::thread::scope(|scope| {
             let base_handle = scope.spawn(|| service.build_set(dbnum, Some(base_sesno)));
             let target_handle = scope.spawn(|| service.build_set(dbnum, Some(target_sesno)));
-            let base = base_handle.join().unwrap_or_else(|payload| {
-                let msg = panic_payload_message(payload);
-                tracing::error!(dbnum, base_sesno, error = %msg, "base DbSet 构建线程 panic");
-                Err(anyhow::anyhow!("base DbSet 构建线程 panic: {msg}"))
-            });
-            let target = target_handle.join().unwrap_or_else(|payload| {
-                let msg = panic_payload_message(payload);
-                tracing::error!(dbnum, target_sesno, error = %msg, "target DbSet 构建线程 panic");
-                Err(anyhow::anyhow!("target DbSet 构建线程 panic: {msg}"))
-            });
-            (base, target)
+            (
+                base_handle.join().expect("base DbSet 构建线程 panic"),
+                target_handle.join().expect("target DbSet 构建线程 panic"),
+            )
         });
         let base = base?;
         let target = target?;
@@ -3356,25 +3349,16 @@ pub async fn reconcile_startup_window(
         work_items.extend(plan.work_items);
     }
 
-    #[deny(unused_must_use)]
     if let Some(lazy) = lazy_roots {
-        let (sql, due) = crate::data_interface::watermark_row::render_model_root_observation(
-            dbnum,
-            lazy,
-            target_sesno as i32,
-        )
-        .into_parts();
-        let outcome = aios_core::SUL_DB
-            .query(sql)
-            .await
-            .and_then(|response| response.check());
-        match outcome {
-            Ok(_) => due.committed(&aios_core::SUL_DB),
-            Err(error) => {
-                due.abandoned();
-                return Err(error.into());
-            }
-        }
+        let (obs_sql, obs_due) =
+            crate::data_interface::watermark_row::render_model_root_observation(
+                dbnum,
+                lazy,
+                target_sesno as i32,
+            )
+            .into_parts();
+        aios_core::SUL_DB.query(obs_sql).await?.check()?;
+        obs_due.committed(&aios_core::SUL_DB);
     }
 
     work_items.sort_by(|a, b| {
@@ -4803,208 +4787,6 @@ mod tests {
         ] {
             assert!(planner.contains(producer), "{producer}");
         }
-    }
-
-    /// GitHub #159 残留：结构连接（C2）与电缆端点（C8）开启后发生源不可读、开库失败或查询失败时，
-    /// 必须统一合并进 `WindowImpact.cascade_degraded` 并带清晰来源前缀，阻断凭证前移并触发整窗保守退化；
-    /// 正常无失败、仅存在悬空引用/无表等非错误计数、或开关关闭时不得产生假阳性退化。
-    #[test]
-    fn cascade_failures_propagate_to_window_impact_without_false_positives() {
-        let roots_s = vec![persisted(10, "EQUI"), persisted(20, "FRMW")];
-        let roots_t = vec![
-            root(10, "EQUI", GenerationRootKind::DeliveryUnit),
-            root(20, "FRMW", GenerationRootKind::Normal),
-        ];
-        let make_sources = || WindowRootSources {
-            base_sesno: 1,
-            target_sesno: 2,
-            roots_s: roots_s.clone(),
-            roots_t: roots_t.clone(),
-            plan: UpdatePlan {
-                regenerate: BTreeSet::new(),
-                remove: BTreeSet::new(),
-                regenerate_derived: BTreeSet::new(),
-                derived_stale: BTreeSet::new(),
-                regenerate_marks: BTreeSet::new(),
-                remove_marks: BTreeSet::new(),
-                ledger: ChangeLedger::new(),
-                full_rebuild: None,
-                foreign_targets: Vec::new(),
-                touched_cable_anchors: Vec::new(),
-                report: Default::default(),
-            },
-            closure: AffectedClosure {
-                refnos: BTreeSet::from([(24384, 10)]),
-                unreadable: Vec::new(),
-            },
-            index_keys: 100,
-            xgeometry_observed: 0,
-            xgeometry_unreadable: 0,
-            nested_roots: 0,
-            duplicate_coverage_elements: 0,
-            structural_connection: Default::default(),
-            cable_endpoint: Default::default(),
-            design_reference: Default::default(),
-            changes: Default::default(),
-            timings: Default::default(),
-            rigid: Default::default(),
-            removed_units: Vec::new(),
-        };
-
-        // 1. 开关关闭时即使计数器非零也不产生假阳性
-        let mut all_off = make_sources();
-        all_off.structural_connection.enabled = false;
-        all_off.structural_connection.unreadable_sources = 3;
-        all_off.cable_endpoint.enabled = false;
-        all_off.cable_endpoint.query_failures = 2;
-        all_off.cable_endpoint.engine_unavailable = true;
-        all_off
-            .cable_endpoint
-            .foreign
-            .unreadable_members
-            .insert(250164, "locked".into());
-        all_off.design_reference.enabled = false;
-        all_off.design_reference.degraded = Some("ignored when off".into());
-        let off_impact = all_off.impact(&roots_s);
-        assert_eq!(off_impact.cascade_degraded, None);
-        assert_eq!(off_impact.degraded_reason(), None);
-        assert!(off_impact.can_advance_credential());
-
-        // 2. 三条级联全开但无真正读/查失败（含正常悬空对端、无表、无根引用者）→ 不得假阳性退化
-        let mut clean = make_sources();
-        clean.structural_connection.enabled = true;
-        clean.structural_connection.sources_read = 5;
-        clean.structural_connection.backref_unreadable = 2;
-        clean.structural_connection.backref_mismatch = 1;
-        clean.structural_connection.far_end_without_root = 1;
-        clean.cable_endpoint.enabled = true;
-        clean.cable_endpoint.tables_present = 0;
-        clean.cable_endpoint.referrer_without_root = 3;
-        clean.design_reference.enabled = true;
-        let clean_impact = clean.impact(&roots_s);
-        assert_eq!(clean_impact.cascade_degraded, None);
-        assert_eq!(clean_impact.degraded_reason(), None);
-        assert!(clean_impact.can_advance_credential());
-        let clean_plan = plan_window_roots(&roots_t, &roots_s, &clean_impact);
-        assert_eq!(clean_plan.advance, vec![r(20)]);
-
-        // 3. 结构连接开启且 unreadable_sources > 0 → 退化且阻断凭证前移
-        let mut c2_fail = make_sources();
-        c2_fail.structural_connection.enabled = true;
-        c2_fail.structural_connection.unreadable_sources = 2;
-        let c2_impact = c2_fail.impact(&roots_s);
-        let c2_reason = c2_impact
-            .cascade_degraded
-            .as_deref()
-            .expect("结构连接读源失败必须传播到 cascade_degraded");
-        assert!(
-            c2_reason.contains("structural-connection:") && c2_reason.contains("2"),
-            "{c2_reason}"
-        );
-        assert!(c2_impact.degraded_reason().is_some());
-        assert!(!c2_impact.can_advance_credential());
-        let c2_plan = plan_window_roots(&roots_t, &roots_s, &c2_impact);
-        assert!(c2_plan.advance.is_empty(), "退化窗不得前移凭证");
-        assert_eq!(c2_plan.regen.len(), 2, "退化窗全部持久根必须重算");
-
-        // 4. 电缆端点开启且同库 query_failures > 0 → 退化
-        let mut c8_query_fail = make_sources();
-        c8_query_fail.cable_endpoint.enabled = true;
-        c8_query_fail.cable_endpoint.query_failures = 1;
-        let c8_q_impact = c8_query_fail.impact(&roots_s);
-        let c8_q_reason = c8_q_impact
-            .cascade_degraded
-            .as_deref()
-            .expect("电缆端点查询失败必须传播到 cascade_degraded");
-        assert!(
-            c8_q_reason.contains("cable-endpoint:") && c8_q_reason.contains("1"),
-            "{c8_q_reason}"
-        );
-        assert!(c8_q_impact.degraded_reason().is_some());
-        assert!(!c8_q_impact.can_advance_credential());
-
-        // 5. 电缆端点开启且 engine_unavailable / 跨库 query_failures / 跨库 unreadable_members → 退化
-        let mut c8_open_fail = make_sources();
-        c8_open_fail.cable_endpoint.enabled = true;
-        c8_open_fail.cable_endpoint.engine_unavailable = true;
-        let c8_open_impact = c8_open_fail.impact(&roots_s);
-        assert!(
-            c8_open_impact
-                .cascade_degraded
-                .as_deref()
-                .is_some_and(|s| s.contains("cable-endpoint:"))
-        );
-        assert!(!c8_open_impact.can_advance_credential());
-
-        let mut c8_foreign_fail = make_sources();
-        c8_foreign_fail.cable_endpoint.enabled = true;
-        c8_foreign_fail.cable_endpoint.foreign.query_failures = 2;
-        c8_foreign_fail
-            .cable_endpoint
-            .foreign
-            .unreadable_members
-            .insert(250164, "locked".into());
-        let c8_f_impact = c8_foreign_fail.impact(&roots_s);
-        let c8_f_reason = c8_f_impact
-            .cascade_degraded
-            .as_deref()
-            .expect("跨库电缆成员不可读或点查失败必须传播到 cascade_degraded");
-        assert!(
-            c8_f_reason.contains("cable-endpoint:") && c8_f_reason.contains("250164"),
-            "{c8_f_reason}"
-        );
-        assert!(c8_f_impact.degraded_reason().is_some());
-        assert!(!c8_f_impact.can_advance_credential());
-
-        // 6. 三条级联同时失败 → 带清晰前缀并以 `; ` 连接
-        let mut all_fail = make_sources();
-        all_fail.design_reference.enabled = true;
-        all_fail.design_reference.degraded = Some("MDB 设计成员 [7205] 打不开".into());
-        all_fail.structural_connection.enabled = true;
-        all_fail.structural_connection.unreadable_sources = 1;
-        all_fail.cable_endpoint.enabled = true;
-        all_fail.cable_endpoint.query_failures = 3;
-        let all_fail_impact = all_fail.impact(&roots_s);
-        assert!(!all_fail_impact.can_advance_credential());
-        let combined = all_fail_impact
-            .cascade_degraded
-            .expect("三条级联失败必须合并");
-        assert!(
-            combined.contains("design-reference: MDB 设计成员 [7205] 打不开")
-                && combined.contains("structural-connection:")
-                && combined.contains("cable-endpoint:")
-                && combined.contains("; "),
-            "{combined}"
-        );
-    }
-
-    /// 级联工作线程 panic 时不向外传播崩溃，而是保留原始 panic 文案并转化为退化态。
-    #[test]
-    fn cascade_thread_panic_converts_to_degraded_without_panicking() {
-        let (structural, elapsed) = std::thread::scope(|scope| {
-            let handle = scope.spawn(
-                || -> (
-                    crate::data_interface::structural_connection::StructuralConnectionCascade,
-                    Duration,
-                ) {
-                    panic!("simulated structural boom");
-                },
-            );
-            resolve_cascade_thread_join(
-                "structural-connection",
-                handle.join(),
-                crate::data_interface::structural_connection::StructuralConnectionCascade::degraded,
-            )
-        });
-        assert_eq!(elapsed, Duration::ZERO);
-        assert!(structural.enabled);
-        let reason = structural
-            .degraded_reason()
-            .expect("panic 必须转为退化原因");
-        assert!(
-            reason.contains("worker panicked: simulated structural boom"),
-            "{reason}"
-        );
     }
 
     /// ADR-080 实施约束 9 的守卫：`model_unit_level_publish` 关着时行为必须**逐位**等于今天——计划上没有基线、
@@ -12933,5 +12715,330 @@ mod tests {
             index.roots.len(),
             serial.len()
         );
+    }
+
+    #[test]
+    fn incremental_target_roots_skips_dbmeta_and_dbmdat_and_handles_mnum() {
+        use e3d_attlib::db1_hash;
+        use e3d_io::db_element::{DbFilePin, DbSet, template_file_for};
+        use e3d_io::record::descriptor::DescriptorValue;
+        use e3d_io::record::template::TemplateProvider;
+        use e3d_io::record::text::TextFormat;
+        use e3d_io::write::record::pack_offset;
+        use e3d_io::write::{ElementWrite, RecordDraft, SessionRequest, write_element_session};
+
+        const SOURCE_DB: u32 = 8000;
+        const PAGE_WORDS: usize = 1024;
+        const PAGE_BYTES: usize = PAGE_WORDS * 4;
+        let rref = |n: u32| RefNo::new(SOURCE_DB | (1 << 13), n);
+        let put = |page: &mut [u8], offset: usize, value: u32| {
+            page[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+        };
+        let binaries = e3d_io::bundled_schema_root().join("e3d31/binaries");
+        assert!(
+            binaries.join("attlib.dat").is_file() && binaries.join("desvir.dat").is_file(),
+            "缺少随仓 schema 二进制：{}",
+            binaries.display()
+        );
+        let mut provider =
+            TemplateProvider::open(binaries.join("desvir.dat"), Some(db1_hash("DESI")))
+                .expect("DESI template");
+
+        let make_draft = |provider: &mut TemplateProvider,
+                          n: u32,
+                          noun: &str,
+                          owner: RefNo,
+                          members: &[u32]| {
+            let template = provider.template_for(db1_hash(noun)).unwrap().unwrap();
+            let mut draft = RecordDraft::from_template(rref(n), owner, template).unwrap();
+            for &m in members {
+                draft.push_member(rref(m));
+            }
+            if noun == "EQUI" {
+                draft
+                    .set_attribute(
+                        template,
+                        db1_hash("POS"),
+                        &DescriptorValue::RealArray(vec![10.0, 20.0, 30.0]),
+                        TextFormat::Detect,
+                    )
+                    .unwrap();
+            }
+            draft
+        };
+
+        let drafts = vec![
+            make_draft(&mut provider, 1, "WORL", RefNo::new(0, 0), &[10, 20]),
+            make_draft(&mut provider, 2, "DBMETA", RefNo::new(0, 0), &[3]),
+            make_draft(&mut provider, 3, "DBMDAT", rref(2), &[]),
+            make_draft(&mut provider, 4, "MNUM", RefNo::new(0, 0), &[]),
+            make_draft(&mut provider, 10, "SITE", rref(1), &[11]),
+            make_draft(&mut provider, 11, "EQUI", rref(10), &[]),
+            make_draft(&mut provider, 20, "SITE", rref(1), &[21]),
+            make_draft(&mut provider, 21, "EQUI", rref(20), &[]),
+        ];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_file = dir.path().join("ams8000_0001");
+        let count = drafts.len();
+        let mut pages = vec![vec![0u8; PAGE_BYTES]; 3 + count];
+        for (offset, value) in [
+            (0x08, SOURCE_DB),
+            (0x20, db1_hash("DESI")),
+            (0x28, 1),
+            (0x2c, 1),
+            (0x30, 1),
+            (0x34, PAGE_WORDS as u32),
+            (0x38, rref(1).word0),
+            (0x3c, rref(1).word1),
+            (0x154, 1),
+        ] {
+            put(&mut pages[0], offset, value);
+        }
+        for (offset, value) in [
+            (0, 3),
+            (4, u32::MAX),
+            (0x0c, 1),
+            (0x10, u32::MAX),
+            (0x14, (pages.len() - 1) as u32),
+            (0x18, 1),
+            (0x1c, 2),
+            (0x20, 1),
+        ] {
+            put(&mut pages[1], offset, value);
+        }
+        let free = PAGE_WORDS - 7 - count * 4;
+        for (i, value) in [5, 13_387_743, 0, 2, 2, 0, free as u32]
+            .into_iter()
+            .enumerate()
+        {
+            put(&mut pages[2], i * 4, value);
+        }
+        for (i, draft) in drafts.into_iter().enumerate() {
+            let page = 3 + i;
+            put(&mut pages[page], 0, 7);
+            let placed = draft.encode(page as u32, 10, 1);
+            pages[page][40..40 + placed.bytes.len()].copy_from_slice(&placed.bytes);
+            for (j, value) in [
+                placed.refno.word0,
+                placed.refno.word1,
+                page as u32,
+                pack_offset(10, 1),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                put(&mut pages[2], (7 + i * 4 + j) * 4, value);
+            }
+        }
+        std::fs::write(&db_file, pages.concat()).expect("write session 1");
+
+        // 会话 2: 只改动 DBMDAT（与 E3D 登录/保存一致）。
+        {
+            let mut engine = e3d_io::ReadOnlyEngine::open(&db_file).expect("open session 1");
+            let el = engine.find_element(rref(3)).unwrap().unwrap();
+            let draft = RecordDraft::from_record_bytes(&el.raw_bytes).expect("decode DBMDAT");
+            drop(engine);
+            write_element_session(
+                &db_file,
+                &SessionRequest {
+                    user: "TEST",
+                    comment: "dbmdat-only",
+                    clock: None,
+                },
+                &[ElementWrite::Update(draft)],
+                &[],
+            )
+            .expect("write session 2");
+        }
+
+        // 会话 3: 修改 SITE 1 下的 EQUI 11（SITE 2 与 DBMETA/MNUM 保持不变）。
+        {
+            let mut engine = e3d_io::ReadOnlyEngine::open(&db_file).expect("open session 2");
+            let el = engine.find_element(rref(11)).unwrap().unwrap();
+            let mut draft = RecordDraft::from_record_bytes(&el.raw_bytes).expect("decode EQUI");
+            let template = provider.template_for(db1_hash("EQUI")).unwrap().unwrap();
+            draft
+                .set_attribute(
+                    template,
+                    db1_hash("POS"),
+                    &DescriptorValue::RealArray(vec![110.0, 20.0, 30.0]),
+                    TextFormat::Detect,
+                )
+                .unwrap();
+            drop(engine);
+            write_element_session(
+                &db_file,
+                &SessionRequest {
+                    user: "TEST",
+                    comment: "equi-move",
+                    clock: None,
+                },
+                &[ElementWrite::Update(draft)],
+                &[],
+            )
+            .expect("write session 3");
+        }
+
+        // 会话 4: 修改 WORL 自身，应保底退回 full 枚举。
+        {
+            let mut engine = e3d_io::ReadOnlyEngine::open(&db_file).expect("open session 3");
+            let el = engine.find_element(rref(1)).unwrap().unwrap();
+            let mut draft = RecordDraft::from_record_bytes(&el.raw_bytes).expect("decode WORL");
+            let template = provider.template_for(db1_hash("WORL")).unwrap().unwrap();
+            draft
+                .set_attribute(
+                    template,
+                    db1_hash("NAME"),
+                    &DescriptorValue::Text("/W1".to_string()),
+                    TextFormat::Detect,
+                )
+                .unwrap();
+            drop(engine);
+            write_element_session(
+                &db_file,
+                &SessionRequest {
+                    user: "TEST",
+                    comment: "worl-touch",
+                    clock: None,
+                },
+                &[ElementWrite::Update(draft)],
+                &[],
+            )
+            .expect("write session 4");
+        }
+
+        let open_set = |sesno: u32| -> Arc<DbSet> {
+            let set =
+                Arc::new(DbSet::with_attlib_file(binaries.join("attlib.dat")).expect("attlib"));
+            set.add_db(DbFilePin {
+                file: db_file.clone(),
+                template: template_file_for(&binaries, "DESI").expect("DESI template"),
+                db_type: Some("DESI".into()),
+                sesno: Some(sesno),
+            })
+            .expect("pin DESI");
+            set
+        };
+        let unit_types = vec!["EQUI".to_string()];
+        let idx1 = scan_index(&db_file, Some(1)).expect("idx1");
+        let idx2 = scan_index(&db_file, Some(2)).expect("idx2");
+        let idx3 = scan_index(&db_file, Some(3)).expect("idx3");
+        let idx4 = scan_index(&db_file, Some(4)).expect("idx4");
+        let set1 = open_set(1);
+        let set2 = open_set(2);
+        let set3 = open_set(3);
+        let set4 = open_set(4);
+        let roots_s = enumerate_generation_roots(&set1, &idx1.roots, &unit_types).expect("roots 1");
+
+        // 1 -> 2 (仅 DBMDAT 变化): 应命中增量路径且重枚举子树数为 0。
+        let sources_1_2 =
+            WindowRootSources::collect(&db_file, 1, 2, &set1, &set2, &unit_types, &[])
+                .expect("collect 1->2");
+        assert!(sources_1_2.timings.roots_t_mode.starts_with("incremental"));
+        let mut reenumerated = Vec::new();
+        let inc_1_2 = incremental_target_roots(
+            &set1,
+            &idx1,
+            &roots_s,
+            &set2,
+            &idx2,
+            &sources_1_2.plan,
+            |members| {
+                reenumerated.extend_from_slice(members);
+                members
+                    .iter()
+                    .map(|&node| {
+                        enumerate_generation_roots_in_subtree(node, &unit_types, |r| {
+                            subtree_element_from_set(&set2, r)
+                        })
+                    })
+                    .collect()
+            },
+        )
+        .expect("inc 1->2")
+        .expect("should succeed with DBMETA + MNUM");
+        assert!(reenumerated.is_empty(), "DBMDAT-only 不得重扫任何设计子树");
+        assert_eq!(inc_1_2, roots_s);
+
+        // 损坏 DAG 使同一顶层成员重复出现在 WORL 与 index.roots 时必须保守回退 Ok(None)。
+        let mut dup_idx = idx2.clone();
+        dup_idx.roots.push(rref(10));
+        let dup_fallback = incremental_target_roots(
+            &set1,
+            &idx1,
+            &roots_s,
+            &set2,
+            &dup_idx,
+            &sources_1_2.plan,
+            |_| unreachable!("duplicate top-level member should fall back before enumeration"),
+        )
+        .expect("dup top-level fallback");
+        assert!(dup_fallback.is_none());
+
+        // 2 -> 3 (只改 EQUI 11): 应只重枚举 SITE 10，且与全枚举完全一致。
+        let sources_2_3 =
+            WindowRootSources::collect(&db_file, 2, 3, &set2, &set3, &unit_types, &[])
+                .expect("collect 2->3");
+        assert!(sources_2_3.timings.roots_t_mode.starts_with("incremental"));
+        let mut reenumerated_2_3 = Vec::new();
+        let inc_2_3 = incremental_target_roots(
+            &set2,
+            &idx2,
+            &inc_1_2,
+            &set3,
+            &idx3,
+            &sources_2_3.plan,
+            |members| {
+                reenumerated_2_3.extend_from_slice(members);
+                members
+                    .iter()
+                    .map(|&node| {
+                        enumerate_generation_roots_in_subtree(node, &unit_types, |r| {
+                            subtree_element_from_set(&set3, r)
+                        })
+                    })
+                    .collect()
+            },
+        )
+        .expect("inc 2->3")
+        .expect("should enumerate touched SITE only");
+        assert_eq!(reenumerated_2_3, vec![refno_from_e3d(rref(10))]);
+        let full_3 = enumerate_generation_roots(&set3, &idx3.roots, &unit_types).expect("full 3");
+        assert_eq!(inc_2_3, full_3);
+
+        // 小子树批量并行入口复用已打开的 bootstrap DbSet 时不得再次开库。
+        let per_root = enumerate_generation_roots_parallel_per_root(
+            Some(&set3),
+            Path::new("__bootstrap_only_no_reopen__"),
+            3,
+            "DESI",
+            &[rref(10), rref(20)],
+            &unit_types,
+        )
+        .expect("bootstrap reuse should skip reopening file");
+        assert_eq!(
+            per_root,
+            vec![
+                enumerate_generation_roots(&set3, &[rref(10)], &unit_types).expect("site 10"),
+                enumerate_generation_roots(&set3, &[rref(20)], &unit_types).expect("site 20"),
+            ]
+        );
+
+        // WORL 本身进账本时必须保守回退 Ok(None)。
+        let sources_3_4 =
+            WindowRootSources::collect(&db_file, 3, 4, &set3, &set4, &unit_types, &[])
+                .expect("collect 3->4");
+        assert_eq!(sources_3_4.timings.roots_t_mode, "full");
+        let fallback = incremental_target_roots(
+            &set3,
+            &idx3,
+            &inc_2_3,
+            &set4,
+            &idx4,
+            &sources_3_4.plan,
+            |_| unreachable!("WORL fallback should return None before enumeration"),
+        )
+        .expect("worl fallback");
+        assert!(fallback.is_none());
     }
 }
