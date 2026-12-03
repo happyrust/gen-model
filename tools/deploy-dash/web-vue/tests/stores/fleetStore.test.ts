@@ -337,7 +337,7 @@ describe('巡检：每台服务器问一遍状态摘要', () => {
     expect([
       calls.map((c) => c.url + ' ' + c.o.headers.Authorization).join(' , '),
       JSON.stringify(fleet.fleetCache[''])
-    ].join(' | ')).toBe('/v1/status?summary=1 Bearer tok-here , ' + OTHER + '/v1/status?summary=1 Bearer tok-other | {"health":"ok","word":"2/2","full":"全部正常 2/2","name":"PLANT-A"}');
+    ].join(' | ')).toBe('/v1/status?summary=1 Bearer tok-here , ' + OTHER + '/v1/status?summary=1 Bearer tok-other , /v1/collab/status Bearer tok-here , ' + OTHER + '/v1/sites Bearer tok-other , ' + OTHER + '/v1/collab/status Bearer tok-other | {"health":"ok","word":"2/2","full":"全部正常 2/2","name":"PLANT-A"}');
   });
   it('读不到：没授权、别的状态码、版本不符、内容异常、连不上，各有各的说法；上次记下的站点名留着', async () => {
     const { fleet } = open();
@@ -360,6 +360,8 @@ describe('巡检：每台服务器问一遍状态摘要', () => {
     const first = fleet.probeAll();
     await fleet.probeAll();
     const during = calls.length;
+    // 状态摘要放行以后，巡检还要接着读站点清单和组网状态；这一步换成立刻答复，别让用例等它
+    answer = () => json(healthy);
     release();
     await first;
     expect(during).toBe(1);
