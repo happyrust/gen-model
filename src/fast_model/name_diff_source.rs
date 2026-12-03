@@ -272,12 +272,13 @@ impl ContentSource for SetContent {
     }
 }
 
-/// 别的库里引用目标现在的名称：按库号开一个钉在文件最新会话上的 `DbSet`，读存的 `NAME`。打不开的库、
-/// 没有名字的目标回 `None`（核心退回参考号，偏保守）。
+/// 别的库里引用目标现在的名称与类型：按库号开一个钉在文件最新会话上的 `DbSet`，读存的 `NAME` 与 `noun`。
+/// 打不开的库、没有名字的目标回 `None`（核心退回参考号，偏保守）。
 pub struct CurrentNames<'s> {
     service: &'s E3dModelService,
     sets: RefCell<HashMap<u32, Option<Arc<DbSet>>>>,
     names: RefCell<HashMap<Key, Option<String>>>,
+    nouns: RefCell<HashMap<Key, Option<String>>>,
 }
 
 impl<'s> CurrentNames<'s> {
@@ -286,7 +287,17 @@ impl<'s> CurrentNames<'s> {
             service,
             sets: RefCell::new(HashMap::new()),
             names: RefCell::new(HashMap::new()),
+            nouns: RefCell::new(HashMap::new()),
         }
+    }
+
+    fn set_for(&self, key: Key) -> Option<Arc<DbSet>> {
+        let dbnum = refno_of(key).dbno();
+        self.sets
+            .borrow_mut()
+            .entry(dbnum)
+            .or_insert_with(|| open_latest(self.service, dbnum).ok())
+            .clone()
     }
 }
 
@@ -308,19 +319,25 @@ impl ForeignNames for CurrentNames<'_> {
         if let Some(hit) = self.names.borrow().get(&key) {
             return hit.clone();
         }
-        let dbnum = refno_of(key).dbno();
-        let set = self
-            .sets
-            .borrow_mut()
-            .entry(dbnum)
-            .or_insert_with(|| open_latest(self.service, dbnum).ok())
-            .clone();
-        let name = set
+        let name = self
+            .set_for(key)
             .and_then(|set| set.element(refno_of(key)).stored_name().ok().flatten())
             .map(|name| name.trim().to_string())
             .filter(|name| !name.is_empty());
         self.names.borrow_mut().insert(key, name.clone());
         name
+    }
+
+    fn current_noun(&self, key: Key) -> Option<String> {
+        if let Some(hit) = self.nouns.borrow().get(&key) {
+            return hit.clone();
+        }
+        let noun = self
+            .set_for(key)
+            .and_then(|set| set.element(refno_of(key)).parsed().ok())
+            .and_then(|parsed| e3d_attlib::db1_dehash(parsed.noun_hash));
+        self.nouns.borrow_mut().insert(key, noun.clone());
+        noun
     }
 }
 
@@ -381,6 +398,8 @@ pub struct NameDiffCounts {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SameNameElsewhere {
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub noun: String,
     pub dbnum: u32,
     pub refno: String,
 }
@@ -744,22 +763,22 @@ pub fn name_diff_sessions(
     })
 }
 
-/// 应答里新增、删除两类行与单元的名称：拿去查别的库里有没有同名元素（只提示，不配对）。
-pub fn names_to_check_elsewhere(report: &NameDiffReport) -> Vec<String> {
-    let mut names: BTreeSet<String> = report
+/// 应答里新增、删除两类行与单元的（名称, 类型）：拿去查别的库里有没有同名同类型元素（只提示，不配对）。
+pub fn names_to_check_elsewhere(report: &NameDiffReport) -> Vec<(String, String)> {
+    let mut targets: BTreeSet<(String, String)> = report
         .rows
         .iter()
         .filter(|row| matches!(row.category, Category::Added | Category::Deleted))
-        .map(|row| row.name.clone())
+        .map(|row| (row.name.clone(), row.noun.clone()))
         .collect();
-    names.extend(
+    targets.extend(
         report
             .units
             .iter()
             .filter(|unit| matches!(unit.category, Category::Added | Category::Deleted))
-            .map(|unit| unit.name.clone()),
+            .map(|unit| (unit.name.clone(), unit.noun.clone())),
     );
-    names.into_iter().collect()
+    targets.into_iter().collect()
 }
 
 #[cfg(test)]

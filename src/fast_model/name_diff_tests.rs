@@ -483,6 +483,7 @@ fn duplicates_and_noun_changes_are_not_paired() {
     let outcome = run(&a, &dup);
     assert!(outcome.rows.iter().all(|row| row.name != "/AIOS-SUITE-BOX-A1"), "重名的不出行");
     assert_eq!(outcome.duplicates.len(), 1);
+    assert_eq!(outcome.duplicates[0].noun, "BOX");
     assert_eq!(outcome.duplicates[0].side, "target");
     assert_eq!(outcome.duplicates[0].refnos, vec!["8000/11", "8000/14"]);
     assert_eq!(unit(&outcome, "/AIOS-SUITE-EQ-A").category, Category::Modified);
@@ -1238,4 +1239,97 @@ fn nested_delivery_unit_ancestor_reads_and_placement_modes_agree() {
     assert_eq!(row(&out2, "/HANG-INNER").category, Category::Modified);
     assert_eq!(unit(&out2, "/HANG-INNER").category, Category::Modified);
     assert_manifest_modes_agree(&a, &suppo_pos, &metadata);
+}
+
+/// 同名不同类型不是同一个节点：不判重名、各自独立配对、修改互不影响、单独删一个时 `noun_changed` 为 false。
+#[test]
+fn same_name_different_noun_are_distinct_nodes() {
+    let mut a = suite();
+    a.add(90, "EQUI", Some(2), Some("/SAME-NODE"), &[("DESC", "equi-1")])
+        .add(91, "BOX", Some(20), Some("/SAME-NODE"), &[("XLEN", "100")])
+        .add(92, "BRAN", Some(30), Some("/SAME-UNIT"), &[("HBOR", "50")])
+        .add(93, "EQUI", Some(2), Some("/SAME-UNIT"), &[("DESC", "u-1")]);
+
+    let mut modified_one = a.clone();
+    modified_one.set(91, "XLEN", "200").set(92, "HBOR", "80");
+    let out = run(&a, &modified_one);
+    assert!(out.duplicates.is_empty(), "同名不同类型不算重名：{:?}", out.duplicates);
+    let rows_for_node: Vec<(&str, Category)> = out
+        .rows
+        .iter()
+        .filter(|row| row.name == "/SAME-NODE")
+        .map(|row| (row.noun.as_str(), row.category))
+        .collect();
+    assert_eq!(
+        rows_for_node,
+        vec![("BOX", Category::Modified), ("EQUI", Category::Unchanged)]
+    );
+    let mut unit_states: Vec<(&str, Category)> = out
+        .units
+        .iter()
+        .filter(|unit| unit.name == "/SAME-UNIT")
+        .map(|unit| (unit.noun.as_str(), unit.category))
+        .collect();
+    unit_states.sort_by_key(|(noun, _)| *noun);
+    assert_eq!(
+        unit_states,
+        vec![("BRAN", Category::Modified), ("EQUI", Category::Unchanged)]
+    );
+    assert_modes_agree(&a, &modified_one);
+
+    // 删掉其中一种类型时，保留下来的另一类型不动，且被删行的 noun_changed 为 false
+    let mut deleted_one = a.clone();
+    deleted_one.remove(91);
+    let del_out = run(&a, &deleted_one);
+    let box_del = del_out
+        .rows
+        .iter()
+        .find(|row| row.name == "/SAME-NODE" && row.noun == "BOX")
+        .expect("deleted BOX");
+    assert_eq!(box_del.category, Category::Deleted);
+    assert!(!box_del.noun_changed);
+    let equi_kept = del_out
+        .rows
+        .iter()
+        .find(|row| row.name == "/SAME-NODE" && row.noun == "EQUI")
+        .expect("kept EQUI");
+    assert_eq!(equi_kept.category, Category::Unchanged);
+    assert_modes_agree(&a, &deleted_one);
+}
+
+/// 属主/所属单元名称相同但类型不同时，算挪动；引用目标名称相同但类型不同时，引用方判修改。
+#[test]
+fn same_name_different_noun_anchor_and_ref_target_detect_changes() {
+    let mut a = suite();
+    a.add(90, "ZONE", Some(1), Some("/SHARED-OWNER"), &[])
+        .add(91, "SITE", None, Some("/SHARED-OWNER"), &[])
+        .add(92, "BOX", Some(90), Some("/MOVING-BOX"), &[("XLEN", "50")])
+        .add(93, "CYLI", Some(10), Some("/SHARED-REF"), &[("DIAM", "100")]);
+    a.set_ref(33, "CREF", 11); // BOX /AIOS-SUITE-BOX-A1
+
+    // 从 ZONE /SHARED-OWNER 挪到 SITE /SHARED-OWNER
+    let mut moved_anchor = a.clone();
+    moved_anchor.move_to(92, 91);
+    let moved_out = run(&a, &moved_anchor);
+    let box_row = row(&moved_out, "/MOVING-BOX");
+    assert_eq!(box_row.category, Category::Modified);
+    assert!(box_row.changes.iter().any(|c| c.kind == ChangeKind::Moved));
+    assert_modes_agree(&a, &moved_anchor);
+
+    // CREF 从 BOX /SHARED-REF-SAME 切换到同名不同类型的 CYLI /SHARED-REF-SAME
+    let mut base_ref = a.clone();
+    base_ref
+        .add(94, "BOX", Some(10), Some("/SAME-TARGET"), &[("XLEN", "10")])
+        .add(95, "CYLI", Some(10), Some("/SAME-TARGET"), &[("DIAM", "20")])
+        .set_ref(33, "CREF", 94);
+    let mut switched_ref = base_ref.clone();
+    switched_ref.set_ref(33, "CREF", 95);
+    let ref_out = run(&base_ref, &switched_ref);
+    let valve = row(&ref_out, "/AIOS-SUITE-V1");
+    assert_eq!(valve.category, Category::Modified);
+    assert!(valve
+        .changes
+        .iter()
+        .any(|c| c.kind == ChangeKind::Ref && c.attr.as_deref() == Some("CREF")));
+    assert_modes_agree(&base_ref, &switched_ref);
 }

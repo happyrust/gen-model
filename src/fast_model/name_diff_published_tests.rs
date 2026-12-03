@@ -358,3 +358,25 @@ fn reconcile_keeps_one_row_per_name_with_the_most_significant_category() {
         assert_eq!(rows[0].category, Category::Modified);
     }
 }
+
+#[test]
+fn select_units_separates_same_name_units_by_noun_and_reports_same_noun_duplicate() {
+    let mut w = suite();
+    w.add(70, "EQUI", Some(2), Some("/SAME-UNIT"), &[])
+        .add(71, "BRAN", Some(30), Some("/SAME-UNIT"), &[])
+        .add(72, "EQUI", Some(2), Some("/DUP-UNIT"), &[])
+        .add(73, "EQUI", Some(2), Some("/DUP-UNIT"), &[]);
+    let index = w.index(TARGET);
+    let selection = select_units(&index, &[], &NameRules::default(), &unit_types());
+    let mut same_name_nouns: Vec<&str> = selection
+        .in_scope
+        .iter()
+        .filter(|unit| unit.name == "/SAME-UNIT")
+        .map(|unit| unit.noun.as_str())
+        .collect();
+    same_name_nouns.sort_unstable();
+    assert_eq!(same_name_nouns, vec!["BRAN", "EQUI"]);
+    assert_eq!(selection.duplicates.len(), 1);
+    assert_eq!(selection.duplicates[0].name, "/DUP-UNIT");
+    assert_eq!(selection.duplicates[0].noun, "EQUI");
+}

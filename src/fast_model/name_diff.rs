@@ -276,9 +276,12 @@ pub trait ContentSource {
     }
 }
 
-/// 别的库里的引用目标现在叫什么：两侧用同一份，所以目标只是换了参考号、名称没变时两侧相同。
+/// 别的库里的引用目标现在叫什么、是什么类型：两侧用同一份，所以目标只是换了参考号、名称与类型没变时两侧相同。
 pub trait ForeignNames {
     fn current_name(&self, key: Key) -> Option<String>;
+    fn current_noun(&self, _key: Key) -> Option<String> {
+        None
+    }
 }
 
 /// 不认别的库：外库目标一律退回参考号（偏保守）。
@@ -616,6 +619,8 @@ pub struct UnitSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Duplicate {
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub noun: String,
     /// `base` | `target`
     pub side: &'static str,
     pub refnos: Vec<String>,
@@ -650,6 +655,7 @@ pub struct DiffOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct CanonValue {
     text: String,
+    ref_nouns: Vec<String>,
     is_ref: bool,
 }
 
@@ -733,6 +739,7 @@ impl Reader<'_, '_> {
             let canon = match value {
                 AttrValue::Text(text) => CanonValue {
                     text,
+                    ref_nouns: Vec::new(),
                     is_ref: false,
                 },
                 AttrValue::Refs(targets) => CanonValue {
@@ -741,12 +748,40 @@ impl Reader<'_, '_> {
                         .map(|target| self.describe_target(*target))
                         .collect::<Vec<_>>()
                         .join(" "),
+                    ref_nouns: targets
+                        .iter()
+                        .map(|target| self.target_noun(*target))
+                        .collect(),
                     is_ref: true,
                 },
             };
             out.insert(upper, canon);
         }
         Ok(out)
+    }
+
+    fn target_noun(&self, target: Key) -> String {
+        if is_null_key(target) {
+            return String::new();
+        }
+        if dbno_of(target) != self.dbnum {
+            return self.foreign.current_noun(target).unwrap_or_default();
+        }
+        let index = self.side.index;
+        let Some(target_header) = index.header(target) else {
+            return String::new();
+        };
+        if self.rules.real_name(target_header.name.as_deref()).is_some() {
+            return target_header.noun.clone();
+        }
+        for at in index.chain(target).into_iter().skip(1) {
+            if let Some(anc) = index.header(at)
+                && self.rules.real_name(anc.name.as_deref()).is_some()
+            {
+                return format!("{}@{}", target_header.noun, anc.noun);
+            }
+        }
+        target_header.noun.clone()
     }
 
     /// 引用目标的描述（D23、P8）。
@@ -1256,10 +1291,30 @@ fn diff_attrs(
             continue;
         }
         let is_ref = old.is_some_and(|value| value.is_ref) || new.is_some_and(|value| value.is_ref);
-        let (from, to) = clip_pair(
-            old.map(|value| value.text.as_str()),
-            new.map(|value| value.text.as_str()),
-        );
+        let same_ref_text = is_ref && old.map(|v| v.text.as_str()) == new.map(|v| v.text.as_str());
+        let with_nouns = |v: &CanonValue| -> String {
+            let nouns: Vec<&str> = v
+                .ref_nouns
+                .iter()
+                .map(String::as_str)
+                .filter(|noun| !noun.is_empty())
+                .collect();
+            if nouns.is_empty() {
+                v.text.clone()
+            } else {
+                format!("{} ({})", v.text, nouns.join(", "))
+            }
+        };
+        let (from, to) = if same_ref_text {
+            let old_text = old.map(with_nouns);
+            let new_text = new.map(with_nouns);
+            clip_pair(old_text.as_deref(), new_text.as_deref())
+        } else {
+            clip_pair(
+                old.map(|value| value.text.as_str()),
+                new.map(|value| value.text.as_str()),
+            )
+        };
         let shown = |value: &Option<String>| value.clone().unwrap_or_else(|| "（无）".to_string());
         let text = if is_ref {
             format!("{prefix}{name} 的引用从 {} 换成 {}", shown(&from), shown(&to))
@@ -1502,36 +1557,49 @@ fn diff_members(before: &[Node], after: &[Node], top_index: Option<usize>, prefi
 // ── 主算法 ────────────────────────────────────────────────────────────────
 
 /// 一侧的名称表：真实名字 → 键（重名保留多值）。库自带的元数据元素（[`DB_METADATA_NOUNS`]）不进表：不配对、不出行。
+type NodeKey = (String, String);
+
 struct NameTable {
-    by_name: BTreeMap<String, Vec<Key>>,
+    by_key: BTreeMap<NodeKey, Vec<Key>>,
 }
 
 impl NameTable {
     fn build(index: &SideIndex, rules: &NameRules) -> Self {
-        let mut by_name: BTreeMap<String, Vec<Key>> = BTreeMap::new();
+        let mut by_key: BTreeMap<NodeKey, Vec<Key>> = BTreeMap::new();
         for (key, header) in index.iter() {
             if is_db_metadata_noun(&header.noun) {
                 continue;
             }
             if let Some(name) = rules.real_name(header.name.as_deref()) {
-                by_name.entry(name).or_default().push(*key);
+                by_key.entry((name, header.noun.clone())).or_default().push(*key);
             }
         }
-        for keys in by_name.values_mut() {
+        for keys in by_key.values_mut() {
             keys.sort_unstable();
         }
-        Self { by_name }
+        Self { by_key }
     }
 
-    fn unique(&self, name: &str) -> Option<Key> {
-        match self.by_name.get(name).map(Vec::as_slice) {
+    fn unique(&self, name: &str, noun: &str) -> Option<Key> {
+        match self
+            .by_key
+            .get(&(name.to_string(), noun.to_string()))
+            .map(Vec::as_slice)
+        {
             Some([only]) => Some(*only),
             _ => None,
         }
     }
 
-    fn contains(&self, name: &str) -> bool {
-        self.by_name.contains_key(name)
+    fn contains(&self, name: &str, noun: &str) -> bool {
+        self.by_key.contains_key(&(name.to_string(), noun.to_string()))
+    }
+
+    fn nouns_of<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.by_key
+            .range((name.to_string(), String::new())..)
+            .take_while(move |((n, _), _)| n == name)
+            .map(|((_, noun), _)| noun.as_str())
     }
 }
 
@@ -1551,6 +1619,14 @@ impl SideCtx<'_, '_> {
     fn real_name_of(&self, key: Key) -> Option<String> {
         self.header(key)
             .and_then(|header| self.rules.real_name(header.name.as_deref()))
+    }
+
+    fn real_key_of(&self, key: Key) -> Option<NodeKey> {
+        self.header(key).and_then(|header| {
+            self.rules
+                .real_name(header.name.as_deref())
+                .map(|name| (name, header.noun.clone()))
+        })
     }
 
     fn is_unit(&self, key: Key) -> bool {
@@ -1582,10 +1658,10 @@ impl SideCtx<'_, '_> {
     }
 
     /// 一个动过的元素上卷到所属的有名构件（含自己），走到所在单元的根为止（P2）。
-    fn roll_up(&self, key: Key) -> Option<String> {
+    fn roll_up(&self, key: Key) -> Option<NodeKey> {
         for at in self.side.index.chain(key) {
-            if let Some(name) = self.real_name_of(at) {
-                return Some(name);
+            if let Some(identity) = self.real_key_of(at) {
+                return Some(identity);
             }
             if self.is_unit(at) {
                 return None;
@@ -1669,27 +1745,34 @@ fn ancestor_attrs_changed(
     let (Ok(before), Ok(after)) = (a.side.source.attributes(key), b.side.source.attributes(key)) else {
         return true;
     };
-    let extract = |attrs: Vec<(String, AttrValue)>, ctx: &SideCtx| -> BTreeMap<String, String> {
-        let r = reader(input, ctx);
-        let mut out = BTreeMap::new();
-        for (name, val) in attrs {
-            let trimmed = name.trim();
-            let matched = watched.iter().find(|w| trimmed.eq_ignore_ascii_case(w));
-            let Some(&canonical) = matched else {
-                continue;
-            };
-            let text = match val {
-                AttrValue::Text(text) => text,
-                AttrValue::Refs(targets) => targets
-                    .iter()
-                    .map(|target| r.describe_target(*target))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            };
-            out.insert(canonical.to_string(), text);
-        }
-        out
-    };
+    let extract =
+        |attrs: Vec<(String, AttrValue)>, ctx: &SideCtx| -> BTreeMap<String, (String, Vec<String>)> {
+            let r = reader(input, ctx);
+            let mut out = BTreeMap::new();
+            for (name, val) in attrs {
+                let trimmed = name.trim();
+                let matched = watched.iter().find(|w| trimmed.eq_ignore_ascii_case(w));
+                let Some(&canonical) = matched else {
+                    continue;
+                };
+                let entry = match val {
+                    AttrValue::Text(text) => (text, Vec::new()),
+                    AttrValue::Refs(targets) => (
+                        targets
+                            .iter()
+                            .map(|target| r.describe_target(*target))
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                        targets
+                            .iter()
+                            .map(|target| r.target_noun(*target))
+                            .collect(),
+                    ),
+                };
+                out.insert(canonical.to_string(), entry);
+            }
+            out
+        };
     extract(before, a) != extract(after, b)
 }
 
@@ -1773,7 +1856,7 @@ fn candidate_may_affect_unindexed_uda_rule(
             }
             None if rule.target_attr.eq_ignore_ascii_case("NAME") => {
                 let target_desc_changed = match (old, new) {
-                    (Some(o), Some(n)) => o.name != n.name || o.owner != n.owner,
+                    (Some(o), Some(n)) => o.name != n.name || o.noun != n.noun || o.owner != n.owner,
                     (None, None) => false,
                     _ => true,
                 };
@@ -1806,7 +1889,7 @@ fn touch_referrers(
     b: &SideCtx,
     candidates: &[Key],
     cap: usize,
-    touched: &mut BTreeSet<String>,
+    touched: &mut BTreeSet<NodeKey>,
     warnings: &mut Vec<String>,
 ) -> bool {
     if !(a.side.source.referrers_available() && b.side.source.referrers_available()) {
@@ -1864,6 +1947,7 @@ fn touch_referrers(
         let header_or_anc_changed = match (old, new) {
             (Some(o), Some(n)) => {
                 o.name != n.name
+                    || o.noun != n.noun
                     || o.owner != n.owner
                     || ancestor_attrs_changed(input, a, b, *candidate, &via_ref_ancestor_rules)
             }
@@ -1959,15 +2043,19 @@ struct PairJudgement {
     moved_from_unit: Option<(String, String)>,
 }
 
-/// 两侧的最近有名祖先（或单元）是不是「同一个」：名称相同，或者就是同一个元素（它自己改了名）。
+/// 两侧的最近有名祖先（或单元）是不是「同一个」：类型与名称都要一致，或者就是同一个元素且类型没变（它自己改了名）。
 fn same_anchor(a: &SideCtx, a_key: Option<Key>, b: &SideCtx, b_key: Option<Key>) -> bool {
     match (a_key, b_key) {
         (None, None) => true,
         (Some(old), Some(new)) => {
-            old == new || {
-                let (old_name, new_name) = (a.real_name_of(old), b.real_name_of(new));
-                old_name.is_some() && old_name == new_name
-            }
+            let old_noun = a.header(old).map(|h| h.noun.as_str());
+            let new_noun = b.header(new).map(|h| h.noun.as_str());
+            old_noun.is_some()
+                && old_noun == new_noun
+                && (old == new || {
+                    let (old_name, new_name) = (a.real_name_of(old), b.real_name_of(new));
+                    old_name.is_some() && old_name == new_name
+                })
         }
         _ => false,
     }
@@ -2121,36 +2209,37 @@ pub(crate) fn diff_by_name_capped(input: &DiffInput, referrer_cap: usize) -> Dif
     let scope: BTreeSet<Key> = input.scope.iter().copied().collect();
     let mut outcome = DiffOutcome::default();
 
-    // 范围内的名称；重名的不配对，所在单元按修改处理。
-    let mut in_scope: BTreeSet<String> = BTreeSet::new();
-    let mut duplicate_names: BTreeSet<String> = BTreeSet::new();
+    // 范围内的（名称, 类型）；同名同类型的不配对，所在单元按修改处理。
+    let mut in_scope: BTreeSet<NodeKey> = BTreeSet::new();
+    let mut duplicate_keys: BTreeSet<NodeKey> = BTreeSet::new();
     let mut forced_units: BTreeSet<(String, String)> = BTreeSet::new();
     for (ctx, label) in [(&a, "base"), (&b, "target")] {
-        for (name, keys) in &ctx.names.by_name {
+        for (identity, keys) in &ctx.names.by_key {
             if !keys.iter().any(|key| ctx.in_scope(*key, &scope)) {
                 continue;
             }
-            in_scope.insert(name.clone());
+            in_scope.insert(identity.clone());
             if keys.len() > 1 {
-                duplicate_names.insert(name.clone());
+                duplicate_keys.insert(identity.clone());
                 outcome.duplicates.push(Duplicate {
-                    name: name.clone(),
+                    name: identity.0.clone(),
+                    noun: identity.1.clone(),
                     side: label,
                     refnos: keys.iter().map(|key| key_text(*key)).collect(),
                 });
                 for key in keys {
-                    if let Some(identity) = ctx.placement(*key).2 {
-                        forced_units.insert(identity);
+                    if let Some(unit_id) = ctx.placement(*key).2 {
+                        forced_units.insert(unit_id);
                     }
                 }
             }
         }
     }
 
-    // 动过的名称：候选上卷到的有名构件；候选的属主一侧也上卷一次（有名成员增删、改名、换号会改变
+    // 动过的节点（名称, 类型）：候选上卷到的有名构件；候选的属主一侧也上卷一次（有名成员增删、改名、换号会改变
     // 上级成员表里的占位）；候选换了属主时，它子树里的有名构件也算动过（最近的有名祖先可能变了）。
-    // 两侧参考号对不上的名称在配对时另算。找引用方做不完时不留候选（`None`）：范围里每个名称都比内容。
-    let touched: Option<BTreeSet<String>> = input.candidates.and_then(|candidates| {
+    // 两侧参考号对不上的节点在配对时另算。找引用方做不完时不留候选（`None`）：范围里每个节点都比内容。
+    let touched: Option<BTreeSet<NodeKey>> = input.candidates.and_then(|candidates| {
         let mut touched = BTreeSet::new();
         for candidate in candidates {
             for ctx in [&a, &b] {
@@ -2169,7 +2258,7 @@ pub(crate) fn diff_by_name_capped(input: &DiffInput, referrer_cap: usize) -> Dif
                 && old.owner != new.and_then(|header| header.owner)
             {
                 for key in b.side.index.subtree(*candidate) {
-                    touched.extend(b.real_name_of(key));
+                    touched.extend(b.real_key_of(key));
                 }
             }
             // 单元（含外层单元及其嵌套成员）位置/方向、或清单声明从上级读的属性变了：它下面每个有真实名字的单元都要比（D21）。
@@ -2186,7 +2275,7 @@ pub(crate) fn diff_by_name_capped(input: &DiffInput, referrer_cap: usize) -> Dif
             {
                 for key in b.side.index.subtree(*candidate) {
                     if b.is_unit(key) {
-                        touched.extend(b.real_name_of(key));
+                        touched.extend(b.real_key_of(key));
                     }
                 }
             }
@@ -2203,52 +2292,38 @@ pub(crate) fn diff_by_name_capped(input: &DiffInput, referrer_cap: usize) -> Dif
         .then_some(touched)
     });
 
-    // 改名：同一个元素两侧的真实名字不同，而且旧名称在目标一侧已经没有了。
-    let mut renamed_to: BTreeMap<String, String> = BTreeMap::new();
-    let mut renamed_from: BTreeMap<String, String> = BTreeMap::new();
-    for name in &in_scope {
-        if duplicate_names.contains(name) || a.names.contains(name) {
+    // 改名：同一个元素、同一类型在两侧的真实名字不同，而且旧（名称, 类型）在目标一侧已经没有了。
+    let mut renamed_to: BTreeMap<NodeKey, String> = BTreeMap::new();
+    let mut renamed_from: BTreeMap<NodeKey, String> = BTreeMap::new();
+    for (name, noun) in &in_scope {
+        let identity = (name.clone(), noun.clone());
+        if duplicate_keys.contains(&identity) || a.names.contains(name, noun) {
             continue;
         }
-        let Some(b_key) = b.names.unique(name) else {
+        let Some(b_key) = b.names.unique(name, noun) else {
             continue;
         };
-        if let Some(old) = a.real_name_of(b_key)
+        if let Some((old, old_noun)) = a.real_key_of(b_key)
+            && old_noun == *noun
             && old != *name
-            && !b.names.contains(&old)
-            && a.names.unique(&old) == Some(b_key)
+            && !b.names.contains(&old, &old_noun)
+            && a.names.unique(&old, &old_noun) == Some(b_key)
         {
-            renamed_from.insert(name.clone(), old.clone());
-            renamed_to.insert(old, name.clone());
+            renamed_from.insert(identity.clone(), old.clone());
+            renamed_to.insert((old, old_noun), name.clone());
         }
     }
 
-    for name in &in_scope {
-        if duplicate_names.contains(name) {
+    for identity in &in_scope {
+        if duplicate_keys.contains(identity) {
             continue;
         }
-        match (a.names.unique(name), b.names.unique(name)) {
+        let (name, noun) = identity;
+        match (a.names.unique(name, noun), b.names.unique(name, noun)) {
             (Some(a_key), Some(b_key)) => {
-                let (a_noun, b_noun) = (
-                    a.header(a_key).map(|h| h.noun.clone()).unwrap_or_default(),
-                    b.header(b_key).map(|h| h.noun.clone()).unwrap_or_default(),
-                );
-                if a_noun != b_noun {
-                    let mut deleted = base_row(name, &a_noun, Category::Deleted);
-                    deleted.old_refno = Some(key_text(a_key));
-                    deleted.noun_changed = true;
-                    place(&mut deleted, &a, a_key);
-                    let mut added = base_row(name, &b_noun, Category::Added);
-                    added.new_refno = Some(key_text(b_key));
-                    added.noun_changed = true;
-                    place(&mut added, &b, b_key);
-                    outcome.rows.push(deleted);
-                    outcome.rows.push(added);
-                    continue;
-                }
                 let is_touched = a_key != b_key
-                    || touched.as_ref().is_none_or(|touched| touched.contains(name));
-                let mut row = base_row(name, &b_noun, Category::Unchanged);
+                    || touched.as_ref().is_none_or(|touched| touched.contains(identity));
+                let mut row = base_row(name, noun, Category::Unchanged);
                 row.old_refno = Some(key_text(a_key));
                 row.new_refno = Some(key_text(b_key));
                 row.renumbered = a_key != b_key;
@@ -2265,30 +2340,43 @@ pub(crate) fn diff_by_name_capped(input: &DiffInput, referrer_cap: usize) -> Dif
                 outcome.rows.push(row);
             }
             (None, Some(b_key)) => {
-                let noun = b.header(b_key).map(|h| h.noun.clone()).unwrap_or_default();
-                let mut row = base_row(name, &noun, Category::Added);
+                let mut row = base_row(name, noun, Category::Added);
                 row.new_refno = Some(key_text(b_key));
-                row.renamed_from = renamed_from.get(name).cloned();
+                row.renamed_from = renamed_from.get(identity).cloned();
                 if row.renamed_from.is_some() {
                     row.old_refno = Some(key_text(b_key));
                 }
+                row.noun_changed = a
+                    .names
+                    .nouns_of(name)
+                    .any(|other| other != noun && !b.names.contains(name, other));
                 place(&mut row, &b, b_key);
                 outcome.rows.push(row);
             }
             (Some(a_key), None) => {
-                let noun = a.header(a_key).map(|h| h.noun.clone()).unwrap_or_default();
-                let mut row = base_row(name, &noun, Category::Deleted);
+                let mut row = base_row(name, noun, Category::Deleted);
                 row.old_refno = Some(key_text(a_key));
-                row.renamed_to = renamed_to.get(name).cloned();
+                row.renamed_to = renamed_to.get(identity).cloned();
                 if row.renamed_to.is_some() {
                     row.new_refno = Some(key_text(a_key));
                 }
+                row.noun_changed = b
+                    .names
+                    .nouns_of(name)
+                    .any(|other| other != noun && !a.names.contains(name, other));
                 place(&mut row, &a, a_key);
                 outcome.rows.push(row);
             }
             (None, None) => {}
         }
     }
+    outcome.rows.sort_by(|x, y| {
+        (x.name.as_str(), x.category != Category::Deleted, x.noun.as_str()).cmp(&(
+            y.name.as_str(),
+            y.category != Category::Deleted,
+            y.noun.as_str(),
+        ))
+    });
 
     outcome.skipped = skipped_in_scope(input.b.index, input.scope, input.rules, input.unit_types);
 
