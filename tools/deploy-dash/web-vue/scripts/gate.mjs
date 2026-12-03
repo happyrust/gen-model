@@ -14,8 +14,8 @@ import { WEB_VUE, DEPLOY_DASH } from './lib/legacy.mjs';
 const DIST = path.join(WEB_VUE, 'dist');
 const DEST = path.join(DEPLOY_DASH, 'deploy-agent', 'src', 'dashboard.html');
 // 体积预算：原先是旧页面 867,703 字节的 1.5 倍（1.3 MB）。数据管理页引入 CodeMirror（ADR-109，不压缩约 0.94 MB），
-// 按用户 2026-11-26 的决定放宽到 2.4 MB；接入电气大宗材料页签及 CRUD 后微调至 2.45 MB；与「按名称」及更新日志弹窗合并后微调至 2.48 MB（实测 2,464,205 字节）。
-const MAX_BYTES = 2_480_000;
+// 按用户 2026-11-26 的决定放宽到 2.4 MB；接入电气大宗材料页签及 CRUD 后微调至 2.45 MB；与「按名称」及更新日志弹窗合并后微调至 2.48 MB；接入 rs-server 测试人员选择与跳转后微调至 2.50 MB（实测 2,484,928 字节）。
+const MAX_BYTES = 2_500_000;
 
 const args = new Set(process.argv.slice(2));
 const fail = [];

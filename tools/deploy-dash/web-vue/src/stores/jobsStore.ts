@@ -10,6 +10,7 @@ import {
 import { api, isStale, type ApiData, type ApiError, type ApiOptions, type ApiTarget } from '../services/apiClient';
 import { useFleetStore } from './fleetStore';
 import { guarded, keepAsIs } from './guarded';
+import { useRsForwardStore } from './rsForwardStore';
 import { useStatusStore } from './statusStore';
 import { useUiStore, type ToastOptions } from './uiStore';
 import { useUpgradeStore } from './upgradeStore';
@@ -211,7 +212,8 @@ export const useJobsStore = defineStore('jobs', () => {
     if (j.kind !== 'up' && !(['start', 'restart'].includes(j.kind) && svc === 'rs_server')) return undefined;
     const st = status.lastStatus;
     const rs = ((st && st.services) || []).find((s: ApiData) => s.name === 'rs_server');
-    const href: string = rs && rs.enabled !== false && rs.state !== 'disabled' ? safeUrl(st.urls && st.urls.rs_server, fleet.origin) : '';
+    const rawHref: string = rs && rs.enabled !== false && rs.state !== 'disabled' ? safeUrl(st.urls && st.urls.rs_server, fleet.origin) : '';
+    const href: string = rawHref ? useRsForwardStore().resolveRsUrl(rawHref) : '';
     return href ? { actionLabel: '打开 plant-ui', onAction: () => status.runAct({ label: '打开 plant-ui', href }) } : undefined;
   }
 
@@ -239,7 +241,13 @@ export const useJobsStore = defineStore('jobs', () => {
 
   function onJobFinished(j: ApiData): void {
     const mine = myJobs.delete(String(j.id));
-    const st = status.lastStatus;
+    const rawSt = status.lastStatus;
+    const rsHref = rawSt && rawSt.urls && rawSt.urls.rs_server
+      ? useRsForwardStore().resolveRsUrl(rawSt.urls.rs_server)
+      : '';
+    const st = rawSt && rawSt.urls && rsHref && rsHref !== rawSt.urls.rs_server
+      ? { ...rawSt, urls: { ...rawSt.urls, rs_server: rsHref } }
+      : rawSt;
     const plantUiNote: string = settlePlantUiOpen(plantUiPending, j, st, fleet.origin);
     const label: string = jobLabel(j), msg: string = cjkSpace(j.message || '');
     if (ui.curView === 'jobs') {

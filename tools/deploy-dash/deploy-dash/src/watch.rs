@@ -246,6 +246,10 @@ impl Watcher {
                 self.send(UiEvent::Rooms(Box::new(read)));
                 return;
             }
+            Command::ListRsForwardUsers => {
+                self.send(UiEvent::RsForwardUsers(RsForwardUsersRead::unavailable("unsupported", "这套是只看的部署，不提供测试人员清单")));
+                return;
+            }
             Command::InjectFault(_) | Command::Fixture(_) => return,
             // 只看的部署没有服务守护：快照里不带，界面上不出开关和恢复
             Command::SetWatchdog(_) | Command::ResumeWatchdog(_) => return,

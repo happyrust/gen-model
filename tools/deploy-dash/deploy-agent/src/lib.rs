@@ -29,6 +29,7 @@ pub mod name_diff;
 pub mod project_meta;
 pub mod ring;
 pub mod room_list;
+pub mod rs_forward;
 pub mod server;
 pub mod sites;
 pub mod stack_cli;

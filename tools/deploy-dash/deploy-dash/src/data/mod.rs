@@ -98,6 +98,8 @@ pub enum Command {
     ListDbnums,
     /// 读一次房间清单：结果以 `UiEvent::Rooms` 回来，读不到也要回（带 `state` 和原因）——每个命令必有一个事件。
     ListRooms,
+    /// 读一次 `rs-server` `/forward` 测试人员清单：结果以 `UiEvent::RsForwardUsers` 回来。
+    ListRsForwardUsers,
     PreviewUpdate(Vec<u32>),
     IncrementalUpdate(Vec<u32>),
     /// 增量同步开（恢复出队）/ 关（暂停出队）：后端 `POST /api/v1/queue/resume|pause`。
