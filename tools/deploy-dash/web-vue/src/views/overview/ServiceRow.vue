@@ -15,8 +15,10 @@ import SvcIcon from '../../components/icons/SvcIcon.vue';
 import ServiceRowMenu from '../../components/pops/ServiceRowMenu.vue';
 import { useFleetStore } from '../../stores/fleetStore';
 import { useLogStore } from '../../stores/logStore';
+import { useRsForwardStore } from '../../stores/rsForwardStore';
 import { useStatusStore, type HistPoint, type StatusCtx } from '../../stores/statusStore';
 import { useUiStore } from '../../stores/uiStore';
+import { formatRsForwardUserLabel } from '../../domain/rsForward';
 import ServiceVersionCell from './ServiceVersionCell.vue';
 
 // 代理答复里的一项：字段按接口约定取，这一层不逐个定类型
@@ -28,6 +30,7 @@ const ui = useUiStore();
 const fleet = useFleetStore();
 const status = useStatusStore();
 const log = useLogStore();
+const rsForward = useRsForwardStore();
 
 const r = computed(() => {
   const s = props.s, c = props.ctx, st = status.lastStatus;
@@ -40,9 +43,14 @@ const r = computed(() => {
   // 名字下面的一行小字：端口和进程号
   const port = s.port ? '端口 ' + s.port : '';
   const pid = enabled ? (proc ? 'PID ' + s.pid : 'PID —') : '';
-  const rsOpenUrl: string = name === 'rs_server' && enabled && s.state === 'ok' ? serviceWebUrl(s, st, fleet.activeBase, fleet.origin) : '';
+  const rawRsOpenUrl: string = name === 'rs_server' && enabled && s.state === 'ok' ? serviceWebUrl(s, st, fleet.activeBase, fleet.origin) : '';
+  const rsOpenUrl: string = rawRsOpenUrl ? rsForward.resolveRsUrl(rawRsOpenUrl) : '';
   const ttlTip = name === 'rs_server'
-    ? (rsOpenUrl ? `打开 rs-plant（${rsOpenUrl}）` : (enabled ? `${rsServerDownReason(s)}，点击看日志` : `看 ${title} 的日志`))
+    ? (rsOpenUrl
+      ? (rsForward.selectedUser
+        ? `打开 rs-plant（${formatRsForwardUserLabel(rsForward.selectedUser)} · ${rsForward.major} · ${rsForward.role}）`
+        : `打开 rs-plant（${rsOpenUrl}）`)
+      : (enabled ? `${rsServerDownReason(s)}，点击看日志` : `看 ${title} 的日志`))
     : `看 ${title} 的日志`;
 
   // 状态一格。kind 决定画法，why 是状态词后面跟的简短原因

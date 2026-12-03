@@ -190,6 +190,12 @@ pub struct PanelSettings {
     pub selected: Option<String>,
     /// 自动升级设置（来源包目录、摆包说明、摆包前命令、并发上传数）。
     pub upgrade: UpgradeSettings,
+    /// `rs-server` `/forward` 上次选择的测试人员编码。
+    pub rs_forward_user: Option<String>,
+    /// `rs-server` `/forward` 上次选择的专业（如 `GY`）。
+    pub rs_forward_major: Option<String>,
+    /// `rs-server` `/forward` 上次选择的角色（`设计` 或 `查看`）。
+    pub rs_forward_role: Option<String>,
 }
 
 /// 读的结果：读不懂的地方变成提示，不会失败。
@@ -565,6 +571,15 @@ fn render_panel(s: &PanelSettings) -> String {
     if let Some(name) = &s.selected {
         out += &format!("selected = {}\n", quote(name));
     }
+    if let Some(u) = &s.rs_forward_user {
+        out += &format!("rs_forward_user = {}\n", quote(u));
+    }
+    if let Some(m) = &s.rs_forward_major {
+        out += &format!("rs_forward_major = {}\n", quote(m));
+    }
+    if let Some(r) = &s.rs_forward_role {
+        out += &format!("rs_forward_role = {}\n", quote(r));
+    }
     if s.upgrade != UpgradeSettings::default() {
         out += "\n[upgrade]\n";
         out += &format!("source_dir = {}\n", quote(&s.upgrade.source_dir));
@@ -598,6 +613,20 @@ fn parse_panel(text: &str) -> Loaded<PanelSettings> {
         Some((_, line)) => {
             out.notes.push(format!("{PANEL_FILE} 第 {line} 行：selected 要用引号写成服务器名字"));
             out.damaged = true;
+        }
+    }
+    for (key, slot) in [
+        ("rs_forward_user", &mut out.value.rs_forward_user),
+        ("rs_forward_major", &mut out.value.rs_forward_major),
+        ("rs_forward_role", &mut out.value.rs_forward_role),
+    ] {
+        match root.get(key) {
+            Some((Val::Str(s), _)) if !s.trim().is_empty() => *slot = Some(s.trim().to_string()),
+            Some((Val::Str(_), _)) | None => {}
+            Some((_, line)) => {
+                out.notes.push(format!("{PANEL_FILE} 第 {line} 行：{key} 要用引号写成文字"));
+                out.damaged = true;
+            }
         }
     }
     for sec in doc.sections.iter().filter(|s| s.head == Head::Table("upgrade".into())) {
@@ -1237,7 +1266,7 @@ mod tests {
         assert!(bad.damaged && bad.notes.len() == 2);
         assert_eq!(bad.value, PanelSettings::default());
 
-        // [upgrade] 段往返和老文件兼容
+        // [upgrade] 段与 rs_forward 字段往返和老文件兼容
         let up = PanelSettings {
             list_collapsed: Some(false),
             selected: Some("乙".into()),
@@ -1247,6 +1276,9 @@ mod tests {
                 pre_command: "pwsh -Command echo ok".into(),
                 parallel_uploads: 3,
             },
+            rs_forward_user: Some("KANGWP".into()),
+            rs_forward_major: Some("DQ".into()),
+            rs_forward_role: Some("查看".into()),
         };
         store.save_panel(&up).unwrap();
         assert_eq!(store.load_panel().value, up);

@@ -532,6 +532,22 @@ impl Sim {
                 let read = self.room_list.read(now);
                 self.send(UiEvent::Rooms(Box::new(read)));
             }
+            Command::ListRsForwardUsers => {
+                let rs = &self.svcs[Svc::RsServer.index()];
+                if rs.state != SvcState::Ok {
+                    self.send(UiEvent::RsForwardUsers(RsForwardUsersRead::unavailable("error", "rs-server 还没起好")));
+                } else {
+                    self.send(UiEvent::RsForwardUsers(RsForwardUsersRead::ok(
+                        "puhua",
+                        vec![
+                            RsForwardUser { code: "KANGWP".into(), name: "康文平".into(), forward_key: "87825147060BDAA6E940623D3EDFA2ED".into() },
+                            RsForwardUser { code: "ZHANGSAN".into(), name: "张三".into(), forward_key: "1B8D6A548E24B89B5E2E2B92602F2D3A".into() },
+                            RsForwardUser { code: "LISI".into(), name: "李四".into(), forward_key: "7C92796809823C7F8E8A707C0D6B8E90".into() },
+                        ],
+                        "",
+                    )));
+                }
+            }
             Command::SetIncrements(on) => {
                 self.paused = !on;
                 self.log(LogSource::Job, format!("增量同步{}（模拟）", if on { "开：队列恢复出队" } else { "关：队列暂停出队" }));

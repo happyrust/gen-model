@@ -1572,6 +1572,9 @@ fn allowed(segs: &[&str]) -> Option<&'static str> {
     if let Some(allow) = crate::meta_rules::method_allow(segs) {
         return Some(allow);
     }
+    if let Some(allow) = crate::rs_forward::method_allow(segs) {
+        return Some(allow);
+    }
     Some(match segs {
         [] | ["index.html"] | ["dashboard"] => "GET",
         ["v1", "auth", "login"] | ["v1", "auth", "logout"] => "POST",
@@ -1719,6 +1722,8 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         (_, ["v1", "db", ..]) => crate::db_admin::handle(sh, site, &req).await,
         // 元数据规则库：每个站点转给自己的 rs-server
         (_, ["v1", "meta-rules", ..]) => crate::meta_rules::handle(sh, site, &req).await,
+        // rs-server 测试人员列表：每个站点转给自己的 rs-server
+        (_, ["v1", "rs-server", ..]) => crate::rs_forward::handle(sh, site, &req).await,
         // 自动升级（设计第 4 节）：现状、随机数、会话与清单、传内容、历史
         (_, ["v1", "upgrade", ..]) => {
             let route_res = upgrade::parse_route(m, &segs, |k| req.query(k).map(|s| s.to_string()));
@@ -2616,10 +2621,10 @@ fn token_even_when_open(path: &str) -> bool {
     let segs: Vec<&str> = path.split('?').next().unwrap_or_default().split('/').filter(|s| !s.is_empty()).collect();
     matches!(
         segs.as_slice(),
-        ["v1", "fs" | "e3d" | "db" | "meta-rules", ..]
+        ["v1", "fs" | "e3d" | "db" | "meta-rules" | "rs-server", ..]
             | ["v1", "project", "elements"]
             | ["v1", "sites", _, "project", "elements"]
-            | ["v1", "sites", _, "meta-rules", ..]
+            | ["v1", "sites", _, "meta-rules" | "rs-server", ..]
     )
 }
 
@@ -4698,6 +4703,9 @@ mod auth_path_tests {
             "/v1/meta-rules/sets/default/classes",
             "//v1//meta-rules/state",
             "/v1/sites/alpha/meta-rules/state",
+            "/v1/rs-server/users",
+            "//v1//rs-server/users",
+            "/v1/sites/alpha/rs-server/users",
         ] {
             assert!(token_even_when_open(p), "{p} 要令牌");
         }

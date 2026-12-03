@@ -368,7 +368,7 @@ THE SOFTWARE.
 <title>AIOS 部署面板 · Web Dashboard</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23171717'/%3E%3Cpath d='M16 8 7 12.5l9 4.5 9-4.5L16 8ZM7 19.5l9 4.5 9-4.5M7 16l9 4.5 9-4.5' fill='none' stroke='%23fafafa' stroke-width='2' stroke-linejoin='round' stroke-linecap='round'/%3E%3C/svg%3E">
 <script>try{if(localStorage.getItem('aios_dash_theme')==='dark')document.documentElement.classList.add('dark');}catch(_){}</script>
-  <script type="module" crossorigin>// node_modules/@vue/shared/dist/shared.esm-bundler.js
+  <script type="module" crossorigin>// ../../../../../../tools/deploy-dash/web-vue/node_modules/@vue/shared/dist/shared.esm-bundler.js
 /**
 * @vue/shared v3.5.46
 * (c) 2018-present Yuxi (Evan) You and Vue contributors
@@ -598,7 +598,7 @@ var stringifySymbol = (v, i = "") => {
 	var _a;
 	return isSymbol(v) ? `Symbol(${(_a = v.description) != null ? _a : i})` : v;
 };
-// node_modules/@vue/reactivity/dist/reactivity.esm-bundler.js
+// ../../../../../../tools/deploy-dash/web-vue/node_modules/@vue/reactivity/dist/reactivity.esm-bundler.js
 /**
 * @vue/reactivity v3.5.46
 * (c) 2018-present Yuxi (Evan) You and Vue contributors
@@ -1974,7 +1974,7 @@ function traverse(value, depth = Infinity, seen) {
 	}
 	return value;
 }
-// node_modules/@vue/runtime-core/dist/runtime-core.esm-bundler.js
+// ../../../../../../tools/deploy-dash/web-vue/node_modules/@vue/runtime-core/dist/runtime-core.esm-bundler.js
 /**
 * @vue/runtime-core v3.5.46
 * (c) 2018-present Yuxi (Evan) You and Vue contributors
@@ -4378,7 +4378,7 @@ function isMemoSame(cached, memo) {
 	return true;
 }
 var version$1 = "3.5.46";
-// node_modules/@vue/runtime-dom/dist/runtime-dom.esm-bundler.js
+// ../../../../../../tools/deploy-dash/web-vue/node_modules/@vue/runtime-dom/dist/runtime-dom.esm-bundler.js
 /**
 * @vue/runtime-dom v3.5.46
 * (c) 2018-present Yuxi (Evan) You and Vue contributors
@@ -4915,7 +4915,7 @@ function normalizeContainer(container) {
 	if (isString(container)) return document.querySelector(container);
 	return container;
 }
-// node_modules/pinia/dist/pinia.js
+// ../../../../../../tools/deploy-dash/web-vue/node_modules/pinia/dist/pinia.js
 /*!
 * pinia v4.1.0
 * (c) 2026 Eduardo San Martin Morote
@@ -5503,6 +5503,11 @@ var QUEUE_MODE_KEY = "aios_dash_queue_mode";
 * { tabs, activeTab, history, favorites, pinned, limit }。新页面才有，旧页面不读。
 */
 var DATA_PAGE_KEY_PREFIX = "aios_dash_data:";
+/**
+* rs-server `/forward` 测试人员选择记忆，键前缀后接「服务器|站点」。
+* 值是 JSON：{ code, major, role }。
+*/
+var RS_FORWARD_KEY_PREFIX = "aios_dash_rs_forward:";
 // src/stores/uiStore.ts
 var VIEWS = [
 	"overview",
@@ -9597,6 +9602,237 @@ var useFleetStore = defineStore("fleet", () => {
 		confirmImportSites
 	};
 });
+// src/domain/rsForward.ts
+var RS_FORWARD_MAJORS = [
+	{
+		value: "GY",
+		label: "工艺"
+	},
+	{
+		value: "DQ",
+		label: "电气"
+	},
+	{
+		value: "YK",
+		label: "仪控"
+	},
+	{
+		value: "TF",
+		label: "通风"
+	}
+];
+/**
+* 角色传参契约：rs-server 的 `login_from_puhua` 通过
+* `role.to_uppercase().contains("VIEW") || role.contains("设计")`
+* 判断 `b_designer`，因此非设计人员必须传 `"查看"`，不能传 `"VIEW"`。
+*/
+var RS_FORWARD_ROLES = [{
+	value: "设计",
+	label: "设计"
+}, {
+	value: "查看",
+	label: "查看"
+}];
+var DEFAULT_RS_FORWARD_ROLE = "设计";
+/** 将 UTF-8 字符串按标准 RFC 4648 Base64 编码（避免 `btoa` 遇到中文抛异常）。 */
+function encodeUtf8Base64(text) {
+	const bytes = new TextEncoder().encode(text);
+	let bin = "";
+	for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+	return btoa(bin);
+}
+/**
+* 将 `rs-server` 根地址（或带 `tab=room_tree` 等查询串的地址）改写为 `/forward?token=...`。
+* 未选人员或人员字段非法（含 `_` 或空串）时原样返回 `baseUrl`。
+*/
+function buildRsForwardUrl(baseUrl, user, major, role) {
+	const trimmed = String(baseUrl || "").trim();
+	if (!trimmed || !user) return trimmed;
+	const code = String(user.code || "").trim();
+	const key = String(user.forwardKey || "").trim();
+	if (!code || code.includes("_") || !key || key.includes("_")) return trimmed;
+	const cleanMajor = String(major || "").trim();
+	const useMajor = !cleanMajor || cleanMajor.includes("_") ? "GY" : cleanMajor;
+	const cleanRole = String(role || "").trim();
+	const token = encodeUtf8Base64(`${code}_${useMajor}_${!cleanRole || cleanRole.includes("_") ? DEFAULT_RS_FORWARD_ROLE : cleanRole}_${key}`);
+	try {
+		const u = new URL(trimmed, "http://127.0.0.1");
+		u.pathname = "/forward";
+		u.searchParams.set("token", token);
+		if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) return u.toString();
+		return `${u.pathname}${u.search}${u.hash}`;
+	} catch (_) {
+		return trimmed;
+	}
+}
+function formatRsForwardUserLabel(u) {
+	const name = String(u.name || "").trim();
+	return name && name !== u.code ? `${name} (${u.code})` : u.code;
+}
+// src/stores/rsForwardStore.ts
+var VALID_MAJORS = new Set(RS_FORWARD_MAJORS.map((m) => m.value));
+var VALID_ROLES = new Set(RS_FORWARD_ROLES.map((r) => r.value));
+var useRsForwardStore = defineStore("rsForward", () => {
+	const fleet = useFleetStore();
+	const users = /* @__PURE__ */ shallowRef([]);
+	const source = /* @__PURE__ */ ref("");
+	const fallbackReason = /* @__PURE__ */ ref("");
+	const loading = /* @__PURE__ */ ref(false);
+	const loaded = /* @__PURE__ */ ref(false);
+	const error = /* @__PURE__ */ ref("");
+	const unsupported = /* @__PURE__ */ ref(false);
+	const authBlocked = /* @__PURE__ */ ref(false);
+	const selectedCode = /* @__PURE__ */ ref("");
+	const major = /* @__PURE__ */ ref("GY");
+	const role = /* @__PURE__ */ ref(DEFAULT_RS_FORWARD_ROLE);
+	let lastRsState = "";
+	let reqSeq = 0;
+	const storeKey = () => `${RS_FORWARD_KEY_PREFIX}${fleet.activeBase || "local"}|${fleet.curSite || ""}`;
+	function loadSelection() {
+		let raw = null;
+		try {
+			raw = localStorage.getItem(storeKey());
+		} catch (_) {
+			raw = null;
+		}
+		if (!raw) {
+			selectedCode.value = "";
+			major.value = "GY";
+			role.value = DEFAULT_RS_FORWARD_ROLE;
+			return;
+		}
+		try {
+			const parsed = JSON.parse(raw);
+			selectedCode.value = typeof parsed.code === "string" ? parsed.code : "";
+			major.value = typeof parsed.major === "string" && VALID_MAJORS.has(parsed.major) ? parsed.major : "GY";
+			role.value = typeof parsed.role === "string" && VALID_ROLES.has(parsed.role) ? parsed.role : DEFAULT_RS_FORWARD_ROLE;
+		} catch (_) {
+			selectedCode.value = "";
+			major.value = "GY";
+			role.value = DEFAULT_RS_FORWARD_ROLE;
+		}
+	}
+	function saveSelection() {
+		try {
+			const payload = {
+				code: selectedCode.value,
+				major: major.value,
+				role: role.value
+			};
+			localStorage.setItem(storeKey(), JSON.stringify(payload));
+		} catch (_) {}
+	}
+	loadSelection();
+	function setSelectedCode(code) {
+		selectedCode.value = code;
+		saveSelection();
+	}
+	function setMajor(next) {
+		major.value = VALID_MAJORS.has(next) ? next : "GY";
+		saveSelection();
+	}
+	function setRole(next) {
+		role.value = VALID_ROLES.has(next) ? next : DEFAULT_RS_FORWARD_ROLE;
+		saveSelection();
+	}
+	const selectedUser = computed$2(() => {
+		const code = selectedCode.value;
+		if (!code) return null;
+		return users.value.find((u) => u.code === code) || null;
+	});
+	async function loadUsers(manual = false) {
+		if (loading.value && !manual) return;
+		if (manual) authBlocked.value = false;
+		const seq = ++reqSeq;
+		loading.value = true;
+		error.value = "";
+		try {
+			const res = await api$1("/v1/rs-server/users", { silentAuth: !manual });
+			if (seq !== reqSeq) return;
+			users.value = Array.isArray(res && res.users) ? res.users : [];
+			source.value = typeof (res && res.source) === "string" ? res.source : "";
+			fallbackReason.value = typeof (res && res.fallbackReason) === "string" ? res.fallbackReason : "";
+			loaded.value = true;
+			unsupported.value = false;
+			authBlocked.value = false;
+			error.value = "";
+		} catch (e) {
+			if (isStale(e) || seq !== reqSeq) return;
+			const err = e;
+			if (err && err.status === 401) {
+				authBlocked.value = true;
+				error.value = "需要访问令牌后才能读取测试人员";
+				return;
+			}
+			if (err && (err.status === 404 || err.status === 501 || err.code === "rs_server_users_unsupported")) {
+				unsupported.value = true;
+				loaded.value = true;
+				error.value = err.message || "当前站点 rs-server 尚未升级，暂不支持读取测试人员";
+				return;
+			}
+			if (err && err.status === 503) {
+				error.value = err.message || "rs-server 未运行或无法连接";
+				return;
+			}
+			error.value = err && err.message || "读取测试人员失败";
+		} finally {
+			if (seq === reqSeq) loading.value = false;
+		}
+	}
+	/** 跟随 /v1/status 变化：rs-server 就绪后自动加载一次人员列表；掉线后恢复就绪允许重拉。 */
+	function syncFromStatus(st) {
+		const rs = (st && st.services || []).find((s) => s.name === "rs_server");
+		if (!rs || rs.enabled === false || rs.state === "disabled") {
+			lastRsState = "disabled";
+			return;
+		}
+		const state = String(rs.state || "");
+		const becameOk = state === "ok" && lastRsState !== "ok";
+		lastRsState = state;
+		if (state === "ok" && !authBlocked.value && (becameOk || !loaded.value && !loading.value && !unsupported.value)) loadUsers(false);
+	}
+	function resolveRsUrl(baseUrl) {
+		return buildRsForwardUrl(baseUrl, selectedUser.value, major.value, role.value);
+	}
+	function resetLoadState() {
+		reqSeq++;
+		loading.value = false;
+		loaded.value = false;
+		error.value = "";
+		unsupported.value = false;
+		authBlocked.value = false;
+		lastRsState = "";
+	}
+	function resetForTarget() {
+		users.value = [];
+		source.value = "";
+		fallbackReason.value = "";
+		resetLoadState();
+		loadSelection();
+	}
+	fleet.onTargetSwitch({ resetForTarget });
+	return {
+		users,
+		source,
+		fallbackReason,
+		loading,
+		loaded,
+		error,
+		unsupported,
+		selectedCode,
+		major,
+		role,
+		selectedUser,
+		setSelectedCode,
+		setMajor,
+		setRole,
+		loadUsers,
+		syncFromStatus,
+		resolveRsUrl,
+		resetLoadState,
+		resetForTarget
+	};
+});
 // src/domain/upgrade.js
 function artifactBuildText(a) {
 	return a && (a.build_id || a.commit) || "--";
@@ -11536,7 +11772,8 @@ var useJobsStore = defineStore("jobs", () => {
 		if (j.kind !== "up" && !(["start", "restart"].includes(j.kind) && svc === "rs_server")) return void 0;
 		const st = status.lastStatus;
 		const rs = (st && st.services || []).find((s) => s.name === "rs_server");
-		const href = rs && rs.enabled !== false && rs.state !== "disabled" ? safeUrl(st.urls && st.urls.rs_server, fleet.origin) : "";
+		const rawHref = rs && rs.enabled !== false && rs.state !== "disabled" ? safeUrl(st.urls && st.urls.rs_server, fleet.origin) : "";
+		const href = rawHref ? useRsForwardStore().resolveRsUrl(rawHref) : "";
 		return href ? {
 			actionLabel: "打开 plant-ui",
 			onAction: () => status.runAct({
@@ -11574,7 +11811,15 @@ var useJobsStore = defineStore("jobs", () => {
 	}
 	function onJobFinished(j) {
 		const mine = myJobs.delete(String(j.id));
-		const st = status.lastStatus;
+		const rawSt = status.lastStatus;
+		const rsHref = rawSt && rawSt.urls && rawSt.urls.rs_server ? useRsForwardStore().resolveRsUrl(rawSt.urls.rs_server) : "";
+		const st = rawSt && rawSt.urls && rsHref && rsHref !== rawSt.urls.rs_server ? {
+			...rawSt,
+			urls: {
+				...rawSt.urls,
+				rs_server: rsHref
+			}
+		} : rawSt;
 		const plantUiNote = settlePlantUiOpen(plantUiPending, j, st, fleet.origin);
 		const label = jobLabel(j), msg = cjkSpace(j.message || "");
 		if (ui.curView === "jobs") {
@@ -13020,11 +13265,14 @@ var useRoomsStore = defineStore("rooms", () => {
 	const peek = () => st;
 	/** 在 plant-ui 房间树里打开（refno 空着就是打开房间树） */
 	function openPlantUiRoom(refno) {
-		const url = plantUiRoomUrl(refno, status.lastStatus, fleet.origin);
-		if (!url) {
+		const rawUrl = plantUiRoomUrl(refno, status.lastStatus, fleet.origin);
+		if (!rawUrl) {
 			ui.toast("plant-ui 服务未就绪，请先启动 rs-server 或后端", "bad");
 			return;
 		}
+		const st = status.lastStatus;
+		const rs = (st && st.services || []).find((s) => s.name === "rs_server");
+		const url = !!(rs && rs.enabled !== false && rs.state === "ok" && st && st.urls && st.urls.rs_server) ? useRsForwardStore().resolveRsUrl(rawUrl) : rawUrl;
 		window.open(url, "_blank", "noopener,noreferrer");
 	}
 	/** 读到的房间配置（GET /v1/config 的 rooms）；老代理不报是 null，设置页那一块藏起来、请求体里不带 */
@@ -13511,6 +13759,7 @@ var useStatusStore = defineStore("status", () => {
 		useJobsStore().noteLastJob(st.last_job);
 		useRoomsStore().syncRoomsView();
 		useUpgradeStore().syncUpgradeModalRunState();
+		useRsForwardStore().syncFromStatus(st);
 	}
 	function restartStatusPoll() {
 		statusEpoch++;
@@ -13608,6 +13857,7 @@ var useStatusStore = defineStore("status", () => {
 		noticeReady = false;
 		needsToken.value = false;
 		conn.value = newConn();
+		useRsForwardStore().resetLoadState();
 	}
 	const errText = (what, e) => actErrText(what, e, fleet.activeBase, fleet.pageHost);
 	/** 发一个写请求：没做成用消息条说明。401 不在这里说：apiClient 已经弹出登录框。返回答复，没做成或目标换了返回 undefined */
@@ -13758,7 +14008,8 @@ var useStatusStore = defineStore("status", () => {
 			ui.toast(`${why}，起好后才能打开`, "warn");
 			return;
 		}
-		const url = serviceWebUrl(s, st, fleet.activeBase, fleet.origin);
+		const rawUrl = serviceWebUrl(s, st, fleet.activeBase, fleet.origin);
+		const url = svc === "rs_server" ? useRsForwardStore().resolveRsUrl(rawUrl) : rawUrl;
 		if (!url) {
 			ui.toast("页面地址无效或不安全", "bad");
 			return;
@@ -15666,6 +15917,14 @@ var useSiteStore = defineStore("site", () => {
 		copySiteFwCommand
 	};
 });
+// src/components/common/selectValue.ts
+function apply(el, value) {
+	if (el.value !== value) el.value = value;
+}
+var vSelectValue = {
+	mounted: (el, binding) => apply(el, binding.value),
+	updated: (el, binding) => apply(el, binding.value)
+};
 // src/components/pops/DriftListPop.vue?vue&type=script&setup=true&lang.ts
 var _hoisted_1$79 = { class: "pop-title" };
 var _hoisted_2$77 = { class: "pop-row-text" };
@@ -15830,19 +16089,40 @@ var _hoisted_21$23 = {
 var _hoisted_22$21 = ["data-job"];
 var _hoisted_23$20 = ["data-tip"];
 var _hoisted_24$19 = { class: "sub-right" };
-var _hoisted_25$18 = [
+var _hoisted_25$18 = {
+	key: 0,
+	id: "rs-forward-bar",
+	class: "rs-forward-bar"
+};
+var _hoisted_26$17 = ["data-tip"];
+var _hoisted_27$15 = ["disabled"];
+var _hoisted_28$14 = ["value"];
+var _hoisted_29$14 = {
+	class: "select-wrap rs-forward-opt-wrap",
+	"data-tip": "rs-server 跳转专业"
+};
+var _hoisted_30$13 = ["disabled"];
+var _hoisted_31$13 = ["value"];
+var _hoisted_32$12 = {
+	class: "select-wrap rs-forward-opt-wrap",
+	"data-tip": "rs-server 跳转角色"
+};
+var _hoisted_33$12 = ["disabled"];
+var _hoisted_34$11 = ["value"];
+var _hoisted_35$9 = ["disabled", "data-tip"];
+var _hoisted_36$9 = [
 	"href",
 	"aria-disabled",
 	"tabindex",
 	"data-tip"
 ];
-var _hoisted_26$17 = [
+var _hoisted_37$7 = [
 	"href",
 	"aria-disabled",
 	"tabindex",
 	"data-tip"
 ];
-var _hoisted_27$15 = [
+var _hoisted_38$7 = [
 	"href",
 	"aria-disabled",
 	"tabindex",
@@ -15856,6 +16136,7 @@ var HeroStatusRow_default = /* @__PURE__ */ defineComponent({
 		const fleet = useFleetStore();
 		const status = useStatusStore();
 		const jobs = useJobsStore();
+		const rsForward = useRsForwardStore();
 		const o = computed$2(() => {
 			if (status.ctx) return status.ctx.o;
 			const cs = status.connNow;
@@ -16076,13 +16357,60 @@ var HeroStatusRow_default = /* @__PURE__ */ defineComponent({
 				beOn: false
 			};
 			const pui = plantUiLinks(st, fleet.origin);
+			const rs = (st.services || []).find((s) => s.name === "rs_server");
+			const viaRs = !!(rs && rs.enabled !== false && rs.state !== "disabled" && safeUrl(st.urls && st.urls.rs_server, fleet.origin));
+			const apiUrl = viaRs && pui.plantUi ? rsForward.resolveRsUrl(pui.plantUi) : pui.plantUi;
+			const apiView = linkView(apiUrl, pui.why);
+			if (viaRs && pui.plantUi && rsForward.selectedUser) apiView.tip = `${apiUrl}\n带入测试人员：${formatRsForwardUserLabel(rsForward.selectedUser)} · ${RS_FORWARD_MAJORS.find((m) => m.value === rsForward.major)?.label || rsForward.major} · ${rsForward.role}`;
 			return {
 				web: linkView(st.urls && st.urls.frontend),
-				api: linkView(pui.plantUi, pui.why),
+				api: apiView,
 				be: linkView(pui.backend),
 				beOn: !!pui.backend
 			};
 		});
+		const rsForwardBar = computed$2(() => {
+			const st = status.lastStatus;
+			if (!status.ctx || !st) return {
+				show: false,
+				rsOk: false,
+				userTip: "",
+				hasUser: false
+			};
+			const rs = (st.services || []).find((s) => s.name === "rs_server");
+			const show = !!(rs && rs.enabled !== false && rs.state !== "disabled" && safeUrl(st.urls && st.urls.rs_server, fleet.origin));
+			if (!show) return {
+				show: false,
+				rsOk: false,
+				userTip: "",
+				hasUser: false
+			};
+			const rsOk = rs.state === "ok";
+			const hasUser = !!rsForward.selectedUser;
+			const parts = [];
+			if (rsForward.error) parts.push(rsForward.error);
+			else if (rsForward.fallbackReason) parts.push(rsForward.fallbackReason);
+			else if (rsForward.source) parts.push(`来源：${rsForward.source === "puhua" ? "普华人员库" : "PDMS USER"}（共 ${rsForward.users.length} 人）`);
+			else if (rsForward.loading) parts.push("正在加载测试人员…");
+			else if (!rsOk) parts.push("rs-server 未就绪，起好后自动拉取人员列表");
+			if (rsForward.selectedUser) parts.push(`跳转携带：${formatRsForwardUserLabel(rsForward.selectedUser)} · ${rsForward.major} · ${rsForward.role}`);
+			else parts.push("选择人员后，点击 plant-ui 或 rs-server 将通过 /forward 带入人员信息");
+			return {
+				show,
+				rsOk,
+				userTip: parts.join("\n"),
+				hasUser
+			};
+		});
+		function onForwardUserChange(e) {
+			rsForward.setSelectedCode(e.target.value);
+		}
+		function onForwardMajorChange(e) {
+			rsForward.setMajor(e.target.value);
+		}
+		function onForwardRoleChange(e) {
+			rsForward.setRole(e.target.value);
+		}
 		return (_ctx, _cache) => {
 			return openBlock(), createElementBlock(Fragment, null, [
 				createBaseVNode("div", _hoisted_1$76, [createBaseVNode("div", _hoisted_2$74, [
@@ -16133,7 +16461,7 @@ var HeroStatusRow_default = /* @__PURE__ */ defineComponent({
 						"aria-disabled": btns.value.web.off ? "true" : void 0,
 						"data-tip": btns.value.web.tip || void 0,
 						onClick: _cache[0] || (_cache[0] = ($event) => unref(status).openFrontend())
-					}, [_cache[9] || (_cache[9] = createTextVNode("打开网页", -1)), createVNode(AppIcon_default, {
+					}, [_cache[10] || (_cache[10] = createTextVNode("打开网页", -1)), createVNode(AppIcon_default, {
 						name: "ext",
 						cls: "sm"
 					})], 8, _hoisted_12$42),
@@ -16146,7 +16474,7 @@ var HeroStatusRow_default = /* @__PURE__ */ defineComponent({
 					}, [createVNode(AppIcon_default, {
 						name: "play",
 						cls: "sm"
-					}), _cache[10] || (_cache[10] = createTextVNode("一键启动", -1))], 10, _hoisted_13$38),
+					}), _cache[11] || (_cache[11] = createTextVNode("一键启动", -1))], 10, _hoisted_13$38),
 					createBaseVNode("button", {
 						id: "btn-down",
 						"aria-disabled": btns.value.down.off ? "true" : void 0,
@@ -16155,7 +16483,7 @@ var HeroStatusRow_default = /* @__PURE__ */ defineComponent({
 					}, [createVNode(AppIcon_default, {
 						name: "square",
 						cls: "sm"
-					}), _cache[11] || (_cache[11] = createTextVNode("全部停止…", -1))], 8, _hoisted_14$36),
+					}), _cache[12] || (_cache[12] = createTextVNode("全部停止…", -1))], 8, _hoisted_14$36),
 					createBaseVNode("button", {
 						id: "btn-doctor",
 						"aria-disabled": btns.value.doctor.off ? "true" : void 0,
@@ -16198,7 +16526,7 @@ var HeroStatusRow_default = /* @__PURE__ */ defineComponent({
 							id: "queue-switch",
 							class: normalizeClass(["switch", { on: queue.value.on }])
 						}, null, 2),
-						_cache[12] || (_cache[12] = createBaseVNode("span", null, "增量同步", -1)),
+						_cache[13] || (_cache[13] = createBaseVNode("span", null, "增量同步", -1)),
 						createBaseVNode("span", _hoisted_20$23, toDisplayString(queue.value.desc), 1)
 					], 8, _hoisted_19$25),
 					createBaseVNode("button", { onClick: _cache[7] || (_cache[7] = ($event) => unref(ui).switchView("dbnums")) }, "生成模型…"),
@@ -16249,6 +16577,56 @@ var HeroStatusRow_default = /* @__PURE__ */ defineComponent({
 						}), createTextVNode("另一个 " + toDisplayString(chips.value.lock.cmd) + " 在跑", 1)], 8, _hoisted_23$20)) : createCommentVNode("", true)
 					])
 				]), createBaseVNode("div", _hoisted_24$19, [
+					rsForwardBar.value.show ? (openBlock(), createElementBlock("div", _hoisted_25$18, [
+						createBaseVNode("div", {
+							class: "select-wrap rs-forward-user-wrap",
+							"data-tip": rsForwardBar.value.userTip || void 0
+						}, [withDirectives((openBlock(), createElementBlock("select", {
+							id: "rs-forward-user",
+							"aria-label": "rs-server 测试人员",
+							disabled: unref(rsForward).loading && !unref(rsForward).users.length,
+							onChange: onForwardUserChange
+						}, [_cache[14] || (_cache[14] = createBaseVNode("option", { value: "" }, "不带人员", -1)), (openBlock(true), createElementBlock(Fragment, null, renderList(unref(rsForward).users, (u) => {
+							return openBlock(), createElementBlock("option", {
+								key: u.code,
+								value: u.code
+							}, toDisplayString(unref(formatRsForwardUserLabel)(u)), 9, _hoisted_28$14);
+						}), 128))], 40, _hoisted_27$15)), [[unref(vSelectValue), unref(rsForward).selectedUser ? unref(rsForward).selectedCode : ""]])], 8, _hoisted_26$17),
+						createBaseVNode("div", _hoisted_29$14, [withDirectives((openBlock(), createElementBlock("select", {
+							id: "rs-forward-major",
+							"aria-label": "rs-server 测试专业",
+							disabled: !rsForwardBar.value.hasUser,
+							onChange: onForwardMajorChange
+						}, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(RS_FORWARD_MAJORS), (m) => {
+							return openBlock(), createElementBlock("option", {
+								key: m.value,
+								value: m.value
+							}, toDisplayString(m.label), 9, _hoisted_31$13);
+						}), 128))], 40, _hoisted_30$13)), [[unref(vSelectValue), unref(rsForward).major]])]),
+						createBaseVNode("div", _hoisted_32$12, [withDirectives((openBlock(), createElementBlock("select", {
+							id: "rs-forward-role",
+							"aria-label": "rs-server 测试角色",
+							disabled: !rsForwardBar.value.hasUser,
+							onChange: onForwardRoleChange
+						}, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(RS_FORWARD_ROLES), (r) => {
+							return openBlock(), createElementBlock("option", {
+								key: r.value,
+								value: r.value
+							}, toDisplayString(r.label), 9, _hoisted_34$11);
+						}), 128))], 40, _hoisted_33$12)), [[unref(vSelectValue), unref(rsForward).role]])]),
+						createBaseVNode("button", {
+							id: "rs-forward-refresh",
+							type: "button",
+							class: "btn-sm ghost icon-only",
+							"aria-label": "刷新 rs-server 测试人员",
+							disabled: unref(rsForward).loading || !rsForwardBar.value.rsOk,
+							"data-tip": rsForwardBar.value.rsOk ? "刷新 rs-server 测试人员" : "rs-server 起好后可刷新人员列表",
+							onClick: _cache[9] || (_cache[9] = ($event) => unref(rsForward).loadUsers(true))
+						}, [createVNode(AppIcon_default, {
+							name: "restart",
+							cls: "sm"
+						})], 8, _hoisted_35$9)
+					])) : createCommentVNode("", true),
 					createBaseVNode("a", {
 						id: "link-web",
 						class: normalizeClass(["ext-link", links.value.web.cls]),
@@ -16258,10 +16636,10 @@ var HeroStatusRow_default = /* @__PURE__ */ defineComponent({
 						"aria-disabled": links.value.web.off,
 						tabindex: links.value.web.tabindex,
 						"data-tip": links.value.web.tip
-					}, [_cache[13] || (_cache[13] = createTextVNode("plant3d-web", -1)), createVNode(AppIcon_default, {
+					}, [_cache[15] || (_cache[15] = createTextVNode("plant3d-web", -1)), createVNode(AppIcon_default, {
 						name: "ext",
 						cls: "sm"
-					})], 10, _hoisted_25$18),
+					})], 10, _hoisted_36$9),
 					createBaseVNode("a", {
 						id: "link-api",
 						class: normalizeClass(["ext-link", links.value.api.cls]),
@@ -16271,10 +16649,10 @@ var HeroStatusRow_default = /* @__PURE__ */ defineComponent({
 						"aria-disabled": links.value.api.off,
 						tabindex: links.value.api.tabindex,
 						"data-tip": links.value.api.tip
-					}, [_cache[14] || (_cache[14] = createTextVNode("plant-ui", -1)), createVNode(AppIcon_default, {
+					}, [_cache[16] || (_cache[16] = createTextVNode("plant-ui", -1)), createVNode(AppIcon_default, {
 						name: "ext",
 						cls: "sm"
-					})], 10, _hoisted_26$17),
+					})], 10, _hoisted_37$7),
 					createBaseVNode("a", {
 						id: "link-be",
 						class: normalizeClass(["ext-link", [links.value.be.cls, { hidden: !links.value.beOn }]]),
@@ -16284,10 +16662,10 @@ var HeroStatusRow_default = /* @__PURE__ */ defineComponent({
 						"aria-disabled": links.value.be.off,
 						tabindex: links.value.be.tabindex,
 						"data-tip": links.value.be.tip
-					}, [_cache[15] || (_cache[15] = createTextVNode("后端界面", -1)), createVNode(AppIcon_default, {
+					}, [_cache[17] || (_cache[17] = createTextVNode("后端界面", -1)), createVNode(AppIcon_default, {
 						name: "ext",
 						cls: "sm"
-					})], 10, _hoisted_27$15)
+					})], 10, _hoisted_38$7)
 				])])
 			], 64);
 		};
@@ -16351,14 +16729,6 @@ var JobBanner_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// src/components/common/selectValue.ts
-function apply(el, value) {
-	if (el.value !== value) el.value = value;
-}
-var vSelectValue = {
-	mounted: (el, binding) => apply(el, binding.value),
-	updated: (el, binding) => apply(el, binding.value)
-};
 // src/domain/collabPlan.js
 function collabIdOk(raw) {
 	return /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(String(raw == null ? "" : raw).trim());
@@ -31108,7 +31478,7 @@ var DbResultPane_default = /* @__PURE__ */ defineComponent({
 		};
 	}
 });
-// node_modules/@marijn/find-cluster-break/src/index.js
+// ../../../../../../tools/deploy-dash/web-vue/node_modules/@marijn/find-cluster-break/src/index.js
 var rangeFrom = [];
 var rangeTo = [];
 (() => {
@@ -31178,7 +31548,7 @@ function surrogateHigh$1(ch) {
 function codePointSize$1(code) {
 	return code < 65536 ? 1 : 2;
 }
-// node_modules/@codemirror/state/dist/index.js
+// ../../../../../../tools/deploy-dash/web-vue/node_modules/@codemirror/state/dist/index.js
 /**
 The data structure for documents. @nonabstract
 */
@@ -34591,7 +34961,7 @@ function findColumn(string, col, tabSize, strict) {
 	}
 	return strict === true ? -1 : string.length;
 }
-// node_modules/style-mod/src/style-mod.js
+// ../../../../../../tools/deploy-dash/web-vue/node_modules/style-mod/src/style-mod.js
 var C = "ͼ";
 var COUNT = typeof Symbol == "undefined" ? "__ͼ" : Symbol.for(C);
 var SET = typeof Symbol == "undefined" ? "__styleSet" + Math.floor(Math.random() * 1e8) : Symbol("styleSet");
@@ -34708,7 +35078,7 @@ var StyleSet = class {
 		if (this.styleTag && this.styleTag.getAttribute("nonce") != nonce) this.styleTag.setAttribute("nonce", nonce);
 	}
 };
-// node_modules/w3c-keyname/index.js
+// ../../../../../../tools/deploy-dash/web-vue/node_modules/w3c-keyname/index.js
 var base = {
 	8: "Backspace",
 	9: "Tab",
@@ -34808,7 +35178,7 @@ function keyName(event) {
 	if (name == "Down") name = "ArrowDown";
 	return name;
 }
-// node_modules/crelt/index.js
+// ../../../../../../tools/deploy-dash/web-vue/node_modules/crelt/index.js
 function crelt() {
 	var elt = arguments[0];
 	if (typeof elt == "string") elt = document.createElement(elt);
@@ -34830,7 +35200,7 @@ function add$1(elt, child) {
 	else if (Array.isArray(child)) for (var i = 0; i < child.length; i++) add$1(elt, child[i]);
 	else throw new RangeError("Unsupported child node: " + child);
 }
-// node_modules/@codemirror/view/dist/index.js
+// ../../../../../../tools/deploy-dash/web-vue/node_modules/@codemirror/view/dist/index.js
 var nav = typeof navigator != "undefined" ? navigator : {
 	userAgent: "",
 	vendor: "",
@@ -44104,7 +44474,7 @@ line](https://codemirror.net/6/docs/ref/#view.highlightActiveLine).
 function highlightActiveLineGutter() {
 	return activeLineGutterHighlighter;
 }
-// node_modules/@lezer/common/dist/index.js
+// ../../../../../../tools/deploy-dash/web-vue/node_modules/@lezer/common/dist/index.js
 /**
 The default maximum length of a `TreeBuffer` node.
 */
@@ -45638,7 +46008,7 @@ var StringInput = class {
 	}
 };
 new NodeProp({ perNode: true });
-// node_modules/@lezer/highlight/dist/index.js
+// ../../../../../../tools/deploy-dash/web-vue/node_modules/@lezer/highlight/dist/index.js
 var nextTagID = 0;
 /**
 Highlighting tags are markers that denote a highlighting category.
@@ -46510,7 +46880,7 @@ tagHighlighter([
 		class: "tok-punctuation"
 	}
 ]);
-// node_modules/@codemirror/language/dist/index.js
+// ../../../../../../tools/deploy-dash/web-vue/node_modules/@codemirror/language/dist/index.js
 var _a;
 /**
 Node prop stored in a parser's top syntax node to provide the
@@ -47737,7 +48107,7 @@ function createTokenType(extra, tagStr) {
 	return type.id;
 }
 Direction.RTL, Direction.LTR;
-// node_modules/@codemirror/autocomplete/dist/index.js
+// ../../../../../../tools/deploy-dash/web-vue/node_modules/@codemirror/autocomplete/dist/index.js
 /**
 An instance of this is passed to completion source functions.
 */
@@ -49215,7 +49585,7 @@ var completionKeymap = [
 	}
 ];
 var completionKeymapExt = /*@__PURE__*/ Prec.highest(/*@__PURE__*/ keymap.computeN([completionConfig], (state) => state.facet(completionConfig).defaultKeymap ? [completionKeymap] : []));
-// node_modules/@codemirror/commands/dist/index.js
+// ../../../../../../tools/deploy-dash/web-vue/node_modules/@codemirror/commands/dist/index.js
 /**
 Comment or uncomment the current selection. Will use line comments
 if available, otherwise falling back to block comments.
@@ -50938,7 +51308,7 @@ var indentWithTab = {
 	run: indentMore,
 	shift: indentLess
 };
-// node_modules/@codemirror/search/dist/index.js
+// ../../../../../../tools/deploy-dash/web-vue/node_modules/@codemirror/search/dist/index.js
 var basicNormalize = typeof String.prototype.normalize == "function" ? (x) => x.normalize("NFKD") : (x) => x;
 /**
 A search cursor provides an iterator over text matches in a
@@ -52086,7 +52456,7 @@ var searchExtensions = [
 	/*@__PURE__*/ Prec.low(searchHighlighter),
 	baseTheme
 ];
-// node_modules/@lezer/lr/dist/index.js
+// ../../../../../../tools/deploy-dash/web-vue/node_modules/@lezer/lr/dist/index.js
 /**
 A parse stack. These are used internally by the parser to track
 parsing progress. They also provide some properties and methods
@@ -53563,7 +53933,7 @@ function getSpecializer(spec) {
 	}
 	return spec.get;
 }
-// node_modules/@surrealdb/lezer/dist/index.js
+// ../../../../../../tools/deploy-dash/web-vue/node_modules/@surrealdb/lezer/dist/index.js
 var objectOpen = 1;
 var Version = 2;
 var rangeOp = 3;
@@ -59151,6 +59521,7 @@ var ServiceRow_default = /* @__PURE__ */ defineComponent({
 		const fleet = useFleetStore();
 		const status = useStatusStore();
 		const log = useLogStore();
+		const rsForward = useRsForwardStore();
 		const r = computed$2(() => {
 			const s = props.s, c = props.ctx, st = status.lastStatus;
 			const name = s.name, title = s.title || s.name;
@@ -59160,8 +59531,9 @@ var ServiceRow_default = /* @__PURE__ */ defineComponent({
 			const busyWord = svcBusyWord(s, c.job);
 			const port = s.port ? "端口 " + s.port : "";
 			const pid = enabled ? proc ? "PID " + s.pid : "PID —" : "";
-			const rsOpenUrl = name === "rs_server" && enabled && s.state === "ok" ? serviceWebUrl(s, st, fleet.activeBase, fleet.origin) : "";
-			const ttlTip = name === "rs_server" ? rsOpenUrl ? `打开 rs-plant（${rsOpenUrl}）` : enabled ? `${rsServerDownReason(s)}，点击看日志` : `看 ${title} 的日志` : `看 ${title} 的日志`;
+			const rawRsOpenUrl = name === "rs_server" && enabled && s.state === "ok" ? serviceWebUrl(s, st, fleet.activeBase, fleet.origin) : "";
+			const rsOpenUrl = rawRsOpenUrl ? rsForward.resolveRsUrl(rawRsOpenUrl) : "";
+			const ttlTip = name === "rs_server" ? rsOpenUrl ? rsForward.selectedUser ? `打开 rs-plant（${formatRsForwardUserLabel(rsForward.selectedUser)} · ${rsForward.major} · ${rsForward.role}）` : `打开 rs-plant（${rsOpenUrl}）` : enabled ? `${rsServerDownReason(s)}，点击看日志` : `看 ${title} 的日志` : `看 ${title} 的日志`;
 			const tipParts = [];
 			if (s.checked) tipParts.push("查的是：" + s.checked);
 			if (s.reason) tipParts.push("结果：" + s.reason);
@@ -62487,6 +62859,11 @@ html.dark{--db-kw:#c4b5fd;--db-str:#86efac;--db-num:#fcd34d;--db-rec:#7dd3fc;--d
 .mr-stat-row{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}
 .mr-inline-check{display:inline-flex;align-items:center;gap:6px;height:28px;font-size:12px;cursor:pointer}
 .mr-actions{display:inline-flex;gap:4px;white-space:nowrap}
+/* rs-server 测试人员跳转条（放在 .sub-right 外链旁） */
+.rs-forward-bar{display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap}
+.rs-forward-bar select{height:24px;font-size:11px;padding-top:2px;padding-bottom:2px}
+.rs-forward-user-wrap{width:144px}
+.rs-forward-opt-wrap{width:76px}
 /* 增量任务页的两档切换与「按名称」一档（ADR-098）：手写，不从旧分片生成 */
 #q-mode{margin-left:auto;align-self:center}
 .qn-cols{display:grid;grid-template-columns:300px minmax(0,1fr);gap:12px;align-items:start}

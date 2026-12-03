@@ -19,3 +19,8 @@
 .mr-stat-row{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}
 .mr-inline-check{display:inline-flex;align-items:center;gap:6px;height:28px;font-size:12px;cursor:pointer}
 .mr-actions{display:inline-flex;gap:4px;white-space:nowrap}
+/* rs-server 测试人员跳转条（放在 .sub-right 外链旁） */
+.rs-forward-bar{display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap}
+.rs-forward-bar select{height:24px;font-size:11px;padding-top:2px;padding-bottom:2px}
+.rs-forward-user-wrap{width:144px}
+.rs-forward-opt-wrap{width:76px}

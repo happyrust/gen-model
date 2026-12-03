@@ -22,6 +22,7 @@ mod logs;
 mod meta_rules;
 mod misc;
 mod release_order;
+mod rs_forward;
 mod sites;
 mod status;
 mod upgrade;
@@ -35,6 +36,7 @@ pub use logs::*;
 pub use meta_rules::*;
 pub use misc::*;
 pub use release_order::*;
+pub use rs_forward::*;
 pub use sites::*;
 pub use status::*;
 pub use upgrade::*;
@@ -159,6 +161,8 @@ pub mod paths {
     pub const META_RULES_STATE: &str = "/v1/meta-rules/state";
     pub const META_RULES_SETS: &str = "/v1/meta-rules/sets";
     pub const META_RULES_BINDING: &str = "/v1/meta-rules/binding";
+    /// `rs-server` `/forward` 测试人员清单（站点作用域 `/v1/rs-server/users` 或 `/v1/sites/<名字>/rs-server/users`）；免令牌模式下也要令牌。
+    pub const RS_SERVER_USERS: &str = "/v1/rs-server/users";
 }
 
 /// 每个端点的样例 JSON（`tests\fixtures\*.json` 的原文）。两端的单测引用这些常量，不写相对路径。

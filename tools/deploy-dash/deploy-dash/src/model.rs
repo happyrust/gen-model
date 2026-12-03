@@ -2,6 +2,61 @@
 //! DASHBOARD-DESIGN 第 14 节取名；真实现解析 JSON 时填同样的结构。
 use std::time::{Duration, Instant, SystemTime};
 
+#[path = "../../deploy-dash-proto/src/rs_forward_url.rs"]
+mod rs_forward_url;
+
+#[cfg_attr(not(feature = "gui"), allow(unused_imports))]
+pub use rs_forward_url::{RS_FORWARD_MAJORS, RS_FORWARD_ROLES, build_rs_forward_url_parts};
+
+/// `rs-server` `/forward` 测试人员条目。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RsForwardUser {
+    pub code: String,
+    pub name: String,
+    pub forward_key: String,
+}
+
+impl RsForwardUser {
+    pub fn display_label(&self) -> String {
+        let name = self.name.trim();
+        if !name.is_empty() && name != self.code {
+            format!("{name} ({})", self.code)
+        } else {
+            self.code.clone()
+        }
+    }
+}
+
+/// 读取 `/forward` 测试人员清单的结果。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RsForwardUsersRead {
+    /// `"idle"` | `"ok"` | `"unsupported"` | `"error"`
+    pub state: String,
+    pub source: String,
+    pub users: Vec<RsForwardUser>,
+    pub reason: String,
+}
+
+impl RsForwardUsersRead {
+    pub fn ok(source: impl Into<String>, users: Vec<RsForwardUser>, reason: impl Into<String>) -> Self {
+        Self { state: "ok".into(), source: source.into(), users, reason: reason.into() }
+    }
+
+    pub fn unavailable(state: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self { state: state.into(), source: String::new(), users: Vec::new(), reason: reason.into() }
+    }
+}
+
+/// 将 `rs-server` 地址改写为 `/forward?token=...`；未选人员或人员无效时原样返回。
+pub fn build_rs_forward_url(base_url: &str, user: Option<&RsForwardUser>, major: &str, role: &str) -> String {
+    build_rs_forward_url_parts(
+        base_url,
+        user.map(|u| (u.code.as_str(), u.forward_key.as_str())),
+        major,
+        role,
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Svc {
     Database,

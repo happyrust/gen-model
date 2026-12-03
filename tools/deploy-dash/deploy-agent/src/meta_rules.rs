@@ -222,11 +222,11 @@ fn audit_args(route: &MatchedRoute<'_>, req: &Request) -> Value {
     Value::Object(map)
 }
 
-fn err(status: u16, c: &str, message: impl Into<String>) -> Response {
+pub(crate) fn err(status: u16, c: &str, message: impl Into<String>) -> Response {
     Response::json(status, proto::encode(&ErrorBody { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), error: c.into(), message: message.into(), busy_job_id: None }))
 }
 
-fn rs_offline(port: u16, detail: impl Into<String>) -> Response {
+pub(crate) fn rs_offline(port: u16, detail: impl Into<String>) -> Response {
     let detail = detail.into();
     let msg = if port > 0 {
         format!("rs-server 未运行或无法连接 (127.0.0.1:{port})：{detail}")
@@ -251,20 +251,20 @@ fn sanitize_header_value(raw: &str, max_len: usize) -> String {
     raw.chars().filter(|c| !c.is_control()).take(max_len).collect::<String>().trim().to_string()
 }
 
-fn operator_from_req(req: &Request) -> String {
+pub(crate) fn operator_from_req(req: &Request) -> String {
     let raw = req.header(proto::HEADER_CLIENT).unwrap_or("web-dashboard");
     let clean = sanitize_header_value(raw, 128);
     if clean.is_empty() { "web-dashboard".to_string() } else { clean }
 }
 
-fn read_rs_rules_token(site_root: &Path) -> Option<String> {
+pub(crate) fn read_rs_rules_token(site_root: &Path) -> Option<String> {
     let path = site_root.join("run").join("gui").join("rs_rules.token");
     let text = std::fs::read_to_string(path).ok()?;
     let clean = sanitize_header_value(&text, 256);
     (!clean.is_empty()).then_some(clean)
 }
 
-fn rs_server_port(site: &Site) -> Result<u16, Response> {
+pub(crate) fn rs_server_port(site: &Site) -> Result<u16, Response> {
     if let Some(stack) = site.stack() {
         if let Some(svc) = stack.services.iter().find(|s| s.svc == SvcName::RsServer) {
             if !svc.enabled {
