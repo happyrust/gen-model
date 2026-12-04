@@ -297,7 +297,7 @@ describe('顶栏：服务器下拉框、页签、深浅色、站点名', () => {
     const first = active();
     await w.find('[data-view=jobs]').trigger('click');
     expect([first, active(), ui.curView, w.findAll('#view-tabs .seg-btn').map((b) => b.attributes('data-view')).join(), w.find('#tab-collab').classes().includes('hidden')].join(' | '))
-      .toBe('overview:page | jobs:page | jobs | overview,queue,dbnums,rooms,project,collab,data,meta-rules,config,jobs | true');
+      .toBe('overview:page | jobs:page | jobs | overview,queue,dbnums,rooms,project,collab,data,meta-rules,rule-check,config,jobs | true');
   });
   it('深浅色：点一下切深色（html 带 dark 类、记进浏览器、图标和提示换掉），再点切回来', async () => {
     const { w } = show(TopHeader);

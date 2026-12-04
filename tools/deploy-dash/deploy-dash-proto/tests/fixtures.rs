@@ -21,7 +21,7 @@ fn round_trip<T: DeserializeOwned + Serialize>(name: &str) -> T {
 }
 
 /// 端点 → 夹具。新增端点时在这里加一行，`every_fixture_is_covered` 会盯着。
-const COVERED: [&str; 64] = [
+const COVERED: [&str; 65] = [
     "ping.json",
     "info.json",
     "status.json",
@@ -93,6 +93,8 @@ const COVERED: [&str; 64] = [
     "project-elements.json",
     // 名称口径（gen-model ADR-098）
     "name-diff.json",
+    // 规范校验只读监控
+    "rule-check-overview.json",
 ];
 
 #[test]
@@ -163,6 +165,7 @@ fn fixture_constants_match_the_files() {
         ("project-meta.json", f::PROJECT_META),
         ("project-elements.json", f::PROJECT_ELEMENTS),
         ("name-diff.json", f::NAME_DIFF),
+        ("rule-check-overview.json", f::RULE_CHECK_OVERVIEW),
     ];
     assert_eq!(pairs.len(), COVERED.len());
     for (name, text) in pairs {
@@ -1071,5 +1074,19 @@ fn collab_and_broker_names_and_fixtures() {
     assert!(!shown.contains(&account.password) && shown.contains("password: \"***\""), "{shown}");
     let del: DeleteBrokerAccountRequest = round_trip("broker-account-delete.json");
     assert_eq!(del.group_id, "scb-main");
+}
+
+/// 规范校验只读监控（`GET /v1/rule-check/overview`）：样例往返，未知引擎/状态枚举走 `Unknown` 兜底。
+#[test]
+fn rule_check_overview() {
+    let ov: RuleCheckOverviewReply = round_trip("rule-check-overview.json");
+    assert_eq!((ov.ready_engines, ov.total_engines, ov.total_rules), (4, 4, 8));
+    assert_eq!(ov.rules.len(), 8);
+    assert_eq!(ov.config.state, RuleCheckConfigState::Loaded);
+
+    let odd: RuleCheckOverviewReply = decode(r#"{"schema":1,"engines":[{"engine":"future_eng","state":"future_st"}],"config":{"state":"future_cfg"}}"#).unwrap();
+    assert_eq!(odd.engines[0].engine, RuleCheckEngineKind::Unknown);
+    assert_eq!(odd.engines[0].state, RuleCheckEngineState::Unknown);
+    assert_eq!(odd.config.state, RuleCheckConfigState::Unknown);
 }
 

@@ -1,0 +1,201 @@
+{
+  "schema": 1,
+  "agent_version": "0.1.10",
+  "at": "2026-12-02T10:00:00Z",
+  "backend_enabled": true,
+  "backend_port": 8022,
+  "backend_reachable": true,
+  "total_rules": 8,
+  "ready_engines": 4,
+  "total_engines": 4,
+  "engines": [
+    {
+      "engine": "spatial",
+      "label": "空间净距",
+      "endpoint": "/api/v1/rule-check/rules",
+      "state": "ok",
+      "rule_count": 3,
+      "http_status": 200,
+      "error": null
+    },
+    {
+      "engine": "bran",
+      "label": "BRAN 拓扑",
+      "endpoint": "/api/v1/rule-check/bran/rules",
+      "state": "ok",
+      "rule_count": 2,
+      "http_status": 200,
+      "error": null
+    },
+    {
+      "engine": "rooms",
+      "label": "房间语义",
+      "endpoint": "/api/v1/rule-check/rooms/rules",
+      "state": "ok",
+      "rule_count": 2,
+      "http_status": 200,
+      "error": null
+    },
+    {
+      "engine": "attrs",
+      "label": "属性与火灾分区",
+      "endpoint": "/api/v1/rule-check/attrs/rules",
+      "state": "ok",
+      "rule_count": 1,
+      "http_status": 200,
+      "error": null
+    }
+  ],
+  "rules": [
+    {
+      "engine": "spatial",
+      "id": "layout-001",
+      "issue": 178,
+      "discipline": "布置",
+      "title": "管道与墙、柱、梁、下方楼板顶净距",
+      "requirement": "≥100mm",
+      "unit": "mm",
+      "threshold_mm": 100.0,
+      "precise_refinable": true,
+      "relation": {
+        "kind": "related",
+        "peer_id": "hyd-001-2",
+        "is_secondary": false,
+        "note": "对应水工 hyd-001-2（水工项另计隔热层外扩且按 >100 mm 严判；本条按 ≥100 mm 判）"
+      }
+    },
+    {
+      "engine": "spatial",
+      "id": "layout-022",
+      "issue": 192,
+      "discipline": "布置",
+      "title": "双金属温度计（编号 LT）管座上方最小安装空间",
+      "requirement": "≥插入深度L1+67mm+表头(按100mm) mm",
+      "unit": "mm",
+      "threshold_mm": 167.0,
+      "precise_refinable": true,
+      "relation": {
+        "kind": "exact",
+        "peer_id": "layout-023",
+        "is_secondary": false,
+        "note": "与 layout-023 执行器口径完全等价"
+      }
+    },
+    {
+      "engine": "spatial",
+      "id": "hvac-004",
+      "issue": 290,
+      "discipline": "通风",
+      "title": "风阀（TYPE:DAMP）执行机构净空净距",
+      "requirement": "≥100 mm",
+      "unit": "mm",
+      "threshold_mm": 100.0,
+      "precise_refinable": true,
+      "relation": null
+    },
+    {
+      "engine": "bran",
+      "id": "hyd-007",
+      "issue": 320,
+      "discipline": "水工",
+      "title": "相邻弯管间直管段最小距离（按管道外径）",
+      "requirement": "按外径对照表 mm",
+      "unit": "mm",
+      "threshold_mm": null,
+      "precise_refinable": null,
+      "relation": null
+    },
+    {
+      "engine": "bran",
+      "id": "inst-024",
+      "issue": 222,
+      "discipline": "仪控",
+      "title": "根阀与传感器间仪表管线最小坡度",
+      "requirement": "≥2%（忽略“几”字形最后下行段）",
+      "unit": "%",
+      "threshold_mm": null,
+      "precise_refinable": null,
+      "relation": null
+    },
+    {
+      "engine": "rooms",
+      "id": "elec-b22",
+      "issue": 250,
+      "discipline": "电气",
+      "title": "同房间机柜面对面布置：柜前操作通道",
+      "requirement": "≥2300 mm（有柱 ≥2100 mm）",
+      "unit": "mm",
+      "threshold_mm": null,
+      "precise_refinable": null,
+      "relation": null
+    },
+    {
+      "engine": "rooms",
+      "id": "elec-033",
+      "issue": 274,
+      "discipline": "电气",
+      "title": "配电室内不应有与其无关的管道和线路通过",
+      "requirement": "零通过（非电非通风全报；HAVC 无 TR*/VES-HAVC 无 VAF 判无关）",
+      "unit": "mm",
+      "threshold_mm": null,
+      "precise_refinable": null,
+      "relation": null
+    },
+    {
+      "engine": "attrs",
+      "id": "elec-042",
+      "issue": 282,
+      "discipline": "电气",
+      "title": "扩散性火灾分区判定与标注",
+      "requirement": "满足参数阈值组合即判为扩散性火灾分区（红色高亮）",
+      "unit": "mm",
+      "threshold_mm": null,
+      "precise_refinable": null,
+      "relation": null
+    }
+  ],
+  "config": {
+    "state": "loaded",
+    "explicit": false,
+    "active_path": "work/backend/rule_check.toml",
+    "backend_supports_config": true,
+    "candidates": [
+      {
+        "source": "dirname(DB_OPTION_FILE)",
+        "path": "work/backend/rule_check.toml",
+        "exists": true,
+        "active": true
+      },
+      {
+        "source": "backend_resource",
+        "path": "work/backend/resource/rule_check.toml",
+        "exists": false,
+        "active": false
+      }
+    ],
+    "sections": ["rooms", "scope_naming"],
+    "warning": null,
+    "rooms_configured": true,
+    "rooms_summary": {
+      "electrical_room_numbers": ["R512", "1N0304"],
+      "electrical_room_keywords": ["配电室", "ELEC"],
+      "cabinet_name_suffixes": ["RD", "DL", "TB"],
+      "battery_name_keywords": ["BT"],
+      "transformer_name_suffixes": ["TR"],
+      "cabinet_row_gap_max_mm": 200.0,
+      "cabinet_row_depth_tol_mm": 400.0,
+      "exit_min_spacing_mm": 6000.0,
+      "exit_2_room_len_mm": 7000.0,
+      "exit_3_room_len_mm": 60000.0,
+      "door_search_margin_mm": 500.0
+    },
+    "scope_naming_configured": true,
+    "scope_naming_summary": {
+      "instrument_site_keywords": ["INSTHB", "INST"],
+      "instrument_tubing_zone_keywords": ["ITUB", "YK-TUBE"],
+      "instrument_device_zone_keywords": ["INST", "仪表"],
+      "electrical_site_keywords": ["ELECHB", "ELEC"],
+      "small_box_zone_keywords": ["YK", "JBOX"]
+    }
+  }
+}

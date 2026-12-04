@@ -1,5 +1,6 @@
 // 启动顺序与全页循环，接替旧分片 i-init.js 的 startLoops() 和文件末尾那几行启动语句，以及 c1-core.js saveToken() 里登录成功以后的那一段。
 // 地址栏里的 #token= 和 #import= 不在这里取：fleetStore 一创建就取走了，排在第一个请求之前。
+import { watch } from 'vue';
 import { useCollabStore } from './collabStore';
 import { useConfigStore } from './configStore';
 import { useDataStore } from './dataStore';
@@ -12,6 +13,7 @@ import { useMetaRulesStore } from './metaRulesStore';
 import { useNameDiffStore } from './nameDiffStore';
 import { useProjectStore } from './projectStore';
 import { useRoomsStore } from './roomsStore';
+import { backendRuleCheckRefreshKey, useRuleCheckStore } from './ruleCheckStore';
 import { useStatusStore } from './statusStore';
 import { useUiStore } from './uiStore';
 import { useUpgradeStore } from './upgradeStore';
@@ -74,6 +76,7 @@ export function bootApp(): void {
   const project = useProjectStore();
   const names = useNameDiffStore();
   const hex = useHexStore();
+  const ruleCheck = useRuleCheckStore();
 
   // 切换目标时各 store 要做的事，顺序照旧实现的 switchTargetServer()：
   // 先存好旧目标的历史；清状态、日志、版本、「自己下的任务」和任务盯守；然后重起状态轮询、让代理马上检查一遍，
@@ -89,6 +92,7 @@ export function bootApp(): void {
   fleet.onTargetSwitch({ resetForTarget: data.resetForTarget });
   fleet.onTargetSwitch({ resetForTarget: metaRules.resetForTarget });
   fleet.onTargetSwitch({ resetForTarget: hex.resetForTarget });
+  fleet.onTargetSwitch({ resetForTarget: ruleCheck.resetForTarget });
   fleet.onTargetSwitch({ afterSwitch: () => { void fleet.loadAgentInfo(); } });
   fleet.onTargetSwitch({ afterSwitch: config.afterSwitch });
   fleet.onTargetSwitch({ afterSwitch: upgrade.afterSwitch });
@@ -113,6 +117,7 @@ export function bootApp(): void {
       void config.loadConfig();
       void upgrade.loadServiceVersions(true);
       if (ui.isModalOpen('binary-hex-modal') && hex.needLogin) hex.jumpAuto();
+      if (fleet.agentInfo !== null && ruleCheck.supported) ruleCheck.refresh();
     }
   });
 
@@ -124,8 +129,12 @@ export function bootApp(): void {
   ui.onEnterView('config', () => { void config.loadConfig(); });
   ui.onEnterView('data', data.enter);
   ui.onEnterView('meta-rules', metaRules.enter);
+  ui.onEnterView('rule-check', ruleCheck.enter);
   ui.onGotoConfigGroup(config.gotoConfigGroup);
-  ui.onEnterView('overview', log.onEnterOverview);
+  ui.onEnterView('overview', () => {
+    log.onEnterOverview();
+    ruleCheck.enter();
+  });
 
   ui.installGlobalListeners();
 
@@ -154,7 +163,42 @@ export function bootApp(): void {
   status.histLoad();
   void fleet.probeAll();
   startLoops();
+  bindRuleCheckWatchers();
   openPendingImport();
+}
+
+/** 绑定规范校验概览的首次加载与后端状态变化自动刷新监听，返回卸载清理函数。 */
+export function bindRuleCheckWatchers(): () => void {
+  const ui = useUiStore();
+  const fleet = useFleetStore();
+  const status = useStatusStore();
+  const ruleCheck = useRuleCheckStore();
+  const stopInitial = watch(
+    [() => fleet.agentInfo, () => Boolean(status.lastStatus)],
+    ([info, hasStatus]) => {
+      if (!info) return;
+      if (!ruleCheck.supported) {
+        ruleCheck.resetForTarget();
+        return;
+      }
+      if (hasStatus && !ruleCheck.overview && !ruleCheck.loading && !ruleCheck.err && (ui.curView === 'overview' || ui.curView === 'rule-check')) {
+        ruleCheck.enter();
+      }
+    }
+  );
+  const stopTransition = watch(
+    () => backendRuleCheckRefreshKey(status.lastStatus),
+    (nextState, prevState) => {
+      if (!prevState || !nextState || nextState === prevState) return;
+      if (fleet.agentInfo !== null && ruleCheck.supported && (ui.curView === 'overview' || ui.curView === 'rule-check')) {
+        ruleCheck.refresh();
+      }
+    }
+  );
+  return () => {
+    stopInitial();
+    stopTransition();
+  };
 }
 
 // 地址栏带着 #import= 打开：分享内容已经取走并从地址栏擦掉，这里打开导入弹窗让人核对

@@ -3707,6 +3707,40 @@ A 时不存在 → `kind: "created"`；B 时不存在 → `"deleted"`；两头�
   （部署面板「按名称」的缺省视图）在那之前会看到「修改，换号」。改法：算「已经不在的旧单元」时，把旧位号在应用水位上仍由一个有真实名字的
   同类型单元占着的记录排除，并在那个单元的汇总上单列出来。
 
+### 4.18 `/api/v1/rule-check/*` — 三维模型规范校验（#174）
+
+面向五专业（布置 / 水工 / 仪控 / 通风 / 电气）共 **143 条**内置规则的四引擎只读校验接口。所有端点接受可选身份参数（`project` / `mdb` / `namespace`），refno 入参兼容 `a/b` 与 `a_b` 两种写法，违规明细默认按严重度（最差裕量 / 最小实测距）升序排列，单条规则默认最多返回前 `MAX_VIOLATIONS_PER_RULE = 500` 条（超出置 `truncated: true`，`violation_total` 恒为未截断真实总数）。
+
+#### 4.18.1 空间净距引擎（82 条）
+
+- `GET /api/v1/rule-check/rules`：返回 `RuleCatalogRow[]`（`id, issue, discipline, title, requirement, threshold_mm, unit, precise_refinable, relation?`）。其中 `relation: { kind: "exact" | "related", peer_id, is_secondary, note }` 标识跨条目完全等价对（如 `layout-022` ↔ `layout-023`）或相近互补对（如 `layout-001` ↔ `hyd-001-2`）。
+- `GET /api/v1/rule-check/run`：
+  - 查询参数：
+    - `rules`（可选，逗号分隔规则 id）：缺省跑全部 82 条；未知 id 记入 `warnings`。
+    - `scope`（可选，逗号分隔 `SITE` / `ZONE` refno）：只将源物项集收窄到指定 `SITE` / `ZONE` 子树内，**目标物项集保持全项目全量**，确保跨区紧邻物项不漏检。
+    - `precise=1`（可选，默认关闭）：对 `precise_refinable = true` 的最小净距类规则先以 AABB 粗筛候选对，再按无序规范对归并、加载 `.mesh` 三角网格求取精确外表面距（扣除两侧 `INSU` / `ISPE` 保温层外扩厚度）。
+  - 精确复核上限与统计闭合契约：
+    - 单次请求最多精算 `MAX_PRECISE_PAIRS = 300,000` 个无序规范候选对（按最小 AABB 实测距紧邻优先排序）。
+    - 顶层返回 `precise: bool`、`precise_status?: "full" | "partial" | "failed"`、`precise_pairs_total`、`precise_pairs_capped`、`scope_applied?: string[]`。
+    - 每条可精算规则的 `precise` 统计块恒满足零误差闭合恒等式：**`aabb_findings === cleared + dedup_merged + kept`**（其中 `dedup_merged` 为互检规则双向对折算合并数，`capped` 为超上限保留估算的候选数，`unavailable` 为缺网格保留估算的候选数）。
+
+#### 4.18.2 BRAN 拓扑引擎（19 条）
+
+- `GET /api/v1/rule-check/bran/rules`：返回 `BranRuleCatalogRow[]`。
+- `GET /api/v1/rule-check/bran/run?refno=<bran>[&rules=...][&respect_scope=1]`：对单根管道或风管 `BRAN` 建链并校验直管段、焊缝间距、坡度、支架跨距与风管接口/末端封堵。点名 `rules` 时默认跳过仪表管适用范围门控以便单测/定向排查；前端按专业筛选目录触发时传 `respect_scope=1` 保留仪表管范围判定。
+- `GET /api/v1/rule-check/bran/run-all[?rules=...][&scope=...][&respect_scope=1]`：遍历全项目（或 `scope` 指定 `SITE` / `ZONE` 下）全部 `BRAN`，汇总返回 `brans_total`、`brans_checked`、`brans_skipped`、`brans_missing_db`（跨库缺失外部依赖库，不计入 `brans_failed`）、`brans_failed`，各规则违规按最差 `margin_mm` 升序排列后再按 500 条截断。
+
+#### 4.18.3 房间语义引擎（21 条）与属性/通道/火灾分区引擎（21 条）
+
+- `GET /api/v1/rule-check/rooms/rules`、`GET /api/v1/rule-check/rooms/run[?rules=...]`：基于 `GLOBAL_AABB_TREE` 与已加载房间面板语义校验配电室/蓄电池室通道宽度、出口数量与无关管线/跨序列设备互斥，并随响应附带 `diagnostics`（房间总数、有边界房间数、盘柜/蓄电池/变压器/电气房间命中数及房间内设备名称后缀 Top 10 统计）。
+- `GET /api/v1/rule-check/attrs/rules`、`GET /api/v1/rule-check/attrs/run[?rules=...][&refno=a,b,c]`：校验命名规范、人员通道净空、预埋件边距、空洞与风口、支架约束及 `:Firezone` 扩散性（红）/局部性（黄）火灾分区与桥架安全列一致性；支持 `refno` 传入有序交互选集（如 `hvac-006` 相邻支架间距）。
+
+#### 4.18.4 按项目热加载配置文件 `rule_check.toml`
+
+按 `RULE_CHECK_CONFIG` 环境变量 → `dirname($DB_OPTION_FILE)/rule_check.toml`（若 `DB_OPTION_FILE` 含非空父目录且该文件存在）→ `./rule_check.toml` → `./resource/rule_check.toml` 顺序查找，按文件 `mtime` 自动热加载（无需重启服务）；参考模板见 `scripts/templates/rule_check.example.toml`：
+- `[rooms]`：覆盖电气房间号白名单、房间关键字、机柜/蓄电池/变压器后缀与门洞搜索余量。
+- `[scope_naming]`：覆盖仪控/电气 `SITE` 与仪表管/仪控设备/转接盒 `ZONE` 命名关键字。
+
 ## 5. WebSocket 协议（`GET /api/v1/ws`）
 
 ### 5.1 信封
