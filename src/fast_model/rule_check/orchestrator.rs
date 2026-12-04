@@ -26,19 +26,27 @@ use crate::fast_model::spatial_query::ElementAttributes;
 use crate::fast_model::spatial_tube_index;
 use crate::options::StoreMode;
 
+use super::delta::{
+    CreateDeltaRunParams, ValidatedDeltaRunPlan, check_baseline_compatibility, compute_dirty_cone,
+    diff_finding_fingerprints, max_monotone_spatial_radii_mm, merge_delta_findings,
+    validate_delta_run_params,
+};
 use super::governance::{RulePackRecord, get_active_rule_pack};
 use super::readiness::{
     ReadinessAuditReport, ReadinessStatus, collect_readiness_audit_with_options,
 };
 use super::store::{
-    CheckRunFinding, CheckRunRecord, CheckRunStatus, CheckRunSummary, create_run,
-    delete_findings_for_run, get_run, insert_findings_batch, mark_cancelled_if_active_on,
-    normalize_attr_results, normalize_bran_results, normalize_room_results,
-    normalize_spatial_results, summarize_findings, update_run_if_active,
+    CheckRunFinding, CheckRunRecord, CheckRunStatus, CheckRunSummary, DeltaRunStats, create_run,
+    delete_findings_for_run, get_run, insert_findings_batch, latest_completed_run_for_identity,
+    list_all_findings_for_run, mark_cancelled_if_active_on, normalize_attr_results,
+    normalize_bran_results, normalize_room_results, normalize_spatial_results, summarize_findings,
+    update_run_if_active,
 };
 use super::{
-    RunOptions, attr_rules, bran, bran_rules, is_instrument_tubing_refno_with_config,
-    load_scope_naming_config_with_warning, parse_scope_refnos, room_rules,
+    MemoizedElementAttributes, RunOptions, SpatialSnapshot, attr_rules, bran, bran_rules,
+    is_instrument_tubing_refno_with_config, load_scope_naming_config_with_warning,
+    load_spatial_snapshot, parse_scope_refnos, room_rules, rule_supports_dirty_cone_filter,
+    run_with_snapshot, select_rules,
 };
 
 pub const ENGINE_SPATIAL: &str = "spatial";
@@ -387,6 +395,8 @@ impl CheckRunManager {
             error: None,
             rule_pack_revision: active_pack.revision,
             rule_pack_checksum: Some(active_pack.checksum.clone()),
+            parent_run_id: None,
+            delta_stats: None,
             created_at: Utc::now().to_rfc3339(),
             started_at: None,
             finished_at: None,
@@ -429,6 +439,160 @@ impl CheckRunManager {
                 }
                 if let Err(uerr) = update_run_if_active(&failed).await {
                     log::warn!("[rule_check.orchestrator] panic mark failed error: {uerr:#}");
+                }
+            }
+        });
+
+        Ok(record)
+    }
+
+    /// 校验增量重算入参、执行同口径就绪与写入门禁、落盘 `queued` 任务并在后台执行脏锥增量重算（必要时自动回退全量）。
+    pub async fn start_delta_run(
+        &'static self,
+        params: CreateDeltaRunParams,
+        ctx: RunExecutionContext,
+    ) -> Result<CheckRunRecord, StartRunError> {
+        let delta_plan = validate_delta_run_params(&params).map_err(StartRunError::BadRequest)?;
+        let plan = delta_plan.run_plan.clone();
+
+        // 1. 就绪自检 + 双水位快照
+        let readiness = collect_readiness_audit_with_options(
+            Some(Arc::clone(&ctx.attrs)),
+            &ctx.meshes_dir,
+            plan.allow_while_writing,
+        )
+        .await;
+        let writing_dbnums: Vec<u32> = readiness
+            .watermarks
+            .iter()
+            .filter(|w| w.is_writing())
+            .map(|w| w.dbnum)
+            .collect();
+        if !writing_dbnums.is_empty() && !plan.allow_while_writing {
+            return Err(StartRunError::WritingInProgress { writing_dbnums });
+        }
+
+        // 2. 评估所选引擎的整体就绪门槛
+        let worst_selected = plan
+            .engines
+            .iter()
+            .filter_map(|e| readiness.engine_readiness.get(e).copied())
+            .fold(ReadinessStatus::Passed, ReadinessStatus::worst);
+        let all_uncheckable = plan.engines.iter().all(|e| {
+            matches!(
+                readiness.engine_readiness.get(e),
+                Some(ReadinessStatus::Uncheckable | ReadinessStatus::Failed)
+            )
+        });
+        if worst_selected == ReadinessStatus::Failed {
+            return Err(StartRunError::PreconditionFailed {
+                message: "数据就绪探针失败或存在水位不变量损坏，已拒绝启动增量规则校验".to_string(),
+                readiness: Box::new(readiness),
+            });
+        }
+        if !plan.allow_degraded && worst_selected != ReadinessStatus::Passed {
+            return Err(StartRunError::PreconditionFailed {
+                message: format!(
+                    "所选引擎就绪状态为 {}，当前请求要求 allow_degraded=false",
+                    worst_selected.as_str()
+                ),
+                readiness: Box::new(readiness),
+            });
+        }
+        if all_uncheckable {
+            return Err(StartRunError::PreconditionFailed {
+                message: "所选引擎前置条件均未就绪（uncheckable），请先完成空间树装载或库初始化"
+                    .to_string(),
+                readiness: Box::new(readiness),
+            });
+        }
+
+        // 3. 预读项目规则包
+        let (active_pack, pack_load_degraded) = match get_active_rule_pack(&ctx.project).await {
+            Ok(pack) => (pack, None),
+            Err(err) => {
+                let msg = format!(
+                    "读取项目规则包失败，已回落内置默认规则（revision=0）: {err:#}"
+                );
+                (RulePackRecord::builtin_default(&ctx.project), Some(msg))
+            }
+        };
+
+        // 4. 落 `queued` 主记录
+        let run_id = generate_run_id();
+        let mut warnings = readiness.warnings.clone();
+        if let Some(ref msg) = pack_load_degraded {
+            warnings.push(msg.clone());
+        }
+        if !ctx.durable {
+            warnings.push(
+                "当前存储模式为内存库（mem），CheckRun 与违规结果在进程重启后不会保留".to_string(),
+            );
+        }
+        let record = CheckRunRecord {
+            run_id: run_id.clone(),
+            project: ctx.project.clone(),
+            mdb: ctx.mdb.clone(),
+            namespace: ctx.namespace.clone(),
+            status: CheckRunStatus::Queued,
+            durable: ctx.durable,
+            engines: plan.engines.clone(),
+            rules: delta_plan.requested_rules.clone(),
+            scope: plan.scope_raw.clone(),
+            precise: plan.precise,
+            respect_scope: plan.respect_scope,
+            readiness_status: worst_selected,
+            watermarks: readiness.watermarks.clone(),
+            summary: CheckRunSummary::default(),
+            warnings,
+            error: None,
+            rule_pack_revision: active_pack.revision,
+            rule_pack_checksum: Some(active_pack.checksum.clone()),
+            // 仅在后台完成 `(project, mdb, namespace)` 与兼容性校验后写入 `parent_run_id`，防跨项目引用污染
+            parent_run_id: None,
+            delta_stats: None,
+            created_at: Utc::now().to_rfc3339(),
+            started_at: None,
+            finished_at: None,
+            elapsed_ms: 0,
+        };
+        create_run(&record).await.map_err(StartRunError::Internal)?;
+
+        // 5. 注册取消令牌并派生带 panic 兜底的后台增量任务
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.active.insert(run_id.clone(), cancel_tx);
+
+        let initial_record = record.clone();
+        let panic_fallback_record = record.clone();
+        tokio::spawn(async move {
+            let _guard = ActiveRunGuard {
+                manager: self,
+                run_id: run_id.clone(),
+            };
+            let started = Instant::now();
+            let handle = tokio::spawn(async move {
+                execute_delta_run_task(
+                    initial_record,
+                    delta_plan,
+                    ctx,
+                    readiness,
+                    active_pack,
+                    pack_load_degraded,
+                    cancel_rx,
+                )
+                .await;
+            });
+            if let Err(join_err) = handle.await {
+                let mut failed = panic_fallback_record;
+                failed.status = CheckRunStatus::Failed;
+                failed.error = Some(format!("增量规则校验后台任务异常终止: {join_err}"));
+                failed.finished_at = Some(Utc::now().to_rfc3339());
+                failed.elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                if let Err(derr) = delete_findings_for_run(&failed.run_id).await {
+                    log::warn!("[rule_check.orchestrator] delta panic cleanup findings failed: {derr:#}");
+                }
+                if let Err(uerr) = update_run_if_active(&failed).await {
+                    log::warn!("[rule_check.orchestrator] delta panic mark failed error: {uerr:#}");
                 }
             }
         });
@@ -524,33 +688,104 @@ async fn execute_run_task(
         Err(err) => log::warn!("[rule_check.orchestrator] mark running failed: {err:#}"),
     }
 
-    let mut findings: Vec<CheckRunFinding> = Vec::new();
-    let mut next_seq: i64 = 0;
-    let mut rules_run: usize = 0;
-    let mut engines_attempted: usize = 0;
-    let mut engines_succeeded: usize = 0;
-    let mut engines_failed: usize = 0;
-    let mut last_engine_error: Option<String> = None;
-    let mut degraded_reasons: Vec<String> = Vec::new();
+    let mut base_degraded_reasons: Vec<String> = Vec::new();
     if let Some(reason) = pack_load_degraded {
-        degraded_reasons.push(reason);
+        base_degraded_reasons.push(reason);
     }
     if record.readiness_status != ReadinessStatus::Passed {
-        degraded_reasons.push(format!(
+        base_degraded_reasons.push(format!(
             "preflight_readiness={}",
             record.readiness_status.as_str()
         ));
     }
 
-    for engine in &plan.engines {
-        if is_cancelled(&cancel_rx) {
-            finalize_cancelled(&mut record, started, rules_run, degraded_reasons).await;
-            return;
+    let pass = run_engines_pass(
+        &record.run_id,
+        &plan,
+        None,
+        &ctx,
+        &readiness,
+        &disabled_ids,
+        &spatial_threshold_overrides,
+        None,
+        None,
+        &cancel_rx,
+    )
+    .await;
+    if pass.cancelled {
+        record.warnings.extend(pass.warnings);
+        base_degraded_reasons.extend(pass.degraded_reasons);
+        finalize_cancelled(&mut record, started, pass.rules_run, base_degraded_reasons).await;
+        return;
+    }
+
+    record.warnings.extend(pass.warnings);
+    base_degraded_reasons.extend(pass.degraded_reasons);
+    finalize_and_persist_findings(
+        record,
+        pass.findings,
+        &active_pack,
+        pass.rules_run,
+        pass.engines_attempted,
+        pass.engines_succeeded,
+        pass.engines_failed,
+        pass.last_engine_error,
+        base_degraded_reasons,
+        started,
+    )
+    .await;
+}
+
+struct EnginePassOutcome {
+    cancelled: bool,
+    findings: Vec<CheckRunFinding>,
+    warnings: Vec<String>,
+    degraded_reasons: Vec<String>,
+    rules_run: usize,
+    engines_attempted: usize,
+    engines_succeeded: usize,
+    engines_failed: usize,
+    last_engine_error: Option<String>,
+    spatial_truncated: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_engines_pass(
+    run_id: &str,
+    plan: &ValidatedRunPlan,
+    engine_subset: Option<&[String]>,
+    ctx: &RunExecutionContext,
+    readiness: &ReadinessAuditReport,
+    disabled_ids: &HashSet<String>,
+    spatial_threshold_overrides: &BTreeMap<String, f64>,
+    spatial_source_filter: Option<Arc<HashSet<RefU64>>>,
+    preloaded_spatial: Option<(Arc<SpatialSnapshot>, Arc<dyn ElementAttributes>)>,
+    cancel_rx: &watch::Receiver<bool>,
+) -> EnginePassOutcome {
+    let mut out = EnginePassOutcome {
+        cancelled: false,
+        findings: Vec::new(),
+        warnings: Vec::new(),
+        degraded_reasons: Vec::new(),
+        rules_run: 0,
+        engines_attempted: 0,
+        engines_succeeded: 0,
+        engines_failed: 0,
+        last_engine_error: None,
+        spatial_truncated: false,
+    };
+    let mut next_seq: i64 = 0;
+    let engines_to_run: &[String] = engine_subset.unwrap_or(&plan.engines);
+
+    for engine in engines_to_run {
+        if is_cancelled(cancel_rx) {
+            out.cancelled = true;
+            return out;
         }
         let engine_ids = effective_engine_rule_ids(
             engine,
             plan.rules_by_engine.get(engine).cloned().flatten(),
-            &disabled_ids,
+            disabled_ids,
         );
         if matches!(engine_ids.as_ref(), Some(v) if v.is_empty()) {
             continue;
@@ -560,44 +795,58 @@ async fn execute_run_task(
             Some(ReadinessStatus::Uncheckable)
         ) {
             let reason = format!("engine {engine} skipped: readiness=uncheckable");
-            record.warnings.push(reason.clone());
-            degraded_reasons.push(reason);
+            out.warnings.push(reason.clone());
+            out.degraded_reasons.push(reason);
             continue;
         }
 
-        engines_attempted += 1;
+        out.engines_attempted += 1;
         match engine.as_str() {
             ENGINE_SPATIAL => {
-                let resp = super::run_with(
-                    engine_ids,
-                    Arc::clone(&ctx.attrs),
-                    RunOptions {
-                        precise: plan.precise,
-                        scope: plan.scope_refnos.clone(),
-                        threshold_overrides: spatial_threshold_overrides.clone(),
-                    },
-                )
-                .await;
-                engines_succeeded += 1;
-                rules_run += resp.rules_run;
+                let options = RunOptions {
+                    precise: plan.precise,
+                    scope: plan.scope_refnos.clone(),
+                    threshold_overrides: spatial_threshold_overrides.clone(),
+                    source_filter: spatial_source_filter.clone(),
+                };
+                let resp = if let Some((ref snapshot, ref memo_attrs)) = preloaded_spatial {
+                    let (rules, unknown) = select_rules(engine_ids.as_deref());
+                    let init_warns: Vec<String> = unknown
+                        .iter()
+                        .map(|id| format!("未知规则 id: {id}"))
+                        .collect();
+                    run_with_snapshot(
+                        rules,
+                        init_warns,
+                        Arc::clone(snapshot),
+                        Arc::clone(memo_attrs),
+                        options,
+                    )
+                    .await
+                } else {
+                    super::run_with(engine_ids, Arc::clone(&ctx.attrs), options).await
+                };
+                out.engines_succeeded += 1;
+                out.rules_run += resp.rules_run;
                 if let Some(status) = resp.precise_status
                     && status != "full"
                 {
-                    degraded_reasons.push(format!("spatial precise_status={status}"));
+                    out.degraded_reasons
+                        .push(format!("spatial precise_status={status}"));
                 }
                 if resp.results.iter().any(|r| r.truncated) {
-                    degraded_reasons.push("spatial findings truncated at per-rule cap".to_string());
+                    out.spatial_truncated = true;
+                    out.degraded_reasons
+                        .push("spatial findings truncated at per-rule cap".to_string());
                 }
-                record.warnings.extend(resp.warnings);
-                findings.extend(normalize_spatial_results(
-                    &record.run_id,
+                out.warnings.extend(resp.warnings);
+                out.findings.extend(normalize_spatial_results(
+                    run_id,
                     &resp.results,
                     &mut next_seq,
                 ));
             }
             ENGINE_BRAN => {
-                // 若用户原本未显式点名 BRAN 规则（None），即便因禁用过滤物化为 Some(ids)，
-                // 也必须强制 respect_scope=true，防止仪表管规则绕过适用范围误报全厂工艺管（P0-2）。
                 let bran_implicitly_all = plan
                     .rules_by_engine
                     .get(ENGINE_BRAN)
@@ -609,72 +858,72 @@ async fn execute_run_task(
                     effective_respect_scope,
                     Arc::clone(&ctx.attrs),
                     ctx.mbd_service.clone(),
-                    &cancel_rx,
+                    cancel_rx,
                 )
                 .await
                 {
                     Ok(Some(resp)) => {
-                        engines_succeeded += 1;
-                        rules_run += resp.rules_run;
+                        out.engines_succeeded += 1;
+                        out.rules_run += resp.rules_run;
                         if resp.brans_failed > 0 {
-                            degraded_reasons
+                            out.degraded_reasons
                                 .push(format!("bran brans_failed={}", resp.brans_failed));
                         }
                         if resp.brans_missing_db > 0 {
-                            degraded_reasons
+                            out.degraded_reasons
                                 .push(format!("bran brans_missing_db={}", resp.brans_missing_db));
                         }
                         if resp.results.iter().any(|r| r.truncated) {
-                            degraded_reasons
+                            out.degraded_reasons
                                 .push("bran findings truncated at per-rule cap".to_string());
                         }
-                        record.warnings.extend(resp.warnings);
-                        findings.extend(normalize_bran_results(
-                            &record.run_id,
+                        out.warnings.extend(resp.warnings);
+                        out.findings.extend(normalize_bran_results(
+                            run_id,
                             &resp.results,
                             &mut next_seq,
                         ));
                     }
                     Ok(None) => {
-                        finalize_cancelled(&mut record, started, rules_run, degraded_reasons).await;
-                        return;
+                        out.cancelled = true;
+                        return out;
                     }
                     Err(err) => {
-                        engines_failed += 1;
+                        out.engines_failed += 1;
                         let msg = format!("bran engine failed: {err:#}");
-                        last_engine_error = Some(msg.clone());
-                        record.warnings.push(msg.clone());
-                        degraded_reasons.push(msg);
+                        out.last_engine_error = Some(msg.clone());
+                        out.warnings.push(msg.clone());
+                        out.degraded_reasons.push(msg);
                     }
                 }
             }
             ENGINE_ROOMS => {
                 if plan.scope_refnos.is_some() {
-                    record.warnings.push(
+                    out.warnings.push(
                         "rooms 引擎当前按全项目房间评测，忽略 scope 范围过滤".to_string(),
                     );
                 }
                 match room_rules::run(engine_ids, Arc::clone(&ctx.attrs)).await {
                     Ok(resp) => {
-                        engines_succeeded += 1;
-                        rules_run += resp.rules_run;
+                        out.engines_succeeded += 1;
+                        out.rules_run += resp.rules_run;
                         if resp.results.iter().any(|r| r.truncated) {
-                            degraded_reasons
+                            out.degraded_reasons
                                 .push("rooms findings truncated at per-rule cap".to_string());
                         }
-                        record.warnings.extend(resp.warnings);
-                        findings.extend(normalize_room_results(
-                            &record.run_id,
+                        out.warnings.extend(resp.warnings);
+                        out.findings.extend(normalize_room_results(
+                            run_id,
                             &resp.results,
                             &mut next_seq,
                         ));
                     }
                     Err(err) => {
-                        engines_failed += 1;
+                        out.engines_failed += 1;
                         let msg = format!("rooms engine failed: {err:#}");
-                        last_engine_error = Some(msg.clone());
-                        record.warnings.push(msg.clone());
-                        degraded_reasons.push(msg);
+                        out.last_engine_error = Some(msg.clone());
+                        out.warnings.push(msg.clone());
+                        out.degraded_reasons.push(msg);
                     }
                 }
             }
@@ -682,14 +931,15 @@ async fn execute_run_task(
                 let resp =
                     attr_rules::run(engine_ids, plan.scope_refnos.clone(), Arc::clone(&ctx.attrs))
                         .await;
-                engines_succeeded += 1;
-                rules_run += resp.rules_run;
+                out.engines_succeeded += 1;
+                out.rules_run += resp.rules_run;
                 if resp.results.iter().any(|r| r.truncated) {
-                    degraded_reasons.push("attrs findings truncated at per-rule cap".to_string());
+                    out.degraded_reasons
+                        .push("attrs findings truncated at per-rule cap".to_string());
                 }
-                record.warnings.extend(resp.warnings);
-                findings.extend(normalize_attr_results(
-                    &record.run_id,
+                out.warnings.extend(resp.warnings);
+                out.findings.extend(normalize_attr_results(
+                    run_id,
                     &resp.results,
                     &mut next_seq,
                 ));
@@ -698,12 +948,24 @@ async fn execute_run_task(
         }
     }
 
-    if is_cancelled(&cancel_rx) {
-        finalize_cancelled(&mut record, started, rules_run, degraded_reasons).await;
-        return;
+    if is_cancelled(cancel_rx) {
+        out.cancelled = true;
     }
+    out
+}
 
-    // 应用项目规则包中的严重度覆盖
+async fn finalize_and_persist_findings(
+    mut record: CheckRunRecord,
+    mut findings: Vec<CheckRunFinding>,
+    active_pack: &RulePackRecord,
+    rules_run: usize,
+    engines_attempted: usize,
+    engines_succeeded: usize,
+    engines_failed: usize,
+    last_engine_error: Option<String>,
+    degraded_reasons: Vec<String>,
+    started: Instant,
+) {
     for finding in &mut findings {
         if let Some(sev) = active_pack
             .overrides
@@ -714,7 +976,6 @@ async fn execute_run_task(
         }
     }
 
-    // 若所有尝试执行的引擎全部运行时失败，任务应落 Failed 而非 Degraded。
     if engines_attempted > 0 && engines_succeeded == 0 && engines_failed > 0 {
         record.status = CheckRunStatus::Failed;
         record.summary = CheckRunSummary {
@@ -731,7 +992,6 @@ async fn execute_run_task(
         return;
     }
 
-    // 落盘所有归一化违规项；任一分块写入失败即清理半截残行并标 Failed。
     if let Err(err) = insert_findings_batch(&findings).await {
         if let Err(derr) = delete_findings_for_run(&record.run_id).await {
             log::warn!(
@@ -775,6 +1035,428 @@ async fn execute_run_task(
             let _ = update_run_if_active(&record).await;
         }
     }
+}
+
+async fn execute_delta_run_task(
+    mut record: CheckRunRecord,
+    delta_plan: ValidatedDeltaRunPlan,
+    ctx: RunExecutionContext,
+    readiness: ReadinessAuditReport,
+    active_pack: RulePackRecord,
+    pack_load_degraded: Option<String>,
+    cancel_rx: watch::Receiver<bool>,
+) {
+    let plan = &delta_plan.run_plan;
+    let disabled_ids = active_pack.disabled_rule_ids();
+    let spatial_threshold_overrides = active_pack.spatial_threshold_overrides();
+    if !disabled_ids.is_empty() {
+        record.warnings.push(format!(
+            "项目规则包 rev={} 已禁用 {} 条规则",
+            active_pack.revision,
+            disabled_ids.len()
+        ));
+    }
+
+    let started = Instant::now();
+    record.status = CheckRunStatus::Running;
+    record.started_at = Some(Utc::now().to_rfc3339());
+    match update_run_if_active(&record).await {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(err) => log::warn!("[rule_check.orchestrator] delta mark running failed: {err:#}"),
+    }
+
+    let mut base_degraded_reasons: Vec<String> = Vec::new();
+    if let Some(reason) = pack_load_degraded {
+        base_degraded_reasons.push(reason);
+    }
+    if record.readiness_status != ReadinessStatus::Passed {
+        base_degraded_reasons.push(format!(
+            "preflight_readiness={}",
+            record.readiness_status.as_str()
+        ));
+    }
+
+    // 1. 解析基线 CheckRun（严守 `(project, mdb, namespace)` 三元组身份隔离）
+    if is_cancelled(&cancel_rx) {
+        finalize_cancelled(&mut record, started, 0, base_degraded_reasons).await;
+        return;
+    }
+    let mut fallback_reason: Option<String> = None;
+    let resolved_baseline = match &delta_plan.baseline_run_id {
+        Some(id) => match get_run(id).await {
+            Ok(Some(run)) => Some(run),
+            Ok(None) => {
+                fallback_reason = Some(format!("baseline_not_found:{id}"));
+                None
+            }
+            Err(err) => {
+                fallback_reason = Some(format!("baseline_load_error:{err}"));
+                None
+            }
+        },
+        None => match latest_completed_run_for_identity(&ctx.project, &ctx.mdb, &ctx.namespace).await
+        {
+            Ok(Some(run)) => Some(run),
+            Ok(None) => {
+                fallback_reason = Some("no_completed_baseline".to_string());
+                None
+            }
+            Err(err) => {
+                fallback_reason = Some(format!("baseline_load_error:{err}"));
+                None
+            }
+        },
+    };
+
+    if is_cancelled(&cancel_rx) {
+        finalize_cancelled(&mut record, started, 0, base_degraded_reasons).await;
+        return;
+    }
+
+    // 仅当基线通过完整身份与参数兼容性校验后，才写入 `parent_run_id` 并拉取其违规列表（杜绝跨项目/跨 MDB 泄露）
+    let mut baseline_findings: Vec<CheckRunFinding> = Vec::new();
+    let mut has_compatible_baseline = false;
+    if let Some(ref base) = resolved_baseline
+        && fallback_reason.is_none()
+    {
+        match check_baseline_compatibility(
+            base,
+            &ctx.project,
+            &ctx.mdb,
+            &ctx.namespace,
+            plan,
+            delta_plan.requested_rules.as_deref(),
+            &active_pack,
+        ) {
+            Ok(()) => {
+                record.parent_run_id = Some(base.run_id.clone());
+                match list_all_findings_for_run(&base.run_id).await {
+                    Ok(rows) => {
+                        baseline_findings = rows;
+                        has_compatible_baseline = true;
+                    }
+                    Err(err) => {
+                        record.parent_run_id = None;
+                        fallback_reason = Some(format!("baseline_findings_load_error:{err}"));
+                    }
+                }
+            }
+            Err(reason) => {
+                fallback_reason = Some(reason);
+            }
+        }
+    }
+
+    if is_cancelled(&cancel_rx) {
+        finalize_cancelled(&mut record, started, 0, base_degraded_reasons).await;
+        return;
+    }
+
+    let mut stats = DeltaRunStats {
+        baseline_run_id: record.parent_run_id.clone(),
+        changed_count: delta_plan.changed_refnos.len(),
+        seed_count: 0,
+        dirty_cone_count: 0,
+        total_spatial_items: 0,
+        dirty_ratio: 0.0,
+        max_search_radius_mm: 0.0,
+        fallback_full: false,
+        fallback_reason: None,
+        added: 0,
+        resolved: 0,
+        unchanged: 0,
+    };
+
+    // 2. 当基线兼容且包含就绪的 spatial 引擎时，单次装载空间快照并执行脏锥增量重算；
+    //    先仅执行 spatial 增量并核对截断/上限，通过后再执行非空间引擎，避免回退时重跑 BRAN/rooms/attrs。
+    let spatial_selected = plan.engines.iter().any(|e| e == ENGINE_SPATIAL)
+        && !matches!(
+            readiness.engine_readiness.get(ENGINE_SPATIAL),
+            Some(ReadinessStatus::Uncheckable)
+        );
+    if fallback_reason.is_none() && !spatial_selected {
+        fallback_reason = Some("non_spatial_engines_full_eval".to_string());
+    }
+
+    let mut reusable_spatial_snapshot: Option<(Arc<SpatialSnapshot>, Arc<dyn ElementAttributes>)> =
+        None;
+
+    if fallback_reason.is_none() {
+        let spatial_ids = effective_engine_rule_ids(
+            ENGINE_SPATIAL,
+            plan.rules_by_engine.get(ENGINE_SPATIAL).cloned().flatten(),
+            &disabled_ids,
+        );
+        if matches!(spatial_ids.as_ref(), Some(v) if v.is_empty()) {
+            fallback_reason = Some("no_active_spatial_rules".to_string());
+        } else {
+            let (selected_rules, _) = select_rules(spatial_ids.as_deref());
+            let monotone_ids: HashSet<String> = selected_rules
+                .iter()
+                .filter(|r| rule_supports_dirty_cone_filter(r))
+                .map(|r| r.id.to_string())
+                .collect();
+            let non_monotone_ids: HashSet<String> = selected_rules
+                .iter()
+                .filter(|r| !rule_supports_dirty_cone_filter(r))
+                .map(|r| r.id.to_string())
+                .collect();
+
+            if monotone_ids.is_empty() {
+                fallback_reason = Some("no_monotone_spatial_rules".to_string());
+            } else {
+                let (base_radii, uses_insulation) =
+                    max_monotone_spatial_radii_mm(&selected_rules, &spatial_threshold_overrides);
+                stats.max_search_radius_mm = base_radii.max_axis_mm();
+
+                let memo_attrs: Arc<dyn ElementAttributes> =
+                    Arc::new(MemoizedElementAttributes::new(Arc::clone(&ctx.attrs)));
+                let snapshot =
+                    load_spatial_snapshot(&selected_rules, Arc::clone(&memo_attrs), true).await;
+                if is_cancelled(&cancel_rx) {
+                    finalize_cancelled(&mut record, started, 0, base_degraded_reasons).await;
+                    return;
+                }
+
+                if !snapshot.ready {
+                    fallback_reason = Some("spatial_tree_not_ready".to_string());
+                } else if snapshot.tube_read_failed {
+                    fallback_reason = Some("tube_index_read_failed".to_string());
+                } else {
+                    reusable_spatial_snapshot =
+                        Some((Arc::clone(&snapshot), Arc::clone(&memo_attrs)));
+                    let snap_for_cone = Arc::clone(&snapshot);
+                    let attrs_for_cone = Arc::clone(&memo_attrs);
+                    let base_clone = baseline_findings.clone();
+                    let mono_clone = monotone_ids.clone();
+                    let changed_clone = delta_plan.changed_refnos.clone();
+                    let max_ratio = delta_plan.max_dirty_ratio;
+                    let cone_res = tokio::task::spawn_blocking(move || {
+                        compute_dirty_cone(
+                            &snap_for_cone.entries,
+                            &snap_for_cone.tubes,
+                            &snap_for_cone.equipment,
+                            attrs_for_cone.as_ref(),
+                            &base_clone,
+                            &mono_clone,
+                            &changed_clone,
+                            base_radii,
+                            uses_insulation,
+                            max_ratio,
+                        )
+                    })
+                    .await;
+                    if is_cancelled(&cancel_rx) {
+                        finalize_cancelled(&mut record, started, 0, base_degraded_reasons).await;
+                        return;
+                    }
+                    match cone_res {
+                        Err(join_err) => {
+                            fallback_reason = Some(format!("dirty_cone_task_failed:{join_err}"));
+                        }
+                        Ok(cone) => {
+                            stats.seed_count = cone.seeds.len();
+                            stats.dirty_cone_count = cone.dirty_cone.len();
+                            stats.total_spatial_items = cone.total_spatial_items;
+                            stats.dirty_ratio = cone.dirty_ratio;
+                            stats.max_search_radius_mm = cone.max_search_radius_mm;
+                            if cone.has_unresolvable_deletion {
+                                fallback_reason = Some("unresolvable_deleted_refno".to_string());
+                            } else if cone.exceeds_threshold {
+                                fallback_reason = Some("dirty_ratio_exceeded".to_string());
+                            } else {
+                                // 先仅跑 spatial 脏锥（复用已冻结的同一快照，零 TOCTOU、零重复读树）
+                                let spatial_only = vec![ENGINE_SPATIAL.to_string()];
+                                let spatial_pass = run_engines_pass(
+                                    &record.run_id,
+                                    plan,
+                                    Some(&spatial_only),
+                                    &ctx,
+                                    &readiness,
+                                    &disabled_ids,
+                                    &spatial_threshold_overrides,
+                                    Some(Arc::new(cone.dirty_cone.clone())),
+                                    reusable_spatial_snapshot.clone(),
+                                    &cancel_rx,
+                                )
+                                .await;
+                                if spatial_pass.cancelled {
+                                    record.warnings.extend(spatial_pass.warnings);
+                                    let mut reasons = base_degraded_reasons;
+                                    reasons.extend(spatial_pass.degraded_reasons);
+                                    finalize_cancelled(
+                                        &mut record,
+                                        started,
+                                        spatial_pass.rules_run,
+                                        reasons,
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                if spatial_pass.spatial_truncated {
+                                    fallback_reason = Some("delta_spatial_truncated".to_string());
+                                } else {
+                                    // 先用 spatial 增量试合并以校验单规则 500 上限，通过后再跑其余非空间引擎
+                                    let non_spatial_engines: Vec<String> = plan
+                                        .engines
+                                        .iter()
+                                        .filter(|e| e.as_str() != ENGINE_SPATIAL)
+                                        .cloned()
+                                        .collect();
+                                    let full_replaced_engines: HashSet<String> =
+                                        non_spatial_engines.iter().cloned().collect();
+                                    let spatial_probe_merge = merge_delta_findings(
+                                        &record.run_id,
+                                        &baseline_findings,
+                                        &spatial_pass.findings,
+                                        &cone.dirty_cone,
+                                        &monotone_ids,
+                                        &non_monotone_ids,
+                                        &full_replaced_engines,
+                                    );
+                                    if spatial_probe_merge.merged_rule_cap_exceeded {
+                                        fallback_reason =
+                                            Some("merged_rule_cap_exceeded".to_string());
+                                    } else {
+                                        let mut fresh_all = spatial_pass.findings;
+                                        let mut warnings_all = spatial_pass.warnings;
+                                        let mut degraded_all = base_degraded_reasons;
+                                        degraded_all.extend(spatial_pass.degraded_reasons);
+                                        let mut rules_run = spatial_pass.rules_run;
+                                        let mut attempted = spatial_pass.engines_attempted;
+                                        let mut succeeded = spatial_pass.engines_succeeded;
+                                        let mut failed = spatial_pass.engines_failed;
+                                        let mut last_err = spatial_pass.last_engine_error;
+
+                                        if !non_spatial_engines.is_empty() {
+                                            let non_spatial_pass = run_engines_pass(
+                                                &record.run_id,
+                                                plan,
+                                                Some(&non_spatial_engines),
+                                                &ctx,
+                                                &readiness,
+                                                &disabled_ids,
+                                                &spatial_threshold_overrides,
+                                                None,
+                                                None,
+                                                &cancel_rx,
+                                            )
+                                            .await;
+                                            warnings_all.extend(non_spatial_pass.warnings);
+                                            degraded_all.extend(non_spatial_pass.degraded_reasons);
+                                            rules_run += non_spatial_pass.rules_run;
+                                            if non_spatial_pass.cancelled {
+                                                record.warnings.extend(warnings_all);
+                                                finalize_cancelled(
+                                                    &mut record,
+                                                    started,
+                                                    rules_run,
+                                                    degraded_all,
+                                                )
+                                                .await;
+                                                return;
+                                            }
+                                            fresh_all.extend(non_spatial_pass.findings);
+                                            attempted += non_spatial_pass.engines_attempted;
+                                            succeeded += non_spatial_pass.engines_succeeded;
+                                            failed += non_spatial_pass.engines_failed;
+                                            if non_spatial_pass.last_engine_error.is_some() {
+                                                last_err = non_spatial_pass.last_engine_error;
+                                            }
+                                        }
+
+                                        let final_merge = merge_delta_findings(
+                                            &record.run_id,
+                                            &baseline_findings,
+                                            &fresh_all,
+                                            &cone.dirty_cone,
+                                            &monotone_ids,
+                                            &non_monotone_ids,
+                                            &full_replaced_engines,
+                                        );
+                                        stats.added = final_merge.added;
+                                        stats.resolved = final_merge.resolved;
+                                        stats.unchanged = final_merge.unchanged;
+                                        record.delta_stats = Some(stats);
+                                        record.warnings.extend(warnings_all);
+                                        finalize_and_persist_findings(
+                                            record,
+                                            final_merge.findings,
+                                            &active_pack,
+                                            rules_run,
+                                            attempted,
+                                            succeeded,
+                                            failed,
+                                            last_err,
+                                            degraded_all,
+                                            started,
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. 回退全量重算（若空间快照已装载则直接复用同一快照；非空间引擎仅执行一次）
+    let reason = fallback_reason.unwrap_or_else(|| "fallback_full".to_string());
+    record.warnings.push(format!(
+        "增量重算已自动回退全量执行（原因: {reason}）"
+    ));
+    let pass = run_engines_pass(
+        &record.run_id,
+        plan,
+        None,
+        &ctx,
+        &readiness,
+        &disabled_ids,
+        &spatial_threshold_overrides,
+        None,
+        reusable_spatial_snapshot,
+        &cancel_rx,
+    )
+    .await;
+    if pass.cancelled {
+        record.warnings.extend(pass.warnings);
+        let mut reasons = base_degraded_reasons;
+        reasons.extend(pass.degraded_reasons);
+        finalize_cancelled(&mut record, started, pass.rules_run, reasons).await;
+        return;
+    }
+
+    let (added, resolved, unchanged) = if has_compatible_baseline {
+        diff_finding_fingerprints(&baseline_findings, &pass.findings)
+    } else {
+        (pass.findings.len(), 0, 0)
+    };
+    stats.fallback_full = true;
+    stats.fallback_reason = Some(reason);
+    stats.added = added;
+    stats.resolved = resolved;
+    stats.unchanged = unchanged;
+    record.delta_stats = Some(stats);
+    record.warnings.extend(pass.warnings);
+    let mut reasons = base_degraded_reasons;
+    reasons.extend(pass.degraded_reasons);
+    finalize_and_persist_findings(
+        record,
+        pass.findings,
+        &active_pack,
+        pass.rules_run,
+        pass.engines_attempted,
+        pass.engines_succeeded,
+        pass.engines_failed,
+        pass.last_engine_error,
+        reasons,
+        started,
+    )
+    .await;
 }
 
 fn effective_engine_rule_ids(

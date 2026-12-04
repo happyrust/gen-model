@@ -123,6 +123,25 @@ pub struct CheckRunSummary {
     pub degraded_reasons: Vec<String>,
 }
 
+/// 增量规则校验统计（#513 M3-2：`POST /api/v1/rule-check/run-delta`）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DeltaRunStats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_run_id: Option<String>,
+    pub changed_count: usize,
+    pub seed_count: usize,
+    pub dirty_cone_count: usize,
+    pub total_spatial_items: usize,
+    pub dirty_ratio: f64,
+    pub max_search_radius_mm: f32,
+    pub fallback_full: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    pub added: usize,
+    pub resolved: usize,
+    pub unchanged: usize,
+}
+
 /// `rule_check_runs` 表的完整持久化记录。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckRunRecord {
@@ -153,6 +172,10 @@ pub struct CheckRunRecord {
     pub rule_pack_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_pack_checksum: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_stats: Option<DeltaRunStats>,
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
@@ -647,7 +670,8 @@ pub fn summarize_findings(
 
 const RUN_PROJECTION: &str = "run_id, project, mdb, namespace, status, durable, engines, rules, \
     scope, precise, respect_scope, readiness_status, watermarks, summary, warnings, error, \
-    rule_pack_revision, rule_pack_checksum, created_at, started_at, finished_at, elapsed_ms";
+    rule_pack_revision, rule_pack_checksum, parent_run_id, delta_stats, created_at, started_at, \
+    finished_at, elapsed_ms";
 
 const FINDING_PROJECTION: &str = "run_id, seq, engine, rule_id, issue, discipline, severity, \
     fingerprint, source_refno, target_refno, room_num, branch_refno, highlight_refnos, \
@@ -687,6 +711,8 @@ pub async fn update_run_if_active_on(
                 error = $error, \
                 rule_pack_revision = $rule_pack_revision, \
                 rule_pack_checksum = $rule_pack_checksum, \
+                parent_run_id = $parent_run_id, \
+                delta_stats = $delta_stats, \
                 started_at = $started_at, \
                 finished_at = $finished_at, \
                 elapsed_ms = $elapsed_ms \
@@ -700,6 +726,8 @@ pub async fn update_run_if_active_on(
         .bind(("error", record.error.clone()))
         .bind(("rule_pack_revision", record.rule_pack_revision))
         .bind(("rule_pack_checksum", record.rule_pack_checksum.clone()))
+        .bind(("parent_run_id", record.parent_run_id.clone()))
+        .bind(("delta_stats", record.delta_stats.clone()))
         .bind(("started_at", record.started_at.clone()))
         .bind(("finished_at", record.finished_at.clone()))
         .bind(("elapsed_ms", record.elapsed_ms))
@@ -875,7 +903,48 @@ pub async fn latest_finished_run_on(db: &Surreal<Any>) -> Result<Option<CheckRun
     Ok(rows.into_iter().next())
 }
 
-/// 分页拉取某次 CheckRun 的全部违规项（按 `seq` 升序，不做 5,000 硬截断，供 `aux-data` 全量过滤）。
+/// 读取指定 `(project, mdb, namespace)` 最近一次 `completed` 的 CheckRun（供增量重算解析默认基线，防跨 MDB/namespace 串库）。
+pub async fn latest_completed_run_for_identity(
+    project: &str,
+    mdb: &str,
+    namespace: &str,
+) -> Result<Option<CheckRunRecord>> {
+    ensure_rule_check_schema().await?;
+    latest_completed_run_for_identity_on(&SUL_DB, project, mdb, namespace).await
+}
+
+pub async fn latest_completed_run_for_identity_on(
+    db: &Surreal<Any>,
+    project: &str,
+    mdb: &str,
+    namespace: &str,
+) -> Result<Option<CheckRunRecord>> {
+    let sql = format!(
+        "SELECT * FROM (\
+            SELECT id, {RUN_PROJECTION} FROM rule_check_runs \
+            WHERE project = $project AND mdb = $mdb AND namespace = $namespace AND status = 'completed'\
+         ) ORDER BY created_at DESC, id DESC LIMIT 1;"
+    );
+    let mut resp = db
+        .query(sql)
+        .bind(("project", project.trim().to_string()))
+        .bind(("mdb", mdb.trim().to_string()))
+        .bind(("namespace", namespace.trim().to_string()))
+        .await
+        .context("select latest completed rule_check_runs for identity")?
+        .check()
+        .context("check select latest completed rule_check_runs for identity")?;
+    let rows: Vec<CheckRunRecord> = resp.take(0).context("decode latest CheckRunRecord")?;
+    Ok(rows.into_iter().next())
+}
+
+/// 分页拉取某次 CheckRun 的全部违规项（按 `seq` 升序，不做 5,000 硬截断）。
+pub async fn list_all_findings_for_run(run_id: &str) -> Result<Vec<CheckRunFinding>> {
+    ensure_rule_check_schema().await?;
+    list_all_findings_for_run_on(&SUL_DB, run_id).await
+}
+
+/// 分页拉取某次 CheckRun 的全部违规项（按 `seq` 升序，不做 5,000 硬截断，供 `aux-data` 与增量合并全量读取）。
 pub async fn list_all_findings_for_run_on(
     db: &Surreal<Any>,
     run_id: &str,
@@ -1090,6 +1159,8 @@ mod tests {
             error: None,
             rule_pack_revision: 0,
             rule_pack_checksum: None,
+            parent_run_id: None,
+            delta_stats: None,
             created_at: created_at.to_string(),
             started_at: None,
             finished_at: None,

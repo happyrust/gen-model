@@ -3994,6 +3994,15 @@ pub struct RuleCheckCreateRunReq {
     pub params: rule_check::orchestrator::CreateRunParams,
 }
 
+/// `POST /api/v1/rule-check/run-delta` 请求体（GitHub #513 M3-2）。
+#[derive(Debug, Default, Deserialize)]
+pub struct RuleCheckRunDeltaReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    #[serde(flatten)]
+    pub params: rule_check::delta::CreateDeltaRunParams,
+}
+
 /// `GET /api/v1/rule-check/runs` 分页 query。
 #[derive(Debug, Default, Deserialize)]
 pub struct RuleCheckListRunsReq {
@@ -4042,6 +4051,24 @@ pub async fn rule_check_readiness_audit(
     ))
 }
 
+fn map_start_run_error(err: rule_check::orchestrator::StartRunError) -> ApiError {
+    match err {
+        rule_check::orchestrator::StartRunError::BadRequest(msg) => ApiError::bad_request(msg),
+        rule_check::orchestrator::StartRunError::WritingInProgress { writing_dbnums } => {
+            ApiError::conflict(format!(
+                "以下 dbnum 正处于写入中（dbnum_write_state = writing），已拦停规则校验: {:?}",
+                writing_dbnums
+            ))
+            .with_detail(json!({ "writing_dbnums": writing_dbnums }))
+        }
+        rule_check::orchestrator::StartRunError::PreconditionFailed { message, readiness } => {
+            ApiError::precondition(message)
+                .with_detail(serde_json::to_value(*readiness).unwrap_or(Value::Null))
+        }
+        rule_check::orchestrator::StartRunError::Internal(e) => ApiError::from_domain(e),
+    }
+}
+
 /// POST /api/v1/rule-check/runs — 启动统一异步规则校验任务（返回 202 Accepted + run_id）。
 pub async fn rule_check_create_run(
     State(state): State<AppState>,
@@ -4067,21 +4094,36 @@ pub async fn rule_check_create_run(
     let record = rule_check::orchestrator::CheckRunManager::global()
         .start_run(request.params, ctx)
         .await
-        .map_err(|err| match err {
-            rule_check::orchestrator::StartRunError::BadRequest(msg) => ApiError::bad_request(msg),
-            rule_check::orchestrator::StartRunError::WritingInProgress { writing_dbnums } => {
-                ApiError::conflict(format!(
-                    "以下 dbnum 正处于写入中（dbnum_write_state = writing），已拦停规则校验: {:?}",
-                    writing_dbnums
-                ))
-                .with_detail(json!({ "writing_dbnums": writing_dbnums }))
-            }
-            rule_check::orchestrator::StartRunError::PreconditionFailed { message, readiness } => {
-                ApiError::precondition(message)
-                    .with_detail(serde_json::to_value(*readiness).unwrap_or(Value::Null))
-            }
-            rule_check::orchestrator::StartRunError::Internal(e) => ApiError::from_domain(e),
-        })?;
+        .map_err(map_start_run_error)?;
+    Ok((StatusCode::ACCEPTED, Json(record)))
+}
+
+/// POST /api/v1/rule-check/run-delta — 启动增量局部规则重算任务（返回 202 Accepted + run_id，#513 M3-2）。
+pub async fn rule_check_run_delta(
+    State(state): State<AppState>,
+    Json(request): Json<RuleCheckRunDeltaReq>,
+) -> Result<(StatusCode, Json<rule_check::store::CheckRunRecord>), ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let service = state
+        .direct_tree
+        .get()
+        .await
+        .map_err(ApiError::from_domain)?;
+    let attrs: std::sync::Arc<dyn spatial_query::ElementAttributes> = service;
+    let mbd_service = super::mbd::service().await.ok();
+    let ctx = rule_check::orchestrator::RunExecutionContext {
+        project: state.identity.project.clone(),
+        mdb: state.identity.mdb.clone(),
+        namespace: state.identity.namespace.clone(),
+        attrs,
+        meshes_dir: crate::options::meshes_dir().to_path_buf(),
+        durable: rule_check::orchestrator::store_is_durable(),
+        mbd_service,
+    };
+    let record = rule_check::orchestrator::CheckRunManager::global()
+        .start_delta_run(request.params, ctx)
+        .await
+        .map_err(map_start_run_error)?;
     Ok((StatusCode::ACCEPTED, Json(record)))
 }
 
