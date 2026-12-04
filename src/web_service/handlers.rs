@@ -7,7 +7,7 @@ use aios_core::pdms_types::{RefU64, RefnoEnum};
 use anyhow::Context;
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
@@ -4162,6 +4162,249 @@ pub async fn rule_check_cancel_run(
             Err(ApiError::not_found(format!("规则校验任务不存在: {run_id}")))
         }
     }
+}
+
+/// 校审/豁免持久化闸：与 `review::db::review_persistence()` 使用同一份判据，禁止在无放行的 `mem` 库上落盘。
+fn ensure_rule_check_review_durable() -> Result<(), ApiError> {
+    if let super::review::db::ReviewPersistence::Refused(refusal) =
+        super::review::db::review_persistence()
+    {
+        return Err(ApiError::service_unavailable(
+            "ephemeral_store_refused",
+            refusal.message(),
+        ));
+    }
+    Ok(())
+}
+
+fn map_waiver_error(err: rule_check::waiver::WaiverError) -> ApiError {
+    match err {
+        rule_check::waiver::WaiverError::BadRequest(msg) => ApiError::bad_request(msg),
+        rule_check::waiver::WaiverError::Conflict(msg) => ApiError::conflict(msg),
+        rule_check::waiver::WaiverError::Internal(e) => ApiError::from_domain(e),
+    }
+}
+
+/// `GET /api/v1/rule-check/waivers` 查询参数。
+#[derive(Debug, Default, Deserialize)]
+pub struct RuleCheckWaiverListReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub rule_id: Option<String>,
+    #[serde(default)]
+    pub engine: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub offset: Option<usize>,
+}
+
+/// `POST /api/v1/rule-check/waivers` 请求体（操作人身份以 JWT `TokenClaims` 为准）。
+#[derive(Debug, Deserialize)]
+pub struct RuleCheckUpsertWaiverReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    pub fingerprint: String,
+    pub rule_id: String,
+    pub engine: String,
+    pub geom_hash: String,
+    pub reason: String,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub review_task_id: Option<String>,
+}
+
+/// `POST /api/v1/rule-check/waivers/{fingerprint}/transition` 请求体（审核人身份以 JWT `TokenClaims` 为准）。
+#[derive(Debug, Deserialize)]
+pub struct RuleCheckTransitionWaiverReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    pub action: rule_check::waiver::WaiverAction,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub new_geom_hash: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
+/// `POST /api/v1/rule-check/findings/{run_id}/{seq}/create-review-issue` 请求体（发起人身份以 JWT `TokenClaims` 为准）。
+#[derive(Debug, Default, Deserialize)]
+pub struct RuleCheckCreateReviewIssueReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub priority: Option<String>,
+    #[serde(default)]
+    pub create_waiver: bool,
+    #[serde(default)]
+    pub waiver_reason: Option<String>,
+}
+
+/// GET /api/v1/rule-check/waivers — 分页列出豁免记录（GitHub #513 M2-2）。
+pub async fn rule_check_list_waivers(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckWaiverListReq>,
+) -> Result<Json<rule_check::waiver::WaiverPage>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let status = match request
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(rule_check::waiver::WaiverStatus::parse(raw).map_err(ApiError::bad_request)?),
+        None => None,
+    };
+    let clean = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let page = rule_check::waiver::list_waivers(&rule_check::waiver::WaiverFilter {
+        status,
+        rule_id: clean(request.rule_id),
+        engine: clean(request.engine).map(|s| s.to_ascii_lowercase()),
+        limit: request.limit.unwrap_or(rule_check::store::DEFAULT_PAGE_LIMIT),
+        offset: request.offset.unwrap_or(0),
+    })
+    .await
+    .map_err(ApiError::from_domain)?;
+    Ok(Json(page))
+}
+
+/// GET /api/v1/rule-check/waivers/{fingerprint} — 查询单条豁免详情及状态跃迁审计轨迹。
+pub async fn rule_check_get_waiver(
+    State(state): State<AppState>,
+    Path(fingerprint): Path<String>,
+    Query(request): Query<ProjectReq>,
+) -> Result<Json<rule_check::waiver::WaiverDetailResponse>, ApiError> {
+    resolve_identity(&state, &request)?;
+    let fp = rule_check::waiver::validate_fingerprint_v1(&fingerprint)
+        .map_err(ApiError::bad_request)?;
+    let waiver = rule_check::waiver::get_waiver(&fp)
+        .await
+        .map_err(ApiError::from_domain)?
+        .ok_or_else(|| ApiError::not_found(format!("豁免记录不存在: {fp}")))?;
+    let audit = rule_check::waiver::list_waiver_audit(&fp)
+        .await
+        .map_err(ApiError::from_domain)?;
+    Ok(Json(rule_check::waiver::WaiverDetailResponse {
+        waiver,
+        audit,
+    }))
+}
+
+/// POST /api/v1/rule-check/waivers — 创建或重新提交豁免申请（经 `review_auth_middleware` 验签 + 持久化闸）。
+pub async fn rule_check_upsert_waiver(
+    State(state): State<AppState>,
+    Extension(claims): Extension<super::review::auth::TokenClaims>,
+    Json(request): Json<RuleCheckUpsertWaiverReq>,
+) -> Result<(StatusCode, Json<rule_check::waiver::WaiverRecord>), ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    ensure_rule_check_review_durable()?;
+    let actor = claims.user_id.trim().to_string();
+    let input = rule_check::waiver::UpsertWaiverInput {
+        fingerprint: request.fingerprint,
+        rule_id: request.rule_id,
+        engine: request.engine,
+        geom_hash: request.geom_hash,
+        reason: request.reason,
+        actor,
+        expires_at: request.expires_at,
+        review_task_id: request.review_task_id,
+    };
+    let record = rule_check::waiver::upsert_waiver(input)
+        .await
+        .map_err(map_waiver_error)?;
+    Ok((StatusCode::CREATED, Json(record)))
+}
+
+/// POST /api/v1/rule-check/waivers/{fingerprint}/transition — 审核豁免（经 `review_auth_middleware` 验签 + 持久化闸）。
+pub async fn rule_check_transition_waiver(
+    State(state): State<AppState>,
+    Extension(claims): Extension<super::review::auth::TokenClaims>,
+    Path(fingerprint): Path<String>,
+    Json(request): Json<RuleCheckTransitionWaiverReq>,
+) -> Result<Json<rule_check::waiver::WaiverRecord>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    ensure_rule_check_review_durable()?;
+    let input = rule_check::waiver::TransitionWaiverInput {
+        action: request.action,
+        actor: claims.user_id.trim().to_string(),
+        note: request.note,
+        new_geom_hash: request.new_geom_hash,
+        expires_at: request.expires_at,
+    };
+    let record = rule_check::waiver::transition_waiver(&fingerprint, input)
+        .await
+        .map_err(map_waiver_error)?
+        .ok_or_else(|| ApiError::not_found(format!("豁免记录不存在: {fingerprint}")))?;
+    Ok(Json(record))
+}
+
+/// POST /api/v1/rule-check/findings/{run_id}/{seq}/create-review-issue —
+/// 将规则违规项交接为三维校审工单 + BCF 3D 视点并可选创建/回链豁免（经 `review_auth_middleware` 验签 + 持久化闸）。
+pub async fn rule_check_create_review_issue(
+    State(state): State<AppState>,
+    Extension(claims): Extension<super::review::auth::TokenClaims>,
+    Path((run_id, seq)): Path<(String, i64)>,
+    Json(request): Json<RuleCheckCreateReviewIssueReq>,
+) -> Result<(StatusCode, Json<super::review::integration::RuleReviewIssueHandoffResponse>), ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    ensure_rule_check_review_durable()?;
+    let requester_id = claims.user_id.trim().to_string();
+    if requester_id.is_empty() {
+        return Err(ApiError::bad_request("TokenClaims.user_id 不能为空"));
+    }
+    let finding = rule_check::store::get_finding_by_seq(&run_id, seq)
+        .await
+        .map_err(ApiError::from_domain)?
+        .ok_or_else(|| {
+            ApiError::not_found(format!("规则校验违规项不存在: run_id={run_id}, seq={seq}"))
+        })?;
+    let db = super::review::db::fresh_review_db()
+        .await
+        .map_err(|e| ApiError::service_unavailable("review_db_unavailable", format!("{e:#}")))?;
+    let requester_name = if claims.user_name.trim().is_empty() {
+        requester_id.clone()
+    } else {
+        claims.user_name.trim().to_string()
+    };
+    let project_id = if claims.project_id.trim().is_empty() {
+        state.identity.project.clone()
+    } else {
+        claims.project_id.trim().to_string()
+    };
+    let priority = request
+        .priority
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "medium".to_string());
+    let resp = super::review::integration::create_review_issue_from_finding_on(
+        &db,
+        &finding,
+        &super::review::integration::CreateRuleReviewIssueParams {
+            project_id,
+            requester_id,
+            requester_name,
+            model_name: state.identity.project.clone(),
+            title: request.title,
+            description: request.description,
+            priority,
+            create_waiver: request.create_waiver,
+            waiver_reason: request.waiver_reason,
+        },
+    )
+    .await
+    .map_err(map_waiver_error)?;
+    Ok((StatusCode::CREATED, Json(resp)))
 }
 
 /// `GET /api/v1/spatial/surface-clearance` 的 query 串：身份三格 + 参数原文。

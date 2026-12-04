@@ -54,6 +54,9 @@ pub mod store;
 /// 统一异步规则校验编排器（GitHub #513，`POST /api/v1/rule-check/runs`）。
 pub mod orchestrator;
 
+/// 规则校验豁免库（Waiver DB，#513 M2-2）与 BCF 3D 视点构造（M2-4）。
+pub mod waiver;
+
 pub const UNIT: &str = "mm";
 /// 每条规则最多回报多少条违规（再多的截断，由 `truncated` 标记说明）。
 pub const MAX_VIOLATIONS_PER_RULE: usize = 500;

@@ -22,3 +22,11 @@ DEFINE INDEX IF NOT EXISTS idx_rule_check_findings_run_id ON TABLE rule_check_fi
 DEFINE INDEX IF NOT EXISTS idx_rule_check_findings_run_rule ON TABLE rule_check_findings FIELDS run_id, rule_id;
 DEFINE INDEX IF NOT EXISTS idx_rule_check_findings_run_engine ON TABLE rule_check_findings FIELDS run_id, engine;
 DEFINE INDEX IF NOT EXISTS idx_rule_check_findings_fingerprint ON TABLE rule_check_findings FIELDS fingerprint;
+
+DEFINE TABLE IF NOT EXISTS rule_check_waivers SCHEMALESS;
+DEFINE INDEX IF NOT EXISTS idx_rule_check_waivers_fingerprint ON TABLE rule_check_waivers FIELDS fingerprint UNIQUE;
+DEFINE INDEX IF NOT EXISTS idx_rule_check_waivers_status ON TABLE rule_check_waivers FIELDS status;
+DEFINE INDEX IF NOT EXISTS idx_rule_check_waivers_rule_id ON TABLE rule_check_waivers FIELDS rule_id;
+
+DEFINE TABLE IF NOT EXISTS rule_check_waiver_audit SCHEMALESS;
+DEFINE INDEX IF NOT EXISTS idx_rule_check_waiver_audit_fp ON TABLE rule_check_waiver_audit FIELDS fingerprint;
