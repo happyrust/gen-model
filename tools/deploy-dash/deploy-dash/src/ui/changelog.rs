@@ -64,15 +64,57 @@ pub struct ChangelogRelease {
 }
 
 pub const LATEST_TARGETS: &[(CompFilter, &str, &str)] = &[
-    (CompFilter::DeployDash, "监控面板", "0.1.11"),
-    (CompFilter::Backend, "后端", "0.1.59"),
-    (CompFilter::Stack, "stack 入口", "0.5.2"),
+    (CompFilter::DeployDash, "监控面板", "0.1.12"),
+    (CompFilter::Backend, "后端", "0.1.60"),
+    (CompFilter::Stack, "stack 入口", "0.5.3"),
     (CompFilter::Frontend, "前端", "0.2.14"),
     (CompFilter::PlantUi, "plant-ui", "0.1.20"),
     (CompFilter::RsServer, "rs-server", "0.2.0"),
 ];
 
 pub const RELEASES: &[ChangelogRelease] = &[
+    ChangelogRelease {
+        id: "2026-12-04-r20",
+        date: "2026-12-04",
+        headline: "SurrealQL 架构 v4 统一收口与版本台账落库，全仓多跳层级查询全面迁移至 tree_idx",
+        tag: "20261204-0.1.60-r20",
+        sections: &[
+            ChangelogSection {
+                comp: CompFilter::DeployDash,
+                comp_label: "监控部署面板与代理 (deploy-dash / deploy-agent / web-vue)",
+                version: "0.1.12 (Web 0.3.4)",
+                items: &[
+                    "桌面端与网页端「帮助 / 更新日志」同步升级至 20261204-0.1.60-r20，实时对照后端 0.1.60、面板 0.1.12 与 stack 0.5.3 基线。",
+                ],
+            },
+            ChangelogSection {
+                comp: CompFilter::Backend,
+                comp_label: "后端 (aios-database / gen-model)",
+                version: "0.1.60",
+                items: &[
+                    "SurrealQL 脚本统一收口至 aios_core/resource/surreal/，新增数据库架构版本号 v4、surreal_schema_meta / surreal_schema_changelog 台账、初始化自检与降级保护。",
+                    "全面完成多跳层级查询迁移至 tree_idx：新增 fn::ancestors_with_world / fn::subtree_depth，fn::find_deep_children_type(s) 下推 noun 过滤，fn::ancestor 退为历史版本与兜底备用；覆盖 gen-model 与 aios_core 祖先、子孙、房间、设备及材料表查询。",
+                    "修复 preload_generation_root_closure 暂存隔离、can_read_live_index 暂存读门控与 project_hd / project_hh 房间码特性隔离。",
+                ],
+            },
+            ChangelogSection {
+                comp: CompFilter::Stack,
+                comp_label: "一键部署入口与打包工具 (stack.ps1 / stack.sh)",
+                version: "0.5.3",
+                items: &[
+                    "New-StackRelease.ps1 与 Linux CI 打包自动回退读取 vendor/old-aios-core/resource/surreal 权威脚本，并同步对齐 rs-server/resource/surreal 至架构 v4。",
+                ],
+            },
+            ChangelogSection {
+                comp: CompFilter::Frontend,
+                comp_label: "前端 (plant3d-web)",
+                version: "0.2.14",
+                items: &[
+                    "沿用并对齐 plant3d-web v0.2.14（release/v0.2.14 @ 90f8ca296），与 aios-database 0.1.60 及 rs-server 0.2.0 配套打包。",
+                ],
+            },
+        ],
+    },
     ChangelogRelease {
         id: "2026-12-04-r19",
         date: "2026-12-04",
@@ -401,15 +443,15 @@ mod tests {
         assert_eq!(LATEST_TARGETS.len(), 6);
         let by_comp: std::collections::HashMap<_, _> = LATEST_TARGETS.iter().map(|(c, _, v)| (*c as u8, *v)).collect();
         assert_eq!(by_comp.get(&(CompFilter::DeployDash as u8)), Some(&env!("CARGO_PKG_VERSION")));
-        assert_eq!(by_comp.get(&(CompFilter::Backend as u8)), Some(&"0.1.59"));
-        assert_eq!(by_comp.get(&(CompFilter::Stack as u8)), Some(&"0.5.2"));
+        assert_eq!(by_comp.get(&(CompFilter::Backend as u8)), Some(&"0.1.60"));
+        assert_eq!(by_comp.get(&(CompFilter::Stack as u8)), Some(&"0.5.3"));
     }
 
     #[test]
     fn clean_ver_and_extract_current_version_handle_prefixed_and_stopped_services() {
         assert_eq!(clean_ver("plant3d-web 0.2.14（nginx）"), "0.2.14");
         assert_eq!(clean_ver("rs-server 0.2.0"), "0.2.0");
-        assert_eq!(clean_ver("0.1.59+g72182e2c"), "0.1.59");
+        assert_eq!(clean_ver("0.1.60+g845a4dd3"), "0.1.60");
         assert_eq!(clean_ver("0.2.12-r7"), "0.2.12-r7");
 
         use crate::data::StackDriver as _;
@@ -427,8 +469,8 @@ mod tests {
             }
         };
         driver.shutdown(false);
-        snap.stack_version = "0.5.2".to_string();
-        snap.backend_exe_note = "aios-database 0.1.59".to_string();
+        snap.stack_version = "0.5.3".to_string();
+        snap.backend_exe_note = "aios-database 0.1.60".to_string();
         for sv in &mut snap.services {
             match sv.svc {
                 Svc::Backend => sv.version.clear(),
@@ -441,8 +483,8 @@ mod tests {
             }
         }
 
-        assert_eq!(extract_current_version(Some(&snap), CompFilter::Stack), "0.5.2");
-        assert_eq!(extract_current_version(Some(&snap), CompFilter::Backend), "0.1.59");
+        assert_eq!(extract_current_version(Some(&snap), CompFilter::Stack), "0.5.3");
+        assert_eq!(extract_current_version(Some(&snap), CompFilter::Backend), "0.1.60");
         assert_eq!(extract_current_version(Some(&snap), CompFilter::Frontend), "0.2.14");
         assert_eq!(extract_current_version(Some(&snap), CompFilter::RsServer), "未启用");
 

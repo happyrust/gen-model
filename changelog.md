@@ -1,5 +1,16 @@
 ## 2026-12-04
 
+### 后端升至 0.1.60、部署面板/代理升至 0.1.12 (Web 0.3.4)、stack 升至 0.5.3（`20261204-0.1.60-r20`）
+
+- **后端 (`aios-database` 0.1.60 / `aios_core @ 9c621c72`)**：
+  - 全部 SurrealQL 权威脚本统一收口至 `old-aios-core/resource/surreal/`（移除 `gen-model/resource/surreal/` 与旧副本），统一初始化入口与自检并写入数据库架构版本号 `v4` 及变更日志表（`surreal_schema_meta:current`、`surreal_schema_changelog:1..4`），默认开启降级保护。
+  - 全面完成尚未迁移的多跳层级查询到 `tree_idx`：新增 `fn::ancestors_with_world`、`fn::subtree_depth`，`fn::subtree` 与 `fn::find_deep_children_type(s)` 改为索引直查并下推 `noun` 过滤，`fn::ancestor` 退为历史版本与兜底备用方案；迁移 `gen-model`（`helper`、`model_update_plan`、`equip_model`、`preload`、`db_tree`、`cata_model`）及 `aios_core`（`query`、`graph`、`room/algorithm`、材料表/房间 `.surql`）多跳查询。
+  - 修复 `preload_generation_root_closure` 暂存读隔离与 `tree_idx` 活动库读开关（`can_read_live_index`）、`table_parity` 控制面表口径，并严格按 `project_hd` 特性门控 `fn::room_code` 标记与保留既有库口径。
+- **部署面板与代理 (`deploy-dash` / `deploy-agent` / `deploy-dash-proto` 0.1.12，`web-vue` 0.3.4)**：
+  - 桌面端与内嵌 Web 控制台「帮助 / 更新日志」汇总同步升至 `20261204-0.1.60-r20`，实时对照 `aios-database 0.1.60`、`deploy-dash 0.1.12` 与 `stack 0.5.3` 基线。
+- **部署入口 (`stack` 0.5.3)**：
+  - `New-StackRelease.ps1` 与 Linux CI 打包支持自动回退读取 `vendor/old-aios-core/resource/surreal` 权威脚本，并将 v4 脚本同步对齐至 `rs-server/resource/surreal`。
+
 ### 后端升至 0.1.59、部署面板/代理升至 0.1.11 (Web 0.3.3)、stack 升至 0.5.2（`20261204-0.1.59-r19`）
 
 - **后端 (`aios-database` 0.1.59)**：
