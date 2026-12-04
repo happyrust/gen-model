@@ -15,18 +15,19 @@ const status = useStatusStore();
 const hex = useHexStore();
 
 const st = status.lastStatus;
-const fails: Array<{ at?: string; dbnum?: unknown; message?: string }> = recentFails(st && st.jobs_summary);
+const fails: Array<{ at?: string; dbnum?: unknown; message?: string; id?: unknown }> = recentFails(st && st.jobs_summary);
 const rows = fails.map((f) => ({
   dbnum: typeof f.dbnum === 'number' && f.dbnum > 0 ? f.dbnum : Number(f.dbnum) || 0,
+  failureId: typeof f.id === 'string' ? f.id : '',
   head: `${fmtShortTime(f.at)}　库 ${f.dbnum == null ? '' : f.dbnum}`,
   message: f.message || ''
 }));
 const ops: string = (st && st.urls && safeUrl(st.urls.ops, fleet.origin)) || '';
 const toQueue = ui.curView !== 'queue';
 
-function openRowHex(dbnum: number, msg: string): void {
+function openRowHex(dbnum: number, msg: string, failureId: string): void {
   if (!(dbnum > 0)) return;
-  hex.openHex({ dbnum, errorReason: msg });
+  hex.openHex({ dbnum, errorReason: msg, failureId });
 }
 
 function goQueue(): void {
@@ -37,7 +38,7 @@ function goQueue(): void {
 
 <template>
   <div class="pop-title">近 24 小时失败 {{ fails.length }} 次</div>
-  <div v-for="(r, i) in rows" :key="i" class="pop-row bad"><AppIcon name="x" cls="sm" /><span class="pop-row-text"><span>{{ r.head }} <button v-if="r.dbnum > 0" type="button" class="link-btn" data-act="open-fail-hex" @click.stop="openRowHex(r.dbnum, r.message)">查看 Hex</button></span><span class="pop-row-sub">{{ r.message }}</span></span></div>
+  <div v-for="(r, i) in rows" :key="i" class="pop-row bad"><AppIcon name="x" cls="sm" /><span class="pop-row-text"><span>{{ r.head }} <button v-if="r.dbnum > 0" type="button" class="link-btn" data-act="open-fail-hex" @click.stop="openRowHex(r.dbnum, r.message, r.failureId)">查看 Hex</button></span><span class="pop-row-sub">{{ r.message }}</span></span></div>
   <div v-if="toQueue || ops" class="pop-sep"></div>
   <button v-if="toQueue" type="button" class="pop-item" @click="goQueue"><AppIcon name="ext" />去增量任务页</button>
   <button v-if="ops" type="button" class="pop-item" @click="status.runAct({ label: '打开后端运维面板', href: ops })"><AppIcon name="ext" />打开后端运维面板</button>

@@ -216,6 +216,8 @@ struct DataHalfReport {
     leaf: StreamedBaseline,
     /// 父层补缺摄入了母库（`Fresh`，已有行赢）；补过之后 `parsed_count` 不再能与 pe 行数对账。
     parent_filled: bool,
+    /// 入库时已经送进属性 lane 的层级索引（[`send_tree_index`]）；状态行等收尾那一笔写。
+    tree_index: Option<crate::data_interface::tree_idx::IngestIndex>,
 }
 
 /// 跑一次初始化。返回 `Err` = 库里已经清干净（或清不干净也已经报出来），下一轮从 0 重来。
@@ -354,6 +356,19 @@ pub(crate) async fn initialize(
         }
     }
 
+    // 入库时写下的索引只在它算过的元素与库里的 `pe` 行一样多时才算数；对不上（库里有这一次没流过的行）就不写
+    // 状态行，索引交给收尾之后的后台对账重对。
+    let tree_index = data.tree_index.filter(|index| {
+        let complete = index.elements == pe_count;
+        if !complete {
+            log::warn!(
+                "[tree_idx] dbnum={dbnum} 入库时算索引用了 {} 个元素，库里有 {pe_count} 行 pe，不写状态行，留给后台对账",
+                index.elements
+            );
+        }
+        complete
+    });
+
     let warnings = model.warnings(dbnum);
 
     // ── 空间树：盒子在内存里攒着，两 lane 都排空成功了才进树（ADR-077 D5 (b)）──────────────
@@ -374,7 +389,10 @@ pub(crate) async fn initialize(
         dbnum,
         target_sesno: request.file_latest_sesno,
         target_time: request.target_time.clone(),
-        data: Some(TaskDataOutcome { confirmed_empty }),
+        data: Some(TaskDataOutcome {
+            confirmed_empty,
+            tree_index,
+        }),
         model: model_outcome.clone(),
         // 初始化从 0 起算整库，连续性闸恒真（ADR-092 D2）。
         model_base_sesno: Some(0),
@@ -573,8 +591,9 @@ async fn data_half(
     extract_parent: Option<&Path>,
     sender: flume::Sender<WriteJob>,
 ) -> anyhow::Result<DataHalfReport> {
-    let leaf = baseline_ingest::stream_frozen_into(db_option, project, frozen, &sender).await?;
+    let mut leaf = baseline_ingest::stream_frozen_into(db_option, project, frozen, &sender).await?;
     let dbnum = leaf.dbnum;
+    let mut hierarchy = leaf.hierarchy.take();
     let parent = extract_parent
         .map(Path::to_path_buf)
         .or_else(|| crate::data_interface::extract_family::parent_path_of(file_path))
@@ -592,14 +611,22 @@ async fn data_half(
                 // 母库的旧版本覆盖；目标会话取母库最新。
                 let parent_frozen =
                     baseline_ingest::frozen_source_for(&parent, dbnum, &leaf.db_type, None)?;
-                baseline_ingest::stream_frozen_into(db_option, project, &parent_frozen, &sender)
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "dbnum={dbnum} 父层补解析失败 {}；不推进 applied_sesno",
-                            parent.display()
-                        )
-                    })?;
+                let parent_streamed =
+                    baseline_ingest::stream_frozen_into(db_option, project, &parent_frozen, &sender)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "dbnum={dbnum} 父层补解析失败 {}；不推进 applied_sesno",
+                                parent.display()
+                            )
+                        })?;
+                // 母库那一遍的元素接在叶子后面，去重时先到的算数（[`first_wins`]）。
+                hierarchy = hierarchy
+                    .zip(parent_streamed.hierarchy)
+                    .map(|(mut elements, parent)| {
+                        elements.extend(parent);
+                        elements
+                    });
                 parent_filled = true;
             }
             Err(error) => anyhow::bail!(
@@ -608,11 +635,66 @@ async fn data_half(
             ),
         }
     }
+    let tree_index = match hierarchy {
+        Some(elements) => send_tree_index(dbnum, &first_wins(elements), &sender).await?,
+        None => None,
+    };
     drop(sender);
     Ok(DataHalfReport {
         leaf,
         parent_filled,
+        tree_index,
     })
+}
+
+/// 同一个 refno 只留先流进来的那一个：叶子在前、母库在后，与 `Fresh`（`INSERT IGNORE`，已有行赢）落库的结果一致。
+fn first_wins(
+    elements: Vec<crate::data_interface::tree_idx::Element>,
+) -> Vec<crate::data_interface::tree_idx::Element> {
+    let mut seen = std::collections::HashSet::with_capacity(elements.len());
+    elements
+        .into_iter()
+        .filter(|element| seen.insert(element.refno))
+        .collect()
+}
+
+/// 入库时直接写层级索引（ADR-114 D3）：叶子与父层补缺都流完了，整库的属主关系都在手里，一次算出全部路径，
+/// 经同一条属性 lane 写进库（单写者、失败裁决、先排空再清库都照旧）。状态行不在这里写：收尾那一笔与数据水位一起写，
+/// 没走到收尾的任何情形都没有状态行，半套索引不会被当成可用。库不能建索引时只出声，留给收尾之后的后台对账。
+async fn send_tree_index(
+    dbnum: u32,
+    elements: &[crate::data_interface::tree_idx::Element],
+    sender: &flume::Sender<WriteJob>,
+) -> anyhow::Result<Option<crate::data_interface::tree_idx::IngestIndex>> {
+    let render_started = Instant::now();
+    let (statements, index) = match crate::data_interface::tree_idx::render_ingest(dbnum, elements) {
+        Ok(rendered) => rendered,
+        Err(reason) => {
+            println!("[tree_idx] dbnum={dbnum} 入库时不写索引：{reason}；收尾之后由后台对账处理");
+            return Ok(None);
+        }
+    };
+    let render_ms = render_started.elapsed().as_millis();
+    crate::data_interface::tree_idx::wait_for_reconcile(dbnum).await;
+    let enqueue_started = Instant::now();
+    let transactions = statements.len();
+    for (number, sql) in statements.into_iter().enumerate() {
+        sender
+            .send_async(WriteJob::new(
+                sql,
+                format!("tree_idx dbnum={dbnum} tx#{number}"),
+            ))
+            .await
+            .map_err(|error| anyhow::anyhow!("dbnum={dbnum} 层级索引送进属性 lane 失败: {error}"))?;
+    }
+    let enqueue_ms = enqueue_started.elapsed().as_millis();
+    println!(
+        "[tree_idx] dbnum={dbnum} 入库时写索引：{} 个元素，{} 行，{} 个属主行缺失，{transactions} 笔，渲染 {render_ms} ms，入队 {enqueue_ms} ms",
+        index.elements,
+        index.rows,
+        index.dangling,
+    );
+    Ok(Some(index))
 }
 
 /// 模型半边：从文件枚举交付单元根 → 并行生成 → 逐片渲成事务文本 → 模型 lane。
@@ -1155,7 +1237,7 @@ mod tests {
             "收尾只有一笔"
         );
         assert!(
-            body.contains("data: Some(TaskDataOutcome { confirmed_empty })"),
+            body.contains("data: Some(TaskDataOutcome {\n            confirmed_empty,\n            tree_index,\n        }),"),
             "收尾那一笔同时盖 applied、收写入标记"
         );
         assert!(
@@ -1269,6 +1351,31 @@ mod tests {
         assert!(
             body.contains("return ModelHalfReport::no_models();"),
             "非 DESI 那条出口给 no_models，不给 skipped"
+        );
+    }
+
+    /// 父层补缺的元素接在叶子后面，同一个 refno 叶子那一份算数（`Fresh` 已有行赢）。
+    #[test]
+    fn the_leaf_wins_when_the_parent_fills_the_same_refno() {
+        use crate::data_interface::tree_idx::Element;
+        let refno = |n: u32| aios_core::RefU64::from_two_nums(7997 | (1 << 13), n);
+        let element = |n: u32, noun: &str| Element {
+            refno: refno(n),
+            owner: None,
+            noun: noun.to_owned(),
+            deleted: false,
+        };
+        let kept = super::first_wins(vec![
+            element(1, "LEAF"),
+            element(2, "LEAF"),
+            element(1, "PARENT"),
+            element(3, "PARENT"),
+        ]);
+        assert_eq!(
+            kept.iter()
+                .map(|element| (element.refno, element.noun.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(refno(1), "LEAF"), (refno(2), "LEAF"), (refno(3), "PARENT")]
         );
     }
 

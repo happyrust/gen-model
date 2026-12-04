@@ -26,6 +26,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use chrono::{DateTime, Local};
@@ -40,6 +41,32 @@ const FILE_SUFFIX: &str = ".jsonl";
 
 /// 回读时最多翻几天的文件。失败是低频事件，一周足够覆盖「周五出事周一来看」。
 const MAX_FILES_SCANNED: usize = 7;
+
+/// 记录编号的前缀：`bf-` 是批次失败（`batch_failure`），`bp-` 是 park（`batch_park`）。
+const FAILURE_ID_PREFIX: &str = "bf-";
+const PARK_ID_PREFIX: &str = "bp-";
+
+/// 能按编号打开的两种记录。副作用死信也有 `id` 一格，但那是队列行号，不是这里的编号。
+const ID_KINDS: [&str; 2] = ["batch_failure", "batch_park"];
+
+static RECORD_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 记录编号：`<前缀><落盘时刻 %Y%m%dT%H%M%S%.3f>-<dbnum>-<进程内序号>`，例如 `bf-20261203T130914.123-5100-1`。
+///
+/// 序号让同一毫秒、同一个库的两条也不撞号。时刻与同一条记录的 `at`、所在文件的日期是同一个 `now`，
+/// 所以 [`find_by_id`] 能据编号里的日子直接开那一天的文件。
+fn record_id(prefix: &str, now: DateTime<Local>, dbnum: u32) -> String {
+    let seq = RECORD_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}{}-{dbnum}-{seq}", now.format("%Y%m%dT%H%M%S%.3f"))
+}
+
+/// 编号的写法：1..=64 个 `[A-Za-z0-9._-]`，与部署代理校验 `failure_id` 的规则是同一条。
+pub fn is_valid_failure_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
 
 /// 一次失败批次的全部可记事实。
 ///
@@ -148,6 +175,7 @@ fn to_park_record(park: &BatchPark<'_>, now: DateTime<Local>) -> Value {
     json!({
         "event": "batch_park",
         "at": now.to_rfc3339(),
+        "id": record_id(PARK_ID_PREFIX, now, park.dbnum),
         "dbnum": park.dbnum,
         "db_type": park.db_type,
         "project": park.project,
@@ -304,11 +332,12 @@ fn to_record(failure: &BatchFailure<'_>, now: DateTime<Local>) -> Value {
     let max_attempts = park_after_of(failure.phase, failure.park_cause);
     let parked = failure.streak.is_some_and(|streak| streak >= max_attempts);
     let hex_context = failure.file_path.and_then(|fp| {
-        crate::web_service::db_hex::capture_failure_hex_context(fp, failure.reason)
+        super::db_hex_inspect::capture_failure_hex_context(fp, failure.dbnum, failure.reason)
     });
     json!({
         "event": "batch_failure",
         "at": now.to_rfc3339(),
+        "id": record_id(FAILURE_ID_PREFIX, now, failure.dbnum),
         "task_id": failure.task_id,
         "project": failure.project,
         "dbnum": failure.dbnum,
@@ -424,9 +453,18 @@ fn read_recent(
     };
     // 文件名带日期，字典序即时间序。每族只翻最近几天，坏库连着几周的记录不该让
     // 一次面板刷新去读整个目录。
+    // 两族分开数：混在一起按路径排时 `queue-stalls-` 整族排在 `batch-failures-` 前头，
+    // 停滞文件攒满两周就把批次失败整族挤出窗口。
     files.sort();
     files.reverse();
-    files.truncate(MAX_FILES_SCANNED * SOURCES.len());
+    let mut per_family = [0usize; SOURCES.len()];
+    files.retain(|path| {
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        SOURCES.iter().position(|prefix| name.starts_with(prefix)).is_some_and(|family| {
+            per_family[family] += 1;
+            per_family[family] <= MAX_FILES_SCANNED
+        })
+    });
 
     let mut records: Vec<Value> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
@@ -512,6 +550,50 @@ fn read_one(
         }
     }
     Ok(records)
+}
+
+/// 按编号找一条批次失败或 park 记录（`/api/v1/db-hex?failure_id=` 用）。
+///
+/// 只翻本族最近 [`MAX_FILES_SCANNED`] 个日文件，同 [`recent`] 的口径。先开编号里那一天的文件，没有再把其余几天
+/// 翻一遍：系统时钟被拨过时，编号上的日子未必是文件名上的。项目筛同 [`recent`]。没有 `id` 的老记录找不到。
+pub fn find_by_id(id: &str, project: Option<&str>) -> Option<Value> {
+    find_by_id_in(Path::new(DIRECTORY), id, project)
+}
+
+fn find_by_id_in(directory: &Path, id: &str, project: Option<&str>) -> Option<Value> {
+    if !is_valid_failure_id(id) {
+        return None;
+    }
+    let file_name = |path: &PathBuf| path.file_name().and_then(|name| name.to_str()).map(str::to_string);
+    let mut files = daily_files(directory).ok()?;
+    files.retain(|path| file_name(path).is_some_and(|name| name.starts_with(FILE_PREFIX)));
+    files.sort();
+    files.reverse();
+    files.truncate(MAX_FILES_SCANNED);
+    if let Some(day) = id_day(id) {
+        let wanted = format!("{FILE_PREFIX}{day}{FILE_SUFFIX}");
+        if let Some(at) = files.iter().position(|path| file_name(path).as_deref() == Some(wanted.as_str())) {
+            let that_day = files.remove(at);
+            files.insert(0, that_day);
+        }
+    }
+    files.iter().find_map(|path| {
+        read_one(path, &ID_KINDS, project, None)
+            .ok()?
+            .into_iter()
+            .find(|record| record.get("id").and_then(Value::as_str) == Some(id))
+    })
+}
+
+/// 编号里的日子（`YYYY-MM-DD`）；不是本模块写法的编号为 `None`。
+fn id_day(id: &str) -> Option<String> {
+    let rest = id
+        .strip_prefix(FAILURE_ID_PREFIX)
+        .or_else(|| id.strip_prefix(PARK_ID_PREFIX))?;
+    let digits = rest
+        .get(..8)
+        .filter(|digits| digits.bytes().all(|b| b.is_ascii_digit()))?;
+    Some(format!("{}-{}-{}", &digits[..4], &digits[4..6], &digits[6..]))
 }
 
 #[cfg(test)]
@@ -1057,6 +1139,7 @@ mod tests {
     #[test]
     fn to_record_attaches_hex_context_when_file_is_readable() {
         let dir = fixture("hex-ctx");
+        fs::create_dir_all(&dir).expect("mkdir");
         let db_file = dir.join("ams5100_0001");
         let mut raw = vec![0u8; 4 * 2048];
         raw[0x34..0x38].copy_from_slice(&512u32.to_be_bytes());
@@ -1123,6 +1206,123 @@ mod tests {
             Local::now(),
         );
         assert!(no_file["hex_context"].is_null());
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// 每条失败与 park 记录都带一个面板能回传的编号；同一毫秒、同一个库连落两条也不撞号。
+    #[test]
+    fn every_failure_and_park_record_carries_a_distinct_well_formed_id() {
+        let now = Local::now();
+        let first = to_record(&failure("t", 5100, "boom"), now);
+        let second = to_record(&failure("t", 5100, "boom"), now);
+        let id = first["id"].as_str().expect("failure id");
+        assert!(is_valid_failure_id(id), "{id}");
+        let stamp = now.format("%Y%m%dT%H%M%S%.3f").to_string();
+        assert!(id.starts_with(&format!("bf-{stamp}-5100-")), "{id}");
+        assert_ne!(first["id"], second["id"], "同一毫秒的两条撞号了");
+        assert_eq!(id_day(id), Some(now.format("%Y-%m-%d").to_string()));
+
+        let park = to_park_record(
+            &BatchPark {
+                dbnum: 5100,
+                db_type: "DICT",
+                project: "JEU",
+                phase: "meta",
+                streak: 3,
+                max_attempts: 3,
+                cause: crate::data_interface::batch_worker::ParkCause::DataBatch,
+                end_sesno: 27,
+                file_path: None,
+                last_reason: "boom",
+                first_at: "2026-12-03T13:00:00+08:00",
+                last_at: "2026-12-03T13:09:14+08:00",
+            },
+            now,
+        );
+        let park_id = park["id"].as_str().expect("park id");
+        assert!(park_id.starts_with(&format!("bp-{stamp}-5100-")), "{park_id}");
+        assert!(is_valid_failure_id(park_id), "{park_id}");
+    }
+
+    #[test]
+    fn the_id_rule_matches_the_agent() {
+        assert!(is_valid_failure_id("bf-20261203T130914.123-5100-1"));
+        assert!(is_valid_failure_id(&"a".repeat(64)));
+        assert!(!is_valid_failure_id(""));
+        assert!(!is_valid_failure_id(&"a".repeat(65)));
+        assert!(!is_valid_failure_id("bf 1"));
+        assert!(!is_valid_failure_id("bf-1/../x"));
+        assert!(!is_valid_failure_id("bf-编号"));
+    }
+
+    /// 按编号只认批次失败与 park 两种记录；没有 `id` 的老记录、别的项目的记录、编号对不上的都找不到。
+    #[test]
+    fn find_by_id_opens_exactly_that_record() {
+        let dir = fixture("find-by-id");
+        let now = Local::now();
+        let path = daily_path(&dir, now);
+        append_json_line(
+            &path,
+            &json!({ "event": "batch_failure", "at": now.to_rfc3339(), "project": "JEU", "dbnum": 5100, "reason": "老记录" }),
+        )
+        .expect("append old");
+        let wanted = to_record(&failure("t", 5100, "要找的这条"), now);
+        append_json_line(&path, &wanted).expect("append wanted");
+        append_json_line(&path, &to_record(&failure("t", 5100, "同库另一条"), now)).expect("append other");
+        append_json_line(
+            &path,
+            &json!({ "event": "side_effect_dead_letter", "at": now.to_rfc3339(), "id": "dl-5100-1", "dbnum": 5100 }),
+        )
+        .expect("append dead letter");
+        // 时钟被拨过：编号上的日子与文件名对不上，也要靠翻窗口找到。
+        append_json_line(
+            &path,
+            &json!({ "event": "batch_failure", "at": now.to_rfc3339(), "id": "bf-20200101T000000.000-5100-7", "project": "JEU", "dbnum": 5100, "reason": "拨过钟" }),
+        )
+        .expect("append skewed");
+
+        let id = wanted["id"].as_str().expect("id");
+        let found = find_by_id_in(&dir, id, Some("JEU")).expect("found by id");
+        assert_eq!(found["reason"], "要找的这条");
+        assert_eq!(found["id"], id);
+        assert_eq!(
+            find_by_id_in(&dir, "bf-20200101T000000.000-5100-7", None).map(|r| r["reason"].clone()),
+            Some(json!("拨过钟"))
+        );
+        assert!(find_by_id_in(&dir, id, Some("ACP")).is_none(), "别的项目的记录不认");
+        assert!(find_by_id_in(&dir, "dl-5100-1", None).is_none(), "死信的 id 不归这里");
+        assert!(find_by_id_in(&dir, "bf-20261203T000000.000-5100-999", None).is_none());
+        assert!(find_by_id_in(&dir, "bad id", None).is_none());
+        assert!(find_by_id_in(&fixture("find-by-id-absent"), id, None).is_none());
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// 两族分开数天数：停滞文件攒了两周多，也不能把批次失败整族挤出回读窗口。
+    #[test]
+    fn many_days_of_stall_files_do_not_hide_the_failures() {
+        let dir = fixture("stalls-crowd-out");
+        let _ = fs::remove_dir_all(&dir);
+        let stall_prefix = crate::data_interface::queue_stall_diagnostics::FILE_PREFIX;
+        for day in 1..=20 {
+            let path = dir.join(format!("{stall_prefix}2026-11-{day:02}{FILE_SUFFIX}"));
+            append_json_line(&path, &json!({ "event": "queue_stall", "at": format!("2026-11-{day:02}T08:00:00+08:00") }))
+                .expect("append stall");
+        }
+        let failures = dir.join(format!("{FILE_PREFIX}2026-11-20{FILE_SUFFIX}"));
+        append_json_line(
+            &failures,
+            &json!({ "event": "batch_failure", "at": "2026-11-20T09:00:00+08:00", "dbnum": 5100, "reason": "boom" }),
+        )
+        .expect("append failure");
+
+        let got = read_recent(&dir, &["batch_failure", "batch_park"], None, None, 0);
+        let records = got["records"].as_array().expect("records");
+        assert_eq!(records.len(), 1, "{got}");
+        assert_eq!(records[0]["dbnum"], 5100);
+        let stalls = read_recent(&dir, &["queue_stall"], None, None, 0);
+        assert_eq!(stalls["records"].as_array().map(Vec::len), Some(MAX_FILES_SCANNED), "停滞也只翻最近几天");
 
         fs::remove_dir_all(&dir).expect("cleanup");
     }

@@ -3,7 +3,7 @@
 import { computed } from 'vue';
 import ModalFrame from '../components/common/ModalFrame.vue';
 import AppIcon from '../components/icons/AppIcon.vue';
-import { useHexStore } from '../stores/hexStore';
+import { dumpSource, sourceText, useHexStore, type HexHighlight } from '../stores/hexStore';
 import { useUiStore } from '../stores/uiStore';
 
 const hex = useHexStore();
@@ -24,13 +24,41 @@ const pageLabel = computed(() => {
   return d.page != null ? `Extent ${d.extent} · Page ${d.page} / ${d.page_count}` : `Extent ${d.extent}`;
 });
 
+function lineMarked(offset: number, highlights: HexHighlight[] | undefined): boolean {
+  if (!highlights?.length) return false;
+  const lineEnd = offset + 16;
+  return highlights.some((h) => h.offset < lineEnd && offset < h.offset + h.len);
+}
+
 const hexLinesText = computed(() => {
   const d = hex.dump;
   if (!d || !d.lines.length) return '（该范围内无字节数据）';
-  return d.lines.map((l) => `${l.offset_hex}  ${l.hex}  |${l.ascii}|`).join('\n');
+  return d.lines
+    .map((l) => {
+      if (l.crc8) {
+        const mark = lineMarked(l.offset, d.highlights) ? ' !' : '';
+        return `${l.offset_hex}  ${l.hex}  |${l.ascii.padEnd(16, ' ')}|  ${l.crc8}${mark}`;
+      }
+      return `${l.offset_hex}  ${l.hex}  |${l.ascii}|`;
+    })
+    .join('\n');
+});
+
+function markLabel(h: HexHighlight): string {
+  return `0x${h.offset.toString(16).padStart(8, '0')}+${h.len}`;
+}
+
+const pageTypeLabel = computed(() => {
+  const d = hex.dump;
+  if (!d || !d.page_type_hex) return '非页首对齐';
+  const kind = d.page_kind ? ` · ${d.page_kind}` : '';
+  return `${d.page_type_hex} (${d.page_type_be})${kind}`;
 });
 
 const displayReason = computed(() => hex.errorReason || hex.dump?.error_reason || '');
+const srcText = computed(() => (hex.dump ? sourceText(hex.dump) : ''));
+// 要的是失败时保存的字节，拿到的却是当前文件（老后端，或那条记录没存字节）。
+const srcFallback = computed(() => !!hex.failureId && hex.view === 'captured' && dumpSource(hex.dump) === 'current');
 </script>
 
 <template>
@@ -75,6 +103,12 @@ const displayReason = computed(() => hex.errorReason || hex.dump?.error_reason |
           <button type="button" class="btn-sm" data-act="hex-next" :disabled="!hex.dump || !hex.dump.truncated" @click="hex.jumpNext()">下一段</button>
         </div>
 
+        <div v-if="hex.failureId" class="hex-toolbar-group">
+          <span class="hex-lbl">看哪份字节</span>
+          <button type="button" class="btn-sm" :class="{ primary: hex.view === 'captured' }" data-act="hex-view-captured" :aria-pressed="hex.view === 'captured' ? 'true' : 'false'" @click="hex.setView('captured')">失败时保存的字节</button>
+          <button type="button" class="btn-sm" :class="{ primary: hex.view === 'current' }" data-act="hex-view-current" :aria-pressed="hex.view === 'current' ? 'true' : 'false'" @click="hex.setView('current')">当前文件</button>
+        </div>
+
         <div class="hex-toolbar-group">
           <label class="hex-lbl">Ext <input v-model="hex.extentInput" type="number" min="1" max="65535" class="hex-inp sm" /></label>
           <label class="hex-lbl">Page <input v-model="hex.pageInput" type="number" min="0" class="hex-inp md" /></label>
@@ -98,18 +132,36 @@ const displayReason = computed(() => hex.errorReason || hex.dump?.error_reason |
       <div v-else-if="hex.loading && !hex.dump" class="hex-notice">正在读取二进制页内容…</div>
 
       <div v-if="hex.dump" id="hex-capture-card" class="hex-card" :class="{ 'is-photo': hex.photoMode }">
+        <div v-if="hex.dump.diag_code" class="hex-diag-code" data-hex-diag="">{{ hex.dump.diag_code }}</div>
         <div v-if="displayReason" class="hex-err-banner">
           <strong>错误信息：</strong>{{ displayReason }}
         </div>
 
         <div class="hex-meta-grid">
+          <div class="hex-kv hex-kv-wide"><span class="k">数据来源</span><span class="v" :class="{ 'hex-src-fallback': srcFallback }" data-hex-source="">{{ srcText }}</span></div>
+          <div v-if="hex.dump.note" class="hex-kv hex-kv-wide"><span class="k">说明</span><span class="v">{{ hex.dump.note }}</span></div>
           <div class="hex-kv"><span class="k">文件</span><span class="v">{{ hex.dump.file_name }} ({{ hex.dump.file_size }} B)</span></div>
           <div class="hex-kv"><span class="k">物理页</span><span class="v">{{ pageLabel }}</span></div>
           <div class="hex-kv"><span class="k">页大小</span><span class="v">{{ hex.dump.page_size_bytes }} B ({{ hex.dump.page_size_words ?? '坏' }} words)<span v-if="hex.dump.page_size_assumed" class="hex-assumed"> 按2048推算</span></span></div>
           <div class="hex-kv"><span class="k">偏移范围</span><span class="v">{{ rangeLabel }}</span></div>
-          <div class="hex-kv"><span class="k">页类型(BE)</span><span class="v">{{ hex.dump.page_type_hex ? `${hex.dump.page_type_hex} (${hex.dump.page_type_be})` : '非页首对齐' }}</span></div>
+          <div class="hex-kv"><span class="k">页类型(BE)</span><span class="v">{{ pageTypeLabel }}</span></div>
           <div class="hex-kv"><span class="k">前 4 字(BE)</span><span class="v">{{ hex.dump.first_words_be.join(' ') || '—' }}</span></div>
           <div class="hex-kv hex-kv-wide"><span class="k">分片 SHA256</span><span class="v">{{ hex.dump.slice_sha256 }}</span></div>
+        </div>
+
+        <div v-if="hex.dump.header_fields?.length" class="hex-fields" data-hex-fields="">
+          <div v-for="f in hex.dump.header_fields" :key="f.rel + f.name" class="hex-field-row">
+            <span class="hex-field-rel">{{ f.rel }}</span>
+            <span class="hex-field-name">{{ f.name }}</span>
+            <span class="hex-field-val">{{ f.value_hex }} ({{ f.value }})</span>
+            <span v-if="f.note" class="hex-field-note">{{ f.note }}</span>
+          </div>
+        </div>
+
+        <div v-if="hex.dump.highlights?.length" class="hex-marks" data-hex-marks="">
+          <div v-for="h in hex.dump.highlights" :key="h.offset + ':' + h.len" class="hex-mark-row">
+            <strong>! {{ markLabel(h) }}</strong> {{ h.why }}
+          </div>
         </div>
 
         <pre class="hex-pre">{{ hexLinesText }}</pre>
@@ -122,34 +174,3 @@ const displayReason = computed(() => hex.errorReason || hex.dump?.error_reason |
     </div>
   </ModalFrame>
 </template>
-
-<style scoped>
-.hex-head-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.hex-loc-badge { font-size: 12px; color: var(--accent-text); background: var(--accent-bg); padding: 2px 8px; border-radius: 999px; border: 1px solid var(--accent-line); }
-.hex-body { gap: 10px; }
-.hex-toolbar { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--soft); }
-.hex-toolbar-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.hex-lbl { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }
-.hex-inp { height: 26px; padding: 2px 6px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--page); color: var(--ink); font-family: var(--mono); font-size: 12px; }
-.hex-inp.sm { width: 54px; }
-.hex-inp.md { width: 76px; }
-.hex-inp.lg { width: 108px; }
-.hex-notice { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--soft); font-size: 13px; }
-.hex-notice.warn { border-color: var(--warn-line); background: var(--warn-bg); color: var(--warn-ink); }
-.hex-notice.bad { border-color: var(--bad-line); background: var(--bad-bg); color: var(--bad-ink); }
-.hex-card { display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--page); }
-.hex-err-banner { padding: 8px 10px; border-radius: var(--radius); background: var(--warn-bg); border: 1px solid var(--warn-line); color: var(--warn-ink); font-size: 12px; word-break: break-word; user-select: text; }
-.hex-meta-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 14px; font-size: 12px; }
-.hex-kv { display: grid; grid-template-columns: 78px minmax(0, 1fr); gap: 6px; min-width: 0; }
-.hex-kv-wide { grid-column: 1 / -1; }
-.hex-kv .k { color: var(--muted); }
-.hex-kv .v { font-family: var(--mono); word-break: break-all; user-select: text; }
-.hex-assumed { color: var(--warn-text); font-weight: 600; }
-.hex-pre { margin: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--soft); font-family: var(--mono); font-size: 12.5px; line-height: 1.48; overflow-x: auto; white-space: pre; user-select: text; color: var(--ink); }
-.hex-card.is-photo { background: #ffffff; color: #000000; border: 2px solid #000000; padding: 14px 16px; }
-.hex-card.is-photo .hex-err-banner { background: #fff8e1; color: #000000; border: 1.5px solid #000000; font-size: 13px; }
-.hex-card.is-photo .hex-kv .k { color: #222222; font-weight: 600; }
-.hex-card.is-photo .hex-kv .v { color: #000000; font-size: 13px; font-weight: 600; }
-.hex-card.is-photo .hex-pre { background: #ffffff; color: #000000; border: 1.5px solid #000000; font-size: 14.5px; font-weight: 600; line-height: 1.55; }
-.hex-foot-tip { font-size: 12px; color: var(--muted); }
-</style>

@@ -5,6 +5,7 @@ import { useConfigStore } from './configStore';
 import { useDataStore } from './dataStore';
 import { useDbnumsStore } from './dbnumsStore';
 import { useFleetStore, type ParsedShare } from './fleetStore';
+import { useHexStore } from './hexStore';
 import { useJobsStore } from './jobsStore';
 import { useLogStore } from './logStore';
 import { useMetaRulesStore } from './metaRulesStore';
@@ -72,6 +73,7 @@ export function bootApp(): void {
   const metaRules = useMetaRulesStore();
   const project = useProjectStore();
   const names = useNameDiffStore();
+  const hex = useHexStore();
 
   // 切换目标时各 store 要做的事，顺序照旧实现的 switchTargetServer()：
   // 先存好旧目标的历史；清状态、日志、版本、「自己下的任务」和任务盯守；然后重起状态轮询、让代理马上检查一遍，
@@ -86,6 +88,7 @@ export function bootApp(): void {
   fleet.onTargetSwitch({ resetForTarget: names.resetForTarget });
   fleet.onTargetSwitch({ resetForTarget: data.resetForTarget });
   fleet.onTargetSwitch({ resetForTarget: metaRules.resetForTarget });
+  fleet.onTargetSwitch({ resetForTarget: hex.resetForTarget });
   fleet.onTargetSwitch({ afterSwitch: () => { void fleet.loadAgentInfo(); } });
   fleet.onTargetSwitch({ afterSwitch: config.afterSwitch });
   fleet.onTargetSwitch({ afterSwitch: upgrade.afterSwitch });
@@ -109,6 +112,7 @@ export function bootApp(): void {
       void fleet.loadAgentInfo();
       void config.loadConfig();
       void upgrade.loadServiceVersions(true);
+      if (ui.isModalOpen('binary-hex-modal') && hex.needLogin) hex.jumpAuto();
     }
   });
 
@@ -136,6 +140,7 @@ export function bootApp(): void {
     if (fleet.takeTokenFromHash()) {
       status.needsToken = false;
       void status.refreshNow();
+      if (ui.isModalOpen('binary-hex-modal') && hex.needLogin) hex.jumpAuto();
     }
     openPendingImport();
   });
@@ -172,4 +177,6 @@ export async function signIn(username: string, password: string): Promise<void> 
   useLogStore().resetLogs();
   void fleet.probeAll();
   startLoops();
+  const hex = useHexStore();
+  if (ui.isModalOpen('binary-hex-modal') && hex.needLogin) hex.jumpAuto();
 }

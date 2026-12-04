@@ -67,14 +67,42 @@ pub fn render_baseline_batches_with_limits(
     uda_keys: &UdaKeyMap,
     limits: DataTxLimits,
 ) -> anyhow::Result<(Vec<String>, ElementBatchReport)> {
+    render_baseline_batches_into(chunk, dbnum, uda_keys, limits, None)
+}
+
+/// 同 [`render_baseline_batches`]，顺手把每个元素在层级里的位置追加进 `hierarchy`（入库时直接写 `tree_idx` 用）。
+/// 位置取自渲染出来的 `pe` 行本身，与库里的行同一口径。
+pub(crate) fn render_baseline_batches_collecting(
+    chunk: &BaselineChunk,
+    dbnum: i32,
+    uda_keys: &UdaKeyMap,
+    hierarchy: &mut Vec<crate::data_interface::tree_idx::Element>,
+) -> anyhow::Result<(Vec<String>, ElementBatchReport)> {
+    render_baseline_batches_into(chunk, dbnum, uda_keys, data_tx_limits(), Some(hierarchy))
+}
+
+fn render_baseline_batches_into(
+    chunk: &BaselineChunk,
+    dbnum: i32,
+    uda_keys: &UdaKeyMap,
+    limits: DataTxLimits,
+    mut hierarchy: Option<&mut Vec<crate::data_interface::tree_idx::Element>>,
+) -> anyhow::Result<(Vec<String>, ElementBatchReport)> {
     let items = chunk
         .elements
         .iter()
-        .map(|(sesno, element)| BatchItem::Rows {
-            rows: ElementRows::render(element, &element_id(element), dbnum, *sesno, uda_keys),
-            is_add: false,
-            old_noun: None,
-            dependency: false,
+        .map(|(sesno, element)| {
+            let rows =
+                ElementRows::render(element, &element_id(element), dbnum, *sesno, uda_keys);
+            if let Some(hierarchy) = hierarchy.as_deref_mut() {
+                hierarchy.extend(rows.hierarchy());
+            }
+            BatchItem::Rows {
+                rows,
+                is_add: false,
+                old_noun: None,
+                dependency: false,
+            }
         })
         .collect::<Vec<_>>();
     render_item_transactions_with_limits(&items, dbnum, WriteMode::Fresh, limits)

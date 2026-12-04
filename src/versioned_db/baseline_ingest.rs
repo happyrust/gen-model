@@ -48,7 +48,9 @@ use crate::data_interface::frozen_source::FrozenSource;
 use crate::data_interface::persist_writer::WriteSegment;
 use crate::data_interface::uda_keys::UdaKeyMap;
 use crate::sul_db_link::{LinkHandle, LinkKind, LinkLost};
-use crate::versioned_db::baseline::{render_baseline_batches, source_for_file};
+use crate::versioned_db::baseline::{
+    render_baseline_batches, render_baseline_batches_collecting, source_for_file,
+};
 
 /// 队列、单写者与它们的纪律都在 [`persist_writer`] 里，模型 lane 用的是同一份。
 pub(crate) use crate::data_interface::persist_writer::{
@@ -103,6 +105,9 @@ pub(crate) struct StreamedBaseline {
     pub dependency: Option<DependencySummary>,
     /// `UdaKeyMap` 查不到的键（有就记一句告警）。
     uda_misses_warning: Option<String>,
+    /// 这个文件流进 lane 的每个元素在层级里的位置，按流出的顺序（入库时直接写 `tree_idx` 用，ADR-114 D3）。
+    /// 只有设计库、开关 `AIOS_TREE_IDX_INGEST` 开着、不是读透形态时才攒，否则为 `None`。
+    pub(crate) hierarchy: Option<Vec<crate::data_interface::tree_idx::Element>>,
 }
 
 impl StreamedBaseline {
@@ -373,6 +378,12 @@ pub(crate) async fn stream_frozen_into_on(
     // CATA 依赖 seed：流式收集时顺手攒本库每个 DESI 元素的目录链引用，文件收尾一次闭包，
     // 经同一条 lane 入库（单写者不变），排在调用方的收尾之前。
     let dependency_seeds = Arc::new(Mutex::new(BTreeSet::<RefU64>::new()));
+    // 层级位置：随渲染顺手攒下，整库流完后由编排层一次算出 tree_idx 的全部路径。流的顺序不是先父后子，
+    // 边流边算不出路径，所以只攒不算。
+    let hierarchy = (is_design
+        && crate::data_interface::tree_idx::ingest_enabled()
+        && !crate::options::data_face().is_read_through())
+    .then(|| Arc::new(Mutex::new(Vec::new())));
     // 入库进度（spec 041）：只有初始化作用域里的第一条流计数。阻塞线程不继承 task-local，在这里先拿到。
     let progress = ingest_progress::current().filter(|progress| progress.claim_data_stream());
     let parser = {
@@ -381,6 +392,7 @@ pub(crate) async fn stream_frozen_into_on(
         let sender = sender.clone();
         let uda_keys = uda_keys.clone();
         let dependency_seeds = dependency_seeds.clone();
+        let hierarchy = hierarchy.clone();
         let progress = progress.clone();
         // 文件 I/O + 解码是同步的 CPU 活，放阻塞池；有界队列的同步 `send` 只阻塞这条阻塞线程，
         // 写者任务照常在运行时上消费。
@@ -401,6 +413,7 @@ pub(crate) async fn stream_frozen_into_on(
                         is_design,
                         &uda_keys,
                         &dependency_seeds,
+                        hierarchy.as_deref(),
                         &sender,
                         progress.as_deref(),
                     )
@@ -445,6 +458,9 @@ pub(crate) async fn stream_frozen_into_on(
         uda_misses_warning: uda_keys.misses_warning(dbnum),
         stats,
         dependency,
+        hierarchy: hierarchy.map(|hierarchy| {
+            std::mem::take(&mut *hierarchy.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+        }),
     })
 }
 
@@ -487,6 +503,7 @@ fn dispatch_chunk(
     is_design: bool,
     uda_keys: &UdaKeyMap,
     dependency_seeds: &Mutex<BTreeSet<RefU64>>,
+    hierarchy: Option<&Mutex<Vec<crate::data_interface::tree_idx::Element>>>,
     sender: &flume::Sender<WriteJob>,
     progress: Option<&IngestProgress>,
 ) -> anyhow::Result<()> {
@@ -507,7 +524,19 @@ fn dispatch_chunk(
     }
     // 与增量路同一个渲染器（`element_batch`，Fresh）：每笔事务就是一条消息，切块按 `tx_limits`。
     let render_probe = crate::bench_probe::span("init.attr.render");
-    let (transactions, report) = render_baseline_batches(chunk, dbnum as i32, uda_keys)?;
+    let (transactions, report) = match hierarchy {
+        Some(hierarchy) => {
+            let mut found = Vec::with_capacity(chunk.elements.len());
+            let rendered =
+                render_baseline_batches_collecting(chunk, dbnum as i32, uda_keys, &mut found)?;
+            hierarchy
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(found);
+            rendered
+        }
+        None => render_baseline_batches(chunk, dbnum as i32, uda_keys)?,
+    };
     drop(render_probe);
     if let Some(notice) = report.split_notice(dbnum) {
         println!("{notice}");
@@ -876,6 +905,7 @@ mod tests {
                 stats: BaselineStats::default(),
                 dependency: None,
                 uda_misses_warning: None,
+                hierarchy: None,
             }
         }
         let clean = WriterOutcome::default();

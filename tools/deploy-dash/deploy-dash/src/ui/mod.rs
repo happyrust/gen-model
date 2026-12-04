@@ -2,6 +2,7 @@
 //! 依赖 `gpui-kit` 的图形界面子模块仅在开启 `gui` 特性时编译；纯文本格式化 `format` 始终保留。
 #[cfg(feature = "gui")]
 pub mod controls;
+pub mod changelog;
 #[cfg(feature = "gui")]
 pub mod dialogs;
 #[cfg(feature = "gui")]

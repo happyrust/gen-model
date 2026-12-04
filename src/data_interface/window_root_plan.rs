@@ -573,7 +573,9 @@ fn top_level_member(
             Some(&owner)
                 if owner != current
                     && !(owner.word0 == 0 && owner.word1 == 0)
-                    && !worl.contains(&refno_key(owner)) =>
+                    && !worl.contains(&refno_key(owner))
+                    // 与 scan_index 的根集定义一致：属主不在索引里，当前元素自己就是顶层根。
+                    && owners.contains_key(&refno_key(owner)) =>
             {
                 current = owner;
             }
@@ -4421,6 +4423,21 @@ mod tests {
             RefNo::new(1, 99),
             "不在表里的元素停在自己"
         );
+    }
+
+    /// 漏根修复：顶层根 X 的属主 O 悬空（不在索引里）时，X 自己就是根集里的顶层根
+    /// （见 `scan_index` 的根集定义），`top_level_member` 必须停在 X，不能走到 O。
+    /// 否则 S 端分组键是 O、T 端按 X 找组，X 子树的根在 O 不存在于 T 端时会被静默丢掉。
+    #[test]
+    fn top_level_member_stops_when_owner_is_not_indexed() {
+        let dangling = RefNo::new(9, 9);
+        let top = RefNo::new(1, 10);
+        let child = RefNo::new(1, 20);
+        let owners: BTreeMap<(u32, u32), RefNo> =
+            BTreeMap::from([((1, 10), dangling), ((1, 20), top)]);
+        let worls: BTreeSet<(u32, u32)> = BTreeSet::new();
+        assert_eq!(top_level_member(&owners, &worls, top), top, "属主悬空的根停在自己");
+        assert_eq!(top_level_member(&owners, &worls, child), top, "子孙归到悬空属主下面那一级");
     }
 
     /// GitHub #68：根集缓存只认同一文件 + 同一会话 + 同一口径 + 同一索引形状；差一样就是未命中。

@@ -931,6 +931,90 @@ pub(crate) fn render_restore_state(dbnum: u32, rows: u64) -> String {
     )
 }
 
+/// 整库初始化要不要在入库时直接写索引（[`render_ingest`]）。缺省开；环境变量 `AIOS_TREE_IDX_INGEST=0` 关掉，
+/// 初始化之后照旧由后台整库对账建索引。取值规则同 [`switch_is_on`]，进程启动后读一次。
+pub(crate) fn ingest_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch_is_on(std::env::var("AIOS_TREE_IDX_INGEST").ok().as_deref()))
+}
+
+/// 初始化入库时写下的索引：几行、按几个元素算的、其中几个元素的属主行不在库里。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct IngestIndex {
+    pub rows: u64,
+    pub elements: usize,
+    pub dangling: usize,
+}
+
+/// 初始化把整库元素流完之后，算出这个库全部的索引行，渲成写入 lane 的消息（每条一笔完整事务）：
+/// 先删这个库已有的全部索引行，再按键序每 [`WRITE_ROWS`] 行写一笔。`elements` 必须是这个库入库的全部元素，
+/// 与库里的 `pe` 行同一口径（[`elements_on`] 读回来的样子），否则路径会算错。
+///
+/// 能不能建与后台对账同一套判据：有元素的 refno 不属于这个库、属主在别的库里、不止一个 WORL，都回 `Err(理由)`，
+/// 一行都不写，索引留给收尾之后的后台对账。状态行不在这里，由收尾那一笔写（[`render_ingest_state`]）。
+pub(crate) fn render_ingest(
+    dbnum: u32,
+    elements: &[Element],
+) -> Result<(Vec<String>, IngestIndex), &'static str> {
+    if elements
+        .iter()
+        .any(|element| super::refno_route::refno_dbnum(element.refno) != Some(dbnum))
+    {
+        return Err("有元素的 refno 不属于这个库");
+    }
+    let desired = index_rows(dbnum, elements);
+    if !desired.foreign_owners.is_empty() {
+        return Err("这个库有元素的属主在别的库里");
+    }
+    if !desired.extra_worlds.is_empty() {
+        return Err("这个库有不止一个 WORL");
+    }
+    let mut rows = desired.rows.iter().collect::<Vec<_>>();
+    rows.sort_by(|left, right| left.0.cmp(right.0));
+    let mut statements = Vec::with_capacity(rows.len() / WRITE_ROWS + 2);
+    statements.push(format!(
+        "BEGIN TRANSACTION; DELETE {} RETURN NONE; COMMIT TRANSACTION;",
+        library_range(dbnum)
+    ));
+    for chunk in rows.chunks(WRITE_ROWS) {
+        let values = chunk
+            .iter()
+            .map(|(path, row)| render_row(path, row))
+            .collect::<Vec<_>>()
+            .join(", ");
+        statements.push(format!(
+            "BEGIN TRANSACTION; INSERT INTO {TABLE} [{values}] ON DUPLICATE KEY UPDATE \
+             target = $input.target, noun = $input.noun RETURN NONE; COMMIT TRANSACTION;"
+        ));
+    }
+    Ok((
+        statements,
+        IngestIndex {
+            rows: desired.rows.len() as u64,
+            elements: elements.len(),
+            dangling: desired.dangling,
+        },
+    ))
+}
+
+/// 初始化收尾那一笔里写状态行（排在推进数据水位的那一句之后）：入库时写下的索引对到刚推上去的水位。
+/// 与 [`render_restore_state`] 同一形状，只是 `dangling` 照实写：有属主行缺失的元素时，数据窗口不随手维护索引。
+pub(crate) fn render_ingest_state(dbnum: u32, index: &IngestIndex) -> String {
+    format!(
+        "UPSERT {STATE_TABLE}:{dbnum} SET dbnum = {dbnum}, \
+         sesno = dbnum_watermark:{dbnum}.applied_sesno, rows = {}, layout = {LAYOUT}, \
+         dangling = {}, built_at = time::now();",
+        index.rows, index.dangling
+    )
+}
+
+/// 等这个库正在跑的那一遍对账收手。初始化开工时已落写入标记，之后起的对账读到它就跳过；开工之前已经在跑的那一遍
+/// 要等它跑完，免得它的删写与入库写的索引行交错。
+pub(crate) async fn wait_for_reconcile(dbnum: u32) {
+    let lock = reconcile_lock(dbnum);
+    drop(lock.lock().await);
+}
+
 /// 一个元素在层级里的位置：属主、类型、删没删。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Seat {
@@ -1679,6 +1763,73 @@ pub(crate) async fn paths_on(
 /// 一个节点在索引里的键：沿 `pe.owner` 往上读到顶，规则与 [`index_rows`] 相同。库里没有这个节点回 `None`。
 pub(crate) async fn path_on(db: &Surreal<Any>, refno: RefU64) -> anyhow::Result<Option<Vec<i64>>> {
     Ok(paths_on(db, &[refno]).await?.remove(&refno))
+}
+
+/// `refno` 自己连同它在库里的祖先，各带 noun，自己在前、顶在后，走索引：按 `target` 点查拿到它的键
+/// （`tree_idx_target` 索引），再按键的各级前缀点读那几行。口径与键相同：顶上的 WORL、库里没有的属主不在里面，
+/// 也没有 `fn::ancestor` 那样的跳数上限。
+///
+/// 索引不能用（[`ready_on`]）、读的中途索引动过、索引里没有它（墓碑行、不是设计库、它就是 WORL）、链上有墓碑行，
+/// 回 `None`，调用方照旧沿 `pe.owner` 走。
+pub(crate) async fn indexed_ancestors_on(
+    db: &Surreal<Any>,
+    refno: RefU64,
+) -> anyhow::Result<Option<Vec<(RefU64, String)>>> {
+    if !index_reads_enabled() || aios_core::rs_surreal::direct::active_direct_reads().is_some() {
+        return Ok(None);
+    }
+    let Some(dbnum) = super::refno_route::refno_dbnum(refno) else {
+        return Ok(None);
+    };
+    let Some(before) = Footing::read_on(db)
+        .await?
+        .filter(|footing| footing.covers(dbnum))
+    else {
+        return Ok(None);
+    };
+    let keys: Vec<Vec<i64>> = db
+        .query(format!(
+            "SELECT VALUE record::id(id) FROM {TABLE} WHERE target = {} LIMIT 2;",
+            refno.to_pe_key()
+        ))
+        .await
+        .with_context(|| format!("按索引查 {refno} 的键没送达"))?
+        .check()
+        .with_context(|| format!("按索引查 {refno} 的键失败"))?
+        .take(0)
+        .with_context(|| format!("解 {refno} 的索引键失败"))?;
+    let [path] = keys.as_slice() else {
+        return Ok(None);
+    };
+    if path.len() < 2 {
+        return Ok(None);
+    }
+    let records = (2..=path.len())
+        .map(|len| record(&path[..len]))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rows: Vec<(Thing, String)> = db
+        .query(format!(
+            "SELECT VALUE [target, noun ?? ''] FROM [{records}];"
+        ))
+        .await
+        .with_context(|| format!("按索引读 {refno} 的祖先没送达"))?
+        .check()
+        .with_context(|| format!("按索引读 {refno} 的祖先失败"))?
+        .take(0)
+        .with_context(|| format!("解 {refno} 的祖先行失败"))?;
+    if Footing::read_on(db).await?.as_ref() != Some(&before) || rows.len() != path.len() - 1 {
+        return Ok(None);
+    }
+    let mut chain = Vec::with_capacity(rows.len());
+    for (target, noun) in rows {
+        let Some(ancestor) = latest_refno(target) else {
+            return Ok(None);
+        };
+        chain.push((ancestor, noun));
+    }
+    chain.reverse();
+    Ok((chain.first().map(|(first, _)| *first) == Some(refno)).then_some(chain))
 }
 
 /// `root` 连同它的全部子孙，走索引。索引现在不能用（[`ready_on`]）、读的中途索引动过、或者索引里没有 `root`
@@ -3546,6 +3697,269 @@ mod tests {
         assert!(existing_on(&db, DB).await.unwrap().is_empty());
     }
 
+    /// 初始化入库时直接写索引（ADR-114 D3）：写下的索引行与整库对账算出来的一模一样，库里原有的旧索引行一并清掉；
+    /// 任务还在写时不可用，收尾那一笔提交就可用，不用等后台对账；属主行缺失的元素照实记进状态行。
+    #[tokio::test]
+    async fn an_initialization_writes_the_index_a_full_reconcile_would() {
+        let db = database().await;
+        let (world, site, zone) = (at(1, 0), at(2, 10), at(2, 20));
+        let (equi, pipe, sube) = (at(2, 30), at(2, 40), at(3, 7));
+        let meta = at(1, 1);
+        // 属主那一行不在库里。
+        let stray = at(2, 50);
+        let elements = vec![
+            element(meta, None, "MNUM"),
+            element(world, None, "WORL"),
+            element(site, Some(world), "SITE"),
+            element(zone, Some(site), "ZONE"),
+            element(equi, Some(zone), "EQUI"),
+            element(pipe, Some(site), "PIPE"),
+            element(sube, Some(equi), "SUBE"),
+            element(stray, Some(at(2, 999)), "PIPE"),
+        ];
+        watermark(&db, "DESI", 0).await;
+        seed(
+            &db,
+            write_state::render_mark_writing(DB, 0, 5, WriteIntent::Initialize),
+        )
+        .await;
+        seed(
+            &db,
+            [
+                meta_row(meta, "MNUM"),
+                pe_row(world, None, "WORL"),
+                pe_row(site, Some(world), "SITE"),
+                pe_row(zone, Some(site), "ZONE"),
+                pe_row(equi, Some(zone), "EQUI"),
+                pe_row(pipe, Some(site), "PIPE"),
+                pe_row(sube, Some(equi), "SUBE"),
+                pe_row(stray, Some(at(2, 999)), "PIPE"),
+            ]
+            .join("\n"),
+        )
+        .await;
+        let leftover = IndexRow {
+            target: at(2, 77),
+            noun: "GONE".to_owned(),
+        };
+        seed(
+            &db,
+            format!(
+                "INSERT INTO {TABLE} [{}] RETURN NONE;",
+                render_row(&key(&[at(2, 77)]), &leftover)
+            ),
+        )
+        .await;
+
+        let (statements, index) = render_ingest(DB, &elements).unwrap();
+        assert_eq!(
+            index,
+            IngestIndex {
+                rows: 8,
+                elements: 8,
+                dangling: 1
+            }
+        );
+        for sql in statements {
+            seed(&db, sql).await;
+        }
+        assert!(!ready_on(&db, DB).await.unwrap(), "任务还在写，不用");
+
+        let end = crate::data_interface::task_end::TaskEnd {
+            dbnum: DB,
+            target_sesno: 5,
+            data: Some(crate::data_interface::task_end::TaskDataOutcome {
+                confirmed_empty: false,
+                tree_index: Some(index),
+            }),
+            target_time: None,
+            model: None,
+            model_base_sesno: Some(0),
+        };
+        seed(&db, crate::data_interface::task_end::render_task_end_tail(&end)).await;
+        assert!(ready_on(&db, DB).await.unwrap(), "收尾那一笔提交就可用");
+        let state = state_on(&db, DB).await.unwrap().expect("状态行");
+        assert_eq!((state.sesno, state.rows), (5, 8));
+        let dangling: Option<i64> = db
+            .query(format!("SELECT VALUE dangling FROM ONLY {STATE_TABLE}:{DB};"))
+            .await
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(dangling, Some(1));
+        assert_eq!(subtree(&db, site).await, set([site, zone, equi, pipe, sube]));
+        assert_eq!(subtree(&db, at(2, 77)).await, None, "旧索引行已清掉");
+
+        let report = done(&db).await;
+        assert_eq!(
+            (report.rows, report.written, report.removed, report.dangling),
+            (8, 0, 0, 1),
+            "整库对账一行都不用改"
+        );
+    }
+
+    /// 通道失败清库、核对不通过未写状态行、中途中断（没走到收尾），三种情况下索引都必须不可用。
+    #[tokio::test]
+    async fn failed_mismatched_or_interrupted_initialization_never_becomes_ready() {
+        let db = database().await;
+        let (world, site, zone) = (at(1, 0), at(2, 10), at(2, 20));
+        let elements = vec![
+            element(world, None, "WORL"),
+            element(site, Some(world), "SITE"),
+            element(zone, Some(site), "ZONE"),
+        ];
+        seed(
+            &db,
+            [
+                pe_row(world, None, "WORL"),
+                pe_row(site, Some(world), "SITE"),
+                pe_row(zone, Some(site), "ZONE"),
+            ]
+            .join("\n"),
+        )
+        .await;
+        watermark(&db, "DESI", 5).await;
+        done(&db).await;
+        assert!(ready_on(&db, DB).await.unwrap());
+
+        let (statements, index) = render_ingest(DB, &elements).unwrap();
+        assert!(!statements.is_empty());
+
+        // 1. 通道失败 + 清库（先标记 writing 作废状态行，写一部分后按 render_wipe 清掉，未收尾）。
+        seed(
+            &db,
+            write_state::render_mark_writing(DB, 5, 6, WriteIntent::Initialize),
+        )
+        .await;
+        seed(&db, statements[0].clone()).await;
+        for sql in render_wipe(DB) {
+            seed(&db, sql).await;
+        }
+        assert!(
+            !ready_on(&db, DB).await.unwrap(),
+            "通道失败清库后索引不得就绪"
+        );
+
+        // 2. 核对不通过（elements 与 pe_count 对不上，收尾传入 tree_index: None）。
+        seed(
+            &db,
+            write_state::render_mark_writing(DB, 5, 6, WriteIntent::Initialize),
+        )
+        .await;
+        for sql in &statements {
+            seed(&db, sql.clone()).await;
+        }
+        let mismatched_end = crate::data_interface::task_end::TaskEnd {
+            dbnum: DB,
+            target_sesno: 6,
+            data: Some(crate::data_interface::task_end::TaskDataOutcome {
+                confirmed_empty: false,
+                tree_index: None,
+            }),
+            target_time: None,
+            model: None,
+            model_base_sesno: Some(0),
+        };
+        seed(
+            &db,
+            crate::data_interface::task_end::render_task_end_tail(&mismatched_end),
+        )
+        .await;
+        assert!(
+            !ready_on(&db, DB).await.unwrap(),
+            "核对不通过未写状态行时不得就绪"
+        );
+        assert_eq!(state_on(&db, DB).await.unwrap(), None);
+
+        // 3. 中途中断（索引行已进库，但进程崩溃在收尾之前）。
+        seed(
+            &db,
+            write_state::render_mark_writing(DB, 6, 7, WriteIntent::Initialize),
+        )
+        .await;
+        for sql in &statements {
+            seed(&db, sql.clone()).await;
+        }
+        assert_ne!(index.rows, 0);
+        assert!(
+            !ready_on(&db, DB).await.unwrap(),
+            "未走到收尾写入状态行之前不得就绪"
+        );
+    }
+
+    /// 入库时不能建索引的库与对账同一套判据：一行都不写，留给后台对账。
+    #[test]
+    fn an_initialization_does_not_index_a_library_the_reconcile_would_skip() {
+        let (world, site) = (at(1, 0), at(2, 10));
+        assert_eq!(
+            render_ingest(DB, &[element(site, Some(other(1)), "SITE")]).unwrap_err(),
+            "这个库有元素的属主在别的库里"
+        );
+        assert_eq!(
+            render_ingest(DB, &[element(other(1), None, "SITE")]).unwrap_err(),
+            "有元素的 refno 不属于这个库"
+        );
+        assert_eq!(
+            render_ingest(
+                DB,
+                &[element(world, None, "WORL"), element(at(1, 5), None, "WORL")]
+            )
+            .unwrap_err(),
+            "这个库有不止一个 WORL"
+        );
+        let (statements, index) = render_ingest(DB, &[]).unwrap();
+        assert_eq!(statements.len(), 1, "空库只清旧行");
+        assert_eq!(index, IngestIndex::default());
+    }
+
+    /// 按索引取祖先：自己在前、顶在后，各带 noun；顶上的 WORL 不在里面；库的元数据元素只有自己；
+    /// WORL 自己、库里没有的节点、有任务在写时都回 `None`，调用方照旧沿 owner 走。
+    #[tokio::test]
+    async fn ancestors_come_from_the_index_key_while_the_index_is_usable() {
+        let db = database().await;
+        let (world, site, zone) = (at(1, 0), at(2, 10), at(2, 20));
+        let (equi, sube) = (at(2, 30), at(3, 7));
+        let meta = at(1, 1);
+        seed(
+            &db,
+            [
+                meta_row(meta, "MNUM"),
+                pe_row(world, None, "WORL"),
+                pe_row(site, Some(world), "SITE"),
+                pe_row(zone, Some(site), "ZONE"),
+                pe_row(equi, Some(zone), "EQUI"),
+                pe_row(sube, Some(equi), "SUBE"),
+            ]
+            .join("\n"),
+        )
+        .await;
+        watermark(&db, "DESI", 5).await;
+        assert_eq!(indexed_ancestors_on(&db, sube).await.unwrap(), None, "没对账之前不可用");
+        done(&db).await;
+        assert_eq!(
+            indexed_ancestors_on(&db, sube).await.unwrap(),
+            Some(vec![
+                (sube, "SUBE".to_owned()),
+                (equi, "EQUI".to_owned()),
+                (zone, "ZONE".to_owned()),
+                (site, "SITE".to_owned()),
+            ])
+        );
+        assert_eq!(
+            indexed_ancestors_on(&db, meta).await.unwrap(),
+            Some(vec![(meta, "MNUM".to_owned())])
+        );
+        assert_eq!(indexed_ancestors_on(&db, world).await.unwrap(), None, "WORL 的键只有 dbnum");
+        assert_eq!(indexed_ancestors_on(&db, at(2, 999)).await.unwrap(), None);
+
+        seed(
+            &db,
+            write_state::render_mark_writing(DB, 5, 5, WriteIntent::ModelOnly),
+        )
+        .await;
+        assert_eq!(indexed_ancestors_on(&db, sube).await.unwrap(), None, "有任务在写时不用");
+    }
+
     /// 目录库不建；数据还没入库的不建；有两个没删的顶层 WORL 的不建（两个的键都是 `[dbnum]`）；
     /// 有行的 `dbnum` 列与它的 id 对不上的不建（按主键圈不全）。原来对好的也作废。
     #[tokio::test]
@@ -3958,6 +4372,23 @@ mod tests {
         assert_eq!(sql_subtree(&db, world).await, whole);
         assert_eq!(sql_subtree(&db, site).await, under_site);
         assert!(sql_subtree(&db, at(2, 999)).await.is_empty());
+        async fn sql_typed(db: &Surreal<Any>, refno: RefU64, nouns: &str) -> HashSet<RefU64> {
+            let things: Vec<Thing> = db
+                .query(format!(
+                    "RETURN fn::find_deep_children_types({}, [{nouns}]);",
+                    refno.to_pe_key()
+                ))
+                .await
+                .unwrap()
+                .check()
+                .unwrap()
+                .take(0)
+                .unwrap();
+            things.into_iter().filter_map(latest_refno).collect()
+        }
+        let typed = [equi, pipe].into_iter().collect::<HashSet<_>>();
+        assert_eq!(sql_typed(&db, site, "'EQUI', 'PIPE'").await, typed, "沿 pe_owner 走");
+        assert!(sql_typed(&db, at(2, 999), "'EQUI'").await.is_empty());
 
         // 建好之后：库函数走索引，结果与后端相同。拆掉一条 pe_owner 边来证明走的确实是索引。
         done(&db).await;
@@ -3975,6 +4406,11 @@ mod tests {
         );
         assert_eq!(sql_subtree(&db, site).await, under_site);
         assert_eq!(Some(sql_subtree(&db, zone).await), subtree(&db, zone).await);
+        assert_eq!(
+            sql_typed(&db, site, "'EQUI', 'PIPE'").await,
+            typed,
+            "走索引：拆掉的那条边不影响"
+        );
         assert_eq!(Some(sql_subtree(&db, meta).await), subtree(&db, meta).await);
         assert_eq!(subtree(&db, meta).await, set([meta]));
 

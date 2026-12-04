@@ -1580,7 +1580,7 @@ fn allowed(segs: &[&str]) -> Option<&'static str> {
         ["v1", "auth", "login"] | ["v1", "auth", "logout"] => "POST",
         ["v1", "auth", "me"] => "GET",
         ["v1", "auth", "password"] => "PUT",
-        ["v1", "ping"] | ["v1", "info"] | ["v1", "status"] | ["v1", "logs"] | ["v1", "logs", _] | ["v1", "notices"] | ["v1", "dbnums"] | ["v1", "rooms"] | ["v1", "project"] | ["v1", "project", "elements"] | ["v1", "name-diff"] | ["v1", "config"] | ["v1", "fs", "probe"] | ["v1", "e3d", "projects"] | ["v1", "e3d", "mdbs"] | ["v1", "services", "versions"] => "GET",
+        ["v1", "ping"] | ["v1", "info"] | ["v1", "status"] | ["v1", "logs"] | ["v1", "logs", _] | ["v1", "notices"] | ["v1", "dbnums"] | ["v1", "db-hex"] | ["v1", "rooms"] | ["v1", "project"] | ["v1", "project", "elements"] | ["v1", "name-diff"] | ["v1", "config"] | ["v1", "fs", "probe"] | ["v1", "e3d", "projects"] | ["v1", "e3d", "mdbs"] | ["v1", "services", "versions"] => "GET",
         ["v1", "jobs"] | ["v1", "sites"] => "GET, POST",
         ["v1", "sites", "new-defaults"] => "GET",
         ["v1", "jobs", _] | ["v1", "jobs", _, "output"] => "GET",
@@ -3837,7 +3837,8 @@ async fn h_project_elements(site: &Site, req: &Request) -> Response {
     }
 }
 
-/// `GET /v1/db-hex?dbnum=&extent=&page=&offset=&length=&reason=`：失败/异常数据库二进制 Hex 排查。
+/// `GET /v1/db-hex?dbnum=&extent=&page=&offset=&length=&reason=&failure_id=&view=`：失败/异常数据库二进制 Hex 排查。
+/// 带 `failure_id` 时后端打开那条失败记录：`view` 缺省或 `captured` 给失败时保存的字节，`current` 读那条记录对应的当前文件。
 /// 免令牌模式下照旧要令牌（[`token_even_when_open`]）；HTTP 正常包返回 200，读不到看 `state` 与 `reason`。
 async fn h_db_hex(site: &Site, req: &Request) -> Response {
     let dbnum = match req.query("dbnum").map(str::trim).filter(|v| !v.is_empty()).map(str::parse::<u32>) {
@@ -3877,6 +3878,16 @@ async fn h_db_hex(site: &Site, req: &Request) -> Response {
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(|s| s.chars().take(512).collect());
+    let failure_id = match req.query("failure_id").map(str::trim).filter(|v| !v.is_empty()) {
+        Some(id) if id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) => Some(id),
+        Some(_) => return err(400, code::BAD_REQUEST, "failure_id 只能是 1..=64 个字母、数字或 . _ -"),
+        None => None,
+    };
+    let view = match req.query("view").map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v @ ("captured" | "current")) => Some(v),
+        Some(_) => return err(400, code::BAD_REQUEST, "view 只能是 captured 或 current"),
+        None => None,
+    };
 
     if site.mock {
         let p = page.unwrap_or(47);
@@ -3892,7 +3903,7 @@ async fn h_db_hex(site: &Site, req: &Request) -> Response {
                 "ascii": "................",
             }));
         }
-        return json(200, &serde_json::json!({
+        let mut dump = serde_json::json!({
             "schema": proto::SCHEMA,
             "agent_version": AGENT_VERSION,
             "state": project_state::OK,
@@ -3920,7 +3931,17 @@ async fn h_db_hex(site: &Site, req: &Request) -> Response {
             "error_reason": reason.clone().unwrap_or_else(|| format!("extent {} page {p} is page type 4294967295", extent.unwrap_or(1))),
             "lines": lines,
             "text": format!("=== E3D Binary Hex Diagnostic (mock) ===\ndbnum: {dbnum} | extent: {} | page: {p}\n{off_hex}  ff ff ff ff  ...", extent.unwrap_or(1)),
-        }));
+        });
+        let captured = failure_id.is_some() && view != Some("current");
+        dump["source"] = serde_json::json!(if captured { "captured" } else { "current" });
+        if let Some(id) = failure_id {
+            dump["failure_id"] = serde_json::json!(id);
+        }
+        if captured {
+            dump["captured_at"] = serde_json::json!(timefmt::now_iso());
+            dump["truncated"] = serde_json::json!(false);
+        }
+        return json(200, &dump);
     }
 
     let unavailable = |state_str: &str, msg: String| {
@@ -3955,6 +3976,12 @@ async fn h_db_hex(site: &Site, req: &Request) -> Response {
     }
     if let Some(ref r) = reason {
         pairs.push(format!("reason={}", project_meta::encode_query_value(r)));
+    }
+    if let Some(id) = failure_id {
+        pairs.push(format!("failure_id={id}"));
+    }
+    if let Some(v) = view {
+        pairs.push(format!("view={v}"));
     }
     let path = format!("/api/v1/db-hex?{}", pairs.join("&"));
     match send_backend_json("GET", backend_port_of(stack.as_ref()), &path, "", Duration::from_secs(15)).await {
@@ -4861,24 +4888,6 @@ mod auth_path_tests {
             assert!(token_even_when_open(p), "{p} 要令牌");
         }
     }
-
-    #[tokio::test]
-    async fn db_hex_mock_returns_formatted_hex_and_validates_params() {
-        let mut site = Site::new(false);
-        site.mock = true;
-        let bad_req = Request { method: "GET".into(), path: "/v1/db-hex".into(), headers: vec![], body: vec![] };
-        let bad_resp = h_db_hex(&site, &bad_req).await;
-        assert_eq!(bad_resp.status, 400);
-
-        let ok_req = Request { method: "GET".into(), path: "/v1/db-hex?dbnum=5100&page=47".into(), headers: vec![], body: vec![] };
-        let ok_resp = h_db_hex(&site, &ok_req).await;
-        assert_eq!(ok_resp.status, 200);
-        let parsed: serde_json::Value = serde_json::from_slice(&ok_resp.body).expect("json");
-        assert_eq!(parsed["state"], "ok");
-        assert_eq!(parsed["dbnum"], 5100);
-        assert_eq!(parsed["offset_hex"], "0x00017800");
-        assert!(parsed["lines"][0]["hex"].as_str().unwrap_or("").starts_with("ff ff ff ff"));
-    }
 }
 
 #[cfg(test)]
@@ -5255,6 +5264,107 @@ mod create_site_tests {
             assert_eq!((last["action"].as_str(), last["args"]["service"].as_str(), last["job_id"].as_u64(), last["result"].as_str()), (Some("watchdog.restart"), Some("rs_server"), Some(7), Some("accepted")));
             assert!(last.get("site").is_none(), "安装根这个站点不写 site");
             assert!(last["confirm"].is_null());
+            agent.shutdown().await;
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn db_hex_mock_returns_formatted_hex_and_validates_params() {
+        let root = std::env::temp_dir().join(format!("deploy-agent-db-hex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut cfg = AgentConfig::new(&root);
+        cfg.listen = "127.0.0.1:0".parse().unwrap();
+        cfg.protect_token_file = false;
+        cfg.write_agent_log = false;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let backend = crate::mock::MockBackend::new(crate::mock::MockOptions::default());
+            let agent = start_agent(cfg, Box::new(backend)).await.unwrap();
+            let site = agent.shared.default_site.clone();
+
+            let bad_req = Request {
+                method: "GET".into(),
+                path: proto::paths::DB_HEX.into(),
+                raw_path: proto::paths::DB_HEX.into(),
+                site: None,
+                query: Vec::new(),
+                headers: Vec::new(),
+                body: Vec::new(),
+                peer: "127.0.0.1:50000".parse().unwrap(),
+                local: agent.local_addr(),
+            };
+            let bad_resp = h_db_hex(&site, &bad_req).await;
+            assert_eq!(bad_resp.status, 400);
+
+            let ok_req = Request {
+                query: vec![("dbnum".into(), "5100".into()), ("page".into(), "47".into())],
+                ..bad_req
+            };
+            let ok_resp = h_db_hex(&site, &ok_req).await;
+            assert_eq!(ok_resp.status, 200);
+            let parsed: serde_json::Value = serde_json::from_slice(&ok_resp.body).expect("json");
+            assert_eq!(parsed["state"], "ok");
+            assert_eq!(parsed["dbnum"], 5100);
+            assert_eq!(parsed["offset_hex"], "0x00017800");
+            assert!(parsed["lines"][0]["hex"].as_str().unwrap_or("").starts_with("ff ff ff ff"));
+            assert_eq!(allowed(&["v1", "db-hex"]), Some("GET"));
+
+            agent.shutdown().await;
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn db_hex_checks_failure_id_and_view_and_the_mock_tells_captured_from_current() {
+        let root = std::env::temp_dir().join(format!("deploy-agent-db-hex-failure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut cfg = AgentConfig::new(&root);
+        cfg.listen = "127.0.0.1:0".parse().unwrap();
+        cfg.protect_token_file = false;
+        cfg.write_agent_log = false;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let backend = crate::mock::MockBackend::new(crate::mock::MockOptions::default());
+            let agent = start_agent(cfg, Box::new(backend)).await.unwrap();
+            let site = agent.shared.default_site.clone();
+            let req = |query: &[(&str, &str)]| Request {
+                method: "GET".into(),
+                path: proto::paths::DB_HEX.into(),
+                raw_path: proto::paths::DB_HEX.into(),
+                site: None,
+                query: query.iter().map(|&(k, v)| (k.to_string(), v.to_string())).collect(),
+                headers: Vec::new(),
+                body: Vec::new(),
+                peer: "127.0.0.1:50000".parse().unwrap(),
+                local: agent.local_addr(),
+            };
+            let body = |b: &[u8]| serde_json::from_slice::<serde_json::Value>(b).expect("json");
+            let id = "bf-20261203T130914.123-5100-1";
+            let too_long = "a".repeat(65);
+            for bad in [
+                vec![("dbnum", "5100"), ("failure_id", "bf 1")],
+                vec![("dbnum", "5100"), ("failure_id", too_long.as_str())],
+                vec![("dbnum", "5100"), ("failure_id", id), ("view", "later")],
+            ] {
+                assert_eq!(h_db_hex(&site, &req(&bad)).await.status, 400, "{bad:?}");
+            }
+
+            let captured = body(&h_db_hex(&site, &req(&[("dbnum", "5100"), ("failure_id", id)])).await.body);
+            assert_eq!((captured["state"].as_str(), captured["source"].as_str(), captured["failure_id"].as_str()), (Some("ok"), Some("captured"), Some(id)));
+            assert!(captured["captured_at"].as_str().is_some_and(|t| !t.is_empty()));
+            assert_eq!(captured["truncated"], false);
+            let asked = body(&h_db_hex(&site, &req(&[("dbnum", "5100"), ("failure_id", id), ("view", "captured")])).await.body);
+            assert_eq!(asked["source"], "captured");
+
+            let current = body(&h_db_hex(&site, &req(&[("dbnum", "5100"), ("failure_id", id), ("view", "current"), ("page", "3")])).await.body);
+            assert_eq!((current["source"].as_str(), current["failure_id"].as_str(), current["page"].as_u64()), (Some("current"), Some(id), Some(3)));
+            assert!(current.get("captured_at").is_none());
+
+            let plain = body(&h_db_hex(&site, &req(&[("dbnum", "5100"), ("view", "captured")])).await.body);
+            assert_eq!(plain["source"], "current", "没有记录号就没有失败时的字节");
+            assert!(plain.get("failure_id").is_none());
+
             agent.shutdown().await;
         });
         let _ = std::fs::remove_dir_all(&root);

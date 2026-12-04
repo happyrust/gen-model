@@ -47,16 +47,60 @@ export interface LiveCompBadge {
 }
 
 export const CHANGELOG_TABS: readonly ChangelogCompTab[] = [
-  { id: 'all', label: '全部组件', latestVersion: '20261202-r15' },
-  { id: 'deploy-dash', label: '部署面板', latestVersion: '0.1.10' },
-  { id: 'backend', label: '后端 aios-database', latestVersion: '0.1.58' },
-  { id: 'stack', label: '部署入口 stack', latestVersion: '0.5.1' },
-  { id: 'frontend', label: '前端 plant3d-web', latestVersion: '0.2.13' },
+  { id: 'all', label: '全部组件', latestVersion: '20261204-r19' },
+  { id: 'deploy-dash', label: '部署面板', latestVersion: '0.1.11' },
+  { id: 'backend', label: '后端 aios-database', latestVersion: '0.1.59' },
+  { id: 'stack', label: '部署入口 stack', latestVersion: '0.5.2' },
+  { id: 'frontend', label: '前端 plant3d-web', latestVersion: '0.2.14' },
   { id: 'plant-ui', label: '三维端 plant-ui', latestVersion: '0.1.20' },
-  { id: 'rs-server', label: '中台 rs-server', latestVersion: '0.2.1' }
+  { id: 'rs-server', label: '中台 rs-server', latestVersion: '0.2.0' }
 ];
 
 export const CHANGELOG_RELEASES: readonly ChangelogRelease[] = [
+  {
+    id: '2026-12-04-r19',
+    date: '2026-12-04',
+    headline: 'tree_idx 层级索引入库直写与查询迁移（ADR-114），面板工程分组、db-hex 排查与 rs-server 转发测试上线',
+    tag: '20261204-0.1.59-r19',
+    sections: [
+      {
+        comp: 'deploy-dash',
+        compLabel: '部署面板与代理 (deploy-dash / deploy-agent / web-vue)',
+        version: '0.1.11 (Web 0.3.3)',
+        items: [
+          '左侧站点树支持按工程分组并展示异地协同状态，新增「rs-server 转发测试」选择器（Web 端与桌面端同步支持）。',
+          '新增「二进制 Hex 排查」弹窗（BinaryHexModal）与失败记录/当前文件切换排查，支持直连后端 `/api/v1/db-hex/...` 快照与本地文件对照。',
+          '顶栏与页脚更新日志入口升级为「帮助 / 更新日志」，汇总展示全栈最新基线版本与变更明细。'
+        ]
+      },
+      {
+        comp: 'backend',
+        compLabel: '后端 (aios-database / gen-model)',
+        version: '0.1.59',
+        items: [
+          '完成层级索引 `tree_idx` 三步落地（ADR-114）：整库对账建表、随数据窗口增量维护、`collect_pe_subtree_refnos` 等 5 处层级查询迁移及入库直写同步，`common.surql` 对齐更新。',
+          '合入空间净空 `vertical_nouns`、Z 轴重叠折抵与 `beyond_max_distance` 告警去重，优化批量级联删探针与网格几何清理性能。',
+          '新增 `/api/v1/db-hex/...` 数据解析失败字节快照排查接口，完善 `batch_failure_log`、`essential_data` 与 `increment_manager`。'
+        ]
+      },
+      {
+        comp: 'stack',
+        compLabel: '一键部署入口与打包工具 (stack.ps1 / stack.sh)',
+        version: '0.5.2',
+        items: [
+          '加固 `stack.ps1` 与 `stack-down.cmd` 全停流程，补齐 `down-all.tests.ps1` 与必备数据测试并更新 `INSTALL.zh.md`。'
+        ]
+      },
+      {
+        comp: 'frontend',
+        compLabel: '前端 (plant3d-web)',
+        version: '0.2.14',
+        items: [
+          '沿用并对齐 `plant3d-web` v0.2.14（`release/v0.2.14 @ 90f8ca296`），与 `aios-database` `0.1.59` 及 `rs-server` `0.2.0` 配套打包。'
+        ]
+      }
+    ]
+  },
   {
     id: '2026-12-02-r15',
     date: '2026-12-02',
@@ -241,12 +285,12 @@ export function extractLiveBadges(st: StatusSnapshotLike | null | undefined): Li
   const stackVer = cleanVer(st?.stack?.version);
 
   const rows: Array<{ comp: Exclude<ChangelogCompId, 'all'>; label: string; current: string; latest: string }> = [
-    { comp: 'deploy-dash', label: '面板代理', current: agentVer, latest: '0.1.10' },
-    { comp: 'backend', label: '后端', current: beVer, latest: '0.1.58' },
-    { comp: 'stack', label: 'stack 入口', current: stackVer, latest: '0.5.1' },
-    { comp: 'frontend', label: '前端', current: feVer, latest: '0.2.13' },
+    { comp: 'deploy-dash', label: '面板代理', current: agentVer, latest: '0.1.11' },
+    { comp: 'backend', label: '后端', current: beVer, latest: '0.1.59' },
+    { comp: 'stack', label: 'stack 入口', current: stackVer, latest: '0.5.2' },
+    { comp: 'frontend', label: '前端', current: feVer, latest: '0.2.14' },
     { comp: 'plant-ui', label: 'plant-ui', current: st ? '随包内嵌' : '', latest: '0.1.20' },
-    { comp: 'rs-server', label: 'rs-server', current: rsVer, latest: '0.2.1' }
+    { comp: 'rs-server', label: 'rs-server', current: rsVer, latest: '0.2.0' }
   ];
 
   return rows.map((r) => ({

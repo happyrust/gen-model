@@ -1876,7 +1876,7 @@ fn backend_jobs_of(s: &proto::StatusSnapshot) -> Option<BackendJobs> {
         failures_24h: j
             .failures_24h
             .iter()
-            .map(|f| FailureRow { at: f.at.as_deref().and_then(parse_time).unwrap_or(now), dbnum: f.dbnum, message: f.message.clone() })
+            .map(|f| FailureRow { at: f.at.as_deref().and_then(parse_time).unwrap_or(now), dbnum: f.dbnum, message: f.message.clone(), id: f.id.clone() })
             .collect(),
         upgrade: j.upgrade.map(|u| (u.done, u.total)),
         recent: j
@@ -2296,7 +2296,7 @@ mod tests {
                     proto::QueueRow { dbnum: 7997, state: proto::QueueState::Running, intent: "初始化".into(), phase: "解析".into(), since: Some("2026-11-12T19:18:00+08:00".into()), task_id: String::new(), extra: Default::default() },
                     proto::QueueRow { dbnum: 8000, state: proto::QueueState::Queued, intent: "增量".into(), phase: "排队".into(), since: None, task_id: String::new(), extra: Default::default() },
                 ],
-                failures_24h: vec![proto::FailureRow { at: Some("2026-11-12T18:40:00+08:00".into()), dbnum: 8000, message: "解析失败：元件 0042 的属性表读不到".into() }],
+                failures_24h: vec![proto::FailureRow { at: Some("2026-11-12T18:40:00+08:00".into()), dbnum: 8000, message: "解析失败：元件 0042 的属性表读不到".into(), id: None }],
                 upgrade: None,
                 recent: Vec::new(),
                 done_24h: None,

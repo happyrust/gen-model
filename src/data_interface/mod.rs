@@ -311,6 +311,8 @@ pub mod batch_worker;
 pub mod queue_stall_diagnostics;
 
 pub mod batch_failure_log;
+/// 库文件二进制 Hex 诊断（拍照排查用）。不跟着 http_api 走：失败落盘时要抓现场，console 构建也要。
+pub mod db_hex_inspect;
 
 pub mod task_registry;
 

@@ -1834,6 +1834,58 @@ pub async fn gen_cata_geos_with_tracing(
     Ok(true)
 }
 
+/// 自己连同祖先里 `TYPE` / `TYPEX` 在 `types` 里的那些（自己在前），与 `aios_core::query_filter_ancestors` 同一句过滤；
+/// 祖先链先走层级索引（不受 `fn::ancestor` 9 跳的限制）。索引不能用、或者在 staging 窗口里，照旧交给 aios_core。
+async fn filter_ancestors_by_type(
+    refno: RefnoEnum,
+    types: &[&str],
+) -> anyhow::Result<Vec<RefnoEnum>> {
+    if aios_core::rs_surreal::staging::active_staging_reads().is_none() {
+        if let Some(found) =
+            filter_ancestors_by_type_on(&aios_core::SUL_DB, refno, types).await?
+        {
+            return Ok(found);
+        }
+    }
+    aios_core::query_filter_ancestors(refno, types).await
+}
+
+async fn filter_ancestors_by_type_on(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    refno: RefnoEnum,
+    types: &[&str],
+) -> anyhow::Result<Option<Vec<RefnoEnum>>> {
+    if !(refno.is_valid() && refno.is_latest()) {
+        return Ok(None);
+    }
+    let chain = match crate::data_interface::tree_idx::indexed_ancestors_on(db, refno.refno()).await
+    {
+        Ok(Some(chain)) => chain,
+        Ok(None) => return Ok(None),
+        Err(error) => {
+            log::warn!("[tree_idx] 按索引取 {refno} 的祖先出错，改问 aios_core: {error:#}");
+            return Ok(None);
+        }
+    };
+    let keys = chain
+        .iter()
+        .map(|(ancestor, _)| ancestor.to_pe_key())
+        .collect::<Vec<_>>()
+        .join(",");
+    let types = types
+        .iter()
+        .map(|noun| format!("'{noun}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut response = db
+        .query(format!(
+            "select value refno from [{keys}] where refno.TYPE in [{types}] or refno.TYPEX in [{types}]"
+        ))
+        .await?
+        .check()?;
+    Ok(Some(response.take(0)?))
+}
+
 //收集ngmr的信息
 pub async fn query_ngmr_owner(
     refno: RefnoEnum,
@@ -1842,7 +1894,7 @@ pub async fn query_ngmr_owner(
     let att = aios_core::get_named_attmap(refno).await.unwrap_or_default();
     let owner = att.get_owner();
     let c_ref = att.get_foreign_refno("CREF");
-    let ance_result = aios_core::query_filter_ancestors(refno.clone(), &NGMR_OWN_TYPES).await?;
+    let ance_result = filter_ancestors_by_type(refno, &NGMR_OWN_TYPES).await?;
     let o_ref = ance_result.into_iter().next();
     let geo_att = aios_core::get_named_attmap(ngmr_geo_refno)
         .await
@@ -2244,4 +2296,114 @@ async fn process_cata_batch_optimized(
     info!("    * 获取通用类型: {}ms", db_time_get_generic_type);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn filter_ancestors_by_type_matches_fallback() {
+        let db = surrealdb::engine::any::connect("mem://")
+            .await
+            .expect("mem db");
+        db.use_ns("cata_test")
+            .use_db("ngmr_owner")
+            .await
+            .expect("use ns/db");
+
+        crate::data_interface::embedded_surql::define_embedded_functions_on(&db)
+            .await
+            .expect("define embedded functions");
+
+        let dbnum = 7997u32;
+        let at = |extent: u32, ref1: u32| RefU64::from_two_nums(dbnum | (extent << 13), ref1);
+        let id = |r: RefU64| r.to_pe_key().trim_start_matches("pe:").to_owned();
+        let world = at(1, 0);
+        let site = at(2, 10);
+        let stru = at(2, 20);
+        let frmw = at(2, 30);
+        let pane = at(2, 40);
+
+        let seed_sql = format!(
+            "
+            UPSERT dbnum_watermark:{dbnum} SET dbnum = {dbnum}, db_type = 'DESI', applied_sesno = 5, sesno = 5;
+            CREATE WORL:{} SET TYPE = 'WORL';
+            CREATE SITE:{} SET TYPE = 'SITE';
+            CREATE STRU:{} SET TYPE = 'STRU';
+            CREATE FRMW:{} SET TYPE = 'FRMW', TYPEX = 'WALL';
+            CREATE PANE:{} SET TYPE = 'PANE';
+            CREATE {} SET refno = WORL:{}, dbnum = {dbnum}, noun = 'WORL', owner = NONE, deleted = false;
+            CREATE {} SET refno = SITE:{}, dbnum = {dbnum}, noun = 'SITE', owner = {}, deleted = false;
+            CREATE {} SET refno = STRU:{}, dbnum = {dbnum}, noun = 'STRU', owner = {}, deleted = false;
+            CREATE {} SET refno = FRMW:{}, dbnum = {dbnum}, noun = 'FRMW', owner = {}, deleted = false;
+            CREATE {} SET refno = PANE:{}, dbnum = {dbnum}, noun = 'PANE', owner = {}, deleted = false;
+            ",
+            id(world),
+            id(site),
+            id(stru),
+            id(frmw),
+            id(pane),
+            world.to_pe_key(),
+            id(world),
+            site.to_pe_key(),
+            id(site),
+            world.to_pe_key(),
+            stru.to_pe_key(),
+            id(stru),
+            site.to_pe_key(),
+            frmw.to_pe_key(),
+            id(frmw),
+            stru.to_pe_key(),
+            pane.to_pe_key(),
+            id(pane),
+            frmw.to_pe_key(),
+        );
+        db.query(seed_sql)
+            .await
+            .expect("seed")
+            .check()
+            .expect("seed check");
+
+        let pane_refno = RefnoEnum::from(pane);
+        assert_eq!(
+            filter_ancestors_by_type_on(&db, pane_refno, &["STRU", "WALL"])
+                .await
+                .expect("before reconcile"),
+            None
+        );
+
+        let mut anc_resp = db
+            .query(format!("RETURN fn::ancestor({});", pane.to_pe_key()))
+            .await
+            .expect("fn::ancestor")
+            .check()
+            .expect("fn::ancestor check");
+        let anc_pes: Vec<RefnoEnum> = anc_resp.take(0).expect("take anc");
+        let keys = anc_pes
+            .iter()
+            .map(RefnoEnum::to_pe_key)
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut fb_resp = db
+            .query(format!(
+                "select value refno from [{keys}] where refno.TYPE in ['STRU', 'WALL'] or refno.TYPEX in ['STRU', 'WALL']"
+            ))
+            .await
+            .expect("fallback query")
+            .check()
+            .expect("fallback query check");
+        let fallback: Vec<RefnoEnum> = fb_resp.take(0).expect("take fallback");
+
+        crate::data_interface::tree_idx::reconcile_dbnum_on(&db, dbnum)
+            .await
+            .expect("reconcile");
+
+        let indexed = filter_ancestors_by_type_on(&db, pane_refno, &["STRU", "WALL"])
+            .await
+            .expect("indexed query")
+            .expect("indexed should be Some");
+        assert_eq!(indexed, fallback);
+        assert_eq!(indexed, vec![RefnoEnum::from(frmw), RefnoEnum::from(stru)]);
+    }
 }

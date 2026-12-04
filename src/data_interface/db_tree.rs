@@ -381,19 +381,40 @@ pub async fn db_tree_ancestors_on(
     db: &Surreal<Any>,
     start: RefU64,
 ) -> anyhow::Result<Vec<RefnoEnum>> {
-    let start_key = start.to_pe_key();
-    let exists_sql = format!(
-        "SELECT VALUE id FROM {start_key} WHERE deleted != true LIMIT 1;"
-    );
-    let mut exists_resp = db.query(exists_sql).await?.check()?;
-    let existing: Vec<RefnoEnum> = exists_resp.take(0)?;
-    if existing.is_empty() {
-        return Err(DbTreeError::NotFound(start).into());
-    }
-
+    let indexed = match crate::data_interface::tree_idx::indexed_ancestors_on(db, start).await {
+        Ok(indexed) => indexed.filter(|indexed| indexed.len() < MAX_ANCESTOR_DEPTH),
+        Err(error) => {
+            log::warn!("[tree_idx] 按索引取 {start} 的祖先出错，改沿 owner 走: {error:#}");
+            None
+        }
+    };
     let mut chain = Vec::new();
     let mut seen = HashSet::new();
     let mut cursor = Some(RefnoEnum::from(start));
+    match indexed {
+        // 索引里有它，它就是没删的元素。库里那一段链直接用；从顶起接着沿 `pe.owner` 往上读，
+        // 顶上的 WORL、库里没有的属主不在索引的键里，照原样补上。
+        Some(indexed) => {
+            if let Some(((top, _), below)) = indexed.split_last() {
+                for (refno, _) in below {
+                    chain.push(RefnoEnum::from(*refno));
+                    seen.insert(*refno);
+                }
+                cursor = Some(RefnoEnum::from(*top));
+            }
+        }
+        None => {
+            let start_key = start.to_pe_key();
+            let exists_sql = format!(
+                "SELECT VALUE id FROM {start_key} WHERE deleted != true LIMIT 1;"
+            );
+            let mut exists_resp = db.query(exists_sql).await?.check()?;
+            let existing: Vec<RefnoEnum> = exists_resp.take(0)?;
+            if existing.is_empty() {
+                return Err(DbTreeError::NotFound(start).into());
+            }
+        }
+    }
 
     while let Some(current) = cursor {
         if chain.len() >= MAX_ANCESTOR_DEPTH {
@@ -710,5 +731,127 @@ mod tests {
         assert_eq!(roots[0].node.name, "/INIT-SITE");
         assert_eq!(roots[0].dbnum, Some(7352));
         assert_eq!(roots[1].node.name, "SITE");
+    }
+
+    #[tokio::test]
+    async fn db_tree_ancestors_on_matches_between_index_and_fallback() {
+        let db = surrealdb::engine::any::connect("mem://")
+            .await
+            .expect("connect mem surreal");
+        db.use_ns("test_ns")
+            .use_db("tree_idx_ancestors")
+            .await
+            .expect("select ns/db");
+
+        let dbnum = 7997u32;
+        let at = |extent: u32, ref1: u32| RefU64::from_two_nums(dbnum | (extent << 13), ref1);
+        let world = at(1, 0);
+        let meta = at(1, 1);
+        let site = at(2, 10);
+        let zone = at(2, 20);
+        let equi = at(2, 30);
+        let sube = at(3, 7);
+        let deleted = at(2, 40);
+        let missing = at(2, 999);
+
+        db.query(format!(
+            "
+            DEFINE TABLE pe SCHEMALESS;
+            DEFINE TABLE tree_idx SCHEMALESS;
+            DEFINE INDEX IF NOT EXISTS tree_idx_target ON tree_idx FIELDS target;
+            DEFINE TABLE tree_idx_state SCHEMALESS;
+            DEFINE TABLE dbnum_watermark SCHEMALESS;
+            DEFINE TABLE dbnum_write_state SCHEMALESS;
+            UPSERT dbnum_watermark:{dbnum} SET dbnum = {dbnum}, db_type = 'DESI', applied_sesno = 5, sesno = 5;
+            CREATE {} SET dbnum = {dbnum}, noun = 'WORL', owner = NONE, deleted = false;
+            CREATE {} SET dbnum = {dbnum}, noun = 'MNUM', owner = pe:0_0, deleted = false;
+            CREATE {} SET dbnum = {dbnum}, noun = 'SITE', owner = {}, deleted = false;
+            CREATE {} SET dbnum = {dbnum}, noun = 'ZONE', owner = {}, deleted = false;
+            CREATE {} SET dbnum = {dbnum}, noun = 'EQUI', owner = {}, deleted = false;
+            CREATE {} SET dbnum = {dbnum}, noun = 'SUBE', owner = {}, deleted = false;
+            CREATE {} SET dbnum = {dbnum}, noun = 'PIPE', owner = {}, deleted = true;
+            ",
+            world.to_pe_key(),
+            meta.to_pe_key(),
+            site.to_pe_key(),
+            world.to_pe_key(),
+            zone.to_pe_key(),
+            site.to_pe_key(),
+            equi.to_pe_key(),
+            zone.to_pe_key(),
+            sube.to_pe_key(),
+            equi.to_pe_key(),
+            deleted.to_pe_key(),
+            zone.to_pe_key(),
+        ))
+        .await
+        .expect("seed db")
+        .check()
+        .expect("seed check");
+
+        let probe = [sube, site, meta, world];
+        let mut fallback = Vec::new();
+        for node in probe {
+            fallback.push(
+                db_tree_ancestors_on(&db, node)
+                    .await
+                    .expect("fallback ancestors"),
+            );
+        }
+        assert!(matches!(
+            db_tree_ancestors_on(&db, deleted)
+                .await
+                .unwrap_err()
+                .downcast_ref::<DbTreeError>(),
+            Some(DbTreeError::NotFound(_))
+        ));
+        assert!(matches!(
+            db_tree_ancestors_on(&db, missing)
+                .await
+                .unwrap_err()
+                .downcast_ref::<DbTreeError>(),
+            Some(DbTreeError::NotFound(_))
+        ));
+
+        crate::data_interface::tree_idx::reconcile_dbnum_on(&db, dbnum)
+            .await
+            .expect("reconcile");
+        assert!(
+            crate::data_interface::tree_idx::ready_on(&db, dbnum)
+                .await
+                .expect("ready")
+        );
+
+        for (node, expected) in probe.iter().zip(fallback.iter()) {
+            let indexed = db_tree_ancestors_on(&db, *node)
+                .await
+                .expect("indexed ancestors");
+            assert_eq!(&indexed, expected, "node {node} should match fallback");
+        }
+        assert!(matches!(
+            db_tree_ancestors_on(&db, deleted)
+                .await
+                .unwrap_err()
+                .downcast_ref::<DbTreeError>(),
+            Some(DbTreeError::NotFound(_))
+        ));
+        assert!(matches!(
+            db_tree_ancestors_on(&db, missing)
+                .await
+                .unwrap_err()
+                .downcast_ref::<DbTreeError>(),
+            Some(DbTreeError::NotFound(_))
+        ));
+
+        // 断掉 sube 在 pe 上的 owner（保留 site -> world 补顶），仍必须返回完整链路以证明走的是 tree_idx。
+        db.query(format!("UPDATE {} SET owner = pe:0_0;", sube.to_pe_key()))
+            .await
+            .expect("break pe owner")
+            .check()
+            .expect("break pe owner check");
+        let via_index = db_tree_ancestors_on(&db, sube)
+            .await
+            .expect("ancestors via index");
+        assert_eq!(via_index, fallback[0]);
     }
 }

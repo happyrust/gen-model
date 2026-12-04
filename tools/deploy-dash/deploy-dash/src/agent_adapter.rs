@@ -357,7 +357,7 @@ fn backend_jobs(j: model::BackendJobs) -> agent::BackendJobs {
             })
             .collect(),
         held: j.held,
-        failures_24h: j.failures_24h.into_iter().map(|f| agent::FailureState { at: f.at, dbnum: f.dbnum, message: f.message }).collect(),
+        failures_24h: j.failures_24h.into_iter().map(|f| agent::FailureState { at: f.at, dbnum: f.dbnum, message: f.message, id: f.id }).collect(),
         upgrade: j.upgrade,
         recent: j
             .recent

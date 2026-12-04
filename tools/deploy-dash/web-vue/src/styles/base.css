@@ -356,7 +356,6 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
 .modal{display:flex;flex-direction:column;width:440px;max-width:100%;max-height:calc(100vh - 32px);border:1px solid var(--line);border-radius:10px;background:var(--page);box-shadow:var(--shadow-pop)}
 .modal.modal-lg{width:640px}
 .modal.modal-xl{width:780px}
-.modal.modal-hex{width:940px;max-width:calc(100vw - 32px)}
 .modal-head{flex:none;display:flex;align-items:center;justify-content:space-between;gap:8px 12px;flex-wrap:wrap;padding:12px 12px 12px 20px;border-bottom:1px solid var(--line)}
 .modal-head h2{font-size:16px;font-weight:600}
 .modal-head-tools{display:flex;align-items:center;gap:8px}

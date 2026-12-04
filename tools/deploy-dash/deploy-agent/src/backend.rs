@@ -338,6 +338,8 @@ pub struct FailureState {
     pub at: SystemTime,
     pub dbnum: u32,
     pub message: String,
+    /// 后端失败记录的 `id`（`proto::FailureRow.id`）。
+    pub id: Option<String>,
 }
 
 /// 面板 `model::BackendJobs`（去掉 `at: Instant`）。

@@ -1,3 +1,18 @@
+## 2026-12-04
+
+### 后端升至 0.1.59、部署面板/代理升至 0.1.11 (Web 0.3.3)、stack 升至 0.5.2（`20261204-0.1.59-r19`）
+
+- **后端 (`aios-database` 0.1.59)**：
+  - 完成 `tree_idx` 层级索引入库直写（`ingest_db_tree_idx`）与 5 处层级查询迁移（ADR-114），`common.surql` 对齐更新。
+  - 合入空间净空 `vertical_nouns`、Z 轴重叠折抵与 `beyond_max_distance` 告警去重，优化批量级联删探针与网格几何清理性能。
+  - 新增 `/api/v1/db-hex/...` 数据解析失败字节快照排查接口，完善 `batch_failure_log`、`essential_data` 与 `increment_manager`。
+- **部署面板与代理 (`deploy-dash` / `deploy-agent` / `deploy-dash-proto` 0.1.11，`web-vue` 0.3.3)**：
+  - 左侧站点树按工程分组并展示异地协同状态，新增「rs-server 转发测试」选择器（Web 端与桌面端同步支持）。
+  - 新增「二进制 Hex 排查」弹窗（`BinaryHexModal`）及失败记录/当前文件切换排查。
+  - 顶栏与页脚「帮助 / 更新日志」汇总弹窗同步升级至 `20261204-r19`，可实时核对各组件版本并查看最新变更。
+- **部署入口 (`stack` 0.5.2)**：
+  - 加固 `stack.ps1` 与 `stack-down.cmd` 全停流程，补齐 `down-all.tests.ps1` 与必备数据测试并更新 `INSTALL.zh.md`。
+
 ## 2026-12-02
 
 ### 层级索引 tree_idx 随数据窗口维护（ADR-114 D9，方案第二步）

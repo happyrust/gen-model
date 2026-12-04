@@ -283,6 +283,19 @@ fn queue_row_waiting_on_blocked_round_trips_and_stays_absent_when_empty() {
     assert!(serde_json::to_value(&clear).unwrap().get("waiting_on_blocked").is_none(), "空的不发");
 }
 
+/// 失败记录的 `id`：往返不变；老代理、老后端的记录没有，读出来是 `None`，`None` 也不发。
+#[test]
+fn failure_row_id_round_trips_and_stays_absent_for_old_records() {
+    let wire = serde_json::json!({ "at": "2026-12-03T13:09:14+08:00", "dbnum": 5100, "message": "extent 1 page 47 is page type 4294967295", "id": "bf-20261203T130914.123-5100-1" });
+    let row: FailureRow = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(row.id.as_deref(), Some("bf-20261203T130914.123-5100-1"));
+    assert_eq!(serde_json::to_value(&row).unwrap(), wire, "往返不变");
+    let old = serde_json::json!({ "at": "2026-11-12T18:40:00+08:00", "dbnum": 8000, "message": "解析失败：元件 0042 的属性表读不到" });
+    let row: FailureRow = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(row.id, None);
+    assert_eq!(serde_json::to_value(&row).unwrap(), old, "没有 id 不发");
+}
+
 /// Spec 043 加的目录依赖两格：往返不变；没报的时候不发，老样例读出来是空的。
 #[test]
 fn row_progress_dependency_cells() {

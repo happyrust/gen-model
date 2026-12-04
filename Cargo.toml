@@ -1,6 +1,6 @@
 [package]
 name = "aios-database"
-version = "0.1.58"
+version = "0.1.59"
 edition = "2024"
 description = "AVEVA E3D incremental parsing and geometry service"
 build = "build.rs"
@@ -132,6 +132,9 @@ anyhow = "1.0.57"
 e3d-model = { path = "../vendor/e3d-model" }
 serde_json = { version = "1.0.81", features = ["float_roundtrip"] }
 hex = "0.4.3"
+# Hex 诊断：逐行 CRC-8（CRC_8_SMBUS）与 xxd 风格分组显示；两者已随 sqlx / aios_core 在 Cargo.lock 里
+crc = "3.3.0"
+pretty-hex = "0.4.1"
 sha2 = "0.10.9"
 hmac = { version = "=0.12.1", optional = true }
 tempfile = "3.27.0"
