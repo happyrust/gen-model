@@ -774,15 +774,20 @@ async fn clear_floor_miss(target: &str) {
 /// 换一台设备的楼板边（调用方保证树已就绪）。返回重算后是否挂着楼板边。
 async fn relink_floor(equip: RefnoEnum) -> anyhow::Result<bool> {
     let e = equip.to_pe_key();
-    let mut response = SUL_DB
-        .query(format!(
-            "SELECT VALUE {} FROM ONLY {e};",
-            child_aabbs_expr(&e)
-        ))
-        .await?
-        .check()?;
-    // 读不出来是数据异常，不是「脚下没有楼板」：上抛，旧边原样留着。
-    let aabbs: Vec<Aabb> = response.take(0)?;
+    let aabbs = match child_aabbs_batch(&[equip]).await?.remove(&equip) {
+        Some(aabbs) => aabbs,
+        None => {
+            let mut response = SUL_DB
+                .query(format!(
+                    "SELECT VALUE {} FROM ONLY {e};",
+                    child_aabbs_expr(&e)
+                ))
+                .await?
+                .check()?;
+            // 读不出来是数据异常，不是「脚下没有楼板」：上抛，旧边原样留着。
+            response.take(0)?
+        }
+    };
     let nearest = nearest_floor_below(&aabbs).await;
 
     let sql = match nearest {
@@ -1096,8 +1101,72 @@ async fn child_aabbs_batch(
         id: RefnoEnum,
         aabbs: Vec<Aabb>,
     }
+    #[derive(serde::Deserialize)]
+    struct ChildAabbRow {
+        key: String,
+        aabb: Option<Aabb>,
+    }
     let mut result = HashMap::new();
+    let mut fallback_equips = Vec::new();
     for chunk in equips.chunks(CHILD_AABB_BATCH) {
+        match crate::data_interface::tree_idx::subtree_depth_nouns_batch_on(
+            &SUL_DB,
+            chunk,
+            1,
+            2,
+            None,
+            CHILD_AABB_BATCH,
+            true,
+            true,
+        )
+        .await
+        {
+            Ok((by_equip, rest)) => {
+                fallback_equips.extend(rest);
+                if !by_equip.is_empty() {
+                    let mut all_children: Vec<RefU64> = by_equip
+                        .values()
+                        .flat_map(|children| children.iter().copied())
+                        .collect();
+                    all_children.sort_unstable();
+                    all_children.dedup();
+                    let mut aabb_by_child: HashMap<String, Aabb> =
+                        HashMap::with_capacity(all_children.len());
+                    for child_chunk in all_children.chunks(CHILD_AABB_BATCH) {
+                        let keys = child_chunk
+                            .iter()
+                            .map(|r| format!("inst_relate:{}", r.to_string()))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let mut response = SUL_DB
+                            .query(format!(
+                                "SELECT record::id(id) AS key, aabb.d AS aabb FROM [{keys}] \
+                                 WHERE aabb.d != NONE;"
+                            ))
+                            .await?
+                            .check()?;
+                        for row in response.take::<Vec<ChildAabbRow>>(0)? {
+                            if let Some(aabb) = row.aabb {
+                                aabb_by_child.insert(row.key, aabb);
+                            }
+                        }
+                    }
+                    for (equip, children) in by_equip {
+                        let aabbs = children
+                            .into_iter()
+                            .filter_map(|child| aabb_by_child.get(&child.to_string()).cloned())
+                            .collect();
+                        result.insert(equip, aabbs);
+                    }
+                }
+            }
+            Err(error) => {
+                log::warn!("[tree_idx] 批量按索引读设备子件 aabb 失败，改走 pe_owner: {error:#}");
+                fallback_equips.extend_from_slice(chunk);
+            }
+        }
+    }
+    for chunk in fallback_equips.chunks(CHILD_AABB_BATCH) {
         let keys = pe_keys(chunk);
         let mut response = SUL_DB
             .query(format!(

@@ -909,7 +909,8 @@ mod tests {
     /// 内存库上建生产那句 `pe_dbnum_noun`（从 `common.surql` 里抠出来，索引跟着脚本变）。
     async fn mem_db_with_pe_index() -> Surreal<Any> {
         let db = mem_db().await;
-        let index = include_str!("../../resource/surreal/common.surql")
+        let index = aios_core::function::embedded_script("common.surql")
+            .expect("aios_core 内置了 common.surql")
             .lines()
             .find(|line| line.starts_with("DEFINE INDEX") && line.contains("pe_dbnum_noun"))
             .expect("common.surql 里定义了 pe_dbnum_noun");

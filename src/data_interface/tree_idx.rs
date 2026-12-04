@@ -1775,7 +1775,7 @@ pub(crate) async fn indexed_ancestors_on(
     db: &Surreal<Any>,
     refno: RefU64,
 ) -> anyhow::Result<Option<Vec<(RefU64, String)>>> {
-    if !index_reads_enabled() || aios_core::rs_surreal::direct::active_direct_reads().is_some() {
+    if !can_read_live_index() {
         return Ok(None);
     }
     let Some(dbnum) = super::refno_route::refno_dbnum(refno) else {
@@ -1830,6 +1830,150 @@ pub(crate) async fn indexed_ancestors_on(
     }
     chain.reverse();
     Ok((chain.first().map(|(first, _)| *first) == Some(refno)).then_some(chain))
+}
+
+/// 轻量版 [`indexed_ancestors_on`]：仅从 `tree_idx` 主键本身解出祖先链（自身在前，不含 WORL），
+/// 省去回读各祖先 `noun` 的第二次查询，供只需要 `RefU64` 链的调用方（`db_tree`、`cata_model`）使用。
+pub(crate) async fn indexed_ancestor_refnos_on(
+    db: &Surreal<Any>,
+    refno: RefU64,
+) -> anyhow::Result<Option<Vec<RefU64>>> {
+    if !can_read_live_index() {
+        return Ok(None);
+    }
+    let Some(dbnum) = super::refno_route::refno_dbnum(refno) else {
+        return Ok(None);
+    };
+    let Some(before) = Footing::read_on(db)
+        .await?
+        .filter(|footing| footing.covers(dbnum))
+    else {
+        return Ok(None);
+    };
+    let keys: Vec<Vec<i64>> = db
+        .query(format!(
+            "SELECT VALUE record::id(id) FROM {TABLE} WHERE target = {} LIMIT 2;",
+            refno.to_pe_key()
+        ))
+        .await
+        .with_context(|| format!("按索引查 {refno} 的键没送达"))?
+        .check()
+        .with_context(|| format!("按索引查 {refno} 的键失败"))?
+        .take(0)
+        .with_context(|| format!("解 {refno} 的索引键失败"))?;
+    let [path] = keys.as_slice() else {
+        return Ok(None);
+    };
+    if path.len() < 2 {
+        return Ok(None);
+    }
+    if Footing::read_on(db).await?.as_ref() != Some(&before) {
+        return Ok(None);
+    }
+    let chain: Vec<RefU64> = path[1..].iter().rev().map(|&seg| RefU64(seg as u64)).collect();
+    Ok((chain.first() == Some(&refno)).then_some(chain))
+}
+
+/// 批量按 `tree_idx` 反查一批元素的祖先集合（含自身及顶层 1 跳 `pe_owner.out`），
+/// 共享前后各一次 `Footing::read_on`；未命中或未就绪的根原样放进返回值第二项回退 `->pe_owner`。
+pub(crate) async fn batch_ancestors_on(
+    db: &Surreal<Any>,
+    roots: &[RefnoEnum],
+    max_roots: usize,
+) -> anyhow::Result<(Vec<RefnoEnum>, Vec<RefnoEnum>)> {
+    let Some((before, covered, mut fallback)) =
+        prepare_footing_batch_on(db, roots, max_roots, false).await?
+    else {
+        return Ok((Vec::new(), roots.to_vec()));
+    };
+    if covered.is_empty() {
+        return Ok((Vec::new(), fallback));
+    }
+
+    let mut path_counts: HashMap<RefU64, usize> = HashMap::with_capacity(covered.len());
+    let mut path_by_target: HashMap<RefU64, Vec<i64>> = HashMap::with_capacity(covered.len());
+    for chunk in covered.chunks(OWNER_QUERY_NODES) {
+        let targets = chunk
+            .iter()
+            .map(RefnoEnum::to_pe_key)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let rows: Vec<(Thing, Vec<i64>)> = db
+            .query(format!(
+                "SELECT VALUE [target, record::id(id)] FROM {TABLE} WHERE target IN [{targets}];"
+            ))
+            .await
+            .context("批量按索引查祖先键没送达")?
+            .check()
+            .context("批量按索引查祖先键失败")?
+            .take(0)
+            .context("解批量祖先索引键失败")?;
+        for (target, path) in rows {
+            let Some(refno) = latest_refno(target) else {
+                continue;
+            };
+            let count = path_counts.entry(refno).or_insert(0);
+            *count += 1;
+            if *count == 1 {
+                path_by_target.insert(refno, path);
+            } else {
+                path_by_target.remove(&refno);
+            }
+        }
+    }
+
+    let mut ancestors: HashSet<RefnoEnum> = HashSet::new();
+    let mut top_nodes: BTreeSet<RefU64> = BTreeSet::new();
+    let mut used_index = false;
+    for root in covered {
+        let r_u64 = root.refno();
+        let Some(path) = path_by_target.get(&r_u64).filter(|p| p.len() >= 2) else {
+            fallback.push(root);
+            continue;
+        };
+        if RefU64(*path.last().unwrap() as u64) != r_u64 {
+            fallback.push(root);
+            continue;
+        }
+        used_index = true;
+        top_nodes.insert(RefU64(path[1] as u64));
+        for &seg in &path[1..] {
+            ancestors.insert(RefnoEnum::from(RefU64(seg as u64)));
+        }
+    }
+
+    // 补顶层元素 1 跳 `->pe_owner.out`（通常是 WORL），与逐层 `->pe_owner.out` 保持同口径。
+    if !top_nodes.is_empty() {
+        let tops: Vec<RefU64> = top_nodes.into_iter().collect();
+        for chunk in tops.chunks(OWNER_QUERY_NODES) {
+            let pe_keys = chunk
+                .iter()
+                .map(RefU64::to_pe_key)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut resp = db
+                .query(format!(
+                    "array::distinct(array::flatten(SELECT VALUE ->pe_owner.out FROM [{pe_keys}]));"
+                ))
+                .await
+                .context("补顶层祖先 1 跳 pe_owner 没送达")?
+                .check()
+                .context("补顶层祖先 1 跳 pe_owner 失败")?;
+            for thing in resp.take::<Vec<Thing>>(0)? {
+                ancestors.insert(super::helper::pe_thing_to_refno(thing)?);
+            }
+        }
+    }
+
+    finish_footing_batch_on(
+        db,
+        &before,
+        used_index,
+        ancestors.into_iter().collect(),
+        fallback,
+        roots,
+    )
+    .await
 }
 
 /// `root` 连同它的全部子孙，走索引。索引现在不能用（[`ready_on`]）、读的中途索引动过、或者索引里没有 `root`
@@ -1997,6 +2141,13 @@ async fn world_targets_paged_on(
 pub(crate) fn index_reads_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| index_reads_enabled_from(std::env::var("AIOS_TREE_IDX_READ").ok().as_deref()))
+}
+
+/// 面向「当前活动库」的 `tree_idx` 读总开关：direct 与 staging 读上下文均不得绕到持久层索引。
+fn can_read_live_index() -> bool {
+    index_reads_enabled()
+        && aios_core::rs_surreal::direct::active_direct_reads().is_none()
+        && aios_core::rs_surreal::staging::active_staging_reads().is_none()
 }
 
 pub(crate) fn index_reads_enabled_from(raw: Option<&str>) -> bool {
@@ -2187,7 +2338,7 @@ async fn subtree_rows_with_depth_paged_on(
     nouns: Option<&[&str]>,
     page: usize,
 ) -> anyhow::Result<Option<(usize, Vec<(Vec<i64>, RefU64, String)>)>> {
-    if !index_reads_enabled() || aios_core::rs_surreal::direct::active_direct_reads().is_some() {
+    if !can_read_live_index() {
         return Ok(None);
     }
     let Some(dbnum) = super::refno_route::refno_dbnum(root) else {
@@ -2323,7 +2474,7 @@ pub(crate) async fn subtree_with_generation_context_on(
     db: &Surreal<Any>,
     root: RefU64,
 ) -> anyhow::Result<Option<SubtreeGenerationContext>> {
-    if !index_reads_enabled() || aios_core::rs_surreal::direct::active_direct_reads().is_some() {
+    if !can_read_live_index() {
         return Ok(None);
     }
     let Some(dbnum) = super::refno_route::refno_dbnum(root) else {
@@ -2436,10 +2587,7 @@ pub(crate) async fn resolve_nodes_for_generation_roots_on(
     refnos: &[RefnoEnum],
 ) -> anyhow::Result<Option<HashMap<RefU64, (Option<RefU64>, String)>>> {
     const MAX_PREFIX_SCANS: usize = 8;
-    if !index_reads_enabled()
-        || aios_core::rs_surreal::direct::active_direct_reads().is_some()
-        || refnos.is_empty()
-    {
+    if !can_read_live_index() || refnos.is_empty() {
         return Ok(None);
     }
     let mut required_dbnums = BTreeSet::new();
@@ -2614,10 +2762,7 @@ pub(crate) async fn visible_inst_refnos_on(
     db: &Surreal<Any>,
     root: RefnoEnum,
 ) -> anyhow::Result<Option<Vec<RefnoEnum>>> {
-    if !index_reads_enabled()
-        || aios_core::rs_surreal::direct::active_direct_reads().is_some()
-        || !(root.is_valid() && root.is_latest())
-    {
+    if !can_read_live_index() || !(root.is_valid() && root.is_latest()) {
         return Ok(None);
     }
     let root_u64 = root.refno();
@@ -2806,7 +2951,7 @@ pub(crate) async fn equip_targets_on(
     root: RefU64,
     max_depth: usize,
 ) -> anyhow::Result<Option<Vec<(RefU64, String)>>> {
-    if !index_reads_enabled() || aios_core::rs_surreal::direct::active_direct_reads().is_some() {
+    if !can_read_live_index() {
         return Ok(None);
     }
     let Some(dbnum) = super::refno_route::refno_dbnum(root) else {
@@ -2867,12 +3012,14 @@ async fn prepare_footing_batch_on(
     db: &Surreal<Any>,
     refnos: &[RefnoEnum],
     max_roots: usize,
+    respect_staging: bool,
 ) -> anyhow::Result<Option<(Footing, Vec<RefnoEnum>, Vec<RefnoEnum>)>> {
-    if !index_reads_enabled()
-        || aios_core::rs_surreal::direct::active_direct_reads().is_some()
-        || refnos.is_empty()
-        || refnos.len() > max_roots
-    {
+    let allowed = if respect_staging {
+        can_read_live_index()
+    } else {
+        index_reads_enabled() && aios_core::rs_surreal::direct::active_direct_reads().is_none()
+    };
+    if !allowed || refnos.is_empty() || refnos.len() > max_roots {
         return Ok(None);
     }
     let Some(before) = Footing::read_on(db).await? else {
@@ -2913,9 +3060,10 @@ async fn collect_multi_root_targets_on(
     refnos: &[RefnoEnum],
     nouns: Option<&[&str]>,
     max_roots: usize,
+    respect_staging: bool,
 ) -> anyhow::Result<(Vec<RefU64>, Vec<RefnoEnum>)> {
     let Some((before, covered, mut fallback)) =
-        prepare_footing_batch_on(db, refnos, max_roots).await?
+        prepare_footing_batch_on(db, refnos, max_roots, respect_staging).await?
     else {
         return Ok((Vec::new(), refnos.to_vec()));
     };
@@ -2938,13 +3086,80 @@ async fn collect_multi_root_targets_on(
     finish_footing_batch_on(db, &before, used_index, targets, fallback, refnos).await
 }
 
+/// 批量按相对深度区间 `[min_depth, max_depth]` 读取多根子孙（共享前后各一次 `Footing::read_on`）。
+///
+/// 返回 `(已走索引的 root -> 子孙列表, 需回退的根列表)`。
+/// 当 `require_live_depth1_parent` 为 true 且 `min_depth == 1 && max_depth == 2 && nouns.is_none()` 时，
+/// 额外校验 2 层孙件的父键也在 1 层存活集合内，排除已删中间容器下的孤儿孙件。
+pub(crate) async fn subtree_depth_nouns_batch_on(
+    db: &Surreal<Any>,
+    roots: &[RefnoEnum],
+    min_depth: usize,
+    max_depth: usize,
+    nouns: Option<&[&str]>,
+    max_roots: usize,
+    respect_staging: bool,
+    require_live_depth1_parent: bool,
+) -> anyhow::Result<(HashMap<RefnoEnum, Vec<RefU64>>, Vec<RefnoEnum>)> {
+    if max_depth < min_depth {
+        return Ok((HashMap::new(), Vec::new()));
+    }
+    let Some((before, covered, mut fallback)) =
+        prepare_footing_batch_on(db, roots, max_roots, respect_staging).await?
+    else {
+        return Ok((HashMap::new(), roots.to_vec()));
+    };
+    let covered_u64: Vec<RefU64> = covered.iter().map(|root| root.refno()).collect();
+    let resolved = resolve_ready_roots_on(db, &covered_u64).await?;
+    let mut by_root: HashMap<RefnoEnum, Vec<RefU64>> = HashMap::with_capacity(covered.len());
+    let mut used_index = false;
+    for root in covered {
+        let Some((path, _)) = resolved.get(&root.refno()) else {
+            fallback.push(root);
+            continue;
+        };
+        used_index = true;
+        let (root_depth, rows) =
+            subtree_rows_for_path_on(db, root.refno(), path, nouns, READ_ROWS).await?;
+        let check_parent =
+            require_live_depth1_parent && nouns.is_none() && min_depth == 1 && max_depth == 2;
+        let depth1_keys: HashSet<Vec<i64>> = if check_parent {
+            rows.iter()
+                .filter(|(key, ..)| key.len() == root_depth + 1)
+                .map(|(key, ..)| key.clone())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let mut hits = Vec::new();
+        for (key, target, _) in rows {
+            if key.len() < root_depth {
+                continue;
+            }
+            let rel = key.len() - root_depth;
+            if !(min_depth..=max_depth).contains(&rel) {
+                continue;
+            }
+            if check_parent && rel == 2 && !depth1_keys.contains(&key[..root_depth + 1]) {
+                continue;
+            }
+            hits.push(target);
+        }
+        by_root.insert(root, hits);
+    }
+    if used_index && Footing::read_on(db).await?.as_ref() != Some(&before) {
+        return Ok((HashMap::new(), roots.to_vec()));
+    }
+    Ok((by_root, fallback))
+}
+
 /// 批量读取多根子树（共享前后各一次 `Footing::read_on`），返回已走索引的子孙列表与需回退的根列表。
 pub(crate) async fn subtrees_on(
     db: &Surreal<Any>,
     roots: &[RefnoEnum],
     max_roots: usize,
 ) -> anyhow::Result<(Vec<RefU64>, Vec<RefnoEnum>)> {
-    collect_multi_root_targets_on(db, roots, None, max_roots).await
+    collect_multi_root_targets_on(db, roots, None, max_roots, false).await
 }
 
 /// 批量读取多根的设备/阀门/楼板目标（共享前后各一次 `Footing::read_on`），返回命中的 `(refno, noun)` 与需回退的根列表。
@@ -2955,7 +3170,7 @@ pub(crate) async fn equip_targets_batch_on(
     max_roots: usize,
 ) -> anyhow::Result<(Vec<(RefU64, String)>, Vec<RefnoEnum>)> {
     let Some((before, covered, mut fallback)) =
-        prepare_footing_batch_on(db, roots, max_roots).await?
+        prepare_footing_batch_on(db, roots, max_roots, true).await?
     else {
         return Ok((Vec::new(), roots.to_vec()));
     };
@@ -2981,7 +3196,7 @@ async fn collect_multi_root_targets_or_fallback_on(
     refnos: &[RefnoEnum],
     nouns: Option<&[&str]>,
 ) -> (Vec<RefU64>, Vec<RefnoEnum>) {
-    match collect_multi_root_targets_on(db, refnos, nouns, INDEX_MULTI_ROOTS).await {
+    match collect_multi_root_targets_on(db, refnos, nouns, INDEX_MULTI_ROOTS, true).await {
         Ok(res) => res,
         Err(error) => {
             log::warn!("[tree_idx] 批量读取层级索引失败，回退 legacy 查询: {error:#}");
@@ -3000,7 +3215,7 @@ pub(crate) async fn deep_children_by_noun_filter_inst_on(
     if refnos.is_empty() {
         return Ok(BTreeSet::new());
     }
-    if !index_reads_enabled() || aios_core::rs_surreal::direct::active_direct_reads().is_some() {
+    if !can_read_live_index() {
         return aios_core::query_multi_deep_versioned_children_filter_inst(
             refnos, nouns, skip_exist,
         )
@@ -3035,7 +3250,7 @@ pub(crate) async fn deep_children_filter_spre_on(
     if refnos.is_empty() {
         return Ok(HashSet::new());
     }
-    if !index_reads_enabled() || aios_core::rs_surreal::direct::active_direct_reads().is_some() {
+    if !can_read_live_index() {
         return aios_core::query_multi_deep_children_filter_spre(refnos.to_vec(), skip_exist).await;
     }
 
@@ -3087,7 +3302,7 @@ pub(crate) async fn multi_filter_deep_children_on(
     if refnos.is_empty() {
         return Ok(HashSet::new());
     }
-    if !index_reads_enabled() || aios_core::rs_surreal::direct::active_direct_reads().is_some() {
+    if !can_read_live_index() {
         return aios_core::query_multi_filter_deep_children(refnos, nouns).await;
     }
 
@@ -6051,5 +6266,837 @@ mod tests {
         )
         .await;
         assert!(Footing::read_on(&db).await.unwrap().is_none());
+    }
+
+    /// `fn::ancestors` / `fn::find_ancestor_type` / `fn::find_ancestor_types` / `fn::default_full_name`
+    /// 常规路径优先走 `tree_idx`（不受 `fn::ancestor` 9 跳截断，且破坏 `pe.owner` 仍能查出），
+    /// 仅历史版本记录或显式请求 `WORL` 时才退回备用 `fn::ancestor`。
+    #[tokio::test]
+    async fn ancestor_db_functions_prefer_tree_idx_and_fallback_only_when_needed() {
+        let db = database().await;
+        crate::data_interface::embedded_surql::define_embedded_functions_on(&db)
+            .await
+            .unwrap();
+        let (world, site, zone) = (at(1, 0), at(2, 10), at(2, 20));
+        let mut stmts = vec![
+            format!(
+                "CREATE {} SET dbnum = {DB}, noun = 'WORL', name = '/*', deleted = false;",
+                world.to_pe_key()
+            ),
+            format!(
+                "CREATE {} SET dbnum = {DB}, noun = 'SITE', name = '/SITE-A', owner = {}, deleted = false;",
+                site.to_pe_key(),
+                world.to_pe_key()
+            ),
+            format!(
+                "CREATE {} SET dbnum = {DB}, noun = 'ZONE', name = '/ZONE-A', owner = {}, deleted = false;",
+                zone.to_pe_key(),
+                site.to_pe_key()
+            ),
+        ];
+        // 14 层深链（同时超过 9 跳 fn::ancestor 与 12 跳 fn::tree_path 上限）
+        let mut prev = zone;
+        let mut deep_chain = Vec::new();
+        for i in 1..=13u32 {
+            let node = at(2, 100 + i);
+            let noun = if i == 13 { "ELBO" } else { "SUBS" };
+            stmts.push(format!(
+                "CREATE {} SET dbnum = {DB}, noun = '{noun}', name = '', owner = {}, deleted = false;",
+                node.to_pe_key(),
+                prev.to_pe_key()
+            ));
+            stmts.push(owner_edge(prev, 0, node));
+            deep_chain.push(node);
+            prev = node;
+        }
+        let deep_leaf = *deep_chain.last().unwrap();
+        // name 字段缺失（NONE，而非 ''）的无名子树，验证 fn::default_full_name 不会拼出前导 " OF ..."
+        let none_parent = at(2, 301);
+        let none_leaf = at(2, 302);
+        stmts.push(format!(
+            "CREATE {} SET dbnum = {DB}, noun = 'SUBS', owner = {}, deleted = false;",
+            none_parent.to_pe_key(),
+            zone.to_pe_key()
+        ));
+        stmts.push(format!(
+            "CREATE {} SET dbnum = {DB}, noun = 'ELBO', owner = {}, deleted = false;",
+            none_leaf.to_pe_key(),
+            none_parent.to_pe_key()
+        ));
+        stmts.push(owner_edge(zone, 1, none_parent));
+        stmts.push(owner_edge(none_parent, 0, none_leaf));
+        // 墓碑行（tree_idx 不收录），验证索引就绪时查询墓碑行不抛错
+        let deleted_leaf = at(2, 303);
+        stmts.push(format!(
+            "CREATE {} SET dbnum = {DB}, noun = 'ELBO', name = '', owner = {}, deleted = true;",
+            deleted_leaf.to_pe_key(),
+            deep_leaf.to_pe_key()
+        ));
+        seed(&db, stmts.join("\n")).await;
+        watermark(&db, "DESI", 5).await;
+        done(&db).await;
+        assert!(ready_on(&db, DB).await.unwrap());
+
+        // 历史版本记录（record::id 为数组），验证仅此场景退回备用 fn::ancestor 保留历史 id
+        let hist_owner = format!("pe:['{}', 3]", zone);
+        let hist_leaf = format!("pe:['{}', 3]", deep_leaf);
+        seed(
+            &db,
+            format!(
+                "CREATE {hist_owner} SET dbnum = {DB}, noun = 'ZONE', name = '/HIST-ZONE', deleted = false;\n\
+                 CREATE {hist_leaf} SET dbnum = {DB}, noun = 'ELBO', name = '', owner = {hist_owner}, deleted = false;"
+            ),
+        )
+        .await;
+
+        // 1) 深链在 tree_idx 就绪下能找到 SITE，不受 9 跳截断
+        let found_site: Option<Thing> = db
+            .query(format!(
+                "RETURN fn::find_ancestor_type({}, 'SITE');",
+                deep_leaf.to_pe_key()
+            ))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(found_site.and_then(latest_refno), Some(site));
+
+        let found_types: Vec<Thing> = db
+            .query(format!(
+                "RETURN fn::find_ancestor_types({}, ['ZONE', 'SITE']);",
+                deep_leaf.to_pe_key()
+            ))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(
+            found_types
+                .into_iter()
+                .filter_map(latest_refno)
+                .collect::<Vec<_>>(),
+            vec![zone, site]
+        );
+
+        // 2) 破坏深链上层 pe.owner 证明走的是 tree_idx 而非备用 fn::ancestor
+        seed(
+            &db,
+            format!("UPDATE {} SET owner = pe:0_0;", deep_chain[0].to_pe_key()),
+        )
+        .await;
+        let ancestors: Vec<Thing> = db
+            .query(format!("RETURN fn::ancestors({});", deep_leaf.to_pe_key()))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(ancestors.first().cloned().and_then(latest_refno), Some(deep_leaf));
+        assert_eq!(ancestors.last().cloned().and_then(latest_refno), Some(site));
+
+        let found_site_after_break: Option<Thing> = db
+            .query(format!(
+                "RETURN fn::find_ancestor_type({}, 'SITE');",
+                deep_leaf.to_pe_key()
+            ))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(found_site_after_break.and_then(latest_refno), Some(site));
+
+        let full_name: String = db
+            .query(format!(
+                "RETURN fn::default_full_name({});",
+                deep_leaf.to_pe_key()
+            ))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take::<Option<String>>(0)
+            .unwrap()
+            .unwrap_or_default();
+        assert!(
+            full_name.contains("/SITE-A"),
+            "default_full_name 应走 tree_idx 拿到被破坏 owner 之上的 SITE: {full_name}"
+        );
+
+        // 3) 恢复 owner，验证显式查 WORL、历史版本、以及缺失节点均正常
+        seed(
+            &db,
+            format!(
+                "UPDATE {} SET owner = {};",
+                deep_chain[0].to_pe_key(),
+                zone.to_pe_key()
+            ),
+        )
+        .await;
+        let found_world: Option<Thing> = db
+            .query(format!(
+                "RETURN fn::find_ancestor_type({}, 'WORL');",
+                zone.to_pe_key()
+            ))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(found_world.and_then(latest_refno), Some(world));
+
+        let hist_owner_ref = RefnoEnum::SesRef(aios_core::RefnoSesno::new(zone, 3));
+        let hist_leaf_ref = RefnoEnum::SesRef(aios_core::RefnoSesno::new(deep_leaf, 3));
+        let hist_ancestors: Vec<Thing> = db
+            .query(format!("RETURN fn::ancestors({hist_leaf});"))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(
+            hist_ancestors
+                .into_iter()
+                .map(RefnoEnum::from)
+                .collect::<Vec<_>>(),
+            vec![hist_leaf_ref, hist_owner_ref]
+        );
+
+        let hist_zone: Option<Thing> = db
+            .query(format!("RETURN fn::find_ancestor_type({hist_leaf}, 'ZONE');"))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(hist_zone.map(RefnoEnum::from), Some(hist_owner_ref));
+
+        let hist_types: Vec<Thing> = db
+            .query(format!(
+                "RETURN fn::find_ancestor_types({hist_leaf}, ['ELBO', 'ZONE']);"
+            ))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(
+            hist_types
+                .into_iter()
+                .map(RefnoEnum::from)
+                .collect::<Vec<_>>(),
+            vec![hist_leaf_ref, hist_owner_ref]
+        );
+
+        // 4) 另一个设计库未对齐/在写时：向上查祖先走 O(1) 单库就绪判断仍命中 DB 的 tree_idx，
+        //    而向下 fn::tree_idx_ready 仍保持全设计库口径为 false
+        watermark_of(&db, OTHER, "DESI", 3).await;
+        let db_ready: bool = db
+            .query(format!("RETURN fn::tree_idx_db_ready({DB});"))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take::<Option<bool>>(0)
+            .unwrap()
+            .unwrap();
+        let all_ready: bool = db
+            .query(format!("RETURN fn::tree_idx_ready({DB});"))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take::<Option<bool>>(0)
+            .unwrap()
+            .unwrap();
+        assert!(db_ready);
+        assert!(!all_ready);
+        let site_while_other_behind: Option<Thing> = db
+            .query(format!(
+                "RETURN fn::find_ancestor_type({}, 'SITE');",
+                deep_leaf.to_pe_key()
+            ))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(site_while_other_behind.and_then(latest_refno), Some(site));
+
+        // 5) name 缺失（NONE）的无名链，fn::default_full_name 必须正常定位到具名祖先且无前导 " OF "
+        let none_full_name: String = db
+            .query(format!(
+                "RETURN fn::default_full_name({});",
+                none_leaf.to_pe_key()
+            ))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take::<Option<String>>(0)
+            .unwrap()
+            .unwrap_or_default();
+        assert!(
+            !none_full_name.starts_with(" OF ") && none_full_name.contains("/SITE-A"),
+            "name=NONE 时不应拼出前导 OF 或丢失具名祖先: {none_full_name}"
+        );
+
+        // 6) 墓碑行（不在 tree_idx 里、且超过 12 跳）查询必须不抛错
+        let deleted_anc: Vec<Thing> = db
+            .query(format!("RETURN fn::ancestors({});", deleted_leaf.to_pe_key()))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert!(!deleted_anc.is_empty());
+        let _deleted_find: Option<Thing> = db
+            .query(format!(
+                "RETURN fn::find_ancestor_type({}, 'SITE');",
+                deleted_leaf.to_pe_key()
+            ))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+
+        // 7) 哨兵 pe:0_0 存在且自环、以及 dbnum = NULL / 自环节点在索引不可用时均不得抛错
+        let null_db_node = at(2, 304);
+        let self_cycle = at(2, 305);
+        seed(
+            &db,
+            format!(
+                "CREATE pe:0_0 SET owner = pe:0_0, noun = 'NONE';\n\
+                 CREATE {} SET dbnum = NULL, noun = 'ELBO', owner = {}, deleted = false;\n\
+                 CREATE {} SET dbnum = {DB}, noun = 'SUBS', owner = {}, deleted = false;\n\
+                 UPDATE {} SET owner = pe:0_0;",
+                null_db_node.to_pe_key(),
+                zone.to_pe_key(),
+                self_cycle.to_pe_key(),
+                self_cycle.to_pe_key(),
+                world.to_pe_key(),
+            ),
+        )
+        .await;
+        let null_db_site: Option<Thing> = db
+            .query(format!(
+                "RETURN fn::find_ancestor_type({}, 'SITE');",
+                null_db_node.to_pe_key()
+            ))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(null_db_site.and_then(latest_refno), Some(site));
+        let path_without_zero: Vec<i64> = db
+            .query(format!("RETURN fn::tree_path({});", zone.to_pe_key()))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(path_without_zero, key(&[site, zone]));
+
+        // 8) 索引不可用时（写标记置位）：深链（>12 跳）与自环节点均退回不抛错的备用 fn::ancestor
+        seed(
+            &db,
+            write_state::render_mark_writing(DB, 5, 6, WriteIntent::ApplyWindow),
+        )
+        .await;
+        assert!(!ready_on(&db, DB).await.unwrap());
+        let unready_site: Option<Thing> = db
+            .query(format!(
+                "RETURN fn::find_ancestor_type({}, 'SITE');",
+                deep_chain[0].to_pe_key()
+            ))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(unready_site.and_then(latest_refno), Some(site));
+
+        let _unready_deep_no_throw: Option<Thing> = db
+            .query(format!(
+                "RETURN fn::find_ancestor_type({}, 'SITE');",
+                deep_leaf.to_pe_key()
+            ))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+
+        let cycle_anc: Vec<Thing> = db
+            .query(format!("RETURN fn::ancestors({});", self_cycle.to_pe_key()))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(
+            cycle_anc.first().cloned().and_then(latest_refno),
+            Some(self_cycle)
+        );
+
+        let unready_types: Vec<Thing> = db
+            .query(format!(
+                "RETURN fn::find_ancestor_types({}, ['ZONE', 'SITE']);",
+                deep_chain[0].to_pe_key()
+            ))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(
+            unready_types
+                .into_iter()
+                .filter_map(latest_refno)
+                .collect::<Vec<_>>(),
+            vec![zone, site]
+        );
+
+        // 批量 SELECT 场景（含哨兵、墓碑、正常行）不得整句中止
+        let bulk_sites: Vec<Option<Thing>> = db
+            .query(format!(
+                "SELECT VALUE fn::find_ancestor_type(id, 'SITE') FROM [{}, {}, pe:0_0];",
+                deep_chain[0].to_pe_key(),
+                deleted_leaf.to_pe_key(),
+            ))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(bulk_sites[0].clone().and_then(latest_refno), Some(site));
+        assert!(bulk_sites[2].is_none());
+
+        let missing_one: Option<Thing> = db
+            .query("RETURN fn::find_ancestor_type(pe:2_999999, 'SITE');")
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert!(missing_one.is_none());
+
+        let missing_many: Vec<Thing> = db
+            .query("RETURN fn::find_ancestor_types(pe:2_999999, ['SITE']);")
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert!(missing_many.is_empty());
+    }
+
+    #[tokio::test]
+    async fn v4_surql_multihop_functions_use_tree_idx_and_match_fallback() {
+        let db = database().await;
+        super::super::embedded_surql::define_embedded_functions_on(&db)
+            .await
+            .unwrap();
+
+        let world = at(2, 0);
+        let site = at(2, 10);
+        let zone = at(2, 20);
+        let equi = at(2, 30);
+        let sube = at(2, 40);
+        let box1 = at(2, 50);
+        let pane1 = at(2, 60);
+        let beside = at(2, 70);
+        let mut deep_chain = Vec::new();
+        for i in 0..14u32 {
+            deep_chain.push(at(2, 100 + i));
+        }
+
+        let mut stmts = vec![
+            pe_row(world, None, "WORL"),
+            pe_row(site, Some(world), "SITE"),
+            pe_row(zone, Some(site), "ZONE"),
+            pe_row(equi, Some(zone), "EQUI"),
+            pe_row(sube, Some(equi), "SUBE"),
+            pe_row(box1, Some(sube), "BOX"),
+            pe_row(pane1, Some(zone), "PANE"),
+            pe_row(beside, Some(at(2, 999)), "SITE"),
+            owner_edge(world, 0, site),
+            owner_edge(site, 0, zone),
+            owner_edge(zone, 0, equi),
+            owner_edge(equi, 0, sube),
+            owner_edge(sube, 0, box1),
+            owner_edge(zone, 1, pane1),
+            owner_edge(zone, 2, deep_chain[0]),
+        ];
+        for i in 0..deep_chain.len() {
+            let owner = if i == 0 { zone } else { deep_chain[i - 1] };
+            stmts.push(pe_row(deep_chain[i], Some(owner), "BRAN"));
+            if i > 0 {
+                stmts.push(owner_edge(deep_chain[i - 1], 0, deep_chain[i]));
+            }
+        }
+        seed(&db, stmts.join("\n")).await;
+
+        // 仅写旧版 sesno（不写 applied_sesno）验证 legacy 水位兼容。
+        seed(
+            &db,
+            format!("UPSERT dbnum_watermark:{DB} SET dbnum = {DB}, db_type = 'DESI', sesno = 10;"),
+        )
+        .await;
+        let _ = done(&db).await;
+        let ready: Vec<bool> = db
+            .query(format!(
+                "RETURN [fn::tree_idx_db_ready({DB}), fn::tree_idx_ready({DB})];"
+            ))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(ready, vec![true, true]);
+
+        let deep_leaf = *deep_chain.last().unwrap();
+        let with_world: Vec<Thing> = db
+            .query(format!(
+                "RETURN fn::ancestors_with_world({});",
+                deep_leaf.to_pe_key()
+            ))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        let with_world_refnos: Vec<RefU64> =
+            with_world.into_iter().filter_map(latest_refno).collect();
+        let mut expected_anc: Vec<RefU64> = deep_chain.iter().copied().rev().collect();
+        expected_anc.extend([zone, site, world]);
+        assert_eq!(with_world_refnos, expected_anc);
+
+        // WORL 自身不返回空数组，退回返回自身。
+        let world_anc: Vec<Thing> = db
+            .query(format!("RETURN fn::ancestors({});", world.to_pe_key()))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(
+            world_anc
+                .into_iter()
+                .filter_map(latest_refno)
+                .collect::<Vec<_>>(),
+            vec![world]
+        );
+
+        // fn::subtree 对 >12 跳子树走 tree_idx 不抛错，且 WORL 剔除 beside。
+        let deep_sub: Vec<Thing> = db
+            .query(format!("RETURN fn::subtree({});", zone.to_pe_key()))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        let deep_sub_set: BTreeSet<RefU64> =
+            deep_sub.into_iter().filter_map(latest_refno).collect();
+        assert!(deep_sub_set.contains(&deep_leaf));
+        assert!(deep_sub_set.contains(&box1));
+
+        let world_boxes: Vec<Thing> = db
+            .query(format!(
+                "RETURN fn::find_deep_children_type({}, 'BOX');",
+                world.to_pe_key()
+            ))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(
+            world_boxes
+                .into_iter()
+                .filter_map(latest_refno)
+                .collect::<Vec<_>>(),
+            vec![box1]
+        );
+
+        let world_sites: Vec<Thing> = db
+            .query(format!(
+                "RETURN fn::find_deep_children_types({}, ['SITE']);",
+                world.to_pe_key()
+            ))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(
+            world_sites
+                .into_iter()
+                .filter_map(latest_refno)
+                .collect::<Vec<_>>(),
+            vec![site]
+        );
+
+        let no_match: Vec<Thing> = db
+            .query(format!(
+                "RETURN fn::find_deep_children_types({}, ['NO_SUCH_NOUN']);",
+                equi.to_pe_key()
+            ))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert!(no_match.is_empty());
+
+        let d12_indexed: Vec<Thing> = db
+            .query(format!(
+                "RETURN fn::subtree_depth({}, 1, 2);",
+                equi.to_pe_key()
+            ))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(
+            d12_indexed
+                .into_iter()
+                .filter_map(latest_refno)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([sube, box1])
+        );
+
+        let d3_indexed: Vec<Thing> = db
+            .query(format!(
+                "RETURN fn::subtree_depth({}, 3, 3);",
+                site.to_pe_key()
+            ))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(
+            d3_indexed
+                .into_iter()
+                .filter_map(latest_refno)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([sube, deep_chain[1]])
+        );
+
+        // 撤销 tree_idx_state 后回退路径与索引路径结果一致。
+        seed(&db, format!("DELETE tree_idx_state:{DB};")).await;
+        let d12_fallback: Vec<Thing> = db
+            .query(format!(
+                "RETURN fn::subtree_depth({}, 1, 2);",
+                equi.to_pe_key()
+            ))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(
+            d12_fallback
+                .into_iter()
+                .filter_map(latest_refno)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([sube, box1])
+        );
+        let d3_fallback: Vec<Thing> = db
+            .query(format!(
+                "RETURN fn::subtree_depth({}, 3, 3);",
+                site.to_pe_key()
+            ))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(
+            d3_fallback
+                .into_iter()
+                .filter_map(latest_refno)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([sube, deep_chain[1]])
+        );
+    }
+
+    #[tokio::test]
+    async fn step3_batch_helpers_and_staging_isolation() {
+        let db = database().await;
+        let world = at(2, 0);
+        let site = at(2, 10);
+        let frmw = at(2, 20);
+        let cwall = at(2, 30);
+        let pane_direct = at(2, 31);
+        let pane_nested = at(2, 41);
+        let equi = at(2, 50);
+        let live_sube = at(2, 51);
+        let live_box = at(2, 52);
+        let dead_sube = at(2, 53);
+        let orphan_box = at(2, 54);
+
+        let stmts = [
+            pe_row(world, None, "WORL"),
+            pe_row(site, Some(world), "SITE"),
+            pe_row(frmw, Some(site), "FRMW"),
+            pe_row(cwall, Some(frmw), "CWALL"),
+            pe_row(pane_direct, Some(frmw), "PANE"),
+            pe_row(pane_nested, Some(cwall), "PANE"),
+            pe_row(equi, Some(site), "EQUI"),
+            pe_row(live_sube, Some(equi), "SUBE"),
+            pe_row(live_box, Some(live_sube), "BOX"),
+            format!(
+                "CREATE {} SET dbnum = {DB}, noun = 'SUBE', owner = {}, deleted = true;",
+                dead_sube.to_pe_key(),
+                equi.to_pe_key()
+            ),
+            pe_row(orphan_box, Some(dead_sube), "BOX"),
+            owner_edge(world, 0, site),
+            owner_edge(site, 0, frmw),
+            owner_edge(frmw, 0, cwall),
+            owner_edge(frmw, 1, pane_direct),
+            owner_edge(cwall, 0, pane_nested),
+            owner_edge(site, 1, equi),
+            owner_edge(equi, 0, live_sube),
+            owner_edge(live_sube, 0, live_box),
+        ];
+        seed(&db, stmts.join("\n")).await;
+        watermark(&db, "DESI", 10).await;
+        done(&db).await;
+
+        assert_eq!(
+            indexed_ancestor_refnos_on(&db, live_box).await.unwrap(),
+            Some(vec![live_box, live_sube, equi, site])
+        );
+
+        let (ancs, rest) = batch_ancestors_on(
+            &db,
+            &[RefnoEnum::from(live_box), RefnoEnum::from(dead_sube)],
+            100,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rest, vec![RefnoEnum::from(dead_sube)]);
+        assert_eq!(
+            ancs.into_iter().collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                RefnoEnum::from(live_box),
+                RefnoEnum::from(live_sube),
+                RefnoEnum::from(equi),
+                RefnoEnum::from(site),
+                RefnoEnum::from(world),
+            ])
+        );
+
+        let (room_panels, room_rest) = subtree_depth_nouns_batch_on(
+            &db,
+            &[RefnoEnum::from(frmw)],
+            1,
+            2,
+            Some(&["PANE"]),
+            100,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(room_rest.is_empty());
+        assert_eq!(
+            room_panels[&RefnoEnum::from(frmw)]
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([pane_direct, pane_nested])
+        );
+
+        let (equip_children, equip_rest) = subtree_depth_nouns_batch_on(
+            &db,
+            &[RefnoEnum::from(equi)],
+            1,
+            2,
+            None,
+            100,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(equip_rest.is_empty());
+        assert_eq!(
+            equip_children[&RefnoEnum::from(equi)]
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([live_sube, live_box]),
+            "已删 SUBE 下的孤儿 BOX 不得混入设备子孙"
+        );
+
+        // staging 读上下文生效时，活动库 tree_idx 入口必须全部回退，不得漏读持久层索引。
+        let stage_db = database().await;
+        let ctx = aios_core::rs_surreal::staging::StagingReadContext::new(stage_db, "test_stage");
+        aios_core::rs_surreal::staging::with_staging_reads(ctx, async {
+            assert_eq!(indexed_ancestors_on(&db, live_box).await.unwrap(), None);
+            assert_eq!(
+                indexed_ancestor_refnos_on(&db, live_box).await.unwrap(),
+                None
+            );
+            assert_eq!(
+                visible_inst_refnos_on(&db, RefnoEnum::from(equi))
+                    .await
+                    .unwrap(),
+                None
+            );
+            let (hits, fb) = equip_targets_batch_on(&db, &[RefnoEnum::from(site)], 4, 100)
+                .await
+                .unwrap();
+            assert!(hits.is_empty());
+            assert_eq!(fb, vec![RefnoEnum::from(site)]);
+
+            // 显式句柄的 subtrees_on / batch_ancestors_on 允许对持久层 &db 工作。
+            let (sub_hits, sub_fb) = subtrees_on(&db, &[RefnoEnum::from(frmw)], 100)
+                .await
+                .unwrap();
+            assert!(sub_fb.is_empty());
+            assert!(sub_hits.contains(&pane_nested));
+        })
+        .await;
     }
 }

@@ -51,15 +51,8 @@ pub async fn fresh_mem_db(ns: &str, db: &str) -> anyhow::Result<Surreal<Any>> {
 ///
 /// schema 不安装数据库事件（旧的统计事件 `update_dbnum_event` 已随 Ref0 统计退役）。
 pub async fn init_schema_on(db: &Surreal<Any>) -> anyhow::Result<()> {
-    // 磁盘脚本（CWD 的 resource/surreal，站点扩展）＋内置快照收尾——与 run_cli
-    // 同一顺序，同名函数以内置版为准。内置序列自带 D11 的 hd/hh 矫正；这里原先
-    // 按 CARGO_MANIFEST_DIR 读 hd 文件，那是编译机路径，部署机上一开窗口就会失败。
-    if std::path::Path::new("resource/surreal").is_dir() {
-        aios_core::function::define_common_functions_on(db).await?;
-    } else {
-        aios_core::function::ensure_inst_meta_functions_on(db).await?;
-    }
-    crate::data_interface::embedded_surql::define_embedded_functions_on(db).await?;
+    // 统一由 aios_core 完成 SurrealQL 函数集、架构版本号与变更日志初始化及核验。
+    aios_core::function::define_common_functions_on(db).await?;
     aios_core::create_geom_index_on(db).await?;
     aios_core::define_room_index_on(db).await?;
     aios_core::define_owner_index_on(db).await?;

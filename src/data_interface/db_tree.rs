@@ -381,13 +381,14 @@ pub async fn db_tree_ancestors_on(
     db: &Surreal<Any>,
     start: RefU64,
 ) -> anyhow::Result<Vec<RefnoEnum>> {
-    let indexed = match crate::data_interface::tree_idx::indexed_ancestors_on(db, start).await {
-        Ok(indexed) => indexed.filter(|indexed| indexed.len() < MAX_ANCESTOR_DEPTH),
-        Err(error) => {
-            log::warn!("[tree_idx] 按索引取 {start} 的祖先出错，改沿 owner 走: {error:#}");
-            None
-        }
-    };
+    let indexed =
+        match crate::data_interface::tree_idx::indexed_ancestor_refnos_on(db, start).await {
+            Ok(indexed) => indexed.filter(|indexed| indexed.len() < MAX_ANCESTOR_DEPTH),
+            Err(error) => {
+                log::warn!("[tree_idx] 按索引取 {start} 的祖先出错，改沿 owner 走: {error:#}");
+                None
+            }
+        };
     let mut chain = Vec::new();
     let mut seen = HashSet::new();
     let mut cursor = Some(RefnoEnum::from(start));
@@ -395,8 +396,8 @@ pub async fn db_tree_ancestors_on(
         // 索引里有它，它就是没删的元素。库里那一段链直接用；从顶起接着沿 `pe.owner` 往上读，
         // 顶上的 WORL、库里没有的属主不在索引的键里，照原样补上。
         Some(indexed) => {
-            if let Some(((top, _), below)) = indexed.split_last() {
-                for (refno, _) in below {
+            if let Some((top, below)) = indexed.split_last() {
+                for refno in below {
                     chain.push(RefnoEnum::from(*refno));
                     seen.insert(*refno);
                 }

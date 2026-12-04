@@ -9635,7 +9635,10 @@ mod tests {
     #[tokio::test]
     async fn pe_ptset_rows_land_with_the_publication_and_feed_the_length_functions() {
         let db = surreal_mem().await;
-        db.query(include_str!("../../resource/surreal/gy_common.surql"))
+        db.query(
+            aios_core::function::embedded_script("gy_common.surql")
+                .expect("aios_core 内置了 gy_common.surql"),
+        )
             .await
             .expect("gy_common.surql");
         seed_pe(&db).await;

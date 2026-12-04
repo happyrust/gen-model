@@ -1007,38 +1007,19 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     // progress_sender.send(5).await?;
     // progress_sender.send(5)?;
 
-    // 磁盘脚本先加载：站点自有的额外 surql 继续生效。目录不存在不再是致命错——
-    // 下面的内置快照兜底，部署包可以不带 resource/surreal。
+    // 统一 SurrealQL 架构初始化入口（aios_core）：
+    // 若运行目录存在站点扩展 resource/surreal 则先加载，随后灌入 aios_core 编译期权威脚本、
+    // 矫正 hd/hh 房间码口径、写入 surreal_schema_meta:current 与 surreal_schema_changelog，
+    // 并执行必需函数/表/探针检查。
     let preload_started = Instant::now();
     let stage = startup_step_begin(
-        "surql-functions",
-        "加载磁盘 resource/surreal 脚本（缺失时二进制内置兜底）",
+        "surql-schema",
+        "统一初始化 SurrealDB 函数集、架构版本号与变更日志并核验",
     );
-    if std::path::Path::new("resource/surreal").is_dir() {
-        aios_core::function::define_common_functions().await?;
-        startup_step_done("surql-functions", stage, "source=disk");
-    } else {
-        println!("resource/surreal 不存在：磁盘脚本跳过，函数集完全来自二进制内置快照");
-        if aios_core::function::ensure_inst_meta_functions_on(&SUL_DB).await? {
-            println!("已从二进制内置定义补装缺失的 inst_meta 兼容函数");
-        }
-        startup_step_done("surql-functions", stage, "source=builtin-fallback");
-    }
-    // 内置快照收尾（含 D11 的 hd/hh 矫正，见模块 doc）：部署包的 resource/surreal
-    // 会漂移——现场 bin 停在 2025-06、common.surql 差 3KB——磁盘加载之后再灌一遍
-    // 编译期快照，同名函数以内置版为准，旧运行环境被抬到当前函数集。
-    let stage = startup_step_begin("surql-embedded", "灌入编译期内置 surql 函数快照并核验缺失");
-    crate::data_interface::embedded_surql::define_embedded_functions().await?;
-    match crate::data_interface::embedded_surql::missing_embedded_functions().await {
-        Ok(missing) if missing.is_empty() => {}
-        Ok(missing) => eprintln!(
-            "内置函数集灌入后仍缺 fn::{}——引擎可能拒绝了新脚本（语句错误按惯例吞掉），\
-             房间语义与 gen-root 巡检将退化",
-            missing.join(" / fn::")
-        ),
-        Err(e) => eprintln!("内置函数集核验未跑成（{e}），不据此定罪"),
-    }
-    startup_step_done("surql-embedded", stage, "");
+    let schema_report =
+        aios_core::function::init_surreal_schema(&aios_core::function::SchemaInitOptions::default())
+            .await?;
+    startup_step_done("surql-schema", stage, &schema_report.summary());
     let stage = startup_step_begin("surql-selfcheck", "surreal 函数自检");
     crate::data_interface::increment_pipeline::selfcheck_surreal_functions().await?;
     startup_step_done("surql-selfcheck", stage, "");
@@ -2452,9 +2433,7 @@ async fn connect_in_memory_store(db_option: &DbOption) -> anyhow::Result<()> {
         .use_ns(&db_option.surreal_ns)
         .use_db(&db_option.project_name)
         .await?;
-    if let Err(error) = aios_core::function::define_common_functions().await {
-        eprintln!("内存库预装磁盘 surql 函数未成（{error:#}），等 run_cli 的内置快照兜底");
-    }
+    aios_core::function::define_common_functions().await?;
     println!(
         "*** 内存模式（这一档由 {} 定的）：持久层是进程内嵌 kv-mem，ns={} db={}（未连 {}）",
         crate::options::store_mode_source(),

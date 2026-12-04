@@ -197,7 +197,7 @@ fn run_case(env: &Env, case: &Case) {
                     &env.project_root,
                     &work_files,
                     &derived_text,
-                    &repo().join("resource/surreal"),
+                    &harness::resolve_surreal_scripts_dir(&repo()),
                     &env.server_exe,
                     &env.surreal_exe,
                 ) {

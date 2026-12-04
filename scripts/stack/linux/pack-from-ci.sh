@@ -72,7 +72,12 @@ check_program 'jq 程序' "$JQ_SRC"
 [[ -z "$AGENT" ]] || check_program '面板代理程序' "$AGENT"
 [[ -f "$MIME" ]] || die "nginx mime.types 不在：$MIME"
 [[ -f "$DBOPTION_SRC" ]] || die "DbOption 模板不在：$DBOPTION_SRC"
-[[ -d "$RESOURCE_DIR/surreal" ]] || die "resource/surreal 不在：$RESOURCE_DIR"
+SURREAL_SRC="$RESOURCE_DIR/surreal"
+if [[ ! -d "$SURREAL_SRC" ]]; then
+    CORE_SURREAL_SRC="$(realpath -m -- "$RESOURCE_DIR/../../vendor/old-aios-core/resource/surreal")"
+    [[ -d "$CORE_SURREAL_SRC" ]] && SURREAL_SRC="$CORE_SURREAL_SRC"
+fi
+[[ -d "$SURREAL_SRC" ]] || die "resource/surreal 不在：$RESOURCE_DIR（且未找到 vendor/old-aios-core/resource/surreal）"
 [[ -f "$SCHEMA_DIR/e3d31/manifest.json" ]] || die "schema/e3d31/manifest.json 不在：$SCHEMA_DIR"
 [[ -f "$WEB_DIR/index.html" ]] || die "plant-ui web/index.html 不在：$WEB_DIR"
 [[ -f "$WWW_DIR/index.html" ]] || die "plant3d-web www/index.html 不在：$WWW_DIR"
@@ -135,7 +140,7 @@ with open(dst, "w", encoding="utf-8", newline="\n") as f:
 PY
 
 say '2. 拷入 resource / schema / web / www'
-cp -rL -- "$RESOURCE_DIR/surreal/." "$STAGE/resource/surreal/"
+cp -rL -- "$SURREAL_SRC/." "$STAGE/resource/surreal/"
 for xlsx in "专业分类.xlsx" "ssc_level.xlsx"; do
     [[ -f "$RESOURCE_DIR/$xlsx" ]] && cp -L -- "$RESOURCE_DIR/$xlsx" "$STAGE/resource/$xlsx"
 done

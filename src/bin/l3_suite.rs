@@ -430,7 +430,7 @@ impl Paths {
             &self.e3d_driver,
             &self.db_option,
         ];
-        let mut dirs = vec![self.repo.join("resource/surreal")];
+        let mut dirs = vec![resolve_surreal_scripts_dir(&self.repo)];
         if ui {
             files.extend([&self.plant_ui_exe, &self.inspect_exe]);
             dirs.extend([
@@ -1140,6 +1140,20 @@ impl UiEndpoints {
     }
 }
 
+fn resolve_surreal_scripts_dir(repo: &Path) -> PathBuf {
+    let local = repo.join("resource/surreal");
+    if local.is_dir() {
+        return local;
+    }
+    if let Some(parent) = repo.parent() {
+        let core = parent.join("vendor/old-aios-core/resource/surreal");
+        if core.is_dir() {
+            return core;
+        }
+    }
+    local
+}
+
 fn prepare_plant_ui_runtime(
     repo: &Path,
     plant_ui_root: &Path,
@@ -1149,7 +1163,7 @@ fn prepare_plant_ui_runtime(
 ) -> Result<PlantUiRuntime> {
     let source_assets = plant_ui_root.join("assets");
     let mesh_dir = source_assets.join("meshes");
-    let surreal_assets = repo.join("resource/surreal");
+    let surreal_assets = resolve_surreal_scripts_dir(repo);
     ensure!(
         source_assets.is_dir(),
         "Plant UI assets missing: {}",

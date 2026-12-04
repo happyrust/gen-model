@@ -799,15 +799,30 @@ async fn panels_under_rooms(
 
     let mut panels = Vec::new();
     let mut by_scan = Vec::new();
-    if rooms.len() <= INDEX_PANEL_ROOMS {
-        for room in rooms {
-            match panels_under_room_by_index(db, *room).await {
-                Some(found) => panels.extend(found),
-                None => by_scan.push(*room),
+    for chunk in rooms.chunks(INDEX_PANEL_ROOMS) {
+        match crate::data_interface::tree_idx::subtree_depth_nouns_batch_on(
+            db,
+            chunk,
+            1,
+            2,
+            Some(&["PANE"]),
+            INDEX_PANEL_ROOMS,
+            false,
+            false,
+        )
+        .await
+        {
+            Ok((by_room, rest)) => {
+                for found in by_room.into_values() {
+                    panels.extend(found.into_iter().map(RefnoEnum::from));
+                }
+                by_scan.extend(rest);
+            }
+            Err(error) => {
+                log::warn!("[tree_idx] 批量按索引取房间 PANE 出错，改扫 pe: {error:#}");
+                by_scan.extend_from_slice(chunk);
             }
         }
-    } else {
-        by_scan.extend_from_slice(rooms);
     }
     for chunk in by_scan.chunks(200) {
         let keys = chunk
@@ -829,34 +844,8 @@ async fn panels_under_rooms(
     Ok(panels)
 }
 
-/// 改名的房间不多时逐个走层级索引：一个房间是一段主键区间。房间多了，一句 `pe` 扫描比逐个问索引省。
-const INDEX_PANEL_ROOMS: usize = 32;
-
-/// 一个房间名下子 + 孙两层的 PANE，走层级索引。索引不能用、或者索引里没有这个房间时回 `None`。
-async fn panels_under_room_by_index(db: &Surreal<Any>, room: RefnoEnum) -> Option<Vec<RefnoEnum>> {
-    if !(room.is_valid() && room.is_latest()) {
-        return None;
-    }
-    let root = room.refno();
-    let rows = match crate::data_interface::tree_idx::subtree_rows_on(db, root, Some(&["PANE"])).await {
-        Ok(rows) => rows?,
-        Err(error) => {
-            log::warn!("[tree_idx] 按索引取房间 {room} 的 PANE 出错，改扫 pe: {error:#}");
-            return None;
-        }
-    };
-    let segment = root.0 as i64;
-    Some(
-        rows.into_iter()
-            .filter(|(key, ..)| {
-                key.iter()
-                    .position(|at| *at == segment)
-                    .is_some_and(|at| (1..=2).contains(&(key.len() - 1 - at)))
-            })
-            .map(|(_, panel, _)| RefnoEnum::from(panel))
-            .collect(),
-    )
-}
+/// 批量查房间下 PANE 的单批上限（整批共享前后各一次 `Footing` 校验）。
+const INDEX_PANEL_ROOMS: usize = 100;
 
 fn merge_structural_panel_enumeration(
     result: anyhow::Result<Vec<RefnoEnum>>,

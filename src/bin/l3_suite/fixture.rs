@@ -763,8 +763,26 @@ fn start_fixture_stack(
 /// gives the isolated service the same function set a service started from the
 /// checkout would load; the files are a handful of small text scripts, so a copy
 /// (not a junction) keeps the run directory self-contained and safe to delete.
+fn resolve_surreal_scripts_dir(repo: &Path) -> PathBuf {
+    let local = repo.join("resource").join("surreal");
+    if local.is_dir() {
+        return local;
+    }
+    if let Some(parent) = repo.parent() {
+        let core = parent
+            .join("vendor")
+            .join("old-aios-core")
+            .join("resource")
+            .join("surreal");
+        if core.is_dir() {
+            return core;
+        }
+    }
+    local
+}
+
 fn stage_surreal_scripts(repo: &Path, run_dir: &Path) -> Result<PathBuf> {
-    let source = repo.join("resource").join("surreal");
+    let source = resolve_surreal_scripts_dir(repo);
     ensure!(
         source.is_dir(),
         "runtime SurrealQL directory missing: {}",

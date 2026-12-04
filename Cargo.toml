@@ -64,8 +64,8 @@ legacy_diagnostics = []
 # `parse_pdms_db` 不许再出现在任何 manifest / 源码里——`scripts/Check-LegacyParsePdmsDb.ps1` +
 # `data_interface::mod.rs::legacy_parse_pdms_db_guard` 两道护栏钉死。
 surreal_v2 = []
-project_hd = []
-project_hh = []
+project_hd = ["aios_core/project_hd"]
+project_hh = ["aios_core/project_hh"]
 profile = []                                                          #性能分析，包含tracing功能
 #前端Web服务(REST+WebSocket)。jsonwebtoken / base64 / uuid 是三维校审域（`web_service::review`，
 # docs/plans/2026-09-12-review-backend-port-plan.md §5 T1）的 JWT 签发校验与表单/附件 id 生成所需，

@@ -1858,18 +1858,18 @@ async fn filter_ancestors_by_type_on(
     if !(refno.is_valid() && refno.is_latest()) {
         return Ok(None);
     }
-    let chain = match crate::data_interface::tree_idx::indexed_ancestors_on(db, refno.refno()).await
-    {
-        Ok(Some(chain)) => chain,
-        Ok(None) => return Ok(None),
-        Err(error) => {
-            log::warn!("[tree_idx] 按索引取 {refno} 的祖先出错，改问 aios_core: {error:#}");
-            return Ok(None);
-        }
-    };
+    let chain =
+        match crate::data_interface::tree_idx::indexed_ancestor_refnos_on(db, refno.refno()).await {
+            Ok(Some(chain)) => chain,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                log::warn!("[tree_idx] 按索引取 {refno} 的祖先出错，改问 aios_core: {error:#}");
+                return Ok(None);
+            }
+        };
     let keys = chain
         .iter()
-        .map(|(ancestor, _)| ancestor.to_pe_key())
+        .map(RefU64::to_pe_key)
         .collect::<Vec<_>>()
         .join(",");
     let types = types

@@ -186,9 +186,9 @@ pub(crate) async fn collect_pe_subtree_refnos_by_edges_from(
     collect_pe_subtree_refnos_via(ReadVia::Connection(db), refnos, false).await
 }
 
-/// 一次调用里最多替几个根问层级索引。问一个根要读一遍索引状态、沿属主链读几行算出它的键、再读一段主键区间；
-/// 根成百上千时（范围删除里的已删成员，它们是墓碑行，索引里本来就没有）不如直接沿边走。
-const INDEX_SUBTREE_ROOTS: usize = 8;
+/// 一次调用里最多替几个根问层级索引。`subtrees_on` 整批共享前后各一次 `Footing` 校验；
+/// 根成百上千时（范围删除里的已删成员，它们是墓碑行，索引里本来就没有）仍交回沿边走。
+const INDEX_SUBTREE_ROOTS: usize = 64;
 
 /// 取子树要不要先问层级索引（`tree_idx`，ADR-114）。缺省开；环境变量 `AIOS_TREE_IDX_READ=0` 退回一律沿 `pe_owner` 走。
 /// 库里的层级自洽时两条路给出的是同一批元素（`subtrees_come_from_the_index_when_it_is_usable_and_from_the_edges_otherwise`
@@ -276,7 +276,25 @@ pub(crate) async fn collect_pe_ancestor_refnos_from(
     refnos: &[RefnoEnum],
 ) -> anyhow::Result<HashSet<RefnoEnum>> {
     let mut all: HashSet<RefnoEnum> = refnos.iter().copied().collect();
-    let mut frontier = refnos.to_vec();
+    let mut frontier = Vec::new();
+    if index_reads() && !refnos.is_empty() {
+        for chunk in refnos.chunks(SUBTREE_QUERY_BATCH) {
+            match super::tree_idx::batch_ancestors_on(db, chunk, SUBTREE_QUERY_BATCH).await {
+                Ok((hits, rest)) => {
+                    all.extend(hits);
+                    frontier.extend(rest);
+                }
+                Err(error) => {
+                    log::warn!(
+                        "[tree_idx] collect_pe_ancestor_refnos_from 批量查询出错，改沿 pe_owner 走: {error:#}"
+                    );
+                    frontier.extend_from_slice(chunk);
+                }
+            }
+        }
+    } else {
+        frontier.extend_from_slice(refnos);
+    }
 
     while !frontier.is_empty() {
         let mut next = Vec::new();

@@ -358,8 +358,26 @@ pub struct Service {
 /// `resource/surreal` 装 SurrealQL 函数脚本，目录不在就 `Failed to define common functions … (os error 3)`，用例连场景
 /// 都进不去（与 `l3_suite` 的 `stage_surreal_scripts` 同一个理由）。拷贝而不是 junction：几份小文本，运行目录自给自足、
 /// 删起来放心。幂等：再调一次只是覆盖同名文件。源目录不在、或一个文件都没拷到，当场 panic 说清。
+pub(crate) fn resolve_surreal_scripts_dir(repo: &Path) -> PathBuf {
+    let local = repo.join("resource").join("surreal");
+    if local.is_dir() {
+        return local;
+    }
+    if let Some(parent) = repo.parent() {
+        let core = parent
+            .join("vendor")
+            .join("old-aios-core")
+            .join("resource")
+            .join("surreal");
+        if core.is_dir() {
+            return core;
+        }
+    }
+    local
+}
+
 fn stage_surreal_scripts(repo: &Path, run_dir: &Path) {
-    let source = repo.join("resource").join("surreal");
+    let source = resolve_surreal_scripts_dir(repo);
     assert!(
         source.is_dir(),
         "仓根没有 SurrealQL 脚本目录 {}，被测服务连库时装不了函数",
