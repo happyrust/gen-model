@@ -1,0 +1,992 @@
+//! 统一异步规则校验编排器（GitHub #513：`POST /api/v1/rule-check/runs`）。
+//!
+//! 将空间净距（`spatial`）、BRAN 拓扑（`bran`）、房间语义（`rooms`）、属性/命名/火灾分区（`attrs`）
+//! 四大引擎收敛到一条可持久化、可追踪水位快照、可取消、可分页查询的异步任务流：
+//! - 入参在边界严格校验（引擎白名单、规则 ID 存在性、SITE/ZONE scope refno）；
+//! - 启动前冻结 `(dbnum, applied_sesno, model_sesno)` 双水位快照并拦截在途写库（`dbnum_write_state = writing`）；
+//! - 后台任务持有 `watch::Receiver<bool>` 取消信号与 RAII 清理守卫，任一引擎间隙响应取消并落终态；
+//! - 所有违规项按 PR #514 同口径 `v1:<24-hex>` 指纹持久化到 `rule_check_findings`。
+
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+use aios_core::{RefU64, RefnoEnum, SUL_DB};
+use chrono::Utc;
+use dashmap::DashMap;
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+
+use crate::fast_model::e3d_model_service::{E3dModelService, parse_refno};
+use crate::fast_model::spatial_query::ElementAttributes;
+use crate::fast_model::spatial_tube_index;
+use crate::options::StoreMode;
+
+use super::readiness::{
+    ReadinessAuditReport, ReadinessStatus, collect_readiness_audit_with_options,
+};
+use super::store::{
+    CheckRunFinding, CheckRunRecord, CheckRunStatus, CheckRunSummary, create_run,
+    delete_findings_for_run, get_run, insert_findings_batch, mark_cancelled_if_active_on,
+    normalize_attr_results, normalize_bran_results, normalize_room_results,
+    normalize_spatial_results, summarize_findings, update_run_if_active,
+};
+use super::{
+    RunOptions, attr_rules, bran, bran_rules, is_instrument_tubing_refno_with_config,
+    load_scope_naming_config_with_warning, parse_scope_refnos, room_rules,
+};
+
+pub const ENGINE_SPATIAL: &str = "spatial";
+pub const ENGINE_BRAN: &str = "bran";
+pub const ENGINE_ROOMS: &str = "rooms";
+pub const ENGINE_ATTRS: &str = "attrs";
+
+pub const ALL_ENGINES: &[&str] = &[ENGINE_SPATIAL, ENGINE_BRAN, ENGINE_ROOMS, ENGINE_ATTRS];
+
+static RUN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn generate_run_id() -> String {
+    let ts_ms = Utc::now().timestamp_millis().max(0) as u64;
+    let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(ts_ms);
+    hasher.write_u64(seq);
+    let entropy = (hasher.finish() & 0xffff_ffff) as u32;
+    format!("rc-{ts_ms:013}-{seq:06}-{entropy:08x}")
+}
+
+/// 启动统一规则校验任务的参数（已做边界解析前由 HTTP DTO 转换）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreateRunParams {
+    /// 指定运行的引擎子集；缺省运行全部 4 个引擎（`spatial`/`bran`/`rooms`/`attrs`）。
+    #[serde(default)]
+    pub engines: Option<Vec<String>>,
+    /// 指定规则 ID 子集；缺省运行所选引擎下的全部内置规则。
+    #[serde(default)]
+    pub rules: Option<Vec<String>>,
+    /// 可选 `SITE` / `ZONE` refno 列表，收窄评测范围。
+    #[serde(default)]
+    pub scope: Option<Vec<String>>,
+    /// 空间净距是否启用真实网格外表面距复核。
+    #[serde(default)]
+    pub precise: bool,
+    /// BRAN 显式点名规则是否继续遵守仪表管适用范围。
+    #[serde(default)]
+    pub respect_scope: bool,
+    /// 就绪状态为 `degraded` 或局部 `uncheckable` 时是否允许降级执行（缺省 `true`）。
+    #[serde(default = "default_allow_degraded")]
+    pub allow_degraded: bool,
+    /// 存在 `dbnum_write_state = writing` 时是否强制放行（缺省 `false`，默认 409 拦停）。
+    #[serde(default)]
+    pub allow_while_writing: bool,
+}
+
+fn default_allow_degraded() -> bool {
+    true
+}
+
+/// 规则校验任务运行上下文（由 web_service 注入项目身份与数据提供方）。
+#[derive(Clone)]
+pub struct RunExecutionContext {
+    pub project: String,
+    pub mdb: String,
+    pub namespace: String,
+    pub attrs: Arc<dyn ElementAttributes>,
+    pub meshes_dir: PathBuf,
+    pub durable: bool,
+    pub mbd_service: Option<Arc<E3dModelService>>,
+}
+
+/// 创建任务时的边界校验与前置拦截错误。
+#[derive(Debug)]
+pub enum StartRunError {
+    BadRequest(String),
+    WritingInProgress {
+        writing_dbnums: Vec<u32>,
+    },
+    PreconditionFailed {
+        message: String,
+        readiness: Box<ReadinessAuditReport>,
+    },
+    Internal(anyhow::Error),
+}
+
+/// 取消任务的显式结果。
+#[derive(Debug)]
+pub enum CancelRunOutcome {
+    Cancelled(CheckRunRecord),
+    AlreadyCancelled(CheckRunRecord),
+    AlreadyTerminal(CheckRunRecord),
+    NotFound,
+}
+
+/// 边界校验：规范化引擎清单、检查未知规则 ID 并解析 `scope` refnos。
+#[derive(Debug, Clone)]
+pub struct ValidatedRunPlan {
+    pub engines: Vec<String>,
+    pub rules_by_engine: BTreeMap<String, Option<Vec<String>>>,
+    pub scope_raw: Option<Vec<String>>,
+    pub scope_refnos: Option<Vec<RefU64>>,
+    pub precise: bool,
+    pub respect_scope: bool,
+    pub allow_degraded: bool,
+    pub allow_while_writing: bool,
+}
+
+pub fn validate_create_run_params(params: &CreateRunParams) -> Result<ValidatedRunPlan, String> {
+    // 1. 引擎白名单
+    let engines: Vec<String> = match &params.engines {
+        Some(list) if !list.is_empty() => {
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for raw in list {
+                let norm = raw.trim().to_ascii_lowercase();
+                if !ALL_ENGINES.contains(&norm.as_str()) {
+                    return Err(format!(
+                        "未知规则引擎 '{raw}'，允许值: {}",
+                        ALL_ENGINES.join(", ")
+                    ));
+                }
+                if seen.insert(norm.clone()) {
+                    out.push(norm);
+                }
+            }
+            out
+        }
+        _ => ALL_ENGINES.iter().map(|s| (*s).to_string()).collect(),
+    };
+
+    // 2. scope refnos 校验
+    let (scope_raw, scope_refnos) = match &params.scope {
+        Some(tokens) if !tokens.is_empty() => {
+            let joined = tokens.join(",");
+            let parsed = parse_scope_refnos(Some(&joined))?;
+            let raw_clean: Vec<String> = parsed
+                .as_ref()
+                .map(|v| v.iter().map(|r| r.to_pdms_str()).collect())
+                .unwrap_or_default();
+            (Some(raw_clean), parsed)
+        }
+        _ => (None, None),
+    };
+
+    // 3. 按引擎分发并校验 rules 白名单（去重、拦截纯空白列表，并裁剪掉无命中规则的引擎）
+    let mut rules_by_engine: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
+    let mut active_engines = engines;
+    if let Some(requested) = params.rules.as_ref().filter(|v| !v.is_empty()) {
+        let mut cleaned_rules = Vec::new();
+        let mut seen_rules = HashSet::new();
+        for raw in requested {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen_rules.insert(trimmed.to_string()) {
+                cleaned_rules.push(trimmed.to_string());
+            }
+        }
+        if cleaned_rules.is_empty() {
+            return Err("rules 列表不能全为空白字符串".to_string());
+        }
+
+        let spatial_ids: HashSet<&str> = super::rules_catalog().into_iter().map(|r| r.id).collect();
+        let bran_ids: HashSet<&str> = bran_rules::bran_rules_catalog()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        let room_ids: HashSet<&str> = room_rules::room_rules_catalog()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        let attr_ids: HashSet<&str> = attr_rules::attr_rules_catalog()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+
+        let mut bucket: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        let mut unknown = Vec::new();
+        for id in &cleaned_rules {
+            let id_str = id.as_str();
+            let mut matched = false;
+            if active_engines.iter().any(|e| e == ENGINE_SPATIAL) && spatial_ids.contains(id_str) {
+                bucket.entry(ENGINE_SPATIAL).or_default().push(id.clone());
+                matched = true;
+            }
+            if active_engines.iter().any(|e| e == ENGINE_BRAN) && bran_ids.contains(id_str) {
+                bucket.entry(ENGINE_BRAN).or_default().push(id.clone());
+                matched = true;
+            }
+            if active_engines.iter().any(|e| e == ENGINE_ROOMS) && room_ids.contains(id_str) {
+                bucket.entry(ENGINE_ROOMS).or_default().push(id.clone());
+                matched = true;
+            }
+            if active_engines.iter().any(|e| e == ENGINE_ATTRS) && attr_ids.contains(id_str) {
+                bucket.entry(ENGINE_ATTRS).or_default().push(id.clone());
+                matched = true;
+            }
+            if !matched {
+                unknown.push(id.clone());
+            }
+        }
+        if !unknown.is_empty() {
+            return Err(format!(
+                "所选引擎 {:?} 中不存在以下规则 id: {}",
+                active_engines,
+                unknown.join(", ")
+            ));
+        }
+        active_engines.retain(|engine| {
+            bucket
+                .get(engine.as_str())
+                .is_some_and(|ids| !ids.is_empty())
+        });
+        for engine in &active_engines {
+            let ids = bucket.remove(engine.as_str()).unwrap_or_default();
+            rules_by_engine.insert(engine.clone(), Some(ids));
+        }
+    } else {
+        for engine in &active_engines {
+            rules_by_engine.insert(engine.clone(), None);
+        }
+    }
+
+    Ok(ValidatedRunPlan {
+        engines: active_engines,
+        rules_by_engine,
+        scope_raw,
+        scope_refnos,
+        precise: params.precise,
+        respect_scope: params.respect_scope,
+        allow_degraded: params.allow_degraded,
+        allow_while_writing: params.allow_while_writing,
+    })
+}
+
+/// 进程级异步规则校验任务管理器（追踪活跃任务的取消信号）。
+pub struct CheckRunManager {
+    active: DashMap<String, watch::Sender<bool>>,
+}
+
+static GLOBAL_MANAGER: OnceLock<CheckRunManager> = OnceLock::new();
+
+impl CheckRunManager {
+    pub fn new() -> Self {
+        Self {
+            active: DashMap::new(),
+        }
+    }
+
+    pub fn global() -> &'static Self {
+        GLOBAL_MANAGER.get_or_init(Self::new)
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.active.len()
+    }
+
+    /// 校验入参、检查写入状态与数据就绪度、持久化 `queued` 记录并异步启动后台评测。
+    pub async fn start_run(
+        &'static self,
+        params: CreateRunParams,
+        ctx: RunExecutionContext,
+    ) -> Result<CheckRunRecord, StartRunError> {
+        let plan = validate_create_run_params(&params).map_err(StartRunError::BadRequest)?;
+
+        // 1. 就绪自检 + 双水位快照（传入 allow_while_writing 使水位降级策略与门禁一致）
+        let readiness = collect_readiness_audit_with_options(
+            Some(Arc::clone(&ctx.attrs)),
+            &ctx.meshes_dir,
+            plan.allow_while_writing,
+        )
+        .await;
+        let writing_dbnums: Vec<u32> = readiness
+            .watermarks
+            .iter()
+            .filter(|w| w.is_writing())
+            .map(|w| w.dbnum)
+            .collect();
+        if !writing_dbnums.is_empty() && !plan.allow_while_writing {
+            return Err(StartRunError::WritingInProgress { writing_dbnums });
+        }
+
+        // 2. 评估所选引擎的整体就绪门槛
+        let worst_selected = plan
+            .engines
+            .iter()
+            .filter_map(|e| readiness.engine_readiness.get(e).copied())
+            .fold(ReadinessStatus::Passed, ReadinessStatus::worst);
+        let all_uncheckable = plan.engines.iter().all(|e| {
+            matches!(
+                readiness.engine_readiness.get(e),
+                Some(ReadinessStatus::Uncheckable | ReadinessStatus::Failed)
+            )
+        });
+        if worst_selected == ReadinessStatus::Failed {
+            return Err(StartRunError::PreconditionFailed {
+                message: "数据就绪探针失败或存在水位不变量损坏，已拒绝启动规则校验".to_string(),
+                readiness: Box::new(readiness),
+            });
+        }
+        if !plan.allow_degraded && worst_selected != ReadinessStatus::Passed {
+            return Err(StartRunError::PreconditionFailed {
+                message: format!(
+                    "所选引擎就绪状态为 {}，当前请求要求 allow_degraded=false",
+                    worst_selected.as_str()
+                ),
+                readiness: Box::new(readiness),
+            });
+        }
+        if all_uncheckable {
+            return Err(StartRunError::PreconditionFailed {
+                message: "所选引擎前置条件均未就绪（uncheckable），请先完成空间树装载或库初始化"
+                    .to_string(),
+                readiness: Box::new(readiness),
+            });
+        }
+
+        // 3. 落 `queued` 主记录
+        let run_id = generate_run_id();
+        let mut warnings = readiness.warnings.clone();
+        if !ctx.durable {
+            warnings.push(
+                "当前存储模式为内存库（mem），CheckRun 与违规结果在进程重启后不会保留".to_string(),
+            );
+        }
+        let record = CheckRunRecord {
+            run_id: run_id.clone(),
+            project: ctx.project.clone(),
+            mdb: ctx.mdb.clone(),
+            namespace: ctx.namespace.clone(),
+            status: CheckRunStatus::Queued,
+            durable: ctx.durable,
+            engines: plan.engines.clone(),
+            rules: params.rules.clone(),
+            scope: plan.scope_raw.clone(),
+            precise: plan.precise,
+            respect_scope: plan.respect_scope,
+            readiness_status: worst_selected,
+            watermarks: readiness.watermarks.clone(),
+            summary: CheckRunSummary::default(),
+            warnings,
+            error: None,
+            created_at: Utc::now().to_rfc3339(),
+            started_at: None,
+            finished_at: None,
+            elapsed_ms: 0,
+        };
+        create_run(&record).await.map_err(StartRunError::Internal)?;
+
+        // 4. 注册取消令牌并派生带 panic 兜底的后台任务
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.active.insert(run_id.clone(), cancel_tx);
+
+        let initial_record = record.clone();
+        let panic_fallback_record = record.clone();
+        tokio::spawn(async move {
+            let _guard = ActiveRunGuard {
+                manager: self,
+                run_id: run_id.clone(),
+            };
+            let started = Instant::now();
+            let handle = tokio::spawn(async move {
+                execute_run_task(initial_record, plan, ctx, readiness, cancel_rx).await;
+            });
+            if let Err(join_err) = handle.await {
+                let mut failed = panic_fallback_record;
+                failed.status = CheckRunStatus::Failed;
+                failed.error = Some(format!("规则校验后台任务异常终止: {join_err}"));
+                failed.finished_at = Some(Utc::now().to_rfc3339());
+                failed.elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                if let Err(derr) = delete_findings_for_run(&failed.run_id).await {
+                    log::warn!("[rule_check.orchestrator] panic cleanup findings failed: {derr:#}");
+                }
+                if let Err(uerr) = update_run_if_active(&failed).await {
+                    log::warn!("[rule_check.orchestrator] panic mark failed error: {uerr:#}");
+                }
+            }
+        });
+
+        Ok(record)
+    }
+
+    /// 取消运行中或排队中的任务（若已处于 `cancelled` 则幂等返回 `AlreadyCancelled`）。
+    pub async fn cancel_run(&self, run_id: &str) -> anyhow::Result<CancelRunOutcome> {
+        if let Some(tx) = self.active.get(run_id) {
+            let _ = tx.send(true);
+        }
+        let Some(existing) = get_run(run_id).await? else {
+            return Ok(CancelRunOutcome::NotFound);
+        };
+        if existing.status == CheckRunStatus::Cancelled {
+            return Ok(CancelRunOutcome::AlreadyCancelled(existing));
+        }
+        if existing.status.is_terminal() {
+            return Ok(CancelRunOutcome::AlreadyTerminal(existing));
+        }
+        let finished_at = Utc::now().to_rfc3339();
+        let Some((updated, transitioned)) = mark_cancelled_if_active_on(
+            &SUL_DB,
+            run_id,
+            &finished_at,
+            "cancelled by API request",
+        )
+        .await?
+        else {
+            return Ok(CancelRunOutcome::NotFound);
+        };
+        if transitioned {
+            Ok(CancelRunOutcome::Cancelled(updated))
+        } else if updated.status == CheckRunStatus::Cancelled {
+            Ok(CancelRunOutcome::AlreadyCancelled(updated))
+        } else {
+            Ok(CancelRunOutcome::AlreadyTerminal(updated))
+        }
+    }
+}
+
+impl Default for CheckRunManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct ActiveRunGuard {
+    manager: &'static CheckRunManager,
+    run_id: String,
+}
+
+impl Drop for ActiveRunGuard {
+    fn drop(&mut self) {
+        self.manager.active.remove(&self.run_id);
+    }
+}
+
+pub fn store_is_durable() -> bool {
+    crate::options::store_mode() != StoreMode::Mem
+}
+
+fn is_cancelled(rx: &watch::Receiver<bool>) -> bool {
+    *rx.borrow()
+}
+
+async fn execute_run_task(
+    mut record: CheckRunRecord,
+    plan: ValidatedRunPlan,
+    ctx: RunExecutionContext,
+    readiness: ReadinessAuditReport,
+    cancel_rx: watch::Receiver<bool>,
+) {
+    let started = Instant::now();
+    record.status = CheckRunStatus::Running;
+    record.started_at = Some(Utc::now().to_rfc3339());
+    match update_run_if_active(&record).await {
+        Ok(true) => {}
+        Ok(false) => return, // 已被并发取消
+        Err(err) => log::warn!("[rule_check.orchestrator] mark running failed: {err:#}"),
+    }
+
+    let mut findings: Vec<CheckRunFinding> = Vec::new();
+    let mut next_seq: i64 = 0;
+    let mut rules_run: usize = 0;
+    let mut engines_attempted: usize = 0;
+    let mut engines_succeeded: usize = 0;
+    let mut engines_failed: usize = 0;
+    let mut last_engine_error: Option<String> = None;
+    let mut degraded_reasons: Vec<String> = Vec::new();
+    if record.readiness_status != ReadinessStatus::Passed {
+        degraded_reasons.push(format!(
+            "preflight_readiness={}",
+            record.readiness_status.as_str()
+        ));
+    }
+
+    for engine in &plan.engines {
+        if is_cancelled(&cancel_rx) {
+            finalize_cancelled(&mut record, started, rules_run, degraded_reasons).await;
+            return;
+        }
+        let engine_ids = plan
+            .rules_by_engine
+            .get(engine)
+            .cloned()
+            .flatten();
+        if matches!(engine_ids.as_ref(), Some(v) if v.is_empty()) {
+            continue;
+        }
+        if matches!(
+            readiness.engine_readiness.get(engine),
+            Some(ReadinessStatus::Uncheckable)
+        ) {
+            let reason = format!("engine {engine} skipped: readiness=uncheckable");
+            record.warnings.push(reason.clone());
+            degraded_reasons.push(reason);
+            continue;
+        }
+
+        engines_attempted += 1;
+        match engine.as_str() {
+            ENGINE_SPATIAL => {
+                let resp = super::run_with(
+                    engine_ids,
+                    Arc::clone(&ctx.attrs),
+                    RunOptions {
+                        precise: plan.precise,
+                        scope: plan.scope_refnos.clone(),
+                    },
+                )
+                .await;
+                engines_succeeded += 1;
+                rules_run += resp.rules_run;
+                if let Some(status) = resp.precise_status
+                    && status != "full"
+                {
+                    degraded_reasons.push(format!("spatial precise_status={status}"));
+                }
+                if resp.results.iter().any(|r| r.truncated) {
+                    degraded_reasons.push("spatial findings truncated at per-rule cap".to_string());
+                }
+                record.warnings.extend(resp.warnings);
+                findings.extend(normalize_spatial_results(
+                    &record.run_id,
+                    &resp.results,
+                    &mut next_seq,
+                ));
+            }
+            ENGINE_BRAN => {
+                match run_bran_engine(
+                    engine_ids,
+                    plan.scope_refnos.clone(),
+                    plan.respect_scope,
+                    Arc::clone(&ctx.attrs),
+                    ctx.mbd_service.clone(),
+                    &cancel_rx,
+                )
+                .await
+                {
+                    Ok(Some(resp)) => {
+                        engines_succeeded += 1;
+                        rules_run += resp.rules_run;
+                        if resp.brans_failed > 0 {
+                            degraded_reasons
+                                .push(format!("bran brans_failed={}", resp.brans_failed));
+                        }
+                        if resp.brans_missing_db > 0 {
+                            degraded_reasons
+                                .push(format!("bran brans_missing_db={}", resp.brans_missing_db));
+                        }
+                        if resp.results.iter().any(|r| r.truncated) {
+                            degraded_reasons
+                                .push("bran findings truncated at per-rule cap".to_string());
+                        }
+                        record.warnings.extend(resp.warnings);
+                        findings.extend(normalize_bran_results(
+                            &record.run_id,
+                            &resp.results,
+                            &mut next_seq,
+                        ));
+                    }
+                    Ok(None) => {
+                        finalize_cancelled(&mut record, started, rules_run, degraded_reasons).await;
+                        return;
+                    }
+                    Err(err) => {
+                        engines_failed += 1;
+                        let msg = format!("bran engine failed: {err:#}");
+                        last_engine_error = Some(msg.clone());
+                        record.warnings.push(msg.clone());
+                        degraded_reasons.push(msg);
+                    }
+                }
+            }
+            ENGINE_ROOMS => {
+                if plan.scope_refnos.is_some() {
+                    record.warnings.push(
+                        "rooms 引擎当前按全项目房间评测，忽略 scope 范围过滤".to_string(),
+                    );
+                }
+                match room_rules::run(engine_ids, Arc::clone(&ctx.attrs)).await {
+                    Ok(resp) => {
+                        engines_succeeded += 1;
+                        rules_run += resp.rules_run;
+                        if resp.results.iter().any(|r| r.truncated) {
+                            degraded_reasons
+                                .push("rooms findings truncated at per-rule cap".to_string());
+                        }
+                        record.warnings.extend(resp.warnings);
+                        findings.extend(normalize_room_results(
+                            &record.run_id,
+                            &resp.results,
+                            &mut next_seq,
+                        ));
+                    }
+                    Err(err) => {
+                        engines_failed += 1;
+                        let msg = format!("rooms engine failed: {err:#}");
+                        last_engine_error = Some(msg.clone());
+                        record.warnings.push(msg.clone());
+                        degraded_reasons.push(msg);
+                    }
+                }
+            }
+            ENGINE_ATTRS => {
+                let resp =
+                    attr_rules::run(engine_ids, plan.scope_refnos.clone(), Arc::clone(&ctx.attrs))
+                        .await;
+                engines_succeeded += 1;
+                rules_run += resp.rules_run;
+                if resp.results.iter().any(|r| r.truncated) {
+                    degraded_reasons.push("attrs findings truncated at per-rule cap".to_string());
+                }
+                record.warnings.extend(resp.warnings);
+                findings.extend(normalize_attr_results(
+                    &record.run_id,
+                    &resp.results,
+                    &mut next_seq,
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    if is_cancelled(&cancel_rx) {
+        finalize_cancelled(&mut record, started, rules_run, degraded_reasons).await;
+        return;
+    }
+
+    // 若所有尝试执行的引擎全部运行时失败，任务应落 Failed 而非 Degraded。
+    if engines_attempted > 0 && engines_succeeded == 0 && engines_failed > 0 {
+        record.status = CheckRunStatus::Failed;
+        record.summary = CheckRunSummary {
+            rules_run,
+            degraded_reasons,
+            ..Default::default()
+        };
+        record.error = last_engine_error.or_else(|| Some("所有规则引擎执行失败".to_string()));
+        record.finished_at = Some(Utc::now().to_rfc3339());
+        record.elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        if let Err(uerr) = update_run_if_active(&record).await {
+            log::warn!("[rule_check.orchestrator] mark all-failed update error: {uerr:#}");
+        }
+        return;
+    }
+
+    // 落盘所有归一化违规项；任一分块写入失败即清理半截残行并标 Failed。
+    if let Err(err) = insert_findings_batch(&findings).await {
+        if let Err(derr) = delete_findings_for_run(&record.run_id).await {
+            log::warn!(
+                "[rule_check.orchestrator] cleanup partial findings after insert error failed: {derr:#}"
+            );
+        }
+        record.status = CheckRunStatus::Failed;
+        record.error = Some(format!("写入 rule_check_findings 失败: {err:#}"));
+        record.finished_at = Some(Utc::now().to_rfc3339());
+        record.elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        if let Err(uerr) = update_run_if_active(&record).await {
+            log::warn!("[rule_check.orchestrator] mark failed update error: {uerr:#}");
+        }
+        return;
+    }
+
+    let final_status = if degraded_reasons.is_empty() {
+        CheckRunStatus::Completed
+    } else {
+        CheckRunStatus::Degraded
+    };
+    record.summary = summarize_findings(&findings, rules_run, degraded_reasons);
+    record.status = final_status;
+    record.finished_at = Some(Utc::now().to_rfc3339());
+    record.elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    match update_run_if_active(&record).await {
+        Ok(true) => {}
+        Ok(false) => {
+            if let Err(derr) = delete_findings_for_run(&record.run_id).await {
+                log::warn!(
+                    "[rule_check.orchestrator] cleanup findings after concurrent cancel failed: {derr:#}"
+                );
+            }
+        }
+        Err(err) => {
+            log::warn!("[rule_check.orchestrator] final update failed, retrying cleanup: {err:#}");
+            let _ = delete_findings_for_run(&record.run_id).await;
+            record.status = CheckRunStatus::Failed;
+            record.summary = CheckRunSummary::default();
+            record.error = Some(format!("终态落库失败: {err:#}"));
+            let _ = update_run_if_active(&record).await;
+        }
+    }
+}
+
+async fn finalize_cancelled(
+    record: &mut CheckRunRecord,
+    started: Instant,
+    rules_run: usize,
+    degraded_reasons: Vec<String>,
+) {
+    // 取消路径不写 rule_check_findings，因此 summary.total_findings 必须归零以与查询口径一致。
+    record.summary = CheckRunSummary {
+        rules_run,
+        degraded_reasons,
+        ..Default::default()
+    };
+    record.status = CheckRunStatus::Cancelled;
+    record.error = Some("cancelled while executing".to_string());
+    record.finished_at = Some(Utc::now().to_rfc3339());
+    record.elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    if let Err(err) = update_run_if_active(record).await {
+        log::warn!("[rule_check.orchestrator] finalize cancelled failed: {err:#}");
+    }
+}
+
+async fn run_bran_engine(
+    ids: Option<Vec<String>>,
+    requested_scope: Option<Vec<RefU64>>,
+    respect_scope: bool,
+    attrs: Arc<dyn ElementAttributes>,
+    mbd_service: Option<Arc<E3dModelService>>,
+    cancel_rx: &watch::Receiver<bool>,
+) -> anyhow::Result<Option<bran_rules::BranRunAllResponse>> {
+    let started = Instant::now();
+    let brans = spatial_tube_index::read_from(&SUL_DB).await?;
+    let all_branches: Vec<RefU64> = brans.keys().copied().collect();
+    let (filtered_branches, scope_applied, mut scope_warnings) = match &requested_scope {
+        Some(req_scope) => {
+            let req_scope = req_scope.clone();
+            let attrs_clone = Arc::clone(&attrs);
+            tokio::task::spawn_blocking(move || {
+                let resolved = super::resolve_site_zone_scope(&req_scope, attrs_clone.as_ref());
+                let kept: Vec<RefU64> = all_branches
+                    .into_iter()
+                    .filter(|&b| super::in_site_zone_scope(b, &resolved, attrs_clone.as_ref()))
+                    .collect();
+                (kept, Some(resolved.applied), resolved.warnings)
+            })
+            .await
+            .map_err(|join| anyhow::anyhow!("BRAN 范围过滤异常结束: {join}"))?
+        }
+        None => (all_branches, None, Vec::new()),
+    };
+
+    let brans_total = filtered_branches.len();
+    let mut failures: Vec<String> = Vec::new();
+    let mut by_db: BTreeMap<u32, Vec<(RefU64, _)>> = BTreeMap::new();
+    for branch in filtered_branches {
+        let text = RefnoEnum::from(branch).to_pdms_str();
+        match parse_refno(&text) {
+            Ok(refno) => by_db.entry(refno.dbno()).or_default().push((branch, refno)),
+            Err(error) => failures.push(format!("{text}: {error:#}")),
+        }
+    }
+
+    let service = match mbd_service {
+        Some(svc) => svc,
+        None => Arc::new(E3dModelService::from_current().await?),
+    };
+    let (scope_cfg, scope_cfg_warning) = load_scope_naming_config_with_warning();
+    if let Some(warn) = scope_cfg_warning {
+        scope_warnings.push(warn);
+    }
+
+    let mut per_branch = Vec::new();
+    let mut brans_skipped = 0usize;
+    let mut brans_missing_db = 0usize;
+    let mut group_failed_brans = 0usize;
+    let mut group_failure_msgs = 0usize;
+
+    for (dbno, group) in by_db {
+        if is_cancelled(cancel_rx) {
+            return Ok(None);
+        }
+        let group_len = group.len();
+        let service = Arc::clone(&service);
+        let attrs_clone = Arc::clone(&attrs);
+        let ids_clone = ids.clone();
+        let scope_cfg = scope_cfg.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let set = service.build_set(dbno, None)?;
+            let config = bran_rules::BranRuleConfig::default();
+            let mut done = Vec::with_capacity(group.len());
+            let mut skipped = 0usize;
+            let mut missing_db = 0usize;
+            let mut failed = Vec::new();
+            for (branch, refno) in group {
+                let query = match crate::mbd::branch_query_for_rule_check(&set, refno) {
+                    Ok(q) => q,
+                    Err(crate::mbd::BranchQueryError::Db(
+                        e3d_io::db_element::DbElementError::DbNotRegistered { .. },
+                    )) => {
+                        missing_db += 1;
+                        continue;
+                    }
+                    Err(
+                        crate::mbd::BranchQueryError::NotRouteContainer { .. }
+                        | crate::mbd::BranchQueryError::NotPipeRoute { .. },
+                    ) => {
+                        skipped += 1;
+                        continue;
+                    }
+                    Err(error) => {
+                        let msg = error.to_string();
+                        if msg.contains("没注册进这个 DbSet") {
+                            missing_db += 1;
+                        } else if msg.contains("branch has no members") {
+                            skipped += 1;
+                        } else {
+                            failed.push(format!("{}: {msg}", branch.to_pdms_str()));
+                        }
+                        continue;
+                    }
+                };
+                let chain = match bran::BranchChain::from_query(branch, &query.result) {
+                    Ok(chain) => chain,
+                    Err(message) => {
+                        failed.push(format!("{}: {message}", branch.to_pdms_str()));
+                        continue;
+                    }
+                };
+                done.push(bran_rules::evaluate_chain_in_scope(
+                    &chain,
+                    ids_clone.as_deref(),
+                    &config,
+                    bran_rules::BranScope {
+                        instrument_tubing: is_instrument_tubing_refno_with_config(
+                            branch,
+                            Some(branch),
+                            attrs_clone.as_ref(),
+                            &scope_cfg,
+                        ),
+                        respect_scope,
+                    },
+                ));
+            }
+            anyhow::Ok((done, skipped, missing_db, failed))
+        })
+        .await;
+
+        match outcome {
+            Ok(Ok((done, skipped, missing_db, failed))) => {
+                per_branch.extend(done);
+                brans_skipped += skipped;
+                brans_missing_db += missing_db;
+                failures.extend(failed);
+            }
+            Ok(Err(error)) => {
+                let msg = format!("{error:#}");
+                if msg.contains("没注册进这个 DbSet") {
+                    brans_missing_db += group_len;
+                } else {
+                    group_failed_brans += group_len;
+                    group_failure_msgs += 1;
+                    failures.push(format!("库 {dbno} 打不开: {msg}"));
+                }
+            }
+            Err(join) => {
+                group_failed_brans += group_len;
+                group_failure_msgs += 1;
+                failures.push(format!("库 {dbno} 评测任务异常结束: {join}"));
+            }
+        }
+    }
+
+    let branch_failed_count = failures.len().saturating_sub(group_failure_msgs);
+    let mut aggregated = bran_rules::aggregate_run_all(
+        per_branch,
+        ids.as_deref(),
+        brans_total,
+        failures,
+        started.elapsed().as_millis(),
+    );
+    aggregated.brans_failed = branch_failed_count + group_failed_brans;
+    aggregated.brans_skipped = brans_skipped;
+    aggregated.brans_missing_db = brans_missing_db;
+    aggregated.scope_applied = scope_applied;
+    if !scope_warnings.is_empty() {
+        scope_warnings.extend(aggregated.warnings);
+        aggregated.warnings = scope_warnings;
+    }
+    Ok(Some(aggregated))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_create_run_params_defaults_to_all_four_engines() {
+        let plan = validate_create_run_params(&CreateRunParams::default()).unwrap();
+        assert_eq!(
+            plan.engines,
+            vec!["spatial", "bran", "rooms", "attrs"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        );
+        assert!(plan.scope_refnos.is_none());
+    }
+
+    #[test]
+    fn validate_create_run_params_rejects_unknown_engine_and_unknown_rule() {
+        let bad_engine = validate_create_run_params(&CreateRunParams {
+            engines: Some(vec!["spatial".to_string(), "bogus".to_string()]),
+            ..Default::default()
+        });
+        assert!(bad_engine.is_err());
+
+        let bad_rule = validate_create_run_params(&CreateRunParams {
+            engines: Some(vec!["spatial".to_string()]),
+            rules: Some(vec!["does-not-exist".to_string()]),
+            ..Default::default()
+        });
+        assert!(bad_rule.is_err());
+    }
+
+    #[test]
+    fn validate_create_run_params_routes_rules_to_matching_engines() {
+        let plan = validate_create_run_params(&CreateRunParams {
+            engines: Some(vec!["spatial".to_string(), "bran".to_string()]),
+            rules: Some(vec!["layout-001".to_string(), "hyd-007".to_string()]),
+            scope: Some(vec!["7997/10".to_string()]),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            plan.rules_by_engine.get("spatial"),
+            Some(&Some(vec!["layout-001".to_string()]))
+        );
+        assert_eq!(
+            plan.rules_by_engine.get("bran"),
+            Some(&Some(vec!["hyd-007".to_string()]))
+        );
+        assert_eq!(plan.scope_refnos.as_ref().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn generate_run_id_is_monotonic_and_unique() {
+        let a = generate_run_id();
+        let b = generate_run_id();
+        assert!(a.starts_with("rc-"));
+        assert!(b.starts_with("rc-"));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn validate_create_run_params_rejects_blank_rules_and_prunes_unused_engines() {
+        let blank = validate_create_run_params(&CreateRunParams {
+            rules: Some(vec!["".to_string(), "   ".to_string()]),
+            ..Default::default()
+        });
+        assert!(blank.is_err());
+
+        // 仅点名 BRAN 规则并带重复项时，应去重且裁剪掉未命中的 spatial/rooms/attrs 引擎
+        let plan = validate_create_run_params(&CreateRunParams {
+            rules: Some(vec!["hyd-007".to_string(), " hyd-007 ".to_string()]),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(plan.engines, vec!["bran".to_string()]);
+        assert_eq!(
+            plan.rules_by_engine.get("bran"),
+            Some(&Some(vec!["hyd-007".to_string()]))
+        );
+    }
+}

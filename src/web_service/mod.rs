@@ -876,6 +876,27 @@ async fn serve_with_ready(
             "/api/v1/rule-check/attrs/run",
             get(handlers::rule_check_attr_run),
         )
+        // 数据就绪自检与统一异步 CheckRun（GitHub #513 M3-1）。
+        .route(
+            "/api/v1/rule-check/readiness-audit",
+            get(handlers::rule_check_readiness_audit),
+        )
+        .route(
+            "/api/v1/rule-check/runs",
+            get(handlers::rule_check_list_runs).post(handlers::rule_check_create_run),
+        )
+        .route(
+            "/api/v1/rule-check/runs/{run_id}",
+            get(handlers::rule_check_get_run),
+        )
+        .route(
+            "/api/v1/rule-check/runs/{run_id}/findings",
+            get(handlers::rule_check_get_run_findings),
+        )
+        .route(
+            "/api/v1/rule-check/runs/{run_id}/cancel",
+            post(handlers::rule_check_cancel_run),
+        )
         // 单位网格的 GLB 形态。与下面 `/assets` 的 ServeDir 是同一份 `.mesh` 的两种口径：
         // 那条给 plant-ui（原生读 rkyv），这条给浏览器（只认 glTF）。
         .route("/api/v1/meshes/{file}", get(handlers::mesh_glb))

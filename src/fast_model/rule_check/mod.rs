@@ -45,6 +45,15 @@ pub mod attr_rules;
 /// 净距类规则的精确外表面距复核（`run?precise=1`）：AABB 口径不过阈值的候选再按真实网格求距。
 pub mod precise;
 
+/// 规则校验数据就绪度自检（GitHub #513 M3-1，`GET /api/v1/rule-check/readiness-audit`）。
+pub mod readiness;
+
+/// 统一 CheckRun 与归一化违规项 SurrealDB 持久化层（GitHub #513）。
+pub mod store;
+
+/// 统一异步规则校验编排器（GitHub #513，`POST /api/v1/rule-check/runs`）。
+pub mod orchestrator;
+
 pub const UNIT: &str = "mm";
 /// 每条规则最多回报多少条违规（再多的截断，由 `truncated` 标记说明）。
 pub const MAX_VIOLATIONS_PER_RULE: usize = 500;

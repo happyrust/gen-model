@@ -3976,6 +3976,194 @@ pub async fn rule_check_attr_run(
     Ok(Json(rule_check::attr_rules::run(ids, scope, attrs).await))
 }
 
+/// `POST /api/v1/rule-check/runs` 请求体。
+#[derive(Debug, Default, Deserialize)]
+pub struct RuleCheckCreateRunReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    #[serde(flatten)]
+    pub params: rule_check::orchestrator::CreateRunParams,
+}
+
+/// `GET /api/v1/rule-check/runs` 分页 query。
+#[derive(Debug, Default, Deserialize)]
+pub struct RuleCheckListRunsReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub offset: Option<usize>,
+}
+
+/// `GET /api/v1/rule-check/runs/{run_id}/findings` 分页与筛选 query。
+#[derive(Debug, Default, Deserialize)]
+pub struct RuleCheckFindingsReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    #[serde(default)]
+    pub engine: Option<String>,
+    #[serde(default)]
+    pub rule_id: Option<String>,
+    #[serde(default)]
+    pub discipline: Option<String>,
+    #[serde(default)]
+    pub severity: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub offset: Option<usize>,
+}
+
+/// GET /api/v1/rule-check/readiness-audit — 规则校验数据就绪自检（GitHub #513 M3-1）。
+pub async fn rule_check_readiness_audit(
+    State(state): State<AppState>,
+    Query(request): Query<ProjectReq>,
+) -> Result<Json<rule_check::readiness::ReadinessAuditReport>, ApiError> {
+    resolve_identity(&state, &request)?;
+    let attrs: Option<std::sync::Arc<dyn spatial_query::ElementAttributes>> = state
+        .direct_tree
+        .get()
+        .await
+        .ok()
+        .map(|svc| svc as std::sync::Arc<dyn spatial_query::ElementAttributes>);
+    let meshes_dir = crate::options::meshes_dir();
+    Ok(Json(
+        rule_check::readiness::collect_readiness_audit(attrs, &meshes_dir).await,
+    ))
+}
+
+/// POST /api/v1/rule-check/runs — 启动统一异步规则校验任务（返回 202 Accepted + run_id）。
+pub async fn rule_check_create_run(
+    State(state): State<AppState>,
+    Json(request): Json<RuleCheckCreateRunReq>,
+) -> Result<(StatusCode, Json<rule_check::store::CheckRunRecord>), ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let service = state
+        .direct_tree
+        .get()
+        .await
+        .map_err(ApiError::from_domain)?;
+    let attrs: std::sync::Arc<dyn spatial_query::ElementAttributes> = service;
+    let mbd_service = super::mbd::service().await.ok();
+    let ctx = rule_check::orchestrator::RunExecutionContext {
+        project: state.identity.project.clone(),
+        mdb: state.identity.mdb.clone(),
+        namespace: state.identity.namespace.clone(),
+        attrs,
+        meshes_dir: crate::options::meshes_dir().to_path_buf(),
+        durable: rule_check::orchestrator::store_is_durable(),
+        mbd_service,
+    };
+    let record = rule_check::orchestrator::CheckRunManager::global()
+        .start_run(request.params, ctx)
+        .await
+        .map_err(|err| match err {
+            rule_check::orchestrator::StartRunError::BadRequest(msg) => ApiError::bad_request(msg),
+            rule_check::orchestrator::StartRunError::WritingInProgress { writing_dbnums } => {
+                ApiError::conflict(format!(
+                    "以下 dbnum 正处于写入中（dbnum_write_state = writing），已拦停规则校验: {:?}",
+                    writing_dbnums
+                ))
+                .with_detail(json!({ "writing_dbnums": writing_dbnums }))
+            }
+            rule_check::orchestrator::StartRunError::PreconditionFailed { message, readiness } => {
+                ApiError::precondition(message)
+                    .with_detail(serde_json::to_value(*readiness).unwrap_or(Value::Null))
+            }
+            rule_check::orchestrator::StartRunError::Internal(e) => ApiError::from_domain(e),
+        })?;
+    Ok((StatusCode::ACCEPTED, Json(record)))
+}
+
+/// GET /api/v1/rule-check/runs — 分页列出历史规则校验任务（按创建时间倒序）。
+pub async fn rule_check_list_runs(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckListRunsReq>,
+) -> Result<Json<rule_check::store::RunPage>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let page = rule_check::store::list_runs(
+        request.limit.unwrap_or(rule_check::store::DEFAULT_PAGE_LIMIT),
+        request.offset.unwrap_or(0),
+    )
+    .await
+    .map_err(ApiError::from_domain)?;
+    Ok(Json(page))
+}
+
+/// GET /api/v1/rule-check/runs/{run_id} — 查询单次规则校验任务的状态、水位快照与汇总统计。
+pub async fn rule_check_get_run(
+    State(state): State<AppState>,
+    Path(run_id): Path<String>,
+    Query(request): Query<ProjectReq>,
+) -> Result<Json<rule_check::store::CheckRunRecord>, ApiError> {
+    resolve_identity(&state, &request)?;
+    let record = rule_check::store::get_run(&run_id)
+        .await
+        .map_err(ApiError::from_domain)?
+        .ok_or_else(|| ApiError::not_found(format!("规则校验任务不存在: {run_id}")))?;
+    Ok(Json(record))
+}
+
+/// GET /api/v1/rule-check/runs/{run_id}/findings — 分页查询单次任务的归一化违规清单。
+pub async fn rule_check_get_run_findings(
+    State(state): State<AppState>,
+    Path(run_id): Path<String>,
+    Query(request): Query<RuleCheckFindingsReq>,
+) -> Result<Json<rule_check::store::FindingPage>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let exists = rule_check::store::get_run(&run_id)
+        .await
+        .map_err(ApiError::from_domain)?
+        .is_some();
+    if !exists {
+        return Err(ApiError::not_found(format!("规则校验任务不存在: {run_id}")));
+    }
+    let clean = |v: Option<String>| {
+        v.map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let filter = rule_check::store::FindingFilter {
+        engine: clean(request.engine),
+        rule_id: clean(request.rule_id),
+        discipline: clean(request.discipline),
+        severity: clean(request.severity),
+        limit: request.limit.unwrap_or(rule_check::store::DEFAULT_PAGE_LIMIT),
+        offset: request.offset.unwrap_or(0),
+    };
+    let page = rule_check::store::query_findings(&run_id, &filter)
+        .await
+        .map_err(ApiError::from_domain)?;
+    Ok(Json(page))
+}
+
+/// POST /api/v1/rule-check/runs/{run_id}/cancel — 取消排队或运行中的规则校验任务。
+pub async fn rule_check_cancel_run(
+    State(state): State<AppState>,
+    Path(run_id): Path<String>,
+    Query(request): Query<ProjectReq>,
+) -> Result<Json<rule_check::store::CheckRunRecord>, ApiError> {
+    resolve_identity(&state, &request)?;
+    match rule_check::orchestrator::CheckRunManager::global()
+        .cancel_run(&run_id)
+        .await
+        .map_err(ApiError::from_domain)?
+    {
+        rule_check::orchestrator::CancelRunOutcome::Cancelled(rec)
+        | rule_check::orchestrator::CancelRunOutcome::AlreadyCancelled(rec) => Ok(Json(rec)),
+        rule_check::orchestrator::CancelRunOutcome::AlreadyTerminal(rec) => Err(
+            ApiError::conflict(format!(
+                "规则校验任务 {run_id} 已结束（status={}），不可取消",
+                rec.status.as_str()
+            ))
+            .with_detail(serde_json::to_value(rec).unwrap_or(Value::Null)),
+        ),
+        rule_check::orchestrator::CancelRunOutcome::NotFound => {
+            Err(ApiError::not_found(format!("规则校验任务不存在: {run_id}")))
+        }
+    }
+}
+
 /// `GET /api/v1/spatial/surface-clearance` 的 query 串：身份三格 + 参数原文。
 #[derive(Debug, Default, Deserialize)]
 pub struct SpatialSurfaceClearanceReq {
