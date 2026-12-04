@@ -20,8 +20,10 @@
 //! 得垂距。顶点是 f32：世界 mm 量级 1e5 下 ~1e-2 mm 误差，低于弦高容差 0.5 mm。
 
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use aios_core::RefU64;
@@ -54,7 +56,7 @@ pub const MAX_MAX_DISTANCE_MM: f32 = 1_000_000.0;
 /// 墙族：CWALL 是 owner，其余四个与 `/nearest-clearance` 的预置组 `wall` 逐字相同。
 pub const WALL_NOUNS: [&str; 5] = ["CWALL", "WALL", "PANE", "GWALL", "STWALL"];
 
-/// 单位网格缓存上限（按 geo_hash 内容寻址，永不过期；超过就整体清空，下次再热）。
+/// 单位网格缓存上限（按 geo_hash 内容寻址，永不过期；达上限时按 LRU 淘汰最久未用的 25%）。
 const UNIT_MESH_CACHE_CAP: usize = 8_192;
 /// 世界网格缓存上限（键 = 叶子行 key + model_sesno + 摆放指纹：换版换 sesno，`model/ensure force=true`
 /// 重算不换 sesno 只换摆放——两种都要自然失效）。
@@ -1431,9 +1433,116 @@ fn mat_from_trans(t: Option<&serde_json::Value>) -> Mat4 {
     Mat4::from_scale_rotation_translation(scale, rotation, translation)
 }
 
-static UNIT_MESHES: Lazy<DashMap<String, Arc<PlantMesh>>> = Lazy::new(DashMap::new);
+struct EvictGuard<'a>(&'a AtomicBool);
+
+impl Drop for EvictGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct BoundedLruCache<K, V> {
+    map: DashMap<K, (V, AtomicU64)>,
+    cap: usize,
+    tick: AtomicU64,
+    evicting: AtomicBool,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    evictions: AtomicU64,
+}
+
+impl<K, V> BoundedLruCache<K, V>
+where
+    K: Eq + Hash + Clone,
+    V: Clone,
+{
+    fn new(cap: usize) -> Self {
+        Self {
+            map: DashMap::new(),
+            cap: cap.max(1),
+            tick: AtomicU64::new(1),
+            evicting: AtomicBool::new(false),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+        }
+    }
+
+    fn get<Q>(&self, key: &Q) -> Option<V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        if let Some(entry) = self.map.get(key) {
+            let stamp = self.tick.fetch_add(1, Ordering::Relaxed);
+            entry.value().1.store(stamp, Ordering::Relaxed);
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Some(entry.value().0.clone());
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    fn insert(&self, key: K, value: V) {
+        let stamp = self.tick.fetch_add(1, Ordering::Relaxed);
+        if self.map.len() >= self.cap
+            && !self.map.contains_key(&key)
+            && self
+                .evicting
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            let _guard = EvictGuard(&self.evicting);
+            self.evict_oldest();
+        }
+        self.map.insert(key, (value, AtomicU64::new(stamp)));
+    }
+
+    fn evict_oldest(&self) {
+        let len = self.map.len();
+        if len < self.cap {
+            return;
+        }
+        let retain = self.cap.saturating_sub((self.cap / 4).max(1));
+        let mut entries: Vec<(K, u64)> = self
+            .map
+            .iter()
+            .map(|r| (r.key().clone(), r.value().1.load(Ordering::Relaxed)))
+            .collect();
+        let target_evict = entries.len().saturating_sub(retain);
+        if target_evict == 0 {
+            return;
+        }
+        if target_evict < entries.len() {
+            entries.select_nth_unstable_by_key(target_evict, |&(_, stamp)| stamp);
+        }
+        let mut removed = 0u64;
+        for (k, _) in entries.into_iter().take(target_evict) {
+            if self.map.remove(&k).is_some() {
+                removed += 1;
+            }
+        }
+        self.evictions.fetch_add(removed, Ordering::Relaxed);
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn stats(&self) -> (u64, u64, u64) {
+        (
+            self.hits.load(Ordering::Relaxed),
+            self.misses.load(Ordering::Relaxed),
+            self.evictions.load(Ordering::Relaxed),
+        )
+    }
+}
+
+static UNIT_MESHES: Lazy<BoundedLruCache<String, Arc<PlantMesh>>> =
+    Lazy::new(|| BoundedLruCache::new(UNIT_MESH_CACHE_CAP));
 /// 键 = (叶子行 key, model_sesno, 摆放指纹)。见 [`LeafRow::placement_fingerprint`]。
-static LEAF_MESHES: Lazy<DashMap<(String, i64, u64), Arc<TriMesh>>> = Lazy::new(DashMap::new);
+static LEAF_MESHES: Lazy<BoundedLruCache<(String, i64, u64), Arc<TriMesh>>> =
+    Lazy::new(|| BoundedLruCache::new(LEAF_MESH_CACHE_CAP));
 
 /// 世界网格缓存键：没有 `model_sesno`（老数据）或 key 为空的行不进缓存。
 fn leaf_cache_key(row: &LeafRow) -> Option<(String, i64, u64)> {
@@ -1446,15 +1555,12 @@ fn leaf_cache_key(row: &LeafRow) -> Option<(String, i64, u64)> {
 
 fn load_unit_mesh(meshes_dir: &Path, geo_hash: &str) -> Result<Arc<PlantMesh>> {
     if let Some(hit) = UNIT_MESHES.get(geo_hash) {
-        return Ok(hit.clone());
+        return Ok(hit);
     }
     let path: PathBuf = meshes_dir.join(format!("{geo_hash}.mesh"));
     let mesh = PlantMesh::des_mesh_file(&path)
         .with_context(|| format!("读取网格 {} 失败", path.display()))?;
     let mesh = Arc::new(mesh);
-    if UNIT_MESHES.len() >= UNIT_MESH_CACHE_CAP {
-        UNIT_MESHES.clear();
-    }
     UNIT_MESHES.insert(geo_hash.to_string(), mesh.clone());
     Ok(mesh)
 }
@@ -1469,7 +1575,7 @@ fn build_leaf_mesh(
     if let Some(key) = cache_key.as_ref()
         && let Some(hit) = LEAF_MESHES.get(key)
     {
-        return Some(hit.clone());
+        return Some(hit);
     }
     let world = mat_from_trans(row.world_trans.as_ref());
     let mut verts: Vec<Point<Real>> = Vec::new();
@@ -1505,9 +1611,6 @@ fn build_leaf_mesh(
     }
     let mesh = Arc::new(TriMesh::with_flags(verts, idx, TriMeshFlags::empty()));
     if let Some(key) = cache_key {
-        if LEAF_MESHES.len() >= LEAF_MESH_CACHE_CAP {
-            LEAF_MESHES.clear();
-        }
         LEAF_MESHES.insert(key, mesh.clone());
     }
     Some(mesh)
@@ -2089,6 +2192,21 @@ pub fn cache_sizes() -> HashMap<&'static str, usize> {
     HashMap::from([
         ("unit_meshes", UNIT_MESHES.len()),
         ("leaf_meshes", LEAF_MESHES.len()),
+    ])
+}
+
+pub fn cache_stats() -> HashMap<&'static str, u64> {
+    let (u_hits, u_misses, u_evictions) = UNIT_MESHES.stats();
+    let (l_hits, l_misses, l_evictions) = LEAF_MESHES.stats();
+    HashMap::from([
+        ("unit_meshes", UNIT_MESHES.len() as u64),
+        ("unit_hits", u_hits),
+        ("unit_misses", u_misses),
+        ("unit_evictions", u_evictions),
+        ("leaf_meshes", LEAF_MESHES.len() as u64),
+        ("leaf_hits", l_hits),
+        ("leaf_misses", l_misses),
+        ("leaf_evictions", l_evictions),
     ])
 }
 
@@ -3701,5 +3819,53 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "live pairs failed: {failures:#?}");
+    }
+
+    #[test]
+    fn bounded_lru_cache_evicts_oldest_without_whole_map_wipe() {
+        let cache: BoundedLruCache<u32, u32> = BoundedLruCache::new(8);
+        for i in 0..8u32 {
+            cache.insert(i, i * 10);
+        }
+        assert_eq!(cache.len(), 8);
+        for hot in 0..4u32 {
+            assert_eq!(cache.get(&hot), Some(hot * 10));
+        }
+        cache.insert(8, 80);
+        cache.insert(9, 90);
+        assert!(cache.len() <= 8, "cache len must stay bounded at cap: {}", cache.len());
+        assert!(cache.len() >= 6, "eviction must drop only the oldest slice, not wipe: {}", cache.len());
+        for hot in 0..4u32 {
+            assert_eq!(cache.get(&hot), Some(hot * 10), "hot key {hot} must survive eviction");
+        }
+        assert_eq!(cache.get(&4), None, "coldest key 4 should be evicted");
+        assert_eq!(cache.get(&5), None, "second-coldest key 5 should be evicted");
+        let (hits, misses, evictions) = cache.stats();
+        assert_eq!(hits, 8);
+        assert_eq!(misses, 2);
+        assert_eq!(evictions, 2);
+    }
+
+    #[test]
+    fn bounded_lru_cache_handles_cap_one_and_drains_overshoot() {
+        let tiny: BoundedLruCache<u32, u32> = BoundedLruCache::new(1);
+        tiny.insert(1, 10);
+        tiny.insert(2, 20);
+        assert_eq!(tiny.len(), 1);
+        assert_eq!(tiny.get(&2), Some(20));
+        assert_eq!(tiny.get(&1), None);
+
+        let cache: BoundedLruCache<u32, u32> = BoundedLruCache::new(8);
+        for i in 0..14u32 {
+            cache.map.insert(i, (i * 10, AtomicU64::new(u64::from(i + 1))));
+        }
+        cache.evict_oldest();
+        assert_eq!(cache.len(), 6, "overshoot must drain down to 75% capacity");
+        for cold in 0..8u32 {
+            assert_eq!(cache.get(&cold), None, "cold key {cold} should be drained");
+        }
+        for hot in 8..14u32 {
+            assert_eq!(cache.get(&hot), Some(hot * 10), "newest key {hot} must survive");
+        }
     }
 }

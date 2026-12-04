@@ -29,17 +29,71 @@ pub const FETCH_CONCURRENCY: usize = 8;
 /// 同一目标下一次并行任务处理的候选对数：大墙名下几千根管时切开，免得单线程拖尾。
 const PAIRS_PER_TASK: usize = 128;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExactWitness {
+    pub source_point: [f32; 3],
+    pub target_point: [f32; 3],
+    pub intersects: bool,
+    pub method: &'static str,
+}
+
+impl ExactWitness {
+    pub fn flipped(self) -> Self {
+        Self {
+            source_point: self.target_point,
+            target_point: self.source_point,
+            intersects: self.intersects,
+            method: self.method,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExactHit {
+    pub distance_mm: f32,
+    pub witness: Option<ExactWitness>,
+}
+
+impl ExactHit {
+    pub const fn distance_only(distance_mm: f32) -> Self {
+        Self {
+            distance_mm,
+            witness: None,
+        }
+    }
+
+    pub fn flipped(self) -> Self {
+        Self {
+            distance_mm: self.distance_mm,
+            witness: self.witness.map(ExactWitness::flipped),
+        }
+    }
+}
+
 /// 一对物项的精确外表面距结论。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ExactOutcome {
-    /// 精确外表面距（mm），不超过请求的上界。
-    Distance(f32),
+    /// 精确外表面距（mm）与两侧几何见证点，不超过请求的上界。
+    Distance(ExactHit),
     /// 上界（mm）内两侧网格没有靠近：真实外表面距大于它。
     Beyond(f32),
     /// 任一侧没有完整网格（无模型面行、有叶子网格读不到、剔除重合叶子后为空），或几何查询失败。
     Unavailable,
     /// 超过单次 `MAX_PRECISE_PAIRS` 配额未精算，调用方按 AABB 口径保留并在统计中记入 `capped`。
     Capped,
+}
+
+impl ExactOutcome {
+    pub const fn distance(distance_mm: f32) -> Self {
+        Self::Distance(ExactHit::distance_only(distance_mm))
+    }
+
+    pub fn flipped(self) -> Self {
+        match self {
+            Self::Distance(hit) => Self::Distance(hit.flipped()),
+            other => other,
+        }
+    }
 }
 
 /// 复核的一侧：物项 refno，及是否只取隐式管身叶子（[`TUBE_UNION_NOUN`] 条目）。
@@ -63,12 +117,13 @@ pub fn canonical_pair(a: Side, b: Side) -> (Side, Side) {
     if a <= b { (a, b) } else { (b, a) }
 }
 
-/// 在 `ExactMap` 中按无序规范对（兼容测试直接写入的有向键）取结论。
+/// 在 `ExactMap` 中按调用方 `(source, target)` 方向取结论；命中反向键时翻转见证点坐标，
+/// 保证 `witness.source_point` 恒落在 `source` 一侧、`target_point` 恒落在 `target` 一侧。
 pub fn lookup(map: &ExactMap, source: Side, target: Side) -> Option<ExactOutcome> {
-    map.get(&canonical_pair(source, target))
-        .or_else(|| map.get(&(source, target)))
-        .or_else(|| map.get(&(target, source)))
-        .copied()
+    if let Some(outcome) = map.get(&(source, target)) {
+        return Some(*outcome);
+    }
+    map.get(&(target, source)).map(|outcome| outcome.flipped())
 }
 
 /// 一对待复核的候选；`bound_mm` 是它需要分辨的上界（阈值 + 两侧隔热层外扩 + 余量）。
@@ -227,7 +282,15 @@ fn measure(source: &[LeafMesh], target: &[LeafMesh], bound_mm: f32) -> ExactOutc
         return ExactOutcome::Unavailable;
     }
     match outcome.hit {
-        Some(hit) => ExactOutcome::Distance(hit.distance),
+        Some(hit) => ExactOutcome::Distance(ExactHit {
+            distance_mm: hit.distance,
+            witness: Some(ExactWitness {
+                source_point: [hit.source_point.x, hit.source_point.y, hit.source_point.z],
+                target_point: [hit.target_point.x, hit.target_point.y, hit.target_point.z],
+                intersects: hit.intersects,
+                method: hit.witness,
+            }),
+        }),
         None => ExactOutcome::Beyond(bound_mm),
     }
 }
@@ -313,7 +376,14 @@ mod tests {
         let pipe = vec![box_leaf("pipe:1", "1/1", [5_000.0, 5_000.0, 1_000.0], [5_100.0, 5_100.0, 1_100.0])];
         assert_eq!(exact_between(&pipe, &l_shaped_wall(), 101.0), ExactOutcome::Beyond(101.0));
         match exact_between(&pipe, &l_shaped_wall(), 10_000.0) {
-            ExactOutcome::Distance(d) => assert!((d - 4_800.0).abs() < 0.5, "{d}"),
+            ExactOutcome::Distance(hit) => {
+                assert!((hit.distance_mm - 4_800.0).abs() < 0.5, "{}", hit.distance_mm);
+                let witness = hit.witness.expect("exact hit must include witness points");
+                assert!(!witness.intersects);
+                assert_eq!(witness.method, "closest-points");
+                assert!((witness.source_point[0] - 5_000.0).abs() < 1.0);
+                assert!((witness.target_point[0] - 200.0).abs() < 1.0 || (witness.target_point[1] - 200.0).abs() < 1.0);
+            }
             other => panic!("expected distance, got {other:?}"),
         }
     }
@@ -321,7 +391,14 @@ mod tests {
     #[test]
     fn intersecting_leaves_measure_zero() {
         let pipe = vec![box_leaf("pipe:1", "1/1", [100.0, 100.0, 100.0], [300.0, 300.0, 300.0])];
-        assert_eq!(exact_between(&pipe, &l_shaped_wall(), 101.0), ExactOutcome::Distance(0.0));
+        match exact_between(&pipe, &l_shaped_wall(), 101.0) {
+            ExactOutcome::Distance(hit) => {
+                assert_eq!(hit.distance_mm, 0.0);
+                let witness = hit.witness.expect("intersecting hit includes witness");
+                assert!(witness.intersects);
+            }
+            other => panic!("expected zero distance, got {other:?}"),
+        }
     }
 
     #[test]
@@ -333,7 +410,9 @@ mod tests {
             box_leaf("inst:2", "1/2", [400.0, 0.0, 0.0], [500.0, 100.0, 100.0]),
         ];
         match exact_between(&source, &owner, 1_000.0) {
-            ExactOutcome::Distance(d) => assert!((d - 300.0).abs() < 0.5, "{d}"),
+            ExactOutcome::Distance(hit) => {
+                assert!((hit.distance_mm - 300.0).abs() < 0.5, "{}", hit.distance_mm);
+            }
             other => panic!("expected distance, got {other:?}"),
         }
         assert_eq!(
@@ -341,6 +420,37 @@ mod tests {
             ExactOutcome::Unavailable,
             "两侧是同一批叶子时没有可比的第二个表面"
         );
+    }
+
+    #[test]
+    fn lookup_flips_witness_points_when_queried_in_reverse_order() {
+        let a = Side::of(RefU64(1), "TUBI");
+        let b = Side::of(RefU64(2), "WALL");
+        let hit = ExactHit {
+            distance_mm: 40.0,
+            witness: Some(ExactWitness {
+                source_point: [10.0, 20.0, 30.0],
+                target_point: [50.0, 20.0, 30.0],
+                intersects: false,
+                method: "closest-points",
+            }),
+        };
+        let mut map = ExactMap::new();
+        map.insert(canonical_pair(a, b), ExactOutcome::Distance(hit));
+
+        let forward = lookup(&map, a, b).expect("forward lookup");
+        let reverse = lookup(&map, b, a).expect("reverse lookup");
+        match (forward, reverse) {
+            (ExactOutcome::Distance(fh), ExactOutcome::Distance(rh)) => {
+                let fw = fh.witness.expect("forward witness");
+                let rw = rh.witness.expect("reverse witness");
+                assert_eq!(fw.source_point, [10.0, 20.0, 30.0]);
+                assert_eq!(fw.target_point, [50.0, 20.0, 30.0]);
+                assert_eq!(rw.source_point, [50.0, 20.0, 30.0]);
+                assert_eq!(rw.target_point, [10.0, 20.0, 30.0]);
+            }
+            other => panic!("unexpected outcomes: {other:?}"),
+        }
     }
 
     #[test]
@@ -452,7 +562,9 @@ mod tests {
             for (key, threshold) in pairs {
                 match exact.get(key) {
                     Some(ExactOutcome::Beyond(_)) => cleared += 1,
-                    Some(ExactOutcome::Distance(d)) if f64::from(*d) >= *threshold => cleared += 1,
+                    Some(ExactOutcome::Distance(hit)) if f64::from(hit.distance_mm) >= *threshold => {
+                        cleared += 1
+                    }
                     Some(ExactOutcome::Distance(_)) => kept += 1,
                     _ => unavailable += 1,
                 }

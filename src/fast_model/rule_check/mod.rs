@@ -2274,6 +2274,25 @@ pub struct ItemJson {
     pub noun: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct WitnessJson {
+    pub source_point: [f32; 3],
+    pub target_point: [f32; 3],
+    pub intersects: bool,
+    pub method: &'static str,
+}
+
+impl From<precise::ExactWitness> for WitnessJson {
+    fn from(w: precise::ExactWitness) -> Self {
+        Self {
+            source_point: w.source_point,
+            target_point: w.target_point,
+            intersects: w.intersects,
+            method: w.method,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct ViolationJson {
     pub source: ItemJson,
@@ -2291,6 +2310,9 @@ pub struct ViolationJson {
     /// 精确外表面距（mm，未扣隔热层），只在 `precise=1` 且两侧都有网格时给出。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exact_surface_mm: Option<f32>,
+    /// 精确复核下的两侧几何见证点（世界 mm 坐标），只在 `precise=1` 且命中真实表面时给出。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub witness: Option<WitnessJson>,
     /// 源或目标（或其所在 BRAN / PIPE）叫 E3D 复制名 `Copy-of-…` / `Copy-(n)-of-…`：多半是复制后
     /// 没挪开、与原件重叠的副本。只做标记，不影响判定。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -4519,6 +4541,7 @@ struct Verdict<'a> {
     measured: f32,
     accuracy: &'static str,
     exact_surface_mm: Option<f32>,
+    witness: Option<precise::ExactWitness>,
 }
 
 impl<'a> Verdict<'a> {
@@ -4528,6 +4551,7 @@ impl<'a> Verdict<'a> {
             measured: cand.measured,
             accuracy: ACCURACY_AABB,
             exact_surface_mm: None,
+            witness: None,
         }
     }
 }
@@ -5489,6 +5513,7 @@ fn finalize(raw: RawRuleResult, exact: Option<&precise::ExactMap>) -> RuleResult
             ],
             accuracy: verdict.accuracy,
             exact_surface_mm: verdict.exact_surface_mm,
+            witness: verdict.witness.map(Into::into),
             copy_named: false,
         });
     }
@@ -5556,8 +5581,9 @@ fn refine_finding_candidates<'a>(
                 stats.exact += 1;
                 None
             }
-            precise::ExactOutcome::Distance(distance) => {
+            precise::ExactOutcome::Distance(hit) => {
                 stats.exact += 1;
+                let distance = hit.distance_mm;
                 let clearance = (distance - finding.source_pad_mm - cand.pad_mm).max(0.0);
                 if cand.same_owner_branch_junction && distance <= JUNCTION_TOUCH_MAX_MM {
                     None
@@ -5569,6 +5595,7 @@ fn refine_finding_candidates<'a>(
                         measured: clearance,
                         accuracy: ACCURACY_EXACT_SURFACE,
                         exact_surface_mm: Some(distance),
+                        witness: hit.witness,
                     })
                 } else {
                     Some(Verdict {
@@ -8024,8 +8051,8 @@ mod tests {
             vec![finding(1, 100.0, vec![cand(3, "PANE", 0.0), cand(2, "WALL", 30.0)])],
         );
         let exact = exact_of(&[
-            (1, 3, precise::ExactOutcome::Distance(1_060.0)),
-            (1, 2, precise::ExactOutcome::Distance(40.0)),
+            (1, 3, precise::ExactOutcome::distance(1_060.0)),
+            (1, 2, precise::ExactOutcome::distance(40.0)),
         ]);
         let result = finalize(raw, Some(&exact));
         assert_eq!(result.violation_total, 1);
@@ -8054,13 +8081,13 @@ mod tests {
         insulated.source_pad_mm = 50.0;
         let kept = finalize(
             raw_of("hyd-001-2", vec![insulated.clone()]),
-            Some(&exact_of(&[(1, 3, precise::ExactOutcome::Distance(150.0))])),
+            Some(&exact_of(&[(1, 3, precise::ExactOutcome::distance(150.0))])),
         );
         assert_eq!(kept.violation_total, 1);
         assert!((kept.violations[0].measured_mm - 100.0).abs() < 1e-3);
         let cleared = finalize(
             raw_of("hyd-001-2", vec![insulated]),
-            Some(&exact_of(&[(1, 3, precise::ExactOutcome::Distance(150.5))])),
+            Some(&exact_of(&[(1, 3, precise::ExactOutcome::distance(150.5))])),
         );
         assert_eq!(cleared.violation_total, 0);
     }
@@ -8070,7 +8097,7 @@ mod tests {
         // layout-004 竖向净空：精确外表面距只用来剔除，保留的违规仍报 AABB 竖向实测。
         let kept = finalize(
             raw_of("layout-004", vec![finding(1, 300.0, vec![cand(3, "PANE", 120.0)])]),
-            Some(&exact_of(&[(1, 3, precise::ExactOutcome::Distance(150.0))])),
+            Some(&exact_of(&[(1, 3, precise::ExactOutcome::distance(150.0))])),
         );
         assert_eq!(kept.violation_total, 1);
         assert!((kept.violations[0].measured_mm - 120.0).abs() < 1e-3);
@@ -8110,7 +8137,7 @@ mod tests {
         assert_eq!(requests.len(), 1, "双向互检归并为单一无序候选对");
         assert!(capped.is_empty());
 
-        let exact = exact_of(&[(1, 2, precise::ExactOutcome::Distance(10.0))]);
+        let exact = exact_of(&[(1, 2, precise::ExactOutcome::distance(10.0))]);
         let result = finalize(raws.into_iter().next().unwrap(), Some(&exact));
         assert_eq!(result.violation_total, 1);
         assert_eq!(result.violations[0].accuracy, ACCURACY_EXACT_SURFACE);
@@ -8268,7 +8295,7 @@ mod tests {
                 precise::Side::of(RefU64(1), "TEE"),
                 precise::Side::of(RefU64(2), "TUBE"),
             ),
-            precise::ExactOutcome::Distance(30.0),
+            precise::ExactOutcome::distance(30.0),
         )]
         .into_iter()
         .collect();
@@ -8280,7 +8307,7 @@ mod tests {
                 precise::Side::of(RefU64(1), "TEE"),
                 precise::Side::of(RefU64(2), "TUBE"),
             ),
-            precise::ExactOutcome::Distance(0.0),
+            precise::ExactOutcome::distance(0.0),
         )]
         .into_iter()
         .collect();
@@ -8308,7 +8335,7 @@ mod tests {
 
         let mut map = exact_of(&[
             (2, 11, precise::ExactOutcome::Beyond(101.0)),
-            (1, 10, precise::ExactOutcome::Distance(55.0)),
+            (1, 10, precise::ExactOutcome::distance(55.0)),
         ]);
         for pair in capped {
             map.insert(pair, precise::ExactOutcome::Capped);
@@ -8995,5 +9022,52 @@ mod tests {
 
         assert!(!rules_need_negative_openings(&[rule19, rule39]));
         assert!(rules_need_negative_openings(&[rule_by_id("hvac-009")]));
+    }
+
+    #[test]
+    fn finalize_attaches_oriented_witness_points_and_omits_on_aabb() {
+        let aabb_raw = raw_of("layout-001", vec![finding(10, 100.0, vec![cand(2, "WALL", 40.0)])]);
+        let aabb_res = finalize(aabb_raw.clone(), None);
+        assert_eq!(aabb_res.violation_total, 1);
+        assert!(aabb_res.violations[0].witness.is_none());
+        let aabb_json = serde_json::to_value(&aabb_res.violations[0]).unwrap();
+        assert!(aabb_json.get("witness").is_none());
+
+        let side_small = precise::Side::of(RefU64(2), "WALL");
+        let side_large = precise::Side::of(RefU64(10), "TUBE");
+        let mut exact = precise::ExactMap::new();
+        exact.insert(
+            precise::canonical_pair(side_large, side_small),
+            precise::ExactOutcome::Distance(precise::ExactHit {
+                distance_mm: 42.0,
+                witness: Some(precise::ExactWitness {
+                    source_point: [200.0, 0.0, 0.0],
+                    target_point: [242.0, 0.0, 0.0],
+                    intersects: false,
+                    method: "closest-points",
+                }),
+            }),
+        );
+        let refined = finalize(aabb_raw, Some(&exact));
+        assert_eq!(refined.violation_total, 1);
+        let witness = refined.violations[0]
+            .witness
+            .expect("precise violation must include oriented witness");
+        assert_eq!(witness.source_point, [242.0, 0.0, 0.0]);
+        assert_eq!(witness.target_point, [200.0, 0.0, 0.0]);
+        assert!(!witness.intersects);
+        assert_eq!(witness.method, "closest-points");
+
+        // Non-surface-distance rule (layout-004 VerticalAbove) keeps accuracy="aabb" and must not
+        // attach a 3D closest-surface witness whose segment mismatches vertical measured_mm.
+        let vertical_raw = raw_of(
+            "layout-004",
+            vec![finding(10, 300.0, vec![cand(2, "FLOOR", 120.0)])],
+        );
+        let vertical_res = finalize(vertical_raw, Some(&exact));
+        assert_eq!(vertical_res.violation_total, 1);
+        assert_eq!(vertical_res.violations[0].accuracy, ACCURACY_AABB);
+        assert_eq!(vertical_res.violations[0].exact_surface_mm, Some(42.0));
+        assert!(vertical_res.violations[0].witness.is_none());
     }
 }
