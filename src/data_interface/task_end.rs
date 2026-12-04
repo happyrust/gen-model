@@ -63,6 +63,9 @@ pub enum RoomGenerationStamp {
 pub(crate) struct TaskDataOutcome {
     /// 一次成功的全量基线解析为合法空库（ADR-021「空基线凭据」）。
     pub confirmed_empty: bool,
+    /// 初始化入库时已经写下了这个库的层级索引（ADR-114 D3）：这一笔在推进数据水位之后写状态行，
+    /// 提交即可用。`None` = 没写，索引照旧由收尾之后的后台对账建。
+    pub tree_index: Option<super::tree_idx::IngestIndex>,
 }
 
 /// 一个 dbnum 任务收尾时要落的全部控制面事实。
@@ -276,7 +279,12 @@ pub(crate) fn render_task_end_tail(end: &TaskEnd) -> String {
                 end.target_sesno,
                 data.confirmed_empty,
             );
-            format!("{advance}\n{empty}\n")
+            let index = data
+                .tree_index
+                .as_ref()
+                .map(|index| format!("{}\n", super::tree_idx::render_ingest_state(end.dbnum, index)))
+                .unwrap_or_default();
+            format!("{advance}\n{empty}\n{index}")
         })
         .unwrap_or_default();
     let finished = super::write_state::render_mark_finished(end.dbnum);
@@ -597,6 +605,29 @@ mod tests {
         }
     }
 
+    /// 初始化入库时写了层级索引：状态行排在推进数据水位之后、写入标记之前；没写就没有这一句。
+    #[test]
+    fn the_initialization_tail_writes_the_ingested_index_state_after_the_watermark() {
+        let mut init_end = end();
+        init_end.data = Some(TaskDataOutcome {
+            confirmed_empty: false,
+            tree_index: Some(super::super::tree_idx::IngestIndex {
+                rows: 3,
+                elements: 3,
+                dangling: 1,
+            }),
+        });
+        let sql = render_task_end_tail(&init_end);
+        let applied = sql.find("applied_sesno = math::max(").expect("applied advance");
+        let state = sql.find("UPSERT tree_idx_state:").expect("index state");
+        let finished = sql.find("status = 'finished'").expect("marker closed");
+        assert!(applied < state && state < finished, "{sql}");
+        assert!(sql.contains("rows = 3") && sql.contains("dangling = 1"), "{sql}");
+
+        init_end.data = Some(TaskDataOutcome::default());
+        assert!(!render_task_end_tail(&init_end).contains("tree_idx_state"));
+    }
+
     #[test]
     fn single_quotes_in_the_target_time_cannot_escape_the_literal() {
         let mut end = end();
@@ -624,6 +655,7 @@ mod tests {
         let mut init_end = end();
         init_end.data = Some(TaskDataOutcome {
             confirmed_empty: false,
+            tree_index: None,
         });
         let sql = render_task_end_tail(&init_end);
         let applied = sql
@@ -681,6 +713,7 @@ mod tests {
         empty_end.model = None;
         empty_end.data = Some(TaskDataOutcome {
             confirmed_empty: true,
+            tree_index: None,
         });
         commit_task_end_on(&db, &empty_end).await.unwrap();
         let row: Option<Row> = db

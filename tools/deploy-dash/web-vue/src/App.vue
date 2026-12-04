@@ -69,13 +69,13 @@ onMounted(bootApp);
   <ServerConnectModal />
   <ShareSitesModal />
   <ImportSitesModal />
-  <TokenLoginModal />
   <CollabOpModal />
   <DbWriteModal />
   <ImportExcelModal />
   <CopyFromSiteModal />
   <ChangelogModal />
   <BinaryHexModal />
+  <TokenLoginModal />
   <ConfirmModal />
   <AppTooltip />
   <AppPopover />

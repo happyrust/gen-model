@@ -1,0 +1,455 @@
+//! 全栈版本与更新说明弹窗：展示监控部署面板（deploy-dash）及各个服务的版本演进与当前运行版本对比。
+#[cfg(feature = "gui")]
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+#[cfg(feature = "gui")]
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+#[cfg(feature = "gui")]
+use gpui_kit::*;
+
+#[cfg(feature = "gui")]
+use crate::app::DashApp;
+use crate::model::{StackSnapshot, Svc};
+#[cfg(feature = "gui")]
+use crate::ui::tokens::{Tokens, tnum};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompFilter {
+    All,
+    DeployDash,
+    Backend,
+    Stack,
+    Frontend,
+    PlantUi,
+    RsServer,
+}
+
+impl CompFilter {
+    pub const ALL: [CompFilter; 7] = [
+        CompFilter::All,
+        CompFilter::DeployDash,
+        CompFilter::Backend,
+        CompFilter::Stack,
+        CompFilter::Frontend,
+        CompFilter::PlantUi,
+        CompFilter::RsServer,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CompFilter::All => "全部组件",
+            CompFilter::DeployDash => "监控部署面板",
+            CompFilter::Backend => "后端 aios-database",
+            CompFilter::Stack => "部署入口 stack",
+            CompFilter::Frontend => "前端 plant3d-web",
+            CompFilter::PlantUi => "三维端 plant-ui",
+            CompFilter::RsServer => "中台 rs-server",
+        }
+    }
+}
+
+pub struct ChangelogSection {
+    pub comp: CompFilter,
+    pub comp_label: &'static str,
+    pub version: &'static str,
+    pub items: &'static [&'static str],
+}
+
+pub struct ChangelogRelease {
+    #[allow(dead_code)]
+    pub id: &'static str,
+    pub date: &'static str,
+    pub headline: &'static str,
+    pub tag: &'static str,
+    pub sections: &'static [ChangelogSection],
+}
+
+pub const LATEST_TARGETS: &[(CompFilter, &str, &str)] = &[
+    (CompFilter::DeployDash, "监控面板", "0.1.11"),
+    (CompFilter::Backend, "后端", "0.1.59"),
+    (CompFilter::Stack, "stack 入口", "0.5.2"),
+    (CompFilter::Frontend, "前端", "0.2.14"),
+    (CompFilter::PlantUi, "plant-ui", "0.1.20"),
+    (CompFilter::RsServer, "rs-server", "0.2.0"),
+];
+
+pub const RELEASES: &[ChangelogRelease] = &[
+    ChangelogRelease {
+        id: "2026-12-04-r19",
+        date: "2026-12-04",
+        headline: "tree_idx 层级索引入库直写与查询迁移（ADR-114），面板工程分组、db-hex 排查与 rs-server 转发测试上线",
+        tag: "20261204-0.1.59-r19",
+        sections: &[
+            ChangelogSection {
+                comp: CompFilter::DeployDash,
+                comp_label: "监控部署面板与代理 (deploy-dash / deploy-agent / web-vue)",
+                version: "0.1.11 (Web 0.3.3)",
+                items: &[
+                    "左侧站点树支持按工程分组并展示异地协同状态，新增「rs-server 转发测试」选择器（Web 端与桌面端同步支持）。",
+                    "新增「二进制 Hex 排查」弹窗（BinaryHexModal）与失败记录/当前文件切换排查，支持直连后端 /api/v1/db-hex/... 快照与本地文件对照。",
+                    "桌面端与网页端同步提供「更新说明 / 更新日志」汇总弹窗，集中展示监控面板与各服务的版本及变更明细。",
+                ],
+            },
+            ChangelogSection {
+                comp: CompFilter::Backend,
+                comp_label: "后端 (aios-database / gen-model)",
+                version: "0.1.59",
+                items: &[
+                    "完成层级索引 tree_idx 三步落地（ADR-114）：整库对账建表、随数据窗口增量维护、collect_pe_subtree_refnos 等 5 处层级查询迁移及入库直写同步，common.surql 对齐更新。",
+                    "合入空间净空 vertical_nouns、Z 轴重叠折抵与 beyond_max_distance 告警去重，优化批量级联删探针与网格几何清理性能。",
+                    "新增 /api/v1/db-hex/... 数据解析失败字节快照排查接口，完善 batch_failure_log、essential_data 与 increment_manager。",
+                ],
+            },
+            ChangelogSection {
+                comp: CompFilter::Stack,
+                comp_label: "一键部署入口与打包工具 (stack.ps1 / stack.sh)",
+                version: "0.5.2",
+                items: &[
+                    "加固 stack.ps1 与 stack-down.cmd 全停流程，补齐 down-all.tests.ps1 与必备数据测试并更新 INSTALL.zh.md。",
+                ],
+            },
+            ChangelogSection {
+                comp: CompFilter::Frontend,
+                comp_label: "前端 (plant3d-web)",
+                version: "0.2.14",
+                items: &[
+                    "沿用并对齐 plant3d-web v0.2.14（release/v0.2.14 @ 90f8ca296），与 aios-database 0.1.59 及 rs-server 0.2.0 配套打包。",
+                ],
+            },
+        ],
+    },
+    ChangelogRelease {
+        id: "2026-12-02-r15",
+        date: "2026-12-02",
+        headline: "名称口径接入提资读取清单跳过纯元数据（#135/#136），部署面板「按名称」筛选增强",
+        tag: "20261202-0.1.58-r15",
+        sections: &[
+            ChangelogSection {
+                comp: CompFilter::DeployDash,
+                comp_label: "监控部署面板与代理 (deploy-dash / web-vue)",
+                version: "0.1.10 (Web 0.3.2)",
+                items: &[
+                    "「增量任务 → 按名称」新增规则口径提示，实时展示后端提资读取清单状态或仅跳过时间戳提示。",
+                    "「增量任务 → 按名称」新增本页关键字过滤框、仅换号快捷开关与当前页匹配计数。",
+                ],
+            },
+            ChangelogSection {
+                comp: CompFilter::Backend,
+                comp_label: "后端 (aios-database / gen-model)",
+                version: "0.1.58",
+                items: &[
+                    "接入 rs-server 提资读取清单（PureMetadata::manifest()，#136）：纯元数据属性改动在 name_diff 中判为未修改。",
+                    "对齐纯 Rust CSG 内核（manifold-rust，ADR-113）与主线最新几何修复，无外置 C++ / libclang 依赖。",
+                ],
+            },
+        ],
+    },
+    ChangelogRelease {
+        id: "2026-11-30-r12",
+        date: "2026-11-30",
+        headline: "Ubuntu 24.04 原生离线部署包落定、Linux 面板代理上线与全栈版本号统一升级",
+        tag: "20261130-0.1.57-r12",
+        sections: &[
+            ChangelogSection {
+                comp: CompFilter::DeployDash,
+                comp_label: "监控部署面板与代理 (deploy-dash / web-vue)",
+                version: "0.1.9 (Web 0.3.1)",
+                items: &[
+                    "新增全栈「更新日志」汇总弹窗（顶栏与页脚双入口），集中展示各子系统版本演进与实时版本对比。",
+                    "完成 deploy-dash-agent 的 Linux 原生支持（winsys_unix）与文件锁单实例互斥。",
+                ],
+            },
+            ChangelogSection {
+                comp: CompFilter::Backend,
+                comp_label: "后端 (aios-database / gen-model)",
+                version: "0.1.57",
+                items: &[
+                    "合入 Bevy 0.20 / glam 0.33 升级主线与 release/0.1.56-r11 发布线全部能力，打通 Ubuntu 24.04 原生编译。",
+                    "打通 AvevaMarineSample 必备数据 13 库启动自动入库、215 间房常驻空间模型就绪及三维校审全流程接口。",
+                ],
+            },
+            ChangelogSection {
+                comp: CompFilter::Stack,
+                comp_label: "一键部署入口与打包工具 (stack.ps1 / stack.sh)",
+                version: "0.5.1",
+                items: &[
+                    "新增纯 Bash 版 Ubuntu 部署入口 stack.sh 与 pack-release.sh，退出码与状态文件严格对齐 stack.ps1。",
+                ],
+            },
+            ChangelogSection {
+                comp: CompFilter::Frontend,
+                comp_label: "前端 (plant3d-web)",
+                version: "0.2.13",
+                items: &[
+                    "三维校审与异地协同批注/附件界面对齐新版后端，支持离线包内嵌版本清单 /version.json。",
+                ],
+            },
+            ChangelogSection {
+                comp: CompFilter::PlantUi,
+                comp_label: "三维端 (plant-ui)",
+                version: "0.1.20",
+                items: &[
+                    "同步接入新版增量更新模型记录批量接口与空间查询优化，提升大模型首屏与增量刷新响应速度。",
+                ],
+            },
+            ChangelogSection {
+                comp: CompFilter::RsServer,
+                comp_label: "中台服务 (rs-server)",
+                version: "0.2.0",
+                items: &[
+                    "升级校审工作流、异地协同同步接口及权限配置模板，配套部署脚本默认端口与健康检查接口。",
+                ],
+            },
+        ],
+    },
+];
+
+/// 按组件筛选版本发布记录；`CompFilter::All` 返回全部。
+pub fn filter_releases(filter: CompFilter) -> Vec<(&'static ChangelogRelease, Vec<&'static ChangelogSection>)> {
+    RELEASES
+        .iter()
+        .filter_map(|rel| {
+            let secs: Vec<&'static ChangelogSection> = rel
+                .sections
+                .iter()
+                .filter(|sec| filter == CompFilter::All || sec.comp == filter)
+                .collect();
+            if secs.is_empty() { None } else { Some((rel, secs)) }
+        })
+        .collect()
+}
+
+/// 从服务版本字符串中提取 `x.y.z[-suffix]` 语义版本号（对齐 `web-vue` `cleanVer`）。
+pub fn clean_ver(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    for i in 0..bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            continue;
+        }
+        let mut j = i;
+        let mut dots = 0u8;
+        while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+            if bytes[j] == b'.' {
+                dots += 1;
+            }
+            j += 1;
+        }
+        if dots >= 2 {
+            while j < bytes.len() && (bytes[j] == b'-' || bytes[j].is_ascii_alphanumeric() || bytes[j] == b'.') {
+                j += 1;
+            }
+            let cand = raw[i..j].trim_end_matches('.');
+            let core = cand.split('-').next().unwrap_or(cand);
+            let parts: Vec<&str> = core.split('.').collect();
+            if parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
+                return cand.to_string();
+            }
+        }
+    }
+    raw.trim().to_string()
+}
+
+/// 从实时快照提取某组件的展示版本号（对齐 `web-vue` `extractLiveBadges`）。
+pub fn extract_current_version(snap: Option<&StackSnapshot>, comp: CompFilter) -> String {
+    match comp {
+        CompFilter::DeployDash => env!("CARGO_PKG_VERSION").to_string(),
+        CompFilter::Stack => snap.map(|s| clean_ver(&s.stack_version)).filter(|v| !v.is_empty()).unwrap_or_else(|| "—".to_string()),
+        CompFilter::Backend => {
+            let from_svc = snap.and_then(|s| s.svc(Svc::Backend)).map(|sv| clean_ver(&sv.version)).filter(|v| !v.is_empty());
+            let from_note = snap.map(|s| clean_ver(&s.backend_exe_note)).filter(|v| !v.is_empty());
+            from_svc.or(from_note).unwrap_or_else(|| "—".to_string())
+        }
+        CompFilter::Frontend => snap.and_then(|s| s.svc(Svc::Frontend)).map(|sv| clean_ver(&sv.version)).filter(|v| !v.is_empty()).unwrap_or_else(|| "—".to_string()),
+        CompFilter::RsServer => match snap.and_then(|s| s.svc(Svc::RsServer)) {
+            Some(sv) if !sv.enabled => "未启用".to_string(),
+            Some(sv) => {
+                let v = clean_ver(&sv.version);
+                if v.is_empty() { "—".to_string() } else { v }
+            }
+            None => "—".to_string(),
+        },
+        CompFilter::PlantUi => if snap.is_some() { "随包内嵌".to_string() } else { "—".to_string() },
+        CompFilter::All => "—".to_string(),
+    }
+}
+
+#[cfg(feature = "gui")]
+pub struct ChangelogView {
+    app: WeakEntity<DashApp>,
+    filter: CompFilter,
+    _sub: Subscription,
+}
+
+#[cfg(feature = "gui")]
+impl ChangelogView {
+    pub fn new(app: &Entity<DashApp>, cx: &mut Context<Self>) -> Self {
+        let sub = cx.observe(app, |_, _, cx| cx.notify());
+        Self { app: app.downgrade(), filter: CompFilter::All, _sub: sub }
+    }
+
+    fn current_version(app: &DashApp, comp: CompFilter) -> String {
+        extract_current_version(app.st.snapshot.as_ref(), comp)
+    }
+}
+
+#[cfg(feature = "gui")]
+impl Render for ChangelogView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(app) = self.app.upgrade() else { return div().into_any_element() };
+        let t = Tokens::new(cx);
+        let app_ref = app.read(cx);
+        let active = self.filter;
+
+        let badges = h_flex().flex_wrap().gap_2().children(LATEST_TARGETS.iter().map(|&(comp, label, latest)| {
+            let cur = Self::current_version(app_ref, comp);
+            let matched = cur != "—" && cur.starts_with(latest);
+            v_flex()
+                .px_2p5()
+                .py_1p5()
+                .rounded(t.radius)
+                .border_1()
+                .border_color(if matched { t.ok } else { t.line })
+                .bg(t.soft)
+                .min_w(px(100.))
+                .child(div().text_xs().text_color(t.muted).child(label))
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).font_features(tnum()).child(cur))
+                .child(div().text_xs().text_color(t.muted).font_features(tnum()).child(format!("最新 {latest}")))
+        }));
+
+        let tabs = h_flex().flex_wrap().gap_1p5().children(CompFilter::ALL.iter().enumerate().map(|(idx, &c)| {
+            let b = Button::new(("cl-tab", idx)).small().label(c.label());
+            let b = if active == c { b.primary() } else { b.outline() };
+            b.on_click(cx.listener(move |this, _, _, cx| {
+                this.filter = c;
+                cx.notify();
+            }))
+        }));
+
+        let entries = filter_releases(active);
+        let list = v_flex().id("changelog-body").w_full().max_h(px(460.)).overflow_y_scroll().gap_3().pr_1().children(entries.into_iter().map(|(rel, secs)| {
+            v_flex()
+                .w_full()
+                .gap_2()
+                .p_3()
+                .rounded(t.radius)
+                .border_1()
+                .border_color(t.line)
+                .bg(t.page)
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_start()
+                        .gap_2()
+                        .pb_2()
+                        .border_b_1()
+                        .border_color(t.line)
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(rel.headline))
+                                .child(div().text_xs().text_color(t.muted).font_features(tnum()).child(rel.date)),
+                        )
+                        .child(div().px_2().py_0p5().rounded(t.radius).bg(t.soft).text_xs().font_features(tnum()).child(rel.tag)),
+                )
+                .children(secs.into_iter().map(|sec| {
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(t.ink2).child(sec.comp_label))
+                                .child(div().text_xs().font_features(tnum()).text_color(t.muted).child(sec.version)),
+                        )
+                        .children(sec.items.iter().map(|item| {
+                            div().text_xs().text_color(t.ink).pl_2().child(format!("• {item}"))
+                        }))
+                }))
+        }));
+
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(badges)
+            .child(tabs)
+            .child(list)
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_releases_keeps_matching_components_only() {
+        let all = filter_releases(CompFilter::All);
+        assert_eq!(all.len(), RELEASES.len());
+
+        let dash = filter_releases(CompFilter::DeployDash);
+        assert!(!dash.is_empty());
+        assert!(dash.iter().all(|(_, secs)| secs.iter().all(|s| s.comp == CompFilter::DeployDash)));
+
+        let rs = filter_releases(CompFilter::RsServer);
+        assert!(!rs.is_empty());
+        assert!(rs.iter().all(|(_, secs)| secs.iter().all(|s| s.comp == CompFilter::RsServer)));
+    }
+
+    #[test]
+    fn latest_targets_cover_every_component_with_current_versions() {
+        assert_eq!(LATEST_TARGETS.len(), 6);
+        let by_comp: std::collections::HashMap<_, _> = LATEST_TARGETS.iter().map(|(c, _, v)| (*c as u8, *v)).collect();
+        assert_eq!(by_comp.get(&(CompFilter::DeployDash as u8)), Some(&env!("CARGO_PKG_VERSION")));
+        assert_eq!(by_comp.get(&(CompFilter::Backend as u8)), Some(&"0.1.59"));
+        assert_eq!(by_comp.get(&(CompFilter::Stack as u8)), Some(&"0.5.2"));
+    }
+
+    #[test]
+    fn clean_ver_and_extract_current_version_handle_prefixed_and_stopped_services() {
+        assert_eq!(clean_ver("plant3d-web 0.2.14（nginx）"), "0.2.14");
+        assert_eq!(clean_ver("rs-server 0.2.0"), "0.2.0");
+        assert_eq!(clean_ver("0.1.59+g72182e2c"), "0.1.59");
+        assert_eq!(clean_ver("0.2.12-r7"), "0.2.12-r7");
+
+        use crate::data::StackDriver as _;
+        let (tx, rx) = async_channel::unbounded();
+        let mut driver = crate::data::mock::MockDriver::new(crate::data::mock::MockOptions {
+            start: crate::data::Fixture::RunningHealthy,
+            ports: [8009, 8022, 9098, 3100],
+            root: String::new(),
+        });
+        driver.start(tx);
+        let mut snap = loop {
+            match rx.recv_blocking().expect("mock event") {
+                crate::events::UiEvent::Snapshot(s) => break s,
+                _ => continue,
+            }
+        };
+        driver.shutdown(false);
+        snap.stack_version = "0.5.2".to_string();
+        snap.backend_exe_note = "aios-database 0.1.59".to_string();
+        for sv in &mut snap.services {
+            match sv.svc {
+                Svc::Backend => sv.version.clear(),
+                Svc::Frontend => sv.version = "plant3d-web 0.2.14（nginx）".to_string(),
+                Svc::RsServer => {
+                    sv.enabled = false;
+                    sv.version.clear();
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(extract_current_version(Some(&snap), CompFilter::Stack), "0.5.2");
+        assert_eq!(extract_current_version(Some(&snap), CompFilter::Backend), "0.1.59");
+        assert_eq!(extract_current_version(Some(&snap), CompFilter::Frontend), "0.2.14");
+        assert_eq!(extract_current_version(Some(&snap), CompFilter::RsServer), "未启用");
+
+        if let Some(rs) = snap.services.iter_mut().find(|s| s.svc == Svc::RsServer) {
+            rs.enabled = true;
+            rs.version = "rs-server 0.2.0".to_string();
+        }
+        assert_eq!(extract_current_version(Some(&snap), CompFilter::RsServer), "0.2.0");
+    }
+}

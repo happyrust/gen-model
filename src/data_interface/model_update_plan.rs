@@ -798,7 +798,18 @@ async fn panels_under_rooms(
     use surrealdb::sql::Thing;
 
     let mut panels = Vec::new();
-    for chunk in rooms.chunks(200) {
+    let mut by_scan = Vec::new();
+    if rooms.len() <= INDEX_PANEL_ROOMS {
+        for room in rooms {
+            match panels_under_room_by_index(db, *room).await {
+                Some(found) => panels.extend(found),
+                None => by_scan.push(*room),
+            }
+        }
+    } else {
+        by_scan.extend_from_slice(rooms);
+    }
+    for chunk in by_scan.chunks(200) {
         let keys = chunk
             .iter()
             .map(RefnoEnum::to_pe_key)
@@ -816,6 +827,35 @@ async fn panels_under_rooms(
         }
     }
     Ok(panels)
+}
+
+/// 改名的房间不多时逐个走层级索引：一个房间是一段主键区间。房间多了，一句 `pe` 扫描比逐个问索引省。
+const INDEX_PANEL_ROOMS: usize = 32;
+
+/// 一个房间名下子 + 孙两层的 PANE，走层级索引。索引不能用、或者索引里没有这个房间时回 `None`。
+async fn panels_under_room_by_index(db: &Surreal<Any>, room: RefnoEnum) -> Option<Vec<RefnoEnum>> {
+    if !(room.is_valid() && room.is_latest()) {
+        return None;
+    }
+    let root = room.refno();
+    let rows = match crate::data_interface::tree_idx::subtree_rows_on(db, root, Some(&["PANE"])).await {
+        Ok(rows) => rows?,
+        Err(error) => {
+            log::warn!("[tree_idx] 按索引取房间 {room} 的 PANE 出错，改扫 pe: {error:#}");
+            return None;
+        }
+    };
+    let segment = root.0 as i64;
+    Some(
+        rows.into_iter()
+            .filter(|(key, ..)| {
+                key.iter()
+                    .position(|at| *at == segment)
+                    .is_some_and(|at| (1..=2).contains(&(key.len() - 1 - at)))
+            })
+            .map(|(_, panel, _)| RefnoEnum::from(panel))
+            .collect(),
+    )
 }
 
 fn merge_structural_panel_enumeration(
@@ -2975,5 +3015,105 @@ mod tests {
             ],
             "DCHC 1/2/4 三类变更的重生成范围必须逐位相同: {scopes:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn panels_under_rooms_matches_between_index_and_fallback() {
+        let db = core3d_mem_db().await;
+        let dbnum = 7997u32;
+        let at = |extent: u32, ref1: u32| {
+            RefnoEnum::from(aios_core::RefU64::from_two_nums(
+                dbnum | (extent << 13),
+                ref1,
+            ))
+        };
+        let world = at(1, 0);
+        let room = at(2, 10);
+        let pane_d1 = at(2, 11);
+        let cwall = at(2, 12);
+        let pane_d2 = at(2, 13);
+        let sbfr = at(2, 14);
+        let pane_d3 = at(2, 15);
+        let box_d1 = at(2, 16);
+        let pane_deleted = at(2, 17);
+
+        db.query(format!(
+            "
+            DEFINE TABLE tree_idx SCHEMALESS;
+            DEFINE TABLE tree_idx_state SCHEMALESS;
+            DEFINE TABLE dbnum_watermark SCHEMALESS;
+            DEFINE TABLE dbnum_write_state SCHEMALESS;
+            UPSERT dbnum_watermark:{dbnum} SET dbnum = {dbnum}, db_type = 'DESI', applied_sesno = 5, sesno = 5;
+            CREATE {} SET dbnum = {dbnum}, noun = 'WORL', owner = NONE, deleted = false;
+            CREATE {} SET dbnum = {dbnum}, noun = 'FRMW', owner = {}, deleted = false;
+            CREATE {} SET dbnum = {dbnum}, noun = 'PANE', owner = {}, deleted = false;
+            CREATE {} SET dbnum = {dbnum}, noun = 'CWALL', owner = {}, deleted = false;
+            CREATE {} SET dbnum = {dbnum}, noun = 'PANE', owner = {}, deleted = false;
+            CREATE {} SET dbnum = {dbnum}, noun = 'SBFR', owner = {}, deleted = false;
+            CREATE {} SET dbnum = {dbnum}, noun = 'PANE', owner = {}, deleted = false;
+            CREATE {} SET dbnum = {dbnum}, noun = 'BOX', owner = {}, deleted = false;
+            CREATE {} SET dbnum = {dbnum}, noun = 'PANE', owner = {}, deleted = true;
+            ",
+            world.to_pe_key(),
+            room.to_pe_key(),
+            world.to_pe_key(),
+            pane_d1.to_pe_key(),
+            room.to_pe_key(),
+            cwall.to_pe_key(),
+            room.to_pe_key(),
+            pane_d2.to_pe_key(),
+            cwall.to_pe_key(),
+            sbfr.to_pe_key(),
+            cwall.to_pe_key(),
+            pane_d3.to_pe_key(),
+            sbfr.to_pe_key(),
+            box_d1.to_pe_key(),
+            room.to_pe_key(),
+            pane_deleted.to_pe_key(),
+            room.to_pe_key(),
+        ))
+        .await
+        .expect("seed room panels")
+        .check()
+        .expect("seed room panels check");
+
+        let fallback: HashSet<RefnoEnum> = panels_under_rooms(&db, &[room])
+            .await
+            .expect("fallback panels")
+            .into_iter()
+            .collect();
+        assert_eq!(fallback, HashSet::from([pane_d1, pane_d2]));
+
+        crate::data_interface::tree_idx::reconcile_dbnum_on(&db, dbnum)
+            .await
+            .expect("reconcile");
+        assert!(
+            crate::data_interface::tree_idx::ready_on(&db, dbnum)
+                .await
+                .expect("ready")
+        );
+
+        let indexed: HashSet<RefnoEnum> = panels_under_rooms(&db, &[room])
+            .await
+            .expect("indexed panels")
+            .into_iter()
+            .collect();
+        assert_eq!(indexed, fallback);
+
+        // 断掉 depth-2 PANE 在 pe 上的 owner，证明走的是 tree_idx 而不是 pe 扫描。
+        db.query(format!(
+            "UPDATE {} SET owner = pe:0_0;",
+            pane_d2.to_pe_key()
+        ))
+        .await
+        .expect("break pe owner")
+        .check()
+        .expect("break pe owner check");
+        let still_via_index: HashSet<RefnoEnum> = panels_under_rooms(&db, &[room])
+            .await
+            .expect("panels via index")
+            .into_iter()
+            .collect();
+        assert_eq!(still_via_index, fallback);
     }
 }

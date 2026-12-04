@@ -30,7 +30,7 @@ const right = computed(() => {
     <span id="foot-left">{{ left }}</span>
     <span class="foot-end">
       <span id="foot-right">{{ right }}</span>
-      <button id="btn-foot-changelog" type="button" class="link-btn foot-cl-btn" data-tip="查看全栈各组件版本与更新日志汇总" @click="ui.showModal('changelog-modal', '#changelog-search')">更新日志</button>
+      <button id="btn-foot-changelog" type="button" class="link-btn foot-cl-btn" data-tip="查看帮助、全栈各组件版本与更新日志汇总" @click="ui.showModal('changelog-modal', '#changelog-search')">帮助 / 更新日志</button>
     </span>
   </footer>
 </template>

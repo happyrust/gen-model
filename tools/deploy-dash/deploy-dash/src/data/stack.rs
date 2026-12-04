@@ -1926,6 +1926,7 @@ fn running_task_ids(rows: &[Json]) -> Vec<String> {
 
 /// 近 24 小时的失败。`error-log` 连 `batch_park` 和 `queue_stall` 一起给：`batch_park` 跟在某次失败后面，不另算一次；
 /// `queue_stall` 算一次，原因前标「队列停滞」。库停没停自动重跑看那次失败自己的 `park_cause`。没有 `event` 的老记录照算。
+/// 失败带上记录的 `id`（Hex 排查按它打开那一条）；队列停滞不是哪一次解析失败，不带。
 fn failure_rows(records: &[Json], now: SystemTime) -> Vec<FailureRow> {
     let day = Duration::from_secs(24 * 3600);
     records
@@ -1954,6 +1955,7 @@ fn failure_rows(records: &[Json], now: SystemTime) -> Vec<FailureRow> {
                 at: parse_backend_time(r, &["at", "timestamp", "time"]).unwrap_or(now),
                 dbnum: r.get("dbnum").u64().unwrap_or(0) as u32,
                 message,
+                id: if stall { None } else { r.get("id").str().filter(|s| !s.is_empty()).map(str::to_string) },
             }
         })
         .filter(|r| now.duration_since(r.at).unwrap_or_default() < day)
@@ -2838,6 +2840,25 @@ mod tests {
         assert_eq!(
             rows.iter().map(|r| r.message.as_str()).collect::<Vec<_>>(),
             vec!["队列停滞：worker 卡住", "队列停滞超过 10 分钟", "队列停滞：看门狗", "根失败"]
+        );
+    }
+
+    #[test]
+    fn failure_rows_carry_the_record_id_and_queue_stall_rows_do_not() {
+        let j = Json::parse(
+            r#"{"records":[
+                {"event":"queue_stall","at":"2026-11-20T16:30:00+08:00","dbnum":30999,"message":"worker 卡住","id":"qs-1"},
+                {"event":"batch_failure","at":"2026-11-20T16:19:34+08:00","dbnum":5100,"reason":"extent 1 page 47 is page type 4294967295","id":"bf-20261120T161934.123-5100-1"},
+                {"event":"batch_failure","at":"2026-11-20T16:10:00+08:00","dbnum":8000,"reason":"根失败","id":""},
+                {"at":"2026-11-20T16:00:00+08:00","dbnum":7334,"error":"老记录没有 id"}
+            ]}"#,
+        )
+        .unwrap();
+        let now = parse_backend_time(&Json::parse(r#"{"at":"2026-11-20T17:00:00+08:00"}"#).unwrap(), &["at"]).unwrap();
+        let rows = failure_rows(j.get("records").arr(), now);
+        assert_eq!(
+            rows.iter().map(|r| (r.dbnum, r.id.as_deref())).collect::<Vec<_>>(),
+            vec![(30999, None), (5100, Some("bf-20261120T161934.123-5100-1")), (8000, None), (7334, None)]
         );
     }
 

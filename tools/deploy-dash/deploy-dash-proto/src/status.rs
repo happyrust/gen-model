@@ -532,6 +532,9 @@ pub struct FailureRow {
     pub at: Option<String>,
     pub dbnum: u32,
     pub message: String,
+    /// 后端失败记录的 `id`，`GET /v1/db-hex?failure_id=` 按它打开那一条。老后端的记录和队列停滞没有，不发。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

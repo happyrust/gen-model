@@ -204,6 +204,7 @@ SELECT VALUE target FROM [tree_idx:[7997, a], tree_idx:[7997, a, b], …];
    - 为什么这样做：新增、删除、移动、换类型是同一条路，不用改元素的写入口；按库的状态重算，重放多少遍结果一样。
    - 代价见下面「真实数据上的验证」。每次数据窗口要把这个库的 `pe` 行和索引行各读一遍，开销跟着库的大小走，不跟着窗口的大小走。有变化时，从第一笔写到写回状态行这一段索引不可用，读的人走老路，结果不错。
    - 数据窗口之后紧跟着的模型重生成用不上索引：那时对账还没做完。要让这条路也用上，得做 5.2 那张表（随元素事务增量维护），留作第二步。
+   - 2026-12-03 补：整库初始化改成入库时直接写索引，对账留作兜底，见第 15 节。
 2. **只给设计库（DESI）建。** 目录库的元素会被别的库的依赖闭包带进来、版本前移（读代码，`element_batch` 模块文档），不经过目录库自己的水位，「对到哪个水位」这个判据对它不成立。Q3 原来建议的「所有入库的 `pe` 行都建」先不做。
 3. **WORL 不占一段（照 Q1），和它并排的元素靠顶层元素的属主分开。** 这一条来回过一次。在真实数据上对拍时发现：7997、1112、8000 里各有一到三个库元数据元素（MNUM、DBMETA 及其下的 DBMDAT），属主是 `pe:0_0`，和 WORL 并排（实测）。WORL 不占一段的话，它们和 WORL 的成员在键上分不开，按 `[dbnum, NONE]..=[dbnum]` 取「WORL 的子树」比沿边走多出这几个（7997 多 3 个，实测）。当时为了避开这一点改成了 WORL 也占一段。2026-12-02 用户定：WORL 不需要占一段。现在的做法：
    - 键照 Q1。路径是 `[dbnum]` 加上从顶到自己的属主链，库里没有的属主不占一段，顶上的 WORL 也不占一段，它自己的键是 `[dbnum]`。并排的元数据元素自己是顶，键是 `[dbnum, 自己]`。`[dbnum, NONE]..=[dbnum]` 是整个库。库里没有 WORL 行时，它的成员的键不变。
@@ -215,7 +216,7 @@ SELECT VALUE target FROM [tree_idx:[7997, a], tree_idx:[7997, a, b], …];
 
 - 每个库的 WORL 在 `pe` 里有一行，全库 32 行（实测）。方案初稿写的「库里不存 WORL 行」是错的，已改。
 - 库函数里拼区间只有 `type::thing('tree_idx', array::append($p, NONE)..=$p)` 走得通。`type::range` 在这个版本上只收一个参数，`tree_idx:$a..=$b` 解析不了，`WHERE id >= … AND id <= …` 是整表扫而且取不到行（实测）。
-- 闭包里看不到外面的变量（实测），所以「键逐级截短点查祖先」没有做成库函数，祖先照旧用 `fn::anc_u64`。
+- 闭包里看不到外面的变量（实测），所以「键逐级截短点查祖先」没有做成库函数，祖先照旧用 `fn::anc_u64`。后来补了按 `target` 反查键的 `fn::ancestor_path` / `fn::ancestors_u64`（`tree_idx_target` 索引），后端另有 `tree_idx::indexed_ancestors_on`（第 15 节）；模型行的 `anc` 仍用 `fn::anc_u64` 的口径。
 - 1112 也是设计库（水位行的 `db_type`，实测），不是目录库。工程里 46 个库，设计库只有 7997、1112、8000 三个（实测）。
 - **一句话读回来的结果超过 16 MiB，库连接直接断开。** 实测：一句读回 7997 的 170,085 行索引行，报 `receiving from an empty and closed channel`；138,087 行的 1112 过得去。所以读 `pe` 行、读索引行、按索引取大子树都按主键分页，下一页从上一页最后一个键接着读。`LIMIT … START …` 不能用：START 跳过的行照样要取一遍，17 万行分 9 页读 8.6 秒，按主键接着读 1.6 秒（实测）。
 - 读一个库的 `pe` 行因此按主键一段一段读：每个 extent 一个 `word0`，一段是 `pe:{word0}_0..{word0}_9999999999`。一个库有哪些 `word0`，按 extent 序号从小到大数各段的行数来找，数到的加起来等于按 `dbnum` 列数出来的行数就停；对不上的库不建索引。按 `GROUP BY` 现算有哪些 `word0` 要 2.9 秒（实测），没用。
@@ -315,5 +316,52 @@ SELECT VALUE target FROM [tree_idx:[7997, a], tree_idx:[7997, a, b], …];
 这一步没做的：
 
 - 同一个任务里数据窗口之后紧跟着的模型重生成仍然不用索引。读的人见到任务在写就不用，数据面写完、模型面还在写的那一段也算在内。
-- 初始化之后的第一次建索引仍是后台整库对账。
+- 初始化之后的第一次建索引仍是后台整库对账。2026-12-03 改成入库时直接写，见第 15 节。
 - 有属主行缺失的元素的库不随手维护，每窗整库对账。要让这种库也随手维护，得在状态行里记下缺的是哪几个属主，窗口新增的元素撞上其中一个时才整库对账。
+
+## 15. 入库时直接写索引，更多层级查询先走索引（2026-12-03）
+
+用户 2026-12-03 定的两件事：除了模型行上的 `anc` 保持不变，其余层级查询尽量都走 `tree_idx`；解析保存数据时就把路径算好写进库，不再等后台对账补建。ADR-114 的 D3 随之改写，新增 D10。
+
+### 15.1 入库时直接写
+
+1. **只攒不算。** 解析器按 refno 的键序分块流出元素，不是先父后子，写到子元素时属主可能还没解析，所以流的时候只把每个元素的 `refno / owner / noun` 攒下来（`baseline_ingest::stream_frozen_into_on` → `StreamedBaseline.hierarchy`）。只对设计库、开关开着、不是读透形态时攒。
+2. **母库补缺时叶子优先。** 叶子缺号要把母库整库再流一遍时，母库的元素接在叶子后面，按 refno 去重、先到的算数（`dbnum_initialize::first_wins`），与 `Fresh`（`INSERT IGNORE`，已有行赢）落库的结果一致。单测 `the_leaf_wins_when_the_parent_fills_the_same_refno` 钉着。
+3. **流完一次算、同一条 lane 写。** `dbnum_initialize::send_tree_index` 调 `tree_idx::render_ingest`：先删这个库已有的全部索引行，再按键序每 1000 行一笔。送之前等这个库正在跑的那一遍对账收手（`wait_for_reconcile`）；开工时已落 `writing` 标记，之后起的对账会跳过。和批准时的写法差一处：批准时写的是「写入期间拿着对账锁」，实现成「送之前等正在跑的那一遍收手」，理由就是 `writing` 标记已经挡住了之后的对账。
+4. **状态行在收尾那一笔里写。** `task_end::render_task_end_tail` 在推进数据水位的那一句之后接 `tree_idx::render_ingest_state`，`dangling` 照实写（有属主行缺失的元素时，数据窗口不随手维护，见第 14 节第 4 条）。lane 写失败清库、核对不过、进程死掉重来，这几种都走不到收尾，没有状态行，半套索引不会被当成能用。
+5. **不能建的库交回对账。** 判据与对账相同：有元素的 refno 不属于这个库、属主在别的库里、不止一个 WORL。这时一行都不写，只打一行日志，收尾之后由后台对账处理。
+6. **开关。** 环境变量 `AIOS_TREE_IDX_INGEST=0` 关掉，回到初始化之后由后台对账建索引。缺省开，进程启动后读一次。
+
+### 15.2 更多层级查询先走索引
+
+都是「先问索引，答不了照旧走原来的写法」，门槛与第 13 节相同（全部设计库对齐、没有任务在写、读的前后索引没动过）。
+
+| 位置 | 改法 |
+| --- | --- |
+| `tree_idx::indexed_ancestors_on`（新增） | 按 `target` 点查键，再按键的各级前缀点读，回「自己在前、顶在后」的链，各带 noun；没有跳数上限 |
+| `db_tree::db_tree_ancestors_on` | 库里那一段用索引，顶上的 WORL、库里没有的属主照旧沿 `pe.owner` 补，输出不变 |
+| `fast_model::query::get_generic_type` | 祖先类型先走索引，不再受 `fn::ancestor` 9 跳限制（用户认可的口径修正） |
+| `cata_model::query_ngmr_owner` | 祖先链先走索引，`TYPE / TYPEX` 过滤不变；staging 窗口里照旧交给 aios_core |
+| `model_update_plan::panels_under_rooms` | 房间不超过 32 个时逐个取子树里的 PANE，按键长留子、孙两层；否则照旧扫 `pe` |
+| 库函数 `fn::find_deep_children_types` | 子树取自 `fn::subtree`（自己判门槛，不能用时沿 `pe_owner` 走 12 跳） |
+
+批准的范围里有几处看过之后没改，理由记在 ADR-114 D10：`prim_model` 的 LOOPTS / POLOOP（靠成员序拼环）、`equip_model::child_aabbs_raw_expr` 与 hd 版房间面板（一句 SQL 覆盖全部根，逐根问索引更慢；后者在 staging 窗口里跑）、`helper` 根数超过 8 的那一批（D8，多是墓碑行）、房间相关的库函数（只走一到两跳，改走 `fn::subtree` 每次多读一遍状态，反而更慢）、`gen_model.rs` 里结果没人用的 `query_multi_children_refnos`（可能在给 aios_core 的缓存预热，没删）。
+
+### 15.3 验证
+
+- 编译矩阵（2026-12-04）：`cargo check`、`cargo check --features project_hd`、`cargo check --features project_hh` 全部通过（exit 0）。
+- 单测矩阵（2026-12-04，全部 `--test-threads=1`）：
+  - `data_interface::tree_idx`（33 passed）、`window_landing`（10 passed）、`helper`（21 passed，6 ignored）、`generation_root`（32 passed，2 ignored）、`write_state`（9 passed）、`dbnum_initialize`（12 passed）、`task_end`（21 passed）、`db_tree`（4 passed）、`model_update_plan`（32 passed，5 ignored）、`fast_model::query`（1 passed）、`fast_model::cata_model`（10 passed，1 ignored）、`versioned_db::baseline`（含 `baseline_ingest`，23 passed，2 ignored）、`data_interface::embedded_surql`（默认与 `--features project_hd` 各 10 passed）。合计默认特性 218 通过、0 失败。
+  - 新增覆盖：`failed_mismatched_or_interrupted_initialization_never_becomes_ready`（通道失败清库、核对 `elements != pe_count` 不写状态行、中途中断未收尾三种情形均不就绪）；`db_tree_ancestors_on_matches_between_index_and_fallback`、`panels_under_rooms_matches_between_index_and_fallback`、`indexed_ancestor_types_matches_fallback_and_handles_deep_chains`（含 11 层深链不被 9 跳截断）、`filter_ancestors_by_type_matches_fallback`（四个迁移查询走索引与回退一致并破坏 `pe` 属主证明确实走索引）；以及 `ancestors_come_from_the_index_key_while_the_index_is_usable` 和 `fn::find_deep_children_types` 两段。
+- 7997 实库 A/B 初始化实测（2026-12-04，`output\treeidx-accept-20261204\`，170,085 个元素）：
+  - `AIOS_TREE_IDX_INGEST=0`（3 轮 `ab-off`..`ab-off3`）：`dbnum=7997 初始化完成` `71.0s / 71.4s / 76.5s`（中位 `71.4s`，均值 `73.0s`），收尾后后台整库对账 `11.4s / 11.6s / 12.2s`（中位 `11.6s`），索引就绪总时刻 `82.4s–88.7s`，进程启动总耗时 `106.8s / 107.8s / 115.1s`（中位 `107.8s`）。
+  - `AIOS_TREE_IDX_INGEST=1`（3 轮 `ab-on`..`ab-on3`，另首次实跑 `79.3s` / 启动 `109.6s`）：`dbnum=7997 初始化完成` `76.3s / 72.8s / 81.9s`（三轮中位 `76.3s`，均值 `77.0s`，较 `ab-off` 均值 `+5.5%`、中位 `+6.8%`；属性 lane 写入由 241 笔增至 413 笔），收尾后后台对账 `0 ms`（`last_reconcile: null`），收尾提交后首次读即就绪；进程启动总耗时 `105.1s / 100.7s / 112.7s`（三轮中位 `105.1s`，端到端快约 2.5%）。单库初始化略超 5% 目标（均值 `+5.5%`），但消除了约 11.6 秒后台对账与收尾不可用窗口，可用 `AIOS_TREE_IDX_INGEST=0` 一键回退。
+  - `/api/v1/dbnums/7997/tree-index` 对拍：`ready: true`、`state.sesno: 523`、`expected_rows: 170085`、`index_rows: 170085`、`missing: 0`、`extra: 0`、`last_reconcile: null`。
+- 7997 实库查询热态 5 轮中位对比（2026-12-04）：
+
+| 查询 | 实测对象与结果核对 | 走索引（中位） | 原写法（中位） |
+| --- | --- | --- | --- |
+| `fn::find_deep_children_types` | 最大 SITE `pe:24381_101405`（75,969 节点，结果 1,244 条一致） | 客户端 `2.10s` / 服务端 `2.04s` | 客户端 `15.32s`（12 跳 `<-pe_owner`） |
+| `panels_under_rooms` | 房间 `pe:24381_1008`（结果 1 条 PANE 一致） | 服务端 `1.06ms` / 客户端 `67.0ms` | 服务端 `1.44s` / 客户端 `1.50s`（全表 `pe` 扫描） |
+| `fn::ancestors` / `fn::ancestor_path` | 8 跳 `pe:24381_547` 与 10 跳 `pe:24381_565`（非 WORL 链一致） | 服务端 `6.07ms`（`547`） | 服务端 `2.52ms`（`547` 沿 `owner` 点读） |
+| `GET /api/v1/tree/ancestors?source=db` | `24381/547`（9 节点含 `16189_0` WORL） | 客户端 `10.54ms` | — |

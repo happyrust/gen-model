@@ -192,7 +192,7 @@ pub fn jobs_summary_wire(b: &BackendJobs) -> BackendJobsSummary {
                 extra: r.extra.clone(),
             })
             .collect(),
-        failures_24h: b.failures_24h.iter().map(|f| FailureRow { at: Some(timefmt::iso(f.at)), dbnum: f.dbnum, message: f.message.clone() }).collect(),
+        failures_24h: b.failures_24h.iter().map(|f| FailureRow { at: Some(timefmt::iso(f.at)), dbnum: f.dbnum, message: f.message.clone(), id: f.id.clone() }).collect(),
         upgrade: b.upgrade.map(|(done, total)| UpgradeProgress { done, total }),
         recent: b.recent.iter().take(proto::RECENT_MAX).cloned().collect(),
         done_24h: b.done_24h,

@@ -1057,6 +1057,8 @@ pub struct FailureRow {
     pub at: SystemTime,
     pub dbnum: u32,
     pub message: String,
+    /// 后端失败记录的 `id`，二进制 Hex 排查按它打开那一条；老记录和队列停滞没有。
+    pub id: Option<String>,
 }
 
 /// 后端任务的摘要（真实现：/api/v1/queue、/api/v1/tasks、/api/v1/batch-failures、/api/v1/health）。

@@ -1118,8 +1118,9 @@ impl Sim {
                 self.disk_slope_per_min = 0.2;
                 let now = SystemTime::now();
                 self.failures = vec![
-                    FailureState { at: now - Duration::from_secs(12 * 60), dbnum: 7997, message: "模型生成失败：根 23736/1 网格为空".into() },
-                    FailureState { at: now - Duration::from_secs(40 * 60), dbnum: 8000, message: "解析失败：元件 0042 的属性表读不到".into() },
+                    // 不带 id 的一行：老后端那样按原因定位的路也要走得到
+                    FailureState { at: now - Duration::from_secs(12 * 60), dbnum: 7997, message: "模型生成失败：根 23736/1 网格为空".into(), id: None },
+                    FailureState { at: now - Duration::from_secs(40 * 60), dbnum: 8000, message: "解析失败：元件 0042 的属性表读不到".into(), id: Some("bf-mock-8000-1".into()) },
                 ];
                 self.queue = vec![
                     qrow(7997, QueueState::Running, "增量", "生成模型", now - Duration::from_secs(95), "trigger"),

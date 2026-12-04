@@ -16,6 +16,7 @@ import BinaryHexModal from '../../src/modals/BinaryHexModal.vue';
 import ServiceRowMenu from '../../src/components/pops/ServiceRowMenu.vue';
 import { upgradeOffWhy } from '../../src/domain/servers.js';
 import { useFleetStore } from '../../src/stores/fleetStore';
+import { useHexStore } from '../../src/stores/hexStore';
 import { useJobsStore } from '../../src/stores/jobsStore';
 import { useLogStore } from '../../src/stores/logStore';
 import { useStatusStore } from '../../src/stores/statusStore';
@@ -708,10 +709,10 @@ describe('近 24 小时失败的清单', () => {
     const opened: string[] = [];
     vi.stubGlobal('open', (u: string) => { opened.push(u); return null; });
     const { w, ui } = pop({ jobs_summary: { failures_24h: [{ dbnum: 9, message: '写库失败', at: '2026-11-20T16:00:00+08:00' }] }, urls: { ops: 'http://10.0.0.5:8022/ops' } });
-    const shown = [w.find('.pop-title').text(), w.find('.pop-row.bad .pop-row-sub').text(), /库 9$/.test(w.find('.pop-row-text').element.firstChild!.textContent || ''), items(w), w.find('.pop-sep').exists()].join(' | ');
+    const shown = [w.find('.pop-title').text(), w.find('.pop-row.bad .pop-row-sub').text(), /库 9$/.test((w.find('.pop-row-text > span').element.firstChild!.textContent || '').trim()), w.find('[data-act="open-fail-hex"]').text(), items(w), w.find('.pop-sep').exists()].join(' | ');
     await w.findAll('button.pop-item')[1].trigger('click');
     await w.findAll('button.pop-item')[0].trigger('click');
-    expect([shown, opened.join(), ui.curView].join(' # ')).toBe('近 24 小时失败 1 次 | 写库失败 | true | 去增量任务页,打开后端运维面板 | true # http://10.0.0.5:8022/ops # queue');
+    expect([shown, opened.join(), ui.curView].join(' # ')).toBe('近 24 小时失败 1 次 | 写库失败 | true | 查看 Hex | 去增量任务页,打开后端运维面板 | true # http://10.0.0.5:8022/ops # queue');
   });
   it('失败浮层 已在增量任务页且没有运维链接：不画空跳转', () => {
     const { w } = pop({ jobs_summary: { failures_24h: [{ dbnum: 9, message: '', at: '2026-11-20T16:00:00+08:00' }] } }, 'queue');
@@ -1007,5 +1008,212 @@ describe('结论栏', () => {
     await modalW.find('button[data-act="hex-jump-auto"]').trigger('click');
     await flush();
     expect(modalW.find('button[data-act="hex-login"]').exists()).toBe(true);
+  });
+
+  it('binary hex modal: a failure id opens the saved bytes, moving away reads the current file, and an old backend is labelled as the current file', async () => {
+    const flush = async () => {
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+      await nextTick();
+    };
+    const ID = 'bf-20261203T130914.123-5100-1';
+    const NOT_SAVED = '当前文件（现在磁盘上的内容，不是失败时保存的字节）';
+    const requests: string[] = [];
+    let oldBackend = false;
+    vi.stubGlobal('fetch', async (url: string) => {
+      requests.push(url);
+      const q = new URL(url, 'http://agent.test').searchParams;
+      const page = Number(q.get('page') ?? 47);
+      const fid = q.get('failure_id');
+      const captured = !oldBackend && !!fid && q.get('view') !== 'current';
+      const off = page * 2048;
+      const dump: Data = {
+        schema: 1, agent_version: '0.5.1', state: 'ok', reason: '', dbnum: Number(q.get('dbnum')),
+        file_name: 'ams5100_0001', file_path: 'd:/e3d/ams5100_0001', file_size: 172032,
+        extent: 1, page, page_count: 84, page_size_words: 512, page_size_bytes: 2048, page_size_assumed: false,
+        offset: off, offset_hex: '0x' + off.toString(16).padStart(8, '0'),
+        requested_length: 512, actual_length: 16, truncated: !captured,
+        page_type_be: 1, page_type_hex: '0x00000001', first_words_be: ['0x00000001'], slice_sha256: 'abc123',
+        auto_located_from: 'extent 1 page 47', error_reason: 'extent 1 page 47 is page type 4294967295',
+        lines: [{ offset: off, offset_hex: off.toString(16).padStart(8, '0'), hex: captured ? 'ff ff ff ff  ff ff ff ff  ff ff ff ff  ff ff ff ff' : '00 00 00 01  00 00 00 02  00 00 00 03  00 00 00 04', ascii: '................' }],
+        text: '=== E3D Binary Hex Diagnostic ===\npage=' + page
+      };
+      if (!oldBackend) {
+        dump.source = captured ? 'captured' : 'current';
+        if (fid) dump.failure_id = fid;
+        if (captured) dump.captured_at = '2026-12-03T13:09:14.123+08:00';
+      }
+      return new Response(JSON.stringify(dump), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    seed(useStatusStore(), {
+      services: [{ name: 'backend', title: '后端', enabled: true, state: 'ok', port: 3002, pid: 1 }],
+      backend: { status: 'ok', essential_verdict: 'failed', essential_reason: 'DICT 5100：入库失败 3 次' },
+      jobs_summary: { failures_24h: [
+        { at: '2026-12-03T12:00:00+08:00', dbnum: 7, message: '写库失败' },
+        { at: '2026-12-03T13:09:14+08:00', dbnum: 5100, message: 'extent 1 page 47 is page type 4294967295', id: ID }
+      ] }
+    });
+    const failW = mount(FailListPop, { global: { plugins: [pinia] } });
+    const essW = mount(EssentialDetailPop, { global: { plugins: [pinia] } });
+    const modalW = mount(BinaryHexModal, { global: { plugins: [pinia] } });
+    mounted.push(failW, essW, modalW);
+    const last = () => new URL(requests[requests.length - 1], 'http://agent.test').searchParams;
+    const asked = () => [last().get('dbnum'), last().get('failure_id'), last().get('view'), last().get('page')];
+    const src = () => modalW.find('[data-hex-source]');
+    const pressed = (act: string) => modalW.find('button[data-act="' + act + '"]').attributes('aria-pressed');
+    const copied = () => writeText.mock.calls[writeText.mock.calls.length - 1][0];
+
+    // 带 id 的那一行（时刻新，排在前面）：先看失败时保存的字节
+    await failW.findAll('[data-act="open-fail-hex"]')[0].trigger('click');
+    await flush();
+    expect(asked()).toEqual(['5100', ID, null, null]);
+    expect(src().text()).toMatch(/^失败时保存的字节，保存于 \d{4}-\d\d-\d\d \d\d:\d\d:\d\d，失败记录 bf-20261203T130914\.123-5100-1$/);
+    expect([src().classes().includes('hex-src-fallback'), pressed('hex-view-captured'), pressed('hex-view-current')]).toEqual([false, 'true', 'false']);
+    expect(modalW.find('.hex-pre').text()).toContain('ff ff ff ff');
+    await modalW.find('button[data-act="hex-copy-report"]').trigger('click');
+    await flush();
+    expect(copied()).toBe('数据来源：' + src().text() + '\n=== E3D Binary Hex Diagnostic ===\npage=47');
+
+    // 翻到文件头：读当前文件，仍带着那条记录
+    await modalW.find('button[data-act="hex-jump-header"]').trigger('click');
+    await flush();
+    expect(asked()).toEqual(['5100', ID, 'current', '0']);
+    expect([src().text(), src().classes().includes('hex-src-fallback'), pressed('hex-view-current')]).toEqual([NOT_SAVED + '，失败记录 ' + ID, false, 'true']);
+
+    // 切回保存的字节：不带位置，后端按那条记录给
+    await modalW.find('button[data-act="hex-view-captured"]').trigger('click');
+    await flush();
+    expect(asked()).toEqual(['5100', ID, null, null]);
+    expect(src().text().startsWith('失败时保存的字节')).toBe(true);
+
+    // 老后端不认 failure_id、不回 source：写明是当前文件，并标出不是要的那份
+    oldBackend = true;
+    await modalW.find('button[data-act="hex-view-captured"]').trigger('click');
+    await flush();
+    expect([src().text(), src().classes().includes('hex-src-fallback')]).toEqual([NOT_SAVED, true]);
+    await modalW.find('button[data-act="hex-copy-report"]').trigger('click');
+    await flush();
+    expect(copied()).toBe('数据来源：' + NOT_SAVED + '\n=== E3D Binary Hex Diagnostic ===\npage=47');
+
+    // 没有 id 的行（老代理、老后端的记录）：不带 failure_id，也没有切换按钮
+    oldBackend = false;
+    await failW.findAll('[data-act="open-fail-hex"]')[1].trigger('click');
+    await flush();
+    expect([...asked(), modalW.find('button[data-act="hex-view-captured"]').exists()]).toEqual(['7', null, null, null, false]);
+
+    // 必备数据详情的主按钮：库号、原话和失败记录按 essential_reason 里的库号挑匹配的失败行，不被更新的其他库失败带偏
+    await essW.find('button[data-act="open-essential-hex"]').trigger('click');
+    await flush();
+    expect([...asked(), last().get('reason')]).toEqual(['5100', ID, null, null, 'extent 1 page 47 is page type 4294967295']);
+  });
+
+  it('binary hex modal: renders diag_code, crc8, header fields, highlights, keeps view on failed switch, and resets on target change', async () => {
+    const flush = async () => {
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+      await nextTick();
+    };
+    const ID = 'bf-20261203T130914.123-5100-1';
+    let failNext = false;
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (failNext) {
+        return new Response(JSON.stringify({ state: 'error', reason: 'mock failure' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      const q = new URL(url, 'http://agent.test').searchParams;
+      const view = q.get('view') || 'captured';
+      return new Response(JSON.stringify({
+        schema: 1,
+        agent_version: '0.5.1',
+        state: 'ok',
+        reason: '',
+        dbnum: 5100,
+        file_name: 'ams5100_0001',
+        file_path: 'd:/e3d/ams5100_0001',
+        file_size: 172032,
+        extent: 1,
+        page: view === 'current' ? 0 : 47,
+        page_count: 84,
+        page_size_words: 512,
+        page_size_bytes: 2048,
+        page_size_assumed: false,
+        offset: view === 'current' ? 0 : 96256,
+        offset_hex: view === 'current' ? '0x00000000' : '0x00017800',
+        requested_length: 256,
+        actual_length: 16,
+        truncated: false,
+        page_type_be: 0xffffffff,
+        page_type_hex: '0xffffffff',
+        page_kind: '全 FF（未写入或被覆盖）',
+        first_words_be: ['0xffffffff'],
+        slice_sha256: 'abc123',
+        diag_code: 'HX1 db5100 e1 p47 @00017800+0010 t=ffffffff s=abc12345 k=1a',
+        highlights: [{ offset: 96256, len: 16, why: '页首起连续 16 字节 0xFF' }],
+        header_fields: [{ offset: 96256, rel: '+0x00', name: 'page_type', value: 0xffffffff, value_hex: '0xffffffff', note: '全 FF', source: 'e3d-io' }],
+        auto_located_from: 'extent 1 page 47',
+        error_reason: 'extent 1 page 47 is page type 4294967295',
+        lines: [{
+          offset: 96256,
+          offset_hex: '00017800',
+          hex: 'ff ff ff ff  ff ff ff ff  ff ff ff ff  ff ff ff ff',
+          ascii: '................',
+          crc8: 'b2',
+        }],
+        text: 'HX1 db5100',
+        source: view === 'current' ? 'current' : 'captured',
+        failure_id: ID,
+        captured_at: '2026-12-03T13:09:14.123+08:00',
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const ui = useUiStore();
+    const hex = useHexStore();
+    seed(useStatusStore(), {
+      services: [{ name: 'backend', title: '后端', enabled: true, state: 'ok', port: 3002, pid: 1 }],
+      backend: { status: 'ok', essential_verdict: 'failed', essential_reason: 'DICT 5100：入库失败 3 次' },
+      jobs_summary: {
+        failures_24h: [
+          { at: '2026-12-03T13:15:00+08:00', dbnum: 7997, message: '更新的设计库报错', id: 'bf-other-7997-2' },
+          { at: '2026-12-03T13:09:14+08:00', dbnum: 5100, message: 'extent 1 page 47 is page type 4294967295', id: ID },
+        ],
+      },
+    });
+    const essW = mount(EssentialDetailPop, { global: { plugins: [pinia] } });
+    const modalW = mount(BinaryHexModal, { global: { plugins: [pinia] } });
+    mounted.push(essW, modalW);
+
+    await essW.find('button[data-act="open-essential-hex"]').trigger('click');
+    await flush();
+
+    // EssentialDetailPop matched dbnum=5100 instead of newer 7997
+    expect(hex.dbnum).toBe(5100);
+    expect(hex.failureId).toBe(ID);
+    expect(modalW.find('[data-hex-diag]').text()).toContain('HX1 db5100 e1 p47');
+    expect(modalW.find('[data-hex-fields]').text()).toContain('page_type');
+    expect(modalW.find('[data-hex-marks]').text()).toContain('0x00017800+16');
+    expect(modalW.find('.hex-pre').text()).toContain('|  b2 !');
+
+    // Failed jumpHeader does NOT flip view to 'current'
+    failNext = true;
+    await modalW.find('button[data-act="hex-jump-header"]').trigger('click');
+    await flush();
+    expect(hex.view).toBe('captured');
+    expect(modalW.find('[data-hex-source]').classes().includes('hex-src-fallback')).toBe(false);
+
+    // resetForTarget clears state and closes modal
+    hex.resetForTarget();
+    await nextTick();
+    expect([ui.isModalOpen('binary-hex-modal'), hex.dbnum, hex.dump, hex.failureId]).toEqual([false, 0, null, '']);
+
+    // TokenLoginModal must appear after BinaryHexModal in App.vue so login stacks on top
+    const appSrc = fs.readFileSync(path.resolve(__dirname, '../../src/App.vue'), 'utf8');
+    expect(appSrc.indexOf('<TokenLoginModal />')).toBeGreaterThan(appSrc.indexOf('<BinaryHexModal />'));
   });
 });

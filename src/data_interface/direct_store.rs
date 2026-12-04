@@ -33,6 +33,7 @@ use e3d_io::record::element::ParsedElement;
 use e3d_io::record::explicit::{ExplicitAttribute, ExplicitValue};
 use e3d_io::record::template::TemplateProvider;
 use e3d_io::schema::MANIFEST_FILE;
+use e3d_io::engine::ResolveError;
 use e3d_io::{E3dVersion, ReadOnlyEngine, SchemaPack};
 
 use super::cata_closure::CataDbLocator;
@@ -1186,23 +1187,7 @@ impl DirectStore {
 
         engine
             .extract_element_with_descriptors(target, &self.schema.attlib, provider)
-            .map_err(|error| {
-                // e3d-io 把「索引里没有这个 refno」也走 ResolveError，但那是「不存在」，
-                // 与「读坏了」是两件事，调用方要能分开处理。
-                let text = error.to_string();
-                if text.contains("not found") || text.contains("no element") {
-                    DirectStoreError::NoSuchElement {
-                        refno: refno.to_string(),
-                        dbnum,
-                        sesno: pin.sesno,
-                    }
-                } else {
-                    DirectStoreError::Extract {
-                        refno: refno.to_string(),
-                        detail: text,
-                    }
-                }
-            })
+            .map_err(|error| classify_extract_error(error, refno, dbnum, pin.sesno))
     }
 
     /// 拿到（必要时打开）一个库的会话。
@@ -1357,10 +1342,73 @@ pub async fn pins_from_watermark() -> anyhow::Result<Vec<DbPin>> {
     Ok(out)
 }
 
+/// 把 e3d-io 的抽取错误分成「不存在」与「读坏了」。
+///
+/// e3d-io 把「索引里没有这个 refno」也走 `ResolveError`，但那是「不存在」，与「读坏了」
+/// 是两件事，调用方要能分开处理。只认结构化的 `ResolveError::ElementNotFound`：别的变体
+/// 的文案里碰巧带 "not found"（比如损坏记录的解析细节）也必须留在 `Extract`，不能被当成 404。
+fn classify_extract_error(
+    error: ResolveError,
+    refno: RefU64,
+    dbnum: i32,
+    sesno: Option<u32>,
+) -> DirectStoreError {
+    match error {
+        ResolveError::ElementNotFound(_) => DirectStoreError::NoSuchElement {
+            refno: refno.to_string(),
+            dbnum,
+            sesno,
+        },
+        other => DirectStoreError::Extract {
+            refno: refno.to_string(),
+            detail: other.to_string(),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// 只有结构化的 `ElementNotFound` 才算「不存在」。损坏记录的解析细节里碰巧出现
+    /// "not found" / "no element" 也得留在 `Extract`，否则读坏了会被当成 404 吞掉。
+    #[test]
+    fn extract_error_only_maps_structured_not_found_to_no_such_element() {
+        let refno = RefU64::from_two_nums(24_384, 18_447);
+
+        let missing = classify_extract_error(
+            ResolveError::ElementNotFound(to_refno(refno)),
+            refno,
+            8000,
+            Some(3),
+        );
+        assert_eq!(
+            missing,
+            DirectStoreError::NoSuchElement {
+                refno: refno.to_string(),
+                dbnum: 8000,
+                sesno: Some(3),
+            }
+        );
+
+        for corrupt in [
+            ResolveError::ParseFailed("member table not found at offset 0x40".into()),
+            ResolveError::ParseFailed("no element header in record".into()),
+            ResolveError::TemplateMissing(0x1234_5678),
+        ] {
+            let detail = corrupt.to_string();
+            let classified = classify_extract_error(corrupt, refno, 8000, Some(3));
+            assert_eq!(
+                classified,
+                DirectStoreError::Extract {
+                    refno: refno.to_string(),
+                    detail,
+                },
+                "损坏不得归为 NoSuchElement"
+            );
+        }
+    }
 
     #[test]
     fn explicit_e3d_version_overrides_legacy_directory_in_shared_loader() {

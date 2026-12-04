@@ -22,6 +22,8 @@ export default defineConfig({
     // 不压缩：提交进库的 dashboard.html 要能看 diff、能自动合并（方案 D3）
     minify: false,
     cssMinify: false,
+    // 产物里不带 JS 注释，许可证注释留着；源码里的注释照旧。代码仍按原样分行缩进，照样能看 diff，体积守住 scripts/gate.mjs 的预算
+    rolldownOptions: { output: { comments: { legal: true, annotation: false, jsdoc: false } } },
     sourcemap: false,
     modulePreload: false,
     reportCompressedSize: false

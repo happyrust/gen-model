@@ -699,15 +699,18 @@ pub fn surface_clearance_vertical(
                     "vertical-ray",
                 )
             } else {
-                // 同一 XY 处两网格 z 区间套叠 → 真穿透
+                // 同一 XY 处两网格 z 区间套叠 → 真穿透。两端点压到源的对脸面标高（与
+                // `spatial_clearance::vertical_z_gap` 同口径）：零长度的「同标高」点位，
+                // 不画两对脸面那么长、标注却写 0mm 的假净距线。
                 let src_below = (src_lo + src_hi) * 0.5 <= (tgt_lo + tgt_hi) * 0.5;
+                let level = src_face_toward(&src, src_below);
                 make_hit(
                     x,
                     y,
                     0.0,
                     true,
-                    src_face_toward(&src, src_below),
-                    if src_below { tgt_lo } else { tgt_hi },
+                    level,
+                    level,
                     src_leaf_toward(&src, src_below),
                     if src_below { tgt_lo_leaf } else { tgt_hi_leaf },
                     if src_below {
@@ -3484,6 +3487,28 @@ mod tests {
         assert!(hit.intersects, "{hit:?}");
         assert_eq!(hit.distance, 0.0);
         assert_eq!(hit.witness, "vertical-ray");
+        // 高差 0 → 零长度点位：两端点同标高，不画对脸面之间的假长线。
+        assert_eq!(hit.source_point, hit.target_point, "{hit:?}");
+        let perp = hit.perpendicular.expect("perpendicular");
+        assert_eq!(perp.from, perp.to, "{perp:?}");
+        assert_eq!(perp.distance, 0.0);
+    }
+
+    /// 源被目标部分套住（管顶伸进板底）：仍收敛到源的对脸面标高，且该标高落在目标区间内。
+    #[test]
+    fn vertical_partial_overlap_collapses_to_source_facing_level() {
+        let slab = leaf(
+            "1/1",
+            "FLOOR",
+            box_mesh([0.0, -500.0, 20.0], [2000.0, 500.0, 300.0]),
+        );
+        let out = surface_clearance_vertical(&[pipe_box()], &[slab], opts());
+        let hit = out.hit.expect("hit");
+        assert!(hit.intersects, "{hit:?}");
+        assert_eq!(hit.distance, 0.0);
+        assert!(approx(hit.source_point.z, 50.0, 1e-2), "{hit:?}");
+        assert_eq!(hit.source_point, hit.target_point, "{hit:?}");
+        assert!(hit.target_point.z >= 20.0 - 1e-2 && hit.target_point.z <= 300.0 + 1e-2);
     }
 
     /// `max_distance` 仍然收口：垂直净距超阈值 → 无命中 + `beyond_max_distance` warning。

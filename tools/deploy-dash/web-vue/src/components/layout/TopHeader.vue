@@ -106,7 +106,7 @@ function onSiteChange(e: Event): void {
         </select>
       </div>
       <button aria-label="创建站点" data-tip="创建站点：给还没配置过的服务器做首次配置，或者在已经有站点的服务器上再建一个" @click="site.openSiteModal()"><svg class="ico" aria-hidden="true"><use href="#i-plus" /></svg><span class="top-add-label">创建站点</span></button>
-      <button id="btn-changelog" type="button" aria-label="更新日志" data-tip="查看全栈各组件版本与更新日志汇总" @click="ui.showModal('changelog-modal', '#changelog-search')"><svg class="ico" aria-hidden="true"><use href="#i-file" /></svg><span class="top-add-label">更新日志</span></button>
+      <button id="btn-changelog" type="button" aria-label="帮助与更新日志" data-tip="查看帮助、全栈各组件版本与更新日志汇总" @click="ui.showModal('changelog-modal', '#changelog-search')"><svg class="ico" aria-hidden="true"><use href="#i-file" /></svg><span class="top-add-label">帮助 / 更新日志</span></button>
       <button id="btn-theme" class="icon-btn" aria-label="切换深浅色" :data-tip="ui.dark ? '切到浅色' : '切到深色'" @click="ui.toggleTheme()"><svg class="ico" aria-hidden="true"><use id="theme-ico" :href="ui.dark ? '#i-sun' : '#i-moon'" /></svg></button>
       <button class="icon-btn" aria-label="账号登录" data-tip="账号登录" @click="ui.openTokenModal()"><svg class="ico" aria-hidden="true"><use href="#i-key" /></svg></button>
     </div>

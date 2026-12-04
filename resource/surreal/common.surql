@@ -659,6 +659,40 @@ DEFINE FUNCTION OVERWRITE fn::tree_path($r: record) {
     RETURN array::concat([$r.dbnum], array::reverse(array::map($kept, |$a| fn::refno_u64($a))));
 };
 
+-- ===== 按 tree_idx 反查祖先 =====
+-- tree_idx 的键本身就是 [dbnum, 顶, …, 父, 自己]，所以给 target 建一个索引，一次点查拿到键，就拿到了整条祖先链，
+-- 不用沿 owner 一跳一跳往上走，也没有 9 / 12 跳的展开上限。
+-- 不建 UNIQUE：对账是先删后写，但 INSERT … ON DUPLICATE KEY UPDATE 按主键去重，唯一索引在过渡态可能让写入报错；
+-- 读侧遇到同一 target 有不止一行就当索引不可信，退回 fn::tree_path。
+DEFINE INDEX IF NOT EXISTS tree_idx_target ON tree_idx FIELDS target;
+
+-- 元素在 tree_idx 里的键（与 fn::tree_path 同形）。索引能用且恰好一行时直接回键；否则（索引没对齐、有任务在写、
+-- 历史版本 id、库里没这个元素）退回 fn::tree_path，结果相同只是慢，超过 12 跳由它报错。
+DEFINE FUNCTION OVERWRITE fn::ancestor_path($r: record) {
+    IF $r.id == NONE { RETURN NONE; };
+    LET $dbnum = $r.dbnum;
+    IF $dbnum != NONE AND fn::tree_idx_ready($dbnum) {
+        LET $keys = (SELECT VALUE record::id(id) FROM tree_idx WHERE target = $r LIMIT 2);
+        IF array::len($keys) == 1 { RETURN $keys[0]; };
+    };
+    RETURN fn::tree_path($r);
+};
+
+-- 祖先链（含自身），RefU64 打包值，自身在前、顶在后。口径与 fn::tree_path 相同：不含 WORL、不含库里没有行的属主。
+-- 注意与 fn::anc_u64 的差别：anc_u64 会把库里没有行的 WORL（ref1 = 0）收在链尾，这里不收。
+DEFINE FUNCTION OVERWRITE fn::ancestors_u64($r: record) {
+    LET $path = fn::ancestor_path($r);
+    IF $path == NONE { RETURN []; };
+    RETURN array::reverse(array::slice($path, 1));
+};
+
+-- 祖先链（含自身），pe 记录数组，自身在前、顶在后。口径同 fn::ancestors_u64。
+-- 与 fn::ancestor 的差别：没有 9 跳截断；不含 WORL 和库里没有行的属主；历史版本 id 退回沿 owner 走。
+DEFINE FUNCTION OVERWRITE fn::ancestors($r: record) {
+    RETURN array::map(fn::ancestors_u64($r), |$a| type::thing('pe',
+        string::concat(<string> math::floor($a / 4294967296), '_', <string> ($a % 4294967296))));
+};
+
 -- 这个库的索引现在能不能用：它有状态行，而且每个数据已入库的设计库都对齐了——状态行在、键是按现在这一版规则算的
 -- （layout，与后端的 tree_idx::LAYOUT 同一个数）、状态行对到的水位等于库上的数据水位、此刻没有任务在写它。
 -- 只看这一个库不够：属主可以跨库，别的库有元素挂在这个库的节点底下时，那个库建不了索引
@@ -749,12 +783,9 @@ DEFINE FUNCTION fn::find_ancestor_types($pe: record, $t: array){
 
 // 返回符合类型集合的子节点
 remove function fn::find_deep_children_types;
+// 子树取自 fn::subtree：层级索引能用时是一段主键区间，不能用时它沿 pe_owner 走 12 跳，与原来的写法相同。
 define function fn::find_deep_children_types($pe:record,$t:array) {
-    let $children = array::flatten( object::values( (select
-                      [id] as p0, <-pe_owner<-(? as p1)<-pe_owner<-(? as p2)<-pe_owner<-(? as p3)<-pe_owner<-(? as p4)<-pe_owner<-(? as p5)<-pe_owner<-(? as p6)<-pe_owner<-(? as p7)<-pe_owner<-(? as p8)<-pe_owner<-(? as p9)<-pe_owner<-(? as p10)<-pe_owner<-(? as p11)
-                   from only $pe where record::exists(id))?:{{}} ) );
-    return select value id from $children where id.noun in $t
-
+    return select value id from fn::subtree($pe) where id.noun in $t;
 };
 
 remove FUNCTION fn::find_door_from_wall;

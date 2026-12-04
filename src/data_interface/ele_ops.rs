@@ -1595,6 +1595,20 @@ impl ElementRows {
         format!("pe:{}", self.id)
     }
 
+    /// 这一行 `pe` 在层级里的位置，口径与后台对账从库里读回来的一样（`tree_idx::elements_on`）：
+    /// 历史版本的记录号、空哨兵 `pe:0_0` 当作没有。
+    pub(crate) fn hierarchy(&self) -> Option<crate::data_interface::tree_idx::Element> {
+        let latest = |refno: &aios_core::RefnoEnum| {
+            (refno.is_valid() && refno.is_latest()).then(|| refno.refno())
+        };
+        Some(crate::data_interface::tree_idx::Element {
+            refno: latest(&self.pe.refno)?,
+            owner: latest(&self.pe.owner),
+            noun: self.pe.noun.clone(),
+            deleted: self.pe.deleted,
+        })
+    }
+
     /// `pe` 行 CONTENT，不带 `id`（给 `UPSERT pe:{id} CONTENT …`）。
     pub fn pe_row(&self) -> String {
         self.pe.gen_sur_json(None)

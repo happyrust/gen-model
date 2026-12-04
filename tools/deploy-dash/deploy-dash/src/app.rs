@@ -2163,6 +2163,12 @@ impl DashApp {
         .detach();
     }
 
+    pub(crate) fn open_changelog_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let app = cx.entity();
+        let view = cx.new(|cx| crate::ui::changelog::ChangelogView::new(&app, cx));
+        window.open_dialog(cx, move |dialog, _, _| dialog.title("全栈版本与更新说明").w(px(720.)).child(view.clone()));
+    }
+
     pub(crate) fn open_db_dialog(&mut self, kind: DialogKind, window: &mut Window, cx: &mut Context<Self>) {
         self.picked.clear();
         self.preview = None;

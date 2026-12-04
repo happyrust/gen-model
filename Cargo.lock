@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "aios-database"
-version = "0.1.58"
+version = "0.1.59"
 dependencies = [
  "aios_core",
  "anyhow",
@@ -108,6 +108,7 @@ dependencies = [
  "chrono",
  "clap",
  "config",
+ "crc",
  "dashmap 7.0.0-rc2",
  "derive_more 1.0.0",
  "downcast-rs 1.2.1",
@@ -143,6 +144,7 @@ dependencies = [
  "pipe-model",
  "plant-mbd",
  "pollster 0.4.0",
+ "pretty-hex",
  "proptest",
  "rand 0.9.5",
  "rayon",

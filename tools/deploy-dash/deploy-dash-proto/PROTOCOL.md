@@ -23,6 +23,7 @@
 - 2026-11-27 只加（`schema` 仍是 1）：新端点 `GET /v1/name-diff`（6.17，名称口径：同一个库里名称相同就是同一个构件，网页「增量任务」页的「按名称」一档用）；`caps` 多 `name_diff`（3.2）；夹具多一份 `name-diff.json`。
 - 2026-11-26 只加（`schema` 仍是 1，ADR-110）：状态的 `backend` 多三格可缺省的 `essential_verdict`、`essential_reason`、`essential_counts`（必备数据启动入库的结论，3.3）；队列行的 `pause_release` 多一个取值 `startup`（后端启动那一轮把必备数据库追到文件的最新会话，增量同步暂停时照样出队）。自动升级（6.8）换完文件、起服务以后的检查在 `essential_verdict = loading` 时接着等、`failed` 时不算通过。
 - 2026-12-01 只加（`schema` 仍是 1，元数据规则库迁移）：新增站点作用域端点组 `/v1/meta-rules/*`（及 `/v1/sites/<名字>/meta-rules/*`），代理转发至对应站点 `rs-server` 的 `/api/v1/meta-rules/*`（附带 `X-Internal-Rules-Token` 与 `X-Operator`）；其中 `PUT /v1/meta-rules/sets/<id>/import-excel` 请求体上限 16 MiB、`PUT /v1/meta-rules/sets/<id>/import-dn` 请求体上限 2 MiB、`PUT /v1/meta-rules/sets/<id>/import-dq-material` 请求体上限 8 MiB，免令牌模式下所有 `/v1/meta-rules/*` 均须令牌；第二阶段新增 `GET /v1/meta-rules/sets/<id>/dq-materials`、`PUT`/`DELETE /v1/meta-rules/sets/<id>/dq-materials/<item_id>` 与 `PUT /v1/meta-rules/sets/<id>/import-dq-material`。
+- 2026-12-03 只加（`schema` 仍是 1）：`jobs_summary.failures_24h[]` 多可缺省的 `id`（后端失败记录的编号，3.3）；`GET /v1/db-hex` 写进本文（6.18），多查询参数 `failure_id`、`view`，应答多 `source`、`failure_id`、`captured_at`、`note`。老代理、老后端、老面板都照旧能用。
 - 文中主机一律写 `<服务器地址>`，没有真实地址、口令、令牌。
 
 ---
@@ -118,6 +119,7 @@
 | `GET /v1/project` | 必备数据库的状态表（按需读，不进状态轮询）〔新增〕 | `ProjectMeta` | `project-meta.json` |
 | `GET /v1/project/elements?dbnum=&noun=&q=&start=&limit=` | 必备数据库在库里的元素一页（免令牌模式也要令牌）〔新增〕 | `MetaElementPage` | `project-elements.json` |
 | `GET /v1/name-diff?dbnum=&a=&b=&from=&refno=&category=&unchanged=&rows=&limit=&cursor=` | 名称口径的结果：一批增量、两个会话之间、或以上一次提资为基准（按需读，不进状态轮询）〔新增〕 | `NameDiffView` | `name-diff.json` |
+| `GET /v1/db-hex?dbnum=&extent=&page=&offset=&length=&reason=&failure_id=&view=` | 失败库的二进制 Hex 排查：按失败记录看失败时保存的字节，或读当前文件（按需读，免令牌模式也要令牌，6.18）〔新增〕 | 后端的 `DbHexDump` 原样转回 | — |
 | `GET /v1/config` | 配置摘要（白名单字段） | `ConfigSummary` | `config.json` |
 | `PUT /v1/config/project` | 改 `[project]`，然后自动 `doctor` | 202 `JobAccepted` | `configure-request.json`（请求） |
 | `PUT /v1/config/services` | 改服务端口与 `loopback_only` / `stack.name` / 房间开关与关键字，同步 `work\*\DbOption.toml` | 200 `OkResponse` | — |
@@ -213,7 +215,7 @@
 
 `host.disks[]`：`{ drive, role, free_gb, total_gb }`，`role` 是 `root`（运行目录所在盘）、`system`（系统盘）；同一个盘只给一项、`role` 写 `root,system`。面板的 `MetricSample.disk` / `sys_disk` 按 `role` 取（`root,system` 两边都填它）。
 
-`jobs_summary`：`{ paused, running, queued, held, rows[], failures_24h[], upgrade, recent[], done_24h }`（后两个可缺省）。`rows[]`：`{ dbnum, state（running / queued / held）, intent, phase, since, task_id }`，`task_id` 是后端的任务号，不知道是空串。`held` 是重扫发现、等这个库来一次真实触发或后端空闲时才跑的行（Spec 041）：老面板读成 `Unknown`、不列这一行，挂起数照旧看 `held`。行上再平铺一组可缺省的格子（`QueueRowExtra`，后端没报的、老代理的都不发）：`db_type`；`start_sesno`、`end_sesno`、`model_start_sesno`（会话区间，只生成模型的行看后一个）；`source`（`node_generate` 节点带出 / `manual` 人工 / `rollback` 重启恢复 / `rescan` 巡检 / `trigger` 文件变更）；`waiting_on`（挡着它的更早阶段的库号，排着的行也可能有）；`origin_refno`（节点带出时点的节点号）；`pause_release`（`node_generate` / `essential`（Meta 库首载）/ `prerequisite` / `manual_reinit`（人工重新初始化必备数据）/ `startup`（后端启动那一轮把必备数据库追到文件的最新会话，ADR-110）：队列暂停时照样出队）；`prerequisites`（`{ total, done, failed, running_dbnum? }`，节点带出的库带上的系统库）；`progress`（在跑那一行的入库进度 `{ stage, started_at, data_done, data_total, dependency_done, dependency_total, units_done, units_total, units_failed }`，各格可缺省，总数出来前只有已完成的数；`stage` 是后端的步骤名，中文对照在网页；`dependency_done` / `dependency_total` 是 Spec 043 加的目录依赖一段，数的是事务笔数，后端在依赖事务渲完、总数定下之后才两格一起发，不算进 `data_done`）；`waiting_on_link`（Spec 043，排着的行在等库连接：后端的派发门关着，行留在队里、不记失败，连上并落定后按原顺序出队；`{ reason, since?, until? }`，`reason` 是 `unknown` 启动后还没探到 / `down` 断着 / `settling` 刚恢复等落定，`since` 是断开或恢复的时刻，`until` 是落定的时刻；被暂停挡着的行不发）。`recent[]`：近 24 小时做完的数据任务，新的在前，至多 20 条（`RECENT_MAX`）：`{ dbnum, ok, intent?, start_sesno?, end_sesno?, at?, ms?, note? }`，`ok` 是后端 `succeeded` / `partial`，`note` 是失败原因或「新增 1 · 修改 1 · 模型 2 根」。`done_24h`：`{ ok, failed }`。这两个由代理每 30 秒读一次后端的任务列表算出：每页 160 条、往回最多翻 4 页，一天里任务特别多的现场 `done_24h` 会少算；任务列表没读到时 `done_24h` 不发。样例在 `jobs-summary-progress.json`。`failures_24h[]`：`{ at, dbnum, message }`，新的在前（后端 `/api/v1/batch-failures` 的次序）；`upgrade`：`{ done, total }` 或 `null`〔出入：设计稿把 `upgrade` 放在 `backend` 里，这里跟 `model::BackendJobs` 放〕。`backend.requests_total` 后端现在没有，是 `null`（模拟数据有）。
+`jobs_summary`：`{ paused, running, queued, held, rows[], failures_24h[], upgrade, recent[], done_24h }`（后两个可缺省）。`rows[]`：`{ dbnum, state（running / queued / held）, intent, phase, since, task_id }`，`task_id` 是后端的任务号，不知道是空串。`held` 是重扫发现、等这个库来一次真实触发或后端空闲时才跑的行（Spec 041）：老面板读成 `Unknown`、不列这一行，挂起数照旧看 `held`。行上再平铺一组可缺省的格子（`QueueRowExtra`，后端没报的、老代理的都不发）：`db_type`；`start_sesno`、`end_sesno`、`model_start_sesno`（会话区间，只生成模型的行看后一个）；`source`（`node_generate` 节点带出 / `manual` 人工 / `rollback` 重启恢复 / `rescan` 巡检 / `trigger` 文件变更）；`waiting_on`（挡着它的更早阶段的库号，排着的行也可能有）；`origin_refno`（节点带出时点的节点号）；`pause_release`（`node_generate` / `essential`（Meta 库首载）/ `prerequisite` / `manual_reinit`（人工重新初始化必备数据）/ `startup`（后端启动那一轮把必备数据库追到文件的最新会话，ADR-110）：队列暂停时照样出队）；`prerequisites`（`{ total, done, failed, running_dbnum? }`，节点带出的库带上的系统库）；`progress`（在跑那一行的入库进度 `{ stage, started_at, data_done, data_total, dependency_done, dependency_total, units_done, units_total, units_failed }`，各格可缺省，总数出来前只有已完成的数；`stage` 是后端的步骤名，中文对照在网页；`dependency_done` / `dependency_total` 是 Spec 043 加的目录依赖一段，数的是事务笔数，后端在依赖事务渲完、总数定下之后才两格一起发，不算进 `data_done`）；`waiting_on_link`（Spec 043，排着的行在等库连接：后端的派发门关着，行留在队里、不记失败，连上并落定后按原顺序出队；`{ reason, since?, until? }`，`reason` 是 `unknown` 启动后还没探到 / `down` 断着 / `settling` 刚恢复等落定，`since` 是断开或恢复的时刻，`until` 是落定的时刻；被暂停挡着的行不发）。`recent[]`：近 24 小时做完的数据任务，新的在前，至多 20 条（`RECENT_MAX`）：`{ dbnum, ok, intent?, start_sesno?, end_sesno?, at?, ms?, note? }`，`ok` 是后端 `succeeded` / `partial`，`note` 是失败原因或「新增 1 · 修改 1 · 模型 2 根」。`done_24h`：`{ ok, failed }`。这两个由代理每 30 秒读一次后端的任务列表算出：每页 160 条、往回最多翻 4 页，一天里任务特别多的现场 `done_24h` 会少算；任务列表没读到时 `done_24h` 不发。样例在 `jobs-summary-progress.json`。`failures_24h[]`：`{ at, dbnum, message, id? }`，新的在前（后端 `/api/v1/batch-failures` 的次序）；`id` 是后端失败记录的编号（如 `bf-20261203T130914.123-5100-1`），`GET /v1/db-hex?failure_id=` 按它打开那一条（6.18），老后端的记录和队列停滞没有、不发；`upgrade`：`{ done, total }` 或 `null`〔出入：设计稿把 `upgrade` 放在 `backend` 里，这里跟 `model::BackendJobs` 放〕。`backend.requests_total` 后端现在没有，是 `null`（模拟数据有）。
 
 `backend.room_generation`〔新增〕：房间模型的代号（后端健康接口的 `room_build.resident.generation`），每换一代就变；后端没报是空串，空串不发。它和 `/v1/rooms` 答复里的 `generation` 是同一个值：客户端拿两者比，不一样就把手里的清单标成「已过期」并重读；代理拿它判断留着的那一份还能不能直接给（6.11）。只加不改：老代理不发，客户端读成空串（`#[serde(default)]`），空串一律当「不知道」，不比。
 
@@ -852,6 +854,17 @@ ADR-109。网页的「数据管理」页照 Surrealist 浏览站点库里的表�
 - **鉴权**与其余只读接口一样，带站点的写法同样。只认 `GET`，其余方法 405 并带 `Allow: GET`。
 - **新旧混用**：老代理没有这个端点（404），`caps` 里也没有 `name_diff`，客户端据此写「面板服务版本较旧」；老后端没有
   `/api/v1/name-diff`，`state` 是 `backend_too_old`；老后端不认 `from`（按缺省入口处理或回 400），那句话照实放在 `reason`。
+
+### 6.18 二进制 Hex 排查：`GET /v1/db-hex`〔新增〕
+
+`caps` 里有 `db_hex` 的代理才有。代理把查询参数转给本站点后端的 `GET /api/v1/db-hex`，应答原样转回，只补 `schema`、`agent_version`、`state`、`reason`。读磁盘，免令牌模式下照旧要令牌。不进状态轮询。
+
+- **查询参数**：`dbnum`（必填，正整数）；`extent`（1–65535）、`page`、`offset`（十进制或 `0x` 十六进制）、`length`（夹在 16–4096）、`reason`（报错原话，截 512 字，后端据它定位）；`failure_id`（失败记录的 `id`，见 3.3 的 `failures_24h[]`；1–64 个 `[A-Za-z0-9._-]`）；`view`（`captured` 看失败时保存的字节 / `current` 读当前文件）。空值当没给；别的写法代理直接回 400 `bad_request`，不去问后端。
+- **取哪份字节**：带 `failure_id`、`view` 不是 `current` 时，后端打开那条记录，给失败时保存的那段字节；`view = current` 时读那条记录对应的当前文件，位置看 `extent` / `page` / `offset`，都不给就按那条记录自动定位。不带 `failure_id` 时和以前一样：读当前文件，按 `reason` 猜位置。
+- **应答** `DbHexDump`：`dbnum`、`file_name`、`file_path`、`file_size`、`extent`、`page`、`page_count`、`page_size_words`、`page_size_bytes`、`page_size_assumed`、`offset`、`offset_hex`、`requested_length`、`actual_length`、`truncated`、`page_type_be`、`page_type_hex`、`page_kind`（可缺省）、`first_words_be`、`slice_sha256`、`diag_code`（可缺省，带尾部 `k=` CRC-8）、`highlights[]`（可缺省，高亮区间）、`header_fields[]`（可缺省，页首已知字段解码）、`auto_located_from`、`error_reason`、`lines[]`（`{ offset, offset_hex, hex, ascii, crc8? }`）、`text`；另有 `source`（`captured` 失败时保存的字节 / `current` 当前文件）、`failure_id`（按哪条记录打开的，可缺省）、`captured_at`（那段字节保存的时刻，RFC 3339，只有 `captured` 有）、`note`（给人看的一句话，可缺省，例如那条记录没存字节、给的是当前文件）。
+- **状态码**：参数对的请求读得出读不出都是 200，看 `state` 与 `reason`；后端没有这个接口（空体 404）时 `state = backend_too_old`。
+- **新旧混用**：老后端不认 `failure_id`、`view`，照旧读当前文件，应答里没有 `source`：客户端当 `current`，并写明显示的是当前文件、不是失败时保存的字节。老代理不转这两个参数，结果同老后端。老代理、老后端的 `failures_24h[]` 没有 `id`，客户端不带 `failure_id`，和以前一样。
+- **模拟数据**：带 `failure_id`、`view` 不是 `current` 时回 `source = captured`（带 `failure_id`、`captured_at`，`truncated = false`）；别的情况回 `source = current`。
 
 ---
 
