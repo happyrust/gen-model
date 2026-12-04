@@ -2,18 +2,18 @@
 //!
 //! 全部 `.surql` 权威脚本已收口至 `aios_core/resource/surreal/` 并在 `aios_core` 编译期嵌入，
 //! 本仓不再重复保存 `resource/surreal/` 副本。初始化时同时校验必需函数/表并将架构版本号与
-//! 变更日志写入 `surreal_schema_meta:current` 和 `surreal_schema_changelog`。
+//! 内嵌变更日志写入统一的 `storage_version:current`（`changelog` 数组字段）。
 
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
 pub use aios_core::function::{
     CURRENT_SCHEMA_VERSION, EMBEDDED_SURQL, REQUIRED_FUNCTIONS, REQUIRED_TABLES, RoomCodeVariant,
-    SCHEMA_CHANGELOG, SCHEMA_CHANGELOG_TABLE, SCHEMA_META_TABLE, SchemaChangelogEntry,
-    SchemaCheckReport, SchemaCheckStatus, SchemaInitOptions, SchemaMetaRecord,
-    StoredSchemaChangelog, check_surreal_schema, check_surreal_schema_on, embedded_script,
-    embedded_scripts_sha256, init_surreal_schema, init_surreal_schema_on, read_schema_changelog,
-    read_schema_changelog_on, read_schema_meta_on, replay_room_code_variant_on,
+    SCHEMA_CHANGELOG, SchemaChangelogEntry, SchemaCheckReport, SchemaCheckStatus,
+    SchemaInitOptions, SchemaMetaRecord, StoredSchemaChangelog, check_surreal_schema,
+    check_surreal_schema_on, embedded_script, embedded_scripts_sha256, init_surreal_schema,
+    init_surreal_schema_on, read_schema_changelog, read_schema_changelog_on, read_schema_meta_on,
+    replay_room_code_variant_on,
 };
 
 /// 把内置函数集灌进指定库，写入架构版本与变更日志，并执行初始化校验。
@@ -142,6 +142,23 @@ mod tests {
             .check()
             .expect("info statement");
         let info: Option<serde_json::Value> = response.take(0).expect("decode info");
+        let tables = info
+            .as_ref()
+            .and_then(|v| v.get("tables"))
+            .and_then(serde_json::Value::as_object)
+            .expect("tables object");
+        assert!(
+            tables.contains_key(aios_core::model_storage::STORAGE_VERSION_TABLE),
+            "INFO FOR DB 必须包含统一版本表 storage_version"
+        );
+        assert!(
+            !tables.contains_key("surreal_schema_meta"),
+            "旧表 surreal_schema_meta 必须已被清理"
+        );
+        assert!(
+            !tables.contains_key("surreal_schema_changelog"),
+            "旧表 surreal_schema_changelog 必须已被清理"
+        );
         let room_code = info
             .as_ref()
             .and_then(|v| v.get("functions"))

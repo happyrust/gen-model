@@ -23,12 +23,11 @@ use surrealdb::engine::any::{Any, connect};
 /// 第二条异步账的三张表（模型意图队列 / 固定区间恢复记录 / 副作用队列）随 ADR-072 D5 整体退役，
 /// Ref0 统计的两张表（`dbnum_info_table` / `dbnum_stats_state`）随 ADR-071 D6 退役，都不再列在
 /// 这里：库里没有它们，对拍也就没有可掩的。
-pub const CONTROL_PLANE_TABLES: [&str; 5] = [
+pub const CONTROL_PLANE_TABLES: [&str; 4] = [
     "dbnum_watermark",
     "dbnum_write_state",
     "queue_control",
-    aios_core::function::SCHEMA_META_TABLE,
-    aios_core::function::SCHEMA_CHANGELOG_TABLE,
+    aios_core::model_storage::STORAGE_VERSION_TABLE,
 ];
 
 /// 起一个全新的 `mem://` 实例并切到 `ns`/`db`。**不装 schema**——要生产 schema

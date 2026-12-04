@@ -88,7 +88,7 @@ dependencies = [
 name = "aios-database"
 version = "0.1.60"
 dependencies = [
- "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=9c621c72ef63631318fd711f3603e98660389e84)",
+ "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=272c21b499832c8a35d47c3669041f138d7c7dd6)",
  "anyhow",
  "approx 0.5.1",
  "async-once-cell",
@@ -220,7 +220,7 @@ dependencies = [
 [[package]]
 name = "aios_core"
 version = "0.2.0"
-source = "git+https://github.com/happyrust/old-aios-core.git?rev=2a96a2f32c2ef2e1fa8c135127c76bccfa090102#2a96a2f32c2ef2e1fa8c135127c76bccfa090102"
+source = "git+https://github.com/happyrust/old-aios-core.git?rev=272c21b499832c8a35d47c3669041f138d7c7dd6#272c21b499832c8a35d47c3669041f138d7c7dd6"
 dependencies = [
  "anyhow",
  "approx 0.5.1",
@@ -296,7 +296,7 @@ dependencies = [
 [[package]]
 name = "aios_core"
 version = "0.2.0"
-source = "git+https://github.com/happyrust/old-aios-core.git?rev=9c621c72ef63631318fd711f3603e98660389e84#9c621c72ef63631318fd711f3603e98660389e84"
+source = "git+https://github.com/happyrust/old-aios-core.git?rev=2a96a2f32c2ef2e1fa8c135127c76bccfa090102#2a96a2f32c2ef2e1fa8c135127c76bccfa090102"
 dependencies = [
  "anyhow",
  "approx 0.5.1",
@@ -6496,7 +6496,7 @@ checksum = "8b870d8c151b6f2fb93e84a13146138f05d02ed11c7e7c54f8826aaaf7c9f184"
 name = "pipe-model"
 version = "0.1.0"
 dependencies = [
- "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=9c621c72ef63631318fd711f3603e98660389e84)",
+ "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=272c21b499832c8a35d47c3669041f138d7c7dd6)",
  "glam 0.33.12",
  "serde",
 ]

@@ -1009,7 +1009,7 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
 
     // 统一 SurrealQL 架构初始化入口（aios_core）：
     // 若运行目录存在站点扩展 resource/surreal 则先加载，随后灌入 aios_core 编译期权威脚本、
-    // 矫正 hd/hh 房间码口径、写入 surreal_schema_meta:current 与 surreal_schema_changelog，
+    // 矫正 hd/hh 房间码口径、将架构元信息与内嵌变更日志写入统一的 storage_version:current，
     // 并执行必需函数/表/探针检查。
     let preload_started = Instant::now();
     let stage = startup_step_begin(
