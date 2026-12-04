@@ -19,7 +19,7 @@ publish = false
 description = "AVEVA E3D pipe modeling domain service (reverse-engineered semantics -> MutationBatch)"
 
 [dependencies]
-aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "2a96a2f32c2ef2e1fa8c135127c76bccfa090102", default-features = false }
+aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "9c621c72ef63631318fd711f3603e98660389e84", default-features = false }
 serde = { version = "1.0.137", features = ["derive"] }
 # NamedAttrValue::Vec3Type 用 glam::Vec3；版本必须与 aios_core 的 glam 0.33 一致，
 # 否则跨边界类型不匹配。

@@ -70,12 +70,19 @@ mod tests {
         }
     }
 
-    /// 权威 SurrealQL 脚本已统一收口至 `aios_core`，本仓根下不再重复维护 `resource/surreal`。
+    /// 权威 SurrealQL 脚本已统一收口至 `aios_core`，本仓根下不再重复维护 `resource/surreal/*.surql`。
     #[test]
     fn the_embedded_set_mirrors_the_resource_directory() {
+        let local_surql: Vec<_> = std::fs::read_dir("resource/surreal")
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("surql"))
+            .collect();
         assert!(
-            !std::path::Path::new("resource/surreal").exists(),
-            "gen-model 仓下不应再保留重复的 resource/surreal 目录，权威脚本统一放在 aios_core"
+            local_surql.is_empty(),
+            "gen-model 仓下不应再保留重复的 resource/surreal/*.surql，权威脚本统一放在 aios_core，发现: {local_surql:?}"
         );
         assert_eq!(EMBEDDED_SURQL.len(), 8);
         assert!(embedded_script("common.surql").is_some());

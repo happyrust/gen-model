@@ -171,7 +171,7 @@ parry3d = { git = "https://gitee.com/happydpc/parry.git", package = "parry3d", f
     "rkyv",
 ] }
 parry2d = { git = "https://gitee.com/happydpc/parry.git", package = "parry2d" }
-aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "d2b63ed74cda48f2065c6a2901249128d7b19db0", default-features = false }
+aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "9c621c72ef63631318fd711f3603e98660389e84", default-features = false }
 # Bevy 用 crates.io 的正式版（以前是 gitee.com/happydpc/bevy 的 fork），版本与 aios_core 里的声明一致。
 bevy_transform = { version = "0.20.1" }
 bevy_reflect = { version = "0.20.1" }
@@ -300,8 +300,8 @@ rmcp = { version = "=3.1.1", features = ["server", "transport-io"] }
 # pre-push 守卫（.githooks/pre-push）会挡住，不必靠记性。
 #
 # LOCAL-DEPS PATCH BEGIN
-[patch."https://github.com/happyrust/old-aios-core.git"]
-aios_core = { path = "../vendor/old-aios-core" }
+# [patch."https://github.com/happyrust/old-aios-core.git"]
+# aios_core = { path = "../vendor/old-aios-core" }
 # LOCAL-DEPS PATCH END
 #
 # ── nalgebra：依赖图里只留一份 ──────────────────────────────────────────────────────────────────

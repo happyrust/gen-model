@@ -320,10 +320,18 @@ $blankedNames = @($blankLog | Where-Object { $_.lines -gt 0 } | ForEach-Object {
 $absentNames = @($blankLog | Where-Object { $_.lines -eq 0 } | ForEach-Object { $_.key })
 Step "  后端配置模板：清空了 $($blankedNames.Count) 个键的值（$($blankedNames -join '、')）$(if ($absentNames.Count -gt 0) { '；模板里没有的：' + ($absentNames -join '、') })；留着的账号口令键：$(if ($keptLog.Count -gt 0) { $keptLog -join '、' } else { '没有' })"
 # 后端的 resource 里只带数据库函数脚本（和以前的发布包一样）；入口起后端之前把它们拷进后端的工作目录。
-$surrealSource = Join-Path (Get-Source 'backend_resource') 'surreal'
+# SurrealQL 权威脚本已统一收口至 vendor\old-aios-core\resource\surreal；优先读 backend_resource\surreal，缺失时回退到兄弟 vendor\old-aios-core。
+$backendRes = Get-Source 'backend_resource'
+$surrealSource = Join-Path $backendRes 'surreal'
+if (@(Get-ChildItem -LiteralPath $surrealSource -Filter '*.surql' -File -ErrorAction SilentlyContinue).Count -eq 0) {
+    $coreSurrealCandidate = Join-Path (Split-Path -Parent (Split-Path -Parent $backendRes)) 'vendor\old-aios-core\resource\surreal'
+    if (Test-Path -LiteralPath $coreSurrealCandidate -PathType Container) {
+        $surrealSource = $coreSurrealCandidate
+    }
+}
 $n = 0
 foreach ($file in @(Get-ChildItem -LiteralPath $surrealSource -Filter '*.surql' -File -ErrorAction SilentlyContinue)) { Copy-One $file.FullName "resource\surreal\$($file.Name)"; $n += 1 }
-if ($n -eq 0) { Fail "sources.backend_resource 下面没有 surreal\*.surql：$surrealSource" }
+if ($n -eq 0) { Fail "sources.backend_resource 下面和 vendor\old-aios-core\resource\surreal 都没有 *.surql：$surrealSource" }
 Step "  resource\surreal\：$n 个文件"
 # 配置表：后端也按「当前目录\resource」读，PBS 重建要的 ssc_level.xlsx、专业分类.xlsx 缺一张就拒绝重建。
 # 缺省带这两张，放在 resource\ 根下（入口起后端之前拷进后端的工作目录）；说明文件里的 backend_resource_files 可以换名单（写成空数组 = 一张不带）。

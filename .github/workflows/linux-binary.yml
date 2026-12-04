@@ -201,7 +201,11 @@ jobs:
           cp deploysrc/bundle/DbOption.toml dist/aios-database-linux-x64/DbOption.toml
           chmod +x dist/aios-database-linux-x64/install_backend.sh
           mkdir -p dist/aios-database-linux-x64/resource
-          cp -r gen-model/resource/surreal dist/aios-database-linux-x64/resource/
+          if [ -d vendor/old-aios-core/resource/surreal ]; then
+            cp -r vendor/old-aios-core/resource/surreal dist/aios-database-linux-x64/resource/
+          else
+            cp -r gen-model/resource/surreal dist/aios-database-linux-x64/resource/
+          fi
           # 目标机已经运行 install_backend.sh 校验过的 fork 版 SurrealDB。安装脚本会先核版本；
           # 不符合 rev 45013fc9 就拒绝部署，不能再从受限 GITHUB_TOKEN 下载历史 artifact。
 

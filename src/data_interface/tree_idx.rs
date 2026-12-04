@@ -6899,6 +6899,53 @@ mod tests {
             BTreeSet::from([sube, box1])
         );
 
+        // 缺失 pe 在 min_depth=0 时必须返回空数组，不得返回幽灵自身记录。
+        let missing_d0: Vec<Thing> = db
+            .query("RETURN fn::subtree_depth(pe:2_999999, 0, 2);")
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert!(missing_d0.is_empty());
+
+        // 已删中间容器下的孤儿孙件在 tree_idx 路径也不得混入 fn::subtree_depth。
+        let dead_sube = at(2, 42);
+        let orphan_box = at(2, 52);
+        seed(
+            &db,
+            format!(
+                "CREATE {} SET dbnum = {DB}, noun = 'SUBE', owner = {}, deleted = true;\n\
+                 {}\n\
+                 UPSERT dbnum_watermark:{DB} SET dbnum = {DB}, db_type = 'DESI', sesno = 11;",
+                dead_sube.to_pe_key(),
+                equi.to_pe_key(),
+                pe_row(orphan_box, Some(dead_sube), "BOX"),
+            ),
+        )
+        .await;
+        let _ = done(&db).await;
+        let d12_no_orphan: Vec<Thing> = db
+            .query(format!(
+                "RETURN fn::subtree_depth({}, 1, 2);",
+                equi.to_pe_key()
+            ))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(
+            d12_no_orphan
+                .into_iter()
+                .filter_map(latest_refno)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([sube, box1]),
+            "已删 SUBE 下的孤儿 BOX 不得进入 fn::subtree_depth"
+        );
+
         let d3_indexed: Vec<Thing> = db
             .query(format!(
                 "RETURN fn::subtree_depth({}, 3, 3);",
