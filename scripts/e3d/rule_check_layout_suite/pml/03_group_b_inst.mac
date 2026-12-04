@@ -1,0 +1,369 @@
+-- ============================================================================
+-- 03_group_b_inst.mac
+-- Module: Design
+-- Target DB: 250132
+-- Purpose: Group B instrument pressure-tapping root valves & thermowell/boss OLETs:
+--   * layout-012 (#186): Liquid root valve >= 1000mm above ground FLOOR (top Z=0)
+--   * layout-013 (#187): Gas root valve >= 2000mm below upper ceiling FLOOR (bottom Z=3500)
+--   * Edge Trap: H2O medium liquid root valve misclassified as gas due to 'H2' substring
+--   * layout-022 (#192 LT bimetal), layout-023 (#193 LT pressure),
+--     layout-024 (#194 ST temp switch), layout-025 (#195 YT test instrument):
+--     Vertical (+Z) and Lateral (+Y) OLET orientations with overhead/lateral beam obstacles
+--
+-- Dictionary Note:
+--   APS dictionary has 5086 UDAs but does NOT declare customer-private UDAs :YKSX or :ZD_FLUID
+--   (assigning :YKSX raises (99,532) Undefined UDA). Per suite specification, we populate:
+--     1) AvailableAPS UDA :MDSComment on BRAN, VALV, and OLET,
+--     2) Native standard text attributes FUNC / DESC / DUTY on BRAN,
+--     3) Tag substrings (1RCP...MP / LT / ST / YT) in element NAME.
+-- ============================================================================
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P RC-LAYOUT-03-GROUP-B-ALIVE
+
+/SITE-PIPING-AREA01
+OWNER
+!world = !!CE
+
+VAR !oldSites COLLECT ALL SITE WITH (NAME EQ '/RC-LAYOUT-B-INST') FOR CE
+DO !s VALUES !oldSites
+  !!CE = !s.dbref()
+  DELETE SITE
+ENDDO
+
+!!CE = !world
+NEW SITE /RC-LAYOUT-B-INST
+Q REF
+Q NAME
+NEW ZONE /RC-B-INST-ZONE
+Q REF
+Q NAME
+NEW PIPE /RC-B-PIPE-ROOTVALV
+PSPE /A3B
+!pipeRV = !!CE
+Q REF
+Q NAME
+
+-- ============================================================================
+-- B1. layout-012 (#186 Liquid root valve >=1000mm to ground Z=0) &
+--     layout-013 (#187 Gas root valve >=2000mm to ceiling Z=3500)
+-- Coordinates X=502000..518000, Y=20000 (inside slabs X=500000..570000, Y=0..30000).
+-- Upright VALV /A3B/VG100 (ORI Y IS N AND Z IS U): mins.z = z - 127, maxs.z = z + 905.
+-- Side-stem VALV /A3B/VG100 (ORI Y IS D AND Z IS N): mins.z = z - 178, maxs.z = z + 178.
+-- ============================================================================
+
+-- B-01 VIOLATION (layout-012): Liquid (WATER) root valve bottom mins.z = 827-127 = 700mm < 1000mm
+!!CE = !pipeRV
+NEW BRAN /RC-B-BRAN-012-LIQ-FAIL
+PSPE /A3B
+FUNC 'WATER'
+DESC 'ZD_FLUID=WATER'
+DUTY 'LIQUID'
+:MDSComment 'ZD_FLUID=WATER;YKSX=1RCP001MP'
+HBOR 100
+TBOR 100
+HPOS E 502000 N 20000 U 827 WRT /*
+TPOS E 504000 N 20000 U 827 WRT /*
+HDIR E
+TDIR W
+HSTU /A3B/PA100
+Q REF
+Q NAME
+
+NEW VALV /RC-B-VALV-012-LIQ-FAIL-1RCP001MP
+SPRE /A3B/VG100
+LSTU /A3B/PA100
+:MDSComment 'YKSX=1RCP001MP;ZD_FLUID=WATER'
+POS E 503000 N 20000 U 827 WRT /*
+ORI Y IS N AND Z IS U WRT /*
+Q REF
+Q NAME
+
+-- B-02 PASS (layout-012): Liquid (WATER) root valve bottom mins.z = 1427-127 = 1300mm >= 1000mm
+!!CE = !pipeRV
+NEW BRAN /RC-B-BRAN-012-LIQ-PASS
+PSPE /A3B
+FUNC 'WATER'
+DESC 'ZD_FLUID=WATER'
+DUTY 'LIQUID'
+:MDSComment 'ZD_FLUID=WATER;YKSX=1RCP002MP'
+HBOR 100
+TBOR 100
+HPOS E 505000 N 20000 U 1427 WRT /*
+TPOS E 507000 N 20000 U 1427 WRT /*
+HDIR E
+TDIR W
+HSTU /A3B/PA100
+Q REF
+Q NAME
+
+NEW VALV /RC-B-VALV-012-LIQ-PASS-1RCP002MP
+SPRE /A3B/VG100
+LSTU /A3B/PA100
+:MDSComment 'YKSX=1RCP002MP;ZD_FLUID=WATER'
+POS E 506000 N 20000 U 1427 WRT /*
+ORI Y IS N AND Z IS U WRT /*
+Q REF
+Q NAME
+
+-- B-03 VIOLATION (layout-013): Gas (GAS) root valve top maxs.z = 1822+178 = 2000mm -> ceiling gap = 3500-2000 = 1500mm < 2000mm
+!!CE = !pipeRV
+NEW BRAN /RC-B-BRAN-013-GAS-FAIL
+PSPE /A3B
+FUNC 'GAS'
+DESC 'ZD_FLUID=GAS'
+DUTY 'GAS'
+:MDSComment 'ZD_FLUID=GAS;YKSX=1RCP003MP'
+HBOR 100
+TBOR 100
+HPOS E 508000 N 20000 U 1822 WRT /*
+TPOS E 510000 N 20000 U 1822 WRT /*
+HDIR E
+TDIR W
+HSTU /A3B/PA100
+Q REF
+Q NAME
+
+NEW VALV /RC-B-VALV-013-GAS-FAIL-1RCP003MP
+SPRE /A3B/VG100
+LSTU /A3B/PA100
+:MDSComment 'YKSX=1RCP003MP;ZD_FLUID=GAS'
+POS E 509000 N 20000 U 1822 WRT /*
+ORI Y IS D AND Z IS N WRT /*
+Q REF
+Q NAME
+
+-- B-04 PASS (layout-013): Gas (STEAM) root valve top maxs.z = 922+178 = 1100mm -> ceiling gap = 3500-1100 = 2400mm >= 2000mm
+!!CE = !pipeRV
+NEW BRAN /RC-B-BRAN-013-GAS-PASS
+PSPE /A3B
+FUNC 'STEAM'
+DESC 'ZD_FLUID=STEAM'
+DUTY 'GAS'
+:MDSComment 'ZD_FLUID=STEAM;YKSX=1RCP004MP'
+HBOR 100
+TBOR 100
+HPOS E 511000 N 20000 U 922 WRT /*
+TPOS E 513000 N 20000 U 922 WRT /*
+HDIR E
+TDIR W
+HSTU /A3B/PA100
+Q REF
+Q NAME
+
+NEW VALV /RC-B-VALV-013-GAS-PASS-1RCP004MP
+SPRE /A3B/VG100
+LSTU /A3B/PA100
+:MDSComment 'YKSX=1RCP004MP;ZD_FLUID=STEAM'
+POS E 512000 N 20000 U 922 WRT /*
+ORI Y IS D AND Z IS N WRT /*
+Q REF
+Q NAME
+
+-- B-05 EDGE TRAP (H2O water misclassified as gas due to 'H2' substring):
+-- Upright valve at Z=827: bottom mins.z=700mm (<1000mm, true liquid violation),
+-- top maxs.z=1732mm (ceiling gap = 1768mm < 2000mm -> falsely flagged as gas violation in 39f3e731d!)
+!!CE = !pipeRV
+NEW BRAN /RC-B-BRAN-012-H2O-TRAP
+PSPE /A3B
+FUNC 'H2O'
+DESC 'ZD_FLUID=H2O'
+DUTY 'LIQUID-WATER'
+:MDSComment 'ZD_FLUID=H2O;YKSX=1RCP005MP'
+HBOR 100
+TBOR 100
+HPOS E 514000 N 20000 U 827 WRT /*
+TPOS E 516000 N 20000 U 827 WRT /*
+HDIR E
+TDIR W
+HSTU /A3B/PA100
+Q REF
+Q NAME
+
+NEW VALV /RC-B-VALV-012-H2O-TRAP-1RCP005MP
+SPRE /A3B/VG100
+LSTU /A3B/PA100
+:MDSComment 'YKSX=1RCP005MP;ZD_FLUID=H2O'
+POS E 515000 N 20000 U 827 WRT /*
+ORI Y IS N AND Z IS U WRT /*
+Q REF
+Q NAME
+
+-- ============================================================================
+-- B2. layout-022 (#192 LT), layout-023 (#193 LT), layout-024 (#194 ST), layout-025 (#195 YT)
+-- OLET /A3B/TOL:100_80 at Y=24000, Z=1500:
+--   * Upright (+Z): WVOL [x-63..x+63, 23937..24063, 1500..1608], max_span=126mm
+--     -> LT/ST threshold = 126 + 167 = 293mm; YT threshold = 126 + 277 = 403mm
+--   * Lateral (+Y North): WVOL [x-63..x+63, 24000..24108, 1437..1563], max_span=126mm
+-- ============================================================================
+/RC-B-INST-ZONE
+NEW PIPE /RC-B-PIPE-OLETS
+PSPE /A3B
+!pipeOlet = !!CE
+Q REF
+Q NAME
+
+-- B-06 VIOLATION (layout-022 & layout-023 LT upright): beam bottom Z=1758 -> clearance = 150mm < 293mm
+!!CE = !pipeOlet
+NEW BRAN /RC-B-BRAN-022-LT-UP-FAIL
+PSPE /A3B
+HBOR 100
+TBOR 100
+HPOS E 520200 N 24000 U 1500 WRT /*
+TPOS E 521800 N 24000 U 1500 WRT /*
+HDIR E
+TDIR W
+HSTU /A3B/PA100
+Q REF
+Q NAME
+
+NEW OLET /RC-B-OLET-LT-UP-FAIL
+SPRE /A3B/TOL:100_80
+LSTU /A3B/PA100
+:MDSComment 'YKSX=1RCP010LT;DIR=+Z'
+POS E 521000 N 24000 U 1500 WRT /*
+ORI Y IS E AND Z IS U WRT /*
+Q REF
+Q NAME
+
+-- B-07 PASS (layout-022 & layout-023 LT upright): beam bottom Z=2058 -> clearance = 450mm >= 293mm
+!!CE = !pipeOlet
+NEW BRAN /RC-B-BRAN-022-LT-UP-PASS
+PSPE /A3B
+HBOR 100
+TBOR 100
+HPOS E 523200 N 24000 U 1500 WRT /*
+TPOS E 524800 N 24000 U 1500 WRT /*
+HDIR E
+TDIR W
+HSTU /A3B/PA100
+Q REF
+Q NAME
+
+NEW OLET /RC-B-OLET-LT-UP-PASS
+SPRE /A3B/TOL:100_80
+LSTU /A3B/PA100
+:MDSComment 'YKSX=1RCP011LT;DIR=+Z'
+POS E 524000 N 24000 U 1500 WRT /*
+ORI Y IS E AND Z IS U WRT /*
+Q REF
+Q NAME
+
+-- B-08 VIOLATION (layout-024 ST upright): beam bottom Z=1768 -> clearance = 160mm < 293mm
+!!CE = !pipeOlet
+NEW BRAN /RC-B-BRAN-024-ST-UP-FAIL
+PSPE /A3B
+HBOR 100
+TBOR 100
+HPOS E 526200 N 24000 U 1500 WRT /*
+TPOS E 527800 N 24000 U 1500 WRT /*
+HDIR E
+TDIR W
+HSTU /A3B/PA100
+Q REF
+Q NAME
+
+NEW OLET /RC-B-OLET-ST-UP-FAIL
+SPRE /A3B/TOL:100_80
+LSTU /A3B/PA100
+:MDSComment 'YKSX=1RCP020ST;DIR=+Z'
+POS E 527000 N 24000 U 1500 WRT /*
+ORI Y IS E AND Z IS U WRT /*
+Q REF
+Q NAME
+
+-- B-09 EDGE TRAP / VIOLATION (layout-024 ST lateral +Y): OLET north face Y=24108, beam south Y=24258 -> +Y clearance = 150mm < 293mm!
+-- Tests lateral orientation resolution (E3D OLET has P1==P2 and P3=+Y; ORI 'Y IS E AND Z IS N' falls back to +Z in 39f3e731d)
+!!CE = !pipeOlet
+NEW BRAN /RC-B-BRAN-024-ST-SIDE-FAIL
+PSPE /A3B
+HBOR 100
+TBOR 100
+HPOS E 529200 N 24000 U 1500 WRT /*
+TPOS E 530800 N 24000 U 1500 WRT /*
+HDIR E
+TDIR W
+HSTU /A3B/PA100
+Q REF
+Q NAME
+
+NEW OLET /RC-B-OLET-ST-SIDE-FAIL
+SPRE /A3B/TOL:100_80
+LSTU /A3B/PA100
+:MDSComment 'YKSX=1RCP021ST;DIR=+Y'
+POS E 530000 N 24000 U 1500 WRT /*
+ORI Y IS E AND Z IS N WRT /*
+Q REF
+Q NAME
+
+-- B-10 PASS (layout-024 ST lateral +Y): OLET north face Y=24108, beam south Y=24558 -> +Y clearance = 450mm >= 293mm
+!!CE = !pipeOlet
+NEW BRAN /RC-B-BRAN-024-ST-SIDE-PASS
+PSPE /A3B
+HBOR 100
+TBOR 100
+HPOS E 532200 N 24000 U 1500 WRT /*
+TPOS E 533800 N 24000 U 1500 WRT /*
+HDIR E
+TDIR W
+HSTU /A3B/PA100
+Q REF
+Q NAME
+
+NEW OLET /RC-B-OLET-ST-SIDE-PASS
+SPRE /A3B/TOL:100_80
+LSTU /A3B/PA100
+:MDSComment 'YKSX=1RCP022ST;DIR=+Y'
+POS E 533000 N 24000 U 1500 WRT /*
+ORI Y IS E AND Z IS N WRT /*
+Q REF
+Q NAME
+
+-- B-11 VIOLATION (layout-025 YT upright): beam bottom Z=1858 -> clearance = 250mm < 403mm (126+277)
+!!CE = !pipeOlet
+NEW BRAN /RC-B-BRAN-025-YT-UP-FAIL
+PSPE /A3B
+HBOR 100
+TBOR 100
+HPOS E 535200 N 24000 U 1500 WRT /*
+TPOS E 536800 N 24000 U 1500 WRT /*
+HDIR E
+TDIR W
+HSTU /A3B/PA100
+Q REF
+Q NAME
+
+NEW OLET /RC-B-OLET-YT-UP-FAIL
+SPRE /A3B/TOL:100_80
+LSTU /A3B/PA100
+:MDSComment 'YKSX=1RCP030YT;DIR=+Z'
+POS E 536000 N 24000 U 1500 WRT /*
+ORI Y IS E AND Z IS U WRT /*
+Q REF
+Q NAME
+
+-- B-12 PASS (layout-025 YT upright): beam bottom Z=2128 -> clearance = 520mm >= 403mm
+!!CE = !pipeOlet
+NEW BRAN /RC-B-BRAN-025-YT-UP-PASS
+PSPE /A3B
+HBOR 100
+TBOR 100
+HPOS E 538200 N 24000 U 1500 WRT /*
+TPOS E 539800 N 24000 U 1500 WRT /*
+HDIR E
+TDIR W
+HSTU /A3B/PA100
+Q REF
+Q NAME
+
+NEW OLET /RC-B-OLET-YT-UP-PASS
+SPRE /A3B/TOL:100_80
+LSTU /A3B/PA100
+:MDSComment 'YKSX=1RCP031YT;DIR=+Z'
+POS E 539000 N 24000 U 1500 WRT /*
+ORI Y IS E AND Z IS U WRT /*
+Q REF
+Q NAME
+
+SAVEWORK 'RC layout suite 03_group_b_inst: Group B cases in db 250132'
+$P RC-LAYOUT-03-GROUP-B-DONE
+ALPHA LOG END

@@ -1,0 +1,31 @@
+/* 规范校验规则监控页（只读）：手写，不从旧分片生成；scripts/gate.mjs 按 main.ts 顺序核对。 */
+.rc-view{min-height:calc(100vh - 170px)}
+.rc-engines{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;padding:12px 16px 0}
+@media (max-width:1100px){.rc-engines{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:640px){.rc-engines{grid-template-columns:minmax(0,1fr)}}
+.rc-engine-card{display:flex;flex-direction:column;gap:4px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius);background:var(--soft)}
+.rc-engine-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.rc-engine-name{font-weight:600;font-size:13px}
+.rc-engine-num{font-family:var(--mono);font-size:18px;font-weight:600}
+.rc-engine-sub{font-family:var(--mono);font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rc-config{margin:12px 16px 0;padding:12px;border:1px solid var(--line);border-radius:var(--radius);background:var(--soft)}
+.rc-config-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.rc-config-title{font-weight:600;font-size:13px}
+.rc-config-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px}
+.rc-config-box{padding:8px 10px;border:1px solid var(--line);border-radius:var(--radius);background:var(--page);font-size:12px}
+.rc-config-box h4{margin:0 0 6px;font-size:12px;font-weight:600}
+.rc-cand-list{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:4px;font-family:var(--mono);font-size:11px}
+.rc-cand-item{display:flex;align-items:center;gap:6px;flex-wrap:wrap;word-break:break-all}
+.rc-kv{margin:0;display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 10px;font-size:12px}
+.rc-kv dt{color:var(--muted)}
+.rc-kv dd{margin:0;word-break:break-word}
+.rc-filters{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:12px 16px 0}
+.rc-search{min-width:220px;flex:1 1 240px}
+.rc-search input{width:100%}
+#rc-config-warning.db-banner{margin:0 0 8px}
+.rc-toggle{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--ink2);cursor:pointer}
+.rc-table-wrap{margin:10px 16px 16px}
+.rc-tags{display:flex;flex-wrap:wrap;gap:4px}
+.rc-summary-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;padding:0 16px 12px}
+.rc-summary-item{padding:8px 10px;border:1px solid var(--line);border-radius:var(--radius);background:var(--soft);font-size:12px}
+.rc-summary-val{margin-top:2px;font-weight:600}

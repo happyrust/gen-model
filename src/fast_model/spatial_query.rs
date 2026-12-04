@@ -445,10 +445,160 @@ pub trait ElementAttributes: Send + Sync {
     fn ancestor_of_noun(&self, _refno: RefU64, _noun: &str) -> Option<(RefU64, String)> {
         None
     }
+    /// 直接属主（`OWNER`），用于沿父级链折叠方向矩阵。
+    fn owner_of(&self, _refno: RefU64) -> Option<RefU64> {
+        None
+    }
+    /// 直接子元素 `(refno, uppercase_noun)` 列表；用于采集墙板名下未入正体空间树的负几何孔洞（#428）与遍历 `ISPE` 选型树（#426）。
+    fn children_of(&self, _parent: RefU64) -> Vec<(RefU64, String)> {
+        Vec::new()
+    }
+    /// 按 E3D 保温等级规范 `ISPE`（`SPEC -> SELE -> SPCO -> CATR.PARA[1]`，径向厚度 = `0.5 * PARA[1]`）
+    /// 解析保温层径向厚度（mm，#426）。缺省直接遍历 `children_of` + `attr_string_of`；生产实现带按会话换代的记忆缓存。
+    fn resolve_ispe_mm(
+        &self,
+        ispe: RefU64,
+        temp_c: Option<f64>,
+        bore_mm: Option<f64>,
+    ) -> Option<f32> {
+        walk_ispe_spec_tree(self, ispe, temp_c, bore_mm, 0)
+    }
+    /// 当前数据源会话代次（生产实现返回 >0；单测桩缺省为 0）。
+    fn lineage_epoch(&self) -> u64 {
+        0
+    }
 }
 
-/// `NamedAttrValue` → 属性原文。标量类给字符串，复合类型（数组/向量）与 `Invalid` 给 `None`——
-/// 调用方把「不是标量」当「读不出」，与属性不存在同一口径。
+/// 遍历 E3D `ISPE` 规范树（`SPEC -> SELE* -> SPCO -> CATR(SCOM).PARA[0]`），返回径向保温层厚度 `0.5 * PARA[0]`（mm）。
+pub fn walk_ispe_spec_tree<A: ElementAttributes + ?Sized>(
+    attrs: &A,
+    node_ref: RefU64,
+    temp_c: Option<f64>,
+    bore_mm: Option<f64>,
+    depth: usize,
+) -> Option<f32> {
+    if depth > 8 || node_ref == RefU64(0) {
+        return None;
+    }
+    let ques = attrs
+        .attr_string_of(node_ref, "QUES")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_uppercase();
+    let raw_children: Vec<(RefU64, String)> = attrs
+        .children_of(node_ref)
+        .into_iter()
+        .filter(|(_, noun)| matches!(noun.as_str(), "SELE" | "SPCO"))
+        .collect();
+    if raw_children.is_empty() {
+        return None;
+    }
+
+    let parse_num = |r: RefU64, k: &str| -> Option<f64> {
+        attrs
+            .attr_string_of(r, k)?
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+    };
+    let range_dist = |val: f64, lo: f64, hi: f64| -> f64 {
+        let (a, b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+        if val < a {
+            a - val
+        } else if val > b {
+            val - b
+        } else {
+            0.0
+        }
+    };
+
+    let ordered_candidates: Vec<(RefU64, String)> = if ques == "TYPE" {
+        let matched: Vec<_> = raw_children
+            .iter()
+            .filter(|(r, _)| {
+                let tans = attrs
+                    .attr_string_of(*r, "TANS")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_uppercase();
+                tans.is_empty() || tans == "ANY" || tans == "INSU"
+            })
+            .cloned()
+            .collect();
+        if matched.is_empty() {
+            raw_children
+        } else {
+            matched
+        }
+    } else if ques == "TEMP" {
+        let probe_t = temp_c.unwrap_or(0.0);
+        let mut scored: Vec<(f64, usize, (RefU64, String))> = raw_children
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (r, n))| {
+                let answ = parse_num(r, "ANSW").unwrap_or(f64::NEG_INFINITY);
+                let maxa = parse_num(r, "MAXA").unwrap_or(f64::INFINITY);
+                let d = range_dist(probe_t, answ, maxa);
+                (d, idx, (r, n))
+            })
+            .collect();
+        scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, _, item)| item).collect()
+    } else if ques.contains("BOR") {
+        let probe_b = bore_mm.unwrap_or(0.0);
+        let mut scored: Vec<(f64, usize, (RefU64, String))> = raw_children
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (r, n))| {
+                let answ = parse_num(r, "ANSW").unwrap_or(0.0);
+                let maxa = parse_num(r, "MAXA").unwrap_or(f64::INFINITY);
+                let d = if probe_b > 0.0 {
+                    range_dist(probe_b, answ, maxa)
+                } else {
+                    0.0
+                };
+                (d, idx, (r, n))
+            })
+            .collect();
+        scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, _, item)| item).collect()
+    } else {
+        raw_children
+    };
+
+    for (child_ref, child_noun) in ordered_candidates {
+        if child_noun == "SPCO" {
+            let Some(catr_str) = attrs.attr_string_of(child_ref, "CATR") else {
+                continue;
+            };
+            let Ok(catr_ref) = std::str::FromStr::from_str(catr_str.trim()) else {
+                continue;
+            };
+            if catr_ref == RefU64(0) {
+                continue;
+            }
+            if let Some(para_str) = attrs.attr_string_of(catr_ref, "PARA")
+                && let Some(first_tok) = para_str
+                    .split([',', ' '])
+                    .map(str::trim)
+                    .find(|s| !s.is_empty())
+                && let Ok(diam_add) = first_tok.parse::<f32>()
+            {
+                let radial = 0.5 * diam_add;
+                if radial.is_finite() && radial > 0.0 {
+                    return Some(radial);
+                }
+            }
+        } else if let Some(mm) = walk_ispe_spec_tree(attrs, child_ref, temp_c, bore_mm, depth + 1) {
+            return Some(mm);
+        }
+    }
+    None
+}
+
+/// `NamedAttrValue` → 属性原文。标量类与三维坐标/浮点参数向量格式化为字符串（`POSS`/`POSE`/`ORI`/`PARA` 等），
+/// 其余复合类型与 `Invalid` 给 `None`。
 pub fn named_attr_to_string(value: &aios_core::types::NamedAttrValue) -> Option<String> {
     use aios_core::types::NamedAttrValue::*;
     match value {
@@ -459,28 +609,106 @@ pub fn named_attr_to_string(value: &aios_core::types::NamedAttrValue) -> Option<
         IntegerType(i) => Some(i.to_string()),
         LongType(i) => Some(i.to_string()),
         F32Type(f) if f.is_finite() => Some(f.to_string()),
+        Vec3Type(v) if v.is_finite() => Some(format!("{},{},{}", v.x, v.y, v.z)),
+        F32VecType(xs) if !xs.is_empty() && xs.iter().all(|f| f.is_finite()) => Some(
+            xs.iter()
+                .map(f32::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        ),
         BoolType(b) => Some(b.to_string()),
-        RefU64Type(r) => Some(r.to_pdms_str()),
-        RefnoEnumType(r) => Some(r.refno().to_pdms_str()),
+        RefU64Type(r) => {
+            (*r != RefU64(0)).then(|| r.to_pdms_str())
+        }
+        RefnoEnumType(r) => {
+            (r.refno() != RefU64(0)).then(|| r.refno().to_pdms_str())
+        }
         _ => None,
     }
 }
 
+impl DirectTreeService {
+    /// 同一会话指纹（`lineage_epoch > 0`）下按线程缓存最近 512 个元素的 `NamedAttrMap`，
+    /// 避免规则校验对同一构件或父 `BRAN` 连续读取多个属性键（`INSU`/`ISPE`/`TEMP`/`HBOR`/`SPREF`）时重复解码记录。
+    fn cached_named_attmap(&self, refno: RefU64) -> Option<aios_core::NamedAttrMap> {
+        const SLOTS: usize = 512;
+        type SlotEntry = ((usize, u64, RefU64), Option<aios_core::NamedAttrMap>);
+        thread_local! {
+            static TL_ATTMAP: std::cell::RefCell<Vec<Option<SlotEntry>>> =
+                std::cell::RefCell::new(vec![None; SLOTS]);
+        }
+        let epoch = self.lineage_epoch();
+        if epoch == 0 {
+            return self.tree_store().named_attmap(refno).ok();
+        }
+        let svc_id = std::ptr::from_ref(self) as usize;
+        let idx = ((refno.0 as usize).wrapping_mul(0x9E37_79B9_7F4A_7C15)) & (SLOTS - 1);
+        let key = (svc_id, epoch, refno);
+        let cached = TL_ATTMAP.with(|cell| {
+            let slots = cell.borrow();
+            slots[idx].as_ref().and_then(|(k, v)| (*k == key).then(|| v.clone()))
+        });
+        if let Some(hit) = cached {
+            return hit;
+        }
+        let fetched = self.tree_store().named_attmap(refno).ok();
+        TL_ATTMAP.with(|cell| {
+            cell.borrow_mut()[idx] = Some((key, fetched.clone()));
+        });
+        fetched
+    }
+
+    /// 同一非零会话指纹下共享的 `LineageStep`（`TYPE` / `NAME` / `OWNER`）记忆表；会话前进时整表自动换代。
+    fn shared_lineage_step(
+        &self,
+        epoch: u64,
+        refno: RefU64,
+    ) -> Option<crate::fast_model::spatial_discipline::LineageStep> {
+        use crate::fast_model::spatial_discipline::LineageStep;
+        type StepMap = dashmap::DashMap<RefU64, Option<LineageStep>>;
+        static STEP_MEMO: std::sync::OnceLock<std::sync::RwLock<(u64, Arc<StepMap>)>> =
+            std::sync::OnceLock::new();
+
+        let lock = STEP_MEMO.get_or_init(|| std::sync::RwLock::new((0, Arc::new(dashmap::DashMap::new()))));
+        let map = {
+            let guard = lock.read().unwrap_or_else(|e| e.into_inner());
+            if guard.0 == epoch {
+                Arc::clone(&guard.1)
+            } else {
+                drop(guard);
+                let mut w = lock.write().unwrap_or_else(|e| e.into_inner());
+                if w.0 != epoch {
+                    *w = (epoch, Arc::new(dashmap::DashMap::new()));
+                }
+                Arc::clone(&w.1)
+            }
+        };
+        if let Some(hit) = map.get(&refno) {
+            return hit.clone();
+        }
+        let step = DirectTreeService::lineage_step(self, refno);
+        map.insert(refno, step.clone());
+        step
+    }
+}
+
 impl ElementAttributes for DirectTreeService {
+    fn lineage_epoch(&self) -> u64 {
+        DirectTreeService::lineage_epoch(self)
+    }
     fn branch_root_of(&self, refno: RefU64) -> Option<RefU64> {
-        self.ancestors(refno)
-            .ok()?
-            .into_iter()
-            .find_map(|ancestor| {
-                let root = ancestor.refno();
-                (ElementAttributes::noun_of(self, root).as_deref() == Some("BRAN")).then_some(root)
-            })
+        self.ancestor_of_noun(refno, "BRAN").map(|(r, _)| r)
     }
     fn dbnum_of(&self, refno: RefU64) -> Option<u32> {
         DirectTreeService::dbnum_of(self, refno)
     }
 
     fn name_of(&self, refno: RefU64) -> Option<String> {
+        let epoch = self.lineage_epoch();
+        if epoch > 0 {
+            let step = self.shared_lineage_step(epoch, refno)?;
+            return (!step.name.is_empty()).then_some(step.name);
+        }
         DirectTreeService::name_of(self, refno)
     }
 
@@ -500,6 +728,12 @@ impl ElementAttributes for DirectTreeService {
     }
 
     fn noun_of(&self, refno: RefU64) -> Option<String> {
+        let epoch = self.lineage_epoch();
+        if epoch > 0 {
+            let step = self.shared_lineage_step(epoch, refno)?;
+            let upper = step.noun.trim().to_ascii_uppercase();
+            return (!upper.is_empty()).then_some(upper);
+        }
         DirectTreeService::noun_of(self, refno)
             .ok()
             .map(|noun| noun.trim().to_ascii_uppercase())
@@ -507,13 +741,47 @@ impl ElementAttributes for DirectTreeService {
     }
 
     fn attr_string_of(&self, refno: RefU64, key: &str) -> Option<String> {
-        let map = self.tree_store().named_attmap(refno).ok()?;
-        named_attr_to_string(map.get(key)?)
+        let trimmed = key.trim();
+        if let Some(bare) = trimmed.strip_prefix(':') {
+            return self
+                .uda_attr_value(refno, bare)
+                .and_then(|v| named_attr_to_string(&v));
+        }
+        if let Some(map) = self.cached_named_attmap(refno)
+            && let Some(val) = map.get(trimmed)
+        {
+            return named_attr_to_string(val);
+        }
+        self.uda_attr_value(refno, trimmed)
+            .and_then(|v| named_attr_to_string(&v))
     }
 
 
     fn ancestor_of_noun(&self, refno: RefU64, noun: &str) -> Option<(RefU64, String)> {
         let target = noun.trim().to_ascii_uppercase();
+        if target.is_empty() {
+            return None;
+        }
+        let epoch = self.lineage_epoch();
+        if epoch > 0 {
+            let mut seen = HashSet::new();
+            let mut current = refno;
+            let mut found: Option<(RefU64, String)> = None;
+            while current.0 != 0 {
+                if !seen.insert(current) || seen.len() > 4096 {
+                    return None;
+                }
+                let step = self.shared_lineage_step(epoch, current)?;
+                if found.is_none() && step.noun.trim().eq_ignore_ascii_case(&target) {
+                    found = Some((current, step.name));
+                }
+                match step.owner {
+                    Some(owner) if owner.0 != 0 => current = owner,
+                    _ => break,
+                }
+            }
+            return found;
+        }
         self.ancestors(refno)
             .ok()?
             .into_iter()
@@ -528,6 +796,48 @@ impl ElementAttributes for DirectTreeService {
                     },
                 )
             })
+    }
+
+    fn owner_of(&self, refno: RefU64) -> Option<RefU64> {
+        let epoch = self.lineage_epoch();
+        if epoch > 0 {
+            return self.shared_lineage_step(epoch, refno)?.owner;
+        }
+        let map = self.cached_named_attmap(refno)?;
+        map.get_refu64("OWNER")
+            .filter(|owner| owner.0 != 0 && *owner != refno)
+    }
+
+    fn children_of(&self, parent: RefU64) -> Vec<(RefU64, String)> {
+        DirectTreeService::children(self, parent)
+            .map(|nodes| {
+                nodes
+                    .into_iter()
+                    .map(|n| (n.refno.refno(), n.noun.trim().to_ascii_uppercase()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn resolve_ispe_mm(
+        &self,
+        ispe: RefU64,
+        temp_c: Option<f64>,
+        bore_mm: Option<f64>,
+    ) -> Option<f32> {
+        let epoch = self.lineage_epoch();
+        if epoch == 0 {
+            return walk_ispe_spec_tree(self, ispe, temp_c, bore_mm, 0);
+        }
+        let t_key = temp_c.map(|t| (t * 10.0).round() as i32).unwrap_or(i32::MIN);
+        let b_key = bore_mm.map(|b| (b * 10.0).round() as i32).unwrap_or(0);
+        let key = (ispe, t_key, b_key);
+        if let Some(hit) = self.cached_ispe_mm(&key) {
+            return hit;
+        }
+        let val = walk_ispe_spec_tree(self, ispe, temp_c, bore_mm, 0);
+        self.store_cached_ispe_mm(key, val);
+        val
     }
 }
 

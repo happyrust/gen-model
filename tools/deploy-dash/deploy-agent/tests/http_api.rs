@@ -2099,3 +2099,118 @@ async fn db_endpoints_on_a_real_site_say_not_configured_and_db_down() {
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rule_check_overview_serves_mock_get_and_rejects_bad_methods_or_paths() {
+    let root = temp_root("rule-check-http");
+    let h = start_mock(&root, FixtureName::RunningHealthy).await;
+    let addr = h.local_addr();
+
+    let info: proto::AgentInfo = get(addr, "/v1/info").await.json();
+    assert!(info.caps.iter().any(|c| c == proto::CAP_RULE_CHECK), "{:?}", info.caps);
+
+    let r = get(addr, proto::paths::RULE_CHECK_OVERVIEW).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let reply: proto::RuleCheckOverviewReply = r.json();
+    assert_eq!((reply.ready_engines, reply.total_engines, reply.total_rules), (4, 4, 8));
+    assert!(!reply.rules.is_empty());
+    assert_eq!(reply.config.state, proto::RuleCheckConfigState::Loaded);
+
+    let r_site = get(addr, "/v1/sites/AvevaMarineSample/rule-check/overview").await;
+    assert_eq!(r_site.status, 200, "{}", r_site.body);
+
+    let r405 = post(addr, proto::paths::RULE_CHECK_OVERVIEW, "{}").await;
+    assert_eq!((r405.status, r405.header("Allow")), (405, Some("GET")));
+
+    let r404 = get(addr, "/v1/rule-check/unknown").await;
+    assert_eq!(r404.status, 404);
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rule_check_overview_real_site_respects_first_run_offline_and_live_backend() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::net::TcpListener;
+
+    let root = temp_root("rule-check-real");
+    let (h, script) = start_scripted(&root).await;
+    let addr = h.local_addr();
+
+    // 1) 未配置（first_run=true，即使带默认 8022 端口行）：Disabled，不盲探端口
+    let mut snap = stack_state(false);
+    snap.first_run = true;
+    script.push(BackendEvent::Snapshot(Box::new(snap)));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let r1: proto::RuleCheckOverviewReply = get(addr, proto::paths::RULE_CHECK_OVERVIEW).await.json();
+    assert!(!r1.backend_enabled);
+    assert!(!r1.backend_reachable);
+    assert!(r1.engines.iter().all(|e| e.state == proto::RuleCheckEngineState::Disabled));
+    assert_eq!(r1.config.backend_supports_config, None);
+
+    // 2) 已配置但后端 Stopped（端口被外来监听器占着时也绝不探测）
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let be_port = listener.local_addr().unwrap().port();
+    let touched = Arc::new(AtomicBool::new(false));
+    let mode_closure = Arc::new(AtomicBool::new(false));
+    let touched_srv = touched.clone();
+    let mode_srv = mode_closure.clone();
+    let srv_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            touched_srv.store(true, Ordering::SeqCst);
+            let closure = mode_srv.load(Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+                let body = match (closure, path) {
+                    (false, "/api/v1/rule-check/rules") => r#"[{"id":"layout-001","issue":178,"discipline":"布置","title":"净距","requirement":">=100","threshold_mm":100.0,"unit":"mm"}]"#,
+                    (true, "/api/v1/rule-check/rules") => r#"[{"id":"layout-001","issue":178,"discipline":"布置","title":"净距","requirement":">=100","threshold_mm":100.0,"unit":"mm","precise_refinable":true}]"#,
+                    _ => "[]",
+                };
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    std::fs::write(root.join("stack.toml"), format!("[backend]\nport = {be_port}\n")).unwrap();
+    std::fs::create_dir_all(root.join("work").join("backend")).unwrap();
+    std::fs::write(root.join("work").join("backend").join("rule_check.toml"), "[rooms]\ndoor_search_margin_mm = 550\n").unwrap();
+    let mut down_snap = stack_state(false);
+    down_snap.services[1].port = be_port;
+    script.push(BackendEvent::Snapshot(Box::new(down_snap)));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let r2: proto::RuleCheckOverviewReply = get(addr, proto::paths::RULE_CHECK_OVERVIEW).await.json();
+    assert!(r2.backend_enabled);
+    assert!(!r2.backend_reachable);
+    assert!(!touched.load(Ordering::SeqCst), "后端未 Ok 时不得打开测试监听端口");
+    assert!(r2.engines.iter().all(|e| e.state == proto::RuleCheckEngineState::Offline));
+    assert_eq!(r2.config.state, proto::RuleCheckConfigState::Loaded);
+    assert_eq!(r2.config.backend_supports_config, None);
+    assert_eq!(r2.config.rooms_summary.as_ref().and_then(|r| r.door_search_margin_mm), Some(550.0));
+
+    // 3) 后端 Ok：先模拟旧版目录（无 precise_refinable/relation）→ false，再切到 closure 版 → true
+    let mut ok_snap = stack_state(true);
+    ok_snap.services[1].port = be_port;
+    script.push(BackendEvent::Snapshot(Box::new(ok_snap)));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let r3: proto::RuleCheckOverviewReply = get(addr, proto::paths::RULE_CHECK_OVERVIEW).await.json();
+    assert!(r3.backend_reachable);
+    assert_eq!(r3.ready_engines, 4);
+    assert_eq!(r3.config.backend_supports_config, Some(false));
+
+    mode_closure.store(true, Ordering::SeqCst);
+    let r4: proto::RuleCheckOverviewReply = get(addr, proto::paths::RULE_CHECK_OVERVIEW).await.json();
+    assert_eq!(r4.config.backend_supports_config, Some(true));
+
+    srv_handle.abort();
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
