@@ -28,6 +28,11 @@ const RANGE_TABLES: &[&str] = &[
     // 房间/面板留下悬空 room_panel_relate 边，两表就此对不上（ADR-010 D4 幽灵
     // 形态的同类）。
     "room_panel_relate",
+    // `room_panel_anchor` 是跨库房间面板锚点表（`room_anchor_sync` 写入）：record id 为面板的
+    // `<ref0>_<ref1>`（归属面板所在库），带 `dbnum` 字段。纳入 Ref0 区间清库集后，整库清库
+    // （`DropRow` / `ResetForReinit`）、整库模型面清理与核对都会按面板 Ref0 区间清/数本库锚点，
+    // `RestartInitializationData` 自动跳过它（不动模型面），且不碰其它库的锚点。
+    "room_panel_anchor",
     "ref_rev",
     "geo_relate",
     // 几何行的另外三张表（2026-09-07）：record id 与 `inst_relate` 同为 `<ref0>_<ref1>`
@@ -403,6 +408,7 @@ pub(crate) fn render_rollback(
     deletes.push(format!(
         "DELETE room_panel_relate WHERE out.dbnum = {dbnum};"
     ));
+    deletes.push(format!("DELETE {};", room_panel_anchor_scope_of(dbnum)));
 
     // 水位那一句：退哪几面就 min 哪几枚，都是 min 不是赋值——已经更低的水位不许被抬上来；
     // `state_revision` 前进，读者据它知道这一格换过代。
@@ -682,6 +688,17 @@ fn room_member_scope_of(ref0: &str) -> String {
     format!("{ROOM_MEMBER_EDGE_TABLE} WHERE out >= pe:{ref0}_0 AND out <= pe:{ref0}_{RANGE_END}")
 }
 
+/// 本库的房间面板锚点：`room_panel_anchor` 的记录 id 是面板的 `<ref0>_<ref1>`（归属面板所在库）。
+///
+/// 同时匹配 `dbnum = {dbnum}`（`room_anchor_sync` 写入的面板库号，房间库尚未属性解析入库、`pe` 无行时
+/// 也能精准圈到本库）与 `type::thing('pe', record::id(id)).dbnum = {dbnum}`（兜底此前未带 `dbnum` 列的
+/// 历史锚点行）。两支都只认本库 `dbnum`，绝不误删其它库的锚点；不含 `SELECT`，满足回退 W3 纪律。
+fn room_panel_anchor_scope_of(dbnum: u32) -> String {
+    format!(
+        "room_panel_anchor WHERE dbnum = {dbnum} OR type::thing('pe', record::id(id)).dbnum = {dbnum}"
+    )
+}
+
 /// 整库模型清理里按 id 的 Ref0 区间删 / 数的表：模型面的表去掉 `room_relate`。
 fn is_ranged_model_face_table(table: &str) -> bool {
     is_model_face_range_table(table) && table != ROOM_MEMBER_EDGE_TABLE
@@ -699,8 +716,9 @@ pub(crate) struct ModelFaceRender {
     pub composite_deletes: Vec<String>,
     /// 模型面的表按 id 的 Ref0 区间删的那些——`room_relate` 不在里面（[`is_ranged_model_face_table`]）。
     pub range_deletes: Vec<String>,
-    /// 房间两张边表按谓词删的那几句：`room_relate` 每个 Ref0 一句、按构件端（[`room_member_scope_of`]）；
-    /// `room_panel_relate` 一句、按 `in.dbnum`（房间与它的面板同库，id 区间之外再兜一次）。
+    /// 房间边与面板锚点按谓词删的那几句：`room_relate` 每个 Ref0 一句、按构件端（[`room_member_scope_of`]）；
+    /// `room_panel_relate` 一句、按 `in.dbnum`（房间与它的面板同库，id 区间之外再兜一次）；
+    /// `room_panel_anchor` 一句、按面板所在库（[`room_panel_anchor_scope_of`]，无 `pe` / 历史行都能圈到本库）。
     pub room_predicates: Vec<String>,
     pub metadata: Vec<String>,
 }
@@ -732,6 +750,7 @@ pub(crate) fn render_model_face_wipe(dbnum: u32, ref0s: &[String]) -> ModelFaceR
     room_predicates.push(format!(
         "DELETE room_panel_relate WHERE out.dbnum = {dbnum};"
     ));
+    room_predicates.push(format!("DELETE {};", room_panel_anchor_scope_of(dbnum)));
     let metadata = vec![
         crate::fast_model::aabb_tree::render_spatial_epoch_bump(),
         format!(
@@ -1559,6 +1578,7 @@ fn render_model_face_verify(dbnum: u32, ref0s: &[String]) -> Vec<String> {
     // 不清别库构件算在本库面板名下的边（2026-11-22）。`room_panel_relate` 两端各数一遍，防跨库面板残留。
     checks.push(format!("room_panel_relate WHERE in.dbnum = {dbnum}"));
     checks.push(format!("room_panel_relate WHERE out.dbnum = {dbnum}"));
+    checks.push(room_panel_anchor_scope_of(dbnum));
     checks
 }
 
@@ -1861,7 +1881,16 @@ pub(crate) async fn wipe_dbnum_rows_on(
         &crate::data_interface::tree_idx::render_wipe(dbnum),
     )
     .await?;
+    // 本库 `room_panel_anchor` 在删 `pe` 之前先按 `dbnum` / `pe.dbnum` 谓词兜底清一次：
+    // 即使库尚无 `pe` 行（未建基线的房间库 / 重试中途）或历史锚点行未落 `dbnum` 列，也能精准清干净而不碰它库；
+    // `RestartInitializationData` 不动模型面，跳过。
+    let anchor_deletes = if watermark == WatermarkDisposal::RestartInitializationData {
+        Vec::new()
+    } else {
+        vec![format!("DELETE {};", room_panel_anchor_scope_of(dbnum))]
+    };
     execute_phase(db, "delete composite-keyed model edges", &composite).await?;
+    execute_phase(db, "delete room panel anchors", &anchor_deletes).await?;
     execute_phase(db, "delete owner relations", &relations).await?;
     execute_phase(db, "delete Ref0 ranges", &ranges).await?;
     execute_transactional_phase(db, "delete dbnum metadata", &metadata).await?;
@@ -2270,6 +2299,7 @@ mod tests {
         );
         assert!(sql.contains("DELETE room_relate WHERE in.dbnum = 7997;"));
         assert!(sql.contains("DELETE room_relate WHERE out.dbnum = 7997;"));
+        assert!(sql.contains("DELETE room_panel_anchor WHERE dbnum = 7997 OR type::thing('pe', record::id(id)).dbnum = 7997;"));
         let watermark = &model_only.control[0];
         assert!(
             !watermark.contains("applied_sesno") && !watermark.contains(" sesno ="),
@@ -2302,6 +2332,7 @@ mod tests {
         assert!(sql.contains("DELETE room_relate WHERE out.dbnum = 7997;"));
         assert!(sql.contains("DELETE room_panel_relate WHERE in.dbnum = 7997;"));
         assert!(sql.contains("DELETE room_panel_relate WHERE out.dbnum = 7997;"));
+        assert!(sql.contains("DELETE room_panel_anchor WHERE dbnum = 7997 OR type::thing('pe', record::id(id)).dbnum = 7997;"));
         let watermark = &room_only.control[0];
         assert!(
             !watermark.contains("math::min"),
@@ -2372,10 +2403,12 @@ mod tests {
         );
         // 房间边行上没有 dbnum 列，谓词落在两端解引用上：`in`（面板 / 房间那一端的 pe 行）
         // 与 `out`（构件那一端的 pe 行）。只发 `in` 会漏掉「本库构件、别库面板」的跨库成员边。
+        // 面板锚点按 `dbnum` 列与历史无列回退 `pe.dbnum` 双条件精准落在本库。
         at("DELETE room_relate WHERE in.dbnum = 7997;");
         at("DELETE room_relate WHERE out.dbnum = 7997;");
         at("DELETE room_panel_relate WHERE in.dbnum = 7997;");
         at("DELETE room_panel_relate WHERE out.dbnum = 7997;");
+        at("DELETE room_panel_anchor WHERE dbnum = 7997 OR type::thing('pe', record::id(id)).dbnum = 7997;");
         assert!(
             !sql.contains("DELETE room_relate WHERE dbnum ="),
             "边行没有 dbnum 列，那个谓词会静默删不掉任何东西:\n{sql}"
@@ -2571,6 +2604,7 @@ mod tests {
                 "tubi_relate",
                 "room_relate",
                 "room_panel_relate",
+                "room_panel_anchor",
                 "geo_relate",
                 "inst_info",
                 "aabb",
@@ -2604,6 +2638,8 @@ mod tests {
                     .to_string(),
                 "DELETE room_panel_relate WHERE in.dbnum = 7997;".to_string(),
                 "DELETE room_panel_relate WHERE out.dbnum = 7997;".to_string(),
+                "DELETE room_panel_anchor WHERE dbnum = 7997 OR type::thing('pe', record::id(id)).dbnum = 7997;"
+                    .to_string(),
             ]
         );
         let two = render_model_face_wipe(7997, &["24381".into(), "16189".into()]);
@@ -2616,8 +2652,10 @@ mod tests {
                     .to_string(),
                 "DELETE room_panel_relate WHERE in.dbnum = 7997;".to_string(),
                 "DELETE room_panel_relate WHERE out.dbnum = 7997;".to_string(),
+                "DELETE room_panel_anchor WHERE dbnum = 7997 OR type::thing('pe', record::id(id)).dbnum = 7997;"
+                    .to_string(),
             ],
-            "每个 Ref0 一句按构件端删，房间 → 面板两端各一句"
+            "每个 Ref0 一句按构件端删，房间 → 面板两端与面板锚点各一句"
         );
         for disposal in [
             WatermarkDisposal::DropRow,
@@ -2653,6 +2691,7 @@ mod tests {
                     "tubi_relate",
                     "room_relate",
                     "room_panel_relate",
+                    "room_panel_anchor",
                     "ref_rev",
                     "geo_relate",
                     "inst_info",
@@ -3386,6 +3425,9 @@ mod tests {
             "room_panel_relate WHERE in.dbnum = 7997".to_string(),
             "room_panel_relate WHERE out.dbnum = 7997".to_string(),
             "room_panel_relate:24381_0..24381_9999999999".to_string(),
+            "room_panel_anchor:24381_0..24381_9999999999".to_string(),
+            "room_panel_anchor WHERE dbnum = 7997 OR type::thing('pe', record::id(id)).dbnum = 7997"
+                .to_string(),
             "tubi_relate:24381_0..24381_9999999999".to_string(),
             "pe_ptset:16189_0..16189_9999999999".to_string(),
         ] {
@@ -3398,8 +3440,8 @@ mod tests {
         );
         assert_eq!(
             checks.len(),
-            9 * 2 + 2 * 2 + 3,
-            "九张模型面表 × 两个 Ref0（room_relate 那一张按构件端）、两张复合键边表 × 两个 Ref0、管身按列、房间 → 面板两端各一句"
+            10 * 2 + 2 * 2 + 4,
+            "十张模型面表 × 两个 Ref0（room_relate 那一张按构件端）、两张复合键边表 × 两个 Ref0、管身按列、房间 → 面板两端与面板锚点各一句"
         );
 
         for disposal in [
@@ -4183,5 +4225,211 @@ mod tests {
             .await
             .expect("剩下的都是别的库的构件的边，其中两条算在 7997 的面板名下：不算 7997 的残留");
         assert_eq!(room_edge_ids(&db, "room_relate").await.len(), 5);
+    }
+
+    /// 跨库 `room_panel_anchor` 种子：
+    /// - 库 A（7997，Ref0 24381）：一条带 `dbnum = 7997`（新格式）、一条无 `dbnum` 列（历史行，靠 `pe` 或 Ref0 区间识别）；
+    /// - 库 B（8000，Ref0 24384）：一条带 `dbnum = 8000`（新格式）、一条无 `dbnum` 列（历史行，`pe` 在 8000）。
+    async fn seed_two_library_room_panel_anchors(db: &Surreal<Any>, with_7997_pe: bool) {
+        let mut sql = String::from(
+            "CREATE pe:24384_7 SET dbnum = 8000, noun = 'PANE';\
+             CREATE pe:24384_8 SET dbnum = 8000, noun = 'PANE';\
+             UPSERT room_panel_anchor:⟨24381_10⟩ SET dbnum = 7997, panel_refno = '24381_10', \
+                 room_refno = '24381_1', room_num = 'R101', room_code = '1RX-R101', generation = 'g1';\
+             UPSERT room_panel_anchor:⟨24381_11⟩ SET panel_refno = '24381_11', \
+                 room_refno = '24381_1', room_num = 'R101', room_code = '1RX-R101', generation = 'g1';\
+             UPSERT room_panel_anchor:⟨24384_7⟩ SET dbnum = 8000, panel_refno = '24384_7', \
+                 room_refno = '24384_1', room_num = 'R201', room_code = '2RX-R201', generation = 'g1';\
+             UPSERT room_panel_anchor:⟨24384_8⟩ SET panel_refno = '24384_8', \
+                 room_refno = '24384_1', room_num = 'R201', room_code = '2RX-R201', generation = 'g1';",
+        );
+        if with_7997_pe {
+            sql.push_str(
+                "CREATE pe:24381_10 SET dbnum = 7997, noun = 'PANE';\
+                 CREATE pe:24381_11 SET dbnum = 7997, noun = 'PANE';\
+                 CREATE dbnum_watermark:7997 SET applied_sesno = 4, sesno = 4, model_sesno = 4, state_revision = 1;",
+            );
+        }
+        db.query(sql).await.unwrap().check().unwrap();
+    }
+
+    /// 整库模型面清理（已初始化、初始化入口清残留、未建基线清理）与核对：清库 A（7997）时
+    /// 同步清掉库 A 的 `room_panel_anchor`（含带 `dbnum` 与历史无列行），且完整保留库 B（8000）的锚点。
+    #[tokio::test]
+    async fn model_face_wipes_clear_own_room_panel_anchors_and_keep_other_libraries() {
+        // 1. 已初始化库的整库模型面清理
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("anchor_wipe").use_db("model_face").await.unwrap();
+        seed_two_library_room_panel_anchors(&db, true).await;
+        // 另加一条未落在 `pe` Ref0 里的本库新锚点（另一 extent Ref0 16189，dbnum 仍为 7997）
+        db.query(
+            "UPSERT room_panel_anchor:⟨16189_5⟩ SET dbnum = 7997, panel_refno = '16189_5', \
+             room_refno = '16189_1', room_num = 'R109', room_code = '1RX-R109', generation = 'g1';",
+        )
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+
+        wipe_dbnum_model_face_on(&db, 7997).await.unwrap();
+        assert_eq!(
+            room_edge_ids(&db, "room_panel_anchor").await,
+            vec!["24384_7".to_string(), "24384_8".to_string()],
+            "清理 7997 模型面后应删光 7997 的全部锚点（含另一 extent），8000 的锚点一条不少"
+        );
+
+        // 核对步骤：只剩 8000 锚点时通过；若 7997 留下一条锚点（不论按 Ref0 还是按 dbnum）必须报错
+        verify_model_face_gone_on(&db, 7997, &["24381".to_string()])
+            .await
+            .expect("8000 的锚点不算 7997 的残留");
+        db.query(
+            "UPSERT room_panel_anchor:⟨16189_9⟩ SET dbnum = 7997, panel_refno = '16189_9', generation = 'g1';",
+        )
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+        let err = format!(
+            "{:#}",
+            verify_model_face_gone_on(&db, 7997, &["24381".to_string()])
+                .await
+                .expect_err("7997 留有 room_panel_anchor 必须被 verify 拦截")
+        );
+        assert!(err.contains("room_panel_anchor"), "{err}");
+
+        // 2. 初始化入口清残留（7997 无 pe，仅有按需生成的 inst_relate 与两库锚点）
+        let db_entry = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db_entry
+            .use_ns("anchor_wipe")
+            .use_db("entry_clear")
+            .await
+            .unwrap();
+        seed_two_library_room_panel_anchors(&db_entry, false).await;
+        db_entry
+            .query("INSERT INTO inst_relate [{id: inst_relate:⟨24381_100⟩, in: pe:⟨24381_100⟩, dbnum: 7997}];")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        crate::data_interface::dbnum_initialize::clear_model_face_before_initial_on(&db_entry, 7997)
+            .await
+            .unwrap();
+        assert_eq!(
+            room_edge_ids(&db_entry, "room_panel_anchor").await,
+            vec!["24384_7".to_string(), "24384_8".to_string()],
+            "初始化入口清残留应删光 7997 锚点、完整保留 8000 锚点"
+        );
+
+        // 3. 未建基线库的显式整库模型面清理（7997 无 pe 也无 inst_relate，只有带 dbnum 的锚点）
+        let db_unbaselined = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db_unbaselined
+            .use_ns("anchor_wipe")
+            .use_db("unbaselined")
+            .await
+            .unwrap();
+        db_unbaselined
+            .query(
+                "UPSERT room_panel_anchor:⟨24381_10⟩ SET dbnum = 7997, panel_refno = '24381_10', generation = 'g1';\
+                 UPSERT room_panel_anchor:⟨24384_7⟩ SET dbnum = 8000, panel_refno = '24384_7', generation = 'g1';",
+            )
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        wipe_unbaselined_model_face_on(&db_unbaselined, 7997)
+            .await
+            .unwrap();
+        assert_eq!(
+            room_edge_ids(&db_unbaselined, "room_panel_anchor").await,
+            vec!["24384_7".to_string()],
+            "无 pe / 无 inst_relate 的未建基线清理仍按 dbnum 清掉 7997 锚点，保留 8000 锚点"
+        );
+    }
+
+    /// 回退（`ApplyWindow` / `ModelOnly` / `RoomOnly` / `Reinitialize`）与整库清库（`DropRow` /
+    /// `ResetForReinit` / `RestartInitializationData`）：清理库 A（7997）时同步清掉库 A 的
+    /// `room_panel_anchor`（含带 `dbnum` 与历史无列行），完整保留库 B（8000）的锚点；
+    /// `RestartInitializationData` 不动模型面，两库锚点都保留。
+    #[tokio::test]
+    async fn rollback_and_whole_library_wipes_clear_own_room_panel_anchors_and_keep_other_libraries()
+    {
+        for (name, intent) in [
+            ("apply_window", WriteIntent::ApplyWindow),
+            ("model_only", WriteIntent::ModelOnly),
+            ("room_only", WriteIntent::RoomOnly),
+            ("reinitialize", WriteIntent::Reinitialize),
+        ] {
+            let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+            db.use_ns("anchor_rollback").use_db(name).await.unwrap();
+            seed_two_library_room_panel_anchors(&db, true).await;
+            // 另加一条未建 pe 行的 7997 新锚点，证明仅凭 dbnum 列也能清掉
+            db.query(
+                "UPSERT room_panel_anchor:⟨16189_5⟩ SET dbnum = 7997, panel_refno = '16189_5', generation = 'g1';",
+            )
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+
+            rollback_to_watermark_on(&db, 7997, 2, intent)
+                .await
+                .unwrap();
+            assert_eq!(
+                room_edge_ids(&db, "room_panel_anchor").await,
+                vec!["24384_7".to_string(), "24384_8".to_string()],
+                "intent={intent:?} 回退 7997 必须清掉 7997 全部锚点并完整保留 8000 锚点"
+            );
+        }
+
+        // 整库删除 DropRow：即使 7997 已无 pe 行，仍按 dbnum 清掉 7997 锚点，保留 8000 锚点
+        let db_drop_empty_pe = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db_drop_empty_pe
+            .use_ns("anchor_wipe_rows")
+            .use_db("drop_empty_pe")
+            .await
+            .unwrap();
+        db_drop_empty_pe
+            .query(
+                "UPSERT room_panel_anchor:⟨24381_10⟩ SET dbnum = 7997, panel_refno = '24381_10', generation = 'g1';\
+                 UPSERT room_panel_anchor:⟨24384_7⟩ SET dbnum = 8000, panel_refno = '24384_7', generation = 'g1';",
+            )
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        wipe_dbnum_rows_on(&db_drop_empty_pe, 7997, WatermarkDisposal::DropRow)
+            .await
+            .unwrap();
+        assert_eq!(
+            room_edge_ids(&db_drop_empty_pe, "room_panel_anchor").await,
+            vec!["24384_7".to_string()],
+            "pe 为空时整库删除仍应清掉 7997 锚点、保留 8000 锚点"
+        );
+
+        // RestartInitializationData 只清数据面不动模型面：两库锚点都保留
+        let db_restart = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db_restart
+            .use_ns("anchor_wipe_rows")
+            .use_db("restart_init_data")
+            .await
+            .unwrap();
+        seed_two_library_room_panel_anchors(&db_restart, true).await;
+        wipe_dbnum_rows_on(
+            &db_restart,
+            7997,
+            WatermarkDisposal::RestartInitializationData,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            room_edge_ids(&db_restart, "room_panel_anchor").await,
+            vec![
+                "24381_10".to_string(),
+                "24381_11".to_string(),
+                "24384_7".to_string(),
+                "24384_8".to_string(),
+            ],
+            "RestartInitializationData 不动模型面，room_panel_anchor 保持原样"
+        );
     }
 }

@@ -2975,13 +2975,15 @@ pub(crate) async fn build_model_update_plan_from_window(
     // 面板自身的变化（d-819 / ADR-073 D13）：本窗变更集碰到房间定义族（PANE / FRMW / SBFR / CWALL /
     // CFLOOR）→ 给本库排一条 `RoomOnly`——任务在本批根刷盘之后用现有几何重算本库全部根的两张
     // 房间边。逐根路径只算「本根在哪些面板里」，面板那一侧变了、它名下别的根点不着，这是那个盲区
-    // 的填法；不解析账本 `detail` 散文，只按 noun 判。
+    // 的填法；不解析账本 `detail` 散文，只按 noun 判。执行期核过常驻、代号没变、库上已对齐到这一代时
+    // 这一条不算数（`room_recompute::redundant_room_only`）。
     if let Some(reason) =
         crate::data_interface::room_recompute::room_definition_change(sources.plan.ledger.entries())
     {
         out.warnings.push(format!(
             "dbnum={dbnum}: room definition changed — {reason}; a RoomOnly recompute of every \
-             root's room edges runs in this task after the roots are durable (d-819)"
+             root's room edges runs in this task after the roots are durable, unless the task \
+             verifies the room generation unchanged and the library already aligned to it (d-819)"
         ));
         out.work_items
             .push(crate::data_interface::room_recompute::room_only_work_item(
