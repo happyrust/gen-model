@@ -45,6 +45,9 @@ pub mod attr_rules;
 /// 净距类规则的精确外表面距复核（`run?precise=1`）：AABB 口径不过阈值的候选再按真实网格求距。
 pub mod precise;
 
+/// 违规项确定性身份指纹（`v1:`）与无状态基线差分（M2-1，#513）。
+pub mod fingerprint;
+
 pub const UNIT: &str = "mm";
 /// 每条规则最多回报多少条违规（再多的截断，由 `truncated` 标记说明）。
 pub const MAX_VIOLATIONS_PER_RULE: usize = 500;
@@ -2276,6 +2279,8 @@ pub struct ItemJson {
 
 #[derive(Debug, Serialize)]
 pub struct ViolationJson {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub fingerprint: String,
     pub source: ItemJson,
     pub target: ItemJson,
     /// 实测值（mm），口径见 `accuracy`。
@@ -4408,6 +4413,20 @@ fn collect_set_items(
     finalize_collected_set_items(spec, items, tubes, equipment, attrs, scope_cfg)
 }
 
+fn sorted_tube_items(tubes: &HashMap<RefU64, Aabb>) -> Vec<Item> {
+    let mut tube_items: Vec<Item> = tubes
+        .iter()
+        .map(|(&refno, &aabb)| Item {
+            refno,
+            noun: "TUBI".to_string(),
+            aabb,
+            bran_hint: Some(refno),
+        })
+        .collect();
+    tube_items.sort_by_key(|item| item.refno.0);
+    tube_items
+}
+
 fn finalize_collected_set_items(
     spec: &SetSpec,
     mut items: Vec<Item>,
@@ -4417,12 +4436,7 @@ fn finalize_collected_set_items(
     scope_cfg: &ScopeNamingConfig,
 ) -> Vec<Item> {
     if spec.include_tube_union {
-        items.extend(tubes.iter().map(|(&refno, &aabb)| Item {
-            refno,
-            noun: "TUBI".to_string(),
-            aabb,
-            bran_hint: Some(refno),
-        }));
+        items.extend(sorted_tube_items(tubes));
     }
     if is_equipment_set(spec) && !equipment.is_empty() {
         let present: HashSet<RefU64> = items.iter().map(|i| i.refno).collect();
@@ -4631,12 +4645,7 @@ fn evaluate_raw_scoped(
                 .filter(|i| !NEGATIVE_OPENING_NOUNS.contains(&i.noun.as_str()))
                 .cloned()
                 .collect();
-            all.extend(tubes.iter().map(|(&refno, &aabb)| Item {
-                refno,
-                noun: "TUBI".to_string(),
-                aabb,
-                bran_hint: Some(refno),
-            }));
+            all.extend(sorted_tube_items(tubes));
             all
         }
         TargetSpec::AnyOtherExcept(excluded) => {
@@ -4649,12 +4658,7 @@ fn evaluate_raw_scoped(
                 .cloned()
                 .collect();
             if !excluded.contains(&"TUBI") {
-                all.extend(tubes.iter().map(|(&refno, &aabb)| Item {
-                    refno,
-                    noun: "TUBI".to_string(),
-                    aabb,
-                    bran_hint: Some(refno),
-                }));
+                all.extend(sorted_tube_items(tubes));
             }
             all
         }
@@ -4864,13 +4868,15 @@ fn evaluate_pairs_with_caches(
                 if !passes(rule.op, d, effective_threshold) {
                     failing.push((d, cand, same_owner_junction));
                 }
-            } else if nearest.map_or(true, |(best, _, _)| d < best) {
+            } else if nearest.map_or(true, |(best, best_cand, _)| {
+                d < best || (d == best && cand.refno.0 < best_cand.refno.0)
+            }) {
                 nearest = Some((d, cand, same_owner_junction));
             }
         }
         let picked = if keep_all {
-            // 稳定排序：并列时保持遍历序，最近的一个与缺省口径挑出的那个相同。
-            failing.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            // 确定性排序：并列时按最小 refno 保序，最近的一个与缺省口径挑出的那个相同。
+            failing.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.refno.0.cmp(&b.1.refno.0)));
             failing
         } else {
             match nearest {
@@ -5313,12 +5319,7 @@ impl<'a> BatchEvalCache<'a> {
                         .filter(|i| !NEGATIVE_OPENING_NOUNS.contains(&i.noun.as_str()))
                         .cloned()
                         .collect();
-                    all.extend(self.tubes.iter().map(|(&refno, &aabb)| Item {
-                        refno,
-                        noun: "TUBI".to_string(),
-                        aabb,
-                        bran_hint: Some(refno),
-                    }));
+                    all.extend(sorted_tube_items(self.tubes));
                     self.any_other = Some(CachedSet::new(all));
                 }
                 let cached = self.any_other.as_ref().expect("any_other initialized");
@@ -5337,12 +5338,7 @@ impl<'a> BatchEvalCache<'a> {
                         .cloned()
                         .collect();
                     if !excluded.contains(&"TUBI") {
-                        all.extend(self.tubes.iter().map(|(&refno, &aabb)| Item {
-                            refno,
-                            noun: "TUBI".to_string(),
-                            aabb,
-                            bran_hint: Some(refno),
-                        }));
+                        all.extend(sorted_tube_items(self.tubes));
                     }
                     self.any_other_except.insert(*excluded, CachedSet::new(all));
                 }
@@ -5472,6 +5468,7 @@ fn finalize(raw: RawRuleResult, exact: Option<&precise::ExactMap>) -> RuleResult
         };
         let target = verdict.cand;
         violations.push(ViolationJson {
+            fingerprint: String::new(),
             source: ItemJson {
                 refno: finding.source_refno,
                 noun: finding.source_noun.clone(),
@@ -5492,10 +5489,19 @@ fn finalize(raw: RawRuleResult, exact: Option<&precise::ExactMap>) -> RuleResult
             copy_named: false,
         });
     }
+    // 先按静态标识确定性排序并打标，再按最差实测距排序并截断，避免碰撞序号随测量漂移翻转。
+    violations.sort_by(|a, b| {
+        a.source
+            .refno
+            .cmp(&b.source.refno)
+            .then_with(|| a.target.refno.cmp(&b.target.refno))
+    });
+    fingerprint::stamp_spatial_violations(rule.id, &mut violations);
     violations.sort_by(|a, b| {
         a.measured_mm
-            .partial_cmp(&b.measured_mm)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .total_cmp(&b.measured_mm)
+            .then_with(|| a.source.refno.cmp(&b.source.refno))
+            .then_with(|| a.target.refno.cmp(&b.target.refno))
     });
     let violation_total = violations.len();
     if let Some(stats) = stats.as_mut() {
@@ -5589,6 +5595,7 @@ fn refine_finding_candidates<'a>(
             a.measured
                 .partial_cmp(&b.measured)
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.cand.refno.0.cmp(&b.cand.refno.0))
         });
     }
     kept
@@ -5934,6 +5941,7 @@ pub async fn run_with(
             }
         }
     }
+    entries.sort_by(|a, b| a.refno.0.cmp(&b.refno.0).then_with(|| a.noun.cmp(&b.noun)));
 
     // 隐式管身并集盒：任一规则的源、目标或全物项对撞需要时读库。
     let need_tube = rules.iter().any(|r| {
@@ -8995,5 +9003,77 @@ mod tests {
 
         assert!(!rules_need_negative_openings(&[rule19, rule39]));
         assert!(rules_need_negative_openings(&[rule_by_id("hvac-009")]));
+    }
+
+    #[test]
+    fn equal_distance_candidates_and_tube_unions_are_deterministic() {
+        let entries_a = entries_of(&[
+            bbox(1, "DAMP", [0.0, 0.0, 0.0], [100.0, 100.0, 100.0]),
+            bbox(20, "CYLI", [100.0, 0.0, 0.0], [200.0, 100.0, 100.0]),
+            bbox(10, "EXTR", [100.0, 0.0, 0.0], [200.0, 100.0, 100.0]),
+        ]);
+        let entries_b = entries_of(&[
+            bbox(20, "CYLI", [100.0, 0.0, 0.0], [200.0, 100.0, 100.0]),
+            bbox(1, "DAMP", [0.0, 0.0, 0.0], [100.0, 100.0, 100.0]),
+            bbox(10, "EXTR", [100.0, 0.0, 0.0], [200.0, 100.0, 100.0]),
+        ]);
+        let rule = rule_by_id("hvac-014");
+        let mut st = attrs();
+        st.names.insert(RefU64(1), "/1DVL-VAF-01".to_string());
+        let res_a = evaluate(rule, &entries_a, &HashMap::new(), &st);
+        let res_b = evaluate(rule, &entries_b, &HashMap::new(), &st);
+        assert_eq!(res_a.violations.len(), 1);
+        assert_eq!(res_b.violations.len(), 1);
+        assert_eq!(res_a.violations[0].target.refno, RefU64(10));
+        assert_eq!(res_a.violations[0].target.refno, res_b.violations[0].target.refno);
+        assert_eq!(res_a.violations[0].fingerprint, res_b.violations[0].fingerprint);
+
+        let scope_cfg = ScopeNamingConfig::default();
+        let mut sorted_a = entries_a.clone();
+        sorted_a.sort_by(|a, b| a.refno.0.cmp(&b.refno.0).then_with(|| a.noun.cmp(&b.noun)));
+        let mut sorted_b = entries_b.clone();
+        sorted_b.sort_by(|a, b| a.refno.0.cmp(&b.refno.0).then_with(|| a.noun.cmp(&b.noun)));
+        let empty_tubes = HashMap::new();
+        let empty_eq = HashMap::new();
+        let mut batch_a =
+            BatchEvalCache::new(&sorted_a, &empty_tubes, &empty_eq, &st, None, &scope_cfg);
+        let mut batch_b =
+            BatchEvalCache::new(&sorted_b, &empty_tubes, &empty_eq, &st, None, &scope_cfg);
+        let batch_res_a = finalize(batch_a.evaluate_rule(rule, false), None);
+        let batch_res_b = finalize(batch_b.evaluate_rule(rule, false), None);
+        assert_eq!(batch_res_a.violations.len(), 1);
+        assert_eq!(batch_res_b.violations.len(), 1);
+        assert_eq!(batch_res_a.violations[0].target.refno, RefU64(10));
+        assert_eq!(batch_res_b.violations[0].target.refno, RefU64(10));
+        assert_eq!(batch_res_a.violations[0].fingerprint, res_a.violations[0].fingerprint);
+        assert_eq!(batch_res_b.violations[0].fingerprint, res_a.violations[0].fingerprint);
+
+        let mut tubes_a = HashMap::new();
+        tubes_a.insert(RefU64(300), Aabb::new([0.0, 0.0, 0.0].into(), [10.0, 10.0, 10.0].into()));
+        tubes_a.insert(RefU64(100), Aabb::new([0.0, 0.0, 0.0].into(), [10.0, 10.0, 10.0].into()));
+        tubes_a.insert(RefU64(200), Aabb::new([0.0, 0.0, 0.0].into(), [10.0, 10.0, 10.0].into()));
+        let eq = HashMap::new();
+        let sorted_tubes = sorted_tube_items(&tubes_a);
+        let sorted_refs: Vec<u64> = sorted_tubes.iter().map(|i| i.refno.0).collect();
+        assert_eq!(sorted_refs, vec![100, 200, 300]);
+
+        let tube_spec = SetSpec {
+            nouns: &[],
+            include_tube_union: true,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::Any,
+            min_attr_f64: None,
+        };
+        let collected = finalize_collected_set_items(
+            &tube_spec,
+            Vec::new(),
+            &tubes_a,
+            &eq,
+            &st,
+            &scope_cfg,
+        );
+        let collected_refs: Vec<u64> = collected.iter().map(|i| i.refno.0).collect();
+        assert_eq!(collected_refs, vec![100, 200, 300]);
     }
 }

@@ -466,6 +466,8 @@ pub fn select_room_rules(ids: Option<&[String]>) -> (Vec<&'static RoomRuleSpec>,
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RoomViolationJson {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub fingerprint: String,
     pub room_num: String,
     pub source_refnos: Vec<String>,
     pub target_refnos: Vec<String>,
@@ -575,6 +577,17 @@ fn is_cabinet_item(
             .filter(|s| !s.is_empty())
             .any(|s| upper.ends_with(&s))
     })
+}
+
+/// 对空间树条目按 `(refno, noun)` 确定性排序，消除 `GLOBAL_AABB_TREE` R* 树遍历与合并顺序漂移。
+pub(super) fn sort_room_items(items: &mut [RoomItem]) {
+    items.sort_by(|a, b| a.refno.0.cmp(&b.refno.0).then_with(|| a.noun.cmp(&b.noun)));
+}
+
+pub(super) fn is_sorted_room_items(items: &[RoomItem]) -> bool {
+    items
+        .windows(2)
+        .all(|w| (w[0].refno.0, w[0].noun.as_str()) <= (w[1].refno.0, w[1].noun.as_str()))
 }
 
 /// 柜子、蓄电池等设备在空间树上没有自己的条目，几何挂在名下基本体上：按最近的 EQUI 祖先合并成设备
@@ -904,7 +917,11 @@ fn corridor_clearance_to_boundary(
     for wall in walls {
         if let Some(d) = directed_clearance_along(row, &wall.aabb, dir3) {
             let d = d as f64;
-            if best_wall.is_none_or(|(cur, _)| d < cur) {
+            if best_wall.is_none_or(|(cur, cur_ref)| {
+                d.total_cmp(&cur)
+                    .then_with(|| wall.refno.0.cmp(&cur_ref.0))
+                    .is_lt()
+            }) {
                 best_wall = Some((d, wall.refno));
             }
         }
@@ -918,7 +935,13 @@ fn corridor_clearance_to_boundary(
     for col in columns {
         if let Some(d) = directed_clearance_along(row, &col.aabb, dir3) {
             let d = d as f64;
-            if d + MEASURE_EPS_MM < wall_dist && best_col.is_none_or(|(cur, _)| d < cur) {
+            if d + MEASURE_EPS_MM < wall_dist
+                && best_col.is_none_or(|(cur, cur_ref)| {
+                    d.total_cmp(&cur)
+                        .then_with(|| col.refno.0.cmp(&cur_ref.0))
+                        .is_lt()
+                })
+            {
                 best_col = Some((d, col.refno));
             }
         }
@@ -963,7 +986,12 @@ fn corridor_clearance_between_rows(
         if da + MEASURE_EPS_MM < raw_gap && db + MEASURE_EPS_MM < raw_gap {
             let clear_past_col = da.max(db);
             if clear_past_col + MEASURE_EPS_MM < raw_gap
-                && narrowed.is_none_or(|(cur, _)| clear_past_col < cur)
+                && narrowed.is_none_or(|(cur, cur_ref)| {
+                    clear_past_col
+                        .total_cmp(&cur)
+                        .then_with(|| col.refno.0.cmp(&cur_ref.0))
+                        .is_lt()
+                })
             {
                 narrowed = Some((clear_past_col, col.refno));
             }
@@ -1025,6 +1053,7 @@ fn push_violation_if_below(
         ""
     };
     out.push(RoomViolationJson {
+        fingerprint: String::new(),
         room_num: room_num.to_string(),
         source_refnos: src,
         target_refnos: tgt,
@@ -1125,6 +1154,14 @@ pub fn evaluate_rooms(
     config: &RoomRuleConfig,
 ) -> RoomRuleCheckResponse {
     let t0 = Instant::now();
+    let sorted_buf: Option<Vec<RoomItem>> = if is_sorted_room_items(entries) {
+        None
+    } else {
+        let mut sorted = entries.to_vec();
+        sort_room_items(&mut sorted);
+        Some(sorted)
+    };
+    let entries: &[RoomItem] = sorted_buf.as_deref().unwrap_or(entries);
     let (rules, unknown) = select_room_rules(ids);
     let mut warnings = semantics.warnings.clone();
     for id in unknown {
@@ -1822,6 +1859,7 @@ pub fn evaluate_rooms(
                     highlight.extend(door_refs.iter().cloned());
                     if scene.doors.len() < req_exits {
                         violations.push(RoomViolationJson {
+                            fingerprint: String::new(),
                             room_num: room_num.to_string(),
                             source_refnos: vec![room_ref],
                             target_refnos: door_refs,
@@ -1841,6 +1879,7 @@ pub fn evaluate_rooms(
                         });
                     } else {
                         violations.push(RoomViolationJson {
+                            fingerprint: String::new(),
                             room_num: room_num.to_string(),
                             source_refnos: vec![room_ref],
                             target_refnos: door_refs,
@@ -1890,33 +1929,35 @@ pub fn evaluate_rooms(
                             if !seq_cfg.is_mutually_exclusive(ga, gb) {
                                 continue;
                             }
-                            let pair = if a.refno < b.refno {
-                                (a.refno, b.refno)
+                            let ((lo, glo), (hi, ghi)) = if a.refno <= b.refno {
+                                ((a, ga), (b, gb))
                             } else {
-                                (b.refno, a.refno)
+                                ((b, gb), (a, ga))
                             };
+                            let pair = (lo.refno, hi.refno);
                             if !reported_pairs.insert(pair) {
                                 continue;
                             }
                             violations.push(RoomViolationJson {
+                                fingerprint: String::new(),
                                 room_num: room_num.to_string(),
-                                source_refnos: vec![a.refno.to_pdms_str()],
-                                target_refnos: vec![b.refno.to_pdms_str()],
+                                source_refnos: vec![lo.refno.to_pdms_str()],
+                                target_refnos: vec![hi.refno.to_pdms_str()],
                                 measured_mm: 0.0,
                                 threshold_mm: 0.0,
                                 margin_mm: -1.0,
                                 has_column: false,
                                 highlight_refnos: vec![
-                                    a.refno.to_pdms_str(),
-                                    b.refno.to_pdms_str(),
+                                    lo.refno.to_pdms_str(),
+                                    hi.refno.to_pdms_str(),
                                 ],
                                 detail: format!(
                                     "房间 {} 混放互斥安全序列电气设备：{}（{}）与 {}（{}）",
                                     room_num,
-                                    a.refno.to_pdms_str(),
-                                    ga,
-                                    b.refno.to_pdms_str(),
-                                    gb
+                                    lo.refno.to_pdms_str(),
+                                    glo,
+                                    hi.refno.to_pdms_str(),
+                                    ghi
                                 ),
                             });
                         }
@@ -1977,6 +2018,7 @@ pub fn evaluate_rooms(
                         }
                         if is_foreign_equi {
                             violations.push(RoomViolationJson {
+                                fingerprint: String::new(),
                                 room_num: room_num.to_string(),
                                 source_refnos: vec![item.refno.to_pdms_str()],
                                 target_refnos: vec![scene.block.room.refno().to_pdms_str()],
@@ -2033,6 +2075,7 @@ pub fn evaluate_rooms(
                         };
                         if let Some(reason) = irrelevant_reason {
                             violations.push(RoomViolationJson {
+                                fingerprint: String::new(),
                                 room_num: room_num.to_string(),
                                 source_refnos: vec![item.refno.to_pdms_str()],
                                 target_refnos: vec![scene.block.room.refno().to_pdms_str()],
@@ -2054,7 +2097,23 @@ pub fn evaluate_rooms(
             }
         }
 
-        violations.sort_by(|a, b| a.margin_mm.total_cmp(&b.margin_mm));
+        // 先按静态字段预排序并打标，再按最差裕量重排并截断，保证同键碰撞序号对测量漂移不变。
+        violations.sort_by(|a, b| {
+            a.room_num
+                .cmp(&b.room_num)
+                .then_with(|| a.source_refnos.cmp(&b.source_refnos))
+                .then_with(|| a.target_refnos.cmp(&b.target_refnos))
+                .then_with(|| a.has_column.cmp(&b.has_column))
+                .then_with(|| a.threshold_mm.to_bits().cmp(&b.threshold_mm.to_bits()))
+        });
+        super::fingerprint::stamp_room_violations(rule.id, &mut violations);
+        violations.sort_by(|a, b| {
+            a.margin_mm
+                .total_cmp(&b.margin_mm)
+                .then_with(|| a.room_num.cmp(&b.room_num))
+                .then_with(|| a.source_refnos.cmp(&b.source_refnos))
+                .then_with(|| a.target_refnos.cmp(&b.target_refnos))
+        });
         let violation_total = violations.len();
         let truncated = violation_total > MAX_VIOLATIONS_PER_RULE;
         violations.truncate(MAX_VIOLATIONS_PER_RULE);
@@ -2116,6 +2175,7 @@ pub async fn run(
     let mut response = tokio::task::spawn_blocking(move || {
         let mut entries = entries;
         append_equipment_items(&mut entries, attrs.as_ref());
+        sort_room_items(&mut entries);
         evaluate_rooms(
             &semantics,
             &entries,
@@ -2676,5 +2736,33 @@ cabinet_name_suffixes = ["SWG"]
         let (fallback_cfg, bad_warn) = load_room_rule_config_from_path(&bad_path, false);
         assert!(bad_warn.is_some());
         assert_eq!(fallback_cfg.cabinet_name_suffixes, vec!["RD", "DL", "TB"]);
+    }
+
+    #[test]
+    fn equal_distance_wall_ties_and_entry_order_are_deterministic() {
+        let sem = single_room("R512", 100, [0.0, 0.0, 0.0], [12_000.0, 8_000.0, 3_500.0]);
+        let mut st = stub();
+        st.names.insert(RefU64(1), "/1LHA-01-SWG".into());
+        st.attrs.insert((RefU64(1), "FRONT_DIR"), "0 1 0".into());
+        let entries_a = vec![
+            item(1, "EQUI", [1000.0, 1000.0, 0.0], [1800.0, 1600.0, 2200.0]),
+            item(20, "WALL", [0.0, 2500.0, 0.0], [12_000.0, 2700.0, 3500.0]),
+            item(10, "WALL", [0.0, 2500.0, 0.0], [12_000.0, 2700.0, 3500.0]),
+        ];
+        let mut entries_b = entries_a.clone();
+        entries_b.reverse();
+
+        let cfg = RoomRuleConfig {
+            electrical_room_numbers: vec!["R512".into()],
+            cabinet_name_suffixes: vec!["SWG".into()],
+            ..RoomRuleConfig::default()
+        };
+        let res_a = evaluate_rooms(&sem, &entries_a, Some(&["elec-b25".into()]), &st, &cfg);
+        let res_b = evaluate_rooms(&sem, &entries_b, Some(&["elec-b25".into()]), &st, &cfg);
+        let v_a = &res_a.results[0].violations[0];
+        let v_b = &res_b.results[0].violations[0];
+        assert_eq!(v_a.target_refnos, vec![RefU64(10).to_pdms_str()]);
+        assert_eq!(v_a.target_refnos, v_b.target_refnos);
+        assert_eq!(v_a.fingerprint, v_b.fingerprint);
     }
 }
