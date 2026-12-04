@@ -129,7 +129,9 @@ D2 的论证原文是「不整枚扣住 `model_sesno`：一次持久的房间失
   面板那一侧变了（PANE 的几何 / 属主、FRMW / SBFR 改名、`project_hd` 下 CWALL / CFLOOR 搬迁），它名下**别的根**的成员边与
   `room_num` 一个都点不着。两条触发、同一种处置：① **规划期**——窗口规划器看本窗变更集（e3d-model `ChangeLedger`），碰到房间
   定义族 `PANE / FRMW / SBFR / CWALL / CFLOOR` 的任一条目（增 / 删 / 改属主 / 改成员 / 改属性都算，`Unresolved` 不算；**只按 noun
-  判，不解析 `detail` 散文**——DESC 之类只改元数据的面板改动多触发一次整库重算，接受）→ 给本库排一条 `ModelWorkAction::RoomOnly`
+  判，不解析 `detail` 散文**——DESC 之类只改元数据的面板改动照样排上；执行期开工前对齐核过常驻、代号没变、库上又已对齐到
+  这一代时这一条不算数，2026-11-22 补，`room_recompute::redundant_room_only`——站点规模下那一遍整库是 20–42 s 的同边重写）
+  → 给本库排一条 `ModelWorkAction::RoomOnly`
   工作项（`target_refno = dbnum=<n>`，一窗一条，随 `side_actions` 交给任务，不入队）；② **执行期**——开工前对齐（D12）换了房间
   代号（别的库的面板 / 房间变了、进了常驻），本库的成员边同样可能陈旧；③ **电平型再武装**（2026-09-17 审核 P1-2 补）——开工前对齐
   **之后**读库上 D14 那一格 `model_room_generation`，与此刻常驻代号不等（含库上没有那一格）= 这个库欠一次整库重算
@@ -339,7 +341,8 @@ D2 的论证原文是「不整枚扣住 `model_sesno`：一次持久的房间失
   `Targeted { swaps: [], parked: [], stale_roots, generation }`（**空段定向**），一根都没有才回整库（被 ①/② 问到的那种）；链接得通时
   代号**不在链上任一代**（库上那一代 ∪ 各段两端 ∪ 链尾）的根一并进 `stale_roots`——链上各段说的是「这几代之间面板动了什么」，它那一代
   与链的差链说不了；在链上的不点名（各段都反查过，没命中就是边没变）。`request_for_task` 第四句原因「投影里 N 根的 ACK 房间代号不在
-  准入链上……点名重算」，库上同代、前三条都没点亮时它单独触发；库上同代却被 ①/② 问到仍整库（它们说不出欠什么，整库覆盖点名的根）。
+  准入链上……点名重算」，库上同代、前三条都没点亮时它单独触发；库上同代却被 ①/② 问到仍整库（它们说不出欠什么，整库覆盖点名的根）——
+  开工前对齐核过常驻、代号没变时 ① 不算数（2026-11-22，`redundant_room_only`），只剩 F3 点名的根。
   `run_targeted_room_recompute(…, stale_roots, …)` 把点名的根与反查命中、停放折出的并起来进 `RootScope::Targeted`。
   ② **盖章那一刻把链上的 ACK 一并对齐到链尾**（`model_db_adapter::align_room_acks_along_chain(store, dbnum, on_chain, generation)`，
   在覆盖面对上之后、结论 `Targeted(g)` 之前）：投影里 ACK 代号在链上任一代、又没被命中的根，它那一代到链尾之间面板动了什么各段都
