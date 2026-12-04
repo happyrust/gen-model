@@ -912,6 +912,10 @@ async fn serve_with_ready(
             get(handlers::rule_check_list_runs).post(handlers::rule_check_create_run),
         )
         .route(
+            "/api/v1/rule-check/run-delta",
+            post(handlers::rule_check_run_delta),
+        )
+        .route(
             "/api/v1/rule-check/runs/{run_id}",
             get(handlers::rule_check_get_run),
         )

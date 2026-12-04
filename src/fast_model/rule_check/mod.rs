@@ -60,6 +60,9 @@ pub mod waiver;
 /// 项目级版本化规则包治理（#513 M2-3：`enabled` / `threshold_mm` / `severity` + CAS 回滚）。
 pub mod governance;
 
+/// 增量局部重算（#513 M3-2：`POST /api/v1/rule-check/run-delta` 脏锥扩圈、补丁合并与全量等价对拍）。
+pub mod delta;
+
 pub const UNIT: &str = "mm";
 /// 每条规则最多回报多少条违规（再多的截断，由 `truncated` 标记说明）。
 pub const MAX_VIOLATIONS_PER_RULE: usize = 500;
@@ -2253,6 +2256,135 @@ pub fn rule_supports_threshold_override(rule: &RuleSpec) -> bool {
     )
 }
 
+/// 各向异性脏锥外扩半径（mm）：分离水平 `xy` 与竖向 `z`，避免竖向规则（如 `layout-004` 5m 净高）把水平方向盲目扩成 12m 立方体。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ConeExpansionRadii {
+    pub xy_mm: f32,
+    pub z_pos_mm: f32,
+    pub z_neg_mm: f32,
+}
+
+impl ConeExpansionRadii {
+    pub fn max_axis_mm(self) -> f32 {
+        self.xy_mm.max(self.z_pos_mm).max(self.z_neg_mm)
+    }
+
+    pub fn merge_max(self, other: Self) -> Self {
+        Self {
+            xy_mm: self.xy_mm.max(other.xy_mm),
+            z_pos_mm: self.z_pos_mm.max(other.z_pos_mm),
+            z_neg_mm: self.z_neg_mm.max(other.z_neg_mm),
+        }
+    }
+
+    pub fn add_isotropic(self, slack_mm: f32) -> Self {
+        let s = slack_mm.max(0.0);
+        Self {
+            xy_mm: self.xy_mm + s,
+            z_pos_mm: self.z_pos_mm + s,
+            z_neg_mm: self.z_neg_mm + s,
+        }
+    }
+}
+
+/// 规则是否支持纯空间脏锥增量收窄：
+/// 仅固定上限探针的单调下界（`Gt` / `Gte`）可按脏锥裁剪源集；
+/// 动态依赖源尺寸（`GteSourceAttrOrSpanPlus`）或非单调规则（`Lte` / `Range` / `OneOf` / `Eq` / `OutsideForbiddenRange`）
+/// 在增量重算时仍跑完整 scope 并按规则 ID 整规则替换，确保与全量 100% 指纹等价。
+pub fn rule_supports_dirty_cone_filter(rule: &RuleSpec) -> bool {
+    matches!(rule.op, CmpOp::Gt | CmpOp::Gte)
+}
+
+/// 规则源集或目标集是否按隔热层厚度外扩包围盒。
+pub fn rule_uses_insulation_expansion(rule: &RuleSpec) -> bool {
+    let target_expands = matches!(
+        rule.target,
+        TargetSpec::Set(spec) if spec.expand_by_insulation
+    ) || (matches!(rule.target, TargetSpec::SameAsSource)
+        && rule.source.expand_by_insulation);
+    rule.source.expand_by_insulation || target_expands
+}
+
+/// 单条单调空间规则在给定有效阈值下，脏锥外扩所需的各向异性半径（不含动态隔热层外扩）。
+/// 竖向规则对称外扩 `z_pos`/`z_neg`（同时覆盖 seed 作源与 seed 作目标两个方向），水平仅留 `1mm` 贴合余量。
+pub fn rule_cone_radii_mm(rule: &RuleSpec, effective_threshold: f64) -> ConeExpansionRadii {
+    let base = (effective_threshold.max(0.0) as f32) + 1.0;
+    match rule.measure {
+        MeasureMode::Surface3D
+        | MeasureMode::ParallelSurface3D { .. }
+        | MeasureMode::AlongWallNonPenetrating
+        | MeasureMode::Surface3DWithPairFilter(_)
+        | MeasureMode::DirectedClearance { .. } => ConeExpansionRadii {
+            xy_mm: base,
+            z_pos_mm: base,
+            z_neg_mm: base,
+        },
+        MeasureMode::ParallelHorizontalSide { .. } => ConeExpansionRadii {
+            xy_mm: base,
+            z_pos_mm: 1.0,
+            z_neg_mm: 1.0,
+        },
+        MeasureMode::CabinetWallFace {
+            max_wall_mounted_mm,
+            ..
+        } => ConeExpansionRadii {
+            xy_mm: base.max(max_wall_mounted_mm),
+            z_pos_mm: 1.0,
+            z_neg_mm: 1.0,
+        },
+        MeasureMode::VerticalAbove { search_mm }
+        | MeasureMode::VerticalBottomToAboveBottom { search_mm }
+        | MeasureMode::VerticalBelow { search_mm }
+        | MeasureMode::CrossingVertical { search_mm, .. }
+        | MeasureMode::VerticalBottomToBottom { search_mm } => {
+            let reach = base.max(search_mm);
+            ConeExpansionRadii {
+                xy_mm: 1.0,
+                z_pos_mm: reach,
+                z_neg_mm: reach,
+            }
+        }
+        MeasureMode::WallOrUpperSlab { search_mm } => {
+            let z_reach = base.max(search_mm);
+            ConeExpansionRadii {
+                xy_mm: base,
+                z_pos_mm: z_reach,
+                z_neg_mm: z_reach,
+            }
+        }
+        MeasureMode::VerticalAboveExpandedXY {
+            expand_xy_mm,
+            search_mm,
+        }
+        | MeasureMode::BelowExpandedXYNonElec {
+            expand_xy_mm,
+            search_mm,
+        } => {
+            let z_reach = base.max(search_mm);
+            ConeExpansionRadii {
+                xy_mm: expand_xy_mm.max(1.0),
+                z_pos_mm: z_reach,
+                z_neg_mm: z_reach,
+            }
+        }
+    }
+}
+
+pub(crate) fn expand_anisotropic(aabb: &Aabb, radii: ConeExpansionRadii) -> Aabb {
+    Aabb::new(
+        Point::new(
+            aabb.mins.x - radii.xy_mm,
+            aabb.mins.y - radii.xy_mm,
+            aabb.mins.z - radii.z_neg_mm,
+        ),
+        Point::new(
+            aabb.maxs.x + radii.xy_mm,
+            aabb.maxs.y + radii.xy_mm,
+            aabb.maxs.z + radii.z_pos_mm,
+        ),
+    )
+}
+
 /// 规则目录（对外可见的表驱动清单本身）。
 pub fn rules_catalog() -> Vec<RuleCatalogRow> {
     RULES
@@ -2539,19 +2671,19 @@ pub fn in_site_zone_scope(
 
 /// 一条待测物项：树上的条目或隐式管身并集盒。
 #[derive(Debug, Clone)]
-struct Item {
-    refno: RefU64,
-    noun: String,
-    aabb: Aabb,
+pub(crate) struct Item {
+    pub(crate) refno: RefU64,
+    pub(crate) noun: String,
+    pub(crate) aabb: Aabb,
     /// 隐式管身并集盒自带 BRAN refno；树条目为 None（走 attrs 解）。
-    bran_hint: Option<RefU64>,
+    pub(crate) bran_hint: Option<RefU64>,
 }
 
-fn expand(aabb: &Aabb, d: f32) -> Aabb {
+pub(crate) fn expand(aabb: &Aabb, d: f32) -> Aabb {
     Aabb::new(aabb.mins - Vector::repeat(d), aabb.maxs + Vector::repeat(d))
 }
 
-fn collect_tree_entries(tree: &AccelerationTree, nouns: Option<&HashSet<String>>) -> Vec<Item> {
+pub(crate) fn collect_tree_entries(tree: &AccelerationTree, nouns: Option<&HashSet<String>>) -> Vec<Item> {
     let probe = Aabb::new(
         Point::new(-WORLD_EXTENT, -WORLD_EXTENT, -WORLD_EXTENT),
         Point::new(WORLD_EXTENT, WORLD_EXTENT, WORLD_EXTENT),
@@ -2607,7 +2739,7 @@ fn aabb_union(a: &Aabb, b: &Aabb) -> Aabb {
 
 /// 按所属设备合并树条目的盒：键是最近的 EQUI 祖先，值是名下全部条目盒的并集。管道、风管、桥架与
 /// 结构类条目不会挂在设备下面，跳过以省掉祖先查找。
-fn equipment_unions(entries: &[Item], attrs: &dyn ElementAttributes) -> HashMap<RefU64, Aabb> {
+pub(crate) fn equipment_unions(entries: &[Item], attrs: &dyn ElementAttributes) -> HashMap<RefU64, Aabb> {
     equipment_unions_from(
         entries.iter().map(|e| (e.refno, e.noun.as_str(), e.aabb)),
         attrs,
@@ -4648,7 +4780,7 @@ fn evaluate_raw(
 
 const NEGATIVE_OPENING_NOUNS: &[&str] = &["NBOX", "NCYL", "NXTR"];
 
-fn rules_need_negative_openings(rules: &[&'static RuleSpec]) -> bool {
+pub(crate) fn rules_need_negative_openings(rules: &[&'static RuleSpec]) -> bool {
     let contains_neg = |nouns: &[&str]| nouns.iter().any(|n| NEGATIVE_OPENING_NOUNS.contains(n));
     rules.iter().any(|rule| {
         contains_neg(rule.source.nouns)
@@ -5401,8 +5533,29 @@ impl<'a> BatchEvalCache<'a> {
     }
 
     fn evaluate_rule(&mut self, rule: &RuleSpec, precise_mode: bool) -> RawRuleResult {
+        self.evaluate_rule_with_source_filter(rule, precise_mode, None)
+    }
+
+    fn evaluate_rule_with_source_filter(
+        &mut self,
+        rule: &RuleSpec,
+        precise_mode: bool,
+        source_filter: Option<&HashSet<RefU64>>,
+    ) -> RawRuleResult {
         let source = self.get_source_items(rule);
-        let (target_len, maybe_tree) = self.get_target_len_and_tree(rule, !source.is_empty());
+        let filtered_owned: Vec<Item>;
+        let source_slice: &[Item] = match source_filter {
+            Some(dirty) if rule_supports_dirty_cone_filter(rule) => {
+                filtered_owned = source
+                    .iter()
+                    .filter(|item| dirty.contains(&item.refno))
+                    .cloned()
+                    .collect();
+                &filtered_owned
+            }
+            _ => &source,
+        };
+        let (target_len, maybe_tree) = self.get_target_len_and_tree(rule, !source_slice.is_empty());
         let Some(target_tree) = maybe_tree else {
             return RawRuleResult {
                 rule: *rule,
@@ -5413,7 +5566,7 @@ impl<'a> BatchEvalCache<'a> {
         };
         evaluate_pairs_with_caches(
             rule,
-            &source,
+            source_slice,
             target_len,
             &target_tree,
             self.attrs,
@@ -5422,6 +5575,37 @@ impl<'a> BatchEvalCache<'a> {
             &mut self.owner_cache,
         )
     }
+}
+
+/// 在给定内存空间快照上执行指定空间规则（供 `delta.rs` 单测与等价对拍共用真实 `BatchEvalCache` 路径）。
+#[cfg(test)]
+pub(crate) fn evaluate_spatial_snapshot_for_test(
+    rules: &[&'static RuleSpec],
+    entries: &[Item],
+    tubes: &HashMap<RefU64, Aabb>,
+    attrs: &dyn ElementAttributes,
+    scope: Option<&SiteZoneScope>,
+    threshold_overrides: &std::collections::BTreeMap<String, f64>,
+    source_filter: Option<&HashSet<RefU64>>,
+) -> Vec<RuleResultJson> {
+    let equipment = if rules.iter().any(|rule| rule_needs_equipment(rule)) {
+        equipment_unions(entries, attrs)
+    } else {
+        HashMap::new()
+    };
+    let scope_cfg = ScopeNamingConfig::default();
+    let mut batch_cache = BatchEvalCache::new(entries, tubes, &equipment, attrs, scope, &scope_cfg);
+    rules
+        .iter()
+        .map(|rule| {
+            let mut effective = **rule;
+            if let Some(&ov) = threshold_overrides.get(rule.id) {
+                effective.threshold_mm = ov;
+            }
+            let raw = batch_cache.evaluate_rule_with_source_filter(&effective, false, source_filter);
+            finalize(raw, None)
+        })
+        .collect()
 }
 
 fn select_items_by_nouns<'a>(
@@ -5689,6 +5873,8 @@ pub struct RunOptions {
     pub scope: Option<Vec<RefU64>>,
     /// 项目级规则包覆盖阈值（`rule_id -> threshold_mm`，#513 M2-3）。
     pub threshold_overrides: std::collections::BTreeMap<String, f64>,
+    /// 增量重算脏源白名单：仅对单调净距规则收窄源物项，目标集保留全量以保证与全量 100% 等价（#513 M3-2）。
+    pub source_filter: Option<Arc<HashSet<RefU64>>>,
 }
 
 /// 采集墙/板构件名下的负几何孔洞（`NBOX` / `NCYL` / `NXTR`，#428）。
@@ -5931,33 +6117,25 @@ pub async fn run(ids: Option<Vec<String>>, attrs: Arc<dyn ElementAttributes>) ->
     run_with(ids, attrs, RunOptions::default()).await
 }
 
-/// 全量跑规则。`ids` 为 None/空时跑全部内置规则；未知 id 进 `warnings`。
-/// 树未 Ready 时结果为空（`tree_state` 与 `warnings` 说明），由上层决定要不要重试。
-/// `options.precise` 时 AABB 口径不过阈值的候选再读库、读盘按真实网格复核（[`precise`]）。
-pub async fn run_with(
-    ids: Option<Vec<String>>,
+/// 单次空间校验/增量重算共享的不可变空间快照（避免脏锥扩圈与规则评测之间发生 TOCTOU 快照分裂或重复读树/读管身库）。
+pub(crate) struct SpatialSnapshot {
+    pub(crate) entries: Vec<Item>,
+    pub(crate) tubes: HashMap<RefU64, Aabb>,
+    pub(crate) equipment: HashMap<RefU64, Aabb>,
+    pub(crate) tree_state: String,
+    pub(crate) ready: bool,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) tube_read_failed: bool,
+}
+
+/// 读取一次完整的空间快照（`GLOBAL_AABB_TREE` + 负几何孔洞 + 隐式管身并集盒 + 设备并集盒）。
+pub(crate) async fn load_spatial_snapshot(
+    rules: &[&'static RuleSpec],
     attrs: Arc<dyn ElementAttributes>,
-    options: RunOptions,
-) -> RuleCheckResponse {
-    let t0 = Instant::now();
-    let (rules, mut warnings) = {
-        let (rules, unknown) = select_rules(ids.as_deref());
-        let warnings: Vec<String> = unknown
-            .iter()
-            .map(|id| format!("未知规则 id: {id}"))
-            .collect();
-        (rules, warnings)
-    };
-    let (scope_cfg, scope_cfg_warn) = load_scope_naming_config_with_warning();
-    if let Some(warn) = scope_cfg_warn {
-        warnings.push(warn);
-    }
-
-    // 批内统一挂上属性记忆包装，避免 82 条规则对同一物项/父 BRAN 反复读取 Dabacon。
-    let attrs: Arc<dyn ElementAttributes> = Arc::new(MemoizedElementAttributes::new(attrs));
-
-    // 树上只读一次：把本批规则用到的 noun 条目全捞出来，树的读锁随即释放。
-    let wanted_nouns = all_nouns(&rules);
+    load_all_nouns: bool,
+) -> Arc<SpatialSnapshot> {
+    let mut warnings = Vec::new();
+    let wanted_nouns = if load_all_nouns { None } else { all_nouns(rules) };
     let (mut entries, tree_state, ready) = {
         let tree = GLOBAL_AABB_TREE.read().await;
         let state = spatial_state::current_state();
@@ -5970,7 +6148,7 @@ pub async fn run_with(
     };
     if !ready {
         warnings.push(format!("空间树未就绪（{tree_state}），结果为空"));
-    } else if rules_need_negative_openings(&rules) {
+    } else if rules_need_negative_openings(rules) {
         let existing: HashSet<RefU64> = entries.iter().map(|e| e.refno).collect();
         let neg_openings = load_negative_openings(Arc::clone(&attrs)).await;
         for (refno, noun, aabb) in neg_openings.iter() {
@@ -5987,19 +6165,21 @@ pub async fn run_with(
         }
     }
 
-    // 隐式管身并集盒：任一规则的源、目标或全物项对撞需要时读库。
-    let need_tube = rules.iter().any(|r| {
-        r.source.include_tube_union
-            || matches!(r.target, TargetSpec::Set(spec) if spec.include_tube_union)
-            || matches!(
-                r.target,
-                TargetSpec::AnyOther | TargetSpec::AnyOtherExcept(_)
-            )
-    });
+    let need_tube = load_all_nouns
+        || rules.iter().any(|r| {
+            r.source.include_tube_union
+                || matches!(r.target, TargetSpec::Set(spec) if spec.include_tube_union)
+                || matches!(
+                    r.target,
+                    TargetSpec::AnyOther | TargetSpec::AnyOtherExcept(_)
+                )
+        });
+    let mut tube_read_failed = false;
     let tubes = if need_tube {
         match spatial_tube_index::read_from(&SUL_DB).await {
             Ok(map) => map,
             Err(error) => {
+                tube_read_failed = true;
                 warnings.push(format!("隐式管身索引读取失败，管身口径缺省: {error}"));
                 HashMap::new()
             }
@@ -6008,24 +6188,81 @@ pub async fn run_with(
         HashMap::new()
     };
 
+    let need_equipment = load_all_nouns || rules.iter().any(|rule| rule_needs_equipment(rule));
+    let (entries, equipment) = if need_equipment && !entries.is_empty() {
+        let eq_attrs = Arc::clone(&attrs);
+        tokio::task::spawn_blocking(move || {
+            let eq = equipment_unions(&entries, eq_attrs.as_ref());
+            (entries, eq)
+        })
+        .await
+        .unwrap_or_else(|_| (Vec::new(), HashMap::new()))
+    } else {
+        (entries, HashMap::new())
+    };
+
+    Arc::new(SpatialSnapshot {
+        entries,
+        tubes,
+        equipment,
+        tree_state,
+        ready,
+        warnings,
+        tube_read_failed,
+    })
+}
+
+/// 全量跑规则。`ids` 为 None/空时跑全部内置规则；未知 id 进 `warnings`。
+/// 树未 Ready 时结果为空（`tree_state` 与 `warnings` 说明），由上层决定要不要重试。
+/// `options.precise` 时 AABB 口径不过阈值的候选再读库、读盘按真实网格复核（[`precise`]）。
+pub async fn run_with(
+    ids: Option<Vec<String>>,
+    attrs: Arc<dyn ElementAttributes>,
+    options: RunOptions,
+) -> RuleCheckResponse {
+    let (rules, warnings) = {
+        let (rules, unknown) = select_rules(ids.as_deref());
+        let warnings: Vec<String> = unknown
+            .iter()
+            .map(|id| format!("未知规则 id: {id}"))
+            .collect();
+        (rules, warnings)
+    };
+    let memo_attrs: Arc<dyn ElementAttributes> = Arc::new(MemoizedElementAttributes::new(attrs));
+    let snapshot = load_spatial_snapshot(&rules, Arc::clone(&memo_attrs), false).await;
+    run_with_snapshot(rules, warnings, snapshot, memo_attrs, options).await
+}
+
+/// 在已冻结的 [`SpatialSnapshot`] 上执行空间规则（供增量脏锥评测与全量回退共用同一快照，杜绝 TOCTOU 与重复读树）。
+pub(crate) async fn run_with_snapshot(
+    rules: Vec<&'static RuleSpec>,
+    mut warnings: Vec<String>,
+    snapshot: Arc<SpatialSnapshot>,
+    attrs: Arc<dyn ElementAttributes>,
+    options: RunOptions,
+) -> RuleCheckResponse {
+    let t0 = Instant::now();
+    let (scope_cfg, scope_cfg_warn) = load_scope_naming_config_with_warning();
+    if let Some(warn) = scope_cfg_warn {
+        warnings.push(warn);
+    }
+    warnings.extend(snapshot.warnings.iter().cloned());
+    let tree_state = snapshot.tree_state.clone();
+
     // 评测里 same-BRAN 排除会走 attrs 同步读库，挪到阻塞线程，不占 worker。
     let tag_attrs = Arc::clone(&attrs);
     let precise_mode = options.precise;
     let requested_scope = options.scope;
     let threshold_overrides = options.threshold_overrides;
+    let source_filter = options.source_filter;
     let (raws, scope_applied, scope_warnings) = tokio::task::spawn_blocking(move || {
         let resolved_scope = requested_scope
             .as_deref()
             .map(|req| resolve_site_zone_scope(req, attrs.as_ref()));
-        let equipment = if rules.iter().any(|rule| rule_needs_equipment(rule)) {
-            equipment_unions(&entries, attrs.as_ref())
-        } else {
-            HashMap::new()
-        };
         let mut batch_cache = BatchEvalCache::new(
-            &entries,
-            &tubes,
-            &equipment,
+            &snapshot.entries,
+            &snapshot.tubes,
+            &snapshot.equipment,
             attrs.as_ref(),
             resolved_scope.as_ref(),
             &scope_cfg,
@@ -6037,7 +6274,11 @@ pub async fn run_with(
                 if let Some(&ov) = threshold_overrides.get(rule.id) {
                     effective.threshold_mm = ov;
                 }
-                batch_cache.evaluate_rule(&effective, precise_mode)
+                batch_cache.evaluate_rule_with_source_filter(
+                    &effective,
+                    precise_mode,
+                    source_filter.as_deref(),
+                )
             })
             .collect();
         let (applied, warns) = match resolved_scope {
