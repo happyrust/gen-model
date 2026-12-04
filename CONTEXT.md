@@ -565,7 +565,7 @@ _Avoid_: 暂存窗口（基线不开窗口）、全量解析 / `DbBasicData`（�
 
 以下词条只为读 2026-08-05 ～ 2026-09-02 之间的 ADR / 计划 / 证据时对照使用，**现行代码与文档不得再用**：
 
-- **提交单元 (Commit Unit)**、**暂存库 (Staging Database)**、**暂存工作集 (Staged Working Set)**、**语句日志 (Statement Journal)**、**水位门控写回 (Watermark-gated Write-back)**、**commit-time-only 语句 (Commit-time-only Statement)**——ADR-017 kv-mem 暂存窗口的构件，随暂存层退役；现行口径见上方「数据窗口直写」。
+- **提交单元 (Commit Unit)**、**暂存库 (Staging Database)**、**暂存工作集 (Staged Working Set)**、**语句日志 (Statement Journal)**、**水位门控写回 (Watermark-gated Write-back)**、**commit-time-only 语句 (Commit-time-only Statement)**——ADR-017 kv-mem 暂存窗口的构件，随暂存层退役（`src/data_interface/staging/` 目录已于 2026-12-01 随 spec 035 P3 / 增量架构 7.5 物理删除）；现行口径见上方「数据窗口直写」。
 - **窗口阻断的模型侧含义**（生成根重试穷尽 → 整窗口水位停止、持久层零痕迹）——被 ADR-056 D1 取代，模型失败与水位解耦。
 - **成员关系仲裁补删 (ADR-036 Membership Reconciliation)**、**幽灵新增丢弃**——old-pdms-io 净窗口收集器在索引差分之外按成员表补判的删除 / 丢弃；2026-09-03 收集器换成 e3d-io 底座后随之退役（两根索引差分即终态，`membership_deleted` 恒 0）。现行口径见上方「净窗口收集器」。
 - **模型窗口意图 (Model Window Intent)**——数据窗口尾事务写进 `model_update_pending` 的模型侧工作声明；2026-09-10 随 `model_update_pending` 整体退役（ADR-071 D9 / ADR-072 D6），任务的计划只在内存。
@@ -595,7 +595,7 @@ _Avoid_: 按需解析 CATA（旧章的词，指惰性兜底那条路）、CATA �
 _Avoid_: CATA 水位、`applied_sesno`（那是 DESI 的）
 
 **依赖闭包缓存 (Dependency Closure Cache)**：
-依赖闭包**解析产物**的进程级缓存（`data_interface::cata_closure_cache`，plan `docs/plans/2026-09-15-cata-dependency-closure-cache-dev-plan.md`）：一个目录元素在一个进程里只解析一次。键 `(project, 目录 dbnum, refno)`，值是元素的**原始事实**（完整属性表 + 成员 + 出向边 + owner / noun），不是闭包结果——扩边规则（容器白名单 / 排除库 / owner 链 / 只收 CATA）仍由本次 `resolve()` 按**本次** cfg 施加，四个调用点 cfg 的差别不会污染缓存。每个目录库盖一份身份戳（文件指纹 `size:mtime` + 目录会话号），戳变了整库条目作废，**不做**「更早 sesno 兼容」（元素在两个会话之间有没有变是「依赖状态」前移刷新那条差分的活）。接线只在 `CataClosureResolver::resolve()` 一处，基线 / 数据窗口 / 模型根 / 惰性兜底四条路自动吃到：每轮每库先查缓存，命中的不开会话、不碰文件，与解析出来的元素走**同一段**扩边（`expand_into`）；未命中的过本库那把闸、重查一次再解析，只有解析成功的才写入——库里没有（`Ok(None)`）、解析失败、打不开文件一律不记。条目 + 字节双上限（固定 200,000 条 / 256 MiB，≈ 整份 AMS 目录闭包 × 6）、LRU 淘汰；**没有运行时开关**（2026-09-15 用户拍板：不加配置键，保持默认；`CacheLimits` 任一为 `0` 即关只是留给单测的内部能力）；缓存永远不是任务失败的原因。RocksDB 仍是唯一事实：它省的只是重复的 open + parse（ams8000 同一批 seeds 冷 456 ms → 热 57 ms），开 / 关两态闭包逐位相同；它省不了一个字节的 SQL——那是「已落库记忆」的事。**不是**旧章的 `CataDepCache`（那是惰性兜底路上「哪些 refno 已入库」的存在性缓存，2026-09-07 随 ADR-064 Q2 删除）。
+依赖闭包**解析产物**的进程级缓存（`data_interface::cata_closure_cache`，plan `docs/plans/2026-09-15-cata-dependency-closure-cache-dev-plan.md`）：一个目录元素在一个进程里只解析一次。键 `(project, 目录 dbnum, refno)`，值是元素的**原始事实**（完整属性表 + 成员 + 出向边 + owner / noun），不是闭包结果——扩边规则（容器白名单 / 排除库 / owner 链 / 只收 CATA）仍由本次 `resolve()` 按**本次** cfg 施加，各调用点 cfg 的差别不会污染缓存。每个目录库盖一份身份戳（文件指纹 `size:mtime` + 目录会话号），戳变了整库条目作废，**不做**「更早 sesno 兼容」（元素在两个会话之间有没有变是「依赖状态」前移刷新那条差分的活）。接线只在 `CataClosureResolver::resolve()` 一处，基线 / 数据窗口 / 模型根三条路自动吃到：每轮每库先查缓存，命中的不开会话、不碰文件，与解析出来的元素走**同一段**扩边（`expand_into`）；未命中的过本库那把闸、重查一次再解析，只有解析成功的才写入——库里没有（`Ok(None)`）、解析失败、打不开文件一律不记。条目 + 字节双上限（固定 200,000 条 / 256 MiB，≈ 整份 AMS 目录闭包 × 6）、LRU 淘汰；**没有运行时开关**（2026-09-15 用户拍板：不加配置键，保持默认；`CacheLimits` 任一为 `0` 即关只是留给单测的内部能力）；缓存永远不是任务失败的原因。RocksDB 仍是唯一事实：它省的只是重复的 open + parse（ams8000 同一批 seeds 冷 456 ms → 热 57 ms），开 / 关两态闭包逐位相同；它省不了一个字节的 SQL——那是「已落库记忆」的事。**不是**旧章的 `CataDepCache`（那是惰性兜底路上「哪些 refno 已入库」的存在性缓存，2026-09-07 随 ADR-064 Q2 删除）。
 _Avoid_: CATA 缓存（泛指时）、解析缓存（泛指时）、依赖缓存上下文（旧章的词）、把它当第二份真值、闭包结果缓存
 
 **已落库记忆 (Persisted Dependency Memo)**：
@@ -613,8 +613,8 @@ _Avoid_: 依赖去重（泛指时）、CATA 水位、把它当「库里有什么
 > **2026-09-07（ADR-064 Q2）**：本章描述的那套代码已从树上删除——生成根闭包播种（`collect_design_subtree_outbound` /
 > `run_cata_closure_pass_for_refnos` / `ensure_cata_parsed_for_roots`）、resolve 层惰性兜底入口 `try_lazy_cata_fallback`、
 > 依赖缓存 `CataDepCache` / `preload_cata_for_roots`、`cata_ref_rev` 补偿队列、env 开关 `AIOS_CATA_CLOSURE_MODE`、
-> 开/关几何冒烟 `bin/cata_smoke`。留下的只有依赖闭包的引擎（`CataDbLocator` / `CataClosureResolver`，供「依赖入库」调用）
-> 与 `ensure_cata_refnos_parsed` 的薄壳（落库走「依赖入库」，仅 staging 预加载还引用，随 spec 035 P3 一起走）。
+> 开/关几何冒烟 `bin/cata_smoke`。留下的只有依赖闭包的引擎（`CataDbLocator` / `CataClosureResolver`，供「依赖入库」调用）。
+> `ensure_cata_refnos_parsed` 薄壳与 `src/data_interface/staging/` 目录已于 2026-12-01 随 spec 035 P3 / 增量架构 7.5 整体删除。
 
 **按需解析（元件库 / CATA）(On-demand CATA Parsing)**：
 只解析「本次生成真正引用到」的元件库元素，而非整库解析 CATA；与「整库解析」相对。

@@ -311,11 +311,11 @@ async fn assert_dual_same(case: &str, mem: &Surreal<Any>, fork: &Surreal<Any>, s
     }
 }
 
-/// 暂存库建库初始化（T0.3）＝生产启动序列减去 update_dbnum_event（F4：该事件
+/// 建库初始化（T0.3）＝生产启动序列减去 update_dbnum_event（F4：该事件
 /// 与字符串 id 的 pe 最新行写入不能共存）。单一事实来源在
-/// `staging::lifecycle::init_staging_schema`——本套件排练的就是生产那个函数。
+/// `table_parity::init_schema_on`——本套件排练的就是那个初始化序列。
 async fn replay_startup_defines(db: &Surreal<Any>) -> anyhow::Result<()> {
-    crate::data_interface::staging::lifecycle::init_staging_schema(db).await
+    crate::data_interface::table_parity::init_schema_on(db).await
 }
 
 /// `INFO FOR DB` 的 SurrealQL 文本（对拍与标记断言共用）。
