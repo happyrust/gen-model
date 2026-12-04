@@ -57,6 +57,9 @@ pub mod orchestrator;
 /// 规则校验豁免库（Waiver DB，#513 M2-2）与 BCF 3D 视点构造（M2-4）。
 pub mod waiver;
 
+/// 项目级版本化规则包治理（#513 M2-3：`enabled` / `threshold_mm` / `severity` + CAS 回滚）。
+pub mod governance;
+
 pub const UNIT: &str = "mm";
 /// 每条规则最多回报多少条违规（再多的截断，由 `truncated` 标记说明）。
 pub const MAX_VIOLATIONS_PER_RULE: usize = 500;
@@ -2242,6 +2245,14 @@ pub struct RuleCatalogRow {
     pub relation: Option<RuleRelationJson>,
 }
 
+/// 该空间规则是否支持单阈值 `threshold_mm` 覆盖（排除 `Range` / `OneOf` / `OutsideForbiddenRange`）。
+pub fn rule_supports_threshold_override(rule: &RuleSpec) -> bool {
+    matches!(
+        rule.op,
+        CmpOp::Gt | CmpOp::Gte | CmpOp::Lte | CmpOp::Eq { .. } | CmpOp::GteSourceAttrOrSpanPlus { .. }
+    )
+}
+
 /// 规则目录（对外可见的表驱动清单本身）。
 pub fn rules_catalog() -> Vec<RuleCatalogRow> {
     RULES
@@ -3081,7 +3092,7 @@ fn build_probe(aabb: &Aabb, mode: MeasureMode, probe_r: f32, dir: Option<[f32; 3
         MeasureMode::VerticalAbove { search_mm }
         | MeasureMode::VerticalBottomToAboveBottom { search_mm } => Aabb::new(
             Point::new(aabb.mins.x, aabb.mins.y, aabb.maxs.z - 1.0e-3),
-            Point::new(aabb.maxs.x, aabb.maxs.y, aabb.maxs.z + search_mm),
+            Point::new(aabb.maxs.x, aabb.maxs.y, aabb.maxs.z + search_mm.max(probe_r)),
         ),
         MeasureMode::VerticalBelow { search_mm } => Aabb::new(
             Point::new(
@@ -4541,7 +4552,7 @@ struct Candidate {
 /// [`evaluate_raw`] 的产物：候选已圈定，复核、同对去重、排序、截断都在 [`finalize`]。
 #[derive(Debug, Clone)]
 struct RawRuleResult {
-    rule: &'static RuleSpec,
+    rule: RuleSpec,
     source_items: usize,
     target_items: usize,
     findings: Vec<Finding>,
@@ -4616,7 +4627,7 @@ fn evaluate(
 /// 圈定候选：源集逐个探针找目标，AABB 口径实测不过阈值的记成 [`Finding`]。`precise_mode` 且规则
 /// 可复核时留下全部不过阈值的候选并读两侧隔热层外扩厚度，否则只留最近的一个（与缺省口径一致）。
 fn evaluate_raw(
-    rule: &'static RuleSpec,
+    rule: &RuleSpec,
     entries: &[Item],
     tubes: &HashMap<RefU64, Aabb>,
     equipment: &HashMap<RefU64, Aabb>,
@@ -4646,7 +4657,7 @@ fn rules_need_negative_openings(rules: &[&'static RuleSpec]) -> bool {
 }
 
 fn evaluate_raw_scoped(
-    rule: &'static RuleSpec,
+    rule: &RuleSpec,
     entries: &[Item],
     tubes: &HashMap<RefU64, Aabb>,
     equipment: &HashMap<RefU64, Aabb>,
@@ -4705,7 +4716,7 @@ fn evaluate_raw_scoped(
     let target_len = target_items.len();
     if source.is_empty() {
         return RawRuleResult {
-            rule,
+            rule: *rule,
             source_items: 0,
             target_items: target_len,
             findings: Vec::new(),
@@ -4737,7 +4748,7 @@ fn evaluate_raw_scoped(
 
 #[allow(clippy::too_many_arguments)]
 fn evaluate_pairs_with_caches(
-    rule: &'static RuleSpec,
+    rule: &RuleSpec,
     source: &[Item],
     target_items_len: usize,
     target_tree: &AccelerationTree,
@@ -4808,7 +4819,7 @@ fn evaluate_pairs_with_caches(
         let threshold_f32 = effective_threshold as f32;
         let probe_r = match rule.op {
             CmpOp::Gt => threshold_f32 + 1.0e-3,
-            CmpOp::Lte => threshold_f32.max(500.0),
+            CmpOp::Lte => threshold_f32 + 500.0,
             CmpOp::Range { max_mm, .. } => max_mm as f32 + 1.0e-3,
             CmpOp::OneOf { values_mm, .. } => {
                 values_mm.iter().copied().fold(0.0f64, f64::max) as f32 + 500.0
@@ -4953,7 +4964,7 @@ fn evaluate_pairs_with_caches(
         });
     }
     RawRuleResult {
-        rule,
+        rule: *rule,
         source_items: source.len(),
         target_items: target_items_len,
         findings,
@@ -5291,7 +5302,7 @@ impl<'a> BatchEvalCache<'a> {
         key
     }
 
-    fn get_source_items(&mut self, rule: &'static RuleSpec) -> Arc<Vec<Item>> {
+    fn get_source_items(&mut self, rule: &RuleSpec) -> Arc<Vec<Item>> {
         let key = SetSpecKey::of(&rule.source);
         if self.scope.is_none() {
             self.ensure_full_set(&rule.source);
@@ -5327,7 +5338,7 @@ impl<'a> BatchEvalCache<'a> {
         arc
     }
 
-    fn get_target_len_and_tree(&mut self, rule: &'static RuleSpec, need_tree: bool) -> (usize, Option<Arc<AccelerationTree>>) {
+    fn get_target_len_and_tree(&mut self, rule: &RuleSpec, need_tree: bool) -> (usize, Option<Arc<AccelerationTree>>) {
         match &rule.target {
             TargetSpec::Set(spec) => {
                 let key = self.ensure_full_set(spec);
@@ -5389,12 +5400,12 @@ impl<'a> BatchEvalCache<'a> {
         }
     }
 
-    fn evaluate_rule(&mut self, rule: &'static RuleSpec, precise_mode: bool) -> RawRuleResult {
+    fn evaluate_rule(&mut self, rule: &RuleSpec, precise_mode: bool) -> RawRuleResult {
         let source = self.get_source_items(rule);
         let (target_len, maybe_tree) = self.get_target_len_and_tree(rule, !source.is_empty());
         let Some(target_tree) = maybe_tree else {
             return RawRuleResult {
-                rule,
+                rule: *rule,
                 source_items: 0,
                 target_items: target_len,
                 findings: Vec::new(),
@@ -5464,7 +5475,7 @@ fn select_scoped_items_by_nouns(
 /// 定稿：可选的精确复核 → 同对去重（顺延检查同一源剩余违规候选，不吞次近真违规）→ 按实测升序 → 截断。
 /// `exact` 为 None 即缺省 AABB 口径。
 fn finalize(raw: RawRuleResult, exact: Option<&precise::ExactMap>) -> RuleResultJson {
-    let rule = raw.rule;
+    let rule = &raw.rule;
     let refine = exact.filter(|_| precise_refinable(rule));
     let mut stats = exact.map(|_| PreciseStatsJson {
         refinable: refine.is_some(),
@@ -5676,6 +5687,8 @@ pub struct RunOptions {
     pub precise: bool,
     /// 可选的 `SITE` / `ZONE` 范围 refno 列表：仅收窄源物项，目标集保持全量（#420）。
     pub scope: Option<Vec<RefU64>>,
+    /// 项目级规则包覆盖阈值（`rule_id -> threshold_mm`，#513 M2-3）。
+    pub threshold_overrides: std::collections::BTreeMap<String, f64>,
 }
 
 /// 采集墙/板构件名下的负几何孔洞（`NBOX` / `NCYL` / `NXTR`，#428）。
@@ -5999,6 +6012,7 @@ pub async fn run_with(
     let tag_attrs = Arc::clone(&attrs);
     let precise_mode = options.precise;
     let requested_scope = options.scope;
+    let threshold_overrides = options.threshold_overrides;
     let (raws, scope_applied, scope_warnings) = tokio::task::spawn_blocking(move || {
         let resolved_scope = requested_scope
             .as_deref()
@@ -6018,7 +6032,13 @@ pub async fn run_with(
         );
         let raws: Vec<RawRuleResult> = rules
             .iter()
-            .map(|rule| batch_cache.evaluate_rule(rule, precise_mode))
+            .map(|rule| {
+                let mut effective = **rule;
+                if let Some(&ov) = threshold_overrides.get(rule.id) {
+                    effective.threshold_mm = ov;
+                }
+                batch_cache.evaluate_rule(&effective, precise_mode)
+            })
             .collect();
         let (applied, warns) = match resolved_scope {
             Some(s) => (Some(s.applied), s.warnings),
@@ -6092,7 +6112,7 @@ fn collect_precise_requests(
     cap: usize,
 ) -> (Vec<precise::PairRequest>, Vec<(precise::Side, precise::Side)>) {
     let mut bounds: HashMap<(precise::Side, precise::Side), (f32, f32)> = HashMap::new();
-    for raw in raws.iter().filter(|raw| precise_refinable(raw.rule)) {
+    for raw in raws.iter().filter(|raw| precise_refinable(&raw.rule)) {
         for finding in &raw.findings {
             let source = precise::Side::of(finding.source_refno, &finding.source_noun);
             for cand in &finding.candidates {
@@ -7980,7 +8000,7 @@ mod tests {
 
     fn raw_of(id: &str, findings: Vec<Finding>) -> RawRuleResult {
         RawRuleResult {
-            rule: rule_by_id(id),
+            rule: *rule_by_id(id),
             source_items: findings.len(),
             target_items: 0,
             findings,

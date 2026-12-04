@@ -178,3 +178,93 @@ pub struct RuleCheckOverviewReply {
     pub rules: Vec<RuleCheckCatalogRow>,
     pub config: RuleCheckConfigSummary,
 }
+
+/// 项目级规则严重度覆盖（与 gen-model `governance::RuleSeverity` 对齐）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleCheckSeverity {
+    Error,
+    Warning,
+    Reminder,
+    SemiAuto,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// 单条规则的项目级覆盖项（#513 M2-3）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuleCheckOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threshold_mm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub severity: Option<RuleCheckSeverity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// 项目级版本化规则包快照。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuleCheckPackRecord {
+    pub project: String,
+    pub revision: u64,
+    pub checksum: String,
+    pub active: bool,
+    pub overrides: std::collections::BTreeMap<String, RuleCheckOverride>,
+    pub actor: String,
+    pub comment: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollback_from_revision: Option<u64>,
+    pub created_at: String,
+}
+
+/// `GET /v1/rule-check/rule-pack` / `PUT /v1/rule-check/rule-pack` / `POST /v1/rule-check/rule-pack/rollback` 应答。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuleCheckPackReply {
+    pub schema: u32,
+    pub agent_version: String,
+    pub at: String,
+    pub pack: RuleCheckPackRecord,
+}
+
+/// `GET /v1/rule-check/rule-pack/revisions` 应答。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuleCheckPackRevisionsReply {
+    pub schema: u32,
+    pub agent_version: String,
+    pub at: String,
+    pub project: String,
+    pub total: usize,
+    pub limit: usize,
+    pub offset: usize,
+    pub items: Vec<RuleCheckPackRecord>,
+}
+
+/// `PUT /v1/rule-check/rule-pack` 请求体（`expected_revision` 必填，禁止缺失回落为 0）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SaveRuleCheckPackRequest {
+    pub expected_revision: u64,
+    #[serde(default)]
+    pub overrides: std::collections::BTreeMap<String, RuleCheckOverride>,
+    #[serde(default)]
+    pub actor: Option<String>,
+    #[serde(default)]
+    pub comment: String,
+}
+
+/// `POST /v1/rule-check/rule-pack/rollback` 请求体（`expected_revision` 与 `target_revision` 均必填，防止缺字段误回滚至 0）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RollbackRuleCheckPackRequest {
+    pub expected_revision: u64,
+    pub target_revision: u64,
+    #[serde(default)]
+    pub actor: Option<String>,
+    #[serde(default)]
+    pub comment: String,
+}

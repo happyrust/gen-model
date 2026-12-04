@@ -121,6 +121,32 @@ async fn bind_http_address(addr: &str, automatic: bool) -> anyhow::Result<tokio:
     }
 }
 
+/// 治理写接口仅允许本机回环（127.0.0.1 / ::1）调用，防止公网端口绕过 deploy-agent 鉴权直接篡改规则包。
+async fn require_loopback_for_writes(
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> Result<Response, ApiError> {
+    if request.method() == axum::http::Method::GET || request.method() == axum::http::Method::HEAD {
+        return Ok(next.run(request).await);
+    }
+    let is_loopback = match peer.ip() {
+        std::net::IpAddr::V4(ip) => ip.is_loopback(),
+        std::net::IpAddr::V6(ip) => {
+            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    };
+    if is_loopback {
+        Ok(next.run(request).await)
+    } else {
+        Err(ApiError::coded(
+            StatusCode::FORBIDDEN,
+            "rule_check.loopback_only",
+            "规则包写入接口只接受本机回环调用（请经 deploy-agent 鉴权代理访问）",
+        ))
+    }
+}
+
 /// The immutable project identity served by this process.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServiceIdentity {
@@ -896,6 +922,23 @@ async fn serve_with_ready(
         .route(
             "/api/v1/rule-check/runs/{run_id}/cancel",
             post(handlers::rule_check_cancel_run),
+        )
+        // 项目级版本化规则包治理（GitHub #513 M2-3）：读开放，写接口仅接受本机回环调用（由 deploy-agent 鉴权代理）。
+        .merge(
+            Router::new()
+                .route(
+                    "/api/v1/rule-check/rule-pack",
+                    get(handlers::rule_check_get_rule_pack).put(handlers::rule_check_save_rule_pack),
+                )
+                .route(
+                    "/api/v1/rule-check/rule-pack/revisions",
+                    get(handlers::rule_check_list_rule_pack_revisions),
+                )
+                .route(
+                    "/api/v1/rule-check/rule-pack/rollback",
+                    post(handlers::rule_check_rollback_rule_pack),
+                )
+                .layer(middleware::from_fn(require_loopback_for_writes)),
         )
         // 豁免库与三维校审 3D 视点交接：复用 review_auth_middleware JWT 鉴权（GitHub #513 M2-2 / M2-4）。
         .merge(

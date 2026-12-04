@@ -30,3 +30,7 @@ DEFINE INDEX IF NOT EXISTS idx_rule_check_waivers_rule_id ON TABLE rule_check_wa
 
 DEFINE TABLE IF NOT EXISTS rule_check_waiver_audit SCHEMALESS;
 DEFINE INDEX IF NOT EXISTS idx_rule_check_waiver_audit_fp ON TABLE rule_check_waiver_audit FIELDS fingerprint;
+
+DEFINE TABLE IF NOT EXISTS rule_check_packs SCHEMALESS;
+DEFINE INDEX IF NOT EXISTS idx_rule_check_packs_project_rev ON TABLE rule_check_packs FIELDS project, revision UNIQUE;
+DEFINE INDEX IF NOT EXISTS idx_rule_check_packs_project_active ON TABLE rule_check_packs FIELDS project, active;

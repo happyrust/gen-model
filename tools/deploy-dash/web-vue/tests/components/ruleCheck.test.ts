@@ -326,4 +326,219 @@ describe('规范规则概览卡与只读目录页', () => {
 
     expect(card.find('#rc-overview-config').text()).toContain('显式指定的 rule_check.toml 缺失，且当前后端版本不读取该文件');
   });
+
+  it('项目规则包治理面板支持加载、编辑覆盖、CAS 保存与历史修订回滚', async () => {
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    vi.stubGlobal('fetch', async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method || 'GET').toUpperCase();
+      calls.push({ url, method, body: typeof init?.body === 'string' ? init.body : undefined });
+      if (url.endsWith('/v1/rule-check/overview')) {
+        return okJson(fixtureOverview());
+      }
+      if (url.endsWith('/v1/rule-check/rule-pack') && method === 'GET') {
+        return okJson({
+          schema: 1,
+          agent_version: '0.1.10',
+          at: '2026-12-04T10:00:00Z',
+          pack: {
+            project: 'AMS',
+            revision: 1,
+            checksum: 'sha256:rev1',
+            active: true,
+            overrides: {},
+            actor: 'ops',
+            comment: 'init',
+            created_at: '2026-12-04T09:00:00Z'
+          }
+        });
+      }
+      if (url.endsWith('/v1/rule-check/rule-pack/revisions')) {
+        return okJson({
+          schema: 1,
+          agent_version: '0.1.10',
+          at: '2026-12-04T10:00:00Z',
+          project: 'AMS',
+          total: 2,
+          limit: 50,
+          offset: 0,
+          items: [
+            { project: 'AMS', revision: 2, checksum: 'sha256:rev2', active: true, overrides: { 'layout-022': { threshold_mm: 350 } }, actor: 'ops', comment: 'tighten', created_at: '2026-12-04T10:00:00Z' },
+            { project: 'AMS', revision: 1, checksum: 'sha256:rev1', active: false, overrides: {}, actor: 'ops', comment: 'init', created_at: '2026-12-04T09:00:00Z' }
+          ]
+        });
+      }
+      if (url.endsWith('/v1/rule-check/rule-pack') && method === 'PUT') {
+        return okJson({
+          schema: 1,
+          agent_version: '0.1.10',
+          at: '2026-12-04T10:05:00Z',
+          pack: {
+            project: 'AMS',
+            revision: 2,
+            checksum: 'sha256:rev2',
+            active: true,
+            overrides: { 'layout-022': { threshold_mm: 350, severity: 'warning' } },
+            actor: 'deploy-dash',
+            comment: 'tighten clearance',
+            created_at: '2026-12-04T10:05:00Z'
+          }
+        });
+      }
+      if (url.endsWith('/v1/rule-check/rule-pack/rollback') && method === 'POST') {
+        return okJson({
+          schema: 1,
+          agent_version: '0.1.10',
+          at: '2026-12-04T10:06:00Z',
+          pack: {
+            project: 'AMS',
+            revision: 3,
+            checksum: 'sha256:rev1',
+            active: true,
+            overrides: {},
+            actor: 'deploy-dash',
+            comment: '回滚至 rev.1',
+            rollback_from_revision: 1,
+            created_at: '2026-12-04T10:06:00Z'
+          }
+        });
+      }
+      return okJson({}, 404);
+    });
+
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const ui = useUiStore();
+    ui.curView = 'rule-check';
+    const rc = useRuleCheckStore();
+    await rc.loadOverview();
+
+    const view = mount(RuleCheckView, { global: { plugins: [pinia] } });
+    mounted.push(view);
+    await nextTick();
+
+    await view.find('#btn-rc-pack-toggle').trigger('click');
+    await new Promise((r) => setTimeout(r, 0));
+    await nextTick();
+
+    expect(view.find('#rc-pack-rev-badge').text()).toBe('rev.1');
+    await view.find('#rc-ov-threshold-layout-022').setValue('350');
+    await view.find('#rc-ov-severity-layout-022').setValue('warning');
+    await view.find('#rc-pack-comment-input').setValue('tighten clearance');
+    await nextTick();
+    expect(view.find('#rc-pack-dirty-badge').text()).toContain('1 项未保存');
+
+    await view.find('#btn-rc-pack-save').trigger('click');
+    await new Promise((r) => setTimeout(r, 0));
+    await nextTick();
+
+    const putCall = calls.find((c) => c.method === 'PUT' && c.url.endsWith('/v1/rule-check/rule-pack'));
+    expect(putCall).toBeTruthy();
+    expect(JSON.parse(putCall!.body!)).toMatchObject({
+      expected_revision: 1,
+      overrides: { 'layout-022': { threshold_mm: 350, severity: 'warning' } },
+      comment: 'tighten clearance'
+    });
+
+    await view.find('#btn-rc-rollback-1').trigger('click');
+    await new Promise((r) => setTimeout(r, 0));
+    await nextTick();
+
+    const rbCall = calls.find((c) => c.method === 'POST' && c.url.endsWith('/v1/rule-check/rule-pack/rollback'));
+    expect(rbCall).toBeTruthy();
+    expect(JSON.parse(rbCall!.body!)).toMatchObject({
+      target_revision: 1
+    });
+
+    // 回滚到空覆盖 rev.3 后输入框必须清空（不能残留旧的 350）
+    expect((view.find('#rc-ov-threshold-layout-022').element as HTMLInputElement).value).toBe('');
+  });
+
+  it('CAS 409 冲突后重新拉取清掉残留 rawThresholdInputs/thresholdErrors，且加载失败时不渲染治理表格列', async () => {
+    let packGetCount = 0;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.endsWith('/v1/rule-check/overview')) {
+        return okJson(fixtureOverview());
+      }
+      if (url.endsWith('/v1/rule-check/rule-pack') && method === 'GET') {
+        packGetCount++;
+        if (packGetCount === 1) {
+          return okJson({
+            schema: 1,
+            pack: {
+              project: 'AMS',
+              revision: 1,
+              checksum: 'sha256:rev1',
+              active: true,
+              overrides: {},
+              actor: 'ops',
+              comment: 'init',
+              created_at: '2026-12-04T09:00:00Z'
+            }
+          });
+        }
+        return okJson({
+          schema: 1,
+          pack: {
+            project: 'AMS',
+            revision: 2,
+            checksum: 'sha256:rev2',
+            active: true,
+            overrides: { 'layout-022': { threshold_mm: 250 } },
+            actor: 'ops-other',
+            comment: 'concurrent',
+            created_at: '2026-12-04T09:05:00Z'
+          }
+        });
+      }
+      if (url.endsWith('/v1/rule-check/rule-pack/revisions')) {
+        return okJson({ schema: 1, project: 'AMS', total: 0, limit: 50, offset: 0, items: [] });
+      }
+      if (url.endsWith('/v1/rule-check/rule-pack') && method === 'PUT') {
+        return okJson({ error: 'conflict', message: 'stale' }, 409);
+      }
+      return okJson({}, 404);
+    });
+
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const ui = useUiStore();
+    ui.curView = 'rule-check';
+    const rc = useRuleCheckStore();
+    await rc.loadOverview();
+
+    const view = mount(RuleCheckView, { global: { plugins: [pinia] } });
+    mounted.push(view);
+    await nextTick();
+
+    await view.find('#btn-rc-pack-toggle').trigger('click');
+    await new Promise((r) => setTimeout(r, 0));
+    await nextTick();
+
+    // 输入非法值触发错误后再改为 400 触发 409 冲突
+    await view.find('#rc-ov-threshold-layout-022').setValue('-5');
+    await nextTick();
+    expect(view.find('#rc-ov-threshold-err-layout-022').exists()).toBe(true);
+
+    await view.find('#rc-ov-threshold-layout-022').setValue('400');
+    await nextTick();
+    await view.find('#btn-rc-pack-save').trigger('click');
+    await new Promise((r) => setTimeout(r, 0));
+    await nextTick();
+    expect(view.find('#rc-pack-err').text()).toContain('CAS');
+
+    // 重新拉取后应显示服务端最新值 250，且无残留错误
+    await view.find('#btn-rc-pack-reload').trigger('click');
+    await new Promise((r) => setTimeout(r, 0));
+    await nextTick();
+    expect((view.find('#rc-ov-threshold-layout-022').element as HTMLInputElement).value).toBe('250');
+    expect(view.find('#rc-ov-threshold-err-layout-022').exists()).toBe(false);
+
+    // 若 rulePack 缺失（例如 404），即使 editMode=true 也不渲染治理输入列
+    rc.rulePack = null;
+    await nextTick();
+    expect(view.find('#rc-ov-threshold-layout-022').exists()).toBe(false);
+  });
 });
