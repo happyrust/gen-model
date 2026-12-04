@@ -897,6 +897,30 @@ async fn serve_with_ready(
             "/api/v1/rule-check/runs/{run_id}/cancel",
             post(handlers::rule_check_cancel_run),
         )
+        // 豁免库与三维校审 3D 视点交接：复用 review_auth_middleware JWT 鉴权（GitHub #513 M2-2 / M2-4）。
+        .merge(
+            Router::new()
+                .route(
+                    "/api/v1/rule-check/waivers",
+                    get(handlers::rule_check_list_waivers).post(handlers::rule_check_upsert_waiver),
+                )
+                .route(
+                    "/api/v1/rule-check/waivers/{fingerprint}",
+                    get(handlers::rule_check_get_waiver),
+                )
+                .route(
+                    "/api/v1/rule-check/waivers/{fingerprint}/transition",
+                    post(handlers::rule_check_transition_waiver),
+                )
+                .route(
+                    "/api/v1/rule-check/findings/{run_id}/{seq}/create-review-issue",
+                    post(handlers::rule_check_create_review_issue),
+                )
+                .layer(middleware::from_fn_with_state(
+                    review::auth::REVIEW_AUTH_CONFIG.clone(),
+                    review::auth::review_auth_middleware,
+                )),
+        )
         // 单位网格的 GLB 形态。与下面 `/assets` 的 ServeDir 是同一份 `.mesh` 的两种口径：
         // 那条给 plant-ui（原生读 rkyv），这条给浏览器（只认 glTF）。
         .route("/api/v1/meshes/{file}", get(handlers::mesh_glb))

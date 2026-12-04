@@ -823,6 +823,84 @@ pub async fn query_findings(run_id: &str, filter: &FindingFilter) -> Result<Find
     query_findings_on(&SUL_DB, run_id, filter).await
 }
 
+pub async fn get_finding_by_seq(run_id: &str, seq: i64) -> Result<Option<CheckRunFinding>> {
+    ensure_rule_check_schema().await?;
+    get_finding_by_seq_on(&SUL_DB, run_id, seq).await
+}
+
+pub async fn get_finding_by_seq_on(
+    db: &Surreal<Any>,
+    run_id: &str,
+    seq: i64,
+) -> Result<Option<CheckRunFinding>> {
+    let sql = format!(
+        "SELECT {FINDING_PROJECTION} FROM rule_check_findings \
+         WHERE run_id = $run_id AND seq = $seq LIMIT 1;"
+    );
+    let mut resp = db
+        .query(sql)
+        .bind(("run_id", run_id.to_string()))
+        .bind(("seq", seq))
+        .await
+        .context("select single rule_check_finding")?
+        .check()
+        .context("check select single rule_check_finding")?;
+    let rows: Vec<CheckRunFinding> = resp.take(0).context("decode CheckRunFinding")?;
+    Ok(rows.into_iter().next())
+}
+
+/// 读取最近一次已结束（`completed` 或 `degraded`）的 CheckRun（供校审域 `aux-data` 回填规则违规）。
+pub async fn latest_finished_run_on(db: &Surreal<Any>) -> Result<Option<CheckRunRecord>> {
+    let sql = format!(
+        "SELECT * FROM (\
+            SELECT id, {RUN_PROJECTION} FROM rule_check_runs \
+            WHERE status IN ['completed', 'degraded']\
+         ) ORDER BY created_at DESC, id DESC LIMIT 1;"
+    );
+    let mut resp = db
+        .query(sql)
+        .await
+        .context("select latest finished rule_check_runs")?
+        .check()
+        .context("check select latest finished rule_check_runs")?;
+    let rows: Vec<CheckRunRecord> = resp.take(0).context("decode latest CheckRunRecord")?;
+    Ok(rows.into_iter().next())
+}
+
+/// 分页拉取某次 CheckRun 的全部违规项（按 `seq` 升序，不做 5,000 硬截断，供 `aux-data` 全量过滤）。
+pub async fn list_all_findings_for_run_on(
+    db: &Surreal<Any>,
+    run_id: &str,
+) -> Result<Vec<CheckRunFinding>> {
+    const CHUNK: usize = 2_000;
+    let sql = format!(
+        "SELECT * FROM (\
+            SELECT id, {FINDING_PROJECTION} FROM rule_check_findings WHERE run_id = $run_id\
+         ) ORDER BY seq ASC, id ASC LIMIT $limit START $offset;"
+    );
+    let mut all = Vec::new();
+    let mut offset: usize = 0;
+    loop {
+        let mut resp = db
+            .query(&sql)
+            .bind(("run_id", run_id.to_string()))
+            .bind(("limit", CHUNK as i64))
+            .bind(("offset", offset as i64))
+            .await
+            .context("list all findings chunk for run")?
+            .check()
+            .context("check list all findings chunk for run")?;
+        let batch: Vec<CheckRunFinding> = resp.take(0).context("decode CheckRunFinding chunk")?;
+        let count = batch.len();
+        all.extend(batch);
+        if count < CHUNK {
+            break;
+        }
+        offset += count;
+    }
+    Ok(all)
+}
+
 pub async fn query_findings_on(
     db: &Surreal<Any>,
     run_id: &str,

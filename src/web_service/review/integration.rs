@@ -25,6 +25,8 @@
 //!
 //! 文件归 T4（`docs/plans/2026-09-12-review-backend-port-plan.md` §5）；规范 `docs/specs/review-api.md` §9。
 
+use std::collections::HashSet;
+
 use axum::{
     Json, Router,
     extract::Query,
@@ -32,8 +34,25 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
+use chrono::Utc;
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
+use surrealdb::Surreal;
+use surrealdb::engine::any::Any;
+
+use crate::fast_model::rule_check::store::{
+    CheckRunFinding, CheckRunStatus, StoredWitnessJson, latest_finished_run_on,
+    list_all_findings_for_run_on, normalize_refno_key,
+};
+use crate::fast_model::rule_check::waiver::{
+    BcfViewpointJson, UpsertWaiverInput, WaiverError, WaiverStatus, attach_review_task_on,
+    build_bcf_viewpoint, compute_finding_geom_hash, reconcile_waivers_for_findings_on,
+    upsert_waiver_on, validate_fingerprint_v1,
+};
+use super::records::{
+    build_confirmed_record_slot_key, build_confirmed_record_snapshot_hash,
+    build_confirmed_record_stable_id,
+};
 
 // ============================================================================
 // Routes
@@ -132,9 +151,386 @@ pub struct QualityItem {}
 #[derive(Debug, Clone, Serialize)]
 pub struct VerificationItem {}
 
-/// 旧端占位（PMS 规则校验数据）。
-#[derive(Debug, Clone, Serialize)]
-pub struct RuleItem {}
+/// 规则校验违规项（PMS / 校审面板 `aux-data.data.rules`，GitHub #513 M2-4）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuleItem {
+    pub fingerprint: String,
+    pub run_id: String,
+    pub seq: i64,
+    pub engine: String,
+    pub rule_id: String,
+    pub discipline: String,
+    pub severity: String,
+    pub source_refno: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_refno: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub measured_mm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threshold_mm: Option<f64>,
+    pub detail: String,
+    pub geom_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiver_status: Option<WaiverStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub witness: Option<StoredWitnessJson>,
+}
+
+/// 规则校验交接为三维校审提资单（`POST /api/v1/rule-check/findings/{run_id}/{seq}/create-review-issue`）响应体。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuleReviewIssueHandoffResponse {
+    pub task_id: String,
+    pub form_id: String,
+    pub record_id: String,
+    pub run_id: String,
+    pub seq: i64,
+    pub fingerprint: String,
+    pub geom_hash: String,
+    pub viewpoint: BcfViewpointJson,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiver_status: Option<WaiverStatus>,
+}
+
+/// 创建三维校审工单的参数。
+#[derive(Debug, Clone)]
+pub struct CreateRuleReviewIssueParams {
+    pub project_id: String,
+    pub requester_id: String,
+    pub requester_name: String,
+    pub model_name: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub priority: String,
+    pub create_waiver: bool,
+    pub waiver_reason: Option<String>,
+}
+
+fn finding_matches_refnos(finding: &CheckRunFinding, wanted: &HashSet<String>) -> bool {
+    if wanted.is_empty() {
+        return true;
+    }
+    if wanted.contains(&normalize_refno_key(&finding.source_refno)) {
+        return true;
+    }
+    if let Some(tgt) = &finding.target_refno
+        && wanted.contains(&normalize_refno_key(tgt))
+    {
+        return true;
+    }
+    finding
+        .highlight_refnos
+        .iter()
+        .any(|r| wanted.contains(&normalize_refno_key(r)))
+}
+
+/// 从指定 SurrealDB 读取最近一次已完成 CheckRun 的违规项，按 `model_refnos` 过滤并叠加豁免库：
+/// - 处于有效 `accepted`（未过期、几何未漂移）的豁免项自动从活跃列表抑制；
+/// - 仅在正式 `Completed` 运行下持久化 `auto_stale`，避免 `Degraded` 降级运行误伤有效豁免；
+/// - 返回 `(当前页切片, 活跃违规总数)`，供 `aux-data` 正确回填 `total`。
+pub async fn query_rule_items_on(
+    db: &Surreal<Any>,
+    model_refnos: &[String],
+    limit: i32,
+    offset: i32,
+) -> anyhow::Result<(Vec<RuleItem>, usize)> {
+    let Some(latest_run) = latest_finished_run_on(db).await? else {
+        return Ok((Vec::new(), 0));
+    };
+    let all_findings = list_all_findings_for_run_on(db, &latest_run.run_id).await?;
+    if all_findings.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let wanted: HashSet<String> = model_refnos
+        .iter()
+        .map(|r| normalize_refno_key(r))
+        .filter(|r| !r.is_empty())
+        .collect();
+    let matched: Vec<CheckRunFinding> = all_findings
+        .into_iter()
+        .filter(|f| finding_matches_refnos(f, &wanted))
+        .collect();
+    if matched.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+
+    let persist_auto_stale = latest_run.status == CheckRunStatus::Completed;
+    let waiver_evals =
+        reconcile_waivers_for_findings_on(db, &matched, Utc::now(), persist_auto_stale).await?;
+    let mut active = Vec::new();
+    for f in matched {
+        let eval = waiver_evals.get(&f.fingerprint);
+        if eval.is_some_and(|e| e.suppressed) {
+            continue;
+        }
+        let geom_hash = compute_finding_geom_hash(&f);
+        active.push(RuleItem {
+            fingerprint: f.fingerprint,
+            run_id: f.run_id,
+            seq: f.seq,
+            engine: f.engine,
+            rule_id: f.rule_id,
+            discipline: f.discipline,
+            severity: f.severity,
+            source_refno: f.source_refno,
+            target_refno: f.target_refno,
+            measured_mm: f.measured_mm,
+            threshold_mm: f.threshold_mm,
+            detail: f.detail,
+            geom_hash,
+            waiver_status: eval.map(|e| e.status),
+            witness: f.witness,
+        });
+    }
+    let total_active = active.len();
+    if limit <= 0 {
+        return Ok((Vec::new(), total_active));
+    }
+    let start = offset.max(0) as usize;
+    let take = (limit as usize).min(500);
+    Ok((active.into_iter().skip(start).take(take).collect(), total_active))
+}
+
+/// 将单条规则违规项转为三维校审任务（`review_forms` + `review_tasks` + `review_form_model` +
+/// `review_records`），携带 BCF 风格 3D 视点，并按需创建/回链 Waiver 记录。
+///
+/// 与 `tasks.rs` / `records.rs` / `platform/review_form.rs` 逐字段对齐：
+/// - `review_tasks.created_at` / `updated_at` 写 SurrealDB 原生 `time::now()`（供 `TaskRow` 反序列化）；
+/// - 同步写入 `review_forms` 主单据行（`task_created: true, status: 'draft'`），避免审批流报 409；
+/// - `review_records` 使用 `slot-<sha256>` 确定性槽位 ID 与 `confirmed_at = time::now()`、`slot_key`、
+///   `snapshot_hash`、`record_revision = '1'`；
+/// - 先校验豁免参数再开事务，若第 2 步豁免落库失败则补偿清理第 1 步主单/任务/批注。
+pub async fn create_review_issue_from_finding_on(
+    db: &Surreal<Any>,
+    finding: &CheckRunFinding,
+    params: &CreateRuleReviewIssueParams,
+) -> Result<RuleReviewIssueHandoffResponse, WaiverError> {
+    let fp = validate_fingerprint_v1(&finding.fingerprint).map_err(WaiverError::BadRequest)?;
+    if params.requester_id.trim().is_empty() {
+        return Err(WaiverError::BadRequest("requester_id 不能为空".to_string()));
+    }
+    let geom_hash = compute_finding_geom_hash(finding);
+    let viewpoint = build_bcf_viewpoint(finding);
+    let task_id = format!("rc-issue-{}", uuid::Uuid::new_v4().simple());
+    let form_id = format!("RC-{}", &task_id[9..21].to_uppercase());
+
+    let title = params
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("[{}] {} ({})", finding.rule_id, finding.discipline, finding.source_refno));
+    let description = params
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            format!(
+                "{}\n\nfingerprint: {}\ngeom_hash: {}\nrun_id: {} seq: {}",
+                finding.detail, fp, geom_hash, finding.run_id, finding.seq
+            )
+        });
+
+    let mut refnos: Vec<String> = viewpoint.highlight_refnos.clone();
+    if refnos.is_empty() {
+        let fallback = finding.source_refno.trim();
+        if !fallback.is_empty() {
+            refnos.push(fallback.to_string());
+        }
+    }
+    let components: Vec<serde_json::Value> = refnos
+        .iter()
+        .enumerate()
+        .map(|(i, refno)| {
+            serde_json::json!({
+                "id": format!("cmp-{i}"),
+                "name": refno,
+                "refNo": refno,
+                "type": finding.engine,
+            })
+        })
+        .collect();
+
+    let annotation_payload = serde_json::json!({
+        "id": format!("ann-{fp}"),
+        "kind": "rule_check_finding",
+        "ruleId": finding.rule_id,
+        "discipline": finding.discipline,
+        "severity": finding.severity,
+        "fingerprint": fp,
+        "geomHash": geom_hash,
+        "runId": finding.run_id,
+        "seq": finding.seq,
+        "detail": finding.detail,
+        "viewpoint": viewpoint,
+    });
+    let annotations = vec![annotation_payload];
+    let slot_key = build_confirmed_record_slot_key(&form_id, "sj", &params.requester_id);
+    let record_id = build_confirmed_record_stable_id(&slot_key);
+    let snapshot_hash = build_confirmed_record_snapshot_hash(
+        "rule_check",
+        &annotations,
+        &[],
+        &[],
+        &[],
+        &[],
+        None,
+        &finding.detail,
+    );
+
+    // 1. 同一事务写入 review_forms + review_tasks + review_form_model + review_records
+    let sql = r#"
+        BEGIN TRANSACTION;
+        CREATE review_forms CONTENT {
+            form_id: $form_id,
+            project_id: $project_id,
+            user_id: $requester_id,
+            requester_id: $requester_id,
+            role: 'sj',
+            source: 'rule_check',
+            status: 'draft',
+            task_created: true,
+            deleted: false,
+            created_at: time::now(),
+            updated_at: time::now(),
+            deleted_at: NONE
+        };
+        CREATE type::thing('review_tasks', $task_id) SET
+            id_str = $task_id,
+            form_id = $form_id,
+            title = $title,
+            description = $description,
+            model_name = $model_name,
+            status = 'draft',
+            priority = $priority,
+            requester_id = $requester_id,
+            requester_name = $requester_name,
+            current_node = 'sj',
+            components = $components,
+            deleted = false,
+            source = 'rule_check',
+            rule_fingerprint = $fingerprint,
+            rule_run_id = $run_id,
+            rule_seq = $seq,
+            created_at = time::now(),
+            updated_at = time::now();
+        FOR $model_refno IN $model_refnos {
+            CREATE review_form_model SET
+                form_id = $form_id,
+                model_refno = $model_refno,
+                created_at = time::now();
+        };
+        CREATE type::thing('review_records', $record_id) SET
+            task_id = $task_id,
+            form_id = $form_id,
+            `type` = 'rule_check',
+            annotations = $annotations,
+            cloud_annotations = [],
+            rect_annotations = [],
+            obb_annotations = [],
+            measurements = [],
+            dimension_document_version = 0,
+            note = $detail,
+            operator_id = $requester_id,
+            operator_name = $requester_name,
+            current_node = 'sj',
+            slot_key = $slot_key,
+            snapshot_hash = $snapshot_hash,
+            record_revision = '1',
+            confirmed_at = time::now(),
+            created_at = time::now(),
+            updated_at = time::now();
+        COMMIT TRANSACTION;
+    "#;
+    db.query(sql)
+        .bind(("task_id", task_id.clone()))
+        .bind(("form_id", form_id.clone()))
+        .bind(("project_id", params.project_id.clone()))
+        .bind(("record_id", record_id.clone()))
+        .bind(("title", title))
+        .bind(("description", description))
+        .bind(("model_name", params.model_name.clone()))
+        .bind(("priority", params.priority.clone()))
+        .bind(("requester_id", params.requester_id.clone()))
+        .bind(("requester_name", params.requester_name.clone()))
+        .bind(("components", components))
+        .bind(("model_refnos", refnos))
+        .bind(("fingerprint", fp.clone()))
+        .bind(("run_id", finding.run_id.clone()))
+        .bind(("seq", finding.seq))
+        .bind(("annotations", annotations))
+        .bind(("detail", finding.detail.clone()))
+        .bind(("slot_key", slot_key))
+        .bind(("snapshot_hash", snapshot_hash))
+        .await
+        .map_err(|e| WaiverError::Internal(anyhow::Error::from(e)))?
+        .check()
+        .map_err(|e| WaiverError::Internal(anyhow::Error::from(e)))?;
+
+    // 2. 按需创建或回链 Waiver 记录；失败时补偿清理第 1 步写下的校审记录以防孤儿单据
+    let waiver_res = if params.create_waiver {
+        let reason = params
+            .waiver_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("handed off to review task {task_id}"));
+        upsert_waiver_on(
+            db,
+            UpsertWaiverInput {
+                fingerprint: fp.clone(),
+                rule_id: finding.rule_id.clone(),
+                engine: finding.engine.clone(),
+                geom_hash: geom_hash.clone(),
+                reason,
+                actor: params.requester_id.clone(),
+                expires_at: None,
+                review_task_id: Some(task_id.clone()),
+            },
+        )
+        .await
+        .map(|w| Some(w.status))
+    } else {
+        attach_review_task_on(db, &fp, &task_id, &params.requester_id)
+            .await
+            .map(|opt| opt.map(|w| w.status))
+    };
+
+    let waiver_status = match waiver_res {
+        Ok(st) => st,
+        Err(err) => {
+            let _ = db
+                .query(
+                    "BEGIN TRANSACTION;\
+                     DELETE type::thing('review_records', $record_id);\
+                     DELETE review_form_model WHERE form_id = $form_id;\
+                     DELETE type::thing('review_tasks', $task_id);\
+                     DELETE review_forms WHERE form_id = $form_id;\
+                     COMMIT TRANSACTION;",
+                )
+                .bind(("record_id", record_id))
+                .bind(("form_id", form_id))
+                .bind(("task_id", task_id))
+                .await;
+            return Err(err);
+        }
+    };
+
+    Ok(RuleReviewIssueHandoffResponse {
+        task_id,
+        form_id,
+        record_id,
+        run_id: finding.run_id.clone(),
+        seq: finding.seq,
+        fingerprint: fp,
+        geom_hash,
+        viewpoint,
+        waiver_status,
+    })
+}
 
 /// `GET /api/review/collision-data` 查询串（前端 `reviewApi.ts::CollisionQueryParams`）。
 #[derive(Debug, Deserialize)]
@@ -267,15 +663,30 @@ async fn get_aux_data(
         request.new_search
     );
 
+    let offset = (request.page.max(1) - 1).saturating_mul(request.page_size.max(0));
     let (collision, reason) = match collision_source().query(
         &request.model_refnos,
         request.page_size,
-        (request.page.max(1) - 1).saturating_mul(request.page_size.max(0)),
+        offset,
     ) {
         CollisionQueryOutcome::Rows(rows) => (rows, None),
         CollisionQueryOutcome::Unavailable { reason } => (Vec::new(), Some(reason.to_string())),
     };
-    let total = collision.len() as i32;
+    let (rules, rules_total) = match query_rule_items_on(
+        &aios_core::SUL_DB,
+        &request.model_refnos,
+        request.page_size,
+        offset,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(error) => {
+            warn!("[REVIEW.integration] aux-data rule-check lookup skipped: {error:#}");
+            (Vec::new(), 0)
+        }
+    };
+    let total = (collision.len() + rules_total) as i32;
 
     Ok(Json(AuxDataResponse {
         code: 200,
@@ -285,6 +696,7 @@ async fn get_aux_data(
         total,
         data: AuxDataContent {
             collision,
+            rules,
             ..Default::default()
         },
         reason,
@@ -620,6 +1032,190 @@ mod tests {
                 ".route(\"/api/review/collision-data\", get(get_collision_data))",
             ],
             "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn query_rule_items_and_create_review_issue_work_end_to_end_on_mem_surreal() {
+        use crate::fast_model::rule_check::readiness::ReadinessStatus;
+        use crate::fast_model::rule_check::store::{
+            CheckRunRecord, CheckRunStatus, CheckRunSummary, apply_rule_check_schema_on,
+            create_run_on, insert_findings_batch_on,
+        };
+        use crate::fast_model::rule_check::waiver::{
+            TransitionWaiverInput, WaiverAction, get_waiver_on, transition_waiver_on,
+        };
+        use surrealdb::engine::any::connect;
+
+        let db = connect("mem://").await.expect("mem surreal");
+        db.use_ns("review_rule_handoff_test")
+            .use_db("e2e")
+            .await
+            .unwrap();
+        apply_rule_check_schema_on(&db).await.unwrap();
+        db.query(super::super::schema::REVIEW_SCHEMA_SURQL)
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+
+        let run = CheckRunRecord {
+            run_id: "rc-handoff-1".to_string(),
+            project: "AMS".to_string(),
+            mdb: "/ALL".to_string(),
+            namespace: "1516".to_string(),
+            status: CheckRunStatus::Completed,
+            durable: true,
+            engines: vec!["spatial".to_string()],
+            rules: None,
+            scope: None,
+            precise: true,
+            respect_scope: false,
+            readiness_status: ReadinessStatus::Passed,
+            watermarks: Vec::new(),
+            summary: CheckRunSummary::default(),
+            warnings: Vec::new(),
+            error: None,
+            created_at: "2026-12-04T09:00:00Z".to_string(),
+            started_at: Some("2026-12-04T09:00:01Z".to_string()),
+            finished_at: Some("2026-12-04T09:00:02Z".to_string()),
+            elapsed_ms: 1000,
+        };
+        create_run_on(&db, &run).await.unwrap();
+
+        let finding = CheckRunFinding {
+            run_id: "rc-handoff-1".to_string(),
+            seq: 0,
+            engine: "spatial".to_string(),
+            rule_id: "layout-001".to_string(),
+            issue: 178,
+            discipline: "布置".to_string(),
+            severity: "error".to_string(),
+            fingerprint: "v1:abcdef0123456789abcdef01".to_string(),
+            source_refno: "7997/100".to_string(),
+            target_refno: Some("7997/200".to_string()),
+            room_num: None,
+            branch_refno: None,
+            highlight_refnos: vec!["7997_100".to_string(), "7997_200".to_string()],
+            measured_mm: Some(30.0),
+            threshold_mm: Some(100.0),
+            accuracy: "exact-surface".to_string(),
+            detail: "pipe 30mm to wall".to_string(),
+            witness: Some(StoredWitnessJson {
+                source_point: [100.0, 200.0, 300.0],
+                target_point: [130.0, 200.0, 300.0],
+                intersects: false,
+                method: "mesh_surface".to_string(),
+            }),
+        };
+        insert_findings_batch_on(&db, &[finding.clone()])
+            .await
+            .unwrap();
+
+        // 1. aux-data 规则查询命中 refno=7997_100，并校验分页 total 与 limit=0 口径
+        let (items, total_active) = query_rule_items_on(&db, &["7997_100".to_string()], 20, 0)
+            .await
+            .unwrap();
+        assert_eq!(total_active, 1);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].fingerprint, finding.fingerprint);
+        assert!(items[0].witness.is_some());
+
+        let (zero_items, zero_total) = query_rule_items_on(&db, &["7997_100".to_string()], 0, 0)
+            .await
+            .unwrap();
+        assert!(zero_items.is_empty());
+        assert_eq!(zero_total, 1);
+
+        // 2. 交接生成三维校审提资单 + review_forms 主单 + BCF 视点 + 槽位批注 + UnderReview 豁免
+        let handoff = create_review_issue_from_finding_on(
+            &db,
+            &finding,
+            &CreateRuleReviewIssueParams {
+                project_id: "2410".to_string(),
+                requester_id: "u-001".to_string(),
+                requester_name: "Designer".to_string(),
+                model_name: "AMS".to_string(),
+                title: None,
+                description: None,
+                priority: "high".to_string(),
+                create_waiver: true,
+                waiver_reason: Some("space constrained".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(handoff.task_id.starts_with("rc-issue-"));
+        assert!(handoff.record_id.starts_with("slot-"));
+        assert_eq!(handoff.waiver_status, Some(WaiverStatus::UnderReview));
+        assert!(handoff.viewpoint.witness_line.is_some());
+
+        // P0-1 & P0-2 & P1-6 实跑防回归：以生产 TaskRow / ReviewRecordRow 反序列化，并核验 review_forms 主单
+        let mut task_resp = db
+            .query("SELECT * FROM review_tasks WHERE form_id = $fid;")
+            .bind(("fid", handoff.form_id.clone()))
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let task_rows: Vec<super::super::common::TaskRow> = task_resp.take(0).unwrap();
+        assert_eq!(task_rows.len(), 1);
+        assert!(task_rows[0].created_at.is_some());
+        assert!(task_rows[0].updated_at.is_some());
+
+        let mut rec_resp = db
+            .query("SELECT * FROM review_records WHERE task_id = $tid;")
+            .bind(("tid", handoff.task_id.clone()))
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let rec_rows: Vec<super::super::records::ReviewRecordRow> = rec_resp.take(0).unwrap();
+        assert_eq!(rec_rows.len(), 1);
+        assert!(rec_rows[0].confirmed_at.is_some());
+        assert_eq!(rec_rows[0].record_revision.as_deref(), Some("1"));
+        assert!(rec_rows[0].slot_key.is_some());
+        assert!(rec_rows[0].snapshot_hash.is_some());
+
+        let mut form_resp = db
+            .query("SELECT form_id, status, task_created FROM review_forms WHERE form_id = $fid;")
+            .bind(("fid", handoff.form_id.clone()))
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let form_rows: Vec<serde_json::Value> = form_resp.take(0).unwrap();
+        assert_eq!(form_rows.len(), 1);
+        assert_eq!(form_rows[0]["status"], "draft");
+        assert_eq!(form_rows[0]["task_created"], true);
+
+        let waiver = get_waiver_on(&db, &finding.fingerprint)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(waiver.review_task_id.as_deref(), Some(handoff.task_id.as_str()));
+
+        // 3. 批准豁免后，aux-data 活跃违规列表自动抑制该项
+        transition_waiver_on(
+            &db,
+            &finding.fingerprint,
+            TransitionWaiverInput {
+                action: WaiverAction::Approve,
+                actor: "lead-001".to_string(),
+                note: Some("accepted".to_string()),
+                new_geom_hash: None,
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+        let (after_accept, after_total) =
+            query_rule_items_on(&db, &["7997_100".to_string()], 20, 0)
+                .await
+                .unwrap();
+        assert!(
+            after_accept.is_empty() && after_total == 0,
+            "accepted waiver with matching geom_hash must suppress rule item"
         );
     }
 }
