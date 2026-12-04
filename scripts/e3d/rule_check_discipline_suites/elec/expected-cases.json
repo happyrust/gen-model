@@ -1,0 +1,1361 @@
+{
+  "schema_version": 1,
+  "fixture_status": "manifest_contract",
+  "suite": "rule_check_elec_suite",
+  "discipline": "电气",
+  "discipline_code": "elec",
+  "epic_range": "#232-#286",
+  "scope_sites": [
+    "/RC-ELEC-SUITE"
+  ],
+  "rules": [
+    {
+      "rule_id": "elec-062",
+      "issue": 286,
+      "engine": "spatial",
+      "title": "桥架 BRANCH 周围高温管道检查（≥60℃ 无保温）",
+      "threshold_mm": 1000.0,
+      "cases": [
+        {
+          "case_id": "ELEC-01-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-062-SRC-FAIL",
+          "target": "/RC-ELEC-ELEC-062-TGT-FAIL",
+          "note": "桥架 BRANCH 周围高温管道检查（≥60℃ 无保温） (violation case)",
+          "measured_min_mm": 400.0,
+          "measured_max_mm": 700.0
+        },
+        {
+          "case_id": "ELEC-01-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-062-SRC-PASS",
+          "target": "/RC-ELEC-ELEC-062-TGT-PASS",
+          "note": "桥架 BRANCH 周围高温管道检查（≥60℃ 无保温） (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-039",
+      "issue": 279,
+      "engine": "spatial",
+      "title": "电气贯穿件周围净空（除所穿墙体）",
+      "threshold_mm": 800.0,
+      "cases": [
+        {
+          "case_id": "ELEC-02-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-039-SRC-FAIL",
+          "target": "/RC-ELEC-ELEC-039-TGT-FAIL",
+          "note": "电气贯穿件周围净空（除所穿墙体） (violation case)",
+          "measured_min_mm": 320.0,
+          "measured_max_mm": 560.0
+        },
+        {
+          "case_id": "ELEC-02-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-039-SRC-PASS",
+          "target": "/RC-ELEC-ELEC-039-TGT-PASS",
+          "note": "电气贯穿件周围净空（除所穿墙体） (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-041",
+      "issue": 281,
+      "engine": "spatial",
+      "title": "电气贯穿件距地面高度",
+      "threshold_mm": 1500.0,
+      "cases": [
+        {
+          "case_id": "ELEC-03-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-041-SRC-FAIL",
+          "target": "/RC-ELEC-ELEC-041-TGT-FAIL",
+          "note": "电气贯穿件距地面高度 (violation case)",
+          "measured_min_mm": 600.0,
+          "measured_max_mm": 1050.0
+        },
+        {
+          "case_id": "ELEC-03-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-041-SRC-PASS",
+          "target": "/RC-ELEC-ELEC-041-TGT-PASS",
+          "note": "电气贯穿件距地面高度 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-007",
+      "issue": 238,
+      "engine": "spatial",
+      "title": "水平电缆桥架底距上层地板底部距离",
+      "threshold_mm": 300.0,
+      "cases": [
+        {
+          "case_id": "ELEC-04-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-007-SRC-FAIL",
+          "target": "/RC-ELEC-ELEC-007-TGT-FAIL",
+          "note": "水平电缆桥架底距上层地板底部距离 (violation case)",
+          "measured_min_mm": 120.0,
+          "measured_max_mm": 210.0
+        },
+        {
+          "case_id": "ELEC-04-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-007-SRC-PASS",
+          "target": "/RC-ELEC-ELEC-007-TGT-PASS",
+          "note": "水平电缆桥架底距上层地板底部距离 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-008",
+      "issue": 239,
+      "engine": "spatial",
+      "title": "电缆桥架侧边距墙体最小距离",
+      "threshold_mm": 50.0,
+      "cases": [
+        {
+          "case_id": "ELEC-05-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-008-SRC-FAIL",
+          "target": "/RC-ELEC-ELEC-008-TGT-FAIL",
+          "note": "电缆桥架侧边距墙体最小距离 (violation case)",
+          "measured_min_mm": 20.0,
+          "measured_max_mm": 35.0
+        },
+        {
+          "case_id": "ELEC-05-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-008-SRC-PASS",
+          "target": "/RC-ELEC-ELEC-008-TGT-PASS",
+          "note": "电缆桥架侧边距墙体最小距离 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-001",
+      "issue": 232,
+      "engine": "spatial",
+      "title": "桥架与保温层管道之间的平行净距（夹角≤5°）",
+      "threshold_mm": 500.0,
+      "cases": [
+        {
+          "case_id": "ELEC-06-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-001-SRC-FAIL",
+          "target": "/RC-ELEC-ELEC-001-TGT-FAIL",
+          "note": "桥架与保温层管道之间的平行净距（夹角≤5°） (violation case)",
+          "measured_min_mm": 200.0,
+          "measured_max_mm": 350.0
+        },
+        {
+          "case_id": "ELEC-06-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-001-SRC-PASS",
+          "target": "/RC-ELEC-ELEC-001-TGT-PASS",
+          "note": "桥架与保温层管道之间的平行净距（夹角≤5°） (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-002",
+      "issue": 233,
+      "engine": "spatial",
+      "title": "桥架与保温层管道之间的交叉净距（夹角>5°）",
+      "threshold_mm": 300.0,
+      "cases": [
+        {
+          "case_id": "ELEC-07-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-002-SRC-FAIL",
+          "target": "/RC-ELEC-ELEC-002-TGT-FAIL",
+          "note": "桥架与保温层管道之间的交叉净距（夹角>5°） (violation case)",
+          "measured_min_mm": 120.0,
+          "measured_max_mm": 210.0
+        },
+        {
+          "case_id": "ELEC-07-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-002-SRC-PASS",
+          "target": "/RC-ELEC-ELEC-002-TGT-PASS",
+          "note": "桥架与保温层管道之间的交叉净距（夹角>5°） (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-005",
+      "issue": 236,
+      "engine": "spatial",
+      "title": "电缆桥架交叉放置时顶到底最小距离",
+      "threshold_mm": 100.0,
+      "cases": [
+        {
+          "case_id": "ELEC-08-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-005-SRC-FAIL",
+          "target": "/RC-ELEC-ELEC-005-TGT-FAIL",
+          "note": "电缆桥架交叉放置时顶到底最小距离 (violation case)",
+          "measured_min_mm": 40.0,
+          "measured_max_mm": 70.0
+        },
+        {
+          "case_id": "ELEC-08-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-005-SRC-PASS",
+          "target": "/RC-ELEC-ELEC-005-TGT-PASS",
+          "note": "电缆桥架交叉放置时顶到底最小距离 (compliant case)"
+        }
+      ],
+      "symmetric_pair": true
+    },
+    {
+      "rule_id": "elec-006",
+      "issue": 237,
+      "engine": "spatial",
+      "title": "电缆桥架平行放置时侧边最小距离",
+      "threshold_mm": 100.0,
+      "cases": [
+        {
+          "case_id": "ELEC-09-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-006-SRC-FAIL",
+          "target": "/RC-ELEC-ELEC-006-TGT-FAIL",
+          "note": "电缆桥架平行放置时侧边最小距离 (violation case)",
+          "measured_min_mm": 40.0,
+          "measured_max_mm": 70.0
+        },
+        {
+          "case_id": "ELEC-09-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-006-SRC-PASS",
+          "target": "/RC-ELEC-ELEC-006-TGT-PASS",
+          "note": "电缆桥架平行放置时侧边最小距离 (compliant case)"
+        }
+      ],
+      "symmetric_pair": true
+    },
+    {
+      "rule_id": "elec-017",
+      "issue": 246,
+      "engine": "spatial",
+      "title": "中压柜底标高与地板顶面净空",
+      "threshold_mm": 10.0,
+      "cases": [
+        {
+          "case_id": "ELEC-10-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-017-SRC-FAIL",
+          "target": "/RC-ELEC-ELEC-017-TGT-FAIL",
+          "note": "中压柜底标高与地板顶面净空 (violation case)"
+        },
+        {
+          "case_id": "ELEC-10-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-017-SRC-PASS",
+          "target": "/RC-ELEC-ELEC-017-TGT-PASS",
+          "note": "中压柜底标高与地板顶面净空 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-018",
+      "issue": 247,
+      "engine": "spatial",
+      "title": "固定式开关柜靠墙布置时柜后与墙净距",
+      "threshold_mm": 200.0,
+      "cases": [
+        {
+          "case_id": "ELEC-11-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-018-SRC-FAIL",
+          "target": "/RC-ELEC-ELEC-018-TGT-FAIL",
+          "note": "固定式开关柜靠墙布置时柜后与墙净距 (violation case)",
+          "measured_min_mm": 80.0,
+          "measured_max_mm": 140.0
+        },
+        {
+          "case_id": "ELEC-11-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-018-SRC-PASS",
+          "target": "/RC-ELEC-ELEC-018-TGT-PASS",
+          "note": "固定式开关柜靠墙布置时柜后与墙净距 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-019",
+      "issue": 248,
+      "engine": "spatial",
+      "title": "固定式开关柜靠墙布置时侧面与墙净距",
+      "threshold_mm": 200.0,
+      "cases": [
+        {
+          "case_id": "ELEC-12-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-019-SRC-FAIL",
+          "target": "/RC-ELEC-ELEC-019-TGT-FAIL",
+          "note": "固定式开关柜靠墙布置时侧面与墙净距 (violation case)",
+          "measured_min_mm": 80.0,
+          "measured_max_mm": 140.0
+        },
+        {
+          "case_id": "ELEC-12-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-019-SRC-PASS",
+          "target": "/RC-ELEC-ELEC-019-TGT-PASS",
+          "note": "固定式开关柜靠墙布置时侧面与墙净距 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-b35",
+      "issue": 263,
+      "engine": "spatial",
+      "title": "两机柜间距判定（>200mm 视为独立柜须 ≥800mm）",
+      "threshold_mm": 800.0,
+      "cases": [
+        {
+          "case_id": "ELEC-13-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-B35-SRC-FAIL",
+          "target": "/RC-ELEC-ELEC-B35-TGT-FAIL",
+          "note": "两机柜间距判定（>200mm 视为独立柜须 ≥800mm） (violation case)"
+        },
+        {
+          "case_id": "ELEC-13-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-B35-SRC-PASS",
+          "target": "/RC-ELEC-ELEC-B35-TGT-PASS",
+          "note": "两机柜间距判定（>200mm 视为独立柜须 ≥800mm） (compliant case)"
+        }
+      ],
+      "symmetric_pair": true
+    },
+    {
+      "rule_id": "elec-024",
+      "issue": 267,
+      "engine": "spatial",
+      "title": "蓄电池组周围无其他工艺设备的范围",
+      "threshold_mm": 750.0,
+      "cases": [
+        {
+          "case_id": "ELEC-14-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-024-SRC-FAIL",
+          "target": "/RC-ELEC-ELEC-024-TGT-FAIL",
+          "note": "蓄电池组周围无其他工艺设备的范围 (violation case)",
+          "measured_min_mm": 300.0,
+          "measured_max_mm": 525.0
+        },
+        {
+          "case_id": "ELEC-14-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-024-SRC-PASS",
+          "target": "/RC-ELEC-ELEC-024-TGT-PASS",
+          "note": "蓄电池组周围无其他工艺设备的范围 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-009",
+      "issue": 240,
+      "engine": "spatial",
+      "title": "位于电气和仪控机柜正/斜上方的桥架与机柜垂直高差",
+      "threshold_mm": 300.0,
+      "cases": [
+        {
+          "case_id": "ELEC-15-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-009-SRC-FAIL",
+          "target": "/RC-ELEC-ELEC-009-TGT-FAIL",
+          "note": "位于电气和仪控机柜正/斜上方的桥架与机柜垂直高差 (violation case)",
+          "measured_min_mm": 120.0,
+          "measured_max_mm": 210.0
+        },
+        {
+          "case_id": "ELEC-15-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-009-SRC-PASS",
+          "target": "/RC-ELEC-ELEC-009-TGT-PASS",
+          "note": "位于电气和仪控机柜正/斜上方的桥架与机柜垂直高差 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-020",
+      "issue": 249,
+      "engine": "spatial",
+      "title": "开关柜（TB）侧面非靠墙布置时的通道要求",
+      "threshold_mm": 400.0,
+      "cases": [
+        {
+          "case_id": "ELEC-16-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-020-SRC-FAIL",
+          "target": "/RC-ELEC-ELEC-020-TGT-FAIL",
+          "note": "开关柜（TB）侧面非靠墙布置时的通道要求 (violation case)",
+          "measured_min_mm": 160.0,
+          "measured_max_mm": 280.0
+        },
+        {
+          "case_id": "ELEC-16-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-020-SRC-PASS",
+          "target": "/RC-ELEC-ELEC-020-TGT-PASS",
+          "note": "开关柜（TB）侧面非靠墙布置时的通道要求 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-021",
+      "issue": 264,
+      "engine": "spatial",
+      "title": "挂墙式配电箱箱前操作通道宽度",
+      "threshold_mm": 600.0,
+      "cases": [
+        {
+          "case_id": "ELEC-17-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-021-SRC-FAIL",
+          "target": "/RC-ELEC-ELEC-021-TGT-FAIL",
+          "note": "挂墙式配电箱箱前操作通道宽度 (violation case)"
+        },
+        {
+          "case_id": "ELEC-17-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-021-SRC-PASS",
+          "target": "/RC-ELEC-ELEC-021-TGT-PASS",
+          "note": "挂墙式配电箱箱前操作通道宽度 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-040",
+      "issue": 280,
+      "engine": "spatial",
+      "title": "电气贯穿件两侧操作空间",
+      "threshold_mm": 800.0,
+      "cases": [
+        {
+          "case_id": "ELEC-18-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-040-SRC-FAIL",
+          "target": "/RC-ELEC-ELEC-040-TGT-FAIL",
+          "note": "电气贯穿件两侧操作空间 (violation case)",
+          "measured_min_mm": 320.0,
+          "measured_max_mm": 560.0
+        },
+        {
+          "case_id": "ELEC-18-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-040-SRC-PASS",
+          "target": "/RC-ELEC-ELEC-040-TGT-PASS",
+          "note": "电气贯穿件两侧操作空间 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-061",
+      "issue": 285,
+      "engine": "spatial",
+      "title": "电气盘柜下进线电缆敷设空间",
+      "threshold_mm": 1000.0,
+      "cases": [
+        {
+          "case_id": "ELEC-19-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-061-SRC-FAIL",
+          "target": "/RC-ELEC-ELEC-061-TGT-FAIL",
+          "note": "电气盘柜下进线电缆敷设空间 (violation case)",
+          "measured_min_mm": 400.0,
+          "measured_max_mm": 700.0
+        },
+        {
+          "case_id": "ELEC-19-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-061-SRC-PASS",
+          "target": "/RC-ELEC-ELEC-061-TGT-PASS",
+          "note": "电气盘柜下进线电缆敷设空间 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-003",
+      "issue": 234,
+      "engine": "spatial",
+      "title": "中压、低压电缆桥架底到底最小距离（高差）",
+      "threshold_mm": 250.0,
+      "cases": [
+        {
+          "case_id": "ELEC-20-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-003-SRC-FAIL",
+          "target": "/RC-ELEC-ELEC-003-TGT-FAIL",
+          "note": "中压、低压电缆桥架底到底最小距离（高差） (violation case)",
+          "measured_min_mm": 100.0,
+          "measured_max_mm": 175.0
+        },
+        {
+          "case_id": "ELEC-20-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-003-SRC-PASS",
+          "target": "/RC-ELEC-ELEC-003-TGT-PASS",
+          "note": "中压、低压电缆桥架底到底最小距离（高差） (compliant case)"
+        }
+      ],
+      "symmetric_pair": true
+    },
+    {
+      "rule_id": "elec-004",
+      "issue": 235,
+      "engine": "spatial",
+      "title": "控制、测量电缆桥架底到底最小距离（高差）",
+      "threshold_mm": 200.0,
+      "cases": [
+        {
+          "case_id": "ELEC-21-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-004-SRC-FAIL",
+          "target": "/RC-ELEC-ELEC-004-TGT-FAIL",
+          "note": "控制、测量电缆桥架底到底最小距离（高差） (violation case)",
+          "measured_min_mm": 80.0,
+          "measured_max_mm": 140.0
+        },
+        {
+          "case_id": "ELEC-21-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-004-SRC-PASS",
+          "target": "/RC-ELEC-ELEC-004-TGT-PASS",
+          "note": "控制、测量电缆桥架底到底最小距离（高差） (compliant case)"
+        }
+      ],
+      "symmetric_pair": true
+    },
+    {
+      "rule_id": "elec-011",
+      "issue": 241,
+      "engine": "spatial",
+      "title": "电缆桥架底部距人员通行通道上方距离",
+      "threshold_mm": 200.0,
+      "cases": [
+        {
+          "case_id": "ELEC-22-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-011-SRC-FAIL",
+          "target": "/RC-ELEC-ELEC-011-TGT-FAIL",
+          "note": "电缆桥架底部距人员通行通道上方距离 (violation case)",
+          "measured_min_mm": 80.0,
+          "measured_max_mm": 140.0
+        },
+        {
+          "case_id": "ELEC-22-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-011-SRC-PASS",
+          "target": "/RC-ELEC-ELEC-011-TGT-PASS",
+          "note": "电缆桥架底部距人员通行通道上方距离 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-014",
+      "issue": 244,
+      "engine": "spatial",
+      "title": "中/低压配电变压器外壳与后壁侧壁净距",
+      "threshold_mm": 800.0,
+      "cases": [
+        {
+          "case_id": "ELEC-23-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-014-SRC-FAIL",
+          "target": "/RC-ELEC-ELEC-014-TGT-FAIL",
+          "note": "中/低压配电变压器外壳与后壁侧壁净距 (violation case)",
+          "measured_min_mm": 320.0,
+          "measured_max_mm": 560.0
+        },
+        {
+          "case_id": "ELEC-23-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-014-SRC-PASS",
+          "target": "/RC-ELEC-ELEC-014-TGT-PASS",
+          "note": "中/低压配电变压器外壳与后壁侧壁净距 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-016",
+      "issue": 245,
+      "engine": "spatial",
+      "title": "同房间多台变压器侧面金属外壳最小净距",
+      "threshold_mm": 800.0,
+      "cases": [
+        {
+          "case_id": "ELEC-24-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-016-SRC-FAIL",
+          "target": "/RC-ELEC-ELEC-016-TGT-FAIL",
+          "note": "同房间多台变压器侧面金属外壳最小净距 (violation case)",
+          "measured_min_mm": 320.0,
+          "measured_max_mm": 560.0
+        },
+        {
+          "case_id": "ELEC-24-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-016-SRC-PASS",
+          "target": "/RC-ELEC-ELEC-016-TGT-PASS",
+          "note": "同房间多台变压器侧面金属外壳最小净距 (compliant case)"
+        }
+      ],
+      "symmetric_pair": true
+    },
+    {
+      "rule_id": "elec-025",
+      "issue": 268,
+      "engine": "spatial",
+      "title": "电气设备预埋件距墙边缘和孔洞边缘距离",
+      "threshold_mm": 150.0,
+      "cases": [
+        {
+          "case_id": "ELEC-25-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-025-SRC-FAIL",
+          "target": "/RC-ELEC-ELEC-025-TGT-FAIL",
+          "note": "电气设备预埋件距墙边缘和孔洞边缘距离 (violation case)",
+          "measured_min_mm": 60.0,
+          "measured_max_mm": 105.0
+        },
+        {
+          "case_id": "ELEC-25-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-025-SRC-PASS",
+          "target": "/RC-ELEC-ELEC-025-TGT-PASS",
+          "note": "电气设备预埋件距墙边缘和孔洞边缘距离 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-b22",
+      "issue": 250,
+      "engine": "rooms",
+      "title": "同房间机柜面对面布置：柜前操作通道",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "ELEC-26-FAIL",
+          "expect": "must_trigger",
+          "room_num": "RC-ELEC-RM-26F",
+          "source": "/RC-ELEC-ELEC-B22-CAB-FAIL-RD",
+          "target": "/RC-ELEC-ELEC-B22-CAB-OPP-FAIL-RD",
+          "note": "同房间机柜面对面布置：柜前操作通道 (room aisle violation in RC-ELEC-RM-26F)"
+        },
+        {
+          "case_id": "ELEC-26-PASS",
+          "expect": "must_pass",
+          "room_num": "RC-ELEC-RM-26P",
+          "source": "/RC-ELEC-ELEC-B22-CAB-PASS-RD",
+          "target": "/RC-ELEC-ELEC-B22-CAB-OPP-PASS-RD",
+          "note": "同房间机柜面对面布置：柜前操作通道 (room aisle compliant in RC-ELEC-RM-26P)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-b23",
+      "issue": 251,
+      "engine": "rooms",
+      "title": "面对面布置：柜后需检修时柜后操作通道",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "ELEC-27-FAIL",
+          "expect": "must_trigger",
+          "room_num": "RC-ELEC-RM-27F",
+          "source": "/RC-ELEC-ELEC-B23-CAB-FAIL-RD",
+          "target": "/RC-ELEC-ELEC-B23-CAB-OPP-FAIL-RD",
+          "note": "面对面布置：柜后需检修时柜后操作通道 (room aisle violation in RC-ELEC-RM-27F)"
+        },
+        {
+          "case_id": "ELEC-27-PASS",
+          "expect": "must_pass",
+          "room_num": "RC-ELEC-RM-27P",
+          "source": "/RC-ELEC-ELEC-B23-CAB-PASS-RD",
+          "target": "/RC-ELEC-ELEC-B23-CAB-OPP-PASS-RD",
+          "note": "面对面布置：柜后需检修时柜后操作通道 (room aisle compliant in RC-ELEC-RM-27P)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-b24",
+      "issue": 252,
+      "engine": "rooms",
+      "title": "面对面布置：柜后不需检修时柜后通道",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "ELEC-28-FAIL",
+          "expect": "must_trigger",
+          "room_num": "RC-ELEC-RM-28F",
+          "source": "/RC-ELEC-ELEC-B24-CAB-FAIL-RD",
+          "target": "/RC-ELEC-ELEC-B24-CAB-OPP-FAIL-RD",
+          "note": "面对面布置：柜后不需检修时柜后通道 (room aisle violation in RC-ELEC-RM-28F)"
+        },
+        {
+          "case_id": "ELEC-28-PASS",
+          "expect": "must_pass",
+          "room_num": "RC-ELEC-RM-28P",
+          "source": "/RC-ELEC-ELEC-B24-CAB-PASS-RD",
+          "target": "/RC-ELEC-ELEC-B24-CAB-OPP-PASS-RD",
+          "note": "面对面布置：柜后不需检修时柜后通道 (room aisle compliant in RC-ELEC-RM-28P)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-b25",
+      "issue": 253,
+      "engine": "rooms",
+      "title": "单排布置：柜前操作通道",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "ELEC-29-FAIL",
+          "expect": "must_trigger",
+          "room_num": "RC-ELEC-RM-29F",
+          "source": "/RC-ELEC-ELEC-B25-CAB-FAIL-RD",
+          "target": "/RC-ELEC-ELEC-B25-CAB-OPP-FAIL-RD",
+          "note": "单排布置：柜前操作通道 (room aisle violation in RC-ELEC-RM-29F)"
+        },
+        {
+          "case_id": "ELEC-29-PASS",
+          "expect": "must_pass",
+          "room_num": "RC-ELEC-RM-29P",
+          "source": "/RC-ELEC-ELEC-B25-CAB-PASS-RD",
+          "target": "/RC-ELEC-ELEC-B25-CAB-OPP-PASS-RD",
+          "note": "单排布置：柜前操作通道 (room aisle compliant in RC-ELEC-RM-29P)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-b26",
+      "issue": 254,
+      "engine": "rooms",
+      "title": "单排布置：柜后需检修通道",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "ELEC-30-FAIL",
+          "expect": "must_trigger",
+          "room_num": "RC-ELEC-RM-30F",
+          "source": "/RC-ELEC-ELEC-B26-CAB-FAIL-RD",
+          "target": "/RC-ELEC-ELEC-B26-CAB-OPP-FAIL-RD",
+          "note": "单排布置：柜后需检修通道 (room aisle violation in RC-ELEC-RM-30F)"
+        },
+        {
+          "case_id": "ELEC-30-PASS",
+          "expect": "must_pass",
+          "room_num": "RC-ELEC-RM-30P",
+          "source": "/RC-ELEC-ELEC-B26-CAB-PASS-RD",
+          "target": "/RC-ELEC-ELEC-B26-CAB-OPP-PASS-RD",
+          "note": "单排布置：柜后需检修通道 (room aisle compliant in RC-ELEC-RM-30P)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-b27",
+      "issue": 255,
+      "engine": "rooms",
+      "title": "单排布置：柜后不需检修通道",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "ELEC-31-FAIL",
+          "expect": "must_trigger",
+          "room_num": "RC-ELEC-RM-31F",
+          "source": "/RC-ELEC-ELEC-B27-CAB-FAIL-RD",
+          "target": "/RC-ELEC-ELEC-B27-CAB-OPP-FAIL-RD",
+          "note": "单排布置：柜后不需检修通道 (room aisle violation in RC-ELEC-RM-31F)"
+        },
+        {
+          "case_id": "ELEC-31-PASS",
+          "expect": "must_pass",
+          "room_num": "RC-ELEC-RM-31P",
+          "source": "/RC-ELEC-ELEC-B27-CAB-PASS-RD",
+          "target": "/RC-ELEC-ELEC-B27-CAB-OPP-PASS-RD",
+          "note": "单排布置：柜后不需检修通道 (room aisle compliant in RC-ELEC-RM-31P)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-b28",
+      "issue": 256,
+      "engine": "rooms",
+      "title": "双排背对背布置：柜前操作通道",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "ELEC-32-FAIL",
+          "expect": "must_trigger",
+          "room_num": "RC-ELEC-RM-32F",
+          "source": "/RC-ELEC-ELEC-B28-CAB-FAIL-RD",
+          "target": "/RC-ELEC-ELEC-B28-CAB-OPP-FAIL-RD",
+          "note": "双排背对背布置：柜前操作通道 (room aisle violation in RC-ELEC-RM-32F)"
+        },
+        {
+          "case_id": "ELEC-32-PASS",
+          "expect": "must_pass",
+          "room_num": "RC-ELEC-RM-32P",
+          "source": "/RC-ELEC-ELEC-B28-CAB-PASS-RD",
+          "target": "/RC-ELEC-ELEC-B28-CAB-OPP-PASS-RD",
+          "note": "双排背对背布置：柜前操作通道 (room aisle compliant in RC-ELEC-RM-32P)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-b29",
+      "issue": 257,
+      "engine": "rooms",
+      "title": "双排背对背布置：柜后需检修通道",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "ELEC-33-FAIL",
+          "expect": "must_trigger",
+          "room_num": "RC-ELEC-RM-33F",
+          "source": "/RC-ELEC-ELEC-B29-CAB-FAIL-RD",
+          "target": "/RC-ELEC-ELEC-B29-CAB-OPP-FAIL-RD",
+          "note": "双排背对背布置：柜后需检修通道 (room aisle violation in RC-ELEC-RM-33F)"
+        },
+        {
+          "case_id": "ELEC-33-PASS",
+          "expect": "must_pass",
+          "room_num": "RC-ELEC-RM-33P",
+          "source": "/RC-ELEC-ELEC-B29-CAB-PASS-RD",
+          "target": "/RC-ELEC-ELEC-B29-CAB-OPP-PASS-RD",
+          "note": "双排背对背布置：柜后需检修通道 (room aisle compliant in RC-ELEC-RM-33P)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-b30",
+      "issue": 258,
+      "engine": "rooms",
+      "title": "双排背对背布置：柜后不需检修通道",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "ELEC-34-FAIL",
+          "expect": "must_trigger",
+          "room_num": "RC-ELEC-RM-34F",
+          "source": "/RC-ELEC-ELEC-B30-CAB-FAIL-RD",
+          "target": "/RC-ELEC-ELEC-B30-CAB-OPP-FAIL-RD",
+          "note": "双排背对背布置：柜后不需检修通道 (room aisle violation in RC-ELEC-RM-34F)"
+        },
+        {
+          "case_id": "ELEC-34-PASS",
+          "expect": "must_pass",
+          "room_num": "RC-ELEC-RM-34P",
+          "source": "/RC-ELEC-ELEC-B30-CAB-PASS-RD",
+          "target": "/RC-ELEC-ELEC-B30-CAB-OPP-PASS-RD",
+          "note": "双排背对背布置：柜后不需检修通道 (room aisle compliant in RC-ELEC-RM-34P)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-b31",
+      "issue": 259,
+      "engine": "rooms",
+      "title": "多排同向布置：屏间操作通道",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "ELEC-35-FAIL",
+          "expect": "must_trigger",
+          "room_num": "RC-ELEC-RM-35F",
+          "source": "/RC-ELEC-ELEC-B31-CAB-FAIL-RD",
+          "target": "/RC-ELEC-ELEC-B31-CAB-OPP-FAIL-RD",
+          "note": "多排同向布置：屏间操作通道 (room aisle violation in RC-ELEC-RM-35F)"
+        },
+        {
+          "case_id": "ELEC-35-PASS",
+          "expect": "must_pass",
+          "room_num": "RC-ELEC-RM-35P",
+          "source": "/RC-ELEC-ELEC-B31-CAB-PASS-RD",
+          "target": "/RC-ELEC-ELEC-B31-CAB-OPP-PASS-RD",
+          "note": "多排同向布置：屏间操作通道 (room aisle compliant in RC-ELEC-RM-35P)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-b32",
+      "issue": 260,
+      "engine": "rooms",
+      "title": "多排同向布置：前排屏前操作通道",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "ELEC-36-FAIL",
+          "expect": "must_trigger",
+          "room_num": "RC-ELEC-RM-36F",
+          "source": "/RC-ELEC-ELEC-B32-CAB-FAIL-RD",
+          "target": "/RC-ELEC-ELEC-B32-CAB-OPP-FAIL-RD",
+          "note": "多排同向布置：前排屏前操作通道 (room aisle violation in RC-ELEC-RM-36F)"
+        },
+        {
+          "case_id": "ELEC-36-PASS",
+          "expect": "must_pass",
+          "room_num": "RC-ELEC-RM-36P",
+          "source": "/RC-ELEC-ELEC-B32-CAB-PASS-RD",
+          "target": "/RC-ELEC-ELEC-B32-CAB-OPP-PASS-RD",
+          "note": "多排同向布置：前排屏前操作通道 (room aisle compliant in RC-ELEC-RM-36P)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-b33",
+      "issue": 261,
+      "engine": "rooms",
+      "title": "多排同向布置：后排屏后通道",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "ELEC-37-FAIL",
+          "expect": "must_trigger",
+          "room_num": "RC-ELEC-RM-37F",
+          "source": "/RC-ELEC-ELEC-B33-CAB-FAIL-RD",
+          "target": "/RC-ELEC-ELEC-B33-CAB-OPP-FAIL-RD",
+          "note": "多排同向布置：后排屏后通道 (room aisle violation in RC-ELEC-RM-37F)"
+        },
+        {
+          "case_id": "ELEC-37-PASS",
+          "expect": "must_pass",
+          "room_num": "RC-ELEC-RM-37P",
+          "source": "/RC-ELEC-ELEC-B33-CAB-PASS-RD",
+          "target": "/RC-ELEC-ELEC-B33-CAB-OPP-PASS-RD",
+          "note": "多排同向布置：后排屏后通道 (room aisle compliant in RC-ELEC-RM-37P)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-b34",
+      "issue": 262,
+      "engine": "rooms",
+      "title": "机柜侧方操作通道（距墙）",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "ELEC-38-FAIL",
+          "expect": "must_trigger",
+          "room_num": "RC-ELEC-RM-38F",
+          "source": "/RC-ELEC-ELEC-B34-CAB-FAIL-RD",
+          "target": "/RC-ELEC-ELEC-B34-CAB-OPP-FAIL-RD",
+          "note": "机柜侧方操作通道（距墙） (room aisle violation in RC-ELEC-RM-38F)"
+        },
+        {
+          "case_id": "ELEC-38-PASS",
+          "expect": "must_pass",
+          "room_num": "RC-ELEC-RM-38P",
+          "source": "/RC-ELEC-ELEC-B34-CAB-PASS-RD",
+          "target": "/RC-ELEC-ELEC-B34-CAB-OPP-PASS-RD",
+          "note": "机柜侧方操作通道（距墙） (room aisle compliant in RC-ELEC-RM-38P)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-028",
+      "issue": 271,
+      "engine": "rooms",
+      "title": "中（低）压配电柜屏后检修、维护空间",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "ELEC-39-FAIL",
+          "expect": "must_trigger",
+          "room_num": "RC-ELEC-RM-39F",
+          "source": "/RC-ELEC-ELEC-028-CAB-FAIL-RD",
+          "target": "/RC-ELEC-ELEC-028-CAB-OPP-FAIL-RD",
+          "note": "中（低）压配电柜屏后检修、维护空间 (room aisle violation in RC-ELEC-RM-39F)"
+        },
+        {
+          "case_id": "ELEC-39-PASS",
+          "expect": "must_pass",
+          "room_num": "RC-ELEC-RM-39P",
+          "source": "/RC-ELEC-ELEC-028-CAB-PASS-RD",
+          "target": "/RC-ELEC-ELEC-028-CAB-OPP-PASS-RD",
+          "note": "中（低）压配电柜屏后检修、维护空间 (room aisle compliant in RC-ELEC-RM-39P)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-022",
+      "issue": 265,
+      "engine": "rooms",
+      "title": "防酸式铅酸蓄电池单侧布置时通道宽度",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "ELEC-40-FAIL",
+          "expect": "must_trigger",
+          "room_num": "RC-ELEC-RM-40F",
+          "source": "/RC-ELEC-ELEC-022-CAB-FAIL-RD",
+          "target": "/RC-ELEC-ELEC-022-CAB-OPP-FAIL-RD",
+          "note": "防酸式铅酸蓄电池单侧布置时通道宽度 (room aisle violation in RC-ELEC-RM-40F)"
+        },
+        {
+          "case_id": "ELEC-40-PASS",
+          "expect": "must_pass",
+          "room_num": "RC-ELEC-RM-40P",
+          "source": "/RC-ELEC-ELEC-022-CAB-PASS-RD",
+          "target": "/RC-ELEC-ELEC-022-CAB-OPP-PASS-RD",
+          "note": "防酸式铅酸蓄电池单侧布置时通道宽度 (room aisle compliant in RC-ELEC-RM-40P)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-023",
+      "issue": 266,
+      "engine": "rooms",
+      "title": "两侧均装设蓄电池时通道宽度",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "ELEC-41-FAIL",
+          "expect": "must_trigger",
+          "room_num": "RC-ELEC-RM-41F",
+          "source": "/RC-ELEC-ELEC-023-CAB-FAIL-RD",
+          "target": "/RC-ELEC-ELEC-023-CAB-OPP-FAIL-RD",
+          "note": "两侧均装设蓄电池时通道宽度 (room aisle violation in RC-ELEC-RM-41F)"
+        },
+        {
+          "case_id": "ELEC-41-PASS",
+          "expect": "must_pass",
+          "room_num": "RC-ELEC-RM-41P",
+          "source": "/RC-ELEC-ELEC-023-CAB-PASS-RD",
+          "target": "/RC-ELEC-ELEC-023-CAB-OPP-PASS-RD",
+          "note": "两侧均装设蓄电池时通道宽度 (room aisle compliant in RC-ELEC-RM-41P)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-031",
+      "issue": 272,
+      "engine": "rooms",
+      "title": "配电室长度 >7 m 时出口数量与门距",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "ELEC-42-FAIL",
+          "expect": "must_trigger",
+          "room_num": "RC-ELEC-RM-42F",
+          "source": "/RC-ELEC-ELEC-031-ROOM-FAIL-BLK",
+          "target": "/RC-ELEC-ELEC-031-DOOR-FAIL-1",
+          "note": "配电室长度 >7 m 时出口数量与门距 (room exit count/spacing violation in RC-ELEC-RM-42F)"
+        },
+        {
+          "case_id": "ELEC-42-PASS",
+          "expect": "must_pass",
+          "room_num": "RC-ELEC-RM-42P",
+          "source": "/RC-ELEC-ELEC-031-ROOM-PASS-BLK",
+          "target": "/RC-ELEC-ELEC-031-DOOR-PASS-1",
+          "note": "配电室长度 >7 m 时出口数量与门距 (room exits compliant in RC-ELEC-RM-42P)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-032",
+      "issue": 273,
+      "engine": "rooms",
+      "title": "配电室长度 >60 m 时出口数量与门距",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "ELEC-43-FAIL",
+          "expect": "must_trigger",
+          "room_num": "RC-ELEC-RM-43F",
+          "source": "/RC-ELEC-ELEC-032-ROOM-FAIL-BLK",
+          "target": "/RC-ELEC-ELEC-032-DOOR-FAIL-1",
+          "note": "配电室长度 >60 m 时出口数量与门距 (room exit count/spacing violation in RC-ELEC-RM-43F)"
+        },
+        {
+          "case_id": "ELEC-43-PASS",
+          "expect": "must_pass",
+          "room_num": "RC-ELEC-RM-43P",
+          "source": "/RC-ELEC-ELEC-032-ROOM-PASS-BLK",
+          "target": "/RC-ELEC-ELEC-032-DOOR-PASS-1",
+          "note": "配电室长度 >60 m 时出口数量与门距 (room exits compliant in RC-ELEC-RM-43P)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-027",
+      "issue": 270,
+      "engine": "rooms",
+      "title": "不同序列的中/低压电气设备不应布置在同一房间",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "ELEC-44-FAIL",
+          "expect": "must_trigger",
+          "room_num": "RC-ELEC-RM-44F",
+          "source": "/RC-ELEC-ELEC-027-CAB-FAIL-RD",
+          "target": "/RC-ELEC-ELEC-027-CAB-OPP-FAIL-RD",
+          "note": "不同序列的中/低压电气设备不应布置在同一房间 (room aisle violation in RC-ELEC-RM-44F)"
+        },
+        {
+          "case_id": "ELEC-44-PASS",
+          "expect": "must_pass",
+          "room_num": "RC-ELEC-RM-44P",
+          "source": "/RC-ELEC-ELEC-027-CAB-PASS-RD",
+          "target": "/RC-ELEC-ELEC-027-CAB-OPP-PASS-RD",
+          "note": "不同序列的中/低压电气设备不应布置在同一房间 (room aisle compliant in RC-ELEC-RM-44P)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-033",
+      "issue": 274,
+      "engine": "rooms",
+      "title": "配电室内不应有与其无关的管道和线路通过",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "ELEC-45-FAIL",
+          "expect": "must_trigger",
+          "room_num": "RC-ELEC-RM-45F",
+          "source": "/RC-ELEC-ELEC-033-IRR-PIPE-FAIL",
+          "target": "/RC-ELEC-ELEC-033-ROOM-FAIL-BLK",
+          "note": "配电室内不应有与其无关的管道和线路通过 (irrelevant pipe/equipment inside RC-ELEC-RM-45F)"
+        },
+        {
+          "case_id": "ELEC-45-PASS",
+          "expect": "must_pass",
+          "room_num": "RC-ELEC-RM-45P",
+          "source": "/RC-ELEC-ELEC-033-ELEC-PIPE-PASS",
+          "target": "/RC-ELEC-ELEC-033-ROOM-PASS-BLK",
+          "note": "配电室内不应有与其无关的管道和线路通过 (compliant room with no irrelevant items in RC-ELEC-RM-45P)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-034",
+      "issue": 275,
+      "engine": "rooms",
+      "title": "蓄电池室内不应有与蓄电池无关的设备和管道",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "ELEC-46-FAIL",
+          "expect": "must_trigger",
+          "room_num": "RC-ELEC-RM-46F",
+          "source": "/RC-ELEC-ELEC-034-IRR-PIPE-FAIL",
+          "target": "/RC-ELEC-ELEC-034-ROOM-FAIL-BLK",
+          "note": "蓄电池室内不应有与蓄电池无关的设备和管道 (irrelevant pipe/equipment inside RC-ELEC-RM-46F)"
+        },
+        {
+          "case_id": "ELEC-46-PASS",
+          "expect": "must_pass",
+          "room_num": "RC-ELEC-RM-46P",
+          "source": "/RC-ELEC-ELEC-034-ELEC-PIPE-PASS",
+          "target": "/RC-ELEC-ELEC-034-ROOM-PASS-BLK",
+          "note": "蓄电池室内不应有与蓄电池无关的设备和管道 (compliant room with no irrelevant items in RC-ELEC-RM-46P)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-026",
+      "issue": 269,
+      "engine": "attrs",
+      "title": "电气设备、电缆桥架及支吊架的命名规定校验",
+      "threshold_mm": null,
+      "attrs_scope_mode": "none",
+      "cases": [
+        {
+          "case_id": "ELEC-47-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-026-ATTR-FAIL",
+          "note": "电气设备、电缆桥架及支吊架的命名规定校验 (attribute/naming/firezone violation case)"
+        },
+        {
+          "case_id": "ELEC-47-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-026-ATTR-PASS",
+          "note": "电气设备、电缆桥架及支吊架的命名规定校验 (attribute/naming/firezone compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-035",
+      "issue": 276,
+      "engine": "attrs",
+      "title": "多层电缆桥架分层布置的类型排列顺序",
+      "threshold_mm": null,
+      "attrs_scope_mode": "none",
+      "cases": [
+        {
+          "case_id": "ELEC-48-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-035-ATTR-FAIL",
+          "note": "多层电缆桥架分层布置的类型排列顺序 (attribute/naming/firezone violation case)"
+        },
+        {
+          "case_id": "ELEC-48-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-035-ATTR-PASS",
+          "note": "多层电缆桥架分层布置的类型排列顺序 (attribute/naming/firezone compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-036",
+      "issue": 277,
+      "engine": "attrs",
+      "title": "同一支吊架上电缆桥架的序列互斥",
+      "threshold_mm": null,
+      "attrs_scope_mode": "none",
+      "cases": [
+        {
+          "case_id": "ELEC-49-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-036-ATTR-FAIL",
+          "note": "同一支吊架上电缆桥架的序列互斥 (attribute/naming/firezone violation case)"
+        },
+        {
+          "case_id": "ELEC-49-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-036-ATTR-PASS",
+          "note": "同一支吊架上电缆桥架的序列互斥 (attribute/naming/firezone compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-042",
+      "issue": 282,
+      "engine": "attrs",
+      "title": "扩散性火灾分区判定与标注",
+      "threshold_mm": null,
+      "attrs_scope_mode": "none",
+      "cases": [
+        {
+          "case_id": "ELEC-50-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-042-ATTR-FAIL",
+          "note": "扩散性火灾分区判定与标注 (attribute/naming/firezone violation case)"
+        },
+        {
+          "case_id": "ELEC-50-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-042-ATTR-PASS",
+          "note": "扩散性火灾分区判定与标注 (attribute/naming/firezone compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-043",
+      "issue": 283,
+      "engine": "attrs",
+      "title": "局部性火灾分区判定与标注",
+      "threshold_mm": null,
+      "attrs_scope_mode": "none",
+      "cases": [
+        {
+          "case_id": "ELEC-51-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-043-ATTR-FAIL",
+          "note": "局部性火灾分区判定与标注 (attribute/naming/firezone violation case)"
+        },
+        {
+          "case_id": "ELEC-51-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-043-ATTR-PASS",
+          "note": "局部性火灾分区判定与标注 (attribute/naming/firezone compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-044",
+      "issue": 284,
+      "engine": "attrs",
+      "title": "电缆桥架序列与防火分区序列一致性",
+      "threshold_mm": null,
+      "attrs_scope_mode": "none",
+      "cases": [
+        {
+          "case_id": "ELEC-52-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-044-ATTR-FAIL",
+          "note": "电缆桥架序列与防火分区序列一致性 (attribute/naming/firezone violation case)"
+        },
+        {
+          "case_id": "ELEC-52-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-044-ATTR-PASS",
+          "note": "电缆桥架序列与防火分区序列一致性 (attribute/naming/firezone compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-012",
+      "issue": 242,
+      "engine": "attrs",
+      "title": "竖梯圆板中心距孔洞或墙体边缘最小距离",
+      "threshold_mm": null,
+      "attrs_scope_mode": "none",
+      "cases": [
+        {
+          "case_id": "ELEC-53-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-012-ATTR-FAIL",
+          "note": "竖梯圆板中心距孔洞或墙体边缘最小距离 (attribute/naming/firezone violation case)"
+        },
+        {
+          "case_id": "ELEC-53-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-012-ATTR-PASS",
+          "note": "竖梯圆板中心距孔洞或墙体边缘最小距离 (attribute/naming/firezone compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-013",
+      "issue": 243,
+      "engine": "attrs",
+      "title": "S2 型支吊架方钢底/顶部与最下/最上托臂圆板距离",
+      "threshold_mm": null,
+      "attrs_scope_mode": "none",
+      "cases": [
+        {
+          "case_id": "ELEC-54-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-013-ATTR-FAIL",
+          "note": "S2 型支吊架方钢底/顶部与最下/最上托臂圆板距离 (attribute/naming/firezone violation case)"
+        },
+        {
+          "case_id": "ELEC-54-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-013-ATTR-PASS",
+          "note": "S2 型支吊架方钢底/顶部与最下/最上托臂圆板距离 (attribute/naming/firezone compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "elec-038",
+      "issue": 278,
+      "engine": "attrs",
+      "title": "支吊架预埋件距孔洞或墙体边缘最小距离",
+      "threshold_mm": null,
+      "attrs_scope_mode": "none",
+      "cases": [
+        {
+          "case_id": "ELEC-55-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-ELEC-ELEC-038-ATTR-FAIL",
+          "note": "支吊架预埋件距孔洞或墙体边缘最小距离 (attribute/naming/firezone violation case)"
+        },
+        {
+          "case_id": "ELEC-55-PASS",
+          "expect": "must_pass",
+          "source": "/RC-ELEC-ELEC-038-ATTR-PASS",
+          "note": "支吊架预埋件距孔洞或墙体边缘最小距离 (attribute/naming/firezone compliant case)"
+        }
+      ]
+    }
+  ]
+}
