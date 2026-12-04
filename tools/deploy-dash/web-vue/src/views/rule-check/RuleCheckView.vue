@@ -1,15 +1,116 @@
 <script setup lang="ts">
 // 规范规则监控页（只读）：展示 4 个规则校验引擎就绪度、rule_check.toml 外置配置发现状态，以及全量规范规则目录。
-import { computed } from 'vue';
+import { computed, ref, watch } from 'vue';
 import AppIcon from '../../components/icons/AppIcon.vue';
 import {
   configStateBadge, ENGINE_LABELS, engineStateBadge, useRuleCheckStore,
-  type RuleCheckCatalogRow, type RuleCheckEngineKind
+  type RuleCheckCatalogRow, type RuleCheckEngineKind, type RuleCheckSeverity
 } from '../../stores/ruleCheckStore';
 import { useUiStore } from '../../stores/uiStore';
 
 const ui = useUiStore();
 const rc = useRuleCheckStore();
+const packComment = ref('');
+const rawThresholdInputs = ref<Record<string, string>>({});
+const thresholdErrors = ref<Record<string, string>>({});
+const NON_SCALAR_SPATIAL_RULES = new Set(['hyd-004-2', 'hvac-007', 'elec-b35']);
+const MAX_THRESHOLD_MM = 1_000_000;
+
+const hasThresholdErrors = computed(() => Object.keys(thresholdErrors.value).length > 0);
+const showGovernancePanel = computed(
+  () => rc.supported && Boolean(rc.overview?.backend_enabled && rc.overview?.backend_reachable)
+);
+const showGovernanceColumn = computed(() => rc.editMode && Boolean(rc.rulePack));
+
+function clearThresholdInputState(): void {
+  rawThresholdInputs.value = {};
+  thresholdErrors.value = {};
+}
+
+watch(() => rc.rulePack, () => {
+  clearThresholdInputState();
+});
+
+function supportsThresholdOverride(r: RuleCheckCatalogRow): boolean {
+  return r.engine === 'spatial' && !NON_SCALAR_SPATIAL_RULES.has(r.id);
+}
+
+async function toggleGovernanceEditor(): Promise<void> {
+  if (!rc.editMode) {
+    rc.editMode = true;
+    if (!rc.rulePack) {
+      await rc.loadRulePack();
+    }
+  } else {
+    rc.editMode = false;
+  }
+}
+
+async function onSaveRulePack(): Promise<void> {
+  if (hasThresholdErrors.value) return;
+  const ok = await rc.saveRulePack(packComment.value);
+  if (ok) {
+    packComment.value = '';
+    clearThresholdInputState();
+  }
+}
+
+async function onReloadRulePack(): Promise<void> {
+  clearThresholdInputState();
+  await rc.loadRulePack();
+}
+
+function onResetDraft(): void {
+  rc.resetDraft();
+  clearThresholdInputState();
+}
+
+function isRuleEnabled(ruleId: string): boolean {
+  return rc.draftOverrides[ruleId]?.enabled !== false;
+}
+
+function overrideThresholdValue(ruleId: string): string {
+  if (ruleId in rawThresholdInputs.value) {
+    return rawThresholdInputs.value[ruleId];
+  }
+  const th = rc.draftOverrides[ruleId]?.threshold_mm;
+  return th == null ? '' : String(th);
+}
+
+function overrideSeverityValue(ruleId: string): string {
+  return rc.draftOverrides[ruleId]?.severity ?? '';
+}
+
+function onThresholdInput(ruleId: string, raw: string): void {
+  const nextRaw = { ...rawThresholdInputs.value, [ruleId]: raw };
+  const nextErr = { ...thresholdErrors.value };
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    delete nextRaw[ruleId];
+    delete nextErr[ruleId];
+    rawThresholdInputs.value = nextRaw;
+    thresholdErrors.value = nextErr;
+    rc.setDraftOverride(ruleId, { threshold_mm: undefined });
+    return;
+  }
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num < 0 || num > MAX_THRESHOLD_MM) {
+    nextErr[ruleId] = `阈值需在 0..${MAX_THRESHOLD_MM} mm`;
+    rawThresholdInputs.value = nextRaw;
+    thresholdErrors.value = nextErr;
+    return;
+  }
+  delete nextErr[ruleId];
+  rawThresholdInputs.value = nextRaw;
+  thresholdErrors.value = nextErr;
+  rc.setDraftOverride(ruleId, { threshold_mm: num });
+}
+
+function onSeverityChange(ruleId: string, raw: string): void {
+  rc.setDraftOverride(ruleId, {
+    severity: (raw || undefined) as RuleCheckSeverity | undefined
+  });
+}
 
 const cfgBadge = computed(() => (rc.config ? configStateBadge(rc.config.state, rc.config.backend_supports_config) : { tone: 'off', label: '未检测' }));
 const cfgPathText = computed(() => {
@@ -139,6 +240,47 @@ function formatMm(v?: number | null): string {
       </div>
     </section>
 
+    <section v-if="showGovernancePanel" id="rc-governance-panel" class="rc-config" aria-label="项目规则包治理">
+      <div class="rc-config-head">
+        <div>
+          <span class="rc-config-title">项目规则包治理（CAS 版本控制）</span>
+          <span v-if="rc.rulePack" id="rc-pack-rev-badge" class="st-pill ok">rev.{{ rc.rulePack.revision }}</span>
+          <span v-if="rc.dirtyCount > 0" id="rc-pack-dirty-badge" class="st-pill warn">{{ rc.dirtyCount }} 项未保存</span>
+        </div>
+        <div class="card-tools">
+          <button id="btn-rc-pack-toggle" type="button" class="btn-sm ghost" :disabled="rc.packLoading" @click="toggleGovernanceEditor()">
+            {{ rc.editMode ? '收起规则治理' : '管理规则包' }}
+          </button>
+          <button v-if="rc.editMode" id="btn-rc-pack-reload" type="button" class="btn-sm ghost" :disabled="rc.packLoading" @click="onReloadRulePack()">重新拉取</button>
+        </div>
+      </div>
+      <div v-if="rc.packErr" id="rc-pack-err" class="db-banner bad" role="status">{{ rc.packErr }}</div>
+      <div v-if="rc.packMsg" id="rc-pack-msg" class="db-banner ok" role="status">{{ rc.packMsg }}</div>
+      <div v-if="rc.editMode && rc.rulePack" class="rc-config-grid">
+        <div class="rc-config-box">
+          <h4>当前生效版本</h4>
+          <p class="card-note cell-mono">checksum: {{ rc.rulePack.checksum }}</p>
+          <div class="rc-filters">
+            <input id="rc-pack-comment-input" type="text" :value="packComment" placeholder="变更说明（可选）" aria-label="规则包变更说明" @input="packComment = valueOf($event)">
+            <button id="btn-rc-pack-save" type="button" class="btn-sm primary" :disabled="rc.packSaving || rc.dirtyCount === 0 || hasThresholdErrors || !rc.rulePack" @click="onSaveRulePack()">保存新版本</button>
+            <button id="btn-rc-pack-reset" type="button" class="btn-sm ghost" :disabled="rc.packSaving || (rc.dirtyCount === 0 && !hasThresholdErrors)" @click="onResetDraft()">撤销更改</button>
+          </div>
+        </div>
+        <div class="rc-config-box">
+          <h4>修订历史与回滚</h4>
+          <ul v-if="rc.rulePackRevisions.length" id="rc-pack-revisions-list" class="rc-cand-list">
+            <li v-for="rev in rc.rulePackRevisions" :key="rev.revision" class="rc-cand-item">
+              <span class="st-pill" :class="rev.active ? 'ok' : 'off'">rev.{{ rev.revision }}</span>
+              <span class="cell-mono">{{ rev.actor }}</span>
+              <span>{{ rev.comment || '无备注' }}</span>
+              <button v-if="!rev.active" :id="`btn-rc-rollback-${rev.revision}`" type="button" class="btn-sm ghost" :disabled="rc.packSaving || !rc.rulePack" @click="rc.rollbackRulePack(rev.revision, `回滚至 rev.${rev.revision}`)">回滚到此版本</button>
+            </li>
+          </ul>
+          <div v-else class="cell-muted">暂无历史修订（当前为内置默认 rev.0）</div>
+        </div>
+      </div>
+    </section>
+
     <div class="rc-filters">
       <div class="seg-tabs" role="group" aria-label="按引擎筛选">
         <button id="rc-filter-all" type="button" class="seg-btn" :class="{ active: rc.selectedEngine === 'all' }" :aria-pressed="rc.selectedEngine === 'all'" @click="rc.selectedEngine = 'all'">全部 ({{ rc.rules.length }})</button>
@@ -165,11 +307,12 @@ function formatMm(v?: number | null): string {
             <th>规范要求</th>
             <th>阈值 / 单位</th>
             <th>特性</th>
+            <th v-if="showGovernanceColumn">项目治理覆盖</th>
           </tr>
         </thead>
         <tbody id="rc-rules-tbody">
-          <tr v-if="rc.loading && !rc.overview"><td colspan="8" class="empty-cell">正在读取规则目录…</td></tr>
-          <tr v-else-if="rc.filteredRules.length === 0"><td colspan="8" class="empty-cell">{{ rc.rules.length ? '没有符合当前筛选条件的规则' : '暂无可显示的规则目录' }}</td></tr>
+          <tr v-if="rc.loading && !rc.overview"><td :colspan="showGovernanceColumn ? 9 : 8" class="empty-cell">正在读取规则目录…</td></tr>
+          <tr v-else-if="rc.filteredRules.length === 0"><td :colspan="showGovernanceColumn ? 9 : 8" class="empty-cell">{{ rc.rules.length ? '没有符合当前筛选条件的规则' : '暂无可显示的规则目录' }}</td></tr>
           <tr v-for="r in rc.filteredRules" :key="`${r.engine}:${r.id}`">
             <td><span class="st-pill off">{{ engineLabel(r.engine) }}</span></td>
             <td class="cell-mono">{{ r.id }}</td>
@@ -182,6 +325,36 @@ function formatMm(v?: number | null): string {
               <div class="rc-tags">
                 <span v-if="r.precise_refinable" class="st-pill ok">精确复核</span>
                 <span v-if="r.relation" class="st-pill warn" :data-tip="r.relation.note || undefined">{{ r.relation.kind === 'exact' ? `等价 ${r.relation.peer_id}` : `关联 ${r.relation.peer_id}` }}</span>
+              </div>
+            </td>
+            <td v-if="showGovernanceColumn">
+              <div class="rc-tags">
+                <label class="rc-toggle">
+                  <input :id="`rc-ov-enabled-${r.id}`" type="checkbox" :checked="isRuleEnabled(r.id)" @change="rc.setDraftOverride(r.id, { enabled: checkedOf($event) })">
+                  启用
+                </label>
+                <input
+                  v-if="supportsThresholdOverride(r)"
+                  :id="`rc-ov-threshold-${r.id}`"
+                  type="number"
+                  min="0"
+                  :max="MAX_THRESHOLD_MM"
+                  step="1"
+                  :value="overrideThresholdValue(r.id)"
+                  :aria-invalid="Boolean(thresholdErrors[r.id])"
+                  placeholder="阈值mm"
+                  aria-label="阈值覆盖"
+                  style="width: 78px"
+                  @input="onThresholdInput(r.id, valueOf($event))"
+                >
+                <span v-if="thresholdErrors[r.id]" :id="`rc-ov-threshold-err-${r.id}`" class="st-pill bad">{{ thresholdErrors[r.id] }}</span>
+                <select :id="`rc-ov-severity-${r.id}`" aria-label="严重度覆盖" :value="overrideSeverityValue(r.id)" @change="onSeverityChange(r.id, valueOf($event))">
+                  <option value="">默认级别</option>
+                  <option value="error">error</option>
+                  <option value="warning">warning</option>
+                  <option value="reminder">reminder</option>
+                  <option value="semi_auto">semi_auto</option>
+                </select>
               </div>
             </td>
           </tr>

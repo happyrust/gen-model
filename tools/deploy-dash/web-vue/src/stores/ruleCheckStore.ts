@@ -10,6 +10,44 @@ import { useUiStore } from './uiStore';
 export type RuleCheckEngineKind = 'spatial' | 'bran' | 'rooms' | 'attrs' | 'unknown';
 export type RuleCheckEngineState = 'ok' | 'unsupported' | 'offline' | 'disabled' | 'error' | 'unknown';
 export type RuleCheckConfigState = 'loaded' | 'default_only' | 'missing_explicit' | 'parse_error' | 'unknown';
+export type RuleCheckSeverity = 'error' | 'warning' | 'reminder' | 'semi_auto';
+
+export interface RuleCheckOverride {
+  enabled?: boolean;
+  threshold_mm?: number;
+  severity?: RuleCheckSeverity;
+  note?: string;
+}
+
+export interface RuleCheckPackRecord {
+  project: string;
+  revision: number;
+  checksum: string;
+  active: boolean;
+  overrides: Record<string, RuleCheckOverride>;
+  actor: string;
+  comment: string;
+  rollback_from_revision?: number | null;
+  created_at: string;
+}
+
+export interface RuleCheckPackReply {
+  schema: number;
+  agent_version: string;
+  at: string;
+  pack: RuleCheckPackRecord;
+}
+
+export interface RuleCheckPackRevisionsReply {
+  schema: number;
+  agent_version: string;
+  at: string;
+  project: string;
+  total: number;
+  limit: number;
+  offset: number;
+  items: RuleCheckPackRecord[];
+}
 
 export interface RuleCheckRelation {
   kind: string;
@@ -159,9 +197,47 @@ export const useRuleCheckStore = defineStore('ruleCheck', () => {
   const selectedDiscipline = ref('all');
   const keyword = ref('');
   const onlyPrecise = ref(false);
+
+  // 项目级版本化规则包治理态（#513 M2-3）
+  const rulePack = shallowRef<RuleCheckPackRecord | null>(null);
+  const rulePackRevisions = shallowRef<RuleCheckPackRecord[]>([]);
+  const draftOverrides = ref<Record<string, RuleCheckOverride>>({});
+  const editMode = ref(false);
+  const packLoading = ref(false);
+  const packSaving = ref(false);
+  const packErr = ref('');
+  const packMsg = ref('');
+
   let reads = 0;
+  let packStateGen = 0;
+  let packLoadGen = 0;
+  let packSaveGen = 0;
   let lastLoadedAt = 0;
   let lastLoadedKey = '';
+
+  function overridesEqual(a?: RuleCheckOverride | null, b?: RuleCheckOverride | null): boolean {
+    const normEn = (v?: boolean) => (v === false ? false : undefined);
+    const normNote = (v?: string) => (v && v.trim() ? v.trim() : undefined);
+    return (
+      normEn(a?.enabled) === normEn(b?.enabled) &&
+      (a?.threshold_mm ?? undefined) === (b?.threshold_mm ?? undefined) &&
+      (a?.severity ?? undefined) === (b?.severity ?? undefined) &&
+      normNote(a?.note) === normNote(b?.note)
+    );
+  }
+
+  const dirtyCount = computed<number>(() => {
+    const base = rulePack.value?.overrides ?? {};
+    const draft = draftOverrides.value;
+    const keys = new Set([...Object.keys(base), ...Object.keys(draft)]);
+    let changed = 0;
+    for (const k of keys) {
+      if (!overridesEqual(base[k], draft[k])) {
+        changed++;
+      }
+    }
+    return changed;
+  });
 
   const supported = computed<boolean>(() => {
     const info = fleet.agentInfo;
@@ -302,12 +378,190 @@ export const useRuleCheckStore = defineStore('ruleCheck', () => {
 
   function resetForTarget(): void {
     reads++;
+    packStateGen++;
+    packLoadGen++;
+    packSaveGen++;
     lastLoadedAt = 0;
     lastLoadedKey = '';
     overview.value = null;
     loading.value = false;
     err.value = '';
+    rulePack.value = null;
+    rulePackRevisions.value = [];
+    draftOverrides.value = {};
+    editMode.value = false;
+    packLoading.value = false;
+    packSaving.value = false;
+    packErr.value = '';
+    packMsg.value = '';
     resetFilters();
+  }
+
+  function cloneOverrides(src?: Record<string, RuleCheckOverride> | null): Record<string, RuleCheckOverride> {
+    const out: Record<string, RuleCheckOverride> = {};
+    if (!src) return out;
+    for (const [k, v] of Object.entries(src)) {
+      if (v && typeof v === 'object') {
+        out[k] = { ...v };
+      }
+    }
+    return out;
+  }
+
+  function setDraftOverride(ruleId: string, patch: Partial<RuleCheckOverride>): void {
+    const next = { ...(draftOverrides.value[ruleId] ?? {}), ...patch };
+    if (next.enabled === true) delete next.enabled;
+    if (next.threshold_mm === undefined || Number.isNaN(next.threshold_mm)) delete next.threshold_mm;
+    if (!next.severity) delete next.severity;
+    if (!next.note || !next.note.trim()) delete next.note;
+    const updated = { ...draftOverrides.value };
+    if (Object.keys(next).length === 0) {
+      delete updated[ruleId];
+    } else {
+      updated[ruleId] = next;
+    }
+    draftOverrides.value = updated;
+    packMsg.value = '';
+  }
+
+  function resetDraft(): void {
+    draftOverrides.value = cloneOverrides(rulePack.value?.overrides);
+    packErr.value = '';
+    packMsg.value = '';
+  }
+
+  async function loadRevisionsOnly(stateGen: number): Promise<void> {
+    try {
+      const revRes = (await api('/v1/rule-check/rule-pack/revisions')) as RuleCheckPackRevisionsReply | null;
+      if (stateGen !== packStateGen) return;
+      if (revRes && revRes.schema === 1 && Array.isArray(revRes.items)) {
+        rulePackRevisions.value = revRes.items;
+      }
+    } catch {
+      // 修订历史拉取失败不阻断当前包展示
+    }
+  }
+
+  async function loadRulePack(): Promise<void> {
+    if (!supported.value) return;
+    const stateGen = ++packStateGen;
+    const loadGen = ++packLoadGen;
+    packLoading.value = true;
+    packErr.value = '';
+    try {
+      const packRes = (await api('/v1/rule-check/rule-pack')) as RuleCheckPackReply | null;
+      if (stateGen !== packStateGen) return;
+      if (!packRes || packRes.schema !== 1 || !packRes.pack) {
+        packErr.value = '当前代理或后端版本暂不支持项目规则包治理接口';
+        return;
+      }
+      rulePack.value = packRes.pack;
+      draftOverrides.value = cloneOverrides(packRes.pack.overrides);
+      await loadRevisionsOnly(stateGen);
+    } catch (e) {
+      if (isStale(e) || stateGen !== packStateGen) return;
+      const fail = (e || {}) as ApiError;
+      if (fail.status === 401) return;
+      packErr.value = fail.status === 404
+        ? '当前代理或后端版本暂不支持项目规则包治理接口'
+        : errWhy(fail, fleet.activeBase, fleet.pageHost);
+    } finally {
+      if (loadGen === packLoadGen) {
+        packLoading.value = false;
+      }
+    }
+  }
+
+  async function saveRulePack(comment = ''): Promise<boolean> {
+    if (packSaving.value) return false;
+    if (!rulePack.value) {
+      packErr.value = '尚未加载当前规则包版本，请先重新拉取';
+      return false;
+    }
+    const stateGen = ++packStateGen;
+    const saveGen = ++packSaveGen;
+    const expected_revision = rulePack.value.revision;
+    packSaving.value = true;
+    packErr.value = '';
+    packMsg.value = '';
+    try {
+      const res = (await api('/v1/rule-check/rule-pack', {
+        method: 'PUT',
+        body: JSON.stringify({
+          expected_revision,
+          overrides: draftOverrides.value,
+          comment: comment.trim()
+        })
+      })) as RuleCheckPackReply | null;
+      if (stateGen !== packStateGen) return false;
+      if (!res || res.schema !== 1 || !res.pack) {
+        packErr.value = '保存规则包返回格式无效';
+        return false;
+      }
+      rulePack.value = res.pack;
+      draftOverrides.value = cloneOverrides(res.pack.overrides);
+      packMsg.value = `已保存规则包 rev.${res.pack.revision}`;
+      void loadRevisionsOnly(stateGen);
+      return true;
+    } catch (e) {
+      if (isStale(e) || stateGen !== packStateGen) return false;
+      const fail = (e || {}) as ApiError;
+      if (fail.status === 401) return false;
+      packErr.value = fail.status === 409
+        ? '规则包已被他人更新（CAS 版本冲突），请重新加载后重试'
+        : errWhy(fail, fleet.activeBase, fleet.pageHost);
+      return false;
+    } finally {
+      if (saveGen === packSaveGen) {
+        packSaving.value = false;
+      }
+    }
+  }
+
+  async function rollbackRulePack(targetRevision: number, comment = ''): Promise<boolean> {
+    if (packSaving.value) return false;
+    if (!rulePack.value) {
+      packErr.value = '尚未加载当前规则包版本，请先重新拉取';
+      return false;
+    }
+    const stateGen = ++packStateGen;
+    const saveGen = ++packSaveGen;
+    const expected_revision = rulePack.value.revision;
+    packSaving.value = true;
+    packErr.value = '';
+    packMsg.value = '';
+    try {
+      const res = (await api('/v1/rule-check/rule-pack/rollback', {
+        method: 'POST',
+        body: JSON.stringify({
+          expected_revision,
+          target_revision: targetRevision,
+          comment: comment.trim()
+        })
+      })) as RuleCheckPackReply | null;
+      if (stateGen !== packStateGen) return false;
+      if (!res || res.schema !== 1 || !res.pack) {
+        packErr.value = '回滚规则包返回格式无效';
+        return false;
+      }
+      rulePack.value = res.pack;
+      draftOverrides.value = cloneOverrides(res.pack.overrides);
+      packMsg.value = `已回滚至 rev.${targetRevision}（生成新修订 rev.${res.pack.revision}）`;
+      void loadRevisionsOnly(stateGen);
+      return true;
+    } catch (e) {
+      if (isStale(e) || stateGen !== packStateGen) return false;
+      const fail = (e || {}) as ApiError;
+      if (fail.status === 401) return false;
+      packErr.value = fail.status === 409
+        ? '规则包已被他人更新（CAS 版本冲突），请重新加载后重试'
+        : errWhy(fail, fleet.activeBase, fleet.pageHost);
+      return false;
+    } finally {
+      if (saveGen === packSaveGen) {
+        packSaving.value = false;
+      }
+    }
   }
 
   return {
@@ -325,7 +579,21 @@ export const useRuleCheckStore = defineStore('ruleCheck', () => {
     keyword,
     onlyPrecise,
     readiness,
+    rulePack,
+    rulePackRevisions,
+    draftOverrides,
+    editMode,
+    dirtyCount,
+    packLoading,
+    packSaving,
+    packErr,
+    packMsg,
     loadOverview,
+    loadRulePack,
+    setDraftOverride,
+    resetDraft,
+    saveRulePack,
+    rollbackRulePack,
     enter,
     refresh,
     resetFilters,

@@ -149,6 +149,10 @@ pub struct CheckRunRecord {
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default)]
+    pub rule_pack_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_pack_checksum: Option<String>,
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
@@ -643,7 +647,7 @@ pub fn summarize_findings(
 
 const RUN_PROJECTION: &str = "run_id, project, mdb, namespace, status, durable, engines, rules, \
     scope, precise, respect_scope, readiness_status, watermarks, summary, warnings, error, \
-    created_at, started_at, finished_at, elapsed_ms";
+    rule_pack_revision, rule_pack_checksum, created_at, started_at, finished_at, elapsed_ms";
 
 const FINDING_PROJECTION: &str = "run_id, seq, engine, rule_id, issue, discipline, severity, \
     fingerprint, source_refno, target_refno, room_num, branch_refno, highlight_refnos, \
@@ -681,6 +685,8 @@ pub async fn update_run_if_active_on(
                 summary = $summary, \
                 warnings = $warnings, \
                 error = $error, \
+                rule_pack_revision = $rule_pack_revision, \
+                rule_pack_checksum = $rule_pack_checksum, \
                 started_at = $started_at, \
                 finished_at = $finished_at, \
                 elapsed_ms = $elapsed_ms \
@@ -692,6 +698,8 @@ pub async fn update_run_if_active_on(
         .bind(("summary", record.summary.clone()))
         .bind(("warnings", record.warnings.clone()))
         .bind(("error", record.error.clone()))
+        .bind(("rule_pack_revision", record.rule_pack_revision))
+        .bind(("rule_pack_checksum", record.rule_pack_checksum.clone()))
         .bind(("started_at", record.started_at.clone()))
         .bind(("finished_at", record.finished_at.clone()))
         .bind(("elapsed_ms", record.elapsed_ms))
@@ -1080,6 +1088,8 @@ mod tests {
             summary: CheckRunSummary::default(),
             warnings: Vec::new(),
             error: None,
+            rule_pack_revision: 0,
+            rule_pack_checksum: None,
             created_at: created_at.to_string(),
             started_at: None,
             finished_at: None,

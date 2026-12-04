@@ -3497,7 +3497,16 @@ pub async fn rule_check_run(
         .map_err(ApiError::from_domain)?;
     let attrs: std::sync::Arc<dyn spatial_query::ElementAttributes> = service;
     Ok(Json(
-        rule_check::run_with(ids, attrs, rule_check::RunOptions { precise, scope }).await,
+        rule_check::run_with(
+            ids,
+            attrs,
+            rule_check::RunOptions {
+                precise,
+                scope,
+                ..Default::default()
+            },
+        )
+        .await,
     ))
 }
 
@@ -4405,6 +4414,128 @@ pub async fn rule_check_create_review_issue(
     .await
     .map_err(map_waiver_error)?;
     Ok((StatusCode::CREATED, Json(resp)))
+}
+
+fn map_governance_error(err: rule_check::governance::GovernanceError) -> ApiError {
+    match err {
+        rule_check::governance::GovernanceError::BadRequest(msg) => ApiError::bad_request(msg),
+        rule_check::governance::GovernanceError::NotFound(msg) => ApiError::not_found(msg),
+        rule_check::governance::GovernanceError::RevisionConflict { expected, actual } => {
+            ApiError::conflict(format!(
+                "规则包版本冲突：期望 revision={expected}，当前 revision={actual}"
+            ))
+            .with_detail(json!({ "expected_revision": expected, "actual_revision": actual }))
+        }
+        rule_check::governance::GovernanceError::Internal(e) => ApiError::from_domain(e),
+    }
+}
+
+/// `PUT /api/v1/rule-check/rule-pack` 请求体。
+#[derive(Debug, Deserialize)]
+pub struct RuleCheckSavePackReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    pub expected_revision: u64,
+    #[serde(default)]
+    pub overrides: std::collections::BTreeMap<String, rule_check::governance::RuleOverride>,
+    #[serde(default)]
+    pub actor: Option<String>,
+    #[serde(default)]
+    pub comment: String,
+}
+
+/// `POST /api/v1/rule-check/rule-pack/rollback` 请求体。
+#[derive(Debug, Deserialize)]
+pub struct RuleCheckRollbackPackReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    pub expected_revision: u64,
+    pub target_revision: u64,
+    #[serde(default)]
+    pub actor: Option<String>,
+    #[serde(default)]
+    pub comment: String,
+}
+
+/// GET /api/v1/rule-check/rule-pack — 读取当前项目生效的版本化规则包（无记录时返回 revision=0 默认包）。
+pub async fn rule_check_get_rule_pack(
+    State(state): State<AppState>,
+    Query(request): Query<ProjectReq>,
+) -> Result<Json<rule_check::governance::RulePackRecord>, ApiError> {
+    resolve_identity(&state, &request)?;
+    let pack = rule_check::governance::get_active_rule_pack(&state.identity.project)
+        .await
+        .map_err(ApiError::from_domain)?;
+    Ok(Json(pack))
+}
+
+/// GET /api/v1/rule-check/rule-pack/revisions — 分页列出当前项目规则包修订历史。
+pub async fn rule_check_list_rule_pack_revisions(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckListRunsReq>,
+) -> Result<Json<rule_check::governance::RulePackRevisionPage>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let page = rule_check::governance::list_rule_pack_revisions(
+        &state.identity.project,
+        request.limit.unwrap_or(rule_check::store::DEFAULT_PAGE_LIMIT),
+        request.offset.unwrap_or(0),
+    )
+    .await
+    .map_err(ApiError::from_domain)?;
+    Ok(Json(page))
+}
+
+/// PUT /api/v1/rule-check/rule-pack — 按 `expected_revision` CAS 保存项目级规则覆盖（受持久化闸保护）。
+pub async fn rule_check_save_rule_pack(
+    State(state): State<AppState>,
+    Json(request): Json<RuleCheckSavePackReq>,
+) -> Result<Json<rule_check::governance::RulePackRecord>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    ensure_rule_check_review_durable()?;
+    let actor = request
+        .actor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("deploy-dash")
+        .to_string();
+    let saved = rule_check::governance::save_rule_pack(rule_check::governance::SaveRulePackInput {
+        project: state.identity.project.clone(),
+        expected_revision: request.expected_revision,
+        overrides: request.overrides,
+        actor,
+        comment: request.comment,
+    })
+    .await
+    .map_err(map_governance_error)?;
+    Ok(Json(saved))
+}
+
+/// POST /api/v1/rule-check/rule-pack/rollback — 按 `expected_revision` CAS 回滚至指定修订（append-only）。
+pub async fn rule_check_rollback_rule_pack(
+    State(state): State<AppState>,
+    Json(request): Json<RuleCheckRollbackPackReq>,
+) -> Result<Json<rule_check::governance::RulePackRecord>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    ensure_rule_check_review_durable()?;
+    let actor = request
+        .actor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("deploy-dash")
+        .to_string();
+    let rolled =
+        rule_check::governance::rollback_rule_pack(rule_check::governance::RollbackRulePackInput {
+            project: state.identity.project.clone(),
+            expected_revision: request.expected_revision,
+            target_revision: request.target_revision,
+            actor,
+            comment: request.comment,
+        })
+        .await
+        .map_err(map_governance_error)?;
+    Ok(Json(rolled))
 }
 
 /// `GET /api/v1/spatial/surface-clearance` 的 query 串：身份三格 + 参数原文。

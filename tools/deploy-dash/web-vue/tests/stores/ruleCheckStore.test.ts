@@ -333,4 +333,81 @@ describe('useRuleCheckStore', () => {
       stopWatchers();
     }
   });
+
+  it('loadRulePack 等待 revisions 期间交错触发 saveRulePack 不会卡死 packLoading 或 packSaving', async () => {
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const fleet = useFleetStore();
+    fleet.agentInfo = { schema: 1, caps: ['rooms', 'rule_check'] };
+    const rc = useRuleCheckStore();
+
+    let resolveRevisions!: () => void;
+    const revGate = new Promise<void>((resolve) => { resolveRevisions = resolve; });
+    let revCalls = 0;
+
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.endsWith('/v1/rule-check/rule-pack') && method === 'GET') {
+        return okJson({
+          schema: 1,
+          pack: {
+            project: 'AMS',
+            revision: 1,
+            checksum: 'sha256:rev1',
+            active: true,
+            overrides: {},
+            actor: 'ops',
+            comment: 'init',
+            created_at: '2026-12-04T09:00:00Z'
+          }
+        });
+      }
+      if (url.endsWith('/v1/rule-check/rule-pack/revisions')) {
+        revCalls++;
+        if (revCalls === 1) {
+          await revGate;
+        }
+        return okJson({
+          schema: 1,
+          project: 'AMS',
+          total: 1,
+          limit: 50,
+          offset: 0,
+          items: []
+        });
+      }
+      if (url.endsWith('/v1/rule-check/rule-pack') && method === 'PUT') {
+        return okJson({
+          schema: 1,
+          pack: {
+            project: 'AMS',
+            revision: 2,
+            checksum: 'sha256:rev2',
+            active: true,
+            overrides: { 'layout-022': { threshold_mm: 250 } },
+            actor: 'ops',
+            comment: 'save',
+            created_at: '2026-12-04T10:00:00Z'
+          }
+        });
+      }
+      return okJson({}, 404);
+    });
+
+    const loadP = rc.loadRulePack();
+    await vi.waitFor(() => expect(rc.rulePack?.revision).toBe(1));
+    expect(rc.packLoading).toBe(true);
+
+    rc.setDraftOverride('layout-022', { threshold_mm: 250 });
+    const saved = await rc.saveRulePack('save');
+    expect(saved).toBe(true);
+    expect(rc.packSaving).toBe(false);
+    expect(rc.rulePack?.revision).toBe(2);
+
+    resolveRevisions();
+    await loadP;
+    expect(rc.packLoading).toBe(false);
+    expect(rc.packSaving).toBe(false);
+  });
 });

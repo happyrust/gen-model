@@ -254,6 +254,8 @@ pub(crate) struct Site {
     pub(crate) db_mock: Mutex<Option<crate::db_mock::MockDb>>,
     /// 模拟站点的元数据规则库状态，第一次用到时建。
     pub(crate) meta_rules_mock: Mutex<Option<crate::meta_rules::MockMetaRulesState>>,
+    /// 模拟站点的项目级规范校验规则包状态（#513 M2-3）。
+    pub(crate) rule_pack_mock: Mutex<Option<crate::rule_check::MockRulePackState>>,
 }
 
 impl Site {
@@ -281,6 +283,7 @@ impl Site {
             collab_mock: Mutex::new(crate::collab::MockState::default()),
             db_mock: Mutex::new(None),
             meta_rules_mock: Mutex::new(None),
+            rule_pack_mock: Mutex::new(None),
             root,
         }
     }

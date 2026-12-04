@@ -1,15 +1,19 @@
 //! `GET /v1/rule-check/overview`：只读汇聚当前站点的规范校验引擎目录（4 条后端目录接口）、
 //! `rule_check.toml` 外置规则配置发现与解析状态，以及后端/配置就绪度。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use deploy_dash_proto as proto;
 use proto::{
-    ErrorBody, RuleCheckCandidatePath, RuleCheckCatalogRow, RuleCheckConfigState, RuleCheckConfigSummary, RuleCheckEngineKind, RuleCheckEngineState, RuleCheckEngineStatus,
-    RuleCheckOverviewReply, RuleCheckRelation, RuleCheckRoomsConfigSummary, RuleCheckScopeNamingSummary, SvcName, error_code as code,
+    ErrorBody, RollbackRuleCheckPackRequest, RuleCheckCandidatePath, RuleCheckCatalogRow,
+    RuleCheckConfigState, RuleCheckConfigSummary, RuleCheckEngineKind, RuleCheckEngineState,
+    RuleCheckEngineStatus, RuleCheckOverviewReply, RuleCheckPackRecord,
+    RuleCheckPackReply, RuleCheckPackRevisionsReply, RuleCheckRelation,
+    RuleCheckRoomsConfigSummary, RuleCheckScopeNamingSummary, SaveRuleCheckPackRequest, SvcName,
+    error_code as code,
 };
 use serde::{Deserialize, Deserializer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -29,11 +33,112 @@ const MAX_RELAY_MSG_CHARS: usize = 300;
 pub fn method_allow(segs: &[&str]) -> Option<&'static str> {
     match segs {
         ["v1", "rule-check", "overview"] => Some("GET"),
+        ["v1", "rule-check", "rule-pack"] => Some("GET, PUT"),
+        ["v1", "rule-check", "rule-pack", "revisions"] => Some("GET"),
+        ["v1", "rule-check", "rule-pack", "rollback"] => Some("POST"),
         _ => None,
     }
 }
 
-pub(crate) async fn handle(_sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Response {
+/// 模拟站点内存态规则包状态（CAS + 回滚，供 mock 模式与单元测试验证）。
+#[derive(Debug, Default)]
+pub(crate) struct MockRulePackState {
+    revisions: Vec<RuleCheckPackRecord>,
+}
+
+impl MockRulePackState {
+    fn active_pack(&self) -> RuleCheckPackRecord {
+        self.revisions
+            .last()
+            .cloned()
+            .unwrap_or_else(|| RuleCheckPackRecord {
+                project: "MOCK".into(),
+                revision: 0,
+                checksum: "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+                active: true,
+                overrides: BTreeMap::new(),
+                actor: "builtin".into(),
+                comment: "builtin defaults".into(),
+                rollback_from_revision: None,
+                created_at: String::new(),
+            })
+    }
+
+    fn save(&mut self, req: SaveRuleCheckPackRequest) -> Result<RuleCheckPackRecord, (u16, String)> {
+        let cur = self.active_pack().revision;
+        if req.expected_revision != cur {
+            return Err((
+                409,
+                format!("规则包版本冲突：期望 revision={}，当前 revision={cur}", req.expected_revision),
+            ));
+        }
+        for (id, ov) in &req.overrides {
+            if let Some(th) = ov.threshold_mm
+                && (!th.is_finite() || !(0.0..=1_000_000.0).contains(&th))
+            {
+                return Err((400, format!("规则 {id} 阈值 {th} 非法")));
+            }
+        }
+        let next = cur + 1;
+        for r in &mut self.revisions {
+            r.active = false;
+        }
+        let rec = RuleCheckPackRecord {
+            project: "MOCK".into(),
+            revision: next,
+            checksum: format!("sha256:mockrev{next:057}"),
+            active: true,
+            overrides: req.overrides,
+            actor: req.actor.unwrap_or_else(|| "deploy-dash".into()),
+            comment: req.comment,
+            rollback_from_revision: None,
+            created_at: timefmt::now_iso(),
+        };
+        self.revisions.push(rec.clone());
+        Ok(rec)
+    }
+
+    fn rollback(&mut self, req: RollbackRuleCheckPackRequest) -> Result<RuleCheckPackRecord, (u16, String)> {
+        let cur = self.active_pack().revision;
+        if req.expected_revision != cur {
+            return Err((
+                409,
+                format!("规则包版本冲突：期望 revision={}，当前 revision={cur}", req.expected_revision),
+            ));
+        }
+        let overrides = if req.target_revision == 0 {
+            BTreeMap::new()
+        } else {
+            let Some(found) = self.revisions.iter().find(|r| r.revision == req.target_revision) else {
+                return Err((404, format!("不存在修订 revision={}", req.target_revision)));
+            };
+            found.overrides.clone()
+        };
+        let next = cur + 1;
+        for r in &mut self.revisions {
+            r.active = false;
+        }
+        let rec = RuleCheckPackRecord {
+            project: "MOCK".into(),
+            revision: next,
+            checksum: format!("sha256:mockrev{next:057}"),
+            active: true,
+            overrides,
+            actor: req.actor.unwrap_or_else(|| "deploy-dash".into()),
+            comment: if req.comment.trim().is_empty() {
+                format!("rollback to revision {}", req.target_revision)
+            } else {
+                req.comment
+            },
+            rollback_from_revision: Some(req.target_revision),
+            created_at: timefmt::now_iso(),
+        };
+        self.revisions.push(rec.clone());
+        Ok(rec)
+    }
+}
+
+pub(crate) async fn handle(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Response {
     let segs: Vec<&str> = req.path.trim_end_matches('/').split('/').filter(|s| !s.is_empty()).collect();
     match (req.method.as_str(), segs.as_slice()) {
         ("GET", ["v1", "rule-check", "overview"]) => {
@@ -43,11 +148,286 @@ pub(crate) async fn handle(_sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -
                 json(200, &real_overview(site).await)
             }
         }
+        ("GET", ["v1", "rule-check", "rule-pack"]) => handle_get_rule_pack(site).await,
+        ("PUT", ["v1", "rule-check", "rule-pack"]) => handle_save_rule_pack(sh, site, req).await,
+        ("GET", ["v1", "rule-check", "rule-pack", "revisions"]) => handle_list_revisions(site, req).await,
+        ("POST", ["v1", "rule-check", "rule-pack", "rollback"]) => handle_rollback_rule_pack(sh, site, req).await,
         (_, s) => match method_allow(s) {
             Some(allow) => err(405, code::METHOD_NOT_ALLOWED, format!("这个端点只认 {allow}")).with_header("Allow", allow),
             None => err(404, code::NOT_FOUND, "没有这个端点"),
         },
     }
+}
+
+fn actor_from_request(req: &Request) -> String {
+    let cleaned = crate::audit::clean_client(req.header(proto::HEADER_CLIENT));
+    if cleaned.is_empty() {
+        "deploy-dash".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn response_result_code(resp: &Response) -> String {
+    if (200..=299).contains(&resp.status) {
+        "ok".to_string()
+    } else {
+        format!("http_{}", resp.status)
+    }
+}
+
+async fn resolve_ready_backend_port(site: &Arc<Site>) -> Result<u16, Response> {
+    let root = site.root().to_path_buf();
+    let stack_snap = site.stack();
+    let snap_for_block = stack_snap.clone();
+    let target = tokio::task::spawn_blocking(move || {
+        let stack_toml_path = site_paths::stack_toml(&root);
+        let stack_tbl = stackcfg::read_toml_file(&stack_toml_path);
+        resolve_backend_target_from_toml(stack_tbl.as_ref(), snap_for_block.as_ref())
+    })
+    .await
+    .unwrap_or_else(|_| resolve_backend_target_from_snapshot(stack_snap.as_ref(), "读取站点配置异常"));
+    match target {
+        BackendProbeTarget::Ready { port } => Ok(port),
+        BackendProbeTarget::Disabled { reason } => Err(err(503, "backend_disabled", reason)),
+        BackendProbeTarget::Offline { reason, .. } => Err(err(503, "backend_offline", reason)),
+    }
+}
+
+async fn handle_get_rule_pack(site: &Arc<Site>) -> Response {
+    if site.mock {
+        let mut guard = site.rule_pack_mock.lock().unwrap();
+        let st = guard.get_or_insert_with(MockRulePackState::default);
+        return json(
+            200,
+            &RuleCheckPackReply {
+                schema: proto::SCHEMA,
+                agent_version: AGENT_VERSION.into(),
+                at: timefmt::now_iso(),
+                pack: st.active_pack(),
+            },
+        );
+    }
+    let port = match resolve_ready_backend_port(site).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    match fetch_backend_request(port, "GET", "/api/v1/rule-check/rule-pack", None).await {
+        Ok((200..=299, body)) => match serde_json::from_slice::<RuleCheckPackRecord>(&body) {
+            Ok(pack) => json(
+                200,
+                &RuleCheckPackReply {
+                    schema: proto::SCHEMA,
+                    agent_version: AGENT_VERSION.into(),
+                    at: timefmt::now_iso(),
+                    pack,
+                },
+            ),
+            Err(e) => err(502, "bad_backend_json", format!("规则包 JSON 解析失败：{e}")),
+        },
+        Ok((status, body)) => {
+            let msg = extract_backend_error(&body).unwrap_or_else(|| format!("后端返回 HTTP {status}"));
+            err(status, "backend_error", msg)
+        }
+        Err(FetchFailure::Offline(msg)) => err(503, "backend_offline", msg),
+        Err(FetchFailure::Error { status, message }) => err(status.unwrap_or(502), "backend_error", message),
+    }
+}
+
+async fn handle_list_revisions(site: &Arc<Site>, req: &Request) -> Response {
+    let limit = req
+        .query("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|n| n.clamp(1, 500))
+        .unwrap_or(50);
+    let offset = req
+        .query("offset")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if site.mock {
+        let mut guard = site.rule_pack_mock.lock().unwrap();
+        let st = guard.get_or_insert_with(MockRulePackState::default);
+        let mut all = st.revisions.clone();
+        all.reverse();
+        let total = all.len();
+        let items: Vec<RuleCheckPackRecord> = all.into_iter().skip(offset).take(limit).collect();
+        return json(
+            200,
+            &RuleCheckPackRevisionsReply {
+                schema: proto::SCHEMA,
+                agent_version: AGENT_VERSION.into(),
+                at: timefmt::now_iso(),
+                project: "MOCK".into(),
+                total,
+                limit,
+                offset,
+                items,
+            },
+        );
+    }
+    let port = match resolve_ready_backend_port(site).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    #[derive(Deserialize)]
+    struct BackendRevPage {
+        #[serde(default)]
+        project: String,
+        #[serde(default)]
+        total: usize,
+        #[serde(default)]
+        limit: usize,
+        #[serde(default)]
+        offset: usize,
+        #[serde(default)]
+        items: Vec<RuleCheckPackRecord>,
+    }
+    let path = format!("/api/v1/rule-check/rule-pack/revisions?limit={limit}&offset={offset}");
+    match fetch_backend_request(port, "GET", &path, None).await {
+        Ok((200..=299, body)) => match serde_json::from_slice::<BackendRevPage>(&body) {
+            Ok(page) => json(
+                200,
+                &RuleCheckPackRevisionsReply {
+                    schema: proto::SCHEMA,
+                    agent_version: AGENT_VERSION.into(),
+                    at: timefmt::now_iso(),
+                    project: page.project,
+                    total: page.total,
+                    limit: page.limit,
+                    offset: page.offset,
+                    items: page.items,
+                },
+            ),
+            Err(e) => err(502, "bad_backend_json", format!("修订历史 JSON 解析失败：{e}")),
+        },
+        Ok((status, body)) => {
+            let msg = extract_backend_error(&body).unwrap_or_else(|| format!("后端返回 HTTP {status}"));
+            err(status, "backend_error", msg)
+        }
+        Err(FetchFailure::Offline(msg)) => err(503, "backend_offline", msg),
+        Err(FetchFailure::Error { status, message }) => err(status.unwrap_or(502), "backend_error", message),
+    }
+}
+
+async fn handle_save_rule_pack(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Response {
+    if site.read_only {
+        return err(501, code::NOT_SUPPORTED, "只读站点禁止修改项目规则包");
+    }
+    let mut payload: SaveRuleCheckPackRequest = match serde_json::from_slice(&req.body) {
+        Ok(p) => p,
+        Err(e) => return err(400, code::BAD_REQUEST, format!("请求 JSON 不合法：{e}")),
+    };
+    // 操作人身份由已鉴权代理请求头派生，忽略客户端 JSON 自报 actor（P1-6）
+    payload.actor = Some(actor_from_request(req));
+    let args = serde_json::json!({
+        "expected_revision": payload.expected_revision,
+        "overrides_count": payload.overrides.len(),
+    });
+    let resp = if site.mock {
+        let mut guard = site.rule_pack_mock.lock().unwrap();
+        let st = guard.get_or_insert_with(MockRulePackState::default);
+        match st.save(payload) {
+            Ok(pack) => json(
+                200,
+                &RuleCheckPackReply {
+                    schema: proto::SCHEMA,
+                    agent_version: AGENT_VERSION.into(),
+                    at: timefmt::now_iso(),
+                    pack,
+                },
+            ),
+            Err((status, msg)) => err(status, if status == 409 { "conflict" } else { code::BAD_REQUEST }, msg),
+        }
+    } else {
+        match resolve_ready_backend_port(site).await {
+            Err(r) => r,
+            Ok(port) => {
+                let body = serde_json::to_vec(&payload).unwrap_or_default();
+                match fetch_backend_request(port, "PUT", "/api/v1/rule-check/rule-pack", Some(&body)).await {
+                    Ok((200..=299, resp_body)) => match serde_json::from_slice::<RuleCheckPackRecord>(&resp_body) {
+                        Ok(pack) => json(
+                            200,
+                            &RuleCheckPackReply {
+                                schema: proto::SCHEMA,
+                                agent_version: AGENT_VERSION.into(),
+                                at: timefmt::now_iso(),
+                                pack,
+                            },
+                        ),
+                        Err(e) => err(502, "bad_backend_json", format!("保存应答 JSON 解析失败：{e}")),
+                    },
+                    Ok((status, resp_body)) => {
+                        let msg = extract_backend_error(&resp_body).unwrap_or_else(|| format!("后端返回 HTTP {status}"));
+                        err(status, if status == 409 { "conflict" } else { "backend_error" }, msg)
+                    }
+                    Err(FetchFailure::Offline(msg)) => err(503, "backend_offline", msg),
+                    Err(FetchFailure::Error { status, message }) => err(status.unwrap_or(502), "backend_error", message),
+                }
+            }
+        }
+    };
+    sh.audit(req, "rule_check.pack.save", args, None, None, &response_result_code(&resp));
+    resp
+}
+
+async fn handle_rollback_rule_pack(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Response {
+    if site.read_only {
+        return err(501, code::NOT_SUPPORTED, "只读站点禁止回滚项目规则包");
+    }
+    let mut payload: RollbackRuleCheckPackRequest = match serde_json::from_slice(&req.body) {
+        Ok(p) => p,
+        Err(e) => return err(400, code::BAD_REQUEST, format!("请求 JSON 不合法：{e}")),
+    };
+    payload.actor = Some(actor_from_request(req));
+    let args = serde_json::json!({
+        "expected_revision": payload.expected_revision,
+        "target_revision": payload.target_revision,
+    });
+    let resp = if site.mock {
+        let mut guard = site.rule_pack_mock.lock().unwrap();
+        let st = guard.get_or_insert_with(MockRulePackState::default);
+        match st.rollback(payload) {
+            Ok(pack) => json(
+                200,
+                &RuleCheckPackReply {
+                    schema: proto::SCHEMA,
+                    agent_version: AGENT_VERSION.into(),
+                    at: timefmt::now_iso(),
+                    pack,
+                },
+            ),
+            Err((status, msg)) => err(status, if status == 409 { "conflict" } else { "not_found" }, msg),
+        }
+    } else {
+        match resolve_ready_backend_port(site).await {
+            Err(r) => r,
+            Ok(port) => {
+                let body = serde_json::to_vec(&payload).unwrap_or_default();
+                match fetch_backend_request(port, "POST", "/api/v1/rule-check/rule-pack/rollback", Some(&body)).await {
+                    Ok((200..=299, resp_body)) => match serde_json::from_slice::<RuleCheckPackRecord>(&resp_body) {
+                        Ok(pack) => json(
+                            200,
+                            &RuleCheckPackReply {
+                                schema: proto::SCHEMA,
+                                agent_version: AGENT_VERSION.into(),
+                                at: timefmt::now_iso(),
+                                pack,
+                            },
+                        ),
+                        Err(e) => err(502, "bad_backend_json", format!("回滚应答 JSON 解析失败：{e}")),
+                    },
+                    Ok((status, resp_body)) => {
+                        let msg = extract_backend_error(&resp_body).unwrap_or_else(|| format!("后端返回 HTTP {status}"));
+                        err(status, if status == 409 { "conflict" } else { "backend_error" }, msg)
+                    }
+                    Err(FetchFailure::Offline(msg)) => err(503, "backend_offline", msg),
+                    Err(FetchFailure::Error { status, message }) => err(status.unwrap_or(502), "backend_error", message),
+                }
+            }
+        }
+    };
+    sh.audit(req, "rule_check.pack.rollback", args, None, None, &response_result_code(&resp));
+    resp
 }
 
 fn json<T: serde::Serialize>(status: u16, value: &T) -> Response {
@@ -756,14 +1136,37 @@ fn extract_backend_error(body: &[u8]) -> Option<String> {
 }
 
 async fn fetch_backend_json(port: u16, path: &str) -> Result<(u16, Vec<u8>), FetchFailure> {
+    fetch_backend_request(port, "GET", path, None).await
+}
+
+async fn fetch_backend_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> Result<(u16, Vec<u8>), FetchFailure> {
     let addr = format!("127.0.0.1:{port}");
     let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(&addr))
         .await
         .map_err(|_| FetchFailure::Offline(format!("连接后端 {addr} 超时")))?
         .map_err(|e| FetchFailure::Offline(format!("后端未运行或无法连接 ({addr})：{}", sanitize_relay_text(&e.to_string()))))?;
 
-    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n");
-    tokio::time::timeout(WRITE_TIMEOUT, stream.write_all(req.as_bytes()))
+    let mut req_bytes = Vec::with_capacity(256 + body.map_or(0, <[u8]>::len));
+    if let Some(payload) = body {
+        req_bytes.extend_from_slice(
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            )
+            .as_bytes(),
+        );
+        req_bytes.extend_from_slice(payload);
+    } else {
+        req_bytes.extend_from_slice(
+            format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n").as_bytes(),
+        );
+    }
+    tokio::time::timeout(WRITE_TIMEOUT, stream.write_all(&req_bytes))
         .await
         .map_err(|_| FetchFailure::Error { status: None, message: "向后端发送请求超时".into() })?
         .map_err(|e| FetchFailure::Error { status: None, message: format!("向后端发送请求失败：{}", sanitize_relay_text(&e.to_string())) })?;

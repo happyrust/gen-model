@@ -1076,6 +1076,8 @@ mod tests {
             summary: CheckRunSummary::default(),
             warnings: Vec::new(),
             error: None,
+            rule_pack_revision: 0,
+            rule_pack_checksum: None,
             created_at: "2026-12-04T09:00:00Z".to_string(),
             started_at: Some("2026-12-04T09:00:01Z".to_string()),
             finished_at: Some("2026-12-04T09:00:02Z".to_string()),

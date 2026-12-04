@@ -26136,9 +26136,33 @@ var useRuleCheckStore = defineStore("ruleCheck", () => {
 	const selectedDiscipline = ref("all");
 	const keyword = ref("");
 	const onlyPrecise = ref(false);
+	const rulePack = shallowRef(null);
+	const rulePackRevisions = shallowRef([]);
+	const draftOverrides = ref({});
+	const editMode = ref(false);
+	const packLoading = ref(false);
+	const packSaving = ref(false);
+	const packErr = ref("");
+	const packMsg = ref("");
 	let reads = 0;
+	let packStateGen = 0;
+	let packLoadGen = 0;
+	let packSaveGen = 0;
 	let lastLoadedAt = 0;
 	let lastLoadedKey = "";
+	function overridesEqual(a, b) {
+		const normEn = (v) => v === false ? false : void 0;
+		const normNote = (v) => v && v.trim() ? v.trim() : void 0;
+		return normEn(a?.enabled) === normEn(b?.enabled) && (a?.threshold_mm ?? void 0) === (b?.threshold_mm ?? void 0) && (a?.severity ?? void 0) === (b?.severity ?? void 0) && normNote(a?.note) === normNote(b?.note);
+	}
+	const dirtyCount = computed$2(() => {
+		const base = rulePack.value?.overrides ?? {};
+		const draft = draftOverrides.value;
+		const keys = new Set([...Object.keys(base), ...Object.keys(draft)]);
+		let changed = 0;
+		for (const k of keys) if (!overridesEqual(base[k], draft[k])) changed++;
+		return changed;
+	});
 	const supported = computed$2(() => {
 		const info = fleet.agentInfo;
 		return !(info && Array.isArray(info.caps) && !info.caps.includes("rule_check"));
@@ -26262,12 +26286,163 @@ var useRuleCheckStore = defineStore("ruleCheck", () => {
 	}
 	function resetForTarget() {
 		reads++;
+		packStateGen++;
+		packLoadGen++;
+		packSaveGen++;
 		lastLoadedAt = 0;
 		lastLoadedKey = "";
 		overview.value = null;
 		loading.value = false;
 		err.value = "";
+		rulePack.value = null;
+		rulePackRevisions.value = [];
+		draftOverrides.value = {};
+		editMode.value = false;
+		packLoading.value = false;
+		packSaving.value = false;
+		packErr.value = "";
+		packMsg.value = "";
 		resetFilters();
+	}
+	function cloneOverrides(src) {
+		const out = {};
+		if (!src) return out;
+		for (const [k, v] of Object.entries(src)) if (v && typeof v === "object") out[k] = { ...v };
+		return out;
+	}
+	function setDraftOverride(ruleId, patch) {
+		const next = {
+			...draftOverrides.value[ruleId] ?? {},
+			...patch
+		};
+		if (next.enabled === true) delete next.enabled;
+		if (next.threshold_mm === void 0 || Number.isNaN(next.threshold_mm)) delete next.threshold_mm;
+		if (!next.severity) delete next.severity;
+		if (!next.note || !next.note.trim()) delete next.note;
+		const updated = { ...draftOverrides.value };
+		if (Object.keys(next).length === 0) delete updated[ruleId];
+		else updated[ruleId] = next;
+		draftOverrides.value = updated;
+		packMsg.value = "";
+	}
+	function resetDraft() {
+		draftOverrides.value = cloneOverrides(rulePack.value?.overrides);
+		packErr.value = "";
+		packMsg.value = "";
+	}
+	async function loadRevisionsOnly(stateGen) {
+		try {
+			const revRes = await api$1("/v1/rule-check/rule-pack/revisions");
+			if (stateGen !== packStateGen) return;
+			if (revRes && revRes.schema === 1 && Array.isArray(revRes.items)) rulePackRevisions.value = revRes.items;
+		} catch {}
+	}
+	async function loadRulePack() {
+		if (!supported.value) return;
+		const stateGen = ++packStateGen;
+		const loadGen = ++packLoadGen;
+		packLoading.value = true;
+		packErr.value = "";
+		try {
+			const packRes = await api$1("/v1/rule-check/rule-pack");
+			if (stateGen !== packStateGen) return;
+			if (!packRes || packRes.schema !== 1 || !packRes.pack) {
+				packErr.value = "当前代理或后端版本暂不支持项目规则包治理接口";
+				return;
+			}
+			rulePack.value = packRes.pack;
+			draftOverrides.value = cloneOverrides(packRes.pack.overrides);
+			await loadRevisionsOnly(stateGen);
+		} catch (e) {
+			if (isStale(e) || stateGen !== packStateGen) return;
+			const fail = e || {};
+			if (fail.status === 401) return;
+			packErr.value = fail.status === 404 ? "当前代理或后端版本暂不支持项目规则包治理接口" : errWhy(fail, fleet.activeBase, fleet.pageHost);
+		} finally {
+			if (loadGen === packLoadGen) packLoading.value = false;
+		}
+	}
+	async function saveRulePack(comment = "") {
+		if (packSaving.value) return false;
+		if (!rulePack.value) {
+			packErr.value = "尚未加载当前规则包版本，请先重新拉取";
+			return false;
+		}
+		const stateGen = ++packStateGen;
+		const saveGen = ++packSaveGen;
+		const expected_revision = rulePack.value.revision;
+		packSaving.value = true;
+		packErr.value = "";
+		packMsg.value = "";
+		try {
+			const res = await api$1("/v1/rule-check/rule-pack", {
+				method: "PUT",
+				body: JSON.stringify({
+					expected_revision,
+					overrides: draftOverrides.value,
+					comment: comment.trim()
+				})
+			});
+			if (stateGen !== packStateGen) return false;
+			if (!res || res.schema !== 1 || !res.pack) {
+				packErr.value = "保存规则包返回格式无效";
+				return false;
+			}
+			rulePack.value = res.pack;
+			draftOverrides.value = cloneOverrides(res.pack.overrides);
+			packMsg.value = `已保存规则包 rev.${res.pack.revision}`;
+			loadRevisionsOnly(stateGen);
+			return true;
+		} catch (e) {
+			if (isStale(e) || stateGen !== packStateGen) return false;
+			const fail = e || {};
+			if (fail.status === 401) return false;
+			packErr.value = fail.status === 409 ? "规则包已被他人更新（CAS 版本冲突），请重新加载后重试" : errWhy(fail, fleet.activeBase, fleet.pageHost);
+			return false;
+		} finally {
+			if (saveGen === packSaveGen) packSaving.value = false;
+		}
+	}
+	async function rollbackRulePack(targetRevision, comment = "") {
+		if (packSaving.value) return false;
+		if (!rulePack.value) {
+			packErr.value = "尚未加载当前规则包版本，请先重新拉取";
+			return false;
+		}
+		const stateGen = ++packStateGen;
+		const saveGen = ++packSaveGen;
+		const expected_revision = rulePack.value.revision;
+		packSaving.value = true;
+		packErr.value = "";
+		packMsg.value = "";
+		try {
+			const res = await api$1("/v1/rule-check/rule-pack/rollback", {
+				method: "POST",
+				body: JSON.stringify({
+					expected_revision,
+					target_revision: targetRevision,
+					comment: comment.trim()
+				})
+			});
+			if (stateGen !== packStateGen) return false;
+			if (!res || res.schema !== 1 || !res.pack) {
+				packErr.value = "回滚规则包返回格式无效";
+				return false;
+			}
+			rulePack.value = res.pack;
+			draftOverrides.value = cloneOverrides(res.pack.overrides);
+			packMsg.value = `已回滚至 rev.${targetRevision}（生成新修订 rev.${res.pack.revision}）`;
+			loadRevisionsOnly(stateGen);
+			return true;
+		} catch (e) {
+			if (isStale(e) || stateGen !== packStateGen) return false;
+			const fail = e || {};
+			if (fail.status === 401) return false;
+			packErr.value = fail.status === 409 ? "规则包已被他人更新（CAS 版本冲突），请重新加载后重试" : errWhy(fail, fleet.activeBase, fleet.pageHost);
+			return false;
+		} finally {
+			if (saveGen === packSaveGen) packSaving.value = false;
+		}
 	}
 	return {
 		overview,
@@ -26284,7 +26459,21 @@ var useRuleCheckStore = defineStore("ruleCheck", () => {
 		keyword,
 		onlyPrecise,
 		readiness,
+		rulePack,
+		rulePackRevisions,
+		draftOverrides,
+		editMode,
+		dirtyCount,
+		packLoading,
+		packSaving,
+		packErr,
+		packMsg,
 		loadOverview,
+		loadRulePack,
+		setDraftOverride,
+		resetDraft,
+		saveRulePack,
+		rollbackRulePack,
 		enter,
 		refresh,
 		resetFilters,
@@ -58977,53 +59166,214 @@ var _hoisted_37 = {
 	key: 1,
 	class: "cell-muted"
 };
-var _hoisted_38 = { class: "rc-filters" };
-var _hoisted_39 = {
+var _hoisted_38 = {
+	key: 6,
+	id: "rc-governance-panel",
+	class: "rc-config",
+	"aria-label": "项目规则包治理"
+};
+var _hoisted_39 = { class: "rc-config-head" };
+var _hoisted_40 = {
+	key: 0,
+	id: "rc-pack-rev-badge",
+	class: "st-pill ok"
+};
+var _hoisted_41 = {
+	key: 1,
+	id: "rc-pack-dirty-badge",
+	class: "st-pill warn"
+};
+var _hoisted_42 = { class: "card-tools" };
+var _hoisted_43 = ["disabled"];
+var _hoisted_44 = ["disabled"];
+var _hoisted_45 = {
+	key: 0,
+	id: "rc-pack-err",
+	class: "db-banner bad",
+	role: "status"
+};
+var _hoisted_46 = {
+	key: 1,
+	id: "rc-pack-msg",
+	class: "db-banner ok",
+	role: "status"
+};
+var _hoisted_47 = {
+	key: 2,
+	class: "rc-config-grid"
+};
+var _hoisted_48 = { class: "rc-config-box" };
+var _hoisted_49 = { class: "card-note cell-mono" };
+var _hoisted_50 = { class: "rc-filters" };
+var _hoisted_51 = ["value"];
+var _hoisted_52 = ["disabled"];
+var _hoisted_53 = ["disabled"];
+var _hoisted_54 = { class: "rc-config-box" };
+var _hoisted_55 = {
+	key: 0,
+	id: "rc-pack-revisions-list",
+	class: "rc-cand-list"
+};
+var _hoisted_56 = { class: "cell-mono" };
+var _hoisted_57 = [
+	"id",
+	"disabled",
+	"onClick"
+];
+var _hoisted_58 = {
+	key: 1,
+	class: "cell-muted"
+};
+var _hoisted_59 = { class: "rc-filters" };
+var _hoisted_60 = {
 	class: "seg-tabs",
 	role: "group",
 	"aria-label": "按引擎筛选"
 };
-var _hoisted_40 = ["aria-pressed"];
-var _hoisted_41 = [
+var _hoisted_61 = ["aria-pressed"];
+var _hoisted_62 = [
 	"id",
 	"aria-pressed",
 	"onClick"
 ];
-var _hoisted_42 = ["value"];
-var _hoisted_43 = ["value"];
-var _hoisted_44 = { class: "search-wrap rc-search" };
-var _hoisted_45 = ["value"];
-var _hoisted_46 = { class: "rc-toggle" };
-var _hoisted_47 = ["checked"];
-var _hoisted_48 = {
+var _hoisted_63 = ["value"];
+var _hoisted_64 = ["value"];
+var _hoisted_65 = { class: "search-wrap rc-search" };
+var _hoisted_66 = ["value"];
+var _hoisted_67 = { class: "rc-toggle" };
+var _hoisted_68 = ["checked"];
+var _hoisted_69 = {
 	id: "rc-count-text",
 	class: "card-note"
 };
-var _hoisted_49 = { class: "table-scroll tall rc-table-wrap" };
-var _hoisted_50 = { class: "data-table" };
-var _hoisted_51 = { id: "rc-rules-tbody" };
-var _hoisted_52 = { key: 0 };
-var _hoisted_53 = { key: 1 };
-var _hoisted_54 = {
-	colspan: "8",
-	class: "empty-cell"
-};
-var _hoisted_55 = { class: "st-pill off" };
-var _hoisted_56 = { class: "cell-mono" };
-var _hoisted_57 = { class: "cell-mono" };
-var _hoisted_58 = { class: "cell-mono" };
-var _hoisted_59 = { class: "rc-tags" };
-var _hoisted_60 = {
+var _hoisted_70 = { class: "table-scroll tall rc-table-wrap" };
+var _hoisted_71 = { class: "data-table" };
+var _hoisted_72 = { key: 0 };
+var _hoisted_73 = { id: "rc-rules-tbody" };
+var _hoisted_74 = { key: 0 };
+var _hoisted_75 = ["colspan"];
+var _hoisted_76 = { key: 1 };
+var _hoisted_77 = ["colspan"];
+var _hoisted_78 = { class: "st-pill off" };
+var _hoisted_79 = { class: "cell-mono" };
+var _hoisted_80 = { class: "cell-mono" };
+var _hoisted_81 = { class: "cell-mono" };
+var _hoisted_82 = { class: "rc-tags" };
+var _hoisted_83 = {
 	key: 0,
 	class: "st-pill ok"
 };
-var _hoisted_61 = ["data-tip"];
+var _hoisted_84 = ["data-tip"];
+var _hoisted_85 = { key: 0 };
+var _hoisted_86 = { class: "rc-tags" };
+var _hoisted_87 = { class: "rc-toggle" };
+var _hoisted_88 = [
+	"id",
+	"checked",
+	"onChange"
+];
+var _hoisted_89 = [
+	"id",
+	"value",
+	"aria-invalid",
+	"onInput"
+];
+var _hoisted_90 = ["id"];
+var _hoisted_91 = [
+	"id",
+	"value",
+	"onChange"
+];
+var MAX_THRESHOLD_MM = 1e6;
 // src/views/rule-check/RuleCheckView.vue
 var RuleCheckView_default = defineComponent({
 	__name: "RuleCheckView",
 	setup(__props) {
 		const ui = useUiStore();
 		const rc = useRuleCheckStore();
+		const packComment = ref("");
+		const rawThresholdInputs = ref({});
+		const thresholdErrors = ref({});
+		const NON_SCALAR_SPATIAL_RULES = new Set([
+			"hyd-004-2",
+			"hvac-007",
+			"elec-b35"
+		]);
+		const hasThresholdErrors = computed$2(() => Object.keys(thresholdErrors.value).length > 0);
+		const showGovernancePanel = computed$2(() => rc.supported && Boolean(rc.overview?.backend_enabled && rc.overview?.backend_reachable));
+		const showGovernanceColumn = computed$2(() => rc.editMode && Boolean(rc.rulePack));
+		function clearThresholdInputState() {
+			rawThresholdInputs.value = {};
+			thresholdErrors.value = {};
+		}
+		watch(() => rc.rulePack, () => {
+			clearThresholdInputState();
+		});
+		function supportsThresholdOverride(r) {
+			return r.engine === "spatial" && !NON_SCALAR_SPATIAL_RULES.has(r.id);
+		}
+		async function toggleGovernanceEditor() {
+			if (!rc.editMode) {
+				rc.editMode = true;
+				if (!rc.rulePack) await rc.loadRulePack();
+			} else rc.editMode = false;
+		}
+		async function onSaveRulePack() {
+			if (hasThresholdErrors.value) return;
+			if (await rc.saveRulePack(packComment.value)) {
+				packComment.value = "";
+				clearThresholdInputState();
+			}
+		}
+		async function onReloadRulePack() {
+			clearThresholdInputState();
+			await rc.loadRulePack();
+		}
+		function onResetDraft() {
+			rc.resetDraft();
+			clearThresholdInputState();
+		}
+		function isRuleEnabled(ruleId) {
+			return rc.draftOverrides[ruleId]?.enabled !== false;
+		}
+		function overrideThresholdValue(ruleId) {
+			if (ruleId in rawThresholdInputs.value) return rawThresholdInputs.value[ruleId];
+			const th = rc.draftOverrides[ruleId]?.threshold_mm;
+			return th == null ? "" : String(th);
+		}
+		function overrideSeverityValue(ruleId) {
+			return rc.draftOverrides[ruleId]?.severity ?? "";
+		}
+		function onThresholdInput(ruleId, raw) {
+			const nextRaw = {
+				...rawThresholdInputs.value,
+				[ruleId]: raw
+			};
+			const nextErr = { ...thresholdErrors.value };
+			const trimmed = raw.trim();
+			if (!trimmed) {
+				delete nextRaw[ruleId];
+				delete nextErr[ruleId];
+				rawThresholdInputs.value = nextRaw;
+				thresholdErrors.value = nextErr;
+				rc.setDraftOverride(ruleId, { threshold_mm: void 0 });
+				return;
+			}
+			const num = Number(trimmed);
+			if (!Number.isFinite(num) || num < 0 || num > MAX_THRESHOLD_MM) {
+				nextErr[ruleId] = `阈值需在 0..${MAX_THRESHOLD_MM} mm`;
+				rawThresholdInputs.value = nextRaw;
+				thresholdErrors.value = nextErr;
+				return;
+			}
+			delete nextErr[ruleId];
+			rawThresholdInputs.value = nextRaw;
+			thresholdErrors.value = nextErr;
+			rc.setDraftOverride(ruleId, { threshold_mm: num });
+		}
+		function onSeverityChange(ruleId, raw) {
+			rc.setDraftOverride(ruleId, { severity: raw || void 0 });
+		}
 		const cfgBadge = computed$2(() => rc.config ? configStateBadge(rc.config.state, rc.config.backend_supports_config) : {
 			tone: "off",
 			label: "未检测"
@@ -59083,7 +59433,7 @@ var RuleCheckView_default = defineComponent({
 				"aria-label": "规范规则"
 			}, [
 				createBaseVNode("div", _hoisted_1$1, [createBaseVNode("div", _hoisted_2$1, [
-					_cache[5] || (_cache[5] = createBaseVNode("h2", { class: "card-title" }, "规范校验规则", -1)),
+					_cache[10] || (_cache[10] = createBaseVNode("h2", { class: "card-title" }, "规范校验规则", -1)),
 					createBaseVNode("span", {
 						id: "rc-view-badge",
 						class: normalizeClass(["st-pill", unref(rc).readiness.tone])
@@ -59108,25 +59458,25 @@ var RuleCheckView_default = defineComponent({
 						name: "alert",
 						cls: "sm"
 					}),
-					_cache[6] || (_cache[6] = createTextVNode("当前代理版本暂不支持规范校验目录接口，请升级 ", -1)),
-					_cache[7] || (_cache[7] = createBaseVNode("code", null, "deploy-agent", -1)),
-					_cache[8] || (_cache[8] = createTextVNode(" 后刷新查看。 ", -1))
+					_cache[11] || (_cache[11] = createTextVNode("当前代理版本暂不支持规范校验目录接口，请升级 ", -1)),
+					_cache[12] || (_cache[12] = createBaseVNode("code", null, "deploy-agent", -1)),
+					_cache[13] || (_cache[13] = createTextVNode(" 后刷新查看。 ", -1))
 				])) : unref(rc).overview && !unref(rc).overview.backend_enabled ? (openBlock(), createElementBlock("div", _hoisted_10, [
 					createVNode(AppIcon_default, {
 						name: "alert",
 						cls: "sm"
 					}),
-					_cache[9] || (_cache[9] = createTextVNode("当前站点后端服务未配置或已禁用，规则目录不可用；", -1)),
-					_cache[10] || (_cache[10] = createBaseVNode("code", null, "rule_check.toml", -1)),
-					_cache[11] || (_cache[11] = createTextVNode(" 本地配置检测结果如下。 ", -1))
+					_cache[14] || (_cache[14] = createTextVNode("当前站点后端服务未配置或已禁用，规则目录不可用；", -1)),
+					_cache[15] || (_cache[15] = createBaseVNode("code", null, "rule_check.toml", -1)),
+					_cache[16] || (_cache[16] = createTextVNode(" 本地配置检测结果如下。 ", -1))
 				])) : unref(rc).overview && !unref(rc).overview.backend_reachable ? (openBlock(), createElementBlock("div", _hoisted_11, [
 					createVNode(AppIcon_default, {
 						name: "alert",
 						cls: "sm"
 					}),
-					_cache[12] || (_cache[12] = createTextVNode("当前站点后端未运行或不可达，规则目录暂不可用；", -1)),
-					_cache[13] || (_cache[13] = createBaseVNode("code", null, "rule_check.toml", -1)),
-					_cache[14] || (_cache[14] = createTextVNode(" 本地配置检测结果如下。 ", -1))
+					_cache[17] || (_cache[17] = createTextVNode("当前站点后端未运行或不可达，规则目录暂不可用；", -1)),
+					_cache[18] || (_cache[18] = createBaseVNode("code", null, "rule_check.toml", -1)),
+					_cache[19] || (_cache[19] = createTextVNode(" 本地配置检测结果如下。 ", -1))
 				])) : createCommentVNode("", true),
 				unref(rc).engines.length ? (openBlock(), createElementBlock("div", _hoisted_12, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(rc).engines, (eng) => {
 					return openBlock(), createElementBlock("article", {
@@ -59143,11 +59493,11 @@ var RuleCheckView_default = defineComponent({
 					], 8, _hoisted_13);
 				}), 128))])) : createCommentVNode("", true),
 				unref(rc).config ? (openBlock(), createElementBlock("section", _hoisted_18, [
-					createBaseVNode("div", _hoisted_19, [createBaseVNode("div", null, [_cache[15] || (_cache[15] = createBaseVNode("span", { class: "rc-config-title" }, "外置规则配置（rule_check.toml）", -1)), createBaseVNode("span", { class: normalizeClass(["st-pill", cfgBadge.value.tone]) }, toDisplayString(cfgBadge.value.label), 3)]), createBaseVNode("span", _hoisted_20, toDisplayString(cfgPathText.value), 1)]),
+					createBaseVNode("div", _hoisted_19, [createBaseVNode("div", null, [_cache[20] || (_cache[20] = createBaseVNode("span", { class: "rc-config-title" }, "外置规则配置（rule_check.toml）", -1)), createBaseVNode("span", { class: normalizeClass(["st-pill", cfgBadge.value.tone]) }, toDisplayString(cfgBadge.value.label), 3)]), createBaseVNode("span", _hoisted_20, toDisplayString(cfgPathText.value), 1)]),
 					unref(rc).config.backend_supports_config === false && unref(rc).config.state !== "default_only" ? (openBlock(), createElementBlock("div", _hoisted_21, "当前运行的后端版本不支持读取 rule_check.toml，以下检测到的外置配置不会生效，后端仍按内置默认参数运行。")) : createCommentVNode("", true),
 					unref(rc).config.warning ? (openBlock(), createElementBlock("div", _hoisted_22, toDisplayString(unref(rc).config.warning), 1)) : createCommentVNode("", true),
 					createBaseVNode("div", _hoisted_23, [
-						createBaseVNode("div", _hoisted_24, [_cache[16] || (_cache[16] = createBaseVNode("h4", null, "配置查找优先级链", -1)), createBaseVNode("ul", _hoisted_25, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(rc).config.candidates, (c) => {
+						createBaseVNode("div", _hoisted_24, [_cache[21] || (_cache[21] = createBaseVNode("h4", null, "配置查找优先级链", -1)), createBaseVNode("ul", _hoisted_25, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(rc).config.candidates, (c) => {
 							return openBlock(), createElementBlock("li", {
 								key: `${c.source}:${c.path}`,
 								class: "rc-cand-item"
@@ -59157,52 +59507,119 @@ var RuleCheckView_default = defineComponent({
 								createBaseVNode("span", null, toDisplayString(c.path), 1)
 							]);
 						}), 128))])]),
-						createBaseVNode("div", _hoisted_26, [_cache[28] || (_cache[28] = createBaseVNode("h4", null, "[rooms] 房间语义配置", -1)), unref(rc).config.rooms_summary ? (openBlock(), createElementBlock("dl", _hoisted_27, [
-							_cache[17] || (_cache[17] = createBaseVNode("dt", null, "指定电气房间号", -1)),
+						createBaseVNode("div", _hoisted_26, [_cache[33] || (_cache[33] = createBaseVNode("h4", null, "[rooms] 房间语义配置", -1)), unref(rc).config.rooms_summary ? (openBlock(), createElementBlock("dl", _hoisted_27, [
+							_cache[22] || (_cache[22] = createBaseVNode("dt", null, "指定电气房间号", -1)),
 							createBaseVNode("dd", null, toDisplayString(joinList(unref(rc).config.rooms_summary.electrical_room_numbers)), 1),
-							_cache[18] || (_cache[18] = createBaseVNode("dt", null, "电气房间关键字", -1)),
+							_cache[23] || (_cache[23] = createBaseVNode("dt", null, "电气房间关键字", -1)),
 							createBaseVNode("dd", null, toDisplayString(joinList(unref(rc).config.rooms_summary.electrical_room_keywords)), 1),
-							_cache[19] || (_cache[19] = createBaseVNode("dt", null, "机柜后缀", -1)),
+							_cache[24] || (_cache[24] = createBaseVNode("dt", null, "机柜后缀", -1)),
 							createBaseVNode("dd", null, toDisplayString(joinList(unref(rc).config.rooms_summary.cabinet_name_suffixes)), 1),
-							_cache[20] || (_cache[20] = createBaseVNode("dt", null, "蓄电池关键字", -1)),
+							_cache[25] || (_cache[25] = createBaseVNode("dt", null, "蓄电池关键字", -1)),
 							createBaseVNode("dd", null, toDisplayString(joinList(unref(rc).config.rooms_summary.battery_name_keywords)), 1),
-							_cache[21] || (_cache[21] = createBaseVNode("dt", null, "变压器后缀", -1)),
+							_cache[26] || (_cache[26] = createBaseVNode("dt", null, "变压器后缀", -1)),
 							createBaseVNode("dd", null, toDisplayString(joinList(unref(rc).config.rooms_summary.transformer_name_suffixes)), 1),
-							_cache[22] || (_cache[22] = createBaseVNode("dt", null, "柜排最大间距", -1)),
+							_cache[27] || (_cache[27] = createBaseVNode("dt", null, "柜排最大间距", -1)),
 							createBaseVNode("dd", _hoisted_28, toDisplayString(formatMm(unref(rc).config.rooms_summary.cabinet_row_gap_max_mm)), 1),
-							_cache[23] || (_cache[23] = createBaseVNode("dt", null, "柜排进深容差", -1)),
+							_cache[28] || (_cache[28] = createBaseVNode("dt", null, "柜排进深容差", -1)),
 							createBaseVNode("dd", _hoisted_29, toDisplayString(formatMm(unref(rc).config.rooms_summary.cabinet_row_depth_tol_mm)), 1),
-							_cache[24] || (_cache[24] = createBaseVNode("dt", null, "双出口最小间距", -1)),
+							_cache[29] || (_cache[29] = createBaseVNode("dt", null, "双出口最小间距", -1)),
 							createBaseVNode("dd", _hoisted_30, toDisplayString(formatMm(unref(rc).config.rooms_summary.exit_min_spacing_mm)), 1),
-							_cache[25] || (_cache[25] = createBaseVNode("dt", null, "双出口房间长度阈值", -1)),
+							_cache[30] || (_cache[30] = createBaseVNode("dt", null, "双出口房间长度阈值", -1)),
 							createBaseVNode("dd", _hoisted_31, toDisplayString(formatMm(unref(rc).config.rooms_summary.exit_2_room_len_mm)), 1),
-							_cache[26] || (_cache[26] = createBaseVNode("dt", null, "三出口房间长度阈值", -1)),
+							_cache[31] || (_cache[31] = createBaseVNode("dt", null, "三出口房间长度阈值", -1)),
 							createBaseVNode("dd", _hoisted_32, toDisplayString(formatMm(unref(rc).config.rooms_summary.exit_3_room_len_mm)), 1),
-							_cache[27] || (_cache[27] = createBaseVNode("dt", null, "门洞外扩余量", -1)),
+							_cache[32] || (_cache[32] = createBaseVNode("dt", null, "门洞外扩余量", -1)),
 							createBaseVNode("dd", _hoisted_33, toDisplayString(formatMm(unref(rc).config.rooms_summary.door_search_margin_mm)), 1)
 						])) : (openBlock(), createElementBlock("div", _hoisted_34, toDisplayString(unref(rc).config.rooms_configured ? "解析失败" : "未单独覆盖，沿用内置默认参数"), 1))]),
-						createBaseVNode("div", _hoisted_35, [_cache[34] || (_cache[34] = createBaseVNode("h4", null, "[scope_naming] 专业区域命名", -1)), unref(rc).config.scope_naming_summary ? (openBlock(), createElementBlock("dl", _hoisted_36, [
-							_cache[29] || (_cache[29] = createBaseVNode("dt", null, "仪控 SITE 关键字", -1)),
+						createBaseVNode("div", _hoisted_35, [_cache[39] || (_cache[39] = createBaseVNode("h4", null, "[scope_naming] 专业区域命名", -1)), unref(rc).config.scope_naming_summary ? (openBlock(), createElementBlock("dl", _hoisted_36, [
+							_cache[34] || (_cache[34] = createBaseVNode("dt", null, "仪控 SITE 关键字", -1)),
 							createBaseVNode("dd", null, toDisplayString(joinList(unref(rc).config.scope_naming_summary.instrument_site_keywords)), 1),
-							_cache[30] || (_cache[30] = createBaseVNode("dt", null, "仪表管线 ZONE", -1)),
+							_cache[35] || (_cache[35] = createBaseVNode("dt", null, "仪表管线 ZONE", -1)),
 							createBaseVNode("dd", null, toDisplayString(joinList(unref(rc).config.scope_naming_summary.instrument_tubing_zone_keywords)), 1),
-							_cache[31] || (_cache[31] = createBaseVNode("dt", null, "仪控设备 ZONE", -1)),
+							_cache[36] || (_cache[36] = createBaseVNode("dt", null, "仪控设备 ZONE", -1)),
 							createBaseVNode("dd", null, toDisplayString(joinList(unref(rc).config.scope_naming_summary.instrument_device_zone_keywords)), 1),
-							_cache[32] || (_cache[32] = createBaseVNode("dt", null, "电气 SITE 关键字", -1)),
+							_cache[37] || (_cache[37] = createBaseVNode("dt", null, "电气 SITE 关键字", -1)),
 							createBaseVNode("dd", null, toDisplayString(joinList(unref(rc).config.scope_naming_summary.electrical_site_keywords)), 1),
-							_cache[33] || (_cache[33] = createBaseVNode("dt", null, "小三箱 ZONE", -1)),
+							_cache[38] || (_cache[38] = createBaseVNode("dt", null, "小三箱 ZONE", -1)),
 							createBaseVNode("dd", null, toDisplayString(joinList(unref(rc).config.scope_naming_summary.small_box_zone_keywords)), 1)
 						])) : (openBlock(), createElementBlock("div", _hoisted_37, toDisplayString(unref(rc).config.scope_naming_configured ? "解析失败" : "未单独覆盖，沿用内置默认参数"), 1))])
 					])
 				])) : createCommentVNode("", true),
-				createBaseVNode("div", _hoisted_38, [
-					createBaseVNode("div", _hoisted_39, [createBaseVNode("button", {
+				showGovernancePanel.value ? (openBlock(), createElementBlock("section", _hoisted_38, [
+					createBaseVNode("div", _hoisted_39, [createBaseVNode("div", null, [
+						_cache[40] || (_cache[40] = createBaseVNode("span", { class: "rc-config-title" }, "项目规则包治理（CAS 版本控制）", -1)),
+						unref(rc).rulePack ? (openBlock(), createElementBlock("span", _hoisted_40, "rev." + toDisplayString(unref(rc).rulePack.revision), 1)) : createCommentVNode("", true),
+						unref(rc).dirtyCount > 0 ? (openBlock(), createElementBlock("span", _hoisted_41, toDisplayString(unref(rc).dirtyCount) + " 项未保存", 1)) : createCommentVNode("", true)
+					]), createBaseVNode("div", _hoisted_42, [createBaseVNode("button", {
+						id: "btn-rc-pack-toggle",
+						type: "button",
+						class: "btn-sm ghost",
+						disabled: unref(rc).packLoading,
+						onClick: _cache[1] || (_cache[1] = ($event) => toggleGovernanceEditor())
+					}, toDisplayString(unref(rc).editMode ? "收起规则治理" : "管理规则包"), 9, _hoisted_43), unref(rc).editMode ? (openBlock(), createElementBlock("button", {
+						key: 0,
+						id: "btn-rc-pack-reload",
+						type: "button",
+						class: "btn-sm ghost",
+						disabled: unref(rc).packLoading,
+						onClick: _cache[2] || (_cache[2] = ($event) => onReloadRulePack())
+					}, "重新拉取", 8, _hoisted_44)) : createCommentVNode("", true)])]),
+					unref(rc).packErr ? (openBlock(), createElementBlock("div", _hoisted_45, toDisplayString(unref(rc).packErr), 1)) : createCommentVNode("", true),
+					unref(rc).packMsg ? (openBlock(), createElementBlock("div", _hoisted_46, toDisplayString(unref(rc).packMsg), 1)) : createCommentVNode("", true),
+					unref(rc).editMode && unref(rc).rulePack ? (openBlock(), createElementBlock("div", _hoisted_47, [createBaseVNode("div", _hoisted_48, [
+						_cache[41] || (_cache[41] = createBaseVNode("h4", null, "当前生效版本", -1)),
+						createBaseVNode("p", _hoisted_49, "checksum: " + toDisplayString(unref(rc).rulePack.checksum), 1),
+						createBaseVNode("div", _hoisted_50, [
+							createBaseVNode("input", {
+								id: "rc-pack-comment-input",
+								type: "text",
+								value: packComment.value,
+								placeholder: "变更说明（可选）",
+								"aria-label": "规则包变更说明",
+								onInput: _cache[3] || (_cache[3] = ($event) => packComment.value = valueOf($event))
+							}, null, 40, _hoisted_51),
+							createBaseVNode("button", {
+								id: "btn-rc-pack-save",
+								type: "button",
+								class: "btn-sm primary",
+								disabled: unref(rc).packSaving || unref(rc).dirtyCount === 0 || hasThresholdErrors.value || !unref(rc).rulePack,
+								onClick: _cache[4] || (_cache[4] = ($event) => onSaveRulePack())
+							}, "保存新版本", 8, _hoisted_52),
+							createBaseVNode("button", {
+								id: "btn-rc-pack-reset",
+								type: "button",
+								class: "btn-sm ghost",
+								disabled: unref(rc).packSaving || unref(rc).dirtyCount === 0 && !hasThresholdErrors.value,
+								onClick: _cache[5] || (_cache[5] = ($event) => onResetDraft())
+							}, "撤销更改", 8, _hoisted_53)
+						])
+					]), createBaseVNode("div", _hoisted_54, [_cache[42] || (_cache[42] = createBaseVNode("h4", null, "修订历史与回滚", -1)), unref(rc).rulePackRevisions.length ? (openBlock(), createElementBlock("ul", _hoisted_55, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(rc).rulePackRevisions, (rev) => {
+						return openBlock(), createElementBlock("li", {
+							key: rev.revision,
+							class: "rc-cand-item"
+						}, [
+							createBaseVNode("span", { class: normalizeClass(["st-pill", rev.active ? "ok" : "off"]) }, "rev." + toDisplayString(rev.revision), 3),
+							createBaseVNode("span", _hoisted_56, toDisplayString(rev.actor), 1),
+							createBaseVNode("span", null, toDisplayString(rev.comment || "无备注"), 1),
+							!rev.active ? (openBlock(), createElementBlock("button", {
+								key: 0,
+								id: `btn-rc-rollback-${rev.revision}`,
+								type: "button",
+								class: "btn-sm ghost",
+								disabled: unref(rc).packSaving || !unref(rc).rulePack,
+								onClick: ($event) => unref(rc).rollbackRulePack(rev.revision, `回滚至 rev.${rev.revision}`)
+							}, "回滚到此版本", 8, _hoisted_57)) : createCommentVNode("", true)
+						]);
+					}), 128))])) : (openBlock(), createElementBlock("div", _hoisted_58, "暂无历史修订（当前为内置默认 rev.0）"))])])) : createCommentVNode("", true)
+				])) : createCommentVNode("", true),
+				createBaseVNode("div", _hoisted_59, [
+					createBaseVNode("div", _hoisted_60, [createBaseVNode("button", {
 						id: "rc-filter-all",
 						type: "button",
 						class: normalizeClass(["seg-btn", { active: unref(rc).selectedEngine === "all" }]),
 						"aria-pressed": unref(rc).selectedEngine === "all",
-						onClick: _cache[1] || (_cache[1] = ($event) => unref(rc).selectedEngine = "all")
-					}, "全部 (" + toDisplayString(unref(rc).rules.length) + ")", 11, _hoisted_40), (openBlock(true), createElementBlock(Fragment, null, renderList(unref(rc).engines, (eng) => {
+						onClick: _cache[6] || (_cache[6] = ($event) => unref(rc).selectedEngine = "all")
+					}, "全部 (" + toDisplayString(unref(rc).rules.length) + ")", 11, _hoisted_61), (openBlock(true), createElementBlock(Fragment, null, renderList(unref(rc).engines, (eng) => {
 						return openBlock(), createElementBlock("button", {
 							key: eng.engine,
 							id: `rc-filter-${eng.engine}`,
@@ -59210,61 +59627,98 @@ var RuleCheckView_default = defineComponent({
 							class: normalizeClass(["seg-btn", { active: unref(rc).selectedEngine === eng.engine }]),
 							"aria-pressed": unref(rc).selectedEngine === eng.engine,
 							onClick: ($event) => unref(rc).selectedEngine = eng.engine
-						}, toDisplayString(eng.label) + " (" + toDisplayString(eng.rule_count) + ")", 11, _hoisted_41);
+						}, toDisplayString(eng.label) + " (" + toDisplayString(eng.rule_count) + ")", 11, _hoisted_62);
 					}), 128))]),
 					createBaseVNode("select", {
 						id: "rc-discipline-select",
 						"aria-label": "按专业筛选",
 						value: unref(rc).selectedDiscipline,
-						onChange: _cache[2] || (_cache[2] = ($event) => unref(rc).selectedDiscipline = valueOf($event))
-					}, [_cache[35] || (_cache[35] = createBaseVNode("option", { value: "all" }, "全部专业", -1)), (openBlock(true), createElementBlock(Fragment, null, renderList(unref(rc).disciplines, (d) => {
+						onChange: _cache[7] || (_cache[7] = ($event) => unref(rc).selectedDiscipline = valueOf($event))
+					}, [_cache[43] || (_cache[43] = createBaseVNode("option", { value: "all" }, "全部专业", -1)), (openBlock(true), createElementBlock(Fragment, null, renderList(unref(rc).disciplines, (d) => {
 						return openBlock(), createElementBlock("option", {
 							key: d,
 							value: d
-						}, toDisplayString(d), 9, _hoisted_43);
-					}), 128))], 40, _hoisted_42),
-					createBaseVNode("div", _hoisted_44, [createVNode(AppIcon_default, { name: "search" }), createBaseVNode("input", {
+						}, toDisplayString(d), 9, _hoisted_64);
+					}), 128))], 40, _hoisted_63),
+					createBaseVNode("div", _hoisted_65, [createVNode(AppIcon_default, { name: "search" }), createBaseVNode("input", {
 						id: "rc-keyword-input",
 						type: "search",
 						value: unref(rc).keyword,
 						placeholder: "搜索规则 ID / #issue / 标题 / 规范要求",
 						"aria-label": "搜索规则",
-						onInput: _cache[3] || (_cache[3] = ($event) => unref(rc).keyword = valueOf($event))
-					}, null, 40, _hoisted_45)]),
-					createBaseVNode("label", _hoisted_46, [createBaseVNode("input", {
+						onInput: _cache[8] || (_cache[8] = ($event) => unref(rc).keyword = valueOf($event))
+					}, null, 40, _hoisted_66)]),
+					createBaseVNode("label", _hoisted_67, [createBaseVNode("input", {
 						id: "rc-precise-only",
 						type: "checkbox",
 						checked: unref(rc).onlyPrecise,
-						onChange: _cache[4] || (_cache[4] = ($event) => unref(rc).onlyPrecise = checkedOf($event))
-					}, null, 40, _hoisted_47), _cache[36] || (_cache[36] = createTextVNode("仅看精确复核规则", -1))]),
-					createBaseVNode("span", _hoisted_48, "显示 " + toDisplayString(unref(rc).filteredRules.length) + " / " + toDisplayString(unref(rc).rules.length) + " 条", 1)
+						onChange: _cache[9] || (_cache[9] = ($event) => unref(rc).onlyPrecise = checkedOf($event))
+					}, null, 40, _hoisted_68), _cache[44] || (_cache[44] = createTextVNode("仅看精确复核规则", -1))]),
+					createBaseVNode("span", _hoisted_69, "显示 " + toDisplayString(unref(rc).filteredRules.length) + " / " + toDisplayString(unref(rc).rules.length) + " 条", 1)
 				]),
-				createBaseVNode("div", _hoisted_49, [createBaseVNode("table", _hoisted_50, [_cache[38] || (_cache[38] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
-					createBaseVNode("th", null, "引擎"),
-					createBaseVNode("th", null, "规则 ID"),
-					createBaseVNode("th", null, "#Issue"),
-					createBaseVNode("th", null, "专业"),
-					createBaseVNode("th", null, "标题"),
-					createBaseVNode("th", null, "规范要求"),
-					createBaseVNode("th", null, "阈值 / 单位"),
-					createBaseVNode("th", null, "特性")
-				])], -1)), createBaseVNode("tbody", _hoisted_51, [unref(rc).loading && !unref(rc).overview ? (openBlock(), createElementBlock("tr", _hoisted_52, [..._cache[37] || (_cache[37] = [createBaseVNode("td", {
-					colspan: "8",
+				createBaseVNode("div", _hoisted_70, [createBaseVNode("table", _hoisted_71, [createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+					_cache[45] || (_cache[45] = createBaseVNode("th", null, "引擎", -1)),
+					_cache[46] || (_cache[46] = createBaseVNode("th", null, "规则 ID", -1)),
+					_cache[47] || (_cache[47] = createBaseVNode("th", null, "#Issue", -1)),
+					_cache[48] || (_cache[48] = createBaseVNode("th", null, "专业", -1)),
+					_cache[49] || (_cache[49] = createBaseVNode("th", null, "标题", -1)),
+					_cache[50] || (_cache[50] = createBaseVNode("th", null, "规范要求", -1)),
+					_cache[51] || (_cache[51] = createBaseVNode("th", null, "阈值 / 单位", -1)),
+					_cache[52] || (_cache[52] = createBaseVNode("th", null, "特性", -1)),
+					showGovernanceColumn.value ? (openBlock(), createElementBlock("th", _hoisted_72, "项目治理覆盖")) : createCommentVNode("", true)
+				])]), createBaseVNode("tbody", _hoisted_73, [unref(rc).loading && !unref(rc).overview ? (openBlock(), createElementBlock("tr", _hoisted_74, [createBaseVNode("td", {
+					colspan: showGovernanceColumn.value ? 9 : 8,
 					class: "empty-cell"
-				}, "正在读取规则目录…", -1)])])) : unref(rc).filteredRules.length === 0 ? (openBlock(), createElementBlock("tr", _hoisted_53, [createBaseVNode("td", _hoisted_54, toDisplayString(unref(rc).rules.length ? "没有符合当前筛选条件的规则" : "暂无可显示的规则目录"), 1)])) : createCommentVNode("", true), (openBlock(true), createElementBlock(Fragment, null, renderList(unref(rc).filteredRules, (r) => {
+				}, "正在读取规则目录…", 8, _hoisted_75)])) : unref(rc).filteredRules.length === 0 ? (openBlock(), createElementBlock("tr", _hoisted_76, [createBaseVNode("td", {
+					colspan: showGovernanceColumn.value ? 9 : 8,
+					class: "empty-cell"
+				}, toDisplayString(unref(rc).rules.length ? "没有符合当前筛选条件的规则" : "暂无可显示的规则目录"), 9, _hoisted_77)])) : createCommentVNode("", true), (openBlock(true), createElementBlock(Fragment, null, renderList(unref(rc).filteredRules, (r) => {
 					return openBlock(), createElementBlock("tr", { key: `${r.engine}:${r.id}` }, [
-						createBaseVNode("td", null, [createBaseVNode("span", _hoisted_55, toDisplayString(engineLabel(r.engine)), 1)]),
-						createBaseVNode("td", _hoisted_56, toDisplayString(r.id), 1),
-						createBaseVNode("td", _hoisted_57, "#" + toDisplayString(r.issue), 1),
+						createBaseVNode("td", null, [createBaseVNode("span", _hoisted_78, toDisplayString(engineLabel(r.engine)), 1)]),
+						createBaseVNode("td", _hoisted_79, toDisplayString(r.id), 1),
+						createBaseVNode("td", _hoisted_80, "#" + toDisplayString(r.issue), 1),
 						createBaseVNode("td", null, toDisplayString(r.discipline || "—"), 1),
 						createBaseVNode("td", null, toDisplayString(r.title), 1),
 						createBaseVNode("td", null, toDisplayString(r.requirement), 1),
-						createBaseVNode("td", _hoisted_58, toDisplayString(formatThreshold(r)), 1),
-						createBaseVNode("td", null, [createBaseVNode("div", _hoisted_59, [r.precise_refinable ? (openBlock(), createElementBlock("span", _hoisted_60, "精确复核")) : createCommentVNode("", true), r.relation ? (openBlock(), createElementBlock("span", {
+						createBaseVNode("td", _hoisted_81, toDisplayString(formatThreshold(r)), 1),
+						createBaseVNode("td", null, [createBaseVNode("div", _hoisted_82, [r.precise_refinable ? (openBlock(), createElementBlock("span", _hoisted_83, "精确复核")) : createCommentVNode("", true), r.relation ? (openBlock(), createElementBlock("span", {
 							key: 1,
 							class: "st-pill warn",
 							"data-tip": r.relation.note || void 0
-						}, toDisplayString(r.relation.kind === "exact" ? `等价 ${r.relation.peer_id}` : `关联 ${r.relation.peer_id}`), 9, _hoisted_61)) : createCommentVNode("", true)])])
+						}, toDisplayString(r.relation.kind === "exact" ? `等价 ${r.relation.peer_id}` : `关联 ${r.relation.peer_id}`), 9, _hoisted_84)) : createCommentVNode("", true)])]),
+						showGovernanceColumn.value ? (openBlock(), createElementBlock("td", _hoisted_85, [createBaseVNode("div", _hoisted_86, [
+							createBaseVNode("label", _hoisted_87, [createBaseVNode("input", {
+								id: `rc-ov-enabled-${r.id}`,
+								type: "checkbox",
+								checked: isRuleEnabled(r.id),
+								onChange: ($event) => unref(rc).setDraftOverride(r.id, { enabled: checkedOf($event) })
+							}, null, 40, _hoisted_88), _cache[53] || (_cache[53] = createTextVNode(" 启用 ", -1))]),
+							supportsThresholdOverride(r) ? (openBlock(), createElementBlock("input", {
+								key: 0,
+								id: `rc-ov-threshold-${r.id}`,
+								type: "number",
+								min: "0",
+								max: MAX_THRESHOLD_MM,
+								step: "1",
+								value: overrideThresholdValue(r.id),
+								"aria-invalid": Boolean(thresholdErrors.value[r.id]),
+								placeholder: "阈值mm",
+								"aria-label": "阈值覆盖",
+								style: { "width": "78px" },
+								onInput: ($event) => onThresholdInput(r.id, valueOf($event))
+							}, null, 40, _hoisted_89)) : createCommentVNode("", true),
+							thresholdErrors.value[r.id] ? (openBlock(), createElementBlock("span", {
+								key: 1,
+								id: `rc-ov-threshold-err-${r.id}`,
+								class: "st-pill bad"
+							}, toDisplayString(thresholdErrors.value[r.id]), 9, _hoisted_90)) : createCommentVNode("", true),
+							createBaseVNode("select", {
+								id: `rc-ov-severity-${r.id}`,
+								"aria-label": "严重度覆盖",
+								value: overrideSeverityValue(r.id),
+								onChange: ($event) => onSeverityChange(r.id, valueOf($event))
+							}, [..._cache[54] || (_cache[54] = [createStaticVNode("<option value=\"\">默认级别</option><option value=\"error\">error</option><option value=\"warning\">warning</option><option value=\"reminder\">reminder</option><option value=\"semi_auto\">semi_auto</option>", 5)])], 40, _hoisted_91)
+						])])) : createCommentVNode("", true)
 					]);
 				}), 128))])])])
 			], 2);

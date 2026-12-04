@@ -26,6 +26,7 @@ use crate::fast_model::spatial_query::ElementAttributes;
 use crate::fast_model::spatial_tube_index;
 use crate::options::StoreMode;
 
+use super::governance::{RulePackRecord, get_active_rule_pack};
 use super::readiness::{
     ReadinessAuditReport, ReadinessStatus, collect_readiness_audit_with_options,
 };
@@ -345,9 +346,23 @@ impl CheckRunManager {
             });
         }
 
-        // 3. 落 `queued` 主记录
+        // 3. 启动前预读项目规则包（确保初始记录与 panic 兜底记录均带真实 revision/checksum）
+        let (active_pack, pack_load_degraded) = match get_active_rule_pack(&ctx.project).await {
+            Ok(pack) => (pack, None),
+            Err(err) => {
+                let msg = format!(
+                    "读取项目规则包失败，已回落内置默认规则（revision=0）: {err:#}"
+                );
+                (RulePackRecord::builtin_default(&ctx.project), Some(msg))
+            }
+        };
+
+        // 4. 落 `queued` 主记录
         let run_id = generate_run_id();
         let mut warnings = readiness.warnings.clone();
+        if let Some(ref msg) = pack_load_degraded {
+            warnings.push(msg.clone());
+        }
         if !ctx.durable {
             warnings.push(
                 "当前存储模式为内存库（mem），CheckRun 与违规结果在进程重启后不会保留".to_string(),
@@ -370,6 +385,8 @@ impl CheckRunManager {
             summary: CheckRunSummary::default(),
             warnings,
             error: None,
+            rule_pack_revision: active_pack.revision,
+            rule_pack_checksum: Some(active_pack.checksum.clone()),
             created_at: Utc::now().to_rfc3339(),
             started_at: None,
             finished_at: None,
@@ -377,7 +394,7 @@ impl CheckRunManager {
         };
         create_run(&record).await.map_err(StartRunError::Internal)?;
 
-        // 4. 注册取消令牌并派生带 panic 兜底的后台任务
+        // 5. 注册取消令牌并派生带 panic 兜底的后台任务
         let (cancel_tx, cancel_rx) = watch::channel(false);
         self.active.insert(run_id.clone(), cancel_tx);
 
@@ -390,7 +407,16 @@ impl CheckRunManager {
             };
             let started = Instant::now();
             let handle = tokio::spawn(async move {
-                execute_run_task(initial_record, plan, ctx, readiness, cancel_rx).await;
+                execute_run_task(
+                    initial_record,
+                    plan,
+                    ctx,
+                    readiness,
+                    active_pack,
+                    pack_load_degraded,
+                    cancel_rx,
+                )
+                .await;
             });
             if let Err(join_err) = handle.await {
                 let mut failed = panic_fallback_record;
@@ -475,8 +501,20 @@ async fn execute_run_task(
     plan: ValidatedRunPlan,
     ctx: RunExecutionContext,
     readiness: ReadinessAuditReport,
+    active_pack: RulePackRecord,
+    pack_load_degraded: Option<String>,
     cancel_rx: watch::Receiver<bool>,
 ) {
+    let disabled_ids = active_pack.disabled_rule_ids();
+    let spatial_threshold_overrides = active_pack.spatial_threshold_overrides();
+    if !disabled_ids.is_empty() {
+        record.warnings.push(format!(
+            "项目规则包 rev={} 已禁用 {} 条规则",
+            active_pack.revision,
+            disabled_ids.len()
+        ));
+    }
+
     let started = Instant::now();
     record.status = CheckRunStatus::Running;
     record.started_at = Some(Utc::now().to_rfc3339());
@@ -494,6 +532,9 @@ async fn execute_run_task(
     let mut engines_failed: usize = 0;
     let mut last_engine_error: Option<String> = None;
     let mut degraded_reasons: Vec<String> = Vec::new();
+    if let Some(reason) = pack_load_degraded {
+        degraded_reasons.push(reason);
+    }
     if record.readiness_status != ReadinessStatus::Passed {
         degraded_reasons.push(format!(
             "preflight_readiness={}",
@@ -506,11 +547,11 @@ async fn execute_run_task(
             finalize_cancelled(&mut record, started, rules_run, degraded_reasons).await;
             return;
         }
-        let engine_ids = plan
-            .rules_by_engine
-            .get(engine)
-            .cloned()
-            .flatten();
+        let engine_ids = effective_engine_rule_ids(
+            engine,
+            plan.rules_by_engine.get(engine).cloned().flatten(),
+            &disabled_ids,
+        );
         if matches!(engine_ids.as_ref(), Some(v) if v.is_empty()) {
             continue;
         }
@@ -533,6 +574,7 @@ async fn execute_run_task(
                     RunOptions {
                         precise: plan.precise,
                         scope: plan.scope_refnos.clone(),
+                        threshold_overrides: spatial_threshold_overrides.clone(),
                     },
                 )
                 .await;
@@ -554,10 +596,17 @@ async fn execute_run_task(
                 ));
             }
             ENGINE_BRAN => {
+                // 若用户原本未显式点名 BRAN 规则（None），即便因禁用过滤物化为 Some(ids)，
+                // 也必须强制 respect_scope=true，防止仪表管规则绕过适用范围误报全厂工艺管（P0-2）。
+                let bran_implicitly_all = plan
+                    .rules_by_engine
+                    .get(ENGINE_BRAN)
+                    .is_none_or(Option::is_none);
+                let effective_respect_scope = plan.respect_scope || bran_implicitly_all;
                 match run_bran_engine(
                     engine_ids,
                     plan.scope_refnos.clone(),
-                    plan.respect_scope,
+                    effective_respect_scope,
                     Arc::clone(&ctx.attrs),
                     ctx.mbd_service.clone(),
                     &cancel_rx,
@@ -654,6 +703,17 @@ async fn execute_run_task(
         return;
     }
 
+    // 应用项目规则包中的严重度覆盖
+    for finding in &mut findings {
+        if let Some(sev) = active_pack
+            .overrides
+            .get(&finding.rule_id)
+            .and_then(|ov| ov.severity)
+        {
+            finding.severity = sev.as_str().to_string();
+        }
+    }
+
     // 若所有尝试执行的引擎全部运行时失败，任务应落 Failed 而非 Degraded。
     if engines_attempted > 0 && engines_succeeded == 0 && engines_failed > 0 {
         record.status = CheckRunStatus::Failed;
@@ -713,6 +773,54 @@ async fn execute_run_task(
             record.summary = CheckRunSummary::default();
             record.error = Some(format!("终态落库失败: {err:#}"));
             let _ = update_run_if_active(&record).await;
+        }
+    }
+}
+
+fn effective_engine_rule_ids(
+    engine: &str,
+    requested: Option<Vec<String>>,
+    disabled: &HashSet<String>,
+) -> Option<Vec<String>> {
+    if disabled.is_empty() {
+        return requested;
+    }
+    match requested {
+        Some(ids) => Some(
+            ids.into_iter()
+                .filter(|id| !disabled.contains(id))
+                .collect(),
+        ),
+        None => {
+            let catalog_ids: Vec<String> = match engine {
+                ENGINE_SPATIAL => super::rules_catalog()
+                    .into_iter()
+                    .map(|r| r.id.to_string())
+                    .collect(),
+                ENGINE_BRAN => bran_rules::bran_rules_catalog()
+                    .into_iter()
+                    .map(|r| r.id.to_string())
+                    .collect(),
+                ENGINE_ROOMS => room_rules::room_rules_catalog()
+                    .into_iter()
+                    .map(|r| r.id.to_string())
+                    .collect(),
+                ENGINE_ATTRS => attr_rules::attr_rules_catalog()
+                    .into_iter()
+                    .map(|r| r.id.to_string())
+                    .collect(),
+                _ => Vec::new(),
+            };
+            // 仅当禁用集实际命中本引擎目录时才物化为 Some(...)，否则保持 None
+            if !catalog_ids.iter().any(|id| disabled.contains(id)) {
+                return None;
+            }
+            Some(
+                catalog_ids
+                    .into_iter()
+                    .filter(|id| !disabled.contains(id))
+                    .collect(),
+            )
         }
     }
 }
@@ -988,5 +1096,15 @@ mod tests {
             plan.rules_by_engine.get("bran"),
             Some(&Some(vec!["hyd-007".to_string()]))
         );
+    }
+
+    #[test]
+    fn effective_engine_rule_ids_keeps_none_for_unaffected_engines() {
+        let mut disabled = HashSet::new();
+        disabled.insert("layout-001".to_string());
+        // 禁用 spatial 规则不得将 bran 的 None 物化为 Some(...)
+        assert!(effective_engine_rule_ids(ENGINE_BRAN, None, &disabled).is_none());
+        let spatial = effective_engine_rule_ids(ENGINE_SPATIAL, None, &disabled).unwrap();
+        assert!(!spatial.iter().any(|id| id == "layout-001"));
     }
 }
