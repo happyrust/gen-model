@@ -93,7 +93,6 @@ dependencies = [
  "aios-mbd",
  "aios-mesh-tessellate",
  "aios-relay",
- "aios-review",
  "aios-rule-check",
  "aios-rvm-check",
  "aios-scosel",
@@ -103,8 +102,6 @@ dependencies = [
  "approx 0.5.1",
  "async-once-cell",
  "async-std",
- "axum",
- "base64 0.22.1",
  "bevy_reflect",
  "bevy_transform",
  "bincode",
@@ -135,7 +132,6 @@ dependencies = [
  "id_tree 1.8.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "indexmap 2.14.0",
  "itertools 0.14.0",
- "jsonwebtoken",
  "jsonxf",
  "lazy_static",
  "log",
@@ -176,15 +172,11 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 0.8.22",
- "toml_edit 0.22.26",
- "tower",
- "tower-http",
  "tracing",
  "tracing-chrome",
  "tracing-subscriber",
  "url",
  "urlencoding",
- "uuid",
  "walkdir",
  "windows-sys 0.59.0",
  "winresource",
@@ -271,6 +263,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "aios-probes"
+version = "0.1.0"
+dependencies = [
+ "aios-database",
+ "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=272c21b499832c8a35d47c3669041f138d7c7dd6)",
+ "anyhow",
+ "chrono",
+ "clap",
+ "config",
+ "e3d-attlib",
+ "e3d-io",
+ "e3d-model",
+ "glam 0.33.12",
+ "hex",
+ "notify",
+ "parry3d",
+ "rmcp",
+ "rvm-rs",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "simplelog",
+ "surrealdb",
+ "sysinfo",
+ "tempfile",
+ "tokio",
+ "toml 0.8.22",
+ "zip",
+]
+
+[[package]]
 name = "aios-py"
 version = "0.1.0"
 dependencies = [
@@ -346,6 +369,7 @@ dependencies = [
 name = "aios-rule-check"
 version = "0.1.0"
 dependencies = [
+ "aios-mbd",
  "aios-surface-clearance",
  "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=272c21b499832c8a35d47c3669041f138d7c7dd6)",
  "anyhow",
@@ -356,6 +380,7 @@ dependencies = [
  "e3d-model",
  "futures",
  "glam 0.33.12",
+ "log",
  "parry3d",
  "plant-mbd",
  "rayon",
@@ -399,6 +424,58 @@ dependencies = [
  "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=272c21b499832c8a35d47c3669041f138d7c7dd6)",
  "e3d-attlib",
  "serde_json",
+]
+
+[[package]]
+name = "aios-server"
+version = "0.1.61"
+dependencies = [
+ "aios-database",
+ "aios-relay",
+ "aios-review",
+ "aios-surface-clearance",
+ "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=272c21b499832c8a35d47c3669041f138d7c7dd6)",
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "bevy_reflect",
+ "bincode",
+ "chrono",
+ "clap",
+ "dashmap 7.0.0-rc2",
+ "e3d-attlib",
+ "e3d-io",
+ "e3d-model",
+ "flume",
+ "futures",
+ "futures-util",
+ "glam 0.33.12",
+ "itertools 0.14.0",
+ "jsonwebtoken",
+ "log",
+ "nom 7.1.3",
+ "parry3d",
+ "plant-mbd",
+ "proptest",
+ "rayon",
+ "reqwest",
+ "rumqttc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "simplelog",
+ "strum 0.27.2",
+ "surrealdb",
+ "tempfile",
+ "tokio",
+ "toml 0.8.22",
+ "toml_edit 0.22.26",
+ "tower",
+ "tower-http",
+ "tracing",
+ "url",
+ "urlencoding",
+ "uuid",
 ]
 
 [[package]]
@@ -3276,7 +3353,7 @@ dependencies = [
 
 [[package]]
 name = "e3d-io"
-version = "0.8.0"
+version = "0.9.2"
 dependencies = [
  "e3d-attlib",
  "encoding_rs",

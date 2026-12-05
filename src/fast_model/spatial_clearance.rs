@@ -23,7 +23,9 @@ use parry3d::bounding_volume::Aabb;
 use parry3d::math::{Point, Vector};
 use serde::{Deserialize, Serialize};
 
-use crate::fast_model::spatial_centerline::{BranCenterline, centerline_aabb_nearest};
+use crate::fast_model::spatial_centerline::{
+    BranCenterline, CenterlineSegment, centerline_aabb_nearest, segment_aabb_nearest,
+};
 use crate::fast_model::spatial_query::{
     self, Candidate, Center, ElementAttributes, MAX_RADIUS_MM, Scan, Shape, SortBy, SourceMode,
     SpatialQueryError, SpatialQueryParams, Target, aabb_min_distance, is_negative_noun, parse_f32,
@@ -392,8 +394,54 @@ fn to_surface(measured: Measured, pipe_radius_mm: f32) -> Measured {
     }
 }
 
-fn measure(center: &Center, target: &Aabb) -> Measured {
+fn segment_radius_mm(segment: &CenterlineSegment, fallback_od: Option<f32>) -> f32 {
+    segment
+        .outside_diameter_mm
+        .or(fallback_od)
+        .filter(|od| od.is_finite() && *od > 0.0)
+        .unwrap_or(0.0)
+        * 0.5
+}
+
+fn measure(center: &Center, target: &Aabb, surface: bool) -> Measured {
     match &center.centerline {
+        Some(centerline) if surface => {
+            let mut best: Option<(f32, u32, String, Measured)> = None;
+            for (idx, segment) in centerline.segments.iter().enumerate() {
+                let nearest = segment_aabb_nearest(idx, segment, target);
+                let radius = segment_radius_mm(segment, centerline.outside_diameter_mm);
+                let raw_measured = Measured {
+                    distance_mm: nearest.distance,
+                    intersects: nearest.intersects,
+                    source_point: nearest.source_point,
+                    target_point: nearest.target_point,
+                    segment_refno: Some(segment.refno.clone()),
+                    segment_order: Some(segment.order),
+                };
+                let signed = if nearest.intersects {
+                    -radius
+                } else {
+                    nearest.distance - radius
+                };
+                let surfaced = if radius > 0.0 {
+                    to_surface(raw_measured, radius)
+                } else {
+                    raw_measured
+                };
+                let better = best.as_ref().is_none_or(|(best_signed, best_ord, best_ref, _)| {
+                    signed
+                        .total_cmp(best_signed)
+                        .then_with(|| segment.order.cmp(best_ord))
+                        .then_with(|| segment.refno.cmp(best_ref))
+                        .is_lt()
+                });
+                if better {
+                    best = Some((signed, segment.order, segment.refno.clone(), surfaced));
+                }
+            }
+            best.expect("走廊至少有一段（BranCenterline::from_branch 保证）")
+                .3
+        }
         Some(centerline) => {
             let nearest = centerline_aabb_nearest(&centerline.segments, target)
                 .expect("走廊至少有一段（BranCenterline::from_branch 保证）");
@@ -433,34 +481,79 @@ pub(crate) use aios_surface_clearance::vertical_z_gap;
 /// - 取源（中心线 / 源盒）XY 投影上离目标 XY 矩形最近的那一点 P：目标盒的 Z 拉成 ±∞ 后
 ///   `centerline_aabb_nearest` / `aabb_aabb_nearest` 退化成「只看 XY 最近点」，顺带给出
 ///   P 是否落在目标 XY 矩形内（`intersects` → `xy_inside`）；
-/// - Z 向把源看成一个区间：中心线管是 `[p.z − r, p.z + r]`（r 为管半径，`surface=1` 才有，
+/// - Z 向把源看成一个区间：中心线管是 `[p.z − r, p.z + r]`（r 为各段自己的有效半径，`surface=1` 才有，
 ///   否则 r=0、量的是中心线到板面的高差），盒源是 `[mins.z, maxs.z]`；目标板是 `[mins.z, maxs.z]`；
 /// - 区间不重叠回正 gap（管上方→管底对板顶、管下方→管顶对板底），重叠且 XY 相交才是真相交——
 ///   板边旁的高差为零只算「同一标高」，不算相交（照标高差口径）；
 /// - 标注线画在 P 的正上/下方：两端点同 XY，源端在源侧面 z、目标端在板面 z（悬空对板边）；
 ///   Z 区间套叠（高差为 0）时两端点压到同一个标高——零长度点位，不画假长线。
-fn measure_vertical(center: &Center, target: &Aabb, pipe_radius_mm: Option<f32>) -> Measured {
+fn measure_vertical(center: &Center, target: &Aabb, surface: bool) -> Measured {
     let xy_target = Aabb::new(
         Point::new(target.mins.x, target.mins.y, f32::NEG_INFINITY),
         Point::new(target.maxs.x, target.maxs.y, f32::INFINITY),
     );
-    let (px, py, src_lo, src_hi, xy_inside, segment_refno, segment_order) = match &center.centerline
-    {
+    match &center.centerline {
+        Some(centerline) if surface => {
+            let mut best: Option<(bool, bool, f32, f32, u32, String, Measured)> = None;
+            for (idx, segment) in centerline.segments.iter().enumerate() {
+                let nearest = segment_aabb_nearest(idx, segment, &xy_target);
+                let p = nearest.source_point;
+                let xy_inside = nearest.intersects;
+                let xy_dist = nearest.distance;
+                let r = segment_radius_mm(segment, centerline.outside_diameter_mm);
+                let (distance_mm, z_overlap, src_face, tgt_face) =
+                    vertical_z_gap(p.z - r, p.z + r, target.mins.z, target.maxs.z);
+                let intersects = xy_inside && z_overlap;
+                let candidate = Measured {
+                    distance_mm,
+                    intersects,
+                    source_point: Vec3::new(p.x, p.y, src_face),
+                    target_point: Vec3::new(p.x, p.y, tgt_face),
+                    segment_refno: Some(segment.refno.clone()),
+                    segment_order: Some(segment.order),
+                };
+                let better = best.as_ref().is_none_or(
+                    |(b_inter, b_inside, b_xy_dist, b_dist, b_ord, b_ref, _)| {
+                        (!intersects)
+                            .cmp(&(!*b_inter))
+                            .then_with(|| (!xy_inside).cmp(&(!*b_inside)))
+                            .then_with(|| xy_dist.total_cmp(b_xy_dist))
+                            .then_with(|| distance_mm.total_cmp(b_dist))
+                            .then_with(|| segment.order.cmp(b_ord))
+                            .then_with(|| segment.refno.cmp(b_ref))
+                            .is_lt()
+                    },
+                );
+                if better {
+                    best = Some((
+                        intersects,
+                        xy_inside,
+                        xy_dist,
+                        distance_mm,
+                        segment.order,
+                        segment.refno.clone(),
+                        candidate,
+                    ));
+                }
+            }
+            best.expect("走廊至少有一段（BranCenterline::from_branch 保证）")
+                .6
+        }
         Some(centerline) => {
             let nearest = centerline_aabb_nearest(&centerline.segments, &xy_target)
                 .expect("走廊至少有一段（BranCenterline::from_branch 保证）");
             let segment = &centerline.segments[nearest.segment_index];
             let p = nearest.source_point;
-            let r = pipe_radius_mm.unwrap_or(0.0);
-            (
-                p.x,
-                p.y,
-                p.z - r,
-                p.z + r,
-                nearest.intersects,
-                Some(segment.refno.clone()),
-                Some(segment.order),
-            )
+            let (distance_mm, z_overlap, src_face, tgt_face) =
+                vertical_z_gap(p.z, p.z, target.mins.z, target.maxs.z);
+            Measured {
+                distance_mm,
+                intersects: nearest.intersects && z_overlap,
+                source_point: Vec3::new(p.x, p.y, src_face),
+                target_point: Vec3::new(p.x, p.y, tgt_face),
+                segment_refno: Some(segment.refno.clone()),
+                segment_order: Some(segment.order),
+            }
         }
         None => {
             let source = center
@@ -468,26 +561,17 @@ fn measure_vertical(center: &Center, target: &Aabb, pipe_radius_mm: Option<f32>)
                 .unwrap_or_else(|| Aabb::new(center.point, center.point));
             let (from, to) = aabb_aabb_nearest(&source, &xy_target);
             let xy_overlap = from.x == to.x && from.y == to.y;
-            (
-                from.x,
-                from.y,
-                source.mins.z,
-                source.maxs.z,
-                xy_overlap,
-                None,
-                None,
-            )
+            let (distance_mm, z_overlap, src_face, tgt_face) =
+                vertical_z_gap(source.mins.z, source.maxs.z, target.mins.z, target.maxs.z);
+            Measured {
+                distance_mm,
+                intersects: xy_overlap && z_overlap,
+                source_point: Vec3::new(from.x, from.y, src_face),
+                target_point: Vec3::new(from.x, from.y, tgt_face),
+                segment_refno: None,
+                segment_order: None,
+            }
         }
-    };
-    let (distance_mm, z_overlap, src_face, tgt_face) =
-        vertical_z_gap(src_lo, src_hi, target.mins.z, target.maxs.z);
-    Measured {
-        distance_mm,
-        intersects: xy_inside && z_overlap,
-        source_point: Vec3::new(px, py, src_face),
-        target_point: Vec3::new(px, py, tgt_face),
-        segment_refno,
-        segment_order,
     }
 }
 
@@ -705,11 +789,18 @@ pub fn assemble_clearance(
         },
     };
 
-    // 扣外径只在中心线模式下成立，且要真有外径。
+    // 扣外径只在中心线模式下成立，且至少要有一段或分支给出可用外径。
     let pipe_radius_mm = if params.surface {
         match (&scan.center.centerline, params.source_mode) {
             (Some(centerline), SourceMode::BranCenterline) => {
-                match centerline.outside_diameter_mm {
+                let first_od = centerline.outside_diameter_mm.or_else(|| {
+                    centerline
+                        .segments
+                        .iter()
+                        .find_map(|segment| segment.outside_diameter_mm)
+                        .filter(|od| *od > 0.0)
+                });
+                match first_od {
                     Some(od) if od > 0.0 => Some(od / 2.0),
                     _ => {
                         warnings.push(
@@ -729,6 +820,7 @@ pub fn assemble_clearance(
     } else {
         None
     };
+    let surface_active = pipe_radius_mm.is_some();
 
     let mut noun_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut passed: Vec<(String, CandidateJson)> = Vec::new();
@@ -767,14 +859,9 @@ pub fn assemble_clearance(
 
         let vertical = params.vertical_nouns.contains(&noun);
         let measured = if vertical {
-            // 垂直口径内部自己扣半径（沿 Z 推区间，不走 to_surface 的连线推法）
-            measure_vertical(&scan.center, &entry.aabb, pipe_radius_mm)
+            measure_vertical(&scan.center, &entry.aabb, surface_active)
         } else {
-            let mut measured = measure(&scan.center, &entry.aabb);
-            if let Some(pipe_radius_mm) = pipe_radius_mm {
-                measured = to_surface(measured, pipe_radius_mm);
-            }
-            measured
+            measure(&scan.center, &entry.aabb, surface_active)
         };
         let vector = measured.target_point - measured.source_point;
         *noun_counts.entry(noun.clone()).or_default() += 1;
@@ -1014,6 +1101,7 @@ mod tests {
                 order: 0,
                 start: [0.0, 0.0, 0.0].into(),
                 end: [1000.0, 0.0, 0.0].into(),
+                outside_diameter_mm: None,
             }],
             member_refnos: HashSet::from([refno(60)]),
             outside_diameter_mm: Some(200.0),
@@ -1740,6 +1828,103 @@ mod tests {
             body.matches(".await").count(),
             1,
             "只在 nearest_clearance 里等那一次扫描"
+        );
+    }
+
+    #[test]
+    fn repro_varying_od_bran_surface_clearance_uses_each_segment_od() {
+        let branch: plant_mbd::BranchQueryResult = serde_json::from_value(serde_json::json!({
+            "branch_refno": "4000000012_1",
+            "members": [
+                {
+                    "refno": "4000000012_60~4000000012_61",
+                    "owner_refno": "4000000012_1",
+                    "start": [0.0, 0.0, 0.0],
+                    "end": [500.0, 0.0, 0.0],
+                    "order": 0,
+                    "outside_diameter": 400.0
+                },
+                {
+                    "refno": "4000000012_61~4000000012_62",
+                    "owner_refno": "4000000012_1",
+                    "start": [500.0, 0.0, 0.0],
+                    "end": [1200.0, 0.0, 0.0],
+                    "order": 1,
+                    "outside_diameter": 100.0
+                }
+            ]
+        }))
+        .expect("branch json");
+        let line = BranCenterline::from_branch(refno(1), &branch).expect("varying od line");
+
+        let run_case = |tree: AccelerationTree| {
+            let p = params(&[
+                ("group_by", "noun"),
+                ("target_nouns", "wall"),
+                ("surface", "1"),
+                ("max_per_group", "5"),
+            ]);
+            let scan = spatial_query::scan_tree(
+                &tree,
+                SpatialTreeState::Ready,
+                &p.to_spatial_query(),
+                Some(&line),
+                &ModelMemoryStore::default(),
+            )
+            .expect("scan");
+            assemble_clearance(scan, &p, &attrs(&[]))
+        };
+
+        let thin_near_tree = AccelerationTree::load(vec![
+            entry(1, "BRAN", [0.0, -200.0, -200.0], [1200.0, 200.0, 200.0]),
+            entry(10, "WALL", [900.0, 250.0, -500.0], [1100.0, 350.0, 500.0]),
+        ]);
+        let r1 = run_case(thin_near_tree);
+        let c1 = &group(&r1, "WALL").candidates[0];
+        assert!(
+            (c1.distance_mm - 200.0).abs() <= 0.1,
+            "segment 1 has OD=100mm (r=50mm), expected 250-50=200mm, got {}mm",
+            c1.distance_mm,
+        );
+
+        let competing_tree = AccelerationTree::load(vec![
+            entry(1, "BRAN", [0.0, -200.0, -200.0], [1200.0, 200.0, 200.0]),
+            entry(11, "WALL", [100.0, 260.0, -500.0], [300.0, 360.0, 500.0]),
+            entry(12, "WALL", [800.0, 250.0, -500.0], [1000.0, 350.0, 500.0]),
+        ]);
+        let r2 = run_case(competing_tree);
+        let c2 = &group(&r2, "WALL").candidates[0];
+        assert!(
+            (c2.distance_mm - 60.0).abs() <= 0.1,
+            "thick segment (OD=400, center=260, surface=60) is closer than thin segment (surface=200), got {}mm (refno={})",
+            c2.distance_mm,
+            c2.refno,
+        );
+
+        let vertical_varying_tree = AccelerationTree::load(vec![
+            entry(1, "BRAN", [0.0, -200.0, -200.0], [1200.0, 200.0, 200.0]),
+            entry(13, "FLOOR", [800.0, -100.0, -350.0], [1000.0, 100.0, -250.0]),
+        ]);
+        let p_vert = params(&[
+            ("group_by", "noun"),
+            ("target_nouns", "floor"),
+            ("vertical_nouns", "floor"),
+            ("surface", "1"),
+        ]);
+        let scan_vert = spatial_query::scan_tree(
+            &vertical_varying_tree,
+            SpatialTreeState::Ready,
+            &p_vert.to_spatial_query(),
+            Some(&line),
+            &ModelMemoryStore::default(),
+        )
+        .expect("scan vertical");
+        let r_vert = assemble_clearance(scan_vert, &p_vert, &attrs(&[]));
+        let c_vert = &group(&r_vert, "FLOOR").candidates[0];
+        assert!(
+            (c_vert.distance_mm - 200.0).abs() <= 0.1,
+            "vertical thin segment (OD=100, r=50) over floor z=[-350,-250] should be 250-50=200mm, got {}mm",
+            c_vert.distance_mm,
         );
     }
 }

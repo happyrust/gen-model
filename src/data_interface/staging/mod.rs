@@ -42,7 +42,7 @@ pub(crate) use write_context::{active_staging_writes, with_staging_writes};
 /// 暂存窗口不再开之后那条路恒为 `None`，这里直接钉死持久层，模型面的读与写从此
 /// 只有一个世界。名字与调用点（`fast_model/*`、`cata_closure`、`helper` 等）P3 搬家
 /// 时一起收口（spec 035 T302）。
-pub(crate) fn active_data_db() -> surrealdb::Surreal<surrealdb::engine::any::Any> {
+pub fn active_data_db() -> surrealdb::Surreal<surrealdb::engine::any::Any> {
     aios_core::SUL_DB.clone()
 }
 
@@ -57,7 +57,7 @@ mod routing_tests {
     fn active_data_db_is_pinned_to_the_persistent_layer() {
         let source = include_str!("mod.rs");
         let body = source
-            .split_once("pub(crate) fn active_data_db()")
+            .split_once("pub fn active_data_db()")
             .expect("active_data_db must exist")
             .1
             .split_once("\n}")

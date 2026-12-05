@@ -2362,6 +2362,7 @@ mod tests {
             order,
             start: start.into(),
             end: end.into(),
+            outside_diameter_mm: None,
         };
         BranCenterline {
             branch_refno: refno(branch),

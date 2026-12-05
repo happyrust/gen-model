@@ -83,8 +83,8 @@ fn state() -> MutexGuard<'static, DebugState> {
 /// 测试串行闸。本模块的状态是进程级的，而 `cargo test` 默认多线程并行：一条用例
 /// 装载限定域、另一条断言它是空的，谁先跑都会红。任何会碰 [`set_dbnums`] 的用例
 /// （包括别的模块里的）都必须先拿它。
-#[cfg(test)]
-pub(crate) fn test_guard() -> MutexGuard<'static, ()> {
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn test_guard() -> MutexGuard<'static, ()> {
     static GUARD: Mutex<()> = Mutex::new(());
     GUARD
         .lock()

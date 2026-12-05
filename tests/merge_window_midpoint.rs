@@ -17,11 +17,11 @@
 //! `cargo test --locked --test merge_window_midpoint -- --nocapture`
 //! 探针：`cargo test --locked --test merge_window_midpoint -- --ignored --nocapture`
 
-#[path = "../src/bin/db_session_fixture/format.rs"]
+#[path = "../tools/aios-probes/src/bin/db_session_fixture/format.rs"]
 #[allow(dead_code)]
 mod format;
 
-#[path = "../src/bin/db_session_fixture/archive_util.rs"]
+#[path = "../tools/aios-probes/src/bin/db_session_fixture/archive_util.rs"]
 #[allow(dead_code)]
 mod archive_util;
 

@@ -1609,7 +1609,7 @@ impl DbnumState {
     }
 
     /// 同 [`Self::applied_sesno`]，读的是 `db`；镜像规则同 [`Self::read_on`]。
-    pub(crate) async fn applied_sesno_on(
+    pub async fn applied_sesno_on(
         db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
         dbnum: u32,
     ) -> anyhow::Result<i32> {

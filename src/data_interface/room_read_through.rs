@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::{path::Path, sync::Arc, time::Duration};
 
 #[derive(Debug)]
-pub(crate) struct RoomNotReady(pub &'static str);
+pub struct RoomNotReady(pub &'static str);
 impl std::fmt::Display for RoomNotReady {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.0)
@@ -152,7 +152,7 @@ pub(crate) async fn lookup(
 /// `GET /api/v1/element/rooms` 用它，与落盘形态的边查询（`inst_relate.anc CONTAINS`）同一口径。只问自身时
 /// BRAN 只剩自己的直段：只挂一个阀门、一个管帽的短支管一间房也答不出来，而它的阀门明明在房间里；
 /// 只算直接子层时 PIPE 一件都拿不到（管件是 PIPE 的孙层）。
-pub(crate) async fn lookup_with_members(
+pub async fn lookup_with_members(
     member: RefnoEnum,
     tree: Arc<DirectTreeService>,
 ) -> anyhow::Result<Value> {

@@ -569,8 +569,8 @@ fn the_registry_is_well_formed() {
 fn every_registered_test_exists() {
     let registry = registry();
     let lib_sources = rust_sources_under(&repo().join("src"));
-    let l3_suite = fs::read_to_string(repo().join("src/bin/l3_suite.rs"))
-        .expect("src/bin/l3_suite.rs")
+    let l3_suite = fs::read_to_string(repo().join("tools/aios-probes/src/bin/l3_suite.rs"))
+        .expect("tools/aios-probes/src/bin/l3_suite.rs")
         .replace("\r\n", "\n");
     let mut problems = Vec::new();
     for case in &registry.cases {

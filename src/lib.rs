@@ -86,10 +86,9 @@ fn open_process_instance_lock(path: &std::path::Path) -> std::io::Result<File> {
 /// 父进程 spawn 完子进程还有零点几秒才退出，deny-share 句柄随退出才释放；子进程
 /// 带着 `AIOS_RESTART_HANDOFF` 在窗口内重试，别因为抢跑一步就报「已有实例」死掉。
 /// 窗口外（平时）一次失败就是失败，语义不变。
-#[cfg(feature = "http_api")]
 fn open_lock_within_handoff_window(path: &std::path::Path) -> std::io::Result<File> {
     // 截止时刻只算一次：窗口是「从现在起最多 10 秒」，每轮重算就成了永不到期。
-    let deadline = crate::web_service::setup::handoff_deadline();
+    let deadline = crate::http_hook::handoff_deadline();
     loop {
         match open_process_instance_lock(path) {
             Ok(file) => return Ok(file),
@@ -104,11 +103,6 @@ fn open_lock_within_handoff_window(path: &std::path::Path) -> std::io::Result<Fi
             }
         }
     }
-}
-
-#[cfg(not(feature = "http_api"))]
-fn open_lock_within_handoff_window(path: &std::path::Path) -> std::io::Result<File> {
-    open_process_instance_lock(path)
 }
 
 /// The Unix branch's whole body, compiled on every platform on purpose: the
@@ -337,15 +331,9 @@ fn acquire_database_writer_lock(db_option: &DbOption) -> Result<(), String> {
     }
 }
 
-/// 重启交接（`/api/v1/setup/restart`）的重试截止时刻；没有 http_api 就没有交接，也就不重试。
-#[cfg(feature = "http_api")]
+/// 重启交接（`/api/v1/setup/restart`）的重试截止时刻；未注册 http_hook 时不重试。
 fn restart_handoff_deadline() -> Option<std::time::Instant> {
-    crate::web_service::setup::handoff_deadline()
-}
-
-#[cfg(not(feature = "http_api"))]
-fn restart_handoff_deadline() -> Option<std::time::Instant> {
-    None
+    crate::http_hook::handoff_deadline()
 }
 
 #[cfg(test)]
@@ -587,11 +575,9 @@ async fn prepare_room_resident_at_startup(db_option: &DbOption) {
     );
 }
 
-pub mod api;
 /// 基准用的计时探针（`AIOS_BENCH_TIMING=1` 才出声）。
 pub mod bench_probe;
 pub mod build_info;
-pub mod cata;
 pub mod consts;
 pub mod data_interface;
 pub use aios_rvm_check::e3d_query;
@@ -629,12 +615,15 @@ pub mod versioned_db;
 #[cfg(feature = "collab_relay")]
 pub use aios_relay as relay;
 
+pub mod events;
+
+pub mod http_hook;
+
 pub mod options;
 
-pub mod runtime_lag;
+pub mod room;
 
-#[cfg(feature = "http_api")]
-pub mod web_service;
+pub mod runtime_lag;
 
 // 添加options模块的重导出
 pub use options::DbOptionExt;
@@ -1295,8 +1284,7 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
 
     // 先把健康接口起起来，再做 watcher 的首次全目录扫描。扫描慢或阻断时，外部仍能
     // 从 /health 看到初始化快照，而不是只能等到扫描结束才连得上服务。
-    #[cfg(feature = "http_api")]
-    let web_task = {
+    let web_task = if crate::http_hook::is_registered() {
         let stage = startup_step_begin(
             "http",
             "绑定 HTTP 监听地址并起 Web 服务（bind 失败就地失败）",
@@ -1304,15 +1292,17 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
         let mgr = mgr.clone();
         // `start_configured` 等 bind 成功才返回：bind 失败此前是 spawn 任务里一句
         // stderr、主进程带着没 Web 的服务继续跑——那才是最难查的挂法。
-        let task = crate::web_service::start_configured(mgr)
+        let task = crate::http_hook::start_configured(mgr)
             .await
             .map_err(|error| anyhow::anyhow!("HTTP 服务绑定失败: {error:#}"))?;
         startup_step_done("http", stage, "");
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             if let Err(e) = task.await {
                 eprintln!("Web 服务异常退出: {e:?}");
             }
-        })
+        }))
+    } else {
+        None
     };
 
     // 先做首轮重扫、起批次 worker 并等待 SYST 等必备数据（Meta 相）完成入库，
@@ -1675,8 +1665,7 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     // 看门狗退出之后保持 Web 服务长驻，供前端触发 preview/execute 手动更新与按需生成。
     // `http_api_addr` 缺失时 Web 服务会兼容旧 `server_release_ip` 或回环默认值，因此这里
     // 不能再拿新键是否存在当成「Web 是否启用」的判据。
-    #[cfg(feature = "http_api")]
-    {
+    if let Some(web_task) = web_task {
         println!("Web 服务保持运行（Ctrl+C 退出）...");
         let _ = web_task.await;
     }
@@ -2393,14 +2382,13 @@ fn print_startup_complete_banner(
             println!("  数据面：ingest（整库基线 + 稳态增量窗口，推进 applied_sesno）")
         }
     }
-    #[cfg(feature = "http_api")]
-    {
+    if crate::http_hook::is_registered() {
         let ext = crate::get_db_option_ext();
-        let addr = crate::web_service::effective_http_api_addr(
+        let addr = crate::http_hook::effective_http_api_addr(
             ext.http_api_addr.as_deref(),
             &ext.server_release_ip,
         );
-        let public = crate::web_service::public_http_addr(&addr, ext.http_public_addr.as_deref());
+        let public = crate::http_hook::public_http_addr(&addr, ext.http_public_addr.as_deref());
         println!("  HTTP API：http://{public}/api/v1（监听 {addr}）");
     }
     println!("已进入增量更新监听：库文件一有变化就入队处理，往下的日志都是运行期输出。");
@@ -2813,11 +2801,14 @@ async fn run_read_through_core(db_option: DbOption) -> anyhow::Result<()> {
         "http",
         &format!(
             "绑定 HTTP 监听地址并起 Web 服务 enabled={}",
-            cfg!(feature = "http_api")
+            crate::http_hook::is_registered()
         ),
     );
-    #[cfg(feature = "http_api")]
-    let web_task = crate::web_service::start_configured(manager.clone()).await?;
+    let web_task = if crate::http_hook::is_registered() {
+        Some(crate::http_hook::start_configured(manager.clone()).await?)
+    } else {
+        None
+    };
     startup_step_done("http", stage, "");
     // HTTP 已就绪；这里只建立 dbnum 路由目录，不读取元素。
     // 属性与树服务按目标 RefNo 惰性访问，不建立全 MDB 元素骨架。
@@ -2973,16 +2964,12 @@ async fn run_read_through_core(db_option: DbOption) -> anyhow::Result<()> {
         }
     });
 
-    #[cfg(feature = "http_api")]
-    {
+    if let Some(web_task) = web_task {
         web_task.await??;
         return Ok(());
     }
-    #[cfg(not(feature = "http_api"))]
-    {
-        std::future::pending::<()>().await;
-        Ok(())
-    }
+    std::future::pending::<()>().await;
+    Ok(())
 }
 
 /// 运行app
@@ -3024,9 +3011,10 @@ pub async fn run_app(option: Option<DbOptionExt>) -> anyhow::Result<()> {
     // 送不出去。所以在这里拐进最小启动臂：不连库、不扫描，只绑 HTTP 供 /setup.html
     // 与 setup API；配置修好经 restart 口交接后，新进程自然走正常启动。
     // 库地址**填了但连不上**不算配置无效——那照旧走下面的正常失败，不盖真故障。
-    #[cfg(feature = "http_api")]
-    if let Some(reason) = crate::web_service::setup::setup_mode_reason(&db_option) {
-        return crate::web_service::setup::run_setup_mode(reason).await;
+    if crate::http_hook::is_registered()
+        && let Some(reason) = crate::http_hook::setup_mode_reason(&db_option)
+    {
+        return crate::http_hook::run_setup_mode(reason).await;
     }
     #[cfg(feature = "ws")]
     if crate::options::data_face().is_read_through() {

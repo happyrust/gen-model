@@ -198,7 +198,7 @@ impl Run {
         Self { progress, sampler }
     }
 
-    pub(crate) fn progress(&self) -> Arc<IngestProgress> {
+    pub fn progress(&self) -> Arc<IngestProgress> {
         self.progress.clone()
     }
 }

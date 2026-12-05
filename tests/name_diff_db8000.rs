@@ -10,7 +10,7 @@
 //!
 //! 跑法：`cargo test --test name_diff_db8000 -- --nocapture`
 
-#[path = "../src/bin/db8000_two_delete_fixture/archive.rs"]
+#[path = "../tools/aios-probes/src/bin/db8000_two_delete_fixture/archive.rs"]
 #[allow(dead_code)]
 mod archive;
 

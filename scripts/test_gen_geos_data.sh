@@ -27,7 +27,7 @@ case $choice in
         echo "🚀 执行快速测试..."
         echo "配置: 数据库24383, PRIM类型, 最多10个参考号"
         echo
-        cargo run --release --bin test_gen_geos_data -- --mode database --dbno 24383 --types PRIM --max-refnos 10 --trace --output quick_test_report.txt
+        cargo run --release -p aios-probes --features "legacy_model,legacy_diagnostics" --bin test_gen_geos_data -- --mode database --dbno 24383 --types PRIM --max-refnos 10 --trace --output quick_test_report.txt
         show_results "quick_test_report.txt"
         ;;
     2)
@@ -35,7 +35,7 @@ case $choice in
         echo "📊 执行标准测试..."
         echo "配置: 数据库24383, PRIM+LOOP类型, 最多50个参考号"
         echo
-        cargo run --release --bin test_gen_geos_data -- --mode database --dbno 24383 --types PRIM LOOP --max-refnos 50 --trace --output standard_test_report.txt
+        cargo run --release -p aios-probes --features "legacy_model,legacy_diagnostics" --bin test_gen_geos_data -- --mode database --dbno 24383 --types PRIM LOOP --max-refnos 50 --trace --output standard_test_report.txt
         show_results "standard_test_report.txt"
         ;;
     3)
@@ -43,7 +43,7 @@ case $choice in
         echo "🔍 执行完整测试..."
         echo "配置: 数据库24383, PRIM+LOOP+CATA类型, 最多200个参考号"
         echo
-        cargo run --release --bin test_gen_geos_data -- --mode database --dbno 24383 --types PRIM LOOP CATA --max-refnos 200 --trace --output full_test_report.txt
+        cargo run --release -p aios-probes --features "legacy_model,legacy_diagnostics" --bin test_gen_geos_data -- --mode database --dbno 24383 --types PRIM LOOP CATA --max-refnos 200 --trace --output full_test_report.txt
         show_results "full_test_report.txt"
         ;;
     4)
@@ -51,7 +51,7 @@ case $choice in
         echo "📦 执行批量测试..."
         echo "配置: 3组测试, 每组20个参考号"
         echo
-        cargo run --release --bin test_gen_geos_data -- --mode batch --dbno 24383 --types PRIM --batch-count 3 --batch-size 20 --trace --output batch_test_report.txt
+        cargo run --release -p aios-probes --features "legacy_model,legacy_diagnostics" --bin test_gen_geos_data -- --mode batch --dbno 24383 --types PRIM --batch-count 3 --batch-size 20 --trace --output batch_test_report.txt
         show_results "batch_test_report.txt"
         ;;
     5)
@@ -68,7 +68,7 @@ case $choice in
         echo "执行手动测试..."
         echo "参考号: $manual_refnos"
         echo
-        cargo run --release --bin test_gen_geos_data -- --mode manual --refnos "$manual_refnos" --trace --output manual_test_report.txt
+        cargo run --release -p aios-probes --features "legacy_model,legacy_diagnostics" --bin test_gen_geos_data -- --mode manual --refnos "$manual_refnos" --trace --output manual_test_report.txt
         show_results "manual_test_report.txt"
         ;;
     6)

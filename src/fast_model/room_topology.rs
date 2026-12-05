@@ -39,7 +39,7 @@ use crate::fast_model::room_model::{RoomPanelMap, room_panel_map_from_groups};
 
 /// 房间层级口径：默认按项目在编译期选定，也可通过 `DbOption.toml` 或运行期 `PUT /api/v1/rooms/rule` 覆盖。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) enum RoomHierarchy {
+pub enum RoomHierarchy {
     /// `FRMW` → 子 + 孙 `PANE`。
     Hd,
     /// `SBFR` → 直接子 `PANE`。
@@ -53,7 +53,7 @@ pub(crate) enum RoomHierarchy {
 
 impl RoomHierarchy {
     /// 按节点类型与面板层数构造口径；与内置口径一致时归并到内置变体以保持缓存键兼容。
-    pub(crate) fn from_rule(room_noun: &str, panel_depth: usize) -> Self {
+    pub fn from_rule(room_noun: &str, panel_depth: usize) -> Self {
         let noun = room_noun.trim().to_ascii_uppercase();
         let depth = panel_depth.clamp(1, 8);
         match (noun.as_str(), depth) {
@@ -67,7 +67,7 @@ impl RoomHierarchy {
     }
 
     /// 编译期默认层级口径；两个 project 特性都没开就是 `None`。
-    pub(crate) fn compile_default() -> Option<Self> {
+    pub fn compile_default() -> Option<Self> {
         #[cfg(feature = "project_hd")]
         return Some(Self::Hd);
         #[cfg(all(feature = "project_hh", not(feature = "project_hd")))]
@@ -77,7 +77,7 @@ impl RoomHierarchy {
     }
 
     /// 当前生效的层级口径（运行期热更新 > `DbOption.toml` > 编译期默认）；两个 project 特性都没开就是 `None`。
-    pub(crate) fn configured() -> Option<Self> {
+    pub fn configured() -> Option<Self> {
         let default = Self::compile_default()?;
         let (noun, depth) = crate::options::effective_room_hierarchy(
             default.room_noun(),
@@ -86,7 +86,7 @@ impl RoomHierarchy {
         Some(Self::from_rule(&noun, depth))
     }
 
-    pub(crate) fn room_noun(&self) -> &str {
+    pub fn room_noun(&self) -> &str {
         match self {
             Self::Hd => "FRMW",
             Self::Hh => "SBFR",
@@ -95,7 +95,7 @@ impl RoomHierarchy {
     }
 
     /// 面板离房间节点最多几层。
-    pub(crate) fn panel_depth(&self) -> usize {
+    pub fn panel_depth(&self) -> usize {
         match self {
             Self::Hd => 2,
             Self::Hh => 1,
@@ -106,7 +106,7 @@ impl RoomHierarchy {
 
 /// 一个房间节点及其名下面板——**未**过关键字与命名校验的原始形态。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct RoomGroup {
+pub struct RoomGroup {
     pub room: RefnoEnum,
     /// 文件里存的 NAME 原文（可能带前导 `/`）。
     pub name: String,
@@ -667,7 +667,7 @@ pub(crate) struct FrozenDesignSources {
 }
 
 /// [`load_room_groups_from_files`] 的回执。
-pub(crate) struct RoomGroupsFromFiles {
+pub struct RoomGroupsFromFiles {
     /// 见 [`FrozenDesignSources::composite`]。
     pub composite: String,
     /// 见 [`FrozenDesignSources::tokens`]。
@@ -682,7 +682,7 @@ pub(crate) struct RoomGroupsFromFiles {
 
 /// 摊平「按文件分好的分组」。房间从哪个文件来只有 `/health` 的点名要（见
 /// `room_resident::load_live_on` 的 `room_files`），别的读法照旧只看一整份分组。
-pub(crate) fn flatten_groups_by_file(by_file: Vec<(u32, Vec<RoomGroup>)>) -> Vec<RoomGroup> {
+pub fn flatten_groups_by_file(by_file: Vec<(u32, Vec<RoomGroup>)>) -> Vec<RoomGroup> {
     by_file.into_iter().flat_map(|(_, groups)| groups).collect()
 }
 
@@ -927,7 +927,7 @@ where
 /// 摘要为换代键、以令牌写启动参照、以分组算拓扑摘要，并按文件 dbnum 给「无几何按库」点名。
 ///
 /// `policy`：启动与开工前对齐读分组缓存；重新初始化房间模型全部重扫设计文件（Spec 036）。
-pub(crate) async fn load_room_groups_from_files(
+pub async fn load_room_groups_from_files(
     hierarchy: RoomHierarchy,
     policy: crate::fast_model::room_load::RoomLoadPolicy,
 ) -> anyhow::Result<RoomGroupsFromFiles> {

@@ -36,7 +36,7 @@ use crate::fast_model::room_resident::{
 const RECEIPT_FIELD: &str = "reinit_receipt";
 
 /// 谁触发的。现在只有「重新初始化房间模型」一个入口（`POST /api/v1/rooms/rebuild`）。
-pub(crate) const TRIGGER_ROOMS_REBUILD: &str = "rooms_rebuild";
+pub const TRIGGER_ROOMS_REBUILD: &str = "rooms_rebuild";
 
 /// 清单来源读到了时写进 `recompute.sources` 的值；读不出来时写的是原因。
 const SOURCE_READ: &str = "ok";
@@ -61,7 +61,7 @@ const TRIGGER_STARTUP_FULL_INIT: &str = "startup_full_init";
 /// 一次重新初始化的结局。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum ReinitState {
+pub enum ReinitState {
     /// 还在做。
     Running,
     /// 每一步都成了：清理、生成、锚点回填、每个库的重算、更新记录。
@@ -77,7 +77,7 @@ pub(crate) enum ReinitState {
 /// 做到哪一步了；失败时停在第一处失败的那一步。写出来的名字（`source-snapshot` 等）与进度帧的阶段名相同。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum ReinitStage {
+pub enum ReinitStage {
     Clear,
     SourceSnapshot,
     PanelGenerate,
@@ -104,7 +104,7 @@ impl ReinitStage {
 }
 
 /// 装载此刻做到生成阶段的哪一步（按进度帧）。重新生成整体失败时用它记「停在哪一步」。
-pub(crate) fn generating_stage_now() -> ReinitStage {
+pub fn generating_stage_now() -> ReinitStage {
     ReinitStage::generating_step(&crate::fast_model::room_resident::progress().phase)
         .unwrap_or(ReinitStage::SourceSnapshot)
 }
@@ -114,7 +114,7 @@ pub(crate) fn generating_stage_now() -> ReinitStage {
 /// 装载器自己的话（[`ResidentBuildError`]）是替启动首建与任务开工刷新写的，带一句「本轮止步、存量边不动」。
 /// 这条路上房间数据在生成之前就清掉了，照抄就是假话：只取它点名的形态与原因，后果按这条路的实情写。
 /// 外面套着的说明照留；不是那一类错误的原样带出。
-pub(crate) fn generate_failure(error: anyhow::Error) -> anyhow::Error {
+pub fn generate_failure(error: anyhow::Error) -> anyhow::Error {
     let Some(build) = error.downcast_ref::<ResidentBuildError>() else {
         return error;
     };
@@ -133,7 +133,7 @@ pub(crate) fn generate_failure(error: anyhow::Error) -> anyhow::Error {
 
 /// 清理段：清理之前各有多少。`None` = 没数（那一步没做，或数不出来），不是 0。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ClearCounts {
+pub struct ClearCounts {
     pub room_relate: Option<u64>,
     pub room_panel_relate: Option<u64>,
     pub room_panel_anchor: Option<u64>,
@@ -226,7 +226,7 @@ impl GenerateSection {
 
 /// 重算清单在库里的三路来源（另两路来自新模型，不读库）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SourceRoute {
+pub enum SourceRoute {
     Registered,
     ModelRows,
     PreviousRecord,
@@ -234,7 +234,7 @@ pub(crate) enum SourceRoute {
 
 impl SourceRoute {
     /// 点名时用的名字。
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Registered => "登记过水位的库",
             Self::ModelRows => "有模型行的库",
@@ -295,7 +295,7 @@ pub(crate) struct RowsAfter {
 
 /// 收尾时房间更新记录的去向。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RecordSettle {
+pub enum RecordSettle {
     Written,
     /// 该写，没写进库。
     WriteFailed,
@@ -330,7 +330,7 @@ pub(crate) struct StartupNote {
 
 /// 回执本体：`/health` 给的、库里存的都是这一份。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct ReinitReceipt {
+pub struct ReinitReceipt {
     pub state: ReinitState,
     pub stage: ReinitStage,
     pub trigger: String,
@@ -400,7 +400,7 @@ fn receipt_slot() -> &'static RwLock<Option<ReinitReceipt>> {
 }
 
 /// 最近一次回执（进程内那份）。
-pub(crate) fn latest() -> Option<ReinitReceipt> {
+pub fn latest() -> Option<ReinitReceipt> {
     receipt_slot()
         .read()
         .unwrap_or_else(PoisonError::into_inner)
@@ -408,7 +408,7 @@ pub(crate) fn latest() -> Option<ReinitReceipt> {
 }
 
 /// `/api/v1/health → room_build.reinit`：最近一次重新初始化的回执；从没跑过（库里也没有）是 `null`。
-pub(crate) fn health() -> serde_json::Value {
+pub fn health() -> serde_json::Value {
     health_of(
         latest().as_ref(),
         &crate::fast_model::room_resident::progress().phase,
@@ -433,7 +433,7 @@ fn health_of(receipt: Option<&ReinitReceipt>, live_phase: &str) -> serde_json::V
 }
 
 /// 正在做的这一次。每记一笔，进程内那份就跟着换，`/health` 随时看得到做到哪了；[`ReinitRun::finish`] 定结局并落库。
-pub(crate) struct ReinitRun<'a> {
+pub struct ReinitRun<'a> {
     slot: &'a RwLock<Option<ReinitReceipt>>,
     receipt: ReinitReceipt,
     started: Instant,
@@ -490,12 +490,12 @@ impl Drop for ReinitRun<'_> {
 
 impl ReinitRun<'static> {
     /// 开张：状态「进行中」，进程内那份立刻换成这一份。
-    pub(crate) fn open(trigger: &str, stage: ReinitStage) -> Self {
+    pub fn open(trigger: &str, stage: ReinitStage) -> Self {
         Self::open_in(receipt_slot(), trigger, stage)
     }
 
     /// 收尾：定结局、落库（进程主库）、换进程内那份。
-    pub(crate) async fn finish(self) -> ReinitReceipt {
+    pub async fn finish(self) -> ReinitReceipt {
         self.finish_on(&aios_core::SUL_DB).await
     }
 
@@ -593,19 +593,19 @@ impl<'a> ReinitRun<'a> {
     }
 
     /// 进入下一步。
-    pub(crate) fn enter(&mut self, stage: ReinitStage) {
+    pub fn enter(&mut self, stage: ReinitStage) {
         self.receipt.stage = stage;
         self.publish();
     }
 
     /// 新模型装好了：生成段照这份模型的装载报告填。
-    pub(crate) fn note_generated(&mut self, model: &ResidentRoomModel, duration_ms: u64) {
+    pub fn note_generated(&mut self, model: &ResidentRoomModel, duration_ms: u64) {
         self.receipt.generate = Some(GenerateSection::of_model(model, duration_ms));
         self.publish();
     }
 
     /// 重新生成整体没成：记下停在哪一步、为什么。
-    pub(crate) fn note_generate_failed(&mut self, stage: ReinitStage, error: impl Into<String>) {
+    pub fn note_generate_failed(&mut self, stage: ReinitStage, error: impl Into<String>) {
         self.receipt.stage = stage;
         self.fail(format!("重新生成房间模型失败：{}", error.into()));
         self.publish();
@@ -624,7 +624,7 @@ impl<'a> ReinitRun<'a> {
 
     /// 三路都读过了：没被点名读不出来的，就是读到了。`model_row_dbnums` 是「有模型行的库」那一路读到的库号；
     /// 那一路读不出来时不采信——传进来的只会是顶替用的空清单，拿它当「一个有模型的库都没有」就是假话。
-    pub(crate) fn note_sources_settled(&mut self, model_row_dbnums: &[u32]) {
+    pub fn note_sources_settled(&mut self, model_row_dbnums: &[u32]) {
         let sources = &mut self.recompute_section().sources;
         for route in [
             SourceRoute::Registered,
@@ -643,7 +643,7 @@ impl<'a> ReinitRun<'a> {
     }
 
     /// 库内三路来源至少一路读不出来（D1，清理之前就中止）：逐路点名；读到了的那几路照记「读到了」。
-    pub(crate) fn note_sources_unreadable(&mut self, unreadable: &SourcesUnreadable) {
+    pub fn note_sources_unreadable(&mut self, unreadable: &SourcesUnreadable) {
         for (route, error) in &unreadable.routes {
             self.note_source_unreadable(*route, error.clone());
         }
@@ -651,7 +651,7 @@ impl<'a> ReinitRun<'a> {
     }
 
     /// 盘上的房间输入缓存清掉了：删了多少项。
-    pub(crate) fn note_cache_cleared(&mut self, files: u64) {
+    pub fn note_cache_cleared(&mut self, files: u64) {
         self.receipt
             .clear
             .get_or_insert_with(Default::default)
@@ -661,7 +661,7 @@ impl<'a> ReinitRun<'a> {
 
     /// 盘上的房间输入缓存没清完（卡在某一项上）：库还没动。已经删掉的几项照实记——缓存只管加速，
     /// 少了的下次装载会从设计文件重新生成。
-    pub(crate) fn note_cache_clear_failed(&mut self, error: &CacheClearError) {
+    pub fn note_cache_clear_failed(&mut self, error: &CacheClearError) {
         self.fail(format!("清理盘上的房间输入缓存失败：{error}"));
         self.receipt
             .clear
@@ -673,7 +673,7 @@ impl<'a> ReinitRun<'a> {
     /// 库内清理那笔事务里一并写进库的回执：与此刻进程内这份相同，只是「清理已提交」「已落库」——事务提交即生效，
     /// 回滚则库里还是上一次的回执。进程在清理之后、收尾之前没了的话，重启读回的就是它：状态「进行中」读回时
     /// 改记「被中断」（[`as_read_back`]），`clear_committed` 说明库里的房间数据已经清了、需要补齐（FR-033）。
-    pub(crate) fn clear_marker(&self) -> String {
+    pub fn clear_marker(&self) -> String {
         let mut marker = self.receipt.clone();
         marker.clear_committed = true;
         marker.persisted = true;
@@ -681,7 +681,7 @@ impl<'a> ReinitRun<'a> {
     }
 
     /// 库内清理提交了：记下清理之前各有多少。盘上缓存那一格是先前记的，留着。
-    pub(crate) fn note_cleared(&mut self, counts: ClearCounts) {
+    pub fn note_cleared(&mut self, counts: ClearCounts) {
         let cache_files = self.receipt.clear.and_then(|clear| clear.cache_files);
         self.receipt.clear = Some(ClearCounts {
             cache_files: counts.cache_files.or(cache_files),
@@ -692,13 +692,13 @@ impl<'a> ReinitRun<'a> {
     }
 
     /// 库内清理没成（事务回滚，什么都没删）。
-    pub(crate) fn note_clear_failed(&mut self, error: impl Into<String>) {
+    pub fn note_clear_failed(&mut self, error: impl Into<String>) {
         self.fail(format!("清理库里的房间数据失败：{}", error.into()));
         self.publish();
     }
 
     /// 面板锚点回填好了。
-    pub(crate) fn note_anchors(&mut self, rooms: usize, panels: usize) {
+    pub fn note_anchors(&mut self, rooms: usize, panels: usize) {
         self.set_anchors(AnchorBackfill {
             rooms: Some(rooms),
             panels: Some(panels),
@@ -707,7 +707,7 @@ impl<'a> ReinitRun<'a> {
     }
 
     /// 面板锚点没回填上：表已经清了，这是一处失败。
-    pub(crate) fn note_anchor_failure(&mut self, error: impl Into<String>) {
+    pub fn note_anchor_failure(&mut self, error: impl Into<String>) {
         let error = error.into();
         self.fail(format!("面板锚点回填失败：{error}"));
         self.set_anchors(AnchorBackfill {
@@ -725,7 +725,7 @@ impl<'a> ReinitRun<'a> {
     }
 
     /// 逐库重算开工：清单里有多少个库。
-    pub(crate) fn begin_recompute(&mut self, targets: usize) {
+    pub fn begin_recompute(&mut self, targets: usize) {
         self.receipt.stage = ReinitStage::EdgeRecompute;
         self.recompute_started = Some(Instant::now());
         self.recompute_section().targets = targets;
@@ -734,14 +734,14 @@ impl<'a> ReinitRun<'a> {
     }
 
     /// 一个库算完了（成没成都记）。
-    pub(crate) fn note_library(&mut self, library: LibraryRoomRecompute) {
+    pub fn note_library(&mut self, library: LibraryRoomRecompute) {
         self.recompute_section().libraries.push(library);
         self.refresh_recompute_totals();
         self.publish();
     }
 
     /// 房间更新记录的去向。
-    pub(crate) fn note_record(&mut self, settle: RecordSettle) {
+    pub fn note_record(&mut self, settle: RecordSettle) {
         self.recompute_section().record_written = Some(settle == RecordSettle::Written);
         if settle == RecordSettle::WriteFailed {
             self.fail("房间更新记录没写进库（下次启动会补检）".to_owned());
@@ -868,7 +868,7 @@ pub(crate) fn render_receipt_write(receipt: &ReinitReceipt) -> String {
 
 /// `reinit_receipt = '<回执文本>'`：写那一格的赋值片段。收尾落库（[`render_receipt_write`]）与库内清理事务里的
 /// 标记（`web_service::handlers::clear_room_rebuild_edges_on`）是同一种写法，读回来逐字相等。
-pub(crate) fn receipt_assignment(text: &str) -> String {
+pub fn receipt_assignment(text: &str) -> String {
     format!("{RECEIPT_FIELD} = '{}'", escape_surql_str(text))
 }
 
@@ -1280,7 +1280,7 @@ fn report_startup_completion(receipt: &ReinitReceipt) {
 // ---------------------------------------------------------------------------
 
 /// 重算清单在库里的三路来源各自读到了什么；读不出来的那一路带着原因。
-pub(crate) struct SourceReads {
+pub struct SourceReads {
     /// 登记过水位的库：`(库号, 库类型)`。
     pub registered: Result<Vec<(u32, String)>, String>,
     /// 有模型行的库。
@@ -1291,7 +1291,7 @@ pub(crate) struct SourceReads {
 
 /// 三路都读到了：原样交给 `room_recompute::room_rebuild_targets`。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct InDbSources {
+pub struct InDbSources {
     pub registered: Vec<(u32, String)>,
     pub model_rows: Vec<u32>,
     pub previous_record: Vec<u32>,
@@ -1299,7 +1299,7 @@ pub(crate) struct InDbSources {
 
 /// 至少一路读不出来。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SourcesUnreadable {
+pub struct SourcesUnreadable {
     /// 读不出来的各路与原因，按「登记过水位 / 有模型行 / 上一笔记录」的固定次序。
     pub routes: Vec<(SourceRoute, String)>,
     /// 「有模型行的库」那一路读到的库号；那一路读不出来是 `None`。
@@ -1309,7 +1309,7 @@ pub(crate) struct SourcesUnreadable {
 impl SourceReads {
     /// 三路读齐才算数（D1）：清理是整表删除，少读一路就会有库被清掉却不补算，所以任何一路读不出来都在
     /// 清理之前中止，并点名是哪几路、为什么。读到的内容原样交出去，不增不减。
-    pub(crate) fn settle(self) -> Result<InDbSources, SourcesUnreadable> {
+    pub fn settle(self) -> Result<InDbSources, SourcesUnreadable> {
         match (self.registered, self.model_rows, self.previous_record) {
             (Ok(registered), Ok(model_rows), Ok(previous_record)) => Ok(InDbSources {
                 registered,
@@ -1350,7 +1350,7 @@ pub(crate) enum CacheEntry {
 
 /// 清盘上缓存没清完：卡在哪一项、为什么、此前已经删掉几项。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CacheClearError {
+pub struct CacheClearError {
     pub removed: u64,
     pub path: PathBuf,
     pub reason: String,
@@ -1437,7 +1437,7 @@ fn remove_cache_entry(path: &Path, entry: CacheEntry) -> std::io::Result<()> {
 
 /// 清空盘上的房间输入缓存 `<meshes_dir>/room-input-cache`（FR-002），返回删掉的条目数。只动这一个目录里的条目：
 /// 与构件模型共用的 `.mesh` 文件在它的上一级，一个不碰（FR-004）。删文件放到阻塞线程上做。
-pub(crate) async fn clear_room_input_cache() -> Result<u64, CacheClearError> {
+pub async fn clear_room_input_cache() -> Result<u64, CacheClearError> {
     let dir = crate::options::meshes_dir().join(ROOM_INPUT_CACHE_DIR);
     let named = dir.clone();
     match tokio::task::spawn_blocking(move || clear_cache_dir_with(&dir, &mut remove_cache_entry))
@@ -1454,7 +1454,7 @@ pub(crate) async fn clear_room_input_cache() -> Result<u64, CacheClearError> {
 
 /// [`invalidate_in_process`] 放掉了什么（日志用）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct InProcessInvalidation {
+pub struct InProcessInvalidation {
     /// 分组缓存放掉的代数。
     pub group_generations: usize,
     /// 房间模型、面板网格、换代段。
@@ -1471,7 +1471,7 @@ pub(crate) struct InProcessInvalidation {
 /// FR-003 里另外两项——水位镜像、已盖章代号镜像——是库上那两格的镜像，留在入口函数里紧跟库内清理成功的那一支
 /// （写库成功即作废镜像；`web_service` 那边的源码钉认这个位置）。开工前对齐的失败退避账**不清**：
 /// 那本账只许开工前对齐一处写，按文件版本键生效，重新初始化成功后装上的模型与该键一致，留着无害。
-pub(crate) fn invalidate_in_process() -> InProcessInvalidation {
+pub fn invalidate_in_process() -> InProcessInvalidation {
     let group_generations = crate::fast_model::room_topology::clear_group_cache();
     let rooms = crate::fast_model::room_resident::forget_installed_models();
     let parked_reverse = crate::data_interface::room_reverse::clear_all();
@@ -1646,8 +1646,8 @@ mod tests {
         for (caller, source) in [
             ("lib.rs", include_str!("../lib.rs")),
             (
-                "web_service/handlers.rs",
-                include_str!("../web_service/handlers.rs"),
+                "crates/aios-server/src/handlers/rooms.rs",
+                include_str!("../../crates/aios-server/src/handlers/rooms.rs"),
             ),
         ] {
             assert!(
@@ -2807,13 +2807,14 @@ mod tests {
     /// 收尾落库；启动时从库里读回。少一处，「上一次做了什么」就没有、只在进程里、或者重启就丢。
     #[test]
     fn the_receipt_is_served_by_health_settled_on_every_exit_and_restored_at_startup() {
-        let handlers = include_str!("../web_service/handlers.rs");
+        let handlers_rooms = include_str!("../../crates/aios-server/src/handlers/rooms.rs");
+        let handlers_health = include_str!("../../crates/aios-server/src/handlers/health.rs");
         assert!(
-            handlers.contains(r#""reinit": crate::fast_model::room_reinit::health(),"#),
+            handlers_health.contains(r#""reinit": aios_database::fast_model::room_reinit::health(),"#),
             "/health 的 room_build 要挂上 reinit 这一格"
         );
 
-        let rebuild = function_text(handlers, "async fn run_rooms_rebuild(");
+        let rebuild = function_text(handlers_rooms, "async fn run_rooms_rebuild(");
         let mut rest = rebuild;
         while let Some((before, after)) = rest.split_once("return;") {
             assert!(

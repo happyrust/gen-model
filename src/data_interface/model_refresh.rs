@@ -1053,8 +1053,12 @@ mod tests {
         );
         assert!(!body.contains("model_db_adapter::enqueue_roots_write_behind("));
         assert!(
-            include_str!("../fast_model/e3d_model_service.rs")
-                .contains("model_write_behind::publish")
+            concat!(
+                include_str!("../fast_model/e3d_model_service.rs"),
+                "\n",
+                include_str!("../fast_model/e3d_model_service/delta_publish.rs"),
+            )
+            .contains("model_write_behind::publish")
         );
         assert!(body.contains("memory=ready durable=pending"));
     }

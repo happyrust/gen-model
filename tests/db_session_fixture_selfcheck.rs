@@ -10,25 +10,25 @@
 //! 离线、零外部依赖，与 CI 现跑的 `db8000_two_delete_fixture` 用同一份夹具：
 //! `cargo test --test db_session_fixture_selfcheck -- --nocapture`
 
-#[path = "../src/bin/db8000_two_delete_fixture/archive.rs"]
+#[path = "../tools/aios-probes/src/bin/db8000_two_delete_fixture/archive.rs"]
 #[allow(dead_code)]
 mod issue019;
 
-#[path = "../src/bin/db_session_fixture/format.rs"]
+#[path = "../tools/aios-probes/src/bin/db_session_fixture/format.rs"]
 #[allow(dead_code)]
 mod format;
 
-#[path = "../src/bin/db_session_fixture/archive_util.rs"]
+#[path = "../tools/aios-probes/src/bin/db_session_fixture/archive_util.rs"]
 #[allow(dead_code)]
 mod archive_util;
 
-#[path = "../src/bin/db_session_fixture/session_cut.rs"]
+#[path = "../tools/aios-probes/src/bin/db_session_fixture/session_cut.rs"]
 #[allow(dead_code)]
 mod session_cut;
 
 // 与 bin 根同名声明，`pipeline` 内部的 `crate::format` 等路径在两个 crate 里
 // 都解析得到——测试跑的是 bin 那一份实现本体，不是它的复制品。
-#[path = "../src/bin/db_session_fixture/pipeline.rs"]
+#[path = "../tools/aios-probes/src/bin/db_session_fixture/pipeline.rs"]
 #[allow(dead_code)]
 mod pipeline;
 

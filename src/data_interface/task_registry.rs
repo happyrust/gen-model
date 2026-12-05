@@ -229,7 +229,7 @@ pub struct TaskEntry {
 impl TaskEntry {
     /// 一行空白任务：只有身份与入队时刻，其余全缺席。新增 kind 的建行从它起改几个字段，
     /// 不再把三十行全字段字面量再抄一遍。
-    pub(crate) fn blank(task_id: &str, kind: &'static str, project: &str) -> TaskEntry {
+    pub fn blank(task_id: &str, kind: &'static str, project: &str) -> TaskEntry {
         TaskEntry {
             task_id: task_id.to_string(),
             kind,
@@ -326,7 +326,6 @@ fn settle_step(entry: &mut TaskEntry, now: DateTime<Local>, ok: bool) {
 /// `roots[].target_refno` 为 `a/b`）：浏览器端据 `roots` 就能在收口前把「正在重算的根」
 /// 标出来，而不必再回 `GET /tasks/{id}`。`roots` 只是样本（`model_update_pending` 建行
 /// 时最多放 10 条，其余计入 `root_samples_truncated`），与 REST 任务详情里的同一份。
-#[cfg(feature = "http_api")]
 fn model_drain_started_payload(
     task_id: &str,
     project: &str,
@@ -349,7 +348,6 @@ fn model_drain_started_payload(
 /// 生成根求交，决定重载哪几根，缺了 `kind` 它连「这是不是一页模型消化」都分不出来，
 /// 只能对任何 `task_finished` 都去 REST 对齐一遍。`result` 即 `finish_model_drain_task`
 /// 交上来的 `{completed, failed, unstarted, claimed_epoch, current_epoch, yield_reason, failures}`。
-#[cfg(feature = "http_api")]
 fn model_drain_finished_payload(entry: &TaskEntry) -> serde_json::Value {
     serde_json::json!({
         "task_id": entry.task_id,
@@ -499,7 +497,6 @@ impl TaskRegistry {
         total: u32,
         detail: serde_json::Value,
     ) {
-        #[cfg(feature = "http_api")]
         let started_payload = model_drain_started_payload(task_id, project, total, &detail);
         let now = Local::now().to_rfc3339();
         self.insert_entry(TaskEntry {
@@ -539,9 +536,8 @@ impl TaskRegistry {
             supersedes: Vec::new(),
             changes_total: None,
         });
-        #[cfg(feature = "http_api")]
-        crate::web_service::events::publish(
-            crate::web_service::events::Topic::Tasks,
+        crate::events::publish(
+            crate::events::Topic::Tasks,
             "task_started",
             Some(task_id.to_string()),
             started_payload,
@@ -1246,7 +1242,6 @@ impl TaskRegistry {
         // `batch_worker` 在自己的调用点发（带它们各自的 result 形状），这里再发一次
         // 就是同一收口两条事件。载荷在锁内拼好、锁外发——broadcast 不阻塞，但没必要
         // 让别的读者等一次 JSON 拼装。
-        #[cfg(feature = "http_api")]
         let mut finished_payload: Option<serde_json::Value> = None;
         let mut finished_entry: Option<TaskEntry> = None;
         {
@@ -1266,7 +1261,6 @@ impl TaskRegistry {
                 entry.finished_at = Some(now.to_rfc3339());
                 entry.stall_deadline = None;
                 entry.result = Some(result);
-                #[cfg(feature = "http_api")]
                 if entry.kind == TASK_KIND_MODEL_DRAIN {
                     finished_payload = Some(model_drain_finished_payload(entry));
                 }
@@ -1277,10 +1271,9 @@ impl TaskRegistry {
         if let Some(entry) = finished_entry.as_ref() {
             record_history(entry);
         }
-        #[cfg(feature = "http_api")]
         if let Some(payload) = finished_payload {
-            crate::web_service::events::publish(
-                crate::web_service::events::Topic::Tasks,
+            crate::events::publish(
+                crate::events::Topic::Tasks,
                 "task_finished",
                 Some(task_id.to_string()),
                 payload,
@@ -2165,11 +2158,10 @@ mod tests {
 
     /// 把 broadcast 里此刻攒着的、属于 `task_id` 的事件全部取出（其它测试并行发的
     /// 事件不算；`Lagged` 说明别的测试灌得太快，跳过继续取——我们的两条就在后面）。
-    #[cfg(feature = "http_api")]
     fn drain_events_for(
-        rx: &mut tokio::sync::broadcast::Receiver<crate::web_service::events::WsEvent>,
+        rx: &mut tokio::sync::broadcast::Receiver<crate::events::WsEvent>,
         task_id: &str,
-    ) -> Vec<crate::web_service::events::WsEvent> {
+    ) -> Vec<crate::events::WsEvent> {
         use tokio::sync::broadcast::error::TryRecvError;
         let mut out = Vec::new();
         loop {
@@ -2186,10 +2178,9 @@ mod tests {
         out
     }
 
-    #[cfg(feature = "http_api")]
     #[test]
     fn model_drain_claim_and_settle_are_mirrored_to_ws_tasks_topic() {
-        use crate::web_service::events::{Topic, event_sender};
+        use crate::events::{Topic, event_sender};
 
         let mut rx = event_sender().subscribe();
         let registry = TaskRegistry::default();
@@ -2244,10 +2235,9 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "http_api")]
     #[test]
     fn non_drain_rows_do_not_publish_from_the_registry() {
-        use crate::web_service::events::event_sender;
+        use crate::events::event_sender;
 
         let mut rx = event_sender().subscribe();
         let registry = TaskRegistry::default();

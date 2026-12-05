@@ -26,7 +26,7 @@ export RUST_BACKTRACE=1
 
 echo "2. 编译项目..."
 cd ..
-cargo build --release --bin performance_test
+cargo build --release -p aios-probes --features "legacy_model,legacy_diagnostics" --bin performance_test
 
 echo "3. 运行性能测试..."
 

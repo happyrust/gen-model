@@ -337,7 +337,7 @@ fn return_freed_memory_to_system() {
 fn return_freed_memory_to_system() {}
 
 /// `/health.model_cache.idle_release` 的读数。
-pub(crate) fn snapshot() -> IdleReleaseSnapshot {
+pub fn snapshot() -> IdleReleaseSnapshot {
     let (idle_seconds, overlay_roots) = configured();
     let watch = watch();
     IdleReleaseSnapshot {
@@ -447,9 +447,9 @@ mod tests {
     /// （先退页再放缓存，等于没退）。
     #[test]
     fn every_generation_notes_its_use_and_the_release_drops_before_it_compacts() {
-        let service = include_str!("e3d_model_service.rs").replace("\r\n", "\n");
+        let service = include_str!("e3d_model_service/input_cache.rs").replace("\r\n", "\n");
         let lookup = service
-            .split_once("\nfn generation_input(\n")
+            .split_once("fn generation_input(\n")
             .expect("generation_input")
             .1
             .split_once("\n}\n")

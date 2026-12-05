@@ -60,6 +60,15 @@ pub mod waiver;
 /// 项目级版本化规则包治理（#513 M2-3：`enabled` / `threshold_mm` / `severity` + CAS 回滚）。
 pub mod governance;
 
+/// 规则校验数据就绪度自检（#513 M3-1）。
+pub mod readiness;
+
+/// 规则校验增量局部重算（#513 M3-2）。
+pub mod delta;
+
+/// 统一异步规则校验编排器（#513）。
+pub mod orchestrator;
+
 pub const UNIT: &str = "mm";
 /// 每条规则最多回报多少条违规（再多的截断，由 `truncated` 标记说明）。
 pub const MAX_VIOLATIONS_PER_RULE: usize = 500;
@@ -2735,7 +2744,7 @@ fn aabb_union(a: &Aabb, b: &Aabb) -> Aabb {
 
 /// 按所属设备合并树条目的盒：键是最近的 EQUI 祖先，值是名下全部条目盒的并集。管道、风管、桥架与
 /// 结构类条目不会挂在设备下面，跳过以省掉祖先查找。
-pub fn equipment_unions(entries: &[Item], attrs: &dyn ElementAttributes) -> HashMap<RefU64, Aabb> {
+pub(crate) fn equipment_unions(entries: &[Item], attrs: &dyn ElementAttributes) -> HashMap<RefU64, Aabb> {
     equipment_unions_from(
         entries.iter().map(|e| (e.refno, e.noun.as_str(), e.aabb)),
         attrs,
@@ -5574,9 +5583,8 @@ impl<'a> BatchEvalCache<'a> {
 }
 
 /// 在给定内存空间快照上执行指定空间规则（供 `delta.rs` 单测与等价对拍共用真实 `BatchEvalCache` 路径）。
-#[cfg(any(test, feature = "test-helpers"))]
-#[doc(hidden)]
-pub fn evaluate_spatial_snapshot_for_test(
+#[cfg(test)]
+pub(crate) fn evaluate_spatial_snapshot_for_test(
     rules: &[&'static RuleSpec],
     entries: &[Item],
     tubes: &HashMap<RefU64, Aabb>,

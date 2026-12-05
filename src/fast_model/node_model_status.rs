@@ -1025,7 +1025,7 @@ pub struct NodeDataIngest {
 
 /// 入口：人确认后带出节点所属库（Spec 041）。只定库、不读模型侧的文件；判定与只读检查和生成预检同一份，
 /// 走到 `would_enqueue` 才调 `enqueue`。
-pub(crate) async fn node_data_ingest<P, E, F>(
+pub async fn node_data_ingest<P, E, F>(
     tree: Arc<DirectTreeService>,
     node: RefNo,
     probes: &P,

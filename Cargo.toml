@@ -10,8 +10,8 @@ build = "build.rs"
 # target/（OCC 只编一次）。default-members 钉在根 package，日常 cargo build/test
 # 行为不变；绑定构建走 python/ 目录的 maturin（docs/plans/2026-08-11-python-binding-api-plan.md）。
 [workspace]
-members = [".", "python", "tools/aios-patch", "pipe-model", "crates/aios-relay", "crates/aios-mbd", "crates/aios-review", "crates/aios-rule-check", "crates/aios-rvm-check", "crates/aios-mesh-tessellate", "crates/aios-surface-clearance", "crates/aios-scosel", "crates/aios-db-hex", "crates/aios-e3d-record"]
-default-members = ["."]
+members = [".", "python", "tools/aios-patch", "tools/aios-probes", "pipe-model", "crates/aios-relay", "crates/aios-mbd", "crates/aios-review", "crates/aios-rule-check", "crates/aios-rvm-check", "crates/aios-mesh-tessellate", "crates/aios-surface-clearance", "crates/aios-scosel", "crates/aios-db-hex", "crates/aios-e3d-record", "crates/aios-server"]
+default-members = [".", "crates/aios-server"]
 resolver = "3"
 
 [lib]
@@ -70,36 +70,10 @@ profile = []                                                          #性能分
 #前端Web服务(REST+WebSocket)。jsonwebtoken / base64 / uuid 是三维校审域（`web_service::review`，
 # docs/plans/2026-09-12-review-backend-port-plan.md §5 T1）的 JWT 签发校验与表单/附件 id 生成所需，
 # 只跟着 http_api 走，不进核心库。
-http_api = [
-    "dep:axum",
-    "dep:tower-http",
-    "dep:toml_edit",
-    "dep:jsonwebtoken",
-    "dep:base64",
-    "dep:uuid",
-    "dep:aios-review",
-]
+# HTTP 服务已迁出至独立 crate `crates/aios-server`，此处保留空特性位兼容旧命令行。
+http_api = []
+test-helpers = []
 rvm_verify = ["dep:rvm-rs", "aios-rvm-check/rvm_verify"]                                           #RVM 基准对拍（rvm_verify 探针）
-
-[[bin]]
-name = "rvm_verify"
-path = "src/bin/rvm_verify.rs"
-required-features = ["rvm_verify"]
-
-[[bin]]
-name = "rvm_generated_obj_compare"
-path = "src/bin/rvm_generated_obj_compare.rs"
-required-features = ["rvm_verify"]
-
-[[bin]]
-name = "performance_test"
-path = "src/bin/performance_test.rs"
-required-features = ["legacy_model", "legacy_diagnostics"]
-
-[[bin]]
-name = "test_gen_geos_data"
-path = "src/bin/test_gen_geos_data.rs"
-required-features = ["legacy_model", "legacy_diagnostics"]
 
 [[example]]
 name = "performance_test_example"
@@ -202,7 +176,6 @@ plant-mbd = { path = "../vendor/plant-mbd/crates/plant-mbd" }
 pipe-model = { path = "pipe-model" }
 aios-relay = { path = "crates/aios-relay", optional = true }
 aios-mbd = { path = "crates/aios-mbd" }
-aios-review = { path = "crates/aios-review", optional = true }
 aios-rule-check = { path = "crates/aios-rule-check" }
 aios-rvm-check = { path = "crates/aios-rvm-check" }
 aios-mesh-tessellate = { path = "crates/aios-mesh-tessellate" }
@@ -268,20 +241,6 @@ rand = "0.9.0"
 toml = "0.8.19"
 pollster = "0.4.0"
 async-std = "1.13.1"
-# `multipart`：校审附件上传 `POST /api/review/attachments`（旧端 50MB 上限，路由单独放宽 body 限制；
-# docs/plans/2026-09-12-review-backend-port-plan.md §1.4 第 3 条）。
-axum = { version = "0.8.9", features = ["ws", "multipart"], optional = true }
-tower-http = { version = "0.6", features = ["cors", "trace", "fs", "compression-gzip"], optional = true }
-# 三维校审域依赖（同上 plan §5 T1；版本与旧端 plant-model-gen 对齐，Cargo.lock 里已有同版传递依赖，不引入新包）：
-# jsonwebtoken —— `[review_auth]` / `[platform_auth]` JWT 签发与校验；
-# base64 —— JWT debug 直通与 URL-safe 编解码；uuid —— form_id / 附件 stored_name 生成。
-jsonwebtoken = { version = "9.0", optional = true }
-base64 = { version = "0.22", optional = true }
-uuid = { version = "1", features = ["v4", "serde"], optional = true }
-# 配置向导（/api/v1/setup）的写盘口：外科手术式改键，注释与未知键原样保留
-# （docs/plans/2026-09-09-setup-wizard-web-frontend.md Q12）。普通 `toml` 做不到——
-# 它 round-trip 会丢注释，而 DbOption.toml 的注释是决策史。
-toml_edit = { version = "0.22", optional = true }
 rmcp = { version = "=3.1.1", features = ["server", "transport-io"] }
 
 # ── 自研 crate 的本地重定向（默认关闭）────────────────────────────────────
@@ -344,10 +303,6 @@ windows-sys = { version = "0.59", features = [
 
 [dev-dependencies]
 aios-relay = { path = "crates/aios-relay", features = ["test-helpers"] }
-aios-rule-check = { path = "crates/aios-rule-check", features = ["test-helpers"] }
-# 校审域 handler 级单测用 `tower::ServiceExt::oneshot` 直接打 Router（旧端 82 个单测同一写法，
-# docs/plans/2026-09-12-review-backend-port-plan.md §6 A7）；tower 本就是 axum 的传递依赖，这里只是显式化。
-tower = { version = "0.5", features = ["util"] }
 # 属性测试（model-version-timeline-scrub 的后端 Correctness Properties）。
 proptest = "1"
 

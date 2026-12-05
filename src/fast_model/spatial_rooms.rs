@@ -210,7 +210,7 @@ pub fn list_rooms(attrs: &dyn ElementAttributes) -> RoomsResponse {
 /// 清单，连同它所依据的那一代常驻模型（没有清单可给时为 `None`）。
 ///
 /// `member_counts=1` 要按**这份清单自己的**面板去数构件数：再取一次模型可能已经换代，数出来的就不是清单上这几间房的。
-pub(crate) fn list_rooms_with_model(
+pub fn list_rooms_with_model(
     attrs: &dyn ElementAttributes,
 ) -> (RoomsResponse, Option<Arc<ResidentRoomModel>>) {
     let availability = rooms_availability();

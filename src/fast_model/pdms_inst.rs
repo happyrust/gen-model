@@ -1933,7 +1933,15 @@ mod tests {
             "探针必须在清扫之后：sweep={sweep_at} probe={probe_at}"
         );
 
-        let idle = include_str!("../data_interface/batch_worker.rs");
+        let idle = concat!(
+            include_str!("../data_interface/batch_worker/task_context.rs"),
+            "\n",
+            include_str!("../data_interface/batch_worker/failure_ledger.rs"),
+            "\n",
+            include_str!("../data_interface/batch_worker/runner.rs"),
+            "\n",
+            include_str!("../data_interface/batch_worker.rs"),
+        );
         assert!(
             !idle.contains("probe_booled_flat_regression_after_migration"),
             "探针的谓词无索引，不得进空闲轮（FR-1）"

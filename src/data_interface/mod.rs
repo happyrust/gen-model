@@ -213,7 +213,7 @@ pub mod geom_error;
 
 pub mod embedded_surql;
 
-pub(crate) mod generation_flight;
+pub mod generation_flight;
 pub mod generation_root;
 pub mod group_exec;
 /// GPWL / GPSET 分组的二级成员解析（GPITEM.GPREF → 设计元素），只供解析视图用，存储视图口径不变。
@@ -221,12 +221,12 @@ pub mod group_membership;
 pub mod group_write;
 /// 分组写侧的任务体：校验 → 拆阶段 → 执行，交回可序列化的报告（`POST /api/v1/group/write` 的活儿）。
 pub mod group_write_task;
-pub(crate) mod room_read_through;
+pub mod room_read_through;
 /// 面板自身的变化 → 本库整库房间归属重算（`RoomOnly`，d-819 / ADR-073 D13）：变更集里的房间定义族
 /// 与开工前对齐换代两条触发，任务在本批根刷盘之后、收尾之前用现有几何重写两张边。
-pub(crate) mod room_recompute;
+pub mod room_recompute;
 /// 反向传播（ADR-073 D13 反查）：面板变了 → 拿新盒查全局树 / 管身（谁进来）+ 库上名下的成员边（谁离开）→ 折成本库受影响的根，整库重算降为兜底。
-pub(crate) mod room_reverse;
+pub mod room_reverse;
 /// SCOSEL 规则编解码与纯函数求值器（M1）：只回答「这条规则命中了哪些元素」，不碰 store、不碰文件。
 pub use aios_scosel::{scosel, scosel_eval};
 
@@ -303,7 +303,7 @@ pub mod batch_scheduler;
 pub mod initialization_phase;
 
 /// 必备数据（Meta 库）启动入库的账与结论：站点启动的必做一步做没做成（ADR-110）。
-pub(crate) mod essential_data;
+pub mod essential_data;
 
 pub mod batch_worker;
 

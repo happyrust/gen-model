@@ -25,7 +25,7 @@ use crate::fast_model::room_topology::RoomHierarchy;
 const STATEMENTS_PER_TX: usize = 64;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct AnchorSyncStats {
+pub struct AnchorSyncStats {
     pub rooms: usize,
     pub panels: usize,
     pub generation: String,
@@ -170,7 +170,7 @@ fn synced_generation_slot() -> &'static std::sync::Mutex<Option<String>> {
 }
 
 /// 作废进程内最近一次已同步到 `SUL_DB` 的常驻房间代号缓存（整库清边 / 清库 / 回退时调用）。
-pub(crate) fn invalidate_synced_generation() {
+pub fn invalidate_synced_generation() {
     if let Ok(mut guard) = synced_generation_slot().lock() {
         *guard = None;
     }
@@ -337,7 +337,7 @@ pub(crate) async fn sync_room_anchors_on(
 ///
 /// 「重新初始化房间模型」用它：那条路刚把 `room_panel_anchor` 整表清过，没回填上就是一处失败，要进回执
 /// （Spec 036 FR-044）。不看「这一代已同步过」的记号——要不要跳过由调用方定。
-pub(crate) async fn sync_room_anchors_reporting(
+pub async fn sync_room_anchors_reporting(
     model: &ResidentRoomModel,
 ) -> anyhow::Result<AnchorSyncStats> {
     let stats = sync_room_anchors_on(&aios_core::SUL_DB, model).await?;

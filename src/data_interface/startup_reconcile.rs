@@ -660,7 +660,7 @@ async fn reconcile_model_coverage_at_startup_inner() -> StartupCoverage {
 static MODEL_CATCH_UP_ENQUEUED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 /// `/health` 用：稳态补偿累计入队数。
-pub(crate) fn model_catch_up_enqueued_total() -> u64 {
+pub fn model_catch_up_enqueued_total() -> u64 {
     MODEL_CATCH_UP_ENQUEUED_TOTAL.load(Ordering::Relaxed)
 }
 

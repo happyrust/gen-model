@@ -1103,7 +1103,7 @@ mod tests {
     /// 回执配方只有一份：重生成与刚体前移都从 `manifest_hash` 取章，两条路对同一批记录算出同一个。
     #[test]
     fn regeneration_and_rigid_motion_share_one_manifest_recipe() {
-        let service = include_str!("../fast_model/e3d_model_service.rs");
+        let service = include_str!("../fast_model/e3d_model_service/delta_publish.rs");
         let body = service
             .split_once("fn project_geometry_delta(")
             .expect("project_geometry_delta exists")

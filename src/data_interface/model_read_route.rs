@@ -359,9 +359,8 @@ pub fn announce_source_changed(dbnum: u32, source: ModelReadSource) {
             ModelReadSource::Memory => "库已清空待重建，按需请求改由进程内投影供数",
         }
     );
-    #[cfg(feature = "http_api")]
-    crate::web_service::events::publish(
-        crate::web_service::events::Topic::Tasks,
+    crate::events::publish(
+        crate::events::Topic::Tasks,
         "model_source_changed",
         None,
         serde_json::json!({ "dbnum": dbnum, "model_source": source.as_str() }),

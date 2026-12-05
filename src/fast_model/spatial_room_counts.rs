@@ -214,7 +214,7 @@ pub(crate) fn apply_member_counts(
 
 /// `member_counts=1`：数一遍，把结果写进 `response`。`rooms` 是这份清单所依据的那一代模型的在册房间
 /// （`spatial_rooms::list_rooms_with_model` 一并给的）。
-pub(crate) async fn attach_member_counts(response: &mut RoomsResponse, rooms: &[RoomPanels]) {
+pub async fn attach_member_counts(response: &mut RoomsResponse, rooms: &[RoomPanels]) {
     let started = Instant::now();
     // 欠账的库与房间状态里「欠账 N 个库」是同一批（那一读自带 2 秒封顶）；评估不出来是 `None`，不当成没有欠账。
     let owed_dbnums = crate::data_interface::room_recompute::owed_dbnums_in_scope()

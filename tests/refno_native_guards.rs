@@ -78,7 +78,7 @@ fn watcher_and_health_do_not_rebuild_or_require_an_element_skeleton() {
             "watcher reintroduced {forbidden}"
         );
     }
-    let handlers = include_str!("../src/web_service/handlers.rs");
+    let handlers = include_str!("../crates/aios-server/src/handlers/health.rs");
     let health = function_body(handlers, "pub async fn health(");
     for forbidden in ["mdb_memory_store::", "skeleton_elements", ".get().await"] {
         assert!(
@@ -89,7 +89,7 @@ fn watcher_and_health_do_not_rebuild_or_require_an_element_skeleton() {
     assert!(health.contains("mdb_route_directory::active("));
     // 缓存统计从共享读视图模块的观测口取，不经任何 provider 的 `.get().await`（那会开服务）。
     assert!(health.contains("mdb_read_store::cache_stats("));
-    let web = include_str!("../src/web_service/mod.rs");
+    let web = include_str!("../crates/aios-server/src/lib.rs");
     let serve = function_body(web, "async fn serve_with_ready(");
     assert!(!serve.contains(".get().await"));
     assert!(

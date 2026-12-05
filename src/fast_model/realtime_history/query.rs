@@ -564,7 +564,7 @@ fn configured_unit_types() -> Vec<String> {
 /// `If-None-Match` 是否命中这个 `geometryKey`（已去引号、去 `W/`）。
 ///
 /// `pub(crate)`：handler 层用它做 `If-None-Match` 一致性的属性测试（Property 38）。
-pub(crate) fn matches_key(candidates: &[String], geometry_key: &str) -> bool {
+pub fn matches_key(candidates: &[String], geometry_key: &str) -> bool {
     candidates
         .iter()
         .any(|candidate| candidate == geometry_key || candidate == "*")

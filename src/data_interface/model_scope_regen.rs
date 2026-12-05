@@ -84,7 +84,7 @@ pub(crate) struct ScopeRun {
 
 /// `/health.model_scope_regen`：进程内登记表的读数，不读库。
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct ScopeRegenHealth {
+pub struct ScopeRegenHealth {
     /// 还没补回来的范围数。
     pub pending: usize,
     /// 启动续跑走到哪了；`null` = 本进程没起续跑（读透形态，或服务还没起来）。
@@ -103,7 +103,7 @@ fn set_resume_state(state: &'static str) {
     *RESUME_STATE.lock().unwrap_or_else(PoisonError::into_inner) = Some(state);
 }
 
-pub(crate) fn health_snapshot() -> ScopeRegenHealth {
+pub fn health_snapshot() -> ScopeRegenHealth {
     let registry = registry();
     ScopeRegenHealth {
         pending: registry.len(),
@@ -418,7 +418,7 @@ pub fn install_loaded(rows: Vec<PendingScope>) {
 
 /// 启动续跑上一进程没补齐的范围：读回全部留痕 → 等就绪 → 逐个以 `force = false` 跑同一范围（凭证当前的
 /// 根直接命中，只补删掉没生成回来的），成了由 [`settle`] 删行。一次一个范围，不与按需请求抢并发。
-pub(crate) async fn resume_pending(mgr: Arc<AiosDBManager>, tree: DirectTreeProvider) {
+pub async fn resume_pending(mgr: Arc<AiosDBManager>, tree: DirectTreeProvider) {
     if crate::options::data_face().is_read_through() {
         return;
     }
@@ -770,7 +770,7 @@ mod tests {
         let source = include_str!("model_scope_regen.rs");
         let production = source.split_once("#[cfg(test)]").expect("tests follow").0;
         let resume = production
-            .split_once("pub(crate) async fn resume_pending(")
+            .split_once("pub async fn resume_pending(")
             .expect("resume exists")
             .1;
         let ready = resume.find("wait_until_ready().await").expect("等就绪");

@@ -1180,9 +1180,8 @@ impl BatchScheduler {
         if let Some(task_id) = absorbed_task_id {
             let result = serde_json::json!({ "status": "absorbed_by_running" });
             registry.finish(&task_id, TaskState::Succeeded, result.clone());
-            #[cfg(feature = "http_api")]
-            crate::web_service::events::publish(
-                crate::web_service::events::Topic::Tasks,
+            crate::events::publish(
+                crate::events::Topic::Tasks,
                 "task_finished",
                 Some(task_id.clone()),
                 serde_json::json!({

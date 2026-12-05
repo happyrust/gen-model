@@ -1296,7 +1296,7 @@ impl ScopeRootTally {
 /// 与 HTTP 面判成 409 冲突、或带 `Retry-After` 的 503 的那几类同一口径（`handlers::ensure_error` /
 /// `ApiError::from_domain`）——根锁被占、刚生成完被判过期、初始化门、房间参照模型在建、写后台不收、
 /// 依赖库还在入库或读不开。
-pub(crate) fn root_failure_is_retryable(error: &anyhow::Error) -> bool {
+pub fn root_failure_is_retryable(error: &anyhow::Error) -> bool {
     use crate::data_interface::batch_scheduler::{DbnumIngestState, dbnum_ingest_state};
     use crate::data_interface::direct_store::DirectStoreError;
 
@@ -1851,7 +1851,7 @@ mod tests {
             .expect("scope does not align again per root");
         assert!(scope_align < per_root);
 
-        let handlers = include_str!("../web_service/handlers.rs");
+        let handlers = include_str!("../../crates/aios-server/src/handlers/model_gen.rs");
         let http = handlers
             .split_once("pub async fn model_generate(")
             .expect("http generate")

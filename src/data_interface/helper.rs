@@ -179,7 +179,7 @@ async fn collect_pe_subtree_refnos_via(
 
 /// [`collect_pe_subtree_refnos_from`] 只沿 `pe_owner` 按层走、不问层级索引的那一版。给索引对拍用
 /// （`/api/v1/dbnums/{dbnum}/tree-index?root=`：拿它和索引取到的比），别的调用方不要用它。
-pub(crate) async fn collect_pe_subtree_refnos_by_edges_from(
+pub async fn collect_pe_subtree_refnos_by_edges_from(
     db: &Surreal<Any>,
     refnos: &[RefnoEnum],
 ) -> anyhow::Result<HashSet<RefnoEnum>> {

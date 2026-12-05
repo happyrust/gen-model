@@ -69,7 +69,7 @@ pub enum ClearGeometry {
 
 impl ClearGeometry {
     /// 请求上那一格→开关。
-    pub(crate) fn from_flag(purge_meshes: bool) -> Self {
+    pub fn from_flag(purge_meshes: bool) -> Self {
         if purge_meshes {
             Self::Purge
         } else {
@@ -111,7 +111,7 @@ pub struct MeshPurgeReport {
 
 impl MeshPurgeReport {
     /// 日志里那半句。勾了这一格就要说出来删了几个——包括「一个都没删到」。
-    pub(crate) fn note(&self) -> String {
+    pub fn note(&self) -> String {
         let mut note = format!("一并删除网格文件 {} 个", self.removed);
         if self.inst_geo_removed > 0 {
             note.push_str(&format!("、几何行 {} 行", self.inst_geo_removed));
@@ -479,7 +479,7 @@ fn render_inst_geo_delete(keys: &[&String]) -> String {
 ///
 /// 客户端拿它决定发「强制重新生成」、带 `purge_meshes` 的清理之前要不要先警告：旧后端没有这个键 = 没修，在那上面做这些事
 /// 会把别的范围挂在同一行几何上的 `geo_relate` / `tubi_relate` 行一起删掉。
-pub(crate) const KEEPS_SHARED: bool = true;
+pub const KEEPS_SHARED: bool = true;
 
 const MESH_FILE_REMOVE_PARALLEL_AT: usize = 128;
 const MESH_FILE_REMOVE_WORKERS: usize = 8;
@@ -633,7 +633,7 @@ pub(crate) async fn purge_line_files(
     .await
 }
 
-pub(crate) async fn purge_line_files_in(
+pub async fn purge_line_files_in(
     db: &Surreal<Any>,
     dir: &Path,
     store: &ModelMemoryStore,

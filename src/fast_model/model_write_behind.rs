@@ -330,12 +330,12 @@ impl ModelWriteBehind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct MemoryReady {
+pub struct MemoryReady {
     pub roots: Vec<RefNo>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub(crate) struct BlockedRootSample {
+pub struct BlockedRootSample {
     pub root: String,
     pub error: String,
 }
@@ -344,7 +344,7 @@ pub(crate) struct BlockedRootSample {
 /// `/dbnums` 读镜像），原先的 `settlements` / `durable_target_by_dbnum` /
 /// `settlement_state_by_dbnum` / `memory_target_by_dbnum` 四格随 `settle` 退役。
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub(crate) struct WriteBehindSnapshot {
+pub struct WriteBehindSnapshot {
     pub accepting: bool,
     pub worker_alive: bool,
     pub worker_restarts: u64,
@@ -381,7 +381,7 @@ pub(crate) struct WriteBehindSnapshot {
     pub max_transaction_bytes: usize,
 }
 
-pub(crate) fn snapshot() -> WriteBehindSnapshot {
+pub fn snapshot() -> WriteBehindSnapshot {
     let controller = ModelWriteBehind::global();
     snapshot_for(controller)
 }
@@ -472,7 +472,7 @@ pub(crate) fn pending_roots(dbnum: u32) -> Vec<RefNo> {
 
 /// 任务等本批根刷盘的预算（ADR-076 增量路计划 D2）。两项都是常量，不进配置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FlushBudget {
+pub struct FlushBudget {
     /// 一根最多试几次：`attempts` 到这个数就归 `exhausted`，不再等它的下一次退避。
     pub max_attempts_per_root: u32,
     /// 整批的期限：到点把还在 pending 的全部归 `exhausted`——worker 卡死时别让任务永远挂着。
@@ -481,7 +481,7 @@ pub(crate) struct FlushBudget {
 
 /// [`await_roots_durable`] 的判决：点名的每一根恰好落在三格之一。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct RootsFlushOutcome {
+pub struct RootsFlushOutcome {
     /// 拿到 durable ACK 的——或本来就不在队列里的（非持久档从不登记）。
     pub acked: Vec<RefNo>,
     /// 判死的：确定性失败，等下去也不会好。
@@ -527,7 +527,7 @@ pub(crate) async fn await_roots_durable(
 
 /// 按库分组等待按需生成的根（连同其 `room_relate` 边）在持久层落定，供 `POST /api/v1/model/generate`
 /// 在返回 200 前完成房间边落库。预算超时不放弃根，后台 worker 继续按原有节奏重试。
-pub(crate) async fn flush_roots(
+pub async fn flush_roots(
     roots: &[RefNo],
     budget: FlushBudget,
 ) -> BTreeMap<u32, RootsFlushOutcome> {
@@ -2177,7 +2177,13 @@ mod tests {
 
     #[test]
     fn production_current_projection_writes_use_admission_and_generation_fence() {
-        let generation = include_str!("e3d_model_service.rs");
+        let generation = concat!(
+            include_str!("e3d_model_service.rs"),
+            "\n",
+            include_str!("e3d_model_service/input_cache.rs"),
+            "\n",
+            include_str!("e3d_model_service/delta_publish.rs"),
+        );
         assert!(generation.contains("db_generation_lock(dbnum).lock_owned()"));
         assert!(generation.contains("model_write_behind::publish(commits)?"));
         assert!(generation.contains("model_write_behind::publish(vec![commit])?"));

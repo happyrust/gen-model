@@ -408,7 +408,7 @@ jobs:
       - name: Check production build and run lib tests on merged refactor
         shell: pwsh
         run: |
-          cargo check --locked --bin aios-database --no-default-features --features ws,gen_model,manifold,project_hd,http_api
+          cargo check --locked -p aios-server --bin aios-database --no-default-features --features ws,gen_model,manifold,project_hd,http_api
           if ($LASTEXITCODE -ne 0) { throw "aios-database cargo check failed ($LASTEXITCODE)" }
           ./scripts/check-production-no-legacy.ps1
           if ($LASTEXITCODE -ne 0) { throw "check-production-no-legacy failed ($LASTEXITCODE)" }

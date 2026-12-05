@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Generate one self-contained EXE that patches an earlier aios-database.exe.
 
@@ -173,7 +173,7 @@ try {
             $env:AIOS_BUILD_EPOCH = [string]$buildEpoch
             Push-Location $RepoRoot
             try {
-                & cargo build --release --locked --features http_api --bin aios-database
+                & cargo build --release --locked -p aios-server --features http_api --bin aios-database
                 if ($LASTEXITCODE -ne 0) { throw "aios-database release 构建失败（exit $LASTEXITCODE）" }
             }
             finally {

@@ -20,7 +20,7 @@ use aios_core::RefnoEnum;
 
 /// 装载时缓存怎么用。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum RoomLoadPolicy {
+pub enum RoomLoadPolicy {
     /// 命中就用：进程内分组缓存、盘上分组工件、面板的版本键工件与内容签名键工件。启动与开工前对齐用它。
     #[default]
     Reuse,
@@ -44,7 +44,7 @@ impl RoomLoadPolicy {
 
 /// 分组装载：多少个库的分组是读缓存得到的、多少个库重扫了设计文件。两数之和 = 有文件的设计库数。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct GroupLoadCounts {
+pub struct GroupLoadCounts {
     pub from_cache: usize,
     pub rescanned: usize,
 }
@@ -63,7 +63,7 @@ pub(crate) struct RoomFunnel {
 /// 现行房间认定规则，给人看的那一份。只描述、不判定；取数处与判定用的是同一组常量
 /// （`room_model::room_rule`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RoomRule {
+pub struct RoomRule {
     pub room_noun: String,
     /// 面板离房间节点最多几层。
     pub panel_depth: usize,
@@ -533,52 +533,63 @@ mod tests {
 
     /// 代码行（去掉 `//` 之后的注释）里出现 `needle` 的 `文件:所在函数`，去重、排序。
     fn production_sites(needle: &str) -> Vec<String> {
-        let src_root = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"));
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let src_root = root.join("src");
+        let server_root = root.join("crates/aios-server/src");
         let mut sites = Vec::new();
-        each_rs_file(&src_root, &mut |path, text| {
-            let file = path
-                .strip_prefix(&src_root)
-                .expect("src 之下")
-                .to_string_lossy()
-                .replace('\\', "/");
-            // 这个取值的定义处不算「有人在要」。
-            if file == "fast_model/room_load.rs" {
-                return;
-            }
-            // 整个文件都是测试的模块（父模块里 `#[cfg(test)] mod xxx_tests;` 声明的那种）没有内联测试段
-            // 可截，按文件名认：以 `_tests.rs` 结尾、叫 `tests.rs`，或在 `test/` 目录下。
-            if file.ends_with("_tests.rs")
-                || file.ends_with("/tests.rs")
-                || file.starts_with("test/")
-            {
-                return;
-            }
-            let mut current_fn = String::from("<file>");
-            for line in production_part(text).lines() {
-                let code = line.split("//").next().unwrap_or_default();
-                let trimmed = code.trim_start();
-                let signature = ["pub(crate) ", "pub(super) ", "pub "]
-                    .iter()
-                    .find_map(|prefix| trimmed.strip_prefix(prefix))
-                    .unwrap_or(trimmed);
-                let signature = ["const ", "async ", "unsafe "]
-                    .iter()
-                    .fold(signature, |s, prefix| s.strip_prefix(prefix).unwrap_or(s));
-                if let Some(rest) = signature.strip_prefix("fn ") {
-                    current_fn = rest
-                        .split(|c: char| c == '(' || c == '<')
-                        .next()
-                        .unwrap_or_default()
-                        .to_string();
+        for scan_root in [&src_root, &server_root] {
+            each_rs_file(scan_root, &mut |path, text| {
+                let file = if path.starts_with(&src_root) {
+                    path.strip_prefix(&src_root)
+                        .expect("src 之下")
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                } else {
+                    path.strip_prefix(&root)
+                        .expect("仓库根之下")
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                };
+                // 这个取值的定义处不算「有人在要」。
+                if file == "fast_model/room_load.rs" {
+                    return;
                 }
-                if code.contains(needle) {
-                    let site = format!("{file}::{current_fn}");
-                    if !sites.contains(&site) {
-                        sites.push(site);
+                // 整个文件都是测试的模块（父模块里 `#[cfg(test)] mod xxx_tests;` 声明的那种）没有内联测试段
+                // 可截，按文件名认：以 `_tests.rs` 结尾、叫 `tests.rs`、在 `tests/` 或 `test/` 目录下。
+                if file.ends_with("_tests.rs")
+                    || file.ends_with("/tests.rs")
+                    || file.contains("/tests/")
+                    || file.starts_with("test/")
+                {
+                    return;
+                }
+                let mut current_fn = String::from("<file>");
+                for line in production_part(text).lines() {
+                    let code = line.split("//").next().unwrap_or_default();
+                    let trimmed = code.trim_start();
+                    let signature = ["pub(crate) ", "pub(super) ", "pub "]
+                        .iter()
+                        .find_map(|prefix| trimmed.strip_prefix(prefix))
+                        .unwrap_or(trimmed);
+                    let signature = ["const ", "async ", "unsafe "]
+                        .iter()
+                        .fold(signature, |s, prefix| s.strip_prefix(prefix).unwrap_or(s));
+                    if let Some(rest) = signature.strip_prefix("fn ") {
+                        current_fn = rest
+                            .split(|c: char| c == '(' || c == '<')
+                            .next()
+                            .unwrap_or_default()
+                            .to_string();
+                    }
+                    if code.contains(needle) {
+                        let site = format!("{file}::{current_fn}");
+                        if !sites.contains(&site) {
+                            sites.push(site);
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
         sites.sort();
         sites
     }
@@ -591,7 +602,7 @@ mod tests {
         let needle = ["RoomLoadPolicy::", "Regenerate"].concat();
         assert_eq!(
             production_sites(&needle),
-            vec!["web_service/handlers.rs::run_rooms_rebuild".to_string()],
+            vec!["crates/aios-server/src/handlers/rooms.rs::run_rooms_rebuild".to_string()],
             "要「全部重新生成」的生产调用点变了"
         );
 

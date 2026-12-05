@@ -4,11 +4,9 @@ version = "0.1.0"
 edition = "2024"
 description = "3D engineering rule check engine: clearance, BRAN topology, room semantics, and attribute rules"
 
-[features]
-test-helpers = []
-
 [dependencies]
 aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "272c21b499832c8a35d47c3669041f138d7c7dd6", default-features = false }
+aios-mbd = { path = "../aios-mbd" }
 aios-surface-clearance = { path = "../aios-surface-clearance" }
 e3d-io = { path = "../../../vendor/e3d-io" }
 e3d-model = { path = "../../../vendor/e3d-model" }
@@ -18,6 +16,7 @@ config = "0.14.1"
 dashmap = { version = "=7.0.0-rc2", features = ["serde", "rayon"] }
 futures = "^0.3"
 glam = { version = "0.33", features = ["serde"] }
+log = "0.4.17"
 parry3d = { git = "https://gitee.com/happydpc/parry.git", package = "parry3d", features = ["serde-serialize"] }
 plant-mbd = { path = "../../../vendor/plant-mbd/crates/plant-mbd" }
 rayon = "1.10.0"

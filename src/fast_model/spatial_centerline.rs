@@ -30,6 +30,8 @@ pub struct CenterlineSegment {
     pub order: u32,
     pub start: Vec3,
     pub end: Vec3,
+    /// 该段自己的外径（mm）；缺省回退到所属 `BranCenterline.outside_diameter_mm`。
+    pub outside_diameter_mm: Option<f32>,
 }
 
 /// 一条 BRAN 的走廊：线段表 + 成员集 + 外径。
@@ -70,11 +72,12 @@ impl BranCenterline {
                     )),
                 }
             }
+            let segment_od = member
+                .outside_diameter
+                .map(|od| od as f32)
+                .filter(|od| od.is_finite() && *od > 0.0);
             if outside_diameter_mm.is_none() {
-                outside_diameter_mm = member
-                    .outside_diameter
-                    .map(|od| od as f32)
-                    .filter(|od| od.is_finite() && *od > 0.0);
+                outside_diameter_mm = segment_od;
             }
             let start = vec3(member.start);
             let end = vec3(member.end);
@@ -87,6 +90,7 @@ impl BranCenterline {
                 order: member.order,
                 start,
                 end,
+                outside_diameter_mm: segment_od,
             });
         }
         if segments.is_empty() {
@@ -484,6 +488,7 @@ mod tests {
             order,
             start: start.into(),
             end: end.into(),
+            outside_diameter_mm: None,
         }
     }
 

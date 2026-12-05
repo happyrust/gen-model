@@ -784,7 +784,7 @@ pub(crate) fn enumerate_from_seeds(
 }
 
 /// e3d-io `RefNo` → `RefnoEnum`（两个 u32 字拼成一个 u64）。
-pub(crate) fn refno_from_e3d(refno: RefNo) -> RefnoEnum {
+pub fn refno_from_e3d(refno: RefNo) -> RefnoEnum {
     RefnoEnum::from(RefU64::from_two_nums(refno.word0, refno.word1))
 }
 

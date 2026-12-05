@@ -76,8 +76,8 @@ fn state() -> MutexGuard<'static, WatchState> {
 /// 测试串行闸。**借用 [`super::debug_scope::test_guard`] 那一把**，不另开一把：
 /// 两个限定域都是进程级状态，且同一批用例（`in_scope_with` / `skip_reason`）两个
 /// 都要碰；各持一把锁必然出现「A 先拿监听闸再拿调试闸、B 反过来」的锁序问题。
-#[cfg(test)]
-pub(crate) fn test_guard() -> MutexGuard<'static, ()> {
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn test_guard() -> MutexGuard<'static, ()> {
     super::debug_scope::test_guard()
 }
 
@@ -167,14 +167,14 @@ fn render_dbnums(dbnums: &[u32]) -> String {
         .join(",")
 }
 
-#[cfg(test)]
-pub(crate) fn set_dbnums_for_tests(dbnums: Vec<u32>, origin: Origin) {
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn set_dbnums_for_tests(dbnums: Vec<u32>, origin: Origin) {
     state().resolved = Some((dbnums, origin));
 }
 
 /// 把限定域恢复成「还没解析过」。用例之间不许互相串。
-#[cfg(test)]
-pub(crate) fn clear_for_tests() {
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn clear_for_tests() {
     state().resolved = None;
 }
 

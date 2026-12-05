@@ -29,7 +29,7 @@ use surrealdb::engine::any::Any;
 use crate::data_interface::embedded_surql::replay_hd_room_code_on;
 
 /// 接口触发（`POST /api/v1/pbs/rebuild`）。
-pub(crate) const TRIGGER_API: &str = "api";
+pub const TRIGGER_API: &str = "api";
 /// 启动开关 `rebuild_ssc_tree` 触发。
 pub(crate) const TRIGGER_STARTUP: &str = "startup";
 
@@ -43,7 +43,7 @@ const DROPPED_UNSETTLED: &str = "没走到收尾就中断了";
 static REBUILDING: AtomicBool = AtomicBool::new(false);
 
 /// 占到门的凭据。拿着它的那一趟走完（`Drop`）门才重开；panic 展开走同一条路。
-pub(crate) struct PbsTicket {
+pub struct PbsTicket {
     gate: &'static AtomicBool,
 }
 
@@ -54,7 +54,7 @@ impl Drop for PbsTicket {
 }
 
 /// 占门。`None` = 已经有一趟在做：接口回 409 `updating`，启动那一趟跳过。
-pub(crate) fn try_begin() -> Option<PbsTicket> {
+pub fn try_begin() -> Option<PbsTicket> {
     try_begin_in(&REBUILDING)
 }
 
@@ -65,7 +65,7 @@ fn try_begin_in(gate: &'static AtomicBool) -> Option<PbsTicket> {
 }
 
 /// 此刻有没有一趟在做。读接口据此回「重建中」的空树，免得读到半棵。
-pub(crate) fn is_running() -> bool {
+pub fn is_running() -> bool {
     REBUILDING.load(Ordering::Acquire)
 }
 
@@ -82,7 +82,7 @@ pub(crate) fn install_db_option(option: &DbOption) {
 }
 
 /// 没存过（进程不是经 `run_app` 起来的）是 `None`，接口回 503 `not_ready`。
-pub(crate) fn installed_db_option() -> Option<&'static DbOption> {
+pub fn installed_db_option() -> Option<&'static DbOption> {
     DB_OPTION.get()
 }
 
@@ -93,7 +93,7 @@ pub(crate) fn installed_db_option() -> Option<&'static DbOption> {
 /// 做到哪一段；失败时停在失败的那一段。写出来的名字就是 `/health.pbs.reinit.stage` 的值。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum PbsStage {
+pub enum PbsStage {
     Clear,
     MajorCode,
     FixedNode,
@@ -119,7 +119,7 @@ impl PbsStage {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum PbsStatus {
+pub enum PbsStatus {
     Running,
     Done,
     Failed,
@@ -127,7 +127,7 @@ pub(crate) enum PbsStatus {
 
 /// 三张表的行数。`None` = 没数到，不是 0。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct TableCounts {
+pub struct TableCounts {
     pub pbs: Option<u64>,
     pub edges: Option<u64>,
     pub major: Option<u64>,
@@ -155,7 +155,7 @@ impl TableCounts {
 
 /// 一段做完记一笔：这一段让三张表各多了多少行、用了多久。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct StageCount {
+pub struct StageCount {
     pub stage: PbsStage,
     pub added: TableCounts,
     pub duration_ms: u64,
@@ -163,7 +163,7 @@ pub(crate) struct StageCount {
 
 /// 回执本体：`/health` 给的、库里存的都是这一份。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct PbsReceipt {
+pub struct PbsReceipt {
     pub status: PbsStatus,
     pub trigger: String,
     pub stage: PbsStage,
@@ -192,7 +192,7 @@ fn receipt_slot() -> &'static RwLock<Option<PbsReceipt>> {
 }
 
 /// 最近一次回执（进程内那份）。
-pub(crate) fn latest() -> Option<PbsReceipt> {
+pub fn latest() -> Option<PbsReceipt> {
     receipt_slot()
         .read()
         .unwrap_or_else(PoisonError::into_inner)
@@ -200,7 +200,7 @@ pub(crate) fn latest() -> Option<PbsReceipt> {
 }
 
 /// `/api/v1/health → pbs`。只读进程内那份，不查库：`/health` 有时间预算。
-pub(crate) fn health() -> serde_json::Value {
+pub fn health() -> serde_json::Value {
     health_of(latest().as_ref(), is_running())
 }
 
@@ -222,7 +222,7 @@ fn health_of(receipt: Option<&PbsReceipt>, running: bool) -> serde_json::Value {
 
 /// 正在做的这一趟。每记一笔，进程内那份就跟着换，`/health` 随时看得到做到哪了；
 /// [`PbsRun::finish_on`] 定结局并落库。
-pub(crate) struct PbsRun<'a> {
+pub struct PbsRun<'a> {
     slot: &'a RwLock<Option<PbsReceipt>>,
     receipt: PbsReceipt,
     settled: bool,
@@ -248,7 +248,7 @@ impl Drop for PbsRun<'_> {
 
 impl PbsRun<'static> {
     /// 开张：状态「进行中」、停在 `clear`，进程内那份立刻换成这一份。
-    pub(crate) fn open(trigger: &str) -> Self {
+    pub fn open(trigger: &str) -> Self {
         Self::open_in(receipt_slot(), trigger)
     }
 }
@@ -280,20 +280,20 @@ impl<'a> PbsRun<'a> {
         &self.receipt
     }
 
-    pub(crate) fn enter(&mut self, stage: PbsStage) {
+    pub fn enter(&mut self, stage: PbsStage) {
         self.receipt.stage = stage;
         self.publish();
     }
 
     /// 清理提交了：记下删掉多少，当前行数归零。
-    pub(crate) fn note_cleared(&mut self, cleared: TableCounts) {
+    pub fn note_cleared(&mut self, cleared: TableCounts) {
         self.receipt.cleared = Some(cleared);
         self.receipt.counts = Some(TableCounts::ZERO);
         self.publish();
     }
 
     /// 一段做完：按段后数到的行数记这一段新增多少，并把它作为当前行数。返回这一段的新增。
-    pub(crate) fn note_stage(
+    pub fn note_stage(
         &mut self,
         stage: PbsStage,
         after: TableCounts,
@@ -310,20 +310,20 @@ impl<'a> PbsRun<'a> {
         added
     }
 
-    pub(crate) fn note_warning(&mut self, warning: impl Into<String>) {
+    pub fn note_warning(&mut self, warning: impl Into<String>) {
         self.receipt.warnings.push(warning.into());
         self.publish();
     }
 
     /// 记一处失败。第一处失败的段就是 `failed_stage`；之后不再往下做，由调用方直接收尾。
-    pub(crate) fn note_failed(&mut self, stage: PbsStage, error: impl Into<String>) {
+    pub fn note_failed(&mut self, stage: PbsStage, error: impl Into<String>) {
         self.receipt.failed_stage.get_or_insert(stage);
         self.receipt.error = Some(error.into());
         self.publish();
     }
 
     /// 把此刻这份写进库里（进段时调），进程中途没了，重启读回的也说得出停在哪一段。写不进去只打声。
-    pub(crate) async fn checkpoint_on(&self, db: &Surreal<Any>) {
+    pub async fn checkpoint_on(&self, db: &Surreal<Any>) {
         if let Err(error) = write_receipt_on(db, &self.receipt).await {
             eprintln!(
                 "[PBS 重建] 回执写不进库（{} 段；/health 照给）: {error:#}",
@@ -333,7 +333,7 @@ impl<'a> PbsRun<'a> {
     }
 
     /// 收尾：有失败就是 `failed`（停在失败的那一段），否则 `done`；落库、换进程内那份。
-    pub(crate) async fn finish_on(mut self, db: &Surreal<Any>) -> PbsReceipt {
+    pub async fn finish_on(mut self, db: &Surreal<Any>) -> PbsReceipt {
         if self.receipt.failed_stage.is_some() {
             self.receipt.status = PbsStatus::Failed;
         } else {
@@ -490,7 +490,7 @@ pub(crate) async fn clear_pbs_tables_on(
 /// - 票据最后放：回执落定之后下一次触发才过得了闸。
 ///
 /// `db_option` 用启动存下的那份（[`install_db_option`]）；`AiosDBMgr` 只是选项壳，就地造，不重新连库。
-pub(crate) async fn run(ticket: PbsTicket, mut run: PbsRun<'static>, db_option: DbOption) -> PbsReceipt {
+pub async fn run(ticket: PbsTicket, mut run: PbsRun<'static>, db_option: DbOption) -> PbsReceipt {
     let db: &Surreal<Any> = &aios_core::SUL_DB;
     let _stopped = run_stages(db, &mut run, db_option).await;
     let receipt = run.finish_on(db).await;

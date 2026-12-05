@@ -10,7 +10,7 @@ type Outcome<T> = Arc<anyhow::Result<T>>;
 struct Flight<T> {
     result: watch::Sender<Option<Outcome<T>>>,
 }
-pub(crate) struct Flights<T> {
+pub struct Flights<T> {
     entries: Mutex<HashMap<String, Weak<Flight<T>>>>,
 }
 impl<T> Default for Flights<T> {
@@ -22,7 +22,7 @@ impl<T> Default for Flights<T> {
 }
 
 impl<T: Clone + Send + Sync + 'static> Flights<T> {
-    pub(crate) async fn run<F>(&self, key: String, work: F) -> anyhow::Result<T>
+    pub async fn run<F>(&self, key: String, work: F) -> anyhow::Result<T>
     where
         F: Future<Output = anyhow::Result<T>> + Send + 'static,
     {

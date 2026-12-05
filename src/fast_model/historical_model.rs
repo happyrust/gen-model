@@ -84,7 +84,7 @@ pub struct HistoricalModelError {
 }
 
 impl HistoricalModelError {
-    pub(crate) fn new(code: &'static str, error: impl std::fmt::Display) -> Self {
+    pub fn new(code: &'static str, error: impl std::fmt::Display) -> Self {
         Self {
             code,
             message: error.to_string(),
@@ -348,7 +348,7 @@ impl HistoricalModelStore {
 /// - 会话打不开 → `SESSION_NOT_FOUND`；读库失败 → `SOURCE_NOT_FOUND`。
 ///
 /// 同步阻塞，调用方放 `spawn_blocking`。
-pub(crate) fn read_attributes_at(
+pub fn read_attributes_at(
     service: &ElementAttributeService,
     file: &Path,
     dbnum: u32,
@@ -702,7 +702,7 @@ fn classify_generation_error(error: anyhow::Error) -> HistoricalModelError {
     HistoricalModelError::new(code, format!("{error:#}"))
 }
 
-pub(crate) fn source_service() -> anyhow::Result<E3dModelService> {
+pub fn source_service() -> anyhow::Result<E3dModelService> {
     let option = aios_core::get_db_option();
     let (pins, locator) = current_mdb_sources()?;
     E3dModelService::from_source_files(pins, locator, crate::options::meshes_dir_for(option))
@@ -1075,7 +1075,7 @@ mod tests {
     /// 也接到 write-behind 上，这里先红。
     #[test]
     fn historical_scope_never_reaches_the_durable_publisher() {
-        let service = include_str!("e3d_model_service.rs");
+        let service = include_str!("e3d_model_service/delta_publish.rs");
         let body = service
             .split_once("pub(crate) async fn apply_geometry_delta_on(")
             .expect("apply_geometry_delta_on must exist")

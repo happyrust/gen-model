@@ -83,16 +83,32 @@ pub fn environment() -> Result<Env, String> {
     // 时换成它——同一条用例在新旧两版上各跑一遍，用来证明用例分得出新旧。配置、端口、库照旧是本次运行自己的。
     let server_exe = match std::env::var_os("AIOS_REPLAY_SERVER_EXE") {
         Some(path) if !path.is_empty() => PathBuf::from(path),
-        _ => PathBuf::from(env!("CARGO_BIN_EXE_aios-database")),
+        _ => {
+            let bin_name = format!("aios-database{}", std::env::consts::EXE_SUFFIX);
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| {
+                    exe.ancestors()
+                        .skip(1)
+                        .take(5)
+                        .find(|dir| dir.join(&bin_name).is_file())
+                        .map(|dir| dir.join(&bin_name))
+                })
+                .unwrap_or_else(|| PathBuf::from(&bin_name))
+        }
     };
     if !server_exe.is_file() {
         return Err(format!("被测的后端程序不在：{}", server_exe.display()));
     }
+    let fixture_exe = match std::env::var_os("AIOS_REPLAY_FIXTURE_EXE") {
+        Some(path) if !path.is_empty() => PathBuf::from(path),
+        _ => server_exe.with_file_name(format!("db_session_fixture{}", std::env::consts::EXE_SUFFIX)),
+    };
     Ok(Env {
         project_root,
         base_config,
         server_exe,
-        fixture_exe: PathBuf::from(env!("CARGO_BIN_EXE_db_session_fixture")),
+        fixture_exe,
         surreal_exe,
     })
 }

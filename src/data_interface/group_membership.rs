@@ -534,8 +534,8 @@ fn noun_of(store: &dyn TreeStore, refno: RefU64) -> anyhow::Result<String> {
 
 /// 内存里的树（[`TreeStore`] 的测试替身）：每个元素只有 TYPE、成员和（GPITEM 才有的）GPREF。
 /// 本模块的单测与 `web_service::handlers` 的分组契约快照共用。
-#[cfg(test)]
-pub(crate) mod fake_store {
+#[cfg(any(test, feature = "test-helpers"))]
+pub mod fake_store {
     use std::collections::{HashMap, HashSet};
 
     use aios_core::{NamedAttrMap, NamedAttrValue, RefU64};
@@ -545,7 +545,7 @@ pub(crate) mod fake_store {
     use crate::data_interface::direct_tree::TreeStore;
 
     #[derive(Default)]
-    pub(crate) struct FakeStore {
+    pub struct FakeStore {
         elements: HashMap<RefU64, (&'static str, Vec<RefU64>, Option<RefU64>)>,
         /// 显式 int 数组属性（只有 `SCOSEL` 用得上），按属性名存原字。
         int_arrays: HashMap<(RefU64, String), Vec<i32>>,
@@ -554,21 +554,21 @@ pub(crate) mod fake_store {
         /// 存在但非整数数组的显式属性（模拟非 `IntArray`/`RawWords` 的异常 `SCOSEL`）。
         non_array_attrs: HashSet<(RefU64, String)>,
         /// 这些高位字的库不在 MDB，指过去回 `DbNotInMdb`；其余缺失回 `NoSuchElement`。
-        pub(crate) foreign: HashSet<u32>,
+        pub foreign: HashSet<u32>,
     }
 
     impl FakeStore {
-        pub(crate) fn add(&mut self, refno: RefU64, noun: &'static str, members: &[RefU64]) {
+        pub fn add(&mut self, refno: RefU64, noun: &'static str, members: &[RefU64]) {
             self.elements.insert(refno, (noun, members.to_vec(), None));
         }
 
-        pub(crate) fn item(&mut self, refno: RefU64, gpref: Option<RefU64>) {
+        pub fn item(&mut self, refno: RefU64, gpref: Option<RefU64>) {
             self.elements
                 .insert(refno, (GROUP_ITEM_NOUN, Vec::new(), gpref));
         }
 
         /// 给元素挂一段 `SCOSEL` 原字（夹具里的规则组用）。
-        pub(crate) fn scosel(&mut self, refno: RefU64, words: &[i32]) {
+        pub fn scosel(&mut self, refno: RefU64, words: &[i32]) {
             self.non_array_attrs
                 .remove(&(refno, GROUP_RULE_ATTRIBUTE.to_string()));
             self.int_arrays
@@ -576,13 +576,13 @@ pub(crate) mod fake_store {
         }
 
         /// 给 GPITEM 挂显式整数 `GPRFTY`。`0` 与缺属性在解析侧同义。
-        pub(crate) fn gprfty(&mut self, refno: RefU64, value: i32) {
+        pub fn gprfty(&mut self, refno: RefU64, value: i32) {
             self.ints
                 .insert((refno, super::GROUP_REF_TYPE_ATTRIBUTE.to_string()), value);
         }
 
         /// 模拟 `SCOSEL` 属性存在但存储类型不是数组（触发 `DirectStoreError::Extract`）。
-        pub(crate) fn scosel_non_array(&mut self, refno: RefU64) {
+        pub fn scosel_non_array(&mut self, refno: RefU64) {
             self.int_arrays
                 .remove(&(refno, GROUP_RULE_ATTRIBUTE.to_string()));
             self.non_array_attrs

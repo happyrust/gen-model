@@ -364,14 +364,14 @@ pub fn match_room_name_hh(room_name: &str) -> bool {
 /// 运行期房间号匹配器：持有已编译正则（或 `None` = 不校验）与对应的规则原文/中文说明，
 /// 保证「判定的正则」与「`/health` 对外说的规则」永远同源。
 #[derive(Clone)]
-pub(crate) struct RoomNameMatcher {
+pub struct RoomNameMatcher {
     pattern: Option<String>,
     regex: Option<Regex>,
     text: String,
 }
 
 impl RoomNameMatcher {
-    pub(crate) fn from_pattern(pattern: Option<&str>) -> Result<Self, String> {
+    pub fn from_pattern(pattern: Option<&str>) -> Result<Self, String> {
         let trimmed = pattern.map(str::trim).filter(|s| !s.is_empty());
         match trimmed {
             None => Ok(Self {
@@ -397,7 +397,7 @@ impl RoomNameMatcher {
         }
     }
 
-    pub(crate) fn configured() -> Self {
+    pub fn configured() -> Self {
         let default_pat = if cfg!(feature = "project_hd") {
             Some(ROOM_NAME_RULE_HD)
         } else {
@@ -408,18 +408,18 @@ impl RoomNameMatcher {
             .unwrap_or_else(|_| Self::from_pattern(default_pat).expect("默认房间命名正则合法"))
     }
 
-    pub(crate) fn is_match(&self, room_name: &str) -> bool {
+    pub fn is_match(&self, room_name: &str) -> bool {
         match &self.regex {
             Some(re) => re.is_match(room_name),
             None => true,
         }
     }
 
-    pub(crate) fn pattern(&self) -> Option<&str> {
+    pub fn pattern(&self) -> Option<&str> {
         self.pattern.as_deref()
     }
 
-    pub(crate) fn text(&self) -> &str {
+    pub fn text(&self) -> &str {
         &self.text
     }
 }
@@ -428,13 +428,13 @@ impl RoomNameMatcher {
 /// - `pattern = None`（默认）：按 `-` 分割取最后一段（`name.rsplit('-').next()`）。
 /// - `pattern = Some(re)`：用正则匹配节点全名；若有第 1 捕获组则取第 1 组，否则取整段匹配；不匹配返回 `None`。
 #[derive(Clone, Default)]
-pub(crate) struct RoomNumExtractor {
+pub struct RoomNumExtractor {
     pattern: Option<String>,
     regex: Option<Regex>,
 }
 
 impl RoomNumExtractor {
-    pub(crate) fn from_pattern(pattern: Option<&str>) -> Result<Self, String> {
+    pub fn from_pattern(pattern: Option<&str>) -> Result<Self, String> {
         let trimmed = pattern.map(str::trim).filter(|s| !s.is_empty());
         match trimmed {
             None => Ok(Self {
@@ -453,12 +453,12 @@ impl RoomNumExtractor {
         }
     }
 
-    pub(crate) fn configured() -> Self {
+    pub fn configured() -> Self {
         let effective = crate::options::effective_room_extract_rule();
         Self::from_pattern(effective.as_deref()).unwrap_or_default()
     }
 
-    pub(crate) fn extract(&self, full_name: &str) -> Option<String> {
+    pub fn extract(&self, full_name: &str) -> Option<String> {
         match &self.regex {
             None => Some(
                 full_name
@@ -480,7 +480,7 @@ impl RoomNumExtractor {
         }
     }
 
-    pub(crate) fn pattern(&self) -> Option<&str> {
+    pub fn pattern(&self) -> Option<&str> {
         self.pattern.as_deref()
     }
 }
@@ -512,7 +512,7 @@ pub(crate) fn room_rule(
 }
 
 /// 带显式运行期命名匹配器的房间认定规则（`PUT /api/v1/rooms/rule` 热更新后使用）。
-pub(crate) fn room_rule_with_matcher(
+pub fn room_rule_with_matcher(
     hierarchy: &crate::fast_model::room_topology::RoomHierarchy,
     room_key_words: &[String],
     matcher: &RoomNameMatcher,

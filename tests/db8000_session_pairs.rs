@@ -20,25 +20,25 @@
 //! 跑法（与 CI 逐字一致）：
 //! `cargo test --locked --test db8000_session_pairs --no-default-features --features ws,gen_model,manifold,project_hd -- --nocapture`
 
-#[path = "../src/bin/db8000_two_delete_fixture/archive.rs"]
+#[path = "../tools/aios-probes/src/bin/db8000_two_delete_fixture/archive.rs"]
 #[allow(dead_code)]
 mod issue019;
 
-#[path = "../src/bin/db_session_fixture/format.rs"]
+#[path = "../tools/aios-probes/src/bin/db_session_fixture/format.rs"]
 #[allow(dead_code)]
 mod format;
 
-#[path = "../src/bin/db_session_fixture/archive_util.rs"]
+#[path = "../tools/aios-probes/src/bin/db_session_fixture/archive_util.rs"]
 #[allow(dead_code)]
 mod archive_util;
 
-#[path = "../src/bin/db_session_fixture/session_cut.rs"]
+#[path = "../tools/aios-probes/src/bin/db_session_fixture/session_cut.rs"]
 #[allow(dead_code)]
 mod session_cut;
 
 // 与 bin 根同名声明：`pipeline` 内部的 `crate::format` 等路径在两个 crate 里都
 // 解析得到，测试跑的是 bin 那一份实现本体。
-#[path = "../src/bin/db_session_fixture/pipeline.rs"]
+#[path = "../tools/aios-probes/src/bin/db_session_fixture/pipeline.rs"]
 #[allow(dead_code)]
 mod pipeline;
 

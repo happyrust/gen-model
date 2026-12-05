@@ -13,7 +13,7 @@
 //!
 //! 跑法：`cargo test --locked --test read_through_rows_parity -- --nocapture`
 
-#[path = "../src/bin/db8000_two_delete_fixture/archive.rs"]
+#[path = "../tools/aios-probes/src/bin/db8000_two_delete_fixture/archive.rs"]
 #[allow(dead_code)]
 mod archive;
 

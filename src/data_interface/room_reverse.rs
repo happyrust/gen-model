@@ -637,7 +637,7 @@ pub(crate) fn park_foreign_hits(
 
 /// `/health.room_build.parked`：每个有停放物的库一格 `{ entries, elements, oldest_age_ms, segments: ["g1→g2 (dbnum=A)"] }`。
 /// 空槽不出现（`{}` = 谁也不欠谁）。
-pub(crate) fn parked_health() -> serde_json::Value {
+pub fn parked_health() -> serde_json::Value {
     let slots = parked_read();
     serde_json::Value::Object(
         slots

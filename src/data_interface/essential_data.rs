@@ -1135,7 +1135,7 @@ pub(crate) fn poll_startup(cap: Duration) -> StartupPoll {
 }
 
 /// `/health.essential_data`。只读进程内的账，不读文件、不查库。
-pub(crate) fn health() -> serde_json::Value {
+pub fn health() -> serde_json::Value {
     let copy = copy_book();
     if !copy.opened {
         return serde_json::json!({
@@ -1195,7 +1195,7 @@ fn health_of(
 /// `/health` 要不要把这一格记进 `blocking_conditions`：已改为永不阻断（`false`）。
 /// 失败的必备库仍会完整呈现在 `/health.essential_data`（`verdict: "failed"` 与完整 `reason`）并落盘
 /// `logs/batch-failures-*.jsonl`，但只跳过并记录日志，不把 `/health.status` 拉成 `degraded`、不阻断后续部署。
-pub(crate) fn blocks_health(_health: &serde_json::Value) -> bool {
+pub fn blocks_health(_health: &serde_json::Value) -> bool {
     false
 }
 
@@ -2112,7 +2112,15 @@ mod tests {
         assert!(hydrate < seed && seed < first_sweep, "先读登记表、再告诉这本账、然后才首轮重扫");
 
         // 数据批次收口（连败账清零那一臂）报应用到了哪个会话。
-        let worker = include_str!("batch_worker.rs");
+        let worker = concat!(
+            include_str!("batch_worker/task_context.rs"),
+            "\n",
+            include_str!("batch_worker/failure_ledger.rs"),
+            "\n",
+            include_str!("batch_worker/runner.rs"),
+            "\n",
+            include_str!("batch_worker.rs"),
+        );
         let clear_arm = worker
             .split_once("DataFailureBooking::Clear => {")
             .expect("收口那一臂")
@@ -2123,16 +2131,16 @@ mod tests {
         assert!(clear_arm.contains("essential_data::note_applied(job.dbnum, observed_end_sesno);"));
 
         // /health：只有结论是 failed 才记进 blocking_conditions，这一格本身总是出。
-        let health = include_str!("../web_service/handlers.rs")
+        let health = include_str!("../../crates/aios-server/src/handlers/health.rs")
             .split_once("pub async fn health(")
             .expect("health")
             .1
-            .split_once("pub async fn update_preview(")
-            .expect("health 之后是 update_preview")
+            .split_once("pub async fn trace(")
+            .expect("health 之后是 trace")
             .0;
         let read = health.find("essential_data::health();").expect("读账");
         let gate = health
-            .find("if crate::data_interface::essential_data::blocks_health(&essential_data) {")
+            .find("if aios_database::data_interface::essential_data::blocks_health(&essential_data) {")
             .expect("只在没入库时记阻断");
         let push = health
             .find("blocking_conditions.push(\"essential_data\");")

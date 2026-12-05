@@ -639,15 +639,154 @@ fn vertical_span(
     any.then_some((lo.min(hi), hi, lo_leaf, hi_leaf))
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Tri2dZ {
+    a: [f64; 3],
+    b: [f64; 3],
+    c: [f64; 3],
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+    /// 平面方程 nx*x + ny*y + nz*z + d = 0，保证 |nz| > 1e-6。
+    nx: f64,
+    ny: f64,
+    nz: f64,
+    d: f64,
+}
+
+impl Tri2dZ {
+    fn from_triangle(tri: &Triangle) -> Option<Self> {
+        let a = [tri.a.x as f64, tri.a.y as f64, tri.a.z as f64];
+        let b = [tri.b.x as f64, tri.b.y as f64, tri.b.z as f64];
+        let c = [tri.c.x as f64, tri.c.y as f64, tri.c.z as f64];
+        let ux = b[0] - a[0];
+        let uy = b[1] - a[1];
+        let uz = b[2] - a[2];
+        let vx = c[0] - a[0];
+        let vy = c[1] - a[1];
+        let vz = c[2] - a[2];
+        let nx = uy * vz - uz * vy;
+        let ny = uz * vx - ux * vz;
+        let nz = ux * vy - uy * vx;
+        let norm = (nx * nx + ny * ny + nz * nz).sqrt();
+        if norm <= 1e-12 || (nz / norm).abs() <= 1e-6 {
+            return None;
+        }
+        let d = -(nx * a[0] + ny * a[1] + nz * a[2]);
+        Some(Self {
+            a,
+            b,
+            c,
+            min_x: a[0].min(b[0]).min(c[0]),
+            max_x: a[0].max(b[0]).max(c[0]),
+            min_y: a[1].min(b[1]).min(c[1]),
+            max_y: a[1].max(b[1]).max(c[1]),
+            nx,
+            ny,
+            nz,
+            d,
+        })
+    }
+
+    fn z_at(&self, x: f64, y: f64) -> f64 {
+        -(self.nx * x + self.ny * y + self.d) / self.nz
+    }
+
+    fn overlaps_xy(&self, other: &Self) -> bool {
+        !(self.max_x < other.min_x
+            || other.max_x < self.min_x
+            || self.max_y < other.min_y
+            || other.max_y < self.min_y)
+    }
+}
+
+fn leaf_horizontal_tris(leaf: &LeafMesh) -> Vec<Tri2dZ> {
+    leaf.mesh
+        .triangles()
+        .filter_map(|t| Tri2dZ::from_triangle(&t))
+        .collect()
+}
+
+fn clip_poly_halfplane(poly: &[[f64; 2]], p0: [f64; 2], p1: [f64; 2]) -> Vec<[f64; 2]> {
+    if poly.is_empty() {
+        return Vec::new();
+    }
+    let ex = p1[0] - p0[0];
+    let ey = p1[1] - p0[1];
+    let cross = |p: [f64; 2]| ex * (p[1] - p0[1]) - ey * (p[0] - p0[0]);
+    let mut out = Vec::with_capacity(poly.len() + 1);
+    for i in 0..poly.len() {
+        let cur = poly[i];
+        let prev = poly[(i + poly.len() - 1) % poly.len()];
+        let dc = cross(cur);
+        let dp = cross(prev);
+        let cur_in = dc >= -1e-9;
+        let prev_in = dp >= -1e-9;
+        if cur_in != prev_in {
+            let denom = dp - dc;
+            if denom.abs() > 1e-15 {
+                let t = (dp / denom).clamp(0.0, 1.0);
+                out.push([prev[0] + (cur[0] - prev[0]) * t, prev[1] + (cur[1] - prev[1]) * t]);
+            }
+        }
+        if cur_in {
+            out.push(cur);
+        }
+    }
+    out
+}
+
+fn intersect_triangles_xy(ta: &Tri2dZ, tb: &Tri2dZ) -> Vec<[f64; 2]> {
+    let mut poly = vec![[ta.a[0], ta.a[1]], [ta.b[0], ta.b[1]], [ta.c[0], ta.c[1]]];
+    let b0 = [tb.a[0], tb.a[1]];
+    let mut b1 = [tb.b[0], tb.b[1]];
+    let mut b2 = [tb.c[0], tb.c[1]];
+    let area2 = (b1[0] - b0[0]) * (b2[1] - b0[1]) - (b1[1] - b0[1]) * (b2[0] - b0[0]);
+    if area2.abs() <= 1e-9 {
+        return Vec::new();
+    }
+    if area2 < 0.0 {
+        std::mem::swap(&mut b1, &mut b2);
+    }
+    for (p0, p1) in [(b0, b1), (b1, b2), (b2, b0)] {
+        poly = clip_poly_halfplane(&poly, p0, p1);
+        if poly.len() < 3 {
+            return Vec::new();
+        }
+    }
+    poly
+}
+
+fn poly_area_and_centroid(poly: &[[f64; 2]]) -> (f64, [f64; 2]) {
+    let mut area2 = 0.0;
+    let mut cx = 0.0;
+    let mut cy = 0.0;
+    for i in 0..poly.len() {
+        let p0 = poly[i];
+        let p1 = poly[(i + 1) % poly.len()];
+        let cross = p0[0] * p1[1] - p1[0] * p0[1];
+        area2 += cross;
+        cx += (p0[0] + p1[0]) * cross;
+        cy += (p0[1] + p1[1]) * cross;
+    }
+    if area2.abs() <= 1e-9 {
+        return (0.0, poly[0]);
+    }
+    (area2.abs() * 0.5, [cx / (3.0 * area2), cy / (3.0 * area2)])
+}
+
 /// `vertical=1` 口径：同一 XY 处两侧网格的 Z 区间净距（楼板类板面是水平的，
 /// 三维最近距会量到板边侧棱，不是设计要的「管底到板面净高」）。
 ///
-/// 1. XY 参考点取两侧合盒 XY 矩形的源侧最近点；源侧射线全落空时换目标侧点再试；
-/// 2. 两侧各自合出 z 区间（[`vertical_span`]），不重叠回正 gap、重叠即竖直真穿透
-///    （同一 XY 处两网格 z 区间套叠 → `intersects`）；
-/// 3. 目标在该 XY 打不到（管在板边旁）：按目标网格合盒的面标高当板面照标高差，
-///    `intersects` 恒 false（射线只穿了空气）；
-/// 4. 源在该 XY 也打不到（盒 XY 与网格 XY 偏差大、极反常）：两侧合盒 z 区间 gap 兜底，
+/// 1. 在两侧有 XY 投影重叠的区域，用合盒中心先快速求一处采样，再对所有 XY 盒相交的
+///    `(源三角, 目标三角)` 对做 Sutherland-Hodgman 2D 投影交集极值扫描，确保斜管与
+///    开洞楼板都能取到真正的最小竖直净高与真穿透；
+/// 2. 在候选取样点处用 [`vertical_span`] 合出两侧真实 z 区间，不重叠取最小正 gap、
+///    任意点重叠即竖直真穿透（`intersects = true`）；
+/// 3. 全部区域均无 XY 重叠（管在板边旁）：按目标网格合盒的面标高当板面照标高差，
+///    `intersects` 恒 false（射线只穿了空气），`witness = vertical-ray-miss`；
+/// 4. 源在候选 XY 也打不到（盒 XY 与网格 XY 偏差大、极反常）：两侧合盒 z 区间 gap 兜底，
 ///    `witness = vertical-aabb`。
 pub fn surface_clearance_vertical(
     source: &[LeafMesh],
@@ -666,11 +805,6 @@ pub fn surface_clearance_vertical(
     let ray_hi = src_aabb.maxs.z.max(tgt_aabb.maxs.z) + 1000.0;
     let ray_lo = src_aabb.mins.z.min(tgt_aabb.mins.z) - 1000.0;
     let (ax, ay, bx, by) = aabb_xy_nearest(&src_aabb, &tgt_aabb);
-    let (x, y, src_span) = match vertical_span(source, ax, ay, ray_hi, ray_lo) {
-        Some(span) => (ax, ay, Some(span)),
-        None => (bx, by, vertical_span(source, bx, by, ray_hi, ray_lo)),
-    };
-    let tgt_span = vertical_span(target, x, y, ray_hi, ray_lo);
     let src_face_toward = |span: &(f32, f32, usize, usize), below: bool| {
         if below { span.1 } else { span.0 }
     };
@@ -713,66 +847,159 @@ pub fn surface_clearance_vertical(
         }
     };
 
-    let hit = match (src_span, tgt_span) {
-        (Some(src), Some(tgt)) => {
-            let (src_lo, src_hi, src_lo_leaf, src_hi_leaf) = src;
-            let (tgt_lo, tgt_hi, tgt_lo_leaf, tgt_hi_leaf) = tgt;
-            if src_lo > tgt_hi {
-                // 源在目标上方：源底面 ↔ 板顶面
-                make_hit(
-                    x,
-                    y,
-                    src_lo - tgt_hi,
-                    false,
-                    src_lo,
-                    tgt_hi,
-                    src_lo_leaf,
-                    tgt_hi_leaf,
-                    FaceKind::Top,
-                    true,
-                    "vertical-ray",
-                )
-            } else if src_hi < tgt_lo {
-                // 源在目标下方：源顶面 ↔ 板底面
-                make_hit(
-                    x,
-                    y,
-                    tgt_lo - src_hi,
-                    false,
-                    src_hi,
-                    tgt_lo,
-                    src_hi_leaf,
-                    tgt_lo_leaf,
-                    FaceKind::Bottom,
-                    false,
-                    "vertical-ray",
-                )
-            } else {
-                // 同一 XY 处两网格 z 区间套叠 → 真穿透。两端点压到源的对脸面标高（与
-                // `spatial_clearance::vertical_z_gap` 同口径）：零长度的「同标高」点位，
-                // 不画两对脸面那么长、标注却写 0mm 的假净距线。
-                let src_below = (src_lo + src_hi) * 0.5 <= (tgt_lo + tgt_hi) * 0.5;
-                let level = src_face_toward(&src, src_below);
-                make_hit(
-                    x,
-                    y,
-                    0.0,
-                    true,
-                    level,
-                    level,
-                    src_leaf_toward(&src, src_below),
-                    if src_below { tgt_lo_leaf } else { tgt_hi_leaf },
-                    if src_below {
-                        FaceKind::Bottom
-                    } else {
-                        FaceKind::Top
-                    },
-                    !src_below,
-                    "vertical-ray",
-                )
+    let eval_at_xy = |x: f32, y: f32| -> Option<ClearanceHit> {
+        let src = vertical_span(source, x, y, ray_hi, ray_lo)?;
+        let tgt = vertical_span(target, x, y, ray_hi, ray_lo)?;
+        let (src_lo, src_hi, src_lo_leaf, src_hi_leaf) = src;
+        let (tgt_lo, tgt_hi, tgt_lo_leaf, tgt_hi_leaf) = tgt;
+        if src_lo > tgt_hi {
+            Some(make_hit(
+                x,
+                y,
+                src_lo - tgt_hi,
+                false,
+                src_lo,
+                tgt_hi,
+                src_lo_leaf,
+                tgt_hi_leaf,
+                FaceKind::Top,
+                true,
+                "vertical-ray",
+            ))
+        } else if src_hi < tgt_lo {
+            Some(make_hit(
+                x,
+                y,
+                tgt_lo - src_hi,
+                false,
+                src_hi,
+                tgt_lo,
+                src_hi_leaf,
+                tgt_lo_leaf,
+                FaceKind::Bottom,
+                false,
+                "vertical-ray",
+            ))
+        } else {
+            let src_below = (src_lo + src_hi) * 0.5 <= (tgt_lo + tgt_hi) * 0.5;
+            let level = src_face_toward(&src, src_below);
+            Some(make_hit(
+                x,
+                y,
+                0.0,
+                true,
+                level,
+                level,
+                src_leaf_toward(&src, src_below),
+                if src_below { tgt_lo_leaf } else { tgt_hi_leaf },
+                if src_below {
+                    FaceKind::Bottom
+                } else {
+                    FaceKind::Top
+                },
+                !src_below,
+                "vertical-ray",
+            ))
+        }
+    };
+
+    let mut best_overlap: Option<ClearanceHit> = eval_at_xy(ax, ay);
+    if !best_overlap.as_ref().is_some_and(|h| h.intersects) {
+        let src_tris: Vec<Vec<Tri2dZ>> = source.iter().map(leaf_horizontal_tris).collect();
+        let tgt_tris: Vec<Vec<Tri2dZ>> = target.iter().map(leaf_horizontal_tris).collect();
+        let mut probed: HashSet<(i64, i64)> = HashSet::new();
+        'outer: for (si, s_leaf) in source.iter().enumerate() {
+            for (ti, t_leaf) in target.iter().enumerate() {
+                let sa = s_leaf.aabb();
+                let ta = t_leaf.aabb();
+                if sa.maxs.x < ta.mins.x
+                    || ta.maxs.x < sa.mins.x
+                    || sa.maxs.y < ta.mins.y
+                    || ta.maxs.y < sa.mins.y
+                {
+                    continue;
+                }
+                for st in &src_tris[si] {
+                    for tt in &tgt_tris[ti] {
+                        if !st.overlaps_xy(tt) {
+                            continue;
+                        }
+                        let poly = intersect_triangles_xy(st, tt);
+                        if poly.len() < 3 {
+                            continue;
+                        }
+                        let (area, centroid) = poly_area_and_centroid(&poly);
+                        if area < 1e-6 {
+                            continue;
+                        }
+                        let mut candidates = Vec::with_capacity(poly.len() * 2 + 1);
+                        candidates.push(centroid);
+                        for i in 0..poly.len() {
+                            let v = poly[i];
+                            let dx = centroid[0] - v[0];
+                            let dy = centroid[1] - v[1];
+                            let dist = (dx * dx + dy * dy).sqrt();
+                            let t = if dist > 0.0 { (1e-2 / dist).min(0.05) } else { 0.0 };
+                            candidates.push([v[0] + dx * t, v[1] + dy * t]);
+                            let nxt = poly[(i + 1) % poly.len()];
+                            let dz0 = st.z_at(v[0], v[1]) - tt.z_at(v[0], v[1]);
+                            let dz1 = st.z_at(nxt[0], nxt[1]) - tt.z_at(nxt[0], nxt[1]);
+                            if (dz0 > 0.0 && dz1 < 0.0) || (dz0 < 0.0 && dz1 > 0.0) {
+                                let u = dz0 / (dz0 - dz1);
+                                let zx = v[0] + (nxt[0] - v[0]) * u;
+                                let zy = v[1] + (nxt[1] - v[1]) * u;
+                                let cdx = centroid[0] - zx;
+                                let cdy = centroid[1] - zy;
+                                let cdist = (cdx * cdx + cdy * cdy).sqrt();
+                                let ct = if cdist > 0.0 {
+                                    (1e-2 / cdist).min(0.05)
+                                } else {
+                                    0.0
+                                };
+                                candidates.push([zx + cdx * ct, zy + cdy * ct]);
+                            }
+                        }
+                        for [px, py] in candidates {
+                            let bound = best_overlap.as_ref().map_or(f64::INFINITY, |h| h.distance as f64);
+                            let sz = st.z_at(px, py);
+                            let tz = tt.z_at(px, py);
+                            let local_dz = (sz - tz).abs();
+                            let z_suspect = (sz >= tgt_aabb.mins.z as f64 - 1e-3 && sz <= tgt_aabb.maxs.z as f64 + 1e-3)
+                                || (tz >= src_aabb.mins.z as f64 - 1e-3 && tz <= src_aabb.maxs.z as f64 + 1e-3);
+                            if !z_suspect && local_dz >= bound - 1e-4 {
+                                continue;
+                            }
+                            let key = ((px * 100.0).round() as i64, (py * 100.0).round() as i64);
+                            if !probed.insert(key) {
+                                continue;
+                            }
+                            if let Some(hit) = eval_at_xy(px as f32, py as f32) {
+                                if hit.intersects {
+                                    best_overlap = Some(hit);
+                                    break 'outer;
+                                }
+                                let better = best_overlap
+                                    .as_ref()
+                                    .is_none_or(|b| hit.distance < b.distance - 1e-4);
+                                if better {
+                                    best_overlap = Some(hit);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
-        (Some(src), None) => {
+    }
+
+    let hit = if let Some(hit) = best_overlap {
+        hit
+    } else {
+        let (x, y, src_span) = match vertical_span(source, ax, ay, ray_hi, ray_lo) {
+            Some(span) => (ax, ay, Some(span)),
+            None => (bx, by, vertical_span(source, bx, by, ray_hi, ray_lo)),
+        };
+        if let Some(src) = src_span {
             // 目标在该 XY 打不到（板边旁）：按目标合盒的面标高当板面照标高差
             let tgt_level = if src.0 > tgt_aabb.maxs.z {
                 tgt_aabb.maxs.z
@@ -818,8 +1045,7 @@ pub fn surface_clearance_vertical(
                 src.0 >= tgt_z,
                 "vertical-ray-miss",
             )
-        }
-        (None, _) => {
+        } else {
             // 源在两个候选 XY 都落空（极反常）：合盒 z 区间兜底
             let (gap, z_overlap, src_z, tgt_z) = vertical_z_gap(
                 src_aabb.mins.z,
@@ -3914,5 +4140,193 @@ mod tests {
         for hot in 8..14u32 {
             assert_eq!(cache.get(&hot), Some(hot * 10), "newest key {hot} must survive");
         }
+    }
+
+    fn point_triangle_dist_sq_f64(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+        let sub = |u: [f64; 3], v: [f64; 3]| [u[0] - v[0], u[1] - v[1], u[2] - v[2]];
+        let dot = |u: [f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+        let ab = sub(b, a);
+        let ac = sub(c, a);
+        let ap = sub(p, a);
+        let (d1, d2) = (dot(ab, ap), dot(ac, ap));
+        if d1 <= 0.0 && d2 <= 0.0 { return dot(ap, ap); }
+        let bp = sub(p, b);
+        let (d3, d4) = (dot(ab, bp), dot(ac, bp));
+        if d3 >= 0.0 && d4 <= d3 { return dot(bp, bp); }
+        let vc = d1 * d4 - d3 * d2;
+        if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+            let v = d1 / (d1 - d3);
+            let q = [a[0] + ab[0] * v, a[1] + ab[1] * v, a[2] + ab[2] * v];
+            return dot(sub(p, q), sub(p, q));
+        }
+        let cp = sub(p, c);
+        let (d5, d6) = (dot(ab, cp), dot(ac, cp));
+        if d6 >= 0.0 && d5 <= d6 { return dot(cp, cp); }
+        let vb = d5 * d2 - d1 * d6;
+        if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+            let w = d2 / (d2 - d6);
+            let q = [a[0] + ac[0] * w, a[1] + ac[1] * w, a[2] + ac[2] * w];
+            return dot(sub(p, q), sub(p, q));
+        }
+        let va = d3 * d6 - d5 * d4;
+        if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+            let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+            let bc = sub(c, b);
+            let q = [b[0] + bc[0] * w, b[1] + bc[1] * w, b[2] + bc[2] * w];
+            return dot(sub(p, q), sub(p, q));
+        }
+        let denom = 1.0 / (va + vb + vc);
+        let (v, w) = (vb * denom, vc * denom);
+        let q = [a[0] + ab[0] * v + ac[0] * w, a[1] + ab[1] * v + ac[1] * w, a[2] + ab[2] * v + ac[2] * w];
+        dot(sub(p, q), sub(p, q))
+    }
+
+    fn seg_seg_dist_sq_f64(p1: [f64; 3], q1: [f64; 3], p2: [f64; 3], q2: [f64; 3]) -> f64 {
+        let sub = |u: [f64; 3], v: [f64; 3]| [u[0] - v[0], u[1] - v[1], u[2] - v[2]];
+        let dot = |u: [f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+        let (d1, d2, r) = (sub(q1, p1), sub(q2, p2), sub(p1, p2));
+        let (a, e, f) = (dot(d1, d1), dot(d2, d2), dot(d2, r));
+        let (s, t) = if a <= 1e-18 && e <= 1e-18 { (0.0, 0.0) }
+        else if a <= 1e-18 { (0.0, (f / e).clamp(0.0, 1.0)) }
+        else {
+            let c = dot(d1, r);
+            if e <= 1e-18 { ((-c / a).clamp(0.0, 1.0), 0.0) }
+            else {
+                let b = dot(d1, d2);
+                let denom = a * e - b * b;
+                let mut s = if denom != 0.0 { ((b * f - c * e) / denom).clamp(0.0, 1.0) } else { 0.0 };
+                let mut t = (b * s + f) / e;
+                if t < 0.0 { t = 0.0; s = (-c / a).clamp(0.0, 1.0); }
+                else if t > 1.0 { t = 1.0; s = ((b - c) / a).clamp(0.0, 1.0); }
+                (s, t)
+            }
+        };
+        let d = [p1[0] + d1[0] * s - (p2[0] + d2[0] * t), p1[1] + d1[1] * s - (p2[1] + d2[1] * t), p1[2] + d1[2] * s - (p2[2] + d2[2] * t)];
+        dot(d, d)
+    }
+
+    fn brute_force_tri_mesh_distance_f64(a: &TriMesh, b: &TriMesh) -> f64 {
+        let to_f64 = |p: &Point<Real>| [p.x as f64, p.y as f64, p.z as f64];
+        let mut best_sq = f64::INFINITY;
+        for ta in a.triangles() {
+            let va = [to_f64(&ta.a), to_f64(&ta.b), to_f64(&ta.c)];
+            for tb in b.triangles() {
+                let vb = [to_f64(&tb.a), to_f64(&tb.b), to_f64(&tb.c)];
+                for p in va { best_sq = best_sq.min(point_triangle_dist_sq_f64(p, vb[0], vb[1], vb[2])); }
+                for p in vb { best_sq = best_sq.min(point_triangle_dist_sq_f64(p, va[0], va[1], va[2])); }
+                for i in 0..3 {
+                    for j in 0..3 {
+                        best_sq = best_sq.min(seg_seg_dist_sq_f64(va[i], va[(i + 1) % 3], vb[j], vb[(j + 1) % 3]));
+                    }
+                }
+            }
+        }
+        best_sq.sqrt()
+    }
+
+    fn sloped_prism_mesh(x0: f32, x1: f32, y0: f32, y1: f32, z0_bot: f32, z1_bot: f32, h: f32) -> TriMesh {
+        let verts = vec![
+            Point::new(x0, y0, z0_bot), Point::new(x1, y0, z1_bot),
+            Point::new(x1, y1, z1_bot), Point::new(x0, y1, z0_bot),
+            Point::new(x0, y0, z0_bot + h), Point::new(x1, y0, z1_bot + h),
+            Point::new(x1, y1, z1_bot + h), Point::new(x0, y1, z0_bot + h),
+        ];
+        let idx = vec![
+            [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+            [0, 1, 5], [0, 5, 4], [2, 3, 7], [2, 7, 6],
+            [1, 2, 6], [1, 6, 5], [0, 4, 7], [0, 7, 3],
+        ];
+        TriMesh::with_flags(verts, idx, TriMeshFlags::empty())
+    }
+
+    #[test]
+    fn repro_vertical_sloped_pipe_finds_minimum_vertical_clearance() {
+        let slab = leaf("1_1", "FLOOR", box_mesh([0.0, 0.0, 0.0], [1000.0, 1000.0, 100.0]));
+        let sloped = leaf("1_2", "TUBI", sloped_prism_mesh(100.0, 900.0, 450.0, 550.0, 200.0, 800.0, 100.0));
+        let outcome = surface_clearance_vertical(&[sloped], &[slab], opts());
+        let hit = outcome.hit.expect("must produce vertical hit");
+        assert!(!hit.intersects);
+        assert!(
+            approx(hit.distance, 100.0, 1.0),
+            "sloped pipe minimum vertical gap over slab is 100.0 mm, got {} mm (witness={})",
+            hit.distance,
+            hit.witness,
+        );
+    }
+
+    #[test]
+    fn repro_vertical_perforated_floor_hits_solid_slab_around_center_hole() {
+        let hole_slab_mesh = merged_mesh(
+            merged_mesh(
+                box_mesh([0.0, 0.0, 0.0], [400.0, 1000.0, 100.0]),
+                box_mesh([600.0, 0.0, 0.0], [1000.0, 1000.0, 100.0]),
+            ),
+            merged_mesh(
+                box_mesh([400.0, 0.0, 0.0], [600.0, 400.0, 100.0]),
+                box_mesh([400.0, 600.0, 0.0], [600.0, 1000.0, 100.0]),
+            ),
+        );
+        let slab = leaf("1_10", "FLOOR", hole_slab_mesh);
+        let pipe = leaf("1_11", "TUBI", box_mesh([200.0, 450.0, 250.0], [800.0, 550.0, 300.0]));
+        let outcome = surface_clearance_vertical(&[pipe], &[slab], opts());
+        let hit = outcome.hit.expect("must produce vertical hit");
+        assert!(
+            outcome.warnings.is_empty() && hit.witness == "vertical-ray",
+            "pipe spans solid floor around center hole, must not miss: witness={} warnings={:?}",
+            hit.witness,
+            outcome.warnings,
+        );
+        assert!(approx(hit.distance, 150.0, 0.5), "expected 150 mm, got {}", hit.distance);
+    }
+
+    #[test]
+    fn repro_large_world_coords_surface_and_point_to_surface_precision() {
+        let shift = [1_000_000.0_f32, 1_000_000.0, 50_000.0];
+        let yaw_wall = yawed_box_mesh(
+            [shift[0] + 100.0, shift[1] - 500.0, shift[2]],
+            [shift[0] + 300.0, shift[1] + 500.0, shift[2] + 3000.0],
+            [shift[0] + 100.0, shift[1]],
+            23.0,
+        );
+        let src_box = yawed_box_mesh(
+            [shift[0] - 212.5, shift[1] - 100.0, shift[2] + 500.0],
+            [shift[0] + 87.5, shift[1] + 100.0, shift[2] + 800.0],
+            [shift[0] + 100.0, shift[1]],
+            23.0,
+        );
+        let f64_ref = brute_force_tri_mesh_distance_f64(&src_box, &yaw_wall) as f32;
+        let outcome = surface_clearance(
+            &[leaf("1_20", "BOX", src_box)],
+            &[leaf("1_21", "WALL", yaw_wall.clone())],
+            opts(),
+        );
+        let hit = outcome.hit.expect("large coord hit");
+        let dist_err = (hit.distance - f64_ref).abs();
+        let perp = hit.perpendicular.expect("large coord yawed wall should have perpendicular");
+        let perp_err = (perp.distance - f64_ref).abs();
+        let p2s = point_to_surface(hit.source_point, &[leaf("1_21", "WALL", yaw_wall)], 50_000.0)
+            .expect("point_to_surface hit");
+        let p2s_err = (p2s.distance - f64_ref).abs();
+        eprintln!(
+            "[large-coord-diag] f64_ref={f64_ref:.6} surface_dist={:.6} (err={dist_err:.6}) perp_dist={:.6} (err={perp_err:.6}) p2s_dist={:.6} (err={p2s_err:.6}) face={:?}",
+            hit.distance, perp.distance, p2s.distance, hit.target_face.map(|f| f.kind),
+        );
+        assert!(dist_err <= 0.1, "surface_clearance vs f64_ref err={dist_err}");
+        assert!(perp_err <= 0.5, "perpendicular vs f64_ref err={perp_err}");
+        assert!(p2s_err <= 0.1, "point_to_surface vs f64_ref err={p2s_err}");
+    }
+
+    #[test]
+    fn vertical_sloped_pipe_penetrating_away_from_center_reports_intersect() {
+        let slab = leaf("1_30", "FLOOR", box_mesh([0.0, 0.0, 0.0], [1000.0, 1000.0, 100.0]));
+        let sloped = leaf(
+            "1_31",
+            "TUBI",
+            sloped_prism_mesh(100.0, 900.0, 450.0, 550.0, 50.0, 450.0, 40.0),
+        );
+        let out = surface_clearance_vertical(&[sloped], &[slab], opts());
+        let hit = out.hit.expect("hit");
+        assert!(hit.intersects, "end inside [0,100] must intersect: {hit:?}");
+        assert_eq!(hit.distance, 0.0);
     }
 }

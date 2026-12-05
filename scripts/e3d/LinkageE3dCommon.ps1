@@ -180,7 +180,7 @@ function Import-RvmSnapshot {
     } else {
         Push-Location $Repo
         try {
-            & cargo run --quiet --features rvm_verify --bin rvm_verify -- @importArgs | Out-Host
+            & cargo run --quiet -p aios-probes --features rvm_verify --bin rvm_verify -- @importArgs | Out-Host
         } finally {
             Pop-Location
         }

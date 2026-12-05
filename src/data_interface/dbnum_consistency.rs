@@ -146,7 +146,7 @@ pub struct ConsistencySummary {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ConsistencyObservation {
+pub struct ConsistencyObservation {
     pub applied_sesno: i32,
     pub initialized: bool,
     pub verdict: ConsistencyVerdict,
@@ -437,7 +437,7 @@ pub async fn verdicts_for_all(
         .collect())
 }
 
-pub(crate) async fn observations_for_all(
+pub async fn observations_for_all(
     db: &Surreal<Any>,
     dbnums: &BTreeSet<u32>,
 ) -> anyhow::Result<BTreeMap<u32, ConsistencyObservation>> {

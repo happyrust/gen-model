@@ -11,7 +11,27 @@ use aios_database::data_interface::element_attributes::{
 use aios_database::data_interface::on_demand_model::{OnDemandModelResult, OnDemandModelStatus};
 use serde_json::{Value, json};
 
-const HANDLERS: &str = include_str!("../src/web_service/handlers.rs");
+const HANDLERS: &str = concat!(
+    include_str!("../crates/aios-server/src/handlers/element.rs"),
+    "\n",
+    include_str!("../crates/aios-server/src/handlers/health_gate.rs"),
+    "\n",
+    include_str!("../crates/aios-server/src/handlers/rooms.rs"),
+    "\n",
+    include_str!("../crates/aios-server/src/handlers/health.rs"),
+    "\n",
+    include_str!("../crates/aios-server/src/handlers/spatial.rs"),
+    "\n",
+    include_str!("../crates/aios-server/src/handlers/rule_check.rs"),
+    "\n",
+    include_str!("../crates/aios-server/src/handlers/update_tasks.rs"),
+    "\n",
+    include_str!("../crates/aios-server/src/handlers/history.rs"),
+    "\n",
+    include_str!("../crates/aios-server/src/handlers/model_gen.rs"),
+    "\n",
+    include_str!("../crates/aios-server/src/handlers/dbnums.rs"),
+);
 
 fn object_keys(value: &Value) -> BTreeSet<String> {
     value

@@ -429,7 +429,14 @@ mod tests {
     /// （预览与执行共用）只把名单放进计划、自己不排工。
     #[test]
     fn the_handoff_runs_once_after_the_window_lands_and_never_from_the_planner() {
-        let manual = include_str!("manual_update.rs").replace("\r\n", "\n");
+        let manual = concat!(
+            include_str!("manual_update/rollup.rs"),
+            "\n",
+            include_str!("manual_update/types.rs"),
+            "\n",
+            include_str!("manual_update.rs"),
+        )
+        .replace("\r\n", "\n");
         let production = manual.split_once("#[cfg(test)]").expect("tests follow").0;
         assert_eq!(
             production.matches("cross_db_handoff::hand_off(").count(),
@@ -451,7 +458,7 @@ mod tests {
         let planner = include_str!("window_root_plan.rs").replace("\r\n", "\n");
         // 这个文件开头就有 `#[cfg(test)]` 的单行声明，生产半边按测试模块的头切。
         let planner = planner
-            .split_once("#[cfg(test)]\nmod tests {")
+            .split_once("#[cfg(test)]\nmod tests")
             .expect("tests follow")
             .0;
         assert!(

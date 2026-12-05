@@ -566,7 +566,7 @@ pub trait Probes {
 }
 
 /// 队列快照里这个库的行、暂停姿态与派发门在等的库连接。
-pub(crate) fn live_queue_fact(dbnum: u32) -> QueueFact {
+pub fn live_queue_fact(dbnum: u32) -> QueueFact {
     let scheduler = crate::data_interface::batch_scheduler::BatchScheduler::global();
     let mut fact = QueueFact {
         paused: scheduler.is_paused(),
@@ -597,7 +597,7 @@ pub(crate) fn live_queue_fact(dbnum: u32) -> QueueFact {
     fact
 }
 
-pub(crate) fn live_failure_fact(dbnum: u32, file_latest_sesno: u32) -> Option<BatchFailurePeek> {
+pub fn live_failure_fact(dbnum: u32, file_latest_sesno: u32) -> Option<BatchFailurePeek> {
     crate::data_interface::batch_worker::peek_batch_failure(
         dbnum,
         i32::try_from(file_latest_sesno).unwrap_or(i32::MAX),
@@ -875,7 +875,7 @@ where
 
 /// 节点来源入队时，一个库为什么没排（新接口；人工执行不记）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LibraryRefusal {
+pub struct LibraryRefusal {
     pub dbnum: u32,
     pub reason: Reason,
     pub detail: String,
@@ -1007,7 +1007,7 @@ impl NodeEnqueueLedger {
 
 /// 节点来源扫描入队的结果，新接口把它翻成回执。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum NodeEnqueueOutcome {
+pub enum NodeEnqueueOutcome {
     Refused(LibraryRefusal),
     Placed {
         placement: Placement,
@@ -1017,7 +1017,7 @@ pub(crate) enum NodeEnqueueOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Placement {
+pub enum Placement {
     /// 新排的一行（含排在运行行之后的）。
     New,
     /// 并进了已排着的行（挂起或暂停中的积压）。
@@ -2146,9 +2146,35 @@ mod tests {
             concat!("node_generate_ingest::", "ingest_block("),
         ];
         assert_eq!(files_mentioning(&calls), ["fast_model/node_model_status.rs"]);
-        let handlers = include_str!("../web_service/handlers.rs");
-        let health = concat!("\"node_generate_ingest\": crate::data_interface::", "node_generate_ingest::health_block()");
-        let queue = concat!("\"node_generate_ingest\": crate::data_interface::", "node_generate_ingest::queue_block()");
+        let handlers = concat!(
+            include_str!("../../crates/aios-server/src/handlers/element.rs"),
+            "\n",
+            include_str!("../../crates/aios-server/src/handlers/health_gate.rs"),
+            "\n",
+            include_str!("../../crates/aios-server/src/handlers/rooms.rs"),
+            "\n",
+            include_str!("../../crates/aios-server/src/handlers/health.rs"),
+            "\n",
+            include_str!("../../crates/aios-server/src/handlers/spatial.rs"),
+            "\n",
+            include_str!("../../crates/aios-server/src/handlers/rule_check.rs"),
+            "\n",
+            include_str!("../../crates/aios-server/src/handlers/update_tasks.rs"),
+            "\n",
+            include_str!("../../crates/aios-server/src/handlers/history.rs"),
+            "\n",
+            include_str!("../../crates/aios-server/src/handlers/model_gen.rs"),
+            "\n",
+            include_str!("../../crates/aios-server/src/handlers/dbnums.rs"),
+        );
+        let health = concat!(
+            "\"node_generate_ingest\": aios_database::data_interface::",
+            "node_generate_ingest::health_block()"
+        );
+        let queue = concat!(
+            "\"node_generate_ingest\": aios_database::data_interface::",
+            "node_generate_ingest::queue_block()"
+        );
         assert_eq!(handlers.matches(health).count(), 2, "库连得上 / 断开两套 /health 应答各写一次");
         assert_eq!(handlers.matches(queue).count(), 1, "队列快照写一次");
         assert!(
@@ -2165,15 +2191,20 @@ mod tests {
     fn only_the_new_endpoint_enqueues_for_a_node() {
         assert_eq!(
             files_mentioning(&[concat!("enqueue_node_", "generation_ingest(")]),
-            ["data_interface/manual_update.rs", "web_service/node_model_status.rs"]
+            [
+                "crates/aios-server/src/node_model_status.rs",
+                "data_interface/manual_update.rs",
+            ]
         );
     }
 
-    /// `src` 下提到这些调用的文件（相对路径，排好序）。
+    /// `src` 与 `crates/aios-server/src` 下提到这些调用的文件（相对路径，排好序）。
     fn files_mentioning(calls: &[&str]) -> Vec<String> {
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let src = root.join("src");
+        let server_src = root.join("crates/aios-server/src");
         let mut callers = Vec::new();
-        let mut pending = vec![src.clone()];
+        let mut pending = vec![src.clone(), server_src.clone()];
         while let Some(dir) = pending.pop() {
             for entry in std::fs::read_dir(&dir).expect("read src") {
                 let path = entry.expect("dir entry").path();
@@ -2186,12 +2217,12 @@ mod tests {
                 }
                 let text = std::fs::read_to_string(&path).expect("read source");
                 if calls.iter().any(|call| text.contains(call)) {
-                    callers.push(
-                        path.strip_prefix(&src)
-                            .unwrap()
-                            .to_string_lossy()
-                            .replace('\\', "/"),
-                    );
+                    let rel = if path.starts_with(&src) {
+                        path.strip_prefix(&src).unwrap().to_path_buf()
+                    } else {
+                        path.strip_prefix(root).unwrap().to_path_buf()
+                    };
+                    callers.push(rel.to_string_lossy().replace('\\', "/"));
                 }
             }
         }
