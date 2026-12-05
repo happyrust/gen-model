@@ -498,6 +498,13 @@ async fn commit_publication_transaction(
     .await
 }
 
+/// 同一批／同一组事务内已经发射过的共享原型键，避免跨根 `INSERT IGNORE` 主键碰撞。
+#[derive(Debug, Default, Clone)]
+struct SharedMeshEmitted {
+    aabb: BTreeSet<String>,
+    inst_geo: BTreeSet<String>,
+}
+
 /// 把一批记录按 [`PERSIST_CHUNK`] 条切开渲染，返回 `(条数, SQL)`。
 ///
 /// 管身槽位的发号表（`tube_slots`）跨块延续，所以劈开之后 id 不会撞；劈半重渲时先在副本上
@@ -507,11 +514,22 @@ fn render_record_chunks(
     mode: WriteMode,
     tube_slots: &mut BTreeMap<(u32, u32), usize>,
 ) -> anyhow::Result<Vec<(usize, String)>> {
+    let mut emitted_shared = SharedMeshEmitted::default();
+    render_record_chunks_with_shared(records, mode, tube_slots, &mut emitted_shared)
+}
+
+fn render_record_chunks_with_shared(
+    records: &[ProjectedGeometry],
+    mode: WriteMode,
+    tube_slots: &mut BTreeMap<(u32, u32), usize>,
+    emitted_shared: &mut SharedMeshEmitted,
+) -> anyhow::Result<Vec<(usize, String)>> {
     let mut rendered = Vec::new();
     let mut pending = VecDeque::from_iter(records.chunks(PERSIST_CHUNK.max(1)));
     while let Some(chunk) = pending.pop_front() {
         let mut slots = tube_slots.clone();
-        let sql = render_chunk(chunk, mode, &mut slots)?;
+        let mut shared = emitted_shared.clone();
+        let sql = render_chunk_with_shared(chunk, mode, &mut slots, &mut shared)?;
         if sql.len() > PUBLICATION_STATEMENT_HARD_CAP && chunk.len() > 1 {
             let (left, right) = chunk.split_at(chunk.len() / 2);
             pending.push_front(right);
@@ -524,6 +542,7 @@ fn render_record_chunks(
             sql.len()
         );
         *tube_slots = slots;
+        *emitted_shared = shared;
         rendered.push((chunk.len(), sql));
     }
     Ok(rendered)
@@ -1937,6 +1956,15 @@ async fn persist_group(
         .filter_map(crate::fast_model::aabb_tree::projected_tree_entry)
         .collect::<Vec<_>>();
 
+    let mut emitted_shared = SharedMeshEmitted::default();
+    let mut shared_prelude = render_group_shared_meshes(&records, &mut emitted_shared)
+        .with_context(|| "render group shared meshes")
+        .context(DeterministicPublicationFailure)?;
+    if shared_prelude.len() > PUBLICATION_STATEMENT_HARD_CAP / 4 {
+        shared_prelude.clear();
+        emitted_shared = SharedMeshEmitted::default();
+    }
+
     // 几何段：**逐根**渲染，每根再按 [`PERSIST_CHUNK`] 条切块。这一根的两张房间边紧跟在
     // 它**最后一块**几何后面（ADR-073 D1 / W2：模型在前、房间在后；根跨多笔时边跟着它的
     // 末块走，中途崩就是没章的半截，下一轮重来）；只有回执没有几何的根（删干净了）没有边
@@ -1959,9 +1987,10 @@ async fn persist_group(
         // 渲染是本地的：这一根切不开、单条记录就超上限，后面拼什么都救不回来。这里就判掉，
         // 一次库都不碰——本地载荷有问题不该先去读一遍再发现
         // （`oversized_local_publication_is_blocked_before_database_io`）。
-        let mut rendered = render_record_chunks(&live.claimed, mode, &mut tube_slots)
-            .with_context(|| format!("render root {}", live.share.root))
-            .context(DeterministicPublicationFailure)?;
+        let mut rendered =
+            render_record_chunks_with_shared(&live.claimed, mode, &mut tube_slots, &mut emitted_shared)
+                .with_context(|| format!("render root {}", live.share.root))
+                .context(DeterministicPublicationFailure)?;
         if !live.room_statements.is_empty() {
             match rendered.last_mut() {
                 Some((_, sql)) => sql.push_str(&live.room_statements),
@@ -2043,6 +2072,7 @@ async fn persist_group(
     // 下一轮重新生成、重新整片删，自愈。完成与否不看某一笔，看水位（任务收尾只在这个库一根
     // 不剩时才推进 `dbnum_watermark.model_sesno`）。
     let mut prelude = String::new();
+    prelude.push_str(&shared_prelude);
     // 整片删排在分支重置**之前**：它靠 `tubi_relate` 行上的 `aabb` / `world_trans` 指针去删
     // 管身的盒与变换，重置先把关系行删光的话，它读到的就是空集（管身的盒与变换按身份做键、
     // 插入又是 `INSERT IGNORE`，没删掉就等于把第一次发布的几何永久钉在那条槽位上）。
@@ -2784,6 +2814,16 @@ fn render_chunk(
     mode: WriteMode,
     tube_slots: &mut BTreeMap<(u32, u32), usize>,
 ) -> anyhow::Result<String> {
+    let mut emitted_shared = SharedMeshEmitted::default();
+    render_chunk_with_shared(records, mode, tube_slots, &mut emitted_shared)
+}
+
+fn render_chunk_with_shared(
+    records: &[ProjectedGeometry],
+    mode: WriteMode,
+    tube_slots: &mut BTreeMap<(u32, u32), usize>,
+    emitted_shared: &mut SharedMeshEmitted,
+) -> anyhow::Result<String> {
     let mut statements = String::new();
     if mode == WriteMode::Incremental {
         append_geometry_removals(
@@ -2796,16 +2836,66 @@ fn render_chunk(
     }
     let mut batch = RowBatch::default();
     for record in records {
-        collect_record(&mut batch, record, tube_slots)?;
+        collect_record_with_shared(&mut batch, record, tube_slots, emitted_shared)?;
     }
     statements.push_str(&batch.render());
     Ok(statements)
+}
+
+/// 为整组事务预渲染去重后的共享原型行（`aabb:<mesh_id>` 与 `inst_geo:<mesh_id>`），
+/// 置入第一笔事务最前端，避免跨根以及事务后段发生重复碰撞重建索引。
+fn render_group_shared_meshes(
+    records: &[ProjectedGeometry],
+    emitted_shared: &mut SharedMeshEmitted,
+) -> anyhow::Result<String> {
+    let record_ids = records
+        .iter()
+        .filter_map(|record| bracketed_id(record.record_id.as_str()).ok())
+        .collect::<BTreeSet<_>>();
+    let mut batch = RowBatch::default();
+    for record in records {
+        let mesh_id = bracketed_id(record.mesh_id.as_str())?;
+        let mesh_id_sql = sql_string(mesh_id);
+        match &record.shape {
+            ProjectedShape::Canonical { local_bounds, .. } => {
+                if !record_ids.contains(mesh_id) && emitted_shared.aabb.insert(mesh_id.to_owned()) {
+                    batch.shared_aabb.insert(
+                        mesh_id.to_owned(),
+                        format!(
+                            "{{id:type::record('aabb',{mesh_id_sql}),d:{{mins:{},maxs:{}}}}}",
+                            sql_value(&f32_values(local_bounds[0])),
+                            sql_value(&f32_values(local_bounds[1])),
+                        ),
+                    );
+                }
+                if emitted_shared.inst_geo.insert(mesh_id.to_owned()) {
+                    batch.inst_geo.insert(
+                        mesh_id.to_owned(),
+                        format!(
+                            "{{id:inst_geo:⟨{mesh_id}⟩,meshed:true,visible:true,bad:false,aabb:type::record('aabb',{mesh_id_sql})}}"
+                        ),
+                    );
+                }
+            }
+            ProjectedShape::Baked
+                if record.tube.is_some() && emitted_shared.inst_geo.insert(mesh_id.to_owned()) =>
+            {
+                batch.inst_geo.insert(
+                    mesh_id.to_owned(),
+                    format!("{{id:inst_geo:⟨{mesh_id}⟩,meshed:true,visible:true,bad:false}}"),
+                );
+            }
+            ProjectedShape::Baked => {}
+        }
+    }
+    Ok(batch.render())
 }
 
 /// 按表攒好的行对象。一张表一条 `INSERT IGNORE INTO <表> [ … ]`，被引用的行（盒、变换、
 /// 网格、实例信息）排在引用它们的关系之前。
 #[derive(Debug, Default)]
 struct RowBatch {
+    shared_aabb: BTreeMap<String, String>,
     aabb: Vec<String>,
     trans: Vec<String>,
     inst_geo: BTreeMap<String, String>,
@@ -2824,8 +2914,20 @@ impl RowBatch {
         // `inst_relate` 反过来**不能**带：烘焙实体那一行只有 `in` 没有 `out`（网格直接挂在
         // `booled_id` 上），而关系插入两端都是必填；读侧也从来是按 id 点查，不走图跳。
         let shared_meshes = self.inst_geo.values().cloned().collect::<Vec<_>>();
+        let merged_aabb;
+        let aabb_rows = if self.shared_aabb.is_empty() {
+            &self.aabb
+        } else {
+            merged_aabb = self
+                .shared_aabb
+                .values()
+                .cloned()
+                .chain(self.aabb.iter().cloned())
+                .collect::<Vec<_>>();
+            &merged_aabb
+        };
         for (table, rows, relation) in [
-            ("aabb", &self.aabb, false),
+            ("aabb", aabb_rows, false),
             ("trans", &self.trans, false),
             ("inst_geo", &shared_meshes, false),
             ("inst_info", &self.inst_info, false),
@@ -2856,10 +2958,21 @@ impl RowBatch {
 }
 
 /// 把一条投影记录摊进各表的行对象里。
+#[allow(dead_code)]
 fn collect_record(
     batch: &mut RowBatch,
     record: &ProjectedGeometry,
     tube_slots: &mut BTreeMap<(u32, u32), usize>,
+) -> anyhow::Result<()> {
+    let mut emitted_shared = SharedMeshEmitted::default();
+    collect_record_with_shared(batch, record, tube_slots, &mut emitted_shared)
+}
+
+fn collect_record_with_shared(
+    batch: &mut RowBatch,
+    record: &ProjectedGeometry,
+    tube_slots: &mut BTreeMap<(u32, u32), usize>,
+    emitted_shared: &mut SharedMeshEmitted,
 ) -> anyhow::Result<()> {
     let id = record.record_id.as_str();
     let id_sql = sql_string(bracketed_id(id)?);
@@ -2892,21 +3005,33 @@ fn collect_record(
     let flat_copies = format!("aabb_d:{world_bounds},world_trans_d:{world_transform}");
 
     if let ProjectedShape::Canonical { local_bounds, .. } = &record.shape {
-        batch.aabb.push(format!(
-            "{{id:type::record('aabb',{mesh_id_sql}),d:{{mins:{},maxs:{}}}}}",
-            sql_value(&f32_values(local_bounds[0])),
-            sql_value(&f32_values(local_bounds[1])),
-        ));
-        batch.inst_geo.insert(mesh_id.to_owned(), format!(
-            "{{id:inst_geo:⟨{mesh_id}⟩,meshed:true,visible:true,bad:false,aabb:type::record('aabb',{mesh_id_sql})}}"
-        ));
+        if emitted_shared.aabb.insert(mesh_id.to_owned()) {
+            batch.shared_aabb.insert(
+                mesh_id.to_owned(),
+                format!(
+                    "{{id:type::record('aabb',{mesh_id_sql}),d:{{mins:{},maxs:{}}}}}",
+                    sql_value(&f32_values(local_bounds[0])),
+                    sql_value(&f32_values(local_bounds[1])),
+                ),
+            );
+        }
+        if emitted_shared.inst_geo.insert(mesh_id.to_owned()) {
+            batch.inst_geo.insert(
+                mesh_id.to_owned(),
+                format!(
+                    "{{id:inst_geo:⟨{mesh_id}⟩,meshed:true,visible:true,bad:false,aabb:type::record('aabb',{mesh_id_sql})}}"
+                ),
+            );
+        }
     }
 
     if let Some(tube) = record.tube.as_ref() {
         // 隐式管身只向 Plant UI 暴露一个变换，标准图元的本地摆放在投影时就折进世界变换里
         // 了，所以这里既不写本地变换，也不写 `inst_info` / `inst_relate`。
         let slot = next_tube_relation_slot(tube_slots, record.source_refno);
-        if matches!(record.shape, ProjectedShape::Baked) {
+        if matches!(record.shape, ProjectedShape::Baked)
+            && emitted_shared.inst_geo.insert(mesh_id.to_owned())
+        {
             batch.inst_geo.insert(
                 mesh_id.to_owned(),
                 format!("{{id:inst_geo:⟨{mesh_id}⟩,meshed:true,visible:true,bad:false}}"),
@@ -2991,6 +3116,7 @@ impl BoundTable {
 /// [`RowBatch`] 的值版：同样按表攒行，同样的表间顺序。
 #[derive(Debug, Default)]
 struct BoundBatch {
+    shared_aabb: BTreeMap<String, SurValue>,
     aabb: Vec<SurValue>,
     trans: Vec<SurValue>,
     inst_geo: BTreeMap<String, SurValue>,
@@ -3003,8 +3129,16 @@ struct BoundBatch {
 impl BoundBatch {
     fn finish(self) -> Vec<BoundTable> {
         let shared_meshes = self.inst_geo.into_values().collect::<Vec<_>>();
+        let merged_aabb = if self.shared_aabb.is_empty() {
+            self.aabb
+        } else {
+            self.shared_aabb
+                .into_values()
+                .chain(self.aabb)
+                .collect::<Vec<_>>()
+        };
         [
-            ("aabb", self.aabb, false),
+            ("aabb", merged_aabb, false),
             ("trans", self.trans, false),
             ("inst_geo", shared_meshes, false),
             ("inst_info", self.inst_info, false),
@@ -3081,16 +3215,19 @@ fn collect_bound_record(
     ]));
 
     if let ProjectedShape::Canonical { local_bounds, .. } = &record.shape {
-        batch.aabb.push(sur_object([
-            ("id", sur_thing("aabb", mesh_id)),
-            (
-                "d",
-                sur_json(json!({
-                    "mins": f32_values(local_bounds[0]),
-                    "maxs": f32_values(local_bounds[1]),
-                }))?,
-            ),
-        ]));
+        batch.shared_aabb.insert(
+            mesh_id.to_owned(),
+            sur_object([
+                ("id", sur_thing("aabb", mesh_id)),
+                (
+                    "d",
+                    sur_json(json!({
+                        "mins": f32_values(local_bounds[0]),
+                        "maxs": f32_values(local_bounds[1]),
+                    }))?,
+                ),
+            ]),
+        );
         batch.inst_geo.insert(
             mesh_id.to_owned(),
             sur_object([
@@ -9119,7 +9256,7 @@ mod tests {
             .expect("publication request helpers follow")
             .0;
         let render_at = group
-            .find("render_record_chunks(&live.claimed, mode, &mut tube_slots)")
+            .find("render_record_chunks_with_shared(&live.claimed, mode, &mut tube_slots, &mut emitted_shared)")
             .expect("几何段按条数切块渲染");
         let attach_at = group
             .find("sql.push_str(&live.room_statements)")
@@ -10066,5 +10203,82 @@ mod tests {
         assert!(dump_a[0].contains("keep_k") && !dump_a[0].contains("r1_k") && !dump_a[0].contains("r2_leg"));
         assert!(dump_a[6].contains("7997_99") && !dump_a[6].contains("7997_11"));
         assert!(dump_a[7].contains("7997_99") && !dump_a[7].contains("7997_10"));
+    }
+
+    #[tokio::test]
+    async fn persist_group_dedups_and_frontloads_shared_meshes_across_roots() {
+        let r1 = RefNo::new(7997, 201);
+        let r2 = RefNo::new(7997, 202);
+        let mut a1 = canonical_record();
+        a1.record_id = "7997_201_1".into();
+        a1.source_refno = r1;
+        a1.ancestors = vec![packed_refno(r1)];
+        let mut a2 = canonical_record();
+        a2.record_id = "7997_201_2".into();
+        a2.source_refno = r1;
+        a2.ancestors = vec![packed_refno(r1)];
+        let mut b1 = canonical_record();
+        b1.record_id = "7997_202_1".into();
+        b1.source_refno = r2;
+        b1.ancestors = vec![packed_refno(r2)];
+
+        let records = vec![a1.clone(), a2.clone(), b1.clone()];
+        let mut emitted = SharedMeshEmitted::default();
+        let shared_prelude = render_group_shared_meshes(&records, &mut emitted).unwrap();
+        let mut slots = BTreeMap::new();
+        let p1 = render_record_chunks_with_shared(&[a1, a2], WriteMode::Initial, &mut slots, &mut emitted).unwrap();
+        let p2 = render_record_chunks_with_shared(&[b1], WriteMode::Initial, &mut slots, &mut emitted).unwrap();
+
+        let mut all_pieces = Vec::new();
+        all_pieces.extend(p1);
+        all_pieces.extend(p2);
+        let txs = pack_publication_transactions(&shared_prelude, &all_pieces, "", false);
+        assert_eq!(txs.len(), 1);
+        let tx = &txs[0];
+        assert_eq!(
+            tx.matches("INSERT IGNORE INTO inst_geo [{id:inst_geo:⟨123456789⟩")
+                .count(),
+            1
+        );
+        assert_eq!(tx.matches("{id:inst_geo:⟨123456789⟩").count(), 1);
+        assert_eq!(
+            tx.matches("{id:type::record('aabb','123456789'),d:")
+                .count(),
+            1
+        );
+        assert!(tx.starts_with("INSERT IGNORE INTO aabb [{id:type::record('aabb','123456789')"));
+    }
+
+    #[test]
+    fn render_record_chunks_with_shared_preserves_mesh_after_split_retry() {
+        let mut r1 = canonical_record();
+        r1.record_id = "7997_301_1".into();
+        r1.noun = "X".repeat(PUBLICATION_STATEMENT_HARD_CAP / 3);
+        let mut r2 = canonical_record();
+        r2.record_id = "7997_301_2".into();
+        r2.noun = "Y".repeat(PUBLICATION_STATEMENT_HARD_CAP / 3);
+
+        let mut slots = BTreeMap::new();
+        let mut emitted = SharedMeshEmitted::default();
+        let chunks =
+            render_record_chunks_with_shared(&[r1, r2], WriteMode::Initial, &mut slots, &mut emitted)
+                .unwrap();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].1.matches("{id:inst_geo:⟨123456789⟩").count(), 1);
+        assert_eq!(
+            chunks[0]
+                .1
+                .matches("{id:type::record('aabb','123456789'),d:")
+                .count(),
+            1
+        );
+        assert_eq!(chunks[1].1.matches("{id:inst_geo:⟨123456789⟩").count(), 0);
+        assert_eq!(
+            chunks[1]
+                .1
+                .matches("{id:type::record('aabb','123456789'),d:")
+                .count(),
+            0
+        );
     }
 }

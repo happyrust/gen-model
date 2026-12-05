@@ -36,6 +36,12 @@ use surrealdb::opt::Config;
 use surrealdb::opt::auth::Root;
 use surrealdb::types::{RecordId, ToSql, Value};
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum W2Mode {
+    LegacyUpsert,
+    BatchInsert,
+}
+
 #[derive(Parser, Debug)]
 struct Args {
     #[arg(long)]
@@ -52,6 +58,8 @@ struct Args {
     engine_label: String,
     #[arg(long, default_value = "surrealkv")]
     storage_mode: String,
+    #[arg(long, value_enum, default_value_t = W2Mode::LegacyUpsert)]
+    w2_mode: W2Mode,
     #[arg(
         long,
         default_value = "tests/fixtures/issues/issue-019-cross-session-parent-child-delete"
@@ -268,16 +276,29 @@ async fn main() -> Result<()> {
         } else {
             pe_lit(ele.owner)
         };
-        pe_stmts.push(format!(
-            "UPSERT {} SET refno = {}, owner = {}, noun = {}, name = {}, dbnum = {}, sesno = {}, deleted = false;",
-            pe_lit(ele.refno),
-            pe_lit(ele.refno),
-            owner_lit,
-            quote_surql(noun),
-            quote_surql(&ele.name),
-            dbnum,
-            sesno,
-        ));
+        let stmt_or_obj = match args.w2_mode {
+            W2Mode::LegacyUpsert => format!(
+                "UPSERT {} SET refno = {}, owner = {}, noun = {}, name = {}, dbnum = {}, sesno = {}, deleted = false;",
+                pe_lit(ele.refno),
+                pe_lit(ele.refno),
+                owner_lit,
+                quote_surql(noun),
+                quote_surql(&ele.name),
+                dbnum,
+                sesno,
+            ),
+            W2Mode::BatchInsert => format!(
+                "{{ id: {}, refno: {}, owner: {}, noun: {}, name: {}, dbnum: {}, sesno: {}, deleted: false }}",
+                pe_lit(ele.refno),
+                pe_lit(ele.refno),
+                owner_lit,
+                quote_surql(noun),
+                quote_surql(&ele.name),
+                dbnum,
+                sesno,
+            ),
+        };
+        pe_stmts.push(stmt_or_obj);
 
         if ele.owner.0 != 0 && ele.owner.0 != ele.refno.0 && live_map.contains_key(&ele.owner.0) {
             owner_children
@@ -319,11 +340,18 @@ async fn main() -> Result<()> {
             .map(u64::to_string)
             .collect::<Vec<_>>()
             .join(", ");
-        tree_stmts.push(format!(
-            "UPSERT tree_idx:[{key_lit}] SET target = {}, noun = {};",
-            pe_lit(ele.refno),
-            quote_surql(noun),
-        ));
+        tree_stmts.push(match args.w2_mode {
+            W2Mode::LegacyUpsert => format!(
+                "UPSERT tree_idx:[{key_lit}] SET target = {}, noun = {};",
+                pe_lit(ele.refno),
+                quote_surql(noun),
+            ),
+            W2Mode::BatchInsert => format!(
+                "{{ id: tree_idx:[{key_lit}], target: {}, noun: {} }}",
+                pe_lit(ele.refno),
+                quote_surql(noun),
+            ),
+        });
         if (noun == "ZONE" || noun == "EQUI" || noun == "SITE") && path.len() >= 2 {
             subtree_candidates.push((ele.refno.0, path.clone()));
         }
@@ -336,26 +364,58 @@ async fn main() -> Result<()> {
         let owner_key = pe_lit(owner_ref);
         for (slot, kid_u64) in kids.iter().enumerate() {
             let kid_key = pe_lit(RefU64(*kid_u64));
-            owner_stmts.push(format!(
-                "RELATE {kid_key}->pe_owner:[{owner_key}, {slot}]->{owner_key} SET order = {slot};"
-            ));
+            owner_stmts.push(match args.w2_mode {
+                W2Mode::LegacyUpsert => format!(
+                    "RELATE {kid_key}->pe_owner:[{owner_key}, {slot}]->{owner_key} SET order = {slot};"
+                ),
+                W2Mode::BatchInsert => format!(
+                    "{{ id: pe_owner:[{owner_key}, {slot}], in: {kid_key}, out: {owner_key}, order: {slot} }}"
+                ),
+            });
         }
     }
     let w2_parse_ms = w2_parse_start.elapsed().as_secs_f64() * 1000.0;
 
     // W2 DB 写入计时
     let w2_ingest_start = Instant::now();
-    for chunk in pe_stmts.chunks(200) {
-        let sql = format!("BEGIN TRANSACTION;\n{}\nCOMMIT TRANSACTION;", chunk.join("\n"));
-        run_checked(&db, &sql, &mut ws_roundtrips, &mut error_count).await?;
-    }
-    for chunk in owner_stmts.chunks(200) {
-        let sql = format!("BEGIN TRANSACTION;\n{}\nCOMMIT TRANSACTION;", chunk.join("\n"));
-        run_checked(&db, &sql, &mut ws_roundtrips, &mut error_count).await?;
-    }
-    for chunk in tree_stmts.chunks(200) {
-        let sql = format!("BEGIN TRANSACTION;\n{}\nCOMMIT TRANSACTION;", chunk.join("\n"));
-        run_checked(&db, &sql, &mut ws_roundtrips, &mut error_count).await?;
+    match args.w2_mode {
+        W2Mode::LegacyUpsert => {
+            for chunk in pe_stmts.chunks(200) {
+                let sql = format!("BEGIN TRANSACTION;\n{}\nCOMMIT TRANSACTION;", chunk.join("\n"));
+                run_checked(&db, &sql, &mut ws_roundtrips, &mut error_count).await?;
+            }
+            for chunk in owner_stmts.chunks(200) {
+                let sql = format!("BEGIN TRANSACTION;\n{}\nCOMMIT TRANSACTION;", chunk.join("\n"));
+                run_checked(&db, &sql, &mut ws_roundtrips, &mut error_count).await?;
+            }
+            for chunk in tree_stmts.chunks(200) {
+                let sql = format!("BEGIN TRANSACTION;\n{}\nCOMMIT TRANSACTION;", chunk.join("\n"));
+                run_checked(&db, &sql, &mut ws_roundtrips, &mut error_count).await?;
+            }
+        }
+        W2Mode::BatchInsert => {
+            for chunk in pe_stmts.chunks(250) {
+                let sql = format!(
+                    "BEGIN TRANSACTION;\nINSERT IGNORE INTO pe [{}] RETURN NONE;\nCOMMIT TRANSACTION;",
+                    chunk.join(",")
+                );
+                run_checked(&db, &sql, &mut ws_roundtrips, &mut error_count).await?;
+            }
+            for chunk in owner_stmts.chunks(250) {
+                let sql = format!(
+                    "BEGIN TRANSACTION;\nINSERT RELATION IGNORE INTO pe_owner [{}] RETURN NONE;\nCOMMIT TRANSACTION;",
+                    chunk.join(",")
+                );
+                run_checked(&db, &sql, &mut ws_roundtrips, &mut error_count).await?;
+            }
+            for chunk in tree_stmts.chunks(250) {
+                let sql = format!(
+                    "BEGIN TRANSACTION;\nINSERT IGNORE INTO tree_idx [{}] RETURN NONE;\nCOMMIT TRANSACTION;",
+                    chunk.join(",")
+                );
+                run_checked(&db, &sql, &mut ws_roundtrips, &mut error_count).await?;
+            }
+        }
     }
     let state_sql = format!(
         "BEGIN TRANSACTION;\n\
