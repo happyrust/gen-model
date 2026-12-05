@@ -676,10 +676,18 @@ pub async fn reconcile_progress() -> Option<StorageUpgradeProgress> {
     Some(progress)
 }
 
-/// 写 `storage_version:current`。整库一条，三格一起替换。
+/// 写 `storage_version:current` 的存储形状字段。整库一条，使用 `MERGE` 与 SurrealQL 架构字段共存。
 pub async fn write_storage_version_record() -> anyhow::Result<()> {
+    write_storage_version_record_on(&aios_core::SUL_DB).await
+}
+
+/// [`write_storage_version_record`] 的指定库版本，供内存库用例验证与 SurrealQL 架构字段互不覆盖。
+pub(crate) async fn write_storage_version_record_on(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+) -> anyhow::Result<()> {
     use aios_core::model_storage::{
-        REBUILD_COLUMN, SHAPE_COLUMN, StorageVersionRecord, VERSION_COLUMN,
+        REBUILD_COLUMN, SHAPE_COLUMN, STORAGE_VERSION_RECORD, STORAGE_VERSION_TABLE,
+        StorageVersionRecord, VERSION_COLUMN,
     };
 
     let record = StorageVersionRecord::current();
@@ -687,14 +695,16 @@ pub async fn write_storage_version_record() -> anyhow::Result<()> {
     row.insert(VERSION_COLUMN.to_owned(), serde_json::json!(record.version));
     row.insert(SHAPE_COLUMN.to_owned(), serde_json::json!(record.shape));
     row.insert(REBUILD_COLUMN.to_owned(), serde_json::json!(record.rebuild));
-    aios_core::SUL_DB
-        .query(format!(
-            "UPSERT {} CONTENT $record;",
-            aios_core::model_storage::STORAGE_VERSION_RECORD
-        ))
-        .bind(("record", serde_json::Value::Object(row)))
-        .await?
-        .check()?;
+    db.query(format!(
+        "BEGIN TRANSACTION;\n\
+         DEFINE TABLE IF NOT EXISTS {STORAGE_VERSION_TABLE} SCHEMALESS;\n\
+         UPSERT {STORAGE_VERSION_RECORD} MERGE $record;\n\
+         UPDATE {STORAGE_VERSION_RECORD} SET storage_updated_at = time::now();\n\
+         COMMIT TRANSACTION;"
+    ))
+    .bind(("record", serde_json::Value::Object(row)))
+    .await?
+    .check()?;
     Ok(())
 }
 
@@ -960,5 +970,80 @@ mod tests {
         assert!(!progress.mark_failed(100, "late failure"));
         assert_eq!(progress.done, vec![100]);
         assert!(progress.failed.is_empty());
+    }
+
+    /// 融合表 `storage_version:current` 的存储形状字段与 SurrealQL 架构字段双向互不覆盖。
+    #[tokio::test]
+    async fn unified_storage_version_partitions_do_not_clobber_each_other() {
+        use aios_core::function::{
+            CURRENT_SCHEMA_VERSION, RoomCodeVariant, SchemaCheckStatus, SchemaInitOptions,
+            check_surreal_schema_on, init_surreal_schema_on, read_schema_changelog_on,
+        };
+        use aios_core::model_storage::{MODEL_STORAGE_VERSION, REBUILD_NOTE, SHAPE_NOTE};
+        use surrealdb::engine::any::connect;
+
+        let db = connect("mem://").await.expect("mem boots");
+        db.use_ns("test")
+            .use_db("storage_version_unified")
+            .await
+            .expect("select fixture db");
+
+        let variant = RoomCodeVariant::default_for_build();
+        init_surreal_schema_on(&db, &SchemaInitOptions::embedded_only(variant))
+            .await
+            .expect("init surql schema");
+
+        // 1. 刚做完 SurrealQL 初始化时，不应提前落入存储形状字段 version（避免空库/老库被误判已升级）。
+        assert_eq!(
+            crate::data_interface::storage_version_reconcile::stored_version_on(&db)
+                .await
+                .expect("read storage version before upgrade"),
+            None
+        );
+
+        // 2. 写入存储形状字段后，不应覆盖 SurrealQL schema_version 与内嵌 changelog。
+        write_storage_version_record_on(&db)
+            .await
+            .expect("write storage version");
+        assert_eq!(
+            crate::data_interface::storage_version_reconcile::stored_version_on(&db)
+                .await
+                .expect("read storage version after write"),
+            Some((
+                MODEL_STORAGE_VERSION,
+                Some(SHAPE_NOTE.to_owned()),
+                Some(REBUILD_NOTE.to_owned())
+            ))
+        );
+        let report = check_surreal_schema_on(&db, variant)
+            .await
+            .expect("check surql after storage write");
+        assert_eq!(report.status, SchemaCheckStatus::Ready);
+        assert_eq!(
+            report.db_meta.as_ref().map(|m| m.version),
+            Some(CURRENT_SCHEMA_VERSION)
+        );
+        let changelog = read_schema_changelog_on(&db)
+            .await
+            .expect("read changelog after storage write");
+        assert_eq!(
+            changelog.last().map(|c| c.version),
+            Some(CURRENT_SCHEMA_VERSION)
+        );
+
+        // 3. 再次重跑 init_surreal_schema_on 后，既有存储形状字段必须原样保留。
+        init_surreal_schema_on(&db, &SchemaInitOptions::embedded_only(variant))
+            .await
+            .expect("re-init surql schema");
+        assert_eq!(
+            crate::data_interface::storage_version_reconcile::stored_version_on(&db)
+                .await
+                .expect("read storage version after schema re-init"),
+            Some((
+                MODEL_STORAGE_VERSION,
+                Some(SHAPE_NOTE.to_owned()),
+                Some(REBUILD_NOTE.to_owned())
+            ))
+        );
     }
 }

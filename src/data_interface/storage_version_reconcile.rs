@@ -93,7 +93,7 @@ pub(crate) async fn stored_version() -> anyhow::Result<Option<(u32, Option<Strin
 }
 
 /// [`stored_version`] 的指定库版本，供内存库用例复用同一条 SQL。
-async fn stored_version_on(
+pub(crate) async fn stored_version_on(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
 ) -> anyhow::Result<Option<(u32, Option<String>, Option<String>)>> {
     #[derive(serde::Deserialize)]
@@ -315,8 +315,23 @@ mod tests {
             "没有记录时回 None，不是 Err"
         );
 
+        // 记录已存在但只有 SurrealQL 架构字段（无 version）时，仍应回 None，不能误判为已升级。
         db.query(format!(
-            "UPSERT {} CONTENT {{ version: {}, shape: 'sh', rebuild: 'rb' }};",
+            "UPSERT {} SET schema_version = 5, changelog = [];",
+            aios_core::model_storage::STORAGE_VERSION_RECORD
+        ))
+        .await
+        .expect("seed schema-only record")
+        .check()
+        .expect("seed schema-only check");
+        assert_eq!(
+            stored_version_on(&db).await.expect("仅含架构字段也要能读"),
+            None,
+            "缺少 version 格时必须返回 None"
+        );
+
+        db.query(format!(
+            "UPSERT {} MERGE {{ version: {}, shape: 'sh', rebuild: 'rb' }};",
             aios_core::model_storage::STORAGE_VERSION_RECORD,
             aios_core::model_storage::MODEL_STORAGE_VERSION
         ))

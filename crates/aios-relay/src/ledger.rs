@@ -904,8 +904,9 @@ pub async fn verify_cloned_file(
     }
 }
 
-#[cfg(test)]
-pub(crate) fn test_get_verify_detail(sqlite_path: &Path, file_name: &str) -> String {
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)]
+pub fn test_get_verify_detail(sqlite_path: &Path, file_name: &str) -> String {
     let conn = open_rw_at(sqlite_path).unwrap();
     conn.query_row(
         "SELECT verify_detail FROM e3d_sync_ledger WHERE file_name = ?1",
@@ -915,9 +916,10 @@ pub(crate) fn test_get_verify_detail(sqlite_path: &Path, file_name: &str) -> Str
     .unwrap()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn test_insert_ledger_activity_row(
+pub fn test_insert_ledger_activity_row(
     sqlite_path: &Path,
     id: &str,
     direction: &str,

@@ -1,0 +1,737 @@
+{
+  "schema_version": 1,
+  "fixture_status": "manifest_contract",
+  "suite": "rule_check_inst_suite",
+  "discipline": "仪控",
+  "discipline_code": "inst",
+  "epic_range": "#202-#231",
+  "scope_sites": [
+    "/RC-INST-SUITE-INSTHB"
+  ],
+  "rules": [
+    {
+      "rule_id": "inst-013",
+      "issue": 213,
+      "engine": "spatial",
+      "title": "湿度传感器（EQUIP，名含 MZ）与墙或上层楼板底最小距离",
+      "threshold_mm": 300.0,
+      "cases": [
+        {
+          "case_id": "INST-01-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-INST-INST-013-SRC-FAIL",
+          "target": "/RC-INST-INST-013-TGT-FAIL",
+          "note": "湿度传感器（EQUIP，名含 MZ）与墙或上层楼板底最小距离 (violation case)",
+          "measured_min_mm": 120.0,
+          "measured_max_mm": 210.0
+        },
+        {
+          "case_id": "INST-01-PASS",
+          "expect": "must_pass",
+          "source": "/RC-INST-INST-013-SRC-PASS",
+          "target": "/RC-INST-INST-013-TGT-PASS",
+          "note": "湿度传感器（EQUIP，名含 MZ）与墙或上层楼板底最小距离 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "inst-014",
+      "issue": 214,
+      "engine": "spatial",
+      "title": "湿度开关（EQUIP，名含 SZ）与墙或上层楼板底最小距离",
+      "threshold_mm": 250.0,
+      "cases": [
+        {
+          "case_id": "INST-02-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-INST-INST-014-SRC-FAIL",
+          "target": "/RC-INST-INST-014-TGT-FAIL",
+          "note": "湿度开关（EQUIP，名含 SZ）与墙或上层楼板底最小距离 (violation case)",
+          "measured_min_mm": 100.0,
+          "measured_max_mm": 175.0
+        },
+        {
+          "case_id": "INST-02-PASS",
+          "expect": "must_pass",
+          "source": "/RC-INST-INST-014-SRC-PASS",
+          "target": "/RC-INST-INST-014-TGT-PASS",
+          "note": "湿度开关（EQUIP，名含 SZ）与墙或上层楼板底最小距离 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "inst-015",
+      "issue": 215,
+      "engine": "spatial",
+      "title": "通风流量开关（EQUIP，名含 SD）与墙或上层楼板底最小距离",
+      "threshold_mm": 300.0,
+      "cases": [
+        {
+          "case_id": "INST-03-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-INST-INST-015-SRC-FAIL",
+          "target": "/RC-INST-INST-015-TGT-FAIL",
+          "note": "通风流量开关（EQUIP，名含 SD）与墙或上层楼板底最小距离 (violation case)",
+          "measured_min_mm": 120.0,
+          "measured_max_mm": 210.0
+        },
+        {
+          "case_id": "INST-03-PASS",
+          "expect": "must_pass",
+          "source": "/RC-INST-INST-015-SRC-PASS",
+          "target": "/RC-INST-INST-015-TGT-PASS",
+          "note": "通风流量开关（EQUIP，名含 SD）与墙或上层楼板底最小距离 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "inst-016",
+      "issue": 216,
+      "engine": "spatial",
+      "title": "通风温度开关（EQUIP，名含 ST）与墙或上层楼板底最小距离",
+      "threshold_mm": 300.0,
+      "cases": [
+        {
+          "case_id": "INST-04-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-INST-INST-016-SRC-FAIL",
+          "target": "/RC-INST-INST-016-TGT-FAIL",
+          "note": "通风温度开关（EQUIP，名含 ST）与墙或上层楼板底最小距离 (violation case)",
+          "measured_min_mm": 120.0,
+          "measured_max_mm": 210.0
+        },
+        {
+          "case_id": "INST-04-PASS",
+          "expect": "must_pass",
+          "source": "/RC-INST-INST-016-SRC-PASS",
+          "target": "/RC-INST-INST-016-TGT-PASS",
+          "note": "通风温度开关（EQUIP，名含 ST）与墙或上层楼板底最小距离 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "inst-017",
+      "issue": 217,
+      "engine": "spatial",
+      "title": "通风温度开关带毛细管（INST，名含 ST）与墙或上层楼板底最小距离",
+      "threshold_mm": 150.0,
+      "cases": [
+        {
+          "case_id": "INST-05-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-INST-INST-017-SRC-FAIL",
+          "target": "/RC-INST-INST-017-TGT-FAIL",
+          "note": "通风温度开关带毛细管（INST，名含 ST）与墙或上层楼板底最小距离 (violation case)",
+          "measured_min_mm": 60.0,
+          "measured_max_mm": 105.0
+        },
+        {
+          "case_id": "INST-05-PASS",
+          "expect": "must_pass",
+          "source": "/RC-INST-INST-017-SRC-PASS",
+          "target": "/RC-INST-INST-017-TGT-PASS",
+          "note": "通风温度开关带毛细管（INST，名含 ST）与墙或上层楼板底最小距离 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "inst-018",
+      "issue": 218,
+      "engine": "spatial",
+      "title": "通风温度传感器（EQUIP，名含 MT）与墙或上层楼板底最小距离",
+      "threshold_mm": 50.0,
+      "cases": [
+        {
+          "case_id": "INST-06-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-INST-INST-018-SRC-FAIL",
+          "target": "/RC-INST-INST-018-TGT-FAIL",
+          "note": "通风温度传感器（EQUIP，名含 MT）与墙或上层楼板底最小距离 (violation case)"
+        },
+        {
+          "case_id": "INST-06-PASS",
+          "expect": "must_pass",
+          "source": "/RC-INST-INST-018-SRC-PASS",
+          "target": "/RC-INST-INST-018-TGT-PASS",
+          "note": "通风温度传感器（EQUIP，名含 MT）与墙或上层楼板底最小距离 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "inst-019",
+      "issue": 219,
+      "engine": "spatial",
+      "title": "R134a 泄漏探测仪（EQUIP,MZ）安装与地面距离",
+      "threshold_mm": 500.0,
+      "cases": [
+        {
+          "case_id": "INST-07-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-INST-INST-019-SRC-FAIL",
+          "target": "/RC-INST-INST-019-TGT-FAIL",
+          "note": "R134a 泄漏探测仪（EQUIP,MZ）安装与地面距离 (violation case)"
+        },
+        {
+          "case_id": "INST-07-PASS",
+          "expect": "must_pass",
+          "source": "/RC-INST-INST-019-SRC-PASS",
+          "target": "/RC-INST-INST-019-TGT-PASS",
+          "note": "R134a 泄漏探测仪（EQUIP,MZ）安装与地面距离 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "inst-001",
+      "issue": 202,
+      "engine": "spatial",
+      "title": "仪表安装位置与高能管道最小间距",
+      "threshold_mm": 3000.0,
+      "cases": [
+        {
+          "case_id": "INST-08-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-INST-INST-001-SRC-FAIL",
+          "target": "/RC-INST-INST-001-TGT-FAIL",
+          "note": "仪表安装位置与高能管道最小间距 (violation case)",
+          "measured_min_mm": 1200.0,
+          "measured_max_mm": 2100.0
+        },
+        {
+          "case_id": "INST-08-PASS",
+          "expect": "must_pass",
+          "source": "/RC-INST-INST-001-SRC-PASS",
+          "target": "/RC-INST-INST-001-TGT-PASS",
+          "note": "仪表安装位置与高能管道最小间距 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "inst-002",
+      "issue": 203,
+      "engine": "spatial",
+      "title": "不同安全级仪表（1E 与 NC）安装距离",
+      "threshold_mm": 1000.0,
+      "cases": [
+        {
+          "case_id": "INST-09-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-INST-INST-002-SRC-FAIL",
+          "target": "/RC-INST-INST-002-TGT-FAIL",
+          "note": "不同安全级仪表（1E 与 NC）安装距离 (violation case)",
+          "measured_min_mm": 400.0,
+          "measured_max_mm": 700.0
+        },
+        {
+          "case_id": "INST-09-PASS",
+          "expect": "must_pass",
+          "source": "/RC-INST-INST-002-SRC-PASS",
+          "target": "/RC-INST-INST-002-TGT-PASS",
+          "note": "不同安全级仪表（1E 与 NC）安装距离 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "inst-004",
+      "issue": 204,
+      "engine": "spatial",
+      "title": "不同安全级、安全列、保护组的仪表管最小间距",
+      "threshold_mm": 500.0,
+      "cases": [
+        {
+          "case_id": "INST-10-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-INST-INST-004-SRC-FAIL",
+          "target": "/RC-INST-INST-004-TGT-FAIL",
+          "note": "不同安全级、安全列、保护组的仪表管最小间距 (violation case)",
+          "measured_min_mm": 200.0,
+          "measured_max_mm": 350.0
+        },
+        {
+          "case_id": "INST-10-PASS",
+          "expect": "must_pass",
+          "source": "/RC-INST-INST-004-SRC-PASS",
+          "target": "/RC-INST-INST-004-TGT-PASS",
+          "note": "不同安全级、安全列、保护组的仪表管最小间距 (compliant case)"
+        }
+      ],
+      "symmetric_pair": true
+    },
+    {
+      "rule_id": "inst-005",
+      "issue": 205,
+      "engine": "spatial",
+      "title": "仪表管道与高能管道最小间距",
+      "threshold_mm": 500.0,
+      "cases": [
+        {
+          "case_id": "INST-11-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-INST-INST-005-SRC-FAIL",
+          "target": "/RC-INST-INST-005-TGT-FAIL",
+          "note": "仪表管道与高能管道最小间距 (violation case)",
+          "measured_min_mm": 200.0,
+          "measured_max_mm": 350.0
+        },
+        {
+          "case_id": "INST-11-PASS",
+          "expect": "must_pass",
+          "source": "/RC-INST-INST-005-SRC-PASS",
+          "target": "/RC-INST-INST-005-TGT-PASS",
+          "note": "仪表管道与高能管道最小间距 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "inst-007",
+      "issue": 207,
+      "engine": "spatial",
+      "title": "两个分别固定的仪表管之间的最小间距",
+      "threshold_mm": 30.0,
+      "cases": [
+        {
+          "case_id": "INST-12-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-INST-INST-007-SRC-FAIL",
+          "target": "/RC-INST-INST-007-TGT-FAIL",
+          "note": "两个分别固定的仪表管之间的最小间距 (violation case)",
+          "measured_min_mm": 12.0,
+          "measured_max_mm": 21.0
+        },
+        {
+          "case_id": "INST-12-PASS",
+          "expect": "must_pass",
+          "source": "/RC-INST-INST-007-SRC-PASS",
+          "target": "/RC-INST-INST-007-TGT-PASS",
+          "note": "两个分别固定的仪表管之间的最小间距 (compliant case)"
+        }
+      ],
+      "symmetric_pair": true
+    },
+    {
+      "rule_id": "inst-008",
+      "issue": 208,
+      "engine": "spatial",
+      "title": "保温仪表管道沿墙敷设且不穿墙的最小间距",
+      "threshold_mm": 130.0,
+      "cases": [
+        {
+          "case_id": "INST-13-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-INST-INST-008-SRC-FAIL",
+          "target": "/RC-INST-INST-008-TGT-FAIL",
+          "note": "保温仪表管道沿墙敷设且不穿墙的最小间距 (violation case)",
+          "measured_min_mm": 52.0,
+          "measured_max_mm": 91.0
+        },
+        {
+          "case_id": "INST-13-PASS",
+          "expect": "must_pass",
+          "source": "/RC-INST-INST-008-SRC-PASS",
+          "target": "/RC-INST-INST-008-TGT-PASS",
+          "note": "保温仪表管道沿墙敷设且不穿墙的最小间距 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "inst-009",
+      "issue": 209,
+      "engine": "spatial",
+      "title": "仪表管道与有保温层设备的最小距离",
+      "threshold_mm": 600.0,
+      "cases": [
+        {
+          "case_id": "INST-14-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-INST-INST-009-SRC-FAIL",
+          "target": "/RC-INST-INST-009-TGT-FAIL",
+          "note": "仪表管道与有保温层设备的最小距离 (violation case)",
+          "measured_min_mm": 240.0,
+          "measured_max_mm": 420.0
+        },
+        {
+          "case_id": "INST-14-PASS",
+          "expect": "must_pass",
+          "source": "/RC-INST-INST-009-SRC-PASS",
+          "target": "/RC-INST-INST-009-TGT-PASS",
+          "note": "仪表管道与有保温层设备的最小距离 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "inst-010",
+      "issue": 210,
+      "engine": "spatial",
+      "title": "仪表管道与有保温层工艺管道的最小距离",
+      "threshold_mm": 300.0,
+      "cases": [
+        {
+          "case_id": "INST-15-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-INST-INST-010-SRC-FAIL",
+          "target": "/RC-INST-INST-010-TGT-FAIL",
+          "note": "仪表管道与有保温层工艺管道的最小距离 (violation case)",
+          "measured_min_mm": 120.0,
+          "measured_max_mm": 210.0
+        },
+        {
+          "case_id": "INST-15-PASS",
+          "expect": "must_pass",
+          "source": "/RC-INST-INST-010-SRC-PASS",
+          "target": "/RC-INST-INST-010-TGT-PASS",
+          "note": "仪表管道与有保温层工艺管道的最小距离 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "inst-012",
+      "issue": 212,
+      "engine": "spatial",
+      "title": "相邻需保温仪表管线间最小距离（成对除外，除共用支架）",
+      "threshold_mm": 120.0,
+      "cases": [
+        {
+          "case_id": "INST-16-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-INST-INST-012-SRC-FAIL",
+          "target": "/RC-INST-INST-012-TGT-FAIL",
+          "note": "相邻需保温仪表管线间最小距离（成对除外，除共用支架） (violation case)",
+          "measured_min_mm": 48.0,
+          "measured_max_mm": 84.0
+        },
+        {
+          "case_id": "INST-16-PASS",
+          "expect": "must_pass",
+          "source": "/RC-INST-INST-012-SRC-PASS",
+          "target": "/RC-INST-INST-012-TGT-PASS",
+          "note": "相邻需保温仪表管线间最小距离（成对除外，除共用支架） (compliant case)"
+        }
+      ],
+      "symmetric_pair": true
+    },
+    {
+      "rule_id": "inst-021",
+      "issue": 221,
+      "engine": "spatial",
+      "title": "保温仪表管线周围的预留空间最小距离",
+      "threshold_mm": 60.0,
+      "cases": [
+        {
+          "case_id": "INST-17-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-INST-INST-021-SRC-FAIL",
+          "target": "/RC-INST-INST-021-TGT-FAIL",
+          "note": "保温仪表管线周围的预留空间最小距离 (violation case)",
+          "measured_min_mm": 24.0,
+          "measured_max_mm": 42.0
+        },
+        {
+          "case_id": "INST-17-PASS",
+          "expect": "must_pass",
+          "source": "/RC-INST-INST-021-SRC-PASS",
+          "target": "/RC-INST-INST-021-TGT-PASS",
+          "note": "保温仪表管线周围的预留空间最小距离 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "inst-006",
+      "issue": 206,
+      "engine": "spatial",
+      "title": "仪表管道与无关设备的最小间距",
+      "threshold_mm": 50.0,
+      "cases": [
+        {
+          "case_id": "INST-18-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-INST-INST-006-SRC-FAIL",
+          "target": "/RC-INST-INST-006-TGT-FAIL",
+          "note": "仪表管道与无关设备的最小间距 (violation case)",
+          "measured_min_mm": 20.0,
+          "measured_max_mm": 35.0
+        },
+        {
+          "case_id": "INST-18-PASS",
+          "expect": "must_pass",
+          "source": "/RC-INST-INST-006-SRC-PASS",
+          "target": "/RC-INST-INST-006-TGT-PASS",
+          "note": "仪表管道与无关设备的最小间距 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "inst-011",
+      "issue": 211,
+      "engine": "spatial",
+      "title": "成对出现的仪表管道（差压引压管）最大间距",
+      "threshold_mm": 60.0,
+      "cases": [
+        {
+          "case_id": "INST-19-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-INST-INST-011-SRC-FAIL",
+          "target": "/RC-INST-INST-011-TGT-FAIL",
+          "note": "成对出现的仪表管道（差压引压管）最大间距 (violation case)"
+        },
+        {
+          "case_id": "INST-19-PASS",
+          "expect": "must_pass",
+          "source": "/RC-INST-INST-011-SRC-PASS",
+          "target": "/RC-INST-INST-011-TGT-PASS",
+          "note": "成对出现的仪表管道（差压引压管）最大间距 (compliant case)"
+        }
+      ],
+      "symmetric_pair": true
+    },
+    {
+      "rule_id": "inst-024",
+      "issue": 222,
+      "engine": "bran",
+      "title": "根阀与传感器间仪表管线最小坡度",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "INST-20-FAIL",
+          "expect": "must_trigger",
+          "branch": "/RC-INST-INST-024-BRAN-FAIL",
+          "source": "/RC-INST-INST-024-MEM-FAIL",
+          "note": "根阀与传感器间仪表管线最小坡度 (BRAN topology violation case)"
+        },
+        {
+          "case_id": "INST-20-PASS",
+          "expect": "must_pass",
+          "branch": "/RC-INST-INST-024-BRAN-PASS",
+          "source": "/RC-INST-INST-024-MEM-PASS",
+          "note": "根阀与传感器间仪表管线最小坡度 (BRAN topology compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "inst-025",
+      "issue": 223,
+      "engine": "bran",
+      "title": "弯头两侧两个支架距弯头中心的距离",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "INST-21-FAIL",
+          "expect": "must_trigger",
+          "branch": "/RC-INST-INST-025-BRAN-FAIL",
+          "source": "/RC-INST-INST-025-MEM-FAIL",
+          "note": "弯头两侧两个支架距弯头中心的距离 (BRAN topology violation case)"
+        },
+        {
+          "case_id": "INST-21-PASS",
+          "expect": "must_pass",
+          "branch": "/RC-INST-INST-025-BRAN-PASS",
+          "source": "/RC-INST-INST-025-MEM-PASS",
+          "note": "弯头两侧两个支架距弯头中心的距离 (BRAN topology compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "inst-026",
+      "issue": 224,
+      "engine": "bran",
+      "title": "首个仪表管支架与工艺管锚固点（CB/PF）的距离范围",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "INST-22-FAIL",
+          "expect": "must_trigger",
+          "branch": "/RC-INST-INST-026-BRAN-FAIL",
+          "source": "/RC-INST-INST-026-MEM-FAIL",
+          "note": "首个仪表管支架与工艺管锚固点（CB/PF）的距离范围 (BRAN topology violation case)"
+        },
+        {
+          "case_id": "INST-22-PASS",
+          "expect": "must_pass",
+          "branch": "/RC-INST-INST-026-BRAN-PASS",
+          "source": "/RC-INST-INST-026-MEM-PASS",
+          "note": "首个仪表管支架与工艺管锚固点（CB/PF）的距离范围 (BRAN topology compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "inst-027",
+      "issue": 225,
+      "engine": "bran",
+      "title": "水平直管段最大支撑距离（坡度<85° 算水平）",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "INST-23-FAIL",
+          "expect": "must_trigger",
+          "branch": "/RC-INST-INST-027-BRAN-FAIL",
+          "source": "/RC-INST-INST-027-MEM-FAIL",
+          "note": "水平直管段最大支撑距离（坡度<85° 算水平） (BRAN topology violation case)"
+        },
+        {
+          "case_id": "INST-23-PASS",
+          "expect": "must_pass",
+          "branch": "/RC-INST-INST-027-BRAN-PASS",
+          "source": "/RC-INST-INST-027-MEM-PASS",
+          "note": "水平直管段最大支撑距离（坡度<85° 算水平） (BRAN topology compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "inst-028",
+      "issue": 226,
+      "engine": "bran",
+      "title": "垂直（>85°）直管段最大支撑距离",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "INST-24-FAIL",
+          "expect": "must_trigger",
+          "branch": "/RC-INST-INST-028-BRAN-FAIL",
+          "source": "/RC-INST-INST-028-MEM-FAIL",
+          "note": "垂直（>85°）直管段最大支撑距离 (BRAN topology violation case)"
+        },
+        {
+          "case_id": "INST-24-PASS",
+          "expect": "must_pass",
+          "branch": "/RC-INST-INST-028-BRAN-PASS",
+          "source": "/RC-INST-INST-028-MEM-PASS",
+          "note": "垂直（>85°）直管段最大支撑距离 (BRAN topology compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "inst-029",
+      "issue": 227,
+      "engine": "bran",
+      "title": "弯头两侧的支撑距离要求（按温度条件）",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "INST-25-FAIL",
+          "expect": "must_trigger",
+          "branch": "/RC-INST-INST-029-BRAN-FAIL",
+          "source": "/RC-INST-INST-029-MEM-FAIL",
+          "note": "弯头两侧的支撑距离要求（按温度条件） (BRAN topology violation case)"
+        },
+        {
+          "case_id": "INST-25-PASS",
+          "expect": "must_pass",
+          "branch": "/RC-INST-INST-029-BRAN-PASS",
+          "source": "/RC-INST-INST-029-MEM-PASS",
+          "note": "弯头两侧的支撑距离要求（按温度条件） (BRAN topology compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "inst-030",
+      "issue": 228,
+      "engine": "bran",
+      "title": "连续弯曲仪表管支架设置原则",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "INST-26-FAIL",
+          "expect": "must_trigger",
+          "branch": "/RC-INST-INST-030-BRAN-FAIL",
+          "source": "/RC-INST-INST-030-MEM-FAIL",
+          "note": "连续弯曲仪表管支架设置原则 (BRAN topology violation case)"
+        },
+        {
+          "case_id": "INST-26-PASS",
+          "expect": "must_pass",
+          "branch": "/RC-INST-INST-030-BRAN-PASS",
+          "source": "/RC-INST-INST-030-MEM-PASS",
+          "note": "连续弯曲仪表管支架设置原则 (BRAN topology compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "inst-033",
+      "issue": 231,
+      "engine": "bran",
+      "title": "通风热式质量流量计（编号 MD）前后直管段最小长度",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "INST-27-FAIL",
+          "expect": "must_trigger",
+          "branch": "/RC-INST-INST-033-BRAN-FAIL",
+          "source": "/RC-INST-INST-033-MEM-FAIL",
+          "expected_severity": "semi_auto",
+          "note": "通风热式质量流量计（编号 MD）前后直管段最小长度 (BRAN topology violation case)"
+        },
+        {
+          "case_id": "INST-27-PASS",
+          "expect": "must_pass",
+          "branch": "/RC-INST-INST-033-BRAN-PASS",
+          "source": "/RC-INST-INST-033-MEM-PASS",
+          "note": "通风热式质量流量计（编号 MD）前后直管段最小长度 (BRAN topology compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "inst-031",
+      "issue": 229,
+      "engine": "attrs",
+      "title": "保温检查：工艺管道不保温则其引出的仪表管不保温",
+      "threshold_mm": null,
+      "attrs_scope_mode": "none",
+      "cases": [
+        {
+          "case_id": "INST-28-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-INST-INST-031-ATTR-FAIL",
+          "note": "保温检查：工艺管道不保温则其引出的仪表管不保温 (attribute/naming/firezone violation case)"
+        },
+        {
+          "case_id": "INST-28-PASS",
+          "expect": "must_pass",
+          "source": "/RC-INST-INST-031-ATTR-PASS",
+          "note": "保温检查：工艺管道不保温则其引出的仪表管不保温 (attribute/naming/firezone compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "inst-032",
+      "issue": 230,
+      "engine": "attrs",
+      "title": "保温仪表管线保温层厚度",
+      "threshold_mm": null,
+      "attrs_scope_mode": "none",
+      "cases": [
+        {
+          "case_id": "INST-29-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-INST-INST-032-ATTR-FAIL",
+          "note": "保温仪表管线保温层厚度 (attribute/naming/firezone violation case)"
+        },
+        {
+          "case_id": "INST-29-PASS",
+          "expect": "must_pass",
+          "source": "/RC-INST-INST-032-ATTR-PASS",
+          "note": "保温仪表管线保温层厚度 (attribute/naming/firezone compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "inst-020",
+      "issue": 220,
+      "engine": "attrs",
+      "title": "仪表或小三箱人员检修最小操作空间（2-3 人）",
+      "threshold_mm": null,
+      "attrs_scope_mode": "none",
+      "cases": [
+        {
+          "case_id": "INST-30-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-INST-INST-020-ATTR-FAIL",
+          "note": "仪表或小三箱人员检修最小操作空间（2-3 人） (attribute/naming/firezone violation case)"
+        },
+        {
+          "case_id": "INST-30-PASS",
+          "expect": "must_pass",
+          "source": "/RC-INST-INST-020-ATTR-PASS",
+          "note": "仪表或小三箱人员检修最小操作空间（2-3 人） (attribute/naming/firezone compliant case)"
+        }
+      ]
+    }
+  ]
+}

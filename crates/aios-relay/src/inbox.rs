@@ -615,7 +615,7 @@ pub async fn run_worker(
 }
 
 /// 把一次落盘结果写回收件箱 + 台账（同库单事务原子提交）。
-pub(crate) async fn settle_at(
+pub async fn settle_at(
     sqlite_path: std::path::PathBuf,
     row: InboxRow,
     outcome: super::file_sync::LandOutcome,
@@ -756,8 +756,9 @@ pub(crate) async fn settle_at(
     }
 }
 
-#[cfg(test)]
-pub(crate) fn test_get_last_error(sqlite_path: &std::path::Path, id: &str) -> String {
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)]
+pub fn test_get_last_error(sqlite_path: &std::path::Path, id: &str) -> String {
     let conn = ledger::open_shared_at(sqlite_path).unwrap();
     conn.query_row(
         "SELECT last_error FROM relay_inbox WHERE id = ?1",
@@ -767,8 +768,9 @@ pub(crate) fn test_get_last_error(sqlite_path: &std::path::Path, id: &str) -> St
     .unwrap()
 }
 
-#[cfg(test)]
-pub(crate) fn test_set_last_error(sqlite_path: &std::path::Path, id: &str, err: &str) {
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)]
+pub fn test_set_last_error(sqlite_path: &std::path::Path, id: &str, err: &str) {
     let conn = ledger::open_shared_at(sqlite_path).unwrap();
     conn.execute(
         "UPDATE relay_inbox SET last_error = ?1 WHERE id = ?2",
@@ -777,9 +779,10 @@ pub(crate) fn test_set_last_error(sqlite_path: &std::path::Path, id: &str, err: 
     .unwrap();
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn test_insert_inbox_activity_row(
+pub fn test_insert_inbox_activity_row(
     sqlite_path: &std::path::Path,
     id: &str,
     file_name: &str,

@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 description = "Cross-site E3D collaboration relay (watch, CBA archive, MQTT sync, SQLite ledger)"
 
+[features]
+test-helpers = []
+
 [dependencies]
 e3d-io = { path = "../../../vendor/e3d-io" }
 anyhow = "1.0.57"

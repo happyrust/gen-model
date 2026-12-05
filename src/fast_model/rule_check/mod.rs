@@ -1,15 +1,18 @@
 use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::{Arc, Once};
 
 use aios_core::{RefU64, RefnoEnum, SUL_DB};
 use aios_rule_check::host::{BoxFuture, RuleCheckHost};
 use aios_rule_check::types::RoomPanelMap;
+use e3d_io::db_element::DbSet;
 use parry3d::bounding_volume::Aabb;
 
-pub use aios_rule_check::{
-    AabbJson, ElementAttributes, PointJson, RuleCatalogRow, RuleCheckResponse, RoomPanels,
-    SPEC_VALUE_OTHER, UnitRoot, aabb_min_distance, bran, bran_rules, rules_catalog,
-};
+pub use aios_rule_check::*;
+
+pub mod delta;
+pub mod orchestrator;
+pub mod readiness;
 
 struct GenModelRuleCheckHost;
 
@@ -44,6 +47,18 @@ impl RuleCheckHost for GenModelRuleCheckHost {
                 .collect())
         })
     }
+
+    fn meshes_dir(&self) -> PathBuf {
+        crate::options::meshes_dir()
+    }
+
+    fn build_db_set(&self, dbnum: u32) -> BoxFuture<'_, anyhow::Result<Arc<DbSet>>> {
+        Box::pin(async move {
+            let svc =
+                crate::fast_model::e3d_model_service::E3dModelService::from_current().await?;
+            svc.build_set(dbnum, None)
+        })
+    }
 }
 
 pub fn ensure_host_registered() {
@@ -56,6 +71,35 @@ pub fn ensure_host_registered() {
 pub async fn run(ids: Option<Vec<String>>, attrs: Arc<dyn ElementAttributes>) -> RuleCheckResponse {
     ensure_host_registered();
     aios_rule_check::run(ids, attrs).await
+}
+
+pub async fn run_with(
+    ids: Option<Vec<String>>,
+    attrs: Arc<dyn ElementAttributes>,
+    options: RunOptions,
+) -> RuleCheckResponse {
+    ensure_host_registered();
+    aios_rule_check::run_with(ids, attrs, options).await
+}
+
+pub async fn load_spatial_snapshot(
+    rules: &[&'static RuleSpec],
+    attrs: Arc<dyn ElementAttributes>,
+    load_all_nouns: bool,
+) -> Arc<SpatialSnapshot> {
+    ensure_host_registered();
+    aios_rule_check::load_spatial_snapshot(rules, attrs, load_all_nouns).await
+}
+
+pub async fn run_with_snapshot(
+    rules: Vec<&'static RuleSpec>,
+    warnings: Vec<String>,
+    snapshot: Arc<SpatialSnapshot>,
+    attrs: Arc<dyn ElementAttributes>,
+    options: RunOptions,
+) -> RuleCheckResponse {
+    ensure_host_registered();
+    aios_rule_check::run_with_snapshot(rules, warnings, snapshot, attrs, options).await
 }
 
 pub mod room {

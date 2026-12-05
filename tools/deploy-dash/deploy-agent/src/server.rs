@@ -254,6 +254,8 @@ pub(crate) struct Site {
     pub(crate) db_mock: Mutex<Option<crate::db_mock::MockDb>>,
     /// 模拟站点的元数据规则库状态，第一次用到时建。
     pub(crate) meta_rules_mock: Mutex<Option<crate::meta_rules::MockMetaRulesState>>,
+    /// 模拟站点的项目级规范校验规则包状态（#513 M2-3）。
+    pub(crate) rule_pack_mock: Mutex<Option<crate::rule_check::MockRulePackState>>,
 }
 
 impl Site {
@@ -281,6 +283,7 @@ impl Site {
             collab_mock: Mutex::new(crate::collab::MockState::default()),
             db_mock: Mutex::new(None),
             meta_rules_mock: Mutex::new(None),
+            rule_pack_mock: Mutex::new(None),
             root,
         }
     }
@@ -1575,6 +1578,9 @@ fn allowed(segs: &[&str]) -> Option<&'static str> {
     if let Some(allow) = crate::rs_forward::method_allow(segs) {
         return Some(allow);
     }
+    if let Some(allow) = crate::rule_check::method_allow(segs) {
+        return Some(allow);
+    }
     Some(match segs {
         [] | ["index.html"] | ["dashboard"] => "GET",
         ["v1", "auth", "login"] | ["v1", "auth", "logout"] => "POST",
@@ -1725,6 +1731,8 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         (_, ["v1", "meta-rules", ..]) => crate::meta_rules::handle(sh, site, &req).await,
         // rs-server 测试人员列表：每个站点转给自己的 rs-server
         (_, ["v1", "rs-server", ..]) => crate::rs_forward::handle(sh, site, &req).await,
+        // 规范校验目录与 rule_check.toml 只读监控
+        (_, ["v1", "rule-check", ..]) => crate::rule_check::handle(sh, site, &req).await,
         // 自动升级（设计第 4 节）：现状、随机数、会话与清单、传内容、历史
         (_, ["v1", "upgrade", ..]) => {
             let route_res = upgrade::parse_route(m, &segs, |k| req.query(k).map(|s| s.to_string()));
@@ -2869,6 +2877,8 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         "db_hex",
         // 有这一项 = 代理有 `GET /v1/name-diff`（名称口径，gen-model ADR-098）；后端给不给得出看答复里的 `state`。
         "name_diff",
+        // 有这一项 = 代理有 `GET /v1/rule-check/overview`（只读规范校验目录与 rule_check.toml 状态）。
+        proto::CAP_RULE_CHECK,
         "config",
         "config.project",
         "config.services",
@@ -4869,7 +4879,6 @@ mod auth_path_tests {
             assert!(!token_even_when_open(p), "{p} 不算账户明细");
         }
     }
-
     #[test]
     fn meta_rules_need_a_token_even_when_reads_are_open() {
         for p in [
@@ -4886,6 +4895,13 @@ mod auth_path_tests {
             "/v1/sites/alpha/db-hex",
         ] {
             assert!(token_even_when_open(p), "{p} 要令牌");
+        }
+    }
+
+    #[test]
+    fn rule_check_follows_normal_get_no_auth_policy() {
+        for p in ["/v1/rule-check/overview", "/v1/sites/b/rule-check/overview", "//v1//rule-check//overview/"] {
+            assert!(!token_even_when_open(p), "{p} 免令牌模式下与 /v1/config 同口径放行 GET");
         }
     }
 }

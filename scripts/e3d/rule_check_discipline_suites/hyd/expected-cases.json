@@ -1,0 +1,358 @@
+{
+  "schema_version": 1,
+  "fixture_status": "manifest_contract",
+  "suite": "rule_check_hyd_suite",
+  "discipline": "水工",
+  "discipline_code": "hyd",
+  "epic_range": "#307-#320",
+  "scope_sites": [
+    "/RC-HYD-SUITE"
+  ],
+  "rules": [
+    {
+      "rule_id": "hyd-001-1",
+      "issue": 307,
+      "engine": "spatial",
+      "title": "有法兰裸管：管外壁至邻管法兰外缘净距",
+      "threshold_mm": 25.0,
+      "cases": [
+        {
+          "case_id": "HYD-01-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-HYD-HYD-001-1-SRC-FAIL",
+          "target": "/RC-HYD-HYD-001-1-TGT-FAIL",
+          "note": "有法兰裸管：管外壁至邻管法兰外缘净距 (violation case)",
+          "measured_min_mm": 10.0,
+          "measured_max_mm": 17.5
+        },
+        {
+          "case_id": "HYD-01-PASS",
+          "expect": "must_pass",
+          "source": "/RC-HYD-HYD-001-1-SRC-PASS",
+          "target": "/RC-HYD-HYD-001-1-TGT-PASS",
+          "note": "有法兰裸管：管外壁至邻管法兰外缘净距 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "hyd-001-2",
+      "issue": 308,
+      "engine": "spatial",
+      "title": "管道外表面或隔热层外表面与柱、梁、墙、板最小净距",
+      "threshold_mm": 100.0,
+      "cases": [
+        {
+          "case_id": "HYD-02-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-HYD-HYD-001-2-SRC-FAIL",
+          "target": "/RC-HYD-HYD-001-2-TGT-FAIL",
+          "note": "管道外表面或隔热层外表面与柱、梁、墙、板最小净距 (violation case)",
+          "measured_min_mm": 40.0,
+          "measured_max_mm": 70.0
+        },
+        {
+          "case_id": "HYD-02-PASS",
+          "expect": "must_pass",
+          "source": "/RC-HYD-HYD-001-2-SRC-PASS",
+          "target": "/RC-HYD-HYD-001-2-TGT-PASS",
+          "note": "管道外表面或隔热层外表面与柱、梁、墙、板最小净距 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "hyd-001-3",
+      "issue": 309,
+      "engine": "spatial",
+      "title": "法兰外缘与柱、梁、墙、板最小净距",
+      "threshold_mm": 50.0,
+      "cases": [
+        {
+          "case_id": "HYD-03-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-HYD-HYD-001-3-SRC-FAIL",
+          "target": "/RC-HYD-HYD-001-3-TGT-FAIL",
+          "note": "法兰外缘与柱、梁、墙、板最小净距 (violation case)",
+          "measured_min_mm": 20.0,
+          "measured_max_mm": 35.0
+        },
+        {
+          "case_id": "HYD-03-PASS",
+          "expect": "must_pass",
+          "source": "/RC-HYD-HYD-001-3-SRC-PASS",
+          "target": "/RC-HYD-HYD-001-3-TGT-PASS",
+          "note": "法兰外缘与柱、梁、墙、板最小净距 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "hyd-001-4",
+      "issue": 310,
+      "engine": "spatial",
+      "title": "无法兰裸管管外壁间净距",
+      "threshold_mm": 50.0,
+      "cases": [
+        {
+          "case_id": "HYD-04-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-HYD-HYD-001-4-SRC-FAIL",
+          "target": "/RC-HYD-HYD-001-4-TGT-FAIL",
+          "note": "无法兰裸管管外壁间净距 (violation case)",
+          "measured_min_mm": 20.0,
+          "measured_max_mm": 35.0
+        },
+        {
+          "case_id": "HYD-04-PASS",
+          "expect": "must_pass",
+          "source": "/RC-HYD-HYD-001-4-SRC-PASS",
+          "target": "/RC-HYD-HYD-001-4-TGT-PASS",
+          "note": "无法兰裸管管外壁间净距 (compliant case)"
+        }
+      ],
+      "symmetric_pair": true
+    },
+    {
+      "rule_id": "hyd-001-5",
+      "issue": 311,
+      "engine": "spatial",
+      "title": "无法兰有隔热层管与邻管（隔热层）外表面净距",
+      "threshold_mm": 50.0,
+      "cases": [
+        {
+          "case_id": "HYD-05-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-HYD-HYD-001-5-SRC-FAIL",
+          "target": "/RC-HYD-HYD-001-5-TGT-FAIL",
+          "note": "无法兰有隔热层管与邻管（隔热层）外表面净距 (violation case)",
+          "measured_min_mm": 20.0,
+          "measured_max_mm": 35.0
+        },
+        {
+          "case_id": "HYD-05-PASS",
+          "expect": "must_pass",
+          "source": "/RC-HYD-HYD-001-5-SRC-PASS",
+          "target": "/RC-HYD-HYD-001-5-TGT-PASS",
+          "note": "无法兰有隔热层管与邻管（隔热层）外表面净距 (compliant case)"
+        }
+      ],
+      "symmetric_pair": true
+    },
+    {
+      "rule_id": "hyd-002-1",
+      "issue": 312,
+      "engine": "spatial",
+      "title": "管道环焊缝 WELD 与支吊架边缘净距",
+      "threshold_mm": 50.0,
+      "cases": [
+        {
+          "case_id": "HYD-06-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-HYD-HYD-002-1-SRC-FAIL",
+          "target": "/RC-HYD-HYD-002-1-TGT-FAIL",
+          "note": "管道环焊缝 WELD 与支吊架边缘净距 (violation case)",
+          "measured_min_mm": 20.0,
+          "measured_max_mm": 35.0
+        },
+        {
+          "case_id": "HYD-06-PASS",
+          "expect": "must_pass",
+          "source": "/RC-HYD-HYD-002-1-SRC-PASS",
+          "target": "/RC-HYD-HYD-002-1-TGT-PASS",
+          "note": "管道环焊缝 WELD 与支吊架边缘净距 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "hyd-002-2",
+      "issue": 313,
+      "engine": "spatial",
+      "title": "焊缝与墙、板净空",
+      "threshold_mm": 100.0,
+      "cases": [
+        {
+          "case_id": "HYD-07-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-HYD-HYD-002-2-SRC-FAIL",
+          "target": "/RC-HYD-HYD-002-2-TGT-FAIL",
+          "note": "焊缝与墙、板净空 (violation case)",
+          "measured_min_mm": 40.0,
+          "measured_max_mm": 70.0
+        },
+        {
+          "case_id": "HYD-07-PASS",
+          "expect": "must_pass",
+          "source": "/RC-HYD-HYD-002-2-SRC-PASS",
+          "target": "/RC-HYD-HYD-002-2-TGT-PASS",
+          "note": "焊缝与墙、板净空 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "hyd-003-1",
+      "issue": 316,
+      "engine": "spatial",
+      "title": "阀门手轮外缘之间净距",
+      "threshold_mm": 100.0,
+      "cases": [
+        {
+          "case_id": "HYD-08-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-HYD-HYD-003-1-SRC-FAIL",
+          "target": "/RC-HYD-HYD-003-1-TGT-FAIL",
+          "note": "阀门手轮外缘之间净距 (violation case)",
+          "measured_min_mm": 40.0,
+          "measured_max_mm": 70.0
+        },
+        {
+          "case_id": "HYD-08-PASS",
+          "expect": "must_pass",
+          "source": "/RC-HYD-HYD-003-1-SRC-PASS",
+          "target": "/RC-HYD-HYD-003-1-TGT-PASS",
+          "note": "阀门手轮外缘之间净距 (compliant case)"
+        }
+      ],
+      "symmetric_pair": true
+    },
+    {
+      "rule_id": "hyd-004-1",
+      "issue": 317,
+      "engine": "spatial",
+      "title": "直立/下垂型标准覆盖面积洒水喷头与墙距离",
+      "threshold_mm": 100.0,
+      "cases": [
+        {
+          "case_id": "HYD-09-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-HYD-HYD-004-1-SRC-FAIL",
+          "target": "/RC-HYD-HYD-004-1-TGT-FAIL",
+          "note": "直立/下垂型标准覆盖面积洒水喷头与墙距离 (violation case)",
+          "measured_min_mm": 40.0,
+          "measured_max_mm": 70.0
+        },
+        {
+          "case_id": "HYD-09-PASS",
+          "expect": "must_pass",
+          "source": "/RC-HYD-HYD-004-1-SRC-PASS",
+          "target": "/RC-HYD-HYD-004-1-TGT-PASS",
+          "note": "直立/下垂型标准覆盖面积洒水喷头与墙距离 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "hyd-004-2",
+      "issue": 318,
+      "engine": "spatial",
+      "title": "直立/下垂标准覆盖及扩大覆盖喷头溅水盘与上层楼板底距离",
+      "threshold_mm": 75.0,
+      "cases": [
+        {
+          "case_id": "HYD-10-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-HYD-HYD-004-2-SRC-FAIL",
+          "target": "/RC-HYD-HYD-004-2-TGT-FAIL",
+          "note": "直立/下垂标准覆盖及扩大覆盖喷头溅水盘与上层楼板底距离 (violation case)"
+        },
+        {
+          "case_id": "HYD-10-PASS",
+          "expect": "must_pass",
+          "source": "/RC-HYD-HYD-004-2-SRC-PASS",
+          "target": "/RC-HYD-HYD-004-2-TGT-PASS",
+          "note": "直立/下垂标准覆盖及扩大覆盖喷头溅水盘与上层楼板底距离 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "hyd-005",
+      "issue": 319,
+      "engine": "spatial",
+      "title": "管道与楼板顶部（下方）净空",
+      "threshold_mm": 200.0,
+      "cases": [
+        {
+          "case_id": "HYD-11-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-HYD-HYD-005-SRC-FAIL",
+          "target": "/RC-HYD-HYD-005-TGT-FAIL",
+          "note": "管道与楼板顶部（下方）净空 (violation case)",
+          "measured_min_mm": 80.0,
+          "measured_max_mm": 140.0
+        },
+        {
+          "case_id": "HYD-11-PASS",
+          "expect": "must_pass",
+          "source": "/RC-HYD-HYD-005-SRC-PASS",
+          "target": "/RC-HYD-HYD-005-TGT-PASS",
+          "note": "管道与楼板顶部（下方）净空 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "hyd-007",
+      "issue": 320,
+      "engine": "bran",
+      "title": "相邻弯管间直管段最小距离（按管道外径）",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "HYD-12-FAIL",
+          "expect": "must_trigger",
+          "branch": "/RC-HYD-HYD-007-BRAN-FAIL",
+          "source": "/RC-HYD-HYD-007-MEM-FAIL",
+          "note": "相邻弯管间直管段最小距离（按管道外径） (BRAN topology violation case)"
+        },
+        {
+          "case_id": "HYD-12-PASS",
+          "expect": "must_pass",
+          "branch": "/RC-HYD-HYD-007-BRAN-PASS",
+          "source": "/RC-HYD-HYD-007-MEM-PASS",
+          "note": "相邻弯管间直管段最小距离（按管道外径） (BRAN topology compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "hyd-002-3",
+      "issue": 314,
+      "engine": "bran",
+      "title": "两个管道环焊缝净空距离",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "HYD-13-FAIL",
+          "expect": "must_trigger",
+          "branch": "/RC-HYD-HYD-002-3-BRAN-FAIL",
+          "source": "/RC-HYD-HYD-002-3-MEM-FAIL",
+          "note": "两个管道环焊缝净空距离 (BRAN topology violation case)"
+        },
+        {
+          "case_id": "HYD-13-PASS",
+          "expect": "must_pass",
+          "branch": "/RC-HYD-HYD-002-3-BRAN-PASS",
+          "source": "/RC-HYD-HYD-002-3-MEM-PASS",
+          "note": "两个管道环焊缝净空距离 (BRAN topology compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "hyd-002-4",
+      "issue": 315,
+      "engine": "bran",
+      "title": "环焊缝与焊接在表面的焊缝净距",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "HYD-14-FAIL",
+          "expect": "must_trigger",
+          "branch": "/RC-HYD-HYD-002-4-BRAN-FAIL",
+          "source": "/RC-HYD-HYD-002-4-MEM-FAIL",
+          "note": "环焊缝与焊接在表面的焊缝净距 (BRAN topology violation case)"
+        },
+        {
+          "case_id": "HYD-14-PASS",
+          "expect": "must_pass",
+          "branch": "/RC-HYD-HYD-002-4-BRAN-PASS",
+          "source": "/RC-HYD-HYD-002-4-MEM-PASS",
+          "note": "环焊缝与焊接在表面的焊缝净距 (BRAN topology compliant case)"
+        }
+      ]
+    }
+  ]
+}

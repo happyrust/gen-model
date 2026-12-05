@@ -2,7 +2,8 @@
 //!
 //! 一条规则 = 物项识别集（noun 白名单 ± 隐式管身并集盒）+ 度量（最近净距）+ 阈值 + 排除项，
 //! 全部落在 [`RuleSpec`] 数据表里，加规则不改执行器。识别谓词后续按工单扩展
-//! （NAME 模式 / attmap 属性谓词），度量后续接 `surface_clearance` 精确表面距。
+//! （NAME 模式 / attmap 属性谓词）。度量缺省走 AABB 盒距；`run?precise=1` 时净距类规则
+//! 再按 `surface_clearance` 的真实网格外表面距复核（[`precise`]）。
 //! 本骨架带两条样板规则端到端走通：
 //!
 //! - `layout-001` 布置#1：管道与墙、柱、梁、下方楼板顶（装修层）净距 ≥100mm
@@ -16,15 +17,18 @@ use std::time::Instant;
 
 use aios_core::accel_tree::acceleration_tree::{AccelerationTree, RStarBoundingBox};
 use aios_core::room::room::GLOBAL_AABB_TREE;
-use aios_core::RefU64;
+use aios_core::{RefU64, SUL_DB};
 use parry3d::bounding_volume::Aabb;
 use parry3d::math::{Point, Vector};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub mod host;
 pub mod types;
 
-pub use types::{AabbJson, ElementAttributes, PointJson, RoomPanelMap, RoomPanels, SPEC_VALUE_OTHER, UnitRoot, aabb_min_distance};
+pub use types::{
+    AabbJson, DbnumWatermarkSnapshot, ElementAttributes, PointJson, ReadinessStatus,
+    RoomPanelMap, RoomPanels, SPEC_VALUE_OTHER, UnitRoot, aabb_min_distance, walk_ispe_spec_tree,
+};
 
 
 /// BRAN 拓扑原语（GitHub #176）：成员序列/流向/焊缝定位/前后直管段测量，
@@ -44,18 +48,38 @@ pub mod room_rules;
 /// 属性 / 命名 / 人员通道 / 桥架分层序列 / 火灾分区规则（S4/S5/S6/S8 族，GitHub #191–#284）。
 pub mod attr_rules;
 
+/// 净距类规则的精确外表面距复核（`run?precise=1`）：AABB 口径不过阈值的候选再按真实网格求距。
+pub mod precise;
+
+/// 统一 CheckRun 与归一化违规项 SurrealDB 持久化层（GitHub #513）。
+pub mod store;
+
+/// 规则校验豁免库（Waiver DB，#513 M2-2）与 BCF 3D 视点构造（M2-4）。
+pub mod waiver;
+
+/// 项目级版本化规则包治理（#513 M2-3：`enabled` / `threshold_mm` / `severity` + CAS 回滚）。
+pub mod governance;
+
 pub const UNIT: &str = "mm";
 /// 每条规则最多回报多少条违规（再多的截断，由 `truncated` 标记说明）。
 pub const MAX_VIOLATIONS_PER_RULE: usize = 500;
+/// `ViolationJson::accuracy`：AABB 盒距（真实外表面距的下界）。
+pub const ACCURACY_AABB: &str = "aabb";
+/// `ViolationJson::accuracy`：真实三角网格外表面距（已扣隔热层外扩）。
+pub const ACCURACY_EXACT_SURFACE: &str = aios_surface_clearance::ACCURACY_EXACT_SURFACE;
+/// 精确复核上界的余量（mm）：落在阈值附近的候选也拿到精确值再比。
+const PRECISE_BOUND_SLACK_MM: f32 = 1.0;
+/// 一次 `run` 最多精确复核的候选对数；超过时整批按 AABB 口径出结果并在 warnings 说明。
+pub const MAX_PRECISE_PAIRS: usize = 300_000;
 /// 全量枚举条目用的世界探针：够大就行，树条目都落在 E3D 模型毫米坐标里。
-const WORLD_EXTENT: f32 = 1.0e9;
+pub const WORLD_EXTENT: f32 = 1.0e9;
 
 // ---------------------------------------------------------------------------
 // 规则定义（表驱动）
 // ---------------------------------------------------------------------------
 
 /// 隔热层过滤策略：复用 `ElementAttributes::attr_string_of(..., "INSU")`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, std::hash::Hash)]
 pub enum InsulationFilter {
     /// 不按有无隔热层过滤。
     Any,
@@ -66,7 +90,7 @@ pub enum InsulationFilter {
 }
 
 /// 物项名称/编码过滤谓词（大小写不敏感）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, std::hash::Hash)]
 pub enum NamePredicate {
     /// 不按名称/编码过滤。
     Any,
@@ -114,6 +138,10 @@ pub enum NamePredicate {
     UnderPathSite,
     /// 电气预埋件（电气#25：NAME/SPREF/STEXT/DESC 含埋件关键字 `EMBED`/`YMJ`/`EP`/`埋件`/`预埋`）。
     EmbeddedPlate,
+    /// 管道法兰（布置#2 / 水工#1-3：排除 `HVAC` 属主下的风管法兰，#419）。
+    PipeFlange,
+    /// 风管法兰/接口（通风#2 / 通风#3：含 `SJOI`/`STIF`/`FLAN` 且排除 `PIPE` 属主下的工艺管道法兰，#419）。
+    HvacFlange,
 }
 
 /// 一侧物项集的识别式。
@@ -269,7 +297,8 @@ pub struct RuleSpec {
     pub measure: MeasureMode,
     pub threshold_mm: f64,
     pub op: CmpOp,
-    /// 排除与源同一 BRAN 的目标（管-管净空类：同一根管道不算）。
+    /// 排除与源同一 BRAN 的目标（管-管净空类：同一根管道不算）。最小净距规则（`Gt` / `Gte`）同时排除
+    /// 两侧 BRAN 头尾相连的不过阈值候选（见 [`brans_linked`]）。
     pub exclude_same_bran: bool,
     /// 物项互检时把 (a,b) 与 (b,a) 折成一条。
     pub dedup_pairs: bool,
@@ -292,7 +321,7 @@ const WALL_FLOOR_NOUNS: &[&str] = &["WALL", "GWALL", "CWALL", "STWALL", "PANE", 
 /// 管道全部件（BRAN 下所有带几何的元件）。
 const PIPE_NOUNS: &[&str] = &[
     "TUBE", "ELBO", "BEND", "TEE", "REDU", "OLET", "CAP", "WELD", "PCOM", "SPBL", "FLAN", "FLANGE",
-    "FLBI", "VALV", "GASK", "ATTA", "VTEX", "FIXI", "SEAM", "SCOM",
+    "FBLI", "FLBI", "VALV", "GASK", "ATTA", "VTEX", "FIXI", "SEAM", "SCOM",
 ];
 
 /// 管身口径（不含法兰和阀门）。
@@ -301,7 +330,9 @@ const PIPE_BODY_NOUNS: &[&str] = &[
 ];
 
 /// 法兰类元件 noun（水工#1-1 / #1-3）。
-const FLANGE_NOUNS: &[&str] = &["FLAN", "FLANGE", "FLBI"];
+const FLANGE_NOUNS: &[&str] = &["FLAN", "FLANGE", "FBLI", "FLBI"];
+/// 通风风管法兰与插条/加固接口 noun（通风#2 / #3）。
+const HVAC_FLANGE_NOUNS: &[&str] = &["FLAN", "FLANGE", "FBLI", "FLBI", "SJOI", "STIF"];
 
 /// 阀门类元件 noun（水工#3-1 阀门手轮外缘净距）。
 const VALVE_NOUNS: &[&str] = &["VALV"];
@@ -332,8 +363,8 @@ const OPENING_NOUNS: &[&str] = &["HOLE", "OPEN", "SLH", "FITT", "FIXI", "NBOX", 
 /// 管道与风管合集（通风#10 管道与孔洞四周净距）。
 const PIPE_AND_DUCT_NOUNS: &[&str] = &[
     "TUBE", "ELBO", "BEND", "TEE", "REDU", "OLET", "CAP", "WELD", "PCOM", "SPBL", "FLAN", "FLANGE",
-    "FLBI", "VALV", "GASK", "ATTA", "VTEX", "FIXI", "SEAM", "SCOM", "STRT", "TAPE", "TRNS", "BRCO",
-    "OFST", "THRE", "MESH",
+    "FBLI", "FLBI", "VALV", "GASK", "ATTA", "VTEX", "FIXI", "SEAM", "SCOM", "STRT", "TAPE", "TRNS",
+    "BRCO", "OFST", "THRE", "MESH",
 ];
 
 /// 设备 noun（通风#12 风机：含 ZV 关键字的 EQUI/EQUIP）。
@@ -350,9 +381,9 @@ const DUCT_NOUNS: &[&str] = &[
 /// 电缆桥架元件 noun（含 `FTUB`/`FTUBE`，覆盖电气#1/#2/#5/#6/#7/#8/#62）。
 const CABLE_TRAY_NOUNS: &[&str] = &["CTRAY", "FTUB", "FTUBE", "CABLE", "TRYB", "TRYS"];
 
-/// 布置#6 法兰集：`FLAN`/`FLANGE` 全收，`PCOM`/`FLBI` 仅收命名含 `KD` 者。
-const LAYOUT_FLANGE_NOUNS: &[&str] = &["FLAN", "FLANGE", "PCOM", "FLBI"];
-const LAYOUT_FLANGE_KD_ONLY_NOUNS: &[&str] = &["PCOM", "FLBI"];
+/// 布置#6 法兰集：`FLAN`/`FLANGE` 全收，`PCOM`/`FBLI`/`FLBI` 仅收命名含 `KD` 者。
+const LAYOUT_FLANGE_NOUNS: &[&str] = &["FLAN", "FLANGE", "PCOM", "FBLI", "FLBI"];
+const LAYOUT_FLANGE_KD_ONLY_NOUNS: &[&str] = &["PCOM", "FBLI", "FLBI"];
 
 /// 仪表元件 noun（仪控#17 带毛细管通风温度开关：INST 名含 ST）。
 const INST_NOUNS: &[&str] = &["INST"];
@@ -364,7 +395,7 @@ const REMOTE_ACTUATOR_NOUNS: &[&str] = &["QUIP", "EQUI", "EQUIP"];
 /// 仪控管座 noun（布置#22–#25：OLET 的 `:YKSX`/`YKSX` 含仪表位号）。
 const OLET_NOUNS: &[&str] = &["OLET"];
 const YKSX_ATTR_KEYS: &[&str] = &[":YKSX", "YKSX"];
-const OLET_DIR_ATTR_KEYS: &[&str] = &["P1_P2_DIR", "P2_DIR", "DIR", "ORI"];
+const OLET_DIR_ATTR_KEYS: &[&str] = &["P1_P2_DIR", "P2_DIR", "DIR", "SPSP", ":MDSComment", "ORI"];
 
 /// 配电开关柜命名后缀（电气#17/#18/#19/#B35：EQUI NAME 以 RD/DL/TB 结尾）。
 const CABINET_SUFFIXES: &[&str] = &["RD", "DL", "TB"];
@@ -485,7 +516,10 @@ pub static RULES: &[RuleSpec] = &[
         discipline: "水工",
         title: "法兰外缘与柱、梁、墙、板最小净距",
         requirement: "＞50 mm",
-        source: SetSpec::basic(FLANGE_NOUNS, false),
+        source: SetSpec {
+            name_predicate: NamePredicate::PipeFlange,
+            ..SetSpec::basic(FLANGE_NOUNS, false)
+        },
         target: TargetSpec::Set(SetSpec::basic(STRUCTURE_NOUNS, false)),
         measure: MeasureMode::Surface3D,
         threshold_mm: 50.0,
@@ -799,7 +833,10 @@ pub static RULES: &[RuleSpec] = &[
         discipline: "通风",
         title: "法兰管件外缘与墙、柱、梁、板净距",
         requirement: "≥50 mm",
-        source: SetSpec::basic(FLANGE_NOUNS, false),
+        source: SetSpec {
+            name_predicate: NamePredicate::HvacFlange,
+            ..SetSpec::basic(HVAC_FLANGE_NOUNS, false)
+        },
         target: TargetSpec::Set(SetSpec::basic(STRUCTURE_NOUNS, false)),
         measure: MeasureMode::Surface3D,
         threshold_mm: 50.0,
@@ -813,7 +850,10 @@ pub static RULES: &[RuleSpec] = &[
         discipline: "通风",
         title: "两法兰突出外缘净距（平行布置时）",
         requirement: "≥25 mm",
-        source: SetSpec::basic(FLANGE_NOUNS, false),
+        source: SetSpec {
+            name_predicate: NamePredicate::HvacFlange,
+            ..SetSpec::basic(HVAC_FLANGE_NOUNS, false)
+        },
         target: TargetSpec::SameAsSource,
         measure: MeasureMode::Surface3D,
         threshold_mm: 25.0,
@@ -904,7 +944,10 @@ pub static RULES: &[RuleSpec] = &[
         discipline: "布置",
         title: "法兰等管件外缘与墙、柱、梁、下方楼板顶净距",
         requirement: "≥50 mm",
-        source: SetSpec::basic(FLANGE_NOUNS, false),
+        source: SetSpec {
+            name_predicate: NamePredicate::PipeFlange,
+            ..SetSpec::basic(FLANGE_NOUNS, false)
+        },
         target: TargetSpec::Set(SetSpec::basic(STRUCTURE_NOUNS, false)),
         measure: MeasureMode::Surface3D,
         threshold_mm: 50.0,
@@ -996,7 +1039,7 @@ pub static RULES: &[RuleSpec] = &[
         measure: MeasureMode::Surface3D,
         threshold_mm: 100.0,
         op: CmpOp::Gte,
-        exclude_same_bran: false,
+        exclude_same_bran: true,
         dedup_pairs: true,
     },
     RuleSpec {
@@ -2118,6 +2161,72 @@ pub static RULES: &[RuleSpec] = &[
     },
 ];
 
+/// 规则间等价或跨专业对应关系元数据（GitHub #419）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct RuleRelationJson {
+    /// `"exact"` 表示执行器识别条件与阈值 100% 等价；`"related"` 表示跨专业对应但含隔热或开闭区间差异。
+    pub kind: &'static str,
+    pub peer_id: &'static str,
+    /// 完全等价对同时运行时的次要条目（前端默认可折叠重报）。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_secondary: bool,
+    pub note: &'static str,
+}
+
+pub fn rule_relation_of(id: &str) -> Option<RuleRelationJson> {
+    match id {
+        "layout-022" => Some(RuleRelationJson {
+            kind: "exact",
+            peer_id: "layout-023",
+            is_secondary: false,
+            note: "与 layout-023 执行器口径完全等价（源表分列双金属/压力式温度计，模型均按 :YKSX=LT 与 L1+167 mm 判定）",
+        }),
+        "layout-023" => Some(RuleRelationJson {
+            kind: "exact",
+            peer_id: "layout-022",
+            is_secondary: true,
+            note: "与 layout-022 执行器口径完全等价（同批运行时面板默认合并至 layout-022）",
+        }),
+        "layout-001" => Some(RuleRelationJson {
+            kind: "related",
+            peer_id: "hyd-001-2",
+            is_secondary: false,
+            note: "对应水工 hyd-001-2（水工项另计隔热层外扩且按 >100 mm 严判；本条按 ≥100 mm 判）",
+        }),
+        "hyd-001-2" => Some(RuleRelationJson {
+            kind: "related",
+            peer_id: "layout-001",
+            is_secondary: false,
+            note: "对应布置 layout-001（本条计入隔热层外扩且按 >100 mm 严判；布置项按裸管 ≥100 mm 判）",
+        }),
+        "layout-005" => Some(RuleRelationJson {
+            kind: "related",
+            peer_id: "hyd-001-4",
+            is_secondary: false,
+            note: "对应水工 hyd-001-4 / hyd-001-5（水工拆裸管与保温管且按 >50 mm 严判；本条合并判定 ≥50 mm）",
+        }),
+        "hyd-001-4" => Some(RuleRelationJson {
+            kind: "related",
+            peer_id: "layout-005",
+            is_secondary: false,
+            note: "对应布置 layout-005（本条仅查裸管且按 >50 mm 严判，保温管归 hyd-001-5）",
+        }),
+        "layout-002" => Some(RuleRelationJson {
+            kind: "related",
+            peer_id: "hyd-001-3",
+            is_secondary: false,
+            note: "对应水工 hyd-001-3（水工项按 >50 mm 严判；本条按 ≥50 mm 判）",
+        }),
+        "hyd-001-3" => Some(RuleRelationJson {
+            kind: "related",
+            peer_id: "layout-002",
+            is_secondary: false,
+            note: "对应布置 layout-002（本条按 >50 mm 严判；布置项按 ≥50 mm 判）",
+        }),
+        _ => None,
+    }
+}
+
 /// `GET /api/v1/rule-check/rules` 的目录行。
 #[derive(Debug, Serialize)]
 pub struct RuleCatalogRow {
@@ -2128,6 +2237,148 @@ pub struct RuleCatalogRow {
     pub requirement: &'static str,
     pub threshold_mm: f64,
     pub unit: &'static str,
+    /// 能否用 `run?precise=1` 做精确外表面距复核（见 [`precise_refinable`]）。
+    pub precise_refinable: bool,
+    /// 等价或跨专业对应规则说明（#419）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relation: Option<RuleRelationJson>,
+}
+
+/// 该空间规则是否支持单阈值 `threshold_mm` 覆盖（排除 `Range` / `OneOf` / `OutsideForbiddenRange`）。
+pub fn rule_supports_threshold_override(rule: &RuleSpec) -> bool {
+    matches!(
+        rule.op,
+        CmpOp::Gt | CmpOp::Gte | CmpOp::Lte | CmpOp::Eq { .. } | CmpOp::GteSourceAttrOrSpanPlus { .. }
+    )
+}
+
+/// 各向异性脏锥外扩半径（mm）：分离水平 `xy` 与竖向 `z`，避免竖向规则（如 `layout-004` 5m 净高）把水平方向盲目扩成 12m 立方体。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ConeExpansionRadii {
+    pub xy_mm: f32,
+    pub z_pos_mm: f32,
+    pub z_neg_mm: f32,
+}
+
+impl ConeExpansionRadii {
+    pub fn max_axis_mm(self) -> f32 {
+        self.xy_mm.max(self.z_pos_mm).max(self.z_neg_mm)
+    }
+
+    pub fn merge_max(self, other: Self) -> Self {
+        Self {
+            xy_mm: self.xy_mm.max(other.xy_mm),
+            z_pos_mm: self.z_pos_mm.max(other.z_pos_mm),
+            z_neg_mm: self.z_neg_mm.max(other.z_neg_mm),
+        }
+    }
+
+    pub fn add_isotropic(self, slack_mm: f32) -> Self {
+        let s = slack_mm.max(0.0);
+        Self {
+            xy_mm: self.xy_mm + s,
+            z_pos_mm: self.z_pos_mm + s,
+            z_neg_mm: self.z_neg_mm + s,
+        }
+    }
+}
+
+/// 规则是否支持纯空间脏锥增量收窄：
+/// 仅固定上限探针的单调下界（`Gt` / `Gte`）可按脏锥裁剪源集；
+/// 动态依赖源尺寸（`GteSourceAttrOrSpanPlus`）或非单调规则（`Lte` / `Range` / `OneOf` / `Eq` / `OutsideForbiddenRange`）
+/// 在增量重算时仍跑完整 scope 并按规则 ID 整规则替换，确保与全量 100% 指纹等价。
+pub fn rule_supports_dirty_cone_filter(rule: &RuleSpec) -> bool {
+    matches!(rule.op, CmpOp::Gt | CmpOp::Gte)
+}
+
+/// 规则源集或目标集是否按隔热层厚度外扩包围盒。
+pub fn rule_uses_insulation_expansion(rule: &RuleSpec) -> bool {
+    let target_expands = matches!(
+        rule.target,
+        TargetSpec::Set(spec) if spec.expand_by_insulation
+    ) || (matches!(rule.target, TargetSpec::SameAsSource)
+        && rule.source.expand_by_insulation);
+    rule.source.expand_by_insulation || target_expands
+}
+
+/// 单条单调空间规则在给定有效阈值下，脏锥外扩所需的各向异性半径（不含动态隔热层外扩）。
+/// 竖向规则对称外扩 `z_pos`/`z_neg`（同时覆盖 seed 作源与 seed 作目标两个方向），水平仅留 `1mm` 贴合余量。
+pub fn rule_cone_radii_mm(rule: &RuleSpec, effective_threshold: f64) -> ConeExpansionRadii {
+    let base = (effective_threshold.max(0.0) as f32) + 1.0;
+    match rule.measure {
+        MeasureMode::Surface3D
+        | MeasureMode::ParallelSurface3D { .. }
+        | MeasureMode::AlongWallNonPenetrating
+        | MeasureMode::Surface3DWithPairFilter(_)
+        | MeasureMode::DirectedClearance { .. } => ConeExpansionRadii {
+            xy_mm: base,
+            z_pos_mm: base,
+            z_neg_mm: base,
+        },
+        MeasureMode::ParallelHorizontalSide { .. } => ConeExpansionRadii {
+            xy_mm: base,
+            z_pos_mm: 1.0,
+            z_neg_mm: 1.0,
+        },
+        MeasureMode::CabinetWallFace {
+            max_wall_mounted_mm,
+            ..
+        } => ConeExpansionRadii {
+            xy_mm: base.max(max_wall_mounted_mm),
+            z_pos_mm: 1.0,
+            z_neg_mm: 1.0,
+        },
+        MeasureMode::VerticalAbove { search_mm }
+        | MeasureMode::VerticalBottomToAboveBottom { search_mm }
+        | MeasureMode::VerticalBelow { search_mm }
+        | MeasureMode::CrossingVertical { search_mm, .. }
+        | MeasureMode::VerticalBottomToBottom { search_mm } => {
+            let reach = base.max(search_mm);
+            ConeExpansionRadii {
+                xy_mm: 1.0,
+                z_pos_mm: reach,
+                z_neg_mm: reach,
+            }
+        }
+        MeasureMode::WallOrUpperSlab { search_mm } => {
+            let z_reach = base.max(search_mm);
+            ConeExpansionRadii {
+                xy_mm: base,
+                z_pos_mm: z_reach,
+                z_neg_mm: z_reach,
+            }
+        }
+        MeasureMode::VerticalAboveExpandedXY {
+            expand_xy_mm,
+            search_mm,
+        }
+        | MeasureMode::BelowExpandedXYNonElec {
+            expand_xy_mm,
+            search_mm,
+        } => {
+            let z_reach = base.max(search_mm);
+            ConeExpansionRadii {
+                xy_mm: expand_xy_mm.max(1.0),
+                z_pos_mm: z_reach,
+                z_neg_mm: z_reach,
+            }
+        }
+    }
+}
+
+pub fn expand_anisotropic(aabb: &Aabb, radii: ConeExpansionRadii) -> Aabb {
+    Aabb::new(
+        Point::new(
+            aabb.mins.x - radii.xy_mm,
+            aabb.mins.y - radii.xy_mm,
+            aabb.mins.z - radii.z_neg_mm,
+        ),
+        Point::new(
+            aabb.maxs.x + radii.xy_mm,
+            aabb.maxs.y + radii.xy_mm,
+            aabb.maxs.z + radii.z_pos_mm,
+        ),
+    )
 }
 
 /// 规则目录（对外可见的表驱动清单本身）。
@@ -2142,6 +2393,8 @@ pub fn rules_catalog() -> Vec<RuleCatalogRow> {
             requirement: r.requirement,
             threshold_mm: r.threshold_mm,
             unit: UNIT,
+            precise_refinable: precise_refinable(r),
+            relation: rule_relation_of(r.id),
         })
         .collect()
 }
@@ -2172,17 +2425,49 @@ pub struct ItemJson {
     pub noun: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct WitnessJson {
+    pub source_point: [f32; 3],
+    pub target_point: [f32; 3],
+    pub intersects: bool,
+    pub method: &'static str,
+}
+
+impl From<precise::ExactWitness> for WitnessJson {
+    fn from(w: precise::ExactWitness) -> Self {
+        Self {
+            source_point: w.source_point,
+            target_point: w.target_point,
+            intersects: w.intersects,
+            method: w.method,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct ViolationJson {
     pub source: ItemJson,
     pub target: ItemJson,
-    /// 实测最近净距（AABB 表面距，mm）。
+    /// 实测值（mm），口径见 `accuracy`。
     pub measured_mm: f32,
     pub threshold_mm: f64,
     /// `measured - threshold`：负值即缺口量（`Gt` 规则下 `0.0` 也违规）。
     pub margin_mm: f32,
     /// 供前端模型高亮定位的 `a_b` refno 列表。
     pub highlight_refnos: Vec<String>,
+    /// `measured_mm` 的口径：`aabb`（AABB 盒距，真实外表面距的下界）或 `exact-surface`
+    /// （真实三角网格外表面距，已扣隔热层外扩）。
+    pub accuracy: &'static str,
+    /// 精确外表面距（mm，未扣隔热层），只在 `precise=1` 且两侧都有网格时给出。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exact_surface_mm: Option<f32>,
+    /// 精确复核下的两侧几何见证点（世界 mm 坐标），只在 `precise=1` 且命中真实表面时给出。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub witness: Option<WitnessJson>,
+    /// 源或目标（或其所在 BRAN / PIPE）叫 E3D 复制名 `Copy-of-…` / `Copy-(n)-of-…`：多半是复制后
+    /// 没挪开、与原件重叠的副本。只做标记，不影响判定。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub copy_named: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -2200,16 +2485,180 @@ pub struct RuleResultJson {
     pub violation_total: usize,
     pub violations: Vec<ViolationJson>,
     pub truncated: bool,
+    /// `precise=1` 时的复核统计；缺省 AABB 口径不出这格。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub precise: Option<PreciseStatsJson>,
+    /// 等价或跨专业对应规则说明（#419）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relation: Option<RuleRelationJson>,
+}
+
+/// `precise=1` 时每条规则的复核统计。
+///
+/// 对可复核规则恒满足 `aabb_findings == cleared + dedup_merged + kept`（`kept == violation_total`）。
+#[derive(Debug, Default, Serialize)]
+pub struct PreciseStatsJson {
+    /// 规则能否复核（[`precise_refinable`]）；不能复核的规则结果与 AABB 口径相同。
+    pub refinable: bool,
+    /// AABB 口径下有违规的源物项数（复核前）。
+    pub aabb_findings: usize,
+    /// 参与复核的（源, 目标）候选数。
+    pub candidates: usize,
+    /// 拿到精确结论的候选数。
+    pub exact: usize,
+    /// 任一侧缺网格、按 AABB 口径保留的候选数。
+    pub unavailable: usize,
+    /// 因超过 `MAX_PRECISE_PAIRS` 未精算、按 AABB 口径保留的候选数。
+    pub capped: usize,
+    /// 复核后全部候选都过了阈值、整条清掉的源物项数。
+    pub cleared: usize,
+    /// 互检规则两个方向折成一条时合并掉的源物项数。
+    pub dedup_merged: usize,
+    /// 最终保留的检出数（等于 `violation_total`）。
+    pub kept: usize,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Serialize)]
 pub struct RuleCheckResponse {
     /// 全局空间树状态（非 Ready 时结果为空并在 warnings 说明）。
     pub tree_state: String,
+    /// 是否做了精确外表面距复核（`precise=1` 且全量或部分精算成功）。
+    pub precise: bool,
+    /// `precise=1` 时的执行状态：`full` 全量精算、`partial` 超上限部分精算、`failed` 任务异常未执行。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub precise_status: Option<&'static str>,
+    /// `precise=1` 时归并去重后的无序候选对总数。
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub precise_pairs_total: usize,
+    /// `precise=1` 时因超过 `MAX_PRECISE_PAIRS` 未精算的无序候选对数。
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub precise_pairs_capped: usize,
     pub rules_run: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_applied: Option<Vec<String>>,
     pub results: Vec<RuleResultJson>,
     pub elapsed_ms: u128,
     pub warnings: Vec<String>,
+}
+
+/// 空间规则与 `bran/run-all` 共用的 `SITE` / `ZONE` 范围解析结果（#415、#420）。
+#[derive(Debug, Clone, Default)]
+pub struct SiteZoneScope {
+    pub sites: HashSet<RefU64>,
+    pub zones: HashSet<RefU64>,
+    pub applied: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// 解析 query 里的 `scope=refno1,refno2`（支持 `a_b` 与 `a/b`）；空串返回 `Ok(None)`，非法格式返回 `Err`。
+pub fn parse_scope_refnos(raw: Option<&str>) -> Result<Option<Vec<RefU64>>, String> {
+    use std::str::FromStr;
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    for token in raw
+        .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let normalized = token.replace('_', "/");
+        let parsed = RefU64::from_str(&normalized)
+            .or_else(|_| RefU64::from_str(token))
+            .ok()
+            .filter(RefU64::is_valid)
+            .ok_or_else(|| format!("scope 含非法 refno（应为 a_b 或 a/b）: {token}"))?;
+        if !out.contains(&parsed) {
+            out.push(parsed);
+        }
+    }
+    Ok((!out.is_empty()).then_some(out))
+}
+
+/// 校验并归类 `SITE` / `ZONE` 范围 refno；非 `SITE`/`ZONE` 的条目记入 `warnings` 并跳过。
+pub fn resolve_site_zone_scope(
+    requested: &[RefU64],
+    attrs: &dyn ElementAttributes,
+) -> SiteZoneScope {
+    let mut out = SiteZoneScope::default();
+    for &refno in requested {
+        let noun = attrs
+            .noun_of(refno)
+            .map(|n| n.trim().to_ascii_uppercase())
+            .or_else(|| {
+                if attrs
+                    .ancestor_of_noun(refno, "SITE")
+                    .is_some_and(|(r, _)| r == refno)
+                {
+                    Some("SITE".to_string())
+                } else if attrs
+                    .ancestor_of_noun(refno, "ZONE")
+                    .is_some_and(|(r, _)| r == refno)
+                {
+                    Some("ZONE".to_string())
+                } else {
+                    None
+                }
+            });
+        match noun.as_deref() {
+            Some("SITE") => {
+                if out.sites.insert(refno) {
+                    out.applied.push(refno.to_pdms_str());
+                }
+            }
+            Some("ZONE") => {
+                if out.zones.insert(refno) {
+                    out.applied.push(refno.to_pdms_str());
+                }
+            }
+            Some(other) => {
+                out.warnings.push(format!(
+                    "范围节点 {} 类型为 {other}（仅支持 SITE / ZONE），已忽略",
+                    refno.to_pdms_str()
+                ));
+            }
+            None => {
+                out.warnings.push(format!(
+                    "范围节点 {} 不存在或读不出类型（仅支持 SITE / ZONE），已忽略",
+                    refno.to_pdms_str()
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// 判断物项（或 BRAN）是否落在已解析的 `SITE` / `ZONE` 范围内。
+pub fn in_site_zone_scope(
+    refno: RefU64,
+    scope: &SiteZoneScope,
+    attrs: &dyn ElementAttributes,
+) -> bool {
+    if scope.sites.is_empty() && scope.zones.is_empty() {
+        return false;
+    }
+    if scope.sites.contains(&refno) || scope.zones.contains(&refno) {
+        return true;
+    }
+    if !scope.zones.is_empty()
+        && attrs
+            .ancestor_of_noun(refno, "ZONE")
+            .is_some_and(|(z, _)| scope.zones.contains(&z))
+    {
+        return true;
+    }
+    if !scope.sites.is_empty()
+        && attrs
+            .ancestor_of_noun(refno, "SITE")
+            .is_some_and(|(s, _)| scope.sites.contains(&s))
+    {
+        return true;
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -2218,19 +2667,19 @@ pub struct RuleCheckResponse {
 
 /// 一条待测物项：树上的条目或隐式管身并集盒。
 #[derive(Debug, Clone)]
-struct Item {
-    refno: RefU64,
-    noun: String,
-    aabb: Aabb,
+pub struct Item {
+    pub refno: RefU64,
+    pub noun: String,
+    pub aabb: Aabb,
     /// 隐式管身并集盒自带 BRAN refno；树条目为 None（走 attrs 解）。
-    bran_hint: Option<RefU64>,
+    pub bran_hint: Option<RefU64>,
 }
 
-fn expand(aabb: &Aabb, d: f32) -> Aabb {
+pub(crate) fn expand(aabb: &Aabb, d: f32) -> Aabb {
     Aabb::new(aabb.mins - Vector::repeat(d), aabb.maxs + Vector::repeat(d))
 }
 
-fn collect_tree_entries(tree: &AccelerationTree, nouns: Option<&HashSet<String>>) -> Vec<Item> {
+pub(crate) fn collect_tree_entries(tree: &AccelerationTree, nouns: Option<&HashSet<String>>) -> Vec<Item> {
     let probe = Aabb::new(
         Point::new(-WORLD_EXTENT, -WORLD_EXTENT, -WORLD_EXTENT),
         Point::new(WORLD_EXTENT, WORLD_EXTENT, WORLD_EXTENT),
@@ -2246,8 +2695,12 @@ fn collect_tree_entries(tree: &AccelerationTree, nouns: Option<&HashSet<String>>
         .collect()
 }
 
-/// 返回本批规则需要捞取的 noun 白名单；任一规则含 `TargetSpec::AnyOther` 时返回 `None`（全量捞取）。
+/// 返回本批规则需要捞取的 noun 白名单；任一规则含 `TargetSpec::AnyOther`、或要按设备合并名下基本体时
+/// 返回 `None`（全量捞取）。
 fn all_nouns(rules: &[&'static RuleSpec]) -> Option<HashSet<String>> {
+    if rules.iter().any(|rule| rule_needs_equipment(rule)) {
+        return None;
+    }
     let mut set = HashSet::new();
     for rule in rules {
         set.extend(rule.source.nouns.iter().map(|s| s.to_string()));
@@ -2260,6 +2713,84 @@ fn all_nouns(rules: &[&'static RuleSpec]) -> Option<HashSet<String>> {
         }
     }
     Some(set)
+}
+
+fn is_equipment_set(spec: &SetSpec) -> bool {
+    spec.nouns.iter().any(|noun| EQUI_NOUNS.contains(noun))
+}
+
+/// 规则的源集或目标集含设备（EQUI / EQUIP）。设备在空间树上没有自己的条目，几何挂在名下的基本体
+/// （BOX / CYLI / NOZZ…）上，要按设备合并（[`equipment_unions`]）。
+fn rule_needs_equipment(rule: &RuleSpec) -> bool {
+    is_equipment_set(&rule.source)
+        || matches!(rule.target, TargetSpec::Set(spec) if is_equipment_set(&spec))
+}
+
+fn aabb_union(a: &Aabb, b: &Aabb) -> Aabb {
+    Aabb::new(
+        Point::new(a.mins.x.min(b.mins.x), a.mins.y.min(b.mins.y), a.mins.z.min(b.mins.z)),
+        Point::new(a.maxs.x.max(b.maxs.x), a.maxs.y.max(b.maxs.y), a.maxs.z.max(b.maxs.z)),
+    )
+}
+
+/// 按所属设备合并树条目的盒：键是最近的 EQUI 祖先，值是名下全部条目盒的并集。管道、风管、桥架与
+/// 结构类条目不会挂在设备下面，跳过以省掉祖先查找。
+pub fn equipment_unions(entries: &[Item], attrs: &dyn ElementAttributes) -> HashMap<RefU64, Aabb> {
+    equipment_unions_from(
+        entries.iter().map(|e| (e.refno, e.noun.as_str(), e.aabb)),
+        attrs,
+    )
+}
+
+fn is_non_equipment_child_noun(noun: &str) -> bool {
+    EQUI_NOUNS.contains(&noun)
+        || noun == precise::TUBE_UNION_NOUN
+        || PIPE_NOUNS.contains(&noun)
+        || DUCT_NOUNS.contains(&noun)
+        || CABLE_TRAY_NOUNS.contains(&noun)
+        || STRUCTURE_NOUNS.contains(&noun)
+}
+
+/// 判断空间条目 `cand` 是否与合并后的设备 `item`（或反向）属于同一台 `EQUI`。
+/// 设备在 `TargetSpec::AnyOther` / 全库树里会遇到自己名下的 `BOX`/`CYLI`/`NOZZ` 等基本体，
+/// 合并盒包裹它们导致距离恒为 `0.0 mm`，必须在最近目标筛选前排除。
+fn is_same_equipment_member(
+    item: &Item,
+    cand: &RStarBoundingBox,
+    attrs: &dyn ElementAttributes,
+) -> bool {
+    if EQUI_NOUNS.contains(&item.noun.as_str()) && !is_non_equipment_child_noun(&cand.noun) {
+        return attrs
+            .ancestor_of_noun(cand.refno, "EQUI")
+            .is_some_and(|(eq, _)| eq == item.refno);
+    }
+    if EQUI_NOUNS.contains(&cand.noun.as_str()) && !is_non_equipment_child_noun(&item.noun) {
+        return attrs
+            .ancestor_of_noun(item.refno, "EQUI")
+            .is_some_and(|(eq, _)| eq == cand.refno);
+    }
+    false
+}
+
+/// [`equipment_unions`] 的通用形：房间规则的条目类型不同，也走这一份。
+fn equipment_unions_from<'a>(
+    entries: impl Iterator<Item = (RefU64, &'a str, Aabb)>,
+    attrs: &dyn ElementAttributes,
+) -> HashMap<RefU64, Aabb> {
+    let mut unions: HashMap<RefU64, Aabb> = HashMap::new();
+    for (refno, noun, aabb) in entries {
+        if is_non_equipment_child_noun(noun) {
+            continue;
+        }
+        let Some((equipment, _)) = attrs.ancestor_of_noun(refno, "EQUI") else {
+            continue;
+        };
+        unions
+            .entry(equipment)
+            .and_modify(|merged| *merged = aabb_union(merged, &aabb))
+            .or_insert(aabb);
+    }
+    unions
 }
 
 fn bran_of(item: &Item, attrs: &dyn ElementAttributes) -> Option<RefU64> {
@@ -2335,7 +2866,11 @@ fn xy_min_distance(a: &Aabb, b: &Aabb) -> f32 {
 fn horizontal_axis_xy(aabb: &Aabb, refno: RefU64, attrs: &dyn ElementAttributes) -> [f32; 2] {
     for key in ["AXIS", "DIR", "ORI"] {
         if let Some(raw) = attrs.attr_string_of(refno, key)
-            && let Some(v) = parse_dir_vec3(&raw)
+            && let Some(v) = if key.eq_ignore_ascii_case("ORI") {
+                parse_cardinal_or_pdms_z_dir(&raw)
+            } else {
+                parse_dir_vec3(&raw)
+            }
         {
             let h = v[0].hypot(v[1]);
             if h > 1.0e-4 {
@@ -2398,9 +2933,13 @@ fn resolve_cabinet_front_xy(
     dir_attrs: &[&str],
     attrs: &dyn ElementAttributes,
 ) -> [f32; 2] {
-    for key in dir_attrs {
+    for &key in dir_attrs {
         if let Some(raw) = attrs.attr_string_of(refno, key)
-            && let Some(v) = parse_dir_vec3(&raw)
+            && let Some(v) = if key.eq_ignore_ascii_case("ORI") {
+                parse_cardinal_or_pdms_z_dir(&raw)
+            } else {
+                parse_dir_vec3(&raw)
+            }
         {
             let h = v[0].hypot(v[1]);
             if h > 1.0e-4 {
@@ -2447,22 +2986,145 @@ fn normalize_dir3(v: [f32; 3]) -> Option<[f32; 3]> {
     Some([v[0] / len, v[1] / len, v[2] / len])
 }
 
-/// 解析方向字符串：支持 PDMS 轴向词（`U`/`D`/`E`/`W`/`N`/`S`/`+Z` 等）与三维向量。
-fn parse_dir_vec3(raw: &str) -> Option<[f32; 3]> {
-    let upper = raw.trim().to_ascii_uppercase();
-    match upper.as_str() {
-        "U" | "UP" | "+Z" | "Z" => return Some([0.0, 0.0, 1.0]),
-        "D" | "DOWN" | "-Z" => return Some([0.0, 0.0, -1.0]),
-        "E" | "EAST" | "+X" | "X" => return Some([1.0, 0.0, 0.0]),
-        "W" | "WEST" | "-X" => return Some([-1.0, 0.0, 0.0]),
-        "N" | "NORTH" | "+Y" | "Y" => return Some([0.0, 1.0, 0.0]),
-        "S" | "SOUTH" | "-Y" => return Some([0.0, -1.0, 0.0]),
-        _ => {}
+/// 检查大写文本中是否含非字母数字边界的编码（如 `H2` 命中 `ZD_FLUID=H2`/`H2-HYDROGEN`，而不误命中 `H2O`）。
+pub(crate) fn has_token_code(text_upper: &str, code_upper: &str) -> bool {
+    let bytes = text_upper.as_bytes();
+    let code_bytes = code_upper.as_bytes();
+    if code_bytes.is_empty() || bytes.len() < code_bytes.len() {
+        return false;
+    }
+    for start in 0..=bytes.len() - code_bytes.len() {
+        if &bytes[start..start + code_bytes.len()] != code_bytes {
+            continue;
+        }
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let end = start + code_bytes.len();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// 检查大写文本中是否含非英文字母边界的编码（如 `KD` 命中 `-KD-` / `KD01` 而不误命中 `NOKD`）。
+fn has_delimited_code(text_upper: &str, code_upper: &str) -> bool {
+    let bytes = text_upper.as_bytes();
+    let code_bytes = code_upper.as_bytes();
+    if code_bytes.is_empty() || bytes.len() < code_bytes.len() {
+        return false;
+    }
+    for start in 0..=bytes.len() - code_bytes.len() {
+        if &bytes[start..start + code_bytes.len()] != code_bytes {
+            continue;
+        }
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphabetic();
+        let end = start + code_bytes.len();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphabetic();
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// 从 `KEY=VALUE;KEY2=VALUE2` 格式字符串中提取指定键的值（大小写不敏感）。
+pub(crate) fn extract_kv_tag<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
+    for seg in raw.split([';', ',', '\n', '\r']) {
+        for tok in seg.split_whitespace() {
+            if let Some((k, v)) = tok.split_once('=')
+                && k.trim().eq_ignore_ascii_case(key)
+            {
+                let cleaned = v.trim().trim_matches(&['\'', '"'][..]);
+                if !cleaned.is_empty() {
+                    return Some(cleaned);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_cardinal_word(token: &str) -> Option<[f32; 3]> {
+    match token.trim().to_ascii_uppercase().as_str() {
+        "U" | "UP" | "+Z" | "Z" => Some([0.0, 0.0, 1.0]),
+        "D" | "DOWN" | "-Z" => Some([0.0, 0.0, -1.0]),
+        "E" | "EAST" | "+X" | "X" => Some([1.0, 0.0, 0.0]),
+        "W" | "WEST" | "-X" => Some([-1.0, 0.0, 0.0]),
+        "N" | "NORTH" | "+Y" | "Y" => Some([0.0, 1.0, 0.0]),
+        "S" | "SOUTH" | "-Y" => Some([0.0, -1.0, 0.0]),
+        _ => None,
+    }
+}
+
+/// 仅从 PDMS 轴向词、`DIR=<轴向>` 或复合朝向串（如 `Y IS E AND Z IS N WRT /*`）解析方向，
+/// 绝不把 Dabacon 三元欧拉角 `ORI`（`rx,ry,rz`）误当笛卡尔向量。
+pub(crate) fn parse_cardinal_or_pdms_z_dir(raw: &str) -> Option<[f32; 3]> {
+    let trimmed = raw.trim();
+    if let Some(dir) = parse_cardinal_word(trimmed) {
+        return Some(dir);
+    }
+    if let Some(kv) = extract_kv_tag(trimmed, "DIR")
+        && let Some(dir) = parse_cardinal_word(kv)
+    {
+        return Some(dir);
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if let Some(idx) = upper.find("Z IS ") {
+        let rest = upper[idx + 5..].trim_start();
+        let token = rest.split_whitespace().next()?;
+        return parse_cardinal_word(token);
+    }
+    None
+}
+
+/// 解析方向字符串：支持 PDMS 轴向词（`U`/`D`/`E`/`W`/`N`/`S`/`+Z` 等）、`Z IS <dir>` 与显式三维向量。
+pub(crate) fn parse_dir_vec3(raw: &str) -> Option<[f32; 3]> {
+    if let Some(dir) = parse_cardinal_or_pdms_z_dir(raw) {
+        return Some(dir);
     }
     parse_point_vec3(raw).and_then(normalize_dir3)
 }
 
-/// 解析物项安装空间方向：优先 `P1`/`P2` 坐标差 `P1→P2`，其次 `dir_attrs`，缺省回退 `default_dir`。
+fn ori_rot_mat(ori_deg: [f32; 3]) -> glam::DMat3 {
+    glam::DMat3::from_rotation_z((ori_deg[2] as f64).to_radians())
+        * glam::DMat3::from_rotation_y((ori_deg[1] as f64).to_radians())
+        * glam::DMat3::from_rotation_x((ori_deg[0] as f64).to_radians())
+}
+
+fn resolve_world_ori_dir(
+    refno: RefU64,
+    local_dir: [f32; 3],
+    attrs: &dyn ElementAttributes,
+) -> Option<[f32; 3]> {
+    let mut chain: Vec<glam::DMat3> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cur = Some(refno);
+    let mut saw_euler = false;
+    while let Some(r) = cur {
+        if r.0 == 0 || !seen.insert(r) || chain.len() >= 64 {
+            break;
+        }
+        if let Some(raw) = attrs.attr_string_of(r, "ORI")
+            && let Some(ang) = parse_point_vec3(&raw)
+        {
+            saw_euler = true;
+            chain.push(ori_rot_mat(ang));
+        }
+        cur = attrs.owner_of(r);
+    }
+    if !saw_euler {
+        return None;
+    }
+    let mut rot = glam::DMat3::IDENTITY;
+    for r in chain.iter().rev() {
+        rot *= *r;
+    }
+    let v = rot * glam::DVec3::new(local_dir[0] as f64, local_dir[1] as f64, local_dir[2] as f64);
+    normalize_dir3([v.x as f32, v.y as f32, v.z as f32])
+}
+
+/// 解析物项安装空间方向：优先 `P1`/`P2` 坐标差 `P1→P2`，其次 `dir_attrs`（区分 PDMS 文本与 Dabacon 欧拉 `ORI`），缺省回退 `default_dir`。
 fn resolve_item_direction(
     item: &Item,
     dir_attrs: &[&str],
@@ -2482,12 +3144,34 @@ fn resolve_item_direction(
     {
         return dir;
     }
-    for key in dir_attrs {
+    let mut wants_ori = false;
+    for &key in dir_attrs {
+        if key.eq_ignore_ascii_case("ORI") {
+            wants_ori = true;
+            if let Some(raw) = attrs.attr_string_of(item.refno, key)
+                && let Some(dir) = parse_cardinal_or_pdms_z_dir(&raw)
+            {
+                return dir;
+            }
+            continue;
+        }
+        if key.eq_ignore_ascii_case("SPSP") || key.eq_ignore_ascii_case(":MDSComment") {
+            if let Some(raw) = attrs.attr_string_of(item.refno, key)
+                && let Some(dir_val) = extract_kv_tag(&raw, "DIR")
+                && let Some(dir) = parse_dir_vec3(dir_val)
+            {
+                return dir;
+            }
+            continue;
+        }
         if let Some(raw) = attrs.attr_string_of(item.refno, key)
             && let Some(dir) = parse_dir_vec3(&raw)
         {
             return dir;
         }
+    }
+    if wants_ori && let Some(dir) = resolve_world_ori_dir(item.refno, default_dir, attrs) {
+        return dir;
     }
     normalize_dir3(default_dir).unwrap_or([0.0, 0.0, 1.0])
 }
@@ -2536,7 +3220,7 @@ fn build_probe(aabb: &Aabb, mode: MeasureMode, probe_r: f32, dir: Option<[f32; 3
         MeasureMode::VerticalAbove { search_mm }
         | MeasureMode::VerticalBottomToAboveBottom { search_mm } => Aabb::new(
             Point::new(aabb.mins.x, aabb.mins.y, aabb.maxs.z - 1.0e-3),
-            Point::new(aabb.maxs.x, aabb.maxs.y, aabb.maxs.z + search_mm),
+            Point::new(aabb.maxs.x, aabb.maxs.y, aabb.maxs.z + search_mm.max(probe_r)),
         ),
         MeasureMode::VerticalBelow { search_mm } => Aabb::new(
             Point::new(
@@ -2700,42 +3384,298 @@ fn attr_string_with_bran_fallback(
     None
 }
 
-/// 仪控仪表本体判定（#202）：`INSTHB` 结尾 `SITE` 下 `INST`，或 `ZONE` 名含 `INST` 下 `INST`/`EQUI/EQUIP`。
-fn is_instrument_device(item: &Item, attrs: &dyn ElementAttributes) -> bool {
+/// 仪控/电气 `SITE` 与 `ZONE` 命名识别配置（`rule_check.toml` 的 `[scope_naming]` 段，#425）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeNamingConfig {
+    /// 仪控专业 `SITE` 名称包含关键字（大小写不敏感，缺省兼容 `*INSTHB`、`*INST*`、`仪控*`）。
+    #[serde(default = "default_instrument_site_keywords")]
+    pub instrument_site_keywords: Vec<String>,
+    /// 仪表管线 `ZONE` 名称包含关键字（大小写不敏感，缺省兼容 `*ITUB`、`*-ITUB-*`、`*-YK-TUBE`）。
+    #[serde(default = "default_instrument_tubing_zone_keywords")]
+    pub instrument_tubing_zone_keywords: Vec<String>,
+    /// 仪控设备 `ZONE` 名称包含关键字（大小写不敏感，缺省兼容 `INST`、`仪表`、`NPIC-EM`、`传感器`、`温度计`）。
+    #[serde(default = "default_instrument_device_zone_keywords")]
+    pub instrument_device_zone_keywords: Vec<String>,
+    /// 电气专业 `SITE` 名称包含关键字（大小写不敏感，缺省兼容 `ELECHB`、`ELEC`、`电气`）。
+    #[serde(default = "default_electrical_site_keywords")]
+    pub electrical_site_keywords: Vec<String>,
+    /// 小三箱/转接盒 `ZONE` 名称包含关键字（大小写不敏感，缺省兼容 `YK`、`转接盒`、`JBOX`）。
+    #[serde(default = "default_small_box_zone_keywords")]
+    pub small_box_zone_keywords: Vec<String>,
+}
+
+fn default_instrument_site_keywords() -> Vec<String> {
+    vec!["INSTHB".into(), "INST".into(), "仪控".into()]
+}
+fn default_instrument_tubing_zone_keywords() -> Vec<String> {
+    vec!["ITUB".into(), "YK-TUBE".into()]
+}
+fn default_instrument_device_zone_keywords() -> Vec<String> {
+    vec![
+        "INST".into(),
+        "仪表".into(),
+        "NPIC-EM".into(),
+        "传感器".into(),
+        "温度计".into(),
+    ]
+}
+fn default_electrical_site_keywords() -> Vec<String> {
+    vec!["ELECHB".into(), "ELEC".into(), "电气".into()]
+}
+fn default_small_box_zone_keywords() -> Vec<String> {
+    vec!["YK".into(), "转接盒".into(), "JBOX".into()]
+}
+
+impl Default for ScopeNamingConfig {
+    fn default() -> Self {
+        Self {
+            instrument_site_keywords: default_instrument_site_keywords(),
+            instrument_tubing_zone_keywords: default_instrument_tubing_zone_keywords(),
+            instrument_device_zone_keywords: default_instrument_device_zone_keywords(),
+            electrical_site_keywords: default_electrical_site_keywords(),
+            small_box_zone_keywords: default_small_box_zone_keywords(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ScopeNamingFileWrapper {
+    #[serde(default)]
+    scope_naming: Option<ScopeNamingConfig>,
+}
+
+pub fn load_scope_naming_config_from_path(
+    path: &std::path::Path,
+    require_exists: bool,
+) -> (ScopeNamingConfig, Option<String>) {
+    if !path.is_file() {
+        if require_exists {
+            return (
+                ScopeNamingConfig::default(),
+                Some(format!(
+                    "规则配置文件 {} 不存在，已退回缺省区域命名识别配置",
+                    path.display()
+                )),
+            );
+        }
+        return (ScopeNamingConfig::default(), None);
+    }
+    let built = config::Config::builder()
+        .add_source(config::File::from(path).format(config::FileFormat::Toml))
+        .build()
+        .and_then(|c| c.try_deserialize::<ScopeNamingFileWrapper>());
+    match built {
+        Ok(file) => (file.scope_naming.unwrap_or_default(), None),
+        Err(err) => (
+            ScopeNamingConfig::default(),
+            Some(format!(
+                "规则配置文件 {} 解析失败，已退回缺省区域命名识别配置: {err}",
+                path.display()
+            )),
+        ),
+    }
+}
+
+pub(crate) fn resolve_rule_check_config_path_from(
+    explicit_env: Option<&std::ffi::OsStr>,
+    db_option_file: Option<&std::ffi::OsStr>,
+    cwd: &std::path::Path,
+) -> (std::path::PathBuf, bool) {
+    if let Some(exp) = explicit_env.filter(|v| !v.is_empty()) {
+        return (std::path::PathBuf::from(exp), true);
+    }
+    let mut candidates = Vec::new();
+    if let Some(dir) = db_option_file
+        .filter(|v| !v.is_empty())
+        .and_then(|raw| std::path::Path::new(raw).parent())
+        .filter(|dir| !dir.as_os_str().is_empty())
+    {
+        candidates.push(dir.join("rule_check.toml"));
+    }
+    candidates.push(cwd.join("rule_check.toml"));
+    candidates.push(cwd.join("resource").join("rule_check.toml"));
+    let chosen = candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| cwd.join("rule_check.toml"));
+    (chosen, false)
+}
+
+pub(crate) fn resolve_rule_check_config_path() -> (std::path::PathBuf, bool) {
+    let explicit = std::env::var_os(room_rules::RULE_CHECK_CONFIG_ENV);
+    let db_option = std::env::var_os("DB_OPTION_FILE");
+    resolve_rule_check_config_path_from(
+        explicit.as_deref(),
+        db_option.as_deref(),
+        std::path::Path::new("."),
+    )
+}
+
+pub fn load_scope_naming_config_with_warning() -> (ScopeNamingConfig, Option<String>) {
+    let (path, explicit) = resolve_rule_check_config_path();
+    let mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+    static CACHE: std::sync::OnceLock<
+        std::sync::RwLock<
+            Option<(
+                std::path::PathBuf,
+                Option<std::time::SystemTime>,
+                ScopeNamingConfig,
+                Option<String>,
+            )>,
+        >,
+    > = std::sync::OnceLock::new();
+    let lock = CACHE.get_or_init(|| std::sync::RwLock::new(None));
+    if let Ok(guard) = lock.read()
+        && let Some((cached_path, cached_mtime, cached_cfg, cached_warn)) = guard.as_ref()
+        && *cached_path == path
+        && *cached_mtime == mtime
+    {
+        return (cached_cfg.clone(), cached_warn.clone());
+    }
+    let (cfg, warn) = load_scope_naming_config_from_path(&path, explicit);
+    if let Ok(mut guard) = lock.write() {
+        *guard = Some((path, mtime, cfg.clone(), warn.clone()));
+    }
+    (cfg, warn)
+}
+
+pub fn current_scope_naming_config() -> ScopeNamingConfig {
+    static FAST_CACHE: std::sync::OnceLock<
+        std::sync::RwLock<Option<(std::time::Instant, ScopeNamingConfig)>>,
+    > = std::sync::OnceLock::new();
+    let lock = FAST_CACHE.get_or_init(|| std::sync::RwLock::new(None));
+    if let Ok(guard) = lock.read()
+        && let Some((checked_at, cfg)) = guard.as_ref()
+        && checked_at.elapsed() < std::time::Duration::from_secs(2)
+    {
+        return cfg.clone();
+    }
+    let (cfg, _) = load_scope_naming_config_with_warning();
+    if let Ok(mut guard) = lock.write() {
+        *guard = Some((std::time::Instant::now(), cfg.clone()));
+    }
+    cfg
+}
+
+fn name_matches_any_keyword(name: &str, keywords: &[String]) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    keywords.iter().any(|kw| {
+        let kw_trim = kw.trim();
+        !kw_trim.is_empty() && upper.contains(&kw_trim.to_ascii_uppercase())
+    })
+}
+
+/// 仪控仪表本体判定（#202 / #425）：仪控 `SITE` 下 `INST`，或仪控设备 `ZONE` 下 `INST`/`EQUI/EQUIP`。
+fn is_instrument_device_with_config(
+    item: &Item,
+    attrs: &dyn ElementAttributes,
+    cfg: &ScopeNamingConfig,
+) -> bool {
     let bran = bran_of(item, attrs);
-    let zone_has_inst = ancestor_name_with_bran_fallback(item.refno, bran, "ZONE", attrs)
-        .is_some_and(|(_, name)| name.trim().to_ascii_uppercase().contains("INST"));
+    let site_opt = ancestor_name_with_bran_fallback(item.refno, bran, "SITE", attrs);
+    let site_is_inst = site_opt
+        .as_ref()
+        .is_some_and(|(_, sname)| name_matches_any_keyword(sname, &cfg.instrument_site_keywords));
+    let zone_opt = ancestor_name_with_bran_fallback(item.refno, bran, "ZONE", attrs);
+    let zone_has_ascii_inst = zone_opt
+        .as_ref()
+        .is_some_and(|(_, zname)| zname.trim().to_ascii_uppercase().contains("INST"));
+    let zone_matches_inst = zone_opt.as_ref().is_some_and(|(_, zname)| {
+        name_matches_any_keyword(zname, &cfg.instrument_device_zone_keywords)
+    });
     if item.noun == "INST" {
-        let site_ends_insthb = ancestor_name_with_bran_fallback(item.refno, bran, "SITE", attrs)
-            .is_some_and(|(_, name)| name.trim().to_ascii_uppercase().ends_with("INSTHB"));
-        site_ends_insthb || zone_has_inst
+        site_is_inst || zone_matches_inst
     } else if EQUI_NOUNS.contains(&item.noun.as_str()) {
-        zone_has_inst
+        zone_has_ascii_inst || (zone_matches_inst && (site_opt.is_none() || site_is_inst))
     } else {
         false
     }
 }
 
-/// 仪表管 `ITUB` 判定（#204/#205/#207–#210/#212/#221）：
-/// `INSTHB` 结尾 `SITE` 下以 `ITUB` 结尾的 `ZONE`（无 `SITE` 信息时按 `ZONE` 以 `ITUB` 结尾判定）。
-fn is_instrument_tubing(item: &Item, attrs: &dyn ElementAttributes) -> bool {
-    let bran = bran_of(item, attrs);
-    let Some((_, zone_name)) = ancestor_name_with_bran_fallback(item.refno, bran, "ZONE", attrs)
-    else {
+/// 仪控#20（#220 / #425）：仪表或小三箱检修空间受检对象判定，供 `attr_rules` 共用。
+pub(crate) fn is_inst_or_small_box_item(
+    refno: RefU64,
+    noun: &str,
+    attrs: &dyn ElementAttributes,
+    cfg: &ScopeNamingConfig,
+) -> bool {
+    let site_opt = attrs.ancestor_of_noun(refno, "SITE");
+    let zone_opt = attrs.ancestor_of_noun(refno, "ZONE");
+    let site_is_inst = site_opt
+        .as_ref()
+        .is_some_and(|(_, sname)| name_matches_any_keyword(sname, &cfg.instrument_site_keywords));
+    let site_is_elec = site_opt
+        .as_ref()
+        .is_some_and(|(_, sname)| name_matches_any_keyword(sname, &cfg.electrical_site_keywords));
+    let zone_has_ascii_inst = zone_opt
+        .as_ref()
+        .is_some_and(|(_, zname)| zname.trim().to_ascii_uppercase().contains("INST"));
+    let zone_matches_inst = zone_opt.as_ref().is_some_and(|(_, zname)| {
+        name_matches_any_keyword(zname, &cfg.instrument_device_zone_keywords)
+    });
+    if noun == "INST" {
+        site_is_inst || zone_matches_inst
+    } else if EQUI_NOUNS.contains(&noun) {
+        let inst_equi =
+            zone_has_ascii_inst || (zone_matches_inst && (site_opt.is_none() || site_is_inst));
+        let small_box = (site_is_elec || site_is_inst)
+            && zone_opt.as_ref().is_some_and(|(_, zname)| {
+                name_matches_any_keyword(zname, &cfg.small_box_zone_keywords)
+            });
+        inst_equi || small_box
+    } else {
+        false
+    }
+}
+
+/// 仪表管 `ITUB` 判定（#204/#205/#207–#210/#212/#221 / #425）：
+/// 按 `ScopeNamingConfig` 匹配仪表管 `ZONE`（缺省含 `ITUB` / `YK-TUBE`）且所属 `SITE`（若有）匹配仪控站点。
+fn is_instrument_tubing_with_config(
+    item: &Item,
+    attrs: &dyn ElementAttributes,
+    cfg: &ScopeNamingConfig,
+) -> bool {
+    is_instrument_tubing_refno_with_config(item.refno, bran_of(item, attrs), attrs, cfg)
+}
+
+/// BRAN 是否在仪表管线区里（口径同 [`is_instrument_tubing_with_config`]）。BRAN 拓扑规则里仪表管专用的几条按它
+/// 圈定适用范围（[`bran_rules::BranScope`]）。
+pub fn is_instrument_tubing_bran(bran: RefU64, attrs: &dyn ElementAttributes) -> bool {
+    let cfg = current_scope_naming_config();
+    is_instrument_tubing_refno_with_config(bran, Some(bran), attrs, &cfg)
+}
+
+pub fn is_instrument_tubing_refno_with_config(
+    refno: RefU64,
+    bran: Option<RefU64>,
+    attrs: &dyn ElementAttributes,
+    cfg: &ScopeNamingConfig,
+) -> bool {
+    let Some((_, zone_name)) = ancestor_name_with_bran_fallback(refno, bran, "ZONE", attrs) else {
         return false;
     };
-    if !zone_name.trim().to_ascii_uppercase().ends_with("ITUB") {
+    if !name_matches_any_keyword(&zone_name, &cfg.instrument_tubing_zone_keywords) {
         return false;
     }
-    match ancestor_name_with_bran_fallback(item.refno, bran, "SITE", attrs) {
-        Some((_, site_name)) => site_name.trim().to_ascii_uppercase().ends_with("INSTHB"),
+    match ancestor_name_with_bran_fallback(refno, bran, "SITE", attrs) {
+        Some((_, site_name)) => {
+            name_matches_any_keyword(&site_name, &cfg.instrument_site_keywords)
+        }
         None => true,
     }
 }
 
 /// 高能管道判定（#202/#205）：非仪表管，`DN > 25 mm` 且（`press > 2 MPa` 或 `TEMP > 100℃`）。
-fn is_high_energy_pipe(item: &Item, attrs: &dyn ElementAttributes) -> bool {
-    if is_instrument_tubing(item, attrs) {
+fn is_high_energy_pipe_with_config(
+    item: &Item,
+    attrs: &dyn ElementAttributes,
+    cfg: &ScopeNamingConfig,
+) -> bool {
+    if is_instrument_tubing_with_config(item, attrs, cfg) {
         return false;
     }
     let bran = bran_of(item, attrs);
@@ -2847,37 +3787,99 @@ fn is_wall_penetrating(
     crosses_thin && overlaps_long && overlaps_z
 }
 
-fn is_liquid_root_valve(item: &Item, attrs: &dyn ElementAttributes) -> bool {
-    let has_tag = YKSX_ATTR_KEYS.iter().any(|k| {
-        attrs
-            .attr_string_of(item.refno, k)
-            .is_some_and(|v| !v.trim().is_empty())
-    });
-    if !has_tag {
-        return false;
+/// 解析仪控位号标记（优先 `:YKSX`/`YKSX`，其次 `SPSP`/`:MDSComment` 中的 `YKSX=` 键值）。
+pub(crate) fn resolve_yksx_tag(
+    refno: RefU64,
+    bran: Option<RefU64>,
+    attrs: &dyn ElementAttributes,
+) -> Option<String> {
+    for &key in YKSX_ATTR_KEYS {
+        if let Some(v) = attrs.attr_string_of(refno, key)
+            && !v.trim().is_empty()
+        {
+            return Some(v.trim().to_string());
+        }
     }
-    let bran = bran_of(item, attrs);
-    let Some(fluid) = attr_string_with_bran_fallback(
-        item.refno,
-        bran,
-        &[":ZD_FLUID", "ZD_FLUID", "FLUID"],
-        attrs,
-    ) else {
-        return false;
-    };
+    for owner in std::iter::once(refno).chain(bran) {
+        for key in ["SPSP", ":MDSComment"] {
+            if let Some(raw) = attrs.attr_string_of(owner, key)
+                && let Some(val) = extract_kv_tag(&raw, "YKSX")
+            {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 解析管线流体介质（优先 `:ZD_FLUID`/`ZD_FLUID`/`FLUID`，其次 `SPSP`/`DESC`/`:MDSComment` 中 `ZD_FLUID=`，再回退 `BRAN`/`PIPE` 的 `FUNC`/`DUTY`）。
+pub(crate) fn resolve_fluid_medium(
+    refno: RefU64,
+    bran: Option<RefU64>,
+    attrs: &dyn ElementAttributes,
+) -> Option<String> {
+    let pipe = ancestor_name_with_bran_fallback(refno, bran, "PIPE", attrs).map(|(r, _)| r);
+    let chain: Vec<RefU64> = std::iter::once(refno)
+        .chain(bran)
+        .chain(pipe)
+        .collect();
+    for &r in &chain {
+        for key in [":ZD_FLUID", "ZD_FLUID", "FLUID"] {
+            if let Some(v) = attrs.attr_string_of(r, key)
+                && !v.trim().is_empty()
+            {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    for &r in &chain {
+        for key in ["SPSP", "DESC", ":MDSComment"] {
+            if let Some(raw) = attrs.attr_string_of(r, key)
+                && let Some(val) = extract_kv_tag(&raw, "ZD_FLUID")
+            {
+                return Some(val.to_string());
+            }
+        }
+    }
+    for r_opt in [bran, pipe] {
+        if let Some(r) = r_opt {
+            for key in ["FUNC", "DUTY"] {
+                if let Some(v) = attrs.attr_string_of(r, key)
+                    && !v.trim().is_empty()
+                {
+                    return Some(v.trim().to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_gas_fluid_str(fluid: &str) -> bool {
     let u = fluid.to_ascii_uppercase();
-    // 气体/蒸汽介质排除；水/油/冷凝液/液体类介质命中
-    if u.contains("GAS")
+    u.contains("GAS")
         || u.contains("AIR")
         || u.contains("STEAM")
-        || u.contains("H2")
-        || u.contains("N2")
+        || has_token_code(&u, "H2")
+        || has_token_code(&u, "N2")
         || fluid.contains('气')
         || fluid.contains('汽')
-    {
+}
+
+fn is_liquid_root_valve(item: &Item, attrs: &dyn ElementAttributes) -> bool {
+    let bran = bran_of(item, attrs);
+    if resolve_yksx_tag(item.refno, bran, attrs).is_none() {
         return false;
     }
+    let Some(fluid) = resolve_fluid_medium(item.refno, bran, attrs) else {
+        return false;
+    };
+    if is_gas_fluid_str(&fluid) {
+        return false;
+    }
+    let u = fluid.to_ascii_uppercase();
     u.contains("WATER")
+        || has_token_code(&u, "H2O")
         || u.contains("LIQ")
         || u.contains("OIL")
         || u.contains("COND")
@@ -2901,31 +3903,14 @@ fn is_elec_or_inst_cabinet_zone(item: &Item, attrs: &dyn ElementAttributes) -> b
 }
 
 fn is_gas_root_valve(item: &Item, attrs: &dyn ElementAttributes) -> bool {
-    let has_tag = YKSX_ATTR_KEYS.iter().any(|k| {
-        attrs
-            .attr_string_of(item.refno, k)
-            .is_some_and(|v| !v.trim().is_empty())
-    });
-    if !has_tag {
+    let bran = bran_of(item, attrs);
+    if resolve_yksx_tag(item.refno, bran, attrs).is_none() {
         return false;
     }
-    let bran = bran_of(item, attrs);
-    let Some(fluid) = attr_string_with_bran_fallback(
-        item.refno,
-        bran,
-        &[":ZD_FLUID", "ZD_FLUID", "FLUID"],
-        attrs,
-    ) else {
+    let Some(fluid) = resolve_fluid_medium(item.refno, bran, attrs) else {
         return false;
     };
-    let u = fluid.to_ascii_uppercase();
-    u.contains("GAS")
-        || u.contains("AIR")
-        || u.contains("STEAM")
-        || u.contains("H2")
-        || u.contains("N2")
-        || fluid.contains('气')
-        || fluid.contains('汽')
+    is_gas_fluid_str(&fluid)
 }
 
 /// 桥架电压/类型等级识别（电气#3 MV/LV 或 BXT 二位 W/X；电气#4 C/M 或 BXT 二位 Y/Z）。
@@ -3004,6 +3989,85 @@ fn is_wall_mounted_case_box(item: &Item, attrs: &dyn ElementAttributes) -> bool 
     .join(" ")
     .to_ascii_uppercase();
     ["CR", "AR", "BE"].iter().any(|code| text.contains(code))
+}
+
+/// 同属主（PIPE / HVAC）下两根不同 BRAN 在分支件接头处相碰免报的分支件类型与最大贴合距（#412）。
+const JUNCTION_BRANCH_FITTING_NOUNS: &[&str] = &["BRCO", "TEE", "OLET", "THRE", "CROS"];
+const JUNCTION_TOUCH_MAX_MM: f32 = 1.0;
+
+fn is_junction_branch_fitting(noun: &str) -> bool {
+    JUNCTION_BRANCH_FITTING_NOUNS
+        .iter()
+        .any(|n| n.eq_ignore_ascii_case(noun))
+}
+
+fn bran_route_owner(
+    bran: RefU64,
+    attrs: &dyn ElementAttributes,
+    cache: &mut HashMap<RefU64, Option<RefU64>>,
+) -> Option<RefU64> {
+    *cache.entry(bran).or_insert_with(|| {
+        attrs
+            .ancestor_of_noun(bran, "PIPE")
+            .or_else(|| attrs.ancestor_of_noun(bran, "HVAC"))
+            .map(|(r, _)| r)
+    })
+}
+
+fn is_same_owner_branch_fitting_pair(
+    source_noun: &str,
+    source_bran: Option<RefU64>,
+    target_noun: &str,
+    target_bran: Option<RefU64>,
+    attrs: &dyn ElementAttributes,
+    owner_cache: &mut HashMap<RefU64, Option<RefU64>>,
+) -> bool {
+    if !is_junction_branch_fitting(source_noun) && !is_junction_branch_fitting(target_noun) {
+        return false;
+    }
+    let (Some(sb), Some(tb)) = (source_bran, target_bran) else {
+        return false;
+    };
+    if sb == tb {
+        return false;
+    }
+    let Some(so) = bran_route_owner(sb, attrs, owner_cache) else {
+        return false;
+    };
+    Some(so) == bran_route_owner(tb, attrs, owner_cache)
+}
+
+/// 一根 BRAN 的 `HREF` / `TREF` 原文，按 BRAN 缓存：同一根管的成员会反复问到它。
+fn bran_links<'c>(
+    bran: RefU64,
+    attrs: &dyn ElementAttributes,
+    cache: &'c mut HashMap<RefU64, [Option<String>; 2]>,
+) -> &'c [Option<String>; 2] {
+    cache
+        .entry(bran)
+        .or_insert_with(|| [attrs.attr_string_of(bran, "HREF"), attrs.attr_string_of(bran, "TREF")])
+}
+
+/// 两物项所属 BRAN 头尾相连：一侧 BRAN 的 `HREF` / `TREF` 指向另一侧物项或它的 BRAN（支管接主管、
+/// 管接管）。接口处两件贴合是连接而不是净距不足（#174 S2 族「HREF 相连件」排除项）。
+fn brans_linked(
+    source_refno: RefU64,
+    source_bran: Option<RefU64>,
+    target_refno: RefU64,
+    target_bran: Option<RefU64>,
+    attrs: &dyn ElementAttributes,
+    cache: &mut HashMap<RefU64, [Option<String>; 2]>,
+) -> bool {
+    let mut links_to = |bran: Option<RefU64>, other: RefU64, other_bran: Option<RefU64>| {
+        bran.is_some_and(|bran| {
+            bran_links(bran, attrs, cache)
+                .iter()
+                .flatten()
+                .any(|raw| refno_matches_attr_link(raw, other, other_bran))
+        })
+    };
+    links_to(source_bran, target_refno, target_bran)
+        || links_to(target_bran, source_refno, source_bran)
 }
 
 fn refno_matches_attr_link(raw: &str, target: RefU64, target_bran: Option<RefU64>) -> bool {
@@ -3277,6 +4341,7 @@ fn matches_name_predicate(
     item: &Item,
     predicate: NamePredicate,
     attrs: &dyn ElementAttributes,
+    cfg: &ScopeNamingConfig,
 ) -> bool {
     let refno = item.refno;
     match predicate {
@@ -3292,9 +4357,14 @@ fn matches_name_predicate(
                 return true;
             }
             let upper = needle.to_ascii_uppercase();
-            attrs
-                .name_of(refno)
-                .is_some_and(|n| n.to_ascii_uppercase().contains(&upper))
+            attrs.name_of(refno).is_some_and(|n| {
+                let nu = n.to_ascii_uppercase();
+                if upper.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                    has_delimited_code(&nu, &upper)
+                } else {
+                    nu.contains(&upper)
+                }
+            })
         }
         NamePredicate::NameOrSpecContains(needle) => {
             let upper = needle.to_ascii_uppercase();
@@ -3330,11 +4400,19 @@ fn matches_name_predicate(
         }),
         NamePredicate::AttrContains { keys, needle } => {
             let upper = needle.to_ascii_uppercase();
-            keys.iter().any(|key| {
+            let direct = keys.iter().any(|key| {
                 attrs
                     .attr_string_of(refno, key)
                     .is_some_and(|v| v.to_ascii_uppercase().contains(&upper))
-            })
+            });
+            if direct {
+                return true;
+            }
+            if *keys == *YKSX_ATTR_KEYS {
+                return resolve_yksx_tag(refno, bran_of(item, attrs), attrs)
+                    .is_some_and(|v| v.to_ascii_uppercase().contains(&upper));
+            }
+            false
         }
         NamePredicate::NameEndsWithAny(suffixes) => attrs.name_of(refno).is_some_and(|n| {
             let upper = n.trim().to_ascii_uppercase();
@@ -3345,10 +4423,10 @@ fn matches_name_predicate(
         NamePredicate::ExcludeSpecValues(excluded) => {
             !excluded.contains(&attrs.spec_value_of(refno))
         }
-        NamePredicate::InstrumentDevice => is_instrument_device(item, attrs),
-        NamePredicate::InstrumentTubing => is_instrument_tubing(item, attrs),
-        NamePredicate::NonInstrumentTubing => !is_instrument_tubing(item, attrs),
-        NamePredicate::HighEnergyPipe => is_high_energy_pipe(item, attrs),
+        NamePredicate::InstrumentDevice => is_instrument_device_with_config(item, attrs, cfg),
+        NamePredicate::InstrumentTubing => is_instrument_tubing_with_config(item, attrs, cfg),
+        NamePredicate::NonInstrumentTubing => !is_instrument_tubing_with_config(item, attrs, cfg),
+        NamePredicate::HighEnergyPipe => is_high_energy_pipe_with_config(item, attrs, cfg),
         NamePredicate::LiquidRootValve => is_liquid_root_valve(item, attrs),
         NamePredicate::ElecOrInstCabinetZone => is_elec_or_inst_cabinet_zone(item, attrs),
         NamePredicate::WallMountedCaseBox => is_wall_mounted_case_box(item, attrs),
@@ -3361,6 +4439,14 @@ fn matches_name_predicate(
         }
         NamePredicate::UnderPathSite => is_under_path_site(item, attrs),
         NamePredicate::EmbeddedPlate => is_embedded_plate(item, attrs),
+        NamePredicate::PipeFlange => {
+            ancestor_name_with_bran_fallback(item.refno, bran_of(item, attrs), "HVAC", attrs)
+                .is_none()
+        }
+        NamePredicate::HvacFlange => {
+            ancestor_name_with_bran_fallback(item.refno, bran_of(item, attrs), "PIPE", attrs)
+                .is_none()
+        }
     }
 }
 
@@ -3379,21 +4465,69 @@ pub fn parse_insulation_mm(raw: &str) -> Option<f32> {
     (v.is_finite() && v > 0.0).then_some(v)
 }
 
-/// 物项的有效隔热层厚度（mm）：先读物项自身 `INSU`，缺省回退至所属 `BRAN` 的 `INSU`。
+/// 物项或 `BRAN` 的有效隔热层径向厚度（mm，#426）：
+/// 1. 优先读物项自身或所属 `BRAN` 的直读 `INSU` 属性；
+/// 2. 直读为空或 0 时，若自身或所属 `BRAN` 带有非空 `ISPE`，按 `TEMP` 与管径（`PBOR`/`HBOR`）经 `ISPE` 选型树解析径向保温厚度。
+pub fn resolve_effective_insulation_mm(
+    refno: RefU64,
+    bran_hint: Option<RefU64>,
+    attrs: &dyn ElementAttributes,
+) -> f32 {
+    if let Some(raw) = attrs.attr_string_of(refno, "INSU")
+        && let Some(mm) = parse_insulation_mm(&raw)
+    {
+        return mm;
+    }
+    let bran = bran_hint.or_else(|| attrs.branch_root_of(refno));
+    if let Some(b) = bran
+        && b != refno
+        && let Some(raw) = attrs.attr_string_of(b, "INSU")
+        && let Some(mm) = parse_insulation_mm(&raw)
+    {
+        return mm;
+    }
+
+    let parse_ref = |s: String| -> Option<RefU64> {
+        std::str::FromStr::from_str(s.trim())
+            .ok()
+            .filter(|r: &RefU64| *r != RefU64(0))
+    };
+    let ispe = attrs
+        .attr_string_of(refno, "ISPE")
+        .and_then(parse_ref)
+        .or_else(|| bran.and_then(|b| attrs.attr_string_of(b, "ISPE")).and_then(parse_ref));
+    let Some(ispe_ref) = ispe else {
+        return 0.0;
+    };
+
+    let temp_c = attrs
+        .attr_string_of(refno, "TEMP")
+        .and_then(|s| parse_attr_f64(&s))
+        .filter(|v| *v > -9999.0)
+        .or_else(|| {
+            bran.and_then(|b| attrs.attr_string_of(b, "TEMP"))
+                .and_then(|s| parse_attr_f64(&s))
+                .filter(|v| *v > -9999.0)
+        });
+    let first_pos_bore = |r: RefU64, keys: &[&str]| -> Option<f64> {
+        keys.iter().find_map(|k| {
+            let raw = attrs.attr_string_of(r, k)?;
+            raw.split([',', ' '])
+                .map(str::trim)
+                .find(|t| !t.is_empty())
+                .and_then(parse_attr_f64)
+                .filter(|v| *v > 0.0)
+        })
+    };
+    let bore_mm = first_pos_bore(refno, &["PBOR", "ABORE", "LBORE", "HBOR", "TBOR"])
+        .or_else(|| bran.and_then(|b| first_pos_bore(b, &["HBOR", "TBOR", "PBOR"])));
+
+    attrs.resolve_ispe_mm(ispe_ref, temp_c, bore_mm).unwrap_or(0.0)
+}
+
+/// 物项的有效隔热层厚度（mm）：先读 `INSU`，回退解析 `ISPE`（#426）。
 fn insulation_mm_of(item: &Item, attrs: &dyn ElementAttributes) -> f32 {
-    if let Some(raw) = attrs.attr_string_of(item.refno, "INSU")
-        && let Some(mm) = parse_insulation_mm(&raw)
-    {
-        return mm;
-    }
-    if let Some(bran) = bran_of(item, attrs)
-        && bran != item.refno
-        && let Some(raw) = attrs.attr_string_of(bran, "INSU")
-        && let Some(mm) = parse_insulation_mm(&raw)
-    {
-        return mm;
-    }
-    0.0
+    resolve_effective_insulation_mm(item.refno, item.bran_hint, attrs)
 }
 
 /// 解析属性里的数值（支持 `60`、`85.5C`、`85℃`、`120 degC`、`250mm` 等常见后缀）。
@@ -3435,13 +4569,26 @@ fn collect_set_items(
     spec: &SetSpec,
     entries: &[Item],
     tubes: &HashMap<RefU64, Aabb>,
+    equipment: &HashMap<RefU64, Aabb>,
     attrs: &dyn ElementAttributes,
+    scope_cfg: &ScopeNamingConfig,
 ) -> Vec<Item> {
-    let mut items: Vec<Item> = entries
+    let items: Vec<Item> = entries
         .iter()
         .filter(|i| spec.nouns.contains(&i.noun.as_str()))
         .cloned()
         .collect();
+    finalize_collected_set_items(spec, items, tubes, equipment, attrs, scope_cfg)
+}
+
+fn finalize_collected_set_items(
+    spec: &SetSpec,
+    mut items: Vec<Item>,
+    tubes: &HashMap<RefU64, Aabb>,
+    equipment: &HashMap<RefU64, Aabb>,
+    attrs: &dyn ElementAttributes,
+    scope_cfg: &ScopeNamingConfig,
+) -> Vec<Item> {
     if spec.include_tube_union {
         items.extend(tubes.iter().map(|(&refno, &aabb)| Item {
             refno,
@@ -3449,6 +4596,21 @@ fn collect_set_items(
             aabb,
             bran_hint: Some(refno),
         }));
+    }
+    if is_equipment_set(spec) && !equipment.is_empty() {
+        let present: HashSet<RefU64> = items.iter().map(|i| i.refno).collect();
+        let mut merged: Vec<Item> = equipment
+            .iter()
+            .filter(|(refno, _)| !present.contains(refno))
+            .map(|(&refno, &aabb)| Item {
+                refno,
+                noun: "EQUI".to_string(),
+                aabb,
+                bran_hint: None,
+            })
+            .collect();
+        merged.sort_by_key(|item| item.refno.0);
+        items.extend(merged);
     }
     if spec.insulation_filter == InsulationFilter::Any
         && !spec.expand_by_insulation
@@ -3459,7 +4621,7 @@ fn collect_set_items(
     }
     let mut filtered = Vec::with_capacity(items.len());
     for mut item in items {
-        if !matches_name_predicate(&item, spec.name_predicate, attrs) {
+        if !matches_name_predicate(&item, spec.name_predicate, attrs, scope_cfg) {
             continue;
         }
         if let Some((key, min_val)) = spec.min_attr_f64 {
@@ -3489,19 +4651,161 @@ fn collect_set_items(
     filtered
 }
 
-/// 单条规则：源集逐个探针找最近目标，实测不过阈值即违规。
+/// 一条源物项的未定稿违规：AABB 口径下不过阈值的目标候选（按实测升序）。缺省口径只留最近的
+/// 一个；`precise=1` 且规则可复核时留下全部不过阈值的候选——精确复核清掉最近的巨盒后还要看
+/// 下一个，免得巨盒误报把同一物项的真违规挤掉。
+#[derive(Debug, Clone)]
+struct Finding {
+    source_refno: RefU64,
+    source_noun: String,
+    /// 源集按 `INSU` 外扩的厚度（mm）；规则不外扩或无隔热层时为 0。
+    source_pad_mm: f32,
+    /// 生效阈值（动态阈值规则已叠加基准值）。
+    threshold_mm: f64,
+    candidates: Vec<Candidate>,
+}
+
+#[derive(Debug, Clone)]
+struct Candidate {
+    refno: RefU64,
+    noun: String,
+    /// AABB 口径实测（mm）。
+    measured: f32,
+    /// 目标集按 `INSU` 外扩的厚度（mm）。
+    pad_mm: f32,
+    /// 同 PIPE / HVAC 属主下的两根不同 BRAN 且一侧为分支件（`precise=1` 时按精算距离 ≤1 mm 免报，#412）。
+    same_owner_branch_junction: bool,
+}
+
+/// [`evaluate_raw`] 的产物：候选已圈定，复核、同对去重、排序、截断都在 [`finalize`]。
+#[derive(Debug, Clone)]
+struct RawRuleResult {
+    rule: RuleSpec,
+    source_items: usize,
+    target_items: usize,
+    findings: Vec<Finding>,
+}
+
+/// 定稿时为一条源物项挑出的违规。
+struct Verdict<'a> {
+    cand: &'a Candidate,
+    measured: f32,
+    accuracy: &'static str,
+    exact_surface_mm: Option<f32>,
+    witness: Option<precise::ExactWitness>,
+}
+
+impl<'a> Verdict<'a> {
+    fn aabb(cand: &'a Candidate) -> Self {
+        Self {
+            cand,
+            measured: cand.measured,
+            accuracy: ACCURACY_AABB,
+            exact_surface_mm: None,
+            witness: None,
+        }
+    }
+}
+
+/// 规则能否用精确外表面距复核：阈值是「实测越大越合规」的下限，且度量恒不小于两物项的外表面
+/// 最近距（AABB 盒距、竖向 / 定向 / 侧向净距都满足）——精确距过了阈值，原度量也一定过。
+/// 斜上 / 斜下方取高差的两种 XY 外扩口径不满足（斜向物项的高差可以小于外表面距），不复核。
+pub fn precise_refinable(rule: &RuleSpec) -> bool {
+    matches!(
+        rule.op,
+        CmpOp::Gt | CmpOp::Gte | CmpOp::GteSourceAttrOrSpanPlus { .. }
+    ) && !matches!(
+        rule.measure,
+        MeasureMode::VerticalAboveExpandedXY { .. } | MeasureMode::BelowExpandedXYNonElec { .. }
+    )
+}
+
+/// 度量本身就是外表面最近距的口径：复核后直接报精确值。其余可复核口径（竖向 / 定向 / 侧向等）
+/// 精确距只用来剔除误报，保留的违规仍报原度量。
+fn measures_surface_distance(mode: MeasureMode, target_noun: &str) -> bool {
+    match mode {
+        MeasureMode::Surface3D
+        | MeasureMode::AlongWallNonPenetrating
+        | MeasureMode::Surface3DWithPairFilter(_)
+        | MeasureMode::ParallelSurface3D { .. } => true,
+        MeasureMode::WallOrUpperSlab { .. } => !FLOOR_NOUNS.contains(&target_noun),
+        _ => false,
+    }
+}
+
+/// 单条规则（AABB 口径）：源集逐个探针找最近目标，实测不过阈值即违规。
+#[cfg(test)]
 fn evaluate(
     rule: &'static RuleSpec,
     entries: &[Item],
     tubes: &HashMap<RefU64, Aabb>,
     attrs: &dyn ElementAttributes,
 ) -> RuleResultJson {
-    let source = collect_set_items(&rule.source, entries, tubes, attrs);
+    let equipment = if rule_needs_equipment(rule) {
+        equipment_unions(entries, attrs)
+    } else {
+        HashMap::new()
+    };
+    finalize(
+        evaluate_raw(rule, entries, tubes, &equipment, attrs, false),
+        None,
+    )
+}
+
+/// 圈定候选：源集逐个探针找目标，AABB 口径实测不过阈值的记成 [`Finding`]。`precise_mode` 且规则
+/// 可复核时留下全部不过阈值的候选并读两侧隔热层外扩厚度，否则只留最近的一个（与缺省口径一致）。
+fn evaluate_raw(
+    rule: &RuleSpec,
+    entries: &[Item],
+    tubes: &HashMap<RefU64, Aabb>,
+    equipment: &HashMap<RefU64, Aabb>,
+    attrs: &dyn ElementAttributes,
+    precise_mode: bool,
+) -> RawRuleResult {
+    evaluate_raw_scoped(
+        rule,
+        entries,
+        tubes,
+        equipment,
+        attrs,
+        precise_mode,
+        None,
+        &ScopeNamingConfig::default(),
+    )
+}
+
+const NEGATIVE_OPENING_NOUNS: &[&str] = &["NBOX", "NCYL", "NXTR"];
+
+pub(crate) fn rules_need_negative_openings(rules: &[&'static RuleSpec]) -> bool {
+    let contains_neg = |nouns: &[&str]| nouns.iter().any(|n| NEGATIVE_OPENING_NOUNS.contains(n));
+    rules.iter().any(|rule| {
+        contains_neg(rule.source.nouns)
+            || matches!(rule.target, TargetSpec::Set(spec) if contains_neg(spec.nouns))
+    })
+}
+
+fn evaluate_raw_scoped(
+    rule: &RuleSpec,
+    entries: &[Item],
+    tubes: &HashMap<RefU64, Aabb>,
+    equipment: &HashMap<RefU64, Aabb>,
+    attrs: &dyn ElementAttributes,
+    precise_mode: bool,
+    scope: Option<&SiteZoneScope>,
+    scope_cfg: &ScopeNamingConfig,
+) -> RawRuleResult {
+    let all_source = collect_set_items(&rule.source, entries, tubes, equipment, attrs, scope_cfg);
     let target_items = match &rule.target {
-        TargetSpec::Set(spec) => collect_set_items(spec, entries, tubes, attrs),
-        TargetSpec::SameAsSource => source.clone(),
+        TargetSpec::Set(spec) => {
+            collect_set_items(spec, entries, tubes, equipment, attrs, scope_cfg)
+        }
+        TargetSpec::SameAsSource => all_source.clone(),
         TargetSpec::AnyOther => {
-            let mut all = entries.to_vec();
+            let mut all: Vec<Item> = entries
+                .iter()
+                .filter(|i| !NEGATIVE_OPENING_NOUNS.contains(&i.noun.as_str()))
+                .cloned()
+                .collect();
             all.extend(tubes.iter().map(|(&refno, &aabb)| Item {
                 refno,
                 noun: "TUBI".to_string(),
@@ -3513,7 +4817,10 @@ fn evaluate(
         TargetSpec::AnyOtherExcept(excluded) => {
             let mut all: Vec<Item> = entries
                 .iter()
-                .filter(|i| !excluded.contains(&i.noun.as_str()))
+                .filter(|i| {
+                    !NEGATIVE_OPENING_NOUNS.contains(&i.noun.as_str())
+                        && !excluded.contains(&i.noun.as_str())
+                })
                 .cloned()
                 .collect();
             if !excluded.contains(&"TUBI") {
@@ -3527,6 +4834,22 @@ fn evaluate(
             all
         }
     };
+    let source = match scope {
+        Some(scope) => all_source
+            .into_iter()
+            .filter(|item| in_site_zone_scope(item.refno, scope, attrs))
+            .collect(),
+        None => all_source,
+    };
+    let target_len = target_items.len();
+    if source.is_empty() {
+        return RawRuleResult {
+            rule: *rule,
+            source_items: 0,
+            target_items: target_len,
+            findings: Vec::new(),
+        };
+    }
     let target_tree = AccelerationTree::load(
         target_items
             .iter()
@@ -3537,10 +4860,45 @@ fn evaluate(
             })
             .collect(),
     );
+    let mut link_cache: HashMap<RefU64, [Option<String>; 2]> = HashMap::new();
+    let mut owner_cache: HashMap<RefU64, Option<RefU64>> = HashMap::new();
+    evaluate_pairs_with_caches(
+        rule,
+        &source,
+        target_len,
+        &target_tree,
+        attrs,
+        precise_mode,
+        &mut link_cache,
+        &mut owner_cache,
+    )
+}
 
-    let mut violations: Vec<ViolationJson> = Vec::new();
-    let mut seen_pairs: HashSet<(RefU64, RefU64)> = HashSet::new();
-    for item in &source {
+#[allow(clippy::too_many_arguments)]
+fn evaluate_pairs_with_caches(
+    rule: &RuleSpec,
+    source: &[Item],
+    target_items_len: usize,
+    target_tree: &AccelerationTree,
+    attrs: &dyn ElementAttributes,
+    precise_mode: bool,
+    link_cache: &mut HashMap<RefU64, [Option<String>; 2]>,
+    owner_cache: &mut HashMap<RefU64, Option<RefU64>>,
+) -> RawRuleResult {
+    let need_pads = precise_mode && precise_refinable(rule);
+    let keep_all = rule.dedup_pairs || need_pads;
+    let exclude_connected = rule.exclude_same_bran
+        && matches!(
+            rule.op,
+            CmpOp::Gt | CmpOp::Gte | CmpOp::GteSourceAttrOrSpanPlus { .. }
+        );
+    let target_expands = match &rule.target {
+        TargetSpec::Set(spec) => spec.expand_by_insulation,
+        TargetSpec::SameAsSource => rule.source.expand_by_insulation,
+        TargetSpec::AnyOther | TargetSpec::AnyOtherExcept(_) => false,
+    };
+    let mut findings: Vec<Finding> = Vec::new();
+    for item in source {
         let effective_threshold = match rule.op {
             CmpOp::GteSourceAttrOrSpanPlus { attr } => {
                 let depth = attr_f64_of(item, attr, attrs)
@@ -3589,7 +4947,7 @@ fn evaluate(
         let threshold_f32 = effective_threshold as f32;
         let probe_r = match rule.op {
             CmpOp::Gt => threshold_f32 + 1.0e-3,
-            CmpOp::Lte => threshold_f32.max(500.0),
+            CmpOp::Lte => threshold_f32 + 500.0,
             CmpOp::Range { max_mm, .. } => max_mm as f32 + 1.0e-3,
             CmpOp::OneOf { values_mm, .. } => {
                 values_mm.iter().copied().fold(0.0f64, f64::max) as f32 + 500.0
@@ -3610,9 +4968,10 @@ fn evaluate(
             None
         };
         let probe = build_probe(&item.aabb, rule.measure, probe_r, item_dir);
-        let mut nearest: Option<(f32, &RStarBoundingBox)> = None;
+        let mut nearest: Option<(f32, &RStarBoundingBox, bool)> = None;
+        let mut failing: Vec<(f32, &RStarBoundingBox, bool)> = Vec::new();
         for cand in target_tree.locate_intersecting_bounds(&probe) {
-            if cand.refno == item.refno {
+            if cand.refno == item.refno || is_same_equipment_member(item, cand, attrs) {
                 continue;
             }
             let target_bran = if need_brans {
@@ -3648,39 +5007,718 @@ fn evaluate(
             {
                 continue;
             }
-            if nearest.map_or(true, |(best, _)| d < best) {
-                nearest = Some((d, cand));
-            }
-        }
-        let Some((measured, cand)) = nearest else {
-            continue;
-        };
-        if passes(rule.op, measured, effective_threshold) {
-            continue;
-        }
-        if rule.dedup_pairs {
-            let pair = if item.refno < cand.refno {
-                (item.refno, cand.refno)
-            } else {
-                (cand.refno, item.refno)
-            };
-            if !seen_pairs.insert(pair) {
+            // 头尾相连的两根管在接口处贴合：与同 BRAN 排除一样要在挑最近目标之前做；只查不过阈值的候选，
+            // 过了阈值的成不了违规。
+            if exclude_connected
+                && !passes(rule.op, d, effective_threshold)
+                && brans_linked(
+                    item.refno,
+                    source_bran,
+                    cand.refno,
+                    target_bran,
+                    attrs,
+                    link_cache,
+                )
+            {
                 continue;
             }
+            let same_owner_junction = exclude_connected
+                && !passes(rule.op, d, effective_threshold)
+                && is_same_owner_branch_fitting_pair(
+                    &item.noun,
+                    source_bran,
+                    &cand.noun,
+                    target_bran,
+                    attrs,
+                    owner_cache,
+                );
+            if same_owner_junction && !need_pads && d <= JUNCTION_TOUCH_MAX_MM {
+                continue;
+            }
+            if keep_all {
+                if !passes(rule.op, d, effective_threshold) {
+                    failing.push((d, cand, same_owner_junction));
+                }
+            } else if nearest.map_or(true, |(best, _, _)| d < best) {
+                nearest = Some((d, cand, same_owner_junction));
+            }
         }
-        violations.push(ViolationJson {
-            source: ItemJson {
-                refno: item.refno,
-                noun: item.noun.clone(),
-            },
-            target: ItemJson {
+        let picked = if keep_all {
+            // 稳定排序：并列时保持遍历序，最近的一个与缺省口径挑出的那个相同。
+            failing.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            failing
+        } else {
+            match nearest {
+                Some((measured, cand, junc)) if !passes(rule.op, measured, effective_threshold) => {
+                    vec![(measured, cand, junc)]
+                }
+                _ => Vec::new(),
+            }
+        };
+        if picked.is_empty() {
+            continue;
+        }
+        let source_pad_mm = if need_pads && rule.source.expand_by_insulation {
+            insulation_mm_of(item, attrs)
+        } else {
+            0.0
+        };
+        let candidates = picked
+            .into_iter()
+            .map(|(measured, cand, same_owner_branch_junction)| Candidate {
                 refno: cand.refno,
                 noun: cand.noun.clone(),
-            },
-            measured_mm: measured,
+                measured,
+                pad_mm: if need_pads && target_expands {
+                    let target = Item {
+                        refno: cand.refno,
+                        noun: cand.noun.clone(),
+                        aabb: cand.aabb,
+                        bran_hint: (cand.noun == precise::TUBE_UNION_NOUN).then_some(cand.refno),
+                    };
+                    insulation_mm_of(&target, attrs)
+                } else {
+                    0.0
+                },
+                same_owner_branch_junction,
+            })
+            .collect();
+        findings.push(Finding {
+            source_refno: item.refno,
+            source_noun: item.noun.clone(),
+            source_pad_mm,
             threshold_mm: effective_threshold,
-            margin_mm: margin_for(rule.op, measured, effective_threshold),
-            highlight_refnos: vec![item.refno.to_pdms_str(), cand.refno.to_pdms_str()],
+            candidates,
+        });
+    }
+    RawRuleResult {
+        rule: *rule,
+        source_items: source.len(),
+        target_items: target_items_len,
+        findings,
+    }
+}
+
+/// 单次规则批跑内的属性记忆包装器：把对底层 `ElementAttributes` 的重复点查收敛为最多一次，
+/// 同时保持 `Send + Sync` 可安全跨 `spawn_blocking` 复用（例如 `copy_named_refnos` 二阶段直取缓存）。
+pub struct MemoizedElementAttributes {
+    inner: Arc<dyn ElementAttributes>,
+    dbnum: dashmap::DashMap<RefU64, Option<u32>>,
+    name: dashmap::DashMap<RefU64, Option<String>>,
+    noun: dashmap::DashMap<RefU64, Option<String>>,
+    branch_root: dashmap::DashMap<RefU64, Option<RefU64>>,
+    unit_root: dashmap::DashMap<RefU64, Option<crate::types::UnitRoot>>,
+    spec_value: dashmap::DashMap<RefU64, i64>,
+    attr_str: dashmap::DashMap<(RefU64, String), Option<String>>,
+    ancestor: dashmap::DashMap<(RefU64, String), Option<(RefU64, String)>>,
+    owner: dashmap::DashMap<RefU64, Option<RefU64>>,
+    children: dashmap::DashMap<RefU64, Vec<(RefU64, String)>>,
+    ispe: dashmap::DashMap<(RefU64, i32, i32), Option<f32>>,
+}
+
+impl MemoizedElementAttributes {
+    pub fn new(inner: Arc<dyn ElementAttributes>) -> Self {
+        Self {
+            inner,
+            dbnum: dashmap::DashMap::new(),
+            name: dashmap::DashMap::new(),
+            noun: dashmap::DashMap::new(),
+            branch_root: dashmap::DashMap::new(),
+            unit_root: dashmap::DashMap::new(),
+            spec_value: dashmap::DashMap::new(),
+            attr_str: dashmap::DashMap::new(),
+            ancestor: dashmap::DashMap::new(),
+            owner: dashmap::DashMap::new(),
+            children: dashmap::DashMap::new(),
+            ispe: dashmap::DashMap::new(),
+        }
+    }
+}
+
+impl ElementAttributes for MemoizedElementAttributes {
+    fn branch_root_of(&self, refno: RefU64) -> Option<RefU64> {
+        if let Some(hit) = self.branch_root.get(&refno) {
+            return *hit;
+        }
+        let val = self.inner.branch_root_of(refno);
+        self.branch_root.insert(refno, val);
+        val
+    }
+
+    fn dbnum_of(&self, refno: RefU64) -> Option<u32> {
+        if let Some(hit) = self.dbnum.get(&refno) {
+            return *hit;
+        }
+        let val = self.inner.dbnum_of(refno);
+        self.dbnum.insert(refno, val);
+        val
+    }
+
+    fn name_of(&self, refno: RefU64) -> Option<String> {
+        if let Some(hit) = self.name.get(&refno) {
+            return hit.clone();
+        }
+        let val = self.inner.name_of(refno);
+        self.name.insert(refno, val.clone());
+        val
+    }
+
+    fn spec_value_of(&self, refno: RefU64) -> i64 {
+        if let Some(hit) = self.spec_value.get(&refno) {
+            return *hit;
+        }
+        let val = self.inner.spec_value_of(refno);
+        self.spec_value.insert(refno, val);
+        val
+    }
+
+    fn unit_root_of(
+        &self,
+        refno: RefU64,
+    ) -> Option<crate::types::UnitRoot> {
+        if let Some(hit) = self.unit_root.get(&refno) {
+            return hit.clone();
+        }
+        let val = self.inner.unit_root_of(refno);
+        self.unit_root.insert(refno, val.clone());
+        val
+    }
+
+    fn noun_of(&self, refno: RefU64) -> Option<String> {
+        if let Some(hit) = self.noun.get(&refno) {
+            return hit.clone();
+        }
+        let val = self.inner.noun_of(refno);
+        self.noun.insert(refno, val.clone());
+        val
+    }
+
+    fn attr_string_of(&self, refno: RefU64, key: &str) -> Option<String> {
+        let lookup_key = (refno, key.to_string());
+        if let Some(hit) = self.attr_str.get(&lookup_key) {
+            return hit.clone();
+        }
+        let val = self.inner.attr_string_of(refno, key);
+        self.attr_str.insert(lookup_key, val.clone());
+        val
+    }
+
+    fn ancestor_of_noun(&self, refno: RefU64, noun: &str) -> Option<(RefU64, String)> {
+        let lookup_key = (refno, noun.trim().to_ascii_uppercase());
+        if let Some(hit) = self.ancestor.get(&lookup_key) {
+            return hit.clone();
+        }
+        let val = self.inner.ancestor_of_noun(refno, &lookup_key.1);
+        self.ancestor.insert(lookup_key, val.clone());
+        val
+    }
+
+    fn owner_of(&self, refno: RefU64) -> Option<RefU64> {
+        if let Some(hit) = self.owner.get(&refno) {
+            return *hit;
+        }
+        let val = self.inner.owner_of(refno);
+        self.owner.insert(refno, val);
+        val
+    }
+
+    fn children_of(&self, parent: RefU64) -> Vec<(RefU64, String)> {
+        if let Some(hit) = self.children.get(&parent) {
+            return hit.clone();
+        }
+        let val = self.inner.children_of(parent);
+        self.children.insert(parent, val.clone());
+        val
+    }
+
+    fn resolve_ispe_mm(
+        &self,
+        ispe: RefU64,
+        temp_c: Option<f64>,
+        bore_mm: Option<f64>,
+    ) -> Option<f32> {
+        let t_key = temp_c.map(|t| (t * 10.0).round() as i32).unwrap_or(i32::MIN);
+        let b_key = bore_mm.map(|b| (b * 10.0).round() as i32).unwrap_or(0);
+        let key = (ispe, t_key, b_key);
+        if let Some(hit) = self.ispe.get(&key) {
+            return *hit;
+        }
+        let val = self.inner.resolve_ispe_mm(ispe, temp_c, bore_mm);
+        self.ispe.insert(key, val);
+        val
+    }
+
+    fn lineage_epoch(&self) -> u64 {
+        self.inner.lineage_epoch()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, std::hash::Hash)]
+struct SetSpecKey {
+    nouns: &'static [&'static str],
+    include_tube_union: bool,
+    insulation_filter: InsulationFilter,
+    expand_by_insulation: bool,
+    name_predicate: NamePredicate,
+    min_attr_bits: Option<(&'static str, u64)>,
+}
+
+impl SetSpecKey {
+    fn of(spec: &SetSpec) -> Self {
+        Self {
+            nouns: spec.nouns,
+            include_tube_union: spec.include_tube_union,
+            insulation_filter: spec.insulation_filter,
+            expand_by_insulation: spec.expand_by_insulation,
+            name_predicate: spec.name_predicate,
+            min_attr_bits: spec.min_attr_f64.map(|(k, v)| (k, v.to_bits())),
+        }
+    }
+}
+
+struct CachedSet {
+    items: Arc<Vec<Item>>,
+    tree: std::sync::OnceLock<Arc<AccelerationTree>>,
+}
+
+impl CachedSet {
+    fn new(items: Vec<Item>) -> Self {
+        Self {
+            items: Arc::new(items),
+            tree: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn tree(&self) -> Arc<AccelerationTree> {
+        Arc::clone(self.tree.get_or_init(|| {
+            Arc::new(AccelerationTree::load(
+                self.items
+                    .iter()
+                    .map(|i| RStarBoundingBox {
+                        aabb: i.aabb,
+                        refno: i.refno,
+                        noun: i.noun.clone(),
+                    })
+                    .collect(),
+            ))
+        }))
+    }
+}
+
+struct ScopedPartition {
+    entries: Vec<Item>,
+    by_noun: HashMap<String, Vec<usize>>,
+    tubes: HashMap<RefU64, Aabb>,
+    equipment: HashMap<RefU64, Aabb>,
+}
+
+/// 批量规则评测缓存：按 `noun` 分桶避免每条规则全扫 37 万条目，跨规则共享相同 `SetSpec` 的物项集与 `R*` 树，
+/// 并在传入 `?scope=SITE/ZONE` 时前置切出源分区、对空源规则跳过目标 `R*` 树构建。
+struct BatchEvalCache<'a> {
+    entries: &'a [Item],
+    by_noun: HashMap<&'a str, Vec<usize>>,
+    tubes: &'a HashMap<RefU64, Aabb>,
+    equipment: &'a HashMap<RefU64, Aabb>,
+    attrs: &'a dyn ElementAttributes,
+    scope: Option<&'a SiteZoneScope>,
+    scope_cfg: &'a ScopeNamingConfig,
+    scope_memo: HashMap<RefU64, bool>,
+    scoped_partition: Option<ScopedPartition>,
+    full_sets: HashMap<SetSpecKey, CachedSet>,
+    scoped_sets: HashMap<SetSpecKey, Arc<Vec<Item>>>,
+    any_other: Option<CachedSet>,
+    any_other_except: HashMap<&'static [&'static str], CachedSet>,
+    link_cache: HashMap<RefU64, [Option<String>; 2]>,
+    owner_cache: HashMap<RefU64, Option<RefU64>>,
+}
+
+impl<'a> BatchEvalCache<'a> {
+    fn new(
+        entries: &'a [Item],
+        tubes: &'a HashMap<RefU64, Aabb>,
+        equipment: &'a HashMap<RefU64, Aabb>,
+        attrs: &'a dyn ElementAttributes,
+        scope: Option<&'a SiteZoneScope>,
+        scope_cfg: &'a ScopeNamingConfig,
+    ) -> Self {
+        let mut by_noun: HashMap<&'a str, Vec<usize>> = HashMap::new();
+        for (idx, item) in entries.iter().enumerate() {
+            by_noun.entry(item.noun.as_str()).or_default().push(idx);
+        }
+        Self {
+            entries,
+            by_noun,
+            tubes,
+            equipment,
+            attrs,
+            scope,
+            scope_cfg,
+            scope_memo: HashMap::new(),
+            scoped_partition: None,
+            full_sets: HashMap::new(),
+            scoped_sets: HashMap::new(),
+            any_other: None,
+            any_other_except: HashMap::new(),
+            link_cache: HashMap::new(),
+            owner_cache: HashMap::new(),
+        }
+    }
+
+    fn is_in_scope(&mut self, refno: RefU64) -> bool {
+        let Some(scope) = self.scope else {
+            return true;
+        };
+        if let Some(&hit) = self.scope_memo.get(&refno) {
+            return hit;
+        }
+        let val = in_site_zone_scope(refno, scope, self.attrs);
+        self.scope_memo.insert(refno, val);
+        val
+    }
+
+    fn ensure_scoped_partition(&mut self) {
+        if self.scoped_partition.is_some() || self.scope.is_none() {
+            return;
+        }
+        let mut s_entries = Vec::new();
+        let mut s_by_noun: HashMap<String, Vec<usize>> = HashMap::new();
+        for item in self.entries {
+            if self.is_in_scope(item.refno) {
+                let idx = s_entries.len();
+                s_by_noun.entry(item.noun.clone()).or_default().push(idx);
+                s_entries.push(item.clone());
+            }
+        }
+        let mut s_tubes = HashMap::new();
+        for (&refno, &aabb) in self.tubes {
+            if self.is_in_scope(refno) {
+                s_tubes.insert(refno, aabb);
+            }
+        }
+        let mut s_equip = HashMap::new();
+        for (&refno, &aabb) in self.equipment {
+            if self.is_in_scope(refno) {
+                s_equip.insert(refno, aabb);
+            }
+        }
+        self.scoped_partition = Some(ScopedPartition {
+            entries: s_entries,
+            by_noun: s_by_noun,
+            tubes: s_tubes,
+            equipment: s_equip,
+        });
+    }
+
+    fn collect_from_full_buckets(&self, spec: &SetSpec) -> Vec<Item> {
+        let base_items = select_items_by_nouns(self.entries, &self.by_noun, spec.nouns);
+        finalize_collected_set_items(
+            spec,
+            base_items,
+            self.tubes,
+            self.equipment,
+            self.attrs,
+            self.scope_cfg,
+        )
+    }
+
+    fn ensure_full_set(&mut self, spec: &SetSpec) -> SetSpecKey {
+        let key = SetSpecKey::of(spec);
+        if !self.full_sets.contains_key(&key) {
+            let items = self.collect_from_full_buckets(spec);
+            self.full_sets.insert(key, CachedSet::new(items));
+        }
+        key
+    }
+
+    fn get_source_items(&mut self, rule: &RuleSpec) -> Arc<Vec<Item>> {
+        let key = SetSpecKey::of(&rule.source);
+        if self.scope.is_none() {
+            self.ensure_full_set(&rule.source);
+            return Arc::clone(&self.full_sets[&key].items);
+        }
+        if let Some(hit) = self.scoped_sets.get(&key) {
+            return Arc::clone(hit);
+        }
+        let scoped_vec = if matches!(rule.target, TargetSpec::SameAsSource)
+            || self.full_sets.contains_key(&key)
+        {
+            self.ensure_full_set(&rule.source);
+            let all = Arc::clone(&self.full_sets[&key].items);
+            all.iter()
+                .filter(|item| self.is_in_scope(item.refno))
+                .cloned()
+                .collect()
+        } else {
+            self.ensure_scoped_partition();
+            let part = self.scoped_partition.as_ref().expect("scoped_partition initialized");
+            let base_items = select_scoped_items_by_nouns(&part.entries, &part.by_noun, rule.source.nouns);
+            finalize_collected_set_items(
+                &rule.source,
+                base_items,
+                &part.tubes,
+                &part.equipment,
+                self.attrs,
+                self.scope_cfg,
+            )
+        };
+        let arc = Arc::new(scoped_vec);
+        self.scoped_sets.insert(key, Arc::clone(&arc));
+        arc
+    }
+
+    fn get_target_len_and_tree(&mut self, rule: &RuleSpec, need_tree: bool) -> (usize, Option<Arc<AccelerationTree>>) {
+        match &rule.target {
+            TargetSpec::Set(spec) => {
+                let key = self.ensure_full_set(spec);
+                let cached = &self.full_sets[&key];
+                let tree = need_tree.then(|| cached.tree());
+                (cached.items.len(), tree)
+            }
+            TargetSpec::SameAsSource => {
+                let key = self.ensure_full_set(&rule.source);
+                let cached = &self.full_sets[&key];
+                let tree = need_tree.then(|| cached.tree());
+                (cached.items.len(), tree)
+            }
+            TargetSpec::AnyOther => {
+                if self.any_other.is_none() {
+                    let mut all: Vec<Item> = self
+                        .entries
+                        .iter()
+                        .filter(|i| !NEGATIVE_OPENING_NOUNS.contains(&i.noun.as_str()))
+                        .cloned()
+                        .collect();
+                    all.extend(self.tubes.iter().map(|(&refno, &aabb)| Item {
+                        refno,
+                        noun: "TUBI".to_string(),
+                        aabb,
+                        bran_hint: Some(refno),
+                    }));
+                    self.any_other = Some(CachedSet::new(all));
+                }
+                let cached = self.any_other.as_ref().expect("any_other initialized");
+                let tree = need_tree.then(|| cached.tree());
+                (cached.items.len(), tree)
+            }
+            TargetSpec::AnyOtherExcept(excluded) => {
+                if !self.any_other_except.contains_key(excluded) {
+                    let mut all: Vec<Item> = self
+                        .entries
+                        .iter()
+                        .filter(|i| {
+                            !NEGATIVE_OPENING_NOUNS.contains(&i.noun.as_str())
+                                && !excluded.contains(&i.noun.as_str())
+                        })
+                        .cloned()
+                        .collect();
+                    if !excluded.contains(&"TUBI") {
+                        all.extend(self.tubes.iter().map(|(&refno, &aabb)| Item {
+                            refno,
+                            noun: "TUBI".to_string(),
+                            aabb,
+                            bran_hint: Some(refno),
+                        }));
+                    }
+                    self.any_other_except.insert(*excluded, CachedSet::new(all));
+                }
+                let cached = &self.any_other_except[excluded];
+                let tree = need_tree.then(|| cached.tree());
+                (cached.items.len(), tree)
+            }
+        }
+    }
+
+    fn evaluate_rule(&mut self, rule: &RuleSpec, precise_mode: bool) -> RawRuleResult {
+        self.evaluate_rule_with_source_filter(rule, precise_mode, None)
+    }
+
+    fn evaluate_rule_with_source_filter(
+        &mut self,
+        rule: &RuleSpec,
+        precise_mode: bool,
+        source_filter: Option<&HashSet<RefU64>>,
+    ) -> RawRuleResult {
+        let source = self.get_source_items(rule);
+        let filtered_owned: Vec<Item>;
+        let source_slice: &[Item] = match source_filter {
+            Some(dirty) if rule_supports_dirty_cone_filter(rule) => {
+                filtered_owned = source
+                    .iter()
+                    .filter(|item| dirty.contains(&item.refno))
+                    .cloned()
+                    .collect();
+                &filtered_owned
+            }
+            _ => &source,
+        };
+        let (target_len, maybe_tree) = self.get_target_len_and_tree(rule, !source_slice.is_empty());
+        let Some(target_tree) = maybe_tree else {
+            return RawRuleResult {
+                rule: *rule,
+                source_items: 0,
+                target_items: target_len,
+                findings: Vec::new(),
+            };
+        };
+        evaluate_pairs_with_caches(
+            rule,
+            source_slice,
+            target_len,
+            &target_tree,
+            self.attrs,
+            precise_mode,
+            &mut self.link_cache,
+            &mut self.owner_cache,
+        )
+    }
+}
+
+/// 在给定内存空间快照上执行指定空间规则（供 `delta.rs` 单测与等价对拍共用真实 `BatchEvalCache` 路径）。
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)]
+pub fn evaluate_spatial_snapshot_for_test(
+    rules: &[&'static RuleSpec],
+    entries: &[Item],
+    tubes: &HashMap<RefU64, Aabb>,
+    attrs: &dyn ElementAttributes,
+    scope: Option<&SiteZoneScope>,
+    threshold_overrides: &std::collections::BTreeMap<String, f64>,
+    source_filter: Option<&HashSet<RefU64>>,
+) -> Vec<RuleResultJson> {
+    let equipment = if rules.iter().any(|rule| rule_needs_equipment(rule)) {
+        equipment_unions(entries, attrs)
+    } else {
+        HashMap::new()
+    };
+    let scope_cfg = ScopeNamingConfig::default();
+    let mut batch_cache = BatchEvalCache::new(entries, tubes, &equipment, attrs, scope, &scope_cfg);
+    rules
+        .iter()
+        .map(|rule| {
+            let mut effective = **rule;
+            if let Some(&ov) = threshold_overrides.get(rule.id) {
+                effective.threshold_mm = ov;
+            }
+            let raw = batch_cache.evaluate_rule_with_source_filter(&effective, false, source_filter);
+            finalize(raw, None)
+        })
+        .collect()
+}
+
+fn select_items_by_nouns<'a>(
+    entries: &'a [Item],
+    by_noun: &HashMap<&'a str, Vec<usize>>,
+    nouns: &[&str],
+) -> Vec<Item> {
+    if nouns.is_empty() {
+        return Vec::new();
+    }
+    if nouns.len() == 1 {
+        return by_noun
+            .get(nouns[0])
+            .map(|idxs| idxs.iter().map(|&idx| entries[idx].clone()).collect())
+            .unwrap_or_default();
+    }
+    let mut idxs: Vec<usize> = nouns
+        .iter()
+        .filter_map(|n| by_noun.get(n))
+        .flat_map(|v| v.iter().copied())
+        .collect();
+    idxs.sort_unstable();
+    idxs.dedup();
+    idxs.into_iter().map(|idx| entries[idx].clone()).collect()
+}
+
+fn select_scoped_items_by_nouns(
+    entries: &[Item],
+    by_noun: &HashMap<String, Vec<usize>>,
+    nouns: &[&str],
+) -> Vec<Item> {
+    if nouns.is_empty() {
+        return Vec::new();
+    }
+    if nouns.len() == 1 {
+        return by_noun
+            .get(nouns[0])
+            .map(|idxs| idxs.iter().map(|&idx| entries[idx].clone()).collect())
+            .unwrap_or_default();
+    }
+    let mut idxs: Vec<usize> = nouns
+        .iter()
+        .filter_map(|n| by_noun.get(*n))
+        .flat_map(|v| v.iter().copied())
+        .collect();
+    idxs.sort_unstable();
+    idxs.dedup();
+    idxs.into_iter().map(|idx| entries[idx].clone()).collect()
+}
+
+/// 定稿：可选的精确复核 → 同对去重（顺延检查同一源剩余违规候选，不吞次近真违规）→ 按实测升序 → 截断。
+/// `exact` 为 None 即缺省 AABB 口径。
+fn finalize(raw: RawRuleResult, exact: Option<&precise::ExactMap>) -> RuleResultJson {
+    let rule = &raw.rule;
+    let refine = exact.filter(|_| precise_refinable(rule));
+    let mut stats = exact.map(|_| PreciseStatsJson {
+        refinable: refine.is_some(),
+        aabb_findings: raw.findings.len(),
+        ..PreciseStatsJson::default()
+    });
+    let mut violations: Vec<ViolationJson> = Vec::new();
+    let mut seen_pairs: HashSet<(RefU64, RefU64)> = HashSet::new();
+    for finding in &raw.findings {
+        let surviving = match (refine, stats.as_mut()) {
+            (Some(map), Some(stats)) => refine_finding_candidates(rule, finding, map, stats),
+            _ => finding.candidates.iter().map(Verdict::aabb).collect(),
+        };
+        if surviving.is_empty() {
+            continue;
+        }
+        let chosen = if rule.dedup_pairs {
+            let mut picked: Option<Verdict<'_>> = None;
+            for verdict in surviving {
+                let pair = if finding.source_refno < verdict.cand.refno {
+                    (finding.source_refno, verdict.cand.refno)
+                } else {
+                    (verdict.cand.refno, finding.source_refno)
+                };
+                if seen_pairs.insert(pair) {
+                    picked = Some(verdict);
+                    break;
+                }
+            }
+            if picked.is_none()
+                && let Some(stats) = stats.as_mut()
+            {
+                stats.dedup_merged += 1;
+            }
+            picked
+        } else {
+            surviving.into_iter().next()
+        };
+        let Some(verdict) = chosen else {
+            continue;
+        };
+        let target = verdict.cand;
+        violations.push(ViolationJson {
+            source: ItemJson {
+                refno: finding.source_refno,
+                noun: finding.source_noun.clone(),
+            },
+            target: ItemJson {
+                refno: target.refno,
+                noun: target.noun.clone(),
+            },
+            measured_mm: verdict.measured,
+            threshold_mm: finding.threshold_mm,
+            margin_mm: margin_for(rule.op, verdict.measured, finding.threshold_mm),
+            highlight_refnos: vec![
+                finding.source_refno.to_pdms_str(),
+                target.refno.to_pdms_str(),
+            ],
+            accuracy: verdict.accuracy,
+            exact_surface_mm: verdict.exact_surface_mm,
+            witness: verdict.witness.map(Into::into),
+            copy_named: false,
         });
     }
     violations.sort_by(|a, b| {
@@ -3689,6 +5727,9 @@ fn evaluate(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     let violation_total = violations.len();
+    if let Some(stats) = stats.as_mut() {
+        stats.kept = violation_total;
+    }
     let truncated = violation_total > MAX_VIOLATIONS_PER_RULE;
     violations.truncate(MAX_VIOLATIONS_PER_RULE);
     RuleResultJson {
@@ -3698,34 +5739,410 @@ fn evaluate(
         title: rule.title,
         requirement: rule.requirement,
         unit: UNIT,
-        source_items: source.len(),
-        target_items: target_items.len(),
+        source_items: raw.source_items,
+        target_items: raw.target_items,
         violation_total,
         violations,
         truncated,
+        precise: stats,
+        relation: rule_relation_of(rule.id),
     }
 }
 
-/// 全量跑规则。`ids` 为 None/空时跑全部内置规则；未知 id 进 `warnings`。
-/// 树未 Ready 时结果为空（`tree_state` 与 `warnings` 说明），由上层决定要不要重试。
-pub async fn run(ids: Option<Vec<String>>, attrs: Arc<dyn ElementAttributes>) -> RuleCheckResponse {
-    let t0 = Instant::now();
-    let (rules, mut warnings) = {
-        let (rules, unknown) = select_rules(ids.as_deref());
-        let warnings: Vec<String> = unknown
+/// 逐个候选看精确结论，返回全部仍不过阈值的候选（按实测距离升序）；全部过了阈值则记 `cleared` 并返回空。
+/// 缺网格或超上限未算的候选按 AABB 口径保留：不确定就不剔。
+fn refine_finding_candidates<'a>(
+    rule: &RuleSpec,
+    finding: &'a Finding,
+    exact: &precise::ExactMap,
+    stats: &mut PreciseStatsJson,
+) -> Vec<Verdict<'a>> {
+    let source = precise::Side::of(finding.source_refno, &finding.source_noun);
+    let mut kept: Vec<Verdict<'a>> = Vec::new();
+    for cand in &finding.candidates {
+        stats.candidates += 1;
+        let target = precise::Side::of(cand.refno, &cand.noun);
+        let outcome = precise::lookup(exact, source, target)
+            .unwrap_or(precise::ExactOutcome::Unavailable);
+        let verdict = match outcome {
+            precise::ExactOutcome::Unavailable => {
+                stats.unavailable += 1;
+                if cand.same_owner_branch_junction && cand.measured <= JUNCTION_TOUCH_MAX_MM {
+                    None
+                } else {
+                    Some(Verdict::aabb(cand))
+                }
+            }
+            precise::ExactOutcome::Capped => {
+                stats.capped += 1;
+                if cand.same_owner_branch_junction && cand.measured <= JUNCTION_TOUCH_MAX_MM {
+                    None
+                } else {
+                    Some(Verdict::aabb(cand))
+                }
+            }
+            precise::ExactOutcome::Beyond(_) => {
+                stats.exact += 1;
+                None
+            }
+            precise::ExactOutcome::Distance(hit) => {
+                stats.exact += 1;
+                let distance = hit.distance_mm;
+                let clearance = (distance - finding.source_pad_mm - cand.pad_mm).max(0.0);
+                if cand.same_owner_branch_junction && distance <= JUNCTION_TOUCH_MAX_MM {
+                    None
+                } else if passes(rule.op, clearance, finding.threshold_mm) {
+                    None
+                } else if measures_surface_distance(rule.measure, &cand.noun) {
+                    Some(Verdict {
+                        cand,
+                        measured: clearance,
+                        accuracy: ACCURACY_EXACT_SURFACE,
+                        exact_surface_mm: Some(distance),
+                        witness: hit.witness,
+                    })
+                } else {
+                    Some(Verdict {
+                        exact_surface_mm: Some(distance),
+                        ..Verdict::aabb(cand)
+                    })
+                }
+            }
+        };
+        if let Some(verdict) = verdict {
+            kept.push(verdict);
+        }
+    }
+    if kept.is_empty() {
+        stats.cleared += 1;
+    } else {
+        kept.sort_by(|a, b| {
+            a.measured
+                .partial_cmp(&b.measured)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+    kept
+}
+
+/// E3D 复制元素时给的缺省名：`Copy-of-…` 或 `Copy-(n)-of-…`（名前可带 `/`）。
+fn is_copy_name(name: &str) -> bool {
+    let Some(rest) = name.trim_start_matches('/').strip_prefix("Copy-") else {
+        return false;
+    };
+    if rest.starts_with("of-") {
+        return true;
+    }
+    rest.strip_prefix('(')
+        .and_then(|r| r.split_once(")-of-"))
+        .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// 元素自身、所在 BRAN 或所在 PIPE 的名字是复制名的那些 refno。
+fn copy_named_refnos(refnos: &[RefU64], attrs: &dyn ElementAttributes) -> HashSet<RefU64> {
+    refnos
+        .iter()
+        .copied()
+        .filter(|&refno| {
+            attrs.name_of(refno).is_some_and(|name| is_copy_name(&name))
+                || ["BRAN", "PIPE"].iter().any(|noun| {
+                    attrs
+                        .ancestor_of_noun(refno, noun)
+                        .is_some_and(|(_, name)| is_copy_name(&name))
+                })
+        })
+        .collect()
+}
+
+fn tag_copy_named(results: &mut [RuleResultJson], copies: &HashSet<RefU64>) {
+    for violation in results.iter_mut().flat_map(|r| r.violations.iter_mut()) {
+        violation.copy_named =
+            copies.contains(&violation.source.refno) || copies.contains(&violation.target.refno);
+    }
+}
+
+/// `run` 的可选项。
+#[derive(Debug, Clone, Default)]
+pub struct RunOptions {
+    /// 对可复核的净距类规则做精确外表面距复核（见 [`precise`]）。
+    pub precise: bool,
+    /// 可选的 `SITE` / `ZONE` 范围 refno 列表：仅收窄源物项，目标集保持全量（#420）。
+    pub scope: Option<Vec<RefU64>>,
+    /// 项目级规则包覆盖阈值（`rule_id -> threshold_mm`，#513 M2-3）。
+    pub threshold_overrides: std::collections::BTreeMap<String, f64>,
+    /// 增量重算脏源白名单：仅对单调净距规则收窄源物项，目标集保留全量以保证与全量 100% 等价（#513 M3-2）。
+    pub source_filter: Option<Arc<HashSet<RefU64>>>,
+}
+
+/// 采集墙/板构件名下的负几何孔洞（`NBOX` / `NCYL` / `NXTR`，#428）。
+/// `GLOBAL_AABB_TREE` 只收录正实体构件，孔洞类规则通过本入口补齐负几何的世界包围盒。
+pub(crate) async fn load_negative_openings(
+    attrs: Arc<dyn ElementAttributes>,
+) -> Arc<Vec<(RefU64, String, Aabb)>> {
+    const HOST_NOUNS: &[&str] = &[
+        "FLOOR", "CFLOOR", "WALL", "GWALL", "CWALL", "STWALL", "PANE", "PFIT", "FIXING", "FITT",
+        "SBFI",
+    ];
+    let mut hosts: Vec<(RefU64, Aabb)> = {
+        let tree = GLOBAL_AABB_TREE.read().await;
+        let (_state_label, ready) = crate::host::host().spatial_tree_state();
+        if !ready {
+            return Arc::new(Vec::new());
+        }
+        let probe = Aabb::new(
+            Point::new(-WORLD_EXTENT, -WORLD_EXTENT, -WORLD_EXTENT),
+            Point::new(WORLD_EXTENT, WORLD_EXTENT, WORLD_EXTENT),
+        );
+        tree.locate_intersecting_bounds(&probe)
+            .filter(|e| HOST_NOUNS.contains(&e.noun.as_str()))
+            .map(|e| (e.refno, e.aabb))
+            .collect()
+    };
+    if hosts.is_empty() {
+        return Arc::new(Vec::new());
+    }
+    hosts.sort_unstable_by_key(|(r, _)| *r);
+    let epoch = attrs.lineage_epoch();
+    let hosts_hash = if epoch != 0 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for (refno, aabb) in &hosts {
+            refno.hash(&mut hasher);
+            for c in aabb.mins.coords.iter().chain(aabb.maxs.coords.iter()) {
+                c.to_bits().hash(&mut hasher);
+            }
+        }
+        Some(hasher.finish())
+    } else {
+        None
+    };
+    static NEG_MEMO: std::sync::OnceLock<
+        std::sync::RwLock<Vec<(u64, u64, Arc<Vec<(RefU64, String, Aabb)>>)>>,
+    > = std::sync::OnceLock::new();
+    if let Some(h) = hosts_hash {
+        let lock = NEG_MEMO.get_or_init(|| std::sync::RwLock::new(Vec::new()));
+        if let Ok(guard) = lock.read()
+            && let Some((_, _, cached)) = guard.iter().find(|(e, hh, _)| *e == epoch && *hh == h)
+        {
+            return Arc::clone(cached);
+        }
+    }
+
+    let attrs_collect = Arc::clone(&attrs);
+    let collected = tokio::task::spawn_blocking(move || -> Option<(Vec<(RefU64, String, Aabb)>, u32)> {
+        const NEG_NOUNS: &[&str] = &["NBOX", "NCYL", "NXTR"];
+        const SUB_CONTAINERS: &[&str] = &[
+            "SBFI", "CMPF", "TMPL", "PFIT", "FIXING", "FITT", "FLOOR", "CFLOOR",
+        ];
+        let mut neg_targets: Vec<(RefU64, String, Aabb)> = Vec::new();
+        let mut seen: HashSet<RefU64> = HashSet::new();
+        for (host, host_aabb) in hosts {
+            for (child_ref, child_noun) in attrs_collect.children_of(host) {
+                if NEG_NOUNS.contains(&child_noun.as_str()) {
+                    if seen.insert(child_ref) {
+                        neg_targets.push((child_ref, child_noun, host_aabb));
+                    }
+                } else if SUB_CONTAINERS.contains(&child_noun.as_str()) {
+                    for (sub_ref, sub_noun) in attrs_collect.children_of(child_ref) {
+                        if NEG_NOUNS.contains(&sub_noun.as_str()) && seen.insert(sub_ref) {
+                            neg_targets.push((sub_ref, sub_noun, host_aabb));
+                        }
+                    }
+                }
+            }
+        }
+        let first_dbnum = neg_targets
             .iter()
-            .map(|id| format!("未知规则 id: {id}"))
-            .collect();
-        (rules, warnings)
+            .find_map(|(r, _, _)| attrs_collect.dbnum_of(*r))?;
+        Some((neg_targets, first_dbnum))
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some((neg_targets, first_dbnum)) = collected else {
+        return Arc::new(Vec::new());
+    };
+    let Ok(set) = crate::host::host().build_db_set(first_dbnum).await else {
+        return Arc::new(Vec::new());
     };
 
-    // 树上只读一次：把本批规则用到的 noun 条目全捞出来，树的读锁随即释放。
-    let (entries, tree_state, ready) = {
+    let computed = tokio::task::spawn_blocking(move || -> Option<Vec<(RefU64, String, Aabb)>> {
+        let mut out = Vec::with_capacity(neg_targets.len());
+        for (refno, noun, host_aabb) in neg_targets {
+            let r = e3d_io::refno::RefNo::new(refno.get_0(), refno.get_1());
+            let el = set.element(r);
+            let Some((lmin, lmax)) = negative_local_bounds(&el, &noun) else {
+                continue;
+            };
+            let Ok(world) = e3d_model::transform::world_matrix(&el) else {
+                continue;
+            };
+            if let Some(raw_aabb) = transform_local_bounds(&world, lmin, lmax)
+                && let Some(clipped) = clip_negative_to_host(&raw_aabb, &host_aabb)
+            {
+                out.push((refno, noun, clipped));
+            }
+        }
+        Some(out)
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some(computed) = computed else {
+        return Arc::new(Vec::new());
+    };
+    let arc = Arc::new(computed);
+    if let Some(h) = hosts_hash {
+        let lock = NEG_MEMO.get_or_init(|| std::sync::RwLock::new(Vec::new()));
+        if let Ok(mut guard) = lock.write() {
+            guard.retain(|(e, hh, _)| !(*e == epoch && *hh == h));
+            if guard.len() >= 4 {
+                guard.remove(0);
+            }
+            guard.push((epoch, h, Arc::clone(&arc)));
+        }
+    }
+    arc
+}
+
+fn negative_local_bounds(
+    el: &e3d_io::db_element::DbElement,
+    noun: &str,
+) -> Option<([f64; 3], [f64; 3])> {
+    // 排除建筑级大尺度布尔挖空（如直径 33m 的安全壳环形楼板掏空 NCYL），并对超长冲孔高度做有限截断后再与宿主相交裁剪。
+    const MAX_OPENING_SPAN_MM: f64 = 8000.0;
+    const MAX_CYL_DIAM_MM: f64 = 6000.0;
+    const MAX_PUNCH_DEPTH_MM: f64 = 20000.0;
+    match noun {
+        "NBOX" => {
+            let x = el.get_double("XLEN").ok().flatten()?;
+            let y = el.get_double("YLEN").ok().flatten()?;
+            let z = el.get_double("ZLEN").ok().flatten()?;
+            if !(x > 0.0 && y > 0.0 && z > 0.0 && x.min(y).min(z) <= MAX_OPENING_SPAN_MM)
+                || (x > MAX_OPENING_SPAN_MM && y > MAX_OPENING_SPAN_MM)
+            {
+                return None;
+            }
+            let xc = x.min(MAX_PUNCH_DEPTH_MM);
+            let yc = y.min(MAX_PUNCH_DEPTH_MM);
+            let zc = z.min(MAX_PUNCH_DEPTH_MM);
+            Some(([-0.5 * xc, -0.5 * yc, -0.5 * zc], [0.5 * xc, 0.5 * yc, 0.5 * zc]))
+        }
+        "NCYL" => {
+            let d = el.get_double("DIAM").ok().flatten()?;
+            let h = el.get_double("HEIG").ok().flatten()?.abs();
+            if !(d > 0.0 && d <= MAX_CYL_DIAM_MM && h > 0.0) {
+                return None;
+            }
+            let hc = h.min(MAX_PUNCH_DEPTH_MM);
+            Some(([-0.5 * d, -0.5 * d, -0.5 * hc], [0.5 * d, 0.5 * d, 0.5 * hc]))
+        }
+        "NXTR" => {
+            let h = el.get_double("HEIG").ok().flatten()?;
+            if h.abs() <= 0.0 {
+                return None;
+            }
+            let mut min_x = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            if let Ok(loops) = el.members() {
+                for lp in loops {
+                    if let Ok(verts) = lp.members() {
+                        for vert in verts {
+                            if let Ok(Some([vx, vy, _])) = vert.get_position("POS") {
+                                min_x = min_x.min(vx);
+                                max_x = max_x.max(vx);
+                                min_y = min_y.min(vy);
+                                max_y = max_y.max(vy);
+                            }
+                        }
+                    }
+                }
+            }
+            let hc = h.clamp(-MAX_PUNCH_DEPTH_MM, MAX_PUNCH_DEPTH_MM);
+            (min_x.is_finite()
+                && max_x > min_x
+                && max_y > min_y
+                && (max_x - min_x) <= MAX_OPENING_SPAN_MM
+                && (max_y - min_y) <= MAX_OPENING_SPAN_MM)
+                .then_some(([min_x, min_y, 0.0f64.min(hc)], [max_x, max_y, 0.0f64.max(hc)]))
+        }
+        _ => None,
+    }
+}
+
+fn clip_negative_to_host(neg: &Aabb, host: &Aabb) -> Option<Aabb> {
+    let mins = Point::new(
+        neg.mins.x.max(host.mins.x),
+        neg.mins.y.max(host.mins.y),
+        neg.mins.z.max(host.mins.z),
+    );
+    let maxs = Point::new(
+        neg.maxs.x.min(host.maxs.x),
+        neg.maxs.y.min(host.maxs.y),
+        neg.maxs.z.min(host.maxs.z),
+    );
+    (mins.x <= maxs.x && mins.y <= maxs.y && mins.z <= maxs.z).then(|| Aabb::new(mins, maxs))
+}
+
+fn transform_local_bounds(
+    world: &glam::DMat4,
+    lmin: [f64; 3],
+    lmax: [f64; 3],
+) -> Option<Aabb> {
+    let mut mins = [f32::INFINITY; 3];
+    let mut maxs = [f32::NEG_INFINITY; 3];
+    for &x in &[lmin[0], lmax[0]] {
+        for &y in &[lmin[1], lmax[1]] {
+            for &z in &[lmin[2], lmax[2]] {
+                let p = world.transform_point3(glam::DVec3::new(x, y, z));
+                if !p.is_finite() {
+                    return None;
+                }
+                mins[0] = mins[0].min(p.x as f32);
+                mins[1] = mins[1].min(p.y as f32);
+                mins[2] = mins[2].min(p.z as f32);
+                maxs[0] = maxs[0].max(p.x as f32);
+                maxs[1] = maxs[1].max(p.y as f32);
+                maxs[2] = maxs[2].max(p.z as f32);
+            }
+        }
+    }
+    Some(Aabb::new(mins.into(), maxs.into()))
+}
+
+/// 全量跑规则（AABB 口径），即 [`run_with`] 的缺省选项。
+pub async fn run(ids: Option<Vec<String>>, attrs: Arc<dyn ElementAttributes>) -> RuleCheckResponse {
+    run_with(ids, attrs, RunOptions::default()).await
+}
+
+/// 单次空间校验/增量重算共享的不可变空间快照（避免脏锥扩圈与规则评测之间发生 TOCTOU 快照分裂或重复读树/读管身库）。
+pub struct SpatialSnapshot {
+    pub entries: Vec<Item>,
+    pub tubes: HashMap<RefU64, Aabb>,
+    pub equipment: HashMap<RefU64, Aabb>,
+    pub tree_state: String,
+    pub ready: bool,
+    pub warnings: Vec<String>,
+    pub tube_read_failed: bool,
+}
+
+/// 读取一次完整的空间快照（`GLOBAL_AABB_TREE` + 负几何孔洞 + 隐式管身并集盒 + 设备并集盒）。
+pub async fn load_spatial_snapshot(
+    rules: &[&'static RuleSpec],
+    attrs: Arc<dyn ElementAttributes>,
+    load_all_nouns: bool,
+) -> Arc<SpatialSnapshot> {
+    let mut warnings = Vec::new();
+    let wanted_nouns = if load_all_nouns { None } else { all_nouns(rules) };
+    let (mut entries, tree_state, ready) = {
         let tree = GLOBAL_AABB_TREE.read().await;
         let (state_label, ready) = crate::host::host().spatial_tree_state();
         let entries = if ready {
-            let nouns = all_nouns(&rules);
-            collect_tree_entries(&tree, nouns.as_ref())
+            collect_tree_entries(&tree, wanted_nouns.as_ref())
         } else {
             Vec::new()
         };
@@ -3733,21 +6150,38 @@ pub async fn run(ids: Option<Vec<String>>, attrs: Arc<dyn ElementAttributes>) ->
     };
     if !ready {
         warnings.push(format!("空间树未就绪（{tree_state}），结果为空"));
+    } else if rules_need_negative_openings(rules) {
+        let existing: HashSet<RefU64> = entries.iter().map(|e| e.refno).collect();
+        let neg_openings = load_negative_openings(Arc::clone(&attrs)).await;
+        for (refno, noun, aabb) in neg_openings.iter() {
+            if !existing.contains(refno)
+                && wanted_nouns.as_ref().is_none_or(|set| set.contains(noun))
+            {
+                entries.push(Item {
+                    refno: *refno,
+                    noun: noun.clone(),
+                    aabb: *aabb,
+                    bran_hint: None,
+                });
+            }
+        }
     }
 
-    // 隐式管身并集盒：任一规则的源、目标或全物项对撞需要时读库。
-    let need_tube = rules.iter().any(|r| {
-        r.source.include_tube_union
-            || matches!(r.target, TargetSpec::Set(spec) if spec.include_tube_union)
-            || matches!(
-                r.target,
-                TargetSpec::AnyOther | TargetSpec::AnyOtherExcept(_)
-            )
-    });
+    let need_tube = load_all_nouns
+        || rules.iter().any(|r| {
+            r.source.include_tube_union
+                || matches!(r.target, TargetSpec::Set(spec) if spec.include_tube_union)
+                || matches!(
+                    r.target,
+                    TargetSpec::AnyOther | TargetSpec::AnyOtherExcept(_)
+                )
+        });
+    let mut tube_read_failed = false;
     let tubes = if need_tube {
         match crate::host::host().read_tube_index().await {
             Ok(map) => map,
             Err(error) => {
+                tube_read_failed = true;
                 warnings.push(format!("隐式管身索引读取失败，管身口径缺省: {error}"));
                 HashMap::new()
             }
@@ -3756,25 +6190,283 @@ pub async fn run(ids: Option<Vec<String>>, attrs: Arc<dyn ElementAttributes>) ->
         HashMap::new()
     };
 
-    // 评测里 same-BRAN 排除会走 attrs 同步读库，挪到阻塞线程，不占 worker。
-    let results = tokio::task::spawn_blocking(move || {
-        rules
+    let need_equipment = load_all_nouns || rules.iter().any(|rule| rule_needs_equipment(rule));
+    let (entries, equipment) = if need_equipment && !entries.is_empty() {
+        let eq_attrs = Arc::clone(&attrs);
+        tokio::task::spawn_blocking(move || {
+            let eq = equipment_unions(&entries, eq_attrs.as_ref());
+            (entries, eq)
+        })
+        .await
+        .unwrap_or_else(|_| (Vec::new(), HashMap::new()))
+    } else {
+        (entries, HashMap::new())
+    };
+
+    Arc::new(SpatialSnapshot {
+        entries,
+        tubes,
+        equipment,
+        tree_state,
+        ready,
+        warnings,
+        tube_read_failed,
+    })
+}
+
+/// 全量跑规则。`ids` 为 None/空时跑全部内置规则；未知 id 进 `warnings`。
+/// 树未 Ready 时结果为空（`tree_state` 与 `warnings` 说明），由上层决定要不要重试。
+/// `options.precise` 时 AABB 口径不过阈值的候选再读库、读盘按真实网格复核（[`precise`]）。
+pub async fn run_with(
+    ids: Option<Vec<String>>,
+    attrs: Arc<dyn ElementAttributes>,
+    options: RunOptions,
+) -> RuleCheckResponse {
+    let (rules, warnings) = {
+        let (rules, unknown) = select_rules(ids.as_deref());
+        let warnings: Vec<String> = unknown
             .iter()
-            .map(|rule| evaluate(rule, &entries, &tubes, attrs.as_ref()))
-            .collect()
+            .map(|id| format!("未知规则 id: {id}"))
+            .collect();
+        (rules, warnings)
+    };
+    let memo_attrs: Arc<dyn ElementAttributes> = Arc::new(MemoizedElementAttributes::new(attrs));
+    let snapshot = load_spatial_snapshot(&rules, Arc::clone(&memo_attrs), false).await;
+    run_with_snapshot(rules, warnings, snapshot, memo_attrs, options).await
+}
+
+/// 在已冻结的 [`SpatialSnapshot`] 上执行空间规则（供增量脏锥评测与全量回退共用同一快照，杜绝 TOCTOU 与重复读树）。
+pub async fn run_with_snapshot(
+    rules: Vec<&'static RuleSpec>,
+    mut warnings: Vec<String>,
+    snapshot: Arc<SpatialSnapshot>,
+    attrs: Arc<dyn ElementAttributes>,
+    options: RunOptions,
+) -> RuleCheckResponse {
+    let t0 = Instant::now();
+    let (scope_cfg, scope_cfg_warn) = load_scope_naming_config_with_warning();
+    if let Some(warn) = scope_cfg_warn {
+        warnings.push(warn);
+    }
+    warnings.extend(snapshot.warnings.iter().cloned());
+    let tree_state = snapshot.tree_state.clone();
+
+    // 评测里 same-BRAN 排除会走 attrs 同步读库，挪到阻塞线程，不占 worker。
+    let tag_attrs = Arc::clone(&attrs);
+    let precise_mode = options.precise;
+    let requested_scope = options.scope;
+    let threshold_overrides = options.threshold_overrides;
+    let source_filter = options.source_filter;
+    let (raws, scope_applied, scope_warnings) = tokio::task::spawn_blocking(move || {
+        let resolved_scope = requested_scope
+            .as_deref()
+            .map(|req| resolve_site_zone_scope(req, attrs.as_ref()));
+        let mut batch_cache = BatchEvalCache::new(
+            &snapshot.entries,
+            &snapshot.tubes,
+            &snapshot.equipment,
+            attrs.as_ref(),
+            resolved_scope.as_ref(),
+            &scope_cfg,
+        );
+        let raws: Vec<RawRuleResult> = rules
+            .iter()
+            .map(|rule| {
+                let mut effective = **rule;
+                if let Some(&ov) = threshold_overrides.get(rule.id) {
+                    effective.threshold_mm = ov;
+                }
+                batch_cache.evaluate_rule_with_source_filter(
+                    &effective,
+                    precise_mode,
+                    source_filter.as_deref(),
+                )
+            })
+            .collect();
+        let (applied, warns) = match resolved_scope {
+            Some(s) => (Some(s.applied), s.warnings),
+            None => (None, Vec::new()),
+        };
+        (raws, applied, warns)
     })
     .await
     .unwrap_or_else(|join| {
         warnings.push(format!("规则评测任务异常结束: {join}"));
-        Vec::new()
+        (Vec::new(), None, Vec::new())
     });
+    warnings.extend(scope_warnings);
+
+    let (exact, precise_status, precise_pairs_total, precise_pairs_capped) = if precise_mode {
+        match refine_exact(&raws, &mut warnings).await {
+            Some(run) => {
+                let status = if run.pairs_capped > 0 { "partial" } else { "full" };
+                (Some(run.map), Some(status), run.pairs_total, run.pairs_capped)
+            }
+            None => (None, Some("failed"), 0, 0),
+        }
+    } else {
+        (None, None, 0, 0)
+    };
+    let mut results: Vec<RuleResultJson> = raws
+        .into_iter()
+        .map(|raw| finalize(raw, exact.as_ref()))
+        .collect();
+
+    let reported: Vec<RefU64> = results
+        .iter()
+        .flat_map(|r| r.violations.iter())
+        .flat_map(|v| [v.source.refno, v.target.refno])
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    if !reported.is_empty() {
+        match tokio::task::spawn_blocking(move || copy_named_refnos(&reported, tag_attrs.as_ref()))
+            .await
+        {
+            Ok(copies) => tag_copy_named(&mut results, &copies),
+            Err(join) => warnings.push(format!("复制名标记任务异常结束: {join}")),
+        }
+    }
 
     RuleCheckResponse {
         tree_state,
+        precise: exact.is_some(),
+        precise_status,
+        precise_pairs_total,
+        precise_pairs_capped,
         rules_run: results.len(),
+        scope_applied,
         results,
         elapsed_ms: t0.elapsed().as_millis(),
         warnings,
+    }
+}
+
+struct RefineExactRun {
+    map: precise::ExactMap,
+    pairs_total: usize,
+    pairs_capped: usize,
+}
+
+/// 按无序规范对归并全部可复核规则的候选对（上界取最大、优先按最小 AABB 实测距排序），并按 `cap` 切分
+/// 本次精算请求与超限保留对。
+fn collect_precise_requests(
+    raws: &[RawRuleResult],
+    cap: usize,
+) -> (Vec<precise::PairRequest>, Vec<(precise::Side, precise::Side)>) {
+    let mut bounds: HashMap<(precise::Side, precise::Side), (f32, f32)> = HashMap::new();
+    for raw in raws.iter().filter(|raw| precise_refinable(&raw.rule)) {
+        for finding in &raw.findings {
+            let source = precise::Side::of(finding.source_refno, &finding.source_noun);
+            for cand in &finding.candidates {
+                let target = precise::Side::of(cand.refno, &cand.noun);
+                let key = precise::canonical_pair(source, target);
+                let bound = finding.threshold_mm as f32
+                    + finding.source_pad_mm
+                    + cand.pad_mm
+                    + PRECISE_BOUND_SLACK_MM;
+                let aabb_mm = cand.measured as f32;
+                bounds
+                    .entry(key)
+                    .and_modify(|(kept_bound, min_aabb)| {
+                        *kept_bound = kept_bound.max(bound);
+                        *min_aabb = min_aabb.min(aabb_mm);
+                    })
+                    .or_insert((bound, aabb_mm));
+            }
+        }
+    }
+    if bounds.len() <= cap {
+        let requests = bounds
+            .into_iter()
+            .map(|((source, target), (bound_mm, _))| precise::PairRequest {
+                source,
+                target,
+                bound_mm,
+            })
+            .collect();
+        return (requests, Vec::new());
+    }
+    let mut ordered: Vec<((precise::Side, precise::Side), f32, f32)> = bounds
+        .into_iter()
+        .map(|(pair, (bound_mm, min_aabb))| (pair, bound_mm, min_aabb))
+        .collect();
+    ordered.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+    let mut requests = Vec::with_capacity(cap);
+    let mut capped = Vec::with_capacity(ordered.len().saturating_sub(cap));
+    for (idx, ((source, target), bound_mm, _)) in ordered.into_iter().enumerate() {
+        if idx < cap {
+            requests.push(precise::PairRequest {
+                source,
+                target,
+                bound_mm,
+            });
+        } else {
+            capped.push((source, target));
+        }
+    }
+    (requests, capped)
+}
+
+/// 收集可复核规则的无序候选对，读叶子行、拼网格、求精确外表面距。同一无序对在多条规则或双向互检里
+/// 只算一次；超过 [`MAX_PRECISE_PAIRS`] 时优先精算最紧的前 `MAX_PRECISE_PAIRS` 对，其余记 `Capped` 保留估算。
+async fn refine_exact(
+    raws: &[RawRuleResult],
+    warnings: &mut Vec<String>,
+) -> Option<RefineExactRun> {
+    let (requests, capped_pairs) = collect_precise_requests(raws, MAX_PRECISE_PAIRS);
+    let pairs_capped = capped_pairs.len();
+    let pairs_total = requests.len() + pairs_capped;
+    if pairs_total == 0 {
+        return Some(RefineExactRun {
+            map: precise::ExactMap::new(),
+            pairs_total: 0,
+            pairs_capped: 0,
+        });
+    }
+    if pairs_capped > 0 {
+        warnings.push(format!(
+            "精确复核无序候选 {pairs_total} 对超过上限 {MAX_PRECISE_PAIRS}，已优先精算前 {} 对，其余 {pairs_capped} 对按 AABB 口径保留",
+            requests.len()
+        ));
+    }
+    let refnos: HashSet<RefU64> = requests
+        .iter()
+        .flat_map(|request| [request.source.refno, request.target.refno])
+        .collect();
+    let (rows, fetch_warnings) = if refnos.is_empty() {
+        (HashMap::new(), Vec::new())
+    } else {
+        precise::fetch_rows(&SUL_DB, refnos, precise::FETCH_CONCURRENCY).await
+    };
+    warnings.extend(fetch_warnings);
+    let meshes_dir = crate::host::host().meshes_dir();
+    let pair_count = requests.len();
+    match tokio::task::spawn_blocking(move || precise::compute(&requests, &rows, &meshes_dir)).await
+    {
+        Ok(mut exact) => {
+            let unavailable = exact
+                .values()
+                .filter(|outcome| matches!(outcome, precise::ExactOutcome::Unavailable))
+                .count();
+            if unavailable > 0 {
+                warnings.push(format!(
+                    "精确复核 {pair_count} 对候选中 {unavailable} 对缺网格，按 AABB 口径保留"
+                ));
+            }
+            for pair in capped_pairs {
+                exact.insert(pair, precise::ExactOutcome::Capped);
+            }
+            Some(RefineExactRun {
+                map: exact,
+                pairs_total,
+                pairs_capped,
+            })
+        }
+        Err(join) => {
+            warnings.push(format!("精确复核任务异常结束，本次按 AABB 口径出结果: {join}"));
+            None
+        }
     }
 }
 
@@ -3799,7 +6491,9 @@ mod tests {
 
     struct StubAttrs {
         brans: HashMap<RefU64, RefU64>,
+        owners: HashMap<RefU64, RefU64>,
         names: HashMap<RefU64, String>,
+        nouns: HashMap<RefU64, String>,
         attrs: HashMap<(RefU64, &'static str), String>,
         specs: HashMap<RefU64, i64>,
         ancestors: HashMap<(RefU64, &'static str), (RefU64, String)>,
@@ -3812,6 +6506,9 @@ mod tests {
         fn name_of(&self, refno: RefU64) -> Option<String> {
             self.names.get(&refno).cloned()
         }
+        fn noun_of(&self, refno: RefU64) -> Option<String> {
+            self.nouns.get(&refno).cloned()
+        }
         fn spec_value_of(&self, refno: RefU64) -> i64 {
             self.specs
                 .get(&refno)
@@ -3820,6 +6517,9 @@ mod tests {
         }
         fn branch_root_of(&self, refno: RefU64) -> Option<RefU64> {
             self.brans.get(&refno).copied()
+        }
+        fn owner_of(&self, refno: RefU64) -> Option<RefU64> {
+            self.owners.get(&refno).copied()
         }
         fn attr_string_of(&self, refno: RefU64, key: &str) -> Option<String> {
             self.attrs
@@ -3837,7 +6537,9 @@ mod tests {
     fn attrs() -> StubAttrs {
         StubAttrs {
             brans: HashMap::new(),
+            owners: HashMap::new(),
             names: HashMap::new(),
+            nouns: HashMap::new(),
             attrs: HashMap::new(),
             specs: HashMap::new(),
             ancestors: HashMap::new(),
@@ -4497,10 +7199,10 @@ mod tests {
             1
         );
 
-        // layout-008: 同一根或跨管两阀门相距 80 mm < 100 → 去重 1 条违规
+        // layout-008: 跨管两平行阀门相距 80 mm < 100 → 去重 1 条违规
         let v_pair = entries_of(&[
             bbox(1, "VALV", [0.0, 0.0, 0.0], [50.0, 50.0, 50.0]),
-            bbox(2, "VALV", [130.0, 0.0, 0.0], [180.0, 50.0, 50.0]),
+            bbox(10, "VALV", [130.0, 0.0, 0.0], [180.0, 50.0, 50.0]),
         ]);
         assert_eq!(
             evaluate(r8, &v_pair, &HashMap::new(), &stub).violation_total,
@@ -5513,5 +8215,1134 @@ mod tests {
             evaluate(r25, &entries, &HashMap::new(), &stub).violation_total,
             1
         );
+    }
+
+    fn rule_by_id(id: &str) -> &'static RuleSpec {
+        RULES.iter().find(|r| r.id == id).expect("builtin rule")
+    }
+
+    fn cand(refno: u64, noun: &str, measured: f32) -> Candidate {
+        Candidate {
+            refno: RefU64(refno),
+            noun: noun.to_string(),
+            measured,
+            pad_mm: 0.0,
+            same_owner_branch_junction: false,
+        }
+    }
+
+    fn finding(refno: u64, threshold_mm: f64, candidates: Vec<Candidate>) -> Finding {
+        Finding {
+            source_refno: RefU64(refno),
+            source_noun: "ELBO".to_string(),
+            source_pad_mm: 0.0,
+            threshold_mm,
+            candidates,
+        }
+    }
+
+    fn raw_of(id: &str, findings: Vec<Finding>) -> RawRuleResult {
+        RawRuleResult {
+            rule: *rule_by_id(id),
+            source_items: findings.len(),
+            target_items: 0,
+            findings,
+        }
+    }
+
+    fn exact_of(pairs: &[(u64, u64, precise::ExactOutcome)]) -> precise::ExactMap {
+        pairs
+            .iter()
+            .map(|&(source, target, outcome)| {
+                (
+                    (
+                        precise::Side::of(RefU64(source), "ELBO"),
+                        precise::Side::of(RefU64(target), "PANE"),
+                    ),
+                    outcome,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn precise_refinable_covers_min_clearance_rules_only() {
+        assert!(precise_refinable(rule_by_id("layout-001")));
+        assert!(precise_refinable(rule_by_id("hyd-001-2")));
+        assert!(precise_refinable(rule_by_id("layout-004")));
+        assert!(!precise_refinable(rule_by_id("hvac-005")), "Lte 上限规则不复核");
+        assert!(
+            !precise_refinable(rule_by_id("elec-009")),
+            "斜上方取高差的口径不复核"
+        );
+        assert!(
+            rules_catalog()
+                .iter()
+                .any(|row| row.id == "layout-001" && row.precise_refinable)
+        );
+    }
+
+    #[test]
+    fn evaluate_raw_precise_keeps_every_failing_candidate_in_order() {
+        let entries = entries_of(&[
+            bbox(1, "TUBE", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+            bbox(2, "WALL", [60.0, 0.0, 0.0], [70.0, 10.0, 10.0]),
+            bbox(3, "PANE", [-5_000.0, -5_000.0, -5_000.0], [5_000.0, 5_000.0, 5_000.0]),
+            bbox(4, "WALL", [80.0, 50.0, 0.0], [90.0, 60.0, 10.0]),
+        ]);
+        let rule = rule_by_id("layout-001");
+        let aabb = evaluate_raw(rule, &entries, &HashMap::new(), &HashMap::new(), &attrs(), false);
+        assert_eq!(aabb.findings.len(), 1);
+        let nearest: Vec<u64> = aabb.findings[0].candidates.iter().map(|c| c.refno.0).collect();
+        assert_eq!(nearest, vec![3], "缺省口径只留最近的一个");
+        let all = evaluate_raw(rule, &entries, &HashMap::new(), &HashMap::new(), &attrs(), true);
+        let failing: Vec<u64> = all.findings[0].candidates.iter().map(|c| c.refno.0).collect();
+        assert_eq!(
+            failing,
+            vec![3, 2, 4],
+            "精确口径留下全部不过阈值的候选，按 AABB 实测升序"
+        );
+    }
+
+    #[test]
+    fn precise_clears_false_positive_when_exact_distance_passes() {
+        let raw = raw_of("layout-001", vec![finding(1, 100.0, vec![cand(3, "PANE", 0.0)])]);
+        let exact = exact_of(&[(1, 3, precise::ExactOutcome::Beyond(101.0))]);
+        let result = finalize(raw, Some(&exact));
+        assert_eq!(result.violation_total, 0);
+        let stats = result.precise.expect("precise stats");
+        assert!(stats.refinable);
+        assert_eq!(
+            (stats.aabb_findings, stats.candidates, stats.exact, stats.cleared),
+            (1, 1, 1, 1)
+        );
+    }
+
+    #[test]
+    fn precise_falls_through_to_next_candidate_and_reports_exact_value() {
+        // 最近的巨盒（AABB 0 mm）精确距 1060 mm 清掉；下一面墙精确距 40 mm 仍是真违规。
+        let raw = raw_of(
+            "layout-001",
+            vec![finding(1, 100.0, vec![cand(3, "PANE", 0.0), cand(2, "WALL", 30.0)])],
+        );
+        let exact = exact_of(&[
+            (1, 3, precise::ExactOutcome::distance(1_060.0)),
+            (1, 2, precise::ExactOutcome::distance(40.0)),
+        ]);
+        let result = finalize(raw, Some(&exact));
+        assert_eq!(result.violation_total, 1);
+        let violation = &result.violations[0];
+        assert_eq!(violation.target.refno.0, 2);
+        assert!((violation.measured_mm - 40.0).abs() < 1e-3);
+        assert!((violation.margin_mm + 60.0).abs() < 1e-3);
+        assert_eq!(violation.accuracy, ACCURACY_EXACT_SURFACE);
+        assert_eq!(violation.exact_surface_mm, Some(40.0));
+    }
+
+    #[test]
+    fn precise_keeps_aabb_violation_when_mesh_is_unavailable() {
+        let raw = raw_of("layout-001", vec![finding(1, 100.0, vec![cand(3, "PANE", 0.0)])]);
+        let result = finalize(raw, Some(&precise::ExactMap::new()));
+        assert_eq!(result.violation_total, 1);
+        assert_eq!(result.violations[0].accuracy, ACCURACY_AABB);
+        assert_eq!(result.violations[0].exact_surface_mm, None);
+        assert_eq!(result.precise.expect("precise stats").unavailable, 1);
+    }
+
+    #[test]
+    fn precise_subtracts_insulation_pads_and_keeps_strict_gt() {
+        // hyd-001-2：Gt 100，源按 INSU 外扩 50 mm。精确距 150 → 净距 100，严格大于不成立，仍违规。
+        let mut insulated = finding(1, 100.0, vec![cand(3, "PANE", 0.0)]);
+        insulated.source_pad_mm = 50.0;
+        let kept = finalize(
+            raw_of("hyd-001-2", vec![insulated.clone()]),
+            Some(&exact_of(&[(1, 3, precise::ExactOutcome::distance(150.0))])),
+        );
+        assert_eq!(kept.violation_total, 1);
+        assert!((kept.violations[0].measured_mm - 100.0).abs() < 1e-3);
+        let cleared = finalize(
+            raw_of("hyd-001-2", vec![insulated]),
+            Some(&exact_of(&[(1, 3, precise::ExactOutcome::distance(150.5))])),
+        );
+        assert_eq!(cleared.violation_total, 0);
+    }
+
+    #[test]
+    fn precise_vertical_metric_only_clears_and_keeps_its_own_measure() {
+        // layout-004 竖向净空：精确外表面距只用来剔除，保留的违规仍报 AABB 竖向实测。
+        let kept = finalize(
+            raw_of("layout-004", vec![finding(1, 300.0, vec![cand(3, "PANE", 120.0)])]),
+            Some(&exact_of(&[(1, 3, precise::ExactOutcome::distance(150.0))])),
+        );
+        assert_eq!(kept.violation_total, 1);
+        assert!((kept.violations[0].measured_mm - 120.0).abs() < 1e-3);
+        assert_eq!(kept.violations[0].accuracy, ACCURACY_AABB);
+        assert_eq!(kept.violations[0].exact_surface_mm, Some(150.0));
+        let cleared = finalize(
+            raw_of("layout-004", vec![finding(1, 300.0, vec![cand(3, "PANE", 120.0)])]),
+            Some(&exact_of(&[(1, 3, precise::ExactOutcome::Beyond(301.0))])),
+        );
+        assert_eq!(cleared.violation_total, 0);
+    }
+
+    #[test]
+    fn precise_leaves_non_refinable_rules_untouched() {
+        let result = finalize(
+            raw_of("hvac-005", vec![finding(1, 100.0, vec![cand(3, "PANE", 400.0)])]),
+            Some(&exact_of(&[(1, 3, precise::ExactOutcome::Beyond(101.0))])),
+        );
+        assert_eq!(result.violation_total, 1);
+        assert_eq!(result.violations[0].accuracy, ACCURACY_AABB);
+        let stats = result.precise.expect("precise stats");
+        assert!(!stats.refinable);
+        assert_eq!(stats.candidates, 0);
+    }
+
+    #[test]
+    fn precise_dedups_pairs_after_refinement() {
+        // layout-005 互检：(1,2) 与 (2,1) 归并成一对无序请求，复核后只报一条，且 aabb = cleared + dedup_merged + kept。
+        let raws = vec![raw_of(
+            "layout-005",
+            vec![
+                finding(1, 50.0, vec![cand(2, "TUBE", 0.0)]),
+                finding(2, 50.0, vec![cand(1, "TUBE", 0.0)]),
+            ],
+        )];
+        let (requests, capped) = collect_precise_requests(&raws, 100);
+        assert_eq!(requests.len(), 1, "双向互检归并为单一无序候选对");
+        assert!(capped.is_empty());
+
+        let exact = exact_of(&[(1, 2, precise::ExactOutcome::distance(10.0))]);
+        let result = finalize(raws.into_iter().next().unwrap(), Some(&exact));
+        assert_eq!(result.violation_total, 1);
+        assert_eq!(result.violations[0].accuracy, ACCURACY_EXACT_SURFACE);
+        let stats = result.precise.expect("precise stats");
+        assert_eq!(
+            (stats.aabb_findings, stats.cleared, stats.dedup_merged, stats.kept),
+            (2, 0, 1, 1)
+        );
+    }
+
+    #[test]
+    fn dedup_pairs_preserves_secondary_violation_when_nearest_pair_already_reported() {
+        // B 最近违例是 A (10 mm，已由 A->B 报出)，次近还违例 D (15 mm)，而 D 最近违例是 E (5 mm，报 D->E)：
+        // B 不能因 B->A 被去重而漏掉与 D 的 15 mm 真违规。
+        let rule = rule_by_id("layout-005");
+        let mut stub = attrs();
+        for (item, bran) in [(1, 9001), (2, 9002), (4, 9004), (5, 9005)] {
+            stub.brans.insert(RefU64(item), RefU64(bran));
+        }
+        let entries = entries_of(&[
+            bbox(1, "TUBE", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+            bbox(2, "TUBE", [20.0, 0.0, 0.0], [30.0, 10.0, 10.0]),   // 距 1 为 10 mm
+            bbox(4, "TUBE", [45.0, 0.0, 0.0], [55.0, 10.0, 10.0]),   // 距 2 为 15 mm，距 1 为 35 mm (<50)
+            bbox(5, "TUBE", [60.0, 0.0, 0.0], [70.0, 10.0, 10.0]),   // 距 4 为 5 mm
+        ]);
+        let result = evaluate(rule, &entries, &HashMap::new(), &stub);
+        let reported_pairs: HashSet<(u64, u64)> = result
+            .violations
+            .iter()
+            .map(|v| {
+                let (a, b) = (v.source.refno.0, v.target.refno.0);
+                if a < b { (a, b) } else { (b, a) }
+            })
+            .collect();
+        assert!(reported_pairs.contains(&(1, 2)));
+        assert!(reported_pairs.contains(&(4, 5)));
+        assert!(reported_pairs.contains(&(2, 4)), "次近违规 (2,4) 不应被 (2,1) 反向去重吞掉");
+    }
+
+    #[test]
+    fn site_zone_scope_narrows_only_source_items_and_keeps_external_targets() {
+        use std::str::FromStr;
+        let mut stub = attrs();
+        let site_in = RefU64::from_str("24381_100").unwrap();
+        let zone_in = RefU64::from_str("24381_200").unwrap();
+        let equi_bad = RefU64::from_str("24381_999").unwrap();
+        stub.nouns.insert(site_in, "SITE".into());
+        stub.nouns.insert(zone_in, "ZONE".into());
+        stub.nouns.insert(equi_bad, "EQUI".into());
+        // 管 1 在 ZONE 24381_200 内；管 2 在另一区域（不在范围内），但与管 1 相距 10 mm < 50 mm；管 3 在范围外距墙近。
+        stub.brans.insert(RefU64(1), RefU64(9001));
+        stub.brans.insert(RefU64(2), RefU64(9002));
+        stub.brans.insert(RefU64(3), RefU64(9003));
+        stub.ancestors
+            .insert((RefU64(1), "ZONE"), (zone_in, "/Z-IN".into()));
+        stub.ancestors
+            .insert((RefU64(2), "ZONE"), (RefU64(201), "/Z-OUT".into()));
+        stub.ancestors
+            .insert((RefU64(3), "SITE"), (RefU64(101), "/S-OUT".into()));
+
+        let parsed = parse_scope_refnos(Some("24381_200, 24381/999")).unwrap().unwrap();
+        let scope = resolve_site_zone_scope(&parsed, &stub);
+        assert_eq!(scope.applied, vec![zone_in.to_pdms_str()]);
+        assert_eq!(scope.warnings.len(), 1, "非 SITE/ZONE 节点产生告警");
+        assert!(parse_scope_refnos(Some("not-a-refno")).is_err());
+
+        let entries = entries_of(&[
+            bbox(1, "TUBE", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+            bbox(2, "TUBE", [20.0, 0.0, 0.0], [30.0, 10.0, 10.0]),
+            bbox(3, "TUBE", [500.0, 0.0, 0.0], [510.0, 10.0, 10.0]),
+            bbox(4, "WALL", [520.0, 0.0, 0.0], [530.0, 10.0, 10.0]), // 范围外的墙靠近范围外的管 3
+            bbox(5, "WALL", [30.0, 0.0, 0.0], [40.0, 10.0, 10.0]),   // 范围外的墙靠近范围内的管 1（距 20 < 100）
+        ]);
+
+        // 1) layout-001（管对墙）：只评测 ZONE 200 内的管 1，范围外的墙 5 照常参与比对；范围外的管 3 不报
+        let raw_wall = evaluate_raw_scoped(
+            rule_by_id("layout-001"),
+            &entries,
+            &HashMap::new(),
+            &HashMap::new(),
+            &stub,
+            false,
+            Some(&scope),
+            &ScopeNamingConfig::default(),
+        );
+        let wall_res = finalize(raw_wall, None);
+        assert_eq!(wall_res.source_items, 1);
+        assert_eq!(wall_res.violation_total, 1);
+        assert_eq!(wall_res.violations[0].source.refno, RefU64(1));
+        assert_eq!(wall_res.violations[0].target.refno, RefU64(5));
+
+        // 2) layout-005（SameAsSource 管对管）：源收窄为管 1，但范围外的邻管 2 仍在目标集里，边界碰撞照报
+        let raw_pipe = evaluate_raw_scoped(
+            rule_by_id("layout-005"),
+            &entries,
+            &HashMap::new(),
+            &HashMap::new(),
+            &stub,
+            false,
+            Some(&scope),
+            &ScopeNamingConfig::default(),
+        );
+        let pipe_res = finalize(raw_pipe, None);
+        assert_eq!(pipe_res.source_items, 1);
+        assert_eq!(pipe_res.target_items, 3);
+        assert_eq!(pipe_res.violation_total, 1);
+        assert_eq!(pipe_res.violations[0].target.refno, RefU64(2));
+    }
+
+    #[test]
+    fn same_pipe_branch_fitting_junction_touching_is_exempt_while_parallel_run_still_reports() {
+        let rule = rule_by_id("layout-005");
+        let mut stub = attrs();
+        stub.brans.insert(RefU64(1), RefU64(9001));
+        stub.brans.insert(RefU64(2), RefU64(9002));
+        stub.brans.insert(RefU64(3), RefU64(9003));
+        stub.ancestors
+            .insert((RefU64(9001), "PIPE"), (RefU64(5000), "/P-A".into()));
+        stub.ancestors
+            .insert((RefU64(9002), "PIPE"), (RefU64(5000), "/P-A".into()));
+        stub.ancestors
+            .insert((RefU64(9003), "PIPE"), (RefU64(5001), "/P-B".into()));
+
+        let entries_touch = entries_of(&[
+            bbox(1, "TEE", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+            bbox(2, "TUBE", [10.5, 0.0, 0.0], [20.0, 10.0, 10.0]),
+            bbox(3, "TUBE", [-50.0, 0.0, 0.0], [-40.0, 10.0, 10.0]),
+        ]);
+        let res_touch = evaluate(rule, &entries_touch, &HashMap::new(), &stub);
+        assert_eq!(res_touch.violation_total, 1);
+        let mut pair = [
+            res_touch.violations[0].source.refno.0,
+            res_touch.violations[0].target.refno.0,
+        ];
+        pair.sort_unstable();
+        assert_eq!(pair, [1, 3], "同 PIPE 分支件相碰免报，异 PIPE 真违规照报");
+
+        let entries_parallel = entries_of(&[
+            bbox(1, "TEE", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+            bbox(2, "TUBE", [40.0, 0.0, 0.0], [50.0, 10.0, 10.0]),
+        ]);
+        assert_eq!(
+            evaluate(rule, &entries_parallel, &HashMap::new(), &stub).violation_total,
+            1
+        );
+
+        let entries_overlap_aabb = entries_of(&[
+            bbox(1, "TEE", [0.0, 0.0, 0.0], [20.0, 20.0, 20.0]),
+            bbox(2, "TUBE", [15.0, 0.0, 0.0], [35.0, 20.0, 20.0]),
+        ]);
+        let raw_precise =
+            evaluate_raw(rule, &entries_overlap_aabb, &HashMap::new(), &HashMap::new(), &stub, true);
+        let exact_parallel: precise::ExactMap = [(
+            precise::canonical_pair(
+                precise::Side::of(RefU64(1), "TEE"),
+                precise::Side::of(RefU64(2), "TUBE"),
+            ),
+            precise::ExactOutcome::distance(30.0),
+        )]
+        .into_iter()
+        .collect();
+        let refined_parallel = finalize(raw_precise.clone(), Some(&exact_parallel));
+        assert_eq!(refined_parallel.violation_total, 1, "精确距 30 mm > 1 mm，不能因 AABB=0 被误免");
+
+        let exact_touch: precise::ExactMap = [(
+            precise::canonical_pair(
+                precise::Side::of(RefU64(1), "TEE"),
+                precise::Side::of(RefU64(2), "TUBE"),
+            ),
+            precise::ExactOutcome::distance(0.0),
+        )]
+        .into_iter()
+        .collect();
+        let refined_touch = finalize(raw_precise, Some(&exact_touch));
+        assert_eq!(refined_touch.violation_total, 0, "精确距 0 mm ≤ 1 mm，免报");
+    }
+
+    #[test]
+    fn partial_refinement_prioritizes_tightest_pairs_and_tracks_capped_candidates() {
+        let raws = vec![raw_of(
+            "layout-001",
+            vec![
+                finding(1, 100.0, vec![cand(10, "PANE", 40.0)]),
+                finding(2, 100.0, vec![cand(11, "PANE", 0.0)]),
+                finding(3, 100.0, vec![cand(12, "PANE", 80.0)]),
+            ],
+        )];
+        let (requests, capped) = collect_precise_requests(&raws, 2);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(capped.len(), 1);
+        assert_eq!(capped[0], precise::canonical_pair(
+            precise::Side::of(RefU64(3), "ELBO"),
+            precise::Side::of(RefU64(12), "PANE"),
+        ));
+
+        let mut map = exact_of(&[
+            (2, 11, precise::ExactOutcome::Beyond(101.0)),
+            (1, 10, precise::ExactOutcome::distance(55.0)),
+        ]);
+        for pair in capped {
+            map.insert(pair, precise::ExactOutcome::Capped);
+        }
+        let result = finalize(raws.into_iter().next().unwrap(), Some(&map));
+        let stats = result.precise.expect("precise stats");
+        assert_eq!(
+            (stats.aabb_findings, stats.exact, stats.capped, stats.cleared, stats.kept),
+            (3, 2, 1, 1, 2)
+        );
+    }
+
+    #[test]
+    fn aabb_mode_omits_precise_stats() {
+        let result = finalize(
+            raw_of("layout-001", vec![finding(1, 100.0, vec![cand(3, "PANE", 0.0)])]),
+            None,
+        );
+        assert!(result.precise.is_none());
+        assert_eq!(result.violation_total, 1);
+        assert_eq!(result.violations[0].accuracy, ACCURACY_AABB);
+    }
+
+    fn linked_pipes() -> StubAttrs {
+        let mut stub = attrs();
+        stub.brans.insert(RefU64(1), RefU64(9000));
+        stub.brans.insert(RefU64(3), RefU64(9001));
+        stub.brans.insert(RefU64(4), RefU64(9002));
+        stub
+    }
+
+    #[test]
+    fn bran_head_linked_to_the_other_bran_is_not_a_clearance_violation() {
+        // layout-005：支管 BRAN 9001 的 HREF 指向主管 BRAN 9000，接口处两件相距 10 mm < 50 不算违规。
+        let rule = rule_by_id("layout-005");
+        let entries = entries_of(&[
+            bbox(1, "TUBE", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+            bbox(3, "ELBO", [20.0, 0.0, 0.0], [30.0, 10.0, 10.0]),
+        ]);
+        let mut stub = linked_pipes();
+        assert_eq!(evaluate(rule, &entries, &HashMap::new(), &stub).violation_total, 1);
+        stub.attrs
+            .insert((RefU64(9001), "HREF"), RefU64(9000).to_pdms_str());
+        assert_eq!(evaluate(rule, &entries, &HashMap::new(), &stub).violation_total, 0);
+    }
+
+    #[test]
+    fn bran_tail_linked_to_the_other_element_is_not_a_clearance_violation() {
+        let rule = rule_by_id("layout-005");
+        let entries = entries_of(&[
+            bbox(1, "TUBE", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+            bbox(3, "ELBO", [20.0, 0.0, 0.0], [30.0, 10.0, 10.0]),
+        ]);
+        let mut stub = linked_pipes();
+        stub.attrs
+            .insert((RefU64(9000), "TREF"), RefU64(3).to_pdms_str());
+        assert_eq!(evaluate(rule, &entries, &HashMap::new(), &stub).violation_total, 0);
+    }
+
+    #[test]
+    fn linked_neighbor_does_not_mask_an_unlinked_violation() {
+        // 管 1 与相连的支管件 3 贴合（排除），与不相连的管 4 相距 40 mm < 50 仍违规；3 与 4 相距 50 mm 过阈值。
+        let rule = rule_by_id("layout-005");
+        let entries = entries_of(&[
+            bbox(1, "TUBE", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+            bbox(3, "ELBO", [10.0, 0.0, 0.0], [20.0, 10.0, 10.0]),
+            bbox(4, "TUBE", [-50.0, 0.0, 0.0], [-40.0, 10.0, 10.0]),
+        ]);
+        let mut stub = linked_pipes();
+        stub.attrs
+            .insert((RefU64(9001), "HREF"), RefU64(9000).to_pdms_str());
+        let result = evaluate(rule, &entries, &HashMap::new(), &stub);
+        assert_eq!(result.violation_total, 1);
+        let mut pair = [result.violations[0].source.refno.0, result.violations[0].target.refno.0];
+        pair.sort_unstable();
+        assert_eq!(pair, [1, 4]);
+        let raw = evaluate_raw(rule, &entries, &HashMap::new(), &HashMap::new(), &stub, true);
+        let from_1: Vec<u64> = raw
+            .findings
+            .iter()
+            .filter(|f| f.source_refno.0 == 1)
+            .flat_map(|f| f.candidates.iter().map(|c| c.refno.0))
+            .collect();
+        assert_eq!(from_1, vec![4], "精确口径圈候选时同样排除相连件");
+    }
+
+    #[test]
+    fn equipment_rules_see_equipment_through_member_primitives() {
+        // 设备在空间树上没有自己的条目：变压器 /T1-TR 的几何是名下的 CYLI 10 与 BOX 11。
+        let rule = rule_by_id("elec-014");
+        let gap = (rule.threshold_mm / 2.0) as f32;
+        let entries = entries_of(&[
+            bbox(10, "CYLI", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+            bbox(11, "BOX", [10.0, 0.0, 0.0], [20.0, 10.0, 10.0]),
+            bbox(2, "WALL", [20.0 + gap, 0.0, 0.0], [30.0 + gap, 10.0, 10.0]),
+        ]);
+        let mut stub = attrs();
+        stub.names.insert(RefU64(100), "/T1-TR".to_string());
+        for member in [10, 11] {
+            stub.ancestors
+                .insert((RefU64(member), "EQUI"), (RefU64(100), "/T1-TR".to_string()));
+        }
+        let unions = equipment_unions(&entries, &stub);
+        let merged = unions.get(&RefU64(100)).expect("equipment union");
+        assert_eq!((merged.mins.x, merged.maxs.x), (0.0, 20.0));
+        let result = evaluate(rule, &entries, &HashMap::new(), &stub);
+        assert_eq!(result.violation_total, 1);
+        assert_eq!(result.violations[0].source.refno.0, 100);
+        assert_eq!(result.violations[0].source.noun, "EQUI");
+        assert_eq!(result.violations[0].target.refno.0, 2);
+    }
+
+    #[test]
+    fn equipment_rules_collect_every_noun_so_member_primitives_are_available() {
+        assert!(rule_needs_equipment(rule_by_id("elec-014")));
+        assert!(!rule_needs_equipment(rule_by_id("layout-001")));
+        assert!(all_nouns(&[rule_by_id("elec-014")]).is_none());
+        assert!(all_nouns(&[rule_by_id("layout-001")]).is_some());
+    }
+
+    #[test]
+    fn instrument_tubing_bran_follows_insthb_site_and_itub_zone() {
+        let mut stub = attrs();
+        stub.ancestors
+            .insert((RefU64(9000), "ZONE"), (RefU64(80), "/1RCP-ITUB".to_string()));
+        stub.ancestors
+            .insert((RefU64(9000), "SITE"), (RefU64(81), "/1RCP-INSTHB".to_string()));
+        stub.ancestors
+            .insert((RefU64(9001), "ZONE"), (RefU64(82), "/1RCP-PIPE".to_string()));
+        assert!(is_instrument_tubing_bran(RefU64(9000), &stub));
+        assert!(!is_instrument_tubing_bran(RefU64(9001), &stub));
+    }
+
+    #[test]
+    fn copy_names_follow_the_e3d_copy_prefix() {
+        assert!(is_copy_name("/Copy-of-1RCS384MP-YK/308VP"));
+        assert!(is_copy_name("Copy-(2)-of-1RCV0111"));
+        assert!(!is_copy_name("/1RCV0111A-60.3-TMC-R58-R230/B1"));
+        assert!(!is_copy_name("/Copy-(x)-of-A"));
+        assert!(!is_copy_name("/Copy-()-of-A"));
+        assert!(!is_copy_name("/Copyright-of-A"));
+    }
+
+    #[test]
+    fn violations_touching_a_copy_are_tagged_without_changing_the_verdict() {
+        let mut stub = attrs();
+        stub.ancestors.insert(
+            (RefU64(1), "BRAN"),
+            (RefU64(10), "/Copy-(2)-of-1RCV0111A/B1".to_string()),
+        );
+        stub.ancestors
+            .insert((RefU64(2), "BRAN"), (RefU64(20), "/1RCV0111A/B1".to_string()));
+        stub.ancestors
+            .insert((RefU64(5), "PIPE"), (RefU64(50), "/Copy-of-1RCS0064".to_string()));
+        stub.names.insert(RefU64(3), "/Copy-of-VALVE-7".to_string());
+        let copies = copy_named_refnos(
+            &[RefU64(1), RefU64(2), RefU64(3), RefU64(4), RefU64(5)],
+            &stub,
+        );
+        assert_eq!(copies, HashSet::from([RefU64(1), RefU64(3), RefU64(5)]));
+
+        let rules = select_rules(Some(&["layout-001".to_string()])).0;
+        let entries = entries_of(&[
+            bbox(1, "TUBE", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+            bbox(2, "WALL", [90.0, 0.0, 0.0], [100.0, 10.0, 10.0]),
+        ]);
+        let mut results = vec![evaluate(rules[0], &entries, &HashMap::new(), &stub)];
+        assert!(!results[0].violations[0].copy_named);
+        assert!(serde_json::to_value(&results[0].violations[0]).unwrap()["copy_named"].is_null());
+
+        tag_copy_named(&mut results, &copies);
+        assert_eq!(results[0].violation_total, 1);
+        assert!((results[0].violations[0].measured_mm - 80.0).abs() < 1e-3);
+        assert!(results[0].violations[0].copy_named);
+        assert_eq!(
+            serde_json::to_value(&results[0].violations[0]).unwrap()["copy_named"],
+            serde_json::Value::Bool(true)
+        );
+    }
+
+    #[test]
+    fn rule_catalog_and_results_expose_exact_and_related_rule_relations() {
+        let catalog = rules_catalog();
+        let r022 = catalog.iter().find(|r| r.id == "layout-022").unwrap();
+        let r023 = catalog.iter().find(|r| r.id == "layout-023").unwrap();
+        assert_eq!(
+            r022.relation.map(|x| (x.kind, x.peer_id, x.is_secondary)),
+            Some(("exact", "layout-023", false))
+        );
+        assert_eq!(
+            r023.relation.map(|x| (x.kind, x.peer_id, x.is_secondary)),
+            Some(("exact", "layout-022", true))
+        );
+        let r001 = catalog.iter().find(|r| r.id == "layout-001").unwrap();
+        assert_eq!(
+            r001.relation.map(|x| (x.kind, x.peer_id)),
+            Some(("related", "hyd-001-2"))
+        );
+        // 方向相反的 layout-004 与 hyd-005、以及传感器约束相反的 inst-013 与 inst-019 不得标记为等价/关联重报
+        assert!(rule_relation_of("layout-004").is_none());
+        assert!(rule_relation_of("hyd-005").is_none());
+        assert!(rule_relation_of("inst-013").is_none());
+        assert!(rule_relation_of("inst-019").is_none());
+    }
+
+    #[test]
+    fn pipe_and_hvac_flange_rules_do_not_cross_report_between_disciplines() {
+        let mut st = attrs();
+        // 法兰 1 属工艺管道 PIPE 500；法兰 2（SJOI）属通风风管 HVAC 600；墙 10 距两者均为 20 mm < 50 mm
+        st.ancestors
+            .insert((RefU64(1), "PIPE"), (RefU64(500), "/1RCV001".into()));
+        st.ancestors
+            .insert((RefU64(2), "HVAC"), (RefU64(600), "/1CAM-HVAC".into()));
+        let entries = entries_of(&[
+            bbox(1, "FLAN", [0.0, 0.0, 0.0], [50.0, 50.0, 50.0]),
+            bbox(2, "SJOI", [0.0, 200.0, 0.0], [50.0, 250.0, 50.0]),
+            bbox(10, "WALL", [70.0, -100.0, 0.0], [120.0, 400.0, 500.0]),
+        ]);
+        let r_layout = select_rules(Some(&["layout-002".to_string()])).0[0];
+        let r_hyd = select_rules(Some(&["hyd-001-3".to_string()])).0[0];
+        let r_hvac = select_rules(Some(&["hvac-002".to_string()])).0[0];
+
+        let res_layout = evaluate(r_layout, &entries, &HashMap::new(), &st);
+        let res_hyd = evaluate(r_hyd, &entries, &HashMap::new(), &st);
+        let res_hvac = evaluate(r_hvac, &entries, &HashMap::new(), &st);
+
+        assert_eq!(res_layout.violation_total, 1);
+        assert_eq!(res_layout.violations[0].source.refno, RefU64(1));
+        assert_eq!(res_hyd.violation_total, 1);
+        assert_eq!(res_hyd.violations[0].source.refno, RefU64(1));
+        assert_eq!(res_hvac.violation_total, 1);
+        assert_eq!(res_hvac.violations[0].source.refno, RefU64(2));
+    }
+
+    #[test]
+    fn memoized_element_attributes_queries_inner_at_most_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingAttrs {
+            names: AtomicUsize,
+            attrs: AtomicUsize,
+            ancestors: AtomicUsize,
+            brans: AtomicUsize,
+            ispes: AtomicUsize,
+        }
+        impl ElementAttributes for CountingAttrs {
+            fn dbnum_of(&self, _: RefU64) -> Option<u32> {
+                Some(1)
+            }
+            fn name_of(&self, refno: RefU64) -> Option<String> {
+                self.names.fetch_add(1, Ordering::Relaxed);
+                Some(format!("/ITEM-{}", refno.0))
+            }
+            fn attr_string_of(&self, _refno: RefU64, key: &str) -> Option<String> {
+                self.attrs.fetch_add(1, Ordering::Relaxed);
+                (key == "INSU").then(|| "40".to_string())
+            }
+            fn ancestor_of_noun(&self, _refno: RefU64, noun: &str) -> Option<(RefU64, String)> {
+                self.ancestors.fetch_add(1, Ordering::Relaxed);
+                (noun == "SITE").then(|| (RefU64(900), "/1RCP-PIPE".to_string()))
+            }
+            fn branch_root_of(&self, _refno: RefU64) -> Option<RefU64> {
+                self.brans.fetch_add(1, Ordering::Relaxed);
+                Some(RefU64(800))
+            }
+            fn resolve_ispe_mm(&self, _: RefU64, _: Option<f64>, _: Option<f64>) -> Option<f32> {
+                self.ispes.fetch_add(1, Ordering::Relaxed);
+                Some(25.0)
+            }
+        }
+
+        let inner = Arc::new(CountingAttrs {
+            names: AtomicUsize::new(0),
+            attrs: AtomicUsize::new(0),
+            ancestors: AtomicUsize::new(0),
+            brans: AtomicUsize::new(0),
+            ispes: AtomicUsize::new(0),
+        });
+        let memo = MemoizedElementAttributes::new(inner.clone() as Arc<dyn ElementAttributes>);
+
+        for _ in 0..10 {
+            assert_eq!(memo.name_of(RefU64(1)).as_deref(), Some("/ITEM-1"));
+            assert_eq!(memo.attr_string_of(RefU64(1), "INSU").as_deref(), Some("40"));
+            assert_eq!(memo.attr_string_of(RefU64(1), "TEMP"), None);
+            assert_eq!(memo.ancestor_of_noun(RefU64(1), "site").map(|x| x.0), Some(RefU64(900)));
+            assert_eq!(memo.branch_root_of(RefU64(1)), Some(RefU64(800)));
+            assert_eq!(memo.resolve_ispe_mm(RefU64(55), Some(120.0), Some(50.0)), Some(25.0));
+        }
+
+        assert_eq!(inner.names.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.attrs.load(Ordering::Relaxed), 2);
+        assert_eq!(inner.ancestors.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.brans.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.ispes.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn batch_eval_cache_matches_unmemoized_evaluate_raw_scoped_across_all_rules() {
+        let mut st = attrs();
+        // SITE 900 含管 1、法兰 2、风管 3、桥架 4；SITE 901 含管 5、设备 100（图元 6）、墙 10、板 11
+        for id in [1u64, 2, 3, 4, 200] {
+            st.ancestors
+                .insert((RefU64(id), "SITE"), (RefU64(900), "/1CAM-HVACHB".into()));
+        }
+        for id in [5u64, 6, 10, 11, 100, 201] {
+            st.ancestors
+                .insert((RefU64(id), "SITE"), (RefU64(901), "/1RCV-PIPE".into()));
+        }
+        st.ancestors
+            .insert((RefU64(1), "BRAN"), (RefU64(200), "/B200".into()));
+        st.ancestors
+            .insert((RefU64(2), "PIPE"), (RefU64(500), "/P500".into()));
+        st.ancestors
+            .insert((RefU64(3), "HVAC"), (RefU64(600), "/H600".into()));
+        st.ancestors
+            .insert((RefU64(4), "BRAN"), (RefU64(202), "/MV-TRAY-1".into()));
+        st.ancestors
+            .insert((RefU64(5), "BRAN"), (RefU64(201), "/B201".into()));
+        st.ancestors
+            .insert((RefU64(6), "EQUI"), (RefU64(100), "/T1-TR".into()));
+        st.names.insert(RefU64(100), "/T1-TR".into());
+        st.names.insert(RefU64(900), "/1CAM-HVACHB".into());
+        st.attrs.insert((RefU64(200), "INSU"), "30".into());
+        st.attrs.insert((RefU64(201), "TEMP"), "150".into());
+        st.attrs.insert((RefU64(900), "TYPE"), "SITE".into());
+
+        let entries = entries_of(&[
+            bbox(1, "ELBO", [0.0, 0.0, 0.0], [40.0, 40.0, 40.0]),
+            bbox(2, "FLAN", [60.0, 0.0, 0.0], [90.0, 40.0, 40.0]),
+            bbox(3, "DUCT", [0.0, 80.0, 0.0], [50.0, 130.0, 50.0]),
+            bbox(4, "FTUB", [0.0, 160.0, 0.0], [50.0, 200.0, 30.0]),
+            bbox(5, "TUBE", [10.0, 10.0, 0.0], [50.0, 50.0, 40.0]),
+            bbox(6, "BOX", [100.0, 0.0, 0.0], [160.0, 60.0, 80.0]),
+            bbox(10, "WALL", [45.0, -50.0, 0.0], [55.0, 250.0, 300.0]),
+            bbox(11, "FLOOR", [-50.0, -50.0, 60.0], [250.0, 250.0, 80.0]),
+        ]);
+        let mut tubes = HashMap::new();
+        tubes.insert(
+            RefU64(200),
+            Aabb::new(Point::new(0.0, 0.0, 0.0), Point::new(42.0, 20.0, 20.0)),
+        );
+        tubes.insert(
+            RefU64(201),
+            Aabb::new(Point::new(20.0, 0.0, 0.0), Point::new(44.0, 20.0, 20.0)),
+        );
+        let equipment = equipment_unions(&entries, &st);
+        let all_rules = select_rules(None).0;
+
+        let scope = SiteZoneScope {
+            sites: HashSet::from([RefU64(900)]),
+            zones: HashSet::new(),
+            applied: vec![RefU64(900).to_pdms_str()],
+            warnings: Vec::new(),
+        };
+
+        let memo = MemoizedElementAttributes::new(Arc::new(st) as Arc<dyn ElementAttributes>);
+        let scope_cfg = ScopeNamingConfig::default();
+        for scope_opt in [None, Some(&scope)] {
+            for precise_mode in [false, true] {
+                let mut batch = BatchEvalCache::new(
+                    &entries,
+                    &tubes,
+                    &equipment,
+                    &memo,
+                    scope_opt,
+                    &scope_cfg,
+                );
+                for &rule in &all_rules {
+                    let expected = finalize(
+                        evaluate_raw_scoped(
+                            rule,
+                            &entries,
+                            &tubes,
+                            &equipment,
+                            &memo,
+                            precise_mode,
+                            scope_opt,
+                            &scope_cfg,
+                        ),
+                        None,
+                    );
+                    let actual = finalize(batch.evaluate_rule(rule, precise_mode), None);
+                    assert_eq!(
+                        serde_json::to_value(&actual).unwrap(),
+                        serde_json::to_value(&expected).unwrap(),
+                        "rule {} mismatch (scope={}, precise={precise_mode})",
+                        rule.id,
+                        scope_opt.is_some()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn example_rule_check_toml_parses_and_matches_defaults() {
+        #[derive(Deserialize)]
+        struct FullExampleToml {
+            rooms: room_rules::RoomRuleConfig,
+            scope_naming: ScopeNamingConfig,
+        }
+        let raw = include_str!("../../../scripts/templates/rule_check.example.toml");
+        let parsed: FullExampleToml = toml::from_str(raw).expect("valid rule_check.example.toml");
+        assert_eq!(parsed.scope_naming, ScopeNamingConfig::default());
+        let def_rooms = room_rules::RoomRuleConfig::default();
+        assert_eq!(parsed.rooms.cabinet_name_suffixes, def_rooms.cabinet_name_suffixes);
+        assert_eq!(parsed.rooms.battery_name_keywords, def_rooms.battery_name_keywords);
+        assert_eq!(parsed.rooms.transformer_name_suffixes, def_rooms.transformer_name_suffixes);
+        assert_eq!(parsed.rooms.electrical_room_keywords, def_rooms.electrical_room_keywords);
+    }
+
+    #[test]
+    fn h2o_liquid_root_valve_is_not_misclassified_as_gas_and_uses_spsp_fallback() {
+        let mut st = attrs();
+        st.brans.insert(RefU64(1), RefU64(10));
+        st.attrs.insert((RefU64(1), "SPLN"), "1RCP005MP".into());
+        st.attrs
+            .insert((RefU64(10), ":MDSComment"), "ZD_FLUID=H2O;YKSX=1RCP005MP".into());
+        st.attrs.insert((RefU64(10), "FUNC"), "H2O".into());
+        st.attrs.insert((RefU64(10), "DUTY"), "LIQUID-WATER".into());
+
+        st.brans.insert(RefU64(2), RefU64(20));
+        st.attrs
+            .insert((RefU64(2), "SPSP"), "YKSX=1RCP003MP;ZD_FLUID=GAS".into());
+        st.attrs.insert((RefU64(20), "FUNC"), "GAS".into());
+
+        let entries = entries_of(&[
+            bbox(1, "VALV", [0.0, 0.0, 700.0], [200.0, 200.0, 1732.0]),
+            bbox(2, "VALV", [500.0, 0.0, 1644.0], [700.0, 200.0, 2000.0]),
+            bbox(3, "FLOOR", [-100.0, -100.0, -200.0], [1000.0, 1000.0, 0.0]),
+            bbox(4, "FLOOR", [-100.0, -100.0, 3500.0], [1000.0, 1000.0, 3700.0]),
+        ]);
+        let rule12 = select_rules(Some(&["layout-012".to_string()])).0[0];
+        let r12 = evaluate(rule12, &entries, &HashMap::new(), &st);
+        assert_eq!(r12.violations.len(), 1);
+        assert_eq!(r12.violations[0].source.refno, RefU64(1));
+
+        let rule13 = select_rules(Some(&["layout-013".to_string()])).0[0];
+        let r13 = evaluate(rule13, &entries, &HashMap::new(), &st);
+        assert_eq!(r13.violations.len(), 1);
+        assert_eq!(r13.violations[0].source.refno, RefU64(2));
+    }
+
+    #[test]
+    fn olet_directed_clearance_resolves_pdms_ori_euler_ori_and_spsp_yksx_tags() {
+        let mut st = attrs();
+        // OLET 1: lateral +Y via PDMS ORI string, tag via :YKSX (SPLN must no longer be treated as YKSX)
+        st.attrs.insert((RefU64(1), ":YKSX"), "1RCP021ST".into());
+        st.attrs.insert((RefU64(1), "ORI"), "Y IS E AND Z IS N WRT /*".into());
+        // OLET 2: lateral +Y via owner-chain Dabacon Euler angles:
+        // owner Rz(90) * item Ry(90) * [0,0,1] = Rz(90) * [1,0,0] = [0,1,0] (+Y)
+        st.owners.insert(RefU64(2), RefU64(200));
+        st.attrs.insert((RefU64(200), "ORI"), "0,0,90".into());
+        st.attrs.insert((RefU64(2), "SPSP"), "YKSX=1RCP022ST".into());
+        st.attrs.insert((RefU64(2), "ORI"), "0,90,0".into());
+
+        let entries = entries_of(&[
+            bbox(1, "OLET", [0.0, 0.0, 1437.0], [126.0, 108.0, 1563.0]),
+            bbox(10, "SCTN", [0.0, 258.0, 1437.0], [126.0, 458.0, 1563.0]),
+            bbox(2, "OLET", [1000.0, 0.0, 1437.0], [1126.0, 108.0, 1563.0]),
+            bbox(11, "SCTN", [1000.0, 258.0, 1437.0], [1126.0, 458.0, 1563.0]),
+        ]);
+        let rule24 = select_rules(Some(&["layout-024".to_string()])).0[0];
+        let r24 = evaluate(rule24, &entries, &HashMap::new(), &st);
+        assert_eq!(r24.violations.len(), 2);
+        let refs: Vec<RefU64> = r24.violations.iter().map(|v| v.source.refno).collect();
+        assert!(refs.contains(&RefU64(1)));
+        assert!(refs.contains(&RefU64(2)));
+    }
+
+    #[test]
+    fn resolve_cabinet_front_xy_ignores_numeric_euler_ori() {
+        let mut st = attrs();
+        st.attrs.insert((RefU64(1), "ORI"), "-90,0,0".into());
+        st.attrs.insert((RefU64(2), "ORI"), "Y IS E AND Z IS N WRT /*".into());
+        // Wide box (ext.x=1200 >= ext.y=600): default front should be [0, -1], not Euler [-1, 0]
+        let box1 = Aabb::new(Point::new(0.0, 0.0, 0.0), Point::new(1200.0, 600.0, 2000.0));
+        assert_eq!(
+            resolve_cabinet_front_xy(&box1, RefU64(1), CABINET_DIR_ATTR_KEYS, &st),
+            [0.0, -1.0]
+        );
+        // Explicit PDMS Z IS N string resolves to [0, 1]
+        assert_eq!(
+            resolve_cabinet_front_xy(&box1, RefU64(2), CABINET_DIR_ATTR_KEYS, &st),
+            [0.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn layout_006_catches_e3d_fbli_blind_flange_with_kd_and_skips_non_kd() {
+        let mut st = attrs();
+        st.names.insert(RefU64(1), "/RC-A-FBLI-KD-TRAP".into());
+        st.names.insert(RefU64(2), "/RC-A-PCOM-NOKD-CTRL".into());
+        st.brans.insert(RefU64(1), RefU64(10));
+        st.brans.insert(RefU64(2), RefU64(10));
+
+        let entries = entries_of(&[
+            bbox(1, "FBLI", [0.0, 0.0, 0.0], [40.0, 100.0, 100.0]),
+            bbox(2, "PCOM", [300.0, 0.0, 0.0], [340.0, 100.0, 100.0]),
+        ]);
+        let mut tubes = HashMap::new();
+        tubes.insert(
+            RefU64(20),
+            Aabb::new(Point::new(0.0, 115.0, 0.0), Point::new(400.0, 172.0, 100.0)),
+        );
+
+        let rule06 = select_rules(Some(&["layout-006".to_string()])).0[0];
+        let res = evaluate(rule06, &entries, &tubes, &st);
+        let srcs: Vec<RefU64> = res.violations.iter().map(|v| v.source.refno).collect();
+        assert!(
+            srcs.contains(&RefU64(1)),
+            "FBLI with KD in name at 15 mm from adjacent TUBI must fail layout-006"
+        );
+        assert!(
+            !srcs.contains(&RefU64(2)),
+            "PCOM without KD in name must be skipped by layout-006"
+        );
+    }
+
+    #[test]
+    fn layout_008_skips_series_valves_on_same_bran_and_flags_parallel_valves() {
+        let mut st = attrs();
+        // Series valves on same BRAN 10 (70 mm apart) must NOT fail layout-008
+        st.brans.insert(RefU64(1), RefU64(10));
+        st.brans.insert(RefU64(2), RefU64(10));
+        // Parallel valve on BRAN 20 (70 mm from valve 1) MUST fail layout-008
+        st.brans.insert(RefU64(3), RefU64(20));
+
+        let entries = entries_of(&[
+            bbox(1, "VALV", [0.0, 0.0, 0.0], [200.0, 200.0, 200.0]),
+            bbox(2, "VALV", [290.0, 0.0, 0.0], [490.0, 200.0, 200.0]),
+            bbox(3, "VALV", [0.0, 270.0, 0.0], [200.0, 470.0, 200.0]),
+        ]);
+
+        let rule08 = select_rules(Some(&["layout-008".to_string()])).0[0];
+        let res = evaluate(rule08, &entries, &HashMap::new(), &st);
+        assert_eq!(res.violations.len(), 1, "only cross-BRAN parallel pair fails: {:?}", res.violations);
+        let pair = (res.violations[0].source.refno, res.violations[0].target.refno);
+        assert!(pair == (RefU64(1), RefU64(3)) || pair == (RefU64(3), RefU64(1)));
+    }
+
+    #[test]
+    fn olet_direction_reads_dir_kv_from_mds_comment_uda() {
+        let mut st = attrs();
+        st.attrs
+            .insert((RefU64(1), ":MDSComment"), "YKSX=1RCP021ST;DIR=+Y".into());
+        let entries = entries_of(&[
+            bbox(1, "OLET", [0.0, 0.0, 1437.0], [126.0, 108.0, 1563.0]),
+            bbox(10, "SCTN", [0.0, 258.0, 1437.0], [126.0, 458.0, 1563.0]),
+        ]);
+        let rule24 = select_rules(Some(&["layout-024".to_string()])).0[0];
+        let res = evaluate(rule24, &entries, &HashMap::new(), &st);
+        assert_eq!(res.violations.len(), 1, "OLET with :MDSComment DIR=+Y must resolve lateral +Y clearance");
+    }
+
+    #[test]
+    fn layout_019_equi_skips_own_child_primitives_and_checks_external_targets() {
+        let mut st = attrs();
+        st.names.insert(RefU64(100), "/RC-A-EQUI-ACT-YC-PASS".into());
+        st.names.insert(RefU64(200), "/RC-A-EQUI-ACT-YC-FAIL".into());
+        st.ancestors
+            .insert((RefU64(101), "EQUI"), (RefU64(100), "/RC-A-EQUI-ACT-YC-PASS".into()));
+        st.ancestors
+            .insert((RefU64(201), "EQUI"), (RefU64(200), "/RC-A-EQUI-ACT-YC-FAIL".into()));
+
+        let entries = entries_of(&[
+            // PASS EQUI (child BOX [0..400, 0..400, 0..600]) at 300 mm from external SCTN [0..400, 700..800, 0..600]
+            bbox(101, "BOX", [0.0, 0.0, 0.0], [400.0, 400.0, 600.0]),
+            bbox(110, "SCTN", [0.0, 700.0, 0.0], [400.0, 800.0, 600.0]),
+            // FAIL EQUI (child BOX [2000..2400, 0..400, 0..600]) at 150 mm from external SCTN [2000..2400, 550..650, 0..600]
+            bbox(201, "BOX", [2000.0, 0.0, 0.0], [2400.0, 400.0, 600.0]),
+            bbox(210, "SCTN", [2000.0, 550.0, 0.0], [2400.0, 650.0, 600.0]),
+        ]);
+
+        let rule19 = select_rules(Some(&["layout-019".to_string()])).0[0];
+        let res = evaluate(rule19, &entries, &HashMap::new(), &st);
+        assert_eq!(res.violations.len(), 1, "only the 150 mm EQUI must fail: {:?}", res.violations);
+        assert_eq!(res.violations[0].source.refno, RefU64(200));
+        assert_eq!(res.violations[0].target.refno, RefU64(210));
+        assert!((res.violations[0].measured_mm - 150.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn resolve_rule_check_config_path_follows_documented_precedence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("cwd");
+        let db_dir = tmp.path().join("db");
+        std::fs::create_dir_all(cwd.join("resource")).unwrap();
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let db_opt = db_dir.join("DbOption.toml");
+        let resource_cfg = cwd.join("resource").join("rule_check.toml");
+        let cwd_cfg = cwd.join("rule_check.toml");
+        let db_cfg = db_dir.join("rule_check.toml");
+
+        std::fs::write(&resource_cfg, "[rooms]\n").unwrap();
+        assert_eq!(
+            resolve_rule_check_config_path_from(None, Some(db_opt.as_os_str()), &cwd),
+            (resource_cfg.clone(), false)
+        );
+
+        std::fs::write(&cwd_cfg, "[rooms]\n").unwrap();
+        assert_eq!(
+            resolve_rule_check_config_path_from(None, Some(db_opt.as_os_str()), &cwd),
+            (cwd_cfg.clone(), false)
+        );
+
+        std::fs::write(&db_cfg, "[rooms]\n").unwrap();
+        assert_eq!(
+            resolve_rule_check_config_path_from(None, Some(db_opt.as_os_str()), &cwd),
+            (db_cfg.clone(), false)
+        );
+
+        let explicit = tmp.path().join("custom.toml");
+        assert_eq!(
+            resolve_rule_check_config_path_from(
+                Some(explicit.as_os_str()),
+                Some(db_opt.as_os_str()),
+                &cwd,
+            ),
+            (explicit, true)
+        );
+    }
+
+    #[test]
+    fn resolve_yksx_tag_ignores_spln_spool_name() {
+        let mut st = attrs();
+        st.attrs.insert((RefU64(1), "SPLN"), "1RCP021ST".into());
+        assert_eq!(resolve_yksx_tag(RefU64(1), None, &st), None);
+
+        st.attrs.insert((RefU64(2), ":YKSX"), "1RCP021ST".into());
+        assert_eq!(resolve_yksx_tag(RefU64(2), None, &st).as_deref(), Some("1RCP021ST"));
+    }
+
+    #[test]
+    fn negative_openings_excluded_from_any_other_and_except_targets() {
+        let mut st = attrs();
+        st.names.insert(RefU64(100), "/ACT-YC".into());
+        st.ancestors
+            .insert((RefU64(1), "EQUI"), (RefU64(100), "/ACT-YC".into()));
+        st.names.insert(RefU64(200), "/1ZZZL001".into());
+        st.ancestors
+            .insert((RefU64(10), "EQUI"), (RefU64(200), "/1ZZZL001".into()));
+
+        // Case 1: layout-019 uses TargetSpec::AnyOther (200mm threshold)
+        let entries_any = entries_of(&[
+            bbox(1, "BOX", [0.0, 0.0, 0.0], [500.0, 500.0, 500.0]),
+            bbox(2, "NBOX", [510.0, 0.0, 0.0], [600.0, 500.0, 500.0]),
+            bbox(3, "NCYL", [510.0, 0.0, 0.0], [600.0, 500.0, 500.0]),
+            bbox(4, "NXTR", [510.0, 0.0, 0.0], [600.0, 500.0, 500.0]),
+            bbox(5, "SCTN", [650.0, 0.0, 0.0], [800.0, 500.0, 500.0]),
+        ]);
+        let rule19 = rule_by_id("layout-019");
+        let res19 = evaluate(rule19, &entries_any, &HashMap::new(), &st);
+        assert_eq!(res19.violations.len(), 1, "layout-019 must flag SCTN only: {:?}", res19.violations);
+        assert_eq!(res19.violations[0].target.refno, RefU64(5));
+
+        let scope_cfg = ScopeNamingConfig::default();
+        let tubes = HashMap::new();
+        let eq_any = equipment_unions(&entries_any, &st);
+        let mut batch_any = BatchEvalCache::new(&entries_any, &tubes, &eq_any, &st, None, &scope_cfg);
+        let batch_any_res = finalize(batch_any.evaluate_rule(rule19, false), None);
+        assert_eq!(batch_any_res.violations.len(), 1);
+        assert_eq!(batch_any_res.violations[0].target.refno, RefU64(5));
+
+        // Case 2: elec-039 uses TargetSpec::AnyOtherExcept(WALL_NOUNS) (800mm threshold)
+        let entries_except = entries_of(&[
+            bbox(10, "BOX", [2000.0, 0.0, 0.0], [2500.0, 500.0, 500.0]),
+            bbox(11, "WALL", [2510.0, 0.0, 0.0], [2600.0, 500.0, 500.0]),
+            bbox(12, "NBOX", [2510.0, 0.0, 0.0], [2600.0, 500.0, 500.0]),
+            bbox(13, "NCYL", [2510.0, 0.0, 0.0], [2600.0, 500.0, 500.0]),
+            bbox(14, "NXTR", [2510.0, 0.0, 0.0], [2600.0, 500.0, 500.0]),
+            bbox(15, "SCTN", [2700.0, 0.0, 0.0], [2900.0, 500.0, 500.0]),
+        ]);
+        let rule39 = rule_by_id("elec-039");
+        let res39 = evaluate(rule39, &entries_except, &HashMap::new(), &st);
+        assert_eq!(res39.violations.len(), 1, "elec-039 must flag SCTN only: {:?}", res39.violations);
+        assert_eq!(res39.violations[0].target.refno, RefU64(15));
+
+        let eq_exc = equipment_unions(&entries_except, &st);
+        let mut batch_exc = BatchEvalCache::new(&entries_except, &tubes, &eq_exc, &st, None, &scope_cfg);
+        let batch_exc_res = finalize(batch_exc.evaluate_rule(rule39, false), None);
+        assert_eq!(batch_exc_res.violations.len(), 1);
+        assert_eq!(batch_exc_res.violations[0].target.refno, RefU64(15));
+
+        assert!(!rules_need_negative_openings(&[rule19, rule39]));
+        assert!(rules_need_negative_openings(&[rule_by_id("hvac-009")]));
+    }
+
+    #[test]
+    fn finalize_attaches_oriented_witness_points_and_omits_on_aabb() {
+        let aabb_raw = raw_of("layout-001", vec![finding(10, 100.0, vec![cand(2, "WALL", 40.0)])]);
+        let aabb_res = finalize(aabb_raw.clone(), None);
+        assert_eq!(aabb_res.violation_total, 1);
+        assert!(aabb_res.violations[0].witness.is_none());
+        let aabb_json = serde_json::to_value(&aabb_res.violations[0]).unwrap();
+        assert!(aabb_json.get("witness").is_none());
+
+        let side_small = precise::Side::of(RefU64(2), "WALL");
+        let side_large = precise::Side::of(RefU64(10), "TUBE");
+        let mut exact = precise::ExactMap::new();
+        exact.insert(
+            precise::canonical_pair(side_large, side_small),
+            precise::ExactOutcome::Distance(precise::ExactHit {
+                distance_mm: 42.0,
+                witness: Some(precise::ExactWitness {
+                    source_point: [200.0, 0.0, 0.0],
+                    target_point: [242.0, 0.0, 0.0],
+                    intersects: false,
+                    method: "closest-points",
+                }),
+            }),
+        );
+        let refined = finalize(aabb_raw, Some(&exact));
+        assert_eq!(refined.violation_total, 1);
+        let witness = refined.violations[0]
+            .witness
+            .expect("precise violation must include oriented witness");
+        assert_eq!(witness.source_point, [242.0, 0.0, 0.0]);
+        assert_eq!(witness.target_point, [200.0, 0.0, 0.0]);
+        assert!(!witness.intersects);
+        assert_eq!(witness.method, "closest-points");
+
+        // Non-surface-distance rule (layout-004 VerticalAbove) keeps accuracy="aabb" and must not
+        // attach a 3D closest-surface witness whose segment mismatches vertical measured_mm.
+        let vertical_raw = raw_of(
+            "layout-004",
+            vec![finding(10, 300.0, vec![cand(2, "FLOOR", 120.0)])],
+        );
+        let vertical_res = finalize(vertical_raw, Some(&exact));
+        assert_eq!(vertical_res.violation_total, 1);
+        assert_eq!(vertical_res.violations[0].accuracy, ACCURACY_AABB);
+        assert_eq!(vertical_res.violations[0].exact_surface_mm, Some(42.0));
+        assert!(vertical_res.violations[0].witness.is_none());
     }
 }

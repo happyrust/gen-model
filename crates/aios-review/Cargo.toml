@@ -5,7 +5,8 @@ edition = "2024"
 description = "3D review, workflow, annotation state, and PMS integration HTTP domain"
 
 [dependencies]
-aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "9c621c72ef63631318fd711f3603e98660389e84", default-features = false }
+aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "272c21b499832c8a35d47c3669041f138d7c7dd6", default-features = false }
+aios-rule-check = { path = "../aios-rule-check" }
 anyhow = "1.0.57"
 axum = { version = "0.8.9", features = ["ws", "multipart"] }
 base64 = "0.22"

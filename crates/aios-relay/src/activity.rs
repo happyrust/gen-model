@@ -350,7 +350,7 @@ fn landing_outcome(state: &str, attempts: i64, last_status: Option<&str>) -> Opt
     }
 }
 
-pub(crate) fn dbnum_from_file_name(file_name: &str) -> Option<u32> {
+pub fn dbnum_from_file_name(file_name: &str) -> Option<u32> {
     let mut digits = String::new();
     for ch in file_name.chars() {
         if ch.is_ascii_digit() {
@@ -379,8 +379,9 @@ fn cba_len(archives: &Path, file_name: &str, sesno_to: Option<u32>) -> Option<u6
         .map(|meta| meta.len())
 }
 
-#[cfg(test)]
-pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)]
+pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }

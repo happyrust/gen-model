@@ -1,9 +1,11 @@
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 
 use aios_core::RefU64;
+use e3d_io::db_element::DbSet;
 use parry3d::bounding_volume::Aabb;
 
 use crate::types::RoomPanelMap;
@@ -18,6 +20,8 @@ pub trait RuleCheckHost: Send + Sync + 'static {
         &self,
         elements: &[RefU64],
     ) -> BoxFuture<'_, anyhow::Result<HashMap<RefU64, BTreeSet<String>>>>;
+    fn meshes_dir(&self) -> PathBuf;
+    fn build_db_set(&self, dbnum: u32) -> BoxFuture<'_, anyhow::Result<Arc<DbSet>>>;
 }
 
 static HOST: OnceLock<Arc<dyn RuleCheckHost>> = OnceLock::new();

@@ -224,8 +224,9 @@ pub fn clear_dbnums_overlap(location: &str) {
     remove_key(&format!("dbnums_overlap:{location}"));
 }
 
-#[cfg(test)]
-pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)]
+pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }

@@ -7,7 +7,7 @@ import { focusables } from '../domain/core.js';
 import { copyText } from '../services/clipboard';
 import { SIDEBAR_KEY, THEME_KEY } from './storageKeys';
 
-export const VIEWS = ['overview', 'queue', 'dbnums', 'rooms', 'project', 'collab', 'data', 'meta-rules', 'config', 'jobs'] as const;
+export const VIEWS = ['overview', 'queue', 'dbnums', 'rooms', 'project', 'collab', 'data', 'meta-rules', 'rule-check', 'config', 'jobs'] as const;
 export type ViewName = (typeof VIEWS)[number];
 
 export type ToastKind = 'info' | 'ok' | 'warn' | 'bad';

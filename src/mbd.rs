@@ -4,9 +4,9 @@ pub use aios_mbd::{
     BranchQueryError, CivilFaceError, CivilMode, CivilQueryError, Classified, DoorRule,
     EmptyBranch, EmptyVerdict, EquipmentQueryError, MbdTypeRules, ObjectQueryError,
     SOURCE_TO_DESIGN_MM_TO_M, SubjectKind, branch_query, branch_query_for_layout,
-    branch_query_with_diameters, civil_candidate, civil_faces, civil_query, config,
-    empty_view_verdict, equipment_query, equipment_view, host, locate_candidates,
-    support_geometry, support_parts, support_query, wire_refno,
+    branch_query_for_rule_check, branch_query_with_diameters, civil_candidate, civil_faces,
+    civil_query, config, empty_view_verdict, equipment_query, equipment_view, host,
+    locate_candidates, support_geometry, support_parts, support_query, wire_refno,
 };
 
 pub fn ensure_host_configs() {

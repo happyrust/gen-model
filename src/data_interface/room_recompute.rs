@@ -4347,6 +4347,7 @@ mod tests {
             kind,
             detail: String::new(),
             preempted_by: None,
+            placement_changed: false,
         }
     }
 

@@ -1624,24 +1624,68 @@ mod tests {
             hash: e3d_attlib::db1_hash(name),
             ..valueless(name, NonImplicit)
         };
-        let mut extraction = ElementExtraction {
-            refno: e3d_io::refno::RefNo::new(24383, 66459),
-            owner: e3d_io::refno::RefNo::new(24383, 1),
-            noun_hash: e3d_attlib::db1_hash("BRAN"),
-            noun_name: Some("BRAN".into()),
-            implicit_word_count: 0,
-            format_word_10: 0,
-            layout: e3d_io::record::template::StorageLayout::Compact,
-            attributes: vec![
-                absent("NAME"),
-                absent("DESC"),
-                stored("HBOR", DescriptorValue::Real(15.0)),
-                absent("HEADW"),
-                absent("BSTA"),
-                absent("ORRF"),
-                absent("UDTYPE"),
-            ],
+        let refno = e3d_io::refno::RefNo::new(24383, 66459);
+        let owner = e3d_io::refno::RefNo::new(24383, 1);
+        let noun_hash = e3d_attlib::db1_hash("BRAN");
+        let attributes = vec![
+            absent("NAME"),
+            absent("DESC"),
+            stored("HBOR", DescriptorValue::Real(15.0)),
+            absent("HEADW"),
+            absent("BSTA"),
+            absent("ORRF"),
+            absent("UDTYPE"),
+        ];
+        let zero_loc = e3d_io::record::template::StorageDescriptor {
+            storage_words: 0,
+            location: e3d_io::record::template::EncodedLocation { raw: 0 },
+            flags: 0,
         };
+        let mut template = e3d_io::record::template::NounTemplate::new(noun_hash);
+        template.attrs = attributes
+            .iter()
+            .map(|attr| e3d_io::record::template::TemplateAttr {
+                hash: attr.hash,
+                stride: 0,
+                aux: 0,
+                storage_type_code: 0,
+                logical_count: 1,
+                compact: zero_loc,
+                wide: zero_loc,
+                tail: Vec::new(),
+                authoritative: true,
+            })
+            .collect();
+        let parsed = e3d_io::record::element::ParsedElement {
+            impl_len_words: 0,
+            refno,
+            noun_hash,
+            owner,
+            prefix_offset: 0,
+            implicit_data: Vec::new(),
+            members: Vec::new(),
+            explicit_attributes: Vec::new(),
+            record_end: 0,
+            total_size: 0,
+            text_format: e3d_io::record::text::TextFormat::Utf8,
+        };
+        let attlib = e3d_attlib::AttlibData {
+            attributes: Vec::new(),
+            atgtix_entries: Vec::new(),
+            name_map: Default::default(),
+            noun_attr_map: Default::default(),
+            noun_attr_entries: Vec::new(),
+            attr_defs: Vec::new(),
+            attr_def_map: Default::default(),
+            catalogue_value_lists: Vec::new(),
+        };
+        let mut extraction = e3d_io::engine::extract_parsed_element_with_descriptors(
+            refno, &parsed, &attlib, &template,
+        )
+        .unwrap();
+        extraction.owner = owner;
+        extraction.noun_name = Some("BRAN".into());
+        extraction.attributes = attributes;
 
         materialize_type_defaults(&tiny_bran_catalog(), &mut extraction);
 

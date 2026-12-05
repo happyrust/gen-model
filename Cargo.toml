@@ -171,7 +171,7 @@ parry3d = { git = "https://gitee.com/happydpc/parry.git", package = "parry3d", f
     "rkyv",
 ] }
 parry2d = { git = "https://gitee.com/happydpc/parry.git", package = "parry2d" }
-aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "9c621c72ef63631318fd711f3603e98660389e84", default-features = false }
+aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "272c21b499832c8a35d47c3669041f138d7c7dd6", default-features = false }
 # Bevy 用 crates.io 的正式版（以前是 gitee.com/happydpc/bevy 的 fork），版本与 aios_core 里的声明一致。
 bevy_transform = { version = "0.20.1" }
 bevy_reflect = { version = "0.20.1" }
@@ -343,6 +343,8 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [dev-dependencies]
+aios-relay = { path = "crates/aios-relay", features = ["test-helpers"] }
+aios-rule-check = { path = "crates/aios-rule-check", features = ["test-helpers"] }
 # 校审域 handler 级单测用 `tower::ServiceExt::oneshot` 直接打 Router（旧端 82 个单测同一写法，
 # docs/plans/2026-09-12-review-backend-port-plan.md §6 A7）；tower 本就是 axum 的传递依赖，这里只是显式化。
 tower = { version = "0.5", features = ["util"] }

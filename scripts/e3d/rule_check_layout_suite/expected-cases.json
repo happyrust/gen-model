@@ -1,0 +1,757 @@
+{
+  "schema_version": 1,
+  "suite": "rule_check_layout_suite",
+  "discipline": "布置",
+  "epic_range": "#178-#201",
+  "scope_sites": [
+    "/RC-LAYOUT-A-SPACE",
+    "/RC-LAYOUT-B-INST",
+    "/RC-LAYOUT-C-BRAN",
+    "/RC-LAYOUT-D-PATH",
+    "/RC-LAYOUT-D-ATTR"
+  ],
+  "path_site": "/RC-LAYOUT-D-PATH",
+  "stru_site": "/RC-LAYOUT-STRU",
+  "rules": [
+    {
+      "rule_id": "layout-001",
+      "issue": 178,
+      "engine": "spatial",
+      "threshold_mm": 100.0,
+      "cases": [
+        {
+          "case_id": "A-01",
+          "expect": "must_pass",
+          "source": "/RC-A-BRAN-001-004-PASS",
+          "target": "/RC-WALL-NORTH",
+          "note": "Pipe to north wall gap 200mm >= 100mm"
+        },
+        {
+          "case_id": "A-02",
+          "expect": "must_trigger",
+          "source": "/RC-A-BRAN-001-WALL-FAIL",
+          "target": "/RC-WALL-NORTH",
+          "measured_min_mm": 55.0,
+          "measured_max_mm": 65.0,
+          "note": "Pipe to north wall gap 60mm < 100mm"
+        },
+        {
+          "case_id": "A-04",
+          "expect": "must_pass",
+          "source": "/RC-A-BRAN-U-WRAP-TRAP",
+          "target": "/RC-COL-A01-TRAP",
+          "cleared_by_precise": true,
+          "note": "U-shaped BRAN union AABB wraps column at 0mm while precise=1 clears every leg >= 693mm"
+        }
+      ]
+    },
+    {
+      "rule_id": "layout-002",
+      "issue": 179,
+      "engine": "spatial",
+      "threshold_mm": 50.0,
+      "cases": [
+        {
+          "case_id": "A-06",
+          "expect": "must_trigger",
+          "source": "/RC-A-FLAN-002-COL-FAIL",
+          "target": "/RC-COL-A02-FLAN-FAIL",
+          "measured_min_mm": 25.0,
+          "measured_max_mm": 35.0,
+          "note": "Flange rim to column gap 30mm < 50mm"
+        },
+        {
+          "case_id": "A-07",
+          "expect": "must_pass",
+          "source": "/RC-A-FLAN-002-COL-PASS",
+          "target": "/RC-COL-A02-FLAN-PASS",
+          "note": "Flange rim to column gap 90mm >= 50mm"
+        }
+      ]
+    },
+    {
+      "rule_id": "layout-003",
+      "issue": 180,
+      "engine": "spatial",
+      "threshold_mm": 100.0,
+      "cases": [
+        {
+          "case_id": "A-14a",
+          "expect": "must_trigger",
+          "source": "/RC-A-VALV-003-WALL-FAIL",
+          "target": "/RC-WALL-NORTH",
+          "measured_min_mm": 65.0,
+          "measured_max_mm": 75.0,
+          "note": "Valve handwheel to wall gap 70mm < 100mm"
+        },
+        {
+          "case_id": "A-14b",
+          "expect": "must_pass",
+          "source": "/RC-A-VALV-003-WALL-PASS",
+          "target": "/RC-WALL-NORTH",
+          "note": "Valve handwheel to wall gap 150mm >= 100mm"
+        }
+      ]
+    },
+    {
+      "rule_id": "layout-004",
+      "issue": 181,
+      "engine": "spatial",
+      "threshold_mm": 300.0,
+      "cases": [
+        {
+          "case_id": "A-01-CEIL",
+          "expect": "must_pass",
+          "source": "/RC-A-BRAN-001-004-PASS",
+          "target": "/RC-FLOOR-CEILING",
+          "note": "Pipe top to ceiling bottom gap 643mm >= 300mm"
+        },
+        {
+          "case_id": "A-03",
+          "expect": "must_trigger",
+          "source": "/RC-A-BRAN-004-CEIL-FAIL",
+          "target": "/RC-FLOOR-CEILING",
+          "measured_min_mm": 175.0,
+          "measured_max_mm": 185.0,
+          "note": "Pipe top to ceiling bottom gap 180mm < 300mm"
+        },
+        {
+          "case_id": "A-05",
+          "expect": "must_pass",
+          "source": "/RC-A-BRAN-RISER-HORIZ-TRAP",
+          "target": "/RC-FLOOR-CEIL-A05-TRAP",
+          "cleared_by_precise": true,
+          "note": "Localized ceiling slab sits only over Z=1200 horizontal leg (2243mm clearance); AABB smears riser maxs.z=3320 and precise=1 clears it"
+        }
+      ]
+    },
+    {
+      "rule_id": "layout-005",
+      "issue": 182,
+      "engine": "spatial",
+      "threshold_mm": 50.0,
+      "symmetric_pair": true,
+      "cases": [
+        {
+          "case_id": "A-11",
+          "expect": "must_trigger",
+          "source": "/RC-A-BRAN-005-BARE-FAIL-1",
+          "target": "/RC-A-BRAN-005-BARE-FAIL-2",
+          "measured_min_mm": 25.0,
+          "measured_max_mm": 35.0,
+          "note": "Parallel bare pipes 30mm gap < 50mm"
+        },
+        {
+          "case_id": "A-12",
+          "expect": "must_pass",
+          "source": "/RC-A-BRAN-005-BARE-PASS-1",
+          "target": "/RC-A-BRAN-005-BARE-PASS-2",
+          "note": "Parallel bare pipes 80mm gap >= 50mm"
+        },
+        {
+          "case_id": "A-12-SAMEBRAN",
+          "expect": "must_pass",
+          "source": "/RC-A-ELBO-005-SAMEBRAN",
+          "target": "/RC-A-BRAN-005-BARE-PASS-1",
+          "note": "Same-BRAN elbow must not self-collide with own branch tube"
+        },
+        {
+          "case_id": "A-13",
+          "expect": "must_trigger",
+          "source": "/RC-A-BRAN-005-INSU-1",
+          "target": "/RC-A-BRAN-005-INSU-2",
+          "measured_min_mm": 15.0,
+          "measured_max_mm": 25.0,
+          "note": "Bare gap 70mm minus 2x25mm ISPE insulation equals 20mm < 50mm"
+        }
+      ]
+    },
+    {
+      "rule_id": "layout-006",
+      "issue": 183,
+      "engine": "spatial",
+      "threshold_mm": 25.0,
+      "cases": [
+        {
+          "case_id": "A-08",
+          "expect": "must_trigger",
+          "source": "/RC-A-FLAN-006-PIPE-FAIL",
+          "target": "/RC-A-BRAN-006-ADJ-FAIL",
+          "measured_min_mm": 10.0,
+          "measured_max_mm": 20.0,
+          "note": "Flange rim to adjacent pipe gap 15mm < 25mm"
+        },
+        {
+          "case_id": "A-09",
+          "expect": "must_pass",
+          "source": "/RC-A-FLAN-006-PIPE-PASS",
+          "target": "/RC-A-BRAN-006-ADJ-PASS",
+          "note": "Flange rim to adjacent pipe gap 50mm >= 25mm"
+        },
+        {
+          "case_id": "A-10-PCOM-KD",
+          "expect": "must_trigger",
+          "source": "/RC-A-PCOM-KD-TRAP",
+          "target": "/RC-A-BRAN-006-KD-ADJ",
+          "measured_min_mm": 10.0,
+          "measured_max_mm": 20.0,
+          "note": "PCOM containing KD with 15mm gap triggers layout-006"
+        },
+        {
+          "case_id": "A-10-PCOM-NOKD",
+          "expect": "must_pass",
+          "source": "/RC-A-PCOM-NOKD-CTRL",
+          "target": "/RC-A-BRAN-006-KD-ADJ",
+          "note": "PCOM lacking KD is excluded by NameContainsWhenNoun"
+        },
+        {
+          "case_id": "A-10-FBLI-NOUN",
+          "expect": "must_trigger",
+          "source": "/RC-A-FBLI-KD-TRAP",
+          "target": "/RC-A-BRAN-006-KD-ADJ",
+          "measured_min_mm": 10.0,
+          "measured_max_mm": 20.0,
+          "note": "E3D blind flange FBLI containing KD triggers layout-006"
+        }
+      ]
+    },
+    {
+      "rule_id": "layout-007",
+      "issue": 184,
+      "engine": "spatial",
+      "threshold_mm": 100.0,
+      "cases": [
+        {
+          "case_id": "A-15a",
+          "expect": "must_trigger",
+          "source": "/RC-A-VALV-007-TOP-FAIL",
+          "target": "/RC-BEAM-A07-VALV-FAIL",
+          "measured_min_mm": 55.0,
+          "measured_max_mm": 65.0,
+          "note": "Beam 60mm above valve top < 100mm"
+        },
+        {
+          "case_id": "A-15b",
+          "expect": "must_pass",
+          "source": "/RC-A-VALV-007-TOP-PASS",
+          "target": "/RC-BEAM-A07-VALV-PASS",
+          "note": "Beam 250mm above valve top >= 100mm"
+        }
+      ]
+    },
+    {
+      "rule_id": "layout-008",
+      "issue": 185,
+      "engine": "spatial",
+      "threshold_mm": 100.0,
+      "symmetric_pair": true,
+      "cases": [
+        {
+          "case_id": "A-16a",
+          "expect": "must_trigger",
+          "source": "/RC-A-VALV-008-PAR-FAIL-1",
+          "target": "/RC-A-VALV-008-PAR-FAIL-2",
+          "measured_min_mm": 65.0,
+          "measured_max_mm": 75.0,
+          "note": "Parallel valves on different branches 70mm apart < 100mm"
+        },
+        {
+          "case_id": "A-16b",
+          "expect": "must_pass",
+          "source": "/RC-A-VALV-008-PAR-PASS-1",
+          "target": "/RC-A-VALV-008-PAR-PASS-2",
+          "note": "Parallel valves on different branches 150mm apart >= 100mm"
+        },
+        {
+          "case_id": "A-17",
+          "expect": "must_pass",
+          "source": "/RC-A-VALV-008-SER-1",
+          "target": "/RC-A-VALV-008-SER-2",
+          "note": "Series double-block valves on same BRAN excluded by exclude_same_bran"
+        }
+      ]
+    },
+    {
+      "rule_id": "layout-012",
+      "issue": 186,
+      "engine": "spatial",
+      "threshold_mm": 1000.0,
+      "cases": [
+        {
+          "case_id": "B-01",
+          "expect": "must_trigger",
+          "source": "/RC-B-VALV-012-LIQ-FAIL-1RCP001MP",
+          "target": "/RC-FLOOR-GROUND",
+          "measured_min_mm": 690.0,
+          "measured_max_mm": 710.0,
+          "note": "Liquid WATER root valve 700mm above ground < 1000mm"
+        },
+        {
+          "case_id": "B-02",
+          "expect": "must_pass",
+          "source": "/RC-B-VALV-012-LIQ-PASS-1RCP002MP",
+          "target": "/RC-FLOOR-GROUND",
+          "note": "Liquid WATER root valve 1300mm above ground >= 1000mm"
+        },
+        {
+          "case_id": "B-05-LIQ",
+          "expect": "must_trigger",
+          "source": "/RC-B-VALV-012-H2O-TRAP-1RCP005MP",
+          "target": "/RC-FLOOR-GROUND",
+          "measured_min_mm": 690.0,
+          "measured_max_mm": 710.0,
+          "note": "H2O liquid root valve 700mm above ground triggers layout-012"
+        }
+      ]
+    },
+    {
+      "rule_id": "layout-013",
+      "issue": 187,
+      "engine": "spatial",
+      "threshold_mm": 2000.0,
+      "cases": [
+        {
+          "case_id": "B-03",
+          "expect": "must_trigger",
+          "source": "/RC-B-VALV-013-GAS-FAIL-1RCP003MP",
+          "target": "/RC-FLOOR-CEILING",
+          "measured_min_mm": 1490.0,
+          "measured_max_mm": 1510.0,
+          "note": "Gas root valve 1500mm below ceiling < 2000mm"
+        },
+        {
+          "case_id": "B-04",
+          "expect": "must_pass",
+          "source": "/RC-B-VALV-013-GAS-PASS-1RCP004MP",
+          "target": "/RC-FLOOR-CEILING",
+          "note": "Steam root valve 2400mm below ceiling >= 2000mm"
+        },
+        {
+          "case_id": "B-05-GAS-TRAP",
+          "expect": "must_pass",
+          "source": "/RC-B-VALV-012-H2O-TRAP-1RCP005MP",
+          "target": "/RC-FLOOR-CEILING",
+          "note": "H2O water is not misclassified as H2 gas on layout-013"
+        }
+      ]
+    },
+    {
+      "rule_id": "layout-014",
+      "issue": 188,
+      "engine": "bran",
+      "threshold_mm": 571.5,
+      "cases": [
+        {
+          "case_id": "C-01",
+          "expect": "must_pass",
+          "branch": "/RC-C-BRAN-014-PASS",
+          "source": "/RC-C-INST-MD-PASS",
+          "note": "Forward flow MD meter up=706.1mm >= 5D and dn=506.1mm >= 3D"
+        },
+        {
+          "case_id": "C-02",
+          "expect": "must_trigger",
+          "branch": "/RC-C-BRAN-014-UP-FAIL",
+          "source": "/RC-C-INST-MD-UP-FAIL",
+          "measured_min_mm": 340.0,
+          "measured_max_mm": 355.0,
+          "note": "Forward flow MD meter upstream 346.1mm < 571.5mm"
+        },
+        {
+          "case_id": "C-03",
+          "expect": "must_trigger",
+          "branch": "/RC-C-BRAN-014-DN-FAIL",
+          "source": "/RC-C-INST-LD-DN-FAIL",
+          "measured_min_mm": 200.0,
+          "measured_max_mm": 215.0,
+          "note": "Forward flow LD meter downstream 206.1mm < 342.9mm"
+        },
+        {
+          "case_id": "C-04",
+          "expect": "must_trigger",
+          "branch": "/RC-C-BRAN-014-BWD-FAIL",
+          "source": "/RC-C-INST-SD-BWD-FAIL",
+          "measured_min_mm": 400.0,
+          "measured_max_mm": 415.0,
+          "note": "FLOW BACK reverses tail 406.1mm to upstream < 571.5mm"
+        },
+        {
+          "case_id": "C-05",
+          "expect": "must_pass",
+          "branch": "/RC-C-BRAN-014-LD-SUBSTR-TRAP",
+          "source": "/RC-C-INST-FIELD-PT01",
+          "note": "Non-flow instrument named FIELD does not false-match delimited LD flow meter code"
+        }
+      ]
+    },
+    {
+      "rule_id": "layout-018",
+      "issue": 189,
+      "engine": "bran",
+      "threshold_mm": 100.0,
+      "cases": [
+        {
+          "case_id": "C-06",
+          "expect": "must_trigger",
+          "branch": "/RC-C-BRAN-018-WELD-FAIL",
+          "source": "/RC-C-WELD-018-FAIL-1",
+          "target": "/RC-C-WELD-018-FAIL-2",
+          "measured_min_mm": 58.0,
+          "measured_max_mm": 62.0,
+          "note": "Adjacent ring welds 60mm apart < 100mm"
+        },
+        {
+          "case_id": "C-07",
+          "expect": "must_pass",
+          "branch": "/RC-C-BRAN-018-WELD-PASS",
+          "source": "/RC-C-WELD-018-PASS-1",
+          "target": "/RC-C-WELD-018-PASS-2",
+          "note": "Adjacent ring welds 150mm apart >= 100mm"
+        },
+        {
+          "case_id": "C-08",
+          "expect": "must_trigger",
+          "branch": "/RC-C-BRAN-018-NOWELD-ATTA-FAIL",
+          "source": "/RC-C-ATTA-NOWELD-FAIL",
+          "measured_min_mm": 0.0,
+          "measured_max_mm": 12.0,
+          "note": "0-weld ATTA pad 65mm from elbow port leaves 5mm < 12.04mm"
+        },
+        {
+          "case_id": "C-09",
+          "expect": "must_pass",
+          "branch": "/RC-C-BRAN-018-NOWELD-ATTA-PASS",
+          "source": "/RC-C-ATTA-NOWELD-PASS",
+          "note": "0-weld ATTA pad 348mm from elbow port leaves 288mm >= 12.04mm"
+        },
+        {
+          "case_id": "C-10",
+          "expect": "must_trigger",
+          "branch": "/RC-C-BRAN-018-1WELD-ATTA-TRAP",
+          "source": "/RC-C-ATTA-1WELD-TRAP",
+          "measured_min_mm": 0.0,
+          "measured_max_mm": 12.0,
+          "note": "Single weld plus ATTA pad 65mm away triggers <2 welds fallback"
+        }
+      ]
+    },
+    {
+      "rule_id": "layout-019",
+      "issue": 190,
+      "engine": "spatial",
+      "threshold_mm": 200.0,
+      "cases": [
+        {
+          "case_id": "A-18-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-A-EQUI-ACT-YC-FAIL",
+          "target": "/RC-COL-A19-YC-FAIL",
+          "measured_min_mm": 145.0,
+          "measured_max_mm": 155.0,
+          "note": "Remote actuator -YC to column 150mm < 200mm"
+        },
+        {
+          "case_id": "A-18-PASS",
+          "expect": "must_pass",
+          "source": "/RC-A-EQUI-ACT-YC-PASS",
+          "target": "/RC-COL-A19-YC-PASS",
+          "note": "Remote actuator -YC to column 300mm >= 200mm"
+        },
+        {
+          "case_id": "A-18-CTRL",
+          "expect": "must_pass",
+          "source": "/RC-A-EQUI-NORMAL-CTRL",
+          "target": "/RC-COL-A19-NOYC-CTRL",
+          "note": "Non-YC equipment at 150mm excluded by NameContainsWhenNoun(-YC)"
+        }
+      ]
+    },
+    {
+      "rule_id": "layout-020",
+      "issue": 191,
+      "engine": "attrs",
+      "threshold_mm": 0.0,
+      "cases": [
+        {
+          "case_id": "D-01",
+          "expect": "must_pass",
+          "source": "/RC-D-PATH-BOX-PASS",
+          "note": "Suspended unobstructed walkway 800x3000x2400 passes layout-020"
+        },
+        {
+          "case_id": "D-03",
+          "expect": "must_trigger",
+          "source": "/RC-D-PATH-BOX-BLOCKED",
+          "note": "Walkway pierced by /RC-D-BOX-INTRUDER and /RC-D-VALV-INTRUDER"
+        },
+        {
+          "case_id": "D-02",
+          "expect": "must_pass",
+          "source": "/RC-D-PATH-BOX-TOUCH-TRAP",
+          "note": "Flush boundary contact on FLOOR Z=0 and STWALL Y=40200 exempted by >1mm interior overlap"
+        }
+      ]
+    },
+    {
+      "rule_id": "layout-022",
+      "issue": 192,
+      "engine": "spatial",
+      "threshold_mm": 293.0,
+      "cases": [
+        {
+          "case_id": "B-06",
+          "expect": "must_trigger",
+          "source": "/RC-B-OLET-LT-UP-FAIL",
+          "target": "/RC-BEAM-B-LT-UP-FAIL",
+          "measured_min_mm": 145.0,
+          "measured_max_mm": 155.0,
+          "note": "Upright LT OLET clearance 150mm < 126+167=293mm"
+        },
+        {
+          "case_id": "B-07",
+          "expect": "must_pass",
+          "source": "/RC-B-OLET-LT-UP-PASS",
+          "target": "/RC-BEAM-B-LT-UP-PASS",
+          "note": "Upright LT OLET clearance 450mm >= 293mm"
+        }
+      ]
+    },
+    {
+      "rule_id": "layout-023",
+      "issue": 193,
+      "engine": "spatial",
+      "threshold_mm": 293.0,
+      "cases": [
+        {
+          "case_id": "B-06-23",
+          "expect": "must_trigger",
+          "source": "/RC-B-OLET-LT-UP-FAIL",
+          "target": "/RC-BEAM-B-LT-UP-FAIL",
+          "measured_min_mm": 145.0,
+          "measured_max_mm": 155.0,
+          "note": "Equivalent LT rule layout-023 mirrors B-06 150mm < 293mm"
+        },
+        {
+          "case_id": "B-07-23",
+          "expect": "must_pass",
+          "source": "/RC-B-OLET-LT-UP-PASS",
+          "target": "/RC-BEAM-B-LT-UP-PASS",
+          "note": "Equivalent LT rule layout-023 mirrors B-07 450mm >= 293mm"
+        }
+      ]
+    },
+    {
+      "rule_id": "layout-024",
+      "issue": 194,
+      "engine": "spatial",
+      "threshold_mm": 293.0,
+      "cases": [
+        {
+          "case_id": "B-08",
+          "expect": "must_trigger",
+          "source": "/RC-B-OLET-ST-UP-FAIL",
+          "target": "/RC-BEAM-B-ST-UP-FAIL",
+          "measured_min_mm": 155.0,
+          "measured_max_mm": 165.0,
+          "note": "Upright ST OLET clearance 160mm < 293mm"
+        },
+        {
+          "case_id": "B-09",
+          "expect": "must_trigger",
+          "source": "/RC-B-OLET-ST-SIDE-FAIL",
+          "target": "/RC-BEAM-B-ST-SIDE-FAIL",
+          "measured_min_mm": 145.0,
+          "measured_max_mm": 155.0,
+          "note": "Lateral +Y ST OLET clearance 150mm < 293mm resolved via ORI/DIR"
+        },
+        {
+          "case_id": "B-10",
+          "expect": "must_pass",
+          "source": "/RC-B-OLET-ST-SIDE-PASS",
+          "target": "/RC-BEAM-B-ST-SIDE-PASS",
+          "note": "Lateral +Y ST OLET clearance 450mm >= 293mm"
+        }
+      ]
+    },
+    {
+      "rule_id": "layout-025",
+      "issue": 195,
+      "engine": "spatial",
+      "threshold_mm": 403.0,
+      "cases": [
+        {
+          "case_id": "B-11",
+          "expect": "must_trigger",
+          "source": "/RC-B-OLET-YT-UP-FAIL",
+          "target": "/RC-BEAM-B-YT-UP-FAIL",
+          "measured_min_mm": 245.0,
+          "measured_max_mm": 255.0,
+          "note": "Upright YT OLET clearance 250mm < 126+277=403mm"
+        },
+        {
+          "case_id": "B-12",
+          "expect": "must_pass",
+          "source": "/RC-B-OLET-YT-UP-PASS",
+          "target": "/RC-BEAM-B-YT-UP-PASS",
+          "note": "Upright YT OLET clearance 520mm >= 403mm"
+        }
+      ]
+    },
+    {
+      "rule_id": "layout-027",
+      "issue": 196,
+      "engine": "attrs",
+      "threshold_mm": 600.0,
+      "cases": [
+        {
+          "case_id": "D-01-W",
+          "expect": "must_pass",
+          "source": "/RC-D-PATH-BOX-PASS",
+          "note": "Walkway width 800mm >= 600mm"
+        },
+        {
+          "case_id": "D-04",
+          "expect": "must_trigger",
+          "source": "/RC-D-PATH-BOX-NARROW",
+          "measured_min_mm": 495.0,
+          "measured_max_mm": 505.0,
+          "note": "Walkway width 500mm < 600mm"
+        },
+        {
+          "case_id": "D-06",
+          "expect": "must_trigger",
+          "source": "/RC-D-PATH-BOX-DIAG45-TRAP",
+          "measured_min_mm": 495.0,
+          "measured_max_mm": 505.0,
+          "note": "45-deg rotated 500x3000 walkway caught via local XLEN/YLEN"
+        }
+      ]
+    },
+    {
+      "rule_id": "layout-028",
+      "issue": 197,
+      "engine": "attrs",
+      "threshold_mm": 2200.0,
+      "cases": [
+        {
+          "case_id": "D-01-H",
+          "expect": "must_pass",
+          "source": "/RC-D-PATH-BOX-PASS",
+          "note": "Walkway height 2400mm >= 2200mm"
+        },
+        {
+          "case_id": "D-05",
+          "expect": "must_trigger",
+          "source": "/RC-D-PATH-BOX-LOW",
+          "measured_min_mm": 1995.0,
+          "measured_max_mm": 2005.0,
+          "note": "Walkway height 2000mm < 2200mm"
+        }
+      ]
+    },
+    {
+      "rule_id": "layout-029",
+      "issue": 198,
+      "engine": "bran",
+      "threshold_mm": 0.0,
+      "cases": [
+        {
+          "case_id": "C-11",
+          "expect": "must_trigger",
+          "branch": "/RC-C-BRAN-029-DOWN-FAIL",
+          "source": "/RC-C-INST-029-MD-DOWN-FAIL",
+          "note": "MD flow meter on downward vertical pipe (FLOW FORW)"
+        },
+        {
+          "case_id": "C-12",
+          "expect": "must_pass",
+          "branch": "/RC-C-BRAN-029-UP-PASS",
+          "source": "/RC-C-INST-029-MD-UP-PASS",
+          "note": "MD flow meter on upward vertical pipe (FLOW FORW)"
+        },
+        {
+          "case_id": "C-13",
+          "expect": "must_trigger",
+          "branch": "/RC-C-BRAN-029-UP-BWD-TRAP",
+          "source": "/RC-C-INST-029-SD-BWD-TRAP",
+          "note": "Geometrically upward pipe with FLOW BACK has downward actual flow"
+        }
+      ]
+    },
+    {
+      "rule_id": "layout-030",
+      "issue": 199,
+      "engine": "attrs",
+      "threshold_mm": 0.0,
+      "cases": [
+        {
+          "case_id": "D-07-SR",
+          "expect": "must_trigger",
+          "source": "/RC-D-ELBO-030-H2-SR-FAIL",
+          "note": "Hydrogen pipe short-radius elbow forbidden"
+        },
+        {
+          "case_id": "D-07-SW",
+          "expect": "must_trigger",
+          "source": "/RC-D-VALV-030-H2-SW-FAIL",
+          "note": "Hydrogen pipe socket-weld valve forbidden"
+        },
+        {
+          "case_id": "D-08",
+          "expect": "must_pass",
+          "source": "/RC-D-ELBO-030-H2-LR-PASS",
+          "note": "Hydrogen pipe long-radius butt-weld elbow passes"
+        }
+      ]
+    },
+    {
+      "rule_id": "layout-033",
+      "issue": 200,
+      "engine": "attrs",
+      "threshold_mm": 0.0,
+      "cases": [
+        {
+          "case_id": "D-09",
+          "expect": "must_pass",
+          "source": "/RC-D-OLET-033-VM-CP04E4001-036-PASS",
+          "note": "CL6000 allowed VM non-standard OLET CP04E4001-036 passes"
+        },
+        {
+          "case_id": "D-10",
+          "expect": "must_trigger",
+          "source": "/RC-D-OLET-033-SOCKOLET-FAIL",
+          "note": "CL6000 socket-weld OLET forbidden"
+        },
+        {
+          "case_id": "D-11",
+          "expect": "must_pass",
+          "source": "/RC-D-TEE-033-STD-TRAP",
+          "note": "CL6000 standard equal butt-weld TEE exempted by Cl6000BranchFittingRestriction"
+        }
+      ]
+    },
+    {
+      "rule_id": "layout-036",
+      "issue": 201,
+      "engine": "bran",
+      "threshold_mm": 0.0,
+      "cases": [
+        {
+          "case_id": "C-14",
+          "expect": "must_trigger",
+          "branch": "/RC-C-BRAN-036-VERT-VALV",
+          "source": "/RC-C-VALV-036-VERT-REMIND",
+          "expected_severity": "reminder",
+          "note": "Valve on vertical riser triggers reminder"
+        },
+        {
+          "case_id": "C-15",
+          "expect": "must_pass",
+          "branch": "/RC-C-BRAN-036-HORIZ-VALV",
+          "source": "/RC-C-VALV-036-HORIZ-PASS",
+          "note": "Valve on horizontal run produces 0 reminders"
+        }
+      ]
+    }
+  ]
+}

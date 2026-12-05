@@ -1027,28 +1027,73 @@ mod tests {
     #[test]
     fn only_persisted_attributes_enter_the_data_face_element() {
         use aios_core::NamedAttrValue;
-        let extraction = ElementExtraction {
-            refno: RefNo::new(24384, 24778),
-            owner: RefNo::new(24384, 24775),
-            noun_hash: 0,
-            noun_name: Some("EQUI".into()),
-            implicit_word_count: 0,
-            format_word_10: 0,
-            layout: e3d_io::record::template::StorageLayout::Compact,
-            attributes: vec![
-                attribute("DESC", AttributeExtractionStatus::Decoded, "pump"),
-                attribute("NAME", AttributeExtractionStatus::DecodedExplicit, "/P1"),
-                attribute("CACHID", AttributeExtractionStatus::TemplateDefault, ""),
-                attribute("PURP", AttributeExtractionStatus::CatalogDefault, ""),
-                attribute(
-                    "FUNC",
-                    AttributeExtractionStatus::RuntimeDerived {
-                        evaluator: "x".into(),
-                    },
-                    "",
-                ),
-            ],
+        let refno = RefNo::new(24384, 24778);
+        let owner = RefNo::new(24384, 24775);
+        let noun_hash = e3d_attlib::db1_hash("EQUI");
+        let attributes = vec![
+            attribute("DESC", AttributeExtractionStatus::Decoded, "pump"),
+            attribute("NAME", AttributeExtractionStatus::DecodedExplicit, "/P1"),
+            attribute("CACHID", AttributeExtractionStatus::TemplateDefault, ""),
+            attribute("PURP", AttributeExtractionStatus::CatalogDefault, ""),
+            attribute(
+                "FUNC",
+                AttributeExtractionStatus::RuntimeDerived {
+                    evaluator: "x".into(),
+                },
+                "",
+            ),
+        ];
+        let zero_loc = e3d_io::record::template::StorageDescriptor {
+            storage_words: 0,
+            location: e3d_io::record::template::EncodedLocation { raw: 0 },
+            flags: 0,
         };
+        let mut template = e3d_io::record::template::NounTemplate::new(noun_hash);
+        template.attrs = attributes
+            .iter()
+            .map(|attr| e3d_io::record::template::TemplateAttr {
+                hash: e3d_attlib::db1_hash(&attr.name),
+                stride: 0,
+                aux: 0,
+                storage_type_code: 0,
+                logical_count: 1,
+                compact: zero_loc,
+                wide: zero_loc,
+                tail: Vec::new(),
+                authoritative: true,
+            })
+            .collect();
+        let parsed = e3d_io::record::element::ParsedElement {
+            impl_len_words: 0,
+            refno,
+            noun_hash,
+            owner,
+            prefix_offset: 0,
+            implicit_data: Vec::new(),
+            members: Vec::new(),
+            explicit_attributes: Vec::new(),
+            record_end: 0,
+            total_size: 0,
+            text_format: e3d_io::record::text::TextFormat::Utf8,
+        };
+        let attlib = e3d_attlib::AttlibData {
+            attributes: Vec::new(),
+            atgtix_entries: Vec::new(),
+            name_map: Default::default(),
+            noun_attr_map: Default::default(),
+            noun_attr_entries: Vec::new(),
+            attr_defs: Vec::new(),
+            attr_def_map: Default::default(),
+            catalogue_value_lists: Vec::new(),
+        };
+        let mut extraction = e3d_io::engine::extract_parsed_element_with_descriptors(
+            refno, &parsed, &attlib, &template,
+        )
+        .unwrap();
+        extraction.owner = owner;
+        extraction.noun_hash = 0;
+        extraction.noun_name = Some("EQUI".into());
+        extraction.attributes = attributes;
         let mut merged = NamedAttrMap::default();
         for (name, value) in [
             ("REFNO", "24384_24778"),

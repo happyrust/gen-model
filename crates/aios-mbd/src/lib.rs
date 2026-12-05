@@ -37,7 +37,7 @@ use plant_mbd::{
 use branch_query::BranchReadVersion;
 pub use branch_query::{
     BranchQueryError, EmptyBranch, EmptyVerdict, branch_query, branch_query_for_layout,
-    branch_query_with_diameters, empty_view_verdict, wire_refno,
+    branch_query_for_rule_check, branch_query_with_diameters, empty_view_verdict, wire_refno,
 };
 pub use civil_faces::{CivilFaceError, civil_candidate, locate_candidates};
 pub use civil_query::{CivilMode, CivilQueryError, DoorRule, query_civil, query_civil_with};
