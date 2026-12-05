@@ -11,12 +11,19 @@
 //! extends it.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use aios_core::{RefU64, RefnoEnum};
 use anyhow::Context;
 use e3d_io::db_element::DbSet;
 use e3d_io::refno::RefNo;
+pub use e3d_model::roots::{
+    COARSE_HIERARCHY_NOUNS, CoreGranularityCoverage, DEFAULT_DELIVERY_UNIT_TYPES,
+    GenerationRootKind, MAX_ANCESTOR_DEPTH, NON_DELIVERY_UNIT_NOUNS,
+    core_noun_granularity_coverage, core_primitive_bits, core_significant_bit, core_toplevel_bit,
+    is_coarse_hierarchy_noun, is_component_only_noun, is_delivery_unit_noun, noun_is_primitive,
+    noun_is_significant,
+};
 use serde::{Deserialize, Serialize};
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
@@ -24,29 +31,17 @@ use surrealdb::engine::any::Any;
 use crate::data_interface::helper::ReadVia;
 use crate::data_interface::model_impact::is_loop_container_noun;
 
-/// Guard malformed owner cycles and unexpectedly deep hierarchies.
-pub const MAX_ANCESTOR_DEPTH: usize = 32;
-
-/// Default minimum delivery-unit types, used when the project does not
-/// configure its own set. Projects may replace this list entirely via
-/// `delivery_unit_types` or extend it via `append_delivery_unit_types`.
-pub const DEFAULT_DELIVERY_UNIT_TYPES: &[&str] = &["BRAN", "HANG", "SUPPO", "EQUI"];
-
-/// Hierarchy containers that must never become generation roots.
-pub const COARSE_HIERARCHY_NOUNS: &[&str] = &["WORL", "WORLD", "SITE", "ZONE"];
-/// Known component nouns that are never valid minimum delivery units.
-pub const NON_DELIVERY_UNIT_NOUNS: &[&str] = &["FTUB"];
-
-/// Core3D 自己的粒度判据，P0 从 live E3D 3.1 的 `DB_Noun::getField` 导出
-/// （证据 `docs/evidence/2026-08-28-core-noun-granularity-export.md`）。
+#[cfg(test)]
 const CORE_NOUN_GRANULARITY_SNAPSHOT_JSON: &str =
     include_str!("../../tests/fixtures/core-noun-granularity-e3d31.json");
 
+#[cfg(test)]
 #[derive(Deserialize)]
 struct GranularityFieldSnapshot {
     nouns: HashMap<String, bool>,
 }
 
+#[cfg(test)]
 #[derive(Deserialize)]
 struct GranularityFieldsSnapshot {
     significant: GranularityFieldSnapshot,
@@ -55,149 +50,14 @@ struct GranularityFieldsSnapshot {
     toplevel: GranularityFieldSnapshot,
 }
 
+#[cfg(test)]
 #[derive(Deserialize)]
 struct GranularitySnapshot {
     fields: GranularityFieldsSnapshot,
 }
 
-/// 两位分开存，不合成（R0-2）：`0xA103E` 的搭档跨版本会换——2.10 配的是
-/// `0xA18B8`，那个 id 在 3.1 里根本不存在。合成成一个 `primitive` 布尔，
-/// 换版本重导时就看不出是哪一位变了。
-#[derive(Debug, Default)]
-struct CoreNounGranularity {
-    significant: HashMap<String, bool>,
-    primitive_a: HashMap<String, bool>,
-    primitive_b: HashMap<String, bool>,
-    /// 字典的 `toplevel`（661628）。**这是另一侧的粒度位，今天没有任何判定读它。**
-    ///
-    /// `significant` 是 DRAFT 局部更新（`PartialUpdateDesiMgr`）的块判据；
-    /// 3D 绘制侧（`DES_DrawList` 的 TOPF 家族）用的是这一个，且**一次都不读
-    /// `significant`**。两张表差得不小（211 / 127 / 交集 93），而我们的产物是 3D 模型
-    /// 却在用前者选根——导进来是为了让这笔账问得出来，不是为了改判定。
-    /// 取证 `docs/evidence/2026-09-04-ida-core3d-partial-update-recheck.md` §4.1，
-    /// 对账 `docs/evidence/2026-09-04-noun-toplevel-reconciliation.md`。
-    toplevel: HashMap<String, bool>,
-}
-
-/// 快照的覆盖面，供运维确认位表确实装进了这个进程。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CoreGranularityCoverage {
-    /// 快照登记的 noun 总数。
-    pub nouns: usize,
-    /// `significant` 为真的 noun 数。
-    pub significant: usize,
-    /// `primitive_a ∨ primitive_b` 为真的 noun 数。
-    pub primitive: usize,
-    /// `toplevel` 为真的 noun 数。**不参与任何判定**，见 [`core_toplevel_bit`]。
-    pub toplevel: usize,
-}
-
-/// 解析失败按「整张表都不认识」处理：每个 noun 都落到保守分支，判定链的行为
-/// 与位表引入之前一字不差。快照本身由
-/// `core_noun_granularity_snapshot_is_complete_and_self_consistent` 钉住，
-/// 所以坏掉的 fixture 在 CI 里响，不在生产里悄悄改判。
-fn core_noun_granularity() -> &'static CoreNounGranularity {
-    static INSTANCE: OnceLock<CoreNounGranularity> = OnceLock::new();
-    INSTANCE.get_or_init(|| {
-        match serde_json::from_str::<GranularitySnapshot>(CORE_NOUN_GRANULARITY_SNAPSHOT_JSON) {
-            Ok(snapshot) => CoreNounGranularity {
-                significant: snapshot.fields.significant.nouns,
-                primitive_a: snapshot.fields.primitive_a.nouns,
-                primitive_b: snapshot.fields.primitive_b.nouns,
-                toplevel: snapshot.fields.toplevel.nouns,
-            },
-            Err(error) => {
-                log::error!("core noun 粒度位表解析失败，全部 noun 按保守处理: {error}");
-                CoreNounGranularity::default()
-            }
-        }
-    })
-}
-
 pub(crate) fn normalized_noun(noun: &str) -> String {
-    noun.trim().to_ascii_uppercase()
-}
-
-fn normalize_noun_cow(noun: &str) -> std::borrow::Cow<'_, str> {
-    let trimmed = noun.trim();
-    if trimmed.bytes().all(|b| !b.is_ascii_lowercase()) {
-        std::borrow::Cow::Borrowed(trimmed)
-    } else {
-        std::borrow::Cow::Owned(trimmed.to_ascii_uppercase())
-    }
-}
-
-/// 快照里登记的 `significant` 原值；`None` 表示这个 noun 不在快照里。
-///
-/// 与 [`noun_is_significant`] 是两件事：这里的 `Some(false)` 是「core 说不显著」，
-/// `None` 是「我们没导到它」。C0-2 要求这两者分开断言。
-pub fn core_significant_bit(noun: &str) -> Option<bool> {
-    core_noun_granularity()
-        .significant
-        .get(normalize_noun_cow(noun).as_ref())
-        .copied()
-}
-
-/// 快照里登记的 `toplevel`（661628）原值；`None` 表示这个 noun 不在快照里。
-///
-/// **只读查询，判定链一行不读它。** 它是 Core3D **3D 绘制侧**（`DES_DrawList` 的
-/// TOPF 家族）的粒度位，与 `significant`（DRAFT 局部更新侧）是两套：211 / 127 /
-/// 交集 93。这里没有配套的 `noun_is_toplevel()` 是有意的——加了那个名字，
-/// 下一个人就会把它当判据用，而两套口径能不能换、怎么换，是
-/// `docs/evidence/2026-09-04-noun-toplevel-reconciliation.md` 还没判完的事。
-pub fn core_toplevel_bit(noun: &str) -> Option<bool> {
-    core_noun_granularity()
-        .toplevel
-        .get(&normalized_noun(noun))
-        .copied()
-}
-
-/// 快照里登记的两个 primitive 位原值 `(primitive_a, primitive_b)`。
-pub fn core_primitive_bits(noun: &str) -> Option<(bool, bool)> {
-    let table = core_noun_granularity();
-    let noun = normalized_noun(noun);
-    let a = table.primitive_a.get(&noun).copied()?;
-    let b = table.primitive_b.get(&noun).copied()?;
-    Some((a, b))
-}
-
-/// core 眼里这个 noun 是不是一个「块」。
-///
-/// 快照外的 noun 保守返回 `true`，与 `primary_list_hint` 同口径：多当一次生成根
-/// 是多做，判错成「不显著」是漏画。
-pub fn noun_is_significant(noun: &str) -> bool {
-    core_significant_bit(noun).unwrap_or(true)
-}
-
-/// core 的 `IsPrimitive`：**两位取或**（证据 §4）。
-///
-/// 不能改读字典的 `primitive`——它只等于 `primitive_a`，会漏掉整个结构族
-/// （`GENSEC` `SCTN` `WALL` `FLOOR` `PANE` … 27 个 noun，P1 §3.2）。
-pub fn noun_is_primitive(noun: &str) -> bool {
-    core_primitive_bits(noun).is_none_or(|(a, b)| a || b)
-}
-
-/// 位表的覆盖面（观测用，不参与判定）。
-pub fn core_noun_granularity_coverage() -> CoreGranularityCoverage {
-    let table = core_noun_granularity();
-    CoreGranularityCoverage {
-        nouns: table.significant.len(),
-        significant: table.significant.values().filter(|bit| **bit).count(),
-        primitive: table
-            .primitive_a
-            .iter()
-            .filter(|(noun, a)| **a || table.primitive_b.get(*noun).copied().unwrap_or(false))
-            .count(),
-        toplevel: table.toplevel.values().filter(|bit| **bit).count(),
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GenerationRootKind {
-    #[default]
-    DeliveryUnit,
-    Normal,
+    e3d_model::roots::normalized_noun(noun)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -213,24 +73,6 @@ pub struct GenerationRoot {
     pub noun: String,
     pub name: String,
     pub kind: GenerationRootKind,
-}
-
-pub fn is_coarse_hierarchy_noun(noun: &str) -> bool {
-    let noun = normalize_noun_cow(noun);
-    COARSE_HIERARCHY_NOUNS.contains(&noun.as_ref())
-}
-
-pub fn is_delivery_unit_noun(noun: &str, unit_types: &[String]) -> bool {
-    let noun = normalize_noun_cow(noun);
-    if NON_DELIVERY_UNIT_NOUNS.contains(&noun.as_ref()) {
-        return false;
-    }
-    unit_types.iter().any(|candidate| candidate == noun.as_ref())
-}
-
-fn is_component_only_noun(noun: &str) -> bool {
-    let noun = normalize_noun_cow(noun);
-    NON_DELIVERY_UNIT_NOUNS.contains(&noun.as_ref())
 }
 
 /// Append trimmed, upper-cased, de-duplicated nouns to `out`.
@@ -888,69 +730,57 @@ pub struct SubtreeElement {
 /// 根枚举（[`enumerate_generation_roots`]，e3d-io `DbSet` 适配）**共用的唯一一段遍历**。
 /// 每个元素恰好 lookup 一次；成员表重复项与成环只算一次。读不到元素整体报错，
 /// 不静默漏根。
+fn root_from_e3d(root: e3d_model::roots::GenerationRoot) -> GenerationRoot {
+    GenerationRoot {
+        root: refno_from_e3d(root.root),
+        noun: root.noun,
+        name: root.name,
+        kind: root.kind,
+    }
+}
+
 pub fn enumerate_generation_roots_in_subtree(
     root: RefnoEnum,
     unit_types: &[String],
-    lookup: impl FnMut(RefnoEnum) -> anyhow::Result<SubtreeElement>,
+    mut lookup: impl FnMut(RefnoEnum) -> anyhow::Result<SubtreeElement>,
 ) -> anyhow::Result<Vec<GenerationRoot>> {
-    let mut seen = HashSet::new();
-    enumerate_from_seeds(
-        [(root, false)],
+    e3d_model::roots::enumerate_generation_roots_in_subtree(
+        refno_to_e3d(root),
         unit_types,
-        |refno| seen.insert(refno),
-        lookup,
+        |refno| {
+            let elem = lookup(refno_from_e3d(refno))?;
+            Ok(e3d_model::roots::SubtreeElement {
+                noun: elem.noun,
+                name: elem.name,
+                members: elem.members.into_iter().map(refno_to_e3d).collect(),
+            })
+        },
     )
+    .map(|roots| roots.into_iter().map(root_from_e3d).collect())
 }
 
-/// DFS 核：种子栈与去重判据可注入——串行调用给本地 `HashSet`；并行调用（按成员切
-/// 单元的枚举）给共享 claim，先 claim 后读、claim 不过连子树一起跳过，与原 `seen`
-/// 语义逐字一致。`inside_delivery` 为种子元组的第二分量。
 pub(crate) fn enumerate_from_seeds(
     seeds: impl IntoIterator<Item = (RefnoEnum, bool)>,
     unit_types: &[String],
     mut claim: impl FnMut(RefnoEnum) -> bool,
     mut lookup: impl FnMut(RefnoEnum) -> anyhow::Result<SubtreeElement>,
 ) -> anyhow::Result<Vec<GenerationRoot>> {
-    let mut out = Vec::new();
-    let mut stack: Vec<(RefnoEnum, bool)> = seeds.into_iter().collect();
-    while let Some((current, inside_delivery)) = stack.pop() {
-        if !claim(current) {
-            continue;
-        }
-        let element = lookup(current)?;
-        let noun = normalized_noun(&element.noun);
-        // SAVEWORK creates a separate DBMETA → DBMDAT bookkeeping tree. These
-        // are database records, not unknown design nouns: the conservative
-        // significant-bit fallback must not turn every save into model work.
-        // The recorded P/H/E windows exercise this through the real collector.
-        if matches!(noun.as_str(), "DBMETA" | "DBMDAT") {
-            continue;
-        }
-        let delivery = is_delivery_unit_noun(&noun, unit_types);
-        if delivery
-            || (!inside_delivery && !is_coarse_hierarchy_noun(&noun) && noun_is_significant(&noun))
-        {
-            out.push(GenerationRoot {
-                root: current,
-                noun: noun.clone(),
-                name: element.name.trim().to_string(),
-                kind: if delivery {
-                    GenerationRootKind::DeliveryUnit
-                } else {
-                    GenerationRootKind::Normal
-                },
-            });
-        }
-        let next_inside = inside_delivery || delivery;
-        stack.extend(
-            element
-                .members
-                .into_iter()
-                .rev()
-                .map(|member| (member, next_inside)),
-        );
-    }
-    Ok(out)
+    e3d_model::roots::enumerate_from_seeds(
+        seeds
+            .into_iter()
+            .map(|(refno, inside)| (refno_to_e3d(refno), inside)),
+        unit_types,
+        |refno| claim(refno_from_e3d(refno)),
+        |refno| {
+            let elem = lookup(refno_from_e3d(refno))?;
+            Ok(e3d_model::roots::SubtreeElement {
+                noun: elem.noun,
+                name: elem.name,
+                members: elem.members.into_iter().map(refno_to_e3d).collect(),
+            })
+        },
+    )
+    .map(|roots| roots.into_iter().map(root_from_e3d).collect())
 }
 
 /// e3d-io `RefNo` → `RefnoEnum`（两个 u32 字拼成一个 u64）。
@@ -964,53 +794,25 @@ pub(crate) fn refno_to_e3d(refno: RefnoEnum) -> RefNo {
     RefNo::new((raw >> 32) as u32, raw as u32)
 }
 
-/// e3d-io 取数适配：noun 由记录 noun hash 反查，NAME 取文件原文（没存就空），成员按
-/// 记录里的原序。库未注册、元素不存在都按错误上抛。
 pub fn subtree_element_from_set(
-    set: &Arc<DbSet>,
+    set: &std::sync::Arc<DbSet>,
     refno: RefnoEnum,
 ) -> anyhow::Result<SubtreeElement> {
-    let element = set.element(refno_to_e3d(refno));
-    let noun = element
-        .element_type()
-        .with_context(|| format!("read TYPE of {refno} from e3d-io"))?;
-    let name = element
-        .stored_name()
-        .with_context(|| format!("read NAME of {refno} from e3d-io"))?
-        .unwrap_or_default();
-    let members = element
-        .member_refnos()
-        .with_context(|| format!("read members of {refno} from e3d-io"))?
-        .into_iter()
-        .map(refno_from_e3d)
-        .collect();
+    let elem = e3d_model::roots::subtree_element_from_set(set, refno_to_e3d(refno))?;
     Ok(SubtreeElement {
-        noun,
-        name,
-        members,
+        noun: elem.noun,
+        name: elem.name,
+        members: elem.members.into_iter().map(refno_from_e3d).collect(),
     })
 }
 
-/// 给定若干顶层元素（通常是一个库的 WORL 根，即 `scan_index(...).roots`），在 `DbSet`
-/// 钉住的会话上枚举它们之下的全部生成根。
-///
-/// 这就是 `fn::sync_gen_roots` 的文件侧替身（ADR-056 F10 / N7）：一行 SurrealDB 都不读，
-/// 从未跑过数据增量、`pe` 零行的库也能得出根集。返回顺序 = `roots` 顺序 × 各自子树的
-/// 存储成员序前序。
 pub fn enumerate_generation_roots(
-    set: &Arc<DbSet>,
+    set: &std::sync::Arc<DbSet>,
     roots: &[RefNo],
     unit_types: &[String],
 ) -> anyhow::Result<Vec<GenerationRoot>> {
-    let mut out = Vec::new();
-    for &root in roots {
-        out.extend(enumerate_generation_roots_in_subtree(
-            refno_from_e3d(root),
-            unit_types,
-            |refno| subtree_element_from_set(set, refno),
-        )?);
-    }
-    Ok(out)
+    e3d_model::roots::enumerate_generation_roots(set, roots, unit_types)
+        .map(|items| items.into_iter().map(root_from_e3d).collect())
 }
 
 /// `pe` 持久层重建的本库生成根清单（issue #56，2026-10-19）。

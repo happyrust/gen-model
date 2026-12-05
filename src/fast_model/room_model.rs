@@ -244,43 +244,7 @@ async fn save_room_relate(
     crate::surreal_retry::execute_model_write(&sql, &format!("写入 {panel_refno} 的房间归属")).await
 }
 
-/// 一间通过命名校验、参与房间归属计算的房间及其面板。
-#[derive(Debug, Clone)]
-pub struct RoomPanels {
-    pub room: RefnoEnum,
-    pub room_num: String,
-    pub panels: Vec<RefnoEnum>,
-}
-
-/// 房间 → 面板的映射结果。
-///
-/// 分成两块是因为两者的范围不同：**所有**面板都要从成员候选里排除（面板本身不该被判成
-/// 另一间房的成员），但只有命名通过校验的房间才参与归属计算、才写 `room_relate`。
-/// 此前两者共用一个列表，`build_room_relations` 直接遍历它，于是命名校验没通过的房间
-/// 照样被写进了 `room_relate`，而它的 `room_panel_relate` 又被跳过——两张表就此对不上。
-#[derive(Debug, Clone, Default)]
-pub struct RoomPanelMap {
-    pub rooms: Vec<RoomPanels>,
-    pub all_panels: HashSet<RefnoEnum>,
-}
-
-impl RoomPanelMap {
-    /// 一块面板所属房间的房间号。
-    ///
-    /// 只有通过命名校验的房间在册，所以不在册的面板——命名不合规房间的面板，或者
-    /// 压根不隶属任何房间的 PANE——拿不到房间号，也就不该产生 `room_relate` 边。
-    /// 增量两条分支都靠它决定「这块面板还算不算数」。
-    pub fn room_num_of(&self, panel: RefnoEnum) -> Option<&str> {
-        self.rooms
-            .iter()
-            .find(|room| room.panels.contains(&panel))
-            .map(|room| room.room_num.as_str())
-    }
-
-    fn room_of_panel(&self, panel: RefnoEnum) -> Option<&RoomPanels> {
-        self.rooms.iter().find(|room| room.panels.contains(&panel))
-    }
-}
+pub use aios_rule_check::{RoomPanelMap, RoomPanels};
 
 /// 房间命名规则按项目在编译期选定。
 ///

@@ -2367,6 +2367,7 @@ impl WindowRootSources {
             .map(|far_end| far_end.target)
             .chain(self.cable_endpoint.foreign_referrer_elements())
             .chain(self.design_reference.handoff_referrer_elements())
+            .chain(self.plan.foreign_targets.iter().map(|ft| ft.target))
     }
 
     /// D10 的前置（用户 2026-09-17 拍板「级联关着 ⇒ D10 不分桶」，安全优先）：三条级联 C2 / C8 / P4 **都开着**
@@ -4785,6 +4786,22 @@ mod tests {
                 sources.cross_db_cascade_elements()
             ),
             BTreeMap::from([(8001, vec![support.to_string()])])
+        );
+
+        let foreign_beam = e3d_io::RefNo::new(24385, 99);
+        sources.plan.foreign_targets.push(e3d_model::ForeignTarget {
+            source: e3d_io::RefNo::new(24384, 12),
+            target: foreign_beam,
+            kind: e3d_model::ForeignTargetKind::JointBeam,
+        });
+        assert_eq!(
+            crate::data_interface::cross_db_handoff::elements_by_dbnum(
+                sources.cross_db_cascade_elements()
+            ),
+            BTreeMap::from([(
+                8001,
+                vec![support.to_string(), foreign_beam.to_string()]
+            )])
         );
 
         let planner = include_str!("window_root_plan.rs").replace("\r\n", "\n");

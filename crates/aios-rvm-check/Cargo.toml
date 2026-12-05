@@ -1,0 +1,40 @@
+[package]
+name = "aios-rvm-check"
+version = "0.1.0"
+edition = "2024"
+description = "RVM export, parity verification, surface distance comparison, and E3D TTY query domain"
+
+[features]
+default = []
+ws = []
+manifold = []
+rvm_verify = ["dep:rvm-rs"]
+
+[dependencies]
+aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "9c621c72ef63631318fd711f3603e98660389e84", default-features = false }
+anyhow = "1.0.57"
+chrono = "0.4.22"
+e3d-io = { path = "../../../vendor/e3d-io" }
+e3d-model = { path = "../../../vendor/e3d-model" }
+e3d-attlib = { path = "../../../vendor/e3d-attlib" }
+glam = { version = "0.33", features = ["serde"] }
+log = "0.4.17"
+parry3d = { git = "https://gitee.com/happydpc/parry.git", package = "parry3d", features = ["serde-serialize"] }
+rayon = "1.10.0"
+rvm-rs = { git = "https://github.com/happyrust/rvm-rs", optional = true }
+serde = { version = "1.0.137", features = ["derive"] }
+serde_json = { version = "1.0.81", features = ["float_roundtrip"] }
+surrealdb = { git = "https://gitee.com/happydpc/surrealdb.git", default-features = false, features = ["protocol-ws", "kv-mem"] }
+sysinfo = "0.33.1"
+tokio = { version = "1.37.0", features = ["full", "test-util"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

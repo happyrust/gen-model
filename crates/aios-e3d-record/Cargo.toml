@@ -1,0 +1,18 @@
+[package]
+name = "aios-e3d-record"
+version = "0.1.0"
+edition = "2024"
+description = "Pure synchronous E3D binary header, frozen source, direct index/attmap, noun dictionary/layout, and UDA defaults"
+
+[dependencies]
+aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "9c621c72ef63631318fd711f3603e98660389e84", default-features = false }
+anyhow = "1.0.57"
+bincode = "1.3.3"
+chrono = "0.4.22"
+e3d-attlib = { path = "../../../vendor/e3d-attlib" }
+e3d-io = { path = "../../../vendor/e3d-io" }
+glam = { version = "0.33", features = ["serde"] }
+hex = "0.4.3"
+serde = { version = "1.0.137", features = ["derive"] }
+serde_json = { version = "1.0.81", features = ["float_roundtrip"] }
+sha2 = "0.10.9"

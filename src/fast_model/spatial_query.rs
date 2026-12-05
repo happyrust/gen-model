@@ -152,27 +152,7 @@ pub struct SpatialQueryParams {
     pub per_page: usize,
 }
 
-pub(crate) fn parse_flag(name: &str, raw: Option<&str>, default: bool) -> Result<bool, String> {
-    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
-        return Ok(default);
-    };
-    match raw.to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(true),
-        "0" | "false" | "no" | "off" => Ok(false),
-        other => Err(format!("{name} 只接受 true/false（收到 {other}）")),
-    }
-}
-
-pub(crate) fn parse_f32(name: &str, raw: &str) -> Result<f32, String> {
-    let value: f32 = raw
-        .trim()
-        .parse()
-        .map_err(|_| format!("{name} 必须是数字（收到 {raw}）"))?;
-    if !value.is_finite() {
-        return Err(format!("{name} 必须是有限数（收到 {raw}）"));
-    }
-    Ok(value)
-}
+pub(crate) use aios_surface_clearance::{parse_f32, parse_flag};
 
 pub(crate) fn split_csv(raw: Option<&str>) -> impl Iterator<Item = &str> {
     raw.unwrap_or_default()
@@ -402,50 +382,7 @@ impl std::fmt::Display for SpatialQueryError {
     }
 }
 
-/// 候选补属性的来源：生产是 [`DirectTreeService`]，单测用查表实现。`Send + Sync`：`nearby` / `nearby_refnos`
-/// 把它装进 `Arc` 带到阻塞线程上跑后半程（[`assemble_off_runtime`]）。
-pub trait ElementAttributes: Send + Sync {
-    /// Nearest BRAN, independent of configurable delivery unit types.
-    fn branch_root_of(&self, refno: RefU64) -> Option<RefU64> {
-        self.unit_root_of(refno)
-            .filter(|unit| unit.noun == "BRAN")
-            .map(|unit| unit.refno)
-    }
-    /// 库号：答不出为 `None`（Ref0 非法、或其库不在本 MDB 路由目录）。
-    fn dbnum_of(&self, refno: RefU64) -> Option<u32>;
-    /// `NAME`：没有名字或读不出记录为 `None`。只对本页调（§5-2 按 (a)）。
-    fn name_of(&self, refno: RefU64) -> Option<String>;
-    /// 所属专业（`spec_value`，ADR 0067）：属主链上 SITE 名按规则派生，答不出为 0「其他」。
-    /// 对**全部**候选调（过滤与 facet 计数都要它），生产实现带逐级记忆（`spatial_discipline`）。
-    fn spec_value_of(&self, _refno: RefU64) -> i64 {
-        crate::fast_model::spatial_discipline::SPEC_VALUE_OTHER
-    }
-    /// 所属的最小交付单元（ADR 0068）：属主链上首个 noun 在 `delivery_unit_types` 里的元素；不属任何单元为 `None`。
-    /// 只有树路由对命中调，生产实现带逐级记忆（`spatial_tree_view`）。
-    fn unit_root_of(
-        &self,
-        _refno: RefU64,
-    ) -> Option<crate::fast_model::spatial_tree_view::UnitRoot> {
-        None
-    }
-    /// 这个元素的 noun（`TYPE`，大写）；读不出记录为 `None`。只有树路由 `tubes=1` 对**不在命中里**的直段两端调
-    /// （`spatial_tree_view`，两端多半就是命中、免读），一次记录读。
-    fn noun_of(&self, _refno: RefU64) -> Option<String> {
-        None
-    }
-    /// 任意属性原文（UDA 与普通属性同口：`:Firezone`、`YKSX`、`ZD_FLUID`、`INSU`、`TEMP`、
-    /// `press`、`FUNCTION`、`:NPHSASR`…；规则识别谓词的统一属性口，GitHub #177）。
-    /// 生产实现走 `MdbReadStore::named_attmap`；读不出记录或属性不存在为 `None`。
-    fn attr_string_of(&self, _refno: RefU64, _key: &str) -> Option<String> {
-        None
-    }
-
-    /// 属主链上首个指定 `noun`（如 `"SITE"` / `"ZONE"` / `"PIPE"`）祖先的 `(refno, name)`；
-    /// 用于规则校验识别 `INSTHB` 站点、`ITUB` 仪表管区、`PIPE` 名称安全列后缀等层级谓词。
-    fn ancestor_of_noun(&self, _refno: RefU64, _noun: &str) -> Option<(RefU64, String)> {
-        None
-    }
-}
+pub use aios_rule_check::{ElementAttributes, aabb_min_distance};
 
 /// `NamedAttrValue` → 属性原文。标量类给字符串，复合类型（数组/向量）与 `Invalid` 给 `None`——
 /// 调用方把「不是标量」当「读不出」，与属性不存在同一口径。
@@ -550,20 +487,6 @@ impl DbnumMemo<'_> {
 // 距离
 // ---------------------------------------------------------------------------
 
-/// AABB 到 AABB 的最小表面距离：逐轴 `max(0, a.min - b.max, b.min - a.max)` 的欧氏范数；相交为 0。
-pub fn aabb_min_distance(a: &Aabb, b: &Aabb) -> f32 {
-    let mut sum = 0.0f32;
-    for axis in 0..3 {
-        let gap = (a.mins[axis] - b.maxs[axis])
-            .max(b.mins[axis] - a.maxs[axis])
-            .max(0.0);
-        sum += gap * gap;
-    }
-    sum.sqrt()
-}
-
-/// AABB 到点的最小表面距离，点在盒内为 0。与 rstar `PointDistance::distance_2`（`locate_within_distance`
-/// 的判据）是同一个量的平方根，也与前端本地扫描的 `aabbMinDistanceToPoint` 同口径。
 pub fn aabb_point_distance(a: &Aabb, p: &Point<f32>) -> f32 {
     let mut sum = 0.0f32;
     for axis in 0..3 {

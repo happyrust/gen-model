@@ -352,10 +352,6 @@ pub struct Measured {
     pub segment_order: Option<u32>,
 }
 
-fn to_vec3(point: parry3d::math::Point<f32>) -> Vec3 {
-    Vec3::new(point.x, point.y, point.z)
-}
-
 /// 两个盒的最近点对：逐轴取朝向对方的那个面；某轴上两盒重叠就取重叠区间的中点，
 /// 让标注落在两盒真正贴近的地方，而不是永远跑到角上。
 pub fn aabb_aabb_nearest(source: &Aabb, target: &Aabb) -> (Vec3, Vec3) {
@@ -429,25 +425,7 @@ fn measure(center: &Center, target: &Aabb) -> Measured {
     }
 }
 
-/// 两个 Z 区间的垂直净距：不重叠回（正 gap、对脸 z），重叠回（0、两端点同标高的退化标注）。
-/// 返回 `(gap, 区间重叠, 源侧面 z, 目标侧面 z)`。
-///
-/// 重叠分支把两端点压到**源的对脸面标高**（重叠时该标高必也落在目标区间内）：画出来是
-/// 零长度的「同标高」点位，而不是两对脸面那么长、标注却写 0mm 的假净距线。
-pub(crate) fn vertical_z_gap(a_lo: f32, a_hi: f32, b_lo: f32, b_hi: f32) -> (f32, bool, f32, f32) {
-    if a_lo > b_hi {
-        (a_lo - b_hi, false, a_lo, b_hi)
-    } else if a_hi < b_lo {
-        (b_lo - a_hi, false, a_hi, b_lo)
-    } else {
-        let a_face = if (a_lo + a_hi) * 0.5 <= (b_lo + b_hi) * 0.5 {
-            a_hi
-        } else {
-            a_lo
-        };
-        (0.0, true, a_face, a_face)
-    }
-}
+pub(crate) use aios_surface_clearance::vertical_z_gap;
 
 /// `vertical_nouns` 命中候选的量距：只量 Z 向高差，不看三维最近点（楼板类板面是水平的，
 /// 三维最近距会量到板边侧棱，不是设计要的「管底到板面净高」）。
@@ -517,43 +495,13 @@ fn measure_vertical(center: &Center, target: &Aabb, pipe_radius_mm: Option<f32>)
 // 响应
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct PointJson {
-    pub x: f32,
-    pub y: f32,
-    pub z: f32,
-}
-
-impl From<Vec3> for PointJson {
-    fn from(point: Vec3) -> Self {
-        Self {
-            x: point.x,
-            y: point.y,
-            z: point.z,
-        }
-    }
-}
+pub use aios_rule_check::{AabbJson, PointJson};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct DeltaJson {
     pub dx: f32,
     pub dy: f32,
     pub dz: f32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct AabbJson {
-    pub min: PointJson,
-    pub max: PointJson,
-}
-
-impl From<&Aabb> for AabbJson {
-    fn from(aabb: &Aabb) -> Self {
-        Self {
-            min: to_vec3(aabb.mins).into(),
-            max: to_vec3(aabb.maxs).into(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

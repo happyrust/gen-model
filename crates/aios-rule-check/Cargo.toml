@@ -1,0 +1,15 @@
+[package]
+name = "aios-rule-check"
+version = "0.1.0"
+edition = "2024"
+description = "3D engineering rule check engine: clearance, BRAN topology, room semantics, and attribute rules"
+
+[dependencies]
+aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "9c621c72ef63631318fd711f3603e98660389e84", default-features = false }
+anyhow = "1.0.57"
+glam = { version = "0.33", features = ["serde"] }
+parry3d = { git = "https://gitee.com/happydpc/parry.git", package = "parry3d", features = ["serde-serialize"] }
+plant-mbd = { path = "../../../vendor/plant-mbd/crates/plant-mbd" }
+serde = { version = "1.0.137", features = ["derive"] }
+serde_json = { version = "1.0.81", features = ["float_roundtrip"] }
+tokio = { version = "1.37.0", features = ["full", "test-util"] }

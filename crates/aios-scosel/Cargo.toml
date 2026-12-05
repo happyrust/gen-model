@@ -1,0 +1,10 @@
+[package]
+name = "aios-scosel"
+version = "0.1.0"
+edition = "2024"
+description = "Pure AVEVA SCOSel bytecode codec and evaluator DSL"
+
+[dependencies]
+aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "9c621c72ef63631318fd711f3603e98660389e84", default-features = false }
+e3d-attlib = { path = "../../../vendor/e3d-attlib" }
+serde_json = { version = "1.0.81", features = ["float_roundtrip"] }

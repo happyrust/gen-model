@@ -49,15 +49,7 @@ const MAX_DEPTH: usize = 4096;
 // 最小交付单元根
 // ---------------------------------------------------------------------------
 
-/// 一个构件所属的最小交付单元：属主链上（含自身）首个 noun 在 `delivery_unit_types` 里的元素。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnitRoot {
-    pub refno: RefU64,
-    /// 大写。
-    pub noun: String,
-    /// 单元的 `NAME`，没有为空串。
-    pub name: String,
-}
+pub use aios_rule_check::UnitRoot;
 
 /// 沿 OWNER 往上找单元（或到顶 / 到 SITE·ZONE·WORL / 读不出 / 成环 / 超深）。`memoised` 是「这一级有没有现成答案」的查表，
 /// 命中就截断；回 `(这次走过、还没有答案的路径, 单元)`，路径上的元素都该记成这个答案。

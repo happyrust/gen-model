@@ -405,17 +405,7 @@ pub struct ReviewAttachmentsSection {
 /// alive_timeout_secs = 300
 /// timeout_secs = 1200
 /// ```
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RvmCheckSection {
-    #[serde(default)]
-    pub e3d_launcher: Option<String>,
-    #[serde(default)]
-    pub work_dir: Option<String>,
-    #[serde(default)]
-    pub alive_timeout_secs: Option<u64>,
-    #[serde(default)]
-    pub timeout_secs: Option<u64>,
-}
+pub use aios_rvm_check::RvmCheckSection;
 
 /// `[review_auth]` 缺省值，逐字取自旧端 `jwt_auth.rs::ReviewAuthConfig::default()`。
 /// 注意 `debug_user_id` 是 `designer_001` 而不是旧配置文件里那个 `debug-user`：
@@ -2512,156 +2502,15 @@ fn effective_spec_value_rules(
 /// 段里没写的键取缺省。`rules` 写成空表等于没写（回落缺省规则表）；三张关键字表写成空表就是真的空
 /// （例如只认 PURP、不认名字）。`subject` / `annotation_type` 用字符串而不是枚举：认不出的那一条在
 /// 判型模块里跳过并点名，不会让整张扩展表跟着读坏（见 [`read_ext_fields`]）。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct MbdTypeRulesConfig {
-    pub support_zone_keywords: Vec<String>,
-    pub support_zone_purposes: Vec<String>,
-    pub support_exclude_keywords: Vec<String>,
-    pub rules: Vec<MbdTypeRuleConfig>,
-}
+pub use aios_mbd::config::{
+    MbdCivilConfig, MbdTypeRuleConfig, MbdTypeRulesConfig, default_mbd_type_rules,
+    effective_mbd_type_rules,
+};
 
-impl Default for MbdTypeRulesConfig {
-    fn default() -> Self {
-        default_mbd_type_rules()
-    }
-}
-
-/// `[[mbd_type_rules.rules]]` 的一条。`subject` 是 `pipe` / `support` / `equipment` / `civil`。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MbdTypeRuleConfig {
-    pub subject: String,
-    #[serde(default)]
-    pub site_keywords: Vec<String>,
-    #[serde(default)]
-    pub zone_keywords: Vec<String>,
-    pub annotation_type: String,
-}
-
-/// 缺省的 MBD 标注类型规则 = PML `function/export/getmbdtype.pmlfnc` 加各窗体 `addonece` 的取对象口径。
-///
-/// 规则只在同一 `subject` 内比先后。getmbdtype 先判「ZONE 名含 MTGD / COMM / CASE / LIGHT → EQUI」（L16-27），
-/// 那一档在这里只给设备生效、出 EM4（PML 连 SITE 名都不看）；HVAC 属主的 BRAN 在结构判那一步就挡掉了，
-/// 管道只剩 INST → EM9、其余 EM4（L36-44 的 PIPE / ELEC / 都不含）；支架按 L48-61 的 INST + 属主 ZONE 名含
-/// RACK（`:SUPP` 支架看它属主的名字）；设备的 HVACEQUI / ELECEQUI（L71-74）这一版窗体都没有，按 EM4 设备；
-/// getmbdtype 没有土建分支（L80-90 整段注释掉），按窗体 markArchForm / markCivilForm 以 SITE 名含 ARCH 分。
-///
-/// 这张表比 getmbdtype 宽（读代码）：getmbdtype 只把 SITE 名含 INST / PIPE 的站点里的 BRAN 当管道、EQUI 当设备；
-/// 暖通、电气站点的 BRAN 给 HVAC / ELEC（L40-43），暖通站点的设备给 HVACEQUI（L71-72），都归 MBD 模块之外的窗体；
-/// L73 的 ELECPIPE 先被 L69 的 PIPE 截走，电气站点的设备、以及名字里没有这几个关键字的站点都不给类型。这张表把这些
-/// 站点的 BRAN 照 EM4 管道标、设备照 EM4 设备标。2026-11-23 用户在 plant3d-web#151 正式决定**保持当前较宽的缺省表**：
-/// 未写项目配置时避免误伤非标准命名或无关键字站点下的工艺管/设备；各项目需要收窄（如 AMS 排除电缆桥架站点、
-/// 或按专业站点区分）时，统一通过项目配置 `DbOption.toml` 的 `[mbd_type_rules]` 整表替换（写了 `rules` 就整表替换
-/// 这张缺省表的规则）。另：AMS 的 EM4 管道金样 `24383_99996` 在电气站点下，是 10 根 `/ACP1000-Ventilated` FTUB
-/// 组成的通风电缆桥架，不是真管道（2026-11-12 核对）；AMS 电气站点下的 BRAN 都是电缆桥架，未收窄配置时照这张表
-/// 按 EM4 管道出图。
-pub fn default_mbd_type_rules() -> MbdTypeRulesConfig {
-    let words = |items: &[&str]| {
-        items
-            .iter()
-            .map(|word| word.to_string())
-            .collect::<Vec<_>>()
-    };
-    let rule =
-        |subject: &str, site: &[&str], zone: &[&str], annotation_type: &str| MbdTypeRuleConfig {
-            subject: subject.to_string(),
-            site_keywords: words(site),
-            zone_keywords: words(zone),
-            annotation_type: annotation_type.to_string(),
-        };
-    MbdTypeRulesConfig {
-        support_zone_keywords: words(&["SUPP"]),
-        support_zone_purposes: words(&["SUPP"]),
-        support_exclude_keywords: words(&["CIV"]),
-        rules: vec![
-            rule(
-                "equipment",
-                &[],
-                &["MTGD", "COMM", "CASE", "LIGHT"],
-                "em4_equi",
-            ),
-            rule("pipe", &["INST"], &[], "em9_pipe"),
-            rule("pipe", &[], &[], "em4_pipe"),
-            rule("support", &["INST"], &["RACK"], "em9_inst_supp"),
-            rule("support", &["INST"], &[], "em9_pipe_supp"),
-            rule("support", &[], &[], "em4_supp"),
-            rule("equipment", &["INST"], &[], "em9_equi"),
-            rule("equipment", &[], &[], "em4_equi"),
-            rule("civil", &["ARCH"], &[], "arch"),
-            rule("civil", &[], &[], "civil"),
-        ],
-    }
-}
-
-/// 生效的 MBD 标注类型规则（[`effective_mbd_type_rules`] 作用在配置上）。
 pub fn mbd_type_rules() -> MbdTypeRulesConfig {
     effective_mbd_type_rules(load_ext_fields().mbd_type_rules.as_ref())
 }
 
-/// 没写这一段取缺省；写了的：关键字去首尾空白、丢空串，`subject` / `annotation_type` 去空白转小写，
-/// `rules` 为空回落缺省规则表。认不认得出 `subject` / `annotation_type` 由判型模块判。
-pub fn effective_mbd_type_rules(configured: Option<&MbdTypeRulesConfig>) -> MbdTypeRulesConfig {
-    let Some(configured) = configured else {
-        return default_mbd_type_rules();
-    };
-    let clean = |words: &[String]| {
-        words
-            .iter()
-            .map(|word| word.trim().to_string())
-            .filter(|word| !word.is_empty())
-            .collect::<Vec<_>>()
-    };
-    let rules = if configured.rules.is_empty() {
-        default_mbd_type_rules().rules
-    } else {
-        configured
-            .rules
-            .iter()
-            .map(|rule| MbdTypeRuleConfig {
-                subject: rule.subject.trim().to_ascii_lowercase(),
-                site_keywords: clean(&rule.site_keywords),
-                zone_keywords: clean(&rule.zone_keywords),
-                annotation_type: rule.annotation_type.trim().to_ascii_lowercase(),
-            })
-            .collect()
-    };
-    MbdTypeRulesConfig {
-        support_zone_keywords: clean(&configured.support_zone_keywords),
-        support_zone_purposes: clean(&configured.support_zone_purposes),
-        support_exclude_keywords: clean(&configured.support_exclude_keywords),
-        rules,
-    }
-}
-
-/// `DbOption.toml` 的 `[mbd_civil]`：MBD 土建 / 建筑视图的宿主规则（plant3d-web#103 M6，读取器在
-/// `crate::mbd::civil_query`）。
-///
-/// 建筑楼板要标板上墙的门，PML 认 `PURPOSE = DOOR` 的 FITT；AMS 的门一扇都没设 PURP，于是再按目录规格或名字认：
-/// FITT 的 `SPRE` 所在 SPEC 的 NAME 在 `door_specs` 里（不分大小写），或 FITT 的 NAME 合 `door_name_patterns`
-/// 里任一正则，就当门交给求解器。PURP = DOOR 的照旧认；两张表都写成空表就只认 PURP。写错的正则跳过并点名。
-///
-/// ```toml
-/// [mbd_civil]
-/// door_specs = ["/DOOR-SPEC"]
-/// door_name_patterns = ['-M\d+']
-/// ```
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct MbdCivilConfig {
-    pub door_specs: Vec<String>,
-    pub door_name_patterns: Vec<String>,
-}
-
-impl Default for MbdCivilConfig {
-    fn default() -> Self {
-        Self {
-            door_specs: vec!["/DOOR-SPEC".to_string()],
-            door_name_patterns: vec![r"-M\d+".to_string()],
-        }
-    }
-}
-
-/// 生效的 `[mbd_civil]`：没写这一段取缺省，段里没写的键取缺省。
 pub fn mbd_civil() -> MbdCivilConfig {
     load_ext_fields().mbd_civil.clone().unwrap_or_default()
 }

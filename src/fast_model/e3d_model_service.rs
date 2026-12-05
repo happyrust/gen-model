@@ -8096,6 +8096,7 @@ mod tests {
             negatives_skipped: vec![],
             joint_cuts_explained: vec![],
             notes: vec![],
+            backend: e3d_model::ModelingBackend::default(),
         }
     }
 
@@ -8348,6 +8349,7 @@ mod tests {
                 negatives_skipped: vec![],
                 joint_cuts_explained: vec![],
                 notes: vec![],
+                backend: e3d_model::ModelingBackend::default(),
             }
         };
         let rooms = calculator("panel");
@@ -8734,6 +8736,7 @@ mod tests {
             negatives_skipped: vec![],
             joint_cuts_explained: vec![],
             notes: vec![],
+            backend: e3d_model::ModelingBackend::default(),
         };
 
         let mesh = local_generated_mesh(&element);
@@ -8779,6 +8782,7 @@ mod tests {
                 negatives_skipped: vec![],
                 joint_cuts_explained: vec![],
                 notes: vec![],
+                backend: e3d_model::ModelingBackend::default(),
             }
         }
 

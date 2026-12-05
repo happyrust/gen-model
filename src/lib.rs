@@ -594,20 +594,16 @@ pub mod build_info;
 pub mod cata;
 pub mod consts;
 pub mod data_interface;
-pub mod e3d_query;
+pub use aios_rvm_check::e3d_query;
 pub mod query_service;
 pub mod rvm_check;
 pub mod tables;
-// pub mod ssc;
 pub mod defines;
-pub mod team_data;
-
-pub mod graph_db;
 /// dabacon noun 字典快照（分类 flag + 能力矩阵），原 `parse_pdms_db::dict` 的消费面。
-pub mod noun_dict;
-pub mod noun_layout;
+pub use aios_e3d_record::noun_dict;
+pub use aios_e3d_record::noun_layout;
 pub mod test;
-pub mod uda_table;
+pub use aios_e3d_record::uda_table;
 
 // RVM 基准对拍。注意与同名但无关的 `src/rvm/`（PDMS 元素遍历）区分。
 #[cfg(feature = "rvm_verify")]
@@ -631,7 +627,7 @@ pub mod versioned_db;
 
 /// 异地协同中继（Spec 046）。特性 `collab_relay` 打开才编译。
 #[cfg(feature = "collab_relay")]
-pub mod relay;
+pub use aios_relay as relay;
 
 pub mod options;
 
@@ -3090,11 +3086,3 @@ pub async fn run_app(option: Option<DbOptionExt>) -> anyhow::Result<()> {
 pub mod admin;
 // `data_state` 整个模块 2026-09-07 随 `feature = "sql"` 退役：它只有一个文件，
 // 而那个文件从第一行到最后一行都在 sql 门后（往 MySQL 的 `data_status` 表写状态）。
-// pub mod data_to_excel;
-// pub mod data_to_file;
-// pub mod other_plat;
-// pub mod pcf;
-// pub mod plug_in;
-// pub mod rvm;
-// pub mod ssc;
-pub mod version_management;

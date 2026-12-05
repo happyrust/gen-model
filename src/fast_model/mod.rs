@@ -22,7 +22,7 @@ pub(crate) mod line_rows;
 /// 显示用粗精度网格（`lod1-v1/`，ADR-096）：按 L0 键命名的显示增强副本，标准图元按键预生成。
 pub mod mesh_lod1;
 /// `.mesh` 写出前的共面/重合面对消、同向去重与离群碎楔清理（GitHub #369）。
-pub mod mesh_coplanar_clean;
+pub use aios_mesh_tessellate::mesh_coplanar_clean;
 pub(crate) mod model_artifact;
 pub mod model_db_adapter;
 /// 算完就释放：生成闲下来之后放掉生成输入缓存、让分配器退页（方案 2026-12-01 的 D2 / D3）。
@@ -70,23 +70,23 @@ pub(crate) mod mesh_generate;
 
 pub mod aabb_refresh;
 
-pub mod libgm_discretise;
+pub use aios_mesh_tessellate::libgm_discretise;
 
-pub mod mesh_primitives;
+pub use aios_mesh_tessellate::mesh_primitives;
 
-pub mod sweep_mesh;
+pub use aios_mesh_tessellate::sweep_mesh;
 
 #[cfg(test)]
-pub mod mesh_assert;
+pub use aios_mesh_tessellate::mesh_assert;
 
 pub mod manifold_bool;
 pub(crate) mod manifold_types;
 
 #[cfg(feature = "manifold")]
-pub mod manifold_csg;
+pub use aios_mesh_tessellate::manifold_csg;
 
 #[cfg(feature = "manifold")]
-pub mod manifold_tessellate;
+pub use aios_mesh_tessellate::manifold_tessellate;
 
 pub mod room_predicate;
 
@@ -139,7 +139,7 @@ pub mod spatial_centerline;
 
 pub mod spatial_clearance;
 
-pub mod surface_clearance;
+pub use aios_surface_clearance as surface_clearance;
 
 /// 两条 BRAN 直管身之间的解析外表面净距（plant3d-web #61）。
 pub mod pipe_clearance;

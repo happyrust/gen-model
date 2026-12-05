@@ -1,0 +1,32 @@
+[package]
+name = "aios-relay"
+version = "0.1.0"
+edition = "2024"
+description = "Cross-site E3D collaboration relay (watch, CBA archive, MQTT sync, SQLite ledger)"
+
+[dependencies]
+e3d-io = { path = "../../../vendor/e3d-io" }
+anyhow = "1.0.57"
+blake2 = "0.10.6"
+chrono = { version = "0.4.22", features = ["serde"] }
+dpcsync = { git = "https://gitee.com/happydpc/dpc-sync", rev = "d7ce7fd848a138e5fc3ebd88ef55da00ee0ac780" }
+futures-util = "0.3"
+hex = "0.4.3"
+hmac = "=0.12.1"
+log = "0.4.17"
+once_cell = "1.12.0"
+reqwest = { version = "0.11.22", default-features = false, features = ["json", "rustls-tls"] }
+rumqttc = "0.24.0"
+rusqlite = { version = "0.33", features = ["bundled"] }
+serde = { version = "1.0.137", features = ["derive"] }
+serde_json = { version = "1.0.81", features = ["float_roundtrip"] }
+sha2 = "0.10.9"
+tokio = { version = "1.37.0", features = ["full", "test-util"] }
+toml = "0.8.19"
+url = "2.4.1"
+uuid = { version = "1", features = ["v4", "serde"] }
+walkdir = "2.5.0"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+proptest = "1"

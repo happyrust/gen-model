@@ -20,7 +20,6 @@
 
 pub mod executor;
 pub mod lifecycle;
-pub mod preload;
 pub mod resources;
 pub mod write_context;
 

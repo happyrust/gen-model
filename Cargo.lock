@@ -88,6 +88,16 @@ dependencies = [
 name = "aios-database"
 version = "0.1.60"
 dependencies = [
+ "aios-db-hex",
+ "aios-e3d-record",
+ "aios-mbd",
+ "aios-mesh-tessellate",
+ "aios-relay",
+ "aios-review",
+ "aios-rule-check",
+ "aios-rvm-check",
+ "aios-scosel",
+ "aios-surface-clearance",
  "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=9c621c72ef63631318fd711f3603e98660389e84)",
  "anyhow",
  "approx 0.5.1",
@@ -122,7 +132,6 @@ dependencies = [
  "futures-util",
  "glam 0.33.12",
  "hex",
- "hmac",
  "id_tree 1.8.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "indexmap 2.14.0",
  "itertools 0.14.0",
@@ -153,7 +162,6 @@ dependencies = [
  "rkyv",
  "rmcp",
  "rumqttc",
- "rusqlite",
  "rvm-rs",
  "serde",
  "serde_json",
@@ -184,6 +192,67 @@ dependencies = [
 ]
 
 [[package]]
+name = "aios-db-hex"
+version = "0.1.0"
+dependencies = [
+ "crc",
+ "pretty-hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
+name = "aios-e3d-record"
+version = "0.1.0"
+dependencies = [
+ "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=9c621c72ef63631318fd711f3603e98660389e84)",
+ "anyhow",
+ "bincode",
+ "chrono",
+ "e3d-attlib",
+ "e3d-io",
+ "glam 0.33.12",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "aios-mbd"
+version = "0.1.0"
+dependencies = [
+ "cavalier_contours",
+ "e3d-attlib",
+ "e3d-io",
+ "e3d-model",
+ "glam 0.33.12",
+ "plant-mbd",
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "aios-mesh-tessellate"
+version = "0.1.0"
+dependencies = [
+ "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=9c621c72ef63631318fd711f3603e98660389e84)",
+ "anyhow",
+ "bevy_transform",
+ "cavalier_contours",
+ "e3d-model",
+ "earcutr",
+ "glam 0.33.12",
+ "log",
+ "parry3d",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aios-patch"
 version = "1.4.0"
 dependencies = [
@@ -211,6 +280,125 @@ dependencies = [
  "indexmap 2.14.0",
  "pyo3",
  "pythonize",
+ "serde",
+ "serde_json",
+ "surrealdb",
+ "tokio",
+]
+
+[[package]]
+name = "aios-relay"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake2",
+ "chrono",
+ "dpcsync",
+ "e3d-io",
+ "futures-util",
+ "hex",
+ "hmac",
+ "log",
+ "once_cell",
+ "proptest",
+ "reqwest",
+ "rumqttc",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml 0.8.22",
+ "url",
+ "uuid",
+ "walkdir",
+]
+
+[[package]]
+name = "aios-review"
+version = "0.1.0"
+dependencies = [
+ "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=9c621c72ef63631318fd711f3603e98660389e84)",
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "config",
+ "hex",
+ "jsonwebtoken",
+ "lazy_static",
+ "log",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "surrealdb",
+ "tempfile",
+ "tokio",
+ "tower",
+ "url",
+ "urlencoding",
+ "uuid",
+]
+
+[[package]]
+name = "aios-rule-check"
+version = "0.1.0"
+dependencies = [
+ "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=9c621c72ef63631318fd711f3603e98660389e84)",
+ "anyhow",
+ "glam 0.33.12",
+ "parry3d",
+ "plant-mbd",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "aios-rvm-check"
+version = "0.1.0"
+dependencies = [
+ "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=9c621c72ef63631318fd711f3603e98660389e84)",
+ "anyhow",
+ "chrono",
+ "e3d-attlib",
+ "e3d-io",
+ "e3d-model",
+ "glam 0.33.12",
+ "log",
+ "parry3d",
+ "rayon",
+ "rvm-rs",
+ "serde",
+ "serde_json",
+ "surrealdb",
+ "sysinfo",
+ "tempfile",
+ "tokio",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "aios-scosel"
+version = "0.1.0"
+dependencies = [
+ "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=9c621c72ef63631318fd711f3603e98660389e84)",
+ "e3d-attlib",
+ "serde_json",
+]
+
+[[package]]
+name = "aios-surface-clearance"
+version = "0.1.0"
+dependencies = [
+ "aios-rule-check",
+ "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=9c621c72ef63631318fd711f3603e98660389e84)",
+ "anyhow",
+ "dashmap 7.0.0-rc2",
+ "glam 0.33.12",
+ "once_cell",
+ "parry3d",
  "serde",
  "serde_json",
  "surrealdb",
@@ -3076,7 +3264,7 @@ dependencies = [
 
 [[package]]
 name = "e3d-io"
-version = "0.5.0"
+version = "0.8.0"
 dependencies = [
  "e3d-attlib",
  "encoding_rs",

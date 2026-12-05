@@ -41,8 +41,7 @@ impl Lineage for crate::data_interface::direct_tree::DirectTreeService {
     }
 }
 
-/// 专业值 0：「其他 / 未分类」。
-pub const SPEC_VALUE_OTHER: i64 = 0;
+pub use aios_rule_check::SPEC_VALUE_OTHER;
 
 /// 属主链最多爬多少级（与 `DirectTreeService::ancestors` 的上限同）。
 const MAX_DEPTH: usize = 4096;

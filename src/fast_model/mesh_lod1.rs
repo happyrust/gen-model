@@ -844,6 +844,7 @@ mod tests {
             negatives_skipped: vec![],
             joint_cuts_explained: vec![],
             notes: vec![],
+            backend: e3d_model::ModelingBackend::default(),
         }
     }
 
