@@ -64,15 +64,48 @@ pub struct ChangelogRelease {
 }
 
 pub const LATEST_TARGETS: &[(CompFilter, &str, &str)] = &[
-    (CompFilter::DeployDash, "监控面板", "0.1.12"),
-    (CompFilter::Backend, "后端", "0.1.60"),
-    (CompFilter::Stack, "stack 入口", "0.5.3"),
+    (CompFilter::DeployDash, "监控面板", "0.1.13"),
+    (CompFilter::Backend, "后端", "0.1.61"),
+    (CompFilter::Stack, "stack 入口", "0.5.4"),
     (CompFilter::Frontend, "前端", "0.2.14"),
     (CompFilter::PlantUi, "plant-ui", "0.1.20"),
     (CompFilter::RsServer, "rs-server", "0.2.0"),
 ];
 
 pub const RELEASES: &[ChangelogRelease] = &[
+    ChangelogRelease {
+        id: "2026-12-05-r21",
+        date: "2026-12-05",
+        headline: "工作区 10 个子 crate 拆分合并 schema(v5) 与 PR #522-#529，适配 e3d-io v0.8.0 / e3d-model v0.1.32",
+        tag: "20261205-0.1.61-r21",
+        sections: &[
+            ChangelogSection {
+                comp: CompFilter::DeployDash,
+                comp_label: "监控部署面板与代理 (deploy-dash / deploy-agent / web-vue)",
+                version: "0.1.13 (Web 0.3.5)",
+                items: &[
+                    "接入规则校验总览与版本包治理面板，更新日志与实时基线同步升级至 20261205-0.1.61-r21。",
+                ],
+            },
+            ChangelogSection {
+                comp: CompFilter::Backend,
+                comp_label: "后端 (aios-database / gen-model)",
+                version: "0.1.61",
+                items: &[
+                    "拆出 10 个工作区子 crate 并确立单向无环分层，合并 schema(v5) 与 PR #522-#529 全套规则校验（增量脏锥重算、规则包治理、Waiver DB 与精确复核）。",
+                    "适配 e3d-io v0.8.0 与 e3d-model v0.1.32，与 plant3d-web 0.2.13 完成联调与增量更新探针验收。",
+                ],
+            },
+            ChangelogSection {
+                comp: CompFilter::Stack,
+                comp_label: "一键部署入口与打包工具 (stack.ps1 / stack.sh)",
+                version: "0.5.4",
+                items: &[
+                    "stack 入口版本号升至 0.5.4，对齐 aios-database 0.1.61 与 deploy-dash 0.1.13 基线。",
+                ],
+            },
+        ],
+    },
     ChangelogRelease {
         id: "2026-12-04-r20",
         date: "2026-12-04",
@@ -443,15 +476,15 @@ mod tests {
         assert_eq!(LATEST_TARGETS.len(), 6);
         let by_comp: std::collections::HashMap<_, _> = LATEST_TARGETS.iter().map(|(c, _, v)| (*c as u8, *v)).collect();
         assert_eq!(by_comp.get(&(CompFilter::DeployDash as u8)), Some(&env!("CARGO_PKG_VERSION")));
-        assert_eq!(by_comp.get(&(CompFilter::Backend as u8)), Some(&"0.1.60"));
-        assert_eq!(by_comp.get(&(CompFilter::Stack as u8)), Some(&"0.5.3"));
+        assert_eq!(by_comp.get(&(CompFilter::Backend as u8)), Some(&"0.1.61"));
+        assert_eq!(by_comp.get(&(CompFilter::Stack as u8)), Some(&"0.5.4"));
     }
 
     #[test]
     fn clean_ver_and_extract_current_version_handle_prefixed_and_stopped_services() {
         assert_eq!(clean_ver("plant3d-web 0.2.14（nginx）"), "0.2.14");
         assert_eq!(clean_ver("rs-server 0.2.0"), "0.2.0");
-        assert_eq!(clean_ver("0.1.60+g845a4dd3"), "0.1.60");
+        assert_eq!(clean_ver("0.1.61+g32401aa3"), "0.1.61");
         assert_eq!(clean_ver("0.2.12-r7"), "0.2.12-r7");
 
         use crate::data::StackDriver as _;
@@ -469,8 +502,8 @@ mod tests {
             }
         };
         driver.shutdown(false);
-        snap.stack_version = "0.5.3".to_string();
-        snap.backend_exe_note = "aios-database 0.1.60".to_string();
+        snap.stack_version = "0.5.4".to_string();
+        snap.backend_exe_note = "aios-database 0.1.61".to_string();
         for sv in &mut snap.services {
             match sv.svc {
                 Svc::Backend => sv.version.clear(),
@@ -483,8 +516,8 @@ mod tests {
             }
         }
 
-        assert_eq!(extract_current_version(Some(&snap), CompFilter::Stack), "0.5.3");
-        assert_eq!(extract_current_version(Some(&snap), CompFilter::Backend), "0.1.60");
+        assert_eq!(extract_current_version(Some(&snap), CompFilter::Stack), "0.5.4");
+        assert_eq!(extract_current_version(Some(&snap), CompFilter::Backend), "0.1.61");
         assert_eq!(extract_current_version(Some(&snap), CompFilter::Frontend), "0.2.14");
         assert_eq!(extract_current_version(Some(&snap), CompFilter::RsServer), "未启用");
 

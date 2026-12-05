@@ -23,18 +23,18 @@ describe('全栈更新日志汇总弹窗 (ChangelogModal)', () => {
 
     const live = extractLiveBadges({
       schema: 1,
-      agent_version: '0.1.12',
-      stack: { version: '0.5.3', root: '/opt/plant-stack' },
+      agent_version: '0.1.13',
+      stack: { version: '0.5.4', root: '/opt/plant-stack' },
       services: [
-        { name: 'backend', state: 'ok', version: '0.1.60+gabcdef123456' },
+        { name: 'backend', state: 'ok', version: '0.1.61+gabcdef123456' },
         { name: 'frontend', state: 'ok', version: 'plant3d-web 0.2.14（nginx）' },
         { name: 'rs_server', enabled: false, state: 'disabled', version: '' }
       ]
     });
     const byComp = Object.fromEntries(live.map((b) => [b.comp, `${b.current}:${b.upToDate}`]));
-    expect(byComp['deploy-dash']).toBe('0.1.12:true');
-    expect(byComp.backend).toBe('0.1.60:true');
-    expect(byComp.stack).toBe('0.5.3:true');
+    expect(byComp['deploy-dash']).toBe('0.1.13:true');
+    expect(byComp.backend).toBe('0.1.61:true');
+    expect(byComp.stack).toBe('0.5.4:true');
     expect(byComp.frontend).toBe('0.2.14:true');
     expect(byComp['rs-server']).toBe('未启用:false');
   });
@@ -59,9 +59,9 @@ describe('全栈更新日志汇总弹窗 (ChangelogModal)', () => {
     const status = useStatusStore();
     status.lastStatus = {
       schema: 1,
-      agent_version: '0.1.12',
-      stack: { version: '0.5.3', root: '/data/stack' },
-      services: [{ name: 'backend', state: 'ok', version: '0.1.60' }]
+      agent_version: '0.1.13',
+      stack: { version: '0.5.4', root: '/data/stack' },
+      services: [{ name: 'backend', state: 'ok', version: '0.1.61' }]
     };
 
     const Shell = defineComponent({
@@ -74,8 +74,8 @@ describe('全栈更新日志汇总弹窗 (ChangelogModal)', () => {
     await w.find('#btn-changelog').trigger('click');
     await nextTick();
     expect(w.find('#changelog-modal').classes()).not.toContain('hidden');
-    expect(w.find('#changelog-modal').text()).toContain('0.1.60');
-    expect(w.find('#changelog-modal').text()).toContain('0.1.12');
+    expect(w.find('#changelog-modal').text()).toContain('0.1.61');
+    expect(w.find('#changelog-modal').text()).toContain('0.1.13');
 
     await w.find('[data-cl-comp="backend"]').trigger('click');
     await nextTick();
