@@ -22,6 +22,7 @@
 //! 再去锁会话。否则一个线程「持分片读锁等会话锁」、另一个「持会话锁等分片写锁」，
 //! 就是一对死锁。**本模块任何路径都不得在持有会话锁时写 `engines`。**
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -1309,7 +1310,7 @@ impl std::fmt::Debug for DirectStore {
 pub async fn pins_from_watermark() -> anyhow::Result<Vec<DbPin>> {
     #[derive(serde::Deserialize)]
     struct Row {
-        id: surrealdb::sql::Thing,
+        id: surrealdb::types::RecordId,
         db_type: Option<String>,
         file_path: Option<String>,
         applied_sesno: Option<i32>,
@@ -1318,11 +1319,11 @@ pub async fn pins_from_watermark() -> anyhow::Result<Vec<DbPin>> {
     let mut response = aios_core::SUL_DB
         .query("SELECT id, db_type, file_path, applied_sesno FROM dbnum_watermark ORDER BY id;")
         .await?;
-    let rows: Vec<Row> = response.take(0)?;
+    let rows: Vec<Row> = response.take_serde(0)?;
 
     let mut out = Vec::new();
     for row in rows {
-        let dbnum: i32 = match row.id.id.to_raw().parse() {
+        let dbnum: i32 = match aios_core::rs_surreal::record_id_key_to_raw(&row.id.key).parse() {
             Ok(dbnum) => dbnum,
             // 水位行的 id 就是 dbnum。解析不出来的行不是「跳过」，是这张表出了状况。
             Err(error) => anyhow::bail!("dbnum_watermark id {:?} is not a dbnum: {error}", row.id),

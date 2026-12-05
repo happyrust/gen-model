@@ -98,13 +98,13 @@ impl WriteLanes {
         run_on(&self.connections, statements, context).await
     }
 
-    /// [`Self::run_all`] 的带回包版：按语句输入下标保序交回最后一次重试成功后的 [`surrealdb::Response`]。
+    /// [`Self::run_all`] 的带回包版：按语句输入下标保序交回最后一次重试成功后的 [`surrealdb::IndexedResults`]。
     /// 写冲突重发时可能只保留最终状态的回包，调用方须只从回包读取状态派生结果，勿依赖 `RETURN BEFORE` 增量。
     pub(crate) async fn run_all_returning(
         &self,
         statements: Vec<String>,
         context: &'static str,
-    ) -> anyhow::Result<Vec<surrealdb::Response>> {
+    ) -> anyhow::Result<Vec<surrealdb::IndexedResults>> {
         let _batch = self.batch.lock().await;
         run_on_returning(&self.connections, statements, context).await
     }
@@ -119,7 +119,7 @@ impl WriteLanes {
     pub(crate) async fn read_batch(
         &self,
         statements: &[String],
-    ) -> anyhow::Result<Vec<surrealdb::Response>> {
+    ) -> anyhow::Result<Vec<surrealdb::IndexedResults>> {
         let _batch = self.batch.lock().await;
         read_on(&self.connections, statements).await
     }
@@ -136,7 +136,7 @@ const READ_ROUNDS_PER_BATCH: usize = 4;
 pub(crate) async fn read_on(
     connections: &[Surreal<Any>],
     statements: &[String],
-) -> anyhow::Result<Vec<surrealdb::Response>> {
+) -> anyhow::Result<Vec<surrealdb::IndexedResults>> {
     use futures::{StreamExt as _, TryStreamExt as _};
 
     if statements.is_empty() {
@@ -201,12 +201,12 @@ pub(crate) async fn run_on(
     first.map_or(Ok(()), Err)
 }
 
-/// [`WriteLanes::run_all_returning`] 的本体：按输入语句顺序返回最后一次重试成功后的 [`surrealdb::Response`]（要求状态派生读法）。
+/// [`WriteLanes::run_all_returning`] 的本体：按输入语句顺序返回最后一次重试成功后的 [`surrealdb::IndexedResults`]（要求状态派生读法）。
 pub(crate) async fn run_on_returning(
     connections: &[Surreal<Any>],
     statements: Vec<String>,
     context: &'static str,
-) -> anyhow::Result<Vec<surrealdb::Response>> {
+) -> anyhow::Result<Vec<surrealdb::IndexedResults>> {
     if statements.is_empty() {
         return Ok(Vec::new());
     }
@@ -214,7 +214,7 @@ pub(crate) async fn run_on_returning(
     let count = statements.len();
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
-    let results: StdMutex<Vec<Option<surrealdb::Response>>> =
+    let results: StdMutex<Vec<Option<surrealdb::IndexedResults>>> =
         StdMutex::new((0..count).map(|_| None).collect());
     let mut lanes = Vec::with_capacity(connections.len().min(count));
     for db in connections.iter().take(count) {

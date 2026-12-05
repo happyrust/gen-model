@@ -18,6 +18,7 @@
 //! 「已追平」判据，只回答「哪个范围被先删了、还没补回来」。只写内存与读透两种形态不落这一行——
 //! 它们的清理不删权威库。进程内另有一份同内容的登记表：`/health` 与按需请求只读它，不为此读库。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
@@ -200,7 +201,7 @@ pub async fn load_all_on(db: &Surreal<Any>) -> anyhow::Result<Vec<PendingScope>>
         .check()
         .context("load pending scope regenerations statement")?;
     response
-        .take(0)
+        .take_serde(0)
         .context("decode pending scope regenerations")
 }
 

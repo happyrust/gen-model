@@ -21,6 +21,7 @@
 //! （`drain_rooms_selected` 进串行锁后按清单键懒换代、三条归属入口改读这里）在 P2，
 //! 开关 `room_resident_model` 默认开，仍可显式关闭以走兼容读取路径。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -1958,7 +1959,7 @@ pub(crate) async fn read_resident_reference_on(
         .query("SELECT VALUE resident_reference FROM room_build:main;")
         .await?
         .check()?;
-    let rows: Vec<Option<ResidentReference>> = response.take(0)?;
+    let rows: Vec<Option<ResidentReference>> = response.take_serde(0)?;
     Ok(rows.into_iter().flatten().next())
 }
 
@@ -2055,7 +2056,7 @@ pub(crate) async fn read_room_update_record_on(
         .query("SELECT VALUE room_update_record FROM room_build:main; SELECT VALUE room_updated_at FROM room_build:main;")
         .await?
         .check()?;
-    let records: Vec<Option<RoomUpdateRecord>> = response.take(0)?;
+    let records: Vec<Option<RoomUpdateRecord>> = response.take_serde(0)?;
     if let Some(record) = records.into_iter().flatten().next() {
         if !record.room_updated_at.is_empty() {
             return Ok(Some(record));
@@ -6885,7 +6886,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        let stamps: Vec<Stamp> = response.take(0).unwrap();
+        let stamps: Vec<Stamp> = response.take_serde(0).unwrap();
         assert_eq!(stamps.len(), 1);
         assert_eq!(
             (
@@ -7106,7 +7107,7 @@ mod tests {
             ids.iter().any(|id| id.contains("24384_7_24384_5")),
             "边 id 不动: {ids:?}"
         );
-        let edges: Vec<surrealdb::sql::Thing> = db
+        let edges: Vec<surrealdb::types::RecordId> = db
             .query("SELECT VALUE id FROM room_relate;")
             .await
             .unwrap()
@@ -7203,7 +7204,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        let stamps: Vec<Stamp> = response.take(0).unwrap();
+        let stamps: Vec<Stamp> = response.take_serde(0).unwrap();
         assert_eq!(
             (stamps[0].spatial_epoch, stamps[0].tree_entries),
             (355, 105650),

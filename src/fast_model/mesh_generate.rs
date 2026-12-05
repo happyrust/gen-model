@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use surrealdb::sql::Thing;
+use surrealdb::types::RecordId;
 
 /// 网格目录：有配置按它解析，没有就按一份默认 `DbOption` 解析——两条路都经
 /// `options::meshes_dir_for` 这一个解析口（ADR-068 D7），不再各写一句 `"assets/meshes"`。
@@ -631,7 +631,7 @@ pub async fn gen_inst_meshes(
             .query(sql)
             .await?
             .check()?;
-        let mut inst_geo_ids: Vec<(Option<Thing>, bool)> = response.take(0)?;
+        let mut inst_geo_ids: Vec<(Option<surrealdb::types::RecordId>, bool)> = response.take(0)?;
         // 已生成的排除分两道：`!replace_exist` 那条 SQL 谓词挡住库里已落章的，这一道挡
         // 本进程刚生成、库读还没追上的那批——`EXIST_MESH_GEO_HASHES` 只装本进程这一轮的
         // 产物（收尾在下面回填），重启即空，durable 的那一半始终由 SQL 谓词负责。
@@ -640,7 +640,8 @@ pub async fn gen_inst_meshes(
                 if replace_exist {
                     true
                 } else {
-                    !EXIST_MESH_GEO_HASHES.contains_key(&t.id.to_raw())
+                    !EXIST_MESH_GEO_HASHES
+                        .contains_key(&aios_core::rs_surreal::record_id_key_to_raw(&t.key))
                 }
             } else {
                 false
@@ -804,7 +805,7 @@ pub async fn gen_inst_meshes(
 
         for (id, _) in inst_geo_ids {
             if let Some(id) = id {
-                let h = id.to_raw();
+                let h = aios_core::rs_surreal::record_id_key_to_raw(&id.key);
                 if !EXIST_MESH_GEO_HASHES.contains_key(&h) {
                     if let Some(aabb) = aabb_map.get(&h) {
                         EXIST_MESH_GEO_HASHES.insert(h, *aabb);

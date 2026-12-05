@@ -16,6 +16,7 @@
 //! `warnings` 只留给真正会答错的「归属不是当前代」；构件没有房间归属是常态（场地、支架、跨房间管道
 //! 本来就不在任何一间房里），只记进 `room_status.unresolved`，不出警告。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -516,7 +517,7 @@ async fn resolve_members_durable(panels: &PanelRooms) -> anyhow::Result<Members>
         member: String,
     }
     let mut response = aios_core::SUL_DB.query(sql).await?.check()?;
-    let rows: Vec<Row> = response.take(0)?;
+    let rows: Vec<Row> = response.take_serde(0)?;
     let mut set = HashSet::new();
     let mut rooms_of = HashMap::new();
     for row in &rows {

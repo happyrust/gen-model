@@ -20,6 +20,7 @@
 //!   而它只被 `task_end::render_task_end_tail` 拼进收尾那一笔。数据尾事务不碰这一行。
 //! - **W3 恢复不猜局部完整性**：五种历史 intent 都折成 `Reinitialize`。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use surrealdb::{Surreal, engine::any::Any};
@@ -268,7 +269,7 @@ pub(crate) async fn load_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<Opt
         .check()
         .with_context(|| format!("load write state of dbnum {dbnum} statement"))?;
     let rows: Vec<WriteStateRow> = response
-        .take(0)
+        .take_serde(0)
         .with_context(|| format!("decode write state of dbnum {dbnum}"))?;
     Ok(rows.into_iter().next().map(WriteState::from))
 }
@@ -288,7 +289,7 @@ pub(crate) async fn writing_states_on(db: &Surreal<Any>) -> anyhow::Result<Vec<W
         .context("scan writing dbnums")?
         .check()
         .context("scan writing dbnums statement")?;
-    let rows: Vec<WriteStateRow> = response.take(0).context("decode writing dbnums")?;
+    let rows: Vec<WriteStateRow> = response.take_serde(0).context("decode writing dbnums")?;
     Ok(rows.into_iter().map(WriteState::from).collect())
 }
 
@@ -308,7 +309,7 @@ pub(crate) async fn load_all_on(db: &Surreal<Any>) -> anyhow::Result<Vec<WriteSt
         .context("load write states")?
         .check()
         .context("load write states statement")?;
-    let rows: Vec<WriteStateRow> = response.take(0).context("decode write states")?;
+    let rows: Vec<WriteStateRow> = response.take_serde(0).context("decode write states")?;
     Ok(rows.into_iter().map(WriteState::from).collect())
 }
 

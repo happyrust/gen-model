@@ -209,14 +209,14 @@ pub async fn execute_surreal_checked_on(
         .map(|_| ())
 }
 
-/// [`execute_surreal_checked_on`] 的带回包版：保留最后一次重试成功后的 [`surrealdb::Response`]，
+/// [`execute_surreal_checked_on`] 的带回包版：保留最后一次重试成功后的 [`surrealdb::IndexedResults`]，
 /// 供需要读取返回值的幂等写批次使用。**同样要求 `sql` 幂等**：若在写冲突后重发，之前已提交的
 /// 语句会跳过，因此调用方只能从返回体里读取状态派生结果（如现存行），不得依赖增量差值（如 `RETURN BEFORE`）。
 pub async fn execute_surreal_checked_returning_on(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     sql: &str,
     context: &str,
-) -> anyhow::Result<surrealdb::Response> {
+) -> anyhow::Result<surrealdb::IndexedResults> {
     const MAX_ATTEMPTS: usize = 16;
     for attempt in 1..=MAX_ATTEMPTS {
         let result = async {

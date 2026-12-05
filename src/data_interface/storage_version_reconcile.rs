@@ -33,6 +33,7 @@
 //! 判老库只看那一条记录：没有它 = 前版本化。一根管件还没按新版发布过、
 //! 或者这件本来就没有 P 点，都会没有 `pe_ptset` 行——那是正常状态，不是老库。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use serde::Serialize;
 
 /// 版本核对结果，直接进 `/health`（机器可读，不是散文）。
@@ -115,7 +116,7 @@ pub(crate) async fn stored_version_on(
             aios_core::model_storage::STORAGE_VERSION_RECORD,
         ))
         .await?;
-    let row: Option<Row> = response.take(0)?;
+    let row: Option<Row> = response.take_serde(0)?;
     // 记录存在但 `version` 那格缺失 = 一份读不懂的记录，按「没有版本」处理，
     // 这样它会被判成老库而不是被当成追平。
     Ok(row.and_then(|row| row.version.map(|version| (version, row.shape, row.rebuild))))

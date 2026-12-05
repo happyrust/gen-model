@@ -67,6 +67,7 @@
 //!
 //! 这条只管设计库之间。不是设计库的库不扫，它的元素要是挂在设计库的节点底下，这里发现不了。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -74,7 +75,7 @@ use std::time::{Duration, Instant};
 use aios_core::{RefU64, RefnoEnum, SUL_DB};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use surrealdb::sql::Thing;
+use surrealdb::types::RecordId as Thing;
 use surrealdb::{Surreal, engine::any::Any};
 
 use super::dbnum_state::{DbnumState, escape_surql_str};
@@ -121,13 +122,13 @@ pub(crate) fn record(path: &[i64]) -> String {
     format!("{TABLE}:[{}]", key_literal(path))
 }
 
-/// `path` 这个节点连同它的全部子孙（库里的键序是子孙在前、自己在后，见模块文档）。
+/// `path` 这个节点连同它的全部子孙（SurrealDB 4.0 按标准数组字典序：自己在前、子孙在后，见模块文档）。
 pub(crate) fn subtree_range(path: &[i64]) -> String {
     let head = key_literal(path);
-    format!("{TABLE}:[{head}, NONE]..=[{head}]")
+    format!("{TABLE}:[{head}]..=[{head}, ..]")
 }
 
-/// 一个库的全部索引行。`[dbnum]` 这个键上没有行，它只当区间的上界。
+/// 一个库的全部索引行。`[dbnum]` 这个键上没有行，它只当区间的下界。
 pub(crate) fn library_range(dbnum: u32) -> String {
     subtree_range(&[i64::from(dbnum)])
 }
@@ -135,7 +136,7 @@ pub(crate) fn library_range(dbnum: u32) -> String {
 /// `path` 这棵子树里排在 `after` 这个键后面的那一截（不含 `after` 自己）。分页读时接着上一页用。
 fn rest_of_subtree(path: &[i64], after: &[i64]) -> String {
     format!(
-        "{TABLE}:[{}]>..=[{}]",
+        "{TABLE}:[{}]>..=[{}, ..]",
         key_literal(after),
         key_literal(path)
     )
@@ -325,7 +326,7 @@ async fn pe_segments_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<Option<
         .with_context(|| format!("数 dbnum={dbnum} 的 pe 行没送达"))?
         .check()
         .with_context(|| format!("数 dbnum={dbnum} 的 pe 行失败"))?
-        .take::<Vec<CountRow>>(0)
+        .take_serde::<Vec<CountRow>>(0)
         .with_context(|| format!("解 dbnum={dbnum} 的 pe 行数失败"))?
         .first()
         .map_or(0, |row| row.count);
@@ -356,7 +357,7 @@ async fn pe_segments_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<Option<
             .with_context(|| format!("数 dbnum={dbnum} 各段的 pe 行失败"))?;
         for (index, word0) in word0s.into_iter().enumerate() {
             let rows = response
-                .take::<Vec<CountRow>>(index)
+                .take_serde::<Vec<CountRow>>(index)
                 .with_context(|| format!("解 dbnum={dbnum} 的 pe:{word0}_* 行数失败"))?
                 .first()
                 .map_or(0, |row| row.count);
@@ -401,10 +402,12 @@ async fn elements_paged_on(
                 .with_context(|| format!("读 dbnum={dbnum} 的 pe 行没送达"))?
                 .check()
                 .with_context(|| format!("读 dbnum={dbnum} 的 pe 行失败"))?
-                .take(0)
+                .take_serde(0)
                 .with_context(|| format!("解 dbnum={dbnum} 的 pe 行失败"))?;
             let more = is_full(rows.len(), page);
-            after = rows.last().map(|row| row.id.id.to_raw());
+            after = rows
+                .last()
+                .map(|row| aios_core::rs_surreal::record_id_key_to_raw(&row.id.key));
             for row in rows {
                 if row.dbnum != Some(i64::from(dbnum)) {
                     return Ok(None);
@@ -513,7 +516,7 @@ pub(crate) async fn state_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<Op
         .with_context(|| format!("读 dbnum={dbnum} 的索引状态没送达"))?
         .check()
         .with_context(|| format!("读 dbnum={dbnum} 的索引状态失败"))?
-        .take(0)
+        .take_serde(0)
         .with_context(|| format!("解 dbnum={dbnum} 的索引状态失败"))?;
     Ok(rows.into_iter().next())
 }
@@ -633,15 +636,15 @@ impl Footing {
             .check()
             .context("读全部索引基准态失败")?;
         let watermarks: Vec<FootingWatermarkRow> =
-            resp.take(0).context("解索引基准水位失败")?;
+            resp.take_serde(0).context("解索引基准水位失败")?;
         let markers: HashMap<u32, FootingWriteRow> = resp
-            .take::<Vec<FootingWriteRow>>(1)
+            .take_serde::<Vec<FootingWriteRow>>(1)
             .context("解索引基准写入标记失败")?
             .into_iter()
             .map(|marker| (marker.dbnum, marker))
             .collect();
         let states: HashMap<u32, StampedState> = resp
-            .take::<Vec<StampedState>>(2)
+            .take_serde::<Vec<StampedState>>(2)
             .context("解全部索引状态失败")?
             .into_iter()
             .map(|state| (state.dbnum, state))
@@ -1046,7 +1049,7 @@ async fn seats_on(
             .with_context(|| format!("读 dbnum={dbnum} 的一批 pe 行没送达"))?
             .check()
             .with_context(|| format!("读 dbnum={dbnum} 的一批 pe 行失败"))?
-            .take(0)
+            .take_serde(0)
             .with_context(|| format!("解 dbnum={dbnum} 的一批 pe 行失败"))?;
         for row in rows {
             let Some(refno) = latest_refno(row.id) else {
@@ -1538,7 +1541,7 @@ impl WindowUpkeep {
             .with_context(|| format!("数 dbnum={dbnum} 的索引行没送达"))?
             .check()
             .with_context(|| format!("数 dbnum={dbnum} 的索引行失败"))?
-            .take::<Vec<CountRow>>(0)
+            .take_serde::<Vec<CountRow>>(0)
             .with_context(|| format!("解 dbnum={dbnum} 的索引行数失败"))?
             .first()
             .map_or(0, |row| row.count as u64)
@@ -1680,7 +1683,7 @@ pub(crate) async fn paths_on(
                 .context("批量读节点属主链没送达")?
                 .check()
                 .context("批量读节点属主链失败")?
-                .take(0)
+                .take_serde(0)
                 .context("解节点属主链失败")?;
 
             for row in rows {
@@ -2106,7 +2109,7 @@ async fn filter_world_rows<T>(
             .context("读顶层元素的属主没送达")?
             .check()
             .context("读顶层元素的属主失败")?
-            .take(0)
+            .take_serde(0)
             .context("解顶层元素的属主失败")?;
         for row in pe_rows {
             if row.owner.and_then(latest_refno) == Some(world) {
@@ -2383,7 +2386,7 @@ async fn resolve_top_owner_and_ancestors_on(
             .context("读顶层节点属主没送达")?
             .check()
             .context("读顶层节点属主失败")?
-            .take(0)
+            .take_serde(0)
             .context("解顶层节点属主失败")?;
         let owner = pe_rows
             .into_iter()
@@ -3664,19 +3667,19 @@ mod tests {
         assert_eq!(record(&[7997, 5, 9]), "tree_idx:[7997, 5, 9]");
         assert_eq!(
             subtree_range(&[7997, 5]),
-            "tree_idx:[7997, 5, NONE]..=[7997, 5]"
+            "tree_idx:[7997, 5]..=[7997, 5, ..]"
         );
-        assert_eq!(library_range(7997), "tree_idx:[7997, NONE]..=[7997]");
+        assert_eq!(library_range(7997), "tree_idx:[7997]..=[7997, ..]");
         assert_eq!(
             rest_of_subtree(&[7997, 5], &[7997, 5, 9, 2]),
-            "tree_idx:[7997, 5, 9, 2]>..=[7997, 5]"
+            "tree_idx:[7997, 5, 9, 2]>..=[7997, 5, ..]"
         );
         assert_eq!(pe_segment(24381), "pe:24381_0..24381_9999999999");
         assert_eq!(
             render_wipe(7997),
             vec![
                 "DELETE tree_idx_state:7997;".to_owned(),
-                "DELETE tree_idx:[7997, NONE]..=[7997] RETURN NONE;".to_owned(),
+                "DELETE tree_idx:[7997]..=[7997, ..] RETURN NONE;".to_owned(),
             ]
         );
     }

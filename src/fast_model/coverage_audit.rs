@@ -8,6 +8,7 @@
 //!
 //! 默认关闭。设 `AIOS_GEOM_COVERAGE_AUDIT=on`（或 `1`/`true`）后随生成一起跑。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use aios_core::{RefnoEnum, SUL_DB};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -173,7 +174,7 @@ async fn count_by_noun(refnos: &[RefnoEnum]) -> anyhow::Result<BTreeMap<String, 
             .query(sql)
             .await
             .map_err(|e| anyhow::anyhow!("query noun histogram failed: {e}"))?
-            .take::<Vec<NounCountRow>>(0)
+            .take_serde::<Vec<NounCountRow>>(0)
             .map_err(|e| anyhow::anyhow!("decode noun histogram failed: {e}"))?;
         for row in rows {
             let noun = row.noun.trim().to_ascii_uppercase();
@@ -194,7 +195,7 @@ mod tests {
     };
     use crate::data_interface::helper::pe_thing_to_refno;
     use std::collections::{BTreeSet, HashMap, HashSet};
-    use surrealdb::sql::Thing;
+    use surrealdb::types::RecordId as Thing;
 
     #[derive(Deserialize)]
     struct PeAuditRow {
@@ -249,7 +250,7 @@ mod tests {
             ))
             .await
             .expect("query uncovered noun histogram")
-            .take::<Vec<NounCountRow>>(0)
+            .take_serde::<Vec<NounCountRow>>(0)
             .expect("decode uncovered noun histogram");
         let counts = rows
             .into_iter()
@@ -281,7 +282,7 @@ mod tests {
                 ))
                 .await
                 .expect("query active PE graph page")
-                .take::<Vec<PeAuditRow>>(0)
+                .take_serde::<Vec<PeAuditRow>>(0)
                 .expect("decode active PE graph page");
             let page_len = page.len();
             rows.extend(page);

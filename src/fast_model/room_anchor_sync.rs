@@ -11,6 +11,7 @@
 //! - 一旦房间库完成正常解析与模型入库（含 `/BPENCODEID` UDA 覆盖），SurrealQL 函数优先读取活表
 //!   `pe` 与 `inst_relate`。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::{BTreeMap, HashMap};
 
 use aios_core::RefnoEnum;
@@ -190,11 +191,11 @@ fn mark_generation_synced(generation: String) {
 
 #[derive(Debug, serde::Deserialize)]
 struct ExistingPanelRelateRow {
-    id: surrealdb::sql::Thing,
+    id: surrealdb::types::RecordId,
     #[serde(rename = "in")]
-    in_thing: Option<surrealdb::sql::Thing>,
+    in_thing: Option<surrealdb::types::RecordId>,
     #[serde(rename = "out")]
-    out_thing: Option<surrealdb::sql::Thing>,
+    out_thing: Option<surrealdb::types::RecordId>,
     #[serde(default)]
     room_num: Option<String>,
 }
@@ -270,26 +271,31 @@ pub(crate) async fn sync_room_anchors_with_hierarchy_on(
             .context("查询现有 room_panel_relate 失败")?
             .check()
             .context("查询现有 room_panel_relate 语句失败")?
-            .take(0)
+            .take_serde(0)
             .context("解码现有 room_panel_relate 失败")?;
         let stale_deletes: Vec<String> = existing_rows
             .into_iter()
             .filter_map(|row| {
-                let id_raw = row.id.id.to_raw();
-                let keep = row.id.tb == "room_panel_relate"
+                let id_raw = aios_core::rs_surreal::record_id_key_to_raw(&row.id.key);
+                let keep = row.id.table.as_str() == "room_panel_relate"
                     && expected_edges
                         .get(&id_raw)
                         .is_some_and(|(in_id, out_id, room_num)| {
-                            row.in_thing
-                                .as_ref()
-                                .is_some_and(|t| t.tb == "pe" && t.id.to_raw() == *in_id)
-                                && row
-                                    .out_thing
-                                    .as_ref()
-                                    .is_some_and(|t| t.tb == "pe" && t.id.to_raw() == *out_id)
-                                && row.room_num.as_deref() == Some(*room_num)
+                            row.in_thing.as_ref().is_some_and(|t| {
+                                t.table.as_str() == "pe"
+                                    && aios_core::rs_surreal::record_id_key_to_raw(&t.key) == *in_id
+                            }) && row.out_thing.as_ref().is_some_and(|t| {
+                                t.table.as_str() == "pe"
+                                    && aios_core::rs_surreal::record_id_key_to_raw(&t.key)
+                                        == *out_id
+                            }) && row.room_num.as_deref() == Some(*room_num)
                         });
-                (!keep).then(|| format!("DELETE {};", row.id))
+                (!keep).then(|| {
+                    format!(
+                        "DELETE {};",
+                        aios_core::rs_surreal::record_id_to_sql(&row.id)
+                    )
+                })
             })
             .collect();
         for chunk in stale_relate_chunks(&stale_deletes) {
@@ -542,9 +548,9 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        let pe_n: Vec<CountRow> = counts.take(0).unwrap();
-        let inst_n: Vec<CountRow> = counts.take(1).unwrap();
-        let rel_n: Vec<CountRow> = counts.take(2).unwrap();
+        let pe_n: Vec<CountRow> = counts.take_serde(0).unwrap();
+        let inst_n: Vec<CountRow> = counts.take_serde(1).unwrap();
+        let rel_n: Vec<CountRow> = counts.take_serde(2).unwrap();
         let anchor_a: Option<serde_json::Value> = counts.take(3).unwrap();
         let anchor_b: Option<serde_json::Value> = counts.take(4).unwrap();
         assert_eq!(pe_n.first().map_or(0, |r| r.count), 0);
@@ -590,7 +596,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        let rel_n2: Vec<CountRow> = after.take(0).unwrap();
+        let rel_n2: Vec<CountRow> = after.take_serde(0).unwrap();
         let anchor_a2: Option<serde_json::Value> = after.take(1).unwrap();
         let anchor_b2: Option<serde_json::Value> = after.take(2).unwrap();
         assert_eq!(rel_n2.first().map_or(0, |r| r.count), 1);
@@ -670,7 +676,7 @@ mod tests {
 
         #[derive(serde::Deserialize)]
         struct RelRow {
-            id: surrealdb::sql::Thing,
+            id: surrealdb::types::RecordId,
             room_num: String,
         }
         let rows: Vec<RelRow> = db
@@ -679,14 +685,17 @@ mod tests {
             .unwrap()
             .check()
             .unwrap()
-            .take(0)
+            .take_serde(0)
             .unwrap();
         assert_eq!(
             rows.len(),
             1,
             "retiring room_a must prune its room_panel_relate edge"
         );
-        assert_eq!(rows[0].id.id.to_raw(), "24381_210_24381_211");
+        assert_eq!(
+            aios_core::rs_surreal::record_id_key_to_raw(&rows[0].id.key),
+            "24381_210_24381_211"
+        );
         assert_eq!(rows[0].room_num, "R205");
 
         // 所有房间清空时：room_panel_relate 与 room_panel_anchor 同步归零。
@@ -709,7 +718,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap()
-            .take(0)
+            .take_serde(0)
             .unwrap();
         assert!(
             remaining.is_empty(),

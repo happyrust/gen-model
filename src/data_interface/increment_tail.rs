@@ -21,6 +21,7 @@
 //! source_end_sesno = T`）随 `gen_root` 表退役——「这份几何到 T 仍有效」由任务收尾盖到 T 的
 //! `model_sesno` 一并承诺，库里没有任何一行要为它改；前移名单只进回执。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use aios_core::SUL_DB;
 use surrealdb::{Surreal, engine::any::Any};
 
@@ -354,7 +355,7 @@ mod tests {
         .expect("read transport")
         .check()
         .expect("read watermark")
-        .take(0)
+        .take_serde(0)
         .expect("decode watermark")
     }
 

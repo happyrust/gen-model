@@ -13,6 +13,7 @@
 //! 装笔：一片一笔；渲出来超 [`PUBLICATION_STATEMENT_HARD_CAP`] 就按根拆成几笔、根不劈；单根超 cap 在这里
 //! 就判死信、不进队列（ADR-077 D4 / D8）。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use aios_core::RefnoEnum;
 use aios_core::accel_tree::acceleration_tree::RStarBoundingBox;
 use e3d_io::refno::RefNo;
@@ -338,7 +339,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap()
-            .take(0)
+            .take_serde(0)
             .unwrap();
         rows.first().map(|row| row.n).unwrap_or(0)
     }
@@ -383,7 +384,7 @@ mod tests {
             .query("SELECT `value` FROM spatial_epoch:current;")
             .await
             .unwrap()
-            .take(0)
+            .take_serde(0)
             .unwrap();
         assert_eq!(epoch[0].value, 1, "每笔 +1");
     }
@@ -587,7 +588,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap()
-            .take(0)
+            .take_serde(0)
             .unwrap();
         rows.into_iter().next().expect("relation row")
     }

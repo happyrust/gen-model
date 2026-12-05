@@ -18,6 +18,7 @@
 //! 依赖缓存 `CataDepCache` / `preload_cata_for_roots`、env 开关 `AIOS_CATA_CLOSURE_MODE`、
 //! 开/关几何冒烟 `geo_smoke_digest`（`bin/cata_smoke`）。目录行进库只有 `cata_dependency` 一个出口。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -711,7 +712,7 @@ async fn load_dbnum_files_from_watermark_on(
             anyhow::anyhow!("读取 dbnum_watermark 文件身份语句失败（CATA 定位器）: {e}")
         })?;
     let rows: Vec<WatermarkFileRow> = response
-        .take(0)
+        .take_serde(0)
         .map_err(|e| anyhow::anyhow!("解码 dbnum_watermark 文件身份失败（CATA 定位器）: {e}"))?;
 
     let mut out = HashMap::new();
@@ -2482,10 +2483,13 @@ mod tests {
             .check()
             .expect("valid owner query");
         let children = response
-            .take::<Vec<surrealdb::sql::Thing>>(0)
+            .take::<Vec<surrealdb::types::RecordId>>(0)
             .expect("decode children");
         assert_eq!(children.len(), 1, "缩短后的尾槽必须全部删除");
-        assert_eq!(children[0].to_string(), child_b.to_pe_key());
+        assert_eq!(
+            aios_core::rs_surreal::record_id_to_sql(&children[0]),
+            child_b.to_pe_key()
+        );
 
         let mut response = db
             .query("SELECT VALUE in FROM pe:16189_1<-pe_owner")
@@ -2494,10 +2498,13 @@ mod tests {
             .check()
             .expect("valid adjacent owner query");
         let adjacent = response
-            .take::<Vec<surrealdb::sql::Thing>>(0)
+            .take::<Vec<surrealdb::types::RecordId>>(0)
             .expect("decode adjacent owner");
         assert_eq!(adjacent.len(), 1, "owner 范围删除不能越界到相邻 owner");
-        assert_eq!(adjacent[0].to_string(), child_c.to_pe_key());
+        assert_eq!(
+            aios_core::rs_surreal::record_id_to_sql(&adjacent[0]),
+            child_c.to_pe_key()
+        );
 
         let large = (1..=1000)
             .map(|slot| RefU64((50000u64 << 32) | slot))
@@ -2516,7 +2523,7 @@ mod tests {
             .check()
             .expect("valid large owner query");
         let large_children = response
-            .take::<Vec<surrealdb::sql::Thing>>(0)
+            .take::<Vec<surrealdb::types::RecordId>>(0)
             .expect("decode large owner");
         assert_eq!(large_children.len(), 1000);
     }

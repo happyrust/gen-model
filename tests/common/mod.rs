@@ -42,7 +42,7 @@ pub async fn child_of(parent: &str, noun: &str, dbnum: Option<u32>) -> String {
     let hits = query_refnos(
         &format!(
             "SELECT VALUE record::id(id) FROM pe \
-             WHERE owner = type::thing('pe', $owner) AND noun = $noun AND deleted = false{}",
+             WHERE owner = type::record('pe', $owner) AND noun = $noun AND deleted = false{}",
             dbnum_clause(dbnum)
         ),
         vec![("owner", owner), ("noun", noun.to_string())],

@@ -1708,7 +1708,7 @@ impl Service {
         let mut edges = BTreeSet::new();
         for member in self.store_subtree_members(root) {
             let rows = self.store_rows(&format!(
-                "LET $pe = type::thing('pe', '{member}');\n\
+                "LET $pe = type::record('pe', '{member}');\n\
                  SELECT record::id(in) AS panel, room_num FROM $pe<-room_relate;"
             ));
             for row in rows {

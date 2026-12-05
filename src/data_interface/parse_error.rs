@@ -25,6 +25,7 @@
 //! 播种）。否则每一轮成功解析的几万个元素都要陪跑一条 DELETE，而其中绝大多数
 //! 本来就不在表里。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
@@ -265,7 +266,7 @@ async fn seed_known_failed_on(db: &Surreal<Any>) -> anyhow::Result<()> {
         kind: String,
         target: String,
     }
-    let rows: Vec<Row> = response.take(0)?;
+    let rows: Vec<Row> = response.take_serde(0)?;
     let seeded = rows
         .into_iter()
         .filter_map(|row| {
@@ -356,7 +357,7 @@ pub async fn snapshot() -> Option<serde_json::Value> {
         .query(query)
         .await
         .and_then(|response| response.check())
-        .and_then(|mut response| response.take(0))
+        .and_then(|mut response| response.take_serde(0))
         .unwrap_or_default();
     let latest = rows.first()?;
     // 按类别拆开：一个「解析不出来」的总数说明不了要去修什么——扫不动整个库、

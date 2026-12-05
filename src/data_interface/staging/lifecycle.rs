@@ -259,7 +259,8 @@ impl ActiveStagedWindow {
             .use_ns(STAGING_NS)
             .use_db(&self.meta.label)
             .await
-            .with_context(|| format!("激活暂存库 {} 失败", self.meta.label))
+            .with_context(|| format!("激活暂存库 {} 失败", self.meta.label))?;
+        Ok(())
     }
 
     /// 通过本窗口唯一的执行器写暂存/journal。
@@ -627,7 +628,7 @@ mod tests {
         // 初始化 = 生产启动序列：关键 fn:: 在第二个窗口的库里也在场。
         second.activate().await.expect("activate");
         let mut response = instance.query("INFO FOR DB").await.expect("info");
-        let value: surrealdb::Value = response.take(0).expect("take");
+        let value: surrealdb::types::Value = response.take(0).expect("take");
         let info = serde_json::to_string(&value).expect("serialize");
         assert!(info.contains("room_code"), "fn::room_code 应已定义");
 

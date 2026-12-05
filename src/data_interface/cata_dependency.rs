@@ -27,6 +27,7 @@
 //! 自 2026-09-07 起也经 [`persist_resolved_rows`] 落库（ADR-064 Q2）——目录行进库只有这一个出口。
 //! CATA 库**不进** `dbnum_watermark.applied_sesno`（ADR-001 语义不变）。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use aios_core::options::DbOption;
@@ -1195,7 +1196,7 @@ pub async fn dependency_rows_of_on(
         ))
         .await?
         .check()?;
-    let row: Option<Row> = response.take(0)?;
+    let row: Option<Row> = response.take_serde(0)?;
     Ok(row.map(|row| (row.sesno.unwrap_or(0), row.rows.unwrap_or(0))))
 }
 
@@ -1907,7 +1908,7 @@ mod tests {
             render_dependency_transactions(&rows, &UdaKeyMap::empty(), WriteMode::Replace).unwrap();
         let sql = &rendered[0].1[0];
         assert!(
-            sql.contains("type::thing('SCOM', '5052_100')"),
+            sql.contains("type::record('SCOM', '5052_100')"),
             "旧 noun 行先删: {sql}"
         );
         assert!(
@@ -2516,11 +2517,11 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        let count: Vec<Count> = response.take(0).unwrap();
-        let at_slot: Vec<surrealdb::sql::Thing> = response.take(1).unwrap();
+        let count: Vec<Count> = response.take_serde(0).unwrap();
+        let at_slot: Vec<surrealdb::types::RecordId> = response.take(1).unwrap();
         (
             count.first().map_or(0, |row| row.n),
-            at_slot.first().map(ToString::to_string),
+            at_slot.first().map(aios_core::rs_surreal::record_id_to_sql),
         )
     }
 

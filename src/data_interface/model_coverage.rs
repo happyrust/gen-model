@@ -14,6 +14,7 @@
 //! （`DiscoveredBatch::regen_roots`），ADR-079 起任务还带着「成了就盖」的库级目录落款
 //! （`DiscoveredBatch::catalogue_stamps`）。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -328,7 +329,7 @@ pub async fn durable_roots_model_sesnos_on(
             let base = idx * 4;
             let mut conservative: Option<i64> = None;
             for offset in 0..4 {
-                let rows: Vec<MinSesnoRow> = response.take(base + offset)?;
+                let rows: Vec<MinSesnoRow> = response.take_serde(base + offset)?;
                 for v in rows.into_iter().filter_map(|row| row.s) {
                     if v > 0 {
                         conservative = Some(conservative.map_or(v, |prev| prev.min(v)));
@@ -380,7 +381,7 @@ async fn library_credential_on(
         ))
         .await?
         .check()?
-        .take(0)?;
+        .take_serde(0)?;
     Ok(row.map(|row| LibraryCredential {
         model_sesno: row.model_sesno.unwrap_or_default(),
         catalogue: row
@@ -603,7 +604,7 @@ pub(crate) async fn library_catalogue_stamps_on(
         .check()?;
     crate::data_interface::model_concurrency::record_surreal_read(started.elapsed());
     let mut out: BTreeMap<u32, BTreeMap<u32, u32>> = BTreeMap::new();
-    for row in response.take::<Vec<Row>>(0)? {
+    for row in response.take_serde::<Vec<Row>>(0)? {
         let stamps = row.model_catalogue_sessions.unwrap_or_default();
         if stamps.is_empty() {
             continue;
@@ -2665,7 +2666,7 @@ mod tests {
             .split(concat!("#[cfg(test)]\n", "mod tests"))
             .next()
             .expect("production half");
-        for forbidden in ["FROM gen_root", "gen_root:", "type::thing('gen_root'"] {
+        for forbidden in ["FROM gen_root", "gen_root:", "type::record('gen_root'"] {
             assert!(
                 !production.contains(forbidden),
                 "覆盖取数不许再读逐根凭证行: {forbidden}"
@@ -3193,10 +3194,10 @@ mod tests {
                 .expect("explain query")
                 .check()
                 .expect("check explain");
-            let plan: surrealdb::Value = response.take(0).expect("take plan");
-            let plan_text = plan.to_string();
+            let plan: surrealdb::types::Value = response.take(0).expect("take plan");
+            let plan_text = <surrealdb::types::Value as surrealdb::types::ToSql>::to_sql(&plan);
             assert!(
-                !plan_text.contains("Iterate Table") && plan_text.contains(expected_index),
+                !plan_text.contains("TableScan") && plan_text.contains(expected_index),
                 "{query} must use {expected_index} without table scan, got plan: {plan_text}"
             );
         }

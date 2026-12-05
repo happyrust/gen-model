@@ -23,6 +23,7 @@
 //!
 //! 它是缓存，不是前置（不变量 R3）：调用方拿到 `Err` 只许记警告，不许拦模型发布。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -202,7 +203,7 @@ impl ReadThroughCommitCoordinator {
         let mut response = db.query(sql).await?.check()?;
         let mut candidates = Vec::new();
         for (index, id) in ids.iter().enumerate() {
-            let existing: Option<Existing> = response.take(index)?;
+            let existing: Option<Existing> = response.take_serde(index)?;
             if existing.is_some_and(|row| !row.deleted && row.sesno <= i64::from(deletion_sesno)) {
                 candidates.push(id.clone());
             }

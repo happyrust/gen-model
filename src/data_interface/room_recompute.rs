@@ -54,6 +54,7 @@
 //! 下一个任务由第三条触发再来。它是任务内部的一步，不入队、没有 HTTP 口（ADR-073 §不做「不给房间开新的
 //! HTTP 触发口」）。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use crate::data_interface::model_update_plan::{ModelWorkAction, ModelWorkItem};
 use crate::data_interface::room_reverse::RoomRoots;
 use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope, packed_refno};
@@ -1126,10 +1127,10 @@ pub(crate) async fn dbnums_with_model_rows_on(
         .check()
         .map_err(|e| anyhow::anyhow!("枚举模型行所属库语句失败: {e}"))?;
     let insts: Vec<DbnumRow> = response
-        .take(0)
+        .take_serde(0)
         .map_err(|e| anyhow::anyhow!("解码 inst_relate 库号失败: {e}"))?;
     let tubis: Vec<DbnumRow> = response
-        .take(1)
+        .take_serde(1)
         .map_err(|e| anyhow::anyhow!("解码 tubi_relate 库号失败: {e}"))?;
     let mut seen = BTreeSet::new();
     let mut dbnums = Vec::new();
@@ -1203,7 +1204,7 @@ pub(crate) async fn detect_room_window_hits_on(
          ORDER BY id;"
     );
     let mut response = db.query(sql).await?.check()?;
-    let raw_hits: Vec<PeRoomHit> = response.take(0)?;
+    let raw_hits: Vec<PeRoomHit> = response.take_serde(0)?;
     if raw_hits.is_empty() {
         return Ok(None);
     }

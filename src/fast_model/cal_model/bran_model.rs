@@ -31,7 +31,7 @@ async fn note_unlinked_valves() {
         )
         .await
         .and_then(|response| response.check())
-        .and_then(|mut response| response.take::<Vec<surrealdb::sql::Thing>>(0))
+        .and_then(|mut response| response.take::<Vec<surrealdb::types::RecordId>>(0))
     {
         Ok(v) => v,
         Err(error) => {
@@ -40,7 +40,7 @@ async fn note_unlinked_valves() {
         }
     };
     for refno in refnos {
-        let target = refno.to_string();
+        let target = aios_core::rs_surreal::record_id_to_sql(&refno);
         crate::data_interface::geom_error::note_equip_floor_miss(&target, "VALV", "no_floor_below")
             .await;
     }

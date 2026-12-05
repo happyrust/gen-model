@@ -486,8 +486,8 @@ mod tests {
         .expect("parse run json");
         let db = connect(env("RULE_CHECK_LIVE_DB_URL")).await.expect("connect");
         db.signin(Root {
-            username: &env("RULE_CHECK_LIVE_DB_USER"),
-            password: &env("RULE_CHECK_LIVE_DB_PASS"),
+            username: env("RULE_CHECK_LIVE_DB_USER"),
+            password: env("RULE_CHECK_LIVE_DB_PASS"),
         })
         .await
         .expect("signin");

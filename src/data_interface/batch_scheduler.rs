@@ -1316,16 +1316,21 @@ impl BatchScheduler {
     ///
     /// 返回恢复后的暂停值；读不到记录视为未暂停。
     pub async fn restore_persisted_pause(&self) -> anyhow::Result<bool> {
-        let mut response = aios_core::SUL_DB
+        let paused = match aios_core::SUL_DB
             .query("SELECT VALUE paused FROM queue_control:main;")
             .await
             .map_err(|e| anyhow::anyhow!("读取队列暂停标志失败: {e}"))?
             .check()
-            .map_err(|e| anyhow::anyhow!("读取队列暂停标志语句失败: {e}"))?;
-        let stored: Vec<bool> = response
-            .take(0)
-            .map_err(|e| anyhow::anyhow!("解码队列暂停标志失败: {e}"))?;
-        let paused = stored.first().copied().unwrap_or(false);
+        {
+            Ok(mut response) => {
+                let stored: Vec<bool> = response
+                    .take(0)
+                    .map_err(|e| anyhow::anyhow!("解码队列暂停标志失败: {e}"))?;
+                stored.first().copied().unwrap_or(false)
+            }
+            Err(err) if aios_core::rs_surreal::is_missing_table_error(&err) => false,
+            Err(err) => return Err(anyhow::anyhow!("读取队列暂停标志语句失败: {err}")),
+        };
         self.paused.store(paused, Ordering::SeqCst);
         Ok(paused)
     }

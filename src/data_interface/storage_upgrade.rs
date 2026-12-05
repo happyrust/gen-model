@@ -28,6 +28,7 @@
 //!
 //! 生成器变了可以自动整库重排；架构版本变了不行——升级会清空旧数据，必须由人按下按钮。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, RwLock};
 
@@ -236,7 +237,7 @@ async fn read_progress(
     let mut response = db
         .query(format!("SELECT * FROM ONLY {STORAGE_UPGRADE_RECORD};"))
         .await?;
-    let row: Option<StorageUpgradeProgress> = response.take(0)?;
+    let row: Option<StorageUpgradeProgress> = response.take_serde(0)?;
     Ok(row)
 }
 
@@ -268,7 +269,7 @@ pub(crate) async fn probe_fresh_database_before_startup_writes() {
             .query("SELECT VALUE id FROM pe LIMIT 1;")
             .await
         {
-            Ok(mut response) => match response.take::<Vec<surrealdb::sql::Thing>>(0) {
+            Ok(mut response) => match response.take::<Vec<surrealdb::types::RecordId>>(0) {
                 Ok(rows) => rows.is_empty(),
                 Err(_) => false,
             },
@@ -300,7 +301,7 @@ pub(crate) async fn observe_startup(
         .query("SELECT VALUE id FROM pe LIMIT 1;")
         .await
     {
-        Ok(mut response) => match response.take::<Vec<surrealdb::sql::Thing>>(0) {
+        Ok(mut response) => match response.take::<Vec<surrealdb::types::RecordId>>(0) {
             Ok(rows) => !rows.is_empty(),
             Err(_) => true,
         },

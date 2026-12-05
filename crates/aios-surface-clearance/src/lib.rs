@@ -1339,7 +1339,7 @@ pub async fn fetch_leaf_rows(db: &Surreal<Any>, refno: RefU64) -> Result<Vec<Lea
          FROM tubi_relate WHERE anc CONTAINS {packed} AND model_sesno != NONE;\n\
          SELECT record::id(id) AS key, type::string(in) AS refno, generic AS noun, \
                 world_trans.d AS wt, insts_flat, booled_id, model_sesno \
-         FROM type::thing('inst_relate', '{self_key}');"
+         FROM type::record('inst_relate', '{self_key}');"
     );
     let mut response = db
         .query(sql)
@@ -3737,8 +3737,8 @@ mod tests {
 
         let db = connect("ws://127.0.0.1:8009").await.expect("connect 8009");
         db.signin(Root {
-            username: "root",
-            password: "root",
+            username: "root".to_string(),
+            password: "root".to_string(),
         })
         .await
         .expect("signin");

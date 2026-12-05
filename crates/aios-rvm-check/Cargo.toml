@@ -24,7 +24,7 @@ rayon = "1.10.0"
 rvm-rs = { git = "https://github.com/happyrust/rvm-rs", optional = true }
 serde = { version = "1.0.137", features = ["derive"] }
 serde_json = { version = "1.0.81", features = ["float_roundtrip"] }
-surrealdb = { git = "https://gitee.com/happydpc/surrealdb.git", default-features = false, features = ["protocol-ws", "kv-mem"] }
+surrealdb = { version = "4.0.2", default-features = false, features = ["protocol-ws", "kv-mem"] }
 sysinfo = "0.33.1"
 tokio = { version = "1.37.0", features = ["full", "test-util"] }
 

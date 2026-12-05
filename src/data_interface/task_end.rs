@@ -19,6 +19,7 @@
 //! `WHERE (applied_sesno ?: 0) >= T` 是数据水位的第二道闸（M2）。闸挡下来不是错误，
 //! 回执里 [`TaskEndReceipt::blocked_by_data`] 说明这一次没盖章。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::BTreeMap;
 
 use anyhow::Context;
@@ -344,7 +345,7 @@ pub(crate) async fn commit_task_end_on(
 async fn commit_task_end_via<F, Fut>(end: &TaskEnd, mut run: F) -> anyhow::Result<Option<i32>>
 where
     F: FnMut(String) -> Fut,
-    Fut: std::future::Future<Output = surrealdb::Result<surrealdb::Response>>,
+    Fut: std::future::Future<Output = surrealdb::Result<surrealdb::IndexedResults>>,
 {
     let sql = render_task_end_tail(end);
     anyhow::ensure!(
@@ -357,7 +358,7 @@ where
     #[derive(serde::Deserialize)]
     struct Touched {
         #[allow(dead_code)]
-        id: surrealdb::sql::Thing,
+        id: surrealdb::types::RecordId,
         model_sesno: Option<i32>,
     }
     let dbnum = end.dbnum;
@@ -386,7 +387,7 @@ where
                 // 数据水位与写入标记在前，水位那一句是最后一条带回执的语句；`RETURN id, model_sesno`
                 // 把落笔后行上的模型水位带回来——连续性闸拒盖时它还是旧值（ADR-092 D2）。
                 let touched: Vec<Touched> = response
-                    .take(index)
+                    .take_serde(index)
                     .with_context(|| format!("decode task end watermark write of dbnum {dbnum}"))?;
                 Ok::<Option<i32>, anyhow::Error>(
                     touched
@@ -441,7 +442,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap()
-            .take::<Option<WatermarkRow>>(0)
+            .take_serde::<Option<WatermarkRow>>(0)
             .unwrap()
             .expect("watermark row")
     }
@@ -689,7 +690,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap()
-            .take(0)
+            .take_serde(0)
             .unwrap();
         let row = row.expect("watermark row created by the tail");
         assert_eq!(row.applied_sesno, Some(26));
@@ -722,7 +723,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap()
-            .take(0)
+            .take_serde(0)
             .unwrap();
         let row = row.expect("watermark row");
         assert_eq!(row.applied_sesno, Some(26));
@@ -758,7 +759,7 @@ mod tests {
                 .unwrap()
                 .check()
                 .unwrap()
-                .take::<Vec<Stamp>>(0)
+                .take_serde::<Vec<Stamp>>(0)
                 .unwrap();
             rows.sort();
             rows
@@ -1005,7 +1006,9 @@ mod tests {
                     .unwrap()
                     .check()
                     .unwrap();
-                    return Err(surrealdb::Error::Db(surrealdb::error::Db::TxRetryable));
+                    return Err(surrealdb::Error::thrown(
+                        "Failed to commit transaction due to a read or write conflict".to_owned(),
+                    ));
                 }
                 db.query(sql).await
             }
@@ -1027,7 +1030,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap()
-            .take::<Option<Row>>(0)
+            .take_serde::<Option<Row>>(0)
             .unwrap()
             .expect("watermark row");
         assert_eq!(row.model_sesno, Some(26));
@@ -1043,9 +1046,9 @@ mod tests {
         let error = commit_task_end_via(&aligned, |_sql| {
             attempts.fetch_add(1, SeqCst);
             async {
-                Err(surrealdb::Error::Db(surrealdb::error::Db::Thrown(
+                Err(surrealdb::Error::thrown(
                     "specific-tail-cause".to_owned(),
-                )))
+                ))
             }
         })
         .await

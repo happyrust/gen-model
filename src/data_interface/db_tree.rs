@@ -4,6 +4,7 @@
 //! durable deployments (`store_mode = rocksdb`); in-memory / read-through mode
 //! does not persist element tables and returns [`DbTreeError::NotDurable`].
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
@@ -227,14 +228,14 @@ pub async fn db_tree_roots_on(
             .bind(("dbnos", dbnos_i64))
             .await?
             .check()?;
-        world_resp.take(0)?
+        world_resp.take_serde(0)?
     } else {
         // 部分设计库单独初始化但尚未解析 SYST/MDB 时，回退查库中已写入的 WORL 根。
         let mut world_resp = db
             .query("SELECT id, dbnum FROM pe WHERE noun = 'WORL' AND deleted != true;")
             .await?
             .check()?;
-        world_resp.take(0)?
+        world_resp.take_serde(0)?
     };
 
     if !dbnos.is_empty() {
@@ -283,7 +284,7 @@ pub async fn db_tree_roots_on(
             .bind(("nouns", wanted_nouns.clone()))
             .await?
             .check()?;
-        let mut rows: Vec<RawDbTreeRow> = child_resp.take(0)?;
+        let mut rows: Vec<RawDbTreeRow> = child_resp.take_serde(0)?;
         rows.sort_by_key(|row| row.edge_order.unwrap_or(i64::MAX));
         for (idx, row) in rows.into_iter().enumerate() {
             let converted = row.into_db_tree_node(idx);
@@ -317,7 +318,7 @@ pub async fn db_tree_roots_on(
             .bind(("extra", extra_i64))
             .await?
             .check()?;
-        let rows: Vec<RawDbTreeRow> = extra_resp.take(0)?;
+        let rows: Vec<RawDbTreeRow> = extra_resp.take_serde(0)?;
         for (idx, row) in rows.into_iter().enumerate() {
             let converted = row.into_db_tree_node(idx);
             if seen_refnos.insert(converted.node.refno.refno()) {
@@ -366,7 +367,7 @@ pub async fn db_tree_children_on(
         "#
     );
     let mut resp = db.query(sql).await?.check()?;
-    let mut rows: Vec<RawDbTreeRow> = resp.take(0)?;
+    let mut rows: Vec<RawDbTreeRow> = resp.take_serde(0)?;
     rows.sort_by_key(|row| row.edge_order.unwrap_or(i64::MAX));
     Ok(rows
         .into_iter()
@@ -560,7 +561,7 @@ pub async fn db_search_names_on(
             .bind(("limit", scan_limit))
             .await?
             .check()?;
-        let rows: Vec<RawDbSearchRow> = resp.take(0)?;
+        let rows: Vec<RawDbSearchRow> = resp.take_serde(0)?;
         for row in rows {
             let refno_u64 = row.id.refno();
             let dbnum = row

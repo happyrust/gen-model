@@ -8,6 +8,7 @@
 //! 的缓存）；`gen_root` 退役后普查读账本，零 I/O，缓存与它的作废口一起退了。重启后账本为空
 //! ——那时四格里只剩水位能说的话：`model_sesno == applied_sesno` 就是追平，否则就是在赶。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Context;
@@ -392,7 +393,7 @@ async fn watermark_states(db: &Surreal<Any>) -> anyhow::Result<BTreeMap<u32, Dbn
         .context("read dbnum consistency watermarks")?
         .check()
         .context("check dbnum consistency watermark query")?;
-    let rows: Vec<WatermarkRow> = response.take(0).context("decode consistency watermarks")?;
+    let rows: Vec<WatermarkRow> = response.take_serde(0).context("decode consistency watermarks")?;
     Ok(rows
         .into_iter()
         .map(|row| (row.dbnum, row.into()))

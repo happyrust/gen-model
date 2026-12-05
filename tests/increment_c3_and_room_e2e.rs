@@ -21,7 +21,7 @@ use aios_core::options::DbOption;
 use aios_core::pdms_types::RefU64;
 use aios_core::room::room::GLOBAL_AABB_TREE;
 use aios_core::shape::pdms_shape::PlantMesh;
-use aios_core::{NamedAttrValue, RefnoEnum, SUL_DB};
+use aios_core::{IndexedResultsSerdeExt, NamedAttrValue, RefnoEnum, SUL_DB};
 use aios_database::data_interface::{
     ele_data::EleData,
     ele_ops::{EleOperationData, EleOperationDetail, ModifiedElement},
@@ -78,6 +78,11 @@ async fn isolated_mem_db(ns: &str, db_name: &str) -> Surreal<Any> {
         .use_db(db_name)
         .await
         .expect("select isolated ns/db");
+    db.query(aios_database::fast_model::pdms_inst::INST_RELATE_INDEX_SQL)
+        .await
+        .expect("init schema tables")
+        .check()
+        .expect("check schema tables");
     db
 }
 
@@ -100,7 +105,8 @@ fn ensure_global_sul_db_mem_connected() {
                 .block_on(async {
                     match SUL_DB.connect("mem://").await {
                         Ok(()) => {}
-                        Err(surrealdb::Error::Api(surrealdb::error::Api::AlreadyConnected)) => {}
+                        Err(error)
+                            if error.to_string().to_ascii_lowercase().contains("already connected") => {}
                         Err(error) => panic!("SUL_DB connect mem:// failed: {error}"),
                     }
                 });
@@ -120,6 +126,12 @@ async fn acquire_global_mem_db(db_name: &str) -> MutexGuard<'static, ()> {
         .use_db(db_name)
         .await
         .expect("SUL_DB use isolated test db");
+    SUL_DB
+        .query(aios_database::fast_model::pdms_inst::INST_RELATE_INDEX_SQL)
+        .await
+        .expect("init global schema tables")
+        .check()
+        .expect("check global schema tables");
     *GLOBAL_AABB_TREE.write().await = AccelerationTree::load(Vec::new());
     guard
 }
@@ -154,33 +166,48 @@ async fn record_count(db: &Surreal<Any>, table: &str, record_id: &str) -> i64 {
         .unwrap_or_default()
 }
 
+fn raw_record_id(id: &surrealdb::types::RecordId) -> String {
+    format!(
+        "{}:{}",
+        id.table.as_str(),
+        aios_core::rs_surreal::record_id_key_to_raw(&id.key)
+    )
+}
+
 async fn dump_table_ids(db: &Surreal<Any>, table: &str) -> BTreeSet<String> {
     let mut response = db
-        .query(format!("SELECT VALUE <string>id FROM {table};"))
+        .query(format!("SELECT VALUE id FROM {table};"))
         .await
         .expect("query table ids")
         .check()
         .expect("check table ids sql");
     response
-        .take::<Vec<String>>(0)
+        .take::<Vec<surrealdb::types::RecordId>>(0)
         .expect("decode table ids")
-        .into_iter()
+        .iter()
+        .map(raw_record_id)
         .collect()
 }
 
 async fn dump_edge_endpoints(db: &Surreal<Any>, table: &str) -> BTreeSet<String> {
+    #[derive(serde::Deserialize)]
+    struct EdgeRow {
+        #[serde(rename = "in")]
+        in_id: surrealdb::types::RecordId,
+        #[serde(rename = "out")]
+        out_id: surrealdb::types::RecordId,
+    }
     let mut response = db
-        .query(format!(
-            "SELECT VALUE string::concat(<string>in, '->', <string>out) FROM {table};"
-        ))
+        .query(format!("SELECT in, out FROM {table};"))
         .await
         .expect("query edge endpoints")
         .check()
         .expect("check edge endpoints sql");
     response
-        .take::<Vec<String>>(0)
+        .take_serde::<Vec<EdgeRow>>(0)
         .expect("decode edge endpoints")
-        .into_iter()
+        .iter()
+        .map(|row| format!("{}->{}", raw_record_id(&row.in_id), raw_record_id(&row.out_id)))
         .collect()
 }
 
@@ -188,14 +215,14 @@ async fn dump_edge_endpoints(db: &Surreal<Any>, table: &str) -> BTreeSet<String>
 async fn dump_room_relate_triples(db: &Surreal<Any>) -> BTreeSet<(String, String, String)> {
     #[derive(serde::Deserialize)]
     struct Row {
-        panel: String,
-        element: String,
+        panel: surrealdb::types::RecordId,
+        element: surrealdb::types::RecordId,
         #[serde(default)]
         room_num: String,
     }
     let mut response = db
         .query(
-            "SELECT <string>in AS panel, <string>out AS element, room_num ?? '' AS room_num \
+            "SELECT in AS panel, out AS element, room_num ?? '' AS room_num \
              FROM room_relate;",
         )
         .await
@@ -203,10 +230,10 @@ async fn dump_room_relate_triples(db: &Surreal<Any>) -> BTreeSet<(String, String
         .check()
         .expect("check room_relate triples sql");
     response
-        .take::<Vec<Row>>(0)
+        .take_serde::<Vec<Row>>(0)
         .expect("decode room_relate triples")
         .into_iter()
-        .map(|row| (row.panel, row.element, row.room_num))
+        .map(|row| (raw_record_id(&row.panel), raw_record_id(&row.element), row.room_num))
         .collect()
 }
 
@@ -214,14 +241,14 @@ async fn dump_room_relate_triples(db: &Surreal<Any>) -> BTreeSet<(String, String
 async fn dump_room_panel_triples(db: &Surreal<Any>) -> BTreeSet<(String, String, String)> {
     #[derive(serde::Deserialize)]
     struct Row {
-        room: String,
-        panel: String,
+        room: surrealdb::types::RecordId,
+        panel: surrealdb::types::RecordId,
         #[serde(default)]
         room_num: String,
     }
     let mut response = db
         .query(
-            "SELECT <string>in AS room, <string>out AS panel, room_num ?? '' AS room_num \
+            "SELECT in AS room, out AS panel, room_num ?? '' AS room_num \
              FROM room_panel_relate;",
         )
         .await
@@ -229,10 +256,10 @@ async fn dump_room_panel_triples(db: &Surreal<Any>) -> BTreeSet<(String, String,
         .check()
         .expect("check room_panel_relate triples sql");
     response
-        .take::<Vec<Row>>(0)
+        .take_serde::<Vec<Row>>(0)
         .expect("decode room_panel_relate triples")
         .into_iter()
-        .map(|row| (row.room, row.panel, row.room_num))
+        .map(|row| (raw_record_id(&row.room), raw_record_id(&row.panel), row.room_num))
         .collect()
 }
 
@@ -2239,9 +2266,9 @@ async fn ct_d8_local_component_change_isolates_unrelated_rooms_and_anchors() {
             FROM room_panel_anchor:⟨24383_9299⟩;
         RETURN [fn::room_code(pe:⟨24383_9901⟩), fn::room_height(pe:⟨24383_9901⟩), fn::room_top_height(pe:⟨24383_9901⟩)];
     ";
-    let snapshot_area2 = |resp: &mut surrealdb::Response| -> Vec<surrealdb::Value> {
+    let snapshot_area2 = |resp: &mut surrealdb::IndexedResults| -> Vec<surrealdb::types::Value> {
         (0..4usize)
-            .map(|idx| resp.take::<surrealdb::Value>(idx).expect("take snapshot"))
+            .map(|idx| resp.take::<surrealdb::types::Value>(idx).expect("take snapshot"))
             .collect()
     };
     let mut before_resp = db

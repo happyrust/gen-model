@@ -1682,7 +1682,7 @@ impl ElementRows {
             "LET ${variable} = (SELECT VALUE sesno FROM ONLY {});\n\
              LET ${noun_variable} = (SELECT VALUE noun FROM ONLY {});\n\
              IF ${variable} = NONE OR ${variable} <= {} {{\n\
-             IF ${noun_variable} != NONE AND ${noun_variable} != {noun} {{ DELETE type::thing(${noun_variable}, {record_id}); }};\n{}\n}};",
+             IF ${noun_variable} != NONE AND ${noun_variable} != {noun} {{ DELETE type::record(${noun_variable}, {record_id}); }};\n{}\n}};",
             self.pe_key(),
             self.pe_key(),
             self.sesno(),

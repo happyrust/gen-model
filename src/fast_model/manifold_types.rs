@@ -6,7 +6,7 @@ use aios_core::RefnoEnum;
 use aios_core::parsed_data::geo_params_data::PdmsGeoParam;
 use bevy_transform::prelude::Transform;
 use parry3d::bounding_volume::Aabb;
-use surrealdb::sql::Thing;
+use surrealdb::types::RecordId as Thing;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct NegInfo {

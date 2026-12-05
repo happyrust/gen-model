@@ -345,7 +345,7 @@ async fn bind_bench(
     use aios_database::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
     use surrealdb::engine::any::connect;
     use surrealdb::opt::auth::Root;
-    use surrealdb::sql::{Array as SurArray, Value as SurValue};
+    use surrealdb::types::{Array as SurArray, ToSql, Value as SurValue};
 
     anyhow::ensure!(
         rows > 0 && rounds > 0,
@@ -386,8 +386,8 @@ async fn bind_bench(
         .with_context(|| format!("连 {endpoint}"))?;
     if endpoint.starts_with("ws") || endpoint.starts_with("http") {
         db.signin(Root {
-            username: &db_option.v_user,
-            password: &db_option.v_password,
+            username: db_option.v_user.clone(),
+            password: db_option.v_password.clone(),
         })
         .await
         .with_context(|| format!("登录 {endpoint}"))?;
@@ -423,10 +423,10 @@ async fn bind_bench(
     // `db.query(String)` 内部那一下客户端解析，单独量一次：文本那一臂的账里有多少根本没出
     // 本进程，看的就是它。`stringify_queries` 随后还要把 AST 打印回字符串。
     let started = Instant::now();
-    let ast = surrealdb::syn::parse(&text_sql).context("客户端解析文本 SQL")?;
+    let ast = surrealdb_expr::parser::parse(&text_sql).context("客户端解析文本 SQL")?;
     let client_parse = started.elapsed();
     let started = Instant::now();
-    let restringified = ast.to_string();
+    let restringified = ast.to_sql();
     let client_print = started.elapsed();
     println!(
         "BINDBENCH-CLIENT syn::parse={:?} Display={:?} 打印回来={:.2}MB（`db.query(String)` 每次都要做这两下）",
@@ -501,7 +501,7 @@ async fn bind_bench(
             // 拿回来几条就按几条对位——条数对不上表数时只报序号，不猜。
             let mut server = Vec::new();
             for index in 0..bound.len() + 2 {
-                if let Some((stats, _)) = response.take::<surrealdb::Value>(index) {
+                if let Some((stats, _)) = response.take::<surrealdb::types::Value>(index) {
                     server.push((index, stats.execution_time.unwrap_or_default()));
                 }
             }
@@ -562,7 +562,7 @@ async fn bind_bench_verify(
     bound: &[aios_database::fast_model::model_db_adapter::BoundTable],
     rounds: usize,
 ) -> anyhow::Result<()> {
-    use surrealdb::sql::Value as SurValue;
+    use surrealdb::types::Value as SurValue;
 
     let mut mismatched = 0usize;
     for table in bound {
@@ -575,12 +575,11 @@ async fn bind_bench_verify(
                 .query(format!("SELECT * FROM {} ORDER BY id;", table.table))
                 .await?
                 .check()?
-                .take::<surrealdb::Value>(0)?
-                .into_inner();
+                .take::<surrealdb::types::Value>(0)?;
             let SurValue::Array(rows) = dumped else {
                 anyhow::bail!("{} 的查询结果不是数组", table.table);
             };
-            dumps.push(rows.0);
+            dumps.push(rows.into_inner());
         }
         let (left, right) = (&dumps[0], &dumps[1]);
         if left.len() != right.len() {
@@ -601,7 +600,7 @@ async fn bind_bench_verify(
         {
             mismatched += 1;
             let cut = |value: &SurValue| {
-                let text = value.to_string();
+                let text = surrealdb::types::ToSql::to_sql(value);
                 text.chars().take(400).collect::<String>()
             };
             println!("BINDBENCH-DIFF {} 第 {index} 行", table.table);

@@ -14,7 +14,7 @@
 //! ```sql
 //! DELETE pe_owner:[pe:A, NONE]..=[pe:A, ..];      -- 每个元素：它名下的子槽位（id 区间删，O(children)，无表扫）
 //! LET $uda_ids  = [ATT_UDA:A, …];   DELETE $uda_ids;
-//! LET $del_n0   = [type::thing('BRAN','A'), …];  DELETE $del_n0;   -- 每个 noun 一组（含换 noun 的旧表、墓碑的基侧 noun）
+//! LET $del_n0   = [type::record('BRAN','A'), …];  DELETE $del_n0;   -- 每个 noun 一组（含换 noun 的旧表、墓碑的基侧 noun）
 //! INSERT INTO pe [ … ] ON DUPLICATE KEY UPDATE name = $input.name, … RETURN NONE;   -- 见下「pe 行为什么不删」
 //! INSERT IGNORE INTO BRAN    [ … ] RETURN NONE;          -- 每个 noun 一条
 //! INSERT IGNORE INTO ATT_UDA [ … ] RETURN NONE;
@@ -48,6 +48,7 @@
 //! 逐元素的 UPSERT / UPDATE 从这里退出；读透形态刷新缓存行的 `ElementRows::read_through_statements`
 //! 不是 rocksdb 口径，不在本模块。**本模块生产路径全文不含 `UPSERT ` 与逐记录的 `UPDATE <表>:`**，源码钉守着。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::{BTreeMap, HashMap};
 
 use aios_core::RefU64;
@@ -242,7 +243,7 @@ fn render_items_with_edge_cap(
                 &mut sql,
                 &format!("del_n{index}"),
                 ids.iter()
-                    .map(|id| format!("type::thing({}, {})", sql_string(noun), sql_string(id))),
+                    .map(|id| format!("type::record({}, {})", sql_string(noun), sql_string(id))),
             );
         }
         // `pe` 行不删（模块头「pe 行为什么不删」）：它是图顶点，删了会把别的块 / 模型面挂在它身上的边一起带走。
@@ -854,7 +855,7 @@ mod tests {
         let uda = at(
             "LET $uda_ids = [ATT_UDA:24384_1, ATT_UDA:24384_2, ATT_UDA:24384_3, ATT_UDA:24384_4];",
         );
-        let noun_del = at("type::thing('BRAN', '24384_2')");
+        let noun_del = at("type::record('BRAN', '24384_2')");
         let pe_ins = at("INSERT INTO pe [");
         assert!(
             slots < uda && uda < noun_del && noun_del < pe_ins,
@@ -866,7 +867,7 @@ mod tests {
         );
         assert!(!sql.contains("LET $pe_ids"), "{sql}");
         // 墓碑的基侧 noun（BOX）也在 noun 删除组里。
-        assert!(sql.contains("type::thing('BOX', '24384_4')"), "{sql}");
+        assert!(sql.contains("type::record('BOX', '24384_4')"), "{sql}");
         // pe：一条批量原地替换，字段清单齐全；其余每张表一条 INSERT IGNORE；边表带 RELATION。
         assert_eq!(sql.matches("INSERT INTO pe [").count(), 1);
         assert!(
@@ -1007,7 +1008,7 @@ mod tests {
         let items = items_from_changes(&fixture(), &retired, DBNUM, &UdaKeyMap::empty());
         let rendered = render_items(&items, DBNUM, WriteMode::Replace);
         assert!(
-            rendered.sql.contains("type::thing('NOZZ', '24384_2')"),
+            rendered.sql.contains("type::record('NOZZ', '24384_2')"),
             "{}",
             rendered.sql
         );
@@ -1442,10 +1443,10 @@ mod tests {
             .check()
             .unwrap();
         response
-            .take::<Vec<surrealdb::sql::Thing>>(0)
+            .take::<Vec<surrealdb::types::RecordId>>(0)
             .unwrap()
             .iter()
-            .map(ToString::to_string)
+            .map(aios_core::rs_surreal::record_id_to_sql)
             .collect()
     }
 
@@ -1530,7 +1531,7 @@ mod tests {
         struct Count {
             n: i64,
         }
-        let rows: Vec<Count> = response.take(0).unwrap();
+        let rows: Vec<Count> = response.take_serde(0).unwrap();
         assert_eq!(rows[0].n, 1);
         assert_eq!(
             response.take::<Option<String>>(1).unwrap().as_deref(),

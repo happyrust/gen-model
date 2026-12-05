@@ -10,6 +10,7 @@
 //! [`DEFAULT_DELIVERY_UNIT_TYPES`] outright, while `append_delivery_unit_types`
 //! extends it.
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -541,7 +542,7 @@ pub(crate) async fn resolve_generation_roots_from_nodes(
     let mut names: HashMap<RefnoEnum, String> = HashMap::with_capacity(unique_roots.len());
     crate::data_interface::helper::read_in_order(via, statements, |_, response| {
         let mut resp = response?.check()?;
-        for (id, name) in resp.take::<Vec<(surrealdb::sql::Thing, String)>>(0)? {
+        for (id, name) in resp.take::<Vec<(surrealdb::types::RecordId, String)>>(0)? {
             let refno = RefnoEnum::from(id);
             if refno.is_valid() {
                 names.insert(refno, name);
@@ -607,7 +608,7 @@ async fn preload_nodes(
         let loaded = response
             .map_err(anyhow::Error::from)
             .and_then(|mut response| {
-                let ids = response.take::<Vec<surrealdb::sql::Thing>>(0)?;
+                let ids = response.take::<Vec<surrealdb::types::RecordId>>(0)?;
                 let rows = response.take::<Vec<aios_core::pe::SPdmsElement>>(1)?;
                 Ok((ids, rows))
             });
@@ -846,7 +847,7 @@ pub async fn enumerate_durable_generation_roots(
         ))
         .await?
         .check()?;
-    let rows: Vec<PeRow> = resp.take(0)?;
+    let rows: Vec<PeRow> = resp.take_serde(0)?;
     let rows = rows
         .iter()
         .filter_map(|row| {

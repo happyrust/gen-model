@@ -5,6 +5,7 @@
 //! 2026-11-07 Ref0 统计整体退役，`dbnum_stats.rs` 随之删除。
 //! `render` / `transaction` / `batches` 的签名照旧收 `ids`——只做规范性校验（`ref0_ref1`），不再进任何语句。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use surrealdb::{Surreal, engine::any::Any};
 
 /// 切块上限统一从 `tx_limits` 取（plan 2026-09-06 §3 D3）：此前借的是 `staging::executor`
@@ -20,8 +21,25 @@ fn max_batch_write_rows() -> u64 {
 }
 
 fn write_rows(sql: &str) -> anyhow::Result<u64> {
-    use surrealdb::sql::statements::IfelseStatement;
-    use surrealdb::sql::{Data, Entry, Statement, Value};
+    use surrealdb_expr::expr::statements::IfelseStatement;
+    use surrealdb_expr::expr::{Data, Expr, Literal};
+    use surrealdb_expr::parser::TopLevelExpr;
+
+    fn count_expr(expr: &Expr) -> u64 {
+        match expr {
+            Expr::Create(write) => write.what.len() as u64,
+            Expr::Upsert(write) => write.what.len() as u64,
+            Expr::Update(write) => write.what.len().max(1) as u64,
+            Expr::Delete(write) => write.what.len().max(1) as u64,
+            Expr::Insert(write) => match &write.data {
+                Data::ValuesExpression(rows) => rows.len() as u64,
+                Data::SingleExpression(Expr::Literal(Literal::Array(rows))) => rows.len() as u64,
+                _ => 1,
+            },
+            Expr::IfElse(nested) => branches(nested),
+            _ => 0,
+        }
+    }
 
     fn branches(branch: &IfelseStatement) -> u64 {
         branch
@@ -30,34 +48,19 @@ fn write_rows(sql: &str) -> anyhow::Result<u64> {
             .map(|(_, body)| body)
             .chain(branch.close.iter())
             .map(|body| {
-                let Value::Block(block) = body else {
+                let Expr::Block(block) = body else {
                     return 0;
                 };
-                block
-                    .iter()
-                    .map(|entry| match entry {
-                        Entry::Create(write) => write.what.len() as u64,
-                        Entry::Upsert(write) => write.what.len() as u64,
-                        Entry::Update(write) => write.what.len().max(1) as u64,
-                        Entry::Delete(write) => write.what.len().max(1) as u64,
-                        Entry::Insert(write) => match &write.data {
-                            Data::ValuesExpression(rows) => rows.len() as u64,
-                            Data::SingleExpression(Value::Array(rows)) => rows.len() as u64,
-                            _ => 1,
-                        },
-                        Entry::Ifelse(nested) => branches(nested),
-                        _ => 0,
-                    })
-                    .sum::<u64>()
+                block.0.iter().map(count_expr).sum::<u64>()
             })
             .sum()
     }
     let mut count = super::statement_check::estimate_write_rows(sql)?;
-    // Inspect blocks directly: this fork's AST Display is not round-trip safe
-    // for quoted strings (e.g. the WORL name '/*').
-    for statement in surrealdb::sql::parse(sql)?.iter() {
-        if let Statement::Ifelse(branch) = statement {
-            count += branches(branch);
+    // Inspect blocks directly: nested statements inside top-level IF/ELSE blocks
+    // are counted by traversing the parsed AST instead of string re-serialization.
+    for top in surrealdb_expr::parser::parse(sql)?.expressions {
+        if let TopLevelExpr::Expr(Expr::IfElse(branch)) = top {
+            count += branches(&branch);
         }
     }
     Ok(count)
@@ -430,7 +433,7 @@ mod tests {
         struct Count {
             n: i64,
         }
-        let rows: Vec<Count> = result.take(0).unwrap();
+        let rows: Vec<Count> = result.take_serde(0).unwrap();
         assert_eq!(rows[0].n, (2 * per_batch + 5) as i64);
     }
 

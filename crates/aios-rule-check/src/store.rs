@@ -216,6 +216,14 @@ pub struct CheckRunFinding {
     pub witness: Option<StoredWitnessJson>,
 }
 
+aios_core::impl_surreal_value_via_serde!(
+    CheckRunStatus,
+    CheckRunSummary,
+    DeltaRunStats,
+    CheckRunRecord,
+    CheckRunFinding
+);
+
 /// 违规项分页查询过滤条件。
 #[derive(Debug, Clone, Default)]
 pub struct FindingFilter {

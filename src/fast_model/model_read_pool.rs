@@ -143,8 +143,8 @@ pub(super) async fn open_connection() -> anyhow::Result<Surreal<Any>> {
         .use_db(&option.project_name)
         .await?;
     db.signin(Root {
-        username: &option.v_user,
-        password: &option.v_password,
+        username: option.v_user.clone(),
+        password: option.v_password.clone(),
     })
     .await?;
     Ok(db)

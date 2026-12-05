@@ -96,6 +96,8 @@ pub struct WaiverAuditEntry {
     pub at: String,
 }
 
+aios_core::impl_surreal_value_via_serde!(WaiverStatus, WaiverRecord, WaiverAuditEntry);
+
 /// 创建/重新提交豁免请求参数。
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpsertWaiverInput {

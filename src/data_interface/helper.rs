@@ -5,7 +5,7 @@ use aios_core::{RefnoEnum, SUL_DB};
 use anyhow::anyhow;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
-use surrealdb::sql::Thing;
+use surrealdb::types::RecordId as Thing;
 
 use crate::surreal_retry::{execute_model_write, execute_surreal_checked};
 
@@ -49,7 +49,7 @@ impl<'a> ReadVia<'a> {
 pub(crate) async fn read_in_order(
     via: ReadVia<'_>,
     statements: Vec<String>,
-    mut absorb: impl FnMut(usize, Result<surrealdb::Response, surrealdb::Error>) -> anyhow::Result<()>,
+    mut absorb: impl FnMut(usize, Result<surrealdb::IndexedResults, surrealdb::Error>) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let lanes = match via {
         ReadVia::Durable if statements.len() >= LANE_READS_AT => {
@@ -77,7 +77,7 @@ async fn read_in_order_on(
     db: &Surreal<Any>,
     lanes: Option<&crate::fast_model::model_write_lanes::WriteLanes>,
     statements: &[String],
-    absorb: &mut impl FnMut(usize, Result<surrealdb::Response, surrealdb::Error>) -> anyhow::Result<()>,
+    absorb: &mut impl FnMut(usize, Result<surrealdb::IndexedResults, surrealdb::Error>) -> anyhow::Result<()>,
 ) -> anyhow::Result<Option<anyhow::Error>> {
     use futures::StreamExt as _;
 
@@ -114,7 +114,7 @@ async fn read_in_order_on(
 }
 
 pub(crate) fn pe_thing_to_refno(value: Thing) -> anyhow::Result<RefnoEnum> {
-    let raw = value.to_string();
+    let raw = aios_core::rs_surreal::record_id_to_sql(&value);
     let refno = RefnoEnum::from(value);
     anyhow::ensure!(refno.is_valid(), "invalid PE record id: {raw}");
     Ok(refno)
@@ -614,7 +614,7 @@ async fn cascade_delete_targets(
         }
         let mut present = HashSet::with_capacity(inst_hits.len() + tube_hits.len());
         for inst_id in inst_hits {
-            present.insert(pe_thing_to_refno(Thing::from(("pe", inst_id.id)))?);
+            present.insert(pe_thing_to_refno(Thing::new("pe", inst_id.key))?);
         }
         for pe_id in tube_hits {
             present.insert(pe_thing_to_refno(pe_id)?);
@@ -1034,7 +1034,7 @@ pub(crate) async fn query_valid_insts_on(
 /// 还原成记录链接而不是直接给整数：`RefnoEnum` 的反序列化只认 Thing / 字符串 / u64，
 /// SurrealDB 的整数是 i64，裸给会照样报「RefnoEnum parse error」。
 /// 打包规则 `word0 << 32 | word1`，除法先 floor 再转 int，整数除法在 SurrealQL 里出浮点。
-const OWNER_PROJECTION: &str = "(in.owner ?? type::thing('pe', string::concat(\
+const OWNER_PROJECTION: &str = "(in.owner ?? type::record('pe', string::concat(\
     <string><int>math::floor(anc[1] / 4294967296), '_', <string>(anc[1] % 4294967296))))";
 
 /// `query_valid_insts` 的口径验收，对一次性 `mem://` 实例执行。随函数从 `staging/mod.rs` 搬来。
@@ -1430,9 +1430,10 @@ mod tests {
                 .unwrap()
                 .check()
                 .unwrap();
-            let plan = response.take::<surrealdb::Value>(0).unwrap().to_string();
+            let plan_val = response.take::<surrealdb::types::Value>(0).unwrap();
+            let plan = <surrealdb::types::Value as surrealdb::types::ToSql>::to_sql(&plan_val);
             assert!(
-                plan.contains(&format!("idx_{table}_anc")) && !plan.contains("Iterate Table"),
+                plan.contains(&format!("idx_{table}_anc")) && !plan.contains("TableScan"),
                 "{plan}"
             );
         }
@@ -1893,10 +1894,8 @@ mod tests {
             left.push(
                 (0..4)
                     .map(|index| {
-                        response
-                            .take::<surrealdb::Value>(index)
-                            .unwrap()
-                            .to_string()
+                        let v = response.take::<surrealdb::types::Value>(index).unwrap();
+                        <surrealdb::types::Value as surrealdb::types::ToSql>::to_sql(&v)
                     })
                     .collect::<Vec<_>>(),
             );
@@ -1963,7 +1962,7 @@ mod tests {
         ) -> (Vec<String>, Option<anyhow::Error>) {
             let mut seen = Vec::new();
             let mut absorb = |index: usize,
-                              response: Result<surrealdb::Response, surrealdb::Error>|
+                              response: Result<surrealdb::IndexedResults, surrealdb::Error>|
              -> anyhow::Result<()> {
                 assert_eq!(index, seen.len(), "按发出的顺序、每句一次");
                 let origin: Option<String> = response?.check()?.take(0)?;
@@ -2004,9 +2003,9 @@ mod tests {
         let broken = vec!["RETURN 1;".to_owned(), "THROW 'no such row';".to_owned()];
         let mut failures = 0;
         let mut tolerant = |_: usize,
-                            response: Result<surrealdb::Response, surrealdb::Error>|
+                            response: Result<surrealdb::IndexedResults, surrealdb::Error>|
          -> anyhow::Result<()> {
-            if response.and_then(surrealdb::Response::check).is_err() {
+            if response.and_then(surrealdb::IndexedResults::check).is_err() {
                 failures += 1;
             }
             Ok(())
@@ -2109,7 +2108,8 @@ mod tests {
     async fn cascade_target_probe_plans_through_tubi_relate_in_index() {
         let db = mem_db().await;
         db.query(
-            "DEFINE TABLE tubi_relate SCHEMALESS;\n\
+            "DEFINE TABLE inst_relate SCHEMALESS;\n\
+             DEFINE TABLE tubi_relate SCHEMALESS;\n\
              DEFINE INDEX idx_tubi_relate_in ON TABLE tubi_relate COLUMNS in;\n\
              INSERT RELATION INTO tubi_relate [\
                { id: tubi_relate:[pe:24383_81000, 0], in: pe:24383_81000, out: inst_info:zz_tube_a }\
@@ -2133,12 +2133,10 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        let plan = response
-            .take::<surrealdb::Value>(0)
-            .unwrap()
-            .to_string();
+        let plan_val = response.take::<surrealdb::types::Value>(0).unwrap();
+        let plan = <surrealdb::types::Value as surrealdb::types::ToSql>::to_sql(&plan_val);
         assert!(
-            !plan.contains("Iterate Table") && plan.contains("idx_tubi_relate_in"),
+            !plan.contains("TableScan") && plan.contains("idx_tubi_relate_in"),
             "tubi_relate cascade probe must use idx_tubi_relate_in without table scan: {plan}"
         );
 
@@ -2209,7 +2207,7 @@ mod tests {
         let mut response = SUL_DB
             .query(
                 "return [
-                    type::thing('inst_relate', '4000000000_2').id != none,
+                    type::record('inst_relate', '4000000000_2').id != none,
                     inst_info:zz_increment_cleanup_shared.id != none,
                     geo_relate:zz_increment_cleanup_shared.id != none,
                     inst_geo:zz_increment_cleanup_shared.id != none
@@ -2279,7 +2277,7 @@ mod tests {
                 .expect("probe query")
                 .check()
                 .expect("probe statement");
-            let v: surrealdb::Value = response.take(0).expect("take probe");
+            let v: surrealdb::types::Value = response.take(0).expect("take probe");
             let s = format!("{v:?}");
             println!("== {sql}\n{}\n", &s[..s.len().min(4000)]);
         }
@@ -2316,7 +2314,7 @@ mod tests {
         let mut response = SUL_DB
             .query(
                 "return [
-                    type::thing('inst_relate', '4000000000_3').id != none,
+                    type::record('inst_relate', '4000000000_3').id != none,
                     inst_info:zz_no_geo_orphan.id != none
                 ];",
             )
@@ -2388,9 +2386,9 @@ mod tests {
         let mut response = SUL_DB
             .query(
                 "return [
-                    type::thing('inst_relate', '4000000000_10').id != none,
-                    type::thing('inst_relate', '4000000000_11').id != none,
-                    type::thing('inst_relate', '4000000000_12').id != none,
+                    type::record('inst_relate', '4000000000_10').id != none,
+                    type::record('inst_relate', '4000000000_11').id != none,
+                    type::record('inst_relate', '4000000000_12').id != none,
                     inst_info:zz_delete_10.id != none,
                     inst_info:zz_delete_11.id != none,
                     inst_info:zz_delete_12.id != none,

@@ -1,5 +1,5 @@
 use aios_core::pdms_types::RefnoEnum;
-use aios_core::{SUL_DB, get_db_option};
+use aios_core::{IndexedResultsSerdeExt, SUL_DB, get_db_option};
 use std::time::Instant;
 
 /// 测试TUBI的inst_relate记录是否正确保存
@@ -56,7 +56,7 @@ async fn main() -> anyhow::Result<()> {
             inst_info_id: String,
         }
 
-        match response.take::<Vec<TubiInstRelateResult>>(1) {
+        match response.take_serde::<Vec<TubiInstRelateResult>>(1) {
             Ok(results) => {
                 if results.is_empty() {
                     println!("⚠️  未找到BRAN {} 下的TUBI inst_relate记录", test_case);
@@ -127,7 +127,7 @@ async fn main() -> anyhow::Result<()> {
             inst_relate_count: i64,
         }
 
-        match basic_response.take::<Vec<TubiBasicInfo>>(1) {
+        match basic_response.take_serde::<Vec<TubiBasicInfo>>(1) {
             Ok(basic_results) => {
                 if basic_results.is_empty() {
                     println!("⚠️  BRAN {} 下没有TUBI元素或没有inst_relate记录", test_case);

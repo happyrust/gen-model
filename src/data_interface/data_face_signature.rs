@@ -1,5 +1,6 @@
 //! Persistent ownership marker for the data-plane row set.
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use aios_core::SUL_DB;
 use serde::{Deserialize, Serialize};
 
@@ -69,7 +70,7 @@ pub async fn validate_or_claim(
         .map_err(|error| anyhow::anyhow!("read data-face signature: {error}"))?
         .check()
         .map_err(|error| anyhow::anyhow!("query data-face signature: {error}"))?;
-    let stored: Option<DataFaceSignature> = response.take(0)?;
+    let stored: Option<DataFaceSignature> = response.take_serde(0)?;
     if let Some(stored) = stored {
         if decide_claim(Some(stored == expected), true, false, false) == ClaimDecision::UseExisting
         {
@@ -88,7 +89,7 @@ pub async fn validate_or_claim(
         );
     }
 
-    let pe: Vec<surrealdb::sql::Thing> = response.take(1).unwrap_or_default();
+    let pe: Vec<surrealdb::types::RecordId> = response.take(1).unwrap_or_default();
     let watermarks: Vec<i64> = response.take(2).unwrap_or_default();
     let applied: Vec<i64> = response.take(3).unwrap_or_default();
     let has_model_projection: Option<bool> = response.take(4).unwrap_or_default();

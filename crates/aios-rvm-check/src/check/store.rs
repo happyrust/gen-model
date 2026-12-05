@@ -308,6 +308,8 @@ pub struct ElementRow {
     pub finished_unix_ms: i64,
 }
 
+aios_core::impl_surreal_value_via_serde!(RunRow, MismatchRow, ElementRow);
+
 /// 这次只核对了单元里的一块（批量的 `--scope`，或页面上比的是单元之下的一个节点）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ElementScope {
@@ -687,7 +689,7 @@ pub fn build_rows(facts: &RunFacts) -> (RunRow, Vec<MismatchRow>) {
 /// 落一次比对：运行行 `UPSERT`，差异行先按 `run_id` 删旧再分批插。
 pub async fn persist_on(db: &Surreal<Any>, run: &RunRow, rows: &[MismatchRow]) -> Result<()> {
     db.query(format!(
-        "UPSERT type::thing('{RUN_TABLE}', $run_id) CONTENT $run; \
+        "UPSERT type::record('{RUN_TABLE}', $run_id) CONTENT $run; \
          DELETE {MISMATCH_TABLE} WHERE run_id = $run_id;"
     ))
     .bind(("run_id", run.run_id.clone()))
@@ -1105,7 +1107,7 @@ async fn persist_elements_on(
         let keys: Vec<String> = chunk.iter().map(|row| row.id.clone()).collect();
         db.query(format!(
             "BEGIN TRANSACTION; \
-             LET $ids = $keys.map(|$key| type::thing('{ELEMENT_TABLE}', $key)); \
+             LET $ids = $keys.map(|$key| type::record('{ELEMENT_TABLE}', $key)); \
              DELETE $ids WHERE finished_unix_ms <= $ms RETURN NONE; \
              INSERT IGNORE INTO {ELEMENT_TABLE} $rows RETURN NONE; \
              COMMIT TRANSACTION;"
@@ -3238,7 +3240,7 @@ mod tests {
 
         // 记录 id 就是 refno 的键：直接按 id 取。
         let mut response = db
-            .query("SELECT * OMIT id FROM type::thing('rvm_check_element', '7_2');")
+            .query("SELECT * OMIT id FROM type::record('rvm_check_element', '7_2');")
             .await
             .unwrap();
         let by_id: Vec<Value> = response.take(0).unwrap();

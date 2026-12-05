@@ -1,3 +1,4 @@
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use crate::consts::*;
 use crate::data_interface::db_model::{TUBI_CONNECT_TOL, TUBI_TOL};
 use crate::data_interface::interface::PdmsDataInterface;
@@ -134,7 +135,7 @@ pub fn init_chrome_tracing() -> anyhow::Result<()> {
 mod staged_write_routing_tests {
     use super::{TubiInvalidReason, TubiRelationSpec, render_tubi_branch_replace, tubi_spec_from};
     use crate::data_interface::statement_check;
-    use aios_core::RefnoEnum;
+    use aios_core::{IndexedResultsSerdeExt, RefnoEnum};
     use aios_core::prim_geo::{PdmsTubing, TubiSize};
     use bevy_transform::components::Transform;
     use glam::Vec3;
@@ -252,14 +253,14 @@ mod staged_write_routing_tests {
             .expect("persistent query");
         assert_eq!(
             staged
-                .take::<Vec<surrealdb::sql::Thing>>(0)
+                .take::<Vec<surrealdb::types::RecordId>>(0)
                 .expect("staged ids")
                 .len(),
             1
         );
         assert!(
             before
-                .take::<Vec<surrealdb::sql::Thing>>(0)
+                .take::<Vec<surrealdb::types::RecordId>>(0)
                 .expect("persistent ids")
                 .is_empty()
         );
@@ -276,7 +277,7 @@ mod staged_write_routing_tests {
             .expect("persistent query");
         assert_eq!(
             after
-                .take::<Vec<surrealdb::sql::Thing>>(0)
+                .take::<Vec<surrealdb::types::RecordId>>(0)
                 .expect("persistent ids")
                 .len(),
             1
@@ -313,7 +314,7 @@ mod staged_write_routing_tests {
     async fn branch_tubi_replace_removes_stale_indices_and_persists_content() {
         #[derive(Debug, serde::Deserialize)]
         struct Row {
-            arrive: surrealdb::sql::Thing,
+            arrive: surrealdb::types::RecordId,
             trans_exists: bool,
             aabb_exists: bool,
         }
@@ -362,9 +363,13 @@ mod staged_write_routing_tests {
             .expect("inspect replacement")
             .check()
             .expect("inspect query");
-        let rows = response.take::<Vec<Row>>(0).expect("decode rows");
+        let rows = response.take_serde::<Vec<Row>>(0).expect("decode rows");
         assert_eq!(rows.len(), 1, "old high index must be removed: {rows:?}");
-        assert_eq!(rows[0].arrive.to_string(), "pe:1_6", "{rows:?}");
+        assert_eq!(
+            aios_core::rs_surreal::record_id_to_sql(&rows[0].arrive),
+            "pe:1_6",
+            "{rows:?}"
+        );
         assert!(rows[0].trans_exists, "{rows:?}");
         assert!(rows[0].aabb_exists, "{rows:?}");
     }
@@ -418,9 +423,12 @@ mod staged_write_routing_tests {
             .check()
             .expect("inspect query");
         let rows = response
-            .take::<Vec<surrealdb::sql::Thing>>(0)
+            .take::<Vec<surrealdb::types::RecordId>>(0)
             .expect("decode rows");
-        let mut rows = rows.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let mut rows = rows
+            .iter()
+            .map(aios_core::rs_surreal::record_id_to_sql)
+            .collect::<Vec<_>>();
         rows.sort();
         assert_eq!(
             rows,

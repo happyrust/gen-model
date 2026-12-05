@@ -2,12 +2,13 @@
 //!
 //! A resident receipt shadows RocksDB for the whole root. Durable reads are
 //! returned directly and never hydrate kv-mem.
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::HashMap;
 use std::sync::{Mutex as StdMutex, OnceLock};
 
 use aios_core::{GeomInstQuery, ModelHashInst, RefU64, RefnoEnum};
 use serde::{Deserialize, Serialize};
-use surrealdb::sql::Thing;
+use surrealdb::types::RecordId as Thing;
 use surrealdb::{Surreal, engine::any::Any};
 use tokio::sync::Mutex;
 
@@ -328,7 +329,7 @@ async fn read_durable_page(
     flat: bool,
     with_anc: bool,
 ) -> anyhow::Result<DurablePage> {
-    let literal = cursor.map(Thing::to_string);
+    let literal = cursor.map(aios_core::rs_surreal::record_id_to_sql);
     let sql = durable_page_sql_with(
         table,
         root.refno().0,
@@ -339,7 +340,7 @@ async fn read_durable_page(
         with_anc,
     );
     let mut response = db.query(sql).await?.check()?;
-    let wire: Vec<DurablePageRow> = response.take(0)?;
+    let wire: Vec<DurablePageRow> = response.take_serde(0)?;
     ensure_page_is_past_cursor(table, root, cursor, wire.first().map(|row| &row.rid))?;
     let next = if wire.len() < limit {
         None
@@ -372,8 +373,10 @@ fn ensure_page_is_past_cursor(
     if let (Some(cursor), Some(first)) = (cursor, first) {
         anyhow::ensure!(
             first > cursor,
-            "durable {} page of {root} did not move past its cursor {cursor}: the first row is {first}",
-            table.name()
+            "durable {} page of {root} did not move past its cursor {}: the first row is {}",
+            table.name(),
+            aios_core::rs_surreal::record_id_to_sql(cursor),
+            aios_core::rs_surreal::record_id_to_sql(first),
         );
     }
     Ok(())
@@ -718,7 +721,7 @@ pub(crate) async fn durable_renderable_count(
         .check()?;
     let mut total = 0usize;
     for index in 0..2 {
-        let rows: Vec<CountRow> = response.take(index)?;
+        let rows: Vec<CountRow> = response.take_serde(index)?;
         total += rows
             .into_iter()
             .map(|row| usize::try_from(row.n).unwrap_or(0))
@@ -993,7 +996,7 @@ pub(crate) async fn durable_tube_rows_of_branches(
     let mut response = db.query(durable_tube_rows_sql(branches)).await?.check()?;
     let mut rows = Vec::new();
     for index in 0..branches.len() {
-        rows.extend(response.take::<Vec<DurableTubeRow>>(index)?);
+        rows.extend(response.take_serde::<Vec<DurableTubeRow>>(index)?);
     }
     Ok(rows)
 }
@@ -1413,10 +1416,10 @@ mod tests {
                     .unwrap()
                     .check()
                     .unwrap();
-                let plan: surrealdb::Value = response.take(0).unwrap();
-                let plan = plan.to_string();
+                let plan: surrealdb::types::Value = response.take(0).unwrap();
+                let plan = <surrealdb::types::Value as surrealdb::types::ToSql>::to_sql(&plan);
                 assert!(
-                    !plan.contains("Iterate Table") && plan.contains(&index),
+                    !plan.contains("TableScan") && plan.contains(&index),
                     "{read} must be planned through {index}, plan: {plan}"
                 );
             }
@@ -1432,11 +1435,12 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        let plan: surrealdb::Value = response.take(0).unwrap();
+        let plan: surrealdb::types::Value = response.take(0).unwrap();
+        let plan_text = <surrealdb::types::Value as surrealdb::types::ToSql>::to_sql(&plan);
         assert!(
-            plan.to_string().contains("Iterate Table"),
+            plan_text.contains("TableScan"),
             "the OR shape no longer falls back to a table scan on this engine—\
-             the split is then only a style choice, update this note: {plan}"
+             the split is then only a style choice, update this note: {plan_text}"
         );
     }
 
@@ -1512,17 +1516,17 @@ mod tests {
     #[test]
     fn a_page_must_start_after_its_cursor() {
         use super::DurableTable::{InstRelate, TubiRelate};
-        use surrealdb::sql::{Id, Thing, Value};
+        use surrealdb::types::{Array, Number, RecordId as Thing, RecordIdKey as Id, Value};
         let root: aios_core::RefnoEnum = "24384_26606".into();
-        let inst = |key: &str| Thing::from(("inst_relate", key));
+        let inst = |key: &str| Thing::new("inst_relate", key);
         let tube = |branch: &str, slot: i64| {
-            Thing::from((
+            Thing::new(
                 "tubi_relate",
-                Id::from(vec![
-                    Value::from(Thing::from(("pe", branch))),
-                    Value::from(slot),
-                ]),
-            ))
+                Id::Array(Array::from(vec![
+                    Value::RecordId(Thing::new("pe", branch)),
+                    Value::Number(Number::Int(slot)),
+                ])),
+            )
         };
         let check = |table, cursor: &Thing, first: &Thing| {
             super::ensure_page_is_past_cursor(table, root, Some(cursor), Some(first))
@@ -1544,10 +1548,10 @@ mod tests {
         // 拿分支拼出来的 `tubi_relate:<分支>` 是字符串键，排在所有 `[分支, 槽位]` 前面：库端等于没滤，
         // 回来的第一行（头一条管身）反而在「上一页最后一行」之前——这里拦下的就是这种。
         assert_eq!(
-            tube("24384_7", 3).to_string(),
+            aios_core::rs_surreal::record_id_to_sql(&tube("24384_7", 3)),
             "tubi_relate:[pe:24384_7, 3]"
         );
-        assert!(Thing::from(("tubi_relate", "24384_7")) < tube("24384_1", 0));
+        assert!(Thing::new("tubi_relate", "24384_7") < tube("24384_1", 0));
         assert!(check(TubiRelate, &tube("24384_7", 3), &tube("24384_1", 0)).is_err());
 
         // 第一页没有游标、空页没有第一行：都不拦。
@@ -1656,10 +1660,10 @@ mod tests {
                         .unwrap()
                         .check()
                         .unwrap();
-                    let plan: surrealdb::Value = response.take(0).unwrap();
-                    let plan = plan.to_string();
+                    let plan: surrealdb::types::Value = response.take(0).unwrap();
+                    let plan = <surrealdb::types::Value as surrealdb::types::ToSql>::to_sql(&plan);
                     assert!(
-                        !plan.contains("Iterate Table") && plan.contains(index),
+                        !plan.contains("TableScan") && plan.contains(index),
                         "{read} must be planned through {index}, plan: {plan}"
                     );
                 }
@@ -1793,12 +1797,12 @@ mod tests {
           CREATE trans:world SET d={{translation:[0,0,0],rotation:[0,0,0,1],scale:[1,1,1]}};
           FOR $i IN 0..7 {{
             LET $k = 'c' + <string> $i;
-            CREATE type::thing('inst_relate', $k) SET in = type::thing('pe', '24384_8' + <string> $i),
+            CREATE type::record('inst_relate', $k) SET in = type::record('pe', '24384_8' + <string> $i),
               anc = [{packed}], aabb = aabb:box, world_trans = trans:world, generic = 'BOX', booled_id = $k;
           }};
           -- 只有 `in = 根` 那一路读得到的三行：排在子树行的前面（a0）、中间（c3x）、后面（z9）
           FOR $k IN ['a0', 'c3x', 'z9'] {{
-            CREATE type::thing('inst_relate', $k) SET in = {owner},
+            CREATE type::record('inst_relate', $k) SET in = {owner},
               anc = [1], aabb = aabb:box, world_trans = trans:world, generic = 'EQUI', booled_id = $k;
           }};
           -- 两路都命中
@@ -1808,13 +1812,13 @@ mod tests {
           CREATE inst_relate:c4x SET in = pe:⟨24384_999⟩, anc = [1],
             aabb = aabb:box, world_trans = trans:world, generic = 'BOX', booled_id = 'c4x';
           FOR $s IN 0..12 {{
-            CREATE type::thing('tubi_relate', [pe:⟨24384_71⟩, $s]) SET in = pe:⟨24384_71⟩,
-              out = type::thing('inst_geo', 't71_' + <string> $s), anc = [{packed}],
+            CREATE type::record('tubi_relate', [pe:⟨24384_71⟩, $s]) SET in = pe:⟨24384_71⟩,
+              out = type::record('inst_geo', 't71_' + <string> $s), anc = [{packed}],
               aabb = aabb:box, world_trans = trans:world, leave = pe:⟨24384_1⟩, arrive = pe:⟨24384_2⟩;
           }};
           FOR $s IN 0..3 {{
-            CREATE type::thing('tubi_relate', [pe:⟨24384_72⟩, $s]) SET in = pe:⟨24384_72⟩,
-              out = type::thing('inst_geo', 't72_' + <string> $s), anc = [{packed}],
+            CREATE type::record('tubi_relate', [pe:⟨24384_72⟩, $s]) SET in = pe:⟨24384_72⟩,
+              out = type::record('inst_geo', 't72_' + <string> $s), anc = [{packed}],
               aabb = aabb:box, world_trans = trans:world, leave = pe:⟨24384_1⟩, arrive = pe:⟨24384_2⟩;
           }};
           CREATE tubi_relate:[{owner}, 0] SET in = {owner}, out = inst_geo:t_own, anc = [1],
@@ -1986,10 +1990,10 @@ mod tests {
           -- A、B 名下各三条构件行，祖先链是「自身 → 根 → 节点」
           FOR $i IN 0..3 {{
             LET $ka = 'a' + <string> $i;
-            CREATE type::thing('inst_relate', $ka) SET in = type::thing('pe', '24384_9110' + <string> $i),
+            CREATE type::record('inst_relate', $ka) SET in = type::record('pe', '24384_9110' + <string> $i),
               anc = [7, {a}, {n}], aabb = aabb:box, world_trans = trans:world, generic = 'BOX', booled_id = $ka;
             LET $kb = 'b' + <string> $i;
-            CREATE type::thing('inst_relate', $kb) SET in = type::thing('pe', '24384_9210' + <string> $i),
+            CREATE type::record('inst_relate', $kb) SET in = type::record('pe', '24384_9210' + <string> $i),
               anc = [8, {b}, {n}], aabb = aabb:box, world_trans = trans:world, generic = 'BOX', booled_id = $kb;
           }};
           -- A 自己的几何：`anc` 里没有 A，只有 `in` 说得出它是 A 的
@@ -2000,16 +2004,16 @@ mod tests {
             aabb = aabb:box, world_trans = trans:world, generic = 'ZONE', booled_id = 'n_own';
           -- 管身：A 名下两段、B 名下三段、C 名下两段
           FOR $s IN 0..2 {{
-            CREATE type::thing('tubi_relate', [pe:⟨24384_911⟩, $s]) SET in = pe:⟨24384_911⟩,
-              out = type::thing('inst_geo', 'ta_' + <string> $s), anc = [9, {a}, {n}],
+            CREATE type::record('tubi_relate', [pe:⟨24384_911⟩, $s]) SET in = pe:⟨24384_911⟩,
+              out = type::record('inst_geo', 'ta_' + <string> $s), anc = [9, {a}, {n}],
               aabb = aabb:box, world_trans = trans:world, leave = pe:⟨24384_1⟩, arrive = pe:⟨24384_2⟩;
-            CREATE type::thing('tubi_relate', [pe:⟨24384_931⟩, $s]) SET in = pe:⟨24384_931⟩,
-              out = type::thing('inst_geo', 'tc_' + <string> $s), anc = [9, {c}, {n}],
+            CREATE type::record('tubi_relate', [pe:⟨24384_931⟩, $s]) SET in = pe:⟨24384_931⟩,
+              out = type::record('inst_geo', 'tc_' + <string> $s), anc = [9, {c}, {n}],
               aabb = aabb:box, world_trans = trans:world, leave = pe:⟨24384_1⟩, arrive = pe:⟨24384_2⟩;
           }};
           FOR $s IN 0..3 {{
-            CREATE type::thing('tubi_relate', [pe:⟨24384_921⟩, $s]) SET in = pe:⟨24384_921⟩,
-              out = type::thing('inst_geo', 'tb_' + <string> $s), anc = [9, {b}, {n}],
+            CREATE type::record('tubi_relate', [pe:⟨24384_921⟩, $s]) SET in = pe:⟨24384_921⟩,
+              out = type::record('inst_geo', 'tb_' + <string> $s), anc = [9, {b}, {n}],
               aabb = aabb:box, world_trans = trans:world, leave = pe:⟨24384_1⟩, arrive = pe:⟨24384_2⟩;
           }};
         "#
@@ -2334,10 +2338,10 @@ mod tests {
                 .to_string()
                 + " EXPLAIN FULL;";
             let mut response = db.query(explain).await.unwrap().check().unwrap();
-            let plan: surrealdb::Value = response.take(0).unwrap();
-            let plan = plan.to_string();
+            let plan: surrealdb::types::Value = response.take(0).unwrap();
+            let plan = <surrealdb::types::Value as surrealdb::types::ToSql>::to_sql(&plan);
             assert!(
-                !plan.contains("Iterate Table") && plan.contains("idx_tubi_relate_in"),
+                !plan.contains("TableScan") && plan.contains("idx_tubi_relate_in"),
                 "{statement} must be planned through idx_tubi_relate_in, plan: {plan}"
             );
         }

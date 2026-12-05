@@ -15,6 +15,7 @@
 //! 或关系里有解析不了的记录号 → `failed`。两种情况清单照给，每间房的 `member_count` 是 `null`，
 //! 原因写在 `member_counts.reason`——原因是固定的话，不带库的报错原文（里面可能有地址），原文只进日志。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -153,7 +154,7 @@ async fn fetch_member_rows(rooms: &[RoomPanels]) -> anyhow::Result<FetchedRows> 
     for chunk in keys.chunks(PANELS_PER_STATEMENT) {
         let sql = panel_member_rows_sql(chunk, true);
         let mut response = aios_core::SUL_DB.query(sql).await?.check()?;
-        let raw: Vec<RawMemberRow> = response.take(0)?;
+        let raw: Vec<RawMemberRow> = response.take_serde(0)?;
         for row in raw {
             match member_row(row) {
                 Some(row) => fetched.rows.push(row),

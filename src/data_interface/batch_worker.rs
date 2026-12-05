@@ -7392,7 +7392,7 @@ mod tests {
             .next()
             .expect("production half");
         assert!(
-            !production.contains("type::thing('gen_root'") && !production.contains("gen_root:"),
+            !production.contains("type::record('gen_root'") && !production.contains("gen_root:"),
             "任务执行体不许再写逐根凭证行（ADR-079）"
         );
     }

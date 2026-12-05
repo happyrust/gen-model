@@ -6,6 +6,7 @@
 //! 每根只存一个盒；之后每 [`REFRESH_EVERY`] 重读一遍，盖住启动后重新生成、又被逐出投影的根。
 //! 有投影回执的根仍以投影为准（`spatial_branches::assemble`）。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::HashMap;
 use std::sync::{Arc, Once, PoisonError, RwLock};
 use std::time::Duration;
@@ -80,7 +81,7 @@ const TUBE_BOXES_SQL: &str = "SELECT record::id(in) AS container, aabb.d AS worl
 
 pub async fn read_from(db: &Surreal<Any>) -> anyhow::Result<HashMap<RefU64, Aabb>> {
     let mut response = db.query(TUBE_BOXES_SQL).await?.check()?;
-    let rows: Vec<TubeBoxRow> = response.take(0)?;
+    let rows: Vec<TubeBoxRow> = response.take_serde(0)?;
     Ok(fold(rows))
 }
 

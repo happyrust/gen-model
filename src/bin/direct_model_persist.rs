@@ -625,9 +625,9 @@ mod tests {
         // 先摆一行上一轮的 `inst_relate`：渲染出来的那一段自带「先删后插」，不删的话
         // `INSERT IGNORE` 会撞上同 id 直接跳过，新几何一个字都写不进去。
         let seed = format!(
-            "CREATE type::thing('pe','1_2') SET noun='BOX';\n\
-             CREATE type::thing('inst_info','old_1_2');\n\
-             CREATE type::thing('inst_relate','1_2') SET in=type::thing('pe','1_2'),out=type::thing('inst_info','old_1_2');\n\
+            "CREATE type::record('pe','1_2') SET noun='BOX';\n\
+             CREATE type::record('inst_info','old_1_2');\n\
+             CREATE type::record('inst_relate','1_2') SET in=type::record('pe','1_2'),out=type::record('inst_info','old_1_2');\n\
              {shared_sql}"
         );
         db.query(seed).await.unwrap().check().unwrap();
@@ -640,7 +640,7 @@ mod tests {
                FROM out->geo_relate \
                WHERE visible && out.meshed && (transform ?? trans.d) != NONE && geo_type='Pos') \
             } AS insts \
-            FROM type::thing('inst_relate','1_2')";
+            FROM type::record('inst_relate','1_2')";
         let mut response = db.query(query).await.unwrap().check().unwrap();
         let rows = response.take::<Vec<Value>>(0).unwrap();
         assert_eq!(rows.len(), 1, "{rows:?}");
@@ -662,8 +662,8 @@ mod tests {
             .await
             .unwrap();
         db.query(format!(
-            "CREATE type::thing('pe','1_3') SET noun='EXTR';\n\
-             CREATE type::thing('inst_relate','1_3') SET in=type::thing('pe','1_3'), \
+            "CREATE type::record('pe','1_3') SET noun='EXTR';\n\
+             CREATE type::record('inst_relate','1_3') SET in=type::record('pe','1_3'), \
              booled_id='{mesh_id}', booled=true, anc=[4294967299,4294967297], \
              direct_model={{source:'e3d-model',format:'baked-v2',mesh_id:'{mesh_id}'}};"
         ))
@@ -678,7 +678,7 @@ mod tests {
                FROM out->geo_relate \
                WHERE visible && out.meshed && (transform ?? trans.d) != NONE && geo_type='Pos') \
             } AS insts \
-            FROM type::thing('inst_relate','1_3')";
+            FROM type::record('inst_relate','1_3')";
         let mut response = db.query(query).await.unwrap().check().unwrap();
         let rows = response.take::<Vec<Value>>(0).unwrap();
         assert_eq!(rows.len(), 1, "{rows:?}");

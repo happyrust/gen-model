@@ -18,6 +18,7 @@
 
 #![cfg(test)]
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::{BTreeMap, HashMap};
 
 use crate::data_interface::ele_data::EleData;
@@ -925,7 +926,7 @@ async fn the_rollback_takes_every_face_back_to_s_and_leaves_the_older_rows_alone
         ))
         .await
         .expect("watermark transport");
-    let marks: Option<Marks> = response.take(0).expect("watermark row");
+    let marks: Option<Marks> = response.take_serde(0).expect("watermark row");
     let marks = marks.expect("watermark row exists");
     assert_eq!(
         (marks.applied_sesno, marks.model_sesno),
@@ -1422,8 +1423,8 @@ async fn terminal_production_batches_replay_statistics_before_watermark() {
     struct Count {
         n: i64,
     }
-    let pe: Vec<Count> = response.take(0).unwrap();
-    let stats: Vec<Count> = response.take(1).unwrap();
+    let pe: Vec<Count> = response.take_serde(0).unwrap();
+    let stats: Vec<Count> = response.take_serde(1).unwrap();
     assert!(pe[0].n > 0);
     assert_eq!(
         stats.first().map_or(0, |count| count.n),
@@ -1584,7 +1585,7 @@ async fn watermark_pair(db: &Surreal<Any>) -> Option<WatermarkPair> {
         ))
         .await
         .expect("watermark transport");
-    response.take(0).expect("watermark row")
+    response.take_serde(0).expect("watermark row")
 }
 
 /// 一次成功与「崩溃 → 回退 → 重跑」之后的终态对拍：数据面逐表相等（`spatial_epoch` 是回退
@@ -1815,7 +1816,7 @@ async fn a_model_only_task_killed_in_a_model_block_rolls_back_to_the_model_water
             if table == "spatial_epoch" || data_only.contains_key(table) {
                 continue;
             }
-            // 空表的序列化形态是 `surrealdb::Value::Array([])`。
+            // 空表的序列化形态是 `surrealdb::types::Value::Array([])`。
             assert!(
                 rows == "[]" || rows == "{\"Array\":[]}",
                 "{context}: 回退之后 {table} 必须清空: {rows}"

@@ -11,6 +11,7 @@
 //! 查不到的键**不静默丢**（宪法 III）：记进 [`UdaKeyMap::take_misses`]，由调用方写进
 //! 回执 `warnings`；那一个 UDA 值不写，元素的其它属性照常落库。legacy 路径是直接丢。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 
@@ -105,7 +106,7 @@ impl UdaKeyMap {
             .await
             .map_err(|e| anyhow::anyhow!("读取 UDA 定义表失败: {e}"))?;
         let rows: Vec<UdaDefinitionRow> = response
-            .take(0)
+            .take_serde(0)
             .map_err(|e| anyhow::anyhow!("解码 UDA 定义表失败: {e}"))?;
         Ok(Self::from_rows(rows))
     }

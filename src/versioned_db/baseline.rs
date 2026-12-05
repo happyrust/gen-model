@@ -16,6 +16,7 @@
 //! * WORL 作为普通元素写全三样行（legacy 不写它的 `pe` 行），计数口径见
 //!   [`BaselineStats::elements`]。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use aios_core::RefU64;
 
 use crate::data_interface::e3d_collector::BaselineChunk;
@@ -159,7 +160,7 @@ mod tests {
         struct Count {
             n: i64,
         }
-        let pe: Vec<Count> = result.take(0).unwrap();
+        let pe: Vec<Count> = result.take_serde(0).unwrap();
         assert_eq!(pe[0].n, 3);
         assert_eq!(
             result.take::<Option<i64>>(1).unwrap(),

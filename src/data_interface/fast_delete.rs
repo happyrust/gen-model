@@ -1,10 +1,11 @@
 //! Fast, Ref0-range based removal of one DBNUM's persisted data.
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::time::Instant;
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
-use surrealdb::sql::Thing;
+use surrealdb::types::RecordId as Thing;
 use surrealdb::{Surreal, engine::any::Any};
 
 use aios_core::SUL_DB;
@@ -31,7 +32,7 @@ const RANGE_TABLES: &[&str] = &[
     "ref_rev",
     "geo_relate",
     // 几何行的另外三张表（2026-09-07）：record id 与 `inst_relate` 同为 `<ref0>_<ref1>`
-    // （`model_db_adapter::collect_record`：`type::thing('aabb', id)` / `trans` / `inst_info`），
+    // （`model_db_adapter::collect_record`：`type::record('aabb', id)` / `trans` / `inst_info`），
     // 此前不在清单里，清库后留成孤儿——旧发布路每根先删后插把它们顺手盖掉，看不出来。
     // 空库初始化改走 `WriteMode::Initial`（只插不删）之后，「`inst_relate` / `tubi_relate`
     // 为空」这枚证据必须真的意味着没有任何几何行，否则 `INSERT IGNORE` 让旧盒 / 旧变换赢。
@@ -201,17 +202,15 @@ fn collect_ref0s(prefix_rows: Vec<Ref0Row>) -> anyhow::Result<(usize, Vec<String
 }
 
 fn pe_key(id: &Thing) -> anyhow::Result<String> {
-    let rendered = id.to_string();
-    let key = rendered
-        .strip_prefix("pe:")
-        .filter(|key| {
-            !key.is_empty()
-                && key
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || byte == b'_')
-        })
-        .with_context(|| format!("unexpected PE record id: {rendered}"))?;
-    Ok(key.to_owned())
+    let key = aios_core::rs_surreal::record_id_key_to_raw(&id.key);
+    anyhow::ensure!(
+        id.table.as_str() == "pe"
+            && !key.is_empty()
+            && key.bytes().all(|byte| byte.is_ascii_digit() || byte == b'_'),
+        "unexpected PE record id: {}",
+        aios_core::rs_surreal::record_id_to_sql(id)
+    );
+    Ok(key)
 }
 
 async fn inspect_prune_rows(
@@ -234,7 +233,7 @@ async fn inspect_prune_rows(
         .check()
         .context("inspect rows above watermark statement")?;
     let state = response
-        .take::<Option<WatermarkRow>>(0)
+        .take_serde::<Option<WatermarkRow>>(0)
         .context("decode dbnum watermark")?
         .with_context(|| format!("dbnum {dbnum} has no registered watermark"))?;
     let applied = state.applied_sesno.unwrap_or_default();
@@ -244,7 +243,7 @@ async fn inspect_prune_rows(
         );
     }
     let rows = response
-        .take::<Vec<PrunePeRow>>(1)
+        .take_serde::<Vec<PrunePeRow>>(1)
         .context("decode rows above watermark")?;
     Ok((state, rows))
 }
@@ -1186,7 +1185,7 @@ async fn assert_parse_face_gone(
         .check()
         .context("核对目录库清库失败")?;
     let remaining = verify
-        .take::<Vec<CountRow>>(0)
+        .take_serde::<Vec<CountRow>>(0)
         .context("解码目录库 PE 残留")?
         .first()
         .map(|row| row.count)
@@ -1197,7 +1196,7 @@ async fn assert_parse_face_gone(
     let mut edges = 0usize;
     for (offset, ref0) in ref0s.iter().enumerate() {
         edges += verify
-            .take::<Vec<CountRow>>(offset + 1)
+            .take_serde::<Vec<CountRow>>(offset + 1)
             .with_context(|| format!("解码目录库 {dbnum} 的 pe_owner 残留 {ref0}"))?
             .first()
             .map(|row| row.count)
@@ -1517,7 +1516,7 @@ pub(crate) async fn verify_model_face_gone_on(
         .context("verify model face wipe statement")?;
     for (index, scope) in checks.iter().enumerate() {
         let remaining = verify
-            .take::<Vec<CountRow>>(index)
+            .take_serde::<Vec<CountRow>>(index)
             .with_context(|| format!("decode model face residue of {scope}"))?
             .first()
             .map(|row| row.count)
@@ -1611,10 +1610,10 @@ pub(crate) async fn collect_dbnum_ref0s_on(
         .check()
         .context("inspect dbnum rows for fast delete statement")?;
     let prefix_rows = response
-        .take::<Vec<Ref0Row>>(0)
+        .take_serde::<Vec<Ref0Row>>(0)
         .context("decode Ref0 groups")?;
     let noun_rows = response
-        .take::<Vec<NounRow>>(1)
+        .take_serde::<Vec<NounRow>>(1)
         .context("decode noun groups")?;
     // Ref0 取自本库 PE 行的 id 前缀。不能把 dbnum 数值直接拼进 record range：一个库每个
     // extent 一个 `word0`，例如 dbnum=7333 的 Ref0 是 23717/31909（「RefNo 库归属」）。
@@ -1659,7 +1658,7 @@ pub(crate) async fn model_face_residue_ref0s_on(
     let mut by_ref0 = std::collections::BTreeMap::<String, usize>::new();
     for (index, table) in TABLES.into_iter().enumerate() {
         let rows = response
-            .take::<Vec<Ref0Row>>(index)
+            .take_serde::<Vec<Ref0Row>>(index)
             .with_context(|| format!("decode {table} residue Ref0 groups"))?;
         for row in rows {
             let ref0 = residue_ref0(&row.prefix).with_context(|| {
@@ -1700,7 +1699,7 @@ pub(crate) async fn model_face_residue_rows_on(
             .check()
             .with_context(|| format!("count {table} statement for dbnum {dbnum}"))?;
         total += response
-            .take::<Vec<CountRow>>(0)
+            .take_serde::<Vec<CountRow>>(0)
             .context("decode model-face row count")?
             .first()
             .map(|row| row.count)
@@ -1876,7 +1875,7 @@ pub(crate) async fn wipe_dbnum_rows_on(
         .check()
         .context("verify fast delete statement")?;
     let remaining = verify
-        .take::<Vec<CountRow>>(0)
+        .take_serde::<Vec<CountRow>>(0)
         .context("decode fast delete verification")?
         .first()
         .map(|row| row.count)
@@ -1887,7 +1886,7 @@ pub(crate) async fn wipe_dbnum_rows_on(
     let mut remaining_owner_edges = 0usize;
     for (offset, ref0) in ref0s.iter().enumerate() {
         remaining_owner_edges += verify
-            .take::<Vec<CountRow>>(offset + 1)
+            .take_serde::<Vec<CountRow>>(offset + 1)
             .with_context(|| format!("decode pe_owner residue for Ref0 {ref0}"))?
             .first()
             .map(|row| row.count)
@@ -2921,7 +2920,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        let mark: Option<Mark> = response.take(0).unwrap();
+        let mark: Option<Mark> = response.take_serde(0).unwrap();
         let mark = mark.expect("水位行还在");
         assert_eq!(mark.model_sesno, 0, "模型水位归零");
         assert_eq!(mark.state_revision, 3, "state_revision 加一");
@@ -2934,7 +2933,7 @@ mod tests {
             (5, "共享盒"),
         ] {
             let count = response
-                .take::<Vec<CountRow>>(index)
+                .take_serde::<Vec<CountRow>>(index)
                 .unwrap()
                 .first()
                 .map(|row| row.count)
@@ -3521,7 +3520,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap()
-            .take::<Vec<CountRow>>(0)
+            .take_serde::<Vec<CountRow>>(0)
             .unwrap()
             .first()
             .map(|row| row.count)
@@ -3944,7 +3943,7 @@ mod tests {
             .unwrap();
         for index in 0..7 {
             let count = response
-                .take::<Vec<CountRow>>(index)
+                .take_serde::<Vec<CountRow>>(index)
                 .unwrap()
                 .first()
                 .map(|row| row.count)
@@ -3961,7 +3960,7 @@ mod tests {
             (13, "未点名的目录 pe"),
         ] {
             let count = response
-                .take::<Vec<CountRow>>(index)
+                .take_serde::<Vec<CountRow>>(index)
                 .unwrap()
                 .first()
                 .map(|row| row.count)
@@ -3969,7 +3968,7 @@ mod tests {
             assert!(count >= 1, "{label} 不该被共享清理删掉，剩下 {count}");
         }
         let owners = response
-            .take::<Vec<CountRow>>(14)
+            .take_serde::<Vec<CountRow>>(14)
             .unwrap()
             .first()
             .map(|row| row.count)

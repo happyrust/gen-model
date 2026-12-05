@@ -43,6 +43,7 @@
 //! `model-input-cache` 之类）。唯一跟着键走进子目录的是显示用粗网格 `lod1-v1/{键}.mesh` 及其
 //! `.none` 标记（ADR-096）：它借 L0 的名字，L0 没了它就是孤儿，随 L0 一并摘掉。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -270,7 +271,7 @@ async fn collect_durable_mesh_ids(
     sql: &str,
 ) -> anyhow::Result<BTreeSet<String>> {
     let mut response = db.query(sql).await?.check()?;
-    let insts: Vec<DurableInstMeshRow> = response.take(0)?;
+    let insts: Vec<DurableInstMeshRow> = response.take_serde(0)?;
     let mut ids = BTreeSet::new();
     for row in insts {
         // `booled_id` 与 `insts_flat` 在烘焙行上说的是同一件事，但脏行可能只对得上一个

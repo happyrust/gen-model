@@ -16,6 +16,7 @@
 //! 启动补齐（FR-033）也在这里：库内清理提交之后、成功收尾之前进程没了（或那一次没成），库里的房间数据是残的，
 //! 下一次启动接着把它做完（[`complete_at_startup`]）。启动只多这一个分支。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, PoisonError, RwLock};
@@ -884,7 +885,7 @@ pub(crate) async fn write_receipt_on(
 async fn read_receipt_text_on(db: &Surreal<Any>) -> anyhow::Result<Option<String>> {
     let mut response = db
         .query(format!(
-            "SELECT VALUE (IF type::is::string({RECEIPT_FIELD}) THEN {RECEIPT_FIELD} ELSE NONE END) FROM room_build:main;"
+            "SELECT VALUE (IF type::is_string({RECEIPT_FIELD}) THEN {RECEIPT_FIELD} ELSE NONE END) FROM room_build:main;"
         ))
         .await?
         .check()?;
@@ -2108,7 +2109,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap()
-            .take(0)
+            .take_serde(0)
             .unwrap();
         assert_eq!(stamps.len(), 1, "仍是同一行");
         assert_eq!(

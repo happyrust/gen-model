@@ -1,3 +1,4 @@
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use crate::data_interface::dbnum_state::escape_surql_str;
 use crate::data_interface::increment_pipeline::wrap_in_transaction;
 use crate::fast_model::room_predicate::{
@@ -107,7 +108,7 @@ async fn usable_aabb_pointer_count() -> anyhow::Result<usize> {
     let mut response = SUL_DB
         .query(
             "SELECT count() FROM inst_relate \
-             WHERE !type::is::array(record::id(id)) AND in.deleted != true \
+             WHERE !type::is_array(record::id(id)) AND in.deleted != true \
              AND world_trans.d != none AND aabb.d != none GROUP ALL;",
         )
         .await
@@ -115,7 +116,7 @@ async fn usable_aabb_pointer_count() -> anyhow::Result<usize> {
         .check()
         .map_err(|error| anyhow::anyhow!("查询可用包围盒指针数语句失败: {error}"))?;
     Ok(response
-        .take::<Vec<Row>>(0)
+        .take_serde::<Vec<Row>>(0)
         .map_err(|error| anyhow::anyhow!("解析可用包围盒指针数失败: {error}"))?
         .first()
         .map(|row| row.count)
@@ -816,7 +817,7 @@ async fn query_baked_geom_pts(
         .check()
         .map_err(|error| anyhow::anyhow!("烘焙件语句失败: {error}"))?;
     let baked: Vec<BakedRow> = response
-        .take(0)
+        .take_serde(0)
         .map_err(|error| anyhow::anyhow!("解析烘焙件失败: {error}"))?;
     let mut rows = Vec::with_capacity(baked.len());
     for row in baked {
@@ -1586,7 +1587,7 @@ impl ElementRoomHistory {
             .check()
             .map_err(|error| anyhow::anyhow!("查询构件现存房间归属语句失败: {error}"))?;
         for row in response
-            .take::<Vec<EdgeRow>>(0)
+            .take_serde::<Vec<EdgeRow>>(0)
             .map_err(|error| anyhow::anyhow!("解析构件现存房间归属失败: {error}"))?
         {
             history
@@ -4511,7 +4512,7 @@ mod tests {
         use crate::data_interface::staging::ResourceThresholds;
         use crate::data_interface::staging::lifecycle::create_window_on;
         use surrealdb::engine::any::connect;
-        use surrealdb::sql::Thing;
+        use surrealdb::types::RecordId;
 
         let instance = connect("mem://").await.expect("mem boots");
         let window = create_window_on(&instance, 9199, 61, 61, ResourceThresholds::default())
@@ -4544,7 +4545,7 @@ mod tests {
             1,
         );
         assert_ne!(injected, sql, "故障点必须插在两张表之间");
-        surrealdb::sql::parse(&injected).expect("故障脚本必须先完整解析，不能靠语法错误假回滚");
+        surrealdb_expr::parser::parse(&injected).expect("故障脚本必须先完整解析，不能靠语法错误假回滚");
 
         let failed = window
             .scope(async {
@@ -4570,10 +4571,10 @@ mod tests {
                 .check()
                 .expect("inspect statement");
             let mut ids = response
-                .take::<Vec<Thing>>(0)
+                .take::<Vec<surrealdb::types::RecordId>>(0)
                 .expect("edge ids")
                 .into_iter()
-                .map(|thing| thing.to_string())
+                .map(|thing| aios_core::rs_surreal::record_id_to_sql(&thing))
                 .collect::<Vec<_>>();
             ids.sort();
             ids

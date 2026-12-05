@@ -697,9 +697,9 @@ mod tests {
         let mut response = db
             .query(
                 "RETURN array::map(fn::room_panels_of([pe:⟨7_301⟩, pe:⟨7_302⟩]),
-                    |$p| type::thing('inst_relate', record::id($p)).aabb_d.mins[2]);
+                    |$p| type::record('inst_relate', record::id($p)).aabb_d.mins[2]);
                  RETURN array::map(fn::room_panels_of([pe:⟨7_301⟩, pe:⟨7_302⟩]),
-                    |$p| type::thing('inst_relate', record::id($p)).aabb_d.maxs[2]);",
+                    |$p| type::record('inst_relate', record::id($p)).aabb_d.maxs[2]);",
             )
             .await
             .expect("elevation probes reach db")

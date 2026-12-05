@@ -282,7 +282,7 @@ pub struct Step {
     #[serde(default)]
     pub rooms_changed: BTreeMap<String, RoomChange>,
     /// 根 refno → 库上 `room_relate` 边的期望（INC-G02 的 O2 半边）。边按**边目标**读
-    /// （`type::thing('pe', …)<-room_relate`，与 `fn::room_relate_of` 同一写法；#66：按 `out =` 过滤够不着
+    /// （`type::record('pe', …)<-room_relate`，与 `fn::room_relate_of` 同一写法；#66：按 `out =` 过滤够不着
     /// `unique_room_relate (in, out)` 前缀，整表扫）。跨房位移的「库上旧房边消失」只有这里看得见，
     /// 回执的 `rooms_after` 只是 O3 那一半。
     #[serde(default)]

@@ -10,6 +10,7 @@
 //! 墓碑先落、投影后改：墓碑落不下就整趟中止，投影一条没动；落下之后进程死了，重启后库里也没有这片产物。
 //! 反过来先改投影，墓碑失败时投影说删了、库里还在，重启又回来。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use aios_core::RefnoEnum;
 use e3d_io::RefNo;
 use tokio::sync::OwnedMutexGuard;
@@ -534,13 +535,13 @@ const OWNER_CHAIN_MAX_DEPTH: usize = 64;
 
 #[derive(serde::Deserialize)]
 struct OwnerRow {
-    id: surrealdb::sql::Thing,
+    id: surrealdb::types::RecordId,
     #[serde(default)]
-    owner: Option<surrealdb::sql::Thing>,
+    owner: Option<surrealdb::types::RecordId>,
 }
 
 /// `pe` 记录号的打包编号；不是合法的元素号（比如空哨兵 `pe:0_0`）回 `None`。
-fn pe_packed(thing: surrealdb::sql::Thing) -> Option<i64> {
+fn pe_packed(thing: surrealdb::types::RecordId) -> Option<i64> {
     let refno = RefnoEnum::from(thing);
     refno.is_valid().then(|| refno.refno().0 as i64)
 }
@@ -583,7 +584,7 @@ async fn node_ancestor_chains(
         let mut next = Vec::new();
         crate::data_interface::helper::read_in_order(via, statements, |_, response| {
             let mut response = response?.check()?;
-            for row in response.take::<Vec<OwnerRow>>(0)? {
+            for row in response.take_serde::<Vec<OwnerRow>>(0)? {
                 let (Some(node), Some(owner)) = (pe_packed(row.id), row.owner.and_then(pe_packed))
                 else {
                     continue;

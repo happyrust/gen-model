@@ -5,6 +5,7 @@
 //!
 //! 名称、库号一律用绑定参数传，不拼进语句。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::HashMap;
 
 use aios_core::pdms_types::RefnoEnum;
@@ -49,7 +50,7 @@ pub async fn same_name_elsewhere(
             .context("查别的库里的同名元素传输失败")?
             .check()
             .context("查别的库里的同名元素语句失败")?
-            .take(0)
+            .take_serde(0)
             .context("解别的库里的同名元素")?;
         for row in rows {
             let (Some(name), Some(other)) = (row.name, row.dbnum) else {
@@ -121,8 +122,8 @@ pub async fn read_published_ledger(db: &Surreal<Any>, dbnum: u32) -> anyhow::Res
         .context("读提资版本记录与交付删除记录传输失败")?
         .check()
         .context("读提资版本记录与交付删除记录语句失败")?;
-    let versions: Vec<VersionRow> = response.take(0).context("解 datacenter_version 行")?;
-    let deletes: Vec<DeleteRow> = response.take(1).context("解 datacenter_delete 行")?;
+    let versions: Vec<VersionRow> = response.take_serde(0).context("解 datacenter_version 行")?;
+    let deletes: Vec<DeleteRow> = response.take_serde(1).context("解 datacenter_delete 行")?;
     let mut ledger = PublishedLedger {
         versions: HashMap::new(),
         deletes: Vec::new(),

@@ -532,7 +532,7 @@ mod tests {
 
     async fn select_values(db: &Surreal<Any>, sql: &str) -> String {
         let mut response = db.query(sql).await.expect("query");
-        let value: surrealdb::Value = response.take(0).expect("take");
+        let value: surrealdb::types::Value = response.take(0).expect("take");
         serde_json::to_string(&value).expect("serialize")
     }
 

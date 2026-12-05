@@ -24,6 +24,7 @@
 //! After the state is established (a scan / advance writes `applied_sesno`), reads
 //! use `applied_sesno` directly and never re-mix other sources.
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::BTreeSet;
 
 use aios_core::SUL_DB;
@@ -972,7 +973,7 @@ async fn count_watermark_rows() -> anyhow::Result<usize> {
         .check()
         .map_err(|e| anyhow::anyhow!("统计增量水位行数语句失败: {e}"))?;
     let rows: Vec<CountRow> = response
-        .take(0)
+        .take_serde(0)
         .map_err(|e| anyhow::anyhow!("解码增量水位行数失败: {e}"))?;
     Ok(rows.first().map(|row| row.count).unwrap_or_default())
 }
@@ -991,7 +992,7 @@ async fn seed_marker_present() -> anyhow::Result<bool> {
         .check()
         .map_err(|e| anyhow::anyhow!("读取播种完成标记语句失败: {e}"))?;
     let rows: Vec<MarkerRow> = response
-        .take(0)
+        .take_serde(0)
         .map_err(|e| anyhow::anyhow!("解码播种完成标记失败: {e}"))?;
     Ok(!rows.is_empty())
 }
@@ -1104,7 +1105,7 @@ pub(crate) async fn seed_legacy_model_watermarks_on(
         .check()
         .map_err(|e| anyhow::anyhow!("读取模型水位兼容播种候选语句失败: {e}"))?;
     let candidates: Vec<LegacyModelWatermarkCandidate> = response
-        .take(0)
+        .take_serde(0)
         .map_err(|e| anyhow::anyhow!("解码模型水位兼容播种候选失败: {e}"))?;
     let mut outcomes = Vec::with_capacity(candidates.len());
     for candidate in candidates {
@@ -1280,7 +1281,7 @@ impl DbnumState {
             .check()
             .map_err(|e| anyhow::anyhow!("读取{source_name}水位语句失败: {e}"))?;
         let watermarks: Vec<DatabaseWatermark> = response
-            .take(0)
+            .take_serde(0)
             .map_err(|e| anyhow::anyhow!("解码{source_name}水位失败: {e}"))?;
         // 任务在飞的库不播：半截基线的 max sesno 不是应用水位。
         let protected: BTreeSet<u32> = protected.iter().copied().collect();
@@ -1397,7 +1398,7 @@ impl DbnumState {
             .check()
             .map_err(|e| anyhow::anyhow!("读取 DBNUM 注册表语句失败: {e}"))?;
         response
-            .take(0)
+            .take_serde(0)
             .map_err(|e| anyhow::anyhow!("解码 DBNUM 注册表失败: {e}"))
     }
 
@@ -1456,7 +1457,7 @@ impl DbnumState {
             .check()
             .map_err(|e| anyhow::anyhow!("读取 DBNUM 状态语句失败 dbnum={dbnum}: {e}"))?;
         let rows: Vec<StateRow> = response
-            .take(0)
+            .take_serde(0)
             .map_err(|e| anyhow::anyhow!("解析 DBNUM 状态失败 dbnum={dbnum}: {e}"))?;
         Ok(rows.into_iter().next())
     }
@@ -3089,7 +3090,7 @@ mod legacy_model_watermark_seed_tests {
             .unwrap()
             .check()
             .unwrap();
-        let row: Option<Row> = response.take(0).unwrap();
+        let row: Option<Row> = response.take_serde(0).unwrap();
         row.expect("水位行还在")
     }
 

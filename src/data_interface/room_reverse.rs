@@ -28,6 +28,7 @@
 //! 它们，成功后清槽（[`clear`]）。进程内、重启即丢——丢了是**多算不漏算**：③ 电平型触发（库上代号 ≠ 常驻代号）
 //! 兜底整库。要不要落库等 live 看到重启后整库的频率再定。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{PoisonError, RwLock};
 use std::time::Instant;
@@ -423,7 +424,7 @@ pub(crate) async fn durable_tube_hits(
         ))
         .await?
         .check()?
-        .take(0)?;
+        .take_serde(0)?;
     Ok(rows_into_pairs(rows))
 }
 
@@ -689,7 +690,7 @@ pub(crate) async fn durable_ancestors(
             .query(format!("SELECT in AS refno, anc FROM {targets};"))
             .await?
             .check()?
-            .take(0)?;
+            .take_serde(0)?;
         out.extend(rows_into_pairs(rows));
     }
     let found: BTreeSet<i64> = out.iter().map(|(source, _)| *source).collect();
@@ -710,7 +711,7 @@ pub(crate) async fn durable_ancestors(
             ))
             .await?
             .check()?
-            .take(0)?;
+            .take_serde(0)?;
         let mut seen = BTreeSet::new();
         out.extend(
             rows_into_pairs(rows)

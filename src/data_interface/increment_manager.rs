@@ -11653,7 +11653,7 @@ impl AiosDBManager {
     ) -> anyhow::Result<HashSet<RefnoEnum>> {
         use crate::SUL_DB;
         use crate::data_interface::helper::{collect_pe_subtree_refnos, pe_thing_to_refno};
-        use surrealdb::sql::Thing;
+        use surrealdb::types::RecordId as Thing;
 
         if refnos.is_empty() {
             return Ok(HashSet::new());
@@ -11688,9 +11688,9 @@ impl AiosDBManager {
             // 第二种情形下这道排除仍然会跳过子树里的管段行——那是对的：那些行由随后的
             // 重生成重写，这里拿元素的世界变换覆盖它们只会画出一堆单位圆柱。
             let sql = format!(
-                "array::flatten(SELECT VALUE IF record::exists(type::thing('inst_relate', record::id(id))) \
-                 AND type::thing('inst_relate', record::id(id)).out != inst_info:⟨1⟩ \
-                 AND type::thing('inst_relate', record::id(id)).out != inst_info:⟨2⟩ \
+                "array::flatten(SELECT VALUE IF record::exists(type::record('inst_relate', record::id(id))) \
+                 AND type::record('inst_relate', record::id(id)).out != inst_info:⟨1⟩ \
+                 AND type::record('inst_relate', record::id(id)).out != inst_info:⟨2⟩ \
                  {{ [id] }} ELSE {{ [] }} FROM [{pe_keys}]);"
             );
             let mut response = SUL_DB.query(&sql).await?.check()?;

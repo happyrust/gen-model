@@ -26,6 +26,7 @@
 //!   属性行照落、`applied_sesno` 照盖、写入标记照收，`model_sesno` 不盖，回执里 `Partial` + 逐根 `Failed`
 //!   （ADR-065 D4 / ADR-073 W6）。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
@@ -999,7 +1000,7 @@ pub(crate) async fn baseline_counts_on(
         count: usize,
     }
     async fn scalar_count(db: &Surreal<Any>, sql: String) -> anyhow::Result<usize> {
-        let rows = db.query(sql).await?.check()?.take::<Vec<CountRow>>(0)?;
+        let rows = db.query(sql).await?.check()?.take_serde::<Vec<CountRow>>(0)?;
         Ok(rows.first().map(|row| row.count).unwrap_or_default())
     }
     let pe_count = scalar_count(

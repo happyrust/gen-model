@@ -1,3 +1,4 @@
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use crate::data_interface::geom_error::{self, BOOL_NEG, BOOL_POS};
 use crate::fast_model::manifold_csg::{load_manifold, manifold_to_plant_mesh, subtract_negatives};
 use crate::fast_model::manifold_types::{CataNegGroup, GmGeoData, ManiGeoTransQuery, NegInfo};
@@ -66,7 +67,7 @@ pub async fn apply_cata_neg_boolean_manifold(
         .query(sql)
         .await?
         .check()?;
-    let mut params: Vec<CataNegGroup> = response.take(0)?;
+    let mut params: Vec<CataNegGroup> = response.take_serde(0)?;
     // dbg!(&params);
     if params.is_empty() {
         return Ok(());
@@ -104,7 +105,7 @@ pub async fn apply_cata_neg_boolean_manifold(
                     .await?
                     .check()?;
                 let gms = resp
-                    .take::<Vec<GmGeoData>>(0)
+                    .take_serde::<Vec<GmGeoData>>(0)
                     .map_err(|error| anyhow!("decode catalogue manifold inputs failed: {error}"))?;
                 // dbg!(&gms);
 
@@ -120,7 +121,7 @@ pub async fn apply_cata_neg_boolean_manifold(
                         }
                         update_sql.push_str(&format!(
                             "update {}<-inst_relate set bad_bool=true;",
-                            &g.inst_info_id,
+                            aios_core::rs_surreal::record_id_to_sql(&g.inst_info_id),
                         ));
                         continue;
                     };
@@ -160,7 +161,7 @@ pub async fn apply_cata_neg_boolean_manifold(
                             }
                             update_sql.push_str(&format!(
                                 "update {}<-inst_relate set bad_bool=true;",
-                                &g.inst_info_id,
+                                aios_core::rs_surreal::record_id_to_sql(&g.inst_info_id),
                             ));
                             continue;
                         }
@@ -205,7 +206,7 @@ pub async fn apply_cata_neg_boolean_manifold(
                                 }
                                 update_sql.push_str(&format!(
                                     "update {}<-inst_relate set bad_bool=true;",
-                                    &g.inst_info_id,
+                                    aios_core::rs_surreal::record_id_to_sql(&g.inst_info_id),
                                 ));
                                 continue 'group;
                             }
@@ -238,7 +239,7 @@ pub async fn apply_cata_neg_boolean_manifold(
                             }
                             update_sql.push_str(&format!(
                                 "update {}<-inst_relate set bad_bool=true;",
-                                &g.inst_info_id,
+                                aios_core::rs_surreal::record_id_to_sql(&g.inst_info_id),
                             ));
                             continue;
                         }
@@ -256,8 +257,8 @@ pub async fn apply_cata_neg_boolean_manifold(
                             // forever with "record already exists".
                             update_sql.push_str(&render_catalogue_manifold_result_write(
                                 new_id,
-                                &pos.aabb_id,
-                                &g.inst_info_id,
+                                aios_core::rs_surreal::record_id_to_sql(&pos.aabb_id),
+                                aios_core::rs_surreal::record_id_to_sql(&g.inst_info_id),
                                 format!("{}_b", bg[0]),
                             ));
                             // 做成了就把这一件的降级记录销掉：几何换过、目录修过
@@ -362,7 +363,7 @@ pub async fn apply_insts_boolean_manifold_single(
     {
         Ok(response) => {
             let mut response = response.check()?;
-            match response.take::<Vec<ManiGeoTransQuery>>(0) {
+            match response.take_serde::<Vec<ManiGeoTransQuery>>(0) {
                 Ok(boolean_query) => {
                     // dbg!(&boolean_query);
                     // 顺序循环里的写回攒批：宽度同样从闸派生（消灭写死的 16），
@@ -637,7 +638,7 @@ fn catalogue_manifold_inst_geo_write_is_idempotent() {
 #[tokio::test]
 async fn catalogue_manifold_inst_geo_upsert_replays_and_refreshes_aabb() {
     use surrealdb::engine::any::connect;
-    use surrealdb::sql::Thing;
+    use surrealdb::types::RecordId;
 
     let db = connect("mem://").await.expect("mem boots");
     db.use_ns("manifold_idempotency")
@@ -677,9 +678,9 @@ async fn catalogue_manifold_inst_geo_upsert_replays_and_refreshes_aabb() {
         .expect("read replayed manifold row")
         .check()
         .expect("read replayed manifold statement");
-    let aabb: Option<Thing> = response.take(0).expect("decode aabb link");
+    let aabb: Option<surrealdb::types::RecordId> = response.take(0).expect("decode aabb link");
     assert_eq!(
-        aabb.map(|thing| thing.to_string()).as_deref(),
+        aabb.as_ref().map(aios_core::rs_surreal::record_id_to_sql).as_deref(),
         Some("aabb:second")
     );
     assert_eq!(response.take::<Option<usize>>(1).unwrap(), Some(1));

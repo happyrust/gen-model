@@ -36,7 +36,7 @@ use e3d_io::refno::RefNo;
 use e3d_model::{CataloguePointSet, MemberPointSet, PTSET_EVAL_VERSION};
 use serde::{Deserialize, Serialize};
 
-/// 表名；`gy_common.surql` 的 `fn::pe_ptset_of` 按 `type::thing('pe_ptset', record::id($pe))` 取，所以行 id 必须与 `pe` 同键。
+/// 表名；`gy_common.surql` 的 `fn::pe_ptset_of` 按 `type::record('pe_ptset', record::id($pe))` 取，所以行 id 必须与 `pe` 同键。
 pub const TABLE: &str = "pe_ptset";
 
 /// 一个路由成员随根发布的目录 P 点集（[`MemberPointSet`] 的 wire 形，进 [`crate::fast_model::model_memory_store::ProjectionCommit`]，

@@ -895,7 +895,7 @@ impl ModelRefreshPolicy {
                 .join(",");
             let sql = format!("SELECT VALUE id FROM [{keys}] WHERE deleted = true;");
             let mut response = aios_core::SUL_DB.query(sql).await?.check()?;
-            for value in response.take::<Vec<surrealdb::sql::Thing>>(0)? {
+            for value in response.take::<Vec<surrealdb::types::RecordId>>(0)? {
                 deleted.push(crate::data_interface::helper::pe_thing_to_refno(value)?);
             }
         }
@@ -1205,13 +1205,13 @@ mod tests {
         let mut response = aios_core::SUL_DB
             .query(
                 "return [
-                    type::thing('inst_relate', '4000000001_10').id != none,
-                    type::thing('inst_relate', '4000000001_11').id != none,
+                    type::record('inst_relate', '4000000001_10').id != none,
+                    type::record('inst_relate', '4000000001_11').id != none,
                     inst_info:zz_f1_10.id != none,
                     inst_info:zz_f1_11.id != none,
                     inst_geo:zz_f1_10.id != none,
                     inst_geo:zz_f1_11.id != none,
-                    type::thing('inst_relate', '4000000001_20').id != none,
+                    type::record('inst_relate', '4000000001_20').id != none,
                     inst_info:zz_f1_20.id != none,
                     inst_geo:zz_f1_20.id != none
                 ];",

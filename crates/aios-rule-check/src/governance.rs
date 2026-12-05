@@ -99,6 +99,8 @@ pub struct RulePackRecord {
     pub created_at: String,
 }
 
+aios_core::impl_surreal_value_via_serde!(RulePackRecord);
+
 impl RulePackRecord {
     /// 项目尚未保存过任何自定义规则包时的虚拟基线（revision = 0，空覆盖）。
     pub fn builtin_default(project: &str) -> Self {
@@ -376,7 +378,8 @@ async fn latest_revision_number_on(db: &Surreal<Any>, project: &str) -> Result<u
     struct RevRow {
         revision: u64,
     }
-    let rows: Vec<RevRow> = resp.take(0).context("decode RevRow")?;
+    let rows: Vec<RevRow> = aios_core::rs_surreal::IndexedResultsSerdeExt::take_serde(&mut resp, 0)
+        .context("decode RevRow")?;
     Ok(rows.into_iter().next().map(|r| r.revision).unwrap_or(0))
 }
 
@@ -493,7 +496,7 @@ async fn append_revision_cas_on(
     // 1. 同一 `next_rev` 的并发双写竞争同一主记录键，失败方直接中止事务，不会误把胜出方刚写入的 active 翻成 false；
     // 2. `idx_rule_check_packs_project_rev` UNIQUE 索引作二级兜底。
     let sql = "BEGIN TRANSACTION;\
-               CREATE type::thing('rule_check_packs', [$project, $next_rev]) CONTENT $record;\
+               CREATE type::record('rule_check_packs', [$project, $next_rev]) CONTENT $record;\
                UPDATE rule_check_packs SET active = false \
                    WHERE project = $project AND active = true AND revision != $next_rev;\
                COMMIT TRANSACTION;";
@@ -857,7 +860,7 @@ mod tests {
 
         // 6. 库侧确定性主键兜底：绕过应用层直接重插同 (project, revision) 必须被 SurrealDB 拒绝
         let dup_res = db
-            .query("CREATE type::thing('rule_check_packs', ['AMS', 4]) CONTENT { project: 'AMS', revision: 4, active: false };")
+            .query("CREATE type::record('rule_check_packs', ['AMS', 4]) CONTENT { project: 'AMS', revision: 4, active: false };")
             .await
             .unwrap()
             .check();

@@ -11,6 +11,7 @@
 //! 也算不一致——那正是换过 vendor 却从没按新口径整库算过的库。开关 `model_rebuild_on_generator_change`（默认开）
 //! 关着时只点名不排工。落款读不到（库抖动）这一轮不按生成器排——不许一次读失败把每个库都排一遍。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::BTreeMap;
 use std::sync::{LazyLock, Mutex};
 
@@ -62,7 +63,7 @@ pub(crate) async fn stamped_generators() -> anyhow::Result<BTreeMap<u32, Option<
         )
         .await?
         .check()?;
-    let rows: Vec<Row> = response.take(0)?;
+    let rows: Vec<Row> = response.take_serde(0)?;
     Ok(rows
         .into_iter()
         .map(|row| (row.dbnum, row.model_generator))

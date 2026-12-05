@@ -1,3 +1,4 @@
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
@@ -148,15 +149,32 @@ pub async fn init_inst_relate_indices() -> anyhow::Result<()> {
 /// 同样 SCHEMALESS，只给 rs-server 消费端按所选 ZONE 过滤的那一条 `zone_refno` 索引；
 /// 写者只有增量随窗语句（`increment_pipeline::render_datacenter_delete_insert_ignore`）。
 pub const INST_RELATE_INDEX_SQL: &str = "\
+    DEFINE TABLE IF NOT EXISTS pe SCHEMALESS;\n\
+    DEFINE TABLE IF NOT EXISTS pe_owner SCHEMALESS;\n\
+    DEFINE TABLE IF NOT EXISTS inst_relate SCHEMALESS;\n\
+    DEFINE TABLE IF NOT EXISTS inst_info SCHEMALESS;\n\
+    DEFINE TABLE IF NOT EXISTS inst_geo SCHEMALESS;\n\
+    DEFINE TABLE IF NOT EXISTS geo_relate SCHEMALESS;\n\
+    DEFINE TABLE IF NOT EXISTS tubi_relate SCHEMALESS;\n\
+    DEFINE TABLE IF NOT EXISTS aabb SCHEMALESS;\n\
+    DEFINE TABLE IF NOT EXISTS trans SCHEMALESS;\n\
+    DEFINE TABLE IF NOT EXISTS pe_ptset SCHEMALESS;\n\
+    DEFINE TABLE IF NOT EXISTS model_line SCHEMALESS;\n\
+    DEFINE TABLE IF NOT EXISTS room_relate SCHEMALESS;\n\
+    DEFINE TABLE IF NOT EXISTS room_panel_relate SCHEMALESS;\n\
+    DEFINE TABLE IF NOT EXISTS room_panel_anchor SCHEMALESS;\n\
+    DEFINE TABLE IF NOT EXISTS spatial_epoch SCHEMALESS;\n\
+    DEFINE TABLE IF NOT EXISTS datacenter_version SCHEMALESS;\n\
     REMOVE INDEX IF EXISTS idx_inst_relate_zone_refno ON TABLE inst_relate;\n\
     REMOVE INDEX IF EXISTS inst_relate_zone_refno_index ON TABLE inst_relate;\n\
-    DEFINE INDEX IF NOT EXISTS idx_inst_relate_anc ON TABLE inst_relate COLUMNS anc;\n\
+    DEFINE INDEX IF NOT EXISTS idx_inst_relate_anc ON TABLE inst_relate COLUMNS anc[*];\n\
     DEFINE INDEX IF NOT EXISTS idx_inst_relate_dbnum ON TABLE inst_relate COLUMNS dbnum;\n\
     DEFINE INDEX IF NOT EXISTS idx_inst_relate_in ON TABLE inst_relate COLUMNS in;\n\
     DEFINE INDEX IF NOT EXISTS idx_geo_relate_in ON TABLE geo_relate COLUMNS in;\n\
-    DEFINE INDEX IF NOT EXISTS idx_tubi_relate_anc ON TABLE tubi_relate COLUMNS anc;\n\
+    DEFINE INDEX IF NOT EXISTS idx_tubi_relate_anc ON TABLE tubi_relate COLUMNS anc[*];\n\
     DEFINE INDEX IF NOT EXISTS idx_tubi_relate_dbnum ON TABLE tubi_relate COLUMNS dbnum;
     DEFINE INDEX IF NOT EXISTS idx_tubi_relate_in ON TABLE tubi_relate COLUMNS in;\n\
+    DEFINE TABLE IF NOT EXISTS queue_control SCHEMALESS;\n\
     DEFINE TABLE IF NOT EXISTS datacenter_delete SCHEMALESS;\n\
     DEFINE INDEX IF NOT EXISTS idx_datacenter_delete_zone ON TABLE datacenter_delete COLUMNS zone_refno;";
 
@@ -460,13 +478,17 @@ pub(crate) async fn run_booled_flat_repair_migration_on(
     let scoped = render_watch_scope_filter(scope);
     // 1) 标记点查（record id 寻址，非全表谓词；布尔在引擎侧算好，客户端不碰
     //    datetime 反序列化）。
-    let mut response = db
+    let marker_present: Option<bool> = match db
         .query(format!(
             "RETURN array::len((SELECT VALUE id FROM {BOOLED_FLAT_REPAIR_MARKER})) > 0;"
         ))
         .await?
-        .check()?;
-    let marker_present: Option<bool> = response.take(0)?;
+        .check()
+    {
+        Ok(mut response) => response.take(0)?,
+        Err(err) if aios_core::rs_surreal::is_missing_table_error(&err) => Some(false),
+        Err(err) => return Err(err.into()),
+    };
     if marker_present.unwrap_or(false) {
         return Ok(0);
     }
@@ -575,13 +597,17 @@ pub(crate) async fn probe_booled_flat_regression_after_migration_on(
     scope: &[u32],
 ) -> anyhow::Result<Option<bool>> {
     let scoped = render_watch_scope_filter(scope);
-    let mut response = db
+    let marker_present: Option<bool> = match db
         .query(format!(
             "RETURN array::len((SELECT VALUE id FROM {BOOLED_FLAT_REPAIR_MARKER})) > 0;"
         ))
         .await?
-        .check()?;
-    let marker_present: Option<bool> = response.take(0)?;
+        .check()
+    {
+        Ok(mut response) => response.take(0)?,
+        Err(err) if aios_core::rs_surreal::is_missing_table_error(&err) => Some(false),
+        Err(err) => return Err(err.into()),
+    };
     if !marker_present.unwrap_or(false) {
         return Ok(None);
     }
@@ -713,7 +739,7 @@ pub(crate) async fn resolve_inst_meta_on(
                 ))
                 .await?
                 .check()?;
-            let rows: Vec<PeMetaRow> = response.take(0)?;
+            let rows: Vec<PeMetaRow> = response.take_serde(0)?;
             let mut found = std::collections::HashSet::new();
             for row in rows {
                 let refno = row.id.refno();

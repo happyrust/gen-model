@@ -1,3 +1,4 @@
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -416,7 +417,7 @@ pub(crate) async fn read_db_spatial_epoch_stamp() -> anyhow::Result<(u64, String
         .check()
         .map_err(|e| anyhow::anyhow!("读取空间版本号语句失败: {e}"))?;
     Ok(response
-        .take::<Vec<EpochRow>>(0)?
+        .take_serde::<Vec<EpochRow>>(0)?
         .into_iter()
         .next()
         .map(|row| (row.value, row.updated_at.unwrap_or_default()))
@@ -931,7 +932,7 @@ pub(crate) fn render_pointer_scan_page(cursor: Option<&str>, page: usize) -> Str
     };
     format!(
         "SELECT record::id(id) AS row_id, in AS refno, in.noun AS noun, aabb.d AS aabb \
-         FROM {source} WHERE !type::is::array(record::id(id)) AND in.deleted != true \
+         FROM {source} WHERE !type::is_array(record::id(id)) AND in.deleted != true \
          AND world_trans.d != none AND aabb.d != none LIMIT {page};"
     )
 }
@@ -973,7 +974,7 @@ async fn scan_usable_pointers() -> anyhow::Result<PointerScan> {
             .check()
             .map_err(|e| anyhow::anyhow!("分页读取包围盒指针语句失败（cursor {cursor:?}）: {e}"))?;
         let rows: Vec<ScanRow> = response
-            .take(0)
+            .take_serde(0)
             .map_err(|e| anyhow::anyhow!("解析包围盒指针失败（cursor {cursor:?}）: {e}"))?;
         let fetched = rows.len();
         let mut last_id: Option<String> = None;
@@ -1029,7 +1030,7 @@ struct CountRow {
 async fn count_rows(sql: &str) -> anyhow::Result<usize> {
     let mut response = SUL_DB.query(sql).await?.check()?;
     Ok(response
-        .take::<Vec<CountRow>>(0)?
+        .take_serde::<Vec<CountRow>>(0)?
         .first()
         .map(|row| row.count)
         .unwrap_or(0)
@@ -1725,7 +1726,7 @@ mod tests {
             "首页从表头扫: {first}"
         );
         assert!(
-            first.contains("!type::is::array(record::id(id))"),
+            first.contains("!type::is_array(record::id(id))"),
             "必须排除版本化数组 id 行: {first}"
         );
         assert!(
@@ -2217,8 +2218,8 @@ mod tests {
         SUL_DB.use_ns(&ns).use_db(&db).await.expect("use ns/db");
         SUL_DB
             .signin(Root {
-                username: "root",
-                password: "root",
+                username: "root".to_string(),
+                password: "root".to_string(),
             })
             .await
             .expect("signin");

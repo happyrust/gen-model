@@ -1,5 +1,6 @@
 //! Shared, deterministic model work plan for incremental updates.
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use aios_core::RefnoEnum;
@@ -473,7 +474,7 @@ async fn derived_geometry_units_under(
     targets: &[RefnoEnum],
 ) -> anyhow::Result<BTreeMap<String, String>> {
     use crate::data_interface::helper::{collect_pe_subtree_refnos_from, pe_thing_to_refno};
-    use surrealdb::sql::Thing;
+    use surrealdb::types::RecordId as Thing;
 
     #[derive(serde::Deserialize)]
     struct UnitRow {
@@ -505,7 +506,7 @@ async fn derived_geometry_units_under(
             ))
             .await?
             .check()?;
-        for row in response.take::<Vec<UnitRow>>(0)? {
+        for row in response.take_serde::<Vec<UnitRow>>(0)? {
             rows.push((pe_thing_to_refno(row.id)?, row.noun));
         }
     }
@@ -637,7 +638,7 @@ async fn baseline_existing_cancelled(
     details: &[NetChangeDetail],
 ) -> anyhow::Result<HashSet<RefnoEnum>> {
     use crate::data_interface::helper::pe_thing_to_refno;
-    use surrealdb::sql::Thing;
+    use surrealdb::types::RecordId as Thing;
 
     let cancelled = details
         .iter()
@@ -795,7 +796,7 @@ async fn panels_under_rooms(
     rooms: &[RefnoEnum],
 ) -> anyhow::Result<Vec<RefnoEnum>> {
     use crate::data_interface::helper::pe_thing_to_refno;
-    use surrealdb::sql::Thing;
+    use surrealdb::types::RecordId as Thing;
 
     let mut panels = Vec::new();
     let mut by_scan = Vec::new();
@@ -867,7 +868,7 @@ async fn panels_under_containers(
     containers: &[RefnoEnum],
 ) -> anyhow::Result<Vec<RefnoEnum>> {
     use crate::data_interface::helper::pe_thing_to_refno;
-    use surrealdb::sql::Thing;
+    use surrealdb::types::RecordId as Thing;
 
     let mut panels = Vec::new();
     for chunk in containers.chunks(200) {

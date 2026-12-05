@@ -345,8 +345,8 @@ pub async fn compare(options: &CompareOptions) -> Result<CompareSummary> {
         .await
         .with_context(|| format!("连接 SurrealDB 失败: {}", options.url))?;
     db.signin(Root {
-        username: &options.user,
-        password: &options.password,
+        username: options.user.clone(),
+        password: options.password.clone(),
     })
     .await
     .context("SurrealDB 登录失败")?;

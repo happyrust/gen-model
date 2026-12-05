@@ -21,6 +21,7 @@
 //! 设 `AIOS_COMPAT_REQUIRE=1` 把缺基建变成硬失败（门槛式运行用）。
 //! 已确认的结论与差异逐条记录在 `docs/2026-08-05_fork-surreal-compat-findings.md`。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::HashMap;
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -132,7 +133,7 @@ fn spawn_fork_server_at(case: &str, dir: PathBuf, port: u16) -> Option<SpawnedFo
             "--bind",
             &format!("127.0.0.1:{port}"),
             // 相对路径 + current_dir：避开 Windows 绝对路径塞进 datastore URI 的解析歧义。
-            "rocksdb:compat-db",
+            "surrealkv:compat-db",
         ])
         .current_dir(&dir)
         .stdout(Stdio::null())
@@ -184,8 +185,8 @@ async fn connect_fork(ws_url: &str, db: &str) -> Surreal<Any> {
     };
     handle
         .signin(Root {
-            username: "root",
-            password: "root",
+            username: "root".to_string(),
+            password: "root".to_string(),
         })
         .await
         .expect("fork signin root");
@@ -271,7 +272,7 @@ async fn dual_dbs(case: &str) -> Option<(Surreal<Any>, Surreal<Any>, ForkGuard)>
 
 /// 把一次 `query()` 调用的每条语句结果规范化成 `Ok(JSON 文本)` / `Err(错误文本)`。
 ///
-/// 渲染用 serde_json 而不是 `surrealdb::Value` 的 Display：后者是给人看的简化
+/// 渲染用 serde_json 而不是 `surrealdb::types::Value` 的 Display：后者是给人看的简化
 /// 渲染（字符串不带引号、record id 不带 ⟨⟩ 转义），字符串 `"pe:x"` 和记录 id
 /// `pe:x` 会打成同一串，对拍会假相等。serde 序列化走 core 的结构化表示，
 /// 类型差异（string vs record id vs number）在文本里保真。
@@ -286,7 +287,7 @@ async fn exec_capture(db: &Surreal<Any>, sql: &str) -> Vec<Result<String, String
                 if let Some(error) = errors.remove(&index) {
                     out.push(Err(error.to_string()));
                 } else {
-                    match response.take::<surrealdb::Value>(index) {
+                    match response.take::<surrealdb::types::Value>(index) {
                         Ok(value) => out.push(Ok(serde_json::to_string(&value)
                             .unwrap_or_else(|e| format!("<serialize error: {e}>")))),
                         Err(error) => out.push(Err(format!("take: {error}"))),
@@ -321,8 +322,8 @@ async fn replay_startup_defines(db: &Surreal<Any>) -> anyhow::Result<()> {
 /// `INFO FOR DB` 的 SurrealQL 文本（对拍与标记断言共用）。
 async fn info_for_db(db: &Surreal<Any>) -> String {
     let mut response = db.query("INFO FOR DB").await.expect("INFO FOR DB");
-    let value: surrealdb::Value = response.take(0).expect("take info");
-    value.to_string()
+    let value: surrealdb::types::Value = response.take(0).expect("take info");
+    <surrealdb::types::Value as surrealdb::types::ToSql>::to_sql(&value)
 }
 
 // ───────────────────────── mem-only：暂存介质自身的行为 ─────────────────────────
@@ -341,8 +342,8 @@ async fn mem_engine_round_trips_record_id_shapes() {
     assert_eq!(out.len(), 1, "{out:?}");
     let created = out[0].as_ref().expect("create bracket id");
     assert!(
-        created.contains(r#""Thing":{"tb":"pe","id":{"String":"4000000001_10"}}"#),
-        "⟨⟩ 形制 id 应作为 Thing(tb=pe, String id) 往返: {created}"
+        created.contains(r#""RecordId":{"table":"pe","key":{"String":"4000000001_10"}}"#),
+        "⟨⟩ 形制 id 应作为 RecordId(table=pe, String key) 往返: {created}"
     );
 
     let out = exec_capture(
@@ -355,18 +356,18 @@ async fn mem_engine_round_trips_record_id_shapes() {
     let out = exec_capture(&mem, "SELECT VALUE id FROM pe ORDER BY id;").await;
     let ids = out[0].as_ref().expect("select ids");
     assert!(
-        ids.contains(r#"{"Thing":{"tb":"pe","id":{"String":"4000000001_10"}}}"#),
+        ids.contains(r#"{"RecordId":{"table":"pe","key":{"String":"4000000001_10"}}}"#),
         "⟨⟩ 形制应在场: {ids}"
     );
     assert!(
-        ids.contains(r#""id":{"Array":[{"Strand":"4000000001_10"},{"Number":{"Int":5}}]}"#),
+        ids.contains(r#""key":{"Array":[{"String":"4000000001_10"},{"Number":{"Int":5}}]}"#),
         "数组形制应在场且元素类型保真: {ids}"
     );
 
     let out = exec_capture(&mem, "RETURN record::id(pe:⟨4000000001_10⟩);").await;
     assert_eq!(
         out[0].as_deref(),
-        Ok(r#"{"Strand":"4000000001_10"}"#),
+        Ok(r#"{"String":"4000000001_10"}"#),
         "record::id 应还原裸 id 文本"
     );
 }
@@ -419,8 +420,8 @@ async fn mem_startup_define_replay_applies_and_hd_room_code_wins() {
             .query("INFO FOR TABLE pe")
             .await
             .expect("INFO FOR TABLE");
-        let value: surrealdb::Value = response.take(0).expect("take table info");
-        value.to_string()
+        let value: surrealdb::types::Value = response.take(0).expect("take table info");
+        <surrealdb::types::Value as surrealdb::types::ToSql>::to_sql(&value)
     };
     for index in ["pe_refno_index", "pe_noun_dbnum_index"] {
         assert!(
@@ -457,7 +458,7 @@ async fn mem_room_num_of_picks_strongest_relation() {
     .await;
     let verdict = out.last().unwrap().as_ref().expect("room_num_of");
     assert_eq!(
-        verdict, r#"{"Strand":"R101"}"#,
+        verdict, r#"{"String":"R101"}"#,
         "inside_count 高者应胜出: {out:?}"
     );
 }
@@ -500,10 +501,10 @@ async fn owner_block(db: &Surreal<Any>, owner: &str) -> Vec<String> {
         .check()
         .expect("读 owner 块");
     let mut ids = response
-        .take::<Vec<surrealdb::sql::Thing>>(0)
+        .take::<Vec<surrealdb::types::RecordId>>(0)
         .expect("解码边 id")
         .into_iter()
-        .map(|thing| thing.to_string())
+        .map(|thing| aios_core::rs_surreal::record_id_to_sql(&thing))
         .collect::<Vec<_>>();
     ids.sort();
     ids
@@ -568,11 +569,22 @@ async fn dual_pe_owner_owner_range_delete_agrees() {
     .await;
 
     // 对拍只证明两边一致，终态对不对要另外钉：A 剩尾槽已清，B 一根没少。
-    let survivor = format!("pe_owner:[{key_a}, 0]");
-    let b_block = vec![
-        format!("pe_owner:[{key_b}, 0]"),
-        format!("pe_owner:[{key_b}, 1]"),
-    ];
+    let pe_owner_sql = |pe_key: &str, slot: i64| {
+        let pe_id = surrealdb::types::RecordId::new(
+            "pe",
+            pe_key.strip_prefix("pe:").unwrap_or(pe_key),
+        );
+        let edge = surrealdb::types::RecordId::new(
+            "pe_owner",
+            surrealdb::types::RecordIdKey::Array(surrealdb::types::Array::from(vec![
+                surrealdb::types::Value::RecordId(pe_id),
+                surrealdb::types::Value::Number(surrealdb::types::Number::Int(slot)),
+            ])),
+        );
+        aios_core::rs_surreal::record_id_to_sql(&edge)
+    };
+    let survivor = pe_owner_sql(&key_a, 0);
+    let b_block = vec![pe_owner_sql(&key_b, 0), pe_owner_sql(&key_b, 1)];
     for (engine, db) in [("mem", &mem), ("fork", &fork)] {
         assert_eq!(
             owner_block(db, &key_a).await,
@@ -629,10 +641,10 @@ async fn dual_record_id_shapes_agree() {
             r#"CREATE pe:⟨4000000001_10⟩ SET noun = 'PIPE', name = 'p1';"#,
             r#"CREATE pe:['4000000001_10', 5] SET noun = 'PIPE_H';"#,
             "SELECT * FROM pe ORDER BY id;",
-            "RETURN type::thing('pe', '4000000001_10');",
+            "RETURN type::record('pe', '4000000001_10');",
             "RETURN record::id(pe:⟨4000000001_10⟩);",
             r#"RETURN <string> pe:⟨4000000001_10⟩;"#,
-            "RETURN pe:⟨4000000001_10⟩ == type::thing('pe', '4000000001_10');",
+            "RETURN pe:⟨4000000001_10⟩ == type::record('pe', '4000000001_10');",
         ],
     )
     .await;
@@ -697,7 +709,7 @@ async fn dual_inst_relate_anc_u64_contains_index_agrees() {
 
     // 生产形制：inst_relate 是 pe -> inst_info 的 RELATION 边表（schemaless 裸字段）。
     let schema = "DEFINE TABLE inst_relate TYPE RELATION IN pe OUT inst_info SCHEMALESS; \
-                  DEFINE INDEX IF NOT EXISTS idx_ir_anc ON TABLE inst_relate COLUMNS anc; \
+                  DEFINE INDEX IF NOT EXISTS idx_ir_anc ON TABLE inst_relate COLUMNS anc[*]; \
                   DEFINE INDEX IF NOT EXISTS idx_ir_dbnum ON TABLE inst_relate COLUMNS dbnum;";
     let seed = format!(
         "CREATE pe:a SET noun = 'BOX'; CREATE pe:b SET noun = 'BOX'; CREATE pe:c SET noun = 'BOX'; \
@@ -1080,7 +1092,7 @@ async fn dual_inst_relate_flat_materialization_agrees() {
         .await;
         assert_eq!(
             insts[0].as_deref(),
-            Ok(r#"{"Array":[{"Array":[{"Strand":"g1"}]},{"Array":[]}]}"#),
+            Ok(r#"{"Array":[{"Array":[{"String":"g1"}]},{"Array":[]}]}"#),
             "[{engine}] insts_flat 应只含可见+meshed+Pos 的边（g2 未 meshed、g3 是 Neg 都不得入选）"
         );
     }
@@ -1181,8 +1193,8 @@ async fn dual_booled_flat_repair_converges() {
         assert_eq!(
             hashes[0].as_deref(),
             Ok(concat!(
-                r#"{"Array":[{"Array":[{"Strand":"b9"}]},{"Array":[{"Strand":"b5"}]},"#,
-                r#"{"Array":[{"Strand":"b7"}]},{"Array":[{"Strand":"b6"}]}]}"#
+                r#"{"Array":[{"Array":[{"String":"b9"}]},{"Array":[{"String":"b5"}]},"#,
+                r#"{"Array":[{"String":"b7"}]},{"Array":[{"String":"b6"}]}]}"#
             )),
             "[{engine}] 脏行必须收敛到成品 geo_hash，已收敛行保持原值"
         );
@@ -1213,13 +1225,23 @@ async fn dual_booled_flat_repair_converges() {
         // 标记点查（record id SELECT 套 array::len，表尚不存在时也要稳定回 false）
         // 与落标记 UPSERT。completed_at 是 time::now()，跨引擎必然不同，因此
         // 不进 assert_dual_same，按引擎各自绝对断言。
+        // SurrealDB 4.0.2 下查询尚未定义的表会返回 `The table '...' does not exist`；
+        // 因此定义空表后点查缺行返回 `false`，且生产侧 `run_booled_flat_repair_migration_on`
+        // 已补充 `is_missing_table_error` 容错与 `DEFINE TABLE IF NOT EXISTS queue_control`。
         let probe = "RETURN array::len((SELECT VALUE id \
              FROM queue_control:booled_flat_repair_migration)) > 0;";
+        let missing_tbl = exec_capture(db, probe).await;
+        assert!(
+            matches!(&missing_tbl[0], Err(msg) if msg.contains("queue_control") && msg.contains("does not exist")),
+            "[{engine}] 4.0 未定义表查询应返回 does not exist: {missing_tbl:?}"
+        );
+        let defined = exec_capture(db, "DEFINE TABLE IF NOT EXISTS queue_control SCHEMALESS;").await;
+        assert!(defined[0].is_ok(), "[{engine}] 定义 queue_control 空表失败: {defined:?}");
         let absent = exec_capture(db, probe).await;
         assert_eq!(
             absent[0].as_deref(),
             Ok(r#"{"Bool":false}"#),
-            "[{engine}] 表/行不存在时标记点查必须稳定回 false"
+            "[{engine}] 空表/行不存在时标记点查必须稳定回 false"
         );
         let landed = exec_capture(
             db,
@@ -1458,7 +1480,7 @@ async fn bench_anc_contains_vs_deep_traversal() {
           where visible && out.meshed && trans.d != none && geo_type='Pos') as insts, \
          booled_id != none as has_neg";
 
-    // 结果行 → refno 文本集合（serde 外部标签形制：{"Array":[{"Object":{"refno":{"Thing":…}}}]}）。
+    // 结果行 → refno 文本集合（serde 外部标签形制：{"Array":[{"Object":{"refno":{"RecordId":…}}}]}）。
     fn refno_set(rows: &serde_json::Value) -> Vec<String> {
         let mut out: Vec<String> = rows["Array"]
             .as_array()
@@ -1466,9 +1488,9 @@ async fn bench_anc_contains_vs_deep_traversal() {
             .iter()
             .map(|row| {
                 let obj = row.get("Object").unwrap_or(row);
-                obj["refno"]["Thing"]["id"]["String"]
+                obj["refno"]["RecordId"]["key"]["String"]
                     .as_str()
-                    .unwrap_or_else(|| panic!("row without refno thing: {row}"))
+                    .unwrap_or_else(|| panic!("row without refno record_id: {row}"))
                     .to_string()
             })
             .collect();
@@ -1477,7 +1499,7 @@ async fn bench_anc_contains_vs_deep_traversal() {
     }
     async fn take_rows(db: &Surreal<Any>, sql: &str, idx: usize) -> serde_json::Value {
         let mut response = db.query(sql).await.expect("query").check().expect("check");
-        let value: surrealdb::Value = response.take(idx).expect("take rows");
+        let value: surrealdb::types::Value = response.take(idx).expect("take rows");
         serde_json::to_value(&value).expect("serialize rows")
     }
 
@@ -1690,7 +1712,7 @@ async fn dual_pointer_scan_pagination_agrees() {
                 .expect("scan page")
                 .check()
                 .expect("scan page ok");
-            let rows: Vec<WalkRow> = response.take(0).expect("decode scan page");
+            let rows: Vec<WalkRow> = response.take_serde(0).expect("decode scan page");
             let fetched = rows.len();
             let mut last = None;
             for row in rows {
@@ -1744,7 +1766,7 @@ async fn dual_pointer_scan_pagination_agrees() {
 // UPSERT 与 `INSERT IGNORE INTO pe [..]`，多目标 UPDATE 全仓没用过——P1/P3 开工前先让四种形状
 // 在两个引擎上双跑，任何一条在 fork（rocksdb）侧不成立，对应处置改回逐条并记进计划。
 
-/// 一条 `SELECT VALUE …` 的结果按类型取回并排序（不经 JSON 文本，避免押 `surrealdb::Value` 的
+/// 一条 `SELECT VALUE …` 的结果按类型取回并排序（不经 JSON 文本，避免押 `surrealdb::types::Value` 的
 /// 序列化形状；`SELECT VALUE x … ORDER BY id` 在 2.1 上不合法——排序键必须在选择列里，所以这里
 /// 在 Rust 侧排）。
 async fn sorted_values<T: serde::de::DeserializeOwned + Ord>(
@@ -1757,7 +1779,7 @@ async fn sorted_values<T: serde::de::DeserializeOwned + Ord>(
         .expect("probe transport")
         .check()
         .expect("probe statements")
-        .take::<Vec<T>>(0)
+        .take_serde::<Vec<T>>(0)
         .expect("probe decode");
     out.sort();
     out
@@ -1959,7 +1981,7 @@ async fn dual_datacenter_delete_refno_ids_insert_ignore() {
             // id 只包含 refno 值，不包含 pe 记录链接或 name。
             "SELECT VALUE record::id(id) FROM datacenter_delete ORDER BY name;",
             // 消费端仍可用 refno 字段 join datacenter_version。
-            "SELECT VALUE type::thing('datacenter_version', record::id(refno)) FROM datacenter_delete ORDER BY name;",
+            "SELECT VALUE type::record('datacenter_version', record::id(refno)) FROM datacenter_delete ORDER BY name;",
         ],
     )
     .await;
@@ -2332,7 +2354,7 @@ struct TraversalProbe {
     dirty_insert_error: Option<String>,
 }
 
-/// 从 `exec_capture` 的 `surrealdb::Value` 序列化文本里数数组元素。
+/// 从 `exec_capture` 的 `surrealdb::types::Value` 序列化文本里数数组元素。
 ///
 /// `SELECT VALUE x` 的顶层是 `{"Array": [...]}` 包装，不是裸数组——直接
 /// `as_array()` 恒为 `None`，会把「命中 2 条」静默读成 0。

@@ -18,6 +18,7 @@
 //! 每行另带名称口径（ADR-098，#138）的「已被接替」：记录所在的库里，现在（`pe`，没有软删的行）有一个叫这个旧位号、
 //! 类型相同、有真实名字的单元，而且它的参考号与记录上的不同。删除、改名两种原因都算；读的时候现算，不落库。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -328,7 +329,7 @@ pub async fn superseded_by_of(
                 .context("查接替的新单元传输失败")?
                 .check()
                 .context("查接替的新单元语句失败")?
-                .take(0)
+                .take_serde(0)
                 .context("解接替的新单元")?;
             for row in rows {
                 if let Some(name) = row.name {
@@ -387,7 +388,7 @@ pub async fn list_delete_records_with(
             .context("读 datacenter_delete 传输失败")?
             .check()
             .context("读 datacenter_delete 语句失败")?
-            .take(0)
+            .take_serde(0)
             .context("解 datacenter_delete 行")?;
         let total = rows.len();
         (rows, total)
@@ -399,8 +400,8 @@ pub async fn list_delete_records_with(
             .context("读 datacenter_delete 传输失败")?
             .check()
             .context("读 datacenter_delete 语句失败")?;
-        let rows: Vec<RawRow> = response.take(0).context("解 datacenter_delete 行")?;
-        let counts: Vec<CountRow> = response.take(1).context("解 datacenter_delete 总数")?;
+        let rows: Vec<RawRow> = response.take_serde(0).context("解 datacenter_delete 行")?;
+        let counts: Vec<CountRow> = response.take_serde(1).context("解 datacenter_delete 总数")?;
         (rows, counts.first().map(|row| row.n).unwrap_or(0))
     };
 
@@ -474,7 +475,7 @@ async fn published_status_of(
             .context("读 datacenter_version 传输失败")?
             .check()
             .context("读 datacenter_version 语句失败")?
-            .take(0)
+            .take_serde(0)
             .context("解 datacenter_version 行")?;
         for row in rows {
             out.insert(row.id.refno(), row.status);
@@ -577,7 +578,7 @@ pub async fn delete_record_tree_with(
         .context("按 ZONE 计数 datacenter_delete 传输失败")?
         .check()
         .context("按 ZONE 计数 datacenter_delete 语句失败")?
-        .take(0)
+        .take_serde(0)
         .context("解 datacenter_delete 按 ZONE 的计数")?;
     let mut unassigned = 0;
     let mut zone_counts = Vec::new();
@@ -594,7 +595,7 @@ pub async fn delete_record_tree_with(
         .context("读 datacenter_delete 传输失败")?
         .check()
         .context("读 datacenter_delete 语句失败")?
-        .take(0)
+        .take_serde(0)
         .context("解 datacenter_delete 行")?;
     let successors = superseded_by_of(db, rows.iter().map(RawRow::identity), rules).await?;
     let mut superseded: HashMap<Option<RefU64>, usize> = HashMap::new();
@@ -633,7 +634,7 @@ async fn zone_rows_of(
             .context("读 ZONE 的 pe 行传输失败")?
             .check()
             .context("读 ZONE 的 pe 行语句失败")?
-            .take(0)
+            .take_serde(0)
             .context("解 ZONE 的 pe 行")?;
         for row in rows {
             out.insert(row.id.refno(), row);
@@ -1012,7 +1013,7 @@ mod tests {
             .expect("count transport")
             .check()
             .expect("count")
-            .take(0)
+            .take_serde(0)
             .expect("count rows");
         assert_eq!(still[0].n, 3, "读者不删行，同一 refno 只保留首次事件");
     }
@@ -1469,7 +1470,7 @@ mod tests {
             .expect("count transport")
             .check()
             .expect("count")
-            .take(0)
+            .take_serde(0)
             .expect("count rows");
         assert_eq!(still[0].n, 7, "标记不落库");
     }

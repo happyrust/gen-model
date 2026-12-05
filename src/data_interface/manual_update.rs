@@ -35,6 +35,7 @@
 //! never rolls back data: 失败根记在任务回执上、该库的模型水位不盖（ADR-071 D3），
 //! 下一次该库任务由镜像里的凭证缺口重新规划——没有 pending 表了（ADR-072 D5）。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::PathBuf;
@@ -49,7 +50,7 @@ use walkdir::WalkDir;
 
 use aios_core::pdms_types::RefU64;
 use aios_core::{NamedAttrMap, NamedAttrValue, RefnoEnum, SUL_DB};
-use surrealdb::sql::Thing;
+use surrealdb::types::RecordId as Thing;
 
 use crate::data_interface::db_file_header::DbBasicInfo;
 
@@ -1385,10 +1386,9 @@ fn render_reverse_index_insert(table: &str, rows: &[(RefnoEnum, RefnoEnum)]) -> 
     format!("INSERT INTO {table} [{values}] RETURN NONE;")
 }
 
-fn decode_reverse_index_attmaps(value: surrealdb::Value) -> anyhow::Result<Vec<NamedAttrMap>> {
-    let values: Vec<surrealdb::sql::Value> = value
-        .into_inner()
-        .try_into()
+fn decode_reverse_index_attmaps(value: surrealdb::types::Value) -> anyhow::Result<Vec<NamedAttrMap>> {
+    let values: Vec<surrealdb::types::Value> = value
+        .into_t()
         .map_err(|e| anyhow::anyhow!("expand reverse-index attribute rows failed: {e}"))?;
     Ok(values.into_iter().map(NamedAttrMap::from).collect())
 }
@@ -1444,7 +1444,7 @@ pub async fn repair_reverse_index_for(referrers: &[RefnoEnum]) -> anyhow::Result
             .query(format!("SELECT VALUE refno.* FROM [{ids}] WHERE !deleted;"))
             .await
             .map_err(|e| anyhow::anyhow!("读取待修复引用者的当前属性失败: {e}"))?;
-        let value: surrealdb::Value = response
+        let value: surrealdb::types::Value = response
             .take(0)
             .map_err(|e| anyhow::anyhow!("解码待修复引用者的当前属性失败: {e}"))?;
         let rows = collect_reverse_index_rows(&decode_reverse_index_attmaps(value)?);
@@ -1504,7 +1504,7 @@ pub async fn rebuild_reverse_index() -> anyhow::Result<ReverseIndexRebuildReport
             .check()
             .map_err(|e| anyhow::anyhow!("load reverse-index source ids statement failed: {e}"))?;
         let source_ids = response
-            .take::<Vec<surrealdb::sql::Thing>>(0)
+            .take::<Vec<surrealdb::types::RecordId>>(0)
             .map_err(|e| anyhow::anyhow!("decode reverse-index source ids failed: {e}"))?;
         let source_ids = source_ids
             .into_iter()
@@ -1528,7 +1528,7 @@ pub async fn rebuild_reverse_index() -> anyhow::Result<ReverseIndexRebuildReport
                 .query(&sql)
                 .await
                 .map_err(|e| anyhow::anyhow!("load reverse-index attribute chunk failed: {e}"))?;
-            let value: surrealdb::Value = response
+            let value: surrealdb::types::Value = response
                 .take(0)
                 .map_err(|e| anyhow::anyhow!("decode reverse-index attribute chunk failed: {e}"))?;
             let attmaps = decode_reverse_index_attmaps(value)?;
@@ -1559,13 +1559,13 @@ pub async fn rebuild_reverse_index() -> anyhow::Result<ReverseIndexRebuildReport
             loop {
                 let sql = format!(
                     "SELECT * FROM {noun} \
-                     WHERE type::is::record(REFNO) AND !record::exists(REFNO) \
+                     WHERE type::is_record(REFNO) AND !record::exists(REFNO) \
                      LIMIT {READ_CHUNK} START {start};"
                 );
                 let mut response = SUL_DB.query(&sql).await.map_err(|e| {
                     anyhow::anyhow!("load orphan noun rows from {noun} failed: {e}")
                 })?;
-                let value: surrealdb::Value = response.take(0).map_err(|e| {
+                let value: surrealdb::types::Value = response.take(0).map_err(|e| {
                     anyhow::anyhow!("decode orphan noun rows from {noun} failed: {e}")
                 })?;
                 let attmaps = decode_reverse_index_attmaps(value)?;
@@ -1600,7 +1600,7 @@ pub async fn rebuild_reverse_index() -> anyhow::Result<ReverseIndexRebuildReport
             "BEGIN TRANSACTION;\n\
              DELETE ref_rev;\n\
              INSERT RELATION INTO ref_rev \
-                 (SELECT type::thing('ref_rev', [in, out]) AS id, in, out FROM {STAGE_TABLE}) \
+                 (SELECT type::record('ref_rev', [in, out]) AS id, in, out FROM {STAGE_TABLE}) \
                  RETURN NONE;\n\
              DELETE {STAGE_TABLE};\n\
              COMMIT TRANSACTION;\n\
@@ -1680,7 +1680,7 @@ async fn fetch_ref_rev_edges_on(
             chunk.join(", ")
         );
         let mut response = db.query(&sql).await?;
-        let rows: Vec<Row> = response.take(0)?;
+        let rows: Vec<Row> = response.take_serde(0)?;
         for row in rows {
             edges.push((
                 pe_thing_to_refno(row.referrer)?,
@@ -1891,7 +1891,7 @@ async fn fetch_base_graph_nodes_on(
             .check()
             .map_err(|error| anyhow::anyhow!("读取 PE/OWNER 图语句失败: {error}"))?;
         let rows = response
-            .take::<Vec<BaselineNodeRow>>(0)
+            .take_serde::<Vec<BaselineNodeRow>>(0)
             .map_err(|error| anyhow::anyhow!("解码 PE/OWNER 图失败: {error}"))?;
         for row in rows {
             let refno = pe_thing_to_refno(row.id)?;
@@ -2374,7 +2374,7 @@ async fn load_non_design_dbnums_on(
         .await?
         .check()
         .map_err(|error| anyhow::anyhow!("load non-design dbnums statement failed: {error}"))?;
-    let rows: Vec<Row> = response.take(0)?;
+    let rows: Vec<Row> = response.take_serde(0)?;
     Ok(rows.into_iter().filter_map(|row| row.dbnum).collect())
 }
 
@@ -2428,7 +2428,7 @@ async fn load_referrer_dbnums_on(
             .check()
             .map_err(|error| anyhow::anyhow!("读取引用者所属库号语句失败: {error}"))?;
         for row in response
-            .take::<Vec<DbnumRow>>(0)
+            .take_serde::<Vec<DbnumRow>>(0)
             .map_err(|error| anyhow::anyhow!("解码引用者所属库号失败: {error}"))?
         {
             if let Some(dbnum) = row.dbnum {
@@ -12281,7 +12281,7 @@ mod live_tests {
             .query("SELECT count() AS count FROM ref_rev GROUP ALL;")
             .await
             .expect("ref_rev count query must execute");
-        let rows: Vec<Cnt> = resp.take(0).unwrap_or_default();
+        let rows: Vec<Cnt> = resp.take_serde(0).unwrap_or_default();
         let n = rows.first().map(|c| c.count).unwrap_or(0);
         println!("ref_rev rows = {n}");
         if n == 0 {

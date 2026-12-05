@@ -74,6 +74,7 @@
 //!   （`file_round`）分两条路：窗口内寄进 `spatial_reconcile` 意图行等 publish 阶段重放，
 //!   窗口外按已提交指针回读——publish 阶段退役，两条路收成一条。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -85,9 +86,9 @@ use e3d_model::elmodl::GeometryId;
 use serde_json::{Value, json};
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
-use surrealdb::sql::{
-    Array as SurArray, Id as SurId, Number as SurNumber, Object as SurObject, Thing as SurThing,
-    Value as SurValue,
+use surrealdb::types::{
+    Array as SurArray, Number as SurNumber, Object as SurObject, RecordId as SurThing,
+    RecordIdKey as SurId, Value as SurValue,
 };
 
 use crate::data_interface::dbnum_state::escape_surql_str;
@@ -859,7 +860,7 @@ async fn slice_sources_on(
 /// 留的是第一轮的几何（同一根真机：老行删掉、关系行落进来了，FTUBE 却指着 2900 那一套孤儿盒），不连着删就是把它们认成新行。
 /// 老行自己指着的 `aabb` / `trans` / `inst_info` 按摘要另键、可能被别的实例共用，**不顺指针删**，留给可达性 GC。没有几何指针的
 /// 属性面行照旧碰不到（模型冷读 `aabb.d != NONE AND world_trans.d != NONE` 本来也看不见它们）。不按本批要写的 id 点删：
-/// 一根两千件就是两千项的 `type::thing()` 数组，正是 [`persist_group`] 给有回执的根改走 `Initial` 要省掉的那笔账；谓词走
+/// 一根两千件就是两千项的 `type::record()` 数组，正是 [`persist_group`] 给有回执的根改走 `Initial` 要省掉的那笔账；谓词走
 /// `idx_inst_relate_anc`，与上面两句同价。
 ///
 /// 形状上照着 [`render_spooled_scope_cleanup`]，但**删的那几句一律点名记录、不下谓词**：
@@ -902,14 +903,14 @@ fn render_slice_delete(packed_roots: &[i64]) -> String {
          LET $slice_keys = array::union($slice_model_keys, $slice_legacy_keys);\n\
          LET $slice_tubes = SELECT id, aabb, world_trans FROM tubi_relate \
          WHERE anc CONTAINSANY [{roots}] AND model_sesno != NONE;\n\
-         LET $slice_infos = $slice_keys.map(|$key| type::thing('inst_info', $key));\n\
+         LET $slice_infos = $slice_keys.map(|$key| type::record('inst_info', $key));\n\
          DELETE (SELECT VALUE id FROM geo_relate WHERE in IN $slice_infos);\n\
          DELETE $slice_infos;\n\
-         DELETE $slice_keys.map(|$key| type::thing('inst_relate', $key));\n\
+         DELETE $slice_keys.map(|$key| type::record('inst_relate', $key));\n\
          DELETE $slice_tubes.map(|$row| $row.id);\n\
-         DELETE $slice_keys.map(|$key| type::thing('aabb', $key));\n\
+         DELETE $slice_keys.map(|$key| type::record('aabb', $key));\n\
          DELETE $slice_tubes.map(|$row| $row.aabb);\n\
-         DELETE $slice_keys.map(|$key| type::thing('trans', $key));\n\
+         DELETE $slice_keys.map(|$key| type::record('trans', $key));\n\
          DELETE $slice_tubes.map(|$row| $row.world_trans);\n"
     )
 }
@@ -1387,7 +1388,7 @@ async fn room_alignment_row_on(
         ))
         .await?
         .check()?
-        .take(0)?;
+        .take_serde(0)?;
     Ok(row.map(|row| {
         (
             row.model_room_generation,
@@ -1947,7 +1948,7 @@ async fn persist_group(
     let render_probe = crate::bench_probe::span("wb.render_group");
     for live in group {
         // 整片删已经把这一根名下的行清干净了，`Incremental` 那组按 id 的删除就是纯重复——
-        // 而它不便宜：一根两千多件时那是四个各两千多项的 `type::thing()` 数组，AMS 8000
+        // 而它不便宜：一根两千多件时那是四个各两千多项的 `type::record()` 数组，AMS 8000
         // 实测整条落库从 16.7 s 涨到 50.3 s，涨的全是这一段。没被整片删覆盖的根（没有回执，
         // 不敢推整片）照旧走 `Incremental`。
         let mode = if live.share.reconciliation_ready() {
@@ -2453,7 +2454,7 @@ pub fn render_records(records: &[ProjectedGeometry], mode: WriteMode) -> anyhow:
 
 /// A rolled-back transaction reports generic failures before the statement that
 /// caused it. Preserve every indexed error so the original cause is actionable.
-fn check_publication_response(mut response: surrealdb::Response) -> anyhow::Result<()> {
+fn check_publication_response(mut response: surrealdb::IndexedResults) -> anyhow::Result<()> {
     let mut errors = response.take_errors().into_iter().collect::<Vec<_>>();
     errors.sort_by_key(|(index, _)| *index);
     if !errors.is_empty() {
@@ -2527,7 +2528,7 @@ impl std::error::Error for BatchPublicationError {}
 /// 批量请求的响应检查：有错就按 [`BatchPublicationError`] 逐根归因返回。
 /// 单根请求继续用 [`check_publication_response`]——那里整条错误天然属于唯一的那一根。
 fn check_batch_publication_response(
-    mut response: surrealdb::Response,
+    mut response: surrealdb::IndexedResults,
     roots: usize,
 ) -> anyhow::Result<()> {
     // 先数再取：`take_errors` 会把出错的条目从响应里摘走。
@@ -2696,7 +2697,7 @@ fn render_spooled_scope_cleanup(root: RefNo) -> String {
     let packed = packed_refno(root);
     let owner = sql_string(&refno_key(root));
     format!(
-        "LET $mirror_owner = type::thing('pe',{owner});\n\
+        "LET $mirror_owner = type::record('pe',{owner});\n\
          LET $mirror_keys_by_anc = SELECT VALUE record::id(id) FROM inst_relate \
          WHERE anc CONTAINS {packed} AND model_sesno != NONE;\n\
          LET $mirror_keys_by_owner = SELECT VALUE record::id(id) FROM inst_relate \
@@ -2712,14 +2713,14 @@ fn render_spooled_scope_cleanup(root: RefNo) -> String {
          LET $mirror_tubes_by_owner = SELECT id, aabb, world_trans FROM tubi_relate \
          WHERE in = $mirror_owner AND model_sesno != NONE;\n\
          LET $mirror_tubes = array::union($mirror_tubes_by_anc, $mirror_tubes_by_owner);\n\
-         LET $mirror_infos = $mirror_keys.map(|$key| type::thing('inst_info', $key));\n\
+         LET $mirror_infos = $mirror_keys.map(|$key| type::record('inst_info', $key));\n\
          DELETE (SELECT VALUE id FROM geo_relate WHERE in IN $mirror_infos);\n\
          DELETE $mirror_infos;\n\
-         DELETE $mirror_keys.map(|$key| type::thing('inst_relate', $key));\n\
+         DELETE $mirror_keys.map(|$key| type::record('inst_relate', $key));\n\
          DELETE $mirror_tubes.map(|$row| $row.id);\n\
-         DELETE $mirror_keys.map(|$key| type::thing('aabb', $key));\n\
+         DELETE $mirror_keys.map(|$key| type::record('aabb', $key));\n\
          DELETE $mirror_tubes.map(|$row| $row.aabb);\n\
-         DELETE $mirror_keys.map(|$key| type::thing('trans', $key));\n\
+         DELETE $mirror_keys.map(|$key| type::record('trans', $key));\n\
          DELETE $mirror_tubes.map(|$row| $row.world_trans);\n"
     )
 }
@@ -2740,7 +2741,7 @@ fn render_spooled_roots_cleanup(roots: &[RefNo]) -> String {
         .join(", ");
     let owners = roots
         .iter()
-        .map(|root| format!("type::thing('pe',{})", sql_string(&refno_key(*root))))
+        .map(|root| format!("type::record('pe',{})", sql_string(&refno_key(*root))))
         .collect::<Vec<_>>()
         .join(", ");
     format!(
@@ -2761,12 +2762,12 @@ fn render_spooled_roots_cleanup(roots: &[RefNo]) -> String {
          WHERE in IN $mirror_owners AND model_sesno != NONE;\n\
          LET $mirror_tubes = array::union($mirror_tubes_by_anc, $mirror_tubes_by_owner);\n\
          IF array::len($mirror_keys) > 0 {{\n\
-             LET $mirror_infos = $mirror_keys.map(|$key| type::thing('inst_info', $key));\n\
+             LET $mirror_infos = $mirror_keys.map(|$key| type::record('inst_info', $key));\n\
              DELETE (SELECT VALUE id FROM geo_relate WHERE in IN $mirror_infos);\n\
              DELETE $mirror_infos;\n\
-             DELETE $mirror_keys.map(|$key| type::thing('inst_relate', $key));\n\
-             DELETE $mirror_keys.map(|$key| type::thing('aabb', $key));\n\
-             DELETE $mirror_keys.map(|$key| type::thing('trans', $key));\n\
+             DELETE $mirror_keys.map(|$key| type::record('inst_relate', $key));\n\
+             DELETE $mirror_keys.map(|$key| type::record('aabb', $key));\n\
+             DELETE $mirror_keys.map(|$key| type::record('trans', $key));\n\
          }};\n\
          IF array::len($mirror_tubes) > 0 {{\n\
              DELETE $mirror_tubes.map(|$row| $row.id);\n\
@@ -2878,10 +2879,10 @@ fn collect_record(
         sql_value(&f32_values(record.world_bounds[1])),
     );
     batch.aabb.push(format!(
-        "{{id:type::thing('aabb',{id_sql}),d:{world_bounds}}}"
+        "{{id:type::record('aabb',{id_sql}),d:{world_bounds}}}"
     ));
     batch.trans.push(format!(
-        "{{id:type::thing('trans',{id_sql}),d:{world_transform}}}"
+        "{{id:type::record('trans',{id_sql}),d:{world_transform}}}"
     ));
     // Plant UI 的平表快路（`query_insts_flat`）读的是 `inst_relate` 行上的这两个副本：
     // 三件（`aabb_d` / `world_trans_d` / `insts_flat`）齐活的行零解引用零子查询直接成型，
@@ -2892,12 +2893,12 @@ fn collect_record(
 
     if let ProjectedShape::Canonical { local_bounds, .. } = &record.shape {
         batch.aabb.push(format!(
-            "{{id:type::thing('aabb',{mesh_id_sql}),d:{{mins:{},maxs:{}}}}}",
+            "{{id:type::record('aabb',{mesh_id_sql}),d:{{mins:{},maxs:{}}}}}",
             sql_value(&f32_values(local_bounds[0])),
             sql_value(&f32_values(local_bounds[1])),
         ));
         batch.inst_geo.insert(mesh_id.to_owned(), format!(
-            "{{id:inst_geo:⟨{mesh_id}⟩,meshed:true,visible:true,bad:false,aabb:type::thing('aabb',{mesh_id_sql})}}"
+            "{{id:inst_geo:⟨{mesh_id}⟩,meshed:true,visible:true,bad:false,aabb:type::record('aabb',{mesh_id_sql})}}"
         ));
     }
 
@@ -2930,18 +2931,18 @@ fn collect_record(
             let local_transform = sql_value(&transform_value(*local_transform));
 
             batch.inst_info.push(format!(
-                "{{id:type::thing('inst_info',{id_sql}),dbnum:{dbnum},noun:{noun},model_sesno:{source_sesno}}}"
+                "{{id:type::record('inst_info',{id_sql}),dbnum:{dbnum},noun:{noun},model_sesno:{source_sesno}}}"
             ));
             batch.geo_relate.push(format!(
-                "{{id:geo_relate:[type::thing('inst_info',{id_sql}),inst_geo:⟨{mesh_id}⟩],in:type::thing('inst_info',{id_sql}),out:inst_geo:⟨{mesh_id}⟩,geom_refno:type::thing('pe',{source_id_sql}),transform:{local_transform},visible:true,geo_type:'Pos'}}"
+                "{{id:geo_relate:[type::record('inst_info',{id_sql}),inst_geo:⟨{mesh_id}⟩],in:type::record('inst_info',{id_sql}),out:inst_geo:⟨{mesh_id}⟩,geom_refno:type::record('pe',{source_id_sql}),transform:{local_transform},visible:true,geo_type:'Pos'}}"
             ));
             batch.inst_relate.push(format!(
-                "{{id:type::thing('inst_relate',{id_sql}),in:type::thing('pe',{source_id_sql}),out:type::thing('inst_info',{id_sql}),booled_id:NONE,booled:false,bad_bool:false,solid:true,generic:{noun},dbnum:{dbnum},anc:{anc},aabb:type::thing('aabb',{id_sql}),world_trans:type::thing('trans',{id_sql}),{flat_copies},insts_flat:[{{geo_hash:{mesh_id_sql},transform:{local_transform}}}],model_sesno:{source_sesno}}}"
+                "{{id:type::record('inst_relate',{id_sql}),in:type::record('pe',{source_id_sql}),out:type::record('inst_info',{id_sql}),booled_id:NONE,booled:false,bad_bool:false,solid:true,generic:{noun},dbnum:{dbnum},anc:{anc},aabb:type::record('aabb',{id_sql}),world_trans:type::record('trans',{id_sql}),{flat_copies},insts_flat:[{{geo_hash:{mesh_id_sql},transform:{local_transform}}}],model_sesno:{source_sesno}}}"
             ));
         }
         ProjectedShape::Baked => {
             batch.inst_relate.push(format!(
-                "{{id:type::thing('inst_relate',{id_sql}),in:type::thing('pe',{source_id_sql}),booled_id:{mesh_id_sql},booled:true,bad_bool:false,solid:true,generic:{noun},dbnum:{dbnum},anc:{anc},aabb:type::thing('aabb',{id_sql}),world_trans:type::thing('trans',{id_sql}),{flat_copies},insts_flat:[{{geo_hash:{mesh_id_sql}}}],model_sesno:{source_sesno}}}"
+                "{{id:type::record('inst_relate',{id_sql}),in:type::record('pe',{source_id_sql}),booled_id:{mesh_id_sql},booled:true,bad_bool:false,solid:true,generic:{noun},dbnum:{dbnum},anc:{anc},aabb:type::record('aabb',{id_sql}),world_trans:type::record('trans',{id_sql}),{flat_copies},insts_flat:[{{geo_hash:{mesh_id_sql}}}],model_sesno:{source_sesno}}}"
             ));
         }
     }
@@ -3022,20 +3023,14 @@ impl BoundBatch {
     }
 }
 
-/// `<表>:<id>`，id 段是字符串——与文本那条路的 `type::thing('<表>','<id>')` 同一个记录。
+/// `<表>:<id>`，id 段是字符串——与文本那条路的 `type::record('<表>','<id>')` 同一个记录。
 fn sur_thing(table: &str, id: &str) -> SurValue {
-    SurValue::Thing(SurThing::from((
-        table.to_owned(),
-        SurId::String(id.to_owned()),
-    )))
+    SurValue::RecordId(SurThing::new(table.to_owned(), SurId::String(id.to_owned())))
 }
 
 /// 复合键那两张表的 id（`geo_relate:[…,…]` / `tubi_relate:[…,…]`）。
 fn sur_keyed_thing(table: &str, key: Vec<SurValue>) -> SurValue {
-    SurValue::Thing(SurThing::from((
-        table.to_owned(),
-        SurId::Array(SurArray::from(key)),
-    )))
+    SurValue::RecordId(SurThing::new(table.to_owned(), SurId::Array(SurArray::from(key))))
 }
 
 fn sur_int(value: u32) -> SurValue {
@@ -3043,11 +3038,8 @@ fn sur_int(value: u32) -> SurValue {
 }
 
 /// 一个 JSON 值搬进 SurrealDB 的值域。
-///
-/// 数值一律落 `Number::Float`。文本那条路是把同一个字面量交给 SurrealQL 词法器，**两边
-/// 未必判成同一个类型**——正是基准要对出来的东西，所以这里不迁就，照 f64 直落。
 fn sur_json(value: Value) -> anyhow::Result<SurValue> {
-    surrealdb::sql::to_value(value).context("JSON 值搬进 SurrealDB 值域")
+    Ok(surrealdb::types::SurrealValue::into_value(value))
 }
 
 fn sur_object<const N: usize>(fields: [(&str, SurValue); N]) -> SurValue {
@@ -3069,7 +3061,7 @@ fn collect_bound_record(
     let id = bracketed_id(record.record_id.as_str())?;
     let source_id = refno_key(record.source_refno);
     let mesh_id = bracketed_id(record.mesh_id.as_str())?;
-    let noun = SurValue::from(record.noun.clone());
+    let noun = SurValue::String(record.noun.clone());
     let dbnum = sur_int(record.dbnum);
     let source_sesno = sur_int(record.source_sesno);
     let anc = sur_json(json!(record.ancestors))?;
@@ -3178,7 +3170,7 @@ fn collect_bound_record(
                 ("geom_refno", sur_thing("pe", &source_id)),
                 ("transform", local_transform.clone()),
                 ("visible", SurValue::Bool(true)),
-                ("geo_type", SurValue::from("Pos")),
+                ("geo_type", SurValue::String("Pos".to_owned())),
             ]));
             batch.inst_relate.push(sur_object([
                 ("id", sur_thing("inst_relate", id)),
@@ -3198,7 +3190,7 @@ fn collect_bound_record(
                 (
                     "insts_flat",
                     SurValue::Array(SurArray::from(vec![sur_object([
-                        ("geo_hash", SurValue::from(mesh_id.to_owned())),
+                        ("geo_hash", SurValue::String(mesh_id.to_owned())),
                         ("transform", local_transform),
                     ])])),
                 ),
@@ -3209,7 +3201,7 @@ fn collect_bound_record(
             batch.inst_relate.push(sur_object([
                 ("id", sur_thing("inst_relate", id)),
                 ("in", sur_thing("pe", &source_id)),
-                ("booled_id", SurValue::from(mesh_id.to_owned())),
+                ("booled_id", SurValue::String(mesh_id.to_owned())),
                 ("booled", SurValue::Bool(true)),
                 ("bad_bool", SurValue::Bool(false)),
                 ("solid", SurValue::Bool(true)),
@@ -3224,7 +3216,7 @@ fn collect_bound_record(
                     "insts_flat",
                     SurValue::Array(SurArray::from(vec![sur_object([(
                         "geo_hash",
-                        SurValue::from(mesh_id.to_owned()),
+                        SurValue::String(mesh_id.to_owned()),
                     )])])),
                 ),
                 ("model_sesno", source_sesno),
@@ -3330,11 +3322,11 @@ fn append_geometry_removal(statements: &mut String, id: &str) {
     // SELECT resolves the indexed IDs first and also includes historical rows
     // inserted without RELATION, which graph traversal alone would miss.
     statements.push_str(&format!(
-        "DELETE (SELECT VALUE id FROM geo_relate WHERE in=type::thing('inst_info',{id}));\n\
-         DELETE type::thing('inst_info',{id});\n\
-         DELETE type::thing('inst_relate',{id});\n\
-         DELETE type::thing('aabb',{id});\n\
-         DELETE type::thing('trans',{id});\n"
+        "DELETE (SELECT VALUE id FROM geo_relate WHERE in=type::record('inst_info',{id}));\n\
+         DELETE type::record('inst_info',{id});\n\
+         DELETE type::record('inst_relate',{id});\n\
+         DELETE type::record('aabb',{id});\n\
+         DELETE type::record('trans',{id});\n"
     ));
 }
 
@@ -3348,7 +3340,7 @@ fn append_geometry_removals(statements: &mut String, ids: &[&str]) {
     for table in ["inst_info", "inst_relate", "aabb", "trans"] {
         let refs = ids
             .iter()
-            .map(|id| format!("type::thing('{table}',{})", sql_string(id)))
+            .map(|id| format!("type::record('{table}',{})", sql_string(id)))
             .collect::<Vec<_>>()
             .join(",");
         statements.push_str(&format!("LET $delete_{table}_ids = [{refs}];\n"));
@@ -3392,12 +3384,12 @@ pub fn publication_transaction(statements: &str) -> String {
 pub fn render_legacy_prefix_cleanup() -> String {
     let mut statements = String::new();
     statements.push_str(
-        "DELETE geo_relate WHERE type::is::string(record::id(in)) \
+        "DELETE geo_relate WHERE type::is_string(record::id(in)) \
          AND string::starts_with(<string>record::id(in), 'direct_');\n",
     );
     for table in ["inst_info", "trans"] {
         statements.push_str(&format!(
-            "DELETE {table} WHERE type::is::string(record::id(id)) \
+            "DELETE {table} WHERE type::is_string(record::id(id)) \
              AND string::starts_with(<string>record::id(id), 'direct_');\n"
         ));
     }
@@ -3406,7 +3398,7 @@ pub fn render_legacy_prefix_cleanup() -> String {
     // 它们的本地盒也就得跟着留。AMS 7997 现场是 22 个。
     statements.push_str(
         "LET $shared_boxes = (SELECT VALUE aabb FROM inst_geo WHERE aabb != NONE);\n\
-         DELETE aabb WHERE type::is::string(record::id(id)) \
+         DELETE aabb WHERE type::is_string(record::id(id)) \
          AND string::starts_with(<string>record::id(id), 'direct_') \
          AND id NOTINSIDE $shared_boxes;\n",
     );
@@ -3459,7 +3451,7 @@ fn render_legacy_prefix_sweep_once() -> String {
         .map(|(table, field)| {
             format!(
                 "(SELECT VALUE id FROM {table} WHERE {field} != NONE \
-                 AND type::is::string(record::id({field})) \
+                 AND type::is_string(record::id({field})) \
                  AND string::starts_with(<string>record::id({field}), 'direct_') LIMIT 1)"
             )
         })
@@ -3694,9 +3686,9 @@ mod tests {
         );
         for target in [
             "DELETE $slice_infos;",
-            "type::thing('inst_relate', $key)",
-            "type::thing('aabb', $key)",
-            "type::thing('trans', $key)",
+            "type::record('inst_relate', $key)",
+            "type::record('aabb', $key)",
+            "type::record('trans', $key)",
             // 管身的盒与变换按几何摘要另键，只能顺指针删，不能从槽位 id 拼。
             "DELETE $slice_tubes.map(|$row| $row.id);",
             "DELETE $slice_tubes.map(|$row| $row.aabb);",
@@ -3705,7 +3697,7 @@ mod tests {
             assert!(sql.contains(target), "{target} 也要跟着整片走: {sql}");
         }
         assert!(
-            !sql.contains("type::thing('aabb', record::id(") && !sql.contains("$slice_tube_keys"),
+            !sql.contains("type::record('aabb', record::id(") && !sql.contains("$slice_tube_keys"),
             "管身的 aabb / trans 不能从 tubi_relate 的槽位 id 拼——那不是它们的键: {sql}"
         );
     }
@@ -4109,14 +4101,13 @@ mod tests {
                     .unwrap()
                     .check()
                     .unwrap()
-                    .take::<surrealdb::Value>(0)
-                    .unwrap()
-                    .into_inner();
+                    .take::<surrealdb::types::Value>(0)
+                    .unwrap();
                 let SurValue::Array(rows) = dumped else {
                     panic!("{} 的查询结果不是数组", table.table);
                 };
-                assert!(!rows.0.is_empty(), "{} 一行都没落下去", table.table);
-                tables.push(rows.0);
+                assert!(!rows.is_empty(), "{} 一行都没落下去", table.table);
+                tables.push(rows.into_inner());
             }
             dumps.push(tables);
         }
@@ -4139,9 +4130,9 @@ mod tests {
         let sql = render_records(&[baked_record()], WriteMode::Initial).expect("render");
         let world = sql_value(&transform_value(DMat4::IDENTITY));
         let expected = format!(
-            "INSERT IGNORE INTO aabb [{{id:type::thing('aabb','24383_73948'),d:{{mins:[0.0,0.0,0.0],maxs:[1.0,2.0,3.0]}}}}];\n\
-             INSERT IGNORE INTO trans [{{id:type::thing('trans','24383_73948'),d:{world}}}];\n\
-             INSERT IGNORE INTO inst_relate [{{id:type::thing('inst_relate','24383_73948'),in:type::thing('pe','24383_73948'),booled_id:'e3d_baked_v2_deadbeef',booled:true,bad_bool:false,solid:true,generic:'EQUI',dbnum:7997,anc:[104724187652316,104724187578369],aabb:type::thing('aabb','24383_73948'),world_trans:type::thing('trans','24383_73948'),aabb_d:{{mins:[0.0,0.0,0.0],maxs:[1.0,2.0,3.0]}},world_trans_d:{world},insts_flat:[{{geo_hash:'e3d_baked_v2_deadbeef'}}],model_sesno:42}}];\n"
+            "INSERT IGNORE INTO aabb [{{id:type::record('aabb','24383_73948'),d:{{mins:[0.0,0.0,0.0],maxs:[1.0,2.0,3.0]}}}}];\n\
+             INSERT IGNORE INTO trans [{{id:type::record('trans','24383_73948'),d:{world}}}];\n\
+             INSERT IGNORE INTO inst_relate [{{id:type::record('inst_relate','24383_73948'),in:type::record('pe','24383_73948'),booled_id:'e3d_baked_v2_deadbeef',booled:true,bad_bool:false,solid:true,generic:'EQUI',dbnum:7997,anc:[104724187652316,104724187578369],aabb:type::record('aabb','24383_73948'),world_trans:type::record('trans','24383_73948'),aabb_d:{{mins:[0.0,0.0,0.0],maxs:[1.0,2.0,3.0]}},world_trans_d:{world},insts_flat:[{{geo_hash:'e3d_baked_v2_deadbeef'}}],model_sesno:42}}];\n"
         );
         assert_eq!(sql, expected.replace("];\n", "] RETURN NONE;\n"));
     }
@@ -4151,11 +4142,11 @@ mod tests {
     #[test]
     fn an_incremental_batch_deletes_the_ids_first() {
         let sql = render_records(&[baked_record()], WriteMode::Incremental).expect("render");
-        let expected_head = "DELETE (SELECT VALUE id FROM geo_relate WHERE in=type::thing('inst_info','24383_73948'));\n\
-             DELETE type::thing('inst_info','24383_73948');\n\
-             DELETE type::thing('inst_relate','24383_73948');\n\
-             DELETE type::thing('aabb','24383_73948');\n\
-             DELETE type::thing('trans','24383_73948');\n";
+        let expected_head = "DELETE (SELECT VALUE id FROM geo_relate WHERE in=type::record('inst_info','24383_73948'));\n\
+             DELETE type::record('inst_info','24383_73948');\n\
+             DELETE type::record('inst_relate','24383_73948');\n\
+             DELETE type::record('aabb','24383_73948');\n\
+             DELETE type::record('trans','24383_73948');\n";
         assert!(sql.starts_with(expected_head), "{sql}");
         assert_eq!(
             &sql[expected_head.len()..],
@@ -4171,7 +4162,7 @@ mod tests {
         let sql = render_records(&[canonical_record()], WriteMode::Initial).expect("render");
         let local = sql_value(&transform_value(DMat4::IDENTITY));
         assert!(sql.contains(
-            "{id:type::thing('aabb','123456789'),d:{mins:[-1.0,-1.0,0.0],maxs:[1.0,1.0,2.0]}}"
+            "{id:type::record('aabb','123456789'),d:{mins:[-1.0,-1.0,0.0],maxs:[1.0,1.0,2.0]}}"
         ));
         assert_eq!(
             sql.matches("INSERT IGNORE INTO trans [").count(),
@@ -4179,10 +4170,10 @@ mod tests {
             "trans 表一个元素只占一行：本地变换写在 geo_relate 边上"
         );
         assert!(sql.contains(
-            "{id:inst_geo:⟨123456789⟩,meshed:true,visible:true,bad:false,aabb:type::thing('aabb','123456789')}"
+            "{id:inst_geo:⟨123456789⟩,meshed:true,visible:true,bad:false,aabb:type::record('aabb','123456789')}"
         ));
         assert!(sql.contains(&format!(
-            "{{id:geo_relate:[type::thing('inst_info','24383_73948'),inst_geo:⟨123456789⟩],in:type::thing('inst_info','24383_73948'),out:inst_geo:⟨123456789⟩,geom_refno:type::thing('pe','24383_73948'),transform:{local},visible:true,geo_type:'Pos'}}"
+            "{{id:geo_relate:[type::record('inst_info','24383_73948'),inst_geo:⟨123456789⟩],in:type::record('inst_info','24383_73948'),out:inst_geo:⟨123456789⟩,geom_refno:type::record('pe','24383_73948'),transform:{local},visible:true,geo_type:'Pos'}}"
         )));
         assert!(sql.contains(&format!(
             "insts_flat:[{{geo_hash:'123456789',transform:{local}}}]"
@@ -4259,10 +4250,10 @@ mod tests {
     #[test]
     fn a_removal_never_deletes_a_shared_mesh() {
         let sql = render_removals(&[TUBE_A.into()]);
-        assert!(sql.contains(&format!("DELETE type::thing('inst_relate','{TUBE_A}');")));
-        assert!(sql.contains(&format!("DELETE type::thing('inst_info','{TUBE_A}');")));
-        assert!(sql.contains(&format!("DELETE type::thing('aabb','{TUBE_A}');")));
-        assert!(sql.contains(&format!("DELETE type::thing('trans','{TUBE_A}');")));
+        assert!(sql.contains(&format!("DELETE type::record('inst_relate','{TUBE_A}');")));
+        assert!(sql.contains(&format!("DELETE type::record('inst_info','{TUBE_A}');")));
+        assert!(sql.contains(&format!("DELETE type::record('aabb','{TUBE_A}');")));
+        assert!(sql.contains(&format!("DELETE type::record('trans','{TUBE_A}');")));
         assert!(!sql.contains("DELETE inst_geo"));
         assert!(!sql.contains(".mesh"));
     }
@@ -4361,7 +4352,7 @@ mod tests {
     /// 谓词里引用的 `$参数` 照生产的样子先 `LET` 再用（值从 `bindings` 里取），测的是
     /// 「参数数组 + IN」「参数记录 + =」这些真实形状，不是内联字面量。计划里带记录 id
     /// （`geo_relate` 那句的 `value` 是一串 `inst_info:…`）过不了 `serde_json::Value`，
-    /// 所以按 `surrealdb::Value` 取、用它的 Display 当文本比对。
+    /// 所以按 `surrealdb::types::Value` 取、用它的 Display 当文本比对。
     async fn assert_delete_block_never_iterates_a_table(
         db: &Surreal<Any>,
         sql: &str,
@@ -4399,8 +4390,8 @@ mod tests {
                 .collect::<Vec<_>>();
             let sql = format!("{}{select} EXPLAIN FULL;", prelude.concat());
             let mut response = db.query(sql).await.unwrap().check().unwrap();
-            let plan: surrealdb::Value = response.take(prelude.len()).unwrap();
-            plan.to_string()
+            let plan: surrealdb::types::Value = response.take(prelude.len()).unwrap();
+            <surrealdb::types::Value as surrealdb::types::ToSql>::to_sql(&plan)
         }
 
         let mut predicated = Vec::new();
@@ -4423,7 +4414,7 @@ mod tests {
                     let plan = explain(db, &select, bindings).await;
                     let index = expected_index(&select);
                     assert!(
-                        !plan.contains("Iterate Table") && plan.contains(&index),
+                        !plan.contains("TableScan") && plan.contains(&index),
                         "{statement} must be planned through {index}, plan: {plan}"
                     );
                     predicated.push(statement.to_owned());
@@ -4518,7 +4509,7 @@ mod tests {
             &db,
             &sql,
             &[
-                ("$mirror_owner", "type::thing('pe','7997_1')"),
+                ("$mirror_owner", "type::record('pe','7997_1')"),
                 ("$mirror_infos", "[inst_info:a, inst_info:b]"),
             ],
         )
@@ -4592,7 +4583,7 @@ mod tests {
             .query(
                 "SELECT <string>in AS refno, anc[1] AS owner_packed, generic, \
                  aabb != NONE AS has_aabb, aabb_d, world_trans_d, insts_flat, booled_id \
-                 FROM type::thing('inst_relate','24383_73948');",
+                 FROM type::record('inst_relate','24383_73948');",
             )
             .await
             .expect("flat")
@@ -4637,7 +4628,7 @@ mod tests {
                 "SELECT (select (transform ?? trans.d) as transform, record::id(out) as geo_hash \
                  from out->geo_relate \
                  where visible && out.meshed && (transform ?? trans.d) != none && geo_type='Pos') \
-                 AS insts FROM type::thing('inst_relate','24383_500');",
+                 AS insts FROM type::record('inst_relate','24383_500');",
             )
             .await
             .expect("insts")
@@ -4656,13 +4647,13 @@ mod tests {
     async fn the_one_shot_sweep_takes_the_old_namespace_and_leaves_the_new_rows() {
         let db = surreal_mem().await;
         db.query(
-            "CREATE type::thing('inst_info','direct_24383_73948');\
-             CREATE type::thing('aabb','direct_world_24383_73948');\
-             CREATE type::thing('trans','direct_world_24383_73948');\
-             CREATE type::thing('trans','direct_local_24383_73948');\
-             CREATE type::thing('inst_info','24383_73948');\
-             CREATE type::thing('aabb','24383_73948');\
-             CREATE type::thing('trans','24383_73948_local');",
+            "CREATE type::record('inst_info','direct_24383_73948');\
+             CREATE type::record('aabb','direct_world_24383_73948');\
+             CREATE type::record('trans','direct_world_24383_73948');\
+             CREATE type::record('trans','direct_local_24383_73948');\
+             CREATE type::record('inst_info','24383_73948');\
+             CREATE type::record('aabb','24383_73948');\
+             CREATE type::record('trans','24383_73948_local');",
         )
         .await
         .expect("seed")
@@ -4716,8 +4707,8 @@ mod tests {
             .next()
             .expect("production half");
         for forbidden in [
-            "type::thing('gen_root'",
-            "type::thing('root_dependency'",
+            "type::record('gen_root'",
+            "type::record('root_dependency'",
             "publication_status='ready'",
         ] {
             assert!(
@@ -4753,7 +4744,7 @@ mod tests {
                 && !sql.contains("$mirror_legacy_by_owner.map"),
             "老行自己的摘要键盒 / 变换不许顺指针删: {sql}"
         );
-        assert!(sql.contains("DELETE $mirror_keys.map(|$key| type::thing('inst_relate', $key));"));
+        assert!(sql.contains("DELETE $mirror_keys.map(|$key| type::record('inst_relate', $key));"));
         assert!(
             !sql.contains("DELETE inst_relate WHERE") && !sql.contains("DELETE aabb WHERE"),
             "spool 清理与整片删同一套纪律：点名删，不下谓词: {sql}"
@@ -5397,13 +5388,12 @@ mod tests {
                 .expect("dump")
                 .check()
                 .expect("dump statement")
-                .take::<surrealdb::Value>(0)
-                .expect("dump rows")
-                .into_inner();
+                .take::<surrealdb::types::Value>(0)
+                .expect("dump rows");
             let SurValue::Array(rows) = dumped else {
                 panic!("{table} 的查询结果不是数组");
             };
-            rows.0
+            rows.into_inner()
                 .into_iter()
                 .map(|mut row| {
                     if let SurValue::Object(object) = &mut row {
@@ -5915,12 +5905,12 @@ mod tests {
         }
         // 树上的盒与库里落下的 aabb.d 是同一份值。
         let mut response = db
-            .query("SELECT VALUE aabb.d FROM type::thing('inst_relate', '24383_500');")
+            .query("SELECT VALUE aabb.d FROM type::record('inst_relate', '24383_500');")
             .await
             .expect("aabb query")
             .check()
             .expect("aabb statement");
-        let landed: Option<parry3d::bounding_volume::Aabb> = response.take(0).expect("aabb row");
+        let landed: Option<parry3d::bounding_volume::Aabb> = response.take_serde(0).expect("aabb row");
         assert_eq!(landed, Some(expect_box(&moved_again)));
 
         crate::fast_model::aabb_tree::evict_tree_entries_for_test(&sources).await;
@@ -6078,7 +6068,7 @@ mod tests {
             .check()
             .expect("publish statements");
         let mut response = db
-            .query("SELECT VALUE generic FROM type::thing('inst_relate','24383_73948');")
+            .query("SELECT VALUE generic FROM type::record('inst_relate','24383_73948');")
             .await
             .expect("generic")
             .check()
@@ -6117,8 +6107,8 @@ mod tests {
         let db = surreal_mem().await;
         seed_legacy_namespace(&db).await;
         db.query(
-            "CREATE type::thing('inst_relate','24383_73948') SET \
-             aabb=type::thing('aabb','direct_world_24383_73948');",
+            "CREATE type::record('inst_relate','24383_73948') SET \
+             aabb=type::record('aabb','direct_world_24383_73948');",
         )
         .await
         .expect("seed live pointer")
@@ -6132,8 +6122,8 @@ mod tests {
 
         // 指针改指新命名空间（= 这一根被重生成过了），旧行这才真的悬空。
         db.query(
-            "UPDATE type::thing('inst_relate','24383_73948') SET \
-             aabb=type::thing('aabb','24383_73948');",
+            "UPDATE type::record('inst_relate','24383_73948') SET \
+             aabb=type::record('aabb','24383_73948');",
         )
         .await
         .expect("repoint")
@@ -6153,12 +6143,12 @@ mod tests {
     async fn the_legacy_sweep_keeps_the_shared_boxes_that_inst_geo_still_points_at() {
         let db = surreal_mem().await;
         db.query(
-            "CREATE type::thing('aabb','direct_shared_123456789');\
-             CREATE type::thing('aabb','direct_world_24383_73948');\
-             CREATE inst_geo:⟨123456789⟩ SET aabb=type::thing('aabb','direct_shared_123456789');\
-             CREATE type::thing('inst_info','direct_24383_73948');\
-             CREATE type::thing('trans','direct_local_24383_73948');\
-             INSERT RELATION IGNORE INTO geo_relate [{id:geo_relate:[type::thing('inst_info','direct_24383_73948'),inst_geo:⟨123456789⟩],in:type::thing('inst_info','direct_24383_73948'),out:inst_geo:⟨123456789⟩}];",
+            "CREATE type::record('aabb','direct_shared_123456789');\
+             CREATE type::record('aabb','direct_world_24383_73948');\
+             CREATE inst_geo:⟨123456789⟩ SET aabb=type::record('aabb','direct_shared_123456789');\
+             CREATE type::record('inst_info','direct_24383_73948');\
+             CREATE type::record('trans','direct_local_24383_73948');\
+             INSERT RELATION IGNORE INTO geo_relate [{id:geo_relate:[type::record('inst_info','direct_24383_73948'),inst_geo:⟨123456789⟩],in:type::record('inst_info','direct_24383_73948'),out:inst_geo:⟨123456789⟩}];",
         )
         .await
         .expect("seed")
@@ -6197,7 +6187,7 @@ mod tests {
         assert_eq!(count(&db, "inst_info").await, 0, "旧命名空间该被扫走");
 
         // 再摆一行旧格式的：标记已经盖上，这一次不该再扫。
-        db.query("CREATE type::thing('inst_info','direct_24383_500');")
+        db.query("CREATE type::record('inst_info','direct_24383_500');")
             .await
             .expect("reseed legacy")
             .check()
@@ -6208,8 +6198,8 @@ mod tests {
 
     async fn seed_legacy_namespace(db: &Surreal<Any>) {
         db.query(
-            "CREATE type::thing('inst_info','direct_24383_73948');\
-             CREATE type::thing('aabb','direct_world_24383_73948');",
+            "CREATE type::record('inst_info','direct_24383_73948');\
+             CREATE type::record('aabb','direct_world_24383_73948');",
         )
         .await
         .expect("seed legacy")
@@ -6617,7 +6607,7 @@ mod tests {
             .check()
             .expect("room edge statement");
         let mut edges = response
-            .take::<Vec<Edge>>(0)
+            .take_serde::<Vec<Edge>>(0)
             .expect("room edge rows")
             .into_iter()
             .map(|edge| format!("{}->{}", edge.i, edge.o))
@@ -7322,7 +7312,7 @@ mod tests {
                 .check()
                 .expect("topology statement");
             let mut edges = response
-                .take::<Vec<Edge>>(0)
+                .take_serde::<Vec<Edge>>(0)
                 .expect("topology rows")
                 .into_iter()
                 .map(|edge| format!("{}->{} {}", edge.i, edge.o, edge.room_num))
@@ -9151,7 +9141,7 @@ mod tests {
             "顺序：渲几何 → 房间边 → 装块 → 提交"
         );
         assert!(
-            !group.contains("type::thing('gen_root'") && !group.contains("receipt_body"),
+            !group.contains("type::record('gen_root'") && !group.contains("receipt_body"),
             "persist_group 不再渲任何逐根回执行（ADR-079）"
         );
         let accept = production
@@ -9334,8 +9324,8 @@ mod tests {
             std::env::var("AIOS_TESTBED_WS").unwrap_or_else(|_| "ws://127.0.0.1:8019".to_string());
         let db = surrealdb::engine::any::connect(endpoint).await?;
         db.signin(Root {
-            username: "root",
-            password: "root",
+            username: "root".to_string(),
+            password: "root".to_string(),
         })
         .await?;
         let database = format!("r22_{}_{}", std::process::id(), rand::random::<u32>());
@@ -9414,7 +9404,7 @@ mod tests {
             let mut response = db
                 .query(
                     "RETURN array::len((SELECT VALUE id FROM geo_relate \
-                     WHERE in=type::thing('inst_info','24383_9999')));",
+                     WHERE in=type::record('inst_info','24383_9999')));",
                 )
                 .await?
                 .check()?;
@@ -9528,7 +9518,7 @@ mod tests {
         let mut response = db
             .query(format!(
                 "RETURN array::len((SELECT VALUE id FROM {table} \
-                 WHERE id=type::thing('{table}','{id}')));"
+                 WHERE id=type::record('{table}','{id}')));"
             ))
             .await
             .expect("count record")
@@ -9978,7 +9968,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(top_selects.len(), 7, "{top_selects:?}");
         for select in &top_selects {
-            let owners = "[type::thing('pe','7997_1'), type::thing('pe','7997_2'), type::thing('pe','7997_3')]";
+            let owners = "[type::record('pe','7997_1'), type::record('pe','7997_2'), type::record('pe','7997_3')]";
             let full_sql = if select.contains("$mirror_owners") {
                 format!("LET $mirror_owners = {owners};\n{select} EXPLAIN FULL;")
             } else if select.contains("$mirror_infos") {
@@ -9988,9 +9978,10 @@ mod tests {
             };
             let take_idx = usize::from(select.contains("$mirror_owners") || select.contains("$mirror_infos"));
             let mut resp = db.query(full_sql).await.unwrap().check().unwrap();
-            let plan = resp.take::<surrealdb::Value>(take_idx).unwrap().to_string();
+            let plan_val = resp.take::<surrealdb::types::Value>(take_idx).unwrap();
+            let plan = <surrealdb::types::Value as surrealdb::types::ToSql>::to_sql(&plan_val);
             assert!(
-                !plan.contains("Iterate Table")
+                !plan.contains("TableScan")
                     && (plan.contains("idx_inst_relate_anc")
                         || plan.contains("idx_inst_relate_in")
                         || plan.contains("idx_tubi_relate_anc")
@@ -10051,7 +10042,10 @@ mod tests {
         db_batched.query(batch_sql).await.unwrap().check().unwrap();
         let mut resp_a = db_batched.query(dump_sql).await.unwrap().check().unwrap();
         let dump_a = (0..8)
-            .map(|i| resp_a.take::<surrealdb::Value>(i).unwrap().to_string())
+            .map(|i| {
+                let v = resp_a.take::<surrealdb::types::Value>(i).unwrap();
+                <surrealdb::types::Value as surrealdb::types::ToSql>::to_sql(&v)
+            })
             .collect::<Vec<_>>();
 
         let db_serial = surreal_mem().await;
@@ -10062,7 +10056,10 @@ mod tests {
         }
         let mut resp_b = db_serial.query(dump_sql).await.unwrap().check().unwrap();
         let dump_b = (0..8)
-            .map(|i| resp_b.take::<surrealdb::Value>(i).unwrap().to_string())
+            .map(|i| {
+                let v = resp_b.take::<surrealdb::types::Value>(i).unwrap();
+                <surrealdb::types::Value as surrealdb::types::ToSql>::to_sql(&v)
+            })
             .collect::<Vec<_>>();
 
         assert_eq!(dump_a, dump_b, "合批墓碑与逐根墓碑后的 8 张表状态必须逐行相同");

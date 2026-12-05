@@ -5,6 +5,7 @@
 //! is rendered first; DESI/read-through snapshots are then offered to a bounded
 //! best-effort queue.  Queue or database failure never changes the file result.
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::HashSet;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
@@ -655,7 +656,7 @@ impl ElementAttributeService {
             ))
             .await?
             .check()?;
-        let rows: Vec<CachedRow> = response.take(0)?;
+        let rows: Vec<CachedRow> = response.take_serde(0)?;
         let mut groups: BTreeMap<(i32, String, PathBuf, u32), Vec<e3d_io::refno::RefNo>> =
             BTreeMap::new();
         let mut missing: BTreeMap<i32, Vec<String>> = BTreeMap::new();

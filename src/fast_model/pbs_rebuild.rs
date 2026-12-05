@@ -6,6 +6,7 @@
 //! 回执两处：进程内一份给 `/api/v1/health → pbs`；库里一份在 `pbs_build:main.receipt`，存整段 JSON 文本
 //! （与 `room_build:main.reinit_receipt` 同一种存法），重启后读回。「没数」与「0」分开：数不出来的那一格是 `null`。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -365,7 +366,7 @@ pub(crate) async fn write_receipt_on(db: &Surreal<Any>, receipt: &PbsReceipt) ->
 pub(crate) async fn read_receipt_on(db: &Surreal<Any>) -> anyhow::Result<Option<PbsReceipt>> {
     let mut response = db
         .query(
-            "SELECT VALUE (IF type::is::string(receipt) THEN receipt ELSE NONE END) FROM pbs_build:main;",
+            "SELECT VALUE (IF type::is_string(receipt) THEN receipt ELSE NONE END) FROM pbs_build:main;",
         )
         .await?
         .check()?;
@@ -435,7 +436,7 @@ pub(crate) async fn count_tables_on(db: &Surreal<Any>) -> anyhow::Result<TableCo
         )
         .await?
         .check()?;
-    let counts: Option<TableCounts> = response.take(0)?;
+    let counts: Option<TableCounts> = response.take_serde(0)?;
     Ok(counts.unwrap_or_default())
 }
 
@@ -469,7 +470,7 @@ pub(crate) async fn clear_pbs_tables_on(
         .and_then(|response| response.check())?;
     let counted = response.num_statements().saturating_sub(1);
     let counts = response
-        .take::<Option<TableCounts>>(counted)
+        .take_serde::<Option<TableCounts>>(counted)
         .unwrap_or_else(|error| {
             eprintln!("[PBS 重建] 清理已提交，但清理前的行数取不出来（回执里这几格留空）: {error}");
             None
@@ -719,7 +720,7 @@ async fn registered_room_list_on(
         ))
         .await?
         .check()?;
-    let rows: Vec<RoomFrmwRow> = response.take(0)?;
+    let rows: Vec<RoomFrmwRow> = response.take_serde(0)?;
     let frmws: HashMap<RefU64, RoomFrmwRow> = rows.into_iter().map(|row| (row.id.refno(), row)).collect();
     let mut unnamed = Vec::new();
     for (refno, room_num) in registered {

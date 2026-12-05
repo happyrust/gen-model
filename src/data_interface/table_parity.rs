@@ -92,7 +92,7 @@ pub async fn table_names(db: &Surreal<Any>) -> anyhow::Result<Vec<String>> {
         .query("INFO FOR DB")
         .await
         .map_err(|error| anyhow::anyhow!("INFO FOR DB 失败: {error}"))?;
-    let info: surrealdb::Value = response
+    let info: surrealdb::types::Value = response
         .take(0)
         .map_err(|error| anyhow::anyhow!("读取 INFO FOR DB 结果失败: {error}"))?;
     let info_json = serde_json::to_value(&info)?;
@@ -110,7 +110,7 @@ async fn rows_text(db: &Surreal<Any>, table: &str) -> anyhow::Result<String> {
         .query(format!("SELECT * FROM `{table}` ORDER BY id"))
         .await
         .map_err(|error| anyhow::anyhow!("读取表 {table} 失败: {error}"))?;
-    let rows: surrealdb::Value = response
+    let rows: surrealdb::types::Value = response
         .take(0)
         .map_err(|error| anyhow::anyhow!("取表 {table} 行失败: {error}"))?;
     Ok(serde_json::to_string(&rows)?)

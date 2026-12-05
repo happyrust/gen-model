@@ -1,3 +1,4 @@
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use crate::fast_model::utils::save_transforms_to_surreal;
 use aios_core::{RefU64, RefnoEnum, SUL_DB, gen_bytes_hash, query_neareast_along_axis};
 use bevy_transform::components::Transform;
@@ -136,7 +137,7 @@ pub(crate) async fn clear_soft_deleted_equip_rows() -> anyhow::Result<()> {
     SUL_DB
         .query(
             "DELETE nearest_relate WHERE in.deleted = true; \
-             DELETE cal_equi WHERE type::thing('pe', record::id(id)).deleted = true;",
+             DELETE cal_equi WHERE type::record('pe', record::id(id)).deleted = true;",
         )
         .await?
         .check()?;
@@ -425,7 +426,7 @@ async fn floor_dependents(floors: &[RefnoEnum]) -> anyhow::Result<Vec<Node>> {
 
 fn soft_deleted_floor_dependents_sql() -> &'static str {
     "SELECT in AS id, in.noun AS noun, in.deleted AS deleted FROM nearest_relate \
-     WHERE type::thing('pe', record::id(out)).deleted = true;"
+     WHERE type::record('pe', record::id(out)).deleted = true;"
 }
 
 fn floor_dependents_sql(floors: &[RefnoEnum]) -> String {
@@ -481,13 +482,13 @@ const COLUMN_LOOKUP_BATCH: usize = 2000;
 
 #[derive(Debug, serde::Deserialize)]
 struct ColumnRow {
-    id: surrealdb::sql::Thing,
+    id: surrealdb::types::RecordId,
     noun: Option<String>,
     deleted: Option<bool>,
-    o1: Option<surrealdb::sql::Thing>,
+    o1: Option<surrealdb::types::RecordId>,
     n1: Option<String>,
     d1: Option<bool>,
-    o2: Option<surrealdb::sql::Thing>,
+    o2: Option<surrealdb::types::RecordId>,
     n2: Option<String>,
     d2: Option<bool>,
 }
@@ -521,7 +522,7 @@ async fn column_dependents(
     deadline: Option<Instant>,
 ) -> anyhow::Result<(Vec<Node>, bool)> {
     let to_node =
-        |id: Option<surrealdb::sql::Thing>, noun: Option<String>, deleted: Option<bool>| {
+        |id: Option<surrealdb::types::RecordId>, noun: Option<String>, deleted: Option<bool>| {
             let refno = crate::data_interface::helper::pe_thing_to_refno(id?).ok()?;
             Some((refno, noun, deleted.unwrap_or(false)))
         };
@@ -542,7 +543,7 @@ async fn column_dependents(
             ))
             .await?
             .check()?;
-        let rows: Vec<ColumnRow> = response.take(0)?;
+        let rows: Vec<ColumnRow> = response.take_serde(0)?;
         nodes.extend(rows.into_iter().filter_map(|row| {
             floor_dependent_of(ColumnLink {
                 node: to_node(Some(row.id), row.noun, row.deleted)?,
@@ -556,7 +557,7 @@ async fn column_dependents(
 
 #[derive(Debug, serde::Deserialize)]
 struct PeNode {
-    id: surrealdb::sql::Thing,
+    id: surrealdb::types::RecordId,
     noun: Option<String>,
     deleted: Option<bool>,
 }
@@ -624,8 +625,8 @@ impl EquipScan {
 fn child_aabbs_raw_expr(e: &str) -> String {
     format!(
         "array::flatten([\
-         array::map((SELECT VALUE in FROM {e}<-pe_owner), |$c| type::thing('inst_relate', record::id($c)).aabb.d), \
-         array::map((SELECT VALUE in FROM {e}<-pe_owner<-pe<-pe_owner), |$c| type::thing('inst_relate', record::id($c)).aabb.d)\
+         array::map((SELECT VALUE in FROM {e}<-pe_owner), |$c| type::record('inst_relate', record::id($c)).aabb.d), \
+         array::map((SELECT VALUE in FROM {e}<-pe_owner<-pe<-pe_owner), |$c| type::record('inst_relate', record::id($c)).aabb.d)\
          ])"
     )
 }
@@ -648,7 +649,7 @@ fn pe_keys(refnos: &[RefnoEnum]) -> String {
 
 async fn fetch_nodes(sql: String) -> anyhow::Result<Vec<(RefnoEnum, Option<String>, bool)>> {
     let mut response = SUL_DB.query(sql).await?.check()?;
-    let rows: Vec<PeNode> = response.take(0)?;
+    let rows: Vec<PeNode> = response.take_serde(0)?;
     Ok(rows
         .into_iter()
         .filter_map(|row| {
@@ -785,7 +786,7 @@ async fn relink_floor(equip: RefnoEnum) -> anyhow::Result<bool> {
                 .await?
                 .check()?;
             // 读不出来是数据异常，不是「脚下没有楼板」：上抛，旧边原样留着。
-            response.take(0)?
+            response.take_serde(0)?
         }
     };
     let nearest = nearest_floor_below(&aabbs).await;
@@ -967,11 +968,11 @@ async fn nearest_floor_among(
 /// 全量路径的设备枚举口径：与增量路径同源（`pe` + 未软删）。
 ///
 /// 这里曾经写成 `select value record::id(id) from EQUI where
-/// type::thing("cal_equi", record::id(id)) != none`。两处都有问题：
+/// type::record("cal_equi", record::id(id)) != none`。两处都有问题：
 ///
-/// 1. **`type::thing(...) != none` 是恒真谓词，什么都没过滤。** `type::thing` 只
+/// 1. **`type::record(...) != none` 是恒真谓词，什么都没过滤。** `type::thing` 只
 ///    按表名 + id 构造一个 `Thing`（记录指针），不查这条记录是否存在；真库实测
-///    `type::thing('cal_equi', '999999_999999') != none` 返回 `true`。所以这行读起来
+///    `type::record('cal_equi', '999999_999999') != none` 返回 `true`。所以这行读起来
 ///    像「只处理已经有 `cal_equi` 行的设备」，实际等价于裸的 `FROM EQUI`——判断
 ///    存在性要用 `record::exists()`。这段误导性的谓词留着只会让人以为这里有过滤。
 /// 2. **它按 `EQUI` 类型表枚举，且没有 `deleted` 过滤。** `EQUI` 类型表根本没有
@@ -1145,7 +1146,7 @@ async fn child_aabbs_batch(
                             ))
                             .await?
                             .check()?;
-                        for row in response.take::<Vec<ChildAabbRow>>(0)? {
+                        for row in response.take_serde::<Vec<ChildAabbRow>>(0)? {
                             if let Some(aabb) = row.aabb {
                                 aabb_by_child.insert(row.key, aabb);
                             }
@@ -1175,7 +1176,7 @@ async fn child_aabbs_batch(
             ))
             .await?
             .check()?;
-        let rows: Vec<Row> = response.take(0)?;
+        let rows: Vec<Row> = response.take_serde(0)?;
         for row in rows {
             result.insert(row.id, row.aabbs);
         }
@@ -1304,19 +1305,19 @@ mod nearest_floor_live_tests {
                 child_aabbs_expr("$this.id")
             ))
             .await?;
-        let ids: Vec<surrealdb::sql::Thing> = r.take(0)?;
+        let ids: Vec<surrealdb::types::RecordId> = r.take(0)?;
         if ids.is_empty() {
             eprintln!("库里没有「子件混 NONE」的设备，跳过");
             return Ok(());
         }
-        let key = format!("{}", ids[0]);
+        let key = aios_core::rs_surreal::record_id_to_sql(&ids[0]);
 
         // 不过滤：必然失败。这是本条钉的立论基础——如果哪天不失败了，说明
         // Aabb 的 Deserialize 放宽了，本模块里的 array::filter 就可以撤。
         let raw = format!("RETURN {};", child_aabbs_raw_expr(&key));
         let mut resp = SUL_DB.query(raw).await?;
         assert!(
-            resp.take::<Vec<Aabb>>(0).is_err(),
+            resp.take_serde::<Vec<Aabb>>(0).is_err(),
             "含 NONE 的数组本该反序列化失败；若这里通过了，说明 Aabb 的 \
              Deserialize 已放宽，equip_model 里的 array::filter 可以撤"
         );
@@ -1324,7 +1325,7 @@ mod nearest_floor_live_tests {
         // 过滤后：必须成功且非空。
         let filtered = format!("RETURN {};", child_aabbs_expr(&key));
         let mut resp = SUL_DB.query(filtered).await?;
-        let aabbs: Vec<Aabb> = resp.take(0)?;
+        let aabbs: Vec<Aabb> = resp.take_serde(0)?;
         assert!(
             !aabbs.is_empty(),
             "{key} 过滤掉 NONE 之后仍有子件几何，不该为空"
@@ -1935,7 +1936,7 @@ mod incremental_live_tests {
             ))
             .await?
             .check()?;
-        let found: Vec<surrealdb::sql::Thing> = r.take(0)?;
+        let found: Vec<surrealdb::types::RecordId> = r.take(0)?;
         let root = pe_thing_to_refno(
             found
                 .into_iter()
@@ -1950,7 +1951,7 @@ mod incremental_live_tests {
             ))
             .await?
             .check()?;
-        let things: Vec<surrealdb::sql::Thing> = r.take(0)?;
+        let things: Vec<surrealdb::types::RecordId> = r.take(0)?;
         let equips = things
             .into_iter()
             .map(pe_thing_to_refno)
@@ -2023,12 +2024,12 @@ mod incremental_live_tests {
         // 楼板的生成根是它的 CFLOOR（generation_root.rs），取一个下面有楼板被挂着的。
         let mut r = SUL_DB
             .query(
-                "SELECT VALUE type::thing('pe', record::id(out)).owner FROM nearest_relate \
-                 WHERE type::thing('pe', record::id(out)).owner.noun = 'CFLOOR' LIMIT 1;",
+                "SELECT VALUE type::record('pe', record::id(out)).owner FROM nearest_relate \
+                 WHERE type::record('pe', record::id(out)).owner.noun = 'CFLOOR' LIMIT 1;",
             )
             .await?
             .check()?;
-        let found: Vec<surrealdb::sql::Thing> = r.take(0)?;
+        let found: Vec<surrealdb::types::RecordId> = r.take(0)?;
         let root = pe_thing_to_refno(
             found
                 .into_iter()
@@ -2038,13 +2039,13 @@ mod incremental_live_tests {
         let mut r = SUL_DB
             .query(format!(
                 "SELECT VALUE in FROM nearest_relate WHERE \
-                 type::thing('pe', record::id(out)).owner = {} AND in.deleted != true;",
+                 type::record('pe', record::id(out)).owner = {} AND in.deleted != true;",
                 root.to_pe_key()
             ))
             .await?
             .check()?;
         let dependents = r
-            .take::<Vec<surrealdb::sql::Thing>>(0)?
+            .take::<Vec<surrealdb::types::RecordId>>(0)?
             .into_iter()
             .map(pe_thing_to_refno)
             .collect::<Result<std::collections::BTreeSet<_>, _>>()?
@@ -2092,18 +2093,18 @@ mod incremental_live_tests {
         // 挑一台挂在 CFLOOR 楼板上的设备，记下它的根与边，然后删边：此时现有边反查找不到它。
         let mut r = SUL_DB
             .query(
-                "SELECT in AS equip, type::thing('pe', record::id(out)).owner AS root FROM nearest_relate \
+                "SELECT in AS equip, type::record('pe', record::id(out)).owner AS root FROM nearest_relate \
                  WHERE in.noun = 'EQUI' AND in.deleted != true \
-                 AND type::thing('pe', record::id(out)).owner.noun = 'CFLOOR' LIMIT 1;",
+                 AND type::record('pe', record::id(out)).owner.noun = 'CFLOOR' LIMIT 1;",
             )
             .await?
             .check()?;
         #[derive(serde::Deserialize)]
         struct Pick {
-            equip: surrealdb::sql::Thing,
-            root: surrealdb::sql::Thing,
+            equip: surrealdb::types::RecordId,
+            root: surrealdb::types::RecordId,
         }
-        let pick: Option<Pick> = r.take(0)?;
+        let pick: Option<Pick> = r.take_serde(0)?;
         let pick = pick.ok_or_else(|| anyhow::anyhow!("库里没有挂在 CFLOOR 楼板上的设备"))?;
         let equip = pe_thing_to_refno(pick.equip)?;
         let root = pe_thing_to_refno(pick.root)?;
@@ -2155,7 +2156,7 @@ mod incremental_live_tests {
             )
             .await?
             .check()?;
-        let found: Vec<surrealdb::sql::Thing> = r.take(0)?;
+        let found: Vec<surrealdb::types::RecordId> = r.take(0)?;
         let equip = pe_thing_to_refno(
             found
                 .into_iter()

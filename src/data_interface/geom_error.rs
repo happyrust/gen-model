@@ -32,6 +32,7 @@
 //! 表里。播种同时解决跨进程的问题：上一个进程记下的行，本进程没见过它失败，不
 //! 播种就永远等不到销账。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::HashSet;
 use std::sync::Mutex;
 
@@ -130,7 +131,7 @@ async fn seed() -> anyhow::Result<()> {
         kind: String,
         target: String,
     }
-    let rows: Vec<Row> = response.take(0)?;
+    let rows: Vec<Row> = response.take_serde(0)?;
     *known() = Some(
         rows.into_iter()
             .map(|row| known_key(&row.kind, &row.target))
@@ -351,7 +352,7 @@ pub async fn snapshot() -> Option<serde_json::Value> {
         .query(query)
         .await
         .and_then(|response| response.check())
-        .and_then(|mut response| response.take(0))
+        .and_then(|mut response| response.take_serde(0))
         .unwrap_or_default();
     let latest = rows.first()?;
     let mut by_kind = serde_json::Map::new();

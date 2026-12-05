@@ -25,6 +25,7 @@
 //! 每一笔都带期限（[`transaction_timeout`]）：WS router 会把 pending response 留到重连，一次挂起
 //! 就是一条 lane 永远收不了尾（2026-09-06 run-ad 16:38）。超时按可重试处理再试一次，仍超就记账。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -628,7 +629,7 @@ mod tests {
             .query("SELECT count() AS n FROM pe WHERE dbnum = 7 GROUP ALL;")
             .await
             .unwrap()
-            .take(0)
+            .take_serde(0)
             .unwrap();
         assert_eq!(rows[0].n, 10);
     }
@@ -660,7 +661,7 @@ mod tests {
                 .query("SELECT count() AS n FROM pe WHERE dbnum = 9 GROUP ALL;")
                 .await
                 .unwrap()
-                .take(0)
+                .take_serde(0)
                 .unwrap();
             if rows.first().is_some_and(|row| row.n == 2) {
                 break;
@@ -732,8 +733,8 @@ mod tests {
             .query("SELECT count() AS n FROM pe WHERE dbnum = 9 GROUP ALL; SELECT count() AS n FROM inst_relate WHERE dbnum = 9 GROUP ALL;")
             .await
             .unwrap();
-        let pe: Vec<Count> = response.take(0).unwrap();
-        let relate: Vec<Count> = response.take(1).unwrap();
+        let pe: Vec<Count> = response.take_serde(0).unwrap();
+        let relate: Vec<Count> = response.take_serde(1).unwrap();
         assert_eq!(pe[0].n, 20);
         assert_eq!(relate[0].n, 20);
     }
@@ -777,7 +778,7 @@ mod tests {
             .query("SELECT count() AS n FROM pe WHERE dbnum = 3 GROUP ALL;")
             .await
             .unwrap()
-            .take(0)
+            .take_serde(0)
             .unwrap();
         assert!(rows.is_empty() || rows[0].n == 0, "{}", rows.len());
     }

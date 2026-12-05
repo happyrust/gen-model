@@ -4,6 +4,7 @@
 //! 刚体前移和单元增量只对「本窗口要点名的那几根」回读，读穿（mem）不走这里。
 //! 回读失败或回执对不上本窗基线时，调用方照旧退回整根 regen。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -18,7 +19,7 @@ use glam::{DMat4, DQuat, DVec3};
 use serde::Deserialize;
 use serde_json::Value;
 use surrealdb::engine::any::Any;
-use surrealdb::sql::Thing;
+use surrealdb::types::RecordId as Thing;
 use surrealdb::Surreal;
 
 use super::e3d_mesh_store::geometry_record_id;
@@ -457,10 +458,10 @@ async fn read_page(
     owner: &str,
     cursor: Option<&Thing>,
 ) -> anyhow::Result<Vec<PageWire>> {
-    let literal = cursor.map(Thing::to_string);
+    let literal = cursor.map(aios_core::rs_surreal::record_id_to_sql);
     let sql = page_sql(table, packed, owner, literal.as_deref());
     let mut response = db.query(&sql).await?.check()?;
-    let rows: Vec<PageWire> = response.take(0)?;
+    let rows: Vec<PageWire> = response.take_serde(0)?;
     Ok(rows)
 }
 
@@ -641,7 +642,7 @@ async fn local_bounds_of(
         let mut sql = String::new();
         for mesh_id in chunk {
             sql.push_str(&format!(
-                "SELECT <string>record::id(id) AS mesh_id, d AS bounds FROM ONLY type::thing('aabb', '{mesh_id}');\n"
+                "SELECT <string>record::id(id) AS mesh_id, d AS bounds FROM ONLY type::record('aabb', '{mesh_id}');\n"
             ));
         }
         let mut response = db.query(&sql).await?.check()?;

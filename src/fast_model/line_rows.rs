@@ -4,6 +4,7 @@
 //! 每根按 `(kind, line_id)` 聚合成紧凑的一行，指向内容寻址的 `<meshes_dir>/<line_id>.lines` 文件——
 //! 哪怕 `ams251007` 有 31,618 条 `REFGLN`，落库也只需 1 行 + 1 个 `.lines` 文件。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use std::collections::{BTreeMap, BTreeSet};
 
 use e3d_io::refno::RefNo;
@@ -149,7 +150,7 @@ pub async fn query_durable_batches_for_scope(
          world_bounds, anc FROM {TABLE} WHERE anc CONTAINS {packed} OR root = pe:⟨{root_k}⟩;"
     );
     let mut response = db.query(sql).await?.check()?;
-    let rows: Vec<DurableLineBatch> = response.take(0)?;
+    let rows: Vec<DurableLineBatch> = response.take_serde(0)?;
     Ok(rows)
 }
 
