@@ -423,7 +423,7 @@ async fn bind_bench(
     // `db.query(String)` 内部那一下客户端解析，单独量一次：文本那一臂的账里有多少根本没出
     // 本进程，看的就是它。`stringify_queries` 随后还要把 AST 打印回字符串。
     let started = Instant::now();
-    let ast = surrealdb_expr::parser::parse(&text_sql).context("客户端解析文本 SQL")?;
+    let ast = surrealdb_syn::parse(&text_sql).context("客户端解析文本 SQL")?;
     let client_parse = started.elapsed();
     let started = Instant::now();
     let restringified = ast.to_sql();

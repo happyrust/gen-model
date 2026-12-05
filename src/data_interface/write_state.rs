@@ -258,16 +258,29 @@ pub async fn load(dbnum: u32) -> anyhow::Result<Option<WriteState>> {
     load_on(&SUL_DB, dbnum).await
 }
 
+fn check_missing_table_ok(
+    result: surrealdb::Result<surrealdb::IndexedResults>,
+) -> surrealdb::Result<Option<surrealdb::IndexedResults>> {
+    match result {
+        Ok(ok) => Ok(Some(ok)),
+        Err(err) if aios_core::rs_surreal::is_missing_table_error(&err) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 pub(crate) async fn load_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<Option<WriteState>> {
-    let mut response = db
+    let response = db
         .query(format!(
             "SELECT dbnum, status, start_sesno, end_sesno, intent, {TIME_COLUMNS} \
              FROM {WRITE_STATE_TABLE}:{dbnum};"
         ))
         .await
-        .with_context(|| format!("load write state of dbnum {dbnum}"))?
-        .check()
-        .with_context(|| format!("load write state of dbnum {dbnum} statement"))?;
+        .with_context(|| format!("load write state of dbnum {dbnum}"))?;
+    let Some(mut response) = check_missing_table_ok(response.check())
+        .with_context(|| format!("load write state of dbnum {dbnum} statement"))?
+    else {
+        return Ok(None);
+    };
     let rows: Vec<WriteStateRow> = response
         .take_serde(0)
         .with_context(|| format!("decode write state of dbnum {dbnum}"))?;
@@ -280,15 +293,18 @@ pub async fn writing_states() -> anyhow::Result<Vec<WriteState>> {
 }
 
 pub(crate) async fn writing_states_on(db: &Surreal<Any>) -> anyhow::Result<Vec<WriteState>> {
-    let mut response = db
+    let response = db
         .query(format!(
             "SELECT dbnum, status, start_sesno, end_sesno, intent, {TIME_COLUMNS} \
              FROM {WRITE_STATE_TABLE} WHERE status = '{STATUS_WRITING}' ORDER BY dbnum;"
         ))
         .await
-        .context("scan writing dbnums")?
-        .check()
-        .context("scan writing dbnums statement")?;
+        .context("scan writing dbnums")?;
+    let Some(mut response) =
+        check_missing_table_ok(response.check()).context("scan writing dbnums statement")?
+    else {
+        return Ok(Vec::new());
+    };
     let rows: Vec<WriteStateRow> = response.take_serde(0).context("decode writing dbnums")?;
     Ok(rows.into_iter().map(WriteState::from).collect())
 }
@@ -300,15 +316,18 @@ pub async fn load_all() -> anyhow::Result<Vec<WriteState>> {
 }
 
 pub(crate) async fn load_all_on(db: &Surreal<Any>) -> anyhow::Result<Vec<WriteState>> {
-    let mut response = db
+    let response = db
         .query(format!(
             "SELECT dbnum, status, start_sesno, end_sesno, intent, {TIME_COLUMNS} \
              FROM {WRITE_STATE_TABLE} ORDER BY dbnum;"
         ))
         .await
-        .context("load write states")?
-        .check()
-        .context("load write states statement")?;
+        .context("load write states")?;
+    let Some(mut response) =
+        check_missing_table_ok(response.check()).context("load write states statement")?
+    else {
+        return Ok(Vec::new());
+    };
     let rows: Vec<WriteStateRow> = response.take_serde(0).context("decode write states")?;
     Ok(rows.into_iter().map(WriteState::from).collect())
 }

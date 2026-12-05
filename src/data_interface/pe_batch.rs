@@ -21,9 +21,8 @@ fn max_batch_write_rows() -> u64 {
 }
 
 fn write_rows(sql: &str) -> anyhow::Result<u64> {
-    use surrealdb_expr::expr::statements::IfelseStatement;
-    use surrealdb_expr::expr::{Data, Expr, Literal};
-    use surrealdb_expr::parser::TopLevelExpr;
+    use surrealdb_sql::statements::IfelseStatement;
+    use surrealdb_sql::{Data, Expr, Literal, TopLevelExpr};
 
     fn count_expr(expr: &Expr) -> u64 {
         match expr {
@@ -58,7 +57,7 @@ fn write_rows(sql: &str) -> anyhow::Result<u64> {
     let mut count = super::statement_check::estimate_write_rows(sql)?;
     // Inspect blocks directly: nested statements inside top-level IF/ELSE blocks
     // are counted by traversing the parsed AST instead of string re-serialization.
-    for top in surrealdb_expr::parser::parse(sql)?.expressions {
+    for top in surrealdb_syn::parse(sql)?.expressions {
         if let TopLevelExpr::Expr(Expr::IfElse(branch)) = top {
             count += branches(&branch);
         }

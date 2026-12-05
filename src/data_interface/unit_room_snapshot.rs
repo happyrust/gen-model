@@ -183,7 +183,8 @@ mod tests {
         let plan: surrealdb::types::Value = response.take(0).unwrap();
         let plan = <surrealdb::types::Value as surrealdb::types::ToSql>::to_sql(&plan);
         assert!(
-            !plan.contains("TableScan") && plan.contains("Values"),
+            !plan.contains("TableScan")
+                && (plan.contains("Values") || plan.contains("GraphEdgeScan")),
             "{plan}"
         );
         let production = include_str!("unit_room_snapshot.rs")

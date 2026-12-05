@@ -508,14 +508,18 @@ pub struct IndexState {
 
 /// 状态行；没有就是这个库的索引现在不能用。键的规则不是现在这一版的状态行当它不在（[`LAYOUT`]）。
 pub(crate) async fn state_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<Option<IndexState>> {
-    let rows: Vec<IndexState> = db
+    let response = db
         .query(format!(
             "SELECT sesno, rows FROM {STATE_TABLE}:{dbnum} WHERE layout = {LAYOUT};"
         ))
         .await
-        .with_context(|| format!("读 dbnum={dbnum} 的索引状态没送达"))?
-        .check()
-        .with_context(|| format!("读 dbnum={dbnum} 的索引状态失败"))?
+        .with_context(|| format!("读 dbnum={dbnum} 的索引状态没送达"))?;
+    let mut response = match response.check() {
+        Ok(ok) => ok,
+        Err(err) if aios_core::rs_surreal::is_missing_table_error(&err) => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("读 dbnum={dbnum} 的索引状态失败")),
+    };
+    let rows: Vec<IndexState> = response
         .take_serde(0)
         .with_context(|| format!("解 dbnum={dbnum} 的索引状态失败"))?;
     Ok(rows.into_iter().next())

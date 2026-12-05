@@ -37,11 +37,10 @@ use std::ops::Bound;
 
 use anyhow::bail;
 use surrealdb::types::ToSql;
-use surrealdb_expr::expr::operator::AssignOperator;
-use surrealdb_expr::expr::{
-    Data, Expr, Function, FunctionCall, Literal, Part, RecordIdKeyLit, RecordIdLit,
+use surrealdb_sql::operator::AssignOperator;
+use surrealdb_sql::{
+    Data, Expr, Function, FunctionCall, Literal, Part, RecordIdKeyLit, RecordIdLit, TopLevelExpr,
 };
-use surrealdb_expr::parser::TopLevelExpr;
 
 /// journal 准入拒绝：**确定性失败**——同一条语句重放多少次都会再次被拒，
 /// 与瞬时故障（断连、锁冲突）本质不同，重试没有意义。
@@ -89,15 +88,15 @@ pub fn validate_statement(sql: &str) -> anyhow::Result<()> {
 }
 
 fn validate_statement_inner(sql: &str) -> anyhow::Result<()> {
-    let query = surrealdb_expr::parser::parse(sql)
+    let query = surrealdb_syn::parse(sql)
         .map_err(|error| anyhow::anyhow!("journal SurrealQL 解析失败：{error}"))?;
     let statements = &query.expressions;
-    let transaction = matches!(statements.first(), Some(TopLevelExpr::Begin(_)));
+    let transaction = matches!(statements.first(), Some(TopLevelExpr::Begin));
     if transaction && !matches!(statements.last(), Some(TopLevelExpr::Commit)) {
         bail!("journal 显式事务必须以 COMMIT 收口");
     }
     for (index, top) in statements.iter().enumerate() {
-        if matches!(top, TopLevelExpr::Begin(_) | TopLevelExpr::Commit) {
+        if matches!(top, TopLevelExpr::Begin | TopLevelExpr::Commit) {
             let is_boundary = transaction && (index == 0 || index + 1 == statements.len());
             if is_boundary {
                 continue;
@@ -125,8 +124,8 @@ fn validate_statement_inner(sql: &str) -> anyhow::Result<()> {
 }
 
 pub(crate) fn is_explicit_transaction(sql: &str) -> bool {
-    surrealdb_expr::parser::parse(sql).is_ok_and(|query| {
-        matches!(query.expressions.first(), Some(TopLevelExpr::Begin(_)))
+    surrealdb_syn::parse(sql).is_ok_and(|query| {
+        matches!(query.expressions.first(), Some(TopLevelExpr::Begin))
             && matches!(query.expressions.last(), Some(TopLevelExpr::Commit))
     })
 }
@@ -138,10 +137,10 @@ pub(crate) fn validate_scoped_delete_transaction(sql: &str) -> anyhow::Result<()
 }
 
 fn validate_scoped_delete_inner(sql: &str) -> anyhow::Result<()> {
-    let query = surrealdb_expr::parser::parse(sql)
+    let query = surrealdb_syn::parse(sql)
         .map_err(|error| anyhow::anyhow!("级联删除 SurrealQL 解析失败：{error}"))?;
     let statements = &query.expressions;
-    if !matches!(statements.first(), Some(TopLevelExpr::Begin(_)))
+    if !matches!(statements.first(), Some(TopLevelExpr::Begin))
         || !matches!(statements.last(), Some(TopLevelExpr::Commit))
     {
         bail!("级联删除必须由一对 BEGIN/COMMIT 包住");
@@ -161,7 +160,7 @@ fn validate_scoped_delete_inner(sql: &str) -> anyhow::Result<()> {
 /// 资源门禁用的逻辑写行数估算。显式多行 INSERT 精确计数；带 WHERE 的集合写
 /// 只能在执行后知道命中量，先按一条逻辑写计。
 pub fn estimate_write_rows(sql: &str) -> anyhow::Result<u64> {
-    let query = surrealdb_expr::parser::parse(sql)
+    let query = surrealdb_syn::parse(sql)
         .map_err(|error| anyhow::anyhow!("资源估算 SurrealQL 解析失败：{error}"))?;
     Ok(query
         .expressions
@@ -279,7 +278,7 @@ fn is_bounded_edge_lookup(value: &Expr) -> bool {
             .0
             .iter()
             .skip(1)
-            .any(|part| matches!(part, Part::Lookup(lookup) if !lookup.what.is_empty()))
+            .any(|part| matches!(part, Part::Graph(lookup) if !lookup.what.is_empty()))
 }
 
 /// `pe_owner:[<owner>, <槽位区间>]`：两侧边界都是数组，且第 0 位是**同一个**显式
@@ -333,10 +332,10 @@ fn is_explicit_record(value: &Expr) -> bool {
 }
 
 fn require_insert_ids(data: &Data) -> anyhow::Result<()> {
-    let has_id = |fields: &Vec<(surrealdb_expr::expr::Idiom, Expr)>| {
+    let has_id = |fields: &Vec<(surrealdb_sql::Idiom, Expr)>| {
         fields.iter().any(|(field, _)| field.to_sql() == "id")
     };
-    let obj_has_id = |entries: &[surrealdb_expr::expr::literal::ObjectEntry]| {
+    let obj_has_id = |entries: &[surrealdb_sql::literal::ObjectEntry]| {
         entries.iter().any(|entry| entry.key.as_str() == "id")
     };
     let valid = match data {
@@ -380,8 +379,8 @@ fn reject_nondeterministic_expr(expr: &Expr) -> anyhow::Result<()> {
         Expr::Postfix { expr, op } => {
             reject_nondeterministic_expr(expr)?;
             match op {
-                surrealdb_expr::expr::operator::PostfixOperator::MethodCall(_, args)
-                | surrealdb_expr::expr::operator::PostfixOperator::Call(args) => {
+                surrealdb_sql::operator::PostfixOperator::MethodCall(_, args)
+                | surrealdb_sql::operator::PostfixOperator::Call(args) => {
                     args.iter().try_for_each(reject_nondeterministic_expr)
                 }
                 _ => Ok(()),
@@ -495,7 +494,7 @@ fn reject_nondeterministic_part(part: &Part) -> anyhow::Result<()> {
     match part {
         Part::Where(e) | Part::Value(e) | Part::Start(e) => reject_nondeterministic_expr(e),
         Part::Method(_, args) => args.iter().try_for_each(reject_nondeterministic_expr),
-        Part::Lookup(lookup) => {
+        Part::Graph(lookup) => {
             if let Some(c) = &lookup.cond {
                 reject_nondeterministic_expr(&c.0)?;
             }

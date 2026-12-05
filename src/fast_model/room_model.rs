@@ -4545,7 +4545,7 @@ mod tests {
             1,
         );
         assert_ne!(injected, sql, "故障点必须插在两张表之间");
-        surrealdb_expr::parser::parse(&injected).expect("故障脚本必须先完整解析，不能靠语法错误假回滚");
+        surrealdb_syn::parse(&injected).expect("故障脚本必须先完整解析，不能靠语法错误假回滚");
 
         let failed = window
             .scope(async {

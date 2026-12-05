@@ -246,12 +246,13 @@ jsonxf = "1.1.1"
 #    "sqlx-mysql",
 #    "runtime-async-std",
 #], optional = true }
-surrealdb = { version = "4.0.2", default-features = false, features = [
+surrealdb = { version = "3.3.5", default-features = false, features = [
     "protocol-ws",
     # ADR-017 暂存介质：进程内嵌入式 mem 引擎（Surreal<Any> 指向 mem://）。
     "kv-mem",
 ] }
-surrealdb-expr = "4.0.2"
+surrealdb-sql = "3.3.5"
+surrealdb-syn = "3.3.5"
 async-once-cell = "0.5.3"
 rumqttc = "0.24.0"
 petgraph = { version = "0.8.1", features = ["serde-1"] }
@@ -310,7 +311,7 @@ rmcp = { version = "=3.1.1", features = ["server", "transport-io"] }
 #
 # LOCAL-DEPS PATCH BEGIN
 [patch."https://github.com/happyrust/old-aios-core.git"]
-aios_core = { path = "../vendor/old-aios-core-surreal4" }
+aios_core = { path = "../vendor/old-aios-core-surreal3" }
 # LOCAL-DEPS PATCH END
 #
 # ── nalgebra：依赖图里只留一份 ──────────────────────────────────────────────────────────────────

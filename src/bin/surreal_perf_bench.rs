@@ -48,7 +48,7 @@ struct Args {
     user: String,
     #[arg(long, default_value = "root")]
     pass: String,
-    #[arg(long, default_value = "surreal-4.0.2")]
+    #[arg(long, default_value = "surreal-3.3.5")]
     engine_label: String,
     #[arg(long, default_value = "surrealkv")]
     storage_mode: String,
