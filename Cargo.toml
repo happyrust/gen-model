@@ -11,7 +11,7 @@ build = "build.rs"
 # 行为不变；绑定构建走 python/ 目录的 maturin（docs/plans/2026-08-11-python-binding-api-plan.md）。
 [workspace]
 # Phase 1 范围裁剪：暂将 python 与 crates/aios-review 移出 workspace.members，避免其 2.x surrealdb 冲突。
-members = [".", "tools/aios-patch", "pipe-model", "crates/aios-relay", "crates/aios-mbd", "crates/aios-rule-check", "crates/aios-rvm-check", "crates/aios-mesh-tessellate", "crates/aios-surface-clearance", "crates/aios-scosel", "crates/aios-db-hex", "crates/aios-e3d-record"]
+members = [".", "tools/aios-patch", "pipe-model", "crates/aios-relay", "crates/aios-review", "crates/aios-mbd", "crates/aios-rule-check", "crates/aios-rvm-check", "crates/aios-mesh-tessellate", "crates/aios-surface-clearance", "crates/aios-scosel", "crates/aios-db-hex", "crates/aios-e3d-record"]
 default-members = ["."]
 resolver = "3"
 

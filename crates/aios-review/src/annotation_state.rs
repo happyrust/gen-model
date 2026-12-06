@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::auth::{REVIEW_AUTH_CONFIG, TokenClaims, review_auth_middleware};
-use super::common::{await_review_query, fresh_review_db};
+use super::common::{IndexedResultsSerdeExt, await_review_query, fresh_review_db};
 
 // ============================================================================
 // Types
@@ -98,7 +98,7 @@ pub struct QueryAnnotationStatesResponse {
 
 #[derive(Debug, Deserialize)]
 struct AnnotationStateRow {
-    id: surrealdb::sql::Thing,
+    id: surrealdb::types::RecordId,
     form_id: Option<String>,
     task_id: Option<String>,
     annotation_id: Option<String>,
@@ -111,8 +111,8 @@ struct AnnotationStateRow {
     updated_by_id: Option<String>,
     updated_by_name: Option<String>,
     updated_by_role: Option<String>,
-    updated_at: Option<surrealdb::sql::Datetime>,
-    created_at: Option<surrealdb::sql::Datetime>,
+    updated_at: Option<surrealdb::types::Datetime>,
+    created_at: Option<surrealdb::types::Datetime>,
     history: Option<Vec<Value>>,
 }
 
@@ -322,7 +322,7 @@ async fn apply_annotation_state(
     .await
     {
         Ok(mut resp) => {
-            let rows: Vec<AnnotationStateRow> = resp.take(0).unwrap_or_default();
+            let rows: Vec<AnnotationStateRow> = resp.take_serde(0).unwrap_or_default();
             rows.into_iter().next()
         }
         Err(_) => None,
@@ -373,7 +373,7 @@ async fn apply_annotation_state(
     }
 
     let upsert_sql = r#"
-        UPSERT type::thing('review_annotation_states', $composite_id) MERGE {
+        UPSERT type::record('review_annotation_states', $composite_id) MERGE {
             form_id: $form_id,
             task_id: $task_id,
             annotation_id: $annotation_id,
@@ -413,7 +413,7 @@ async fn apply_annotation_state(
     .await
     {
         Ok(mut response) => {
-            let rows: Vec<AnnotationStateRow> = response.take(0).unwrap_or_default();
+            let rows: Vec<AnnotationStateRow> = response.take_serde(0).unwrap_or_default();
             match rows.into_iter().next() {
                 Some(row) => (
                     StatusCode::OK,
@@ -502,7 +502,7 @@ async fn query_annotation_states(
 
     match await_review_query("review.annotation_states.query", q).await {
         Ok(mut response) => {
-            let rows: Vec<AnnotationStateRow> = response.take(0).unwrap_or_default();
+            let rows: Vec<AnnotationStateRow> = response.take_serde(0).unwrap_or_default();
             let mut states: Vec<AnnotationStateView> =
                 rows.into_iter().map(state_view_from_row).collect();
             states.sort_by(|a, b| {
@@ -650,7 +650,7 @@ async fn lookup_task_node(task_id: &str) -> Result<Option<TaskNodeRow>, String> 
     .await
     .map_err(|e| format!("查询任务失败: {}", e))?;
 
-    let rows: Vec<TaskNodeRow> = response.take(0).unwrap_or_default();
+    let rows: Vec<TaskNodeRow> = response.take_serde(0).unwrap_or_default();
     Ok(rows.into_iter().next())
 }
 
@@ -678,7 +678,7 @@ async fn compute_review_round(task_id: &str) -> Result<u32, String> {
     .await
     .map_err(|e| format!("计算 review_round 失败: {}", e))?;
 
-    let rows: Vec<ReturnCountRow> = response.take(0).unwrap_or_default();
+    let rows: Vec<ReturnCountRow> = response.take_serde(0).unwrap_or_default();
     let return_count = rows.into_iter().next().and_then(|r| r.count).unwrap_or(0);
     Ok(return_count + 1)
 }
@@ -800,7 +800,7 @@ pub async fn sync_annotation_states_from_snapshot(
             );
 
             let sql = r#"
-                UPSERT type::thing('review_annotation_states', $composite_id) MERGE {
+                UPSERT type::record('review_annotation_states', $composite_id) MERGE {
                     form_id: $form_id,
                     task_id: $task_id,
                     annotation_id: $annotation_id,
@@ -886,7 +886,7 @@ pub async fn load_annotation_states_by_task(
     .await
     .map_err(|e| format!("查询独立批注状态失败: {}", e))?;
 
-    let rows: Vec<AnnotationStateRow> = response.take(0).unwrap_or_default();
+    let rows: Vec<AnnotationStateRow> = response.take_serde(0).unwrap_or_default();
     // 转换为 View 并去重：每个 (annotation_type, annotation_id) 只保留最新轮次
     let all_states: Vec<AnnotationStateView> = rows.into_iter().map(state_view_from_row).collect();
     Ok(dedup_latest_round(all_states))

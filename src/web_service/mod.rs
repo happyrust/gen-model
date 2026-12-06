@@ -68,6 +68,55 @@ use crate::query_service::{QueryError, QueryService};
 
 const DEFAULT_HTTP_API_ADDR: &str = "0.0.0.0:9099";
 
+pub(crate) trait FromWebQueryValue: Sized {
+    fn from_web_query_value(val: surrealdb::types::Value) -> surrealdb::Result<Self>;
+}
+
+impl<T: serde::de::DeserializeOwned> FromWebQueryValue for Vec<T> {
+    fn from_web_query_value(val: surrealdb::types::Value) -> surrealdb::Result<Self> {
+        match val {
+            surrealdb::types::Value::None | surrealdb::types::Value::Null => Ok(Vec::new()),
+            surrealdb::types::Value::Array(arr) => {
+                arr.into_vec().into_iter().map(T::deserialize).collect()
+            }
+            single => Ok(vec![T::deserialize(single)?]),
+        }
+    }
+}
+
+impl<T: serde::de::DeserializeOwned> FromWebQueryValue for Option<T> {
+    fn from_web_query_value(val: surrealdb::types::Value) -> surrealdb::Result<Self> {
+        match val {
+            surrealdb::types::Value::None | surrealdb::types::Value::Null => Ok(None),
+            surrealdb::types::Value::Array(arr) => {
+                let mut vec = arr.into_vec();
+                match vec.len() {
+                    0 => Ok(None),
+                    1 => match vec.swap_remove(0) {
+                        surrealdb::types::Value::None | surrealdb::types::Value::Null => Ok(None),
+                        v => T::deserialize(v).map(Some),
+                    },
+                    n => Err(surrealdb::Error::internal(format!(
+                        "expected at most 1 row for Option<_>, got {n}"
+                    ))),
+                }
+            }
+            single => T::deserialize(single).map(Some),
+        }
+    }
+}
+
+pub(crate) trait WebResultsSerdeExt {
+    fn take_web_serde<T: FromWebQueryValue>(&mut self, index: usize) -> surrealdb::Result<T>;
+}
+
+impl WebResultsSerdeExt for surrealdb::IndexedResults {
+    fn take_web_serde<T: FromWebQueryValue>(&mut self, index: usize) -> surrealdb::Result<T> {
+        let val = self.take::<surrealdb::types::Value>(index)?;
+        T::from_web_query_value(val)
+    }
+}
+
 /// HTTP 监听地址的兼容解析。
 ///
 /// `http_api_addr` 是当前配置键；老现场只有 `server_release_ip`。服务进程不能因为新键

@@ -489,7 +489,7 @@ async fn upload_attachment(
         .await
         {
             Ok(mut resp) => {
-                let rows: Vec<AttachmentTaskContextRow> = resp.take(0).unwrap_or_default();
+                let rows: Vec<AttachmentTaskContextRow> = resp.take_serde(0).unwrap_or_default();
                 task_context = rows.into_iter().next();
             }
             Err(e) => {
@@ -512,7 +512,7 @@ async fn upload_attachment(
         .await
         {
             Ok(mut resp) => {
-                let rows: Vec<AttachmentTaskContextRow> = resp.take(0).unwrap_or_default();
+                let rows: Vec<AttachmentTaskContextRow> = resp.take_serde(0).unwrap_or_default();
                 task_context = rows.into_iter().next();
             }
             Err(e) => {
@@ -807,7 +807,7 @@ async fn delete_attachment(
     .await
     {
         Ok(mut resp) => {
-            let rows: Vec<AttachmentLookupRow> = resp.take(0).unwrap_or_default();
+            let rows: Vec<AttachmentLookupRow> = resp.take_serde(0).unwrap_or_default();
             rows.into_iter().next()
         }
         Err(e) => {
@@ -863,7 +863,7 @@ async fn delete_attachment(
         .await
         {
             Ok(mut resp) => {
-                let rows: Vec<AttachmentTaskContextRow> = resp.take(0).unwrap_or_default();
+                let rows: Vec<AttachmentTaskContextRow> = resp.take_serde(0).unwrap_or_default();
                 task_context = rows.into_iter().next();
             }
             Err(e) => {
@@ -1071,9 +1071,9 @@ mod tests {
     async fn task_context_by_form_sql_picks_the_earliest_task() {
         let db = probe_db("attachments_task_context").await;
         db.query(
-            "CREATE type::thing('review_tasks', 'task-late') SET form_id = 'F-1', requester_id = 'u-late', checker_id = 'u-checker', reviewer_id = 'u-reviewer', approver_id = 'u-approver', current_node = 'jd', created_at = d'2026-09-13T02:00:00Z'; \
-             CREATE type::thing('review_tasks', 'task-early') SET form_id = 'F-1', requester_id = 'u-early', current_node = 'sj', created_at = d'2026-09-13T01:00:00Z', components = [{ id: 'c1', name: 'BRAN', refNo: '24381/145018', type: 'pipe' }]; \
-             CREATE type::thing('review_tasks', 'task-deleted') SET form_id = 'F-1', requester_id = 'u-gone', created_at = d'2026-09-13T00:00:00Z', deleted = true;",
+            "CREATE type::record('review_tasks', 'task-late') SET form_id = 'F-1', requester_id = 'u-late', checker_id = 'u-checker', reviewer_id = 'u-reviewer', approver_id = 'u-approver', current_node = 'jd', created_at = d'2026-09-13T02:00:00Z'; \
+             CREATE type::record('review_tasks', 'task-early') SET form_id = 'F-1', requester_id = 'u-early', current_node = 'sj', created_at = d'2026-09-13T01:00:00Z', components = [{ id: 'c1', name: 'BRAN', refNo: '24381/145018', type: 'pipe' }]; \
+             CREATE type::record('review_tasks', 'task-deleted') SET form_id = 'F-1', requester_id = 'u-gone', created_at = d'2026-09-13T00:00:00Z', deleted = true;",
         )
         .await
         .expect("seed")
@@ -1085,7 +1085,7 @@ mod tests {
             .bind(("form_id", "F-1"))
             .await
             .expect("按 form_id 的上下文查询必须能被本仓解析器接受（ORDER BY 列要在投影里）");
-        let rows: Vec<AttachmentTaskContextRow> = by_form.take(0).expect("typed rows");
+        let rows: Vec<AttachmentTaskContextRow> = by_form.take_serde(0).expect("typed rows");
         assert_eq!(rows.len(), 1, "{rows:?}");
         let row = &rows[0];
         assert_eq!(row.logical_id.as_deref(), Some("task-early"));
@@ -1101,7 +1101,7 @@ mod tests {
             .bind(("id", "task-late"))
             .await
             .expect("按 id 的上下文查询必须能被本仓解析器接受");
-        let rows: Vec<AttachmentTaskContextRow> = by_id.take(0).expect("typed rows");
+        let rows: Vec<AttachmentTaskContextRow> = by_id.take_serde(0).expect("typed rows");
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0].logical_id.as_deref(), Some("task-late"));
         assert_eq!(rows[0].current_node.as_deref(), Some("jd"));

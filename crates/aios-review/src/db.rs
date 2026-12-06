@@ -95,9 +95,9 @@ where
 }
 
 /// 普通查询：5s 超时 + 慢查询告警（旧端 `review_db::await_review_query`）。
-pub async fn await_review_query<F>(operation: &'static str, fut: F) -> Result<surrealdb::Response>
+pub async fn await_review_query<F>(operation: &'static str, fut: F) -> Result<surrealdb::IndexedResults>
 where
-    F: IntoFuture<Output = std::result::Result<surrealdb::Response, surrealdb::Error>>,
+    F: IntoFuture<Output = std::result::Result<surrealdb::IndexedResults, surrealdb::Error>>,
 {
     with_review_timeout(operation, REVIEW_QUERY_TIMEOUT, async {
         fut.into_future().await.map_err(anyhow::Error::from)
@@ -109,9 +109,9 @@ where
 pub async fn await_review_query_long<F>(
     operation: &'static str,
     fut: F,
-) -> Result<surrealdb::Response>
+) -> Result<surrealdb::IndexedResults>
 where
-    F: IntoFuture<Output = std::result::Result<surrealdb::Response, surrealdb::Error>>,
+    F: IntoFuture<Output = std::result::Result<surrealdb::IndexedResults, surrealdb::Error>>,
 {
     with_review_timeout(operation, REVIEW_QUERY_LONG_TIMEOUT, async {
         fut.into_future().await.map_err(anyhow::Error::from)
@@ -120,9 +120,9 @@ where
 }
 
 /// 建表建索引：30s 超时（旧端 `review_db::await_review_ddl`）。只有 [`super::schema`] 用得上。
-pub async fn await_review_ddl<F>(operation: &'static str, fut: F) -> Result<surrealdb::Response>
+pub async fn await_review_ddl<F>(operation: &'static str, fut: F) -> Result<surrealdb::IndexedResults>
 where
-    F: IntoFuture<Output = std::result::Result<surrealdb::Response, surrealdb::Error>>,
+    F: IntoFuture<Output = std::result::Result<surrealdb::IndexedResults, surrealdb::Error>>,
 {
     with_review_timeout(operation, REVIEW_DDL_TIMEOUT, async {
         fut.into_future().await.map_err(anyhow::Error::from)

@@ -23,7 +23,7 @@ use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
 use super::handlers::{ProjectReq, resolve_identity};
-use super::{ApiError, AppState};
+use super::{ApiError, AppState, WebResultsSerdeExt};
 use crate::data_interface::batch_scheduler::{BatchScheduler, ManualEnqueueOptions};
 use crate::data_interface::dbnum_state::DbnumState;
 use crate::data_interface::initialization_phase::DataPhase;
@@ -201,7 +201,7 @@ pub(crate) async fn noun_counts_on(
     let mut response = db.query(sql).await?.check()?;
     let mut counts = BTreeMap::new();
     for (index, dbnum) in dbnums.iter().enumerate() {
-        let rows: Vec<NounCountRow> = response.take(index)?;
+        let rows: Vec<NounCountRow> = response.take_web_serde(index)?;
         let mut nouns: Vec<NounCount> = rows
             .into_iter()
             .map(|row| NounCount {
@@ -320,11 +320,7 @@ async fn attribute_chunk_on(db: &Surreal<Any>, refnos: &[&str]) -> anyhow::Resul
         .query(format!("SELECT VALUE refno.* FROM [{ids}];"))
         .await?
         .check()?;
-    let value: surrealdb::Value = response.take(0)?;
-    let rows: Vec<surrealdb::sql::Value> = value
-        .into_inner()
-        .try_into()
-        .map_err(|error| anyhow::anyhow!("解不开属性行: {error}"))?;
+    let rows: Vec<surrealdb::types::Value> = response.take(0)?;
     if rows.len() == refnos.len() {
         return Ok(rows.into_iter().map(NamedAttrMap::from).collect());
     }
@@ -380,8 +376,8 @@ pub(crate) async fn elements_on(
         query = query.bind(("q", q.to_owned()));
     }
     let mut response = query.await?.check()?;
-    let rows: Vec<ElementRow> = response.take(0)?;
-    let totals: Vec<TotalRow> = response.take(1)?;
+    let rows: Vec<ElementRow> = response.take_web_serde(0)?;
+    let totals: Vec<TotalRow> = response.take_web_serde(1)?;
     let total = totals.first().map_or(0, |row| row.total);
     let refnos: Vec<&str> = rows.iter().map(|row| row.refno.as_str()).collect();
     let attributes = attributes_on(db, &refnos).await?;
@@ -838,10 +834,10 @@ mod tests {
     async fn seed(db: &Surreal<Any>) {
         db.query(
             "CREATE pe:⟨8191_1⟩ CONTENT { name: '/*', noun: 'WORL', dbnum: 8191, sesno: 1, deleted: false }; \
-             CREATE type::thing('USER', '8191_2') CONTENT { TYPE: 'USER', NAME: '/BOB', PASS: 'x' }; \
-             CREATE pe:⟨8191_2⟩ CONTENT { name: '/BOB', noun: 'USER', dbnum: 8191, sesno: 5, deleted: false, refno: type::thing('USER', '8191_2') }; \
-             CREATE type::thing('USER', '8191_3') CONTENT { TYPE: 'USER', NAME: '/ALICE', PASS: 'y' }; \
-             CREATE pe:⟨8191_3⟩ CONTENT { name: '/ALICE', noun: 'USER', dbnum: 8191, sesno: 6, deleted: false, refno: type::thing('USER', '8191_3') }; \
+             CREATE type::record('USER', '8191_2') CONTENT { TYPE: 'USER', NAME: '/BOB', PASS: 'x' }; \
+             CREATE pe:⟨8191_2⟩ CONTENT { name: '/BOB', noun: 'USER', dbnum: 8191, sesno: 5, deleted: false, refno: type::record('USER', '8191_2') }; \
+             CREATE type::record('USER', '8191_3') CONTENT { TYPE: 'USER', NAME: '/ALICE', PASS: 'y' }; \
+             CREATE pe:⟨8191_3⟩ CONTENT { name: '/ALICE', noun: 'USER', dbnum: 8191, sesno: 6, deleted: false, refno: type::record('USER', '8191_3') }; \
              CREATE pe:⟨8191_4⟩ CONTENT { name: '/GONE', noun: 'USER', dbnum: 8191, sesno: 7, deleted: true }; \
              CREATE pe:⟨8191_5⟩ CONTENT { name: '/ADMIN', noun: 'TEAM', dbnum: 8191, sesno: 8, deleted: false }; \
              CREATE pe:⟨8000_1⟩ CONTENT { name: '/SITE', noun: 'SITE', dbnum: 8000, sesno: 3, deleted: false }; \
@@ -1005,8 +1001,8 @@ mod tests {
         let mut sql = String::new();
         for i in 1..=count {
             sql.push_str(&format!(
-                "CREATE type::thing('USER', '8191_{i}') CONTENT {{ TYPE: 'USER', NAME: 'U{i:03}', PASS: 'x' }}; \
-                 CREATE pe:⟨8191_{i}⟩ CONTENT {{ name: 'U{i:03}', noun: 'USER', dbnum: 8191, sesno: 1, deleted: false, refno: type::thing('USER', '8191_{i}') }};"
+                "CREATE type::record('USER', '8191_{i}') CONTENT {{ TYPE: 'USER', NAME: 'U{i:03}', PASS: 'x' }}; \
+                 CREATE pe:⟨8191_{i}⟩ CONTENT {{ name: 'U{i:03}', noun: 'USER', dbnum: 8191, sesno: 1, deleted: false, refno: type::record('USER', '8191_{i}') }};"
             ));
         }
         db.query(sql).await.unwrap().check().unwrap();

@@ -1539,9 +1539,11 @@ pub(crate) async fn clear_room_rebuild_edges_on(
         crate::fast_model::room_anchor_sync::invalidate_synced_generation();
     }
     // 走到这里事务已经提交。计数取不出来不是清理失败：那几格如实留空（「没数」），不拿它否掉已经做完的清理。
-    let counted = response.num_statements().saturating_sub(1);
-    let counts = response
-        .take::<Option<crate::fast_model::room_reinit::ClearCounts>>(counted)
+    // SurrealDB 3.3.5 中 BEGIN/COMMIT 各占一条语句结果，RETURN 在倒数第 2 位。
+    let counted = response.num_statements().saturating_sub(2);
+    let counts = <surrealdb::IndexedResults as super::WebResultsSerdeExt>::take_web_serde::<
+        Option<crate::fast_model::room_reinit::ClearCounts>,
+    >(&mut response, counted)
         .unwrap_or_else(|error| {
             eprintln!("[房间重建] 清理已提交，但清理前的行数取不出来（回执里这几格留空）: {error}");
             None

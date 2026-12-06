@@ -18,7 +18,9 @@
 use std::fs;
 
 use log::warn;
-use surrealdb::sql::Thing;
+use surrealdb::types::RecordId as Thing;
+
+use super::super::common::IndexedResultsSerdeExt;
 
 use super::super::annotation_state::delete_annotation_states_by_form_id;
 use super::super::common::{
@@ -81,7 +83,7 @@ pub async fn get_review_form_by_form_id(form_id: &str) -> anyhow::Result<Option<
         error
     })?;
 
-    let rows: Vec<ReviewFormRow> = response.take(0)?;
+    let rows: Vec<ReviewFormRow> = response.take_serde(0)?;
     Ok(rows.into_iter().next().map(review_form_from_row))
 }
 
@@ -280,7 +282,7 @@ async fn query_review_task_ids_by_form_id(form_id: &str) -> anyhow::Result<Vec<S
     )
     .await?;
 
-    let rows: Vec<ReviewTaskIdRow> = response.take(0)?;
+    let rows: Vec<ReviewTaskIdRow> = response.take_serde(0)?;
     Ok(rows
         .into_iter()
         .map(|row| record_id_to_string(row.id))
@@ -305,7 +307,7 @@ async fn query_review_attachment_delete_rows(
     )
     .await?;
 
-    Ok(response.take(0)?)
+    Ok(response.take_serde(0)?)
 }
 
 fn remove_review_attachment_file(file_id: &str, file_ext: Option<&str>) -> anyhow::Result<()> {
@@ -502,7 +504,7 @@ pub(crate) async fn find_active_task_row_by_form_id(
     )
     .await?;
 
-    let rows: Vec<TaskRow> = response.take(0)?;
+    let rows: Vec<TaskRow> = response.take_serde(0)?;
     Ok(rows.into_iter().next())
 }
 

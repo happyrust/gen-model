@@ -48,6 +48,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 use serde_json::Value;
 
+use super::WebResultsSerdeExt;
+
 use crate::data_interface::direct_tree::DirectTreeService;
 use crate::fast_model::room_model::RoomPanels;
 use crate::fast_model::spatial_rooms::{self, RoomsAvailability};
@@ -373,7 +375,7 @@ async fn read_edges_on(
     let sql = edges_sql(&refno.to_pe_key(), refno.refno().0);
     let mut response = db.query(&sql).await?.check()?;
     let rows: Vec<Row> = response
-        .take(2)
+        .take_web_serde(2)
         .with_context(|| format!("{} 的 room_relate 边读不出", refno.to_pe_key()))?;
     rows.into_iter()
         .map(|row| {
@@ -415,7 +417,9 @@ async fn read_panel_rooms_on(
     }
     let keys: Vec<String> = panels.iter().map(|panel| panel.to_pe_key()).collect();
     let mut response = db.query(panel_rooms_sql(&keys)).await?.check()?;
-    let rows: Vec<Row> = response.take(0).context("room_panel_relate 行解析不了")?;
+    let rows: Vec<Row> = response
+        .take_web_serde(0)
+        .context("room_panel_relate 行解析不了")?;
     for row in rows {
         let room = row.r#in.refno();
         let rooms = out.entry(row.out.refno().0).or_default();
@@ -1159,8 +1163,8 @@ mod tests {
             .map(|raw| packed(raw).to_string())
             .collect();
         format!(
-            "{{ id: type::thing('inst_relate', '{key}'), in: type::thing('pe', '{key}'), \
-             out: type::thing('inst_info', '{key}'), anc: [{}] }}",
+            "{{ id: type::record('inst_relate', '{key}'), in: type::record('pe', '{key}'), \
+             out: type::record('inst_info', '{key}'), anc: [{}] }}",
             anc.join(", "),
         )
     }

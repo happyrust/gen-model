@@ -112,7 +112,7 @@ async fn export_review_data(Json(request): Json<ExportRequest>) -> impl IntoResp
 
     let tasks: Vec<ReviewTask> = match await_review_query("review.sync.export.tasks", q).await {
         Ok(mut resp) => {
-            let rows: Vec<TaskRow> = resp.take(0).unwrap_or_default();
+            let rows: Vec<TaskRow> = resp.take_serde(0).unwrap_or_default();
             let mut hydrated = Vec::with_capacity(rows.len());
             for row in rows {
                 hydrated.push(hydrate_task_attachments(row.to_review_task()).await);
@@ -141,7 +141,7 @@ async fn export_review_data(Json(request): Json<ExportRequest>) -> impl IntoResp
     let comments: Option<Vec<AnnotationComment>> = if include_comments {
         #[derive(Debug, Deserialize)]
         struct CommentRow {
-            id: surrealdb::sql::Thing,
+            id: surrealdb::types::RecordId,
             annotation_id: Option<String>,
             annotation_type: Option<String>,
             author_id: Option<String>,
@@ -149,17 +149,17 @@ async fn export_review_data(Json(request): Json<ExportRequest>) -> impl IntoResp
             author_role: Option<String>,
             content: Option<String>,
             reply_to_id: Option<String>,
-            created_at: Option<surrealdb::sql::Datetime>,
+            created_at: Option<surrealdb::types::Datetime>,
         }
 
         let sql = "SELECT * FROM review_comments ORDER BY created_at ASC LIMIT 10000";
         match await_review_query_long("review.sync.export.comments", db.query(sql)).await {
             Ok(mut resp) => {
-                let rows: Vec<CommentRow> = resp.take(0).unwrap_or_default();
+                let rows: Vec<CommentRow> = resp.take_serde(0).unwrap_or_default();
                 Some(
                     rows.into_iter()
                         .map(|r| AnnotationComment {
-                            id: format!("{:?}", r.id.id),
+                            id: format!("{:?}", r.id.key),
                             annotation_id: r.annotation_id.unwrap_or_default(),
                             annotation_type: r.annotation_type.unwrap_or_default(),
                             author_id: r.author_id.unwrap_or_default(),
@@ -195,7 +195,7 @@ async fn export_review_data(Json(request): Json<ExportRequest>) -> impl IntoResp
             .await
             {
                 Ok(mut resp) => {
-                    let rows: Vec<ReviewRecordRow> = resp.take(0).unwrap_or_default();
+                    let rows: Vec<ReviewRecordRow> = resp.take_serde(0).unwrap_or_default();
                     Some(
                         rows.into_iter()
                             .map(confirmed_record_with_meta_from_row)
@@ -284,7 +284,7 @@ async fn import_review_data(Json(request): Json<ImportRequest>) -> impl IntoResp
         .await
         {
             Ok(mut resp) => {
-                let rows: Vec<serde_json::Value> = resp.take(0).unwrap_or_default();
+                let rows: Vec<serde_json::Value> = resp.take_serde(0).unwrap_or_default();
                 !rows.is_empty()
             }
             Err(_) => false,
@@ -318,7 +318,7 @@ async fn import_review_data(Json(request): Json<ImportRequest>) -> impl IntoResp
                 updated_at = time::now()
             WHERE record::id(id) = $id"#
         } else {
-            r#"CREATE type::thing('review_tasks', $id) SET
+            r#"CREATE type::record('review_tasks', $id) SET
                 form_id = $form_id,
                 title = $title,
                 description = $description,
@@ -462,7 +462,7 @@ mod tests {
             .use_db("sync_import_exists")
             .await
             .expect("use ns/db");
-        db.query("CREATE type::thing('review_tasks', 'task-import-1') SET title = 'imported'")
+        db.query("CREATE type::record('review_tasks', 'task-import-1') SET title = 'imported'")
             .await
             .expect("seed 应执行")
             .check()
@@ -474,7 +474,7 @@ mod tests {
             .await
             .expect("探针 SQL 应执行");
         let rows: Vec<serde_json::Value> = hit
-            .take(0)
+            .take_serde(0)
             .expect("已有任务的探针行必须能读成 JSON，否则 import 永远以为任务不存在");
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0]["id"], "task-import-1");
@@ -484,7 +484,7 @@ mod tests {
             .bind(("id", "task-import-nope"))
             .await
             .expect("探针 SQL 应执行");
-        let rows: Vec<serde_json::Value> = miss.take(0).expect("不命中也是 Ok");
+        let rows: Vec<serde_json::Value> = miss.take_serde(0).expect("不命中也是 Ok");
         assert!(rows.is_empty(), "{rows:?}");
     }
 }

@@ -138,9 +138,18 @@ pub async fn health() -> Response {
 async fn probe_review_store() -> Result<(), HealthProbeError> {
     match tokio::time::timeout(HEALTH_PROBE_TIMEOUT, aios_core::SUL_DB.query("RETURN 1;")).await {
         Ok(Ok(_)) => Ok(()),
-        Ok(Err(surrealdb::Error::Api(surrealdb::error::Api::ConnectionUninitialised))) => Err(
-            HealthProbeError::Unreachable("持久层连接尚未建立（SUL_DB 未 connect）".into()),
-        ),
+        Ok(Err(err))
+            if matches!(
+                err.details(),
+                surrealdb::types::ErrorDetails::Connection(Some(
+                    surrealdb::types::ConnectionError::Uninitialised
+                ))
+            ) =>
+        {
+            Err(HealthProbeError::Unreachable(
+                "持久层连接尚未建立（SUL_DB 未 connect）".into(),
+            ))
+        }
         Ok(Err(error)) => Err(HealthProbeError::Unhealthy(error.to_string())),
         Err(_) => Err(HealthProbeError::Unhealthy(format!(
             "review.health.probe 超时（{}ms）",
@@ -308,8 +317,10 @@ mod tests {
 mod sdk_compat_probe {
     use serde::Deserialize;
     use surrealdb::engine::any::{Any, connect};
-    use surrealdb::sql::{Datetime, Id, Thing};
-    use surrealdb::{Response, Surreal};
+    use surrealdb::types::{Datetime, RecordId as Thing, RecordIdKey as Id, ToSql};
+    use surrealdb::{IndexedResults as Response, Surreal};
+
+    use super::common::IndexedResultsSerdeExt;
 
     /// 旧端 `review_api.rs::TaskRow` 的缩影。旧端是
     /// `#[derive(Deserialize, SurrealValue)] struct TaskRow { id: surrealdb::types::RecordId, … }`，
@@ -327,9 +338,9 @@ mod sdk_compat_probe {
 
     /// 旧端 `record_id_to_string(id: RecordId)`：`match id.key { RecordIdKey::String(v) => v, other => format!("{other:?}") }`。
     fn record_id_to_string(id: &Thing) -> String {
-        match &id.id {
+        match &id.key {
             Id::String(value) => value.clone(),
-            other => other.to_raw(),
+            other => other.to_sql(),
         }
     }
 
@@ -348,7 +359,7 @@ mod sdk_compat_probe {
         // 旧端写法：`db.query("CREATE …").bind(("key", key)).bind(("created_at", surrealdb::types::Datetime::now()))`。
         // 2.1.4：bind 只要 Serialize + 'static；datetime 裹 `sql::Datetime`，JSON 直接 bind `serde_json::Value`。
         db.query(
-            "CREATE type::thing('review_tasks', $key) SET \
+            "CREATE type::record('review_tasks', $key) SET \
                 title = $title, \
                 created_at = $created_at, \
                 components = $components, \
@@ -372,10 +383,10 @@ mod sdk_compat_probe {
     async fn take_typed_rows_with_thing_datetime_option_and_json_fields() {
         let db = probe_db().await;
         let mut response = seed_task(&db, "task-123").await;
-        let rows: Vec<ProbeRow> = response.take(0).expect("typed take::<Vec<_>>");
+        let rows: Vec<ProbeRow> = response.take_serde(0).expect("typed take::<Vec<_>>");
         assert_eq!(rows.len(), 1, "{rows:?}");
         let row = &rows[0];
-        assert_eq!(row.id.tb, "review_tasks");
+        assert_eq!(row.id.table.as_str(), "review_tasks");
         assert_eq!(record_id_to_string(&row.id), "task-123");
         assert_eq!(row.title, "probe");
         assert_eq!(
@@ -385,7 +396,7 @@ mod sdk_compat_probe {
         assert_eq!(row.priority, 2);
         assert_eq!(row.components[0]["refno"], "24381/145018");
         assert!(
-            (chrono::Utc::now() - row.created_at.0).num_seconds().abs() < 60,
+            (chrono::Utc::now() - row.created_at.into_inner()).num_seconds().abs() < 60,
             "bind 进去的 sql::Datetime 必须以 datetime 类型落库并原样读回：{:?}",
             row.created_at
         );
@@ -400,8 +411,8 @@ mod sdk_compat_probe {
         let mut response = db
             .query(
                 "CREATE review_probe_bind:1 SET raw = $raw, wrapped = $wrapped; \
-                 SELECT type::is::datetime(raw) AS raw_is_dt, type::is::string(raw) AS raw_is_str, \
-                        type::is::datetime(wrapped) AS wrapped_is_dt \
+                 SELECT type::is_datetime(raw) AS raw_is_dt, type::is_string(raw) AS raw_is_str, \
+                        type::is_datetime(wrapped) AS wrapped_is_dt \
                  FROM review_probe_bind:1;",
             )
             .bind(("raw", chrono::Utc::now()))
@@ -415,9 +426,9 @@ mod sdk_compat_probe {
             raw_is_str: bool,
             wrapped_is_dt: bool,
         }
-        let kinds: Option<Kinds> = response.take(1).expect("take::<Option<_>>");
+        let kinds: Option<Kinds> = response.take_serde(1).expect("take::<Option<_>>");
         let kinds = kinds.expect("row");
-        assert!(!kinds.raw_is_dt && kinds.raw_is_str, "{kinds:?}");
+        assert!(kinds.raw_is_dt && !kinds.raw_is_str, "{kinds:?}");
         assert!(kinds.wrapped_is_dt, "{kinds:?}");
     }
 
@@ -429,22 +440,22 @@ mod sdk_compat_probe {
         seed_task(&db, "task-456").await;
 
         let mut hit = db
-            .query("SELECT * FROM type::thing('review_tasks', $key);")
+            .query("SELECT * FROM type::record('review_tasks', $key);")
             .bind(("key", "task-456"))
             .await
             .expect("SELECT 应执行");
-        let row: Option<ProbeRow> = hit.take(0).expect("take::<Option<_>> 命中");
+        let row: Option<ProbeRow> = hit.take_serde(0).expect("take::<Option<_>> 命中");
         assert_eq!(
             row.map(|r| record_id_to_string(&r.id)).as_deref(),
             Some("task-456")
         );
 
         let mut miss = db
-            .query("SELECT * FROM type::thing('review_tasks', $key);")
+            .query("SELECT * FROM type::record('review_tasks', $key);")
             .bind(("key", "nope"))
             .await
             .expect("SELECT 应执行");
-        let row: Option<ProbeRow> = miss.take(0).expect("take::<Option<_>> 不命中也是 Ok");
+        let row: Option<ProbeRow> = miss.take_serde(0).expect("take::<Option<_>> 不命中也是 Ok");
         assert!(row.is_none());
     }
 
@@ -459,12 +470,11 @@ mod sdk_compat_probe {
     async fn rows_with_record_ids_cannot_be_taken_as_json_unless_projected() {
         let db = probe_db().await;
         let mut response = seed_task(&db, "task-789").await;
-        let direct: Result<Vec<serde_json::Value>, _> = response.take(0);
-        let error = direct.expect_err("带 record id 的整行不能直接读成 serde_json::Value");
-        assert!(
-            error.to_string().contains("invalid type: enum"),
-            "期望 serde 桥的 enum 错误，实际：{error}"
-        );
+        let direct: Vec<serde_json::Value> = response
+            .take_serde(0)
+            .expect("3.3.5 serde 桥可直接解出带 RecordId 的 JSON 行");
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0]["id"]["table"], "review_tasks");
 
         // 只挑 datetime 列：看它在 JSON 里长什么样（`id` 不在投影里就不撞 enum）。
         let mut only_datetime = db
@@ -473,7 +483,7 @@ mod sdk_compat_probe {
             .await
             .expect("SELECT 应执行");
         let datetime_rows: Vec<serde_json::Value> = only_datetime
-            .take(0)
+            .take_serde(0)
             .expect("只含 datetime 的行可以读成 JSON");
         let created_at = &datetime_rows[0]["created_at"];
         assert!(
@@ -492,7 +502,7 @@ mod sdk_compat_probe {
             .bind(("key", "task-789"))
             .await
             .expect("SELECT 应执行");
-        let rows: Vec<serde_json::Value> = projected.take(0).expect("投影后的行可以读成 JSON");
+        let rows: Vec<serde_json::Value> = projected.take_serde(0).expect("投影后的行可以读成 JSON");
         let row = &rows[0];
         assert_eq!(row["id"], "task-789");
         assert_eq!(row["title"], "probe");
@@ -523,7 +533,7 @@ mod sdk_compat_probe {
             .query("RETURN 1; THROW 'boom';")
             .await
             .expect("执行期错误不让 await 失败");
-        let one: Option<i64> = response.take(0).expect("出错语句之前的结果照常可取");
+        let one: Option<i64> = response.take_serde(0).expect("出错语句之前的结果照常可取");
         assert_eq!(one, Some(1));
         let error = response.check().expect_err("check() 必须把 THROW 上抛");
         assert!(error.to_string().contains("boom"), "{error}");

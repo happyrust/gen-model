@@ -2,6 +2,7 @@
 //! no SUL_DB, configuration, source models or process-global mirror are accessed.
 
 use super::*;
+use crate::web_service::WebResultsSerdeExt;
 
 #[derive(Deserialize)]
 struct Alignment {
@@ -16,7 +17,7 @@ async fn alignment(db: &surrealdb::Surreal<surrealdb::engine::any::Any>) -> Opti
         .expect("query fixture alignment")
         .check()
         .expect("alignment statement succeeds")
-        .take(0)
+        .take_web_serde(0)
         .expect("decode fixture alignment");
     row.and_then(|row| row.model_room_generation)
 }
@@ -32,7 +33,7 @@ async fn count(db: &surrealdb::Surreal<surrealdb::engine::any::Any>, table: &str
         .expect("count fixture edges")
         .check()
         .expect("count statement succeeds")
-        .take(0)
+        .take_web_serde(0)
         .expect("decode fixture edge count");
     counts.first().map_or(0, |row| row.count)
 }

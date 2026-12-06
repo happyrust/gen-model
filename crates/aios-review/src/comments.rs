@@ -237,7 +237,7 @@ pub(super) async fn get_comments_by_annotation(
 
     #[derive(Debug, Deserialize)]
     struct CommentRow {
-        id: surrealdb::sql::Thing,
+        id: surrealdb::types::RecordId,
         annotation_id: Option<String>,
         annotation_type: Option<String>,
         author_id: Option<String>,
@@ -245,7 +245,7 @@ pub(super) async fn get_comments_by_annotation(
         author_role: Option<String>,
         content: Option<String>,
         reply_to_id: Option<String>,
-        created_at: Option<surrealdb::sql::Datetime>,
+        created_at: Option<surrealdb::types::Datetime>,
     }
 
     let mut conditions = vec!["annotation_id = $annotation_id".to_string()];
@@ -298,11 +298,11 @@ pub(super) async fn get_comments_by_annotation(
 
     match await_review_query("review.comments.by_annotation", q).await {
         Ok(mut response) => {
-            let rows: Vec<CommentRow> = response.take(0).unwrap_or_default();
+            let rows: Vec<CommentRow> = response.take_serde(0).unwrap_or_default();
             let comments: Vec<AnnotationComment> = rows
                 .into_iter()
                 .map(|r| AnnotationComment {
-                    id: format!("{:?}", r.id.id),
+                    id: format!("{:?}", r.id.key),
                     annotation_id: r.annotation_id.unwrap_or_default(),
                     annotation_type: r.annotation_type.unwrap_or_default(),
                     author_id: r.author_id.unwrap_or_default(),
@@ -360,7 +360,7 @@ pub(super) async fn edit_comment(
         deleted: Option<bool>,
     }
 
-    let lookup_sql = "SELECT author_id, deleted FROM type::thing('review_comments', $id)";
+    let lookup_sql = "SELECT author_id, deleted FROM type::record('review_comments', $id)";
     let db = match fresh_review_db().await {
         Ok(db) => db,
         Err(e) => {
@@ -381,7 +381,7 @@ pub(super) async fn edit_comment(
     .await
     {
         Ok(mut response) => {
-            let rows: Vec<CommentEditOwnerRow> = response.take(0).unwrap_or_default();
+            let rows: Vec<CommentEditOwnerRow> = response.take_serde(0).unwrap_or_default();
             rows.into_iter().next()
         }
         Err(e) => {
@@ -432,7 +432,7 @@ pub(super) async fn edit_comment(
     }
 
     let sql = r#"
-        UPDATE type::thing('review_comments', $id) SET
+        UPDATE type::record('review_comments', $id) SET
             content = $content,
             updated_at = time::now()
     "#;
@@ -493,7 +493,7 @@ pub(super) async fn delete_comment(
         author_id: Option<String>,
     }
 
-    let lookup_sql = "SELECT author_id FROM type::thing('review_comments', $id)";
+    let lookup_sql = "SELECT author_id FROM type::record('review_comments', $id)";
     let db = match fresh_review_db().await {
         Ok(db) => db,
         Err(e) => {
@@ -514,7 +514,7 @@ pub(super) async fn delete_comment(
     .await
     {
         Ok(mut response) => {
-            let rows: Vec<CommentOwnerRow> = response.take(0).unwrap_or_default();
+            let rows: Vec<CommentOwnerRow> = response.take_serde(0).unwrap_or_default();
             rows.into_iter().next()
         }
         Err(e) => {
@@ -554,7 +554,7 @@ pub(super) async fn delete_comment(
     }
 
     let sql = r#"
-        UPDATE type::thing('review_comments', $id) SET
+        UPDATE type::record('review_comments', $id) SET
             deleted = true,
             deleted_at = time::now(),
             deleted_by = $user_id
@@ -728,7 +728,7 @@ where
     let mut response = await_review_query("review.annotations.patch_records.select", query)
         .await
         .map_err(|error| format!("查询确认记录失败: {}", error))?;
-    let rows: Vec<ReviewRecordRow> = response.take(0).unwrap_or_default();
+    let rows: Vec<ReviewRecordRow> = response.take_serde(0).unwrap_or_default();
 
     let mut updated = 0usize;
     for row in rows {
@@ -750,7 +750,7 @@ where
         }
 
         let update_sql = r#"
-            UPDATE type::thing('review_records', $id) SET
+            UPDATE type::record('review_records', $id) SET
                 annotations = $annotations,
                 cloud_annotations = $cloud_annotations,
                 rect_annotations = $rect_annotations,

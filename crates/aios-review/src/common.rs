@@ -33,6 +33,54 @@ use super::auth::TokenClaims;
 
 // 落点、超时与慢查询口径、持久化闸、首启建表建索引都在 `db.rs` / `schema.rs`；这里只把四个
 // 名字搬过来，六个业务子模块的 `use super::common::…` 一行不改。
+pub(super) trait FromReviewQueryValue: Sized {
+    fn from_review_query_value(val: surrealdb::types::Value) -> surrealdb::Result<Self>;
+}
+
+impl<T: serde::de::DeserializeOwned> FromReviewQueryValue for Vec<T> {
+    fn from_review_query_value(val: surrealdb::types::Value) -> surrealdb::Result<Self> {
+        match val {
+            surrealdb::types::Value::None | surrealdb::types::Value::Null => Ok(Vec::new()),
+            surrealdb::types::Value::Array(arr) => {
+                arr.into_vec().into_iter().map(T::deserialize).collect()
+            }
+            single => Ok(vec![T::deserialize(single)?]),
+        }
+    }
+}
+
+impl<T: serde::de::DeserializeOwned> FromReviewQueryValue for Option<T> {
+    fn from_review_query_value(val: surrealdb::types::Value) -> surrealdb::Result<Self> {
+        match val {
+            surrealdb::types::Value::None | surrealdb::types::Value::Null => Ok(None),
+            surrealdb::types::Value::Array(arr) => {
+                let mut vec = arr.into_vec();
+                match vec.len() {
+                    0 => Ok(None),
+                    1 => match vec.swap_remove(0) {
+                        surrealdb::types::Value::None | surrealdb::types::Value::Null => Ok(None),
+                        v => T::deserialize(v).map(Some),
+                    },
+                    n => Err(surrealdb::Error::internal(format!(
+                        "expected at most 1 row for Option<_>, got {n}"
+                    ))),
+                }
+            }
+            single => T::deserialize(single).map(Some),
+        }
+    }
+}
+
+pub(super) trait IndexedResultsSerdeExt {
+    fn take_serde<T: FromReviewQueryValue>(&mut self, index: usize) -> surrealdb::Result<T>;
+}
+
+impl IndexedResultsSerdeExt for surrealdb::IndexedResults {
+    fn take_serde<T: FromReviewQueryValue>(&mut self, index: usize) -> surrealdb::Result<T> {
+        let val = self.take::<surrealdb::types::Value>(index)?;
+        T::from_review_query_value(val)
+    }
+}
 pub(super) use super::db::{await_review_query, await_review_query_long, fresh_review_db};
 pub(super) use super::schema::review_workflow_history_schema_ready;
 
@@ -55,6 +103,28 @@ pub struct WorkflowStep {
 
 /// 工作流节点顺序常量
 pub const WORKFLOW_NODES: [&str; 4] = ["sj", "jd", "sh", "pz"];
+
+macro_rules! impl_serde_surreal_value {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl surrealdb::types::SurrealValue for $ty {
+                fn kind_of() -> surrealdb::types::Kind {
+                    surrealdb::types::Kind::Any
+                }
+                fn is_value(value: &surrealdb::types::Value) -> bool {
+                    surrealdb::types::SerdeWrapper::<Self>::is_value(value)
+                }
+                fn into_value(self) -> surrealdb::types::Value {
+                    surrealdb::types::SerdeWrapper(self).into_value()
+                }
+                fn from_value(value: surrealdb::types::Value) -> std::result::Result<Self, surrealdb::Error> {
+                    surrealdb::types::SerdeWrapper::<Self>::from_value(value).map(|w| w.0)
+                }
+            }
+        )+
+    };
+}
+impl_serde_surreal_value!(ReviewComponent, ReviewAttachment, WorkflowStep);
 
 /// 获取节点显示名称
 pub fn get_node_display_name(node: &str) -> &'static str {
@@ -241,7 +311,7 @@ pub struct TaskListQuery {
 
 #[derive(Debug, Deserialize)]
 pub(super) struct TaskRow {
-    pub(super) id: surrealdb::sql::Thing,
+    pub(super) id: surrealdb::types::RecordId,
     pub(super) form_id: Option<String>,
     pub(super) title: Option<String>,
     pub(super) description: Option<String>,
@@ -259,8 +329,8 @@ pub(super) struct TaskRow {
     pub(super) components: Option<Vec<ReviewComponent>>,
     pub(super) attachments: Option<Vec<ReviewAttachment>>,
     pub(super) review_comment: Option<String>,
-    pub(super) created_at: Option<surrealdb::sql::Datetime>,
-    pub(super) updated_at: Option<surrealdb::sql::Datetime>,
+    pub(super) created_at: Option<surrealdb::types::Datetime>,
+    pub(super) updated_at: Option<surrealdb::types::Datetime>,
     /// Historical writes stored RFC3339 strings (see `create_task` /
     /// `update_task`), while newer rows may store native `time::*` datetime.
     /// Accept a dynamic value here so deserialization does not fail the entire
@@ -280,8 +350,8 @@ pub(super) struct TaskRow {
 
 impl TaskRow {
     pub(super) fn to_review_task(self) -> ReviewTask {
-        let id = match &self.id.id {
-            surrealdb::sql::Id::String(s) => s.clone(),
+        let id = match &self.id.key {
+            surrealdb::types::RecordIdKey::String(s) => s.clone(),
             other => format!("{:?}", other),
         };
         let checker_id = self
@@ -475,7 +545,7 @@ pub(crate) async fn query_review_attachments_by_form_id(
         file_name: Option<String>,
         file_size: Option<i64>,
         mime_type: Option<String>,
-        created_at: Option<surrealdb::sql::Datetime>,
+        created_at: Option<surrealdb::types::Datetime>,
     }
 
     let db = fresh_review_db().await?;
@@ -493,7 +563,7 @@ pub(crate) async fn query_review_attachments_by_form_id(
     )
     .await?;
 
-    let rows: Vec<AttachmentRow> = response.take(0).unwrap_or_default();
+    let rows: Vec<AttachmentRow> = response.take_serde(0).unwrap_or_default();
     Ok(rows
         .into_iter()
         .map(|row| {
@@ -788,7 +858,7 @@ pub(super) async fn query_review_task_page(
     }
 
     let mut response = await_review_query_long("review.tasks.page", q).await?;
-    let rows: Vec<TaskRow> = match response.take(0) {
+    let rows: Vec<TaskRow> = match response.take_serde(0) {
         Ok(rows) => rows,
         Err(deser_err) => {
             warn!(
@@ -853,7 +923,7 @@ pub(super) async fn recover_review_task_page_with_row_probes(
     (recovered, skipped_rows)
 }
 
-pub(super) fn datetime_to_millis(dt: &Option<surrealdb::sql::Datetime>) -> i64 {
+pub(super) fn datetime_to_millis(dt: &Option<surrealdb::types::Datetime>) -> i64 {
     dt.as_ref()
         .map(|d| d.timestamp_millis())
         .unwrap_or_else(|| chrono::Utc::now().timestamp_millis())
@@ -870,7 +940,7 @@ pub(super) fn parse_datetime(s: &Option<String>) -> i64 {
         .unwrap_or_else(|| chrono::Utc::now().timestamp_millis())
 }
 
-pub(super) fn parse_datetime_value(dt: &Option<surrealdb::sql::Datetime>) -> i64 {
+pub(super) fn parse_datetime_value(dt: &Option<surrealdb::types::Datetime>) -> i64 {
     dt.as_ref()
         .map(|value| value.timestamp_millis())
         .unwrap_or_else(|| chrono::Utc::now().timestamp_millis())
@@ -931,7 +1001,7 @@ pub(super) async fn lookup_task_record_context(
         .bind(("id", id.to_string())),
     )
     .await?;
-    let rows: Vec<TaskContextRow> = resp.take(0).unwrap_or_default();
+    let rows: Vec<TaskContextRow> = resp.take_serde(0).unwrap_or_default();
     let Some(row) = rows.into_iter().next() else {
         return Ok(None);
     };
@@ -1061,7 +1131,7 @@ pub(super) async fn authorize_task_write(
             format!("查询任务失败: {}", e),
         )
     })?;
-    let rows: Vec<TaskRow> = resp.take(0).unwrap_or_default();
+    let rows: Vec<TaskRow> = resp.take_serde(0).unwrap_or_default();
     let task = rows
         .into_iter()
         .next()
@@ -1130,9 +1200,9 @@ pub(super) fn current_node_owner_for_task_context<'a>(
     )
 }
 
-pub(super) fn record_id_to_string(id: surrealdb::sql::Thing) -> String {
-    match id.id {
-        surrealdb::sql::Id::String(value) => value,
+pub(super) fn record_id_to_string(id: surrealdb::types::RecordId) -> String {
+    match id.key {
+        surrealdb::types::RecordIdKey::String(value) => value,
         other => format!("{:?}", other),
     }
 }
@@ -1188,7 +1258,7 @@ mod tests {
     #[test]
     fn test_task_row_to_review_task_compat() {
         let row = TaskRow {
-            id: surrealdb::sql::Thing::from(("review_tasks", "task-123")),
+            id: surrealdb::types::RecordId::new("review_tasks", "task-123"),
             form_id: Some("form-456".to_string()),
             title: Some("Test Task".to_string()),
             description: None,
@@ -1236,7 +1306,7 @@ mod tests {
     #[test]
     fn test_task_row_to_review_task_checker_preferred() {
         let row = TaskRow {
-            id: surrealdb::sql::Thing::from(("review_tasks", "task-789")),
+            id: surrealdb::types::RecordId::new("review_tasks", "task-789"),
             form_id: None,
             title: Some("Task with checker".to_string()),
             description: None,
@@ -1397,12 +1467,12 @@ mod tests {
             .expect("rfc3339")
             .with_timezone(&chrono::Utc);
         db.query(
-            "CREATE type::thing('review_tasks', 'due-string') SET title = 'string', created_at = time::now(), due_date = $due_string; \
-             CREATE type::thing('review_tasks', 'due-datetime') SET title = 'datetime', created_at = time::now(), due_date = $due_datetime; \
-             CREATE type::thing('review_tasks', 'due-none') SET title = 'none', created_at = time::now();",
+            "CREATE type::record('review_tasks', 'due-string') SET title = 'string', created_at = time::now(), due_date = $due_string; \
+             CREATE type::record('review_tasks', 'due-datetime') SET title = 'datetime', created_at = time::now(), due_date = $due_datetime; \
+             CREATE type::record('review_tasks', 'due-none') SET title = 'none', created_at = time::now();",
         )
         .bind(("due_string", due_string))
-        .bind(("due_datetime", surrealdb::sql::Datetime::from(due_datetime)))
+        .bind(("due_datetime", surrealdb::types::Datetime::from(due_datetime)))
         .await
         .expect("seed 应执行")
         .check()
@@ -1412,7 +1482,7 @@ mod tests {
             .query("SELECT * FROM review_tasks ORDER BY title ASC")
             .await
             .expect("SELECT 应执行");
-        let rows: Vec<TaskRow> = response.take(0).expect(
+        let rows: Vec<TaskRow> = response.take_serde(0).expect(
             "整页 TaskRow 必须能经 serde 桥读出：一行 due_date 读不出会让整页为空、写操作 404",
         );
         let tasks: Vec<ReviewTask> = rows.into_iter().map(TaskRow::to_review_task).collect();
@@ -1527,7 +1597,7 @@ mod tests {
                     templates += 1;
                     continue;
                 }
-                match surrealdb::sql::parse(&sql) {
+                match surrealdb_syn::parse(&sql) {
                     Ok(_) => parsed += 1,
                     Err(error) => failures.push(format!("{file}:{line}: {error}\n    {sql}")),
                 }
@@ -2049,16 +2119,16 @@ mod tests {
     /// 哪天 SDK 给 `Id` 加了自定义 `Display`/`Debug`，前端的评论 id 会整体变形。
     #[test]
     fn record_id_debug_shape_matches_the_legacy_sdk() {
-        use surrealdb::sql::{Id, Thing};
+        use surrealdb::types::{RecordId, RecordIdKey};
 
-        let string_key = Thing::from(("review_comments", "cmt-1"));
+        let string_key = RecordId::new("review_comments", "cmt-1");
         assert_eq!(
-            format!("{:?}", string_key.id),
+            format!("{:?}", string_key.key),
             "String(\"cmt-1\")",
             "字符串主键的线上形制变了，前端按 id 回调的删改评论会 404"
         );
 
-        let number_key = Thing::from(("review_comments", Id::Number(7)));
-        assert_eq!(format!("{:?}", number_key.id), "Number(7)");
+        let number_key = RecordId::new("review_comments", RecordIdKey::Number(7));
+        assert_eq!(format!("{:?}", number_key.key), "Number(7)");
     }
 }

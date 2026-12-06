@@ -19,7 +19,9 @@ use axum::{extract::Json, http::StatusCode, response::IntoResponse};
 use log::{info, warn};
 use serde::Deserialize;
 use serde_json::Value;
-use surrealdb::sql::{Datetime, Thing};
+use surrealdb::types::{Datetime, RecordId as Thing};
+
+use super::super::common::IndexedResultsSerdeExt;
 
 use super::super::annotation_state::load_annotation_states_by_task;
 use super::super::auth::TokenClaims;
@@ -2355,7 +2357,7 @@ async fn query_workflow_models(form_id: &str) -> anyhow::Result<Vec<String>> {
     )
     .await?;
 
-    let rows: Vec<Option<String>> = response.take(0)?;
+    let rows: Vec<Option<String>> = response.take_serde(0)?;
     Ok(rows
         .into_iter()
         .flatten()
@@ -2389,7 +2391,7 @@ async fn query_workflow_attachments(form_id: &str) -> anyhow::Result<Vec<Workflo
         file_ext: Option<String>,
     }
 
-    let rows: Vec<AttachmentRow> = response.take(0)?;
+    let rows: Vec<AttachmentRow> = response.take_serde(0)?;
     Ok(rows
         .into_iter()
         .map(|r| {
@@ -2482,7 +2484,7 @@ async fn query_workflow_records_by_form_id(form_id: &str) -> anyhow::Result<Vec<
     )
     .await?;
 
-    let rows: Vec<WorkflowRecordRow> = response.take(0)?;
+    let rows: Vec<WorkflowRecordRow> = response.take_serde(0)?;
     Ok(rows
         .into_iter()
         .map(|row| row.into_workflow_record(None))
@@ -2505,7 +2507,7 @@ async fn query_workflow_records_by_task_id(task_id: &str) -> anyhow::Result<Vec<
     )
     .await?;
 
-    let rows: Vec<WorkflowRecordRow> = response.take(0)?;
+    let rows: Vec<WorkflowRecordRow> = response.take_serde(0)?;
     Ok(rows
         .into_iter()
         .map(|row| row.into_workflow_record(Some(task_id)))
@@ -2545,7 +2547,7 @@ async fn query_annotation_comments(
         )
         .await?;
 
-        let rows: Vec<CommentRow> = response.take(0)?;
+        let rows: Vec<CommentRow> = response.take_serde(0)?;
         comments.extend(rows.into_iter().map(|row| {
             WorkflowAnnotationComment {
                 id: record_id_to_string(row.id),
@@ -2707,7 +2709,7 @@ async fn latest_workflow_action(task_id: &str) -> Option<String> {
     )
     .await
     .ok()?;
-    let rows: Vec<ActionRow> = response.take(0).unwrap_or_default();
+    let rows: Vec<ActionRow> = response.take_serde(0).unwrap_or_default();
     rows.into_iter().next().and_then(|row| {
         let action = row.action.unwrap_or_default().trim().to_string();
         if action.is_empty() {

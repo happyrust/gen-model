@@ -5,7 +5,7 @@
 //! （`docs/evidence/2026-09-12-surreal-sdk-diff.md` §2）。对外 JSON 形状一字不变。
 
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
-use surrealdb::sql::{Datetime, Id, Thing};
+use surrealdb::types::{Datetime, RecordId, RecordIdKey};
 
 use super::super::common::ReviewTask;
 use super::annotation_check::AnnotationCheckResult;
@@ -418,7 +418,7 @@ pub struct ReviewForm {
 /// `review_forms` 行（旧端 `ReviewFormRow`，`RecordId` → `sql::Thing`、`types::Datetime` → `sql::Datetime`）。
 #[derive(Debug, Deserialize)]
 pub struct ReviewFormRow {
-    pub id: Thing,
+    pub id: RecordId,
     pub form_id: Option<String>,
     pub project_id: Option<String>,
     pub user_id: Option<String>,
@@ -436,8 +436,8 @@ pub struct ReviewFormRow {
 pub fn review_form_from_row(row: ReviewFormRow) -> ReviewForm {
     let form_id = row
         .form_id
-        .or_else(|| match row.id.id {
-            Id::String(value) => Some(value),
+        .or_else(|| match row.id.key {
+            RecordIdKey::String(value) => Some(value),
             _ => None,
         })
         .unwrap_or_default();

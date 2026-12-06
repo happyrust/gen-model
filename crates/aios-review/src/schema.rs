@@ -18,6 +18,7 @@ use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 use tokio::sync::OnceCell;
 
+use super::common::IndexedResultsSerdeExt;
 use super::db::await_review_ddl;
 
 /// 表与索引定义的编译期快照。改行为改那个文件即可，不必动代码。
@@ -81,7 +82,7 @@ mod tests {
 
     async fn table_names(db: &Surreal<Any>) -> Vec<String> {
         let mut response = db.query("INFO FOR DB;").await.expect("INFO FOR DB");
-        let info: Option<Value> = response.take(0).expect("decode INFO FOR DB");
+        let info: Option<Value> = response.take_serde(0).expect("decode INFO FOR DB");
         info.as_ref()
             .and_then(|value| value.get("tables"))
             .and_then(Value::as_object)
@@ -94,7 +95,7 @@ mod tests {
             .query(format!("INFO FOR TABLE {table};"))
             .await
             .unwrap_or_else(|error| panic!("INFO FOR TABLE {table}: {error}"));
-        let info: Option<Value> = response.take(0).expect("decode INFO FOR TABLE");
+        let info: Option<Value> = response.take_serde(0).expect("decode INFO FOR TABLE");
         info.as_ref()
             .and_then(|value| value.get("indexes"))
             .and_then(Value::as_object)
@@ -231,7 +232,7 @@ mod tests {
             .query("SELECT count() AS n FROM review_forms GROUP ALL;")
             .await
             .expect("SELECT");
-        let counted: Option<Value> = response.take(0).expect("take count");
+        let counted: Option<Value> = response.take_serde(0).expect("take count");
         assert_eq!(
             counted.as_ref().and_then(|row| row.get("n")),
             Some(&Value::from(2)),
@@ -266,7 +267,7 @@ mod tests {
             )
             .await
             .expect("SELECT");
-        let rows: Vec<Value> = response.take(0).expect("take rows");
+        let rows: Vec<Value> = response.take_serde(0).expect("take rows");
         assert_eq!(rows.len(), 1, "{rows:?}");
         let row = &rows[0];
         assert_eq!(row["task_id"], "task-1");
@@ -326,7 +327,7 @@ mod tests {
             )
             .await
             .expect("SELECT");
-        let rows: Vec<Value> = response.take(0).expect("take rows");
+        let rows: Vec<Value> = response.take_serde(0).expect("take rows");
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0]["file_name"], "现场云线.pdf");
         assert_eq!(rows[0]["file_size"], 2048);
@@ -362,13 +363,13 @@ mod tests {
             )
             .await
             .expect("SELECT");
-        let history: Option<Value> = response.take(0).expect("take history count");
+        let history: Option<Value> = response.take_serde(0).expect("take history count");
         assert_eq!(
             history.as_ref().and_then(|row| row.get("n")),
             Some(&Value::from(1)),
             "重放 DDL 不该清掉历史行：{history:?}"
         );
-        let task: Option<Value> = response.take(1).expect("take task");
+        let task: Option<Value> = response.take_serde(1).expect("take task");
         assert_eq!(
             task.as_ref().and_then(|row| row.get("title")),
             Some(&Value::from("保留我")),
@@ -401,8 +402,8 @@ mod tests {
             )
             .await
             .expect("SELECT");
-        let old: Option<Value> = response.take(0).expect("take old");
-        let new: Option<Value> = response.take(1).expect("take new");
+        let old: Option<Value> = response.take_serde(0).expect("take old");
+        let new: Option<Value> = response.take_serde(1).expect("take new");
         assert_eq!(
             old.as_ref().and_then(|row| row.get("v")),
             Some(&Value::from(0)),

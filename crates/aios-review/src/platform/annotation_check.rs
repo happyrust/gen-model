@@ -6,7 +6,7 @@
 //!
 //! 与旧端的差异：
 //! - SDK：行结构体去掉 `SurrealValue` derive，record id / datetime 用 `surrealdb::sql::{Thing, Datetime}`；
-//! - 旧端两处 `response.take(0).unwrap_or_default()` 会把反序列化失败吞成「没有批注」——对一个
+//! - 旧端两处 `response.take_serde(0).unwrap_or_default()` 会把反序列化失败吞成「没有批注」——对一个
 //!   放行闸门来说这是最坏的静默失效（宪法 III），这里改为显式上抛 500，错误文本带上原因。
 
 use std::collections::{HashMap, HashSet};
@@ -19,7 +19,9 @@ use axum::{
 use log::warn;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use surrealdb::sql::{Datetime, Thing};
+use surrealdb::types::{Datetime, RecordId as Thing};
+
+use super::super::common::IndexedResultsSerdeExt;
 
 use super::super::annotation_state::load_annotation_states_by_task;
 use super::super::auth::{REVIEW_AUTH_CONFIG, ReviewAuthConfig, verify_token};
@@ -783,7 +785,7 @@ async fn load_effective_annotations(
     })?;
 
     // 旧端此处 `unwrap_or_default()`：解不出来就当「没有批注」放行——闸门最不能有的静默失效。
-    let rows: Vec<AnnotationCheckRecordRow> = response.take(0).map_err(|error| {
+    let rows: Vec<AnnotationCheckRecordRow> = response.take_serde(0).map_err(|error| {
         warn!(
             "[ANNOTATION_CHECK] review_records 反序列化失败 task_id={} error={}",
             context.task_id, error
@@ -1043,7 +1045,7 @@ async fn find_annotation_check_task_by_id(
         )
     })?;
 
-    let rows: Vec<AnnotationCheckTaskRow> = response.take(0).map_err(|error| {
+    let rows: Vec<AnnotationCheckTaskRow> = response.take_serde(0).map_err(|error| {
         warn!(
             "[ANNOTATION_CHECK] review_tasks 反序列化失败 task_id={} error={}",
             task_id, error

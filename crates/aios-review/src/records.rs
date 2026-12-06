@@ -297,7 +297,7 @@ pub struct ConfirmedRecordWithMeta {
 pub(super) struct ReviewRecordRow {
     #[serde(default)]
     pub(super) record_revision: Option<String>,
-    pub(super) id: surrealdb::sql::Thing,
+    pub(super) id: surrealdb::types::RecordId,
     pub(super) task_id: Option<String>,
     pub(super) form_id: Option<String>,
     r#type: Option<String>,
@@ -309,7 +309,7 @@ pub(super) struct ReviewRecordRow {
     pub(super) dimension_document: Option<serde_json::Value>,
     pub(super) dimension_document_version: Option<u64>,
     pub(super) note: Option<String>,
-    pub(super) confirmed_at: Option<surrealdb::sql::Datetime>,
+    pub(super) confirmed_at: Option<surrealdb::types::Datetime>,
     pub(super) current_node: Option<String>,
     pub(super) operator_id: Option<String>,
     pub(super) operator_name: Option<String>,
@@ -391,9 +391,12 @@ fn authorize_record_mutation(
 }
 
 /// 与流程变更写同一任务行，避免预检查后节点/负责人/修订号变化仍落盘。
-/// guard 与记录变更在同一事务内执行；失败时连 record_write_revision 一并回滚。索引 3 是记录语句结果。
+/// guard 与记录变更在同一事务内执行；失败时连 record_write_revision 一并回滚。
+/// SurrealDB 3.3.5 中 BEGIN TRANSACTION 占用结果索引 0，索引 4 是记录语句结果。
 /// 带尺寸文档的写入（`$check_dimension_version`）在同一事务里再核对单据最新版本仍等于基线，
 /// 两个节点同时保存时不会拿到同一个新版本号。
+const GUARDED_BODY_RESULT_INDEX: usize = 4;
+
 fn guarded_record_mutation_sql(body: &str) -> String {
     format!(
         r#"
@@ -416,12 +419,13 @@ fn guarded_record_mutation_sql(body: &str) -> String {
             );
         IF array::len($editable_task) != 1 {{ THROW 'REVIEW_RECORD_STATE_CHANGED'; }};
         IF $check_record_revision = true AND
-            string::trim((SELECT VALUE record_revision FROM type::thing('review_records', $id))[0] ?? '')
+            string::trim((SELECT VALUE record_revision FROM type::record('review_records', $id))[0] ?? '')
                 != string::trim($record_base_revision ?? '')
         {{ THROW 'REVIEW_RECORD_REVISION_CONFLICT'; }}
         ELSE IF $check_dimension_version = true AND
-            (math::max((SELECT VALUE dimension_document_version FROM review_records
-                WHERE task_id = $task_id AND dimension_document_version != NONE)) ?? 0)
+            ((SELECT VALUE dimension_document_version FROM review_records
+                WHERE task_id = $task_id AND dimension_document_version != NONE
+                ORDER BY dimension_document_version DESC LIMIT 1)[0] ?? 0)
                 != $dimension_document_base_version
         {{ THROW 'REVIEW_DIMENSION_VERSION_CONFLICT'; }};
         {};
@@ -433,8 +437,8 @@ fn guarded_record_mutation_sql(body: &str) -> String {
 
 /// 回滚时多条语句都有错误；优先保留实际业务错误，不能被通用 TransactionFailed 遮掉。
 fn check_record_response(
-    mut response: surrealdb::Response,
-) -> Result<surrealdb::Response, surrealdb::Error> {
+    mut response: surrealdb::IndexedResults,
+) -> Result<surrealdb::IndexedResults, surrealdb::Error> {
     let mut errors = response.take_errors().into_values().collect::<Vec<_>>();
     if errors.is_empty() {
         return Ok(response);
@@ -474,7 +478,7 @@ async fn load_latest_dimension_record(
     )
     .await
     .map_err(|e| e.to_string())?;
-    let rows: Vec<ReviewRecordRow> = response.take(0).map_err(|e| e.to_string())?;
+    let rows: Vec<ReviewRecordRow> = response.take_serde(0).map_err(|e| e.to_string())?;
     Ok(rows.into_iter().next())
 }
 
@@ -588,7 +592,7 @@ pub(super) async fn create_record(
     .await
     {
         Ok(mut response) => {
-            let rows: Vec<ReviewRecordRow> = response.take(0).unwrap_or_default();
+            let rows: Vec<ReviewRecordRow> = response.take_serde(0).unwrap_or_default();
             rows.into_iter().next()
         }
         Err(e) => {
@@ -721,7 +725,7 @@ pub(super) async fn create_record(
                 "review.records.refresh_noop",
                 db.query(guarded_record_mutation_sql(
                     r#"
-                    UPDATE type::thing('review_records', $id) MERGE {
+                    UPDATE type::record('review_records', $id) MERGE {
                         task_id: $task_id,
                         form_id: $form_id,
                         type: $type,
@@ -774,7 +778,7 @@ pub(super) async fn create_record(
             {
                 Ok(response) => {
                     let rows = check_record_response(response)
-                        .and_then(|mut response| response.take::<Vec<ReviewRecordRow>>(3));
+                        .and_then(|mut response| response.take_serde::<Vec<ReviewRecordRow>>(GUARDED_BODY_RESULT_INDEX));
                     let rows = match rows {
                         Ok(rows) => rows,
                         Err(error) => {
@@ -845,7 +849,7 @@ pub(super) async fn create_record(
     let write_sql = match dimension_version_plan {
         DimensionDocumentVersionPlan::Update { .. } => {
             r#"
-            UPDATE type::thing('review_records', $id) MERGE {
+            UPDATE type::record('review_records', $id) MERGE {
                 task_id: $task_id,
                 form_id: $form_id,
                 type: $type,
@@ -879,7 +883,7 @@ pub(super) async fn create_record(
         }
         DimensionDocumentVersionPlan::Preserve { .. } if record_existed => {
             r#"
-            UPDATE type::thing('review_records', $id) MERGE {
+            UPDATE type::record('review_records', $id) MERGE {
                 task_id: $task_id,
                 form_id: $form_id,
                 type: $type,
@@ -904,7 +908,7 @@ pub(super) async fn create_record(
         DimensionDocumentVersionPlan::Create { .. }
         | DimensionDocumentVersionPlan::Preserve { .. } => {
             r#"
-            CREATE ONLY type::thing('review_records', $id) CONTENT {
+            CREATE ONLY type::record('review_records', $id) CONTENT {
                 task_id: $task_id,
                 form_id: $form_id,
                 type: $type,
@@ -1017,7 +1021,7 @@ pub(super) async fn create_record(
                 .and_then(|response| {
                     let mut response = check_record_response(response)?;
                     response
-                        .take::<Vec<ReviewRecordRow>>(3)
+                        .take_serde::<Vec<ReviewRecordRow>>(GUARDED_BODY_RESULT_INDEX)
                         .map_err(anyhow::Error::from)
                 })
             }
@@ -1065,7 +1069,7 @@ pub(super) async fn create_record(
                     .ok()
                     .and_then(|mut response| {
                         response
-                            .take::<Vec<ReviewRecordRow>>(0)
+                            .take_serde::<Vec<ReviewRecordRow>>(0)
                             .ok()
                             .and_then(|rows| rows.into_iter().next())
                     });
@@ -1094,7 +1098,7 @@ pub(super) async fn create_record(
                     .ok()
                     .and_then(|mut response| {
                         response
-                            .take::<Vec<ReviewRecordRow>>(0)
+                            .take_serde::<Vec<ReviewRecordRow>>(0)
                             .ok()
                             .and_then(|rows| rows.into_iter().next())
                     });
@@ -1134,7 +1138,7 @@ pub(super) async fn create_record(
                 .ok()
                 .and_then(|mut response| {
                     response
-                        .take::<Vec<ReviewRecordRow>>(0)
+                        .take_serde::<Vec<ReviewRecordRow>>(0)
                         .ok()
                         .and_then(|rows| rows.into_iter().next())
                 });
@@ -1191,7 +1195,7 @@ pub(super) async fn create_record(
                 .ok()
                 .and_then(|mut response| {
                     response
-                        .take::<Vec<ReviewRecordRow>>(0)
+                        .take_serde::<Vec<ReviewRecordRow>>(0)
                         .ok()
                         .and_then(|rows| rows.into_iter().next())
                 });
@@ -1251,7 +1255,7 @@ pub(super) async fn get_records_by_task(Path(task_id): Path<String>) -> impl Int
     .await
     {
         Ok(mut response) => {
-            let rows: Vec<ReviewRecordRow> = response.take(0).unwrap_or_default();
+            let rows: Vec<ReviewRecordRow> = response.take_serde(0).unwrap_or_default();
             let records: Vec<ConfirmedRecordWithMeta> = rows
                 .into_iter()
                 .map(confirmed_record_with_meta_from_row)
@@ -1291,7 +1295,7 @@ pub(super) async fn get_records_by_task(Path(task_id): Path<String>) -> impl Int
 /// ``ConvertTo { from: Strand("review_records"), into: "record<`rec-a`>" }``。
 /// 用 `type::thing(表, id)` 才是这一档的正解。见本域的 `type_thing_is_the_only_record_constructor` 护栏。
 const DELETE_RECORD_SQL: &str = r#"
-    DELETE type::thing('review_records', $id)
+    DELETE type::record('review_records', $id)
     WHERE task_id = $task_id AND (form_id ?? '') = $form_id
       AND current_node = $current_node AND operator_id = $operator_id
     RETURN BEFORE
@@ -1338,13 +1342,13 @@ async fn remove_records_for_actor(
     } else {
         let result = await_review_query(
             "review.records.delete_context",
-            db.query("SELECT * FROM type::thing('review_records', $id)")
+            db.query("SELECT * FROM type::record('review_records', $id)")
                 .bind(("id", record_id.clone().unwrap_or_default())),
         )
         .await
         .and_then(|mut response| {
             response
-                .take::<Vec<ReviewRecordRow>>(0)
+                .take_serde::<Vec<ReviewRecordRow>>(0)
                 .map_err(anyhow::Error::from)
         });
         match result {
@@ -1408,7 +1412,7 @@ async fn remove_records_for_actor(
                 .and_then(|response| {
                     let mut response = check_record_response(response)?;
                     response
-                        .take::<Vec<ReviewRecordRow>>(3)
+                        .take_serde::<Vec<ReviewRecordRow>>(GUARDED_BODY_RESULT_INDEX)
                         .map_err(anyhow::Error::from)
                 })
             }
@@ -1493,7 +1497,7 @@ mod tests {
             .query("SELECT record::id(id) AS id FROM review_records ORDER BY id ASC")
             .await
             .expect("SELECT 应执行");
-        let rows: Vec<serde_json::Value> = response.take(0).expect("JSON rows");
+        let rows: Vec<serde_json::Value> = response.take_serde(0).expect("JSON rows");
         rows.into_iter()
             .map(|row| row["id"].as_str().unwrap_or_default().to_string())
             .collect()
@@ -1523,7 +1527,7 @@ mod tests {
         ];
 
         // 针拆成两半拼出来：整串写在源码里，本护栏自己这一行就会被自己扫中。
-        let needle = concat!("type::", "record('");
+        let needle = concat!("type::", "thing('");
 
         let mut offenders = Vec::new();
         for (name, source) in SOURCES {
@@ -1540,8 +1544,7 @@ mod tests {
 
         assert!(
             offenders.is_empty(),
-            "本仓 2.1.4 fork 的 type::record 是值在前、表在后；表名在前会在运行时炸成 500。\
-             改用 type::thing(表, id)。命中：\n{}",
+            "SurrealDB 3.3.5 不支持 type::thing，统一改用 type::record(表, id)。命中：\n{}",
             offenders.join("\n")
         );
     }
@@ -1567,7 +1570,7 @@ mod tests {
             .bind(("record_base_revision", Option::<String>::None))
             .await?;
         let mut response = check_record_response(response)?;
-        response.take(3)
+        response.take_serde(GUARDED_BODY_RESULT_INDEX)
     }
 
     async fn seed_guarded_records(db: &surrealdb::Surreal<surrealdb::engine::any::Any>) {
@@ -1686,7 +1689,7 @@ mod tests {
         .check()
         .expect("seed ok");
         let create = r#"
-            CREATE ONLY type::thing('review_records', $id) CONTENT {
+            CREATE ONLY type::record('review_records', $id) CONTENT {
                 task_id: $task_id, form_id: $form_id, current_node: $current_node,
                 operator_id: $operator_id, dimension_document_version: $dimension_document_base_version + 1
             } RETURN AFTER
@@ -1708,7 +1711,7 @@ mod tests {
                     .bind(("dimension_document_base_version", base))
                     .await?;
                 let mut response = check_record_response(response)?;
-                response.take::<Vec<ReviewRecordRow>>(3)
+                response.take_serde::<Vec<ReviewRecordRow>>(GUARDED_BODY_RESULT_INDEX)
             }
         };
 
@@ -1723,7 +1726,7 @@ mod tests {
             .query("SELECT VALUE record_write_revision FROM review_tasks:t1")
             .await
             .unwrap();
-        let write_revision: Vec<Option<u64>> = response.take(0).unwrap();
+        let write_revision: Vec<Option<u64>> = response.take_serde(0).unwrap();
         assert_eq!(write_revision, vec![None], "任务的写入计数也要回滚");
 
         let rows = attempt(2).await.unwrap();
@@ -1786,7 +1789,7 @@ mod tests {
                 .bind(("record_base_revision", baseline.map(str::to_string)))
                 .bind(("record_revision", revision.to_string()))
                 .await?;
-            check_record_response(response)?.take(3)
+            check_record_response(response)?.take_serde(GUARDED_BODY_RESULT_INDEX)
         }
         // 旧记录无修订标识时允许一次迁移；随后省略基线的旧客户端也不能覆盖它。
         let saved = save(&db, None, "revision-1", false).await.unwrap();
@@ -1861,7 +1864,7 @@ mod tests {
             .query("SELECT * FROM review_records:rec_a")
             .await
             .unwrap();
-        let rows: Vec<ReviewRecordRow> = response.take(0).unwrap();
+        let rows: Vec<ReviewRecordRow> = response.take_serde(0).unwrap();
         let committed_revision = a
             .as_ref()
             .ok()
@@ -1900,7 +1903,7 @@ mod tests {
                     .query("SELECT * FROM review_records:rec_a")
                     .await
                     .unwrap();
-                let latest: Vec<ReviewRecordRow> = result.take(0).unwrap();
+                let latest: Vec<ReviewRecordRow> = result.take_serde(0).unwrap();
                 baseline = latest[0].record_revision.clone().unwrap();
                 let committed_revision = a
                     .as_ref()
@@ -1929,7 +1932,7 @@ mod tests {
         let db = probe_db("records_create_only").await;
         let mut response = db
             .query(
-                "CREATE ONLY type::thing('review_records', $id) CONTENT { \
+                "CREATE ONLY type::record('review_records', $id) CONTENT { \
                  task_id: $task_id, form_id: 'F-1', type: 'batch', annotations: [], \
                  dimension_document: { documentId: 'doc-1', records: [], schemaVersion: 2 }, \
                  dimension_document_version: 1, note: 'probe', current_node: 'jd', \
@@ -1942,7 +1945,7 @@ mod tests {
             .expect("CREATE ONLY 必须能被本仓解析器接受");
 
         let rows: Vec<ReviewRecordRow> = response
-            .take(0)
+            .take_serde(0)
             .expect("CREATE ONLY 写进去的那一行必须能被 take::<Vec<_>> 读回来");
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0].dimension_document_version, Some(1));
