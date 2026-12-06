@@ -115,21 +115,22 @@ fn finish(mut receipt: GeneratorReconcile, started: std::time::Instant) -> Gener
 
 /// 排一条整库重排：`ModelOnly` 起点 0，与启动恢复 / `model_rebuild::start` 同一形状；右端由任务自己取文件最新。
 async fn enqueue_full_rebuild(
+    increment: &crate::data_interface::increment_host::IncrementHost,
     state: &DbnumState,
-) -> anyhow::Result<crate::data_interface::batch_queue::Enqueued> {
+) -> anyhow::Result<crate::data_interface::increment_host::Enqueued> {
     let dbnum = state.dbnum;
     let source = tokio::task::spawn_blocking(move || {
         crate::data_interface::model_source::latest_source_version(dbnum)
     })
     .await
     .map_err(|error| anyhow::anyhow!("读文件最新会话的阻塞任务异常: {error}"))??;
-    let found = crate::data_interface::batch_scheduler::DiscoveredBatch {
+    let found = crate::data_interface::increment_host::DiscoveredBatch {
         project: state.owner_project.clone(),
         dbnum,
         db_type: state.db_type.clone(),
-        phase: crate::data_interface::initialization_phase::DataPhase::Design,
+        phase: crate::data_interface::increment_host::DataPhase::Design,
         epoch_id: 0,
-        intent: crate::data_interface::batch_queue::BatchIntent::ModelOnly,
+        intent: crate::data_interface::increment_host::BatchIntent::ModelOnly,
         // 起点 0 = 整库重排（ADR-079）：任务按「从没追平过」那一档把 `DbSet@T` 上的每个根都重算。
         model_start_sesno: Some(0),
         path: source.file.clone(),
@@ -147,11 +148,7 @@ async fn enqueue_full_rebuild(
         regen_roots: Vec::new(),
         catalogue_stamps: BTreeMap::new(),
     };
-    let outcome = crate::data_interface::batch_scheduler::BatchScheduler::global().enqueue(
-        crate::data_interface::task_registry::TaskRegistry::global(),
-        &found,
-        false,
-    );
+    let outcome = increment.enqueue(&found, false);
     println!(
         "生成器核对已排整库重排 dbnum={dbnum} model=0→{} intent={} outcome={:?} task={}",
         state.applied_sesno, outcome.info.intent, outcome.outcome, outcome.info.task_id
@@ -161,7 +158,10 @@ async fn enqueue_full_rebuild(
 
 /// 运行期入口（`update/execute`）：读登记表与落款，对当前 MDB 里、监听域内、盖过模型水位的 DESI 库逐个判，
 /// 不一致的排 `ModelOnly` 起点 0。回执存进 [`snapshot`]。
-pub async fn reconcile_generator_now(origin: &'static str) -> GeneratorReconcile {
+pub async fn reconcile_generator_now(
+    increment: &crate::data_interface::increment_host::IncrementHost,
+    origin: &'static str,
+) -> GeneratorReconcile {
     let started = std::time::Instant::now();
     let current = current_generator();
     let enabled = crate::options::model_rebuild_on_generator_change();
@@ -203,7 +203,7 @@ pub async fn reconcile_generator_now(origin: &'static str) -> GeneratorReconcile
             || state.applied_sesno <= 0
             || state.model_sesno <= 0
             || !design.contains(&dbnum)
-            || !crate::data_interface::watch_scope::admits(dbnum)
+            || !increment.watch_admits(dbnum)
         {
             continue;
         }
@@ -216,8 +216,8 @@ pub async fn reconcile_generator_now(origin: &'static str) -> GeneratorReconcile
         if !enabled {
             continue;
         }
-        match enqueue_full_rebuild(&state).await {
-            Ok(crate::data_interface::batch_queue::Enqueued::New) => receipt.enqueued.push(dbnum),
+        match enqueue_full_rebuild(increment, &state).await {
+            Ok(crate::data_interface::increment_host::Enqueued::New) => receipt.enqueued.push(dbnum),
             Ok(_) => receipt.already_covered.push(dbnum),
             Err(error) => {
                 println!(
@@ -292,7 +292,7 @@ mod tests {
         let production = source.split_once("#[cfg(test)]").expect("test boundary").0;
         assert!(production.contains("BatchIntent::ModelOnly"));
         assert!(production.contains("model_start_sesno: Some(0)"));
-        assert!(production.contains("BatchScheduler::global().enqueue("));
+        assert!(production.contains("increment.enqueue("));
         for forbidden in ["UPDATE dbnum_watermark", "DELETE", "wipe_dbnum", "REMOVE"] {
             assert!(!production.contains(forbidden), "{forbidden}");
         }

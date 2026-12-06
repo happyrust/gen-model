@@ -714,7 +714,7 @@ async fn setup_state(
         "version": aios_database::build_info::VERSION,
         "build_id": aios_database::build_info::BUILD_ID,
         "spatial_compute_enabled": aios_database::options::spatial_compute(),
-        "room_gate": super::handlers::room_gate_summary_json(ctx.mode),
+        "room_gate": super::handlers::room_gate_summary_json_with(ctx.mode, false),
     })))
 }
 
@@ -900,7 +900,7 @@ async fn setup_complete(
     let req = body.map(|b| b.0).unwrap_or_default();
     ensure_completion_ready(ctx.mode, &ctx.config_path)
         .map_err(|error| ApiError::precondition(format!("{error:#}")))?;
-    super::handlers::check_room_init_gate(req.allow_degraded_rooms)?;
+    super::handlers::check_room_init_gate_with(req.allow_degraded_rooms, false)?;
     let workspace = ctx.workspace_dir();
     let removed = clear_first_run_marker(&workspace).map_err(|error| {
         ApiError::precondition(format!("删首跑哨兵 {} 失败：{error}", workspace.join(FIRST_RUN_MARKER).display()))

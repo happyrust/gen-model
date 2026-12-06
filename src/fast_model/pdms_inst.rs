@@ -241,7 +241,7 @@ fn render_watch_scope_filter(dbnums: &[u32]) -> String {
 /// `watch_scope::mode_notice` 那句说的是增量摄入的收窄，而这里收窄的是整表自愈：
 fn scoped_maintenance_notice(
     dbnums: &[u32],
-    origin: crate::data_interface::watch_scope::Origin,
+    origin: crate::data_interface::increment_host::Origin,
 ) -> Option<String> {
     (!dbnums.is_empty()).then(|| {
         format!(
@@ -249,7 +249,7 @@ fn scoped_maintenance_notice(
              限定域外的行、以及 dbnum 为 NONE 的历史行这一轮都不维护，它们的 insts_flat \
              保持原样、读侧走 slim 兜底（慢，不错）。全库收敛要在不带限定域的进程里\
              跑一次启动序列。",
-            crate::data_interface::watch_scope::WATCH_CONFIG_KEY,
+            crate::data_interface::increment_host::WATCH_CONFIG_KEY,
             dbnums
                 .iter()
                 .map(u32::to_string)
@@ -269,9 +269,11 @@ fn scoped_maintenance_notice(
 /// 见的，钱全花在这上面）。448 个 dbnum 的现场库上这一步能把整个启动序列压住。
 /// 所以本进程声明了 `watch_dbnums` 时，这几段一律带上 [`render_watch_scope_filter`]
 /// 的前缀走 `idx_inst_relate_dbnum`：**限定域只收窄、不放宽**，域外的行保持原样、
-pub async fn sweep_inst_relate_flat() -> anyhow::Result<usize> {
+pub async fn sweep_inst_relate_flat(
+    increment: &crate::data_interface::increment_host::IncrementHost,
+) -> anyhow::Result<usize> {
     const BATCH: usize = 500;
-    let (scope, origin) = crate::data_interface::watch_scope::resolved();
+    let (scope, origin) = increment.watch_resolved();
     let scoped = render_watch_scope_filter(&scope);
     println!("正在清扫 inst_relate 平表副本（insts_flat 物化；pre-P4 存量库首轮为全表）...");
     if let Some(notice) = scoped_maintenance_notice(&scope, origin) {
@@ -327,11 +329,13 @@ pub async fn sweep_inst_relate_flat() -> anyhow::Result<usize> {
 }
 
 /// 空闲轮入口：脏位置位过才真的扫；失败把脏位放回去，下一轮重试。
-pub async fn sweep_inst_relate_flat_if_dirty() -> anyhow::Result<usize> {
+pub async fn sweep_inst_relate_flat_if_dirty(
+    increment: &crate::data_interface::increment_host::IncrementHost,
+) -> anyhow::Result<usize> {
     if !INSTS_FLAT_DIRTY.swap(false, std::sync::atomic::Ordering::SeqCst) {
         return Ok(0);
     }
-    match sweep_inst_relate_flat().await {
+    match sweep_inst_relate_flat(increment).await {
         Ok(total) => Ok(total),
         Err(error) => {
             mark_insts_flat_dirty();
@@ -447,12 +451,10 @@ pub(crate) async fn run_booled_flat_repair_migration_on(
 /// 操作员删掉 [`BOOLED_FLAT_REPAIR_MARKER`] 标记行即可强制下一次清扫重跑收敛。
 /// 只挂启动序列（FR-1：`inst_relate` 全表谓词只允许启动序列与人工诊断入口，
 /// 返回：`None` = 标记未落（未探）；`Some(true)` = 探到老格式再现，已告警；
-pub async fn probe_booled_flat_regression_after_migration() -> anyhow::Result<Option<bool>> {
-    probe_booled_flat_regression_after_migration_on(
-        &SUL_DB,
-        &crate::data_interface::watch_scope::dbnums(),
-    )
-    .await
+pub async fn probe_booled_flat_regression_after_migration(
+    increment: &crate::data_interface::increment_host::IncrementHost,
+) -> anyhow::Result<Option<bool>> {
+    probe_booled_flat_regression_after_migration_on(&SUL_DB, &increment.watch_dbnums()).await
 }
 
 pub(crate) async fn probe_booled_flat_regression_after_migration_on(
@@ -1322,10 +1324,10 @@ mod tests {
     fn flat_cache_prefers_booled_mesh_over_positive_primitives() {
         let source = include_str!("pdms_inst.rs");
         let body = source
-            .split_once("pub async fn sweep_inst_relate_flat()")
+            .split_once("pub async fn sweep_inst_relate_flat(")
             .expect("flat sweep exists")
             .1
-            .split_once("pub async fn sweep_inst_relate_flat_if_dirty()")
+            .split_once("pub async fn sweep_inst_relate_flat_if_dirty(")
             .expect("flat sweep boundary").0;
         assert!(body.contains("IF {VALID_BOOLED} THEN"), "{body}");
         assert!(body.contains("geo_hash: booled_id"), "{body}");
@@ -1353,10 +1355,10 @@ mod tests {
 
         let source = include_str!("pdms_inst.rs");
         let sweep_body = source
-            .split_once("pub async fn sweep_inst_relate_flat()")
+            .split_once("pub async fn sweep_inst_relate_flat(")
             .expect("flat sweep exists")
             .1
-            .split_once("pub async fn sweep_inst_relate_flat_if_dirty()")
+            .split_once("pub async fn sweep_inst_relate_flat_if_dirty(")
             .expect("flat sweep boundary").0;
         assert_eq!(
             sweep_body.matches("{VALID_BOOLED}").count(),
@@ -1367,7 +1369,7 @@ mod tests {
             .split_once("pub(crate) async fn run_booled_flat_repair_migration_on(")
             .expect("repair migration exists")
             .1
-            .split_once("pub async fn probe_booled_flat_regression_after_migration()")
+            .split_once("pub async fn probe_booled_flat_regression_after_migration(")
             .expect("repair migration boundary").0;
         assert_eq!(
             migration_body.matches("{VALID_BOOLED}").count(),
@@ -1380,7 +1382,7 @@ mod tests {
             "修复循环与复核各引用一次共享 mismatch 判据，不得各写各的: {migration_body}"
         );
         let probe_body = source
-            .split_once("pub async fn probe_booled_flat_regression_after_migration()")
+            .split_once("pub async fn probe_booled_flat_regression_after_migration(")
             .expect("startup probe exists")
             .1
             .split_once("pub(crate) struct ResolvedInstMeta")
@@ -1408,10 +1410,10 @@ mod tests {
     fn the_junk_probe_is_bounded() {
         let source = include_str!("pdms_inst.rs");
         let body = source
-            .split_once("pub async fn sweep_inst_relate_flat()")
+            .split_once("pub async fn sweep_inst_relate_flat(")
             .expect("flat sweep exists")
             .1
-            .split_once("pub async fn sweep_inst_relate_flat_if_dirty()")
+            .split_once("pub async fn sweep_inst_relate_flat_if_dirty(")
             .expect("flat sweep boundary").0;
         assert!(
             body.contains("= 'none') LIMIT 1))"),
@@ -1454,10 +1456,10 @@ mod tests {
     fn every_full_table_predicate_carries_the_watch_scope_filter() {
         let source = include_str!("pdms_inst.rs");
         let sweep_body = source
-            .split_once("pub async fn sweep_inst_relate_flat()")
+            .split_once("pub async fn sweep_inst_relate_flat(")
             .expect("flat sweep exists")
             .1
-            .split_once("pub async fn sweep_inst_relate_flat_if_dirty()")
+            .split_once("pub async fn sweep_inst_relate_flat_if_dirty(")
             .expect("flat sweep boundary").0;
         assert!(
             sweep_body.contains("WHERE {scoped}insts_flat = NONE"),
@@ -1472,7 +1474,7 @@ mod tests {
             .split_once("pub(crate) async fn run_booled_flat_repair_migration_on(")
             .expect("repair migration exists")
             .1
-            .split_once("pub async fn probe_booled_flat_regression_after_migration()")
+            .split_once("pub async fn probe_booled_flat_regression_after_migration(")
             .expect("repair migration boundary").0;
         assert_eq!(
             migration_body.matches("FROM inst_relate").count(),
@@ -1497,10 +1499,10 @@ mod tests {
     fn flat_sweep_repairs_stale_booled_rows() {
         let source = include_str!("pdms_inst.rs");
         let sweep_body = source
-            .split_once("pub async fn sweep_inst_relate_flat()")
+            .split_once("pub async fn sweep_inst_relate_flat(")
             .expect("flat sweep exists")
             .1
-            .split_once("pub async fn sweep_inst_relate_flat_if_dirty()")
+            .split_once("pub async fn sweep_inst_relate_flat_if_dirty(")
             .expect("flat sweep boundary").0;
         assert!(
             sweep_body.contains("run_booled_flat_repair_migration_on(&SUL_DB, &scope)"),
@@ -1511,7 +1513,7 @@ mod tests {
             .split_once("pub(crate) async fn run_booled_flat_repair_migration_on(")
             .expect("repair migration exists")
             .1
-            .split_once("pub async fn probe_booled_flat_regression_after_migration()")
+            .split_once("pub async fn probe_booled_flat_regression_after_migration(")
             .expect("repair migration boundary").0;
         assert!(
             body.contains("AND ({BOOLED_FLAT_MISMATCH})"),
@@ -1710,16 +1712,16 @@ mod tests {
     fn the_stale_writer_probe_is_startup_only_and_checks_the_marker_first() {
         let startup = include_str!("../lib.rs");
         let sweep_at = startup
-            .find("sweep_inst_relate_flat()")
+            .find("sweep_inst_relate_flat(")
             .expect("启动序列必须调用清扫");
         let probe_at = startup
-            .find("probe_booled_flat_regression_after_migration()")
+            .find("probe_booled_flat_regression_after_migration(")
             .expect("启动序列必须调用老格式再现探针（FR-9 盲区补口）");
         assert!(sweep_at < probe_at, "探针必须在清扫之后：sweep={sweep_at} probe={probe_at}");
         let idle = concat!(
             include_str!("../data_interface/batch_worker/task_context.rs"),
             "\n",
-            include_str!("../data_interface/batch_worker/failure_ledger.rs"),
+            include_str!("../../crates/aios-increment/src/failure.rs"),
             "\n",
             include_str!("../data_interface/batch_worker/runner.rs"),
             "\n",

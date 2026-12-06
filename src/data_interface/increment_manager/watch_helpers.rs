@@ -30,14 +30,15 @@ use tokio::fs::create_dir_all;
 use walkdir::WalkDir;
 
 // 本地模块导入
-use crate::data_interface::debug_scope;
+use crate::data_interface::increment_host::{
+    CatalogueCandidate, DataPhase, IncrementHost, PhaseBlocker, select_catalogue_candidates,
+};
 use crate::data_interface::interface::PdmsDataInterface;
 use crate::data_interface::project_paths::{MountState, path_starts_with};
 use crate::data_interface::sesno_range::COLD_START_DB_TYPES;
 use crate::data_interface::sweep_log;
 use crate::data_interface::tidb_manager::AiosDBManager;
 use crate::data_interface::update_scope::UpdateScope;
-use crate::data_interface::watch_scope;
 use crate::fast_model::aabb_refresh::update_inst_relate_aabbs_by_refnos_incremental;
 use crate::fast_model::*;
 use tracing_subscriber::fmt::format;
@@ -293,64 +294,53 @@ pub(crate) fn read_header_diagnostics_summary(path: &std::path::Path) -> String 
 /// issue #10 卡的正是这个：7999 被 `manual_db_nums` 挡着，watcher 每 30 秒发现一次
 /// 不再参与增量判定（`manual_db_nums` / `exclude_db_nums` 仍供全量模型生成与按需
 pub(crate) fn in_scope_with(
+    increment: &IncrementHost,
     db_option: &DbOption,
     scope: &UpdateScope,
     project: &str,
     db_type: &str,
     db_num: u32,
 ) -> bool {
-    // 一个 Surreal 库只服务一个主项目。别的项目的运行态系统库不属于本库的数据域
     if is_foreign_runtime_sys(db_option, project, db_type) {
         log::debug!(
             "忽略非主项目的运行态系统库: project={project} db_type={db_type} dbnum={db_num}"
         );
         return false;
     }
-    // DESI/ISOD dbnums are only unique within an AVEVA project, while the
-    // durable data/model tables are keyed by bare dbnum. Do not let a foreign
-    // project's same-number design file enter the primary project's queue.
     if is_foreign_design_data(db_option, project, db_type) {
         log::debug!("忽略非主项目的设计库: project={project} db_type={db_type} dbnum={db_num}");
         return false;
     }
-    // 监听限定与调试限定收窄的是 watcher **自己扫出来**的活。按 dbnum 点名的入口
-    // （`UpdateScope::unrestricted`）不是扫出来的——调用方已经指定了要哪个库，这两道门
-    // 再关着就只会把点名挡掉，而且报出来的还是「未找到 dbnum」（2026-09-15 现场：1112
-    // 不在 `watch_dbnums` 名单里，`initialize_project_dbnum_baseline` 找不到它）。
-    // 跨项目那两道过滤（上面）照旧：那不是口味，是数据域。
     if !scope.is_unrestricted() {
-        if !watch_scope_admits(db_type, db_num) {
+        if !watch_scope_admits(increment, db_type, db_num) {
             return false;
         }
-        if !debug_scope_admits(db_type, db_num) {
+        if !debug_scope_admits(increment, db_type, db_num) {
             return false;
         }
     }
     scope.admits(db_type, db_num)
 }
 
-/// 监听限定（`DbOption.toml` 的 `watch_dbnums` / `serve --watch-dbnum`）对这个库
-/// 放不放行。
-pub fn watch_scope_admits(db_type: &str, db_num: u32) -> bool {
-    COLD_START_DB_TYPES.contains(&db_type) || watch_scope::admits(db_num)
+pub fn watch_scope_admits(increment: &IncrementHost, db_type: &str, db_num: u32) -> bool {
+    COLD_START_DB_TYPES.contains(&db_type) || increment.watch_admits(db_num)
 }
 
-/// 命令行调试限定（`--debug-dbnum`）对这个库放不放行。
-/// SYS meta 永不受限：MDB 的成员名单就存在 SYST/DICT/COMM/MISC/GLB/GLOB 里，圈掉它们就解不出
-/// `2026-08-17-dbnum-increment-trace-plan.md` D3）。
-/// [`debug_scope::admits`] 的单测与本模块的
-pub(crate) fn debug_scope_admits(db_type: &str, db_num: u32) -> bool {
-    COLD_START_DB_TYPES.contains(&db_type) || debug_scope::admits(db_num)
+pub(crate) fn debug_scope_admits(increment: &IncrementHost, db_type: &str, db_num: u32) -> bool {
+    COLD_START_DB_TYPES.contains(&db_type) || increment.debug_admits(db_num)
 }
 
-/// 「这个库为什么被跳过」的唯一分发点。
-/// 句话正是 issue #10 的病灶：7999 被 `manual_db_nums` 划掉，日志与「MDB 里没这个
-pub(crate) fn skip_reason(scope: &UpdateScope, db_type: &str, db_num: u32) -> String {
-    if !watch_scope_admits(db_type, db_num) {
-        return watch_scope::excluded_reason(db_num);
+pub(crate) fn skip_reason(
+    increment: &IncrementHost,
+    scope: &UpdateScope,
+    db_type: &str,
+    db_num: u32,
+) -> String {
+    if !watch_scope_admits(increment, db_type, db_num) {
+        return increment.watch_excluded_reason(db_num);
     }
-    if !debug_scope_admits(db_type, db_num) {
-        return debug_scope::excluded_reason(db_num);
+    if !debug_scope_admits(increment, db_type, db_num) {
+        return increment.debug_excluded_reason(db_num);
     }
     out_of_scope_reason(scope, db_type, db_num)
 }
@@ -693,6 +683,7 @@ pub(crate) static LAST_PROBE_CANDIDATES: std::sync::Mutex<ProbeCandidatesRegistr
     });
 
 pub(crate) fn refresh_probe_candidates(
+    increment: &IncrementHost,
     db_option: &DbOption,
     scope: &UpdateScope,
     dir_facts: &[DirSweepFacts],
@@ -724,7 +715,14 @@ pub(crate) fn refresh_probe_candidates(
             if extract_parents.contains(&cand.path) {
                 continue;
             }
-            let in_scope = in_scope_with(db_option, scope, &project, &info.db_type, info.db_no);
+            let in_scope = in_scope_with(
+                increment,
+                db_option,
+                scope,
+                &project,
+                &info.db_type,
+                info.db_no,
+            );
             let sesno = prefetched_sesnos
                 .get(&cand.path)
                 .and_then(|res| res.as_ref().ok().copied());
@@ -742,7 +740,10 @@ pub(crate) fn refresh_probe_candidates(
     }
 }
 
-pub(crate) fn seed_probe_candidates_from_facts(dir_facts: &[DirSweepFacts]) {
+pub(crate) fn seed_probe_candidates_from_facts(
+    increment: &IncrementHost,
+    dir_facts: &[DirSweepFacts],
+) {
     let mut reg = LAST_PROBE_CANDIDATES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -754,7 +755,7 @@ pub(crate) fn seed_probe_candidates_from_facts(dir_facts: &[DirSweepFacts]) {
             let Some(info) = &cand.info else {
                 continue;
             };
-            let in_scope = watch_scope_admits(&info.db_type, info.db_no);
+            let in_scope = watch_scope_admits(increment, &info.db_type, info.db_no);
             reg.entries
                 .entry(cand.path.clone())
                 .or_insert_with(|| CachedProbeCandidate {
@@ -781,6 +782,7 @@ pub(crate) fn update_probe_candidate_sesno(path: &Path, sesno: u32) {
 }
 
 pub(crate) fn select_header_probe_targets(
+    increment: &IncrementHost,
     candidates: &BTreeMap<PathBuf, CachedProbeCandidate>,
     poll_dirs: &[PathBuf],
     max_paths: usize,
@@ -792,7 +794,7 @@ pub(crate) fn select_header_probe_targets(
         .iter()
         .filter(|(path, cand)| {
             poll_dirs.iter().any(|dir| path_starts_with(path, dir))
-                && watch_scope_admits(&cand.db_type, cand.db_no)
+                && watch_scope_admits(increment, &cand.db_type, cand.db_no)
                 && (cand.in_scope || cand.db_type.eq_ignore_ascii_case("CATA"))
         })
         .map(|(path, cand)| {
@@ -1175,36 +1177,40 @@ pub(crate) fn owning_project_of(db_option: &DbOption, path: &std::path::Path) ->
 /// 枚举监控目录、收集候选文件并**并发**读基础头，在纯内存中归并出 DICT/CATA 清单。
 /// 仅供 [`AiosDBManager::catalogue_manifest_for_dirs`] 与 `sweep_dirs` 共用同一份 `dir_facts`。
 pub(crate) fn catalogue_manifest_from_facts(
+    increment: &IncrementHost,
     db_option: &DbOption,
     dir_facts: &[DirSweepFacts],
 ) -> (
     HashSet<PathBuf>,
-    Vec<crate::data_interface::initialization_phase::PhaseBlocker>,
+    Vec<PhaseBlocker>,
     Vec<String>,
     Vec<(String, u32, PathBuf)>,
     Vec<(String, u32, String, PathBuf)>,
 ) {
     let closure_projects = crate::data_interface::project_paths::project_names(db_option);
     let project_priority = crate::options::catalogue_project_priority();
-    catalogue_manifest_from_facts_with(db_option, dir_facts, &closure_projects, &project_priority)
+    catalogue_manifest_from_facts_with(
+        increment,
+        db_option,
+        dir_facts,
+        &closure_projects,
+        &project_priority,
+    )
 }
 
 pub(crate) fn catalogue_manifest_from_facts_with(
+    increment: &IncrementHost,
     db_option: &DbOption,
     dir_facts: &[DirSweepFacts],
     closure_projects: &[String],
     project_priority: &[String],
 ) -> (
     HashSet<PathBuf>,
-    Vec<crate::data_interface::initialization_phase::PhaseBlocker>,
+    Vec<PhaseBlocker>,
     Vec<String>,
     Vec<(String, u32, PathBuf)>,
     Vec<(String, u32, String, PathBuf)>,
 ) {
-    use crate::data_interface::initialization_phase::{
-        CatalogueCandidate, DataPhase, PhaseBlocker, select_catalogue_candidates,
-    };
-
     let mut by_type: HashMap<&'static str, Vec<CatalogueCandidate>> = HashMap::new();
     let mut blockers = Vec::new();
     let mut shadowed = Vec::new();
@@ -1219,14 +1225,11 @@ pub(crate) fn catalogue_manifest_from_facts_with(
         let project = owning_project_of(db_option, &dir.watch_dir);
         for cand in &dir.candidates {
             let Some(info) = &cand.info else {
-                // 已知必备数据库认得出库号，只挡它自己；未知身份的才退成无库号阻断。
                 let blocker = PhaseBlocker::new(
                     DataPhase::Meta,
                     format!("候选数据库头不可读: {}", cand.path.display()),
                 );
-                let blocker = if let Some(known) =
-                    crate::data_interface::essential_data::known_at(&cand.path)
-                {
+                let blocker = if let Some(known) = increment.essential_known_at(&cand.path) {
                     blocker.scoped_to(known.dbnum).with_project(project.clone())
                 } else {
                     blocker
@@ -1717,6 +1720,7 @@ pub(crate) enum ChangedFileDisposition {
 }
 
 pub(crate) fn classify_changed_file_disposition(
+    increment: &IncrementHost,
     db_option: &DbOption,
     scope: &UpdateScope,
     project: &str,
@@ -1726,17 +1730,17 @@ pub(crate) fn classify_changed_file_disposition(
     if db_type.eq_ignore_ascii_case("CATA") {
         return ChangedFileDisposition::CatalogueObserve;
     }
-    let in_scope = in_scope_with(db_option, scope, project, db_type, db_no);
+    let in_scope = in_scope_with(increment, db_option, scope, project, db_type, db_no);
     if !in_scope {
         if is_foreign_runtime_sys(db_option, project, db_type)
             || is_foreign_design_data(db_option, project, db_type)
         {
             return ChangedFileDisposition::SkipForeignOrOutOfScope;
         }
-        if !watch_scope_admits(db_type, db_no) {
+        if !watch_scope_admits(increment, db_type, db_no) {
             return ChangedFileDisposition::WatchExcluded;
         }
-        if !debug_scope_admits(db_type, db_no) {
+        if !debug_scope_admits(increment, db_type, db_no) {
             return ChangedFileDisposition::DebugExcluded;
         }
         return ChangedFileDisposition::OutOfScope;

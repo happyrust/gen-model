@@ -680,7 +680,10 @@ fn chain_time(source_file: &Path, sesno: u32) -> Option<String> {
 
 /// 所属库此刻的事实。水位行走镜像（[`crate::data_interface::dbnum_state::DbnumState::read`]）；读透形态没有这张表，
 /// 不白读（与 `/dbnums` 同一个做法）。库级判决与路由各用它们自己的那一个纯函数，不在这里重拼。
-pub async fn library_status(scope: &NodeScope) -> anyhow::Result<LibraryStatus> {
+pub async fn library_status(
+    scope: &NodeScope,
+    in_watch_scope: bool,
+) -> anyhow::Result<LibraryStatus> {
     use crate::data_interface::dbnum_consistency::{RootCensus, verdict};
     use crate::data_interface::dbnum_state::DbnumState;
     use crate::data_interface::task_registry::TaskRegistry;
@@ -721,7 +724,7 @@ pub async fn library_status(scope: &NodeScope) -> anyhow::Result<LibraryStatus> 
         model_source_reason: route.reason.map(MemoryReason::as_str),
         data_batch_running,
         model_task_running,
-        in_watch_scope: crate::data_interface::watch_scope::admits(dbnum),
+        in_watch_scope,
         route,
     })
 }
@@ -895,7 +898,7 @@ pub async fn node_model_status<P: Probes>(
     };
     let (scope, scope_cached) = tokio::task::spawn_blocking(move || node_scope(&tree, node))
         .await.map_err(joined)??;
-    let library = library_status(&scope)
+    let library = library_status(&scope, probes.watch_admits(scope.dbnum))
         .await
         .map_err(|error| NodeStatusError::new("SOURCE_NOT_FOUND", format!("{error:#}")))?;
     let mut units = unit_facts(&scope);

@@ -82,8 +82,8 @@ pub async fn start(mgr: &AiosDBManager, dbnum: u32) -> anyhow::Result<ModelRebui
     if !crate::options::model_full_rebuild_enabled() {
         anyhow::bail!(ModelFullRebuildDisabled);
     }
-    if !crate::data_interface::watch_scope::admits(dbnum) {
-        anyhow::bail!(crate::data_interface::watch_scope::excluded_reason(dbnum));
+    if !mgr.increment.watch_admits(dbnum) {
+        anyhow::bail!(mgr.increment.watch_excluded_reason(dbnum));
     }
     if let Some(receipt) = active_for_dbnum(dbnum) {
         return Ok(receipt);
@@ -102,13 +102,13 @@ pub async fn start(mgr: &AiosDBManager, dbnum: u32) -> anyhow::Result<ModelRebui
     let roots =
         crate::data_interface::window_root_plan::enumerate_target_roots(dbnum, version.sesno)
             .await?;
-    let found = crate::data_interface::batch_scheduler::DiscoveredBatch {
+    let found = crate::data_interface::increment_host::DiscoveredBatch {
         project: mgr.db_option.project_name.clone(),
         dbnum,
         db_type: version.db_type.clone(),
-        phase: crate::data_interface::initialization_phase::DataPhase::Design,
+        phase: crate::data_interface::increment_host::DataPhase::Design,
         epoch_id: 0,
-        intent: crate::data_interface::batch_queue::BatchIntent::ModelOnly,
+        intent: crate::data_interface::increment_host::BatchIntent::ModelOnly,
         // 起点 0 = 整库重排（ADR-079）：任务按「从没追平过」那一档把 `DbSet@T` 上的每个根都重算，
         model_start_sesno: Some(0),
         file_name: version
@@ -126,17 +126,13 @@ pub async fn start(mgr: &AiosDBManager, dbnum: u32) -> anyhow::Result<ModelRebui
         regen_roots: Vec::new(),
         catalogue_stamps: std::collections::BTreeMap::new(),
     };
-    let outcome = crate::data_interface::batch_scheduler::BatchScheduler::global().enqueue(
-        crate::data_interface::task_registry::TaskRegistry::global(),
-        &found,
-        false,
-    );
+    let outcome = mgr.increment.enqueue(&found, false);
     let receipt = ModelRebuildReceipt {
         task_id: outcome.info.task_id.clone(),
         dbnum,
         expected_roots: roots.len(),
         state: match outcome.outcome {
-            crate::data_interface::batch_queue::Enqueued::New => "new",
+            crate::data_interface::increment_host::Enqueued::New => "new",
             _ => "merged",
         },
     };
@@ -163,7 +159,7 @@ mod tests {
             .expect("tests follow").0;
         assert!(start.contains("BatchIntent::ModelOnly"));
         assert!(start.contains("enumerate_target_roots("));
-        assert!(start.contains("BatchScheduler::global().enqueue("));
+        assert!(start.contains(".enqueue("));
         for forbidden in [
             "advance_applied",
             "wipe_dbnum",

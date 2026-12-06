@@ -47,6 +47,7 @@ pub async fn land_increment_window(
     option: &DbOption,
     sequence: u64,
     window: &IncrementWindowArtifact,
+    watch_policy: &aios_increment::WatchPolicy,
 ) -> anyhow::Result<LandingReport> {
     let mut report = LandingReport {
         sequence,
@@ -63,6 +64,7 @@ pub async fn land_increment_window(
             option,
             &window.project,
             &rows,
+            watch_policy,
         )
         .await
         .with_context(|| format!("land CATA dependency rows of dbnum {}", window.dbnum))?;
@@ -334,10 +336,15 @@ mod tests {
 
         let via_landing = prepared_db("landing").await;
         let option = DbOption::default();
-        let landing =
-            land_increment_window(&via_landing, &option, u64::from(END_SESNO), &artifact())
-                .await
-                .expect("landing");
+        let landing = land_increment_window(
+            &via_landing,
+            &option,
+            u64::from(END_SESNO),
+            &artifact(),
+            &aios_increment::WatchPolicy::unrestricted(),
+        )
+        .await
+        .expect("landing");
         assert_eq!(
             (landing.sequence, landing.dbnum),
             (u64::from(END_SESNO), DBNUM)
@@ -361,13 +368,25 @@ mod tests {
         let db = prepared_db("twice").await;
         let option = DbOption::default();
         let window = artifact();
-        land_increment_window(&db, &option, 1, &window)
-            .await
-            .expect("first");
+        land_increment_window(
+            &db,
+            &option,
+            1,
+            &window,
+            &aios_increment::WatchPolicy::unrestricted(),
+        )
+        .await
+        .expect("first");
         let once = snapshot_data_tables(&db).await.expect("snapshot");
-        land_increment_window(&db, &option, 1, &window)
-            .await
-            .expect("second");
+        land_increment_window(
+            &db,
+            &option,
+            1,
+            &window,
+            &aios_increment::WatchPolicy::unrestricted(),
+        )
+        .await
+        .expect("second");
         let twice = snapshot_data_tables(&db).await.expect("snapshot");
         assert_eq!(twice, once);
     }
@@ -388,17 +407,29 @@ mod tests {
         broken
             .window_statements
             .push("THROW 'landing test: forced failure'".into());
-        let error = land_increment_window(&db, &option, u64::from(END_SESNO), &broken)
-            .await
-            .expect_err("must fail");
+        let error = land_increment_window(
+            &db,
+            &option,
+            u64::from(END_SESNO),
+            &broken,
+            &aios_increment::WatchPolicy::unrestricted(),
+        )
+        .await
+        .expect_err("must fail");
         assert!(
             format!("{error:#}").contains("forced failure"),
             "错误要带出 THROW 原话: {error:#}"
         );
 
-        land_increment_window(&db, &option, u64::from(END_SESNO), &artifact())
-            .await
-            .expect("replay of the good window");
+        land_increment_window(
+            &db,
+            &option,
+            u64::from(END_SESNO),
+            &artifact(),
+            &aios_increment::WatchPolicy::unrestricted(),
+        )
+        .await
+        .expect("replay of the good window");
         let replayed = snapshot_data_tables(&db).await.expect("snapshot");
         let clean = prepared_db("failing_clean").await;
         clean
@@ -407,9 +438,15 @@ mod tests {
             .expect("define")
             .check()
             .expect("define probe tables");
-        land_increment_window(&clean, &option, u64::from(END_SESNO), &artifact())
-            .await
-            .expect("clean landing");
+        land_increment_window(
+            &clean,
+            &option,
+            u64::from(END_SESNO),
+            &artifact(),
+            &aios_increment::WatchPolicy::unrestricted(),
+        )
+        .await
+        .expect("clean landing");
         let once = snapshot_data_tables(&clean).await.expect("snapshot");
         let changed = changed_data_tables(&once, &replayed);
         assert!(
@@ -591,10 +628,15 @@ mod tests {
     async fn landing_a_window_keeps_the_tree_index_in_step() {
         use crate::data_interface::tree_idx;
         let (db, window) = design_window("tree_index").await;
-        let landing =
-            land_increment_window(&db, &DbOption::default(), u64::from(END_SESNO), &window)
-                .await
-                .expect("landing");
+        let landing = land_increment_window(
+            &db,
+            &DbOption::default(),
+            u64::from(END_SESNO),
+            &window,
+            &aios_increment::WatchPolicy::unrestricted(),
+        )
+        .await
+        .expect("landing");
         let kept = landing.tree_idx.expect("开工时索引对齐着，随窗口维护");
         assert_eq!(
             (kept.changed, kept.written, kept.removed, kept.moved, kept.rows),
@@ -618,9 +660,15 @@ mod tests {
         broken
             .window_statements
             .push("THROW 'landing test: forced failure'".into());
-        land_increment_window(&db, &DbOption::default(), u64::from(END_SESNO), &broken)
-            .await
-            .expect_err("must fail");
+        land_increment_window(
+            &db,
+            &DbOption::default(),
+            u64::from(END_SESNO),
+            &broken,
+            &aios_increment::WatchPolicy::unrestricted(),
+        )
+        .await
+        .expect_err("must fail");
         apply_all(
             &db,
             &[
@@ -635,10 +683,15 @@ mod tests {
         )
         .await
         .expect("retry opens");
-        let landing =
-            land_increment_window(&db, &DbOption::default(), u64::from(END_SESNO), &window)
-                .await
-                .expect("replay");
+        let landing = land_increment_window(
+            &db,
+            &DbOption::default(),
+            u64::from(END_SESNO),
+            &window,
+            &aios_increment::WatchPolicy::unrestricted(),
+        )
+        .await
+        .expect("replay");
         assert_eq!(landing.tree_idx, None, "重来的那一次不随手维护");
         close_design_task(&db, None).await;
         assert!(
@@ -672,10 +725,15 @@ mod tests {
             return;
         }
         if stop == Stop::Tailed {
-            let landing =
-                land_increment_window(db, &DbOption::default(), u64::from(END_SESNO), window)
-                    .await
-                    .expect("landing");
+            let landing = land_increment_window(
+                db,
+                &DbOption::default(),
+                u64::from(END_SESNO),
+                window,
+                &aios_increment::WatchPolicy::unrestricted(),
+            )
+            .await
+            .expect("landing");
             let kept = landing.tree_idx.expect("开工时索引对齐着，随窗口维护");
             design_tail(db, Some(kept.rows)).await;
             return;
@@ -796,10 +854,15 @@ mod tests {
                     .await
                     .expect("reopen");
                 }
-                let landing =
-                    land_increment_window(&db, &DbOption::default(), u64::from(END_SESNO), &window)
-                        .await
-                        .unwrap_or_else(|error| panic!("{context}：重来的落库失败 {error:#}"));
+                let landing = land_increment_window(
+                    &db,
+                    &DbOption::default(),
+                    u64::from(END_SESNO),
+                    &window,
+                    &aios_increment::WatchPolicy::unrestricted(),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{context}：重来的落库失败 {error:#}"));
                 never_stale(&db, &format!("{context}：重来的落库之后")).await;
                 design_tail(&db, landing.tree_idx.as_ref().map(|kept| kept.rows)).await;
                 never_stale(&db, &format!("{context}：尾事务之后")).await;

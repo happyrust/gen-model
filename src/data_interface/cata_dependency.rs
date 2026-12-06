@@ -135,8 +135,17 @@ pub async fn resolve_dependency_rows(
     project: &str,
     design_dbnum: u32,
     seeds: &BTreeSet<RefU64>,
+    watch_policy: &aios_increment::WatchPolicy,
 ) -> anyhow::Result<CataDependencyRows> {
-    resolve_dependency_rows_on(&SUL_DB, get_db_option(), project, design_dbnum, seeds).await
+    resolve_dependency_rows_on(
+        &SUL_DB,
+        get_db_option(),
+        project,
+        design_dbnum,
+        seeds,
+        watch_policy,
+    )
+    .await
 }
 
 /// 同 [`resolve_dependency_rows`]：locator 的文件身份从 `db` 读、目录根按 `option` 解析，
@@ -147,11 +156,12 @@ pub async fn resolve_dependency_rows_on(
     project: &str,
     design_dbnum: u32,
     seeds: &BTreeSet<RefU64>,
+    watch_policy: &aios_increment::WatchPolicy,
 ) -> anyhow::Result<CataDependencyRows> {
     if seeds.is_empty() {
         return Ok(CataDependencyRows::default());
     }
-    let locator = InMemoryCataLocator::build_for_project_on(db, option, project)
+    let locator = InMemoryCataLocator::build_for_project_on(db, option, project, watch_policy)
         .await
         .context("build CATA locator for dependency closure")?;
     resolve_rows_with_config(db, &locator, closure_config(Some(design_dbnum)), seeds).await
@@ -355,22 +365,7 @@ impl CataDependencyReport {
     }
 }
 
-/// D7：一个目录库的版本前移刷新账。
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
-pub struct CatalogueRefresh {
-    pub dbnum: u32,
-    pub base_sesno: u32,
-    pub target_sesno: u32,
-    /// 窗口里变动的目录件数（含与依赖行无交集的）。
-    pub changed: usize,
-    /// 与已入库依赖行相交、被 Replace 重渲的元素数（含新闭包带进来的）。
-    pub refreshed: usize,
-    /// 被删目录件里已入库的，落成最小墓碑的条数。
-    pub tombstoned: usize,
-    /// 差分不可用（会话不在链上 / 候选超上限）→ 整库依赖行重渲。
-    pub full_refresh: bool,
-    pub degraded_reason: Option<String>,
-}
+pub use aios_increment::phase::CatalogueRefresh;
 
 /// 差分候选超过这个数就不逐条读，退化为整库依赖行重渲（与 `cata_cascade_window` 启动路径同一阈值）。
 const CATALOGUE_WINDOW_MAX_RECORDS: usize = 20_000;
@@ -382,8 +377,10 @@ pub async fn refresh_moved_catalogues(
     project: &str,
     dbnums: impl IntoIterator<Item = u32>,
     uda_keys: &UdaKeyMap,
+    watch_policy: &aios_increment::WatchPolicy,
 ) -> anyhow::Result<Vec<CatalogueRefresh>> {
-    refresh_moved_catalogues_on(&SUL_DB, get_db_option(), project, dbnums, uda_keys).await
+    refresh_moved_catalogues_on(&SUL_DB, get_db_option(), project, dbnums, uda_keys, watch_policy)
+        .await
 }
 
 /// 同 [`refresh_moved_catalogues`]，目标库由调用方给：本地优先化的结构化 sink 在 backup lane 上
@@ -395,12 +392,13 @@ pub async fn refresh_moved_catalogues_on(
     project: &str,
     dbnums: impl IntoIterator<Item = u32>,
     uda_keys: &UdaKeyMap,
+    watch_policy: &aios_increment::WatchPolicy,
 ) -> anyhow::Result<Vec<CatalogueRefresh>> {
     let dbnums = dbnums.into_iter().collect::<BTreeSet<_>>();
     if dbnums.is_empty() {
         return Ok(Vec::new());
     }
-    let locator = InMemoryCataLocator::build_for_project_on(db, option, project)
+    let locator = InMemoryCataLocator::build_for_project_on(db, option, project, watch_policy)
         .await
         .context("build CATA locator for dependency refresh")?;
     let mut out = Vec::new();
@@ -560,79 +558,12 @@ pub async fn refresh_moved_catalogues_on(
     Ok(out)
 }
 
-/// 一次「目录版本核对之后」的数据面前移账（A3，2026-09-08）——**不挂在哪个 DESI 批次上**。
-/// [`refresh_moved_catalogues`] 此前只在某个写回批的闭包碰到那个目录库时才跑（D7）：目录改了、
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
-pub struct CatalogueDependencyRefreshReport {
-    /// 有 `cata_dependency_state` 行的目录库数（候选）。文件没前移的一步不走，不在 `refreshed` 里。
-    pub candidates: usize,
-    /// 文件比已入库依赖行新、真做了 Replace 重渲 / 墓碑 / 推进状态行的目录库，每库一条。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub refreshed: Vec<CatalogueRefresh>,
-    /// 没跑成的库（`dbnum: 原因`；候选名单读不到时是一条不带 dbnum 的话）：那一库一行都没
-    /// 前移，是未知不是零。一库失败不挡别的库。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub errors: Vec<String>,
-    pub elapsed_ms: u128,
-}
-
-impl CatalogueDependencyRefreshReport {
-    /// 什么都没发生：没有库前移、也没有失败——横幅一个字不打（周期核对 300 s 一拍，打了就是刷屏）。
-    pub fn is_quiet(&self) -> bool {
-        self.refreshed.is_empty() && self.errors.is_empty()
-    }
-
-    /// 控制台上的一行；`None` = 没什么可说。逐库的明细 [`refresh_moved_catalogues`] 自己已经
-    /// 打过（`[cata_dependency] 目录库 … 前移 …`），这里只收总账与失败。
-    pub fn banner_line(&self) -> Option<String> {
-        if self.is_quiet() {
-            return None;
-        }
-        let mut parts = Vec::new();
-        if !self.refreshed.is_empty() {
-            let dbnums: Vec<u32> = self.refreshed.iter().map(|refresh| refresh.dbnum).collect();
-            let rows: usize = self.refreshed.iter().map(|refresh| refresh.refreshed).sum();
-            let tombstoned: usize = self
-                .refreshed
-                .iter()
-                .map(|refresh| refresh.tombstoned)
-                .sum();
-            let degraded: Vec<u32> = self
-                .refreshed
-                .iter()
-                .filter(|refresh| refresh.full_refresh)
-                .map(|refresh| refresh.dbnum)
-                .collect();
-            parts.push(format!(
-                "目录库 {dbnums:?} 的已入库依赖行随目录前移：刷新 {rows} 行，墓碑 {tombstoned}{}",
-                if degraded.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        "；{degraded:?} 差分不可用、整库依赖行重渲（cata_dependency_full_refresh）"
-                    )
-                }
-            ));
-        }
-        if !self.errors.is_empty() {
-            parts.push(format!(
-                "{} 个库没跑成（那一库一行都没前移，未知不是零）：{}",
-                self.errors.len(),
-                self.errors.join("；")
-            ));
-        }
-        Some(format!(
-            "数据面目录依赖行前移（{} 个候选库，{} ms）：{}",
-            self.candidates,
-            self.elapsed_ms,
-            parts.join("；")
-        ))
-    }
-}
+pub use aios_increment::phase::CatalogueDependencyRefreshReport;
 
 /// A3：把**全部有依赖状态行**的目录库过一遍 [`refresh_moved_catalogues`]——逐库调用，一库失败记进
 pub async fn refresh_dependency_rows_of_moved_catalogues(
     project: &str,
+    watch_policy: &aios_increment::WatchPolicy,
 ) -> CatalogueDependencyRefreshReport {
     let started = std::time::Instant::now();
     let mut report = CatalogueDependencyRefreshReport::default();
@@ -660,7 +591,7 @@ pub async fn refresh_dependency_rows_of_moved_catalogues(
         }
     };
     for dbnum in dbnums {
-        match refresh_moved_catalogues(project, [dbnum], &uda_keys).await {
+        match refresh_moved_catalogues(project, [dbnum], &uda_keys, watch_policy).await {
             Ok(refreshed) => report.refreshed.extend(refreshed),
             Err(error) => report.errors.push(format!("{dbnum}: {error:#}")),
         }
@@ -840,10 +771,11 @@ pub async fn persist_cata_dependencies(
     project: &str,
     design_dbnum: u32,
     seeds: &BTreeSet<RefU64>,
+    watch_policy: &aios_increment::WatchPolicy,
 ) -> anyhow::Result<CataDependencyReport> {
     let started = std::time::Instant::now();
-    let rows = resolve_dependency_rows(project, design_dbnum, seeds).await?;
-    let mut report = persist_resolved_rows(project, &rows).await?;
+    let rows = resolve_dependency_rows(project, design_dbnum, seeds, watch_policy).await?;
+    let mut report = persist_resolved_rows(project, &rows, watch_policy).await?;
     report.seeds = seeds.len();
     report.elapsed_ms = started.elapsed().as_millis();
     if report.elements > 0 || report.missing > 0 {
@@ -872,8 +804,9 @@ pub async fn persist_cata_dependencies(
 pub async fn persist_resolved_rows(
     project: &str,
     rows: &CataDependencyRows,
+    watch_policy: &aios_increment::WatchPolicy,
 ) -> anyhow::Result<CataDependencyReport> {
-    persist_resolved_rows_on(&SUL_DB, get_db_option(), project, rows).await
+    persist_resolved_rows_on(&SUL_DB, get_db_option(), project, rows, watch_policy).await
 }
 
 /// 同 [`persist_resolved_rows`]，目标库由调用方给（结构化 sink 在 backup lane 上落本窗的
@@ -883,6 +816,7 @@ pub async fn persist_resolved_rows_on(
     option: &DbOption,
     project: &str,
     rows: &CataDependencyRows,
+    watch_policy: &aios_increment::WatchPolicy,
 ) -> anyhow::Result<CataDependencyReport> {
     let uda_keys = UdaKeyMap::load_on(db).await?;
     // D7：本批碰到的目录库，文件比已入库依赖行的版本新的，先把被改的依赖行 Replace 刷新——
@@ -892,6 +826,7 @@ pub async fn persist_resolved_rows_on(
         project,
         rows.by_dbnum.keys().copied(),
         &uda_keys,
+        watch_policy,
     )
     .await?;
     let mut report = land_dependency_rows_on(db, rows, &uda_keys).await?;
@@ -1055,6 +990,7 @@ pub async fn persist_for_design_subtree(
     design_dbnum: u32,
     set: &std::sync::Arc<e3d_io::db_element::DbSet>,
     visited: &[e3d_io::refno::RefNo],
+    watch_policy: &aios_increment::WatchPolicy,
 ) -> anyhow::Result<CataDependencyReport> {
     let mut seeds = BTreeSet::new();
     for refno in visited {
@@ -1071,7 +1007,7 @@ pub async fn persist_for_design_subtree(
             ..Default::default()
         });
     }
-    let report = persist_cata_dependencies(project, design_dbnum, &fresh).await?;
+    let report = persist_cata_dependencies(project, design_dbnum, &fresh, watch_policy).await?;
     remember_seeds(window, &fresh);
     Ok(report)
 }
@@ -1083,6 +1019,7 @@ pub async fn persist_for_design_subtrees(
     design_dbnum: u32,
     set: &std::sync::Arc<e3d_io::db_element::DbSet>,
     visited_by_root: &[&[e3d_io::refno::RefNo]],
+    watch_policy: &aios_increment::WatchPolicy,
 ) -> anyhow::Result<CataDependencyReport> {
     let mut seeds = BTreeSet::new();
     let mut seen = BTreeSet::new();
@@ -1107,7 +1044,8 @@ pub async fn persist_for_design_subtrees(
             ..Default::default()
         });
     }
-    let report = persist_cata_dependencies(project, design_dbnum, &batch_fresh).await?;
+    let report =
+        persist_cata_dependencies(project, design_dbnum, &batch_fresh, watch_policy).await?;
     remember_seeds(window, &batch_fresh);
     Ok(report)
 }
@@ -1457,7 +1395,7 @@ mod tests {
             .split_once("pub async fn persist_for_design_subtree(")
             .expect("模型根发布的入口还在").1;
         let persisted = body
-            .find("persist_cata_dependencies(project, design_dbnum, &fresh)")
+            .find("persist_cata_dependencies(project, design_dbnum, &fresh, watch_policy)")
             .expect("落库那一句还在");
         let remembered = body
             .find("remember_seeds(window, &fresh)")
@@ -1662,7 +1600,7 @@ mod tests {
             .split_once("pub async fn refresh_moved_catalogues_on(")
             .expect("前移刷新还在")
             .1
-            .split_once("\npub struct CatalogueDependencyRefreshReport")
+            .split_once("\npub use aios_increment::phase::CatalogueDependencyRefreshReport")
             .expect("前移刷新的边界").0;
         assert!(
             refresh.contains("forget_persisted_catalogue_rows(ForgetScope::Catalogue(dbnum))"),
@@ -1860,11 +1798,11 @@ mod tests {
             include_str!("startup_reconcile.rs").replace("\r\n", "\n")
         );
         let reconcile = pending
-            .split_once("async fn reconcile_catalogue_versions() -> CatalogueReconcile {")
+            .split_once("async fn reconcile_catalogue_versions(")
             .expect("reconcile exists").1;
         let reconcile = &reconcile[..reconcile.find("\n}\n").expect("函数体收尾")];
         let stamps = reconcile
-            .find("reconcile_published_root_stamps().await")
+            .find("reconcile_published_root_stamps(increment).await")
             .expect("先做模型面那一半（点名 → 收窗 → 反查排工）");
         let refresh = reconcile
             .find("cata_dependency::refresh_dependency_rows_of_moved_catalogues(")
@@ -1878,7 +1816,7 @@ mod tests {
         for probe in [
             "dependency_refresh,\n            ..\n        } = reconcile;",
             "catalogue_dependency_refresh: dependency_refresh,",
-            "dependency_refresh: catalogue_dependency_refresh,\n        ..\n    } = reconcile_catalogue_versions().await;",
+            "dependency_refresh: catalogue_dependency_refresh,\n        ..\n    } = reconcile_catalogue_versions(increment).await;",
             "coverage.reconcile.catalogue_dependency_refresh = catalogue_dependency_refresh;",
             "        catalogue_cascade,\n        catalogue_dependency_refresh,\n    };",
         ] {
@@ -1913,7 +1851,7 @@ mod tests {
             "候选来自 cata_dependency_state"
         );
         assert!(
-            body.contains("refresh_moved_catalogues(project, [dbnum], &uda_keys).await")
+            body.contains("refresh_moved_catalogues(project, [dbnum], &uda_keys, watch_policy).await")
                 && body.contains("Err(error) => report.errors.push("),
             "逐库调用，一库失败记账、不挡别的库: {body}"
         );
@@ -1966,13 +1904,8 @@ mod tests {
 
     #[test]
     fn dependency_rows_resolve_against_the_given_database() {
-        use crate::data_interface::watch_scope;
         // 建 locator 的收尾会 flush_on 进程级解析失败账本，和 parse_error 的测试共用一把锁。
         crate::data_interface::parse_error::with_ledger_locked(async {
-            // 监听限定域是进程级的，跟着 DbOption.toml 的 watch_dbnums 走；开着时依赖清单为空，
-            // build_for_project_on 直接报错。这条测的是读哪个库，先压成空表，收尾还原成未解析。
-            let _watch = watch_scope::test_guard();
-            watch_scope::set_dbnums_for_tests(Vec::new(), watch_scope::Origin::Config);
             let db = surrealdb::engine::any::connect("mem://").await.unwrap();
             db.use_ns("dep").use_db("rows_on").await.unwrap();
             let mut option = DbOption::default();
@@ -1982,22 +1915,26 @@ mod tests {
             option.project_dirs = None;
             let seeds = BTreeSet::from([refu(7600, 1), refu(7600, 2)]);
 
-            let rows = resolve_dependency_rows_on(&db, &option, &option.project_name, 1112, &seeds)
-                .await
-                .expect("空任务库解出来是全 missing，不是错误");
+            let rows = resolve_dependency_rows_on(
+                &db,
+                &option,
+                &option.project_name,
+                1112,
+                &seeds,
+                &aios_increment::WatchPolicy::unrestricted(),
+            )
+            .await
+            .expect("空任务库解出来是全 missing，不是错误");
             assert_eq!(rows.manifest.missing, seeds.len());
             assert!(rows.manifest.by_dbnum.is_empty());
-            watch_scope::clear_for_tests();
         });
     }
 
     #[test]
     fn refreshing_moved_catalogues_builds_its_locator_on_the_given_database() {
-        use crate::data_interface::{cata_closure, watch_scope};
-        // 账本锁与监听限定域的处理同上一条：建 locator 要 flush 账本，watch_dbnums 开着时会直接报错。
+        use crate::data_interface::cata_closure;
+        // 建 locator 要 flush 账本，和 parse_error 的测试共用一把锁。
         crate::data_interface::parse_error::with_ledger_locked(async {
-            let _watch = watch_scope::test_guard();
-            watch_scope::set_dbnums_for_tests(Vec::new(), watch_scope::Origin::Config);
             let db = surrealdb::engine::any::connect("mem://").await.unwrap();
             db.use_ns("dep").use_db("refresh_on").await.unwrap();
             let mut option = DbOption::default();
@@ -2012,6 +1949,7 @@ mod tests {
                 &option.project_name,
                 [7600],
                 &UdaKeyMap::empty(),
+                &aios_increment::WatchPolicy::unrestricted(),
             )
             .await
             .expect("空任务库上没入过依赖行，什么都不刷，不是错误");
@@ -2020,7 +1958,6 @@ mod tests {
                 !cata_closure::project_locator_cached(&option.project_name).await,
                 "任务库上建的 locator 不得写进进程级缓存"
             );
-            watch_scope::clear_for_tests();
         });
     }
 

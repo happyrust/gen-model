@@ -9,7 +9,9 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use aios_database::data_interface::initialization_phase::InitializationNotReady;
+use aios_database::data_interface::increment_host::{
+    IncrementHost, InitializationNotReady, ManualEnqueueOptions,
+};
 use aios_database::data_interface::on_demand_model::{
     ModelGenerationInProgress, ModelStaleAfterGeneration, UnresolvableRoot,
 };
@@ -29,9 +31,13 @@ pub async fn dbnum_data_reinitialize(
     Json(identity): Json<ProjectReq>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let identity = resolve_identity(&state, &identity)?;
-    if !reinitialize_admits(registered_db_type(dbnum).await.as_deref(), dbnum) {
+    if !reinitialize_admits(
+        &state.increment,
+        registered_db_type(&state.increment, dbnum).await.as_deref(),
+        dbnum,
+    ) {
         return Err(ApiError::bad_request(
-            aios_database::data_interface::watch_scope::excluded_reason(dbnum),
+            state.increment.watch_excluded_reason(dbnum),
         ));
     }
     if aios_database::options::data_face().is_read_through() {
@@ -45,11 +51,11 @@ pub async fn dbnum_data_reinitialize(
             &identity.project,
             Some(&identity.mdb),
             Some(&[dbnum]),
-            aios_database::data_interface::batch_scheduler::ManualEnqueueOptions { reinitialize: true },
+            ManualEnqueueOptions { reinitialize: true },
         )
         .await;
     // 与 `/update/execute` 同一条纪律：显式触发要放行本进程的持久积压。
-    aios_database::data_interface::batch_scheduler::BatchScheduler::global().arm_auto_work();
+    state.increment.arm_auto_work();
     receipt.project.clone_from(&identity.project);
     receipt.mdb.clone_from(&identity.mdb);
     receipt.namespace.clone_from(&identity.namespace);
@@ -60,19 +66,24 @@ pub async fn dbnum_data_reinitialize(
 
 /// 人工重新解析的范围门（ADR-108）：与发现、调试限定同口径，SYS meta 不受监听限定。
 /// 登记表里没有这个库（`db_type` 为 `None`）时只能按库号判。
-pub(crate) fn reinitialize_admits(db_type: Option<&str>, dbnum: u32) -> bool {
+pub(crate) fn reinitialize_admits(
+    increment: &IncrementHost,
+    db_type: Option<&str>,
+    dbnum: u32,
+) -> bool {
     match db_type {
         Some(db_type) => aios_database::data_interface::increment_manager::watch_scope_admits(
+            increment,
             &db_type.trim().to_ascii_uppercase(),
             dbnum,
         ),
-        None => aios_database::data_interface::watch_scope::admits(dbnum),
+        None => increment.watch_admits(dbnum),
     }
 }
 
 /// 登记表里这个库的类型。没配监听名单时范围门不看类型，不读库。
-pub(crate) async fn registered_db_type(dbnum: u32) -> Option<String> {
-    if !aios_database::data_interface::watch_scope::active() {
+pub(crate) async fn registered_db_type(increment: &IncrementHost, dbnum: u32) -> Option<String> {
+    if !increment.watch_active() {
         return None;
     }
     aios_database::data_interface::dbnum_state::DbnumState::read(dbnum)
@@ -611,7 +622,9 @@ pub async fn dbnums(
             }
         }
         annotate_model_source(&mut dbnums, aios_database::options::data_face(), |dbnum| {
-            aios_database::data_interface::task_registry::TaskRegistry::global()
+            state
+                .increment
+                .tasks()
                 .has_running_data_batch_for(dbnum)
         });
         return Ok(Json(json!({
@@ -727,7 +740,9 @@ pub async fn dbnums(
             }
         }
         annotate_model_source(rows, aios_database::options::data_face(), |dbnum| {
-            aios_database::data_interface::task_registry::TaskRegistry::global()
+            state
+                .increment
+                .tasks()
                 .has_running_data_batch_for(dbnum)
         });
         // 摄入形态下骨架不一定预热过；有就给 `ref0s`，没有就不写这一格（不写空数组
@@ -1051,8 +1066,8 @@ pub struct PruneAboveWatermarkReq {
 }
 
 /// 整库模型清理的闸门（E4）：同库队列行、在飞整库重建、在飞整库即时生成，任一即 409。
-pub(crate) fn ensure_model_face_idle(dbnum: u32) -> Result<(), ApiError> {
-    if let Some(row) = aios_database::data_interface::batch_scheduler::BatchScheduler::global()
+pub(crate) fn ensure_model_face_idle(increment: &IncrementHost, dbnum: u32) -> Result<(), ApiError> {
+    if let Some(row) = increment
         .snapshot()
         .into_iter()
         .find(|row| row.dbnum == dbnum)
@@ -1068,7 +1083,8 @@ pub(crate) fn ensure_model_face_idle(dbnum: u32) -> Result<(), ApiError> {
             receipt.task_id
         )));
     }
-    if let Some(entry) = aios_database::data_interface::task_registry::TaskRegistry::global()
+    if let Some(entry) = increment
+        .tasks()
         .active_dbnum_model_ensure(dbnum)
     {
         return Err(ApiError::conflict(format!(
@@ -1079,14 +1095,13 @@ pub(crate) fn ensure_model_face_idle(dbnum: u32) -> Result<(), ApiError> {
     Ok(())
 }
 
-pub(crate) fn ensure_dbnum_mutation_idle(dbnum: u32) -> Result<(), ApiError> {
-    let scheduler = aios_database::data_interface::batch_scheduler::BatchScheduler::global();
-    if !scheduler.is_paused() {
+pub(crate) fn ensure_dbnum_mutation_idle(increment: &IncrementHost, dbnum: u32) -> Result<(), ApiError> {
+    if !increment.is_paused() {
         return Err(ApiError::conflict(
             "queue must be paused before DBNUM data cleanup; POST /api/v1/queue/pause first",
         ));
     }
-    if let Some(row) = scheduler
+    if let Some(row) = increment
         .snapshot()
         .into_iter()
         .find(|row| row.dbnum == dbnum)
@@ -1116,12 +1131,12 @@ pub async fn dbnum_model_delete(
             query.confirm
         )));
     }
-    if !aios_database::data_interface::watch_scope::admits(dbnum) {
+    if !state.increment.watch_admits(dbnum) {
         return Err(ApiError::bad_request(
-            aios_database::data_interface::watch_scope::excluded_reason(dbnum),
+            state.increment.watch_excluded_reason(dbnum),
         ));
     }
-    ensure_model_face_idle(dbnum)?;
+    ensure_model_face_idle(&state.increment, dbnum)?;
     // 「一并删除网格文件」那一格只是一个开关：收键 / 删行 / 删几何的先后都在 `wipe_dbnum_model_face`
     // 里（生成锁之内收、行删完再清；spec §4.5.1D），handler 自己不收键、不删文件。
     let geometry = aios_database::data_interface::mesh_purge::ClearGeometry::from_flag(query.purge_meshes);
@@ -1181,7 +1196,7 @@ pub async fn dbnum_fast_delete(
         ));
     }
 
-    ensure_dbnum_mutation_idle(dbnum)?;
+    ensure_dbnum_mutation_idle(&state.increment, dbnum)?;
 
     let result = aios_database::data_interface::fast_delete::delete_dbnum_fast(dbnum)
         .await
@@ -1213,31 +1228,29 @@ pub async fn dbnum_prune_above_preview(
 
 /// GET /api/v1/queue — 队列快照：`{ paused, rows }`（rollout 服务端第 6 项）。
 /// 行按队列序（运行中在前），字段与任务行经 task_id 对得上；`paused` 是界面上
-pub async fn queue_snapshot(State(_state): State<AppState>) -> Json<serde_json::Value> {
-    let scheduler = aios_database::data_interface::batch_scheduler::BatchScheduler::global();
-    let initialization =
-        aios_database::data_interface::initialization_phase::InitializationCoordinator::global().snapshot();
+pub async fn queue_snapshot(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let initialization = state.increment.initialization_snapshot();
     Json(json!({
-        "paused": scheduler.is_paused(),
+        "paused": state.increment.is_paused(),
         // 每行按任务号并上任务行的进度格子与面板队列表的注记（spec 041 T406）。
-        "rows": scheduler.panel_rows(aios_database::data_interface::task_registry::TaskRegistry::global()),
+        "rows": state.increment.panel_rows(),
         "epoch_id": initialization.epoch_id,
         "blocked_by_phase": initialization.current_phase,
         // 行上的 `blocked_by_phase` 只说得出「在等哪一相」。挡住它的是哪个库、
         // 去哪儿取那个库的失败原因，都在这里——否则读队列的人得自己再取一趟
         "blockers": initialization.blocked_by,
         "shadowed": initialization.shadowed,
-        "node_generate_ingest": aios_database::data_interface::node_generate_ingest::queue_block(),
+        "node_generate_ingest": aios_database::data_interface::node_generate_ingest::queue_block(&state.increment),
     }))
 }
 
 /// POST /api/v1/queue/pause — 暂停出队（ADR-011 §9）。
 /// 只挡出队与空闲轮，**正在跑的那条会跑完为止**——服务端没有中止接口，界面
 pub async fn queue_pause(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let scheduler = aios_database::data_interface::batch_scheduler::BatchScheduler::global();
-    scheduler
+    state
+        .increment
         .set_paused_persistent(true)
         .await
         .map_err(ApiError::from_domain)?;
@@ -1246,10 +1259,10 @@ pub async fn queue_pause(
 
 /// POST /api/v1/queue/resume — 恢复出队并唤醒 worker（ADR-011 §9）。
 pub async fn queue_resume(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let scheduler = aios_database::data_interface::batch_scheduler::BatchScheduler::global();
-    scheduler
+    state
+        .increment
         .set_paused_persistent(false)
         .await
         .map_err(ApiError::from_domain)?;

@@ -194,6 +194,7 @@ impl ServiceIdentity {
 #[derive(Clone)]
 pub struct AppState {
     pub mgr: Arc<AiosDBManager>,
+    pub increment: Arc<aios_database::data_interface::increment_host::IncrementHost>,
     pub tasks: &'static TaskRegistry,
     pub identity: ServiceIdentity,
     /// 启动时资源目录是否存在（spec §4.1 的 `static_assets`）。缺失不是故障：
@@ -307,6 +308,22 @@ impl ApiError {
     /// 领域层 `anyhow::Error` 的统一映射：元素不存在归为 404，其余 500。
     /// 「不存在」有三种：库里索引不到这个 refno（`NoSuchElement`）；refno 解出的 dbnum 在本
     pub fn from_domain(error: anyhow::Error) -> Self {
+        Self::from_domain_with_ingest(error, |_| {
+            aios_increment::DbnumIngestState::DataFaceInitializing { phase: None }
+        })
+    }
+
+    pub fn from_domain_on(
+        increment: &aios_database::data_interface::increment_host::IncrementHost,
+        error: anyhow::Error,
+    ) -> Self {
+        Self::from_domain_with_ingest(error, |dbnum| increment.dbnum_ingest_state(dbnum))
+    }
+
+    fn from_domain_with_ingest(
+        error: anyhow::Error,
+        ingest_lookup: impl FnOnce(u32) -> aios_increment::DbnumIngestState,
+    ) -> Self {
         let message = format!("{error:#}");
         if error
             .downcast_ref::<aios_database::fast_model::model_memory_store::OverlayRejected>()
@@ -317,7 +334,7 @@ impl ApiError {
             Self::not_found(message)
         } else if let Some(classified) = error
             .downcast_ref::<aios_database::data_interface::direct_store::DirectStoreError>()
-            .and_then(|error| dependency_unavailable(error, &message))
+            .and_then(|error| dependency_unavailable(error, &message, ingest_lookup))
         {
             classified
         } else if let Some(db_tree_error) =
@@ -362,15 +379,15 @@ pub(crate) fn is_missing_element(error: &anyhow::Error) -> bool {
 fn dependency_unavailable(
     error: &aios_database::data_interface::direct_store::DirectStoreError,
     message: &str,
+    ingest_lookup: impl FnOnce(u32) -> aios_increment::DbnumIngestState,
 ) -> Option<ApiError> {
-    use aios_database::data_interface::batch_scheduler::{DbnumIngestState, dbnum_ingest_state};
     use aios_database::data_interface::direct_store::DirectStoreError;
+    use aios_increment::DbnumIngestState;
 
     let detail = |dbnum: i32, ingest: Option<&DbnumIngestState>| serde_json::json!({ "dbnum": dbnum, "ingest": ingest });
     match error {
-        // 定位器登记不出文件。数据面还在动 = 还没轮到它；已经收敛 = 它真的不在。
         DirectStoreError::NoFileForDbnum { dbnum } => {
-            let ingest = dbnum_ingest_state(*dbnum as u32);
+            let ingest = ingest_lookup(*dbnum as u32);
             Some(
                 match ingest {
                     DbnumIngestState::Settled => ApiError::coded(
@@ -572,17 +589,19 @@ async fn serve_with_ready(
         &db_option.mdb_name,
         db_option.surreal_ns.clone(),
     );
-    let queries = Arc::new(QueryService::for_identity(
-        &std::env::current_dir()?,
-        &identity.project,
-        &identity.mdb,
-    )?);
+    let queries = Arc::new(
+        QueryService::for_identity(&std::env::current_dir()?, &identity.project, &identity.mdb)?
+            .with_increment(mgr.increment.clone()),
+    );
     let direct_tree = DirectTreeProvider::new(identity.project.clone(), identity.mdb.clone());
     let element_attributes =
         ElementAttributeProvider::new(identity.project.clone(), identity.mdb.clone());
+    let increment = mgr.increment.clone();
+    let tasks = increment.tasks();
     let state = AppState {
         mgr,
-        tasks: TaskRegistry::global(),
+        increment,
+        tasks,
         identity,
         static_assets,
         ui_root: ui_root.clone(),
@@ -602,7 +621,9 @@ async fn serve_with_ready(
     // 房间欠账清扫器（issue #153）：就绪后按 tick 补「没新会话就一直不更新」的那批库。
     // 放在这里而不是 `main`：它要用常驻参照（`frozen_room_calculator`）与任务锁，
     // 两者都在 `AppState` 就绪之后才有意义。非落盘形态下它自己会跳（`owed_dbnums_in_scope` 回 `None`）。
-    aios_database::data_interface::room_recompute::ensure_debt_sweep_started();
+    aios_database::data_interface::room_recompute::ensure_debt_sweep_started(Arc::clone(
+        &state.increment,
+    ));
 
     let app = Router::new()
         .route("/api/v1/health", get(handlers::health))
@@ -1850,6 +1871,22 @@ mod tests {
         assert_eq!(error.code, "overlay_rejected");
         let response = error.into_response();
         assert_eq!(response.headers().get(axum::http::header::RETRY_AFTER), Some(&HeaderValue::from_static("2")));
+    }
+
+    #[test]
+    fn settled_dependency_database_missing_is_unprocessable_not_retryable() {
+        let host = aios_database::data_interface::increment_host::IncrementHost::for_tests();
+        host.mark_data_ready_without_manifest();
+        let error = ApiError::from_domain_on(
+            &host,
+            anyhow::Error::new(
+                aios_database::data_interface::direct_store::DirectStoreError::NoFileForDbnum {
+                    dbnum: 6001,
+                },
+            ),
+        );
+        assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(error.code, "dependency_file_missing");
     }
 
     /// `tree/children?refno=1/1`（dbnum 1 不在本 MDB）曾回 500 `internal`：解出的库不在

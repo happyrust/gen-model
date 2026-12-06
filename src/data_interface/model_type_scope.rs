@@ -50,11 +50,15 @@ fn state() -> MutexGuard<'static, TypeScopeState> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// 测试串行闸。**借用 [`super::debug_scope::test_guard`] 那一把**，理由同
-/// [`super::watch_scope::test_guard`]：几个限定域都是进程级状态，同一批用例可能
-/// 都要碰，各持一把锁必然出现锁序问题。
 #[cfg(test)]
-pub(crate) fn test_guard() -> MutexGuard<'static, ()> { super::debug_scope::test_guard() }
+static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+#[cfg(test)]
+pub(crate) fn test_guard() -> MutexGuard<'static, ()> {
+    TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// 生效的名单与它的来源。空表 = 没限定。
 pub fn resolved() -> (Vec<String>, Origin) {
@@ -206,7 +210,7 @@ mod tests {
         assert!(reason.contains(MODEL_TYPE_CONFIG_KEY), "{reason}");
         assert!(reason.contains("数据增量不受影响"), "{reason}");
         assert!(!reason.contains("不在本期执行范围"), "类型限定不得借用范围判定的措辞: {reason}");
-        assert!(!reason.contains(super::super::watch_scope::WATCH_CONFIG_KEY), "类型限定不得借用监听限定的措辞: {reason}");
+        assert!(!reason.contains(super::super::increment_host::WATCH_CONFIG_KEY), "类型限定不得借用监听限定的措辞: {reason}");
         clear_for_tests();
     }
 }

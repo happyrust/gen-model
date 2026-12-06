@@ -209,7 +209,7 @@ impl ModelRefreshPolicy {
     }
 
     async fn generate_roots_report_on_source(
-        _mgr: &AiosDBManager,
+        mgr: &AiosDBManager,
         roots: &[String],
         explicit_source: Option<&crate::data_interface::frozen_source::FrozenSource>,
         expected_room_generation: Option<&str>,
@@ -250,7 +250,7 @@ impl ModelRefreshPolicy {
         let publication_policy =
             crate::data_interface::model_read_route::publication_policy(memory_only);
         if !memory_only {
-            crate::data_interface::initialization_phase::require_model_generation()?;
+            mgr.increment.require_model_generation()?;
         }
         #[cfg(test)]
         if FAIL_GENERATIONS
@@ -468,12 +468,14 @@ impl ModelRefreshPolicy {
                     }
                 }
                 let project = aios_core::get_db_option().project_name.clone();
+                let watch_policy = mgr.increment.watch_policy();
                 let _probe = crate::bench_probe::span("gen.cata_dependency_batch");
                 match crate::data_interface::cata_dependency::persist_for_design_subtrees(
                     &project,
                     dbnum,
                     set,
                     &visited_lists,
+                    &watch_policy,
                 )
                 .await
                 {
@@ -501,9 +503,10 @@ impl ModelRefreshPolicy {
                     )
                 {
                     let project = aios_core::get_db_option().project_name.clone();
+                    let watch_policy = mgr.increment.watch_policy();
                     let _probe = crate::bench_probe::span("gen.cata_dependency_per_root");
                     match crate::data_interface::cata_dependency::persist_for_design_subtree(
-                        &project, dbnum, set, visited,
+                        &project, dbnum, set, visited, &watch_policy,
                     )
                     .await
                     {

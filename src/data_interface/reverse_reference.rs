@@ -152,55 +152,14 @@ impl ReverseCascade {
     }
 }
 
-/// 一次启动目录反查的回执 / `/health` 形状：只有数与库号，不带逐件清单
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CatalogueCascadeReport {
-    /// 进反查的种子数：过期目录库窗口里的变动目录件，退化库的不算。
-    pub seeds: usize,
-    /// 目录侧闭包大小（种子 ∪ 祖先 ∪ 中间件）。
-    pub catalogue_closure: usize,
-    /// 设计引用者总数。
-    pub design_referrers: usize,
-    /// 上卷到的生成根数，按设计库。
-    pub roots: BTreeMap<u32, usize>,
-    /// 上卷不到根的设计引用者数。
-    pub unrooted: usize,
-    /// 退化的目录库 → 原因。窗口收不了 / 导入级窗口 / 变动件数超阈 / 零反向表且有目录内部层
-    /// 种子 / 所在目录库不在 MDB 里，都在这里；这些库的**依赖根全部**按过期重排。
-    pub degraded: BTreeMap<u32, String>,
-    /// 每库真被点查过的反向表名。
-    pub tables_used: BTreeMap<u32, Vec<String>>,
-    /// 点查总次数（成本账）。
-    pub point_queries: usize,
-    /// 记录头读不出的目录件数。
-    pub unreadable: usize,
-    /// 反查命中、且所在设计库的**库级**目录落款仍在旧目录上（ADR-079）、被排进 `RegenRoot` 的根数，按设计库。
-    pub enqueued: BTreeMap<u32, usize>,
-    /// 退化目录库波及的设计库被整库排进 `RegenRoot` 的根数，按设计库（与上一栏不重复计）。
-    pub enqueued_degraded: BTreeMap<u32, usize>,
-    /// 反查命中、但所在设计库的落款已在新目录上（重启前 / 上一次核对已经重算过）的根数——不重排。
-    pub already_current: usize,
-    /// 落款仍旧、却一根都没被命中的设计库：只排一条盖落款的空名单 ModelOnly（ADR-079），升序。
-    #[serde(default)]
-    pub stamp_only: Vec<u32>,
-    /// 2026-09-15 之前：反查命中、却没有 `gen_root` 行的根数（从未生成过，懒生成）。逐根行随 ADR-079
-    /// 退役后这一格分不出来了，恒 0；字段留着不动 `/health` 的形状。
-    pub lazy_roots: usize,
-    /// 命中却因监听限定域 / 发布队列阻断而跳过的根数。
-    pub skipped_out_of_scope: usize,
-    /// 落款仍旧、却被监听限定（`watch_dbnums`）挡在排工之外的设计库，升序（GitHub #67）。核对已先按限定域
-    /// 分过一次（`model_coverage::split_libraries_by_watch_scope`），这里本该恒空；非空就是有谁把域外的落款送了
-    /// 进来——说出来，不静默。
-    #[serde(default)]
-    pub libraries_out_of_scope: Vec<u32>,
-    /// 反查整体没跑成的原因（MDB 成员读不到、某个库文件打不开……）。此时上面全 0、
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+pub use aios_increment::phase::CatalogueCascadeReport;
+
+pub trait CatalogueCascadeReportExt {
+    fn from_cascade(cascade: &ReverseCascade) -> Self;
 }
 
-impl CatalogueCascadeReport {
-    /// 反查的账先落进来；排工那几格由调用方随后填。
-    pub fn from_cascade(cascade: &ReverseCascade) -> Self {
+impl CatalogueCascadeReportExt for CatalogueCascadeReport {
+    fn from_cascade(cascade: &ReverseCascade) -> Self {
         Self {
             seeds: cascade.seeds.len(),
             catalogue_closure: cascade.catalogue_closure.len(),
@@ -217,114 +176,6 @@ impl CatalogueCascadeReport {
             unreadable: cascade.unreadable.len(),
             ..Self::default()
         }
-    }
-
-    pub fn failed(error: String) -> Self {
-        Self { error: Some(error),..Self::default() }
-    }
-
-    /// 按目录文件分组核对（GitHub #47）的几次反查并成一份回执：数相加，按库的表并起来，
-    pub fn absorb(&mut self, other: CatalogueCascadeReport) {
-        let add = |mine: &mut BTreeMap<u32, usize>, theirs: BTreeMap<u32, usize>| {
-            for (dbnum, count) in theirs {
-                *mine.entry(dbnum).or_default() += count;
-            }
-        };
-        self.seeds += other.seeds;
-        self.catalogue_closure += other.catalogue_closure;
-        self.design_referrers += other.design_referrers;
-        add(&mut self.roots, other.roots);
-        self.unrooted += other.unrooted;
-        for (dbnum, reason) in other.degraded {
-            self.degraded.entry(dbnum).or_insert(reason);
-        }
-        for (dbnum, tables) in other.tables_used {
-            let kept = self.tables_used.entry(dbnum).or_default();
-            kept.extend(tables);
-            kept.sort();
-            kept.dedup();
-        }
-        self.point_queries += other.point_queries;
-        self.unreadable += other.unreadable;
-        add(&mut self.enqueued, other.enqueued);
-        add(&mut self.enqueued_degraded, other.enqueued_degraded);
-        self.already_current += other.already_current;
-        self.stamp_only.extend(other.stamp_only);
-        self.stamp_only.sort_unstable();
-        self.stamp_only.dedup();
-        self.lazy_roots += other.lazy_roots;
-        self.skipped_out_of_scope += other.skipped_out_of_scope;
-        self.libraries_out_of_scope.extend(other.libraries_out_of_scope);
-        self.libraries_out_of_scope.sort_unstable();
-        self.libraries_out_of_scope.dedup();
-        self.error = match (self.error.take(), other.error) {
-            (Some(mine), Some(theirs)) => Some(format!("{mine}；{theirs}")),
-            (mine, theirs) => mine.or(theirs),
-        };
-    }
-
-    pub fn enqueued_total(&self) -> usize {
-        self.enqueued.values().sum::<usize>() + self.enqueued_degraded.values().sum::<usize>()
-    }
-
-    /// 有没有哪个目录库这次没能精确回答（退化）或整个反查没跑成。
-    pub fn is_degraded(&self) -> bool { self.error.is_some() || !self.degraded.is_empty() }
-
-    /// 横幅一行。
-    pub fn banner_line(&self) -> String {
-        if let Some(error) = &self.error {
-            return format!("目录反查没跑成（受影响的根**未知**，本次一根不排，只剩按需 ensure 的目录指纹失配兜底）：{error}");
-        }
-        let per_db = |map: &BTreeMap<u32, usize>| {
-            map.iter()
-                .map(|(dbnum, n)| format!("{dbnum}:{n}"))
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-        let mut line = format!(
-            "目录反查：种子 {} → 目录闭包 {} → 设计引用者 {} → 生成根 {}（点查 {} 次）；排 RegenRoot {} 根",
-            self.seeds,
-            self.catalogue_closure,
-            self.design_referrers,
-            self.roots.values().sum::<usize>(),
-            self.point_queries,
-            self.enqueued_total(),
-        );
-        if !self.enqueued.is_empty() {
-            line.push_str(&format!(" [命中 {}]", per_db(&self.enqueued)));
-        }
-        if !self.enqueued_degraded.is_empty() {
-            line.push_str(&format!(" [退化库依赖 {}]", per_db(&self.enqueued_degraded)));
-        }
-        if self.already_current > 0 {
-            line.push_str(&format!("，{} 根所在库落款已在新目录上不重排", self.already_current));
-        }
-        if !self.stamp_only.is_empty() {
-            line.push_str(&format!("，{} 个库没被波及、只排盖落款的空任务 {:?}", self.stamp_only.len(), self.stamp_only));
-        }
-        if self.lazy_roots > 0 {
-            line.push_str(&format!("，{} 根从未生成过（懒生成，不排）", self.lazy_roots));
-        }
-        if self.skipped_out_of_scope > 0 {
-            line.push_str(&format!("，{} 根在限定域外 / 被阻断跳过", self.skipped_out_of_scope));
-        }
-        if !self.libraries_out_of_scope.is_empty() {
-            line.push_str(&format!(
-                "，{} 个库落款仍旧却在 watch_dbnums 限定域外、没排 {:?}",
-                self.libraries_out_of_scope.len(),
-                self.libraries_out_of_scope
-            ));
-        }
-        if self.unrooted > 0 {
-            line.push_str(&format!("，{} 个引用者上卷不到根", self.unrooted));
-        }
-        if self.unreadable > 0 {
-            line.push_str(&format!("，{} 个目录件记录头读不出", self.unreadable));
-        }
-        if !self.degraded.is_empty() {
-            line.push_str(&format!("；退化目录库 {:?}（依赖根全部过期）", self.degraded.keys().collect::<Vec<_>>()));
-        }
-        line
     }
 }
 

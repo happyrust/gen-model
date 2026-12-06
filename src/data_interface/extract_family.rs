@@ -3,76 +3,13 @@
 //! `_NNNN` leaf is the working file, the unsuffixed master is the parent layer.
 //! Sibling extracts (`_0001` + `_0002`) and hand copies stay Duplicate.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-/// Filename form recognised as a numbered PDMS/E3D database (not sys/com/mis/glb).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExtractFileName {
-    pub prefix: String,
-    pub dbnum: u32,
-    pub extract: Option<u32>,
-}
-
-/// One surviving family after collapse.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SelectedFamily {
-    pub project: String,
-    pub dbnum: u32,
-    pub leaf_path: PathBuf,
-    pub parent_path: Option<PathBuf>,
-}
-
-/// Filename-derived dbnum disagrees with the 60-byte header.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DbnumMismatch {
-    pub path: PathBuf,
-    pub filename_dbnum: u32,
-    pub header_dbnum: u32,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct CollapseResult {
-    pub selected: Vec<SelectedFamily>,
-    pub shadowed_parents: Vec<PathBuf>,
-    /// A filename/header-mismatched alias shadowed by an exact filename match
-    /// for the same project and header dbnum.  The exact match is authoritative;
-    /// keeping the alias out of `selected` prevents it from becoming a false
-    /// same-project Duplicate.
-    pub shadowed_aliases: Vec<PathBuf>,
-    pub duplicate_keys: HashSet<(String, u32)>,
-    pub mismatches: Vec<DbnumMismatch>,
-}
-
-/// Parse `<prefix><dbnum>` or `<prefix><dbnum>_<NNNN>`. `sys`/`com`/`mis`/`glb`
-/// are project administration files, not numbered extract families.
-pub fn parse_extract_file_name(name: &str) -> Option<ExtractFileName> {
-    let bytes = name.as_bytes();
-    if bytes.len() <= 3 || !bytes[..3].iter().all(u8::is_ascii_alphabetic) {
-        return None;
-    }
-    let prefix = name[..3].to_string();
-    let rest = &name[3..];
-    if matches!(
-        rest.to_ascii_lowercase().as_str(),
-        "sys" | "com" | "mis" | "glb"
-    ) {
-        return None;
-    }
-    let (dbnum_str, extract) = match rest.split_once('_') {
-        Some((dbnum, seq)) => {
-            if seq.len() != 4 || !seq.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            (dbnum, Some(seq.parse::<u32>().ok()?))
-        }
-        None => (rest, None),
-    };
-    if dbnum_str.is_empty() || !dbnum_str.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Some(ExtractFileName { prefix, dbnum: dbnum_str.parse().ok()?, extract, })
-}
+pub use aios_increment::phase::{
+    CollapseResult, DbnumMismatch, ExtractFileName, SelectedFamily, collapse_extract_families,
+    parse_extract_file_name,
+};
 
 /// Directory sibling of an extract leaf: strip `_NNNN` → unsuffixed master name.
 /// Does not check that the file exists.
@@ -86,108 +23,6 @@ pub fn parent_path_of(leaf: &Path) -> Option<PathBuf> {
             &format!("{}{}", parsed.prefix, parsed.dbnum),
         ),
     )
-}
-
-/// Collapse same-project numbered extract families before Duplicate.
-/// `header_dbnum` is the 60-byte header `db_no`. Unparsed names (sys/com/mis,
-/// or callers passing synthetic paths like `first`) are grouped by header dbnum
-/// and still Duplicate when that key appears twice.
-pub fn collapse_extract_families(entries: impl IntoIterator<Item = (String, u32, PathBuf)>) -> CollapseResult {
-    struct Family {
-        masters: Vec<PathBuf>,
-        extracts: Vec<(u32, PathBuf)>,
-    }
-
-    let entries = entries.into_iter().collect::<Vec<_>>();
-    let exact_keys = entries
-        .iter()
-        .filter_map(|(project, header_dbnum, path)| {
-            let parsed = parse_extract_file_name(path.file_name()?.to_str()?)?;
-            (parsed.dbnum == *header_dbnum).then(|| (project.clone(), *header_dbnum))
-        })
-        .collect::<HashSet<_>>();
-
-    let mut families: HashMap<(String, u32), Family> = HashMap::new();
-    let mut unparsed: Vec<(String, u32, PathBuf)> = Vec::new();
-    let mut mismatches = Vec::new();
-    let mut shadowed_aliases = Vec::new();
-    let mut duplicate_keys = HashSet::new();
-
-    for (project, header_dbnum, path) in entries {
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("");
-        match parse_extract_file_name(name) {
-            Some(parsed) if parsed.dbnum != header_dbnum => {
-                if exact_keys.contains(&(project.clone(), header_dbnum)) {
-                    shadowed_aliases.push(path);
-                    continue;
-                }
-                mismatches.push(DbnumMismatch { path, filename_dbnum: parsed.dbnum, header_dbnum, });
-                duplicate_keys.insert((project, header_dbnum));
-            }
-            Some(parsed) => {
-                let family = families.entry((project, parsed.dbnum)).or_insert(Family {
-                    masters: Vec::new(),
-                    extracts: Vec::new(),
-                });
-                match parsed.extract {
-                    Some(extract) => family.extracts.push((extract, path)),
-                    None => family.masters.push(path),
-                }
-            }
-            None => unparsed.push((project, header_dbnum, path)),
-        }
-    }
-
-    let mut selected = Vec::new();
-    let mut shadowed_parents = Vec::new();
-
-    for ((project, dbnum), mut family) in families {
-        family.extracts.sort_by_key(|(extract, _)| *extract);
-        if family.extracts.len() > 1 || family.masters.len() > 1 {
-            duplicate_keys.insert((project, dbnum));
-            continue;
-        }
-        if let Some((_, leaf_path)) = family.extracts.pop() {
-            let parent_path = family.masters.pop();
-            if let Some(parent) = parent_path.clone() {
-                shadowed_parents.push(parent);
-            }
-            selected.push(SelectedFamily { project, dbnum, leaf_path, parent_path, });
-            continue;
-        }
-        if let Some(leaf_path) = family.masters.pop() {
-            selected.push(SelectedFamily { project, dbnum, leaf_path, parent_path: None, });
-        }
-    }
-
-    for (project, dbnum, path) in unparsed {
-        selected.push(SelectedFamily { project, dbnum, leaf_path: path, parent_path: None, });
-    }
-
-    let mut seen = HashSet::new();
-    for family in &selected {
-        let key = (family.project.clone(), family.dbnum);
-        if !seen.insert(key.clone()) {
-            duplicate_keys.insert(key);
-        }
-    }
-    selected.retain(|family| !duplicate_keys.contains(&(family.project.clone(), family.dbnum)));
-    shadowed_parents.retain(|path| {
-        selected
-            .iter()
-            .any(|family| family.parent_path.as_ref() == Some(path))
-    });
-    // families 是 HashMap，迭代序随机；下游会按 selected 顺序重建候选清单/入队，
-    selected.sort_by(|left, right| {
-        (&left.project, left.dbnum, &left.leaf_path).cmp(&(&right.project, right.dbnum, &right.leaf_path))
-    });
-    shadowed_parents.sort();
-    shadowed_aliases.sort();
-
-    CollapseResult { selected, shadowed_parents, shadowed_aliases, duplicate_keys, mismatches, }
 }
 
 /// Every refno the file's latest session indexes (e3d-io walks the one live

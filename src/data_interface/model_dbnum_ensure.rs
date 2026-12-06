@@ -427,12 +427,12 @@ async fn start_with_purpose(
         && crate::options::room_membership()
         && crate::options::data_face().is_read_through()
     {
-        let status =
-            crate::data_interface::initialization_phase::InitializationCoordinator::global()
-                .snapshot()
-                .room_bootstrap
-                .status
-                .to_string();
+        let status = mgr
+            .increment
+            .initialization_snapshot()
+            .room_bootstrap
+            .status
+            .to_string();
         if status != "ready" {
             return Err(RoomBootstrapInProgress { status }.into());
         }
@@ -534,6 +534,7 @@ pub async fn start_and_wait(
     dbnum: u32,
     room_generation: String,
 ) -> anyhow::Result<TaskEntry> {
+    let increment = Arc::clone(&mgr.increment);
     let receipt = start_with_purpose(
         mgr,
         project,
@@ -547,12 +548,9 @@ pub async fn start_and_wait(
     }
     .with_context(|| format!("startup room task {} has no snapshot", receipt.task_id))?;
     let mut progress = snapshot.progress.subscribe();
-    let initialization =
-        crate::data_interface::initialization_phase::InitializationCoordinator::global();
-    let base = initialization.snapshot().room_bootstrap;
+    let base = increment.initialization_snapshot().room_bootstrap;
     let wait_started = Instant::now();
-    initialization
-        .set_startup_room_totals(base.dbnums_total, base.roots_total + receipt.expected_roots);
+    increment.set_startup_room_totals(base.dbnums_total, base.roots_total + receipt.expected_roots);
     loop {
         let Some(entry) = TaskRegistry::global().get(&receipt.task_id) else {
             anyhow::bail!(
@@ -567,7 +565,7 @@ pub async fn start_and_wait(
             _ = snapshot.completion.notified() => {}
             changed = progress.changed() => {
                 if changed.is_ok() {
-                    initialization.record_startup_room_progress(
+                    increment.record_startup_room_progress(
                         base.dbnums_done,
                         base.dbnums_failed,
                         base.roots_ready + *progress.borrow(),

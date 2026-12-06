@@ -7,7 +7,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
 use serde_json::{Value, json};
 
-use aios_database::data_interface::initialization_phase::InitializationNotReady;
+use aios_database::data_interface::increment_host::InitializationNotReady;
 use aios_database::data_interface::on_demand_model::{
     ModelGenerationInProgress, ModelStaleAfterGeneration,
 };
@@ -1686,9 +1686,9 @@ async fn ensure_error_classifies_domain_causes_buried_under_the_shared_flight() 
     assert_eq!(ensure_error(stale).code, "conflict");
     let container = through_flight(anyhow::Error::new(UnresolvableRoot::Container).context("构件 24384/22400 无法解析生成根")).await;
     assert_eq!(ensure_error(container).code, "container");
+    let increment = aios_database::data_interface::increment_host::IncrementHost::for_tests();
     let not_ready = through_flight(anyhow::Error::new(InitializationNotReady {
-        snapshot:
-            aios_database::data_interface::initialization_phase::InitializationCoordinator::global().snapshot(),
+        snapshot: increment.initialization_snapshot(),
     }))
     .await;
     assert_eq!(ensure_error(not_ready).code, "initialization_not_ready");
@@ -1722,16 +1722,21 @@ fn dbnums_never_list_meta_libraries_as_awaiting_manual_initialization() {
 
 #[test]
 fn reinitialize_scope_never_gates_sys_meta() {
-    use aios_database::data_interface::watch_scope;
-    let _lease = watch_scope::test_guard();
-    watch_scope::set_dbnums_for_tests(vec![7998], watch_scope::Origin::Config);
+    use aios_database::data_interface::increment_host::{IncrementHost, Origin};
+    let increment = IncrementHost::for_tests();
+    increment.set_watch_policy(vec![7998], Origin::Config);
     for db_type in ["SYST", "DICT", "COMM", "MISC", "GLB", "GLOB", "syst"] {
-        assert!(reinitialize_admits(Some(db_type), 8191), "{db_type}");
+        assert!(
+            reinitialize_admits(&increment, Some(db_type), 8191),
+            "{db_type}"
+        );
     }
-    assert!(reinitialize_admits(Some("DESI"), 7998));
-    assert!(!reinitialize_admits(Some("DESI"), 7997));
-    assert!(!reinitialize_admits(None, 8191), "没有登记类型就只看库号");
-    watch_scope::clear_for_tests();
+    assert!(reinitialize_admits(&increment, Some("DESI"), 7998));
+    assert!(!reinitialize_admits(&increment, Some("DESI"), 7997));
+    assert!(
+        !reinitialize_admits(&increment, None, 8191),
+        "没有登记类型就只看库号"
+    );
 }
 
 #[tokio::test]
@@ -2028,27 +2033,25 @@ fn check_room_init_gate_matrix_covers_loading_blocked_degraded_and_ready() {
         return;
     }
 
+    let increment = aios_database::data_interface::increment_host::IncrementHost::for_tests();
+
     scope.set(ResidentLifecycle::Loading { phase: "startup-pending".into(), started_at: String::new(), });
-    let err = check_room_init_gate(true).expect_err("loading blocks even with allow_degraded");
+    let err = check_room_init_gate(&increment, true).expect_err("loading blocks even with allow_degraded");
     assert_eq!(err.code, "room_init_loading");
     scope.set(ResidentLifecycle::Blocked { problems: vec!["broken room source".into()], });
-    let err = check_room_init_gate(true).expect_err("blocked blocks even with allow_degraded");
+    let err = check_room_init_gate(&increment, true).expect_err("blocked blocks even with allow_degraded");
     assert_eq!(err.code, "room_init_blocked");
     scope.set(ResidentLifecycle::Degraded { generation: "g1".into(), problems: vec!["missing desi".into()], });
-    let err = check_room_init_gate(false).expect_err("degraded requires explicit ack");
+    let err = check_room_init_gate(&increment, false).expect_err("degraded requires explicit ack");
     assert_eq!(err.code, "room_init_degraded");
-    assert!(check_room_init_gate(true).is_ok());
+    assert!(check_room_init_gate(&increment, true).is_ok());
     scope.set(ResidentLifecycle::Ready { generation: "g1".into(), completed_at: String::new(), });
-    assert!(check_room_init_gate(false).is_ok());
-    let coordinator = aios_database::data_interface::initialization_phase::InitializationCoordinator::global();
-    let was_pending = coordinator.startup_rooms_pending();
-    coordinator.begin_startup_rooms();
+    assert!(check_room_init_gate(&increment, false).is_ok());
+    increment.begin_startup_rooms();
     scope.set(ResidentLifecycle::Disabled { source: STARTUP_NOT_EVALUATED_SOURCE.into(), });
-    let err = check_room_init_gate(false).expect_err("startup_rooms_pending + startup-not-evaluated must block");
+    let err = check_room_init_gate(&increment, false).expect_err("startup_rooms_pending + startup-not-evaluated must block");
     assert_eq!(err.code, "room_init_loading");
-    if !was_pending {
-        coordinator.settle_startup_rooms();
-    }
+    increment.settle_startup_rooms();
 }
 
 #[test]
@@ -2095,14 +2098,21 @@ fn test_app_state(dir: &std::path::Path) -> AppState {
             aios_database::data_interface::db_file_registry::DbFileRegistry::default(),
         ),
         rtree: None,
+        increment: std::sync::Arc::new(
+            aios_database::data_interface::increment_host::IncrementHost::for_tests(),
+        ),
     });
+    let increment = mgr.increment.clone();
+    let tasks = increment.tasks();
     let queries = std::sync::Arc::new(
         aios_database::query_service::QueryService::for_identity(dir, "TestProject", "/ALL")
-            .expect("test QueryService"),
+            .expect("test QueryService")
+            .with_increment(increment.clone()),
     );
     AppState {
         mgr,
-        tasks: aios_database::data_interface::task_registry::TaskRegistry::global(),
+        increment,
+        tasks,
         identity: ServiceIdentity::new("TestProject", "/ALL", "test_ns"),
         static_assets: false,
         ui_root: dir.to_path_buf(),

@@ -34,12 +34,10 @@ pub mod mdb_closure;
 
 pub mod extract_family;
 
-pub mod debug_scope;
-
-pub mod watch_scope;
-
 /// 模型增量类型限定（`model_incremental_types`）：只圈模型消费，数据增量不受影响。
 pub mod model_type_scope;
+
+pub mod increment_host;
 
 pub mod increment_manager;
 
@@ -285,18 +283,7 @@ pub mod storage_version_reconcile;
 /// 数据库架构版本一键升级：逐库排 `reinitialize`，全部成功后写 `storage_version:current`。
 pub mod storage_upgrade;
 
-pub mod batch_queue;
-
-pub mod batch_scheduler;
-
-pub mod initialization_phase;
-
-/// 必备数据（Meta 库）启动入库的账与结论：站点启动的必做一步做没做成（ADR-110）。
-pub mod essential_data;
-
 pub mod batch_worker;
-
-pub mod queue_stall_diagnostics;
 
 pub mod batch_failure_log;
 /// 库文件二进制 Hex 诊断（拍照排查用）。不跟着 http_api 走：失败落盘时要抓现场，console 构建也要。

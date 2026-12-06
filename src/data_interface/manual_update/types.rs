@@ -15,18 +15,18 @@ use surrealdb::sql::Thing;
 
 use crate::data_interface::db_file_header::DbBasicInfo;
 
-use crate::data_interface::batch_scheduler::{
-    ManualEnqueueOptions, ManualEnqueueReceipt, ShadowedCandidate,
+use crate::data_interface::increment_host::{
+    IncrementHost, ManualEnqueueOptions, ManualEnqueueReceipt, ShadowedCandidate,
 };
 use crate::data_interface::batch_worker::TaskEnv;
 use crate::data_interface::dbnum_state::{
     DbnumState, FileAnomaly, FileObservation, check_file_against_state, escape_surql_str,
 };
-use crate::data_interface::debug_scope;
 use crate::data_interface::ele_ops::{EleOperationData, EleOperationDetail};
 use crate::data_interface::pe_hierarchy::pe_thing_to_refno;
 use crate::data_interface::increment_manager::{
-    INGEST_MAX_DEPTH, ScanGate, duplicate_dbnums, in_scope_with, is_candidate_db_file,
+    INGEST_MAX_DEPTH, ScanGate, debug_scope_admits, duplicate_dbnums, in_scope_with,
+    is_candidate_db_file, skip_reason, watch_scope_admits,
 };
 use crate::data_interface::increment_pipeline::IncrementPipeline;
 use crate::data_interface::model_impact::{
@@ -43,7 +43,6 @@ use crate::data_interface::rigid_motion::{TransformAnchorWire, TransformUnit};
 use crate::data_interface::sesno_range::{COLD_START_DB_TYPES, SesnoRangeResolver};
 use crate::data_interface::tidb_manager::AiosDBManager;
 use crate::data_interface::update_scope::UpdateScope;
-use crate::data_interface::watch_scope;
 
 use super::{DeliveryUnitSummary, SiteSummary, ZoneSummary, fill_batch_session_times};
 
@@ -727,15 +726,17 @@ pub struct Exclusion {
 }
 
 /// 已知 [`in_scope_with`] 判了「不进」，说出是哪一道门。
-pub(crate) fn exclusion_of(scope: &UpdateScope, db_type: &str, dbnum: u32) -> Exclusion {
-    use crate::data_interface::increment_manager::{
-        debug_scope_admits, skip_reason, watch_scope_admits,
-    };
+pub(crate) fn exclusion_of(
+    increment: &IncrementHost,
+    scope: &UpdateScope,
+    db_type: &str,
+    dbnum: u32,
+) -> Exclusion {
     // 监听 / 调试限定只收窄 watcher 自己扫出来的活，对按库号点名的不设限范围不生效（同 `in_scope_with`）。
     let gated = !scope.is_unrestricted();
-    let reason = if gated && !watch_scope_admits(db_type, dbnum) {
+    let reason = if gated && !watch_scope_admits(increment, db_type, dbnum) {
         "watch_dbnums"
-    } else if gated && !debug_scope_admits(db_type, dbnum) {
+    } else if gated && !debug_scope_admits(increment, db_type, dbnum) {
         "debug_dbnum"
     } else if scope.admits(db_type, dbnum) {
         "foreign_project"
@@ -750,7 +751,7 @@ pub(crate) fn exclusion_of(scope: &UpdateScope, db_type: &str, dbnum: u32) -> Ex
              （库号只在项目内唯一，本库的状态层按库号做键）"
         )
     } else {
-        skip_reason(scope, db_type, dbnum)
+        skip_reason(increment, scope, db_type, dbnum)
     };
     Exclusion { reason, detail }
 }

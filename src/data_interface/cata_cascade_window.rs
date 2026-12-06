@@ -66,29 +66,14 @@ pub struct CatalogueWindow {
     pub reference_tables: Vec<String>,
 }
 
-/// 一窗的回执 / `/health` 形状：只有数，不带逐件清单（清单是 P3 的输入，不上 `/health`）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CatalogueWindowReport {
-    pub dbnum: u32,
-    pub base_sesno: u32,
-    pub target_sesno: u32,
-    pub changes: usize,
-    pub added: usize,
-    pub modified: usize,
-    pub deleted: usize,
-    pub relocated_only: usize,
-    pub unreadable_records: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub truncated_candidates: Option<usize>,
-    pub nouns: BTreeMap<String, usize>,
-    pub reference_tables: Vec<String>,
-    /// 窗口收不了（会话不在链上、文件打不开……）时的原因；此时上面的数全是 0。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+pub use aios_increment::phase::CatalogueWindowReport;
+
+pub trait CatalogueWindowReportExt {
+    fn from_window(window: &CatalogueWindow) -> Self;
 }
 
-impl CatalogueWindowReport {
-    pub fn from_window(window: &CatalogueWindow) -> Self {
+impl CatalogueWindowReportExt for CatalogueWindowReport {
+    fn from_window(window: &CatalogueWindow) -> Self {
         Self {
             dbnum: window.dbnum,
             base_sesno: window.base_sesno,
@@ -103,73 +88,6 @@ impl CatalogueWindowReport {
             nouns: window.nouns(),
             reference_tables: window.reference_tables.clone(),
             error: None,
-        }
-    }
-
-    pub fn failed(dbnum: u32, base_sesno: u32, target_sesno: u32, error: String) -> Self {
-        Self {
-            dbnum,
-            base_sesno,
-            target_sesno,
-            changes: 0,
-            added: 0,
-            modified: 0,
-            deleted: 0,
-            relocated_only: 0,
-            unreadable_records: 0,
-            truncated_candidates: None,
-            nouns: BTreeMap::new(),
-            reference_tables: Vec::new(),
-            error: Some(error),
-        }
-    }
-
-    /// 横幅一行；收不了的窗口说原因。
-    pub fn banner_line(&self) -> String {
-        if let Some(error) = &self.error {
-            return format!(
-                "目录窗口 dbnum={} {}→{} 收不了（这一窗的变动目录件**未知**，不是零）：{error}",
-                self.dbnum, self.base_sesno, self.target_sesno
-            );
-        }
-        let nouns = self
-            .nouns
-            .iter()
-            .map(|(noun, count)| format!("{noun}×{count}"))
-            .collect::<Vec<_>>().join(" ");
-        let tables = if self.reference_tables.is_empty() {
-            "无反向引用表（P3 只能退化为该库依赖者全部过期）".to_string()
-        } else {
-            format!("反向引用表 [{}]", self.reference_tables.join(" "))
-        };
-        match self.truncated_candidates {
-            Some(candidates) => format!(
-                "目录窗口 dbnum={} {}→{}：索引候选 {candidates} 个，超过逐条读记录的上限，\
-                 未按件列出（导入级窗口，不是精确反查的形状）；{tables}",
-                self.dbnum, self.base_sesno, self.target_sesno
-            ),
-            None => format!(
-                "目录窗口 dbnum={} {}→{}：变动目录件 {}（+{} ~{} -{}，剔除仅搬迁 {}）{}{}；{}",
-                self.dbnum,
-                self.base_sesno,
-                self.target_sesno,
-                self.changes,
-                self.added,
-                self.modified,
-                self.deleted,
-                self.relocated_only,
-                if nouns.is_empty() {
-                    String::new()
-                } else {
-                    format!(" [{nouns}]")
-                },
-                if self.unreadable_records > 0 {
-                    format!("，{} 条记录头读不出", self.unreadable_records)
-                } else {
-                    String::new()
-                },
-                tables
-            ),
         }
     }
 }

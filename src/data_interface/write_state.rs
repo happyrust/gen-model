@@ -73,11 +73,11 @@ impl WriteIntent {
     }
 
     /// 这一种意图落进队列时用哪个 `BatchIntent`（回退之后排 S→T 重跑）。
-    pub const fn batch_intent(self) -> super::batch_queue::BatchIntent {
+    pub const fn batch_intent(self) -> super::increment_host::BatchIntent {
         match self {
-            Self::Initialize | Self::Reinitialize => super::batch_queue::BatchIntent::Reinitialize,
-            Self::ModelOnly => super::batch_queue::BatchIntent::ModelOnly,
-            Self::ApplyWindow | Self::RoomOnly => super::batch_queue::BatchIntent::ApplyWindow,
+            Self::Initialize | Self::Reinitialize => super::increment_host::BatchIntent::Reinitialize,
+            Self::ModelOnly => super::increment_host::BatchIntent::ModelOnly,
+            Self::ApplyWindow | Self::RoomOnly => super::increment_host::BatchIntent::ApplyWindow,
         }
     }
 }
@@ -85,8 +85,8 @@ impl WriteIntent {
 /// ADR-073 D3: a durable `writing` row means the dbnum may contain a partially
 /// applied task. Recovery never tries to infer which face is safe to keep; all
 /// five historical intents restart through the whole-dbnum reinitialize path.
-pub const fn recovery_batch_intent(_interrupted: WriteIntent) -> super::batch_queue::BatchIntent {
-    super::batch_queue::BatchIntent::Reinitialize
+pub const fn recovery_batch_intent(_interrupted: WriteIntent) -> super::increment_host::BatchIntent {
+    super::increment_host::BatchIntent::Reinitialize
 }
 
 /// 库里那一行的解出形态。
@@ -362,7 +362,7 @@ mod tests {
     /// T-A-5：`writing` 标记不管原本是哪一种 intent，重启后一律折成 `Reinitialize`
     #[test]
     fn a_writing_marker_of_any_intent_recovers_as_a_whole_dbnum_reinitialize() {
-        use crate::data_interface::batch_queue::BatchIntent;
+        use crate::data_interface::increment_host::BatchIntent;
         for intent in [
             WriteIntent::Initialize,
             WriteIntent::Reinitialize,
@@ -380,7 +380,7 @@ mod tests {
 
     #[test]
     fn the_intent_decides_whether_the_rollback_wipes_and_which_batch_it_requeues() {
-        use crate::data_interface::batch_queue::BatchIntent;
+        use crate::data_interface::increment_host::BatchIntent;
         assert!(WriteIntent::Initialize.wipes_whole_dbnum());
         assert!(WriteIntent::Reinitialize.wipes_whole_dbnum());
         for intent in [
@@ -419,7 +419,7 @@ mod tests {
 
     #[test]
     fn every_unfinished_write_restarts_as_a_whole_dbnum_reinitialize() {
-        use crate::data_interface::batch_queue::BatchIntent;
+        use crate::data_interface::increment_host::BatchIntent;
 
         for intent in [
             WriteIntent::Initialize,

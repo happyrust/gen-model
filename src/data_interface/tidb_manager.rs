@@ -44,6 +44,9 @@ pub struct AiosDBManager {
 
     ///所有元素的tree
     pub rtree: Option<AccelerationTree>,
+
+    /// 增量控制面运行时宿主。
+    pub increment: Arc<crate::data_interface::increment_host::IncrementHost>,
 }
 
 /// Implements the `Debug` trait for `AiosDBManager`.

@@ -1112,19 +1112,19 @@ fn switching_unit_level_publish_off_leaves_no_hint_and_never_reaches_the_executo
     let hints = hints
         .split_once("\n#[cfg(test)]\nmod ")
         .expect("manual_update production half").0;
-    let worker = concat!(
+    let worker = [
         include_str!("../../batch_worker/task_context.rs"),
-        "\n",
-        include_str!("../../batch_worker/failure_ledger.rs"),
-        "\n",
+        include_str!("../../increment_host.rs"),
+        include_str!("../../../../crates/aios-increment/src/failure.rs"),
         include_str!("../../batch_worker/runner.rs"),
-        "\n",
         include_str!("../../batch_worker.rs"),
-    )
+    ]
+    .into_iter()
+    .map(|src| src.split_once("\n#[cfg(test)]").map_or(src, |(prod, _)| prod))
+    .collect::<Vec<_>>()
+    .join("\n")
     .replace("\r\n", "\n");
-    let worker = worker
-        .split_once("\n#[cfg(test)]\n")
-        .expect("batch_worker production half").0;
+    let worker = worker.as_str();
     // 顶层 fn 的正文：从签名起到第一个列 0 的 `}`。
     let top_level_fn = |source: &str, start: &str| -> String {
         let rest = source.split_once(start).expect(start).1;

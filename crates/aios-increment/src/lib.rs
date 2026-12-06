@@ -1,0 +1,38 @@
+pub mod batch_queue;
+pub mod control_plane;
+pub mod effects;
+pub mod essential;
+pub mod failure;
+pub mod phase;
+pub mod scope;
+pub mod stall;
+
+pub use batch_queue::{BatchIntent, BatchState, DataBatch, Enqueued, NextDispatch};
+pub use control_plane::{
+    BatchControlPlane, DataWriteGuard, initial_auto_work_armed, merge_catalogue_stamps,
+    reinit_trigger,
+};
+pub use effects::{
+    AdoptedRow, AppliedWatermark, BlockedDbnum, ControlEffect, ControlPlaneConfig,
+    DbnumIngestState, DiscoveredBatch, DispatchOutcome, EnqueueOutcome, EnqueuedBatchInfo,
+    FrozenBatch, LinkGateState, ManualEnqueueOptions, ManualEnqueueReceipt, ModelRetryReleased,
+    NodeOrigin, QueueRow, RegenRoot, ShadowedCandidate, TaskRowCells,
+};
+pub use failure::{
+    BackoffVerdict, BatchFailurePeek, DATA_BATCH_PARK_AFTER, DataBatchOutcome, DataFailureBooking,
+    MAX_ATTEMPTS, ParkCause, ParkedVerdict, ReleasedBatchFailure, STALE_APPLY_WINDOW_GRACE,
+    TaskOutcomeState, WholeLibraryRun, data_batch_failure_blocker, data_batch_park_after,
+};
+pub use phase::{
+    CatalogueBlocker, CatalogueCandidate, CatalogueCascadeReport, CatalogueDependencyRefreshReport,
+    CatalogueRefresh, CatalogueSelection, CatalogueWindowReport, CollapseResult, DataPhase,
+    DbnumMismatch, ExtractFileName, InitializationNotReady, InitializationSnapshot,
+    InitializationStatus, PhaseBlocker, PhaseCounts, SelectedFamily, StartupCoverage,
+    StartupReconcile, StartupRoomBootstrap, collapse_extract_families, parse_extract_file_name,
+    select_catalogue_candidates,
+};
+pub use scope::{
+    DebugTraceBuffer, Origin, TRACE_PREFIX, TracePoint, WATCH_CONFIG_KEY, WATCH_SWITCH, WatchPolicy,
+    parse_debug_dbnums, parse_dbnum_list, parse_watch_dbnums,
+};
+pub use stall::{FILE_PREFIX as STALL_FILE_PREFIX, StallRowContext};

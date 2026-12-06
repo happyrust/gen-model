@@ -198,7 +198,14 @@ pub async fn ingest_file(
         link.clone(),
     );
     let sender = lane.sender();
-    let streamed = stream_frozen_into(db_option, project, &frozen, &sender).await;
+    let streamed = stream_frozen_into(
+        db_option,
+        project,
+        &frozen,
+        &sender,
+        &aios_increment::WatchPolicy::unrestricted(),
+    )
+    .await;
     drop(sender);
     let writer = lane.drain().await;
     // 解析任务是 spawn 出去的，攒下的属性解析失败在这里落库（见 `note_attrs_failure`）。
@@ -288,8 +295,17 @@ pub(crate) async fn stream_frozen_into(
     project: &str,
     frozen: &FrozenSource,
     sender: &flume::Sender<WriteJob>,
+    watch_policy: &aios_increment::WatchPolicy,
 ) -> anyhow::Result<StreamedBaseline> {
-    stream_frozen_into_on(&aios_core::SUL_DB, db_option, project, frozen, sender).await
+    stream_frozen_into_on(
+        &aios_core::SUL_DB,
+        db_option,
+        project,
+        frozen,
+        sender,
+        watch_policy,
+    )
+    .await
 }
 
 /// 同 [`stream_frozen_into`]：摘 legacy 事件走 `db` 那个库；UDA 键表仍读本进程的库。
@@ -299,6 +315,7 @@ pub(crate) async fn stream_frozen_into_on(
     project: &str,
     frozen: &FrozenSource,
     sender: &flume::Sender<WriteJob>,
+    watch_policy: &aios_increment::WatchPolicy,
 ) -> anyhow::Result<StreamedBaseline> {
     anyhow::ensure!(
         db_option.is_save_db(),
@@ -401,6 +418,7 @@ pub(crate) async fn stream_frozen_into_on(
                 &uda_keys,
                 sender,
                 progress.as_deref(),
+                watch_policy,
             )
             .await
             .context("CATA 依赖闭包失败")?,
@@ -547,10 +565,18 @@ async fn persist_dependency_closure(
     uda_keys: &UdaKeyMap,
     sender: &flume::Sender<WriteJob>,
     progress: Option<&IngestProgress>,
+    watch_policy: &aios_increment::WatchPolicy,
 ) -> anyhow::Result<DependencySummary> {
     use crate::data_interface::cata_dependency;
-    let rows =
-        cata_dependency::resolve_dependency_rows_on(db, db_option, project, dbnum, seeds).await?;
+    let rows = cata_dependency::resolve_dependency_rows_on(
+        db,
+        db_option,
+        project,
+        dbnum,
+        seeds,
+        watch_policy,
+    )
+    .await?;
     let render_started = std::time::Instant::now();
     // D6：只查不记（plan Q3 第一阶段）——这条 lane 是异步单写者，成功要等 drain，
     let batches = cata_dependency::render_dependency_transactions_unpersisted(
@@ -1068,8 +1094,15 @@ mod tests {
         assert!(require_no_event_on(&db).await.is_err());
         let frozen = FrozenSource::synthetic("ams8000", 8000, "DESI", 42);
         let (sender, _receiver) = flume::unbounded();
-        let streamed =
-            stream_frozen_into_on(&db, &DbOption::default(), "AMS", &frozen, &sender).await;
+        let streamed = stream_frozen_into_on(
+            &db,
+            &DbOption::default(),
+            "AMS",
+            &frozen,
+            &sender,
+            &aios_increment::WatchPolicy::unrestricted(),
+        )
+        .await;
 
         assert!(streamed.is_err(), "拼出来的冻结源不该流得通");
         require_no_event_on(&db).await.unwrap();
@@ -1082,8 +1115,15 @@ mod tests {
         let frozen = FrozenSource::synthetic("ams8000", 8000, "DESI", 42);
         let (sender, _receiver) = flume::unbounded();
 
-        let Err(error) =
-            stream_frozen_into_on(&db, &DbOption::default(), "AMS", &frozen, &sender).await
+        let Err(error) = stream_frozen_into_on(
+            &db,
+            &DbOption::default(),
+            "AMS",
+            &frozen,
+            &sender,
+            &aios_increment::WatchPolicy::unrestricted(),
+        )
+        .await
         else {
             panic!("拼出来的冻结源不该流得通");
         };

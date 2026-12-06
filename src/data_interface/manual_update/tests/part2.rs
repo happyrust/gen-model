@@ -846,7 +846,9 @@ fn the_applied_batch_moves_the_credential_advance_receipt_from_the_success() {
     let worker = concat!(
         include_str!("../../batch_worker/task_context.rs"),
         "\n",
-        include_str!("../../batch_worker/failure_ledger.rs"),
+        include_str!("../../increment_host.rs"),
+        "\n",
+        include_str!("../../../../crates/aios-increment/src/failure.rs"),
         "\n",
         include_str!("../../batch_worker/runner.rs"),
         "\n",

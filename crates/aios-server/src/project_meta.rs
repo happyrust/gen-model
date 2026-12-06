@@ -4,7 +4,7 @@
 //!   文件最新会话只读这些库自己的文件头。
 //! - `GET /project/meta/{dbnum}/elements`：一个 Meta 库在库里的元素，一页，带属性；口令一类的属性键不出。
 //! - `POST /project/meta/reinitialize`：一次排好若干 Meta 库的人工重新解析（缺省全部），清库仍在 worker 冻结点做；
-//!   队列暂停时照样出队（[`aios_database::data_interface::batch_queue::is_manual_meta_reinit`]）。
+//!   队列暂停时照样出队（[`aios_increment::batch_queue::is_manual_meta_reinit`]）。
 //! 读查询都带显式 `db` 参数（生产传 `SUL_DB`），供 `mem://` 隔离测试。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -22,9 +22,8 @@ use surrealdb::engine::any::Any;
 
 use super::handlers::{ProjectReq, resolve_identity};
 use super::{ApiError, AppState};
-use aios_database::data_interface::batch_scheduler::{BatchScheduler, ManualEnqueueOptions};
+use aios_database::data_interface::increment_host::{DataPhase, ManualEnqueueOptions};
 use aios_database::data_interface::dbnum_state::DbnumState;
-use aios_database::data_interface::initialization_phase::DataPhase;
 use aios_database::data_interface::write_state::{self, WriteState};
 
 /// 一个读库分项的上限：库一断，SDK 会把查询挂在自动重连上永不返回（同 `/health` 的分项预算）。
@@ -443,7 +442,7 @@ pub async fn project_meta(
     Query(req): Query<ProjectReq>,
 ) -> Result<Json<Value>, ApiError> {
     let identity = resolve_identity(&state, &req)?;
-    let queue_paused = BatchScheduler::global().is_paused();
+    let queue_paused = state.increment.is_paused();
     if aios_database::options::data_face().is_read_through() {
         return Ok(Json(json!({
             "project": identity.project,
@@ -476,7 +475,7 @@ pub async fn project_meta(
             }
         };
     let mut queue: HashMap<u32, Vec<MetaQueueRow>> = HashMap::new();
-    for row in BatchScheduler::global().snapshot() {
+    for row in state.increment.snapshot() {
         queue.entry(row.dbnum).or_default().push(MetaQueueRow {
             task_id: row.task_id,
             state: row.state,
@@ -695,7 +694,7 @@ pub async fn project_meta_reinitialize(
         )
         .await;
     // 与 `/update/execute` 同一条纪律：显式触发要放行本进程的持久积压。
-    BatchScheduler::global().arm_auto_work();
+    state.increment.arm_auto_work();
     receipt.project.clone_from(&identity.project);
     receipt.mdb.clone_from(&identity.mdb);
     receipt.namespace.clone_from(&identity.namespace);

@@ -10,7 +10,11 @@ use futures::FutureExt;
 use serde::Serialize;
 use surrealdb::{Surreal, engine::any::Any};
 
-use crate::data_interface::batch_scheduler::{BatchScheduler, DispatchOutcome, FrozenBatch};
+use crate::data_interface::increment_host::{
+    BatchIntent, DataFailureBooking, DataPhase, DispatchOutcome, FrozenBatch, IncrementHost,
+    ParkCause, PhaseBlocker, TracePoint, capped_booking, data_batch_failure_blocker,
+    data_failure_booking, retriable_root_failures, whole_library_cap_message,
+};
 use crate::data_interface::manual_update::{
     BatchStatus, DataBatchResult, FileCandidate, ManualUpdateEvent, ManualUpdateProgress,
     ManualUpdateStatus, ModelUnitResult, UnitGenStatus, UnitKind, UnitTask,
@@ -20,7 +24,13 @@ use crate::data_interface::model_update_plan::{ModelWorkAction, ModelWorkItem};
 use crate::data_interface::task_registry::{TaskRegistry, TaskState, TaskStep};
 use crate::data_interface::tidb_manager::AiosDBManager;
 
-use super::{ACTIVE_DATA_TASK, ActiveDataTaskContext, BatchFailureLedger, DATA_BATCH_PARK_AFTER, DATA_COMMIT_SERIAL, DataFailureBooking, IDLE_WAKE, MAX_ATTEMPTS, ParkCause, SCOPE_DIRTY, WORKER_BEAT, WORKER_LIVE, batch_failure_ledger, beat, capped_booking, clear_completed_apply_window, data_failure_booking, execute_frozen_batch, failure_reason, idle_panic_ledger, idle_round, ledger_failure_sentence, note_batch_failure, note_completed_apply_window, note_whole_library_failure, progress_sink, record_failure_barrier, refresh_candidate, render_batch_finished_line, render_batch_steps_line, render_failure_reason_lines, rescan_for_phase_or_scope, retriable_root_failures, schedule_frozen_source_replacement, set_active_task_stage, whole_library_cap_message, whole_library_model_only};
+use super::{
+    ACTIVE_DATA_TASK, ActiveDataTaskContext, DATA_COMMIT_SERIAL, IDLE_WAKE, MAX_ATTEMPTS,
+    SCOPE_DIRTY, WORKER_BEAT, WORKER_LIVE, beat, execute_frozen_batch, failure_reason, idle_round,
+    ledger_failure_sentence, progress_sink, refresh_candidate, render_batch_finished_line,
+    render_batch_steps_line, render_failure_reason_lines, rescan_for_phase_or_scope,
+    schedule_frozen_source_replacement, set_active_task_stage, whole_library_model_only,
+};
 
 pub(crate) struct WorkerLiveGuard;
 
@@ -85,13 +95,14 @@ pub fn ensure_batch_worker(mgr: Arc<AiosDBManager>) {
     STARTED.get_or_init(|| {
         WORKER_LIVE.store(true, Ordering::SeqCst);
         beat();
+        let stall_host = mgr.increment.clone();
         tokio::spawn(async move {
-            // 守卫在任务结束时放倒存活旗——正常返回与 panic 展开都会跑到。
             let _live = WorkerLiveGuard;
             run_batch_worker(mgr).await;
         });
-        // 与唯一 worker 分开运行：worker 卡在数据库 await 或已经退出时，未出队任务
-        tokio::spawn(crate::data_interface::queue_stall_diagnostics::run());
+        tokio::spawn(crate::data_interface::increment_host::run_stall_diagnostics(
+            stall_host,
+        ));
         newly_started = true;
     });
     if !newly_started {
@@ -100,13 +111,12 @@ pub fn ensure_batch_worker(mgr: Arc<AiosDBManager>) {
 }
 
 pub(crate) async fn run_batch_worker(mgr: Arc<AiosDBManager>) {
-    let scheduler = BatchScheduler::global();
+    let increment = mgr.increment.clone();
     let registry = TaskRegistry::global();
-    // 暂停是持久化的操作意图（ADR-011 §9）：重启后必须原样恢复，
-    if let Err(error) = scheduler.restore_persisted_pause().await {
+    if let Err(error) = increment.restore_persisted_pause().await {
         println!("恢复队列暂停标志失败（按未暂停继续）: {error:#}");
     }
-    if !scheduler.is_auto_work_armed() {
+    if !increment.is_auto_work_armed() {
         println!(
             "startup_autorun=false 且未声明 watch_dbnums：重扫排出的批次一律挂起，\
              本进程积压也先不消化；某个 dbnum 真的来了增量（文件事件 / 人工执行）\
@@ -130,33 +140,25 @@ pub(crate) async fn run_batch_worker(mgr: Arc<AiosDBManager>) {
     loop {
         beat();
         let ran = drain_queue_until_empty(&mgr).await;
-        // 真跑过活 = 系统在往前走，那句连撞的 panic 未必还成立：归零重来。
         if ran > 0 {
-            idle_panic_ledger().clear_streak();
+            increment.clear_idle_panic_streak();
         }
-        // spatial 收敛已在 drain 的出队门前执行；暂停只挡新批次与普通积压。
-        // 上弦门（`startup_autorun=false` 且本进程还没见过真实增量）挡的是同一
-        // 侧：本进程积压不按 dbnum 分，没法像队列行那样逐条挂起，只能整体等信号。
-        let parked = idle_panic_ledger().parked();
-        let idle_round_open = !scheduler.is_paused() && scheduler.is_auto_work_armed() && !parked;
-        // 必备数据库失败（或读不出）之后的自动重试（ADR-110）：退避到期就补一轮整面重扫——借「范围刷新重扫」那一位，
-        // 空闲轮在跑时是它的第一步，不跑时走下面「只做重扫」那一臂。重扫只发现、入队。
-        let retry_due = crate::data_interface::essential_data::take_due_retry();
+        let parked = increment.idle_panic_parked();
+        let idle_round_open =
+            !increment.is_paused() && increment.is_auto_work_armed() && !parked;
+        let retry_due = increment.take_essential_due_retry();
         if retry_due {
             println!("必备数据库的自动重试到期：补一轮整面重扫（入库失败的重新排队，读不出的再读一次）");
             SCOPE_DIRTY.store(true, Ordering::SeqCst);
         }
         let lap = lap_after_drain(
             idle_round_open,
-            scheduler.node_rows_wait_under_pause(),
-            retry_due
-                || crate::data_interface::initialization_phase::InitializationCoordinator::global()
-                    .rescan_requested(),
+            increment.node_rows_wait_under_pause(),
+            retry_due || increment.rescan_requested(),
         );
         if lap == LapAfterDrain::IdleRound {
-            // 空闲轮同样要隔离：房间收敛与范围刷新重扫都跑在这里，它们 panic
             if let Err(reason) = isolate_panic(idle_round(&mgr, registry)).await {
-                let streak = idle_panic_ledger().record(&reason, &Local::now().to_rfc3339());
+                let streak = increment.record_idle_panic(&reason);
                 let cap = MAX_ATTEMPTS;
                 let msg = if streak >= cap {
                     format!(
@@ -172,7 +174,6 @@ pub(crate) async fn run_batch_worker(mgr: Arc<AiosDBManager>) {
                 eprintln!("{msg}");
             }
         } else if lap == LapAfterDrain::PhaseRescan {
-            // 空闲轮这一圈不跑（暂停着、没上弦、或连撞 panic 停跑），换阶段的那一轮重扫照做：重扫只发现、入队，
             if let Err(reason) = isolate_panic(rescan_for_phase_or_scope(&mgr)).await {
                 let msg = format!("空闲轮不跑时为换阶段做重扫 panic，已隔离，worker 继续: {reason}");
                 log::error!("{msg}");
@@ -180,13 +181,10 @@ pub(crate) async fn run_batch_worker(mgr: Arc<AiosDBManager>) {
             }
         }
         if retry_due {
-            // 到期的那一轮重扫正常报了账的话这一句是空操作；它没报（panic 被隔离了）也不让「正在重试」一直挂着。
-            crate::data_interface::essential_data::retry_lap_done();
+            increment.essential_retry_lap_done();
         }
-        scheduler
-            .wait_for_work(lap_sleep(
-                crate::data_interface::essential_data::retry_wait(),
-            ))
+        increment
+            .wait_for_work(lap_sleep(increment.essential_retry_wait()))
             .await;
     }
 }
@@ -249,26 +247,26 @@ pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 /// 同时在飞 N 个批次——仅限稳态 DESI 暂存窗口（见 [`batch_needs_exclusive_lane`]）；
 /// 同 dbnum 恒串行；独占批次保住 FIFO 位置（轮到它时先排空在飞、再单独跑）。
 pub async fn drain_queue_until_empty(mgr: &Arc<AiosDBManager>) -> usize {
-    // A prior-epoch row cannot be dispatched, but a delayed watcher may have
-    // queued a window that already committed. Do not let it starve model work.
-    let active_epoch =
-        crate::data_interface::initialization_phase::InitializationCoordinator::global()
-            .snapshot()
-            .epoch_id;
-    for row in BatchScheduler::global().snapshot() {
+    let increment = &mgr.increment;
+    let active_epoch = increment.initialization_snapshot().epoch_id;
+    for row in increment.snapshot() {
         if row.state != "queued" || row.epoch_id == 0 || row.epoch_id == active_epoch {
             continue;
         }
         match crate::data_interface::dbnum_state::DbnumState::read(row.dbnum).await {
             Ok(Some(applied)) => {
-                if BatchScheduler::global().retire_covered_window(
-                    TaskRegistry::global(),
-                    &row.task_id,
-                    &applied,
-                ) {
+                let watermark = crate::data_interface::increment_host::AppliedWatermark {
+                    dbnum: applied.dbnum,
+                    initialized: applied.initialized,
+                    owner_project: applied.owner_project,
+                    db_type: applied.db_type,
+                    file_path: applied.file_path,
+                    applied_sesno: applied.applied_sesno,
+                };
+                if increment.retire_covered_window(&row.task_id, &watermark) {
                     println!(
                         "数据窗口已应用，收口迟到队列 task={} dbnum={} applied={}",
-                        row.task_id, row.dbnum, applied.applied_sesno
+                        row.task_id, row.dbnum, watermark.applied_sesno
                     );
                 }
             }
@@ -279,16 +277,11 @@ pub async fn drain_queue_until_empty(mgr: &Arc<AiosDBManager>) -> usize {
             ),
         }
     }
-    // 水位没覆盖、却盖着过期 epoch 的排队行：当场收养进当前 epoch，不等 300 s 的周期重扫
     {
-        let _activation = crate::data_interface::batch_scheduler::epoch_activation_guard();
-        let epoch_id =
-            crate::data_interface::initialization_phase::InitializationCoordinator::global()
-                .snapshot()
-                .epoch_id;
-        crate::data_interface::batch_scheduler::adopt_stale_rows_into("worker", epoch_id);
+        let _activation = increment.epoch_activation_guard();
+        let epoch_id = increment.initialization_snapshot().epoch_id;
+        increment.adopt_stale_rows_into("worker", epoch_id);
     }
-    // 三阶段的第一道门必须放在共享 drain 内：watcher、手动执行、初始化重扫和测试
     if !crate::options::data_incremental() {
         static ANNOUNCED: std::sync::Once = std::sync::Once::new();
         ANNOUNCED.call_once(|| {
@@ -299,24 +292,21 @@ pub async fn drain_queue_until_empty(mgr: &Arc<AiosDBManager>) -> usize {
         });
         return 0;
     }
-    let scheduler = BatchScheduler::global();
     let registry = TaskRegistry::global();
     let slots = crate::options::data_batch_workers();
-    // 每个 future 把自己的车道类别带回。独占任务按规则只会在池空时启动，因而
     let mut in_flight: tokio::task::JoinSet<bool> = tokio::task::JoinSet::new();
     let mut exclusive_in_flight = false;
     let mut ran = 0usize;
     loop {
-        // 出队前不再有「提交后空间收敛」那道门（ADR-017 §9 的留存条款随 ADR-072 D4 退）：
         while !exclusive_in_flight && in_flight.len() < slots {
-            match scheduler.next_dispatch(registry, in_flight.is_empty(), |batch| {
+            match increment.next_dispatch(in_flight.is_empty(), |batch| {
                 batch_needs_exclusive_lane(&batch.db_type, batch.start_sesno)
             }) {
                 DispatchOutcome::Frozen { job, exclusive } => {
                     exclusive_in_flight = exclusive;
                     let mgr = mgr.clone();
                     in_flight.spawn(async move {
-                        run_one_batch_isolated(&mgr, registry, scheduler, job).await;
+                        run_one_batch_isolated(&mgr, registry, job).await;
                         exclusive
                     });
                 }
@@ -350,22 +340,6 @@ pub(crate) fn batch_needs_exclusive_lane(_db_type: &str, _start_sesno: i32) -> b
     true
 }
 
-/// 数据批次失败挂到协调器上的阶段阻断（ADR-094 D1）：肇事者明确，只挡它自己那个库——同一轮清单里
-/// （[`run_one_batch_isolated`]）共用这一条，别在两处各拼一份：拼成 `.with_dbnum(..)` 就是挡整相，
-/// 一个库的批次失败会把协调器拉成 `Blocked`，别的库的数据行要等下一次发现轮（文件事件或周期重扫）
-pub(crate) fn data_batch_failure_blocker(
-    phase: crate::data_interface::initialization_phase::DataPhase,
-    dbnum: u32,
-    project: &str,
-    task_id: &str,
-    message: impl Into<String>,
-) -> crate::data_interface::initialization_phase::PhaseBlocker {
-    crate::data_interface::initialization_phase::PhaseBlocker::new(phase, message)
-        .scoped_to(dbnum)
-        .with_project(project)
-        .with_task(task_id)
-}
-
 /// [`run_one_batch`] 的隔离壳：一个批次 panic 只丢这一个批次。
 /// 没有这层壳，panic 会一路展开出 worker 任务：[`WorkerLiveGuard`] 放倒存活旗，
 /// 一次 panic 就把整条队列永久停在 queued，只能靠人重启进程。
@@ -375,7 +349,6 @@ pub(crate) fn data_batch_failure_blocker(
 pub(crate) async fn run_one_batch_isolated(
     mgr: &Arc<AiosDBManager>,
     registry: &'static TaskRegistry,
-    scheduler: &'static BatchScheduler,
     job: FrozenBatch,
 ) {
     let dbnum = job.dbnum;
@@ -385,8 +358,7 @@ pub(crate) async fn run_one_batch_isolated(
     let epoch_id = job.epoch_id;
     let end_sesno = job.end_sesno;
     let intent = job.intent;
-    let Err(reason) = isolate_panic(run_one_batch(mgr, registry, scheduler, job)).await else {
-        // 正常返回的那条路 `run_one_batch` 自己已经收过口了，别再 finish 一次
+    let Err(reason) = isolate_panic(run_one_batch(mgr, registry, job)).await else {
         return;
     };
 
@@ -395,14 +367,14 @@ pub(crate) async fn run_one_batch_isolated(
     );
     log::error!("{message}");
     eprintln!("{message}");
-    // `reason_ref` 留空：`batch_failure_log::record` 在 `run_one_batch` 的尾巴上，
-    // panic 展开时它没跑到，`logs/batch-failures-*.jsonl` 里没有这个 task。指向
     let blocker = data_batch_failure_blocker(phase, dbnum, &project, &task_id, message.clone());
-    // panic = 数据窗口没收口，与普通 Failed 记同一本连败账（park 判定见
     let (_, park_cause) = capped_booking(DataFailureBooking::Record, intent, None);
-    let streak = note_batch_failure(dbnum, end_sesno, &message, park_cause, phase).await;
-    record_failure_barrier(epoch_id, park_cause, streak, blocker);
-    scheduler.finish(dbnum);
+    let streak = mgr
+        .increment
+        .record_batch_failure(dbnum, end_sesno, &message, park_cause, phase);
+    mgr.increment
+        .record_failure_barrier(epoch_id, park_cause, streak, blocker);
+    mgr.increment.finish(dbnum);
     registry.finish(
         &task_id,
         TaskState::Failed,
@@ -477,7 +449,6 @@ pub(crate) async fn delay_before_registry_finish(dbnum: u32, end_sesno: i32) {
 pub(crate) async fn run_one_batch(
     mgr: &Arc<AiosDBManager>,
     registry: &'static TaskRegistry,
-    scheduler: &'static BatchScheduler,
     job: FrozenBatch,
 ) {
     let task_id = job.task_id.clone();
@@ -533,13 +504,13 @@ pub(crate) async fn run_one_batch(
                 Ok(mut cand) => {
                     // A recovery Task is pinned to the applied/model gap observed when it
                     // was queued. A later SAVEWORK becomes (or merges into) an ApplyWindow;
-                    if job.intent == crate::data_interface::batch_queue::BatchIntent::ModelOnly {
+                    if job.intent == BatchIntent::ModelOnly {
                         cand.file_latest_sesno = job.end_sesno;
                     }
                     if let Some(frozen) = cand.frozen.as_ref() {
                         match frozen.commit_token_json() {
                             Ok(token) => {
-                                scheduler.record_frozen_source(job.dbnum, true, token.clone());
+                                mgr.increment.record_frozen_source(job.dbnum, true, token.clone());
                                 let _ = ACTIVE_DATA_TASK.try_with(|context| {
                                     *context
                                         .frozen_source_token
@@ -589,22 +560,19 @@ pub(crate) async fn run_one_batch(
                         cand.file_latest_sesno,
                         cand.path.display(),
                     );
-                    scheduler.record_frozen_end(
-                        registry,
+                    mgr.increment.record_frozen_end(
                         job.dbnum,
                         cand.file_latest_sesno,
                         end_sesno_time,
                     );
-                    // 模型 / 房间产物只有**设计库**才有（`E3dModelService::from_frozen_sources`
-                    // 的 pin 只有 MDB 里的 DESI/CATA 文件）。这一版攒下的副作用（房间清边）记在
                     if job.db_type.eq_ignore_ascii_case("DESI") {
                         crate::data_interface::task_effects::open(
                             job.dbnum,
                             cand.file_latest_sesno,
                         );
                     }
-                    crate::data_interface::debug_scope::trace(
-                        crate::data_interface::debug_scope::TracePoint::Freeze,
+                    mgr.increment.debug_trace(
+                        TracePoint::Freeze,
                         job.dbnum,
                         || {
                             serde_json::json!({
@@ -619,9 +587,7 @@ pub(crate) async fn run_one_batch(
                         },
                     );
                     beat();
-                    set_active_task_stage(if job.intent
-                        == crate::data_interface::batch_queue::BatchIntent::ModelOnly
-                    {
+                    set_active_task_stage(if job.intent == BatchIntent::ModelOnly {
                         "model_plan"
                     } else {
                         "data_parse"
@@ -639,14 +605,13 @@ pub(crate) async fn run_one_batch(
                 }
                 Err(error) => {
                     let replacement = schedule_frozen_source_replacement(
-                        registry,
-                        scheduler,
+                        &mgr.increment,
                         &job,
                         &error,
                     )
                     .await;
-                    crate::data_interface::debug_scope::trace(
-                        crate::data_interface::debug_scope::TracePoint::Freeze,
+                    mgr.increment.debug_trace(
+                        TracePoint::Freeze,
                         job.dbnum,
                         || {
                             serde_json::json!({
@@ -703,7 +668,10 @@ pub(crate) async fn run_one_batch(
     // 整库重排的次数上限（[`capped_booking`]）：败在还会重试的根上本来不停跑，但从没盖过模型水位的库每次重试都是
     let whole_library_run = (booking == DataFailureBooking::Untouched
         && whole_library_model_only(&job))
-    .then(|| note_whole_library_failure(job.dbnum, observed_end_sesno, &last_failure));
+    .then(|| {
+        mgr.increment
+            .note_whole_library_failure(job.dbnum, observed_end_sesno, &last_failure)
+    });
     let (booking, park_cause) = capped_booking(booking, job.intent, whole_library_run.as_ref());
     match booking {
         DataFailureBooking::Record => {
@@ -713,7 +681,6 @@ pub(crate) async fn run_one_batch(
                 }
                 _ => last_failure,
             };
-            // `reason_ref` 指向本函数尾巴上那条 `batch_failure` 记录——两者同一个
             let blocker = data_batch_failure_blocker(
                 job.phase,
                 job.dbnum,
@@ -722,15 +689,15 @@ pub(crate) async fn run_one_batch(
                 message.clone(),
             )
             .with_failure_record(task_id.clone());
-            let streak = note_batch_failure(
+            let streak = mgr.increment.record_batch_failure(
                 job.dbnum,
                 observed_end_sesno,
                 &message,
                 park_cause,
                 job.phase,
-            )
-            .await;
-            record_failure_barrier(job.epoch_id, park_cause, streak, blocker);
+            );
+            mgr.increment
+                .record_failure_barrier(job.epoch_id, park_cause, streak, blocker);
             failure_streak = Some(streak);
         }
         DataFailureBooking::Untouched => {
@@ -764,13 +731,12 @@ pub(crate) async fn run_one_batch(
             }
         }
         DataFailureBooking::Clear => {
-            // 数据窗口收口了（Applied / UpToDate / 模型侧才有失败的 Partial）：
-            batch_failure_ledger().clear(job.dbnum);
-            // 必备数据的账（ADR-110）：这个库应用到了哪个会话。不在账上的库（设计库）是空操作。
-            crate::data_interface::essential_data::note_applied(job.dbnum, observed_end_sesno);
+            mgr.increment.reset_batch_failure(job.dbnum);
+            mgr.increment
+                .note_essential_applied(job.dbnum, observed_end_sesno);
         }
     }
-    if job.intent == crate::data_interface::batch_queue::BatchIntent::ApplyWindow
+    if job.intent == BatchIntent::ApplyWindow
         && result
             .batch
             .as_ref()
@@ -778,18 +744,17 @@ pub(crate) async fn run_one_batch(
         && job.start_sesno > 0
         && observed_end_sesno >= job.start_sesno
     {
-        note_completed_apply_window(
+        mgr.increment.note_completed_apply_window(
             job.dbnum,
             job.start_sesno.saturating_sub(1),
             observed_end_sesno,
         );
-    } else if job.intent == crate::data_interface::batch_queue::BatchIntent::Reinitialize {
-        clear_completed_apply_window(job.dbnum);
+    } else if job.intent == BatchIntent::Reinitialize {
+        mgr.increment.clear_completed_apply_window(job.dbnum);
     }
     let result_json = serde_json::to_value(&result).unwrap_or_default();
-    // 测试钩（只在设了 `AIOS_TEST_DELAY_BEFORE_REGISTRY_FINISH` 时生效）：收尾那一笔已落、注册表仍 Running 的窗口
     delay_before_registry_finish(job.dbnum, job.end_sesno).await;
-    scheduler.finish(job.dbnum);
+    mgr.increment.finish(job.dbnum);
     registry.finish(&task_id, state, result_json.clone());
     beat();
     crate::events::publish(
@@ -934,12 +899,12 @@ impl TaskEnv<'static> {
 }
 
 /// 本次任务写在写入标记上的 `(intent, S)`（ADR-072 §4.1）。
-/// - `ApplyWindow`：入队时的水位，即闭区间左端 − 1（[`DataBatch::start_sesno`](crate::data_interface::batch_queue::DataBatch::start_sesno)
+/// - `ApplyWindow`：入队时的水位，即闭区间左端 − 1（[`DataBatch::start_sesno`](crate::data_interface::increment_host::DataBatch::start_sesno)
 /// - `Reinitialize`：0——整库重建没有「S 版本」可退，回退就是整库清空。
 pub(crate) fn write_marker_window(
     job: &FrozenBatch,
 ) -> (crate::data_interface::write_state::WriteIntent, i32) {
-    use crate::data_interface::batch_queue::BatchIntent;
+    use crate::data_interface::increment_host::BatchIntent;
     use crate::data_interface::write_state::WriteIntent;
     match job.intent {
         BatchIntent::Reinitialize => (WriteIntent::Reinitialize, 0),

@@ -970,6 +970,7 @@ impl IncrementPipeline {
         precollected: (RangeInclusive<i32>, CollectedWindow),
         model_floor: Option<i32>,
         precomputed_base_sesno: Option<u32>,
+        watch_policy: &aios_increment::WatchPolicy,
     ) -> IncrResult {
         let mut result = IncrResult::default();
         let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
@@ -988,6 +989,7 @@ impl IncrementPipeline {
                 Some(precollected),
                 model_floor,
                 precomputed_base_sesno,
+                watch_policy,
             )
             .await;
         result.warnings.extend(warnings);
@@ -1028,6 +1030,7 @@ impl IncrementPipeline {
 
             let handed_in = precollected.shift_remove(&path);
 
+            let unrestricted = aios_increment::WatchPolicy::unrestricted();
             let (outcome, warnings) = self
                 .apply_one(
                     env,
@@ -1038,6 +1041,7 @@ impl IncrementPipeline {
                     handed_in,
                     model_floor,
                     None,
+                    &unrestricted,
                 )
                 .await;
             result.warnings.extend(warnings);
@@ -1066,6 +1070,7 @@ impl IncrementPipeline {
         precollected: Option<(RangeInclusive<i32>, CollectedWindow)>,
         model_floor: Option<i32>,
         precomputed_base_sesno: Option<u32>,
+        watch_policy: &aios_increment::WatchPolicy,
     ) -> (anyhow::Result<IncrFileSuccess>, Vec<String>) {
         let mut warnings = Vec::new();
         let outcome = async {
@@ -1168,7 +1173,7 @@ impl IncrementPipeline {
                 let rows = StageTimings::measure(
                     &mut timings.cata_dependency,
                     crate::data_interface::cata_dependency::resolve_dependency_rows_on(
-                        env.db, env.db_option, &project, dbnum, &seeds,
+                        env.db, env.db_option, &project, dbnum, &seeds, watch_policy,
                     ),
                 )
                 .await?;
@@ -1255,6 +1260,7 @@ impl IncrementPipeline {
                 env.db_option,
                 u64::from(target_sesno),
                 &artifact,
+                watch_policy,
             ),
         )
         .await

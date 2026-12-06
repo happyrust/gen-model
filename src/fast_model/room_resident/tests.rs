@@ -780,7 +780,7 @@ fn the_task_start_refresh_precedes_every_calculator_freeze_and_stays_cheap() {
     let worker = concat!(
         include_str!("../../data_interface/batch_worker/task_context.rs"),
         "\n",
-        include_str!("../../data_interface/batch_worker/failure_ledger.rs"),
+        include_str!("../../../crates/aios-increment/src/failure.rs"),
         "\n",
         include_str!("../../data_interface/batch_worker/runner.rs"),
         "\n",

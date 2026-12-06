@@ -71,7 +71,9 @@ pub async fn model_delete_subtree(
         .filter(|route| !route.is_database())
         .map(|route| route.dbnum);
     if let Some(dbnum) = memory_only_dbnum
-        && let Some(task) = aios_database::data_interface::task_registry::TaskRegistry::global()
+        && let Some(task) = state
+            .increment
+            .tasks()
             .active_dbnum_model_ensure(dbnum)
     {
         return Err(ApiError::conflict(format!(
@@ -268,7 +270,9 @@ pub async fn model_generate(
     // `align_room_reference_before_generate` 对齐，换代时同样立刻扫房间债。
     require_room_resident_ready()?;
     if let Some(dbnum) = memory_only_dbnum
-        && let Some(task) = aios_database::data_interface::task_registry::TaskRegistry::global()
+        && let Some(task) = state
+            .increment
+            .tasks()
             .active_dbnum_model_ensure(dbnum)
     {
         return Err(ApiError::conflict(format!(
@@ -602,7 +606,9 @@ pub(crate) async fn generate_group_scope(
             .await
             .map_err(ApiError::from_domain)?;
         if !route.is_database()
-            && let Some(task) = aios_database::data_interface::task_registry::TaskRegistry::global()
+            && let Some(task) = state
+                .increment
+                .tasks()
                 .active_dbnum_model_ensure(dbnum)
         {
             return Err(ApiError::conflict(format!(
@@ -675,7 +681,7 @@ pub(crate) async fn generate_group_scope(
                     "分组按需生成一批失败 group={requested} dbnum={}: {summary}",
                     route.dbnum
                 );
-                let retryable = root_failure_is_retryable(&error);
+                let retryable = root_failure_is_retryable(&state.increment, &error);
                 failed_roots.extend(batch_roots.iter().map(|root| ScopeRootFailure {
                     generation_root: root.root.to_pdms_str(),
                     error: summary.clone(),
@@ -885,9 +891,9 @@ pub async fn dbnum_model_rebuild(
         .await
         .map_err(ApiError::from_domain)?;
     let body = if route.is_database() {
-        if !aios_database::data_interface::watch_scope::admits(dbnum) {
+        if !state.increment.watch_admits(dbnum) {
             return Err(ApiError::bad_request(
-                aios_database::data_interface::watch_scope::excluded_reason(dbnum),
+                state.increment.watch_excluded_reason(dbnum),
             ));
         }
         require_no_room_reinit_in_progress()?;
@@ -1068,7 +1074,7 @@ pub async fn storage_version_upgrade(
     let scope: Vec<u32> = declared
         .iter()
         .copied()
-        .filter(|dbnum| aios_database::data_interface::watch_scope::admits(*dbnum))
+        .filter(|dbnum| state.increment.watch_admits(*dbnum))
         .collect();
     if scope.is_empty() {
         return Err(ApiError::bad_request(
@@ -1107,7 +1113,7 @@ pub async fn storage_version_upgrade(
         }
     })?;
     // 与 `/update/execute`、逐库 reinitialize 同一条纪律：显式触发要放行本进程的持久积压。
-    aios_database::data_interface::batch_scheduler::BatchScheduler::global().arm_auto_work();
+    state.increment.arm_auto_work();
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({

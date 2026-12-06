@@ -298,7 +298,7 @@ fn room_initialization_and_the_full_rebuild_never_consult_the_watch_scope() {
     assert!(full_init.contains("startup_full_init_targets("), "首次整库初始化的目标集合走那个纯函数（∪，不看限定域）: {full_init}");
     assert!(!full_init.contains("watch_scope"), "首次整库初始化不得被限定域过滤: {full_init}");
     let incremental = startup.split_once("StartupRoomCheckPlan::NeedsIncrementalCheck {").expect("incremental arm exists").1;
-    assert!(incremental.contains("watch_scope::admits(dbnum)"), "增量监测的范围仍是限定域（这一条保留）: {incremental}");
+    assert!(incremental.contains("watch_admits(dbnum)"), "增量监测的范围仍是限定域（这一条保留）: {incremental}");
     assert!(
         incremental.contains("unchecked.insert(dbnum)") && incremental.contains("&unchecked,"),
         "被限定域跳过、这一轮没看的库要进留白集合，并随记录构造交下去: {incremental}"
@@ -797,12 +797,12 @@ fn room_rebuild_regression_rebuild_wires_initialization_coordinator_and_anchor_s
         .unwrap_or(rebuild.len());
     let body = &rebuild[..end];
     assert!(
-        body.contains("initialization.fail_startup_rooms(\"blocked\""),
-        "重建失败必须回写 InitializationCoordinator 的 blocked 状态: {body}"
+        body.contains("increment.fail_startup_rooms(\"blocked\""),
+        "重建失败必须回写 IncrementHost 启动房间状态为 blocked: {body}"
     );
     let clear = body.find("clear_room_rebuild_edges_on(").expect("清边存在");
     let sync = body.find("sync_room_anchors_reporting(&outcome.model)").expect("清边后必须回填房间面板锚点，且要拿得到成败（进回执）");
-    let settle = body.find("initialization.settle_startup_rooms()").expect("重建成功必须 settle_startup_rooms 解开 model_ready 门");
+    let settle = body.find("increment.settle_startup_rooms()").expect("重建成功必须 settle_startup_rooms 解开 model_ready 门");
     assert!(clear < sync && sync < settle, "{body}");
 }
 
@@ -890,7 +890,7 @@ fn room_reinit_every_failure_branch_lands_in_the_receipt() {
     for sink in [
         "receipt.note_generate_failed(",
         "resident::record_startup_init(Err(&error)).await;",
-        "initialization.fail_startup_rooms(",
+        "increment.fail_startup_rooms(",
     ] {
         assert!(
             body.find(sink).is_some_and(|at| at > reworded),
@@ -918,7 +918,7 @@ fn room_reinit_entry_hands_the_ticket_and_the_receipt_to_the_background_run() {
     let gate = entry.find("let Some(ticket) = resident::try_begin_rebuild() else {").expect("占门：占不到就 409");
     let opened = entry
         .find("reinit::ReinitRun::open(reinit::TRIGGER_ROOMS_REBUILD, reinit::ReinitStage::Clear)").expect("占到门就开回执，起步阶段是清理");
-    let spawned = entry.find("tokio::spawn(run_rooms_rebuild(ticket, receipt));").expect("凭据与回执一起交给后台任务");
+    let spawned = entry.find("tokio::spawn(run_rooms_rebuild(").expect("凭据与回执一起交给后台任务");
     assert!(gate < opened && opened < spawned, "{entry}");
     assert!(
         entry.contains(r#""phase": "clear""#),
@@ -1012,7 +1012,7 @@ fn whole_library_model_entries_refuse_while_a_room_reinit_is_running() {
 
     // 整库重算：两臂各一道。database 臂在范围判定之后、入队之前；memory 臂在建任务之前。
     let rebuild = function_body(source, "pub async fn dbnum_model_rebuild(");
-    let scope = rebuild.find("watch_scope::admits(dbnum)").expect("database 臂先判范围");
+    let scope = rebuild.find("watch_admits(dbnum)").expect("database 臂先判范围");
     let durable = rebuild.find("model_rebuild::start(").expect("database 臂把根投进模型协调器");
     let memory = rebuild.find("model_dbnum_ensure::start_forced(").expect("memory 臂建整库即时任务");
     let doors: Vec<usize> = rebuild.match_indices(DOOR).map(|(at, _)| at).collect();

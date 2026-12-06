@@ -429,7 +429,10 @@ mod process_instance_lock_tests {
 /// [`prepare_room_resident_at_startup`] 判；
 /// `startup_data_ready` / 上弦位 / `startup_autorun` / `model_incremental` 一道都不看：
 /// 房间模型是参照系，不是增量的一部分。建不起来打印原因、记 `resident_blocked`，不拦启动
-async fn initialize_resident_rooms_at_startup(db_option: &DbOption) {
+async fn initialize_resident_rooms_at_startup(
+    db_option: &DbOption,
+    increment: &crate::data_interface::increment_host::IncrementHost,
+) {
     use crate::fast_model::room_resident;
     use crate::fast_model::room_topology::RoomHierarchy;
 
@@ -461,30 +464,34 @@ async fn initialize_resident_rooms_at_startup(db_option: &DbOption) {
     room_resident::record_startup_init(result.as_ref()).await;
     if let Ok(outcome) = &result {
         crate::fast_model::room_anchor_sync::sync_room_anchors_best_effort(&outcome.model).await;
-        crate::data_interface::room_recompute::check_and_init_rooms_at_startup(outcome).await;
+        crate::data_interface::room_recompute::check_and_init_rooms_at_startup(
+            outcome,
+            increment,
+        )
+        .await;
     }
 }
 
 /// 启动房间常驻模型准备与初始化门收口（`run_cli` 与 `run_read_through_core` 共用）。
 async fn prepare_and_settle_startup_rooms(
     db_option: &DbOption,
-    initialization: &crate::data_interface::initialization_phase::InitializationCoordinator,
+    increment: &Arc<crate::data_interface::increment_host::IncrementHost>,
     rooms_required: bool,
 ) -> bool {
-    prepare_room_resident_at_startup(db_option).await;
+    prepare_room_resident_at_startup(db_option, increment).await;
     if !rooms_required {
         return true;
     }
     match crate::fast_model::room_resident::current_for_calculation() {
         Ok(_) => {
-            initialization.settle_startup_rooms();
+            increment.settle_startup_rooms();
             true
         }
         Err(error) => {
             let reason = crate::fast_model::room_resident::last_failure()
                 .map(|failure| failure.reason)
                 .unwrap_or_else(|| error.to_string());
-            initialization.fail_startup_rooms("blocked", reason);
+            increment.fail_startup_rooms("blocked", reason);
             false
         }
     }
@@ -492,7 +499,10 @@ async fn prepare_and_settle_startup_rooms(
 
 /// Shared room-capability preparation for ingest and read-through. Callers have
 /// already resolved the MDB skeleton and connected the process-local model store.
-async fn prepare_room_resident_at_startup(db_option: &DbOption) {
+async fn prepare_room_resident_at_startup(
+    db_option: &DbOption,
+    increment: &Arc<crate::data_interface::increment_host::IncrementHost>,
+) {
     use crate::fast_model::room_resident;
 
     // `room_resident_model`（ADR-073）与 `AIOS_SPATIAL_COMPUTE` 均已退役：空间计算恒开，
@@ -516,7 +526,8 @@ async fn prepare_room_resident_at_startup(db_option: &DbOption) {
         ),
         Err(error) => eprintln!("空间树启动加载失败（{error:#}），房间 resident 保持 blocked"),
     }
-    crate::fast_model::spatial_state::spawn_spatial_revalidator();
+    let wake_host = Arc::clone(increment);
+    crate::fast_model::spatial_state::spawn_spatial_revalidator(Arc::new(move || wake_host.wake()));
 
     // 本站点关了房间（`DbOption.toml` 的 `room_enabled = false`）：空间树照装，常驻房间模型不建。
     // 记成 `disabled`（是站点自己关的），不是没编特性时的 `unsupported`。
@@ -528,7 +539,7 @@ async fn prepare_room_resident_at_startup(db_option: &DbOption) {
     // 房间归属不再是开关（2026-10-23）：过了上面两道「算不算得了」的门就一律建常驻房间模型。
     room_resident::mark_loading("source-snapshot");
     let step_started = Instant::now();
-    initialize_resident_rooms_at_startup(db_option).await;
+    initialize_resident_rooms_at_startup(db_option, increment).await;
     let rss = crate::data_interface::model_concurrency::process_rss_bytes()
         .map(|bytes| format!("，RSS {:.0} MB", bytes as f64 / (1024.0 * 1024.0)))
         .unwrap_or_default();
@@ -586,6 +597,10 @@ pub fn init_host_bridges() {
     crate::mbd::ensure_host_configs();
     crate::fast_model::rule_check::ensure_host_registered();
     crate::rvm_check::ensure_host_registered();
+    crate::data_interface::dbnum_state::register_in_flight_probe(|dbnum| {
+        crate::data_interface::task_registry::TaskRegistry::global()
+            .has_running_data_batch_for(dbnum)
+    });
 }
 
 pub mod options;
@@ -872,12 +887,20 @@ fn print_route_directory_banner(
 }
 
 pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
-    run_cli_with_http_hook(db_option, None).await
+    let increment = Arc::new(
+        crate::data_interface::increment_host::IncrementHost::from_runtime(
+            &Default::default(),
+            crate::sul_db_link::LinkHandle::process(),
+            crate::data_interface::task_registry::TaskRegistry::global(),
+        ),
+    );
+    run_cli_with_http_hook(db_option, None, increment).await
 }
 
 async fn run_cli_with_http_hook(
     db_option: DbOption,
     http_hook: Option<Arc<dyn crate::http_hook::HttpServerHook>>,
+    increment: Arc<crate::data_interface::increment_host::IncrementHost>,
 ) -> anyhow::Result<()> {
     let startup_started = mark_process_start();
     // Must precede logging, schema repair, watcher startup and every model/
@@ -916,7 +939,7 @@ async fn run_cli_with_http_hook(
     crate::runtime_lag::spawn_sampler();
     // 监听限定域（`watch_dbnums` / `--watch-dbnum`）：配置里的那份能躺一个月，
     // 所以它必须在启动时就自报家门，而不是等人从「怎么只有一个库在动」倒推。
-    if let Some(notice) = crate::data_interface::watch_scope::mode_notice() {
+    if let Some(notice) = increment.watch_mode_notice() {
         eprintln!("*** {notice} ***");
     }
     // 模型增量类型限定（`model_incremental_types` / `AIOS_MODEL_INCREMENTAL_TYPES`）：
@@ -958,8 +981,10 @@ async fn run_cli_with_http_hook(
     crate::data_interface::increment_pipeline::selfcheck_surreal_functions().await?;
     startup_step_done("surql-selfcheck", stage, "");
     let stage = startup_step_begin("increment-state", "检查增量状态表（dbnum 水位存储兼容）");
+    let protected: Vec<u32> = increment.running_data_dbnums().into_iter().collect();
     let migrated =
-        crate::data_interface::dbnum_state::DbnumState::ensure_increment_state_storage().await?;
+        crate::data_interface::dbnum_state::DbnumState::ensure_increment_state_storage(&protected)
+            .await?;
     startup_step_done("increment-state", stage, &format!("migrated={migrated}"));
     // 数据窗口的结构行由 dbnum 任务自己同步落库（ADR-071 D1 / D11）：这里没有本地 journal 要对账、
     // 没有绑定要刷新、也没有 backup lane 要起。进程内镜像的水化在下面的统一水化段（D7 / S6）。
@@ -989,7 +1014,10 @@ async fn run_cli_with_http_hook(
         "watermark-seed",
         "模型/房间水位兼容播种（数据水位兜底两枚水位）",
     );
-    match crate::data_interface::dbnum_state::DbnumState::seed_legacy_model_watermarks().await {
+    let protected: Vec<u32> = increment.running_data_dbnums().into_iter().collect();
+    match crate::data_interface::dbnum_state::DbnumState::seed_legacy_model_watermarks(&protected)
+        .await
+    {
         Ok(seeds) => {
             for line in
                 crate::data_interface::dbnum_state::legacy_model_watermark_seed_lines(&seeds)
@@ -1006,8 +1034,10 @@ async fn run_cli_with_http_hook(
         "写入标记回退：崩溃在写库中途的库退回 S 并排重跑",
     );
     let rollbacks =
-        crate::data_interface::startup_reconcile::schedule_unfinished_writes_for_reinitialize()
-            .await;
+        crate::data_interface::startup_reconcile::schedule_unfinished_writes_for_reinitialize(
+            &increment,
+        )
+        .await;
     if !rollbacks.is_empty() {
         for line in &rollbacks {
             println!("{line}");
@@ -1026,10 +1056,10 @@ async fn run_cli_with_http_hook(
         crate::data_interface::dbnum_state::DbnumState::hydrate_watermark_mirror().await?;
     // 上一次运行登记过的必备数据库告诉「必备数据」那本账（ADR-110）：重扫遇到连文件头都读不出的文件时按路径认它们——
     // 读不出头就不知道库号和类型，不认的话这个库会被当成无关文件跳过，启动照样报必备数据已入库。
-    crate::data_interface::essential_data::seed_known(hydrated_states.iter().map(|state| {
+    increment.seed_essential_known(hydrated_states.iter().map(|state| {
         (
             state.file_path.clone(),
-            crate::data_interface::essential_data::KnownLibrary {
+            crate::data_interface::increment_host::KnownLibrary {
                 dbnum: state.dbnum,
                 db_type: state.db_type.clone(),
                 file: state.file_name.clone(),
@@ -1051,7 +1081,7 @@ async fn run_cli_with_http_hook(
     startup_step_done("retired-tables", stage, "");
     // 存量行平表副本清扫（P4 写时物化；幂等——pre-P4 库首轮付清，之后空转即返回。
     let stage = startup_step_begin("inst-flat-sweep", "inst_relate 平表副本清扫（幂等）");
-    if let Err(e) = crate::fast_model::pdms_inst::sweep_inst_relate_flat().await {
+    if let Err(e) = crate::fast_model::pdms_inst::sweep_inst_relate_flat(&increment).await {
         eprintln!("inst_relate 平表副本清扫失败（下次启动重试）: {}", e);
     }
     startup_step_done("inst-flat-sweep", stage, "");
@@ -1063,7 +1093,7 @@ async fn run_cli_with_http_hook(
         "布尔平表老格式再现探针（迁移标记后仍有不符行才报）",
     );
     if let Err(e) =
-        crate::fast_model::pdms_inst::probe_booled_flat_regression_after_migration().await
+        crate::fast_model::pdms_inst::probe_booled_flat_regression_after_migration(&increment).await
     {
         eprintln!("布尔平表老格式再现探针失败（下次启动再探）: {}", e);
     }
@@ -1105,7 +1135,7 @@ async fn run_cli_with_http_hook(
         "db-manager",
         "初始化 AiosDBManager 并解析 MDB 成员名单（搜索根发现 + SYS 声明 + 逐库绑定）",
     );
-    let mut manager = AiosDBManager::init_form_config().await?;
+    let mut manager = AiosDBManager::init_form_config_with_increment(increment.clone()).await?;
     // 本 MDB 声明了哪些库，在这里解一次并登记。位置是有讲究的：它读的是 SYS 库
     // 但配置的项目目录里没有它」——`init_mdb` 内部逐条 warn。
     if let Err(error) = manager
@@ -1141,40 +1171,30 @@ async fn run_cli_with_http_hook(
     }
     startup_step_done("route-directory", stage, "");
     let mgr = Arc::new(manager);
-    /// 创建db manager
-    let scheduler = crate::data_interface::batch_scheduler::BatchScheduler::global();
-    let initialization =
-        crate::data_interface::initialization_phase::InitializationCoordinator::global();
-    // `gen_model` / `gen_mesh` are model-stage capability switches, not a
-    // has already compared file_latest_sesno with applied_sesno and queued only
-    // first-load/reinit/increment windows; let those batches create the exact
-    initialization.configure_model_bootstrap(false);
-    // 清单就绪会自动打开模型门，worker 第一圈空闲轮随即可能宣告 model_ready。
-    initialization.begin_startup_reconcile();
+    let increment = mgr.increment.clone();
+    increment.configure_model_bootstrap(false);
+    increment.begin_startup_reconcile();
     println!(
         "启动模型策略：gen_model={} gen_mesh={} 仅控制增量模型阶段；按文件会话号与 applied_sesno 比对结果执行，不启动整库全量生成",
         db_option.gen_model, db_option.gen_mesh
     );
-    // 必备数据入库是启动的必做一步（ADR-110）。账开在 Web 服务应答之前：/health 从第一次应答起说的就是
     if crate::options::data_face().is_read_through() {
-        initialization.mark_data_ready_without_manifest();
-        crate::data_interface::essential_data::mark_not_applicable(
-            "读透形态不入库，必备数据直接读库文件",
-        );
+        increment.mark_data_ready_without_manifest();
+        increment.mark_essential_not_applicable("读透形态不入库，必备数据直接读库文件");
     } else {
-        crate::data_interface::essential_data::begin_startup();
+        increment.begin_essential_startup();
     }
     let stage = startup_step_begin(
         "pause-restore",
         "恢复队列暂停标志（重启前暂停则只入队不消费）",
     );
-    match scheduler.restore_persisted_pause().await {
+    match increment.restore_persisted_pause().await {
         Ok(true) => println!("队列处于暂停状态（重启前设置），启动重扫只入队不消费"),
         Ok(false) => {}
         Err(error) => println!("启动时恢复队列暂停标志失败（worker 启动前会重试）: {error:#}"),
     }
     startup_step_done("pause-restore", stage, "");
-    if !scheduler.is_auto_work_armed() {
+    if !increment.is_auto_work_armed() {
         println!(
             "startup_autorun=false 且未声明 watch_dbnums：本次启动不执行任何增量与\
              全量房间重建；重扫照常发现并入队，但排出来的行挂起，等各自的 dbnum \
@@ -1194,10 +1214,10 @@ async fn run_cli_with_http_hook(
 
     let rooms_required = crate::options::room_membership();
     if rooms_required {
-        initialization.begin_startup_rooms();
+        increment.begin_startup_rooms();
         crate::fast_model::room_resident::mark_loading("startup-pending");
         if !crate::options::data_face().is_read_through() {
-            initialization.begin_room_resident_gate();
+            increment.begin_room_resident_gate();
         }
     }
 
@@ -1244,7 +1264,7 @@ async fn run_cli_with_http_hook(
     }
 
     let startup_data_ready =
-        crate::options::data_face().is_read_through() || scheduler.is_auto_work_armed();
+        crate::options::data_face().is_read_through() || increment.is_auto_work_armed();
     let stage = startup_step_begin("batch-worker", "起批次 worker（队列唯一消费者）");
     crate::data_interface::batch_worker::ensure_batch_worker(mgr.clone());
     startup_step_done("batch-worker", stage, "");
@@ -1280,7 +1300,7 @@ async fn run_cli_with_http_hook(
         "essential-data",
         "等必备数据库（SYST 等）入到文件的最新会话（先于房间初始化执行；不看增量同步开关与 startup_autorun）",
     );
-    let essential_outcome = wait_for_essential_data().await;
+    let essential_outcome = wait_for_essential_data(&increment).await;
     startup_step_done(
         "essential-data",
         stage,
@@ -1293,9 +1313,9 @@ async fn run_cli_with_http_hook(
         "按房间配置装载空间树并预建常驻房间参照模型",
     );
     let _room_bootstrap_ready =
-        prepare_and_settle_startup_rooms(&db_option, initialization, rooms_required).await;
-    initialization.release_room_resident_gate();
-    scheduler.notify_worker();
+        prepare_and_settle_startup_rooms(&db_option, &increment, rooms_required).await;
+    increment.release_room_resident_gate();
+    increment.wake();
     startup_step_done("spatial-room", stage, "");
 
     // 第三阶段：若启用了房间且为持久落库模式，则将含房设计库（pe、全量属性与三维模型）完整保存到数据库。
@@ -1345,7 +1365,7 @@ async fn run_cli_with_http_hook(
         "model-coverage",
         "模型凭证复核：水位 vs 文件最新会话号，只补缺失工作",
     );
-    crate::data_interface::startup_reconcile::reconcile_model_coverage_at_startup().await;
+    crate::data_interface::startup_reconcile::reconcile_model_coverage_at_startup(&increment).await;
     startup_step_done("model-coverage", stage, "");
     // 数据等待的退出口（09-04 审核 #10）：判据是「受阻」不是「久」——Design 基线在大项目上
     // 合法地跑几小时，按时长降级会误伤；只有 `blockers` 非空**且**队列里没有任何批次在
@@ -1363,7 +1383,7 @@ async fn run_cli_with_http_hook(
         let mut last_wait_emitted_secs = 0u64;
         loop {
             if tokio::time::timeout(std::time::Duration::from_secs(60), async {
-                initialization.wait_for_data_ready().await;
+                increment.wait_for_data_ready().await;
             })
             .await
             .is_ok()
@@ -1371,8 +1391,8 @@ async fn run_cli_with_http_hook(
                 break;
             }
             waited_secs += 60;
-            let snapshot = initialization.snapshot();
-            let batch_in_flight = scheduler
+            let snapshot = increment.initialization_snapshot();
+            let batch_in_flight = increment
                 .snapshot()
                 .iter()
                 .any(|row| matches!(row.state, "queued" | "running"));
@@ -1392,7 +1412,7 @@ async fn run_cli_with_http_hook(
                      跳过模型收敛等待与启动房间重建，进入增量监听——修好阻断的库后重扫自会接上，\
                      /health.initialization 仍报 blocked"
                 );
-                initialization.mark_startup_data_wait_degraded(reason.clone());
+                increment.mark_startup_data_wait_degraded(reason.clone());
                 data_wait_degraded = Some(reason);
                 break;
             }
@@ -1459,17 +1479,17 @@ async fn run_cli_with_http_hook(
     // 2026-09-04（S5-2）之前这里有一条 direct 专用分支：复核落地后立刻 `mark_model_ready()`
     // direct 从此与 db 形态走同一条等待：门随清单开，收敛由 worker 空闲轮宣告。
     if let Some(reason) = data_wait_degraded.as_deref() {
-        scheduler.wake();
+        increment.wake();
         println!("数据初始化受阻（{reason}）：不等模型收敛，积压由 worker 后台消化");
         startup_step_skip("model-converge", &format!("data_wait_degraded: {reason}"));
     } else if startup_data_ready {
-        if !initialization.open_model_phase() {
+        if !increment.open_model_phase() {
             println!(
                 "模型门未能立即打开（重扫刚发现新会话，数据阶段回到未就绪）：\
                  照常等待模型收敛，门由清单就绪后自动打开"
             );
         }
-        scheduler.wake();
+        increment.wake();
         if !crate::options::model_incremental() {
             // worker 空闲轮的模型消费与 mark_model_ready 都挂在
             println!(
@@ -1487,7 +1507,7 @@ async fn run_cli_with_http_hook(
             loop {
                 if tokio::time::timeout(
                     std::time::Duration::from_secs(60),
-                    initialization.wait_for_model_ready(),
+                    increment.wait_for_model_ready(),
                 )
                 .await
                 .is_ok()
@@ -1495,9 +1515,8 @@ async fn run_cli_with_http_hook(
                     break;
                 }
                 waited_secs += 60;
-                let registry = crate::data_interface::task_registry::TaskRegistry::global();
-                let running = registry.running_data_batch_dbnums();
-                let queued = scheduler
+                let running = increment.running_data_dbnums();
+                let queued = increment
                     .snapshot()
                     .iter()
                     .filter(|row| row.state == "queued")
@@ -1529,7 +1548,7 @@ async fn run_cli_with_http_hook(
     // 项目级启动房间重建与数据库几何查询路径已经退役。常驻房间参照在 watcher
     // 之前由 E3D 文件预建；每个已完成模型的 dbnum 由自己的 Task（或三水位恢复）
     println!("房间计算采用逐 dbnum 实时内存模式；启动项目全算与数据库计算输入已停用");
-    scheduler.wake();
+    increment.wake();
 
     // `run_app` has already connected the process-global `SUL_DB`.  Calling
     // `AiosDBMgr::init_from_db_option()` here tries to connect that same
@@ -1562,6 +1581,7 @@ async fn run_cli_with_http_hook(
         startup_started,
         data_wait_degraded.as_deref(),
         http_hook.as_deref(),
+        Some(&increment),
     );
 
     let _ = watch_task.await;
@@ -1576,12 +1596,14 @@ async fn run_cli_with_http_hook(
 }
 
 /// 启动主线等必备数据入库的结论（ADR-110）。返回写进打点的那个词：`ready` / `failed` / `off`。
-async fn wait_for_essential_data() -> &'static str {
-    use crate::data_interface::essential_data::{self, StartupPoll, Verdict};
-    let cap = essential_data::startup_wait_cap();
+async fn wait_for_essential_data(
+    increment: &crate::data_interface::increment_host::IncrementHost,
+) -> &'static str {
+    use crate::data_interface::increment_host::{StartupPoll, Verdict};
+    let cap = increment.essential_wait_cap();
     let mut last_said: Option<std::time::Instant> = None;
     loop {
-        match essential_data::poll_startup(cap) {
+        match increment.poll_essential_startup() {
             StartupPoll::NotApplicable => {
                 println!("必备数据库：本形态不入库，这一步不适用");
                 return Verdict::Off.as_str();
@@ -1629,7 +1651,7 @@ const STARTUP_DATA_STALL_DEGRADE_SECS: u64 = 180;
 /// 没有任何批次在 `queued/running`。只有阻断而批次还在跑不算——那是别的库在正常推进；
 /// 只有队列空而没有阻断也不算——那是清单还在装、或 worker 正要认领下一批。
 fn startup_data_wait_is_stalled(
-    snapshot: &crate::data_interface::initialization_phase::InitializationSnapshot,
+    snapshot: &crate::data_interface::increment_host::InitializationSnapshot,
     batch_in_flight: bool,
 ) -> bool {
     let blocked = snapshot.status == "blocked" || !snapshot.blockers.is_empty();
@@ -1637,6 +1659,7 @@ fn startup_data_wait_is_stalled(
 }
 
 async fn wait_for_room_dbnums_settled(
+    increment: &crate::data_interface::increment_host::IncrementHost,
     targets: &[crate::data_interface::manual_update::StartupRoomQueued],
     started: std::time::Instant,
     cap: std::time::Duration,
@@ -1645,11 +1668,10 @@ async fn wait_for_room_dbnums_settled(
     if targets.is_empty() {
         return true;
     }
-    let scheduler = crate::data_interface::batch_scheduler::BatchScheduler::global();
     let target_set: BTreeSet<u32> = targets.iter().map(|item| item.dbnum).collect();
     let mut last_said: Option<std::time::Instant> = None;
     loop {
-        let pending: Vec<u32> = scheduler
+        let pending: Vec<u32> = increment
             .snapshot()
             .into_iter()
             .filter(|row| target_set.contains(&row.dbnum) && row.state != "held")
@@ -1700,9 +1722,7 @@ async fn initialize_startup_room_dbnums(mgr: &Arc<AiosDBManager>) -> String {
     let mut in_scope: Vec<u32> = Vec::new();
     let mut unchecked = std::collections::BTreeSet::new();
     for dbnum in room_dbnums {
-        if crate::data_interface::watch_scope::admits(dbnum)
-            && crate::data_interface::debug_scope::admits(dbnum)
-        {
+        if mgr.increment.watch_admits(dbnum) && mgr.increment.debug_admits(dbnum) {
             in_scope.push(dbnum);
         } else {
             unchecked.insert(dbnum);
@@ -1727,7 +1747,7 @@ async fn initialize_startup_room_dbnums(mgr: &Arc<AiosDBManager>) -> String {
                 return "outcome=enqueue_failed".to_string();
             }
         };
-        settled = wait_for_room_dbnums_settled(&pass1, started, cap).await;
+        settled = wait_for_room_dbnums_settled(&mgr.increment, &pass1, started, cap).await;
 
         // 仅对第一轮做了数据应用（ApplyWindow）的库检查模型水位是否仍落后，补一轮 ModelOnly；
         if settled {
@@ -1742,7 +1762,7 @@ async fn initialize_startup_room_dbnums(mgr: &Arc<AiosDBManager>) -> String {
                     .await
                 && !pass2.is_empty()
             {
-                settled = wait_for_room_dbnums_settled(&pass2, started, cap).await;
+                settled = wait_for_room_dbnums_settled(&mgr.increment, &pass2, started, cap).await;
             }
         }
     }
@@ -1802,8 +1822,9 @@ mod startup_data_wait_tests {
 
     #[tokio::test]
     async fn wait_for_essential_data_returns_off_when_marked_not_applicable() {
-        crate::data_interface::essential_data::mark_not_applicable("startup test");
-        assert_eq!(wait_for_essential_data().await, "off");
+        let host = crate::data_interface::increment_host::IncrementHost::for_tests();
+        host.mark_essential_not_applicable("startup test");
+        assert_eq!(wait_for_essential_data(&host).await, "off");
     }
 
     #[test]
@@ -1815,8 +1836,8 @@ mod startup_data_wait_tests {
     fn snapshot(
         status: &'static str,
         blockers: &[&str],
-    ) -> crate::data_interface::initialization_phase::InitializationSnapshot {
-        crate::data_interface::initialization_phase::InitializationSnapshot {
+    ) -> crate::data_interface::increment_host::InitializationSnapshot {
+        crate::data_interface::increment_host::InitializationSnapshot {
             epoch_id: 1,
             status,
             current_phase: None,
@@ -1868,6 +1889,7 @@ fn print_startup_complete_banner(
     started: Instant,
     data_wait_degraded: Option<&str>,
     http_hook: Option<&dyn crate::http_hook::HttpServerHook>,
+    increment: Option<&crate::data_interface::increment_host::IncrementHost>,
 ) {
     const RULE: &str = "==========================================================";
     println!("{RULE}");
@@ -1949,7 +1971,7 @@ fn print_startup_complete_banner(
         println!("  *** {notice}");
     }
     println!("  数据读取：direct / e3d-io（唯一形态；legacy db 读路由已于 2026-09-08 退役）");
-    if let Some(notice) = crate::data_interface::watch_scope::mode_notice() {
+    if let Some(notice) = increment.and_then(|host| host.watch_mode_notice()) {
         println!("  *** {notice}");
     }
     if let Some(notice) = crate::data_interface::model_type_scope::mode_notice() {
@@ -2071,9 +2093,11 @@ pub async fn attach_store_connected() -> anyhow::Result<()> {
 }
 
 /// 旁路入口（python 调试 `full_init`）：按 `run_cli` 同序装载空间树并预建常驻房间参照模型。
-pub async fn attach_room_resident_prepared() {
+pub async fn attach_room_resident_prepared(
+    increment: &Arc<crate::data_interface::increment_host::IncrementHost>,
+) {
     let db_option = get_db_option_ext().inner;
-    prepare_room_resident_at_startup(&db_option).await;
+    prepare_room_resident_at_startup(&db_option, increment).await;
 }
 
 /// 一个库的文件变了（会话前进 / 回滚 / 换文件）：只动**这个 dbnum** 的模型
@@ -2313,6 +2337,7 @@ async fn targeted_model_refresh(
 async fn run_read_through_core(
     db_option: DbOption,
     http_hook: Option<Arc<dyn crate::http_hook::HttpServerHook>>,
+    increment: Arc<crate::data_interface::increment_host::IncrementHost>,
 ) -> anyhow::Result<()> {
     let startup_started = Instant::now();
     // dblog 要在第一段打点之前装好——`[startup]` 行经 `log::info!` 落 `*_dblog.txt`，
@@ -2337,7 +2362,7 @@ async fn run_read_through_core(
     }
     startup_step_done("surql-embedded", stage, "");
     let stage = startup_step_begin("db-manager", "构造 AiosDBManager（读配置，不碰项目目录）");
-    let mut manager = AiosDBManager::init_form_config().await?;
+    let mut manager = AiosDBManager::init_form_config_with_increment(increment.clone()).await?;
     startup_step_done("db-manager", stage, "");
     let stage = startup_step_begin(
         "mdb",
@@ -2358,18 +2383,12 @@ async fn run_read_through_core(
         })?;
     let manager = Arc::new(manager);
     startup_step_done("mdb", stage, &format!("mdb={}", db_option.mdb_name));
-    let initialization =
-        crate::data_interface::initialization_phase::InitializationCoordinator::global();
     let rooms_required = crate::options::room_membership();
-    // Startup prepares reference inputs only. Whole-database generation is an
-    initialization.configure_model_bootstrap(false);
-    initialization.mark_data_ready_without_manifest();
-    // 读透形态不入库：必备数据那一步（ADR-110）不适用，/health 照实说为什么。
-    crate::data_interface::essential_data::mark_not_applicable(
-        "读透形态不入库，必备数据直接读库文件",
-    );
+    increment.configure_model_bootstrap(false);
+    increment.mark_data_ready_without_manifest();
+    increment.mark_essential_not_applicable("读透形态不入库，必备数据直接读库文件");
     if rooms_required {
-        initialization.begin_startup_rooms();
+        increment.begin_startup_rooms();
         crate::fast_model::room_resident::mark_loading("startup-pending");
     }
     let stage = startup_step_begin(
@@ -2417,11 +2436,11 @@ async fn run_read_through_core(
         &format!("装载空间树并预建常驻房间参照模型 room_membership={rooms_required}"),
     );
     let room_bootstrap_ready =
-        prepare_and_settle_startup_rooms(&db_option, initialization, rooms_required).await;
+        prepare_and_settle_startup_rooms(&db_option, &increment, rooms_required).await;
     startup_step_done("spatial-room", stage, "");
     if room_bootstrap_ready {
-        let _ = initialization.open_model_phase();
-        let _ = initialization.mark_model_ready();
+        let _ = increment.open_model_phase();
+        let _ = increment.mark_model_ready();
     }
 
     // 2 s 循环改按 dbnum 轮询会话号（lazy-startup L4，阶段 5 的最小形态）：路由目录对每条路由
@@ -2554,6 +2573,14 @@ pub async fn run_app_with_http_hook(
     option: Option<DbOptionExt>,
     http_hook: Option<Arc<dyn crate::http_hook::HttpServerHook>>,
 ) -> anyhow::Result<()> {
+    run_app_with_http_hook_and_overrides(option, http_hook, Default::default()).await
+}
+
+pub async fn run_app_with_http_hook_and_overrides(
+    option: Option<DbOptionExt>,
+    http_hook: Option<Arc<dyn crate::http_hook::HttpServerHook>>,
+    overrides: crate::data_interface::increment_host::IncrementCliOverrides,
+) -> anyhow::Result<()> {
     use std::sync::mpsc;
 
     init_host_bridges();
@@ -2571,6 +2598,13 @@ pub async fn run_app_with_http_hook(
             db_option.project_name,
             db_option.mdb_name,
             crate::options::data_face().as_str()
+        ),
+    );
+    let increment = Arc::new(
+        crate::data_interface::increment_host::IncrementHost::from_runtime(
+            &overrides,
+            crate::sul_db_link::LinkHandle::process(),
+            crate::data_interface::task_registry::TaskRegistry::global(),
         ),
     );
     // 分臂之前先把介质那一头的过期来源点名（ADR-083 D2）：下面三条出口里只有一条走到
@@ -2594,7 +2628,7 @@ pub async fn run_app_with_http_hook(
     }
     #[cfg(feature = "ws")]
     if crate::options::data_face().is_read_through() {
-        return run_read_through_core(db_option, http_hook).await;
+        return run_read_through_core(db_option, http_hook, increment).await;
     }
     // 内嵌 rocksdb:// 那一支已随 `local` feature 删除：surrealdb 依赖没编 kv-rocksdb，
     // 这段连不上任何东西；持久层只有「连 v_ip:v_port 那台」与「进程内嵌 mem://」两档
@@ -2633,10 +2667,11 @@ pub async fn run_app_with_http_hook(
     if let Err(error) = crate::fast_model::aabb_tree::load_project_tree_verified().await {
         eprintln!("空间树启动加载失败（{error:#}），以空树启动，等待后台复检重建");
     }
-    crate::fast_model::spatial_state::spawn_spatial_revalidator();
+    let wake_host = Arc::clone(&increment);
+    crate::fast_model::spatial_state::spawn_spatial_revalidator(Arc::new(move || wake_host.wake()));
     startup_step_done("spatial-tree", stage, "");
     // let (tx, mut rx) = mpsc::channel::<i32>();
-    run_cli_with_http_hook(db_option, http_hook).await
+    run_cli_with_http_hook(db_option, http_hook, increment).await
 }
 
 pub mod admin;

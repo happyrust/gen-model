@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 use crate::data_interface::generation_root::{
     configured_delivery_unit_types, is_coarse_hierarchy_noun, resolve_live_element_generation_root,
 };
+use crate::data_interface::increment_host::{
+    DbnumIngestState, IncrementHost, InitializationNotReady,
+};
 use crate::data_interface::manual_update::{generate_unit_model, generation_root_lock};
 use crate::data_interface::mesh_purge::{self, ClearGeometry, MeshPurgeReport};
 use crate::data_interface::model_coverage::{
@@ -268,7 +271,7 @@ impl AiosDBManager {
 
     pub async fn delete_model_subtree(&self, requested_refno: RefnoEnum) -> anyhow::Result<()> {
         use crate::data_interface::projection_removal::{self, RemovalRequest, TombstoneSink};
-        crate::data_interface::initialization_phase::require_model_generation()?;
+        self.increment.require_model_generation()?;
 
         if crate::options::data_face().is_read_through() {
             return self.clear_projected_scope(requested_refno, &[], true).await;
@@ -514,7 +517,7 @@ impl AiosDBManager {
         // miss must not create durable work or start generation before all data
         // phases (and the configured startup-wide model pass) have settled.
         if !memory_only {
-            crate::data_interface::initialization_phase::require_model_generation()?;
+            self.increment.require_model_generation()?;
         }
 
         // 不再先落 durable pending 行再生成（ADR-072 D5）：`/model/ensure` 是任务之外按根串行的
@@ -768,7 +771,7 @@ impl AiosDBManager {
                 .await
             {
                 Ok(result) => tally.settled(&result),
-                Err(error) => tally.failed(requested_refno, &root, error, force),
+                Err(error) => tally.failed(&self.increment, requested_refno, &root, error, force),
             }
         }
         // 批量入口一次只收一个库的根；范围里的根已按 refno 排好，同库的本来就挨着。
@@ -865,7 +868,7 @@ impl AiosDBManager {
             if let Err(error) =
                 crate::data_interface::model_rebuild::reject_ensure_during_rebuild(root.root).await
             {
-                tally.failed(requested_refno, root, error, force);
+                tally.failed(&self.increment, requested_refno, root, error, force);
                 continue;
             }
             match try_generation_root(&root.root.to_pdms_str()) {
@@ -873,7 +876,7 @@ impl AiosDBManager {
                     owned.push(root);
                     guards.push(guard);
                 }
-                Err(busy) => tally.failed(requested_refno, root, busy.into(), force),
+                Err(busy) => tally.failed(&self.increment, requested_refno, root, busy.into(), force),
             }
         }
         let Some(first) = owned.first().map(|root| root.root) else {
@@ -883,7 +886,7 @@ impl AiosDBManager {
         let version = match generation_source_identity(first).await {
             Ok(version) => version,
             Err(error) => {
-                tally.group_failed(requested_refno, &owned, error, force);
+                tally.group_failed(&self.increment, requested_refno, &owned, error, force);
                 return;
             }
         };
@@ -903,7 +906,7 @@ impl AiosDBManager {
         let report = match report {
             Ok(report) => report,
             Err(error) => {
-                tally.group_failed(requested_refno, &owned, error, force);
+                tally.group_failed(&self.increment, requested_refno, &owned, error, force);
                 return;
             }
         };
@@ -914,6 +917,7 @@ impl AiosDBManager {
             Ok(_) => {
                 for root in &owned {
                     tally.failed(
+                        &self.increment,
                         requested_refno,
                         root,
                         ModelStaleAfterGeneration {
@@ -927,7 +931,7 @@ impl AiosDBManager {
                 return;
             }
             Err(error) => {
-                tally.group_failed(requested_refno, &owned, error, force);
+                tally.group_failed(&self.increment, requested_refno, &owned, error, force);
                 return;
             }
         }
@@ -949,13 +953,14 @@ impl AiosDBManager {
         {
             Ok(current) => current,
             Err(error) => {
-                tally.group_failed(requested_refno, &owned, error.into(), force);
+                tally.group_failed(&self.increment, requested_refno, &owned, error.into(), force);
                 return;
             }
         };
         for (root, root_refno) in owned.iter().zip(&root_refnos) {
             if let Some(error) = failures.get(root_refno) {
                 tally.failed(
+                    &self.increment,
                     requested_refno,
                     root,
                     anyhow::anyhow!(
@@ -979,6 +984,7 @@ impl AiosDBManager {
             };
             if !receipt_ok {
                 tally.failed(
+                    &self.increment,
                     requested_refno,
                     root,
                     ModelStaleAfterGeneration {
@@ -1091,13 +1097,14 @@ impl ScopeRootTally {
     /// `forced`：这一轮是强制重生成，它刚把这片范围删过，这一根此刻没有模型。它不可重试的失败
     fn failed(
         &mut self,
+        increment: &IncrementHost,
         requested_refno: RefnoEnum,
         root: &crate::data_interface::generation_root::GenerationRoot,
         error: anyhow::Error,
         forced: bool,
     ) {
         let rendered = format!("{error:#}");
-        let retryable = root_failure_is_retryable(&error);
+        let retryable = root_failure_is_retryable(increment, &error);
         self.failed_as(requested_refno, root, rendered, retryable, forced);
         if self.first_failure.is_none() {
             self.first_failure = Some(error);
@@ -1136,6 +1143,7 @@ impl ScopeRootTally {
     /// 同一个错误拦下了整组根：逐根点名，记同一句话、同一个判决；带类型的错误本身留作首错
     fn group_failed(
         &mut self,
+        increment: &IncrementHost,
         requested_refno: RefnoEnum,
         roots: &[&crate::data_interface::generation_root::GenerationRoot],
         error: anyhow::Error,
@@ -1145,7 +1153,7 @@ impl ScopeRootTally {
             return;
         }
         let rendered = format!("{error:#}");
-        let retryable = root_failure_is_retryable(&error);
+        let retryable = root_failure_is_retryable(increment, &error);
         for root in roots {
             self.failed_as(requested_refno, root, rendered.clone(), retryable, forced);
         }
@@ -1178,8 +1186,7 @@ impl ScopeRootTally {
 }
 
 /// 重发同一请求有没有意义（`ScopeRootFailure::retryable`，也是账本记不记、启动续跑再不再试的判据）：
-pub fn root_failure_is_retryable(error: &anyhow::Error) -> bool {
-    use crate::data_interface::batch_scheduler::{DbnumIngestState, dbnum_ingest_state};
+pub fn root_failure_is_retryable(increment: &IncrementHost, error: &anyhow::Error) -> bool {
     use crate::data_interface::direct_store::DirectStoreError;
 
     fn caused_by<T: std::error::Error + Send + Sync + 'static>(error: &anyhow::Error) -> bool {
@@ -1190,7 +1197,7 @@ pub fn root_failure_is_retryable(error: &anyhow::Error) -> bool {
     }
     caused_by::<ModelGenerationInProgress>(error)
         || caused_by::<ModelStaleAfterGeneration>(error)
-        || caused_by::<super::initialization_phase::InitializationNotReady>(error)
+        || caused_by::<InitializationNotReady>(error)
         || caused_by::<crate::fast_model::model_memory_store::OverlayRejected>(error)
         || error.chain().any(|cause| {
             cause
@@ -1199,7 +1206,7 @@ pub fn root_failure_is_retryable(error: &anyhow::Error) -> bool {
                 || match cause.downcast_ref::<DirectStoreError>() {
                     Some(DirectStoreError::Session { .. }) => true,
                     Some(DirectStoreError::NoFileForDbnum { dbnum }) => {
-                        !matches!(dbnum_ingest_state(*dbnum as u32), DbnumIngestState::Settled)
+                        !matches!(increment.dbnum_ingest_state(*dbnum as u32), DbnumIngestState::Settled)
                     }
                     _ => false,
                 }
@@ -2076,6 +2083,7 @@ mod tests {
     #[test]
     fn a_partially_failed_scope_still_answers_and_names_the_failed_roots() {
         let requested = RefnoEnum::from("6911/1");
+        let increment = crate::data_interface::increment_host::IncrementHost::for_tests();
         let mut tally = ScopeRootTally::default();
         tally.settled(&sample_result(
             "6911/9",
@@ -2088,12 +2096,14 @@ mod tests {
             true,
         ));
         tally.failed(
+            &increment,
             requested,
             &scope_root(11, "BRAN"),
             anyhow::anyhow!("几何坏了"),
             false,
         );
         tally.failed(
+            &increment,
             requested,
             &scope_root(12, "EQUI"),
             in_progress("6911/12").context("生成根 6911/12"),
@@ -2117,14 +2127,17 @@ mod tests {
     #[test]
     fn an_all_failed_scope_rethrows_the_first_failure_with_its_type() {
         let requested = RefnoEnum::from("6911/2");
+        let increment = crate::data_interface::increment_host::IncrementHost::for_tests();
         let mut tally = ScopeRootTally::default();
         tally.failed(
+            &increment,
             requested,
             &scope_root(21, "BRAN"),
             in_progress("6911/21"),
             false,
         );
         tally.failed(
+            &increment,
             requested,
             &scope_root(22, "BRAN"),
             anyhow::anyhow!("几何坏了"),
@@ -2158,10 +2171,11 @@ mod tests {
     #[test]
     fn a_group_stopped_by_one_error_names_every_root_and_keeps_the_typed_error() {
         let requested = RefnoEnum::from("6911/3");
+        let increment = crate::data_interface::increment_host::IncrementHost::for_tests();
         let roots = [scope_root(31, "BRAN"), scope_root(32, "EQUI"), scope_root(33, "BRAN"),];
         let group = roots.iter().collect::<Vec<_>>();
         let mut all_failed = ScopeRootTally::default();
-        all_failed.group_failed(requested, &group, in_progress("6911/31"), false);
+        all_failed.group_failed(&increment, requested, &group, in_progress("6911/31"), false);
         let error = all_failed
             .into_counts(requested, 3)
             .expect_err("全部失败 = 请求失败");
@@ -2177,7 +2191,7 @@ mod tests {
             OnDemandModelStatus::Generated,
             true,
         ));
-        partial.group_failed(requested, &group, in_progress("6911/31"), false);
+        partial.group_failed(&increment, requested, &group, in_progress("6911/31"), false);
         let (_, generated, _, failed) = partial
             .into_counts(requested, 4)
             .expect("部分失败仍回成功回执");
@@ -2196,7 +2210,7 @@ mod tests {
             "同一个错误拦下的根记同一句话: {failed:?}"
         );
         let mut nothing = ScopeRootTally::default();
-        nothing.group_failed(requested, &[], anyhow::anyhow!("没有根"), false);
+        nothing.group_failed(&increment, requested, &[], anyhow::anyhow!("没有根"), false);
         assert_eq!(
             nothing.into_counts(requested, 0).unwrap(),
             (0, 0, vec![], vec![])
@@ -2277,20 +2291,24 @@ mod tests {
         assert_eq!(dbnum, 6911);
         ledger::forget_dbnum(dbnum);
         let requested = RefnoEnum::from("6911/3");
+        let increment = crate::data_interface::increment_host::IncrementHost::for_tests();
         let mut tally = ScopeRootTally::default();
         tally.failed(
+            &increment,
             requested,
             &scope_root(31, " bran "),
             anyhow::anyhow!("几何坏了"),
             true,
         );
         tally.failed(
+            &increment,
             requested,
             &scope_root(32, "BRAN"),
             in_progress("6911/32"),
             true,
         );
         tally.failed(
+            &increment,
             requested,
             &scope_root(33, "BRAN"),
             anyhow::anyhow!("几何坏了"),
@@ -2316,15 +2334,15 @@ mod tests {
     #[test]
     fn retryable_root_failures_are_the_http_retry_classes() {
         use crate::data_interface::direct_store::DirectStoreError;
+        let increment = IncrementHost::for_tests();
         let retryable = [
             in_progress("6911/1").context("生成根 6911/1"),
             anyhow::Error::new(ModelStaleAfterGeneration {
                 root_refno: "6911/1".into(),
                 reason: "源文件版本在生成期间前移",
             }),
-            anyhow::Error::new(super::super::initialization_phase::InitializationNotReady {
-                snapshot: super::super::initialization_phase::InitializationCoordinator::global()
-                    .snapshot(),
+            anyhow::Error::new(InitializationNotReady {
+                snapshot: increment.initialization_snapshot(),
             }),
             anyhow::Error::new(crate::fast_model::model_memory_store::OverlayRejected)
                 .context("publish"),
@@ -2345,7 +2363,7 @@ mod tests {
             .context("钉依赖库会话"),
         ];
         for error in &retryable {
-            assert!(root_failure_is_retryable(error), "{error:#}");
+            assert!(root_failure_is_retryable(&increment, error), "{error:#}");
         }
         let terminal = [
             anyhow::anyhow!("几何坏了"),
@@ -2362,7 +2380,7 @@ mod tests {
             anyhow::Error::new(UnresolvableRoot::NoRoot).context("构件 6911/1 无法解析生成根"),
         ];
         for error in &terminal {
-            assert!(!root_failure_is_retryable(error), "{error:#}");
+            assert!(!root_failure_is_retryable(&increment, error), "{error:#}");
         }
     }
 

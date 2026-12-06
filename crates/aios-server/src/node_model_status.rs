@@ -11,8 +11,7 @@ use axum::http::StatusCode;
 use e3d_io::refno::RefNo;
 use serde::Deserialize;
 
-use aios_database::data_interface::batch_scheduler::NodeOrigin;
-use aios_database::data_interface::batch_worker::BatchFailurePeek;
+use aios_database::data_interface::increment_host::{BatchFailurePeek, NodeOrigin};
 use aios_database::data_interface::direct_tree::DirectTreeService;
 use aios_database::data_interface::node_generate_ingest::{GateRefusal, Probes, QueueFact, ScopeFact};
 use aios_database::data_interface::tidb_manager::AiosDBManager;
@@ -54,15 +53,22 @@ struct LiveProbes<'a> {
 
 impl Probes for LiveProbes<'_> {
     fn queue(&self, dbnum: u32) -> QueueFact {
-        aios_database::data_interface::node_generate_ingest::live_queue_fact(dbnum)
+        aios_database::data_interface::node_generate_ingest::live_queue_fact(
+            &self.mgr.increment,
+            dbnum,
+        )
     }
 
     fn failure(&self, dbnum: u32, file_latest_sesno: u32) -> Option<BatchFailurePeek> {
-        aios_database::data_interface::node_generate_ingest::live_failure_fact(dbnum, file_latest_sesno)
+        aios_database::data_interface::node_generate_ingest::live_failure_fact(
+            &self.mgr.increment,
+            dbnum,
+            file_latest_sesno,
+        )
     }
 
     fn room_gate(&self) -> Result<(), GateRefusal> {
-        crate::handlers::check_room_init_gate(false)
+        crate::handlers::check_room_init_gate(&self.mgr.increment, false)
             .map_err(|error| GateRefusal::room_init(error.code, error.message))
     }
 
@@ -77,6 +83,8 @@ impl Probes for LiveProbes<'_> {
     }
 
     fn data_incremental(&self) -> bool { aios_database::options::data_incremental() }
+
+    fn watch_admits(&self, dbnum: u32) -> bool { self.mgr.increment.watch_admits(dbnum) }
 }
 
 /// 进程内复用（供 HTTP 与 Python 绑定同源调用）：按给定 `AiosDBManager` 组装生产取法后执行节点模型状态与预检。

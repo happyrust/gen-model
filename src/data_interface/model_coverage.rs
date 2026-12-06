@@ -10,6 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
+use crate::data_interface::cata_cascade_window::CatalogueWindowReportExt;
+use crate::data_interface::increment_host::{
+    BatchIntent, DataPhase, DiscoveredBatch, IncrementHost, RegenRoot, WATCH_CONFIG_KEY,
+    WATCH_SWITCH,
+};
+use crate::data_interface::reverse_reference::CatalogueCascadeReportExt;
 use aios_core::{RefnoEnum, SUL_DB};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -528,8 +534,7 @@ pub async fn model_coverage_current(dbnum: u32) -> anyhow::Result<bool> {
 /// Meta 库没有模型半边，模型覆盖对它们恒真——与 `room_half_applies` 用同一个
 /// `DataPhase` 判相（SYST/DICT/COMM/MISC/GLB/GLOB）。
 fn meta_library_is_vacuously_current(db_type: &str) -> bool {
-    crate::data_interface::initialization_phase::DataPhase::of_db_type(db_type)
-        == crate::data_interface::initialization_phase::DataPhase::Meta
+    DataPhase::of_db_type(db_type) == DataPhase::Meta
 }
 
 /// 每个设计库的库级目录落款（`dbnum_watermark.model_catalogue_sessions`，ADR-079）：
@@ -771,18 +776,22 @@ struct StaleCatalogueWindow {
 /// 重启；现在 sweep 收尾经 [`reconcile_catalogue_versions_after_sweep`]、`/update/execute` 经
 /// [`CATALOGUE_RECONCILE_SERIAL`]），免得两次核对把同一批根排两遍。
 /// 只在某个 DESI 批次的闭包碰到那个目录库时才跑（ADR-064 D5 的 D7）：目录改了、设计没改，属性面板看到的
-pub(crate) async fn reconcile_catalogue_versions() -> CatalogueReconcile {
+pub(crate) async fn reconcile_catalogue_versions(
+    increment: &IncrementHost,
+) -> CatalogueReconcile {
     // 目录核对的排工串行（防两次核对把同一批根排两遍）；数据面依赖刷新与模型面
     // 互不依赖、且自带远端窗口读取——它走自己的串行闸，不占 CATALOGUE_RECONCILE_SERIAL。
     let mut reconcile = {
         let _serial = CATALOGUE_RECONCILE_SERIAL.lock().await;
-        reconcile_published_root_stamps().await
+        reconcile_published_root_stamps(increment).await
     };
     let project = aios_core::get_db_option().project_name.clone();
     let _dep_serial = DEPENDENCY_REFRESH_SERIAL.lock().await;
+    let watch_policy = increment.watch_policy();
     reconcile.dependency_refresh =
         crate::data_interface::cata_dependency::refresh_dependency_rows_of_moved_catalogues(
             &project,
+            &watch_policy,
         )
         .await;
     reconcile
@@ -792,7 +801,7 @@ pub(crate) async fn reconcile_catalogue_versions() -> CatalogueReconcile {
 /// **按目录文件分组**（GitHub #47）：库级落款记的是生成**真读的那份**目录文件的会话。同一个 CATA 库号在
 /// 闭包里有几份文件时（AMS `/ALL` 实测：ACP 的 8 个设计库读 `acp7000`、AMS 的 20 个读 `ams7355`，MDB 声明的却是
 /// `ams7000` / `aps7355`），拿 MDB 声明那份去比，比的是两份文件的会话号——判过期、收窗、盖落款全落在别的文件上。
-async fn reconcile_published_root_stamps() -> CatalogueReconcile {
+async fn reconcile_published_root_stamps(increment: &IncrementHost) -> CatalogueReconcile {
     let libraries = match library_catalogue_stamps_on(&SUL_DB).await {
         Ok(libraries) => libraries,
         Err(error) => {
@@ -805,7 +814,7 @@ async fn reconcile_published_root_stamps() -> CatalogueReconcile {
     };
     // 监听限定（GitHub #67）：域外的库本进程不排，它们的落款不进点名 → 收窗 → 反查 → 排工——否则每一拍都为一个
     let (libraries, outside) =
-        split_libraries_by_watch_scope(libraries, crate::data_interface::watch_scope::admits);
+        split_libraries_by_watch_scope(libraries, |dbnum| increment.watch_admits(dbnum));
     let recorded = oldest_catalogue_sessions(&libraries);
     if recorded.is_empty() && outside.is_empty() {
         return CatalogueReconcile::default();
@@ -838,7 +847,7 @@ async fn reconcile_published_root_stamps() -> CatalogueReconcile {
     );
     let mut merged = CatalogueReconcile::default();
     for (overrides, members) in groups {
-        let part = reconcile_catalogue_group(choice.clone(), overrides, members).await;
+        let part = reconcile_catalogue_group(increment, choice.clone(), overrides, members).await;
         merged.absorb(part);
     }
     merged.behind_out_of_scope = libraries_behind_outside_scope(&choice, &outside).await;
@@ -897,6 +906,7 @@ async fn libraries_behind_outside_scope(
 
 /// 一组目录文件宇宙相同的设计库走一遍点名 → 收窗 → 反查排工（GitHub #47 之前这就是整个核对）。
 async fn reconcile_catalogue_group(
+    increment: &IncrementHost,
     choice: Arc<crate::fast_model::e3d_model_service::CatalogueFileChoice>,
     overrides: CatalogueFileOverrides,
     members: BTreeMap<u32, BTreeMap<u32, u32>>,
@@ -979,7 +989,7 @@ async fn reconcile_catalogue_group(
         .await
         .unwrap_or_default();
     // P3：反查 + 排工。窗口本体在这里用掉，回执留给 `/health`。
-    let cascade = cascade_stale_catalogue_windows(&collected, &overrides, &members).await;
+    let cascade = cascade_stale_catalogue_windows(increment, &collected, &overrides, &members).await;
     let windows = collected.into_iter().map(|item| item.report).collect();
     CatalogueReconcile {
         stale,
@@ -1050,14 +1060,23 @@ impl Drop for ReconcileRunningGuard<'_> {
 }
 
 /// sweep / 事件快道的核对触发：至多一轮在飞，在飞期间的触发合并成「下一轮一起核」。
-fn request_reconcile_run(origin: &str, trigger: &'static str, advanced: &[u32]) -> bool {
+fn request_reconcile_run(
+    increment: Arc<IncrementHost>,
+    origin: &str,
+    trigger: &'static str,
+    advanced: &[u32],
+) -> bool {
     request_reconcile_run_with(
         &RECONCILE_COORDINATOR,
         origin,
         trigger,
         advanced,
-        |origin, trigger, advanced| async move {
-            reconcile_catalogue_versions_now_with(&origin, trigger, &advanced).await;
+        move |origin, trigger, advanced| {
+            let increment = Arc::clone(&increment);
+            async move {
+                reconcile_catalogue_versions_now_with(&increment, &origin, trigger, &advanced)
+                    .await;
+            }
         },
     )
 }
@@ -1259,8 +1278,8 @@ pub(crate) fn behind_out_of_scope_line(libraries: &[u32]) -> String {
         "目录版本核对：{} 个设计库的库级目录落款落在旧目录上，但在监听限定（{} / {}）域外，本进程不收窗、\
          不反查、不排工 {libraries:?}——要重算请把它们加进限定域，或在不限定的进程里跑（GitHub #67）",
         libraries.len(),
-        crate::data_interface::watch_scope::WATCH_CONFIG_KEY,
-        crate::data_interface::watch_scope::WATCH_SWITCH
+        WATCH_CONFIG_KEY,
+        WATCH_SWITCH
     )
 }
 
@@ -1347,6 +1366,7 @@ pub(crate) fn catalogue_sweep_verdict<K: Ord + Clone>(
 
 /// 摄入形态 sweep 的收尾（H1 (a)）：记下这一轮在监控目录里看到的每个目录库文件的最新会话，
 pub fn reconcile_catalogue_versions_after_sweep(
+    increment: Arc<IncrementHost>,
     origin: &str,
     observed: ObservedCatalogueFiles,
     force: bool,
@@ -1366,7 +1386,7 @@ pub fn reconcile_catalogue_versions_after_sweep(
         (verdict, advanced)
     };
     if let CatalogueSweepVerdict::Run { trigger } = verdict {
-        request_reconcile_run(origin, trigger, &advanced);
+        request_reconcile_run(increment, origin, trigger, &advanced);
     }
     verdict
 }
@@ -1403,6 +1423,7 @@ fn observe_catalogue_files_in(
 
 /// 事件快道的目录观察（[`sweep_changed_files` 的快道路径]）：只并入变了的那几份
 pub fn observe_catalogue_files_partial(
+    increment: Arc<IncrementHost>,
     origin: &str,
     observed: &ObservedCatalogueFiles,
 ) -> CatalogueSweepVerdict {
@@ -1411,24 +1432,28 @@ pub fn observe_catalogue_files_partial(
         observe_catalogue_files_in(&mut state, observed)
     };
     if let CatalogueSweepVerdict::Run { trigger } = verdict {
-        request_reconcile_run(origin, trigger, &advanced);
+        request_reconcile_run(increment, origin, trigger, &advanced);
     }
     verdict
 }
 
 /// 人工 / 显式触发的目录版本核对（H1 (b)，`/update/execute` 的摄入分支）：跑完再回，
 /// 回执同时落进 `/health.catalogue_reconcile`。
-pub async fn reconcile_catalogue_versions_now(origin: &str) -> CatalogueReconcileSnapshot {
-    reconcile_catalogue_versions_now_with(origin, "requested", &[]).await
+pub async fn reconcile_catalogue_versions_now(
+    increment: &IncrementHost,
+    origin: &str,
+) -> CatalogueReconcileSnapshot {
+    reconcile_catalogue_versions_now_with(increment, origin, "requested", &[]).await
 }
 
 async fn reconcile_catalogue_versions_now_with(
+    increment: &IncrementHost,
     origin: &str,
     trigger: &'static str,
     advanced: &[u32],
 ) -> CatalogueReconcileSnapshot {
     let started = Instant::now();
-    let reconcile = reconcile_catalogue_versions().await;
+    let reconcile = reconcile_catalogue_versions(increment).await;
     let snapshot = CatalogueReconcileSnapshot::from_reconcile(
         origin,
         trigger,
@@ -1717,6 +1742,7 @@ fn split_catalogue_seeds(
 /// 反查在阻塞任务里（纯文件 I/O：MDB 每个 CATA / DESI 库开一次、点查反向表、设计库 owner 链
 /// 上卷）。排工只对**库级落款仍在旧目录上**的设计库（ADR-079）：落款已到新目录的库不重排
 async fn cascade_stale_catalogue_windows(
+    increment: &IncrementHost,
     collected: &[StaleCatalogueWindow],
     overrides: &CatalogueFileOverrides,
     members: &BTreeMap<u32, BTreeMap<u32, u32>>,
@@ -1772,6 +1798,7 @@ async fn cascade_stale_catalogue_windows(
         report.degraded.entry(dbnum).or_insert(reason);
     }
     match enqueue_catalogue_cascade(
+        increment,
         &cascade,
         &report.degraded.keys().copied().collect(),
         collected,
@@ -1854,6 +1881,7 @@ struct CatalogueCascadeEnqueue {
 /// [`DiscoveredBatch::regen_roots`] 进队列行、随冻结进任务，任务体并进自己的工作单——目录级联与
 /// 别的模型工作一样，是一个 dbnum 任务的事，不是第二条队列。
 async fn enqueue_catalogue_cascade(
+    increment: &IncrementHost,
     cascade: &crate::data_interface::reverse_reference::ReverseCascade,
     degraded: &BTreeSet<u32>,
     collected: &[StaleCatalogueWindow],
@@ -1872,7 +1900,7 @@ async fn enqueue_catalogue_cascade(
             }
         }
     }
-    let in_scope = |dbnum: u32| crate::data_interface::watch_scope::admits(dbnum);
+    let in_scope = |dbnum: u32| increment.watch_admits(dbnum);
     // 设计库 → （文件最新版本，要重算的根 refno → noun）。
     let mut planned: BTreeMap<
         u32,
@@ -1957,13 +1985,13 @@ async fn enqueue_catalogue_cascade(
     let project = aios_core::get_db_option().project_name.clone();
     for (dbnum, (version, roots)) in planned {
         let latest = version.sesno as i32;
-        let found = crate::data_interface::batch_scheduler::DiscoveredBatch {
+        let found = DiscoveredBatch {
             project: project.clone(),
             dbnum,
             db_type: version.db_type.clone(),
-            phase: crate::data_interface::initialization_phase::DataPhase::Design,
+            phase: DataPhase::Design,
             epoch_id: 0,
-            intent: crate::data_interface::batch_queue::BatchIntent::ModelOnly,
+            intent: BatchIntent::ModelOnly,
             // 下限 = 目标：规划器不开窗（模型水位等于右端即追平），进工作单的只有名单与账本里还欠着的根。
             model_start_sesno: Some(latest),
             file_name: version
@@ -1980,20 +2008,11 @@ async fn enqueue_catalogue_cascade(
             reinit_requested: false,
             regen_roots: roots
                 .into_iter()
-                .map(
-                    |(refno, noun)| crate::data_interface::batch_scheduler::RegenRoot {
-                        refno,
-                        noun,
-                    },
-                )
+                .map(|(refno, noun)| RegenRoot { refno, noun })
                 .collect(),
             catalogue_stamps: behind.get(&dbnum).cloned().unwrap_or_default(),
         };
-        let outcome = crate::data_interface::batch_scheduler::BatchScheduler::global().enqueue(
-            crate::data_interface::task_registry::TaskRegistry::global(),
-            &found,
-            false,
-        );
+        let outcome = increment.enqueue(&found, false);
         println!(
             "目录级联已排 ModelOnly 任务 dbnum={dbnum} roots={} stamps={:?} target={latest} outcome={:?} task={}",
             found.regen_roots.len(),
@@ -2034,7 +2053,7 @@ mod tests {
         // `inner` 自 S5a 起住在 `startup_reconcile.rs`；目录版本核对本体还在本文件。
         let startup = include_str!("startup_reconcile.rs").replace("\r\n", "\n");
         let inner = startup
-            .split_once("async fn reconcile_model_coverage_at_startup_inner()")
+            .split_once("async fn reconcile_model_coverage_at_startup_inner(")
             .expect("inner exists").1;
         for (probe, why) in [
             ("windows: catalogue_windows,", "从核对结果里解构出来"),
@@ -2054,7 +2073,7 @@ mod tests {
             "每个过期库的窗口要在横幅上占一行"
         );
         let reconcile = source
-            .split_once("async fn reconcile_catalogue_versions()")
+            .split_once("async fn reconcile_catalogue_versions(")
             .expect("reconcile exists")
             .1
             .split_once("fn collect_stale_catalogue_windows(")
@@ -2157,10 +2176,16 @@ mod tests {
     /// 没有过期库就没有反查——`None`，而不是一份全 0 的回执（`/health` 上 `null` 与 0 是两句话）。
     #[tokio::test]
     async fn no_stale_catalogue_means_no_cascade_report() {
+        let increment = IncrementHost::for_tests();
         assert!(
-            cascade_stale_catalogue_windows(&[], &CatalogueFileOverrides::new(), &BTreeMap::new())
-                .await
-                .is_none()
+            cascade_stale_catalogue_windows(
+                &increment,
+                &[],
+                &CatalogueFileOverrides::new(),
+                &BTreeMap::new()
+            )
+            .await
+            .is_none()
         );
     }
 
@@ -2302,7 +2327,7 @@ mod tests {
     fn the_catalogue_reconcile_scopes_stamps_before_grouping_and_never_skips_silently() {
         let source = include_str!("model_coverage.rs").replace("\r\n", "\n");
         let driver = source
-            .split_once("async fn reconcile_published_root_stamps()")
+            .split_once("async fn reconcile_published_root_stamps(")
             .expect("driver exists").1;
         let split = driver
             .find("split_libraries_by_watch_scope(libraries,")
@@ -2324,7 +2349,7 @@ mod tests {
         );
         let startup = include_str!("startup_reconcile.rs").replace("\r\n", "\n");
         let inner = startup
-            .split_once("async fn reconcile_model_coverage_at_startup_inner()")
+            .split_once("async fn reconcile_model_coverage_at_startup_inner(")
             .expect("inner exists").1;
         assert!(
             inner.matches("catalogue_behind_out_of_scope").count() >= 4,

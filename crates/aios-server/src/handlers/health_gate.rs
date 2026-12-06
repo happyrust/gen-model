@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -5,6 +6,8 @@ use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
+
+use aios_database::data_interface::increment_host::IncrementHost;
 
 use crate::{ApiError, AppState};
 use super::*;
@@ -380,15 +383,14 @@ impl HealthCensusCache {
     }
 }
 
-pub(crate) async fn sampled_health_census()
--> anyhow::Result<Option<aios_database::data_interface::dbnum_consistency::ConsistencySummary>> {
+pub(crate) async fn sampled_health_census(
+    increment: &Arc<IncrementHost>,
+) -> anyhow::Result<Option<aios_database::data_interface::dbnum_consistency::ConsistencySummary>> {
     let key = format!(
         "{:?}:{}:{}",
-        aios_database::data_interface::watch_scope::dbnums(),
+        increment.watch_dbnums(),
         aios_database::options::data_face().as_str(),
-        aios_database::data_interface::initialization_phase::InitializationCoordinator::global()
-            .snapshot()
-            .model_ready
+        increment.initialization_snapshot().model_ready
     );
     let mut cache = HEALTH_CENSUS.lock().unwrap();
     if cache.key != key {
@@ -404,9 +406,11 @@ pub(crate) async fn sampled_health_census()
     {
         cache.pending = true;
         cache.started = Some(std::time::Instant::now());
+        let inc = Arc::clone(increment);
         tokio::spawn(async move {
             let result =
-                aios_database::data_interface::dbnum_consistency::health_summary(&aios_core::SUL_DB).await;
+                aios_database::data_interface::dbnum_consistency::health_summary(&aios_core::SUL_DB, &inc)
+                    .await;
             let mut cache = HEALTH_CENSUS.lock().unwrap();
             cache.pending = false;
             if cache.key == key {
@@ -475,7 +479,11 @@ pub(crate) fn model_capabilities() -> Value {
     })
 }
 
-pub(crate) fn room_feature_status(store_connected: bool, worker_alive: bool) -> Value {
+pub(crate) fn room_feature_status(
+    increment: &IncrementHost,
+    store_connected: bool,
+    worker_alive: bool,
+) -> Value {
     use aios_database::fast_model::room_resident::ResidentLifecycle;
 
     if !aios_database::options::room_membership() {
@@ -484,8 +492,7 @@ pub(crate) fn room_feature_status(store_connected: bool, worker_alive: bool) -> 
     if !store_connected {
         return json!({"status": "degraded", "reason": "process store unavailable"});
     }
-    let initialization =
-        aios_database::data_interface::initialization_phase::InitializationCoordinator::global().snapshot();
+    let initialization = increment.initialization_snapshot();
     // `Degraded`（ADR-073 D8–D11）：模型在、计算器照常冻，只是 `problems` 点名的面板 / 库不在
     let (generation, problems) = match aios_database::fast_model::room_resident::lifecycle() {
         ResidentLifecycle::Ready { generation, .. } => (generation, Vec::new()),
@@ -586,7 +593,17 @@ pub(crate) fn room_feature_status(store_connected: bool, worker_alive: bool) -> 
 /// - `Degraded` → `allow_degraded = true` 显式确认后放行，否则 409 `room_init_degraded`；
 /// - `Loading`（或启动期 `startup_rooms_pending` 尚未评估）→ 409 `room_init_loading`；
 /// - `Blocked` → 409 `room_init_blocked`。
-pub(crate) fn check_room_init_gate(allow_degraded: bool) -> Result<(), ApiError> {
+pub(crate) fn check_room_init_gate(
+    increment: &IncrementHost,
+    allow_degraded: bool,
+) -> Result<(), ApiError> {
+    check_room_init_gate_with(allow_degraded, increment.startup_rooms_pending())
+}
+
+pub(crate) fn check_room_init_gate_with(
+    allow_degraded: bool,
+    startup_rooms_pending: bool,
+) -> Result<(), ApiError> {
     use aios_database::fast_model::room_resident::{self, ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE};
 
     if !aios_database::options::room_membership() {
@@ -623,9 +640,7 @@ pub(crate) fn check_room_init_gate(allow_degraded: bool) -> Result<(), ApiError>
             "progress": room_resident::progress(),
         }))),
         ResidentLifecycle::Disabled { source }
-            if source == STARTUP_NOT_EVALUATED_SOURCE
-                && aios_database::data_interface::initialization_phase::InitializationCoordinator::global()
-                    .startup_rooms_pending() =>
+            if source == STARTUP_NOT_EVALUATED_SOURCE && startup_rooms_pending =>
         {
             Err(ApiError::coded(
                 StatusCode::CONFLICT,
@@ -662,7 +677,11 @@ pub(crate) fn check_room_init_gate(allow_degraded: bool) -> Result<(), ApiError>
 }
 
 /// 供 `GET /api/v1/setup/state` 返回的房间门禁摘要。
-pub(crate) fn room_gate_summary_json(mode: &str) -> Value {
+pub(crate) fn room_gate_summary_json(increment: &IncrementHost, mode: &str) -> Value {
+    room_gate_summary_json_with(mode, increment.startup_rooms_pending())
+}
+
+pub(crate) fn room_gate_summary_json_with(mode: &str, startup_rooms_pending: bool) -> Value {
     use aios_database::fast_model::room_resident::{self, ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE};
 
     let required = aios_database::options::room_membership();
@@ -737,9 +756,8 @@ pub(crate) fn room_gate_summary_json(mode: &str) -> Value {
             })
         }
         ResidentLifecycle::Disabled { source } => {
-            let startup_pending = source == STARTUP_NOT_EVALUATED_SOURCE
-                && aios_database::data_interface::initialization_phase::InitializationCoordinator::global()
-                    .startup_rooms_pending();
+            let startup_pending =
+                source == STARTUP_NOT_EVALUATED_SOURCE && startup_rooms_pending;
             if startup_pending {
                 json!({
                     "required": true,

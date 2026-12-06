@@ -303,8 +303,11 @@ impl InMemoryCataLocator {
 
     /// 端到端构建：读 `dbnum_watermark` 得各库文件身份 → 扫描各库 `ref0` 集（带磁盘指纹缓存）。
     /// `project`：工程名（legacy/compare 回读语义需要 + `file_of` 返回）。
-    pub async fn build_for_project(project: &str) -> anyhow::Result<Self> {
-        Self::build_for_project_on(&SUL_DB, get_db_option(), project).await
+    pub async fn build_for_project(
+        project: &str,
+        watch_policy: &aios_increment::WatchPolicy,
+    ) -> anyhow::Result<Self> {
+        Self::build_for_project_on(&SUL_DB, get_db_option(), project, watch_policy).await
     }
 
     /// 同 [`Self::build_for_project`]，文件身份从 `db` 读、目录根按 `option` 解析。不是本进程的库就每次
@@ -313,6 +316,7 @@ impl InMemoryCataLocator {
         db: &Surreal<Any>,
         option: &DbOption,
         project: &str,
+        watch_policy: &aios_increment::WatchPolicy,
     ) -> anyhow::Result<Self> {
         let cacheable = is_process_db(db);
         let manifest_version = DEPENDENCY_MANIFEST_VERSION.load(Ordering::SeqCst);
@@ -345,7 +349,7 @@ impl InMemoryCataLocator {
                 },
             );
         }
-        if crate::data_interface::watch_scope::active() {
+        if watch_policy.active() {
             if manifest.is_empty() {
                 anyhow::bail!("监听限定模式缺少经优先级裁决的 CATA 依赖清单");
             }
@@ -382,8 +386,8 @@ impl InMemoryCataLocator {
         let index_candidates = dbnum_files
             .iter()
             .filter(|(dbnum, entry)| {
-                !crate::data_interface::watch_scope::active()
-                    || should_eager_index_identity(**dbnum, &entry.db_type, &selected_cata)
+                !watch_policy.active()
+                    || should_eager_index_identity(**dbnum, &entry.db_type, &selected_cata, watch_policy)
             })
             .map(|(dbnum, entry)| (*dbnum, entry.clone()))
             .collect::<Vec<_>>();
@@ -713,12 +717,17 @@ async fn load_dbnum_files_from_watermark_on(
     Ok(out)
 }
 
-fn should_eager_index_identity(dbnum: u32, db_type: &str, selected_cata: &HashSet<u32>) -> bool {
+fn should_eager_index_identity(
+    dbnum: u32,
+    db_type: &str,
+    selected_cata: &HashSet<u32>,
+    watch_policy: &aios_increment::WatchPolicy,
+) -> bool {
     if db_type.eq_ignore_ascii_case("CATA") {
         return selected_cata.contains(&dbnum);
     }
     if db_type.eq_ignore_ascii_case("DESI") {
-        return crate::data_interface::watch_scope::admits(dbnum);
+        return watch_policy.admits(dbnum);
     }
     // PROP 只建立 Ref0 身份索引，不解析属性、不进入批次。其它元数据文件没有
     // CATA 几何依赖归属，避免为数百个 SYSTEM/MISC 文件做无意义的全索引。
@@ -1778,6 +1787,7 @@ pub struct LazyFallbackOutcome {
 pub async fn ensure_cata_refnos_parsed(
     project: &str,
     seeds: &[RefU64],
+    watch_policy: &aios_increment::WatchPolicy,
 ) -> anyhow::Result<LazyFallbackOutcome> {
     if seeds.is_empty() {
         return Ok(LazyFallbackOutcome::default());
@@ -1785,7 +1795,7 @@ pub async fn ensure_cata_refnos_parsed(
     let _guard = LAZY_CATA_FALLBACK_LOCK.lock().await;
 
     // 1. 定位器（内存，复用 dbnum_watermark + ref0 缓存）。
-    let locator = InMemoryCataLocator::build_for_project(project).await?;
+    let locator = InMemoryCataLocator::build_for_project(project, watch_policy).await?;
 
     // 2. 小闭包 → 行（与三个写入点同一条闭包路，只收 CATA）。
     let seeds: BTreeSet<RefU64> = seeds.iter().copied().collect();
@@ -1802,7 +1812,8 @@ pub async fn ensure_cata_refnos_parsed(
     }
 
     // 3. 落库：目录行只有这一个出口（`Fresh` 命中即零成本；文件前移的先 Replace 刷新）。
-    let report = super::cata_dependency::persist_resolved_rows(project, &rows).await?;
+    let report =
+        super::cata_dependency::persist_resolved_rows(project, &rows, watch_policy).await?;
     crate::data_interface::batch_worker::note_dependency_progress(
         "dependency_write",
         None,
@@ -1834,13 +1845,16 @@ mod tests {
     #[test]
     fn watch_scope_indexes_prop_identity_without_reopening_unwatched_design() {
         let selected_cata = HashSet::from([7600]);
+        let policy = aios_increment::WatchPolicy::new(vec![8000], aios_increment::Origin::Config);
         assert!(
-            should_eager_index_identity(5200, "PROP", &selected_cata),
+            should_eager_index_identity(5200, "PROP", &selected_cata, &policy),
             "PROP Ref0 身份必须可用于把非 CATA 引用排除出必需闭包"
         );
-        assert!(should_eager_index_identity(7600, "CATA", &selected_cata));
-        assert!(!should_eager_index_identity(7355, "CATA", &selected_cata));
-        assert!(!should_eager_index_identity(8191, "DICT", &selected_cata));
+        assert!(should_eager_index_identity(7600, "CATA", &selected_cata, &policy));
+        assert!(!should_eager_index_identity(7355, "CATA", &selected_cata, &policy));
+        assert!(!should_eager_index_identity(8191, "DICT", &selected_cata, &policy));
+        assert!(!should_eager_index_identity(7997, "DESI", &selected_cata, &policy));
+        assert!(should_eager_index_identity(8000, "DESI", &selected_cata, &policy));
     }
 
     #[test]
@@ -2019,13 +2033,8 @@ mod tests {
 
     #[test]
     fn a_locator_built_on_another_database_is_not_cached() {
-        use crate::data_interface::watch_scope;
         // 建 locator 的收尾会 flush_on 进程级解析失败账本，和 parse_error 的测试共用一把锁。
         crate::data_interface::parse_error::with_ledger_locked(async {
-            // 监听限定域是进程级的，跟着 DbOption.toml 的 watch_dbnums 走；开着时依赖清单为空，
-            // build_for_project_on 直接报错。这条测的是缓存，先压成空表，收尾还原成未解析。
-            let _watch = watch_scope::test_guard();
-            watch_scope::set_dbnums_for_tests(Vec::new(), watch_scope::Origin::Config);
             let db = surrealdb::engine::any::connect("mem://").await.unwrap();
             db.use_ns("cata").use_db("uncached").await.unwrap();
             let project = format!("Q5Uncached{}", std::process::id());
@@ -2035,15 +2044,19 @@ mod tests {
             option.mdb_name = format!("Q5UNCACHED-{}", std::process::id());
             option.project_dirs = None;
 
-            let locator = InMemoryCataLocator::build_for_project_on(&db, &option, &project)
-                .await
-                .unwrap();
+            let locator = InMemoryCataLocator::build_for_project_on(
+                &db,
+                &option,
+                &project,
+                &aios_increment::WatchPolicy::unrestricted(),
+            )
+            .await
+            .unwrap();
             assert_eq!(locator.dbnum_count(), 0);
             assert!(
                 !LOCATOR_CACHE.lock().await.contains_key(&project),
                 "非本进程库建出的 locator 不得写进缓存"
             );
-            watch_scope::clear_for_tests();
         });
     }
 

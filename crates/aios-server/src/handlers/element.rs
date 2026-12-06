@@ -64,11 +64,11 @@ pub async fn element_attributes(
         .element_attributes
         .get()
         .await
-        .map_err(ApiError::from_domain)?;
+        .map_err(|e| ApiError::from_domain_on(&state.increment, e))?;
     let response = tokio::task::spawn_blocking(move || service.read(refno))
         .await
         .map_err(|error| ApiError::from_domain(anyhow::anyhow!("attribute task failed: {error}")))?
-        .map_err(ApiError::from_domain)?;
+        .map_err(|e| ApiError::from_domain_on(&state.increment, e))?;
     serde_json::to_value(response)
         .map(Json)
         .map_err(|error| ApiError::from_domain(error.into()))
@@ -86,7 +86,7 @@ pub async fn element_ensure(
         .element_attributes
         .get()
         .await
-        .map_err(ApiError::from_domain)?;
+        .map_err(|e| ApiError::from_domain_on(&state.increment, e))?;
     let response = service.ensure(refno, req.depth).await.map_err(|error| {
         let message = format!("{error:#}");
         if message.contains("DATA_FACE_INGEST_OWNS_CACHE") {
@@ -104,7 +104,7 @@ pub async fn element_ensure(
                 message,
             )
         } else {
-            ApiError::from_domain(error)
+            ApiError::from_domain_on(&state.increment, error)
         }
     })?;
     serde_json::to_value(response)
@@ -143,7 +143,7 @@ pub async fn element_rooms(
         .direct_tree
         .get()
         .await
-        .map_err(ApiError::from_domain)?;
+        .map_err(|e| ApiError::from_domain_on(&state.increment, e))?;
     crate::room_membership_api::element_rooms(
         refno,
         tree,
@@ -155,7 +155,7 @@ pub async fn element_rooms(
         if error.is::<crate::room_membership_api::ContainerScope>() {
             ApiError::container(format!("{error:#}"))
         } else {
-            ApiError::from_domain(error)
+            ApiError::from_domain_on(&state.increment, error)
         }
     })
 }

@@ -454,7 +454,7 @@ pub async fn rooms_rule_preview(
 /// - 逐库重算在就绪 / 有缺口之下跑；单库失败不盖 `model_room_generation`——电平型欠账留着，下个任务自动补。
 /// - 逐库重算开工拿守卫（`room_resident::start_edge_recompute`）：相位 / 库数 / 「在飞」一次
 pub async fn rooms_rebuild(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     _body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
     use aios_database::fast_model::room_reinit as reinit;
@@ -487,7 +487,11 @@ pub async fn rooms_rebuild(
     // `room_build.reinit` 随时看得到；收尾落进 `room_build:main`，重启后仍可查。
     let receipt =
         reinit::ReinitRun::open(reinit::TRIGGER_ROOMS_REBUILD, reinit::ReinitStage::Clear);
-    tokio::spawn(run_rooms_rebuild(ticket, receipt));
+    tokio::spawn(run_rooms_rebuild(
+        ticket,
+        receipt,
+        state.increment.clone(),
+    ));
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({
@@ -546,12 +550,11 @@ pub(crate) async fn clear_room_rebuild_edges_on(
 pub(crate) async fn run_rooms_rebuild(
     mut ticket: aios_database::fast_model::room_resident::RebuildTicket,
     mut receipt: aios_database::fast_model::room_reinit::ReinitRun<'static>,
+    increment: std::sync::Arc<aios_database::data_interface::increment_host::IncrementHost>,
 ) {
     use aios_database::fast_model::room_load::RoomLoadPolicy;
     use aios_database::fast_model::room_reinit::{self as reinit, RecordSettle, ReinitStage};
     use aios_database::fast_model::room_resident as resident;
-    let initialization =
-        aios_database::data_interface::initialization_phase::InitializationCoordinator::global();
     // S0：持开工前对齐的那把串行锁，直到新模型装上、状态翻过（S7）。拿到锁时排在前面的那一趟对齐已经走完——
     let refresh_guard = resident::hold_refresh_lock().await;
     ticket.reassert_loading();
@@ -641,8 +644,8 @@ pub(crate) async fn run_rooms_rebuild(
         invalidated.parked_reverse
     );
     // 启动首建还没结算过（上次启动没建起来）时，这一趟顶替它：协调器回到「初始化中」。放在清理提交之后——
-    if initialization.startup_rooms_pending() {
-        initialization.begin_startup_rooms();
+    if increment.startup_rooms_pending() {
+        increment.begin_startup_rooms();
     }
 
     // S5：全部重新生成——分组与面板几何的缓存一律不读，只认设计文件；生成之后照旧写回。
@@ -659,7 +662,7 @@ pub(crate) async fn run_rooms_rebuild(
             let error = reinit::generate_failure(error);
             receipt.note_generate_failed(reinit::generating_stage_now(), format!("{error:#}"));
             resident::record_startup_init(Err(&error)).await;
-            initialization.fail_startup_rooms("blocked", format!("{error:#}"));
+            increment.fail_startup_rooms("blocked", format!("{error:#}"));
             receipt.finish().await;
             return;
         }
@@ -707,12 +710,12 @@ pub(crate) async fn run_rooms_rebuild(
     let _flight = resident::start_edge_recompute(dbnums.len());
     receipt.begin_recompute(dbnums.len());
     resident::record_startup_init(Ok(&outcome)).await;
-    initialization.settle_startup_rooms();
+    increment.settle_startup_rooms();
     if aios_database::options::data_face().is_read_through() {
-        let _ = initialization.open_model_phase();
-        let _ = initialization.mark_model_ready();
+        let _ = increment.open_model_phase();
+        let _ = increment.mark_model_ready();
     } else {
-        aios_database::data_interface::batch_scheduler::BatchScheduler::global().wake();
+        increment.wake();
     }
     // 新模型装上、状态翻过了，串行锁到此放开：下面逐库要拿库任务锁，而持着库任务锁的任务正等着这把锁。
     drop(refresh_guard);

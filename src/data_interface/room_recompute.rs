@@ -268,8 +268,8 @@ fn evaluate_alignment_debt(
         // 重算」是假欠账：`owed_dbnums` / `owed_outside_scope` 会长期挂着这些库，运维看不出真正
         // 欠账的是哪几个设计库（2026-11-17 现场 17 个 Meta 库全在 outside_scope）。判据与
         // `batch_worker::room_half_applies` / `model_coverage::meta_library_is_vacuously_current` 同一处。
-        if crate::data_interface::initialization_phase::DataPhase::of_db_type(&state.db_type)
-            == crate::data_interface::initialization_phase::DataPhase::Meta
+        if crate::data_interface::increment_host::DataPhase::of_db_type(&state.db_type)
+            == crate::data_interface::increment_host::DataPhase::Meta
         {
             continue;
         }
@@ -993,8 +993,8 @@ pub fn room_rebuild_targets(
             registered
                 .iter()
                 .filter(|(_, db_type)| {
-                    crate::data_interface::initialization_phase::DataPhase::of_db_type(db_type)
-                        != crate::data_interface::initialization_phase::DataPhase::Meta
+                    crate::data_interface::increment_host::DataPhase::of_db_type(db_type)
+                        != crate::data_interface::increment_host::DataPhase::Meta
                 })
                 .map(|(dbnum, _)| *dbnum),
         )
@@ -1520,6 +1520,7 @@ async fn apply_targeted_room_update_for_dbnum(
 /// 4. 所有含房 `dbnum` 检测（及按需增量更新）完成后，推进并持久化最新房间更新时间记录。
 pub(crate) async fn check_and_init_rooms_at_startup(
     outcome: &crate::fast_model::room_resident::StartupInitOutcome,
+    increment: &crate::data_interface::increment_host::IncrementHost,
 ) {
     // Spec 036 FR-033——启动唯一的新增分支：上一次房间重新初始化在库内清理提交之后没有成功收尾，库里的房间数据是残的，
     // 这一次启动接着把它做完（逐库清单换成与重新初始化相同的五路并集），做过就不再往下走。没有那样的回执时它只看一眼
@@ -1609,7 +1610,7 @@ pub(crate) async fn check_and_init_rooms_at_startup(
             // 这一轮没看的库：限定域圈的是增量监测，跳过的库在记录里留白（`hold_unchecked_room_sesnos`）。
             let mut unchecked: BTreeSet<u32> = BTreeSet::new();
             for (dbnum, from_sesno, to_sesno) in outdated_dbnums {
-                if !crate::data_interface::watch_scope::admits(dbnum) {
+                if !increment.watch_admits(dbnum) {
                     println!(
                         "[房间启动检查] dbnum={dbnum} 时间戳超过房间记录，但不在 watch_dbnums 监听范围内，跳过（本轮不检查，水位不推进）"
                     );
@@ -3070,9 +3071,11 @@ fn sweep_guard_skip_reason(paused: bool, edge_recompute_in_flight: bool) -> Opti
 /// * 单库的 `try_lock_dbnum_task` 拿不到 = 那个库有任务在飞，跳过它且不占每拍名额。
 /// 单库失败不中断整轮：记进 `note_recompute_attempt`，按指数退避 + 轮转推进，连续同因失败不刷任务表。
 /// 有跨库停放命中的库排在本拍最前，有模型行的库优先沿准入链走定向重算（#153 方案 S），链断或定不了时退整库。
-async fn sweep_once() -> SweepOutcome {
+async fn sweep_once(
+    increment: &crate::data_interface::increment_host::IncrementHost,
+) -> SweepOutcome {
     if let Some(reason) = sweep_guard_skip_reason(
-        crate::data_interface::batch_scheduler::BatchScheduler::global().is_paused(),
+        increment.is_paused(),
         crate::fast_model::room_resident::progress().edge_recompute_in_flight,
     ) {
         return SweepOutcome::skipped(reason);
@@ -3230,17 +3233,16 @@ pub(crate) fn trigger_immediate_debt_sweep() {
     {
         return;
     }
-    if tokio::runtime::Handle::try_current().is_ok() {
-        ensure_debt_sweep_started();
-    }
     DEBT_SWEEP_NOTIFY.notify_one();
 }
 
 /// 起清扫器（只起一次）。形状照 `native_runtime` 的 `OnceLock` 那套。
-pub fn ensure_debt_sweep_started() {
+pub fn ensure_debt_sweep_started(
+    increment: std::sync::Arc<crate::data_interface::increment_host::IncrementHost>,
+) {
     static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     STARTED.get_or_init(|| {
-        tokio::spawn(async {
+        tokio::spawn(async move {
             let mut immediate_followup = false;
             loop {
                 if immediate_followup {
@@ -3251,8 +3253,12 @@ pub fn ensure_debt_sweep_started() {
                         _ = DEBT_SWEEP_NOTIFY.notified() => {}
                     }
                 }
-                immediate_followup =
-                    run_sweep_tick_in(&LAST_SWEEP, &DEBT_SWEEP_STATE, sweep_once()).await;
+                immediate_followup = run_sweep_tick_in(
+                    &LAST_SWEEP,
+                    &DEBT_SWEEP_STATE,
+                    sweep_once(&increment),
+                )
+                .await;
             }
         });
     });

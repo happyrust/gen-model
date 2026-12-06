@@ -657,7 +657,10 @@ async fn debt_sweep_records_targeted_scope_roots_and_task_payload() {
 #[test]
 fn debt_sweep_targeted_execution_shares_core_and_clears_only_consumed_parked_after_stamp() {
     let source = include_str!("../room_recompute.rs");
-    let sweep = function_body(source, "async fn sweep_once() -> SweepOutcome {");
+    let sweep = function_body(
+        source,
+        "async fn sweep_once(\n    increment: &crate::data_interface::increment_host::IncrementHost,\n) -> SweepOutcome {",
+    );
     assert!(sweep.contains("recompute_dbnum_room_edges_for_debt_sweep"), "sweep_once 必须接入方案 S 的定向优先执行体: {sweep}");
     let body = function_body(
         source,
@@ -763,7 +766,9 @@ fn the_room_only_recompute_is_wired_after_the_durable_barrier_and_before_task_en
     let worker = concat!(
         include_str!("../batch_worker/task_context.rs"),
         "\n",
-        include_str!("../batch_worker/failure_ledger.rs"),
+        include_str!("../increment_host.rs"),
+        "\n",
+        include_str!("../../../crates/aios-increment/src/failure.rs"),
         "\n",
         include_str!("../batch_worker/runner.rs"),
         "\n",
@@ -1413,7 +1418,9 @@ fn the_targeted_recompute_falls_back_to_the_whole_library_when_the_reverse_looku
     let worker = concat!(
         include_str!("../batch_worker/task_context.rs"),
         "\n",
-        include_str!("../batch_worker/failure_ledger.rs"),
+        include_str!("../increment_host.rs"),
+        "\n",
+        include_str!("../../../crates/aios-increment/src/failure.rs"),
         "\n",
         include_str!("../batch_worker/runner.rs"),
         "\n",
@@ -1588,7 +1595,9 @@ fn the_library_recompute_reads_back_the_durable_geometry_of_roots_outside_the_pr
         concat!(
         include_str!("../batch_worker/task_context.rs"),
         "\n",
-        include_str!("../batch_worker/failure_ledger.rs"),
+        include_str!("../increment_host.rs"),
+        "\n",
+        include_str!("../../../crates/aios-increment/src/failure.rs"),
         "\n",
         include_str!("../batch_worker/runner.rs"),
         "\n",

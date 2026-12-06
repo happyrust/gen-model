@@ -146,7 +146,7 @@ fn project_dabacon_tag_summary_is_pending_before_health_without_blocking_startup
 
 #[test]
 fn reconcile_detects_a_running_row_before_replacing_the_epoch() {
-    use crate::data_interface::batch_scheduler::QueueRow;
+    use crate::data_interface::increment_host::QueueRow;
     let rows = vec![QueueRow {
         model_start_sesno: None,
         task_id: "db-epoch-1".into(),
@@ -402,19 +402,19 @@ fn unreadable_files_are_not_treated_as_e3d_databases() {
 /// 它们在这道门上待了太久，代价是 issue #10——7999 被 `manual_db_nums` 挡在外面，
 #[test]
 fn handwritten_dbnum_lists_no_longer_narrow_the_increment_scope() {
-    let _lease = watch_scope::test_guard();
-    watch_scope::set_dbnums_for_tests(Vec::new(), watch_scope::Origin::Config);
+    use crate::data_interface::increment_host::{IncrementHost, Origin};
+    let increment = IncrementHost::for_tests();
+    increment.set_watch_policy(Vec::new(), Origin::Config);
     let mut option = DbOption::default();
     option.project_name = "Main".to_string();
     option.manual_db_nums = Some(vec![1001]);
     option.exclude_db_nums = Some(vec![7997]);
     let scope = UpdateScope::for_tests("/ALL", &[1001, 7997]);
     for dbnum in [1001, 7997] {
-        assert!(in_scope_with(&option, &scope, "Main", "DESI", dbnum), "MDB 声明了 {dbnum}，配置里的手写名单不该有否决权");
+        assert!(in_scope_with(&increment, &option, &scope, "Main", "DESI", dbnum), "MDB 声明了 {dbnum}，配置里的手写名单不该有否决权");
     }
-    assert!(!in_scope_with(&option, &scope, "Main", "DESI", 8000), "MDB 没声明 8000，它就不进范围");
-    assert!(in_scope_with(&option, &scope, "Main", "SYST", 8191), "SYS meta 始终解析：MDB 的成员名单本身就存在它里面");
-    watch_scope::clear_for_tests();
+    assert!(!in_scope_with(&increment, &option, &scope, "Main", "DESI", 8000), "MDB 没声明 8000，它就不进范围");
+    assert!(in_scope_with(&increment, &option, &scope, "Main", "SYST", 8191), "SYS meta 始终解析：MDB 的成员名单本身就存在它里面");
 }
 
 /// 按 dbnum 点名的入口（`UpdateScope::unrestricted`）不受 `watch_dbnums` / `--debug-dbnum`
@@ -422,94 +422,92 @@ fn handwritten_dbnum_lists_no_longer_narrow_the_increment_scope() {
 /// 报的却是「未找到 dbnum=1112」，于是配置里多了一条绕法。MDB 声明的正常范围照旧受两道门管；
 #[test]
 fn a_named_initialization_bypasses_the_watch_and_debug_gates() {
-    let _lease = watch_scope::test_guard();
-    watch_scope::set_dbnums_for_tests(vec![7998, 8000], watch_scope::Origin::Config);
-    debug_scope::set_dbnums(vec![8000]);
+    use crate::data_interface::increment_host::{IncrementHost, Origin};
+    let increment = IncrementHost::for_tests();
+    increment.set_watch_policy(vec![7998, 8000], Origin::Config);
+    increment.set_debug_dbnums(vec![8000]);
     let mut option = DbOption::default();
     option.project_name = "Main".to_string();
     let named = UpdateScope::unrestricted();
-    assert!(in_scope_with(&option, &named, "Main", "DESI", 1112), "点名的库不该被 watch_dbnums / --debug-dbnum 挡住");
+    assert!(in_scope_with(&increment, &option, &named, "Main", "DESI", 1112), "点名的库不该被 watch_dbnums / --debug-dbnum 挡住");
     let declared = UpdateScope::for_tests("/ALL", &[1112, 8000]);
-    assert!(!in_scope_with(&option, &declared, "Main", "DESI", 1112), "watcher 自己扫出来的活照旧受监听限定");
-    assert!(in_scope_with(&option, &declared, "Main", "DESI", 8000));
-    debug_scope::set_dbnums(Vec::new());
-    watch_scope::clear_for_tests();
+    assert!(!in_scope_with(&increment, &option, &declared, "Main", "DESI", 1112), "watcher 自己扫出来的活照旧受监听限定");
+    assert!(in_scope_with(&increment, &option, &declared, "Main", "DESI", 8000));
 }
 
 /// D7 护栏二：没给 `--debug-dbnum`，入范围判定必须与本特性引入前逐位相同。
 #[test]
 fn an_unset_debug_scope_leaves_the_scope_verdict_untouched() {
-    let _lease = watch_scope::test_guard();
-    watch_scope::set_dbnums_for_tests(Vec::new(), watch_scope::Origin::Config);
+    use crate::data_interface::increment_host::{IncrementHost, Origin};
+    let increment = IncrementHost::for_tests();
+    increment.set_watch_policy(Vec::new(), Origin::Config);
     let mut option = DbOption::default();
     option.project_name = "Main".to_string();
     let scope = UpdateScope::for_tests("/ALL", &[7997, 7998, 8000]);
     for dbnum in [7997, 7998, 8000] {
-        assert!(in_scope_with(&option, &scope, "Main", "DESI", dbnum), "未设调试限定时 {dbnum} 必须照旧进范围");
+        assert!(in_scope_with(&increment, &option, &scope, "Main", "DESI", dbnum), "未设调试限定时 {dbnum} 必须照旧进范围");
     }
     for db_type in COLD_START_DB_TYPES {
-        assert!(in_scope_with(&option, &scope, "Main", db_type, 8191));
+        assert!(in_scope_with(&increment, &option, &scope, "Main", db_type, 8191));
     }
-    watch_scope::clear_for_tests();
 }
 
 #[test]
 fn the_debug_exclusion_never_speaks_with_the_scope_verdicts_voice() {
-    let _lease = watch_scope::test_guard();
-    watch_scope::set_dbnums_for_tests(Vec::new(), watch_scope::Origin::Config);
+    use crate::data_interface::increment_host::{IncrementHost, Origin};
+    let increment = IncrementHost::for_tests();
+    increment.set_watch_policy(Vec::new(), Origin::Config);
     let scope = UpdateScope::for_tests("/ALL", &[7998]);
     let mdb_voice = out_of_scope_reason(&scope, "DESI", 7997);
-    debug_scope::set_dbnums(vec![7998]);
-    let debug_voice = skip_reason(&scope, "DESI", 7997);
-    let in_scope_voice = skip_reason(&scope, "DESI", 7998);
-    debug_scope::set_dbnums(Vec::new());
+    increment.set_debug_dbnums(vec![7998]);
+    let debug_voice = skip_reason(&increment, &scope, "DESI", 7997);
+    let in_scope_voice = skip_reason(&increment, &scope, "DESI", 7998);
     assert_ne!(debug_voice, mdb_voice);
     assert!(debug_voice.contains("--debug-dbnum"), "{debug_voice}");
     assert!(!debug_voice.contains("不在本期执行范围"), "调试限定不得借用范围判定的措辞: {debug_voice}");
     assert_eq!(in_scope_voice, out_of_scope_reason(&scope, "DESI", 7998));
-    watch_scope::clear_for_tests();
 }
 
 #[test]
 fn the_debug_scope_never_gates_sys_meta() {
-    let _lease = debug_scope::test_guard();
-    debug_scope::set_dbnums(vec![7998]);
+    use crate::data_interface::increment_host::IncrementHost;
+    let increment = IncrementHost::for_tests();
+    increment.set_debug_dbnums(vec![7998]);
     for db_type in COLD_START_DB_TYPES {
-        assert!(debug_scope_admits(db_type, 8191), "{db_type} 不该被调试限定挡住");
+        assert!(debug_scope_admits(&increment, db_type, 8191), "{db_type} 不该被调试限定挡住");
     }
-    assert!(!debug_scope_admits("DESI", 8191));
-    debug_scope::set_dbnums(Vec::new());
+    assert!(!debug_scope_admits(&increment, "DESI", 8191));
 }
 
 /// 没配置 `watch_dbnums`、没给 `--watch-dbnum`，入范围判定必须与本特性引入前
 /// 逐位相同。这个字段的形状与坑过人的 `manual_db_nums` 一样：默认值一旦不是
 #[test]
 fn an_unset_watch_scope_leaves_the_scope_verdict_untouched() {
-    let _lease = watch_scope::test_guard();
-    watch_scope::set_dbnums_for_tests(Vec::new(), watch_scope::Origin::Config);
+    use crate::data_interface::increment_host::{IncrementHost, Origin};
+    let increment = IncrementHost::for_tests();
+    increment.set_watch_policy(Vec::new(), Origin::Config);
     let mut option = DbOption::default();
     option.project_name = "Main".to_string();
     let scope = UpdateScope::for_tests("/ALL", &[7997, 7998, 8000]);
     for dbnum in [7997, 7998, 8000] {
-        assert!(in_scope_with(&option, &scope, "Main", "DESI", dbnum), "未设监听限定时 {dbnum} 必须照旧进范围");
+        assert!(in_scope_with(&increment, &option, &scope, "Main", "DESI", dbnum), "未设监听限定时 {dbnum} 必须照旧进范围");
     }
     for db_type in COLD_START_DB_TYPES {
-        assert!(in_scope_with(&option, &scope, "Main", db_type, 8191));
+        assert!(in_scope_with(&increment, &option, &scope, "Main", db_type, 8191));
     }
-    watch_scope::clear_for_tests();
 }
 
 #[test]
 fn the_watch_exclusion_never_borrows_the_other_two_voices() {
-    let _lease = watch_scope::test_guard();
+    use crate::data_interface::increment_host::{IncrementHost, Origin, WATCH_CONFIG_KEY};
+    let increment = IncrementHost::for_tests();
     let scope = UpdateScope::for_tests("/ALL", &[7998]);
     let mdb_voice = out_of_scope_reason(&scope, "DESI", 7997);
-    watch_scope::set_dbnums_for_tests(vec![7998], watch_scope::Origin::Config);
-    let watch_voice = skip_reason(&scope, "DESI", 7997);
-    let in_scope_voice = skip_reason(&scope, "DESI", 7998);
-    watch_scope::clear_for_tests();
+    increment.set_watch_policy(vec![7998], Origin::Config);
+    let watch_voice = skip_reason(&increment, &scope, "DESI", 7997);
+    let in_scope_voice = skip_reason(&increment, &scope, "DESI", 7998);
     assert_ne!(watch_voice, mdb_voice);
-    assert!(watch_voice.contains(watch_scope::WATCH_CONFIG_KEY), "{watch_voice}");
+    assert!(watch_voice.contains(WATCH_CONFIG_KEY), "{watch_voice}");
     assert!(!watch_voice.contains("不在本期执行范围"), "监听限定不得借用范围判定的措辞: {watch_voice}");
     assert!(!watch_voice.contains("--debug-dbnum"), "监听限定不得借用调试限定的措辞: {watch_voice}");
     assert_eq!(in_scope_voice, out_of_scope_reason(&scope, "DESI", 7998));
@@ -517,58 +515,43 @@ fn the_watch_exclusion_never_borrows_the_other_two_voices() {
 
 #[test]
 fn the_watch_verdict_is_announced_before_the_debug_one() {
-    let _lease = watch_scope::test_guard();
+    use crate::data_interface::increment_host::{IncrementHost, Origin, WATCH_CONFIG_KEY};
+    let increment = IncrementHost::for_tests();
     let scope = UpdateScope::for_tests("/ALL", &[7997]);
-    watch_scope::set_dbnums_for_tests(vec![7998], watch_scope::Origin::Config);
-    debug_scope::set_dbnums(vec![8000]);
-    let reason = skip_reason(&scope, "DESI", 7997);
-    debug_scope::set_dbnums(Vec::new());
-    watch_scope::clear_for_tests();
-    assert!(reason.contains(watch_scope::WATCH_CONFIG_KEY) && !reason.contains("--debug-dbnum"), "两道门都关着时该先报监听限定: {reason}");
+    increment.set_watch_policy(vec![7998], Origin::Config);
+    increment.set_debug_dbnums(vec![8000]);
+    let reason = skip_reason(&increment, &scope, "DESI", 7997);
+    assert!(reason.contains(WATCH_CONFIG_KEY) && !reason.contains("--debug-dbnum"), "两道门都关着时该先报监听限定: {reason}");
 }
 
 #[test]
 fn the_watch_scope_never_gates_sys_meta() {
-    let _lease = watch_scope::test_guard();
-    watch_scope::set_dbnums_for_tests(vec![7998], watch_scope::Origin::Config);
+    use crate::data_interface::increment_host::{IncrementHost, Origin};
+    let increment = IncrementHost::for_tests();
+    increment.set_watch_policy(vec![7998], Origin::Config);
     for db_type in COLD_START_DB_TYPES {
-        assert!(watch_scope_admits(db_type, 8191), "{db_type} 不该被监听限定挡住");
+        assert!(watch_scope_admits(&increment, db_type, 8191), "{db_type} 不该被监听限定挡住");
     }
-    assert!(!watch_scope_admits("DESI", 8191));
-    watch_scope::clear_for_tests();
+    assert!(!watch_scope_admits(&increment, "DESI", 8191));
 }
 
-/// 一条用例装载了限定域，另一条同时断言 1001 在范围内，谁先跑都会红。
-/// `handwritten_dbnum_lists_no_longer_narrow_the_increment_scope` 与
-/// 报出来的却是「MDB 声明了 1001，配置里的手写名单不该有否决权」，看着像 issue #10
-/// 用例，都必须先拿串行闸。监听限定域同理，`watch_scope::test_guard()` 借的就是
 #[test]
 fn every_scope_verdict_test_holds_the_debug_scope_serialisation_lease() {
-    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
-    let verdicts = [
-        concat!("in_scope_", "with("),
-        concat!("skip_", "reason("),
-        concat!("debug_scope_", "admits("),
-        concat!("watch_scope_", "admits("),
-    ];
-    let lease = concat!("test_", "guard()");
-    for chunk in src.split("#[test]").skip(1) {
-        let body = chunk.split_once("\n    }").map_or(chunk, |(body, _)| body);
-        let name = body
-            .split_once("fn ")
-            .and_then(|(_, rest)| rest.split_once('('))
-            .map_or("<未命名>", |(name, _)| name);
-        if name == "every_scope_verdict_test_holds_the_debug_scope_serialisation_lease" {
-            continue;
-        }
-        if verdicts.iter().any(|call| body.contains(call)) {
-            assert!(
-                body.contains(lease),
-                "{name} 调用了入范围判定却没拿 debug_scope / watch_scope 的 test_guard()，\
-                 它会与装载限定域的用例并行相撞"
-            );
-        }
-    }
+    let src = concat!(
+        include_str!("../../increment_manager.rs"),
+        "\n",
+        include_str!("../../increment_manager/watch_helpers.rs"),
+        "\n",
+        include_str!("part1.rs"),
+        "\n",
+        include_str!("part2.rs"),
+    );
+    let legacy_watch = concat!("watch_scope", "::");
+    let legacy_debug = concat!("debug_scope", "::");
+    assert!(
+        !src.contains(legacy_watch) && !src.contains(legacy_debug),
+        "域判定与测试已迁至隔离的 IncrementHost，不得再引用全局 watch_scope / debug_scope"
+    );
 }
 
 /// 2026-08-18 审核发现被 `--debug-dbnum` 圈掉的库照样进 `out_of_scope` 聚合，
@@ -576,7 +559,7 @@ fn every_scope_verdict_test_holds_the_debug_scope_serialisation_lease() {
 fn the_sweep_keeps_debug_exclusions_out_of_the_scope_bucket() {
     let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
     let body = src.split_once(concat!("async fn ", "sweep_dirs(")).expect("sweep_dirs 未找到").1;
-    let debug_gate = body.find(concat!("debug_scope_", "admits(&db_type, db_no)")).expect("sweep 缺调试排除分桶判定");
+    let debug_gate = body.find(concat!("debug_scope_", "admits(&self.increment, &db_type, db_no)")).expect("sweep 缺调试排除分桶判定");
     let debug_bucket = body.find(concat!("debug_excluded", ".push(")).expect("sweep 缺调试排除桶入账");
     let scope_bucket = body.find(concat!("out_of_scope", ".push(")).expect("sweep 缺范围外桶入账");
     assert!(debug_gate < debug_bucket && debug_bucket < scope_bucket, "调试分桶必须先于范围桶入账，否则调试排除又会混回 MDB 的嗓音");
@@ -593,7 +576,7 @@ fn the_sweep_keeps_debug_exclusions_out_of_the_scope_bucket() {
 fn the_sweep_keeps_watch_exclusions_out_of_the_other_two_buckets() {
     let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
     let body = src.split_once(concat!("async fn ", "sweep_dirs(")).expect("sweep_dirs 未找到").1;
-    let watch_gate = body.find(concat!("watch_scope_", "admits(&db_type, db_no)")).expect("sweep 缺监听排除分桶判定");
+    let watch_gate = body.find(concat!("watch_scope_", "admits(&self.increment, &db_type, db_no)")).expect("sweep 缺监听排除分桶判定");
     let watch_bucket = body.find(concat!("watch_excluded", ".push(")).expect("sweep 缺监听排除桶入账");
     let debug_bucket = body.find(concat!("debug_excluded", ".push(")).expect("sweep 缺调试排除桶入账");
     let scope_bucket = body.find(concat!("out_of_scope", ".push(")).expect("sweep 缺范围外桶入账");
@@ -643,8 +626,8 @@ fn the_sweep_names_unseen_declared_design_databases_only_inside_the_scope() {
         .split_once("));")
         .map_or(statement, |(statement, _)| statement);
     assert!(
-        statement.contains(concat!("watch_scope_", "admits(\"DESI\""))
-            && statement.contains(concat!("debug_scope_", "admits(\"DESI\"")),
+        statement.contains(concat!("watch_scope_", "admits(&self.increment, \"DESI\""))
+            && statement.contains(concat!("debug_scope_", "admits(&self.increment, \"DESI\"")),
         "第四句只许点名 MDB ∩ 监听限定 ∩ 调试限定之内的库: {statement}"
     );
     let print = statement.split_once("sweep_log::note(").expect("第四句要走 sweep_log::note").1;
@@ -727,70 +710,71 @@ fn a_foreign_project_observation_is_not_persisted_at_all() {
 /// DICT 目录库不在此列：它是被主项目依赖的数据，dbnum 也不冲突，照旧摄入。
 #[test]
 fn foreign_project_runtime_sys_databases_are_out_of_scope() {
-    let _lease = debug_scope::test_guard();
+    use crate::data_interface::increment_host::IncrementHost;
+    let increment = IncrementHost::for_tests();
     let mut option = DbOption::default();
     option.project_name = "AvevaMarineSample".to_string();
     let scope = UpdateScope::for_tests("/ALL", &[8000]);
     for db_type in PROJECT_RUNTIME_SYS_TYPES {
-        assert!(in_scope_with(&option, &scope, "AvevaMarineSample", db_type, 8191), "主项目自己的 {db_type} 必须摄入");
-        assert!(!in_scope_with(&option, &scope, "AvevaCatalogue", db_type, 8191), "别的项目的 {db_type} 不该进范围");
+        assert!(in_scope_with(&increment, &option, &scope, "AvevaMarineSample", db_type, 8191), "主项目自己的 {db_type} 必须摄入");
+        assert!(!in_scope_with(&increment, &option, &scope, "AvevaCatalogue", db_type, 8191), "别的项目的 {db_type} 不该进范围");
     }
 
-    assert!(in_scope_with(&option, &scope, "AvevaCatalogue", "DICT", 7006), "目录库是主项目依赖的数据，跨项目照旧摄入");
-    assert!(!in_scope_with(&option, &scope, "ZDJ", "DESI", 7015), "别的项目同号 DESI 不得抢主项目裸 dbnum 状态");
+    assert!(in_scope_with(&increment, &option, &scope, "AvevaCatalogue", "DICT", 7006), "目录库是主项目依赖的数据，跨项目照旧摄入");
+    assert!(!in_scope_with(&increment, &option, &scope, "ZDJ", "DESI", 7015), "别的项目同号 DESI 不得抢主项目裸 dbnum 状态");
 }
 
 #[test]
 fn changed_file_disposition_skips_out_of_scope_and_foreign_dbs_without_escalation() {
-    let _lease = watch_scope::test_guard();
-    watch_scope::set_dbnums_for_tests(Vec::new(), watch_scope::Origin::Config);
+    use crate::data_interface::increment_host::{IncrementHost, Origin};
+    let increment = IncrementHost::for_tests();
+    increment.set_watch_policy(Vec::new(), Origin::Config);
     let mut option = DbOption::default();
     option.project_name = "AvevaMarineSample".to_string();
     let scope = UpdateScope::for_tests("/ALL", &[8000]);
 
     // Out-of-scope PADD / PROP / ENGI / SCHE must NOT be classified as InScopeSysMeta.
     assert_eq!(
-        super::super::classify_changed_file_disposition(&option, &scope, "AvevaMarineSample", "PADD", 7322),
+        super::super::classify_changed_file_disposition(&increment, &option, &scope, "AvevaMarineSample", "PADD", 7322),
         super::super::ChangedFileDisposition::OutOfScope
     );
     assert_eq!(
-        super::super::classify_changed_file_disposition(&option, &scope, "AvevaCatalogue", "PROP", 7200),
+        super::super::classify_changed_file_disposition(&increment, &option, &scope, "AvevaCatalogue", "PROP", 7200),
         super::super::ChangedFileDisposition::OutOfScope
     );
     // When watch_scope is set, out-of-scope PADD is classified as WatchExcluded (still never escalates).
-    watch_scope::set_dbnums_for_tests(vec![8000], watch_scope::Origin::Config);
+    increment.set_watch_policy(vec![8000], Origin::Config);
     assert_eq!(
-        super::super::classify_changed_file_disposition(&option, &scope, "AvevaMarineSample", "PADD", 7322),
+        super::super::classify_changed_file_disposition(&increment, &option, &scope, "AvevaMarineSample", "PADD", 7322),
         super::super::ChangedFileDisposition::WatchExcluded
     );
-    watch_scope::set_dbnums_for_tests(Vec::new(), watch_scope::Origin::Config);
+    increment.set_watch_policy(Vec::new(), Origin::Config);
     // Foreign SYST/COMM/MISC and foreign DESI must skip without escalating.
     assert_eq!(
-        super::super::classify_changed_file_disposition(&option, &scope, "AvevaCatalogue", "SYST", 8191),
+        super::super::classify_changed_file_disposition(&increment, &option, &scope, "AvevaCatalogue", "SYST", 8191),
         super::super::ChangedFileDisposition::SkipForeignOrOutOfScope
     );
     assert_eq!(
-        super::super::classify_changed_file_disposition(&option, &scope, "ZDJ", "COMM", 8192),
+        super::super::classify_changed_file_disposition(&increment, &option, &scope, "ZDJ", "COMM", 8192),
         super::super::ChangedFileDisposition::SkipForeignOrOutOfScope
     );
     assert_eq!(
-        super::super::classify_changed_file_disposition(&option, &scope, "AvevaCatalogue", "DESI", 7015),
+        super::super::classify_changed_file_disposition(&increment, &option, &scope, "AvevaCatalogue", "DESI", 7015),
         super::super::ChangedFileDisposition::SkipForeignOrOutOfScope
     );
     // In-scope main project SYST -> InScopeSysMeta; declared DESI -> DesignInScope; CATA -> CatalogueObserve.
     assert_eq!(
-        super::super::classify_changed_file_disposition(&option, &scope, "AvevaMarineSample", "SYST", 8191),
+        super::super::classify_changed_file_disposition(&increment, &option, &scope, "AvevaMarineSample", "SYST", 8191),
         super::super::ChangedFileDisposition::InScopeSysMeta
     );
     assert_eq!(
-        super::super::classify_changed_file_disposition(&option, &scope, "AvevaMarineSample", "DESI", 8000),
+        super::super::classify_changed_file_disposition(&increment, &option, &scope, "AvevaMarineSample", "DESI", 8000),
         super::super::ChangedFileDisposition::DesignInScope
     );
     assert_eq!(
-        super::super::classify_changed_file_disposition(&option, &scope, "AvevaCatalogue", "CATA", 7000),
+        super::super::classify_changed_file_disposition(&increment, &option, &scope, "AvevaCatalogue", "CATA", 7000),
         super::super::ChangedFileDisposition::CatalogueObserve
     );
-    watch_scope::clear_for_tests();
 }
 
 #[test]
@@ -831,7 +815,7 @@ fn unchanged_state_predicates_detect_mtime_only_touches() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn discovery_admits_never_initialized_meta_libraries_while_the_gate_is_closed() {
-    use crate::data_interface::initialization_phase::DataPhase;
+    use crate::data_interface::increment_host::DataPhase;
     let _gate_closed = crate::options::AutoInitializeNewDbnumsOverride::set(false);
     let db = surrealdb::engine::any::connect("mem://").await.unwrap();
     db.use_ns("increment").use_db("meta_admission_test").await.unwrap();
@@ -913,7 +897,13 @@ async fn collect_dir_sweep_facts_derives_manifest_and_extract_families_in_one_pa
     let closure = vec!["AvevaMarineSample".to_string(), "AvevaCatalogue".to_string(),];
     let priority = closure.clone();
     let (selected, blockers, _shadowed, cata_deps, identities) =
-        super::super::catalogue_manifest_from_facts_with(&option, &facts, &closure, &priority);
+        super::super::catalogue_manifest_from_facts_with(
+            &IncrementHost::for_tests(),
+            &option,
+            &facts,
+            &closure,
+            &priority,
+        );
     assert!(blockers.is_empty(), "{blockers:?}");
     assert!(selected.contains(&ams_cata) && selected.contains(&acp_cata));
     assert_eq!(cata_deps.len(), 2);
@@ -932,17 +922,10 @@ async fn collect_dir_sweep_facts_derives_manifest_and_extract_families_in_one_pa
 #[tokio::test]
 async fn sweep_changed_files_on_ignores_padd_foreign_sys_and_unchanged_files() {
     use crate::data_interface::dbnum_state::DbnumState;
+    use crate::data_interface::increment_host::Origin;
 
-    struct WatchScopeClearGuard;
-    impl Drop for WatchScopeClearGuard {
-        fn drop(&mut self) {
-            watch_scope::clear_for_tests();
-        }
-    }
-
-    let _lease = watch_scope::test_guard();
-    let _clear = WatchScopeClearGuard;
-    watch_scope::set_dbnums_for_tests(Vec::new(), watch_scope::Origin::Config);
+    let mut mgr = super::super::offline_manager_for_tests();
+    mgr.increment.set_watch_policy(Vec::new(), Origin::Config);
     let db = surrealdb::engine::any::connect("mem://").await.unwrap();
     db.use_ns("increment").use_db("dirty_sweep_test").await.unwrap();
     db.query(
@@ -973,11 +956,10 @@ async fn sweep_changed_files_on_ignores_padd_foreign_sys_and_unchanged_files() {
         crate::data_interface::dbnum_state::escape_surql_str(&main_sys.display().to_string()),
     ))
     .await.unwrap().check().unwrap();
-    let mut mgr = super::super::offline_manager_for_tests();
     mgr.db_option.project_name = "AvevaMarineSample".to_string();
     let scope = UpdateScope::for_tests("/ALL", &[8000]);
     let verdicts = super::super::CachedExtractVerdicts::default();
-    assert!(watch_scope_admits("DESI", 8000));
+    assert!(watch_scope_admits(&mgr.increment, "DESI", 8000));
     let fetched = vec![
         super::super::FetchedChangedFile {
             path: padd_file,
@@ -1099,18 +1081,9 @@ async fn sweep_changed_files_on_ignores_padd_foreign_sys_and_unchanged_files() {
 #[tokio::test]
 async fn sweep_changed_files_on_does_not_poison_previous_observed_sesno_when_later_file_escalates() {
     use crate::data_interface::dbnum_state::DbnumState;
+    use crate::data_interface::increment_host::Origin;
     use crate::data_interface::manual_update::sessions_merged_after;
 
-    struct WatchScopeClearGuard;
-    impl Drop for WatchScopeClearGuard {
-        fn drop(&mut self) {
-            watch_scope::clear_for_tests();
-        }
-    }
-
-    let _lease = watch_scope::test_guard();
-    let _clear = WatchScopeClearGuard;
-    watch_scope::set_dbnums_for_tests(vec![7998], watch_scope::Origin::Config);
     let db = surrealdb::engine::any::connect("mem://").await.unwrap();
     db.use_ns("increment").use_db("dirty_sweep_escalate_regression").await.unwrap();
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1143,6 +1116,7 @@ async fn sweep_changed_files_on_does_not_poison_previous_observed_sesno_when_lat
     );
     let mut mgr = super::super::offline_manager_for_tests();
     mgr.db_option.project_name = "AvevaMarineSample".to_string();
+    mgr.increment.set_watch_policy(vec![7998], Origin::Config);
     let scope = UpdateScope::for_tests("/ALL", &[7998]);
     let verdicts = super::super::CachedExtractVerdicts::default();
 
@@ -1183,21 +1157,11 @@ async fn sweep_changed_files_on_does_not_poison_previous_observed_sesno_when_lat
     assert_eq!(sessions_merged_after(&[126], check.previous_observed_sesno), vec![126]);
 }
 
-#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn prefetch_changed_file_skips_directories_and_preserves_deleted_file_escalation() {
+    use crate::data_interface::increment_host::Origin;
     use std::cell::Cell;
 
-    struct WatchScopeClearGuard;
-    impl Drop for WatchScopeClearGuard {
-        fn drop(&mut self) {
-            watch_scope::clear_for_tests();
-        }
-    }
-
-    let _lease = watch_scope::test_guard();
-    let _clear = WatchScopeClearGuard;
-    watch_scope::set_dbnums_for_tests(vec![7998], watch_scope::Origin::Config);
     let db = surrealdb::engine::any::connect("mem://").await.unwrap();
     db.use_ns("increment").use_db("dirty_sweep_dir_skip_test").await.unwrap();
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1272,22 +1236,13 @@ async fn prefetch_changed_file_skips_directories_and_preserves_deleted_file_esca
 }
 
 /// GitHub #167：文件事件快道只核对本轮变了的那几份文件，它的 blockers / shadowed
-#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn the_fast_path_merges_into_the_active_epoch_instead_of_replacing_its_manifest() {
     use crate::data_interface::dbnum_state::DbnumState;
-    use crate::data_interface::initialization_phase::{ DataPhase, InitializationCoordinator, PhaseBlocker, };
+    use crate::data_interface::increment_host::{DataPhase, Origin, PhaseBlocker};
 
-    struct WatchScopeClearGuard;
-    impl Drop for WatchScopeClearGuard {
-        fn drop(&mut self) {
-            watch_scope::clear_for_tests();
-        }
-    }
-
-    let _lease = watch_scope::test_guard();
-    let _clear = WatchScopeClearGuard;
-    watch_scope::set_dbnums_for_tests(vec![7998], watch_scope::Origin::Config);
+    let mut mgr = super::super::offline_manager_for_tests();
+    mgr.increment.set_watch_policy(vec![7998], Origin::Config);
     let db = surrealdb::engine::any::connect("mem://").await.unwrap();
     db.use_ns("increment").use_db("fast_path_merge_epoch").await.unwrap();
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1313,16 +1268,14 @@ async fn the_fast_path_merges_into_the_active_epoch_instead_of_replacing_its_man
             }],
         },
     );
-    let coordinator = InitializationCoordinator::global();
-    let epoch = coordinator.begin_discovery();
-    coordinator.install_manifest(
+    let epoch = mgr.increment.begin_discovery();
+    mgr.increment.install_manifest(
         epoch,
         [DataPhase::Design],
         false,
         [PhaseBlocker::new(DataPhase::Design, "dbnum=8000 同号多文件").with_dbnum(8000).with_project("AvevaMarineSample")],
     );
-    coordinator.set_shadowed(epoch, vec!["CATA:7001:AvevaCatalogue:C:/x/acp7001_0001".to_string()]);
-    let mut mgr = super::super::offline_manager_for_tests();
+    mgr.increment.set_shadowed(epoch, vec!["CATA:7001:AvevaCatalogue:C:/x/acp7001_0001".to_string()]);
     mgr.db_option.project_name = "AvevaMarineSample".to_string();
     let scope = UpdateScope::for_tests("/ALL", &[7998]);
     let verdicts = super::super::CachedExtractVerdicts::default();
@@ -1343,7 +1296,7 @@ async fn the_fast_path_merges_into_the_active_epoch_instead_of_replacing_its_man
         )
         .await.unwrap();
     assert!(matches!(verdict, super::super::DirtySweepVerdict::Done));
-    let snapshot = coordinator.snapshot();
+    let snapshot = mgr.increment.initialization_snapshot();
     assert_eq!(snapshot.epoch_id, epoch, "快道不许换 epoch：换掉之后运行中任务的 job.epoch_id 对不上，它的 mark_failed 会被静默忽略");
     assert!(
         snapshot.blockers.contains(&"design: dbnum=8000 同号多文件".to_string()),
@@ -1394,21 +1347,14 @@ fn a_failed_directory_enumeration_never_installs_an_empty_manifest() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn fast_path_preserves_other_dbs_blockers_shadowed_and_phase_totals() {
-    use crate::data_interface::batch_scheduler::BatchScheduler;
     use crate::data_interface::dbnum_state::DbnumState;
-    use crate::data_interface::initialization_phase::{ DataPhase, InitializationCoordinator, PhaseBlocker, };
-    use crate::data_interface::task_registry::TaskRegistry;
+    use crate::data_interface::increment_host::{
+        AppliedWatermark, DataPhase, Origin, PhaseBlocker,
+    };
 
-    struct WatchScopeClearGuard;
-    impl Drop for WatchScopeClearGuard {
-        fn drop(&mut self) {
-            watch_scope::clear_for_tests();
-        }
-    }
-
-    let _lease = watch_scope::test_guard();
-    let _clear = WatchScopeClearGuard;
-    watch_scope::set_dbnums_for_tests(vec![7811, 7812, 7813, 7814], watch_scope::Origin::Config);
+    let mut mgr = super::super::offline_manager_for_tests();
+    mgr.increment
+        .set_watch_policy(vec![7811, 7812, 7813, 7814], Origin::Config);
     let db = surrealdb::engine::any::connect("mem://").await.unwrap();
     db.use_ns("increment").use_db("fast_path_preserves_global_manifest").await.unwrap();
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1440,15 +1386,14 @@ async fn fast_path_preserves_other_dbs_blockers_shadowed_and_phase_totals() {
             }],
         },
     );
-    let coordinator = InitializationCoordinator::global();
-    let epoch = coordinator.begin_discovery();
-    coordinator.install_manifest(
+    let epoch = mgr.increment.begin_discovery();
+    mgr.increment.install_manifest(
         epoch,
         [DataPhase::Design],
         false,
         [PhaseBlocker::new(DataPhase::Design, "dbnum=8000 同号多文件").with_dbnum(8000).with_project("AvevaMarineSample")],
     );
-    coordinator.set_phase_totals(
+    mgr.increment.set_phase_totals(
         epoch,
         [
             DataPhase::Meta,
@@ -1460,8 +1405,7 @@ async fn fast_path_preserves_other_dbs_blockers_shadowed_and_phase_totals() {
             DataPhase::Design,
         ],
     );
-    coordinator.set_shadowed(epoch, vec!["CATA:7001:AvevaCatalogue:C:/x/acp7001_0001".to_string()]);
-    let mut mgr = super::super::offline_manager_for_tests();
+    mgr.increment.set_shadowed(epoch, vec!["CATA:7001:AvevaCatalogue:C:/x/acp7001_0001".to_string()]);
     mgr.db_option.project_name = "AvevaMarineSample".to_string();
     let scope = UpdateScope::for_tests("/ALL", &[7811, 7812, 7813, 7814]);
     let mut verdicts = super::super::CachedExtractVerdicts::default();
@@ -1500,7 +1444,7 @@ async fn fast_path_preserves_other_dbs_blockers_shadowed_and_phase_totals() {
         )
         .await.unwrap();
     assert!(matches!(verdict, super::super::DirtySweepVerdict::Done));
-    let snap = coordinator.snapshot();
+    let snap = mgr.increment.initialization_snapshot();
     assert_eq!(snap.epoch_id, epoch, "快道不得开启新 epoch");
     assert!(snap.blockers.contains(&"design: dbnum=8000 同号多文件".to_string()), "别的库既有的 blocker 必须原样保留: {:?}", snap.blockers);
     assert!(
@@ -1554,40 +1498,38 @@ async fn fast_path_preserves_other_dbs_blockers_shadowed_and_phase_totals() {
         )
         .await.unwrap();
     assert!(matches!(verdict_shadow_only, super::super::DirtySweepVerdict::Done));
-    let snap2 = coordinator.snapshot();
+    let snap2 = mgr.increment.initialization_snapshot();
     assert_eq!(snap2.epoch_id, epoch);
     let expected_shadow_7814 = format!("DESI:7814:AvevaMarineSample:{}", desi_shadow_only.display());
     assert!(snap2.shadowed.contains(&expected_shadow_7814), "仅遮蔽快道也应把新遮蔽项并入活动 epoch: {:?}", snap2.shadowed);
     assert_eq!(snap2.phases.get("meta").map(|p| p.total), Some(2));
     assert_eq!(snap2.phases.get("catalogue").map(|p| p.total), Some(1));
     assert_eq!(snap2.phases.get("design").map(|p| p.total), Some(5));
-    let scheduler = BatchScheduler::global();
-    if let Some(row) = scheduler.snapshot().into_iter().find(|r| r.dbnum == 7811) {
+    if let Some(row) = mgr.increment.snapshot().into_iter().find(|r| r.dbnum == 7811) {
         assert_eq!(row.epoch_id, epoch, "快道入队行必须挂在活动 epoch 上");
-        let mut covered = DbnumState::read_on(&db, 7811).await.unwrap().unwrap();
-        covered.applied_sesno = row.end_sesno;
-        covered.initialized = true;
-        let _ = scheduler.retire_covered_window(TaskRegistry::global(), &row.task_id, &covered);
+        let covered = DbnumState::read_on(&db, 7811).await.unwrap().unwrap();
+        let watermark = AppliedWatermark {
+            dbnum: covered.dbnum,
+            initialized: true,
+            owner_project: covered.owner_project,
+            db_type: covered.db_type,
+            file_path: covered.file_path,
+            applied_sesno: row.end_sesno,
+        };
+        let _ = mgr.increment.retire_covered_window(&row.task_id, &watermark);
     }
 }
 
 /// 产出的待入队批次 `previous_observed_sesno` 精确等于事件前观察值。
-#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn fast_path_escalation_preserves_pre_event_baseline_for_leading_batches() {
     use crate::data_interface::dbnum_state::DbnumState;
+    use crate::data_interface::increment_host::Origin;
     use crate::data_interface::manual_update::sessions_merged_after;
 
-    struct WatchScopeClearGuard;
-    impl Drop for WatchScopeClearGuard {
-        fn drop(&mut self) {
-            watch_scope::clear_for_tests();
-        }
-    }
-
-    let _lease = watch_scope::test_guard();
-    let _clear = WatchScopeClearGuard;
-    watch_scope::set_dbnums_for_tests(vec![7821, 7822, 7823], watch_scope::Origin::Config);
+    let mut mgr = super::super::offline_manager_for_tests();
+    mgr.increment
+        .set_watch_policy(vec![7821, 7822, 7823], Origin::Config);
     let db = surrealdb::engine::any::connect("mem://").await.unwrap();
     db.use_ns("increment").use_db("fast_path_escalation_batch_baseline").await.unwrap();
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1626,7 +1568,6 @@ async fn fast_path_escalation_preserves_pre_event_baseline_for_leading_batches()
             }],
         },
     );
-    let mut mgr = super::super::offline_manager_for_tests();
     mgr.db_option.project_name = "AvevaMarineSample".to_string();
     let scope = UpdateScope::for_tests("/ALL", &[7821, 7822, 7823]);
     let verdicts = super::super::CachedExtractVerdicts::default();
@@ -1693,11 +1634,10 @@ async fn fast_path_escalation_preserves_pre_event_baseline_for_leading_batches()
     assert_eq!(sessions_merged_after(&[41, 42], batch_b.previous_observed_sesno), vec![41, 42]);
 }
 
-#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn blocking_thread_panic_returns_error_without_wiping_manifest_or_extract_cache() {
     use crate::data_interface::extract_family::CollapseResult;
-    use crate::data_interface::initialization_phase::{ DataPhase, InitializationCoordinator, PhaseBlocker, };
+    use crate::data_interface::increment_host::{DataPhase, PhaseBlocker};
 
     struct TestHooksGuard {
         prev_verdicts: Option<super::super::CachedExtractVerdicts>,
@@ -1709,11 +1649,9 @@ async fn blocking_thread_panic_returns_error_without_wiping_manifest_or_extract_
             *super::super::TEST_OVERRIDE_SWEEP_SCOPE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             *super::super::LAST_EXTRACT_VERDICTS
                 .lock().unwrap_or_else(std::sync::PoisonError::into_inner) = self.prev_verdicts.take();
-            watch_scope::clear_for_tests();
         }
     }
 
-    let _lease = watch_scope::test_guard();
     let _guard = TestHooksGuard { prev_verdicts: super::super::cached_extract_verdicts(), };
     let tmp = tempfile::tempdir().expect("tempdir");
     let ams_dir = tmp.path().join("AvevaMarineSample").join("ams000");
@@ -1743,16 +1681,15 @@ async fn blocking_thread_panic_returns_error_without_wiping_manifest_or_extract_
         mismatches: Vec::new(),
     };
     super::super::cache_extract_verdicts(&seeded_collapse);
-    let coordinator = InitializationCoordinator::global();
-    let epoch = coordinator.begin_discovery();
-    coordinator.install_manifest(
+    let epoch = mgr.increment.begin_discovery();
+    mgr.increment.install_manifest(
         epoch,
         [DataPhase::Design],
         false,
         [PhaseBlocker::new(DataPhase::Design, "dbnum=8000 既有阻断").with_dbnum(8000).with_project("AvevaMarineSample")],
     );
-    coordinator.set_phase_totals(epoch, [DataPhase::Meta, DataPhase::Design, DataPhase::Design]);
-    coordinator.set_shadowed(epoch, vec!["CATA:7001:AvevaCatalogue:C:/x/acp7001_0001".to_string()]);
+    mgr.increment.set_phase_totals(epoch, [DataPhase::Meta, DataPhase::Design, DataPhase::Design]);
+    mgr.increment.set_shadowed(epoch, vec!["CATA:7001:AvevaCatalogue:C:/x/acp7001_0001".to_string()]);
     *super::super::TEST_OVERRIDE_SWEEP_SCOPE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) =
@@ -1760,7 +1697,7 @@ async fn blocking_thread_panic_returns_error_without_wiping_manifest_or_extract_
     *super::super::TEST_FORCE_DIR_SWEEP_PANIC_DIR
         .lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ams_dir.clone());
     mgr.sweep_dirs("test-enum-panic", vec![ams_dir.clone()], super::super::SweepSurface::Full).await.unwrap();
-    let snap = coordinator.snapshot();
+    let snap = mgr.increment.initialization_snapshot();
     assert_eq!(snap.epoch_id, epoch, "枚举异常不得开新 epoch");
     assert!(!snap.data_ready, "枚举异常不得装空清单并宣告 data_ready");
     assert!(snap.blockers.contains(&"design: dbnum=8000 既有阻断".to_string()), "原有阻断必须保留: {:?}", snap.blockers);

@@ -378,31 +378,33 @@ fn main() -> anyhow::Result<()> {
     if serve.auto_initialize_new_dbnums {
         aios_database::options::enable_auto_initialize_new_dbnums();
     }
+    let mut overrides =
+        aios_database::data_interface::increment_host::IncrementCliOverrides::default();
     if let Some(raw) = serve.debug_dbnum.as_deref() {
-        // 拼错的取值直接失败，不回落。悄悄吞成「全范围」看起来像参数没生效，吞成
-        let dbnums = aios_database::data_interface::debug_scope::parse_dbnums(raw)
+        let dbnums = aios_increment::scope::parse_debug_dbnums(raw)
             .map_err(|message| anyhow::anyhow!(message))?;
         println!(
             "*** 调试限定模式：数据批次只处理 dbnum {dbnums:?}，SYS meta 不受限。\
              这不是正常运行状态。***"
         );
-        aios_database::data_interface::debug_scope::set_dbnums(dbnums);
+        overrides.debug_dbnums = Some(dbnums);
     }
     if let Some(raw) = serve.watch_dbnum.as_deref() {
-        // 同样不回落（理由同上）。横幅不在这里打：配置里写的 `watch_dbnums` 也要
-        // 有同一句声明，两个来源共用 `run_cli` 那一处出口才不会漏掉配置那条路。
-        let dbnums = aios_database::data_interface::watch_scope::parse_dbnums(raw)
+        let dbnums = aios_increment::scope::parse_watch_dbnums(raw)
             .map_err(|message| anyhow::anyhow!(message))?;
-        aios_database::data_interface::watch_scope::set_cli_dbnums(dbnums);
+        overrides.watch_dbnums = Some(dbnums);
     }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(RUNTIME_STACK_SIZE)
         .build()?
-        .block_on(run_app_with_http_hook(
-            None,
-            Some(aios_server::http_server_hook()),
-        ))
+        .block_on(
+            aios_database::run_app_with_http_hook_and_overrides(
+                None,
+                Some(aios_server::http_server_hook()),
+                overrides,
+            ),
+        )
 }
 
 /// 批量对拍。同步跑完整批（E3D、生成子进程、比对都是阻塞调用），不进 tokio、不拿实例锁。

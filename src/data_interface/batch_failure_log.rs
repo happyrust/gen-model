@@ -100,7 +100,7 @@ pub struct BatchPark<'a> {
     pub streak: u32,
     pub max_attempts: u32,
     /// 为什么停的。解除路径按它给：数据批次失败与模型侧停下来（判死停、整库重排到上限）人工那一条不同。
-    pub cause: crate::data_interface::batch_worker::ParkCause,
+    pub cause: crate::data_interface::increment_host::ParkCause,
     /// 连败期间观察到的窗口右端。它不前进，就说明没人往这个库里存新会话。
     pub end_sesno: i32,
     pub file_path: Option<&'a str>,
@@ -249,8 +249,9 @@ fn to_dead_letter_record(dead: &SideEffectDeadLetter<'_>, now: DateTime<Local>) 
 
 /// 这条失败记录的停跑上限：与 `batch_worker::note_batch_failure` 记账时用的是同一条规矩——数据批次失败按相取
 fn park_after_of(phase: &str, park_cause: Option<&str>) -> u32 {
-    use crate::data_interface::batch_worker::{DATA_BATCH_PARK_AFTER, ParkCause, data_batch_park_after};
-    use crate::data_interface::initialization_phase::DataPhase;
+    use crate::data_interface::increment_host::{
+        DATA_BATCH_PARK_AFTER, DataPhase, ParkCause, data_batch_park_after,
+    };
     let data_batch = park_cause.is_none_or(|cause| cause == ParkCause::DataBatch.as_str());
     if data_batch && phase == DataPhase::Meta.as_str() {
         data_batch_park_after(DataPhase::Meta)
@@ -341,7 +342,7 @@ fn append_json_line(path: &Path, record: &Value) -> std::io::Result<()> {
 
 /// 落盘错误事件的全部来源。
 /// 30999 停滞就是同一件事的两端。
-const SOURCES: [&str; 2] = [FILE_PREFIX, crate::data_interface::queue_stall_diagnostics::FILE_PREFIX,];
+const SOURCES: [&str; 2] = [FILE_PREFIX, crate::data_interface::increment_host::STALL_FILE_PREFIX,];
 
 /// 落盘错误事件的读取口：两个文件族并成一条时间线，最新在前。
 /// 与 park」是一个天然的组合（`/api/v1/batch-failures` 要的正是这两种）——只给单值
@@ -559,7 +560,7 @@ mod tests {
     /// 设计库的数据批次不自动重试：有连败次数就是已停。必备数据库（Meta 相，ADR-110）前两次失败还会自动重试，
     #[test]
     fn a_record_says_whether_the_engine_will_still_retry_on_its_own() {
-        let cap = crate::data_interface::batch_worker::DATA_BATCH_PARK_AFTER;
+        let cap = crate::data_interface::increment_host::DATA_BATCH_PARK_AFTER;
         let mut once = failure("t", 7997, "boom");
         once.db_type = "DESI";
         once.phase = "design";
@@ -579,7 +580,7 @@ mod tests {
         assert_eq!(record["parked"], true, "第 3 次失败：停");
         assert_eq!(record["auto_retry_left"], 0);
         meta.streak = Some(1);
-        meta.park_cause = Some(crate::data_interface::batch_worker::ParkCause::ModelOnly.as_str());
+        meta.park_cause = Some(crate::data_interface::increment_host::ParkCause::ModelOnly.as_str());
         let record = to_record(&meta, Local::now());
         assert_eq!(record["parked"], true);
         assert_eq!(record["max_attempts"], cap);
@@ -600,7 +601,7 @@ mod tests {
                 phase: "meta",
                 streak: 5,
                 max_attempts: 5,
-                cause: crate::data_interface::batch_worker::ParkCause::DataBatch,
+                cause: crate::data_interface::increment_host::ParkCause::DataBatch,
                 end_sesno: 37,
                 file_path: Some(r"D:\release\9001\project\JEU\JEU000\jeusys"),
                 last_reason: "读取增量数据失败: boom",
@@ -628,7 +629,7 @@ mod tests {
     /// 失败同一条——`update/execute` 是通用的「再试一次」，对数据已追平的库也清账、重排模型补算（2026-11-12；
     #[test]
     fn a_model_side_park_names_its_cause_and_points_at_the_manual_retry_and_the_rebuild() {
-        use crate::data_interface::batch_worker::ParkCause;
+        use crate::data_interface::increment_host::ParkCause;
         for (cause, word) in [
             (ParkCause::ModelOnly, "model_only"),
             (ParkCause::WholeLibraryRetryLimit, "whole_library_retry_limit"),
@@ -803,7 +804,7 @@ mod tests {
         let base_at = Local::now();
         let stalls = dir.join(format!(
             "{}{}{FILE_SUFFIX}",
-            crate::data_interface::queue_stall_diagnostics::FILE_PREFIX,
+            crate::data_interface::increment_host::STALL_FILE_PREFIX,
             base_at.format("%Y-%m-%d")
         ));
 
@@ -999,7 +1000,7 @@ mod tests {
                 phase: "meta",
                 streak: 3,
                 max_attempts: 3,
-                cause: crate::data_interface::batch_worker::ParkCause::DataBatch,
+                cause: crate::data_interface::increment_host::ParkCause::DataBatch,
                 end_sesno: 27,
                 file_path: None,
                 last_reason: "boom",
@@ -1067,7 +1068,7 @@ mod tests {
     fn many_days_of_stall_files_do_not_hide_the_failures() {
         let dir = fixture("stalls-crowd-out");
         let _ = fs::remove_dir_all(&dir);
-        let stall_prefix = crate::data_interface::queue_stall_diagnostics::FILE_PREFIX;
+        let stall_prefix = crate::data_interface::increment_host::STALL_FILE_PREFIX;
         for day in 1..=20 {
             let path = dir.join(format!("{stall_prefix}2026-11-{day:02}{FILE_SUFFIX}"));
             append_json_line(&path, &json!({ "event": "queue_stall", "at": format!("2026-11-{day:02}T08:00:00+08:00") }))

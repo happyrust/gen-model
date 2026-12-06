@@ -9,7 +9,10 @@ use chrono::Local;
 use futures::FutureExt;
 use surrealdb::{Surreal, engine::any::Any};
 
-use crate::data_interface::batch_scheduler::{BatchScheduler, DispatchOutcome, FrozenBatch};
+use crate::data_interface::increment_host::{DispatchOutcome, FrozenBatch};
+pub(crate) use crate::data_interface::increment_host::{
+    DATA_BATCH_PARK_AFTER, MAX_ATTEMPTS, data_batch_park_after,
+};
 use crate::data_interface::manual_update::{
     BatchStatus, DataBatchResult, FileCandidate, ManualUpdateEvent, ManualUpdateProgress,
     ManualUpdateStatus, ModelUnitResult, UnitGenStatus, UnitKind, UnitTask,
@@ -23,26 +26,6 @@ use super::{WorkerLiveGuard, ensure_batch_worker, execute_frozen_batch, isolate_
 
 /// 队列空转时的兜底唤醒间隔：Notify 丢失或外部直接改表时最多晚这一拍。
 pub(crate) const IDLE_WAKE: Duration = Duration::from_secs(30);
-
-/// 空闲轮 panic 连撞的停跑上限，也是模型刷盘每根的预算。
-pub(crate) const MAX_ATTEMPTS: u32 = 5;
-
-/// 数据批次失败后还允许自动重跑的次数。1 = 失败一次就停，不再等对账重扫自己再试。
-/// 失败原因仍写入 `logs/batch-failures-*.jsonl`，`/health` 的 `batch_failures.parked` 为真。
-/// 新会话（文件右端前进）或人工执行（POST /update/execute）清账后才会再跑。
-pub(crate) const DATA_BATCH_PARK_AFTER: u32 = 1;
-
-/// 这一相的数据批次连着失败几次才停自动重跑。
-/// 失败才停（ADR-110）——它们每次启动都必须入库，文件被占用、共享盘抖一下这类过一会儿就好的失败不该让站点
-pub(crate) fn data_batch_park_after(
-    phase: crate::data_interface::initialization_phase::DataPhase,
-) -> u32 {
-    if phase == crate::data_interface::initialization_phase::DataPhase::Meta {
-        crate::data_interface::essential_data::PARK_AFTER
-    } else {
-        DATA_BATCH_PARK_AFTER
-    }
-}
 /// CATA 依赖进度在 `/tasks` 面板上的停滞提示阈值（`stall_deadline`）。只剩展示用途：
 /// 提交前的必需依赖门与它的看门狗随 ADR-056 D8-A 一起退役（spec 035 T121），
 pub(crate) const DEPENDENCY_STALL_TIMEOUT: Duration = Duration::from_secs(300);

@@ -19,7 +19,8 @@ use aios_database::data_interface::db_hex_inspect::{
     resolve_extent_path, verify_path_within_roots,
 };
 use aios_database::data_interface::dbnum_state::DbnumState;
-use aios_database::data_interface::{batch_failure_log, essential_data, project_paths};
+use aios_database::data_interface::increment_host::IncrementHost;
+use aios_database::data_interface::{batch_failure_log, project_paths};
 
 #[derive(Debug, Deserialize)]
 pub struct DbHexQuery {
@@ -139,6 +140,7 @@ fn select_auto_location(
 
 fn resolve_primary_and_reason_blocking(
     roots: &[PathBuf],
+    increment: &IncrementHost,
     dbnum: u32,
     record_path: Option<PathBuf>,
     dbnum_state_path: Option<PathBuf>,
@@ -168,7 +170,7 @@ fn resolve_primary_and_reason_blocking(
 
     let mut found_reason = pick_best_failure_reason(records);
     let mut preferred_names = Vec::new();
-    let ess = essential_data::health();
+    let ess = increment.essential_health();
     if let Some(libs) = ess.get("libraries").and_then(|v| v.as_array()) {
         for lib in libs {
             if lib.get("dbnum").and_then(|v| v.as_u64()) != Some(u64::from(dbnum)) {
@@ -240,6 +242,7 @@ pub async fn db_hex(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
+    let increment = state.increment.clone();
     let dump = tokio::task::spawn_blocking(move || -> Result<DbHexDump, ApiError> {
         let mut opened_id: Option<String> = None;
         let mut record_path: Option<PathBuf> = None;
@@ -280,7 +283,7 @@ pub async fn db_hex(
             return Err(ApiError::coded(StatusCode::FORBIDDEN, "forbidden", "没有已配置的数据库监控目录，无法定位库文件"));
         }
         let (primary_path, fallback_reason) =
-            resolve_primary_and_reason_blocking(&roots, dbnum, record_path, dbnum_state_path);
+            resolve_primary_and_reason_blocking(&roots, &increment, dbnum, record_path, dbnum_state_path);
         let Some(primary_path) = primary_path else {
             return Err(ApiError::not_found(format!("未在监控目录与失败账本中找到 dbnum={dbnum} 对应的数据库文件")));
         };

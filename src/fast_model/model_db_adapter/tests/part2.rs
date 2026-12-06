@@ -1440,18 +1440,20 @@ fn room_membership_is_computed_per_root_before_the_write_and_rides_the_same_tran
     // 生产调用方：dbnum 任务在开工时冻一次（`TaskRoomCalculator::freeze()`，一任务一台，B/T1）；
     // 没有任务语境的 process-store 发布仍按组冻一次（`frozen_room_calculator()`）。
     for (file, source, freeze) in [
-        ("model_refresh.rs", include_str!("../../../data_interface/model_refresh.rs"), "frozen_room_calculator()"),
+        ("model_refresh.rs", include_str!("../../../data_interface/model_refresh.rs").to_string(), "frozen_room_calculator()"),
         (
             "batch_worker.rs",
-            concat!(
+            [
                 include_str!("../../../data_interface/batch_worker/task_context.rs"),
-                "\n",
-                include_str!("../../../data_interface/batch_worker/failure_ledger.rs"),
-                "\n",
+                include_str!("../../../data_interface/increment_host.rs"),
+                include_str!("../../../../crates/aios-increment/src/failure.rs"),
                 include_str!("../../../data_interface/batch_worker/runner.rs"),
-                "\n",
                 include_str!("../../../data_interface/batch_worker.rs"),
-            ),
+            ]
+            .into_iter()
+            .map(|src| src.split_once("\n#[cfg(test)]").map_or(src, |(prod, _)| prod))
+            .collect::<Vec<_>>()
+            .join("\n"),
             "TaskRoomCalculator::freeze()",
         ),
     ] {

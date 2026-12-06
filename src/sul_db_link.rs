@@ -524,6 +524,9 @@ impl LinkHandle {
         (view, status.kind == LinkKind::Down)
     }
 
+    /// 测试与无库连接环境用的永远就绪句柄。
+    pub fn always_open_for_tests() -> Self { Self::fixed(LinkStatus::always_up()) }
+
     /// 测试用：永远连着。
     #[cfg(test)]
     pub(crate) fn steady() -> Self { Self::fixed(LinkStatus::always_up()) }

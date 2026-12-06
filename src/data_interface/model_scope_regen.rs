@@ -429,7 +429,7 @@ pub async fn resume_pending(mgr: Arc<AiosDBManager>, tree: DirectTreeProvider) {
             tokio::time::sleep(RESUME_RETRY_INTERVAL).await;
         }
         set_resume_state("waiting_for_readiness");
-        wait_until_ready().await;
+        wait_until_ready(&mgr.increment).await;
         set_resume_state("running");
         let mut later = Vec::new();
         for refno in queue {
@@ -519,7 +519,7 @@ async fn resume_one(mgr: &AiosDBManager, tree: &DirectTreeProvider, refno: &str)
             );
             Resume::Done
         }
-        Err(error) if root_failure_is_retryable(&error) => Resume::Later,
+        Err(error) if root_failure_is_retryable(&mgr.increment, &error) => Resume::Later,
         Err(error) => {
             eprintln!("[范围重生成续跑] {refno} 整片失败，留痕保留: {error:#}");
             Resume::Done
@@ -553,13 +553,12 @@ fn scope_element_is_gone(error: &anyhow::Error) -> bool {
 }
 
 /// 与 `/model/generate` 同一组门：初始化门放行生成、房间参照模型在位（房间归属开着时）；另等启动凭证
-async fn wait_until_ready() {
-    let coordinator = super::initialization_phase::InitializationCoordinator::global();
+async fn wait_until_ready(increment: &super::increment_host::IncrementHost) {
     loop {
         let rooms_ready = !crate::options::room_membership()
             || crate::fast_model::room_resident::current_for_calculation().is_ok();
-        if !coordinator.startup_reconcile_pending()
-            && super::initialization_phase::require_model_generation().is_ok()
+        if !increment.startup_reconcile_pending()
+            && increment.require_model_generation().is_ok()
             && rooms_ready
         {
             return;
@@ -747,7 +746,7 @@ mod tests {
         let resume = production
             .split_once("pub async fn resume_pending(")
             .expect("resume exists").1;
-        let ready = resume.find("wait_until_ready().await").expect("等就绪");
+        let ready = resume.find("wait_until_ready(").expect("等就绪");
         let run = resume
             .find("resume_one(&mgr, &tree, &refno)")
             .expect("逐范围续跑");
@@ -759,7 +758,7 @@ mod tests {
         );
         assert!(!production.contains("clear_model_scope("), "续跑不删");
         let gate = production
-            .split_once("async fn wait_until_ready()")
+            .split_once("async fn wait_until_ready(")
             .expect("gate").1;
         for required in [
             "startup_reconcile_pending()",

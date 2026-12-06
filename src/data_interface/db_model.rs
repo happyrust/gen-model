@@ -31,9 +31,21 @@ pub const TUBI_CONNECT_TOL: f32 = 5.0f32;
 impl AiosDBManager {
     /// 从默认配置文件初始化
     pub async fn init_form_config() -> anyhow::Result<Self> {
+        let increment = Arc::new(
+            crate::data_interface::increment_host::IncrementHost::from_runtime(
+                &Default::default(),
+                crate::sul_db_link::LinkHandle::process(),
+                crate::data_interface::task_registry::TaskRegistry::global(),
+            ),
+        );
+        Self::init_form_config_with_increment(increment).await
+    }
+
+    pub async fn init_form_config_with_increment(
+        increment: Arc<crate::data_interface::increment_host::IncrementHost>,
+    ) -> anyhow::Result<Self> {
         let db_option = crate::get_db_option_ext().inner;
-        let mut mgr = Self::init(&db_option).await?;
-        Ok(mgr)
+        Self::init_with_increment(&db_option, increment).await
     }
 
     //初始化watcher
@@ -184,6 +196,20 @@ impl AiosDBManager {
 
     ///初始化db manager
     pub async fn init(db_option: &DbOption) -> anyhow::Result<Self> {
+        let increment = Arc::new(
+            crate::data_interface::increment_host::IncrementHost::from_runtime(
+                &Default::default(),
+                crate::sul_db_link::LinkHandle::process(),
+                crate::data_interface::task_registry::TaskRegistry::global(),
+            ),
+        );
+        Self::init_with_increment(db_option, increment).await
+    }
+
+    pub async fn init_with_increment(
+        db_option: &DbOption,
+        increment: Arc<crate::data_interface::increment_host::IncrementHost>,
+    ) -> anyhow::Result<Self> {
         let dir = db_option.project_path.to_string();
         let projects = db_option.get_project_dir_names().clone();
 
@@ -241,6 +267,7 @@ impl AiosDBManager {
             db_option: db_option.clone(),
             watcher: Arc::new(watcher),
             rtree: None,
+            increment,
         })
     }
 

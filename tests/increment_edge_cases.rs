@@ -7,11 +7,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use aios_core::pdms_types::{RefU64, RefU64Vec};
 use aios_core::{NamedAttrValue, RefnoEnum};
 use aios_database::data_interface::{
-    batch_queue::{self, BatchIntent, BatchState, DataBatch, Enqueued},
     ele_data::EleData,
     ele_ops::{ChildrenDelta, EleOperationData, EleOperationDetail, ModifiedElement, classify_children_delta},
     generation_root::{ GenerationRoot, GenerationRootKind, resolve_delivery_unit_types, },
-    initialization_phase::DataPhase,
+    increment_host::{
+        BatchIntent, BatchState, DataBatch, DataPhase, Enqueued, queue as batch_queue,
+    },
     manual_update::{
         NetChangeDetail, NetOp, OwnerNode, OwnershipSnapshot, build_unit_rollup,
         merge_net_change_details_with, propagate_deletes_to_descendants, under_xgeometry,

@@ -15,9 +15,10 @@ use std::time::Duration;
 use e3d_io::refno::RefNo;
 use serde::Serialize;
 
-use crate::data_interface::batch_queue::BatchIntent;
-use crate::data_interface::batch_scheduler::{EnqueuedBatchInfo, ManualEnqueueReceipt, NodeOrigin};
-use crate::data_interface::batch_worker::BatchFailurePeek;
+use crate::data_interface::increment_host::{
+    BatchFailurePeek, BatchIntent, EnqueuedBatchInfo, IncrementHost, ManualEnqueueReceipt,
+    NodeOrigin, ParkCause, QueueRow,
+};
 use crate::data_interface::dbnum_state::DbnumState;
 use crate::sul_db_link::LinkWait;
 
@@ -530,17 +531,17 @@ pub trait Probes {
     fn room_gate(&self) -> Result<(), GateRefusal>;
     fn scope(&self, db_type: &str, dbnum: u32) -> impl Future<Output = ScopeFact> + Send;
     fn data_incremental(&self) -> bool;
+    fn watch_admits(&self, _dbnum: u32) -> bool { true }
 }
 
 /// 队列快照里这个库的行、暂停姿态与派发门在等的库连接。
-pub fn live_queue_fact(dbnum: u32) -> QueueFact {
-    let scheduler = crate::data_interface::batch_scheduler::BatchScheduler::global();
+pub fn live_queue_fact(increment: &IncrementHost, dbnum: u32) -> QueueFact {
     let mut fact = QueueFact {
-        paused: scheduler.is_paused(),
-        link_wait: scheduler.link_wait(),
+        paused: increment.is_paused(),
+        link_wait: increment.link_wait(),
         ..QueueFact::default()
     };
-    for row in scheduler.snapshot() {
+    for row in increment.snapshot() {
         if row.dbnum != dbnum {
             continue;
         }
@@ -554,7 +555,7 @@ pub fn live_queue_fact(dbnum: u32) -> QueueFact {
                 fact.queued = Some(QueuedRow {
                     task_id: row.task_id,
                     held: row.state == "held",
-                    tagged: scheduler.node_origin_of(dbnum, false).is_some(),
+                    tagged: increment.node_origin_of(dbnum, false).is_some(),
                     rebuild,
                 })
             }
@@ -564,11 +565,12 @@ pub fn live_queue_fact(dbnum: u32) -> QueueFact {
     fact
 }
 
-pub fn live_failure_fact(dbnum: u32, file_latest_sesno: u32) -> Option<BatchFailurePeek> {
-    crate::data_interface::batch_worker::peek_batch_failure(
-        dbnum,
-        i32::try_from(file_latest_sesno).unwrap_or(i32::MAX),
-    )
+pub fn live_failure_fact(
+    increment: &IncrementHost,
+    dbnum: u32,
+    file_latest_sesno: u32,
+) -> Option<BatchFailurePeek> {
+    increment.peek_batch_failure(dbnum, i32::try_from(file_latest_sesno).unwrap_or(i32::MAX))
 }
 
 /// 一条点查：语句与它带了几个记录号。
@@ -999,8 +1001,8 @@ fn push_recent(recent: &mut VecDeque<RecentJudgement>, judgement: RecentJudgemen
 /// `state`：`running`（在跑）/ `waiting_prerequisites`（被阶段闸挡着，或带出的系统库还没跑完）/ `queued`。
 /// 在跑的报 `running_dbnum`；任务行已经不在的按做完算——登记表只挤掉收了尾的行。
 fn active_libraries(
-    rows: &[crate::data_interface::batch_scheduler::QueueRow],
-    origin_of: impl Fn(&crate::data_interface::batch_scheduler::QueueRow) -> Option<NodeOrigin>,
+    rows: &[QueueRow],
+    origin_of: impl Fn(&QueueRow) -> Option<NodeOrigin>,
     registry: &crate::data_interface::task_registry::TaskRegistry,
 ) -> Vec<serde_json::Value> {
     use crate::data_interface::task_registry::TaskState;
@@ -1046,33 +1048,22 @@ fn active_libraries(
 }
 
 /// `GET /api/v1/queue` 里的 `node_generate_ingest` 块（spec 041 T406）：只有 `active`，与 `/health` 同名块同一个构造函数。
-pub fn queue_block() -> serde_json::Value {
-    use crate::data_interface::batch_scheduler::BatchScheduler;
-    use crate::data_interface::task_registry::TaskRegistry;
-
-    let scheduler = BatchScheduler::global();
-    let origin_of = |row: &crate::data_interface::batch_scheduler::QueueRow| {
-        scheduler.node_origin_of(row.dbnum, row.state == "running")
-    };
-    serde_json::json!({ "active": active_libraries(&scheduler.snapshot(), origin_of, TaskRegistry::global()), })
+pub fn queue_block(increment: &IncrementHost) -> serde_json::Value {
+    let origin_of = |row: &QueueRow| increment.node_origin_of(row.dbnum, row.state == "running");
+    serde_json::json!({ "active": active_libraries(&increment.snapshot(), origin_of, increment.tasks()), })
 }
 
 /// `/health.node_generate_ingest`（FR-033）：开关、本形态适不适用、此刻带着节点标记在跑 / 在等的库（被哪个阶段、
 /// 哪些前置库批次挡着）、队列暂停而有放行的批次在跑时写明（US2 场景 5）、最近几次判定与它们任务的当前状态。
-pub fn health_block() -> serde_json::Value {
-    use crate::data_interface::batch_scheduler::BatchScheduler;
-    use crate::data_interface::initialization_phase::InitializationCoordinator;
-    use crate::data_interface::task_registry::TaskRegistry;
-
-    let scheduler = BatchScheduler::global();
-    let registry = TaskRegistry::global();
-    let paused = scheduler.is_paused();
-    let rows = scheduler.snapshot();
+pub fn health_block(increment: &IncrementHost) -> serde_json::Value {
+    let registry = increment.tasks();
+    let paused = increment.is_paused();
+    let rows = increment.snapshot();
     let task_state = |task_id: &str| registry.get(task_id).map(|entry| entry.state.as_str());
     let released: Vec<serde_json::Value> = rows
         .iter()
         .filter_map(|row| {
-            let origin = scheduler.node_origin_of(row.dbnum, row.state == "running")?;
+            let origin = increment.node_origin_of(row.dbnum, row.state == "running")?;
             let waiting_on: Vec<serde_json::Value> = origin
                 .prerequisites
                 .iter()
@@ -1096,7 +1087,7 @@ pub fn health_block() -> serde_json::Value {
     let blockers = if released.is_empty() {
         Vec::new()
     } else {
-        InitializationCoordinator::global().snapshot().blockers
+        increment.initialization_snapshot().blockers
     };
     let running_under_pause = paused && released.iter().any(|row| row["state"] == "running");
     let recent: Vec<serde_json::Value> = recent_judgements()
@@ -1119,7 +1110,7 @@ pub fn health_block() -> serde_json::Value {
         "released": released,
         "active": active_libraries(
             &rows,
-            |row| scheduler.node_origin_of(row.dbnum, row.state == "running"),
+            |row| increment.node_origin_of(row.dbnum, row.state == "running"),
             registry,
         ),
         "blockers": blockers,
@@ -1135,7 +1126,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::data_interface::batch_worker::ParkCause;
 
     const DBNUM: u32 = 7997;
 
@@ -1854,11 +1844,11 @@ mod tests {
         );
         let health = concat!(
             "\"node_generate_ingest\": aios_database::data_interface::",
-            "node_generate_ingest::health_block()"
+            "node_generate_ingest::health_block(&state.increment)"
         );
         let queue = concat!(
             "\"node_generate_ingest\": aios_database::data_interface::",
-            "node_generate_ingest::queue_block()"
+            "node_generate_ingest::queue_block(&state.increment)"
         );
         assert_eq!(handlers.matches(health).count(), 2, "库连得上 / 断开两套 /health 应答各写一次");
         assert_eq!(handlers.matches(queue).count(), 1, "队列快照写一次");
@@ -2026,7 +2016,7 @@ mod tests {
 
     #[test]
     fn active_libraries_count_prerequisites_by_task_state() {
-        use crate::data_interface::batch_scheduler::QueueRow;
+        use crate::data_interface::increment_host::QueueRow;
         use crate::data_interface::task_registry::{TaskRegistry, TaskState};
         let registry = TaskRegistry::default();
         for (task_id, dbnum) in [
@@ -2113,7 +2103,8 @@ mod tests {
 
     #[test]
     fn the_health_block_keeps_the_last_eight_judgements() {
-        let block = health_block();
+        let increment = IncrementHost::for_tests();
+        let block = health_block(&increment);
         for key in [
             "enabled",
             "applicable",
@@ -2127,7 +2118,7 @@ mod tests {
         ] {
             assert!(block.get(key).is_some(), "缺 {key}: {block}");
         }
-        assert!(queue_block()["active"].is_array());
+        assert!(queue_block(&increment)["active"].is_array());
         let mut ring = VecDeque::new();
         for dbnum in 1..=9 {
             push_recent(

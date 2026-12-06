@@ -90,6 +90,7 @@ version = "0.1.62"
 dependencies = [
  "aios-db-hex",
  "aios-e3d-record",
+ "aios-increment",
  "aios-mbd",
  "aios-mesh-tessellate",
  "aios-relay",
@@ -200,6 +201,14 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "aios-increment"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -423,6 +432,7 @@ name = "aios-server"
 version = "0.1.62"
 dependencies = [
  "aios-database",
+ "aios-increment",
  "aios-relay",
  "aios-review",
  "aios-surface-clearance",
@@ -3235,7 +3245,7 @@ dependencies = [
 
 [[package]]
 name = "e3d-io"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "e3d-attlib",
  "encoding_rs",

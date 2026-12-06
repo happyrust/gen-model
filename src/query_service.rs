@@ -1,6 +1,7 @@
 //! Shared read-only query service used by MCP stdio and the HTTP API.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use aios_core::{RefU64, RefnoEnum, SUL_DB};
 use parry3d::bounding_volume::Aabb;
@@ -84,6 +85,7 @@ fn room_calculation_status(
     dbnum: u32,
     generation_root: Option<e3d_io::refno::RefNo>,
     library_room_generation: Option<&str>,
+    room_bootstrap_status: Option<&str>,
 ) -> &'static str {
     use crate::fast_model::room_resident::ResidentLifecycle;
 
@@ -100,11 +102,7 @@ fn room_calculation_status(
         | ResidentLifecycle::Disabled { .. } => return "failed",
     };
     if crate::options::data_face().is_read_through() {
-        match crate::data_interface::initialization_phase::InitializationCoordinator::global()
-            .snapshot()
-            .room_bootstrap
-            .status
-        {
+        match room_bootstrap_status.unwrap_or("idle") {
             "ready" => {}
             "idle" | "initializing" | "" => return "initializing",
             _ => return "failed",
@@ -206,6 +204,7 @@ pub struct QueryService {
     repo: PathBuf,
     driver: E3dDriver,
     direct_tree: crate::data_interface::direct_tree::DirectTreeProvider,
+    increment: Arc<crate::data_interface::increment_host::IncrementHost>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -296,7 +295,16 @@ impl QueryService {
                 option.project_name.clone(),
                 option.mdb_name.clone(),
             ),
+            increment: Arc::new(crate::data_interface::increment_host::IncrementHost::for_tests()),
         })
+    }
+
+    pub fn with_increment(
+        mut self,
+        increment: Arc<crate::data_interface::increment_host::IncrementHost>,
+    ) -> Self {
+        self.increment = increment;
+        self
     }
 
     pub fn for_identity(repo: &Path, project: &str, mdb: &str) -> anyhow::Result<Self> {
@@ -750,11 +758,13 @@ impl QueryService {
         let (published_version, stale, publication_status) =
             Self::room_derivation_status(dbnum).await?;
         let library_room_generation = Self::library_room_generation(dbnum).await;
+        let room_bootstrap_status = self.increment.initialization_snapshot().room_bootstrap.status;
         let calculation_status = room_calculation_status(
             memberships.len(),
             dbnum,
             generation_root,
             library_room_generation.as_deref(),
+            Some(room_bootstrap_status),
         );
         Ok(json!({
             "refno": refno.to_string(),

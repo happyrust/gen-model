@@ -30,14 +30,17 @@ use tokio::fs::create_dir_all;
 use walkdir::WalkDir;
 
 // 本地模块导入
-use crate::data_interface::debug_scope;
+use crate::data_interface::increment_host::{
+    self, AdoptedRow, BackoffVerdict, BatchIntent, CatalogueCandidate, DataPhase, DiscoveredBatch,
+    Enqueued, IncrementHost, Observation, ParkCause, ParkedVerdict, PhaseBlocker, QueueRow,
+    TracePoint, WATCH_CONFIG_KEY, is_system_file_name, select_catalogue_candidates,
+};
 use crate::data_interface::interface::PdmsDataInterface;
 use crate::data_interface::project_paths::{MountState, path_starts_with};
 use crate::data_interface::sesno_range::COLD_START_DB_TYPES;
 use crate::data_interface::sweep_log;
 use crate::data_interface::tidb_manager::AiosDBManager;
 use crate::data_interface::update_scope::UpdateScope;
-use crate::data_interface::watch_scope;
 use crate::fast_model::aabb_refresh::update_inst_relate_aabbs_by_refnos_incremental;
 use crate::fast_model::*;
 use tracing_subscriber::fmt::format;
@@ -57,20 +60,12 @@ pub fn automatic_discovery_admits(
     initialized
         || auto_initialize_new_dbnums
         || already_queued
-        || crate::data_interface::initialization_phase::DataPhase::of_db_type(db_type)
-            == crate::data_interface::initialization_phase::DataPhase::Meta
+        || DataPhase::of_db_type(db_type) == DataPhase::Meta
 }
 
-/// [`AiosDBManager::discover_batch`] 的三种结局。「拦下等手动初始化」此前与「水位已
-/// 覆盖」折叠在同一个 `Ok(None)` 里，重扫收尾分不出该汇总谁——初始化准入门要有
 enum DiscoveryOutcome {
-    /// 有活要干：基线（从未应用）或增量窗口，怎么干由 worker 冻结点的
-    /// `needs_initial_load` 分家。
-    Batch(crate::data_interface::batch_scheduler::DiscoveredBatch),
-    /// 水位已覆盖（或合法空库凭据在案），本轮没活。
+    Batch(DiscoveredBatch),
     UpToDate,
-    /// 从未应用过且 `auto_initialize_new_dbnums = false`：不入队，等 plant-ui 手动初始化。
-    /// Meta 库不会落到这里（ADR-107）。
     AwaitingManualInitialization,
 }
 
@@ -99,28 +94,20 @@ pub fn awaiting_manual_initialization_snapshot() -> Vec<u32> {
         .clone()
 }
 
-fn running_queue_row(
-    rows: &[crate::data_interface::batch_scheduler::QueueRow],
-) -> Option<&crate::data_interface::batch_scheduler::QueueRow> {
+fn running_queue_row(rows: &[QueueRow]) -> Option<&QueueRow> {
     rows.iter().find(|row| row.state == "running")
 }
 
-/// 入队前的 park 复判（2026-10-28，park 双入队缺陷）。
-/// 扫描循环已经按 `batch_failure_parked` 判过一次（命中 → blocker + 跳过），但从那一判到 `enqueue_discovered`
-/// `batch_queue::enqueue` 此刻也没有同 dbnum 排队行可并（失败行已 `finish` 摘掉），三道都挡不住「刚失败」。
-/// 命中时的处置与扫描循环那一段同口径：控制台一句、首次命中落盘 `record_park`、返回一条带库号的 blocker；
-/// 入不入队由调用方决定（都不入）。库号用 HEAD 已有的 `with_dbnum` 带，不依赖未提交的 `scoped_to`，所以这条
-/// blocker 挡的是整相而不是只挡本库——为的是本修复能作为独立补丁落到 HEAD（f7ee75b6）。
 fn log_and_record_parked(
     origin: &str,
     db_no: u32,
     db_type: &str,
     project: &str,
-    phase: crate::data_interface::initialization_phase::DataPhase,
+    phase: DataPhase,
     file_path: Option<&str>,
-    parked: &crate::data_interface::batch_worker::ParkedVerdict,
+    parked: &ParkedVerdict,
 ) {
-    let msg = if phase == crate::data_interface::initialization_phase::DataPhase::Meta {
+    let msg = if phase == DataPhase::Meta {
         format!(
             "[{origin}] dbnum={db_no} 必备数据批次已失败（同右端第 {} 次）且右端未前进，已跳过并记录日志（不阻断后续阶段与部署，保存新会话或人工执行恢复）；原因：{}",
             parked.streak, parked.last_reason
@@ -155,10 +142,10 @@ fn log_and_record_parked(
 
 fn park_blocker_before_enqueue(
     origin: &str,
-    found: &crate::data_interface::batch_scheduler::DiscoveredBatch,
-    parked: &crate::data_interface::batch_worker::ParkedVerdict,
-) -> crate::data_interface::initialization_phase::PhaseBlocker {
-    let msg = if found.phase == crate::data_interface::initialization_phase::DataPhase::Meta {
+    found: &DiscoveredBatch,
+    parked: &ParkedVerdict,
+) -> PhaseBlocker {
+    let msg = if found.phase == DataPhase::Meta {
         format!(
             "[{origin}] dbnum={} 必备数据批次已失败（同右端第 {} 次）且右端未前进，入队前复判命中，已跳过并记录日志（不阻断后续阶段与部署，保存新会话或人工执行恢复）；原因：{}",
             found.dbnum, parked.streak, parked.last_reason
@@ -190,7 +177,7 @@ fn park_blocker_before_enqueue(
             },
         );
     }
-    crate::data_interface::initialization_phase::PhaseBlocker::new(
+    PhaseBlocker::new(
         found.phase,
         format!(
             "dbnum={} 数据批次已失败（同右端第 {} 次），已暂停自动重试（新会话或人工执行恢复）",
@@ -201,14 +188,11 @@ fn park_blocker_before_enqueue(
     .with_project(found.project.clone())
 }
 
-/// 入队前的退避复判（ADR-110）：必备数据库的数据批次失败之后、退避到期之前，哪一轮发现都不重排它。
-/// 「过 10 秒、30 秒再试」成了空话：文件被占用、共享盘抖一下这类失败要的正是过一会儿。到期的那一轮整面重扫由 worker
-/// 阻断的话里不带「还有几秒」：快道把阻断并入活动 epoch 时按原话去重（`merge_blockers`），带秒数就每轮多一条。
 fn backoff_blocker_before_enqueue(
     origin: &str,
-    found: &crate::data_interface::batch_scheduler::DiscoveredBatch,
-    backoff: &crate::data_interface::batch_worker::BackoffVerdict,
-) -> crate::data_interface::initialization_phase::PhaseBlocker {
+    found: &DiscoveredBatch,
+    backoff: &BackoffVerdict,
+) -> PhaseBlocker {
     println!(
         "[{origin}] dbnum={} 上一次入库失败（同右端第 {} 次，上限 {}），约 {} 秒后自动重试，本轮不排",
         found.dbnum,
@@ -216,7 +200,7 @@ fn backoff_blocker_before_enqueue(
         backoff.park_after,
         backoff.left.as_secs().max(1)
     );
-    crate::data_interface::initialization_phase::PhaseBlocker::new(
+    PhaseBlocker::new(
         found.phase,
         format!(
             "dbnum={} 上一次入库失败（同右端第 {} 次），等自动重试：{}",
@@ -237,6 +221,9 @@ pub(crate) fn offline_manager_for_tests() -> AiosDBManager {
         db_option: Default::default(),
         watcher: Default::default(),
         rtree: None,
+        increment: std::sync::Arc::new(
+            crate::data_interface::increment_host::IncrementHost::for_tests(),
+        ),
     }
 }
 
@@ -337,7 +324,7 @@ impl AiosDBManager {
         watch_dirs: &[PathBuf],
     ) -> anyhow::Result<(
         HashSet<PathBuf>,
-        Vec<crate::data_interface::initialization_phase::PhaseBlocker>,
+        Vec<PhaseBlocker>,
         Vec<String>,
         Vec<(String, u32, PathBuf)>,
         Vec<(String, u32, String, PathBuf)>,
@@ -345,7 +332,7 @@ impl AiosDBManager {
     )> {
         let dir_facts = collect_dir_sweep_facts(watch_dirs, "sweep").await?;
         let (selected, blockers, shadowed, cata_dependencies, dependency_identities) =
-            catalogue_manifest_from_facts(&self.db_option, &dir_facts);
+            catalogue_manifest_from_facts(&self.increment, &self.db_option, &dir_facts);
         Ok((
             selected,
             blockers,
@@ -526,7 +513,8 @@ impl AiosDBManager {
         }
 
         let gate = scan_gate_for(&verdict);
-        debug_scope::trace(debug_scope::TracePoint::Scan, db_num, || {
+        self.increment
+            .debug_trace(TracePoint::Scan, db_num, || {
             serde_json::json!({
                 "project": project,
                 "db_type": db_type,
@@ -566,13 +554,7 @@ impl AiosDBManager {
     /// 重扫监控目录并入队：解范围 → 遍历 → F6 → 发现 → 入队。
     async fn sweep_watch_dirs(&self, origin: &str) -> anyhow::Result<()> {
         if crate::options::data_face().is_read_through() {
-            // File events remain useful to the model/cache side, but this
-            // routine is the ingest discovery path.  Never manufacture data
-            // batches or advance applied_sesno in read-through mode.
-            crate::data_interface::initialization_phase::InitializationCoordinator::global()
-                .mark_data_ready_without_manifest();
-            // run_read_through_core owns generation polling and targeted model refresh.
-            // A filesystem notification must not start a second MDB-wide refresh.
+            self.increment.mark_data_ready_without_manifest();
             log::info!("[{origin}] read-through data face: skipped ingest sweep");
             return Ok(());
         }
@@ -648,7 +630,7 @@ impl AiosDBManager {
                         log::error!("{msg}");
                         eprintln!("{msg}");
                         // 这一轮没扫成也要让必备数据的账知道（ADR-110）：启动那一步据此直接出结论，不干等到上限。
-                        crate::data_interface::essential_data::record_sweep_failure(format!(
+                        self.increment.record_essential_sweep_failure(format!(
                             "无法确定本期执行范围，未入队任何批次: {error:#}"
                         ));
                         return Ok(());
@@ -679,20 +661,18 @@ impl AiosDBManager {
                 log::error!("{msg}");
                 eprintln!("{msg}");
                 sweep_log::note(msg);
-                let coordinator =
-                    crate::data_interface::initialization_phase::InitializationCoordinator::global();
-                let active_epoch = coordinator.snapshot().epoch_id;
-                let added = coordinator.merge_blockers(
+                let active_epoch = self.increment.initialization_snapshot().epoch_id;
+                let added = self.increment.merge_blockers(
                     active_epoch,
-                    [crate::data_interface::initialization_phase::PhaseBlocker::new(
-                        crate::data_interface::initialization_phase::DataPhase::Meta,
+                    [PhaseBlocker::new(
+                        DataPhase::Meta,
                         format!("监控目录枚举失败，本轮清单未刷新: {error:#}"),
                     )],
                 );
                 sweep_log::note(format!(
                     "[{origin}] 已把本轮枚举失败记进活动 epoch={active_epoch} 的清单（新增 {added} 条）"
                 ));
-                crate::data_interface::essential_data::record_sweep_failure(format!(
+                self.increment.record_essential_sweep_failure(format!(
                     "监控目录枚举失败，本轮清单未刷新: {error:#}"
                 ));
                 sweep_log::finish(origin, time.elapsed());
@@ -700,18 +680,9 @@ impl AiosDBManager {
             }
         };
 
-        let mut params: IndexMap<PathBuf, crate::data_interface::batch_scheduler::DiscoveredBatch> =
-            IndexMap::new();
-        // F6：同 dbnum 多文件检测（不挑选，与手动路径一致）。冲突库始终跳过；
-        // 是否把阶段标成 blocker 由 `block_file_identity_conflicts` 统一裁决。
-        // 按「归属项目 + dbnum」判重，跨项目同号的 sys 库不算重复。
+        let mut params: IndexMap<PathBuf, DiscoveredBatch> = IndexMap::new();
         let mut seen_dbnums: HashMap<(String, u32), PathBuf> = HashMap::new();
-        // 值是这条冲突所属的数据阶段：同号多文件在 CATA/DICT 上一样会发生，
-        // 记到 Design 头上会让阶段就绪判定失真（一个 CATA 副本能把 design 拽黑）。
-        let mut blocked_dupes: HashMap<
-            (String, u32),
-            crate::data_interface::initialization_phase::DataPhase,
-        > = HashMap::new();
+        let mut blocked_dupes: HashMap<(String, u32), DataPhase> = HashMap::new();
         let block_file_identity_conflicts = crate::options::block_file_identity_conflicts();
         // 抽取家族判决：整面重扫直接算；子集补扫若还有目录没扫到，补一次枚举再算。
         let partial_families = || collapse_extract_families_from_facts(&self.db_option, &dir_facts);
@@ -802,14 +773,10 @@ impl AiosDBManager {
             BTreeMap::new();
         let mut catalogue_unreadable: Vec<String> = Vec::new();
         let mut manifest_totals = Vec::new();
-        // 必备数据（Meta 库）这一轮的见闻：逐文件的裁决攒在这里，入队之前交给 `essential_data::record_sweep`（ADR-110）。
-        let mut essential_seen: Vec<crate::data_interface::essential_data::Observation> = Vec::new();
+        let mut essential_seen: Vec<Observation> = Vec::new();
         let mut essential_unidentified: Vec<String> = Vec::new();
         let mut skip_lift_meta_dbnums: Vec<u32> = Vec::new();
         log::debug!("[{origin}] 监控目录: {watch_dirs:?}");
-
-        // 最新会话号预取：主循环三个读头点（遮蔽 CATA、选中 CATA、入围设计库）
-        // 一次并发读完，不再逐文件串行等 SMB 往返。
         let prefetched_sesnos = {
             let mut wants = Vec::new();
             for dir in &dir_facts {
@@ -844,6 +811,7 @@ impl AiosDBManager {
             prefetch_latest_sesnos(wants).await
         };
         refresh_probe_candidates(
+            &self.increment,
             &self.db_option,
             &scope,
             &dir_facts,
@@ -874,12 +842,9 @@ impl AiosDBManager {
                 }) = cand.info.clone()
                 else {
                     let project = self.owning_project(path);
-                    let known_essential = crate::data_interface::essential_data::known_at(path);
-                    // 文件头读不出就不知道库号和类型。必备数据的账靠两条路认它，不让它被当成无关文件跳过（ADR-110）：
-                    // 上一次运行登记过的库按路径认，记成读不出；主项目的系统库文件（sys / com / mis 结尾）认不出库号，
-                    // 按文件名报。全新的库上字典库（DICT）的文件头读不出仍然认不出——它的文件名和设计库一个样子。
+                    let known_essential = self.increment.essential_known_at(path);
                     if let Some(known) = known_essential.as_ref() {
-                        crate::data_interface::essential_data::sighted(
+                        aios_increment::essential::sighted(
                             &mut essential_seen,
                             &known.db_type,
                             known.dbnum,
@@ -887,12 +852,12 @@ impl AiosDBManager {
                             file_name,
                             None,
                             None,
-                            crate::data_interface::essential_data::Sighting::Unreadable(
+                            aios_increment::essential::Sighting::Unreadable(
                                 "文件头读不出（文件被占用、截断或损坏）".to_string(),
                             ),
                         );
                     } else if project.eq_ignore_ascii_case(&self.db_option.project_name)
-                        && crate::data_interface::essential_data::is_system_file_name(file_name)
+                        && is_system_file_name(file_name)
                     {
                         essential_unidentified.push(file_name.to_string());
                     }
@@ -900,9 +865,6 @@ impl AiosDBManager {
                         && sys_filename
                         && project.eq_ignore_ascii_case(&self.db_option.project_name)
                     {
-                        // 用 e3d-io 的探针再开一次，只为把「头到底哪里读不出」说清：它
-                        // 能开说明基础头解析器与 e3d-io 的口径不一致，开不了就把它的原因
-                        // 原样带上。探针不选版本（见下面 SYST 那段的注释）。
                         let reason = match e3d_io::database_version_evidence(path) {
                             Ok(evidence) => {
                                 let header = read_header_diagnostics_summary(path);
@@ -920,15 +882,15 @@ impl AiosDBManager {
                         log::error!("{msg}");
                         eprintln!("{msg}");
                         phase_blockers.push(if let Some(known) = known_essential {
-                            crate::data_interface::initialization_phase::PhaseBlocker::new(
-                                crate::data_interface::initialization_phase::DataPhase::Meta,
+                            PhaseBlocker::new(
+                                DataPhase::Meta,
                                 format!("SYS 文件解析失败: {}；原因: {reason}", path.display()),
                             )
                             .scoped_to(known.dbnum)
                             .with_project(project)
                         } else {
-                            crate::data_interface::initialization_phase::PhaseBlocker::new(
-                                crate::data_interface::initialization_phase::DataPhase::Meta,
+                            PhaseBlocker::new(
+                                DataPhase::Meta,
                                 format!("SYS 文件解析失败: {}；原因: {reason}", path.display()),
                             )
                             .with_project(project)
@@ -1026,11 +988,11 @@ impl AiosDBManager {
                         continue;
                     }
                     // 先分桶再入账：监听限定、调试限定与 MDB 范围是三种成因，聚合
-                    if !watch_scope_admits(&db_type, db_no) {
+                    if !watch_scope_admits(&self.increment, &db_type, db_no) {
                         watch_excluded.push(format!("{db_type}:{db_no}"));
                         continue;
                     }
-                    if !debug_scope_admits(&db_type, db_no) {
+                    if !debug_scope_admits(&self.increment, &db_type, db_no) {
                         debug_excluded.push(format!("{db_type}:{db_no}"));
                         continue;
                     }
@@ -1054,12 +1016,7 @@ impl AiosDBManager {
                     continue;
                 }
                 if let Some((filename_dbnum, header_dbnum)) = extract_mismatches.get(path) {
-                    blocked_dupes.insert(
-                        (project.clone(), db_no),
-                        crate::data_interface::initialization_phase::DataPhase::of_db_type(
-                            &db_type,
-                        ),
-                    );
+                    blocked_dupes.insert((project.clone(), db_no), DataPhase::of_db_type(&db_type));
                     println!(
                         "F6 文件名库号与文件头不一致（filename={filename_dbnum} header={header_dbnum}），\
                          {}项目 {} 的 dbnum={db_no}：{}",
@@ -1071,7 +1028,7 @@ impl AiosDBManager {
                         project,
                         path.display()
                     );
-                    crate::data_interface::essential_data::sighted(
+                    aios_increment::essential::sighted(
                         &mut essential_seen,
                         &db_type,
                         db_no,
@@ -1079,14 +1036,14 @@ impl AiosDBManager {
                         file_name,
                         None,
                         None,
-                        crate::data_interface::essential_data::Sighting::Blocked(format!(
+                        aios_increment::essential::Sighting::Blocked(format!(
                             "文件名库号与文件头不一致（文件名 {filename_dbnum}，文件头 {header_dbnum}），这个库不入队"
                         )),
                     );
                     continue;
                 }
                 if extract_dupes.contains(&(project.clone(), db_no)) {
-                    crate::data_interface::essential_data::sighted(
+                    aios_increment::essential::sighted(
                         &mut essential_seen,
                         &db_type,
                         db_no,
@@ -1094,16 +1051,11 @@ impl AiosDBManager {
                         file_name,
                         None,
                         None,
-                        crate::data_interface::essential_data::Sighting::Blocked(
+                        aios_increment::essential::Sighting::Blocked(
                             "同一项目内同库号有多个抽取或副本，这个库不入队".to_string(),
                         ),
                     );
-                    blocked_dupes.insert(
-                        (project.clone(), db_no),
-                        crate::data_interface::initialization_phase::DataPhase::of_db_type(
-                            &db_type,
-                        ),
-                    );
+                    blocked_dupes.insert((project.clone(), db_no), DataPhase::of_db_type(&db_type));
                     println!(
                         "F6 发现项目 {} 内同 dbnum={} 的多个抽取/副本，{}该 dbnum：{}",
                         project,
@@ -1117,24 +1069,11 @@ impl AiosDBManager {
                     );
                     continue;
                 }
-                manifest_totals.push((
-                    crate::data_interface::initialization_phase::DataPhase::of_db_type(&db_type),
-                    project.clone(),
-                    db_no,
-                ));
-                // 读不出最新会话号：跳过该文件**并记进阶段 blockers**。老写法
-                // `.unwrap_or_default()` 把读失败吞成 0：对 applied > 0 的库伪造出
-                // 「文件回退」，把假观察值（file_latest_sesno = 0）写进登记行，还让
-                // 控制台播报一次实际不会发生的整库重建——reinit 形状 1..=0 过不了
-                // 只 warn 不记 blocker 也不行（2026-08-17 审核 P1）：ADR-025 的清单
-                // 会在缺着这个库的情况下宣告 data_ready、模型门照开，而 DICT/CATA
+                manifest_totals.push((DataPhase::of_db_type(&db_type), project.clone(), db_no));
                 let file_latest_sesno = match prefetched_or_live_sesno(path, &prefetched_sesnos).await {
                     Ok(sesno) => sesno,
                     Err(error) => {
-                        let phase =
-                            crate::data_interface::initialization_phase::DataPhase::of_db_type(
-                                &db_type,
-                            );
+                        let phase = DataPhase::of_db_type(&db_type);
                         let msg = format!(
                             "[{origin}] 无法读取最新会话的数据库文件 {}（本轮不入队，该阶段保持未就绪）: {error}",
                             path.display()
@@ -1143,25 +1082,16 @@ impl AiosDBManager {
                         eprintln!("{msg}");
                         let blocker_msg =
                             format!("dbnum={db_no} 最新会话号读取失败: {}", path.display());
-                        phase_blockers.push(
-                            if phase == crate::data_interface::initialization_phase::DataPhase::Meta
-                            {
-                                crate::data_interface::initialization_phase::PhaseBlocker::new(
-                                    phase,
-                                    blocker_msg,
-                                )
+                        phase_blockers.push(if phase == DataPhase::Meta {
+                            PhaseBlocker::new(phase, blocker_msg)
                                 .scoped_to(db_no)
                                 .with_project(project.clone())
-                            } else {
-                                crate::data_interface::initialization_phase::PhaseBlocker::new(
-                                    phase,
-                                    blocker_msg,
-                                )
+                        } else {
+                            PhaseBlocker::new(phase, blocker_msg)
                                 .with_dbnum(db_no)
                                 .with_project(project.clone())
-                            },
-                        );
-                        crate::data_interface::essential_data::sighted(
+                        });
+                        aios_increment::essential::sighted(
                             &mut essential_seen,
                             &db_type,
                             db_no,
@@ -1169,7 +1099,7 @@ impl AiosDBManager {
                             file_name,
                             None,
                             None,
-                            crate::data_interface::essential_data::Sighting::Unreadable(format!(
+                            aios_increment::essential::Sighting::Unreadable(format!(
                                 "最新会话号读取失败：{error}"
                             )),
                         );
@@ -1193,7 +1123,7 @@ impl AiosDBManager {
                 // 三个正常的库一起阻断。同项目内的人手副本仍然照旧被拦住。
                 if let Some(prev) = seen_dbnums.insert((project.clone(), db_no), path.to_path_buf())
                 {
-                    crate::data_interface::essential_data::sighted(
+                    aios_increment::essential::sighted(
                         &mut essential_seen,
                         &db_type,
                         db_no,
@@ -1201,16 +1131,11 @@ impl AiosDBManager {
                         file_name,
                         Some(file_latest_sesno as i32),
                         None,
-                        crate::data_interface::essential_data::Sighting::Blocked(
+                        aios_increment::essential::Sighting::Blocked(
                             "同一项目内同库号有多个文件，这个库不入队".to_string(),
                         ),
                     );
-                    blocked_dupes.insert(
-                        (project.clone(), db_no),
-                        crate::data_interface::initialization_phase::DataPhase::of_db_type(
-                            &db_type,
-                        ),
-                    );
+                    blocked_dupes.insert((project.clone(), db_no), DataPhase::of_db_type(&db_type));
                     println!(
                         "F6 发现项目 {} 内同 dbnum={} 的多个文件，{}该 dbnum：{:?} / {:?}",
                         project,
@@ -1225,7 +1150,6 @@ impl AiosDBManager {
                     );
                     continue;
                 }
-                // F6：文件观察落库 + 回退/迁移检测；回退按整库重建入队（ADR-021），
                 let check = self
                     .scan_and_check_file(
                         &project,
@@ -1237,7 +1161,7 @@ impl AiosDBManager {
                     )
                     .await;
                 if check.gate == ScanGate::Blocked {
-                    crate::data_interface::essential_data::sighted(
+                    aios_increment::essential::sighted(
                         &mut essential_seen,
                         &db_type,
                         db_no,
@@ -1245,16 +1169,14 @@ impl AiosDBManager {
                         file_name,
                         Some(file_latest_sesno as i32),
                         None,
-                        crate::data_interface::essential_data::Sighting::Blocked(
+                        aios_increment::essential::Sighting::Blocked(
                             "文件身份或观察异常，这个库这一轮不入队".to_string(),
                         ),
                     );
                     if block_file_identity_conflicts {
                         phase_blockers.push(
-                            crate::data_interface::initialization_phase::PhaseBlocker::new(
-                                crate::data_interface::initialization_phase::DataPhase::of_db_type(
-                                    &db_type,
-                                ),
+                            PhaseBlocker::new(
+                                DataPhase::of_db_type(&db_type),
                                 format!("dbnum={db_no} 文件身份/观察裁决阻断: {}", path.display()),
                             )
                             .with_dbnum(db_no)
@@ -1272,16 +1194,12 @@ impl AiosDBManager {
                     continue;
                 }
 
-                // 失败过的库不再自动重跑（进程内账本，见 batch_worker 的
-                // park 不是放行——记 blocker 让该阶段可见地不就绪；文件长出新会话
-                // 对 Reinit 与普通窗口一视同仁。
-                if let Some(parked) = crate::data_interface::batch_worker::batch_failure_parked(
-                    db_no,
-                    file_latest_sesno as i32,
-                ) {
-                    let phase =
-                        crate::data_interface::initialization_phase::DataPhase::of_db_type(&db_type);
-                    crate::data_interface::essential_data::sighted(
+                if let Some(parked) = self
+                    .increment
+                    .batch_failure_parked(db_no, file_latest_sesno as i32)
+                {
+                    let phase = DataPhase::of_db_type(&db_type);
+                    aios_increment::essential::sighted(
                         &mut essential_seen,
                         &db_type,
                         db_no,
@@ -1289,7 +1207,7 @@ impl AiosDBManager {
                         file_name,
                         Some(file_latest_sesno as i32),
                         None,
-                        crate::data_interface::essential_data::Sighting::Parked,
+                        aios_increment::essential::Sighting::Parked,
                     );
                     log_and_record_parked(
                         origin,
@@ -1300,11 +1218,11 @@ impl AiosDBManager {
                         path.to_str(),
                         &parked,
                     );
-                    if phase == crate::data_interface::initialization_phase::DataPhase::Meta {
+                    if phase == DataPhase::Meta {
                         skip_lift_meta_dbnums.push(db_no);
                     } else {
                         phase_blockers.push(
-                            crate::data_interface::initialization_phase::PhaseBlocker::new(
+                            PhaseBlocker::new(
                                 phase,
                                 format!(
                                     "dbnum={db_no} 数据批次已失败（同右端第 {} 次），已暂停自动重试\
@@ -1319,10 +1237,8 @@ impl AiosDBManager {
                     continue;
                 }
 
-                // 回退：按首次导入形状入队重建批次，绕过 discover_batch——那道门
-                // 的「水位已覆盖」早退（file_latest <= applied）对回退恒成立，而
                 if check.gate == ScanGate::Reinit {
-                    crate::data_interface::essential_data::sighted(
+                    aios_increment::essential::sighted(
                         &mut essential_seen,
                         &db_type,
                         db_no,
@@ -1330,7 +1246,7 @@ impl AiosDBManager {
                         file_name,
                         Some(file_latest_sesno as i32),
                         Some(0),
-                        crate::data_interface::essential_data::Sighting::Queued,
+                        aios_increment::essential::Sighting::Queued,
                     );
                     params.insert(
                         path.to_path_buf(),
@@ -1347,8 +1263,6 @@ impl AiosDBManager {
                     continue;
                 }
 
-                // 需不需要更新只看「文件会话号 vs 水位」；从未解析（水位 0）的库
-                // 同样入队，worker 执行体的 `needs_initial_load` 会把基线接管过去
                 match self
                     .discover_batch(
                         &project,
@@ -1361,7 +1275,7 @@ impl AiosDBManager {
                     .await
                 {
                     Ok(DiscoveryOutcome::Batch(found)) => {
-                        crate::data_interface::essential_data::sighted(
+                        aios_increment::essential::sighted(
                             &mut essential_seen,
                             &db_type,
                             db_no,
@@ -1369,7 +1283,7 @@ impl AiosDBManager {
                             file_name,
                             Some(file_latest_sesno as i32),
                             Some(found.applied_sesno),
-                            crate::data_interface::essential_data::Sighting::Queued,
+                            aios_increment::essential::Sighting::Queued,
                         );
                         params.insert(path.to_path_buf(), found);
                     }
@@ -1377,13 +1291,10 @@ impl AiosDBManager {
                         awaiting_manual_init.push(db_no);
                     }
                     Ok(DiscoveryOutcome::UpToDate) => {
-                        if crate::data_interface::initialization_phase::DataPhase::of_db_type(
-                            &db_type,
-                        ) == crate::data_interface::initialization_phase::DataPhase::Meta
-                        {
+                        if DataPhase::of_db_type(&db_type) == DataPhase::Meta {
                             skip_lift_meta_dbnums.push(db_no);
                         }
-                        crate::data_interface::essential_data::sighted(
+                        aios_increment::essential::sighted(
                             &mut essential_seen,
                             &db_type,
                             db_no,
@@ -1391,11 +1302,11 @@ impl AiosDBManager {
                             file_name,
                             Some(file_latest_sesno as i32),
                             Some(file_latest_sesno as i32),
-                            crate::data_interface::essential_data::Sighting::UpToDate,
+                            aios_increment::essential::Sighting::UpToDate,
                         );
                     }
                     Err(error) => {
-                        crate::data_interface::essential_data::sighted(
+                        aios_increment::essential::sighted(
                             &mut essential_seen,
                             &db_type,
                             db_no,
@@ -1403,15 +1314,13 @@ impl AiosDBManager {
                             file_name,
                             Some(file_latest_sesno as i32),
                             None,
-                            crate::data_interface::essential_data::Sighting::Blocked(format!(
+                            aios_increment::essential::Sighting::Blocked(format!(
                                 "判断初始化窗口失败：{error:#}"
                             )),
                         );
                         phase_blockers.push(
-                            crate::data_interface::initialization_phase::PhaseBlocker::new(
-                                crate::data_interface::initialization_phase::DataPhase::of_db_type(
-                                    &db_type,
-                                ),
+                            PhaseBlocker::new(
+                                DataPhase::of_db_type(&db_type),
                                 format!(
                                     "dbnum={db_no} 判断初始化窗口失败（{}）: {error:#}",
                                     path.display()
@@ -1440,12 +1349,12 @@ impl AiosDBManager {
         }
         if !watch_excluded.is_empty() {
             let sample = watch_excluded.iter().take(12).join("、");
-            let (watch_dbnums, watch_origin) = watch_scope::resolved();
+            let (watch_dbnums, watch_origin) = self.increment.watch_resolved();
             sweep_log::note(format!(
                 "[{origin}] {} 个库被 {} {} 监听限定跳过（来自{}；这是监听限定，\
                  不是 MDB 范围判定——这些库在不在 MDB 名单里，本轮没有问过）：{sample}{}",
                 watch_excluded.len(),
-                watch_scope::WATCH_CONFIG_KEY,
+                aios_increment::scope::WATCH_CONFIG_KEY,
                 watch_dbnums.iter().join(","),
                 watch_origin.describe(),
                 if watch_excluded.len() > 12 {
@@ -1461,7 +1370,7 @@ impl AiosDBManager {
                 "[{origin}] {} 个库被 --debug-dbnum {} 调试限定跳过（这是调试限定，\
                  不是 MDB 范围判定——这些库在不在 MDB 名单里，本轮没有问过）：{sample}{}",
                 debug_excluded.len(),
-                debug_scope::dbnums().iter().join(","),
+                self.increment.debug_dbnums().iter().join(","),
                 if debug_excluded.len() > 12 {
                     " …"
                 } else {
@@ -1497,7 +1406,8 @@ impl AiosDBManager {
             let unseen_declared: Vec<u32> = scope
                 .declared_desi()
                 .filter(|dbnum| {
-                    watch_scope_admits("DESI", *dbnum) && debug_scope_admits("DESI", *dbnum)
+                    watch_scope_admits(&self.increment, "DESI", *dbnum)
+                        && debug_scope_admits(&self.increment, "DESI", *dbnum)
                 })
                 .filter(|dbnum| !seen_design_dbnums.contains(dbnum))
                 .collect();
@@ -1522,6 +1432,7 @@ impl AiosDBManager {
             let observed = catalogue_observed.len();
             let verdict =
                 crate::data_interface::model_coverage::reconcile_catalogue_versions_after_sweep(
+                    Arc::clone(&self.increment),
                     origin,
                     catalogue_observed,
                     origin == "reconcile",
@@ -1555,7 +1466,7 @@ impl AiosDBManager {
         if !blocked_dupes.is_empty() {
             if block_file_identity_conflicts {
                 phase_blockers.extend(blocked_dupes.iter().map(|((project, dbnum), phase)| {
-                    crate::data_interface::initialization_phase::PhaseBlocker::new(
+                    PhaseBlocker::new(
                         *phase,
                         format!("项目 {project} 内 dbnum={dbnum} 同号多文件"),
                     )
@@ -1598,13 +1509,10 @@ impl AiosDBManager {
         // 这一轮挡着 Meta 相的整相阻断（有候选文件连头都读不出、目录清单读不出、同号多文件……）一并报：挡着的时候
         let essential_blocked = phase_blockers
             .iter()
-            .filter(|blocker| {
-                blocker.phase == crate::data_interface::initialization_phase::DataPhase::Meta
-                    && blocker.blocks_whole_phase()
-            })
+            .filter(|blocker| blocker.phase == DataPhase::Meta && blocker.blocks_whole_phase())
             .map(|blocker| blocker.message.clone())
             .collect::<Vec<_>>();
-        let unblocked_meta = crate::data_interface::essential_data::record_sweep(
+        let unblocked_meta = self.increment.record_essential_sweep(
             surface == SweepSurface::Full,
             essential_seen,
             essential_unidentified,
@@ -1612,8 +1520,7 @@ impl AiosDBManager {
         );
         if !unblocked_meta.is_empty() {
             phase_blockers.retain(|blocker| {
-                let drop_blocker = blocker.phase
-                    == crate::data_interface::initialization_phase::DataPhase::Meta
+                let drop_blocker = blocker.phase == DataPhase::Meta
                     && blocker.dbnum_scoped
                     && blocker
                         .dbnum
@@ -1633,7 +1540,7 @@ impl AiosDBManager {
         }
         self.enqueue_discovered(
             origin,
-            Self::sweep_holds_rows(),
+            self.sweep_holds_rows(),
             params,
             phase_blockers,
             shadowed,
@@ -1717,6 +1624,7 @@ impl AiosDBManager {
                 let info = item.info.as_ref()?;
                 let project = owning_project_of(&self.db_option, &item.path);
                 let disposition = classify_changed_file_disposition(
+                    &self.increment,
                     &self.db_option,
                     &scope,
                     &project,
@@ -1845,12 +1753,11 @@ impl AiosDBManager {
         fetched: Vec<FetchedChangedFile>,
     ) -> anyhow::Result<DirtySweepVerdict> {
         use crate::data_interface::dbnum_state::DbnumState;
-        use crate::data_interface::initialization_phase::{DataPhase, PhaseBlocker};
+        use crate::data_interface::increment_host::{DataPhase, DiscoveredBatch, PhaseBlocker};
 
         let block_file_identity_conflicts = crate::options::block_file_identity_conflicts();
 
-        let mut params: IndexMap<PathBuf, crate::data_interface::batch_scheduler::DiscoveredBatch> =
-            IndexMap::new();
+        let mut params: IndexMap<PathBuf, DiscoveredBatch> = IndexMap::new();
         let mut phase_blockers: Vec<PhaseBlocker> = Vec::new();
         let mut blocked_dupes: HashMap<(String, u32), DataPhase> = HashMap::new();
         let mut seen_dbnums: HashMap<(String, u32), PathBuf> = HashMap::new();
@@ -1957,6 +1864,7 @@ impl AiosDBManager {
             // 归属项目取自「文件落在哪个监控目录下」（与整扫同一谓词）。
             let project = owning_project_of(&self.db_option, path);
             match classify_changed_file_disposition(
+                &self.increment,
                 &self.db_option,
                 scope,
                 &project,
@@ -2347,10 +2255,10 @@ impl AiosDBManager {
             }
 
             // 失败过的库不再自动重跑（与整扫同一条 park 门）。
-            if let Some(parked) = crate::data_interface::batch_worker::batch_failure_parked(
-                db_no,
-                file_latest_sesno as i32,
-            ) {
+            if let Some(parked) = self
+                .increment
+                .batch_failure_parked(db_no, file_latest_sesno as i32)
+            {
                 let phase = DataPhase::of_db_type(&db_type);
                 log_and_record_parked(
                     origin,
@@ -2449,6 +2357,7 @@ impl AiosDBManager {
         if !catalogue_observed.is_empty() {
             let observed = catalogue_observed.len();
             match crate::data_interface::model_coverage::observe_catalogue_files_partial(
+                Arc::clone(&self.increment),
                 origin,
                 &catalogue_observed,
             ) {
@@ -2572,7 +2481,7 @@ impl AiosDBManager {
             }
             self.enqueue_discovered(
                 origin,
-                Self::sweep_holds_rows(),
+                self.sweep_holds_rows(),
                 params,
                 phase_blockers,
                 shadowed,
@@ -2591,11 +2500,9 @@ impl AiosDBManager {
         } else if !shadowed.is_empty() {
             // 仅观察到被代表/被遮蔽文件时也要把遮蔽记录并入活动 epoch，
             // 且不动 epoch_id、别的库的 blockers / shadowed / 阶段总数与 CATA 依赖清单。
-            let _activation = crate::data_interface::batch_scheduler::epoch_activation_guard();
-            let coordinator =
-                crate::data_interface::initialization_phase::InitializationCoordinator::global();
-            let active_epoch = coordinator.snapshot().epoch_id;
-            let added_shadowed = coordinator.merge_shadowed(active_epoch, shadowed);
+            let _activation = self.increment.epoch_activation_guard();
+            let active_epoch = self.increment.initialization_snapshot().epoch_id;
+            let added_shadowed = self.increment.merge_shadowed(active_epoch, shadowed);
             if added_shadowed > 0 {
                 sweep_log::note(format!(
                     "[{origin}] 快道并入活动 epoch={active_epoch}：新增 {added_shadowed} 条遮蔽（别的库的账不动）"
@@ -2623,7 +2530,7 @@ impl AiosDBManager {
         db_num: u32,
         file_latest_sesno: i32,
         previous_observed_sesno: i32,
-    ) -> crate::data_interface::batch_scheduler::DiscoveredBatch {
+    ) -> DiscoveredBatch {
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -2640,13 +2547,13 @@ impl AiosDBManager {
             )
         })
         .await;
-        crate::data_interface::batch_scheduler::DiscoveredBatch {
+        crate::data_interface::increment_host::DiscoveredBatch {
             project: project.to_string(),
             dbnum: db_num,
             db_type: db_type.to_string(),
-            phase: crate::data_interface::initialization_phase::DataPhase::of_db_type(db_type),
+            phase: crate::data_interface::increment_host::DataPhase::of_db_type(db_type),
             epoch_id: 0,
-            intent: crate::data_interface::batch_queue::BatchIntent::Reinitialize,
+            intent: crate::data_interface::increment_host::BatchIntent::Reinitialize,
             model_start_sesno: Some(0),
             path: path.to_path_buf(),
             file_name,
@@ -2690,7 +2597,7 @@ impl AiosDBManager {
             db_type,
             state.as_ref().is_some_and(|state| state.initialized),
             crate::options::auto_initialize_new_dbnums(),
-            crate::data_interface::batch_scheduler::BatchScheduler::global()
+            self.increment
                 .snapshot()
                 .iter()
                 .any(|row| row.dbnum == db_num),
@@ -2745,27 +2652,25 @@ impl AiosDBManager {
             )
         })
         .await;
-        Ok(DiscoveryOutcome::Batch(
-            crate::data_interface::batch_scheduler::DiscoveredBatch {
-                project: project.to_string(),
-                dbnum: db_num,
-                db_type: db_type.to_string(),
-                phase: crate::data_interface::initialization_phase::DataPhase::of_db_type(db_type),
-                epoch_id: 0,
-                intent: crate::data_interface::batch_queue::BatchIntent::ApplyWindow,
-                model_start_sesno: None,
-                path: path.to_path_buf(),
-                file_name: file_name.to_string(),
-                applied_sesno: queued_applied,
-                file_latest_sesno,
-                previous_observed_sesno,
-                first_pending_sesno_time,
-                file_latest_sesno_time,
-                reinit_requested: false,
-                regen_roots: Vec::new(),
-                catalogue_stamps: std::collections::BTreeMap::new(),
-            },
-        ))
+        Ok(DiscoveryOutcome::Batch(DiscoveredBatch {
+            project: project.to_string(),
+            dbnum: db_num,
+            db_type: db_type.to_string(),
+            phase: DataPhase::of_db_type(db_type),
+            epoch_id: 0,
+            intent: BatchIntent::ApplyWindow,
+            model_start_sesno: None,
+            path: path.to_path_buf(),
+            file_name: file_name.to_string(),
+            applied_sesno: queued_applied,
+            file_latest_sesno,
+            previous_observed_sesno,
+            first_pending_sesno_time,
+            file_latest_sesno_time,
+            reinit_requested: false,
+            regen_roots: Vec::new(),
+            catalogue_stamps: std::collections::BTreeMap::new(),
+        }))
     }
 
     /// 把一批发现逐条入队并打日志（init 重扫与 watch 事件两条路径共用）。
@@ -2775,54 +2680,39 @@ impl AiosDBManager {
         &self,
         origin: &str,
         hold: bool,
-        mut params: IndexMap<PathBuf, crate::data_interface::batch_scheduler::DiscoveredBatch>,
-        mut phase_blockers: Vec<crate::data_interface::initialization_phase::PhaseBlocker>,
+        mut params: IndexMap<PathBuf, DiscoveredBatch>,
+        mut phase_blockers: Vec<PhaseBlocker>,
         shadowed: Vec<String>,
-        manifest_totals: Vec<crate::data_interface::initialization_phase::DataPhase>,
+        manifest_totals: Vec<DataPhase>,
         cata_dependencies: Vec<(String, u32, PathBuf)>,
         dependency_identities: Vec<(String, u32, String, PathBuf)>,
         precomputed_fingerprints: HashMap<PathBuf, String>,
         merge_into_active: bool,
         mut skip_lift_meta_dbnums: Vec<u32>,
     ) {
-        use crate::data_interface::batch_queue::Enqueued;
-        use crate::data_interface::batch_scheduler::BatchScheduler;
-        use crate::data_interface::task_registry::TaskRegistry;
-
-        let scheduler = BatchScheduler::global();
-        let registry = TaskRegistry::global();
         // A second guard covers manual/test callers that assemble a partial
         // candidate map directly.  Full sweeps have already filtered before
         for (db_type, phase) in [
-            (
-                "DICT",
-                crate::data_interface::initialization_phase::DataPhase::Meta,
-            ),
-            (
-                "CATA",
-                crate::data_interface::initialization_phase::DataPhase::Catalogue,
-            ),
+            ("DICT", DataPhase::Meta),
+            ("CATA", DataPhase::Catalogue),
         ] {
             let candidates = params
                 .values()
                 .filter(|found| found.db_type.eq_ignore_ascii_case(db_type))
-                .map(
-                    |found| crate::data_interface::initialization_phase::CatalogueCandidate {
-                        project: found.project.clone(),
-                        dbnum: found.dbnum,
-                        path: found.path.clone(),
-                    },
-                )
+                .map(|found| CatalogueCandidate {
+                    project: found.project.clone(),
+                    dbnum: found.dbnum,
+                    path: found.path.clone(),
+                })
                 .collect::<Vec<_>>();
             if candidates.is_empty() {
                 continue;
             }
-            let selection =
-                crate::data_interface::initialization_phase::select_catalogue_candidates(
-                    candidates,
-                    &crate::data_interface::project_paths::project_names(&self.db_option),
-                    &crate::options::catalogue_project_priority(),
-                );
+            let selection = select_catalogue_candidates(
+                candidates,
+                &crate::data_interface::project_paths::project_names(&self.db_option),
+                &crate::options::catalogue_project_priority(),
+            );
             let selected = selection
                 .selected
                 .iter()
@@ -2846,28 +2736,26 @@ impl AiosDBManager {
                     .map(|blocker| blocker.into_phase(phase)),
             );
         }
-        let _activation = crate::data_interface::batch_scheduler::epoch_activation_guard();
-        let coordinator =
-            crate::data_interface::initialization_phase::InitializationCoordinator::global();
-        let active_rows = scheduler.snapshot();
+        let _activation = self.increment.epoch_activation_guard();
+        let active_rows = self.increment.snapshot();
         // 启动必做（ADR-110）：启动的「必备数据」那一步出结论之前，重扫排出来的 Meta 行不挂起、队列暂停时照样出队——
         // 不看增量同步开关，也不看 startup_autorun。入队仍按 `hold` 走（不借「真实触发」那条路，那会给整个进程
-        let startup_pending = crate::data_interface::essential_data::startup_pending();
-        let startup_must = |found: &crate::data_interface::batch_scheduler::DiscoveredBatch| {
-            crate::data_interface::essential_data::is_startup_must(startup_pending, found.phase)
+        let startup_pending = self.increment.essential_startup_pending();
+        let startup_must = |found: &DiscoveredBatch| {
+            aios_increment::essential::is_startup_must(startup_pending, found.phase)
         };
         // park 复判（2026-10-28，见 [`park_blocker_before_enqueue`]）：扫描循环判过一次，但从那一判到这里，
         // 另一条发现路排的同右端批次可能刚失败、账本刚写——此刻再排就是同右端第二次。放在 running 闸之前、
         // 都成立。命中的行剔出 `params`、记一条 blocker：正常路随 `install_manifest` 进本轮清单，running 分支
         // 与其它 blocker 一样留待下一次全清单重扫；控制台与首次落盘由 helper 打出，每库每轮最多消耗一次 `first_notice`。
-        params.retain(
-            |_path, found| match crate::data_interface::batch_worker::batch_failure_parked(
-                found.dbnum,
-                found.file_latest_sesno,
-            ) {
+        params.retain(|_path, found| {
+            match self
+                .increment
+                .batch_failure_parked(found.dbnum, found.file_latest_sesno)
+            {
                 Some(parked) => {
                     let blocker = park_blocker_before_enqueue(origin, found, &parked);
-                    if found.phase == crate::data_interface::initialization_phase::DataPhase::Meta {
+                    if found.phase == DataPhase::Meta {
                         skip_lift_meta_dbnums.push(found.dbnum);
                     } else {
                         phase_blockers.push(blocker);
@@ -2875,32 +2763,31 @@ impl AiosDBManager {
                     false
                 }
                 None => true,
-            },
-        );
+            }
+        });
         // 退避复判（ADR-110，见 [`backoff_blocker_before_enqueue`]）：必备数据库刚失败过、还会自动重试、退避没到期的，这一轮
         // 不排。与上面的 park 复判同一个位置、同一个理由：本函数是唯一的入队入口，闸前剔一次就盖住所有发现路。
-        params.retain(
-            |_path, found| match crate::data_interface::batch_worker::batch_failure_backoff(
-                found.dbnum,
-                found.file_latest_sesno,
-            ) {
+        params.retain(|_path, found| {
+            match self
+                .increment
+                .batch_failure_backoff(found.dbnum, found.file_latest_sesno)
+            {
                 Some(backoff) => {
                     phase_blockers.push(backoff_blocker_before_enqueue(origin, found, &backoff));
                     false
                 }
                 None => true,
-            },
-        );
+            }
+        });
         // 过期窗口复判：扫描期间运行中批次可能刚把该库水位从 `found.applied_sesno` 推到 `>= found.file_latest_sesno`，
         // 此刻再把扫描时拍到的旧 ApplyWindow 入队只会跑出一笔 0 变更空任务覆盖前序任务的真实回执（如 partial）。
         params.retain(|_path, found| {
-            if found.intent == crate::data_interface::batch_queue::BatchIntent::ApplyWindow
-                && let Some(applied_after) =
-                    crate::data_interface::batch_worker::apply_window_already_completed(
-                        found.dbnum,
-                        found.applied_sesno,
-                        found.file_latest_sesno,
-                    )
+            if found.intent == BatchIntent::ApplyWindow
+                && let Some(applied_after) = self.increment.apply_window_already_completed(
+                    found.dbnum,
+                    found.applied_sesno,
+                    found.file_latest_sesno,
+                )
             {
                 println!(
                     "[{origin}] dbnum={} 扫描期间已有批次将水位从 {} 推至 {applied_after}，跳过过期 ApplyWindow（右端 {}）",
@@ -2914,7 +2801,7 @@ impl AiosDBManager {
         skip_lift_meta_dbnums.dedup();
         let lift_skipped_meta_blockers = |epoch: u64| {
             for &dbnum in &skip_lift_meta_dbnums {
-                let lifted = coordinator.lift_scoped_blockers(epoch, dbnum);
+                let lifted = self.increment.lift_scoped_blockers(epoch, dbnum);
                 if lifted > 0 {
                     sweep_log::note(format!(
                         "[{origin}] dbnum={dbnum} 已跳过、恢复最新或 park，从活动 epoch={epoch} 摘除 {lifted} 条滞留 Meta 阻断"
@@ -2926,7 +2813,7 @@ impl AiosDBManager {
             // T-O-2（2026-10-27）：有行在跑时不换 epoch、不换 CATA 依赖清单——换 epoch 会让运行中任务的
             // `job.epoch_id` 与当前 epoch 不等，它的 `mark_failed` 从此被静默忽略；换清单会改变它读到的闭包。
             // `phase_blockers` / `shadowed` / `manifest_totals` 仍留待任务终态后的下一次全清单重扫。
-            let active_epoch = coordinator.snapshot().epoch_id;
+            let active_epoch = self.increment.initialization_snapshot().epoch_id;
             println!(
                 "[{origin}] 保留活动 epoch={active_epoch}：task {} / dbnum={} 仍在运行；本轮 manifest 留待任务终态后的下一次重扫激活，发现的 {} 条行直接并入活动 epoch",
                 running.task_id,
@@ -2938,9 +2825,10 @@ impl AiosDBManager {
             let mut startup_marked = false;
             for (_path, mut found) in params.drain(..) {
                 found.epoch_id = active_epoch;
-                let outcome = scheduler.enqueue(registry, &found, hold);
-                let must = startup_must(&found) && scheduler.mark_startup_essential(found.dbnum);
-                let room_must = scheduler.is_queued_startup_room(found.dbnum);
+                let outcome = self.increment.enqueue(&found, hold);
+                let must =
+                    startup_must(&found) && self.increment.mark_startup_essential(found.dbnum);
+                let room_must = self.increment.is_queued_startup_room(found.dbnum);
                 startup_marked |= must || room_must;
                 let verb = match outcome.outcome {
                     Enqueued::New => "新排",
@@ -2950,7 +2838,13 @@ impl AiosDBManager {
                 };
                 // 首次进入活动 epoch 的排队行（含从 epoch 0/旧 epoch 迁入的 Merged/AlreadyCovered）都要记账；已在当前 epoch 内的不重复加。
                 if outcome.entered_epoch {
-                    adopted.push((found.phase, hold && !(must || room_must)));
+                    adopted.push(AdoptedRow {
+                        dbnum: found.dbnum,
+                        task_id: outcome.info.task_id.clone(),
+                        phase: found.phase,
+                        held: hold && !(must || room_must),
+                        from_epoch: outcome.info.epoch_id,
+                    });
                 }
                 // 仅当 Queue 中确实存在该库的 Queued 行（position > 0）时才纳入摘阻断候选，避免 Running 覆盖无队列行时误摘。
                 if outcome.info.position > 0 {
@@ -2975,7 +2869,7 @@ impl AiosDBManager {
                     outcome.info.position
                 );
             }
-            let counted = coordinator.adopt_rows(active_epoch, adopted);
+            let counted = self.increment.adopt_rows(active_epoch, adopted);
             if counted > 0 {
                 sweep_log::note(format!(
                     "[{origin}] 活动 epoch={active_epoch} 新记账 {counted} 条本轮发现的行（运行中 task {} 不受影响）",
@@ -2985,12 +2879,13 @@ impl AiosDBManager {
             // 已通过 park/backoff 闸并确有 Queued 行撑着屏障的库：记账在前、并发双检未停跑/退避后摘除该库此前失败留在活动 epoch 里的
             // scoped 阻断，否则同相重试会被旧阻断按在队列里直至下一次整面重扫。
             for (dbnum, end_sesno) in retried {
-                if crate::data_interface::batch_worker::is_batch_failure_blocked_for_end(
-                    dbnum, end_sesno,
-                ) {
+                if self
+                    .increment
+                    .is_batch_failure_blocked_for_end(dbnum, end_sesno)
+                {
                     continue;
                 }
-                let lifted = coordinator.lift_scoped_blockers(active_epoch, dbnum);
+                let lifted = self.increment.lift_scoped_blockers(active_epoch, dbnum);
                 if lifted > 0 {
                     sweep_log::note(format!(
                         "[{origin}] dbnum={dbnum} 重新排上了，摘掉它上一次失败留在活动 epoch={active_epoch} 里的 {lifted} 条阻断"
@@ -2999,8 +2894,8 @@ impl AiosDBManager {
             }
             lift_skipped_meta_blockers(active_epoch);
             // 有行标成了「启动必做」：清单要是整份挂着（startup_autorun = false），拨到运行，Meta 相才过得了阶段闸。
-            if startup_marked || scheduler.has_queued_startup_room() {
-                coordinator.arm();
+            if startup_marked || self.increment.has_queued_startup_room() {
+                self.increment.arm_phase();
             }
             return;
         }
@@ -3021,14 +2916,14 @@ impl AiosDBManager {
             crate::data_interface::cata_closure::dependency_manifest_snapshot().len(),
             crate::data_interface::cata_closure::dependency_identity_manifest_snapshot().len()
         ));
-        let active_epoch = coordinator.snapshot().epoch_id;
+        let active_epoch = self.increment.initialization_snapshot().epoch_id;
         // 并入活动 epoch 只对「已经有清单」的进程成立。epoch 0 是启动前的初态，
         // 那时没有任何清单可并（`merge_blockers` / `adopt_rows` 都拒绝 epoch 0），
         let merge_into_active = merge_into_active && active_epoch != 0;
         let epoch_id = if merge_into_active {
             // 快道的清单是**局部**的：它只核对了本轮变了的那几份文件。拿它去
-            let added_blockers = coordinator.merge_blockers(active_epoch, phase_blockers);
-            let added_shadowed = coordinator.merge_shadowed(active_epoch, shadowed);
+            let added_blockers = self.increment.merge_blockers(active_epoch, phase_blockers);
+            let added_shadowed = self.increment.merge_shadowed(active_epoch, shadowed);
             if added_blockers > 0 || added_shadowed > 0 {
                 sweep_log::note(format!(
                     "[{origin}] 快道并入活动 epoch={active_epoch}：新增 {added_blockers} 条阻断、\
@@ -3038,11 +2933,12 @@ impl AiosDBManager {
             lift_skipped_meta_blockers(active_epoch);
             active_epoch
         } else {
-            let epoch_id = coordinator.begin_discovery();
+            let epoch_id = self.increment.begin_discovery();
             let phases = params.values().map(|found| found.phase).collect::<Vec<_>>();
-            coordinator.install_manifest(epoch_id, phases, hold, phase_blockers);
-            coordinator.set_phase_totals(epoch_id, manifest_totals);
-            coordinator.set_shadowed(epoch_id, shadowed);
+            self.increment
+                .install_manifest(epoch_id, phases, hold, phase_blockers);
+            self.increment.set_phase_totals(epoch_id, manifest_totals);
+            self.increment.set_shadowed(epoch_id, shadowed);
             epoch_id
         };
         // 并入路的阶段计数只能由 `adopt_rows` 记：`install_manifest` 那一套是整份替换，
@@ -3051,9 +2947,10 @@ impl AiosDBManager {
         let mut startup_marked = false;
         for (_path, mut found) in params.drain(..) {
             found.epoch_id = epoch_id;
-            let outcome = scheduler.enqueue(registry, &found, hold);
-            let must = startup_must(&found) && scheduler.mark_startup_essential(found.dbnum);
-            let room_must = scheduler.is_queued_startup_room(found.dbnum);
+            let outcome = self.increment.enqueue(&found, hold);
+            let must =
+                startup_must(&found) && self.increment.mark_startup_essential(found.dbnum);
+            let room_must = self.increment.is_queued_startup_room(found.dbnum);
             startup_marked |= must || room_must;
             let verb = match outcome.outcome {
                 Enqueued::New => "新排",
@@ -3063,7 +2960,13 @@ impl AiosDBManager {
             };
             // 首次进入活动 epoch 的排队行（含从 epoch 0/旧 epoch 迁入的 Merged/AlreadyCovered）都要记账；已在当前 epoch 内的不重复加。
             if merge_into_active && outcome.entered_epoch {
-                adopted.push((found.phase, hold && !(must || room_must)));
+                adopted.push(AdoptedRow {
+                    dbnum: found.dbnum,
+                    task_id: outcome.info.task_id.clone(),
+                    phase: found.phase,
+                    held: hold && !(must || room_must),
+                    from_epoch: outcome.info.epoch_id,
+                });
             }
             // 仅当 Queue 中确实存在该库的 Queued 行（position > 0）时才纳入摘阻断候选。
             if merge_into_active && outcome.info.position > 0 {
@@ -3089,19 +2992,20 @@ impl AiosDBManager {
             );
         }
         if merge_into_active {
-            let counted = coordinator.adopt_rows(epoch_id, adopted);
+            let counted = self.increment.adopt_rows(epoch_id, adopted);
             if counted > 0 {
                 sweep_log::note(format!(
                     "[{origin}] 快道并入活动 epoch={epoch_id} 新记账 {counted} 条本轮发现的行"
                 ));
             }
             for (dbnum, end_sesno) in retried {
-                if crate::data_interface::batch_worker::is_batch_failure_blocked_for_end(
-                    dbnum, end_sesno,
-                ) {
+                if self
+                    .increment
+                    .is_batch_failure_blocked_for_end(dbnum, end_sesno)
+                {
                     continue;
                 }
-                let lifted = coordinator.lift_scoped_blockers(epoch_id, dbnum);
+                let lifted = self.increment.lift_scoped_blockers(epoch_id, dbnum);
                 if lifted > 0 {
                     sweep_log::note(format!(
                         "[{origin}] dbnum={dbnum} 重新排上了，摘掉它上一次失败留在活动 epoch={epoch_id} 里的 {lifted} 条阻断"
@@ -3111,18 +3015,18 @@ impl AiosDBManager {
         }
         // 有行标成了「启动必做」：清单要是整份挂着（startup_autorun = false），拨到运行，Meta 相才过得了阶段闸。
         // 行各自的挂起不动——设计库的行照旧等触发；Meta 相跑完换阶段重扫，那一轮没有标记行，清单回到「等触发」。
-        if startup_marked || scheduler.has_queued_startup_room() {
-            coordinator.arm();
+        if startup_marked || self.increment.has_queued_startup_room() {
+            self.increment.arm_phase();
         }
         // 本轮没再扫到、却还排在队里的行（别的发现轮排的，典型是 `/update/execute` 排的
         // 从未初始化库，而本轮 auto_initialize_new_dbnums 关着不入队）：盖成本轮 epoch，
         // 否则它们 blocked_by_phase 到下一次周期重扫。仍在活动闸内，没有并发发现轮。
-        crate::data_interface::batch_scheduler::adopt_stale_rows_into(origin, epoch_id);
+        self.increment.adopt_stale_rows_into(origin, epoch_id);
     }
 
     /// 重扫排出来的行要不要挂起：`startup_autorun` 开着就是历史行为（不挂起）。
-    fn sweep_holds_rows() -> bool {
-        !crate::data_interface::batch_scheduler::BatchScheduler::global().is_auto_work_armed()
+    fn sweep_holds_rows(&self) -> bool {
+        !self.increment.is_auto_work_armed()
     }
 
     /// [`Self::discover_batch`] 的指定连接版（供测试在 `mem://` 库上驱动 `sweep_changed_files_on`）。
@@ -3150,7 +3054,7 @@ impl AiosDBManager {
             db_type,
             state.as_ref().is_some_and(|state| state.initialized),
             crate::options::auto_initialize_new_dbnums(),
-            crate::data_interface::batch_scheduler::BatchScheduler::global()
+            self.increment
                 .snapshot()
                 .iter()
                 .any(|row| row.dbnum == db_num),
@@ -3190,13 +3094,13 @@ impl AiosDBManager {
         })
         .await;
         Ok(DiscoveryOutcome::Batch(
-            crate::data_interface::batch_scheduler::DiscoveredBatch {
+            crate::data_interface::increment_host::DiscoveredBatch {
                 project: project.to_string(),
                 dbnum: db_num,
                 db_type: db_type.to_string(),
-                phase: crate::data_interface::initialization_phase::DataPhase::of_db_type(db_type),
+                phase: crate::data_interface::increment_host::DataPhase::of_db_type(db_type),
                 epoch_id: 0,
-                intent: crate::data_interface::batch_queue::BatchIntent::ApplyWindow,
+                intent: crate::data_interface::increment_host::BatchIntent::ApplyWindow,
                 model_start_sesno: None,
                 path: path.to_path_buf(),
                 file_name,
@@ -3454,18 +3358,28 @@ impl AiosDBManager {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             (
                 reg.initialized,
-                select_header_probe_targets(&reg.entries, poll_dirs, MAX_HEADER_PROBE_PATHS),
+                select_header_probe_targets(
+                    &self.increment,
+                    &reg.entries,
+                    poll_dirs,
+                    MAX_HEADER_PROBE_PATHS,
+                ),
             )
         };
         let targets = if !initialized && !poll_dirs.is_empty() {
             // 枚举失败就按空候选跳过这一轮探针：探针只影响「哪些文件先读头」，
             match collect_dir_sweep_facts(poll_dirs, "header-probe").await {
                 Ok(dir_facts) => {
-                    seed_probe_candidates_from_facts(&dir_facts);
+                    seed_probe_candidates_from_facts(&self.increment, &dir_facts);
                     let reg = LAST_PROBE_CANDIDATES
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    select_header_probe_targets(&reg.entries, poll_dirs, MAX_HEADER_PROBE_PATHS)
+                    select_header_probe_targets(
+                        &self.increment,
+                        &reg.entries,
+                        poll_dirs,
+                        MAX_HEADER_PROBE_PATHS,
+                    )
                 }
                 Err(error) => {
                     log::warn!("[header-probe] 目录枚举失败，本轮探针按空候选跳过: {error:#}");
@@ -3657,7 +3571,7 @@ impl AiosDBManager {
         let native_failed = native_enabled
             && !watch_dirs.is_empty()
             && (native_watcher.is_none() || native_mounted.is_empty());
-        let header_probe_secs = resolve_header_probe_secs(native_failed, watch_scope::active());
+        let header_probe_secs = resolve_header_probe_secs(native_failed, self.increment.watch_active());
 
         if !native_enabled {
             println!(
@@ -3787,7 +3701,10 @@ impl AiosDBManager {
                         eprintln!("{msg}");
                     }
                     // WP-E 稳态模型补偿（ADR-090 D1）：数据追平、模型落后的库补一条 ModelOnly；
-                    crate::data_interface::startup_reconcile::reconcile_model_catch_up().await;
+                    crate::data_interface::startup_reconcile::reconcile_model_catch_up(
+                        &self.increment,
+                    )
+                    .await;
                     continue;
                 }
             }
@@ -3821,8 +3738,8 @@ impl AiosDBManager {
                 "候选库文件发生变化，快道逐文件核对（{} 份）: {dirty:?}",
                 dirty.len()
             );
-            crate::data_interface::batch_scheduler::BatchScheduler::global().arm_auto_work();
-            crate::data_interface::initialization_phase::InitializationCoordinator::global().arm();
+            self.increment.arm_auto_work();
+            self.increment.arm_phase();
             match self.sweep_changed_files("watch", &dirty).await {
                 Ok(DirtySweepVerdict::Done) => {}
                 Ok(DirtySweepVerdict::Escalate(reason)) => {

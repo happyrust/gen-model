@@ -17,6 +17,21 @@ fn assert_absent_all(body: &str, needles: &[&str]) {
     for n in needles { assert!(!body.contains(n), "unexpected `{n}` in:\n{body}"); }
 }
 
+#[cfg(test)]
+fn worker_production() -> String {
+    [
+        include_str!("../../batch_worker/task_context.rs"),
+        include_str!("../../increment_host.rs"),
+        include_str!("../../../../crates/aios-increment/src/failure.rs"),
+        include_str!("../../batch_worker/runner.rs"),
+        include_str!("../../batch_worker.rs"),
+    ]
+    .into_iter()
+    .map(|src| src.split_once("\n#[cfg(test)]").map_or(src, |(prod, _)| prod))
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
 #[test]
 fn the_whole_library_retry_count_lives_and_dies_with_the_failure_ledger() {
     let mut ledger = BatchFailureLedger::default();
@@ -27,7 +42,7 @@ fn the_whole_library_retry_count_lives_and_dies_with_the_failure_ledger() {
         fail(&mut ledger, 1139),
         WholeLibraryRun { failed_runs: 1, limit: 3 }
     );
-    assert!(ledger.parked_streak(7997, 1139).is_none() && ledger.failure_snapshot().is_none(), "没到上限：没停，稳态补偿照常重排");
+    assert!(ledger.parked_streak(7997, 1139).is_none() && ledger.failure_snapshot(Instant::now()).is_none(), "没到上限：没停，稳态补偿照常重排");
     let second = fail(&mut ledger, 1139);
     assert!(second.failed_runs == 2 && !second.capped());
     let waiting = ledger.whole_library_snapshot().expect("次数账");
@@ -41,7 +56,7 @@ fn the_whole_library_retry_count_lives_and_dies_with_the_failure_ledger() {
     let parked = ledger.parked_streak(7997, 1139).expect("到上限：停下等人");
     assert_eq!(parked.cause, ParkCause::WholeLibraryRetryLimit);
     assert_eq!((parked.streak, parked.end_sesno), (1, 1139));
-    let health = ledger.failure_snapshot().expect("停着的库在 batch_failures 里");
+    let health = ledger.failure_snapshot(Instant::now()).expect("停着的库在 batch_failures 里");
     assert_eq!(health["7997"]["cause"], "whole_library_retry_limit");
     assert_eq!(health["7997"]["parked"], true);
     assert!(health["7997"]["unblock"].to_string().contains("/model/rebuild"), "{health}");
@@ -52,7 +67,7 @@ fn the_whole_library_retry_count_lives_and_dies_with_the_failure_ledger() {
     assert!(ledger.parked_streak(8000, 1139).is_none(), "别的库不受影响");
     ledger.clear(7997);
     assert!(ledger.parked_streak(7997, 1139).is_none());
-    assert!(ledger.failure_snapshot().is_none() && ledger.whole_library_snapshot().is_none());
+    assert!(ledger.failure_snapshot(Instant::now()).is_none() && ledger.whole_library_snapshot().is_none());
     assert_eq!(fail(&mut ledger, 1139).failed_runs, 1, "解除后能再跑，次数从头数");
     fail(&mut ledger, 1139);
     assert!(fail(&mut ledger, 1139).capped());
@@ -70,32 +85,40 @@ fn the_whole_library_retry_count_lives_and_dies_with_the_failure_ledger() {
 #[tokio::test]
 async fn the_steady_catch_up_stops_at_the_whole_library_retry_limit_and_runs_again_once_released()
  {
+    use crate::data_interface::increment_host::{DataPhase, IncrementHost};
     use crate::data_interface::startup_reconcile::steady_catch_up_plan;
     use DataFailureBooking::{Record, Untouched};
-    // 失败账是进程全局的：用自己的 dbnum，别和别的测试互清。
+    let increment = IncrementHost::for_tests();
     let dbnum = 996_301;
-    reset_batch_failure(dbnum);
+    increment.reset_batch_failure(dbnum);
     let key = dbnum.to_string();
     let enqueues = |file_latest: i32| {
-        steady_catch_up_plan(file_latest, 0, file_latest, false, false, batch_failure_parked(dbnum, file_latest).is_some())
+        steady_catch_up_plan(
+            file_latest,
+            0,
+            file_latest,
+            false,
+            false,
+            increment.batch_failure_parked(dbnum, file_latest).is_some(),
+        )
         .map(|plan| plan.model_start_sesno)
     };
     assert_eq!(enqueues(1139), Some(0), "没失败过：排整库重排（起点 0）");
-    assert_eq!(settle_whole_library_failure(dbnum, 1139, 3).await, Untouched);
+    assert_eq!(settle_whole_library_failure(&increment, dbnum, 1139, 3).await, Untouched);
     assert_eq!(enqueues(1139), Some(0), "第 1 次失败后照常重排");
-    assert_eq!(settle_whole_library_failure(dbnum, 1139, 3).await, Untouched);
+    assert_eq!(settle_whole_library_failure(&increment, dbnum, 1139, 3).await, Untouched);
     assert_eq!(enqueues(1139), Some(0), "第 2 次失败后照常重排");
     assert!(
-        batch_failure_snapshot().is_none_or(|health| health.get(key.as_str()).is_none()),
+        increment.batch_failure_snapshot().is_none_or(|health| health.get(key.as_str()).is_none()),
         "没到上限：不在「已经停了」那一格里"
     );
-    let retries = whole_library_retry_snapshot().expect("次数账");
+    let retries = increment.whole_library_retry_snapshot().expect("次数账");
     assert_eq!(retries[key.as_str()]["failed_runs"], 2);
     assert_eq!(retries[key.as_str()]["capped"], false);
-    assert_eq!(settle_whole_library_failure(dbnum, 1139, 3).await, Record);
+    assert_eq!(settle_whole_library_failure(&increment, dbnum, 1139, 3).await, Record);
     assert_eq!(enqueues(1139), None, "第 3 次失败：到上限，不再排");
     assert_eq!(enqueues(1139), None, "下一个对账周期再问，还是不排");
-    let health = batch_failure_snapshot().expect("停着");
+    let health = increment.batch_failure_snapshot().expect("停着");
     let entry = &health[key.as_str()];
     assert_eq!(entry["cause"], "whole_library_retry_limit");
     assert_eq!(entry["parked"], true);
@@ -106,49 +129,50 @@ async fn the_steady_catch_up_stops_at_the_whole_library_retry_limit_and_runs_aga
             && reason.contains(&format!("POST /api/v1/dbnums/{dbnum}/model/rebuild")),
         "停下来的那句话要说清是到上限停的、怎么解除: {reason}"
     );
-    let retries = whole_library_retry_snapshot().expect("次数账");
+    let retries = increment.whole_library_retry_snapshot().expect("次数账");
     assert_eq!(retries[key.as_str()]["failed_runs"], 3);
     assert_eq!(retries[key.as_str()]["capped"], true);
-    reset_batch_failure(dbnum);
+    increment.reset_batch_failure(dbnum);
     assert_eq!(enqueues(1139), Some(0), "清账后稳态补偿又排");
-    assert_eq!(settle_whole_library_failure(dbnum, 1139, 3).await, Untouched, "次数从头数：这是第 1 次");
-    assert_eq!(settle_whole_library_failure(dbnum, 1139, 3).await, Untouched);
-    assert_eq!(settle_whole_library_failure(dbnum, 1139, 3).await, Record);
+    assert_eq!(settle_whole_library_failure(&increment, dbnum, 1139, 3).await, Untouched, "次数从头数：这是第 1 次");
+    assert_eq!(settle_whole_library_failure(&increment, dbnum, 1139, 3).await, Untouched);
+    assert_eq!(settle_whole_library_failure(&increment, dbnum, 1139, 3).await, Record);
     assert_eq!(enqueues(1139), None);
     assert_eq!(enqueues(1140), Some(0), "右端前进：旧账作废");
-    assert_eq!(settle_whole_library_failure(dbnum, 1140, 3).await, Untouched, "新一轮从 1 数");
-    reset_batch_failure(dbnum);
+    assert_eq!(settle_whole_library_failure(&increment, dbnum, 1140, 3).await, Untouched, "新一轮从 1 数");
+    increment.reset_batch_failure(dbnum);
     for _ in 0..8 {
-        assert_eq!(settle_whole_library_failure(dbnum, 1140, 0).await, Untouched);
+        assert_eq!(settle_whole_library_failure(&increment, dbnum, 1140, 0).await, Untouched);
     }
     assert_eq!(enqueues(1140), Some(0));
-    reset_batch_failure(dbnum);
+    increment.reset_batch_failure(dbnum);
 }
 
 /// 人工执行对「数据已是最新」的库清账（2026-11-12）：清的是失败账那一页连同整库重排的次数，并说得出清之前
 #[tokio::test]
 async fn releasing_a_library_clears_both_columns_and_says_what_was_there() {
+    use crate::data_interface::increment_host::{DataPhase, IncrementHost};
     use DataFailureBooking::{Record, Untouched};
-    // 失败账是进程全局的：用自己的 dbnum。
+    let increment = IncrementHost::for_tests();
     let dbnum = 996_302;
     let key = dbnum.to_string();
-    reset_batch_failure(dbnum);
-    assert_eq!(release_batch_failure(dbnum), None, "账上没有它：什么都不做");
-    assert_eq!(settle_whole_library_failure(dbnum, 1139, 3).await, Untouched);
+    increment.reset_batch_failure(dbnum);
+    assert_eq!(increment.release_batch_failure(dbnum), None, "账上没有它：什么都不做");
+    assert_eq!(settle_whole_library_failure(&increment, dbnum, 1139, 3).await, Untouched);
     assert_eq!(
-        release_batch_failure(dbnum),
+        increment.release_batch_failure(dbnum),
         Some(ReleasedBatchFailure { cause: None, streak: 0, parked: false, whole_library_failed_runs: 1, })
     );
     assert!(
-        whole_library_retry_snapshot().is_none_or(|runs| runs.get(key.as_str()).is_none()),
+        increment.whole_library_retry_snapshot().is_none_or(|runs| runs.get(key.as_str()).is_none()),
         "次数清了"
     );
     for _ in 0..2 {
-        assert_eq!(settle_whole_library_failure(dbnum, 1139, 3).await, Untouched);
+        assert_eq!(settle_whole_library_failure(&increment, dbnum, 1139, 3).await, Untouched);
     }
-    assert_eq!(settle_whole_library_failure(dbnum, 1139, 3).await, Record);
+    assert_eq!(settle_whole_library_failure(&increment, dbnum, 1139, 3).await, Record);
     assert_eq!(
-        release_batch_failure(dbnum),
+        increment.release_batch_failure(dbnum),
         Some(ReleasedBatchFailure {
             cause: Some(ParkCause::WholeLibraryRetryLimit),
             streak: 1,
@@ -156,18 +180,24 @@ async fn releasing_a_library_clears_both_columns_and_says_what_was_there() {
             whole_library_failed_runs: 3,
         })
     );
-    assert!(batch_failure_parked(dbnum, 1139).is_none(), "停跑解除");
+    assert!(increment.batch_failure_parked(dbnum, 1139).is_none(), "停跑解除");
     assert!(
-        batch_failure_snapshot().is_none_or(|health| health.get(key.as_str()).is_none()),
+        increment.batch_failure_snapshot().is_none_or(|health| health.get(key.as_str()).is_none()),
         "/health.batch_failures 里没有它了"
     );
-    assert_eq!(release_batch_failure(dbnum), None, "清过了，再清没有");
-    assert_eq!(settle_whole_library_failure(dbnum, 1139, 3).await, Untouched, "次数从头数：这是第 1 次");
-    reset_batch_failure(dbnum);
-    ParkCause::ModelOnly.record_for_tests(dbnum, 1139, "2 根生成失败（都已判死）");
-    assert!(batch_failure_parked(dbnum, 1139).is_some());
+    assert_eq!(increment.release_batch_failure(dbnum), None, "清过了，再清没有");
+    assert_eq!(settle_whole_library_failure(&increment, dbnum, 1139, 3).await, Untouched, "次数从头数：这是第 1 次");
+    increment.reset_batch_failure(dbnum);
+    increment.record_batch_failure(
+        dbnum,
+        1139,
+        "2 根生成失败（都已判死）",
+        ParkCause::ModelOnly,
+        DataPhase::Design,
+    );
+    assert!(increment.batch_failure_parked(dbnum, 1139).is_some());
     assert_eq!(
-        release_batch_failure(dbnum),
+        increment.release_batch_failure(dbnum),
         Some(ReleasedBatchFailure {
             cause: Some(ParkCause::ModelOnly),
             streak: 1,
@@ -175,7 +205,7 @@ async fn releasing_a_library_clears_both_columns_and_says_what_was_there() {
             whole_library_failed_runs: 0,
         })
     );
-    assert!(batch_failure_parked(dbnum, 1139).is_none());
+    assert!(increment.batch_failure_parked(dbnum, 1139).is_none());
 }
 
 /// [`data_batch_failure_blocker`] 出去——手拼一条 `PhaseBlocker::new(..).with_dbnum(..)` 就是挡整相
@@ -183,13 +213,13 @@ async fn releasing_a_library_clears_both_columns_and_says_what_was_there() {
 /// `a_failed_data_batch_blocks_only_its_own_dbnum`）。
 #[test]
 fn both_data_batch_failure_exits_raise_the_dbnum_scoped_blocker() {
-    use crate::data_interface::initialization_phase::DataPhase;
+    use crate::data_interface::increment_host::DataPhase;
     let blocker = data_batch_failure_blocker(DataPhase::Design, 7997, "AMS", "task-1", "boom");
     assert!(!blocker.blocks_whole_phase(), "只挡本库");
     assert_eq!(blocker.dbnum, Some(7997));
     assert!(blocker.blocks(DataPhase::Design, Some(7997)));
     assert!(!blocker.blocks(DataPhase::Design, Some(8000)));
-    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../batch_worker/failure_ledger.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let isolated = pin_slice(&source, "async fn run_one_batch_isolated(", "fn injected_data_batch_failure(");
     let settled = pin_slice(&source, "async fn run_one_batch(", "pub(crate) enum ExplicitFlag");
     for (name, body) in [
@@ -206,7 +236,7 @@ fn both_data_batch_failure_exits_raise_the_dbnum_scoped_blocker() {
 /// 「应急直写已启用」告警都不得再出现——留一个读环境变量的口子就是留一条没人
 #[test]
 fn the_direct_increment_switch_family_stays_retired() {
-    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../batch_worker/failure_ledger.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let production = source
         .split_once("\n#[cfg(test)]")
         .expect("production code precedes the test modules").0;
@@ -235,10 +265,7 @@ fn the_direct_increment_switch_family_stays_retired() {
 /// `settle_regen_work` / `clear_regen_work_batch`。任何一处重新按 `active_staging_writes`
 #[test]
 fn execute_frozen_batch_body_has_no_staging_fork() {
-    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../batch_worker/failure_ledger.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
-    let production = source
-        .split_once("\n#[cfg(test)]")
-        .expect("production code precedes the test modules").0;
+    let production = worker_production();
     let body = pin_slice(&production, "async fn execute_frozen_batch_body(", "fn batch_regen_is_allowed(");
     for forbidden in [
         "active_staging_writes",
@@ -307,7 +334,7 @@ fn execute_frozen_batch_body_has_no_staging_fork() {
 
 #[test]
 fn transform_precedes_unit_publish_precedes_regen_in_the_worklist() {
-    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../batch_worker/failure_ledger.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let body = pin_slice(&source, "async fn run_unit_worklist(", "fn render_batch_finished_line<");
     let transform = body.find("run_rigid_motion_units(").expect("rigid-motion stage");
     let unit = body.find("run_unit_publish_units(").expect("unit-level publish stage");
@@ -328,9 +355,7 @@ fn transform_precedes_unit_publish_precedes_regen_in_the_worklist() {
 /// 批量重生成与逐根重试都把 `task_rooms` 传给生成，函数体里不许自己再 `frozen_room_calculator()`。
 #[test]
 fn the_unit_worklist_uses_the_task_room_calculator_and_fails_fast_when_it_is_unavailable() {
-    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../batch_worker/failure_ledger.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"))
-        .split_once("\n#[cfg(test)]")
-        .expect("production code precedes the test modules").0;
+    let source = worker_production();
     let body = source.split_once("async fn run_unit_worklist(").expect("worklist").1;
     let end = body
         .find("\n}\r\n")
@@ -375,9 +400,7 @@ fn the_unit_worklist_uses_the_task_room_calculator_and_fails_fast_when_it_is_una
 /// 刷盘时重算落库，`run_unit_worklist` 收尾那一刻库上还是旧边——那里只许拍「前」；「后」由 `snapshot_rooms_after`
 #[test]
 fn the_rooms_after_snapshot_is_taken_after_the_durable_fence() {
-    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../batch_worker/failure_ledger.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"))
-        .split_once("\n#[cfg(test)]")
-        .expect("production code precedes the test modules").0;
+    let source = worker_production();
     let worklist = pin_slice(&source, "async fn run_unit_worklist(", "fn render_batch_finished_line<");
     assert_eq!(worklist.matches("unit_room_snapshot::snapshot_on(").count(), 1, "单元工作单里只拍房间的「前」");
     assert!(!worklist.contains("rooms_after ="), "「后」不在单元工作单收尾时拍（#71）");
@@ -402,9 +425,7 @@ fn the_rooms_after_snapshot_is_taken_after_the_durable_fence() {
 /// 以前它们沿用 `durable_pending`、没有进度：7997 整库 ModelOnly 的面板停在「刷盘 6772/6772」，看着像
 #[test]
 fn the_stages_after_the_durable_fence_report_themselves_and_equip_derived_has_a_budget() {
-    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../batch_worker/failure_ledger.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"))
-        .split_once("\n#[cfg(test)]")
-        .expect("production code precedes the test modules").0;
+    let source = worker_production();
     let body = source.split_once("async fn execute_frozen_batch(").expect("execute_frozen_batch").1;
     let fence = body.find("await_units_durable(registry, job, &result.units)").expect("栅栏");
     let rooms_after_stage = body
@@ -461,7 +482,7 @@ fn the_worklist_merges_units_by_root_and_keeps_the_richest_state() {
 /// `steady_state_batches_default_to_kv_mem_staging`）：执行入口只剩收口预检、
 #[test]
 fn steady_state_batches_take_the_direct_path() {
-    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../batch_worker/failure_ledger.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let executor = pin_slice(&source, "async fn execute_frozen_batch(", "\npub(crate) fn window_remainder_batch(");
     assert!(!executor.contains("job.start_sesno > 1"), "执行入口不得再按 start_sesno 分叉出第二条路径: {executor}");
     assert!(
@@ -494,7 +515,7 @@ fn the_finished_line_carries_window_and_wall_clock() {
          保存时间=2026-08-05T17:01:45+08:00 会话区间=73..=73 新增=7 修改=2 删除=1 \
          合计=10 总耗时=2130ms 完成时间=2026-08-05 17:01:48"
     );
-    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../batch_worker/failure_ledger.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let body = pin_slice(&source, "async fn run_one_batch(", "pub(crate) enum ExplicitFlag");
     assert!(body.contains("render_batch_finished_line("), "完成行必须经 render_batch_finished_line 渲染: {body}");
 }
@@ -521,7 +542,7 @@ fn the_steps_line_lists_every_step_in_order() {
         "[增量] 分步耗时 task=t dbnum=8191 前2步被挤掉 commit=5ms"
     );
     assert_eq!(render_batch_steps_line(8191, "t", &[], 0), "[增量] 分步耗时 task=t dbnum=8191 无阶段记录");
-    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../batch_worker/failure_ledger.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let body = pin_slice(&source, "async fn run_one_batch(", "pub(crate) enum ExplicitFlag");
     let finished = body.find("render_batch_finished_line(").expect("完成行");
     let steps = body.find("render_batch_steps_line(").expect("分步账行");
@@ -630,10 +651,11 @@ fn a_model_only_failure_names_the_failed_roots_instead_of_blaming_the_engine() {
 /// 「数据批次未完整收口」。没到上限的那几次，次数账（`/health.whole_library_retries`）的那一句同样点名。
 #[tokio::test]
 async fn the_whole_library_stop_says_which_root_failed_and_why() {
-    use crate::data_interface::batch_queue::BatchIntent::ModelOnly;
-    // 失败账是进程全局的：用自己的 dbnum，别和别的测试互清。
+    use crate::data_interface::increment_host::BatchIntent::{ApplyWindow, ModelOnly};
+    use crate::data_interface::increment_host::{DataPhase, IncrementHost};
+    let increment = IncrementHost::for_tests();
     let dbnum = 996_311;
-    reset_batch_failure(dbnum);
+    increment.reset_batch_failure(dbnum);
     let key = dbnum.to_string();
     let units = [
         unit("24384/1", UnitGenStatus::Generated),
@@ -647,37 +669,36 @@ async fn the_whole_library_stop_says_which_root_failed_and_why() {
     let sentence = ledger_failure_sentence(dbnum, ModelOnly, &units, &[]);
     assert_eq!(sentence, "1 根没生成成：24384/7（BRAN）：db 7004 会话 3 的索引里没有 15196/40431");
     for failed_runs in 1..=2 {
-        let run = note_whole_library_failure_with_limit(dbnum, 1139, &sentence, 3);
+        let run = increment.note_whole_library_failure_with_limit(dbnum, 1139, &sentence, 3);
         assert!(run.failed_runs == failed_runs && !run.capped());
     }
-    let retries = whole_library_retry_snapshot().expect("次数账");
+    let retries = increment.whole_library_retry_snapshot().expect("次数账");
     assert_eq!(retries[key.as_str()]["reason"], sentence.as_str(), "还在自动重试的那几次也点名");
-    let run = note_whole_library_failure_with_limit(dbnum, 1139, &sentence, 3);
+    let run = increment.note_whole_library_failure_with_limit(dbnum, 1139, &sentence, 3);
     let (booking, cause) = capped_booking(DataFailureBooking::Untouched, ModelOnly, Some(&run));
     assert_eq!((booking, cause), (DataFailureBooking::Record, ParkCause::WholeLibraryRetryLimit));
     let message = whole_library_cap_message(dbnum, run, &sentence);
-    note_batch_failure(dbnum, 1139, &message, cause, crate::data_interface::initialization_phase::DataPhase::Design).await;
-    let health = batch_failure_snapshot().expect("停着");
+    increment.record_batch_failure(dbnum, 1139, &message, cause, DataPhase::Design);
+    let health = increment.batch_failure_snapshot().expect("停着");
     let reason = health[key.as_str()]["reason"].as_str().expect("reason");
     assert!(reason.contains("最近一次：1 根没生成成：24384/7（BRAN）：db 7004 会话 3 的索引里没有 15196/40431。解除："), "停下来的那句话要带出哪个根、什么错: {reason}");
     assert!(!reason.contains("数据批次未完整收口"), "{reason}");
-    reset_batch_failure(dbnum);
-    let noted = ["读取批次终态的双水位判决失败（不影响已提交数据）: timeout".to_string()];
-    assert_eq!(ledger_failure_sentence(dbnum, ModelOnly, &units, &noted), sentence);
+    increment.reset_batch_failure(dbnum);
+    let noted = ["读取增量数据失败: boom".to_string()];
+    let noted_final = ["读取批次终态的双水位判决失败（不影响已提交数据）: timeout".to_string()];
+    assert_eq!(ledger_failure_sentence(dbnum, ModelOnly, &units, &noted_final), sentence);
     let planning = ["模型恢复规划失败: boom".to_string()];
     assert_eq!(ledger_failure_sentence(dbnum, ModelOnly, &units[..1], &planning), "模型恢复规划失败: boom");
     assert_eq!(ledger_failure_sentence(dbnum, ModelOnly, &[], &[]), format!("dbnum={dbnum} 数据批次未完整收口"));
     // 带数据窗口的任务记进失败账是因为数据窗口没收口：不看单元清单，口径与此前逐字相同。
-    use crate::data_interface::batch_queue::BatchIntent::ApplyWindow;
-    let data = ["读取增量数据失败: boom".to_string()];
-    assert_eq!(ledger_failure_sentence(dbnum, ApplyWindow, &units, &data), "读取增量数据失败: boom");
+    assert_eq!(ledger_failure_sentence(dbnum, ApplyWindow, &units, &noted), "读取增量数据失败: boom");
     assert_eq!(ledger_failure_sentence(dbnum, ApplyWindow, &units, &[]), format!("dbnum={dbnum} 数据批次未完整收口"));
 }
 
 /// 上面三条只有接在 `run_one_batch` 的收口上才算数：失败账的那句话、控制台的原因行、落盘记录，三处都把
 #[test]
 fn run_one_batch_hands_the_unit_list_to_all_three_failure_sentences() {
-    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../batch_worker/failure_ledger.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let body = pin_slice(&source, "async fn run_one_batch(", "pub(crate) enum ExplicitFlag");
     assert!(
         body.contains("ledger_failure_sentence(job.dbnum, job.intent, &result.units, &result.warnings);"),
@@ -703,7 +724,7 @@ fn accompanying_warnings_are_truncated_but_still_report_the_rest() {
 /// 这条同时钉死那句旧文案——「失败原因见本批回执」与「原因就在下一行」不能
 #[test]
 fn the_finished_line_is_followed_by_the_reason_and_only_for_failures() {
-    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../batch_worker/failure_ledger.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let body = pin_slice(&source, "async fn run_one_batch(", "pub(crate) enum ExplicitFlag");
     let finished = body.find("render_batch_finished_line(").expect("完成行必须在");
     let reason = body.find("render_failure_reason_lines(").expect("原因行必须在");
@@ -732,16 +753,16 @@ fn panic_payloads_become_a_readable_sentence() {
 /// `startup_autorun=false` 下「还没人动过这个项目」。只判 `paused` 的话，
 #[test]
 fn the_idle_round_needs_both_the_pause_and_the_arming_gate() {
-    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../batch_worker/failure_ledger.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let body = source
         .split_once("async fn run_batch_worker(")
         .expect("run_batch_worker 必须存在")
         .1
         .split_once("/// 跑一个可能 panic 的阶段")
         .expect("worker 主循环之后是 isolate_panic").0;
-    assert!(body.contains("!scheduler.is_paused() && scheduler.is_auto_work_armed()"), "空闲轮的门必须同时判暂停与上弦: {body}");
+    assert!(body.contains("!increment.is_paused() && increment.is_auto_work_armed()"), "空闲轮的门必须同时判暂停与上弦: {body}");
     assert!(body.contains("&& !parked"), "同一句 panic 连撞到上限必须停跑空闲轮: {body}");
-    assert!(body.contains("idle_panic_ledger().clear_streak()"), "停跑必须带复活路径，否则一次确定性 panic 就是永久停摆: {body}");
+    assert!(body.contains("increment.clear_idle_panic_streak()"), "停跑必须带复活路径，否则一次确定性 panic 就是永久停摆: {body}");
 }
 
 /// 放行的 Meta 行跑完（暂停中的首载 ADR-107、人工重新初始化 ADR-108、启动必做 ADR-110），初始化停在「等重扫」。
@@ -773,7 +794,7 @@ fn the_phase_rescan_still_runs_when_the_idle_round_does_not() {
     assert_eq!(lap_after_drain(false, true, false), PhaseRescan);
     assert_eq!(lap_after_drain(false, true, true), PhaseRescan);
     assert_eq!(lap_after_drain(false, false, false), Rest);
-    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../batch_worker/failure_ledger.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let main_loop = source
         .split_once("async fn run_batch_worker(")
         .expect("run_batch_worker 必须存在")
@@ -783,21 +804,21 @@ fn the_phase_rescan_still_runs_when_the_idle_round_does_not() {
     let call = main_loop.split_once("lap_after_drain(").expect("主循环用这个判定").1.split_once(");").expect("调用收口").0;
     assert!(
         call.contains("idle_round_open")
-            && call.contains("scheduler.node_rows_wait_under_pause()")
+            && call.contains("increment.node_rows_wait_under_pause()")
             && call.contains(".rescan_requested()"),
         "三个条件都要交进去: {call}"
     );
     assert!(
-        main_loop.contains("let idle_round_open = !scheduler.is_paused() && scheduler.is_auto_work_armed() && !parked;"),
+        main_loop.contains("!increment.is_paused() && increment.is_auto_work_armed() && !parked"),
         "空闲轮开没开 = 没暂停、已上弦、没停跑: {main_loop}"
     );
-    assert_absent_all(main_loop, &["take_rescan_requested", "scheduler.is_paused()\n            &&"]);
+    assert_absent_all(main_loop, &["take_rescan_requested", "increment.is_paused()\n            &&"]);
     assert_eq!(main_loop.matches("isolate_panic(rescan_for_phase_or_scope(&mgr))").count(), 1, "空闲轮之外的换阶段重扫只写一处");
 }
 
 #[test]
 fn node_rows_keep_moving_under_pause() {
-    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../batch_worker/failure_ledger.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let main_loop = source
         .split_once("async fn run_batch_worker(")
         .expect("run_batch_worker 必须存在")
@@ -805,7 +826,7 @@ fn node_rows_keep_moving_under_pause() {
         .split_once("/// 跑一个可能 panic 的阶段")
         .expect("worker 主循环之后是 isolate_panic").0;
     assert!(
-        main_loop.contains("scheduler.node_rows_wait_under_pause()")
+        main_loop.contains("increment.node_rows_wait_under_pause()")
             && main_loop.contains("isolate_panic(rescan_for_phase_or_scope(&mgr))"),
         "暂停且有带标记的行在等时也要做阶段重扫: {main_loop}"
     );
@@ -819,8 +840,8 @@ fn node_rows_keep_moving_under_pause() {
     assert!(idle.contains("rescan_for_phase_or_scope(mgr).await;"), "空闲轮第一步");
     assert!(!idle.contains("take_rescan_requested"), "重扫只在共用函数里写一份: {idle}");
     let requeue = pin_slice(&source, "fn requeue_window_remainder(", "\npub(crate) fn failed_window_result(");
-    let enqueue = requeue.find(".enqueue(registry, &found, false)").expect("余量入队");
-    let inherit = requeue.find("inherit_node_origin(registry, job.dbnum)").expect("余量行继承标记");
+    let enqueue = requeue.find(".enqueue(&found, false)").expect("余量入队");
+    let inherit = requeue.find("inherit_node_origin(job.dbnum)").expect("余量行继承标记");
     assert!(enqueue < inherit, "先排回余量，再把标记带给它");
 }
 
@@ -832,7 +853,7 @@ fn a_failed_idle_round_backs_off_instead_of_waking_itself() {
     assert!(!wakes_immediately(idle_outcome(false, true, true, 0)));
     assert!(!wakes_immediately(IdleOutcome::Settled));
     assert!(wakes_immediately(idle_outcome(false, false, true, 0)));
-    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../batch_worker/failure_ledger.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let body = source
         .split_once("async fn idle_round(")
         .expect("idle_round 必须存在")
@@ -860,7 +881,7 @@ fn meta_batches_skip_the_room_half() {
         assert!(!room_half_applies(false, meta), "{meta}");
     }
     assert!(!room_half_applies(true, "DESI"));
-    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../batch_worker/failure_ledger.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let body = pin_slice(&source, "async fn execute_frozen_batch_body(", "fn batch_regen_is_allowed(");
     let gate = body.find("let room_half = room_half_applies(defer_model_phase, &job.db_type);").expect("room_half 门");
     assert_eq!(body.matches("if room_half {").count(), 3, "对齐 / 冻计算器 / 查欠账三处都要过 room_half 门");
@@ -879,7 +900,7 @@ fn committed_dbnum_task_runs_model_phase_inline() {
     assert!(!model_phase_is_deferred(true, true));
     assert!(model_phase_is_deferred(false, true));
     assert!(model_phase_is_deferred(true, false));
-    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../batch_worker/failure_ledger.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let body = pin_slice(&source, "async fn execute_frozen_batch_body(", "fn batch_regen_is_allowed(");
     assert!(!body.contains("job.epoch_id > 0"));
     let production = source
@@ -892,7 +913,7 @@ fn committed_dbnum_task_runs_model_phase_inline() {
 /// 写回滞留那一半随 kv-mem 暂存写回退役（ADR-056 P1）。
 #[test]
 fn issue16_preflight_and_stall_visibility_are_pinned() {
-    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../batch_worker/failure_ledger.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let body = pin_slice(&source, "async fn execute_frozen_batch(", "\npub(crate) fn window_remainder_batch(");
     let preflight_at = body.find("desi_finalize_preflight_on(").expect("DESI 批次执行前必须预检收口硬前置");
     let execute_at = body
@@ -955,7 +976,7 @@ fn real_work_revives_a_parked_idle_round() {
 /// 行为由 `projection_removal_contract` 钉着；整条任务这里跑不起来，只钉「任务确实拿了这把锁、在写库之前」。
 #[test]
 fn the_task_takes_its_in_flight_lock_before_the_write_marker() {
-    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../batch_worker/failure_ledger.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let (_, task) = source.split_once("async fn execute_frozen_batch(").expect("execute_frozen_batch");
     let lock = task.find("let _task_in_flight = lock_dbnum_task(job.dbnum).await;").expect("任务在飞锁");
     let marker = task.find("write_state::mark_writing_on(").expect("写入标记");
@@ -967,7 +988,7 @@ fn the_task_takes_its_in_flight_lock_before_the_write_marker() {
 #[tokio::test]
 async fn a_new_session_after_the_whole_library_retry_limit_plans_from_the_data_watermark_not_session_zero()
  {
-    use crate::data_interface::batch_queue::BatchIntent;
+    use crate::data_interface::increment_host::{BatchIntent, IncrementHost};
     use crate::data_interface::generation_root::resolve_delivery_unit_types;
     use crate::data_interface::increment_pipeline::model_plan_base_sesno;
     use crate::data_interface::startup_reconcile::{ startup_model_recovery_plan, steady_catch_up_plan, };
@@ -1091,12 +1112,13 @@ async fn a_new_session_after_the_whole_library_retry_limit_plans_from_the_data_w
     std::fs::write(&db_file, pages.concat()).expect("write session 1");
 
     // 1. 数据水位 = 1、模型水位 = 0，整库重排连败 3 次后停下。
+    let increment = IncrementHost::for_tests();
     let ledger_dbnum = 996_170;
-    reset_batch_failure(ledger_dbnum);
-    assert_eq!(settle_whole_library_failure(ledger_dbnum, 1, 3).await, Untouched);
-    assert_eq!(settle_whole_library_failure(ledger_dbnum, 1, 3).await, Untouched);
-    assert_eq!(settle_whole_library_failure(ledger_dbnum, 1, 3).await, Record);
-    let parked = batch_failure_parked(ledger_dbnum, 1).expect("整库重排到上限应停跑");
+    increment.reset_batch_failure(ledger_dbnum);
+    assert_eq!(settle_whole_library_failure(&increment, ledger_dbnum, 1, 3).await, Untouched);
+    assert_eq!(settle_whole_library_failure(&increment, ledger_dbnum, 1, 3).await, Untouched);
+    assert_eq!(settle_whole_library_failure(&increment, ledger_dbnum, 1, 3).await, Record);
+    let parked = increment.batch_failure_parked(ledger_dbnum, 1).expect("整库重排到上限应停跑");
     assert_eq!(parked.cause, ParkCause::WholeLibraryRetryLimit);
     assert!(steady_catch_up_plan(1, 0, 1, false, false, true).is_none(), "停下之后同一右端不再自动重排");
     let mut engine = e3d_io::ReadOnlyEngine::open(&db_file).expect("open session 1");
@@ -1120,7 +1142,7 @@ async fn a_new_session_after_the_whole_library_retry_limit_plans_from_the_data_w
     )
     .expect("commit session 2");
     assert_eq!((commit.previous.sesno, commit.written.sesno), (1, 2));
-    assert!(batch_failure_parked(ledger_dbnum, 2).is_none(), "新会话推进右端后旧停跑账应清零");
+    assert!(increment.batch_failure_parked(ledger_dbnum, 2).is_none(), "新会话推进右端后旧停跑账应清零");
     let applied_sesno = 1;
     let model_sesno = 0;
     let requested_start = 2;
@@ -1178,12 +1200,12 @@ async fn a_new_session_after_the_whole_library_retry_limit_plans_from_the_data_w
         "数据已 Applied 的连续性闸 Partial 不记 data_batch 停跑"
     );
     assert_eq!(
-        steady_catch_up_plan(2, 0, 2, false, false, batch_failure_parked(ledger_dbnum, 2).is_some())
+        steady_catch_up_plan(2, 0, 2, false, false, increment.batch_failure_parked(ledger_dbnum, 2).is_some())
         .map(|recovery| recovery.model_start_sesno),
         Some(0),
         "数据批次完成后稳态补偿继续排起点 0 的整库重排"
     );
-    reset_batch_failure(ledger_dbnum);
+    increment.reset_batch_failure(ledger_dbnum);
 }
 
 #[tokio::test]
@@ -1230,7 +1252,7 @@ async fn a_task_end_on_a_lost_link_is_not_sent_and_the_marker_stays_writing() {
 
 #[test]
 fn the_task_end_writes_race_the_link_and_a_link_loss_stop_skips_them() {
-    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../batch_worker/failure_ledger.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let body = pin_slice(&source, "async fn execute_frozen_batch(", "async fn execute_model_only_body(");
     assert!(body.contains("let mut marker_left_writing = stopped_on_link_loss;"), "断库停下的批次一开始就有意留 writing");
     assert!(body.find("if stopped_on_link_loss {") < body.find("commit_task_end_on("), "先分走断库停下的批次，再收尾");
@@ -1269,15 +1291,16 @@ fn the_task_end_writes_race_the_link_and_a_link_loss_stop_skips_them() {
 
 #[test]
 fn completed_apply_window_filters_only_stale_matching_scans() {
+    let increment = crate::data_interface::increment_host::IncrementHost::for_tests();
     let dbnum = 996_841;
-    clear_completed_apply_window(dbnum);
-    assert_eq!(apply_window_already_completed(dbnum, 725, 726), None);
-    note_completed_apply_window(dbnum, 725, 726);
-    assert_eq!(apply_window_already_completed(dbnum, 725, 726), Some(726), "扫描期间刚从 725 推到 726 的过期 ApplyWindow 应当跳过");
-    assert_eq!(apply_window_already_completed(dbnum, 725, 727), None, "文件已前移到 727 不得跳过");
-    assert_eq!(apply_window_already_completed(dbnum, 0, 726), None, "幽灵水位等从 0 起算的重载窗口不得误判为过期");
-    clear_completed_apply_window(dbnum);
-    assert_eq!(apply_window_already_completed(dbnum, 725, 726), None);
+    increment.clear_completed_apply_window(dbnum);
+    assert_eq!(increment.apply_window_already_completed(dbnum, 725, 726), None);
+    increment.note_completed_apply_window(dbnum, 725, 726);
+    assert_eq!(increment.apply_window_already_completed(dbnum, 725, 726), Some(726), "扫描期间刚从 725 推到 726 的过期 ApplyWindow 应当跳过");
+    assert_eq!(increment.apply_window_already_completed(dbnum, 725, 727), None, "文件已前移到 727 不得跳过");
+    assert_eq!(increment.apply_window_already_completed(dbnum, 0, 726), None, "幽灵水位等从 0 起算的重载窗口不得误判为过期");
+    increment.clear_completed_apply_window(dbnum);
+    assert_eq!(increment.apply_window_already_completed(dbnum, 725, 726), None);
 }
 
 #[test]
@@ -1285,7 +1308,7 @@ fn worker_dispatches_startup_cross_db_handoffs_and_clears_consumed_generation_af
     let source = concat!(
         include_str!("../../batch_worker/task_context.rs"),
         "\n",
-        include_str!("../../batch_worker/failure_ledger.rs"),
+        include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"),
         "\n",
         include_str!("../../batch_worker/runner.rs"),
         "\n",

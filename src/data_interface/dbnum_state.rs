@@ -691,14 +691,18 @@ pub(crate) fn effective_applied_sesno(
     resolve_dbnum_applied(dbnum, Some((applied_sesno, sesno))).unwrap_or_default()
 }
 
+static IN_FLIGHT_PROBE: std::sync::OnceLock<fn(u32) -> bool> = std::sync::OnceLock::new();
+
+pub fn register_in_flight_probe(probe: fn(u32) -> bool) {
+    let _ = IN_FLIGHT_PROBE.set(probe);
+}
+
+fn is_dbnum_in_flight(dbnum: u32) -> bool {
+    IN_FLIGHT_PROBE.get().is_some_and(|probe| probe(dbnum))
+}
+
 fn resolve_dbnum_applied(dbnum: u32, dedicated: Option<(Option<i32>, Option<i32>)>) -> Option<i32> {
-    // 「这个库正在被写」的来源是任务注册表（ADR-071 S5，d-300），不再是发布 run：任务在跑时
-    // 只认专用行的 `applied_sesno`，不拿旧 `sesno` 列里半截基线的值当应用水位。
-    resolve_initializing_applied(
-        crate::data_interface::task_registry::TaskRegistry::global()
-            .has_running_data_batch_for(dbnum),
-        dedicated,
-    )
+    resolve_initializing_applied(is_dbnum_in_flight(dbnum), dedicated)
 }
 
 fn render_legacy_applied_migration(protected: &[u32]) -> String {
@@ -1074,18 +1078,13 @@ pub fn legacy_model_watermark_seed_lines(seeds: &[LegacyModelWatermarkSeed]) -> 
 }
 
 impl DbnumState {
-    /// [`seed_legacy_model_watermarks_on`] 打在主库上；初始化在飞的库照 applied 播种同一份名单排除。
-    pub async fn seed_legacy_model_watermarks() -> anyhow::Result<Vec<LegacyModelWatermarkSeed>> {
-        let protected = crate::data_interface::task_registry::TaskRegistry::global()
-            .running_data_batch_dbnums();
-        seed_legacy_model_watermarks_on(&SUL_DB, &protected).await
+    pub async fn seed_legacy_model_watermarks(
+        protected: &[u32],
+    ) -> anyhow::Result<Vec<LegacyModelWatermarkSeed>> {
+        seed_legacy_model_watermarks_on(&SUL_DB, protected).await
     }
 
-    /// Ensure an old Surreal database can run the current incremental pipeline in place.
-    /// Table definitions are idempotent. When the watermark table is absent — or exists but
-    /// already persisted in `pe` for each `dbnum`. Once that seeding has completed (rows
-    /// own and there is nothing left to backfill from.
-    pub async fn ensure_increment_state_storage() -> anyhow::Result<usize> {
+    pub async fn ensure_increment_state_storage(protected: &[u32]) -> anyhow::Result<usize> {
         let mut response = SUL_DB
             .query("INFO FOR DB;")
             .await
@@ -1098,7 +1097,6 @@ impl DbnumState {
         let database_info = database_info
             .ok_or_else(|| anyhow::anyhow!("数据库表信息为空，无法安全初始化增量状态"))?;
         let watermark_table_missing = !database_has_table(&database_info, WATERMARK_TABLE);
-        // 行数与完成标记必须在建表与任何写入之前取：它们共同决定播种源。
         let watermark_rows = if watermark_table_missing {
             0
         } else {
@@ -1118,10 +1116,8 @@ impl DbnumState {
             .check()
             .map_err(|e| anyhow::anyhow!("初始化增量状态表语句失败: {e}"))?;
 
-        let protected = crate::data_interface::task_registry::TaskRegistry::global()
-            .running_data_batch_dbnums();
         SUL_DB
-            .query(render_legacy_applied_migration(&protected))
+            .query(render_legacy_applied_migration(protected))
             .await
             .map_err(|e| anyhow::anyhow!("迁移旧 DBNUM 水位失败: {e}"))?
             .check()

@@ -22,17 +22,27 @@ fn unit(root: &str, status: UnitGenStatus) -> ModelUnitResult {
 }
 
 /// 一次整库重排败在还会重试的根上之后，`run_one_batch` 收口时做的那几步（记一次、过上限、到上限就记进失败账）。
-async fn settle_whole_library_failure(dbnum: u32, end_sesno: i32, limit: usize) -> DataFailureBooking {
-    let run = note_whole_library_failure_with_limit(dbnum, end_sesno, "3 根生成失败", limit);
+async fn settle_whole_library_failure(
+    increment: &crate::data_interface::increment_host::IncrementHost,
+    dbnum: u32,
+    end_sesno: i32,
+    limit: usize,
+) -> DataFailureBooking {
+    let run = increment.note_whole_library_failure_with_limit(dbnum, end_sesno, "3 根生成失败", limit);
     let (booking, cause) = capped_booking(
         DataFailureBooking::Untouched,
-        crate::data_interface::batch_queue::BatchIntent::ModelOnly,
+        crate::data_interface::increment_host::BatchIntent::ModelOnly,
         Some(&run),
     );
     if booking == DataFailureBooking::Record {
         let message = whole_library_cap_message(dbnum, run, "3 根生成失败");
-        note_batch_failure(dbnum, end_sesno, &message, cause, crate::data_interface::initialization_phase::DataPhase::Design)
-        .await;
+        increment.record_batch_failure(
+            dbnum,
+            end_sesno,
+            &message,
+            cause,
+            crate::data_interface::increment_host::DataPhase::Design,
+        );
     }
     booking
 }

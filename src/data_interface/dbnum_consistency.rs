@@ -451,7 +451,10 @@ fn summarize_states(
     summarize(&verdicts)
 }
 
-pub async fn health_summary(db: &Surreal<Any>) -> anyhow::Result<ConsistencySummary> {
+pub async fn health_summary(
+    db: &Surreal<Any>,
+    increment: &crate::data_interface::increment_host::IncrementHost,
+) -> anyhow::Result<ConsistencySummary> {
     let (states, census) = states_and_census(db).await?;
     // 模型水位只描述会产出 Plant 模型的设计库；健康聚合还必须遵守本进程的
     // watch 范围，否则一个 `--watch-dbnum 8000` 实例会被别的元数据库制造假滞后。
@@ -459,7 +462,7 @@ pub async fn health_summary(db: &Surreal<Any>) -> anyhow::Result<ConsistencySumm
         &states,
         &census,
         crate::options::data_face(),
-        crate::data_interface::watch_scope::admits,
+        |dbnum| increment.watch_admits(dbnum),
     ))
 }
 

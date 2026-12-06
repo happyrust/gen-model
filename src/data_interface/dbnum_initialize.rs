@@ -56,6 +56,7 @@ pub struct InitializationRequest<'a> {
     /// `T` 那一版的保存时刻（水位行的 `applied_sesno_time` / `model_sesno_time`）；拿不到就不写。
     pub target_time: Option<String>,
     pub model: ModelHalf,
+    pub increment: &'a crate::data_interface::increment_host::IncrementHost,
 }
 
 /// 一次初始化交回任务的东西。
@@ -247,6 +248,7 @@ pub(crate) async fn initialize(
         attributes.written_dependency(),
         model_lane.written_units(),
     );
+    let watch_policy = request.increment.watch_policy();
     let data = ingest_progress::scoped(
         progress.progress(),
         data_half(
@@ -256,12 +258,14 @@ pub(crate) async fn initialize(
             request.file_path,
             request.extract_parent,
             attributes.sender(),
+            &watch_policy,
         ),
     );
     let model = ingest_progress::scoped(
         progress.progress(),
         model_half(
             request.model,
+            request.increment,
             dbnum,
             request.db_type,
             &frozen,
@@ -556,8 +560,16 @@ async fn data_half(
     file_path: &Path,
     extract_parent: Option<&Path>,
     sender: flume::Sender<WriteJob>,
+    watch_policy: &aios_increment::WatchPolicy,
 ) -> anyhow::Result<DataHalfReport> {
-    let mut leaf = baseline_ingest::stream_frozen_into(db_option, project, frozen, &sender).await?;
+    let mut leaf = baseline_ingest::stream_frozen_into(
+        db_option,
+        project,
+        frozen,
+        &sender,
+        watch_policy,
+    )
+    .await?;
     let dbnum = leaf.dbnum;
     let mut hierarchy = leaf.hierarchy.take();
     let parent = extract_parent
@@ -578,7 +590,13 @@ async fn data_half(
                 let parent_frozen =
                     baseline_ingest::frozen_source_for(&parent, dbnum, &leaf.db_type, None)?;
                 let parent_streamed =
-                    baseline_ingest::stream_frozen_into(db_option, project, &parent_frozen, &sender)
+                    baseline_ingest::stream_frozen_into(
+                        db_option,
+                        project,
+                        &parent_frozen,
+                        &sender,
+                        watch_policy,
+                    )
                         .await
                         .with_context(|| {
                             format!(
@@ -665,6 +683,7 @@ async fn send_tree_index(
 /// 模型半边：从文件枚举交付单元根 → 并行生成 → 逐片渲成事务文本 → 模型 lane。
 async fn model_half(
     mode: ModelHalf,
+    increment: &crate::data_interface::increment_host::IncrementHost,
     dbnum: u32,
     db_type: &str,
     frozen: &FrozenSource,
@@ -682,7 +701,7 @@ async fn model_half(
                 .to_owned(),
         );
     }
-    if let Err(error) = crate::data_interface::initialization_phase::require_model_generation() {
+    if let Err(error) = increment.require_model_generation() {
         return ModelHalfReport::failed(format!("模型生成门未开: {error}"));
     }
     let _release = ReleaseGenerationInput(dbnum);

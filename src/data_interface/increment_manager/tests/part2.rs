@@ -13,15 +13,9 @@ fn assert_absent_all(body: &str, needles: &[&str]) {
 }
 
 /// GitHub #167 行为测试 (d)：确认快道登记行身份护栏的 `stored.is_file()` 不再裸露在
-#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn fast_path_stored_is_file_runs_through_remote_io_gate() {
-    struct WatchScopeClearGuard;
-    impl Drop for WatchScopeClearGuard {
-        fn drop(&mut self) {
-            watch_scope::clear_for_tests();
-        }
-    }
+    use crate::data_interface::increment_host::Origin;
 
     // 静态护栏：sweep_changed_files / sweep_changed_files_on 不得裸调 `stored.is_file()`。
     let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
@@ -31,9 +25,8 @@ async fn fast_path_stored_is_file_runs_through_remote_io_gate() {
         fast_path.contains("remote_io(move || stored_probe.is_file()).await"),
         "快道身份护栏必须经 remote_io 远端 I/O 闸探测 stored 文件: {fast_path}"
     );
-    let _lease = watch_scope::test_guard();
-    let _clear = WatchScopeClearGuard;
-    watch_scope::set_dbnums_for_tests(vec![7831], watch_scope::Origin::Config);
+    let mut mgr = super::super::offline_manager_for_tests();
+    mgr.increment.set_watch_policy(vec![7831], Origin::Config);
     let db = surrealdb::engine::any::connect("mem://").await.unwrap();
     db.use_ns("increment").use_db("fast_path_remote_io_gate_stored_is_file").await.unwrap();
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -60,7 +53,6 @@ async fn fast_path_stored_is_file_runs_through_remote_io_gate() {
             }],
         },
     );
-    let mut mgr = super::super::offline_manager_for_tests();
     mgr.db_option.project_name = "AvevaMarineSample".to_string();
     let scope = UpdateScope::for_tests("/ALL", &[7831]);
     let verdicts = super::super::CachedExtractVerdicts::default();
@@ -235,21 +227,13 @@ fn sys_meta_escalation_detail_names_transient_sesno_err_and_watermark_diffs() {
     assert_eq!(missing_detail, "watermark=missing");
 }
 
-#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn sweep_changed_files_on_updates_growing_comm_file_size_without_escalating() {
     use crate::data_interface::dbnum_state::DbnumState;
+    use crate::data_interface::increment_host::Origin;
 
-    struct WatchScopeClearGuard;
-    impl Drop for WatchScopeClearGuard {
-        fn drop(&mut self) {
-            watch_scope::clear_for_tests();
-        }
-    }
-
-    let _lease = watch_scope::test_guard();
-    let _clear = WatchScopeClearGuard;
-    watch_scope::set_dbnums_for_tests(vec![7998], watch_scope::Origin::Config);
+    let mut mgr = super::super::offline_manager_for_tests();
+    mgr.increment.set_watch_policy(vec![7998], Origin::Config);
     let db = surrealdb::engine::any::connect("mem://").await.unwrap();
     db.use_ns("increment").use_db("comm_append_no_escalate").await.unwrap();
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -277,7 +261,6 @@ async fn sweep_changed_files_on_updates_growing_comm_file_size_without_escalatin
             }],
         },
     );
-    let mut mgr = super::super::offline_manager_for_tests();
     mgr.db_option.project_name = "AvevaMarineSample".to_string();
     let scope = UpdateScope::for_tests("/ALL", &[7998]);
     let verdicts = super::super::CachedExtractVerdicts::default();
@@ -775,8 +758,8 @@ fn a_running_row_no_longer_freezes_discovery_for_the_other_databases() {
     let begin = body.find(".begin_discovery()").expect("重扫仍要开自己的 epoch");
     assert!(gate < manifest && manifest < begin, "顺序必须是 running 闸 → CATA 清单 → 开 epoch: {body}");
     let branch = &body[gate..manifest];
-    let enqueue = branch.find("scheduler.enqueue(registry, &found, hold)").expect("running 时本轮发现的行必须照样入队，不许整轮早退");
-    let adopt = branch.find("coordinator.adopt_rows(active_epoch, adopted)").expect("并入活动 epoch 的行必须记进协调器的账");
+    let enqueue = branch.find("self.increment.enqueue(&found, hold)").expect("running 时本轮发现的行必须照样入队，不许整轮早退");
+    let adopt = branch.find("self.increment.adopt_rows(active_epoch, adopted)").expect("并入活动 epoch 的行必须记进协调器的账");
     assert!(enqueue < adopt, "先入队、后记账: {branch}");
     assert_absent_all(branch, &[".begin_discovery()", ".await"]);
     // 原来的形状是「打一行日志就 return」：闸后的第一个 return 必须排在入队与记账之后。
@@ -793,10 +776,10 @@ fn a_running_row_no_longer_freezes_discovery_for_the_other_databases() {
 fn meta_rows_swept_before_the_startup_verdict_are_marked_startup_essential() {
     let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
     let body = pin_slice(&source, concat!("fn ", "enqueue_discovered("), concat!("fn ", "sweep_holds_rows("));
-    assert!(body.contains("essential_data::startup_pending()"), "只在启动那一步出结论之前标: {body}");
-    assert!(body.contains("essential_data::is_startup_must(startup_pending, found.phase)"), "只认 Meta 相的行: {body}");
-    let enqueue = "scheduler.enqueue(registry, &found, hold)";
-    let mark = "scheduler.mark_startup_essential(found.dbnum)";
+    assert!(body.contains("self.increment.essential_startup_pending()"), "只在启动那一步出结论之前标: {body}");
+    assert!(body.contains("aios_increment::essential::is_startup_must(startup_pending, found.phase)"), "只认 Meta 相的行: {body}");
+    let enqueue = "self.increment.enqueue(&found, hold)";
+    let mark = "self.increment.mark_startup_essential(found.dbnum)";
     assert_eq!(body.matches(enqueue).count(), 2, "两条入队路");
     assert_eq!(body.matches(mark).count(), 2, "两条入队路各标一次");
     let mut rest = body;
@@ -806,14 +789,14 @@ fn meta_rows_swept_before_the_startup_verdict_are_marked_startup_essential() {
         assert!(!after[..marked].contains("let verb"), "标记紧跟在入队之后，中间不隔别的事: {}", &after[..marked]);
         rest = &after[enqueue.len()..];
     }
-    assert!(!body.contains("scheduler.enqueue(registry, &found, false)"), "不借真实触发那条路入队：那会给整个进程上弦: {body}");
-    assert_eq!(body.matches("adopted.push((found.phase, hold && !(must || room_must)));").count(), 2, "记账时带标记的行不算挂起");
+    assert!(!body.contains("self.increment.enqueue(&found, false)"), "不借真实触发那条路入队：那会给整个进程上弦: {body}");
+    assert_eq!(body.matches("held: hold && !(must || room_must),").count(), 2, "记账时带标记的行不算挂起");
     assert_eq!(
-        body.matches("if startup_marked || scheduler.has_queued_startup_room() {").count(),
+        body.matches("if startup_marked || self.increment.has_queued_startup_room() {").count(),
         2,
         "两条路都在有行标上或队里有启动房间库时把清单拨到运行"
     );
-    assert_eq!(body.matches("coordinator.arm();").count(), 2);
+    assert_eq!(body.matches("self.increment.arm_phase();").count(), 2);
 }
 
 /// 再判一次 `batch_failure_parked`，命中的行剔出 `params`、记一条 blocker：两条 drain（running 分支与正常路）
@@ -830,15 +813,15 @@ fn a_batch_parked_between_the_scan_and_the_enqueue_is_not_enqueued_a_second_time
     assert_eq!(body.matches("batch_failure_parked(").count(), 1, "复判只许有闸前这一处，闸后两条 drain 里不得再留旧复判: {body}");
     // 闸前那段复判：命中记 blocker、剔出 params（不入队）。
     assert!(body[recheck..gate].contains("park_blocker_before_enqueue("), "命中 park 的行要记 blocker: {}", &body[recheck..gate]);
-    let first_enqueue = body.find("scheduler.enqueue(registry, &found, hold)").expect("running 分支仍要入队");
+    let first_enqueue = body.find("self.increment.enqueue(&found, hold)").expect("running 分支仍要入队");
     assert!(recheck < first_enqueue, "running 分支的入队必须在复判之后: {body}");
 
     // 正常路：复判 → 装清单 → 入队，命中的 blocker 才进得了清单。
     // 活动 epoch（`merge_blockers` / `adopt_rows`），整面重扫才整份替换。两条路都
     // 必须在入队之前把本轮阻断记进协调器，否则命中的 park blocker 无处可去。
-    let install = body.find("coordinator.install_manifest(epoch_id, phases, hold, phase_blockers);").expect("装清单");
+    let install = body.find(".install_manifest(epoch_id, phases, hold, phase_blockers);").expect("装清单");
     let normal_enqueue = install
-        + body[install..].find("scheduler.enqueue(registry, &found, hold)").expect("正常路入队");
+        + body[install..].find("self.increment.enqueue(&found, hold)").expect("正常路入队");
     assert!(recheck < install && install < normal_enqueue, "正常路：复判要在装清单之前，命中的 blocker 才进得了清单: {body}");
 
     // 闸前复判用的 helper：库号用 HEAD 已有的 with_dbnum 带（不依赖未提交的 scoped_to，blocker 挡整相而非
@@ -866,16 +849,16 @@ fn a_meta_batch_in_backoff_is_not_enqueued_until_its_retry_is_due() {
     let blocker = helper.split_once("PhaseBlocker::new(").expect("阻断").1;
     assert!(!blocker.contains("left"), "阻断的话里不带还有几秒（按原话去重）: {blocker}");
     let running_arm = body[gate..].split_once("return;").expect("running 分支以 return 收口").0;
-    let adopt = running_arm.find("coordinator.adopt_rows(active_epoch, adopted);").expect("并入路记账");
-    let lift = running_arm.find("coordinator.lift_scoped_blockers(active_epoch, dbnum);").expect("running 分支重新排上的库要摘掉自己的旧阻断");
+    let adopt = running_arm.find("self.increment.adopt_rows(active_epoch, adopted);").expect("并入路记账");
+    let lift = running_arm.find("self.increment.lift_scoped_blockers(active_epoch, dbnum);").expect("running 分支重新排上的库要摘掉自己的旧阻断");
     assert!(adopt < lift, "先记账、后摘阻断：屏障由这一行接着撑: {running_arm}");
 
     let merge_arm = &body[gate..];
     let merge_adopt = merge_arm
-        .find("coordinator.adopt_rows(epoch_id, adopted);")
+        .find("self.increment.adopt_rows(epoch_id, adopted);")
         .expect("快道并入路记账");
     let merge_lift = merge_arm[merge_adopt..]
-        .find("coordinator.lift_scoped_blockers(epoch_id, dbnum);");
+        .find("self.increment.lift_scoped_blockers(epoch_id, dbnum);");
     assert!(
         merge_lift.is_some(),
         "快道并入路记账之后必须摘掉重排库的旧 scoped 阻断: {}",
@@ -883,44 +866,14 @@ fn a_meta_batch_in_backoff_is_not_enqueued_until_its_retry_is_due() {
     );
 }
 
-#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn fast_path_re_enqueue_lifts_own_scoped_blocker_without_touching_other_dbnums() {
-    use crate::data_interface::initialization_phase::{
-        DataPhase, InitializationCoordinator, PhaseBlocker,
+    use crate::data_interface::increment_host::{
+        AppliedWatermark, DataPhase, Origin, PhaseBlocker,
     };
 
-    struct WatchScopeClearGuard;
-    impl Drop for WatchScopeClearGuard {
-        fn drop(&mut self) {
-            watch_scope::clear_for_tests();
-        }
-    }
-
-    struct QueuedDbnumCleanupGuard(Option<crate::data_interface::dbnum_state::DbnumState>);
-    impl Drop for QueuedDbnumCleanupGuard {
-        fn drop(&mut self) {
-            let Some(applied) = self.0.take() else {
-                return;
-            };
-            if let Some(batch) = crate::data_interface::batch_scheduler::BatchScheduler::global()
-                .snapshot()
-                .into_iter()
-                .find(|b| b.dbnum == applied.dbnum)
-            {
-                let _ = crate::data_interface::batch_scheduler::BatchScheduler::global()
-                    .retire_covered_window(
-                        crate::data_interface::task_registry::TaskRegistry::global(),
-                        &batch.task_id,
-                        &applied,
-                    );
-            }
-        }
-    }
-
-    let _lease = watch_scope::test_guard();
-    let _clear = WatchScopeClearGuard;
-    watch_scope::set_dbnums_for_tests(vec![997_801], watch_scope::Origin::Config);
+    let mut mgr = super::super::offline_manager_for_tests();
+    mgr.increment.set_watch_policy(vec![997_801], Origin::Config);
 
     let db = surrealdb::engine::any::connect("mem://").await.unwrap();
     db.use_ns("increment")
@@ -951,7 +904,6 @@ async fn fast_path_re_enqueue_lifts_own_scoped_blocker_without_touching_other_db
         .unwrap()
         .expect("997801 watermark row seeded");
     cleanup_state.applied_sesno = 2;
-    let cleanup_guard = QueuedDbnumCleanupGuard(Some(cleanup_state));
 
     crate::data_interface::project_paths::record_watch_dir_owners(
         &crate::data_interface::project_paths::WatchDirPlan {
@@ -964,26 +916,24 @@ async fn fast_path_re_enqueue_lifts_own_scoped_blocker_without_touching_other_db
         },
     );
 
-    let coordinator = InitializationCoordinator::global();
-    let epoch = coordinator.begin_discovery();
-    coordinator.install_manifest(
+    let epoch = mgr.increment.begin_discovery();
+    mgr.increment.install_manifest(
         epoch,
         [DataPhase::Design, DataPhase::Design],
         false,
         [],
     );
-    coordinator.mark_failed(
+    mgr.increment.mark_phase_failed(
         epoch,
         PhaseBlocker::new(DataPhase::Design, "dbnum=997801 failed 727").scoped_to(997_801),
     );
-    coordinator.mark_failed(
+    mgr.increment.mark_phase_failed(
         epoch,
         PhaseBlocker::new(DataPhase::Design, "dbnum=997802 failed").scoped_to(997_802),
     );
-    assert!(!coordinator.allows_dbnum(DataPhase::Design, epoch, Some(997_801)));
-    assert!(!coordinator.allows_dbnum(DataPhase::Design, epoch, Some(997_802)));
+    assert!(!mgr.increment.allows_dbnum(DataPhase::Design, epoch, Some(997_801)));
+    assert!(!mgr.increment.allows_dbnum(DataPhase::Design, epoch, Some(997_802)));
 
-    let mut mgr = super::super::offline_manager_for_tests();
     mgr.db_option.project_name = "AvevaMarineSample".to_string();
     let scope = UpdateScope::for_tests("/ALL", &[997_801]);
     let verdicts = super::super::CachedExtractVerdicts::default();
@@ -1005,17 +955,17 @@ async fn fast_path_re_enqueue_lifts_own_scoped_blocker_without_touching_other_db
         .await
         .unwrap();
     assert!(matches!(verdict, super::super::DirtySweepVerdict::Done));
-    assert_eq!(coordinator.snapshot().epoch_id, epoch);
+    assert_eq!(mgr.increment.initialization_snapshot().epoch_id, epoch);
     assert!(
-        coordinator.allows_dbnum(DataPhase::Design, epoch, Some(997_801)),
+        mgr.increment.allows_dbnum(DataPhase::Design, epoch, Some(997_801)),
         "快道重排 997801 后必须摘掉其旧 scoped blocker，否则会假阻塞至 300s 重扫"
     );
     assert!(
-        !coordinator.allows_dbnum(DataPhase::Design, epoch, Some(997_802)),
+        !mgr.increment.allows_dbnum(DataPhase::Design, epoch, Some(997_802)),
         "其他 dbnum 的 scoped blocker 不得被连带摘除"
     );
 
-    coordinator.mark_failed(
+    mgr.increment.mark_phase_failed(
         epoch,
         PhaseBlocker::new(
             DataPhase::Design,
@@ -1023,16 +973,18 @@ async fn fast_path_re_enqueue_lifts_own_scoped_blocker_without_touching_other_db
         )
         .scoped_to(997_801),
     );
-    assert!(!coordinator.allows_dbnum(DataPhase::Design, epoch, Some(997_801)));
+    assert!(!mgr.increment.allows_dbnum(DataPhase::Design, epoch, Some(997_801)));
 
-    let queued_task_before = crate::data_interface::batch_scheduler::BatchScheduler::global()
+    let queued_task_before = mgr
+        .increment
         .snapshot()
         .into_iter()
         .find(|b| b.dbnum == 997_801)
         .map(|b| b.task_id)
         .expect("997801 必须仍在队列中");
-    let design_total_before = coordinator
-        .snapshot()
+    let design_total_before = mgr
+        .increment
+        .initialization_snapshot()
         .phases
         .get("design")
         .map(|p| p.total);
@@ -1055,9 +1007,9 @@ async fn fast_path_re_enqueue_lifts_own_scoped_blocker_without_touching_other_db
         .await
         .unwrap();
     assert!(matches!(verdict_covered, super::super::DirtySweepVerdict::Done));
-    assert_eq!(coordinator.snapshot().epoch_id, epoch);
+    assert_eq!(mgr.increment.initialization_snapshot().epoch_id, epoch);
     assert_eq!(
-        crate::data_interface::batch_scheduler::BatchScheduler::global()
+        mgr.increment
             .snapshot()
             .into_iter()
             .find(|b| b.dbnum == 997_801)
@@ -1066,8 +1018,8 @@ async fn fast_path_re_enqueue_lifts_own_scoped_blocker_without_touching_other_db
         "AlreadyCovered 分支必须复用既有队列行 task_id"
     );
     assert_eq!(
-        coordinator
-            .snapshot()
+        mgr.increment
+            .initialization_snapshot()
             .phases
             .get("design")
             .map(|p| p.total),
@@ -1075,17 +1027,32 @@ async fn fast_path_re_enqueue_lifts_own_scoped_blocker_without_touching_other_db
         "已在活动 epoch 中的 AlreadyCovered 行不得重复记入 phases.total"
     );
     assert!(
-        coordinator.allows_dbnum(DataPhase::Design, epoch, Some(997_801)),
+        mgr.increment.allows_dbnum(DataPhase::Design, epoch, Some(997_801)),
         "AlreadyCovered 分支同样必须摘掉该库残留的 scoped blocker"
     );
     assert!(
-        !coordinator.allows_dbnum(DataPhase::Design, epoch, Some(997_802)),
+        !mgr.increment.allows_dbnum(DataPhase::Design, epoch, Some(997_802)),
         "AlreadyCovered 分支不得误摘其他 dbnum 的 scoped blocker"
     );
 
-    drop(cleanup_guard);
+    if let Some(batch) = mgr
+        .increment
+        .snapshot()
+        .into_iter()
+        .find(|b| b.dbnum == cleanup_state.dbnum)
+    {
+        let watermark = AppliedWatermark {
+            dbnum: cleanup_state.dbnum,
+            initialized: cleanup_state.initialized,
+            owner_project: cleanup_state.owner_project,
+            db_type: cleanup_state.db_type,
+            file_path: cleanup_state.file_path,
+            applied_sesno: cleanup_state.applied_sesno,
+        };
+        let _ = mgr.increment.retire_covered_window(&batch.task_id, &watermark);
+    }
     assert!(
-        crate::data_interface::batch_scheduler::BatchScheduler::global()
+        mgr.increment
             .snapshot()
             .iter()
             .all(|b| b.dbnum != 997_801),
@@ -1093,47 +1060,15 @@ async fn fast_path_re_enqueue_lifts_own_scoped_blocker_without_touching_other_db
     );
 }
 
-#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn already_covered_over_epoch_zero_queued_row_adopts_into_active_epoch_before_lifting_scoped_blocker() {
-    use crate::data_interface::batch_queue::BatchIntent;
-    use crate::data_interface::batch_scheduler::{BatchScheduler, DiscoveredBatch};
     use crate::data_interface::dbnum_state::DbnumState;
-    use crate::data_interface::initialization_phase::{
-        DataPhase, InitializationCoordinator, PhaseBlocker,
+    use crate::data_interface::increment_host::{
+        BatchIntent, DataPhase, DiscoveredBatch, Origin, PhaseBlocker,
     };
-    use crate::data_interface::task_registry::TaskRegistry;
 
-    struct WatchScopeClearGuard;
-    impl Drop for WatchScopeClearGuard {
-        fn drop(&mut self) {
-            watch_scope::clear_for_tests();
-        }
-    }
-
-    struct QueuedDbnumCleanupGuard(Option<DbnumState>);
-    impl Drop for QueuedDbnumCleanupGuard {
-        fn drop(&mut self) {
-            let Some(applied) = self.0.take() else {
-                return;
-            };
-            if let Some(batch) = BatchScheduler::global()
-                .snapshot()
-                .into_iter()
-                .find(|b| b.dbnum == applied.dbnum)
-            {
-                let _ = BatchScheduler::global().retire_covered_window(
-                    TaskRegistry::global(),
-                    &batch.task_id,
-                    &applied,
-                );
-            }
-        }
-    }
-
-    let _lease = watch_scope::test_guard();
-    let _clear = WatchScopeClearGuard;
-    watch_scope::set_dbnums_for_tests(vec![997_803], watch_scope::Origin::Config);
+    let mut mgr = super::super::offline_manager_for_tests();
+    mgr.increment.set_watch_policy(vec![997_803], Origin::Config);
 
     let db = surrealdb::engine::any::connect("mem://").await.unwrap();
     db.use_ns("increment")
@@ -1159,36 +1094,16 @@ async fn already_covered_over_epoch_zero_queued_row_adopts_into_active_epoch_bef
     .check()
     .unwrap();
 
-    let mut cleanup_state = DbnumState::read_on(&db, 997_803)
-        .await
-        .unwrap()
-        .expect("997803 watermark row seeded");
-    cleanup_state.applied_sesno = 2;
-    let cleanup_guard = QueuedDbnumCleanupGuard(Some(cleanup_state));
-
-    crate::data_interface::project_paths::record_watch_dir_owners(
-        &crate::data_interface::project_paths::WatchDirPlan {
-            projects: vec![crate::data_interface::project_paths::ProjectWatchDirs {
-                project: "AvevaMarineSample".into(),
-                root: Some(tmp.path().join("AvevaMarineSample")),
-                db_dirs: vec![ams_dir.clone()],
-                problem: None,
-            }],
-        },
-    );
-
-    let coordinator = InitializationCoordinator::global();
-    let epoch = coordinator.begin_discovery();
-    coordinator.install_manifest(epoch, [DataPhase::Design], false, []);
-    coordinator.mark_failed(
+    let epoch = mgr.increment.begin_discovery();
+    mgr.increment.install_manifest(epoch, [DataPhase::Design], false, []);
+    mgr.increment.mark_phase_failed(
         epoch,
         PhaseBlocker::new(DataPhase::Design, "dbnum=997803 failed earlier").scoped_to(997_803),
     );
-    coordinator.reconcile_pending(epoch, []);
+    mgr.increment.reconcile_pending(epoch, []);
 
     // 后台ModelOnly 以 epoch_id=0 排队（reconcile_pending 后清单上暂无挂账行，仅剩 997803 的 scoped blocker）。
-    BatchScheduler::global().enqueue(
-        TaskRegistry::global(),
+    mgr.increment.enqueue(
         &DiscoveredBatch {
             project: "AvevaMarineSample".into(),
             dbnum: 997_803,
@@ -1210,9 +1125,8 @@ async fn already_covered_over_epoch_zero_queued_row_adopts_into_active_epoch_bef
         },
         false,
     );
-    assert!(!coordinator.allows_dbnum(DataPhase::Design, epoch, Some(997_803)));
+    assert!(!mgr.increment.allows_dbnum(DataPhase::Design, epoch, Some(997_803)));
 
-    let mut mgr = super::super::offline_manager_for_tests();
     mgr.db_option.project_name = "AvevaMarineSample".to_string();
     let scope = UpdateScope::for_tests("/ALL", &[997_803]);
     let verdicts = super::super::CachedExtractVerdicts::default();
@@ -1234,7 +1148,7 @@ async fn already_covered_over_epoch_zero_queued_row_adopts_into_active_epoch_bef
         .await
         .unwrap();
     assert!(matches!(verdict, super::super::DirtySweepVerdict::Done));
-    let snap = coordinator.snapshot();
+    let snap = mgr.increment.initialization_snapshot();
     assert_eq!(snap.epoch_id, epoch);
     assert!(
         !snap.data_ready,
@@ -1246,11 +1160,9 @@ async fn already_covered_over_epoch_zero_queued_row_adopts_into_active_epoch_bef
         snap.phases
     );
     assert!(
-        coordinator.allows_dbnum(DataPhase::Design, epoch, Some(997_803)),
+        mgr.increment.allows_dbnum(DataPhase::Design, epoch, Some(997_803)),
         "记账后应摘除 997803 自己的 scoped blocker 使该行可出队"
     );
-
-    drop(cleanup_guard);
 }
 
 #[test]
@@ -1405,8 +1317,9 @@ fn drain_watch_signals_and_notes_preserves_subsequent_notifications() {
 
 #[test]
 fn header_probe_target_selection_filters_by_poll_dirs_scope_and_cap() {
-    let _lease = crate::data_interface::watch_scope::test_guard();
-    crate::data_interface::watch_scope::set_dbnums_for_tests(vec![8000], crate::data_interface::watch_scope::Origin::Config);
+    use crate::data_interface::increment_host::{IncrementHost, Origin};
+    let increment = IncrementHost::for_tests();
+    increment.set_watch_policy(vec![8000], Origin::Config);
     let hot_dir = PathBuf::from("/share/ams000");
     let cold_dir = PathBuf::from("/share/acp000");
     let mut candidates = BTreeMap::new();
@@ -1452,13 +1365,14 @@ fn header_probe_target_selection_filters_by_poll_dirs_scope_and_cap() {
         },
     );
     let picked = super::super::select_header_probe_targets(
+        &increment,
         &candidates,
         &[hot_dir.clone()],
         super::super::MAX_HEADER_PROBE_PATHS,
     );
     let picked_paths: Vec<PathBuf> = picked.into_iter().map(|(p, _, _)| p).collect();
     assert_eq!(picked_paths, vec![hot_dir.join("ams8000_0001"), hot_dir.join("amssys")]);
-    assert!(super::super::watch_scope_admits("DESI", 8000));
+    assert!(super::super::watch_scope_admits(&increment, "DESI", 8000));
 
     // 超过 cap 时按 Tier（DESI/ISOD 优先）与容量截断。
     for i in 0..40u32 {
@@ -1474,10 +1388,9 @@ fn header_probe_target_selection_filters_by_poll_dirs_scope_and_cap() {
             },
         );
     }
-    crate::data_interface::watch_scope::set_dbnums_for_tests(Vec::new(), crate::data_interface::watch_scope::Origin::Config);
-    let capped = super::super::select_header_probe_targets(&candidates, &[hot_dir], super::super::MAX_HEADER_PROBE_PATHS);
+    increment.set_watch_policy(Vec::new(), Origin::Config);
+    let capped = super::super::select_header_probe_targets(&increment, &candidates, &[hot_dir], super::super::MAX_HEADER_PROBE_PATHS);
     assert_eq!(capped.len(), super::super::MAX_HEADER_PROBE_PATHS);
-    crate::data_interface::watch_scope::clear_for_tests();
 }
 
 #[tokio::test]

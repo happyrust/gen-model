@@ -61,13 +61,17 @@ pub async fn update_execute(
     body: Option<Json<ExecuteReq>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let req = body.map(|b| b.0).unwrap_or_default();
-    check_room_init_gate(req.allow_degraded_rooms)?;
+    check_room_init_gate(&state.increment, req.allow_degraded_rooms)?;
     let identity = resolve_identity(&state, &req.base)?;
     if aios_database::options::data_face().is_read_through() {
-        aios_database::data_interface::batch_scheduler::BatchScheduler::global().arm_auto_work();
+        state.increment.arm_auto_work();
         let attributes = state.element_attributes.clone();
+        let increment = state.increment.clone();
         tokio::spawn(async move {
-            aios_database::data_interface::startup_reconcile::reconcile_model_coverage_at_startup().await;
+            aios_database::data_interface::startup_reconcile::reconcile_model_coverage_at_startup(
+                &increment,
+            )
+            .await;
             if let Err(error) = attributes.refresh_cached().await {
                 log::warn!("manual read-through cache refresh degraded: {error:#}");
             }
@@ -97,14 +101,22 @@ pub async fn update_execute(
     // rescan.  Even when every selected dbnum is already at its watermark, the
     // request must release durable model/room backlog for this process.  Without
     // this arm an `AIOS_STARTUP_AUTORUN=0` canary returns `up_to_date` forever
-    aios_database::data_interface::batch_scheduler::BatchScheduler::global().arm_auto_work();
+    state.increment.arm_auto_work();
     // 人工执行是通用的「再试一次」（2026-11-12）：数据已是最新、模型侧却停着 / 退避着的库，上面那次扫描已经
     // 清了它们的失败账与失败根的退避（回执 `model_retry_released`）；这里把它们的模型补算这就重排，并把
-    aios_database::data_interface::manual_update::requeue_released_model_catch_up(&mut receipt).await;
+    aios_database::data_interface::manual_update::requeue_released_model_catch_up(
+        &state.increment,
+        &mut receipt,
+    )
+    .await;
     // 摄入形态下目录库不进数据批次（ADR-058 D1），上面那次扫描对「目录换了版」一声不响；
-    tokio::spawn(async {
-        aios_database::data_interface::model_coverage::reconcile_catalogue_versions_now("update-execute")
-            .await;
+    let increment_for_cat = state.increment.clone();
+    tokio::spawn(async move {
+        aios_database::data_interface::model_coverage::reconcile_catalogue_versions_now(
+            &increment_for_cat,
+            "update-execute",
+        )
+        .await;
     });
     receipt.warnings.push(
         "目录版本核对已随本次执行另起任务（目录库不进数据批次，前移只触发模型面重算引用它的根）：\
@@ -112,8 +124,13 @@ pub async fn update_execute(
             .to_string(),
     );
     // GitHub #73：生成器身份核对与目录核对对称——显式执行时也核一次「这个库的几何是哪一版生成器算的」，
-    tokio::spawn(async {
-        aios_database::data_interface::generator_reconcile::reconcile_generator_now("update-execute").await;
+    let increment_for_gen = state.increment.clone();
+    tokio::spawn(async move {
+        aios_database::data_interface::generator_reconcile::reconcile_generator_now(
+            &increment_for_gen,
+            "update-execute",
+        )
+        .await;
     });
     receipt.warnings.push(
         "生成器身份核对已随本次执行另起任务（库级生成器落款与本进程不一致的库整库重排）：\

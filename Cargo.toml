@@ -10,7 +10,7 @@ build = "build.rs"
 # target/（OCC 只编一次）。default-members 钉在根 package，日常 cargo build/test
 # 行为不变；绑定构建走 python/ 目录的 maturin（docs/plans/2026-08-11-python-binding-api-plan.md）。
 [workspace]
-members = [".", "python", "tools/aios-patch", "tools/aios-probes", "pipe-model", "crates/aios-relay", "crates/aios-mbd", "crates/aios-review", "crates/aios-rule-check", "crates/aios-rvm-check", "crates/aios-mesh-tessellate", "crates/aios-surface-clearance", "crates/aios-scosel", "crates/aios-db-hex", "crates/aios-e3d-record", "crates/aios-server"]
+members = [".", "python", "tools/aios-patch", "tools/aios-probes", "pipe-model", "crates/aios-relay", "crates/aios-mbd", "crates/aios-review", "crates/aios-rule-check", "crates/aios-rvm-check", "crates/aios-mesh-tessellate", "crates/aios-surface-clearance", "crates/aios-scosel", "crates/aios-db-hex", "crates/aios-e3d-record", "crates/aios-increment", "crates/aios-server"]
 default-members = [".", "crates/aios-server"]
 resolver = "3"
 
@@ -161,6 +161,7 @@ aios-surface-clearance = { path = "crates/aios-surface-clearance" }
 aios-scosel = { path = "crates/aios-scosel" }
 aios-db-hex = { path = "crates/aios-db-hex" }
 aios-e3d-record = { path = "crates/aios-e3d-record" }
+aios-increment = { path = "crates/aios-increment" }
 
 clap = { version = "4.3.5", features = ["derive"] }
 dashmap = { version = "=7.0.0-rc2", features = ["serde", "rayon"] }

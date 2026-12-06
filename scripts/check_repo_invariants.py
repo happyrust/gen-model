@@ -96,6 +96,7 @@ def check_cargo_boundaries() -> None:
         REPO_ROOT / "crates/aios-scosel/Cargo.toml",
         REPO_ROOT / "crates/aios-relay/Cargo.toml",
         REPO_ROOT / "crates/aios-e3d-record/Cargo.toml",
+        REPO_ROOT / "crates/aios-increment/Cargo.toml",
     ]
     forbidden_reverse_re = re.compile(r"(?m)^\s*(?:aios-database|aios-review|aios-rule-check)\s*=")
     for mf in pure_crates:

@@ -162,9 +162,9 @@ fn the_manual_receipt_says_what_the_dispatch_gate_waits_for() {
         "async fn enqueue_from_scan(",
         "pub(crate) async fn enqueue_startup_room_dbnums(",
     );
-    let enqueue = body.rfind("scheduler.enqueue(registry, &found").expect("入队");
+    let enqueue = body.rfind("self.increment.enqueue(&found").expect("入队");
     let manual = body.rfind("if source.is_manual()").expect("只在人工执行的回执里说");
-    let wait = body.find("scheduler.link_wait()").expect("回执说库连接在等什么");
+    let wait = body.find("self.increment.link_wait()").expect("回执说库连接在等什么");
     let push = body.find("receipt.warnings.push(wait.to_string())").expect("说进回执");
     assert!(
         enqueue < manual && manual < wait && !body[manual..wait].contains(';') && wait < push,
@@ -179,12 +179,12 @@ fn the_manual_receipt_says_what_the_dispatch_gate_waits_for() {
 fn the_debug_scope_announces_itself_in_both_receipts() {
     let source = concat!(include_str!("../../manual_update/rollup.rs"), "\n", include_str!("../../manual_update/types.rs"), "\n", include_str!("../../manual_update.rs"));
     let enqueue = source.split_once("pub async fn enqueue_manual_update(").expect("enqueue_manual_update 必须存在").1;
-    let announced = enqueue.find("receipt.warnings.extend(debug_scope::mode_notice())").expect("执行回执必须带上调试限定声明");
+    let announced = enqueue.find("receipt.warnings.extend(self.increment.debug_mode_notice())").expect("执行回执必须带上调试限定声明");
     let first_return = enqueue.find("return receipt").expect("必然有早退回执");
     assert!(announced < first_return, "声明必须排在第一条早退回执之前，否则那条路径上的回执是哑的");
     let preview = source.split_once("pub async fn preview_manual_update(").expect("preview_manual_update 必须存在").1;
     let seeded = preview
-        .find("let mut warnings = Vec::from_iter(debug_scope::mode_notice());").expect("预览必须用调试限定声明给 warnings 播种，而不是事后 push");
+        .find("let mut warnings = Vec::from_iter(self.increment.debug_mode_notice());").expect("预览必须用调试限定声明给 warnings 播种，而不是事后 push");
     let other_warning = preview.find("warnings.extend(scope.warning()").expect("范围告警仍要进 warnings");
     assert!(seeded < other_warning, "播种必须是 warnings 的第一次赋值");
 }
@@ -195,11 +195,11 @@ fn the_debug_scope_announces_itself_in_both_receipts() {
 fn the_watch_scope_announces_itself_in_both_receipts() {
     let source = concat!(include_str!("../../manual_update/rollup.rs"), "\n", include_str!("../../manual_update/types.rs"), "\n", include_str!("../../manual_update.rs"));
     let enqueue = source.split_once("pub async fn enqueue_manual_update(").expect("enqueue_manual_update 必须存在").1;
-    let announced = enqueue.find("receipt.warnings.extend(watch_scope::mode_notice())").expect("执行回执必须带上监听限定声明");
+    let announced = enqueue.find("receipt.warnings.extend(self.increment.watch_mode_notice())").expect("执行回执必须带上监听限定声明");
     let first_return = enqueue.find("return receipt").expect("必然有早退回执");
     assert!(announced < first_return, "声明必须排在第一条早退回执之前，否则那条路径上的回执是哑的");
     let preview = source.split_once("pub async fn preview_manual_update(").expect("preview_manual_update 必须存在").1;
-    let seeded = preview.find("warnings.extend(watch_scope::mode_notice());").expect("预览必须在第一次赋值时就带上监听限定声明");
+    let seeded = preview.find("warnings.extend(self.increment.watch_mode_notice());").expect("预览必须在第一次赋值时就带上监听限定声明");
     let other_warning = preview.find("warnings.extend(scope.warning()").expect("范围告警仍要进 warnings");
     assert!(seeded < other_warning, "监听声明必须排在任何业务告警之前，与调试声明同批播种");
 }
@@ -326,32 +326,36 @@ fn the_dbnum_report_declares_unreachable_libraries_the_same_way_the_preview_does
 /// `/dbnums` 的 `excluded_reason`：同一句「不参与」背后是哪一道门，面板要分得开——issue #10 就是
 #[test]
 fn an_excluded_library_names_the_gate_that_kept_it_out() {
-    let _lease = watch_scope::test_guard();
+    use crate::data_interface::increment_host::{IncrementHost, Origin, WATCH_CONFIG_KEY};
+    let increment = IncrementHost::for_tests();
     let scope = UpdateScope::for_tests("/ALL", &[1112, 7997]);
 
     // 监听名单只点了 7997：MDB 声明的 1112 是被名单挡掉的，不是 MDB 没声明。
-    watch_scope::set_dbnums_for_tests(vec![7997], watch_scope::Origin::Config);
-    let watched_out = exclusion_of(&scope, "DESI", 1112);
+    increment.set_watch_policy(vec![7997], Origin::Config);
+    let watched_out = exclusion_of(&increment, &scope, "DESI", 1112);
     assert_eq!(watched_out.reason, "watch_dbnums");
     assert!(
-        watched_out.detail.contains(watch_scope::WATCH_CONFIG_KEY)
+        watched_out.detail.contains(WATCH_CONFIG_KEY)
             && watched_out.detail.contains("7997")
             && watched_out.detail.contains("DbOption.toml"),
         "原因句要带上名单和它的来源: {}",
         watched_out.detail
     );
-    assert_eq!(watched_out.detail, crate::data_interface::increment_manager::skip_reason(&scope, "DESI", 1112), "与跳过日志同一句");
-    assert_eq!(exclusion_of(&scope, "", 5052).reason, "watch_dbnums");
-    watch_scope::set_dbnums_for_tests(Vec::new(), watch_scope::Origin::Config);
-    let undeclared = exclusion_of(&scope, "DESI", 8000);
+    assert_eq!(
+        watched_out.detail,
+        crate::data_interface::increment_manager::skip_reason(&increment, &scope, "DESI", 1112),
+        "与跳过日志同一句"
+    );
+    assert_eq!(exclusion_of(&increment, &scope, "", 5052).reason, "watch_dbnums");
+    increment.set_watch_policy(Vec::new(), Origin::Config);
+    let undeclared = exclusion_of(&increment, &scope, "DESI", 8000);
     assert_eq!(undeclared.reason, "not_declared_by_mdb");
     assert!(undeclared.detail.contains("/ALL"), "{}", undeclared.detail);
-    assert_eq!(exclusion_of(&scope, "CATA", 7000).reason, "db_type_not_ingested");
-    assert_eq!(exclusion_of(&scope, "", 5052).reason, "db_type_not_ingested");
-    let foreign = exclusion_of(&scope, "DESI", 7997);
+    assert_eq!(exclusion_of(&increment, &scope, "CATA", 7000).reason, "db_type_not_ingested");
+    assert_eq!(exclusion_of(&increment, &scope, "", 5052).reason, "db_type_not_ingested");
+    let foreign = exclusion_of(&increment, &scope, "DESI", 7997);
     assert_eq!(foreign.reason, "foreign_project");
     assert!(foreign.detail.contains("7997"), "{}", foreign.detail);
-    watch_scope::clear_for_tests();
     let source = concat!(include_str!("../../manual_update/rollup.rs"), "\n", include_str!("../../manual_update/types.rs"), "\n", include_str!("../../manual_update.rs"));
     let report = source
         .split_once("pub async fn dbnum_statuses(")
@@ -623,16 +627,17 @@ fn a_zero_session_reinitialize_finishes_before_baseline_or_window_collection() {
 /// 没有这种账的库什么都不发生（回 `None`，回执照旧只数 `up_to_date`）。
 #[test]
 fn a_manual_execute_on_an_up_to_date_library_releases_its_model_side_retry() {
-    use crate::data_interface::batch_scheduler::ModelRetryReleased;
-    use crate::data_interface::batch_worker::{ ParkCause, batch_failure_parked, reset_batch_failure, };
+    use crate::data_interface::increment_host::{
+        DataPhase, IncrementHost, ModelRetryReleased, ParkCause,
+    };
     use crate::data_interface::model_root_ledger as ledger;
     use crate::data_interface::startup_reconcile::{ all_chasing_backing_off, steady_catch_up_plan, };
     use std::time::Instant;
-    // 两本账都是进程全局的：用自己的 dbnum。
+    let increment = IncrementHost::for_tests();
     let dbnum = 996_401;
     let untouched = 996_402;
     for dbnum in [dbnum, untouched] {
-        reset_batch_failure(dbnum);
+        increment.reset_batch_failure(dbnum);
         ledger::forget_dbnum(dbnum);
     }
     let catch_up_enqueues = |dbnum: u32| {
@@ -642,15 +647,21 @@ fn a_manual_execute_on_an_up_to_date_library_releases_its_model_side_retry() {
             1139,
             false,
             all_chasing_backing_off(dbnum, 1139, Instant::now()),
-            batch_failure_parked(dbnum, 1139).is_some(),
+            increment.batch_failure_parked(dbnum, 1139).is_some(),
         )
         .is_some()
     };
-    assert_eq!(release_model_retry(dbnum), None, "没有账的库：什么都不发生");
+    assert_eq!(release_model_retry(&increment, dbnum), None, "没有账的库：什么都不发生");
     assert!(catch_up_enqueues(dbnum));
     let root = |id: u32| ledger::parse_root(&format!("24384/{id}")).expect("refno");
     for dbnum in [dbnum, untouched] {
-        ParkCause::ModelOnly.record_for_tests(dbnum, 1139, "2 根生成失败（都已判死）");
+        increment.record_batch_failure(
+            dbnum,
+            1139,
+            "2 根生成失败（都已判死）",
+            ParkCause::ModelOnly,
+            DataPhase::Design,
+        );
         ledger::record_failed(dbnum, root(1), "BRAN", 1139, "boom");
         ledger::record_transient_failure(dbnum, root(2), "EQUI", 1139, "write-behind exhausted");
         for _ in 0..ledger::DEAD_ROOT_STREAK {
@@ -660,7 +671,7 @@ fn a_manual_execute_on_an_up_to_date_library_releases_its_model_side_retry() {
     }
 
     assert_eq!(
-        release_model_retry(dbnum),
+        release_model_retry(&increment, dbnum),
         Some(ModelRetryReleased {
             dbnum,
             cause: Some("model_only"),
@@ -676,12 +687,12 @@ fn a_manual_execute_on_an_up_to_date_library_releases_its_model_side_retry() {
         "已放弃的根不动"
     );
     assert_eq!(ledger::chasing_roots(dbnum).len(), 2, "还在赶的根仍在赶：清的是等多久，不是失败本身");
-    assert_eq!(release_model_retry(dbnum), None, "清过了，再点一次没有可清的");
+    assert_eq!(release_model_retry(&increment, dbnum), None, "清过了，再点一次没有可清的");
     assert!(!catch_up_enqueues(untouched));
-    assert!(batch_failure_parked(untouched, 1139).is_some());
-    reset_batch_failure(untouched);
+    assert!(increment.batch_failure_parked(untouched, 1139).is_some());
+    increment.reset_batch_failure(untouched);
     assert_eq!(
-        release_model_retry(untouched),
+        release_model_retry(&increment, untouched),
         Some(ModelRetryReleased {
             dbnum: untouched,
             cause: None,
@@ -692,14 +703,14 @@ fn a_manual_execute_on_an_up_to_date_library_releases_its_model_side_retry() {
         })
     );
     for dbnum in [dbnum, untouched] {
-        reset_batch_failure(dbnum);
+        increment.reset_batch_failure(dbnum);
         ledger::forget_dbnum(dbnum);
     }
 }
 
 #[test]
 fn the_release_notice_says_what_was_cleared_and_whether_the_catch_up_was_requeued() {
-    use crate::data_interface::batch_scheduler::ModelRetryReleased;
+    use crate::data_interface::increment_host::ModelRetryReleased;
     use crate::data_interface::startup_reconcile::CatchUpOutcome;
     let capped = ModelRetryReleased {
         dbnum: 7997,
@@ -827,12 +838,12 @@ fn a_node_enqueue_shares_the_manual_scan_and_branches_only_where_it_must() {
     let rolled_back = at("IngestReason::FileRolledBack");
     let rebuild = body.rfind("intent = BatchIntent::Reinitialize;").expect("人工执行的回退照旧转整库重建");
     assert!(rolled_back < rebuild, "节点来源的回退在改写成整库重建之前跳过");
-    let release = at("release_model_retry(dbnum)");
+    let release = at("release_model_retry(&self.increment, dbnum)");
     assert!(
         body[..release].rfind("if source.is_manual()") > body[..release].rfind("has_data_backing("),
         "「已是最新」里只对人工放模型侧的重试"
     );
-    let parked = at("source.skips_parked(dbnum, cand.file_latest_sesno)");
+    let parked = at("source.skips_parked(&self.increment, dbnum, cand.file_latest_sesno)");
     let window = at("window_times_rfc3339(");
     let reset = at("reset_batch_failure(dbnum)");
     assert!(parked < window && window < reset, "停自动重跑的库在定窗口之前跳过");
@@ -856,7 +867,7 @@ fn a_manual_execute_opens_its_epoch_inside_the_activation_gate_and_stale_rows_ar
     let begin = body.find(".begin_discovery()").expect("开 epoch");
     let last_collect = body.rfind("to_enqueue.push(DiscoveredBatch {").expect("圈里只收集");
     let install = body.find(".install_manifest(").expect("装清单");
-    let enqueue = body.find("scheduler.enqueue(registry, &found, false)").expect("入队");
+    let enqueue = body.find("self.increment.enqueue(&found, false)").expect("入队");
     let adopt = body.find("adopt_stale_rows_into(").expect("收养");
     assert!(
         last_collect < gate
@@ -872,7 +883,7 @@ fn a_manual_execute_opens_its_epoch_inside_the_activation_gate_and_stale_rows_ar
         &body[gate..adopt]
     );
     assert!(body[..gate].contains("epoch_id: 0,"), "圈里收集的行先盖 0，圈后统一改章: {body}");
-    assert!(!body[..gate].contains("scheduler.enqueue("), "圈里（活动闸外、带 .await）不得入队: {body}");
+    assert!(!body[..gate].contains("self.increment.enqueue("), "圈里（活动闸外、带 .await）不得入队: {body}");
 
     // 先在 `increment_manager.rs` 里把生产函数体切出来，再在体内找字面量。
     // 不能直接在整份源码上 `rfind`：本文件 `mod tests` 在**前部**（159 行），生产函数
@@ -884,7 +895,7 @@ fn a_manual_execute_opens_its_epoch_inside_the_activation_gate_and_stale_rows_ar
         .split_once("fn enqueue_discovered(")
         .map_or(scan_source, |(_, body)| body);
     let sweep_install = scan_body
-        .rfind("coordinator.install_manifest(epoch_id, phases, hold, phase_blockers);").expect("重扫装清单");
+        .rfind(".install_manifest(epoch_id, phases, hold, phase_blockers);").expect("重扫装清单");
     let sweep_adopt = scan_body.rfind("adopt_stale_rows_into(origin, epoch_id);").expect("重扫装完清单也要收养");
     assert!(sweep_install < sweep_adopt, "重扫先装清单再收养");
     let sweep_gate = scan_body[..sweep_install].rfind("epoch_activation_guard();").expect("重扫的开 epoch / 装清单在活动闸内");
@@ -896,7 +907,9 @@ fn a_manual_execute_opens_its_epoch_inside_the_activation_gate_and_stale_rows_ar
     let drain = concat!(
         include_str!("../../batch_worker/task_context.rs"),
         "\n",
-        include_str!("../../batch_worker/failure_ledger.rs"),
+        include_str!("../../increment_host.rs"),
+        "\n",
+        include_str!("../../../../crates/aios-increment/src/failure.rs"),
         "\n",
         include_str!("../../batch_worker/runner.rs"),
         "\n",
@@ -906,7 +919,7 @@ fn a_manual_execute_opens_its_epoch_inside_the_activation_gate_and_stale_rows_ar
     let worker_adopt = drain
         .find("adopt_stale_rows_into(\"worker\", epoch_id);")
         .expect("worker 每次 drain 开头收养过期行");
-    let first_dispatch = drain.find("next_dispatch(registry").expect("出队");
+    let first_dispatch = drain.find("increment.next_dispatch(").expect("出队");
     assert!(worker_adopt < first_dispatch, "收养必须早于出队: {drain}");
 }
 

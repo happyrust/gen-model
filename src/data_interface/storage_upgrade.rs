@@ -358,11 +358,13 @@ pub async fn declared_dbnums() -> anyhow::Result<Vec<u32>> {
 }
 
 /// 当前 MDB 声明的设计库 ∩ 监听范围，升序去重。升级端点接受的请求范围。
-pub async fn scope_dbnums() -> anyhow::Result<Vec<u32>> {
+pub async fn scope_dbnums(
+    increment: &crate::data_interface::increment_host::IncrementHost,
+) -> anyhow::Result<Vec<u32>> {
     Ok(declared_dbnums()
         .await?
         .into_iter()
-        .filter(|dbnum| crate::data_interface::watch_scope::admits(*dbnum))
+        .filter(|dbnum| increment.watch_admits(*dbnum))
         .collect())
 }
 
@@ -409,7 +411,7 @@ pub async fn start(
     full_scope: bool,
 ) -> anyhow::Result<(
     StorageUpgradeProgress,
-    crate::data_interface::batch_scheduler::ManualEnqueueReceipt,
+    crate::data_interface::increment_host::ManualEnqueueReceipt,
 )> {
     // 上一次升级还在跑时不允许再排一批：两批 reinitialize 叠在同一个库上会把进度账
     // 记到对方头上，而且第二次清库会打断正在解析的那一次。
@@ -470,7 +472,7 @@ pub async fn start(
             project,
             mdb,
             Some(requested),
-            crate::data_interface::batch_scheduler::ManualEnqueueOptions { reinitialize: true },
+            crate::data_interface::increment_host::ManualEnqueueOptions { reinitialize: true },
         )
         .await;
 
@@ -485,11 +487,11 @@ pub async fn start(
     }
     // `AlreadyCovered` 不在回执里带任务号：从队列快照按「同库 + 重新解析」补。
     if tasks.len() < requested.len() {
-        for row in crate::data_interface::batch_scheduler::BatchScheduler::global().snapshot() {
+        for row in mgr.increment.snapshot() {
             if requested.contains(&row.dbnum)
                 && !row.task_id.is_empty()
                 && row.intent
-                    == crate::data_interface::batch_queue::BatchIntent::Reinitialize.as_str()
+                    == crate::data_interface::increment_host::BatchIntent::Reinitialize.as_str()
                 && !tasks.iter().any(|task| task.dbnum == row.dbnum)
             {
                 tasks.push(UpgradeTaskRef {
@@ -530,7 +532,9 @@ pub async fn start(
 }
 
 /// 空闲轮 / `/health` 的完成判定。返回进度（没有记录时为 `None`）。
-pub async fn reconcile_progress() -> Option<StorageUpgradeProgress> {
+pub async fn reconcile_progress(
+    increment: &crate::data_interface::increment_host::IncrementHost,
+) -> Option<StorageUpgradeProgress> {
     ensure_loaded().await;
     let Some(mut progress) = last_progress() else {
         return None;
@@ -540,7 +544,7 @@ pub async fn reconcile_progress() -> Option<StorageUpgradeProgress> {
     }
 
     // 队列快照只在本轮有缺口时才取；正常路径全在进度记录的 tasks 里。
-    let mut queue_rows: Option<Vec<crate::data_interface::batch_scheduler::QueueRow>> = None;
+    let mut queue_rows: Option<Vec<crate::data_interface::increment_host::QueueRow>> = None;
     let mut changed = false;
     for dbnum in progress.requested.clone() {
         if progress.done.contains(&dbnum)
@@ -550,16 +554,14 @@ pub async fn reconcile_progress() -> Option<StorageUpgradeProgress> {
         }
         let mut task_id = progress.task_for(dbnum).map(str::to_owned);
         if task_id.is_none() {
-            let rows = queue_rows.get_or_insert_with(|| {
-                crate::data_interface::batch_scheduler::BatchScheduler::global().snapshot()
-            });
+            let rows = queue_rows.get_or_insert_with(|| increment.snapshot());
             task_id = rows
                 .iter()
                 .find(|row| {
                     row.dbnum == dbnum
                         && !row.task_id.is_empty()
                         && row.intent
-                            == crate::data_interface::batch_queue::BatchIntent::Reinitialize
+                            == crate::data_interface::increment_host::BatchIntent::Reinitialize
                                 .as_str()
                 })
                 .map(|row| row.task_id.clone());

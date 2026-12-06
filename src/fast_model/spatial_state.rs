@@ -4,8 +4,8 @@
 //! `Ready` 的定义是「无未知漂移」（方案 D5）：任务落库后的就地收敛（ADR-072 D4，
 //! DATA_COMMIT_SERIAL → SPATIAL_STATE_SERIAL → GLOBAL_AABB_TREE
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// 空间树进程状态（方案 §2）。
@@ -291,14 +291,14 @@ const REVALIDATE_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_se
 
 /// 拉起后台降级复检任务（幂等，多次调用只 spawn 一次）。
 /// 只管 `DegradedReuse` / `DegradedBlocked` 两态：前者重跑启动装载（库侧指纹恢复
-pub fn spawn_spatial_revalidator() {
+pub fn spawn_spatial_revalidator(on_recovered: Arc<dyn Fn() + Send + Sync>) {
     static SPAWNED: std::sync::Once = std::sync::Once::new();
     SPAWNED.call_once(|| {
-        tokio::spawn(revalidator_loop());
+        tokio::spawn(revalidator_loop(on_recovered));
     });
 }
 
-async fn revalidator_loop() {
+async fn revalidator_loop(on_recovered: Arc<dyn Fn() + Send + Sync>) {
     let mut backoff = REVALIDATE_INITIAL_BACKOFF;
     loop {
         tokio::time::sleep(backoff).await;
@@ -327,7 +327,7 @@ async fn revalidator_loop() {
                     "空间树降级复检通过（{}），唤醒调度器",
                     current_state().as_str()
                 );
-                crate::data_interface::batch_scheduler::BatchScheduler::global().wake();
+                on_recovered();
                 backoff = REVALIDATE_INITIAL_BACKOFF;
             }
             Ok(()) => {
@@ -493,8 +493,8 @@ mod tests {
             .find("current_state().is_ready()")
             .expect("必须复核 Ready 才算恢复");
         let wake_at = body
-            .find("BatchScheduler::global().wake()")
-            .expect("恢复后唤醒调度器");
+            .find("on_recovered()")
+            .expect("恢复后调用唤醒回调");
         assert!(ready_check_at < wake_at, "唤醒必须在 Ready 复核之后: {body}");
         assert!(
             !body.contains("reconcile_spatial_pending"),

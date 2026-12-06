@@ -12,7 +12,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use crate::data_interface::initialization_phase::{StartupCoverage, StartupReconcile};
+use crate::data_interface::increment_host::{
+    BatchIntent, DataPhase, DiscoveredBatch, Enqueued, IncrementHost, StartupCoverage,
+    StartupReconcile,
+};
 use crate::data_interface::model_coverage::{CatalogueReconcile, reconcile_catalogue_versions};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,20 +50,18 @@ pub(crate) fn startup_model_recovery_plan(
 /// `POST /api/v1/dbnums/{dbnum}/model/rebuild`。
 /// [落地][crate::data_interface::initialization_phase::InitializationCoordinator::record_startup_coverage]
 /// [`begin_startup_reconcile`](crate::data_interface::initialization_phase::InitializationCoordinator::begin_startup_reconcile)
-pub async fn reconcile_model_coverage_at_startup() {
-    let coordinator =
-        crate::data_interface::initialization_phase::InitializationCoordinator::global();
-    let coverage = reconcile_model_coverage_at_startup_inner().await;
-    coordinator.record_startup_coverage(coverage);
-    coordinator.settle_startup_reconcile();
+pub async fn reconcile_model_coverage_at_startup(increment: &IncrementHost) {
+    let coverage = reconcile_model_coverage_at_startup_inner(increment).await;
+    increment.record_startup_coverage(coverage);
+    increment.settle_startup_reconcile();
     // 复核可能刚排进一批工作项；调度器的空闲等待是 30 秒一圈，不叫醒就白等一圈。
-    crate::data_interface::batch_scheduler::BatchScheduler::global().wake();
+    increment.wake();
 }
 
 /// 启动水化段的**第一步**（ADR-073 D3）：把上一进程死在写库中途的库排成
 /// `Reinitialize`。这里只分类和排队；整库清空留在 worker 冻结点执行。
 /// [`hydrate_watermark_mirror`](crate::data_interface::dbnum_state::DbnumState::hydrate_watermark_mirror)
-pub async fn schedule_unfinished_writes_for_reinitialize() -> Vec<String> {
+pub async fn schedule_unfinished_writes_for_reinitialize(increment: &IncrementHost) -> Vec<String> {
     let states = match crate::data_interface::write_state::writing_states().await {
         Ok(states) => states,
         Err(error) => {
@@ -96,7 +97,7 @@ pub async fn schedule_unfinished_writes_for_reinitialize() -> Vec<String> {
         ));
         lines.push(format!(
             "    {}",
-            schedule_reinitialize(registered.get(&state.dbnum), &state)
+            schedule_reinitialize(increment, registered.get(&state.dbnum), &state)
         ));
     }
     lines
@@ -105,6 +106,7 @@ pub async fn schedule_unfinished_writes_for_reinitialize() -> Vec<String> {
 /// 把未完成写入排成整库重建。排不成时保留 `writing` 标记；watcher 首扫产生的
 /// 任意同库批次到 worker 冻结点后也会被该标记就地转成 Reinitialize。
 fn schedule_reinitialize(
+    increment: &IncrementHost,
     state: Option<&crate::data_interface::dbnum_state::DbnumState>,
     marker: &crate::data_interface::write_state::WriteState,
 ) -> String {
@@ -123,11 +125,11 @@ fn schedule_reinitialize(
     let path = std::path::PathBuf::from(&state.file_path);
     let intent = crate::data_interface::write_state::recovery_batch_intent(marker.intent);
     let applied = state.applied_sesno.max(0);
-    let found = crate::data_interface::batch_scheduler::DiscoveredBatch {
+    let found = DiscoveredBatch {
         project: state.owner_project.clone(),
         dbnum: marker.dbnum,
         db_type: state.db_type.clone(),
-        phase: crate::data_interface::initialization_phase::DataPhase::of_db_type(&state.db_type),
+        phase: DataPhase::of_db_type(&state.db_type),
         epoch_id: 0,
         intent,
         model_start_sesno: None,
@@ -142,11 +144,7 @@ fn schedule_reinitialize(
         regen_roots: Vec::new(),
         catalogue_stamps: BTreeMap::new(),
     };
-    let outcome = crate::data_interface::batch_scheduler::BatchScheduler::global().enqueue(
-        crate::data_interface::task_registry::TaskRegistry::global(),
-        &found,
-        false,
-    );
+    let outcome = increment.enqueue(&found, false);
     format!(
         "dbnum={} 已排整库重建 intent={} task={}",
         marker.dbnum, outcome.info.intent, outcome.info.task_id
@@ -243,9 +241,9 @@ pub(crate) fn startup_reconcile_result(window_failed: usize, unreadable: usize) 
     }
 }
 
-async fn reconcile_model_coverage_at_startup_inner() -> StartupCoverage {
+async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) -> StartupCoverage {
     let mut coverage = StartupCoverage {
-        scope: if crate::data_interface::watch_scope::active() {
+        scope: if increment.watch_active() {
             "watch"
         } else {
             "all"
@@ -286,7 +284,7 @@ async fn reconcile_model_coverage_at_startup_inner() -> StartupCoverage {
     coverage.no_credential_dbnums = Some(dbnums_without_model_watermark(
         &mdb_design_dbnums,
         &registered_by_dbnum,
-        crate::data_interface::watch_scope::admits,
+        |dbnum| increment.watch_admits(dbnum),
     ));
     // GitHub #41：反方向那一栏——盖过水位、却不再被当前 MDB 声明的元素库。只点名，不清、不排工。
     let retired_from_mdb = dbnums_retired_from_mdb(&mdb_design_dbnums, &registered_by_dbnum);
@@ -302,7 +300,7 @@ async fn reconcile_model_coverage_at_startup_inner() -> StartupCoverage {
         behind_out_of_scope: catalogue_behind_out_of_scope,
         dependency_refresh: catalogue_dependency_refresh,
         ..
-    } = reconcile_catalogue_versions().await;
+    } = reconcile_catalogue_versions(increment).await;
     // 目录那一位的语义（P3 起）：前移了**且**反查没能精确回答——某个库退化、或整个反查没跑成。
     let catalogue_cascade_degraded = catalogue_cascade
         .as_ref()
@@ -343,14 +341,14 @@ async fn reconcile_model_coverage_at_startup_inner() -> StartupCoverage {
     }
     // 数据库架构版本：启动时全局核对一次，只点名、不排任务（与 generator 的自动重排刻意不同）。
     // 有 watch_dbnums 时那就是句假话（2026-10-29 演练发现：只放开 7352 却列了 29 个库）。
-    let reconcile_dbnums = match crate::data_interface::storage_upgrade::scope_dbnums().await {
+    let reconcile_dbnums = match crate::data_interface::storage_upgrade::scope_dbnums(increment).await {
         Ok(dbnums) => dbnums,
         Err(error) => {
             log::warn!("数据库架构版本升级范围核对失败，按 MDB 候选 ∩ 监听范围退避: {error:#}");
             candidate_dbnums
                 .iter()
                 .copied()
-                .filter(|dbnum| crate::data_interface::watch_scope::admits(*dbnum))
+                .filter(|dbnum| increment.watch_admits(*dbnum))
                 .collect()
         }
     };
@@ -411,7 +409,7 @@ async fn reconcile_model_coverage_at_startup_inner() -> StartupCoverage {
     let mut not_in_mdb: Vec<u32> = Vec::new();
     let window_failed = 0usize;
     for dbnum in candidate_dbnums {
-        if !crate::data_interface::watch_scope::admits(dbnum) {
+        if !increment.watch_admits(dbnum) {
             continue;
         }
         examined += 1;
@@ -501,13 +499,13 @@ async fn reconcile_model_coverage_at_startup_inner() -> StartupCoverage {
         }
         windows += 1;
         let model_start_sesno = recovery.model_start_sesno;
-        let found = crate::data_interface::batch_scheduler::DiscoveredBatch {
+        let found = DiscoveredBatch {
             project: state.owner_project.clone(),
             dbnum,
             db_type: state.db_type.clone(),
-            phase: crate::data_interface::initialization_phase::DataPhase::Design,
+            phase: DataPhase::Design,
             epoch_id: 0,
-            intent: crate::data_interface::batch_queue::BatchIntent::ModelOnly,
+            intent: BatchIntent::ModelOnly,
             model_start_sesno: Some(model_start_sesno),
             path: source.file.clone(),
             file_name: source
@@ -524,12 +522,8 @@ async fn reconcile_model_coverage_at_startup_inner() -> StartupCoverage {
             regen_roots: Vec::new(),
             catalogue_stamps: BTreeMap::new(),
         };
-        let outcome = crate::data_interface::batch_scheduler::BatchScheduler::global().enqueue(
-            crate::data_interface::task_registry::TaskRegistry::global(),
-            &found,
-            false,
-        );
-        if outcome.outcome != crate::data_interface::batch_queue::Enqueued::AlreadyCovered {
+        let outcome = increment.enqueue(&found, false);
+        if outcome.outcome != Enqueued::AlreadyCovered {
             enqueued += 1;
         }
         println!(
@@ -537,9 +531,10 @@ async fn reconcile_model_coverage_at_startup_inner() -> StartupCoverage {
             model_start_sesno, state.applied_sesno, outcome.info.intent, outcome.info.task_id
         );
     }
-    for line in
-        crate::data_interface::cross_db_handoff::replay_pending_handoffs("startup", false, None)
-            .await
+    for line in crate::data_interface::cross_db_handoff::replay_pending_handoffs(
+        increment, "startup", false, None,
+    )
+    .await
     {
         println!("[startup-handoff] {line}");
     }
@@ -684,14 +679,15 @@ pub(crate) fn all_chasing_backing_off(dbnum: u32, applied_sesno: i32, now: Insta
 
 /// 周期对账拍上的稳态模型补偿（WP-E）：数据追平、模型却落后的库各补一条 `ModelOnly`——
 /// 右端 `applied`），范围收窄到「监听域（`watch_scope::admits`）∩ 当前 MDB 的 DESI 成员」，
-pub(crate) async fn reconcile_model_catch_up() {
-    reconcile_model_catch_up_for(None).await;
+pub(crate) async fn reconcile_model_catch_up(increment: &IncrementHost) {
+    reconcile_model_catch_up_for(increment, None).await;
 }
 
 /// [`reconcile_model_catch_up`] 的本体。`only = None` 是周期对账那一拍：看范围里的每个库，不看返回值。
 /// `only = Some(名单)` 是人工执行（`update/execute`，2026-11-12）：它刚给名单里的库清了失败账与失败根的退避
 /// （`manual_update::release_model_retry`），模型补算这就该重排——排法还是这里的同一枚水位判据、同一个入队形状，
 pub(crate) async fn reconcile_model_catch_up_for(
+    increment: &IncrementHost,
     only: Option<&BTreeSet<u32>>,
 ) -> BTreeMap<u32, CatchUpOutcome> {
     let mut outcomes: BTreeMap<u32, CatchUpOutcome> = BTreeMap::new();
@@ -733,7 +729,7 @@ pub(crate) async fn reconcile_model_catch_up_for(
         }
     };
     // 队列行取一次快照：这一拍的入队决定都按它看；上一拍排的行在里面，
-    let queued: BTreeSet<u32> = crate::data_interface::batch_scheduler::BatchScheduler::global()
+    let queued: BTreeSet<u32> = increment
         .snapshot()
         .into_iter()
         .map(|row| row.dbnum)
@@ -750,7 +746,7 @@ pub(crate) async fn reconcile_model_catch_up_for(
                 outcomes.insert(dbnum, CatchUpOutcome::Skipped(reason.to_owned()));
             }
         };
-        if !crate::data_interface::watch_scope::admits(dbnum) {
+        if !increment.watch_admits(dbnum) {
             skip("不在监听范围内，稳态补偿不管它");
             continue;
         }
@@ -769,11 +765,9 @@ pub(crate) async fn reconcile_model_catch_up_for(
             state.file_latest_sesno,
             queued.contains(&dbnum),
             all_backing_off,
-            crate::data_interface::batch_worker::batch_failure_parked(
-                dbnum,
-                state.file_latest_sesno,
-            )
-            .is_some(),
+            increment
+                .batch_failure_parked(dbnum, state.file_latest_sesno)
+                .is_some(),
         ) {
             Ok(plan) => plan,
             Err(reason) => {
@@ -810,13 +804,13 @@ pub(crate) async fn reconcile_model_catch_up_for(
             continue;
         }
         let model_start_sesno = plan.model_start_sesno;
-        let found = crate::data_interface::batch_scheduler::DiscoveredBatch {
+        let found = DiscoveredBatch {
             project: state.owner_project.clone(),
             dbnum,
             db_type: state.db_type.clone(),
-            phase: crate::data_interface::initialization_phase::DataPhase::Design,
+            phase: DataPhase::Design,
             epoch_id: 0,
-            intent: crate::data_interface::batch_queue::BatchIntent::ModelOnly,
+            intent: BatchIntent::ModelOnly,
             model_start_sesno: Some(model_start_sesno),
             path: source.file.clone(),
             file_name: source
@@ -833,12 +827,8 @@ pub(crate) async fn reconcile_model_catch_up_for(
             regen_roots: Vec::new(),
             catalogue_stamps: BTreeMap::new(),
         };
-        let outcome = crate::data_interface::batch_scheduler::BatchScheduler::global().enqueue(
-            crate::data_interface::task_registry::TaskRegistry::global(),
-            &found,
-            false,
-        );
-        if outcome.outcome == crate::data_interface::batch_queue::Enqueued::AlreadyCovered {
+        let outcome = increment.enqueue(&found, false);
+        if outcome.outcome == Enqueued::AlreadyCovered {
             skip("队列里已有覆盖它的任务");
             continue;
         }
@@ -860,11 +850,12 @@ pub(crate) async fn reconcile_model_catch_up_for(
         }
     }
     if enqueued > 0 {
-        crate::data_interface::batch_scheduler::BatchScheduler::global().wake();
+        increment.wake();
     }
-    let _ =
-        crate::data_interface::cross_db_handoff::replay_pending_handoffs("catch_up", true, only)
-            .await;
+    let _ = crate::data_interface::cross_db_handoff::replay_pending_handoffs(
+        increment, "catch_up", true, only,
+    )
+    .await;
     outcomes
 }
 

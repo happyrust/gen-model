@@ -13,7 +13,7 @@ use e3d_io::refno::RefNo;
 use serde::Deserialize;
 use surrealdb::{Surreal, engine::any::Any};
 
-use crate::data_interface::batch_scheduler::{DiscoveredBatch, RegenRoot};
+use crate::data_interface::increment_host::{DataPhase, DiscoveredBatch, IncrementHost, RegenRoot, BatchIntent};
 use crate::data_interface::generation_root::{GenerationRoot, refno_to_e3d};
 use crate::data_interface::model_source::SourceVersion;
 use crate::data_interface::structural_connection::roots_on_owner_chain;
@@ -263,9 +263,9 @@ pub(crate) fn model_only_batch(
         project,
         dbnum: version.dbnum,
         db_type: version.db_type.clone(),
-        phase: crate::data_interface::initialization_phase::DataPhase::Design,
+        phase: DataPhase::Design,
         epoch_id: 0,
-        intent: crate::data_interface::batch_queue::BatchIntent::ModelOnly,
+        intent: BatchIntent::ModelOnly,
         model_start_sesno: Some(latest),
         file_name: crate::data_interface::project_paths::logical_file_name(&version.file)
             .unwrap_or_default(),
@@ -307,7 +307,11 @@ pub(crate) async fn fold_at_target(
 }
 
 /// 执行体在一窗**落地之后**调（预览不调）：逐个对端库折根、排一条只带名单的 `ModelOnly`，每库一行回执。
-pub(crate) async fn hand_off(source_dbnum: u32, elements: &BTreeMap<u32, Vec<String>>) -> Vec<String> {
+pub(crate) async fn hand_off(
+    increment: &IncrementHost,
+    source_dbnum: u32,
+    elements: &BTreeMap<u32, Vec<String>>,
+) -> Vec<String> {
     if elements.is_empty() {
         return Vec::new();
     }
@@ -321,7 +325,7 @@ pub(crate) async fn hand_off(source_dbnum: u32, elements: &BTreeMap<u32, Vec<Str
     }
     let mut lines = Vec::with_capacity(elements.len());
     for (&dbnum, refnos) in elements {
-        lines.push(hand_off_one(source_dbnum, dbnum, refnos).await);
+        lines.push(hand_off_one(increment, source_dbnum, dbnum, refnos).await);
     }
     lines
 }
@@ -368,16 +372,21 @@ pub(crate) async fn load_and_fold_pending_on(
     Ok(Some((pending.generation, folded, pending.source_dbnums)))
 }
 
-async fn hand_off_one(source_dbnum: u32, dbnum: u32, refnos: &[String]) -> String {
+async fn hand_off_one(
+    increment: &IncrementHost,
+    source_dbnum: u32,
+    dbnum: u32,
+    refnos: &[String],
+) -> String {
     let prefix = format!(
         "dbnum={source_dbnum}: cross-db handoff → dbnum={dbnum} ({} element(s): {})",
         refnos.len(),
         named(refnos)
     );
-    if !crate::data_interface::watch_scope::admits(dbnum) {
+    if !increment.watch_admits(dbnum) {
         return format!(
             "{prefix}: not handed off — {}",
-            crate::data_interface::watch_scope::excluded_reason(dbnum)
+            increment.watch_excluded_reason(dbnum)
         );
     }
     let normalized = normalize_refno_strings(refnos);
@@ -459,11 +468,7 @@ async fn hand_off_one(source_dbnum: u32, dbnum: u32, refnos: &[String]) -> Strin
         .collect();
     invalidate_peer_caches_and_receipts(&[source_dbnum], dbnum, &folded.roots);
     let found = model_only_batch(aios_core::get_db_option().project_name.clone(), &version, folded.roots);
-    let outcome = crate::data_interface::batch_scheduler::BatchScheduler::global().enqueue(
-        crate::data_interface::task_registry::TaskRegistry::global(),
-        &found,
-        false,
-    );
+    let outcome = increment.enqueue(&found, false);
     let line = format!(
         "{prefix}: {} root(s) [{}] queued as ModelOnly at session {} (outcome={:?}, task={}){unresolved}{}",
         found.regen_roots.len(),
@@ -479,6 +484,7 @@ async fn hand_off_one(source_dbnum: u32, dbnum: u32, refnos: &[String]) -> Strin
 
 /// 启动期 / 周期稳态补偿对持久化的未完成跨库交接重放入队。
 pub(crate) async fn replay_pending_handoffs(
+    increment: &IncrementHost,
     origin: &str,
     periodic: bool,
     only: Option<&BTreeSet<u32>>,
@@ -499,7 +505,7 @@ pub(crate) async fn replay_pending_handoffs(
     if pending_rows.is_empty() {
         return Vec::new();
     }
-    let queued: BTreeSet<u32> = crate::data_interface::batch_scheduler::BatchScheduler::global()
+    let queued: BTreeSet<u32> = increment
         .snapshot()
         .into_iter()
         .map(|row| row.dbnum)
@@ -511,7 +517,7 @@ pub(crate) async fn replay_pending_handoffs(
         if only.is_some_and(|set| !set.contains(&dbnum)) {
             continue;
         }
-        if !crate::data_interface::watch_scope::admits(dbnum) {
+        if !increment.watch_admits(dbnum) {
             continue;
         }
         if queued.contains(&dbnum) {
@@ -544,11 +550,9 @@ pub(crate) async fn replay_pending_handoffs(
             continue;
         }
         if periodic
-            && (crate::data_interface::batch_worker::batch_failure_parked(
-                dbnum,
-                version.sesno as i32,
-            )
-            .is_some()
+            && (increment
+                .batch_failure_parked(dbnum, version.sesno as i32)
+                .is_some()
                 || crate::data_interface::startup_reconcile::all_chasing_backing_off(
                     dbnum,
                     version.sesno as i32,
@@ -607,11 +611,7 @@ pub(crate) async fn replay_pending_handoffs(
             &version,
             folded.roots,
         );
-        let outcome = crate::data_interface::batch_scheduler::BatchScheduler::global().enqueue(
-            crate::data_interface::task_registry::TaskRegistry::global(),
-            &found,
-            false,
-        );
+        let outcome = increment.enqueue(&found, false);
         let line = format!(
             "[{origin}] replayed cross-db handoff dbnum={dbnum} gen={} roots={} \
              session={} outcome={:?} task={}",
@@ -713,7 +713,7 @@ mod tests {
         };
         let roots = vec![RegenRoot { refno: "2013286654/1800".into(), noun: "STRU".into(), }];
         let found = model_only_batch("APS".into(), &version, roots.clone());
-        assert_eq!(found.intent, crate::data_interface::batch_queue::BatchIntent::ModelOnly);
+        assert_eq!(found.intent, crate::data_interface::increment_host::BatchIntent::ModelOnly);
         assert_eq!(found.dbnum, 250110);
         assert_eq!(found.model_start_sesno, Some(30));
         assert_eq!((found.applied_sesno, found.file_latest_sesno, found.previous_observed_sesno), (30, 30, 30));

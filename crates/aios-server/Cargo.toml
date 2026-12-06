@@ -29,6 +29,7 @@ rvm_verify = ["aios-database/rvm_verify"]
 
 [dependencies]
 aios-database = { path = "../..", default-features = false }
+aios-increment = { path = "../aios-increment" }
 aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "85bfd0d7d22c80922c86ae3dc30c01395fedc9b1", default-features = false }
 aios-relay = { path = "../aios-relay", optional = true }
 aios-review = { path = "../aios-review", optional = true }

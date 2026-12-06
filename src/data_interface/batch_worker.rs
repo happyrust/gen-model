@@ -18,7 +18,9 @@ use futures::FutureExt;
 use serde::Serialize;
 use surrealdb::{Surreal, engine::any::Any};
 
-use crate::data_interface::batch_scheduler::{BatchScheduler, DispatchOutcome, FrozenBatch};
+use crate::data_interface::increment_host::{
+    BatchIntent, DataPhase, DiscoveredBatch, FrozenBatch, IncrementHost, PhaseBlocker, TracePoint,
+};
 use crate::data_interface::manual_update::{
     BatchStatus, DataBatchResult, FileCandidate, ManualUpdateEvent, ManualUpdateProgress,
     ManualUpdateStatus, ModelUnitResult, UnitGenStatus, UnitKind, UnitTask,
@@ -29,14 +31,13 @@ use crate::data_interface::task_registry::{TaskRegistry, TaskState, TaskStep};
 use crate::data_interface::tidb_manager::AiosDBManager;
 
 mod task_context;
-mod failure_ledger;
 mod runner;
-pub use failure_ledger::{BatchFailurePeek, ParkCause, batch_failure_snapshot, idle_round_panic_snapshot, whole_library_retry_snapshot};
+pub use crate::data_interface::increment_host::{BatchFailurePeek, ParkCause};
 pub use runner::{DataBatchTaskResult, drain_queue_until_empty, ensure_batch_worker, worker_liveness};
 #[allow(unused_imports)]
 pub(crate) use task_context::*;
 #[allow(unused_imports)]
-pub(crate) use failure_ledger::*;
+pub(crate) use crate::data_interface::increment_host::*;
 #[allow(unused_imports)]
 pub(crate) use runner::*;
 
@@ -83,9 +84,7 @@ pub(crate) async fn execute_frozen_batch(
     let job = &effective_job;
 
     // issue #16：收口硬前置缺失时，老形态是整个窗口（房间预载、目录闭包、模型
-    if cand.db_type.eq_ignore_ascii_case("DESI")
-        && job.intent != crate::data_interface::batch_queue::BatchIntent::ModelOnly
-    {
+    if cand.db_type.eq_ignore_ascii_case("DESI") && job.intent != BatchIntent::ModelOnly {
         use crate::data_interface::increment_pipeline::{
             FinalizePreflight, desi_finalize_preflight_on,
         };
@@ -113,19 +112,15 @@ pub(crate) async fn execute_frozen_batch(
 
     // ADR-056：稳态增量只有一条路径——直写持久层（kv-mem 暂存窗口已退役）。冻结点的
     // 路由形状仍留一条追踪供 ops 工具按 `route` 字段对账，值只剩一个。
-    crate::data_interface::debug_scope::trace(
-        crate::data_interface::debug_scope::TracePoint::Freeze,
-        job.dbnum,
-        || {
-            serde_json::json!({
-                "stage": "route_shape",
-                "task_id": job.task_id,
-                "start_sesno": job.start_sesno,
-                "frozen_end_sesno": cand.file_latest_sesno,
-                "route": "direct",
-            })
-        },
-    );
+    mgr.increment.debug_trace(TracePoint::Freeze, job.dbnum, || {
+        serde_json::json!({
+            "stage": "route_shape",
+            "task_id": job.task_id,
+            "start_sesno": job.start_sesno,
+            "frozen_end_sesno": cand.file_latest_sesno,
+            "route": "direct",
+        })
+    });
     // 会话预算可能把本批截短，而 `cand` 随后被移进执行体：右端在这里留一份，
     let file_latest_sesno = cand.file_latest_sesno;
 
@@ -161,29 +156,27 @@ pub(crate) async fn execute_frozen_batch(
     let body_started = std::time::Instant::now();
     // 房间段要的源身份：本任务冻住的那份文件世代（`cand` 随后被移进执行体，这里留一份）。
     let frozen_source = cand.frozen.clone();
-    let mut result = if job.intent == crate::data_interface::batch_queue::BatchIntent::ModelOnly {
+    let mut result = if job.intent == BatchIntent::ModelOnly {
         execute_model_only_body(env, mgr, registry, job, cand, progress, warnings).await
     } else {
         execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings).await
     };
     let body_ms = body_started.elapsed().as_millis();
 
-    // 预算式定窗的余量（`AIOS_INCREMENT_WINDOW_MAX_SESSIONS`）：水位已经推进到截断点时
-    let committed_end_sesno =
-        if job.intent == crate::data_interface::batch_queue::BatchIntent::ModelOnly {
-            Some(file_latest_sesno)
-        } else {
-            result
-                .batch
-                .as_ref()
-                .filter(|batch| batch.status == BatchStatus::Applied)
-                .map(|batch| batch.end_sesno)
-        };
+    let committed_end_sesno = if job.intent == BatchIntent::ModelOnly {
+        Some(file_latest_sesno)
+    } else {
+        result
+            .batch
+            .as_ref()
+            .filter(|batch| batch.status == BatchStatus::Applied)
+            .map(|batch| batch.end_sesno)
+    };
     if let Some(committed_end_sesno) = committed_end_sesno
         && committed_end_sesno < file_latest_sesno
     {
         requeue_window_remainder(
-            registry,
+            &mgr.increment,
             job,
             committed_end_sesno,
             file_latest_sesno,
@@ -194,17 +187,14 @@ pub(crate) async fn execute_frozen_batch(
         ));
     }
 
-    // 初始化双 lane 编排（ADR-077 D7）已经在自己那一笔里写了两枚水位与写入标记：
     let initialization_closed_task = result.initialization_closed_task;
-    // 断库停下的批次（ADR-104 决定 3，T308）：初始化走了不清库的出口，写入标记要留 writing、库回来以后
     let stopped_on_link_loss = link_loss_stopped_batch(
         initialization_closed_task,
         link_lost_stops_before,
         crate::versioned_db::baseline_ingest::link_lost_stops(job.dbnum),
     );
 
-    let work_round_complete =
-        if job.intent == crate::data_interface::batch_queue::BatchIntent::ModelOnly {
+    let work_round_complete = if job.intent == BatchIntent::ModelOnly {
             result.status == ManualUpdateStatus::Success
                 && result
                     .units
@@ -1340,7 +1330,7 @@ pub(crate) fn room_generation_stamp_of(
 
 /// 「整库重排的 ModelOnly」：起点模型水位为 0 / 缺席，`DbSet@T` 上的每一个根都在本任务重算。
 pub(crate) fn whole_library_model_only(job: &FrozenBatch) -> bool {
-    job.intent == crate::data_interface::batch_queue::BatchIntent::ModelOnly
+    job.intent == crate::data_interface::increment_host::BatchIntent::ModelOnly
         && job.model_start_sesno.is_none_or(|floor| floor <= 0)
 }
 
@@ -1446,6 +1436,7 @@ pub(crate) async fn execute_model_only_body(
     if !planned.cross_db_elements.is_empty() {
         warnings.extend(
             crate::data_interface::cross_db_handoff::hand_off(
+                &mgr.increment,
                 job.dbnum,
                 &planned.cross_db_elements,
             )
@@ -1832,8 +1823,11 @@ pub(crate) enum FailureEvidence {
 }
 
 impl FailureEvidence {
-    pub(crate) fn of(error: &anyhow::Error) -> Self {
-        if crate::data_interface::on_demand_model::root_failure_is_retryable(error) {
+    pub(crate) fn of(
+        increment: &crate::data_interface::increment_host::IncrementHost,
+        error: &anyhow::Error,
+    ) -> Self {
+        if crate::data_interface::on_demand_model::root_failure_is_retryable(increment, error) {
             Self::Circumstance
         } else {
             Self::RootFault
@@ -1900,8 +1894,8 @@ pub(crate) fn window_remainder_batch(
     job: &FrozenBatch,
     committed_end_sesno: i32,
     file_latest_sesno: i32,
-) -> crate::data_interface::batch_scheduler::DiscoveredBatch {
-    crate::data_interface::batch_scheduler::DiscoveredBatch {
+) -> DiscoveredBatch {
+    DiscoveredBatch {
         project: job.project.clone(),
         dbnum: job.dbnum,
         db_type: job.db_type.clone(),
@@ -1926,19 +1920,18 @@ pub(crate) fn window_remainder_batch(
 /// 截断窗口的余量排回队列（ADR-017 拆窗）。不指望下一轮重扫——那要等一个
 /// IDLE_WAKE，一段积压会被拖成分钟级的等待链。`hold = false`：本 dbnum 正在被
 pub(crate) fn requeue_window_remainder(
-    registry: &'static TaskRegistry,
+    increment: &IncrementHost,
     job: &FrozenBatch,
     committed_end_sesno: i32,
     file_latest_sesno: i32,
     frozen_source_token: Option<String>,
 ) {
     let found = window_remainder_batch(job, committed_end_sesno, file_latest_sesno);
-    let outcome = BatchScheduler::global().enqueue(registry, &found, false);
+    let outcome = increment.enqueue(&found, false);
     if let Some(token) = frozen_source_token {
-        BatchScheduler::global().record_frozen_source(job.dbnum, false, token);
+        increment.record_frozen_source(job.dbnum, false, token);
     }
-    // 节点带出的批次（Spec 041）：余量是同一次的续跑，队列暂停时也得接着跑完。
-    BatchScheduler::global().inherit_node_origin(registry, job.dbnum);
+    increment.inherit_node_origin(job.dbnum);
     println!(
         "dbnum={} 截断窗口余量已排队：sesno {}..={}（task {}）",
         job.dbnum, outcome.info.start_sesno, outcome.info.end_sesno, outcome.info.task_id
@@ -2022,16 +2015,14 @@ pub(crate) async fn execute_frozen_batch_body(
     let mut initialization: Option<crate::data_interface::dbnum_initialize::InitializationOutcome> =
         None;
     let (batch, mut new_units) = {
-        let _data_write = crate::data_interface::batch_scheduler::BatchScheduler::global()
-            .begin_data_write(job.dbnum);
+        let _data_write = mgr.increment.begin_data_write(job.dbnum);
         mgr.execute_one_dbnum(
             env,
             &job.project,
             &cand,
             job.previous_observed_sesno,
             effective_window_session_budget(job.dbnum, job.epoch_id),
-            job.reinit_requested
-                || job.intent == crate::data_interface::batch_queue::BatchIntent::Reinitialize,
+            job.reinit_requested || job.intent == BatchIntent::Reinitialize,
             progress,
             warnings,
             &mut side_actions,
@@ -2322,8 +2313,7 @@ pub(crate) fn model_phase_is_deferred(model_incremental: bool, data_applied: boo
 /// 同一次 SAVEWORK 的设计库窗口前头，对齐就是替设计库付那次重建。
 pub(crate) fn room_half_applies(defer_model_phase: bool, db_type: &str) -> bool {
     !defer_model_phase
-        && crate::data_interface::initialization_phase::DataPhase::of_db_type(db_type)
-            != crate::data_interface::initialization_phase::DataPhase::Meta
+        && DataPhase::of_db_type(db_type) != DataPhase::Meta
 }
 
 /// 还没失败过的可解析根才并进批量重生成（ADR-012）；失败过的逐根跑，让它的错误自己说出口。
@@ -2373,7 +2363,7 @@ pub(crate) async fn run_single_unit(
             &task.noun,
             task.source_end_sesno,
             error,
-            FailureEvidence::of(cause),
+            FailureEvidence::of(&mgr.increment, cause),
         );
     }
     let (status, attempts, message) = match outcome {
@@ -3506,11 +3496,11 @@ pub(crate) fn failed_roots_summary(units: &[ModelUnitResult]) -> Option<String> 
 /// 带数据窗口的任务不看单元清单，照旧取告警的最后一条：它记进失败账是因为数据窗口没收口，口径不变。
 pub(crate) fn ledger_failure_sentence(
     dbnum: u32,
-    intent: crate::data_interface::batch_queue::BatchIntent,
+    intent: BatchIntent,
     units: &[ModelUnitResult],
     warnings: &[String],
 ) -> String {
-    let roots = (intent == crate::data_interface::batch_queue::BatchIntent::ModelOnly)
+    let roots = (intent == BatchIntent::ModelOnly)
         .then(|| failed_roots_summary(units))
         .flatten();
     roots
@@ -3535,14 +3525,10 @@ pub(crate) fn render_roots(roots: &[String]) -> String {
 
 /// 阶段 / 范围刷新重扫：空闲轮的第一步；队列暂停而有节点带出的行在等时（Spec 041），主循环也调它——
 pub(crate) async fn rescan_for_phase_or_scope(mgr: &Arc<AiosDBManager>) {
-    // 范围可能刚变宽（见 [`SCOPE_DIRTY`]）：先把新进范围的库找出来入队，它们没有
-    let phase_rescan =
-        crate::data_interface::initialization_phase::InitializationCoordinator::global()
-            .take_rescan_requested();
+    let phase_rescan = mgr.increment.take_rescan_requested();
     if phase_rescan || SCOPE_DIRTY.swap(false, Ordering::SeqCst) {
         let resweep_started = Instant::now();
         let resweep = mgr.resweep_for_scope_change().await;
-        // 这一轮的耗时单独报（GitHub #69）：`sweep_log` 只在结论变了才连耗时一起打整块，稳态下范围刷新
         println!(
             "[scope-refresh] 范围刷新重扫耗时 {}ms（phase_rescan={phase_rescan}）",
             resweep_started.elapsed().as_millis()
@@ -3550,39 +3536,23 @@ pub(crate) async fn rescan_for_phase_or_scope(mgr: &Arc<AiosDBManager>) {
         if let Err(error) = resweep {
             let message = format!("阶段/范围刷新后重扫监控目录失败: {error:#}");
             println!("{message}");
-            let snapshot =
-                crate::data_interface::initialization_phase::InitializationCoordinator::global()
-                    .snapshot();
+            let snapshot = mgr.increment.initialization_snapshot();
             if let Some(phase) = snapshot.current_phase.and_then(|phase| match phase {
-                "meta" => Some(crate::data_interface::initialization_phase::DataPhase::Meta),
-                "catalogue" => {
-                    Some(crate::data_interface::initialization_phase::DataPhase::Catalogue)
-                }
-                "design" => Some(crate::data_interface::initialization_phase::DataPhase::Design),
+                "meta" => Some(DataPhase::Meta),
+                "catalogue" => Some(DataPhase::Catalogue),
+                "design" => Some(DataPhase::Design),
                 _ => None,
             }) {
-                // 整轮重扫失败，没有哪个库是肇事者：dbnum 留空是实话。
-                crate::data_interface::initialization_phase::InitializationCoordinator::global()
-                    .mark_failed(
-                        snapshot.epoch_id,
-                        crate::data_interface::initialization_phase::PhaseBlocker::new(
-                            phase, message,
-                        ),
-                    );
+                mgr.increment
+                    .mark_phase_failed(snapshot.epoch_id, PhaseBlocker::new(phase, message));
             }
         }
     }
 }
 
-/// 队列跑空后的收尾轮：范围重扫、认领迟到的批次、启动补房间段、空间树落盘、模型门（ADR-011 §8）。
-/// 模型与房间工作都随各自的 dbnum 任务同步做完，这里没有「积压」可消化。
 pub(crate) async fn idle_round(mgr: &Arc<AiosDBManager>, _registry: &'static TaskRegistry) {
-    let initialization =
-        crate::data_interface::initialization_phase::InitializationCoordinator::global();
     rescan_for_phase_or_scope(mgr).await;
 
-    // 第二条异步账（模型 pending 积压 / 死信 / 文件轮次补发布 / 空间 pending）随 ADR-072 D5
-    // 退了：模型与房间工作都随各自的 dbnum 任务同步做完，空闲轮没有「积压」可消化。
     if !crate::options::model_incremental() {
         static ANNOUNCED: std::sync::Once = std::sync::Once::new();
         ANNOUNCED.call_once(|| {
@@ -3592,8 +3562,7 @@ pub(crate) async fn idle_round(mgr: &Arc<AiosDBManager>, _registry: &'static Tas
             );
         });
     }
-    // 模型类型限定（`model_incremental_types`）：同款只说一次。名单外类型的根本进程不生成
-    if crate::options::model_incremental() && initialization.model_generation_allowed() {
+    if crate::options::model_incremental() && mgr.increment.model_generation_allowed() {
         if let Some(notice) = crate::data_interface::model_type_scope::mode_notice() {
             static ANNOUNCED: std::sync::Once = std::sync::Once::new();
             ANNOUNCED.call_once(|| println!("*** {notice}"));
@@ -3620,9 +3589,9 @@ pub(crate) async fn idle_round(mgr: &Arc<AiosDBManager>, _registry: &'static Tas
     };
     let model_coverage_current = if data_outcome != IdleOutcome::Settled {
         false
-    } else if crate::data_interface::watch_scope::active() {
+    } else if mgr.increment.watch_active() {
         let mut current = true;
-        for dbnum in crate::data_interface::watch_scope::dbnums() {
+        for dbnum in mgr.increment.watch_dbnums() {
             match crate::data_interface::model_coverage::model_coverage_current(dbnum).await {
                 Ok(true) => {}
                 Ok(false) => current = false,
@@ -3641,15 +3610,15 @@ pub(crate) async fn idle_round(mgr: &Arc<AiosDBManager>, _registry: &'static Tas
         && !spatial_pending
         && aabb_persisted
         && model_coverage_current
-        && initialization.data_ready()
-        && initialization.mark_model_ready();
+        && mgr.increment.data_ready()
+        && mgr.increment.mark_model_ready();
     // D-7：全新空库从零初始化完成时自动写架构版本记录（只写一次；老库不碰）。
     if model_became_ready {
         let _ = crate::data_interface::storage_upgrade::write_version_if_fresh_database().await;
     }
     // 升级完成判定：全部请求库落终态才写 `storage_version:current`。没有升级记录时
     // `ensure_loaded` 只读一次库，空闲轮不会反复付这次往返。
-    let _ = crate::data_interface::storage_upgrade::reconcile_progress().await;
+    let _ = crate::data_interface::storage_upgrade::reconcile_progress(&mgr.increment).await;
     let outcome = if model_became_ready && outcome == IdleOutcome::Settled {
         IdleOutcome::MoreWork
     } else {
@@ -3659,12 +3628,12 @@ pub(crate) async fn idle_round(mgr: &Arc<AiosDBManager>, _registry: &'static Tas
     // 下一圈主循环先取新数据批次；没有新批次时再消化下一页 durable 积压。
     // `wait_for_work(IDLE_WAKE)` 于是立刻返回。持续性故障（SurrealDB 不可达之类）
     if wakes_immediately(outcome) {
-        BatchScheduler::global().wake();
+        mgr.increment.wake();
     }
 
     // inst_relate 平表副本清扫（P4 写时物化）：生成/刷新过才扫（脏位门控），
     // 唯一现场求值的 insts 子查询收口在持久层非 journal 路径。窗口写回在
-    match crate::fast_model::pdms_inst::sweep_inst_relate_flat_if_dirty().await {
+    match crate::fast_model::pdms_inst::sweep_inst_relate_flat_if_dirty(&mgr.increment).await {
         Ok(0) => {}
         Ok(swept) => println!("inst_relate 平表副本清扫：补 {swept} 行"),
         Err(error) => {
@@ -3769,8 +3738,7 @@ pub(crate) async fn refresh_candidate(job: &FrozenBatch) -> anyhow::Result<FileC
 /// Replace only a previously frozen round. A first capture failure has no
 /// candidate is retired and a full-file reinitialization is queued behind the
 pub(crate) async fn schedule_frozen_source_replacement(
-    registry: &'static TaskRegistry,
-    scheduler: &'static BatchScheduler,
+    increment: &IncrementHost,
     job: &FrozenBatch,
     cause: &anyhow::Error,
 ) -> anyhow::Result<Option<String>> {
@@ -3807,13 +3775,13 @@ pub(crate) async fn schedule_frozen_source_replacement(
             first,
             replacement_end,
         );
-    let found = crate::data_interface::batch_scheduler::DiscoveredBatch {
+    let found = DiscoveredBatch {
         project: job.project.clone(),
         dbnum: job.dbnum,
         db_type: replacement.db_type().to_string(),
         phase: job.phase,
         epoch_id: job.epoch_id,
-        intent: crate::data_interface::batch_queue::BatchIntent::Reinitialize,
+        intent: BatchIntent::Reinitialize,
         model_start_sesno: Some(0),
         path: job.path.clone(),
         file_name: job.file_name.clone(),
@@ -3822,13 +3790,12 @@ pub(crate) async fn schedule_frozen_source_replacement(
         previous_observed_sesno: 0,
         first_pending_sesno_time,
         file_latest_sesno_time,
-        // 文件被替换：这是检出的重建，不是人点的。
         reinit_requested: false,
         regen_roots: Vec::new(),
         catalogue_stamps: std::collections::BTreeMap::new(),
     };
-    let outcome = scheduler.enqueue(registry, &found, false);
-    scheduler.record_frozen_source(job.dbnum, false, replacement.commit_token_json()?);
+    let outcome = increment.enqueue(&found, false);
+    increment.record_frozen_source(job.dbnum, false, replacement.commit_token_json()?);
     Ok(Some(format!(
         "旧文件轮次已标记为被替代；完整重建 dbnum={} sesno={} 已排队（task {}）",
         job.dbnum, replacement_end, outcome.info.task_id
