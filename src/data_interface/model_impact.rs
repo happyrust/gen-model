@@ -310,14 +310,13 @@ pub fn attribute_no_event(raw_name: &str) -> bool {
 /// direct 窗口规划器与刚体前移。生成读取集合的第二半从这些文件里扫（第一半是 e3d-model 整个 `src`，
 /// 由它自己的 `data/attribute-read-set.json` 交付）。与 `output/gen_read_set.py::GEN_MODEL_READ_MODULES`
 /// 一字不差，守卫钉两边相等。
-pub const GEN_MODEL_READ_MODULES: [&str; 11] = [
+pub const GEN_MODEL_READ_MODULES: [&str; 10] = [
     "src/fast_model/cata_model.rs",
     "src/fast_model/room_model.rs",
     "src/fast_model/room_topology.rs",
     "src/fast_model/room_predicate.rs",
     "src/fast_model/room_resident.rs",
     "src/data_interface/room_read_through.rs",
-    "src/api/room_code.rs",
     "src/data_interface/structural_connection.rs",
     "src/data_interface/cable_endpoint.rs",
     "src/data_interface/window_root_plan.rs",
@@ -327,8 +326,12 @@ pub const GEN_MODEL_READ_MODULES: [&str; 11] = [
 /// e3d-io 目录表达式求值环境（`DbElementParamEnv`）——替生成器读属性的第三处。这一侧整体**只作文档、不进判决**，
 /// 进判决的只有 [`E3D_IO_DESIGN_SIDE_READS`] 点名的那几个（见 [`generation_read_set`]）。
 /// 与 `gen_read_set.py::E3D_IO_CATALOGUE_EVAL_FILES` 一字不差。
-pub const E3D_IO_CATALOGUE_EVAL_FILES: [&str; 3] = [
-    "src/db_param_env.rs",
+pub const E3D_IO_CATALOGUE_EVAL_FILES: [&str; 7] = [
+    "src/db_param_env/mod.rs",
+    "src/db_param_env/gtoref.rs",
+    "src/db_param_env/ispe.rs",
+    "src/db_param_env/pod.rs",
+    "src/db_param_env/rpro.rs",
     "src/record/catalogue_eval.rs",
     "src/record/catalogue_expr.rs",
 ];
@@ -1948,7 +1951,7 @@ mod tests {
             other,
             "gen_model.non_attribute_literals 与源码重扫不一致，重跑 output/gen_read_set.py"
         );
-        assert_eq!(file.gen_model.names, ["CFRA", "CREF", "ENDREF", "JOIE", "JOIS", "PARA", "PFRE", "STAREF"]);
+        assert_eq!(file.gen_model.names, ["CFRA", "CREF", "DESP", "ENDREF", "JOIE", "JOIS", "PARA", "PFRE", "ROUTND", "STAREF"]);
         assert!(file.gen_model.design_side_names.is_empty());
         // e3d-io 目录求值那一侧整体不投票，只有它在设计元素上读的那几个名字进并集（GitHub #132；
         let design_side = sorted_set(&file.e3d_io_catalogue_eval.design_side_names);
@@ -2028,8 +2031,21 @@ mod tests {
         );
         // `COMPRE` 归设计侧的依据钉在 e3d-io 的源码形状上：它只经 `COMPONENT_REFERENCE` 这一个常量读，读它的是求值
         // 环境里的**设计件**（`tube_component` 的 `design.reference(COMPONENT_REFERENCE)`）。形状变了
-        let env_source = std::fs::read_to_string(root.join("src/db_param_env.rs")).expect("e3d-io src/db_param_env.rs 可读");
-        let env_source = strip_test_module(&env_source);
+        let env_source = [
+            "src/db_param_env/mod.rs",
+            "src/db_param_env/gtoref.rs",
+            "src/db_param_env/ispe.rs",
+            "src/db_param_env/pod.rs",
+            "src/db_param_env/rpro.rs",
+        ]
+        .into_iter()
+        .map(|rel| {
+            let raw = std::fs::read_to_string(root.join(rel))
+                .unwrap_or_else(|e| panic!("e3d-io {rel} 可读: {e}"));
+            strip_test_module(&raw).to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
         assert!(
             env_source.contains("const COMPONENT_REFERENCE: &str = \"COMPRE\";"),
             "e3d-io 不再把 COMPRE 记在 COMPONENT_REFERENCE 里"
@@ -2064,7 +2080,7 @@ mod tests {
             [
                 "BRAD", "CLGREF", "CMPR", "COMPRE", "DIR", "ELDATA", "FILL", "GRDREF", "GTYP",
                 "HREF", "HSPE", "JFRE", "MINBEN", "NARE", "NBORE", "NGMR", "OUTD", "PDAREF",
-                "PKEY", "PSPE", "RESTRI", "SWING", "TREF", "UKEY", "VXREF", "WTHREF"
+                "PKEY", "PSPE", "RESTRI", "ROUTND", "SWING", "TREF", "UKEY", "VXREF", "WTHREF"
             ]
         );
         for name in DATA_ONLY_ATTR_NAMES {
@@ -2112,7 +2128,8 @@ mod tests {
         // 2026-11-24：e3d-model `4bac94c`（REFGLN 按两张 GRIDPL 的交线裁网格参考线）读 `GRDREF` /
         // 2026-11-27–29：随 e3d-model main 11-26 到 11-28 的 14 个提交（到 `3352bb6`：板类成孔、ZDJ / YCYK 订正、
         // 2026-11-30：e3d-model `7740a7b4`（CTWALL）读 `EDISTA` / `SDISTA` / `VANGLE` / `VDISTA` / `WLDRND`（均为 DCHC=4），`e3d_model` 一半 250 → 255，并集 251 → 256。
-        assert_eq!(generation_read_set().len(), 256, "读取集合条数漂移");
+        // 2026-12-06：`b042ca59` 引入 `window_root_plan.rs` 的 `DESP` 与宽收名词 `ROUTND`（移除已删 `src/api/room_code.rs`），并集 256 → 257。
+        assert_eq!(generation_read_set().len(), 257, "读取集合条数漂移");
     }
 
     #[test]
@@ -2280,7 +2297,7 @@ mod tests {
         }
         // 第十二到十五个是 AMS 九库收口带进的 `HREF` / `HSPE` / `PSPE` / `TREF`，第十六个是
         // 找中性轴线的 `NARE`，第十九个是 2026-11-11 支撑件找被支撑构件的 `COMPRE`——e3d-io 目录求值在设计件上
-        // 随 e3d-model main 重生成带进的 `CLGREF`、`NBORE` / `PDAREF` / `WTHREF`、`SWING` 与宽收的 `RESTRI`），
+        // 随 e3d-model main 重生成带进的 `CLGREF`、`NBORE` / `PDAREF` / `WTHREF`、`SWING`、宽收的 `RESTRI` 与 `ROUTND`），
         let zero: Vec<&String> = dchc_change_classes()
             .iter()
             .filter(|(_, code)| **code == 0)
@@ -2291,7 +2308,7 @@ mod tests {
             .iter()
             .filter(|name| attribute_is_metadata_only(name))
             .count();
-        assert_eq!(admitted, 3941 - 26, "放行数 = DCHC=0 − 读取集合里的 DCHC=0 成员");
+        assert_eq!(admitted, 3941 - 27, "放行数 = DCHC=0 − 读取集合里的 DCHC=0 成员");
     }
 
     #[test]

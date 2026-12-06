@@ -2047,7 +2047,7 @@ pub fn node_status(py: Python<'_>, refno: String) -> PyResult<Py<PyAny>> {
                 let tree = crate::db_api::direct_tree().await?;
                 let mgr = crate::db_api::manager().await?;
                 let (project, mdb) = crate::db_api::current_identity();
-                aios_database::web_service::node_model_status_for_manager(
+                aios_server::node_model_status_for_manager(
                     mgr, tree, node, &project, &mdb,
                 )
                 .await
@@ -3023,7 +3023,7 @@ pub fn export_glb(
     let bytes = py
         .detach(|| -> anyhow::Result<Vec<u8>> {
             anyhow::ensure!(
-                aios_database::web_service::mesh_glb::is_valid_geo_hash(&geo_hash),
+                aios_server::mesh_glb::is_valid_geo_hash(&geo_hash),
                 "geo_hash 只允许字母、数字与下划线: {geo_hash}"
             );
             let base = aios_database::options::meshes_dir();
@@ -3045,7 +3045,7 @@ pub fn export_glb(
             }))
             .map_err(|_| anyhow::anyhow!("网格 {geo_hash} 的 .mesh 归档已损坏"))?
             .with_context(|| format!("网格 {geo_hash} 不是合法的 .mesh 归档"))?;
-            let glb = aios_database::web_service::mesh_glb::plant_mesh_to_glb(&mesh)?;
+            let glb = aios_server::mesh_glb::plant_mesh_to_glb(&mesh)?;
             if let Some(out_path) = out_path {
                 if let Some(parent) = out_path.parent()
                     && !parent.as_os_str().is_empty()

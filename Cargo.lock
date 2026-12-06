@@ -97,7 +97,7 @@ dependencies = [
  "aios-rvm-check",
  "aios-scosel",
  "aios-surface-clearance",
- "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=272c21b499832c8a35d47c3669041f138d7c7dd6)",
+ "aios_core",
  "anyhow",
  "approx 0.5.1",
  "async-std",
@@ -189,7 +189,7 @@ dependencies = [
 name = "aios-e3d-record"
 version = "0.1.0"
 dependencies = [
- "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=272c21b499832c8a35d47c3669041f138d7c7dd6)",
+ "aios_core",
  "anyhow",
  "bincode",
  "chrono",
@@ -221,7 +221,7 @@ dependencies = [
 name = "aios-mesh-tessellate"
 version = "0.1.0"
 dependencies = [
- "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=272c21b499832c8a35d47c3669041f138d7c7dd6)",
+ "aios_core",
  "anyhow",
  "bevy_transform",
  "cavalier_contours",
@@ -257,7 +257,7 @@ name = "aios-probes"
 version = "0.1.0"
 dependencies = [
  "aios-database",
- "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=272c21b499832c8a35d47c3669041f138d7c7dd6)",
+ "aios_core",
  "anyhow",
  "chrono",
  "clap",
@@ -288,7 +288,8 @@ name = "aios-py"
 version = "0.1.0"
 dependencies = [
  "aios-database",
- "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=2a96a2f32c2ef2e1fa8c135127c76bccfa090102)",
+ "aios-server",
+ "aios_core",
  "anyhow",
  "indexmap 2.14.0",
  "pyo3",
@@ -334,7 +335,7 @@ name = "aios-review"
 version = "0.1.0"
 dependencies = [
  "aios-rule-check",
- "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=272c21b499832c8a35d47c3669041f138d7c7dd6)",
+ "aios_core",
  "anyhow",
  "axum",
  "base64 0.22.1",
@@ -362,7 +363,7 @@ version = "0.1.0"
 dependencies = [
  "aios-mbd",
  "aios-surface-clearance",
- "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=272c21b499832c8a35d47c3669041f138d7c7dd6)",
+ "aios_core",
  "anyhow",
  "chrono",
  "config",
@@ -388,7 +389,7 @@ dependencies = [
 name = "aios-rvm-check"
 version = "0.1.0"
 dependencies = [
- "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=272c21b499832c8a35d47c3669041f138d7c7dd6)",
+ "aios_core",
  "anyhow",
  "chrono",
  "e3d-attlib",
@@ -412,7 +413,7 @@ dependencies = [
 name = "aios-scosel"
 version = "0.1.0"
 dependencies = [
- "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=272c21b499832c8a35d47c3669041f138d7c7dd6)",
+ "aios_core",
  "e3d-attlib",
  "serde_json",
 ]
@@ -425,7 +426,7 @@ dependencies = [
  "aios-relay",
  "aios-review",
  "aios-surface-clearance",
- "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=272c21b499832c8a35d47c3669041f138d7c7dd6)",
+ "aios_core",
  "anyhow",
  "axum",
  "base64 0.22.1",
@@ -472,7 +473,7 @@ dependencies = [
 name = "aios-surface-clearance"
 version = "0.1.0"
 dependencies = [
- "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=272c21b499832c8a35d47c3669041f138d7c7dd6)",
+ "aios_core",
  "anyhow",
  "dashmap 7.0.0-rc2",
  "glam 0.33.12",
@@ -488,82 +489,6 @@ dependencies = [
 name = "aios_core"
 version = "0.2.0"
 source = "git+https://github.com/happyrust/old-aios-core.git?rev=272c21b499832c8a35d47c3669041f138d7c7dd6#272c21b499832c8a35d47c3669041f138d7c7dd6"
-dependencies = [
- "anyhow",
- "approx 0.5.1",
- "async-recursion",
- "async-trait",
- "base64 0.22.1",
- "bevy_ecs",
- "bevy_math",
- "bevy_reflect",
- "bevy_transform",
- "bincode",
- "bitflags 2.13.2",
- "cached",
- "calamine",
- "cavalier_contours",
- "chrono",
- "clap",
- "config",
- "dashmap 7.0.0-rc2",
- "deku",
- "derivative",
- "derive_more 1.0.0",
- "downcast-rs 1.2.1",
- "dyn-clone",
- "evalexpr",
- "flate2",
- "futures",
- "glam 0.33.12",
- "hash32 0.3.1",
- "hexasphere",
- "id_tree",
- "indexmap 2.14.0",
- "itertools 0.13.0",
- "jsonxf",
- "lazy_static",
- "log",
- "memchr",
- "nalgebra",
- "nom 7.1.3",
- "num-traits",
- "num_enum",
- "once_cell",
- "once_cell_serde",
- "ordered-float",
- "parry2d",
- "parry3d",
- "petgraph 0.6.5",
- "phf 0.11.3",
- "pretty-hex",
- "redb",
- "regex",
- "rkyv",
- "rstar 0.11.0 (git+https://gitee.com/happydpc/rstar)",
- "rust-ploop-processor",
- "serde",
- "serde_derive",
- "serde_json",
- "serde_repr",
- "serde_with",
- "simplelog",
- "smallvec",
- "smol_str 0.3.2",
- "sqlx",
- "strum 0.25.0",
- "strum_macros 0.25.3",
- "surrealdb",
- "thiserror 1.0.69",
- "tokio",
- "urlencoding",
- "uuid",
-]
-
-[[package]]
-name = "aios_core"
-version = "0.2.0"
-source = "git+https://github.com/happyrust/old-aios-core.git?rev=2a96a2f32c2ef2e1fa8c135127c76bccfa090102#2a96a2f32c2ef2e1fa8c135127c76bccfa090102"
 dependencies = [
  "anyhow",
  "approx 0.5.1",
@@ -3310,7 +3235,7 @@ dependencies = [
 
 [[package]]
 name = "e3d-io"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "e3d-attlib",
  "encoding_rs",
@@ -6697,7 +6622,7 @@ checksum = "8b870d8c151b6f2fb93e84a13146138f05d02ed11c7e7c54f8826aaaf7c9f184"
 name = "pipe-model"
 version = "0.1.0"
 dependencies = [
- "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=272c21b499832c8a35d47c3669041f138d7c7dd6)",
+ "aios_core",
  "glam 0.33.12",
  "serde",
 ]

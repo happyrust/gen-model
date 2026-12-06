@@ -21,7 +21,8 @@ default = []
 
 [dependencies]
 aios-database = { path = ".." }
-aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "2a96a2f32c2ef2e1fa8c135127c76bccfa090102", default-features = false }
+aios-server = { path = "../crates/aios-server" }
+aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "272c21b499832c8a35d47c3669041f138d7c7dd6", default-features = false }
 
 anyhow = "1.0.57"
 serde_json = "1.0.81"

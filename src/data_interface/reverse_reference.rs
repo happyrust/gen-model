@@ -2083,15 +2083,20 @@ mod tests {
     fn the_conditional_list_matches_what_e3d_io_reads_on_the_referenced_component() {
         assert_eq!(DESIGN_CASCADE_TARGET_READS, [("COMPRE", &["LSTU", "HSTU"][..])]);
         assert!(!DESIGN_CASCADE_ATTRIBUTES.contains(&"COMPRE"), "COMPRE 只走带条件的那一张：被支撑的构件挪位置不该让支撑件重算");
-        let source = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/shared/e3d-io/src/db_param_env.rs"),
-        )
-        .expect("e3d-io src/db_param_env.rs 可读")
-        .replace("\r\n", "\n");
-        let production = match source.find("#[cfg(test)]") {
-            Some(cut) => &source[..cut],
-            None => source.as_str(),
-        };
+        let env_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/shared/e3d-io/src/db_param_env");
+        let production = ["mod.rs", "gtoref.rs", "ispe.rs", "pod.rs", "rpro.rs"]
+            .into_iter()
+            .map(|name| {
+                let raw = std::fs::read_to_string(env_dir.join(name))
+                    .unwrap_or_else(|e| panic!("e3d-io src/db_param_env/{name} 可读: {e}"))
+                    .replace("\r\n", "\n");
+                match raw.find("#[cfg(test)]") {
+                    Some(cut) => raw[..cut].to_owned(),
+                    None => raw,
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
             production.contains("const COMPONENT_REFERENCE: &str = \"COMPRE\";"),
             "e3d-io 不再把 COMPRE 记在 COMPONENT_REFERENCE 里"

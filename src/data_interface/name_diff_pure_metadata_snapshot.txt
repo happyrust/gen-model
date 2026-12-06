@@ -2,11 +2,11 @@
 # source_path: data/datacenter_read_set.json
 # source_commit: bea9fdd7a5bfc34ce03e90237590a010469f29dc
 # dchc_zero_count: 3941
-# generation_read_set_count: 256
+# generation_read_set_count: 257
 # datacenter_read_set_names_count: 45
 # datacenter_read_set_udas_count: 42
 # blocked_by_datacenter_only (15): AEXCES, ANSW, BLRF, BSPE, DESC, MATX, MAXA, NAME, RTEX, TSPE, WELDTY, WLDN, WLDP, XTEX, YTEX
-# pure_metadata_count: 3900
+# pure_metadata_count: 3899
 ABLE
 ABRE
 ACBO
@@ -2982,7 +2982,6 @@ RORIEN
 ROTANG
 ROTN
 ROTSTR
-ROUTND
 ROUTRE
 ROVALS
 ROWCOL

@@ -1,6 +1,6 @@
 {
   "format": "increment-cases-v1",
-  "plan": "docs/plans/2026-10-25-incremental-update-automated-test-suite-plan.md",
+  "plan": "docs/specs/core3d-partial-update-test-cases.md",
   "_doc": "增量更新自动化测试案例登记表（计划 §5.1）。replay: 前缀的承载在 tests/increment_replay/cases/，由 `cargo test --test increment_replay -- --include-ignored --test-threads=1` 跑（要 AIOS_REPLAY_PROJECT_ROOT 影子工程根，本机 nightly；默认不带 `--include-ignored` 仅跑 12 条自测、14 条回放用例显式 ignored）。单一事实：案例在哪一层、认哪条裁判、由哪些测试承载。tests[] 的前缀：lib:<单测函数名>（src/**）、matrix:<单测函数名>（src/**，core3d 一致性矩阵 `docs/specs/core3d-partial-update-test-cases.md` 声明的落点，解析与 lib 相同、单列前缀标记矩阵出处）、test:<tests/<name>.rs>、l3:<l3_suite 场景 id>、vendor:<vendor/shared 下相对路径>::<fn>、script:<仓内路径>、fixture:<仓内路径>、replay:<tests/increment_replay/cases/<name>.json>。status：has = 已有承载；partial = 已有一部分、stage 里的那段补其余层；todo = 待写；corpus = 要先录语料或新能力。wontfix = 撤回关单（语义被其他案例/ADR 取代），只留证据不要求落地段与承载测试。登记了的测试被删 / 改名，tests/increment_cases_registry.rs 先红。change_types[]：这条案例（连同它挂的资产）覆盖的变更类型，编号 CT-<族><n>（族 S / A / C / D / W），定义与逐类覆盖见 docs/specs/incr-gen-audit-aux/increment-change-types.md；缺省表示不按变更类型划分（流程、服务面、性能类）。assets[]：挂在案例下真正去 E3D 跑的执行资产：suite:<套件用例 id>（scripts/e3d/increment_suite/suite-manifest.json；登记表钉核对它存在、只挂一处、且与清单的 registration 一致）、inplace:<原地宏对 id>（P79–P85，清单未入库，只查形状）。U 组 = 原地宏对 P79–P85。M 组 = core3d 一致性矩阵的 lib 落点（C0–C4，层恒 L0，R 规则见 docs/specs/core3d-partial-update-conformance.md；2026-11-16 登记）。T 组 = CT 变更类型分桶的 lib 落点（编号对应 increment-change-types.md 的 CT 类；原登记为 INC-M27–M30，2026-11-17 评审指出稀释 M 组矩阵语义后改 T）。",
   "cases": [
     {
@@ -192,7 +192,6 @@
       ],
       "status": "has",
       "tests": [
-        "lib:live_ams8000_pinned_windows_land_in_the_expected_buckets",
         "script:scripts/increment_matrix/run_window.py",
         "fixture:tests/fixtures/increment_matrix/windows.json"
       ],
@@ -458,7 +457,6 @@
       ],
       "status": "has",
       "tests": [
-        "lib:live_ams7997_385_to_387_a_bran_hpos_only_change_plans_one_derived_container",
         "lib:a_consumed_member_anchor_regenerates_its_owner_unit",
         "lib:a_placement_derived_anchor_never_qualifies_for_rigid_motion",
         "test:increment_edge_cases"
@@ -575,7 +573,9 @@
       ],
       "status": "has",
       "tests": [
-        "lib:model_file_identity_survives_header_rewrites_and_appends_but_not_replacement"
+        "lib:library_file_identity_is_the_frozen_anchor_not_mtime",
+        "lib:file_identity_tracks_a_real_file",
+        "lib:model_file_target_digest_pins_file_identity_and_session"
       ],
       "adrs": [
         "ADR-089"
@@ -743,9 +743,7 @@
       ],
       "status": "corpus",
       "stage": "P5",
-      "tests": [
-        "lib:live_ams7000_catalogue_window_regenerates_referrers_and_fails_stale_stamps"
-      ],
+      "tests": [],
       "adrs": [
         "ADR-058"
       ],
@@ -1215,8 +1213,6 @@
       "status": "has",
       "stage": "P2",
       "tests": [
-        "lib:explicit_execute_reconciles_catalogue_versions_and_health_exposes_it",
-        "lib:explicit_execute_arms_backlog_even_when_scan_is_up_to_date",
         "replay:db8000-two-delete"
       ]
     },
@@ -1232,7 +1228,6 @@
       "stage": "P2",
       "tests": [
         "lib:the_runtime_catalogue_reconcile_speaks_only_when_it_has_something_to_say",
-        "lib:health_exposes_all_increment_stage_controls",
         "replay:db8000-two-delete"
       ],
       "issues": [
@@ -1746,10 +1741,8 @@
       "oracle": [
         "O3"
       ],
-      "status": "has",
-      "tests": [
-        "matrix:report_noun_significance_reconciliation"
-      ]
+      "status": "wontfix",
+      "tests": []
     },
     {
       "id": "INC-M26",
@@ -1759,10 +1752,8 @@
       "oracle": [
         "O3"
       ],
-      "status": "has",
-      "tests": [
-        "matrix:report_noun_primitive_reconciliation"
-      ]
+      "status": "wontfix",
+      "tests": []
     },
     {
       "id": "INC-T01",

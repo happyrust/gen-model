@@ -1134,21 +1134,45 @@ async fn windows_the_upkeep_cannot_follow_are_left_to_the_full_reconcile() {
     assert_in_step(&db, "WORL 只改了属性").await;
     assert_eq!(window(&db, 18, &[other(7)], String::new()).await, None);
     done(&db).await;
-    seed(&db, write_state::render_mark_writing(DB, 18, 19, WriteIntent::ApplyWindow)).await;
-    let other_reconciling = reconcile_lock(DB + 1).lock_owned().await;
-    let window_with_other = begin_window_within_on(&db, DB, [equi], Duration::ZERO).await;
+    assert_in_step(&db, "最后").await;
+}
+
+/// 全局对账互斥锁按 `dbnum` 隔离：持有邻库锁时不阻塞当前库窗口，仅持有同库锁时拒入 `Duration::ZERO` 窗口。
+#[tokio::test]
+async fn reconcile_lock_blocks_only_the_same_dbnum() {
+    const LOCK_DB: u32 = 7995;
+    let lock_at = |extent: u32, ref1: u32| RefU64::from_two_nums(LOCK_DB | (extent << 13), ref1);
+    let db = database().await;
+    let (world, site, zone, equi) = (lock_at(1, 0), lock_at(2, 10), lock_at(2, 20), lock_at(2, 30));
+    seed(
+        &db,
+        [
+            pe_row_in(LOCK_DB, world, None, "WORL"),
+            pe_row_in(LOCK_DB, site, Some(world), "SITE"),
+            pe_row_in(LOCK_DB, zone, Some(site), "ZONE"),
+            pe_row_in(LOCK_DB, equi, Some(zone), "EQUI"),
+        ]
+        .join("\n"),
+    )
+    .await;
+    watermark_of(&db, LOCK_DB, "DESI", 18).await;
+    done_of(&db, LOCK_DB).await;
+
+    seed(&db, write_state::render_mark_writing(LOCK_DB, 18, 19, WriteIntent::ApplyWindow)).await;
+    let other_reconciling = reconcile_lock(LOCK_DB + 1).lock_owned().await;
+    let window_with_other = begin_window_within_on(&db, LOCK_DB, [equi], Duration::ZERO).await;
     assert!(window_with_other.is_some());
     drop(window_with_other);
     drop(other_reconciling);
-    seed(&db, write_state::render_mark_finished(DB)).await;
-    done(&db).await;
-    seed(&db, write_state::render_mark_writing(DB, 18, 19, WriteIntent::ApplyWindow)).await;
-    let reconciling = reconcile_lock(DB).lock_owned().await;
-    assert!(begin_window_within_on(&db, DB, [equi], Duration::ZERO).await.is_none());
+    seed(&db, write_state::render_mark_finished(LOCK_DB)).await;
+    done_of(&db, LOCK_DB).await;
+
+    seed(&db, write_state::render_mark_writing(LOCK_DB, 18, 19, WriteIntent::ApplyWindow)).await;
+    let reconciling = reconcile_lock(LOCK_DB).lock_owned().await;
+    assert!(begin_window_within_on(&db, LOCK_DB, [equi], Duration::ZERO).await.is_none());
     drop(reconciling);
-    seed(&db, write_state::render_mark_finished(DB)).await;
-    done(&db).await;
-    assert_in_step(&db, "最后").await;
+    seed(&db, write_state::render_mark_finished(LOCK_DB)).await;
+    done_of(&db, LOCK_DB).await;
 }
 
 #[tokio::test]

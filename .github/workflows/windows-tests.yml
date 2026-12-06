@@ -156,7 +156,7 @@ jobs:
           }
 
       # handlers.rs 用 include_bytes! 把 plant-ui 的 web/public 嵌进二进制。
-      # 路径相对 src/web_service，落到本仓库检出目录的同级：$GITHUB_WORKSPACE/plant-ui。
+      # 路径相对 crates/aios-server/src，落到本仓库检出目录的同级：$GITHUB_WORKSPACE/plant-ui。
       - name: Check out plant-ui web assets
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
@@ -231,6 +231,7 @@ jobs:
         shell: pwsh
         run: >-
           cargo check --locked
+          -p aios-server
           --bin aios-database
           --no-default-features
           --features ws,gen_model,manifold,project_hd,http_api
@@ -248,7 +249,7 @@ jobs:
       - name: Prove legacy replay API is absent from production docs build
         shell: pwsh
         run: >-
-          cargo test --locked --doc
+          cargo test --locked --doc -p aios-database
           --no-default-features
           --features ws,gen_model,manifold,project_hd
           LegacySessionReplayUnavailableInProduction
@@ -352,7 +353,7 @@ jobs:
       - name: Verify topmost model delete cleanup
         shell: pwsh
         run: >-
-          cargo test --locked --lib
+          cargo test --locked --lib -p aios-database
           child_delete_then_parent_delete_across_sessions_schedules_only_the_parent
           --no-default-features
           --features ws,gen_model,manifold,project_hd
@@ -389,7 +390,7 @@ jobs:
       - name: Run the unit-test layer (cargo test --lib)
         shell: pwsh
         run: >-
-          cargo test --locked --lib
+          cargo test --locked --lib -p aios-database
           --no-default-features
           --features ws,gen_model,manifold,project_hd
           -- --nocapture
@@ -404,7 +405,7 @@ jobs:
       - name: Run the unit-test layer under project_hh
         shell: pwsh
         run: >-
-          cargo test --locked --lib
+          cargo test --locked --lib -p aios-database
           --no-default-features
           --features ws,gen_model,manifold,project_hh
           -- --nocapture
@@ -485,7 +486,7 @@ jobs:
           }
 
       # handlers.rs 用 include_bytes! 把 plant-ui 的 web/public 嵌进二进制。
-      # 路径相对 src/web_service，落到本仓库检出目录的同级：$GITHUB_WORKSPACE/plant-ui。
+      # 路径相对 crates/aios-server/src，落到本仓库检出目录的同级：$GITHUB_WORKSPACE/plant-ui。
       - name: Check out plant-ui web assets
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
@@ -612,7 +613,7 @@ jobs:
           retention-days: 7
 
   # deploy-dash 部署面板与 stack 脚本门禁（私有 vendor 仓只拉代理读 E3D 系统库要的 e3d-io、e3d-attlib，独立于主仓 nightly 构建）：
-  #   1. Node.js 校验 web-walk.js 语法、旧网页的纯函数单测（web-unit.js，对着 web/build 的旧分片跑，观察期内保留）；
+  #   1. Node.js 校验 web-walk.js 语法；
   #      另校验 web-vue（Spec 048，Vue 版网页）：lint、类型检查、单测、domain 与旧分片逐字节一致、
   #      页面契约、构建产物门禁，以及内嵌的 dashboard.html 与 Vue 构建产物逐字节一致
   #      （gate.mjs --check，M6 切换起替代 web/build/build.js --check）；
@@ -666,14 +667,12 @@ jobs:
           cache: npm
           cache-dependency-path: gen-model/tools/deploy-dash/web-vue/package-lock.json
 
-      - name: Verify JS syntax and legacy web panel unit checks
+      - name: Verify web-walk.js syntax
         shell: pwsh
         working-directory: gen-model
         run: |
           node --check tools/deploy-dash/tests/web-walk.js
           if ($LASTEXITCODE -ne 0) { throw "web-walk.js syntax check failed ($LASTEXITCODE)" }
-          node tools/deploy-dash/tests/web-unit.js
-          if ($LASTEXITCODE -ne 0) { throw "web panel unit checks failed ($LASTEXITCODE)" }
 
       # web-vue（Spec 048）：依赖版本写死在 package-lock.json，只用 npm ci 安装。
       # npm run check 依次跑 lint、类型检查、Vitest、domain 同步检查、页面契约检查、产物门禁（构建两次比对）。
