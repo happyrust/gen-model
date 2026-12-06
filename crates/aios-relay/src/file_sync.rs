@@ -6,9 +6,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use once_cell::sync::Lazy;
-use tokio::sync::Mutex;
-
 use super::config::RelayConfig;
 use super::context::{MqttIdentity, RelayContext, SharedContext};
 use super::inbox::{self, InboxItem, InboxRow};
@@ -16,9 +13,6 @@ use super::ledger::{self, Direction, LedgerRow, VerifyStatus};
 use super::mqtt_msg::SyncE3dFileMsg;
 use super::paths::RelayPaths;
 use super::signing::{self, SignatureVerdict};
-
-/// MQTT 连接状态，供 web 状态页读取。
-pub static MQTT_CONNECT_STATUS: Lazy<Mutex<Option<bool>>> = Lazy::new(|| Mutex::new(None));
 
 /// 发布端每个库保留的版本化 CBA 个数（`<name>.s<sesno>.cba`）。
 pub const CBA_VERSIONS_KEEP: usize = 2;
@@ -162,7 +156,6 @@ pub struct MqttFilePublisher {
 
 impl MqttFilePublisher {
     /// 按激活时的配置建发布端连接（client id `collab:<group_id>:<location>:pub`，clean session = false）。
-    /// `reporter` 为 `None` 时（测试 / 未接入监控面场景）只更新既有的 `MQTT_CONNECT_STATUS`，
     pub fn start(config: Arc<RelayConfig>, paths: RelayPaths) -> Self {
         Self::start_with_reporter(config, paths, None)
     }
@@ -180,14 +173,12 @@ impl MqttFilePublisher {
             loop {
                 match mqtt.el.poll().await {
                     Ok(rumqttc::Event::Incoming(rumqttc::Packet::ConnAck(_))) => {
-                        *MQTT_CONNECT_STATUS.lock().await = Some(true);
                         if let Some(reporter) = &reporter {
                             reporter.connack();
                         }
                     }
                     Ok(_) => {}
                     Err(error) => {
-                        *MQTT_CONNECT_STATUS.lock().await = Some(false);
                         if let Some(reporter) = &reporter {
                             reporter.error(&format!("{error}"));
                         }
@@ -699,17 +690,10 @@ async fn clone_to_incoming(
     execute_clone(opts).await.map(|_| ())
 }
 
-/// `swap_in_place` 期间登记最终库路径。只包最终路径，不包 `.incoming`。失败路径靠 Drop 收口。
-struct LandingWindow(super::landing::WindowGuard);
-
-impl LandingWindow {
-    fn open(path: &Path) -> Self { Self(super::landing::WindowGuard::open(path)) }
-}
-
 /// 同步 IO：旧文件改名备份（保留最近 `keep` 个），`incoming` rename 到原名。返回备份路径。
 /// 第一步失败（文件被占用）直接报错、什么都没动；第二步失败把备份改回去。
 pub fn swap_in_place(path: &Path, incoming: &Path, keep: usize) -> std::io::Result<Option<PathBuf>> {
-    let _window = LandingWindow::open(path);
+    let _window = super::landing::WindowGuard::open(path);
     let backup = if path.exists() {
         let old_sesno = ledger::latest_sesno_of(path);
         let backup = backup_path(path, old_sesno);
@@ -821,34 +805,6 @@ pub fn decide_local_ahead(local: u32, declared: u32, watermark: Option<u32>) -> 
 
 // 订阅循环
 
-pub async fn poll_sync_e3d_mqtt_events(shared: SharedContext) {
-    poll_sync_e3d_mqtt_events_with_backoff_and_reporters(shared, 1_000, 30_000, None, None).await;
-}
-
-/// 订阅源 db 文件通知；收到即入收件箱，由 worker 下载落盘。
-pub async fn poll_sync_e3d_mqtt_events_with_backoff(
-    shared: SharedContext,
-    initial_backoff_ms: u64,
-    max_backoff_ms: u64,
-) {
-    poll_sync_e3d_mqtt_events_with_backoff_and_reporters(shared, initial_backoff_ms, max_backoff_ms, None, None)
-    .await;
-}
-
-/// 同 [`poll_sync_e3d_mqtt_events_with_backoff`]，额外接入 RelayHealth 上报句柄
-/// 两者都为 `None` 时行为与原函数一致（未接入监控面场景 / 既有测试）。
-pub async fn poll_sync_e3d_mqtt_events_with_backoff_and_reporters(
-    shared: SharedContext,
-    initial_backoff_ms: u64,
-    max_backoff_ms: u64,
-    conn_reporter: Option<super::health::ConnReporter>,
-    sub_reporter: Option<super::health::SubReporter>,
-) {
-    let (_tx, rx) = tokio::sync::watch::channel(false);
-    poll_sync_e3d_mqtt_events_with_stop(shared, initial_backoff_ms, max_backoff_ms, conn_reporter, sub_reporter, rx)
-    .await;
-}
-
 pub async fn poll_sync_e3d_mqtt_events_with_stop(
     shared: SharedContext,
     initial_backoff_ms: u64,
@@ -907,7 +863,6 @@ pub async fn poll_sync_e3d_mqtt_events_with_stop(
                         handle_sync_publish(&context, &message.payload).await;
                     }
                     backoff = initial_backoff_ms.max(100);
-                    *MQTT_CONNECT_STATUS.lock().await = Some(true);
                 }
                 Ok(Incoming(Packet::SubAck(ack))) => {
                     // broker 在连接建立后仍可能拒绝订阅（权限变更等），不止 `subscribe()`
@@ -922,7 +877,6 @@ pub async fn poll_sync_e3d_mqtt_events_with_stop(
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    *MQTT_CONNECT_STATUS.lock().await = Some(false);
                     if let Some(reporter) = &conn_reporter {
                         reporter.error(&format!("{error}"));
                     }

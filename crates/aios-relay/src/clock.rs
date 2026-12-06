@@ -6,7 +6,6 @@ use chrono::{DateTime, Utc};
 
 pub trait Clock: Send + Sync + 'static {
     fn now_utc(&self) -> DateTime<Utc>;
-    fn now_mono(&self) -> tokio::time::Instant;
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -14,8 +13,6 @@ pub struct SystemClock;
 
 impl Clock for SystemClock {
     fn now_utc(&self) -> DateTime<Utc> { Utc::now() }
-
-    fn now_mono(&self) -> tokio::time::Instant { tokio::time::Instant::now() }
 }
 
 #[derive(Debug)]
@@ -41,8 +38,6 @@ impl ManualClock {
 
 impl Clock for ManualClock {
     fn now_utc(&self) -> DateTime<Utc> { *self.utc_guard() }
-
-    fn now_mono(&self) -> tokio::time::Instant { tokio::time::Instant::now() }
 }
 
 /// 线格式与 `state.json` 用的时刻：RFC 3339，UTC。

@@ -14,7 +14,6 @@ pub mod health;
 pub mod inbox;
 pub mod landing;
 pub mod ledger;
-pub mod ledger_query;
 pub mod manifest;
 pub mod mqtt_msg;
 pub mod paths;

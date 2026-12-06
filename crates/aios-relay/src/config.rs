@@ -131,16 +131,6 @@ impl RelayConfig {
         self.project_code
             .eq_ignore_ascii_case(backend_project_code.trim())
     }
-
-    /// 重新激活时「连接参数没变」的六个字段（规范 8.1.5）。
-    pub fn same_connection(&self, other: &Self) -> bool {
-        self.broker_host == other.broker_host
-            && self.broker_port == other.broker_port
-            && self.location == other.location
-            && self.group_id == other.group_id
-            && self.broker_username == other.broker_username
-            && self.broker_password == other.broker_password
-    }
 }
 
 impl fmt::Debug for RelayConfig {

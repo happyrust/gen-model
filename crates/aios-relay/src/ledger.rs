@@ -13,8 +13,6 @@ use blake2::{Blake2b512, Digest};
 use chrono::Utc;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 
-use super::mqtt_msg::SyncE3dFileMsg;
-
 /// 台账 + 变更清单 + 中继水位的 DDL（幂等）。
 pub const SCHEMA_SQL: &str = r#"
 -- 每个文件一行；同一条 MQTT 消息里的多个文件共用 msg_id
@@ -102,15 +100,6 @@ CREATE TABLE IF NOT EXISTS relay_peers (
     outcome      TEXT NOT NULL,               -- ok | rejected
     detail       TEXT,
     received_at  TEXT NOT NULL
-);
-
--- 中继轮询的控制面（relay-sim 2026-11-07 补）：watch.rs 每轮按激活 env 读 detect_interval；此前 standalone 只把
--- PUT envs/{id}/config 写进 envs.json，这张表从没人建过，轮询永远退回 30 s 缺省。
-CREATE TABLE IF NOT EXISTS remote_sync_env_config (
-    env_id           TEXT PRIMARY KEY,
-    detect_interval  INTEGER,                 -- 秒；NULL / <=0 = 用缺省
-    config           TEXT,                    -- 整份 config JSON 原文（备查）
-    updated_at       TEXT NOT NULL
 );
 
 -- 接收端本地副本 hash 缓存（relay-sim 2026-11-07 补）：对账清单里对方 sesno 与本站水位相同时，还要比 hash 才能发现
@@ -640,36 +629,12 @@ pub fn cached_copy_hash_blocking_at(sqlite_path: &Path, path: &Path, file_name: 
     Ok(hash)
 }
 
-/// `PUT /api/remote-sync/envs/{id}/config` 落到中继真正读的控制面表（`watch.rs::detect_interval_blocking`）。
-/// `detect_interval` 为 None / 非正数时写 NULL（轮询退回缺省 30 s）。
-pub fn upsert_env_config_blocking_at(
-    sqlite_path: &Path,
-    env_id: &str,
-    detect_interval: Option<i64>,
-    config_json: &str,
-) -> rusqlite::Result<()> {
-    let conn = open_rw_at(sqlite_path)?;
-    let interval = detect_interval.filter(|secs| *secs > 0);
-    conn.execute(
-        "INSERT INTO remote_sync_env_config (env_id, detect_interval, config, updated_at) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(env_id) DO UPDATE SET detect_interval = excluded.detect_interval, config = excluded.config,
-           updated_at = excluded.updated_at",
-        params![env_id, interval, config_json, Utc::now().to_rfc3339()],
-    )?;
-    Ok(())
-}
-
 /// 消息分组键：payload 字节的 Blake2b512 前 16 字节 hex（32 个字符）。
 /// 发布端对发出的字节、订阅端对收到的字节各算一次，同一条消息两端得到同一个 id。
 pub fn msg_id_from_bytes(payload: &[u8]) -> String {
     let mut hasher = Blake2b512::new();
     hasher.update(payload);
     hex::encode(&hasher.finalize()[..16])
-}
-
-/// 没有原始字节时（如手工触发的 clone）从结构体重新序列化得到；与线格式一致时等于 [`msg_id_from_bytes`]。
-pub fn msg_id_for(msg: &SyncE3dFileMsg) -> String {
-    msg_id_from_bytes(&serde_json::to_vec(msg).unwrap_or_default())
 }
 
 // 收包端校验
@@ -725,20 +690,6 @@ pub fn latest_sesno_of(path: &Path) -> Option<u32> {
         .map(|engine| engine.session().sesno)
 }
 
-fn truncate_detail(text: String) -> String {
-    const MAX: usize = 400;
-    if text.chars().count() <= MAX {
-        text
-    } else {
-        let mut cut: String = text.chars().take(MAX).collect();
-        cut.push('…');
-        cut
-    }
-}
-
-/// 收包端：clone 之后对单个文件做校验（阻塞版）。
-/// 再用 e3d-io 打开并读会话链（失败 → `open_failed`）；消息声明了 sesno 就比对（不等 → `sesno_mismatch`）。
-/// 消息没声明 sesno（旧发送端）或本构建没有 e3d-io 时给 `skipped`，`verify_detail` 记下哪些项过了。
 pub fn verify_cloned_file_blocking(
     path: &Path,
     expected_hash: Option<&str>,
@@ -751,7 +702,7 @@ pub fn verify_cloned_file_blocking(
             Err(error) => {
                 return InboundVerdict {
                     verify_status: VerifyStatus::OpenFailed,
-                    verify_detail: Some(truncate_detail(format!("read_failed: {error} ({})", path.display()))),
+                    verify_detail: Some(super::text::truncate_detail(format!("read_failed: {error} ({})", path.display()))),
                     sesno_seen: None,
                     actual_hash: None,
                 };
@@ -785,7 +736,7 @@ pub fn verify_cloned_file_blocking(
     match probe_e3d(path) {
         E3dProbe::Failed(error) => InboundVerdict {
             verify_status: VerifyStatus::OpenFailed,
-            verify_detail: Some(truncate_detail(format!("e3d-io {error}; {hash_note}"))),
+            verify_detail: Some(super::text::truncate_detail(format!("e3d-io {error}; {hash_note}"))),
             sesno_seen: None,
             actual_hash,
         },

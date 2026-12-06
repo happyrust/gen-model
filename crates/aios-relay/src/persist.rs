@@ -38,8 +38,3 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     Ok(())
 }
-
-pub fn atomic_write_json(path: &Path, value: &serde_json::Value) -> anyhow::Result<()> {
-    let bytes = serde_json::to_vec(value)?;
-    atomic_write(path, &bytes).map_err(|error| anyhow::anyhow!("{error}"))
-}

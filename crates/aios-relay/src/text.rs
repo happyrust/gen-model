@@ -10,6 +10,17 @@ pub fn truncate_summary(summary: &str) -> String {
     }
 }
 
+pub fn truncate_detail(text: String) -> String {
+    const MAX: usize = 400;
+    if text.chars().count() <= MAX {
+        text
+    } else {
+        let mut cut: String = text.chars().take(MAX).collect();
+        cut.push('…');
+        cut
+    }
+}
+
 /// 截断 URL 的 `?` query 与 `#` fragment。签名令牌只留在真正发出的下载请求里。
 pub fn strip_url_query(url: &str) -> String {
     let end = url.find(['?', '#']).unwrap_or(url.len());
@@ -66,5 +77,7 @@ mod tests {
         assert!(!cleaned.contains("t="), "{cleaned}");
         assert!(cleaned.contains("http://127.0.0.1:1/a.cba"), "{cleaned}");
         assert!(cleaned.contains("https://h/b.cba"), "{cleaned}");
+        assert_eq!(truncate_detail("x".repeat(10)), "x".repeat(10));
+        assert_eq!(truncate_detail("x".repeat(500)).chars().count(), 401);
     }
 }

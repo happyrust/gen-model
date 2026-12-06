@@ -435,7 +435,7 @@ pub fn inspect_blocking(path: &Path, watermark: u32, latest_sesno: u32) -> Inspe
     let mut engine = match e3d_io::ReadOnlyEngine::open(path) {
         Ok(engine) => engine,
         Err(error) => {
-            return Inspected::OpenFailed(truncate_detail(format!("e3d-io open: {error} ({})", path.display())));
+            return Inspected::OpenFailed(super::text::truncate_detail(format!("e3d-io open: {error} ({})", path.display())));
         }
     };
     let seen = engine.session().sesno;
@@ -452,7 +452,7 @@ pub fn inspect_blocking(path: &Path, watermark: u32, latest_sesno: u32) -> Inspe
                 diff_status: DiffStatus::Unavailable,
                 tally: None,
                 changes: Vec::new(),
-                detail: Some(truncate_detail(format!("diff_unavailable: {error}"))),
+                detail: Some(super::text::truncate_detail(format!("diff_unavailable: {error}"))),
             });
         }
     };
@@ -506,17 +506,6 @@ pub fn inspect_blocking(path: &Path, watermark: u32, latest_sesno: u32) -> Inspe
         changes,
         detail: (!notes.is_empty()).then(|| notes.join("; ")),
     })
-}
-
-fn truncate_detail(text: String) -> String {
-    const MAX: usize = 400;
-    if text.chars().count() <= MAX {
-        text
-    } else {
-        let mut cut: String = text.chars().take(MAX).collect();
-        cut.push('…');
-        cut
-    }
 }
 
 #[cfg(test)]
@@ -575,7 +564,5 @@ mod tests {
         assert_eq!(join_notes("a".into(), None), "a");
         assert_eq!(join_notes("a".into(), Some(String::new())), "a");
         assert_eq!(join_notes("a".into(), Some("b".into())), "a; b");
-        assert_eq!(truncate_detail("x".repeat(10)), "x".repeat(10));
-        assert_eq!(truncate_detail("x".repeat(500)).chars().count(), 401);
     }
 }

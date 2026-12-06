@@ -47,11 +47,12 @@ mod tests {
 
     #[test]
     fn under_lays_out_the_four_files() {
-        let paths = RelayPaths::under(r"D:\site\work\backend\relay");
-        assert_eq!(paths.sqlite, PathBuf::from(r"D:\site\work\backend\relay\relay.sqlite"));
-        assert_eq!(paths.archives, PathBuf::from(r"D:\site\work\backend\relay\archives"));
-        assert_eq!(paths.temp, PathBuf::from(r"D:\site\work\backend\relay\temp"));
-        assert_eq!(paths.state, PathBuf::from(r"D:\site\work\backend\relay\state.json"));
-        assert_eq!(paths.config, PathBuf::from(r"D:\site\work\backend\relay\relay.toml"));
+        let base = PathBuf::from("site").join("work").join("backend").join("relay");
+        let paths = RelayPaths::under(&base);
+        assert_eq!(paths.sqlite, base.join("relay.sqlite"));
+        assert_eq!(paths.archives, base.join("archives"));
+        assert_eq!(paths.temp, base.join("temp"));
+        assert_eq!(paths.state, base.join("state.json"));
+        assert_eq!(paths.config, base.join("relay.toml"));
     }
 }

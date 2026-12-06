@@ -16,17 +16,17 @@ fn with_set<T>(body: impl FnOnce(&mut HashSet<String>) -> T) -> T {
 }
 
 fn key(path: &Path) -> String {
-    let stripped = strip_verbatim(&path.to_string_lossy().replace('/', "\\"));
+    let stripped = strip_verbatim(&path.to_string_lossy().replace('\\', "/"));
     let normalized = std::path::absolute(Path::new(&stripped)).unwrap_or_else(|_| PathBuf::from(&stripped));
-    strip_verbatim(&normalized.to_string_lossy().replace('/', "\\")).to_ascii_lowercase()
+    strip_verbatim(&normalized.to_string_lossy().replace('\\', "/")).to_ascii_lowercase()
 }
 
-/// `\\?\UNC\server\share` → `\\server\share`，`\\?\C:\...` → `C:\...`。前缀大小写不敏感。
+/// `\\?\UNC\server\share` → `//server/share`，`\\?\C:\...` → `C:/...`。前缀大小写不敏感。
 fn strip_verbatim(text: &str) -> String {
-    if let Some(rest) = strip_prefix_ignore_ascii_case(text, r"\\?\UNC\") {
-        return format!(r"\\{rest}");
+    if let Some(rest) = strip_prefix_ignore_ascii_case(text, "//?/UNC/") {
+        return format!("//{rest}");
     }
-    if let Some(rest) = strip_prefix_ignore_ascii_case(text, r"\\?\") {
+    if let Some(rest) = strip_prefix_ignore_ascii_case(text, "//?/") {
         return rest.to_string();
     }
     text.to_string()
@@ -39,20 +39,6 @@ fn strip_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a
     } else {
         None
     }
-}
-
-pub fn begin(path: &Path) {
-    let key = key(path);
-    with_set(|set| {
-        set.insert(key);
-    });
-}
-
-pub fn end(path: &Path) {
-    let key = key(path);
-    with_set(|set| {
-        set.remove(&key);
-    });
 }
 
 pub fn is_active(path: &Path) -> bool {
@@ -91,15 +77,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn begin_end_is_case_insensitive() {
-        let path = PathBuf::from(r"D:\Proj\ams000\AMS6000_0001");
-        begin(&path);
-        assert!(is_active(Path::new(r"d:\proj\ams000\ams6000_0001")));
-        end(Path::new(r"D:/Proj/ams000/AMS6000_0001"));
-        assert!(!is_active(&path));
-    }
-
-    #[test]
     fn window_guard_matches_case_slash_verbatim_and_relative() {
         let abs = PathBuf::from(r"D:\Proj\ams000\AMS6543_0001");
         let guard = WindowGuard::open(&abs);
@@ -108,9 +85,9 @@ mod tests {
         drop(guard);
         assert!(!is_active(&abs));
         assert!(!is_active(Path::new(r"d:/proj/ams000/ams6543_0001")));
-        let rel = PathBuf::from(r"ams000\AMS6543_0002");
+        let rel = Path::new("ams000").join("AMS6543_0002");
         let abs_rel = std::path::absolute(&rel).expect("relative path becomes absolute");
-        let guard = WindowGuard::open(Path::new(r"ams000/ams6543_0002"));
+        let guard = WindowGuard::open(Path::new(r"ams000/AMS6543_0002"));
         assert!(is_active(&rel));
         assert!(is_active(&abs_rel));
         let verbatim = PathBuf::from(format!(r"\\?\{}", abs_rel.display()));

@@ -9,13 +9,6 @@ use serde::{Deserialize, Serialize};
 
 use super::clock::Clock;
 
-/// 一条连接的种类：发布端（Watch_Task 持有）或订阅端（Subscriber_Task 持有）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConnKind {
-    Publisher,
-    Subscriber,
-}
-
 /// Connection_State（R2）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -219,7 +212,6 @@ impl ConnReporter {
 struct WatchCell {
     last_round_completed_at: Option<DateTime<Utc>>,
     interval_secs: Option<u64>,
-    running: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -238,13 +230,9 @@ impl WatchHandle {
         Self { cell: Arc::new(Mutex::new(WatchCell::default())), }
     }
 
-    pub fn mark_running(&self) {
-        self.cell.lock().unwrap_or_else(|p| p.into_inner()).running = true;
-    }
+    pub fn mark_running(&self) {}
 
-    pub fn mark_stopped(&self) {
-        self.cell.lock().unwrap_or_else(|p| p.into_inner()).running = false;
-    }
+    pub fn mark_stopped(&self) {}
 
     pub fn reporter(&self, clock: Arc<dyn Clock>) -> WatchReporter {
         WatchReporter { cell: self.cell.clone(), clock, }
