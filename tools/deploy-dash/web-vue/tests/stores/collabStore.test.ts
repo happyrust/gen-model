@@ -551,15 +551,15 @@ describe('组上的操作和操作弹窗', () => {
     expect(writesOf('本机').concat(writesOf(OTHER))).toEqual(['POST /v1/collab/activate', 'POST /v1/sites/PLANT-B/collab/activate']);
     expect(toasts).toContain('ok:激活已发给每个成员');
   });
-  it('重试死信：逐条放回队列；有的没做成就逐条报，最后说还有没能重试的', async () => {
+  it('重试死信：逐条放回队列；有的没做成只给一句总结（几条没能重试和原因）', async () => {
     const { c, toasts } = await toStatus();
     await c.retryInbox(KEY_B, ['m1', 'm2']);
     expect(writesOf(OTHER)).toEqual(['POST /v1/sites/PLANT-B/collab/inbox/m1/retry', 'POST /v1/sites/PLANT-B/collab/inbox/m2/retry']);
     expect(toasts.pop()).toBe('ok:已把死信放回队列');
     override = (s) => { if (s.path.endsWith('/m2/retry')) throw Object.assign(new Error('这条死信已经不在了'), { status: 404 }); return undefined; };
+    const before = toasts.length;
     await c.retryInbox(KEY_B, ['m1', 'm2']);
-    expect(toasts.slice(-2).map((t) => t.split(':')[0])).toEqual(['bad', 'warn']);
-    expect(toasts.pop()).toBe('warn:还有死信没能重试');
+    expect(toasts.slice(before)).toEqual(['warn:还有 1 条死信没能重试：这条死信已经不在了']);
     await c.retryInbox('没有这个', ['m1']);
     expect(toasts.pop()).toBe('warn:没有这个成员');
   });

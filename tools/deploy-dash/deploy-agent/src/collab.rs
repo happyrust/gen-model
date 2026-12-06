@@ -45,7 +45,7 @@ impl Default for MockState {
 
 pub fn method_allow(segs: &[&str]) -> Option<&'static str> {
     Some(match segs {
-        ["v1", "collab", "status"] | ["v1", "collab", "peers"] | ["v1", "collab", "doctor"] | ["v1", "collab", "inbox"] | ["v1", "collab", "activity"] => "GET",
+        ["v1", "collab", "status"] | ["v1", "collab", "peers"] | ["v1", "collab", "doctor"] | ["v1", "collab", "inbox"] | ["v1", "collab", "activity"] | ["v1", "collab", "events"] => "GET",
         ["v1", "collab", "config"] => "GET, PUT, DELETE",
         ["v1", "collab", "activate"]
         | ["v1", "collab", "stop"]
@@ -88,6 +88,7 @@ fn classify(method: &str, segs: &[&str]) -> Option<Fwd> {
         ("POST", ["v1", "collab", "test-broker"]) => fwd("POST", "test-broker", 15, None, false, false),
         ("GET", ["v1", "collab", "inbox"]) => fwd("GET", "inbox", 10, None, false, true),
         ("GET", ["v1", "collab", "activity"]) => fwd("GET", "activity", 10, None, false, true),
+        ("GET", ["v1", "collab", "events"]) => fwd("GET", "events", 10, None, false, true),
         ("POST", ["v1", "collab", "push"]) => fwd("POST", "push", 10, Some("collab.push"), false, false),
         ("POST", ["v1", "collab", "pull"]) => fwd("POST", "pull", 30, Some("collab.pull"), false, false),
         ("POST", ["v1", "collab", "inbox", id, "retry"]) if safe_id(id) => {
@@ -272,7 +273,7 @@ fn setup_mode_fallback(data: &Value) -> bool {
         return false;
     }
     const BUSINESS: &[&str] = &[
-        "configured", "active", "intent", "group_id", "location", "location_dbs", "project_code", "publisher", "subscriber", "watch", "subscription", "manifest", "inbox", "resume", "conflicts", "checks", "summary", "saved", "config", "removed", "was_active", "pending_activation", "reachable", "items", "counts", "requested", "queued", "peers", "activated_at", "auth", "connack", "subscribe_ok", "backend_version", "in_flight", "published", "landed",
+        "configured", "active", "intent", "group_id", "location", "location_dbs", "project_code", "publisher", "subscriber", "watch", "subscription", "manifest", "inbox", "resume", "conflicts", "checks", "summary", "saved", "config", "removed", "was_active", "pending_activation", "reachable", "items", "counts", "requested", "queued", "peers", "activated_at", "auth", "connack", "subscribe_ok", "backend_version", "in_flight", "published", "landed", "events", "oldest_id",
     ];
     !obj.keys().any(|k| BUSINESS.contains(&k.as_str()))
 }
@@ -555,6 +556,7 @@ fn mock_call(site: &Site, req: &Request, site_label: &str, fwd: &Fwd, body: Opti
         ("GET", "doctor") => Ok(mock_doctor(&st, scene)),
         ("POST", "test-broker") => mock_test_broker(&st, body),
         ("GET", "inbox") => Ok(mock_inbox()),
+        ("GET", "events") => Ok(json!({ "events": [], "oldest_id": null, "limit": 100 })),
         ("GET", "activity") => Ok(mock_activity_for(site, &st, unix_now(), activity_recent(req))),
         ("POST", "push") => mock_push_pull(&st, true),
         ("POST", "pull") => mock_push_pull(&st, false),

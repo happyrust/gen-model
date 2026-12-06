@@ -1024,6 +1024,8 @@ fn collab_and_broker_names_and_fixtures() {
     assert_eq!((CAP_COLLAB, CAP_COLLAB_ACTIVITY, CAP_BROKER), ("collab.v1", "collab.activity.v1", "broker.v1"));
     assert_eq!(COLLAB_ACTIVITY, "/v1/collab/activity");
     assert_eq!(paths::COLLAB_ACTIVITY, COLLAB_ACTIVITY);
+    assert_eq!((CAP_COLLAB_EVENTS, COLLAB_EVENTS), ("collab.events.v1", "/v1/collab/events"));
+    assert_eq!(paths::COLLAB_EVENTS, COLLAB_EVENTS);
     assert_eq!(
         (paths::COLLAB_STATUS, paths::COLLAB_CONFIG, paths::COLLAB_GROUP, paths::BROKER_STATUS, paths::BROKER_ACCOUNTS),
         ("/v1/collab/status", "/v1/collab/config", "/v1/collab/group", "/v1/broker/status", "/v1/broker/accounts")

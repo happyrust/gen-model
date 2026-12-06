@@ -2,7 +2,8 @@
 // 组状态的成员列表（旧的 collabStatusListHtml）：每个成员一行，点一下展开看死信、预检和操作。
 import { computed } from 'vue';
 import AppIcon from '../../components/icons/AppIcon.vue';
-import { collabConnWord, collabDeadCount, collabLagText, collabRelayWord, collabServerNameOf } from '../../domain/collabPlan.js';
+import { relayWordAt } from '../../domain/collabHistory';
+import { collabConnWord, collabDeadCount, collabLagText, collabServerNameOf } from '../../domain/collabPlan.js';
 import { useCollabStore, type CollabData } from '../../stores/collabStore';
 import CollabExpand from './CollabExpand.vue';
 import CollabPill from './CollabPill.vue';
@@ -26,7 +27,7 @@ const rows = computed(() => {
       site: m.site || '',
       loc: m.location || '',
       dbs: (m.location_dbs || []).join(' '),
-      relay: collabRelayWord(st),
+      relay: relayWordAt(st),
       pub: collabConnWord(st && st.publisher).text as string,
       sub: collabConnWord(st && st.subscriber).text as string,
       lag: collabLagText(entry.snap && entry.snap.peers) as string,
