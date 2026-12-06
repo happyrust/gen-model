@@ -1254,7 +1254,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
 name = "deploy-agent"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "anyhow",
  "deploy-dash-proto",
@@ -1273,7 +1273,7 @@ dependencies = [
 
 [[package]]
 name = "deploy-dash"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1292,7 +1292,7 @@ dependencies = [
 
 [[package]]
 name = "deploy-dash-proto"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "serde",
  "serde_json",
@@ -1477,7 +1477,7 @@ dependencies = [
 
 [[package]]
 name = "e3d-io"
-version = "0.8.0"
+version = "0.9.3"
 dependencies = [
  "e3d-attlib",
  "encoding_rs",

@@ -21467,22 +21467,22 @@ var CHANGELOG_TABS = [
 	{
 		id: "all",
 		label: "全部组件",
-		latestVersion: "20261205-r21"
+		latestVersion: "20261206-r22"
 	},
 	{
 		id: "deploy-dash",
 		label: "部署面板",
-		latestVersion: "0.1.13"
+		latestVersion: "0.1.14"
 	},
 	{
 		id: "backend",
 		label: "后端 aios-database",
-		latestVersion: "0.1.61"
+		latestVersion: "0.1.62"
 	},
 	{
 		id: "stack",
 		label: "部署入口 stack",
-		latestVersion: "0.5.4"
+		latestVersion: "0.5.5"
 	},
 	{
 		id: "frontend",
@@ -21501,6 +21501,32 @@ var CHANGELOG_TABS = [
 	}
 ];
 var CHANGELOG_RELEASES = [
+	{
+		id: "2026-12-06-r22",
+		date: "2026-12-06",
+		headline: "工作区模块化收口与全仓代码瘦身 21.08%（aios-server 独立拆分与超大模块子模块化）",
+		tag: "20261206-0.1.62-r22",
+		sections: [
+			{
+				comp: "deploy-dash",
+				compLabel: "部署面板与代理 (deploy-dash / deploy-agent / web-vue)",
+				version: "0.1.14 (Web 0.3.6)",
+				items: ["顶栏与页脚「帮助 / 更新日志」基线与变更明细同步升级至 `20261206-0.1.62-r22`。"]
+			},
+			{
+				comp: "backend",
+				compLabel: "后端 (aios-database / gen-model)",
+				version: "0.1.62",
+				items: ["拆出独立服务 crate `aios-server`，将全部离线探针迁入 `tools/aios-probes`，并按职责拆分子模块消除超 5,000 行巨型文件。", "完成全仓 Rust 代码净削减 21.08%（-114,865 行），清理退役 legacy 与死代码并收敛规则表与测试夹具，增量检查与探针基准耗时进一步降低。"]
+			},
+			{
+				comp: "stack",
+				compLabel: "一键部署入口与打包工具 (stack.ps1 / stack.sh)",
+				version: "0.5.5",
+				items: ["`stack` 入口版本号升至 `0.5.5`，对齐 `aios-database 0.1.62` 与 `deploy-dash 0.1.14` 基线。"]
+			}
+		]
+	},
 	{
 		id: "2026-12-05-r21",
 		date: "2026-12-05",
@@ -21762,19 +21788,19 @@ function extractLiveBadges(st) {
 			comp: "deploy-dash",
 			label: "面板代理",
 			current: agentVer,
-			latest: "0.1.13"
+			latest: "0.1.14"
 		},
 		{
 			comp: "backend",
 			label: "后端",
 			current: beVer,
-			latest: "0.1.61"
+			latest: "0.1.62"
 		},
 		{
 			comp: "stack",
 			label: "stack 入口",
 			current: stackVer,
-			latest: "0.5.4"
+			latest: "0.5.5"
 		},
 		{
 			comp: "frontend",
