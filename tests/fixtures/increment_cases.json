@@ -1,7 +1,7 @@
 {
   "format": "increment-cases-v1",
-  "plan": "docs/specs/core3d-partial-update-test-cases.md",
-  "_doc": "增量更新自动化测试案例登记表（计划 §5.1）。replay: 前缀的承载在 tests/increment_replay/cases/，由 `cargo test --test increment_replay -- --include-ignored --test-threads=1` 跑（要 AIOS_REPLAY_PROJECT_ROOT 影子工程根，本机 nightly；默认不带 `--include-ignored` 仅跑 12 条自测、14 条回放用例显式 ignored）。单一事实：案例在哪一层、认哪条裁判、由哪些测试承载。tests[] 的前缀：lib:<单测函数名>（src/**）、matrix:<单测函数名>（src/**，core3d 一致性矩阵 `docs/specs/core3d-partial-update-test-cases.md` 声明的落点，解析与 lib 相同、单列前缀标记矩阵出处）、test:<tests/<name>.rs>、l3:<l3_suite 场景 id>、vendor:<vendor/shared 下相对路径>::<fn>、script:<仓内路径>、fixture:<仓内路径>、replay:<tests/increment_replay/cases/<name>.json>。status：has = 已有承载；partial = 已有一部分、stage 里的那段补其余层；todo = 待写；corpus = 要先录语料或新能力。wontfix = 撤回关单（语义被其他案例/ADR 取代），只留证据不要求落地段与承载测试。登记了的测试被删 / 改名，tests/increment_cases_registry.rs 先红。change_types[]：这条案例（连同它挂的资产）覆盖的变更类型，编号 CT-<族><n>（族 S / A / C / D / W），定义与逐类覆盖见 docs/specs/incr-gen-audit-aux/increment-change-types.md；缺省表示不按变更类型划分（流程、服务面、性能类）。assets[]：挂在案例下真正去 E3D 跑的执行资产：suite:<套件用例 id>（scripts/e3d/increment_suite/suite-manifest.json；登记表钉核对它存在、只挂一处、且与清单的 registration 一致）、inplace:<原地宏对 id>（P79–P85，清单未入库，只查形状）。U 组 = 原地宏对 P79–P85。M 组 = core3d 一致性矩阵的 lib 落点（C0–C4，层恒 L0，R 规则见 docs/specs/core3d-partial-update-conformance.md；2026-11-16 登记）。T 组 = CT 变更类型分桶的 lib 落点（编号对应 increment-change-types.md 的 CT 类；原登记为 INC-M27–M30，2026-11-17 评审指出稀释 M 组矩阵语义后改 T）。",
+  "plan": "docs/plans/2026-12-04-project-agnostic-pml-increment-test-plan.md",
+  "_doc": "增量更新自动化测试案例登记表（计划 §5.1）。replay: 前缀的承载在 tests/increment_replay/cases/，由 `cargo test --test increment_replay -- --include-ignored --test-threads=1` 跑（要 AIOS_REPLAY_PROJECT_ROOT 影子工程根，本机 nightly；默认不带 `--include-ignored` 仅跑 34 条自测、14 条回放用例显式 ignored）。单一事实：案例在哪一层、认哪条裁判、由哪些测试承载。tests[] 的前缀：lib:<单测函数名>（src/**）、matrix:<单测函数名>（src/**，core3d 一致性矩阵 `docs/specs/core3d-partial-update-test-cases.md` 声明的落点，解析与 lib 相同、单列前缀标记矩阵出处）、test:<tests/<name>.rs>、l3:<l3_suite 场景 id>、vendor:<vendor/shared 下相对路径>::<fn>、script:<仓内路径>、fixture:<仓内路径>、replay:<tests/increment_replay/cases/<name>.json>。status：has = 已有承载；partial = 已有一部分、stage 里的那段补其余层；todo = 待写；corpus = 要先录语料或新能力。wontfix = 撤回关单（语义被其他案例/ADR 取代），只留证据不要求落地段与承载测试。登记了的测试被删 / 改名，tests/increment_cases_registry.rs 先红。change_types[]：这条案例（连同它挂的资产）覆盖的变更类型，编号 CT-<族><n>（族 S / A / C / D / W），定义与逐类覆盖见 docs/specs/incr-gen-audit-aux/increment-change-types.md；缺省表示不按变更类型划分（流程、服务面、性能类）。assets[]：挂在案例下真正去 E3D 跑的执行资产：suite:<套件用例 id>（scripts/e3d/increment_suite/suite-manifest.json；登记表钉核对它存在、只挂一处、且与清单的 registration 一致）、inplace:<原地宏对 id>（P79–P85，清单未入库，只查形状）。U 组 = 原地宏对 P79–P85。M 组 = core3d 一致性矩阵的 lib 落点（C0–C4，层恒 L0，R 规则见 docs/specs/core3d-partial-update-conformance.md；2026-11-16 登记）。T 组 = CT 变更类型分桶的 lib 落点（编号对应 increment-change-types.md 的 CT 类；原登记为 INC-M27–M30，2026-11-17 评审指出稀释 M 组矩阵语义后改 T）。",
   "cases": [
     {
       "id": "INC-A01",
@@ -450,7 +450,7 @@
       "id": "INC-C05",
       "group": "C",
       "layer": "L3",
-      "title": "整条 PIPE 位移 → 刚体路按设计拒（HPOS / TPOS 变）→ regen，几何仍正确。lib 钉真 7997 上 BRAN HPOS 动→派生容器 regen、placement 派生锚永不入刚体、被消费锚回主根重算；2026-11-04 suite whole_move 对拍过",
+      "title": "整条 PIPE 位移 → 刚体路按设计拒（HPOS / TPOS 变）→ regen，几何仍正确。lib 钉 placement 派生锚永不入刚体、被消费锚回主根重算；2026-11-04 suite whole_move 对拍过",
       "oracle": [
         "O3",
         "O1"
@@ -567,15 +567,16 @@
       "id": "INC-D02",
       "group": "D",
       "layer": "L0",
-      "title": "文件身份锚：追加 + mtime 改写身份不变；原子替换身份变；超过最新会话报错（真文件，ignored）",
+      "title": "文件身份锚：追加 + mtime 改写身份不变；原子替换身份变；提交令牌往返与版本拒绝（crates/aios-e3d-record 离线单测）",
       "oracle": [
         "O3"
       ],
       "status": "has",
       "tests": [
-        "lib:library_file_identity_is_the_frozen_anchor_not_mtime",
-        "lib:file_identity_tracks_a_real_file",
-        "lib:model_file_target_digest_pins_file_identity_and_session"
+        "lib:stable_identity_accepts_append_to_the_same_file",
+        "lib:stable_identity_rejects_atomic_path_replacement",
+        "lib:source_commit_token_v1_round_trips_all_frozen_fields",
+        "lib:source_commit_token_rejects_unknown_versions"
       ],
       "adrs": [
         "ADR-089"
@@ -1228,6 +1229,7 @@
       "stage": "P2",
       "tests": [
         "lib:the_runtime_catalogue_reconcile_speaks_only_when_it_has_something_to_say",
+        "lib:health_handler_exposes_core_contract_fields",
         "replay:db8000-two-delete"
       ],
       "issues": [
@@ -1737,23 +1739,29 @@
       "id": "INC-M25",
       "group": "M",
       "layer": "L0",
-      "title": "core3d C4-1：significant 三向对账报告（R9，#[ignore] 报告；首跑少算仅 AIDTEX=有意豁免）",
+      "title": "core3d C4-1：significant 与默认交付单元对照及非显著点容器剔除（R9）",
       "oracle": [
         "O3"
       ],
-      "status": "wontfix",
-      "tests": []
+      "status": "has",
+      "tests": [
+        "matrix:core_disagrees_with_our_default_delivery_units_on_suppo_alone",
+        "matrix:every_non_significant_point_container_is_skipped_as_a_generation_root"
+      ]
     },
     {
       "id": "INC-M26",
       "group": "M",
       "layer": "L0",
-      "title": "core3d C4-2：primitive 三向对账报告（R9，#[ignore] 报告；27 条少算全为 primitive_b 口径差、生产 a∨b 已盖）",
+      "title": "core3d C4-2：primitive_a / primitive_b 位覆盖与或运算对齐（R9）",
       "oracle": [
         "O3"
       ],
-      "status": "wontfix",
-      "tests": []
+      "status": "has",
+      "tests": [
+        "matrix:is_primitive_ors_both_bits_and_keeps_them_separate",
+        "matrix:the_two_primitive_bits_are_not_redundant"
+      ]
     },
     {
       "id": "INC-T01",

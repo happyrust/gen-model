@@ -1,0 +1,17 @@
+-- 登记: D2-strtwr-move（CT-D2 / CT-A3；GitHub #330；Core3D.dll EVALAT 0x1022C679 排除 STRTWR 刚体便宜路）
+-- 语义: 仅平移楼梯塔容器 STRTWR {{RUN_PREFIX}}-T5-P4-STRTWR1（BY E 500 WRT /*），不动其下 FRMW/PANE 记录。
+-- expected_net: modified | restore 搭档: ida_gaps/strtwr_move_restore.mac | 前置: ida_gaps/setup_p4.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T5-STRTWR-MOVE-APPLY-ALIVE
+{{RUN_PREFIX}}-T5-P4-STRTWR1
+Q REF
+Q NAME
+Q TYPE
+Q POS WRT /*
+BY E 500 WRT /*
+Q POS WRT /*
+{{RUN_PREFIX}}-T5-P4-STRTWR1-P1
+Q POS WRT /*
+SAVEWORK 'AIOS suite T5 ida_gaps/strtwr_move apply: STRTWR1 BY E 500'
+$P PORTABLE-CASE-T5-STRTWR-MOVE-APPLY-DONE
+ALPHA LOG END

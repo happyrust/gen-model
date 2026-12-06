@@ -1,0 +1,27 @@
+-- 登记: D3-cmpf-xy-move（CT-D3 / CT-A3；真实 <portable-specimen> 下沿墙面水平移动 CMPF，验证 SBFI 与宿主 GWALL 布尔开孔级联）
+-- 语义: 不动宿主 GWALL 与孙级 SBFI 属性，仅沿墙面方向平移中间节点 {{RUN_PREFIX}}-T5-CMPF-C1（BY E 285 S 94 WRT /*）；
+--   检验墙面开孔组合件 CMPF 水平位移动作向子件 SBFI 与宿主 GWALL 负实体开孔的双向级联。
+-- expected_net: modified | restore 搭档: ida_gaps/cmpf_xy_move_restore.mac | 前置: ida_gaps/setup_p2.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T5-CMPF-XY-MOVE-APPLY-ALIVE
+{{RUN_PREFIX}}-T5-CMPF-GW1
+Q REF
+Q NAME
+{{RUN_PREFIX}}-T5-CMPF-C1
+Q REF
+Q NAME
+Q POS
+Q POS WRT /*
+{{RUN_PREFIX}}-T5-CMPF-C1-SB1
+Q REF
+Q NAME
+Q POS WRT /*
+{{RUN_PREFIX}}-T5-CMPF-C1
+BY E 285 S 94 WRT /*
+Q POS
+Q POS WRT /*
+{{RUN_PREFIX}}-T5-CMPF-C1-SB1
+Q POS WRT /*
+SAVEWORK 'AIOS suite T5 ida_gaps/cmpf_xy_move apply: CMPF-C1 BY E 285 S 94 WRT /*'
+$P PORTABLE-CASE-T5-CMPF-XY-MOVE-APPLY-DONE
+ALPHA LOG END

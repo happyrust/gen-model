@@ -1,0 +1,10 @@
+-- restore 搭档: ida_gaps/polyhe_move_apply.mac | 还原 POLYHE1 至局部原点 E 0 N 0 U 0
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T5-POLYHE-MOVE-RESTORE-ALIVE
+{{RUN_PREFIX}}-T5-POLYHE1
+POS E 0 N 0 U 0
+Q POS
+Q POS WRT /*
+SAVEWORK 'AIOS suite T5 ida_gaps/polyhe_move restore: POLYHE1 POS E 0 N 0 U 0'
+$P PORTABLE-CASE-T5-POLYHE-MOVE-RESTORE-DONE
+ALPHA LOG END

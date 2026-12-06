@@ -1,0 +1,23 @@
+-- 登记: G01 | 语义: 一次保存删掉 SIB-STRU 下的 SIB-FA、SIB-FB（连同各自的 PANE），STRU 留着；两条删除清理都解到 STRU 这个生成根 | expected_net: cancelled（空 STRU 留给 room/sibling_frmw_teardown.mac） | restore 搭档: 本文件是 room/sibling_frmw_apply.mac 的 restore
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-ROOM-SIBLING-FRMW-RESTORE-ALIVE
+VAR !a COLLECT ALL FRMW WITH (NAME EQ '{{RUN_PREFIX}}-SIB-FA')
+DO !x VALUES !a
+  !!CE = !x.dbref()
+  Q REF
+  Q MEMB
+  DELETE FRMW
+ENDDO
+VAR !b COLLECT ALL FRMW WITH (NAME EQ '{{RUN_PREFIX}}-SIB-FB')
+DO !x VALUES !b
+  !!CE = !x.dbref()
+  Q REF
+  Q MEMB
+  DELETE FRMW
+ENDDO
+{{RUN_PREFIX}}-SIB-STRU
+Q REF
+Q MEMB
+SAVEWORK 'AIOS suite room/sibling_frmw restore: both FRMWs deleted in one save, STRU kept'
+$P PORTABLE-CASE-ROOM-SIBLING-FRMW-RESTORE-DONE
+ALPHA LOG END

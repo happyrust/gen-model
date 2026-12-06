@@ -1,4 +1,4 @@
-#requires -Version 7
+﻿#requires -Version 7
 <#
 .SYNOPSIS
     从跑宏入口一批的 result.json 生成一份回放用例的骨架：起点会话、每一步推到哪个会话、名字 → refno、
@@ -39,7 +39,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $suiteDir = $PSScriptRoot
 $repo = (Resolve-Path -LiteralPath (Join-Path $suiteDir '..\..\..')).Path
-if (-not $LocalConfig) { $LocalConfig = Join-Path $repo 'output\increment-suite\local.json' }
+. (Join-Path $suiteDir 'SuitePortable.ps1')
+$LocalConfig = Resolve-SuiteLocalConfigPath -LocalConfig $LocalConfig -RepoRoot $repo
 $cfg = Get-Content -LiteralPath $LocalConfig -Raw -Encoding UTF8 | ConvertFrom-Json
 $Units = @($Units | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 $Registry = @($Registry | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
@@ -52,15 +53,52 @@ if ($result['verdict'] -ne 'pass') { throw "这一批不是全过的（verdict=$
 $finalPath = if ([IO.Path]::IsPathRooted($Final)) { $Final } else { Join-Path $repo $Final }
 if (-not (Test-Path -LiteralPath $finalPath)) { throw "终稿不在：$finalPath" }
 $copyName = [string]$result['copy']
-$copyCfg = $cfg.copies.PSObject.Properties[$copyName].Value
+$targetMode = if ($result.ContainsKey('target_mode') -and $result['target_mode']) { [string]$result['target_mode'] } else { 'copy' }
 $steps = @($result['steps'])
-$firstWrite = $steps | Where-Object { $_['kind'] -eq 'write' } | Select-Object -First 1
+$isPortableMode = ($targetMode -in @('host', 'dedicated'))
+$nonTeardownWrites = @($steps | Where-Object { $_['kind'] -eq 'write' -and (-not $_.ContainsKey('phase') -or $_['phase'] -notin @('init', 'teardown')) })
+$excludeTeardown = $isPortableMode -or ($nonTeardownWrites.Count -gt 0)
+$firstWrite = if ($nonTeardownWrites.Count) { $nonTeardownWrites[0] } else { $steps | Where-Object { $_['kind'] -eq 'write' } | Select-Object -First 1 }
 if (-not $firstWrite) { throw '这一批里没有写步' }
 $db = if ($Dbnum) { "$Dbnum" } else { [string]@($firstWrite['dbs'])[0] }
-$dbFileRel = [string]$copyCfg.dbs.PSObject.Properties[$db].Value
-$marker = Get-Content -LiteralPath (Join-Path ([string]$copyCfg.root) '.private-copy.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-$dbFile = ('{0}/{1}' -f $marker.project_name, $dbFileRel) -replace '\\', '/'
-$start = [int]$firstWrite['sesno_before'][$db]
+if ($isPortableMode) {
+    $tCfg = $cfg.targets.PSObject.Properties[$copyName].Value
+    $projName = [string]$tCfg.project_name
+    $projCode = [string]$tCfg.project_code
+    $projDirNorm = (Join-Path ([string]$tCfg.root).TrimEnd('\') $projName).TrimEnd('\') + '\'
+    if ($tCfg.PSObject.Properties['dbs'] -and $tCfg.dbs -and $tCfg.dbs.PSObject.Properties[$db]) {
+        $dbFileRel = [string]$tCfg.dbs.PSObject.Properties[$db].Value
+        if ([IO.Path]::IsPathRooted($dbFileRel)) {
+            if ($dbFileRel.StartsWith($projDirNorm, [StringComparison]::OrdinalIgnoreCase)) {
+                $dbFile = ('{0}/{1}' -f $projName, $dbFileRel.Substring($projDirNorm.Length)) -replace '\\', '/'
+            }
+            else {
+                $dbFile = $dbFileRel -replace '\\', '/'
+            }
+        }
+        else {
+            $dbFile = ('{0}/{1}' -f $projName, $dbFileRel) -replace '\\', '/'
+        }
+    }
+    else {
+        $dbFile = ('{0}/{1}000/{1}{2}_0001' -f $projName, $projCode.ToLowerInvariant(), $db)
+    }
+}
+else {
+    $copyCfg = $cfg.copies.PSObject.Properties[$copyName].Value
+    $dbFileRel = [string]$copyCfg.dbs.PSObject.Properties[$db].Value
+    $marker = Get-Content -LiteralPath (Join-Path ([string]$copyCfg.root) '.private-copy.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $dbFile = ('{0}/{1}' -f $marker.project_name, $dbFileRel) -replace '\\', '/'
+}
+$initStepsWithSesno = @($steps | Where-Object { $_.ContainsKey('phase') -and $_['phase'] -eq 'init' -and $_['sesno_after'] -and $null -ne $_['sesno_after'][$db] })
+if ($excludeTeardown -and $initStepsWithSesno.Count) {
+    $lastInit = $initStepsWithSesno[$initStepsWithSesno.Count - 1]
+    $start = [int]$lastInit['sesno_after'][$db]
+}
+else {
+    if ($null -eq $firstWrite['sesno_before'][$db]) { throw "第一步缺少库 $db 的 sesno_before" }
+    $start = [int]$firstWrite['sesno_before'][$db]
+}
 
 $truthDir = Join-Path $repo "output\increment-suite\truth\$Name"
 $refs = [ordered]@{}
@@ -71,6 +109,8 @@ foreach ($s in $steps) {
         $v = [string]$s['refs'][$k]
         if (-not $refs.Contains($k)) { $refs[$k] = $v } elseif (@($refs[$k] -split ' → ')[-1] -ne $v) { $refs[$k] = "$($refs[$k]) → $v" }
     }
+    $stepPhase = if ($s.ContainsKey('phase') -and $s['phase']) { [string]$s['phase'] } else { '' }
+    if ($excludeTeardown -and $stepPhase -eq 'teardown') { continue }
     $before = [int]$s['sesno_before'][$db]; $after = [int]$s['sesno_after'][$db]
     $compare = $null
     if ($s['kind'] -eq 'export' -and $s['snapshot']) {
@@ -83,7 +123,7 @@ foreach ($s in $steps) {
         Copy-Item -LiteralPath ([string]$s['rvm']) -Destination (Join-Path $truthDir $rvmLeaf) -Force
         $compare = [ordered]@{ snapshot = "output/increment-suite/truth/$Name/$leaf"; rvm = "output/increment-suite/truth/$Name/$rvmLeaf" }
     }
-    if ($after -le $start) { if ($compare) { $initCompare = $compare }; continue }   # 起点之前（含正好停在起点上的导出）
+    if (($excludeTeardown -and $stepPhase -eq 'init') -or $after -le $start) { if ($compare) { $initCompare = $compare }; continue }   # init 或起点之前（含基线导出）
     $spec = [string]$s['spec']
     if ($s['kind'] -eq 'write') {
         if ($after -eq $before + 2) {

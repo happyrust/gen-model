@@ -1,0 +1,31 @@
+-- 登记: G01 | 语义: EQ-RM 下建两个 SUBE（SUBE-A、SUBE-B），各带一个 60 立方的 BOX，都在 R201-P2 墙板内 | expected_net: added | restore 搭档: room/sibling_sube_restore.mac
+--
+-- 为什么：EQ-RM 是交付单元（EQUI），SUBE 不是生成根。restore 一次保存删掉两个 SUBE，不排删除清理，
+--   走 EQ-RM 整根重生成：刷盘时按单元退掉两个 BOX 的几何行和房间边。同一个生成根下两条删除清理
+--   的那条路见 G06（room/sibling_frmw_*.mac）。
+-- 坐标：EQ-RM 在 E 8703 N 10861 U 6580，R201-P2 是 [8585.30, 10750.42, 6430.00, 8821.75, 10973.30, 6730.00]。
+--   SUBE 相对 EQ-RM 东西各偏 50，BOX 的世界范围 E 8623..8683 / 8723..8783、N 10831..10891、U 6550..6610，
+--   八个顶点都在 P2 内。
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-ROOM-SIBLING-SUBE-APPLY-ALIVE
+{{RUN_PREFIX}}-EQ-RM
+Q REF
+Q POS WRT /*
+NEW SUBEQUIPMENT {{RUN_PREFIX}}-RM-SUBE-A
+POS E -50 N 0 U 0
+Q REF
+NEW BOX XLEN 60 YLEN 60 ZLEN 60
+NAME {{RUN_PREFIX}}-RM-SBOX-A
+Q REF
+Q POS WRT /*
+{{RUN_PREFIX}}-EQ-RM
+NEW SUBEQUIPMENT {{RUN_PREFIX}}-RM-SUBE-B
+POS E 50 N 0 U 0
+Q REF
+NEW BOX XLEN 60 YLEN 60 ZLEN 60
+NAME {{RUN_PREFIX}}-RM-SBOX-B
+Q REF
+Q POS WRT /*
+SAVEWORK 'AIOS suite room/sibling_sube apply: two SUBEs with a box each under EQ-RM'
+$P PORTABLE-CASE-ROOM-SIBLING-SUBE-APPLY-DONE
+ALPHA LOG END

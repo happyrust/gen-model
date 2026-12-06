@@ -1,9 +1,10 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$RunId = '',
     [string]$Output = '',
     [string]$Manifest = '',
-    [string]$ProjectDir = 'D:\AVEVA\Projects\E3D3.1\AvevaMarineSample',
+    [string]$ProjectDir = '',
+    [string]$ForbiddenSource = 'D:\AVEVA\Projects\E3D3.1',
     [string]$E3dInstallDir = 'D:\work\plant-code\old\e3d31-runtime',
     [string]$L3Exe = 'D:\Rust\target\debug\l3_suite.exe',
     [string]$RvmVerifyExe = 'D:\Rust\target\debug\rvm_verify.exe',
@@ -14,6 +15,11 @@ param(
 $ErrorActionPreference = 'Stop'
 $suiteDir = $PSScriptRoot
 $repo = (Resolve-Path (Join-Path $suiteDir '..\..\..')).Path
+. (Join-Path $repo 'scripts\e3d\LinkageE3dCommon.ps1')
+if ($ExecuteReady) {
+    $ProjectDir = Assert-IsolatedProjectDir -ProjectDir $ProjectDir -ForbiddenSource $ForbiddenSource -ScriptName 'Prepare-AmsIncrementRvmAssets.ps1'
+    Write-Warning 'Prepare-AmsIncrementRvmAssets.ps1 (-ExecuteReady) 已弃用；请改用 scripts/e3d/increment_suite/Run-PortableIncrement.ps1 -Target <name>。'
+}
 if (-not $RunId) { $RunId = Get-Date -Format 'yyyyMMdd-HHmmss' }
 if ($RunId -notmatch '^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$') { throw "RunId 格式非法：$RunId" }
 if (-not $Manifest) { $Manifest = Join-Path $suiteDir 'ams-inplace-manifest.json' }
@@ -33,8 +39,9 @@ foreach ($spec in @($manifestObject.cases)) {
     try {
         $mode = if ($ExecuteReady -and [string]$spec.status -eq 'ready') { 'run' } else { 'plan' }
         $args = @('-NoProfile', '-File', $exporter, '-Mode', $mode, '-Case', ([string]$spec.id),
-            '-RunId', $RunId, '-Output', $caseOutput, '-ProjectDir', $ProjectDir,
+            '-RunId', $RunId, '-Output', $caseOutput, '-ForbiddenSource', $ForbiddenSource,
             '-E3dInstallDir', $E3dInstallDir, '-L3Exe', $L3Exe, '-RvmVerifyExe', $RvmVerifyExe)
+        if ($ProjectDir) { $args += @('-ProjectDir', $ProjectDir) }
         if ($AllowExistingE3dSession) { $args += '-AllowExistingE3dSession' }
         & pwsh @args 2>&1 | ForEach-Object { Write-Host $_ }
         if ($LASTEXITCODE -ne 0) { throw "case exporter exit=$LASTEXITCODE" }

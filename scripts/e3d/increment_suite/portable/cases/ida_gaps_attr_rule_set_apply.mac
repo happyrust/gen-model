@@ -1,0 +1,18 @@
+-- 登记: A12-attr-rule-set（CT-A12；core.dll rulesChangedBetween 0x594CB70 / ATT_RATS / ATT_RATM / ATT_RREF）
+-- 语义: 给 BOX {{RUN_PREFIX}}-T5-BOX-RULE 的 XLEN 挂一条等值规则 RULE SET XLEN (2000)（值仍为 2000、几何不变），
+--   实测规则变更在 Dabacon 记录里落为具名属性还是 opaque，以及后端是否误重算或保守重算。
+-- expected_net: modified | restore 搭档: ida_gaps/attr_rule_set_restore.mac | 前置: ida_gaps/setup.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T5-ATTR-RULE-SET-APPLY-ALIVE
+{{RUN_PREFIX}}-T5-BOX-RULE
+Q REF
+Q NAME
+Q TYPE
+Q XLEN
+Q RULE XLEN
+RULE SET XLEN (2000)
+Q XLEN
+Q RULE XLEN
+SAVEWORK 'AIOS suite T5 ida_gaps/attr_rule_set apply: RULE SET XLEN (2000) on BOX-RULE'
+$P PORTABLE-CASE-T5-ATTR-RULE-SET-APPLY-DONE
+ALPHA LOG END

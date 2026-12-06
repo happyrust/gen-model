@@ -1,0 +1,125 @@
+ONERROR CONTINUE
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-PROBE-SUPP-ALIVE
+!ptSpecCount = 0
+!ptAnciSpre = ''
+!ptAnciSpre2 = ''
+!ptAnciFb = ''
+!ptAnciFb2 = ''
+!ptPlatSpre = ''
+!ptDiagGtyps = ''
+!ptGtypArr = ARRAY()
+!ptSpecs = ARRAY()
+VAR !ptSpecs COLLECT ALL SPEC
+HANDLE ANY
+  !ptSpecs = ARRAY()
+ENDHANDLE
+IF (!ptSpecs.SET()) THEN
+  !ptSpecCount = !ptSpecs.SIZE()
+ENDIF
+DO !ptS VALUES !ptSpecs
+  !ptSRef = !ptS.dbref()
+  HANDLE ANY
+    SKIP
+  ENDHANDLE
+  !ptSpName = ''
+  !ptSpName = !ptSRef.NAME
+  HANDLE ANY
+    !ptSpName = ''
+  ENDHANDLE
+  IF (NOT MATCHWILD(!ptSpName, '/*')) THEN
+    SKIP
+  ENDIF
+  IF (MATCHWILD(!ptSpName, '/*LIMBO*') OR MATCHWILD(!ptSpName, '* *') OR MATCHWILD(!ptSpName, '*(*') OR MATCHWILD(!ptSpName, '*)*') OR MATCHWILD(!ptSpName, '*,*') OR MATCHWILD(!ptSpName, '*;*') OR MATCHWILD(!ptSpName, '*$$*') OR MATCHWILD(!ptSpName, '*"*') OR MATCHWILD(!ptSpName, |*'*|)) THEN
+    SKIP
+  ENDIF
+  !ptPurp = ''
+  !ptPurp = !ptSRef.PURP
+  HANDLE ANY
+    !ptPurp = ''
+  ENDHANDLE
+  IF (!ptPurp EQ 'PIPE' OR !ptPurp EQ 'NOZZ' OR !ptPurp EQ 'INSU' OR !ptPurp EQ 'TRAC' OR !ptPurp EQ 'HVAC' OR !ptPurp EQ 'CABL' OR !ptPurp EQ 'CWAY') THEN
+    SKIP
+  ENDIF
+  !ptIsSuppPurp = (!ptPurp EQ 'SUPP' OR !ptPurp EQ 'ANCI' OR !ptPurp EQ 'HANG' OR !ptPurp EQ 'HGR' OR !ptPurp EQ 'MDS' OR !ptPurp EQ 'PSUP')
+  !ptSpcos = ARRAY()
+  VAR !ptSpcos COLLECT ALL SPCO FOR $!ptSRef
+  HANDLE ANY
+    !ptSpcos = ARRAY()
+  ENDHANDLE
+  DO !ptC VALUES !ptSpcos
+    !ptCRef = !ptC.dbref()
+    HANDLE ANY
+      SKIP
+    ENDHANDLE
+    !ptCName = ''
+    !ptCName = !ptCRef.NAME
+    HANDLE ANY
+      !ptCName = ''
+    ENDHANDLE
+    IF (NOT MATCHWILD(!ptCName, '/*')) THEN
+      SKIP
+    ENDIF
+    IF (MATCHWILD(!ptCName, '/*LIMBO*') OR MATCHWILD(!ptCName, '* *') OR MATCHWILD(!ptCName, '*(*') OR MATCHWILD(!ptCName, '*)*') OR MATCHWILD(!ptCName, '*,*') OR MATCHWILD(!ptCName, '*;*') OR MATCHWILD(!ptCName, '*$$*') OR MATCHWILD(!ptCName, '*"*') OR MATCHWILD(!ptCName, |*'*|)) THEN
+      SKIP
+    ENDIF
+    !ptGtyp = ''
+    !ptGtyp = !ptCRef.CATREF.GTYPE
+    HANDLE ANY
+      !ptGtyp = ''
+    ENDHANDLE
+    IF (!ptGtyp NEQ '' AND !ptGtypArr.SIZE() LT 30 AND NOT !ptGtypArr.FIND(!ptGtyp).SET()) THEN
+      !ptGtypArr.APPEND(!ptGtyp)
+    ENDIF
+    !ptIsAnciPri = (!ptGtyp EQ 'ANCI' OR !ptGtyp EQ 'SUPP' OR !ptGtyp EQ 'HGR' OR !ptGtyp EQ 'TRUN' OR (!ptIsSuppPurp AND !ptGtyp NEQ 'PLAT' AND !ptGtyp NEQ 'ATTA'))
+    !ptIsAnciAtta = (!ptGtyp EQ 'ATTA')
+    !ptIsPlatGtyp = (!ptGtyp EQ 'PLAT' OR !ptGtyp EQ 'TRUN')
+    IF (!ptIsAnciPri) THEN
+      IF (!ptAnciSpre EQ '') THEN
+        !ptAnciSpre = !ptCName
+      ELSEIF (!ptAnciSpre2 EQ '' AND !ptCName NEQ !ptAnciSpre) THEN
+        !ptAnciSpre2 = !ptCName
+      ENDIF
+    ELSEIF (!ptIsAnciAtta) THEN
+      IF (!ptAnciFb EQ '') THEN
+        !ptAnciFb = !ptCName
+      ELSEIF (!ptAnciFb2 EQ '' AND !ptCName NEQ !ptAnciFb) THEN
+        !ptAnciFb2 = !ptCName
+      ENDIF
+    ENDIF
+    IF (!ptIsPlatGtyp AND !ptPlatSpre EQ '') THEN
+      !ptPlatSpre = !ptCName
+    ENDIF
+    IF (!ptAnciSpre NEQ '' AND !ptAnciSpre2 NEQ '' AND !ptPlatSpre NEQ '') THEN
+      BREAK
+    ENDIF
+  ENDDO
+  IF (!ptAnciSpre NEQ '' AND !ptAnciSpre2 NEQ '' AND !ptPlatSpre NEQ '') THEN
+    BREAK
+  ENDIF
+ENDDO
+IF (!ptAnciSpre EQ '' AND !ptAnciFb NEQ '') THEN
+  !ptAnciSpre = !ptAnciFb
+  !ptAnciSpre2 = !ptAnciFb2
+ENDIF
+!ptFirst = TRUE
+DO !ptG VALUES !ptGtypArr
+  IF (!ptFirst) THEN
+    !ptDiagGtyps = !ptG
+    !ptFirst = FALSE
+  ELSE
+    !ptDiagGtyps = !ptDiagGtyps + ',' + !ptG
+  ENDIF
+ENDDO
+!ptSuppFound = 0
+IF (!ptAnciSpre NEQ '' OR !ptPlatSpre NEQ '') THEN
+  !ptSuppFound = 1
+ENDIF
+$P PORTABLE-PROBE-SUPP SPEC_COUNT=$!ptSpecCount
+$P PORTABLE-PROBE-SUPP DIAG_GTYPS=$!ptDiagGtyps
+$P PORTABLE-PROBE-SUPP CATA_SUPP_ANCI_SPRE=$!ptAnciSpre
+$P PORTABLE-PROBE-SUPP CATA_SUPP_ANCI_SPRE_2=$!ptAnciSpre2
+$P PORTABLE-PROBE-SUPP CATA_SUPP_PLAT_SPRE=$!ptPlatSpre
+$P PORTABLE-PROBE-SUPP CATA_SUPP_FOUND=$!ptSuppFound
+$P PORTABLE-PROBE-SUPP-DONE
+ALPHA LOG END

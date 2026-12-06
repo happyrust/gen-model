@@ -1,0 +1,38 @@
+-- 登记: D2-pohe-vertex-move（CT-D2 / CT-A4 / CT-D4；GitHub #330）
+-- 语义: 只移动 POHE1 顶面（Z=600）上的 POIN 顶点 BY U 300（不改 POHE 自身属性），验证多面体顶点级联重算宿主 POHE 网格（z_max +300 mm）。
+-- expected_net: modified | restore 搭档: ida_gaps/pohe_vertex_restore.mac | 前置: ida_gaps/setup_p2.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T5-POHE-VERTEX-APPLY-ALIVE
+{{RUN_PREFIX}}-T5-POHE1-F2-P1
+Q REF
+Q POS
+BY U 300
+Q POS
+{{RUN_PREFIX}}-T5-POHE1-F2-P2
+BY U 300
+{{RUN_PREFIX}}-T5-POHE1-F2-P3
+BY U 300
+{{RUN_PREFIX}}-T5-POHE1-F2-P4
+BY U 300
+{{RUN_PREFIX}}-T5-POHE1-F3-P3
+BY U 300
+{{RUN_PREFIX}}-T5-POHE1-F3-P4
+BY U 300
+{{RUN_PREFIX}}-T5-POHE1-F4-P3
+BY U 300
+{{RUN_PREFIX}}-T5-POHE1-F4-P4
+BY U 300
+{{RUN_PREFIX}}-T5-POHE1-F5-P3
+BY U 300
+{{RUN_PREFIX}}-T5-POHE1-F5-P4
+BY U 300
+{{RUN_PREFIX}}-T5-POHE1-F6-P3
+BY U 300
+{{RUN_PREFIX}}-T5-POHE1-F6-P4
+BY U 300
+{{RUN_PREFIX}}-T5-POHE1-F2-P1
+Q POS
+Q POS WRT /*
+SAVEWORK 'AIOS suite T5 ida_gaps/pohe_vertex apply: POHE1 top vertices U 600 -> 900'
+$P PORTABLE-CASE-T5-POHE-VERTEX-APPLY-DONE
+ALPHA LOG END

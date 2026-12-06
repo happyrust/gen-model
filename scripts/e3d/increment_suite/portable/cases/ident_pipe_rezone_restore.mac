@@ -1,0 +1,34 @@
+-- 登记: A02（变更类型 CT-S5、CT-D10、CT-S6；按名称案例 F-01 的改挂版） | 语义: 把管线 PIPE 整个挪回区域 Z，并放回成员表里原来的位置（EQ-CP 后面）
+-- expected_net: modified | apply 搭档: ident/pipe_rezone_apply.mac
+-- 预期 gen-model（按 refno）: 同 apply——支管 BRAN-R 重建一次（回到原来的世界坐标）；Z、Z2 里别的设备不动。
+-- INCLUDE 把 PIPE 插在 Z 的成员表第 1 位，再用 REORDER 挪回 EQ-CP 后面（两句都是实测过的写法）。
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T3-PIPE-REZONE-RESTORE-ALIVE
+{{RUN_PREFIX}}-T3-BRAN-R
+Q REF
+Q NAME
+Q HPOS
+Q HPOS WRT /*
+{{RUN_PREFIX}}-T3-EQ-Z2
+Q REF
+Q NAME
+{{RUN_PREFIX}}-T3-PIPE
+Q REF
+Q NAME
+Q OWNER
+{{RUN_PREFIX}}-T3-Z
+Q REF
+Q NAME
+INCLUDE {{RUN_PREFIX}}-T3-PIPE
+REORDER {{RUN_PREFIX}}-T3-PIPE AFTER {{RUN_PREFIX}}-T3-EQ-CP
+Q MEMB
+{{RUN_PREFIX}}-T3-PIPE
+Q OWNER
+{{RUN_PREFIX}}-T3-BRAN-R
+Q HPOS
+Q HPOS WRT /*
+{{RUN_PREFIX}}-T3-Z2
+Q MEMB
+SAVEWORK 'AIOS suite T3 ident/pipe_rezone restore: PIPE moved back to ZONE Z after EQ-CP'
+$P PORTABLE-CASE-T3-PIPE-REZONE-RESTORE-DONE
+ALPHA LOG END

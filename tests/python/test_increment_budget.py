@@ -217,6 +217,36 @@ class CheckTests(unittest.TestCase):
         self.assertIn("预算门：ok 2 / warn 0 / fail 0 / 只记 1", out.getvalue())
         self.assertIn("FAIL [t] plan_ms: 没有样本", out.getvalue())
 
+    def test_listener_samples_do_not_clobber_rollback_revisited_sesno(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td)
+            logs_dir = run_dir / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            (run_dir / "steps.jsonl").write_text(
+                "\n".join([
+                    json.dumps({"seq": 1, "dbnum": 8000, "applied_sesno": 730, "applied_at": "2026-12-06T10:00:00+08:00"}),
+                    json.dumps({"seq": 2, "dbnum": 8000, "applied_sesno": 730, "applied_at": "2026-12-06T10:01:00+08:00"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            (logs_dir / "task-history-2026-12-06.jsonl").write_text(
+                "\n".join([
+                    json.dumps({
+                        "kind": "data_batch", "state": "succeeded", "dbnum": 8000,
+                        "start_sesno": 729, "end_sesno": 730, "task_id": "t1",
+                        "created_at": "2026-12-06T10:00:02+08:00",
+                    }),
+                    json.dumps({
+                        "kind": "data_batch", "state": "succeeded", "dbnum": 8000,
+                        "start_sesno": 729, "end_sesno": 730, "task_id": "t2",
+                        "created_at": "2026-12-06T10:01:03+08:00",
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            samples = MODULE.collect_listener_samples(run_dir, {8000})
+            self.assertEqual([s["value_ms"] for s in samples], [2000.0, 3000.0])
+
 
 class ServiceLogShapeTests(unittest.TestCase):
     """预算脚本的正则吃的是服务自己打的这几行；源码里的格式串一改，这里先红，提醒同时改 scripts/increment_budget.py。"""

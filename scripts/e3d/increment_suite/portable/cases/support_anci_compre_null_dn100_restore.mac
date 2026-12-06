@@ -1,0 +1,15 @@
+-- 登记: gen-model #132 一族 | 语义: support/anci_compre_null_dn100_apply.mac 的还原——<portable-specimen> 的 COMPRE 写回 <portable-specimen>（绝对值）。
+-- expected_net: modified | apply 搭档: support/anci_compre_null_dn100_apply.mac
+--
+-- 工程: APS（AvevaPlantSample，MDB /ALL）。只在私有副本上跑。
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-SUPPORT-ANCI-COMPRE-NULL-DN100-RESTORE-ALIVE
+{{RUN_PREFIX}}-W3-SUPP-S3-A1
+Q REF
+Q NAME
+Q COMPRE
+COMPRE {{RUN_PREFIX}}-W3-SUPP-B2
+Q COMPRE
+SAVEWORK 'AIOS suite support/anci_compre_null_dn100 restore: {{RUN_PREFIX}}-W3-SUPP-S3-A1 COMPRE -> {{RUN_PREFIX}}-W3-SUPP-B2'
+$P PORTABLE-CASE-SUPPORT-ANCI-COMPRE-NULL-DN100-RESTORE-DONE
+ALPHA LOG END

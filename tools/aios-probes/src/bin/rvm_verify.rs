@@ -79,8 +79,8 @@ enum Command {
         db: String,
         #[arg(long, default_value = "root")]
         user: String,
-        #[arg(long, default_value = "root")]
-        password: String,
+        #[arg(long)]
+        password: Option<String>,
         /// world 平移容差（mm）
         #[arg(long, default_value_t = 1.0)]
         tol_translation_mm: f64,
@@ -151,13 +151,16 @@ async fn main() -> Result<()> {
                     default_report_path(loaded.meta.root_name.as_deref())
                 }
             };
+            let resolved_password = password
+                .or_else(|| std::env::var("RVM_VERIFY_PASSWORD").ok())
+                .unwrap_or_else(|| "root".to_string());
             let options = CompareOptions {
                 snapshot_path: snapshot,
                 url,
                 ns,
                 db,
                 user,
-                password,
+                password: resolved_password,
                 tol_translation_mm,
                 tol_aabb_mm,
                 rvm_path: rvm,

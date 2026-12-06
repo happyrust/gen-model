@@ -1,0 +1,16 @@
+-- 登记: D3-cmpf-sbfi-desp（CT-D3 / CT-A4；只改 SBFI 设计参数 DESP 级联宿主 GWALL 开孔布尔）
+-- 语义: 不动宿主 GWALL 与中间父级 CMPF，仅修改 {{RUN_PREFIX}}-T5-CMPF-C1-SB1 的 DESP（孔高 124->300、孔宽 1000->1400）；
+--   验证跨两层（SBFI -> CMPF -> GWALL）负实体取刀重算。
+-- expected_net: modified | restore 搭档: ida_gaps/cmpf_sbfi_desp_restore.mac | 前置: ida_gaps/setup_p2.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T5-CMPF-SBFI-DESP-APPLY-ALIVE
+{{RUN_PREFIX}}-T5-CMPF-C1-SB1
+Q REF
+Q NAME
+Q SPRE
+Q DESP
+DESP 100 300 80 1400 2 40 40 2220 0 0
+Q DESP
+SAVEWORK 'AIOS suite T5 ida_gaps/cmpf_sbfi_desp apply: SBFI DESP height 124->300 width 1000->1400'
+$P PORTABLE-CASE-T5-CMPF-SBFI-DESP-APPLY-DONE
+ALPHA LOG END

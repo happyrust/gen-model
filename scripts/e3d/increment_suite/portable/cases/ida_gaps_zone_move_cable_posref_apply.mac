@@ -1,0 +1,32 @@
+-- 登记: D10-zone-move-cable-posref（CT-D10 / CT-D6 / CT-A6 / CT-A3；GitHub #329 容器移位双级联实证）
+-- 语义: 只平移源容器 ZONE {{RUN_PREFIX}}-T5-P3-Z-SRC（BY E 500 WRT /*），不动其下 EQUI/ELCONN/CWBRAN/POINTR 记录，也不动 Z-DST；
+--   单窗同时验证 #329 两条容器移位漏级联路径：① ZONE->EQUI->ELCONN 被跨区 CABLE.STAREF 引用；② ZONE->CWAY->CWBRAN->RPATH->POINTR 被跨区 RNODE.POSREF 引用。
+-- expected_net: modified | restore 搭档: ida_gaps/zone_move_cable_posref_restore.mac | 前置: ida_gaps/setup_p3.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T5-ZONE-CABLE-POSREF-APPLY-ALIVE
+{{RUN_PREFIX}}-T5-P3-Z-SRC
+Q REF
+Q NAME
+Q POS WRT /*
+{{RUN_PREFIX}}-T5-P3-EC-SRC
+Q POS WRT /*
+{{RUN_PREFIX}}-T5-P3-PR-SRC1
+Q POS WRT /*
+{{RUN_PREFIX}}-T5-P3-CBL1
+Q REF
+Q NAME
+Q STAREF
+{{RUN_PREFIX}}-T5-P3-RN-DST1
+Q REF
+Q NAME
+Q POSREF
+{{RUN_PREFIX}}-T5-P3-Z-SRC
+BY E 500 WRT /*
+Q POS WRT /*
+{{RUN_PREFIX}}-T5-P3-EC-SRC
+Q POS WRT /*
+{{RUN_PREFIX}}-T5-P3-PR-SRC1
+Q POS WRT /*
+SAVEWORK 'AIOS suite T5 ida_gaps/zone_move_cable_posref apply: ZONE Z-SRC BY E 500'
+$P PORTABLE-CASE-T5-ZONE-CABLE-POSREF-APPLY-DONE
+ALPHA LOG END

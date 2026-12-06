@@ -166,6 +166,9 @@ pub struct Step {
     /// INC-E02：等 `/health.catalogue_reconcile.catalogue_cascade.stamp_only` 出现这些库号，然后核
     #[serde(default)]
     pub expect_catalogue_stamp_only: Vec<u32>,
+    /// 配合 `expect_catalogue_stamp_only`：断言各目录库盖上的 `session` 严格大于预置旧会话号。
+    #[serde(default)]
+    pub expect_catalogue_stamp_gt: BTreeMap<u32, u64>,
     #[serde(default)]
     pub fail_roots: Vec<String>,
     #[serde(default)]
@@ -359,12 +362,15 @@ pub struct RoomChange {
 }
 
 /// 库上 `room_relate` 边的期望（INC-G02 的 O2 半边）。只比房间号：`present` 必须都在、`absent` 必须都不在；
+/// 设 `exact: true` 时还要求实际房间集合恰好等于 `present`（多余残留房号也失败）。
 #[derive(Debug, Deserialize, Serialize)]
 pub struct RoomEdgeExpect {
     #[serde(default)]
     pub present: Vec<String>,
     #[serde(default)]
     pub absent: Vec<String>,
+    #[serde(default)]
+    pub exact: bool,
 }
 
 pub fn companion_of<'a>(case: &'a Case, dbnum: u32) -> &'a Companion {
@@ -404,14 +410,22 @@ pub fn watch_list(case: &Case) -> Vec<u32> {
 /// `expect_in_sync` 只点主库或 DESI 伙伴库；`companion_tasks` 点监听范围内的 DESI 库
 /// （`hold_primary` 步允许点主库，用于核对非 DESI 伙伴库前移触发的主库级联任务）。
 pub fn check_companions(case: &Case) {
+    let norm_path = |p: &str| p.trim().replace('\\', "/").to_ascii_lowercase();
     let mut declared = BTreeSet::new();
     let mut desi_companions = BTreeSet::new();
+    let mut declared_files = BTreeSet::from([norm_path(&case.db_file)]);
     for companion in &case.companions {
         assert!(
             companion.dbnum != case.dbnum && declared.insert(companion.dbnum),
             "用例 {} 的伙伴库 {} 与主库或别的伙伴库重复",
             case.name,
             companion.dbnum
+        );
+        assert!(
+            declared_files.insert(norm_path(&companion.db_file)),
+            "用例 {} 的伙伴库文件 {:?} 与主库或别的伙伴库重复",
+            case.name,
+            companion.db_file
         );
         if !companion.non_desi {
             desi_companions.insert(companion.dbnum);
